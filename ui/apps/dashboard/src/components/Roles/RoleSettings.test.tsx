@@ -12,6 +12,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { RoleEditor } from './RoleEditor';
 import { RoleSettings } from './RoleSettings';
+import { memberRoster } from './useOrganizationActions';
 
 const identity = { orgId: 'org', orgRole: 'org:admin' };
 const clerk = {
@@ -50,6 +51,9 @@ vi.mock('@/components/FeatureFlags/hooks', () => ({
 const request = vi.fn();
 let readerRole: string;
 let otherAdminRole: string;
+let teammateSynced: boolean;
+let teammateMembershipId: string;
+let teammateRole: string;
 vi.mock('@/queries/useInngestAPIFetch', () => ({
   useInngestAPIFetch: () => request,
 }));
@@ -67,11 +71,53 @@ beforeEach(() => {
   identity.orgRole = 'org:admin';
   readerRole = 'r1';
   otherAdminRole = 'org:admin';
-  clerk.getMemberships.mockResolvedValue({
-    data: ['user', 'admin123'].map((userId) => ({
-      role: 'org:admin',
-      publicUserData: { userId },
-    })),
+  teammateSynced = false;
+  teammateMembershipId = 'om_u3';
+  teammateRole = 'org:member';
+  clerk.getMemberships.mockImplementation(async ({ initialPage, role }) => {
+    const membership = (
+      userId: string,
+      identifier: string,
+      role = 'org:member',
+    ) => ({
+      id: 'om_' + userId,
+      publicUserData: { userId, identifier },
+      role,
+      createdAt: new Date('2026-12-14T02:03:04.123Z'),
+    });
+    const admins = [
+      membership('user', 'me@example.com', 'org:admin'),
+      membership('admin123', 'admin@example.com', otherAdminRole),
+    ];
+    if (role) return { data: admins.filter((m) => m.role === 'org:admin') };
+    return {
+      data:
+        initialPage === 1
+          ? [
+              ...admins,
+              membership('u1', 'user@example.com'),
+              {
+                ...membership(
+                  'u2',
+                  'reader@example.com',
+                  readerRole === 'org:admin' ? readerRole : 'org:member',
+                ),
+                publicUserData: {
+                  userId: 'u2',
+                  identifier: 'reader@example.com',
+                  firstName: 'Sam',
+                  lastName: 'Chen',
+                },
+              },
+            ]
+          : [
+              {
+                ...membership('u3', 'teammate@example.com'),
+                id: teammateMembershipId,
+              },
+            ],
+      total_count: 5,
+    };
   });
   const modals = document.createElement('div');
   modals.id = 'modals';
@@ -111,7 +157,7 @@ beforeEach(() => {
             {
               id: 'legacy',
               emailAddress: 'legacy@example.com',
-              role: 'org:admin',
+              role: 'org:member',
               revoke,
             },
           ],
@@ -121,7 +167,7 @@ beforeEach(() => {
     clerkUserId: 'u1',
     id: 'm1',
     email: 'user@example.com',
-    joined: '2026-12-14 02:03:04.123456',
+    clerkMembershipId: 'om_u1',
     role: 'org:member',
   };
   request.mockImplementation(async () =>
@@ -132,6 +178,7 @@ beforeEach(() => {
           ...member,
           id: 'self',
           clerkUserId: 'user',
+          clerkMembershipId: 'om_user',
           email: 'me@example.com',
           role: 'org:admin',
         },
@@ -139,22 +186,35 @@ beforeEach(() => {
           ...member,
           id: 'admin',
           clerkUserId: 'admin123',
+          clerkMembershipId: 'om_admin123',
           email: 'admin@example.com',
           role: otherAdminRole,
           roleAfterDemotion: 'r1',
         },
         {
           ...member,
-          id: 'm3',
-          clerkUserId: 'u3',
-          email: 'waiting@example.com',
-          role: '',
+          id: 'old',
+          clerkUserId: 'gone',
+          clerkMembershipId: 'om_gone',
+          email: 'former@example.com',
         },
+        ...(teammateSynced
+          ? [
+              {
+                ...member,
+                id: 'm3',
+                clerkUserId: 'u3',
+                clerkMembershipId: teammateMembershipId,
+                email: 'teammate@example.com',
+                role: teammateRole,
+              },
+            ]
+          : []),
         {
           ...member,
           id: 'm2',
-          name: 'Sam Chen',
           clerkUserId: 'u2',
+          clerkMembershipId: 'om_u2',
           email: 'reader@example.com',
           role: readerRole,
         },
@@ -187,7 +247,6 @@ beforeEach(() => {
           write: ['runs:write:cancel'],
         },
       ],
-      enabled: true,
     }),
   );
 
@@ -227,8 +286,8 @@ it('shows assigned member counts and role permissions separately from pending in
   await openTab(/Roles 3/);
   expect(screen.getByText('Preset roles')).toBeTruthy();
   expect(screen.getByText('Custom roles')).toBeTruthy();
-  expect(screen.getByText('2 members')).toBeTruthy();
-  expect(screen.getAllByText('1 member')).toHaveLength(2);
+  expect(screen.getAllByText('2 members')).toHaveLength(2);
+  expect(screen.getByText('1 member')).toBeTruthy();
   expect(
     screen.getByText('View all available resources without making changes.'),
   ).toBeTruthy();
@@ -237,9 +296,6 @@ it('shows assigned member counts and role permissions separately from pending in
 });
 
 it('lets an admin revoke an unconfirmed invitation', async () => {
-  expect(
-    await screen.findByText(/Assign a role to give them access/),
-  ).toBeTruthy();
   await openTab(/Invitations & requests 3/);
   expect(screen.getByText(/Delivery unconfirmed/)).toBeTruthy();
   fireEvent.click(
@@ -260,7 +316,7 @@ async function chooseReadOnly(name: RegExp) {
   fireEvent.click(screen.getByRole('option', { name: 'Read only' }));
 }
 
-it('keeps the membership timestamp when changing roles', async () => {
+it('sends the Clerk membership ID when changing roles', async () => {
   await chooseReadOnly(/Role for user@example.com/);
   await waitFor(() =>
     expect(request).toHaveBeenCalledWith(
@@ -269,7 +325,7 @@ it('keeps the membership timestamp when changing roles', async () => {
         method: 'PUT',
         body: JSON.stringify({
           role: 'r1',
-          joined: '2026-12-14 02:03:04.123456',
+          clerkMembershipId: 'om_u1',
         }),
       }),
     ),
@@ -303,6 +359,8 @@ it('combines older and role invitations and revokes each through its owner', asy
     name: 'Revoke invitation for legacy@example.com',
   });
   expect(screen.getAllByText('pending@example.com')).toHaveLength(1);
+  expect(button.closest('tr')?.textContent).toContain('Member');
+  expect(screen.getByText('Anyone you accept joins as a Member.')).toBeTruthy();
   fireEvent.click(button);
   await waitFor(() => expect(revoke).toHaveBeenCalledOnce());
   expect(request.mock.calls.some(([_, init]) => init.method === 'DELETE')).toBe(
@@ -348,6 +406,146 @@ async function promote() {
 }
 
 const syncPath = '/dashboard/roles/members/sync';
+
+it('matches a rejoining member to the new invitation, never their old role', () => {
+  const membership = {
+    id: 'om_current',
+    role: 'org:member',
+    createdAt: new Date('2026-12-18T12:00:00Z'),
+    publicUserData: {
+      userId: 'u1',
+      identifier: 'user@example.com',
+      firstName: null,
+      lastName: null,
+    },
+    publicMetadata: { inngestRoleInvitation: 'new' },
+  };
+  const old = {
+    clerkUserId: 'u1',
+    email: 'user@example.com',
+    id: 'm1',
+    clerkMembershipId: 'om_previous',
+    role: 'old-role',
+  };
+  const invite = {
+    id: 'new',
+    email: 'user@example.com',
+    role: 'restricted',
+    confirmed: true,
+  };
+  const { roster, invitations } = memberRoster([membership], [old], [invite]);
+  expect(roster[0]).toMatchObject({ role: 'restricted', local: undefined });
+  expect(invitations).toEqual([]);
+  expect(memberRoster([membership], [old], []).roster[0].role).toBe('unknown');
+});
+
+it('lists all Clerk pages without writing missing memberships or showing departed users', async () => {
+  const role = await screen.findByRole('button', {
+    name: /Role for teammate@example.com/,
+  });
+  expect(role.textContent).toContain('Member');
+  expect(screen.queryByText('former@example.com')).toBeNull();
+  expect(clerk.getMemberships).toHaveBeenCalledWith({
+    initialPage: 2,
+    pageSize: 50,
+  });
+  expect(request).toHaveBeenCalledOnce();
+});
+
+it('shows Clerk admins without reusing a previous membership for role changes', () => {
+  const membership = {
+    id: 'om_current',
+    role: 'org:admin',
+    createdAt: new Date('2026-04-02T15:41:17.020Z'),
+    publicUserData: {
+      userId: 'user',
+      identifier: 'me@example.com',
+      firstName: null,
+      lastName: null,
+    },
+    publicMetadata: {},
+  };
+  const old = {
+    id: 'self',
+    clerkMembershipId: 'om_previous',
+    role: 'org:admin',
+    email: 'me@example.com',
+    clerkUserId: 'user',
+    roleAfterDemotion: 'r1',
+  };
+  const { roster } = memberRoster([membership], [old], []);
+  expect(roster[0]).toMatchObject({ role: 'org:admin', local: undefined });
+  const same = { ...old, clerkMembershipId: membership.id };
+  expect(memberRoster([membership], [same], []).roster[0].local).toEqual(same);
+});
+
+it('syncs only the selected member before assigning their first custom role', async () => {
+  await screen.findByRole('tab', { name: /Members 5/ });
+  request.mockImplementationOnce(async () => {
+    teammateSynced = true;
+    return new Response(null, { status: 204 });
+  });
+  await chooseReadOnly(/Role for teammate@example.com/);
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/dashboard/roles/members/m3',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({
+          role: 'r1',
+          clerkMembershipId: 'om_u3',
+        }),
+      }),
+    ),
+  );
+  expect(request).toHaveBeenNthCalledWith(
+    2,
+    syncPath,
+    expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ clerkUserId: 'u3' }),
+    }),
+  );
+});
+
+it('stops a pending change if the member rejoins while syncing', async () => {
+  await screen.findByRole('tab', { name: /Members 5/ });
+  request.mockImplementationOnce(async () => {
+    teammateSynced = true;
+    teammateMembershipId = 'om_rejoined';
+    return new Response(null, { status: 204 });
+  });
+  await chooseReadOnly(/Role for teammate@example.com/);
+  expect(
+    await screen.findByText(/membership could not be confirmed/),
+  ).toBeTruthy();
+  expect(
+    request.mock.calls.some(([url]) => url === '/dashboard/roles/members/m3'),
+  ).toBe(false);
+});
+
+it('does not overwrite a custom role found during sync', async () => {
+  await screen.findByRole('tab', { name: /Members 5/ });
+  request.mockImplementationOnce(async () => {
+    teammateSynced = true;
+    teammateRole = 'r1';
+    return new Response(null, { status: 204 });
+  });
+  fireEvent.click(
+    await screen.findByRole('button', {
+      name: /Role for teammate@example.com/,
+    }),
+  );
+  fireEvent.click(screen.getByRole('option', { name: 'Admin' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Make admin' }));
+  expect(
+    await screen.findByText(/membership could not be confirmed/),
+  ).toBeTruthy();
+  expect(clerk.updateMember).not.toHaveBeenCalled();
+  expect(request.mock.calls.some(([, init]) => init.method === 'PUT')).toBe(
+    false,
+  );
+});
 
 it('waits for the saved role before closing', async () => {
   const confirm = await promote();
@@ -442,7 +640,7 @@ it('lets another admin choose Member instead of the previous custom role', async
       method: 'PUT',
       body: JSON.stringify({
         role: 'org:member',
-        joined: '2026-12-14 02:03:04.123456',
+        clerkMembershipId: 'om_admin123',
       }),
     }),
   );
@@ -463,10 +661,11 @@ async function stepDown() {
 }
 
 it('blocks self-demotion when the other admin has left Clerk', async () => {
+  const confirm = await stepDown();
   clerk.getMemberships.mockResolvedValueOnce({
     data: [{ role: 'org:admin', publicUserData: { userId: 'user' } }],
   });
-  fireEvent.click(await stepDown());
+  fireEvent.click(confirm);
   expect(await screen.findByText(/Make another member an admin/)).toBeTruthy();
   expect(clerk.updateMember).not.toHaveBeenCalled();
 });
@@ -506,7 +705,7 @@ it('confirms giving up access and retries just the demotion sync before leaving 
       method: 'PUT',
       body: JSON.stringify({
         role: 'r1',
-        joined: '2026-12-14 02:03:04.123456',
+        clerkMembershipId: 'om_user',
       }),
     }),
   );
@@ -530,7 +729,7 @@ it('saves the role even when it matches the last known assignment', async () => 
       method: 'PUT',
       body: JSON.stringify({
         role: 'r1',
-        joined: '2026-12-14 02:03:04.123456',
+        clerkMembershipId: 'om_admin123',
       }),
     }),
   );
@@ -559,7 +758,10 @@ it('leaves the organization after confirmation and retries only the departure ch
   request.mockResolvedValueOnce(new Response(null, { status: 503 }));
   fireEvent.click(screen.getByRole('button', { name: 'Leave organization' }));
   const retry = await screen.findByRole('button', { name: 'Retry sync' });
-  expect(clerk.getMemberships).toHaveBeenCalledOnce();
+  expect(clerk.getMemberships).toHaveBeenCalledWith({
+    role: ['org:admin'],
+    pageSize: 2,
+  });
   expect(clerk.leaveOrganization).toHaveBeenCalledWith('org');
   expect(clerk.removeMember).not.toHaveBeenCalled();
   expect(replace).not.toHaveBeenCalled();
@@ -669,7 +871,7 @@ it('clears the reserved role without demoting the admin', async () => {
         method: 'DELETE',
         body: JSON.stringify({
           role: 'r1',
-          joined: '2026-12-14 02:03:04.123456',
+          clerkMembershipId: 'om_admin123',
         }),
       }),
     ),

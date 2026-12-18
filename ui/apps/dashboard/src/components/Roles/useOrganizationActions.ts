@@ -7,14 +7,23 @@ import { useInngestAPIFetch } from '@/queries/useInngestAPIFetch';
 export type Organization = NonNullable<
   ReturnType<typeof useOrganization>['organization']
 >;
-export type Member = {
+export type LocalMember = {
   id: string;
+  email: string;
+  name?: string;
+  clerkMembershipId?: string;
+  role: string;
+  clerkUserId?: string;
+  roleAfterDemotion?: string;
+};
+export type Member = {
+  clerkMembershipId: string;
+  clerkUserId: string;
   email: string;
   name?: string;
   joined: string;
   role: string;
-  clerkUserId?: string;
-  roleAfterDemotion?: string;
+  local?: LocalMember;
 };
 export type Invitation = {
   id: string;
@@ -48,18 +57,29 @@ export class MembershipSyncError extends Error {
   }
 }
 
-function matches(change: MembershipChange, members: Member[]) {
-  const member = members.find((m) => m.clerkUserId === change.userId);
+type DirectoryMembers = { members: LocalMember[]; roster: Member[] };
+
+function matches(
+  change: MembershipChange,
+  { members, roster }: DirectoryMembers,
+) {
+  const member = roster.find((m) => m.clerkUserId === change.userId);
   switch (change.action) {
     case 'promote':
-      return member?.role === 'org:admin';
+      return (
+        member?.clerkMembershipId === change.member.clerkMembershipId &&
+        member.local?.role === 'org:admin'
+      );
     case 'demote':
-      return member?.role === change.role;
+      return (
+        member?.clerkMembershipId === change.member.clerkMembershipId &&
+        member.local?.role === change.role
+      );
     case 'leave':
     case 'remove':
-      return !member;
+      return !member && !members.some((m) => m.clerkUserId === change.userId);
     case 'accept':
-      return !!member;
+      return !!member?.local;
   }
 }
 
@@ -76,6 +96,85 @@ async function allPages<T>(
     if (rows.length >= total_count) return rows;
     if (!data.length) throw new Error('Unable to load the full list.');
   }
+}
+
+export async function loadMemberships(
+  organization: Organization,
+  signal: AbortSignal,
+) {
+  try {
+    return await Promise.race([
+      allPages((page) => {
+        signal.throwIfAborted();
+        return organization.getMemberships(page);
+      }),
+      new Promise<never>((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        });
+      }),
+    ]);
+  } catch {
+    throw new Error('Could not load members from Clerk. Try again.');
+  }
+}
+
+type ClerkMember = Awaited<ReturnType<typeof loadMemberships>>[number];
+type Membership = Pick<
+  ClerkMember,
+  'id' | 'role' | 'createdAt' | 'publicMetadata'
+> & {
+  publicUserData?: Pick<
+    NonNullable<ClerkMember['publicUserData']>,
+    'userId' | 'identifier' | 'firstName' | 'lastName'
+  >;
+};
+
+function currentMembership(
+  row: LocalMember | undefined,
+  role: string,
+  clerkMembershipId: string,
+) {
+  if (!row || (row.role === 'org:admin') !== (role === 'org:admin')) return;
+  if (row.clerkMembershipId === clerkMembershipId) return row;
+}
+
+export function memberRoster(
+  memberships: Membership[],
+  members: LocalMember[],
+  invitations: Invitation[],
+) {
+  const byUser = new Map(members.map((m) => [m.clerkUserId, m]));
+  const pending = new Map(invitations.map((i) => [i.id, i]));
+  const roster = memberships.map(
+    ({ id, publicUserData, role, createdAt, publicMetadata }): Member => {
+      if (!id || !publicUserData?.userId)
+        throw new Error('Could not identify a member. Try again.');
+      const { userId, identifier, firstName, lastName } = publicUserData;
+      const row = byUser.get(userId);
+      const local = currentMembership(row, role, id);
+      const ref = publicMetadata?.inngestRoleInvitation;
+      const invite = typeof ref === 'string' ? pending.get(ref) : undefined;
+      if (invite) pending.delete(invite.id);
+      const memberRole =
+        local?.role ?? invite?.role ?? (ref ? 'unknown' : 'org:member');
+      return {
+        clerkMembershipId: id,
+        clerkUserId: userId,
+        email: identifier || local?.email || userId,
+        name: [firstName, lastName].filter(Boolean).join(' ') || local?.name,
+        joined: createdAt.toISOString(),
+        role:
+          role === 'org:member'
+            ? memberRole
+            : role === 'org:admin'
+            ? role
+            : 'unknown',
+        local,
+      };
+    },
+  );
+  return { roster, invitations: Array.from(pending.values()) };
 }
 
 async function checkOtherAdmin(organization: Organization, userId: string) {
@@ -103,13 +202,13 @@ async function checkOtherAdmin(organization: Organization, userId: string) {
 export function useOrganizationActions(
   organization: Organization,
   userId: string,
-  directory: { enabled: boolean } | undefined,
-  refresh: () => Promise<{ data?: { members: Member[] }; isError: boolean }>,
+  localMembers: LocalMember[] | undefined,
+  refresh: () => Promise<{ data?: DirectoryMembers; isError: boolean }>,
 ) {
   const request = useInngestAPIFetch();
   const { getToken } = useAuth();
   const options = {
-    enabled: !!directory,
+    enabled: !!localMembers,
     gcTime: 0,
     retry: false,
     structuralSharing: false,
@@ -131,23 +230,59 @@ export function useOrganizationActions(
       ),
   });
   const run = useReverification((action: () => Promise<unknown>) => action());
+  const syncMember = (clerkUserId: string) =>
+    request('/dashboard/roles/members/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clerkUserId }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+  const ensureLocal = async (member: Member) => {
+    if (member.local) return member.local;
+    const response = await syncMember(member.clerkUserId);
+    if (!response.ok)
+      throw new Error('Could not verify this membership. Try again.');
+    const { data, isError } = await refresh();
+    const current = data?.roster.find(
+      (m) => m.clerkUserId === member.clerkUserId,
+    );
+    if (
+      isError ||
+      !current?.local ||
+      current.clerkMembershipId !== member.clerkMembershipId ||
+      current.role !== member.role
+    ) {
+      throw new Error(
+        'The membership could not be confirmed. Check the member list and try again.',
+      );
+    }
+    return current.local;
+  };
   const apply = async ({ run: update, sync }: OrganizationAction) => {
     const steppingDown = sync?.userId === userId && sync.action === 'demote';
     const leaving = sync?.action === 'leave';
+    const leavingId =
+      leaving && localMembers?.find((m) => m.clerkUserId === userId)?.id;
+    if (leaving && !leavingId) {
+      throw new Error(
+        'Could not confirm your membership. Refresh and try again.',
+      );
+    }
     if (update) {
       if (steppingDown || leaving) await checkOtherAdmin(organization, userId);
-      const prepare =
-        sync?.action === 'demote' &&
-        (directory?.enabled || sync.role !== 'org:member');
+      if (sync?.action === 'promote') await ensureLocal(sync.member);
+      const prepare = sync?.action === 'demote';
       if (prepare) {
+        const local = await ensureLocal(sync.member);
         const response = await request(
-          `/dashboard/roles/members/${sync.member.id}/demotion`,
+          `/dashboard/roles/members/${local.id}/demotion`,
           {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               role: sync.role,
-              joined: sync.member.joined,
+              clerkMembershipId: sync.member.clerkMembershipId,
             }),
             signal: AbortSignal.timeout(8000),
           },
@@ -175,21 +310,19 @@ export function useOrganizationActions(
     }
     if (!sync) return;
 
-    const endpoint = leaving
-      ? `/dashboard/roles/members/${sync.member.id}/sync-leave`
-      : steppingDown
-      ? '/dashboard/roles/members/me/sync-demotion'
-      : '/dashboard/roles/members/sync';
     try {
-      const response = await request(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body:
-          steppingDown || leaving
-            ? undefined
-            : JSON.stringify({ clerkUserId: sync.userId }),
-        signal: AbortSignal.timeout(8000),
-      });
+      const response =
+        leaving || steppingDown
+          ? await request(
+              leaving
+                ? `/dashboard/roles/members/${leavingId}/sync-leave`
+                : '/dashboard/roles/members/me/sync-demotion',
+              {
+                method: 'POST',
+                signal: AbortSignal.timeout(8000),
+              },
+            )
+          : await syncMember(sync.userId);
       if (response.ok) {
         if (leaving) {
           window.location.replace('/organization-list');
@@ -201,7 +334,7 @@ export function useOrganizationActions(
           return;
         }
         const { data, isError } = await refresh();
-        if (!isError && data && matches(sync, data.members)) return;
+        if (!isError && data && matches(sync, data)) return;
       }
     } catch (cause) {
       throw new MembershipSyncError(sync, cause);
@@ -209,7 +342,7 @@ export function useOrganizationActions(
     throw new MembershipSyncError(sync);
   };
 
-  return { invitations, requests, apply };
+  return { invitations, requests, apply, ensureLocal };
 }
 
 type ClerkInvitation = Awaited<
@@ -219,7 +352,6 @@ type ClerkInvitation = Awaited<
 export function pendingInvitations(
   local: Invitation[],
   pending: ClerkInvitation[],
-  enabled: boolean,
 ) {
   const sent = new Set(local.map((i) => i.clerkId));
   const unconfirmed = new Set(local.filter((i) => !i.clerkId).map((i) => i.id));
@@ -235,7 +367,7 @@ export function pendingInvitations(
       (i): Invitation => ({
         id: i.id,
         email: i.emailAddress,
-        role: enabled && i.role === 'org:member' ? '' : i.role,
+        role: i.role,
         confirmed: true,
         revoke: () => i.revoke(),
       }),

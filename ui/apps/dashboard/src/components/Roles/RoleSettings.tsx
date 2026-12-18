@@ -20,10 +20,13 @@ import { hasOtherAdmin, MembersTable } from './MembersTable';
 import { RoleList } from './RoleList';
 import { RoleSelect } from './RoleSelect';
 import {
+  loadMemberships,
+  memberRoster,
   MembershipSyncError,
   useOrganizationActions,
   pendingInvitations,
   type Invitation,
+  type LocalMember,
   type Member,
   type MemberChange,
   type Organization,
@@ -32,9 +35,8 @@ import {
 
 type Directory = {
   invitations: Invitation[];
-  enabled: boolean;
   roles: Role[];
-  members: Member[];
+  members: LocalMember[];
   groups: PermissionGroup[];
 };
 const endpoint = '/dashboard/roles/';
@@ -118,18 +120,24 @@ function DirectoryEditor({
   const [panel, setPanel] = useState<Role | 'invite'>();
   const [confirmation, setConfirmation] = useState<MemberChange>();
   const directory = useQuery({
-    queryKey: ['dashboardRoles', orgId, userId],
-    queryFn: async ({ signal }): Promise<Directory> => {
-      const response = await request(endpoint, {
-        signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
-      });
+    queryKey: ['dashboardRoles', orgId, userId, 'roster'],
+    queryFn: async ({ signal }) => {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
+      const [response, memberships] = await Promise.all([
+        request(endpoint, { signal: deadline }),
+        loadMemberships(organization, deadline),
+      ]);
       if (!response.ok)
         throw new Error(
           response.status === 404
             ? 'Role management is unavailable for this organization. Refresh the page or try again later.'
             : 'Could not load roles. Check your admin access and try again.',
         );
-      return response.json();
+      const data: Directory = await response.json();
+      return {
+        ...data,
+        ...memberRoster(memberships, data.members, data.invitations),
+      };
     },
     retry: false,
     gcTime: 0,
@@ -137,13 +145,24 @@ function DirectoryEditor({
   const actions = useOrganizationActions(
     organization,
     userId,
-    directory.data,
+    directory.data?.members,
     directory.refetch,
   );
+  const assignment = async (member: Member, role: string): Promise<Change> => {
+    const local = await actions.ensureLocal(member);
+    return {
+      method: 'PUT',
+      path: 'members/' + local.id,
+      body: { role, clerkMembershipId: member.clerkMembershipId },
+    };
+  };
   const change = useMutation({
-    mutationFn: async (input: Change | OrganizationAction) => {
-      if (!('method' in input)) return actions.apply(input);
-      const { method, path, body } = input;
+    mutationFn: async (
+      input: Change | OrganizationAction | { member: Member; role: string },
+    ) => {
+      if ('run' in input || 'sync' in input) return actions.apply(input);
+      const { method, path, body } =
+        'member' in input ? await assignment(input.member, input.role) : input;
       const response = await request(endpoint + path, {
         method,
         headers: { 'Content-Type': 'application/json' },
@@ -174,14 +193,14 @@ function DirectoryEditor({
     onSuccess: () => setPanel(undefined),
     onSettled: async (_, __, input) => {
       const refreshes: Promise<unknown>[] = [];
-      if (!('method' in input)) {
+      if ('run' in input || 'sync' in input) {
         if (!input.sync)
           refreshes.push(directory.refetch(), actions.invitations.refetch());
         if (!input.sync || input.sync.action === 'accept')
           refreshes.push(actions.requests.refetch());
       } else {
         refreshes.push(directory.refetch());
-        if (input.path.startsWith('invitations'))
+        if ('path' in input && input.path.startsWith('invitations'))
           refreshes.push(actions.invitations.refetch());
       }
       await Promise.all(refreshes);
@@ -204,11 +223,10 @@ function DirectoryEditor({
   if (!directory.data)
     return <p className="text-muted p-6">Loading members…</p>;
 
-  const { roles, groups, members, enabled } = directory.data;
+  const { roles, groups, roster: members } = directory.data;
   const invitations = pendingInvitations(
     directory.data.invitations,
     actions.invitations.data ?? [],
-    enabled,
   );
   const requests = actions.requests.data ?? [];
   const busy = change.isPending;
@@ -312,27 +330,12 @@ function DirectoryEditor({
           ))}
         </Tabs.List>
         <Tabs.Content value="members">
-          {enabled && members.some((m) => !m.role) && (
-            <div className="mb-6">
-              <Alert severity="info">
-                Members marked <strong>Needs assignment</strong> can sign in.
-                Assign a role to give them access to your apps and data.
-              </Alert>
-            </div>
-          )}
-          {!enabled && roles.some((r) => !isBuiltIn(r.id)) && (
-            <p className="text-muted mb-6 text-sm">
-              After you first assign or invite someone to a custom role, new
-              members will need an explicit role. Other members keep their
-              access.
-            </p>
-          )}
           <MembersTable
             members={members}
             roles={roles}
             busy={busy}
             userId={userId}
-            save={change.mutate}
+            assign={(member, role) => change.mutate({ member, role })}
             setConfirmation={setConfirmation}
           />
         </Tabs.Content>
@@ -352,9 +355,7 @@ function DirectoryEditor({
               <section className="flex flex-col gap-4">
                 <SectionTitle title="Join requests" count={requests.length} />
                 <p className="text-subtle text-sm">
-                  {enabled
-                    ? 'After accepting a request, assign a role in Members to grant access.'
-                    : 'Anyone you accept joins as a Member.'}
+                  Anyone you accept joins as a Member.
                 </p>
                 <div className="border-subtle divide-subtle divide-y rounded-md border">
                   {requests.map((r) => (
@@ -442,11 +443,8 @@ function DirectoryEditor({
                         id: 'role',
                         header: 'Role',
                         cell: ({ row }) =>
-                          row.original.role
-                            ? roles.find(
-                                (role) => role.id === row.original.role,
-                              )?.name ?? 'Unknown role'
-                            : 'Needs assignment',
+                          roles.find((role) => role.id === row.original.role)
+                            ?.name ?? 'Unknown role',
                       },
                       {
                         id: 'action',
@@ -498,11 +496,11 @@ function DirectoryEditor({
           hasOtherAdmin(members, userId)) &&
         members.some(
           (m) =>
-            m.id === confirmation.member.id &&
-            m.joined === confirmation.member.joined &&
+            m.clerkMembershipId === confirmation.member.clerkMembershipId &&
             m.role === confirmation.member.role &&
             m.clerkUserId === confirmation.member.clerkUserId &&
-            m.roleAfterDemotion === confirmation.member.roleAfterDemotion,
+            m.local?.roleAfterDemotion ===
+              confirmation.member.local?.roleAfterDemotion,
         ) && (
           <MemberConfirmation
             change={confirmation}
@@ -525,7 +523,6 @@ function DirectoryEditor({
         >
           {panel === 'invite' ? (
             <InviteMember
-              enabled={enabled}
               roles={roles}
               inviteAdmin={(emailAddress) =>
                 change.mutate({
@@ -548,8 +545,16 @@ function DirectoryEditor({
               assigned={[...members, ...invitations].filter(
                 (m) => panel.id && m.role === panel.id,
               )}
-              restoredFor={members.filter(
-                (m) => panel.id && m.roleAfterDemotion === panel.id,
+              restoredFor={members.flatMap((m) =>
+                panel.id && m.local?.roleAfterDemotion === panel.id
+                  ? [
+                      {
+                        id: m.local.id,
+                        clerkMembershipId: m.clerkMembershipId,
+                        email: m.email,
+                      },
+                    ]
+                  : [],
               )}
               close={() => edit()}
               save={change.mutate}
@@ -572,7 +577,6 @@ function SectionTitle({ title, count }: { title: string; count: number }) {
 }
 
 function InviteMember({
-  enabled,
   inviteAdmin,
   roles,
   busy,
@@ -583,7 +587,6 @@ function InviteMember({
   busy: boolean;
   close: () => void;
   save: (change: Change) => void;
-  enabled: boolean;
   inviteAdmin: (email: string) => void;
 }) {
   const [email, setEmail] = useState('');
@@ -629,10 +632,6 @@ function InviteMember({
           {role === 'org:admin'
             ? 'Admins have full access to all environments and can manage members and roles.'
             : 'This role applies to all environments, including production.'}
-          {!enabled &&
-            role &&
-            !isBuiltIn(role) &&
-            ' Preparing this invitation turns on custom roles, even if delivery fails. New members will need a role. Current members keep their access.'}
         </p>
       </div>
       <div className="border-subtle flex justify-end gap-2 border-t pt-4">

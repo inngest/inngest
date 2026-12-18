@@ -10,7 +10,7 @@ import {
 import { DirectoryAvatar } from './DirectoryAvatar';
 import { MemberActions } from './MemberActions';
 import { RoleSelect } from './RoleSelect';
-import type { Change, Role } from './RoleEditor';
+import type { Role } from './RoleEditor';
 import type { Member, MemberChange } from './useOrganizationActions';
 
 const joinedDate = new Intl.DateTimeFormat('en-US', {
@@ -28,10 +28,7 @@ function initials(name: string) {
 
 export function hasOtherAdmin(members: Member[], userId: string) {
   return members.some(
-    (member) =>
-      member.role === 'org:admin' &&
-      !!member.clerkUserId &&
-      member.clerkUserId !== userId,
+    (member) => member.role === 'org:admin' && member.clerkUserId !== userId,
   );
 }
 
@@ -40,14 +37,14 @@ export const MembersTable = memo(function MembersTable({
   roles,
   busy,
   userId,
-  save,
+  assign,
   setConfirmation,
 }: {
   members: Member[];
   roles: Role[];
   busy: boolean;
   userId: string;
-  save: (change: Change) => void;
+  assign: (member: Member, role: string) => void;
   setConfirmation: (change: MemberChange) => void;
 }) {
   const [filter, setFilter] = useState('');
@@ -55,8 +52,6 @@ export const MembersTable = memo(function MembersTable({
   const canStepDown = hasOtherAdmin(members, userId);
   const search = filter.trim().toLowerCase();
   const roleOptions = [{ id: 'all', name: 'All roles' }, ...roles];
-  if (members.some((m) => !m.role))
-    roleOptions.push({ id: '', name: 'Needs assignment' });
   const roleId = roleOptions.some((r) => r.id === roleFilter)
     ? roleFilter
     : 'all';
@@ -109,10 +104,7 @@ export const MembersTable = memo(function MembersTable({
               const self = member.clerkUserId === userId;
               const locked =
                 self && (!canStepDown || member.role !== 'org:admin');
-              const disabled =
-                locked ||
-                member.role === 'unknown' ||
-                (!member.clerkUserId && member.role === 'org:admin');
+              const disabled = locked || member.role === 'unknown';
               const name =
                 member.name?.trim() === member.email
                   ? undefined
@@ -121,15 +113,9 @@ export const MembersTable = memo(function MembersTable({
               const joined = Date.parse(date);
               const picker = (
                 <RoleSelect
-                  roles={
-                    member.clerkUserId || member.role === 'org:admin'
-                      ? roles
-                      : roles.filter((r) => r.id !== 'org:admin')
-                  }
+                  roles={roles}
                   label={'Role for ' + member.email}
-                  placeholder={
-                    member.role ? 'Unknown role' : 'Needs assignment'
-                  }
+                  placeholder="Unknown role"
                   value={member.role}
                   disabled={busy || disabled}
                   onChange={(role) => {
@@ -141,17 +127,13 @@ export const MembersTable = memo(function MembersTable({
                       );
                       return;
                     }
-                    save({
-                      method: 'PUT',
-                      path: 'members/' + member.id,
-                      body: { role, joined: member.joined },
-                    });
+                    assign(member, role);
                   }}
                 />
               );
               return (
                 <tr
-                  key={member.id}
+                  key={member.clerkUserId}
                   className="max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] max-md:items-center max-md:gap-3 max-md:p-3 md:h-16"
                 >
                   <td className="min-w-0 max-md:col-span-2 md:py-2 md:pl-3 md:pr-4">
@@ -203,7 +185,7 @@ export const MembersTable = memo(function MembersTable({
                     )}
                   </td>
                   <td className="md:px-4">
-                    {member.clerkUserId && member.role !== 'unknown' && (
+                    {member.role !== 'unknown' && (
                       <div className="flex justify-end">
                         <MemberActions
                           self={self}
