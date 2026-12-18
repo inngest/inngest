@@ -44,6 +44,15 @@ const (
 	// preventing Go map buckets and heap slices from retaining burst peak memory
 	// indefinitely.
 	readyHubReclaimThreshold = 4096
+	// readyGroupSmallMax caps the compact sorted slice used by l4ReadyGroup for
+	// low-cardinality pseudo-L5 scopes (2..8 pointers) before promoting to an
+	// inner readyWeightTree, avoiding a 1.4 KiB B+Tree leaf allocation on 2-bucket
+	// scopes (e.g., 1 normal + 1 finalize bucket).
+	readyGroupSmallMax = 8
+	// readyGroupSmallDemote is the hysteresis threshold at which an inner
+	// readyWeightTree demotes back to the compact sorted slice, avoiding leaf
+	// allocation churn when scope cardinality oscillates around readyGroupSmallMax.
+	readyGroupSmallDemote = 4
 )
 
 var (
@@ -193,12 +202,16 @@ type l4ReadyGroup struct {
 	ancestorScope  queue.ScopePath // L1/L2/L3 of first entry pushed into this group
 	mixedAncestors bool            // true if entries with distinct L1/L2/L3 share this L4 (e.g., zero L4)
 
-	// Selectable entries in this L4 scope:
-	//   - len == 1: stored inline in solo (ptrs == nil, zero extra allocations).
-	//   - len >= 2: stored in ptrs (solo == nil), a weight-augmented B+Tree
-	//               ordered by (minAtMS, routeHash, entryID).
-	solo *readyEntry
-	ptrs *readyWeightTree[*readyEntry]
+	// Selectable entries in this L4 scope (mutually exclusive storage tiers):
+	//   - len == 1: stored inline in solo (zero extra allocations).
+	//   - small != nil (2 <= len <= readyGroupSmallMax): compact sorted slice in
+	//     ascending treeKey order (avoids allocating a 1.4 KiB B+Tree leaf on
+	//     low-cardinality 2..8 bucket scopes).
+	//   - ptrs != nil (len > readyGroupSmallDemote): weight-augmented B+Tree
+	//     ordered by (minAtMS, routeHash, entryID).
+	solo  *readyEntry
+	small []*readyEntry
+	ptrs  *readyWeightTree[*readyEntry]
 
 	minAtMS    int64  // cached earliestEntry().minAtMS
 	l4Hi       uint64 // big-endian l4[:8] for native key ordering
@@ -214,6 +227,9 @@ func (g *l4ReadyGroup) len() int {
 	if g.ptrs != nil {
 		return g.ptrs.len()
 	}
+	if len(g.small) > 0 {
+		return len(g.small)
+	}
 	if g.solo != nil {
 		return 1
 	}
@@ -225,6 +241,9 @@ func (g *l4ReadyGroup) earliestEntry() *readyEntry {
 		e, _ := g.ptrs.min()
 		return e
 	}
+	if len(g.small) > 0 {
+		return g.small[0]
+	}
 	return g.solo
 }
 
@@ -233,33 +252,74 @@ func (g *l4ReadyGroup) latestEntry() *readyEntry {
 		e, _ := g.ptrs.max()
 		return e
 	}
+	if len(g.small) > 0 {
+		return g.small[len(g.small)-1]
+	}
 	return g.solo
 }
 
+func (g *l4ReadyGroup) smallSearch(k readyTreeKey) int {
+	lo, hi := 0, len(g.small)
+	for lo < hi {
+		mid := (lo + hi) >> 1
+		if g.small[mid].treeKey().less(k) {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+func (g *l4ReadyGroup) smallInsertSorted(e *readyEntry) {
+	pos := g.smallSearch(e.treeKey())
+	g.small = append(g.small, nil)
+	copy(g.small[pos+1:], g.small[pos:])
+	g.small[pos] = e
+}
+
 func (g *l4ReadyGroup) addEntry(e *readyEntry, resolveWeight func(*readyEntry) uint16) {
-	if g.ptrs == nil && g.solo == nil {
+	if g.ptrs == nil && g.small == nil && g.solo == nil {
 		e.selectable = true
 		e.indexedMinAtMS = e.minAtMS
 		e.treeWeight = 0
 		g.solo = e
 		return
 	}
-	if g.ptrs == nil {
-		// Upgrade 1 -> 2: allocate inner B+Tree and insert both entries with
-		// their resolved weights.
-		ptrs := &readyWeightTree[*readyEntry]{}
+	if g.solo != nil {
+		// Upgrade 1 -> 2 into compact sorted slice (avoids 1.4 KiB B+Tree leaf).
 		old := g.solo
 		g.solo = nil
-		oldW := resolveWeight(old)
 		old.indexedMinAtMS = old.minAtMS
-		old.treeWeight = oldW
-		ptrs.insert(old.treeKey(), old, uint64(oldW))
+		old.treeWeight = resolveWeight(old)
 
-		newW := resolveWeight(e)
 		e.selectable = true
 		e.indexedMinAtMS = e.minAtMS
-		e.treeWeight = newW
-		ptrs.insert(e.treeKey(), e, uint64(newW))
+		e.treeWeight = resolveWeight(e)
+
+		if e.treeKey().less(old.treeKey()) {
+			g.small = []*readyEntry{e, old}
+		} else {
+			g.small = []*readyEntry{old, e}
+		}
+		return
+	}
+	if g.small != nil {
+		w := resolveWeight(e)
+		e.selectable = true
+		e.indexedMinAtMS = e.minAtMS
+		e.treeWeight = w
+		if len(g.small) < readyGroupSmallMax {
+			g.smallInsertSorted(e)
+			return
+		}
+		// Promote readyGroupSmallMax -> B+Tree.
+		ptrs := &readyWeightTree[*readyEntry]{}
+		for _, prev := range g.small {
+			ptrs.insert(prev.treeKey(), prev, uint64(prev.treeWeight))
+		}
+		ptrs.insert(e.treeKey(), e, uint64(w))
+		g.small = nil
 		g.ptrs = ptrs
 		return
 	}
@@ -273,6 +333,21 @@ func (g *l4ReadyGroup) addEntry(e *readyEntry, resolveWeight func(*readyEntry) u
 func (g *l4ReadyGroup) updateEntry(e *readyEntry, resolveWeight func(*readyEntry) uint16) {
 	if g.solo == e {
 		e.indexedMinAtMS = e.minAtMS
+		return
+	}
+	if g.small != nil {
+		newW := resolveWeight(e)
+		e.treeWeight = newW
+		if e.minAtMS != e.indexedMinAtMS {
+			pos := g.smallSearch(e.treeKey())
+			if pos < len(g.small) && g.small[pos] == e {
+				copy(g.small[pos:], g.small[pos+1:])
+				g.small[len(g.small)-1] = nil
+				g.small = g.small[:len(g.small)-1]
+			}
+			e.indexedMinAtMS = e.minAtMS
+			g.smallInsertSorted(e)
+		}
 		return
 	}
 	if g.ptrs == nil {
@@ -302,25 +377,87 @@ func (g *l4ReadyGroup) removeEntry(e *readyEntry) {
 		e.treeWeight = 0
 		return
 	}
+	if g.small != nil {
+		pos := g.smallSearch(e.treeKey())
+		if pos < len(g.small) && g.small[pos] == e {
+			last := len(g.small) - 1
+			copy(g.small[pos:], g.small[pos+1:])
+			g.small[last] = nil
+			g.small = g.small[:last]
+		}
+		e.selectable = false
+		e.treeWeight = 0
+		if len(g.small) == 1 {
+			rem := g.small[0]
+			g.small = nil
+			g.solo = rem
+			rem.treeWeight = 0
+		} else if len(g.small) == 0 {
+			g.small = nil
+		}
+		return
+	}
 	if g.ptrs != nil {
 		g.ptrs.delete(e.treeKey())
 		e.selectable = false
 		e.treeWeight = 0
-		if g.ptrs.len() == 1 {
-			// Demote 2 -> 1 back to inline solo so the B+Tree leaf is freed.
+		n := g.ptrs.len()
+		if n == 0 {
+			g.ptrs = nil
+		} else if n == 1 {
 			rem, _ := g.ptrs.min()
 			g.ptrs = nil
 			g.solo = rem
 			rem.treeWeight = 0
-		} else if g.ptrs.len() == 0 {
+		} else if n <= readyGroupSmallDemote {
+			// Demote with hysteresis back to compact sorted slice so the B+Tree
+			// leaf is reclaimed once cardinality shrinks well below promotion.
+			small := make([]*readyEntry, 0, n)
+			g.ptrs.forEach(func(x *readyEntry) bool {
+				small = append(small, x)
+				return true
+			})
 			g.ptrs = nil
+			g.small = small
 		}
 	}
+}
+
+func (g *l4ReadyGroup) selectWeightedSmall(cutoffMS int64, rng *rand.Rand) *readyEntry {
+	var dueW uint64
+	dueN := 0
+	for _, e := range g.small {
+		if e.minAtMS > cutoffMS {
+			break
+		}
+		dueW += uint64(e.treeWeight)
+		dueN++
+	}
+	if dueN <= 1 {
+		return g.small[0]
+	}
+	target := rng.Uint64N(dueW)
+	for i := range dueN - 1 {
+		w := uint64(g.small[i].treeWeight)
+		if target < w {
+			return g.small[i]
+		}
+		target -= w
+	}
+	return g.small[dueN-1]
 }
 
 func (g *l4ReadyGroup) forEachEntry(fn func(*readyEntry) bool) {
 	if g.ptrs != nil {
 		g.ptrs.forEach(fn)
+		return
+	}
+	if len(g.small) > 0 {
+		for _, e := range g.small {
+			if !fn(e) {
+				return
+			}
+		}
 		return
 	}
 	if g.solo != nil {
@@ -331,6 +468,14 @@ func (g *l4ReadyGroup) forEachEntry(fn func(*readyEntry) bool) {
 func (g *l4ReadyGroup) forEachEntryReverse(fn func(*readyEntry) bool) {
 	if g.ptrs != nil {
 		g.ptrs.forEachReverse(fn)
+		return
+	}
+	if len(g.small) > 0 {
+		for i := len(g.small) - 1; i >= 0; i-- {
+			if !fn(g.small[i]) {
+				return
+			}
+		}
 		return
 	}
 	if g.solo != nil {
@@ -991,6 +1136,10 @@ func (h *ReadyHub) refreshGroupWeightsLocked(g *l4ReadyGroup) {
 			e.treeWeight = w
 			return uint64(w)
 		})
+		return
+	}
+	for _, e := range g.small {
+		e.treeWeight = h.entryWeightLocked(e)
 	}
 }
 
@@ -1464,9 +1613,9 @@ func (h *ReadyHub) admitNewEntryLocked(
 	return e, true
 }
 
-// VerifyInvariants checks internal consistency of ReadyHub's two-level scope
-// heap, selectable/deferred eviction max-heaps, per-scope caps, and intrusive
-// rotation queue. Intended for white-box tests and diagnostics.
+// VerifyInvariants checks internal consistency of ReadyHub's weight-augmented
+// B+Trees, selectable/deferred eviction max-heaps, per-scope caps, and
+// intrusive rotation queue. Intended for white-box tests and diagnostics.
 func (h *ReadyHub) VerifyInvariants() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1557,8 +1706,9 @@ func (h *ReadyHub) VerifyInvariants() error {
 			return fmt.Errorf("readyHub: empty l4ReadyGroup %x still indexed", g.l4)
 		}
 		if gLen == 1 {
-			if g.solo == nil || g.ptrs != nil {
-				return fmt.Errorf("readyHub: group %x len=1 must use solo (solo=%v ptrs=%v)", g.l4, g.solo != nil, g.ptrs != nil)
+			if g.solo == nil || g.small != nil || g.ptrs != nil {
+				return fmt.Errorf("readyHub: group %x len=1 must use solo (solo=%v small=%v ptrs=%v)",
+					g.l4, g.solo != nil, g.small != nil, g.ptrs != nil)
 			}
 			e := g.solo
 			if e.ptr.Scope.L4 != g.l4 || !e.selectable || e.indexedMinAtMS != e.minAtMS || e.treeWeight != 0 {
@@ -1571,8 +1721,39 @@ func (h *ReadyHub) VerifyInvariants() error {
 			if cur, ok := h.ready[e.ptr]; !ok || cur != e {
 				return fmt.Errorf("readyHub: group %x solo entry not in ready map", g.l4)
 			}
+		} else if g.small != nil {
+			if g.solo != nil || g.ptrs != nil {
+				return fmt.Errorf("readyHub: group %x small tier must be exclusive (solo=%v ptrs=%v)", g.l4, g.solo != nil, g.ptrs != nil)
+			}
+			if len(g.small) < 2 || len(g.small) > readyGroupSmallMax {
+				return fmt.Errorf("readyHub: group %x small len=%d out of [2,%d]", g.l4, len(g.small), readyGroupSmallMax)
+			}
+			var prevKey readyTreeKey
+			for i, e := range g.small {
+				if e.ptr.Scope.L4 != g.l4 {
+					return fmt.Errorf("readyHub: group %x small[%d] has wrong L4 %x", g.l4, i, e.ptr.Scope.L4)
+				}
+				if !e.selectable || e.indexedMinAtMS != e.minAtMS {
+					return fmt.Errorf("readyHub: group %x small[%d] invalid state (sel=%v idxMin=%d min=%d)",
+						g.l4, i, e.selectable, e.indexedMinAtMS, e.minAtMS)
+				}
+				if i > 0 && !prevKey.less(e.treeKey()) {
+					return fmt.Errorf("readyHub: group %x small order violated at %d", g.l4, i)
+				}
+				prevKey = e.treeKey()
+				wantW := h.entryWeightLocked(e)
+				if e.treeWeight != wantW || e.treeWeight == 0 {
+					return fmt.Errorf("readyHub: group %x small[%d] treeWeight=%d, want %d", g.l4, i, e.treeWeight, wantW)
+				}
+				if e.deferredIdx >= 0 || e.deferredMaxIdx >= 0 || e.scopeDefMaxIdx >= 0 {
+					return fmt.Errorf("readyHub: small selectable entry has deferred idx (%d,%d,%d)", e.deferredIdx, e.deferredMaxIdx, e.scopeDefMaxIdx)
+				}
+				if cur, ok := h.ready[e.ptr]; !ok || cur != e {
+					return fmt.Errorf("readyHub: group %x small[%d] not in ready map", g.l4, i)
+				}
+			}
 		} else {
-			if g.solo != nil || g.ptrs == nil {
+			if g.solo != nil || g.ptrs == nil || g.ptrs.len() <= readyGroupSmallDemote {
 				return fmt.Errorf("readyHub: group %x len=%d must use ptrs tree (solo=%v ptrs=%v)", g.l4, gLen, g.solo != nil, g.ptrs != nil)
 			}
 			if err := g.ptrs.verify(
@@ -1760,10 +1941,14 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 		}
 	case queue.ScopeLevelPointer:
 		if g := h.groups[ptr.Scope.L4]; g != nil {
-			if e, ok := h.ready[ptr]; ok && e.selectable && g.ptrs != nil {
-				if newW := h.entryWeightLocked(e); newW != e.treeWeight {
-					e.treeWeight = newW
-					g.ptrs.updateWeight(e.treeKey(), uint64(newW))
+			if e, ok := h.ready[ptr]; ok && e.selectable {
+				if g.ptrs != nil {
+					if newW := h.entryWeightLocked(e); newW != e.treeWeight {
+						e.treeWeight = newW
+						g.ptrs.updateWeight(e.treeKey(), uint64(newW))
+					}
+				} else if g.small != nil {
+					e.treeWeight = h.entryWeightLocked(e)
 				}
 			}
 			if g.earliestEntry().ptr == ptr {
@@ -1828,8 +2013,13 @@ func (h *ReadyHub) SyncReadyBounded(
 	clear(h.deferredMaxHeap)
 	h.deferredMaxHeap = h.deferredMaxHeap[:0]
 	h.selectableCount = 0
-	if h.peakReadyLen >= readyHubReclaimThreshold && len(events) < h.peakReadyLen/4 {
+	expectedLen := len(events)
+	if maxG := int(h.maxEntries.Load()); maxG > 0 && expectedLen > maxG {
+		expectedLen = maxG
+	}
+	if h.peakReadyLen >= readyHubReclaimThreshold && expectedLen < h.peakReadyLen/4 {
 		h.reclaimEmptyStorageLocked()
+		h.pausedScopes = nil
 	}
 	h.dispatchesSinceRotate = 0
 	h.claimsSinceProbe.Store(0)
@@ -1893,6 +2083,9 @@ func (h *ReadyHub) SyncReadyBounded(
 		if admitted && !e.awaitingConfirm && !resyncing {
 			h.wakeOneLocked()
 		}
+	}
+	if len(h.ready) == 0 {
+		h.reclaimEmptyStorageLocked()
 	}
 
 	if dramOverflowed {
@@ -2414,13 +2607,29 @@ func (h *ReadyHub) WaiterCount() int {
 	return h.waitCount
 }
 
+func wakeAtFromMinMS(minAtMS, lookaheadMS int64) int64 {
+	var nextWakeMS int64
+	if lookaheadMS < 0 && minAtMS > math.MaxInt64+lookaheadMS {
+		nextWakeMS = math.MaxInt64
+	} else if lookaheadMS > 0 && minAtMS < math.MinInt64+lookaheadMS {
+		nextWakeMS = 1
+	} else {
+		nextWakeMS = minAtMS - lookaheadMS
+	}
+	if nextWakeMS <= 0 {
+		nextWakeMS = 1
+	}
+	return nextWakeMS
+}
+
 // SelectNext picks the next due ready pointer and returns the readiness
 // version for ClaimWork. Every rotationDispatchInterval picks, when due
 // candidates from rotating overflow probes are queued, SelectNext dispatches
 // a live rotation candidate directly so overflowed scopes cannot starve under
 // sustained load. Otherwise the first pick in each EarliestDuePickInterval
 // cycle takes the earliest due bucket and the other picks perform O(log G)
-// weighted random selection across all due L4 scopes via the due Fenwick tree.
+// weighted random selection across all due L4 scopes via the weight-augmented
+// B+Tree.
 //
 // When no pointer is currently due, nextWakeMS applies lookaheadMS strictly to
 // future item due times and never to confirmation or transient deferral
@@ -2434,16 +2643,13 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 	}
 
 	earliestDeferralMS := h.releaseExpiredDeferralsLocked(nowMS)
-	cutoffMS := nowMS + lookaheadMS
+	cutoffMS := claimCutoffMS(nowMS, lookaheadMS)
 
 	minG, hasAny := h.groupTree.min()
 	if !hasAny || minG.minAtMS > cutoffMS {
 		var nextWakeMS int64
 		if hasAny {
-			nextWakeMS = minG.minAtMS - lookaheadMS
-			if nextWakeMS <= 0 {
-				nextWakeMS = 1
-			}
+			nextWakeMS = wakeAtFromMinMS(minG.minAtMS, lookaheadMS)
 		}
 		if earliestDeferralMS > 0 && (nextWakeMS == 0 || earliestDeferralMS < nextWakeMS) {
 			nextWakeMS = earliestDeferralMS
@@ -2490,6 +2696,11 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 		h.removeFromRotationQueueLocked(e)
 		return e.ptr, h.entryWeightLocked(e), 0, e.ver, true
 	}
+	if winG.small != nil {
+		chosen := winG.selectWeightedSmall(cutoffMS, h.rng)
+		h.removeFromRotationQueueLocked(chosen)
+		return chosen.ptr, chosen.treeWeight, 0, chosen.ver, true
+	}
 
 	dueW := winG.ptrs.prefixWeight(cutoffMS)
 	chosen := winG.ptrs.findByWeight(h.rng.Uint64N(dueW))
@@ -2505,7 +2716,7 @@ func (h *ReadyHub) HasDueWork(nowMS, lookaheadMS int64) bool {
 	if h.closed.Load() || h.resyncing.Load() {
 		return false
 	}
-	return h.hasDueWorkLocked(nowMS + lookaheadMS)
+	return h.hasDueWorkLocked(claimCutoffMS(nowMS, lookaheadMS))
 }
 
 // WakeOne wakes the oldest sleeping WaitForReady* caller, if any.
@@ -2758,7 +2969,7 @@ func (h *ReadyHub) HasPendingExternalProbeAt(nowMS, lookaheadMS int64) bool {
 	if h.externalGen.Load() != h.probedExternalGen.Load() {
 		return true
 	}
-	if nextAt := h.nextExternalProbeAtMS.Load(); nextAt > 0 && nowMS+lookaheadMS >= nextAt {
+	if nextAt := h.nextExternalProbeAtMS.Load(); nextAt > 0 && claimCutoffMS(nowMS, lookaheadMS) >= nextAt {
 		return true
 	}
 	if nextConfirm := h.nextExternalConfirmAtMS.Load(); nextConfirm > 0 && nowMS >= nextConfirm {
@@ -2961,7 +3172,7 @@ func (h *ReadyHub) waitForReadyWithAbortAt(
 	if cur := h.clock.NowMS(); cur > nowMS {
 		nowMS = cur
 	}
-	if !h.resyncing.Load() && h.hasDueWorkLocked(nowMS+lookaheadMS) {
+	if !h.resyncing.Load() && h.hasDueWorkLocked(claimCutoffMS(nowMS, lookaheadMS)) {
 		h.mu.Unlock()
 		return nil
 	}

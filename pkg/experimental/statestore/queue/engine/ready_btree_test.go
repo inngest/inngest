@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -199,11 +200,11 @@ func TestReadyWeightTree_StressInsertDeleteBorrowMergeToEmpty(t *testing.T) {
 	var tr readyWeightTree[*btTestItem]
 	rng := rand.New(rand.NewPCG(0x12345678, 0x9abcdef0))
 
-	live := make(map[readyTreeKey]*btTestItem)
+	// Maintain a deterministic slice of live items (no Go map iteration nondeterminism).
+	var live []*btTestItem
 	keyFn := func(x *btTestItem) readyTreeKey { return x.key }
 	wFn := func(x *btTestItem) uint64 { return x.w }
 
-	// Phase 1: Grow to > 3,000 items (height 3) with mixed random ops.
 	for step := range 6000 {
 		op := rng.IntN(100)
 		switch {
@@ -214,26 +215,23 @@ func TestReadyWeightTree_StressInsertDeleteBorrowMergeToEmpty(t *testing.T) {
 				lo:    uint64(step + 1),
 			}
 			it := &btTestItem{key: k, w: uint64(1 + rng.IntN(1000))}
-			live[k] = it
+			live = append(live, it)
 			tr.insert(k, it, it.w)
 		case op < 80:
-			// Update random live entry weight.
-			for k, it := range live {
-				it.w = uint64(1 + rng.IntN(1000))
-				if !tr.updateWeight(k, it.w) {
-					t.Fatalf("step %d: updateWeight failed for live key", step)
-				}
-				break
+			idx := rng.IntN(len(live))
+			it := live[idx]
+			it.w = uint64(1 + rng.IntN(1000))
+			if !tr.updateWeight(it.key, it.w) {
+				t.Fatalf("step %d: updateWeight failed for live key", step)
 			}
 		default:
-			// Delete random live entry.
-			for k := range live {
-				if !tr.delete(k) {
-					t.Fatalf("step %d: delete failed for live key", step)
-				}
-				delete(live, k)
-				break
+			idx := rng.IntN(len(live))
+			it := live[idx]
+			if !tr.delete(it.key) {
+				t.Fatalf("step %d: delete failed for live key", step)
 			}
+			live[idx] = live[len(live)-1]
+			live = live[:len(live)-1]
 		}
 
 		if step%250 == 0 {
@@ -248,45 +246,214 @@ func TestReadyWeightTree_StressInsertDeleteBorrowMergeToEmpty(t *testing.T) {
 			if gotPW != wantPW {
 				t.Fatalf("step %d: prefixWeight(%d)=%d, want %d", step, cutoff, gotPW, wantPW)
 			}
+			if gotPW > 0 {
+				picked := tr.findByWeight(rng.Uint64N(gotPW))
+				if picked.key.minAt > cutoff {
+					t.Fatalf("step %d: findByWeight returned minAt=%d > cutoff=%d", step, picked.key.minAt, cutoff)
+				}
+			}
 			if err := tr.verify(keyFn, wFn); err != nil {
 				t.Fatalf("step %d: verify: %v", step, err)
 			}
 		}
 	}
 
-	// Phase 2: Drain completely to 0 (exercises leaf borrows, internal borrows, merges, and root collapse).
-	var keys []readyTreeKey
-	for k := range live {
-		keys = append(keys, k)
-	}
-	// Delete alternating from front, back, and middle to stress every rebalance branch.
-	i := 0
-	for len(keys) > 0 {
+	// Drain completely to 0 exercising front, back, and middle deletes + queries during drain.
+	for i := 0; len(live) > 0; i++ {
 		var pick int
 		switch i % 3 {
 		case 0:
 			pick = 0
 		case 1:
-			pick = len(keys) - 1
+			pick = len(live) - 1
 		default:
-			pick = len(keys) / 2
+			pick = len(live) / 2
 		}
-		k := keys[pick]
-		keys[pick] = keys[len(keys)-1]
-		keys = keys[:len(keys)-1]
-		if !tr.delete(k) {
+		it := live[pick]
+		live[pick] = live[len(live)-1]
+		live = live[:len(live)-1]
+		if !tr.delete(it.key) {
 			t.Fatalf("drain step %d: delete failed", i)
 		}
-		delete(live, k)
-		if i%200 == 0 || len(keys) < 40 {
+		if i%200 == 0 || len(live) < 40 {
+			if len(live) > 0 {
+				minIt, okMin := tr.min()
+				maxIt, okMax := tr.max()
+				if !okMin || !okMax || minIt.key.minAt > maxIt.key.minAt {
+					t.Fatalf("drain step %d: invalid min/max (%v,%v)", i, okMin, okMax)
+				}
+				midCutoff := minIt.key.minAt + (maxIt.key.minAt-minIt.key.minAt)/2
+				pw := tr.prefixWeight(midCutoff)
+				if pw == 0 {
+					t.Fatalf("drain step %d: expected non-zero prefixWeight at %d", i, midCutoff)
+				}
+				if got := tr.findByWeight(pw - 1); got.key.minAt > midCutoff {
+					t.Fatalf("drain step %d: findByWeight returned minAt=%d > %d", i, got.key.minAt, midCutoff)
+				}
+			}
 			if err := tr.verify(keyFn, wFn); err != nil {
-				t.Fatalf("drain step %d (rem=%d): verify: %v", i, len(keys), err)
+				t.Fatalf("drain step %d (rem=%d): verify: %v", i, len(live), err)
 			}
 		}
-		i++
 	}
 
 	if tr.len() != 0 || tr.rootLeaf != nil || tr.rootInternal != nil || tr.leftmost != nil || tr.rightmost != nil {
 		t.Fatalf("tree not fully empty after drain: len=%d", tr.len())
+	}
+}
+
+// TestReadyWeightTree_Height4SplitBorrowMergeAndAdversarialPatterns explicitly
+// exercises height >= 4 internal-internal splits, borrows, merges, root
+// collapse, and refreshInternalWeights across front-only, back-only, and
+// deterministic random drains.
+func TestReadyWeightTree_Height4SplitBorrowMergeAndAdversarialPatterns(t *testing.T) {
+	const N = 30_000 // guarantees height 4 with fanout 32
+	keyFn := func(x *btTestItem) readyTreeKey { return x.key }
+	wFn := func(x *btTestItem) uint64 { return x.w }
+
+	for _, drainMode := range []string{"front_only", "back_only", "random"} {
+		t.Run(drainMode, func(t *testing.T) {
+			var tr readyWeightTree[*btTestItem]
+			rng := rand.New(rand.NewPCG(0x4444_0001, uint64(len(drainMode))))
+
+			items := make([]*btTestItem, N)
+			for i := range N {
+				var minAt int64
+				switch drainMode {
+				case "front_only":
+					minAt = int64(i / 10) // ascending with ties
+				case "back_only":
+					minAt = int64((N - i) / 10) // descending with ties
+				default:
+					minAt = int64(rng.IntN(500) * 10)
+				}
+				it := &btTestItem{
+					key: readyTreeKey{minAt: minAt, hi: rng.Uint64(), lo: uint64(i + 1)},
+					w:   uint64(10 + (i % 200)),
+				}
+				items[i] = it
+				tr.insert(it.key, it, it.w)
+			}
+
+			// Assert height >= 4 so !childIsLeaf internal-internal paths are genuinely exercised.
+			if tr.rootInternal == nil || tr.rootInternal.childIsLeaf {
+				t.Fatalf("expected height >= 4 rootInternal, got rootInternal=%v childIsLeaf=%v",
+					tr.rootInternal != nil, tr.rootInternal != nil && tr.rootInternal.childIsLeaf)
+			}
+			child0 := tr.rootInternal.intChildren[0]
+			if child0 == nil || child0.childIsLeaf {
+				t.Fatalf("expected height >= 4 (root->internal->internal->leaf), got height 3")
+			}
+
+			// Exercise refreshInternalWeights through !childIsLeaf recursion.
+			for _, it := range items {
+				it.w += 7
+			}
+			tr.refreshWeights(func(it *btTestItem) uint64 { return it.w })
+
+			if err := tr.verify(keyFn, wFn); err != nil {
+				t.Fatalf("height-4 verify after insert+refresh: %v", err)
+			}
+
+			// Verify prefixWeight & findByWeight at height 4.
+			minIt, _ := tr.min()
+			maxIt, _ := tr.max()
+			midCutoff := minIt.key.minAt + (maxIt.key.minAt-minIt.key.minAt)/2
+			var wantMid uint64
+			for _, it := range items {
+				if it.key.minAt <= midCutoff {
+					wantMid += it.w
+				}
+			}
+			if gotMid := tr.prefixWeight(midCutoff); gotMid != wantMid {
+				t.Fatalf("height-4 prefixWeight(%d)=%d, want %d", midCutoff, gotMid, wantMid)
+			}
+			if wantMid > 0 {
+				if p := tr.findByWeight(0); p != minIt {
+					t.Fatalf("findByWeight(0) mismatch at height 4")
+				}
+				if p := tr.findByWeight(wantMid - 1); p.key.minAt > midCutoff {
+					t.Fatalf("findByWeight(wantMid-1) returned minAt=%d > %d", p.key.minAt, midCutoff)
+				}
+			}
+
+			// Drain all N entries to 0 in the chosen adversarial order.
+			if drainMode == "random" {
+				rng.Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] })
+			}
+			for step := range N {
+				var target *btTestItem
+				switch drainMode {
+				case "front_only":
+					target, _ = tr.min()
+				case "back_only":
+					target, _ = tr.max()
+				default:
+					target = items[step]
+				}
+				if !tr.delete(target.key) {
+					t.Fatalf("%s step %d: delete failed", drainMode, step)
+				}
+				if step == 5_000 || step == 15_000 || step == 25_000 || step == N-1 {
+					if err := tr.verify(keyFn, wFn); err != nil {
+						t.Fatalf("%s step %d: verify failed: %v", drainMode, step, err)
+					}
+				}
+			}
+			if tr.len() != 0 || tr.rootLeaf != nil || tr.rootInternal != nil || tr.leftmost != nil || tr.rightmost != nil {
+				t.Fatalf("%s: tree not cleanly empty after draining %d entries", drainMode, N)
+			}
+		})
+	}
+}
+
+func TestReadyWeightTree_EdgeCasesAndExtremeKeys(t *testing.T) {
+	var tr readyWeightTree[*btTestItem]
+
+	// Empty tree guards (must never panic).
+	if got := tr.findByWeight(0); got != nil {
+		t.Fatalf("empty findByWeight(0) = %v, want nil", got)
+	}
+	if tr.delete(readyTreeKey{minAt: 1, hi: 1, lo: 1}) {
+		t.Fatal("delete on empty tree returned true")
+	}
+	if tr.updateWeight(readyTreeKey{minAt: 1, hi: 1, lo: 1}, 10) {
+		t.Fatal("updateWeight on empty tree returned true")
+	}
+
+	// Extreme int64 keys: math.MinInt64 and math.MaxInt64.
+	itMin := &btTestItem{key: readyTreeKey{minAt: math.MinInt64, hi: 0, lo: 1}, w: 100}
+	itZero := &btTestItem{key: readyTreeKey{minAt: 0, hi: 5, lo: 2}, w: 200}
+	itMax := &btTestItem{key: readyTreeKey{minAt: math.MaxInt64, hi: math.MaxUint64, lo: math.MaxUint64}, w: 300}
+	tr.insert(itMax.key, itMax, itMax.w)
+	tr.insert(itMin.key, itMin, itMin.w)
+	tr.insert(itZero.key, itZero, itZero.w)
+
+	// Non-existent delete/update and zero-diff updateWeight.
+	if tr.delete(readyTreeKey{minAt: 123, hi: 9, lo: 9}) {
+		t.Fatal("delete of missing key returned true")
+	}
+	if tr.updateWeight(readyTreeKey{minAt: 123, hi: 9, lo: 9}, 50) {
+		t.Fatal("updateWeight of missing key returned true")
+	}
+	if !tr.updateWeight(itZero.key, itZero.w) {
+		t.Fatal("zero-diff updateWeight returned false")
+	}
+
+	if got := tr.prefixWeight(math.MinInt64); got != 100 {
+		t.Fatalf("prefixWeight(MinInt64) = %d, want 100", got)
+	}
+	if got := tr.prefixWeight(0); got != 300 {
+		t.Fatalf("prefixWeight(0) = %d, want 300", got)
+	}
+	if got := tr.prefixWeight(math.MaxInt64); got != 600 {
+		t.Fatalf("prefixWeight(MaxInt64) = %d, want 600", got)
+	}
+	// Out-of-range target must clamp cleanly without uint64 underflow panic.
+	if got := tr.findByWeight(math.MaxUint64); got != itMax {
+		t.Fatalf("findByWeight(MaxUint64) = %v, want itMax", got)
+	}
+	if err := tr.verify(func(x *btTestItem) readyTreeKey { return x.key }, func(x *btTestItem) uint64 { return x.w }); err != nil {
+		t.Fatalf("verify extreme keys: %v", err)
 	}
 }

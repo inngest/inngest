@@ -1909,65 +1909,247 @@ func TestReadyHub_SoloToTreeTransitionsAndPrefixCache(t *testing.T) {
 	defer hub.Close()
 
 	nowMS := clk.NowMS()
-	p1 := testReadyHubPtrID(99, 1)
-	p2 := testReadyHubPtrID(99, 2)
-	p3 := testReadyHubPtrID(99, 3)
-	l4 := p1.Scope.L4
+	ptr := func(b uint64) queue.PointerKey { return testReadyHubPtrID(99, b) }
+	l4 := ptr(1).Scope.L4
 
-	// 1 entry -> solo mode (ptrs == nil).
-	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p1, MinAtMS: nowMS, Count: 1, Priority: 100})
+	// 1 entry -> solo mode (small == nil, ptrs == nil).
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: ptr(1), MinAtMS: nowMS, Count: 1, Priority: 100})
 	hub.mu.Lock()
 	g := hub.groups[l4]
-	if g.solo == nil || g.ptrs != nil {
+	if g.solo == nil || g.small != nil || g.ptrs != nil {
 		hub.mu.Unlock()
-		t.Fatalf("1 entry: want solo != nil && ptrs == nil, got solo=%v ptrs=%v", g.solo != nil, g.ptrs != nil)
+		t.Fatalf("1 entry: want solo only, got solo=%v small=%v ptrs=%v", g.solo != nil, g.small != nil, g.ptrs != nil)
 	}
 	hub.mu.Unlock()
 	if err := hub.VerifyInvariants(); err != nil {
 		t.Fatalf("VerifyInvariants 1 entry: %v", err)
 	}
 
-	// 1 -> 2: upgrades to inner B+Tree; add a 3rd future entry so cutoff=nowMS exercises prefixWeight cache.
-	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p2, MinAtMS: nowMS, Count: 1, Priority: 300})
-	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p3, MinAtMS: nowMS + 500, Count: 1, Priority: 200})
+	// 1 -> 2..8: compact sorted small slice (no B+Tree leaf allocation!).
+	for b := uint64(2); b <= readyGroupSmallMax; b++ {
+		minAt := nowMS
+		if b == readyGroupSmallMax {
+			minAt = nowMS + 500 // 1 future entry to keep cutoff strictly inside
+		}
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: ptr(b), MinAtMS: minAt, Count: 1, Priority: uint16(100 + b*10)})
+	}
 	hub.mu.Lock()
-	if g.solo != nil || g.ptrs == nil || g.ptrs.prefixWeight(nowMS) != 400 {
+	if g.solo != nil || len(g.small) != readyGroupSmallMax || g.ptrs != nil {
 		hub.mu.Unlock()
-		t.Fatalf("3 entries: want ptrs with prefixWeight(nowMS)=400")
+		t.Fatalf("8 entries: want small tier len=%d, got solo=%v small=%d ptrs=%v",
+			readyGroupSmallMax, g.solo != nil, len(g.small), g.ptrs != nil)
 	}
 	hub.mu.Unlock()
-
-	// Prime weighted selection at cutoff=nowMS (populates inner prefixWeight cache).
-	for range 8 {
-		ptr, _, _, _, ok := hub.SelectNext(nowMS, 0)
-		if !ok || ptr == p3 {
-			t.Fatalf("SelectNext(nowMS) selected future p3 or failed: ptr=%+v ok=%v", ptr, ok)
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants small tier: %v", err)
+	}
+	// Weighted selection in small tier must never pick the future bucket.
+	for range 32 {
+		got, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok || got == ptr(readyGroupSmallMax) {
+			t.Fatalf("small tier SelectNext picked future or failed: got=%+v ok=%v", got, ok)
 		}
 	}
 
-	// Drain 3 -> 2 -> 1: must demote cleanly back to solo (ptrs == nil).
-	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: p2})
-	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: p3})
+	// 8 -> 9: promotes to inner B+Tree (small == nil, ptrs != nil).
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: ptr(9), MinAtMS: nowMS, Count: 1, Priority: 300})
 	hub.mu.Lock()
-	if g.solo == nil || g.solo.ptr != p1 || g.ptrs != nil {
+	if g.solo != nil || g.small != nil || g.ptrs == nil || g.ptrs.len() != 9 {
 		hub.mu.Unlock()
-		t.Fatalf("after 3->1 demotion: want solo=p1 && ptrs==nil, got solo=%v ptrs=%v", g.solo, g.ptrs != nil)
+		t.Fatalf("9 entries: want ptrs B+Tree len=9")
+	}
+	hub.mu.Unlock()
+
+	// Run weighted SelectNext at cutoff=nowMS -> MUST populate g.ptrs prefixWeight cache!
+	for range 8 {
+		got, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok || got == ptr(readyGroupSmallMax) {
+			t.Fatalf("ptrs tier SelectNext picked future or failed: got=%+v ok=%v", got, ok)
+		}
+	}
+	hub.mu.Lock()
+	if !g.ptrs.hasCachedPrefix || g.ptrs.cachedCutoffMS != nowMS {
+		hub.mu.Unlock()
+		t.Fatalf("expected g.ptrs prefixWeight cache populated at cutoff=%d (has=%v cut=%d)",
+			nowMS, g.ptrs.hasCachedPrefix, g.ptrs.cachedCutoffMS)
+	}
+	hub.mu.Unlock()
+
+	// Mutating an entry's priority/timestamp via OnReadyEvent MUST invalidate the inner prefix cache!
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: ptr(2), MinAtMS: nowMS, Count: 1, Priority: 777})
+	hub.mu.Lock()
+	if g.ptrs.hasCachedPrefix {
+		hub.mu.Unlock()
+		t.Fatal("OnReadyEvent weight update did not invalidate inner g.ptrs prefixWeight cache")
 	}
 	hub.mu.Unlock()
 	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after 3->1: %v", err)
+		t.Fatalf("VerifyInvariants after ptrs weight update: %v", err)
 	}
 
-	// Re-upgrade 1 -> 2 with fresh weights and verify exact prefixWeight & VerifyInvariants.
-	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p2, MinAtMS: nowMS, Count: 1, Priority: 500})
+	// Drain 9 -> 5 (above readyGroupSmallDemote=4): hysteresis keeps ptrs tier!
+	for b := uint64(9); b >= 6; b-- {
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr(b)})
+	}
 	hub.mu.Lock()
-	if g.solo != nil || g.ptrs == nil || g.ptrs.prefixWeight(nowMS) != 600 {
+	if g.ptrs == nil || g.small != nil || g.solo != nil || g.ptrs.len() != 5 {
 		hub.mu.Unlock()
-		t.Fatalf("after re-upgrade 1->2: want ptrs with prefixWeight(nowMS)=600")
+		t.Fatalf("at 5 entries: hysteresis should keep ptrs tier (ptrs=%v small=%v solo=%v)", g.ptrs != nil, g.small != nil, g.solo != nil)
+	}
+	hub.mu.Unlock()
+
+	// Drain 5 -> 4 (<= readyGroupSmallDemote): demotes cleanly to small tier!
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr(5)})
+	hub.mu.Lock()
+	if g.ptrs != nil || len(g.small) != 4 || g.solo != nil {
+		hub.mu.Unlock()
+		t.Fatalf("at 4 entries: expected demotion to small tier (ptrs=%v small=%d solo=%v)", g.ptrs != nil, len(g.small), g.solo != nil)
 	}
 	hub.mu.Unlock()
 	if err := hub.VerifyInvariants(); err != nil {
-		t.Fatalf("VerifyInvariants after re-upgrade 1->2: %v", err)
+		t.Fatalf("VerifyInvariants after demote to small: %v", err)
+	}
+
+	// Drain 4 -> 1: demotes cleanly back to solo!
+	for b := uint64(4); b >= 2; b-- {
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr(b)})
+	}
+	hub.mu.Lock()
+	if g.solo == nil || g.solo.ptr != ptr(1) || g.small != nil || g.ptrs != nil {
+		hub.mu.Unlock()
+		t.Fatalf("at 1 entry: expected solo=ptr(1), got solo=%v small=%v ptrs=%v", g.solo, g.small != nil, g.ptrs != nil)
+	}
+	hub.mu.Unlock()
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after demote to solo: %v", err)
+	}
+}
+
+func TestReadyHub_LookaheadInt64OverflowSafety(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 16, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+
+	nowMS := clk.NowMS()
+	pDue := testReadyHubPtrID(1, 1)
+	pFar := testReadyHubPtrID(2, 1)
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: pDue, MinAtMS: nowMS, Count: 1, Priority: 100})
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: pFar, MinAtMS: math.MaxInt64, Count: 1, Priority: 100})
+
+	// Huge positive lookahead must saturate to MaxInt64, not wrap negative.
+	if !hub.HasDueWork(nowMS, math.MaxInt64) {
+		t.Fatal("HasDueWork(nowMS, MaxInt64) wrapped negative")
+	}
+	if _, _, _, _, ok := hub.SelectNext(nowMS, math.MaxInt64); !ok {
+		t.Fatal("SelectNext(nowMS, MaxInt64) wrapped negative and returned ok=false")
+	}
+
+	// Negative lookahead against MinInt64+10 must saturate to MinInt64, not wrap positive.
+	if hub.HasDueWork(math.MinInt64+10, -100) {
+		t.Fatal("HasDueWork(MinInt64+10, -100) wrapped positive")
+	}
+	if _, _, _, _, ok := hub.SelectNext(math.MinInt64+10, -100); ok {
+		t.Fatal("SelectNext(MinInt64+10, -100) wrapped positive and selected future work")
+	}
+
+	// Remove pDue so only pFar (MaxInt64) remains; negative lookahead must not overflow nextWakeMS to 1.
+	hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: pDue})
+	_, _, nextWake, _, ok := hub.SelectNext(nowMS, -500)
+	if ok || nextWake != math.MaxInt64 {
+		t.Fatalf("SelectNext(nowMS, -500) with MaxInt64 item = (ok=%v, nextWake=%d), want (false, MaxInt64)", ok, nextWake)
+	}
+}
+
+func TestReadyHub_MultiLeafRotationScopeEvictionAndSimClockRetreat(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 17, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	const scopeLimit = 64 // > readyBTMaxLeaf (32), forces multi-leaf inner B+Tree
+	hub := NewReadyHubWithOptions(ReadyHubOptions{
+		Clock:              clk,
+		ScopeCap:           4,
+		MaxEntriesPerScope: scopeLimit,
+	})
+	defer hub.Close()
+
+	nowMS := clk.NowMS()
+	l4 := testReadyHubPtrID(77, 1).Scope.L4
+
+	// Fill scope 77 to cap (64 buckets across timestamps nowMS+10..nowMS+640).
+	for b := uint64(1); b <= scopeLimit; b++ {
+		hub.OnReadyEvent(queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  testReadyHubPtrID(77, b),
+			MinAtMS:  nowMS + int64(b*10),
+			Count:    1,
+			Priority: 100,
+		})
+	}
+	hub.mu.Lock()
+	g := hub.groups[l4]
+	if g.ptrs == nil || g.ptrs.rootInternal == nil {
+		hub.mu.Unlock()
+		t.Fatal("expected multi-leaf inner B+Tree for 64-bucket scope")
+	}
+	hub.mu.Unlock()
+
+	// Rotating admission of due candidates at scope cap must walk multi-leaf inner B+Tree
+	// in reverse order, protect inRotationQueue entries, and evict latest non-rotation entries.
+	rotEvents := make([]queue.ReadyEvent, 8)
+	for i := range rotEvents {
+		rotEvents[i] = queue.ReadyEvent{
+			Kind:     queue.ReadyEventReady,
+			Pointer:  testReadyHubPtrID(77, uint64(1000+i)),
+			MinAtMS:  nowMS + int64(500+i), // earlier than latest entries (+570..+640)
+			Count:    1,
+			Priority: 100,
+		}
+	}
+	if seeded := hub.SeedOverflowReady(rotEvents, true, nowMS+600); seeded != len(rotEvents) {
+		t.Fatalf("SeedOverflowReady seeded=%d, want %d", seeded, len(rotEvents))
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after multi-leaf rotate seed: %v", err)
+	}
+
+	// Non-rotating admission of an earlier entry must skip the rotating entries near the tail
+	// and evict the latest non-rotating entry across leaf boundaries.
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:     queue.ReadyEventReady,
+		Pointer:  testReadyHubPtrID(77, 2000),
+		MinAtMS:  nowMS + 5,
+		Count:    1,
+		Priority: 100,
+	})
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants after non-rotating eviction skipping rotation entries: %v", err)
+	}
+	hub.mu.Lock()
+	for i := range rotEvents {
+		e, ok := hub.ready[rotEvents[i].Pointer]
+		if !ok || !e.inRotationQueue {
+			hub.mu.Unlock()
+			t.Fatalf("rotating entry %d was evicted by non-rotating arrival", i)
+		}
+	}
+	hub.mu.Unlock()
+
+	// Exercise SimClock jump forward and retreat backward across multi-leaf inner B+Tree.
+	for _, cut := range []int64{nowMS + 600, nowMS + 100, nowMS + 350, nowMS + 50, nowMS} {
+		for range 10 {
+			ptr, _, _, _, ok := hub.SelectNext(cut, 0)
+			if ok {
+				hub.mu.Lock()
+				minAt := hub.ready[ptr].minAtMS
+				hub.mu.Unlock()
+				if minAt > cut {
+					t.Fatalf("SelectNext(%d) returned entry with minAt=%d", cut, minAt)
+				}
+			}
+		}
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants after cutoff=%d: %v", cut, err)
+		}
 	}
 }
 

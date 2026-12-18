@@ -43,7 +43,7 @@ func (a readyTreeKey) eq(b readyTreeKey) bool {
 	return a.minAt == b.minAt && a.hi == b.hi && a.lo == b.lo
 }
 
-type readyBTLeaf[V any] struct {
+type readyBTLeaf[V comparable] struct {
 	n           int
 	totalWeight uint64
 	prev        *readyBTLeaf[V]
@@ -56,7 +56,7 @@ type readyBTLeaf[V any] struct {
 	vals   [readyBTMaxLeaf]V
 }
 
-type readyBTInternal[V any] struct {
+type readyBTInternal[V comparable] struct {
 	childIsLeaf bool
 	n           int
 	totalWeight uint64
@@ -75,7 +75,7 @@ type readyBTInternal[V any] struct {
 // weight sum, enabling O(log N) prefixWeight(cutoffMS), O(log N) weighted
 // sampling over due entries with zero cutoff-transition transfers, O(1)
 // min/max lookups, and O(1)/step forward/reverse leaf scans.
-type readyWeightTree[V any] struct {
+type readyWeightTree[V comparable] struct {
 	rootLeaf     *readyBTLeaf[V]
 	rootInternal *readyBTInternal[V]
 	leftmost     *readyBTLeaf[V]
@@ -135,11 +135,11 @@ func (t *readyWeightTree[V]) clear() {
 	t.bumpVer()
 }
 
-func leafMinKey[V any](lf *readyBTLeaf[V]) readyTreeKey {
+func leafMinKey[V comparable](lf *readyBTLeaf[V]) readyTreeKey {
 	return readyTreeKey{minAt: lf.minAt[0], hi: lf.hi[0], lo: lf.lo[0]}
 }
 
-func internalMinKey[V any](nd *readyBTInternal[V]) readyTreeKey {
+func internalMinKey[V comparable](nd *readyBTInternal[V]) readyTreeKey {
 	cur := nd
 	for !cur.childIsLeaf {
 		cur = cur.intChildren[0]
@@ -147,7 +147,7 @@ func internalMinKey[V any](nd *readyBTInternal[V]) readyTreeKey {
 	return leafMinKey(cur.leafChildren[0])
 }
 
-func leafSearch[V any](lf *readyBTLeaf[V], k readyTreeKey) int {
+func leafSearch[V comparable](lf *readyBTLeaf[V], k readyTreeKey) int {
 	lo, hi := 0, lf.n
 	for lo < hi {
 		mid := (lo + hi) >> 1
@@ -161,7 +161,7 @@ func leafSearch[V any](lf *readyBTLeaf[V], k readyTreeKey) int {
 	return lo
 }
 
-func internalSearch[V any](nd *readyBTInternal[V], k readyTreeKey) int {
+func internalSearch[V comparable](nd *readyBTInternal[V], k readyTreeKey) int {
 	lo, hi := 0, nd.n-1
 	for lo < hi {
 		mid := (lo + hi) >> 1
@@ -591,7 +591,7 @@ func (t *readyWeightTree[V]) delete(k readyTreeKey) bool {
 	return true
 }
 
-func deleteFromLeaf[V any](lf *readyBTLeaf[V], k readyTreeKey) bool {
+func deleteFromLeaf[V comparable](lf *readyBTLeaf[V], k readyTreeKey) bool {
 	pos := leafSearch(lf, k)
 	if pos >= lf.n || lf.minAt[pos] != k.minAt || lf.hi[pos] != k.hi || lf.lo[pos] != k.lo {
 		return false
@@ -943,6 +943,10 @@ func (t *readyWeightTree[V]) prefixWeight(cutoffMS int64) uint64 {
 // from [0, prefixWeight(cutoffMS)) and all weights are >= 1, the returned
 // entry is guaranteed to have key.minAt <= cutoffMS.
 func (t *readyWeightTree[V]) findByWeight(target uint64) V {
+	if t.count == 0 {
+		var zero V
+		return zero
+	}
 	var lf *readyBTLeaf[V]
 	if t.rootLeaf != nil {
 		lf = t.rootLeaf
@@ -950,7 +954,7 @@ func (t *readyWeightTree[V]) findByWeight(target uint64) V {
 		cur := t.rootInternal
 		for {
 			idx := cur.n - 1
-			for i := range cur.n {
+			for i := range cur.n - 1 {
 				w := cur.childWeight[i]
 				if target < w {
 					idx = i
@@ -965,7 +969,7 @@ func (t *readyWeightTree[V]) findByWeight(target uint64) V {
 			cur = cur.intChildren[idx]
 		}
 	}
-	for i := range lf.n {
+	for i := range lf.n - 1 {
 		w := lf.weight[i]
 		if target < w {
 			return lf.vals[i]
@@ -990,7 +994,7 @@ func (t *readyWeightTree[V]) refreshWeights(fn func(V) uint64) {
 	t.bumpVer()
 }
 
-func refreshLeafWeights[V any](lf *readyBTLeaf[V], fn func(V) uint64) uint64 {
+func refreshLeafWeights[V comparable](lf *readyBTLeaf[V], fn func(V) uint64) uint64 {
 	var sum uint64
 	for i := range lf.n {
 		w := fn(lf.vals[i])
@@ -1001,7 +1005,7 @@ func refreshLeafWeights[V any](lf *readyBTLeaf[V], fn func(V) uint64) uint64 {
 	return sum
 }
 
-func refreshInternalWeights[V any](nd *readyBTInternal[V], fn func(V) uint64) uint64 {
+func refreshInternalWeights[V comparable](nd *readyBTInternal[V], fn func(V) uint64) uint64 {
 	var sum uint64
 	if nd.childIsLeaf {
 		for i := range nd.n {
@@ -1133,6 +1137,12 @@ func (t *readyWeightTree[V]) verify(wantKey func(V) readyTreeKey, wantWeight fun
 		if sum != lf.totalWeight {
 			return 0, readyTreeKey{}, fmt.Errorf("readyWeightTree: leaf totalWeight=%d, want %d", lf.totalWeight, sum)
 		}
+		var zero V
+		for i := lf.n; i < readyBTMaxLeaf; i++ {
+			if lf.vals[i] != zero {
+				return 0, readyTreeKey{}, fmt.Errorf("readyWeightTree: leaf unused slot %d retains non-zero value", i)
+			}
+		}
 		leaves = append(leaves, lf)
 		return sum, leafMinKey(lf), nil
 	}
@@ -1189,6 +1199,23 @@ func (t *readyWeightTree[V]) verify(wantKey func(V) readyTreeKey, wantWeight fun
 		}
 		if sum != nd.totalWeight {
 			return 0, readyTreeKey{}, 0, fmt.Errorf("readyWeightTree: internal totalWeight=%d, want %d", nd.totalWeight, sum)
+		}
+		for i := range readyBTMaxInternal {
+			if nd.childIsLeaf {
+				if nd.intChildren[i] != nil {
+					return 0, readyTreeKey{}, 0, fmt.Errorf("readyWeightTree: leaf-parent internal retains intChildren[%d]", i)
+				}
+				if i >= nd.n && nd.leafChildren[i] != nil {
+					return 0, readyTreeKey{}, 0, fmt.Errorf("readyWeightTree: internal unused leafChildren[%d] non-nil", i)
+				}
+			} else {
+				if nd.leafChildren[i] != nil {
+					return 0, readyTreeKey{}, 0, fmt.Errorf("readyWeightTree: internal-parent retains leafChildren[%d]", i)
+				}
+				if i >= nd.n && nd.intChildren[i] != nil {
+					return 0, readyTreeKey{}, 0, fmt.Errorf("readyWeightTree: internal unused intChildren[%d] non-nil", i)
+				}
+			}
 		}
 		return sum, firstKey, leafDepth, nil
 	}
