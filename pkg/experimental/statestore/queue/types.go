@@ -55,6 +55,23 @@ type ScopePath struct {
 	L4 [16]byte
 }
 
+// ScopeFilter restricts scoped ReadyHub selection or waits to a single L1..L4
+// scope node. A zero Level represents an unfiltered global selector.
+type ScopeFilter struct {
+	Level   uint8
+	ScopeID [16]byte
+}
+
+// IsZero reports whether the filter is unset (global / unfiltered).
+func (f ScopeFilter) IsZero() bool {
+	return f.Level == 0
+}
+
+// Valid reports whether f selects a supported hierarchy level (L1..L4).
+func (f ScopeFilter) Valid() bool {
+	return f.Level >= ScopeLevelL1 && f.Level <= ScopeLevelL4
+}
+
 // PointerKey is a fixed-size, pointer-free, stack-allocated, comparable queue
 // pointer identifier.
 type PointerKey struct {
