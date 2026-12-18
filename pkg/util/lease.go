@@ -25,29 +25,39 @@ func Lease(
 		}
 
 		cancelCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
+		renewDone := make(chan struct{})
 
 		go func() {
+			defer close(renewDone)
 			for {
 				select {
 				case <-cancelCtx.Done():
 					// Stop renewing the lease.
 					return
 				case <-time.After(interval):
-					if leaseID, err = renew(ctx, leaseID); err != nil {
-						// cancel the ctx, as the lease failed.
+					renewed, err := renew(ctx, leaseID)
+					if err != nil {
+						// cancel the ctx, as the lease failed.  Keep the lease ID
+						// we hold: a failed renewal's ID was never stored.
 						cancel()
 						logger.StdlibLogger(ctx).Error(
 							"failed to renew lease",
 							"error", err,
 							"lease_operation", name,
 						)
+						return
 					}
+					leaseID = renewed
 				}
 			}
 		}()
 
 		defer func() {
+			// Stop renewing before revoking, so that no renewal runs during the
+			// revoke and the revoke uses the latest lease ID.
+			cancel()
+			<-renewDone
+
 			if err := revoke(ctx, leaseID); err != nil {
 				logger.StdlibLogger(ctx).Warn(
 					"failed to revoke lease",
