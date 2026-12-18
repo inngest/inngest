@@ -22,9 +22,9 @@ type Props = {
 export function QuickSearchModal({ envSlug, envName, isOpen, onClose }: Props) {
   const [term, setTerm] = useState('');
   const debouncedTerm = useDebounce(term, 200);
-  const isTyping = term !== debouncedTerm;
-
   const res = useQuickSearch({ envSlug, term: debouncedTerm });
+  const searching =
+    !res.unavailable && (term !== debouncedTerm || res.isFetching);
 
   return (
     <Modal
@@ -51,7 +51,7 @@ export function QuickSearchModal({ envSlug, envName, isOpen, onClose }: Props) {
           />
         </div>
         <Command.List className="text-subtle bg-modalBase h-[min(330px,calc(var(--cmdk-list-height)+24px))] overflow-auto px-4 py-3">
-          {(isTyping || res.isFetching) && (
+          {searching && (
             <Command.Loading className="text-light text-xs">
               <div className="flex items-center gap-2 px-2">
                 <RiSearchLine className="text-light h-4 w-4" />
@@ -61,7 +61,7 @@ export function QuickSearchModal({ envSlug, envName, isOpen, onClose }: Props) {
             </Command.Loading>
           )}
 
-          {!isTyping && !res.isFetching && res.data && !res.error && (
+          {!searching && res.data && !res.error && (
             <>
               {res.data.run && (
                 <Command.Group
@@ -167,9 +167,7 @@ export function QuickSearchModal({ envSlug, envName, isOpen, onClose }: Props) {
               </Command.Group>
             </>
           )}
-          {!isTyping && !res.isFetching && (
-            <Shortcuts onClose={onClose} envSlug={envSlug} />
-          )}
+          {!searching && <Shortcuts onClose={onClose} envSlug={envSlug} />}
 
           <Command.Empty
             className={cn(
@@ -184,12 +182,18 @@ export function QuickSearchModal({ envSlug, envName, isOpen, onClose }: Props) {
           <Command.Empty
             className={cn(
               'text-muted flex h-10 items-center gap-2 px-2 text-sm',
-              (isTyping || res.isPending || res.error) && 'hidden',
+              (searching || res.isPending || res.error) && 'hidden',
             )}
           >
             <RiSearchLine className="text-light h-4 w-4" />
-            No results found for{' '}
-            <span className="text-basis">&quot;{debouncedTerm}&quot;</span>
+            {!res.unavailable ? (
+              <>
+                No results found for{' '}
+                <span className="text-basis">&quot;{debouncedTerm}&quot;</span>
+              </>
+            ) : (
+              'Search is unavailable. Try a shortcut instead.'
+            )}
           </Command.Empty>
         </Command.List>
       </Command>
