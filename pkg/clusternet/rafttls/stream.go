@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -79,12 +81,65 @@ type StreamLayer struct {
 
 var _ raft.StreamLayer = (*StreamLayer)(nil)
 
+// hostPortAddr is a net.Addr that preserves a DNS hostname and port (such as a
+// Kubernetes StatefulSet pod DNS name) instead of baking a startup-resolved IP
+// into HashiCorp Raft's persisted configuration.
+type hostPortAddr struct {
+	addr string
+}
+
+func (a hostPortAddr) Network() string { return "tcp" }
+func (a hostPortAddr) String() string  { return a.addr }
+
+// parseHostnameAdvertiseAddr checks whether raw is an explicit host:port whose
+// host is a DNS hostname rather than a literal IP or empty wildcard. When it is
+// a hostname, it validates the port (0..65535 or named TCP port) and returns
+// (host, port, true, nil). Literal IPs return ("", 0, false, nil).
+func parseHostnameAdvertiseAddr(raw string) (host string, port int, isHostname bool, err error) {
+	if raw == "" {
+		return "", 0, false, nil
+	}
+	h, portStr, splitErr := net.SplitHostPort(raw)
+	if splitErr != nil {
+		return "", 0, false, splitErr
+	}
+	if h == "" {
+		return "", 0, false, fmt.Errorf("%w: %q", ErrNotAdvertisable, raw)
+	}
+	if isLiteralIP(h) {
+		return "", 0, false, nil
+	}
+	if strings.TrimSpace(h) != h || strings.ContainsAny(h, " \t\r\n") {
+		return "", 0, false, fmt.Errorf("%w: invalid hostname in %q", ErrNotAdvertisable, raw)
+	}
+	p, convErr := strconv.Atoi(portStr)
+	if convErr != nil {
+		p, convErr = net.LookupPort("tcp", portStr)
+		if convErr != nil {
+			return "", 0, false, convErr
+		}
+	}
+	if p < 0 || p > 65535 {
+		return "", 0, false, fmt.Errorf("%w: invalid port %d in %q", ErrNotAdvertisable, p, raw)
+	}
+	return h, p, true, nil
+}
+
+func isLiteralIP(host string) bool {
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	return net.ParseIP(host) != nil
+}
+
 // Listen binds a TCP listener on addr (enforcing LoopbackOnly when enabled)
 // and wraps it in a StreamLayer. When cfg.AdvertiseAddr is non-empty, it is
 // advertised to peers instead of addr (and validated against LoopbackOnly);
 // when the advertised address uses port 0, the bound listener port is
-// substituted. Listen rejects resolved advertise addresses with a nil or
-// unspecified IP (such as 0.0.0.0 or ::).
+// substituted. DNS hostnames in cfg.AdvertiseAddr are preserved verbatim in
+// Addr() so peers resolve them dynamically on dial (surviving pod IP churn);
+// literal IP advertise addresses reject nil or unspecified IPs (such as
+// 0.0.0.0 or ::).
 func Listen(addr string, cfg Config) (*StreamLayer, error) {
 	return listenWith(addr, cfg, net.ResolveTCPAddr, net.Listen)
 }
@@ -105,13 +160,28 @@ func listenWith(
 		}
 		advStr = cfg.AdvertiseAddr
 	}
-	advertise, err := resolveTCP("tcp", advStr)
+
+	advHost, advPort, advIsHostname, err := parseHostnameAdvertiseAddr(cfg.AdvertiseAddr)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateAdvertisableAddr(advertise, advStr, cfg.LoopbackOnly); err != nil {
-		return nil, err
+
+	var resolvedAdv *net.TCPAddr
+	if !advIsHostname || cfg.LoopbackOnly {
+		// Always resolve literal IPs, empty AdvertiseAddr, or LoopbackOnly
+		// hostnames ("localhost") so unspecified or non-loopback targets fail
+		// before binding. Non-loopback explicit DNS hostnames (such as K8s
+		// StatefulSet pod DNS) are preserved without requiring startup DNS
+		// propagation.
+		resolvedAdv, err = resolveTCP("tcp", advStr)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateAdvertisableAddr(resolvedAdv, advStr, cfg.LoopbackOnly); err != nil {
+			return nil, err
+		}
 	}
+
 	ln, err := listen("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -120,23 +190,38 @@ func listenWith(
 		_ = ln.Close()
 		return nil, fmt.Errorf("%w: raft address %q resolved to %s", clusternet.ErrLoopbackOnly, addr, ln.Addr())
 	}
-	var advAddr net.Addr = advertise
-	if advertise.Port == 0 {
-		if cfg.AdvertiseAddr != "" {
-			if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
-				cp := *advertise
-				cp.Port = tcpAddr.Port
-				advAddr = &cp
+
+	var advAddr net.Addr
+	if advIsHostname {
+		port := advPort
+		if port == 0 {
+			tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+			if !ok || tcpAddr == nil || tcpAddr.Port == 0 {
+				_ = ln.Close()
+				return nil, fmt.Errorf("%w: cannot substitute listener port for %q from %v", ErrNotAdvertisable, advStr, ln.Addr())
+			}
+			port = tcpAddr.Port
+		}
+		advAddr = hostPortAddr{addr: net.JoinHostPort(advHost, strconv.Itoa(port))}
+	} else {
+		advAddr = resolvedAdv
+		if resolvedAdv.Port == 0 {
+			if cfg.AdvertiseAddr != "" {
+				if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+					cp := *resolvedAdv
+					cp.Port = tcpAddr.Port
+					advAddr = &cp
+				} else {
+					advAddr = ln.Addr()
+				}
 			} else {
 				advAddr = ln.Addr()
 			}
-		} else {
-			advAddr = ln.Addr()
 		}
-	}
-	if err := validateAdvertisableAddr(advAddr, advStr, cfg.LoopbackOnly); err != nil {
-		_ = ln.Close()
-		return nil, err
+		if err := validateAdvertisableAddr(advAddr, advStr, cfg.LoopbackOnly); err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
 	}
 	return NewStreamLayer(ln, advAddr, cfg), nil
 }

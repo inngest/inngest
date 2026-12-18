@@ -391,3 +391,297 @@ func TestRejoinIfRemovedStopsOnRejected(t *testing.T) {
 	n3.coord.rejoinIfRemoved(&lastProbe)
 	require.Equal(t, int64(1), client.joins.Load(), "rejoinIfRemoved must stop after the first Rejected reply")
 }
+
+// TestRejoinVoterRestartWithChangedRaftAddr verifies that a voter restarting on
+// its persisted Raft DataDir with a new Raft IP (such as a Kubernetes
+// StatefulSet pod rescheduled with a new pod IP) updates its Raft address on
+// the leader, remains a voter, and resumes replicating new entries.
+func TestRejoinVoterRestartWithChangedRaftAddr(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	h := newDiscHarness(t)
+	dirs := map[string]string{
+		"n0": t.TempDir(),
+		"n1": t.TempDir(),
+		"n2": t.TempDir(),
+	}
+	disk := func(id string) func(*Config) {
+		return genEdits(mdDisk(dirs[id]), vrNoReplace)
+	}
+	voters := []*discNode{
+		h.startNode("n0", "10.0.0.1", "raft-n0", disk("n0")),
+		h.startNode("n1", "10.0.0.2", "raft-n1", disk("n1")),
+		h.startNode("n2", "10.0.0.3", "raft-n2", disk("n2")),
+	}
+	require.Eventually(t, func() bool {
+		l := vrLeaderAmong(voters...)
+		if l == nil {
+			return false
+		}
+		n, err := l.coord.VoterCount()
+		return err == nil && n == 3
+	}, 30*time.Second, 15*time.Millisecond)
+
+	lead := h.waitLeader()
+	_, err := lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n0", Addr: "10.0.0.1:7000", AZ: "az-a", BootID: "b0", Voter: true},
+			{ID: "n1", Addr: "10.0.0.2:7000", AZ: "az-b", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: "10.0.0.3:7000", AZ: "az-c", BootID: "b2", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+
+	var victim *discNode
+	for _, n := range voters {
+		if n != lead {
+			victim = n
+			break
+		}
+	}
+	require.NotNil(t, victim)
+	oldRaftID := victim.coord.RaftID()
+
+	// Kill the follower voter and restart it on the same persisted Raft store
+	// with a brand-new Raft address and RPC IP.
+	h.kill(victim)
+	const newRaftAddr = "raft-victim-new-ip"
+	restarted := h.startNode(victim.id, "10.0.0.99", newRaftAddr, disk(victim.id))
+	require.Equal(t, oldRaftID, restarted.coord.RaftID(), "persisted store must retain RaftID")
+	require.True(t, restarted.coord.InCluster())
+
+	// Leader must update the voter's Raft address while keeping it a voter.
+	bound := 5 * rjRejoinAfter(mdDiskRaft)
+	require.Eventually(t, func() bool {
+		l := h.waitLeader()
+		cfg, cfgErr := l.coord.Configuration()
+		if cfgErr != nil {
+			return false
+		}
+		for _, s := range cfg.Servers {
+			if string(s.ID) == oldRaftID {
+				return s.Suffrage == raft.Voter && string(s.Address) == newRaftAddr
+			}
+		}
+		return false
+	}, bound, 20*time.Millisecond, "leader must update restarted voter's Raft address while keeping voter suffrage")
+
+	// Commit a new entry and verify it replicates to the restarted voter at its new IP.
+	lead = h.waitLeader()
+	wantTbl, err := lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{
+			ID:     victim.id,
+			Addr:   "10.0.0.99:7000",
+			AZ:     "az-c",
+			BootID: "b-restarted",
+			Voter:  true,
+		},
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		tbl := restarted.coord.Table()
+		return tbl != nil && tbl.Version >= wantTbl.Version && !restarted.coord.selfRaftAddrStale()
+	}, bound, 20*time.Millisecond, "restarted voter must receive new entries at its updated Raft address")
+
+	nVoters, err := lead.coord.VoterCount()
+	require.NoError(t, err)
+	require.Equal(t, 3, nVoters)
+}
+
+// TestRejoinNonvoterRestartWithChangedRaftAddr verifies that a nonvoter
+// restarting on its persisted Raft DataDir with a new Raft IP updates its
+// address while remaining a nonvoter and resumes receiving log entries.
+func TestRejoinNonvoterRestartWithChangedRaftAddr(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	h := newDiscHarness(t)
+	n3Dir := t.TempDir()
+	voters := []*discNode{
+		h.startNode("n0", "10.0.0.1", "raft-n0", genEdits(mdDisk(t.TempDir()), vrNoReplace)),
+		h.startNode("n1", "10.0.0.2", "raft-n1", genEdits(mdDisk(t.TempDir()), vrNoReplace)),
+		h.startNode("n2", "10.0.0.3", "raft-n2", genEdits(mdDisk(t.TempDir()), vrNoReplace)),
+	}
+	require.Eventually(t, func() bool {
+		l := vrLeaderAmong(voters...)
+		if l == nil {
+			return false
+		}
+		n, err := l.coord.VoterCount()
+		return err == nil && n == 3
+	}, 30*time.Second, 15*time.Millisecond)
+
+	n3 := h.startNode("n3", "10.0.0.4", "raft-n3", genEdits(mdDisk(n3Dir), vrNoReplace))
+	require.Eventually(t, n3.coord.InCluster, 20*time.Second, 15*time.Millisecond)
+	rid := n3.coord.RaftID()
+
+	h.kill(n3)
+	const newRaftAddr = "raft-n3-new-ip"
+	restarted := h.startNode("n3", "10.0.0.44", newRaftAddr, genEdits(mdDisk(n3Dir), vrNoReplace))
+	require.Equal(t, rid, restarted.coord.RaftID())
+
+	bound := 5 * rjRejoinAfter(mdDiskRaft)
+	require.Eventually(t, func() bool {
+		l := h.waitLeader()
+		cfg, err := l.coord.Configuration()
+		if err != nil {
+			return false
+		}
+		for _, s := range cfg.Servers {
+			if string(s.ID) == rid {
+				return s.Suffrage == raft.Nonvoter && string(s.Address) == newRaftAddr
+			}
+		}
+		return false
+	}, bound, 20*time.Millisecond, "leader must update restarted nonvoter's Raft address")
+
+	lead := h.waitLeader()
+	wantTbl, err := lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n0", Addr: "10.0.0.1:7000", AZ: "az-a", BootID: "b0", Voter: true},
+			{ID: "n1", Addr: "10.0.0.2:7000", AZ: "az-b", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: "10.0.0.3:7000", AZ: "az-c", BootID: "b2", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		tbl := restarted.coord.Table()
+		return tbl != nil && tbl.Version >= wantTbl.Version
+	}, bound, 20*time.Millisecond, "restarted nonvoter must receive new entries at its updated Raft address")
+}
+
+func TestUpdateMemberRaftAddrSafetyRejections(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	h := newDiscHarness(t)
+	nodes := []*discNode{
+		h.startNode("n0", "10.0.0.1", "raft-n0", vrNoReplace),
+		h.startNode("n1", "10.0.0.2", "raft-n1", vrNoReplace),
+		h.startNode("n2", "10.0.0.3", "raft-n2", vrNoReplace),
+	}
+	require.Eventually(t, func() bool {
+		l := vrLeaderAmong(nodes...)
+		if l == nil {
+			return false
+		}
+		n, err := l.coord.VoterCount()
+		return err == nil && n == 3
+	}, 20*time.Second, 15*time.Millisecond)
+
+	lead := h.waitLeader()
+	var f1, f2 *discNode
+	for _, n := range nodes {
+		if n == lead {
+			continue
+		}
+		if f1 == nil {
+			f1 = n
+		} else {
+			f2 = n
+		}
+	}
+
+	// Plain JoinRequest (UpdateAddr: false) for an existing voter is still rejected.
+	reply := lead.coord.HandleJoin(ctx, JoinRequest{
+		ID:       f1.id,
+		RaftID:   f1.coord.RaftID(),
+		RaftAddr: "raft-f1-new",
+		Addr:     f1.addr,
+	})
+	require.False(t, reply.OK)
+	require.True(t, reply.Rejected)
+
+	// UpdateAddr for unknown server is rejected.
+	reply = lead.coord.HandleJoin(ctx, JoinRequest{
+		ID:         "ghost",
+		RaftID:     "ghost@g1",
+		RaftAddr:   "raft-ghost",
+		Addr:       "10.0.0.80:7000",
+		UpdateAddr: true,
+	})
+	require.False(t, reply.OK)
+	require.True(t, reply.Rejected)
+
+	// Remote UpdateAddr targeting the leader itself is rejected.
+	reply = lead.coord.HandleJoin(ctx, JoinRequest{
+		ID:         lead.id,
+		RaftID:     lead.coord.RaftID(),
+		RaftAddr:   "raft-lead-spoof",
+		Addr:       lead.addr,
+		UpdateAddr: true,
+	})
+	require.False(t, reply.OK)
+	require.True(t, reply.Rejected)
+
+	// UpdateAddr trying to steal another server's RaftAddr is rejected.
+	reply = lead.coord.HandleJoin(ctx, JoinRequest{
+		ID:         f1.id,
+		RaftID:     f1.coord.RaftID(),
+		RaftAddr:   f2.raddr,
+		Addr:       f1.addr,
+		UpdateAddr: true,
+	})
+	require.False(t, reply.OK)
+	require.True(t, reply.Rejected)
+
+	// UpdateAddr with unchanged address is an idempotent no-op.
+	reply = lead.coord.HandleJoin(ctx, JoinRequest{
+		ID:         f1.id,
+		RaftID:     f1.coord.RaftID(),
+		RaftAddr:   f1.raddr,
+		Addr:       f1.addr,
+		UpdateAddr: true,
+	})
+	require.True(t, reply.OK)
+	require.False(t, reply.Rejected)
+
+	// UpdateAddr for a node marked Removed in the routing table is rejected.
+	n3 := h.startNode("n3", "10.0.0.4", "raft-n3", vrNoReplace)
+	require.Eventually(t, n3.coord.InCluster, 20*time.Second, 15*time.Millisecond)
+	_, err := lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: lead.id, Addr: lead.addr, AZ: "az-a", BootID: "b0", Voter: true},
+			{ID: f1.id, Addr: f1.addr, AZ: "az-b", BootID: "b1", Voter: true},
+			{ID: f2.id, Addr: f2.addr, AZ: "az-c", BootID: "b2", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+	_, err = lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{
+			ID:     n3.id,
+			Addr:   n3.addr,
+			AZ:     "az-a",
+			BootID: "b3",
+			Voter:  false,
+		},
+	})
+	require.NoError(t, err)
+	_, err = lead.coord.Propose(ctx, cluster.Command{
+		Type:   cluster.CmdRemoveNode,
+		NodeID: n3.id,
+	})
+	require.NoError(t, err)
+	reply = lead.coord.HandleJoin(ctx, JoinRequest{
+		ID:         n3.id,
+		RaftID:     n3.coord.RaftID(),
+		RaftAddr:   "raft-n3-new",
+		Addr:       n3.addr,
+		UpdateAddr: true,
+	})
+	require.False(t, reply.OK)
+	require.True(t, reply.Rejected)
+}

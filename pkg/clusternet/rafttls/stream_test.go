@@ -290,3 +290,80 @@ func TestStreamLayerPostResolutionValidation(t *testing.T) {
 		require.True(t, ln.closed.Load())
 	})
 }
+
+func TestStreamLayerHostnameAdvertiseAddr(t *testing.T) {
+	t.Run("preserves unresolvable k8s statefulset dns hostname without startup lookup", func(t *testing.T) {
+		const k8sHost = "statestore-0.statestore-headless.inngest.svc.cluster.local:9002"
+		layer, err := Listen("0.0.0.0:0", Config{
+			AdvertiseAddr: k8sHost,
+		})
+		require.NoError(t, err)
+		defer func() { _ = layer.Close() }()
+		require.Equal(t, "tcp", layer.Addr().Network())
+		require.Equal(t, k8sHost, layer.Addr().String())
+	})
+
+	t.Run("substitutes bound listener port for hostname with port 0", func(t *testing.T) {
+		const host = "statestore-0.statestore-headless.inngest.svc.cluster.local"
+		layer, err := Listen("0.0.0.0:0", Config{
+			AdvertiseAddr: net.JoinHostPort(host, "0"),
+		})
+		require.NoError(t, err)
+		defer func() { _ = layer.Close() }()
+
+		boundTCP, ok := layer.ln.Addr().(*net.TCPAddr)
+		require.True(t, ok)
+		require.NotZero(t, boundTCP.Port)
+
+		advHost, advPort, err := net.SplitHostPort(layer.Addr().String())
+		require.NoError(t, err)
+		require.Equal(t, host, advHost)
+		require.Equal(t, boundTCP.Port, mustAtoi(t, advPort))
+	})
+
+	t.Run("loopback only preserves localhost after verifying loopback resolution", func(t *testing.T) {
+		layer, err := Listen("127.0.0.1:0", Config{
+			AdvertiseAddr: "localhost:17421",
+			LoopbackOnly:  true,
+		})
+		require.NoError(t, err)
+		defer func() { _ = layer.Close() }()
+		require.Equal(t, "localhost:17421", layer.Addr().String())
+
+		// Poisoned localhost resolving to non-loopback must still be rejected.
+		_, err = listenWith(
+			"127.0.0.1:0",
+			Config{AdvertiseAddr: "localhost:17421", LoopbackOnly: true},
+			func(_, _ string) (*net.TCPAddr, error) {
+				return &net.TCPAddr{IP: net.ParseIP("192.0.2.55"), Port: 17421}, nil
+			},
+			func(_, _ string) (net.Listener, error) {
+				t.Fatal("listen should not be called when LoopbackOnly rejects resolved advertise addr")
+				return nil, nil
+			},
+		)
+		require.ErrorIs(t, err, clusternet.ErrLoopbackOnly)
+	})
+
+	t.Run("rejects malformed hostname advertise addresses", func(t *testing.T) {
+		for _, bad := range []string{
+			"statestore-0.svc:99999",
+			"statestore-0.svc:-1",
+			"bad host:9002",
+		} {
+			layer, err := Listen("127.0.0.1:0", Config{AdvertiseAddr: bad})
+			require.Nil(t, layer, "addr=%q", bad)
+			require.Error(t, err, "addr=%q", bad)
+		}
+	})
+}
+
+func mustAtoi(t *testing.T, s string) int {
+	t.Helper()
+	var n int
+	for _, r := range s {
+		require.True(t, r >= '0' && r <= '9', "non-digit port %q", s)
+		n = n*10 + int(r-'0')
+	}
+	return n
+}

@@ -460,3 +460,67 @@ func TestRaftAdvertiseAddr(t *testing.T) {
 	require.Len(t, cfg.Servers, 1)
 	require.Equal(t, raft.ServerAddress(advPort), cfg.Servers[0].Address)
 }
+
+func TestRaftAdvertiseAddrPreservesHostname(t *testing.T) {
+	const k8sHost = "statestore-0.statestore-headless.inngest.svc.cluster.local:9002"
+
+	// Plaintext tcpTransport preserves a DNS hostname verbatim without eager DNS lookup.
+	trans, err := tcpTransport("0.0.0.0:0", time.Second, nil, Config{
+		RaftAdvertiseAddr: k8sHost,
+	})
+	require.NoError(t, err)
+	require.Equal(t, raft.ServerAddress(k8sHost), trans.LocalAddr())
+	require.NoError(t, trans.(raft.WithClose).Close())
+
+	// Plaintext tcpTransport substitutes port 0 while preserving the DNS hostname.
+	const hostOnly = "statestore-1.statestore-headless.inngest.svc.cluster.local"
+	transZero, err := tcpTransport("0.0.0.0:0", time.Second, nil, Config{
+		RaftAdvertiseAddr: net.JoinHostPort(hostOnly, "0"),
+	})
+	require.NoError(t, err)
+	gotHost, gotPort, err := net.SplitHostPort(string(transZero.LocalAddr()))
+	require.NoError(t, err)
+	require.Equal(t, hostOnly, gotHost)
+	require.NotEqual(t, "0", gotPort)
+	require.NoError(t, transZero.(raft.WithClose).Close())
+
+	// mTLS tcpTransport preserves the DNS hostname verbatim.
+	caPEM, certPEM, keyPEM := generateTestRaftPKI(t, "statestore.inngest.svc.cluster.local")
+	serverTLS, clientTLS, err := tcp.PeerMTLSFromPEM(certPEM, keyPEM, caPEM, "statestore.inngest.svc.cluster.local")
+	require.NoError(t, err)
+	tlsTrans, err := tcpTransport("0.0.0.0:0", time.Second, nil, Config{
+		RaftAdvertiseAddr: k8sHost,
+		RaftServerTLS:     serverTLS,
+		RaftClientTLS:     clientTLS,
+	})
+	require.NoError(t, err)
+	require.Equal(t, raft.ServerAddress(k8sHost), tlsTrans.LocalAddr())
+	require.NoError(t, tlsTrans.(raft.WithClose).Close())
+
+	// Full RaftCoordinator propagates the DNS hostname into RaftAddr() and Raft configuration.
+	c, err := New(Config{
+		ID:                "statestore-0",
+		Addr:              "statestore-0.statestore-headless.inngest.svc.cluster.local:9001",
+		RaftAddr:          "0.0.0.0:0",
+		RaftAdvertiseAddr: k8sHost,
+		Peers: []Peer{
+			{
+				ID:       "statestore-0",
+				RaftAddr: k8sHost,
+				Addr:     "statestore-0.statestore-headless.inngest.svc.cluster.local:9001",
+				Voter:    true,
+			},
+		},
+		InMemory: true,
+		TuneRaft: fastInternalRaft,
+	})
+	require.NoError(t, err)
+	defer func() { _ = c.Close() }()
+
+	require.Equal(t, k8sHost, c.RaftAddr())
+	require.Equal(t, raft.ServerAddress(k8sHost), c.ownedTrans.LocalAddr())
+	cfg, err := c.Configuration()
+	require.NoError(t, err)
+	require.Len(t, cfg.Servers, 1)
+	require.Equal(t, raft.ServerAddress(k8sHost), cfg.Servers[0].Address)
+}

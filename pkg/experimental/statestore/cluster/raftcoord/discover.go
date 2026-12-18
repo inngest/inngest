@@ -73,7 +73,9 @@ type DiscoverReply struct {
 }
 
 // JoinRequest asks a cluster member (or the Raft leader via Relay) to add this
-// node as a non-voting Raft learner.
+// node as a non-voting Raft learner, or—when UpdateAddr is true—to update the
+// Raft address of an existing member that retained its persisted RaftID across
+// an IP change.
 type JoinRequest struct {
 	ID string `json:"id"`
 	// RaftID is the Raft server ID of the joining process.
@@ -81,6 +83,12 @@ type JoinRequest struct {
 	RaftAddr string `json:"raft_addr"`
 	Addr     string `json:"addr,omitempty"`
 	Relay    bool   `json:"relay,omitempty"`
+	// UpdateAddr requests updating the Raft address of an existing member
+	// (voter or nonvoter) that kept its persisted Raft store and RaftID across
+	// an IP change (for example, a Kubernetes StatefulSet pod restart using
+	// literal pod IPs). Empty-store joins leave UpdateAddr false so voters
+	// restarting with wiped state are still rejected.
+	UpdateAddr bool `json:"update_addr,omitempty"`
 }
 
 // JoinReply is the response to a JoinRequest.
@@ -257,7 +265,12 @@ func (c *RaftCoordinator) HandleJoin(ctx context.Context, req JoinRequest) JoinR
 		return JoinReply{Rejected: true, Error: fmt.Sprintf("raft_id %q does not belong to node %q", raftID, req.ID)}
 	}
 	if c.IsLeader() {
-		err := c.addJoiningMember(ctx, raftID, req.RaftAddr, req.Addr)
+		var err error
+		if req.UpdateAddr {
+			err = c.updateMemberRaftAddr(ctx, raftID, req.RaftAddr, req.Addr, false)
+		} else {
+			err = c.addJoiningMember(ctx, raftID, req.RaftAddr, req.Addr)
+		}
 		if err != nil {
 			return JoinReply{
 				Rejected:   errors.Is(err, ErrJoinRejected),
@@ -486,6 +499,131 @@ func (c *RaftCoordinator) addJoiningMember(ctx context.Context, id, raftAddr, ap
 	return nil
 }
 
+// updateMemberRaftAddr updates the Raft transport address of an existing
+// cluster member (voter or nonvoter) that retained its persisted RaftID across
+// an IP change, preserving its suffrage via AddVoter/AddNonvoter with a
+// prevIndex CAS. When allowSelf is false, remote callers cannot alter the
+// leader's own Raft address.
+func (c *RaftCoordinator) updateMemberRaftAddr(ctx context.Context, id, raftAddr, appAddr string, allowSelf bool) error {
+	nodeID := nodeIDOf(raft.ServerID(id))
+	term, ok := c.activeLeaderTerm()
+	if !ok {
+		return cluster.ErrNotLeader
+	}
+	if err := c.barrierLeader(ctx); err != nil {
+		return err
+	}
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
+	}
+
+	if err := c.acquireVoterOp(ctx); err != nil {
+		return err
+	}
+	defer c.releaseVoterOp()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
+	}
+
+	c.mu.Lock()
+	if row, ok := c.table.Nodes[nodeID]; ok && row.Removed {
+		c.mu.Unlock()
+		return fmt.Errorf("%w: node %q was removed from the cluster", ErrJoinRejected, nodeID)
+	}
+	c.mu.Unlock()
+
+	cfgIdx, cfgNow, err := c.pinConfigIndexLocked(ctx, term)
+	if err != nil {
+		return err
+	}
+
+	var target *raft.Server
+	for i := range cfgNow.Servers {
+		srv := &cfgNow.Servers[i]
+		if string(srv.ID) == id {
+			target = srv
+		} else if string(srv.Address) == raftAddr {
+			return fmt.Errorf("%w: raft address %q is already in use by %q", ErrJoinRejected, raftAddr, srv.ID)
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("%w: server %q is not in raft configuration", ErrJoinRejected, id)
+	}
+	if !allowSelf && target.ID == c.raftID {
+		return fmt.Errorf("%w: cannot update leader %q raft address via remote join", ErrJoinRejected, id)
+	}
+	if string(target.Address) == raftAddr {
+		c.SetPeerAddr(id, appAddr)
+		return nil
+	}
+	if !c.isLeaderForTerm(term) {
+		return cluster.ErrNotLeader
+	}
+
+	var fut raft.IndexFuture
+	if target.Suffrage == raft.Voter {
+		fut = c.raft.AddVoter(target.ID, raft.ServerAddress(raftAddr), cfgIdx, c.applyTimeout)
+	} else {
+		fut = c.raft.AddNonvoter(target.ID, raft.ServerAddress(raftAddr), cfgIdx, c.applyTimeout)
+	}
+	err = c.waitIndexFuture(ctx, fut)
+	c.metrics.events.Inc(evMembership, "update_addr", resultOf(err))
+	if err != nil {
+		return err
+	}
+	c.SetPeerAddr(id, appAddr)
+	c.logr.Info("raftcoord: updated member raft address",
+		"node_id", c.cfg.ID,
+		"member_id", id,
+		"old_raft_addr", string(target.Address),
+		"new_raft_addr", raftAddr,
+		"suffrage", target.Suffrage.String(),
+	)
+	return nil
+}
+
+func (c *RaftCoordinator) selfRaftAddrInConfig() (string, bool) {
+	f := c.raft.GetConfiguration()
+	if f.Error() != nil {
+		return "", false
+	}
+	for _, s := range f.Configuration().Servers {
+		if s.ID == c.raftID {
+			return string(s.Address), true
+		}
+	}
+	return "", false
+}
+
+func (c *RaftCoordinator) selfRaftAddrStale() bool {
+	if c.raftAddr == "" {
+		return false
+	}
+	addr, ok := c.selfRaftAddrInConfig()
+	return ok && addr != c.raftAddr
+}
+
+func (c *RaftCoordinator) updateSelfRaftAddr(lastProbe *time.Time) {
+	if !c.selfRaftAddrStale() || c.selfRemovedInTable() {
+		return
+	}
+	now := time.Now()
+	if now.Sub(*lastProbe) < c.rejoinAfter {
+		return
+	}
+	*lastProbe = now
+	timeout := c.cfg.DiscoveryTimeout
+	if timeout <= 0 {
+		timeout = min(defaultDiscoveryTimeout, c.applyTimeout)
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+	defer cancel()
+	_ = c.updateMemberRaftAddr(ctx, string(c.raftID), c.raftAddr, c.cfg.Addr, true)
+}
+
 func (c *RaftCoordinator) discoverLoop() {
 	defer c.bgWG.Done()
 	interval := c.cfg.DiscoveryInterval
@@ -503,13 +641,23 @@ func (c *RaftCoordinator) discoverLoop() {
 		}
 	}
 	lastProbe := time.Now()
+	if c.selfRaftAddrStale() {
+		// Persisted Raft configuration still records a previous address for
+		// this server (e.g., pod IP changed on restart); probe seeds on the
+		// first discovery round instead of waiting a full rejoinAfter window.
+		lastProbe = time.Time{}
+	}
 	wasInCluster := c.InCluster()
 	var nextDiscover time.Time
 	for {
 		if c.InCluster() {
 			wasInCluster = true
 			nextDiscover = time.Time{}
-			c.rejoinIfRemoved(&lastProbe)
+			if c.IsLeader() {
+				c.updateSelfRaftAddr(&lastProbe)
+			} else {
+				c.rejoinIfRemoved(&lastProbe)
+			}
 		} else {
 			if wasInCluster {
 				// Wait rejoinAfter after leaving the local Raft configuration so
@@ -545,20 +693,22 @@ func (c *RaftCoordinator) selfRemovedInTable() bool {
 }
 
 // rejoinIfRemoved asks to join again when this process had no contact with a
-// Raft leader for rejoinAfter and a peer in the cluster has a configuration
-// without this Raft server ID.  the leader removes a nonvoter that it cannot
-// reach, and the nonvoter never gets that entry.  without this, the nonvoter
-// still sees itself in its own configuration and waits for a leader for ever.
-// a process that is only cut off is still in the configuration of the peers,
-// and it sends no join request.
+// Raft leader for rejoinAfter and a peer in the cluster either has a
+// configuration without this Raft server ID (pruned nonvoter) or lists this
+// Raft server ID under a stale Raft address (e.g., after a pod IP change).
+// A process that is only partitioned while still listed at its current Raft
+// address sends no join request.
 func (c *RaftCoordinator) rejoinIfRemoved(lastProbe *time.Time) {
 	if c.discoveryClient == nil || c.raft.State() == raft.Leader || !c.InCluster() || c.selfRemovedInTable() {
 		return
 	}
 	now := time.Now()
+	staleAddr := c.selfRaftAddrStale()
 	quietSince := *lastProbe
-	if last := c.raft.LastContact(); last.After(quietSince) {
-		quietSince = last
+	if !staleAddr {
+		if last := c.raft.LastContact(); last.After(quietSince) {
+			quietSince = last
+		}
 	}
 	if now.Sub(quietSince) < c.rejoinAfter {
 		return
@@ -578,16 +728,30 @@ func (c *RaftCoordinator) rejoinIfRemoved(lastProbe *time.Time) {
 		if !r.InCluster || r.ID == c.cfg.ID || len(r.Members) == 0 {
 			continue
 		}
-		if slices.ContainsFunc(r.Members, func(s raft.Server) bool { return s.ID == c.raftID }) {
-			continue
+		var self *raft.Server
+		for i := range r.Members {
+			if r.Members[i].ID == c.raftID {
+				self = &r.Members[i]
+				break
+			}
+		}
+		updateAddr := false
+		if self != nil {
+			if string(self.Address) == c.raftAddr {
+				continue
+			}
+			// Cluster still lists this RaftID under a stale address; ask the
+			// leader to update it while keeping our suffrage intact.
+			updateAddr = true
 		}
 		joinCtx, cancelJoin := context.WithTimeout(c.ctx, timeout)
 		reply, err := c.discoveryClient.Join(joinCtx, addr, JoinRequest{
-			ID:       c.cfg.ID,
-			RaftID:   string(c.raftID),
-			RaftAddr: c.raftAddr,
-			Addr:     c.cfg.Addr,
-			Relay:    true,
+			ID:         c.cfg.ID,
+			RaftID:     string(c.raftID),
+			RaftAddr:   c.raftAddr,
+			Addr:       c.cfg.Addr,
+			Relay:      true,
+			UpdateAddr: updateAddr,
 		})
 		cancelJoin()
 		if err == nil && (reply.OK || reply.Rejected) {

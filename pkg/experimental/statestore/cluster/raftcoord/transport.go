@@ -72,11 +72,28 @@ func effectiveRaftTLS(cfg Config) (serverTLS, clientTLS *tls.Config, err error) 
 	return serverTLS, clientTLS, nil
 }
 
+// isHostnameAdvertiseAddr reports whether addr is a non-empty host:port whose
+// host is a DNS hostname rather than a literal IP address.
+func isHostnameAdvertiseAddr(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return false
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	return net.ParseIP(host) == nil
+}
+
 // tcpTransport builds a HashiCorp Raft TCP transport listening at bindAddr and
 // advertising cfg.RaftAdvertiseAddr (defaulting to the bound bindAddr). When
-// TLS or LoopbackOnly is configured, or when RaftAdvertiseAddr uses port 0, it
-// wraps Raft's network transport in a rafttls.StreamLayer; otherwise it uses
-// raft.NewTCPTransport directly.
+// TLS, LoopbackOnly, a DNS hostname RaftAdvertiseAddr, or a port-0
+// RaftAdvertiseAddr is configured, it wraps Raft's network transport in a
+// rafttls.StreamLayer so DNS hostnames are preserved verbatim across restarts;
+// otherwise it uses raft.NewTCPTransport directly.
 func tcpTransport(bindAddr string, timeout time.Duration, logOut io.Writer, cfg Config) (raft.Transport, error) {
 	advStr := cmp.Or(cfg.RaftAdvertiseAddr, bindAddr)
 	if cfg.LoopbackOnly && !IsLoopbackAddr(bindAddr) {
@@ -84,10 +101,6 @@ func tcpTransport(bindAddr string, timeout time.Duration, logOut io.Writer, cfg 
 	}
 	if cfg.LoopbackOnly && !IsLoopbackAddr(advStr) {
 		return nil, fmt.Errorf("%w: raft advertise address %q", ErrLoopbackOnly, advStr)
-	}
-	advertise, err := net.ResolveTCPAddr("tcp", advStr)
-	if err != nil {
-		return nil, err
 	}
 	if logOut == nil {
 		logOut = io.Discard
@@ -100,7 +113,11 @@ func tcpTransport(bindAddr string, timeout time.Duration, logOut io.Writer, cfg 
 	if err != nil {
 		return nil, err
 	}
-	if serverTLS == nil && clientTLS == nil && !cfg.LoopbackOnly {
+	if serverTLS == nil && clientTLS == nil && !cfg.LoopbackOnly && !isHostnameAdvertiseAddr(cfg.RaftAdvertiseAddr) {
+		advertise, err := net.ResolveTCPAddr("tcp", advStr)
+		if err != nil {
+			return nil, err
+		}
 		if cfg.RaftAdvertiseAddr == "" {
 			var adv net.Addr = advertise
 			if advertise.Port == 0 {
