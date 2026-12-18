@@ -28,7 +28,9 @@ type InProgEntry struct {
 	ClientID            [queue.MaxClientIDBytes]byte
 	Provisional         bool
 
-	heapIdx int // 0-based index in inProgStore.expHeap, or -1 if not present
+	heapIdx int          // 0-based index in inProgStore.expHeap, or -1 if not present
+	ptrPrev *InProgEntry // intrusive doubly-linked list for inProgStore.byPtrHead[Pointer]
+	ptrNext *InProgEntry // intrusive doubly-linked list for inProgStore.byPtrHead[Pointer]
 }
 
 // clientKey is a fixed-size, comparable, zero-allocation key for per-client
@@ -91,21 +93,63 @@ type ExpiredLease struct {
 	ClientID         string
 }
 
-// inProgStore manages InProgMap + an intrusive expiry min-heap under QueueInProg.
+// inProgStore manages InProgMap + an intrusive expiry min-heap + an intrusive
+// per-pointer doubly-linked list under QueueInProg.
 // Maintaining an exact min-heap ordered by (LeaseExpiresAtMS, ItemIDHash) lets
 // DetectExpiredLeases return nil in O(1) whenever no lease is due and visit
 // only expired leases in O(k) when leases are due.
+// Maintaining per-pointer intrusive doubly-linked lists in byPtrHead lets
+// RemoveByPointer and ProvisionalStatsForPointer run in O(leases_on_ptr)
+// instead of scanning all active leases on the shard.
 type inProgStore struct {
 	mu lockrank.Mutex[lockrank.QueueInProg]
 
-	byID    map[queue.ItemKey]*InProgEntry
-	expHeap []*InProgEntry
+	byID      map[queue.ItemKey]*InProgEntry
+	byPtrHead map[queue.PointerKey]*InProgEntry
+	expHeap   []*InProgEntry
 }
 
 func newInProgStore() *inProgStore {
 	return &inProgStore{
-		byID: make(map[queue.ItemKey]*InProgEntry),
+		byID:      make(map[queue.ItemKey]*InProgEntry),
+		byPtrHead: make(map[queue.PointerKey]*InProgEntry),
 	}
+}
+
+func copyEntryValue(e *InProgEntry) InProgEntry {
+	cp := *e
+	cp.ptrPrev = nil
+	cp.ptrNext = nil
+	return cp
+}
+
+func (s *inProgStore) linkByPtrLocked(e *InProgEntry) {
+	head := s.byPtrHead[e.Pointer]
+	e.ptrPrev = nil
+	e.ptrNext = head
+	if head != nil {
+		head.ptrPrev = e
+	}
+	s.byPtrHead[e.Pointer] = e
+}
+
+func (s *inProgStore) unlinkByPtrLocked(e *InProgEntry) {
+	prev := e.ptrPrev
+	next := e.ptrNext
+	if prev != nil {
+		prev.ptrNext = next
+	} else if s.byPtrHead[e.Pointer] == e {
+		if next != nil {
+			s.byPtrHead[e.Pointer] = next
+		} else {
+			delete(s.byPtrHead, e.Pointer)
+		}
+	}
+	if next != nil {
+		next.ptrPrev = prev
+	}
+	e.ptrPrev = nil
+	e.ptrNext = nil
 }
 
 func inProgHeapLess(a, b *InProgEntry) bool {
@@ -191,16 +235,19 @@ func (s *inProgStore) heapFixLocked(e *InProgEntry) {
 	}
 }
 
-// Put inserts or replaces an active lease in InProgMap and the expiry min-heap.
+// Put inserts or replaces an active lease in InProgMap, the expiry min-heap,
+// and the per-pointer intrusive list.
 func (s *inProgStore) Put(e *InProgEntry) (prev *InProgEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old, exists := s.byID[e.ItemIDHash]; exists {
 		s.heapRemoveLocked(old)
+		s.unlinkByPtrLocked(old)
 		prev = old
 	}
 	s.byID[e.ItemIDHash] = e
 	s.heapPushLocked(e)
+	s.linkByPtrLocked(e)
 	return prev
 }
 
@@ -212,7 +259,7 @@ func (s *inProgStore) Get(itemIDHash queue.ItemKey) (InProgEntry, bool) {
 	if !ok {
 		return InProgEntry{}, false
 	}
-	return *e, true
+	return copyEntryValue(e), true
 }
 
 // WithEntry invokes fn with a value copy of the active lease for itemIDHash
@@ -225,7 +272,7 @@ func (s *inProgStore) WithEntry(itemIDHash queue.ItemKey, fn func(InProgEntry)) 
 	if !ok {
 		return false
 	}
-	fn(*e)
+	fn(copyEntryValue(e))
 	return true
 }
 
@@ -238,7 +285,7 @@ func (s *inProgStore) WithValidatedEntry(itemIDHash queue.ItemKey, leaseToken ui
 	if !ok || e.LeaseToken != leaseToken {
 		return false
 	}
-	fn(*e)
+	fn(copyEntryValue(e))
 	return true
 }
 
@@ -250,7 +297,7 @@ func (s *inProgStore) Validate(itemIDHash queue.ItemKey, leaseToken uint64) (InP
 	if !ok || e.LeaseToken != leaseToken {
 		return InProgEntry{}, false
 	}
-	return *e, true
+	return copyEntryValue(e), true
 }
 
 // Extend updates an active lease's expiry, LastMutLSN, LeaseVersion, and
@@ -280,6 +327,8 @@ func (s *inProgStore) Extend(itemIDHash queue.ItemKey, leaseToken uint64, newExp
 
 // Mutate updates an active lease in place under QueueInProg (for unleased
 // MutateItemByID updates to Attempt/Payload/LastMutLSN). Returns false if not found.
+// Callers must not change ItemIDHash or LeaseExpiresAtMS; if Pointer changes,
+// the per-pointer intrusive list is relinked automatically.
 func (s *inProgStore) Mutate(itemIDHash queue.ItemKey, fn func(*InProgEntry)) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -287,7 +336,15 @@ func (s *inProgStore) Mutate(itemIDHash queue.ItemKey, fn func(*InProgEntry)) bo
 	if !ok {
 		return false
 	}
+	oldPtr := e.Pointer
 	fn(e)
+	if e.Pointer != oldPtr {
+		newPtr := e.Pointer
+		e.Pointer = oldPtr
+		s.unlinkByPtrLocked(e)
+		e.Pointer = newPtr
+		s.linkByPtrLocked(e)
+	}
 	return true
 }
 
@@ -305,14 +362,31 @@ func (s *inProgStore) Remove(itemIDHash queue.ItemKey, leaseToken uint64, requir
 	}
 	delete(s.byID, itemIDHash)
 	s.heapRemoveLocked(e)
+	s.unlinkByPtrLocked(e)
 	return e, true, true
 }
 
-// RemoveByPointer deletes and returns all in-progress entries belonging to ptr.
+// RemoveByPointer deletes and returns all in-progress entries belonging to ptr
+// in O(leases_on_ptr) time.
 func (s *inProgStore) RemoveByPointer(ptr queue.PointerKey) []*InProgEntry {
-	return s.RemoveMatching(func(e *InProgEntry) bool {
-		return e.Pointer == ptr
-	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	head := s.byPtrHead[ptr]
+	if head == nil {
+		return nil
+	}
+	delete(s.byPtrHead, ptr)
+	var removed []*InProgEntry
+	for e := head; e != nil; {
+		next := e.ptrNext
+		e.ptrPrev = nil
+		e.ptrNext = nil
+		delete(s.byID, e.ItemIDHash)
+		s.heapRemoveLocked(e)
+		removed = append(removed, e)
+		e = next
+	}
+	return removed
 }
 
 // RemoveMatching atomically deletes and returns all in-progress entries
@@ -326,6 +400,7 @@ func (s *inProgStore) RemoveMatching(pred func(*InProgEntry) bool) []*InProgEntr
 		if pred(e) {
 			delete(s.byID, id)
 			s.heapRemoveLocked(e)
+			s.unlinkByPtrLocked(e)
 			removed = append(removed, e)
 		}
 	}
@@ -383,7 +458,7 @@ func (s *inProgStore) Snapshot() []InProgEntry {
 	defer s.mu.Unlock()
 	out := make([]InProgEntry, 0, len(s.byID))
 	for _, e := range s.byID {
-		out = append(out, *e)
+		out = append(out, copyEntryValue(e))
 	}
 	return out
 }
@@ -396,21 +471,24 @@ func (s *inProgStore) Clear() []*InProgEntry {
 	out := make([]*InProgEntry, 0, len(s.byID))
 	for _, e := range s.byID {
 		e.heapIdx = -1
+		e.ptrPrev = nil
+		e.ptrNext = nil
 		out = append(out, e)
 	}
 	clear(s.byID)
+	clear(s.byPtrHead)
 	clear(s.expHeap)
 	s.expHeap = s.expHeap[:0]
 	return out
 }
 
 // ProvisionalStatsForPointer returns the exact number of active provisional
-// leases and their maximum LeaseExpiresAtMS for ptr.
+// leases and their maximum LeaseExpiresAtMS for ptr in O(leases_on_ptr) time.
 func (s *inProgStore) ProvisionalStatsForPointer(ptr queue.PointerKey) (count int64, maxExpMS int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, e := range s.byID {
-		if e.Pointer == ptr && e.Provisional {
+	for e := s.byPtrHead[ptr]; e != nil; e = e.ptrNext {
+		if e.Provisional {
 			count++
 			if e.LeaseExpiresAtMS > maxExpMS {
 				maxExpMS = e.LeaseExpiresAtMS
