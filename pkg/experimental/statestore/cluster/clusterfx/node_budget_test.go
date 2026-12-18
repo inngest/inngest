@@ -41,6 +41,7 @@ func TestClusterFXConfigValidateAndDefaults(t *testing.T) {
 		require.Equal(t, queueengine.DefaultQueueArenaMaxBytes, def.Tuning.QueueArenaMaxBytes)
 		require.Equal(t, queueengine.DefaultReadyHubMaxEntries, def.Tuning.QueueReadyHubMaxEntries)
 		require.Equal(t, queueengine.DefaultReadyHubMaxEntriesPerScope, def.Tuning.QueueReadyHubMaxEntriesPerScope)
+		require.Equal(t, queueengine.DefaultReadyHubMaxEntriesPerL1, def.Tuning.QueueReadyHubMaxEntriesPerL1)
 		require.Equal(t, cluster.DefaultWALMaxPendingBytes, def.Admission.WALMaxPendingBytes)
 		require.Equal(t, cluster.DefaultMinFreeDiskBytes, def.Admission.MinFreeDiskBytes)
 		require.Equal(t, cluster.DefaultDiskRejectUsedPct, def.Admission.DiskRejectUsedPct)
@@ -124,6 +125,10 @@ func TestClusterFXConfigValidateAndDefaults(t *testing.T) {
 
 		cfg = fourEngineBase()
 		cfg.Tuning.QueueReadyHubMaxEntriesPerScope = -1
+		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
+
+		cfg = fourEngineBase()
+		cfg.Tuning.QueueReadyHubMaxEntriesPerL1 = -1
 		require.ErrorIs(t, cfg.Validate(), statestore.ErrInvalidArg)
 	})
 }

@@ -216,6 +216,7 @@ type TuningConfig struct {
 	QueueArenaMaxBytes              int64
 	QueueReadyHubMaxEntries         int
 	QueueReadyHubMaxEntriesPerScope int
+	QueueReadyHubMaxEntriesPerL1    int
 	ClaimWorkLimit                  int
 
 	// Replication, WAL, catchup, lifecycle, and discovery tuning.
@@ -414,6 +415,9 @@ func (c Config) Validate() error {
 	}
 	if c.Tuning.QueueReadyHubMaxEntriesPerScope < 0 {
 		return fmt.Errorf("clusterfx: QueueReadyHubMaxEntriesPerScope must be >= 0 (got %d): %w", c.Tuning.QueueReadyHubMaxEntriesPerScope, statestore.ErrInvalidArg)
+	}
+	if c.Tuning.QueueReadyHubMaxEntriesPerL1 < 0 {
+		return fmt.Errorf("clusterfx: QueueReadyHubMaxEntriesPerL1 must be >= 0 (got %d): %w", c.Tuning.QueueReadyHubMaxEntriesPerL1, statestore.ErrInvalidArg)
 	}
 	if c.Admission.DiskRejectUsedPct < 0 || c.Admission.DiskRejectUsedPct == 1 || c.Admission.DiskRejectUsedPct >= 100 {
 		return fmt.Errorf("clusterfx: DiskRejectUsedPct must be 0 or in [2, 99] (got %d): %w", c.Admission.DiskRejectUsedPct, statestore.ErrInvalidArg)
@@ -1239,6 +1243,9 @@ func (c Config) withDefaults() Config {
 	if c.Tuning.QueueReadyHubMaxEntriesPerScope == 0 {
 		c.Tuning.QueueReadyHubMaxEntriesPerScope = queueengine.DefaultReadyHubMaxEntriesPerScope
 	}
+	if c.Tuning.QueueReadyHubMaxEntriesPerL1 == 0 {
+		c.Tuning.QueueReadyHubMaxEntriesPerL1 = queueengine.DefaultReadyHubMaxEntriesPerL1
+	}
 	if c.Admission.WALMaxPendingBytes == 0 {
 		c.Admission.WALMaxPendingBytes = cluster.DefaultWALMaxPendingBytes
 	}
@@ -1785,6 +1792,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		QueueArenaMaxBytes:              cfg.Tuning.QueueArenaMaxBytes,
 		QueueReadyHubMaxEntries:         cfg.Tuning.QueueReadyHubMaxEntries,
 		QueueReadyHubMaxEntriesPerScope: cfg.Tuning.QueueReadyHubMaxEntriesPerScope,
+		QueueReadyHubMaxEntriesPerL1:    cfg.Tuning.QueueReadyHubMaxEntriesPerL1,
 		ClaimWorkLimit:                  cfg.Tuning.ClaimWorkLimit,
 		MaxConcurrentCatchups:           cfg.Tuning.MaxConcurrentCatchups,
 		CatchupBandwidthBytesPerSec:     catchupBandwidth,

@@ -231,6 +231,18 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 			QueueReadyHubMaxEntriesPerScope: -1,
 		})
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+
+		_, err = NewNode(NodeConfig{
+			NodeID:                       "n-neg-l1",
+			Addr:                         "n-neg-l1:9000",
+			Clock:                        clk,
+			WALFS:                        sim.NewSimFS(sim.NewRand(8104)),
+			ShardFSFactory:               makeQueueSimShardFSFactory(8104),
+			KeyTTL:                       time.Hour,
+			ClaimTTL:                     time.Hour,
+			QueueReadyHubMaxEntriesPerL1: -1,
+		})
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 	})
 }
 

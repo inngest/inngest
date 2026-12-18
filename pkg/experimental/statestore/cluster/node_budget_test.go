@@ -217,6 +217,7 @@ func TestDynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 		QueueArenaMaxBytes:              32 << 20,
 		QueueReadyHubMaxEntries:         400,
 		QueueReadyHubMaxEntriesPerScope: 150,
+		QueueReadyHubMaxEntriesPerL1:    80,
 		NodeMemoryTotalBytes:            16 << 30,
 		NodeRunArenaBudgetBytes:         128 << 20, // 1->128MiB, 2->64MiB, 4->32MiB
 		NodeQueueArenaBudgetBytes:       16 << 20,  // 1->16MiB, 2->8MiB, 4->4MiB
@@ -292,10 +293,12 @@ func TestDynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 	require.Equal(t, int64(32<<20), node.lastPerShardRunArenaBytes.Load())
 	for _, qid := range []uint32{101, 102, 103, 104} {
 		require.Equal(t, int64(4<<20), node.QueueShard(qid).ArenaMaxBytes())
-		// ReadyHub per-shard cap = 400 / 4 = 100; per-scope scales proportionally: (100 * 150) / 400 = 37.
+		// ReadyHub per-shard cap = 400 / 4 = 100; per-scope scales proportionally: (100 * 150) / 400 = 37;
+		// per-L1 scales proportionally: (100 * 80) / 400 = 20.
 		hub := node.QueueShard(qid).ReadyHub()
 		require.Equal(t, 100, hub.MaxEntries())
 		require.Equal(t, 37, hub.MaxEntriesPerScope())
+		require.Equal(t, 20, hub.MaxEntriesPerL1())
 	}
 	for _, sid := range []uint32{1, 2, 3, 4, 101, 102, 103, 104} {
 		require.Equal(t, 1<<20, node.Replica(sid).Tail().MaxBytes())

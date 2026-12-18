@@ -72,6 +72,7 @@ type QueueShardConfig struct {
 	ColdRunEvictBatchSize            int
 	ReadyHubMaxEntries               int
 	ReadyHubMaxEntriesPerScope       int
+	ReadyHubMaxEntriesPerL1          int
 	ReadyHubOverflowProbeInterval    uint64
 	ReadyHubRotationDispatchInterval uint64
 	// OnLifecycleChange is invoked (with no QueueShard locks held) when the
@@ -145,6 +146,7 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 			Clock:                    clk,
 			MaxEntries:               cfg.ReadyHubMaxEntries,
 			MaxEntriesPerScope:       cfg.ReadyHubMaxEntriesPerScope,
+			MaxEntriesPerL1:          cfg.ReadyHubMaxEntriesPerL1,
 			OverflowProbeInterval:    cfg.ReadyHubOverflowProbeInterval,
 			RotationDispatchInterval: cfg.ReadyHubRotationDispatchInterval,
 		})

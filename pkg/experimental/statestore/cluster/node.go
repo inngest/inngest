@@ -348,6 +348,7 @@ type NodeConfig struct {
 	QueueTableOpts                        func(shardID uint32) queueengine.TableOptions
 	QueueReadyHubMaxEntries               int
 	QueueReadyHubMaxEntriesPerScope       int
+	QueueReadyHubMaxEntriesPerL1          int
 	QueueReadyHubOverflowProbeInterval    uint64
 	QueueReadyHubRotationDispatchInterval uint64
 	QueueLeaderInterval                   time.Duration
@@ -3590,7 +3591,7 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 	hasFinalizeBudget := n.cfg.NodeQueueFinalizeBudgetBytes > 0 && n.cfg.QueueFinalizePoolMaxBytes >= 0
 	hasTailBudget := n.cfg.NodeTailBudgetBytes > 0
 	hasStagingBudget := n.cfg.NodeStagingBudgetBytes > 0
-	hasReadyHubBudget := n.cfg.QueueReadyHubMaxEntries > 0
+	hasReadyHubBudget := n.cfg.QueueReadyHubMaxEntries > 0 || n.cfg.QueueReadyHubMaxEntriesPerL1 > 0
 	if !hasRunBudget && !hasQueueBudget && !hasFinalizeBudget && !hasTailBudget && !hasStagingBudget && !hasReadyHubBudget {
 		return
 	}
@@ -3701,15 +3702,32 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 		}
 	}
 	if hasReadyHubBudget && queueCount > 0 {
-		perShardEntries := max(1, n.cfg.QueueReadyHubMaxEntries/queueCount)
-		perScopeEntries := n.cfg.QueueReadyHubMaxEntriesPerScope
-		if perScopeEntries > 0 {
-			scaledScope := int(max(int64(1), (int64(perShardEntries)*int64(perScopeEntries))/int64(n.cfg.QueueReadyHubMaxEntries)))
-			perScopeEntries = min(perScopeEntries, min(perShardEntries, scaledScope))
-		}
-		for _, qs := range queueShards {
-			if hub := qs.ReadyHub(); hub != nil {
-				hub.SetLimits(perShardEntries, perScopeEntries)
+		if n.cfg.QueueReadyHubMaxEntries > 0 {
+			perShardEntries := max(1, n.cfg.QueueReadyHubMaxEntries/queueCount)
+			perScopeEntries := n.cfg.QueueReadyHubMaxEntriesPerScope
+			if perScopeEntries > 0 {
+				scaledScope := int(max(int64(1), (int64(perShardEntries)*int64(perScopeEntries))/int64(n.cfg.QueueReadyHubMaxEntries)))
+				perScopeEntries = min(perScopeEntries, min(perShardEntries, scaledScope))
+			}
+			perL1Entries := n.cfg.QueueReadyHubMaxEntriesPerL1
+			if perL1Entries > 0 {
+				scaledL1 := int(max(int64(1), (int64(perShardEntries)*int64(perL1Entries))/int64(n.cfg.QueueReadyHubMaxEntries)))
+				perL1Entries = min(perL1Entries, min(perShardEntries, scaledL1))
+			}
+			for _, qs := range queueShards {
+				if hub := qs.ReadyHub(); hub != nil {
+					hub.SetLimits(perShardEntries, perScopeEntries)
+					if n.cfg.QueueReadyHubMaxEntriesPerL1 > 0 {
+						hub.SetL1Limit(perL1Entries)
+					}
+				}
+			}
+		} else if n.cfg.QueueReadyHubMaxEntriesPerL1 > 0 {
+			perL1Entries := max(1, n.cfg.QueueReadyHubMaxEntriesPerL1/queueCount)
+			for _, qs := range queueShards {
+				if hub := qs.ReadyHub(); hub != nil {
+					hub.SetL1Limit(perL1Entries)
+				}
 			}
 		}
 	}

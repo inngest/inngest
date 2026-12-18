@@ -123,6 +123,9 @@ func (c NodeConfig) validateQueueConfig() error {
 	if c.QueueReadyHubMaxEntriesPerScope < 0 {
 		return fmt.Errorf("cluster: NodeConfig.QueueReadyHubMaxEntriesPerScope must be >= 0 (got %d): %w", c.QueueReadyHubMaxEntriesPerScope, statestore.ErrInvalidArg)
 	}
+	if c.QueueReadyHubMaxEntriesPerL1 < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueReadyHubMaxEntriesPerL1 must be >= 0 (got %d): %w", c.QueueReadyHubMaxEntriesPerL1, statestore.ErrInvalidArg)
+	}
 	if c.QueueFinalizePoolMaxBytes > 0 && c.QueueFinalizePoolMaxBytes < queueengine.MinFinalizePoolMaxBytes {
 		return fmt.Errorf("cluster: NodeConfig.QueueFinalizePoolMaxBytes must be 0, negative (unlimited), or >= %d (got %d): %w",
 			queueengine.MinFinalizePoolMaxBytes, c.QueueFinalizePoolMaxBytes, statestore.ErrInvalidArg)
@@ -320,6 +323,7 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		ColdRunEvictBatchSize:            n.cfg.QueueColdRunEvictBatchSize,
 		ReadyHubMaxEntries:               n.cfg.QueueReadyHubMaxEntries,
 		ReadyHubMaxEntriesPerScope:       n.cfg.QueueReadyHubMaxEntriesPerScope,
+		ReadyHubMaxEntriesPerL1:          n.cfg.QueueReadyHubMaxEntriesPerL1,
 		ReadyHubOverflowProbeInterval:    n.cfg.QueueReadyHubOverflowProbeInterval,
 		ReadyHubRotationDispatchInterval: n.cfg.QueueReadyHubRotationDispatchInterval,
 		OnLifecycleChange: func() {
