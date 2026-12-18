@@ -280,17 +280,14 @@ retry:
 		}
 	}
 	if pe, dup := st.pendingEnqueues[itemHash]; dup {
-		st.mu.Unlock()
-		rec.refs = 1
-		t.releaseOverlayRec(rec)
-		if waitErr != nil {
-			return queue.EnqueueResp{}, waitErr
+		cleared, nextWaitErr, retErr := t.waitDuplicatePendingEnqueue(ctx, st, itemHash, pe, rec, waitErr)
+		if retErr != nil {
+			return queue.EnqueueResp{}, retErr
 		}
-		waitErr = t.waitPendingEnqueue(ctx, pe.lsn)
-		if err := ctx.Err(); err != nil {
-			return queue.EnqueueResp{}, err
+		if !cleared {
+			waitErr = nextWaitErr
+			goto retry
 		}
-		goto retry
 	}
 	// Check post-ack idempotency ring (fast-fail without writing WAL).
 	if t.seenRing.Contains(itemHash, msToSec(nowMS)) {
@@ -299,6 +296,9 @@ retry:
 		t.releaseOverlayRec(rec)
 		return queue.EnqueueResp{ItemIDHash: itemHash}, queue.ErrIdempotentDuplicate
 	}
+	// Sample CancelEpoch BEFORE checking tombstones so any concurrent cancel
+	// bumps cancelEpoch and forces stageEnqueues to re-check under qmu.
+	tombEpoch := t.tombstones.CancelEpoch()
 	if t.tombstones.blocksEnqueue(&mut) {
 		st.mu.Unlock()
 		rec.refs = 1
@@ -367,17 +367,14 @@ retry:
 			}
 			st.mu.Lock()
 			if pe, dup := st.pendingEnqueues[itemHash]; dup {
-				st.mu.Unlock()
-				rec.refs = 1
-				t.releaseOverlayRec(rec)
-				if waitErr != nil {
-					return queue.EnqueueResp{}, waitErr
+				cleared, nextWaitErr, retErr := t.waitDuplicatePendingEnqueue(ctx, st, itemHash, pe, rec, waitErr)
+				if retErr != nil {
+					return queue.EnqueueResp{}, retErr
 				}
-				waitErr = t.waitPendingEnqueue(ctx, pe.lsn)
-				if err := ctx.Err(); err != nil {
-					return queue.EnqueueResp{}, err
+				if !cleared {
+					waitErr = nextWaitErr
+					goto retry
 				}
-				goto retry
 			}
 			if ps, ok := st.ptrs[req.Pointer]; ok {
 				if existing, dup := ps.hw.GetByID(itemHash); dup && t.arena.PackedItemIDMatches(existing.ArenaHandle, existing.EncodedLen, req.ItemID) {
@@ -390,18 +387,25 @@ retry:
 		}
 	}
 
-	s, err := t.stageEnqueues(rec, muts[len(muts)-1:], enqOff)
+	pe := newPendingEnqueueRef(req.GroupID)
+	st.pendingEnqueues[itemHash] = pe
+	rec.pendingEnq = pe
+	st.mu.Unlock()
+
+	s, err := t.stageEnqueues(rec, muts[len(muts)-1:], enqOff, tombEpoch)
 	if err != nil {
+		st.mu.Lock()
+		if cur, ok := st.pendingEnqueues[itemHash]; ok && cur == pe {
+			delete(st.pendingEnqueues, itemHash)
+		}
 		st.mu.Unlock()
 		return queue.EnqueueResp{}, err
 	}
-	st.pendingEnqueues[itemHash] = pendingEnqueue{lsn: s.LSN, groupID: req.GroupID}
-	st.mu.Unlock()
 
 	finErr := t.log.Finish(ctx, s)
 	if finErr != nil {
 		st.mu.Lock()
-		if pe, ok := st.pendingEnqueues[itemHash]; ok && pe.lsn == s.LSN {
+		if cur, ok := st.pendingEnqueues[itemHash]; ok && cur == pe {
 			delete(st.pendingEnqueues, itemHash)
 		}
 		st.mu.Unlock()
@@ -450,6 +454,32 @@ func (t *Table) waitPendingEnqueue(ctx context.Context, lsn uint64) error {
 		return t.Apply(lsn)
 	}
 	return nil
+}
+
+// waitDuplicatePendingEnqueue waits on an in-flight pendingEnqueueRef after
+// releasing st.mu, or deletes a failed-stage entry in place under st.mu.
+func (t *Table) waitDuplicatePendingEnqueue(ctx context.Context, st *stripe, itemHash queue.ItemKey, pe *pendingEnqueueRef, rec *overlayRec, prevWaitErr error) (clearedFailed bool, waitErr error, retErr error) {
+	if pe.stagedDone.Load() && pe.lsn.Load() == unassignedPendingLSN {
+		delete(st.pendingEnqueues, itemHash)
+		return true, prevWaitErr, nil
+	}
+	st.mu.Unlock()
+	rec.refs = 1
+	t.releaseOverlayRec(rec)
+	if prevWaitErr != nil {
+		return false, prevWaitErr, prevWaitErr
+	}
+	stagedLSN, ok := pe.waitStaged(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, nil, err
+	}
+	if ok {
+		prevWaitErr = t.waitPendingEnqueue(ctx, stagedLSN)
+		if err := ctx.Err(); err != nil {
+			return false, prevWaitErr, err
+		}
+	}
+	return false, prevWaitErr, nil
 }
 
 // ClaimBatch leases up to req.MaxItems due items from req.Pointer.
@@ -835,45 +865,51 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		})
 	}
 
-	// Release QueueStripe BEFORE encoding the WAL batch and buggify yield so
-	// serialization and concurrent ParkBucket/ClaimBatch never keep st.mu locked
-	// unnecessarily.
-	st.mu.Unlock()
-
-	rec, err := t.prepareOverlayRec(muts, true)
-	if err != nil {
-		return queue.ClaimBatchResp{}, err
-	}
-	sim.BuggifyYield("queue.claim.before_stage")
-
-	st.mu.Lock()
-	s, err := t.stagePreparedBypassLocked(rec)
-	if err != nil {
-		st.mu.Unlock()
-		return queue.ClaimBatchResp{}, err
-	}
+	// Record in-flight pending claim refs BEFORE releasing st.mu so concurrent
+	// ClaimBatch/eviction/prune observes them while WAL encoding + staging runs
+	// off st.mu.
+	claimRef := &pendingClaimRef{}
+	claimRef.lsn.Store(unassignedPendingLSN)
 	for _, c := range stagedClaims {
-		st.pendingClaims[c.itemIDHash] = s.LSN
+		st.pendingClaims[c.itemIDHash] = claimRef
 	}
 	if seqMode {
-		st.pendingSeqClaim[req.Pointer] = s.LSN
+		st.pendingSeqClaim[req.Pointer] = claimRef
 	}
 	st.mu.Unlock()
 
-	finErr := t.log.Finish(ctx, s)
-	if finErr != nil {
+	clearClaimRefs := func() {
 		st.mu.Lock()
 		for _, c := range stagedClaims {
-			if pLSN, ok := st.pendingClaims[c.itemIDHash]; ok && pLSN == s.LSN {
+			if cur, ok := st.pendingClaims[c.itemIDHash]; ok && cur == claimRef {
 				delete(st.pendingClaims, c.itemIDHash)
 			}
 		}
 		if seqMode {
-			if pLSN, ok := st.pendingSeqClaim[req.Pointer]; ok && pLSN == s.LSN {
+			if cur, ok := st.pendingSeqClaim[req.Pointer]; ok && cur == claimRef {
 				delete(st.pendingSeqClaim, req.Pointer)
 			}
 		}
 		st.mu.Unlock()
+	}
+
+	rec, err := t.prepareOverlayRec(muts, true)
+	if err != nil {
+		clearClaimRefs()
+		return queue.ClaimBatchResp{}, err
+	}
+	rec.pendingClaim = claimRef
+	sim.BuggifyYield("queue.claim.before_stage")
+
+	s, err := t.stagePreparedBypassLocked(rec)
+	if err != nil {
+		clearClaimRefs()
+		return queue.ClaimBatchResp{}, err
+	}
+
+	finErr := t.log.Finish(ctx, s)
+	if finErr != nil {
+		clearClaimRefs()
 		t.releaseOverlayRec(rec)
 		return queue.ClaimBatchResp{}, finErr
 	}
@@ -1594,6 +1630,15 @@ func (t *Table) commitLease(ctx context.Context, req queue.CommitLeaseReq, scope
 	if err := t.validateCommitLeaseWithCold(req.Ack.ItemIDHash, ackedCur.GroupID, muts[1:]); err != nil {
 		return nil, err
 	}
+	var tombEpoch uint64
+	if len(req.Next) > 0 {
+		tombEpoch = t.tombstones.CancelEpoch()
+		for i := 1; i < 1+len(req.Next); i++ {
+			if t.tombstones.blocksEnqueue(&muts[i]) {
+				return nil, queue.ErrCanceled
+			}
+		}
+	}
 	muts = append(muts, prioMuts...)
 	var reservedArena int64
 	if len(sizes) > 0 {
@@ -1621,7 +1666,13 @@ func (t *Table) commitLease(ctx context.Context, req queue.CommitLeaseReq, scope
 		}
 		rec.obsMulti = obsMulti
 	}
-	s, err := t.stageEnqueues(rec, muts[1:1+len(req.Next)], mutationWireLen(&muts[0]))
+	var s Staged
+	if len(req.Next) == 0 {
+		// Pure ack with 0 successors has no enqueue/cancel checks and bypasses admission.
+		s, err = t.stagePreparedBypassLocked(rec)
+	} else {
+		s, err = t.stageEnqueues(rec, muts[1:1+len(req.Next)], mutationWireLen(&muts[0]), tombEpoch)
+	}
 	if err != nil {
 		return nil, err
 	}

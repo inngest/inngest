@@ -28,10 +28,10 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	var events []queue.ReadyEvent
 	st := t.stripeOf(m.Pointer)
 	st.mu.Lock()
-	if pLSN, ok := st.pendingClaims[m.ItemIDHash]; ok && pLSN <= lsn {
+	if ref, ok := st.pendingClaims[m.ItemIDHash]; ok && ref.lsn.Load() <= lsn {
 		delete(st.pendingClaims, m.ItemIDHash)
 	}
-	if pLSN, ok := st.pendingSeqClaim[m.Pointer]; ok && pLSN <= lsn {
+	if ref, ok := st.pendingSeqClaim[m.Pointer]; ok && ref.lsn.Load() <= lsn {
 		delete(st.pendingSeqClaim, m.Pointer)
 	}
 	cutoffMS := claimCutoffMS(m.NowMS, m.LookaheadMS)

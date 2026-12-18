@@ -231,9 +231,17 @@ func TestStaleClaimCannotLeaseEarlyOldPayloadMovedToL0OrSkipSequentialHead(t *te
 			t.Fatalf("Enqueue: %v", err)
 		}
 
+		jobKey := queue.HashItemID([]byte("r2-4a-job"))
 		var fired atomic.Bool
 		sim.SetPointHook(func(point string) {
 			if point == "queue.claim.before_stage" && fired.CompareAndSwap(false, true) {
+				// Simulate a competing claim that raced before pendingClaims was visible
+				// (e.g. pre-Phase-1A window or cross-replica failover) so c2 can lease
+				// and requeue the job before c1's already-prepared OpClaim stages.
+				st := tbl.stripeOf(ptr)
+				st.mu.Lock()
+				delete(st.pendingClaims, jobKey)
+				st.mu.Unlock()
 				// Competing worker claims the job and requeues it 6s into the
 				// future (moving it into L0) with updated payload "v2".
 				c2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, ClientID: "w2"})
@@ -299,9 +307,14 @@ func TestStaleClaimCannotLeaseEarlyOldPayloadMovedToL0OrSkipSequentialHead(t *te
 			t.Fatalf("Enqueue: %v", err)
 		}
 
+		jobKey := queue.HashItemID([]byte("r2-4b-job"))
 		var fired atomic.Bool
 		sim.SetPointHook(func(point string) {
 			if point == "queue.claim.before_stage" && fired.CompareAndSwap(false, true) {
+				st := tbl.stripeOf(ptrA)
+				st.mu.Lock()
+				delete(st.pendingClaims, jobKey)
+				st.mu.Unlock()
 				c2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptrA, MaxItems: 1, ClientID: "w2"})
 				if err != nil || len(c2.Items) != 1 {
 					t.Errorf("competing ClaimBatch: items=%+v err=%v", c2.Items, err)

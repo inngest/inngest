@@ -412,9 +412,65 @@ func (ps *pointerState) canBeReady() bool {
 	return ps.hw.Len() > 0 || (ps.coldCount > ps.coldWheelCount && ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS)
 }
 
-type pendingEnqueue struct {
-	lsn     uint64
-	groupID [16]byte
+const unassignedPendingLSN = math.MaxUint64
+
+type pendingClaimRef struct {
+	lsn atomic.Uint64
+}
+
+type pendingEnqueueRef struct {
+	lsn        atomic.Uint64
+	stagedDone atomic.Bool
+	mu         sync.Mutex
+	readyCh    chan struct{}
+	groupID    [16]byte
+}
+
+func newPendingEnqueueRef(groupID [16]byte) *pendingEnqueueRef {
+	r := &pendingEnqueueRef{groupID: groupID}
+	r.lsn.Store(unassignedPendingLSN)
+	return r
+}
+
+func (p *pendingEnqueueRef) finishStage(lsn uint64) {
+	if p == nil {
+		return
+	}
+	if lsn != unassignedPendingLSN {
+		p.lsn.Store(lsn)
+	}
+	p.mu.Lock()
+	p.stagedDone.Store(true)
+	if p.readyCh != nil {
+		close(p.readyCh)
+	}
+	p.mu.Unlock()
+}
+
+func (p *pendingEnqueueRef) waitStaged(ctx context.Context) (uint64, bool) {
+	if p.stagedDone.Load() {
+		lsn := p.lsn.Load()
+		return lsn, lsn != unassignedPendingLSN
+	}
+	p.mu.Lock()
+	if p.stagedDone.Load() {
+		p.mu.Unlock()
+		lsn := p.lsn.Load()
+		return lsn, lsn != unassignedPendingLSN
+	}
+	if p.readyCh == nil {
+		p.readyCh = make(chan struct{})
+	}
+	ch := p.readyCh
+	p.mu.Unlock()
+
+	select {
+	case <-ch:
+		lsn := p.lsn.Load()
+		return lsn, lsn != unassignedPendingLSN
+	case <-ctx.Done():
+		return 0, false
+	}
 }
 
 type stripe struct {
@@ -426,9 +482,9 @@ type stripe struct {
 	readyList       []queue.PointerKey                 // resident pointers with ps.isReady == true
 	readyIdx        map[queue.PointerKey]int           // pointer -> index in readyList
 	readyRemoveGen  *atomic.Uint64                     // shared Table counter bumped on readyList swap/remove
-	pendingEnqueues map[queue.ItemKey]pendingEnqueue   // ItemIDHash -> staged LSN + GroupID
-	pendingClaims   map[queue.ItemKey]uint64           // ItemIDHash -> staged LSN
-	pendingSeqClaim map[queue.PointerKey]uint64        // sequential pointer -> staged LSN
+	pendingEnqueues map[queue.ItemKey]*pendingEnqueueRef // ItemIDHash -> in-flight enqueue ref
+	pendingClaims   map[queue.ItemKey]*pendingClaimRef   // ItemIDHash -> in-flight claim ref
+	pendingSeqClaim map[queue.PointerKey]*pendingClaimRef // sequential pointer -> in-flight claim ref
 	coldDirtyPtrs   map[coldqueue.PointerHash]struct{} // pointers that may have unpopped dead/mutated cold copies
 	coldDirtyGen    uint64                             // incremented on every markColdDirtyLocked
 }
@@ -1126,9 +1182,9 @@ func NewTable(o TableOptions) (*Table, error) {
 		t.stripes[i].ptrs = make(map[queue.PointerKey]*pointerState)
 		t.stripes[i].readyIdx = make(map[queue.PointerKey]int)
 		t.stripes[i].readyRemoveGen = &t.readyRemoveGen
-		t.stripes[i].pendingEnqueues = make(map[queue.ItemKey]pendingEnqueue)
-		t.stripes[i].pendingClaims = make(map[queue.ItemKey]uint64)
-		t.stripes[i].pendingSeqClaim = make(map[queue.PointerKey]uint64)
+		t.stripes[i].pendingEnqueues = make(map[queue.ItemKey]*pendingEnqueueRef)
+		t.stripes[i].pendingClaims = make(map[queue.ItemKey]*pendingClaimRef)
+		t.stripes[i].pendingSeqClaim = make(map[queue.PointerKey]*pendingClaimRef)
 	}
 	if t.cold != nil && shouldStartAsyncSpill(o.AsyncColdSpill, o.Clock) {
 		t.asyncSpill = newAsyncSpillWorker(t, defaultAsyncSpillQueueCap)
@@ -2417,17 +2473,17 @@ func (t *Table) clearPendingAboveLSN(lsn uint64) {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for id, pe := range st.pendingEnqueues {
-			if pe.lsn > lsn {
+			if pe.lsn.Load() > lsn {
 				delete(st.pendingEnqueues, id)
 			}
 		}
-		for id, sLSN := range st.pendingClaims {
-			if sLSN > lsn {
+		for id, ref := range st.pendingClaims {
+			if ref.lsn.Load() > lsn {
 				delete(st.pendingClaims, id)
 			}
 		}
-		for ptr, sLSN := range st.pendingSeqClaim {
-			if sLSN > lsn {
+		for ptr, ref := range st.pendingSeqClaim {
+			if ref.lsn.Load() > lsn {
 				delete(st.pendingSeqClaim, ptr)
 			}
 		}

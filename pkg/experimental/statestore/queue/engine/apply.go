@@ -1298,7 +1298,7 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 	var events []queue.ReadyEvent
 	st := t.stripeOf(m.Pointer)
 	st.mu.Lock()
-	if pe, ok := st.pendingEnqueues[m.ItemIDHash]; ok && pe.lsn <= lsn {
+	if pe, ok := st.pendingEnqueues[m.ItemIDHash]; ok && pe.lsn.Load() <= lsn {
 		delete(st.pendingEnqueues, m.ItemIDHash)
 	}
 	var seqView applyColdSeqView
@@ -1408,7 +1408,7 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 	var events []queue.ReadyEvent
 	st := t.stripeOf(m.Pointer)
 	st.mu.Lock()
-	if pe, ok := st.pendingEnqueues[m.ItemIDHash]; ok && pe.lsn <= lsn {
+	if pe, ok := st.pendingEnqueues[m.ItemIDHash]; ok && pe.lsn.Load() <= lsn {
 		delete(st.pendingEnqueues, m.ItemIDHash)
 	}
 	// Skip live duplicates (returning ExistingGroupID), post-ack idempotent

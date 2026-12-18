@@ -35,6 +35,9 @@ func (t *Table) rememberCancelLocked(lsn uint64, m *Mutation) {
 }
 
 func (t *Table) pruneCancelsLocked() {
+	if len(t.pendingCancels) == 0 {
+		return
+	}
 	applied := t.appliedLSN.Load()
 	for len(t.pendingCancels) > 0 && t.pendingCancels[0].lsn <= applied {
 		if len(t.pendingCancels) == 1 {
@@ -91,21 +94,33 @@ func (t *Table) stageCancel(rec *overlayRec, m *Mutation) (Staged, error) {
 
 // stageEnqueues checks the whole successor set in WAL order.  replicas can
 // collect tombstones at different times so each record carries the decision.
-func (t *Table) stageEnqueues(rec *overlayRec, enqueues []Mutation, offset int) (Staged, error) {
+// When tombEpoch != 0 and matches t.tombstones.CancelEpoch() under qmu, the
+// caller already checked blocksEnqueue after sampling tombEpoch so the
+// tombstone re-scan can be skipped safely.
+func (t *Table) stageEnqueues(rec *overlayRec, enqueues []Mutation, offset int, tombEpoch uint64) (Staged, error) {
 	sim.BuggifyYield("queue.enqueue.before_stage")
 	t.qmu.Lock()
 	defer t.qmu.Unlock()
 	t.pruneCancelsLocked()
 	through := t.lastLSN.Load()
+	recheckTombs := tombEpoch == 0 || t.tombstones.CancelEpoch() != tombEpoch
+	hasPendingCancels := len(t.pendingCancels) > 0
 	for i := range enqueues {
 		m := &enqueues[i]
-		if t.tombstones.blocksEnqueue(m) {
+		if recheckTombs && t.tombstones.blocksEnqueue(m) {
+			rec.pendingEnq.finishStage(unassignedPendingLSN)
 			rec.refs = 1
 			t.releaseOverlayRec(rec)
 			return Staged{}, queue.ErrCanceled
 		}
-		patchEnqueueDecision(rec.payload, offset, through, t.pendingCancelLocked(m, nil))
-		offset += mutationWireLen(m)
+		var drop bool
+		if hasPendingCancels {
+			drop = t.pendingCancelLocked(m, nil)
+		}
+		patchEnqueueDecision(rec.payload, offset, through, drop)
+		if i+1 < len(enqueues) {
+			offset += mutationWireLen(m)
+		}
 	}
 	// CommitLease with 0 successors is a pure ack and bypasses admission;
 	// Enqueue and CommitLease with >= 1 successor are growth writes (gated).

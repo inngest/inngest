@@ -582,6 +582,7 @@ type tombstoneStore struct {
 	mu            lockrank.RWMutex[lockrank.QueueTombLeaf]
 	canceledCount atomic.Int64  // fast-path 0 ns skip when 0
 	maxDeadLSN    atomic.Uint64 // monotonic highest cancel/superseded LSN
+	cancelEpoch   atomic.Uint64 // monotonic bump on every cancel tombstone write/restore/clear
 
 	groups     *offheapGroupTombTable
 	items      *offheapKey16TombTable
@@ -614,12 +615,21 @@ func newTombstoneStore() (*tombstoneStore, error) {
 		_ = pt.Close()
 		return nil, err
 	}
-	return &tombstoneStore{
+	ts := &tombstoneStore{
 		groups:     g,
 		items:      it,
 		pointers:   pt,
 		superseded: sup,
-	}, nil
+	}
+	ts.cancelEpoch.Store(1)
+	return ts, nil
+}
+
+// CancelEpoch returns a monotonic counter bumped whenever a cancel tombstone
+// is written, restored, or cleared. Callers must sample CancelEpoch() BEFORE
+// reading tombstones in pre-checks so any concurrent cancel invalidates the sample.
+func (ts *tombstoneStore) CancelEpoch() uint64 {
+	return ts.cancelEpoch.Load()
 }
 
 // HasAny is a lock-free fast-path check; when false, callers skip tombstone
@@ -664,6 +674,7 @@ func (ts *tombstoneStore) AddGroup(groupID [16]byte, cancelLSN uint64) error {
 	if inserted {
 		ts.recomputeCount()
 	}
+	ts.cancelEpoch.Add(1)
 	return nil
 }
 
@@ -680,6 +691,7 @@ func (ts *tombstoneStore) AddItem(itemIDHash queue.ItemKey, cancelLSN uint64) er
 	if inserted {
 		ts.recomputeCount()
 	}
+	ts.cancelEpoch.Add(1)
 	return nil
 }
 
@@ -704,6 +716,7 @@ func (ts *tombstoneStore) AddPointer(ptrHash coldqueue.PointerHash, cancelLSN ui
 	if inserted {
 		ts.recomputeCount()
 	}
+	ts.cancelEpoch.Add(1)
 	return nil
 }
 
@@ -722,6 +735,7 @@ func (ts *tombstoneStore) AddBulkRule(rule BulkCancelRule) {
 	ts.rules = append(ts.rules, rule)
 	ts.raiseMaxDeadLSN(rule.CancelLSN)
 	ts.recomputeCount()
+	ts.cancelEpoch.Add(1)
 }
 
 // AddSuperseded records that any cold copy of itemKey with effectiveMutLSN <=
@@ -1078,6 +1092,7 @@ func (ts *tombstoneStore) Restore(snap tombstoneSnapshot) error {
 	}
 	ts.epochSeq = snap.EpochSeq
 	ts.recomputeCount()
+	ts.cancelEpoch.Add(1)
 	return nil
 }
 
@@ -1166,6 +1181,7 @@ func (ts *tombstoneStore) clearLocked() {
 	ts.epochSeq = 0
 	ts.maxDeadLSN.Store(0)
 	ts.canceledCount.Store(0)
+	ts.cancelEpoch.Add(1)
 }
 
 func (ts *tombstoneStore) Clear() {

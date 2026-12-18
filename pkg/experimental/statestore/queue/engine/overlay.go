@@ -151,6 +151,8 @@ type overlayRec struct {
 	resumeIdx          int
 	partialOut         *applyOutcome
 	next               *overlayRec
+	pendingClaim       *pendingClaimRef
+	pendingEnq         *pendingEnqueueRef
 
 	// Non-replicated DRAM sideband for per-bucket observeRawKeyLocked (0 on WAL replay).
 	// Single-enqueue (Enqueue and 1-successor CommitLease) uses the inline fixed
@@ -285,6 +287,8 @@ func (t *Table) prepareOverlayRec(muts []Mutation, callerRef bool) (*overlayRec,
 		r.refs = 1
 	}
 	r.next = nil
+	r.pendingClaim = nil
+	r.pendingEnq = nil
 	r.obsRawKeyHash = 0
 	r.obsSampleLen = 0
 	r.obsMulti = nil
@@ -359,11 +363,20 @@ func (t *Table) stageOrdered(r *overlayRec) (Staged, error) {
 func (t *Table) stageOrderedWithAdmission(r *overlayRec, bypassAdmission bool) (Staged, error) {
 	s, err := t.stageRecord(r.payload, bypassAdmission)
 	if err != nil {
+		if r.pendingEnq != nil {
+			r.pendingEnq.finishStage(unassignedPendingLSN)
+		}
 		r.refs = 1
 		t.releaseOverlayRec(r)
 		return Staged{}, err
 	}
 	r.lsn = s.LSN
+	if r.pendingClaim != nil {
+		r.pendingClaim.lsn.Store(s.LSN)
+	}
+	if r.pendingEnq != nil {
+		r.pendingEnq.finishStage(s.LSN)
+	}
 	if r.hasPark {
 		t.raiseMaxStagedParkLSN(s.LSN)
 	}
@@ -451,6 +464,8 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 	r.hasCaller = false
 	r.outcome.Store(nil)
 	r.next = nil
+	r.pendingClaim = nil
+	r.pendingEnq = nil
 	r.obsRawKeyHash = 0
 	r.obsSampleLen = 0
 	r.obsMulti = nil
