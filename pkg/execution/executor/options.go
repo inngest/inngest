@@ -201,6 +201,21 @@ func WithSemaphoreManager(sm constraintapi.SemaphoreManager) ExecutorOpt {
 	return set(func(e *executor) { e.semaphoreManager = sm })
 }
 
+// WithDurableSemaphoreOwnership enables owner-based admission for newly
+// scheduled manual semaphores. Keep it disabled until every worker and the
+// capacity store support owner-aware admission and terminal reconciliation.
+func WithDurableSemaphoreOwnership(enabled bool) ExecutorOpt {
+	if !enabled {
+		return WithDurableSemaphoreOwnershipForAccount(nil)
+	}
+	return WithDurableSemaphoreOwnershipForAccount(func(context.Context, uuid.UUID) bool { return true })
+}
+
+// WithDurableSemaphoreOwnershipForAccount selects owned admission for new runs.
+func WithDurableSemaphoreOwnershipForAccount(eligible func(context.Context, uuid.UUID) bool) ExecutorOpt {
+	return set(func(e *executor) { e.durableSemaphoreOwnership = eligible })
+}
+
 func WithUseConstraintAPI(uca constraintapi.UseConstraintAPIFn) ExecutorOpt {
 	return set(func(e *executor) { e.useConstraintAPI = uca })
 }

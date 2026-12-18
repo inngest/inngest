@@ -7,6 +7,7 @@
 package statev2
 
 import (
+	v1 "github.com/inngest/inngest/proto/gen/constraintapi/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	structpb "google.golang.org/protobuf/types/known/structpb"
@@ -292,6 +293,7 @@ type Config struct {
 	// the state proxy round-trip.
 	SemaphoresJson string                 `protobuf:"bytes,17,opt,name=semaphores_json,json=semaphoresJson,proto3" json:"semaphores_json,omitempty"`
 	ScheduledAt    *timestamppb.Timestamp `protobuf:"bytes,18,opt,name=scheduled_at,json=scheduledAt,proto3" json:"scheduled_at,omitempty"`
+	SemaphoreOwner *v1.SemaphoreOwner     `protobuf:"bytes,19,opt,name=semaphore_owner,json=semaphoreOwner,proto3" json:"semaphore_owner,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -441,6 +443,13 @@ func (x *Config) GetSemaphoresJson() string {
 func (x *Config) GetScheduledAt() *timestamppb.Timestamp {
 	if x != nil {
 		return x.ScheduledAt
+	}
+	return nil
+}
+
+func (x *Config) GetSemaphoreOwner() *v1.SemaphoreOwner {
+	if x != nil {
+		return x.SemaphoreOwner
 	}
 	return nil
 }
@@ -3603,7 +3612,7 @@ var File_state_v2_state_proto protoreflect.FileDescriptor
 
 const file_state_v2_state_proto_rawDesc = "" +
 	"\n" +
-	"\x14state/v2/state.proto\x12\bstate.v2\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x98\x01\n" +
+	"\x14state/v2/state.proto\x12\bstate.v2\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1econstraintapi/v1/service.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x98\x01\n" +
 	"\bMetadata\x12\x1c\n" +
 	"\x02id\x18\x01 \x01(\v2\f.state.v2.IDR\x02id\x12(\n" +
 	"\x06config\x18\x02 \x01(\v2\x10.state.v2.ConfigR\x06config\x12.\n" +
@@ -3613,7 +3622,7 @@ const file_state_v2_state_proto_rawDesc = "" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x1f\n" +
 	"\vfunction_id\x18\x02 \x01(\tR\n" +
 	"functionId\x12(\n" +
-	"\x06tenant\x18\x03 \x01(\v2\x10.state.v2.TenantR\x06tenant\"\x81\x06\n" +
+	"\x06tenant\x18\x03 \x01(\v2\x10.state.v2.TenantR\x06tenant\"\xcc\x06\n" +
 	"\x06Config\x12)\n" +
 	"\x10function_version\x18\x02 \x01(\x03R\x0ffunctionVersion\x12#\n" +
 	"\rcron_schedule\x18\x03 \x01(\tR\fcronSchedule\x12\x17\n" +
@@ -3633,7 +3642,8 @@ const file_state_v2_state_proto_rawDesc = "" +
 	"\acontext\x18\x0f \x01(\v2\x17.google.protobuf.StructR\acontext\x12\x15\n" +
 	"\x06has_ai\x18\x10 \x01(\bR\x05hasAi\x12'\n" +
 	"\x0fsemaphores_json\x18\x11 \x01(\tR\x0esemaphoresJson\x12=\n" +
-	"\fscheduled_at\x18\x12 \x01(\v2\x1a.google.protobuf.TimestampR\vscheduledAtB\f\n" +
+	"\fscheduled_at\x18\x12 \x01(\v2\x1a.google.protobuf.TimestampR\vscheduledAt\x12I\n" +
+	"\x0fsemaphore_owner\x18\x13 \x01(\v2 .constraintapi.v1.SemaphoreOwnerR\x0esemaphoreOwnerB\f\n" +
 	"\n" +
 	"_replay_idB\x12\n" +
 	"\x10_original_run_idB\x12\n" +
@@ -3993,6 +4003,7 @@ var file_state_v2_state_proto_goTypes = []any{
 	nil,                               // 68: state.v2.LoadDefersMetaResponse.DefersEntry
 	(*timestamppb.Timestamp)(nil),     // 69: google.protobuf.Timestamp
 	(*structpb.Struct)(nil),           // 70: google.protobuf.Struct
+	(*v1.SemaphoreOwner)(nil),         // 71: constraintapi.v1.SemaphoreOwner
 }
 var file_state_v2_state_proto_depIdxs = []int32{
 	3,  // 0: state.v2.Metadata.id:type_name -> state.v2.ID
@@ -4003,106 +4014,107 @@ var file_state_v2_state_proto_depIdxs = []int32{
 	5,  // 5: state.v2.Config.concurrency_keys:type_name -> state.v2.ConcurrencyKey
 	70, // 6: state.v2.Config.context:type_name -> google.protobuf.Struct
 	69, // 7: state.v2.Config.scheduled_at:type_name -> google.protobuf.Timestamp
-	2,  // 8: state.v2.CreateStateRequest.metadata:type_name -> state.v2.Metadata
-	2,  // 9: state.v2.CreateStateResponse.metadata:type_name -> state.v2.Metadata
-	64, // 10: state.v2.CreateStateResponse.steps:type_name -> state.v2.CreateStateResponse.StepsEntry
-	3,  // 11: state.v2.DeleteStateRequest.id:type_name -> state.v2.ID
-	3,  // 12: state.v2.LoadMetadataRequest.id:type_name -> state.v2.ID
-	2,  // 13: state.v2.LoadMetadataResponse.metadata:type_name -> state.v2.Metadata
-	3,  // 14: state.v2.UpdateMetadataRequest.id:type_name -> state.v2.ID
-	69, // 15: state.v2.UpdateMetadataRequest.started_at:type_name -> google.protobuf.Timestamp
-	3,  // 16: state.v2.SaveStepRequest.id:type_name -> state.v2.ID
-	3,  // 17: state.v2.SavePendingRequest.id:type_name -> state.v2.ID
-	3,  // 18: state.v2.ExistsRequest.id:type_name -> state.v2.ID
-	3,  // 19: state.v2.LookupIdempotencyRequest.id:type_name -> state.v2.ID
-	23, // 20: state.v2.LookupIdempotencyResponse.entry:type_name -> state.v2.IdempotencyEntry
-	3,  // 21: state.v2.LoadEventsRequest.id:type_name -> state.v2.ID
-	3,  // 22: state.v2.LoadStepsRequest.id:type_name -> state.v2.ID
-	65, // 23: state.v2.LoadStepsResponse.steps:type_name -> state.v2.LoadStepsResponse.StepsEntry
-	3,  // 24: state.v2.LoadStateRequest.id:type_name -> state.v2.ID
-	2,  // 25: state.v2.LoadStateResponse.metadata:type_name -> state.v2.Metadata
-	66, // 26: state.v2.LoadStateResponse.steps:type_name -> state.v2.LoadStateResponse.StepsEntry
-	0,  // 27: state.v2.Defer.schedule_status:type_name -> state.v2.DeferStatus
-	0,  // 28: state.v2.DeferMeta.schedule_status:type_name -> state.v2.DeferStatus
-	3,  // 29: state.v2.SaveDeferRequest.id:type_name -> state.v2.ID
-	31, // 30: state.v2.SaveDeferRequest.defer:type_name -> state.v2.Defer
-	3,  // 31: state.v2.SetDeferStatusRequest.id:type_name -> state.v2.ID
-	0,  // 32: state.v2.SetDeferStatusRequest.status:type_name -> state.v2.DeferStatus
-	3,  // 33: state.v2.SaveRejectedDeferRequest.id:type_name -> state.v2.ID
-	3,  // 34: state.v2.LoadDefersRequest.id:type_name -> state.v2.ID
-	67, // 35: state.v2.LoadDefersResponse.defers:type_name -> state.v2.LoadDefersResponse.DefersEntry
-	3,  // 36: state.v2.LoadDefersMetaRequest.id:type_name -> state.v2.ID
-	68, // 37: state.v2.LoadDefersMetaResponse.defers:type_name -> state.v2.LoadDefersMetaResponse.DefersEntry
-	43, // 38: state.v2.Pause.identifier:type_name -> state.v2.PauseIdentifier
-	44, // 39: state.v2.ConsumePauseRequest.pause:type_name -> state.v2.Pause
-	45, // 40: state.v2.ConsumePauseRequest.opts:type_name -> state.v2.ConsumePauseOpts
-	46, // 41: state.v2.ConsumePauseResponse.result:type_name -> state.v2.ConsumePauseResult
-	50, // 42: state.v2.InboxWait.batch:type_name -> state.v2.InboxBatch
-	51, // 43: state.v2.InboxWake.wait:type_name -> state.v2.InboxWait
-	3,  // 44: state.v2.SaveInboxMessageRequest.id:type_name -> state.v2.ID
-	49, // 45: state.v2.SaveInboxMessageRequest.message:type_name -> state.v2.InboxMessage
-	1,  // 46: state.v2.SaveInboxMessageResponse.outcome:type_name -> state.v2.InboxSaveOutcome
-	53, // 47: state.v2.SaveInboxMessageResponse.wake:type_name -> state.v2.InboxWake
-	3,  // 48: state.v2.RecordInboxWaitRequest.id:type_name -> state.v2.ID
-	51, // 49: state.v2.RecordInboxWaitRequest.wait:type_name -> state.v2.InboxWait
-	53, // 50: state.v2.RecordInboxWaitResponse.wake:type_name -> state.v2.InboxWake
-	3,  // 51: state.v2.TimeoutInboxWaitRequest.id:type_name -> state.v2.ID
-	53, // 52: state.v2.TimeoutInboxWaitResponse.wake:type_name -> state.v2.InboxWake
-	3,  // 53: state.v2.CloseInboxRequest.id:type_name -> state.v2.ID
-	52, // 54: state.v2.CloseInboxRequest.closing:type_name -> state.v2.InboxClose
-	53, // 55: state.v2.CloseInboxResponse.wake:type_name -> state.v2.InboxWake
-	3,  // 56: state.v2.DeleteInboxWaitRequest.id:type_name -> state.v2.ID
-	31, // 57: state.v2.LoadDefersResponse.DefersEntry.value:type_name -> state.v2.Defer
-	32, // 58: state.v2.LoadDefersMetaResponse.DefersEntry.value:type_name -> state.v2.DeferMeta
-	8,  // 59: state.v2.RunService.Create:input_type -> state.v2.CreateStateRequest
-	10, // 60: state.v2.RunService.Delete:input_type -> state.v2.DeleteStateRequest
-	20, // 61: state.v2.RunService.Exists:input_type -> state.v2.ExistsRequest
-	22, // 62: state.v2.RunService.LookupIdempotency:input_type -> state.v2.LookupIdempotencyRequest
-	14, // 63: state.v2.RunService.UpdateMetadata:input_type -> state.v2.UpdateMetadataRequest
-	16, // 64: state.v2.RunService.SaveStep:input_type -> state.v2.SaveStepRequest
-	18, // 65: state.v2.RunService.SavePending:input_type -> state.v2.SavePendingRequest
-	47, // 66: state.v2.RunService.ConsumePause:input_type -> state.v2.ConsumePauseRequest
-	33, // 67: state.v2.RunService.SaveDefer:input_type -> state.v2.SaveDeferRequest
-	35, // 68: state.v2.RunService.SetDeferStatus:input_type -> state.v2.SetDeferStatusRequest
-	37, // 69: state.v2.RunService.SaveRejectedDefer:input_type -> state.v2.SaveRejectedDeferRequest
-	54, // 70: state.v2.RunService.SaveInboxMessage:input_type -> state.v2.SaveInboxMessageRequest
-	56, // 71: state.v2.RunService.RecordInboxWait:input_type -> state.v2.RecordInboxWaitRequest
-	58, // 72: state.v2.RunService.TimeoutInboxWait:input_type -> state.v2.TimeoutInboxWaitRequest
-	60, // 73: state.v2.RunService.CloseInbox:input_type -> state.v2.CloseInboxRequest
-	62, // 74: state.v2.RunService.DeleteInboxWait:input_type -> state.v2.DeleteInboxWaitRequest
-	12, // 75: state.v2.RunService.LoadMetadata:input_type -> state.v2.LoadMetadataRequest
-	25, // 76: state.v2.RunService.LoadEvents:input_type -> state.v2.LoadEventsRequest
-	27, // 77: state.v2.RunService.LoadSteps:input_type -> state.v2.LoadStepsRequest
-	29, // 78: state.v2.RunService.LoadState:input_type -> state.v2.LoadStateRequest
-	39, // 79: state.v2.RunService.LoadDefers:input_type -> state.v2.LoadDefersRequest
-	41, // 80: state.v2.RunService.LoadDefersMeta:input_type -> state.v2.LoadDefersMetaRequest
-	9,  // 81: state.v2.RunService.Create:output_type -> state.v2.CreateStateResponse
-	11, // 82: state.v2.RunService.Delete:output_type -> state.v2.DeleteStateResponse
-	21, // 83: state.v2.RunService.Exists:output_type -> state.v2.ExistsResponse
-	24, // 84: state.v2.RunService.LookupIdempotency:output_type -> state.v2.LookupIdempotencyResponse
-	15, // 85: state.v2.RunService.UpdateMetadata:output_type -> state.v2.UpdateMetadataResponse
-	17, // 86: state.v2.RunService.SaveStep:output_type -> state.v2.SaveStepResponse
-	19, // 87: state.v2.RunService.SavePending:output_type -> state.v2.SavePendingResponse
-	48, // 88: state.v2.RunService.ConsumePause:output_type -> state.v2.ConsumePauseResponse
-	34, // 89: state.v2.RunService.SaveDefer:output_type -> state.v2.SaveDeferResponse
-	36, // 90: state.v2.RunService.SetDeferStatus:output_type -> state.v2.SetDeferStatusResponse
-	38, // 91: state.v2.RunService.SaveRejectedDefer:output_type -> state.v2.SaveRejectedDeferResponse
-	55, // 92: state.v2.RunService.SaveInboxMessage:output_type -> state.v2.SaveInboxMessageResponse
-	57, // 93: state.v2.RunService.RecordInboxWait:output_type -> state.v2.RecordInboxWaitResponse
-	59, // 94: state.v2.RunService.TimeoutInboxWait:output_type -> state.v2.TimeoutInboxWaitResponse
-	61, // 95: state.v2.RunService.CloseInbox:output_type -> state.v2.CloseInboxResponse
-	63, // 96: state.v2.RunService.DeleteInboxWait:output_type -> state.v2.DeleteInboxWaitResponse
-	13, // 97: state.v2.RunService.LoadMetadata:output_type -> state.v2.LoadMetadataResponse
-	26, // 98: state.v2.RunService.LoadEvents:output_type -> state.v2.LoadEventsResponse
-	28, // 99: state.v2.RunService.LoadSteps:output_type -> state.v2.LoadStepsResponse
-	30, // 100: state.v2.RunService.LoadState:output_type -> state.v2.LoadStateResponse
-	40, // 101: state.v2.RunService.LoadDefers:output_type -> state.v2.LoadDefersResponse
-	42, // 102: state.v2.RunService.LoadDefersMeta:output_type -> state.v2.LoadDefersMetaResponse
-	81, // [81:103] is the sub-list for method output_type
-	59, // [59:81] is the sub-list for method input_type
-	59, // [59:59] is the sub-list for extension type_name
-	59, // [59:59] is the sub-list for extension extendee
-	0,  // [0:59] is the sub-list for field type_name
+	71, // 8: state.v2.Config.semaphore_owner:type_name -> constraintapi.v1.SemaphoreOwner
+	2,  // 9: state.v2.CreateStateRequest.metadata:type_name -> state.v2.Metadata
+	2,  // 10: state.v2.CreateStateResponse.metadata:type_name -> state.v2.Metadata
+	64, // 11: state.v2.CreateStateResponse.steps:type_name -> state.v2.CreateStateResponse.StepsEntry
+	3,  // 12: state.v2.DeleteStateRequest.id:type_name -> state.v2.ID
+	3,  // 13: state.v2.LoadMetadataRequest.id:type_name -> state.v2.ID
+	2,  // 14: state.v2.LoadMetadataResponse.metadata:type_name -> state.v2.Metadata
+	3,  // 15: state.v2.UpdateMetadataRequest.id:type_name -> state.v2.ID
+	69, // 16: state.v2.UpdateMetadataRequest.started_at:type_name -> google.protobuf.Timestamp
+	3,  // 17: state.v2.SaveStepRequest.id:type_name -> state.v2.ID
+	3,  // 18: state.v2.SavePendingRequest.id:type_name -> state.v2.ID
+	3,  // 19: state.v2.ExistsRequest.id:type_name -> state.v2.ID
+	3,  // 20: state.v2.LookupIdempotencyRequest.id:type_name -> state.v2.ID
+	23, // 21: state.v2.LookupIdempotencyResponse.entry:type_name -> state.v2.IdempotencyEntry
+	3,  // 22: state.v2.LoadEventsRequest.id:type_name -> state.v2.ID
+	3,  // 23: state.v2.LoadStepsRequest.id:type_name -> state.v2.ID
+	65, // 24: state.v2.LoadStepsResponse.steps:type_name -> state.v2.LoadStepsResponse.StepsEntry
+	3,  // 25: state.v2.LoadStateRequest.id:type_name -> state.v2.ID
+	2,  // 26: state.v2.LoadStateResponse.metadata:type_name -> state.v2.Metadata
+	66, // 27: state.v2.LoadStateResponse.steps:type_name -> state.v2.LoadStateResponse.StepsEntry
+	0,  // 28: state.v2.Defer.schedule_status:type_name -> state.v2.DeferStatus
+	0,  // 29: state.v2.DeferMeta.schedule_status:type_name -> state.v2.DeferStatus
+	3,  // 30: state.v2.SaveDeferRequest.id:type_name -> state.v2.ID
+	31, // 31: state.v2.SaveDeferRequest.defer:type_name -> state.v2.Defer
+	3,  // 32: state.v2.SetDeferStatusRequest.id:type_name -> state.v2.ID
+	0,  // 33: state.v2.SetDeferStatusRequest.status:type_name -> state.v2.DeferStatus
+	3,  // 34: state.v2.SaveRejectedDeferRequest.id:type_name -> state.v2.ID
+	3,  // 35: state.v2.LoadDefersRequest.id:type_name -> state.v2.ID
+	67, // 36: state.v2.LoadDefersResponse.defers:type_name -> state.v2.LoadDefersResponse.DefersEntry
+	3,  // 37: state.v2.LoadDefersMetaRequest.id:type_name -> state.v2.ID
+	68, // 38: state.v2.LoadDefersMetaResponse.defers:type_name -> state.v2.LoadDefersMetaResponse.DefersEntry
+	43, // 39: state.v2.Pause.identifier:type_name -> state.v2.PauseIdentifier
+	44, // 40: state.v2.ConsumePauseRequest.pause:type_name -> state.v2.Pause
+	45, // 41: state.v2.ConsumePauseRequest.opts:type_name -> state.v2.ConsumePauseOpts
+	46, // 42: state.v2.ConsumePauseResponse.result:type_name -> state.v2.ConsumePauseResult
+	50, // 43: state.v2.InboxWait.batch:type_name -> state.v2.InboxBatch
+	51, // 44: state.v2.InboxWake.wait:type_name -> state.v2.InboxWait
+	3,  // 45: state.v2.SaveInboxMessageRequest.id:type_name -> state.v2.ID
+	49, // 46: state.v2.SaveInboxMessageRequest.message:type_name -> state.v2.InboxMessage
+	1,  // 47: state.v2.SaveInboxMessageResponse.outcome:type_name -> state.v2.InboxSaveOutcome
+	53, // 48: state.v2.SaveInboxMessageResponse.wake:type_name -> state.v2.InboxWake
+	3,  // 49: state.v2.RecordInboxWaitRequest.id:type_name -> state.v2.ID
+	51, // 50: state.v2.RecordInboxWaitRequest.wait:type_name -> state.v2.InboxWait
+	53, // 51: state.v2.RecordInboxWaitResponse.wake:type_name -> state.v2.InboxWake
+	3,  // 52: state.v2.TimeoutInboxWaitRequest.id:type_name -> state.v2.ID
+	53, // 53: state.v2.TimeoutInboxWaitResponse.wake:type_name -> state.v2.InboxWake
+	3,  // 54: state.v2.CloseInboxRequest.id:type_name -> state.v2.ID
+	52, // 55: state.v2.CloseInboxRequest.closing:type_name -> state.v2.InboxClose
+	53, // 56: state.v2.CloseInboxResponse.wake:type_name -> state.v2.InboxWake
+	3,  // 57: state.v2.DeleteInboxWaitRequest.id:type_name -> state.v2.ID
+	31, // 58: state.v2.LoadDefersResponse.DefersEntry.value:type_name -> state.v2.Defer
+	32, // 59: state.v2.LoadDefersMetaResponse.DefersEntry.value:type_name -> state.v2.DeferMeta
+	8,  // 60: state.v2.RunService.Create:input_type -> state.v2.CreateStateRequest
+	10, // 61: state.v2.RunService.Delete:input_type -> state.v2.DeleteStateRequest
+	20, // 62: state.v2.RunService.Exists:input_type -> state.v2.ExistsRequest
+	22, // 63: state.v2.RunService.LookupIdempotency:input_type -> state.v2.LookupIdempotencyRequest
+	14, // 64: state.v2.RunService.UpdateMetadata:input_type -> state.v2.UpdateMetadataRequest
+	16, // 65: state.v2.RunService.SaveStep:input_type -> state.v2.SaveStepRequest
+	18, // 66: state.v2.RunService.SavePending:input_type -> state.v2.SavePendingRequest
+	47, // 67: state.v2.RunService.ConsumePause:input_type -> state.v2.ConsumePauseRequest
+	33, // 68: state.v2.RunService.SaveDefer:input_type -> state.v2.SaveDeferRequest
+	35, // 69: state.v2.RunService.SetDeferStatus:input_type -> state.v2.SetDeferStatusRequest
+	37, // 70: state.v2.RunService.SaveRejectedDefer:input_type -> state.v2.SaveRejectedDeferRequest
+	54, // 71: state.v2.RunService.SaveInboxMessage:input_type -> state.v2.SaveInboxMessageRequest
+	56, // 72: state.v2.RunService.RecordInboxWait:input_type -> state.v2.RecordInboxWaitRequest
+	58, // 73: state.v2.RunService.TimeoutInboxWait:input_type -> state.v2.TimeoutInboxWaitRequest
+	60, // 74: state.v2.RunService.CloseInbox:input_type -> state.v2.CloseInboxRequest
+	62, // 75: state.v2.RunService.DeleteInboxWait:input_type -> state.v2.DeleteInboxWaitRequest
+	12, // 76: state.v2.RunService.LoadMetadata:input_type -> state.v2.LoadMetadataRequest
+	25, // 77: state.v2.RunService.LoadEvents:input_type -> state.v2.LoadEventsRequest
+	27, // 78: state.v2.RunService.LoadSteps:input_type -> state.v2.LoadStepsRequest
+	29, // 79: state.v2.RunService.LoadState:input_type -> state.v2.LoadStateRequest
+	39, // 80: state.v2.RunService.LoadDefers:input_type -> state.v2.LoadDefersRequest
+	41, // 81: state.v2.RunService.LoadDefersMeta:input_type -> state.v2.LoadDefersMetaRequest
+	9,  // 82: state.v2.RunService.Create:output_type -> state.v2.CreateStateResponse
+	11, // 83: state.v2.RunService.Delete:output_type -> state.v2.DeleteStateResponse
+	21, // 84: state.v2.RunService.Exists:output_type -> state.v2.ExistsResponse
+	24, // 85: state.v2.RunService.LookupIdempotency:output_type -> state.v2.LookupIdempotencyResponse
+	15, // 86: state.v2.RunService.UpdateMetadata:output_type -> state.v2.UpdateMetadataResponse
+	17, // 87: state.v2.RunService.SaveStep:output_type -> state.v2.SaveStepResponse
+	19, // 88: state.v2.RunService.SavePending:output_type -> state.v2.SavePendingResponse
+	48, // 89: state.v2.RunService.ConsumePause:output_type -> state.v2.ConsumePauseResponse
+	34, // 90: state.v2.RunService.SaveDefer:output_type -> state.v2.SaveDeferResponse
+	36, // 91: state.v2.RunService.SetDeferStatus:output_type -> state.v2.SetDeferStatusResponse
+	38, // 92: state.v2.RunService.SaveRejectedDefer:output_type -> state.v2.SaveRejectedDeferResponse
+	55, // 93: state.v2.RunService.SaveInboxMessage:output_type -> state.v2.SaveInboxMessageResponse
+	57, // 94: state.v2.RunService.RecordInboxWait:output_type -> state.v2.RecordInboxWaitResponse
+	59, // 95: state.v2.RunService.TimeoutInboxWait:output_type -> state.v2.TimeoutInboxWaitResponse
+	61, // 96: state.v2.RunService.CloseInbox:output_type -> state.v2.CloseInboxResponse
+	63, // 97: state.v2.RunService.DeleteInboxWait:output_type -> state.v2.DeleteInboxWaitResponse
+	13, // 98: state.v2.RunService.LoadMetadata:output_type -> state.v2.LoadMetadataResponse
+	26, // 99: state.v2.RunService.LoadEvents:output_type -> state.v2.LoadEventsResponse
+	28, // 100: state.v2.RunService.LoadSteps:output_type -> state.v2.LoadStepsResponse
+	30, // 101: state.v2.RunService.LoadState:output_type -> state.v2.LoadStateResponse
+	40, // 102: state.v2.RunService.LoadDefers:output_type -> state.v2.LoadDefersResponse
+	42, // 103: state.v2.RunService.LoadDefersMeta:output_type -> state.v2.LoadDefersMetaResponse
+	82, // [82:104] is the sub-list for method output_type
+	60, // [60:82] is the sub-list for method input_type
+	60, // [60:60] is the sub-list for extension type_name
+	60, // [60:60] is the sub-list for extension extendee
+	0,  // [0:60] is the sub-list for field type_name
 }
 
 func init() { file_state_v2_state_proto_init() }

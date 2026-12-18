@@ -84,7 +84,35 @@ local function addConcurrencyUsage(target, index, value)
 	usage["u"] = getConcurrencyCount(value.c.ilk)
 	table.insert(target, usage)
 end
+local function isOwnedSemaphore(owner, semaphore)
+	return owner ~= nil and semaphore.rel == 1
+end
+local function isSemaphoreOwnerClosed(owner)
+	return owner ~= nil and redis.call("HEXISTS", owner, "closed") == 1
+end
+local function ownedSemaphoreWeight(owner, semaphore)
+	if not isOwnedSemaphore(owner, semaphore) then
+		return nil
+	end
+	return tonumber(redis.call("HGET", owner, semaphore.k))
+end
+local function claimOwnedSemaphore(owner, semaphore, weight, identity, accountID, envID, functionID)
+	redis.call("HSET", owner, semaphore.k, weight)
+	redis.call("HSETNX", "{cs}:sem:owners", owner, cjson.encode({
+		owner = identity,
+		account = accountID,
+		env = envID,
+		fn = functionID,
+	}))
+end
 local additions = ARGV[9] and cjson.decode(ARGV[9])
+local owner = ARGV[10]
+if owner == "" then
+	owner = nil
+end
+if isSemaphoreOwnerClosed(owner) then
+	return { 0, cjson.encode({ s = 5 }) }
+end
 local opIdempotency = call("GET", keyOperationIdempotency)
 if opIdempotency ~= nil and opIdempotency ~= false then
 	debug("hit operation idempotency")
@@ -134,9 +162,14 @@ if additions then
 	local exhausted = {}
 	for index, sem in ipairs(additions) do
 		local held = existing[sem.k]
+		local owned = ownedSemaphoreWeight(owner, sem)
 		if held then
-			if held.w ~= sem.w or held.rel ~= sem.rel then
+			if held.w ~= sem.w or held.rel ~= sem.rel or isOwnedSemaphore(owner, sem) then
 				return redis.error_reply("ERR incompatible semaphore on lease")
+			end
+		elseif owned ~= nil then
+			if owned ~= sem.w then
+				return redis.error_reply("ERR owned semaphore weight changed")
 			end
 		else
 			local usage = tonumber(call("GET", sem.k)) or 0
@@ -150,11 +183,17 @@ if additions then
 	if #exhausted > 0 then
 		return { 0, cjson.encode({ s = 6, es = exhausted }) }
 	end
+	local addedToLease = false
 	for _, sem in ipairs(missing) do
 		call("INCRBY", sem.k, sem.w)
-		table.insert(constraints, { k = 4, sem = sem })
+		if isOwnedSemaphore(owner, sem) then
+			claimOwnedSemaphore(owner, sem, sem.w, cjson.decode(ARGV[11]), accountID, requestDetails.e, requestDetails.f)
+		else
+			table.insert(constraints, { k = 4, sem = sem })
+			addedToLease = true
+		end
 	end
-	if #missing > 0 then
+	if addedToLease then
 		local oldRequest = cjson.decode(requestStateStr)
 		oldRequest.a = oldRequest.a - 1
 		if oldRequest.a == 0 then

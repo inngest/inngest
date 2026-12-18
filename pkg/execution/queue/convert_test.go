@@ -690,8 +690,11 @@ func TestIdentifierProtoRoundTrip(t *testing.T) {
 	originalRunID := ulid.Make()
 	replayID := uuid.New()
 	priorityFactor := int64(11)
+	runID := ulid.Make()
+	owner := constraintapi.RunSemaphoreOwner(runID)
 	original := state.Identifier{
-		RunID:           ulid.Make(),
+		RunID:           runID,
+		SemaphoreOwner:  &owner,
 		WorkflowID:      uuid.New(),
 		WorkflowVersion: 9,
 		EventID:         ulid.Make(),
@@ -1085,6 +1088,7 @@ func TestProtoConversionFieldCoverage(t *testing.T) {
 			"ParallelMode",
 			"ParallelCoalesceKey",
 			"Semaphores",
+			"SemaphoreOwner",
 		},
 		ignored: map[string]string{
 			"EnqueuedAt": "derived from QueueItem.EnqueuedAt when decoding a QueueItem",
@@ -1147,6 +1151,7 @@ func TestProtoConversionFieldCoverage(t *testing.T) {
 			"PriorityFactor",
 			"CustomConcurrencyKeys",
 			"Semaphores",
+			"SemaphoreOwner",
 		},
 	})
 

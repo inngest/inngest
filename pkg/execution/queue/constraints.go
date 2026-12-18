@@ -14,6 +14,7 @@ import (
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/service"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
+	"github.com/inngest/inngest/pkg/util/errs"
 	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -429,6 +430,16 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 ) (ItemLeaseConstraintCheckResult, error) {
 	l := logger.StdlibLogger(ctx)
 
+	ownedManager, supportsOwnership := q.CapacityManager.(constraintapi.OwnedSemaphoreCapacityManager)
+	owner := item.Data.SemaphoreOwner
+	if owner != nil {
+		if !supportsOwnership || item.Data.Identifier.RunID == ulid.Zero || item.Data.Kind != KindStart ||
+			*owner != constraintapi.RunSemaphoreOwner(item.Data.Identifier.RunID) || !hasManualSemaphore(item.Data.Semaphores) ||
+			shadowPart.SystemQueueName != nil || shadowPart.AccountID == nil || shadowPart.EnvID == nil || shadowPart.FunctionID == nil {
+			return ItemLeaseConstraintCheckResult{}, fmt.Errorf("cannot admit start item with a semaphore owner")
+		}
+	}
+
 	// Disable lease checks for system queues
 	// NOTE: This also disables constraint updates during processing, for consistency.
 	if shadowPart.SystemQueueName != nil {
@@ -490,6 +501,8 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 	needsSemaphores := len(item.Data.Semaphores) > 0 &&
 		!q.semaphoreConstraintChecksDisabled(ctx, *shadowPart.AccountID) &&
 		(!bypassAppSemaphore || hasNonAppSemaphore(item.Data.Semaphores))
+
+	needsSemaphores = needsSemaphores || owner != nil
 	activeRefillLease := item.CapacityLease != nil && item.CapacityLease.LeaseID.Timestamp().After(now)
 	adder, supportsExtension := q.CapacityManager.(constraintapi.LeaseConstraintAdder)
 	enrichRefillLease := supportsExtension && needsSemaphores
@@ -535,7 +548,7 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 				additions = append(additions, semaphoreConstraintItem(sem))
 			}
 			current := item.CapacityLease
-			res, exhausted, err := adder.AddLeaseConstraints(ctx, &constraintapi.CapacityExtendLeaseRequest{
+			extendReq := &constraintapi.CapacityExtendLeaseRequest{
 				AccountID:      *shadowPart.AccountID,
 				LeaseID:        current.LeaseID,
 				IdempotencyKey: current.LeaseID.String(),
@@ -546,9 +559,17 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 					Service:           constraintapi.ServiceExecutor,
 					RunProcessingMode: constraintapi.RunProcessingModeBackground,
 				},
-			}, additions)
+			}
+			var res *constraintapi.CapacityExtendLeaseResponse
+			var exhausted []constraintapi.ConstraintItem
+			var err errs.InternalError
+			if owner != nil {
+				res, exhausted, err = ownedManager.AddLeaseConstraintsForOwner(ctx, extendReq, additions, *owner)
+			} else {
+				res, exhausted, err = adder.AddLeaseConstraints(ctx, extendReq, additions)
+			}
 			switch {
-			case errors.Is(err, constraintapi.ErrAddLeaseConstraintsUnsupported):
+			case owner == nil && errors.Is(err, constraintapi.ErrAddLeaseConstraintsUnsupported):
 				// A mixed-version deployment can still use the dispatch path
 				// for backends that do not support atomic extension.
 				switch {
@@ -630,7 +651,7 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 		return result, nil
 	}
 
-	res, err := q.CapacityManager.Acquire(ctx, &constraintapi.CapacityAcquireRequest{
+	req := &constraintapi.CapacityAcquireRequest{
 		AccountID:            *shadowPart.AccountID,
 		EnvID:                *shadowPart.EnvID,
 		AppID:                item.Data.Identifier.AppID,
@@ -653,9 +674,16 @@ func (q *queueProcessor) ItemLeaseConstraintCheck(
 			Location:          constraintapi.CallerLocationItemLease,
 			RunProcessingMode: constraintapi.RunProcessingModeBackground,
 		},
-	})
+	}
+	var res *constraintapi.CapacityAcquireResponse
+	var err errs.InternalError
+	if owner != nil {
+		res, err = ownedManager.AcquireForOwner(ctx, req, *owner)
+	} else {
+		res, err = q.CapacityManager.Acquire(ctx, req)
+	}
 	if err != nil {
-		if errors.Is(err, constraintapi.ErrAccountNotFound) {
+		if errors.Is(err, constraintapi.ErrAccountNotFound) && owner == nil {
 			metrics.IncrQueueItemConstraintCheckCounter(ctx, enums.QueueItemConstraintReasonAccountMissing.String(), metrics.CounterOpt{
 				PkgName: pkgName,
 			})

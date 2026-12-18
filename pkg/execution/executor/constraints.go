@@ -282,7 +282,7 @@ func stepSemaphores(md sv2.Metadata) []constraintapi.Semaphore {
 // concurrency slot for the item when it leased it.  only a start item that
 // still carries its manual-release semaphores takes one.
 func takesFnConcurrencySlot(item queue.Item) bool {
-	if item.Kind != queue.KindStart || item.RunInfo == nil || item.RunInfo.CapacityLease == nil {
+	if item.Kind != queue.KindStart || item.RunInfo == nil || item.RunInfo.CapacityLease == nil || item.SemaphoreOwner != nil {
 		return false
 	}
 	return len(constraintapi.ManualReleaseSemaphores(item.Semaphores)) > 0
@@ -294,6 +294,9 @@ func takesFnConcurrencySlot(item queue.Item) bool {
 // start of the run.  it returns nothing when the run is gone, because the
 // Finalize that deleted it released them.
 func (e *executor) semaphoresToRelease(ctx context.Context, md sv2.Metadata) []constraintapi.Semaphore {
+	if md.Config.SemaphoreOwner != nil {
+		return nil
+	}
 	sems := constraintapi.ManualReleaseSemaphores(md.Config.Semaphores)
 	if len(sems) == 0 {
 		return nil
@@ -319,7 +322,7 @@ func (e *executor) semaphoresToRelease(ctx context.Context, md sv2.Metadata) []c
 		)
 		startedAt = md.Config.StartedAt
 	}
-	if startedAt.IsZero() {
+	if loaded.Config.SemaphoreOwner != nil || startedAt.IsZero() {
 		return nil
 	}
 	return sems
@@ -327,9 +330,9 @@ func (e *executor) semaphoresToRelease(ctx context.Context, md sv2.Metadata) []c
 
 // evaluateFnConcurrency evaluates function concurrency limits against event data
 // and returns the corresponding semaphore entries to store in run metadata.
-func (e *executor) evaluateFnConcurrency(
+func evaluateFnConcurrency(
 	ctx context.Context,
-	accountID, functionID uuid.UUID,
+	functionID uuid.UUID,
 	fnLimits []inngest.FnConcurrency,
 	evtMap map[string]any,
 ) []constraintapi.Semaphore {

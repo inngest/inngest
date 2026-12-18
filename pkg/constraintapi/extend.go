@@ -21,7 +21,7 @@ type extendLeaseScriptResponse struct {
 	EnvID                   string                       `json:"e,omitempty"`
 	AppID                   string                       `json:"ai,omitempty"`
 	FunctionID              string                       `json:"f,omitempty"`
-	StoredConstraints       []SerializedConstraintItem   `json:"sc"`
+	StoredConstraints       flexibleStoredConstraints    `json:"sc"`
 	ConstraintUsage         flexibleConstraintUsageArray `json:"cu"`
 	ExhaustedSemaphores     flexibleIntArray             `json:"es"`
 	OperationIdempotencyHit int                          `json:"oih"`
@@ -29,10 +29,10 @@ type extendLeaseScriptResponse struct {
 
 // ExtendLease implements CapacityManager.
 func (r *redisCapacityManager) ExtendLease(ctx context.Context, req *CapacityExtendLeaseRequest) (*CapacityExtendLeaseResponse, errs.InternalError) {
-	return r.updateLease(ctx, req, nil)
+	return r.updateLease(ctx, req, nil, "", nil)
 }
 
-func (r *redisCapacityManager) updateLease(ctx context.Context, req *CapacityExtendLeaseRequest, additions []SerializedSemaphoreConstraint) (*CapacityExtendLeaseResponse, errs.InternalError) {
+func (r *redisCapacityManager) updateLease(ctx context.Context, req *CapacityExtendLeaseRequest, additions []SerializedSemaphoreConstraint, ownerKey string, owner *SemaphoreOwner) (*CapacityExtendLeaseResponse, errs.InternalError) {
 	l := logger.StdlibLogger(ctx)
 
 	// Validate request
@@ -67,7 +67,7 @@ func (r *redisCapacityManager) updateLease(ctx context.Context, req *CapacityExt
 			return nil, errs.Wrap(0, false, "invalid additional semaphores: %w", err)
 		}
 		idempotencyKey = r.keyOperationIdempotency(req.AccountID, "ext-sem",
-			fmt.Sprintf("%s:%s:%x", req.IdempotencyKey, req.LeaseID, sha256.Sum256(additionData)))
+			fmt.Sprintf("%s:%s:%s:%x", req.IdempotencyKey, req.LeaseID, ownerKey, sha256.Sum256(additionData)))
 	}
 
 	keys := []string{
@@ -99,7 +99,11 @@ func (r *redisCapacityManager) updateLease(ctx context.Context, req *CapacityExt
 		return nil, errs.Wrap(0, false, "invalid args: %w", err)
 	}
 	if len(additions) > 0 {
-		args = append(args, string(additionData))
+		ownerData, err := json.Marshal(owner)
+		if err != nil {
+			return nil, errs.Wrap(0, false, "invalid semaphore owner: %w", err)
+		}
+		args = append(args, string(additionData), ownerKey, string(ownerData))
 	}
 
 	l.Trace(
@@ -169,6 +173,8 @@ func (r *redisCapacityManager) updateLease(ctx context.Context, req *CapacityExt
 
 		// TODO: Track status (1: cleaned up, 2: cleaned up or lease superseded, 3: lease expired)
 		return res, nil
+	case 5:
+		return nil, errs.Wrap(0, false, "%w", ErrSemaphoreOwnerClosed)
 	case 6:
 		return res, nil
 	case 4:

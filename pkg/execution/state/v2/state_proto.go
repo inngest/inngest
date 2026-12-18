@@ -146,6 +146,7 @@ func ConfigToProto(c Config) (*pb.Config, error) {
 		Context:         pbCtx,
 		HasAi:           c.HasAI,
 		SemaphoresJson:  semaphoresJSON,
+		SemaphoreOwner:  constraintapi.SemaphoreOwnerToProto(c.SemaphoreOwner),
 	}, nil
 }
 
@@ -254,6 +255,7 @@ func ConfigFromProto(pbCfg *pb.Config) (Config, error) {
 		Context:               ctx,
 		HasAI:                 pbCfg.HasAi,
 		Semaphores:            semaphores,
+		SemaphoreOwner:        constraintapi.SemaphoreOwnerFromProto(pbCfg.GetSemaphoreOwner()),
 	}), nil
 }
 
