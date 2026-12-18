@@ -74,7 +74,11 @@ function Authed() {
     from: '/_authed/verify',
     shouldThrow: false,
   });
-  if (oauthApproval || mcpApproval || verification) {
+  const requestConfirmation = useMatch({
+    from: '/_authed/compute/request-confirmation',
+    shouldThrow: false,
+  });
+  if (oauthApproval || mcpApproval || verification || requestConfirmation) {
     return <Outlet />;
   }
 
