@@ -1002,6 +1002,22 @@ func IncrStatestoreCatchupStreamBytes(ctx context.Context, delta int64, opts Cou
 	statestoreCounter(ctx, delta, "catchup_stream_bytes_total", "Real-time catchup stream bytes transferred, tagged by direction", "By", opts)
 }
 
+func IncrStatestoreCatchupDeltaChunks(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "catchup_delta_chunks_total", "Distinct delta chunks served by source", "", opts)
+}
+
+func IncrStatestoreCatchupDeltaBytes(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "catchup_delta_bytes_total", "WAL bytes read and record payload bytes served during streamed delta catchup", "By", opts)
+}
+
+func IncrStatestoreCatchupDeltaPinTime(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "catchup_delta_pin_microseconds_total", "Time that streamed delta sessions held WAL pins", "us", opts)
+}
+
+func IncrStatestoreCatchupDeltaFallbacks(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "catchup_delta_fallbacks_total", "Streamed delta attempts that require a snapshot by reason", "", opts)
+}
+
 func GaugeStatestoreCatchupBandwidthLimitBytesPerSec(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "catchup_bandwidth_limit_bytes_per_sec", "Configured catchup streaming bandwidth limit in bytes per second", "By/s", opts)
 }
