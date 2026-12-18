@@ -190,6 +190,11 @@ export function useComputeVerification(
         payload.verification?.checks.some(
           (check) => check.kind === kind && check.passed,
         );
+      if ((command.kind === 'send' || command.kind === 'code') && payload.error)
+        step.current?.('phone_failed', {
+          stage: command.kind,
+          reason: payload.error,
+        });
       if (command.kind === 'send' && !payload.error)
         step.current?.('code_sent');
       if (command.kind === 'code' && passed('PHONE'))
@@ -222,6 +227,11 @@ export function useComputeVerification(
       return payload;
     } catch {
       if (version === epoch.current) {
+        if (command.kind === 'send' || command.kind === 'code')
+          step.current?.('phone_failed', {
+            stage: command.kind,
+            reason: 'NETWORK',
+          });
         // A write may have succeeded. Read its result before offering another write.
         await load();
         if (version === epoch.current)

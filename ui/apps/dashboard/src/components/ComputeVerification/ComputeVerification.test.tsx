@@ -38,6 +38,7 @@ vi.mock(
 );
 
 beforeEach(() => {
+  localStorage.clear();
   window.scrollTo = vi.fn();
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
@@ -120,7 +121,7 @@ describe('supplied verification state', () => {
       setup(scenarioState(id));
       expect(
         screen
-          .getByRole('link', { name: 'Email us to request access' })
+          .getByRole('link', { name: 'Request access' })
           .getAttribute('href'),
       ).toMatch(/^mailto:hello@inngest\.com\?/);
     },
@@ -136,9 +137,23 @@ describe('supplied verification state', () => {
   });
 });
 
+function start() {
+  fireEvent.click(screen.getByRole('button', { name: 'Start verification' }));
+}
 describe('phone and code interactions', () => {
+  it('explains requirements once and resumes on the same account', () => {
+    const { unmount } = setup();
+    expect(screen.getByRole('heading').textContent).toBe('Verify your account');
+    expect(screen.getByText(/US-issued credit/)).toBeTruthy();
+    expect(screen.queryByLabelText('Mobile number')).toBeNull();
+    start();
+    unmount();
+    setup();
+    expect(screen.getByLabelText('Mobile number')).toBeTruthy();
+  });
   it('validates missing/malformed numbers, formats a pasted +1 number, and preserves input after a failure', async () => {
     const { actions, rerender } = setup();
+    start();
     fireEvent.click(screen.getByRole('button', { name: 'Send code' }));
     expect(screen.getByRole('alert').textContent).toBe(
       'Enter your mobile number.',
@@ -174,6 +189,7 @@ describe('phone and code interactions', () => {
         }),
     );
     setup({}, actions);
+    start();
     fireEvent.change(screen.getByLabelText('Mobile number'), {
       target: { value: '4155550132' },
     });
@@ -236,6 +252,7 @@ describe('phone and code interactions', () => {
         new Promise<void>((_, reject) => (fail = () => reject(new Error()))),
     );
     setup(scenarioState('happy'), actions);
+    start();
     const input = screen.getByLabelText<HTMLInputElement>('Mobile number');
     fireEvent.change(input, { target: { value: '4155550132' } });
     input.focus();
@@ -286,6 +303,7 @@ describe('phone and code interactions', () => {
   });
   it('clears local inputs and errors when account context changes', () => {
     const { actions, rerender } = setup();
+    start();
     fireEvent.change(screen.getByLabelText('Mobile number'), {
       target: { value: '123' },
     });
@@ -300,6 +318,7 @@ describe('phone and code interactions', () => {
         actions={actions}
       />,
     );
+    start();
     expect(screen.getByLabelText<HTMLInputElement>('Mobile number').value).toBe(
       '',
     );
@@ -308,6 +327,15 @@ describe('phone and code interactions', () => {
 });
 
 describe('card, email, and completion', () => {
+  it.each([
+    [true, /won’t be charged on the free plan/],
+    [false, /This card will become your default/],
+    [undefined, /On a paid plan/],
+  ] as const)('shows card terms for isFreePlan=%s', (isFreePlan, copy) => {
+    setup({ ...scenarioState('saved'), isFreePlan });
+    expect(screen.getByText(copy)).toBeTruthy();
+    expect(screen.getByText('$0.00')).toBeTruthy();
+  });
   it('shows general card failures without marking individual fields invalid', () => {
     render(
       <ComputeVerification
@@ -360,7 +388,9 @@ describe('card, email, and completion', () => {
       expect(actions.onReturn).toHaveBeenCalledOnce();
     } else {
       expect(
-        screen.getByText('Return to your terminal to continue your deploy.'),
+        screen.getByText(
+          'You can now use features like Compute and Sandboxes. Return to your terminal to continue your deployment.',
+        ),
       ).toBeTruthy();
       expect(screen.queryByRole('button')).toBeNull();
       expect(actions.onReturn).not.toHaveBeenCalled();
@@ -370,6 +400,7 @@ describe('card, email, and completion', () => {
     vi.useFakeTimers();
     render(<VerificationDemo />);
     await act(async () => vi.advanceTimersByTimeAsync(0));
+    start();
     fireEvent.change(screen.getByLabelText('Mobile number'), {
       target: { value: '4155550132' },
     });
@@ -403,9 +434,7 @@ describe('card, email, and completion', () => {
     ).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Verify card' }));
     await act(async () => vi.advanceTimersByTimeAsync(650));
-    expect(screen.getByRole('heading').textContent).toBe(
-      'Verification completed!',
-    );
+    expect(screen.getByRole('heading').textContent).toBe('Account verified');
   });
   it('populates saved-progress card fixtures from the review controls', async () => {
     window.history.replaceState(null, '', '/?scenario=saved');

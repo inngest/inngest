@@ -1,3 +1,6 @@
+import { useQuery } from 'urql';
+import { GetCurrentPlanDocument } from '@/gql/graphql';
+import { getVerificationScreen } from './state';
 import { useOrganizationList } from '@clerk/tanstack-react-start';
 import type { ProfileDisplayType } from '@/queries/server/profile';
 import { pathCreator } from '@/utils/urls';
@@ -22,10 +25,8 @@ export function ConnectedVerification({
   profileID: string;
   onManageEmail: () => void;
 }): JSX.Element {
-  const controller = useComputeVerification(
-    account_id,
-    useVerificationTracking(account_id, source),
-  );
+  const track = useVerificationTracking(account_id, source);
+  const controller = useComputeVerification(account_id, track);
   const account = controller.account;
   // The link names an account UUID; show the user's matching organization.
   const { userMemberships } = useOrganizationList({
@@ -55,7 +56,17 @@ export function ConnectedVerification({
   if (controller.loading && !account) state.status = 'loading';
   else if (controller.readError) state.status = 'unavailable';
   state.pending = controller.pending;
+  const [plan] = useQuery({
+    query: GetCurrentPlanDocument,
+    pause: getVerificationScreen(state) !== 'card',
+    requestPolicy: 'network-only',
+  });
+  if (!plan.fetching && !plan.error)
+    state.isFreePlan = plan.data?.account.plan?.isFree;
   const baseActions: VerificationActions = {
+    onStart: () => track('started'),
+    onRequestAccess: () => track('request_access_clicked'),
+    onCardViewed: () => track('card_viewed'),
     onSendCode: async (phoneNumber) => {
       await controller.run({ kind: 'send', phoneNumber });
     },
