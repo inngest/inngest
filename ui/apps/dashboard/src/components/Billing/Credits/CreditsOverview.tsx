@@ -7,6 +7,7 @@ import { BillingPaymentStatusBanner } from '@/components/PaymentStatusBanner/Bil
 import { pathCreator } from '@/utils/urls';
 import { CurrentBill } from './CurrentBill';
 import { OrganizationUsage } from './OrganizationUsage';
+import { PlatformAddons, type PlatformAddon } from './PlatformAddons';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -16,15 +17,16 @@ type Props = {
     currentPeriodStart: string | null;
     currentPeriodEnd: string | null;
   } | null;
+  platformAddons: PlatformAddon[] | 'failed';
 } & Pick<React.ComponentProps<typeof CurrentBill>, 'invoice' | 'paymentMethod'>;
 
-// CreditsOverview is the billing overview for credit-based plans. Its usage
-// and add-on sections are filled in by later milestones.
+// CreditsOverview is the billing overview for credit-based plans.
 export function CreditsOverview({
   plan,
   subscription,
   invoice,
   paymentMethod,
+  platformAddons,
 }: Props) {
   const { isLoaded: orgLoaded, membership } = useOrganization();
   const canManageBilling = orgLoaded && membership?.role === 'org:admin';
@@ -64,7 +66,9 @@ export function CreditsOverview({
           <Section title="Organization usage">
             <OrganizationUsage invoice={invoice} />
           </Section>
-          <Section title="Platform add-ons" />
+          <Section title="Platform add-ons">
+            <PlatformAddons addons={platformAddons} />
+          </Section>
         </div>
         <Section title="Current bill">
           <CurrentBill
