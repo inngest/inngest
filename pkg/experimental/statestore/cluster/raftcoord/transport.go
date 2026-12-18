@@ -72,22 +72,6 @@ func effectiveRaftTLS(cfg Config) (serverTLS, clientTLS *tls.Config, err error) 
 	return serverTLS, clientTLS, nil
 }
 
-// isHostnameAdvertiseAddr reports whether addr is a non-empty host:port whose
-// host is a DNS hostname rather than a literal IP address.
-func isHostnameAdvertiseAddr(addr string) bool {
-	if addr == "" {
-		return false
-	}
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil || host == "" {
-		return false
-	}
-	if i := strings.IndexByte(host, '%'); i >= 0 {
-		host = host[:i]
-	}
-	return net.ParseIP(host) == nil
-}
-
 // tcpTransport builds a HashiCorp Raft TCP transport listening at bindAddr and
 // advertising cfg.RaftAdvertiseAddr (defaulting to the bound bindAddr). When
 // TLS, LoopbackOnly, a DNS hostname RaftAdvertiseAddr, or a port-0
@@ -113,23 +97,28 @@ func tcpTransport(bindAddr string, timeout time.Duration, logOut io.Writer, cfg 
 	if err != nil {
 		return nil, err
 	}
-	if serverTLS == nil && clientTLS == nil && !cfg.LoopbackOnly && !isHostnameAdvertiseAddr(cfg.RaftAdvertiseAddr) {
-		advertise, err := net.ResolveTCPAddr("tcp", advStr)
-		if err != nil {
-			return nil, err
-		}
-		if cfg.RaftAdvertiseAddr == "" {
-			var adv net.Addr = advertise
-			if advertise.Port == 0 {
-				adv = nil
+	if serverTLS == nil && clientTLS == nil && !cfg.LoopbackOnly && !rafttls.IsHostnameAdvertiseAddr(cfg.RaftAdvertiseAddr) {
+		// Reject invalid non-IP advertise strings through rafttls.Listen
+		// instead of letting net.ResolveTCPAddr accept legacy shorthands like
+		// "0:9002" or "0.0:9002".
+		if cfg.RaftAdvertiseAddr == "" || isLiteralIPAddr(cfg.RaftAdvertiseAddr) {
+			advertise, err := net.ResolveTCPAddr("tcp", advStr)
+			if err != nil {
+				return nil, err
 			}
-			return raft.NewTCPTransport(bindAddr, adv, 3, timeout, logOut)
+			if cfg.RaftAdvertiseAddr == "" {
+				var adv net.Addr = advertise
+				if advertise.Port == 0 {
+					adv = nil
+				}
+				return raft.NewTCPTransport(bindAddr, adv, 3, timeout, logOut)
+			}
+			if advertise.Port != 0 {
+				return raft.NewTCPTransport(bindAddr, advertise, 3, timeout, logOut)
+			}
 		}
-		if advertise.Port != 0 {
-			return raft.NewTCPTransport(bindAddr, advertise, 3, timeout, logOut)
-		}
-		// AdvertiseAddr uses port 0: fall through to rafttls.Listen so the
-		// bound listener port is substituted into the advertised TCP address.
+		// AdvertiseAddr uses port 0 or needs strict hostname validation: fall
+		// through to rafttls.Listen.
 	}
 
 	layer, err := rafttls.Listen(bindAddr, rafttls.Config{
@@ -144,6 +133,17 @@ func tcpTransport(bindAddr string, timeout time.Duration, logOut io.Writer, cfg 
 		return nil, err
 	}
 	return raft.NewNetworkTransport(layer, 3, timeout, logOut), nil
+}
+
+func isLiteralIPAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return false
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	return net.ParseIP(host) != nil
 }
 
 // raftLogWriter bridges HashiCorp Raft's io.Writer log sink to logger.Logger.

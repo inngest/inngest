@@ -459,8 +459,11 @@ func New(cfg Config) (*RaftCoordinator, error) {
 	conf.LocalID = c.raftID
 	// a process that discovers its cluster answers Raft RPCs only after it
 	// joins.  with NoBootstrap, with Peers that name only this process or with
-	// a store that has state, it answers at once.
-	c.gate.joined.Store(existing || !discoverMode)
+	// a store that has state, it answers once Raft is open unless its local
+	// persisted configuration records a stale Raft address (e.g. pod IP
+	// changed on restart); in that case the gate stays closed until the
+	// cluster updates its address so it never acknowledges RPCs intended for a
+	// previous occupant of a recycled IP.
 	if !existing && !cfg.NoBootstrap && !discoverMode && len(cfg.Peers) > 0 {
 		// Peers names only this process, because other peers start discovery.
 		membership := raft.Configuration{}
@@ -485,6 +488,7 @@ func New(cfg Config) (*RaftCoordinator, error) {
 		return fail(err)
 	}
 	c.raft = r
+	c.gate.joined.Store((existing || !discoverMode) && !c.selfRaftAddrStale())
 	isVoter := c.selfIsVoter
 	c.gate.isVoter.Store(&isVoter)
 	mayVote := c.selfMayVote
@@ -744,6 +748,29 @@ func (c *RaftCoordinator) onLoseLeadership() {
 func (c *RaftCoordinator) watchLeadership() {
 	defer c.bgWG.Done()
 	leaderCh := c.raft.LeaderCh()
+	var (
+		selfAddrTimer *time.Timer
+		selfAddrCh    <-chan time.Time
+	)
+	stopSelfAddrTimer := func() {
+		if selfAddrTimer != nil {
+			selfAddrTimer.Stop()
+			selfAddrTimer = nil
+			selfAddrCh = nil
+		}
+	}
+	defer stopSelfAddrTimer()
+
+	scheduleSelfAddrRetry := func() {
+		stopSelfAddrTimer()
+		delay := c.cfg.DiscoveryInterval
+		if delay <= 0 {
+			delay = defaultDiscoveryInterval
+		}
+		selfAddrTimer = time.NewTimer(delay)
+		selfAddrCh = selfAddrTimer.C
+	}
+
 	for {
 		select {
 		case <-c.stopCh:
@@ -761,8 +788,21 @@ func (c *RaftCoordinator) watchLeadership() {
 			)
 			if isLeader {
 				c.onBecomeLeader()
+				if c.IsLeader() && c.selfRaftAddrStale() {
+					if !c.tryUpdateSelfRaftAddr() && c.IsLeader() && c.selfRaftAddrStale() {
+						scheduleSelfAddrRetry()
+					}
+				}
 			} else {
+				stopSelfAddrTimer()
 				c.onLoseLeadership()
+			}
+		case <-selfAddrCh:
+			stopSelfAddrTimer()
+			if c.IsLeader() && c.selfRaftAddrStale() {
+				if !c.tryUpdateSelfRaftAddr() && c.IsLeader() && c.selfRaftAddrStale() {
+					scheduleSelfAddrRetry()
+				}
 			}
 		}
 	}

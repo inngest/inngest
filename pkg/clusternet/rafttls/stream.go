@@ -91,10 +91,20 @@ type hostPortAddr struct {
 func (a hostPortAddr) Network() string { return "tcp" }
 func (a hostPortAddr) String() string  { return a.addr }
 
+// IsHostnameAdvertiseAddr reports whether raw is a non-empty host:port whose
+// host is a valid RFC 1123 DNS hostname (not a literal IP, unspecified
+// shorthand such as "0" or "0.0", or empty host). Callers use this to decide
+// whether to preserve raw verbatim across pod IP changes.
+func IsHostnameAdvertiseAddr(raw string) bool {
+	_, _, isHostname, err := parseHostnameAdvertiseAddr(raw)
+	return err == nil && isHostname
+}
+
 // parseHostnameAdvertiseAddr checks whether raw is an explicit host:port whose
-// host is a DNS hostname rather than a literal IP or empty wildcard. When it is
-// a hostname, it validates the port (0..65535 or named TCP port) and returns
-// (host, port, true, nil). Literal IPs return ("", 0, false, nil).
+// host is a valid RFC 1123 DNS hostname rather than a literal IP or empty
+// wildcard. When it is a valid hostname, it validates the port (0..65535 or
+// named TCP port) and returns (host, port, true, nil). Literal IPs return
+// ("", 0, false, nil).
 func parseHostnameAdvertiseAddr(raw string) (host string, port int, isHostname bool, err error) {
 	if raw == "" {
 		return "", 0, false, nil
@@ -109,7 +119,11 @@ func parseHostnameAdvertiseAddr(raw string) (host string, port int, isHostname b
 	if isLiteralIP(h) {
 		return "", 0, false, nil
 	}
-	if strings.TrimSpace(h) != h || strings.ContainsAny(h, " \t\r\n") {
+	// Bracketed non-IP hosts (e.g. "[foo.svc]:9002") are never valid hostnames.
+	if strings.HasPrefix(raw, "[") {
+		return "", 0, false, fmt.Errorf("%w: bracketed non-IP host in %q", ErrNotAdvertisable, raw)
+	}
+	if !isValidDNSHostname(h) {
 		return "", 0, false, fmt.Errorf("%w: invalid hostname in %q", ErrNotAdvertisable, raw)
 	}
 	p, convErr := strconv.Atoi(portStr)
@@ -123,6 +137,68 @@ func parseHostnameAdvertiseAddr(raw string) (host string, port int, isHostname b
 		return "", 0, false, fmt.Errorf("%w: invalid port %d in %q", ErrNotAdvertisable, p, raw)
 	}
 	return h, p, true, nil
+}
+
+// isValidDNSHostname validates RFC 1123 DNS hostnames (with optional single
+// trailing dot) while rejecting legacy numeric/hex IPv4 shorthands (such as
+// "0", "0.0", "0x0", "127.1") that glibc getaddrinfo can interpret as IPs.
+func isValidDNSHostname(host string) bool {
+	trimmed := strings.TrimSuffix(host, ".")
+	if len(trimmed) == 0 || len(trimmed) > 253 {
+		return false
+	}
+	labels := strings.Split(trimmed, ".")
+	allNumericOrHex := true
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+		if !isNumericOrHexLabel(label) {
+			allNumericOrHex = false
+		}
+	}
+	// Reject all-numeric TLDs (RFC 3696) and legacy numeric/hex IP shorthands.
+	if allNumericOrHex || isAllDigits(labels[len(labels)-1]) {
+		return false
+	}
+	return true
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericOrHexLabel(s string) bool {
+	if isAllDigits(s) {
+		return true
+	}
+	if len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func isLiteralIP(host string) bool {

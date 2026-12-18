@@ -345,12 +345,35 @@ func TestStreamLayerHostnameAdvertiseAddr(t *testing.T) {
 		require.ErrorIs(t, err, clusternet.ErrLoopbackOnly)
 	})
 
-	t.Run("rejects malformed hostname advertise addresses", func(t *testing.T) {
+	t.Run("preserves fqdn hostname with trailing dot", func(t *testing.T) {
+		const fqdn = "statestore-0.statestore-headless.inngest.svc.cluster.local.:9002"
+		layer, err := Listen("0.0.0.0:0", Config{AdvertiseAddr: fqdn})
+		require.NoError(t, err)
+		defer func() { _ = layer.Close() }()
+		require.Equal(t, fqdn, layer.Addr().String())
+		require.True(t, IsHostnameAdvertiseAddr(fqdn))
+	})
+
+	t.Run("rejects malformed hostname advertise addresses and legacy numeric shorthands", func(t *testing.T) {
 		for _, bad := range []string{
 			"statestore-0.svc:99999",
 			"statestore-0.svc:-1",
 			"bad host:9002",
+			"0:9002",
+			"0.0:9002",
+			"0.0.0:9002",
+			"0x0:9002",
+			"127.1:9002",
+			"[foo.svc]:9002",
+			"a/b:9002",
+			"a\x00b:9002",
+			"..:9002",
+			"a..b:9002",
+			"-bad:9002",
+			"bad-:9002",
+			"a@b:9002",
 		} {
+			require.False(t, IsHostnameAdvertiseAddr(bad), "addr=%q", bad)
 			layer, err := Listen("127.0.0.1:0", Config{AdvertiseAddr: bad})
 			require.Nil(t, layer, "addr=%q", bad)
 			require.Error(t, err, "addr=%q", bad)

@@ -684,4 +684,417 @@ func TestUpdateMemberRaftAddrSafetyRejections(t *testing.T) {
 	})
 	require.False(t, reply.OK)
 	require.True(t, reply.Rejected)
+
+	// Unspecified RaftAddr is rejected by HandleJoin.
+	for _, bad := range []string{"0.0.0.0:9002", "[::]:9002", ":9002"} {
+		reply = lead.coord.HandleJoin(ctx, JoinRequest{
+			ID:         f1.id,
+			RaftID:     f1.coord.RaftID(),
+			RaftAddr:   bad,
+			Addr:       f1.addr,
+			UpdateAddr: true,
+		})
+		require.False(t, reply.OK, "bad=%q", bad)
+		require.True(t, reply.Rejected, "bad=%q", bad)
+	}
+}
+
+// TestRejoinNonvoterInheritsDeadVoterIPSafety verifies the critical IP-recycling
+// safety property (Adversarial Finding 1A): when a persisted-store nonvoter
+// restarts onto a dead voter's recycled Raft IP while another voter is
+// partitioned, its RPC gate stays closed (refusing AppendEntries intended for
+// the dead voter) so the leader cannot falsely commit entries with a single
+// voter + impersonating nonvoter. Once the partition heals and the dead voter's
+// lease expires, the leader evicts the dead voter, updates the nonvoter's IP,
+// and restores a 3-voter quorum.
+func TestRejoinNonvoterInheritsDeadVoterIPSafety(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	h := newDiscHarness(t)
+	n3Dir := t.TempDir()
+	voters := []*discNode{
+		h.startNode("n0", "10.0.0.1", "raft-n0", genEdits(mdDisk(t.TempDir()), mdTimers)),
+		h.startNode("n1", "10.0.0.2", "raft-n1", genEdits(mdDisk(t.TempDir()), mdTimers)),
+		h.startNode("n2", "10.0.0.3", "raft-n2", genEdits(mdDisk(t.TempDir()), mdTimers)),
+	}
+	require.Eventually(t, func() bool {
+		l := vrLeaderAmong(voters...)
+		if l == nil {
+			return false
+		}
+		n, err := l.coord.VoterCount()
+		return err == nil && n == 3
+	}, 30*time.Second, 15*time.Millisecond)
+
+	n3 := h.startNode("n3", "10.0.0.4", "raft-n3", genEdits(mdDisk(n3Dir), mdTimers))
+	require.Eventually(t, n3.coord.InCluster, 20*time.Second, 15*time.Millisecond)
+	n3ID := n3.coord.RaftID()
+
+	lead := h.waitLeader()
+	_, err := lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n0", Addr: "10.0.0.1:7000", AZ: "az-a", BootID: "b0", Voter: true},
+			{ID: "n1", Addr: "10.0.0.2:7000", AZ: "az-b", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: "10.0.0.3:7000", AZ: "az-c", BootID: "b2", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+	_, err = lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{ID: "n3", Addr: "10.0.0.4:7000", AZ: "az-a", BootID: "b3", Voter: false},
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		tbl := n3.coord.Table()
+		return tbl != nil && tbl.Version >= 2
+	}, 10*time.Second, 15*time.Millisecond)
+
+	var deadVoter, partVoter *discNode
+	for _, n := range voters {
+		if n == lead {
+			continue
+		}
+		if deadVoter == nil {
+			deadVoter = n
+		} else {
+			partVoter = n
+		}
+	}
+
+	// Kill deadVoter and partition partVoter so lead is the ONLY live voter
+	// reachable. Restart nonvoter n3 on its persisted DataDir onto deadVoter's
+	// recycled Raft IP.
+	h.kill(deadVoter)
+	mdCut(lead, partVoter)
+	h.kill(n3)
+	restarted := h.startNode("n3", "10.0.0.44", deadVoter.raddr, genEdits(mdDisk(n3Dir), mdTimers))
+	require.Equal(t, n3ID, restarted.coord.RaftID())
+	require.False(t, restarted.coord.gate.joined.Load(),
+		"restarted member with stale local Raft addr must start with RPC gate closed")
+
+	// Lead must NOT be able to commit using n3 impersonating deadVoter!
+	shortCtx, shortCancel := context.WithTimeout(ctx, 600*time.Millisecond)
+	_, propErr := lead.coord.Propose(shortCtx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{ID: "must-not-commit", Addr: "10.0.0.88:7000", BootID: "x"},
+	})
+	shortCancel()
+	require.Error(t, propErr, "leader must not commit with only 1 live voter + nonvoter on recycled dead voter IP")
+
+	// Heal partVoter so quorum returns (2/3 voters), wait for a stable leader
+	// to finish onBecomeLeader(), then advance the fake clock past its grace
+	// window and deadVoter's lease so deadVoter can be evicted on UpdateAddr.
+	mdLink(lead, partVoter)
+	require.Eventually(t, func() bool {
+		l := vrLeaderAmong(lead, partVoter)
+		if l == nil {
+			return false
+		}
+		_, rerr := l.coord.Report(ctx, cluster.NodeReport{NodeID: partVoter.id, BootID: "b-part"})
+		return rerr == nil
+	}, 10*time.Second, 20*time.Millisecond)
+	h.clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + time.Second)
+	require.Eventually(t, func() bool {
+		l := h.waitLeader()
+		_, rerr := l.coord.Report(ctx, cluster.NodeReport{NodeID: partVoter.id, BootID: "b-part"})
+		return rerr == nil
+	}, 10*time.Second, 20*time.Millisecond)
+
+	// Leader must evict deadVoter and update n3 to deadVoter's recycled IP.
+	bound := 6 * rjRejoinAfter(mdDiskRaft)
+	require.Eventually(t, func() bool {
+		l := h.waitLeader()
+		cfg, cfgErr := l.coord.Configuration()
+		if cfgErr != nil {
+			return false
+		}
+		foundN3 := false
+		for _, s := range cfg.Servers {
+			if string(s.ID) == deadVoter.coord.RaftID() {
+				return false
+			}
+			if string(s.ID) == n3ID && string(s.Address) == deadVoter.raddr {
+				foundN3 = true
+			}
+		}
+		return foundN3 && restarted.coord.gate.joined.Load() && !restarted.coord.selfRaftAddrStale()
+	}, bound, 20*time.Millisecond, "leader must evict dead voter and update nonvoter onto recycled IP")
+}
+
+// TestRejoinVoterInheritsDeadNonvoterIP verifies Adversarial Finding 1B: when a
+// persisted-store voter restarts onto a dead nonvoter's recycled Raft IP, it
+// refuses AppendEntries intended for the dead nonvoter, the leader evicts the
+// dead nonvoter once its lease expires, updates the voter to the recycled IP,
+// and the voter regains selfMayVote() and replicates new entries.
+func TestRejoinVoterInheritsDeadNonvoterIP(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	h := newDiscHarness(t)
+	dirs := map[string]string{
+		"n0": t.TempDir(),
+		"n1": t.TempDir(),
+		"n2": t.TempDir(),
+	}
+	voters := []*discNode{
+		h.startNode("n0", "10.0.0.1", "raft-n0", genEdits(mdDisk(dirs["n0"]), vrNoReplace)),
+		h.startNode("n1", "10.0.0.2", "raft-n1", genEdits(mdDisk(dirs["n1"]), vrNoReplace)),
+		h.startNode("n2", "10.0.0.3", "raft-n2", genEdits(mdDisk(dirs["n2"]), vrNoReplace)),
+	}
+	require.Eventually(t, func() bool {
+		l := vrLeaderAmong(voters...)
+		if l == nil {
+			return false
+		}
+		n, err := l.coord.VoterCount()
+		return err == nil && n == 3
+	}, 30*time.Second, 15*time.Millisecond)
+
+	n3 := h.startNode("n3", "10.0.0.4", "raft-n3", genEdits(mdDisk(t.TempDir()), vrNoReplace))
+	require.Eventually(t, n3.coord.InCluster, 20*time.Second, 15*time.Millisecond)
+	n3ID := n3.coord.RaftID()
+
+	lead := h.waitLeader()
+	_, err := lead.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n0", Addr: "10.0.0.1:7000", AZ: "az-a", BootID: "b0", Voter: true},
+			{ID: "n1", Addr: "10.0.0.2:7000", AZ: "az-b", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: "10.0.0.3:7000", AZ: "az-c", BootID: "b2", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+
+	var victim *discNode
+	for _, n := range voters {
+		if n != lead {
+			victim = n
+			break
+		}
+	}
+	victimID := victim.coord.RaftID()
+
+	// Kill nonvoter n3 and voter victim, advance past grace/lease, then restart
+	// victim onto dead n3's recycled Raft IP.
+	h.kill(n3)
+	h.kill(victim)
+	h.clk.Advance(cluster.DefaultLeaseTTL + cluster.DefaultMaxLeaseDrift + time.Second)
+
+	restarted := h.startNode(victim.id, "10.0.0.44", n3.raddr, genEdits(mdDisk(dirs[victim.id]), vrNoReplace))
+	require.Equal(t, victimID, restarted.coord.RaftID())
+
+	bound := 6 * rjRejoinAfter(mdDiskRaft)
+	require.Eventually(t, func() bool {
+		l := h.waitLeader()
+		cfg, cfgErr := l.coord.Configuration()
+		if cfgErr != nil {
+			return false
+		}
+		foundVictim := false
+		for _, s := range cfg.Servers {
+			if string(s.ID) == n3ID {
+				return false
+			}
+			if string(s.ID) == victimID && s.Suffrage == raft.Voter && string(s.Address) == n3.raddr {
+				foundVictim = true
+			}
+		}
+		return foundVictim && restarted.coord.selfMayVote() && !restarted.coord.selfRaftAddrStale()
+	}, bound, 20*time.Millisecond, "leader must evict dead nonvoter and update restarted voter onto recycled IP")
+
+	wantTbl, err := h.waitLeader().coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{ID: victim.id, Addr: "10.0.0.44:7000", AZ: "az-b", BootID: "b-recycled", Voter: true},
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		tbl := restarted.coord.Table()
+		return tbl != nil && tbl.Version >= wantTbl.Version
+	}, bound, 20*time.Millisecond)
+}
+
+// rjLaggingFollowerClient simulates a lagging follower seed (whose Members
+// omit a promoted voter) alongside the authoritative leader seed.
+type rjLaggingFollowerClient struct {
+	inner     DiscoveryClient
+	staleAddr string
+	leaderID  string
+}
+
+func (c *rjLaggingFollowerClient) Discover(ctx context.Context, addr string) (DiscoverReply, error) {
+	r, err := c.inner.Discover(ctx, addr)
+	if err != nil {
+		return r, err
+	}
+	if addr == c.staleAddr {
+		// Return stale Members missing the restarting voter so a naive
+		// follower-first scan would send UpdateAddr=false and get Rejected.
+		r.Leader = c.leaderID
+		r.Members = []raft.Server{{
+			Suffrage: raft.Voter,
+			ID:       raft.ServerID(c.leaderID + "@g1"),
+			Address:  "raft-lead",
+		}}
+	}
+	return r, nil
+}
+
+func (c *rjLaggingFollowerClient) Join(ctx context.Context, addr string, req JoinRequest) (JoinReply, error) {
+	return c.inner.Join(ctx, addr, req)
+}
+
+// TestRejoinLaggingFollowerSeedDoesNotAbortUpdate verifies Adversarial Finding 2:
+// when a lagging follower seed reports stale Members, rejoinIfRemoved prioritizes
+// the leader seed (and does not abort on a non-leader's Rejected reply).
+func TestRejoinLaggingFollowerSeedDoesNotAbortUpdate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	h := newDiscHarness(t)
+	dirs := map[string]string{
+		"n0": t.TempDir(),
+		"n1": t.TempDir(),
+		"n2": t.TempDir(),
+	}
+	voters := []*discNode{
+		h.startNode("n0", "10.0.0.1", "raft-n0", genEdits(mdDisk(dirs["n0"]), vrNoReplace)),
+		h.startNode("n1", "10.0.0.2", "raft-n1", genEdits(mdDisk(dirs["n1"]), vrNoReplace)),
+		h.startNode("n2", "10.0.0.3", "raft-n2", genEdits(mdDisk(dirs["n2"]), vrNoReplace)),
+	}
+	require.Eventually(t, func() bool {
+		l := vrLeaderAmong(voters...)
+		if l == nil {
+			return false
+		}
+		n, err := l.coord.VoterCount()
+		return err == nil && n == 3
+	}, 30*time.Second, 15*time.Millisecond)
+
+	lead := h.waitLeader()
+	var staleFollower, victim *discNode
+	for _, n := range voters {
+		if n == lead {
+			continue
+		}
+		if staleFollower == nil {
+			staleFollower = n
+		} else {
+			victim = n
+		}
+	}
+	victimID := victim.coord.RaftID()
+	h.kill(victim)
+
+	const newRaftAddr = "raft-victim-lag-seed"
+	restarted := h.startNode(victim.id, "10.0.0.77", newRaftAddr, genEdits(mdDisk(dirs[victim.id]), vrNoReplace, func(cfg *Config) {
+		cfg.DiscoveryClient = &rjLaggingFollowerClient{
+			inner:     NewRPCDiscoveryClient(cfg.Transport),
+			staleAddr: staleFollower.addr,
+			leaderID:  lead.id,
+		}
+	}))
+	require.Equal(t, victimID, restarted.coord.RaftID())
+
+	bound := 5 * rjRejoinAfter(mdDiskRaft)
+	require.Eventually(t, func() bool {
+		cfg, err := h.waitLeader().coord.Configuration()
+		if err != nil {
+			return false
+		}
+		for _, s := range cfg.Servers {
+			if string(s.ID) == victimID {
+				return s.Suffrage == raft.Voter && string(s.Address) == newRaftAddr
+			}
+		}
+		return false
+	}, bound, 20*time.Millisecond, "rejoinIfRemoved must succeed via leader even when a follower seed has stale Members")
+
+	_ = ctx
+}
+
+// TestSelfUpdateRaftAddrSingleNode verifies Adversarial Finding 3: a single-node
+// cluster (discoverMode == false, no Join) restarting on its persisted DataDir
+// with a new Raft address automatically self-updates its Raft configuration via
+// watchLeadership/tryUpdateSelfRaftAddr and reopens its RPC gate.
+func TestSelfUpdateRaftAddrSingleNode(t *testing.T) {
+	dir := t.TempDir()
+	_, trans1 := raft.NewInmemTransport("raft-single-old")
+	c1, err := New(Config{
+		ID:            "n0",
+		Addr:          "10.0.0.1:7000",
+		RaftAddr:      "raft-single-old",
+		Peers:         []Peer{{ID: "n0", RaftAddr: "raft-single-old", Addr: "10.0.0.1:7000", Voter: true}},
+		DataDir:       dir,
+		RaftTransport: trans1,
+		TuneRaft:      mdDiskRaft,
+	})
+	require.NoError(t, err)
+	require.Eventually(t, c1.IsLeader, 10*time.Second, 15*time.Millisecond)
+	rid := c1.RaftID()
+	require.NoError(t, c1.Close())
+
+	// Restart single-node cluster on the same DataDir with a new Raft address and no Join.
+	_, trans2 := raft.NewInmemTransport("raft-single-new")
+	c2, err := New(Config{
+		ID:            "n0",
+		Addr:          "10.0.0.2:7000",
+		RaftAddr:      "raft-single-new",
+		Peers:         []Peer{{ID: "n0", RaftAddr: "raft-single-new", Addr: "10.0.0.2:7000", Voter: true}},
+		DataDir:       dir,
+		RaftTransport: trans2,
+		TuneRaft:      mdDiskRaft,
+	})
+	require.NoError(t, err)
+	defer func() { _ = c2.Close() }()
+	require.Equal(t, rid, c2.RaftID())
+
+	require.Eventually(t, func() bool {
+		if !c2.IsLeader() || c2.selfRaftAddrStale() || !c2.gate.joined.Load() {
+			return false
+		}
+		cfg, cfgErr := c2.Configuration()
+		if cfgErr != nil || len(cfg.Servers) != 1 {
+			return false
+		}
+		return string(cfg.Servers[0].ID) == rid && string(cfg.Servers[0].Address) == "raft-single-new"
+	}, 10*time.Second, 20*time.Millisecond, "single-node cluster must self-update its Raft address on restart")
+}
+
+// TestHandleJoinLoopbackOnlyRejectsNonLoopbackRaftAddr verifies Adversarial Finding 5.
+func TestHandleJoinLoopbackOnlyRejectsNonLoopbackRaftAddr(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adv := freeLoopbackAddrs(t, 1)[0]
+	c, err := New(Config{
+		ID:           "lo-n0",
+		Addr:         "127.0.0.1:17910",
+		RaftAddr:     adv,
+		Peers:        []Peer{{ID: "lo-n0", RaftAddr: adv, Addr: "127.0.0.1:17910", Voter: true}},
+		InMemory:     true,
+		LoopbackOnly: true,
+		TuneRaft:     fastInternalRaft,
+	})
+	require.NoError(t, err)
+	defer func() { _ = c.Close() }()
+	require.Eventually(t, c.IsLeader, 10*time.Second, 15*time.Millisecond)
+
+	for _, updateAddr := range []bool{false, true} {
+		reply := c.HandleJoin(ctx, JoinRequest{
+			ID:         "n1",
+			RaftID:     "n1@g1",
+			RaftAddr:   "192.0.2.50:9002",
+			Addr:       "127.0.0.1:17911",
+			UpdateAddr: updateAddr,
+		})
+		require.False(t, reply.OK)
+		require.True(t, reply.Rejected)
+		require.Contains(t, reply.Error, ErrLoopbackOnly.Error())
+	}
 }

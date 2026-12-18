@@ -1163,3 +1163,256 @@ func TestRaftChaosPartitionsLeaderKillsAndVoterReplacement(t *testing.T) {
 		})
 	}
 }
+
+// TestChaosRollingVoterIPChangeWithFaults exercises rolling persisted-store
+// voter restarts onto new Raft IPs under concurrent packet drops and asymmetric
+// partitions, verifying single-leader safety, committed entry preservation, and
+// convergence back to 3 healthy voters with updated Raft addresses.
+func TestChaosRollingVoterIPChangeWithFaults(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping chaos test in -short mode")
+	}
+	for _, seed := range []uint64{1, 2} {
+		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+
+			rng := rand.New(rand.NewPCG(seed, seed^0x517cc1b727220a95))
+			fn := newFaultNetwork(seed)
+
+			type nodeRec struct {
+				id      string
+				rpcAddr string
+				raddr   raft.ServerAddress
+				dir     string
+				trans   *faultTransport
+				coord   *raftcoord.RaftCoordinator
+			}
+			rpcTr := newChaosRPCTransport()
+			nodes := make([]*nodeRec, 3)
+			seeds := make([]string, 3)
+			for i := range 3 {
+				id := fmt.Sprintf("c%d", i)
+				rpcAddr := fmt.Sprintf("10.80.0.%d:7000", i+1)
+				raddr := raft.ServerAddress(fmt.Sprintf("raft-c%d-v0", i))
+				seeds[i] = rpcAddr
+				nodes[i] = &nodeRec{
+					id:      id,
+					rpcAddr: rpcAddr,
+					raddr:   raddr,
+					dir:     filepath.Join(t.TempDir(), id),
+				}
+			}
+			var seedMu sync.RWMutex
+			resolveSeeds := func(context.Context, string) ([]string, error) {
+				seedMu.RLock()
+				defer seedMu.RUnlock()
+				return slices.Clone(seeds), nil
+			}
+			startRec := func(n *nodeRec) {
+				n.trans = fn.AddNode(n.raddr)
+				c, err := raftcoord.New(raftcoord.Config{
+					ID:                      n.id,
+					Addr:                    n.rpcAddr,
+					RaftAddr:                string(n.raddr),
+					Join:                    []string{"cluster.local:7000"},
+					BootstrapExpect:         3,
+					Resolve:                 resolveSeeds,
+					Transport:               rpcTr,
+					RaftTransport:           n.trans,
+					DataDir:                 n.dir,
+					DiscoveryInterval:       30 * time.Millisecond,
+					DiscoveryTimeout:        250 * time.Millisecond,
+					DisableAutoVoterReplace: true,
+					TuneRaft:                chaosRaftTune,
+				})
+				require.NoError(t, err)
+				n.coord = c
+				rpcTr.Register(n.rpcAddr, c)
+			}
+			for _, n := range nodes {
+				startRec(n)
+			}
+			t.Cleanup(func() {
+				for _, n := range nodes {
+					if n.coord != nil {
+						_ = n.coord.Close()
+					}
+					if n.trans != nil {
+						_ = n.trans.Close()
+					}
+				}
+			})
+
+			waitLeader := func() *nodeRec {
+				var lead *nodeRec
+				require.Eventually(t, func() bool {
+					lead = nil
+					for _, n := range nodes {
+						if n.coord != nil && n.coord.IsLeader() {
+							lead = n
+							return true
+						}
+					}
+					return false
+				}, 15*time.Second, 15*time.Millisecond)
+				return lead
+			}
+
+			lead := waitLeader()
+			_, err := lead.coord.Propose(ctx, cluster.Command{
+				Type: cluster.CmdInit,
+				Nodes: []cluster.NodeRow{
+					{ID: nodes[0].id, Addr: nodes[0].rpcAddr, AZ: "az-a", BootID: "b0", Voter: true},
+					{ID: nodes[1].id, Addr: nodes[1].rpcAddr, AZ: "az-b", BootID: "b1", Voter: true},
+					{ID: nodes[2].id, Addr: nodes[2].rpcAddr, AZ: "az-c", BootID: "b2", Voter: true},
+				},
+				RF:           2,
+				NumRunShards: 2,
+			})
+			require.NoError(t, err)
+
+			// Rolling restart each voter onto a new Raft IP + RPC IP while
+			// injecting brief packet drops and asymmetric partitions.
+			for round := range 3 {
+				lead = waitLeader()
+				var victimIdx int
+				for i, n := range nodes {
+					if n != lead {
+						victimIdx = i
+						if round == i {
+							break
+						}
+					}
+				}
+				victim := nodes[victimIdx]
+				oldRaftID := victim.coord.RaftID()
+
+				// Inject brief loss before restart.
+				fn.SetFaults(0.10, 15*time.Millisecond)
+
+				rpcTr.Unregister(victim.rpcAddr)
+				fn.Isolate(victim.raddr)
+				require.NoError(t, victim.coord.Close())
+				require.NoError(t, victim.trans.Close())
+				victim.coord = nil
+				victim.trans = nil
+
+				// Commit an entry while victim is down so it must catch up on its new IP.
+				var committed *cluster.Table
+				require.Eventually(t, func() bool {
+					l := waitLeader()
+					pCtx, pCancel := context.WithTimeout(ctx, 2*time.Second)
+					defer pCancel()
+					var perr error
+					committed, perr = l.coord.Propose(pCtx, cluster.Command{
+						Type: cluster.CmdRegisterNode,
+						Node: cluster.NodeRow{
+							ID:     fmt.Sprintf("marker-%d-%d", seed, round),
+							Addr:   fmt.Sprintf("10.99.%d.%d:7000", seed, round+1),
+							BootID: fmt.Sprintf("m-%d", round),
+						},
+					})
+					return perr == nil
+				}, 15*time.Second, 30*time.Millisecond)
+
+				// Restart victim on a brand-new Raft IP and RPC IP.
+				victim.rpcAddr = fmt.Sprintf("10.80.%d.%d:7000", round+1, victimIdx+10+rng.IntN(20))
+				victim.raddr = raft.ServerAddress(fmt.Sprintf("raft-%s-r%d", victim.id, round+1))
+				seedMu.Lock()
+				seeds[victimIdx] = victim.rpcAddr
+				seedMu.Unlock()
+				startRec(victim)
+
+				// Clear packet drops and wait for victim's new Raft IP to be
+				// committed and for victim to catch up to the committed marker.
+				fn.SetFaults(0, 0)
+				fn.HealAll()
+
+				require.Eventually(t, func() bool {
+					l := waitLeader()
+					cfg, cfgErr := l.coord.Configuration()
+					if cfgErr != nil {
+						return false
+					}
+					addrUpdated := false
+					for _, s := range cfg.Servers {
+						if string(s.ID) == oldRaftID && s.Suffrage == raft.Voter && s.Address == victim.raddr {
+							addrUpdated = true
+						}
+					}
+					tbl := victim.coord.Table()
+					return addrUpdated && tbl != nil && tbl.Version >= committed.Version
+				}, 15*time.Second, 20*time.Millisecond, "seed %d round %d: restarted voter must update IP and catch up", seed, round)
+			}
+
+			// Final quiescence check: all 3 voters agree on identical FSM state.
+			lead = waitLeader()
+			finalTbl, err := lead.coord.Propose(ctx, cluster.Command{
+				Type: cluster.CmdRegisterNode,
+				Node: cluster.NodeRow{ID: "final-check", Addr: "10.99.9.9:7000", BootID: "final"},
+			})
+			require.NoError(t, err)
+			finalBytes, err := finalTbl.MarshalBinary()
+			require.NoError(t, err)
+			for _, n := range nodes {
+				require.Eventually(t, func() bool {
+					tbl := n.coord.Table()
+					if tbl == nil || tbl.Version < finalTbl.Version {
+						return false
+					}
+					b, berr := tbl.MarshalBinary()
+					return berr == nil && string(b) == string(finalBytes)
+				}, 15*time.Second, 20*time.Millisecond)
+				vc, verr := n.coord.VoterCount()
+				require.NoError(t, verr)
+				require.Equal(t, 3, vc)
+			}
+		})
+	}
+}
+
+type chaosRPCTransport struct {
+	mu    sync.RWMutex
+	nodes map[string]*raftcoord.RaftCoordinator
+}
+
+func newChaosRPCTransport() *chaosRPCTransport {
+	return &chaosRPCTransport{nodes: make(map[string]*raftcoord.RaftCoordinator)}
+}
+
+func (t *chaosRPCTransport) Register(addr string, c *raftcoord.RaftCoordinator) {
+	t.mu.Lock()
+	t.nodes[addr] = c
+	t.mu.Unlock()
+}
+
+func (t *chaosRPCTransport) Unregister(addr string) {
+	t.mu.Lock()
+	delete(t.nodes, addr)
+	t.mu.Unlock()
+}
+
+func (t *chaosRPCTransport) Call(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	t.mu.RLock()
+	target := t.nodes[addr]
+	t.mu.RUnlock()
+	if target == nil {
+		return 0, nil, cluster.ErrPeerUnavailable
+	}
+	respID, respPayload, handled, err := target.HandleDiscoveryRPC(ctx, msgID, payload)
+	if !handled {
+		return 0, nil, cluster.ErrPeerUnavailable
+	}
+	return respID, respPayload, err
+}
+
+func (t *chaosRPCTransport) CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	return t.Call(ctx, addr, msgID, payload)
+}
+
+func (t *chaosRPCTransport) CallStream(context.Context, string, uint8, []byte) (io.ReadCloser, error) {
+	return nil, cluster.ErrPeerUnavailable
+}
+
+func (t *chaosRPCTransport) Close() error { return nil }

@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"net"
@@ -497,6 +498,18 @@ func TestRaftAdvertiseAddrPreservesHostname(t *testing.T) {
 	require.Equal(t, raft.ServerAddress(k8sHost), tlsTrans.LocalAddr())
 	require.NoError(t, tlsTrans.(raft.WithClose).Close())
 
+	// Plaintext and mTLS tcpTransport reject legacy numeric shorthands like "0:9002".
+	for _, bad := range []string{"0:9002", "0.0:9002", "0x0:9002", "[foo.svc]:9002"} {
+		_, err := tcpTransport("127.0.0.1:0", time.Second, nil, Config{RaftAdvertiseAddr: bad})
+		require.Error(t, err, "plaintext bad=%q", bad)
+		_, err = tcpTransport("127.0.0.1:0", time.Second, nil, Config{
+			RaftAdvertiseAddr: bad,
+			RaftServerTLS:     serverTLS,
+			RaftClientTLS:     clientTLS,
+		})
+		require.Error(t, err, "mtls bad=%q", bad)
+	}
+
 	// Full RaftCoordinator propagates the DNS hostname into RaftAddr() and Raft configuration.
 	c, err := New(Config{
 		ID:                "statestore-0",
@@ -523,4 +536,170 @@ func TestRaftAdvertiseAddrPreservesHostname(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, cfg.Servers, 1)
 	require.Equal(t, raft.ServerAddress(k8sHost), cfg.Servers[0].Address)
+}
+
+// dynamicHostStreamLayer wraps a rafttls.StreamLayer with a dynamic DNS-like
+// routing table so Dial resolves stable logical hostnames to changing TCP
+// endpoints (simulating Kubernetes StatefulSet pod IP churn behind a headless
+// Service DNS record).
+type dynamicHostStreamLayer struct {
+	inner  *rafttls.StreamLayer
+	lookup func(raft.ServerAddress) raft.ServerAddress
+}
+
+func (d *dynamicHostStreamLayer) Accept() (net.Conn, error) { return d.inner.Accept() }
+func (d *dynamicHostStreamLayer) Close() error              { return d.inner.Close() }
+func (d *dynamicHostStreamLayer) Addr() net.Addr            { return d.inner.Addr() }
+func (d *dynamicHostStreamLayer) Dial(address raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
+	return d.inner.Dial(d.lookup(address), timeout)
+}
+
+type dnsNetAddr string
+
+func (a dnsNetAddr) Network() string { return "tcp" }
+func (a dnsNetAddr) String() string  { return string(a) }
+
+// TestMTLSClusterDNSRedialAfterIPChange verifies end-to-end TCP+mTLS Raft
+// replication when all nodes advertise stable DNS hostnames and a follower
+// restarts onto a brand-new TCP endpoint behind the same DNS hostname.
+func TestMTLSClusterDNSRedialAfterIPChange(t *testing.T) {
+	caPEM, certPEM, keyPEM := generateTestRaftPKI(t, "statestore.inngest.svc.cluster.local")
+	serverTLS, clientTLS, err := tcp.PeerMTLSFromPEM(certPEM, keyPEM, caPEM, "statestore.inngest.svc.cluster.local")
+	require.NoError(t, err)
+
+	var (
+		dnsMu sync.RWMutex
+		dns   = map[raft.ServerAddress]raft.ServerAddress{}
+	)
+	resolve := func(a raft.ServerAddress) raft.ServerAddress {
+		dnsMu.RLock()
+		defer dnsMu.RUnlock()
+		if target, ok := dns[a]; ok {
+			return target
+		}
+		return a
+	}
+	setDNS := func(host, tcpAddr string) {
+		dnsMu.Lock()
+		dns[raft.ServerAddress(host)] = raft.ServerAddress(tcpAddr)
+		dnsMu.Unlock()
+	}
+
+	makeDNSTransport := func(t *testing.T, dnsHost string) raft.Transport {
+		t.Helper()
+		ln, lerr := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, lerr)
+		setDNS(dnsHost, ln.Addr().String())
+		sl := rafttls.NewStreamLayer(ln, dnsNetAddr(dnsHost), rafttls.Config{
+			ServerTLS: serverTLS,
+			ClientTLS: clientTLS,
+		})
+		return raft.NewNetworkTransport(&dynamicHostStreamLayer{inner: sl, lookup: resolve}, 3, 2*time.Second, io.Discard)
+	}
+
+	hosts := []string{
+		"ss-0.ss-headless.inngest.svc.cluster.local:9002",
+		"ss-1.ss-headless.inngest.svc.cluster.local:9002",
+		"ss-2.ss-headless.inngest.svc.cluster.local:9002",
+	}
+	dirs := []string{t.TempDir(), t.TempDir(), t.TempDir()}
+	peers := make([]Peer, 3)
+	for i := range 3 {
+		peers[i] = Peer{
+			ID:       fmt.Sprintf("ss-%d", i),
+			RaftAddr: hosts[i],
+			Addr:     fmt.Sprintf("127.0.0.1:%d", 17400+i),
+			Voter:    true,
+		}
+	}
+
+	sp := NewStaticNet(sys.NewRealClock())
+	coords := make([]*RaftCoordinator, 3)
+	transports := make([]raft.Transport, 3)
+	startNode := func(i int) *RaftCoordinator {
+		trans := makeDNSTransport(t, hosts[i])
+		transports[i] = trans
+		c, cerr := sp.Start(Config{
+			ID:                peers[i].ID,
+			Addr:              peers[i].Addr,
+			RaftAddr:          hosts[i],
+			RaftAdvertiseAddr: hosts[i],
+			Peers:             peers,
+			RaftTransport:     trans,
+			DataDir:           dirs[i],
+			TuneRaft:          mdDiskRaft,
+		})
+		require.NoError(t, cerr)
+		return c
+	}
+	for i := range 3 {
+		coords[i] = startNode(i)
+	}
+	t.Cleanup(func() {
+		for i, c := range coords {
+			if c != nil {
+				_ = c.Close()
+			}
+			if transports[i] != nil {
+				_ = transports[i].(raft.WithClose).Close()
+			}
+		}
+	})
+
+	var leadIdx int
+	require.Eventually(t, func() bool {
+		for i, c := range coords {
+			if c.IsLeader() {
+				leadIdx = i
+				return true
+			}
+		}
+		return false
+	}, 20*time.Second, 20*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err = coords[leadIdx].Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: peers[0].ID, Addr: peers[0].Addr, AZ: "az-a", BootID: "b0", Voter: true},
+			{ID: peers[1].ID, Addr: peers[1].Addr, AZ: "az-b", BootID: "b1", Voter: true},
+			{ID: peers[2].ID, Addr: peers[2].Addr, AZ: "az-c", BootID: "b2", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 2,
+	})
+	require.NoError(t, err)
+
+	// Stop a follower (closing its old TCP endpoint), then restart it on a new
+	// TCP endpoint behind the exact same DNS hostname and persisted DataDir.
+	victimIdx := (leadIdx + 1) % 3
+	oldEndpoint := resolve(raft.ServerAddress(hosts[victimIdx]))
+	require.NoError(t, coords[victimIdx].Close())
+	require.NoError(t, transports[victimIdx].(raft.WithClose).Close())
+	coords[victimIdx] = nil
+	transports[victimIdx] = nil
+
+	coords[victimIdx] = startNode(victimIdx)
+	newEndpoint := resolve(raft.ServerAddress(hosts[victimIdx]))
+	require.NotEqual(t, oldEndpoint, newEndpoint, "restarted follower must bind a new underlying TCP endpoint")
+
+	// Commit a new write on the leader; HashiCorp Raft must drop the stale
+	// pooled connection, re-resolve DNS via Dial, complete mTLS, and replicate.
+	wantTbl, err := coords[leadIdx].Propose(ctx, cluster.Command{
+		Type: cluster.CmdRegisterNode,
+		Node: cluster.NodeRow{
+			ID:     peers[victimIdx].ID,
+			Addr:   peers[victimIdx].Addr,
+			AZ:     "az-b",
+			BootID: "b-restarted",
+			Voter:  true,
+		},
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		tbl := coords[victimIdx].Table()
+		return tbl != nil && tbl.Version >= wantTbl.Version
+	}, 15*time.Second, 20*time.Millisecond, "leader must redial DNS hostname over mTLS after underlying IP/port change")
 }
