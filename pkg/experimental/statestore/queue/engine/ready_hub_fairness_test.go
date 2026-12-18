@@ -47,11 +47,12 @@ func percentileInt(sorted []int, p float64) int {
 // fairnessModelReport is optionally written when READYHUB_FAIRNESS_JSON is set
 // so visualization scripts consume exact measured ReadyHub simulation outputs.
 type fairnessModelReport struct {
-	Model1L1Whale    []fairnessWhaleRow    `json:"model1_l1_whale"`
-	Model2L2L3Skew   []fairnessEnvSkewRow  `json:"model2_l2_l3_skew"`
-	Model3L5Fanout   []fairnessL5Row       `json:"model3_l5_fanout"`
-	Model4Priority   []fairnessPriorityRow `json:"model4_priority"`
-	Model5Coexist    fairnessCoexistRow    `json:"model5_coexist"`
+	Model1L1Whale    []fairnessWhaleRow      `json:"model1_l1_whale"`
+	Model2L2L3Skew   []fairnessEnvSkewRow    `json:"model2_l2_l3_skew"`
+	Model3L5Fanout   []fairnessL5Row         `json:"model3_l5_fanout"`
+	Model4Priority   []fairnessPriorityRow   `json:"model4_priority"`
+	Model5Coexist    fairnessCoexistRow      `json:"model5_coexist"`
+	Model6ProdShape  []fairnessProdShapeRow  `json:"model6_inngest_prod_shape"`
 }
 
 type fairnessWhaleRow struct {
@@ -104,6 +105,16 @@ type fairnessCoexistRow struct {
 	VIPGlobalShare   float64 `json:"vip_from_global_pct"`
 	VIPScopedShare   float64 `json:"vip_from_scoped_pct"`
 	ScopedLeakCount  int     `json:"scoped_leak_count"`
+}
+
+type fairnessProdShapeRow struct {
+	Scenario           string  `json:"scenario"`
+	PrimaryMetricLabel string  `json:"primary_metric_label"`
+	MeasuredPct        float64 `json:"measured_pct"`
+	ExpectedPct        float64 `json:"expected_pct"`
+	SecondaryLabel     string  `json:"secondary_label"`
+	SecondaryPct       float64 `json:"secondary_pct"`
+	SecondaryExpected  float64 `json:"secondary_expected_pct"`
 }
 
 func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
@@ -275,8 +286,8 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 			l3Cap int
 		}{
 			{label: "L2Cap=1, L3Cap=1 (strict per-env)", l2Cap: 1, l3Cap: 1},
-			{label: "L2Cap=1, L3Cap=4", l2Cap: 1, l3Cap: 4},
-			{label: "L2Cap=4, L3Cap=4 (default)", l2Cap: 4, l3Cap: 4},
+			{label: "L2Cap=1, L3Cap=4 (default)", l2Cap: 1, l3Cap: 4},
+			{label: "L2Cap=4, L3Cap=4", l2Cap: 4, l3Cap: 4},
 			{label: "L2Cap=100, L3Cap=100 (uncapped L2/L3)", l2Cap: 100, l3Cap: 100},
 		}
 
@@ -707,6 +718,228 @@ func TestReadyHub_StatisticalFairnessModels(t *testing.T) {
 			row.VIPTotalSharePct, row.VIPGlobalShare, row.VIPScopedShare, row.WhaleSharePct, row.ScopedLeakCount)
 		if leaks != 0 {
 			t.Fatalf("scoped VIP poller leaked %d non-VIP pointers", leaks)
+		}
+	})
+
+	// -------------------------------------------------------------------------
+	// Model 6: Inngest Path A Production Shape (Strict Per-Tier Priority,
+	// L1Cap=1, L2Cap=1, Billing Tiers + Prod/Preview Envs + 50:1 Active Skew)
+	// -------------------------------------------------------------------------
+	t.Run("Model6_InngestProdShape", func(t *testing.T) {
+		const samplePicks = 40_000
+
+		// 6A: Free-tier escalation immunity.
+		// Enterprise (2000) + Pro (500) + Free whale (100, 200 fns ALL setting L4=1000 & Pointer=1000).
+		{
+			clk := sim.NewSimClock(baseTime)
+			nowMS := clk.NowMS()
+			sc := newScopeControl()
+			hub := NewReadyHub(clk, 0, 4)
+			hub.SetPriorityResolver(sc.ResolvePriority)
+			hub.SetScopePriorityResolver(sc.ResolveScopePriority)
+
+			entL1 := testHierPtr(1, 1, 1, 1, 1).Scope.L1
+			proL1 := testHierPtr(2, 1, 1, 1, 1).Scope.L1
+			freeL1 := testHierPtr(3, 1, 1, 1, 1).Scope.L1
+			sc.ApplySetPriority(queue.ScopeLevelL1, entL1, queue.PointerKey{}, queue.PriorityAccountEnterprise, 1, true)
+			sc.ApplySetPriority(queue.ScopeLevelL1, proL1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
+			sc.ApplySetPriority(queue.ScopeLevelL1, freeL1, queue.PointerKey{}, queue.PriorityAccountFree, 1, true)
+
+			for fn := uint32(1); fn <= 5; fn++ {
+				hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(1, 1, 1, fn, 1), MinAtMS: nowMS - 10, Count: 1})
+				hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(2, 1, 1, fn, 1), MinAtMS: nowMS - 10, Count: 1})
+			}
+			for fn := uint32(1); fn <= 200; fn++ {
+				p := testHierPtr(3, 1, 1, fn, 1)
+				sc.ApplySetPriority(queue.ScopeLevelL4, p.Scope.L4, queue.PointerKey{}, 1000, 1, true)
+				sc.ApplySetPriority(queue.ScopeLevelPointer, [16]byte{}, p, 1000, 1, true)
+				hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: p, MinAtMS: nowMS - 10, Count: 1})
+			}
+
+			entW, proW, freeW, totW := 0, 0, 0, 0
+			for range samplePicks {
+				seq := hub.SelectSeq()
+				p, _, _, _, ok := hub.SelectNext(nowMS, 0)
+				if !ok {
+					t.Fatal("SelectNext returned ok=false")
+				}
+				if seq%queue.EarliestDuePickInterval == 0 {
+					continue
+				}
+				totW++
+				switch p.Scope.L1 {
+				case entL1:
+					entW++
+				case proL1:
+					proW++
+				case freeL1:
+					freeW++
+				}
+			}
+			hub.Close()
+
+			entPct := (float64(entW) / float64(totW)) * 100
+			freePct := (float64(freeW) / float64(totW)) * 100
+			wantEnt := (2000.0 / 2600.0) * 100
+			wantFree := (100.0 / 2600.0) * 100
+			row := fairnessProdShapeRow{
+				Scenario:           "6A: Free whale (L4/L5=1000) vs Ent (2000) + Pro (500)",
+				PrimaryMetricLabel: "entWeightedPct",
+				MeasuredPct:        entPct,
+				ExpectedPct:        wantEnt,
+				SecondaryLabel:     "freeWhaleWeightedPct",
+				SecondaryPct:       freePct,
+				SecondaryExpected:  wantFree,
+			}
+			report.Model6ProdShape = append(report.Model6ProdShape, row)
+			t.Logf("%-58s | ent=%.2f%% (want %.2f%%) | pro=%.2f%% | freeWhale=%.2f%% (want %.2f%%)",
+				row.Scenario, entPct, wantEnt, (float64(proW)/float64(totW))*100, freePct, wantFree)
+			if math.Abs(entPct-wantEnt) > 1.5 || math.Abs(freePct-wantFree) > 1.0 {
+				t.Fatalf("6A escalation immunity failed: ent=%.2f%% (want %.2f%%) free=%.2f%% (want %.2f%%)", entPct, wantEnt, freePct, wantFree)
+			}
+		}
+
+		// 6B: Paying self-starvation immunity + Prod vs Preview 10:1 under Path A defaults (L2Cap=1).
+		// Pro account (L1=500) has an older multi-app Preview env (L2=50, 4 apps x 5 fns, -5000ms)
+		// and an urgent single-app Prod env (L2=500, 1 app x 2 fns, -10ms), competing against 4 Free accounts (L1=100).
+		{
+			clk := sim.NewSimClock(baseTime)
+			nowMS := clk.NowMS()
+			sc := newScopeControl()
+			hub := NewReadyHub(clk, 0, 4)
+			hub.SetPriorityResolver(sc.ResolvePriority)
+			hub.SetScopePriorityResolver(sc.ResolveScopePriority)
+
+			proL1 := testHierPtr(1, 1, 1, 1, 1).Scope.L1
+			prodL2 := testHierPtr(1, 1, 1, 1, 1).Scope.L2
+			prevL2 := testHierPtr(1, 2, 1, 1, 1).Scope.L2
+			sc.ApplySetPriority(queue.ScopeLevelL1, proL1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
+			sc.ApplySetPriority(queue.ScopeLevelL2, prodL2, queue.PointerKey{}, queue.PriorityEnvProduction, 1, true)
+			sc.ApplySetPriority(queue.ScopeLevelL2, prevL2, queue.PointerKey{}, queue.PriorityEnvPreview, 1, true)
+
+			for fn := uint32(1); fn <= 2; fn++ {
+				hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(1, 1, 1, fn, 1), MinAtMS: nowMS - 10, Count: 1})
+			}
+			for app := uint32(1); app <= 4; app++ {
+				for fn := uint32(1); fn <= 5; fn++ {
+					hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(1, 2, app, app*100+fn, 1), MinAtMS: nowMS - 5_000, Count: 1})
+				}
+			}
+			for l1 := uint32(2); l1 <= 5; l1++ {
+				for fn := uint32(1); fn <= 10; fn++ {
+					hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(l1, 1, 1, fn, 1), MinAtMS: nowMS - 10, Count: 1})
+				}
+			}
+
+			proW, prodW, prevW, totW := 0, 0, 0, 0
+			for range samplePicks {
+				seq := hub.SelectSeq()
+				p, _, _, _, ok := hub.SelectNext(nowMS, 0)
+				if !ok {
+					t.Fatal("SelectNext returned ok=false")
+				}
+				if seq%queue.EarliestDuePickInterval == 0 {
+					continue
+				}
+				totW++
+				if p.Scope.L1 == proL1 {
+					proW++
+					if p.Scope.L2 == prodL2 {
+						prodW++
+					} else {
+						prevW++
+					}
+				}
+			}
+			hub.Close()
+
+			proPct := (float64(proW) / float64(totW)) * 100
+			prodWithinProPct := (float64(prodW) / float64(prodW+prevW)) * 100
+			wantPro := (500.0 / 900.0) * 100
+			wantProd := (500.0 / 550.0) * 100
+			row := fairnessProdShapeRow{
+				Scenario:           "6B: Pro (old Preview=50 + Prod=500) vs 4 Free (100)",
+				PrimaryMetricLabel: "proGlobalWeightedPct",
+				MeasuredPct:        proPct,
+				ExpectedPct:        wantPro,
+				SecondaryLabel:     "prodWithinProPct",
+				SecondaryPct:       prodWithinProPct,
+				SecondaryExpected:  wantProd,
+			}
+			report.Model6ProdShape = append(report.Model6ProdShape, row)
+			t.Logf("%-58s | proGlobal=%.2f%% (want %.2f%%) | prodWithinPro=%.2f%% (want %.2f%%)",
+				row.Scenario, proPct, wantPro, prodWithinProPct, wantProd)
+			if math.Abs(proPct-wantPro) > 1.5 || math.Abs(prodWithinProPct-wantProd) > 1.5 {
+				t.Fatalf("6B self-starvation/prod-env failed: pro=%.2f%% (want %.2f%%) prodInPro=%.2f%% (want %.2f%%)",
+					proPct, wantPro, prodWithinProPct, wantProd)
+			}
+		}
+
+		// 6C: Paying vs Free share under 50:1 active-account skew.
+		// 1 Enterprise (2000) + 2 Pro (500 each) vs 150 Free accounts (100 each).
+		{
+			clk := sim.NewSimClock(baseTime)
+			nowMS := clk.NowMS()
+			sc := newScopeControl()
+			hub := NewReadyHub(clk, 0, 4)
+			hub.SetPriorityResolver(sc.ResolvePriority)
+			hub.SetScopePriorityResolver(sc.ResolveScopePriority)
+
+			const freeAccounts = 150
+			entL1 := testHierPtr(1, 1, 1, 1, 1).Scope.L1
+			pro1L1 := testHierPtr(2, 1, 1, 1, 1).Scope.L1
+			pro2L1 := testHierPtr(3, 1, 1, 1, 1).Scope.L1
+			sc.ApplySetPriority(queue.ScopeLevelL1, entL1, queue.PointerKey{}, queue.PriorityAccountEnterprise, 1, true)
+			sc.ApplySetPriority(queue.ScopeLevelL1, pro1L1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
+			sc.ApplySetPriority(queue.ScopeLevelL1, pro2L1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
+
+			for l1 := uint32(1); l1 <= 3+freeAccounts; l1++ {
+				hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: testHierPtr(l1, 1, 1, 1, 1), MinAtMS: nowMS - 10, Count: 1})
+			}
+
+			entW, proW, freeW, totW := 0, 0, 0, 0
+			for range samplePicks {
+				seq := hub.SelectSeq()
+				p, _, _, _, ok := hub.SelectNext(nowMS, 0)
+				if !ok {
+					t.Fatal("SelectNext returned ok=false")
+				}
+				if seq%queue.EarliestDuePickInterval == 0 {
+					continue
+				}
+				totW++
+				switch p.Scope.L1 {
+				case entL1:
+					entW++
+				case pro1L1, pro2L1:
+					proW++
+				default:
+					freeW++
+				}
+			}
+			hub.Close()
+
+			payingPct := (float64(entW+proW) / float64(totW)) * 100
+			entPct := (float64(entW) / float64(totW)) * 100
+			freeAvgPct := ((float64(freeW) / float64(freeAccounts)) / float64(totW)) * 100
+			wantPaying := (3000.0 / 18000.0) * 100
+			wantEnt := (2000.0 / 18000.0) * 100
+			row := fairnessProdShapeRow{
+				Scenario:           "6C: 50:1 skew (1 Ent + 2 Pro vs 150 Free accounts)",
+				PrimaryMetricLabel: "payingCombinedPct",
+				MeasuredPct:        payingPct,
+				ExpectedPct:        wantPaying,
+				SecondaryLabel:     "entWeightedPct",
+				SecondaryPct:       entPct,
+				SecondaryExpected:  wantEnt,
+			}
+			report.Model6ProdShape = append(report.Model6ProdShape, row)
+			t.Logf("%-58s | paying=%.2f%% (want %.2f%%) | ent=%.2f%% (%.1fx avg free=%.3f%%)",
+				row.Scenario, payingPct, wantPaying, entPct, entPct/math.Max(freeAvgPct, 1e-9), freeAvgPct)
+			if math.Abs(payingPct-wantPaying) > 1.5 || math.Abs(entPct-wantEnt) > 1.2 {
+				t.Fatalf("6C 50:1 skew failed: paying=%.2f%% (want %.2f%%) ent=%.2f%% (want %.2f%%)",
+					payingPct, wantPaying, entPct, wantEnt)
+			}
 		}
 	})
 

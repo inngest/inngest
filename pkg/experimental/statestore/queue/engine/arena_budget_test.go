@@ -24,6 +24,7 @@ func TestDefaultBudgetConstants(t *testing.T) {
 	require.Equal(t, int64(1<<30), DefaultQueueArenaMaxBytes)
 	require.Equal(t, 500_000, DefaultReadyHubMaxEntries)
 	require.Equal(t, 2_500, DefaultReadyHubMaxEntriesPerScope)
+	require.Equal(t, 10_000, DefaultReadyHubMaxEntriesPerL1)
 }
 
 func TestTinyArenaCapSpillAndRecover(t *testing.T) {

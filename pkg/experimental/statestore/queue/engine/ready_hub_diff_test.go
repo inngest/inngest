@@ -27,6 +27,7 @@ type readyHubOracle struct {
 	maxEntriesPerScope       int
 	rotationDispatchInterval uint64
 	resolvePriority          func(queue.PointerKey) uint16
+	resolveScopePriority     func(level uint8, scope queue.ScopePath) uint16
 
 	entries               map[queue.PointerKey]*oracleEntry
 	pausedScopes          map[readyHubScopeKey]uint64
@@ -101,6 +102,35 @@ func (o *readyHubOracle) entryWeight(e *oracleEntry) uint16 {
 		return e.priority
 	}
 	return queue.DefaultScopePriority
+}
+
+func (o *readyHubOracle) scopeWeight(level uint8, scope queue.ScopePath, fallback *oracleEntry) uint16 {
+	if o.resolveScopePriority != nil {
+		if p := o.resolveScopePriority(level, scope); p > 0 {
+			return p
+		}
+		return 1
+	}
+	if o.resolvePriority != nil {
+		var masked queue.ScopePath
+		switch level {
+		case queue.ScopeLevelL1:
+			masked = queue.ScopePath{L1: scope.L1}
+		case queue.ScopeLevelL2:
+			masked = queue.ScopePath{L1: scope.L1, L2: scope.L2}
+		case queue.ScopeLevelL3:
+			masked = queue.ScopePath{L1: scope.L1, L2: scope.L2, L3: scope.L3}
+		case queue.ScopeLevelL4:
+			masked = scope
+		default:
+			return queue.DefaultScopePriority
+		}
+		if p := o.resolvePriority(queue.PointerKey{Scope: masked}); p > 0 {
+			return p
+		}
+		return 1
+	}
+	return o.entryWeight(fallback)
 }
 
 func (o *readyHubOracle) enqueueRot(ptr queue.PointerKey) {
@@ -670,7 +700,7 @@ func (o *readyHubOracle) computeDueSnapshot(nowMS, lookaheadMS int64, earliestDe
 			hasGlobalMin = true
 		}
 		if earliest.minAtMS <= cutoffMS {
-			snap.dueGroups[k4] = uint64(o.entryWeight(earliest)) * uint64(min(len(list), o.scopeCap))
+			snap.dueGroups[k4] = uint64(o.scopeWeight(queue.ScopeLevelL4, earliest.ptr.Scope, earliest)) * uint64(min(len(list), o.scopeCap))
 			dm := make(map[queue.PointerKey]uint16)
 			for _, e := range list {
 				if e.minAtMS <= cutoffMS {
@@ -694,7 +724,7 @@ func (o *readyHubOracle) computeDueSnapshot(nowMS, lookaheadMS int64, earliestDe
 		}
 		l3Earliest[k3] = best
 		if best.minAtMS <= cutoffMS {
-			snap.dueL3[k3] = uint64(o.entryWeight(best)) * uint64(min(len(l4Set), o.l3Cap))
+			snap.dueL3[k3] = uint64(o.scopeWeight(queue.ScopeLevelL3, best.ptr.Scope, best)) * uint64(min(len(l4Set), o.l3Cap))
 		}
 	}
 
@@ -711,7 +741,7 @@ func (o *readyHubOracle) computeDueSnapshot(nowMS, lookaheadMS int64, earliestDe
 		}
 		l2Earliest[k2] = best
 		if best.minAtMS <= cutoffMS {
-			snap.dueL2[k2] = uint64(o.entryWeight(best)) * uint64(min(len(l3Set), o.l2Cap))
+			snap.dueL2[k2] = uint64(o.scopeWeight(queue.ScopeLevelL2, best.ptr.Scope, best)) * uint64(min(len(l3Set), o.l2Cap))
 		}
 	}
 
@@ -729,7 +759,11 @@ func (o *readyHubOracle) computeDueSnapshot(nowMS, lookaheadMS int64, earliestDe
 			}
 		}
 		if best.minAtMS <= cutoffMS {
-			snap.dueL1[k1] = uint64(o.entryWeight(best)) * uint64(min(len(l2Set), o.l1Cap))
+			l1Level := queue.ScopeLevelL1
+			if k1.synthetic {
+				l1Level = queue.ScopeLevelL4
+			}
+			snap.dueL1[k1] = uint64(o.scopeWeight(l1Level, best.ptr.Scope, best)) * uint64(min(len(l2Set), o.l1Cap))
 			if !snap.hasEarliest || best.minAtMS < bestL1Min {
 				snap.hasEarliest = true
 				bestL1Min = best.minAtMS
@@ -1048,9 +1082,18 @@ func TestReadyHub_DifferentialOracleRandomized(t *testing.T) {
 						if resolverAttached {
 							hub.SetPriorityResolver(sc.ResolvePriority)
 							oracle.resolvePriority = sc.ResolvePriority
+							if rng.IntN(2) == 0 {
+								hub.SetScopePriorityResolver(sc.ResolveScopePriority)
+								oracle.resolveScopePriority = sc.ResolveScopePriority
+							} else {
+								hub.SetScopePriorityResolver(nil)
+								oracle.resolveScopePriority = nil
+							}
 						} else {
 							hub.SetPriorityResolver(nil)
+							hub.SetScopePriorityResolver(nil)
 							oracle.resolvePriority = nil
+							oracle.resolveScopePriority = nil
 						}
 						break
 					}

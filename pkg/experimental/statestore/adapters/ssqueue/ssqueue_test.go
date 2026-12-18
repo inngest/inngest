@@ -1093,6 +1093,24 @@ func TestReadyHub25_75PriorityAndAwaitingConfirm(t *testing.T) {
 	}))
 	require.Equal(t, uint16(10), hub.EffectivePriority(ptrLow))
 
+	// Verify account & prod/preview env priority hooks apply cleanly through Shard.
+	acctProd := uuid.New()
+	envProd := uuid.New()
+	envPreview := uuid.New()
+	require.NoError(t, shard.SetAccountPriority(ctx, acctProd, ssqueue.PriorityAccountPro, 1))
+	require.NoError(t, shard.SetProductionEnvPriority(ctx, envProd, 1))
+	require.NoError(t, shard.SetPreviewEnvPriority(ctx, envPreview, 1))
+	ptrProd := stqueue.PointerKey{
+		Scope:    stqueue.ScopePath{L1: acctProd, L2: envProd, L4: uuid.New()},
+		BucketID: 1,
+	}
+	ptrPreview := stqueue.PointerKey{
+		Scope:    stqueue.ScopePath{L1: acctProd, L2: envPreview, L4: uuid.New()},
+		BucketID: 1,
+	}
+	require.Equal(t, ssqueue.PriorityEnvProduction, hub.EffectivePriority(ptrProd))
+	require.Equal(t, ssqueue.PriorityEnvPreview, hub.EffectivePriority(ptrPreview))
+
 	// Put ptrLow earlier than ptrHigh so ptrLow is the global earliest-due.
 	nowMS := clk.NowMS()
 	hub.OnPointerReady(ptrLow, nowMS-5000, 100)

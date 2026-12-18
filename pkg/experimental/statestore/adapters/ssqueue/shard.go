@@ -233,6 +233,25 @@ func (s *Shard) SetScopePriority(ctx context.Context, req SetScopePriorityReq) e
 	return s.client.SetScopePriority(ctx, stReq)
 }
 
+// SetAccountPriority sets an explicit L1 billing-tier dispatch weight for an
+// account (e.g., PriorityAccountFree, PriorityAccountPro, PriorityAccountEnterprise).
+func (s *Shard) SetAccountPriority(ctx context.Context, accountID [16]byte, priority uint16, version uint64) error {
+	return s.SetScopePriority(ctx, SetAccountPriorityReq(accountID, priority, version))
+}
+
+// SetProductionEnvPriority assigns PriorityEnvProduction (500) at L2 so a
+// production environment beats preview/branch environments 10:1 within its
+// account without affecting cross-account L1 fairness.
+func (s *Shard) SetProductionEnvPriority(ctx context.Context, envID [16]byte, version uint64) error {
+	return s.SetScopePriority(ctx, SetProductionEnvPriorityReq(envID, version))
+}
+
+// SetPreviewEnvPriority assigns PriorityEnvPreview (50) at L2 for a preview or
+// branch environment.
+func (s *Shard) SetPreviewEnvPriority(ctx context.Context, envID [16]byte, version uint64) error {
+	return s.SetScopePriority(ctx, SetPreviewEnvPriorityReq(envID, version))
+}
+
 // PauseScope pauses dispatch for all pointers under (req.Level, req.ScopeID)
 // via the replicated scope control table.
 func (s *Shard) PauseScope(ctx context.Context, req stqueue.PauseScopeReq) error {

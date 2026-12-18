@@ -3175,9 +3175,17 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 	cutoffMS := nowMS + lookaheadMS
 	maxEntries := hub.MaxEntries()
 	maxPerScope := hub.MaxEntriesPerScope()
+	maxPerL1 := hub.MaxEntriesPerL1()
 	perScopeQuota := 4
 	if maxPerScope > 0 && maxPerScope < perScopeQuota {
 		perScopeQuota = maxPerScope
+	}
+	perL1Quota := 0
+	if maxPerL1 > 0 {
+		perL1Quota = maxPerL1
+		if rotate && perL1Quota > 4 {
+			perL1Quota = 4
+		}
 	}
 	targetDue := 64
 	if maxEntries > 0 {
@@ -3239,6 +3247,10 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 		var dramScopeCount map[[16]byte]int
 		if rotate {
 			dramScopeCount = make(map[[16]byte]int)
+		}
+		var dramL1Count map[l1GroupKey]int
+		if perL1Quota > 0 {
+			dramL1Count = make(map[l1GroupKey]int)
 		}
 
 		for examined < maxDRAMExamined && len(dramDue) < targetDue {
@@ -3305,7 +3317,17 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 						dramSkippedAny = true
 						continue
 					}
-					dramScopeCount[l4]++
+				}
+				if perL1Quota > 0 {
+					k1 := effectiveL1Key(ptr.Scope)
+					if dramL1Count[k1] >= perL1Quota {
+						dramSkippedAny = true
+						continue
+					}
+					dramL1Count[k1]++
+				}
+				if rotate {
+					dramScopeCount[ptr.Scope.L4]++
 				}
 				dramDue = append(dramDue, queue.ReadyEvent{
 					Kind:     queue.ReadyEventReady,
@@ -4017,6 +4039,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 
 			hub.SyncReadyBounded(events, dramOverflowed, dramCursor, coldOverflowed, coldCursor, coldNextWakeMS, nextConfirmWake)
 			hub.SetPriorityResolver(t.ResolvePriority)
+			hub.SetScopePriorityResolver(t.ResolveScopePriority)
 		} else {
 			var events []queue.ReadyEvent
 			if len(evicted) == 0 && t.unhydratedDeltaCount.Load() == 0 {
@@ -4057,6 +4080,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 			}
 			hub.SyncReady(events)
 			hub.SetPriorityResolver(t.ResolvePriority)
+			hub.SetScopePriorityResolver(t.ResolveScopePriority)
 		}
 	}
 	t.cmu.Unlock()

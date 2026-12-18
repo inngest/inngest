@@ -25,6 +25,17 @@ const (
 	// concurrency keys to separate buckets, use it to give one of those
 	// buckets its own weight.
 	ScopePriorityPointer ScopePriorityLevel = ScopePriorityLevel(stqueue.ScopeLevelPointer)
+
+	// Recommended L1 (account/tenant) billing-tier weights for SetAccountPriorityReq.
+	PriorityAccountFree       uint16 = stqueue.PriorityAccountFree
+	PriorityAccountPro        uint16 = stqueue.PriorityAccountPro
+	PriorityAccountEnterprise uint16 = stqueue.PriorityAccountEnterprise
+
+	// Recommended L2 (environment) weights for SetProductionEnvPriorityReq and
+	// SetPreviewEnvPriorityReq so production environments beat preview/branch
+	// environments 10:1 within the same account.
+	PriorityEnvProduction uint16 = stqueue.PriorityEnvProduction
+	PriorityEnvPreview    uint16 = stqueue.PriorityEnvPreview
 )
 
 // SetScopePriorityReq sets or clears the weight used to choose which ready
@@ -34,10 +45,23 @@ const (
 // bucket with the earliest due work so older work still gets a turn.
 //
 // the store keeps the weight outside PointerKey so queued items stay in the
-// same bucket.  the scheduler uses the first nonzero weight from the pointer,
-// L4, L3, L2, or L1, in that order (fns > apps > envs > accounts).
+// same bucket.  weighted selection resolves each hierarchy tier strictly from
+// its own level and ancestors without downward leaf leakage:
+//   - L1 (accounts) compares accounts strictly by L1 -> DefaultPriorityWeight.
+//   - L2 (environments) compares envs within an account by L2 -> L1 -> DefaultPriorityWeight.
+//   - L3 (apps) compares apps within an env by L3 -> L2 -> L1 -> DefaultPriorityWeight.
+//   - L4 (functions) compares functions within an app by L4 -> L3 -> L2 -> L1 -> DefaultPriorityWeight.
+//   - L5 (key-queue buckets) compares buckets within a function by Pointer -> L4 -> L3 -> L2 -> L1 -> DefaultPriorityWeight.
 //
-// if none is set, it uses DefaultPriorityWeight.
+// this guarantees that function or bucket overrides never escalate a free
+// account's L1 share over paying accounts, and low-priority preview envs or
+// backfill functions never drag a paying account's L1 weight down.
+//
+// for multi-tenant setups, use [SetAccountPriorityReq] at L1 (with
+// PriorityAccountFree / PriorityAccountPro / PriorityAccountEnterprise) and
+// [SetProductionEnvPriorityReq] / [SetPreviewEnvPriorityReq] at L2 so
+// production environments receive 10:1 share over preview environments within
+// the same account.
 //
 // pass a struct literal to Shard.SetScopePriority.  for L1 through L4, set
 // ScopeID to the ID at that level and leave Pointer nil.  the weight applies
@@ -100,6 +124,45 @@ func (r SetScopePriorityReq) toStoreReq() (stqueue.SetScopePriorityReq, error) {
 		req.Pointer = *r.Pointer
 	}
 	return req, nil
+}
+
+// SetAccountPriorityReq returns an explicit L1 (account/tenant) priority
+// request for billing-tier dispatch scheduling (e.g., PriorityAccountFree,
+// PriorityAccountPro, PriorityAccountEnterprise).
+func SetAccountPriorityReq(accountID [16]byte, priority uint16, version uint64) SetScopePriorityReq {
+	return SetScopePriorityReq{
+		Level:    ScopePriorityL1,
+		ScopeID:  accountID,
+		Priority: priority,
+		Version:  version,
+		Explicit: true,
+	}
+}
+
+// SetProductionEnvPriorityReq returns an explicit L2 (environment) priority
+// request assigning PriorityEnvProduction (500) so production environments
+// receive 10:1 dispatch preference over preview environments within the same
+// account without affecting cross-account L1 fairness.
+func SetProductionEnvPriorityReq(envID [16]byte, version uint64) SetScopePriorityReq {
+	return SetScopePriorityReq{
+		Level:    ScopePriorityL2,
+		ScopeID:  envID,
+		Priority: PriorityEnvProduction,
+		Version:  version,
+		Explicit: true,
+	}
+}
+
+// SetPreviewEnvPriorityReq returns an explicit L2 (environment) priority
+// request assigning PriorityEnvPreview (50) for preview or branch environments.
+func SetPreviewEnvPriorityReq(envID [16]byte, version uint64) SetScopePriorityReq {
+	return SetScopePriorityReq{
+		Level:    ScopePriorityL2,
+		ScopeID:  envID,
+		Priority: PriorityEnvPreview,
+		Version:  version,
+		Explicit: true,
+	}
 }
 
 // EnqueueReq aliases stqueue.EnqueueReq (which carries optional out-of-band

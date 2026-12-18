@@ -99,8 +99,8 @@ type ReadyHubOptions struct {
 	// 1:1 per-tenant fairness).
 	L1ScopeCap int
 	// L2ScopeCap caps how many L3 apps per L2 environment contribute weight
-	// inside an L1 tenant (default DefaultReadySelectorL2Cap = 4; set to 1 if
-	// accounts run many multi-app preview envs alongside a single-app prod env).
+	// inside an L1 tenant (default DefaultReadySelectorL2Cap = 1 so multi-app
+	// preview environments cannot outweigh a single-app production environment).
 	L2ScopeCap int
 	// L3ScopeCap caps how many L4 functions per L3 app contribute weight inside
 	// an L2 environment (default DefaultReadySelectorL3Cap = 4).
@@ -721,7 +721,8 @@ type ReadyHub struct {
 	externalWaiterCheck atomic.Pointer[func() bool]
 	pendingSinkWake     int
 
-	resolvePriority func(queue.PointerKey) uint16
+	resolvePriority      func(queue.PointerKey) uint16
+	resolveScopePriority func(level uint8, scope queue.ScopePath) uint16
 
 	nextVer         uint64
 	nextEntryID     uint64
@@ -793,11 +794,10 @@ func NewReadyHub(clock sys.Clock, topN, scopeCap int) *ReadyHub {
 //     bounded multi-tenant deployment allows one noisy L1 tenant with thousands
 //     of L4 functions to fill MaxEntries while staying under MaxEntriesPerScope
 //     on every individual function.
-//   - Keep L1ScopeCap at its default (DefaultReadySelectorL1Cap = 1) for strict
-//     1:1 per-tenant weighted fairness, and ensure all PointerKeys populate a
-//     non-zero Scope.L1 (zero Scope.L1 falls back to synthetic per-L4 roots).
-//   - Consider setting L2ScopeCap = 1 if tenants run many multi-app preview
-//     environments alongside a single-app production environment.
+//   - Keep L1ScopeCap and L2ScopeCap at their defaults (1) for strict 1:1
+//     per-tenant and per-environment weighted fairness, and ensure all
+//     PointerKeys populate a non-zero Scope.L1 (zero Scope.L1 falls back to
+//     synthetic per-L4 roots).
 func NewReadyHubWithOptions(opts ReadyHubOptions) *ReadyHub {
 	clk := opts.Clock
 	if clk == nil {
@@ -1436,30 +1436,85 @@ func (h *ReadyHub) latestSelectableForRawL4Locked(l4 [16]byte) *readyEntry {
 	return best
 }
 
+func (h *ReadyHub) scopeWeightLocked(level uint8, scope queue.ScopePath, fallbackEntry *readyEntry) uint16 {
+	if h.resolveScopePriority != nil {
+		p := h.resolveScopePriority(level, scope)
+		if p == 0 {
+			return 1
+		}
+		return p
+	}
+	if h.resolvePriority != nil {
+		var masked queue.ScopePath
+		switch level {
+		case queue.ScopeLevelL1:
+			masked = queue.ScopePath{L1: scope.L1}
+		case queue.ScopeLevelL2:
+			masked = queue.ScopePath{L1: scope.L1, L2: scope.L2}
+		case queue.ScopeLevelL3:
+			masked = queue.ScopePath{L1: scope.L1, L2: scope.L2, L3: scope.L3}
+		case queue.ScopeLevelL4:
+			masked = scope
+		default:
+			return queue.DefaultScopePriority
+		}
+		p := h.resolvePriority(queue.PointerKey{Scope: masked})
+		if p == 0 {
+			return 1
+		}
+		return p
+	}
+	return h.entryWeightLocked(fallbackEntry)
+}
+
+func (h *ReadyHub) l4UnitWeightLocked(g *l4ReadyGroup) uint16 {
+	earliest := g.earliestEntry()
+	return h.scopeWeightLocked(queue.ScopeLevelL4, earliest.ptr.Scope, earliest)
+}
+
+func (h *ReadyHub) l3UnitWeightLocked(g *l3ReadyGroup) uint16 {
+	earliest := g.earliestEntry()
+	return h.scopeWeightLocked(queue.ScopeLevelL3, earliest.ptr.Scope, earliest)
+}
+
+func (h *ReadyHub) l2UnitWeightLocked(g *l2ReadyGroup) uint16 {
+	earliest := g.earliestEntry()
+	return h.scopeWeightLocked(queue.ScopeLevelL2, earliest.ptr.Scope, earliest)
+}
+
+func (h *ReadyHub) l1UnitWeightLocked(g *l1ReadyGroup) uint16 {
+	earliest := g.earliestEntry()
+	level := queue.ScopeLevelL1
+	if g.synthetic {
+		level = queue.ScopeLevelL4
+	}
+	return h.scopeWeightLocked(level, earliest.ptr.Scope, earliest)
+}
+
 func (h *ReadyHub) computeGroupWeightLocked(g *l4ReadyGroup) uint64 {
-	w := h.entryWeightLocked(g.earliestEntry())
+	w := h.l4UnitWeightLocked(g)
 	return uint64(w) * uint64(min(g.len(), h.scopeCap))
 }
 
 func (h *ReadyHub) computeL3WeightLocked(g *l3ReadyGroup) uint64 {
-	w := h.entryWeightLocked(g.earliestEntry())
+	w := h.l3UnitWeightLocked(g)
 	return uint64(w) * uint64(min(g.len(), h.l3Cap))
 }
 
 func (h *ReadyHub) computeL2WeightLocked(g *l2ReadyGroup) uint64 {
-	w := h.entryWeightLocked(g.earliestEntry())
+	w := h.l2UnitWeightLocked(g)
 	return uint64(w) * uint64(min(g.len(), h.l2Cap))
 }
 
 func (h *ReadyHub) computeL1WeightLocked(g *l1ReadyGroup) uint64 {
-	w := h.entryWeightLocked(g.earliestEntry())
+	w := h.l1UnitWeightLocked(g)
 	return uint64(w) * uint64(min(g.len(), h.l1Cap))
 }
 
 func (h *ReadyHub) reconcileL1Locked(l1g *l1ReadyGroup) {
 	earliest := l1g.earliestEntry()
 	newMin := earliest.minAtMS
-	newEW := h.entryWeightLocked(earliest)
+	newEW := h.l1UnitWeightLocked(l1g)
 	newWeight := uint64(newEW) * uint64(min(l1g.len(), h.l1Cap))
 	l1g.earliestWeight = newEW
 	if newMin == l1g.minAtMS {
@@ -1479,7 +1534,7 @@ func (h *ReadyHub) reconcileL1Locked(l1g *l1ReadyGroup) {
 func (h *ReadyHub) reconcileL2Locked(l2g *l2ReadyGroup) {
 	earliest := l2g.earliestEntry()
 	newMin := earliest.minAtMS
-	newEW := h.entryWeightLocked(earliest)
+	newEW := h.l2UnitWeightLocked(l2g)
 	newWeight := uint64(newEW) * uint64(min(l2g.len(), h.l2Cap))
 	if newMin == l2g.minAtMS && newWeight == l2g.treeWeight && newEW == l2g.earliestWeight {
 		return
@@ -1497,7 +1552,7 @@ func (h *ReadyHub) reconcileL2Locked(l2g *l2ReadyGroup) {
 func (h *ReadyHub) reconcileL3Locked(l3g *l3ReadyGroup) {
 	earliest := l3g.earliestEntry()
 	newMin := earliest.minAtMS
-	newEW := h.entryWeightLocked(earliest)
+	newEW := h.l3UnitWeightLocked(l3g)
 	newWeight := uint64(newEW) * uint64(min(l3g.len(), h.l3Cap))
 	if newMin == l3g.minAtMS && newWeight == l3g.treeWeight && newEW == l3g.earliestWeight {
 		return
@@ -1515,7 +1570,7 @@ func (h *ReadyHub) reconcileL3Locked(l3g *l3ReadyGroup) {
 func (h *ReadyHub) reconcileGroupAfterMutationLocked(g *l4ReadyGroup) {
 	earliest := g.earliestEntry()
 	newMin := earliest.minAtMS
-	newEW := h.entryWeightLocked(earliest)
+	newEW := h.l4UnitWeightLocked(g)
 	newWeight := uint64(newEW) * uint64(min(g.len(), h.scopeCap))
 	if newMin == g.minAtMS && newWeight == g.treeWeight && newEW == g.earliestWeight {
 		return
@@ -1542,7 +1597,7 @@ func (h *ReadyHub) refreshGroupWeightsLocked(g *l4ReadyGroup) {
 			e.treeWeight = h.entryWeightLocked(e)
 		}
 	}
-	g.earliestWeight = h.entryWeightLocked(g.earliestEntry())
+	g.earliestWeight = h.l4UnitWeightLocked(g)
 	g.treeWeight = uint64(g.earliestWeight) * uint64(min(g.len(), h.scopeCap))
 }
 
@@ -1552,7 +1607,7 @@ func (h *ReadyHub) refreshL3SubtreeWeightsLocked(l3g *l3ReadyGroup) {
 		return true
 	})
 	l3g.refreshChildWeights()
-	l3g.earliestWeight = h.entryWeightLocked(l3g.earliestEntry())
+	l3g.earliestWeight = h.l3UnitWeightLocked(l3g)
 	l3g.treeWeight = uint64(l3g.earliestWeight) * uint64(min(l3g.len(), h.l3Cap))
 }
 
@@ -1562,7 +1617,7 @@ func (h *ReadyHub) refreshL2SubtreeWeightsLocked(l2g *l2ReadyGroup) {
 		return true
 	})
 	l2g.refreshChildWeights()
-	l2g.earliestWeight = h.entryWeightLocked(l2g.earliestEntry())
+	l2g.earliestWeight = h.l2UnitWeightLocked(l2g)
 	l2g.treeWeight = uint64(l2g.earliestWeight) * uint64(min(l2g.len(), h.l2Cap))
 }
 
@@ -1572,7 +1627,7 @@ func (h *ReadyHub) refreshL1SubtreeWeightsLocked(l1g *l1ReadyGroup) {
 		return true
 	})
 	l1g.refreshChildWeights()
-	l1g.earliestWeight = h.entryWeightLocked(l1g.earliestEntry())
+	l1g.earliestWeight = h.l1UnitWeightLocked(l1g)
 	l1g.treeWeight = uint64(l1g.earliestWeight) * uint64(min(l1g.len(), h.l1Cap))
 }
 
@@ -1684,7 +1739,7 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 			h.pushL1SelectableMaxLocked(k1, e)
 		}
 		h.selectableCount++
-		g.earliestWeight = h.entryWeightLocked(e)
+		g.earliestWeight = h.l4UnitWeightLocked(g)
 		g.treeWeight = h.computeGroupWeightLocked(g)
 
 		l3Existed := h.l3Groups[k3] != nil
@@ -1700,19 +1755,19 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 		l3g.addChild(g)
 		if !l3Existed {
 			l3g.minAtMS = e.minAtMS
-			l3g.earliestWeight = g.earliestWeight
+			l3g.earliestWeight = h.l3UnitWeightLocked(l3g)
 			l3g.treeWeight = h.computeL3WeightLocked(l3g)
 			l2g := l3g.parent
 			l2g.addChild(l3g)
 			if !l2Existed {
 				l2g.minAtMS = e.minAtMS
-				l2g.earliestWeight = g.earliestWeight
+				l2g.earliestWeight = h.l2UnitWeightLocked(l2g)
 				l2g.treeWeight = h.computeL2WeightLocked(l2g)
 				l1g := l2g.parent
 				l1g.addChild(l2g)
 				if !l1Existed {
 					l1g.minAtMS = e.minAtMS
-					l1g.earliestWeight = g.earliestWeight
+					l1g.earliestWeight = h.l1UnitWeightLocked(l1g)
 					l1g.treeWeight = h.computeL1WeightLocked(l1g)
 					h.l1Tree.insert(l1g.tierKey(), l1g, l1g.treeWeight)
 				} else {
@@ -2838,12 +2893,22 @@ func (h *ReadyHub) SetPriorityResolver(fn func(queue.PointerKey) uint16) {
 	h.mu.Unlock()
 }
 
+// SetScopePriorityResolver binds ReadyHub to Table's strict per-tier scope
+// priority resolver so each hierarchy tier (L1..L4) resolves weight strictly
+// from its own level and ancestors without downward leaf leakage.
+func (h *ReadyHub) SetScopePriorityResolver(fn func(level uint8, scope queue.ScopePath) uint16) {
+	h.mu.Lock()
+	h.resolveScopePriority = fn
+	h.refreshAllDueWeightsLocked()
+	h.mu.Unlock()
+}
+
 // OnScopePriorityChanged updates cached hierarchical scope and pointer weights
 // after a replicated scope or pointer priority mutation in Table.
 func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr queue.PointerKey) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed.Load() || h.resolvePriority == nil || len(h.l4Groups) == 0 {
+	if h.closed.Load() || (h.resolvePriority == nil && h.resolveScopePriority == nil) || len(h.l4Groups) == 0 {
 		return
 	}
 	switch level {
@@ -2872,6 +2937,9 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 					g.parent.reconcileChild(oldKey, g)
 					h.reconcileL3Locked(g.parent)
 				}
+				if l1g := g.parent.parent.parent; l1g.synthetic {
+					h.reconcileL1Locked(l1g)
+				}
 				return true
 			})
 		}
@@ -2890,6 +2958,9 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 					l3g.parent.reconcileChild(oldKey, l3g)
 					h.reconcileL2Locked(l3g.parent)
 				}
+				if l1g := l3g.parent.parent; l1g.synthetic {
+					h.reconcileL1Locked(l1g)
+				}
 				return true
 			})
 		}
@@ -2906,6 +2977,8 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 				h.refreshL2SubtreeWeightsLocked(l2g)
 				if l2g.treeWeight != oldW {
 					l2g.parent.reconcileChild(oldKey, l2g)
+					h.reconcileL1Locked(l2g.parent)
+				} else if l2g.parent.synthetic {
 					h.reconcileL1Locked(l2g.parent)
 				}
 				return true

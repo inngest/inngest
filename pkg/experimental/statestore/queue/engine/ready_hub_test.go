@@ -2616,12 +2616,26 @@ func TestReadyHub_OnScopePriorityChangedBatchL1L2L3(t *testing.T) {
 	}
 	hub.mu.Unlock()
 
-	// 3. Boost Tenant A L3=100 (<= 16 groups) to 5000 and verify weighted selection strongly favors Tenant A.
+	// 3. Boost Tenant A L3=100 (<= 16 groups) to 5000. Under strict per-tier
+	// priority resolution, L3/L4 overrides update the L3/L4 subtree weights
+	// WITHOUT escalating Tenant A's L1 weight (250) and Tenant B's L2=25/L3=10
+	// overrides do NOT drag Tenant B's L1 weight below 40.
 	sc.ApplySetPriority(queue.ScopeLevelL3, scopeID(100), queue.PointerKey{}, 5000, 5, true)
 	hub.OnScopePriorityChanged(queue.ScopeLevelL3, scopeID(100), queue.PointerKey{})
 	if err := hub.VerifyInvariants(); err != nil {
 		t.Fatalf("VerifyInvariants after Tenant A L3 boost: %v", err)
 	}
+
+	hub.mu.Lock()
+	gA1 := hub.rawL4Groups[scopeID(1)].solo
+	l1A := hub.l1Groups[l1GroupKey{id: scopeID(1)}]
+	l1B := hub.l1Groups[l1GroupKey{id: scopeID(2)}]
+	if gA1.treeWeight != 5000 || l1A.treeWeight != 250 || l1B.treeWeight != 40 {
+		wA1, wL1A, wL1B := gA1.treeWeight, l1A.treeWeight, l1B.treeWeight
+		hub.mu.Unlock()
+		t.Fatalf("unexpected strict per-tier weights: gA1=%d (want 5000), l1A=%d (want 250), l1B=%d (want 40)", wA1, wL1A, wL1B)
+	}
+	hub.mu.Unlock()
 
 	tenantAHits := 0
 	weightedCalls := 0
@@ -2639,10 +2653,352 @@ func TestReadyHub_OnScopePriorityChangedBatchL1L2L3(t *testing.T) {
 			tenantAHits++
 		}
 	}
-	// Under hierarchical L1 fairness (L1Cap=1), Tenant A (earliest prio=5000) vs
-	// Tenant B (earliest prio=10) gives 5000:10 -> Tenant A must get >90% of weighted picks.
-	if share := float64(tenantAHits) / float64(weightedCalls); share < 0.90 {
-		t.Fatalf("Tenant A weighted pick share = %.3f (%d/%d), want >= 0.90", share, tenantAHits, weightedCalls)
+	// Under strict per-tier L1 fairness (L1Cap=1), Tenant A (L1=250) vs
+	// Tenant B (L1=40) gives 250 / (250 + 40) = 86.2% of weighted picks.
+	if share := float64(tenantAHits) / float64(weightedCalls); share < 0.81 || share > 0.91 {
+		t.Fatalf("Tenant A weighted pick share = %.3f (%d/%d), want ~0.862 [0.81, 0.91]", share, tenantAHits, weightedCalls)
+	}
+}
+
+func TestReadyHub_StrictPerTierPriorityNoDownwardLeakage(t *testing.T) {
+	baseTime := time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC)
+	clk := sim.NewSimClock(baseTime)
+	nowMS := clk.NowMS()
+
+	makePtr := func(l1, l2, l3, l4 uint32, bucket uint64) queue.PointerKey {
+		var s1, s2, s3, s4 [16]byte
+		binary.BigEndian.PutUint32(s1[12:], l1)
+		binary.BigEndian.PutUint32(s2[12:], l2)
+		binary.BigEndian.PutUint32(s3[12:], l3)
+		binary.BigEndian.PutUint32(s4[12:], l4)
+		return queue.PointerKey{
+			Scope:    queue.ScopePath{L1: s1, L2: s2, L3: s3, L4: s4},
+			BucketID: bucket,
+		}
+	}
+
+	// Subtest 1: Free-tier escalation immunity.
+	// Free L1 (100) with L4=1000 and Pointer=1000 overrides must stay at L1 weight 100
+	// and never outrank Paying L1 (500).
+	t.Run("FreeTierEscalationImmunity", func(t *testing.T) {
+		sc := newScopeControl()
+		hub := NewReadyHub(clk, 0, 4)
+		defer hub.Close()
+		hub.SetPriorityResolver(sc.ResolvePriority)
+		hub.SetScopePriorityResolver(sc.ResolveScopePriority)
+
+		payingPtr := makePtr(1, 10, 100, 1000, 1)
+		freePtr := makePtr(2, 20, 200, 2000, 1)
+		freePtr2 := makePtr(2, 20, 200, 2000, 2)
+
+		sc.ApplySetPriority(queue.ScopeLevelL1, payingPtr.Scope.L1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
+		sc.ApplySetPriority(queue.ScopeLevelL1, freePtr.Scope.L1, queue.PointerKey{}, queue.PriorityAccountFree, 1, true)
+		// Free tenant attempts to escalate via L4 and Pointer overrides to 1000.
+		sc.ApplySetPriority(queue.ScopeLevelL4, freePtr.Scope.L4, queue.PointerKey{}, 1000, 1, true)
+		sc.ApplySetPriority(queue.ScopeLevelPointer, [16]byte{}, freePtr, 1000, 1, true)
+
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: payingPtr, MinAtMS: nowMS - 10, Count: 1})
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: freePtr, MinAtMS: nowMS - 10, Count: 1})
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: freePtr2, MinAtMS: nowMS - 10, Count: 1})
+
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants: %v", err)
+		}
+		hub.mu.Lock()
+		wPay := hub.l1Groups[l1GroupKey{id: payingPtr.Scope.L1}].treeWeight
+		wFree := hub.l1Groups[l1GroupKey{id: freePtr.Scope.L1}].treeWeight
+		hub.mu.Unlock()
+		if wPay != uint64(queue.PriorityAccountPro) || wFree != uint64(queue.PriorityAccountFree) {
+			t.Fatalf("L1 weights = (paying=%d, free=%d), want (%d, %d)", wPay, wFree, queue.PriorityAccountPro, queue.PriorityAccountFree)
+		}
+
+		payW, totW := 0, 0
+		for range 8000 {
+			seq := hub.SelectSeq()
+			p, _, _, _, ok := hub.SelectNext(nowMS, 0)
+			if !ok {
+				t.Fatal("SelectNext returned ok=false")
+			}
+			if seq%queue.EarliestDuePickInterval == 0 {
+				continue
+			}
+			totW++
+			if p.Scope.L1 == payingPtr.Scope.L1 {
+				payW++
+			}
+		}
+		// Expected paying weighted share: 500 / (500 + 100) = 83.33%.
+		got := float64(payW) / float64(totW)
+		if math.Abs(got-(500.0/600.0)) > 0.03 {
+			t.Fatalf("paying weighted share = %.4f, want ~0.8333", got)
+		}
+	})
+
+	// Subtest 2: Paying self-starvation immunity + Prod vs Preview 10:1 within account.
+	// Paying L1 (500) has an older Preview env (L2=50) with a backfill fn (L4=10)
+	// alongside a newer Prod env (L2=500). Paying L1 must retain weight 500 vs Free L1 (100),
+	// and inside Paying L1, Prod must beat Preview 10:1 (90.9%).
+	t.Run("PayingSelfStarvationImmunityAndProdVsPreview", func(t *testing.T) {
+		sc := newScopeControl()
+		hub := NewReadyHub(clk, 0, 4)
+		defer hub.Close()
+		hub.SetPriorityResolver(sc.ResolvePriority)
+		hub.SetScopePriorityResolver(sc.ResolveScopePriority)
+
+		prodPtr := makePtr(1, 11, 101, 1001, 1)
+		previewBackfillPtr := makePtr(1, 12, 102, 1002, 1)
+		freePtr := makePtr(2, 21, 201, 2001, 1)
+
+		sc.ApplySetPriority(queue.ScopeLevelL1, prodPtr.Scope.L1, queue.PointerKey{}, queue.PriorityAccountPro, 1, true)
+		sc.ApplySetPriority(queue.ScopeLevelL2, prodPtr.Scope.L2, queue.PointerKey{}, queue.PriorityEnvProduction, 1, true)
+		sc.ApplySetPriority(queue.ScopeLevelL2, previewBackfillPtr.Scope.L2, queue.PointerKey{}, queue.PriorityEnvPreview, 1, true)
+		sc.ApplySetPriority(queue.ScopeLevelL4, previewBackfillPtr.Scope.L4, queue.PointerKey{}, 10, 1, true)
+		sc.ApplySetPriority(queue.ScopeLevelL1, freePtr.Scope.L1, queue.PointerKey{}, queue.PriorityAccountFree, 1, true)
+
+		// Preview backfill is older than Prod and Free so it is earliestEntry() of Paying L1.
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: previewBackfillPtr, MinAtMS: nowMS - 5_000, Count: 1})
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: prodPtr, MinAtMS: nowMS - 10, Count: 1})
+		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventReady, Pointer: freePtr, MinAtMS: nowMS - 10, Count: 1})
+
+		if err := hub.VerifyInvariants(); err != nil {
+			t.Fatalf("VerifyInvariants: %v", err)
+		}
+		hub.mu.Lock()
+		wPay := hub.l1Groups[l1GroupKey{id: prodPtr.Scope.L1}].treeWeight
+		hub.mu.Unlock()
+		if wPay != uint64(queue.PriorityAccountPro) {
+			t.Fatalf("paying L1 weight = %d, want %d (must not be dragged down by older L2=50/L4=10)", wPay, queue.PriorityAccountPro)
+		}
+
+		payW, prodW, previewW, totW := 0, 0, 0, 0
+		for range 12_000 {
+			seq := hub.SelectSeq()
+			p, _, _, _, ok := hub.SelectNext(nowMS, 0)
+			if !ok {
+				t.Fatal("SelectNext returned ok=false")
+			}
+			if seq%queue.EarliestDuePickInterval == 0 {
+				continue
+			}
+			totW++
+			if p.Scope.L1 == prodPtr.Scope.L1 {
+				payW++
+				if p.Scope.L2 == prodPtr.Scope.L2 {
+					prodW++
+				} else {
+					previewW++
+				}
+			}
+		}
+		gotPay := float64(payW) / float64(totW)
+		if math.Abs(gotPay-(500.0/600.0)) > 0.025 {
+			t.Fatalf("paying weighted share = %.4f, want ~0.8333", gotPay)
+		}
+		gotProdWithinPay := float64(prodW) / float64(prodW+previewW)
+		if math.Abs(gotProdWithinPay-(500.0/550.0)) > 0.025 {
+			t.Fatalf("prod share within paying L1 = %.4f (prod=%d preview=%d), want ~0.9091 (10:1)", gotProdWithinPay, prodW, previewW)
+		}
+	})
+}
+
+func TestTable_PriorityHooksEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 18, 20, 15, 0, 0, time.UTC))
+	ll := NewLocalLog()
+	hub := NewReadyHub(clk, 0, 4)
+	defer hub.Close()
+
+	tbl, err := NewTable(TableOptions{
+		VShard:   1,
+		Log:      ll,
+		Clock:    clk,
+		Observer: hub,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	ll.BindTable(tbl)
+	if err := tbl.SyncReadyHubErr(hub); err != nil {
+		t.Fatalf("SyncReadyHubErr: %v", err)
+	}
+
+	makePtr := func(l1, l2, l3, l4 uint32) queue.PointerKey {
+		var s1, s2, s3, s4 [16]byte
+		binary.BigEndian.PutUint32(s1[12:], l1)
+		binary.BigEndian.PutUint32(s2[12:], l2)
+		binary.BigEndian.PutUint32(s3[12:], l3)
+		binary.BigEndian.PutUint32(s4[12:], l4)
+		return queue.PointerKey{
+			Scope:    queue.ScopePath{L1: s1, L2: s2, L3: s3, L4: s4},
+			BucketID: 1,
+		}
+	}
+
+	nowMS := clk.NowMS()
+	entProd := makePtr(1, 11, 101, 1001)
+	entPreview := makePtr(1, 12, 102, 1002)
+	freeFn := makePtr(2, 21, 201, 2001)
+
+	for i, p := range []queue.PointerKey{entProd, entPreview, freeFn} {
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: p,
+			ItemID:  []byte(fmt.Sprintf("item-%d", i)),
+			AtMS:    nowMS - 10,
+			Payload: []byte("p"),
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+
+	// Apply recommended priority hooks end-to-end through Table -> ReadyHub.
+	if err := tbl.SetScopePriority(ctx, queue.SetAccountPriorityReq(entProd.Scope.L1, queue.PriorityAccountEnterprise, 1)); err != nil {
+		t.Fatalf("SetAccountPriorityReq enterprise: %v", err)
+	}
+	if err := tbl.SetScopePriority(ctx, queue.SetAccountPriorityReq(freeFn.Scope.L1, queue.PriorityAccountFree, 1)); err != nil {
+		t.Fatalf("SetAccountPriorityReq free: %v", err)
+	}
+	if err := tbl.SetScopePriority(ctx, queue.SetProductionEnvPriorityReq(entProd.Scope.L2, 1)); err != nil {
+		t.Fatalf("SetProductionEnvPriorityReq: %v", err)
+	}
+	if err := tbl.SetScopePriority(ctx, queue.SetPreviewEnvPriorityReq(entPreview.Scope.L2, 1)); err != nil {
+		t.Fatalf("SetPreviewEnvPriorityReq: %v", err)
+	}
+
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants: %v", err)
+	}
+	if got := tbl.ResolveScopePriority(queue.ScopeLevelL1, entProd.Scope); got != queue.PriorityAccountEnterprise {
+		t.Fatalf("ResolveScopePriority(L1, ent) = %d, want %d", got, queue.PriorityAccountEnterprise)
+	}
+	if got := tbl.ResolveScopePriority(queue.ScopeLevelL2, entProd.Scope); got != queue.PriorityEnvProduction {
+		t.Fatalf("ResolveScopePriority(L2, entProd) = %d, want %d", got, queue.PriorityEnvProduction)
+	}
+	if got := tbl.ResolveScopePriority(queue.ScopeLevelL2, entPreview.Scope); got != queue.PriorityEnvPreview {
+		t.Fatalf("ResolveScopePriority(L2, entPreview) = %d, want %d", got, queue.PriorityEnvPreview)
+	}
+
+	entProdHits, entPrevHits, freeHits := 0, 0, 0
+	for range 8000 {
+		seq := hub.SelectSeq()
+		p, _, _, _, ok := hub.SelectNext(nowMS, 0)
+		if !ok {
+			t.Fatal("SelectNext returned ok=false")
+		}
+		if seq%queue.EarliestDuePickInterval == 0 {
+			continue
+		}
+		switch p {
+		case entProd:
+			entProdHits++
+		case entPreview:
+			entPrevHits++
+		case freeFn:
+			freeHits++
+		}
+	}
+	entTotal := entProdHits + entPrevHits
+	entShare := float64(entTotal) / float64(entTotal+freeHits)
+	// Enterprise (2000) vs Free (100) => 2000/2100 = 95.24%.
+	if math.Abs(entShare-(2000.0/2100.0)) > 0.025 {
+		t.Fatalf("enterprise weighted share = %.4f, want ~0.9524", entShare)
+	}
+	prodShare := float64(entProdHits) / float64(entTotal)
+	// Prod (500) vs Preview (50) => 500/550 = 90.91%.
+	if math.Abs(prodShare-(500.0/550.0)) > 0.025 {
+		t.Fatalf("prod weighted share within enterprise = %.4f, want ~0.9091", prodShare)
+	}
+}
+
+func TestProbeOverflowIntoHub_DRAMPerL1Quota(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 18, 20, 20, 0, 0, time.UTC))
+	ll := NewLocalLog()
+
+	// Bounded hub with MaxEntries=16, MaxEntriesPerScope=4, MaxEntriesPerL1=4.
+	hub := NewReadyHubWithOptions(ReadyHubOptions{
+		Clock:              clk,
+		MaxEntries:         16,
+		MaxEntriesPerScope: 4,
+		MaxEntriesPerL1:    4,
+	})
+	defer hub.Close()
+
+	tbl, err := NewTable(TableOptions{
+		VShard: 1,
+		Log:    ll,
+		Clock:  clk,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	ll.BindTable(tbl)
+
+	makePtr := func(l1, l4 uint32) queue.PointerKey {
+		var s1, s2, s3, s4 [16]byte
+		binary.BigEndian.PutUint32(s1[12:], l1)
+		s2[15] = 1
+		s3[15] = 1
+		binary.BigEndian.PutUint32(s4[12:], l4)
+		return queue.PointerKey{
+			Scope:    queue.ScopePath{L1: s1, L2: s2, L3: s3, L4: s4},
+			BucketID: 1,
+		}
+	}
+
+	nowMS := clk.NowMS()
+	// Enqueue 40 distinct L4 functions for whale L1=1 (all individually under MaxEntriesPerScope=4),
+	// followed by 2 functions for small tenant L1=2.
+	for fn := uint32(1); fn <= 40; fn++ {
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: makePtr(1, fn),
+			ItemID:  []byte(fmt.Sprintf("whale-%d", fn)),
+			AtMS:    nowMS - 100,
+			Payload: []byte("w"),
+		}); err != nil {
+			t.Fatalf("Enqueue whale %d: %v", fn, err)
+		}
+	}
+	small1 := makePtr(2, 1001)
+	small2 := makePtr(2, 1002)
+	for i, p := range []queue.PointerKey{small1, small2} {
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: p,
+			ItemID:  []byte(fmt.Sprintf("small-%d", i)),
+			AtMS:    nowMS - 50,
+			Payload: []byte("s"),
+		}); err != nil {
+			t.Fatalf("Enqueue small %d: %v", i, err)
+		}
+	}
+
+	// Mark hub as DRAM-overflowed with an empty ready set so ProbeOverflowIntoHub
+	// runs a single rotating DRAM pass. Without the per-L1 quota in runDRAMScan,
+	// whale L1=1's 40 distinct L4s would fill all targetDue=8 slots before reaching L1=2.
+	hub.SyncReadyBounded(nil, true, dramProbeCursor{}, false, coldProbeCursor{}, 0, 0)
+	res, err := tbl.ProbeOverflowIntoHub(hub, nowMS, 0, true)
+	if err != nil {
+		t.Fatalf("ProbeOverflowIntoHub: %v", err)
+	}
+	if res.Seeded == 0 {
+		t.Fatal("expected ProbeOverflowIntoHub to seed entries")
+	}
+
+	hub.mu.Lock()
+	_, hasSmall1 := hub.ready[small1]
+	_, hasSmall2 := hub.ready[small2]
+	whaleCount := hub.l1TotalCount[l1GroupKey{id: makePtr(1, 1).Scope.L1}]
+	hub.mu.Unlock()
+	if !hasSmall1 && !hasSmall2 {
+		t.Fatalf("small tenant L1=2 was crowded out of single rotating DRAM probe (whaleCount=%d, foundDue=%d, seeded=%d)",
+			whaleCount, res.FoundDue, res.Seeded)
+	}
+	if whaleCount > 4 {
+		t.Fatalf("whaleCount = %d, exceeds MaxEntriesPerL1=4", whaleCount)
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants: %v", err)
 	}
 }
 

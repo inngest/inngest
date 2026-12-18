@@ -77,8 +77,8 @@ const (
 	DefaultReadyHubMaxEntriesPerScope = 2_500
 	// DefaultReadyHubMaxEntriesPerL1 is the recommended per-L1 (account/tenant)
 	// ready+deferred pointer cap for multi-tenant bounded ReadyHub deployments
-	// (25,000 = 5% of DefaultReadyHubMaxEntries; cluster nodes should divide this
-	// across mounted queue shards just like DefaultReadyHubMaxEntries).
+	// (10,000 = 2% of DefaultReadyHubMaxEntries; cluster nodes divide this
+	// proportionally across mounted queue shards via rebalancePerShardMemoryCaps).
 	//
 	// OPERATIONAL REQUIREMENT (MULTI-TENANT SYSTEMS):
 	// ReadyHubOptions.MaxEntriesPerL1 defaults to 0 (unbounded) for standalone
@@ -95,7 +95,7 @@ const (
 	// Lower: stronger cross-tenant DRAM isolation and faster discovery for small
 	// tenants during whale bursts, at the cost of earlier overflow probing for
 	// legitimate high-function-count enterprise tenants.
-	DefaultReadyHubMaxEntriesPerL1 = 25_000
+	DefaultReadyHubMaxEntriesPerL1 = 10_000
 )
 
 // errMutateStaleSnapshot is an internal sentinel returned via applyOutcome when
@@ -2812,6 +2812,13 @@ func (t *Table) Close() error {
 		return e3
 	}
 	return e4
+}
+
+// ResolveScopePriority returns the strict per-tier dispatch priority for
+// (level, scope) without downward leaf leakage (L1 checks L1 only; L2 checks
+// L2->L1; L3 checks L3->L2->L1; L4 checks L4->L3->L2->L1).
+func (t *Table) ResolveScopePriority(level uint8, scope queue.ScopePath) uint16 {
+	return t.scopeCtrl.ResolveScopePriority(level, scope)
 }
 
 // ============================================================================

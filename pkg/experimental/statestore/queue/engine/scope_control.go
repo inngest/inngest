@@ -309,6 +309,56 @@ func (sc *scopeControl) ResolvePriority(ptr queue.PointerKey) uint16 {
 	return queue.DefaultScopePriority
 }
 
+// ResolveScopePriority resolves the scheduling priority for a specific hierarchy
+// tier without downward leaf leakage:
+//   - ScopeLevelL1: L1 -> DefaultScopePriority (never inspects L2/L3/L4/Pointer)
+//   - ScopeLevelL2: L2 -> L1 -> DefaultScopePriority
+//   - ScopeLevelL3: L3 -> L2 -> L1 -> DefaultScopePriority
+//   - ScopeLevelL4: L4 -> L3 -> L2 -> L1 -> DefaultScopePriority
+//   - Default: DefaultScopePriority (100).
+func (sc *scopeControl) ResolveScopePriority(level uint8, scope queue.ScopePath) uint16 {
+	if !sc.hasAnyPrio.Load() {
+		return queue.DefaultScopePriority
+	}
+	var zeroScope [16]byte
+	sc.mu.RLock()
+	switch level {
+	case queue.ScopeLevelL4:
+		if scope.L4 != zeroScope {
+			if e, ok := sc.scopePrios[scopeKey{Level: queue.ScopeLevelL4, ScopeID: scope.L4}]; ok && e.Priority > 0 {
+				sc.mu.RUnlock()
+				return e.Priority
+			}
+		}
+		fallthrough
+	case queue.ScopeLevelL3:
+		if scope.L3 != zeroScope {
+			if e, ok := sc.scopePrios[scopeKey{Level: queue.ScopeLevelL3, ScopeID: scope.L3}]; ok && e.Priority > 0 {
+				sc.mu.RUnlock()
+				return e.Priority
+			}
+		}
+		fallthrough
+	case queue.ScopeLevelL2:
+		if scope.L2 != zeroScope {
+			if e, ok := sc.scopePrios[scopeKey{Level: queue.ScopeLevelL2, ScopeID: scope.L2}]; ok && e.Priority > 0 {
+				sc.mu.RUnlock()
+				return e.Priority
+			}
+		}
+		fallthrough
+	case queue.ScopeLevelL1:
+		if scope.L1 != zeroScope {
+			if e, ok := sc.scopePrios[scopeKey{Level: queue.ScopeLevelL1, ScopeID: scope.L1}]; ok && e.Priority > 0 {
+				sc.mu.RUnlock()
+				return e.Priority
+			}
+		}
+	}
+	sc.mu.RUnlock()
+	return queue.DefaultScopePriority
+}
+
 // Pause marks (level, scopeID) paused. When version > 0, stale updates with
 // version < current version are ignored (LWW); version == 0 applies
 // unconditionally. Returns true if it transitioned from unpaused to paused.
