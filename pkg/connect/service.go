@@ -541,7 +541,7 @@ func (c *connectGatewaySvc) serve(ctx context.Context, httpListener, grpcListene
 	// Periodically garbage collect old connections
 	go c.gc(runCtx)
 
-	err = eg.Wait()
+	err := eg.Wait()
 	cancelRun()
 	<-shutdownDone
 	return err
