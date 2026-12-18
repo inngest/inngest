@@ -1,3 +1,4 @@
+import { RiCloudLine } from '@remixicon/react';
 import type { ComponentType } from 'react';
 import { AIOverviewIcon } from '@inngest/components/icons/sections/AIOverview';
 import { AppsIcon } from '@inngest/components/icons/sections/Apps';
@@ -40,6 +41,11 @@ export const workflow: NavGroupConfig = {
     { label: 'Events', route: 'events', Icon: EventLogsIcon },
     { label: 'Sessions', route: 'sessions', Icon: SessionsIcon, beta: true },
   ],
+};
+
+export const deploy: NavGroupConfig = {
+  heading: 'Deploy',
+  items: [{ label: 'Compute', route: 'compute', Icon: RiCloudLine }],
 };
 
 export const monitor: NavGroupConfig = {
