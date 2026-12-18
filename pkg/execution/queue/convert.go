@@ -159,6 +159,7 @@ func ItemToProto(item Item) (*pb.Item, error) {
 		ParallelMode:        item.ParallelMode.String(),
 		ParallelCoalesceKey: item.ParallelCoalesceKey,
 		Semaphores:          SemaphoreSliceToProto(item.Semaphores),
+		SemaphoreOwner:      constraintapi.SemaphoreOwnerToProto(item.SemaphoreOwner),
 	}, nil
 }
 
@@ -219,6 +220,7 @@ func ItemFromProto(msg *pb.Item) (Item, error) {
 		ParallelMode:          parallelMode,
 		ParallelCoalesceKey:   msg.ParallelCoalesceKey,
 		Semaphores:            semaphores,
+		SemaphoreOwner:        constraintapi.SemaphoreOwnerFromProto(msg.GetSemaphoreOwner()),
 	}, nil
 }
 
@@ -244,6 +246,7 @@ func IdentifierToProto(identifier state.Identifier) (*pb.Identifier, error) {
 		PriorityFactor:        identifier.PriorityFactor,
 		CustomConcurrencyKeys: CustomConcurrencySliceToProto(identifier.CustomConcurrencyKeys),
 		Semaphores:            SemaphoreSliceToProto(identifier.Semaphores),
+		SemaphoreOwner:        constraintapi.SemaphoreOwnerToProto(identifier.SemaphoreOwner),
 	}, nil
 }
 
@@ -313,6 +316,7 @@ func IdentifierFromProto(msg *pb.Identifier) (state.Identifier, error) {
 		PriorityFactor:        msg.PriorityFactor,
 		CustomConcurrencyKeys: CustomConcurrencySliceFromProto(msg.GetCustomConcurrencyKeys()),
 		Semaphores:            semaphores,
+		SemaphoreOwner:        constraintapi.SemaphoreOwnerFromProto(msg.GetSemaphoreOwner()),
 	}, nil
 }
 

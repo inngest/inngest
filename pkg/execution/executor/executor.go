@@ -154,6 +154,12 @@ func NewExecutor(opts ...ExecutorOpt) (execution.Executor, error) {
 		}
 	}
 
+	if m.durableSemaphoreOwnership != nil {
+		if _, ok := m.capacityManager.(constraintapi.OwnedSemaphoreCapacityManager); !ok {
+			return nil, fmt.Errorf("durable semaphore ownership requires a compatible capacity manager")
+		}
+	}
+
 	if m.smv2 == nil {
 		return nil, ErrNoStateManager
 	}
@@ -199,6 +205,7 @@ type executor struct {
 
 	capacityManager               constraintapi.CapacityManager
 	semaphoreManager              constraintapi.SemaphoreManager
+	durableSemaphoreOwnership     func(context.Context, uuid.UUID) bool
 	useConstraintAPI              constraintapi.UseConstraintAPIFn
 	enableBatchingInstrumentation func(ctx context.Context, accountID, envID uuid.UUID) (enable bool)
 
@@ -1188,7 +1195,8 @@ func (e *executor) schedule(
 	// Evaluate concurrency keys to use initially
 	if req.Function.Concurrency != nil {
 		metadata.Config.CustomConcurrencyKeys = queue.GetCustomConcurrencyKeys(ctx, metadata.ID, req.Function.Concurrency.Limits, evtMap)
-		metadata.Config.Semaphores = e.evaluateFnConcurrency(ctx, req.AccountID, req.Function.ID, req.Function.Concurrency.Fn, evtMap)
+		metadata.Config.Semaphores = evaluateFnConcurrency(ctx, req.Function.ID, req.Function.Concurrency.Fn, evtMap)
+		metadata.Config.SemaphoreOwner = e.semaphoreOwnerForRun(ctx, metadata)
 	}
 
 	// an object run names its instance by the key in the first event.  the
@@ -1521,6 +1529,7 @@ func (e *executor) schedule(
 		CustomConcurrencyKeys: metadata.Config.CustomConcurrencyKeys,
 		PriorityFactor:        metadata.Config.PriorityFactor,
 		Semaphores:            metadata.Config.Semaphores,
+		SemaphoreOwner:        metadata.Config.SemaphoreOwner,
 		Attempt:               0,
 		MaxAttempts:           &maxAttempts,
 		Payload: queue.PayloadEdge{
@@ -1925,6 +1934,10 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 		return nil, fmt.Errorf("cannot load metadata to execute run: %w", err)
 	}
 
+	if item.Kind == queue.KindStart && !sameSemaphoreOwner(item.SemaphoreOwner, md.Config.SemaphoreOwner) {
+		return nil, fmt.Errorf("start item semaphore owner does not match run metadata")
+	}
+
 	if isSleepResume {
 		if err := e.maybeResetForceStepPlan(ctx, &md); err != nil {
 			return nil, fmt.Errorf("error resetting force step plan: %w", err)
@@ -1981,7 +1994,8 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 		start = e.now()
 	}
 
-	if md.Config.StartedAt.IsZero() {
+	startTimeMissing := md.Config.StartedAt.IsZero()
+	if startTimeMissing {
 		md.Config.StartedAt = start
 
 		// Add a system job to eager-cancel this function run on timeouts
@@ -2056,8 +2070,9 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 		// item that took a slot writes StartedAt on every attempt, and then
 		// tells the queue to leave the slot taken when the item exits.
 		takesSlot := takesFnConcurrencySlot(item)
+		ownedStartNeedsWrite := startTimeMissing && item.Kind == queue.KindStart && md.Config.SemaphoreOwner != nil
 
-		if item.Attempt == 0 || takesSlot {
+		if item.Attempt == 0 || takesSlot || ownedStartNeedsWrite {
 			// Set the start time and spanID in metadata for subsequent runs
 			// This should be an one time operation and is never updated after,
 			// which is enforced on the Lua script.
@@ -2067,8 +2082,13 @@ func (e *executor) Execute(ctx context.Context, id state.Identifier, item queue.
 				RequestVersion: md.Config.RequestVersion,
 			})
 			switch {
+			case sv2.IsRunNotFound(err) && ownedStartNeedsWrite:
+				return nil, nil
 			case sv2.IsRunNotFound(err):
 				// the run is gone, and the queue gives the slot back.
+			case err != nil && ownedStartNeedsWrite:
+				// Retry before invoking the SDK so the start timeout sees StartedAt.
+				return nil, fmt.Errorf("error writing run start to metadata: %w", err)
 			case err != nil && takesSlot:
 				// we need the metadata update to succeed for fn-level concurrency/
 				// manual semaphores, as releasing these uses the `StartedAt` field.

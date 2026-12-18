@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/event"
 	"github.com/inngest/inngest/pkg/execution/state"
@@ -1006,6 +1007,8 @@ func TestV2AdapterMigrate(t *testing.T) {
 			AppID:     uuid.New(),
 		},
 	}
+	owner := constraintapi.RunSemaphoreOwner(id.RunID)
+	sem := constraintapi.Semaphore{ID: constraintapi.SemaphoreIDFn(id.FunctionID), Weight: 1, Release: constraintapi.SemaphoreReleaseManual}
 	event, err := json.Marshal(map[string]any{"name": "migrate.test"})
 	require.NoError(t, err)
 
@@ -1014,8 +1017,10 @@ func TestV2AdapterMigrate(t *testing.T) {
 		Metadata: statev2.Metadata{
 			ID: id,
 			Config: *statev2.InitConfig(&statev2.Config{
-				SpanID:      "src-span",
-				Idempotency: "migrate-" + id.RunID.String(),
+				SpanID:         "src-span",
+				Idempotency:    "migrate-" + id.RunID.String(),
+				SemaphoreOwner: &owner,
+				Semaphores:     []constraintapi.Semaphore{sem},
 			}),
 		},
 		Events: []json.RawMessage{event},
@@ -1036,6 +1041,8 @@ func TestV2AdapterMigrate(t *testing.T) {
 	// Build a MigrateState from the source, filtering wrapped inputs out of Steps.
 	md, err := srcSvc.LoadMetadata(ctx, id)
 	require.NoError(t, err)
+	require.Equal(t, &owner, md.Config.SemaphoreOwner)
+	require.Equal(t, []constraintapi.Semaphore{sem}, md.Config.Semaphores)
 	events, err := srcSvc.LoadEvents(ctx, id)
 	require.NoError(t, err)
 	steps, err := srcSvc.LoadSteps(ctx, id)
@@ -1068,6 +1075,10 @@ func TestV2AdapterMigrate(t *testing.T) {
 		Defers:       defers,
 	}
 	require.NoError(t, dstSvc.Migrate(ctx, migrateState))
+	dstMetadata, err := dstSvc.LoadMetadata(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, &owner, dstMetadata.Config.SemaphoreOwner)
+	require.Equal(t, []constraintapi.Semaphore{sem}, dstMetadata.Config.Semaphores)
 
 	// Idempotency keys are intentionally not migrated (they expire naturally
 	// on the source cluster), so filter them out before comparing.
