@@ -567,18 +567,23 @@ func TestReadyHub_TenThousandScopesNoTopNStarvation(t *testing.T) {
 			t.Fatalf("pick %d: SelectNext returned ok=false", pick)
 		}
 		if pick == 0 {
-			// Exhaustively verify binary lifting boundaries across all 10,000 due scopes.
+			// Exhaustively verify weighted lookup boundaries across all 10,000 due scopes.
 			hub.mu.Lock()
-			for i := range numScopes {
+			var ordered []*l4ReadyGroup
+			hub.groupTree.forEach(func(g *l4ReadyGroup) bool {
+				ordered = append(ordered, g)
+				return true
+			})
+			for i, wantG := range ordered {
 				lo := uint64(i) * 100
 				hi := lo + 99
-				if got := hub.dueTree.findByWeight(lo); got != hub.dueTree.groups[i] {
+				if got := hub.groupTree.findByWeight(lo); got != wantG {
 					hub.mu.Unlock()
-					t.Fatalf("findByWeight(%d) returned dueIdx=%d, want %d", lo, got.dueIdx, i)
+					t.Fatalf("findByWeight(%d) returned %x, want %x", lo, got.l4, wantG.l4)
 				}
-				if got := hub.dueTree.findByWeight(hi); got != hub.dueTree.groups[i] {
+				if got := hub.groupTree.findByWeight(hi); got != wantG {
 					hub.mu.Unlock()
-					t.Fatalf("findByWeight(%d) returned dueIdx=%d, want %d", hi, got.dueIdx, i)
+					t.Fatalf("findByWeight(%d) returned %x, want %x", hi, got.l4, wantG.l4)
 				}
 			}
 			hub.mu.Unlock()
@@ -953,21 +958,31 @@ func TestReadyHub_FenwickDynamicMutationsAndSwapRemove(t *testing.T) {
 		t.Fatalf("VerifyInvariants initial dueTree: %v", err)
 	}
 
-	// Explicit swap-remove edge cases: remove first (dueIdx=0), middle, last, then drain all.
-	removeAtDueIdx := func(targetIdx int) {
+	// Explicit removal edge cases: remove first, middle, last, then drain all.
+	removeAtIdx := func(targetIdx int) {
 		hub.mu.Lock()
-		ptr := hub.dueTree.groups[targetIdx].earliestEntry().ptr
+		var target *l4ReadyGroup
+		i := 0
+		hub.groupTree.forEach(func(g *l4ReadyGroup) bool {
+			if i == targetIdx {
+				target = g
+				return false
+			}
+			i++
+			return true
+		})
+		ptr := target.earliestEntry().ptr
 		hub.mu.Unlock()
 		hub.OnReadyEvent(queue.ReadyEvent{Kind: queue.ReadyEventEmpty, Pointer: ptr})
 		if err := hub.VerifyInvariants(); err != nil {
-			t.Fatalf("VerifyInvariants after removing dueIdx=%d: %v", targetIdx, err)
+			t.Fatalf("VerifyInvariants after removing idx=%d: %v", targetIdx, err)
 		}
 	}
-	removeAtDueIdx(0)                // first element (swaps last -> 0)
-	removeAtDueIdx(7)                // middle element
-	removeAtDueIdx(initialN - 2 - 1) // last element (O(1) tail pop)
+	removeAtIdx(0)                // first element
+	removeAtIdx(7)                // middle element
+	removeAtIdx(initialN - 2 - 1) // last element
 	for hub.Len() > 0 {
-		removeAtDueIdx(0) // repeatedly swap-remove head down to empty
+		removeAtIdx(0) // repeatedly remove head down to empty
 	}
 	if hub.HasDueWork(nowMS, 0) {
 		t.Fatal("expected HasDueWork=false when empty")

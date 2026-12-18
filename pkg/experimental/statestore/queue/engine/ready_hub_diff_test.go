@@ -479,23 +479,23 @@ func (o *readyHubOracle) computeDueSnapshot(nowMS, lookaheadMS int64, earliestDe
 func hubInspectDueSnapshot(h *ReadyHub, cutoffMS int64) (map[[16]byte]uint64, map[[16]byte]map[queue.PointerKey]uint16) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.syncDueCutoffLocked(cutoffMS)
 
-	dueGroups := make(map[[16]byte]uint64, len(h.dueTree.groups))
-	dueEntries := make(map[[16]byte]map[queue.PointerKey]uint16, len(h.dueTree.groups))
-	for _, g := range h.dueTree.groups {
-		dueGroups[g.l4] = g.dueWeight
+	dueGroups := make(map[[16]byte]uint64)
+	dueEntries := make(map[[16]byte]map[queue.PointerKey]uint16)
+	h.groupTree.forEachDue(cutoffMS, func(g *l4ReadyGroup, w uint64) bool {
+		dueGroups[g.l4] = w
 		h.syncGroupDueLocked(g, cutoffMS)
 		em := make(map[queue.PointerKey]uint16, len(g.duePtrs))
 		for _, e := range g.duePtrs {
-			w := e.dueWeight
+			pw := e.dueWeight
 			if g.dueBit == nil {
-				w = g.uniformWeight
+				pw = g.uniformWeight
 			}
-			em[e.ptr] = w
+			em[e.ptr] = pw
 		}
 		dueEntries[g.l4] = em
-	}
+		return true
+	})
 	return dueGroups, dueEntries
 }
 

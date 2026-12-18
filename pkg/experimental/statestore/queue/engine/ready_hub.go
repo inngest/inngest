@@ -1,9 +1,9 @@
 package engine
 
 import (
-	"bytes"
 	"container/heap"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -333,12 +333,14 @@ type l4ReadyGroup struct {
 
 	ptrsMax scopeReadyMaxHeap // max-heap of all selectable entries for O(log K) scope eviction
 
-	minAtMS   int64  // cached earliestEntry().minAtMS
-	dueIdx    int    // 0-based index in ReadyHub.dueTree.groups (-1 if in futureHeap)
-	dueWeight uint64 // cached weight in ReadyHub.dueTree (0 if not due)
-	dueMinIdx int    // index in ReadyHub.dueMinHeap (-1 if not due)
-	dueMaxIdx int    // index in ReadyHub.dueMaxHeap (-1 if not due)
-	futureIdx int    // index in ReadyHub.futureHeap (-1 if due)
+	minAtMS    int64  // cached earliestEntry().minAtMS
+	l4Hi       uint64 // big-endian l4[:8] for native key ordering
+	l4Lo       uint64 // big-endian l4[8:] for native key ordering
+	treeWeight uint64 // cached weight indexed in ReadyHub.groupTree
+}
+
+func (g *l4ReadyGroup) treeKey() readyTreeKey {
+	return readyTreeKey{minAt: g.minAtMS, hi: g.l4Hi, lo: g.l4Lo}
 }
 
 func (g *l4ReadyGroup) len() int {
@@ -531,205 +533,6 @@ func (g *l4ReadyGroup) findDuePtrByWeight(target uint64) *readyEntry {
 	return g.duePtrs[pos]
 }
 
-func l4GroupLessMin(a, b *l4ReadyGroup) bool {
-	if a.minAtMS != b.minAtMS {
-		return a.minAtMS < b.minAtMS
-	}
-	return bytes.Compare(a.l4[:], b.l4[:]) < 0
-}
-
-type l4FutureMinHeap []*l4ReadyGroup
-
-func (h l4FutureMinHeap) Len() int           { return len(h) }
-func (h l4FutureMinHeap) Less(i, j int) bool { return l4GroupLessMin(h[i], h[j]) }
-
-func (h l4FutureMinHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].futureIdx = i
-	h[j].futureIdx = j
-}
-
-func (h *l4FutureMinHeap) Push(x any) {
-	g := x.(*l4ReadyGroup)
-	g.futureIdx = len(*h)
-	*h = append(*h, g)
-}
-
-func (h *l4FutureMinHeap) Pop() any {
-	old := *h
-	n := len(old)
-	g := old[n-1]
-	old[n-1] = nil
-	g.futureIdx = -1
-	*h = old[:n-1]
-	return g
-}
-
-type l4DueMinHeap []*l4ReadyGroup
-
-func (h l4DueMinHeap) Len() int           { return len(h) }
-func (h l4DueMinHeap) Less(i, j int) bool { return l4GroupLessMin(h[i], h[j]) }
-
-func (h l4DueMinHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].dueMinIdx = i
-	h[j].dueMinIdx = j
-}
-
-func (h *l4DueMinHeap) Push(x any) {
-	g := x.(*l4ReadyGroup)
-	g.dueMinIdx = len(*h)
-	*h = append(*h, g)
-}
-
-func (h *l4DueMinHeap) Pop() any {
-	old := *h
-	n := len(old)
-	g := old[n-1]
-	old[n-1] = nil
-	g.dueMinIdx = -1
-	*h = old[:n-1]
-	return g
-}
-
-type l4DueMaxHeap []*l4ReadyGroup
-
-func (h l4DueMaxHeap) Len() int           { return len(h) }
-func (h l4DueMaxHeap) Less(i, j int) bool { return l4GroupLessMin(h[j], h[i]) }
-
-func (h l4DueMaxHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].dueMaxIdx = i
-	h[j].dueMaxIdx = j
-}
-
-func (h *l4DueMaxHeap) Push(x any) {
-	g := x.(*l4ReadyGroup)
-	g.dueMaxIdx = len(*h)
-	*h = append(*h, g)
-}
-
-func (h *l4DueMaxHeap) Pop() any {
-	old := *h
-	n := len(old)
-	g := old[n-1]
-	old[n-1] = nil
-	g.dueMaxIdx = -1
-	*h = old[:n-1]
-	return g
-}
-
-// dueScopeTree indexes all due-now L4 scopes (minAtMS <= lastCutoffMS) in a
-// dense 0-indexed slice paired with a 1-indexed Fenwick tree (binary indexed
-// tree) of scope weights. Append, swap-remove, weight update, and binary-lifting
-// weighted lookup are all O(log G) with zero heap allocations on SelectNext.
-type dueScopeTree struct {
-	groups      []*l4ReadyGroup
-	bit         []uint64 // 1-indexed; bit[0] unused, len(bit) == len(groups)+1 when non-empty
-	totalWeight uint64
-}
-
-func (t *dueScopeTree) add(g *l4ReadyGroup, weight uint64) {
-	if len(t.bit) == 0 {
-		t.bit = append(t.bit, 0)
-	}
-	idx := len(t.groups)
-	g.dueIdx = idx
-	g.dueWeight = weight
-	t.groups = append(t.groups, g)
-
-	pos := idx + 1
-	parent := pos - (pos & -pos)
-	sum := weight
-	for j := pos - 1; j > parent; j -= j & -j {
-		sum += t.bit[j]
-	}
-	t.bit = append(t.bit, sum)
-	t.totalWeight += weight
-}
-
-func (t *dueScopeTree) update(g *l4ReadyGroup, newWeight uint64) {
-	if g.dueIdx < 0 || g.dueWeight == newWeight {
-		return
-	}
-	diff := newWeight - g.dueWeight
-	g.dueWeight = newWeight
-	t.totalWeight += diff
-	n := len(t.groups)
-	for pos := g.dueIdx + 1; pos <= n; pos += pos & -pos {
-		t.bit[pos] += diff
-	}
-}
-
-func (t *dueScopeTree) remove(g *l4ReadyGroup) {
-	idx := g.dueIdx
-	if idx < 0 {
-		return
-	}
-	n := len(t.groups)
-	lastIdx := n - 1
-	removedWeight := g.dueWeight
-	t.totalWeight -= removedWeight
-
-	if idx == lastIdx {
-		t.groups[lastIdx] = nil
-		t.groups = t.groups[:lastIdx]
-		t.bit = t.bit[:n]
-		g.dueIdx = -1
-		g.dueWeight = 0
-		return
-	}
-
-	last := t.groups[lastIdx]
-	t.groups[idx] = last
-	last.dueIdx = idx
-	t.groups[lastIdx] = nil
-	t.groups = t.groups[:lastIdx]
-	// Dropping bit[n] never disturbs bit[1..lastIdx] because every Fenwick cell
-	// at p <= lastIdx only covers indices <= p < n.
-	t.bit = t.bit[:n]
-
-	if diff := last.dueWeight - removedWeight; diff != 0 {
-		for pos := idx + 1; pos <= lastIdx; pos += pos & -pos {
-			t.bit[pos] += diff
-		}
-	}
-
-	g.dueIdx = -1
-	g.dueWeight = 0
-}
-
-// findByWeight returns the first group whose cumulative weight strictly exceeds
-// target (0 <= target < totalWeight) using O(log G) Fenwick binary lifting.
-func (t *dueScopeTree) findByWeight(target uint64) *l4ReadyGroup {
-	n := len(t.groups)
-	if n == 0 {
-		return nil
-	}
-	if n == 1 {
-		return t.groups[0]
-	}
-	pos := 0
-	for step := 1 << (bits.Len(uint(n)) - 1); step > 0; step >>= 1 {
-		next := pos + step
-		if next <= n && t.bit[next] <= target {
-			target -= t.bit[next]
-			pos = next
-		}
-	}
-	if pos >= n {
-		return t.groups[n-1]
-	}
-	return t.groups[pos]
-}
-
-func (t *dueScopeTree) clear() {
-	clear(t.groups)
-	t.groups = t.groups[:0]
-	t.bit = t.bit[:0]
-	t.totalWeight = 0
-}
-
 func deferredEntryLessMin(a, b *readyEntry) bool {
 	if a.confirmDeadlineMS != b.confirmDeadlineMS {
 		return a.confirmDeadlineMS < b.confirmDeadlineMS
@@ -862,12 +665,7 @@ type ReadyHub struct {
 	scopeDeferredMax  map[[16]byte]*scopeDeferredMaxHeap
 	scopeTotalCount   map[[16]byte]int
 	groups            map[[16]byte]*l4ReadyGroup
-	dueTree           dueScopeTree    // due-now L4 scopes (minAtMS <= lastCutoffMS) for O(log G) weighted selection
-	dueMinHeap        l4DueMinHeap    // min-heap over due scopes for O(1) earliest-due SLA & HasDueWork
-	dueMaxHeap        l4DueMaxHeap    // max-heap over due scopes for O(k log G) demotion when cutoffMS decreases
-	futureHeap        l4FutureMinHeap // min-heap over future L4 scopes (minAtMS > lastCutoffMS, or all before first SelectNext)
-	hasCutoff         bool
-	lastCutoffMS      int64
+	groupTree         readyWeightTree[*l4ReadyGroup] // all L4 scopes ordered by (minAtMS, l4) with subtree weights
 	selectableMaxHeap globalReadyMaxHeap
 	selectableCount   int
 	peakReadyLen      int
@@ -1364,55 +1162,20 @@ func (h *ReadyHub) computeGroupWeightLocked(g *l4ReadyGroup) uint64 {
 	return uint64(w) * uint64(min(g.len(), h.scopeCap))
 }
 
-func (h *ReadyHub) insertDueGroupLocked(g *l4ReadyGroup) {
-	w := h.computeGroupWeightLocked(g)
-	h.dueTree.add(g, w)
-	heap.Push(&h.dueMinHeap, g)
-	heap.Push(&h.dueMaxHeap, g)
-}
-
-func (h *ReadyHub) removeDueGroupLocked(g *l4ReadyGroup) {
-	h.dueTree.remove(g)
-	if g.dueMinIdx >= 0 {
-		heap.Remove(&h.dueMinHeap, g.dueMinIdx)
-	}
-	if g.dueMaxIdx >= 0 {
-		heap.Remove(&h.dueMaxHeap, g.dueMaxIdx)
-	}
-}
-
 func (h *ReadyHub) reconcileGroupAfterMutationLocked(g *l4ReadyGroup) {
 	newMin := g.earliestEntry().minAtMS
-	minChanged := newMin != g.minAtMS
+	newWeight := h.computeGroupWeightLocked(g)
+	if newMin == g.minAtMS {
+		if newWeight != g.treeWeight {
+			h.groupTree.updateWeight(g.treeKey(), newWeight)
+			g.treeWeight = newWeight
+		}
+		return
+	}
+	h.groupTree.delete(g.treeKey())
 	g.minAtMS = newMin
-
-	shouldBeDue := h.hasCutoff && g.minAtMS <= h.lastCutoffMS
-	if g.dueIdx >= 0 {
-		if !shouldBeDue {
-			h.removeDueGroupLocked(g)
-			heap.Push(&h.futureHeap, g)
-			return
-		}
-		if minChanged {
-			heap.Fix(&h.dueMinHeap, g.dueMinIdx)
-			heap.Fix(&h.dueMaxHeap, g.dueMaxIdx)
-		}
-		if newWeight := h.computeGroupWeightLocked(g); newWeight != g.dueWeight {
-			h.dueTree.update(g, newWeight)
-		}
-		return
-	}
-
-	if shouldBeDue {
-		if g.futureIdx >= 0 {
-			heap.Remove(&h.futureHeap, g.futureIdx)
-		}
-		h.insertDueGroupLocked(g)
-		return
-	}
-	if minChanged && g.futureIdx >= 0 {
-		heap.Fix(&h.futureHeap, g.futureIdx)
-	}
+	g.treeWeight = newWeight
+	h.groupTree.insert(g.treeKey(), g, newWeight)
 }
 
 // syncGroupDueLocked lazily synchronizes g's internal due/future L5 partition
@@ -1479,32 +1242,9 @@ func (h *ReadyHub) refreshGroupDueWeightsLocked(g *l4ReadyGroup) {
 	g.uniformWeight = 0
 }
 
-// syncDueCutoffLocked maintains the partition invariant at cutoffMS:
-// every due group has minAtMS <= cutoffMS and every future group has
-// minAtMS > cutoffMS. Steady-state monotonic calls with no newly due scopes
-// execute in O(1).
-func (h *ReadyHub) syncDueCutoffLocked(cutoffMS int64) {
-	if !h.hasCutoff || cutoffMS > h.lastCutoffMS {
-		for len(h.futureHeap) > 0 && h.futureHeap[0].minAtMS <= cutoffMS {
-			g := heap.Pop(&h.futureHeap).(*l4ReadyGroup)
-			h.insertDueGroupLocked(g)
-		}
-	} else if cutoffMS < h.lastCutoffMS {
-		for len(h.dueMaxHeap) > 0 && h.dueMaxHeap[0].minAtMS > cutoffMS {
-			g := h.dueMaxHeap[0]
-			h.removeDueGroupLocked(g)
-			heap.Push(&h.futureHeap, g)
-		}
-	}
-	h.lastCutoffMS = cutoffMS
-	h.hasCutoff = true
-}
-
 func (h *ReadyHub) hasDueWorkLocked(cutoffMS int64) bool {
-	if len(h.dueMinHeap) > 0 && h.dueMinHeap[0].minAtMS <= cutoffMS {
-		return true
-	}
-	return len(h.futureHeap) > 0 && h.futureHeap[0].minAtMS <= cutoffMS
+	minG, ok := h.groupTree.min()
+	return ok && minG.minAtMS <= cutoffMS
 }
 
 func (h *ReadyHub) refreshAllDueWeightsLocked() {
@@ -1512,12 +1252,12 @@ func (h *ReadyHub) refreshAllDueWeightsLocked() {
 		if len(g.duePtrs) > 0 {
 			h.refreshGroupDueWeightsLocked(g)
 		}
-		if g.dueIdx >= 0 {
-			if w := h.computeGroupWeightLocked(g); w != g.dueWeight {
-				h.dueTree.update(g, w)
-			}
-		}
 	}
+	h.groupTree.refreshWeights(func(g *l4ReadyGroup) uint64 {
+		w := h.computeGroupWeightLocked(g)
+		g.treeWeight = w
+		return w
+	})
 }
 
 func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
@@ -1530,22 +1270,17 @@ func (h *ReadyHub) pushSelectableLocked(e *readyEntry) {
 	if !ok {
 		g = &l4ReadyGroup{
 			l4:            l4,
+			l4Hi:          binary.BigEndian.Uint64(l4[:8]),
+			l4Lo:          binary.BigEndian.Uint64(l4[8:]),
 			ancestorScope: e.ptr.Scope,
 			minAtMS:       e.minAtMS,
-			dueIdx:        -1,
-			dueMinIdx:     -1,
-			dueMaxIdx:     -1,
-			futureIdx:     -1,
 		}
 		h.groups[l4] = g
 		heap.Push(&g.futurePtrs, e)
 		heap.Push(&g.ptrsMax, e)
 		heap.Push(&h.selectableMaxHeap, e)
-		if h.hasCutoff && g.minAtMS <= h.lastCutoffMS {
-			h.insertDueGroupLocked(g)
-		} else {
-			heap.Push(&h.futureHeap, g)
-		}
+		g.treeWeight = h.computeGroupWeightLocked(g)
+		h.groupTree.insert(g.treeKey(), g, g.treeWeight)
 		h.selectableCount++
 		return
 	}
@@ -1631,11 +1366,7 @@ func (h *ReadyHub) removeSelectableLocked(e *readyEntry) {
 	}
 	h.selectableCount--
 	if g.len() == 0 {
-		if g.dueIdx >= 0 {
-			h.removeDueGroupLocked(g)
-		} else if g.futureIdx >= 0 {
-			heap.Remove(&h.futureHeap, g.futureIdx)
-		}
+		h.groupTree.delete(g.treeKey())
 		delete(h.groups, g.l4)
 		return
 	}
@@ -1724,12 +1455,7 @@ func (h *ReadyHub) reclaimEmptyStorageLocked() {
 	h.scopeDeferredMax = make(map[[16]byte]*scopeDeferredMaxHeap)
 	h.scopeTotalCount = make(map[[16]byte]int)
 	h.groups = make(map[[16]byte]*l4ReadyGroup)
-	h.dueTree.groups = nil
-	h.dueTree.bit = nil
-	h.dueTree.totalWeight = 0
-	h.dueMinHeap = nil
-	h.dueMaxHeap = nil
-	h.futureHeap = nil
+	h.groupTree.clear()
 	h.selectableMaxHeap = nil
 	h.deferredHeap = nil
 	h.deferredMaxHeap = nil
@@ -1911,14 +1637,14 @@ func (h *ReadyHub) capRejectNotifyLocked(ev queue.ReadyEvent, wasOverflowed bool
 	if !notifyCapReject {
 		return
 	}
+	minG, hasMin := h.groupTree.min()
 	var hasDueNow bool
 	if h.clock != nil {
-		hasDueNow = h.hasDueWorkLocked(h.clock.NowMS())
+		hasDueNow = hasMin && minG.minAtMS <= h.clock.NowMS()
 	} else {
-		hasDueNow = len(h.dueTree.groups) > 0
+		hasDueNow = hasMin
 	}
-	earlierThanResident := (len(h.dueMinHeap) > 0 && ev.MinAtMS < h.dueMinHeap[0].minAtMS) ||
-		(len(h.dueMinHeap) == 0 && len(h.futureHeap) > 0 && ev.MinAtMS < h.futureHeap[0].minAtMS)
+	earlierThanResident := hasMin && ev.MinAtMS < minG.minAtMS
 	// Only bump externalGen on the initial transition to overflowed, when a
 	// local waiter is parked, when no resident pointer is currently due at
 	// clock.NowMS(), or when the rejected entry is strictly earlier than every
@@ -2111,30 +1837,8 @@ func (h *ReadyHub) VerifyInvariants() error {
 		return fmt.Errorf("readyHub: sum(scopeDeferredMax) (%d) != deferred (%d)", totalScopeDef, len(h.deferred))
 	}
 
-	dueN := len(h.dueTree.groups)
-	if len(h.groups) != dueN+len(h.futureHeap) {
-		return fmt.Errorf("readyHub: groups len (%d) != due (%d) + future (%d)", len(h.groups), dueN, len(h.futureHeap))
-	}
-	if dueN != len(h.dueMinHeap) || dueN != len(h.dueMaxHeap) {
-		return fmt.Errorf("readyHub: dueTree (%d) != dueMinHeap (%d) or dueMaxHeap (%d)", dueN, len(h.dueMinHeap), len(h.dueMaxHeap))
-	}
-	if !h.hasCutoff && dueN > 0 {
-		return fmt.Errorf("readyHub: dueTree non-empty (%d) while hasCutoff=false", dueN)
-	}
-	if dueN == 0 {
-		if h.dueTree.totalWeight != 0 {
-			return fmt.Errorf("readyHub: empty dueTree has totalWeight=%d", h.dueTree.totalWeight)
-		}
-		if len(h.dueTree.bit) > 1 {
-			return fmt.Errorf("readyHub: empty dueTree has bit len=%d", len(h.dueTree.bit))
-		}
-	} else {
-		if len(h.dueTree.bit) != dueN+1 {
-			return fmt.Errorf("readyHub: dueTree bit len (%d) != dueN+1 (%d)", len(h.dueTree.bit), dueN+1)
-		}
-		if h.dueTree.bit[0] != 0 {
-			return fmt.Errorf("readyHub: dueTree bit[0] = %d, want 0", h.dueTree.bit[0])
-		}
+	if len(h.groups) != h.groupTree.len() {
+		return fmt.Errorf("readyHub: groups len (%d) != groupTree len (%d)", len(h.groups), h.groupTree.len())
 	}
 
 	verifyGroupPtrs := func(g *l4ReadyGroup) error {
@@ -2317,90 +2021,29 @@ func (h *ReadyHub) VerifyInvariants() error {
 		return nil
 	}
 
-	totalSelectable := 0
-	var prefix []uint64
-	if dueN > 0 {
-		prefix = make([]uint64, dueN+1)
+	if err := h.groupTree.verify(
+		func(g *l4ReadyGroup) readyTreeKey { return g.treeKey() },
+		func(g *l4ReadyGroup) uint64 { return h.computeGroupWeightLocked(g) },
+	); err != nil {
+		return err
 	}
-	var sumDueWeight uint64
-	for i, g := range h.dueTree.groups {
-		if g.dueIdx != i {
-			return fmt.Errorf("readyHub: dueTree.groups[%d].dueIdx = %d", i, g.dueIdx)
-		}
-		if g.futureIdx != -1 {
-			return fmt.Errorf("readyHub: due group %x also has futureIdx = %d", g.l4, g.futureIdx)
-		}
-		if g.dueMinIdx < 0 || g.dueMinIdx >= dueN || h.dueMinHeap[g.dueMinIdx] != g {
-			return fmt.Errorf("readyHub: due group %x dueMinIdx = %d mismatch", g.l4, g.dueMinIdx)
-		}
-		if g.dueMaxIdx < 0 || g.dueMaxIdx >= dueN || h.dueMaxHeap[g.dueMaxIdx] != g {
-			return fmt.Errorf("readyHub: due group %x dueMaxIdx = %d mismatch", g.l4, g.dueMaxIdx)
-		}
+	totalSelectable := 0
+	var groupErr error
+	h.groupTree.forEach(func(g *l4ReadyGroup) bool {
 		if err := verifyGroupPtrs(g); err != nil {
-			return err
-		}
-		if g.minAtMS > h.lastCutoffMS {
-			return fmt.Errorf("readyHub: due group %x has minAtMS (%d) > lastCutoffMS (%d)", g.l4, g.minAtMS, h.lastCutoffMS)
+			groupErr = err
+			return false
 		}
 		wantW := h.computeGroupWeightLocked(g)
-		if g.dueWeight != wantW || g.dueWeight == 0 {
-			return fmt.Errorf("readyHub: due group %x weight = %d, want %d", g.l4, g.dueWeight, wantW)
-		}
-		sumDueWeight += g.dueWeight
-		prefix[i+1] = sumDueWeight
-		totalSelectable += g.len()
-	}
-	if sumDueWeight != h.dueTree.totalWeight {
-		return fmt.Errorf("readyHub: dueTree totalWeight = %d, want %d", h.dueTree.totalWeight, sumDueWeight)
-	}
-	for pos := 1; pos <= dueN; pos++ {
-		wantCell := prefix[pos] - prefix[pos-(pos&-pos)]
-		if h.dueTree.bit[pos] != wantCell {
-			return fmt.Errorf("readyHub: dueTree bit[%d] = %d, want %d", pos, h.dueTree.bit[pos], wantCell)
-		}
-	}
-	for i, g := range h.dueMinHeap {
-		if g.dueMinIdx != i {
-			return fmt.Errorf("readyHub: dueMinHeap[%d].dueMinIdx = %d", i, g.dueMinIdx)
-		}
-		if i > 0 {
-			parent := (i - 1) / 2
-			if h.dueMinHeap.Less(i, parent) {
-				return fmt.Errorf("readyHub: dueMinHeap order violated at %d < parent %d", i, parent)
-			}
-		}
-	}
-	for i, g := range h.dueMaxHeap {
-		if g.dueMaxIdx != i {
-			return fmt.Errorf("readyHub: dueMaxHeap[%d].dueMaxIdx = %d", i, g.dueMaxIdx)
-		}
-		if i > 0 {
-			parent := (i - 1) / 2
-			if h.dueMaxHeap.Less(i, parent) {
-				return fmt.Errorf("readyHub: dueMaxHeap order violated at %d < parent %d", i, parent)
-			}
-		}
-	}
-	for i, g := range h.futureHeap {
-		if g.futureIdx != i {
-			return fmt.Errorf("readyHub: futureHeap[%d].futureIdx = %d", i, g.futureIdx)
-		}
-		if g.dueIdx != -1 || g.dueMinIdx != -1 || g.dueMaxIdx != -1 || g.dueWeight != 0 {
-			return fmt.Errorf("readyHub: future group %x has due state (%d,%d,%d,%d)", g.l4, g.dueIdx, g.dueMinIdx, g.dueMaxIdx, g.dueWeight)
-		}
-		if err := verifyGroupPtrs(g); err != nil {
-			return err
-		}
-		if h.hasCutoff && g.minAtMS <= h.lastCutoffMS {
-			return fmt.Errorf("readyHub: future group %x has minAtMS (%d) <= lastCutoffMS (%d)", g.l4, g.minAtMS, h.lastCutoffMS)
-		}
-		if i > 0 {
-			parent := (i - 1) / 2
-			if h.futureHeap.Less(i, parent) {
-				return fmt.Errorf("readyHub: futureHeap order violated at %d < parent %d", i, parent)
-			}
+		if g.treeWeight != wantW || g.treeWeight == 0 {
+			groupErr = fmt.Errorf("readyHub: group %x treeWeight = %d, want %d", g.l4, g.treeWeight, wantW)
+			return false
 		}
 		totalSelectable += g.len()
+		return true
+	})
+	if groupErr != nil {
+		return groupErr
 	}
 	if totalSelectable != h.selectableCount {
 		return fmt.Errorf("readyHub: selectableCount (%d) != sum(group.len) (%d)", h.selectableCount, totalSelectable)
@@ -2515,10 +2158,9 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 			if len(g.duePtrs) > 0 {
 				h.refreshGroupDueWeightsLocked(g)
 			}
-			if g.dueIdx >= 0 {
-				if w := h.computeGroupWeightLocked(g); w != g.dueWeight {
-					h.dueTree.update(g, w)
-				}
+			if w := h.computeGroupWeightLocked(g); w != g.treeWeight {
+				h.groupTree.updateWeight(g.treeKey(), w)
+				g.treeWeight = w
 			}
 		}
 	case queue.ScopeLevelPointer:
@@ -2526,9 +2168,10 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 			if e, ok := h.ready[ptr]; ok && e.dueIdx >= 0 {
 				g.updateDueEntryWeight(e, h.entryWeightLocked(e))
 			}
-			if g.dueIdx >= 0 && g.earliestEntry().ptr == ptr {
-				if w := h.computeGroupWeightLocked(g); w != g.dueWeight {
-					h.dueTree.update(g, w)
+			if g.earliestEntry().ptr == ptr {
+				if w := h.computeGroupWeightLocked(g); w != g.treeWeight {
+					h.groupTree.updateWeight(g.treeKey(), w)
+					g.treeWeight = w
 				}
 			}
 		}
@@ -2538,10 +2181,9 @@ func (h *ReadyHub) OnScopePriorityChanged(level uint8, scopeID [16]byte, ptr que
 				if len(g.duePtrs) > 0 {
 					h.refreshGroupDueWeightsLocked(g)
 				}
-				if g.dueIdx >= 0 {
-					if w := h.computeGroupWeightLocked(g); w != g.dueWeight {
-						h.dueTree.update(g, w)
-					}
+				if w := h.computeGroupWeightLocked(g); w != g.treeWeight {
+					h.groupTree.updateWeight(g.treeKey(), w)
+					g.treeWeight = w
 				}
 			}
 		}
@@ -2582,15 +2224,7 @@ func (h *ReadyHub) SyncReadyBounded(
 	clear(h.scopeTotalCount)
 	clear(h.groups)
 	clear(h.pausedScopes)
-	h.dueTree.clear()
-	clear(h.dueMinHeap)
-	h.dueMinHeap = h.dueMinHeap[:0]
-	clear(h.dueMaxHeap)
-	h.dueMaxHeap = h.dueMaxHeap[:0]
-	clear(h.futureHeap)
-	h.futureHeap = h.futureHeap[:0]
-	h.hasCutoff = false
-	h.lastCutoffMS = 0
+	h.groupTree.clear()
 	clear(h.selectableMaxHeap)
 	h.selectableMaxHeap = h.selectableMaxHeap[:0]
 	clear(h.deferredHeap)
@@ -3204,12 +2838,12 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 
 	earliestDeferralMS := h.releaseExpiredDeferralsLocked(nowMS)
 	cutoffMS := nowMS + lookaheadMS
-	h.syncDueCutoffLocked(cutoffMS)
 
-	if len(h.dueTree.groups) == 0 {
+	minG, hasAny := h.groupTree.min()
+	if !hasAny || minG.minAtMS > cutoffMS {
 		var nextWakeMS int64
-		if len(h.futureHeap) > 0 {
-			nextWakeMS = h.futureHeap[0].minAtMS - lookaheadMS
+		if hasAny {
+			nextWakeMS = minG.minAtMS - lookaheadMS
 			if nextWakeMS <= 0 {
 				nextWakeMS = 1
 			}
@@ -3225,7 +2859,7 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 	h.dispatchesSinceRotate++
 
 	if seq%queue.EarliestDuePickInterval == 0 {
-		e := h.dueMinHeap[0].earliestEntry()
+		e := minG.earliestEntry()
 		h.removeFromRotationQueueLocked(e)
 		return e.ptr, h.entryPriorityLocked(e), 0, e.ver, true
 	}
@@ -3247,11 +2881,11 @@ func (h *ReadyHub) SelectNext(nowMS, lookaheadMS int64) (queue.PointerKey, uint1
 	}
 
 	var winG *l4ReadyGroup
-	if len(h.dueTree.groups) == 1 {
-		winG = h.dueTree.groups[0]
+	if h.groupTree.len() == 1 {
+		winG = minG
 	} else {
-		target := h.rng.Uint64N(h.dueTree.totalWeight)
-		winG = h.dueTree.findByWeight(target)
+		dueW := h.groupTree.prefixWeight(cutoffMS)
+		winG = h.groupTree.findByWeight(h.rng.Uint64N(dueW))
 	}
 
 	if winG.len() == 1 {
