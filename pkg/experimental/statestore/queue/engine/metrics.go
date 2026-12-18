@@ -750,6 +750,42 @@ func (tt *telemetryTracker) windowSecondsLocked(nowMS int64) float64 {
 	return float64(elapsed) / 1000.0
 }
 
+type OperationCounts struct {
+	WindowSeconds float64 `json:"window_seconds"`
+	Partial       bool    `json:"partial"`
+	Enqueues      int64   `json:"enqueues"`
+	Claims        int64   `json:"claims"`
+	Acks          int64   `json:"acks"`
+	Parks         int64   `json:"parks"`
+	Scavenges     int64   `json:"scavenges"`
+}
+
+// OperationCounts reads the rolling counters before ranking.  summing
+// the first page of a ranking would omit less active queues.
+func (t *Table) OperationCounts() OperationCounts {
+	tt := t.telemetry
+	tt.mu.Lock()
+	defer tt.mu.Unlock()
+	now := t.clock.NowMS()
+	tt.advanceLocked(now)
+	out := OperationCounts{WindowSeconds: tt.windowSecondsLocked(now)}
+	add := func(w *telemetryHalfWindow) {
+		for _, e := range w.accounts.entries[:w.accounts.n] {
+			out.Partial = out.Partial || e.opsErr > 0
+			out.Enqueues += e.enqueues
+			out.Claims += e.claims
+			out.Acks += e.acks
+			out.Parks += e.parks
+			out.Scavenges += e.scavenges
+		}
+	}
+	add(tt.cur)
+	if tt.hasPrev {
+		add(tt.prev)
+	}
+	return out
+}
+
 func (tt *telemetryTracker) RecordEnqueue(nowMS int64, ptr queue.PointerKey, keyHash uint64, keySample []byte) {
 	tt.mu.Lock()
 	tt.advanceLocked(nowMS)

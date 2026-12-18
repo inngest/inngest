@@ -4391,11 +4391,41 @@ func (t *Table) countUnpausedResidentReady() int64 {
 	return count
 }
 
+// CommittedLSN includes records still waiting for the table to apply them.
+func (t *Table) CommittedLSN() uint64 {
+	return t.committed.Load()
+}
+
+// DepthStats counts pending finalize jobs in the backlog because they
+// have no storage slot until the finalize pool has space.
+type DepthStats struct {
+	Backlog         int64 `json:"backlog"`
+	InProgress      int64 `json:"in_progress"`
+	ParkedPointers  int64 `json:"parked_pointers"`
+	Hot             int64 `json:"hot"`
+	L0              int64 `json:"l0"`
+	Cold            int64 `json:"cold"`
+	PendingFinalize int64 `json:"pending_finalize"`
+}
+
+// DepthStats skips the ready pointer count.  paused scopes can make
+// that count read the cold index on each dashboard refresh.
+func (t *Table) DepthStats() DepthStats {
+	pendingFin := int64(t.PendingFinalizeCount())
+	return DepthStats{
+		Backlog:         t.backlogSize.Load() + pendingFin,
+		InProgress:      t.inProgCount.Load(),
+		ParkedPointers:  t.l0.ParkedCount(),
+		Hot:             t.hotItemCount.Load(),
+		L0:              t.l0ItemCount.Load(),
+		Cold:            t.coldItemCount.Load(),
+		PendingFinalize: pendingFin,
+	}
+}
+
 // Stats returns exact queue accounting and resource conservation metrics.
 func (t *Table) Stats() queue.QueueStats {
 	cg, ci, cp, br, _ := t.tombstones.Counts()
-	pendingFin := int64(t.PendingFinalizeCount())
-
 	var readyCount int64
 	if t.scopeCtrl.PausedCount() == 0 {
 		readyCount = t.readyPointerCount.Load() + t.evictedReadyPtrCount.Load()
@@ -4409,15 +4439,16 @@ func (t *Table) Stats() queue.QueueStats {
 		readyCount = t.countUnpausedResidentReady()
 	}
 
+	depth := t.DepthStats()
 	return queue.QueueStats{
-		BacklogSize:          t.backlogSize.Load() + pendingFin,
-		InProgCount:          t.inProgCount.Load(),
+		BacklogSize:          depth.Backlog,
+		InProgCount:          depth.InProgress,
 		ReadyPointerCount:    readyCount,
-		ParkedPointerCount:   t.l0.ParkedCount(),
-		HotItemCount:         t.hotItemCount.Load(),
-		L0ItemCount:          t.l0ItemCount.Load(),
-		ColdItemCount:        t.coldItemCount.Load(),
-		PendingFinalizeCount: pendingFin,
+		ParkedPointerCount:   depth.ParkedPointers,
+		HotItemCount:         depth.Hot,
+		L0ItemCount:          depth.L0,
+		ColdItemCount:        depth.Cold,
+		PendingFinalizeCount: depth.PendingFinalize,
 		AllocatedHotChunks:   t.arena.AllocatedChunks(),
 		AllocatedHotBytes:    t.arena.AllocatedBytes(),
 		AdaptiveKHot:         t.AdaptiveKHot(),

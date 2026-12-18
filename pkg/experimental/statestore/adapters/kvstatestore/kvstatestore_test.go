@@ -115,7 +115,7 @@ func newTestCluster(t *testing.T, useMemEngine bool) *testCluster {
 			ClaimTTL:                   24 * time.Hour,
 			KVUseMemEngine:             useMemEngine,
 			KVCacheBytes:               64 << 20,
-			KVMemTableBytes:            8 << 20,
+			KVMemTableBytes:            4 << 20,
 			KVMinBlockCacheBytes:       8 << 20,
 			KVCommitPersistInterval:    25 * time.Millisecond,
 			KVCommitPersistMinInterval: 5 * time.Millisecond,

@@ -96,6 +96,11 @@ func TestQueueScopeLatencyBeyondTopN(t *testing.T) {
 	require.False(t, partial)
 	require.EqualValues(t, 120, row.Execution.Count)
 	require.EqualValues(t, 1_200_000, row.Execution.SumUS)
+
+	all, _, partial := tbl.QueueLatencySnapshot(now+topKWindowMS)
+	require.False(t, partial)
+	require.EqualValues(t, 121, all.Execution.Count)
+	require.EqualValues(t, 1_220_000, all.Execution.SumUS)
 }
 
 func TestQueueScopeLatencyMerge(t *testing.T) {

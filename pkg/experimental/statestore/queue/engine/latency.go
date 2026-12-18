@@ -41,11 +41,24 @@ func (t *Table) eligibleAgeLocked(ptr queue.PointerKey, ps *pointerState, nowMS 
 // samples can be missing.  a tenant can have more functions than a ranked
 // snapshot returns, so combine all matching functions before any ranking.
 func (t *Table) ScopeLatencySnapshot(nowMS int64, scope queue.ScopePath, level uint8) (queue.ScopeLatency, float64, bool) {
-	if nowMS <= 0 {
-		nowMS = t.clock.NowMS()
-	}
+	return t.latencySnapshot(nowMS, scope, level, false)
+}
+
+// QueueLatencySnapshot includes system jobs with an empty scope.
+// the ranked scope lists omit those jobs.
+func (t *Table) QueueLatencySnapshot(nowMS int64) (queue.ScopeLatency, float64, bool) {
+	return t.latencySnapshot(nowMS, queue.ScopePath{}, 0, true)
+}
+
+// QueueHistograms reads job timings for the dashboard.  the refresh skips
+// the scan of all queue pointers needed to find the oldest eligible job.
+func (t *Table) QueueHistograms() (queue.ScopeLatency, float64, bool) {
+	return t.latencyHistograms(t.clock.NowMS(), queue.ScopePath{}, 0, true)
+}
+
+func (t *Table) latencyHistograms(nowMS int64, scope queue.ScopePath, level uint8, all bool) (queue.ScopeLatency, float64, bool) {
 	row := queue.ScopeLatency{Scope: scope, Level: level}
-	partial := t.HasEvictedReadyPointers() || t.unhydratedDeltaCount.Load() > 0
+	partial := false
 	tt := t.telemetry
 	tt.mu.Lock()
 	tt.advanceLocked(nowMS)
@@ -53,7 +66,7 @@ func (t *Table) ScopeLatencySnapshot(nowMS int64, scope queue.ScopePath, level u
 	add := func(w *telemetryHalfWindow) {
 		partial = partial || w.latencyEvicted
 		for sc, a := range w.funcLL {
-			if a.latency != nil && pointerMatchesScopePath(queue.PointerKey{Scope: sc}, scope, level) {
+			if a.latency != nil && (all || pointerMatchesScopePath(queue.PointerKey{Scope: sc}, scope, level)) {
 				row.Merge(a.latency)
 			}
 		}
@@ -63,12 +76,21 @@ func (t *Table) ScopeLatencySnapshot(nowMS int64, scope queue.ScopePath, level u
 		add(tt.prev)
 	}
 	tt.mu.Unlock()
+	return row, seconds, partial
+}
+
+func (t *Table) latencySnapshot(nowMS int64, scope queue.ScopePath, level uint8, all bool) (queue.ScopeLatency, float64, bool) {
+	if nowMS <= 0 {
+		nowMS = t.clock.NowMS()
+	}
+	row, seconds, partial := t.latencyHistograms(nowMS, scope, level, all)
+	partial = partial || t.HasEvictedReadyPointers() || t.unhydratedDeltaCount.Load() > 0
 
 	for i := range t.stripes {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
-			if pointerMatchesScopePath(ptr, scope, level) {
+			if all || pointerMatchesScopePath(ptr, scope, level) {
 				row.OldestEligibleAgeMS = max(row.OldestEligibleAgeMS, t.eligibleAgeLocked(ptr, ps, nowMS))
 			}
 		}

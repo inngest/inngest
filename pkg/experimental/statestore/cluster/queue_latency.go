@@ -57,6 +57,16 @@ func (n *Node) TenantQueueLatency(opts topk.TopKOptions, shardID int) *QueueLate
 		*f.dst = id
 		level = f.level
 	}
+	return n.queueLatency(scope, level, shardID)
+}
+
+// QueueLatency includes each open primary once so replicas do not
+// duplicate job samples in the dashboard.
+func (n *Node) QueueLatency() *QueueLatency {
+	return n.queueLatency(queue.ScopePath{}, 0, -1)
+}
+
+func (n *Node) queueLatency(scope queue.ScopePath, level uint8, shardID int) *QueueLatency {
 	var filter map[uint32]struct{}
 	if shardID >= 0 {
 		filter = map[uint32]struct{}{uint32(shardID): {}}
@@ -70,7 +80,11 @@ func (n *Node) TenantQueueLatency(opts topk.TopKOptions, shardID int) *QueueLate
 		var row queue.ScopeLatency
 		var shard QueueLatency
 		err := ms.queue.WithTable(func(t *queueengine.Table) error {
-			row, shard.WindowSeconds, shard.Partial = t.ScopeLatencySnapshot(n.clock.NowMS(), scope, level)
+			if level == 0 {
+				row, shard.WindowSeconds, shard.Partial = t.QueueLatencySnapshot(n.clock.NowMS())
+			} else {
+				row, shard.WindowSeconds, shard.Partial = t.ScopeLatencySnapshot(n.clock.NowMS(), scope, level)
+			}
 			return nil
 		})
 		if recheckRead(ms, term, err) != nil {
