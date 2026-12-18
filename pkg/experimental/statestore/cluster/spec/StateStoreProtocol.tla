@@ -1495,9 +1495,19 @@ LivenessRegisterRejoin(p, f) ==
     /\ f \notin inSync
     /\ RegisterExpanding(p, f)
 
+\* the replicator checks an expand step only when an ack with the boot it
+\* registered arrives.  an ack that the earlier process sent before a disk
+\* loss can arrive once, and the next ack carries the new boot and aborts the
+\* expand.  the liveness steps use only an ack of the current process, so a
+\* stale ack cannot add and remove the replica until the epochs run out.
 LivenessBeginRejoin(p, f) ==
     /\ On("diskloss")
+    /\ ackBoot[p][f] = localBoot[f] \/ "RejoinOnStaleAck" \in Bugs
     /\ BeginExpand(p, f)
+
+LivenessExpandInSync(p, f) ==
+    /\ ackBoot[p][f] = localBoot[f] \/ "RejoinOnStaleAck" \in Bugs
+    /\ CommitExpandInSync(p, f)
 
 \* Areas turns the faults and the planned operations on, as in Next.
 LivenessNext ==
@@ -1519,7 +1529,7 @@ LivenessNext ==
     \/ \E from \in Nodes : ConfirmTransferAbort(from)
     \/ \E from \in Nodes : AbortTransfer(from)
     \/ \E p, f \in Nodes : RegisterExpanding(p, f)
-    \/ \E p, f \in Nodes : CommitExpandInSync(p, f)
+    \/ \E p, f \in Nodes : LivenessExpandInSync(p, f)
     \/ \E p, f \in Nodes : LivenessAbortDeadExpand(p, f)
     \/ \E p \in Nodes : PromoteAppendBarrier(p)
     \/ \E p, f \in Nodes : TruncateUnapplied(p, f)
@@ -1552,7 +1562,7 @@ LivenessFairness ==
     /\ WF_vars(\E from, to \in Nodes : CommitTransferPrimary(from, to))
     /\ \A from \in Nodes : WF_vars(ConfirmTransferAbort(from))
     /\ \A from \in Nodes : WF_vars(AbortTransfer(from))
-    /\ \A p, f \in Nodes : WF_vars(CommitExpandInSync(p, f))
+    /\ \A p, f \in Nodes : WF_vars(LivenessExpandInSync(p, f))
     /\ \A p, f \in Nodes : WF_vars(LivenessAbortDeadExpand(p, f))
     /\ \A p \in Nodes : WF_vars(PromoteAppendBarrier(p))
     /\ \A p, f \in Nodes : WF_vars(TruncateUnapplied(p, f))

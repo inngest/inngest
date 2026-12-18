@@ -146,6 +146,7 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"StateStoreProtocol_Liveness.cfg:StateStoreProtocol.tla:-deadlock" \
 		"StateStoreProtocol_DiskLoss.cfg:StateStoreProtocol.tla" \
 		"StateStoreProtocol_DiskLossElect.cfg:StateStoreProtocol.tla" \
+		"StateStoreProtocol_DiskLossExpand.cfg:StateStoreProtocol.tla" \
 		"StateStoreProtocol_DiskLossLiveness.cfg:StateStoreProtocol.tla" \
 		"ReplicaActor.cfg:ReplicaActor.tla" \
 		"ReplicaDeathTimer.cfg:ReplicaDeathTimer.tla" \
