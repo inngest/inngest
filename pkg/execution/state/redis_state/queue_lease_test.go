@@ -1570,3 +1570,7 @@ func TestQueueLeaseConstraintIdempotency(t *testing.T) {
 		})
 	})
 }
+
+func (*testRolloutManager) AddLeaseConstraints(context.Context, *constraintapi.CapacityExtendLeaseRequest, []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	panic("unexpected AddLeaseConstraints")
+}
