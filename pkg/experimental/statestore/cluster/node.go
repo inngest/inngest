@@ -1436,7 +1436,7 @@ func (n *Node) forwardLeaderTimeoutShrink(
 	}
 	add(n.coord.LeaderAddr())
 	if rc, ok := n.coord.(*RemoteCoordinator); ok {
-		for _, addr := range rc.candidateAddrs() {
+		for _, addr := range rc.candidateAddrsCtx(ctx, false) {
 			add(addr)
 		}
 	}

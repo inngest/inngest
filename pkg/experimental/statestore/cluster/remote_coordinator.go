@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -29,18 +29,23 @@ var _ Coordinator = (*RemoteCoordinator)(nil)
 // storage nodes to observe and communicate with voter coordinator nodes over
 // RPCTransport without embedding a local Raft member.
 type RemoteCoordinatorConfig struct {
-	Transport    RPCTransport
-	Seeds        []string
-	Clock        sys.Clock
-	WatchTimeout time.Duration
-	RetryBackoff time.Duration
-	MaxAttempts  int
-	Logger       *slog.Logger
+	Transport      RPCTransport
+	Seeds          []string
+	DNSResolver    clusternet.DNSResolver
+	SeedResolveTTL time.Duration
+	Clock          sys.Clock
+	WatchTimeout   time.Duration
+	RetryBackoff   time.Duration
+	MaxAttempts    int
+	Logger         *slog.Logger
 }
 
 func (c RemoteCoordinatorConfig) withDefaults() RemoteCoordinatorConfig {
 	if c.Clock == nil {
 		c.Clock = sys.NewRealClock()
+	}
+	if c.SeedResolveTTL <= 0 {
+		c.SeedResolveTTL = defaultSeedResolveTTL
 	}
 	if c.WatchTimeout <= 0 {
 		c.WatchTimeout = defaultRemoteWatchTimeout
@@ -59,7 +64,7 @@ func (c RemoteCoordinatorConfig) withDefaults() RemoteCoordinatorConfig {
 // MsgGetTableReq.
 type RemoteCoordinator struct {
 	transport    RPCTransport
-	seeds        []string
+	seedRes      *seedResolver
 	clock        sys.Clock
 	logger       *slog.Logger
 	watchTimeout time.Duration
@@ -69,11 +74,12 @@ type RemoteCoordinator struct {
 	table   atomic.Pointer[Table]
 	refresh tableRefresh
 
-	mu         sync.RWMutex
-	leaderAddr string
-	seedIdx    int
-	closed     bool
-	closeCh    chan struct{}
+	mu            sync.RWMutex
+	leaderAddr    string
+	leaderVersion uint64
+	seedIdx       int
+	closed        bool
+	closeCh       chan struct{}
 
 	watchWarn storemetrics.WarnLimiter
 }
@@ -84,14 +90,16 @@ func NewRemoteCoordinator(cfg RemoteCoordinatorConfig) (*RemoteCoordinator, erro
 	if cfg.Transport == nil {
 		return nil, errors.New("cluster: RemoteCoordinatorConfig.Transport is required")
 	}
-	if len(cfg.Seeds) == 0 {
+	cfg = cfg.withDefaults()
+	skipHostDNS := cfg.DNSResolver == nil && isInMemoryTransport(cfg.Transport)
+	seedRes := newSeedResolver(cfg.Seeds, cfg.DNSResolver, cfg.SeedResolveTTL, cfg.Clock, skipHostDNS)
+	if !seedRes.hasSeeds() {
 		return nil, errors.New("cluster: RemoteCoordinatorConfig.Seeds must not be empty")
 	}
-	cfg = cfg.withDefaults()
 
 	rc := &RemoteCoordinator{
 		transport:    cfg.Transport,
-		seeds:        slices.Clone(cfg.Seeds),
+		seedRes:      seedRes,
 		clock:        cfg.Clock,
 		logger:       cfg.Logger,
 		watchTimeout: cfg.WatchTimeout,
@@ -119,46 +127,71 @@ func (rc *RemoteCoordinator) RefreshTable(ctx context.Context) (*Table, error) {
 }
 
 func (rc *RemoteCoordinator) fetchTable(ctx context.Context) (*Table, error) {
-	var knownVer uint64
-	if cur := rc.table.Load(); cur != nil {
-		knownVer = cur.Version
-	}
-	reqBytes := EncodeGetTableReq(GetTableReq{KnownVersion: knownVer})
+	reqBytes := EncodeGetTableReq(GetTableReq{KnownVersion: rc.currentTableVersion()})
+	tried := make(map[string]bool)
 	var (
 		lastErr  error
 		emptyTbl *Table
+		sawStale bool
 	)
-	for _, addr := range rc.candidateAddrs() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		respID, respBytes, err := rc.call(ctx, addr, MsgGetTableReq, reqBytes, 0)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if respID != MsgGetTableResp {
-			lastErr = fmt.Errorf("%w: unexpected get-table response id %d", ErrInvalidMessage, respID)
-			continue
-		}
-		tbl, leaderAddr, err := DecodeGetTableResp(respBytes)
-		if leaderAddr != "" {
-			rc.setLeaderAddr(leaderAddr)
-		}
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if tbl != nil {
-			if tbl.Version == 0 && len(tbl.Shards) == 0 {
-				if emptyTbl == nil {
-					emptyTbl = tbl
-				}
+	tryAddrs := func(addrs []string) (*Table, bool, error) {
+		for _, addr := range addrs {
+			if addr == "" || tried[addr] {
 				continue
 			}
-			rc.storeTableIfNewer(tbl)
-			return rc.table.Load(), nil
+			tried[addr] = true
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+			respID, respBytes, err := rc.call(ctx, addr, MsgGetTableReq, reqBytes, 0)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if respID != MsgGetTableResp {
+				lastErr = fmt.Errorf("%w: unexpected get-table response id %d", ErrInvalidMessage, respID)
+				continue
+			}
+			tbl, leaderAddr, err := DecodeGetTableResp(respBytes)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			rc.maybeSetLeaderAddr(leaderAddr, tbl)
+			if tbl != nil {
+				if tbl.Version == 0 && len(tbl.Shards) == 0 {
+					if emptyTbl == nil {
+						emptyTbl = tbl
+					}
+					continue
+				}
+				if tbl.Version < rc.currentTableVersion() {
+					sawStale = true
+					continue
+				}
+				rc.storeTableIfNewer(tbl)
+				return rc.table.Load(), true, nil
+			}
 		}
+		return nil, false, nil
+	}
+
+	if tbl, ok, err := tryAddrs(rc.candidateAddrsCtx(ctx, false)); err != nil {
+		return nil, err
+	} else if ok {
+		return tbl, nil
+	}
+
+	if rc.seedRes.hasDynamicSeeds() && ctx.Err() == nil {
+		if tbl, ok, err := tryAddrs(rc.seedRes.resolve(ctx, true)); err != nil {
+			return nil, err
+		} else if ok {
+			return tbl, nil
+		}
+	}
+
+	if sawStale {
+		return rc.table.Load(), nil
 	}
 	if emptyTbl != nil {
 		rc.storeTableIfNewer(emptyTbl)
@@ -191,6 +224,11 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 	defer close(stopClose)
 
 	backoff := rc.retryBackoff
+	maxBackoff := max(rc.retryBackoff, maxRemoteRetryBackoff)
+	watchTimeout := min(rc.watchTimeout, maxWatchTimeout)
+	timeoutMS := max(watchTimeout.Milliseconds(), 1)
+	forceNextSeeds := false
+	idleTimeouts := 0
 	for {
 		if rc.isClosed() {
 			return nil, context.Canceled
@@ -204,10 +242,16 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 
 		reqBytes := EncodeWatchTableReq(WatchTableReq{
 			AfterVersion: afterVersion,
-			TimeoutMS:    rc.watchTimeout.Milliseconds(),
+			TimeoutMS:    timeoutMS,
 		})
 
-		addrs := rc.rotatedWatchAddrs()
+		forceThisRound := forceNextSeeds
+		if !forceThisRound && rc.seedRes.hasDynamicSeeds() &&
+			(idleTimeouts >= 2 || (idleTimeouts >= 1 && rc.seedRes.isExpired())) {
+			forceThisRound = true
+		}
+
+		addrs := rc.rotatedWatchAddrs(watchCtx, forceThisRound)
 		hadSuccess := false
 		var (
 			lastErr  error
@@ -221,7 +265,8 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 				return nil, err
 			}
 
-			respID, respBytes, err := rc.call(watchCtx, addr, MsgWatchTableReq, reqBytes, rc.watchTimeout)
+			callStart := rc.clock.MonoNow()
+			respID, respBytes, err := rc.call(watchCtx, addr, MsgWatchTableReq, reqBytes, watchTimeout)
 			if err != nil {
 				if rc.isClosed() {
 					return nil, context.Canceled
@@ -245,9 +290,6 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 				continue
 			}
 			tbl, leaderAddr, decErr := DecodeWatchTableResp(respBytes)
-			if leaderAddr != "" {
-				rc.setLeaderAddr(leaderAddr)
-			}
 			if decErr != nil {
 				lastErr = decErr
 				lastAddr = addr
@@ -256,7 +298,39 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 				})
 				continue
 			}
+			rc.maybeSetLeaderAddr(leaderAddr, tbl)
+			if tbl != nil {
+				if tbl.Version <= afterVersion {
+					lastErr = fmt.Errorf("stale watch table version %d <= %d", tbl.Version, afterVersion)
+					lastAddr = addr
+					continue
+				}
+				rc.storeTableIfNewer(tbl)
+				if recovered, prevConsec, suppressed := rc.watchWarn.Succeed(); recovered {
+					rc.log().Info("remote_coordinator: watch reconnected",
+						"addr", addr,
+						"after_version", afterVersion,
+						"prev_consecutive_errs", prevConsec,
+						"suppressed_warns", suppressed,
+					)
+				}
+				return tbl, nil
+			}
+			// Long-poll returned nil table: only renew immediately if the call
+			// actually waited at least half of watchTimeout; fast nil replies
+			// fall through to backoff so a misbehaving peer cannot busy-spin.
+			if rc.clock.MonoNow()-callStart < watchTimeout/2 {
+				lastErr = errors.New("watch returned empty reply before timeout")
+				lastAddr = addr
+				continue
+			}
 			hadSuccess = true
+			forceNextSeeds = false
+			if forceThisRound {
+				idleTimeouts = 0
+			} else {
+				idleTimeouts++
+			}
 			if recovered, prevConsec, suppressed := rc.watchWarn.Succeed(); recovered {
 				rc.log().Info("remote_coordinator: watch reconnected",
 					"addr", addr,
@@ -266,18 +340,13 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 				)
 			}
 			backoff = rc.retryBackoff
-			if tbl != nil {
-				rc.storeTableIfNewer(tbl)
-				if tbl.Version > afterVersion {
-					return tbl, nil
-				}
-			}
-			// Long-poll returned without a newer version (timeout elapsed);
-			// renew immediately without sleeping.
 			break
 		}
 
 		if !hadSuccess {
+			if rc.seedRes.hasDynamicSeeds() {
+				forceNextSeeds = true
+			}
 			if lastErr == nil {
 				lastErr = errors.New("no coordinator seeds available")
 			}
@@ -297,7 +366,7 @@ func (rc *RemoteCoordinator) Watch(ctx context.Context, afterVersion uint64) (*T
 				}
 				return nil, err
 			}
-			backoff = min(backoff*2, maxRemoteRetryBackoff)
+			backoff = min(backoff*2, maxBackoff)
 		}
 	}
 }
@@ -314,17 +383,23 @@ func (rc *RemoteCoordinator) Propose(ctx context.Context, cmd Command) (*Table, 
 	}
 
 	backoff := rc.retryBackoff
+	maxBackoff := max(rc.retryBackoff, maxRemoteRetryBackoff)
+	seenHints := make(map[string]bool)
 	var (
-		hintLeader string
-		lastErr    error
+		hintLeader   string
+		hintRepeated bool
+		lastErr      error
 	)
 
 	for attempt := range rc.maxAttempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		targets := rc.targetsWithHint(hintLeader)
+		hadHint := hintLeader != ""
+		forceSeeds := attempt > 0 && rc.seedRes.hasDynamicSeeds() && (!hadHint || hintRepeated || attempt >= 2)
+		targets := rc.targetsWithHint(ctx, hintLeader, forceSeeds)
 		hintLeader = ""
+		hintRepeated = false
 
 		for _, addr := range targets {
 			respID, respBytes, rpcErr := rc.call(ctx, addr, MsgProposeReq, reqBytes, 0)
@@ -357,6 +432,10 @@ func (rc *RemoteCoordinator) Propose(ctx context.Context, cmd Command) (*Table, 
 				lastErr = respErr
 				if nle.LeaderAddr != "" {
 					rc.setLeaderAddr(nle.LeaderAddr)
+					if seenHints[nle.LeaderAddr] {
+						hintRepeated = true
+					}
+					seenHints[nle.LeaderAddr] = true
 					hintLeader = nle.LeaderAddr
 				}
 				continue
@@ -368,7 +447,7 @@ func (rc *RemoteCoordinator) Propose(ctx context.Context, cmd Command) (*Table, 
 			if sleepErr := sleepClock(ctx, rc.clock, backoff); sleepErr != nil {
 				return nil, sleepErr
 			}
-			backoff = min(backoff*2, maxRemoteRetryBackoff)
+			backoff = min(backoff*2, maxBackoff)
 		}
 	}
 
@@ -390,17 +469,23 @@ func (rc *RemoteCoordinator) Report(ctx context.Context, rep NodeReport) (Report
 	}
 
 	backoff := rc.retryBackoff
+	maxBackoff := max(rc.retryBackoff, maxRemoteRetryBackoff)
+	seenHints := make(map[string]bool)
 	var (
-		hintLeader string
-		lastErr    error
+		hintLeader   string
+		hintRepeated bool
+		lastErr      error
 	)
 
 	for attempt := range rc.maxAttempts {
 		if err := ctx.Err(); err != nil {
 			return ReportReply{}, err
 		}
-		targets := rc.targetsWithHint(hintLeader)
+		hadHint := hintLeader != ""
+		forceSeeds := attempt > 0 && rc.seedRes.hasDynamicSeeds() && (!hadHint || hintRepeated || attempt >= 2)
+		targets := rc.targetsWithHint(ctx, hintLeader, forceSeeds)
 		hintLeader = ""
+		hintRepeated = false
 
 		for _, addr := range targets {
 			respID, respBytes, rpcErr := rc.call(ctx, addr, MsgReportReq, reqBytes, 0)
@@ -428,6 +513,10 @@ func (rc *RemoteCoordinator) Report(ctx context.Context, rep NodeReport) (Report
 				lastErr = respErr
 				if nle.LeaderAddr != "" {
 					rc.setLeaderAddr(nle.LeaderAddr)
+					if seenHints[nle.LeaderAddr] {
+						hintRepeated = true
+					}
+					seenHints[nle.LeaderAddr] = true
 					hintLeader = nle.LeaderAddr
 				}
 				continue
@@ -439,7 +528,7 @@ func (rc *RemoteCoordinator) Report(ctx context.Context, rep NodeReport) (Report
 			if sleepErr := sleepClock(ctx, rc.clock, backoff); sleepErr != nil {
 				return ReportReply{}, sleepErr
 			}
-			backoff = min(backoff*2, maxRemoteRetryBackoff)
+			backoff = min(backoff*2, maxBackoff)
 		}
 	}
 
@@ -492,12 +581,45 @@ func (rc *RemoteCoordinator) isClosed() bool {
 	return closed
 }
 
+func (rc *RemoteCoordinator) currentTableVersion() uint64 {
+	if cur := rc.table.Load(); cur != nil {
+		return cur.Version
+	}
+	return 0
+}
+
+func (rc *RemoteCoordinator) maybeSetLeaderAddr(leaderAddr string, tbl *Table) {
+	if leaderAddr == "" {
+		return
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if tbl != nil {
+		curVer := rc.currentTableVersion()
+		if tbl.Version < curVer || tbl.Version < rc.leaderVersion {
+			return
+		}
+		rc.leaderAddr = leaderAddr
+		rc.leaderVersion = tbl.Version
+		return
+	}
+	// Version-less nil-table reply (e.g. Watch timeout): only accept as a
+	// bootstrap hint when no leader is known yet so a lagging voter cannot
+	// overwrite a known newer leader.
+	if rc.leaderAddr == "" {
+		rc.leaderAddr = leaderAddr
+	}
+}
+
 func (rc *RemoteCoordinator) setLeaderAddr(addr string) {
 	if addr == "" {
 		return
 	}
 	rc.mu.Lock()
 	rc.leaderAddr = addr
+	if curVer := rc.currentTableVersion(); curVer > rc.leaderVersion {
+		rc.leaderVersion = curVer
+	}
 	rc.mu.Unlock()
 }
 
@@ -507,8 +629,19 @@ func (rc *RemoteCoordinator) storeTableIfNewer(tbl *Table) {
 	}
 	for {
 		cur := rc.table.Load()
-		if cur != nil && tbl.Version < cur.Version {
-			return
+		if cur != nil {
+			if tbl.Version < cur.Version {
+				return
+			}
+			if tbl.Version == cur.Version {
+				if cur.Version > 0 {
+					return
+				}
+				// Do not overwrite a populated V0 table with an empty V0 table.
+				if len(tbl.Shards) == 0 && len(cur.Shards) > 0 {
+					return
+				}
+			}
 		}
 		if rc.table.CompareAndSwap(cur, tbl) {
 			return
@@ -528,31 +661,85 @@ func (rc *RemoteCoordinator) call(ctx context.Context, addr string, msgID uint8,
 	return rc.transport.CallBulk(callCtx, addr, msgID, req)
 }
 
-func (rc *RemoteCoordinator) candidateAddrs() []string {
-	seen := make(map[string]bool, len(rc.seeds)+4)
-	out := make([]string, 0, len(rc.seeds)+4)
+func (rc *RemoteCoordinator) candidateAddrsCtx(ctx context.Context, forceSeeds bool) []string {
+	leader := rc.LeaderAddr()
+	var voters []string
+	if tbl := rc.table.Load(); tbl != nil {
+		for _, n := range tbl.LiveNodes() {
+			if n.Voter && n.Addr != "" {
+				voters = append(voters, n.Addr)
+			}
+		}
+	}
+
+	var resolvedSeeds []string
+	hasKnownVoters := leader != "" || len(voters) > 0
+	if !forceSeeds && hasKnownVoters {
+		resolvedSeeds = rc.seedRes.cachedSeeds()
+	} else {
+		resolvedSeeds = rc.seedRes.resolve(ctx, forceSeeds)
+	}
+
+	seen := make(map[string]bool, len(resolvedSeeds)+len(voters)+2)
+	out := make([]string, 0, len(resolvedSeeds)+len(voters)+2)
 	add := func(addr string) {
 		if addr != "" && !seen[addr] {
 			seen[addr] = true
 			out = append(out, addr)
 		}
 	}
-	add(rc.LeaderAddr())
-	for _, s := range rc.seeds {
-		add(s)
-	}
-	if tbl := rc.table.Load(); tbl != nil {
-		for _, n := range tbl.LiveNodes() {
-			if n.Voter {
-				add(n.Addr)
-			}
+	if forceSeeds {
+		for _, s := range resolvedSeeds {
+			add(s)
 		}
+		add(leader)
+		for _, v := range voters {
+			add(v)
+		}
+		return out
+	}
+	add(leader)
+	for _, v := range voters {
+		add(v)
+	}
+	for _, s := range resolvedSeeds {
+		add(s)
 	}
 	return out
 }
 
-func (rc *RemoteCoordinator) rotatedWatchAddrs() []string {
-	base := rc.candidateAddrs()
+func (rc *RemoteCoordinator) rotatedWatchAddrs(ctx context.Context, forceSeeds bool) []string {
+	if forceSeeds {
+		freshSeeds := rc.seedRes.resolve(ctx, true)
+		rc.mu.Lock()
+		idx := uint64(rc.seedIdx)
+		rc.seedIdx++
+		leader := rc.leaderAddr
+		rc.mu.Unlock()
+
+		freshSeeds = rotateStrings(freshSeeds, idx)
+		seen := make(map[string]bool, len(freshSeeds)+4)
+		out := make([]string, 0, len(freshSeeds)+4)
+		add := func(addr string) {
+			if addr != "" && !seen[addr] {
+				seen[addr] = true
+				out = append(out, addr)
+			}
+		}
+		for _, s := range freshSeeds {
+			add(s)
+		}
+		add(leader)
+		if tbl := rc.table.Load(); tbl != nil {
+			for _, n := range tbl.LiveNodes() {
+				if n.Voter {
+					add(n.Addr)
+				}
+			}
+		}
+		return out
+	}
+	base := rc.candidateAddrsCtx(ctx, false)
 	if len(base) <= 1 {
 		return base
 	}
@@ -568,8 +755,8 @@ func (rc *RemoteCoordinator) rotatedWatchAddrs() []string {
 	return out
 }
 
-func (rc *RemoteCoordinator) targetsWithHint(hint string) []string {
-	base := rc.candidateAddrs()
+func (rc *RemoteCoordinator) targetsWithHint(ctx context.Context, hint string, forceSeeds bool) []string {
+	base := rc.candidateAddrsCtx(ctx, forceSeeds)
 	if hint == "" {
 		return base
 	}

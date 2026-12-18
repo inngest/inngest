@@ -299,8 +299,9 @@ type Config struct {
 	// filepath.Join(DataDir, "wal")).
 	WALDir string
 
-	// Seeds lists cluster RPC addresses of voter nodes used by non-voter
-	// storage nodes (via cluster.RemoteCoordinator).
+	// Seeds lists cluster RPC addresses of voter nodes (static IP:port, DNS
+	// A/AAAA host:port, or DNS SRV names) used by non-voter storage nodes (via
+	// cluster.RemoteCoordinator).
 	Seeds []string
 	// Join lists seed addresses (static IP:port, DNS A/AAAA host:port, or DNS
 	// SRV names) used by Raft voter nodes for automatic peer discovery and
@@ -1706,10 +1707,11 @@ func (s *Store) startLocked(ctx context.Context) error {
 		})
 	} else {
 		rc, err := cluster.NewRemoteCoordinator(cluster.RemoteCoordinatorConfig{
-			Transport: tr,
-			Seeds:     cfg.Seeds,
-			Clock:     cfg.Clock,
-			Logger:    slogr.With("component", "remote_coordinator"),
+			Transport:   tr,
+			Seeds:       cfg.Seeds,
+			DNSResolver: cfg.Tuning.DNSResolver,
+			Clock:       cfg.Clock,
+			Logger:      slogr.With("component", "remote_coordinator"),
 		})
 		if err != nil {
 			_ = s.closeAll()

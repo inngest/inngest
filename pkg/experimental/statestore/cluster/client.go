@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -27,6 +28,10 @@ const (
 	maxClientRetryBackoff           = 250 * time.Millisecond
 	defaultIdempotentAttemptTimeout = 5 * time.Second
 	defaultRefreshCandidateTimeout  = 2 * time.Second
+	defaultClientWatchTimeout       = 5 * time.Second
+	maxWatchTimeout                 = 30 * time.Second
+	defaultClientWatchRetryBackoff  = 100 * time.Millisecond
+	maxClientWatchRetryBackoff      = 1 * time.Second
 )
 
 var (
@@ -42,12 +47,17 @@ var (
 
 // ClientConfig configures a State Store cluster Client.
 type ClientConfig struct {
-	Transport    RPCTransport
-	Coordinator  Coordinator
-	Seeds        []string
-	Clock        sys.Clock
-	MaxRetries   int
-	RetryBackoff time.Duration
+	Transport         RPCTransport
+	Coordinator       Coordinator
+	Seeds             []string
+	DNSResolver       clusternet.DNSResolver
+	SeedResolveTTL    time.Duration
+	BackgroundWatch   bool
+	WatchTimeout      time.Duration
+	WatchRetryBackoff time.Duration
+	Clock             sys.Clock
+	MaxRetries        int
+	RetryBackoff      time.Duration
 }
 
 func (c ClientConfig) withDefaults() ClientConfig {
@@ -60,6 +70,15 @@ func (c ClientConfig) withDefaults() ClientConfig {
 	if c.RetryBackoff <= 0 {
 		c.RetryBackoff = defaultClientRetryBackoff
 	}
+	if c.SeedResolveTTL <= 0 {
+		c.SeedResolveTTL = defaultSeedResolveTTL
+	}
+	if c.WatchTimeout <= 0 {
+		c.WatchTimeout = defaultClientWatchTimeout
+	}
+	if c.WatchRetryBackoff <= 0 {
+		c.WatchRetryBackoff = defaultClientWatchRetryBackoff
+	}
 	return c
 }
 
@@ -69,18 +88,26 @@ func (c ClientConfig) withDefaults() ClientConfig {
 // 2-step global TTL key claims with phantom-key recovery, and exposes composite
 // LoadExecutionState and live Admin RPCs.
 type Client struct {
-	transport    RPCTransport
-	coord        Coordinator
-	seeds        []string
-	clock        sys.Clock
-	maxRetries   int
-	retryBackoff time.Duration
+	transport         RPCTransport
+	coord             Coordinator
+	seedRes           *seedResolver
+	clock             sys.Clock
+	maxRetries        int
+	retryBackoff      time.Duration
+	watchTimeout      time.Duration
+	watchRetryBackoff time.Duration
 
 	table   atomic.Pointer[Table]
 	refresh tableRefresh
 
-	leaderMu   sync.RWMutex
-	leaderAddr string
+	leaderMu      sync.RWMutex
+	leaderAddr    string
+	leaderVersion uint64
+
+	watchIdx    atomic.Uint64
+	watchOnce   sync.Once
+	watchCancel context.CancelFunc
+	watchWG     sync.WaitGroup
 
 	claimWorkSeq   atomic.Uint64
 	controlVersion atomic.Uint64
@@ -93,10 +120,12 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.Transport == nil {
 		return nil, errors.New("cluster: ClientConfig.Transport is required")
 	}
-	if cfg.Coordinator == nil && len(cfg.Seeds) == 0 {
+	cfg = cfg.withDefaults()
+	skipHostDNS := cfg.DNSResolver == nil && isInMemoryTransport(cfg.Transport)
+	seedRes := newSeedResolver(cfg.Seeds, cfg.DNSResolver, cfg.SeedResolveTTL, cfg.Clock, skipHostDNS)
+	if cfg.Coordinator == nil && !seedRes.hasSeeds() {
 		return nil, errors.New("cluster: ClientConfig requires Coordinator or Seeds")
 	}
-	cfg = cfg.withDefaults()
 
 	var defaultOwnerID [16]byte
 	if _, err := rand.Read(defaultOwnerID[:]); err != nil || defaultOwnerID == ([16]byte{}) {
@@ -105,22 +134,30 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 
 	c := &Client{
-		transport:      cfg.Transport,
-		coord:          cfg.Coordinator,
-		seeds:          slices.Clone(cfg.Seeds),
-		clock:          cfg.Clock,
-		maxRetries:     cfg.MaxRetries,
-		retryBackoff:   cfg.RetryBackoff,
-		defaultOwnerID: defaultOwnerID,
+		transport:         cfg.Transport,
+		coord:             cfg.Coordinator,
+		seedRes:           seedRes,
+		clock:             cfg.Clock,
+		maxRetries:        cfg.MaxRetries,
+		retryBackoff:      cfg.RetryBackoff,
+		watchTimeout:      cfg.WatchTimeout,
+		watchRetryBackoff: cfg.WatchRetryBackoff,
+		defaultOwnerID:    defaultOwnerID,
 	}
 
 	if cfg.Coordinator != nil {
+		var initVer uint64
 		if tbl := cfg.Coordinator.Table(); tbl != nil && tbl.Version > 0 {
 			c.table.Store(tbl)
+			initVer = tbl.Version
 		}
 		if addr := cfg.Coordinator.LeaderAddr(); addr != "" {
 			c.leaderAddr = addr
+			c.leaderVersion = initVer
 		}
+	}
+	if cfg.BackgroundWatch {
+		c.startBackgroundWatch()
 	}
 	return c, nil
 }
@@ -155,10 +192,8 @@ func (c *Client) fetchTable(ctx context.Context) (*Table, error) {
 		}); ok {
 			tbl, refreshErr = refresher.RefreshTable(ctx)
 		}
-		if addr := c.coord.LeaderAddr(); addr != "" {
-			c.setLeaderAddr(addr)
-		}
 		if refreshErr == nil && tbl != nil {
+			c.maybeSetLeaderAddr(c.coord.LeaderAddr(), tbl)
 			c.storeTableIfNewer(tbl)
 			return c.table.Load(), nil
 		}
@@ -166,6 +201,7 @@ func (c *Client) fetchTable(ctx context.Context) (*Table, error) {
 			return nil, ctx.Err()
 		}
 		if cached := c.coord.Table(); cached != nil && (refreshErr == nil || cached.Version > 0 || len(cached.Shards) > 0) {
+			c.maybeSetLeaderAddr(c.coord.LeaderAddr(), cached)
 			c.storeTableIfNewer(cached)
 			return c.table.Load(), nil
 		}
@@ -175,50 +211,74 @@ func (c *Client) fetchTable(ctx context.Context) (*Table, error) {
 		return nil, errors.New("cluster: coordinator returned nil table")
 	}
 
-	var curVer uint64
-	if cur := c.table.Load(); cur != nil {
-		curVer = cur.Version
-	}
-	reqBytes := EncodeGetTableReq(GetTableReq{KnownVersion: curVer})
+	reqBytes := EncodeGetTableReq(GetTableReq{KnownVersion: c.currentTableVersion()})
 
-	candidates := c.candidateAddrs()
+	tried := make(map[string]bool)
 	var (
 		lastErr  error
 		emptyTbl *Table
+		sawStale bool
 	)
-	for _, addr := range candidates {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		candCtx, candCancel := context.WithTimeout(ctx, defaultRefreshCandidateTimeout)
-		respID, respBytes, err := c.transport.CallBulk(candCtx, addr, MsgGetTableReq, reqBytes)
-		candCancel()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if respID != MsgGetTableResp {
-			lastErr = fmt.Errorf("%w: unexpected get-table response id %d", ErrInvalidMessage, respID)
-			continue
-		}
-		tbl, leaderAddr, err := DecodeGetTableResp(respBytes)
-		if leaderAddr != "" {
-			c.setLeaderAddr(leaderAddr)
-		}
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if tbl != nil {
-			if tbl.Version == 0 && len(tbl.Shards) == 0 {
-				if emptyTbl == nil {
-					emptyTbl = tbl
-				}
+	tryAddrs := func(addrs []string) (*Table, bool, error) {
+		for _, addr := range addrs {
+			if addr == "" || tried[addr] {
 				continue
 			}
-			c.storeTableIfNewer(tbl)
-			return c.table.Load(), nil
+			tried[addr] = true
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+			candCtx, candCancel := withClockTimeout(ctx, c.clock, defaultRefreshCandidateTimeout)
+			respID, respBytes, err := c.transport.CallBulk(candCtx, addr, MsgGetTableReq, reqBytes)
+			candCancel()
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if respID != MsgGetTableResp {
+				lastErr = fmt.Errorf("%w: unexpected get-table response id %d", ErrInvalidMessage, respID)
+				continue
+			}
+			tbl, leaderAddr, err := DecodeGetTableResp(respBytes)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			c.maybeSetLeaderAddr(leaderAddr, tbl)
+			if tbl != nil {
+				if tbl.Version == 0 && len(tbl.Shards) == 0 {
+					if emptyTbl == nil {
+						emptyTbl = tbl
+					}
+					continue
+				}
+				if tbl.Version < c.currentTableVersion() {
+					sawStale = true
+					continue
+				}
+				c.storeTableIfNewer(tbl)
+				return c.table.Load(), true, nil
+			}
 		}
+		return nil, false, nil
+	}
+
+	if tbl, ok, err := tryAddrs(c.candidateAddrs(ctx, false)); err != nil {
+		return nil, err
+	} else if ok {
+		return tbl, nil
+	}
+
+	if c.seedRes.hasDynamicSeeds() && ctx.Err() == nil {
+		if tbl, ok, err := tryAddrs(c.seedRes.resolve(ctx, true)); err != nil {
+			return nil, err
+		} else if ok {
+			return tbl, nil
+		}
+	}
+
+	if sawStale {
+		return c.table.Load(), nil
 	}
 	if emptyTbl != nil {
 		c.storeTableIfNewer(emptyTbl)
@@ -250,12 +310,53 @@ func (c *Client) storeTableIfNewer(tbl *Table) {
 	}
 	for {
 		cur := c.table.Load()
-		if cur != nil && tbl.Version < cur.Version {
-			return
+		if cur != nil {
+			if tbl.Version < cur.Version {
+				return
+			}
+			if tbl.Version == cur.Version {
+				if cur.Version > 0 {
+					return
+				}
+				// Do not overwrite a populated V0 table with an empty V0 table.
+				if len(tbl.Shards) == 0 && len(cur.Shards) > 0 {
+					return
+				}
+			}
 		}
 		if c.table.CompareAndSwap(cur, tbl) {
 			return
 		}
+	}
+}
+
+func (c *Client) currentTableVersion() uint64 {
+	if cur := c.table.Load(); cur != nil {
+		return cur.Version
+	}
+	return 0
+}
+
+func (c *Client) maybeSetLeaderAddr(leaderAddr string, tbl *Table) {
+	if leaderAddr == "" {
+		return
+	}
+	c.leaderMu.Lock()
+	defer c.leaderMu.Unlock()
+	if tbl != nil {
+		curVer := c.currentTableVersion()
+		if tbl.Version < curVer || tbl.Version < c.leaderVersion {
+			return
+		}
+		c.leaderAddr = leaderAddr
+		c.leaderVersion = tbl.Version
+		return
+	}
+	// Version-less nil-table reply (e.g. Watch timeout): only accept as a
+	// bootstrap hint when no leader is known yet so a lagging voter cannot
+	// overwrite a known newer leader.
+	if c.leaderAddr == "" {
+		c.leaderAddr = leaderAddr
 	}
 }
 
@@ -265,6 +366,9 @@ func (c *Client) setLeaderAddr(addr string) {
 	}
 	c.leaderMu.Lock()
 	c.leaderAddr = addr
+	if curVer := c.currentTableVersion(); curVer > c.leaderVersion {
+		c.leaderVersion = curVer
+	}
 	c.leaderMu.Unlock()
 }
 
@@ -275,27 +379,301 @@ func (c *Client) getLeaderAddr() string {
 	return addr
 }
 
-func (c *Client) candidateAddrs() []string {
-	seen := make(map[string]bool)
-	out := make([]string, 0, len(c.seeds)+4)
+func (c *Client) candidateAddrs(ctx context.Context, forceSeeds bool) []string {
+	var (
+		coordLeader string
+		voters      []string
+		nonVoters   []string
+	)
+	if c.coord != nil {
+		coordLeader = c.coord.LeaderAddr()
+	}
+	leader := c.getLeaderAddr()
+	if tbl := c.table.Load(); tbl != nil {
+		for _, n := range tbl.LiveNodes() {
+			if n.Addr == "" {
+				continue
+			}
+			if n.Voter {
+				voters = append(voters, n.Addr)
+			} else {
+				nonVoters = append(nonVoters, n.Addr)
+			}
+		}
+	}
+
+	var resolvedSeeds []string
+	hasKnownVoters := coordLeader != "" || leader != "" || len(voters) > 0
+	if !forceSeeds && hasKnownVoters {
+		resolvedSeeds = c.seedRes.cachedSeeds()
+	} else {
+		resolvedSeeds = c.seedRes.resolve(ctx, forceSeeds)
+	}
+
+	seen := make(map[string]bool, len(resolvedSeeds)+len(voters)+len(nonVoters)+2)
+	out := make([]string, 0, len(resolvedSeeds)+len(voters)+len(nonVoters)+2)
 	add := func(addr string) {
 		if addr != "" && !seen[addr] {
 			seen[addr] = true
 			out = append(out, addr)
 		}
 	}
-	if c.coord != nil {
-		add(c.coord.LeaderAddr())
+	add(coordLeader)
+	if forceSeeds {
+		for _, s := range resolvedSeeds {
+			add(s)
+		}
+		add(leader)
+		for _, v := range voters {
+			add(v)
+		}
+		for _, nv := range nonVoters {
+			add(nv)
+		}
+		return out
 	}
-	add(c.getLeaderAddr())
-	for _, s := range c.seeds {
+	add(leader)
+	for _, v := range voters {
+		add(v)
+	}
+	for _, nv := range nonVoters {
+		add(nv)
+	}
+	for _, s := range resolvedSeeds {
 		add(s)
 	}
-	if tbl := c.table.Load(); tbl != nil {
-		for _, n := range tbl.LiveNodes() {
-			add(n.Addr)
+	return out
+}
+
+func (c *Client) startBackgroundWatch() {
+	watchCtx, cancel := context.WithCancel(context.Background())
+	c.watchCancel = cancel
+	c.watchWG.Add(1)
+	go func() {
+		defer c.watchWG.Done()
+		c.runBackgroundWatch(watchCtx)
+	}()
+}
+
+func (c *Client) runBackgroundWatch(watchCtx context.Context) {
+	if c.coord != nil {
+		c.runCoordinatorBackgroundWatch(watchCtx)
+		return
+	}
+
+	backoff := c.watchRetryBackoff
+	maxBackoff := max(c.watchRetryBackoff, maxClientWatchRetryBackoff)
+	forceNextSeeds := false
+	idleTimeouts := 0
+	watchTimeout := min(c.watchTimeout, maxWatchTimeout)
+	timeoutMS := max(watchTimeout.Milliseconds(), 1)
+	callTimeout := watchTimeout + max(watchTimeout/2, 2*time.Second)
+
+	for {
+		if watchCtx.Err() != nil {
+			return
+		}
+		curVer := c.currentTableVersion()
+		reqBytes := EncodeWatchTableReq(WatchTableReq{
+			AfterVersion: curVer,
+			TimeoutMS:    timeoutMS,
+		})
+
+		forceThisRound := forceNextSeeds
+		if !forceThisRound && c.seedRes.hasDynamicSeeds() &&
+			(idleTimeouts >= 2 || (idleTimeouts >= 1 && c.seedRes.isExpired())) {
+			forceThisRound = true
+		}
+
+		targets := c.watchTargets(watchCtx, forceThisRound)
+		hadSuccess := false
+		for _, addr := range targets {
+			if watchCtx.Err() != nil {
+				return
+			}
+			callStart := c.clock.MonoNow()
+			callCtx, cancel := withClockTimeout(watchCtx, c.clock, callTimeout)
+			respID, respBytes, err := c.transport.CallBulk(callCtx, addr, MsgWatchTableReq, reqBytes)
+			cancel()
+			if err != nil {
+				if watchCtx.Err() != nil {
+					return
+				}
+				continue
+			}
+			if respID != MsgWatchTableResp {
+				continue
+			}
+			tbl, leaderAddr, decErr := DecodeWatchTableResp(respBytes)
+			if decErr != nil {
+				continue
+			}
+			c.maybeSetLeaderAddr(leaderAddr, tbl)
+			if tbl != nil {
+				if tbl.Version <= curVer {
+					// Stale or non-advancing table from a lagging node: try
+					// remaining targets instead of treating as a clean watch.
+					continue
+				}
+				c.storeTableIfNewer(tbl)
+				hadSuccess = true
+				forceNextSeeds = false
+				idleTimeouts = 0
+				backoff = c.watchRetryBackoff
+				break
+			}
+			// tbl == nil: only treat as a genuine clean long-poll timeout if the
+			// call actually waited at least half of watchTimeout; fast nil
+			// replies fall through to backoff so a misbehaving peer cannot spin.
+			if c.clock.MonoNow()-callStart >= watchTimeout/2 {
+				hadSuccess = true
+				forceNextSeeds = false
+				backoff = c.watchRetryBackoff
+				if forceThisRound {
+					idleTimeouts = 0
+				} else {
+					idleTimeouts++
+				}
+				break
+			}
+		}
+
+		if !hadSuccess {
+			if watchCtx.Err() != nil {
+				return
+			}
+			if c.seedRes.hasDynamicSeeds() {
+				forceNextSeeds = true
+			}
+			if sleepClock(watchCtx, c.clock, backoff) != nil {
+				return
+			}
+			backoff = min(backoff*2, maxBackoff)
 		}
 	}
+}
+
+func (c *Client) runCoordinatorBackgroundWatch(watchCtx context.Context) {
+	backoff := c.watchRetryBackoff
+	maxBackoff := max(c.watchRetryBackoff, maxClientWatchRetryBackoff)
+	for {
+		if watchCtx.Err() != nil {
+			return
+		}
+		curVer := c.currentTableVersion()
+		tbl, err := c.coord.Watch(watchCtx, curVer)
+		if watchCtx.Err() != nil {
+			return
+		}
+		if err != nil {
+			if sleepClock(watchCtx, c.clock, backoff) != nil {
+				return
+			}
+			backoff = min(backoff*2, maxBackoff)
+			continue
+		}
+		backoff = c.watchRetryBackoff
+		c.maybeSetLeaderAddr(c.coord.LeaderAddr(), tbl)
+		if tbl != nil && tbl.Version > curVer {
+			c.storeTableIfNewer(tbl)
+			continue
+		}
+		if tbl != nil {
+			c.storeTableIfNewer(tbl)
+		}
+		// Guard against a mock coordinator returning immediately without
+		// advancing the table version.
+		if sleepClock(watchCtx, c.clock, c.watchRetryBackoff) != nil {
+			return
+		}
+	}
+}
+
+func (c *Client) watchTargets(ctx context.Context, forceSeeds bool) []string {
+	var (
+		voters    []string
+		nonVoters []string
+	)
+	if tbl := c.table.Load(); tbl != nil {
+		for _, n := range tbl.LiveNodes() {
+			if n.Addr == "" {
+				continue
+			}
+			if n.Voter {
+				if !slices.Contains(voters, n.Addr) {
+					voters = append(voters, n.Addr)
+				}
+			} else {
+				if !slices.Contains(nonVoters, n.Addr) {
+					nonVoters = append(nonVoters, n.Addr)
+				}
+			}
+		}
+	}
+
+	var resolvedSeeds []string
+	if !forceSeeds && len(voters) > 0 {
+		resolvedSeeds = c.seedRes.cachedSeeds()
+	} else {
+		resolvedSeeds = c.seedRes.resolve(ctx, forceSeeds)
+	}
+	idx := c.watchIdx.Add(1) - 1
+
+	voters = rotateStrings(voters, idx)
+	if forceSeeds {
+		resolvedSeeds = rotateStrings(resolvedSeeds, idx)
+	} else if len(voters) == 0 {
+		nonVoters = rotateStrings(nonVoters, idx)
+		if len(nonVoters) == 0 {
+			resolvedSeeds = rotateStrings(resolvedSeeds, idx)
+		}
+	}
+
+	seen := make(map[string]bool, len(voters)+len(nonVoters)+len(resolvedSeeds))
+	out := make([]string, 0, len(voters)+len(nonVoters)+len(resolvedSeeds))
+	add := func(addr string) {
+		if addr != "" && !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
+		}
+	}
+
+	if forceSeeds {
+		for _, s := range resolvedSeeds {
+			add(s)
+		}
+		for _, v := range voters {
+			add(v)
+		}
+		for _, nv := range nonVoters {
+			add(nv)
+		}
+		return out
+	}
+
+	for _, v := range voters {
+		add(v)
+	}
+	for _, nv := range nonVoters {
+		add(nv)
+	}
+	for _, s := range resolvedSeeds {
+		add(s)
+	}
+	return out
+}
+
+func rotateStrings(in []string, offset uint64) []string {
+	if len(in) <= 1 {
+		return in
+	}
+	start := int(offset % uint64(len(in)))
+	if start == 0 {
+		return in
+	}
+	out := make([]string, 0, len(in))
+	out = append(out, in[start:]...)
+	out = append(out, in[:start]...)
 	return out
 }
 
@@ -650,8 +1028,16 @@ func (c *Client) routeIdemFunc(accountID, idemKey string) func(*Table) (ShardRow
 	}
 }
 
-// Close leaves the transport and coordinator open for their owner to close.
+// Close stops any background table watch goroutine and waits for it to exit.
+// Close is idempotent and leaves the transport and coordinator open for their
+// owner to close.
 func (c *Client) Close() error {
+	c.watchOnce.Do(func() {
+		if c.watchCancel != nil {
+			c.watchCancel()
+		}
+	})
+	c.watchWG.Wait()
 	return nil
 }
 
@@ -1289,9 +1675,12 @@ func (c *Client) callCoordinatorAdminWithPolicy(
 	decodeErr func(respBytes []byte) (error, error),
 ) ([]byte, error) {
 	backoff := c.retryBackoff
+	maxBackoff := max(c.retryBackoff, maxClientRetryBackoff)
+	seenHints := make(map[string]bool)
 	var (
-		hintLeader string
-		lastErr    error
+		hintLeader   string
+		hintRepeated bool
+		lastErr      error
 	)
 
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
@@ -1299,12 +1688,15 @@ func (c *Client) callCoordinatorAdminWithPolicy(
 			return nil, err
 		}
 
+		hadHint := hintLeader != ""
 		var targets []string
-		if hintLeader != "" {
+		if hadHint {
 			targets = append(targets, hintLeader)
 			hintLeader = ""
 		}
-		for _, a := range c.candidateAddrs() {
+		forceSeeds := attempt > 0 && c.seedRes.hasDynamicSeeds() && (!hadHint || hintRepeated || attempt >= 2)
+		hintRepeated = false
+		for _, a := range c.candidateAddrs(ctx, forceSeeds) {
 			if !slices.Contains(targets, a) {
 				targets = append(targets, a)
 			}
@@ -1344,6 +1736,10 @@ func (c *Client) callCoordinatorAdminWithPolicy(
 				lastErr = wErr
 				if nle.LeaderAddr != "" {
 					c.setLeaderAddr(nle.LeaderAddr)
+					if seenHints[nle.LeaderAddr] {
+						hintRepeated = true
+					}
+					seenHints[nle.LeaderAddr] = true
 					hintLeader = nle.LeaderAddr
 				}
 				continue
@@ -1355,7 +1751,7 @@ func (c *Client) callCoordinatorAdminWithPolicy(
 			if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
 				return nil, sleepErr
 			}
-			backoff = min(backoff*2, maxClientRetryBackoff)
+			backoff = min(backoff*2, maxBackoff)
 		}
 	}
 
