@@ -55,14 +55,14 @@ Assess ==
     /\ UNCHANGED <<chunks, atomic, part, spillable, free, ioFault, markerFault, applied, gen>>
 
 \* a new fence can replace the expired timer once, even at the same LSN.
-\* a failed retry can also raise high without replacing the timer.
+\* a failed retry can also raise high without replacing the timer.  the
+\* canceled catchup can fail after the cancel and before it stops.
 Wait(at, next, skip) ==
     /\ phase = at
     /\ gen' \in gen..1
     /\ age' = IF gen' # gen THEN 0 ELSE age
     /\ applied' \in IF gen' # gen THEN 0..Last ELSE applied..Last
-    /\ high' \in IF gen' # gen THEN {applied'}
-                 ELSE IF at = "timeout" THEN {high, Max(high, applied')} ELSE {high}
+    /\ high' \in IF gen' # gen THEN {applied'} ELSE {high, Max(high, applied')}
     /\ LET stale == gen' # gen /\ Bug # at
            overtaken == high' > high /\ Bug = "overtaken"
            progress == applied' > high' /\ Bug # skip
