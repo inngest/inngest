@@ -4026,6 +4026,10 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		runModelCheck(t, "QueueSemantics.tla", "QueueSemantics_ScavengeDrop.cfg", 0)
 	})
 
+	t.Run("QueueSemantics_VolatileFailover_clean", func(t *testing.T) {
+		runModelCheck(t, "QueueSemantics.tla", "QueueSemantics_VolatileFailover.cfg", 0)
+	})
+
 	for _, cfg := range []string{
 		"QueueSemantics_Finalize.cfg",
 		"QueueSemantics_FinalizeCancels.cfg",
@@ -4103,6 +4107,7 @@ func TestQueueSpecModelChecks(t *testing.T) {
 		{"QueueSemantics.tla", "QueueSemantics_BugUnparkWipesFreshPark.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugScavengeBurnsAttempt.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugScavengeIgnoresDropLimit.cfg"},
+		{"QueueSemantics.tla", "QueueSemantics_BugUntaggedVolatileToken.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugSingletonSkipRemove.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugSingletonAcquireBeforeSeenRing.cfg"},
 		{"QueueSemantics.tla", "QueueSemantics_BugFinalizeSkipRemovalOnBulkCancel.cfg"},
