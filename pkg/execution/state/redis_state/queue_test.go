@@ -1245,6 +1245,65 @@ func TestQueuePartitionPeek(t *testing.T) {
 		requirePartitionScoreEquals(t, r, &idA, now)
 	})
 
+	t.Run("Pause checks use one batch and keep each partition's result", func(t *testing.T) {
+		r := miniredis.RunT(t)
+		rc, err := rueidis.NewClient(rueidis.ClientOption{
+			InitAddress:  []string{r.Addr()},
+			DisableCache: true,
+		})
+		require.NoError(t, err)
+		defer rc.Close()
+		now := time.Now().Truncate(time.Second)
+		idD := uuid.New()
+
+		pauses := map[uuid.UUID]osqueue.PartitionPausedInfo{
+			idA: {Paused: true},               // miss, paused: pushed back
+			idB: {Paused: false, Stale: true}, // hit, unpaused
+			idC: {Paused: true, Stale: true},  // hit, paused: skipped but not pushed back
+			// idD is a failed batch read; the single getter fails open below.
+		}
+		batches := 0
+		fallbacks := 0
+
+		_, shard := newQueue(
+			t, rc,
+			osqueue.WithPartitionPriorityFinder(func(_ context.Context, _ osqueue.QueuePartition) uint {
+				return osqueue.PriorityDefault
+			}),
+			osqueue.WithPartitionPausedGetter(func(ctx context.Context, id uuid.UUID) osqueue.PartitionPausedInfo {
+				fallbacks++
+				require.Equal(t, idD, id)
+				_, bounded := ctx.Deadline()
+				require.True(t, bounded)
+				require.NoError(t, ctx.Err(), "fallback must not inherit the canceled batch context")
+				return osqueue.PartitionPausedInfo{}
+			}),
+			osqueue.WithPartitionPausedBatchGetter(func(ctx context.Context, ids []uuid.UUID) map[uuid.UUID]osqueue.PartitionPausedInfo {
+				batches++
+				require.ElementsMatch(t, []uuid.UUID{idA, idB, idC, idD}, ids)
+				_, bounded := ctx.Deadline()
+				require.True(t, bounded)
+				return pauses
+			}),
+			osqueue.WithClock(clockwork.NewFakeClockAt(now)),
+		)
+		for i, id := range []uuid.UUID{idA, idB, idC, idD} {
+			_, err := shard.EnqueueItem(ctx, newQueueItem(id), now.Add(time.Duration(i)*time.Second), osqueue.EnqueueOpts{})
+			require.NoError(t, err)
+		}
+
+		items, err := shard.PartitionPeek(ctx, true, now.Add(time.Hour), osqueue.PartitionPeekMax)
+		require.NoError(t, err)
+		require.Equal(t, 1, batches)
+		require.Equal(t, 1, fallbacks)
+		require.EqualValues(t, []*osqueue.QueuePartition{
+			{ID: idB.String(), FunctionID: &idB, AccountID: accountId},
+			{ID: idD.String(), FunctionID: &idD, AccountID: accountId},
+		}, items)
+		requirePartitionScoreEquals(t, r, &idA, now.Add(osqueue.PartitionPausedRequeueExtension))
+		requirePartitionScoreEquals(t, r, &idC, now.Add(2*time.Second))
+	})
+
 	t.Run("Cleans up missing partitions in account queue", func(t *testing.T) {
 		r := miniredis.RunT(t)
 		rc, err := rueidis.NewClient(rueidis.ClientOption{

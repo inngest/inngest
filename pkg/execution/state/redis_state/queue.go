@@ -1545,7 +1545,48 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 	}
 
 	migrationDuration := time.Since(migrationStart)
-	var pausedDuration, priorityDuration time.Duration
+
+	// Batch pause checks when supported; the single-getter fallback stays serial.
+	// Requeues below still follow peek order, regardless of lookup order.
+	pausedStart := time.Now()
+	var pausedInfos map[uuid.UUID]osqueue.PartitionPausedInfo
+	if len(fnIDs) > 0 && q.PartitionPausedBatchGetter != nil {
+		dbCtx, cancel := context.WithTimeout(ctx, osqueue.DatabaseReadTimeout)
+		pausedInfos = q.PartitionPausedBatchGetter(dbCtx, fnIDs)
+		if dbCtx.Err() == context.DeadlineExceeded {
+			metrics.IncrQueueDatabaseContextTimeoutCounter(ctx, metrics.CounterOpt{
+				PkgName: pkgName,
+				Tags:    map[string]any{"operation": "partition_paused_getter"},
+			})
+		}
+		cancel()
+	}
+	if pausedInfos == nil {
+		pausedInfos = make(map[uuid.UUID]osqueue.PartitionPausedInfo, len(fnIDs))
+	}
+	for _, item := range partitions {
+		if item == nil || item.FunctionID == nil {
+			continue
+		}
+		if _, ok := pausedInfos[*item.FunctionID]; ok {
+			continue
+		}
+		// Cold or failed batch reads retain the single getter's own timeout.
+		dbCtx, dbCtxCancel := context.WithTimeout(ctx, osqueue.DatabaseReadTimeout)
+		pausedInfos[*item.FunctionID] = q.PartitionPausedGetter(dbCtx, *item.FunctionID)
+		if dbCtx.Err() == context.DeadlineExceeded {
+			metrics.IncrQueueDatabaseContextTimeoutCounter(ctx, metrics.CounterOpt{
+				PkgName: pkgName,
+				Tags: map[string]any{
+					"operation": "partition_paused_getter",
+				},
+			})
+		}
+		dbCtxCancel()
+	}
+	pausedDuration := time.Since(pausedStart)
+
+	var priorityDuration time.Duration
 	var checks, stale int
 	ignored := 0
 	for n, item := range partitions {
@@ -1559,28 +1600,11 @@ func (q *queue) partitionPeek(ctx context.Context, partitionKey string, sequenti
 		}
 
 		if item.FunctionID != nil {
-			// Check paused status from database with a timeout
-			// PartitionPausedGetter does not return errors and simply returns a zero value of
-			// info.Paused = false when it encounters an error.
-			dbCtx, dbCtxCancel := context.WithTimeout(ctx, osqueue.DatabaseReadTimeout)
-			start := time.Now()
-			info := q.PartitionPausedGetter(dbCtx, *item.FunctionID)
-			pausedDuration += time.Since(start)
+			info := pausedInfos[*item.FunctionID]
 			checks++
 			if info.Stale {
 				stale++
 			}
-
-			if dbCtx.Err() == context.DeadlineExceeded {
-				metrics.IncrQueueDatabaseContextTimeoutCounter(ctx, metrics.CounterOpt{
-					PkgName: pkgName,
-					Tags: map[string]any{
-						"operation": "partition_paused_getter",
-					},
-				})
-			}
-
-			dbCtxCancel()
 
 			if info.Paused {
 				// Only push back partition if the partition is marked as paused in the database.

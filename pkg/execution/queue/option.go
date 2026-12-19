@@ -97,6 +97,14 @@ func WithPartitionPausedGetter(partitionPausedGetter PartitionPausedGetter) Queu
 	}
 }
 
+// WithPartitionPausedBatchGetter overrides pause lookups for partition scans.
+// Missing results fall back to the single getter serially, with their own timeout.
+func WithPartitionPausedBatchGetter(getter func(context.Context, []uuid.UUID) map[uuid.UUID]PartitionPausedInfo) QueueOpt {
+	return func(q *QueueOptions) {
+		q.PartitionPausedBatchGetter = getter
+	}
+}
+
 // WithPartitionPeekMaxGetter overrides the partition scan limit at runtime for
 // each queue shard. The getter may be called concurrently and must be safe for
 // concurrent use. Non-positive values fall back to PartitionPeekMax.
@@ -507,6 +515,7 @@ type QueueOptions struct {
 	AccountPriorityFinder            AccountPriorityFinder
 	AccountExists                    AccountExists
 	PartitionPausedGetter            PartitionPausedGetter
+	PartitionPausedBatchGetter       func(context.Context, []uuid.UUID) map[uuid.UUID]PartitionPausedInfo
 	AccountShardIterationEnabled     AccountShardIterationEnabled
 	QueueItemEarliestPeekTimeEnabled QueueItemEarliestPeekTimeEnabled
 
