@@ -17,6 +17,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/bloom"
+	"github.com/cockroachdb/pebble/v2/sstable"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
@@ -54,6 +55,25 @@ const (
 	// Higher: fewer false-positive SST reads, at the cost of more filter RAM/disk.
 	// Lower: smaller filters, at the cost of more wasted SST reads on misses.
 	coldIdxBloomBitsPerKey = 10
+
+	// L0 and compaction tuning for high-churn short-lived cold-index entries:
+	// - coldIdxL0CompactionThreshold (6) lets short-lived spilled keys and their
+	//   subsequent retirement deletes coalesce in L0 while keeping read-amp <= 6.
+	// - coldIdxL0CompactionFileThreshold (64 vs Pebble default 500) caps L0 file
+	//   accumulation across frequent checkpoint flushes.
+	// - coldIdxL0StopWritesThreshold (24) absorbs flush bursts while
+	//   CompactionConcurrencyRange(1, 2) drains L0.
+	// - coldIdxLBaseMaxBytes (128 MiB vs 64 MiB default) widens Lbase so transient
+	//   items cancel in L0->Lbase instead of cascading to deeper levels.
+	// - coldIdxTargetFileSizeBase (4 MiB vs 2 MiB default) matches the default
+	//   memtable size to halve SST file proliferation and manifest churn.
+	coldIdxL0CompactionThreshold     = 6
+	coldIdxL0CompactionFileThreshold = 64
+	coldIdxL0StopWritesThreshold     = 24
+	coldIdxLBaseMaxBytes             = 128 << 20
+	coldIdxTargetFileSizeBase        = 4 << 20
+	coldIdxL0CompactionConcurrency   = 6
+	coldIdxCompactionDebtConcurrency = 128 << 20
 
 	coldIdxPrefixPendingFin      byte = 'f' // 0x66
 	coldIdxPrefixGroup           byte = 'g' // 0x67
@@ -363,14 +383,19 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, ui
 	}
 
 	po := &pebble.Options{
-		FS:                 p.fs,
-		Cache:              p.opts.Cache,
-		Comparer:           coldIndexComparer,
-		DisableWAL:         true,
-		ErrorIfNotExists:   mustExist,
-		FormatMajorVersion: pebble.FormatNewest,
-		Logger:             quietColdIndexLogger{},
-		MemTableSize:       p.opts.MemTableBytes,
+		FS:                         p.fs,
+		Cache:                      p.opts.Cache,
+		Comparer:                   coldIndexComparer,
+		DisableWAL:                 true,
+		ErrorIfNotExists:           mustExist,
+		FormatMajorVersion:         pebble.FormatNewest,
+		Logger:                     quietColdIndexLogger{},
+		MemTableSize:               p.opts.MemTableBytes,
+		L0CompactionThreshold:      coldIdxL0CompactionThreshold,
+		L0CompactionFileThreshold:  coldIdxL0CompactionFileThreshold,
+		L0StopWritesThreshold:      coldIdxL0StopWritesThreshold,
+		LBaseMaxBytes:              coldIdxLBaseMaxBytes,
+		CompactionConcurrencyRange: func() (int, int) { return 1, 2 },
 		EventListener: &pebble.EventListener{
 			FlushEnd: func(info pebble.FlushInfo) {
 				// Pebble reports an unexported "pebble: empty table" sentinel to
@@ -409,9 +434,23 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, ui
 			},
 		},
 	}
-	po.Levels[0].BlockSize = coldIdxDataBlockBytes
-	po.Levels[0].IndexBlockSize = coldIdxIndexBlockBytes
-	po.Levels[0].FilterPolicy = bloom.FilterPolicy(coldIdxBloomBitsPerKey)
+	po.Experimental.L0CompactionConcurrency = coldIdxL0CompactionConcurrency
+	po.Experimental.CompactionDebtConcurrency = coldIdxCompactionDebtConcurrency
+	po.TargetFileSizes[0] = coldIdxTargetFileSizeBase
+	// ColdIndex keys are random 16-byte hashes with small fixed binary values,
+	// so disabling Snappy across all levels eliminates compression CPU and
+	// allocation overhead while keeping 10-bit prefix Bloom filters on L0..L6.
+	// Note: 'q' shallow cold FIFO entries store user payloads and trade slightly
+	// larger SST size for eliminating Snappy CPU/allocs on the dominant
+	// random-hash metadata workload.
+	filterPolicy := bloom.FilterPolicy(coldIdxBloomBitsPerKey)
+	noCompression := func() *sstable.CompressionProfile { return sstable.NoCompression }
+	for i := range po.Levels {
+		po.Levels[i].BlockSize = coldIdxDataBlockBytes
+		po.Levels[i].IndexBlockSize = coldIdxIndexBlockBytes
+		po.Levels[i].FilterPolicy = filterPolicy
+		po.Levels[i].Compression = noCompression
+	}
 
 	db, err := p.opts.Compactions.Open(p.opts.Dir, po)
 	if err != nil {
@@ -851,40 +890,98 @@ func (p *PebbleColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDelete
 
 // DeleteKeys removes 'i' and 'g' records for every key in keys whose
 // spillEpoch <= maxSpillEpoch in a single un-synced Pebble batch.
+//
+// It releases p.mu during the Pebble iterator scans (tracked via activeIO) so
+// concurrent readers and writers are never blocked behind SeekPrefixGE I/O, and
+// scans 'i' and 'g' in two sorted passes for sequential SST block locality and
+// prefix reuse across items sharing a GroupID.
 func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDeleteKey) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed || p.db == nil {
+		p.mu.Unlock()
 		return ErrColdIndexClosed
 	}
 	if maxSpillEpoch == 0 || len(keys) == 0 {
+		p.mu.Unlock()
 		return nil
 	}
+	db := p.db
+	p.activeIO++
+	p.mu.Unlock()
 
-	it, err := p.db.NewIter(&coldIdxIterOptions)
+	activeIODecremented := false
+	defer func() {
+		if activeIODecremented {
+			return
+		}
+		p.mu.Lock()
+		p.activeIO--
+		if p.activeIO == 0 {
+			p.ioCond.Broadcast()
+		}
+		p.mu.Unlock()
+	}()
+
+	it, err := db.NewIter(&coldIdxIterOptions)
 	if err != nil {
 		return err
 	}
+	iterClosed := false
+	defer func() {
+		if !iterClosed {
+			_ = it.Close()
+		}
+	}()
 
-	b := p.batch
-	b.Reset()
+	batchClosed := false
+	b := db.NewBatch()
+	defer func() {
+		if !batchClosed {
+			_ = b.Close()
+		}
+	}()
+
+	var stackOrder [512]int
+	var order []int
+	if len(keys) <= len(stackOrder) {
+		order = stackOrder[:len(keys)]
+	} else {
+		order = make([]int, len(keys))
+	}
+	for i := range order {
+		order[i] = i
+	}
 
 	var seekItem [coldIdxItemKeyLen]byte
 	var seekGroup [coldIdxGroupKeyLen]byte
 	var iterErr error
 
-	for i := range keys {
-		k := &keys[i]
-		encodeColdIdxItemKey(&seekItem, k.ItemIDHash, maxSpillEpoch)
+	// Pass 1: 'i' keys sorted ascending by ItemIDHash (merging duplicate hashes).
+	if len(order) > 1 {
+		slices.SortFunc(order, func(a, b int) int {
+			return bytes.Compare(keys[a].ItemIDHash[:], keys[b].ItemIDHash[:])
+		})
+	}
+	for i := 0; i < len(order) && iterErr == nil; {
+		itemHash := keys[order[i]].ItemIDHash
+		maxMut := keys[order[i]].MaxMutLSN
+		j := i + 1
+		for j < len(order) && keys[order[j]].ItemIDHash == itemHash {
+			maxMut = mergeColdIdxDeleteMaxMutLSN(maxMut, keys[order[j]].MaxMutLSN)
+			j++
+		}
+		i = j
+
+		encodeColdIdxItemKey(&seekItem, itemHash, maxSpillEpoch)
 		for ok := it.SeekPrefixGE(seekItem[:]); ok; ok = it.Next() {
 			pk := it.Key()
-			if len(pk) != coldIdxItemKeyLen || pk[0] != coldIdxPrefixItem || !bytes.Equal(pk[1:17], k.ItemIDHash[:]) {
+			if len(pk) != coldIdxItemKeyLen || pk[0] != coldIdxPrefixItem || !bytes.Equal(pk[1:17], itemHash[:]) {
 				iterErr = fmt.Errorf("%w: unexpected item key length %d", ErrColdIndexCorrupt, len(pk))
 				break
 			}
 			ep := ^binary.BigEndian.Uint64(pk[17:25])
 			if ep <= maxSpillEpoch {
-				if k.MaxMutLSN > 0 {
+				if maxMut > 0 {
 					val, valErr := it.ValueAndErr()
 					if valErr != nil {
 						iterErr = valErr
@@ -897,10 +994,10 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 					entMut := binary.LittleEndian.Uint64(val[coldIdxItemValMutLSNOff : coldIdxItemValMutLSNOff+8])
 					if (val[71] & coldIdxFlagDeleted) != 0 {
 						// Never let a narrow physical delete strip a broader (or delete-all) marker.
-						if entMut == 0 || entMut > k.MaxMutLSN {
+						if entMut == 0 || entMut > maxMut {
 							continue
 						}
-					} else if entMut > k.MaxMutLSN {
+					} else if entMut > maxMut {
 						continue
 					}
 				}
@@ -912,56 +1009,115 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 		}
 		if iterErr == nil {
 			iterErr = it.Error()
-		}
-		if iterErr != nil {
-			break
-		}
-
-		encodeColdIdxGroupKey(&seekGroup, k.GroupID, k.ItemIDHash, maxSpillEpoch)
-		for ok := it.SeekPrefixGE(seekGroup[:]); ok; ok = it.Next() {
-			pk := it.Key()
-			if len(pk) != coldIdxGroupKeyLen || pk[0] != coldIdxPrefixGroup || !bytes.Equal(pk[1:17], k.GroupID[:]) {
-				iterErr = fmt.Errorf("%w: unexpected group key length %d", ErrColdIndexCorrupt, len(pk))
-				break
-			}
-			if !bytes.Equal(pk[17:33], k.ItemIDHash[:]) {
-				break
-			}
-			ep := ^binary.BigEndian.Uint64(pk[33:41])
-			if ep <= maxSpillEpoch {
-				if k.MaxMutLSN > 0 {
-					val, valErr := it.ValueAndErr()
-					if valErr != nil {
-						iterErr = valErr
-						break
-					}
-					if len(val) != coldIdxGroupValLen {
-						iterErr = fmt.Errorf("%w: group value length %d", ErrColdIndexCorrupt, len(val))
-						break
-					}
-					entMut := binary.LittleEndian.Uint64(val[coldIdxGroupValMutLSNOff : coldIdxGroupValMutLSNOff+8])
-					if (val[55] & coldIdxFlagDeleted) != 0 {
-						if entMut == 0 || entMut > k.MaxMutLSN {
-							continue
-						}
-					} else if entMut > k.MaxMutLSN {
-						continue
-					}
-				}
-				if err := b.Delete(pk, nil); err != nil {
-					iterErr = err
-					break
-				}
-			}
-		}
-		if iterErr == nil {
-			iterErr = it.Error()
-		}
-		if iterErr != nil {
-			break
 		}
 	}
 
+	// Pass 2: 'g' keys sorted ascending by (GroupID, ItemIDHash). Items sharing
+	// a GroupID share the same 17-byte Pebble prefix ('g'+GroupID), so we reuse
+	// the positioned iterator instead of re-seeking when advancing within a group.
+	if iterErr == nil {
+		if len(order) > 1 {
+			slices.SortFunc(order, func(a, b int) int {
+				if c := bytes.Compare(keys[a].GroupID[:], keys[b].GroupID[:]); c != 0 {
+					return c
+				}
+				return bytes.Compare(keys[a].ItemIDHash[:], keys[b].ItemIDHash[:])
+			})
+		}
+		var (
+			curGroup       [16]byte
+			hasCurGroup    bool
+			groupExhausted bool
+			iterPositioned bool
+		)
+		for i := 0; i < len(order) && iterErr == nil; {
+			gid := keys[order[i]].GroupID
+			itemHash := keys[order[i]].ItemIDHash
+			maxMut := keys[order[i]].MaxMutLSN
+			j := i + 1
+			for j < len(order) && keys[order[j]].GroupID == gid && keys[order[j]].ItemIDHash == itemHash {
+				maxMut = mergeColdIdxDeleteMaxMutLSN(maxMut, keys[order[j]].MaxMutLSN)
+				j++
+			}
+			i = j
+
+			if !hasCurGroup || gid != curGroup {
+				curGroup = gid
+				hasCurGroup = true
+				groupExhausted = false
+				iterPositioned = false
+			}
+			if groupExhausted {
+				continue
+			}
+
+			var ok bool
+			if iterPositioned {
+				pk := it.Key()
+				cmpItem := bytes.Compare(pk[17:33], itemHash[:])
+				if cmpItem > 0 {
+					// Iterator is already past itemHash inside curGroup.
+					continue
+				}
+				if cmpItem == 0 {
+					ok = true
+				} else {
+					encodeColdIdxGroupKey(&seekGroup, gid, itemHash, maxSpillEpoch)
+					ok = it.SeekPrefixGE(seekGroup[:])
+				}
+			} else {
+				encodeColdIdxGroupKey(&seekGroup, gid, itemHash, maxSpillEpoch)
+				ok = it.SeekPrefixGE(seekGroup[:])
+			}
+			iterPositioned = false
+
+			for ; ok; ok = it.Next() {
+				pk := it.Key()
+				if len(pk) != coldIdxGroupKeyLen || pk[0] != coldIdxPrefixGroup || !bytes.Equal(pk[1:17], gid[:]) {
+					iterErr = fmt.Errorf("%w: unexpected group key length %d", ErrColdIndexCorrupt, len(pk))
+					break
+				}
+				if !bytes.Equal(pk[17:33], itemHash[:]) {
+					iterPositioned = true
+					break
+				}
+				ep := ^binary.BigEndian.Uint64(pk[33:41])
+				if ep <= maxSpillEpoch {
+					if maxMut > 0 {
+						val, valErr := it.ValueAndErr()
+						if valErr != nil {
+							iterErr = valErr
+							break
+						}
+						if len(val) != coldIdxGroupValLen {
+							iterErr = fmt.Errorf("%w: group value length %d", ErrColdIndexCorrupt, len(val))
+							break
+						}
+						entMut := binary.LittleEndian.Uint64(val[coldIdxGroupValMutLSNOff : coldIdxGroupValMutLSNOff+8])
+						if (val[55] & coldIdxFlagDeleted) != 0 {
+							if entMut == 0 || entMut > maxMut {
+								continue
+							}
+						} else if entMut > maxMut {
+							continue
+						}
+					}
+					if err := b.Delete(pk, nil); err != nil {
+						iterErr = err
+						break
+					}
+				}
+			}
+			if iterErr == nil {
+				iterErr = it.Error()
+			}
+			if iterErr == nil && !ok && !iterPositioned {
+				groupExhausted = true
+			}
+		}
+	}
+
+	iterClosed = true
 	closeErr := it.Close()
 	if iterErr != nil {
 		return iterErr
@@ -972,11 +1128,25 @@ func (p *PebbleColdIndex) DeleteKeys(maxSpillEpoch uint64, keys []ColdIndexDelet
 	if b.Empty() {
 		return nil
 	}
-	if err := p.db.Apply(b, pebble.NoSync); err != nil {
-		return err
+
+	p.mu.Lock()
+	var applyErr error
+	if p.closed || p.db != db {
+		applyErr = ErrColdIndexClosed
+	} else if err := db.Apply(b, pebble.NoSync); err != nil {
+		applyErr = err
+	} else {
+		p.writeSeq++
 	}
-	p.writeSeq++
-	return nil
+	batchClosed = true
+	_ = b.Close()
+	p.activeIO--
+	if p.activeIO == 0 {
+		p.ioCond.Broadcast()
+	}
+	activeIODecremented = true
+	p.mu.Unlock()
+	return applyErr
 }
 
 // ScrubStep removes dead records and old locations through the checkpoint

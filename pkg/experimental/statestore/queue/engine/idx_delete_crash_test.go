@@ -821,9 +821,9 @@ func TestIdxDeleteCrash_EarlyDeleteIsDetected(t *testing.T) {
 			if early {
 				tbl.coldGateMu.Lock()
 				tbl.committedSpillEpoch.Store(tbl.currentSpillEpoch.Load())
-				for pass := new(idxDeletePass); tbl.deletePendingIdxStepLocked(pass); {
-				}
 				tbl.coldGateMu.Unlock()
+				for !tbl.drainPendingIdxDeletes(context.Background(), time.Minute, time.Minute) {
+				}
 				require.NoError(t, tbl.LastColdIdxError())
 				require.GreaterOrEqual(t, tbl.ColdGateStats().IndexKeysDeleted, uint64(idxCrashRetired))
 			}

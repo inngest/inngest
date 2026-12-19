@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"runtime"
 	"slices"
 	"sort"
 	"testing"
@@ -602,7 +603,7 @@ func TestIdxDeleteDrain_BacklogDoesNotGrowStep(t *testing.T) {
 // passes that stop with keys left get larger limits, so the backlog shrinks
 // without longer steps.
 func TestIdxDeleteDrain_MaintainLimitsGrowAndReset(t *testing.T) {
-	const keyCost = time.Millisecond
+	const keyCost = 100 * time.Microsecond
 	e := newIdxDrainEnv(t, keyCost)
 	stepKeys := drainStepKeys(keyCost)
 	passKeys := func(scale int) int {
@@ -662,7 +663,7 @@ func TestIdxDeleteDrain_UncommittedQueueCostsNothing(t *testing.T) {
 		}
 		step := func() {
 			var pass idxDeletePass
-			if e.tbl.deletePendingIdxStepLocked(&pass) {
+			if _, ok := e.tbl.claimNextIdxDeleteLocked(&pass, idxDeleteStepKeys); ok {
 				t.Error("a step without a covered key reports more work")
 			}
 		}
@@ -1452,12 +1453,13 @@ func TestIdxDeleteDrain_FailedChunkClonesSlices(t *testing.T) {
 			}
 
 			keys := drainDeleteKeys(0, largeBatch, 1)
-			origStart := uintptr(unsafe.Pointer(unsafe.SliceData(keys)))
-			origEnd := origStart + uintptr(cap(keys))*unsafe.Sizeof(keys[0])
-
 			e.tbl.coldGateMu.Lock()
 			e.tbl.queuePendingIdxDeletesLocked(keys)
+			queued := e.tbl.pendingIdxDeletes[0].keys
 			e.tbl.coldGateMu.Unlock()
+			origStart := uintptr(unsafe.Pointer(unsafe.SliceData(queued)))
+			origEnd := origStart + uintptr(cap(queued))*unsafe.Sizeof(queued[0])
+
 			e.checkpoint(context.Background())
 
 			e.tbl.coldGateMu.Lock()
@@ -1472,6 +1474,7 @@ func TestIdxDeleteDrain_FailedChunkClonesSlices(t *testing.T) {
 			gotPtr := uintptr(unsafe.Pointer(unsafe.SliceData(failed.keys)))
 			require.False(t, gotPtr >= origStart && gotPtr < origEnd,
 				"parked failed chunk must not alias the original large batch backing array")
+			runtime.KeepAlive(queued)
 		})
 	}
 }

@@ -14,14 +14,14 @@ import (
 )
 
 const (
-	// idxDeleteStepKeys and idxDeleteStepLocked end one step.  claims wait for
-	// coldGateMu during a step, so a large backlog runs more steps and never a
-	// longer one.
+	// idxDeleteStepKeys and idxDeleteStepLocked bound one drain step before
+	// yielding between steps and checking pass budgets.
 	idxDeleteStepKeys   = 512
 	idxDeleteStepLocked = 5 * time.Millisecond
-	// idxDeleteChunkKeys is the most keys in one call to the cold index.  a step
-	// reads the clock only between calls, so a slow call makes the step longer.
-	idxDeleteChunkKeys = 32
+	// idxDeleteChunkKeys is the most keys in one off-gate call to the cold index.
+	// Because coldGateMu is unlocked during the Pebble delete I/O, larger chunks
+	// amortize iterator setup, sorting, and batch apply without blocking refills.
+	idxDeleteChunkKeys = 256
 
 	// checkpointIdxDeleteLocked and checkpointIdxDeleteTotal limit the deletes
 	// after a checkpoint.  the total includes the wait for coldGateMu and must
@@ -132,6 +132,7 @@ func (t *Table) resetPendingIdxDeletesLocked() {
 	t.pendingRunIdxDeleteBytes = 0
 	t.failedIdxDeletes = 0
 	t.runIdxDeleteFailed = false
+	t.idxDeleteInFlightEpochs = nil
 	t.idxDeleteMaintBehind.Store(0)
 	t.coldPrefetchGen.Add(1)
 	t.pendingIdxRetiredMu.Lock()
@@ -145,6 +146,15 @@ func (t *Table) resetPendingIdxDeletesLocked() {
 	t.coldGate.oldestEpoch.Store(0)
 }
 
+// waitIdxDeletesQuiescedLocked waits for all in-flight off-gate cold index
+// deletes to finish.  caller locks coldGateMu and increments idxDeleteDraining
+// first so no new off-gate deletes start while draining.
+func (t *Table) waitIdxDeletesQuiescedLocked() {
+	for t.idxDeleteInFlight > 0 {
+		t.idxDeleteCond.Wait()
+	}
+}
+
 // recordIdxDeleteErr stores a delete error apart from lastColdIdxRetryErr, so
 // a successful delete cannot clear a hydration or spill error.
 func (t *Table) recordIdxDeleteErr(err error) {
@@ -155,34 +165,24 @@ func (t *Table) recordIdxDeleteErr(err error) {
 }
 
 // clearIdxDeleteErrLocked clears the delete error when no failed batch
-// remains.  caller locks coldGateMu.
+// remains queued or in-flight.  caller locks coldGateMu.
 func (t *Table) clearIdxDeleteErrLocked() {
-	if t.failedIdxDeletes == 0 && !t.runIdxDeleteFailed {
+	if t.failedIdxDeletes == 0 && t.idxDeleteFailedInFlight == 0 && !t.runIdxDeleteFailed {
 		t.lastIdxDeleteErr.Store(nil)
 	}
 }
 
-// deleteIdxBatchLocked deletes the keys of b.  b contains keys of one kind.
-// caller locks coldGateMu.
-func (t *Table) deleteIdxBatchLocked(b *pendingIdxDeleteBatch) error {
-	var err error
+// execColdIdxDeleteOffGate deletes the keys of b completely off coldGateMu.
+// b contains keys of one kind.
+func (t *Table) execColdIdxDeleteOffGate(b *pendingIdxDeleteBatch) error {
 	switch {
 	case len(b.keys) > 0:
-		err = t.coldIdx.DeleteKeys(b.upToEpoch, b.keys)
+		return t.coldIdx.DeleteKeys(b.upToEpoch, b.keys)
 	case len(b.shallowKeys) > 0:
-		err = t.coldIdx.DeleteShallowFIFOKeys(b.upToEpoch, b.shallowKeys)
+		return t.coldIdx.DeleteShallowFIFOKeys(b.upToEpoch, b.shallowKeys)
 	default:
-		err = t.coldIdx.DeleteReadyKeys(b.upToEpoch, b.readyPtrKeys, b.readyScopeKeys)
+		return t.coldIdx.DeleteReadyKeys(b.upToEpoch, b.readyPtrKeys, b.readyScopeKeys)
 	}
-	if err != nil {
-		t.recordIdxDeleteErr(err)
-		return err
-	}
-	keys, bytes := b.size()
-	t.coldGate.keysDeleted.Add(uint64(keys))
-	t.coldGate.pendingKeys.Add(-int64(keys))
-	t.coldGate.pendingBytes.Add(-bytes)
-	return nil
 }
 
 // idxDeletePass contains the retry state of one drainPendingIdxDeletes call.
@@ -192,9 +192,44 @@ type idxDeletePass struct {
 	failedTried int  // failed batches attempted and rotated to the back of failedIdxDeletes
 }
 
-// deletePendingIdxStepLocked deletes one step of keys and reports whether
-// another step has keys to delete.  it reads the queue and the committed epoch
-// each time, so the caller can unlock coldGateMu between steps.
+type claimedIdxDelete struct {
+	batch    pendingIdxDeleteBatch
+	fromFail bool
+	firstTry bool
+}
+
+func (t *Table) oldestPendingIdxDeleteEpochLocked() uint64 {
+	var oldest uint64
+	for i := 0; i < len(t.pendingIdxDeletes) && i <= t.failedIdxDeletes; i++ {
+		if ep := t.pendingIdxDeletes[i].upToEpoch; oldest == 0 || ep < oldest {
+			oldest = ep
+		}
+	}
+	for _, ep := range t.idxDeleteInFlightEpochs {
+		if oldest == 0 || ep < oldest {
+			oldest = ep
+		}
+	}
+	return oldest
+}
+
+func (t *Table) hasMoreIdxDeleteWorkLocked(pass *idxDeletePass) bool {
+	if t.closed.Load() || t.idxDeleteDraining > 0 {
+		return false
+	}
+	committed := t.committedSpillEpoch.Load()
+	f := t.failedIdxDeletes
+	queued := f < len(t.pendingIdxDeletes) && t.pendingIdxDeletes[f].upToEpoch <= committed
+	untriedFailed := f > pass.failedTried
+	if untriedFailed && !pass.retried {
+		return true
+	}
+	return !pass.failed && (queued || untriedFailed)
+}
+
+// claimNextIdxDeleteLocked pops one chunk of committed (or failed-retry) keys
+// to delete off coldGateMu.  keys remain protected in pendingIdxRetired and
+// counted in pendingKeys/hasPendingIdxDeletes until finishIdxDeleteLocked runs.
 //
 // a key is deleted only when a checkpoint at or after its epoch is on disk.  a
 // restore from an older checkpoint still needs the record.
@@ -204,87 +239,102 @@ type idxDeletePass struct {
 // and a bad key cannot stop the other deletes.
 //
 // caller locks coldGateMu.
-func (t *Table) deletePendingIdxStepLocked(pass *idxDeletePass) bool {
+func (t *Table) claimNextIdxDeleteLocked(pass *idxDeletePass, limit int) (claimedIdxDelete, bool) {
+	if limit <= 0 || t.closed.Load() || t.idxDeleteDraining > 0 {
+		return claimedIdxDelete{}, false
+	}
 	committed := t.committedSpillEpoch.Load()
-	start := t.clock.MonoNow()
-	left := idxDeleteStepKeys
-	var deleted [][]ColdIndexDeleteKey
-	queued := func() bool {
-		f := t.failedIdxDeletes
-		return f < len(t.pendingIdxDeletes) && t.pendingIdxDeletes[f].upToEpoch <= committed
+	f := t.failedIdxDeletes
+	queued := f < len(t.pendingIdxDeletes) && t.pendingIdxDeletes[f].upToEpoch <= committed
+	untriedFailed := f > pass.failedTried
+	canWork := (untriedFailed && !pass.retried) || (!pass.failed && (queued || untriedFailed))
+	if !canWork {
+		return claimedIdxDelete{}, false
 	}
-	untriedFailed := func() bool {
-		return t.failedIdxDeletes > pass.failedTried
-	}
-	more := func() bool {
-		if untriedFailed() && !pass.retried {
-			return true
-		}
-		return !pass.failed && (queued() || untriedFailed())
-	}
-	for more() && left > 0 && t.clock.MonoNow()-start < idxDeleteStepLocked {
-		f := t.failedIdxDeletes
-		if untriedFailed() && (!pass.retried || !queued()) {
-			first := !pass.retried
-			pass.retried = true
-			b := t.pendingIdxDeletes[0]
-			if err := t.deleteIdxBatchLocked(&b); err != nil {
-				copy(t.pendingIdxDeletes[:f], t.pendingIdxDeletes[1:f])
-				t.pendingIdxDeletes[f-1] = b
-				pass.failedTried++
-				// a failed first retry does not stop the deletes of queued keys.
-				pass.failed = pass.failed || !first || !queued()
-				continue
-			}
-			t.pendingIdxDeletes[0] = pendingIdxDeleteBatch{}
-			t.pendingIdxDeletes = t.pendingIdxDeletes[1:]
-			t.failedIdxDeletes--
-			n, _ := b.size()
-			left -= n
-			deleted = append(deleted, b.keys)
-			continue
-		}
 
-		head := &t.pendingIdxDeletes[f]
-		b := head.take(min(left, idxDeleteChunkKeys))
-		rest, _ := head.size()
-		if err := t.deleteIdxBatchLocked(&b); err != nil {
-			b.cloneSlices()
-			if rest == 0 {
-				*head = b
-			} else {
-				t.pendingIdxDeletes = slices.Insert(t.pendingIdxDeletes, f, b)
-			}
-			t.failedIdxDeletes++
-			pass.failedTried++
+	if untriedFailed && (!pass.retried || !queued) {
+		first := !pass.retried
+		pass.retried = true
+		b := t.pendingIdxDeletes[0]
+		t.pendingIdxDeletes[0] = pendingIdxDeleteBatch{}
+		t.pendingIdxDeletes = t.pendingIdxDeletes[1:]
+		t.failedIdxDeletes--
+		t.idxDeleteInFlight++
+		t.idxDeleteFailedInFlight++
+		t.idxDeleteInFlightEpochs = append(t.idxDeleteInFlightEpochs, b.upToEpoch)
+		return claimedIdxDelete{
+			batch:    b,
+			fromFail: true,
+			firstTry: first,
+		}, true
+	}
+
+	head := &t.pendingIdxDeletes[f]
+	b := head.take(min(limit, idxDeleteChunkKeys))
+	if rest, _ := head.size(); rest == 0 {
+		copy(t.pendingIdxDeletes[1:f+1], t.pendingIdxDeletes[:f])
+		t.pendingIdxDeletes[0] = pendingIdxDeleteBatch{}
+		t.pendingIdxDeletes = t.pendingIdxDeletes[1:]
+	}
+	t.idxDeleteInFlight++
+	t.idxDeleteInFlightEpochs = append(t.idxDeleteInFlightEpochs, b.upToEpoch)
+	return claimedIdxDelete{batch: b}, true
+}
+
+// finishIdxDeleteLocked completes accounting, mask release, or failed-batch
+// parking after an off-gate cold index delete finishes.  caller locks coldGateMu.
+func (t *Table) finishIdxDeleteLocked(pass *idxDeletePass, claimed *claimedIdxDelete, delErr error) int {
+	t.idxDeleteInFlight--
+	if claimed.fromFail {
+		t.idxDeleteFailedInFlight--
+	}
+	for i, ep := range t.idxDeleteInFlightEpochs {
+		if ep == claimed.batch.upToEpoch {
+			last := len(t.idxDeleteInFlightEpochs) - 1
+			t.idxDeleteInFlightEpochs[i] = t.idxDeleteInFlightEpochs[last]
+			t.idxDeleteInFlightEpochs = t.idxDeleteInFlightEpochs[:last]
+			break
+		}
+	}
+	if t.idxDeleteInFlight == 0 {
+		t.idxDeleteCond.Broadcast()
+	}
+
+	deletedCount := 0
+	if delErr != nil {
+		t.recordIdxDeleteErr(delErr)
+		claimed.batch.cloneSlices()
+		t.pendingIdxDeletes = slices.Insert(t.pendingIdxDeletes, t.failedIdxDeletes, claimed.batch)
+		t.failedIdxDeletes++
+		pass.failedTried++
+		committed := t.committedSpillEpoch.Load()
+		queued := t.failedIdxDeletes < len(t.pendingIdxDeletes) && t.pendingIdxDeletes[t.failedIdxDeletes].upToEpoch <= committed
+		if claimed.fromFail {
+			// a failed first retry does not stop the deletes of queued keys.
+			pass.failed = pass.failed || !claimed.firstTry || !queued
+		} else {
 			pass.retried = true
 			pass.failed = true
-			continue
 		}
-		if rest == 0 {
-			copy(t.pendingIdxDeletes[1:f+1], t.pendingIdxDeletes[:f])
-			t.pendingIdxDeletes[0] = pendingIdxDeleteBatch{}
-			t.pendingIdxDeletes = t.pendingIdxDeletes[1:]
-		}
-		n, _ := b.size()
-		left -= n
-		deleted = append(deleted, b.keys)
+	} else {
+		n, bytes := claimed.batch.size()
+		t.coldGate.keysDeleted.Add(uint64(n))
+		t.coldGate.pendingKeys.Add(-int64(n))
+		t.coldGate.pendingBytes.Add(-bytes)
+		deletedCount = n
 	}
 
-	var oldest uint64
-	for i := 0; i < len(t.pendingIdxDeletes) && i <= t.failedIdxDeletes; i++ {
-		if ep := t.pendingIdxDeletes[i].upToEpoch; oldest == 0 || ep < oldest {
-			oldest = ep
-		}
-	}
+	oldest := t.oldestPendingIdxDeleteEpochLocked()
 	if len(t.pendingIdxDeletes) == 0 {
 		t.pendingIdxDeletes = nil
 	}
-	t.releaseIdxMasksLocked(deleted, oldest)
-	t.hasPendingIdxDeletes.Store(len(t.pendingIdxDeletes) > 0)
+	if delErr == nil && len(claimed.batch.keys) > 0 {
+		t.releaseIdxMasksLocked(claimed.batch.keys, oldest)
+	}
+	t.hasPendingIdxDeletes.Store(len(t.pendingIdxDeletes) > 0 || t.idxDeleteInFlight > 0)
 	t.coldGate.oldestEpoch.Store(oldest)
 	t.clearIdxDeleteErrLocked()
-	return more()
+	return deletedCount
 }
 
 // liveColdTombSafeLSNLocked returns the lowest LSN of the records in cold
@@ -311,9 +361,9 @@ func (t *Table) liveColdTombSafeLSNLocked() uint64 {
 }
 
 // releaseIdxMasksLocked removes the masks of items whose last key was deleted.
-// an item with another queued key keeps the masks from oldest on.  caller
-// locks coldGateMu.
-func (t *Table) releaseIdxMasksLocked(deleted [][]ColdIndexDeleteKey, oldest uint64) {
+// an item with another queued or in-flight key keeps the masks from oldest on.
+// caller locks coldGateMu.
+func (t *Table) releaseIdxMasksLocked(deleted []ColdIndexDeleteKey, oldest uint64) {
 	if len(deleted) == 0 {
 		return
 	}
@@ -323,39 +373,104 @@ func (t *Table) releaseIdxMasksLocked(deleted [][]ColdIndexDeleteKey, oldest uin
 	t.coldPrefetchGen.Add(1)
 	t.pendingIdxRetiredMu.Lock()
 	defer t.pendingIdxRetiredMu.Unlock()
-	if len(t.pendingIdxDeletes) == 0 {
+	if len(t.pendingIdxDeletes) == 0 && t.idxDeleteInFlight == 0 {
 		// a map never returns its memory, so release it after a large backlog.
 		t.pendingIdxRetired = nil
 		return
 	}
-	for _, keys := range deleted {
-		for _, k := range keys {
-			it, ok := t.pendingIdxRetired[k.ItemIDHash]
-			if !ok {
-				continue
-			}
-			it.pending--
-			if it.pending <= 0 {
-				delete(t.pendingIdxRetired, k.ItemIDHash)
-				continue
-			}
-			live := it.masks[:0]
-			for _, m := range it.masks {
-				if m.upToEpoch >= oldest {
-					live = append(live, m)
-				}
-			}
-			it.masks = live
-			t.pendingIdxRetired[k.ItemIDHash] = it
+	for _, k := range deleted {
+		it, ok := t.pendingIdxRetired[k.ItemIDHash]
+		if !ok {
+			continue
 		}
+		it.pending--
+		if it.pending <= 0 {
+			delete(t.pendingIdxRetired, k.ItemIDHash)
+			continue
+		}
+		live := it.masks[:0]
+		for _, m := range it.masks {
+			if m.upToEpoch >= oldest {
+				live = append(live, m)
+			}
+		}
+		it.masks = live
+		t.pendingIdxRetired[k.ItemIDHash] = it
 	}
 }
 
-// drainPendingIdxDeletes deletes queued keys in steps and unlocks coldGateMu
-// after each step.  maxLocked limits the time with the lock, and maxTotal also
-// includes the waits for it.  it reports false when it stopped with keys left,
-// which stay queued for the next pass.  caller must not lock coldGateMu.
-func (t *Table) drainPendingIdxDeletes(ctx context.Context, maxLocked, maxTotal time.Duration) bool {
+// abortInFlightIdxDeleteOnPanicLocked restores in-flight counters, re-parks
+// claimed into pendingIdxDeletes (preserving failed/epoch ordering), updates
+// gauges, and signals idxDeleteCond if execColdIdxDeleteOffGate panics.
+// caller locks coldGateMu.
+func (t *Table) abortInFlightIdxDeleteOnPanicLocked(claimed *claimedIdxDelete) {
+	t.idxDeleteInFlight--
+	if claimed.fromFail {
+		t.idxDeleteFailedInFlight--
+	}
+	for i, ep := range t.idxDeleteInFlightEpochs {
+		if ep == claimed.batch.upToEpoch {
+			last := len(t.idxDeleteInFlightEpochs) - 1
+			t.idxDeleteInFlightEpochs[i] = t.idxDeleteInFlightEpochs[last]
+			t.idxDeleteInFlightEpochs = t.idxDeleteInFlightEpochs[:last]
+			break
+		}
+	}
+	claimed.batch.cloneSlices()
+	if claimed.fromFail {
+		t.pendingIdxDeletes = slices.Insert(t.pendingIdxDeletes, t.failedIdxDeletes, claimed.batch)
+		t.failedIdxDeletes++
+	} else {
+		at := len(t.pendingIdxDeletes)
+		for at > t.failedIdxDeletes && t.pendingIdxDeletes[at-1].upToEpoch > claimed.batch.upToEpoch {
+			at--
+		}
+		t.pendingIdxDeletes = slices.Insert(t.pendingIdxDeletes, at, claimed.batch)
+	}
+	oldest := t.oldestPendingIdxDeleteEpochLocked()
+	t.hasPendingIdxDeletes.Store(len(t.pendingIdxDeletes) > 0 || t.idxDeleteInFlight > 0)
+	t.coldGate.oldestEpoch.Store(oldest)
+	if t.idxDeleteInFlight == 0 {
+		t.idxDeleteCond.Broadcast()
+	}
+}
+
+// runClaimedIdxDelete executes a claimed batch strictly off coldGateMu and
+// re-acquires coldGateMu to finish accounting.  If the ColdIndex call panics,
+// the deferred cleanup restores in-flight state and broadcasts idxDeleteCond
+// so Close/RestoreFromCheckpoint can never deadlock.
+func (t *Table) runClaimedIdxDelete(pass *idxDeletePass, claimed *claimedIdxDelete) (deleted int, ioDur time.Duration) {
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		t.coldGateMu.Lock()
+		t.abortInFlightIdxDeleteOnPanicLocked(claimed)
+		t.coldGateMu.Unlock()
+	}()
+
+	ioStart := t.clock.MonoNow()
+	delErr := t.execColdIdxDeleteOffGate(&claimed.batch)
+	ioEnd := t.clock.MonoNow()
+	ioDur = max(0, ioEnd-ioStart)
+
+	// Unconditionally re-acquire coldGateMu (ignoring ctx cancel) so
+	// in-flight accounting, pendingIdxRetired masks, and idxDeleteCond
+	// are always completed cleanly.
+	t.coldGateMu.Lock()
+	deleted = t.finishIdxDeleteLocked(pass, claimed, delErr)
+	finished = true
+	return deleted, ioDur
+}
+
+// drainPendingIdxDeletes deletes queued keys in steps while keeping coldGateMu
+// unlocked across the cold index delete I/O so ClaimBatch refills and spills
+// never stall behind Pebble scans.  maxWork limits the active delete work
+// time in one pass, and maxTotal also includes lock-wait time.  it reports
+// false when it stopped with keys left, which stay queued for the next pass.
+// caller must not lock coldGateMu.
+func (t *Table) drainPendingIdxDeletes(ctx context.Context, maxWork, maxTotal time.Duration) bool {
 	if t.coldIdx == nil || !t.hasPendingIdxDeletes.Load() {
 		return true
 	}
@@ -371,36 +486,62 @@ func (t *Table) drainPendingIdxDeletes(ctx context.Context, maxLocked, maxTotal 
 	start := t.clock.MonoNow()
 	gen := t.restoreGen.Load()
 	var (
-		locked time.Duration
-		pass   idxDeletePass
+		work time.Duration
+		pass idxDeletePass
 	)
 	for {
 		if err := t.coldGateMu.LockContext(ctx); err != nil {
 			t.coldGate.budgetExhausted.Add(1)
 			return false
 		}
-		if t.closed.Load() || t.restoreGen.Load() != gen {
+		if t.closed.Load() || t.restoreGen.Load() != gen || t.idxDeleteDraining > 0 {
 			t.coldGateMu.Unlock()
 			return true
 		}
-		lockedAt := t.clock.MonoNow()
-		if lockedAt-start >= maxTotal {
+		if t.clock.MonoNow()-start >= maxTotal {
 			t.coldGateMu.Unlock()
 			t.coldGate.budgetExhausted.Add(1)
 			return false
 		}
-		more := t.deletePendingIdxStepLocked(&pass)
-		now := t.observeColdGate(ColdGateIndexDelete, lockedAt)
+
+		left := idxDeleteStepKeys
+		var stepWork time.Duration
+		for left > 0 && stepWork < idxDeleteStepLocked {
+			claimed, ok := t.claimNextIdxDeleteLocked(&pass, left)
+			if !ok {
+				break
+			}
+			t.coldGateMu.Unlock()
+
+			deleted, ioDur := t.runClaimedIdxDelete(&pass, &claimed)
+			stepWork += ioDur
+			left -= deleted
+			if t.closed.Load() || t.restoreGen.Load() != gen || t.idxDeleteDraining > 0 {
+				t.observeColdGateDuration(ColdGateIndexDelete, stepWork)
+				t.coldGateMu.Unlock()
+				return true
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+
+		more := t.hasMoreIdxDeleteWorkLocked(&pass)
+		t.observeColdGateDuration(ColdGateIndexDelete, stepWork)
 		t.coldGateMu.Unlock()
 		if !more {
 			return !pass.failed && pass.failedTried == 0
+		}
+		if ctx.Err() != nil || t.clock.MonoNow()-start >= maxTotal {
+			t.coldGate.budgetExhausted.Add(1)
+			return false
 		}
 		if hook := t.idxDeleteBetweenStepsHook.Load(); hook != nil && *hook != nil {
 			(*hook)()
 		}
 		sim.BuggifyYield("queue.idx_delete.between_steps")
-		locked += now - lockedAt
-		if locked >= maxLocked {
+		work += stepWork
+		if work >= maxWork {
 			t.coldGate.budgetExhausted.Add(1)
 			return false
 		}

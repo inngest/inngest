@@ -970,6 +970,11 @@ type Table struct {
 	pendingRunIdxDeleteBytes   int64                         // guarded by coldGateMu
 	failedIdxDeletes           int                           // guarded by coldGateMu; number of failed batches at the front of pendingIdxDeletes
 	runIdxDeleteFailed         bool                          // guarded by coldGateMu; pendingRunIdxDeletes contains a failed batch
+	idxDeleteCond              *sync.Cond                    // guarded by coldGateMu; signaled when idxDeleteInFlight reaches 0
+	idxDeleteInFlight          int                           // guarded by coldGateMu; off-gate cold index delete calls currently running
+	idxDeleteFailedInFlight    int                           // guarded by coldGateMu; subset of idxDeleteInFlight retrying failed batches
+	idxDeleteDraining          int                           // guarded by coldGateMu; lifecycle ops (Restore/Close) waiting for idxDeleteInFlight == 0
+	idxDeleteInFlightEpochs    []uint64                      // guarded by coldGateMu; upToEpoch for each in-flight off-gate delete
 	idxDeleteMaintBehind       atomic.Int32                  // MaintainCold passes in a row that stopped with keys left
 	coldPendingFinCursor       coldPendingFinalizeScanCursor // guarded by coldGateMu
 	coldIdxAbortedPruneGen     uint64                        // guarded by coldGateMu; bumped only when aborted epochs are pruned or reset
@@ -1356,6 +1361,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	t.maxStagedEpoch = 1
 	t.hotFinMinAtMS.Store(math.MaxInt64)
 	t.applyCond = sync.NewCond(&t.cmu)
+	t.idxDeleteCond = sync.NewCond(&t.coldGateMu)
 	t.stageExit = sync.NewCond(&t.omu)
 	t.stageFloorMin.Store(math.MaxUint64)
 	t.nextLeaseToken.Store(o.LeaseTokenPrefix)
@@ -2912,9 +2918,12 @@ func (t *Table) Close() error {
 		t.followerPrefetch.waitStopped()
 	}
 
-	// Acquire coldGateMu -> cmu so any in-flight off-cmu spill/refill completes
-	// before teardown.
+	// Acquire coldGateMu -> cmu so any in-flight off-cmu spill/refill and
+	// off-gate cold index deletes complete before teardown.
 	t.coldGateMu.Lock()
+	t.idxDeleteDraining++
+	t.waitIdxDeletesQuiescedLocked()
+	t.idxDeleteDraining--
 	t.cmu.Lock()
 	t.qmu.Lock()
 	t.omu.Lock()

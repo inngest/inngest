@@ -930,9 +930,16 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 
 	// Acquire coldGateMu (rank 17) before cmu (rank 18) so any in-flight
 	// off-cmu cold spill/refill completes before DRAM state is wiped, and so
-	// Aux ColdIndex cut validation runs strictly OFF cmu.
+	// Aux ColdIndex cut validation runs strictly OFF cmu. Wait for any in-flight
+	// off-gate cold index deletes to finish before wiping or restoring epochs.
 	t.coldGateMu.Lock()
 	defer t.coldGateMu.Unlock()
+	t.idxDeleteDraining++
+	defer func() {
+		t.idxDeleteDraining--
+		t.idxDeleteCond.Broadcast()
+	}()
+	t.waitIdxDeletesQuiescedLocked()
 
 	// Pre-validate Aux ColdIndex compatibility when restoring a checkpoint
 	// containing evicted cold pointers or Pebble-backed shallow cold FIFO

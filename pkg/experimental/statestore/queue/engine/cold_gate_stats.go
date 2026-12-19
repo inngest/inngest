@@ -39,7 +39,8 @@ const (
 	// ColdGateRecycle is the time one checkpoint recycles the cold blocks that
 	// it freed.  coldGateMu is unlocked during it.
 	ColdGateRecycle
-	// ColdGateIndexDelete is the time one batch of index deletes keeps the lock.
+	// ColdGateIndexDelete is the time one batch of index deletes runs.
+	// coldGateMu is unlocked during the cold index delete I/O.
 	ColdGateIndexDelete
 	// ColdGateMaintain is the full time one MaintainCold pass keeps the lock.
 	ColdGateMaintain
@@ -166,7 +167,19 @@ type coldGateRecorder struct {
 // consecutive phases can share one clock read.
 func (t *Table) observeColdGate(phase ColdGatePhase, start time.Duration) time.Duration {
 	now := t.clock.MonoNow()
-	d := max(0, now-start)
+	t.observeColdGateDurationAt(phase, now, max(0, now-start))
+	return now
+}
+
+// observeColdGateDuration records an explicit duration d for phase at the
+// current clock timestamp and returns that timestamp.
+func (t *Table) observeColdGateDuration(phase ColdGatePhase, d time.Duration) time.Duration {
+	now := t.clock.MonoNow()
+	t.observeColdGateDurationAt(phase, now, max(0, d))
+	return now
+}
+
+func (t *Table) observeColdGateDurationAt(phase ColdGatePhase, now, d time.Duration) {
 	r := &t.coldGate.phases[phase]
 	r.mu.Lock()
 	r.rotateLocked(now)
@@ -174,7 +187,6 @@ func (t *Table) observeColdGate(phase ColdGatePhase, start time.Duration) time.D
 	r.total += d
 	r.curMax = max(r.curMax, d)
 	r.mu.Unlock()
-	return now
 }
 
 // ColdGateStats returns the current counters without locking coldGateMu.

@@ -199,6 +199,73 @@ func BenchmarkColdIndexV1_LookupByItem(b *testing.B) {
 	})
 }
 
+// BenchmarkColdIndexV1_DeleteKeys measures flushed-SST DeleteKeys latency and
+// allocations over 512 keys in random order (with MaxMutLSN > 0, matching the
+// production post-checkpoint retirement drain).
+func BenchmarkColdIndexV1_DeleteKeys(b *testing.B) {
+	const (
+		totalItems = 16_384
+		batchSize  = 512
+	)
+	entries := make([]ColdIndexEntry, totalItems)
+	allDelKeys := make([]ColdIndexDeleteKey, totalItems)
+	for i := range entries {
+		entries[i] = makeBenchColdEntry(uint64(i + 1))
+		allDelKeys[i] = ColdIndexDeleteKey{
+			ItemIDHash: entries[i].ItemIDHash,
+			GroupID:    entries[i].GroupID,
+			MaxMutLSN:  entries[i].MutLSN,
+		}
+	}
+
+	for _, chunkSize := range []int{32, 256, 512} {
+		b.Run(fmt.Sprintf("PebbleMemFS/512keys_chunk=%d", chunkSize), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				cache := pebble.NewCache(32 << 20)
+				idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+					Dir:           "/coldidx-del",
+					FS:            vfs.NewMem(),
+					Cache:         cache,
+					MemTableBytes: 4 << 20,
+				})
+				if err != nil {
+					cache.Unref()
+					b.Fatalf("OpenPebbleColdIndex: %v", err)
+				}
+				for off := 0; off < totalItems; off += 512 {
+					end := min(off+512, totalItems)
+					if err := idx.PutBatch(uint64(off/512+1), entries[off:end]); err != nil {
+						b.Fatalf("PutBatch: %v", err)
+					}
+				}
+				maxEp := idx.MaxWrittenEpoch()
+				if err := idx.Flush(context.Background()); err != nil {
+					b.Fatalf("Flush: %v", err)
+				}
+
+				// Pick 512 keys spread across the full flushed keyspace.
+				delBatch := make([]ColdIndexDeleteKey, batchSize)
+				for j := range delBatch {
+					delBatch[j] = allDelKeys[(j*31)%totalItems]
+				}
+
+				b.StartTimer()
+				for off := 0; off < len(delBatch); off += chunkSize {
+					end := min(off+chunkSize, len(delBatch))
+					if err := idx.DeleteKeys(maxEp, delBatch[off:end]); err != nil {
+						b.Fatalf("DeleteKeys: %v", err)
+					}
+				}
+				b.StopTimer()
+				_ = idx.Close()
+				cache.Unref()
+			}
+		})
+	}
+}
+
 // BenchmarkColdIndexV1_ScrubStep measures a full scrub pass over 4,000 items
 // (half dead/deleted, half live) in PebbleMemFS.
 func BenchmarkColdIndexV1_ScrubStep(b *testing.B) {

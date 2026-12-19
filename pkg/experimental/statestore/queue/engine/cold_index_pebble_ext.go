@@ -2,10 +2,12 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -869,7 +871,8 @@ func (p *PebbleColdIndex) DeletePointerMetaKeys(maxSpillEpoch uint64, refs []Col
 
 // DeleteShallowFIFOKeys physically removes 'q' records with
 // spillEpoch <= maxSpillEpoch (respecting MaxMutLSN against effectiveMutLSN)
-// without modifying MaxWrittenEpoch.
+// without modifying MaxWrittenEpoch. Releases p.mu during Pebble scans via
+// activeIO and scans in sorted (PointerHash, Lane, AtMS, ItemIDHash) order.
 func (p *PebbleColdIndex) DeleteShallowFIFOKeys(maxSpillEpoch uint64, keys []ShallowFIFOKey) error {
 	for i := range keys {
 		if err := validateShallowFIFOKey(&keys[i]); err != nil {
@@ -878,28 +881,93 @@ func (p *PebbleColdIndex) DeleteShallowFIFOKeys(maxSpillEpoch uint64, keys []Sha
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed || p.db == nil {
+		p.mu.Unlock()
 		return ErrColdIndexClosed
 	}
 	if maxSpillEpoch == 0 || len(keys) == 0 {
+		p.mu.Unlock()
 		return nil
 	}
+	db := p.db
+	p.activeIO++
+	p.mu.Unlock()
 
-	it, err := p.db.NewIter(&coldIdxIterOptions)
+	activeIODecremented := false
+	defer func() {
+		if activeIODecremented {
+			return
+		}
+		p.mu.Lock()
+		p.activeIO--
+		if p.activeIO == 0 {
+			p.ioCond.Broadcast()
+		}
+		p.mu.Unlock()
+	}()
+
+	it, err := db.NewIter(&coldIdxIterOptions)
 	if err != nil {
 		return err
 	}
+	iterClosed := false
+	defer func() {
+		if !iterClosed {
+			_ = it.Close()
+		}
+	}()
 
-	b := p.batch
-	b.Reset()
-	defer b.Reset()
+	batchClosed := false
+	b := db.NewBatch()
+	defer func() {
+		if !batchClosed {
+			_ = b.Close()
+		}
+	}()
+
+	var stackOrder [512]int
+	var order []int
+	if len(keys) <= len(stackOrder) {
+		order = stackOrder[:len(keys)]
+	} else {
+		order = make([]int, len(keys))
+	}
+	for i := range order {
+		order[i] = i
+	}
+	if len(order) > 1 {
+		slices.SortFunc(order, func(a, b int) int {
+			ka, kb := &keys[a], &keys[b]
+			if c := bytes.Compare(ka.PointerHash[:], kb.PointerHash[:]); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(ka.Lane, kb.Lane); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(ka.AtMS, kb.AtMS); c != 0 {
+				return c
+			}
+			return bytes.Compare(ka.ItemIDHash[:], kb.ItemIDHash[:])
+		})
+	}
 
 	var seekKey [coldIdxQueueKeyLen]byte
 	var iterErr error
 
-	for i := range keys {
-		k := &keys[i]
+	for i := 0; i < len(order) && iterErr == nil; {
+		k := keys[order[i]]
+		maxMut := k.MaxMutLSN
+		j := i + 1
+		for j < len(order) {
+			next := &keys[order[j]]
+			if next.PointerHash != k.PointerHash || next.Lane != k.Lane || next.AtMS != k.AtMS || next.ItemIDHash != k.ItemIDHash {
+				break
+			}
+			maxMut = mergeColdIdxDeleteMaxMutLSN(maxMut, next.MaxMutLSN)
+			j++
+		}
+		i = j
+
 		encodeColdIdxQueueKey(&seekKey, k.PointerHash, k.Lane, k.AtMS, k.ItemIDHash, maxSpillEpoch)
 		for ok := it.SeekPrefixGE(seekKey[:]); ok; ok = it.Next() {
 			pk := it.Key()
@@ -912,7 +980,7 @@ func (p *PebbleColdIndex) DeleteShallowFIFOKeys(maxSpillEpoch uint64, keys []Sha
 			}
 			ep := ^binary.BigEndian.Uint64(pk[42:50])
 			if ep <= maxSpillEpoch {
-				if k.MaxMutLSN > 0 {
+				if maxMut > 0 {
 					val, valErr := it.ValueAndErr()
 					if valErr != nil {
 						iterErr = valErr
@@ -925,10 +993,10 @@ func (p *PebbleColdIndex) DeleteShallowFIFOKeys(maxSpillEpoch uint64, keys []Sha
 					}
 					if isDel {
 						// Never let a narrow physical delete strip a broader (or delete-all) marker.
-						if delMaxMut == 0 || delMaxMut > k.MaxMutLSN {
+						if delMaxMut == 0 || delMaxMut > maxMut {
 							continue
 						}
-					} else if effectiveColdItemMutLSN(qItem.Item.EnqueueLSN, qItem.Item.LastMutLSN) > k.MaxMutLSN {
+					} else if effectiveColdItemMutLSN(qItem.Item.EnqueueLSN, qItem.Item.LastMutLSN) > maxMut {
 						continue
 					}
 				}
@@ -941,11 +1009,9 @@ func (p *PebbleColdIndex) DeleteShallowFIFOKeys(maxSpillEpoch uint64, keys []Sha
 		if iterErr == nil {
 			iterErr = it.Error()
 		}
-		if iterErr != nil {
-			break
-		}
 	}
 
+	iterClosed = true
 	closeErr := it.Close()
 	if iterErr != nil {
 		return iterErr
@@ -956,11 +1022,25 @@ func (p *PebbleColdIndex) DeleteShallowFIFOKeys(maxSpillEpoch uint64, keys []Sha
 	if b.Empty() {
 		return nil
 	}
-	if err := p.db.Apply(b, pebble.NoSync); err != nil {
-		return err
+
+	p.mu.Lock()
+	var applyErr error
+	if p.closed || p.db != db {
+		applyErr = ErrColdIndexClosed
+	} else if err := db.Apply(b, pebble.NoSync); err != nil {
+		applyErr = err
+	} else {
+		p.writeSeq++
 	}
-	p.writeSeq++
-	return nil
+	batchClosed = true
+	_ = b.Close()
+	p.activeIO--
+	if p.activeIO == 0 {
+		p.ioCond.Broadcast()
+	}
+	activeIODecremented = true
+	p.mu.Unlock()
+	return applyErr
 }
 
 func resolvePebblePtrMetaWithIter(it *pebble.Iterator, seekKey *[coldIdxPtrKeyLen]byte, scopeL4 [16]byte, ptrHash coldqueue.PointerHash, maxValidEpoch uint64, aborted []EpochRange) (ColdPointerMeta, bool, error) {
@@ -1563,30 +1643,84 @@ func resolvePebblePointerKeyWithIterBudgeted(
 }
 
 // DeleteReadyKeys physically removes 's' and 'r' records with
-// spillEpoch <= maxEpoch without modifying MaxWrittenEpoch.
+// spillEpoch <= maxEpoch without modifying MaxWrittenEpoch. Releases p.mu
+// during Pebble scans via activeIO and scans keys in sorted order.
 func (p *PebbleColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPtrKey, scopeKeys []ColdReadyScopeKey) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed || p.db == nil {
+		p.mu.Unlock()
 		return ErrColdIndexClosed
 	}
 	if maxEpoch == 0 || (len(ptrKeys) == 0 && len(scopeKeys) == 0) {
+		p.mu.Unlock()
 		return nil
 	}
+	db := p.db
+	p.activeIO++
+	p.mu.Unlock()
 
-	b := p.batch
-	b.Reset()
-	defer b.Reset()
+	activeIODecremented := false
+	defer func() {
+		if activeIODecremented {
+			return
+		}
+		p.mu.Lock()
+		p.activeIO--
+		if p.activeIO == 0 {
+			p.ioCond.Broadcast()
+		}
+		p.mu.Unlock()
+	}()
+
+	batchClosed := false
+	b := db.NewBatch()
+	defer func() {
+		if !batchClosed {
+			_ = b.Close()
+		}
+	}()
 
 	if len(ptrKeys) > 0 {
-		it, err := p.db.NewIter(&coldIdxIterOptions)
+		var stackOrder [512]int
+		var order []int
+		if len(ptrKeys) <= len(stackOrder) {
+			order = stackOrder[:len(ptrKeys)]
+		} else {
+			order = make([]int, len(ptrKeys))
+		}
+		for i := range order {
+			order[i] = i
+		}
+		if len(order) > 1 {
+			slices.SortFunc(order, func(a, b int) int {
+				ka, kb := &ptrKeys[a], &ptrKeys[b]
+				if c := bytes.Compare(ka.ScopeL4[:], kb.ScopeL4[:]); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(ka.MinAtMS, kb.MinAtMS); c != 0 {
+					return c
+				}
+				return bytes.Compare(ka.PointerHash[:], kb.PointerHash[:])
+			})
+		}
+
+		it, err := db.NewIter(&coldIdxIterOptions)
 		if err != nil {
 			return err
 		}
+		ptrIterClosed := false
+		defer func() {
+			if !ptrIterClosed {
+				_ = it.Close()
+			}
+		}()
 		var seekPtr [coldIdxReadyPtrKeyLen]byte
 		var iterErr error
-		for i := range ptrKeys {
-			k := &ptrKeys[i]
+		for i := range order {
+			k := &ptrKeys[order[i]]
+			if i > 0 && *k == ptrKeys[order[i-1]] {
+				continue
+			}
 			encodeColdIdxReadyPtrKey(&seekPtr, k.ScopeL4, k.MinAtMS, k.PointerHash, maxEpoch)
 			for ok := it.SeekPrefixGE(seekPtr[:]); ok; ok = it.Next() {
 				pk := it.Key()
@@ -1612,6 +1746,7 @@ func (p *PebbleColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPt
 				break
 			}
 		}
+		ptrIterClosed = true
 		closeErr := it.Close()
 		if iterErr != nil {
 			return iterErr
@@ -1622,19 +1757,48 @@ func (p *PebbleColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPt
 	}
 
 	if len(scopeKeys) > 0 {
+		var stackOrder [512]int
+		var order []int
+		if len(scopeKeys) <= len(stackOrder) {
+			order = stackOrder[:len(scopeKeys)]
+		} else {
+			order = make([]int, len(scopeKeys))
+		}
+		for i := range order {
+			order[i] = i
+		}
+		if len(order) > 1 {
+			slices.SortFunc(order, func(a, b int) int {
+				ka, kb := &scopeKeys[a], &scopeKeys[b]
+				if c := cmp.Compare(ka.MinAtMS, kb.MinAtMS); c != 0 {
+					return c
+				}
+				return bytes.Compare(ka.ScopeL4[:], kb.ScopeL4[:])
+			})
+		}
+
 		// Ready-scope keys ('r') are unprefixed (Split returns len(key)), so
 		// use a bounded range iterator with SeekGE rather than SeekPrefixGE.
-		rIt, err := p.db.NewIter(&pebble.IterOptions{
+		rIt, err := db.NewIter(&pebble.IterOptions{
 			LowerBound: []byte{coldIdxPrefixReadyScope},
 			UpperBound: []byte{coldIdxPrefixReadyScope + 1},
 		})
 		if err != nil {
 			return err
 		}
+		scopeIterClosed := false
+		defer func() {
+			if !scopeIterClosed {
+				_ = rIt.Close()
+			}
+		}()
 		var seekScope [coldIdxReadyScopeKeyLen]byte
 		var iterErr error
-		for i := range scopeKeys {
-			k := &scopeKeys[i]
+		for i := range order {
+			k := &scopeKeys[order[i]]
+			if i > 0 && *k == scopeKeys[order[i-1]] {
+				continue
+			}
 			encodeColdIdxReadyScopeKey(&seekScope, k.MinAtMS, k.ScopeL4, maxEpoch)
 			for ok := rIt.SeekGE(seekScope[:]); ok; ok = rIt.Next() {
 				pk := rIt.Key()
@@ -1660,6 +1824,7 @@ func (p *PebbleColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPt
 				break
 			}
 		}
+		scopeIterClosed = true
 		closeErr := rIt.Close()
 		if iterErr != nil {
 			return iterErr
@@ -1672,11 +1837,25 @@ func (p *PebbleColdIndex) DeleteReadyKeys(maxEpoch uint64, ptrKeys []ColdReadyPt
 	if b.Empty() {
 		return nil
 	}
-	if err := p.db.Apply(b, pebble.NoSync); err != nil {
-		return err
+
+	p.mu.Lock()
+	var applyErr error
+	if p.closed || p.db != db {
+		applyErr = ErrColdIndexClosed
+	} else if err := db.Apply(b, pebble.NoSync); err != nil {
+		applyErr = err
+	} else {
+		p.writeSeq++
 	}
-	p.writeSeq++
-	return nil
+	batchClosed = true
+	_ = b.Close()
+	p.activeIO--
+	if p.activeIO == 0 {
+		p.ioCond.Broadcast()
+	}
+	activeIODecremented = true
+	p.mu.Unlock()
+	return applyErr
 }
 
 // ScanReadyPointersByScope returns live 's' entries for opts.ScopeL4 in
