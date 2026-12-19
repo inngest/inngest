@@ -592,3 +592,60 @@ func TestSeenRingCheckpointKeyOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestSeenRing_LastPrunedMinKeyFastPathAndResets(t *testing.T) {
+	r := newSeenRing()
+	k1 := coldqueue.ItemKeyFromUint64(1)
+	k2 := coldqueue.ItemKeyFromUint64(2)
+	k3 := coldqueue.ItemKeyFromUint64(3)
+
+	// Add in minute 3 (nowSec=180, expSec=210 -> mk=3).
+	r.Add(k1, 210, 180)
+	if got := r.lastPrunedMinKey.Load(); got != 3 {
+		t.Fatalf("lastPrunedMinKey after first Add = %d, want 3", got)
+	}
+	// Same-second / same-minute Prune fast-path keeps k1 intact and advances maxSeenSec.
+	r.Prune(180)
+	r.Prune(200)
+	if !r.Contains(k1, 200) || r.Len() != 1 {
+		t.Fatalf("k1 prematurely pruned at t=200")
+	}
+	if _, maxSec := r.Snapshot(); maxSec != 200 {
+		t.Fatalf("maxSeenSec = %d, want 200", maxSec)
+	}
+
+	// Out-of-order Add into an earlier minute bucket (mk=2 < lastPrunedMinKey=3)
+	// must clamp lastPrunedMinKey down so subsequent Prune(200) reclaims mk=2.
+	r.Add(k2, 150, 140)
+	if got := r.lastPrunedMinKey.Load(); got != 2 {
+		t.Fatalf("lastPrunedMinKey after out-of-order Add = %d, want 2", got)
+	}
+	r.Prune(200)
+	if r.Contains(k2, 140) {
+		t.Fatal("out-of-order bucket mk=2 was not pruned by Prune(200)")
+	}
+	if !r.Contains(k1, 200) || r.lastPrunedMinKey.Load() != 3 {
+		t.Fatalf("expected k1 retained and lastPrunedMinKey=3, got len=%d lastMK=%d", r.Len(), r.lastPrunedMinKey.Load())
+	}
+
+	// Restore resets lastPrunedMinKey to 0 so a restored expired bucket is pruned on next Prune.
+	r2 := newSeenRing()
+	r2.Restore([]seenRingEntry{
+		{ItemIDHash: k2, ExpSec: 150}, // mk=2 (< 200/60=3)
+		{ItemIDHash: k3, ExpSec: 250}, // mk=4
+	}, 200)
+	if got := r2.lastPrunedMinKey.Load(); got != 0 {
+		t.Fatalf("lastPrunedMinKey after Restore = %d, want 0", got)
+	}
+	r2.Prune(200)
+	if r2.Contains(k2, 140) || !r2.Contains(k3, 200) || r2.Len() != 1 {
+		t.Fatalf("Prune(200) after Restore failed to drop stale mk=2: len=%d", r2.Len())
+	}
+
+	// Clear resets lastPrunedMinKey and maxSeenSecAtomic.
+	r2.Clear()
+	if r2.lastPrunedMinKey.Load() != 0 || r2.maxSeenSecAtomic.Load() != 0 || r2.nonEmpty.Load() {
+		t.Fatalf("Clear did not reset atomic metadata: lastMK=%d maxSec=%d nonEmpty=%v",
+			r2.lastPrunedMinKey.Load(), r2.maxSeenSecAtomic.Load(), r2.nonEmpty.Load())
+	}
+}

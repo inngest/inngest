@@ -294,23 +294,23 @@ func makeHotspotScopeID(i int) [16]byte {
 
 // TestTelemetry_O1IdleGroupEviction_1500ActiveGroups verifies that once
 // maxSketchGroups (1,024) groups are all active (backlog > 0), extra groups
-// fail fast in O(1) without walking a 1,024-node list, and once a group drains
-// to backlog == 0 it immediately becomes the O(1) eviction victim and is reused
-// in-place with zero allocations.
+// fail fast in O(1) without walking an idle list, and once a group drains
+// to backlog == 0 it immediately becomes an O(1) eviction victim and is reused
+// in-place (even across shards) with zero allocations.
 func TestTelemetry_O1IdleGroupEviction_1500ActiveGroups(t *testing.T) {
 	tt := newTelemetryTracker()
 	nowMS := int64(1_700_000_000_000)
 
-	// Populate 1,024 active groups (backlog = 1).
+	// Populate 1,024 active groups (backlog = 1): zero groups dropped across 16 shards.
 	for i := 0; i < maxSketchGroups; i++ {
 		sc := makeHotspotScopeID(i)
 		tt.UpdateBucketDepth(sc, 0, 1)
 	}
-	if len(tt.groups) != maxSketchGroups {
-		t.Fatalf("groups len = %d, want %d", len(tt.groups), maxSketchGroups)
+	if got := tt.groupCount(); got != maxSketchGroups {
+		t.Fatalf("groups len = %d, want %d", got, maxSketchGroups)
 	}
-	if tt.idleGroupTail != nil || tt.idleGroupHead != nil {
-		t.Fatal("expected empty idle group list when all 1,024 groups have backlog > 0")
+	if tt.totalIdleGroups.Load() != 0 {
+		t.Fatalf("expected 0 idle groups when all 1,024 groups have backlog > 0, got %d", tt.totalIdleGroups.Load())
 	}
 
 	// Touch 476 additional groups (total 1,500 functions): must stay O(1) and bounded.
@@ -322,32 +322,34 @@ func TestTelemetry_O1IdleGroupEviction_1500ActiveGroups(t *testing.T) {
 		tt.RecordEnqueue(nowMS, ptr, uint64(i), nil)
 	}
 	elapsed := time.Since(start)
-	if len(tt.groups) != maxSketchGroups {
-		t.Fatalf("groups len grew to %d, want %d", len(tt.groups), maxSketchGroups)
+	if got := tt.groupCount(); got != maxSketchGroups {
+		t.Fatalf("groups len grew to %d, want %d", got, maxSketchGroups)
 	}
-	// 476 iterations of UpdateBucketDepth + RecordEnqueue must take << 20ms even under -race.
 	if elapsed > 100*time.Millisecond {
 		t.Fatalf("476 active-overflow group updates took %v (expected O(1) fast fail)", elapsed)
 	}
 
-	// Drain group 0 to backlog == 0 -> immediately becomes idleGroupTail and is reused in-place.
+	// Drain group 0 to backlog == 0 -> immediately becomes idleGroupTail on its
+	// shard and is reused in-place by scNew (even if scNew hashes to another shard).
 	sc0 := makeHotspotScopeID(0)
+	s0 := tt.shardOf(sc0)
 	tt.UpdateBucketDepth(sc0, 1, 0)
-	if tt.idleGroupTail == nil || tt.idleGroupTail.scope != sc0 {
+	if s0.idleGroupTail == nil || s0.idleGroupTail.scope != sc0 {
 		t.Fatalf("expected group 0 at idleGroupTail after draining to backlog 0")
 	}
-	victimPtr := tt.idleGroupTail
+	victimPtr := s0.idleGroupTail
 
 	scNew := makeHotspotScopeID(9999)
 	tt.UpdateBucketDepth(scNew, 0, 1)
-	if _, stillZero := tt.groups[sc0]; stillZero {
+	if _, stillZero := s0.groups[sc0]; stillZero {
 		t.Fatal("expected idle group 0 to be evicted")
 	}
-	if got := tt.groups[scNew]; got != victimPtr {
+	sNew := tt.shardOf(scNew)
+	if got := sNew.groups[scNew]; got != victimPtr {
 		t.Fatalf("expected evicted groupSketch to be reused in-place (%p != %p)", got, victimPtr)
 	}
-	if tt.idleGroupTail != nil {
-		t.Fatal("expected idleGroupTail == nil after reused group became active")
+	if tt.totalIdleGroups.Load() != 0 {
+		t.Fatalf("expected 0 idle groups after reused group became active, got %d", tt.totalIdleGroups.Load())
 	}
 }
 
@@ -423,6 +425,9 @@ func TestTelemetrySnapshot_1024GroupsOffLockFast(t *testing.T) {
 			tbl.telemetry.RecordEnqueue(nowMS, ptr, queue.HashItemID([]byte(fmt.Sprintf("g%d-k%d", i, k))).Hash64(), nil)
 		}
 	}
+	if got := tbl.telemetry.groupCount(); got != maxSketchGroups {
+		t.Fatalf("expected all %d groups retained without drops, got %d", maxSketchGroups, got)
+	}
 
 	// Measure max lock stall experienced by a concurrent foreground writer
 	// calling UpdateBucketDepth while TelemetrySnapshot runs on 1,024 dirty groups.
@@ -440,8 +445,9 @@ func TestTelemetrySnapshot_1024GroupsOffLockFast(t *testing.T) {
 			default:
 			}
 			t0 := time.Now()
-			tbl.telemetry.mu.Lock()
-			tbl.telemetry.mu.Unlock()
+			s := tbl.telemetry.shardOf(sc)
+			s.mu.Lock()
+			s.mu.Unlock()
 			w := time.Since(t0).Nanoseconds()
 			for {
 				cur := maxWaitNS.Load()
@@ -491,13 +497,16 @@ func BenchmarkTelemetrySnapshot_1024Groups(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		// Mark all 1,024 groups dirty every iteration to benchmark worst-case dirty snapshot.
-		tbl.telemetry.mu.Lock()
-		for _, gs := range tbl.telemetry.groups {
-			gs.estDirty = true
-			gs.hllGen++
+		// Mark all groups dirty every iteration to benchmark worst-case dirty snapshot.
+		for si := range tbl.telemetry.shards {
+			s := &tbl.telemetry.shards[si]
+			s.mu.Lock()
+			for _, gs := range s.groups {
+				gs.estDirty = true
+				gs.hllGen++
+			}
+			s.mu.Unlock()
 		}
-		tbl.telemetry.mu.Unlock()
 		_ = tbl.TelemetrySnapshot(nowMS, queue.TopKOptions{TopN: 10})
 	}
 }

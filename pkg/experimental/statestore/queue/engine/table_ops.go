@@ -598,34 +598,25 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	var refilledHeadID queue.ItemKey
 	if t.cold != nil {
 		kHot := t.AdaptiveKHot()
-		ptrHash := req.Pointer.PointerHash()
-		coldWM0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
-		coldWM1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
-		st.mu.Lock()
-		ps := st.ptrs[req.Pointer]
 		needRefill := false
 		refillStrict := req.Sequential
-		if ps != nil {
-			refillStrict = refillStrict || ps.sequential
-		}
-		if ps != nil && ps.inTransitCount > 0 {
-			// Always drain pending inTransitCold items (e.g. preserved after
-			// an earlier arena-full refill + failed re-append) into HeadWindow.
-			needRefill = true
-		} else if ps != nil && ps.coldCount > ps.coldWheelCount {
-			// a refill pops only the cold FIFO.  PromoteDue moves cold wheel
-			// items out of the wheel when they come due.
+		needWatermarkCheck := false
+
+		shouldRefillWithWMLocked := func(ps *pointerState, coldWM0, coldWM1 int64) bool {
 			coldMinWM := min(coldWM0, ps.effectiveNormalWatermarkMS(coldWM1))
 			floor := min(ps.hw.coldFloorMS, coldMinWM)
 			head, hasHead := t.peekMinUnreservedLocked(ps)
 			unresHWLen := int(t.unreservedHotLenLocked(ps))
 			if unresHWLen < kHot/2 || unresHWLen < req.MaxItems {
-				needRefill = true
-			} else if hasHead && coldMinWM < head.AtMS {
-				needRefill = true
-			} else if refillStrict && ps.coldCount > ps.coldWheelCount && (!hasHead || (floor != coldqueue.EmptyWatermarkMS && floor <= head.AtMS)) {
-				needRefill = true
-			} else if floor <= claimCutoffMS {
+				return true
+			}
+			if hasHead && coldMinWM < head.AtMS {
+				return true
+			}
+			if refillStrict && (!hasHead || (floor != coldqueue.EmptyWatermarkMS && floor <= head.AtMS)) {
+				return true
+			}
+			if floor <= claimCutoffMS {
 				// Priority Flood Guard: if cold has items at or earlier than the
 				// claim cutoff, ensure HeadWindow contains at least req.MaxItems
 				// strictly earlier than floor before claiming without refill.
@@ -641,11 +632,57 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 					return beforeCold < req.MaxItems
 				})
 				if beforeCold < req.MaxItems {
+					return true
+				}
+			}
+			return false
+		}
+
+		// Cheap stripe pre-check before touching ODirectFIFOWheelStore.mu:
+		// skip ColdWatermarkMS completely when the pointer has no ColdFIFO
+		// items (hot-only or coldWheel-only), when inTransit / low-HW already
+		// mandate a refill, or when ColdFIFO lives in ColdStorageTierPebble
+		// (ODirect FIFO is empty on shallow-tier pointers, so coldFloorMS is exact).
+		st.mu.Lock()
+		ps := st.ptrs[req.Pointer]
+		if ps != nil {
+			refillStrict = refillStrict || ps.sequential
+			if ps.inTransitCount > 0 {
+				// Always drain pending inTransitCold items (e.g. preserved after
+				// an earlier arena-full refill + failed re-append) into HeadWindow.
+				needRefill = true
+			} else if ps.coldCount > ps.coldWheelCount {
+				// a refill pops only the cold FIFO.  PromoteDue moves cold wheel
+				// items out of the wheel when they come due.
+				unresHWLen := int(t.unreservedHotLenLocked(ps))
+				if unresHWLen < kHot/2 || unresHWLen < req.MaxItems {
 					needRefill = true
+				} else if ps.coldStorageTier == ColdStorageTierPebble {
+					needRefill = shouldRefillWithWMLocked(ps, coldqueue.EmptyWatermarkMS, coldqueue.EmptyWatermarkMS)
+				} else {
+					needWatermarkCheck = true
 				}
 			}
 		}
 		st.mu.Unlock()
+
+		if needWatermarkCheck {
+			ptrHash := req.Pointer.PointerHash()
+			coldWM0 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LanePriority)
+			coldWM1 := t.cold.ColdWatermarkMS(t.vshard, ptrHash, coldqueue.LaneNormal)
+
+			st.mu.Lock()
+			ps = st.ptrs[req.Pointer]
+			if ps != nil {
+				refillStrict = req.Sequential || ps.sequential
+				if ps.inTransitCount > 0 {
+					needRefill = true
+				} else if ps.coldCount > ps.coldWheelCount {
+					needRefill = shouldRefillWithWMLocked(ps, coldWM0, coldWM1)
+				}
+			}
+			st.mu.Unlock()
+		}
 		if needRefill {
 			if err := t.refillPointerFromColdOpts(ctx, req.Pointer, kHot, req.MaxItems, refillStrict); err != nil {
 				return queue.ClaimBatchResp{}, err

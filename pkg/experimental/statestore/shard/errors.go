@@ -333,6 +333,7 @@ func isBuiltinRuntimeControl(err error) bool {
 		errors.Is(err, ErrSuffixAlreadyApplied) ||
 		errors.Is(err, wal.ErrWALClosed) ||
 		errors.Is(err, wal.ErrReplayLimit) ||
+		errors.Is(err, wal.ErrReplayPaused) ||
 		errors.Is(err, wal.ErrStaleTerm)
 }
 

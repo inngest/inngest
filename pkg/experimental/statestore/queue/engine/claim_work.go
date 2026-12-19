@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"container/heap"
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +34,33 @@ type claimWorkReplayEntry struct {
 	expiresAtMS int64
 	sizeBytes   int64
 	prev, next  *claimWorkReplayEntry
+	heapIdx     int // index in ClaimWorkReplayCache.expHeap (-1 when unlinked)
+}
+
+type claimWorkExpiryHeap []*claimWorkReplayEntry
+
+func (h claimWorkExpiryHeap) Len() int { return len(h) }
+func (h claimWorkExpiryHeap) Less(i, j int) bool {
+	return h[i].expiresAtMS < h[j].expiresAtMS
+}
+func (h claimWorkExpiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIdx = i
+	h[j].heapIdx = j
+}
+func (h *claimWorkExpiryHeap) Push(x any) {
+	e := x.(*claimWorkReplayEntry)
+	e.heapIdx = len(*h)
+	*h = append(*h, e)
+}
+func (h *claimWorkExpiryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	e := old[n-1]
+	old[n-1] = nil
+	e.heapIdx = -1
+	*h = old[:n-1]
+	return e
 }
 
 // ClaimWorkReplayCache is a bounded, thread-safe, primary-local cache of recent
@@ -43,11 +72,14 @@ type claimWorkReplayEntry struct {
 // ErrMutationOutcomeUnknown or lost replies while avoiding returning
 // near-expired leases.
 //
-// Locking rule: ClaimWorkReplayCache.mu is a standalone leaf mutex and must
+// Locking rule: ClaimWorkReplayCache.mu is a standalone leaf RWMutex and must
 // never be acquired while using any Table, Shard, or ReadyHub lock.
 type ClaimWorkReplayCache struct {
-	mu             sync.Mutex
+	mu             sync.RWMutex
 	clearGen       atomic.Uint64
+	entryCount     atomic.Int64
+	minExpiresAtMS atomic.Int64 // math.MaxInt64 when empty; mirrors expHeap[0].expiresAtMS
+	minRemMS       atomic.Int64 // mirrors minRemainingMS for lock-free fast-paths
 	maxEntries     int
 	maxBytes       int64
 	minRemainingMS int64
@@ -56,6 +88,7 @@ type ClaimWorkReplayCache struct {
 	inFlight       map[ClaimWorkNonceKey]chan struct{}
 	head           *claimWorkReplayEntry // oldest inserted/updated entry
 	tail           *claimWorkReplayEntry // newest inserted/updated entry
+	expHeap        claimWorkExpiryHeap   // min-heap ordered by expiresAtMS
 }
 
 // NewClaimWorkReplayCache creates a ClaimWorkReplayCache bounded to maxEntries
@@ -65,13 +98,16 @@ func NewClaimWorkReplayCache(maxEntries int) *ClaimWorkReplayCache {
 	if maxEntries <= 0 {
 		maxEntries = queue.DefaultClaimWorkReplayMaxEntries
 	}
-	return &ClaimWorkReplayCache{
+	c := &ClaimWorkReplayCache{
 		maxEntries:     maxEntries,
 		maxBytes:       queue.DefaultClaimWorkReplayMaxBytes,
 		minRemainingMS: queue.DefaultClaimWorkReplayMinRemainingMS,
 		entries:        make(map[ClaimWorkNonceKey]*claimWorkReplayEntry),
 		inFlight:       make(map[ClaimWorkNonceKey]chan struct{}),
 	}
+	c.minExpiresAtMS.Store(math.MaxInt64)
+	c.minRemMS.Store(c.minRemainingMS)
+	return c
 }
 
 func (c *ClaimWorkReplayCache) ensureInitLocked() {
@@ -84,12 +120,27 @@ func (c *ClaimWorkReplayCache) ensureInitLocked() {
 	if c.minRemainingMS <= 0 {
 		c.minRemainingMS = queue.DefaultClaimWorkReplayMinRemainingMS
 	}
+	c.minRemMS.Store(c.minRemainingMS)
 	if c.entries == nil {
 		c.entries = make(map[ClaimWorkNonceKey]*claimWorkReplayEntry)
 	}
 	if c.inFlight == nil {
 		c.inFlight = make(map[ClaimWorkNonceKey]chan struct{})
 	}
+}
+
+func (c *ClaimWorkReplayCache) effectiveMinRemainingMS() int64 {
+	if v := c.minRemMS.Load(); v > 0 {
+		return v
+	}
+	return queue.DefaultClaimWorkReplayMinRemainingMS
+}
+
+func isReplayExpired(expiresAtMS, nowMS, minRem int64) bool {
+	if nowMS >= expiresAtMS {
+		return true
+	}
+	return uint64(expiresAtMS)-uint64(nowMS) < uint64(minRem)
 }
 
 func estimateClaimWorkRespBytes(resp queue.ClaimWorkResp) int64 {
@@ -102,19 +153,31 @@ func estimateClaimWorkRespBytes(resp queue.ClaimWorkResp) int64 {
 }
 
 func (c *ClaimWorkReplayCache) isExpiredLocked(expiresAtMS, nowMS int64) bool {
-	if nowMS >= expiresAtMS {
-		return true
+	return isReplayExpired(expiresAtMS, nowMS, c.minRemainingMS)
+}
+
+// syncHeapMetaLocked publishes expHeap[0].expiresAtMS before entryCount so a
+// lock-free reader that observes entryCount > 0 never sees a stale MaxInt64.
+func (c *ClaimWorkReplayCache) syncHeapMetaLocked() {
+	if len(c.expHeap) == 0 {
+		c.minExpiresAtMS.Store(math.MaxInt64)
+	} else {
+		c.minExpiresAtMS.Store(c.expHeap[0].expiresAtMS)
 	}
-	return expiresAtMS-nowMS < c.minRemainingMS
+	c.entryCount.Store(int64(len(c.entries)))
 }
 
 func (c *ClaimWorkReplayCache) evictLocked(e *claimWorkReplayEntry) {
 	c.removeLocked(e)
+	if e.heapIdx >= 0 && e.heapIdx < len(c.expHeap) && c.expHeap[e.heapIdx] == e {
+		heap.Remove(&c.expHeap, e.heapIdx)
+	}
 	delete(c.entries, e.key)
 	c.totalBytes -= e.sizeBytes
 	if c.totalBytes < 0 {
 		c.totalBytes = 0
 	}
+	c.syncHeapMetaLocked()
 }
 
 func (c *ClaimWorkReplayCache) pushBackLocked(e *claimWorkReplayEntry) {
@@ -147,21 +210,39 @@ func (c *ClaimWorkReplayCache) removeLocked(e *claimWorkReplayEntry) {
 // with at least minRemainingMS remaining (expiresAtMS - nowMS >= minRemainingMS).
 // Expired and near-expiry entries are removed immediately on lookup.
 func (c *ClaimWorkReplayCache) Lookup(key ClaimWorkNonceKey, nowMS int64) (queue.ClaimWorkResp, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.entries) == 0 {
+	if c.entryCount.Load() == 0 {
 		return queue.ClaimWorkResp{}, false
 	}
-	c.ensureInitLocked()
+	minRem := c.effectiveMinRemainingMS()
+
+	c.mu.RLock()
 	e, ok := c.entries[key]
 	if !ok {
+		c.mu.RUnlock()
 		return queue.ClaimWorkResp{}, false
 	}
-	if c.isExpiredLocked(e.expiresAtMS, nowMS) {
-		c.evictLocked(e)
-		return queue.ClaimWorkResp{}, false
+	if !isReplayExpired(e.expiresAtMS, nowMS, minRem) {
+		cloned := cloneClaimWorkResp(e.resp)
+		c.mu.RUnlock()
+		return cloned, true
 	}
-	return cloneClaimWorkResp(e.resp), true
+	c.mu.RUnlock()
+
+	// Upgrade to write lock to evict expired/near-expiry entry, re-checking in
+	// case another goroutine refreshed or removed it in the gap.
+	c.mu.Lock()
+	if e, ok := c.entries[key]; ok {
+		c.ensureInitLocked()
+		if c.isExpiredLocked(e.expiresAtMS, nowMS) {
+			c.evictLocked(e)
+		} else {
+			cloned := cloneClaimWorkResp(e.resp)
+			c.mu.Unlock()
+			return cloned, true
+		}
+	}
+	c.mu.Unlock()
+	return queue.ClaimWorkResp{}, false
 }
 
 // BeginOrLookup atomically checks the replay cache for key and, on a cache
@@ -247,8 +328,8 @@ func (c *ClaimWorkReplayCache) RecordIfGen(expectedGen uint64, key ClaimWorkNonc
 func (c *ClaimWorkReplayCache) recordLocked(key ClaimWorkNonceKey, cloned queue.ClaimWorkResp, entryBytes int64, expiresAtMS int64, nowMS int64) {
 	c.ensureInitLocked()
 
-	for c.head != nil && c.isExpiredLocked(c.head.expiresAtMS, nowMS) {
-		c.evictLocked(c.head)
+	for len(c.expHeap) > 0 && c.isExpiredLocked(c.expHeap[0].expiresAtMS, nowMS) {
+		c.evictLocked(c.expHeap[0])
 	}
 
 	if entryBytes > c.maxBytes {
@@ -265,28 +346,39 @@ func (c *ClaimWorkReplayCache) recordLocked(key ClaimWorkNonceKey, cloned queue.
 		existing.sizeBytes = entryBytes
 		c.removeLocked(existing)
 		c.pushBackLocked(existing)
+		heap.Fix(&c.expHeap, existing.heapIdx)
 	} else {
 		e := &claimWorkReplayEntry{
 			key:         key,
 			resp:        cloned,
 			expiresAtMS: expiresAtMS,
 			sizeBytes:   entryBytes,
+			heapIdx:     -1,
 		}
 		c.entries[key] = e
 		c.pushBackLocked(e)
+		heap.Push(&c.expHeap, e)
 		c.totalBytes += entryBytes
 	}
 
-	// this evicts the oldest entries even when an expired entry sits later in
-	// the list.  PruneExpired on the leader pass removes those.
 	for (len(c.entries) > c.maxEntries || c.totalBytes > c.maxBytes) && c.head != nil {
 		c.evictLocked(c.head)
 	}
+	c.syncHeapMetaLocked()
 }
 
 // PruneExpired removes all expired or near-expiry entries as of nowMS and
-// returns the number of entries reclaimed.
+// returns the number of entries reclaimed. Uses an O(1) lock-free fast-path
+// when empty or when the earliest-expiring entry still has >= minRemainingMS.
 func (c *ClaimWorkReplayCache) PruneExpired(nowMS int64) int {
+	if c.entryCount.Load() == 0 {
+		return 0
+	}
+	minExp := c.minExpiresAtMS.Load()
+	if !isReplayExpired(minExp, nowMS, c.effectiveMinRemainingMS()) {
+		return 0
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.entries) == 0 {
@@ -294,13 +386,9 @@ func (c *ClaimWorkReplayCache) PruneExpired(nowMS int64) int {
 	}
 	c.ensureInitLocked()
 	removed := 0
-	for cur := c.head; cur != nil; {
-		next := cur.next
-		if c.isExpiredLocked(cur.expiresAtMS, nowMS) {
-			c.evictLocked(cur)
-			removed++
-		}
-		cur = next
+	for len(c.expHeap) > 0 && c.isExpiredLocked(c.expHeap[0].expiresAtMS, nowMS) {
+		c.evictLocked(c.expHeap[0])
+		removed++
 	}
 	return removed
 }
@@ -316,25 +404,27 @@ func (c *ClaimWorkReplayCache) Clear() {
 		next := cur.next
 		cur.prev = nil
 		cur.next = nil
+		cur.heapIdx = -1
 		cur = next
 	}
 	c.head = nil
 	c.tail = nil
+	clear(c.expHeap)
+	c.expHeap = c.expHeap[:0]
 	c.totalBytes = 0
 	clear(c.entries)
+	c.syncHeapMetaLocked()
 }
 
 // Len returns the number of entries currently stored in the replay cache.
 func (c *ClaimWorkReplayCache) Len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.entries)
+	return int(c.entryCount.Load())
 }
 
 // TotalBytes returns the estimated byte footprint currently stored in the cache.
 func (c *ClaimWorkReplayCache) TotalBytes() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.totalBytes
 }
 

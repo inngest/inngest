@@ -524,3 +524,178 @@ func TestClaimBatchColdWheelRefillAfterRestore(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"wheel-0", "wheel-1"}, claimAndAckAll(t, tbl, ptr))
 }
+
+// A pointer with coldWheelCount > 0, coldFIFOCount == 0, AND inTransitCount > 0
+// must drain its inTransitCold item into HeadWindow and claim it WITHOUT
+// locking coldGateMu for a ColdFIFO pop and WITHOUT calling ColdWatermarkMS.
+func TestClaimBatchDrainsInTransitBesideColdWheelWithoutColdGateOrWatermark(t *testing.T) {
+	ctx := context.Background()
+	sh, tbl, clk, _, hc, _ := openHookColdEnv(t, 7361, nil, nil)
+	ptr := makePtr(3, 0, 7361)
+	now := clk.NowMS()
+
+	enqueueWheelItems(t, tbl, ptr, now, 2)
+	_, err := sh.FlushAndCheckpoint(ctx)
+	require.NoError(t, err)
+	require.Equal(t, ptrColdState{
+		resident: true,
+		cold:     2,
+		wheel:    2,
+	}, readPtrColdState(tbl, ptr))
+
+	// Inject a pending !FromSpill inTransitCold item (as preserved after an
+	// earlier arena-full refill) alongside the 2 future cold wheel items.
+	inTransitID := []byte("in-transit-1")
+	inTransitHash := queue.HashItemID(inTransitID)
+	ci := coldqueue.ColdItem{
+		AtMS:       now,
+		ItemIDHash: inTransitHash,
+		EnqueueLSN: tbl.Stats().CommittedLSN + 1,
+		GroupID:    makeGroupIDWithTS(now, 99),
+		ItemID:     inTransitID,
+		Payload:    []byte("payload-in-transit"),
+	}
+	st := tbl.stripeOf(ptr)
+	st.mu.Lock()
+	ps := st.ptrs[ptr]
+	require.NotNil(t, ps)
+	tbl.trackerMu.Lock()
+	tbl.putInTransitColdLocked(inTransitHash, inTransitColdItem{
+		Pointer:   ptr,
+		Item:      ci,
+		FromSpill: false,
+	})
+	tbl.trackerMu.Unlock()
+	ps.inTransitCount++
+	tbl.inTransitCount.Add(1)
+	tbl.backlogSize.Add(1)
+	st.mu.Unlock()
+
+	gateBefore := refillGateCount(tbl)
+	wmBefore := hc.watermarkCalls.Load()
+
+	// Request MaxItems=10 (> 1 inTransit item) so Step 0 completes with
+	// insertedTotal < need; refillPointerFromColdOpts must still notice
+	// coldCount <= coldWheelCount and return before locking coldGateMu.
+	resp, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:  ptr,
+		MaxItems: 10,
+		ClientID: "w",
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Items, 1)
+	require.Equal(t, "in-transit-1", string(resp.Items[0].ItemID))
+	require.Equal(t, gateBefore, refillGateCount(tbl), "draining inTransitCold beside cold wheel items must not lock coldGateMu")
+	require.Equal(t, wmBefore, hc.watermarkCalls.Load(), "inTransitCold fast-path must not call ColdWatermarkMS")
+
+	require.NoError(t, tbl.AckLease(ctx, queue.AckLeaseReq{
+		ItemIDHash: resp.Items[0].ItemIDHash,
+		LeaseToken: resp.Items[0].LeaseToken,
+	}))
+	require.Equal(t, ptrColdState{
+		resident:  true,
+		cold:      2,
+		wheel:     2,
+		inTransit: 0,
+	}, readPtrColdState(tbl, ptr))
+}
+
+// A pointer with coldWheelCount > 0 and coldFIFOCount == 0 must NOT acquire
+// ODirectFIFOWheelStore.mu via ColdWatermarkMS on ClaimBatch, and a direct
+// refillPointerFromCold call must exit early without locking coldGateMu.
+func TestClaimBatchSkipsColdWatermarkMSForColdWheelOnlyPointer(t *testing.T) {
+	ctx := context.Background()
+	sh, tbl, clk, _, hc, _ := openHookColdEnv(t, 7362, nil, nil)
+	ptr := makePtr(3, 0, 7362)
+	now := clk.NowMS()
+
+	enqueueWheelItems(t, tbl, ptr, now, 3)
+	_, err := sh.FlushAndCheckpoint(ctx)
+	require.NoError(t, err)
+	require.Equal(t, ptrColdState{
+		resident: true,
+		cold:     3,
+		wheel:    3,
+	}, readPtrColdState(tbl, ptr))
+
+	// 1. Empty HW + coldWheel-only: ClaimBatch must not call ColdWatermarkMS or lock coldGateMu.
+	wmBefore := hc.watermarkCalls.Load()
+	gateBefore := refillGateCount(tbl)
+	resp, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:  ptr,
+		MaxItems: 10,
+		ClientID: "w",
+	})
+	require.NoError(t, err)
+	require.Empty(t, resp.Items)
+	require.Equal(t, wmBefore, hc.watermarkCalls.Load(), "ClaimBatch called ColdWatermarkMS on coldWheel-only pointer (empty HW)")
+	require.Equal(t, gateBefore, refillGateCount(tbl), "ClaimBatch locked coldGateMu on coldWheel-only pointer")
+
+	// 2. Non-empty HW + coldWheel-only: ClaimBatch must not call ColdWatermarkMS or lock coldGateMu.
+	enqueueItemAt(t, tbl, ptr, "hot-only-1", now)
+	wmBefore = hc.watermarkCalls.Load()
+	gateBefore = refillGateCount(tbl)
+	resp, err = tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:  ptr,
+		MaxItems: 1,
+		ClientID: "w",
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Items, 1)
+	require.Equal(t, "hot-only-1", string(resp.Items[0].ItemID))
+	require.Equal(t, wmBefore, hc.watermarkCalls.Load(), "ClaimBatch called ColdWatermarkMS on coldWheel-only pointer (non-empty HW)")
+	require.Equal(t, gateBefore, refillGateCount(tbl), "ClaimBatch locked coldGateMu on coldWheel-only pointer (non-empty HW)")
+
+	// 3. Direct refillPointerFromCold early-exit guard on coldWheel-only pointer.
+	wmBefore = hc.watermarkCalls.Load()
+	gateBefore = refillGateCount(tbl)
+	require.NoError(t, tbl.refillPointerFromCold(ctx, ptr, 8, 4))
+	require.Equal(t, wmBefore, hc.watermarkCalls.Load(), "refillPointerFromCold called ColdWatermarkMS on coldWheel-only pointer")
+	require.Equal(t, gateBefore, refillGateCount(tbl), "refillPointerFromCold locked coldGateMu on coldWheel-only pointer")
+}
+
+// A pointer whose ColdFIFO lives in ColdStorageTierPebble has an empty ODirect
+// FIFO, so ClaimBatch must evaluate refill using ps.hw.coldFloorMS without
+// acquiring ODirectFIFOWheelStore.mu via ColdWatermarkMS.
+func TestClaimBatchSkipsColdWatermarkMSOnPebbleTier(t *testing.T) {
+	ctx := context.Background()
+	sh, tbl, clk, _, hc, _ := openHookColdEnv(t, 7363, nil, func(o *ShardOptions) {
+		o.ColdIndex = NewMemColdIndex()
+		o.DisableColdPointerEviction = true
+		o.MaxKHot = 4
+		o.MinKHot = 4
+	})
+	ptr := makePtr(3, 0, 7363)
+	now := clk.NowMS()
+
+	for i := 0; i < 8; i++ {
+		enqueueItemAt(t, tbl, ptr, fmt.Sprintf("pebble-%d", i), now+int64(i*10))
+	}
+	tbl.DrainAsyncSpills()
+	_, err := sh.FlushAndCheckpoint(ctx)
+	require.NoError(t, err)
+
+	st := tbl.stripeOf(ptr)
+	st.mu.Lock()
+	ps := st.ptrs[ptr]
+	require.NotNil(t, ps)
+	require.Equal(t, ColdStorageTierPebble, ps.coldStorageTier)
+	require.Equal(t, 4, ps.hw.Len())
+	require.Equal(t, int64(4), ps.coldCount)
+	st.mu.Unlock()
+
+	// Claim 1 item at now (head at now, coldFloor at now+40 > now, hw.Len=4 >= kHot/2):
+	// ClaimBatch does NOT need refill and must NOT call ColdWatermarkMS.
+	wmBefore := hc.watermarkCalls.Load()
+	gateBefore := refillGateCount(tbl)
+	resp, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:  ptr,
+		MaxItems: 1,
+		ClientID: "w",
+	})
+	require.NoError(t, err)
+	require.Len(t, resp.Items, 1)
+	require.Equal(t, "pebble-0", string(resp.Items[0].ItemID))
+	require.Equal(t, wmBefore, hc.watermarkCalls.Load(), "ClaimBatch called ColdWatermarkMS on ColdStorageTierPebble pointer")
+	require.Equal(t, gateBefore, refillGateCount(tbl), "ClaimBatch unexpectedly triggered refill on Pebble pointer")
+}

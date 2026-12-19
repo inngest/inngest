@@ -674,9 +674,11 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 	}
 
 	finalCheck := noPark
+	needReplayCheck := hasNonce
 	var (
-		hintShardID      uint32
-		immediateRetries int
+		lastReplayTopoSeq uint64
+		hintShardID       uint32
+		immediateRetries  int
 	)
 
 	for {
@@ -693,16 +695,24 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 		primaries := n.localPrimaryQueueShards(filter)
 		primaryCount := uint32(len(primaries))
 
-		if hasNonce && len(primaries) > 0 {
+		// Run the cross-shard replay lookup on iteration 0, whenever topology
+		// changed (wakeSnap.topoSeq != lastReplayTopoSeq), or if a shard was
+		// skipped on the prior scan due to term/read recheck error. While we
+		// hold node-level singleflight ownership for nonceKey with unchanged
+		// topology, repeating this scan on every wake iteration only wastes CPU.
+		if hasNonce && len(primaries) > 0 && (needReplayCheck || wakeSnap.topoSeq != lastReplayTopoSeq) {
 			nowMS := n.clock.NowMS()
+			allCheckedCleanly := true
 			for _, ms := range primaries {
 				if replay := ms.queue.ClaimWorkReplay(); replay != nil {
 					termBefore, termErr := ms.replica.CheckPrimaryReadTerm()
 					if termErr != nil {
+						allCheckedCleanly = false
 						continue
 					}
 					if cached, hit := replay.Lookup(nonceKey, nowMS); hit {
 						if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+							allCheckedCleanly = false
 							continue
 						}
 						return encodeResp(stqueue.ClaimWorkNodeResp{
@@ -712,6 +722,10 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 						}, ms, nil)
 					}
 				}
+			}
+			if allCheckedCleanly {
+				needReplayCheck = false
+				lastReplayTopoSeq = wakeSnap.topoSeq
 			}
 		}
 

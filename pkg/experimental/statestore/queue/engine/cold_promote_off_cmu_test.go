@@ -65,6 +65,12 @@ type hookColdStore struct {
 	onAppendFIFO   func(ptr coldqueue.PointerHash, lane coldqueue.LaneID, items []coldqueue.ColdItem) error
 	onBeforeOnDue  func(batch []coldqueue.ColdItem, stormMode bool)
 	forceStormMode bool
+	watermarkCalls atomic.Int64
+}
+
+func (h *hookColdStore) ColdWatermarkMS(vshard coldqueue.VShardID, ptr coldqueue.PointerHash, lane coldqueue.LaneID) int64 {
+	h.watermarkCalls.Add(1)
+	return h.ODirectFIFOWheelStore.ColdWatermarkMS(vshard, ptr, lane)
 }
 
 func (h *hookColdStore) PutFuture(vshard coldqueue.VShardID, items []coldqueue.ColdItem) ([]coldqueue.ColdLocHint, error) {

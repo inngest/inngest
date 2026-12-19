@@ -35,8 +35,10 @@ type seenRingEntry struct {
 //
 // seenRing.mu is a strict leaf RWMutex (never acquires any other lock).
 type seenRing struct {
-	mu       sync.RWMutex
-	nonEmpty atomic.Bool
+	mu               sync.RWMutex
+	nonEmpty         atomic.Bool
+	maxSeenSecAtomic atomic.Uint32 // mirrors maxSeenSec for lock-free Prune fast-path
+	lastPrunedMinKey atomic.Uint32 // invariant: every bucket mk in buckets satisfies mk >= lastPrunedMinKey
 
 	maxEntries int
 	maxSeenSec uint32
@@ -83,6 +85,7 @@ func (r *seenRing) Add(itemIDHash queue.ItemKey, expSec uint32, nowSec uint32) {
 	r.mu.Lock()
 	if nowSec > r.maxSeenSec {
 		r.maxSeenSec = nowSec
+		r.maxSeenSecAtomic.Store(nowSec)
 	}
 	r.pruneLocked(r.maxSeenSec)
 	if expSec <= nowSec {
@@ -112,6 +115,16 @@ func (r *seenRing) Add(itemIDHash queue.ItemKey, expSec uint32, nowSec uint32) {
 	if b == nil {
 		b = make(map[queue.ItemKey]uint32)
 		r.buckets[mk] = b
+		if len(r.buckets) == 1 {
+			curMK := r.maxSeenSec / 60
+			if mk >= curMK {
+				r.lastPrunedMinKey.Store(curMK)
+			} else {
+				r.lastPrunedMinKey.Store(mk)
+			}
+		} else if mk < r.lastPrunedMinKey.Load() {
+			r.lastPrunedMinKey.Store(mk)
+		}
 	}
 	b[itemIDHash] = expSec
 	r.itemExp[itemIDHash] = expSec
@@ -158,14 +171,20 @@ func (r *seenRing) Contains(itemIDHash queue.ItemKey, nowSec uint32) bool {
 }
 
 // Prune drops all minute buckets strictly earlier than nowSec/60 in O(1)
-// bucket iterations (at most ~31 buckets for MaxSeenRingTTLMS).
+// bucket iterations (at most ~31 buckets for MaxSeenRingTTLMS). Fast-paths
+// without locking when empty or when nowSec <= maxSeenSec and curMK was already pruned.
 func (r *seenRing) Prune(nowSec uint32) {
 	if !r.nonEmpty.Load() {
+		return
+	}
+	maxSec := r.maxSeenSecAtomic.Load()
+	if nowSec <= maxSec && maxSec/60 <= r.lastPrunedMinKey.Load() {
 		return
 	}
 	r.mu.Lock()
 	if nowSec > r.maxSeenSec {
 		r.maxSeenSec = nowSec
+		r.maxSeenSecAtomic.Store(nowSec)
 	}
 	r.pruneLocked(r.maxSeenSec)
 	r.mu.Unlock()
@@ -176,10 +195,14 @@ func (r *seenRing) pruneLocked(nowSec uint32) {
 		if len(r.itemExp) > 0 {
 			r.itemExp = make(map[queue.ItemKey]uint32)
 		}
+		r.lastPrunedMinKey.Store(0)
 		r.nonEmpty.Store(false)
 		return
 	}
 	curMK := nowSec / 60
+	if curMK <= r.lastPrunedMinKey.Load() {
+		return
+	}
 	prunedAny := false
 	for mk, b := range r.buckets {
 		if mk < curMK {
@@ -197,9 +220,11 @@ func (r *seenRing) pruneLocked(nowSec uint32) {
 			r.itemExp = make(map[queue.ItemKey]uint32)
 			r.buckets = make(map[uint32]map[queue.ItemKey]uint32)
 		}
+		r.lastPrunedMinKey.Store(0)
 		r.nonEmpty.Store(false)
 		return
 	}
+	r.lastPrunedMinKey.Store(curMK)
 	r.nonEmpty.Store(true)
 }
 
@@ -250,6 +275,8 @@ func (r *seenRing) Restore(entries []seenRingEntry, maxSeenSec uint32) {
 	r.buckets = make(map[uint32]map[queue.ItemKey]uint32)
 	r.itemExp = make(map[queue.ItemKey]uint32)
 	r.maxSeenSec = maxSeenSec
+	r.lastPrunedMinKey.Store(0)
+	r.maxSeenSecAtomic.Store(maxSeenSec)
 	for _, ent := range entries {
 		if ent.ExpSec == 0 {
 			continue
@@ -279,6 +306,8 @@ func (r *seenRing) Clear() {
 	r.buckets = make(map[uint32]map[queue.ItemKey]uint32)
 	r.itemExp = make(map[queue.ItemKey]uint32)
 	r.maxSeenSec = 0
+	r.maxSeenSecAtomic.Store(0)
+	r.lastPrunedMinKey.Store(0)
 	r.nonEmpty.Store(false)
 	r.mu.Unlock()
 }

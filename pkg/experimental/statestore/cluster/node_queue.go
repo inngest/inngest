@@ -1268,6 +1268,20 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			cwReq.ShardID = req.Header.ShardID
 		}
 
+		// Serialize with concurrent ClaimWorkNode / MsgQueueClaimWork calls on
+		// this node sharing the same (OwnerID, Seq) nonce so a direct shard
+		// claim and a node-wide claim can never claim duplicate items.
+		if cwReq.Seq != 0 && cwReq.OwnerID != zero16 && n.queueWakeHub != nil {
+			nonceKey := queueengine.ClaimWorkNonceKey{OwnerID: cwReq.OwnerID, Seq: cwReq.Seq}
+			if err := n.queueWakeHub.AcquireNonce(ctx, nonceKey); err != nil {
+				err = n.mapFencedError(req.Header.ShardID, err)
+				out.wireErr = err
+				b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{Err: EncodeWireError(err)})
+				return msgID, b, out, encErr
+			}
+			defer n.queueWakeHub.ReleaseNonce(nonceKey)
+		}
+
 		claimCtx, finish := engine.WithDeferredPostCommitWait(ctx)
 		defer finish()
 		res, err := queueengine.RunClaimWork(claimCtx, queueengine.ClaimWorkDeps{

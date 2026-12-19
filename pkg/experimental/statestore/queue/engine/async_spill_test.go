@@ -780,3 +780,72 @@ func TestAsyncSpill_PanicSafeFinishOne(t *testing.T) {
 		t.Fatal("drain hung after recovered panic: w.active stuck true")
 	}
 }
+
+func TestAsyncSpill_BatchHysteresisAvoidsMicroSpills(t *testing.T) {
+	ctx := context.Background()
+	const kHot = 32
+	hyst := asyncSpillHysteresis(kHot)
+	if hyst != 16 {
+		t.Fatalf("asyncSpillHysteresis(%d) = %d, want 16", kHot, hyst)
+	}
+	if got := asyncSpillHysteresis(512); got != asyncSpillMaxHysteresis {
+		t.Fatalf("asyncSpillHysteresis(512) = %d, want %d", got, asyncSpillMaxHysteresis)
+	}
+	if got := asyncSpillHysteresis(0); got != 1 {
+		t.Fatalf("asyncSpillHysteresis(0) = %d, want 1", got)
+	}
+
+	env := openAsyncRealEnv(t, 4401, nil, func(o *ShardOptions) {
+		o.MaxKHot = kHot
+		o.MinKHot = kHot
+		o.AutoPersist = true
+	})
+	tbl := env.sh.Table()
+	ptr := makePtr(8, 0, 8601)
+	now := env.clk.NowMS()
+	gid := makeGroupIDWithTS(now, 1)
+
+	// Enqueue kHot + hyst - 1 items: strictly below the hysteresis threshold,
+	// so ZERO opportunistic async spills should be enqueued or executed.
+	for i := 0; i < kHot+hyst-1; i++ {
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("hyst-%03d", i)),
+			GroupID: gid,
+			AtMS:    now + int64(i),
+			Payload: []byte("payload"),
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+	tbl.DrainAsyncSpills()
+
+	if enq := tbl.asyncSpill.enqueued.Load(); enq != 0 {
+		t.Fatalf("expected 0 async spill hints below hysteresis threshold, got %d", enq)
+	}
+	st := tbl.Stats()
+	if st.HotItemCount != int64(kHot+hyst-1) || st.ColdItemCount != 0 {
+		t.Fatalf("expected %d hot + 0 cold below threshold, got stats=%+v", kHot+hyst-1, st)
+	}
+
+	// Enqueue 1 more item to hit kHot + hyst: must trigger ONE batched async
+	// spill that drains all hyst excess items back down to kHot.
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte(fmt.Sprintf("hyst-%03d", kHot+hyst-1)),
+		GroupID: gid,
+		AtMS:    now + int64(kHot+hyst-1),
+		Payload: []byte("payload"),
+	}); err != nil {
+		t.Fatalf("Enqueue threshold item: %v", err)
+	}
+	tbl.DrainAsyncSpills()
+
+	if enq := tbl.asyncSpill.enqueued.Load(); enq != 1 {
+		t.Fatalf("expected exactly 1 batched async spill hint at threshold, got %d", enq)
+	}
+	st = tbl.Stats()
+	if st.HotItemCount != int64(kHot) || st.ColdItemCount != int64(hyst) {
+		t.Fatalf("expected %d hot + %d cold after batched async spill, got stats=%+v", kHot, hyst, st)
+	}
+}

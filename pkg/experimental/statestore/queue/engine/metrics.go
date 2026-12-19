@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
@@ -23,7 +25,38 @@ const (
 	maxTopN     = 100
 
 	maxTelemetryScopes = 1024
+
+	// telemetryShardCount partitions hot-path scope/group telemetry across 16
+	// independent shards hashed by Scope.L4 to eliminate single-mutex
+	// contention on Enqueue/ClaimBatch/Ack/CommitLease. Global capacity caps
+	// (maxSketchGroups, maxTelemetryScopes) are enforced across all shards via
+	// atomic counters + non-blocking cross-shard TryLock() eviction so skewed
+	// or zero-L4 workloads retain full capacity.
+	telemetryShardCount = 16
+	telemetryShardMask  = telemetryShardCount - 1
 )
+
+func tryReserveSlot(counter *atomic.Int64, limit int64) bool {
+	for {
+		cur := counter.Load()
+		if cur >= limit {
+			return false
+		}
+		if counter.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func telemetryShardIndex(l4 [16]byte) int {
+	h := binary.LittleEndian.Uint64(l4[:8]) ^ (binary.LittleEndian.Uint64(l4[8:]) * 0x9e3779b97f4a7c15)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return int(h & telemetryShardMask)
+}
 
 func computeDerived(m *queue.LittlesLawMetrics, windowSec float64) {
 	m.TotalWIP = m.BacklogSize + m.InProgCount
@@ -272,7 +305,6 @@ type telemetryHalfWindow struct {
 	envs           ssTraffic[envScopeKey]
 	funcs          ssTraffic[queue.ScopePath]
 	hotKeys        ssTraffic[queue.PointerKey]
-	clients        ssClientTraffic
 	sysLat         [16]int64
 	sojLat         [16]int64
 	execDur        [16]int64
@@ -296,7 +328,6 @@ func (w *telemetryHalfWindow) reset() {
 	w.envs.reset()
 	w.funcs.reset()
 	w.hotKeys.reset()
-	w.clients.reset()
 	clear(w.sysLat[:])
 	clear(w.sojLat[:])
 	clear(w.execDur[:])
@@ -307,48 +338,98 @@ func (w *telemetryHalfWindow) reset() {
 	w.latencyEvicted = false
 }
 
-func (w *telemetryHalfWindow) envAccum(sc queue.ScopePath) *littlesAccum {
+func (w *telemetryHalfWindow) evictEnvTailLocked() *littlesAccum {
+	victim := w.envLRU.tail
+	if victim == nil {
+		return nil
+	}
+	w.envLRU.unlink(victim)
+	delete(w.envLL, envScopeKey{L1: victim.scope.L1, L2: victim.scope.L2})
+	*victim = littlesAccum{}
+	return victim
+}
+
+func (w *telemetryHalfWindow) evictFuncTailLocked() *littlesAccum {
+	a := w.funcLRU.tail
+	if a == nil {
+		return nil
+	}
+	w.funcLRU.unlink(a)
+	delete(w.funcLL, a.scope)
+	if a.latency != nil {
+		if a.claims > 0 || a.acks > 0 {
+			w.latencyEvicted = true
+		}
+		*a.latency = queue.ScopeLatency{}
+	}
+	*a = littlesAccum{latency: a.latency}
+	return a
+}
+
+func (s *telemetryShard) envAccumLocked(tt *telemetryTracker, sc queue.ScopePath) *littlesAccum {
+	w := s.cur
 	k := envScopeKey{L1: sc.L1, L2: sc.L2}
 	if a, ok := w.envLL[k]; ok {
 		w.envLRU.moveToFront(a)
 		return a
 	}
-	if len(w.envLL) >= maxTelemetryScopes {
-		if victim := w.envLRU.tail; victim != nil {
-			w.envLRU.unlink(victim)
-			delete(w.envLL, envScopeKey{L1: victim.scope.L1, L2: victim.scope.L2})
-		} else {
+	var a *littlesAccum
+	if tryReserveSlot(&tt.totalCurEnvScopes, maxTelemetryScopes) {
+		a = &littlesAccum{}
+	} else if victim := w.evictEnvTailLocked(); victim != nil {
+		a = victim
+	} else {
+		for off := 1; off < telemetryShardCount; off++ {
+			other := &tt.shards[(s.idx+off)&telemetryShardMask]
+			if !other.mu.TryLock() {
+				continue
+			}
+			if other.cur != nil {
+				a = other.cur.evictEnvTailLocked()
+			}
+			other.mu.Unlock()
+			if a != nil {
+				break
+			}
+		}
+		if a == nil {
 			return nil
 		}
 	}
-	a := &littlesAccum{scope: queue.ScopePath{L1: sc.L1, L2: sc.L2}}
+	a.scope = queue.ScopePath{L1: sc.L1, L2: sc.L2}
 	w.envLL[k] = a
 	w.envLRU.pushFront(a)
 	return a
 }
 
-func (w *telemetryHalfWindow) funcAccum(sc queue.ScopePath) *littlesAccum {
+func (s *telemetryShard) funcAccumLocked(tt *telemetryTracker, sc queue.ScopePath) *littlesAccum {
+	w := s.cur
 	if a, ok := w.funcLL[sc]; ok {
 		w.funcLRU.moveToFront(a)
 		return a
 	}
 	var a *littlesAccum
-	if len(w.funcLL) >= maxTelemetryScopes {
-		a = w.funcLRU.tail
+	if tryReserveSlot(&tt.totalCurFuncScopes, maxTelemetryScopes) {
+		a = &littlesAccum{}
+	} else if victim := w.evictFuncTailLocked(); victim != nil {
+		a = victim
+	} else {
+		for off := 1; off < telemetryShardCount; off++ {
+			other := &tt.shards[(s.idx+off)&telemetryShardMask]
+			if !other.mu.TryLock() {
+				continue
+			}
+			if other.cur != nil {
+				a = other.cur.evictFuncTailLocked()
+			}
+			other.mu.Unlock()
+			if a != nil {
+				break
+			}
+		}
 		if a == nil {
 			return nil
 		}
-		w.funcLRU.unlink(a)
-		delete(w.funcLL, a.scope)
-		if a.latency != nil {
-			if a.claims > 0 || a.acks > 0 {
-				w.latencyEvicted = true
-			}
-			*a.latency = queue.ScopeLatency{}
-		}
-		*a = littlesAccum{latency: a.latency}
-	} else {
-		a = &littlesAccum{}
 	}
 	a.scope = sc
 	w.funcLL[sc] = a
@@ -385,26 +466,72 @@ type trackedClient struct {
 	inIdle   bool
 }
 
-// telemetryTracker maintains all pure-DRAM observability state (rolling 5-10m
-// half-window sketches, latency histograms, Little's Law accumulators, per-L4
-// group sketches, and client death/zombie state) under a single leaf mutex
-// (0 WAL/NVMe, never acquires any other lock while it is locked).
-type telemetryTracker struct {
+// telemetryShard holds the per-L4-shard rolling windows, histograms, Little's
+// Law accumulators, and per-group sketches under its own leaf mutex.
+type telemetryShard struct {
+	idx        int
 	mu         sync.Mutex
 	cur        *telemetryHalfWindow
 	prev       *telemetryHalfWindow
 	curStartMS int64
 	hasPrev    bool
 
-	// Per-GroupScope (L4) observability sketches, bounded to maxSketchGroups
-	// via O(1) intrusive LRU eviction of idle (backlog <= 0) groups.
-	groups        map[[16]byte]*groupSketch
-	idleGroupHead *groupSketch
-	idleGroupTail *groupSketch
+	// Per-GroupScope (L4) observability sketches assigned to this shard;
+	// global cap maxSketchGroups is enforced via tt.totalGroups + O(1)
+	// intrusive LRU eviction of idle (backlog <= 0) groups.
+	groups         map[[16]byte]*groupSketch
+	idleGroupHead  *groupSketch
+	idleGroupTail  *groupSketch
+	idleGroupCount int
+
+	_ [64]byte // pad to avoid false sharing across adjacent shard mutexes
+}
+
+func (s *telemetryShard) ensureWindowsLocked() {
+	if s.cur == nil {
+		s.cur = newTelemetryHalfWindow()
+		s.prev = newTelemetryHalfWindow()
+	}
+}
+
+func (s *telemetryShard) ensureGroupsLocked() {
+	if s.groups == nil {
+		s.groups = make(map[[16]byte]*groupSketch)
+	}
+}
+
+// telemetryTracker maintains all pure-DRAM observability state (rolling 5-10m
+// half-window sketches, latency histograms, Little's Law accumulators, per-L4
+// group sketches, and client death/zombie state). Scope and group telemetry is
+// sharded 16-way by Scope.L4 so hot-path Enqueue/Claim/Ack writers never
+// contend on a single tracker mutex; client death/active-lease state lives
+// under its own leaf mutex clientMu.
+//
+// Lock order: t.cmu -> applyMu -> {shards[i].mu (one at a time; cross-shard
+// eviction uses non-blocking TryLock), clientMu}.
+// Hot-path Record* methods lock only one shard (or clientMu), never applyMu.
+type telemetryTracker struct {
+	baseStartMS        atomic.Int64
+	totalGroups        atomic.Int64
+	totalIdleGroups    atomic.Int64
+	totalCurEnvScopes  atomic.Int64
+	totalCurFuncScopes atomic.Int64
+	shards             [telemetryShardCount]telemetryShard
+
+	// applyMu serializes unlockCommit / bufferTelemetryLocked apply replays
+	// and Clear() so bucket depth and client lease deltas are applied in strict
+	// commit order and t.applyTelemSpare handoff stays race-free without
+	// contending with foreground RecordEnqueue / RecordClaimBatch / RecordAck.
+	applyMu sync.Mutex
 
 	// Per-client death, provisional expiry, and zombie rejection telemetry,
 	// bounded to maxTrackedClients via O(1) intrusive LRU eviction of idle
 	// (activeLeases <= 0) entries, keyed by fixed-size clientKey (0 allocs).
+	clientMu           sync.Mutex
+	clientCur          ssClientTraffic
+	clientPrev         ssClientTraffic
+	clientCurStartMS   int64
+	clientHasPrev      bool
 	topDead            SpaceSavingTopK
 	topProvisionalDead SpaceSavingTopK
 	topZombie          SpaceSavingTopK
@@ -414,80 +541,135 @@ type telemetryTracker struct {
 }
 
 func newTelemetryTracker() *telemetryTracker {
-	return &telemetryTracker{
-		cur:     newTelemetryHalfWindow(),
-		prev:    newTelemetryHalfWindow(),
-		groups:  make(map[[16]byte]*groupSketch),
+	tt := &telemetryTracker{
 		clients: make(map[clientKey]*trackedClient),
 	}
+	for i := range tt.shards {
+		tt.shards[i].idx = i
+	}
+	return tt
 }
 
-func (tt *telemetryTracker) unlinkIdleGroupLocked(gs *groupSketch) {
+func (tt *telemetryTracker) shardOf(l4 [16]byte) *telemetryShard {
+	return &tt.shards[telemetryShardIndex(l4)]
+}
+
+func (tt *telemetryTracker) groupCount() int {
+	total := 0
+	for i := range tt.shards {
+		s := &tt.shards[i]
+		s.mu.Lock()
+		total += len(s.groups)
+		s.mu.Unlock()
+	}
+	return total
+}
+
+func (tt *telemetryTracker) curScopeCounts() (envCount, funcCount int) {
+	for i := range tt.shards {
+		s := &tt.shards[i]
+		s.mu.Lock()
+		if s.cur != nil {
+			envCount += len(s.cur.envLL)
+			funcCount += len(s.cur.funcLL)
+		}
+		s.mu.Unlock()
+	}
+	return envCount, funcCount
+}
+
+func (s *telemetryShard) unlinkIdleGroupLocked(tt *telemetryTracker, gs *groupSketch) {
 	if !gs.inIdle {
 		return
 	}
 	if gs.idlePrev != nil {
 		gs.idlePrev.idleNext = gs.idleNext
-	} else if tt.idleGroupHead == gs {
-		tt.idleGroupHead = gs.idleNext
+	} else if s.idleGroupHead == gs {
+		s.idleGroupHead = gs.idleNext
 	}
 	if gs.idleNext != nil {
 		gs.idleNext.idlePrev = gs.idlePrev
-	} else if tt.idleGroupTail == gs {
-		tt.idleGroupTail = gs.idlePrev
+	} else if s.idleGroupTail == gs {
+		s.idleGroupTail = gs.idlePrev
 	}
 	gs.idlePrev = nil
 	gs.idleNext = nil
 	gs.inIdle = false
+	s.idleGroupCount--
+	tt.totalIdleGroups.Add(-1)
 }
 
-func (tt *telemetryTracker) pushFrontIdleGroupLocked(gs *groupSketch) {
+func (s *telemetryShard) pushFrontIdleGroupLocked(tt *telemetryTracker, gs *groupSketch) {
 	if gs.inIdle {
 		return
 	}
 	gs.idlePrev = nil
-	gs.idleNext = tt.idleGroupHead
-	if tt.idleGroupHead != nil {
-		tt.idleGroupHead.idlePrev = gs
+	gs.idleNext = s.idleGroupHead
+	if s.idleGroupHead != nil {
+		s.idleGroupHead.idlePrev = gs
 	} else {
-		tt.idleGroupTail = gs
+		s.idleGroupTail = gs
 	}
-	tt.idleGroupHead = gs
+	s.idleGroupHead = gs
 	gs.inIdle = true
+	s.idleGroupCount++
+	tt.totalIdleGroups.Add(1)
 }
 
-func (tt *telemetryTracker) moveIdleGroupToFrontLocked(gs *groupSketch) {
-	if !gs.inIdle || tt.idleGroupHead == gs {
+func (s *telemetryShard) moveIdleGroupToFrontLocked(tt *telemetryTracker, gs *groupSketch) {
+	if !gs.inIdle || s.idleGroupHead == gs {
 		return
 	}
-	tt.unlinkIdleGroupLocked(gs)
-	tt.pushFrontIdleGroupLocked(gs)
+	s.unlinkIdleGroupLocked(tt, gs)
+	s.pushFrontIdleGroupLocked(tt, gs)
 }
 
-func (tt *telemetryTracker) getOrCreateGroupLocked(scope [16]byte) *groupSketch {
-	if gs, ok := tt.groups[scope]; ok {
+func (s *telemetryShard) getOrCreateGroupLocked(tt *telemetryTracker, scope [16]byte) *groupSketch {
+	s.ensureGroupsLocked()
+	if gs, ok := s.groups[scope]; ok {
 		if gs.inIdle {
-			tt.moveIdleGroupToFrontLocked(gs)
+			s.moveIdleGroupToFrontLocked(tt, gs)
 		}
 		return gs
 	}
 	var gs *groupSketch
-	if len(tt.groups) >= maxSketchGroups {
-		// O(1) eviction of least-recently-used idle (backlog <= 0) group sketch,
-		// reusing the ~8.5 KiB struct in-place to eliminate allocation churn.
-		victim := tt.idleGroupTail
-		if victim == nil {
-			return nil
-		}
-		tt.unlinkIdleGroupLocked(victim)
-		delete(tt.groups, victim.scope)
+	if tryReserveSlot(&tt.totalGroups, maxSketchGroups) {
+		gs = &groupSketch{scope: scope}
+	} else if victim := s.idleGroupTail; victim != nil {
+		// O(1) eviction of least-recently-used idle (backlog <= 0) group sketch
+		// on the local shard, reusing the ~8.5 KiB struct in-place.
+		s.unlinkIdleGroupLocked(tt, victim)
+		delete(s.groups, victim.scope)
 		*victim = groupSketch{scope: scope}
 		gs = victim
+	} else if tt.totalIdleGroups.Load() > 0 {
+		// Reclaim an idle group from another shard using non-blocking TryLock
+		// (guaranteed deadlock-free), reusing the ~8.5 KiB struct in-place.
+		for off := 1; off < telemetryShardCount; off++ {
+			other := &tt.shards[(s.idx+off)&telemetryShardMask]
+			if !other.mu.TryLock() {
+				continue
+			}
+			victim := other.idleGroupTail
+			if victim != nil {
+				other.unlinkIdleGroupLocked(tt, victim)
+				delete(other.groups, victim.scope)
+			}
+			other.mu.Unlock()
+			if victim != nil {
+				*victim = groupSketch{scope: scope}
+				gs = victim
+				break
+			}
+		}
+		if gs == nil {
+			return nil
+		}
 	} else {
-		gs = &groupSketch{scope: scope}
+		return nil
 	}
-	tt.groups[scope] = gs
-	tt.pushFrontIdleGroupLocked(gs)
+	s.groups[scope] = gs
+	s.pushFrontIdleGroupLocked(tt, gs)
 	return gs
 }
 
@@ -560,26 +742,26 @@ func (tt *telemetryTracker) getOrCreateClientLocked(key clientKey) *trackedClien
 	return ent
 }
 
-func (tt *telemetryTracker) updateBucketDepthLocked(scope [16]byte, oldDepth, newDepth int64) {
+func (s *telemetryShard) updateBucketDepthLocked(tt *telemetryTracker, scope [16]byte, oldDepth, newDepth int64) {
 	if oldDepth == newDepth {
 		return
 	}
-	gs, ok := tt.groups[scope]
+	gs, ok := s.groups[scope]
 	if !ok {
 		if newDepth <= 0 {
 			return
 		}
-		if len(tt.groups) >= maxSketchGroups && tt.idleGroupTail == nil {
+		if tt.totalGroups.Load() >= maxSketchGroups && tt.totalIdleGroups.Load() <= 0 {
 			return
 		}
-		gs = tt.getOrCreateGroupLocked(scope)
+		gs = s.getOrCreateGroupLocked(tt, scope)
 		if gs == nil {
 			return
 		}
 		gs.hist.UpdateDepth(0, newDepth)
 		gs.backlog = newDepth
 		if gs.backlog > 0 {
-			tt.unlinkIdleGroupLocked(gs)
+			s.unlinkIdleGroupLocked(tt, gs)
 		}
 		return
 	}
@@ -590,11 +772,11 @@ func (tt *telemetryTracker) updateBucketDepthLocked(scope [16]byte, oldDepth, ne
 		gs.backlog = 0
 	}
 	if prevBacklog <= 0 && gs.backlog > 0 {
-		tt.unlinkIdleGroupLocked(gs)
+		s.unlinkIdleGroupLocked(tt, gs)
 	} else if prevBacklog > 0 && gs.backlog <= 0 {
-		tt.pushFrontIdleGroupLocked(gs)
+		s.pushFrontIdleGroupLocked(tt, gs)
 	} else if gs.backlog <= 0 {
-		tt.moveIdleGroupToFrontLocked(gs)
+		s.moveIdleGroupToFrontLocked(tt, gs)
 	}
 }
 
@@ -629,20 +811,20 @@ func (tt *telemetryTracker) adjustClientActiveLocked(key clientKey, delta int64)
 	}
 }
 
-func (tt *telemetryTracker) recordEnqueueLocked(ptr queue.PointerKey, keyHash uint64, keySample []byte) {
-	w := tt.cur
+func (s *telemetryShard) recordEnqueueLocked(tt *telemetryTracker, ptr queue.PointerKey, keyHash uint64, keySample []byte) {
+	w := s.cur
 	w.hll.AddHash(keyHash)
 	w.accounts.add(ptr.Scope.L1, 1, 0, 0, 0, 0)
 	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 1, 0, 0, 0, 0)
 	w.funcs.add(ptr.Scope, 1, 0, 0, 0, 0)
 	w.hotKeys.add(ptr, 1, 0, 0, 0, 0)
-	if a := w.envAccum(ptr.Scope); a != nil {
+	if a := s.envAccumLocked(tt, ptr.Scope); a != nil {
 		a.enqueues++
 	}
-	if a := w.funcAccum(ptr.Scope); a != nil {
+	if a := s.funcAccumLocked(tt, ptr.Scope); a != nil {
 		a.enqueues++
 	}
-	if gs := tt.getOrCreateGroupLocked(ptr.Scope.L4); gs != nil {
+	if gs := s.getOrCreateGroupLocked(tt, ptr.Scope.L4); gs != nil {
 		if gs.hll.addHashChanged(keyHash) {
 			gs.hllGen++
 			gs.estDirty = true
@@ -652,7 +834,7 @@ func (tt *telemetryTracker) recordEnqueueLocked(ptr queue.PointerKey, keyHash ui
 	}
 }
 
-func (tt *telemetryTracker) recordClaimLocked(ptr queue.PointerKey, sysLatMS, sojLatMS int64) {
+func (s *telemetryShard) recordClaimLocked(tt *telemetryTracker, ptr queue.PointerKey, sysLatMS, sojLatMS int64) {
 	if sysLatMS < 0 {
 		sysLatMS = 0
 	}
@@ -664,20 +846,20 @@ func (tt *telemetryTracker) recordClaimLocked(ptr queue.PointerKey, sysLatMS, so
 		qWait = math.MaxInt64
 	}
 
-	w := tt.cur
+	w := s.cur
 	w.accounts.add(ptr.Scope.L1, 0, 1, 0, 0, 0)
 	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 0, 1, 0, 0, 0)
 	w.funcs.add(ptr.Scope, 0, 1, 0, 0, 0)
 	w.hotKeys.add(ptr, 0, 1, 0, 0, 0)
 	w.sysLat[log16Bin(sysLatMS)]++
 	w.sojLat[log16Bin(sojLatMS)]++
-	if a := w.envAccum(ptr.Scope); a != nil {
+	if a := s.envAccumLocked(tt, ptr.Scope); a != nil {
 		a.claims++
 		a.sumSystemWaitMS += sysLatMS
 		a.sumSojournWaitMS += sojLatMS
 		a.sumQueueWaitMS += qWait
 	}
-	if a := w.funcAccum(ptr.Scope); a != nil {
+	if a := s.funcAccumLocked(tt, ptr.Scope); a != nil {
 		a.claims++
 		a.sumSystemWaitMS += sysLatMS
 		a.sumSojournWaitMS += sojLatMS
@@ -689,65 +871,131 @@ func (tt *telemetryTracker) recordClaimLocked(ptr queue.PointerKey, sysLatMS, so
 	}
 }
 
-func (tt *telemetryTracker) recordAckLocked(ptr queue.PointerKey, execDurMS int64) {
+func (s *telemetryShard) recordAckLocked(tt *telemetryTracker, ptr queue.PointerKey, execDurMS int64) {
 	if execDurMS < 0 {
 		execDurMS = 0
 	}
-	w := tt.cur
+	w := s.cur
 	w.accounts.add(ptr.Scope.L1, 0, 0, 1, 0, 0)
 	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 0, 0, 1, 0, 0)
 	w.funcs.add(ptr.Scope, 0, 0, 1, 0, 0)
 	w.hotKeys.add(ptr, 0, 0, 1, 0, 0)
 	w.execDur[log16Bin(execDurMS)]++
-	if a := w.envAccum(ptr.Scope); a != nil {
+	if a := s.envAccumLocked(tt, ptr.Scope); a != nil {
 		a.acks++
 		a.sumExecTimeMS += execDurMS
 	}
-	if a := w.funcAccum(ptr.Scope); a != nil {
+	if a := s.funcAccumLocked(tt, ptr.Scope); a != nil {
 		a.acks++
 		a.sumExecTimeMS += execDurMS
 		a.timings().Execution.Observe(millisecondsToUS(execDurMS))
 	}
 }
 
-func (tt *telemetryTracker) advanceLocked(nowMS int64) {
-	if tt.curStartMS == 0 {
-		tt.curStartMS = nowMS
-		return
+func snapWindowStartToGrid(base, nowMS int64) int64 {
+	if base != 0 && nowMS >= base {
+		return base + ((nowMS-base)/topKWindowMS)*topKWindowMS
 	}
-	elapsed := nowMS - tt.curStartMS
+	return nowMS
+}
+
+func (s *telemetryShard) advanceLocked(tt *telemetryTracker, nowMS int64, isWrite bool) {
+	if s.curStartMS == 0 {
+		base := tt.baseStartMS.Load()
+		if base == 0 {
+			if !isWrite {
+				return
+			}
+			if tt.baseStartMS.CompareAndSwap(0, nowMS) {
+				base = nowMS
+			} else {
+				base = tt.baseStartMS.Load()
+			}
+		}
+		s.curStartMS = base
+	}
+	elapsed := nowMS - s.curStartMS
 	if elapsed < topKWindowMS {
 		return
 	}
 	if elapsed >= 2*topKWindowMS {
-		tt.cur.reset()
-		tt.prev.reset()
-		tt.hasPrev = false
-		tt.curStartMS = nowMS
+		if s.cur != nil {
+			tt.totalCurEnvScopes.Add(-int64(len(s.cur.envLL)))
+			tt.totalCurFuncScopes.Add(-int64(len(s.cur.funcLL)))
+			s.cur.reset()
+		}
+		if s.prev != nil {
+			s.prev.reset()
+		}
+		s.hasPrev = false
+		// Snap onto the shared baseStartMS grid so idle shards never drift
+		// out of phase with active shards across >= 2*topKWindowMS gaps.
+		s.curStartMS = snapWindowStartToGrid(tt.baseStartMS.Load(), nowMS)
 		return
 	}
 	// Rotate cur -> prev and clear new cur.
-	tt.prev, tt.cur = tt.cur, tt.prev
-	tt.cur.reset()
-	tt.hasPrev = true
-	tt.curStartMS += topKWindowMS
+	if s.cur != nil || s.prev != nil {
+		s.ensureWindowsLocked()
+		tt.totalCurEnvScopes.Add(-int64(len(s.cur.envLL)))
+		tt.totalCurFuncScopes.Add(-int64(len(s.cur.funcLL)))
+		s.prev, s.cur = s.cur, s.prev
+		s.cur.reset()
+		s.hasPrev = true
+	}
+	s.curStartMS += topKWindowMS
 }
 
-func (tt *telemetryTracker) windowSecondsLocked(nowMS int64) float64 {
-	if tt.curStartMS == 0 {
+func (s *telemetryShard) windowSecondsLocked(nowMS int64) float64 {
+	return windowSecondsFromStart(s.curStartMS, s.hasPrev, nowMS)
+}
+
+func windowSecondsFromStart(curStartMS int64, hasPrev bool, nowMS int64) float64 {
+	if curStartMS == 0 {
 		return 1.0
 	}
-	elapsed := nowMS - tt.curStartMS
+	elapsed := nowMS - curStartMS
 	if elapsed < 0 {
 		elapsed = 0
 	}
-	if tt.hasPrev {
+	if hasPrev {
 		return float64(topKWindowMS+elapsed) / 1000.0
 	}
 	if elapsed == 0 {
 		return 1.0
 	}
 	return float64(elapsed) / 1000.0
+}
+
+func (tt *telemetryTracker) advanceClientLocked(nowMS int64, isWrite bool) {
+	if tt.clientCurStartMS == 0 {
+		if !isWrite {
+			return
+		}
+		base := tt.baseStartMS.Load()
+		if base == 0 {
+			if tt.baseStartMS.CompareAndSwap(0, nowMS) {
+				base = nowMS
+			} else {
+				base = tt.baseStartMS.Load()
+			}
+		}
+		tt.clientCurStartMS = base
+	}
+	elapsed := nowMS - tt.clientCurStartMS
+	if elapsed < topKWindowMS {
+		return
+	}
+	if elapsed >= 2*topKWindowMS {
+		tt.clientCur.reset()
+		tt.clientPrev.reset()
+		tt.clientHasPrev = false
+		tt.clientCurStartMS = snapWindowStartToGrid(tt.baseStartMS.Load(), nowMS)
+		return
+	}
+	tt.clientPrev = tt.clientCur
+	tt.clientCur.reset()
+	tt.clientHasPrev = true
+	tt.clientCurStartMS += topKWindowMS
 }
 
 type OperationCounts struct {
@@ -764,11 +1012,8 @@ type OperationCounts struct {
 // the first page of a ranking would omit less active queues.
 func (t *Table) OperationCounts() OperationCounts {
 	tt := t.telemetry
-	tt.mu.Lock()
-	defer tt.mu.Unlock()
 	now := t.clock.NowMS()
-	tt.advanceLocked(now)
-	out := OperationCounts{WindowSeconds: tt.windowSecondsLocked(now)}
+	var out OperationCounts
 	add := func(w *telemetryHalfWindow) {
 		for _, e := range w.accounts.entries[:w.accounts.n] {
 			out.Partial = out.Partial || e.opsErr > 0
@@ -779,92 +1024,126 @@ func (t *Table) OperationCounts() OperationCounts {
 			out.Scavenges += e.scavenges
 		}
 	}
-	add(tt.cur)
-	if tt.hasPrev {
-		add(tt.prev)
+	for i := range tt.shards {
+		s := &tt.shards[i]
+		s.mu.Lock()
+		if s.cur != nil {
+			s.advanceLocked(tt, now, false)
+			if ws := s.windowSecondsLocked(now); ws > out.WindowSeconds {
+				out.WindowSeconds = ws
+			}
+			add(s.cur)
+			if s.hasPrev {
+				add(s.prev)
+			}
+		}
+		s.mu.Unlock()
+	}
+	if out.WindowSeconds <= 0 {
+		out.WindowSeconds = 1.0
 	}
 	return out
 }
 
 func (tt *telemetryTracker) RecordEnqueue(nowMS int64, ptr queue.PointerKey, keyHash uint64, keySample []byte) {
-	tt.mu.Lock()
-	tt.advanceLocked(nowMS)
-	tt.recordEnqueueLocked(ptr, keyHash, keySample)
-	tt.mu.Unlock()
+	s := tt.shardOf(ptr.Scope.L4)
+	s.mu.Lock()
+	s.ensureWindowsLocked()
+	s.advanceLocked(tt, nowMS, true)
+	s.recordEnqueueLocked(tt, ptr, keyHash, keySample)
+	s.mu.Unlock()
 }
 
 func (tt *telemetryTracker) RecordClaimBatch(nowMS int64, ptr queue.PointerKey, items []queue.ClaimedItem) {
 	if len(items) == 0 {
 		return
 	}
-	tt.mu.Lock()
-	tt.advanceLocked(nowMS)
+	s := tt.shardOf(ptr.Scope.L4)
+	s.mu.Lock()
+	s.ensureWindowsLocked()
+	s.advanceLocked(tt, nowMS, true)
 	for i := range items {
-		tt.recordClaimLocked(ptr, items[i].SystemLatencyMS, items[i].SojournLatencyMS)
+		s.recordClaimLocked(tt, ptr, items[i].SystemLatencyMS, items[i].SojournLatencyMS)
 	}
-	tt.mu.Unlock()
+	s.mu.Unlock()
 }
 
 func (tt *telemetryTracker) RecordAck(nowMS int64, ptr queue.PointerKey, execDurMS int64) {
-	tt.mu.Lock()
-	tt.advanceLocked(nowMS)
-	tt.recordAckLocked(ptr, execDurMS)
-	tt.mu.Unlock()
+	s := tt.shardOf(ptr.Scope.L4)
+	s.mu.Lock()
+	s.ensureWindowsLocked()
+	s.advanceLocked(tt, nowMS, true)
+	s.recordAckLocked(tt, ptr, execDurMS)
+	s.mu.Unlock()
 }
 
 func (tt *telemetryTracker) RecordCommitLease(nowMS int64, ackPtr queue.PointerKey, ackExecMS int64, next []queue.EnqueueReq, obsHashes []uint64) {
-	tt.mu.Lock()
-	tt.advanceLocked(nowMS)
-	tt.recordAckLocked(ackPtr, ackExecMS)
+	curIdx := telemetryShardIndex(ackPtr.Scope.L4)
+	s := &tt.shards[curIdx]
+	s.mu.Lock()
+	s.ensureWindowsLocked()
+	s.advanceLocked(tt, nowMS, true)
+	s.recordAckLocked(tt, ackPtr, ackExecMS)
 	for i := range next {
-		tt.recordEnqueueLocked(next[i].Pointer, obsHashes[i], next[i].KeySample)
+		idx := telemetryShardIndex(next[i].Pointer.Scope.L4)
+		if idx != curIdx {
+			s.mu.Unlock()
+			curIdx = idx
+			s = &tt.shards[curIdx]
+			s.mu.Lock()
+			s.ensureWindowsLocked()
+			s.advanceLocked(tt, nowMS, true)
+		}
+		s.recordEnqueueLocked(tt, next[i].Pointer, obsHashes[i], next[i].KeySample)
 	}
-	tt.mu.Unlock()
+	s.mu.Unlock()
 }
 
 func (tt *telemetryTracker) RecordPark(nowMS int64, ptr queue.PointerKey) {
-	tt.mu.Lock()
-	tt.advanceLocked(nowMS)
-	w := tt.cur
+	s := tt.shardOf(ptr.Scope.L4)
+	s.mu.Lock()
+	s.ensureWindowsLocked()
+	s.advanceLocked(tt, nowMS, true)
+	w := s.cur
 	w.accounts.add(ptr.Scope.L1, 0, 0, 0, 0, 1)
 	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 0, 0, 0, 0, 1)
 	w.funcs.add(ptr.Scope, 0, 0, 0, 0, 1)
 	w.hotKeys.add(ptr, 0, 0, 0, 0, 1)
-	tt.mu.Unlock()
+	s.mu.Unlock()
 }
 
 func (tt *telemetryTracker) RecordScavenge(nowMS int64, ptr queue.PointerKey, clientID string, provisional bool) {
-	var cidBytes []byte
-	var cidHash uint64
-	if clientID != "" {
-		cidBytes = []byte(clientID)
-		cidHash = xxhash.Sum64(cidBytes)
-	}
-	tt.mu.Lock()
-	tt.advanceLocked(nowMS)
-	w := tt.cur
+	s := tt.shardOf(ptr.Scope.L4)
+	s.mu.Lock()
+	s.ensureWindowsLocked()
+	s.advanceLocked(tt, nowMS, true)
+	w := s.cur
 	w.accounts.add(ptr.Scope.L1, 0, 0, 0, 1, 0)
 	w.envs.add(envScopeKey{L1: ptr.Scope.L1, L2: ptr.Scope.L2}, 0, 0, 0, 1, 0)
 	w.funcs.add(ptr.Scope, 0, 0, 0, 1, 0)
 	w.hotKeys.add(ptr, 0, 0, 0, 1, 0)
-	if provisional {
-		w.clients.add(clientID, 0, 1, 0)
-	} else {
-		w.clients.add(clientID, 1, 0, 0)
-	}
-	if a := w.envAccum(ptr.Scope); a != nil {
+	if a := s.envAccumLocked(tt, ptr.Scope); a != nil {
 		a.scavenges++
 	}
-	if a := w.funcAccum(ptr.Scope); a != nil {
+	if a := s.funcAccumLocked(tt, ptr.Scope); a != nil {
 		a.scavenges++
 	}
+	s.mu.Unlock()
+
 	if clientID != "" {
+		cidBytes := []byte(clientID)
+		cidHash := xxhash.Sum64(cidBytes)
+		ck := clientKeyFromString(clientID)
+		tt.clientMu.Lock()
+		tt.advanceClientLocked(nowMS, true)
 		if provisional {
+			tt.clientCur.add(clientID, 0, 1, 0)
 			tt.topProvisionalDead.Observe(cidHash, cidBytes, 1)
 		} else {
+			tt.clientCur.add(clientID, 1, 0, 0)
 			tt.topDead.Observe(cidHash, cidBytes, 1)
 		}
-		if ent := tt.getOrCreateClientLocked(clientKeyFromString(clientID)); ent != nil {
+		if ent := tt.getOrCreateClientLocked(ck); ent != nil {
 			if provisional {
 				ent.provisionalDeaths++
 			} else {
@@ -874,8 +1153,8 @@ func (tt *telemetryTracker) RecordScavenge(nowMS int64, ptr queue.PointerKey, cl
 				ent.lastDeathAtMS = nowMS
 			}
 		}
+		tt.clientMu.Unlock()
 	}
-	tt.mu.Unlock()
 }
 
 func (tt *telemetryTracker) RecordStaleTokenReject(nowMS int64, clientID string) {
@@ -885,9 +1164,9 @@ func (tt *telemetryTracker) RecordStaleTokenReject(nowMS int64, clientID string)
 	b := []byte(clientID)
 	h := xxhash.Sum64(b)
 	ck := clientKeyFromString(clientID)
-	tt.mu.Lock()
-	tt.advanceLocked(nowMS)
-	tt.cur.clients.add(clientID, 0, 0, 1)
+	tt.clientMu.Lock()
+	tt.advanceClientLocked(nowMS, true)
+	tt.clientCur.add(clientID, 0, 0, 1)
 	tt.topZombie.Observe(h, b, 1)
 	if ent := tt.getOrCreateClientLocked(ck); ent != nil {
 		ent.staleTokenRejects++
@@ -895,25 +1174,26 @@ func (tt *telemetryTracker) RecordStaleTokenReject(nowMS int64, clientID string)
 			ent.lastDeathAtMS = nowMS
 		}
 	}
-	tt.mu.Unlock()
+	tt.clientMu.Unlock()
 }
 
 func (tt *telemetryTracker) AdjustClientActiveKey(key clientKey, delta int64) {
 	if key.isEmpty() || delta == 0 {
 		return
 	}
-	tt.mu.Lock()
+	tt.clientMu.Lock()
 	tt.adjustClientActiveLocked(key, delta)
-	tt.mu.Unlock()
+	tt.clientMu.Unlock()
 }
 
 func (tt *telemetryTracker) UpdateBucketDepth(scope [16]byte, oldDepth, newDepth int64) {
 	if oldDepth == newDepth {
 		return
 	}
-	tt.mu.Lock()
-	tt.updateBucketDepthLocked(scope, oldDepth, newDepth)
-	tt.mu.Unlock()
+	s := tt.shardOf(scope)
+	s.mu.Lock()
+	s.updateBucketDepthLocked(tt, scope, oldDepth, newDepth)
+	s.mu.Unlock()
 }
 
 // applyTelemetry is one bucket depth change and one client lease change made
@@ -939,9 +1219,9 @@ func (t *Table) bufferTelemetryLocked(scope [16]byte, oldDepth, newDepth int64, 
 		return
 	}
 	if len(t.applyTelem) >= applyTelemetryFlushLen {
-		t.telemetry.mu.Lock()
-		t.telemetry.replayApplyLocked(t.applyTelem)
-		t.telemetry.mu.Unlock()
+		t.telemetry.applyMu.Lock()
+		t.telemetry.replayApply(t.applyTelem)
+		t.telemetry.applyMu.Unlock()
 		t.applyTelem = t.applyTelem[:0]
 	}
 	t.applyTelem = append(t.applyTelem, applyTelemetry{
@@ -953,16 +1233,47 @@ func (t *Table) bufferTelemetryLocked(scope [16]byte, oldDepth, newDepth int64, 
 	})
 }
 
-func (tt *telemetryTracker) replayApplyLocked(buf []applyTelemetry) {
+// replayApply replays buffered commit telemetry in strict commit order, locking
+// at most one scope shard (batching consecutive same-shard updates) and then
+// clientMu once if any entry updated client active leases. Caller locks applyMu.
+func (tt *telemetryTracker) replayApply(buf []applyTelemetry) {
+	hasClient := false
+	curIdx := -1
 	for i := range buf {
 		e := &buf[i]
-		tt.updateBucketDepthLocked(e.scope, e.oldDepth, e.newDepth)
-		tt.adjustClientActiveLocked(e.client, e.delta)
+		if !e.client.isEmpty() && e.delta != 0 {
+			hasClient = true
+		}
+		if e.oldDepth == e.newDepth {
+			continue
+		}
+		idx := telemetryShardIndex(e.scope)
+		if idx != curIdx {
+			if curIdx >= 0 {
+				tt.shards[curIdx].mu.Unlock()
+			}
+			tt.shards[idx].mu.Lock()
+			curIdx = idx
+		}
+		tt.shards[idx].updateBucketDepthLocked(tt, e.scope, e.oldDepth, e.newDepth)
+	}
+	if curIdx >= 0 {
+		tt.shards[curIdx].mu.Unlock()
+	}
+	if hasClient {
+		tt.clientMu.Lock()
+		for i := range buf {
+			e := &buf[i]
+			if !e.client.isEmpty() && e.delta != 0 {
+				tt.adjustClientActiveLocked(e.client, e.delta)
+			}
+		}
+		tt.clientMu.Unlock()
 	}
 }
 
 // unlockCommit unlocks cmu and replays the telemetry that apply buffered while
-// cmu was locked.  tt.mu is locked before cmu is unlocked, so the next drain
+// cmu was locked.  applyMu is locked before cmu is unlocked, so the next drain
 // cannot replay its entries ahead of these.  every cmu unlock after a drain
 // must use it, or the buffered entries reach the tracker late.
 func (t *Table) unlockCommit() {
@@ -971,31 +1282,35 @@ func (t *Table) unlockCommit() {
 		return
 	}
 	tt := t.telemetry
-	tt.mu.Lock()
+	tt.applyMu.Lock()
 	buf := t.applyTelem
 	t.applyTelem = t.applyTelemSpare[:0]
 	t.applyTelemSpare = nil
 	t.cmu.Unlock()
-	tt.replayApplyLocked(buf)
+	tt.replayApply(buf)
 	t.applyTelemSpare = buf[:0]
-	tt.mu.Unlock()
+	tt.applyMu.Unlock()
 }
 
 func (tt *telemetryTracker) RotateHLL() {
-	tt.mu.Lock()
-	for _, gs := range tt.groups {
-		gs.hll.Rotate()
-		gs.hllGen++
-		gs.estDirty = true
+	for i := range tt.shards {
+		s := &tt.shards[i]
+		s.mu.Lock()
+		for _, gs := range s.groups {
+			gs.hll.Rotate()
+			gs.hllGen++
+			gs.estDirty = true
+		}
+		s.mu.Unlock()
 	}
-	tt.mu.Unlock()
 }
 
 func (tt *telemetryTracker) GroupSketches(groupScope [16]byte) (queue.GroupSketchesSnapshot, bool) {
-	tt.mu.Lock()
-	gs, ok := tt.groups[groupScope]
+	s := tt.shardOf(groupScope)
+	s.mu.Lock()
+	gs, ok := s.groups[groupScope]
 	if !ok {
-		tt.mu.Unlock()
+		s.mu.Unlock()
 		return queue.GroupSketchesSnapshot{}, false
 	}
 	snap := queue.GroupSketchesSnapshot{
@@ -1011,7 +1326,7 @@ func (tt *telemetryTracker) GroupSketches(groupScope [16]byte) (queue.GroupSketc
 	dirty := gs.estDirty
 	cachedEst := gs.cachedEst
 	gen := gs.hllGen
-	tt.mu.Unlock()
+	s.mu.Unlock()
 
 	if !dirty {
 		snap.EstimatedUniqueKeys = cachedEst
@@ -1028,18 +1343,18 @@ func (tt *telemetryTracker) GroupSketches(groupScope [16]byte) (queue.GroupSketc
 		est = estimateHLLRegs(&combined)
 	}
 	snap.EstimatedUniqueKeys = est
-	tt.mu.Lock()
-	if cur := tt.groups[groupScope]; cur == gs && cur.hllGen == gen {
+	s.mu.Lock()
+	if cur := s.groups[groupScope]; cur == gs && cur.hllGen == gen {
 		cur.cachedEst = est
 		cur.estDirty = false
 	}
-	tt.mu.Unlock()
+	s.mu.Unlock()
 	return snap, true
 }
 
 func (tt *telemetryTracker) ClientDeathSnapshot() queue.ClientDeathSnapshot {
-	tt.mu.Lock()
-	defer tt.mu.Unlock()
+	tt.clientMu.Lock()
+	defer tt.clientMu.Unlock()
 	clients := make([]queue.ClientDeathEntry, 0, len(tt.clients))
 	for _, ent := range tt.clients {
 		clients = append(clients, queue.ClientDeathEntry{
@@ -1069,41 +1384,74 @@ func (tt *telemetryTracker) ClientDeathSnapshot() queue.ClientDeathSnapshot {
 }
 
 func (tt *telemetryTracker) Clear() {
-	tt.mu.Lock()
-	tt.cur.reset()
-	tt.prev.reset()
-	tt.curStartMS = 0
-	tt.hasPrev = false
-	clear(tt.groups)
-	tt.idleGroupHead = nil
-	tt.idleGroupTail = nil
+	// Acquire applyMu (obeying t.cmu -> applyMu -> {shards[i].mu, clientMu})
+	// so any in-flight unlockCommit replayApply(buf) drains completely before
+	// Clear resets state during RestoreFromCheckpoint.
+	tt.applyMu.Lock()
+	defer tt.applyMu.Unlock()
+	tt.baseStartMS.Store(0)
+	for i := range tt.shards {
+		s := &tt.shards[i]
+		s.mu.Lock()
+		if s.cur != nil {
+			tt.totalCurEnvScopes.Add(-int64(len(s.cur.envLL)))
+			tt.totalCurFuncScopes.Add(-int64(len(s.cur.funcLL)))
+			s.cur.reset()
+		}
+		if s.prev != nil {
+			s.prev.reset()
+		}
+		s.curStartMS = 0
+		s.hasPrev = false
+		if len(s.groups) > 0 {
+			tt.totalGroups.Add(-int64(len(s.groups)))
+			clear(s.groups)
+		}
+		if s.idleGroupCount > 0 {
+			tt.totalIdleGroups.Add(-int64(s.idleGroupCount))
+			s.idleGroupCount = 0
+		}
+		s.idleGroupHead = nil
+		s.idleGroupTail = nil
+		s.mu.Unlock()
+	}
+	tt.clientMu.Lock()
+	tt.clientCur.reset()
+	tt.clientPrev.reset()
+	tt.clientCurStartMS = 0
+	tt.clientHasPrev = false
 	tt.topDead = SpaceSavingTopK{}
 	tt.topProvisionalDead = SpaceSavingTopK{}
 	tt.topZombie = SpaceSavingTopK{}
 	clear(tt.clients)
 	tt.idleClientHead = nil
 	tt.idleClientTail = nil
-	tt.mu.Unlock()
+	tt.clientMu.Unlock()
 }
 
 // FunctionRates returns the rolling mean execution time (ms) and completion
 // rate (acks/sec) for scope across the active cur+prev telemetry windows.
 func (tt *telemetryTracker) FunctionRates(nowMS int64, scope queue.ScopePath) (meanExecMS float64, completionRate float64) {
-	tt.mu.Lock()
-	tt.advanceLocked(nowMS)
-	winSec := tt.windowSecondsLocked(nowMS)
+	s := tt.shardOf(scope.L4)
+	s.mu.Lock()
+	if s.cur == nil {
+		s.mu.Unlock()
+		return 0, 0
+	}
+	s.advanceLocked(tt, nowMS, false)
+	winSec := s.windowSecondsLocked(nowMS)
 	var acks, sumExecMS int64
-	if a := tt.cur.funcLL[scope]; a != nil {
+	if a := s.cur.funcLL[scope]; a != nil {
 		acks += a.acks
 		sumExecMS += a.sumExecTimeMS
 	}
-	if tt.hasPrev {
-		if a := tt.prev.funcLL[scope]; a != nil {
+	if s.hasPrev {
+		if a := s.prev.funcLL[scope]; a != nil {
 			acks += a.acks
 			sumExecMS += a.sumExecTimeMS
 		}
 	}
-	tt.mu.Unlock()
+	s.mu.Unlock()
 	if acks > 0 {
 		meanExecMS = float64(sumExecMS) / float64(acks)
 		if winSec <= 0 {
@@ -1269,24 +1617,42 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 	bucketTopN := normalizeBucketTopN(opts.TopN)
 	hasScopeFilter := opts.FilterScope != nil && isValidScopeLevel(opts.FilterLevel)
 
-	// 1. Snapshot rolling cur + prev windows under telemetry mutex first so
+	// 1. Snapshot rolling cur + prev windows across all 16 telemetry shards
+	//    (locking one shard at a time) plus client rolling traffic so
 	//    per-function rolling rates (fnLLMap) are available as fallbacks when
 	//    computing per-bucket burndown during the stripe walk.
-	t.telemetry.mu.Lock()
-	t.telemetry.advanceLocked(nowMS)
-	winSec := t.telemetry.windowSecondsLocked(nowMS)
-
 	var snap queue.TopKSnapshot
-	snap.WindowSeconds = winSec
+	var winSec float64
 	var latencySamples []*queue.ScopeLatency
 
-	windows := []*telemetryHalfWindow{t.telemetry.cur}
-	if t.telemetry.hasPrev {
-		windows = append(windows, t.telemetry.prev)
-	}
+	// Merge Top-K accounts, envs, functions, hot keys, clients across all shards + cur/prev.
+	acctMap := make(map[[16]byte]*queue.AccountTrafficEntry)
+	envMap := make(map[envScopeKey]*queue.EnvTrafficEntry)
+	fnMap := make(map[queue.ScopePath]*queue.FunctionTrafficEntry)
+	hkMap := make(map[queue.PointerKey]*queue.HotKeyEntry)
+	clMap := make(map[string]*queue.ClientTrafficEntry)
 
-	// Combine HLL + histograms (HLL estimation runs strictly outside tt.mu).
-	for _, w := range windows {
+	envLLMap := make(map[envScopeKey]*queue.LittlesLawMetrics)
+	fnLLMap := make(map[queue.ScopePath]*queue.LittlesLawMetrics)
+
+	type groupEst struct {
+		grp [16]byte
+		est int64
+	}
+	type dirtyGroupSnap struct {
+		shardIdx int
+		grp      [16]byte
+		gs       *groupSketch
+		gen      uint64
+		prevIdx  int
+		cur      [queue.HLLRegisters]uint8
+		estF     float64
+	}
+	var groupEsts []groupEst
+	var dirtyGroups []dirtyGroupSnap
+	var dirtyPrevRegs [][queue.HLLRegisters]uint8
+
+	mergeHalfWindow := func(w *telemetryHalfWindow) {
 		for i := 0; i < queue.HLLRegisters; i++ {
 			if w.hll.Regs[i] > snap.HLLRegs[i] {
 				snap.HLLRegs[i] = w.hll.Regs[i]
@@ -1297,19 +1663,6 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 			snap.SojournLatencyBinsMS[i] += w.sojLat[i]
 			snap.ExecDurationBinsMS[i] += w.execDur[i]
 		}
-	}
-
-	// Merge Top-K accounts, envs, functions, hot keys, clients across cur+prev.
-	acctMap := make(map[[16]byte]*queue.AccountTrafficEntry)
-	envMap := make(map[envScopeKey]*queue.EnvTrafficEntry)
-	fnMap := make(map[queue.ScopePath]*queue.FunctionTrafficEntry)
-	hkMap := make(map[queue.PointerKey]*queue.HotKeyEntry)
-	clMap := make(map[string]*queue.ClientTrafficEntry)
-
-	envLLMap := make(map[envScopeKey]*queue.LittlesLawMetrics)
-	fnLLMap := make(map[queue.ScopePath]*queue.LittlesLawMetrics)
-
-	for _, w := range windows {
 		for i := 0; i < w.accounts.n; i++ {
 			e := &w.accounts.entries[i]
 			if opts.FilterAccount != nil && e.key != *opts.FilterAccount {
@@ -1398,20 +1751,6 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 			cur.EstOpsError += e.opsErr
 			cur.Samples += e.samples
 		}
-		for i := 0; i < w.clients.n; i++ {
-			e := &w.clients.entries[i]
-			cur := clMap[e.clientID]
-			if cur == nil {
-				cur = &queue.ClientTrafficEntry{ClientID: e.clientID}
-				clMap[e.clientID] = cur
-			}
-			cur.ConfirmedDeaths += e.confirmedDeaths
-			cur.ProvisionalDeaths += e.provisionalDeaths
-			cur.StaleTokenRejects += e.staleRejects
-			cur.EstOps += e.ops
-			cur.EstOpsError += e.opsErr
-			cur.Samples += e.samples
-		}
 		for k, acc := range w.envLL {
 			if opts.FilterAccount != nil && k.L1 != *opts.FilterAccount {
 				continue
@@ -1465,24 +1804,22 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 			m.SumExecTimeMS += acc.sumExecTimeMS
 		}
 	}
-	type groupEst struct {
-		grp [16]byte
-		est int64
-	}
-	type dirtyGroupSnap struct {
-		grp     [16]byte
-		gs      *groupSketch
-		gen     uint64
-		prevIdx int
-		cur     [queue.HLLRegisters]uint8
-		estF    float64
-	}
-	var groupEsts []groupEst
-	var dirtyGroups []dirtyGroupSnap
-	var dirtyPrevRegs [][queue.HLLRegisters]uint8
-	if len(t.telemetry.groups) > 0 {
-		groupEsts = make([]groupEst, 0, len(t.telemetry.groups))
-		for grp, gs := range t.telemetry.groups {
+
+	tt := t.telemetry
+	for idx := range tt.shards {
+		s := &tt.shards[idx]
+		s.mu.Lock()
+		if s.cur != nil {
+			s.advanceLocked(tt, nowMS, false)
+			if ws := s.windowSecondsLocked(nowMS); ws > winSec {
+				winSec = ws
+			}
+			mergeHalfWindow(s.cur)
+			if s.hasPrev {
+				mergeHalfWindow(s.prev)
+			}
+		}
+		for grp, gs := range s.groups {
 			if !gs.estDirty {
 				if est := int64(math.Round(gs.cachedEst)); est > 0 {
 					groupEsts = append(groupEsts, groupEst{grp: grp, est: est})
@@ -1495,17 +1832,54 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 				dirtyPrevRegs = append(dirtyPrevRegs, gs.hll.Prev.Regs)
 			}
 			dirtyGroups = append(dirtyGroups, dirtyGroupSnap{
-				grp:     grp,
-				gs:      gs,
-				gen:     gs.hllGen,
-				prevIdx: prevIdx,
-				cur:     gs.hll.Cur.Regs,
+				shardIdx: idx,
+				grp:      grp,
+				gs:       gs,
+				gen:      gs.hllGen,
+				prevIdx:  prevIdx,
+				cur:      gs.hll.Cur.Regs,
 			})
 		}
+		s.mu.Unlock()
 	}
-	t.telemetry.mu.Unlock()
 
-	// Run all HLL estimations strictly OUTSIDE telemetryTracker.mu so
+	mergeClientTraffic := func(ct *ssClientTraffic) {
+		for i := 0; i < ct.n; i++ {
+			e := &ct.entries[i]
+			cur := clMap[e.clientID]
+			if cur == nil {
+				cur = &queue.ClientTrafficEntry{ClientID: e.clientID}
+				clMap[e.clientID] = cur
+			}
+			cur.ConfirmedDeaths += e.confirmedDeaths
+			cur.ProvisionalDeaths += e.provisionalDeaths
+			cur.StaleTokenRejects += e.staleRejects
+			cur.EstOps += e.ops
+			cur.EstOpsError += e.opsErr
+			cur.Samples += e.samples
+		}
+	}
+	tt.clientMu.Lock()
+	if tt.clientCurStartMS != 0 {
+		tt.advanceClientLocked(nowMS, false)
+		if tt.clientCur.n > 0 || tt.clientHasPrev {
+			if ws := windowSecondsFromStart(tt.clientCurStartMS, tt.clientHasPrev, nowMS); ws > winSec {
+				winSec = ws
+			}
+		}
+		mergeClientTraffic(&tt.clientCur)
+		if tt.clientHasPrev {
+			mergeClientTraffic(&tt.clientPrev)
+		}
+	}
+	tt.clientMu.Unlock()
+
+	if winSec <= 0 {
+		winSec = 1.0
+	}
+	snap.WindowSeconds = winSec
+
+	// Run all HLL estimations strictly OUTSIDE shard mutexes so
 	// TelemetrySnapshot never blocks foreground Enqueue/Claim/Ack apply.
 	snap.RollingUniqueKeys = uint64(math.Round(estimateHLLRegs(&snap.HLLRegs)))
 	if len(dirtyGroups) > 0 {
@@ -1524,15 +1898,25 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 				groupEsts = append(groupEsts, groupEst{grp: d.grp, est: est})
 			}
 		}
-		t.telemetry.mu.Lock()
+		// dirtyGroups are already ordered by shardIdx; write back one shard at a time.
+		curShard := -1
 		for i := range dirtyGroups {
 			d := &dirtyGroups[i]
-			if cur := t.telemetry.groups[d.grp]; cur == d.gs && cur.hllGen == d.gen {
+			if d.shardIdx != curShard {
+				if curShard >= 0 {
+					tt.shards[curShard].mu.Unlock()
+				}
+				curShard = d.shardIdx
+				tt.shards[curShard].mu.Lock()
+			}
+			if cur := tt.shards[curShard].groups[d.grp]; cur == d.gs && cur.hllGen == d.gen {
 				cur.cachedEst = d.estF
 				cur.estDirty = false
 			}
 		}
-		t.telemetry.mu.Unlock()
+		if curShard >= 0 {
+			tt.shards[curShard].mu.Unlock()
+		}
 	}
 
 	// 2. Collect live L (BacklogSize, InProgCount) per Env & Function, live

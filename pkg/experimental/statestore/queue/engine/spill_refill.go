@@ -918,7 +918,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 
 	st.mu.Lock()
 	ps := st.ptrs[ptr]
-	if ps == nil || (ps.coldCount <= 0 && ps.inTransitCount <= 0) {
+	if ps == nil || (ps.coldCount <= ps.coldWheelCount && ps.inTransitCount <= 0) {
 		st.mu.Unlock()
 		return nil
 	}
@@ -1289,6 +1289,19 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 		}
 	}
 
+	// If the pointer had no ColdFIFO items at entry (e.g. coldWheel-only plus
+	// inTransitCold drained in Step 0), re-check under st.mu before acquiring
+	// coldGateMu so we never contend on coldGateMu for a no-op ColdFIFO pop.
+	if !hasColdFIFO || len(pendingInTransit) > 0 {
+		st.mu.Lock()
+		psPost := st.ptrs[ptr]
+		hasFIFO := psPost != nil && psPost.coldCount > psPost.coldWheelCount
+		st.mu.Unlock()
+		if !hasFIFO {
+			return nil
+		}
+	}
+
 	const maxRefillBytes int64 = 16 << 20
 	maxRounds := max(256, need+64)
 	var refillBytes int64
@@ -1338,7 +1351,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 		// inside coldGateMu + st.mu (never cache across unlocked windows).
 		st.mu.Lock()
 		psCur := st.ptrs[ptr]
-		if psCur == nil || psCur.coldCount <= 0 {
+		if psCur == nil || psCur.coldCount <= psCur.coldWheelCount {
 			st.mu.Unlock()
 			t.coldGateMu.Unlock()
 			return nil

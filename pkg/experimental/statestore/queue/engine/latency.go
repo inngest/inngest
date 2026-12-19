@@ -59,10 +59,8 @@ func (t *Table) QueueHistograms() (queue.ScopeLatency, float64, bool) {
 func (t *Table) latencyHistograms(nowMS int64, scope queue.ScopePath, level uint8, all bool) (queue.ScopeLatency, float64, bool) {
 	row := queue.ScopeLatency{Scope: scope, Level: level}
 	partial := false
+	var seconds float64
 	tt := t.telemetry
-	tt.mu.Lock()
-	tt.advanceLocked(nowMS)
-	seconds := tt.windowSecondsLocked(nowMS)
 	add := func(w *telemetryHalfWindow) {
 		partial = partial || w.latencyEvicted
 		for sc, a := range w.funcLL {
@@ -71,11 +69,24 @@ func (t *Table) latencyHistograms(nowMS int64, scope queue.ScopePath, level uint
 			}
 		}
 	}
-	add(tt.cur)
-	if tt.hasPrev {
-		add(tt.prev)
+	for i := range tt.shards {
+		s := &tt.shards[i]
+		s.mu.Lock()
+		if s.cur != nil {
+			s.advanceLocked(tt, nowMS, false)
+			if ws := s.windowSecondsLocked(nowMS); ws > seconds {
+				seconds = ws
+			}
+			add(s.cur)
+			if s.hasPrev {
+				add(s.prev)
+			}
+		}
+		s.mu.Unlock()
 	}
-	tt.mu.Unlock()
+	if seconds <= 0 {
+		seconds = 1.0
+	}
 	return row, seconds, partial
 }
 

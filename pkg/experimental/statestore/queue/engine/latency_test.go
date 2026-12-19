@@ -26,7 +26,7 @@ func TestQueueScopeLatencyOverflow(t *testing.T) {
 	ptr := perfTestPtr(1, 2, 3, 4, 1)
 	tr.RecordClaimBatch(1, ptr, []queue.ClaimedItem{{SystemLatencyMS: math.MaxInt64, SojournLatencyMS: 1}})
 	tr.RecordAck(1, ptr, -1)
-	row := tr.cur.funcLL[ptr.Scope].latency
+	row := tr.shardOf(ptr.Scope.L4).cur.funcLL[ptr.Scope].latency
 	require.Equal(t, uint64(math.MaxUint64), row.SystemWait.MaxUS)
 	require.Equal(t, uint64(math.MaxUint64), row.QueueWait.MaxUS)
 	require.Equal(t, uint32(1), row.Execution.Bins[0])

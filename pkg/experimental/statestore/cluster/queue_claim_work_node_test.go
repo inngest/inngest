@@ -15,6 +15,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/stretchr/testify/require"
@@ -790,6 +791,178 @@ func TestClaimWorkNode_IdempotentReplayAndAdmissionLimit(t *testing.T) {
 	parkCancel()
 	wg.Wait()
 	require.Zero(t, h.node.ClaimWorkActive())
+}
+
+// Verifies:
+// (a) ClaimWorkNode does not re-scan shard replay caches across spurious wakeups
+//     when topology (topoSeq) is unchanged;
+// (b) ClaimWorkNode re-checks replay caches when topoSeq advances; and
+// (c) Concurrent MsgQueueClaimWork and ClaimWorkNode sharing the same
+//     (OwnerID, Seq) nonce serialize cleanly via AcquireNonce without claiming
+//     duplicate items.
+func TestClaimWorkNode_ReplayLookupGatingAndConcurrentMsgQueueClaimWork(t *testing.T) {
+	ctx := context.Background()
+	h := newSingleNodeMultiShardQueueHarness(t, sys.NewRealClock(), 2, 16)
+
+	// Part 1: topoSeq-gated replay.Lookup skip & re-check.
+	owner := testBytes16(0xA7)
+	nonceKey := queueengine.ClaimWorkNonceKey{OwnerID: owner, Seq: 42}
+	rawReq, err := EncodeQueueClaimWorkNodeReq(QueueClaimWorkNodeReq{
+		Header: ClientHeader{TableVersion: h.coord.Table().Version},
+		Req: stqueue.ClaimWorkNodeReq{
+			OwnerID:  owner,
+			Seq:      42,
+			ClientID: "topo-replay-worker",
+			MaxItems: 1,
+			MaxWait:  4 * time.Second,
+		},
+	})
+	require.NoError(t, err)
+
+	type nodeRes struct {
+		resp stqueue.ClaimWorkNodeResp
+		err  error
+	}
+	resCh := make(chan nodeRes, 1)
+	go func() {
+		_, b, rpcErr := h.node.HandleRPC(ctx, MsgQueueClaimWorkNode, rawReq)
+		if rpcErr != nil {
+			resCh <- nodeRes{err: rpcErr}
+			return
+		}
+		wire, decErr := DecodeQueueClaimWorkNodeResp(b)
+		if decErr != nil {
+			resCh <- nodeRes{err: decErr}
+			return
+		}
+		resCh <- nodeRes{resp: wire.Resp, err: DecodeWireError(wire.Err)}
+	}()
+
+	waitCondReal(t, 2*time.Second, "ClaimWorkNode parked on wake hub", func() bool {
+		return h.node.ClaimWorkNodeWaiters() == 1
+	})
+
+	// Inject a replay entry directly AFTER iteration 0 already ran and parked.
+	ms0 := h.node.mountedShardFast(h.shards[0])
+	require.NotNil(t, ms0)
+	nowMS := h.clk.NowMS()
+	injectedResp := stqueue.ClaimWorkResp{
+		Items: []stqueue.ClaimedItem{{
+			ItemID:     []byte("injected-replay-item"),
+			LeaseToken: 9999,
+		}},
+	}
+	ms0.queue.ClaimWorkReplay().Record(nonceKey, injectedResp, nowMS+60_000, nowMS)
+
+	// Trigger multiple readiness wakeups WITHOUT changing topoSeq: the parked
+	// ClaimWorkNode must NOT re-scan replay.Lookup and must re-park.
+	for range 3 {
+		h.node.queueWakeHub.SignalShard(h.shards[0], 1)
+		time.Sleep(15 * time.Millisecond)
+	}
+	select {
+	case got := <-resCh:
+		t.Fatalf("ClaimWorkNode unexpectedly re-scanned replay cache on non-topology wakeup: %+v", got)
+	default:
+	}
+
+	// Now signal a topology change (bumps topoSeq): ClaimWorkNode MUST re-scan
+	// replay caches and immediately return the injected cached response!
+	h.node.queueWakeHub.NotifyTopologyChange(h.shards[0])
+	select {
+	case got := <-resCh:
+		require.NoError(t, got.err)
+		require.Equal(t, h.shards[0], got.resp.ShardID)
+		require.Len(t, got.resp.Resp.Items, 1)
+		require.Equal(t, uint64(9999), got.resp.Resp.Items[0].LeaseToken)
+	case <-time.After(2 * time.Second):
+		t.Fatal("ClaimWorkNode did not re-check replay cache after topology change")
+	}
+
+	// Part 2: Concurrent MsgQueueClaimWork + ClaimWorkNode with the same nonce.
+	// Enqueue 2 ready items on shard 0; both RPCs share (owner2, seq=77) and
+	// MaxItems=1 -> they must serialize via AcquireNonce and BOTH receive the
+	// exact same single claimed item (leaving the 2nd item unclaimed).
+	h.enqueueOnShard(ctx, h.shards[0], 0x8101, "shared-nonce-1", h.clk.NowMS())
+	h.enqueueOnShard(ctx, h.shards[0], 0x8102, "shared-nonce-2", h.clk.NowMS())
+
+	owner2 := testBytes16(0xB8)
+	const sharedSeq = uint64(77)
+
+	rawDirect, err := EncodeQueueClaimWorkReq(QueueClaimWorkReq{
+		Header: ClientHeader{
+			ShardID:      h.shards[0],
+			Epoch:        1,
+			TableVersion: h.coord.Table().Version,
+		},
+		Req: stqueue.ClaimWorkReq{
+			OwnerID:  owner2,
+			Seq:      sharedSeq,
+			ClientID: "direct-worker",
+			MaxItems: 1,
+			MaxWait:  500 * time.Millisecond,
+			ShardID:  h.shards[0],
+		},
+	})
+	require.NoError(t, err)
+	rawNode, err := EncodeQueueClaimWorkNodeReq(QueueClaimWorkNodeReq{
+		Header: ClientHeader{TableVersion: h.coord.Table().Version},
+		Req: stqueue.ClaimWorkNodeReq{
+			OwnerID:  owner2,
+			Seq:      sharedSeq,
+			ClientID: "node-worker",
+			MaxItems: 1,
+			MaxWait:  500 * time.Millisecond,
+			ShardIDs: []uint32{h.shards[0]},
+		},
+	})
+	require.NoError(t, err)
+
+	startCh := make(chan struct{})
+	var directResp stqueue.ClaimWorkResp
+	var nodeResp stqueue.ClaimWorkNodeResp
+	var directErr, nodeErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-startCh
+		_, b, e := h.node.HandleRPC(ctx, MsgQueueClaimWork, rawDirect)
+		if e != nil {
+			directErr = e
+			return
+		}
+		w, e := DecodeQueueClaimWorkResp(b)
+		if e != nil {
+			directErr = e
+			return
+		}
+		directResp, directErr = w.Resp, DecodeWireError(w.Err)
+	}()
+	go func() {
+		defer wg.Done()
+		<-startCh
+		_, b, e := h.node.HandleRPC(ctx, MsgQueueClaimWorkNode, rawNode)
+		if e != nil {
+			nodeErr = e
+			return
+		}
+		w, e := DecodeQueueClaimWorkNodeResp(b)
+		if e != nil {
+			nodeErr = e
+			return
+		}
+		nodeResp, nodeErr = w.Resp, DecodeWireError(w.Err)
+	}()
+	close(startCh)
+	wg.Wait()
+
+	require.NoError(t, directErr)
+	require.NoError(t, nodeErr)
+	require.Len(t, directResp.Items, 1)
+	require.Len(t, nodeResp.Resp.Items, 1)
+	require.Equal(t, directResp.Items[0].ItemID, nodeResp.Resp.Items[0].ItemID, "concurrent MsgQueueClaimWork + ClaimWorkNode claimed different items for same nonce")
+	require.Equal(t, directResp.Items[0].LeaseToken, nodeResp.Resp.Items[0].LeaseToken, "concurrent MsgQueueClaimWork + ClaimWorkNode returned different lease tokens for same nonce")
 }
 
 func TestQueueClaimWorkNode_NoLostWakeupWithConcurrentShardWaiter(t *testing.T) {

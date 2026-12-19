@@ -46,7 +46,8 @@ func ClassifyQueueError(err error) (shard.ErrorClass, bool) {
 		errors.Is(err, ErrColdIndexClosed) ||
 		errors.Is(err, ErrWaitAborted) ||
 		errors.Is(err, coldqueue.ErrStoreClosed) ||
-		errors.Is(err, coldqueue.ErrNeedsCatchup) {
+		errors.Is(err, coldqueue.ErrNeedsCatchup) ||
+		errors.Is(err, coldqueue.ErrCheckpointSuperseded) {
 		return shard.ClassRuntimeControl, true
 	}
 

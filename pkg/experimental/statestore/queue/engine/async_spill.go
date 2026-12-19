@@ -49,7 +49,40 @@ const (
 	// any unspilled pointers.
 	defaultAsyncSpillQueueCap = 4096
 	initialAsyncSpillRingCap  = 64
+
+	// asyncSpillMaxHysteresis caps the excess HeadWindow items above effective
+	// K_hot accumulated before asyncSpillWorker triggers an opportunistic cold
+	// spill. Coalescing 1-item overflows into batches of >= hysteresis avoids
+	// spill/refill ping-pong and Pebble write-amplification while keeping
+	// HeadWindow overshoot tightly bounded (<= +12.5% of DefaultMaxKHot=512).
+	asyncSpillMaxHysteresis = 64
 )
+
+// asyncSpillHysteresis returns the batch hysteresis above effective K_hot
+// required before opportunistic async spilling runs. Parked pointers
+// (effKHot == 0) and tiny test budgets (effKHot <= 1) return 1 so spilling
+// triggers immediately at hw.Len() > effKHot.
+func asyncSpillHysteresis(effKHot int) int {
+	if effKHot <= 1 {
+		return 1
+	}
+	return min(asyncSpillMaxHysteresis, effKHot/2)
+}
+
+// needsAsyncSpillLocked reports whether ps has exceeded effective K_hot by at
+// least asyncSpillHysteresis (accounting for pinned provisional reservations,
+// matching spillPointerUpToInternalLocked). Caller locks st.mu.
+func (t *Table) needsAsyncSpillLocked(ps *pointerState, kHot int) bool {
+	if ps == nil || ps.evictPinCount != 0 {
+		return false
+	}
+	effKHot := effectivePointerKHotLocked(ps, kHot)
+	threshold := effKHot + asyncSpillHysteresis(effKHot)
+	if effKHot > 0 && !ps.parked {
+		threshold += int(t.volatileProvCountLocked(ps))
+	}
+	return ps.hw.Len() >= threshold
+}
 
 type asyncSpillEntry struct {
 	ptr        queue.PointerKey
@@ -298,12 +331,11 @@ func (t *Table) scheduleAsyncSpill(ptr queue.PointerKey) {
 	// observation can never be stamped with a post-restore generation.
 	restoreGen := t.restoreGen.Load()
 	kHot := t.AdaptiveKHot()
-	// Fast path: skip the async spill queue completely on the common case where
-	// HeadWindow is within K_hot.
+	// Fast path: skip the async spill queue completely until HeadWindow exceeds
+	// effective K_hot by at least asyncSpillHysteresis.
 	st := t.stripeOf(ptr)
 	st.mu.Lock()
-	ps := st.ptrs[ptr]
-	needSpill := ps != nil && ps.evictPinCount == 0 && ps.hw.Len() > effectivePointerKHotLocked(ps, kHot)
+	needSpill := t.needsAsyncSpillLocked(st.ptrs[ptr], kHot)
 	st.mu.Unlock()
 	if !needSpill {
 		return
@@ -326,8 +358,7 @@ func (t *Table) spillPointerAsync(ptr queue.PointerKey, restoreGen uint64) {
 	kHot := t.AdaptiveKHot()
 	st := t.stripeOf(ptr)
 	st.mu.Lock()
-	ps := st.ptrs[ptr]
-	needSpill := ps != nil && ps.evictPinCount == 0 && ps.hw.Len() > effectivePointerKHotLocked(ps, kHot)
+	needSpill := t.needsAsyncSpillLocked(st.ptrs[ptr], kHot)
 	st.mu.Unlock()
 	if !needSpill {
 		return

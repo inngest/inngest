@@ -1145,7 +1145,7 @@ type Table struct {
 	lastApplyErr atomic.Pointer[error]
 
 	// applyTelem is guarded by cmu.  applyTelemSpare is guarded by
-	// telemetry.mu and is the slice that unlockCommit gives back after a replay.
+	// telemetry.applyMu and is the slice that unlockCommit gives back after a replay.
 	applyTelem      []applyTelemetry
 	applyTelemSpare []applyTelemetry
 

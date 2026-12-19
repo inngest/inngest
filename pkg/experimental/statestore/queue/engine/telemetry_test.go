@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -61,11 +62,8 @@ func TestBoundedDrainedPointersTrackerSketchesTelemetry(t *testing.T) {
 		t.Fatalf("expected 0 retained pointers in ptrReg, got ptrByHash=%d scopeToPtrs=%d", ptrByHashLen, scopeLen)
 	}
 
-	tbl.telemetry.mu.Lock()
-	skLen := len(tbl.telemetry.groups)
-	envLen := len(tbl.telemetry.cur.envLL)
-	fnLen := len(tbl.telemetry.cur.funcLL)
-	tbl.telemetry.mu.Unlock()
+	skLen := tbl.telemetry.groupCount()
+	envLen, fnLen := tbl.telemetry.curScopeCounts()
 	if skLen > maxSketchGroups {
 		t.Fatalf("expected sketch groups <= %d, got %d", maxSketchGroups, skLen)
 	}
@@ -334,5 +332,174 @@ func TestTelemetrySnapshot_FilterScopeZeroDepthGatingAndBurndownMerge(t *testing
 	got := merged.TopBucketsByBurndown[0]
 	if !got.BurndownKnown || math.Abs(got.EstBurndownSec-10.0) > 0.01 || got.BurndownSource != "rolling_ack_rate" {
 		t.Fatalf("merged burndown = %+v, want known=true est=10.0 src=rolling_ack_rate", got)
+	}
+}
+
+func TestTelemetrySharded_CrossShardMergeAndRaceStress(t *testing.T) {
+	tbl, _, clk, _, _ := newTestTable(t)
+	defer func() { _ = tbl.Close() }()
+
+	now := clk.NowMS()
+	tt := tbl.telemetry
+
+	// Pick 32 distinct L4 scopes so multiple telemetry shards are hit.
+	const numScopes = 32
+	ptrs := make([]queue.PointerKey, numScopes)
+	shardsHit := make(map[int]bool)
+	for i := 0; i < numScopes; i++ {
+		ptrs[i] = perfTestPtr(1, 2, 3, uint64(i+1), uint64(i+1))
+		shardsHit[telemetryShardIndex(ptrs[i].Scope.L4)] = true
+	}
+	if len(shardsHit) < 8 {
+		t.Fatalf("expected telemetryShardIndex to spread 32 scopes across >= 8 shards, got %d", len(shardsHit))
+	}
+
+	var wg sync.WaitGroup
+	const perScope = 10
+	for i := 0; i < numScopes; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ptr := ptrs[idx]
+			nextPtr := ptrs[(idx+1)%numScopes]
+			for j := 0; j < perScope; j++ {
+				kh := uint64(idx*1000 + j + 1)
+				tt.RecordEnqueue(now, ptr, kh, []byte("k"))
+				tt.RecordClaimBatch(now, ptr, []queue.ClaimedItem{{SystemLatencyMS: 5, SojournLatencyMS: 10}})
+				tt.RecordAck(now, ptr, 20)
+				tt.RecordCommitLease(now, ptr, 15, []queue.EnqueueReq{{Pointer: nextPtr}}, []uint64{kh + 500})
+				tt.RecordPark(now, ptr)
+				tt.UpdateBucketDepth(ptr.Scope.L4, int64(j), int64(j+1))
+			}
+			tt.RecordScavenge(now, ptr, fmt.Sprintf("worker-%d", idx%4), idx%2 == 0)
+			tt.RecordStaleTokenReject(now, fmt.Sprintf("worker-%d", idx%4))
+		}(i)
+	}
+	// Concurrent readers during writes.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_ = tbl.OperationCounts()
+			_ = tbl.TelemetrySnapshot(now, queue.TopKOptions{TopN: 10, IncludeLatency: true})
+			_ = tt.ClientDeathSnapshot()
+			_, _ = tt.FunctionRates(now, ptrs[i%numScopes].Scope)
+			_, _ = tt.GroupSketches(ptrs[i%numScopes].Scope.L4)
+		}
+	}()
+	wg.Wait()
+
+	// Verify exact merged counts across all 16 shards.
+	oc := tbl.OperationCounts()
+	wantEnq := int64(numScopes * perScope * 2) // RecordEnqueue + RecordCommitLease(1 next)
+	wantClm := int64(numScopes * perScope)
+	wantAck := int64(numScopes * perScope * 2) // RecordAck + RecordCommitLease
+	wantPrk := int64(numScopes * perScope)
+	wantScv := int64(numScopes)
+	if oc.Enqueues != wantEnq || oc.Claims != wantClm || oc.Acks != wantAck || oc.Parks != wantPrk || oc.Scavenges != wantScv {
+		t.Fatalf("OperationCounts = %+v, want enq=%d clm=%d ack=%d park=%d scav=%d",
+			oc, wantEnq, wantClm, wantAck, wantPrk, wantScv)
+	}
+
+	snap := tbl.TelemetrySnapshot(now, queue.TopKOptions{TopN: 10, IncludeLatency: true})
+	if len(snap.TopAccounts) != 1 || snap.TopAccounts[0].Enqueues != wantEnq {
+		t.Fatalf("TopAccounts merged mismatch: %+v", snap.TopAccounts)
+	}
+	if len(snap.TopDeadClients) != 4 {
+		t.Fatalf("TopDeadClients len = %d, want 4", len(snap.TopDeadClients))
+	}
+	cd := tt.ClientDeathSnapshot()
+	if len(cd.Clients) != 4 {
+		t.Fatalf("ClientDeathSnapshot len = %d, want 4", len(cd.Clients))
+	}
+	var totalConf, totalProv, totalStale uint64
+	for _, c := range cd.Clients {
+		totalConf += c.ConfirmedDeaths
+		totalProv += c.ProvisionalDeaths
+		totalStale += c.StaleTokenRejects
+	}
+	if totalConf != numScopes/2 || totalProv != numScopes/2 || totalStale != numScopes {
+		t.Fatalf("client totals conf=%d prov=%d stale=%d, want %d/%d/%d",
+			totalConf, totalProv, totalStale, numScopes/2, numScopes/2, numScopes)
+	}
+}
+
+func TestTelemetrySharded_WindowPhaseLockstepAndEmptyClientWindow(t *testing.T) {
+	tbl, _, clk, _, _ := newTestTable(t)
+	defer func() { _ = tbl.Close() }()
+
+	tt := tbl.telemetry
+	t0 := clk.NowMS()
+
+	// Pick two pointers hashing to distinct shards.
+	ptrA := perfTestPtr(1, 2, 3, 1, 1)
+	var ptrB queue.PointerKey
+	for fn := uint64(2); ; fn++ {
+		cand := perfTestPtr(1, 2, 3, fn, 1)
+		if telemetryShardIndex(cand.Scope.L4) != telemetryShardIndex(ptrA.Scope.L4) {
+			ptrB = cand
+			break
+		}
+	}
+
+	// Both shards start at t0 (no client death/stale-reject events).
+	tt.RecordEnqueue(t0, ptrA, 1, nil)
+	tt.RecordEnqueue(t0, ptrB, 2, nil)
+
+	// Verify empty client window never initializes clientCurStartMS on snapshot.
+	snap0 := tbl.TelemetrySnapshot(t0+10_000, queue.TopKOptions{TopN: 10})
+	if math.Abs(snap0.WindowSeconds-10.0) > 0.01 {
+		t.Fatalf("WindowSeconds at t0+10s = %.3f, want 10.0", snap0.WindowSeconds)
+	}
+	tt.clientMu.Lock()
+	clientStart := tt.clientCurStartMS
+	tt.clientMu.Unlock()
+	if clientStart != 0 {
+		t.Fatalf("TelemetrySnapshot initialized clientCurStartMS=%d with zero client events", clientStart)
+	}
+
+	// Keep shard A active across 3 window boundaries while shard B stays idle
+	// for >= 2*topKWindowMS, then send an event to shard B mid-window (+60s).
+	for step := int64(1); step <= 3; step++ {
+		tt.RecordEnqueue(t0+step*topKWindowMS+1_000, ptrA, uint64(100+step), nil)
+	}
+	tMid := t0 + 3*topKWindowMS + 60_000
+	tt.RecordEnqueue(tMid, ptrB, 200, nil)
+
+	sA := tt.shardOf(ptrA.Scope.L4)
+	sB := tt.shardOf(ptrB.Scope.L4)
+	sA.mu.Lock()
+	startA := sA.curStartMS
+	sA.mu.Unlock()
+	sB.mu.Lock()
+	startB := sB.curStartMS
+	sB.mu.Unlock()
+	wantStart := t0 + 3*topKWindowMS
+	if startA != wantStart || startB != wantStart {
+		t.Fatalf("shard phase drift after >=2*topKWindowMS idle gap: startA=%d startB=%d want=%d",
+			startA, startB, wantStart)
+	}
+
+	// Snapshot at tMid should have WindowSeconds == 360s (5m prev + 60s cur),
+	// never inflated by out-of-phase shards or empty client windows.
+	snapMid := tbl.TelemetrySnapshot(tMid, queue.TopKOptions{TopN: 10})
+	if math.Abs(snapMid.WindowSeconds-360.0) > 0.01 {
+		t.Fatalf("WindowSeconds at tMid = %.3f, want 360.0", snapMid.WindowSeconds)
+	}
+
+	// Skewed zero-L4 workload: all scopes land on the same shard and must still
+	// retain up to maxTelemetryScopes (not capped at 64/shard).
+	tt.Clear()
+	for i := 1; i <= 200; i++ {
+		var sc queue.ScopePath
+		sc.L1[0] = byte(i)
+		sc.L2[0] = byte(i >> 8)
+		sc.L2[1] = byte(i)
+		// L4 stays all-zero -> all 200 map to the exact same telemetry shard.
+		tt.RecordAck(t0, queue.PointerKey{Scope: sc, KeyHash: uint64(i)}, 5)
+	}
+	_, fnCount := tt.curScopeCounts()
+	if fnCount != 200 {
+		t.Fatalf("zero-L4 skewed workload retained %d funcLL scopes, want 200", fnCount)
 	}
 }
