@@ -1149,6 +1149,13 @@ type Table struct {
 	applyTelem      []applyTelemetry
 	applyTelemSpare []applyTelemetry
 
+	// applyTrackAsyncSpill and applyAsyncSpillPtrs are guarded by cmu.
+	// During follower/replicated apply (rec.hasCaller == false), pointers
+	// crossing needsAsyncSpillLocked are buffered here and enqueued to
+	// asyncSpillWorker strictly after unlockCommit().
+	applyTrackAsyncSpill bool
+	applyAsyncSpillPtrs  []queue.PointerKey
+
 	lastLSN            atomic.Uint64
 	committed          atomic.Uint64
 	persistedCommitLSN atomic.Uint64
@@ -1480,6 +1487,9 @@ func (t *Table) SetArenaMaxBytes(maxBytes int64) bool {
 	t.arena.SetMaxBytes(maxBytes)
 	if shrinking {
 		t.raiseArenaShrinkBarrierLSN(t.lastLSN.Load())
+		if t.asyncSpill != nil {
+			t.asyncSpill.resetHeadroomBackoff()
+		}
 	}
 	if maxBytes > 0 {
 		atomic.StoreInt64(&t.maxHotDRAMBytes, maxBytes)
@@ -2907,6 +2917,8 @@ func (t *Table) Close() error {
 		st.mu.Unlock()
 	}
 	t.setPartialApplyLSNLocked(0)
+	t.applyTrackAsyncSpill = false
+	t.applyAsyncSpillPtrs = nil
 	t.pendingColdOps = nil
 	t.hasPendingColdOps.Store(false)
 	t.resetPendingIdxDeletesLocked()

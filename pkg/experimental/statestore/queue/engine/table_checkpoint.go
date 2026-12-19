@@ -1199,6 +1199,11 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 
 	t.restoreGen.Add(1)
+	t.applyTrackAsyncSpill = false
+	t.applyAsyncSpillPtrs = nil
+	if t.asyncSpill != nil {
+		t.asyncSpill.resetHeadroomBackoff()
+	}
 	// Keep runOwnerSeq and ptrOwnerSeq odd across the entire in-place
 	// replacement (including early error returns) so lock-free readers never
 	// observe cleared DRAM state or counts before restored state is installed.

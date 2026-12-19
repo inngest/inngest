@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"math"
 	"sort"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -85,42 +86,7 @@ func (t *Table) spillForArenaHeadroomAtKHotForBytes(kHot int, exclude queue.Poin
 	}
 
 	collectLRUCands := func(skip map[queue.PointerKey]struct{}, perStripeLimit int) ([]spillLRUCand, []queue.PointerKey) {
-		var activeCands []spillLRUCand
-		var evictPtrs []queue.PointerKey
-		startStripe := int(t.spillStripeCursor.Load()) % len(t.stripes)
-		for offset := 0; offset < len(t.stripes); offset++ {
-			st := &t.stripes[(startStripe+offset)%len(t.stripes)]
-			st.mu.Lock()
-			picked := 0
-			for cur := st.lruTail; cur != nil; cur = cur.lruPrev {
-				if (hasExclude && cur.ptr == exclude) || cur.evictPinCount > 0 {
-					continue
-				}
-				if skip != nil {
-					if _, seen := skip[cur.ptr]; seen {
-						continue
-					}
-				}
-				if cur.hw.Len() > effectivePointerKHotLocked(cur, kHot) {
-					activeCands = append(activeCands, spillLRUCand{
-						ptr: cur.ptr,
-						seq: cur.lastAccessSeq,
-					})
-					picked++
-					if perStripeLimit > 0 && picked >= perStripeLimit {
-						break
-					}
-				} else if kHot == 0 && t.allowZeroMinKHot && t.coldPtrEvictionEnabled && cur.hw.Len() == 0 && t.isPointerEvictableLocked(st, cur) {
-					evictPtrs = append(evictPtrs, cur.ptr)
-				}
-			}
-			st.mu.Unlock()
-		}
-		t.spillStripeCursor.Add(1)
-		sort.Slice(activeCands, func(i, j int) bool {
-			return activeCands[i].seq < activeCands[j].seq
-		})
-		return activeCands, evictPtrs
+		return t.collectHeadroomLRUCands(kHot, exclude, hasExclude, skip, perStripeLimit)
 	}
 
 	evictColdPtrs := func(evictPtrs []queue.PointerKey) {
@@ -270,6 +236,82 @@ func (t *Table) maybeSpillPointer(ptr queue.PointerKey) {
 	_ = t.spillPointerUpToLocked(ptr, kHot, persistedLSN)
 }
 
+// collectHeadroomLRUCands scans stripes in rotating cursor order (locking one
+// stripe at a time, strictly off coldGateMu) and returns LRU-ordered spill
+// candidates exceeding effective K_hot plus any evictable empty cold pointers.
+func (t *Table) collectHeadroomLRUCands(
+	kHot int,
+	exclude queue.PointerKey,
+	hasExclude bool,
+	skip map[queue.PointerKey]struct{},
+	perStripeLimit int,
+) ([]spillLRUCand, []queue.PointerKey) {
+	var activeCands []spillLRUCand
+	var evictPtrs []queue.PointerKey
+	startStripe := int(t.spillStripeCursor.Load()) % len(t.stripes)
+	for offset := 0; offset < len(t.stripes); offset++ {
+		st := &t.stripes[(startStripe+offset)%len(t.stripes)]
+		st.mu.Lock()
+		picked := 0
+		for cur := st.lruTail; cur != nil; cur = cur.lruPrev {
+			if (hasExclude && cur.ptr == exclude) || cur.evictPinCount > 0 {
+				continue
+			}
+			if skip != nil {
+				if _, seen := skip[cur.ptr]; seen {
+					continue
+				}
+			}
+			if cur.hw.Len() > effectivePointerKHotLocked(cur, kHot) {
+				activeCands = append(activeCands, spillLRUCand{
+					ptr: cur.ptr,
+					seq: cur.lastAccessSeq,
+				})
+				picked++
+				if perStripeLimit > 0 && picked >= perStripeLimit {
+					break
+				}
+			} else if kHot == 0 && t.allowZeroMinKHot && t.coldPtrEvictionEnabled && cur.hw.Len() == 0 && t.isPointerEvictableLocked(st, cur) {
+				evictPtrs = append(evictPtrs, cur.ptr)
+			}
+		}
+		st.mu.Unlock()
+	}
+	t.spillStripeCursor.Add(1)
+	sort.Slice(activeCands, func(i, j int) bool {
+		return activeCands[i].seq < activeCands[j].seq
+	})
+	return activeCands, evictPtrs
+}
+
+func (t *Table) spillPointerUpToCount(ptr queue.PointerKey, kHot int, persistedLSN uint64, restoreGen uint64) (int, int64, error) {
+	if t.cold == nil || persistedLSN == 0 || t.closed.Load() || t.restoreGen.Load() != restoreGen {
+		return 0, 0, nil
+	}
+	t.coldGateMu.Lock()
+	defer t.coldGateMu.Unlock()
+	if t.closed.Load() || t.restoreGen.Load() != restoreGen {
+		return 0, 0, nil
+	}
+	cur := t.persistedCommitLSN.Load()
+	if cur == 0 {
+		return 0, 0, nil
+	}
+	if persistedLSN == math.MaxUint64 {
+		// Keep math.MaxUint64 unclamped so spillPointerUpToInternalLocked
+		// samples the latest persistedCommitLSN AFTER locking st.mu.
+		t.drainPendingColdOpsUnderGateLocked()
+	} else {
+		if cur < persistedLSN {
+			persistedLSN = cur
+		}
+		t.drainPendingColdOpsUpToUnderGateLocked(persistedLSN)
+	}
+	var freedBytes int64
+	n, err := t.spillPointerUpToInternalLocked(ptr, kHot, persistedLSN, false, false, 0, queue.ItemKey{}, false, &freedBytes)
+	return n, freedBytes, err
+}
+
 func (t *Table) spillPointerUpTo(ptr queue.PointerKey, kHot int, persistedLSN uint64) error {
 	return t.spillPointerUpToContext(context.Background(), ptr, kHot, persistedLSN)
 }
@@ -313,11 +355,11 @@ func (t *Table) spillPointerSelfTail(ptr queue.PointerKey, persistedLSN uint64, 
 		return 0, nil
 	}
 	t.drainPendingColdOpsUpToUnderGateLocked(persistedLSN)
-	return t.spillPointerUpToInternalLocked(ptr, 0, persistedLSN, true, true, minAtMS, minID, hasMinID)
+	return t.spillPointerUpToInternalLocked(ptr, 0, persistedLSN, true, true, minAtMS, minID, hasMinID, nil)
 }
 
 func (t *Table) spillPointerUpToLocked(ptr queue.PointerKey, kHot int, persistedLSN uint64) error {
-	_, err := t.spillPointerUpToInternalLocked(ptr, kHot, persistedLSN, false, false, 0, queue.ItemKey{}, false)
+	_, err := t.spillPointerUpToInternalLocked(ptr, kHot, persistedLSN, false, false, 0, queue.ItemKey{}, false, nil)
 	return err
 }
 
@@ -330,6 +372,7 @@ func (t *Table) spillPointerUpToInternalLocked(
 	tailMinAtMS int64,
 	tailMinID queue.ItemKey,
 	hasTailMinID bool,
+	freedBytesOut *int64,
 ) (int, error) {
 	if t.cold == nil || t.closed.Load() || persistedLSN == 0 || t.persistedCommitLSN.Load() == 0 {
 		return 0, nil
@@ -485,14 +528,17 @@ func (t *Table) spillPointerUpToInternalLocked(
 	var prioItems, normItems []coldqueue.ColdItem
 	var prioHandles, normHandles []ArenaHandle
 	var droppedHandles []ArenaHandle
+	var prioBytes, normBytes, droppedBytes int64
 	var dropEvents []queue.ReadyEvent
 	if len(cands) > 0 {
 		t.trackerMu.Lock()
 		for i := range cands {
 			e := cands[i].entry
 			ci := cands[i].ci
+			chunkBytes := arenaChunkBytes(int(e.EncodedLen))
 			if _, _, found := t.tracker.RemoveItem(e.ItemIDHash); !found {
 				droppedHandles = append(droppedHandles, e.ArenaHandle)
+				droppedBytes += chunkBytes
 				t.hotItemCount.Add(-1)
 				t.backlogSize.Add(-1)
 				continue
@@ -506,9 +552,11 @@ func (t *Table) spillPointerUpToInternalLocked(
 			if routePriority {
 				prioItems = append(prioItems, ci)
 				prioHandles = append(prioHandles, e.ArenaHandle)
+				prioBytes += chunkBytes
 			} else {
 				normItems = append(normItems, ci)
 				normHandles = append(normHandles, e.ArenaHandle)
+				normBytes += chunkBytes
 				if e.AtMS > ps.hw.coldTailMaxAtMS {
 					ps.hw.coldTailMaxAtMS = e.AtMS
 				}
@@ -548,6 +596,9 @@ func (t *Table) spillPointerUpToInternalLocked(
 
 	for _, h := range droppedHandles {
 		_ = t.arena.Free(h)
+	}
+	if freedBytesOut != nil {
+		*freedBytesOut += droppedBytes
 	}
 	t.emitEvents(dropEvents)
 	if len(prioItems) == 0 && len(normItems) == 0 {
@@ -622,7 +673,7 @@ func (t *Table) spillPointerUpToInternalLocked(
 		st.mu.Unlock()
 		t.emitEvents(events)
 	}
-	cleanupAppendedLane := func(items []coldqueue.ColdItem, handles []ArenaHandle) {
+	cleanupAppendedLane := func(items []coldqueue.ColdItem, handles []ArenaHandle, laneBytes int64) {
 		if len(items) == 0 {
 			return
 		}
@@ -640,6 +691,9 @@ func (t *Table) spillPointerUpToInternalLocked(
 		for _, h := range handles {
 			_ = t.arena.Free(h)
 		}
+		if freedBytesOut != nil {
+			*freedBytesOut += laneBytes
+		}
 	}
 
 	prioAppended := false
@@ -649,14 +703,14 @@ func (t *Table) spillPointerUpToInternalLocked(
 	defer func() {
 		if !prioDone {
 			if prioAppended {
-				cleanupAppendedLane(prioItems, prioHandles)
+				cleanupAppendedLane(prioItems, prioHandles, prioBytes)
 			} else {
 				rollbackLane(prioItems, prioHandles)
 			}
 		}
 		if !normDone {
 			if normAppended {
-				cleanupAppendedLane(normItems, normHandles)
+				cleanupAppendedLane(normItems, normHandles, normBytes)
 			} else {
 				rollbackLane(normItems, normHandles)
 			}
@@ -722,8 +776,8 @@ func (t *Table) spillPointerUpToInternalLocked(
 			}
 			st.mu.Unlock()
 			t.emitEvents(shadowEvents)
-			cleanupAppendedLane(prioItems, prioHandles)
-			cleanupAppendedLane(normItems, normHandles)
+			cleanupAppendedLane(prioItems, prioHandles, prioBytes)
+			cleanupAppendedLane(normItems, normHandles, normBytes)
 			prioDone = true
 			normDone = true
 			markDeadDirtyIfNeeded(allItems)
@@ -755,8 +809,8 @@ func (t *Table) spillPointerUpToInternalLocked(
 						}
 					}
 					st.mu.Unlock()
-					cleanupAppendedLane(prioItems, prioHandles)
-					cleanupAppendedLane(normItems, normHandles)
+					cleanupAppendedLane(prioItems, prioHandles, prioBytes)
+					cleanupAppendedLane(normItems, normHandles, normBytes)
 				} else {
 					rollbackLane(prioItems, prioHandles)
 					rollbackLane(normItems, normHandles)
@@ -791,8 +845,8 @@ func (t *Table) spillPointerUpToInternalLocked(
 			}
 			st.mu.Unlock()
 			t.emitEvents(promoEvents)
-			cleanupAppendedLane(prioItems, prioHandles)
-			cleanupAppendedLane(normItems, normHandles)
+			cleanupAppendedLane(prioItems, prioHandles, prioBytes)
+			cleanupAppendedLane(normItems, normHandles, normBytes)
 			prioDone = true
 			normDone = true
 			markDeadDirtyIfNeeded(allItems)
@@ -803,7 +857,7 @@ func (t *Table) spillPointerUpToInternalLocked(
 		}
 	}
 
-	appendLane := func(lane coldqueue.LaneID, items []coldqueue.ColdItem, handles []ArenaHandle, appendedFlag, doneFlag *bool) error {
+	appendLane := func(lane coldqueue.LaneID, items []coldqueue.ColdItem, handles []ArenaHandle, laneBytes int64, appendedFlag, doneFlag *bool) error {
 		if len(items) == 0 {
 			*doneFlag = true
 			return nil
@@ -853,7 +907,7 @@ func (t *Table) spillPointerUpToInternalLocked(
 				t.coldSpillSeq.Add(1)
 			}
 		}
-		cleanupAppendedLane(items, handles)
+		cleanupAppendedLane(items, handles, laneBytes)
 		*doneFlag = true
 		markDeadDirtyIfNeeded(items)
 		return nil
@@ -861,14 +915,14 @@ func (t *Table) spillPointerUpToInternalLocked(
 
 	var firstErr error
 	spilled := 0
-	if err := appendLane(coldqueue.LanePriority, prioItems, prioHandles, &prioAppended, &prioDone); err != nil {
+	if err := appendLane(coldqueue.LanePriority, prioItems, prioHandles, prioBytes, &prioAppended, &prioDone); err != nil {
 		if firstErr == nil {
 			firstErr = err
 		}
 	} else {
 		spilled += len(prioItems)
 	}
-	if err := appendLane(coldqueue.LaneNormal, normItems, normHandles, &normAppended, &normDone); err != nil {
+	if err := appendLane(coldqueue.LaneNormal, normItems, normHandles, normBytes, &normAppended, &normDone); err != nil {
 		if firstErr == nil {
 			firstErr = err
 		}
@@ -1947,7 +2001,7 @@ func (t *Table) spillFutureUpToContext(ctx context.Context, persistedLSN uint64)
 	}
 	startGen := t.restoreGen.Load()
 	for {
-		err, done := t.spillFutureBatch(ctx, persistedLSN, startGen)
+		_, _, err, done := t.spillFutureBatch(ctx, persistedLSN, startGen)
 		if err != nil {
 			return err
 		}
@@ -1957,24 +2011,24 @@ func (t *Table) spillFutureUpToContext(ctx context.Context, persistedLSN uint64)
 	}
 }
 
-func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, startGen uint64) (error, bool) {
+func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, startGen uint64) (int, int64, error, bool) {
 	if err := t.coldGateMu.LockContext(ctx); err != nil {
-		return err, false
+		return 0, 0, err, false
 	}
 	defer t.coldGateMu.Unlock()
 	if t.closed.Load() || t.restoreGen.Load() != startGen {
-		return nil, true
+		return 0, 0, nil, true
 	}
 	if cur := t.persistedCommitLSN.Load(); cur < persistedLSN {
 		persistedLSN = cur
 	}
 	if persistedLSN == 0 {
-		return nil, true
+		return 0, 0, nil, true
 	}
 
 	batch := t.l0.CollectSpillableFuture(256, persistedLSN)
 	if len(batch) == 0 {
-		return nil, true
+		return 0, 0, nil, true
 	}
 
 	type stagedFuture struct {
@@ -1984,6 +2038,7 @@ func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, start
 	staged := make([]stagedFuture, 0, len(batch))
 	coldItems := make([]coldqueue.ColdItem, 0, len(batch))
 	var droppedHandles []ArenaHandle
+	var droppedBytes, stagedBytes int64
 	hadReadErr := false
 
 	// Return any un-staged l0.inTransit entries back to l0.farFuture on panic.
@@ -2011,7 +2066,7 @@ func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, start
 			st.mu.Unlock()
 			if needHyd {
 				if _, err := t.hydratePointerUnderColdGateLocked(ent.Pointer); err != nil {
-					return err, true
+					return 0, 0, err, true
 				}
 			}
 		}
@@ -2051,6 +2106,7 @@ func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, start
 			t.backlogSize.Add(-1)
 			st.mu.Unlock()
 			droppedHandles = append(droppedHandles, claimedEnt.Entry.ArenaHandle)
+			droppedBytes += arenaChunkBytes(int(claimedEnt.Entry.EncodedLen))
 			continue
 		}
 		idB, ckB, plB, readErr := t.arena.ReadPackedItemCopy(claimedEnt.Entry.ArenaHandle, claimedEnt.Entry.EncodedLen)
@@ -2105,6 +2161,7 @@ func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, start
 		st.mu.Unlock()
 
 		staged = append(staged, stagedFuture{ent: claimedEnt, ci: ci})
+		stagedBytes += arenaChunkBytes(int(claimedEnt.Entry.EncodedLen))
 		coldItems = append(coldItems, ci)
 	}
 	allStaged = true
@@ -2112,7 +2169,7 @@ func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, start
 		_ = t.arena.Free(h)
 	}
 	if len(coldItems) == 0 {
-		return nil, len(batch) < 256 || hadReadErr
+		return len(droppedHandles), droppedBytes, nil, len(batch) < 256 || hadReadErr
 	}
 
 	rollbackStaged := func() {
@@ -2216,7 +2273,7 @@ func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, start
 		t.recordColdFatalErr(err)
 		rollbackStaged()
 		putDone = true
-		return err, true
+		return len(droppedHandles), droppedBytes, err, true
 	}
 	putAppended = true
 	t.hasEverSpilled.Store(true)
@@ -2252,7 +2309,7 @@ func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, start
 	cleanupStaged()
 	putDone = true
 	if putErr != nil {
-		return putErr, true
+		return len(droppedHandles) + len(coldItems), droppedBytes + stagedBytes, putErr, true
 	}
 	if t.coldPtrEvictionEnabled && t.coldIdx != nil {
 		seenEvict := make(map[queue.PointerKey]struct{})
@@ -2267,5 +2324,5 @@ func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, start
 			}
 		}
 	}
-	return nil, len(batch) < 256 || hadReadErr
+	return len(droppedHandles) + len(coldItems), droppedBytes + stagedBytes, nil, len(batch) < 256 || hadReadErr
 }

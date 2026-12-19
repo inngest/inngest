@@ -207,6 +207,14 @@ type StagingResetter interface {
 	Reset(baseLSN uint64)
 }
 
+// StagingPersistedCommitNoDrainer is optionally implemented by Staging types
+// that support raising persistedCommitLSN without synchronously draining
+// deferred cold/disk maintenance work (safe on latency-critical replication
+// ACK paths such as AppendReplicated).
+type StagingPersistedCommitNoDrainer interface {
+	SetPersistedCommitLSNNoDrain(lsn uint64)
+}
+
 // SnapshotCutManifest describes the expected snapshot anchor verified by
 // SnapshotCutVerifier.VerifyCut after every installed file family is opened and
 // strictly before RecShardReset is appended or the install marker is removed.

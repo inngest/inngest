@@ -302,6 +302,9 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		LSN:      lastRec.LSN,
 		StageGen: r.stageGen.Load(),
 	}, nil)
+	if !r.applyNeedsPersistedCommit {
+		r.syncPersistedCommitFromWAL(r.resetGen.Load(), r.committedLSN.Load(), staging, true)
+	}
 	r.markDirty()
 	r.assertLSNOrder()
 	r.maybeNotifyStagingPressure()

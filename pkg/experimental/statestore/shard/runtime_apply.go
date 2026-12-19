@@ -51,6 +51,73 @@ func (r *Runtime) NotifyPersistedCommit() {
 	r.WakeApplier()
 }
 
+// syncPersistedCommitFromWAL propagates WAL-piggybacked persisted commit
+// watermarks into engine staging and runtime with zero disk I/O so engines
+// with ApplyNeedsPersistedCommit=false (e.g. queue followers with background
+// async cold spilling) keep their persistedCommitLSN barrier fresh between
+// periodic commit-persister ticks.
+//
+// When noDrain is true (used on the follower AppendReplicated ACK path), only
+// Staging implementations providing StagingPersistedCommitNoDrainer are updated
+// so latency-critical replication ACKs never block on synchronous cold I/O.
+//
+// Caller precondition: must hold Runtime.applyMu (e.g. AppendReplicated) OR
+// run while Runtime.applyInFlight > 0 (e.g. runApplyLoop) so concurrent
+// WipeForInstall / ResetFromSnapshot cannot swap out the engine mid-call.
+func (r *Runtime) syncPersistedCommitFromWAL(gen, committed uint64, staging Staging, noDrain bool) {
+	if r.wal == nil || committed == 0 || r.installing.Load() || r.wipedForInstall.Load() || r.resetting.Load() {
+		return
+	}
+	var noDrainer StagingPersistedCommitNoDrainer
+	if noDrain {
+		var ok bool
+		noDrainer, ok = staging.(StagingPersistedCommitNoDrainer)
+		if !ok {
+			return
+		}
+	}
+	walP := min(r.wal.PersistedCommittedLSN(r.shardID), committed)
+	if walP <= r.persistedLSN.Load() {
+		return
+	}
+	r.stageMu.RLock()
+	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() ||
+		r.installing.Load() || r.wipedForInstall.Load() || r.resetting.Load() ||
+		r.resetGen.Load() != gen {
+		r.stageMu.RUnlock()
+		return
+	}
+	snapHistoryResetGen := r.historyResetGen.Load()
+	p := min(r.wal.PersistedCommittedLSN(r.shardID), r.committedLSN.Load(), r.DurableLSN())
+	if p <= r.persistedLSN.Load() {
+		p = 0
+	}
+	r.stageMu.RUnlock()
+	if p == 0 || r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() ||
+		r.installing.Load() || r.wipedForInstall.Load() || r.resetting.Load() ||
+		r.resetGen.Load() != gen || r.historyResetGen.Load() != snapHistoryResetGen {
+		return
+	}
+	if noDrain {
+		noDrainer.SetPersistedCommitLSNNoDrain(p)
+	} else {
+		staging.SetPersistedCommitLSN(p)
+	}
+	// Advance r.persistedLSN strictly AFTER staging receives p so a skipped
+	// call never poisons the walP <= r.persistedLSN fast path, and re-verify
+	// resetGen under stageMu.RLock so a concurrent RecShardReset is preserved.
+	r.stageMu.RLock()
+	if !r.closed.Load() && !r.closing.Load() && !r.needsCatchup.Load() &&
+		!r.installing.Load() && !r.wipedForInstall.Load() && !r.resetting.Load() &&
+		r.resetGen.Load() == gen && r.historyResetGen.Load() == snapHistoryResetGen {
+		p = min(p, r.committedLSN.Load(), r.DurableLSN())
+		if p > r.persistedLSN.Load() {
+			r.advancePersistedLSN(p)
+		}
+	}
+	r.stageMu.RUnlock()
+}
+
 // PauseAndDrainApply stops new apply calls and waits for active calls to
 // finish.  the worker must be able to finish without reclaimMu or applyMu
 // because the caller can own either lock.
@@ -466,6 +533,8 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			if upTo <= r.appliedLSN.Load() {
 				return progressed, false, nil, nil
 			}
+		} else {
+			r.syncPersistedCommitFromWAL(gen, committed, staging, false)
 		}
 
 		sim.BuggifyYield("shard.apply.before_step")

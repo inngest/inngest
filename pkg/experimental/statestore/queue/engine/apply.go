@@ -1365,6 +1365,9 @@ func (t *Table) commitPreallocatedEnqueueLocked(lsn uint64, m *Mutation, h Arena
 		})
 		t.trackerMu.Unlock()
 		t.updatePointerReadinessLocked(ps, &events)
+		if t.applyTrackAsyncSpill && t.persistedCommitLSN.Load() > 0 && t.needsAsyncSpillLocked(ps, t.AdaptiveKHot()) {
+			t.recordApplyAsyncSpillPtrLocked(m.Pointer)
+		}
 	}
 	t.tombstones.reopen(&m.GroupID, m.Pointer.PointerHash(), m.SupersedeTombstoneLSN)
 	if obsRawKeyHash != 0 {
@@ -1725,6 +1728,9 @@ func (t *Table) applyEnqueueLocked(lsn uint64, m *Mutation, prioMut *Mutation, o
 			prioChanged = t.scopeCtrl.ApplySetPriority(prioMut.ScopeLevel, prioMut.ScopeID, prioMut.Pointer, prioMut.Priority, prioMut.PriorityVersion, prioMut.Explicit)
 		}
 		t.updatePointerReadinessLocked(ps, &events)
+		if t.applyTrackAsyncSpill && t.persistedCommitLSN.Load() > 0 && t.needsAsyncSpillLocked(ps, t.AdaptiveKHot()) {
+			t.recordApplyAsyncSpillPtrLocked(m.Pointer)
+		}
 	}
 	t.tombstones.reopen(&m.GroupID, ptrHash, m.SupersedeTombstoneLSN)
 	if supersedeItemTomb {

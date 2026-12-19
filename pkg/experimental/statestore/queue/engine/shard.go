@@ -363,6 +363,7 @@ func (s *Shard) SetArenaMaxBytes(maxBytes int64) {
 		// ErrArenaFull when it applies.
 		if shrank {
 			tbl.raiseArenaShrinkBarrierLSN(s.rt.StagedLSN())
+			tbl.maybeScheduleAsyncArenaHeadroomSpill()
 		}
 		return nil
 	})

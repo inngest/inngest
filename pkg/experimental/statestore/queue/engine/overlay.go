@@ -722,7 +722,10 @@ func (t *Table) AdvanceCommit(lsn uint64) {
 		}
 		break
 	}
+	spillPtrs, spillGen := t.takeApplyAsyncSpillPtrsLocked()
 	t.unlockCommit()
+	t.enqueueApplyAsyncSpills(spillPtrs, spillGen)
+	t.maybeScheduleAsyncArenaHeadroomSpill()
 	t.tryDrainPendingColdOps()
 }
 
@@ -788,14 +791,20 @@ func (t *Table) applyWithMode(lsn uint64, mode applyForceMode) error {
 			if !t.closed.Load() && t.restoreGen.Load() == restoreGenBefore {
 				continue
 			}
+			spillPtrs, spillGen := t.takeApplyAsyncSpillPtrsLocked()
 			t.unlockCommit()
+			t.enqueueApplyAsyncSpills(spillPtrs, spillGen)
+			t.maybeScheduleAsyncArenaHeadroomSpill()
 			if t.closed.Load() {
 				return queue.ErrClosed
 			}
 			return nil
 		}
 		if err != nil {
+			spillPtrs, spillGen := t.takeApplyAsyncSpillPtrsLocked()
 			t.unlockCommit()
+			t.enqueueApplyAsyncSpills(spillPtrs, spillGen)
+			t.maybeScheduleAsyncArenaHeadroomSpill()
 			return err
 		}
 		break
@@ -818,7 +827,10 @@ func (t *Table) applyWithMode(lsn uint64, mode applyForceMode) error {
 			t.SetLastLSN(target)
 		}
 	}
+	spillPtrs, spillGen := t.takeApplyAsyncSpillPtrsLocked()
 	t.unlockCommit()
+	t.enqueueApplyAsyncSpills(spillPtrs, spillGen)
+	t.maybeScheduleAsyncArenaHeadroomSpill()
 	t.tryDrainPendingColdOps()
 	return nil
 }
@@ -939,7 +951,10 @@ func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 		}
 		break
 	}
+	spillPtrs, spillGen := t.takeApplyAsyncSpillPtrsLocked()
 	t.unlockCommit()
+	t.enqueueApplyAsyncSpills(spillPtrs, spillGen)
+	t.maybeScheduleAsyncArenaHeadroomSpill()
 	t.tryDrainPendingColdOps()
 	if out := r.callerResult(); out != nil {
 		return out
@@ -1056,17 +1071,36 @@ func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 	return nil
 }
 
+func (t *Table) raisePersistedCommitLSN(lsn uint64) bool {
+	for {
+		cur := t.persistedCommitLSN.Load()
+		if lsn <= cur {
+			return false
+		}
+		if t.persistedCommitLSN.CompareAndSwap(cur, lsn) {
+			return true
+		}
+	}
+}
+
 // SetPersistedCommitLSN monotonically raises the persisted-commit LSN barrier.
 // All cold spills, flushes, and 0x13 checkpoints strictly gate on
 // lsn <= persistedCommitLSN.
 func (t *Table) SetPersistedCommitLSN(lsn uint64) {
-	for {
-		cur := t.persistedCommitLSN.Load()
-		if lsn <= cur || t.persistedCommitLSN.CompareAndSwap(cur, lsn) {
-			break
-		}
-	}
+	raised := t.raisePersistedCommitLSN(lsn)
 	t.tryDrainPendingColdOps()
+	if raised {
+		t.maybeScheduleAsyncArenaHeadroomSpill()
+	}
+}
+
+// SetPersistedCommitLSNNoDrain raises the persisted-commit LSN barrier and
+// schedules lock-free background arena-headroom spilling without synchronously
+// acquiring coldGateMu or draining pendingColdOps (safe on replication ACK paths).
+func (t *Table) SetPersistedCommitLSNNoDrain(lsn uint64) {
+	if t.raisePersistedCommitLSN(lsn) {
+		t.maybeScheduleAsyncArenaHeadroomSpill()
+	}
 }
 
 // drainCommittedLocked pops committed overlay records up to target from the
@@ -1159,6 +1193,7 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 			putApplyBatchScratch(batchScratch)
 		}
 		t.applyForceArena = false
+		t.applyTrackAsyncSpill = false
 		t.applyDraining = false
 		t.applyCond.Broadcast()
 	}()
@@ -1381,12 +1416,14 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 								rec.next = nil
 								recMuts := batchScratch.muts[br.mutStart:br.mutEnd]
 								t.applyForceArena = mode == applyForceAll || mode == applyForceOne || rec.lsn <= t.arenaShrinkBarrierLSN.Load()
+								t.applyTrackAsyncSpill = t.asyncSpill != nil && !rec.hasCaller
 								out := rec.partialOut
 								if out != nil {
 									out.err = nil
 								}
 								out, nextIdx, applyErr := t.applyRecordLockedFrom(rec.lsn, recMuts, 0, out, rec.hasCaller, rec, &batchCache)
 								t.applyForceArena = false
+								t.applyTrackAsyncSpill = false
 								if errors.Is(applyErr, errApplyColdCacheStale) {
 									if nextIdx > 0 {
 										rec.resumeIdx = nextIdx
@@ -1469,6 +1506,7 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 			}
 			t.applyDecode = muts
 			t.applyForceArena = mode == applyForceAll || mode == applyForceOne || r.lsn <= t.arenaShrinkBarrierLSN.Load()
+			t.applyTrackAsyncSpill = t.asyncSpill != nil && !r.hasCaller
 
 			// Pre-resolve any ColdIndex lookups strictly OFF cmu, st.mu, and
 			// trackerMu, then revalidate epoch/ownership/spill consistency under
@@ -1687,6 +1725,7 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 			}
 			clear(muts)
 			t.applyForceArena = false
+			t.applyTrackAsyncSpill = false
 			if quiesced {
 				r.resumeIdx = resumeIdx
 				if resumeIdx > 0 {

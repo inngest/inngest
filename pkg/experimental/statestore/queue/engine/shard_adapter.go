@@ -768,6 +768,17 @@ func (s *ShardStaging) SetPersistedCommitLSN(lsn uint64) {
 	}
 }
 
+// SetPersistedCommitLSNNoDrain raises the persisted commit barrier without
+// synchronously draining pendingColdOps or taking coldGateMu (used on the
+// follower AppendReplicated ACK critical path).
+func (s *ShardStaging) SetPersistedCommitLSNNoDrain(lsn uint64) {
+	if tbl := s.table(); tbl != nil {
+		tbl.SetPersistedCommitLSNNoDrain(lsn)
+	}
+}
+
+var _ shard.StagingPersistedCommitNoDrainer = (*ShardStaging)(nil)
+
 // MinNonTruncatableLSN includes partial records and cold blocks because
 // truncation cannot undo those writes.
 func (s *ShardStaging) MinNonTruncatableLSN() uint64 {
