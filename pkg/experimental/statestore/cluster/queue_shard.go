@@ -210,7 +210,9 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		return nil, mapQueueError(err)
 	}
 	qs.shard = sh
-	if !cfg.StartFenced && hub != nil {
+	// recovery fences the shard if it finds install.inprogress.  the ready
+	// hub must wait for OnUnfenced because the table needs a new snapshot.
+	if !sh.IsFenced() && hub != nil {
 		if syncErr := sh.WithTable(func(tbl *queueengine.Table) error {
 			return tbl.SyncReadyHubErr(hub)
 		}); syncErr != nil {

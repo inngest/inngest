@@ -1798,6 +1798,19 @@ func TestQueueShardFenceFiresOnFencedAndClearsReadyHubAndReplayCache(t *testing.
 	require.False(t, scopeBound, "Close must clear scope priority resolver")
 }
 
+func TestOpenQueueShardIncompleteInstallStaysFenced(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_766_500_000, 0))
+	qs, _, _ := openTestQueueShard(t, clk, 50, 9500, false, func(cfg *QueueShardConfig) {
+		cfg.StartFenced = false
+		require.NoError(t, cfg.ColdStore.WriteInstallMarker())
+	})
+	require.True(t, qs.NeedsCatchup())
+	require.True(t, qs.IsFenced())
+	ptrBound, scopeBound := qs.ReadyHub().HasPriorityResolvers()
+	require.False(t, ptrBound)
+	require.False(t, scopeBound)
+}
+
 func TestOpenQueueShardUnfencedBindsBothPriorityResolvers(t *testing.T) {
 	clk := sim.NewSimClock(time.Unix(1_766_500_000, 0))
 	qs, _, _ := openTestQueueShard(t, clk, 49, 9490, false, func(cfg *QueueShardConfig) {
