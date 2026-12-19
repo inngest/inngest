@@ -8,6 +8,7 @@ Prefer local documentation over broad architectural assumptions. Package-level
 docs live alongside the code:
 
 - `pkg/execution/realtime/docs/` - Realtime, broadcaster architecture
+- `pkg/experimental/statestore/AGENTS.md` - Statestore adversarial, lockrank, and TLA+ conformance review rules
 - `docs/durable-endpoints/` - Durable Endpoint streaming
 - `docs/defer.md` - Defers (deferred-run scheduling)
 
@@ -78,3 +79,23 @@ compatible with the sections and placeholders described in
 - Add succinct comments when they clarify intent, lifecycle ordering, or
   behavior-preservation constraints; avoid comments that merely restate the
   code.
+
+## Adversarial & Formal-Spec Reviews
+
+Before committing non-trivial changes to concurrency, locking, buffer/object
+pooling, borrowed-slice lifetimes, durability/WAL, replication, fencing,
+checkpointing, or recovery:
+
+1. **Run an independent adversarial review** (separate read-only reviewer pass
+   or subagent) specifically hunting for P0/P1 races, data loss, use-after-free
+   / pool aliasing, panic/error-path leaks, barrier starvation, and lock-order
+   inversions. Fix all P0/P1 findings and re-audit any newly introduced lock or
+   drain barriers before committing.
+2. **Verify TLA+ / formal-spec conformance** whenever modifying code backed by
+   `.tla` specs (such as `pkg/experimental/statestore/{shard,cluster,queue}/spec/`).
+   Audit every split atomic operation, intermediate interleaving, crash/failover
+   boundary, watermark invariant, and trace event against the relevant TLA+
+   specs and conformance tests; never merge a transition that violates a spec
+   invariant or trace conformance check.
+3. **Require regression tests** for every P0/P1 bug caught in review and verify
+   with `-race` (plus package-specific invariant/lockrank tags where present).
