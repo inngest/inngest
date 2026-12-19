@@ -78,20 +78,17 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 	})
 
 	t.Run("rejects combined KV and Queue Pebble memtables exceeding KVCacheBytes", func(t *testing.T) {
-		// DefaultMinKVBlockCacheBytes = 256 MiB.
-		// Budget = 384 MiB -> 128 MiB available for memtables.
-		// KV: 2 shards * 2 * 20 MiB = 80 MiB (fits alone: 336 MiB <= 384 MiB).
-		// Queue: 8 shards * 2 * 4 MiB = 64 MiB (fits alone: 320 MiB <= 384 MiB).
-		// Combined: 80 + 64 + 256 = 400 MiB > 384 MiB -> rejected.
+		// the two KV replicas use the full memtable budget.  the queue
+		// replicas fit alone but cannot share the cache with both KV replicas.
 		cfg := base()
-		cfg.Tuning.KVCacheBytes = 384 << 20
 		cfg.KVShardCount = 2
+		cfg.Tuning.KVCacheBytes = cluster.DefaultMinKVBlockCacheBytes + int64(cfg.KVShardCount)*kvReplicaMemTableBytes
 		cfg.QueueShardCount = 0
-		require.NoError(t, cfg.Validate(), "KV alone should fit within 384 MiB")
+		require.NoError(t, cfg.Validate(), "KV alone should fit")
 
 		cfg.KVShardCount = 0
 		cfg.QueueShardCount = 8
-		require.NoError(t, cfg.Validate(), "Queue alone should fit within 384 MiB")
+		require.NoError(t, cfg.Validate(), "queue alone should fit")
 
 		cfg.KVShardCount = 2
 		cfg.QueueShardCount = 8

@@ -5,10 +5,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/logger"
 	"github.com/stretchr/testify/require"
 )
+
+const kvReplicaMemTableBytes = int64(kvpebble.DefaultMemTableStopWritesThreshold * cluster.DefaultKVMemTableBytes)
 
 func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	cfg := Config{
@@ -39,33 +42,30 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	cfg.Tuning.KVCacheBytes = 128 << 20
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
 
-	// Auto-sized KVCacheBytes == 0 covers at least 24 replicas (1216 MiB) and
-	// scales to the dedicated KV-only node's RAM ratio (50% of RAM, up to 50 GiB),
-	// whereas an explicit 1 GiB cache is rejected (24*2*20 MiB + 256 MiB = 1216 MiB > 1 GiB).
 	cfg.Tuning.KVCacheBytes = 0
 	cfg.KVShardCount = 24
+	minCache := cluster.DefaultMinKVBlockCacheBytes + int64(cfg.KVShardCount)*kvReplicaMemTableBytes
 	require.NoError(t, cfg.Validate())
-	require.GreaterOrEqual(t, cfg.withDefaults().Tuning.KVCacheBytes, int64(1216<<20))
+	require.GreaterOrEqual(t, cfg.withDefaults().Tuning.KVCacheBytes, minCache)
+	// half the node memory is below the minimum for all 24 replicas.
 	tightKV := cfg
-	tightKV.Admission.NodeMemoryTotalBytes = 2400 << 20 // 50% = 1200 MiB < 1216 MiB required floor
-	require.Equal(t, int64(1216<<20), tightKV.withDefaults().Tuning.KVCacheBytes)
+	tightKV.Admission.NodeMemoryTotalBytes = 4 << 30
+	require.Equal(t, minCache, tightKV.withDefaults().Tuning.KVCacheBytes)
 
-	cfg.Tuning.KVCacheBytes = cluster.DefaultKVCacheBytes
+	cfg.Tuning.KVCacheBytes = minCache - 1
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
 
-	cfg.Tuning.KVCacheBytes = 2 << 30
+	cfg.Tuning.KVCacheBytes = minCache
 	require.NoError(t, cfg.Validate())
 
-	cfg.Tuning.KVCacheBytes = cluster.DefaultKVCacheBytes
+	// a KV-only node must budget for all 24 shards because the other nodes
+	// can refuse KV shards.  2 GiB fits the 16 replicas on a shared node.
+	cfg.Tuning.KVCacheBytes = 2 << 30
 	cfg.BootstrapExpect = 3
 	cfg.Join = []string{"127.0.0.1:9001"}
 	cfg.ReplicationFactor = 2
-	// Role-scoped KV-only node cannot assume all 3 cluster nodes accept KV:
-	// conservatively estimates 24 replicas -> 24*40 MiB + 256 MiB = 1216 MiB > 1 GiB.
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
 
-	// Homogeneous node (ShardKinds == 0 or all kinds) divides by BootstrapExpect:
-	// ceil(24*2/3) = 16 replicas/node -> 16*40 MiB + 256 MiB = 896 MiB <= 1 GiB.
 	cfg.ShardKinds = 0
 	require.NoError(t, cfg.Validate())
 	cfg.ShardKinds = allShardKindSet

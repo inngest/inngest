@@ -685,9 +685,10 @@ func TestKVNodeHardeningCacheBudgetAndMemTableRange(t *testing.T) {
 		}
 	})
 
-	t.Run("mount-time cache budget caps Pebble KV shards at 7 and refuses 8th..11th", func(t *testing.T) {
-		// Budget: 64 MiB cache, 4 MiB memtable (8 MiB/replica), 8 MiB min block cache.
-		// Exact capacity: (64 - 8) / 8 = 7 replicas. 8th requires 72 MiB > 64 MiB.
+	t.Run("mount-time cache budget caps Pebble KV shards at four", func(t *testing.T) {
+		// each replica needs three 4 MiB memtables.  a fifth replica
+		// would leave less than 8 MiB for the block cache.
+		const capacity = 4
 		node, err := NewNode(NodeConfig{
 			NodeID:               "n-pebble-cap",
 			Addr:                 "n-pebble-cap",
@@ -730,13 +731,12 @@ func TestKVNodeHardeningCacheBudgetAndMemTableRange(t *testing.T) {
 
 		appendTermOneBarriers(t, node, tbl.KVShardIDs...)
 		err = node.ReconcileTable(ctx, tbl)
-		require.Error(t, err, "reconciling 11 Pebble KV shards on a 7-replica budget must fail")
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "kv cache")
 
 		mounted := node.mountedKVShards()
-		require.Len(t, mounted, 7, "node must mount exactly 7 Pebble KV shards and refuse the 8th..11th")
-		require.Equal(t, 7, node.KVMetrics().MountedShards)
+		require.Len(t, mounted, capacity)
+		require.Equal(t, capacity, node.KVMetrics().MountedShards)
 	})
 }
 
