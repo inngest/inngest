@@ -612,7 +612,9 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 			// Always drain pending inTransitCold items (e.g. preserved after
 			// an earlier arena-full refill + failed re-append) into HeadWindow.
 			needRefill = true
-		} else if ps != nil && ps.coldCount > 0 {
+		} else if ps != nil && ps.coldCount > ps.coldWheelCount {
+			// a refill pops only the cold FIFO.  PromoteDue moves cold wheel
+			// items out of the wheel when they come due.
 			coldMinWM := min(coldWM0, ps.effectiveNormalWatermarkMS(coldWM1))
 			floor := min(ps.hw.coldFloorMS, coldMinWM)
 			head, hasHead := t.peekMinUnreservedLocked(ps)
