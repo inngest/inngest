@@ -449,24 +449,19 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, ui
 	po.Experimental.L0CompactionConcurrency = coldIdxL0CompactionConcurrency
 	po.Experimental.CompactionDebtConcurrency = coldIdxCompactionDebtConcurrency
 	po.TargetFileSizes[0] = coldIdxTargetFileSizeBase
-	// ColdIndex hot levels (L0..L4) store high-churn short-lived random 16-byte
-	// hash keys that are frequently rewritten and deleted before ever reaching
-	// the bottom of the LSM tree, so disabling Snappy on L0..L4 eliminates hot
-	// flush/compaction CPU and allocation overhead. L5..L6 keep Snappy to
-	// compress long-lived far-future items and 'q' shallow cold FIFO user
-	// payloads while retaining 10-bit prefix Bloom filters across all L0..L6.
+	// ColdIndex keys are random 16-byte hashes with small fixed binary values,
+	// and Pebble places Lbase directly at L6 for per-shard DBs under
+	// LBaseMaxBytes (128 MiB), so enabling Snappy on L5..L6 still compresses
+	// every L0->Lbase compaction. Keeping NoCompression across all L0..L6
+	// eliminates Snappy CPU/allocation overhead and keeps L0 sublevels low
+	// while retaining 10-bit prefix Bloom filters across all levels.
 	filterPolicy := bloom.FilterPolicy(coldIdxBloomBitsPerKey)
 	noCompression := func() *sstable.CompressionProfile { return sstable.NoCompression }
-	snappyCompression := func() *sstable.CompressionProfile { return sstable.SnappyCompression }
 	for i := range po.Levels {
 		po.Levels[i].BlockSize = coldIdxDataBlockBytes
 		po.Levels[i].IndexBlockSize = coldIdxIndexBlockBytes
 		po.Levels[i].FilterPolicy = filterPolicy
-		if i < 5 {
-			po.Levels[i].Compression = noCompression
-		} else {
-			po.Levels[i].Compression = snappyCompression
-		}
+		po.Levels[i].Compression = noCompression
 	}
 
 	db, err := p.opts.Compactions.Open(p.opts.Dir, po)

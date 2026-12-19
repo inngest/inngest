@@ -19,9 +19,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels verifies that hot
-// levels (L0..L4) use NoCompression, deep levels (L5..L6) use Snappy, and
-// every SSTable retains 10-bit prefix Bloom filters.
+// TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels verifies that every
+// SSTable written by PebbleColdIndex (both L0 flushes and compacted/rewritten
+// L6 tables) uses NoCompression and retains 10-bit prefix Bloom filters.
 func TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels(t *testing.T) {
 	ctx := context.Background()
 	fs := vfs.NewMem()
@@ -69,8 +69,6 @@ func TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels(t *testing.T) {
 	require.NoError(t, err)
 	wantFilter := bloom.FilterPolicy(coldIdxBloomBitsPerKey).Name()
 	sstCount := 0
-	noCompCount := 0
-	snappyCount := 0
 	roOpts := &pebble.Options{Comparer: coldIndexComparer}
 	roOpts.EnsureDefaults()
 	readerOpts := roOpts.MakeReaderOptions()
@@ -89,23 +87,14 @@ func TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels(t *testing.T) {
 
 		props, propErr := reader.ReadPropertiesBlock(ctx, nil)
 		require.NoError(t, propErr)
-		switch props.CompressionName {
-		case "NoCompression":
-			noCompCount++
-			require.True(t, strings.HasPrefix(props.CompressionStats, "NoCompression:"), "SST %s stats=%q", name, props.CompressionStats)
-		case "Snappy":
-			snappyCount++
-			require.Contains(t, props.CompressionStats, "Snappy", "SST %s stats=%q", name, props.CompressionStats)
-		default:
-			t.Fatalf("unexpected compression %q on SST %s (stats=%q)", props.CompressionName, name, props.CompressionStats)
-		}
+		require.Equal(t, "NoCompression", props.CompressionName, "SST %s should use NoCompression (stats=%q)", name, props.CompressionStats)
+		require.True(t, strings.HasPrefix(props.CompressionStats, "NoCompression:"), "SST %s stats=%q", name, props.CompressionStats)
+		require.NotContains(t, props.CompressionStats, "Snappy", "SST %s must not use Snappy", name)
 		require.Equal(t, wantFilter, props.FilterPolicyName, "SST %s missing Bloom filter policy", name)
 		require.Positive(t, props.FilterSize, "SST %s has empty Bloom filter", name)
 		require.NoError(t, reader.Close())
 	}
 	require.GreaterOrEqual(t, sstCount, 2, "expected SSTables across both L0 and L6")
-	require.Positive(t, noCompCount, "expected hot L0 SSTable to use NoCompression")
-	require.Positive(t, snappyCount, "expected compacted L6 SSTable to use Snappy")
 
 	// Query missing keys and verify prefix Bloom filters actively reject misses
 	// across L0 and L6.
