@@ -47,7 +47,7 @@ require (
 	github.com/hashicorp/raft-boltdb/v2 v2.3.1
 	github.com/inngest/expr v0.0.0-20260516032105-f2cf85864a0e
 	github.com/inngest/go-httpstat v0.0.0-20261113154221-ce1920315a8d
-	github.com/inngest/inngestgo v0.16.6-0.20261211130855-592a683a4c55
+	github.com/inngest/inngestgo v0.16.6-0.20261214170758-fe5bdc3c0508
 	github.com/jackc/pgx/v5 v5.9.2
 	github.com/jinzhu/copier v0.3.5
 	github.com/jonboulle/clockwork v0.5.0
