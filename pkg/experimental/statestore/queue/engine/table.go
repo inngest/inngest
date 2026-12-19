@@ -213,10 +213,10 @@ type pointerState struct {
 	// stalling on ConfirmLeaseBatch RTT.
 	provLimit         int64
 	normPoppedMaxAtMS int64 // highest AtMS popped from monotonic LaneNormal since last empty
-	parked                  bool
-	wakeAtMS                int64
-	lastUnparkedAtMS        int64
-	sequential              bool
+	parked            bool
+	wakeAtMS          int64
+	lastUnparkedAtMS  int64
+	sequential        bool
 	// cancelClearedSeq marks an unhydrated delta whose pre-existing evicted
 	// cold items were logically emptied (via CancelPointer or BulkCancel/cancel
 	// tombstones) before post-cancel enqueues arrived, so hydration and cold
@@ -602,17 +602,17 @@ func (p *pendingEnqueueRef) waitStaged(ctx context.Context) (uint64, bool) {
 type stripe struct {
 	mu              lockrank.Mutex[lockrank.QueueStripe]
 	ptrs            map[queue.PointerKey]*pointerState
-	lruHead         *pointerState                      // most recently active pointer in this stripe
-	lruTail         *pointerState                      // least recently active pointer in this stripe
-	lruCount        int                                // exact node count in intrusive LRU list
-	readyList       []queue.PointerKey                 // resident pointers with ps.isReady == true
-	readyIdx        map[queue.PointerKey]int           // pointer -> index in readyList
-	readyRemoveGen  *atomic.Uint64                     // shared Table counter bumped on readyList swap/remove
-	pendingEnqueues map[queue.ItemKey]*pendingEnqueueRef // ItemIDHash -> in-flight enqueue ref
-	pendingClaims   map[queue.ItemKey]*pendingClaimRef   // ItemIDHash -> in-flight claim ref
+	lruHead         *pointerState                         // most recently active pointer in this stripe
+	lruTail         *pointerState                         // least recently active pointer in this stripe
+	lruCount        int                                   // exact node count in intrusive LRU list
+	readyList       []queue.PointerKey                    // resident pointers with ps.isReady == true
+	readyIdx        map[queue.PointerKey]int              // pointer -> index in readyList
+	readyRemoveGen  *atomic.Uint64                        // shared Table counter bumped on readyList swap/remove
+	pendingEnqueues map[queue.ItemKey]*pendingEnqueueRef  // ItemIDHash -> in-flight enqueue ref
+	pendingClaims   map[queue.ItemKey]*pendingClaimRef    // ItemIDHash -> in-flight claim ref
 	pendingSeqClaim map[queue.PointerKey]*pendingClaimRef // sequential pointer -> in-flight claim ref
-	coldDirtyPtrs   map[coldqueue.PointerHash]struct{} // pointers that may have unpopped dead/mutated cold copies
-	coldDirtyGen    uint64                             // incremented on every markColdDirtyLocked
+	coldDirtyPtrs   map[coldqueue.PointerHash]struct{}    // pointers that may have unpopped dead/mutated cold copies
+	coldDirtyGen    uint64                                // incremented on every markColdDirtyLocked
 }
 
 func (st *stripe) linkPointerLRUHeadLocked(ps *pointerState, seq uint64) {
@@ -922,7 +922,14 @@ type Table struct {
 	// Lock order: QueueReclaim (15) < QueueApply (16) < QueueColdGate (17) < QueueCommit (18).
 	coldGateMu lockrank.ContextMutex[lockrank.QueueColdGate]
 	cmu        lockrank.Mutex[lockrank.QueueCommit]
-	qmu        lockrank.Mutex[lockrank.QueueOrder]
+	// qmu is the order lock.  a stager read-locks it until its record is in
+	// the overlay.  Cancel, the reconcile AddMissing stage and Truncate
+	// write-lock it, so no other record gets an LSN in their window.
+	qmu lockrank.RWMutex[lockrank.QueueOrder]
+	// omu guards overlayHead, overlayTail, pendingCancels and stageFloors.
+	// apply takes records out of the overlay under it, and the stage hook
+	// puts them in under it.
+	omu lockrank.Mutex[lockrank.QueueOverlay]
 
 	// pendingColdOps defers ColdQueueStore block drops and ColdIndex group
 	// dirty-mark scans generated under cmu (applyCancelPointerLocked /
@@ -983,6 +990,10 @@ type Table struct {
 	// idxDeleteBetweenStepsHook is an optional test hook.  it runs after a
 	// delete step unlocks coldGateMu and before the next step.
 	idxDeleteBetweenStepsHook atomic.Pointer[func()]
+	// addMissingBeforeStageHook is an optional test hook.  it runs in
+	// reconcileAddMissing after the last check and before the record is
+	// staged.
+	addMissingBeforeStageHook atomic.Pointer[func()]
 	// Cold pointer eviction & ownership state.
 	// Odd/even ptrOwnerSeq seqlock: normal DRAM <-> Pebble pointer ownership
 	// transitions add 2 (preserving even parity while invalidating readers),
@@ -1063,8 +1074,12 @@ type Table struct {
 	// coldScrubCkptLivePtrs pins the exact map matching coldScrubMaxEpoch for
 	// the entire scrub pass so a newer checkpoint moving ownership to Pebble
 	// cannot create a mismatched liveness view mid-pass.
-	ckptLiveColdPtrs        map[coldqueue.PointerHash]struct{}
-	ckptColdItemCount       int64
+	ckptLiveColdPtrs  map[coldqueue.PointerHash]struct{}
+	ckptColdItemCount int64
+	// ckptCutPending counts checkpoints that are cut and not yet committed.
+	// while one is pending, the ckpt fields above describe an older checkpoint
+	// than the 0x13 on disk, so MaintainCold must not abort epochs.
+	ckptCutPending          int
 	coldScrubCkptLivePtrs   map[coldqueue.PointerHash]struct{}
 	coldSpillSeq            atomic.Uint64
 	coldScrubStartPtrVerSeq uint64
@@ -1095,15 +1110,29 @@ type Table struct {
 	lastIdxDeleteErr      atomic.Pointer[error]
 	hasEverSpilled        atomic.Bool
 
-	overlayHead    *overlayRec
+	overlayHead *overlayRec
+	// pendingCancels can keep cancels at or below appliedLSN until the next
+	// drain prunes them.  readers skip those entries.
 	pendingCancels []stagedCancel
+	// pendingCancelN is len(pendingCancels), so a stager with no cancel
+	// pending does not lock omu.
+	pendingCancelN atomic.Int64
 	overlayTail    *overlayRec
 	overlayUsed    atomic.Int64
+	// stageFloors has the lower bound of each stage that has the order lock
+	// and is not in the overlay yet, in ascending order.  apply does not pass
+	// the lowest bound, because that stage can still get the next LSN.
+	stageFloors []stageFloor
+	// stageFloorMin is the lowest bound in stageFloors, or math.MaxUint64.
+	stageFloorMin atomic.Uint64
+	// stageExit wakes callers of waitStagesBelow when a stage leaves
+	// stageFloors.
+	stageExit *sync.Cond
 
 	// Linearizability barrier for WakeGroup's zero-WAL fast path:
 	// pendingParkCount is > 0 while any ParkBucket / UnclaimAndPark(park) call
 	// is in flight, and maxStagedParkLSN tracks the highest staged/replicated
-	// LSN containing OpParkBucket (updated/clamped under qmu).
+	// LSN containing OpParkBucket (updated/clamped under omu).
 	pendingParkCount atomic.Int64
 	maxStagedParkLSN atomic.Uint64
 
@@ -1304,6 +1333,8 @@ func NewTable(o TableOptions) (*Table, error) {
 	t.maxStagedEpoch = 1
 	t.hotFinMinAtMS.Store(math.MaxInt64)
 	t.applyCond = sync.NewCond(&t.cmu)
+	t.stageExit = sync.NewCond(&t.omu)
+	t.stageFloorMin.Store(math.MaxUint64)
 	t.nextLeaseToken.Store(o.LeaseTokenPrefix)
 	t.runs.onCorrupt = t.recordRunTrackerAnomaly
 	for i := range t.stripes {
@@ -1419,8 +1450,11 @@ func (t *Table) raiseArenaShrinkBarrierLSN(lsn uint64) {
 // spill and ack while new reservations enforce the updated cap immediately.
 // When shrinking the cap, records already staged (lsn <= lastLSN) are covered
 // by arenaShrinkBarrierLSN so committed WAL records always apply cleanly even
-// if a primary caller cancels post-stage.
-func (t *Table) SetArenaMaxBytes(maxBytes int64) {
+// if a primary caller cancels post-stage.  it reports whether the cap shrank.
+// lastLSN does not include a record that has its WAL LSN and is not in the
+// overlay yet, so a caller with a WAL must also raise the barrier to the WAL
+// staged LSN.
+func (t *Table) SetArenaMaxBytes(maxBytes int64) bool {
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
@@ -1436,6 +1470,7 @@ func (t *Table) SetArenaMaxBytes(maxBytes int64) {
 	if maxBytes > 0 {
 		atomic.StoreInt64(&t.maxHotDRAMBytes, maxBytes)
 	}
+	return shrinking
 }
 
 // ArenaMappedBytes includes the finalize pool.  its slabs share the arena mapping count.
@@ -2605,18 +2640,22 @@ func (t *Table) clearPendingAboveLSN(lsn uint64) {
 	for i := range t.stripes {
 		st := &t.stripes[i]
 		st.mu.Lock()
+		// an entry with no LSN belongs to a stage that has not reached the WAL.
+		// it stages after the truncate, and its owner removes the entry if the
+		// stage fails.  without the entry, reconcile can drop the count of the
+		// job and a duplicate enqueue is not seen.
 		for id, pe := range st.pendingEnqueues {
-			if pe.lsn.Load() > lsn {
+			if l := pe.lsn.Load(); l > lsn && l != unassignedPendingLSN {
 				delete(st.pendingEnqueues, id)
 			}
 		}
 		for id, ref := range st.pendingClaims {
-			if ref.lsn.Load() > lsn {
+			if l := ref.lsn.Load(); l > lsn && l != unassignedPendingLSN {
 				delete(st.pendingClaims, id)
 			}
 		}
 		for ptr, ref := range st.pendingSeqClaim {
-			if ref.lsn.Load() > lsn {
+			if l := ref.lsn.Load(); l > lsn && l != unassignedPendingLSN {
 				delete(st.pendingSeqClaim, ptr)
 			}
 		}
@@ -2800,6 +2839,10 @@ func (t *Table) Close() error {
 	if !t.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	// a checkpoint writes its 0x13 with coldGateMu unlocked and keeps reclaimMu
+	// locked until its commit.  without this, the 0x13 can land after Close.
+	t.reclaimMu.Lock()
+	defer t.reclaimMu.Unlock()
 	if t.asyncSpill != nil {
 		t.asyncSpill.beginStop()
 	}
@@ -2826,9 +2869,11 @@ func (t *Table) Close() error {
 	t.coldGateMu.Lock()
 	t.cmu.Lock()
 	t.qmu.Lock()
+	t.omu.Lock()
 	r := t.overlayHead
 	t.overlayHead = nil
 	t.overlayTail = nil
+	t.omu.Unlock()
 	t.qmu.Unlock()
 	for r != nil {
 		next := r.next

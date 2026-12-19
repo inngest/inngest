@@ -363,10 +363,13 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 	r.applyStateMu.Unlock()
 
 	var lastStalled bool
+	var waitingOnStage bool
 	defer func() {
 		isValidation := lastErr != nil && ClassifyEngineOp(r.engine, lastErr) == ClassCallerValidation
+		waitingOnStage = waitingOnStage && lastErr == nil && !needRetry
 		r.applyStateMu.Lock()
 		r.applyRunning = false
+		r.applyWaitingOnStage = waitingOnStage
 		r.applyRunningAtomic.Store(false)
 		r.applyInFlight--
 		r.applyNeedRetry = needRetry
@@ -393,7 +396,10 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		}
 		r.applyCond.Broadcast()
 		r.applyStateMu.Unlock()
-		if lastErr != nil || (!needRetry && r.appliedLSN.Load() < r.committedLSN.Load()) {
+		// a pass that stopped at a stage in flight wakes no waiter.  the stage
+		// wakes the applier when it finishes.  without this, waiters and the
+		// applier wake each other in a loop until the stage finishes.
+		if lastErr != nil || (!needRetry && !waitingOnStage && r.appliedLSN.Load() < r.committedLSN.Load()) {
 			r.broadcastApplyWaiters()
 		}
 	}()
@@ -466,6 +472,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 
 		prevApplied := r.appliedLSN.Load()
 		res := staging.Apply(upTo)
+		waitingOnStage = res.WaitingOnStage
 
 		// Emit shard.apply.complete strictly before advanceAppliedLSN wakes
 		// Finish waiters so shard.apply.complete happens-before shard.finish.ack.

@@ -26,12 +26,19 @@ const (
 	ColdGateColdFlush
 	// ColdGateIndexFlush writes the cold index to disk before the checkpoint.
 	ColdGateIndexFlush
-	// ColdGateEncode converts the copied state to checkpoint bytes.
+	// ColdGateEncode converts the copied state to checkpoint bytes and cuts
+	// the checkpoint in the cold store.
 	ColdGateEncode
-	// ColdGateWrite writes and syncs the checkpoint blocks.
+	// ColdGateWrite writes and syncs the checkpoint blocks.  coldGateMu is
+	// unlocked during the write unless a snapshot pin locks it.
 	ColdGateWrite
-	// ColdGateCheckpoint is the full time one checkpoint keeps the lock.
+	// ColdGateCheckpoint is the time one checkpoint keeps the lock to cut.
 	ColdGateCheckpoint
+	// ColdGateCommit is the time one checkpoint keeps the lock after the write.
+	ColdGateCommit
+	// ColdGateRecycle is the time one checkpoint recycles the cold blocks that
+	// it freed.  coldGateMu is unlocked during it.
+	ColdGateRecycle
 	// ColdGateIndexDelete is the time one batch of index deletes keeps the lock.
 	ColdGateIndexDelete
 	// ColdGateMaintain is the full time one MaintainCold pass keeps the lock.
@@ -72,6 +79,10 @@ func (p ColdGatePhase) String() string {
 		return "write"
 	case ColdGateCheckpoint:
 		return "checkpoint"
+	case ColdGateCommit:
+		return "commit"
+	case ColdGateRecycle:
+		return "recycle"
 	case ColdGateIndexDelete:
 		return "index_delete"
 	case ColdGateMaintain:

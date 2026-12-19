@@ -669,6 +669,7 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 			lastApplyErr := r.applyLastErr
 			lastApplyStalled := r.applyLastStalled
 			applyNeedRetry := r.applyNeedRetry
+			applyWaitingOnStage := r.applyWaitingOnStage
 			r.applyStateMu.Unlock()
 			if !applyRunning && lastApplyErr != nil && r.appliedLSN.Load() < id.LSN {
 				if lastApplyStalled || ClassifyEngineOp(r.engine, lastApplyErr) != ClassTransient {
@@ -679,7 +680,7 @@ func (r *Runtime) waitVisible(ctx context.Context, id RecordID, startResetGen ui
 
 			// a wake cancels the retry timer.  wake only an idle worker so
 			// waiting callers cannot bypass the retry delay.
-			if !applyRunning && !applyNeedRetry && (lastApplyErr == nil || ClassifyEngineOp(r.engine, lastApplyErr) == ClassTransient) {
+			if !applyRunning && !applyNeedRetry && !applyWaitingOnStage && (lastApplyErr == nil || ClassifyEngineOp(r.engine, lastApplyErr) == ClassTransient) {
 				r.WakeApplier()
 			}
 		}

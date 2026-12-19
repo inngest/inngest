@@ -1287,12 +1287,22 @@ type pinGenHookColdStore struct {
 	onWriteCheckpoint func()
 }
 
-func (p *pinGenHookColdStore) WriteCheckpoint(ctx context.Context, vshard coldqueue.VShardID, ckpt coldqueue.CheckpointData) error {
-	if err := p.ODirectFIFOWheelStore.WriteCheckpoint(ctx, vshard, ckpt); err != nil {
-		return err
+func (p *pinGenHookColdStore) CutCheckpoint(vshard coldqueue.VShardID, ckpt coldqueue.CheckpointData) (coldqueue.CheckpointWriter, error) {
+	w, err := p.ODirectFIFOWheelStore.CutCheckpoint(vshard, ckpt)
+	if err != nil {
+		return nil, err
 	}
-	if p.onWriteCheckpoint != nil {
-		p.onWriteCheckpoint()
-	}
-	return nil
+	return ckptWriter{
+		write: func(ctx context.Context) error {
+			if err := w.Write(ctx); err != nil {
+				return err
+			}
+			if p.onWriteCheckpoint != nil {
+				p.onWriteCheckpoint()
+			}
+			return nil
+		},
+		commit:  w.Commit,
+		recycle: w.Recycle,
+	}, nil
 }

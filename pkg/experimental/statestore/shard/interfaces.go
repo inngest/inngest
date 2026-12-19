@@ -92,6 +92,10 @@ type ApplyResult struct {
 	// Stalled requests a retry after a delay.  a temporary failure must leave
 	// the shard available.
 	Stalled bool
+	// WaitingOnStage means apply stopped below upTo because a record below
+	// upTo has its LSN and is not yet staged in the engine.  the stage wakes
+	// the applier when it finishes, so a wake before that only repeats the pass.
+	WaitingOnStage bool
 	// Err is the underlying error, if any.
 	Err error
 }

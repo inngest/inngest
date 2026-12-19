@@ -80,8 +80,11 @@ var (
 	ErrItemTooLarge     = errors.New("coldqueue: item exceeds maximum record size")
 	ErrSnapshotNotFound = errors.New("coldqueue: snapshot handle not found")
 	ErrNeedsCatchup     = errors.New("coldqueue: store requires catchup install")
-	ErrOutOfBlocks      = errors.New("coldqueue: block space exhausted")
-	ErrSnapshotTooNew   = errors.New("coldqueue: requested snapshot LSN exceeds persisted state")
+	// ErrCheckpointSuperseded means a checkpoint with a higher seq committed
+	// first.  the store discards this one, so it does not describe the disk.
+	ErrCheckpointSuperseded = errors.New("coldqueue: checkpoint superseded by a later checkpoint")
+	ErrOutOfBlocks          = errors.New("coldqueue: block space exhausted")
+	ErrSnapshotTooNew       = errors.New("coldqueue: requested snapshot LSN exceeds persisted state")
 )
 
 // EmptyWatermarkMS is returned by ColdWatermarkMS / PopStats.NewWatermarkMS
@@ -335,6 +338,26 @@ type CheckpointData struct {
 	Payload            []byte
 }
 
+// CheckpointWriter writes one checkpoint that CutCheckpoint cut.  the caller
+// can unlock its own locks before Write, because the cut has all the state
+// that the checkpoint contains.
+type CheckpointWriter interface {
+	// Write makes the checkpoint durable.  a crash after it returns nil
+	// recovers from this checkpoint.  it returns ErrNeedsCatchup and writes
+	// nothing if the store was reset after the cut.  call it once.
+	Write(ctx context.Context) error
+	// Commit makes a written checkpoint the latest one, and frees the previous
+	// checkpoint and the blocks retired before the cut.  it writes nothing to
+	// disk.  it returns ErrNeedsCatchup and changes nothing if the store was
+	// reset after the cut.  call it once, after Write returns nil.
+	Commit() error
+	// Recycle removes the data of the blocks that Commit freed, so the store
+	// can use them again.  the caller can unlock its own locks before Recycle.
+	// without it the previous 0x13 chain keeps its disk space until the next
+	// restart.
+	Recycle()
+}
+
 // SnapshotFile describes one pinned block file of a ColdQueueStore catchup
 // snapshot.  the queue shard copies each one into the engine.SnapshotFile list
 // that the primary sends to a follower.
@@ -414,7 +437,9 @@ type ColdQueueStore interface {
 	// vshards.  WAL truncation cannot undo either write.
 	MaxPersistedLSN() uint64
 	FlushUpTo(ctx context.Context, vshard VShardID, targetLSN uint64) error
-	WriteCheckpoint(ctx context.Context, vshard VShardID, ckpt CheckpointData) error
+	// CutCheckpoint copies the pop state of vshard into ckpt.  a block retired
+	// after the cut stays on disk until the checkpoint after this one.
+	CutCheckpoint(vshard VShardID, ckpt CheckpointData) (CheckpointWriter, error)
 	LatestCheckpoint(vshard VShardID) (CheckpointData, bool)
 	DefragStep(ctx context.Context, nowMS int64, isDead ItemTombstoneCheck) (blocksReclaimed int, err error)
 	Recover(ctx context.Context) error

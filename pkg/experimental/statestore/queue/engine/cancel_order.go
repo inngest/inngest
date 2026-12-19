@@ -30,10 +30,13 @@ func (t *Table) rememberCancelLocked(lsn uint64, m *Mutation) {
 	default:
 		return
 	}
-	t.pruneCancelsLocked()
 	t.pendingCancels = append(t.pendingCancels, c)
+	t.pendingCancelN.Store(int64(len(t.pendingCancels)))
 }
 
+// pruneCancelsLocked removes applied cancels.  only apply calls it, under
+// omu.  a stager that pruned a copy it read earlier could drop a cancel that
+// a hook added after its read.
 func (t *Table) pruneCancelsLocked() {
 	if len(t.pendingCancels) == 0 {
 		return
@@ -46,15 +49,22 @@ func (t *Table) pruneCancelsLocked() {
 		}
 		t.pendingCancels = t.pendingCancels[1:]
 	}
+	t.pendingCancelN.Store(int64(len(t.pendingCancels)))
 }
 
-func (t *Table) pendingCancelLocked(m *Mutation, from *InProgEntry) bool {
+// pendingCancelLocked reports whether a cancel above applied matches m.  a
+// cancel at or below applied already has its tombstone.  the caller locks
+// omu and reads applied under it.
+func (t *Table) pendingCancelLocked(m *Mutation, from *InProgEntry, applied uint64) bool {
 	if len(t.pendingCancels) == 0 {
 		return false
 	}
 	ptr := m.Pointer.PointerHash()
 	for i := range t.pendingCancels {
 		c := &t.pendingCancels[i]
+		if c.lsn <= applied {
+			continue
+		}
 		switch c.op {
 		case OpCancelGroup:
 			if from == nil && m.GroupID == c.key {
@@ -81,60 +91,68 @@ func (t *Table) pendingCancelLocked(m *Mutation, from *InProgEntry) bool {
 }
 
 // stageCancel records the target in WAL order.  a later record can commit
-// only if this cancellation commits too.
+// only if this cancellation commits too.  qmu is write-locked, so no Enqueue
+// or Move can read pendingCancels between this stage and its hook.
 func (t *Table) stageCancel(rec *overlayRec, m *Mutation) (Staged, error) {
 	t.qmu.Lock()
 	defer t.qmu.Unlock()
-	s, err := t.stageOrderedWithAdmission(rec, true)
-	if err == nil {
-		t.rememberCancelLocked(s.LSN, m)
+	return t.stageOrderedWithAdmission(rec, true, m)
+}
+
+// pendingCancelsHit reports whether a cancel that is not applied yet matches
+// m.  the caller read-locks qmu, so every cancel is in pendingCancels or
+// applied.  it reads pendingCancels before the caller checks tombstones,
+// because apply installs the tombstone of a cancel before it prunes it.
+func (t *Table) pendingCancelsHit(m *Mutation, from *InProgEntry) bool {
+	if t.pendingCancelN.Load() == 0 {
+		return false
 	}
-	return s, err
+	t.omu.Lock()
+	hit := t.pendingCancelLocked(m, from, t.appliedLSN.Load())
+	t.omu.Unlock()
+	return hit
 }
 
 // stageEnqueues checks the whole successor set in WAL order.  replicas can
 // collect tombstones at different times so each record carries the decision.
-// When tombEpoch != 0 and matches t.tombstones.CancelEpoch() under qmu, the
-// caller already checked blocksEnqueue after sampling tombEpoch so the
-// tombstone re-scan can be skipped safely.
+// When tombEpoch != 0 and matches t.tombstones.CancelEpoch() after the
+// pendingCancels read, the caller already checked blocksEnqueue after sampling
+// tombEpoch so the tombstone re-scan can be skipped safely.
 func (t *Table) stageEnqueues(rec *overlayRec, enqueues []Mutation, offset int, tombEpoch uint64) (Staged, error) {
 	sim.BuggifyYield("queue.enqueue.before_stage")
-	t.qmu.Lock()
-	defer t.qmu.Unlock()
-	t.pruneCancelsLocked()
+	t.qmu.RLock()
+	defer t.qmu.RUnlock()
 	through := t.lastLSN.Load()
-	recheckTombs := tombEpoch == 0 || t.tombstones.CancelEpoch() != tombEpoch
-	hasPendingCancels := len(t.pendingCancels) > 0
+	off := offset
 	for i := range enqueues {
 		m := &enqueues[i]
-		if recheckTombs && t.tombstones.blocksEnqueue(m) {
-			rec.pendingEnq.finishStage(unassignedPendingLSN)
-			rec.refs = 1
-			t.releaseOverlayRec(rec)
-			return Staged{}, queue.ErrCanceled
-		}
-		var drop bool
-		if hasPendingCancels {
-			drop = t.pendingCancelLocked(m, nil)
-		}
-		patchEnqueueDecision(rec.payload, offset, through, drop)
+		patchEnqueueDecision(rec.payload, off, through, t.pendingCancelsHit(m, nil))
 		if i+1 < len(enqueues) {
-			offset += mutationWireLen(m)
+			off += mutationWireLen(m)
+		}
+	}
+	if tombEpoch == 0 || t.tombstones.CancelEpoch() != tombEpoch {
+		for i := range enqueues {
+			if t.tombstones.blocksEnqueue(&enqueues[i]) {
+				rec.pendingEnq.finishStage(unassignedPendingLSN)
+				rec.refs = 1
+				t.releaseOverlayRec(rec)
+				return Staged{}, queue.ErrCanceled
+			}
 		}
 	}
 	// CommitLease with 0 successors is a pure ack and bypasses admission;
 	// Enqueue and CommitLease with >= 1 successor are growth writes (gated).
-	return t.stageOrderedWithAdmission(rec, len(enqueues) == 0)
+	return t.stageOrderedWithAdmission(rec, len(enqueues) == 0, nil)
 }
 
 // stageMove checks the destination while the lease still belongs to the
 // source pointer.  the source cancellation check runs again during apply.
 func (t *Table) stageMove(rec *overlayRec, m *Mutation, from *InProgEntry, bypassAdmission bool) (Staged, error) {
 	sim.BuggifyYield("queue.move.before_stage")
-	t.qmu.Lock()
-	defer t.qmu.Unlock()
-	t.pruneCancelsLocked()
-	drop := t.pendingCancelLocked(m, from) || t.tombstones.blocksMove(from, m.Pointer)
+	t.qmu.RLock()
+	defer t.qmu.RUnlock()
+	drop := t.pendingCancelsHit(m, from) || t.tombstones.blocksMove(from, m.Pointer)
 	patchMoveDecision(rec.payload, t.lastLSN.Load(), drop)
-	return t.stageOrderedWithAdmission(rec, bypassAdmission)
+	return t.stageOrderedWithAdmission(rec, bypassAdmission, nil)
 }

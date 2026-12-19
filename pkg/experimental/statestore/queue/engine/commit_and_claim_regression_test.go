@@ -291,9 +291,9 @@ func TestDrainCommittedUndecodableRecordDoesNotSkip(t *testing.T) {
 	if err := tbl.AddReplicated(2, validPayload2); err != nil {
 		t.Fatalf("AddReplicated(2): %v", err)
 	}
-	tbl.qmu.Lock()
+	tbl.omu.Lock()
 	tbl.overlayHead.payload = []byte{0xff, 0xde, 0xad, 0xbe, 0xef}
-	tbl.qmu.Unlock()
+	tbl.omu.Unlock()
 
 	tbl.AdvanceCommit(2)
 	applyErr := tbl.Apply(2)

@@ -2,43 +2,125 @@ package coldqueue
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sort"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
-// WriteCheckpoint durably persists ckpt (merged with current live pop offsets
-// and wheel fast-forwards for vshard) into a new rotating 0x13 block chain
-// (1 block for <= ~4.18 MiB, or N chained blocks linked via PrevBlockID for
-// larger checkpoints). All blocks of the previous 0x13 chain for vshard are
-// only retired AFTER the final chunk and its Page-1023 commit footer are
-// Fdatasynced and SyncDired.
-func (s *ODirectFIFOWheelStore) WriteCheckpoint(ctx context.Context, vshard VShardID, ckpt CheckpointData) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+// CutCheckpoint merges the live pop offsets and wheel fast-forwards of vshard
+// into ckpt and takes the sequence number of the new checkpoint.  the returned
+// writer persists it into a new rotating 0x13 block chain (1 block for <= ~4.18
+// MiB, or N chained blocks linked via PrevBlockID for larger checkpoints).
+func (s *ODirectFIFOWheelStore) CutCheckpoint(vshard VShardID, ckpt CheckpointData) (CheckpointWriter, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkOpenLocked(); err != nil {
-		return err
+		return nil, err
 	}
-	return s.writeCheckpointLocked(ctx, vshard, ckpt)
+	return s.cutCheckpointLocked(vshard, ckpt), nil
 }
 
-func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshard VShardID, ckpt CheckpointData) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+// checkpointCut is a checkpoint that has its pop state and sequence number and
+// is not on disk yet.
+type checkpointCut struct {
+	s        *ODirectFIFOWheelStore
+	vshard   VShardID
+	merged   CheckpointData
+	seq      uint64
+	resetGen uint64
 
+	// the chunks of a written checkpoint.  Commit makes them the latest
+	// checkpoint.
+	written         bool
+	chunkMetas      []*BlockMeta
+	chunkIDs        []uint32
+	chunkValidBytes []int64
+
+	// recycle contains the blocks that Commit freed.  their data stays on
+	// disk until Recycle.
+	recycle []*BlockMeta
+}
+
+// cutCheckpointLocked raises ckptAllocSeq to the seq of the cut.  a block
+// retired after this needs the checkpoint after the cut, so a crash after the
+// write still finds the items that the cut lists as not popped.
+func (s *ODirectFIFOWheelStore) cutCheckpointLocked(vshard VShardID, ckpt CheckpointData) *checkpointCut {
 	merged := s.buildMergedCheckpointLocked(vshard, ckpt)
-
 	baseSeq := s.ckptSeq[vshard]
 	if s.ckptAllocSeq[vshard] > baseSeq {
 		baseSeq = s.ckptAllocSeq[vshard]
 	}
 	seq := baseSeq + 1
 	s.ckptAllocSeq[vshard] = seq
+	return &checkpointCut{
+		s:        s,
+		vshard:   vshard,
+		merged:   merged,
+		seq:      seq,
+		resetGen: s.resetGen,
+	}
+}
+
+// Write writes the 0x13 chain.  the final chunk and its Page-1023 commit
+// footer are Fdatasynced and SyncDired before it returns nil.
+func (c *checkpointCut) Write(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s := c.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	return s.writeCheckpointCutLocked(ctx, c)
+}
+
+// Commit makes a written checkpoint the latest one.  it frees the previous
+// 0x13 chain and the blocks retired before the cut in memory, and writes
+// nothing to disk.
+func (c *checkpointCut) Commit() error {
+	s := c.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.checkOpenLocked(); err != nil {
+		return err
+	}
+	return s.commitCheckpointCutLocked(c)
+}
+
+// Recycle removes the data of the blocks that Commit freed, so the store can
+// use them again.  it keeps a block that a read or a snapshot still uses.
+func (c *checkpointCut) Recycle() {
+	s := c.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recycleCheckpointCutLocked(c)
+}
+
+func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshard VShardID, ckpt CheckpointData) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c := s.cutCheckpointLocked(vshard, ckpt)
+	if err := s.writeCheckpointCutLocked(ctx, c); err != nil {
+		return err
+	}
+	// a superseded checkpoint still recycles its own chunks.
+	if err := s.commitCheckpointCutLocked(c); err != nil && !errors.Is(err, ErrCheckpointSuperseded) {
+		return err
+	}
+	s.recycleCheckpointCutLocked(c)
+	return nil
+}
+
+func (s *ODirectFIFOWheelStore) writeCheckpointCutLocked(ctx context.Context, c *checkpointCut) error {
+	if s.resetGen != c.resetGen {
+		return ErrNeedsCatchup
+	}
+	vshard, merged, seq := c.vshard, c.merged, c.seq
 
 	rawBuf, totalBytes, payloadCRC, err := encodeCheckpointStream(seq, merged)
 	if err != nil {
@@ -50,7 +132,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		totalChunks = 1
 	}
 
-	ckptGen := s.resetGen
+	ckptGen := c.resetGen
 	chunkMetas := make([]*BlockMeta, 0, totalChunks)
 	chunkIDs := make([]uint32, 0, totalChunks)
 	chunkValidBytes := make([]int64, 0, totalChunks)
@@ -222,12 +304,37 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 		return ErrNeedsCatchup
 	}
 	s.bytesWritten += PageSize
+	c.written = true
+	c.chunkMetas = chunkMetas
+	c.chunkIDs = chunkIDs
+	c.chunkValidBytes = chunkValidBytes
+	return nil
+}
+
+func (s *ODirectFIFOWheelStore) commitCheckpointCutLocked(c *checkpointCut) error {
+	if !c.written {
+		return errors.New("coldqueue: commit of a checkpoint that is not written")
+	}
+	if s.resetGen != c.resetGen {
+		return ErrNeedsCatchup
+	}
+	vshard, merged, seq := c.vshard, c.merged, c.seq
+	chunkMetas, chunkIDs, chunkValidBytes := c.chunkMetas, c.chunkIDs, c.chunkValidBytes
+	if final := chunkMetas[len(chunkMetas)-1]; s.blocks[final.BlockID] != final {
+		return ErrNeedsCatchup
+	}
 
 	// If a concurrent checkpoint with a higher SeqNum already committed while we
 	// yielded, discard our superseded chain without regressing state.
 	if seq <= s.ckptSeq[vshard] {
-		cleanupChunksLocked()
-		return nil
+		for i, id := range chunkIDs {
+			if cur, ok := s.blocks[id]; ok && cur == chunkMetas[i] {
+				if m := s.markBlockFreeLocked(id, false); m != nil {
+					c.recycle = append(c.recycle, m)
+				}
+			}
+		}
+		return ErrCheckpointSuperseded
 	}
 
 	// New checkpoint chain is now 100% durable on disk. Swap pointers & retire old chain.
@@ -248,8 +355,7 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 	}
 
 	// Pin all currently-live data blocks for vshard to the new durable checkpoint
-	// seq monotonically and collect deferred blocks BEFORE calling freeBlockLocked
-	// on oldBlocks (which releases s.mu during off-lock recycle I/O).
+	// seq monotonically and collect deferred blocks.
 	var deferred []uint32
 	for id, m := range s.blocks {
 		if m.VShard != vshard || m.BlockType == BlockTypeCheckpointMeta {
@@ -266,19 +372,33 @@ func (s *ODirectFIFOWheelStore) writeCheckpointLocked(ctx context.Context, vshar
 	}
 
 	for _, oldID := range oldBlocks {
-		s.freeBlockLocked(oldID, false)
+		if m := s.markBlockFreeLocked(oldID, false); m != nil {
+			c.recycle = append(c.recycle, m)
+		}
 	}
 
 	sort.Slice(deferred, func(i, j int) bool { return deferred[i] < deferred[j] })
 	for _, id := range deferred {
-		if s.resetGen != ckptGen {
-			break
+		c.recycle = append(c.recycle, s.blocks[id])
+	}
+	return nil
+}
+
+// recycleCheckpointCutLocked recycles each block that the commit of c freed
+// and that no read, snapshot or checkpoint pins.  each recycle unlocks s.mu
+// for its disk I/O.  after a reset the blocks belong to the old state, and it
+// stops.
+func (s *ODirectFIFOWheelStore) recycleCheckpointCutLocked(c *checkpointCut) {
+	blocks := c.recycle
+	c.recycle = nil
+	for _, m := range blocks {
+		if s.resetGen != c.resetGen {
+			return
 		}
-		if m, ok := s.blocks[id]; ok {
+		if s.blocks[m.BlockID] == m {
 			s.maybeRecycleDeferredLocked(m)
 		}
 	}
-	return nil
 }
 
 func (s *ODirectFIFOWheelStore) buildMergedCheckpointLocked(vshard VShardID, in CheckpointData) CheckpointData {

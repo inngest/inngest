@@ -2152,6 +2152,12 @@ func (t *Table) collectApplyColdNeedsLocked(muts []Mutation) (needItems []queue.
 					addPtr(it.Pointer)
 				}
 			}
+		case OpReconcileRun:
+			if m.ReconcileKind == ReconcileKindDropMissing {
+				for _, k := range decodeReconcileKeys(m.Payload) {
+					addItem(k)
+				}
+			}
 		}
 	}
 	return needItems, needPayloads, needPtrs

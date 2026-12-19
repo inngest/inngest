@@ -451,6 +451,7 @@ func (t *Table) waitPendingEnqueue(ctx context.Context, lsn uint64) error {
 	if drv, ok := t.log.(runtimeApplyDriver); ok && drv.hasRuntime() {
 		return drv.driveRuntimeApply(ctx, lsn)
 	}
+	t.waitStagesBelow(ctx, lsn)
 	if t.committed.Load() < lsn {
 		t.AdvanceCommit(lsn)
 	}

@@ -225,6 +225,7 @@ type Runtime struct {
 	applyRunningAtomic          atomic.Bool
 	applyNeedRetry              bool
 	applyLastStalled            bool
+	applyWaitingOnStage         bool
 	applyLastIsValidation       bool
 	applyLastErr                error
 	applyValidationCommittedLSN uint64

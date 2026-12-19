@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -130,6 +131,9 @@ type runtimeApplyDriver interface {
 type ShardLogAdapter struct {
 	log      atomic.Pointer[shard.Log]
 	tablePtr *atomic.Pointer[Table]
+	// syncApply is true when the runtime has no background applier and
+	// Finish applies the record itself.
+	syncApply bool
 }
 
 var (
@@ -137,6 +141,7 @@ var (
 	_ bypassAdmissionLog = (*ShardLogAdapter)(nil)
 	_ runtimeWriteGate   = (*ShardLogAdapter)(nil)
 	_ runtimeApplyDriver = (*ShardLogAdapter)(nil)
+	_ stageHookLog       = (*ShardLogAdapter)(nil)
 )
 
 // NewShardLogAdapter constructs a ShardLogAdapter optionally pre-bound to log.
@@ -178,17 +183,32 @@ func mapShardLogErr(err error, postStage bool) error {
 
 // Stage implements Log by delegating to the bound shard.Log.
 func (a *ShardLogAdapter) Stage(payload []byte) (Staged, error) {
-	return a.stage(payload, false)
+	return a.stage(payload, false, nil)
 }
 
 // StageBypassAdmission implements bypassAdmissionLog by delegating to
 // shard.Runtime.StageBypassAdmission inside WithEngine so non-growth drain,
 // ack, cancel, delete, and maintenance writes proceed under admission shedding.
 func (a *ShardLogAdapter) StageBypassAdmission(payload []byte) (Staged, error) {
-	return a.stage(payload, true)
+	return a.stage(payload, true, nil)
 }
 
-func (a *ShardLogAdapter) stage(payload []byte, bypassAdmission bool) (Staged, error) {
+// stageWithHook runs onStaged under the shard stageMu read lock, so a
+// truncate or a control record cannot pass the LSN before the record is in
+// the overlay.  the runtime keeps the payload for replication after Finish,
+// so it gets a copy and the overlay buffer can go back to its pool.
+func (a *ShardLogAdapter) stageWithHook(payload []byte, bypassAdmission bool, onStaged func(lsn uint64) bool) (Staged, error) {
+	return a.stage(payload, bypassAdmission, onStaged)
+}
+
+// wakeApplier starts an apply pass on the bound runtime.
+func (a *ShardLogAdapter) wakeApplier() {
+	if rt := a.runtime(); rt != nil {
+		rt.WakeApplier()
+	}
+}
+
+func (a *ShardLogAdapter) stage(payload []byte, bypassAdmission bool, onStaged func(lsn uint64) bool) (Staged, error) {
 	lp := a.log.Load()
 	if lp == nil || *lp == nil {
 		return Staged{}, queue.ErrFenced
@@ -218,9 +238,23 @@ func (a *ShardLogAdapter) stage(payload []byte, bypassAdmission bool) (Staged, e
 				}
 			}
 			var stageErr error
-			if bypassAdmission {
+			switch {
+			case onStaged != nil:
+				hook := func(id shard.RecordID) error {
+					if onStaged(id.LSN) {
+						rt.WakeApplier()
+					}
+					return nil
+				}
+				owned := bytes.Clone(payload)
+				if bypassAdmission {
+					st, stageErr = rt.StageWithHookBypassAdmission(owned, hook)
+				} else {
+					st, stageErr = rt.StageWithHook(owned, hook)
+				}
+			case bypassAdmission:
 				st, stageErr = rt.StageBypassAdmission(payload)
-			} else {
+			default:
 				st, stageErr = rt.Stage(payload)
 			}
 			return stageErr
@@ -236,26 +270,25 @@ func (a *ShardLogAdapter) stage(payload []byte, bypassAdmission bool) (Staged, e
 			Record:   st.Record,
 		}, nil
 	}
-	if bypassAdmission {
-		if b, ok := (*lp).(interface {
-			StageBypassAdmission(payload []byte) (shard.Staged, error)
-		}); ok {
-			st, err := b.StageBypassAdmission(payload)
-			if err != nil {
-				return Staged{}, mapShardLogErr(err, false)
-			}
-			return Staged{
-				LSN:      st.ID.LSN,
-				Seq:      st.ID.StageGen,
-				ResetGen: st.ResetGen,
-				Append:   st.Append,
-				Record:   st.Record,
-			}, nil
-		}
+	var (
+		st  shard.Staged
+		err error
+	)
+	b, ok := (*lp).(interface {
+		StageBypassAdmission(payload []byte) (shard.Staged, error)
+	})
+	if bypassAdmission && ok {
+		st, err = b.StageBypassAdmission(payload)
+	} else {
+		st, err = (*lp).Stage(payload)
 	}
-	st, err := (*lp).Stage(payload)
 	if err != nil {
 		return Staged{}, mapShardLogErr(err, false)
+	}
+	// a log that is not a runtime has no hook.  the stage stays in flight
+	// until this insert, so apply cannot pass its LSN.
+	if onStaged != nil {
+		onStaged(st.ID.LSN)
 	}
 	return Staged{
 		LSN:      st.ID.LSN,
@@ -443,6 +476,13 @@ func (a *ShardLogAdapter) Finish(ctx context.Context, s Staged) error {
 	if lp == nil || *lp == nil {
 		return fmt.Errorf("%w: %w", queue.ErrMutationOutcomeUnknown, queue.ErrFenced)
 	}
+	// a shard with no background applier applies in Finish, and a pass that
+	// a stage in flight stops makes Finish report an unknown outcome.
+	if a.syncApply && a.tablePtr != nil {
+		if tbl := a.tablePtr.Load(); tbl != nil {
+			tbl.waitStagesBelow(ctx, s.LSN)
+		}
+	}
 	st := shard.Staged{
 		ID: shard.RecordID{
 			Term:     s.Record.Term,
@@ -616,12 +656,12 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 		preList = preBuf[:0]
 		preCost int64
 	)
-	tbl.qmu.Lock()
+	tbl.omu.Lock()
 	for r := tbl.overlayHead; r != nil; r = r.next {
 		preList = append(preList, batchOverlayItem{lsn: r.lsn, cost: r.cost})
 		preCost += r.cost
 	}
-	tbl.qmu.Unlock()
+	tbl.omu.Unlock()
 
 	totalUsed := tbl.OverlayBytes()
 	untrackedBase := max(totalUsed-preCost, 0)
@@ -776,8 +816,8 @@ func (t *Table) followerApplyTarget(upTo uint64) uint64 {
 		return upTo
 	}
 
-	t.qmu.Lock()
-	defer t.qmu.Unlock()
+	t.omu.Lock()
+	defer t.omu.Unlock()
 	r := t.overlayHead
 	for range maxFollowerApplyRecords {
 		if r == nil || r.lsn >= upTo {
@@ -827,6 +867,7 @@ func (s *ShardStaging) Apply(upTo uint64) shard.ApplyResult {
 		Partial:        tbl.PartialApplyLSN() != 0,
 	}
 	if err == nil {
+		res.WaitingOnStage = res.AppliedThrough < upTo && tbl.stageFloorMin.Load() < upTo
 		return res
 	}
 
@@ -1327,9 +1368,16 @@ func (a *ShardEngineAdapter) Checkpoint(
 		return shard.CheckpointResult{Err: err}
 	}
 	lockedAt := tbl.observeColdGate(ColdGateWaitCheckpoint, waitAt)
-	ckpt, wrote, err := tbl.checkpointCutUpToUnderColdGateLocked(ctx, upTo, persistCommit)
+	cut, err := tbl.checkpointCutUpToUnderColdGateLocked(ctx, upTo, persistCommit)
 	tbl.observeColdGate(ColdGateCheckpoint, lockedAt)
 	tbl.coldGateMu.Unlock()
+	if err != nil {
+		return shard.CheckpointResult{Err: err}
+	}
+	if cut == nil {
+		return shard.CheckpointResult{Deferred: true}
+	}
+	ckpt, wrote, err := tbl.writeAndCommitCheckpoint(ctx, cut)
 	if err != nil {
 		return shard.CheckpointResult{Err: err}
 	}

@@ -181,9 +181,13 @@ func (t *Table) spillAndCheckpointUnlocked(ctx context.Context, persistedCommitL
 		runtime.Gosched()
 	}
 	restoreGen := t.restoreGen.Load()
-	ckpt, wrote, err := t.captureAndWriteCheckpointUnderColdGateLocked(ctx, applied, curPersisted, restoreGen)
+	cut, err := t.cutCheckpointUnderColdGateLocked(ctx, applied, curPersisted, restoreGen)
 	t.observeColdGate(ColdGateCheckpoint, lockedAt)
 	t.coldGateMu.Unlock()
+	if err != nil {
+		return coldqueue.CheckpointData{}, false, err
+	}
+	ckpt, wrote, err := t.writeAndCommitCheckpoint(ctx, cut)
 	if wrote {
 		// the checkpoint is on disk, so keys that remain do not fail it.
 		t.drainPendingIdxDeletes(ctx, checkpointIdxDeleteLocked, checkpointIdxDeleteTotal)
@@ -203,38 +207,47 @@ func (t *Table) hasPendingColdOpsUpToLocked(lsn uint64) bool {
 	return false
 }
 
-// checkpointCutUnderColdGateLocked cuts a single consistent 0x13 checkpoint at
-// the current appliedLSN while the caller ALREADY owns reclaimMu (rank 15) and
-// coldGateMu (rank 17). When appliedLSN > persistedCommitLSN and persistFn is
-// non-nil, persistFn is invoked while cmu (rank 18) is locked so appliedLSN
-// cannot advance ahead of the persisted barrier before snapshot capture.
-// Pending cold ops and unhydrated deltas are always prepared strictly OFF cmu
-// and re-verified under cmu before capture.
+// checkpointCutUnderColdGateLocked writes a single consistent 0x13 checkpoint
+// at the current appliedLSN while the caller ALREADY owns reclaimMu (rank 15)
+// and coldGateMu (rank 17), and keeps coldGateMu locked for the write.
 // Leaves coldGateMu locked on return (and cmu unlocked).
 func (t *Table) checkpointCutUnderColdGateLocked(ctx context.Context, persistFn func(lsn uint64) (uint64, error)) (coldqueue.CheckpointData, bool, error) {
-	return t.checkpointCutUpToUnderColdGateLocked(ctx, math.MaxUint64, persistFn)
+	cut, err := t.checkpointCutUpToUnderColdGateLocked(ctx, math.MaxUint64, persistFn)
+	if cut == nil || err != nil {
+		return coldqueue.CheckpointData{}, false, err
+	}
+	ckpt, wrote, err := t.commitCheckpointUnderColdGateLocked(cut, cut.write(ctx))
+	cut.recycle()
+	return ckpt, wrote, err
 }
 
-func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPersisted uint64, persistFn func(lsn uint64) (uint64, error)) (coldqueue.CheckpointData, bool, error) {
+// checkpointCutUpToUnderColdGateLocked cuts a 0x13 checkpoint at the current
+// appliedLSN.  When appliedLSN > persistedCommitLSN and persistFn is non-nil,
+// persistFn is invoked while cmu (rank 18) is locked so appliedLSN cannot
+// advance ahead of the persisted barrier before snapshot capture.  Pending
+// cold ops and unhydrated deltas are always prepared strictly OFF cmu and
+// re-verified under cmu before capture.  it returns a nil cut when the
+// checkpoint must wait.  Leaves coldGateMu locked on return (and cmu unlocked).
+func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPersisted uint64, persistFn func(lsn uint64) (uint64, error)) (*checkpointCut, error) {
 	if t.closed.Load() {
-		return coldqueue.CheckpointData{}, false, queue.ErrClosed
+		return nil, queue.ErrClosed
 	}
 	const maxCutPrepRetries = 16
 	var applied, curPersisted uint64
 	for attempt := 0; ; attempt++ {
 		prepareAt := t.clock.MonoNow()
 		if err := ctx.Err(); err != nil {
-			return coldqueue.CheckpointData{}, false, err
+			return nil, err
 		}
 		if attempt == 0 {
 			if _, err := t.evictEligibleColdPointersUnderColdGateLocked(0); err != nil {
-				return coldqueue.CheckpointData{}, false, err
+				return nil, err
 			}
 			if _, err := t.evictEligibleColdRunsUnderColdGateLocked(0); err != nil {
-				return coldqueue.CheckpointData{}, false, err
+				return nil, err
 			}
 			if _, err := t.spillPendingFinalizesUnderColdGateLocked(0); err != nil {
-				return coldqueue.CheckpointData{}, false, err
+				return nil, err
 			}
 		}
 		if p := min(t.persistedCommitLSN.Load(), maxPersisted); p > 0 {
@@ -243,42 +256,42 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 		var wheelEvents []queue.ReadyEvent
 		if err := t.drainPendingWheelDecsUnderColdGateLocked(&wheelEvents); err != nil {
 			t.emitEvents(wheelEvents)
-			return coldqueue.CheckpointData{}, false, err
+			return nil, err
 		}
 		if err := t.drainPendingFIFODecsUnderColdGateLocked(&wheelEvents); err != nil {
 			t.emitEvents(wheelEvents)
-			return coldqueue.CheckpointData{}, false, err
+			return nil, err
 		}
 		t.emitEvents(wheelEvents)
 		hydrateAt := t.observeColdGate(ColdGatePrepare, prepareAt)
 		if err := t.hydrateAllPendingDeltasUnderColdGateLocked(); err != nil {
-			return coldqueue.CheckpointData{}, false, err
+			return nil, err
 		}
 		t.observeColdGate(ColdGateHydrate, hydrateAt)
 
 		t.cmu.Lock()
 		if t.closed.Load() {
 			t.cmu.Unlock()
-			return coldqueue.CheckpointData{}, false, queue.ErrClosed
+			return nil, queue.ErrClosed
 		}
 		if t.partialApplyLSN != 0 {
 			// A multi-mutation record has already mutated DRAM ahead of
 			// appliedLSN.  Defer capture immediately (caller owns coldGateMu,
 			// which apply retry may need to complete).
 			t.cmu.Unlock()
-			return coldqueue.CheckpointData{}, false, nil
+			return nil, nil
 		}
 		applied = t.appliedLSN.Load()
 		curPersisted = min(t.persistedCommitLSN.Load(), maxPersisted)
 		if applied > curPersisted {
 			if persistFn == nil {
 				t.cmu.Unlock()
-				return coldqueue.CheckpointData{}, false, nil
+				return nil, nil
 			}
 			p, err := persistFn(applied)
 			if err != nil {
 				t.cmu.Unlock()
-				return coldqueue.CheckpointData{}, false, err
+				return nil, err
 			}
 			for {
 				cur := t.persistedCommitLSN.Load()
@@ -289,7 +302,7 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 			curPersisted = min(t.persistedCommitLSN.Load(), p)
 			if applied > curPersisted {
 				t.cmu.Unlock()
-				return coldqueue.CheckpointData{}, false, nil
+				return nil, nil
 			}
 			// the next attempt must drain cancels through the commit point
 			// we just saved.  the old limit leaves those cancels pending.
@@ -307,11 +320,11 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 			t.decApplyQuiesceWaitersLocked()
 			if t.closed.Load() {
 				t.cmu.Unlock()
-				return coldqueue.CheckpointData{}, false, queue.ErrClosed
+				return nil, queue.ErrClosed
 			}
 			if err := ctx.Err(); err != nil {
 				t.cmu.Unlock()
-				return coldqueue.CheckpointData{}, false, err
+				return nil, err
 			}
 		}
 		if !t.hasPendingColdOpsUpToLocked(applied) &&
@@ -324,21 +337,88 @@ func (t *Table) checkpointCutUpToUnderColdGateLocked(ctx context.Context, maxPer
 		// across queued ops). Release cmu and complete prep off-lock.
 		t.cmu.Unlock()
 		if attempt >= maxCutPrepRetries {
-			return coldqueue.CheckpointData{}, false, nil
+			return nil, nil
 		}
 		runtime.Gosched()
 	}
 
-	restoreGen := t.restoreGen.Load()
-	return t.captureAndWriteCheckpointUnderColdGateLocked(ctx, applied, curPersisted, restoreGen)
+	return t.cutCheckpointUnderColdGateLocked(ctx, applied, curPersisted, t.restoreGen.Load())
 }
 
-// captureAndWriteCheckpointUnderColdGateLocked captures a deep copy of DRAM
-// state, unlocks cmu (rank 18), flushes ColdQueueStore and ColdIndex, writes
-// the 0x13 checkpoint, and drains deferred post-checkpoint deletes/ops.
-// the caller locks reclaimMu (15), coldGateMu (17), and cmu (18) on entry;
-// on return cmu is unlocked and coldGateMu remains locked.
-func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context, applied, curPersisted, restoreGen uint64) (coldqueue.CheckpointData, bool, error) {
+// checkpointCut is a checkpoint that has all of its state and is not on disk
+// yet.  the commit uses only these values, because spills, refills and drops
+// change the live values while the write runs with coldGateMu unlocked.
+type checkpointCut struct {
+	ckpt       coldqueue.CheckpointData
+	writer     coldqueue.CheckpointWriter
+	applied    uint64
+	restoreGen uint64
+	cutEpoch   uint64
+	// tombSafeLSN is the lowest LSN of a cold record at the cut.  a record
+	// spilled after the cut is not in this checkpoint.
+	tombSafeLSN uint64
+	// hintWrites is the count of relocation hints that this checkpoint
+	// contains.  hints written after the cut need the next checkpoint.
+	hintWrites    uint64
+	retryErr      *error
+	clearRetryErr bool
+
+	liveColdPtrs           map[coldqueue.PointerHash]struct{}
+	coldItemCount          int64
+	evictedRunCount        int64
+	evictedPendingFinCount int64
+}
+
+// write makes the checkpoint durable.  the caller can unlock coldGateMu, and
+// must keep its reclaim mutex locked until the commit.
+func (c *checkpointCut) write(ctx context.Context) error {
+	if c.writer == nil {
+		return nil
+	}
+	return c.writer.Write(ctx)
+}
+
+// commitCold makes the written checkpoint the latest one in the cold store.
+// it writes nothing to disk.
+func (c *checkpointCut) commitCold() error {
+	if c.writer == nil {
+		return nil
+	}
+	return c.writer.Commit()
+}
+
+// recycle removes the data of the cold blocks that the commit freed.  it needs
+// no Table lock, because no spill, refill, read or drop uses a freed block.
+func (c *checkpointCut) recycle() {
+	if c.writer != nil {
+		c.writer.Recycle()
+	}
+}
+
+// writeAndCommitCheckpoint writes cut with coldGateMu unlocked, then locks
+// coldGateMu to commit it, then recycles the freed cold blocks with coldGateMu
+// unlocked.  the caller keeps its reclaim mutex locked from the cut to the
+// end, so Close and a restore cannot run between the steps.
+func (t *Table) writeAndCommitCheckpoint(ctx context.Context, cut *checkpointCut) (coldqueue.CheckpointData, bool, error) {
+	writeAt := t.clock.MonoNow()
+	writeErr := cut.write(ctx)
+	waitAt := t.observeColdGate(ColdGateWrite, writeAt)
+	t.coldGateMu.Lock()
+	lockedAt := t.observeColdGate(ColdGateWaitCheckpoint, waitAt)
+	ckpt, wrote, err := t.commitCheckpointUnderColdGateLocked(cut, writeErr)
+	recycleAt := t.observeColdGate(ColdGateCommit, lockedAt)
+	t.coldGateMu.Unlock()
+	cut.recycle()
+	t.observeColdGate(ColdGateRecycle, recycleAt)
+	return ckpt, wrote, err
+}
+
+// cutCheckpointUnderColdGateLocked captures a deep copy of DRAM state, unlocks
+// cmu (rank 18), flushes ColdQueueStore and ColdIndex, encodes the 0x13
+// checkpoint and cuts it in the cold store.  the caller locks reclaimMu (15),
+// coldGateMu (17), and cmu (18) on entry.  on return cmu is unlocked and
+// coldGateMu remains locked.
+func (t *Table) cutCheckpointUnderColdGateLocked(ctx context.Context, applied, curPersisted, restoreGen uint64) (*checkpointCut, error) {
 	phaseAt := t.clock.MonoNow()
 	retryErr := t.lastColdIdxRetryErr.Load()
 	cutEpoch := t.currentSpillEpoch.Load()
@@ -480,7 +560,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		if arenaReadErr != nil {
 			st.mu.Unlock()
 			t.cmu.Unlock()
-			return coldqueue.CheckpointData{}, false, arenaReadErr
+			return nil, arenaReadErr
 		}
 		for ptrHash := range st.coldDirtyPtrs {
 			if _, hasLive := liveColdPtrs[ptrHash]; !hasLive {
@@ -524,7 +604,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		idB, ckB, plB, err := t.arena.ReadPackedItemCopy(ent.Entry.ArenaHandle, ent.Entry.EncodedLen)
 		if err != nil {
 			t.cmu.Unlock()
-			return coldqueue.CheckpointData{}, false, fmt.Errorf("statestore/queue: checkpoint l0 item %x arena read: %w", ent.Entry.ItemIDHash, err)
+			return nil, fmt.Errorf("statestore/queue: checkpoint l0 item %x arena read: %w", ent.Entry.ItemIDHash, err)
 		}
 		snap.L0Items = append(snap.L0Items, ckptHotItem{
 			Pointer:             ent.Pointer,
@@ -550,7 +630,7 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		idB, ckB, plB, err := t.arena.ReadPackedItemCopy(ip.ArenaHandle, ip.EncodedLen)
 		if err != nil {
 			t.cmu.Unlock()
-			return coldqueue.CheckpointData{}, false, fmt.Errorf("statestore/queue: checkpoint inprog item %x arena read: %w", ip.ItemIDHash, err)
+			return nil, fmt.Errorf("statestore/queue: checkpoint inprog item %x arena read: %w", ip.ItemIDHash, err)
 		}
 		var cid []byte
 		if ip.ClientIDLen > 0 {
@@ -650,12 +730,12 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		}
 	}
 	if err := t.lastColdIdxFatalError(); err != nil {
-		return coldqueue.CheckpointData{}, false, err
+		return nil, err
 	}
 	if t.cold != nil && applied > 0 {
 		if err := t.cold.FlushUpTo(ctx, t.vshard, applied); err != nil {
 			t.recordColdFatalErr(err)
-			return coldqueue.CheckpointData{}, false, err
+			return nil, err
 		}
 	}
 	phaseAt = t.observeColdGate(ColdGateColdFlush, phaseAt)
@@ -703,73 +783,110 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 		}
 		if err := t.coldIdx.RecordCheckpointCut(cutBinding); err != nil {
 			t.recordColdIdxRetryErr(err)
-			return coldqueue.CheckpointData{}, false, err
+			return nil, err
 		}
 		if err := t.coldIdx.Flush(ctx); err != nil {
-			return coldqueue.CheckpointData{}, false, err
+			return nil, err
 		}
 	}
 
 	phaseAt = t.observeColdGate(ColdGateIndexFlush, phaseAt)
 	payload := encodeCheckpointPayload(&snap)
-	phaseAt = t.observeColdGate(ColdGateEncode, phaseAt)
-	ckpt := coldqueue.CheckpointData{
-		CheckpointLSN:      applied,
-		PersistedCommitLSN: curPersisted,
-		Payload:            payload,
+	cut := &checkpointCut{
+		ckpt: coldqueue.CheckpointData{
+			CheckpointLSN:      applied,
+			PersistedCommitLSN: curPersisted,
+			Payload:            payload,
+		},
+		applied:                applied,
+		restoreGen:             restoreGen,
+		cutEpoch:               cutEpoch,
+		tombSafeLSN:            t.liveColdTombSafeLSNLocked(),
+		hintWrites:             t.pendingHintWrites,
+		retryErr:               retryErr,
+		clearRetryErr:          t.pendingEvictedColdDecCount() == 0,
+		evictedRunCount:        snap.EvictedRunCount,
+		evictedPendingFinCount: snap.EvictedPendingFinCount,
 	}
-	if t.cold != nil {
-		if err := t.cold.WriteCheckpoint(ctx, t.vshard, ckpt); err != nil {
-			t.recordColdFatalErr(err)
-			return coldqueue.CheckpointData{}, false, err
-		}
-	}
-	t.observeColdGate(ColdGateWrite, phaseAt)
-	// this checkpoint hydrated all pending work.  an error recorded after it
-	// started is a new pointer and stays.
-	if t.pendingEvictedColdDecCount() == 0 {
-		t.lastColdIdxRetryErr.CompareAndSwap(retryErr, nil)
-	}
-	if cutEpoch > t.committedSpillEpoch.Load() {
-		t.committedSpillEpoch.Store(cutEpoch)
-		t.ckptTombSafeLSN.Store(t.liveColdTombSafeLSNLocked())
-		// the previous item and group records must survive until the
-		// checkpoint includes the new locations.  only then request a scrub.
-		if t.pendingHintWrites >= maxColdRelocations {
-			t.coldPtrVersionWriteSeq.Add(coldPtrVersionScrubThreshold)
-			t.pendingHintWrites = 0
-		}
-	}
-	var ckptLiveColdPtrs map[coldqueue.PointerHash]struct{}
-	var ckptColdItems int64
 	for i := range snap.Pointers {
 		if snap.Pointers[i].ColdCount > 0 {
-			if ckptLiveColdPtrs == nil {
-				ckptLiveColdPtrs = make(map[coldqueue.PointerHash]struct{})
+			if cut.liveColdPtrs == nil {
+				cut.liveColdPtrs = make(map[coldqueue.PointerHash]struct{})
 			}
-			ckptLiveColdPtrs[snap.Pointers[i].Pointer.PointerHash()] = struct{}{}
-			ckptColdItems += snap.Pointers[i].ColdCount
+			cut.liveColdPtrs[snap.Pointers[i].Pointer.PointerHash()] = struct{}{}
+			cut.coldItemCount += snap.Pointers[i].ColdCount
 		}
 	}
-	ckptColdItems += snap.EvictedColdItemCount
-	t.ckptLiveColdPtrs = ckptLiveColdPtrs
-	t.ckptColdItemCount = ckptColdItems
-	t.ckptEvictedRunCount = snap.EvictedRunCount
-	t.ckptEvictedPendingFinCount = snap.EvictedPendingFinCount
+	cut.coldItemCount += snap.EvictedColdItemCount
+	if t.cold != nil {
+		w, err := t.cold.CutCheckpoint(t.vshard, cut.ckpt)
+		if err != nil {
+			t.recordColdFatalErr(err)
+			return nil, err
+		}
+		cut.writer = w
+	}
+	t.ckptCutPending++
+	t.observeColdGate(ColdGateEncode, phaseAt)
+	return cut, nil
+}
+
+// commitCheckpointUnderColdGateLocked commits a written checkpoint in the cold
+// store and applies it to the Table.  it changes nothing in the Table if the
+// write failed, or if Close or a restore ran after the cut, because the cut
+// values do not describe that Table.  the caller locks coldGateMu.
+func (t *Table) commitCheckpointUnderColdGateLocked(cut *checkpointCut, writeErr error) (coldqueue.CheckpointData, bool, error) {
+	t.ckptCutPending--
+	if writeErr == nil {
+		writeErr = cut.commitCold()
+	}
+	if errors.Is(writeErr, coldqueue.ErrCheckpointSuperseded) {
+		// the values of this cut are older than the checkpoint on disk.
+		return coldqueue.CheckpointData{}, false, nil
+	}
+	if writeErr != nil {
+		t.recordColdFatalErr(writeErr)
+		return coldqueue.CheckpointData{}, false, writeErr
+	}
+	if t.closed.Load() {
+		return coldqueue.CheckpointData{}, false, queue.ErrClosed
+	}
+	if t.restoreGen.Load() != cut.restoreGen {
+		return coldqueue.CheckpointData{}, false, nil
+	}
+	// this checkpoint hydrated all pending work.  an error recorded after it
+	// started is a new pointer and stays.
+	if cut.clearRetryErr {
+		t.lastColdIdxRetryErr.CompareAndSwap(cut.retryErr, nil)
+	}
+	if cut.cutEpoch > t.committedSpillEpoch.Load() {
+		t.committedSpillEpoch.Store(cut.cutEpoch)
+		t.ckptTombSafeLSN.Store(cut.tombSafeLSN)
+		// the previous item and group records must survive until the
+		// checkpoint includes the new locations.  only then request a scrub.
+		if cut.hintWrites >= maxColdRelocations {
+			t.coldPtrVersionWriteSeq.Add(coldPtrVersionScrubThreshold)
+			t.pendingHintWrites -= min(cut.hintWrites, t.pendingHintWrites)
+		}
+	}
+	t.ckptLiveColdPtrs = cut.liveColdPtrs
+	t.ckptColdItemCount = cut.coldItemCount
+	t.ckptEvictedRunCount = cut.evictedRunCount
+	t.ckptEvictedPendingFinCount = cut.evictedPendingFinCount
 
 	t.cmu.Lock()
-	if !t.closed.Load() && t.restoreGen.Load() == restoreGen && applied > t.checkpointLSN.Load() {
-		t.checkpointLSN.Store(applied)
+	if !t.closed.Load() && t.restoreGen.Load() == cut.restoreGen && cut.applied > t.checkpointLSN.Load() {
+		t.checkpointLSN.Store(cut.applied)
 	}
 	t.cmu.Unlock()
 
 	// 4. Delete deferred run index keys retired <= cutEpoch now that the 0x13
 	//    checkpoint cut is durable, and drain any persisted pendingColdOps
-	//    queued while FlushUpTo and WriteCheckpoint ran.  the caller deletes
+	//    queued while the flush and the write ran.  the caller deletes
 	//    pendingIdxDeletes after it unlocks coldGateMu.
-	t.drainPendingRunIdxDeletesUpToLocked(cutEpoch)
+	t.drainPendingRunIdxDeletesUpToLocked(cut.cutEpoch)
 	t.drainPendingColdOpsUnderGateLocked()
-	return ckpt, true, nil
+	return cut.ckpt, true, nil
 }
 
 // RestoreFromCheckpoint deterministically restores Table DRAM state from a
@@ -1094,11 +1211,14 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 
 	// 1. Clear all existing volatile DRAM state & free off-heap ArenaHandles.
 	t.qmu.Lock()
+	t.omu.Lock()
 	r := t.overlayHead
 	t.overlayHead = nil
 	t.overlayTail = nil
 	t.pendingCancels = nil
+	t.pendingCancelN.Store(0)
 	t.maxStagedParkLSN.Store(0)
+	t.omu.Unlock()
 	t.qmu.Unlock()
 	for r != nil {
 		next := r.next

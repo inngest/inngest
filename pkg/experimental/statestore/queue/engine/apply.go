@@ -390,8 +390,8 @@ func (t *Table) applyRecordLockedBody(lsn uint64, muts []Mutation, startIdx int,
 		case OpReleaseSingleton:
 			t.applyReleaseSingletonLocked(m, out)
 		case OpReconcileRun:
-			if err := t.applyReconcileRunLocked(lsn, m); err != nil {
-				if out != nil {
+			if err := t.applyReconcileRunLocked(lsn, m, coldCache); err != nil {
+				if out != nil && !errors.Is(err, errApplyColdCacheStale) {
 					out.err = err
 				}
 				return out, i, err

@@ -1175,11 +1175,11 @@ func TestTruncate_RefusesDroppingPartiallyAppliedRecord(t *testing.T) {
 	require.Equal(t, claimLSN, tbl.committed.Load())
 
 	tbl.cmu.Lock()
-	tbl.qmu.Lock()
+	tbl.omu.Lock()
 	require.NotNil(t, tbl.overlayHead)
 	require.Equal(t, claimLSN, tbl.overlayHead.lsn)
 	require.Equal(t, 1, tbl.overlayHead.resumeIdx)
-	tbl.qmu.Unlock()
+	tbl.omu.Unlock()
 	tbl.cmu.Unlock()
 
 	// Checkpoint at LSN 2 must still defer while LSN 3 is partially applied.
@@ -1481,12 +1481,17 @@ func TestClose_RacesWithSpillAndCheckpointAndMaintainCold(t *testing.T) {
 		}()
 
 		<-beforeCaptureCh
-		require.NoError(t, tbl.Close())
+		// Close sets closed and then waits for the checkpoint, which keeps
+		// reclaimMu locked.
+		closeErr := make(chan error, 1)
+		go func() { closeErr <- tbl.Close() }()
+		require.Eventually(t, tbl.closed.Load, 5*time.Second, time.Millisecond)
 		close(closeDoneCh)
 
 		res := <-ckptDone
 		require.ErrorIs(t, res.err, queue.ErrClosed)
 		require.False(t, res.wrote)
+		require.NoError(t, <-closeErr)
 
 		// No checkpoint may have been written after Close (latest stays at LSN 2).
 		latest, hasLatest := cq.LatestCheckpoint(1)

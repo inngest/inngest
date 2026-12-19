@@ -195,27 +195,47 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 	for pair in \
 		"QueuePipeline.cfg:QueuePipeline.tla" \
 		"QueuePipeline_Follower.cfg:QueuePipeline.tla" \
+		"QueuePipeline_CkptOffColdGate.cfg:QueuePipeline.tla" \
+		"QueuePipeline_CommitIgnoresReset.cfg:QueuePipeline.tla" \
 		"QueueSemantics.cfg:QueueSemantics.tla" \
 		"QueueSemantics_ScavengeDrop.cfg:QueueSemantics.tla" \
-		"QueueSemantics_Finalize.cfg:QueueSemantics.tla" \
-		"QueueSemantics_FinalizeCancels.cfg:QueueSemantics.tla" \
-		"QueueSemantics_FinalizeCommitLease.cfg:QueueSemantics.tla" \
-		"QueueSemantics_FinalizeLiveness.cfg:QueueSemantics.tla" \
-		"QueueSemantics_FinalizeSingleton.cfg:QueueSemantics.tla" \
-		"QueueSemantics_FinalizeReconcileRepairs.cfg:QueueSemantics.tla" \
+		"QueueSemantics_ReconcileRepairLiveness.cfg:QueueSemantics.tla:-lncheck final" \
 		"CommitLeaseAtomicity.cfg:CommitLeaseAtomicity.tla" \
+		"QueueStageOrder.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_Liveness.cfg:QueueStageOrder.tla:-lncheck final" \
+		"QueueStageOrder_Relaxed.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_RelaxedLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
+		"QueueStageOrder_ApplyRetry.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_RelaxedCountLSNNoPendingCheck.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_RelaxedCountLSNTwoWorkers.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_RelaxedCountLSNLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
+		"QueueStageOrder_RelaxedLiveCheck.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_RelaxedLiveCheckNoPendingCheck.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_RelaxedLiveCheckTwoWorkers.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_RelaxedLiveCheckLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
+		"QueueStageOrder_ExactLiveCheck.cfg:QueueStageOrder.tla" \
 		"QueueWorkConservation.cfg:QueueWorkConservation.tla" \
 		"QueueColdCopies.cfg:QueueColdCopies.tla" \
 		"QueueColdCopies_Repair.cfg:QueueColdCopies.tla" \
 		"QueueColdCopies_Crash.cfg:QueueColdCopies.tla" \
 		"QueueColdCopies_WheelCheckpoint.cfg:QueueColdCopies.tla" \
+		"QueueColdCopies_CkptOffColdGate.cfg:QueueColdCopies.tla" \
+		"QueueColdCopies_CkptOffColdGateWheel.cfg:QueueColdCopies.tla" \
 		"QueueColdTombstoneGC.cfg:QueueColdTombstoneGC.tla" \
 		"QueueColdTombstoneGC_Respill.cfg:QueueColdTombstoneGC.tla" \
 		"QueueColdTombstoneGC_Reschedule.cfg:QueueColdTombstoneGC.tla" \
-		"QueueColdTombstoneGC_TwoItems.cfg:QueueColdTombstoneGC.tla"; do \
-		cfg="$${pair%%:*}"; spec="$${pair##*:}"; \
+		"QueueColdTombstoneGC_TwoItems.cfg:QueueColdTombstoneGC.tla" \
+		"QueueColdTombstoneGC_CkptOffColdGate.cfg:QueueColdTombstoneGC.tla" \
+		"QueueApplyLifecycle.cfg:QueueApplyLifecycle.tla" \
+		"QueueApplyLifecycle_CkptOffColdGate.cfg:QueueApplyLifecycle.tla" \
+		"QueueColdTombstoneGC_RestoreDuringCkpt.cfg:QueueColdTombstoneGC.tla" \
+		"QueueColdTombstoneGC_RestoreUngatedCommit.cfg:QueueColdTombstoneGC.tla" \
+		"QueueColdTombstoneGC_DropClearance.cfg:QueueColdTombstoneGC.tla" \
+		"QueueColdTombstoneGC_DropClearanceCkptOffColdGate.cfg:QueueColdTombstoneGC.tla"; do \
+		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
+		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
 		echo "==> Checking $$cfg ($$spec)"; \
-		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock -config "$$cfg" "$$spec"; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock $$flags -config "$$cfg" "$$spec"; \
 	done
 
 .PHONY: statestore-tla-slow
@@ -245,6 +265,35 @@ statestore-tla-slow: ## Model-check the statestore TLA+ specs that take more tha
 
 # each cfg below models a known limitation of the code.  the target fails when
 # a cfg passes, so a fix must move its cfg out of this list on purpose.
+.PHONY: statestore-tla-queue-slow
+statestore-tla-queue-slow: ## Model-check the queue TLA+ specs that take more than two minutes
+	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
+	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \
+	for pair in \
+		"QueuePipeline_Follower_CkptOffColdGate.cfg:QueuePipeline.tla" \
+		"QueueSemantics_Finalize.cfg:QueueSemantics.tla" \
+		"QueueSemantics_FinalizeCancels.cfg:QueueSemantics.tla" \
+		"QueueSemantics_FinalizeCommitLease.cfg:QueueSemantics.tla" \
+		"QueueSemantics_FinalizeLiveness.cfg:QueueSemantics.tla:-lncheck final" \
+		"QueueSemantics_FinalizeSingleton.cfg:QueueSemantics.tla" \
+		"QueueSemantics_FinalizeReconcileRepairs.cfg:QueueSemantics.tla:-lncheck final" \
+		"QueueSemantics_ReconcileLiveCheck.cfg:QueueSemantics.tla" \
+		"QueueSemantics_ReconcileLiveCheckLostCount.cfg:QueueSemantics.tla" \
+		"QueueSemantics_ReconcileLiveCheckSharedKey.cfg:QueueSemantics.tla" \
+		"QueueSemantics_ReconcileAddMissingLocked.cfg:QueueSemantics.tla" \
+		"QueueSemantics_ReconcileCountLSN.cfg:QueueSemantics.tla" \
+		"QueueSemantics_ReconcileRepairLivenessSharedKey.cfg:QueueSemantics.tla:-lncheck final" \
+		"QueueSemantics_ReconcileFinalizeLiveness.cfg:QueueSemantics.tla:-lncheck final" \
+		"QueueStageOrder_Claims.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_PendingLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
+		"QueueStageOrder_RelaxedCountLSNAllOps.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_RelaxedLiveCheckAllOps.cfg:QueueStageOrder.tla"; do \
+		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
+		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
+		echo "==> Checking $$cfg ($$spec)"; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock $$flags -config "$$cfg" "$$spec"; \
+	done
+
 .PHONY: statestore-tla-known
 statestore-tla-known: ## Verify each statestore TLA+ known-limitation cfg still fails
 	@command -v $(EVERYSTATE) >/dev/null 2>&1 || { echo "error: $(EVERYSTATE) not found in PATH"; exit 1; }
@@ -339,7 +388,7 @@ statestore-tla-conform-chaos: ## Run chaos trace conformance (STATESTORE_CHAOS_S
 # place of TLA_WORKERS, so four cores stay free for the rest of the machine.
 .PHONY: statestore-tla-all
 statestore-tla-all: ## Run all statestore TLA+ model checks, shard specs, bug checks, action coverage, and trace conformance
-	$(MAKE) TLA_WORKERS=$(SHARD_TLA_WORKERS) SHARD_TLA_WORKERS=$(SHARD_TLA_WORKERS) statestore-tla statestore-tla-shard statestore-tla-bugs statestore-tla-coverage statestore-tla-conform
+	$(MAKE) TLA_WORKERS=$(SHARD_TLA_WORKERS) SHARD_TLA_WORKERS=$(SHARD_TLA_WORKERS) statestore-tla statestore-tla-queue-slow statestore-tla-shard statestore-tla-bugs statestore-tla-coverage statestore-tla-conform
 
 .PHONY: statestore-queue-oracles-long
 statestore-queue-oracles-long: ## Run the three randomized queue oracles for seeds 1 to 40 at 1000 steps each, with the coldqueue placement points on

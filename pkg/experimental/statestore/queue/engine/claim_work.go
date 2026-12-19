@@ -210,10 +210,10 @@ func (c *ClaimWorkReplayCache) Gen() uint64 {
 	return c.clearGen.Load()
 }
 
-// Record stores a non-empty ClaimWorkResp under key until expiresAtMS, lazily
-// evicting expired entries and oldest entries while len(entries) > maxEntries
-// or totalBytes > maxBytes. Entries exceeding maxBytes individually are not
-// retained.
+// Record stores a non-empty ClaimWorkResp under key until expiresAtMS.  it
+// evicts expired entries at the head of the list, then the oldest entries
+// while len(entries) > maxEntries or totalBytes > maxBytes.  entries larger
+// than maxBytes are not retained.
 func (c *ClaimWorkReplayCache) Record(key ClaimWorkNonceKey, resp queue.ClaimWorkResp, expiresAtMS int64, nowMS int64) {
 	if len(resp.Items) == 0 || expiresAtMS <= nowMS {
 		return
@@ -277,17 +277,10 @@ func (c *ClaimWorkReplayCache) recordLocked(key ClaimWorkNonceKey, cloned queue.
 		c.totalBytes += entryBytes
 	}
 
-	if len(c.entries) > c.maxEntries || c.totalBytes > c.maxBytes {
-		for cur := c.head; cur != nil; {
-			next := cur.next
-			if c.isExpiredLocked(cur.expiresAtMS, nowMS) {
-				c.evictLocked(cur)
-			}
-			cur = next
-		}
-		for (len(c.entries) > c.maxEntries || c.totalBytes > c.maxBytes) && c.head != nil {
-			c.evictLocked(c.head)
-		}
+	// this evicts the oldest entries even when an expired entry sits later in
+	// the list.  PruneExpired on the leader pass removes those.
+	for (len(c.entries) > c.maxEntries || c.totalBytes > c.maxBytes) && c.head != nil {
+		c.evictLocked(c.head)
 	}
 }
 

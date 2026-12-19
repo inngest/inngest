@@ -516,7 +516,7 @@ var opCoverageWaivers = map[string]map[Op]string{
 		OpUnpauseScope:     "unpausing changes pointer readiness, which QueuePipeline.tla does not model.",
 		OpMutateItemByID:   "QueuePipeline.tla has no mutate action.  QueueWorkConservation.tla models MutateItemByID against the cold copy.",
 		OpReleaseSingleton: "QueuePipeline.tla does not model singleton locks; QueueSemantics.tla models singleton lock lifecycle and ReleaseSingleton.",
-		OpReconcileRun:     "QueuePipeline.tla models the WAL record, overlay and cold copy of one customer item.  a reconcile record changes the run tracker and the run's finalize job.  QueueSemantics.tla models it as TrkReconcile.",
+		OpReconcileRun:     "QueuePipeline.tla models the WAL record, overlay and cold copy of one customer item.  a reconcile record changes the run tracker and the run's finalize job.  QueueSemantics.tla models it as TrkReconcileStage and TrkReconcileApply.",
 		OpTrackerDigest:    "a digest record changes no item.  it compares the run tracker digest of each replica, which QueuePipeline.tla does not model.",
 	},
 	"semantics": {},
@@ -533,7 +533,7 @@ var opCoverageWaivers = map[string]map[Op]string{
 		OpPauseScope:       wcReadinessOnly,
 		OpUnpauseScope:     wcReadinessOnly,
 		OpReleaseSingleton: "QueueWorkConservation.tla models item tiering and cold copies, not singleton locks.",
-		OpReconcileRun:     "QueueWorkConservation.tla models item tiering and cold copies, not the run tracker.  QueueSemantics.tla models the reconcile record as TrkReconcile.",
+		OpReconcileRun:     "QueueWorkConservation.tla models item tiering and cold copies, not the run tracker.  QueueSemantics.tla models the reconcile record as TrkReconcileStage and TrkReconcileApply.",
 		OpTrackerDigest:    "QueueWorkConservation.tla models item tiering and cold copies, not the run tracker digest.",
 	},
 }

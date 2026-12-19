@@ -6,24 +6,45 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"sync"
 	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
 // Log is the shard's replicated WAL as the queue Table sees it on the primary.
 type Log interface {
-	// Stage appends one encoded payload and returns its staged LSN.
-	// Table keeps qmu (QueueOrder) locked across Stage so overlay LSN order matches WAL
-	// order without gaps.
+	// Stage appends one encoded payload and returns its staged LSN.  stages
+	// can run at the same time.  the table puts each record in the overlay by
+	// LSN, and apply does not pass a stage that has no record in the overlay
+	// yet.
 	Stage(payload []byte) (Staged, error)
 	// Finish waits until the staged record is committed. Table calls Finish with
 	// zero locks taken.
 	Finish(ctx context.Context, s Staged) error
 	// WaitCommitted blocks until lsn is committed.
 	WaitCommitted(ctx context.Context, lsn uint64) error
+}
+
+// stageHookLog is a Log that calls onStaged after the WAL gives the record its
+// LSN and before a truncate or a control record can pass that LSN.  onStaged
+// cannot fail, because the record is in the WAL when it runs.  it reports
+// whether apply has work, and the log then wakes the shard applier.  any other
+// Log gets its overlay insert after Stage returns.
+type stageHookLog interface {
+	stageWithHook(payload []byte, bypassAdmission bool, onStaged func(lsn uint64) bool) (Staged, error)
+	// wakeApplier starts an apply pass when the shard applies in the
+	// background.
+	wakeApplier()
+}
+
+// stageFloor counts the stages in flight that entered with lower bound lb.
+type stageFloor struct {
+	lb uint64
+	n  int
 }
 
 // bypassAdmissionLog is optionally implemented by Log implementations that
@@ -150,6 +171,7 @@ type overlayRec struct {
 	resumeIdx          int
 	partialOut         *applyOutcome
 	next               *overlayRec
+	prev               *overlayRec
 	pendingClaim       *pendingClaimRef
 	pendingEnq         *pendingEnqueueRef
 
@@ -286,6 +308,7 @@ func (t *Table) prepareOverlayRec(muts []Mutation, callerRef bool) (*overlayRec,
 		r.refs = 1
 	}
 	r.next = nil
+	r.prev = nil
 	r.pendingClaim = nil
 	r.pendingEnq = nil
 	r.obsRawKeyHash = 0
@@ -320,15 +343,124 @@ func (t *Table) releaseOverlayRec(r *overlayRec) {
 	overlayRecPool.Put(r)
 }
 
-// enqueueOverlayLocked appends r to the LSN-ordered overlay list. Caller locks qmu.
+// enqueueOverlayLocked puts r in the overlay list by LSN.  hooks of
+// concurrent stages run in any order, so r can go before the tail.  the
+// caller locks omu.
 func (t *Table) enqueueOverlayLocked(r *overlayRec) {
-	if t.overlayTail == nil {
+	p := t.overlayTail
+	for p != nil && p.lsn > r.lsn {
+		p = p.prev
+	}
+	r.prev = p
+	if p == nil {
+		r.next = t.overlayHead
 		t.overlayHead = r
 	} else {
-		t.overlayTail.next = r
+		r.next = p.next
+		p.next = r
 	}
-	t.overlayTail = r
+	if r.next == nil {
+		t.overlayTail = r
+	} else {
+		r.next.prev = r
+	}
 	t.SetLastLSN(r.lsn)
+}
+
+// enterStage adds a stage to stageFloors before its WAL append.  its lower
+// bound is lastLSN, and the WAL already gave every LSN at or below lastLSN,
+// so the stage gets a higher LSN.  the caller locks qmu and calls
+// leaveStageLocked once.
+func (t *Table) enterStage() uint64 {
+	t.omu.Lock()
+	lb := t.lastLSN.Load()
+	i := len(t.stageFloors)
+	for i > 0 && t.stageFloors[i-1].lb > lb {
+		i--
+	}
+	if i > 0 && t.stageFloors[i-1].lb == lb {
+		t.stageFloors[i-1].n++
+	} else {
+		t.stageFloors = slices.Insert(t.stageFloors, i, stageFloor{lb: lb, n: 1})
+	}
+	t.stageFloorMin.Store(t.stageFloors[0].lb)
+	t.omu.Unlock()
+	return lb
+}
+
+// leaveStageLocked removes a stage that entered with lower bound lb.  the
+// caller locks omu.
+func (t *Table) leaveStageLocked(lb uint64) {
+	for i := range t.stageFloors {
+		if t.stageFloors[i].lb != lb {
+			continue
+		}
+		t.stageFloors[i].n--
+		if t.stageFloors[i].n == 0 {
+			t.stageFloors = slices.Delete(t.stageFloors, i, i+1)
+		}
+		break
+	}
+	if len(t.stageFloors) == 0 {
+		t.stageFloorMin.Store(math.MaxUint64)
+	} else {
+		t.stageFloorMin.Store(t.stageFloors[0].lb)
+	}
+	t.stageExit.Broadcast()
+}
+
+// applyHasWorkLocked reports whether the overlay head is committed.  a stage
+// that leaves stageFloors reads it after the exit, so a pass that stopped at
+// its bound runs again.  the caller locks omu.
+func (t *Table) applyHasWorkLocked() bool {
+	return t.overlayHead != nil && t.overlayHead.lsn <= t.committed.Load()
+}
+
+// insertStaged is the stage hook.  in one omu section it puts r in the
+// overlay, gives the pending entry of r its LSN, adds a cancel to
+// pendingCancels and removes the stage from stageFloors.  apply can take r
+// as soon as omu is unlocked.  it reports whether apply has work.
+func (t *Table) insertStaged(r *overlayRec, lsn, lb uint64, cancel *Mutation) bool {
+	t.omu.Lock()
+	r.lsn = lsn
+	if r.pendingClaim != nil {
+		r.pendingClaim.lsn.Store(lsn)
+	}
+	if r.pendingEnq != nil {
+		r.pendingEnq.finishStage(lsn)
+	}
+	if r.hasPark {
+		t.raiseMaxStagedParkLSN(lsn)
+	}
+	t.enqueueOverlayLocked(r)
+	if cancel != nil {
+		t.rememberCancelLocked(lsn, cancel)
+	}
+	t.leaveStageLocked(lb)
+	kick := t.applyHasWorkLocked()
+	t.omu.Unlock()
+	return kick
+}
+
+// waitStagesBelow waits until no stage in flight can get an LSN below lsn.
+// apply does not reach lsn before then.  a caller that drives apply itself
+// calls it first, so an apply pass that finds no work does not end its wait.
+// it returns early when ctx ends, the table closes, or a truncate dropped lsn.
+func (t *Table) waitStagesBelow(ctx context.Context, lsn uint64) {
+	if t.stageFloorMin.Load() >= lsn {
+		return
+	}
+	stop := context.AfterFunc(ctx, func() {
+		t.omu.Lock()
+		t.stageExit.Broadcast()
+		t.omu.Unlock()
+	})
+	defer stop()
+	t.omu.Lock()
+	for t.stageFloorMin.Load() < lsn && t.lastLSN.Load() >= lsn && !t.closed.Load() && ctx.Err() == nil {
+		t.stageExit.Wait()
+	}
+	t.omu.Unlock()
 }
 
 func (t *Table) stageRecord(payload []byte, bypassAdmission bool) (Staged, error) {
@@ -349,19 +481,49 @@ func (t *Table) stagePreparedBypassLocked(r *overlayRec) (Staged, error) {
 }
 
 func (t *Table) stagePreparedWithAdmissionLocked(r *overlayRec, bypassAdmission bool) (Staged, error) {
-	t.qmu.Lock()
-	defer t.qmu.Unlock()
-	return t.stageOrderedWithAdmission(r, bypassAdmission)
+	t.qmu.RLock()
+	defer t.qmu.RUnlock()
+	return t.stageOrderedWithAdmission(r, bypassAdmission, nil)
 }
 
-// stageOrdered requires qmu so the overlay and WAL have the same order.
-func (t *Table) stageOrdered(r *overlayRec) (Staged, error) {
-	return t.stageOrderedWithAdmission(r, false)
-}
-
-func (t *Table) stageOrderedWithAdmission(r *overlayRec, bypassAdmission bool) (Staged, error) {
-	s, err := t.stageRecord(r.payload, bypassAdmission)
+// stageOrderedWithAdmission stages r and puts it in the overlay by LSN.  the
+// caller locks qmu, shared or exclusive, until it returns.  cancel is the
+// cancel that r adds to pendingCancels, or nil.
+func (t *Table) stageOrderedWithAdmission(r *overlayRec, bypassAdmission bool, cancel *Mutation) (Staged, error) {
+	lb := t.enterStage()
+	sim.BuggifyYield("queue.stage.before_log")
+	var (
+		s   Staged
+		err error
+	)
+	// only the engine's own logs take the hook path.  a test log that embeds
+	// one of them and overrides Stage gets its own Stage called.
+	var hl stageHookLog
+	switch l := t.log.(type) {
+	case *ShardLogAdapter:
+		hl = l
+	case *LocalLog:
+		hl = l
+	}
+	hooked := hl != nil
+	if hooked {
+		s, err = hl.stageWithHook(r.payload, bypassAdmission, func(lsn uint64) bool {
+			return t.insertStaged(r, lsn, lb, cancel)
+		})
+	} else {
+		s, err = t.stageRecord(r.payload, bypassAdmission)
+		if err == nil {
+			t.insertStaged(r, s.LSN, lb, cancel)
+		}
+	}
 	if err != nil {
+		t.omu.Lock()
+		t.leaveStageLocked(lb)
+		kick := t.applyHasWorkLocked()
+		t.omu.Unlock()
+		if kick && hooked {
+			hl.wakeApplier()
+		}
 		if r.pendingEnq != nil {
 			r.pendingEnq.finishStage(unassignedPendingLSN)
 		}
@@ -369,17 +531,7 @@ func (t *Table) stageOrderedWithAdmission(r *overlayRec, bypassAdmission bool) (
 		t.releaseOverlayRec(r)
 		return Staged{}, err
 	}
-	r.lsn = s.LSN
-	if r.pendingClaim != nil {
-		r.pendingClaim.lsn.Store(s.LSN)
-	}
-	if r.pendingEnq != nil {
-		r.pendingEnq.finishStage(s.LSN)
-	}
-	if r.hasPark {
-		t.raiseMaxStagedParkLSN(s.LSN)
-	}
-	t.enqueueOverlayLocked(r)
+	sim.BuggifyYield("queue.stage.after_log")
 	return s, nil
 }
 
@@ -463,16 +615,18 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 	r.hasCaller = false
 	r.outcome.Store(nil)
 	r.next = nil
+	r.prev = nil
 	r.pendingClaim = nil
 	r.pendingEnq = nil
 	r.obsRawKeyHash = 0
 	r.obsSampleLen = 0
 	r.obsMulti = nil
 
-	t.qmu.Lock()
+	// a follower has no local stage, so the record goes at the tail.
+	t.omu.Lock()
 	last := t.lastLSN.Load()
 	if lsn <= last {
-		t.qmu.Unlock()
+		t.omu.Unlock()
 		t.releaseOverlayRec(r)
 		return fmt.Errorf("statestore/queue: replicated LSN %d at or below last LSN %d", lsn, last)
 	}
@@ -483,7 +637,7 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 			t.raiseMaxStagedParkLSN(lsn)
 		}
 	}
-	t.qmu.Unlock()
+	t.omu.Unlock()
 	return nil
 }
 
@@ -611,7 +765,18 @@ func (t *Table) applyWithMode(lsn uint64, mode applyForceMode) error {
 		break
 	}
 	if !t.closed.Load() && t.restoreGen.Load() == restoreGenBefore {
+		sim.BuggifyYield("queue.apply.before_trail")
+		// the trailing advance moves appliedLSN over control records.  it
+		// reads the commit first, then caps it under omu below the overlay
+		// head and at the lowest stage in flight, which can still get an LSN
+		// in that range.
 		target := min(lsn, t.committed.Load())
+		t.omu.Lock()
+		if t.overlayHead != nil {
+			target = min(target, t.overlayHead.lsn-1)
+		}
+		target = min(target, t.stageFloorMin.Load())
+		t.omu.Unlock()
 		if (mode != applyForceOne || !appliedAny) && t.appliedLSN.Load() < target {
 			t.appliedLSN.Store(target)
 			t.SetLastLSN(target)
@@ -709,6 +874,7 @@ func (t *Table) waitOverlayOutcome(lsn uint64, r *overlayRec) *applyOutcome {
 		}
 		return &applyOutcome{err: queue.ErrMutationOutcomeUnknown}
 	}
+	t.waitStagesBelow(context.Background(), lsn)
 	t.cmu.Lock()
 	restoreGenBefore := t.restoreGen.Load()
 	var drainErr error
@@ -796,7 +962,11 @@ func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 		lsn = floor
 	}
 
+	// no stage is in flight while qmu is write-locked.  the shard truncates
+	// its WAL behind the stageMu barrier first, so every stage that got an
+	// LSN above lsn is already in the overlay.
 	t.qmu.Lock()
+	t.omu.Lock()
 	var keep *overlayRec
 	r := t.overlayHead
 	for r != nil && r.lsn <= lsn {
@@ -813,6 +983,7 @@ func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 	for n := len(t.pendingCancels); n > 0 && t.pendingCancels[n-1].lsn > lsn; n-- {
 		t.pendingCancels = t.pendingCancels[:n-1]
 	}
+	t.pendingCancelN.Store(int64(len(t.pendingCancels)))
 
 	for {
 		cur := t.lastLSN.Load()
@@ -832,6 +1003,7 @@ func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 			break
 		}
 	}
+	t.omu.Unlock()
 	t.qmu.Unlock()
 
 	// Release dropped uncommitted records and clear any pending claim reservations
@@ -957,35 +1129,48 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 
 	appliedAny := false
 	for {
-		t.qmu.Lock()
-		if t.overlayHead == nil || t.overlayHead.lsn > target {
-			t.qmu.Unlock()
+		t.omu.Lock()
+		t.pruneCancelsLocked()
+		// the gap guard.  a stage in flight gets an LSN above its lower
+		// bound and is not in the overlay yet, so apply takes only records
+		// at or below the lowest bound.  each record is checked, not only
+		// the head.  the stage wakes the applier when it leaves.
+		limit := min(target, t.stageFloorMin.Load())
+		if t.overlayHead == nil || t.overlayHead.lsn > limit {
+			t.omu.Unlock()
 			return appliedAny, nil
 		}
 		first := t.overlayHead
 		last := first
 		if mode != applyForceOne {
-			for last.next != nil && last.next.lsn <= target {
+			for last.next != nil && last.next.lsn <= limit {
 				last = last.next
 			}
 		}
 		t.overlayHead = last.next
 		if t.overlayHead == nil {
 			t.overlayTail = nil
+		} else {
+			t.overlayHead.prev = nil
 		}
 		last.next = nil
-		t.qmu.Unlock()
+		t.omu.Unlock()
+		sim.BuggifyYield("queue.apply.after_pop")
 
+		// every stage that got an LSN below the popped records is in the
+		// overlay or applied, so a re-attach at the head keeps LSN order.
 		reattach := func(cur *overlayRec) {
-			t.qmu.Lock()
+			t.omu.Lock()
+			cur.prev = nil
 			if t.overlayHead == nil {
 				t.overlayHead = cur
 				t.overlayTail = last
 			} else {
 				last.next = t.overlayHead
+				t.overlayHead.prev = last
 				t.overlayHead = cur
 			}
-			t.qmu.Unlock()
+			t.omu.Unlock()
 		}
 
 		for r := first; r != nil; {

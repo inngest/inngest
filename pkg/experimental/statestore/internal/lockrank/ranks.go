@@ -48,7 +48,9 @@ type (
 	QueueTracker [13]struct{}
 	// QueueWheel protects the DRAM L0 timing wheel and parked-bucket wakeups.
 	QueueWheel [14]struct{}
-	// QueueOrder is queueengine.Table.qmu, held across Log.Stage and overlay enqueue.
+	// QueueOrder is queueengine.Table.qmu, the order lock.  stagers read-lock it
+	// across Log.Stage and the overlay insert.  Cancel, the reconcile AddMissing
+	// stage and Truncate write-lock it.
 	QueueOrder [15]struct{}
 	// QueueStage is the standalone LocalLog / queuebench WAL staging lock.
 	QueueStage [16]struct{}
@@ -69,64 +71,70 @@ type (
 	// above QueueCold and RunSlab.
 	RuntimeStage [20]struct{}
 
+	// QueueOverlay is queueengine.Table.omu.  it guards the overlay list,
+	// pendingCancels and the stages that have the order lock and are not in
+	// the overlay yet.  the shard stage hook locks it under RuntimeStage, and
+	// it locks no other rank.
+	QueueOverlay [21]struct{}
+
 	// QueueCold protects ODirectFIFOWheelStore block/chain/wheel metadata.
-	QueueCold [21]struct{}
+	QueueCold [22]struct{}
 	// QueueColdIO protects ODirectFIFOWheelStore file handle LRU cache.
-	QueueColdIO [22]struct{}
+	QueueColdIO [23]struct{}
 	// QueueColdIndex guards ColdIndex (PebbleColdIndex / MemColdIndex)
 	// metadata, snapshot pins, and flush state; acquired under QueueColdGate,
 	// QueueCommit -> QueueStripe, or QueueTracker; never acquires any Table or
 	// coldqueue lock.
-	QueueColdIndex [23]struct{}
+	QueueColdIndex [24]struct{}
 	// QueuePtrRegistry is a strict leaf RWMutex for pointerRegistry
 	// (ptrByHash + scopeToPtrs), readable from coldqueue callbacks; never
 	// acquires any other lock.
-	QueuePtrRegistry [24]struct{}
+	QueuePtrRegistry [25]struct{}
 	// QueueTombLeaf is a strict leaf RWMutex for tombstones + coldSuperseded,
 	// readable from coldqueue callbacks; never acquires any other lock.
-	QueueTombLeaf [25]struct{}
+	QueueTombLeaf [26]struct{}
 	// QueueSnapPins is queueengine.Shard.snapPinsMu (strict leaf; never held
 	// while calling into Table or lower ranks).
-	QueueSnapPins [26]struct{}
+	QueueSnapPins [27]struct{}
 	// QueueReady is ReadyHub.mu (strict leaf; never held while acquiring any
 	// Table or Shard lock).
-	QueueReady [27]struct{}
+	QueueReady [28]struct{}
 	// QueueProv is provStore.mu (strict leaf for primary-local volatile
 	// provisional reservations; acquired under QueueStripe and never acquires
 	// any other lock).
-	QueueProv [28]struct{}
+	QueueProv [29]struct{}
 
 	// Run engine inner/cold/leaf locks (strictly below Band 2 RuntimeStage and
 	// strictly above Band 3 runtime strict leaves).
 	// RunSlab protects off-heap slab allocator state.
-	RunSlab [29]struct{}
+	RunSlab [30]struct{}
 	// RunColdWrite serializes cold block writes for the Runs engine.
-	RunColdWrite [30]struct{}
+	RunColdWrite [31]struct{}
 	// RunColdMeta protects Runs cold block index/metadata state.
-	RunColdMeta [31]struct{}
+	RunColdMeta [32]struct{}
 	// RunColdIO protects Runs cold block file handle I/O cache.
-	RunColdIO [32]struct{}
+	RunColdIO [33]struct{}
 	// RunTombLeaf is a strict leaf lock for Runs tombstones.
-	RunTombLeaf [33]struct{}
+	RunTombLeaf [34]struct{}
 
 	// Runtime Band 3: strict leaf locks for shard.Runtime, strictly below ALL
 	// engine and cold locks (including QueueTombLeaf, QueueReady, QueueProv, and RunTombLeaf).
 	// RuntimeApplyState guards apply/op pause counters, in-flight counts, and health errors.
-	RuntimeApplyState [34]struct{}
+	RuntimeApplyState [35]struct{}
 	// RuntimeCommitWait guards the commit-waiter broadcast channel.
-	RuntimeCommitWait [35]struct{}
+	RuntimeCommitWait [36]struct{}
 	// RuntimeUnfence guards fence/unfence transitions and escalation state.
-	RuntimeUnfence [36]struct{}
+	RuntimeUnfence [37]struct{}
 	// RuntimeHook guards the installed ReplicationHook.
-	RuntimeHook [37]struct{}
+	RuntimeHook [38]struct{}
 	// RuntimeWaiter guards the installed ReadCommitWaiter.
-	RuntimeWaiter [38]struct{}
+	RuntimeWaiter [39]struct{}
 	// RuntimeTail guards the attached replication Tail.
-	RuntimeTail [39]struct{}
+	RuntimeTail [40]struct{}
 	// RuntimeSnapPins guards active snapshot pins.
-	RuntimeSnapPins [40]struct{}
+	RuntimeSnapPins [41]struct{}
 	// RuntimeHealth guards the health-change broadcast channel.
-	RuntimeHealth [41]struct{}
+	RuntimeHealth [42]struct{}
 	// RuntimeApplyWait guards the LSN-targeted apply-waiter heap.
-	RuntimeApplyWait [42]struct{}
+	RuntimeApplyWait [43]struct{}
 )

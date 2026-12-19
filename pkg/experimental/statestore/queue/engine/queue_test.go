@@ -787,14 +787,36 @@ func (f *fakeColdQueueStore) FlushUpTo(_ context.Context, _ coldqueue.VShardID, 
 	}
 	return nil
 }
-func (f *fakeColdQueueStore) WriteCheckpoint(_ context.Context, vshard coldqueue.VShardID, ckpt coldqueue.CheckpointData) error {
+
+// CutCheckpoint copies the cold state at the cut.  Write makes that copy the
+// durable state, so a pop after the cut does not change the checkpoint.
+func (f *fakeColdQueueStore) CutCheckpoint(vshard coldqueue.VShardID, ckpt coldqueue.CheckpointData) (coldqueue.CheckpointWriter, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	cp := ckpt
 	cp.Payload = append([]byte(nil), ckpt.Payload...)
-	f.checkpoints[vshard] = cp
-	f.flushedLSN = max(f.flushedLSN, ckpt.CheckpointLSN)
+	snap := f.durableSnapLocked()
+	return ckptWriter{
+		write: func(ctx context.Context) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.durableSnap = snap
+			return nil
+		},
+		commit: func() error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.checkpoints[vshard] = cp
+			f.flushedLSN = max(f.flushedLSN, cp.CheckpointLSN)
+			return nil
+		},
+	}, nil
+}
 
+func (f *fakeColdQueueStore) durableSnapLocked() *fakeColdDurableSnap {
 	// Snapshot durable cold state (models write-once 4 MiB blocks + 0x13 PopOffsets on NVMe).
 	snap := &fakeColdDurableSnap{
 		nextBlockID: f.nextBlockID,
@@ -819,9 +841,42 @@ func (f *fakeColdQueueStore) WriteCheckpoint(_ context.Context, vshard coldqueue
 		}
 		snap.future[vs] = copied
 	}
-	f.durableSnap = snap
+	return snap
+}
+
+// ckptWriter is a coldqueue.CheckpointWriter for test stores.  a nil recycle
+// does nothing.
+type ckptWriter struct {
+	write   func(ctx context.Context) error
+	commit  func() error
+	recycle func()
+}
+
+func (w ckptWriter) Write(ctx context.Context) error { return w.write(ctx) }
+func (w ckptWriter) Commit() error                   { return w.commit() }
+func (w ckptWriter) Recycle() {
+	if w.recycle != nil {
+		w.recycle()
+	}
+}
+
+// writeColdCheckpoint cuts, writes, commits and recycles a checkpoint in one
+// call.
+func writeColdCheckpoint(ctx context.Context, store coldqueue.ColdQueueStore, vshard coldqueue.VShardID, ckpt coldqueue.CheckpointData) error {
+	w, err := store.CutCheckpoint(vshard, ckpt)
+	if err != nil {
+		return err
+	}
+	if err := w.Write(ctx); err != nil {
+		return err
+	}
+	if err := w.Commit(); err != nil && !errors.Is(err, coldqueue.ErrCheckpointSuperseded) {
+		return err
+	}
+	w.Recycle()
 	return nil
 }
+
 func (f *fakeColdQueueStore) LatestCheckpoint(vshard coldqueue.VShardID) (coldqueue.CheckpointData, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

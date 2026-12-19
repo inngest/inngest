@@ -272,14 +272,14 @@ func TestReconcile_AddMissingSkipsStagedRemoval(t *testing.T) {
 	}
 	// the record sits in the overlay only for the check below and is never
 	// staged in the log.
-	h.leader.qmu.Lock()
+	h.leader.omu.Lock()
 	if h.leader.overlayHead != nil {
-		h.leader.qmu.Unlock()
+		h.leader.omu.Unlock()
 		t.Fatal("overlay must be empty")
 	}
 	h.leader.overlayHead = ack
 	h.leader.overlayTail = ack
-	h.leader.qmu.Unlock()
+	h.leader.omu.Unlock()
 	rec, err := h.leader.prepareOverlayRec([]Mutation{{
 		Op:            OpReconcileRun,
 		ReconcileKind: ReconcileKindAddMissing,
@@ -291,10 +291,10 @@ func TestReconcile_AddMissingSkipsStagedRemoval(t *testing.T) {
 		t.Fatalf("prepareOverlayRec: %v", err)
 	}
 	_, staged, removed, err := h.leader.stageAddMissingLocked(rec, runID, adds)
-	h.leader.qmu.Lock()
+	h.leader.omu.Lock()
 	h.leader.overlayHead = nil
 	h.leader.overlayTail = nil
-	h.leader.qmu.Unlock()
+	h.leader.omu.Unlock()
 	h.leader.releaseOverlayRec(ack)
 	if err != nil || staged {
 		t.Fatalf("stageAddMissingLocked staged=%v err=%v, want not staged", staged, err)

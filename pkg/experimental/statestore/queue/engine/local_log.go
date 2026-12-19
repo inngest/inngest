@@ -8,6 +8,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
 // LocalWALRecord is one staged WAL entry retained by LocalLog for replay tests.
@@ -84,23 +85,40 @@ func (l *LocalLog) SetBaseLSN(lsn uint64) {
 	l.stageMu.Unlock()
 }
 
+var _ stageHookLog = (*LocalLog)(nil)
+
 // Stage appends payload and assigns the next monotonic LSN under QueueStage.
 func (l *LocalLog) Stage(payload []byte) (Staged, error) {
+	return l.stageWithHook(payload, false, nil)
+}
+
+// stageWithHook runs onStaged before it unlocks stageMu, so TruncateTo cannot
+// drop the LSN before the record is in the overlay.
+func (l *LocalLog) stageWithHook(payload []byte, _ bool, onStaged func(lsn uint64) bool) (Staged, error) {
 	l.stageMu.Lock()
 	defer l.stageMu.Unlock()
 
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.StageErr != nil {
-		return Staged{}, l.StageErr
+		err := l.StageErr
+		l.mu.Unlock()
+		return Staged{}, err
 	}
 	l.nextLSN++
 	lsn := l.nextLSN
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
 	l.records = append(l.records, LocalWALRecord{LSN: lsn, Payload: cp})
+	l.mu.Unlock()
+	sim.BuggifyYield("queue.locallog.before_hook")
+	if onStaged != nil {
+		onStaged(lsn)
+	}
 	return Staged{LSN: lsn}, nil
 }
+
+// wakeApplier does nothing.  LocalLog applies in Finish.
+func (l *LocalLog) wakeApplier() {}
 
 // Finish completes a staged write. If AutoCommit is enabled and a Table is
 // bound, Finish immediately calls table.AdvanceCommit(s.LSN) (with zero Table

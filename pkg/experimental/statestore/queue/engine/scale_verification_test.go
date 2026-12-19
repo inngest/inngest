@@ -220,7 +220,7 @@ func TestScale_CheckpointSizeFlatAcrossColdDepth(t *testing.T) {
 		t.Fatalf("20M cold-item checkpoint payload = %d B, want < 256 KiB", len(encoded))
 	}
 
-	if err := cold.WriteCheckpoint(ctx, vshard20M, coldqueue.CheckpointData{
+	if err := writeColdCheckpoint(ctx, cold, vshard20M, coldqueue.CheckpointData{
 		CheckpointLSN:      20_000_000,
 		PersistedCommitLSN: 20_000_000,
 		Payload:            encoded,

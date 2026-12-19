@@ -52,6 +52,37 @@
  *        ~applyDraining, an in-flight apply retry waiting to acquire coldGateMu
  *        deadlocks with lifecycle.
  *
+ *   6. CkptOffColdGate (the 0x13 write runs with coldGateMu unlocked).  TRUE
+ *      is the runtime checkpoint and Table.SpillAndCheckpoint.  FALSE is the
+ *      snapshot pin in shard.go, where the capture and the write
+ *      are one step under coldGateMu.  TRUE splits the checkpoint into a
+ *      capture (coldGateMu locked), a write (unlocked) and a commit
+ *      (coldGateMu locked again).  Close and Restore can take coldGateMu while
+ *      the write runs.
+ *      - LifecycleTakesReclaim TRUE means Close and Restore first lock the
+ *        reclaim mutex that the checkpoint keeps locked from start to end.
+ *        Runtime.Close locks r.reclaimMu before it closes the engine
+ *        (shard/runtime.go:1844-1845), and the runtime checkpoint keeps
+ *        r.reclaimMu locked across ShardEngineAdapter.Checkpoint
+ *        (shard/runtime_reclaim.go:29-32, :126, :303-306, :375).  the restore
+ *        runs on a new Table under r.reclaimMu (runtime_recover.go:16,
+ *        runtime_install.go:187, shard_adapter.go:1385, :1918).
+ *        Table.Close locks t.reclaimMu, which Table.SpillAndCheckpoint keeps
+ *        locked from start to end.
+ *      - LifecycleTakesReclaim FALSE is Table.RestoreFromCheckpoint
+ *        (t.reclaimMu) next to the runtime checkpoint (r.reclaimMu), or
+ *        Table.Close next to the runtime checkpoint.  production code calls
+ *        Table.Close only from ShardEngineAdapter.swapTable and Close
+ *        (shard_adapter.go:1174-1203, :1386, :1446, :1919).  their callers
+ *        Recover, WipeLocal, VerifyCut, AbortSnapshotInstall and Close run
+ *        with r.reclaimMu locked (runtime_recover.go:16,
+ *        runtime_install.go:105, :187, :449, runtime.go:1844).
+ *        Table.SpillAndCheckpoint has callers only in tests and in
+ *        queue/queuebench/harness.go:731.
+ *      - QueueApplyLifecycle_BugCloseSkipsReclaim.cfg shows that with the
+ *        write unlocked, a Close that does not wait lets the 0x13 land after
+ *        Close.
+ *
  * Run model checks with everystate (WITHOUT -deadlock so deadlock-freedom is
  * checked on the clean config and deadlock is caught on the bug mutant):
  *   everystate -workers auto -config QueueApplyLifecycle.cfg QueueApplyLifecycle.tla
@@ -68,7 +99,9 @@ CONSTANTS
   BugLifecycleLocksColdGateBeforeDrain, \* Close/Restore locks coldGateMu before waiting for ~applyDraining
   BugTruncateDropsPartialApply,            \* Truncate omits partialApplyLSN from floor and clears it
   BugStaleOutcomeErrOnRetry,               \* partial retry aliases r.partialOut into r.outcome and retains stale err
-  BugCheckpointIgnoresClose                \* SpillAndCheckpoint fails to re-check closed after acquiring coldGateMu
+  BugCheckpointIgnoresClose,               \* SpillAndCheckpoint fails to re-check closed after acquiring coldGateMu
+  CkptOffColdGate,                         \* the 0x13 write runs with coldGateMu unlocked (FALSE is the snapshot pin)
+  LifecycleTakesReclaim                    \* Close and Restore lock the reclaim mutex that the checkpoint keeps locked
 
 VARIABLES
   appliedLSN,            \* 1 (initial committed prefix) or 2 (record fully applied)
@@ -85,7 +118,7 @@ VARIABLES
   coldGateHolder,        \* "none" | "apply" | "ckpt" | "lifecycle"
   applyPC,               \* "idle" | "wait_coldgate" | "under_coldgate"
   applyResumeIdx,        \* 0 or 1: local resumeIdx of active drainCommittedLocked
-  ckptPC,                \* "idle" | "wait_coldgate" | "under_coldgate"
+  ckptPC,                \* "idle" | "wait_coldgate" | "under_coldgate" | "writing" | "wait_commit" | "commit_locked"
   ckptWritten,           \* TRUE iff a 0x13 checkpoint was cut
   ckptWrittenAfterClose, \* TRUE iff a 0x13 checkpoint was cut while closed = TRUE
   ckptLSN,               \* appliedLSN recorded in last 0x13 checkpoint (0 if none)
@@ -93,13 +126,20 @@ VARIABLES
   ckptCapturedM1,        \* dramM1 captured into last 0x13 checkpoint
   lifecycleKind,         \* "none" | "close" | "restore"
   lifecyclePC,           \* "idle" | "quiescing" | "wait_coldgate" | "coldgate_locked" | "done"
-  closed                 \* Table.closed atomic flag
+  closed,                \* Table.closed atomic flag
+  cutLSN,                \* appliedLSN captured by the cut, 0 when there is no cut
+  cutM0,                 \* dramM0 captured by the cut
+  cutM1,                 \* dramM1 captured by the cut
+  reclaimHolder          \* "none" | "ckpt" | "lifecycle": owner of the reclaim mutex
+
+ckptOffVars == <<cutLSN, cutM0, cutM1, reclaimHolder>>
 
 vars == <<appliedLSN, dramM0, dramM1, overlayPending, overlayResumeIdx,
           partialApplyLSN, partialOutErr, publishedOutcome, outcomeAliased,
           applyDraining, applyQuiesceWaiters, coldGateHolder, applyPC,
           applyResumeIdx, ckptPC, ckptWritten, ckptWrittenAfterClose, ckptLSN,
-          ckptCapturedM0, ckptCapturedM1, lifecycleKind, lifecyclePC, closed>>
+          ckptCapturedM0, ckptCapturedM1, lifecycleKind, lifecyclePC, closed,
+          ckptOffVars>>
 
 Init ==
   /\ appliedLSN = 1
@@ -125,6 +165,10 @@ Init ==
   /\ lifecycleKind = "none"
   /\ lifecyclePC = "idle"
   /\ closed = FALSE
+  /\ cutLSN = 0
+  /\ cutM0 = FALSE
+  /\ cutM1 = FALSE
+  /\ reclaimHolder = "none"
 
 -----------------------------------------------------------------------------
 \* Apply (drainCommittedLocked) transitions for multi-mutation record at LSN 2.
@@ -153,7 +197,7 @@ ApplyStartFreshComplete ==
   /\ UNCHANGED <<applyDraining, applyQuiesceWaiters, coldGateHolder, applyPC,
                  applyResumeIdx, ckptPC, ckptWritten, ckptWrittenAfterClose,
                  ckptLSN, ckptCapturedM0, ckptCapturedM1, lifecycleKind,
-                 lifecyclePC, closed>>
+                 lifecyclePC, closed, ckptOffVars>>
 
 ApplyStartFreshPartialStale ==
   /\ applyPC = "idle"
@@ -172,7 +216,7 @@ ApplyStartFreshPartialStale ==
                  publishedOutcome, outcomeAliased, applyQuiesceWaiters,
                  coldGateHolder, ckptPC, ckptWritten, ckptWrittenAfterClose,
                  ckptLSN, ckptCapturedM0, ckptCapturedM1, lifecycleKind,
-                 lifecyclePC, closed>>
+                 lifecyclePC, closed, ckptOffVars>>
 
 \* Case B (overlayResumeIdx = 1): resume a previously re-attached partial record;
 \* clears any transient error on r.partialOut before retry (unless buggy) and
@@ -194,7 +238,7 @@ ApplyStartResume ==
                  publishedOutcome, outcomeAliased, applyQuiesceWaiters,
                  coldGateHolder, ckptPC, ckptWritten, ckptWrittenAfterClose,
                  ckptLSN, ckptCapturedM0, ckptCapturedM1, lifecycleKind,
-                 lifecyclePC, closed>>
+                 lifecyclePC, closed, ckptOffVars>>
 
 \* Acquire coldGateMu for mid-record retry (rank 17, strictly off cmu).
 ApplyAcquireColdGate ==
@@ -207,7 +251,7 @@ ApplyAcquireColdGate ==
                  outcomeAliased, applyDraining, applyQuiesceWaiters,
                  applyResumeIdx, ckptPC, ckptWritten, ckptWrittenAfterClose,
                  ckptLSN, ckptCapturedM0, ckptCapturedM1, lifecycleKind,
-                 lifecyclePC, closed>>
+                 lifecyclePC, closed, ckptOffVars>>
 
 \* Under coldGateMu -> cmu: if closed, abort and re-attach; otherwise either
 \* finish m1 (advancing appliedLSN to 2, publishing final outcome, and clearing
@@ -231,7 +275,7 @@ ApplyFinishUnderColdGate ==
   /\ applyResumeIdx' = 0
   /\ UNCHANGED <<dramM0, applyQuiesceWaiters, ckptPC, ckptWritten,
                  ckptWrittenAfterClose, ckptLSN, ckptCapturedM0,
-                 ckptCapturedM1, lifecycleKind, lifecyclePC, closed>>
+                 ckptCapturedM1, lifecycleKind, lifecyclePC, closed, ckptOffVars>>
 
 ApplyTransientFailUnderColdGate ==
   /\ applyPC = "under_coldgate"
@@ -249,7 +293,7 @@ ApplyTransientFailUnderColdGate ==
   /\ applyResumeIdx' = 0
   /\ UNCHANGED <<appliedLSN, dramM0, dramM1, applyQuiesceWaiters, ckptPC,
                  ckptWritten, ckptWrittenAfterClose, ckptLSN, ckptCapturedM0,
-                 ckptCapturedM1, lifecycleKind, lifecyclePC, closed>>
+                 ckptCapturedM1, lifecycleKind, lifecyclePC, closed, ckptOffVars>>
 
 ApplyObserveClosedUnderColdGate ==
   /\ applyPC = "under_coldgate"
@@ -267,7 +311,7 @@ ApplyObserveClosedUnderColdGate ==
   /\ applyResumeIdx' = 0
   /\ UNCHANGED <<appliedLSN, dramM0, dramM1, applyQuiesceWaiters, ckptPC,
                  ckptWritten, ckptWrittenAfterClose, ckptLSN, ckptCapturedM0,
-                 ckptCapturedM1, lifecycleKind, lifecyclePC, closed>>
+                 ckptCapturedM1, lifecycleKind, lifecyclePC, closed, ckptOffVars>>
 
 -----------------------------------------------------------------------------
 \* Overlay truncation (Truncate / TruncateStrict to LSN 1 while appliedLSN = 1).
@@ -291,22 +335,29 @@ TruncateToApplied ==
                  applyQuiesceWaiters, coldGateHolder, applyPC, applyResumeIdx,
                  ckptPC, ckptWritten, ckptWrittenAfterClose, ckptLSN,
                  ckptCapturedM0, ckptCapturedM1, lifecycleKind, lifecyclePC,
-                 closed>>
+                 closed, ckptOffVars>>
 
 -----------------------------------------------------------------------------
 \* Checkpoint (SpillAndCheckpoint / checkpointCutUnderColdGateLocked) actions.
 
 \* SpillAndCheckpoint passes its initial closed check and waits for coldGateMu.
+\* with LifecycleTakesReclaim it first locks the reclaim mutex and keeps it
+\* until the checkpoint ends.
 CkptStart ==
   /\ ckptPC = "idle"
   /\ ~closed
+  /\ IF LifecycleTakesReclaim
+     THEN /\ reclaimHolder = "none"
+          /\ reclaimHolder' = "ckpt"
+     ELSE UNCHANGED reclaimHolder
   /\ ckptPC' = "wait_coldgate"
   /\ UNCHANGED <<appliedLSN, dramM0, dramM1, overlayPending, overlayResumeIdx,
                  partialApplyLSN, partialOutErr, publishedOutcome,
                  outcomeAliased, applyDraining, applyQuiesceWaiters,
                  coldGateHolder, applyPC, applyResumeIdx, ckptWritten,
                  ckptWrittenAfterClose, ckptLSN, ckptCapturedM0,
-                 ckptCapturedM1, lifecycleKind, lifecyclePC, closed>>
+                 ckptCapturedM1, lifecycleKind, lifecyclePC, closed,
+                 cutLSN, cutM0, cutM1>>
 
 CkptAcquireColdGate ==
   /\ ckptPC = "wait_coldgate"
@@ -318,10 +369,15 @@ CkptAcquireColdGate ==
                  outcomeAliased, applyDraining, applyQuiesceWaiters, applyPC,
                  applyResumeIdx, ckptWritten, ckptWrittenAfterClose, ckptLSN,
                  ckptCapturedM0, ckptCapturedM1, lifecycleKind, lifecyclePC,
-                 closed>>
+                 closed, ckptOffVars>>
+
+ReleaseReclaimIfCkpt ==
+  reclaimHolder' = IF reclaimHolder = "ckpt" THEN "none" ELSE reclaimHolder
 
 \* Under coldGateMu -> cmu: re-check ~closed and partialApplyLSN = 0 before
-\* capturing a checkpoint; otherwise defer and release coldGateMu.
+\* capturing a checkpoint; otherwise defer and release coldGateMu.  with
+\* CkptOffColdGate the capture only copies the cut, and the write runs after
+\* coldGateMu is unlocked.
 CkptAttemptAndRelease ==
   /\ ckptPC = "under_coldgate"
   /\ coldGateHolder = "ckpt"
@@ -329,17 +385,77 @@ CkptAttemptAndRelease ==
            /\ (~closed \/ BugCheckpointIgnoresClose)
            /\ (partialApplyLSN = 0 \/ BugCheckpointIgnoresPartialApply)
      IN
-     /\ ckptWritten' = IF canCapture THEN TRUE ELSE ckptWritten
-     /\ ckptWrittenAfterClose' = IF canCapture /\ closed THEN TRUE ELSE ckptWrittenAfterClose
-     /\ ckptLSN' = IF canCapture THEN appliedLSN ELSE ckptLSN
-     /\ ckptCapturedM0' = IF canCapture THEN dramM0 ELSE ckptCapturedM0
-     /\ ckptCapturedM1' = IF canCapture THEN dramM1 ELSE ckptCapturedM1
-     /\ coldGateHolder' = "none"
-     /\ ckptPC' = "idle"
+     IF CkptOffColdGate /\ canCapture
+     THEN /\ cutLSN' = appliedLSN
+          /\ cutM0' = dramM0
+          /\ cutM1' = dramM1
+          /\ ckptPC' = "writing"
+          /\ UNCHANGED <<ckptWritten, ckptWrittenAfterClose, ckptLSN,
+                         ckptCapturedM0, ckptCapturedM1, reclaimHolder>>
+     ELSE /\ ckptWritten' = IF canCapture THEN TRUE ELSE ckptWritten
+          /\ ckptWrittenAfterClose' = IF canCapture /\ closed THEN TRUE ELSE ckptWrittenAfterClose
+          /\ ckptLSN' = IF canCapture THEN appliedLSN ELSE ckptLSN
+          /\ ckptCapturedM0' = IF canCapture THEN dramM0 ELSE ckptCapturedM0
+          /\ ckptCapturedM1' = IF canCapture THEN dramM1 ELSE ckptCapturedM1
+          /\ ckptPC' = "idle"
+          /\ ReleaseReclaimIfCkpt
+          /\ UNCHANGED <<cutLSN, cutM0, cutM1>>
+  /\ coldGateHolder' = "none"
   /\ UNCHANGED <<appliedLSN, dramM0, dramM1, overlayPending, overlayResumeIdx,
                  partialApplyLSN, partialOutErr, publishedOutcome,
                  outcomeAliased, applyDraining, applyQuiesceWaiters, applyPC,
                  applyResumeIdx, lifecycleKind, lifecyclePC, closed>>
+
+\* with CkptOffColdGate the 0x13 write runs with coldGateMu unlocked and makes the
+\* cut durable.  Close and Restore can finish while it runs.
+CkptWriteOffLock ==
+  /\ CkptOffColdGate
+  /\ ckptPC = "writing"
+  /\ ckptWritten' = TRUE
+  /\ ckptWrittenAfterClose' = (ckptWrittenAfterClose \/ closed)
+  /\ ckptLSN' = cutLSN
+  /\ ckptCapturedM0' = cutM0
+  /\ ckptCapturedM1' = cutM1
+  /\ ckptPC' = "wait_commit"
+  /\ UNCHANGED <<appliedLSN, dramM0, dramM1, overlayPending, overlayResumeIdx,
+                 partialApplyLSN, partialOutErr, publishedOutcome,
+                 outcomeAliased, applyDraining, applyQuiesceWaiters,
+                 coldGateHolder, applyPC, applyResumeIdx, lifecycleKind,
+                 lifecyclePC, closed, ckptOffVars>>
+
+\* with CkptOffColdGate the checkpoint locks coldGateMu again for the commit.
+CkptCommitAcquire ==
+  /\ CkptOffColdGate
+  /\ ckptPC = "wait_commit"
+  /\ coldGateHolder = "none"
+  /\ coldGateHolder' = "ckpt"
+  /\ ckptPC' = "commit_locked"
+  /\ UNCHANGED <<appliedLSN, dramM0, dramM1, overlayPending, overlayResumeIdx,
+                 partialApplyLSN, partialOutErr, publishedOutcome,
+                 outcomeAliased, applyDraining, applyQuiesceWaiters, applyPC,
+                 applyResumeIdx, ckptWritten, ckptWrittenAfterClose, ckptLSN,
+                 ckptCapturedM0, ckptCapturedM1, lifecycleKind, lifecyclePC,
+                 closed, ckptOffVars>>
+
+\* with CkptOffColdGate the commit changes no variable of this module.  it unlocks
+\* coldGateMu and then the reclaim mutex.  the cold block recycle runs between
+\* the two unlocks, locks no lock of this module, and changes no variable of it.
+CkptCommitRelease ==
+  /\ CkptOffColdGate
+  /\ ckptPC = "commit_locked"
+  /\ coldGateHolder = "ckpt"
+  /\ coldGateHolder' = "none"
+  /\ ckptPC' = "idle"
+  /\ cutLSN' = 0
+  /\ cutM0' = FALSE
+  /\ cutM1' = FALSE
+  /\ ReleaseReclaimIfCkpt
+  /\ UNCHANGED <<appliedLSN, dramM0, dramM1, overlayPending, overlayResumeIdx,
+                 partialApplyLSN, partialOutErr, publishedOutcome,
+                 outcomeAliased, applyDraining, applyQuiesceWaiters, applyPC,
+                 applyResumeIdx, ckptWritten, ckptWrittenAfterClose, ckptLSN,
+                 ckptCapturedM0, ckptCapturedM1, lifecycleKind, lifecyclePC,
+                 closed>>
 
 -----------------------------------------------------------------------------
 \* Lifecycle operations: Close and RestoreFromCheckpoint.
@@ -353,6 +469,10 @@ LifecycleStart(kind) ==
   /\ kind \in {"close", "restore"}
   /\ lifecyclePC = "idle"
   /\ ~closed
+  /\ IF LifecycleTakesReclaim
+     THEN /\ reclaimHolder = "none"
+          /\ reclaimHolder' = "lifecycle"
+     ELSE UNCHANGED reclaimHolder
   /\ IF BugLifecycleLocksColdGateBeforeDrain THEN
        /\ coldGateHolder = "none"
        /\ coldGateHolder' = "lifecycle"
@@ -370,7 +490,7 @@ LifecycleStart(kind) ==
                  partialApplyLSN, partialOutErr, publishedOutcome,
                  outcomeAliased, applyDraining, applyPC, applyResumeIdx,
                  ckptPC, ckptWritten, ckptWrittenAfterClose, ckptLSN,
-                 ckptCapturedM0, ckptCapturedM1>>
+                 ckptCapturedM0, ckptCapturedM1, cutLSN, cutM0, cutM1>>
 
 \* Clean protocol step 2: once applyDraining = FALSE, release cmu and wait for
 \* coldGateMu (applyQuiesceWaiters = 1 prevents any new drain from starting).
@@ -384,7 +504,7 @@ LifecycleQuiesceDone ==
                  outcomeAliased, applyDraining, applyQuiesceWaiters,
                  coldGateHolder, applyPC, applyResumeIdx, ckptPC, ckptWritten,
                  ckptWrittenAfterClose, ckptLSN, ckptCapturedM0,
-                 ckptCapturedM1, lifecycleKind, closed>>
+                 ckptCapturedM1, lifecycleKind, closed, ckptOffVars>>
 
 \* Clean protocol step 3: acquire coldGateMu -> cmu, reset/close DRAM, clear
 \* partialApplyLSN, release coldGateMu, and decrement applyQuiesceWaiters.
@@ -405,9 +525,10 @@ LifecycleAcquireColdGateAndFinish ==
   /\ applyQuiesceWaiters' = 0
   /\ lifecyclePC' = IF lifecycleKind = "close" THEN "done" ELSE "idle"
   /\ lifecycleKind' = IF lifecycleKind = "close" THEN "close" ELSE "none"
+  /\ reclaimHolder' = IF reclaimHolder = "lifecycle" THEN "none" ELSE reclaimHolder
   /\ UNCHANGED <<applyDraining, coldGateHolder, applyPC, applyResumeIdx, ckptPC,
                  ckptWritten, ckptWrittenAfterClose, ckptLSN, ckptCapturedM0,
-                 ckptCapturedM1, closed>>
+                 ckptCapturedM1, closed, cutLSN, cutM0, cutM1>>
 
 \* Buggy protocol step 2: with coldGateMu locked, block until ~applyDraining.
 \* Deadlocks whenever applyPC = "wait_coldgate" (applyDraining = TRUE and apply
@@ -429,9 +550,10 @@ LifecycleBugFinishUnderColdGate ==
   /\ coldGateHolder' = "none"
   /\ lifecyclePC' = IF lifecycleKind = "close" THEN "done" ELSE "idle"
   /\ lifecycleKind' = IF lifecycleKind = "close" THEN "close" ELSE "none"
+  /\ reclaimHolder' = IF reclaimHolder = "lifecycle" THEN "none" ELSE reclaimHolder
   /\ UNCHANGED <<applyDraining, applyQuiesceWaiters, applyPC, applyResumeIdx,
                  ckptPC, ckptWritten, ckptWrittenAfterClose, ckptLSN,
-                 ckptCapturedM0, ckptCapturedM1, closed>>
+                 ckptCapturedM0, ckptCapturedM1, closed, cutLSN, cutM0, cutM1>>
 
 \* Terminal stutter allowed ONLY when Close has cleanly completed with no
 \* in-flight apply or checkpoint. Never masks a live deadlock!
@@ -455,6 +577,9 @@ Next ==
   \/ CkptStart
   \/ CkptAcquireColdGate
   \/ CkptAttemptAndRelease
+  \/ CkptWriteOffLock
+  \/ CkptCommitAcquire
+  \/ CkptCommitRelease
   \/ LifecycleStart("close")
   \/ LifecycleStart("restore")
   \/ LifecycleQuiesceDone
@@ -482,7 +607,7 @@ TypeOK ==
   /\ coldGateHolder \in {"none", "apply", "ckpt", "lifecycle"}
   /\ applyPC \in {"idle", "wait_coldgate", "under_coldgate"}
   /\ applyResumeIdx \in {0, 1}
-  /\ ckptPC \in {"idle", "wait_coldgate", "under_coldgate"}
+  /\ ckptPC \in {"idle", "wait_coldgate", "under_coldgate", "writing", "wait_commit", "commit_locked"}
   /\ ckptWritten \in BOOLEAN
   /\ ckptWrittenAfterClose \in BOOLEAN
   /\ ckptLSN \in {0, 1, 2}
@@ -491,6 +616,8 @@ TypeOK ==
   /\ lifecycleKind \in {"none", "close", "restore"}
   /\ lifecyclePC \in {"idle", "quiescing", "wait_coldgate", "coldgate_locked", "done"}
   /\ closed \in BOOLEAN
+  /\ cutLSN \in {0, 1, 2}
+  /\ reclaimHolder \in {"none", "ckpt", "lifecycle"}
 
 \* A 0x13 checkpoint written at ckptLSN must match the exact prefix <= ckptLSN:
 \* at ckptLSN = 1, neither m0 nor m1 from LSN 2 may appear in the checkpoint;

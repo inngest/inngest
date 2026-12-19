@@ -1850,3 +1850,43 @@ func TestBudgetSettersDuringAbortedWipeForInstallAndPausedOps(t *testing.T) {
 		require.Equal(t, wantOverlay, sh.adapter.staging.maxOverlayBytes.Load())
 	})
 }
+
+// a record has a WAL LSN before it is in the overlay, and lastLSN goes up
+// only at the overlay insert.  a smaller cap must not apply to that record,
+// so the shrink barrier must cover the WAL staged LSN.
+func TestShardShrinkArenaMaxBytesCoversWALStagedLSN(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_100_000, 0))
+	w, err := wal.Open(sim.NewSimFS(sim.NewRand(6901)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID:        69,
+		VShard:         69,
+		WAL:            w,
+		Clock:          clk,
+		Term:           1,
+		CommitTracking: true,
+		DeferApply:     true,
+		ArenaMaxBytes:  64 << 10,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sh.Close() })
+
+	// a stage that has its WAL LSN and did not insert into the overlay.
+	st, err := sh.Stage([]byte("staged-not-in-overlay"))
+	require.NoError(t, err)
+	tbl := sh.Table()
+	require.Less(t, tbl.lastLSN.Load(), st.LSN)
+
+	sh.SetArenaMaxBytes(4 << 10)
+	require.GreaterOrEqual(t, tbl.arenaShrinkBarrierLSN.Load(), st.LSN)
+
+	// a larger cap does not move the barrier.
+	before := tbl.arenaShrinkBarrierLSN.Load()
+	st2, err := sh.Stage([]byte("staged-after-shrink"))
+	require.NoError(t, err)
+	sh.SetArenaMaxBytes(64 << 10)
+	require.Equal(t, before, tbl.arenaShrinkBarrierLSN.Load())
+	require.Less(t, before, st2.LSN)
+}

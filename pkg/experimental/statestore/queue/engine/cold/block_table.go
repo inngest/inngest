@@ -1099,20 +1099,19 @@ func (s *ODirectFIFOWheelStore) finishPendingFreeAfterIOLocked(meta *BlockMeta) 
 	s.maybeRecycleDeferredLocked(meta)
 }
 
-// freeBlockLocked logically frees blockID and physically recycles it immediately
-// if PinnedCount == 0 && ReadPins == 0 && not pinned by the current/next 0x13
-// checkpoint. When deferUntilCkpt is true for a data block, physical recycling
-// is deferred until a durable 0x13 checkpoint supersedes the current/in-flight
-// checkpoint sequence for meta.VShard.
-// Returns true if the block transitioned from live to dead.
-func (s *ODirectFIFOWheelStore) freeBlockLocked(blockID uint32, deferUntilCkpt bool) bool {
+// markBlockFreeLocked frees blockID in memory and leaves its data on disk.
+// with deferUntilCkpt a data block keeps its data until a durable 0x13
+// checkpoint after the current or in-flight one.  it returns the meta if the
+// block went from live to dead, and nil if not.  maybeRecycleDeferredLocked
+// removes the data.
+func (s *ODirectFIFOWheelStore) markBlockFreeLocked(blockID uint32, deferUntilCkpt bool) *BlockMeta {
 	meta, ok := s.blocks[blockID]
 	if !ok ||
 		meta.State == BlockStateFree ||
 		meta.State == BlockStatePendingRecycle ||
 		meta.State == BlockStateAllocating ||
 		meta.State == BlockStateRecycling {
-		return false
+		return nil
 	}
 	// Never transition an active 0x11 shared block or an active 0x10/0x12 dedicated
 	// block to PendingRecycle while off-lock write/sync/seal I/O is in flight;
@@ -1123,7 +1122,7 @@ func (s *ODirectFIFOWheelStore) freeBlockLocked(blockID uint32, deferUntilCkpt b
 		if deferUntilCkpt {
 			meta.pendingFreeDeferCkpt = true
 		}
-		return false
+		return nil
 	}
 	// If this was an active 0x11 writer, detach it.
 	if meta.BlockType == BlockTypeFIFOSharedSlab {
@@ -1158,10 +1157,21 @@ func (s *ODirectFIFOWheelStore) freeBlockLocked(blockID uint32, deferUntilCkpt b
 		meta.Slots[i] = nil
 	}
 	meta.State = BlockStatePendingRecycle
+	return meta
+}
 
-	if meta.PinnedCount == 0 && meta.ReadPins == 0 && !s.isCheckpointPinnedLocked(meta) {
-		s.recycleBlockLocked(meta)
+// freeBlockLocked logically frees blockID and physically recycles it immediately
+// if PinnedCount == 0 && ReadPins == 0 && not pinned by the current/next 0x13
+// checkpoint. When deferUntilCkpt is true for a data block, physical recycling
+// is deferred until a durable 0x13 checkpoint supersedes the current/in-flight
+// checkpoint sequence for meta.VShard.
+// Returns true if the block transitioned from live to dead.
+func (s *ODirectFIFOWheelStore) freeBlockLocked(blockID uint32, deferUntilCkpt bool) bool {
+	meta := s.markBlockFreeLocked(blockID, deferUntilCkpt)
+	if meta == nil {
+		return false
 	}
+	s.maybeRecycleDeferredLocked(meta)
 	return true
 }
 

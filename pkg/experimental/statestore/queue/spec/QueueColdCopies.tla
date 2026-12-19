@@ -25,6 +25,40 @@
  *        and uncommitted MarkDeleted markers.
  *      - Crash after 0x13 (before DrainIdxDeletes) preserves durable
  *        MarkDeleted markers, preventing resurrection of popped+acked items.
+ *   6. physical block recycle.  a freed block keeps its data on disk until the
+ *      cold store commits a checkpoint with seq >= RecycleAfterCkptSeq of the
+ *      block (cold/block_table.go:1120-1129 and :1031).  RecycleBlock removes
+ *      the data, and a crash after it cannot read the block again.
+ *   7. CkptOffColdGate (the 0x13 write runs with coldGateMu unlocked).  TRUE
+ *      is the runtime checkpoint and Table.SpillAndCheckpoint.  FALSE is the
+ *      snapshot pin in shard.go, which keeps coldGateMu locked, so Checkpoint
+ *      is one step.
+ *      TRUE splits it into three steps, and every other action can run
+ *      between them.
+ *        CheckpointCut     with coldGateMu locked.  copies st (pop offsets,
+ *                          tombstones, sup), raises curEpoch so later spills
+ *                          and retirements use a newer epoch
+ *                          (cutCheckpointUnderColdGateLocked), and raises
+ *                          ckptAllocSeq so a block freed later waits for the
+ *                          next checkpoint.
+ *        CheckpointWrite   with coldGateMu unlocked.  the 0x13 footer is
+ *                          durable (checkpointCut.Write in cold/checkpoint.go).  a crash
+ *                          after this step restarts from the copy.
+ *        CheckpointCommit  with coldGateMu locked again.  sets committedEpoch
+ *                          and the cold store ckptSeq from the values of the
+ *                          cut (commitCheckpointUnderColdGateLocked,
+ *                          checkpointCut.Commit in cold/checkpoint.go).
+ *
+ * Go mapping for the split.
+ *   cut raises curEpoch      VERIFIED cutCheckpointUnderColdGateLocked
+ *   cut raises ckptAllocSeq  VERIFIED cutCheckpointLocked in cold/checkpoint.go
+ *   needSeq of a freed block VERIFIED cold/block_table.go:1120-1129
+ *   recycle waits for seq    VERIFIED cold/block_table.go:1026-1037
+ *   recycle after commit     VERIFIED checkpointCut.Recycle runs after the Table
+ *                            unlocks coldGateMu (writeAndCommitCheckpoint)
+ *   commit epoch             VERIFIED commitCheckpointUnderColdGateLocked uses
+ *                            the cutEpoch of the cut
+ *   drains wait for commit   VERIFIED idx_delete_drain.go:207-213
  *
  * Model check with everystate:
  *   everystate -workers auto -deadlock -config QueueColdCopies.cfg QueueColdCopies.tla
@@ -58,7 +92,12 @@ CONSTANTS
   BugCrashForgetsAbortedEpochs,
   BugDeleteKeysIgnoresMaxMutLSN,
   BugCrashKeepsPostCheckpointCold,
-  BugMarkDeletedBatchOverwrite
+  BugMarkDeletedBatchOverwrite,
+  CkptOffColdGate,          \* the 0x13 write runs with coldGateMu unlocked (FALSE is the snapshot pin)
+  BugCutKeepsSpillEpoch,    \* CkptOffColdGate: the cut does not raise curEpoch
+  BugCommitUsesLiveEpoch,   \* CkptOffColdGate: the commit reads curEpoch again, not the epoch of the cut
+  BugAllocSeqAtWrite,       \* CkptOffColdGate: ckptAllocSeq is raised at the write, not at the cut
+  BugCommitBeforeFooter     \* CkptOffColdGate: the commit can run before the 0x13 footer is durable
 
 VARIABLES
   lsn,
@@ -69,9 +108,17 @@ VARIABLES
   st,
   ckpt,
   idxRecs,
-  maxWrittenEp
+  maxWrittenEp,
+  cp,        \* the checkpoint between CheckpointCut and CheckpointCommit
+  allocSeq,  \* cold store ckptAllocSeq
+  comSeq,    \* cold store ckptSeq in memory.  RecycleBlock compares to it
+  durSeq,    \* seq of the durable 0x13.  a restart sets ckptSeq to it
+  needSeq,   \* RecycleAfterCkptSeq of each freed block, 0 = no wait
+  recycled   \* blocks whose data is gone from disk
 
-vars == <<lsn, wal, rp, ckpts, crashes, st, ckpt, idxRecs, maxWrittenEp>>
+seqVars == <<cp, allocSeq, comSeq, durSeq, needSeq, recycled>>
+
+vars == <<lsn, wal, rp, ckpts, crashes, st, ckpt, idxRecs, maxWrittenEp, seqVars>>
 
 Blocks == FifoBlocks \cup WheelBlocks
 NoBlock == 0
@@ -84,6 +131,16 @@ ValidDues ==
 DefaultDue == IF FifoBlocks /= {} THEN "Now" ELSE "Later"
 
 Max(a, b) == IF a >= b THEN a ELSE b
+
+Unlimited == MaxLSN + 2
+MinOf(S) == CHOOSE x \in S : \A y \in S : x <= y
+
+\* lowest LSN of the unread copies in cold storage.  the Table reads it at the
+\* cut and stores it as ckptTombSafeLSN when the checkpoint commits
+\* (cutCheckpointUnderColdGateLocked, commitCheckpointUnderColdGateLocked).
+ColdSafeLSN(s) ==
+  LET lsns == UNION {{c[2] : c \in s.slots[b]} : b \in {b \in Blocks : ~s.freed[b]}}
+  IN IF lsns = {} THEN Unlimited ELSE MinOf(lsns)
 
 -----------------------------------------------------------------------------
 \* ColdIndex MVCC-epoch helpers (mirrors PebbleColdIndex / MemColdIndex + Table).
@@ -187,6 +244,17 @@ EmptyState == [
   logicalMut     |-> [i \in Items |-> 0]
 ]
 
+NoCut == [active    |-> FALSE,
+          written   |-> FALSE,
+          committed |-> FALSE,
+          stale     |-> FALSE,
+          s         |-> EmptyState,
+          ep        |-> 0,
+          lsn       |-> 0,
+          walLen    |-> 0,
+          seq       |-> 0,
+          tombSafe  |-> 0]
+
 Init ==
   /\ lsn = 0
   /\ wal = <<>>
@@ -197,9 +265,23 @@ Init ==
   /\ ckpt = EmptyState
   /\ idxRecs = {}
   /\ maxWrittenEp = 0
+  /\ cp = NoCut
+  /\ allocSeq = 0
+  /\ comSeq = 0
+  /\ durSeq = 0
+  /\ needSeq = [b \in Blocks |-> 0]
+  /\ recycled = [b \in Blocks |-> FALSE]
 
 \* Leader, spill, pop, trim, checkpoint, and drain actions run only after replay.
 Running == rp = Len(wal)
+
+\* the part of a cold step that changes the seq variables.  a block freed in
+\* this step waits for the checkpoint after the next cut
+\* (cold/block_table.go:1120-1129).
+FreeSeqStep ==
+  /\ needSeq' = [b \in Blocks |-> IF ~st.freed[b] /\ st'.freed[b]
+                                  THEN allocSeq + 1 ELSE needSeq[b]]
+  /\ UNCHANGED <<cp, allocSeq, comSeq, durSeq, recycled>>
 
 -----------------------------------------------------------------------------
 \* Shared block decrement and WAL apply transforms.
@@ -275,6 +357,7 @@ Log(r) ==
              /\ rp' = 0
      /\ lsn' = r.lsn
      /\ st' = s1
+     /\ FreeSeqStep
      /\ UNCHANGED <<ckpts, crashes, ckpt, idxRecs, maxWrittenEp>>
 
 Enqueue(i, d) ==
@@ -320,6 +403,7 @@ Spill(i, b) ==
         /\ idxRecs' = recs1
         /\ maxWrittenEp' = Max(maxWrittenEp, st.curEpoch)
         /\ st' = WithIdxView(s1, recs1)
+        /\ FreeSeqStep
         /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt>>
 
 \* ConsumeCopy models reading one physical copy c = <<item, mutLSN>> from block b
@@ -331,7 +415,9 @@ Spill(i, b) ==
 \*     volatile pendingIdxDeletes + curEpoch = retireEpoch + 1.
 \* the Table raises curEpoch at every retirement.  this model lets retirements
 \* in a row share one epoch, which gives the same states with fewer epochs.  a
-\* module that also models a reader with an old epoch must turn it off.
+\* module that also models a reader with an old epoch must turn it off.  a
+\* retirement never shares the epoch of a cut in flight, because the Table
+\* gives it a newer one.
 MergeRetireEpochs == TRUE
 
 ConsumeCopy(b, c, promoteIfLive, ignoreSuperseded, newDue) ==
@@ -353,6 +439,7 @@ ConsumeCopy(b, c, promoteIfLive, ignoreSuperseded, newDue) ==
         /\ (st.curEpoch - 1) \notin st.aborted
         /\ ~\E r \in idxRecs : r.ep >= st.curEpoch
         /\ ~\E r \in idxRecs : r.item = i /\ r.ep = st.curEpoch - 1 /\ r.kind = "Put"
+        /\ ~(cp.active /\ st.curEpoch - 1 <= cp.ep)
       retireEp == IF canReuseRetireEp THEN st.curEpoch - 1 ELSE st.curEpoch + 1
       nextCurEp == IF canReuseRetireEp THEN st.curEpoch ELSE retireEp + 1
       recs1 ==
@@ -374,6 +461,7 @@ ConsumeCopy(b, c, promoteIfLive, ignoreSuperseded, newDue) ==
   IN /\ idxRecs' = recs1
      /\ maxWrittenEp' = maxW1
      /\ st' = WithIdxView(s3, recs1)
+     /\ FreeSeqStep
      /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt>>
 
 \* PopFIFO for pointer p consumes one unread copy from a FIFO block.
@@ -417,17 +505,25 @@ TrimDeadWheel(b) ==
 \* ColdIndex (including MarkDeleted markers <= cutEp), and commits 0x13.
 \* Post-0x13 DrainIdxDeletes runs as separate steps so a crash between 0x13
 \* commit and any DeleteKeys call is explicitly explored.
-Checkpoint ==
+CkptWanted ==
   /\ Running
   /\ ckpts < MaxCheckpoints
   /\ \/ wal /= <<>>
      \/ \E p \in st.pendDel : p[1] > st.committedEpoch
      \/ \E r \in idxRecs : r.ep > st.committedEpoch
+
+\* the state a restart reads from the 0x13 of a cut taken now.
+CutState(cutEp) ==
+  [st EXCEPT
+    !.curEpoch = cutEp + 1,
+    !.committedEpoch = cutEp,
+    !.pendDel = {}]
+
+Checkpoint ==
+  /\ ~CkptOffColdGate
+  /\ CkptWanted
   /\ LET cutEp == st.curEpoch
-         sCkpt == [st EXCEPT
-                    !.curEpoch = cutEp + 1,
-                    !.committedEpoch = cutEp,
-                    !.pendDel = {}]
+         sCkpt == CutState(cutEp)
          sRun  == [st EXCEPT
                     !.curEpoch = cutEp + 1,
                     !.committedEpoch = cutEp]
@@ -436,7 +532,86 @@ Checkpoint ==
         /\ st' = WithIdxView(sRun, idxRecs)
         /\ wal' = <<>>
         /\ rp' = 0
-        /\ UNCHANGED <<lsn, crashes, idxRecs, maxWrittenEp>>
+        /\ allocSeq' = allocSeq + 1
+        /\ comSeq' = allocSeq + 1
+        /\ durSeq' = allocSeq + 1
+        /\ UNCHANGED <<lsn, crashes, idxRecs, maxWrittenEp, cp, needSeq, recycled>>
+
+\* CheckpointCut runs with coldGateMu locked.  it copies st at this point (the
+\* pop offsets, tombstones and sup of the cut), raises curEpoch so later
+\* spills and retirements use a newer epoch, and raises ckptAllocSeq.
+\* BugCutKeepsSpillEpoch leaves curEpoch.  BugAllocSeqAtWrite leaves
+\* ckptAllocSeq until the write.
+CheckpointCut ==
+  /\ CkptOffColdGate
+  /\ ~cp.active
+  /\ CkptWanted
+  /\ LET cutEp == st.curEpoch
+     IN /\ cp' = [NoCut EXCEPT
+                    !.active   = TRUE,
+                    !.s        = CutState(cutEp),
+                    !.ep       = cutEp,
+                    !.lsn      = lsn,
+                    !.walLen   = Len(wal),
+                    !.seq      = allocSeq + 1,
+                    !.tombSafe = ColdSafeLSN(st)]
+        /\ ckpts' = ckpts + 1
+        /\ st' = IF BugCutKeepsSpillEpoch THEN st
+                 ELSE WithIdxView([st EXCEPT !.curEpoch = cutEp + 1], idxRecs)
+        /\ allocSeq' = IF BugAllocSeqAtWrite THEN allocSeq ELSE allocSeq + 1
+        /\ UNCHANGED <<lsn, wal, rp, crashes, ckpt, idxRecs, maxWrittenEp,
+                       comSeq, durSeq, needSeq, recycled>>
+
+\* CheckpointWrite runs with coldGateMu unlocked.  the 0x13 footer of the cut
+\* is durable, so a restart reads the cut and replays only the WAL records
+\* logged after it.  the in-memory state does not change.
+CheckpointWriteWith(applies) ==
+  /\ cp.active /\ ~cp.written
+  /\ IF applies
+     THEN /\ ckpt' = IF crashes < MaxCrashes THEN WithIdxView(cp.s, idxRecs) ELSE EmptyState
+          /\ wal' = IF crashes < MaxCrashes THEN SubSeq(wal, cp.walLen + 1, Len(wal)) ELSE <<>>
+          /\ rp' = IF crashes < MaxCrashes THEN rp - cp.walLen ELSE 0
+          /\ durSeq' = cp.seq
+          /\ allocSeq' = IF BugAllocSeqAtWrite THEN Max(allocSeq, cp.seq) ELSE allocSeq
+          /\ cp' = IF cp.committed THEN NoCut ELSE [cp EXCEPT !.written = TRUE]
+     ELSE /\ cp' = NoCut
+          /\ UNCHANGED <<ckpt, wal, rp, durSeq, allocSeq>>
+  /\ UNCHANGED <<lsn, ckpts, crashes, st, idxRecs, maxWrittenEp, comSeq,
+                 needSeq, recycled>>
+
+CheckpointWrite == CheckpointWriteWith(TRUE)
+
+\* CheckpointCommit runs with coldGateMu locked again.  it sets committedEpoch
+\* and the cold store ckptSeq from the cut, never from the live state.
+\* epochOK and seqOK say whether each effect runs.  BugCommitUsesLiveEpoch
+\* reads curEpoch again.  BugCommitBeforeFooter lets the commit run before the
+\* footer is durable.
+CheckpointCommitWith(epochOK, seqOK) ==
+  /\ cp.active /\ ~cp.committed
+  /\ (cp.written \/ BugCommitBeforeFooter)
+  /\ LET ep == IF BugCommitUsesLiveEpoch THEN st.curEpoch - 1 ELSE cp.ep
+     IN st' = IF epochOK /\ ep > st.committedEpoch
+              THEN WithIdxView([st EXCEPT !.committedEpoch = ep], idxRecs)
+              ELSE st
+  /\ comSeq' = IF seqOK THEN Max(comSeq, cp.seq) ELSE comSeq
+  /\ cp' = IF cp.written THEN NoCut ELSE [cp EXCEPT !.committed = TRUE]
+  /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt, idxRecs, maxWrittenEp,
+                 allocSeq, durSeq, needSeq, recycled>>
+
+CheckpointCommit == CheckpointCommitWith(TRUE, TRUE)
+
+\* RecycleBlock reuses a freed block once the cold store committed a
+\* checkpoint with seq >= its RecycleAfterCkptSeq.  after the last crash the
+\* data on disk is not read again, so the step is left out.  the checkpoint
+\* recycles with coldGateMu unlocked (checkpointCut.Recycle in
+\* cold/checkpoint.go), and the step needs no lock.
+RecycleBlock(b) ==
+  /\ crashes < MaxCrashes
+  /\ st.freed[b] /\ ~recycled[b]
+  /\ comSeq >= needSeq[b]
+  /\ recycled' = [recycled EXCEPT ![b] = TRUE]
+  /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, st, ckpt, idxRecs, maxWrittenEp,
+                 cp, allocSeq, comSeq, durSeq, needSeq>>
 
 \* DeleteDueIdx models the physical deletes of drainPendingIdxDeletes in
 \* idx_delete_drain.go.  it removes the ColdIndex records of the queued keys in
@@ -449,6 +624,7 @@ DeleteDueIdx(due) ==
       s1 == [st EXCEPT !.pendDel = @ \ due]
   IN /\ idxRecs' = recs1
      /\ st' = WithIdxView(s1, recs1)
+     /\ FreeSeqStep
      /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt, maxWrittenEp>>
 
 \* DrainIdxDeletes is one delete step.  the Table unlocks coldGateMu after each
@@ -493,17 +669,31 @@ CrashWith(recs, maxEp, pend) ==
                !.curEpoch = nextEp,
                !.aborted = newAborted,
                !.pendDel = pend]
+         \* a recycled block has lost its data, so the copies the 0x13 lists in
+         \* it are gone.  in the clean design the 0x13 lists no copy there.
+         onDisk == [base EXCEPT !.slots = [b \in Blocks |->
+                      IF recycled[b] THEN {} ELSE base.slots[b]]]
      IN /\ crashes' = crashes + 1
         /\ ckpt' = IF crashes + 1 < MaxCrashes THEN ckpt ELSE EmptyState
-        /\ st' = WithIdxView(base, recs)
+        /\ st' = WithIdxView(onDisk, recs)
         /\ rp' = 0
         /\ idxRecs' = recs
         /\ maxWrittenEp' = maxEp
         /\ UNCHANGED <<lsn, wal, ckpts>>
 
+\* a restart drops the checkpoint in flight.  the cold store sets ckptSeq and
+\* ckptAllocSeq to the seq of the 0x13 it reads (cold/recovery.go:410-412).
+CrashSeqStep ==
+  /\ cp' = NoCut
+  /\ allocSeq' = durSeq
+  /\ comSeq' = durSeq
+  /\ needSeq' = [b \in Blocks |-> 0]
+  /\ UNCHANGED <<durSeq, recycled>>
+
 Crash ==
   /\ crashes < MaxCrashes
   /\ CrashWith(idxRecs, maxWrittenEp, {})
+  /\ CrashSeqStep
 
 Replay ==
   /\ rp < Len(wal)
@@ -515,6 +705,7 @@ Replay ==
                 /\ rp' = 0
            ELSE /\ rp' = rp + 1
                 /\ UNCHANGED wal
+        /\ FreeSeqStep
         /\ UNCHANGED <<lsn, ckpts, crashes, ckpt, idxRecs, maxWrittenEp>>
 
 Next ==
@@ -526,6 +717,10 @@ Next ==
   \/ \E p \in Pointers, b \in FifoBlocks : TrimDeadHead(p, b)
   \/ \E b \in WheelBlocks : TrimDeadWheel(b)
   \/ Checkpoint
+  \/ CheckpointCut
+  \/ CheckpointWrite
+  \/ CheckpointCommit
+  \/ \E b \in Blocks : RecycleBlock(b)
   \/ DrainIdxDeletes
   \/ Crash
   \/ Replay
@@ -549,6 +744,7 @@ RepairHint(b, c, checkVersion) ==
         /\ idxRecs' = recs
         /\ maxWrittenEp' = ep
         /\ st' = WithIdxView(updated, recs)
+        /\ FreeSeqStep
         /\ UNCHANGED <<lsn, wal, rp, ckpts, crashes, ckpt>>
 
 NextWithRepair(checkVersion) ==

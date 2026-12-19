@@ -1016,6 +1016,7 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	//    still references live cold items, runs, or pending finalizes, and abort
 	//    through max(curEpoch, maxStagedEpoch) so failed staged epochs stay invisible.
 	if dropLSN := t.unscrubbedDropLSN.Load(); dropLSN > 0 &&
+		t.ckptCutPending == 0 &&
 		t.ckptColdItemCount == 0 &&
 		t.coldItemCount.Load() == 0 &&
 		(t.cold == nil || t.cold.Stats().LiveItems == 0) &&

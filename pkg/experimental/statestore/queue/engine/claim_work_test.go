@@ -1177,3 +1177,111 @@ func TestClaimWork_ConcurrentWaitersWakeOneIfDueNoLostWakeup(t *testing.T) {
 		}
 	})
 }
+
+func TestClaimWorkReplayRecordEvictsFromHead(t *testing.T) {
+	var owner [16]byte
+	owner[0] = 0x42
+	nowMS := int64(10_000)
+	key := func(seq uint64) ClaimWorkNonceKey {
+		return ClaimWorkNonceKey{
+			OwnerID: owner,
+			Seq:     seq,
+		}
+	}
+	resp := func(seq uint64) queue.ClaimWorkResp {
+		return queue.ClaimWorkResp{
+			Items: []queue.ClaimedItem{{
+				ItemID:     []byte(fmt.Sprintf("item-%04d", seq)),
+				LeaseToken: seq,
+			}},
+		}
+	}
+	requirePresent := func(t *testing.T, c *ClaimWorkReplayCache, atMS int64, present []uint64, absent []uint64) {
+		t.Helper()
+		for _, seq := range present {
+			if _, ok := c.Lookup(key(seq), atMS); !ok {
+				t.Fatalf("seq %d missing, want present", seq)
+			}
+		}
+		for _, seq := range absent {
+			if _, ok := c.Lookup(key(seq), atMS); ok {
+				t.Fatalf("seq %d present, want evicted", seq)
+			}
+		}
+	}
+
+	t.Run("entry cap evicts oldest first", func(t *testing.T) {
+		c := NewClaimWorkReplayCache(4)
+		for seq := uint64(1); seq <= 6; seq++ {
+			c.Record(key(seq), resp(seq), nowMS+10_000, nowMS)
+		}
+		if c.Len() != 4 {
+			t.Fatalf("Len() = %d, want 4", c.Len())
+		}
+		requirePresent(t, c, nowMS, []uint64{3, 4, 5, 6}, []uint64{1, 2})
+	})
+
+	t.Run("re-record moves entry to newest", func(t *testing.T) {
+		c := NewClaimWorkReplayCache(3)
+		for seq := uint64(1); seq <= 3; seq++ {
+			c.Record(key(seq), resp(seq), nowMS+10_000, nowMS)
+		}
+		c.Record(key(1), resp(1), nowMS+10_000, nowMS)
+		c.Record(key(4), resp(4), nowMS+10_000, nowMS)
+		requirePresent(t, c, nowMS, []uint64{1, 3, 4}, []uint64{2})
+	})
+
+	t.Run("byte cap evicts oldest first", func(t *testing.T) {
+		entryBytes := estimateClaimWorkRespBytes(resp(1))
+		c := NewClaimWorkReplayCache(100)
+		c.maxBytes = 3 * entryBytes
+		for seq := uint64(1); seq <= 5; seq++ {
+			c.Record(key(seq), resp(seq), nowMS+10_000, nowMS)
+		}
+		if c.Len() != 3 || c.TotalBytes() != 3*entryBytes {
+			t.Fatalf("Len()=%d TotalBytes()=%d, want 3 and %d", c.Len(), c.TotalBytes(), 3*entryBytes)
+		}
+		requirePresent(t, c, nowMS, []uint64{3, 4, 5}, []uint64{1, 2})
+	})
+
+	t.Run("expired head is evicted before live entries", func(t *testing.T) {
+		c := NewClaimWorkReplayCache(3)
+		c.Record(key(1), resp(1), nowMS+500, nowMS)
+		c.Record(key(2), resp(2), nowMS+10_000, nowMS)
+		c.Record(key(3), resp(3), nowMS+10_000, nowMS)
+		// at nowMS+400 seq 1 has 100ms left, which is below minRemainingMS.
+		later := nowMS + 400
+		c.Record(key(4), resp(4), later+10_000, later)
+		if c.Len() != 3 {
+			t.Fatalf("Len() = %d, want 3", c.Len())
+		}
+		requirePresent(t, c, later, []uint64{2, 3, 4}, []uint64{1})
+	})
+}
+
+func BenchmarkClaimWorkReplayRecordAtCap(b *testing.B) {
+	c := NewClaimWorkReplayCache(0)
+	var owner [16]byte
+	owner[0] = 0x7f
+	nowMS := int64(10_000)
+	resp := queue.ClaimWorkResp{
+		Items: []queue.ClaimedItem{{
+			ItemID:     []byte("item-bench"),
+			LeaseToken: 1,
+			Payload:    []byte("payload"),
+		}},
+	}
+	seq := uint64(0)
+	for ; seq < uint64(queue.DefaultClaimWorkReplayMaxEntries); seq++ {
+		c.Record(ClaimWorkNonceKey{OwnerID: owner, Seq: seq}, resp, nowMS+60_000, nowMS)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		seq++
+		c.Record(ClaimWorkNonceKey{OwnerID: owner, Seq: seq}, resp, nowMS+60_000, nowMS)
+	}
+	if c.Len() != queue.DefaultClaimWorkReplayMaxEntries {
+		b.Fatalf("Len() = %d, want %d", c.Len(), queue.DefaultClaimWorkReplayMaxEntries)
+	}
+}

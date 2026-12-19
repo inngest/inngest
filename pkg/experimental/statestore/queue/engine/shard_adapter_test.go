@@ -841,7 +841,7 @@ func TestQueueShardAdapterMaxPersistedLSNWithoutAllocations(t *testing.T) {
 	for name, store := range map[string]coldqueue.ColdQueueStore{"cold": cold, "fake": newFakeColdQueueStore()} {
 		t.Run(name, func(t *testing.T) {
 			adapter := NewShardEngineAdapter(ShardEngineAdapterConfig{ShardID: 1, VShard: 1, Clock: clk, Cold: store})
-			require.NoError(t, store.WriteCheckpoint(t.Context(), 1, coldqueue.CheckpointData{
+			require.NoError(t, writeColdCheckpoint(t.Context(), store, 1, coldqueue.CheckpointData{
 				CheckpointLSN:      42,
 				PersistedCommitLSN: 42,
 				Payload:            []byte("checkpoint"),

@@ -251,6 +251,7 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		},
 	})
 	s.adapter = adapter
+	adapter.logBridge.syncApply = !opts.DeferApply
 
 	var pressureFn func()
 	var pressureThreshold int64
@@ -355,8 +356,14 @@ func (s *Shard) SetArenaMaxBytes(maxBytes int64) {
 	s.adapter.budgetMu.Unlock()
 	_ = s.withTablePinnedForBudget(func(tbl *Table) error {
 		s.adapter.budgetMu.Lock()
-		tbl.SetArenaMaxBytes(s.adapter.arenaMaxOverride.Load())
+		shrank := tbl.SetArenaMaxBytes(s.adapter.arenaMaxOverride.Load())
 		s.adapter.budgetMu.Unlock()
+		// a record with a WAL LSN that is not in the overlay yet reserved its
+		// arena bytes under the old cap.  without this, it can fail with
+		// ErrArenaFull when it applies.
+		if shrank {
+			tbl.raiseArenaShrinkBarrierLSN(s.rt.StagedLSN())
+		}
 		return nil
 	})
 }

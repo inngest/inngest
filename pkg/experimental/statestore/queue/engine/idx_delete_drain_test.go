@@ -28,22 +28,32 @@ type drainCheckpointStore struct {
 	afterWrite   func()
 }
 
-func (s *drainCheckpointStore) WriteCheckpoint(ctx context.Context, vshard coldqueue.VShardID, ckpt coldqueue.CheckpointData) error {
-	if s.writeErr != nil {
-		return s.writeErr
-	}
+func (s *drainCheckpointStore) CutCheckpoint(vshard coldqueue.VShardID, ckpt coldqueue.CheckpointData) (coldqueue.CheckpointWriter, error) {
 	snap, err := decodeCheckpointPayload(ckpt.Payload)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := s.hookColdStore.WriteCheckpoint(ctx, vshard, ckpt); err != nil {
-		return err
+	w, err := s.hookColdStore.CutCheckpoint(vshard, ckpt)
+	if err != nil {
+		return nil, err
 	}
-	s.durableEpoch = snap.ColdIdxCommittedEpoch
-	if s.afterWrite != nil {
-		s.afterWrite()
-	}
-	return nil
+	return ckptWriter{
+		write: func(ctx context.Context) error {
+			if s.writeErr != nil {
+				return s.writeErr
+			}
+			if err := w.Write(ctx); err != nil {
+				return err
+			}
+			s.durableEpoch = snap.ColdIdxCommittedEpoch
+			if s.afterWrite != nil {
+				s.afterWrite()
+			}
+			return nil
+		},
+		commit:  w.Commit,
+		recycle: w.Recycle,
+	}, nil
 }
 
 // drainColdIndex advances the clock for each deleted key and fails the test

@@ -289,6 +289,9 @@ type reconcileRunView struct {
 	Finalizing      bool
 	NormalJobs      uint32
 	Items           []RunTrackerSnapshotItem
+
+	// slot is the runs slab index of the run.
+	slot uint32
 }
 
 // reconcileBatch copies up to maxRuns tracked runs, and up to maxItems of
@@ -329,6 +332,7 @@ func (r *runTracker) reconcileBatch(cursor uint32, maxRuns, maxItems int) ([]rec
 				FinalizeOnEmpty: run.FinalizeOnEmpty,
 				Finalizing:      run.Finalizing,
 				NormalJobs:      run.NormalJobs,
+				slot:            slot,
 			}
 			if run.NormalJobs > 0 {
 				v.Items = make([]RunTrackerSnapshotItem, 0, min(int(run.NormalJobs), budget))
@@ -611,8 +615,48 @@ func (t *Table) jobInMemoryLive(key queue.ItemKey) bool {
 	return false
 }
 
+// jobInMemoryLiveIn reports whether the job is live in memory as a job of
+// groupID.  a job with the same key that is live under another run returns
+// false.
+func (t *Table) jobInMemoryLiveIn(key queue.ItemKey, groupID [16]byte) bool {
+	var leasedGID [16]byte
+	if t.inProg.WithEntry(key, func(e InProgEntry) { leasedGID = e.GroupID }) {
+		return leasedGID == groupID
+	}
+	t.trackerMu.Lock()
+	ref, gid, tracked := t.tracker.GetByItem(key)
+	var it inTransitColdItem
+	var inTransit bool
+	if !tracked {
+		it, inTransit = t.inTransitCold[key]
+	}
+	t.trackerMu.Unlock()
+	if tracked {
+		if gid != groupID {
+			return false
+		}
+		if !t.tombstones.HasAny() {
+			return true
+		}
+		ptr, ok := t.ptrReg.Lookup(ref.PointerHash)
+		if !ok {
+			return true
+		}
+		return !t.tombstones.IsColdItemCanceled(ptr.Scope.L4, ref.PointerHash, gid, key, ref.EnqueueLSN, ref.mutLSN())
+	}
+	if inTransit {
+		return it.Item.GroupID == groupID &&
+			!t.tombstones.IsColdItemDead(it.Pointer.Scope.L4, it.Pointer.PointerHash(), it.Item.GroupID, key, it.Item.EnqueueLSN, coldItemMutLSN(&it.Item))
+	}
+	return false
+}
+
 // jobLive reports whether the job is live in memory or in cold storage.  a
 // cold index read error is returned, never read as "missing".
+//
+// KNOWN LIMITATION: this does not check which run owns the job.  if a run
+// counts a job that is gone, and another run has a live job with the same
+// key, the count stays until that job finishes.  the first run finalizes late.
 func (t *Table) jobLive(key queue.ItemKey) (bool, error) {
 	if t.jobInMemoryLive(key) {
 		return true, nil
@@ -680,9 +724,9 @@ func encodeReconcileKeys(keys []queue.ItemKey) []byte {
 
 // applyReconcileRunLocked applies one OpReconcileRun record.  it checks the
 // condition again under cmu, so a record that a later op made stale changes
-// nothing.  it reads no cold storage, and every input comes from the record
-// or from tracked state.  the caller locks cmu.
-func (t *Table) applyReconcileRunLocked(lsn uint64, m *Mutation) error {
+// nothing.  it reads cold storage only through coldCache, which apply fills
+// before it locks cmu.  the caller locks cmu.
+func (t *Table) applyReconcileRunLocked(lsn uint64, m *Mutation, coldCache *applyColdCache) error {
 	nowMS := m.NowMS
 	if nowMS <= 0 {
 		nowMS = t.lastAppliedNowMS.Load()
@@ -723,7 +767,27 @@ func (t *Table) applyReconcileRunLocked(lsn uint64, m *Mutation) error {
 		if len(keys) == 0 {
 			return nil
 		}
-		toFinalize, removed := t.runs.reconcileDropKeys(m.GroupID, keys)
+		// an enqueue or a lease commit of a key that is already counted does not
+		// add to the count.  if one applies after the leader's check, a drop
+		// here lets the run finalize while the job is live.  every replica
+		// finds the same jobs live at this LSN, in memory or in cold storage.
+		gone := keys[:0]
+		for _, k := range keys {
+			if t.jobInMemoryLiveIn(k, m.GroupID) {
+				continue
+			}
+			if ent, _, ok := coldCache.lookupLiveItem(t, k); ok && ent.GroupID == m.GroupID {
+				continue
+			}
+			if coldCache != nil && t.coldSpillSeq.Load() != coldCache.spillSeq {
+				return errApplyColdCacheStale
+			}
+			gone = append(gone, k)
+		}
+		if len(gone) == 0 {
+			return nil
+		}
+		toFinalize, removed := t.runs.reconcileDropKeys(m.GroupID, gone)
 		t.commitFinalizeSpecsLocked(lsn, nowMS, toFinalize)
 		changed = removed > 0
 
@@ -861,6 +925,10 @@ func (t *Table) reconcilePassLocked(ctx context.Context, opts ReconcileOptions) 
 			return stats, err
 		}
 		if stats.TotalStaged() >= opts.MaxRepairs {
+			// the next pass starts at the first run this pass did not check.
+			// if the cursor moves past it, a run after runs that need repairs
+			// in every pass is never checked.
+			t.recon.runCursor = views[i].slot
 			break
 		}
 		if err := t.reconcileOneRun(ctx, &views[i], &stats); err != nil {
@@ -1789,6 +1857,12 @@ func (t *Table) reconcileAddMissingRun(ctx context.Context, v *reconcileRunView,
 // ReconcileKindAddMissing record with the jobs that are still live and still
 // not counted.  it uses the locks of reconcileDropMissing.  it does not stage
 // a job that an overlay record not yet applied removes.
+//
+// cmu stays locked from the last check until the record is staged, and the
+// pass stages nothing while a drain has records out of the overlay that it has
+// not applied.  without this, an ack that applies after the check makes the
+// record count a job that is gone, and if another run counts a job with the
+// same ItemID, that run can finalize while its job is live.
 func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st *stripe, adds []reconcileAdd, stats *ReconcileStats) error {
 	fKey := queue.FinalizeItemKey(v.GroupID)
 	unlockStripe := func() {
@@ -1852,14 +1926,23 @@ func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st
 		unlockStripe()
 		t.cmu.Unlock()
 		var coldLive []reconcileAdd
+		type coldCopy struct {
+			ent ColdIndexEntry
+			ptr queue.PointerKey
+		}
+		coldCopies := make(map[queue.ItemKey]coldCopy, len(coldCheck))
 		for _, a := range coldCheck {
-			ent, _, ok, err := t.lookupLiveColdItemErr(a.Key)
+			ent, ptr, ok, err := t.lookupLiveColdItemErr(a.Key)
 			if err != nil {
 				t.coldGateMu.Unlock()
 				return err
 			}
 			if ok && ent.GroupID == v.GroupID {
 				coldLive = append(coldLive, a)
+				coldCopies[a.Key] = coldCopy{
+					ent: ent,
+					ptr: ptr,
+				}
 			}
 		}
 		if len(confirmed) == 0 && len(coldLive) == 0 {
@@ -1877,6 +1960,9 @@ func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st
 			t.coldGateMu.Unlock()
 			return nil
 		}
+		// cmu was unlocked during the cold reads, so a record applied then
+		// can have removed a job.  coldGateMu keeps each cold copy in place.
+		// a claim moves the job to memory, and a cancel marks the copy dead.
 		allCands := append(confirmed, coldLive...)
 		reconfirmed := allCands[:0]
 		for _, a := range t.runs.notCountedUnder(v.GroupID, allCands) {
@@ -1885,15 +1971,33 @@ func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st
 					continue
 				}
 			}
-			reconfirmed = append(reconfirmed, a)
+			live := t.jobInMemoryLive(a.Key)
+			if c, ok := coldCopies[a.Key]; !live && ok {
+				live = !t.isColdIdxEntryRetired(c.ent.ItemIDHash, c.ent.SpillEpoch, c.ent.MutLSN) &&
+					!t.tombstones.IsColdItemDead(c.ptr.Scope.L4, c.ent.PointerHash, c.ent.GroupID, c.ent.ItemIDHash, c.ent.EnqueueLSN, c.ent.MutLSN)
+			}
+			if live {
+				reconfirmed = append(reconfirmed, a)
+			}
 		}
 		confirmed = reconfirmed
 	}
-	t.cmu.Unlock()
 	t.coldGateMu.Unlock()
+	if t.applyDraining {
+		unlockStripe()
+		t.cmu.Unlock()
+		return nil
+	}
+	unlockAll := func() {
+		unlockStripe()
+		t.cmu.Unlock()
+	}
+	if hook := t.addMissingBeforeStageHook.Load(); hook != nil {
+		(*hook)()
+	}
 
-	// the stripe stays locked until the record is staged.  it is unlocked
-	// before the wait for apply, which locks cmu.
+	// cmu and the stripe stay locked until the record is staged.  they are
+	// unlocked before the wait for apply, which locks cmu.
 	for attempt := 0; attempt < 2 && len(confirmed) > 0; attempt++ {
 		rec, err := t.prepareOverlayRec([]Mutation{{
 			Op:            OpReconcileRun,
@@ -1904,22 +2008,22 @@ func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st
 			Payload:       encodeReconcileAdds(confirmed),
 		}}, true)
 		if err != nil {
-			unlockStripe()
+			unlockAll()
 			return err
 		}
 		s, staged, removed, err := t.stageAddMissingLocked(rec, v.GroupID, confirmed)
 		if err != nil {
-			unlockStripe()
+			unlockAll()
 			return err
 		}
 		if staged {
-			unlockStripe()
+			unlockAll()
 			t.recon.found[ReconcileKindAddMissing].Add(1)
 			stats.Staged[ReconcileKindAddMissing]++
 			return t.finishReconcileRecord(ctx, s, rec)
 		}
 		if removed == nil {
-			unlockStripe()
+			unlockAll()
 			return nil
 		}
 		kept := confirmed[:0]
@@ -1930,13 +2034,15 @@ func (t *Table) reconcileAddMissing(ctx context.Context, v *reconcileRunView, st
 		}
 		confirmed = kept
 	}
-	unlockStripe()
+	unlockAll()
 	return nil
 }
 
-// stageAddMissingLocked stages rec under qmu unless an overlay record that is
-// not applied yet removes one of the jobs in adds.  with qmu locked no other
-// record can be staged between the overlay check and rec.  when it does not
+// stageAddMissingLocked stages rec under the write-locked qmu unless an
+// overlay record that is not applied yet removes one of the jobs in adds.
+// with qmu write-locked no other record can be staged between the overlay
+// check and rec.  the caller locks cmu and saw applyDraining false, so apply
+// has no record out of the overlay that it did not apply.  when it does not
 // stage rec it releases rec and returns the keys that the overlay removes, or
 // nil when an overlay record cancels a whole group, pointer or time range
 // that can contain the jobs.
@@ -1951,6 +2057,7 @@ func (t *Table) stageAddMissingLocked(rec *overlayRec, groupID [16]byte, adds []
 	wide := false
 	var muts []Mutation
 	t.qmu.Lock()
+	t.omu.Lock()
 	for r := t.overlayHead; r != nil && !wide; r = r.next {
 		var err error
 		muts, err = DecodeMutations(muts[:0], r.payload)
@@ -1979,6 +2086,7 @@ func (t *Table) stageAddMissingLocked(rec *overlayRec, groupID [16]byte, adds []
 			}
 		}
 	}
+	t.omu.Unlock()
 	if wide || len(removed) > 0 {
 		t.qmu.Unlock()
 		rec.refs = 1
@@ -1988,16 +2096,11 @@ func (t *Table) stageAddMissingLocked(rec *overlayRec, groupID [16]byte, adds []
 		}
 		return Staged{}, false, removed, nil
 	}
-	s, err := t.stageRecord(rec.payload, true)
+	s, err := t.stageOrderedWithAdmission(rec, true, nil)
+	t.qmu.Unlock()
 	if err != nil {
-		t.qmu.Unlock()
-		rec.refs = 1
-		t.releaseOverlayRec(rec)
 		return Staged{}, false, nil, err
 	}
-	rec.lsn = s.LSN
-	t.enqueueOverlayLocked(rec)
-	t.qmu.Unlock()
 	return s, true, nil, nil
 }
 

@@ -2932,9 +2932,31 @@ func (r *runTracker) hydrateEvictedRunsWithPending(runs []ColdRunMeta, keepPendi
 		if m.HasSingleton {
 			r.allocLockLocked(singletonLockKey{ScopeL4: m.Scope.L4, KeyHash: m.SingletonKey}, rIdx)
 		}
+		skipped := false
 		for j := range m.Items {
 			it := &m.Items[j]
+			// a job with this key that another run counts was enqueued after
+			// the run left memory, so the cold count is false.  if the job
+			// moves to this run, the other run can finalize while its job is
+			// live.
+			if existingIdx, ok := r.itemToIdx[it.ItemIDHash]; ok && r.itemAt(existingIdx).RunIdx != rIdx {
+				if r.onCorrupt != nil {
+					r.onCorrupt(RunTrackerAnomalyCrossRunAdd, m.GroupID, fmt.Errorf("job %x of cold run %x is counted under run %x", it.ItemIDHash, m.GroupID, r.runAt(r.itemAt(existingIdx).RunIdx).GroupID))
+				}
+				skipped = true
+				continue
+			}
 			r.addItemLocked(rIdx, it.ItemIDHash, it.PointerHash)
+		}
+		// a run with no jobs left releases its singleton lock.  a FinalizeOnEmpty
+		// run stays tracked with no F, and the reconcile pass enqueues its F.
+		if run := r.runAt(rIdx); skipped && run.NormalJobs == 0 {
+			if run.LockIdx != 0 {
+				r.releaseLockOnlyLocked(rIdx)
+			}
+			if !run.Finalizing && !run.FinalizeOnEmpty {
+				r.freeRunLocked(rIdx)
+			}
 		}
 		r.evictedDigest.sub(coldRunDigest(m))
 		r.evictedRunCount--
