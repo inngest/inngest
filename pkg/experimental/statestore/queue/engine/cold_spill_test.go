@@ -71,6 +71,14 @@ func TestRequeueLastMutLSNSafeSpill_SnapshotLSN_And_TruncateFloor(t *testing.T) 
 		if err != nil || len(cx.Items) != 1 || string(cx.Items[0].ItemID) != "x" || string(cx.Items[0].Payload) != "v1" {
 			t.Fatalf("Claim x(v1): %+v err=%v", cx.Items, err)
 		}
+		// Enqueue "b" (AtMS = now+5) BEFORE Requeue so that when Requeue(v2)
+		// runs next (with AutoPersist=false), Requeue(v2)'s own LSN is NOT
+		// piggybacked as a prior committed LSN by a subsequent WAL append!
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr, ItemID: []byte("b"), GroupID: gid, AtMS: now + 5, Payload: []byte("pb"),
+		}); err != nil {
+			t.Fatalf("Enqueue b: %v", err)
+		}
 		if err := tbl.Requeue(ctx, queue.RequeueReq{
 			ItemIDHash:     cx.Items[0].ItemIDHash,
 			LeaseToken:     cx.Items[0].LeaseToken,
@@ -81,30 +89,41 @@ func TestRequeueLastMutLSNSafeSpill_SnapshotLSN_And_TruncateFloor(t *testing.T) 
 			t.Fatalf("Requeue x(v2): %v", err)
 		}
 
-		// Enqueue "b" (AtMS = now+5 < x's AtMS=now+50) so hw.Len()==2 > K_hot=1,
-		// triggering maybeSpillPointer. Because x.LastMutLSN > persistedCommitLSN (2),
-		// x MUST NOT spill to cold yet!
-		rb, err := tbl.Enqueue(ctx, queue.EnqueueReq{
-			Pointer: ptr, ItemID: []byte("b"), GroupID: gid, AtMS: now + 5, Payload: []byte("pb"),
-		})
-		if err != nil {
-			t.Fatalf("Enqueue b: %v", err)
+		// Now hw.Len()==2 with "b" (now+5, LSN 6 <= PersistedCommitLSN 6) ahead
+		// of "x" (now+50, LSN 7 > PersistedCommitLSN 6). Even forcing kHot=0
+		// spill MUST keep unpersisted x(v2) hot while allowing persisted "b" to
+		// spill.
+		if err := tbl.spillPointerUpTo(ptr, 0, tbl.Stats().PersistedCommitLSN); err != nil {
+			t.Fatalf("spillPointerUpTo(persisted): %v", err)
 		}
 		tbl.DrainAsyncSpills()
-		if tbl.Stats().ColdItemCount != 0 {
-			t.Fatalf("unpersisted Requeue(v2) illegally spilled to cold! stats=%+v", tbl.Stats())
+		stats := tbl.Stats()
+		if stats.PersistedCommitLSN >= stats.CommittedLSN {
+			t.Fatalf("precondition failed: expected Requeue LSN unpersisted, stats=%+v", stats)
+		}
+		if stats.HotItemCount != 1 {
+			t.Fatalf("unpersisted Requeue(v2) illegally spilled to cold! stats=%+v", stats)
+		}
+		st := tbl.stripeOf(ptr)
+		st.mu.Lock()
+		xStillHot := st.ptrs[ptr].hw.HasID(cx.Items[0].ItemIDHash)
+		st.mu.Unlock()
+		if !xStillHot {
+			t.Fatalf("expected unpersisted x(v2) to remain hot in head window, stats=%+v", stats)
 		}
 
-		// 3. Now persist up to rb.LSN, spill x("v2", LastMutLSN=requeueLSN) to cold,
+		// 3. Now persist up to Requeue's LSN, spill x("v2", LastMutLSN=requeueLSN) to cold,
 		//    AND deliberately inject a stale cold copy of x("v1", LastMutLSN=rx.LSN)
 		//    ahead of it in LanePriority (simulating an old cold copy from an unconsumed
 		//    block!). Claiming x MUST discard stale "v1" and return "v2", both live
 		//    and after crash recovery!
-		if err := env.sh.PersistCommit(rb.LSN); err != nil {
-			t.Fatalf("PersistCommit(rb): %v", err)
+		if err := env.sh.PersistCommit(stats.CommittedLSN); err != nil {
+			t.Fatalf("PersistCommit(requeue): %v", err)
 		}
-		tbl.maybeSpillPointer(ptr)
-		if tbl.Stats().ColdItemCount != 1 {
+		if err := tbl.spillPointerUpTo(ptr, 0, stats.CommittedLSN); err != nil {
+			t.Fatalf("spillPointerUpTo(committed): %v", err)
+		}
+		if tbl.Stats().HotItemCount != 0 || tbl.Stats().ColdItemCount != 2 {
 			t.Fatalf("expected x(v2) spilled to cold after PersistCommit, stats=%+v", tbl.Stats())
 		}
 		if _, err := env.cold.AppendFIFO(env.sh.vshard, ptr.PointerHash(), coldqueue.LanePriority, false, []coldqueue.ColdItem{{
