@@ -1766,7 +1766,7 @@ func TestInspect_SurvivesConcurrentDefrag(t *testing.T) {
 		}
 
 		// Old physical location is retired (!matched on direct readPinnedSegment).
-		if matched, err := s.readPinnedSegment(1, true, oldLoc.blockID, oldLoc.blockEpoch, oldLoc.blockType, oldLoc.slotIdx, hintWindow{}, true,
+		if matched, err := s.readPinnedSegment(1, true, oldLoc.blockID, oldLoc.blockEpoch, oldLoc.blockType, oldLoc.slotIdx, hintWindow{}, true, itemKeyFilter{},
 			func([]ColdItem, bool) bool { return false }); err != nil || matched {
 			t.Fatalf("old physical loc should be retired: matched=%v err=%v", matched, err)
 		}
@@ -2533,7 +2533,7 @@ func TestReadItemAtCopiesAnOpenRAMBufferOneWindowAtATime(t *testing.T) {
 	// each window copies at most 64 pages plus the rest of one record.
 	maxWindowBytes := 65 * PagePayloadCapacity
 	windows, total := 0, 0
-	matched, err := s.readSegmentWithDefragRetry(loc, false, func(win []ColdItem, _ bool) bool {
+	matched, err := s.readSegmentWithDefragRetry(loc, false, itemKeyFilter{}, func(win []ColdItem, _ bool) bool {
 		windows++
 		n := 0
 		for _, it := range win {

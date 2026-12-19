@@ -206,14 +206,14 @@ func (s *ODirectFIFOWheelStore) TrimDeadHead(
 				if ramSnapErr != nil {
 					readErr = ramSnapErr
 				} else {
-					items, itemBaseIdx, pageAnchors, reachedSegEnd, readErr = decodeDedicatedRAMChunk(ramChunk)
+					items, itemBaseIdx, _, pageAnchors, reachedSegEnd, readErr = decodeDedicatedRAMChunk(ramChunk)
 				}
 			} else if blockType == BlockTypeFIFODedicated {
 				itemBaseIdx = readPageBaseIdx
 				if readPage < 1 {
 					itemBaseIdx = 0
 				}
-				items, itemBaseIdx, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
+				items, itemBaseIdx, _, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
 					blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx,
 					dedicatedReadLimits{maxItems: remMaxItems, needLookahead: true},
 				)
@@ -686,14 +686,14 @@ func (s *ODirectFIFOWheelStore) TrimDeadWheel(
 					if ramSnapErr != nil {
 						readErr = ramSnapErr
 					} else {
-						items, itemBaseIdx, pageAnchors, reachedSegEnd, readErr = decodeDedicatedRAMChunk(ramChunk)
+						items, itemBaseIdx, _, pageAnchors, reachedSegEnd, readErr = decodeDedicatedRAMChunk(ramChunk)
 					}
 				} else if blockType == BlockTypeWheelBucket {
 					itemBaseIdx = readPageBaseIdx
 					if readPage < 1 {
 						itemBaseIdx = 0
 					}
-					items, itemBaseIdx, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
+					items, itemBaseIdx, _, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
 						blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx,
 						dedicatedReadLimits{maxItems: remMaxItems, maxBytes: remMaxBytes},
 					)

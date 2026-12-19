@@ -447,24 +447,71 @@ func skipColdItem(src []byte) (int, error) {
 	return totalLen, nil
 }
 
+// itemKeyFilter optionally restricts cold record decoding to items whose
+// ItemIDHash matches either a single key or an existing lookup map.
+// The zero value matches all records. Passed by value with zero allocations.
+type itemKeyFilter struct {
+	single    ItemKey
+	hasSingle bool
+	byKey     map[ItemKey][]int
+}
+
+func singleKeyFilter(key ItemKey) itemKeyFilter {
+	return itemKeyFilter{single: key, hasSingle: true}
+}
+
+func keySetFilter(byKey map[ItemKey][]int) itemKeyFilter {
+	if len(byKey) == 1 {
+		for k := range byKey {
+			return itemKeyFilter{single: k, hasSingle: true}
+		}
+	}
+	return itemKeyFilter{byKey: byKey}
+}
+
+func (f itemKeyFilter) active() bool {
+	return f.hasSingle || f.byKey != nil
+}
+
+func (f itemKeyFilter) matches(key ItemKey) bool {
+	if f.hasSingle {
+		return key == f.single
+	}
+	if f.byKey != nil {
+		_, ok := f.byKey[key]
+		return ok
+	}
+	return true
+}
+
 // decodeColdItemStream decodes all packed ColdItems from a contiguous payload stream.
 func decodeColdItemStream(stream []byte) ([]ColdItem, error) {
-	return decodeColdItemStreamFrom(stream, 0)
+	return decodeColdItemStreamFiltered(stream, 0, itemKeyFilter{})
 }
 
 // decodeColdItemStreamFrom decodes packed ColdItems from stream starting at
 // record index skipCount. Records before skipCount are validated (bounds, CRC,
 // field lengths) and skipped with zero heap allocations.
 func decodeColdItemStreamFrom(stream []byte, skipCount int) ([]ColdItem, error) {
+	return decodeColdItemStreamFiltered(stream, skipCount, itemKeyFilter{})
+}
+
+// decodeColdItemStreamFiltered decodes packed ColdItems from stream starting at
+// record index skipCount, decoding only records matching filter when filter is
+// active. Skipped and filtered-out records are still validated via skipColdItem
+// (bounds, Castagnoli CRC32C, field lengths) with zero heap allocations.
+func decodeColdItemStreamFiltered(stream []byte, skipCount int, filter itemKeyFilter) ([]ColdItem, error) {
 	if skipCount < 0 {
 		skipCount = 0
 	}
+	filterActive := filter.active()
 	var items []ColdItem
 	off := 0
 	idx := 0
 	for off < len(stream) {
+		rem := stream[off:]
 		if idx < skipCount {
-			n, err := skipColdItem(stream[off:])
+			n, err := skipColdItem(rem)
 			if err != nil {
 				return nil, err
 			}
@@ -472,7 +519,21 @@ func decodeColdItemStreamFrom(stream []byte, skipCount int) ([]ColdItem, error) 
 			idx++
 			continue
 		}
-		item, n, err := decodeColdItem(stream[off:])
+		if filterActive {
+			if len(rem) < ItemRecordOverhead {
+				return nil, fmt.Errorf("%w: truncated item header (%d bytes)", ErrCorruptData, len(rem))
+			}
+			if !filter.matches(ItemKey(rem[4:20])) {
+				n, err := skipColdItem(rem)
+				if err != nil {
+					return nil, err
+				}
+				off += n
+				idx++
+				continue
+			}
+		}
+		item, n, err := decodeColdItem(rem)
 		if err != nil {
 			return nil, err
 		}
@@ -481,6 +542,144 @@ func decodeColdItemStreamFrom(stream []byte, skipCount int) ([]ColdItem, error) 
 		idx++
 	}
 	return items, nil
+}
+
+type popStreamResult struct {
+	items          []ColdItem
+	skippedKeys    []ColdIndexKey
+	poppedBytes    int64
+	skipped        int
+	newConsumedIdx uint32
+	newConsumedLSN uint64
+	nextMinAtMS    int64
+	byteBudgetHit  bool
+}
+
+// popColdItemStream streams packed ColdItems from a contiguous slot/slab buffer
+// starting at consumedIdx, decoding only items needed until maxItems, maxBytes,
+// or stopAtMS is reached. Records before consumedIdx and records remaining after
+// the pop budget is reached are validated with skipColdItem (zero heap allocs)
+// while still computing the exact remaining nextMinAtMS watermark.
+//
+// When isCanceled is non-nil, it receives a reused *ColdItem pointer across
+// iterations (valid only for the duration of the callback) and may run on
+// earlier records before trailing unconsumed records in the slot/slab are
+// CRC-checked; if any trailing record fails validation, PopFIFO discards the
+// popped batch and does not advance consumedIdx.
+func popColdItemStream(
+	stream []byte,
+	consumedIdx uint32,
+	lane LaneID,
+	stopAtMS int64,
+	maxItems int,
+	maxBytes int64,
+	alreadyPopped int,
+	alreadyPoppedBytes int64,
+	isCanceled ItemTombstoneCheck,
+) (popStreamResult, error) {
+	res := popStreamResult{
+		newConsumedIdx: consumedIdx,
+		nextMinAtMS:    EmptyWatermarkMS,
+	}
+	var checkItem *ColdItem
+	if isCanceled != nil {
+		checkItem = new(ColdItem)
+	}
+	stopped := maxItems > 0 && alreadyPopped >= maxItems
+	off := 0
+	idx := uint32(0)
+	for off < len(stream) {
+		rem := stream[off:]
+		if idx < consumedIdx {
+			n, err := skipColdItem(rem)
+			if err != nil {
+				return popStreamResult{}, err
+			}
+			off += n
+			idx++
+			continue
+		}
+		if !stopped && isCanceled == nil {
+			if len(rem) < ItemRecordOverhead {
+				return popStreamResult{}, fmt.Errorf("%w: truncated item header (%d bytes)", ErrCorruptData, len(rem))
+			}
+			totalLen := int(binary.LittleEndian.Uint32(rem[0:4]))
+			if totalLen < ItemRecordOverhead || totalLen > len(rem) {
+				return popStreamResult{}, fmt.Errorf("%w: invalid item TotalLen=%d (avail=%d)", ErrCorruptData, totalLen, len(rem))
+			}
+			atMS := int64(binary.LittleEndian.Uint64(rem[52:60]))
+			if lane == LanePriority && stopAtMS != EmptyWatermarkMS && atMS > stopAtMS {
+				stopped = true
+			} else if maxBytes > 0 && alreadyPopped+len(res.items) > 0 && alreadyPoppedBytes+res.poppedBytes+int64(totalLen) > maxBytes {
+				res.byteBudgetHit = true
+				stopped = true
+			}
+		}
+		if stopped {
+			n, err := skipColdItem(rem)
+			if err != nil {
+				return popStreamResult{}, err
+			}
+			atMS := int64(binary.LittleEndian.Uint64(rem[52:60]))
+			if atMS < res.nextMinAtMS {
+				res.nextMinAtMS = atMS
+			}
+			off += n
+			idx++
+			continue
+		}
+
+		it, n, err := decodeColdItem(rem)
+		if err != nil {
+			return popStreamResult{}, err
+		}
+		if isCanceled != nil {
+			*checkItem = it
+			if isCanceled(checkItem) {
+				res.skipped++
+				res.skippedKeys = append(res.skippedKeys, coldIndexKeyOf(it))
+				res.newConsumedIdx = idx + 1
+				if effLSN := effectiveItemLSN(it); effLSN > res.newConsumedLSN {
+					res.newConsumedLSN = effLSN
+				}
+				off += n
+				idx++
+				continue
+			}
+		}
+		if lane == LanePriority && stopAtMS != EmptyWatermarkMS && it.AtMS > stopAtMS {
+			if it.AtMS < res.nextMinAtMS {
+				res.nextMinAtMS = it.AtMS
+			}
+			stopped = true
+			off += n
+			idx++
+			continue
+		}
+		itBytes := int64(n)
+		if maxBytes > 0 && alreadyPopped+len(res.items) > 0 && alreadyPoppedBytes+res.poppedBytes+itBytes > maxBytes {
+			res.byteBudgetHit = true
+			if it.AtMS < res.nextMinAtMS {
+				res.nextMinAtMS = it.AtMS
+			}
+			stopped = true
+			off += n
+			idx++
+			continue
+		}
+		res.items = append(res.items, it)
+		res.poppedBytes += itBytes
+		res.newConsumedIdx = idx + 1
+		if effLSN := effectiveItemLSN(it); effLSN > res.newConsumedLSN {
+			res.newConsumedLSN = effLSN
+		}
+		if maxItems > 0 && alreadyPopped+len(res.items) >= maxItems {
+			stopped = true
+		}
+		off += n
+		idx++
+	}
+	return res, nil
 }
 
 // QueueFIFOSealFooter is written once to Page 1023 when a 0x10 or 0x12 block seals.

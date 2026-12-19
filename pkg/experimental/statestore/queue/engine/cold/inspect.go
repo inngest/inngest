@@ -126,9 +126,14 @@ func sortPriorityIfNeeded(items []ColdItem) {
 // decodeStagingSnap decodes the records of a copied staging slab from record
 // consumedIdx on.  consumed records are skipped without a CRC check.
 func decodeStagingSnap(stream []byte, consumedIdx uint32) ([]ColdItem, error) {
-	items, _, _, _, err := decodeDedicatedRAMChunk(ramDedicatedChunk{
+	return decodeStagingSnapFiltered(stream, consumedIdx, itemKeyFilter{})
+}
+
+func decodeStagingSnapFiltered(stream []byte, consumedIdx uint32, filter itemKeyFilter) ([]ColdItem, error) {
+	items, _, _, _, _, err := decodeDedicatedRAMChunk(ramDedicatedChunk{
 		stream:      stream,
 		consumedIdx: consumedIdx,
+		filter:      filter,
 	})
 	return items, err
 }
@@ -255,7 +260,7 @@ func (s *ODirectFIFOWheelStore) pinForReadLocked(meta *BlockMeta) (release func(
 
 // readSharedSlotLocked reads the unconsumed items of one 64 KiB slot of a 0x11
 // shared slab from disk.  the caller locks s.mu, and the method unlocks it.
-func (s *ODirectFIFOWheelStore) readSharedSlotLocked(meta *BlockMeta, seg *coldSegRef) ([]ColdItem, error) {
+func (s *ODirectFIFOWheelStore) readSharedSlotLocked(meta *BlockMeta, seg *coldSegRef, filter itemKeyFilter) ([]ColdItem, error) {
 	blockID := meta.BlockID
 	blockEpoch := meta.BlockEpoch
 	slotIdx := seg.slotIdx
@@ -263,7 +268,7 @@ func (s *ODirectFIFOWheelStore) readSharedSlotLocked(meta *BlockMeta, seg *coldS
 	release := s.pinForReadLocked(meta)
 	s.mu.Unlock()
 
-	items, n, err := s.readDiskSegmentItemsFrom(blockID, blockEpoch, BlockTypeFIFOSharedSlab, slotIdx, 0, int(consumedIdx))
+	items, n, err := s.readDiskSegmentItemsFiltered(blockID, blockEpoch, BlockTypeFIFOSharedSlab, slotIdx, 0, int(consumedIdx), filter)
 	release(n)
 	if err != nil {
 		return nil, err
@@ -273,7 +278,7 @@ func (s *ODirectFIFOWheelStore) readSharedSlotLocked(meta *BlockMeta, seg *coldS
 
 // dedWindow contains the result of one bounded read of a 0x10 or 0x12 block.
 type dedWindow struct {
-	items      []ColdItem       // records at index skipIdx and later
+	items      []ColdItem       // records at index skipIdx and later (matching filter if active)
 	anchors    []pageItemAnchor // pages whose first record the read decoded
 	nextIdx    uint32           // index of the first record after the window
 	reachedEnd bool
@@ -289,14 +294,15 @@ func (s *ODirectFIFOWheelStore) readDedWindowLocked(meta *BlockMeta, seg *coldSe
 		if err != nil {
 			return dedWindow{}, err
 		}
-		items, itemBaseIdx, anchors, reachedEnd, err := decodeDedicatedRAMChunk(chunk)
+		chunk.filter = limits.filter
+		items, _, nextIdx, anchors, reachedEnd, err := decodeDedicatedRAMChunk(chunk)
 		if err != nil {
 			return dedWindow{}, err
 		}
 		return dedWindow{
 			items:      items,
 			anchors:    anchors,
-			nextIdx:    itemBaseIdx + uint32(len(items)),
+			nextIdx:    nextIdx,
 			reachedEnd: reachedEnd,
 		}, nil
 	}
@@ -310,7 +316,7 @@ func (s *ODirectFIFOWheelStore) readDedWindowLocked(meta *BlockMeta, seg *coldSe
 	release := s.pinForReadLocked(meta)
 	s.mu.Unlock()
 
-	items, itemBaseIdx, anchors, reachedEnd, n, err := s.readDiskDedicatedChunk(blockID, blockEpoch, usedPages, page, baseIdx, skipIdx, limits)
+	items, _, nextIdx, anchors, reachedEnd, n, err := s.readDiskDedicatedChunk(blockID, blockEpoch, usedPages, page, baseIdx, skipIdx, limits)
 	release(n)
 	if err != nil {
 		return dedWindow{}, err
@@ -318,7 +324,7 @@ func (s *ODirectFIFOWheelStore) readDedWindowLocked(meta *BlockMeta, seg *coldSe
 	return dedWindow{
 		items:      items,
 		anchors:    anchors,
-		nextIdx:    itemBaseIdx + uint32(len(items)),
+		nextIdx:    nextIdx,
 		reachedEnd: reachedEnd,
 	}, nil
 }
@@ -339,7 +345,7 @@ type hintWindow struct {
 // the read cursor when it is on hintPage or a later page.  the records of a
 // window that starts at hintPage are returned without a consumed check,
 // because the index of their first record is not known.
-func (s *ODirectFIFOWheelStore) scanValidatedSegLocked(meta *BlockMeta, seg *coldSegRef, hint hintWindow, readAll, restart bool, visit segVisit) error {
+func (s *ODirectFIFOWheelStore) scanValidatedSegLocked(meta *BlockMeta, seg *coldSegRef, hint hintWindow, readAll, restart bool, filter itemKeyFilter, visit segVisit) error {
 	hintPage := hint.page
 	if seg.consumedIdx >= seg.totalItems {
 		s.mu.Unlock()
@@ -349,7 +355,7 @@ func (s *ODirectFIFOWheelStore) scanValidatedSegLocked(meta *BlockMeta, seg *col
 		return nil
 	}
 	if seg.blockType == BlockTypeFIFOSharedSlab {
-		items, err := s.readSharedSlotLocked(meta, seg)
+		items, err := s.readSharedSlotLocked(meta, seg, filter)
 		if err == nil && (len(items) > 0 || restart) {
 			visit(items, restart)
 		}
@@ -371,22 +377,23 @@ func (s *ODirectFIFOWheelStore) scanValidatedSegLocked(meta *BlockMeta, seg *col
 	if hintPage > page {
 		page, baseIdx, skipIdx = hintPage, 0, 0
 	}
-	limits := dedicatedReadLimits{maxBytes: PagePayloadCapacity, isolatedHint: hintPage != 0 && hint.isolated}
+	limits := dedicatedReadLimits{maxBytes: PagePayloadCapacity, isolatedHint: hintPage != 0 && hint.isolated, filter: filter}
 	if readAll {
-		limits = dedicatedReadLimits{}
+		limits = dedicatedReadLimits{filter: filter}
 	}
 	for {
 		w, err := s.readDedWindowLocked(meta, seg, page, baseIdx, skipIdx, limits)
 		if err != nil {
 			return err
 		}
+		scanned := w.nextIdx > skipIdx
 		skipIdx = max(skipIdx, w.nextIdx)
 		for _, a := range w.anchors {
 			if a.pageIdx > page {
 				page, baseIdx = a.pageIdx, a.itemIdx
 			}
 		}
-		if (len(w.items) > 0 || restart) && visit(w.items, restart) {
+		if (len(w.items) > 0 || scanned || restart) && visit(w.items, restart) {
 			return nil
 		}
 		restart = false
@@ -409,7 +416,7 @@ func (s *ODirectFIFOWheelStore) scanValidatedSegLocked(meta *BlockMeta, seg *col
 				return nil
 			}
 			s.inspection.restarts.Add(1)
-			return s.scanValidatedSegLocked(nmeta, nseg, hintWindow{}, readAll, true, visit)
+			return s.scanValidatedSegLocked(nmeta, nseg, hintWindow{}, readAll, true, filter, visit)
 		}
 		if seg.consumedIdx >= seg.totalItems {
 			s.mu.Unlock()
@@ -430,6 +437,7 @@ func (s *ODirectFIFOWheelStore) readPinnedSegment(
 	slotIdx uint16,
 	hint hintWindow,
 	readAll bool,
+	filter itemKeyFilter,
 	visit segVisit,
 ) (bool, error) {
 	s.mu.Lock()
@@ -473,7 +481,7 @@ func (s *ODirectFIFOWheelStore) readPinnedSegment(
 		return false, nil
 	}
 
-	return true, s.scanValidatedSegLocked(meta, seg, hint, readAll, false, visit)
+	return true, s.scanValidatedSegLocked(meta, seg, hint, readAll, false, filter, visit)
 }
 
 func (s *ODirectFIFOWheelStore) findLiveSegBySeqLocked(loc segRefLocator) *coldSegRef {
@@ -509,8 +517,8 @@ func (s *ODirectFIFOWheelStore) findLiveSegBySeqLocked(loc segRefLocator) *coldS
 // to visit.  if a concurrent DefragStep retired the old block or slot before
 // the read, it finds the replacement segment with the same loc.seqNum under
 // s.mu and reads that one.  readAll is passed to scanValidatedSegLocked.
-func (s *ODirectFIFOWheelStore) readSegmentWithDefragRetry(loc segRefLocator, readAll bool, visit segVisit) (bool, error) {
-	matched, err := s.readPinnedSegment(loc.vshard, true, loc.blockID, loc.blockEpoch, loc.blockType, loc.slotIdx, hintWindow{}, readAll, visit)
+func (s *ODirectFIFOWheelStore) readSegmentWithDefragRetry(loc segRefLocator, readAll bool, filter itemKeyFilter, visit segVisit) (bool, error) {
+	matched, err := s.readPinnedSegment(loc.vshard, true, loc.blockID, loc.blockEpoch, loc.blockType, loc.slotIdx, hintWindow{}, readAll, filter, visit)
 	if err != nil || matched || loc.seqNum == 0 {
 		return matched, err
 	}
@@ -527,13 +535,13 @@ func (s *ODirectFIFOWheelStore) readSegmentWithDefragRetry(loc segRefLocator, re
 		return false, nil
 	}
 	s.inspection.restarts.Add(1)
-	return true, s.scanValidatedSegLocked(meta, seg, hintWindow{}, readAll, false, visit)
+	return true, s.scanValidatedSegLocked(meta, seg, hintWindow{}, readAll, false, filter, visit)
 }
 
 // readSegmentItems returns every unconsumed item of the segment at loc.
 func (s *ODirectFIFOWheelStore) readSegmentItems(loc segRefLocator) ([]ColdItem, bool, error) {
 	var out []ColdItem
-	matched, err := s.readSegmentWithDefragRetry(loc, true, func(items []ColdItem, restart bool) bool {
+	matched, err := s.readSegmentWithDefragRetry(loc, true, itemKeyFilter{}, func(items []ColdItem, restart bool) bool {
 		if restart {
 			out = out[:0]
 		}
@@ -628,7 +636,7 @@ func (s *ODirectFIFOWheelStore) ReadItemAt(
 	if hint.Valid && mutLSN != 0 {
 		var best ColdItem
 		found := false
-		matched, err := s.readPinnedSegment(vshard, true, hint.BlockID, hint.BlockEpoch, hint.BlockType, hint.SlotOrPage, hintWindow{page: hint.SlotOrPage, isolated: true}, false,
+		matched, err := s.readPinnedSegment(vshard, true, hint.BlockID, hint.BlockEpoch, hint.BlockType, hint.SlotOrPage, hintWindow{page: hint.SlotOrPage, isolated: true}, false, singleKeyFilter(itemIDHash),
 			func(items []ColdItem, _ bool) bool {
 				best, found = q.pick(items, best, found)
 				return q.done(found)
@@ -768,10 +776,11 @@ func (s *ODirectFIFOWheelStore) ReadItemsBatch(
 		for _, ci := range idxs {
 			byKey[reqs[ci].ItemIDHash] = append(byKey[reqs[ci].ItemIDHash], ci)
 		}
+		filter := keySetFilter(byKey)
 		remaining := len(idxs)
 
 		if gk.blockType == BlockTypeFIFOSharedSlab || gk.blockType == 0 {
-			matched, err := s.readPinnedSegment(vshard, true, gk.blockID, gk.blockEpoch, gk.blockType, gk.slotIdx, hintWindow{page: gk.slotIdx, isolated: true}, false,
+			matched, err := s.readPinnedSegment(vshard, true, gk.blockID, gk.blockEpoch, gk.blockType, gk.slotIdx, hintWindow{page: gk.slotIdx, isolated: true}, false, filter,
 				func(items []ColdItem, _ bool) bool {
 					return applyItemsToGroup(items, byKey, &remaining)
 				})
@@ -811,7 +820,7 @@ func (s *ODirectFIFOWheelStore) ReadItemsBatch(
 				nextPos++
 			}
 			isolated := nextPos == len(idxs) || reqs[idxs[nextPos]].Hint.SlotOrPage-hintPage >= maxChunkPages
-			matched, err := s.readPinnedSegment(vshard, true, gk.blockID, gk.blockEpoch, gk.blockType, hintPage, hintWindow{page: hintPage, isolated: isolated}, false,
+			matched, err := s.readPinnedSegment(vshard, true, gk.blockID, gk.blockEpoch, gk.blockType, hintPage, hintWindow{page: hintPage, isolated: isolated}, false, filter,
 				func(items []ColdItem, _ bool) bool {
 					return applyItemsToGroup(items, byKey, &remaining)
 				})
@@ -1034,6 +1043,7 @@ func (s *ODirectFIFOWheelStore) searchFallbackBatch(
 			allHaveMutLSN = false
 		}
 	}
+	filter := keySetFilter(byKey)
 	remaining := len(idxs)
 
 	// a restart invalidates matches from this segment only.  preserve
@@ -1101,7 +1111,7 @@ func (s *ODirectFIFOWheelStore) searchFallbackBatch(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		items, err := decodeStagingSnap(snap.stream, snap.consumedIdx)
+		items, err := decodeStagingSnapFiltered(snap.stream, snap.consumedIdx, filter)
 		if err != nil {
 			return err
 		}
@@ -1152,7 +1162,7 @@ func (s *ODirectFIFOWheelStore) searchFallbackBatch(
 		if bucket != nil {
 			s.inspection.wheelFallbackSegments.Add(1)
 		}
-		_, err := s.readSegmentWithDefragRetry(tgt.loc, !allHaveMutLSN, matchItems)
+		_, err := s.readSegmentWithDefragRetry(tgt.loc, !allHaveMutLSN, filter, matchItems)
 		if err != nil {
 			return err
 		}
@@ -1425,6 +1435,7 @@ func (s *ODirectFIFOWheelStore) searchInspectTargets(
 		bestEffLSN = effectiveItemLSN(best)
 	}
 	oldestFirst := q.mutLSN != 0
+	filter := singleKeyFilter(q.itemIDHash)
 
 	if len(ramSnaps) > 1 {
 		sort.Slice(ramSnaps, func(i, j int) bool {
@@ -1438,7 +1449,7 @@ func (s *ODirectFIFOWheelStore) searchInspectTargets(
 		if found && snap.maxEnqueueLSN != 0 && snap.maxEnqueueLSN <= bestEffLSN {
 			continue
 		}
-		items, err := decodeStagingSnap(snap.stream, snap.consumedIdx)
+		items, err := decodeStagingSnapFiltered(snap.stream, snap.consumedIdx, filter)
 		if err != nil {
 			return ColdItem{}, false, err
 		}
@@ -1473,7 +1484,7 @@ func (s *ODirectFIFOWheelStore) searchInspectTargets(
 		if tgt.loc.ownerKind == SlotOwnerWheel {
 			s.inspection.wheelFallbackSegments.Add(1)
 		}
-		_, err := s.readSegmentWithDefragRetry(tgt.loc, !oldestFirst, func(items []ColdItem, _ bool) bool {
+		_, err := s.readSegmentWithDefragRetry(tgt.loc, !oldestFirst, filter, func(items []ColdItem, _ bool) bool {
 			best, found = q.pick(items, best, found)
 			return q.done(found)
 		})
@@ -1672,7 +1683,7 @@ func (s *ODirectFIFOWheelStore) PeekFIFO(
 			accept(items)
 		} else {
 			readAll := lane == LanePriority && !src.sorted
-			_, err := s.readSegmentWithDefragRetry(src.loc, readAll, func(items []ColdItem, restart bool) bool {
+			_, err := s.readSegmentWithDefragRetry(src.loc, readAll, itemKeyFilter{}, func(items []ColdItem, restart bool) bool {
 				if restart {
 					clear(out[segStart:])
 					out = out[:segStart]
@@ -1871,7 +1882,7 @@ func (s *ODirectFIFOWheelStore) PeekWheel(
 				}
 				accept(items)
 			} else {
-				_, err := s.readSegmentWithDefragRetry(src.loc, true, func(items []ColdItem, restart bool) bool {
+				_, err := s.readSegmentWithDefragRetry(src.loc, true, itemKeyFilter{}, func(items []ColdItem, restart bool) bool {
 					if restart {
 						clear(out[segStart:])
 						out = out[:segStart]
