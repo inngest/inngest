@@ -178,6 +178,40 @@ func (h *nodeQueueWakeHub) Close() {
 	h.mu.Unlock()
 }
 
+var nodeQueueWaiterPool = sync.Pool{
+	New: func() any {
+		return &nodeQueueWaiter{ch: make(chan uint32, 1)}
+	},
+}
+
+var nodeQueueTimerPool = sync.Pool{}
+
+func acquireNodeQueueTimer(d time.Duration) *time.Timer {
+	if v := nodeQueueTimerPool.Get(); v != nil {
+		t := v.(*time.Timer)
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+// releaseNodeQueueTimer stops and recycles t into nodeQueueTimerPool.
+// Omitting a manual drain of t.C relies on Go 1.23+ synchronous time.Timer
+// Stop/Reset semantics (go.mod requires Go >= 1.23).
+func releaseNodeQueueTimer(t *time.Timer) {
+	t.Stop()
+	nodeQueueTimerPool.Put(t)
+}
+
+func startClockWaitTimer(clk sys.Clock, d time.Duration) (<-chan struct{}, sys.Timer) {
+	ch := make(chan struct{})
+	var fireOnce sync.Once
+	t := clk.AfterFunc(d, func() {
+		fireOnce.Do(func() { close(ch) })
+	})
+	return ch, t
+}
+
 // Wait parks the calling goroutine (spawning zero extra goroutines) until a
 // watched shard signals readiness, topology changes, wakeAtMS/timeout elapses
 // on h.clock, ctx cancels, or the wake hub closes.
@@ -196,6 +230,14 @@ func (h *nodeQueueWakeHub) Wait(
 		return 0, err
 	}
 
+	var (
+		realTimer   *time.Timer
+		realTimerCh <-chan time.Time
+		simTimerCh  <-chan struct{}
+		clkTimer    sys.Timer
+		consumed    bool
+	)
+
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -205,12 +247,44 @@ func (h *nodeQueueWakeHub) Wait(
 		h.mu.Unlock()
 		return hint, nil
 	}
-	w := &nodeQueueWaiter{
-		ch:     make(chan uint32, 1),
-		filter: filter,
-	}
+	w := nodeQueueWaiterPool.Get().(*nodeQueueWaiter)
+	w.filter = filter
 	h.enqueueWaiterLocked(w)
 	h.mu.Unlock()
+
+	defer func() {
+		if realTimer != nil {
+			releaseNodeQueueTimer(realTimer)
+		} else if clkTimer != nil {
+			clkTimer.Stop()
+		}
+		h.mu.Lock()
+		wasPopped := !w.linked
+		wokenShard := w.wokenShard
+		wokenAll := w.wokenAll
+		w.done = true
+		h.unlinkWaiterLocked(w)
+		if !consumed && wasPopped && !wokenAll && wokenShard != 0 && !h.closed {
+			// Pass the baton if a targeted shard wake popped this waiter right
+			// as it exited due to timeout or cancellation without consuming it.
+			h.wakeMatchingLocked(wokenShard, 1)
+		}
+		h.mu.Unlock()
+		// w is now unlinked and unreachable from any wakeMatchingLocked or
+		// wakeAllMatchingLocked call, so draining w.ch and recycling w is safe.
+		select {
+		case <-w.ch:
+		default:
+		}
+		w.filter = nil
+		w.done = false
+		w.linked = false
+		w.wokenShard = 0
+		w.wokenAll = false
+		w.prev = nil
+		w.next = nil
+		nodeQueueWaiterPool.Put(w)
+	}()
 
 	waitDur := timeout
 	if wakeAtMS > 0 {
@@ -226,35 +300,14 @@ func (h *nodeQueueWakeHub) Wait(
 		}
 	}
 
-	var timerCh <-chan struct{}
-	var clkTimer sys.Timer
 	if waitDur > 0 {
-		ch := make(chan struct{})
-		timerCh = ch
-		var fireOnce sync.Once
-		clkTimer = h.clock.AfterFunc(waitDur, func() {
-			fireOnce.Do(func() { close(ch) })
-		})
+		if _, isReal := h.clock.(*sys.RealClock); isReal {
+			realTimer = acquireNodeQueueTimer(waitDur)
+			realTimerCh = realTimer.C
+		} else {
+			simTimerCh, clkTimer = startClockWaitTimer(h.clock, waitDur)
+		}
 	}
-
-	consumed := false
-	defer func() {
-		if clkTimer != nil {
-			clkTimer.Stop()
-		}
-		h.mu.Lock()
-		wasPopped := !w.linked
-		wokenShard := w.wokenShard
-		wokenAll := w.wokenAll
-		w.done = true
-		h.unlinkWaiterLocked(w)
-		if !consumed && wasPopped && !wokenAll && wokenShard != 0 && !h.closed {
-			// Pass the baton if a targeted shard wake popped this waiter right
-			// as it exited due to timeout or cancellation without consuming it.
-			h.wakeMatchingLocked(wokenShard, 1)
-		}
-		h.mu.Unlock()
-	}()
 
 	select {
 	case <-ctx.Done():
@@ -268,7 +321,9 @@ func (h *nodeQueueWakeHub) Wait(
 		}
 		consumed = true
 		return hint, nil
-	case <-timerCh:
+	case <-realTimerCh:
+		return 0, queueengine.ErrWaitTimeout
+	case <-simTimerCh:
 		return 0, queueengine.ErrWaitTimeout
 	}
 }
@@ -462,12 +517,20 @@ func (n *Node) ClaimWorkNodeWaiters() int {
 // lock-free replicas snapshot so Node.mu is never held while inspecting
 // replicas, ReadyHubs, or Tables.
 func (n *Node) localPrimaryQueueShards(filter map[uint32]struct{}) []*mountedShard {
+	return n.appendLocalPrimaryQueueShards(nil, filter)
+}
+
+// appendLocalPrimaryQueueShards appends open primary Queue shards mounted on
+// this node (sorted by shardID) onto dst. Callers passing a stack-backed slice
+// avoid per-call slice heap allocations for nodes with <= cap(dst) local
+// primary queue shards.
+func (n *Node) appendLocalPrimaryQueueShards(dst []*mountedShard, filter map[uint32]struct{}) []*mountedShard {
 	snapPtr := n.replicasSnap.Load()
 	if snapPtr == nil || len(*snapPtr) == 0 {
-		return nil
+		return dst
 	}
 	snap := *snapPtr
-	var primaries []*mountedShard
+	start := len(dst)
 	for sid, ms := range snap {
 		if ms == nil || ms.queue == nil || ms.replica == nil {
 			continue
@@ -483,18 +546,31 @@ func (n *Node) localPrimaryQueueShards(filter map[uint32]struct{}) []*mountedSha
 		if ms.replica.CheckPrimaryWrite() != nil {
 			continue
 		}
-		primaries = append(primaries, ms)
+		dst = append(dst, ms)
 	}
-	slices.SortFunc(primaries, func(a, b *mountedShard) int {
-		if a.shardID < b.shardID {
-			return -1
+	primaries := dst[start:]
+	if len(primaries) <= 16 {
+		for i := 1; i < len(primaries); i++ {
+			cur := primaries[i]
+			j := i - 1
+			for j >= 0 && primaries[j].shardID > cur.shardID {
+				primaries[j+1] = primaries[j]
+				j--
+			}
+			primaries[j+1] = cur
 		}
-		if a.shardID > b.shardID {
-			return 1
-		}
-		return 0
-	})
-	return primaries
+	} else {
+		slices.SortFunc(primaries, func(a, b *mountedShard) int {
+			if a.shardID < b.shardID {
+				return -1
+			}
+			if a.shardID > b.shardID {
+				return 1
+			}
+			return 0
+		})
+	}
+	return dst
 }
 
 // claimWorkNodeOrder reuses the private scan slice after nonce replay.
@@ -550,12 +626,14 @@ func isSkippableClaimWorkNodeShardErr(err error) bool {
 		errors.Is(err, ErrReplicaClosed)
 }
 
-func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
+func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payload []byte, poolResp bool) (uint8, []byte, clientRPCOutcome, error) {
 	var zero16 [16]byte
 	req, err := DecodeQueueClaimWorkNodeReq(payload)
 	if err != nil {
-		b, encErr := EncodeQueueClaimWorkNodeResp(QueueClaimWorkNodeResp{Err: EncodeWireError(err)})
-		return msgID, b, queueDecodeErrOutcome(err), encErr
+		b, bp, encErr := encodeQueueClaimWorkNodeRespMaybePooled(poolResp, QueueClaimWorkNodeResp{Err: EncodeWireError(err)})
+		decOut := queueDecodeErrOutcome(err)
+		decOut.respBP = bp
+		return msgID, b, decOut, encErr
 	}
 	out := newQueueOutcome(zero16, req.Req.OwnerID, int64(len(payload)))
 
@@ -568,20 +646,23 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 		n.claimWorkRejected.Add(1)
 		limitErr := fmt.Errorf("cluster: node ClaimWork limit %d exceeded: %w", limit, statestore.ErrLimitExceeded)
 		out.wireErr = limitErr
-		b, encErr := EncodeQueueClaimWorkNodeResp(QueueClaimWorkNodeResp{
+		b, bp, encErr := encodeQueueClaimWorkNodeRespMaybePooled(poolResp, QueueClaimWorkNodeResp{
 			Err: EncodeWireError(limitErr),
 		})
+		out.respBP = bp
 		return msgID, b, out, encErr
 	}
 	defer n.claimWorkActive.Add(-1)
 
 	encodeResp := func(resp stqueue.ClaimWorkNodeResp, winningMS *mountedShard, opErr error) (uint8, []byte, clientRPCOutcome, error) {
 		out.ms = winningMS
-		b, encErr := EncodeQueueClaimWorkNodeResp(QueueClaimWorkNodeResp{
+		b, bp, encErr := encodeQueueClaimWorkNodeRespMaybePooled(poolResp, QueueClaimWorkNodeResp{
 			Err:  EncodeWireError(opErr),
 			Resp: resp,
 		})
 		if encErr == nil && opErr == nil && len(b) > queueBulkResponseMaxBytes() {
+			releaseBinBuf(bp)
+			bp = nil
 			n.log().Warn("cluster: QueueClaimWorkNode response exceeded MaxQueueBulkResponseBytes",
 				"node_id", n.cfg.NodeID,
 				"shard_id", resp.ShardID,
@@ -590,10 +671,11 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 			)
 			opErr = fmt.Errorf("cluster: QueueClaimWorkNode response size %d exceeds max bulk response size %d: %w",
 				len(b), queueBulkResponseMaxBytes(), stqueue.ErrMutationOutcomeUnknown)
-			b, encErr = EncodeQueueClaimWorkNodeResp(QueueClaimWorkNodeResp{
+			b, bp, encErr = encodeQueueClaimWorkNodeRespMaybePooled(poolResp, QueueClaimWorkNodeResp{
 				Err: EncodeWireError(opErr),
 			})
 		}
+		out.respBP = bp
 		out.wireErr = opErr
 		if opErr == nil && len(resp.Resp.Items) > 0 {
 			out.readBytes = int64(len(b))
@@ -681,6 +763,9 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 		immediateRetries  int
 	)
 
+	var primariesBuf [16]*mountedShard
+	var blockedBuf [16]*mountedShard
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return encodeResp(stqueue.ClaimWorkNodeResp{}, nil, err)
@@ -692,7 +777,7 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 		// Snapshot wake generations strictly before scanning local primaries so
 		// any readiness/topology event racing our scan prevents Wait from parking.
 		wakeSnap := n.queueWakeHub.Snapshot(filter)
-		primaries := n.localPrimaryQueueShards(filter)
+		primaries := n.appendLocalPrimaryQueueShards(primariesBuf[:0], filter)
 		primaryCount := uint32(len(primaries))
 
 		// Run the cross-shard replay lookup on iteration 0, whenever topology
@@ -754,103 +839,85 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 			lastOverloadErr   error
 		)
 
-		tryShard := func(ms *mountedShard) (stqueue.ClaimWorkResp, bool, error) {
-			// a parked caller can miss recovery if the only ready pointer
-			// was already due when another caller took the probe.
-			if rep := ms.replica.Replicator(); rep.claimBackpressured() {
-				if !rep.claimProbe.CompareAndSwap(false, true) {
-					erroredShards++
-					lastOverloadErr = statestore.ErrLimitExceeded
-					retryMS := n.clock.NowMS() + claimWorkLimitBaseBackoff.Milliseconds()
-					if earliestWakeMS == 0 || retryMS < earliestWakeMS {
-						earliestWakeMS = retryMS
-					}
-					return stqueue.ClaimWorkResp{}, false, nil
-				}
-				defer rep.claimProbe.Store(false)
-			}
-			termBefore, termErr := ms.replica.CheckPrimaryReadTerm()
-			if termErr != nil {
-				return stqueue.ClaimWorkResp{}, false, nil
-			}
-			singleReq := stqueue.ClaimWorkReq{
-				OwnerID:     cwReq.OwnerID,
-				Seq:         cwReq.Seq,
-				ClientID:    cwReq.ClientID,
-				MaxItems:    cwReq.MaxItems,
-				LeaseTTLMS:  cwReq.LeaseTTLMS,
-				Provisional: true,
-				LookaheadMS: cwReq.LookaheadMS,
-				MaxWait:     0,
-				ShardID:     ms.shardID,
-			}
-			tryRes, tryErr := queueengine.TryClaimWorkOnce(ctx, queueengine.ClaimWorkDeps{
-				Clock:                             n.clock,
-				Hub:                               ms.queue.ReadyHub(),
-				WithTable:                         ms.queue.WithTable,
-				HasMaterializablePendingFinalizes: ms.queue.HasMaterializablePendingFinalizes,
-				FenceCh:                           ms.queue.FenceCh(),
-				CheckPrimaryWrite:                 ms.replica.CheckPrimaryWrite,
-				VerifyBeforeRecord:                func() error { return recheckRead(ms, termBefore, nil) },
-				Replay:                            ms.queue.ClaimWorkReplay(),
-				TriggerRotateProbe:                ms.queueRotateTrigger,
-			}, singleReq)
-			if tryErr != nil {
-				// a staged claim can wrap a fence or overload error.  the
-				// same nonce must never start a second claim on a sibling.
-				if errors.Is(tryErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(tryErr, engine.ErrMutationOutcomeUnknown) {
-					if hasNonce {
-						n.queueWakeHub.markUnknown(nonceKey, cwReq.LeaseTTLMS)
-					}
-					return stqueue.ClaimWorkResp{}, false, tryErr
-				}
-				if ctx.Err() != nil {
-					return stqueue.ClaimWorkResp{}, false, ctx.Err()
-				}
-				if isSkippableClaimWorkNodeShardErr(tryErr) {
-					return stqueue.ClaimWorkResp{}, false, nil
-				}
-				if errors.Is(tryErr, stqueue.ErrOverlayFull) || errors.Is(tryErr, stqueue.ErrArenaFull) {
-					erroredShards++
-					lastOverloadErr = tryErr
-					return stqueue.ClaimWorkResp{}, false, nil
-				}
-				return stqueue.ClaimWorkResp{}, false, tryErr
-			}
-			if len(tryRes.Resp.Items) > 0 {
-				if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
-					_ = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
-						qTbl.ReleaseVolatileTokens(tryRes.Resp.Pointer, tryRes.Resp.Items)
-						return nil
-					})
-					return stqueue.ClaimWorkResp{}, false, nil
-				}
-				return tryRes.Resp, true, nil
-			}
-			if tryRes.NextWakeMS > 0 && (earliestWakeMS == 0 || tryRes.NextWakeMS < earliestWakeMS) {
-				earliestWakeMS = tryRes.NextWakeMS
-			}
-			if tryRes.ShouldRetryImmediate {
-				anyImmediateRetry = true
-			}
-			return stqueue.ClaimWorkResp{}, false, nil
-		}
-
-		for ms := range claimWorkNodeOrder(primaries, round, hint) {
-			claimed, ok, fatalErr := tryShard(ms)
-			if fatalErr != nil {
-				return encodeResp(stqueue.ClaimWorkNodeResp{}, nil, fatalErr)
-			}
-			if ok {
-				return encodeResp(stqueue.ClaimWorkNodeResp{
-					ShardID:           ms.shardID,
-					Resp:              claimed,
-					PrimaryShardCount: primaryCount,
-				}, ms, nil)
+		// Partition primaries into healthy and backpressured groups in place
+		// (matching claimWorkNodeOrder) without allocating an iterator closure.
+		healthy := primaries[:0]
+		blocked := blockedBuf[:0]
+		for _, ms := range primaries {
+			if ms.replica.Replicator().claimBackpressured() {
+				blocked = append(blocked, ms)
+			} else {
+				healthy = append(healthy, ms)
 			}
 		}
 
-		if erroredShards == len(primaries) && lastOverloadErr != nil {
+		for g := 0; g < 2; g++ {
+			group := healthy
+			if g == 1 {
+				group = blocked
+			}
+			if len(group) == 0 {
+				continue
+			}
+			if hint != 0 {
+				for _, ms := range group {
+					if ms.shardID == hint {
+						claimed, ok, nextWake, retryImm, overloadErr, fatalErr := n.tryClaimWorkNodeShard(ctx, ms, &cwReq, hasNonce, nonceKey)
+						if fatalErr != nil {
+							return encodeResp(stqueue.ClaimWorkNodeResp{}, nil, fatalErr)
+						}
+						if ok {
+							return encodeResp(stqueue.ClaimWorkNodeResp{
+								ShardID:           ms.shardID,
+								Resp:              claimed,
+								PrimaryShardCount: primaryCount,
+							}, ms, nil)
+						}
+						if overloadErr != nil {
+							erroredShards++
+							lastOverloadErr = overloadErr
+						}
+						if nextWake > 0 && (earliestWakeMS == 0 || nextWake < earliestWakeMS) {
+							earliestWakeMS = nextWake
+						}
+						if retryImm {
+							anyImmediateRetry = true
+						}
+						break
+					}
+				}
+			}
+			start := int(round % uint64(len(group)))
+			for i := range group {
+				ms := group[(start+i)%len(group)]
+				if ms.shardID == hint {
+					continue
+				}
+				claimed, ok, nextWake, retryImm, overloadErr, fatalErr := n.tryClaimWorkNodeShard(ctx, ms, &cwReq, hasNonce, nonceKey)
+				if fatalErr != nil {
+					return encodeResp(stqueue.ClaimWorkNodeResp{}, nil, fatalErr)
+				}
+				if ok {
+					return encodeResp(stqueue.ClaimWorkNodeResp{
+						ShardID:           ms.shardID,
+						Resp:              claimed,
+						PrimaryShardCount: primaryCount,
+					}, ms, nil)
+				}
+				if overloadErr != nil {
+					erroredShards++
+					lastOverloadErr = overloadErr
+				}
+				if nextWake > 0 && (earliestWakeMS == 0 || nextWake < earliestWakeMS) {
+					earliestWakeMS = nextWake
+				}
+				if retryImm {
+					anyImmediateRetry = true
+				}
+			}
+		}
+
+		if erroredShards == int(primaryCount) && lastOverloadErr != nil {
 			return encodeResp(stqueue.ClaimWorkNodeResp{}, nil, lastOverloadErr)
 		}
 
@@ -889,4 +956,88 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 		}
 		hintShardID = wokenHint
 	}
+}
+
+func (n *Node) tryClaimWorkNodeShard(
+	ctx context.Context,
+	ms *mountedShard,
+	cwReq *stqueue.ClaimWorkNodeReq,
+	hasNonce bool,
+	nonceKey queueengine.ClaimWorkNonceKey,
+) (claimed stqueue.ClaimWorkResp, ok bool, nextWakeMS int64, immediateRetry bool, overloadErr error, fatalErr error) {
+	// a parked caller can miss recovery if the only ready pointer
+	// was already due when another caller took the probe.
+	if rep := ms.replica.Replicator(); rep.claimBackpressured() {
+		if !rep.claimProbe.CompareAndSwap(false, true) {
+			retryMS := n.clock.NowMS() + claimWorkLimitBaseBackoff.Milliseconds()
+			return stqueue.ClaimWorkResp{}, false, retryMS, false, statestore.ErrLimitExceeded, nil
+		}
+		defer rep.claimProbe.Store(false)
+	}
+	termBefore, termErr := ms.replica.CheckPrimaryReadTerm()
+	if termErr != nil {
+		return stqueue.ClaimWorkResp{}, false, 0, false, nil, nil
+	}
+	singleReq := stqueue.ClaimWorkReq{
+		OwnerID:     cwReq.OwnerID,
+		Seq:         cwReq.Seq,
+		ClientID:    cwReq.ClientID,
+		MaxItems:    cwReq.MaxItems,
+		LeaseTTLMS:  cwReq.LeaseTTLMS,
+		Provisional: true,
+		LookaheadMS: cwReq.LookaheadMS,
+		MaxWait:     0,
+		ShardID:     ms.shardID,
+	}
+	tryRes, tryErr := queueengine.TryClaimWorkOnce(ctx, queueengine.ClaimWorkDeps{
+		Clock:                             n.clock,
+		Hub:                               ms.queue.ReadyHub(),
+		TablePinner:                       ms.queue,
+		HasMaterializablePendingFinalizes: ms.hasMaterializablePendingFinalizesFn(),
+		FenceCh:                           ms.queue.FenceCh(),
+		CheckPrimaryWrite:                 ms.primaryWriteCheckFn(),
+		ReadTermVerifier:                  ms,
+		ReadTermBefore:                    termBefore,
+		Replay:                            ms.queue.ClaimWorkReplay(),
+		TriggerRotateProbe:                ms.queueRotateTrigger,
+	}, singleReq)
+	if tryErr != nil {
+		// a staged claim can wrap a fence or overload error.  the
+		// same nonce must never start a second claim on a sibling.
+		if errors.Is(tryErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(tryErr, engine.ErrMutationOutcomeUnknown) {
+			if hasNonce {
+				n.queueWakeHub.markUnknown(nonceKey, cwReq.LeaseTTLMS)
+			}
+			return stqueue.ClaimWorkResp{}, false, 0, false, nil, tryErr
+		}
+		if ctx.Err() != nil {
+			return stqueue.ClaimWorkResp{}, false, 0, false, nil, ctx.Err()
+		}
+		if isSkippableClaimWorkNodeShardErr(tryErr) {
+			return stqueue.ClaimWorkResp{}, false, 0, false, nil, nil
+		}
+		if errors.Is(tryErr, stqueue.ErrOverlayFull) || errors.Is(tryErr, stqueue.ErrArenaFull) {
+			return stqueue.ClaimWorkResp{}, false, 0, false, tryErr, nil
+		}
+		return stqueue.ClaimWorkResp{}, false, 0, false, nil, tryErr
+	}
+	if len(tryRes.Resp.Items) > 0 {
+		if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+			releaseVolatileTokensPinned(ms.queue, tryRes.Resp.Pointer, tryRes.Resp.Items)
+			return stqueue.ClaimWorkResp{}, false, 0, false, nil, nil
+		}
+		return tryRes.Resp, true, 0, false, nil, nil
+	}
+	return stqueue.ClaimWorkResp{}, false, tryRes.NextWakeMS, tryRes.ShouldRetryImmediate, nil, nil
+}
+
+func releaseVolatileTokensPinned(qs *QueueShard, ptr stqueue.PointerKey, items []stqueue.ClaimedItem) {
+	qTbl, err := qs.AcquireTable()
+	if err != nil {
+		return
+	}
+	defer func() {
+		_ = qs.ReleaseTable(nil)
+	}()
+	qTbl.ReleaseVolatileTokens(ptr, items)
 }

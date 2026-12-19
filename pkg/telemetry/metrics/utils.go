@@ -245,8 +245,8 @@ func RecordIntHistogramMetric(ctx context.Context, value int64, opts HistogramOp
 // records through it without building a metric name, tags or attributes on
 // every call.  build one per distinct tag set and keep it.
 type PreparedHistogram struct {
-	h   metric.Int64Histogram
-	opt metric.RecordOption
+	h    metric.Int64Histogram
+	opts []metric.RecordOption
 }
 
 // PrepareHistogram resolves the instrument and the attribute set for opts.
@@ -259,12 +259,15 @@ func PrepareHistogram(ctx context.Context, opts HistogramOpt) (*PreparedHistogra
 	if opts.Tags != nil {
 		attrs = parseAttributes(ctx, opts.Tags)
 	}
-	return &PreparedHistogram{h: h, opt: metric.WithAttributeSet(attribute.NewSet(attrs...))}, nil
+	return &PreparedHistogram{
+		h:    h,
+		opts: []metric.RecordOption{metric.WithAttributeSet(attribute.NewSet(attrs...))},
+	}, nil
 }
 
 // Record records one observation.
 func (p *PreparedHistogram) Record(ctx context.Context, value int64) {
-	p.h.Record(ctx, value, p.opt)
+	p.h.Record(ctx, value, p.opts...)
 }
 
 // RecordDuration records a duration in milliseconds, the unit every duration

@@ -603,6 +603,23 @@ func (s *QueueShard) ReadyHub() *queueengine.ReadyHub { return s.hub }
 // to deduplicate retried ClaimWork RPCs.
 func (s *QueueShard) ClaimWorkReplay() *queueengine.ClaimWorkReplayCache { return s.claimReplay }
 
+// AcquireTable pins the shard's active *queueengine.Table open against
+// concurrent snapshot installs or Close without allocating a callback closure.
+// On nil error, callers MUST call ReleaseTable(opErr) when done.
+func (s *QueueShard) AcquireTable() (*queueengine.Table, error) {
+	tbl, err := s.shard.AcquireTable()
+	if err != nil {
+		return nil, mapQueueError(err)
+	}
+	return tbl, nil
+}
+
+// ReleaseTable records any read error, unpins the Table acquired by
+// AcquireTable, and maps queue errors to cluster sentinels.
+func (s *QueueShard) ReleaseTable(opErr error) error {
+	return mapQueueError(s.shard.ReleaseTable(opErr))
+}
+
 // WithTable runs fn against the shard's active *queueengine.Table while pinning
 // it open against concurrent snapshot installs or Close.
 func (s *QueueShard) WithTable(fn func(*queueengine.Table) error) error {

@@ -525,10 +525,17 @@ func putFrameBuf(bp *[]byte, class int) {
 	framePools[class].Put(bp)
 }
 
-// Bulk reassembly buffer size classes for sync.Pool reuse. Power-of-two
-// buckets up to 32 MiB plus MaxBulkFrameBytes (40 MiB) cover chunked
-// bulk transfers without allocating a fresh multi-MiB slice per RPC.
-var bulkRecvSizes = [8]int{
+// Receive buffer size classes for sync.Pool reuse. Power-of-two/four buckets
+// from 512 B up through MaxSmallFrameBytes (256 KiB) and MaxBulkFrameBytes
+// (40 MiB) cover both small control/bulk RPC request frames and chunked bulk
+// transfers without allocating a fresh slice per RPC.
+var bulkRecvSizes = [14]int{
+	512,
+	2 << 10,
+	8 << 10,
+	32 << 10,
+	64 << 10,
+	MaxSmallFrameBytes,
 	512 << 10,
 	1 << 20,
 	2 << 20,
@@ -539,7 +546,13 @@ var bulkRecvSizes = [8]int{
 	MaxBulkFrameBytes,
 }
 
-var bulkRecvPools = [8]sync.Pool{
+var bulkRecvPools = [14]sync.Pool{
+	{New: func() any { b := make([]byte, 512); return &b }},
+	{New: func() any { b := make([]byte, 2<<10); return &b }},
+	{New: func() any { b := make([]byte, 8<<10); return &b }},
+	{New: func() any { b := make([]byte, 32<<10); return &b }},
+	{New: func() any { b := make([]byte, 64<<10); return &b }},
+	{New: func() any { b := make([]byte, MaxSmallFrameBytes); return &b }},
 	{New: func() any { b := make([]byte, 512<<10); return &b }},
 	{New: func() any { b := make([]byte, 1<<20); return &b }},
 	{New: func() any { b := make([]byte, 2<<20); return &b }},

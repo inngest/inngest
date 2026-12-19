@@ -20,7 +20,18 @@ const refusalLogMessage = "tcp: refused a connection; check the auth token and T
 
 // Handler processes an inbound RPC request and returns the response message ID
 // and payload (or an error that is sent back to the caller as a RemoteError).
+// The input payload slice is only valid until Handler returns and must be
+// cloned if retained past return.
 type Handler func(ctx context.Context, msgID uint8, payload []byte) (respMsgID uint8, respPayload []byte, err error)
+
+// PooledHandler processes an inbound RPC request and may return a pooled
+// response buffer (respBuf) paired with a release callback (typically a
+// package-level pool release function to avoid closure allocations).
+// Transport invokes release(respBuf) after respPayload has been copied into
+// the outbound frame buffer (or immediately if the request is canceled or
+// errors out). The input payload slice is only valid until PooledHandler
+// returns.
+type PooledHandler func(ctx context.Context, msgID uint8, payload []byte) (respMsgID uint8, respPayload []byte, respBuf *[]byte, release func(*[]byte), err error)
 
 // Config configures a Transport instance. Zero values use safe defaults.
 type Config struct {
@@ -280,6 +291,20 @@ func (t *Transport) Listen(addr string, handler Handler) (string, error) {
 	if handler == nil {
 		return "", errors.New("tcp: handler must not be nil")
 	}
+	return t.listen(addr, handler, nil)
+}
+
+// ListenPooled binds a TCP listener like Listen, dispatching requests to
+// handler and invoking its returned release callback after the response bytes
+// have been copied onto the wire.
+func (t *Transport) ListenPooled(addr string, handler PooledHandler) (string, error) {
+	if handler == nil {
+		return "", errors.New("tcp: handler must not be nil")
+	}
+	return t.listen(addr, nil, handler)
+}
+
+func (t *Transport) listen(addr string, handler Handler, pooledHandler PooledHandler) (string, error) {
 	if t.cfg.LoopbackOnly && !IsLoopbackAddr(addr) {
 		return "", fmt.Errorf("%w: listen address %q", ErrLoopbackOnly, addr)
 	}
@@ -303,7 +328,7 @@ func (t *Transport) Listen(addr string, handler Handler) (string, error) {
 	t.ln = ln
 	t.lnDone = make(chan struct{})
 
-	go t.acceptLoop(ln, handler)
+	go t.acceptLoopWithPooled(ln, handler, pooledHandler)
 	return ln.Addr().String(), nil
 }
 
@@ -313,6 +338,10 @@ const (
 )
 
 func (t *Transport) acceptLoop(ln net.Listener, handler Handler) {
+	t.acceptLoopWithPooled(ln, handler, nil)
+}
+
+func (t *Transport) acceptLoopWithPooled(ln net.Listener, handler Handler, pooledHandler PooledHandler) {
 	defer close(t.lnDone)
 	backoff := acceptBackoffMin
 	for {
@@ -348,12 +377,16 @@ func (t *Transport) acceptLoop(ln net.Listener, handler Handler) {
 		t.wg.Add(1)
 		go func(c net.Conn) {
 			defer t.wg.Done()
-			t.handleAcceptedConn(c, handler)
+			t.handleAcceptedConnWithPooled(c, handler, pooledHandler)
 		}(conn)
 	}
 }
 
 func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
+	t.handleAcceptedConnWithPooled(conn, handler, nil)
+}
+
+func (t *Transport) handleAcceptedConnWithPooled(conn net.Conn, handler Handler, pooledHandler PooledHandler) {
 	tuneTCPConn(conn, defaultKeepAlivePeriod)
 
 	t.srvMu.Lock()
@@ -421,13 +454,14 @@ func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
 		replHandlerSem = t.replBulkHandlerSem
 		bulkRecvBudget = t.nodeBulkRecvBudget
 	}
-	ss := newServerStream(
+	ss := newServerStreamWithPooled(
 		out,
 		lane,
 		hs,
 		t.cfg,
 		&t.stats,
 		handler,
+		pooledHandler,
 		handlerSem,
 		replHandlerSem,
 		t.coordHandlerSem,

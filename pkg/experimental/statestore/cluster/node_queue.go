@@ -393,6 +393,7 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 
 	ms.queue = qShard
 	ms.queuePebble = isPebble
+	ms.queueHasMatPending = qShard.HasMaterializablePendingFinalizes
 	ms.store = qShard
 	ms.snap = qShard
 	repCfg.Store = qShard
@@ -920,14 +921,16 @@ func (s *QueueShard) withMutation(ctx context.Context, fn func(context.Context, 
 	return s.WithTable(func(tbl *queueengine.Table) error { return fn(ctx, tbl) })
 }
 
-func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
+func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload []byte, poolResp bool) (uint8, []byte, clientRPCOutcome, error) {
 	var zero16 [16]byte
 	switch msgID {
 	case MsgQueueEnqueue:
-		req, err := DecodeQueueEnqueueReq(payload)
+		req, err := decodeQueueEnqueueReqBorrowed(payload)
 		if err != nil {
-			b, encErr := EncodeQueueEnqueueResp(QueueEnqueueResp{Err: EncodeWireError(err)})
-			return msgID, b, queueDecodeErrOutcome(err), encErr
+			b, bp, encErr := encodeQueueEnqueueRespMaybePooled(poolResp, QueueEnqueueResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
 		}
 		out := newQueueOutcome(
 			queueScopeFromPath(req.Req.Pointer.Scope),
@@ -939,7 +942,8 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
-			b, encErr := EncodeQueueEnqueueResp(QueueEnqueueResp{Err: EncodeWireError(err)})
+			b, bp, encErr := encodeQueueEnqueueRespMaybePooled(poolResp, QueueEnqueueResp{Err: EncodeWireError(err)})
+			out.respBP = bp
 			return msgID, b, out, encErr
 		}
 		var res stqueue.EnqueueResp
@@ -950,19 +954,22 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
-		b, encErr := EncodeQueueEnqueueResp(QueueEnqueueResp{
+		b, bp, encErr := encodeQueueEnqueueRespMaybePooled(poolResp, QueueEnqueueResp{
 			Err:             EncodeWireError(err),
 			LSN:             res.LSN,
 			ItemIDHash:      res.ItemIDHash,
 			ExistingGroupID: res.ExistingGroupID,
 		})
+		out.respBP = bp
 		return msgID, b, out, encErr
 
 	case MsgQueueClaimBatch:
 		req, err := DecodeQueueClaimBatchReq(payload)
 		if err != nil {
-			b, encErr := EncodeQueueClaimBatchResp(QueueClaimBatchResp{Err: EncodeWireError(err)})
-			return msgID, b, queueDecodeErrOutcome(err), encErr
+			b, bp, encErr := encodeQueueClaimBatchRespMaybePooled(poolResp, QueueClaimBatchResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
 		}
 		out := newQueueOutcome(
 			queueScopeFromPath(req.Req.Pointer.Scope),
@@ -988,7 +995,8 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
-			b, encErr := EncodeQueueClaimBatchResp(QueueClaimBatchResp{Err: EncodeWireError(err)})
+			b, bp, encErr := encodeQueueClaimBatchRespMaybePooled(poolResp, QueueClaimBatchResp{Err: EncodeWireError(err)})
+			out.respBP = bp
 			return msgID, b, out, encErr
 		}
 		var res stqueue.ClaimBatchResp
@@ -1010,11 +1018,13 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
-		b, encErr := EncodeQueueClaimBatchResp(QueueClaimBatchResp{
+		b, bp, encErr := encodeQueueClaimBatchRespMaybePooled(poolResp, QueueClaimBatchResp{
 			Err:  EncodeWireError(err),
 			Resp: res,
 		})
 		if encErr == nil && err == nil && len(b) > queueBulkResponseMaxBytes() {
+			releaseBinBuf(bp)
+			bp = nil
 			n.log().Warn("cluster: QueueClaimBatch response exceeded MaxQueueBulkResponseBytes",
 				"node_id", n.cfg.NodeID,
 				"shard_id", req.Header.ShardID,
@@ -1023,10 +1033,11 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			)
 			err = fmt.Errorf("cluster: QueueClaimBatch response size %d exceeds max bulk response size %d: %w",
 				len(b), queueBulkResponseMaxBytes(), stqueue.ErrMutationOutcomeUnknown)
-			b, encErr = EncodeQueueClaimBatchResp(QueueClaimBatchResp{
+			b, bp, encErr = encodeQueueClaimBatchRespMaybePooled(poolResp, QueueClaimBatchResp{
 				Err: EncodeWireError(err),
 			})
 		}
+		out.respBP = bp
 		out.wireErr = err
 		if err == nil && len(res.Items) > 0 {
 			out.readBytes = int64(len(b))
@@ -1036,8 +1047,10 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 	case MsgQueueConfirmLease:
 		req, err := DecodeQueueConfirmLeaseReq(payload)
 		if err != nil {
-			b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{Err: EncodeWireError(err)})
-			return msgID, b, queueDecodeErrOutcome(err), encErr
+			b, bp, encErr := encodeQueueConfirmLeaseRespMaybePooled(poolResp, QueueConfirmLeaseResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
 		}
 		out := newQueueOutcome(zero16, [16]byte(req.Req.ItemIDHash), int64(len(payload)))
 		ms, _, termBefore, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, false)
@@ -1047,7 +1060,8 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
-			b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{Err: EncodeWireError(err)})
+			b, bp, encErr := encodeQueueConfirmLeaseRespMaybePooled(poolResp, QueueConfirmLeaseResp{Err: EncodeWireError(err)})
+			out.respBP = bp
 			return msgID, b, out, encErr
 		}
 		var expMS int64
@@ -1066,17 +1080,20 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
-		b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{
+		b, bp, encErr := encodeQueueConfirmLeaseRespMaybePooled(poolResp, QueueConfirmLeaseResp{
 			Err:              EncodeWireError(err),
 			LeaseExpiresAtMS: expMS,
 		})
+		out.respBP = bp
 		return msgID, b, out, encErr
 
 	case MsgQueueExtendLease:
 		req, err := DecodeQueueExtendLeaseReq(payload)
 		if err != nil {
-			b, encErr := EncodeQueueExtendLeaseResp(QueueExtendLeaseResp{Err: EncodeWireError(err)})
-			return msgID, b, queueDecodeErrOutcome(err), encErr
+			b, bp, encErr := encodeQueueExtendLeaseRespMaybePooled(poolResp, QueueExtendLeaseResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
 		}
 		out := newQueueOutcome(zero16, [16]byte(req.Req.ItemIDHash), int64(len(payload)))
 		var (
@@ -1094,7 +1111,8 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
-			b, encErr := EncodeQueueExtendLeaseResp(QueueExtendLeaseResp{Err: EncodeWireError(err)})
+			b, bp, encErr := encodeQueueExtendLeaseRespMaybePooled(poolResp, QueueExtendLeaseResp{Err: EncodeWireError(err)})
+			out.respBP = bp
 			return msgID, b, out, encErr
 		}
 		var expMS int64
@@ -1113,24 +1131,28 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
-		b, encErr := EncodeQueueExtendLeaseResp(QueueExtendLeaseResp{
+		b, bp, encErr := encodeQueueExtendLeaseRespMaybePooled(poolResp, QueueExtendLeaseResp{
 			Err:              EncodeWireError(err),
 			LeaseExpiresAtMS: expMS,
 		})
+		out.respBP = bp
 		return msgID, b, out, encErr
 
 	case MsgQueueAckLease:
 		req, err := DecodeQueueAckLeaseReq(payload)
 		if err != nil {
-			b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{Err: EncodeWireError(err)})
-			return msgID, b, queueDecodeErrOutcome(err), encErr
+			b, bp, encErr := encodeQueueAckLeaseRespMaybePooled(poolResp, QueueAckLeaseResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
 		}
 		out := newQueueOutcome(zero16, [16]byte(req.Req.ItemIDHash), int64(len(payload)))
 		ms, _, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
-			b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{Err: EncodeWireError(err)})
+			b, bp, encErr := encodeQueueAckLeaseRespMaybePooled(poolResp, QueueAckLeaseResp{Err: EncodeWireError(err)})
+			out.respBP = bp
 			return msgID, b, out, encErr
 		}
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
@@ -1140,16 +1162,19 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
-		b, encErr := EncodeQueueAckLeaseResp(QueueAckLeaseResp{
+		b, bp, encErr := encodeQueueAckLeaseRespMaybePooled(poolResp, QueueAckLeaseResp{
 			Err: EncodeWireError(err),
 		})
+		out.respBP = bp
 		return msgID, b, out, encErr
 
 	case MsgQueueRequeue:
-		req, err := DecodeQueueRequeueReq(payload)
+		req, err := decodeQueueRequeueReqBorrowed(payload)
 		if err != nil {
-			b, encErr := EncodeQueueRequeueResp(QueueRequeueResp{Err: EncodeWireError(err)})
-			return msgID, b, queueDecodeErrOutcome(err), encErr
+			b, bp, encErr := encodeQueueRequeueRespMaybePooled(poolResp, QueueRequeueResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
 		}
 		out := newQueueOutcome(
 			queueScopeFromOptPointer(req.Req.NewPointer, zero16),
@@ -1160,7 +1185,8 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
-			b, encErr := EncodeQueueRequeueResp(QueueRequeueResp{Err: EncodeWireError(err)})
+			b, bp, encErr := encodeQueueRequeueRespMaybePooled(poolResp, QueueRequeueResp{Err: EncodeWireError(err)})
+			out.respBP = bp
 			return msgID, b, out, encErr
 		}
 		if req.Req.NewPointer != nil && tbl != nil {
@@ -1168,9 +1194,10 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 				routeErr := fmt.Errorf("cluster: requeue NewPointer routes to shard %d, expected %d: %w",
 					target.ShardID, req.Header.ShardID, stqueue.ErrInvalidArg)
 				out.wireErr = routeErr
-				b, encErr := EncodeQueueRequeueResp(QueueRequeueResp{
+				b, bp, encErr := encodeQueueRequeueRespMaybePooled(poolResp, QueueRequeueResp{
 					Err: EncodeWireError(routeErr),
 				})
+				out.respBP = bp
 				return msgID, b, out, encErr
 			}
 		}
@@ -1181,9 +1208,10 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		})
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
-		b, encErr := EncodeQueueRequeueResp(QueueRequeueResp{
+		b, bp, encErr := encodeQueueRequeueRespMaybePooled(poolResp, QueueRequeueResp{
 			Err: EncodeWireError(err),
 		})
+		out.respBP = bp
 		return msgID, b, out, encErr
 
 	case MsgQueueUnclaimAndPark:
@@ -1287,11 +1315,12 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		res, err := queueengine.RunClaimWork(claimCtx, queueengine.ClaimWorkDeps{
 			Clock:                             n.clock,
 			Hub:                               ms.queue.ReadyHub(),
-			WithTable:                         ms.queue.WithTable,
-			HasMaterializablePendingFinalizes: ms.queue.HasMaterializablePendingFinalizes,
+			TablePinner:                       ms.queue,
+			HasMaterializablePendingFinalizes: ms.hasMaterializablePendingFinalizesFn(),
 			FenceCh:                           ms.queue.FenceCh(),
-			CheckPrimaryWrite:                 ms.replica.CheckPrimaryWrite,
-			VerifyBeforeRecord:                func() error { return recheckRead(ms, termBefore, nil) },
+			CheckPrimaryWrite:                 ms.primaryWriteCheckFn(),
+			ReadTermVerifier:                  ms,
+			ReadTermBefore:                    termBefore,
 			Replay:                            ms.queue.ClaimWorkReplay(),
 			Margin:                            stqueue.DefaultClaimWorkMargin,
 			MaxParkSlice:                      stqueue.MaxClaimWorkParkSlice,
@@ -1310,11 +1339,13 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
-		b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{
+		b, bp, encErr := encodeQueueClaimWorkRespMaybePooled(poolResp, QueueClaimWorkResp{
 			Err:  EncodeWireError(err),
 			Resp: res,
 		})
 		if encErr == nil && err == nil && len(b) > queueBulkResponseMaxBytes() {
+			releaseBinBuf(bp)
+			bp = nil
 			// ClaimBatch already bounds claimed batches at overlayMaxPayload/2
 			// (16 MiB < 32 MiB MaxQueueBulkResponseBytes < 40 MiB
 			// tcp.MaxBulkFrameBytes). Guard defensively so an oversized wire
@@ -1327,10 +1358,11 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			)
 			err = fmt.Errorf("cluster: QueueClaimWork response size %d exceeds max bulk response size %d: %w",
 				len(b), queueBulkResponseMaxBytes(), stqueue.ErrMutationOutcomeUnknown)
-			b, encErr = EncodeQueueClaimWorkResp(QueueClaimWorkResp{
+			b, bp, encErr = encodeQueueClaimWorkRespMaybePooled(poolResp, QueueClaimWorkResp{
 				Err: EncodeWireError(err),
 			})
 		}
+		out.respBP = bp
 		out.wireErr = err
 		if err == nil && len(res.Items) > 0 {
 			out.readBytes = int64(len(b))
@@ -1349,13 +1381,15 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 	case MsgQueueClaimWorkNode:
 		ctx, finish := engine.WithDeferredPostCommitWait(ctx)
 		defer finish()
-		return n.handleQueueClaimWorkNode(ctx, msgID, payload)
+		return n.handleQueueClaimWorkNode(ctx, msgID, payload, poolResp)
 
 	case MsgQueueCommitLease:
-		req, err := DecodeQueueCommitLeaseReq(payload)
+		req, err := decodeQueueCommitLeaseReqBorrowed(payload)
 		if err != nil {
-			b, encErr := EncodeQueueCommitLeaseResp(QueueCommitLeaseResp{Err: EncodeWireError(err)})
-			return msgID, b, queueDecodeErrOutcome(err), encErr
+			b, bp, encErr := encodeQueueCommitLeaseRespMaybePooled(poolResp, QueueCommitLeaseResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
 		}
 		var commitScope [16]byte
 		if len(req.Req.Next) > 0 {
@@ -1366,7 +1400,8 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
-			b, encErr := EncodeQueueCommitLeaseResp(QueueCommitLeaseResp{Err: EncodeWireError(err)})
+			b, bp, encErr := encodeQueueCommitLeaseRespMaybePooled(poolResp, QueueCommitLeaseResp{Err: EncodeWireError(err)})
+			out.respBP = bp
 			return msgID, b, out, encErr
 		}
 		if tbl != nil {
@@ -1375,9 +1410,10 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 					routeErr := fmt.Errorf("cluster: commit lease next[%d] routes to shard %d, expected %d: %w",
 						i, target.ShardID, req.Header.ShardID, stqueue.ErrInvalidArg)
 					out.wireErr = routeErr
-					b, encErr := EncodeQueueCommitLeaseResp(QueueCommitLeaseResp{
+					b, bp, encErr := encodeQueueCommitLeaseRespMaybePooled(poolResp, QueueCommitLeaseResp{
 						Err: EncodeWireError(routeErr),
 					})
+					out.respBP = bp
 					return msgID, b, out, encErr
 				}
 			}
@@ -1395,10 +1431,11 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		if err != nil {
 			results = nil
 		}
-		b, encErr := EncodeQueueCommitLeaseResp(QueueCommitLeaseResp{
+		b, bp, encErr := encodeQueueCommitLeaseRespMaybePooled(poolResp, QueueCommitLeaseResp{
 			Err:     EncodeWireError(err),
 			Results: results,
 		})
+		out.respBP = bp
 		return msgID, b, out, encErr
 
 	case MsgQueueCancelItem:
@@ -2468,7 +2505,8 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 				}
 			}
 		}
-		b, encErr := EncodeQueueConfirmLeaseBatchResp(wireResp)
+		b, bp, encErr := encodeQueueConfirmLeaseBatchRespMaybePooled(poolResp, wireResp)
+		out.respBP = bp
 		return msgID, b, out, encErr
 
 	case MsgQueueAckLeaseBatch:
@@ -2535,7 +2573,8 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 				}
 			}
 		}
-		b, encErr := EncodeQueueAckLeaseBatchResp(wireResp)
+		b, bp, encErr := encodeQueueAckLeaseBatchRespMaybePooled(poolResp, wireResp)
+		out.respBP = bp
 		return msgID, b, out, encErr
 
 	default:

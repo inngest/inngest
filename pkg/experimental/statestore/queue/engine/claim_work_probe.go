@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
 // externalProbeFlight coordinates concurrent non-rotating ProbeOverflowIntoHub
@@ -239,6 +240,65 @@ func runSingleflightExternalProbe(
 	onlyIfPending bool,
 	curReadyGenPtr *atomic.Uint64,
 ) (externalProbeOutcome, bool, error) {
+	deps.NowMS = nowMSFn
+	return runSingleflightExternalProbeWithClock(ctx, &deps, deps.Clock, nowMS, lookaheadMS, onlyIfPending, curReadyGenPtr)
+}
+
+func runExternalProbeLeader(
+	deps *ClaimWorkDeps,
+	flight *externalProbeFlight,
+	myNowMS int64,
+	lookaheadMS int64,
+) (externalProbeOutcome, error) {
+	var (
+		res           OverflowProbeResult
+		probeErr      error
+		withTableErr  error
+		readyGenPtr   *atomic.Uint64
+		tableReadyGen uint64
+		completed     bool
+	)
+	defer func() {
+		if !completed {
+			// Panic safety: always clear the active flight and close
+			// flight.done so waiting followers never deadlock.
+			deps.Hub.finishExternalProbe(flight, OverflowProbeResult{}, nil, nil, true, nil, 0)
+			return
+		}
+		if withTableErr != nil && isContextErr(withTableErr) {
+			// Leader cancellation isolation: do not propagate the
+			// leader's context error to live followers.
+			deps.Hub.finishExternalProbe(flight, OverflowProbeResult{}, nil, nil, true, nil, 0)
+			return
+		}
+		deps.Hub.finishExternalProbe(flight, res, probeErr, withTableErr, false, readyGenPtr, tableReadyGen)
+	}()
+
+	readyGenPtr, tableReadyGen, res, probeErr, withTableErr = claimProbeOverflow(deps, myNowMS, lookaheadMS)
+	completed = true
+	if withTableErr != nil {
+		return externalProbeOutcome{}, withTableErr
+	}
+	return externalProbeOutcome{
+		res:           res,
+		probeErr:      probeErr,
+		extGen:        flight.extGen,
+		evictGen:      flight.evictGen,
+		nowMS:         myNowMS,
+		readyGenPtr:   readyGenPtr,
+		tableReadyGen: tableReadyGen,
+	}, nil
+}
+
+func runSingleflightExternalProbeWithClock(
+	ctx context.Context,
+	deps *ClaimWorkDeps,
+	clk sys.Clock,
+	nowMS int64,
+	lookaheadMS int64,
+	onlyIfPending bool,
+	curReadyGenPtr *atomic.Uint64,
+) (externalProbeOutcome, bool, error) {
 	// Capture the caller's initial externalGen once so a follower that joins an
 	// older flight (started before myExtGen) loops at most once for myExtGen.
 	myExtGen := deps.Hub.ExternalGen()
@@ -264,7 +324,7 @@ func runSingleflightExternalProbe(
 		}
 
 		myNowMS := nowMS
-		if cur := nowMSFn(); cur > myNowMS {
+		if cur := claimNowMS(deps.NowMS, clk); cur > myNowMS {
 			myNowMS = cur
 		}
 		myCutoffMS := myNowMS + lookaheadMS
@@ -288,62 +348,11 @@ func runSingleflightExternalProbe(
 		}
 
 		if isLeader {
-			var (
-				res           OverflowProbeResult
-				probeErr      error
-				withTableErr  error
-				readyGenPtr   *atomic.Uint64
-				tableReadyGen uint64
-				completed     bool
-			)
-			func() {
-				defer func() {
-					if !completed {
-						// Panic safety: always clear the active flight and close
-						// flight.done so waiting followers never deadlock.
-						deps.Hub.finishExternalProbe(flight, OverflowProbeResult{}, nil, nil, true, nil, 0)
-						return
-					}
-					if withTableErr != nil && isContextErr(withTableErr) {
-						// Leader cancellation isolation: do not propagate the
-						// leader's context error to live followers.
-						deps.Hub.finishExternalProbe(flight, OverflowProbeResult{}, nil, nil, true, nil, 0)
-						return
-					}
-					deps.Hub.finishExternalProbe(flight, res, probeErr, withTableErr, false, readyGenPtr, tableReadyGen)
-				}()
-
-				withTableErr = deps.WithTable(func(tbl *Table) error {
-					readyGenPtr = &tbl.readyGen
-					tableReadyGen = readyGenPtr.Load()
-					if !deps.Hub.IsOverflowed() && !tbl.HasEvictedReadyPointers() {
-						res = OverflowProbeResult{}
-						return nil
-					}
-					deps.Hub.extProbeExecs.Add(1)
-					r, sErr := tbl.ProbeOverflowIntoHub(deps.Hub, myNowMS, lookaheadMS, false)
-					res = r
-					probeErr = sErr
-					if isTerminalPromoteError(sErr) {
-						return sErr
-					}
-					return nil
-				})
-				completed = true
-			}()
-
-			if withTableErr != nil {
-				return externalProbeOutcome{}, false, withTableErr
+			out, err := runExternalProbeLeader(deps, flight, myNowMS, lookaheadMS)
+			if err != nil {
+				return externalProbeOutcome{}, false, err
 			}
-			return externalProbeOutcome{
-				res:           res,
-				probeErr:      probeErr,
-				extGen:        flight.extGen,
-				evictGen:      flight.evictGen,
-				nowMS:         myNowMS,
-				readyGenPtr:   readyGenPtr,
-				tableReadyGen: tableReadyGen,
-			}, false, nil
+			return out, false, nil
 		}
 
 		select {
@@ -383,7 +392,7 @@ func runSingleflightExternalProbe(
 		}
 
 		afterNowMS := myNowMS
-		if cur := nowMSFn(); cur > afterNowMS {
+		if cur := claimNowMS(deps.NowMS, clk); cur > afterNowMS {
 			afterNowMS = cur
 		}
 		afterCutoffMS := afterNowMS + lookaheadMS

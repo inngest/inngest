@@ -309,13 +309,24 @@ func appendQueueEnqueueReq(dst []byte, req QueueEnqueueReq) ([]byte, error) {
 
 // DecodeQueueEnqueueReq decodes QueueEnqueueReq from binary bytes.
 func DecodeQueueEnqueueReq(b []byte) (QueueEnqueueReq, error) {
+	return decodeQueueEnqueueReq(b, false)
+}
+
+// decodeQueueEnqueueReqBorrowed decodes QueueEnqueueReq while borrowing ItemID,
+// ConstraintKeys, Payload, and KeySample directly from b. Callers must not
+// retain those slices after b is reused or released.
+func decodeQueueEnqueueReqBorrowed(b []byte) (QueueEnqueueReq, error) {
+	return decodeQueueEnqueueReq(b, true)
+}
+
+func decodeQueueEnqueueReq(b []byte, borrow bool) (QueueEnqueueReq, error) {
 	r := newBinReader(b)
 	var req QueueEnqueueReq
 	var err error
 	if req.Header, err = r.getClientHeader(); err != nil {
 		return req, err
 	}
-	if req.Req, err = r.getEnqueueReq(); err != nil {
+	if req.Req, err = r.getEnqueueReqWithBorrow(borrow); err != nil {
 		return req, err
 	}
 	if err := r.checkDone(); err != nil {
@@ -328,6 +339,10 @@ func DecodeQueueEnqueueReq(b []byte) (QueueEnqueueReq, error) {
 // ExistingGroupID and ItemIDHash are preserved even when Err.Code ==
 // WireErrQueueDuplicateItem.
 func EncodeQueueEnqueueResp(resp QueueEnqueueResp) ([]byte, error) {
+	return appendQueueEnqueueResp(nil, resp)
+}
+
+func queueEnqueueRespHint(resp *QueueEnqueueResp) int {
 	hint := wireErrHint(resp.Err)
 	switch resp.Err.Code {
 	case WireErrNone:
@@ -337,7 +352,11 @@ func EncodeQueueEnqueueResp(resp QueueEnqueueResp) ([]byte, error) {
 	case WireErrQueueIdempotentDuplicate:
 		hint += queueItemKeyWireSize
 	}
-	w := newBinWriter(hint)
+	return hint
+}
+
+func appendQueueEnqueueResp(dst []byte, resp QueueEnqueueResp) ([]byte, error) {
+	w := newBinWriterInto(dst, queueEnqueueRespHint(&resp))
 	w.putWireError(resp.Err)
 	switch resp.Err.Code {
 	case WireErrNone:
@@ -350,6 +369,21 @@ func EncodeQueueEnqueueResp(resp QueueEnqueueResp) ([]byte, error) {
 		w.putItemKey(resp.ItemIDHash)
 	}
 	return w.buf, nil
+}
+
+func encodeQueueEnqueueRespMaybePooled(poolResp bool, resp QueueEnqueueResp) ([]byte, *[]byte, error) {
+	if !poolResp {
+		b, err := appendQueueEnqueueResp(nil, resp)
+		return b, nil, err
+	}
+	bp := acquireBinBuf(queueEnqueueRespHint(&resp))
+	b, err := appendQueueEnqueueResp((*bp)[:0], resp)
+	if err != nil {
+		releaseBinBuf(bp)
+		return nil, nil, err
+	}
+	*bp = b
+	return b, bp, nil
 }
 
 // DecodeQueueEnqueueResp decodes QueueEnqueueResp from binary bytes.
@@ -453,13 +487,15 @@ func DecodeQueueClaimBatchReq(b []byte) (QueueClaimBatchReq, error) {
 
 // EncodeQueueClaimBatchResp encodes QueueClaimBatchResp to compact binary form.
 func EncodeQueueClaimBatchResp(resp QueueClaimBatchResp) ([]byte, error) {
+	return appendQueueClaimBatchResp(nil, resp)
+}
+
+func queueClaimBatchRespHint(resp *QueueClaimBatchResp) (int, error) {
 	if resp.Err.Code != WireErrNone {
-		w := newBinWriter(wireErrHint(resp.Err))
-		w.putWireError(resp.Err)
-		return w.buf, nil
+		return wireErrHint(resp.Err), nil
 	}
 	if uint64(len(resp.Resp.Items)) > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: queue claimed item count %d exceeds uint32", ErrInvalidMessage, len(resp.Resp.Items))
+		return 0, fmt.Errorf("%w: queue claimed item count %d exceeds uint32", ErrInvalidMessage, len(resp.Resp.Items))
 	}
 	hint := wireErrHint(resp.Err) + 8 + 8 + 1 + 8 + 4
 	for i := range resp.Resp.Items {
@@ -468,12 +504,27 @@ func EncodeQueueClaimBatchResp(resp QueueClaimBatchResp) ([]byte, error) {
 			uint64(len(it.ConstraintKeys)) > math.MaxUint32 ||
 			uint64(len(it.Payload)) > math.MaxUint32 ||
 			uint64(len(it.ClientID)) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
+			return 0, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
 		}
 		hint += queueClaimedItemMinWireSize + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload) + len(it.ClientID)
 	}
-	w := newBinWriter(hint)
+	return hint, nil
+}
+
+func appendQueueClaimBatchResp(dst []byte, resp QueueClaimBatchResp) ([]byte, error) {
+	hint, err := queueClaimBatchRespHint(&resp)
+	if err != nil {
+		return nil, err
+	}
+	return appendQueueClaimBatchRespWithHint(dst, resp, hint), nil
+}
+
+func appendQueueClaimBatchRespWithHint(dst []byte, resp QueueClaimBatchResp, hint int) []byte {
+	w := newBinWriterInto(dst, hint)
 	w.putWireError(resp.Err)
+	if resp.Err.Code != WireErrNone {
+		return w.buf
+	}
 	w.putInt64(resp.Resp.RemainingCount)
 	w.putInt64(resp.Resp.NextAtMS)
 	w.putBool(resp.Resp.Parked)
@@ -482,7 +533,21 @@ func EncodeQueueClaimBatchResp(resp QueueClaimBatchResp) ([]byte, error) {
 	for i := range resp.Resp.Items {
 		w.putClaimedItem(resp.Resp.Items[i])
 	}
-	return w.buf, nil
+	return w.buf
+}
+
+func encodeQueueClaimBatchRespMaybePooled(poolResp bool, resp QueueClaimBatchResp) ([]byte, *[]byte, error) {
+	hint, err := queueClaimBatchRespHint(&resp)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !poolResp {
+		return appendQueueClaimBatchRespWithHint(nil, resp, hint), nil, nil
+	}
+	bp := acquireBinBuf(hint)
+	b := appendQueueClaimBatchRespWithHint((*bp)[:0], resp, hint)
+	*bp = b
+	return b, bp, nil
 }
 
 // DecodeQueueClaimBatchResp decodes QueueClaimBatchResp from binary bytes.
@@ -606,13 +671,15 @@ func DecodeQueueClaimWorkReq(b []byte) (QueueClaimWorkReq, error) {
 
 // EncodeQueueClaimWorkResp encodes QueueClaimWorkResp to compact binary form.
 func EncodeQueueClaimWorkResp(resp QueueClaimWorkResp) ([]byte, error) {
+	return appendQueueClaimWorkResp(nil, resp)
+}
+
+func queueClaimWorkRespHint(resp *QueueClaimWorkResp) (int, error) {
 	if resp.Err.Code != WireErrNone {
-		w := newBinWriter(wireErrHint(resp.Err))
-		w.putWireError(resp.Err)
-		return w.buf, nil
+		return wireErrHint(resp.Err), nil
 	}
 	if uint64(len(resp.Resp.Items)) > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: queue claim work item count %d exceeds uint32", ErrInvalidMessage, len(resp.Resp.Items))
+		return 0, fmt.Errorf("%w: queue claim work item count %d exceeds uint32", ErrInvalidMessage, len(resp.Resp.Items))
 	}
 	hint := wireErrHint(resp.Err) + queuePointerKeyWireSize + 8 + 8 + 2 + 4
 	for i := range resp.Resp.Items {
@@ -621,12 +688,27 @@ func EncodeQueueClaimWorkResp(resp QueueClaimWorkResp) ([]byte, error) {
 			uint64(len(it.ConstraintKeys)) > math.MaxUint32 ||
 			uint64(len(it.Payload)) > math.MaxUint32 ||
 			uint64(len(it.ClientID)) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
+			return 0, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
 		}
 		hint += queueClaimedItemMinWireSize + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload) + len(it.ClientID)
 	}
-	w := newBinWriter(hint)
+	return hint, nil
+}
+
+func appendQueueClaimWorkResp(dst []byte, resp QueueClaimWorkResp) ([]byte, error) {
+	hint, err := queueClaimWorkRespHint(&resp)
+	if err != nil {
+		return nil, err
+	}
+	return appendQueueClaimWorkRespWithHint(dst, resp, hint), nil
+}
+
+func appendQueueClaimWorkRespWithHint(dst []byte, resp QueueClaimWorkResp, hint int) []byte {
+	w := newBinWriterInto(dst, hint)
 	w.putWireError(resp.Err)
+	if resp.Err.Code != WireErrNone {
+		return w.buf
+	}
 	w.putPointerKey(resp.Resp.Pointer)
 	w.putInt64(resp.Resp.RemainingCount)
 	w.putInt64(resp.Resp.NextAtMS)
@@ -635,7 +717,21 @@ func EncodeQueueClaimWorkResp(resp QueueClaimWorkResp) ([]byte, error) {
 	for i := range resp.Resp.Items {
 		w.putClaimedItem(resp.Resp.Items[i])
 	}
-	return w.buf, nil
+	return w.buf
+}
+
+func encodeQueueClaimWorkRespMaybePooled(poolResp bool, resp QueueClaimWorkResp) ([]byte, *[]byte, error) {
+	hint, err := queueClaimWorkRespHint(&resp)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !poolResp {
+		return appendQueueClaimWorkRespWithHint(nil, resp, hint), nil, nil
+	}
+	bp := acquireBinBuf(hint)
+	b := appendQueueClaimWorkRespWithHint((*bp)[:0], resp, hint)
+	*bp = b
+	return b, bp, nil
 }
 
 // DecodeQueueClaimWorkResp decodes QueueClaimWorkResp from binary bytes.
@@ -730,16 +826,39 @@ func DecodeQueueConfirmLeaseReq(b []byte) (QueueConfirmLeaseReq, error) {
 
 // EncodeQueueConfirmLeaseResp encodes QueueConfirmLeaseResp to compact binary form.
 func EncodeQueueConfirmLeaseResp(resp QueueConfirmLeaseResp) ([]byte, error) {
+	return appendQueueConfirmLeaseResp(nil, resp)
+}
+
+func queueConfirmLeaseRespHint(resp *QueueConfirmLeaseResp) int {
 	hint := wireErrHint(resp.Err)
 	if resp.Err.Code == WireErrNone {
 		hint += 8
 	}
-	w := newBinWriter(hint)
+	return hint
+}
+
+func appendQueueConfirmLeaseResp(dst []byte, resp QueueConfirmLeaseResp) ([]byte, error) {
+	w := newBinWriterInto(dst, queueConfirmLeaseRespHint(&resp))
 	w.putWireError(resp.Err)
 	if resp.Err.Code == WireErrNone {
 		w.putInt64(resp.LeaseExpiresAtMS)
 	}
 	return w.buf, nil
+}
+
+func encodeQueueConfirmLeaseRespMaybePooled(poolResp bool, resp QueueConfirmLeaseResp) ([]byte, *[]byte, error) {
+	if !poolResp {
+		b, err := appendQueueConfirmLeaseResp(nil, resp)
+		return b, nil, err
+	}
+	bp := acquireBinBuf(queueConfirmLeaseRespHint(&resp))
+	b, err := appendQueueConfirmLeaseResp((*bp)[:0], resp)
+	if err != nil {
+		releaseBinBuf(bp)
+		return nil, nil, err
+	}
+	*bp = b
+	return b, bp, nil
 }
 
 // DecodeQueueConfirmLeaseResp decodes QueueConfirmLeaseResp from binary bytes.
@@ -814,16 +933,39 @@ func DecodeQueueExtendLeaseReq(b []byte) (QueueExtendLeaseReq, error) {
 
 // EncodeQueueExtendLeaseResp encodes QueueExtendLeaseResp to compact binary form.
 func EncodeQueueExtendLeaseResp(resp QueueExtendLeaseResp) ([]byte, error) {
+	return appendQueueExtendLeaseResp(nil, resp)
+}
+
+func queueExtendLeaseRespHint(resp *QueueExtendLeaseResp) int {
 	hint := wireErrHint(resp.Err)
 	if resp.Err.Code == WireErrNone {
 		hint += 8
 	}
-	w := newBinWriter(hint)
+	return hint
+}
+
+func appendQueueExtendLeaseResp(dst []byte, resp QueueExtendLeaseResp) ([]byte, error) {
+	w := newBinWriterInto(dst, queueExtendLeaseRespHint(&resp))
 	w.putWireError(resp.Err)
 	if resp.Err.Code == WireErrNone {
 		w.putInt64(resp.LeaseExpiresAtMS)
 	}
 	return w.buf, nil
+}
+
+func encodeQueueExtendLeaseRespMaybePooled(poolResp bool, resp QueueExtendLeaseResp) ([]byte, *[]byte, error) {
+	if !poolResp {
+		b, err := appendQueueExtendLeaseResp(nil, resp)
+		return b, nil, err
+	}
+	bp := acquireBinBuf(queueExtendLeaseRespHint(&resp))
+	b, err := appendQueueExtendLeaseResp((*bp)[:0], resp)
+	if err != nil {
+		releaseBinBuf(bp)
+		return nil, nil, err
+	}
+	*bp = b
+	return b, bp, nil
 }
 
 // DecodeQueueExtendLeaseResp decodes QueueExtendLeaseResp from binary bytes.
@@ -882,9 +1024,28 @@ func DecodeQueueAckLeaseReq(b []byte) (QueueAckLeaseReq, error) {
 
 // EncodeQueueAckLeaseResp encodes QueueAckLeaseResp to compact binary form.
 func EncodeQueueAckLeaseResp(resp QueueAckLeaseResp) ([]byte, error) {
-	w := newBinWriter(wireErrHint(resp.Err))
+	return appendQueueAckLeaseResp(nil, resp)
+}
+
+func appendQueueAckLeaseResp(dst []byte, resp QueueAckLeaseResp) ([]byte, error) {
+	w := newBinWriterInto(dst, wireErrHint(resp.Err))
 	w.putWireError(resp.Err)
 	return w.buf, nil
+}
+
+func encodeQueueAckLeaseRespMaybePooled(poolResp bool, resp QueueAckLeaseResp) ([]byte, *[]byte, error) {
+	if !poolResp {
+		b, err := appendQueueAckLeaseResp(nil, resp)
+		return b, nil, err
+	}
+	bp := acquireBinBuf(wireErrHint(resp.Err))
+	b, err := appendQueueAckLeaseResp((*bp)[:0], resp)
+	if err != nil {
+		releaseBinBuf(bp)
+		return nil, nil, err
+	}
+	*bp = b
+	return b, bp, nil
 }
 
 // DecodeQueueAckLeaseResp decodes QueueAckLeaseResp from binary bytes.
@@ -938,6 +1099,17 @@ func appendQueueRequeueReq(dst []byte, req QueueRequeueReq) ([]byte, error) {
 
 // DecodeQueueRequeueReq decodes QueueRequeueReq from binary bytes.
 func DecodeQueueRequeueReq(b []byte) (QueueRequeueReq, error) {
+	return decodeQueueRequeueReq(b, false)
+}
+
+// decodeQueueRequeueReqBorrowed decodes QueueRequeueReq while borrowing
+// req.Req.Payload directly from b. Callers must not retain Payload after b is
+// reused or released.
+func decodeQueueRequeueReqBorrowed(b []byte) (QueueRequeueReq, error) {
+	return decodeQueueRequeueReq(b, true)
+}
+
+func decodeQueueRequeueReq(b []byte, borrow bool) (QueueRequeueReq, error) {
 	r := newBinReader(b)
 	var req QueueRequeueReq
 	var err error
@@ -965,8 +1137,14 @@ func DecodeQueueRequeueReq(b []byte) (QueueRequeueReq, error) {
 	if req.Req.ReplacePayload, err = r.getBool(); err != nil {
 		return req, err
 	}
-	if req.Req.Payload, err = r.getBytes(); err != nil {
-		return req, err
+	if borrow {
+		if req.Req.Payload, err = r.getBytesBorrowed(); err != nil {
+			return req, err
+		}
+	} else {
+		if req.Req.Payload, err = r.getBytes(); err != nil {
+			return req, err
+		}
 	}
 	if req.Req.ClientID, err = r.getString(); err != nil {
 		return req, err
@@ -979,9 +1157,28 @@ func DecodeQueueRequeueReq(b []byte) (QueueRequeueReq, error) {
 
 // EncodeQueueRequeueResp encodes QueueRequeueResp to compact binary form.
 func EncodeQueueRequeueResp(resp QueueRequeueResp) ([]byte, error) {
-	w := newBinWriter(wireErrHint(resp.Err))
+	return appendQueueRequeueResp(nil, resp)
+}
+
+func appendQueueRequeueResp(dst []byte, resp QueueRequeueResp) ([]byte, error) {
+	w := newBinWriterInto(dst, wireErrHint(resp.Err))
 	w.putWireError(resp.Err)
 	return w.buf, nil
+}
+
+func encodeQueueRequeueRespMaybePooled(poolResp bool, resp QueueRequeueResp) ([]byte, *[]byte, error) {
+	if !poolResp {
+		b, err := appendQueueRequeueResp(nil, resp)
+		return b, nil, err
+	}
+	bp := acquireBinBuf(wireErrHint(resp.Err))
+	b, err := appendQueueRequeueResp((*bp)[:0], resp)
+	if err != nil {
+		releaseBinBuf(bp)
+		return nil, nil, err
+	}
+	*bp = b
+	return b, bp, nil
 }
 
 // DecodeQueueRequeueResp decodes QueueRequeueResp from binary bytes.
@@ -1236,13 +1433,23 @@ func (w *binWriter) putEnqueueReq(req stqueue.EnqueueReq) {
 }
 
 func (r *binReader) getEnqueueReq() (stqueue.EnqueueReq, error) {
+	return r.getEnqueueReqWithBorrow(false)
+}
+
+func (r *binReader) getEnqueueReqWithBorrow(borrow bool) (stqueue.EnqueueReq, error) {
 	var req stqueue.EnqueueReq
 	var err error
 	if req.Pointer, err = r.getPointerKey(); err != nil {
 		return req, err
 	}
-	if req.ItemID, err = r.getBytes(); err != nil {
-		return req, err
+	if borrow {
+		if req.ItemID, err = r.getBytesBorrowed(); err != nil {
+			return req, err
+		}
+	} else {
+		if req.ItemID, err = r.getBytes(); err != nil {
+			return req, err
+		}
 	}
 	if req.GroupID, err = r.getBytes16(); err != nil {
 		return req, err
@@ -1262,17 +1469,32 @@ func (r *binReader) getEnqueueReq() (stqueue.EnqueueReq, error) {
 	if req.Sequential, err = r.getBool(); err != nil {
 		return req, err
 	}
-	if req.ConstraintKeys, err = r.getBytes(); err != nil {
-		return req, err
-	}
-	if req.Payload, err = r.getBytes(); err != nil {
-		return req, err
+	if borrow {
+		if req.ConstraintKeys, err = r.getBytesBorrowed(); err != nil {
+			return req, err
+		}
+		if req.Payload, err = r.getBytesBorrowed(); err != nil {
+			return req, err
+		}
+	} else {
+		if req.ConstraintKeys, err = r.getBytes(); err != nil {
+			return req, err
+		}
+		if req.Payload, err = r.getBytes(); err != nil {
+			return req, err
+		}
 	}
 	if req.RawKeyHash, err = r.getUint64(); err != nil {
 		return req, err
 	}
-	if req.KeySample, err = r.getBytes(); err != nil {
-		return req, err
+	if borrow {
+		if req.KeySample, err = r.getBytesBorrowed(); err != nil {
+			return req, err
+		}
+	} else {
+		if req.KeySample, err = r.getBytes(); err != nil {
+			return req, err
+		}
 	}
 	if req.PriorityHint, err = r.getUint16(); err != nil {
 		return req, err
@@ -1964,6 +2186,17 @@ func appendQueueCommitLeaseReq(dst []byte, req QueueCommitLeaseReq) ([]byte, err
 }
 
 func DecodeQueueCommitLeaseReq(b []byte) (QueueCommitLeaseReq, error) {
+	return decodeQueueCommitLeaseReq(b, false)
+}
+
+// decodeQueueCommitLeaseReqBorrowed decodes QueueCommitLeaseReq while borrowing
+// ItemID, ConstraintKeys, Payload, and KeySample of each Next enqueue directly
+// from b. Callers must not retain those slices after b is reused or released.
+func decodeQueueCommitLeaseReqBorrowed(b []byte) (QueueCommitLeaseReq, error) {
+	return decodeQueueCommitLeaseReq(b, true)
+}
+
+func decodeQueueCommitLeaseReq(b []byte, borrow bool) (QueueCommitLeaseReq, error) {
 	r := newBinReader(b)
 	var req QueueCommitLeaseReq
 	var err error
@@ -1983,7 +2216,7 @@ func DecodeQueueCommitLeaseReq(b []byte) (QueueCommitLeaseReq, error) {
 	if n > 0 {
 		req.Req.Next = make([]stqueue.EnqueueReq, n)
 		for i := range n {
-			if req.Req.Next[i], err = r.getEnqueueReq(); err != nil {
+			if req.Req.Next[i], err = r.getEnqueueReqWithBorrow(borrow); err != nil {
 				return req, err
 			}
 		}
@@ -1995,21 +2228,52 @@ func DecodeQueueCommitLeaseReq(b []byte) (QueueCommitLeaseReq, error) {
 }
 
 func EncodeQueueCommitLeaseResp(resp QueueCommitLeaseResp) ([]byte, error) {
+	return appendQueueCommitLeaseResp(nil, resp)
+}
+
+func queueCommitLeaseRespHint(resp *QueueCommitLeaseResp) (int, error) {
 	if resp.Err.Code != WireErrNone {
-		w := newBinWriter(wireErrHint(resp.Err))
-		w.putWireError(resp.Err)
-		return w.buf, nil
+		return wireErrHint(resp.Err), nil
 	}
 	if uint64(len(resp.Results)) > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: queue commit lease results count %d exceeds uint32", ErrInvalidMessage, len(resp.Results))
+		return 0, fmt.Errorf("%w: queue commit lease results count %d exceeds uint32", ErrInvalidMessage, len(resp.Results))
 	}
-	w := newBinWriter(wireErrHint(resp.Err) + 4 + len(resp.Results)*queueEnqueueRespWireSize)
+	return wireErrHint(resp.Err) + 4 + len(resp.Results)*queueEnqueueRespWireSize, nil
+}
+
+func appendQueueCommitLeaseResp(dst []byte, resp QueueCommitLeaseResp) ([]byte, error) {
+	hint, err := queueCommitLeaseRespHint(&resp)
+	if err != nil {
+		return nil, err
+	}
+	return appendQueueCommitLeaseRespWithHint(dst, resp, hint), nil
+}
+
+func appendQueueCommitLeaseRespWithHint(dst []byte, resp QueueCommitLeaseResp, hint int) []byte {
+	w := newBinWriterInto(dst, hint)
 	w.putWireError(resp.Err)
+	if resp.Err.Code != WireErrNone {
+		return w.buf
+	}
 	w.putUint32(uint32(len(resp.Results)))
 	for i := range resp.Results {
 		w.putEnqueueResp(resp.Results[i])
 	}
-	return w.buf, nil
+	return w.buf
+}
+
+func encodeQueueCommitLeaseRespMaybePooled(poolResp bool, resp QueueCommitLeaseResp) ([]byte, *[]byte, error) {
+	hint, err := queueCommitLeaseRespHint(&resp)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !poolResp {
+		return appendQueueCommitLeaseRespWithHint(nil, resp, hint), nil, nil
+	}
+	bp := acquireBinBuf(hint)
+	b := appendQueueCommitLeaseRespWithHint((*bp)[:0], resp, hint)
+	*bp = b
+	return b, bp, nil
 }
 
 func DecodeQueueCommitLeaseResp(b []byte) (QueueCommitLeaseResp, error) {
@@ -4920,10 +5184,14 @@ func DecodeQueueConfirmLeaseBatchReq(b []byte) (QueueConfirmLeaseBatchReq, error
 
 // EncodeQueueConfirmLeaseBatchResp encodes QueueConfirmLeaseBatchResp to compact binary form.
 func EncodeQueueConfirmLeaseBatchResp(resp QueueConfirmLeaseBatchResp) ([]byte, error) {
+	return appendQueueConfirmLeaseBatchResp(nil, resp)
+}
+
+func queueConfirmLeaseBatchRespHint(resp *QueueConfirmLeaseBatchResp) (int, error) {
 	hint := wireErrHint(resp.Err)
 	if resp.Err.Code == WireErrNone {
 		if uint64(len(resp.Results)) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: queue confirm lease batch result count exceeds uint32", ErrInvalidMessage)
+			return 0, fmt.Errorf("%w: queue confirm lease batch result count exceeds uint32", ErrInvalidMessage)
 		}
 		hint += 4
 		for i := range resp.Results {
@@ -4933,7 +5201,19 @@ func EncodeQueueConfirmLeaseBatchResp(resp QueueConfirmLeaseBatchResp) ([]byte, 
 			}
 		}
 	}
-	w := newBinWriter(hint)
+	return hint, nil
+}
+
+func appendQueueConfirmLeaseBatchResp(dst []byte, resp QueueConfirmLeaseBatchResp) ([]byte, error) {
+	hint, err := queueConfirmLeaseBatchRespHint(&resp)
+	if err != nil {
+		return nil, err
+	}
+	return appendQueueConfirmLeaseBatchRespWithHint(dst, resp, hint), nil
+}
+
+func appendQueueConfirmLeaseBatchRespWithHint(dst []byte, resp QueueConfirmLeaseBatchResp, hint int) []byte {
+	w := newBinWriterInto(dst, hint)
 	w.putWireError(resp.Err)
 	if resp.Err.Code == WireErrNone {
 		w.putUint32(uint32(len(resp.Results)))
@@ -4944,7 +5224,21 @@ func EncodeQueueConfirmLeaseBatchResp(resp QueueConfirmLeaseBatchResp) ([]byte, 
 			}
 		}
 	}
-	return w.buf, nil
+	return w.buf
+}
+
+func encodeQueueConfirmLeaseBatchRespMaybePooled(poolResp bool, resp QueueConfirmLeaseBatchResp) ([]byte, *[]byte, error) {
+	hint, err := queueConfirmLeaseBatchRespHint(&resp)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !poolResp {
+		return appendQueueConfirmLeaseBatchRespWithHint(nil, resp, hint), nil, nil
+	}
+	bp := acquireBinBuf(hint)
+	b := appendQueueConfirmLeaseBatchRespWithHint((*bp)[:0], resp, hint)
+	*bp = b
+	return b, bp, nil
 }
 
 // DecodeQueueConfirmLeaseBatchResp decodes QueueConfirmLeaseBatchResp from binary bytes.
@@ -5041,17 +5335,33 @@ func DecodeQueueAckLeaseBatchReq(b []byte) (QueueAckLeaseBatchReq, error) {
 
 // EncodeQueueAckLeaseBatchResp encodes QueueAckLeaseBatchResp to compact binary form.
 func EncodeQueueAckLeaseBatchResp(resp QueueAckLeaseBatchResp) ([]byte, error) {
+	return appendQueueAckLeaseBatchResp(nil, resp)
+}
+
+func queueAckLeaseBatchRespHint(resp *QueueAckLeaseBatchResp) (int, error) {
 	hint := wireErrHint(resp.Err)
 	if resp.Err.Code == WireErrNone {
 		if uint64(len(resp.Results)) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: queue ack lease batch result count exceeds uint32", ErrInvalidMessage)
+			return 0, fmt.Errorf("%w: queue ack lease batch result count exceeds uint32", ErrInvalidMessage)
 		}
 		hint += 4
 		for i := range resp.Results {
 			hint += wireErrHint(resp.Results[i].Err)
 		}
 	}
-	w := newBinWriter(hint)
+	return hint, nil
+}
+
+func appendQueueAckLeaseBatchResp(dst []byte, resp QueueAckLeaseBatchResp) ([]byte, error) {
+	hint, err := queueAckLeaseBatchRespHint(&resp)
+	if err != nil {
+		return nil, err
+	}
+	return appendQueueAckLeaseBatchRespWithHint(dst, resp, hint), nil
+}
+
+func appendQueueAckLeaseBatchRespWithHint(dst []byte, resp QueueAckLeaseBatchResp, hint int) []byte {
+	w := newBinWriterInto(dst, hint)
 	w.putWireError(resp.Err)
 	if resp.Err.Code == WireErrNone {
 		w.putUint32(uint32(len(resp.Results)))
@@ -5059,7 +5369,21 @@ func EncodeQueueAckLeaseBatchResp(resp QueueAckLeaseBatchResp) ([]byte, error) {
 			w.putWireError(resp.Results[i].Err)
 		}
 	}
-	return w.buf, nil
+	return w.buf
+}
+
+func encodeQueueAckLeaseBatchRespMaybePooled(poolResp bool, resp QueueAckLeaseBatchResp) ([]byte, *[]byte, error) {
+	hint, err := queueAckLeaseBatchRespHint(&resp)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !poolResp {
+		return appendQueueAckLeaseBatchRespWithHint(nil, resp, hint), nil, nil
+	}
+	bp := acquireBinBuf(hint)
+	b := appendQueueAckLeaseBatchRespWithHint((*bp)[:0], resp, hint)
+	*bp = b
+	return b, bp, nil
 }
 
 // DecodeQueueAckLeaseBatchResp decodes QueueAckLeaseBatchResp from binary bytes.
@@ -5189,13 +5513,15 @@ func DecodeQueueClaimWorkNodeReq(b []byte) (QueueClaimWorkNodeReq, error) {
 
 // EncodeQueueClaimWorkNodeResp encodes QueueClaimWorkNodeResp to compact binary form.
 func EncodeQueueClaimWorkNodeResp(resp QueueClaimWorkNodeResp) ([]byte, error) {
+	return appendQueueClaimWorkNodeResp(nil, resp)
+}
+
+func queueClaimWorkNodeRespHint(resp *QueueClaimWorkNodeResp) (int, error) {
 	if resp.Err.Code != WireErrNone {
-		w := newBinWriter(wireErrHint(resp.Err))
-		w.putWireError(resp.Err)
-		return w.buf, nil
+		return wireErrHint(resp.Err), nil
 	}
 	if uint64(len(resp.Resp.Resp.Items)) > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: queue claim work node item count %d exceeds uint32", ErrInvalidMessage, len(resp.Resp.Resp.Items))
+		return 0, fmt.Errorf("%w: queue claim work node item count %d exceeds uint32", ErrInvalidMessage, len(resp.Resp.Resp.Items))
 	}
 	hint := wireErrHint(resp.Err) + 4 + 8 + 4 + queuePointerKeyWireSize + 8 + 8 + 2 + 4
 	for i := range resp.Resp.Resp.Items {
@@ -5204,12 +5530,27 @@ func EncodeQueueClaimWorkNodeResp(resp QueueClaimWorkNodeResp) ([]byte, error) {
 			uint64(len(it.ConstraintKeys)) > math.MaxUint32 ||
 			uint64(len(it.Payload)) > math.MaxUint32 ||
 			uint64(len(it.ClientID)) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
+			return 0, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
 		}
 		hint += queueClaimedItemMinWireSize + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload) + len(it.ClientID)
 	}
-	w := newBinWriter(hint)
+	return hint, nil
+}
+
+func appendQueueClaimWorkNodeResp(dst []byte, resp QueueClaimWorkNodeResp) ([]byte, error) {
+	hint, err := queueClaimWorkNodeRespHint(&resp)
+	if err != nil {
+		return nil, err
+	}
+	return appendQueueClaimWorkNodeRespWithHint(dst, resp, hint), nil
+}
+
+func appendQueueClaimWorkNodeRespWithHint(dst []byte, resp QueueClaimWorkNodeResp, hint int) []byte {
+	w := newBinWriterInto(dst, hint)
 	w.putWireError(resp.Err)
+	if resp.Err.Code != WireErrNone {
+		return w.buf
+	}
 	w.putUint32(resp.Resp.ShardID)
 	w.putInt64(resp.Resp.NextWakeMS)
 	w.putUint32(resp.Resp.PrimaryShardCount)
@@ -5221,7 +5562,21 @@ func EncodeQueueClaimWorkNodeResp(resp QueueClaimWorkNodeResp) ([]byte, error) {
 	for i := range resp.Resp.Resp.Items {
 		w.putClaimedItem(resp.Resp.Resp.Items[i])
 	}
-	return w.buf, nil
+	return w.buf
+}
+
+func encodeQueueClaimWorkNodeRespMaybePooled(poolResp bool, resp QueueClaimWorkNodeResp) ([]byte, *[]byte, error) {
+	hint, err := queueClaimWorkNodeRespHint(&resp)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !poolResp {
+		return appendQueueClaimWorkNodeRespWithHint(nil, resp, hint), nil, nil
+	}
+	bp := acquireBinBuf(hint)
+	b := appendQueueClaimWorkNodeRespWithHint((*bp)[:0], resp, hint)
+	*bp = b
+	return b, bp, nil
 }
 
 // DecodeQueueClaimWorkNodeResp decodes QueueClaimWorkNodeResp from binary bytes.

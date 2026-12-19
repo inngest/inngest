@@ -4920,11 +4920,16 @@ func (r *Replica) BuildReport() ShardReport {
 // HandleRPC dispatches an inbound replication, catchup, transfer, shrink, or
 // idempotency tombstone wire frame for this shard.
 func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+	respID, respBytes, _, err := r.handleRPCPooled(ctx, msgID, payload, false)
+	return respID, respBytes, err
+}
+
+func (r *Replica) handleRPCPooled(ctx context.Context, msgID uint8, payload []byte, poolResp bool) (uint8, []byte, *[]byte, error) {
 	switch msgID {
 	case MsgReplBatch:
 		req, err := DecodeReplBatch(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		r.notePrimaryContact(req.Term)
 		if !r.waitDeposedTask(ctx) {
@@ -4933,13 +4938,14 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 				curTerm = ps.term
 				curEpoch = ps.epoch
 			}
-			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+			b, bp := encodeReplAckMaybePooled(poolResp, ReplAckMsg{
 				ShardID: r.shardID,
 				Epoch:   curEpoch,
 				Term:    curTerm,
 				OK:      false,
 				ErrMsg:  "replica deposition waits for its cancelled task",
-			}), nil
+			})
+			return MsgReplAck, b, bp, nil
 		}
 		ps := r.primarySnap.Load()
 		var (
@@ -4974,7 +4980,7 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 				}
 			}
 			walTerm, durLSN, ph := r.durableWALState()
-			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+			b, bp := encodeReplAckMaybePooled(poolResp, ReplAckMsg{
 				ShardID:    r.shardID,
 				Epoch:      curEpoch,
 				Term:       curTerm,
@@ -4985,7 +4991,8 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 				PrefixHash: ph,
 				BootID:     r.cfg.BootID,
 				ErrMsg:     "stale primary deposed by higher term batch",
-			}), nil
+			})
+			return MsgReplAck, b, bp, nil
 		}
 		if mode == ModeCatchup && catchupDoneWait != nil {
 			select {
@@ -5002,42 +5009,46 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 			}
 		}
 		if promoting {
-			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+			b, bp := encodeReplAckMaybePooled(poolResp, ReplAckMsg{
 				ShardID:  r.shardID,
 				Epoch:    curEpoch,
 				Term:     curTerm,
 				OK:       false,
 				LastTerm: curTerm,
 				ErrMsg:   "replica promotion in progress",
-			}), nil
+			})
+			return MsgReplAck, b, bp, nil
 		}
 		if catchupStarting {
-			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+			b, bp := encodeReplAckMaybePooled(poolResp, ReplAckMsg{
 				ShardID: r.shardID,
 				Epoch:   curEpoch,
 				Term:    curTerm,
 				OK:      false,
 				ErrMsg:  "replica catchup in progress",
-			}), nil
+			})
+			return MsgReplAck, b, bp, nil
 		}
 		switch mode {
 		case ModeCatchup, ModeStopped, ModeRecovering:
-			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+			b, bp := encodeReplAckMaybePooled(poolResp, ReplAckMsg{
 				ShardID: r.shardID,
 				Epoch:   curEpoch,
 				Term:    curTerm,
 				OK:      false,
 				ErrMsg:  fmt.Sprintf("replica in mode %s", mode),
-			}), nil
+			})
+			return MsgReplAck, b, bp, nil
 		case ModePrimary:
-			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+			b, bp := encodeReplAckMaybePooled(poolResp, ReplAckMsg{
 				ShardID:  r.shardID,
 				Epoch:    curEpoch,
 				Term:     curTerm,
 				OK:       false,
 				LastTerm: curTerm,
 				ErrMsg:   "replica is active primary",
-			}), nil
+			})
+			return MsgReplAck, b, bp, nil
 		}
 		// the checks above read older snapshots.  a deposition, promotion or
 		// catchup that began since then refuses the batch here, and a task
@@ -5052,19 +5063,20 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 			} else if ps2 != nil && !ps2.promoting {
 				errMsg = fmt.Sprintf("replica in mode %s", ps2.mode)
 			}
-			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+			b, bp := encodeReplAckMaybePooled(poolResp, ReplAckMsg{
 				ShardID: r.shardID,
 				Epoch:   curEpoch,
 				Term:    curTerm,
 				OK:      false,
 				ErrMsg:  errMsg,
-			}), nil
+			})
+			return MsgReplAck, b, bp, nil
 		}
 		abortToken := ps2.batchAbortGen
 		if unhealthyErr := r.storeUnhealthy(); unhealthyErr != nil {
 			r.batchGate.RUnlock()
 			walTerm, durLSN, ph := r.durableWALState()
-			return MsgReplAck, EncodeReplAck(ReplAckMsg{
+			b, bp := encodeReplAckMaybePooled(poolResp, ReplAckMsg{
 				ShardID:     r.shardID,
 				Epoch:       curEpoch,
 				Term:        curTerm,
@@ -5076,7 +5088,8 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 				PrefixHash:  ph,
 				BootID:      r.cfg.BootID,
 				ErrMsg:      fmt.Sprintf("store unhealthy: %v", unhealthyErr),
-			}), nil
+			})
+			return MsgReplAck, b, bp, nil
 		}
 		ack := r.follower.HandleBatchWithToken(ctx, req, abortToken)
 		r.batchGate.RUnlock()
@@ -5084,60 +5097,61 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 			r.unfenceFollowerOnLoop(ctx)
 		}
 		ack.BootID = r.cfg.BootID
-		return MsgReplAck, EncodeReplAck(ack), nil
+		b, bp := encodeReplAckMaybePooled(poolResp, ack)
+		return MsgReplAck, b, bp, nil
 
 	case MsgCatchupStartReq:
 		req, err := DecodeCatchupStartReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		resp := r.HandleCatchupStart(ctx, req)
-		return MsgCatchupStartResp, EncodeCatchupStartResp(resp), nil
+		return MsgCatchupStartResp, EncodeCatchupStartResp(resp), nil, nil
 
 	case MsgCatchupLiveBatch:
 		req, err := DecodeCatchupLiveBatch(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		ack := r.HandleCatchupLiveBatch(req)
-		return MsgCatchupLiveAck, EncodeCatchupLiveAck(ack), nil
+		return MsgCatchupLiveAck, EncodeCatchupLiveAck(ack), nil, nil
 
 	case MsgCatchupDeltaChunkReq:
 		req, err := DecodeCatchupDeltaChunkReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		resp := r.HandleCatchupDeltaChunk(ctx, req)
-		return MsgCatchupDeltaChunkResp, EncodeCatchupDeltaChunkResp(resp), nil
+		return MsgCatchupDeltaChunkResp, EncodeCatchupDeltaChunkResp(resp), nil, nil
 
 	case MsgCatchupBlockChunkReq:
 		req, err := DecodeCatchupChunkReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		resp := r.HandleCatchupBlockChunk(req)
-		return MsgCatchupBlockChunkResp, EncodeCatchupChunkResp(resp), nil
+		return MsgCatchupBlockChunkResp, EncodeCatchupChunkResp(resp), nil, nil
 
 	case MsgCatchupAuxChunkReq:
 		req, err := DecodeCatchupChunkReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		resp := r.HandleCatchupAuxChunk(req)
-		return MsgCatchupAuxChunkResp, EncodeCatchupChunkResp(resp), nil
+		return MsgCatchupAuxChunkResp, EncodeCatchupChunkResp(resp), nil, nil
 
 	case MsgCatchupDoneReq:
 		req, err := DecodeCatchupDoneReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		resp := r.HandleCatchupDone(req)
-		return MsgCatchupDoneResp, EncodeCatchupDoneResp(resp), nil
+		return MsgCatchupDoneResp, EncodeCatchupDoneResp(resp), nil, nil
 
 	case MsgTransferPrimaryReq:
 		req, err := DecodeTransferPrimaryReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		transferErr := r.ExecuteTransferPrimary(ctx, req.TargetNodeID, req.ExpectedTerm)
 		resp := TransferPrimaryRespMsg{
@@ -5145,12 +5159,12 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 			OK:      transferErr == nil,
 			Err:     EncodeWireError(transferErr),
 		}
-		return MsgTransferPrimaryResp, EncodeTransferPrimaryResp(resp), nil
+		return MsgTransferPrimaryResp, EncodeTransferPrimaryResp(resp), nil, nil
 
 	case MsgPrimaryShrinkReq:
 		req, err := DecodePrimaryShrinkReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		shrinkErr := r.ProposeShrinkMember(ctx, req.TargetNodeID, req.ExpectedTerm, req.ExpectedEpoch)
 		resp := PrimaryShrinkRespMsg{
@@ -5158,26 +5172,26 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 			OK:      shrinkErr == nil,
 			Err:     EncodeWireError(shrinkErr),
 		}
-		return MsgPrimaryShrinkResp, EncodePrimaryShrinkResp(resp), nil
+		return MsgPrimaryShrinkResp, EncodePrimaryShrinkResp(resp), nil, nil
 
 	case MsgIdemTombstoneReq:
 		req, err := DecodeIdemTombstoneReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		if r.idem == nil {
 			return MsgIdemTombstoneResp, EncodeIdemTombstoneResp(IdemTombstoneRespMsg{
 				ShardID: r.shardID,
 				OK:      false,
 				ErrMsg:  "not an idempotency shard",
-			}), nil
+			}), nil, nil
 		}
 		if err := r.CheckPrimaryWrite(); err != nil {
 			return MsgIdemTombstoneResp, EncodeIdemTombstoneResp(IdemTombstoneRespMsg{
 				ShardID: r.shardID,
 				OK:      false,
 				ErrMsg:  err.Error(),
-			}), nil
+			}), nil, nil
 		}
 		tombErr := r.idem.TombstoneWithRunID(ctx, req.AccountID, req.IdemKey, req.RunID, req.OrigExpiresMS)
 		resp := IdemTombstoneRespMsg{
@@ -5187,10 +5201,10 @@ func (r *Replica) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (u
 		if tombErr != nil {
 			resp.ErrMsg = tombErr.Error()
 		}
-		return MsgIdemTombstoneResp, EncodeIdemTombstoneResp(resp), nil
+		return MsgIdemTombstoneResp, EncodeIdemTombstoneResp(resp), nil, nil
 
 	default:
-		return 0, nil, fmt.Errorf("%w: unsupported msgID %d", ErrInvalidMessage, msgID)
+		return 0, nil, nil, fmt.Errorf("%w: unsupported msgID %d", ErrInvalidMessage, msgID)
 	}
 }
 

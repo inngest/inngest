@@ -25,15 +25,21 @@ func CodecTrailingBytesIgnored() uint64 {
 
 // Tiered encoding buffer pools covering small control frames up through
 // coalesced 4 MiB bulk replication batches without pinning buffers > 4 MiB.
-var binBufMaxCaps = [4]int{
+var binBufMaxCaps = [7]int{
+	512,
+	4 << 10,
+	16 << 10,
 	64 << 10,
 	256 << 10,
 	1 << 20,
 	4 << 20,
 }
 
-var binBufPools = [4]sync.Pool{
+var binBufPools = [7]sync.Pool{
 	{New: func() any { b := make([]byte, 0, 512); return &b }},
+	{New: func() any { b := make([]byte, 0, 4<<10); return &b }},
+	{New: func() any { b := make([]byte, 0, 16<<10); return &b }},
+	{New: func() any { b := make([]byte, 0, 64<<10); return &b }},
 	{New: func() any { b := make([]byte, 0, 256<<10); return &b }},
 	{New: func() any { b := make([]byte, 0, 1<<20); return &b }},
 	{New: func() any { b := make([]byte, 0, 4<<20); return &b }},
@@ -48,11 +54,27 @@ func binBufClass(size int) int {
 	return -1
 }
 
+// binBufReleaseClass maps a buffer's capacity to the largest pool tier whose
+// guaranteed capacity fits within c (floor lookup), rejecting undersized
+// (< binBufMaxCaps[0]) and oversized (> binBufMaxCaps[last]) buffers so an
+// intermediate-capacity slice grown by append never poisons a larger tier.
+func binBufReleaseClass(c int) int {
+	if c < binBufMaxCaps[0] || c > binBufMaxCaps[len(binBufMaxCaps)-1] {
+		return -1
+	}
+	for i := len(binBufMaxCaps) - 1; i >= 0; i-- {
+		if c >= binBufMaxCaps[i] {
+			return i
+		}
+	}
+	return -1
+}
+
 func acquireBinBuf(capHint int) *[]byte {
 	if cls := binBufClass(capHint); cls >= 0 {
 		bp := binBufPools[cls].Get().(*[]byte)
-		if cap(*bp) < capHint {
-			*bp = make([]byte, 0, capHint)
+		if cap(*bp) < binBufMaxCaps[cls] {
+			*bp = make([]byte, 0, binBufMaxCaps[cls])
 		} else {
 			*bp = (*bp)[:0]
 		}
@@ -67,10 +89,7 @@ func releaseBinBuf(bp *[]byte) {
 		return
 	}
 	c := cap(*bp)
-	if c == 0 {
-		return
-	}
-	cls := binBufClass(c)
+	cls := binBufReleaseClass(c)
 	if cls < 0 {
 		return
 	}
@@ -468,8 +487,15 @@ func DecodeReplBatch(b []byte) (ReplBatchMsg, error) {
 
 // EncodeReplAck encodes a ReplAckMsg to compact binary form.
 func EncodeReplAck(m ReplAckMsg) []byte {
-	hint := 84 + len(m.ErrMsg) + len(m.BootID) + len(m.Anchors)*24
-	w := newBinWriter(hint)
+	return encodeReplAckInto(nil, m)
+}
+
+func replAckWireSize(m *ReplAckMsg) int {
+	return 84 + len(m.ErrMsg) + len(m.BootID) + len(m.Anchors)*24
+}
+
+func encodeReplAckInto(dst []byte, m ReplAckMsg) []byte {
+	w := newBinWriterInto(dst, replAckWireSize(&m))
 	w.putUint32(m.ShardID)
 	w.putUint64(m.Epoch)
 	w.putUint64(m.Term)
@@ -492,6 +518,16 @@ func EncodeReplAck(m ReplAckMsg) []byte {
 	w.putUint64(m.QueueWaitLatencyUS)
 	w.putUint8(uint8(m.OverloadReason))
 	return w.buf
+}
+
+func encodeReplAckMaybePooled(poolResp bool, m ReplAckMsg) ([]byte, *[]byte) {
+	if !poolResp {
+		return encodeReplAckInto(nil, m), nil
+	}
+	bp := acquireBinBuf(replAckWireSize(&m))
+	b := encodeReplAckInto((*bp)[:0], m)
+	*bp = b
+	return b, bp
 }
 
 // DecodeReplAck decodes a binary ReplAckMsg.

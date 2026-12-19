@@ -130,40 +130,71 @@ func (s *Shard) EscalateStuckFenced() (bool, error) {
 // replaced with a fresh open channel on Unfence.
 func (s *Shard) FenceCh() <-chan struct{} { return s.rt.FenceCh() }
 
+func mapShardTableErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, shard.ErrClosed) && !errors.Is(err, queue.ErrClosed) {
+		return fmt.Errorf("%w: %w", queue.ErrClosed, err)
+	}
+	if (errors.Is(err, shard.ErrFenced) || errors.Is(err, shard.ErrNotPrimary) || errors.Is(err, shard.ErrNeedsCatchup)) &&
+		!errors.Is(err, queue.ErrFenced) {
+		return fmt.Errorf("%w: %w", queue.ErrFenced, err)
+	}
+	return err
+}
+
+// AcquireTable pins the shard's active Table open against concurrent snapshot
+// installs and Close via shard.Runtime without allocating a callback closure.
+// On nil error, callers MUST call ReleaseTable(opErr) when done.
+func (s *Shard) AcquireTable() (*Table, error) {
+	if s.rt.Wiping() {
+		return nil, fmt.Errorf("%w: %w", queue.ErrFenced, shard.ErrFenced)
+	}
+	if err := s.rt.BeginEngineOp(); err != nil {
+		return nil, mapShardTableErr(err)
+	}
+	tbl := s.adapter.Table()
+	if tbl == nil {
+		s.rt.EndEngineOp()
+		return nil, mapShardTableErr(shard.ErrFenced)
+	}
+	if !s.rt.Fenced() && !s.rt.ReplicaOnly() {
+		if applyErr := tbl.LastApplyError(); applyErr != nil && !isCallerValidationColdIdxErr(applyErr) {
+			s.rt.EndEngineOp()
+			return nil, mapShardTableErr(shard.ErrFenced)
+		}
+	}
+	return tbl, nil
+}
+
+// ReleaseTable records any read error on shard.Runtime, unpins the Table
+// acquired by AcquireTable, and maps shard lifecycle errors to queue sentinels.
+func (s *Shard) ReleaseTable(opErr error) error {
+	defer s.rt.EndEngineOp()
+	if opErr != nil {
+		s.rt.RecordReadError(opErr)
+		return mapShardTableErr(opErr)
+	}
+	return nil
+}
+
 // WithTable runs fn against the shard's active Table while pinning the Table
 // open against concurrent snapshot installs and Close via shard.Runtime.  While
 // WipeForInstall is active, reads fail immediately with a transient error
 // without waiting for the wipe.
 func (s *Shard) WithTable(fn func(*Table) error) error {
-	if s.rt.Wiping() {
-		return fmt.Errorf("%w: %w", queue.ErrFenced, shard.ErrFenced)
-	}
-	err := s.rt.WithEngine(func(shard.Engine) error {
-		tbl := s.adapter.Table()
-		if tbl == nil {
-			return shard.ErrFenced
-		}
-		if !s.rt.Fenced() && !s.rt.ReplicaOnly() {
-			if applyErr := tbl.LastApplyError(); applyErr != nil && !isCallerValidationColdIdxErr(applyErr) {
-				return shard.ErrFenced
-			}
-		}
-		fnErr := fn(tbl)
-		if fnErr != nil {
-			s.rt.RecordReadError(fnErr)
-		}
-		return fnErr
-	})
+	tbl, err := s.AcquireTable()
 	if err != nil {
-		if errors.Is(err, shard.ErrClosed) && !errors.Is(err, queue.ErrClosed) {
-			return fmt.Errorf("%w: %w", queue.ErrClosed, err)
-		}
-		if (errors.Is(err, shard.ErrFenced) || errors.Is(err, shard.ErrNotPrimary) || errors.Is(err, shard.ErrNeedsCatchup)) &&
-			!errors.Is(err, queue.ErrFenced) {
-			return fmt.Errorf("%w: %w", queue.ErrFenced, err)
-		}
+		return err
 	}
-	return err
+	defer s.rt.EndEngineOp()
+	fnErr := fn(tbl)
+	if fnErr != nil {
+		s.rt.RecordReadError(fnErr)
+		return mapShardTableErr(fnErr)
+	}
+	return nil
 }
 
 func (s *Shard) withTablePinned(wait bool, fn func(*Table) error) error {

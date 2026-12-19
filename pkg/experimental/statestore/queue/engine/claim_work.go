@@ -452,6 +452,28 @@ func cloneClaimWorkResp(resp queue.ClaimWorkResp) queue.ClaimWorkResp {
 	return out
 }
 
+var defaultRealClock sys.Clock = sys.NewRealClock()
+
+// TablePinner pins a shard's active *Table without allocating a callback
+// closure per table access. Implemented by *Shard and *cluster.QueueShard.
+type TablePinner interface {
+	AcquireTable() (*Table, error)
+	ReleaseTable(opErr error) error
+}
+
+// ReadTermVerifier checks read-term continuity after a non-empty claim and
+// before Replay.Record without allocating a per-call VerifyBeforeRecord closure.
+type ReadTermVerifier interface {
+	VerifyClaimReadTerm(termBefore uint64) error
+}
+
+func claimNowMS(nowMSFn func() int64, clk sys.Clock) int64 {
+	if nowMSFn != nil {
+		return nowMSFn()
+	}
+	return clk.NowMS()
+}
+
 // ClaimWorkDeps supplies the dependencies for RunClaimWork. Both the local
 // ssqueue backend and the replicated cluster node handler call RunClaimWork
 // with their respective Table pinning, fence, and replay cache hooks.
@@ -459,11 +481,14 @@ type ClaimWorkDeps struct {
 	Clock                             sys.Clock
 	NowMS                             func() int64 // optional; defaults to Clock.NowMS() (e.g. tbl.EffectiveNowMS(clk.NowMS()))
 	Hub                               *ReadyHub
+	TablePinner                       TablePinner                       // optional zero-alloc alternative to WithTable
 	WithTable                         func(fn func(*Table) error) error // executes ClaimBatch / Inspect under Shard.WithTable (or direct Table)
 	HasMaterializablePendingFinalizes func() bool                       // optional lock-free check to avoid entering WithTable when no pending finalizes can materialize
 	FenceCh                           <-chan struct{}                   // optional; closed when shard is fenced
 	CheckPrimaryWrite                 func() error                      // optional; checked before parking and on wake
 	VerifyBeforeRecord                func() error                      // optional; checked after a non-empty claim and before Replay.Record; on error volatile tokens are rolled back without poisoning Replay
+	ReadTermVerifier                  ReadTermVerifier                  // optional zero-alloc alternative to VerifyBeforeRecord
+	ReadTermBefore                    uint64                            // passed to ReadTermVerifier.VerifyClaimReadTerm when ReadTermVerifier != nil
 	Replay                            *ClaimWorkReplayCache             // optional; enabled when req.Seq != 0 && req.OwnerID != [16]byte{}
 	Margin                            time.Duration                     // defaults to DefaultClaimWorkMargin (25ms); negative disables margin
 	MaxParkSlice                      time.Duration                     // defaults to MaxClaimWorkParkSlice (5s)
@@ -524,7 +549,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if deps.Hub == nil || deps.WithTable == nil {
+	if deps.Hub == nil || (deps.TablePinner == nil && deps.WithTable == nil) {
 		return queue.ClaimWorkResp{}, queue.ErrInvalidArg
 	}
 	clk := deps.Clock
@@ -532,11 +557,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 		clk = deps.Hub.Clock()
 	}
 	if clk == nil {
-		clk = sys.NewRealClock()
-	}
-	nowMSFn := deps.NowMS
-	if nowMSFn == nil {
-		nowMSFn = clk.NowMS
+		clk = defaultRealClock
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -560,7 +581,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 	var ownsNonceFlight bool
 	if hasNonce && deps.Replay != nil {
 		for {
-			cached, hit, waitCh, owned := deps.Replay.BeginOrLookup(nonceKey, nowMSFn())
+			cached, hit, waitCh, owned := deps.Replay.BeginOrLookup(nonceKey, claimNowMS(deps.NowMS, clk))
 			if hit {
 				return cached, nil
 			}
@@ -713,7 +734,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			continue
 		}
 
-		nowMS := nowMSFn()
+		nowMS := claimNowMS(deps.NowMS, clk)
 		cutoffMS := nowMS + req.LookaheadMS
 		extGen := deps.Hub.ExternalGen()
 		var (
@@ -726,8 +747,8 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			curReadyGenPtr *atomic.Uint64
 		)
 		if deps.Hub.HasUrgentExternalProbe() {
-			out, skipped, err := runSingleflightExternalProbe(
-				ctx, deps, nowMSFn, nowMS, req.LookaheadMS, true, nil,
+			out, skipped, err := runSingleflightExternalProbeWithClock(
+				ctx, &deps, clk, nowMS, req.LookaheadMS, true, nil,
 			)
 			if err != nil {
 				if errors.Is(err, ErrWaitAborted) {
@@ -755,26 +776,12 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 		triedMaterialize := false
 		if deps.HasMaterializablePendingFinalizes != nil && deps.HasMaterializablePendingFinalizes() {
 			triedMaterialize = true
-			if err := deps.WithTable(func(tbl *Table) error {
-				_, mErr := tbl.MaterializePendingFinalizes(256)
-				if mErr == nil {
-					consecutiveTransientMatErrs = 0
-					lastMatTransientErr = nil
-					return nil
-				}
-				if isTerminalPromoteError(mErr) {
-					return mErr
-				}
-				if isRetryableColdIdxErr(mErr) {
-					consecutiveTransientMatErrs++
-					lastMatTransientErr = mErr
-					if consecutiveTransientMatErrs >= maxConsecutiveTransientMaterializeErrs {
-						return mErr
-					}
-				}
-				return nil
-			}); err != nil {
-				return queue.ClaimWorkResp{}, err
+			var mErr error
+			consecutiveTransientMatErrs, lastMatTransientErr, mErr = claimMaterializePendingFinalizes(
+				&deps, consecutiveTransientMatErrs, lastMatTransientErr, maxConsecutiveTransientMaterializeErrs,
+			)
+			if mErr != nil {
+				return queue.ClaimWorkResp{}, mErr
 			}
 		}
 
@@ -789,44 +796,11 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 		if !ok {
 			// Check if due L0, cold-wheel, or parked items can be promoted right
 			// now before probing overflowed DRAM / cold ready index or parking.
-			promoted := 0
-			err := deps.WithTable(func(tbl *Table) error {
-				curReadyGenPtr = &tbl.readyGen
-				if !triedMaterialize && tbl.HasMaterializablePendingFinalizes() {
-					n, mErr := tbl.MaterializePendingFinalizes(256)
-					promoted += n
-					if mErr == nil {
-						consecutiveTransientMatErrs = 0
-						lastMatTransientErr = nil
-					} else if isTerminalPromoteError(mErr) {
-						return mErr
-					} else if isRetryableColdIdxErr(mErr) {
-						consecutiveTransientMatErrs++
-						lastMatTransientErr = mErr
-						if consecutiveTransientMatErrs >= maxConsecutiveTransientMaterializeErrs {
-							return mErr
-						}
-					}
-				}
-				if tbl.l0ItemCount.Load() > 0 || tbl.coldItemCount.Load() > 0 {
-					n, cd, pErr := tbl.PromoteDueForClaim(ctx, nowMS)
-					promoted += n
-					if cd {
-						coldDeferred = true
-					}
-					if isTerminalPromoteError(pErr) {
-						return pErr
-					}
-				}
-				if tbl.l0.ParkedCount() > 0 {
-					n, uErr := tbl.UnparkExpired(ctx, nowMS)
-					promoted += n
-					if isTerminalPromoteError(uErr) {
-						return uErr
-					}
-				}
-				return nil
-			})
+			var promoted int
+			var err error
+			curReadyGenPtr, promoted, coldDeferred, consecutiveTransientMatErrs, lastMatTransientErr, err = claimPromoteAndUnpark(
+				ctx, &deps, nowMS, triedMaterialize, consecutiveTransientMatErrs, lastMatTransientErr, maxConsecutiveTransientMaterializeErrs,
+			)
 			if err != nil {
 				return queue.ClaimWorkResp{}, err
 			}
@@ -845,8 +819,8 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			// ReadyHub bounds or paused/parked transitions are rediscovered and
 			// exact item/confirmation wake hints are carried into parking.
 			if !probedOverflow || deps.Hub.ExternalGen() != extGen || deps.Hub.OverflowEvictGen() != probeEvictGen || probeRes.NeedsRetry || lastProbeErr != nil || probeRes.FoundDue > 0 || probeRes.Seeded > 0 {
-				out, _, err := runSingleflightExternalProbe(
-					ctx, deps, nowMSFn, nowMS, req.LookaheadMS, false, curReadyGenPtr,
+				out, _, err := runSingleflightExternalProbeWithClock(
+					ctx, &deps, clk, nowMS, req.LookaheadMS, false, curReadyGenPtr,
 				)
 				if err != nil {
 					if errors.Is(err, ErrWaitAborted) {
@@ -898,45 +872,11 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 		}
 
 		if ok {
-			var (
-				pausedBefore    bool
-				pausedAfter     bool
-				hasEvictedReady bool
-				batchResp       queue.ClaimBatchResp
-				replayGen       uint64
-			)
+			var replayGen uint64
 			if hasNonce && deps.Replay != nil {
 				replayGen = deps.Replay.Gen()
 			}
-			err := deps.WithTable(func(tbl *Table) error {
-				if isPointerPaused(tbl, ptr) {
-					pausedBefore = true
-					return nil
-				}
-				var claimErr error
-				batchResp, claimErr = tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
-					Pointer:     ptr,
-					MaxItems:    req.MaxItems,
-					LookaheadMS: req.LookaheadMS,
-					LeaseTTLMS:  req.LeaseTTLMS,
-					Provisional: req.Provisional,
-					OwnerID:     req.OwnerID,
-					ClientID:    req.ClientID,
-				})
-				if claimErr != nil {
-					return claimErr
-				}
-				if len(batchResp.Items) > 0 {
-					hasEvictedReady = tbl.HasEvictedReadyPointers()
-					return nil
-				}
-				if !batchResp.Parked &&
-					batchResp.RemainingCount > 0 && batchResp.NextAtMS > 0 &&
-					batchResp.NextAtMS <= cutoffMS {
-					pausedAfter = isPointerPaused(tbl, ptr)
-				}
-				return nil
-			})
+			batchResp, pausedBefore, pausedAfter, hasEvictedReady, err := claimBatchOnPointer(ctx, &deps, &req, ptr, cutoffMS)
 			if err != nil {
 				return queue.ClaimWorkResp{}, err
 			}
@@ -950,16 +890,11 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			}
 
 			if len(batchResp.Items) > 0 {
-				if deps.VerifyBeforeRecord != nil {
-					if vErr := deps.VerifyBeforeRecord(); vErr != nil {
-						if req.Provisional {
-							_ = deps.WithTable(func(tbl *Table) error {
-								tbl.ReleaseVolatileTokens(ptr, batchResp.Items)
-								return nil
-							})
-						}
-						return queue.ClaimWorkResp{}, vErr
+				if vErr := verifyBeforeRecord(&deps); vErr != nil {
+					if req.Provisional {
+						claimReleaseVolatileTokens(&deps, ptr, batchResp.Items)
 					}
+					return queue.ClaimWorkResp{}, vErr
 				}
 				out := queue.ClaimWorkResp{
 					Pointer:        ptr,
@@ -969,7 +904,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 					Priority:       prio,
 				}
 				if hasNonce && deps.Replay != nil {
-					recordNowMS := nowMSFn()
+					recordNowMS := claimNowMS(deps.NowMS, clk)
 					deps.Replay.RecordIfGen(replayGen, nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
 				}
 				maybeTriggerRotateProbe(deps, hasEvictedReady, nowMS, req.LookaheadMS)
@@ -1030,7 +965,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 				return genPtr.Load() != sampledReadyGen
 			}
 		}
-		err := deps.Hub.WaitForReadyWithAbortAtGenCheck(ctx, ensureAbortCh(), nowMSFn(), req.LookaheadMS, nextWakeMS, rem, extGen, readyGenChanged)
+		err := deps.Hub.WaitForReadyWithAbortAtGenCheck(ctx, ensureAbortCh(), claimNowMS(deps.NowMS, clk), req.LookaheadMS, nextWakeMS, rem, extGen, readyGenChanged)
 		if err != nil {
 			if errors.Is(err, ErrWaitAborted) {
 				if isClosedCh(deps.FenceCh) {
@@ -1078,7 +1013,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if deps.Hub == nil || deps.WithTable == nil {
+	if deps.Hub == nil || (deps.TablePinner == nil && deps.WithTable == nil) {
 		return TryClaimWorkResult{}, queue.ErrInvalidArg
 	}
 	clk := deps.Clock
@@ -1086,11 +1021,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		clk = deps.Hub.Clock()
 	}
 	if clk == nil {
-		clk = sys.NewRealClock()
-	}
-	nowMSFn := deps.NowMS
-	if nowMSFn == nil {
-		nowMSFn = clk.NowMS
+		clk = defaultRealClock
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -1144,7 +1075,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 			return TryClaimWorkResult{Resyncing: true}, nil
 		}
 
-		nowMS := nowMSFn()
+		nowMS := claimNowMS(deps.NowMS, clk)
 		cutoffMS := nowMS + req.LookaheadMS
 		extGen := deps.Hub.ExternalGen()
 		var (
@@ -1157,8 +1088,8 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 			curReadyGenPtr *atomic.Uint64
 		)
 		if deps.Hub.HasUrgentExternalProbe() {
-			out, skipped, err := runSingleflightExternalProbe(
-				ctx, deps, nowMSFn, nowMS, req.LookaheadMS, true, nil,
+			out, skipped, err := runSingleflightExternalProbeWithClock(
+				ctx, &deps, clk, nowMS, req.LookaheadMS, true, nil,
 			)
 			if err != nil {
 				if errors.Is(err, ErrWaitAborted) {
@@ -1186,26 +1117,12 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		triedMaterialize := false
 		if deps.HasMaterializablePendingFinalizes != nil && deps.HasMaterializablePendingFinalizes() {
 			triedMaterialize = true
-			if err := deps.WithTable(func(tbl *Table) error {
-				_, mErr := tbl.MaterializePendingFinalizes(256)
-				if mErr == nil {
-					consecutiveTransientMatErrs = 0
-					lastMatTransientErr = nil
-					return nil
-				}
-				if isTerminalPromoteError(mErr) {
-					return mErr
-				}
-				if isRetryableColdIdxErr(mErr) {
-					consecutiveTransientMatErrs++
-					lastMatTransientErr = mErr
-					if consecutiveTransientMatErrs >= maxConsecutiveTransientMaterializeErrs {
-						return mErr
-					}
-				}
-				return nil
-			}); err != nil {
-				return TryClaimWorkResult{}, err
+			var mErr error
+			consecutiveTransientMatErrs, lastMatTransientErr, mErr = claimMaterializePendingFinalizes(
+				&deps, consecutiveTransientMatErrs, lastMatTransientErr, maxConsecutiveTransientMaterializeErrs,
+			)
+			if mErr != nil {
+				return TryClaimWorkResult{}, mErr
 			}
 		}
 
@@ -1217,44 +1134,11 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		}
 		coldDeferred := false
 		if !ok {
-			promoted := 0
-			err := deps.WithTable(func(tbl *Table) error {
-				curReadyGenPtr = &tbl.readyGen
-				if !triedMaterialize && tbl.HasMaterializablePendingFinalizes() {
-					n, mErr := tbl.MaterializePendingFinalizes(256)
-					promoted += n
-					if mErr == nil {
-						consecutiveTransientMatErrs = 0
-						lastMatTransientErr = nil
-					} else if isTerminalPromoteError(mErr) {
-						return mErr
-					} else if isRetryableColdIdxErr(mErr) {
-						consecutiveTransientMatErrs++
-						lastMatTransientErr = mErr
-						if consecutiveTransientMatErrs >= maxConsecutiveTransientMaterializeErrs {
-							return mErr
-						}
-					}
-				}
-				if tbl.l0ItemCount.Load() > 0 || tbl.coldItemCount.Load() > 0 {
-					n, cd, pErr := tbl.PromoteDueForClaim(ctx, nowMS)
-					promoted += n
-					if cd {
-						coldDeferred = true
-					}
-					if isTerminalPromoteError(pErr) {
-						return pErr
-					}
-				}
-				if tbl.l0.ParkedCount() > 0 {
-					n, uErr := tbl.UnparkExpired(ctx, nowMS)
-					promoted += n
-					if isTerminalPromoteError(uErr) {
-						return uErr
-					}
-				}
-				return nil
-			})
+			var promoted int
+			var err error
+			curReadyGenPtr, promoted, coldDeferred, consecutiveTransientMatErrs, lastMatTransientErr, err = claimPromoteAndUnpark(
+				ctx, &deps, nowMS, triedMaterialize, consecutiveTransientMatErrs, lastMatTransientErr, maxConsecutiveTransientMaterializeErrs,
+			)
 			if err != nil {
 				return TryClaimWorkResult{}, err
 			}
@@ -1270,8 +1154,8 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 
 		if !ok {
 			if !probedOverflow || deps.Hub.ExternalGen() != extGen || deps.Hub.OverflowEvictGen() != probeEvictGen || probeRes.NeedsRetry || lastProbeErr != nil || probeRes.FoundDue > 0 || probeRes.Seeded > 0 {
-				out, _, err := runSingleflightExternalProbe(
-					ctx, deps, nowMSFn, nowMS, req.LookaheadMS, false, curReadyGenPtr,
+				out, _, err := runSingleflightExternalProbeWithClock(
+					ctx, &deps, clk, nowMS, req.LookaheadMS, false, curReadyGenPtr,
 				)
 				if err != nil {
 					if errors.Is(err, ErrWaitAborted) {
@@ -1330,45 +1214,11 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 			}
 		}
 
-		var (
-			pausedBefore    bool
-			pausedAfter     bool
-			hasEvictedReady bool
-			batchResp       queue.ClaimBatchResp
-			replayGen       uint64
-		)
+		var replayGen uint64
 		if hasNonce && deps.Replay != nil {
 			replayGen = deps.Replay.Gen()
 		}
-		err := deps.WithTable(func(tbl *Table) error {
-			if isPointerPaused(tbl, ptr) {
-				pausedBefore = true
-				return nil
-			}
-			var claimErr error
-			batchResp, claimErr = tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
-				Pointer:     ptr,
-				MaxItems:    req.MaxItems,
-				LookaheadMS: req.LookaheadMS,
-				LeaseTTLMS:  req.LeaseTTLMS,
-				Provisional: req.Provisional,
-				OwnerID:     req.OwnerID,
-				ClientID:    req.ClientID,
-			})
-			if claimErr != nil {
-				return claimErr
-			}
-			if len(batchResp.Items) > 0 {
-				hasEvictedReady = tbl.HasEvictedReadyPointers()
-				return nil
-			}
-			if !batchResp.Parked &&
-				batchResp.RemainingCount > 0 && batchResp.NextAtMS > 0 &&
-				batchResp.NextAtMS <= cutoffMS {
-				pausedAfter = isPointerPaused(tbl, ptr)
-			}
-			return nil
-		})
+		batchResp, pausedBefore, pausedAfter, hasEvictedReady, err := claimBatchOnPointer(ctx, &deps, &req, ptr, cutoffMS)
 		if err != nil {
 			return TryClaimWorkResult{}, err
 		}
@@ -1379,16 +1229,11 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		}
 
 		if len(batchResp.Items) > 0 {
-			if deps.VerifyBeforeRecord != nil {
-				if vErr := deps.VerifyBeforeRecord(); vErr != nil {
-					if req.Provisional {
-						_ = deps.WithTable(func(tbl *Table) error {
-							tbl.ReleaseVolatileTokens(ptr, batchResp.Items)
-							return nil
-						})
-					}
-					return TryClaimWorkResult{}, vErr
+			if vErr := verifyBeforeRecord(&deps); vErr != nil {
+				if req.Provisional {
+					claimReleaseVolatileTokens(&deps, ptr, batchResp.Items)
 				}
+				return TryClaimWorkResult{}, vErr
 			}
 			out := queue.ClaimWorkResp{
 				Pointer:        ptr,
@@ -1398,7 +1243,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 				Priority:       prio,
 			}
 			if hasNonce && deps.Replay != nil {
-				recordNowMS := nowMSFn()
+				recordNowMS := claimNowMS(deps.NowMS, clk)
 				deps.Replay.RecordIfGen(replayGen, nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
 			}
 			maybeTriggerRotateProbe(deps, hasEvictedReady, nowMS, req.LookaheadMS)
@@ -1422,9 +1267,368 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 	}
 
 	return TryClaimWorkResult{
-		NextWakeMS:           nowMSFn() + claimWorkTransientDeferMS,
+		NextWakeMS:           claimNowMS(deps.NowMS, clk) + claimWorkTransientDeferMS,
 		ShouldRetryImmediate: true,
 	}, nil
+}
+
+func verifyBeforeRecord(deps *ClaimWorkDeps) error {
+	if deps.ReadTermVerifier != nil {
+		return deps.ReadTermVerifier.VerifyClaimReadTerm(deps.ReadTermBefore)
+	}
+	if deps.VerifyBeforeRecord != nil {
+		return deps.VerifyBeforeRecord()
+	}
+	return nil
+}
+
+// Non-escaping TablePinner helpers for RunClaimWork and TryClaimWorkOnce.
+// Keeping the legacy WithTable closure fallbacks in separate functions ensures
+// Go escape analysis does not promote TryClaimWorkOnce locals to the heap.
+
+func claimMaterializePendingFinalizes(
+	deps *ClaimWorkDeps,
+	consecutiveTransientMatErrs int,
+	lastMatTransientErr error,
+	maxConsecutive int,
+) (int, error, error) {
+	if deps.TablePinner == nil {
+		return claimMaterializePendingFinalizesWithTable(deps.WithTable, consecutiveTransientMatErrs, lastMatTransientErr, maxConsecutive)
+	}
+	tbl, err := deps.TablePinner.AcquireTable()
+	if err != nil {
+		return consecutiveTransientMatErrs, lastMatTransientErr, err
+	}
+	released := false
+	defer func() {
+		if !released {
+			_ = deps.TablePinner.ReleaseTable(nil)
+		}
+	}()
+	var opErr error
+	_, mErr := tbl.MaterializePendingFinalizes(256)
+	if mErr == nil {
+		consecutiveTransientMatErrs = 0
+		lastMatTransientErr = nil
+	} else if isTerminalPromoteError(mErr) {
+		opErr = mErr
+	} else if isRetryableColdIdxErr(mErr) {
+		consecutiveTransientMatErrs++
+		lastMatTransientErr = mErr
+		if consecutiveTransientMatErrs >= maxConsecutive {
+			opErr = mErr
+		}
+	}
+	released = true
+	return consecutiveTransientMatErrs, lastMatTransientErr, deps.TablePinner.ReleaseTable(opErr)
+}
+
+func claimMaterializePendingFinalizesWithTable(
+	withTable func(func(*Table) error) error,
+	consecutiveTransientMatErrs int,
+	lastMatTransientErr error,
+	maxConsecutive int,
+) (int, error, error) {
+	err := withTable(func(tbl *Table) error {
+		_, mErr := tbl.MaterializePendingFinalizes(256)
+		if mErr == nil {
+			consecutiveTransientMatErrs = 0
+			lastMatTransientErr = nil
+			return nil
+		}
+		if isTerminalPromoteError(mErr) {
+			return mErr
+		}
+		if isRetryableColdIdxErr(mErr) {
+			consecutiveTransientMatErrs++
+			lastMatTransientErr = mErr
+			if consecutiveTransientMatErrs >= maxConsecutive {
+				return mErr
+			}
+		}
+		return nil
+	})
+	return consecutiveTransientMatErrs, lastMatTransientErr, err
+}
+
+func claimPromoteAndUnpark(
+	ctx context.Context,
+	deps *ClaimWorkDeps,
+	nowMS int64,
+	triedMaterialize bool,
+	consecutiveTransientMatErrs int,
+	lastMatTransientErr error,
+	maxConsecutive int,
+) (curReadyGenPtr *atomic.Uint64, promoted int, coldDeferred bool, nextConsecutive int, nextLastErr error, err error) {
+	if deps.TablePinner == nil {
+		return claimPromoteAndUnparkWithTable(ctx, deps.WithTable, nowMS, triedMaterialize, consecutiveTransientMatErrs, lastMatTransientErr, maxConsecutive)
+	}
+	tbl, acqErr := deps.TablePinner.AcquireTable()
+	if acqErr != nil {
+		return nil, 0, false, consecutiveTransientMatErrs, lastMatTransientErr, acqErr
+	}
+	released := false
+	defer func() {
+		if !released {
+			_ = deps.TablePinner.ReleaseTable(nil)
+		}
+	}()
+	curReadyGenPtr = &tbl.readyGen
+	var opErr error
+	if !triedMaterialize && tbl.HasMaterializablePendingFinalizes() {
+		n, mErr := tbl.MaterializePendingFinalizes(256)
+		promoted += n
+		if mErr == nil {
+			consecutiveTransientMatErrs = 0
+			lastMatTransientErr = nil
+		} else if isTerminalPromoteError(mErr) {
+			opErr = mErr
+		} else if isRetryableColdIdxErr(mErr) {
+			consecutiveTransientMatErrs++
+			lastMatTransientErr = mErr
+			if consecutiveTransientMatErrs >= maxConsecutive {
+				opErr = mErr
+			}
+		}
+	}
+	if opErr == nil && (tbl.l0ItemCount.Load() > 0 || tbl.coldItemCount.Load() > 0) {
+		n, cd, pErr := tbl.PromoteDueForClaim(ctx, nowMS)
+		promoted += n
+		if cd {
+			coldDeferred = true
+		}
+		if isTerminalPromoteError(pErr) {
+			opErr = pErr
+		}
+	}
+	if opErr == nil && tbl.l0.ParkedCount() > 0 {
+		n, uErr := tbl.UnparkExpired(ctx, nowMS)
+		promoted += n
+		if isTerminalPromoteError(uErr) {
+			opErr = uErr
+		}
+	}
+	released = true
+	return curReadyGenPtr, promoted, coldDeferred, consecutiveTransientMatErrs, lastMatTransientErr, deps.TablePinner.ReleaseTable(opErr)
+}
+
+func claimPromoteAndUnparkWithTable(
+	ctx context.Context,
+	withTable func(func(*Table) error) error,
+	nowMS int64,
+	triedMaterialize bool,
+	consecutiveTransientMatErrs int,
+	lastMatTransientErr error,
+	maxConsecutive int,
+) (curReadyGenPtr *atomic.Uint64, promoted int, coldDeferred bool, nextConsecutive int, nextLastErr error, err error) {
+	err = withTable(func(tbl *Table) error {
+		curReadyGenPtr = &tbl.readyGen
+		if !triedMaterialize && tbl.HasMaterializablePendingFinalizes() {
+			n, mErr := tbl.MaterializePendingFinalizes(256)
+			promoted += n
+			if mErr == nil {
+				consecutiveTransientMatErrs = 0
+				lastMatTransientErr = nil
+			} else if isTerminalPromoteError(mErr) {
+				return mErr
+			} else if isRetryableColdIdxErr(mErr) {
+				consecutiveTransientMatErrs++
+				lastMatTransientErr = mErr
+				if consecutiveTransientMatErrs >= maxConsecutive {
+					return mErr
+				}
+			}
+		}
+		if tbl.l0ItemCount.Load() > 0 || tbl.coldItemCount.Load() > 0 {
+			n, cd, pErr := tbl.PromoteDueForClaim(ctx, nowMS)
+			promoted += n
+			if cd {
+				coldDeferred = true
+			}
+			if isTerminalPromoteError(pErr) {
+				return pErr
+			}
+		}
+		if tbl.l0.ParkedCount() > 0 {
+			n, uErr := tbl.UnparkExpired(ctx, nowMS)
+			promoted += n
+			if isTerminalPromoteError(uErr) {
+				return uErr
+			}
+		}
+		return nil
+	})
+	return curReadyGenPtr, promoted, coldDeferred, consecutiveTransientMatErrs, lastMatTransientErr, err
+}
+
+func claimBatchOnPointer(
+	ctx context.Context,
+	deps *ClaimWorkDeps,
+	req *queue.ClaimWorkReq,
+	ptr queue.PointerKey,
+	cutoffMS int64,
+) (batchResp queue.ClaimBatchResp, pausedBefore, pausedAfter, hasEvictedReady bool, err error) {
+	if deps.TablePinner == nil {
+		return claimBatchOnPointerWithTable(ctx, deps.WithTable, *req, ptr, cutoffMS)
+	}
+	tbl, acqErr := deps.TablePinner.AcquireTable()
+	if acqErr != nil {
+		return queue.ClaimBatchResp{}, false, false, false, acqErr
+	}
+	released := false
+	defer func() {
+		if !released {
+			_ = deps.TablePinner.ReleaseTable(nil)
+		}
+	}()
+	if isPointerPaused(tbl, ptr) {
+		released = true
+		return queue.ClaimBatchResp{}, true, false, false, deps.TablePinner.ReleaseTable(nil)
+	}
+	var claimErr error
+	batchResp, claimErr = tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    req.MaxItems,
+		LookaheadMS: req.LookaheadMS,
+		LeaseTTLMS:  req.LeaseTTLMS,
+		Provisional: req.Provisional,
+		OwnerID:     req.OwnerID,
+		ClientID:    req.ClientID,
+	})
+	if claimErr == nil {
+		if len(batchResp.Items) > 0 {
+			hasEvictedReady = tbl.HasEvictedReadyPointers()
+		} else if !batchResp.Parked &&
+			batchResp.RemainingCount > 0 && batchResp.NextAtMS > 0 &&
+			batchResp.NextAtMS <= cutoffMS {
+			pausedAfter = isPointerPaused(tbl, ptr)
+		}
+	}
+	released = true
+	return batchResp, false, pausedAfter, hasEvictedReady, deps.TablePinner.ReleaseTable(claimErr)
+}
+
+func claimBatchOnPointerWithTable(
+	ctx context.Context,
+	withTable func(func(*Table) error) error,
+	req queue.ClaimWorkReq,
+	ptr queue.PointerKey,
+	cutoffMS int64,
+) (batchResp queue.ClaimBatchResp, pausedBefore, pausedAfter, hasEvictedReady bool, err error) {
+	err = withTable(func(tbl *Table) error {
+		if isPointerPaused(tbl, ptr) {
+			pausedBefore = true
+			return nil
+		}
+		var claimErr error
+		batchResp, claimErr = tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+			Pointer:     ptr,
+			MaxItems:    req.MaxItems,
+			LookaheadMS: req.LookaheadMS,
+			LeaseTTLMS:  req.LeaseTTLMS,
+			Provisional: req.Provisional,
+			OwnerID:     req.OwnerID,
+			ClientID:    req.ClientID,
+		})
+		if claimErr != nil {
+			return claimErr
+		}
+		if len(batchResp.Items) > 0 {
+			hasEvictedReady = tbl.HasEvictedReadyPointers()
+			return nil
+		}
+		if !batchResp.Parked &&
+			batchResp.RemainingCount > 0 && batchResp.NextAtMS > 0 &&
+			batchResp.NextAtMS <= cutoffMS {
+			pausedAfter = isPointerPaused(tbl, ptr)
+		}
+		return nil
+	})
+	return batchResp, pausedBefore, pausedAfter, hasEvictedReady, err
+}
+
+func claimReleaseVolatileTokens(deps *ClaimWorkDeps, ptr queue.PointerKey, items []queue.ClaimedItem) {
+	if deps.TablePinner != nil {
+		tbl, err := deps.TablePinner.AcquireTable()
+		if err != nil {
+			return
+		}
+		released := false
+		defer func() {
+			if !released {
+				_ = deps.TablePinner.ReleaseTable(nil)
+			}
+		}()
+		tbl.ReleaseVolatileTokens(ptr, items)
+		released = true
+		_ = deps.TablePinner.ReleaseTable(nil)
+		return
+	}
+	claimReleaseVolatileTokensWithTable(deps.WithTable, ptr, items)
+}
+
+func claimReleaseVolatileTokensWithTable(withTable func(func(*Table) error) error, ptr queue.PointerKey, items []queue.ClaimedItem) {
+	_ = withTable(func(tbl *Table) error {
+		tbl.ReleaseVolatileTokens(ptr, items)
+		return nil
+	})
+}
+
+func claimProbeOverflow(
+	deps *ClaimWorkDeps,
+	nowMS, lookaheadMS int64,
+) (readyGenPtr *atomic.Uint64, tableReadyGen uint64, res OverflowProbeResult, probeErr error, withTableErr error) {
+	if deps.TablePinner == nil {
+		return claimProbeOverflowWithTable(deps.Hub, deps.WithTable, nowMS, lookaheadMS)
+	}
+	tbl, acqErr := deps.TablePinner.AcquireTable()
+	if acqErr != nil {
+		return nil, 0, OverflowProbeResult{}, nil, acqErr
+	}
+	released := false
+	defer func() {
+		if !released {
+			_ = deps.TablePinner.ReleaseTable(nil)
+		}
+	}()
+	readyGenPtr = &tbl.readyGen
+	tableReadyGen = readyGenPtr.Load()
+	var opErr error
+	if deps.Hub.IsOverflowed() || tbl.HasEvictedReadyPointers() {
+		deps.Hub.extProbeExecs.Add(1)
+		r, sErr := tbl.ProbeOverflowIntoHub(deps.Hub, nowMS, lookaheadMS, false)
+		res = r
+		probeErr = sErr
+		if isTerminalPromoteError(sErr) {
+			opErr = sErr
+		}
+	}
+	released = true
+	return readyGenPtr, tableReadyGen, res, probeErr, deps.TablePinner.ReleaseTable(opErr)
+}
+
+func claimProbeOverflowWithTable(
+	hub *ReadyHub,
+	withTable func(func(*Table) error) error,
+	nowMS, lookaheadMS int64,
+) (readyGenPtr *atomic.Uint64, tableReadyGen uint64, res OverflowProbeResult, probeErr error, withTableErr error) {
+	withTableErr = withTable(func(tbl *Table) error {
+		readyGenPtr = &tbl.readyGen
+		tableReadyGen = readyGenPtr.Load()
+		if !hub.IsOverflowed() && !tbl.HasEvictedReadyPointers() {
+			res = OverflowProbeResult{}
+			return nil
+		}
+		hub.extProbeExecs.Add(1)
+		r, sErr := tbl.ProbeOverflowIntoHub(hub, nowMS, lookaheadMS, false)
+		res = r
+		probeErr = sErr
+		if isTerminalPromoteError(sErr) {
+			return sErr
+		}
+		return nil
+	})
+	return readyGenPtr, tableReadyGen, res, probeErr, withTableErr
 }
 
 func maybeTriggerRotateProbe(deps ClaimWorkDeps, hasEvictedReady bool, nowMS, lookaheadMS int64) {
@@ -1447,6 +1651,36 @@ func maybeTriggerRotateProbe(deps ClaimWorkDeps, hasEvictedReady bool, nowMS, lo
 		return
 	}
 	defer deps.Hub.EndInlineRotateProbe()
+	if deps.TablePinner != nil {
+		tbl, err := deps.TablePinner.AcquireTable()
+		if err != nil {
+			return
+		}
+		released := false
+		defer func() {
+			if !released {
+				_ = deps.TablePinner.ReleaseTable(nil)
+			}
+		}()
+		var opErr error
+		if !isClosedCh(deps.FenceCh) && !deps.Hub.IsClosed() && !deps.Hub.IsResyncing() && deps.Hub.NeedsRotateProbe() {
+			if deps.CheckPrimaryWrite == nil || deps.CheckPrimaryWrite() == nil {
+				if deps.Hub.IsOverflowed() || tbl.HasEvictedReadyPointers() {
+					_, sErr := tbl.ProbeOverflowIntoHub(deps.Hub, nowMS, lookaheadMS, true)
+					if isTerminalPromoteError(sErr) {
+						opErr = sErr
+					}
+				}
+			}
+		}
+		released = true
+		_ = deps.TablePinner.ReleaseTable(opErr)
+		return
+	}
+	maybeTriggerRotateProbeWithTable(deps, nowMS, lookaheadMS)
+}
+
+func maybeTriggerRotateProbeWithTable(deps ClaimWorkDeps, nowMS, lookaheadMS int64) {
 	_ = deps.WithTable(func(tbl *Table) error {
 		if isClosedCh(deps.FenceCh) || deps.Hub.IsClosed() || deps.Hub.IsResyncing() || !deps.Hub.NeedsRotateProbe() {
 			return nil

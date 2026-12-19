@@ -1599,18 +1599,18 @@ func (s *Store) startLocked(ctx context.Context) error {
 	tr := tcp.New(tcpCfg)
 	s.tr = tr
 
-	boundAddr, err := tr.Listen(cfg.BindAddr, func(rpcCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+	boundAddr, err := tr.ListenPooled(cfg.BindAddr, func(rpcCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, *[]byte, func(*[]byte), error) {
 		if rc := s.raftCoordPtr.Load(); rc != nil {
 			respID, respPayload, handled, rpcErr := rc.HandleDiscoveryRPC(rpcCtx, msgID, payload)
 			if handled {
-				return respID, respPayload, rpcErr
+				return respID, respPayload, nil, nil, rpcErr
 			}
 		}
 		n := s.nodePtr.Load()
 		if n == nil {
-			return 0, nil, cluster.ErrPeerUnavailable
+			return 0, nil, nil, nil, cluster.ErrPeerUnavailable
 		}
-		return n.HandleRPC(rpcCtx, msgID, payload)
+		return n.HandleRPCPooled(rpcCtx, msgID, payload)
 	})
 	if err != nil {
 		_ = s.closeAll()

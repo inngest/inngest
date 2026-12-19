@@ -1085,7 +1085,12 @@ func (s *streamBase) readNextMessage(
 				cls  = -1
 			)
 			if bodyLen > 0 {
-				if s.lane == laneBulk && bodyLen > MaxSmallFrameBytes {
+				// Pool all inbound server request frames (!expectResponse) since
+				// serverStream.handleRequest deterministically releases (bp, cls)
+				// after the handler and response copy finish. Client responses
+				// <= MaxSmallFrameBytes stay heap-allocated because Call() hands
+				// payload directly to callers without a release callback.
+				if !expectResponse || (s.lane == laneBulk && bodyLen > MaxSmallFrameBytes) {
 					bp, cls = getBulkRecvBuf(bodyLen)
 					body = (*bp)[:bodyLen:bodyLen]
 				} else {
@@ -1219,7 +1224,7 @@ func (s *streamBase) readNextMessage(
 					cls = -1
 				)
 				if firstDataLen > 0 {
-					if firstDataLen > MaxSmallFrameBytes {
+					if !expectResponse || firstDataLen > MaxSmallFrameBytes {
 						bp, cls = getBulkRecvBuf(firstDataLen)
 						buf = (*bp)[:firstDataLen:firstDataLen]
 					} else {
@@ -1753,6 +1758,7 @@ type serverStream struct {
 	streamBase
 
 	handler         Handler
+	pooledHandler   PooledHandler
 	handlerSem      chan struct{}
 	replHandlerSem  chan struct{}
 	coordHandlerSem chan struct{}
@@ -1780,6 +1786,29 @@ func newServerStream(
 	cfg Config,
 	stats *transportStats,
 	handler Handler,
+	handlerSem chan struct{},
+	replHandlerSem chan struct{},
+	coordHandlerSem chan struct{},
+	watches *watchPool,
+	handlers *handlerPool,
+	bulkRecvBudget *nodeBulkRecvBudget,
+	onClose func(*serverStream),
+	wg *sync.WaitGroup,
+) *serverStream {
+	return newServerStreamWithPooled(
+		conn, lane, handshake, cfg, stats, handler, nil,
+		handlerSem, replHandlerSem, coordHandlerSem, watches, handlers, bulkRecvBudget, onClose, wg,
+	)
+}
+
+func newServerStreamWithPooled(
+	conn net.Conn,
+	lane uint8,
+	handshake HandshakeInfo,
+	cfg Config,
+	stats *transportStats,
+	handler Handler,
+	pooledHandler PooledHandler,
 	handlerSem chan struct{},
 	replHandlerSem chan struct{},
 	coordHandlerSem chan struct{},
@@ -1820,6 +1849,7 @@ func newServerStream(
 	ss := &serverStream{
 		streamBase:      base,
 		handler:         handler,
+		pooledHandler:   pooledHandler,
 		handlerSem:      handlerSem,
 		replHandlerSem:  replHandlerSem,
 		coordHandlerSem: coordHandlerSem,
@@ -2211,7 +2241,21 @@ func (ss *serverStream) handleRequest(reqCtx context.Context, reqCancel context.
 		return
 	}
 
-	respMsgID, respPayload, err := ss.handler(reqCtx, msgID, payload)
+	var (
+		respMsgID   uint8
+		respPayload []byte
+		respBP      *[]byte
+		respRelease func(*[]byte)
+		err         error
+	)
+	if ss.pooledHandler != nil {
+		respMsgID, respPayload, respBP, respRelease, err = ss.pooledHandler(reqCtx, msgID, payload)
+		if respBP != nil && respRelease != nil {
+			defer respRelease(respBP)
+		}
+	} else {
+		respMsgID, respPayload, err = ss.handler(reqCtx, msgID, payload)
+	}
 	if reqCtx.Err() != nil {
 		return
 	}

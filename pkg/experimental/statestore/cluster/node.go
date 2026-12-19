@@ -651,10 +651,12 @@ type mountedShard struct {
 	kv                 *KVShard
 	kvPebble           bool
 	kvBulkReadSem      chan struct{}
-	queue              *QueueShard
-	queuePebble        bool
-	queueRotateTrigger func(nowMS, lookaheadMS int64)
-	store              shardStore
+	queue               *QueueShard
+	queuePebble         bool
+	queueRotateTrigger  func(nowMS, lookaheadMS int64)
+	queueHasMatPending  func() bool
+	checkPrimaryWriteFn func() error
+	store               shardStore
 	snap               FileSnapshotStore
 	reclaimer          *DeferredReclaimer
 	replica            *Replica
@@ -4241,6 +4243,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		tail.SetShardMeta(sr.ShardID, sr.Kind)
 	}
 	ms.replica = rep
+	ms.checkPrimaryWriteFn = rep.CheckPrimaryWrite
 	return ms, nil
 }
 
@@ -4854,25 +4857,48 @@ func (n *Node) resolveNodeAddr(tbl *Table, nodeID string) string {
 // 128..191), coordinator control-plane operations (64..95), and live admin
 // controls (96..127).
 func (n *Node) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+	respID, respBytes, _, _, err := n.handleRPCPooled(ctx, msgID, payload, false)
+	return respID, respBytes, err
+}
+
+// HandleRPCPooled dispatches an inbound RPC like HandleRPC and, for hot
+// response paths, encodes the response into a pooled binWriter buffer returned
+// alongside releaseBinBuf. Callers MUST invoke release(respBuf) after finishing
+// with respPayload (e.g. via tcp.Transport.ListenPooled).
+func (n *Node) HandleRPCPooled(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, *[]byte, func(*[]byte), error) {
+	return n.handleRPCPooled(ctx, msgID, payload, true)
+}
+
+func (n *Node) handleRPCPooled(ctx context.Context, msgID uint8, payload []byte, poolResp bool) (uint8, []byte, *[]byte, func(*[]byte), error) {
 	switch {
 	case msgID >= 1 && msgID <= 31:
-		return n.handleReplRPC(ctx, msgID, payload)
+		respID, respBytes, respBP, err := n.handleReplRPC(ctx, msgID, payload, poolResp)
+		if respBP != nil {
+			return respID, respBytes, respBP, releaseBinBuf, err
+		}
+		return respID, respBytes, nil, nil, err
 	case IsClientMessageID(msgID):
-		return n.handleClientRPC(ctx, msgID, payload)
+		respID, respBytes, respBP, err := n.handleClientRPC(ctx, msgID, payload, poolResp)
+		if respBP != nil {
+			return respID, respBytes, respBP, releaseBinBuf, err
+		}
+		return respID, respBytes, nil, nil, err
 	case msgID >= 64 && msgID <= 95:
-		return n.handleCoordinatorRPC(ctx, msgID, payload)
+		respID, respBytes, err := n.handleCoordinatorRPC(ctx, msgID, payload)
+		return respID, respBytes, nil, nil, err
 	case msgID >= 96 && msgID <= 127:
-		return n.handleAdminRPC(ctx, msgID, payload)
+		respID, respBytes, err := n.handleAdminRPC(ctx, msgID, payload)
+		return respID, respBytes, nil, nil, err
 	default:
-		return 0, nil, fmt.Errorf("%w: unsupported msgID %d", ErrInvalidMessage, msgID)
+		return 0, nil, nil, nil, fmt.Errorf("%w: unsupported msgID %d", ErrInvalidMessage, msgID)
 	}
 }
 
 // --- Replication & Catchup RPC Dispatch (1..31) ---
 
-func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte, poolResp bool) (uint8, []byte, *[]byte, error) {
 	if len(payload) < 4 {
-		return 0, nil, fmt.Errorf("%w: replication payload too short (%d bytes)", ErrInvalidMessage, len(payload))
+		return 0, nil, nil, fmt.Errorf("%w: replication payload too short (%d bytes)", ErrInvalidMessage, len(payload))
 	}
 	shardID := binary.LittleEndian.Uint32(payload[0:4])
 	rep := n.Replica(shardID)
@@ -4882,50 +4908,51 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 			delete(n.lastShardLeases, shardID)
 			n.mu.Unlock()
 		}
-		return rep.HandleRPC(ctx, msgID, payload)
+		return rep.handleRPCPooled(ctx, msgID, payload, poolResp)
 	}
 
 	// Shard is not mounted on this node: return a clean protocol-level response.
 	switch msgID {
 	case MsgReplBatch:
-		return MsgReplAck, EncodeReplAck(ReplAckMsg{
+		b, bp := encodeReplAckMaybePooled(poolResp, ReplAckMsg{
 			ShardID:     shardID,
 			OK:          false,
 			NeedCatchup: true,
 			ErrMsg:      "shard not mounted",
-		}), nil
+		})
+		return MsgReplAck, b, bp, nil
 	case MsgCatchupStartReq:
 		return MsgCatchupStartResp, EncodeCatchupStartResp(CatchupStartRespMsg{
 			ShardID: shardID,
 			OK:      false,
 			ErrMsg:  ErrWrongShard.Error(),
-		}), nil
+		}), nil, nil
 	case MsgCatchupLiveBatch:
 		req, err := DecodeCatchupLiveBatch(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		return MsgCatchupLiveAck, EncodeCatchupLiveAck(CatchupLiveAckMsg{
 			ShardID:   shardID,
 			SessionID: req.SessionID,
 			OK:        false,
 			ErrMsg:    ErrWrongShard.Error(),
-		}), nil
+		}), nil, nil
 	case MsgCatchupDeltaChunkReq:
 		req, err := DecodeCatchupDeltaChunkReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		return MsgCatchupDeltaChunkResp, EncodeCatchupDeltaChunkResp(CatchupDeltaChunkRespMsg{
 			ShardID:   shardID,
 			SessionID: req.SessionID,
 			Term:      req.Term,
 			ErrMsg:    ErrWrongShard.Error(),
-		}), nil
+		}), nil, nil
 	case MsgCatchupBlockChunkReq, MsgCatchupAuxChunkReq:
 		req, err := DecodeCatchupChunkReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		respID := MsgCatchupBlockChunkResp
 		if msgID == MsgCatchupAuxChunkReq {
@@ -4936,38 +4963,38 @@ func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte) (
 			SessionID: req.SessionID,
 			OK:        false,
 			ErrMsg:    ErrWrongShard.Error(),
-		}), nil
+		}), nil, nil
 	case MsgCatchupDoneReq:
 		req, err := DecodeCatchupDoneReq(payload)
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		return MsgCatchupDoneResp, EncodeCatchupDoneResp(CatchupDoneRespMsg{
 			ShardID:   shardID,
 			SessionID: req.SessionID,
 			OK:        false,
 			ErrMsg:    ErrWrongShard.Error(),
-		}), nil
+		}), nil, nil
 	case MsgTransferPrimaryReq:
 		return MsgTransferPrimaryResp, EncodeTransferPrimaryResp(TransferPrimaryRespMsg{
 			ShardID: shardID,
 			OK:      false,
 			Err:     EncodeWireError(ErrNotPrimary),
-		}), nil
+		}), nil, nil
 	case MsgIdemTombstoneReq:
 		return MsgIdemTombstoneResp, EncodeIdemTombstoneResp(IdemTombstoneRespMsg{
 			ShardID: shardID,
 			OK:      false,
 			ErrMsg:  ErrWrongShard.Error(),
-		}), nil
+		}), nil, nil
 	case MsgPrimaryShrinkReq:
 		return MsgPrimaryShrinkResp, EncodePrimaryShrinkResp(PrimaryShrinkRespMsg{
 			ShardID: shardID,
 			OK:      false,
 			Err:     EncodeWireError(ErrNotPrimary),
-		}), nil
+		}), nil, nil
 	default:
-		return 0, nil, fmt.Errorf("%w: unsupported replication msgID %d", ErrInvalidMessage, msgID)
+		return 0, nil, nil, fmt.Errorf("%w: unsupported replication msgID %d", ErrInvalidMessage, msgID)
 	}
 }
 
@@ -5096,6 +5123,24 @@ func (n *Node) validateIdemShardAccess(hdr ClientHeader, accountID, idemKey stri
 // Term 2 -> Term 3 ABA) with a fresh valid lease and an unfenced store.
 // Comparing term (not epoch) rejects cross-term ABA reads while still allowing
 // safe same-term membership epoch bumps.
+func (ms *mountedShard) VerifyClaimReadTerm(termBefore uint64) error {
+	return recheckRead(ms, termBefore, nil)
+}
+
+func (ms *mountedShard) hasMaterializablePendingFinalizesFn() func() bool {
+	if ms.queueHasMatPending != nil {
+		return ms.queueHasMatPending
+	}
+	return ms.queue.HasMaterializablePendingFinalizes
+}
+
+func (ms *mountedShard) primaryWriteCheckFn() func() error {
+	if ms.checkPrimaryWriteFn != nil {
+		return ms.checkPrimaryWriteFn
+	}
+	return ms.replica.CheckPrimaryWrite
+}
+
 func recheckRead(ms *mountedShard, termBefore uint64, err error) error {
 	termAfter, leaseErr := ms.replica.CheckPrimaryReadTerm()
 	if leaseErr != nil {
@@ -5188,6 +5233,7 @@ type clientRPCOutcome struct {
 	hasQueueScope bool
 	queueGroup    [16]byte
 	hasQueueGroup bool
+	respBP        *[]byte
 }
 
 func runOutcome(h ClientHeader, id ulid.ULID, writePayload []byte) clientRPCOutcome {
@@ -5270,14 +5316,14 @@ func (n *Node) recordTopKOutcome(out *clientRPCOutcome, op rpcOp, kindIdx int, s
 	out.ms.topk.RecordSampled(n.clock.Now(), ev, weight)
 }
 
-func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte, poolResp bool) (uint8, []byte, *[]byte, error) {
 	op := rpcOpForMsgID(msgID)
 	defaultKindIdx := opShardKindIdx[op]
 	n.metrics.inFlight[defaultKindIdx].Add(1)
 	defer n.metrics.inFlight[defaultKindIdx].Add(-1)
 
 	startMono := n.clock.MonoNow()
-	respID, respBytes, out, encErr := n.dispatchClientRPC(ctx, msgID, payload)
+	respID, respBytes, out, encErr := n.dispatchClientRPC(ctx, msgID, payload, poolResp)
 	durUS := max((n.clock.MonoNow() - startMono).Microseconds(), 0)
 
 	effErr := out.wireErr
@@ -5291,10 +5337,10 @@ func (n *Node) handleClientRPC(ctx context.Context, msgID uint8, payload []byte)
 	status, _ := n.metrics.recordClientRPC(op, kindIdx, effErr, durUS, out.readBytes, out.writeBytes)
 	out.durationUS = uint64(durUS)
 	n.recordTopKOutcome(&out, op, kindIdx, status, effErr != nil)
-	return respID, respBytes, encErr
+	return respID, respBytes, out.respBP, encErr
 }
 
-func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, clientRPCOutcome, error) {
+func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byte, poolResp bool) (uint8, []byte, clientRPCOutcome, error) {
 	switch msgID {
 	case MsgCreateRun:
 		req, err := DecodeCreateRunReq(payload)
@@ -5624,7 +5670,7 @@ func (n *Node) dispatchClientRPC(ctx context.Context, msgID uint8, payload []byt
 
 	default:
 		if msgID >= MinExtClientMsgID && msgID <= MaxExtClientMsgID {
-			return n.dispatchQueueClientRPC(ctx, msgID, payload)
+			return n.dispatchQueueClientRPC(ctx, msgID, payload, poolResp)
 		}
 		err := fmt.Errorf("%w: unsupported client msgID %d", ErrInvalidMessage, msgID)
 		return msgID, EncodeErrorResp(err), clientRPCOutcome{shardKind: ShardKindRun, wireErr: err}, nil
