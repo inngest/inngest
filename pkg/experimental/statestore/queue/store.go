@@ -247,7 +247,9 @@ type UnclaimAndParkReq struct {
 	Items        []AckLeaseReq
 	ParkWakeAtMS int64
 	ParkTTLMS    int64
-	// RequeueAtMS optionally overrides the returned items' AtMS when > 0.
+	// RequeueAtMS optionally overrides the returned confirmed items' AtMS when > 0.
+	// Volatile provisional items are never mutated on UnclaimAndPark; they are
+	// simply unreserved at their existing AtMS.
 	RequeueAtMS int64
 	ClientID    string
 }

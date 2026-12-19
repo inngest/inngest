@@ -3454,6 +3454,9 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 			prio = queue.DefaultScopePriority
 		}
 		if e, ok := h.ready[ev.Pointer]; ok {
+			if ev.EventSeq > 0 && e.authSeq > 0 && ev.EventSeq < e.authSeq {
+				return
+			}
 			h.nextVer++
 			if ev.IsDelta {
 				// Preserve an earlier cold base minAtMS; only lower minAtMS
@@ -3509,6 +3512,9 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 
 	case queue.ReadyEventEmpty, queue.ReadyEventParked:
 		if e, ok := h.ready[ev.Pointer]; ok {
+			if ev.EventSeq > 0 && e.authSeq > 0 && ev.EventSeq < e.authSeq {
+				return
+			}
 			h.deleteEntryLocked(e)
 		} else {
 			h.removeDeferredByPtrLocked(ev.Pointer)

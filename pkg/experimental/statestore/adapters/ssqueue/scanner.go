@@ -1192,15 +1192,8 @@ func (s *Shard) processClaimedBatch(
 									probeAborted = true
 								}
 							} else if !stored.Provisional && stored.LeaseToken == p.ci.LeaseToken {
-								if p.ci.Provisional {
-									confirmedExpiryMS = stored.LeaseExpiresAtMS
-									confirmed = true
-								} else if insp, inspErr := s.client.InspectRun(checkCtx, ptr.Scope.L4, p.ci.GroupID); inspErr == nil && insp.Tracked {
-									confirmedExpiryMS = stored.LeaseExpiresAtMS
-									confirmed = true
-								} else if inspErr != nil && (checkCtx.Err() != nil || isConfirmProbeAbortErr(inspErr)) {
-									probeAborted = true
-								}
+								confirmedExpiryMS = stored.LeaseExpiresAtMS
+								confirmed = true
 							}
 						}
 					}

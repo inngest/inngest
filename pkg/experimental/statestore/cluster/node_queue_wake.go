@@ -697,7 +697,14 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 			nowMS := n.clock.NowMS()
 			for _, ms := range primaries {
 				if replay := ms.queue.ClaimWorkReplay(); replay != nil {
+					termBefore, termErr := ms.replica.CheckPrimaryReadTerm()
+					if termErr != nil {
+						continue
+					}
 					if cached, hit := replay.Lookup(nonceKey, nowMS); hit {
+						if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+							continue
+						}
 						return encodeResp(stqueue.ClaimWorkNodeResp{
 							ShardID:           ms.shardID,
 							Resp:              cached,
@@ -770,6 +777,7 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 				HasMaterializablePendingFinalizes: ms.queue.HasMaterializablePendingFinalizes,
 				FenceCh:                           ms.queue.FenceCh(),
 				CheckPrimaryWrite:                 ms.replica.CheckPrimaryWrite,
+				VerifyBeforeRecord:                func() error { return recheckRead(ms, termBefore, nil) },
 				Replay:                            ms.queue.ClaimWorkReplay(),
 				TriggerRotateProbe:                ms.queueRotateTrigger,
 			}, singleReq)

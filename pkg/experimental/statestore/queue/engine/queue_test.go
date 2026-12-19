@@ -1272,7 +1272,17 @@ func TestBasicLifecycleProvisionalExtendCommitAck(t *testing.T) {
 		t.Fatalf("CommitLease: %v, len=%d", err, len(nextResps))
 	}
 
-	// Ack item-2.
+	// Unconfirmed volatile provisional lease cannot be Acked directly; confirm first, then Ack item-2.
+	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: claim.Items[1].ItemIDHash, LeaseToken: claim.Items[1].LeaseToken}); !errors.Is(err, queue.ErrInvalidLease) {
+		t.Fatalf("AckLease unconfirmed provisional: got %v, want ErrInvalidLease", err)
+	}
+	if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+		ItemIDHash: claim.Items[1].ItemIDHash,
+		LeaseToken: claim.Items[1].LeaseToken,
+		LeaseTTLMS: 10_000,
+	}); err != nil {
+		t.Fatalf("ConfirmLease item-2: %v", err)
+	}
 	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: claim.Items[1].ItemIDHash, LeaseToken: claim.Items[1].LeaseToken}); err != nil {
 		t.Fatalf("AckLease: %v", err)
 	}

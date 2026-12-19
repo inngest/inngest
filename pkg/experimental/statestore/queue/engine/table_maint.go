@@ -26,6 +26,11 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 	if t.closed.Load() {
 		return queue.ScavengeResp{}, queue.ErrClosed
 	}
+	if gate, ok := t.log.(runtimeWriteGate); ok {
+		if err := gate.checkPrimaryWrite(); err != nil {
+			return queue.ScavengeResp{}, err
+		}
+	}
 	maxItems := req.MaxItems
 	if maxItems <= 0 {
 		maxItems = 256

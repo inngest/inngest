@@ -368,7 +368,8 @@ func TestAttemptFirstClassMetadata_EnqueueRequeueReplayAndCheckpoint(t *testing.
 			got.Items[1].ItemID, got.Items[1].Attempt)
 	}
 
-	// 5. Explicit Attempt=0 on provisional lease requeue sets Attempt=0.
+	// 5. Explicit Attempt=0 on confirmed lease requeue sets Attempt=0; unconfirmed
+	//    volatile provisional leases must be confirmed before Requeue.
 	clmProv, err := sh2.Table().Enqueue(ctx, queue.EnqueueReq{
 		Pointer: ptr,
 		ItemID:  []byte("item-prov-attempt"),
@@ -389,8 +390,23 @@ func TestAttemptFirstClassMetadata_EnqueueRequeueReplayAndCheckpoint(t *testing.
 		LeaseToken: cp.Items[0].LeaseToken,
 		NewAtMS:    clk.NowMS(),
 		Attempt:    &zero,
+	}); !errors.Is(err, queue.ErrInvalidLease) {
+		t.Fatalf("Requeue unconfirmed prov: got %v, want ErrInvalidLease", err)
+	}
+	if err := sh2.Table().ConfirmLease(ctx, queue.ConfirmLeaseReq{
+		ItemIDHash: clmProv.ItemIDHash,
+		LeaseToken: cp.Items[0].LeaseToken,
+		LeaseTTLMS: 10_000,
 	}); err != nil {
-		t.Fatalf("Requeue prov Attempt=0: %v", err)
+		t.Fatalf("ConfirmLease prov: %v", err)
+	}
+	if err := sh2.Table().Requeue(ctx, queue.RequeueReq{
+		ItemIDHash: clmProv.ItemIDHash,
+		LeaseToken: cp.Items[0].LeaseToken,
+		NewAtMS:    clk.NowMS(),
+		Attempt:    &zero,
+	}); err != nil {
+		t.Fatalf("Requeue confirmed Attempt=0: %v", err)
 	}
 	cp2, err := sh2.Table().ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 5_000})
 	if err != nil || len(cp2.Items) != 1 || cp2.Items[0].Attempt != 0 {

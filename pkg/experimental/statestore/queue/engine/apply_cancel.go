@@ -179,6 +179,7 @@ func (t *Table) applyCancelItemLocked(lsn uint64, m *Mutation, coldCache *applyC
 
 func (t *Table) cancelSingleRef(ptr queue.PointerKey, ref JobRef) {
 	var events []queue.ReadyEvent
+	var notifyExternal bool
 	st := t.stripeOf(ptr)
 	st.mu.Lock()
 	ps := st.ptrs[ptr]
@@ -191,7 +192,15 @@ func (t *Table) cancelSingleRef(ptr queue.PointerKey, ref JobRef) {
 	case ref.StateFlags&jobFlagInHot != 0:
 		if ps != nil {
 			if e, ok := ps.hw.DeleteByID(ref.ItemIDHash); ok {
-				t.deleteProvisionalForItemLocked(ps, ref.ItemIDHash)
+				wasAwaiting := ps.awaitingConfirmLocked()
+				if t.deleteProvisionalForItemLocked(ps, ref.ItemIDHash) {
+					if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+						notifyExternal = true
+					} else if wasAwaiting && !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
+						ps.readyEventSeq = t.readyGen.Add(1)
+						notifyExternal = true
+					}
+				}
 				_ = t.arena.Free(e.ArenaHandle)
 				t.hotItemCount.Add(-1)
 				t.backlogSize.Add(-1)
@@ -227,6 +236,9 @@ func (t *Table) cancelSingleRef(ptr queue.PointerKey, ref JobRef) {
 		t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	}
 	t.emitEvents(events)
+	if notifyExternal {
+		t.notifyExternalReady()
+	}
 }
 
 func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
@@ -465,9 +477,13 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 			}
 			return true
 		})
+		wasAwaiting := ps.awaitingConfirmLocked()
+		provDeleted := false
 		for _, id := range toDelHot {
 			if e, ok := ps.hw.DeleteByID(id); ok {
-				t.deleteProvisionalForItemLocked(ps, id)
+				if t.deleteProvisionalForItemLocked(ps, id) {
+					provDeleted = true
+				}
 				_ = t.arena.Free(e.ArenaHandle)
 				t.hotItemCount.Add(-1)
 				t.backlogSize.Add(-1)
@@ -522,6 +538,16 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 			st.markColdDirtyLocked(ptr.PointerHash())
 		}
 
+		var notifyExternal bool
+		if provDeleted {
+			if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+				notifyExternal = true
+			} else if wasAwaiting && !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
+				ps.readyEventSeq = t.readyGen.Add(1)
+				notifyExternal = true
+			}
+		}
+
 		newDepth := ps.backlog()
 		t.updatePointerReadinessLocked(ps, &events)
 		t.maybePrunePointerLocked(st, ps)
@@ -529,6 +555,9 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 
 		t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 		t.emitEvents(events)
+		if notifyExternal {
+			t.notifyExternalReady()
+		}
 	}
 
 	// Defensive cleanup for any matched in-progress lease whose pointer was not

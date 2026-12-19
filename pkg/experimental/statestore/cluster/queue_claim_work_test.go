@@ -1524,6 +1524,13 @@ func TestQueueClaimWorkResponseByteCap(t *testing.T) {
 			require.False(t, claimedIDs[id], "duplicate claim %s", id)
 			require.Len(t, it.Payload, payloadSize)
 			claimedIDs[id] = true
+			_, confErr := tc.client.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+				ItemIDHash: it.ItemIDHash,
+				LeaseToken: it.LeaseToken,
+				LeaseTTLMS: 30_000,
+				ClientID:   "large-batch-worker",
+			})
+			require.NoError(t, confErr)
 			require.NoError(t, tc.client.QueueAckLease(ctx, stqueue.AckLeaseReq{
 				ItemIDHash: it.ItemIDHash,
 				LeaseToken: it.LeaseToken,

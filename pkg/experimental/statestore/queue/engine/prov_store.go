@@ -111,11 +111,14 @@ func (s *provStore) SetTerm(term uint64) {
 	s.nextSeq = seq
 	if term > 0 && term != s.lastTerm {
 		nextTag := uint8(term)
-		if nextTag == s.termTag {
-			nextTag++
-		}
 		if nextTag == 0 {
 			nextTag = 1
+		}
+		if nextTag == s.termTag {
+			nextTag++
+			if nextTag == 0 {
+				nextTag = 1
+			}
 		}
 		s.termTag = nextTag
 		s.lastTerm = term
@@ -221,6 +224,22 @@ func (s *provStore) Delete(itemIDHash queue.ItemKey) (provEntry, bool) {
 	return e, ok
 }
 
+// DeleteIfPointer removes the volatile reservation for itemIDHash only if it
+// belongs to ptr, preventing a stale cross-pointer operation from corrupting
+// another pointer's provisionalCount.
+func (s *provStore) DeleteIfPointer(itemIDHash queue.ItemKey, ptr queue.PointerKey) (provEntry, bool) {
+	if s == nil || s.count.Load() == 0 {
+		return provEntry{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.byID[itemIDHash]
+	if !ok || e.Pointer != ptr {
+		return provEntry{}, false
+	}
+	return s.deleteLocked(itemIDHash)
+}
+
 // DeleteIfToken removes the volatile reservation for itemIDHash only if its
 // token matches leaseToken.
 func (s *provStore) DeleteIfToken(itemIDHash queue.ItemKey, leaseToken uint64) (provEntry, bool) {
@@ -231,6 +250,21 @@ func (s *provStore) DeleteIfToken(itemIDHash queue.ItemKey, leaseToken uint64) (
 	defer s.mu.Unlock()
 	e, ok := s.byID[itemIDHash]
 	if !ok || e.LeaseToken != leaseToken {
+		return provEntry{}, false
+	}
+	return s.deleteLocked(itemIDHash)
+}
+
+// DeleteIfTokenAndPointer removes the volatile reservation for itemIDHash only
+// if both its token and pointer match.
+func (s *provStore) DeleteIfTokenAndPointer(itemIDHash queue.ItemKey, leaseToken uint64, ptr queue.PointerKey) (provEntry, bool) {
+	if s == nil || s.count.Load() == 0 {
+		return provEntry{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.byID[itemIDHash]
+	if !ok || e.LeaseToken != leaseToken || e.Pointer != ptr {
 		return provEntry{}, false
 	}
 	return s.deleteLocked(itemIDHash)

@@ -84,7 +84,6 @@ type applyOutcome struct {
 	existingGroupID      [16]byte
 	claimed              []queue.ClaimedItem
 	scavenged            int
-	provisionalRequeued  int
 	confirmedRequeued    int
 	droppedCanceled      int
 	scavengeDropped      int
@@ -1031,12 +1030,11 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 								safe = false
 								break
 							}
-							// When evicted runs exist, OpExtendLease / OpAckLease inspect
-							// t.inProg.Get(ItemIDHash) during collectApplyColdRunNeedsLocked.
-							// If an earlier record in this window (e.g. provisional OpClaim)
-							// will insert ItemIDHash into t.inProg, inspecting before apply
-							// would miss the evicted run and cause split-brain hydration.
-							if hasEvictedRuns && (m.Op == OpExtendLease || m.Op == OpAckLease) {
+							// When evicted runs exist, OpAckLease inspects t.inProg.Get(ItemIDHash)
+							// during collectApplyColdRunNeedsLocked. If an earlier record in this
+							// window (e.g. OpClaim) will insert ItemIDHash into t.inProg, inspecting
+							// before apply would miss the evicted run and cause split-brain hydration.
+							if hasEvictedRuns && m.Op == OpAckLease {
 								if _, inProg := t.inProg.Get(m.ItemIDHash); !inProg {
 									safe = false
 									break

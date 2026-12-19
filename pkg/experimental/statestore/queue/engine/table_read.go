@@ -4192,7 +4192,7 @@ func (t *Table) ItemsByGroup(_ context.Context, groupID [16]byte) (queue.ItemsBy
 			Pointer:     ptr,
 			AtMS:        r.AtMS,
 			EnqueueLSN:  r.EnqueueLSN,
-			InProg:      r.StateFlags&jobFlagInProg != 0,
+			InProg:      r.StateFlags&jobFlagInProg != 0 || t.prov.Has(r.ItemIDHash),
 			InL0:        r.StateFlags&jobFlagInL0 != 0,
 			InCold:      false,
 			ColdLoc:     coldqueue.ColdLocHint{},

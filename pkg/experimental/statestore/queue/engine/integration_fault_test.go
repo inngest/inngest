@@ -212,9 +212,8 @@ func (o *e2eOracle) verifyParity(t *testing.T, label string, sh *Shard, nowMS in
 			if got.EnqueueLSN != want.EnqueueLSN {
 				t.Fatalf("%s: item %x EnqueueLSN mismatch: got %d want %d", label, got.ItemIDHash, got.EnqueueLSN, want.EnqueueLSN)
 			}
-			wantInProg := want.InProg && !want.Provisional
-			if got.InProg != wantInProg {
-				t.Fatalf("%s: item %x InProg mismatch: got %v want %v (provisional=%v)", label, got.ItemIDHash, got.InProg, wantInProg, want.Provisional)
+			if got.InProg != want.InProg {
+				t.Fatalf("%s: item %x InProg mismatch: got %v want %v (provisional=%v)", label, got.ItemIDHash, got.InProg, want.InProg, want.Provisional)
 			}
 		}
 	}

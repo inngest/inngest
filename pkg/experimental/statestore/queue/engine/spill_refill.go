@@ -401,6 +401,13 @@ func (t *Table) spillPointerUpToInternalLocked(
 		// (AtMS < coldFloorMS or AtMS < coldTailMaxAtMS) in HeadWindow up to 2*kHot
 		// before overflowing to LanePriority so NormalColdFIFO stays monotonic.
 		limit := effectivePointerKHotLocked(ps, kHot)
+		// Volatile provisional reservations stay pinned in ps.hw and cannot be
+		// spilled. For active unparked pointers with limit > 0, measure excess
+		// above limit unreserved items so pipelined provisional batches do not
+		// thrash cold spill/refill.
+		if limit > 0 && !ps.parked {
+			limit += int(t.volatileProvCountLocked(ps))
+		}
 		if !ps.parked && ps.coldCount > ps.coldWheelCount && hwLen > limit && hwLen <= 2*limit {
 			if maxEnt, ok := ps.hw.PeekMax(); ok &&
 				((ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS && maxEnt.AtMS < ps.hw.coldFloorMS) ||

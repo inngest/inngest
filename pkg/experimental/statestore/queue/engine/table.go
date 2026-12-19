@@ -203,7 +203,7 @@ type pointerState struct {
 	shallowTombSafeLSN      uint64 // minimum tombstone LSN still potentially needed by 'q' copies (0 when no shallow items)
 	inTransitCount          int64  // items popped from Cold FIFO awaiting insertion into HeadWindow
 	inProgCount             int64
-	provisionalCount        int64 // subset of inProgCount with Provisional == true
+	provisionalCount        int64 // active primary-local volatile reservations in ps.hw (tracked in t.prov)
 	provisionalLeaseUntilMS int64 // max LeaseExpiresAtMS across active provisional leases on ptr
 	// provLimit is the primary-local AIMD provisional concurrency window (in
 	// items, effective value clamped to [1, DefaultMaxProvisionalWindow]). Starts
@@ -512,20 +512,35 @@ func (t *Table) canBeReadyLocked(ps *pointerState) bool {
 }
 
 // deleteProvisionalForItemLocked drops any primary-local volatile reservation
-// for itemIDHash and updates ps.provisionalCount / ps.provisionalLeaseUntilMS.
-// Caller locks st.mu.
+// for itemIDHash belonging to ps.ptr and updates ps.provisionalCount /
+// ps.provisionalLeaseUntilMS. Caller locks st.mu.
 func (t *Table) deleteProvisionalForItemLocked(ps *pointerState, itemIDHash queue.ItemKey) bool {
-	if t.prov.Len() == 0 {
+	if ps == nil || t.prov.Len() == 0 {
 		return false
 	}
-	if _, deleted := t.prov.Delete(itemIDHash); !deleted {
+	if _, deleted := t.prov.DeleteIfPointer(itemIDHash, ps.ptr); !deleted {
 		return false
 	}
-	if ps != nil {
-		ps.decProvisionalLocked()
-		if ps.provisionalCount > 0 {
-			ps.provisionalLeaseUntilMS = t.prov.MaxExpiryForPointer(ps.ptr)
-		}
+	ps.decProvisionalLocked()
+	if ps.provisionalCount > 0 {
+		ps.provisionalLeaseUntilMS = t.prov.MaxExpiryForPointer(ps.ptr)
+	}
+	return true
+}
+
+// deleteProvisionalForItemIfTokenLocked drops the primary-local volatile
+// reservation for itemIDHash only if both its token and pointer match.
+// Caller locks st.mu.
+func (t *Table) deleteProvisionalForItemIfTokenLocked(ps *pointerState, itemIDHash queue.ItemKey, leaseToken uint64) bool {
+	if ps == nil || t.prov.Len() == 0 {
+		return false
+	}
+	if _, deleted := t.prov.DeleteIfTokenAndPointer(itemIDHash, leaseToken, ps.ptr); !deleted {
+		return false
+	}
+	ps.decProvisionalLocked()
+	if ps.provisionalCount > 0 {
+		ps.provisionalLeaseUntilMS = t.prov.MaxExpiryForPointer(ps.ptr)
 	}
 	return true
 }
@@ -2937,9 +2952,7 @@ func (t *Table) ClearVolatileProvisionals(newTerm uint64) {
 	if t == nil || t.prov == nil {
 		return
 	}
-	if newTerm > 0 {
-		t.prov.SetTerm(newTerm)
-	}
+	t.prov.SetTerm(newTerm)
 	if t.prov.Len() == 0 {
 		return
 	}

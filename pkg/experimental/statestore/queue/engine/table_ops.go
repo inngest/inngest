@@ -502,6 +502,13 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	if len(req.ClientID) > queue.MaxClientIDBytes {
 		return queue.ClaimBatchResp{}, fmt.Errorf("statestore/queue: ClientID exceeds %d bytes: %w", queue.MaxClientIDBytes, queue.ErrInvalidArg)
 	}
+	if req.Provisional {
+		if gate, ok := t.log.(runtimeWriteGate); ok {
+			if err := gate.checkPrimaryWrite(); err != nil {
+				return queue.ClaimBatchResp{}, err
+			}
+		}
+	}
 
 	nowMS := t.stampedNowMS()
 	horizonMS := nowMS + max(L0ImmediateHorizonMS, req.LookaheadMS)
@@ -513,8 +520,8 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		st.mu.Lock()
 		var resp queue.ClaimBatchResp
 		if ps := st.ptrs[req.Pointer]; ps != nil {
-			resp.RemainingCount = ps.backlog()
-			if minAt, ok := ps.minHotOrColdAtMS(); ok {
+			resp.RemainingCount = t.unreservedBacklogLocked(ps)
+			if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
 				resp.NextAtMS = minAt
 			}
 		}
@@ -558,7 +565,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 			st.mu.Lock()
 			if ps := st.ptrs[req.Pointer]; ps != nil && ps.parked && nowMS < ps.wakeAtMS {
 				resp := queue.ClaimBatchResp{
-					RemainingCount: ps.backlog(),
+					RemainingCount: t.unreservedBacklogLocked(ps),
 					Parked:         true,
 					WakeAtMS:       ps.wakeAtMS,
 				}
@@ -774,129 +781,95 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 				}
 			}
 		}
-		break
-	}
-
-	if len(due) == 0 {
-		backlog := t.unreservedBacklogLocked(ps)
-		resp := queue.ClaimBatchResp{RemainingCount: backlog}
-		if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
-			resp.NextAtMS = minAt
-		}
-		st.mu.Unlock()
-		if materializeTransientErr != nil && t.evictedPendingFinCount.Load() > 0 {
-			return queue.ClaimBatchResp{}, materializeTransientErr
-		}
-		return resp, nil
-	}
-
-	// Volatile provisional path: reserve items in primary-local DRAM with
-	// zero WAL writes (ConfirmLease writes the single replicated OpClaim).
-	if req.Provisional {
-		// If a direct caller hit an expired replicated park before UnparkExpired
-		// ran, clear the expired park via WAL first, then re-acquire st.mu.
-		if needUnpark {
-			st.mu.Unlock()
-			unparkMut := Mutation{
-				Op:                  OpUnparkBucket,
-				GroupScope:          req.Pointer.Scope.L4,
-				Pointer:             req.Pointer,
-				HasPointer:          true,
-				ConditionalOnExpiry: true,
-				NowMS:               nowMS,
-			}
-			rec, err := t.prepareOverlayRec([]Mutation{unparkMut}, true)
-			if err != nil {
-				return queue.ClaimBatchResp{}, err
-			}
-			s, err := t.stagePreparedBypassLocked(rec)
-			if err != nil {
-				return queue.ClaimBatchResp{}, err
-			}
-			if finErr := t.log.Finish(ctx, s); finErr != nil {
+			// If a direct caller hit an expired replicated park before UnparkExpired
+			// ran on the volatile provisional path, clear the expired park via WAL
+			// first, then loop back so all checks (pause, fresh park, sequential
+			// coldFloorMS/inTransitCount, PeekDue) re-run under st.mu.
+			if req.Provisional && needUnpark {
+				st.mu.Unlock()
+				unparkMut := Mutation{
+					Op:                  OpUnparkBucket,
+					GroupScope:          req.Pointer.Scope.L4,
+					Pointer:             req.Pointer,
+					HasPointer:          true,
+					ConditionalOnExpiry: true,
+					NowMS:               nowMS,
+				}
+				rec, err := t.prepareOverlayRec([]Mutation{unparkMut}, true)
+				if err != nil {
+					return queue.ClaimBatchResp{}, err
+				}
+				s, err := t.stagePreparedBypassLocked(rec)
+				if err != nil {
+					return queue.ClaimBatchResp{}, err
+				}
+				if finErr := t.log.Finish(ctx, s); finErr != nil {
+					t.releaseOverlayRec(rec)
+					return queue.ClaimBatchResp{}, finErr
+				}
+				out := t.waitOverlayOutcome(s.LSN, rec)
 				t.releaseOverlayRec(rec)
-				return queue.ClaimBatchResp{}, finErr
-			}
-			out := t.waitOverlayOutcome(s.LSN, rec)
-			t.releaseOverlayRec(rec)
-			if out != nil && out.err != nil {
-				return queue.ClaimBatchResp{}, out.err
-			}
-
-			st.mu.Lock()
-			ps = st.ptrs[req.Pointer]
-			if ps == nil {
-				st.mu.Unlock()
-				return queue.ClaimBatchResp{}, nil
-			}
-			if t.scopeCtrl.IsPointerPaused(req.Pointer) {
-				resp := queue.ClaimBatchResp{RemainingCount: t.unreservedBacklogLocked(ps)}
-				if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
-					resp.NextAtMS = minAt
+				if out != nil && out.err != nil {
+					return queue.ClaimBatchResp{}, out.err
 				}
-				st.mu.Unlock()
-				return resp, nil
+				continue
 			}
-			if ps.parked {
-				resp := queue.ClaimBatchResp{
-					RemainingCount: t.unreservedBacklogLocked(ps),
-					Parked:         true,
-					WakeAtMS:       ps.wakeAtMS,
-				}
-				st.mu.Unlock()
-				return resp, nil
-			}
-			lastUnparked = ps.lastUnparkedAtMS
-			seqMode = ps.sequential || req.Sequential
-			if seqMode && (ps.inProgCount > 0 || ps.provisionalCount > 0 || st.pendingSeqClaim[req.Pointer] != nil) {
-				resp := queue.ClaimBatchResp{RemainingCount: t.unreservedBacklogLocked(ps)}
-				if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
-					resp.NextAtMS = minAt
-				}
-				st.mu.Unlock()
-				return resp, nil
-			}
-			maxTake := req.MaxItems
-			if seqMode && maxTake > 1 {
-				maxTake = 1
-			}
-			due = ps.hw.PeekDue(maxTake, claimCutoffMS, func(id queue.ItemKey) bool {
-				if _, pending := st.pendingClaims[id]; pending {
-					return true
-				}
-				return t.prov.Has(id)
-			}, nil)
-			if len(due) == 0 {
-				resp := queue.ClaimBatchResp{RemainingCount: t.unreservedBacklogLocked(ps)}
-				if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
-					resp.NextAtMS = minAt
-				}
-				st.mu.Unlock()
-				return resp, nil
-			}
+			break
 		}
 
-		maxRespBytes := overlayMaxPayload / 2
-		cidLen := min(len(req.ClientID), queue.MaxClientIDBytes)
-		baseRespFixed := 1 + queue.PointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
-			16 + 8 + 8 + 2 + 4 + 4 + 4 + 16
-		if req.LookaheadMS != 0 {
-			baseRespFixed += 8
+		if len(due) == 0 {
+			backlog := t.unreservedBacklogLocked(ps)
+			resp := queue.ClaimBatchResp{RemainingCount: backlog}
+			if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
+				resp.NextAtMS = minAt
+			}
+			st.mu.Unlock()
+			if materializeTransientErr != nil && t.evictedPendingFinCount.Load() > 0 {
+				return queue.ClaimBatchResp{}, materializeTransientErr
+			}
+			return resp, nil
 		}
-		var respBytes int
-		clientIDBytes := []byte(req.ClientID)
-		claimed := make([]queue.ClaimedItem, 0, len(due))
-		wasAwaiting := ps.awaitingConfirmLocked()
-		for _, e := range due {
-			itemRespBytes := baseRespFixed + int(e.EncodedLen)
-			if len(claimed) > 0 && respBytes+itemRespBytes > maxRespBytes {
-				break
+
+		// Volatile provisional path: reserve items in primary-local DRAM with
+		// zero WAL writes (ConfirmLease writes the single replicated OpClaim).
+		if req.Provisional {
+			// Re-verify primary write gate under st.mu before reserving in DRAM so
+			// a concurrent Fence() cannot leave reservations on a fenced shard.
+			if gate, ok := t.log.(runtimeWriteGate); ok {
+				if err := gate.checkPrimaryWrite(); err != nil {
+					st.mu.Unlock()
+					return queue.ClaimBatchResp{}, err
+				}
 			}
-			idBytes, ckBytes, plBytes, readErr := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
-			if readErr != nil {
-				st.mu.Unlock()
-				return queue.ClaimBatchResp{}, readErr
+			maxRespBytes := overlayMaxPayload / 2
+			cidLen := min(len(req.ClientID), queue.MaxClientIDBytes)
+			baseRespFixed := 1 + queue.PointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
+				16 + 8 + 8 + 2 + 4 + 4 + 4 + 16
+			if req.LookaheadMS != 0 {
+				baseRespFixed += 8
 			}
+			var respBytes int
+			clientIDBytes := []byte(req.ClientID)
+			claimed := make([]queue.ClaimedItem, 0, len(due))
+			wasAwaiting := ps.awaitingConfirmLocked()
+			for _, e := range due {
+				itemRespBytes := baseRespFixed + int(e.EncodedLen)
+				if len(claimed) > 0 && respBytes+itemRespBytes > maxRespBytes {
+					break
+				}
+				idBytes, ckBytes, plBytes, readErr := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
+				if readErr != nil {
+					for _, c := range claimed {
+						if _, del := t.prov.DeleteIfToken(c.ItemIDHash, c.LeaseToken); del {
+							ps.decProvisionalLocked()
+						}
+					}
+					if ps.provisionalCount > 0 {
+						ps.provisionalLeaseUntilMS = t.prov.MaxExpiryForPointer(req.Pointer)
+					}
+					st.mu.Unlock()
+					return queue.ClaimBatchResp{}, readErr
+				}
 			pe := provEntry{
 				Pointer:             req.Pointer,
 				ItemIDHash:          e.ItemIDHash,
@@ -1228,6 +1201,11 @@ func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBat
 	if t.closed.Load() {
 		return queue.ConfirmLeaseBatchResp{}, queue.ErrClosed
 	}
+	if gate, ok := t.log.(runtimeWriteGate); ok {
+		if err := gate.checkPrimaryWrite(); err != nil {
+			return queue.ConfirmLeaseBatchResp{}, err
+		}
+	}
 	n := len(req.Items)
 	hasPark := req.Park != nil && (req.Park.WakeAtMS > 0 || req.Park.TTLMS > 0) && !queue.IsFinalizePointer(req.Park.Pointer)
 	if n == 0 && !hasPark {
@@ -1385,6 +1363,13 @@ func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBat
 	}
 
 	if len(muts) == 0 {
+		// Re-check write gate before returning a zero-WAL idempotent or
+		// pre-rejected response so a fenced primary never answers from stale DRAM.
+		if gate, ok := t.log.(runtimeWriteGate); ok {
+			if err := gate.checkPrimaryWrite(); err != nil {
+				return queue.ConfirmLeaseBatchResp{}, err
+			}
+		}
 		return queue.ConfirmLeaseBatchResp{Results: results}, nil
 	}
 
@@ -2013,6 +1998,11 @@ func (t *Table) commitLease(ctx context.Context, req queue.CommitLeaseReq, scope
 func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq) error {
 	if t.closed.Load() {
 		return queue.ErrClosed
+	}
+	if gate, ok := t.log.(runtimeWriteGate); ok {
+		if err := gate.checkPrimaryWrite(); err != nil {
+			return err
+		}
 	}
 	if len(req.Items) == 0 && req.ParkWakeAtMS <= 0 && req.ParkTTLMS <= 0 {
 		return queue.ErrInvalidArg

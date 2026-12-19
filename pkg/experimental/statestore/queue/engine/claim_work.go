@@ -47,6 +47,7 @@ type claimWorkReplayEntry struct {
 // never be acquired while using any Table, Shard, or ReadyHub lock.
 type ClaimWorkReplayCache struct {
 	mu             sync.Mutex
+	clearGen       atomic.Uint64
 	maxEntries     int
 	maxBytes       int64
 	minRemainingMS int64
@@ -202,6 +203,13 @@ func (c *ClaimWorkReplayCache) Finish(key ClaimWorkNonceKey) {
 	}
 }
 
+// Gen returns the current clear generation of the replay cache. Callers pass it
+// to RecordIfGen so a claim that raced with Clear() on fence/demotion cannot
+// repopulate the cache after Clear() returned.
+func (c *ClaimWorkReplayCache) Gen() uint64 {
+	return c.clearGen.Load()
+}
+
 // Record stores a non-empty ClaimWorkResp under key until expiresAtMS, lazily
 // evicting expired entries and oldest entries while len(entries) > maxEntries
 // or totalBytes > maxBytes. Entries exceeding maxBytes individually are not
@@ -215,6 +223,28 @@ func (c *ClaimWorkReplayCache) Record(key ClaimWorkNonceKey, resp queue.ClaimWor
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.recordLocked(key, cloned, entryBytes, expiresAtMS, nowMS)
+}
+
+// RecordIfGen stores resp only if the replay cache has not been cleared since
+// expectedGen was observed. Returns true if the entry was recorded.
+func (c *ClaimWorkReplayCache) RecordIfGen(expectedGen uint64, key ClaimWorkNonceKey, resp queue.ClaimWorkResp, expiresAtMS int64, nowMS int64) bool {
+	if len(resp.Items) == 0 || expiresAtMS <= nowMS {
+		return false
+	}
+	cloned := cloneClaimWorkResp(resp)
+	entryBytes := estimateClaimWorkRespBytes(cloned)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.clearGen.Load() != expectedGen {
+		return false
+	}
+	c.recordLocked(key, cloned, entryBytes, expiresAtMS, nowMS)
+	return true
+}
+
+func (c *ClaimWorkReplayCache) recordLocked(key ClaimWorkNonceKey, cloned queue.ClaimWorkResp, entryBytes int64, expiresAtMS int64, nowMS int64) {
 	c.ensureInitLocked()
 
 	for c.head != nil && c.isExpiredLocked(c.head.expiresAtMS, nowMS) {
@@ -288,6 +318,7 @@ func (c *ClaimWorkReplayCache) PruneExpired(nowMS int64) int {
 func (c *ClaimWorkReplayCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.clearGen.Add(1)
 	for cur := c.head; cur != nil; {
 		next := cur.next
 		cur.prev = nil
@@ -349,6 +380,7 @@ type ClaimWorkDeps struct {
 	HasMaterializablePendingFinalizes func() bool                       // optional lock-free check to avoid entering WithTable when no pending finalizes can materialize
 	FenceCh                           <-chan struct{}                   // optional; closed when shard is fenced
 	CheckPrimaryWrite                 func() error                      // optional; checked before parking and on wake
+	VerifyBeforeRecord                func() error                      // optional; checked after a non-empty claim and before Replay.Record; on error volatile tokens are rolled back without poisoning Replay
 	Replay                            *ClaimWorkReplayCache             // optional; enabled when req.Seq != 0 && req.OwnerID != [16]byte{}
 	Margin                            time.Duration                     // defaults to DefaultClaimWorkMargin (25ms); negative disables margin
 	MaxParkSlice                      time.Duration                     // defaults to MaxClaimWorkParkSlice (5s)
@@ -788,7 +820,11 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 				pausedAfter     bool
 				hasEvictedReady bool
 				batchResp       queue.ClaimBatchResp
+				replayGen       uint64
 			)
+			if hasNonce && deps.Replay != nil {
+				replayGen = deps.Replay.Gen()
+			}
 			err := deps.WithTable(func(tbl *Table) error {
 				if isPointerPaused(tbl, ptr) {
 					pausedBefore = true
@@ -831,6 +867,17 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 			}
 
 			if len(batchResp.Items) > 0 {
+				if deps.VerifyBeforeRecord != nil {
+					if vErr := deps.VerifyBeforeRecord(); vErr != nil {
+						if req.Provisional {
+							_ = deps.WithTable(func(tbl *Table) error {
+								tbl.ReleaseVolatileTokens(ptr, batchResp.Items)
+								return nil
+							})
+						}
+						return queue.ClaimWorkResp{}, vErr
+					}
+				}
 				out := queue.ClaimWorkResp{
 					Pointer:        ptr,
 					Items:          batchResp.Items,
@@ -840,7 +887,7 @@ func RunClaimWork(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWorkRe
 				}
 				if hasNonce && deps.Replay != nil {
 					recordNowMS := nowMSFn()
-					deps.Replay.Record(nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
+					deps.Replay.RecordIfGen(replayGen, nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
 				}
 				maybeTriggerRotateProbe(deps, hasEvictedReady, nowMS, req.LookaheadMS)
 				// If this claim left due work behind (either on ptr or on another
@@ -1205,7 +1252,11 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 			pausedAfter     bool
 			hasEvictedReady bool
 			batchResp       queue.ClaimBatchResp
+			replayGen       uint64
 		)
+		if hasNonce && deps.Replay != nil {
+			replayGen = deps.Replay.Gen()
+		}
 		err := deps.WithTable(func(tbl *Table) error {
 			if isPointerPaused(tbl, ptr) {
 				pausedBefore = true
@@ -1245,6 +1296,17 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 		}
 
 		if len(batchResp.Items) > 0 {
+			if deps.VerifyBeforeRecord != nil {
+				if vErr := deps.VerifyBeforeRecord(); vErr != nil {
+					if req.Provisional {
+						_ = deps.WithTable(func(tbl *Table) error {
+							tbl.ReleaseVolatileTokens(ptr, batchResp.Items)
+							return nil
+						})
+					}
+					return TryClaimWorkResult{}, vErr
+				}
+			}
 			out := queue.ClaimWorkResp{
 				Pointer:        ptr,
 				Items:          batchResp.Items,
@@ -1254,7 +1316,7 @@ func TryClaimWorkOnce(ctx context.Context, deps ClaimWorkDeps, req queue.ClaimWo
 			}
 			if hasNonce && deps.Replay != nil {
 				recordNowMS := nowMSFn()
-				deps.Replay.Record(nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
+				deps.Replay.RecordIfGen(replayGen, nonceKey, out, claimWorkReplayExpiresAtMS(out.Items, req, recordNowMS), recordNowMS)
 			}
 			maybeTriggerRotateProbe(deps, hasEvictedReady, nowMS, req.LookaheadMS)
 			hasRemainingDue := batchResp.RemainingCount > 0 && !batchResp.Parked && !req.Provisional &&

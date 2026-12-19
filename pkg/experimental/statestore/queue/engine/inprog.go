@@ -97,8 +97,8 @@ type ExpiredLease struct {
 // DetectExpiredLeases return nil in O(1) whenever no lease is due and visit
 // only expired leases in O(k) when leases are due.
 // Maintaining per-pointer intrusive doubly-linked lists in byPtrHead lets
-// RemoveByPointer and ProvisionalStatsForPointer run in O(leases_on_ptr)
-// instead of scanning all active leases on the shard.
+// RemoveByPointer run in O(leases_on_ptr) instead of scanning all active leases
+// on the shard.
 type inProgStore struct {
 	mu lockrank.Mutex[lockrank.QueueInProg]
 

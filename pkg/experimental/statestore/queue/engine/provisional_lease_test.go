@@ -1043,3 +1043,199 @@ func TestAIMDProvisionalWindowEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestReadyHub_IgnoresOutOfOrderReadyEventsByEventSeq(t *testing.T) {
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	hub := NewReadyHub(clk, 0, 16)
+	defer hub.Close()
+
+	ptr := makeScopedPtr(31, 32, 33, 34, 1, 99)
+	now := clk.NowMS()
+
+	// Newer event admits pointer as selectable (not awaiting confirm).
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:            queue.ReadyEventReady,
+		Pointer:         ptr,
+		MinAtMS:         now,
+		Count:           1,
+		Priority:        queue.DefaultScopePriority,
+		AwaitingConfirm: false,
+		EventSeq:        10,
+	})
+	if hub.Len() != 1 || hub.IsAwaitingConfirm(ptr) {
+		t.Fatalf("expected admitted selectable pointer, len=%d awaiting=%v", hub.Len(), hub.IsAwaitingConfirm(ptr))
+	}
+
+	// Out-of-order stale Empty (EventSeq=5 < 10) must be ignored.
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:     queue.ReadyEventEmpty,
+		Pointer:  ptr,
+		EventSeq: 5,
+	})
+	if hub.Len() != 1 {
+		t.Fatalf("stale ReadyEventEmpty(seq=5) evicted seq=10 entry, len=%d", hub.Len())
+	}
+
+	// Out-of-order stale Ready with AwaitingConfirm=true (EventSeq=8 < 10) must be ignored.
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:                    queue.ReadyEventReady,
+		Pointer:                 ptr,
+		MinAtMS:                 now,
+		Count:                   1,
+		Priority:                queue.DefaultScopePriority,
+		ProvisionalCount:        1,
+		AwaitingConfirm:         true,
+		ProvisionalLeaseUntilMS: now + 5_000,
+		EventSeq:                8,
+	})
+	if hub.IsAwaitingConfirm(ptr) {
+		t.Fatal("stale ReadyEventReady(seq=8, AwaitingConfirm=true) overwrote seq=10 selectable state")
+	}
+
+	// Newer Empty (EventSeq=11 > 10) must evict cleanly.
+	hub.OnReadyEvent(queue.ReadyEvent{
+		Kind:     queue.ReadyEventEmpty,
+		Pointer:  ptr,
+		EventSeq: 11,
+	})
+	if hub.Len() != 0 {
+		t.Fatalf("newer ReadyEventEmpty(seq=11) did not evict entry, len=%d", hub.Len())
+	}
+	if err := hub.VerifyInvariants(); err != nil {
+		t.Fatalf("VerifyInvariants: %v", err)
+	}
+}
+
+func TestClaimWorkReplayCache_RecordIfGenAndVerifyBeforeRecordRollback(t *testing.T) {
+	ctx := context.Background()
+	var hub *ReadyHub
+	tbl, _, clk, _, _ := newTestTable(t, func(o *TableOptions) {
+		hub = NewReadyHub(o.Clock, 0, 16)
+		o.Observer = hub
+	})
+	defer func() {
+		_ = tbl.Close()
+		hub.Close()
+	}()
+
+	replay := NewClaimWorkReplayCache(16)
+	ptr := makeScopedPtr(41, 42, 43, 44, 1, 7)
+	now := clk.NowMS()
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr,
+		GroupID: makeGroupIDWithTS(now, 1),
+		ItemID:  []byte("cw-rollback-1"),
+		AtMS:    now,
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	// RecordIfGen must refuse to store after Clear() bumps clearGen.
+	gen0 := replay.Gen()
+	replay.Clear()
+	if replay.RecordIfGen(gen0, ClaimWorkNonceKey{OwnerID: [16]byte{1}, Seq: 1}, queue.ClaimWorkResp{
+		Pointer: ptr,
+		Items:   []queue.ClaimedItem{{ItemIDHash: queue.HashItemID([]byte("x")), LeaseToken: 1, LeaseExpiresAtMS: now + 5_000}},
+	}, now+5_000, now) {
+		t.Fatal("RecordIfGen succeeded after Clear()")
+	}
+	if replay.Len() != 0 {
+		t.Fatalf("replay.Len() = %d after rejected RecordIfGen, want 0", replay.Len())
+	}
+
+	// VerifyBeforeRecord failure must roll back volatile reservation and leave Replay unpoisoned.
+	req := queue.ClaimWorkReq{
+		OwnerID:     [16]byte{9},
+		Seq:         42,
+		MaxItems:    1,
+		LeaseTTLMS:  5_000,
+		Provisional: true,
+		MaxWait:     50 * time.Millisecond,
+	}
+	_, err := RunClaimWork(ctx, ClaimWorkDeps{
+		Clock:              clk,
+		Hub:                hub,
+		WithTable:          func(fn func(*Table) error) error { return fn(tbl) },
+		Replay:             replay,
+		VerifyBeforeRecord: func() error { return queue.ErrFenced },
+	}, req)
+	if !errors.Is(err, queue.ErrFenced) {
+		t.Fatalf("RunClaimWork with failing VerifyBeforeRecord: got %v, want ErrFenced", err)
+	}
+	if tbl.prov.Len() != 0 {
+		t.Fatalf("prov.Len() = %d after VerifyBeforeRecord rollback, want 0", tbl.prov.Len())
+	}
+	if replay.Len() != 0 {
+		t.Fatalf("replay.Len() = %d after VerifyBeforeRecord rollback, want 0", replay.Len())
+	}
+
+	// Retry with same nonce succeeds cleanly once primary check passes.
+	resp, err := RunClaimWork(ctx, ClaimWorkDeps{
+		Clock:     clk,
+		Hub:       hub,
+		WithTable: func(fn func(*Table) error) error { return fn(tbl) },
+		Replay:    replay,
+	}, req)
+	if err != nil || len(resp.Items) != 1 {
+		t.Fatalf("retry RunClaimWork: len=%d err=%v", len(resp.Items), err)
+	}
+	if replay.Len() != 1 {
+		t.Fatalf("replay.Len() = %d after clean claim, want 1", replay.Len())
+	}
+}
+
+func TestVolatileClaimBatch_ExpiredParkSequentialPreservesGuards(t *testing.T) {
+	ctx := context.Background()
+	tbl, _, clk, _, _ := newTestTable(t)
+	defer func() { _ = tbl.Close() }()
+
+	seqPtr := makeScopedPtr(51, 52, 53, 54, 1, 88)
+	gid := makeGroupIDWithTS(clk.NowMS(), 1)
+	for i := range 2 {
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer:    seqPtr,
+			GroupID:    gid,
+			ItemID:     []byte(fmt.Sprintf("seq-unpark-%d", i)),
+			AtMS:       clk.NowMS(),
+			Sequential: true,
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+
+	// Claim & confirm item 0 so sequential pointer has inProgCount=1.
+	c0, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: seqPtr, MaxItems: 1, LeaseTTLMS: 30_000, Provisional: true})
+	if err != nil || len(c0.Items) != 1 {
+		t.Fatalf("ClaimBatch 0: len=%d err=%v", len(c0.Items), err)
+	}
+	if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+		ItemIDHash: c0.Items[0].ItemIDHash,
+		LeaseToken: c0.Items[0].LeaseToken,
+		LeaseTTLMS: 30_000,
+	}); err != nil {
+		t.Fatalf("ConfirmLease 0: %v", err)
+	}
+
+	// Park the pointer, then advance past park expiry so ClaimBatch(Provisional:true)
+	// exercises the needUnpark -> re-loop path while inProgCount == 1.
+	if err := tbl.ParkBucket(ctx, queue.ParkBucketReq{Pointer: seqPtr, WakeAtMS: clk.NowMS() + 1_000}); err != nil {
+		t.Fatalf("ParkBucket: %v", err)
+	}
+	clk.Advance(2 * time.Second)
+	c1, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: seqPtr, MaxItems: 1, LeaseTTLMS: 10_000, Provisional: true})
+	if err != nil {
+		t.Fatalf("ClaimBatch while sequential inProg after expired park: %v", err)
+	}
+	if len(c1.Items) != 0 {
+		t.Fatalf("sequential pointer claimed %d items while item 0 still in-progress after unpark", len(c1.Items))
+	}
+
+	// Ack item 0 -> now item 1 is claimable.
+	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: c0.Items[0].ItemIDHash, LeaseToken: c0.Items[0].LeaseToken}); err != nil {
+		t.Fatalf("AckLease 0: %v", err)
+	}
+	c2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: seqPtr, MaxItems: 1, LeaseTTLMS: 10_000, Provisional: true})
+	if err != nil || len(c2.Items) != 1 {
+		t.Fatalf("ClaimBatch 1 after ack: len=%d err=%v", len(c2.Items), err)
+	}
+}

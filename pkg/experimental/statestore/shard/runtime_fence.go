@@ -93,8 +93,10 @@ func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 			if Classify(flushErr) == ClassFatalStorage {
 				r.latchHealthErr(flushErr)
 			}
-			if obs := r.getLifecycleObserver(); obs != nil {
-				obs.OnFenced()
+			if r.fenced.Load() {
+				if obs := r.getLifecycleObserver(); obs != nil {
+					obs.OnFenced()
+				}
 			}
 			t, d, _, ph := r.WALState()
 			return t, d, ph, flushErr
@@ -111,8 +113,10 @@ func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 		StageGen: r.stageGen.Load(),
 	}, nil)
 
-	if obs := r.getLifecycleObserver(); obs != nil {
-		obs.OnFenced()
+	if r.fenced.Load() {
+		if obs := r.getLifecycleObserver(); obs != nil {
+			obs.OnFenced()
+		}
 	}
 
 	t, d, _, ph := r.WALState()
@@ -137,6 +141,11 @@ func (r *Runtime) SetFenced(fenced bool) {
 		r.markDirty()
 		r.broadcastCommitWaiters()
 		r.broadcastApplyWaiters()
+		if r.fenced.Load() {
+			if obs := r.getLifecycleObserver(); obs != nil {
+				obs.OnFenced()
+			}
+		}
 		return
 	}
 	_ = r.Unfence(0)

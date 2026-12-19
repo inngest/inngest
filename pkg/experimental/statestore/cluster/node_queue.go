@@ -1040,7 +1040,10 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, queueDecodeErrOutcome(err), encErr
 		}
 		out := newQueueOutcome(zero16, [16]byte(req.Req.ItemIDHash), int64(len(payload)))
-		ms, _, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		ms, _, termBefore, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, false)
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
+		}
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1055,6 +1058,12 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			out.attributeQueue(scope)
 			return opErr
 		})
+		if err == nil || errors.Is(err, stqueue.ErrInvalidLease) {
+			if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+				err = rErr
+				expMS = 0
+			}
+		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
 		b, encErr := EncodeQueueConfirmLeaseResp(QueueConfirmLeaseResp{
@@ -1070,7 +1079,18 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, queueDecodeErrOutcome(err), encErr
 		}
 		out := newQueueOutcome(zero16, [16]byte(req.Req.ItemIDHash), int64(len(payload)))
-		ms, _, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		var (
+			ms         *mountedShard
+			termBefore uint64
+		)
+		if req.Req.Confirm {
+			ms, _, termBefore, err = n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, false)
+			if err == nil {
+				err = ms.replica.CheckPrimaryWrite()
+			}
+		} else {
+			ms, _, _, err = n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		}
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1085,6 +1105,12 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			out.attributeQueue(scope)
 			return opErr
 		})
+		if req.Req.Confirm && (err == nil || errors.Is(err, stqueue.ErrInvalidLease)) {
+			if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+				err = rErr
+				expMS = 0
+			}
+		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
 		b, encErr := EncodeQueueExtendLeaseResp(QueueExtendLeaseResp{
@@ -1251,6 +1277,7 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			HasMaterializablePendingFinalizes: ms.queue.HasMaterializablePendingFinalizes,
 			FenceCh:                           ms.queue.FenceCh(),
 			CheckPrimaryWrite:                 ms.replica.CheckPrimaryWrite,
+			VerifyBeforeRecord:                func() error { return recheckRead(ms, termBefore, nil) },
 			Replay:                            ms.queue.ClaimWorkReplay(),
 			Margin:                            stqueue.DefaultClaimWorkMargin,
 			MaxParkSlice:                      stqueue.MaxClaimWorkParkSlice,
@@ -2355,14 +2382,18 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		}
 		out := newQueueOutcome(zero16, firstItem, int64(len(payload)))
 		var (
-			ms  *mountedShard
-			tbl *Table
+			ms         *mountedShard
+			tbl        *Table
+			termBefore uint64
 		)
 		if req.Req.Park != nil {
 			out.attributeQueue(req.Req.Park.Pointer.Scope)
-			ms, tbl, _, err = n.validateQueueShardByGroup(req.Header, req.Req.Park.Pointer.Scope.L4, true)
+			ms, tbl, termBefore, err = n.validateQueueShardByGroup(req.Header, req.Req.Park.Pointer.Scope.L4, false)
 		} else {
-			ms, tbl, _, err = n.validateQueueShardDirect(req.Header, true)
+			ms, tbl, termBefore, err = n.validateQueueShardDirect(req.Header, false)
+		}
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
 		}
 		out.ms = ms
 		if err != nil {
@@ -2403,6 +2434,12 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			res, opErr = qTbl.ConfirmLeaseBatch(ctx, req.Req)
 			return opErr
 		})
+		if err == nil {
+			if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+				err = rErr
+				res = stqueue.ConfirmLeaseBatchResp{}
+			}
+		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
 		wireResp := QueueConfirmLeaseBatchResp{

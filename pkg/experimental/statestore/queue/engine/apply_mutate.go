@@ -113,10 +113,19 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					}
 					var deletedEntry hotEntry
 					var hwDeleted bool
+					var notifyExt bool
 					if ps != nil {
 						deletedEntry, hwDeleted = ps.hw.DeleteByID(m.ItemIDHash)
 						if hwDeleted {
-							t.deleteProvisionalForItemLocked(ps, m.ItemIDHash)
+							wasAwaiting := ps.awaitingConfirmLocked()
+							if t.deleteProvisionalForItemLocked(ps, m.ItemIDHash) {
+								if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+									notifyExt = true
+								} else if wasAwaiting && !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
+									ps.readyEventSeq = t.readyGen.Add(1)
+									notifyExt = true
+								}
+							}
 						}
 					}
 					t.tracker.RemoveItem(m.ItemIDHash)
@@ -145,6 +154,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 						t.bufferTelemetryLocked(ptr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 					}
 					t.emitEvents(events)
+					if notifyExt {
+						t.notifyExternalReady()
+					}
 					t.commitFinalizeSpecsLocked(lsn, m.NowMS, toFinalize)
 					return nil
 				}
@@ -723,7 +735,16 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				return nil
 			}
 			_, _ = ps.hw.DeleteByID(m.ItemIDHash)
-			t.deleteProvisionalForItemLocked(ps, m.ItemIDHash)
+			wasAwaiting := ps.awaitingConfirmLocked()
+			var notifyExt bool
+			if t.deleteProvisionalForItemLocked(ps, m.ItemIDHash) {
+				if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+					notifyExt = true
+				} else if wasAwaiting && !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
+					ps.readyEventSeq = t.readyGen.Add(1)
+					notifyExt = true
+				}
+			}
 			isFin := e.Flags&queue.ItemFlagFinalize != 0
 			if m.MutateHasAtMS {
 				e.AtMS = m.AtMS
@@ -770,6 +791,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 			t.updatePointerReadinessLocked(ps, &events)
 			st.mu.Unlock()
 			t.emitEvents(events)
+			if notifyExt {
+				t.notifyExternalReady()
+			}
 			return nil
 
 		case ref.StateFlags&jobFlagInL0 != 0:

@@ -38,12 +38,14 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, tot
 
 	ps := st.ptrs[m.Pointer]
 	// rejectConfirmLocked records per-mutation rejection for OpClaim(Confirm: true)
-	// and drops any stale volatile reservation for m.ItemIDHash. Caller locks st.mu.
+	// and drops only the exact matching (ItemIDHash, LeaseToken, Pointer) volatile
+	// reservation so a stale or rejected claim can never clobber another worker's
+	// live reservation or corrupt another pointer's provisionalCount. Caller locks st.mu.
 	rejectConfirmLocked := func() {
 		var notifyExternal bool
-		if ps != nil {
+		if ps != nil && m.Confirm {
 			wasAwaiting := ps.awaitingConfirmLocked()
-			if t.deleteProvisionalForItemLocked(ps, m.ItemIDHash) {
+			if t.deleteProvisionalForItemIfTokenLocked(ps, m.ItemIDHash, m.LeaseToken) {
 				if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
 					notifyExternal = true
 				} else if wasAwaiting && !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
@@ -52,8 +54,6 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, tot
 				}
 				t.updatePointerReadinessLocked(ps, &events)
 			}
-		} else {
-			t.prov.Delete(m.ItemIDHash)
 		}
 		if m.Confirm && out != nil {
 			// If a racing ConfirmLease with the exact same token already moved the
@@ -783,9 +783,8 @@ func (t *Table) applyRequeueWithCacheLocked(lsn uint64, m *Mutation, out *applyO
 		}
 		return nil
 	}
-	// ExtendLease / ConfirmLease vs. Scavenge race guard: if a racing renewal
-	// or confirmation committed first (extending expiry, confirming provisional
-	// -> confirmed, or incrementing LeaseVersion even with the same expiry),
+	// ExtendLease vs. Scavenge race guard: if a racing renewal committed first
+	// (extending expiry or incrementing LeaseVersion even with the same expiry),
 	// treat this stale scavenge as a clean no-op!
 	if m.IsScavenge {
 		if cur.LeaseExpiresAtMS > m.NowMS {
