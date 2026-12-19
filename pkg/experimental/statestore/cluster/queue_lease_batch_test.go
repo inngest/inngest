@@ -417,3 +417,153 @@ func TestQueueLeaseBatch_ServerRejectsMisroutedTokenAndDuplicateHashConsistency(
 	require.Len(t, aResp.Results, 1)
 	require.NoError(t, aResp.Results[0].Err)
 }
+
+func TestQueueConfirmLeaseBatch_PiggybackPark_CodecAndClusterRouting(t *testing.T) {
+	// 1. Wire codec round-trip with Park == nil and Park != nil.
+	ptr := stqueue.PointerKey{
+		Scope:     stqueue.ScopePath{L1: [16]byte{1}, L2: [16]byte{2}, L3: [16]byte{3}, L4: [16]byte{4}},
+		BucketVer: 1,
+		BucketID:  42,
+		KeyHash:   99,
+	}
+	for _, tc := range []struct {
+		name string
+		req  QueueConfirmLeaseBatchReq
+	}{
+		{
+			name: "without_park",
+			req: QueueConfirmLeaseBatchReq{
+				Header: ClientHeader{ShardID: 7, TableVersion: 3},
+				Req: stqueue.ConfirmLeaseBatchReq{
+					Items: []stqueue.ConfirmLeaseReq{{
+						ItemIDHash: stqueue.HashItemID([]byte("codec-a")),
+						LeaseToken: stqueue.FormatVolatileLeaseToken(7, 2, 11),
+						LeaseTTLMS: 30_000,
+						ClientID:   "w1",
+					}},
+				},
+			},
+		},
+		{
+			name: "with_park",
+			req: QueueConfirmLeaseBatchReq{
+				Header: ClientHeader{ShardID: 7, TableVersion: 3},
+				Req: stqueue.ConfirmLeaseBatchReq{
+					Items: []stqueue.ConfirmLeaseReq{{
+						ItemIDHash: stqueue.HashItemID([]byte("codec-b")),
+						LeaseToken: stqueue.FormatVolatileLeaseToken(7, 2, 12),
+						LeaseTTLMS: 30_000,
+						ClientID:   "w1",
+					}},
+					Park: &stqueue.ConfirmLeasePark{
+						Pointer:  ptr,
+						WakeAtMS: 1_700_000_050_000,
+						TTLMS:    15_000,
+					},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := EncodeQueueConfirmLeaseBatchReq(tc.req)
+			require.NoError(t, err)
+			got, err := DecodeQueueConfirmLeaseBatchReq(raw)
+			require.NoError(t, err)
+			require.Equal(t, tc.req, got)
+		})
+	}
+
+	// 2. End-to-end cluster confirm+park commits in 1 WAL record and enforces
+	//    WrongShardError when Park.Pointer.Scope.L4 mismatches header ShardID.
+	tc := newQueueTCPCluster(t, 3, 2, 2)
+	ctx := context.Background()
+	c := tc.client
+	shardIDs := c.QueueShardIDs()
+	require.Len(t, shardIDs, 2)
+	tbl := tc.coord.Table()
+	sid0, sid1 := shardIDs[0], shardIDs[1]
+	sr0, ok := tbl.Shard(sid0)
+	require.True(t, ok)
+
+	g0 := findQueueGroupForShard(t, tbl, sid0, 501)
+	g1 := findQueueGroupForShard(t, tbl, sid1, 502)
+	ptr0 := makeQueuePointerForGroup(g0, 1, 501)
+	ptr1 := makeQueuePointerForGroup(g1, 1, 502)
+	nowMS := tc.clk.NowMS()
+	for i := range 3 {
+		var gid [16]byte
+		gid[15] = byte(i + 1)
+		_, err := c.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr0,
+			GroupID: gid,
+			ItemID:  []byte(fmt.Sprintf("cp-item-%d", i)),
+			AtMS:    nowMS - 100 + int64(i),
+			Payload: []byte("p"),
+		})
+		require.NoError(t, err)
+	}
+
+	primaryTbl := tc.nodes[sr0.Primary].QueueShard(sid0).Table()
+	lsnBeforeClaim := primaryTbl.AppliedLSN()
+	cl, err := c.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
+		Pointer:     ptr0,
+		MaxItems:    3,
+		Provisional: true,
+		LeaseTTLMS:  5_000,
+		ClientID:    "cw1",
+	})
+	require.NoError(t, err)
+	require.Len(t, cl.Items, 3)
+	require.Equal(t, lsnBeforeClaim, primaryTbl.AppliedLSN(), "volatile ClaimBatch must write 0 WAL")
+
+	// Confirm item 0 + park ptr0 in 1 RPC & 1 WAL record.
+	cResp, err := c.QueueConfirmLeaseBatch(ctx, stqueue.ConfirmLeaseBatchReq{
+		Items: []stqueue.ConfirmLeaseReq{{
+			ItemIDHash: cl.Items[0].ItemIDHash,
+			LeaseToken: cl.Items[0].LeaseToken,
+			LeaseTTLMS: 30_000,
+			ClientID:   "cw1",
+		}},
+		Park: &stqueue.ConfirmLeasePark{
+			Pointer:  ptr0,
+			WakeAtMS: nowMS + 30_000,
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, cResp.Results, 1)
+	require.NoError(t, cResp.Results[0].Err)
+	require.Equal(t, lsnBeforeClaim+1, primaryTbl.AppliedLSN(), "ConfirmLeaseBatch+Park must write 1 WAL record")
+
+	// Releasing ungranted volatile items 1..2 with no park writes 0 WAL records.
+	require.NoError(t, c.QueueUnclaimAndPark(ctx, stqueue.UnclaimAndParkReq{
+		Pointer: ptr0,
+		Items: []stqueue.AckLeaseReq{
+			{ItemIDHash: cl.Items[1].ItemIDHash, LeaseToken: cl.Items[1].LeaseToken, ClientID: "cw1"},
+			{ItemIDHash: cl.Items[2].ItemIDHash, LeaseToken: cl.Items[2].LeaseToken, ClientID: "cw1"},
+		},
+	}))
+	require.Equal(t, lsnBeforeClaim+1, primaryTbl.AppliedLSN())
+
+	// Pointer is parked on primary.
+	blocked, err := c.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{Pointer: ptr0, MaxItems: 2, Provisional: true, LeaseTTLMS: 5_000})
+	require.NoError(t, err)
+	require.True(t, blocked.Parked)
+	require.Empty(t, blocked.Items)
+
+	// Misrouted Park.Pointer.Scope.L4 (ptr1 sent to sid0) must return WrongShardError.
+	rawWrong, err := EncodeQueueConfirmLeaseBatchReq(QueueConfirmLeaseBatchReq{
+		Header: ClientHeader{ShardID: sid0, TableVersion: tbl.Version},
+		Req: stqueue.ConfirmLeaseBatchReq{
+			Park: &stqueue.ConfirmLeasePark{Pointer: ptr1, WakeAtMS: nowMS + 10_000},
+		},
+	})
+	require.NoError(t, err)
+	_, respBytes, err := tc.nodes[sr0.Primary].HandleRPC(ctx, MsgQueueConfirmLeaseBatch, rawWrong)
+	require.NoError(t, err)
+	wireResp, err := DecodeQueueConfirmLeaseBatchResp(respBytes)
+	require.NoError(t, err)
+	var wsErr *WrongShardError
+	require.ErrorAs(t, DecodeWireError(wireResp.Err), &wsErr)
+	require.Equal(t, sid0, wsErr.ShardID)
+	require.Equal(t, sid1, wsErr.ExpectedShardID)
+}

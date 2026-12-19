@@ -181,10 +181,21 @@ type AckLeaseReq struct {
 	IdempotencyTTLMS int64
 }
 
+// ConfirmLeasePark optionally parks a pointer atomically in the same WAL
+// record as ConfirmLeaseBatch ([OpClaim(Confirm: true)×k, OpParkBucket]).
+// Ignored for finalize pointers.
+type ConfirmLeasePark struct {
+	Pointer  PointerKey
+	WakeAtMS int64
+	TTLMS    int64
+}
+
 // ConfirmLeaseBatchReq confirms multiple provisional leases in a single WAL
-// record per shard, returning per-item results preserving input order.
+// record per shard, optionally parking a constrained pointer atomically in the
+// same WAL record, returning per-item results preserving input order.
 type ConfirmLeaseBatchReq struct {
 	Items []ConfirmLeaseReq
+	Park  *ConfirmLeasePark
 }
 
 // ConfirmLeaseItemResult reports the per-item outcome for ConfirmLeaseBatch.

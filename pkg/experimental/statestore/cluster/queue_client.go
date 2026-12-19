@@ -900,7 +900,8 @@ func (c *Client) QueueConfirmLease(ctx context.Context, req stqueue.ConfirmLease
 // failover safely confirm active leases.
 func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
 	n := len(req.Items)
-	if n == 0 {
+	hasPark := req.Park != nil && (req.Park.WakeAtMS > 0 || req.Park.TTLMS > 0) && !stqueue.IsFinalizePointer(req.Park.Pointer)
+	if n == 0 && !hasPark {
 		return stqueue.ConfirmLeaseBatchResp{}, nil
 	}
 	if n > stqueue.MaxLeaseBatchItems {
@@ -928,6 +929,7 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 		shardID uint32
 		indices []int
 		items   []stqueue.ConfirmLeaseReq
+		park    *stqueue.ConfirmLeasePark
 	}
 
 	results := make([]stqueue.ConfirmLeaseItemResult, n)
@@ -937,6 +939,34 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 		groups   []shardGroup
 		groupIdx map[uint32]int
 	)
+	findOrCreateGroup := func(shardID uint32) int {
+		if len(groups) == 1 && groups[0].shardID == shardID {
+			return 0
+		}
+		if groupIdx != nil {
+			if existing, found := groupIdx[shardID]; found {
+				return existing
+			}
+		}
+		gi := len(groups)
+		if len(groups) == 1 && groupIdx == nil {
+			groupIdx = map[uint32]int{groups[0].shardID: 0}
+		}
+		if groupIdx != nil {
+			groupIdx[shardID] = gi
+		}
+		capHint := 1
+		if gi == 0 && n > 0 {
+			capHint = n
+		}
+		groups = append(groups, shardGroup{
+			shardID: shardID,
+			indices: make([]int, 0, capHint),
+			items:   make([]stqueue.ConfirmLeaseReq, 0, capHint),
+		})
+		return gi
+	}
+
 	for i, it := range req.Items {
 		if _, dup := seen[it.ItemIDHash]; dup {
 			results[i].Err = stqueue.ErrInvalidArg
@@ -959,34 +989,26 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 			results[i].Err = ErrShardNotFound
 			continue
 		}
-		gi := -1
-		if len(groups) == 1 && groups[0].shardID == sr.ShardID {
-			gi = 0
-		} else if groupIdx != nil {
-			if existing, found := groupIdx[sr.ShardID]; found {
-				gi = existing
-			}
-		}
-		if gi < 0 {
-			gi = len(groups)
-			if len(groups) == 1 && groupIdx == nil {
-				groupIdx = map[uint32]int{groups[0].shardID: 0}
-			}
-			if groupIdx != nil {
-				groupIdx[sr.ShardID] = gi
-			}
-			capHint := 1
-			if gi == 0 {
-				capHint = n
-			}
-			groups = append(groups, shardGroup{
-				shardID: sr.ShardID,
-				indices: make([]int, 0, capHint),
-				items:   make([]stqueue.ConfirmLeaseReq, 0, capHint),
-			})
-		}
+		gi := findOrCreateGroup(sr.ShardID)
 		groups[gi].indices = append(groups[gi].indices, i)
 		groups[gi].items = append(groups[gi].items, it)
+	}
+
+	if hasPark {
+		sr, ok := tbl.RouteQueueGroup(req.Park.Pointer.Scope.L4)
+		if !ok && !refreshedOnce {
+			refreshedOnce = true
+			if refreshed, err := c.RefreshTable(ctx); err == nil && refreshed != nil {
+				tbl = refreshed
+				sr, ok = tbl.RouteQueueGroup(req.Park.Pointer.Scope.L4)
+			}
+		}
+		if !ok {
+			return stqueue.ConfirmLeaseBatchResp{Results: results}, ErrShardNotFound
+		}
+		gi := findOrCreateGroup(sr.ShardID)
+		parkCopy := *req.Park
+		groups[gi].park = &parkCopy
 	}
 
 	if len(groups) == 0 {
@@ -1008,7 +1030,7 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
 				return appendQueueConfirmLeaseBatchReq(dst, QueueConfirmLeaseBatchReq{
 					Header: hdr,
-					Req:    stqueue.ConfirmLeaseBatchReq{Items: g.items},
+					Req:    stqueue.ConfirmLeaseBatchReq{Items: g.items, Park: g.park},
 				})
 			},
 			false,

@@ -651,3 +651,117 @@ func TestConfirmLeaseBatchAndAckLeaseBatch_RecordLevelOutcomeError(t *testing.T)
 		})
 	}
 }
+
+func TestConfirmLeaseBatch_PiggybackPark_SingleWALRecord(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{
+		VShard:       1,
+		Log:          log,
+		Clock:        clk,
+		MaxParkTTLMS: 60_000,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	ptr := makePtr(3, 4, 5)
+	baseMS := clk.NowMS()
+	for i := range 4 {
+		var gid [16]byte
+		gid[15] = byte(i + 1)
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			GroupID: gid,
+			ItemID:  []byte(fmt.Sprintf("pb-item-%d", i)),
+			AtMS:    baseMS - int64(4-i),
+			Payload: []byte("p"),
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
+	}
+
+	// Volatile ClaimBatch writes 0 WAL records.
+	lsn0 := tbl.AppliedLSN()
+	cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    4,
+		LeaseTTLMS:  5_000,
+		Provisional: true,
+		ClientID:    "w1",
+	})
+	if err != nil || len(cl.Items) != 4 {
+		t.Fatalf("ClaimBatch: len=%d err=%v", len(cl.Items), err)
+	}
+	if got := tbl.AppliedLSN(); got != lsn0 {
+		t.Fatalf("volatile ClaimBatch wrote WAL: %d -> %d", lsn0, got)
+	}
+
+	// Confirm items 0..1 AND park ptr in 1 WAL record ([OpClaim(Confirm: true)*2, OpParkBucket]).
+	wakeAtMS := baseMS + 20_000
+	cResp, err := tbl.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{
+		Items: []queue.ConfirmLeaseReq{
+			{ItemIDHash: cl.Items[0].ItemIDHash, LeaseToken: cl.Items[0].LeaseToken, LeaseTTLMS: 30_000, ClientID: "w1"},
+			{ItemIDHash: cl.Items[1].ItemIDHash, LeaseToken: cl.Items[1].LeaseToken, LeaseTTLMS: 30_000, ClientID: "w1"},
+		},
+		Park: &queue.ConfirmLeasePark{
+			Pointer:  ptr,
+			WakeAtMS: wakeAtMS,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ConfirmLeaseBatch with Park: %v", err)
+	}
+	if got := tbl.AppliedLSN(); got != lsn0+1 {
+		t.Fatalf("ConfirmLeaseBatch+Park WAL advance: %d -> %d, want +1", lsn0, got)
+	}
+	for i, r := range cResp.Results {
+		if r.Err != nil || r.LeaseExpiresAtMS != baseMS+30_000 {
+			t.Fatalf("confirm[%d]: got (%d, %v), want (%d, nil)", i, r.LeaseExpiresAtMS, r.Err, baseMS+30_000)
+		}
+	}
+
+	// Releasing ungranted volatile tail with ParkWakeAtMS=0 writes 0 WAL records.
+	if err := tbl.UnclaimAndPark(ctx, queue.UnclaimAndParkReq{
+		Pointer: ptr,
+		Items: []queue.AckLeaseReq{
+			{ItemIDHash: cl.Items[2].ItemIDHash, LeaseToken: cl.Items[2].LeaseToken, ClientID: "w1"},
+			{ItemIDHash: cl.Items[3].ItemIDHash, LeaseToken: cl.Items[3].LeaseToken, ClientID: "w1"},
+		},
+	}); err != nil {
+		t.Fatalf("UnclaimAndPark volatile tail: %v", err)
+	}
+	if got := tbl.AppliedLSN(); got != lsn0+1 {
+		t.Fatalf("volatile tail unclaim wrote WAL: %d -> %d", lsn0+1, got)
+	}
+
+	// Pointer must be parked (cannot claim items 2..3 until wakeAtMS).
+	blocked, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 5_000, Provisional: true})
+	if err != nil || !blocked.Parked || len(blocked.Items) != 0 {
+		t.Fatalf("ClaimBatch on piggyback-parked ptr: resp=%+v err=%v, want Parked=true len=0", blocked, err)
+	}
+
+	// Park-only ConfirmLeaseBatch (0 items, Park set) writes 1 OpParkBucket WAL record.
+	clk.Advance(25 * time.Second)
+	_, _ = tbl.UnparkExpired(ctx, clk.NowMS())
+	lsnBeforeParkOnly := tbl.AppliedLSN()
+	parkOnlyResp, err := tbl.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{
+		Park: &queue.ConfirmLeasePark{
+			Pointer: ptr,
+			TTLMS:   15_000,
+		},
+	})
+	if err != nil || len(parkOnlyResp.Results) != 0 {
+		t.Fatalf("park-only ConfirmLeaseBatch: resp=%+v err=%v", parkOnlyResp, err)
+	}
+	if got := tbl.AppliedLSN(); got != lsnBeforeParkOnly+1 {
+		t.Fatalf("park-only ConfirmLeaseBatch WAL advance: %d -> %d, want +1", lsnBeforeParkOnly, got)
+	}
+	blocked2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 5_000, Provisional: true})
+	if err != nil || !blocked2.Parked || len(blocked2.Items) != 0 {
+		t.Fatalf("ClaimBatch after park-only ConfirmLeaseBatch: resp=%+v err=%v", blocked2, err)
+	}
+}

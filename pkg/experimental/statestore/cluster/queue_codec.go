@@ -4845,18 +4845,29 @@ func appendQueueConfirmLeaseBatchReq(dst []byte, req QueueConfirmLeaseBatchReq) 
 	if uint64(len(req.Req.Items)) > math.MaxUint32 {
 		return nil, fmt.Errorf("%w: queue confirm lease batch count exceeds uint32", ErrInvalidMessage)
 	}
-	hint := queueClientHeaderSize + 4
+	hint := queueClientHeaderSize + 4 + 1
 	for i := range req.Req.Items {
 		if uint64(len(req.Req.Items[i].ClientID)) > math.MaxUint32 {
 			return nil, fmt.Errorf("%w: queue confirm lease batch item ClientID exceeds uint32", ErrInvalidMessage)
 		}
 		hint += queueConfirmLeaseMinWireSize + len(req.Req.Items[i].ClientID)
 	}
+	if req.Req.Park != nil {
+		hint += stqueue.PointerKeyWireLen + 16
+	}
 	w := newBinWriterInto(dst, hint)
 	w.putClientHeader(req.Header)
 	w.putUint32(uint32(len(req.Req.Items)))
 	for i := range req.Req.Items {
 		w.putConfirmLeaseReq(req.Req.Items[i])
+	}
+	if req.Req.Park != nil {
+		w.putBool(true)
+		w.putPointerKey(req.Req.Park.Pointer)
+		w.putInt64(req.Req.Park.WakeAtMS)
+		w.putInt64(req.Req.Park.TTLMS)
+	} else {
+		w.putBool(false)
 	}
 	return w.buf, nil
 }
@@ -4883,6 +4894,23 @@ func DecodeQueueConfirmLeaseBatchReq(b []byte) (QueueConfirmLeaseBatchReq, error
 				return req, err
 			}
 		}
+	}
+	hasPark, err := r.getBool()
+	if err != nil {
+		return req, err
+	}
+	if hasPark {
+		var p stqueue.ConfirmLeasePark
+		if p.Pointer, err = r.getPointerKey(); err != nil {
+			return req, err
+		}
+		if p.WakeAtMS, err = r.getInt64(); err != nil {
+			return req, err
+		}
+		if p.TTLMS, err = r.getInt64(); err != nil {
+			return req, err
+		}
+		req.Req.Park = &p
 	}
 	if err := r.checkDone(); err != nil {
 		return req, err

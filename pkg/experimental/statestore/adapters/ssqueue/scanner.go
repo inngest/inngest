@@ -17,7 +17,6 @@ import (
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/oklog/ulid/v2"
 )
@@ -824,24 +823,24 @@ func (s *Shard) processClaimedBatch(
 		onPhase1ADone()
 	}
 
-	unclaimFromCandidate := func(startCand int, parkWakeAtMS int64) {
+	releaseCandidateSlots := func(startCand int) {
 		if sem != nil {
 			for j := startCand; j < len(candidates); j++ {
 				sem.Release(1)
 			}
 		}
+	}
+
+	unclaimTailItems := func(startCand int, parkWakeAtMS int64) {
 		nTail := 0
 		if hasTail && tailStart < len(items) {
 			nTail = len(items) - tailStart
 		}
 		total := (len(candidates) - startCand) + nTail
-		if total == 0 {
+		if total == 0 && parkWakeAtMS <= 0 {
 			return
 		}
 		effectivePark := parkWakeAtMS
-		if startCand >= len(candidates) {
-			effectivePark = tailParkWakeAtMS
-		}
 		if stqueue.IsFinalizePointer(ptr) {
 			effectivePark = 0
 		}
@@ -862,18 +861,31 @@ func (s *Shard) processClaimedBatch(
 				})
 			}
 		}
+		if len(reqs) == 0 && effectivePark <= 0 {
+			return
+		}
 		cleanupCtx, cancelCleanup := detachedCleanupCtx(ctx)
 		s.unclaimItemsBestEffort(cleanupCtx, ptr, reqs, effectivePark, 0)
 		cancelCleanup()
 	}
 
+	deferredUnclaimStart := -1
+	var deferredParkWakeAtMS int64
+	deferUnclaimFromCandidate := func(startCand int, parkWakeAtMS int64) {
+		releaseCandidateSlots(startCand)
+		deferredUnclaimStart = startCand
+		if startCand >= len(candidates) {
+			deferredParkWakeAtMS = tailParkWakeAtMS
+		} else {
+			deferredParkWakeAtMS = parkWakeAtMS
+		}
+	}
+
 	appendReady := func(cand batchCandidate, capLease *queue.CapacityLease, archivedBypass bool) {
-		// In cluster mode ClaimWork is always provisional, so every item is
-		// confirmed even when CapacityManager is nil.  in embedded mode with
-		// CapacityManager == nil, non-provisional FinalizeOnEmpty Start items must
-		// still run ConfirmLease so queueengine.Table opts the run into runTracker.
-		needsConfirm := cand.ci.Provisional || isCluster ||
-			(cand.ci.Flags&stqueue.ItemFlagFinalizeOnEmpty != 0 && cand.ci.Flags&stqueue.ItemFlagFinalize == 0)
+		// Volatile provisional claims (cluster ClaimWork and provisional
+		// ClaimBatch) require ConfirmLease before dispatch; non-provisional
+		// OpClaim already opts FinalizeOnEmpty runs in directly.
+		needsConfirm := cand.ci.Provisional
 		ready = append(ready, preparedItem{
 			ci:                                    cand.ci,
 			qi:                                    cand.qi,
@@ -893,7 +905,7 @@ func (s *Shard) processClaimedBatch(
 			appendReady(cand, nil, false)
 		}
 		if hasTail {
-			unclaimFromCandidate(len(candidates), 0)
+			deferUnclaimFromCandidate(len(candidates), 0)
 		}
 	} else {
 		type partCacheKey struct {
@@ -902,12 +914,11 @@ func (s *Shard) processClaimedBatch(
 			fnID      uuid.UUID
 		}
 		var (
-			firstPartKey   partCacheKey
-			firstPartSet   bool
-			firstPartCfg   queue.PartitionConstraintConfig
-			partCfgCache   map[partCacheKey]queue.PartitionConstraintConfig
-			unclaimedDone  bool
-			disableBatch   bool
+			firstPartKey partCacheKey
+			firstPartSet bool
+			firstPartCfg queue.PartitionConstraintConfig
+			partCfgCache map[partCacheKey]queue.PartitionConstraintConfig
+			disableBatch bool
 		)
 		getConstraints := func(sp *queue.QueueShadowPartition) queue.PartitionConstraintConfig {
 			qpOpts := qp.Options()
@@ -947,11 +958,10 @@ func (s *Shard) processClaimedBatch(
 		for i := 0; i < len(candidates); {
 			// Guard against provisional lease expiry during slow constraint
 			// checks: once half the provisional TTL has elapsed and at least
-			// one item is ready, unclaim the remaining tail and jump to Phase 2
-			// so already-checked items confirm in time.
+			// one item is ready, stop checking and jump to Phase 2 so
+			// already-checked items confirm in time.
 			if len(ready) > 0 && s.opts.provisionalLeaseTTL > 0 && s.clock.Now().Sub(batchStart) >= s.opts.provisionalLeaseTTL/2 {
-				unclaimFromCandidate(i, 0)
-				unclaimedDone = true
+				deferUnclaimFromCandidate(i, 0)
 				break
 			}
 
@@ -1010,14 +1020,12 @@ func (s *Shard) processClaimedBatch(
 				res, err := qp.ItemLeaseConstraintCheck(ctx, &sp, &backlog, constraints, &cand.qi, checkNow)
 				if err != nil {
 					s.opts.log.Error("ssqueue: constraint check failed", "error", err, "item_id", cand.qi.ID)
-					unclaimFromCandidate(i, checkNow.Add(time.Second).UnixMilli())
-					unclaimedDone = true
+					deferUnclaimFromCandidate(i, checkNow.Add(time.Second).UnixMilli())
 					break
 				}
 				if res.LimitingConstraint != enums.QueueConstraintNotLimited {
 					wakeAtMS := wakeAtMSForConstraint(checkNow, res.LimitingConstraint, res.RetryAfter)
-					unclaimFromCandidate(i, wakeAtMS)
-					unclaimedDone = true
+					deferUnclaimFromCandidate(i, wakeAtMS)
 					break
 				}
 				appendReady(cand, res.CapacityLease, res.ArchivedWorkspaceAppSemaphoreBypassed)
@@ -1040,8 +1048,7 @@ func (s *Shard) processClaimedBatch(
 			batchRes, err := s.batchAcquireConstraints(ctx, qp, &sp, constraints, constraintItems, config, chunk, checkNow)
 			if err != nil {
 				s.opts.log.Error("ssqueue: batch constraint check failed", "error", err, "item_id", cand.qi.ID, "batch_len", len(chunk))
-				unclaimFromCandidate(i, checkNow.Add(time.Second).UnixMilli())
-				unclaimedDone = true
+				deferUnclaimFromCandidate(i, checkNow.Add(time.Second).UnixMilli())
 				break
 			}
 
@@ -1059,19 +1066,16 @@ func (s *Shard) processClaimedBatch(
 			// parking so remaining capacity can still be claimed immediately.
 			if batchRes.limiting != enums.QueueConstraintNotLimited {
 				wakeAtMS := wakeAtMSForConstraint(checkNow, batchRes.limiting, batchRes.retryAfter)
-				unclaimFromCandidate(i+batchRes.granted, wakeAtMS)
-				unclaimedDone = true
+				deferUnclaimFromCandidate(i+batchRes.granted, wakeAtMS)
 				break
 			}
 			if batchRes.fairnessReduction > 0 {
-				unclaimFromCandidate(i+batchRes.granted, 0)
-				unclaimedDone = true
+				deferUnclaimFromCandidate(i+batchRes.granted, 0)
 				break
 			}
 			if !batchRes.retryAfter.IsZero() {
 				wakeAtMS := wakeAtMSForConstraint(checkNow, batchRes.limiting, batchRes.retryAfter)
-				unclaimFromCandidate(i+batchRes.granted, wakeAtMS)
-				unclaimedDone = true
+				deferUnclaimFromCandidate(i+batchRes.granted, wakeAtMS)
 				break
 			}
 
@@ -1082,17 +1086,31 @@ func (s *Shard) processClaimedBatch(
 			disableBatch = true
 		}
 
-		if !unclaimedDone && hasTail {
-			unclaimFromCandidate(len(candidates), 0)
+		if deferredUnclaimStart < 0 && hasTail {
+			deferUnclaimFromCandidate(len(candidates), 0)
 		}
 	}
 
+	// Zero-grant path: release all ungranted volatile reservations and write
+	// 1 OpParkBucket WAL record when parking (0 WAL when not parking).
 	if len(ready) == 0 {
+		if deferredUnclaimStart >= 0 {
+			unclaimTailItems(deferredUnclaimStart, deferredParkWakeAtMS)
+		}
 		return
 	}
 
+	effectiveDeferredPark := deferredParkWakeAtMS
+	if stqueue.IsFinalizePointer(ptr) {
+		effectiveDeferredPark = 0
+	}
+
 	// Phase 2: Confirm provisional leases in one batch RPC + WAL record so
-	// awaitingConfirm clears on readyHub in a single apply pass.
+	// awaitingConfirm clears on readyHub in a single apply pass. When a
+	// partial grant also needs to park the pointer, piggyback Park onto the
+	// last ConfirmLeaseBatch chunk ([OpClaim(Confirm: true)×k, OpParkBucket])
+	// so confirm + park commits in 1 WAL record and releasing the ungranted
+	// volatile tail afterwards costs 0 WAL.
 	confirmIdx := make([]int, 0, len(ready))
 	confirmReqs := make([]stqueue.ConfirmLeaseReq, 0, len(ready))
 	leaseTTLMS := s.opts.leaseTTL.Milliseconds()
@@ -1109,6 +1127,7 @@ func (s *Shard) processClaimedBatch(
 		})
 	}
 
+	parkedInConfirm := false
 	if len(confirmReqs) > 0 {
 		var (
 			toUnclaim    []stqueue.AckLeaseReq
@@ -1118,23 +1137,18 @@ func (s *Shard) processClaimedBatch(
 		)
 		for start := 0; start < len(confirmReqs); start += stqueue.MaxLeaseBatchItems {
 			end := min(start+stqueue.MaxLeaseBatchItems, len(confirmReqs))
-			confirmResp, batchErr := s.client.ConfirmLeaseBatch(ctx, stqueue.ConfirmLeaseBatchReq{
+			batchReq := stqueue.ConfirmLeaseBatchReq{
 				Items: confirmReqs[start:end],
-			})
-			// Rolling-upgrade fallback: older servers reject MsgQueueConfirmLeaseBatch
-			// with ErrInvalidMessage; fall back to per-item ConfirmLease for this chunk
-			// instead of spinning in a claim/unclaim loop.
-			if batchErr != nil && errors.Is(batchErr, cluster.ErrInvalidMessage) {
-				fallbackResults := make([]stqueue.ConfirmLeaseItemResult, end-start)
-				for k := 0; k < end-start; k++ {
-					exp, err := s.client.ConfirmLease(ctx, confirmReqs[start+k])
-					fallbackResults[k] = stqueue.ConfirmLeaseItemResult{
-						LeaseExpiresAtMS: exp,
-						Err:              err,
-					}
+			}
+			if end == len(confirmReqs) && effectiveDeferredPark > 0 {
+				batchReq.Park = &stqueue.ConfirmLeasePark{
+					Pointer:  ptr,
+					WakeAtMS: effectiveDeferredPark,
 				}
-				confirmResp = stqueue.ConfirmLeaseBatchResp{Results: fallbackResults}
-				batchErr = nil
+			}
+			confirmResp, batchErr := s.client.ConfirmLeaseBatch(ctx, batchReq)
+			if batchErr == nil && batchReq.Park != nil {
+				parkedInConfirm = true
 			}
 			for k := 0; k < end-start; k++ {
 				p := &ready[confirmIdx[start+k]]
@@ -1223,6 +1237,17 @@ func (s *Shard) processClaimedBatch(
 			s.unclaimItemsBestEffort(unclaimCtx, ptr, toUnclaim, 0, 0)
 			cancelUnclaim()
 		}
+	}
+
+	// Release ungranted volatile reservations after Phase 2. When ConfirmLeaseBatch
+	// already parked the pointer atomically, pass parkWakeAtMS=0 (0 WAL);
+	// otherwise pass effectiveDeferredPark so the pointer still gets parked.
+	if deferredUnclaimStart >= 0 {
+		remainingPark := effectiveDeferredPark
+		if parkedInConfirm {
+			remainingPark = 0
+		}
+		unclaimTailItems(deferredUnclaimStart, remainingPark)
 	}
 
 	// Phase 3: Dispatch confirmed/ready items to the worker pool. Once Dispatch

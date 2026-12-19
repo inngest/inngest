@@ -2295,7 +2295,16 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			firstItem = [16]byte(req.Req.Items[0].ItemIDHash)
 		}
 		out := newQueueOutcome(zero16, firstItem, int64(len(payload)))
-		ms, tbl, _, err := n.validateQueueShardDirect(req.Header, true)
+		var (
+			ms  *mountedShard
+			tbl *Table
+		)
+		if req.Req.Park != nil {
+			out.attributeQueue(req.Req.Park.Pointer.Scope)
+			ms, tbl, _, err = n.validateQueueShardByGroup(req.Header, req.Req.Park.Pointer.Scope.L4, true)
+		} else {
+			ms, tbl, _, err = n.validateQueueShardDirect(req.Header, true)
+		}
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err

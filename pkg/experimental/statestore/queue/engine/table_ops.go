@@ -1217,17 +1217,20 @@ func (t *Table) confirmLeaseWithExpiry(ctx context.Context, req queue.ConfirmLea
 }
 
 // ConfirmLeaseBatch promotes multiple volatile provisional reservations into
-// replicated confirmed leases in a single WAL record ([OpClaim(Confirm: true)×k]),
-// preserving input order in resp.Results. Already-confirmed matching tokens
-// succeed idempotently without writing a WAL record. Invalid, expired, missing,
-// canceled, or duplicate items within the batch fail per-item without aborting
-// valid items; if no mutations need writing, no WAL record is written.
+// replicated confirmed leases in a single WAL record ([OpClaim(Confirm: true)×k],
+// optionally followed by OpParkBucket when req.Park is set), preserving input
+// order in resp.Results. Already-confirmed matching tokens succeed idempotently
+// without writing a WAL record. Invalid, expired, missing, canceled, or
+// duplicate items within the batch fail per-item without aborting valid items;
+// if no mutations need writing (and no park is requested), no WAL record is
+// written.
 func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBatchReq) (queue.ConfirmLeaseBatchResp, error) {
 	if t.closed.Load() {
 		return queue.ConfirmLeaseBatchResp{}, queue.ErrClosed
 	}
 	n := len(req.Items)
-	if n == 0 {
+	hasPark := req.Park != nil && (req.Park.WakeAtMS > 0 || req.Park.TTLMS > 0) && !queue.IsFinalizePointer(req.Park.Pointer)
+	if n == 0 && !hasPark {
 		return queue.ConfirmLeaseBatchResp{}, nil
 	}
 	if n > queue.MaxLeaseBatchItems {
@@ -1245,7 +1248,11 @@ func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBat
 
 	nowMS := t.stampedNowMS()
 	results := make([]queue.ConfirmLeaseItemResult, n)
-	muts := make([]Mutation, 0, n)
+	mutCap := n
+	if hasPark {
+		mutCap++
+	}
+	muts := make([]Mutation, 0, mutCap)
 	staged := make([]stagedConfirm, 0, n)
 	seen := make(map[queue.ItemKey]struct{}, n)
 	hasTombstones := t.tombstones.HasAny()
@@ -1359,6 +1366,24 @@ func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBat
 		})
 	}
 
+	parkPending := false
+	if hasPark {
+		wake := clampParkWakeAtMS(nowMS, req.Park.WakeAtMS, req.Park.TTLMS, t.maxParkTTLMS)
+		muts = append(muts, Mutation{
+			Op:       OpParkBucket,
+			Pointer:  req.Park.Pointer,
+			WakeAtMS: wake,
+			NowMS:    nowMS,
+		})
+		t.pendingParkCount.Add(1)
+		parkPending = true
+		defer func() {
+			if parkPending {
+				t.pendingParkCount.Add(-1)
+			}
+		}()
+	}
+
 	if len(muts) == 0 {
 		return queue.ConfirmLeaseBatchResp{Results: results}, nil
 	}
@@ -1368,6 +1393,10 @@ func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBat
 		return queue.ConfirmLeaseBatchResp{}, err
 	}
 	s, err := t.stagePreparedBypassLocked(rec)
+	if parkPending {
+		parkPending = false
+		t.pendingParkCount.Add(-1)
+	}
 	if err != nil {
 		return queue.ConfirmLeaseBatchResp{}, err
 	}
@@ -1401,6 +1430,12 @@ func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBat
 			continue
 		}
 		results[st.inputIdx].LeaseExpiresAtMS = st.leaseExpiresAt
+	}
+	if hasPark {
+		t.telemetry.RecordPark(nowMS, req.Park.Pointer)
+		if t.cold != nil {
+			t.maybeSpillPointer(req.Park.Pointer)
+		}
 	}
 	return queue.ConfirmLeaseBatchResp{Results: results}, nil
 }

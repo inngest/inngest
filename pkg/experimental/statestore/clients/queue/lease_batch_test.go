@@ -80,7 +80,9 @@ func TestLocalBackend_ConfirmLeaseBatchAndAckLeaseBatch(t *testing.T) {
 	require.NoError(t, cResp.Results[3].Err)
 	require.Equal(t, baseMS+14_000, cResp.Results[3].LeaseExpiresAtMS)
 
-	// Ack all 4 in 1 WAL record (item 1 still holds its valid lease token).
+	// Ack all 4 in 1 WAL record: items 0,2,3 are confirmed so they succeed,
+	// while item 1 is still an unconfirmed volatile reservation and rejects
+	// per-item with ErrInvalidLease (Decision 1).
 	lsnBeforeAck := lb.Table().AppliedLSN()
 	aResp, err := lb.AckLeaseBatch(ctx, stqueue.AckLeaseBatchReq{
 		Items: []stqueue.AckLeaseReq{
@@ -93,9 +95,31 @@ func TestLocalBackend_ConfirmLeaseBatchAndAckLeaseBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, aResp.Results, 4)
 	require.Equal(t, lsnBeforeAck+1, lb.Table().AppliedLSN())
-	for i, r := range aResp.Results {
-		require.NoError(t, r.Err, "ack[%d]", i)
-	}
+	require.NoError(t, aResp.Results[0].Err, "ack[0]")
+	require.ErrorIs(t, aResp.Results[1].Err, stqueue.ErrInvalidLease, "ack[1] unconfirmed volatile lease")
+	require.NoError(t, aResp.Results[2].Err, "ack[2]")
+	require.NoError(t, aResp.Results[3].Err, "ack[3]")
+
+	// Confirm item 1 with piggybacked Park in 1 WAL record, then ack item 1.
+	lsnBeforeConfirmPark := lb.Table().AppliedLSN()
+	cpResp, err := lb.ConfirmLeaseBatch(ctx, stqueue.ConfirmLeaseBatchReq{
+		Items: []stqueue.ConfirmLeaseReq{
+			{ItemIDHash: cl.Items[1].ItemIDHash, LeaseToken: cl.Items[1].LeaseToken, LeaseTTLMS: 12_000, ClientID: "local-w1"},
+		},
+		Park: &stqueue.ConfirmLeasePark{
+			Pointer:  ptr,
+			WakeAtMS: baseMS + 15_000,
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, cpResp.Results, 1)
+	require.NoError(t, cpResp.Results[0].Err)
+	require.Equal(t, lsnBeforeConfirmPark+1, lb.Table().AppliedLSN())
+	require.NoError(t, lb.AckLease(ctx, stqueue.AckLeaseReq{
+		ItemIDHash: cl.Items[1].ItemIDHash,
+		LeaseToken: cl.Items[1].LeaseToken,
+		ClientID:   "local-w1",
+	}))
 }
 
 func TestClusterClient_NilClientBatchErrors(t *testing.T) {

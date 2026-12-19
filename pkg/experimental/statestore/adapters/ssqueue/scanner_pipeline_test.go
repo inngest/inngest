@@ -528,6 +528,7 @@ func TestScannerPipeline_BatchConstraintCheck(t *testing.T) {
 		acquireCalls int32,
 		amounts []int,
 		confirmedTokens []uint64,
+		confirmParks []*stqueue.ConfirmLeasePark,
 		dispatchedItems []queue.ProcessItem,
 		unclaimReqs []stqueue.UnclaimAndParkReq,
 		sem *auditingSemaphore,
@@ -568,6 +569,10 @@ func TestScannerPipeline_BatchConstraintCheck(t *testing.T) {
 					mu.Lock()
 					for _, it := range req.Items {
 						confirmedTokens = append(confirmedTokens, it.LeaseToken)
+					}
+					if req.Park != nil {
+						p := *req.Park
+						confirmParks = append(confirmParks, &p)
 					}
 					mu.Unlock()
 					res := make([]stqueue.ConfirmLeaseItemResult, len(req.Items))
@@ -669,12 +674,12 @@ func TestScannerPipeline_BatchConstraintCheck(t *testing.T) {
 		cm.mu.Lock()
 		amounts = append([]int(nil), cm.amounts...)
 		cm.mu.Unlock()
-		return elapsed, cm.acquireCalls.Load(), amounts, confirmedTokens, dispatchedItems, unclaimReqs, sem
+		return elapsed, cm.acquireCalls.Load(), amounts, confirmedTokens, confirmParks, dispatchedItems, unclaimReqs, sem
 	}
 
 	t.Run("32_items_with_20ms_delay_completes_in_2_batch_rpcs", func(t *testing.T) {
 		now := time.Now()
-		elapsed, calls, amounts, confirmed, dispatched, unclaims, sem := runScenario(
+		elapsed, calls, amounts, confirmed, confirmParks, dispatched, unclaims, sem := runScenario(
 			t, 32, 32, 20*time.Millisecond, now.Add(5*time.Second), now,
 		)
 
@@ -683,6 +688,7 @@ func TestScannerPipeline_BatchConstraintCheck(t *testing.T) {
 		require.Equal(t, []int{20, 12}, amounts)
 		require.Less(t, elapsed, 250*time.Millisecond, "32 items with 20ms Acquire must finish in ~40ms, not 640ms (got %v)", elapsed)
 		require.Len(t, confirmed, 32)
+		require.Empty(t, confirmParks)
 		require.Len(t, dispatched, 32)
 		require.Empty(t, unclaims)
 
@@ -703,7 +709,7 @@ func TestScannerPipeline_BatchConstraintCheck(t *testing.T) {
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 		retryAfter := now.Add(7500 * time.Millisecond)
 
-		_, calls, amounts, confirmed, dispatched, unclaims, sem := runScenario(
+		_, calls, amounts, confirmed, confirmParks, dispatched, unclaims, sem := runScenario(
 			t, 32, 11, 0, retryAfter, now,
 		)
 
@@ -719,8 +725,13 @@ func TestScannerPipeline_BatchConstraintCheck(t *testing.T) {
 			require.NotNil(t, dispatched[i].CapacityLease)
 		}
 
+		// Park is piggybacked onto ConfirmLeaseBatch (1 WAL record), and the
+		// trailing UnclaimAndPark releases the ungranted volatile tail with
+		// ParkWakeAtMS=0 (0 WAL).
+		require.Len(t, confirmParks, 1, "ConfirmLeaseBatch must piggyback exact RetryAfter park")
+		require.Equal(t, retryAfter.UnixMilli(), confirmParks[0].WakeAtMS)
 		require.Len(t, unclaims, 1, "ungranted tail must be unclaimed in 1 UnclaimAndPark RPC")
-		require.Equal(t, retryAfter.UnixMilli(), unclaims[0].ParkWakeAtMS, "UnclaimAndPark must carry exact RetryAfter")
+		require.Zero(t, unclaims[0].ParkWakeAtMS, "UnclaimAndPark tail release must not re-park after ConfirmLeaseBatch parked")
 		require.Len(t, unclaims[0].Items, 21)
 		for i, ack := range unclaims[0].Items {
 			require.Equal(t, uint64(1000+11+i+1), ack.LeaseToken)
@@ -735,7 +746,7 @@ func TestScannerPipeline_BatchConstraintCheck(t *testing.T) {
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 		retryAfter := now.Add(9 * time.Second)
 
-		_, calls, amounts, confirmed, dispatched, unclaims, sem := runScenario(
+		_, calls, amounts, confirmed, confirmParks, dispatched, unclaims, sem := runScenario(
 			t, 32, 25, 0, retryAfter, now,
 		)
 
@@ -744,8 +755,10 @@ func TestScannerPipeline_BatchConstraintCheck(t *testing.T) {
 		require.Len(t, confirmed, 25)
 		require.Len(t, dispatched, 25)
 
+		require.Len(t, confirmParks, 1)
+		require.Equal(t, retryAfter.UnixMilli(), confirmParks[0].WakeAtMS)
 		require.Len(t, unclaims, 1)
-		require.Equal(t, retryAfter.UnixMilli(), unclaims[0].ParkWakeAtMS)
+		require.Zero(t, unclaims[0].ParkWakeAtMS)
 		require.Len(t, unclaims[0].Items, 7)
 		for i, ack := range unclaims[0].Items {
 			require.Equal(t, uint64(1000+25+i+1), ack.LeaseToken)
@@ -760,13 +773,14 @@ func TestScannerPipeline_BatchConstraintCheck(t *testing.T) {
 		now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 		retryAfter := now.Add(12 * time.Second)
 
-		_, calls, amounts, confirmed, dispatched, unclaims, sem := runScenario(
+		_, calls, amounts, confirmed, confirmParks, dispatched, unclaims, sem := runScenario(
 			t, 32, 0, 0, retryAfter, now,
 		)
 
 		require.Equal(t, int32(1), calls)
 		require.Equal(t, []int{20}, amounts)
 		require.Empty(t, confirmed)
+		require.Empty(t, confirmParks)
 		require.Empty(t, dispatched)
 
 		require.Len(t, unclaims, 1)
