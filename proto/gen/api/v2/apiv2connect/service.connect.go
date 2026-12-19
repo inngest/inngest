@@ -141,8 +141,6 @@ const (
 	// V2ListInsightsEventSchemasProcedure is the fully-qualified name of the V2's
 	// ListInsightsEventSchemas RPC.
 	V2ListInsightsEventSchemasProcedure = "/api.v2.V2/ListInsightsEventSchemas"
-	// V2QueryInsightsPromptProcedure is the fully-qualified name of the V2's QueryInsightsPrompt RPC.
-	V2QueryInsightsPromptProcedure = "/api.v2.V2/QueryInsightsPrompt"
 	// V2QueryInsightsProcedure is the fully-qualified name of the V2's QueryInsights RPC.
 	V2QueryInsightsProcedure = "/api.v2.V2/QueryInsights"
 	// V2ListExperimentsProcedure is the fully-qualified name of the V2's ListExperiments RPC.
@@ -212,7 +210,6 @@ type V2Client interface {
 	InvokeFunction(context.Context, *connect.Request[v2.InvokeFunctionRequest]) (*connect.Response[v2.InvokeFunctionResponse], error)
 	ListInsightsTables(context.Context, *connect.Request[v2.ListInsightsTablesRequest]) (*connect.Response[v2.ListInsightsTablesResponse], error)
 	ListInsightsEventSchemas(context.Context, *connect.Request[v2.ListInsightsEventSchemasRequest]) (*connect.Response[v2.ListInsightsEventSchemasResponse], error)
-	QueryInsightsPrompt(context.Context, *connect.Request[v2.QueryInsightsPromptRequest]) (*connect.Response[v2.QueryInsightsPromptResponse], error)
 	QueryInsights(context.Context, *connect.Request[v2.QueryInsightsRequest]) (*connect.Response[v2.QueryInsightsResponse], error)
 	ListExperiments(context.Context, *connect.Request[v2.ListExperimentsRequest]) (*connect.Response[v2.ListExperimentsResponse], error)
 	GetExperiment(context.Context, *connect.Request[v2.GetExperimentRequest]) (*connect.Response[v2.GetExperimentResponse], error)
@@ -532,12 +529,6 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			connect.WithSchema(v2Methods.ByName("ListInsightsEventSchemas")),
 			connect.WithClientOptions(opts...),
 		),
-		queryInsightsPrompt: connect.NewClient[v2.QueryInsightsPromptRequest, v2.QueryInsightsPromptResponse](
-			httpClient,
-			baseURL+V2QueryInsightsPromptProcedure,
-			connect.WithSchema(v2Methods.ByName("QueryInsightsPrompt")),
-			connect.WithClientOptions(opts...),
-		),
 		queryInsights: connect.NewClient[v2.QueryInsightsRequest, v2.QueryInsightsResponse](
 			httpClient,
 			baseURL+V2QueryInsightsProcedure,
@@ -629,7 +620,6 @@ type v2Client struct {
 	invokeFunction             *connect.Client[v2.InvokeFunctionRequest, v2.InvokeFunctionResponse]
 	listInsightsTables         *connect.Client[v2.ListInsightsTablesRequest, v2.ListInsightsTablesResponse]
 	listInsightsEventSchemas   *connect.Client[v2.ListInsightsEventSchemasRequest, v2.ListInsightsEventSchemasResponse]
-	queryInsightsPrompt        *connect.Client[v2.QueryInsightsPromptRequest, v2.QueryInsightsPromptResponse]
 	queryInsights              *connect.Client[v2.QueryInsightsRequest, v2.QueryInsightsResponse]
 	listExperiments            *connect.Client[v2.ListExperimentsRequest, v2.ListExperimentsResponse]
 	getExperiment              *connect.Client[v2.GetExperimentRequest, v2.GetExperimentResponse]
@@ -888,11 +878,6 @@ func (c *v2Client) ListInsightsEventSchemas(ctx context.Context, req *connect.Re
 	return c.listInsightsEventSchemas.CallUnary(ctx, req)
 }
 
-// QueryInsightsPrompt calls api.v2.V2.QueryInsightsPrompt.
-func (c *v2Client) QueryInsightsPrompt(ctx context.Context, req *connect.Request[v2.QueryInsightsPromptRequest]) (*connect.Response[v2.QueryInsightsPromptResponse], error) {
-	return c.queryInsightsPrompt.CallUnary(ctx, req)
-}
-
 // QueryInsights calls api.v2.V2.QueryInsights.
 func (c *v2Client) QueryInsights(ctx context.Context, req *connect.Request[v2.QueryInsightsRequest]) (*connect.Response[v2.QueryInsightsResponse], error) {
 	return c.queryInsights.CallUnary(ctx, req)
@@ -978,7 +963,6 @@ type V2Handler interface {
 	InvokeFunction(context.Context, *connect.Request[v2.InvokeFunctionRequest]) (*connect.Response[v2.InvokeFunctionResponse], error)
 	ListInsightsTables(context.Context, *connect.Request[v2.ListInsightsTablesRequest]) (*connect.Response[v2.ListInsightsTablesResponse], error)
 	ListInsightsEventSchemas(context.Context, *connect.Request[v2.ListInsightsEventSchemasRequest]) (*connect.Response[v2.ListInsightsEventSchemasResponse], error)
-	QueryInsightsPrompt(context.Context, *connect.Request[v2.QueryInsightsPromptRequest]) (*connect.Response[v2.QueryInsightsPromptResponse], error)
 	QueryInsights(context.Context, *connect.Request[v2.QueryInsightsRequest]) (*connect.Response[v2.QueryInsightsResponse], error)
 	ListExperiments(context.Context, *connect.Request[v2.ListExperimentsRequest]) (*connect.Response[v2.ListExperimentsResponse], error)
 	GetExperiment(context.Context, *connect.Request[v2.GetExperimentRequest]) (*connect.Response[v2.GetExperimentResponse], error)
@@ -1294,12 +1278,6 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		connect.WithSchema(v2Methods.ByName("ListInsightsEventSchemas")),
 		connect.WithHandlerOptions(opts...),
 	)
-	v2QueryInsightsPromptHandler := connect.NewUnaryHandler(
-		V2QueryInsightsPromptProcedure,
-		svc.QueryInsightsPrompt,
-		connect.WithSchema(v2Methods.ByName("QueryInsightsPrompt")),
-		connect.WithHandlerOptions(opts...),
-	)
 	v2QueryInsightsHandler := connect.NewUnaryHandler(
 		V2QueryInsightsProcedure,
 		svc.QueryInsights,
@@ -1438,8 +1416,6 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2ListInsightsTablesHandler.ServeHTTP(w, r)
 		case V2ListInsightsEventSchemasProcedure:
 			v2ListInsightsEventSchemasHandler.ServeHTTP(w, r)
-		case V2QueryInsightsPromptProcedure:
-			v2QueryInsightsPromptHandler.ServeHTTP(w, r)
 		case V2QueryInsightsProcedure:
 			v2QueryInsightsHandler.ServeHTTP(w, r)
 		case V2ListExperimentsProcedure:
@@ -1659,10 +1635,6 @@ func (UnimplementedV2Handler) ListInsightsTables(context.Context, *connect.Reque
 
 func (UnimplementedV2Handler) ListInsightsEventSchemas(context.Context, *connect.Request[v2.ListInsightsEventSchemasRequest]) (*connect.Response[v2.ListInsightsEventSchemasResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.ListInsightsEventSchemas is not implemented"))
-}
-
-func (UnimplementedV2Handler) QueryInsightsPrompt(context.Context, *connect.Request[v2.QueryInsightsPromptRequest]) (*connect.Response[v2.QueryInsightsPromptResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.QueryInsightsPrompt is not implemented"))
 }
 
 func (UnimplementedV2Handler) QueryInsights(context.Context, *connect.Request[v2.QueryInsightsRequest]) (*connect.Response[v2.QueryInsightsResponse], error) {

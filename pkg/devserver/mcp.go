@@ -142,7 +142,6 @@ var unsupportedDevServerMCPMethods = map[string]struct{}{
 	"ListWebhooks":               {},
 	"PatchEnv":                   {},
 	"QueryInsights":              {},
-	"QueryInsightsPrompt":        {},
 	"ReadSandboxFile":            {},
 	"SendEvent":                  {},
 	"SignalSandboxProcess":       {},
