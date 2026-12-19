@@ -74,6 +74,10 @@ const (
 	coldIdxTargetFileSizeBase        = 4 << 20
 	coldIdxL0CompactionConcurrency   = 6
 	coldIdxCompactionDebtConcurrency = 128 << 20
+	// coldIdxMaxTrackedEpochs bounds in-memory per-epoch write-kind tracking
+	// maps if checkpoints pause under heavy retirement churn; exceeding the cap
+	// conservatively advances trackedEpochFloor to maxWrittenEpoch.
+	coldIdxMaxTrackedEpochs = 256
 
 	coldIdxPrefixPendingFin      byte = 'f' // 0x66
 	coldIdxPrefixGroup           byte = 'g' // 0x67
@@ -264,12 +268,19 @@ type PebbleColdIndex struct {
 	queueValBuf      []byte
 	runValBuf        []byte
 	closed           bool
-	maxWrittenEpoch  uint64
-	committedEpoch   uint64
-	formatVersion    uint8
-	scrubSealedEpoch uint64
-	writeSeq         uint64
-	flushedSeq       uint64
+	maxWrittenEpoch   uint64
+	committedEpoch    uint64
+	formatVersion     uint8
+	scrubSealedEpoch  uint64
+	writeSeq          uint64
+	flushedSeq        uint64
+	// Epoch-scoped tracking for 'i'/'g' write kinds above trackedEpochFloor.
+	// Any epoch <= trackedEpochFloor conservatively falls back to Pebble Get
+	// checks; epochs > trackedEpochFloor only hit Pebble when a conflicting
+	// write kind actually occurred at that epoch.
+	trackedEpochFloor uint64
+	itemLiveEpochs    map[uint64]struct{}
+	itemDeleteEpochs  map[uint64]struct{}
 
 	installing      bool
 	installDraining bool
@@ -345,6 +356,7 @@ func OpenPebbleColdIndex(opts PebbleColdIndexOptions) (*PebbleColdIndex, error) 
 	p.committedEpoch = commEp
 	p.formatVersion = fmtVer
 	p.scrubSealedEpoch = sealedEp
+	p.resetEpochTrackingLocked(maxEp)
 	p.maxWrittenEpochAtomic.Store(maxEp)
 	p.snap.RotateInstanceID()
 	return p, nil
@@ -437,19 +449,24 @@ func (p *PebbleColdIndex) openDB(mustExist bool) (*pebble.DB, uint64, uint64, ui
 	po.Experimental.L0CompactionConcurrency = coldIdxL0CompactionConcurrency
 	po.Experimental.CompactionDebtConcurrency = coldIdxCompactionDebtConcurrency
 	po.TargetFileSizes[0] = coldIdxTargetFileSizeBase
-	// ColdIndex keys are random 16-byte hashes with small fixed binary values,
-	// so disabling Snappy across all levels eliminates compression CPU and
-	// allocation overhead while keeping 10-bit prefix Bloom filters on L0..L6.
-	// Note: 'q' shallow cold FIFO entries store user payloads and trade slightly
-	// larger SST size for eliminating Snappy CPU/allocs on the dominant
-	// random-hash metadata workload.
+	// ColdIndex hot levels (L0..L4) store high-churn short-lived random 16-byte
+	// hash keys that are frequently rewritten and deleted before ever reaching
+	// the bottom of the LSM tree, so disabling Snappy on L0..L4 eliminates hot
+	// flush/compaction CPU and allocation overhead. L5..L6 keep Snappy to
+	// compress long-lived far-future items and 'q' shallow cold FIFO user
+	// payloads while retaining 10-bit prefix Bloom filters across all L0..L6.
 	filterPolicy := bloom.FilterPolicy(coldIdxBloomBitsPerKey)
 	noCompression := func() *sstable.CompressionProfile { return sstable.NoCompression }
+	snappyCompression := func() *sstable.CompressionProfile { return sstable.SnappyCompression }
 	for i := range po.Levels {
 		po.Levels[i].BlockSize = coldIdxDataBlockBytes
 		po.Levels[i].IndexBlockSize = coldIdxIndexBlockBytes
 		po.Levels[i].FilterPolicy = filterPolicy
-		po.Levels[i].Compression = noCompression
+		if i < 5 {
+			po.Levels[i].Compression = noCompression
+		} else {
+			po.Levels[i].Compression = snappyCompression
+		}
 	}
 
 	db, err := p.opts.Compactions.Open(p.opts.Dir, po)
@@ -515,6 +532,7 @@ func (p *PebbleColdIndex) Quarantine(lsn uint64, now time.Time, level slog.Level
 	p.committedEpoch = 0
 	p.formatVersion = coldIdxFormatV1
 	p.scrubSealedEpoch = 0
+	p.resetEpochTrackingLocked(0)
 	p.maxWrittenEpochAtomic.Store(0)
 	p.writeSeq = 0
 	p.flushedSeq = 0
@@ -690,6 +708,124 @@ func (p *PebbleColdIndex) checkWritableEpochLocked(epoch uint64) error {
 	return nil
 }
 
+func (p *PebbleColdIndex) resetEpochTrackingLocked(floor uint64) {
+	p.trackedEpochFloor = floor
+	p.itemLiveEpochs = nil
+	p.itemDeleteEpochs = nil
+}
+
+func (p *PebbleColdIndex) pruneEpochTrackingLocked(committedEpoch uint64) {
+	if committedEpoch <= p.trackedEpochFloor {
+		return
+	}
+	p.trackedEpochFloor = committedEpoch
+	for ep := range p.itemLiveEpochs {
+		if ep <= committedEpoch {
+			delete(p.itemLiveEpochs, ep)
+		}
+	}
+	if len(p.itemLiveEpochs) == 0 {
+		p.itemLiveEpochs = nil
+	}
+	for ep := range p.itemDeleteEpochs {
+		if ep <= committedEpoch {
+			delete(p.itemDeleteEpochs, ep)
+		}
+	}
+	if len(p.itemDeleteEpochs) == 0 {
+		p.itemDeleteEpochs = nil
+	}
+}
+
+func (p *PebbleColdIndex) capEpochTrackingLocked(newEpoch uint64) {
+	if len(p.itemLiveEpochs)+len(p.itemDeleteEpochs) < coldIdxMaxTrackedEpochs {
+		return
+	}
+	// Conservatively fold all epochs strictly below newEpoch (up to maxWrittenEpoch)
+	// into trackedEpochFloor and drop map backing arrays so memory stays bounded
+	// even if checkpoints are paused.
+	floor := p.maxWrittenEpoch
+	if newEpoch > 0 && newEpoch-1 < floor {
+		floor = newEpoch - 1
+	}
+	if floor > p.trackedEpochFloor {
+		p.trackedEpochFloor = floor
+	}
+	// Reallocate small maps containing only any entries strictly above floor.
+	var live, del map[uint64]struct{}
+	for ep := range p.itemLiveEpochs {
+		if ep > p.trackedEpochFloor {
+			if live == nil {
+				live = make(map[uint64]struct{}, 4)
+			}
+			live[ep] = struct{}{}
+		}
+	}
+	for ep := range p.itemDeleteEpochs {
+		if ep > p.trackedEpochFloor {
+			if del == nil {
+				del = make(map[uint64]struct{}, 4)
+			}
+			del[ep] = struct{}{}
+		}
+	}
+	p.itemLiveEpochs = live
+	p.itemDeleteEpochs = del
+}
+
+func (p *PebbleColdIndex) hasExistingItemDeleteAtEpochLocked(epoch uint64) bool {
+	if epoch <= p.trackedEpochFloor {
+		return epoch <= p.maxWrittenEpoch
+	}
+	_, ok := p.itemDeleteEpochs[epoch]
+	return ok
+}
+
+func (p *PebbleColdIndex) hasExistingItemAnyAtEpochLocked(epoch uint64) bool {
+	if epoch <= p.trackedEpochFloor {
+		return epoch <= p.maxWrittenEpoch
+	}
+	if _, ok := p.itemLiveEpochs[epoch]; ok {
+		return true
+	}
+	_, ok := p.itemDeleteEpochs[epoch]
+	return ok
+}
+
+func (p *PebbleColdIndex) recordItemLiveEpochLocked(epoch uint64) {
+	if epoch <= p.trackedEpochFloor {
+		return
+	}
+	if _, exists := p.itemLiveEpochs[epoch]; exists {
+		return
+	}
+	p.capEpochTrackingLocked(epoch)
+	if epoch <= p.trackedEpochFloor {
+		return
+	}
+	if p.itemLiveEpochs == nil {
+		p.itemLiveEpochs = make(map[uint64]struct{}, 4)
+	}
+	p.itemLiveEpochs[epoch] = struct{}{}
+}
+
+func (p *PebbleColdIndex) recordItemDeleteEpochLocked(epoch uint64) {
+	if epoch <= p.trackedEpochFloor {
+		return
+	}
+	if _, exists := p.itemDeleteEpochs[epoch]; exists {
+		return
+	}
+	p.capEpochTrackingLocked(epoch)
+	if epoch <= p.trackedEpochFloor {
+		return
+	}
+	if p.itemDeleteEpochs == nil {
+		p.itemDeleteEpochs = make(map[uint64]struct{}, 4)
+	}
+	p.itemDeleteEpochs[epoch] = struct{}{}
+}
+
 // PutBatch writes 'i' and 'g' records for entries under spillEpoch and bumps
 // MaxWrittenEpoch in 'm' within a single un-synced Pebble batch.
 func (p *PebbleColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) error {
@@ -728,9 +864,12 @@ func (p *PebbleColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) 
 			p.itemValBuf = nil
 		}
 	}()
-	// Since every write updates MaxWrittenEpoch in the same atomic Pebble batch,
-	// no record can already exist at spillEpoch when spillEpoch > p.maxWrittenEpoch.
-	checkExistingSameEpoch := spillEpoch <= p.maxWrittenEpoch
+	// PutBatch only needs to guard against overwriting an existing delete marker
+	// at spillEpoch. Table reuses currentSpillEpoch across consecutive PutBatch
+	// calls while MarkDeleted allocates a fresh retireEpoch, so tracking which
+	// epochs > trackedEpochFloor received delete markers avoids 2x Pebble Get
+	// reads per spilled item on the hot path.
+	checkExistingSameEpoch := p.hasExistingItemDeleteAtEpochLocked(spillEpoch)
 
 	for i := range entries {
 		e := entries[i]
@@ -772,6 +911,7 @@ func (p *PebbleColdIndex) PutBatch(spillEpoch uint64, entries []ColdIndexEntry) 
 	if err := p.db.Apply(b, pebble.NoSync); err != nil {
 		return err
 	}
+	p.recordItemLiveEpochLocked(spillEpoch)
 	if newMax != p.maxWrittenEpoch {
 		p.maxWrittenEpoch = newMax
 		p.maxWrittenEpochAtomic.Store(newMax)
@@ -814,7 +954,7 @@ func (p *PebbleColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDelete
 			p.itemValBuf = nil
 		}
 	}()
-	checkExistingSameEpoch := retireEpoch <= p.maxWrittenEpoch
+	checkExistingSameEpoch := p.hasExistingItemAnyAtEpochLocked(retireEpoch)
 
 	for i := range itemMarkers {
 		im := itemMarkers[i]
@@ -880,6 +1020,7 @@ func (p *PebbleColdIndex) MarkDeleted(retireEpoch uint64, keys []ColdIndexDelete
 	if err := p.db.Apply(b, pebble.NoSync); err != nil {
 		return err
 	}
+	p.recordItemDeleteEpochLocked(retireEpoch)
 	if newMax != p.maxWrittenEpoch {
 		p.maxWrittenEpoch = newMax
 		p.maxWrittenEpochAtomic.Store(newMax)
@@ -2190,6 +2331,7 @@ func (p *PebbleColdIndex) RecordCommittedEpoch(committedEpoch uint64) error {
 		return err
 	}
 	p.committedEpoch = committedEpoch
+	p.pruneEpochTrackingLocked(committedEpoch)
 	p.writeSeq++
 	return nil
 }
@@ -2589,6 +2731,7 @@ func (p *PebbleColdIndex) WipeForInstall() error {
 	p.committedEpoch = 0
 	p.formatVersion = coldIdxFormatV1
 	p.scrubSealedEpoch = 0
+	p.resetEpochTrackingLocked(0)
 	p.maxWrittenEpochAtomic.Store(0)
 	p.writeSeq = 0
 	p.flushedSeq = 0
@@ -2742,6 +2885,7 @@ func (p *PebbleColdIndex) CommitSnapshotInstall() error {
 	p.committedEpoch = commEp
 	p.formatVersion = fmtVer
 	p.scrubSealedEpoch = sealedEp
+	p.resetEpochTrackingLocked(maxEp)
 	p.maxWrittenEpochAtomic.Store(maxEp)
 	p.writeSeq = 0
 	p.flushedSeq = 0

@@ -19,9 +19,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels verifies that every
-// SSTable written by PebbleColdIndex (both L0 flushes and compacted L6 tables)
-// uses NoCompression and retains 10-bit prefix Bloom filters.
+// TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels verifies that hot
+// levels (L0..L4) use NoCompression, deep levels (L5..L6) use Snappy, and
+// every SSTable retains 10-bit prefix Bloom filters.
 func TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels(t *testing.T) {
 	ctx := context.Background()
 	fs := vfs.NewMem()
@@ -38,15 +38,19 @@ func TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = idx.Close() }()
 
-	// Write epoch 1..4, flush, and compact all the way down to L6.
+	// Write two overlapping flushed L0 tables (including compressible 'q'
+	// shallow FIFO payloads) so db.Compact performs a real merge-rewrite into
+	// L6 rather than a zero-rewrite move-compaction of a single L0 file.
 	for ep := uint64(1); ep <= 4; ep++ {
 		batch := make([]ColdIndexEntry, 256)
 		for i := range batch {
 			batch[i] = makeBenchColdEntry(ep*1000 + uint64(i))
 		}
 		require.NoError(t, idx.PutBatch(ep, batch))
+		if ep == 2 || ep == 4 {
+			require.NoError(t, idx.Flush(ctx))
+		}
 	}
-	require.NoError(t, idx.Flush(ctx))
 	require.NoError(t, idx.db.Compact(ctx, []byte{0x00}, []byte{0xff}, false))
 
 	// Write epoch 5 and flush so L0 also holds a fresh SSTable alongside L6.
@@ -65,6 +69,8 @@ func TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels(t *testing.T) {
 	require.NoError(t, err)
 	wantFilter := bloom.FilterPolicy(coldIdxBloomBitsPerKey).Name()
 	sstCount := 0
+	noCompCount := 0
+	snappyCount := 0
 	roOpts := &pebble.Options{Comparer: coldIndexComparer}
 	roOpts.EnsureDefaults()
 	readerOpts := roOpts.MakeReaderOptions()
@@ -83,14 +89,23 @@ func TestPebbleColdIndex_NoCompressionAndBloomAcrossLevels(t *testing.T) {
 
 		props, propErr := reader.ReadPropertiesBlock(ctx, nil)
 		require.NoError(t, propErr)
-		require.Equal(t, "NoCompression", props.CompressionName, "SST %s should use NoCompression (stats=%q)", name, props.CompressionStats)
-		require.True(t, strings.HasPrefix(props.CompressionStats, "NoCompression:"), "SST %s stats=%q", name, props.CompressionStats)
-		require.NotContains(t, props.CompressionStats, "Snappy", "SST %s must not use Snappy", name)
+		switch props.CompressionName {
+		case "NoCompression":
+			noCompCount++
+			require.True(t, strings.HasPrefix(props.CompressionStats, "NoCompression:"), "SST %s stats=%q", name, props.CompressionStats)
+		case "Snappy":
+			snappyCount++
+			require.Contains(t, props.CompressionStats, "Snappy", "SST %s stats=%q", name, props.CompressionStats)
+		default:
+			t.Fatalf("unexpected compression %q on SST %s (stats=%q)", props.CompressionName, name, props.CompressionStats)
+		}
 		require.Equal(t, wantFilter, props.FilterPolicyName, "SST %s missing Bloom filter policy", name)
 		require.Positive(t, props.FilterSize, "SST %s has empty Bloom filter", name)
 		require.NoError(t, reader.Close())
 	}
 	require.GreaterOrEqual(t, sstCount, 2, "expected SSTables across both L0 and L6")
+	require.Positive(t, noCompCount, "expected hot L0 SSTable to use NoCompression")
+	require.Positive(t, snappyCount, "expected compacted L6 SSTable to use Snappy")
 
 	// Query missing keys and verify prefix Bloom filters actively reject misses
 	// across L0 and L6.
@@ -377,4 +392,184 @@ func TestPebbleColdIndex_DeleteKeysConcurrentReadersAndWriters(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 	require.NoError(t, first)
+}
+
+// TestPebbleColdIndex_SameEpochSkipReadAndCollisionSafety verifies that
+// epoch-scoped write-kind tracking lets repeated PutBatch calls at the same
+// spillEpoch skip Pebble pre-read checks (0 Filter/Block reads), while still
+// rejecting live/delete collisions, merging duplicate MarkDeleted retries,
+// pruning cleanly on RecordCommittedEpoch, and falling back conservatively
+// across reopens.
+func TestPebbleColdIndex_SameEpochSkipReadAndCollisionSafety(t *testing.T) {
+	ctx := context.Background()
+	fs := vfs.NewMem()
+	cache := pebble.NewCache(16 << 20)
+	defer cache.Unref()
+
+	const dir = "/coldidx-same-epoch"
+	idx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           dir,
+		FS:            fs,
+		Cache:         cache,
+		MemTableBytes: 2 << 20,
+	})
+	require.NoError(t, err)
+
+	// Seed and flush an earlier epoch so SSTs exist on disk.
+	seed := make([]ColdIndexEntry, 128)
+	for i := range seed {
+		seed[i] = makeBenchColdEntry(uint64(i + 1))
+	}
+	require.NoError(t, idx.PutBatch(1, seed))
+	require.NoError(t, idx.Flush(ctx))
+
+	// Repeated PutBatch calls at spillEpoch=2 must NOT trigger any Pebble
+	// Filter/Table point lookups (hasExistingItemDeleteAtEpochLocked(2)==false).
+	eA := makeBenchColdEntry(5001)
+	eB := makeBenchColdEntry(5002)
+	eC := makeBenchColdEntry(5003)
+	require.NoError(t, idx.PutBatch(2, []ColdIndexEntry{eA}))
+	require.NoError(t, idx.Flush(ctx))
+
+	before := idx.db.Metrics()
+	require.NoError(t, idx.PutBatch(2, []ColdIndexEntry{eB, eC}))
+	after := idx.db.Metrics()
+	require.Equal(t, before.Filter.Hits, after.Filter.Hits, "repeated PutBatch at same epoch must not perform Pebble point lookups")
+	require.Equal(t, before.Filter.Misses, after.Filter.Misses, "repeated PutBatch at same epoch must not perform Pebble point lookups")
+
+	// MarkDeleted at epoch 2 for an existing live item MUST still reject!
+	err = idx.MarkDeleted(2, []ColdIndexDeleteKey{{
+		ItemIDHash: eA.ItemIDHash,
+		GroupID:    eA.GroupID,
+		MaxMutLSN:  eA.MutLSN,
+	}})
+	require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+
+	// MarkDeleted at fresh epoch 3 with MaxMutLSN=0 (delete-all), then PutBatch
+	// at epoch 3 for that same key MUST reject! Also verify positive control:
+	// writing an unrelated key at epoch 3 DOES perform Pebble filter probes
+	// because epoch 3 has delete markers.
+	require.NoError(t, idx.MarkDeleted(3, []ColdIndexDeleteKey{{
+		ItemIDHash: eA.ItemIDHash,
+		GroupID:    eA.GroupID,
+		MaxMutLSN:  0,
+	}}))
+	require.NoError(t, idx.Flush(ctx))
+	posBefore := idx.db.Metrics()
+	require.NoError(t, idx.PutBatch(3, []ColdIndexEntry{makeBenchColdEntry(5999)}))
+	posAfter := idx.db.Metrics()
+	require.Greater(t, (posAfter.Filter.Hits+posAfter.Filter.Misses)-(posBefore.Filter.Hits+posBefore.Filter.Misses), int64(0),
+		"positive control: PutBatch at an epoch with delete markers must probe Pebble")
+
+	err = idx.PutBatch(3, []ColdIndexEntry{eA})
+	require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+
+	// Second MarkDeleted at epoch 3 with narrower MaxMutLSN=50 (< eA.MutLSN)
+	// MUST merge with existing 0 (delete-all wins over 50; a blind overwrite
+	// would make eA visible again!).
+	require.NoError(t, idx.MarkDeleted(3, []ColdIndexDeleteKey{{
+		ItemIDHash: eA.ItemIDHash,
+		GroupID:    eA.GroupID,
+		MaxMutLSN:  50,
+	}}))
+	_, found, gErr := idx.GetItem(eA.ItemIDHash, 3, nil)
+	require.NoError(t, gErr)
+	require.False(t, found)
+
+	// WriteSpillBatch live write at epoch 3 for deleted key MUST reject;
+	// retire at epoch 2 for live key MUST reject.
+	err = idx.WriteSpillBatch(3, ColdSpillBatch{Items: []ColdIndexEntry{eA}})
+	require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+	err = idx.WriteSpillBatch(2, ColdSpillBatch{RetireItemKeys: []ColdIndexDeleteKey{{
+		ItemIDHash: eB.ItemIDHash,
+		GroupID:    eB.GroupID,
+		MaxMutLSN:  eB.MutLSN,
+	}}})
+	require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+
+	// WriteSpillBatch with disjoint Items and RetireItemKeys at fresh epoch 4
+	// succeeds and records BOTH live and delete tracking for epoch 4.
+	eX := makeBenchColdEntry(5101)
+	eY := makeBenchColdEntry(5102)
+	require.NoError(t, idx.WriteSpillBatch(4, ColdSpillBatch{
+		Items:          []ColdIndexEntry{eX},
+		RetireItemKeys: []ColdIndexDeleteKey{{ItemIDHash: eY.ItemIDHash, GroupID: eY.GroupID, MaxMutLSN: 0}},
+	}))
+	require.ErrorIs(t, idx.PutBatch(4, []ColdIndexEntry{eY}), ErrColdIndexInvalidArg)
+	require.ErrorIs(t, idx.MarkDeleted(4, []ColdIndexDeleteKey{{ItemIDHash: eX.ItemIDHash, GroupID: eX.GroupID, MaxMutLSN: eX.MutLSN}}), ErrColdIndexInvalidArg)
+
+	// Partial prune via RecordCommittedEpoch(3): epochs <= 3 clear while
+	// uncommitted epoch 4 stays tracked.
+	require.NoError(t, idx.RecordCommittedEpoch(3))
+	idx.mu.RLock()
+	require.Equal(t, uint64(3), idx.trackedEpochFloor)
+	require.Contains(t, idx.itemLiveEpochs, uint64(4))
+	require.Contains(t, idx.itemDeleteEpochs, uint64(4))
+	require.NotContains(t, idx.itemLiveEpochs, uint64(2))
+	require.NotContains(t, idx.itemDeleteEpochs, uint64(3))
+	idx.mu.RUnlock()
+
+	// Full prune via RecordCommittedEpoch(4): maps are nil'd out to release
+	// Go map backing arrays, yet writing back at epoch <= 4 still conservatively
+	// checks Pebble and rejects collisions!
+	require.NoError(t, idx.RecordCommittedEpoch(4))
+	idx.mu.RLock()
+	require.Nil(t, idx.itemLiveEpochs)
+	require.Nil(t, idx.itemDeleteEpochs)
+	require.Equal(t, uint64(4), idx.trackedEpochFloor)
+	idx.mu.RUnlock()
+
+	err = idx.PutBatch(3, []ColdIndexEntry{eA})
+	require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+	err = idx.MarkDeleted(2, []ColdIndexDeleteKey{{
+		ItemIDHash: eB.ItemIDHash,
+		GroupID:    eB.GroupID,
+		MaxMutLSN:  eB.MutLSN,
+	}})
+	require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+
+	// Hard cap: writing > coldIdxMaxTrackedEpochs distinct epochs without
+	// RecordCommittedEpoch bounds map size by advancing trackedEpochFloor.
+	for ep := uint64(10); ep < 10+coldIdxMaxTrackedEpochs+50; ep++ {
+		require.NoError(t, idx.PutBatch(ep, []ColdIndexEntry{makeBenchColdEntry(10000 + ep)}))
+	}
+	idx.mu.RLock()
+	require.LessOrEqual(t, len(idx.itemLiveEpochs)+len(idx.itemDeleteEpochs), coldIdxMaxTrackedEpochs)
+	require.Greater(t, idx.trackedEpochFloor, uint64(10))
+	maxEp := idx.maxWrittenEpoch
+	idx.mu.RUnlock()
+
+	// Reopen DB: trackedEpochFloor initializes to maxWrittenEpoch, so
+	// post-reopen writes at epoch <= maxEp conservatively reject collisions while
+	// fresh epoch maxEp+1 repeated PutBatch / WriteSpillBatch calls skip Pebble lookups.
+	require.NoError(t, idx.Flush(ctx))
+	require.NoError(t, idx.Close())
+
+	idx2, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
+		Dir:           dir,
+		FS:            fs,
+		Cache:         cache,
+		MemTableBytes: 2 << 20,
+	})
+	require.NoError(t, err)
+	defer func() { _ = idx2.Close() }()
+
+	err = idx2.PutBatch(3, []ColdIndexEntry{eA})
+	require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+	err = idx2.MarkDeleted(2, []ColdIndexDeleteKey{{
+		ItemIDHash: eB.ItemIDHash,
+		GroupID:    eB.GroupID,
+		MaxMutLSN:  eB.MutLSN,
+	}})
+	require.ErrorIs(t, err, ErrColdIndexInvalidArg)
+
+	freshEp := maxEp + 1
+	require.NoError(t, idx2.PutBatch(freshEp, []ColdIndexEntry{makeBenchColdEntry(6001)}))
+	require.NoError(t, idx2.Flush(ctx))
+	before2 := idx2.db.Metrics()
+	require.NoError(t, idx2.PutBatch(freshEp, []ColdIndexEntry{makeBenchColdEntry(6002)}))
+	require.NoError(t, idx2.WriteSpillBatch(freshEp, ColdSpillBatch{Items: []ColdIndexEntry{makeBenchColdEntry(6003)}}))
+	after2 := idx2.db.Metrics()
+	require.Equal(t, before2.Filter.Hits, after2.Filter.Hits)
+	require.Equal(t, before2.Filter.Misses, after2.Filter.Misses)
 }

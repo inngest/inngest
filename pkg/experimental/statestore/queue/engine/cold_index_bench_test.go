@@ -104,6 +104,45 @@ func BenchmarkColdIndexV1_PutBatch(b *testing.B) {
 	}
 }
 
+// BenchmarkColdIndexV1_PutBatchSameEpoch measures repeated PutBatch writes at a
+// reused spillEpoch (matching production asyncSpillWorker bursts between
+// MarkDeleted retirements) against an existing flushed Pebble DB.
+func BenchmarkColdIndexV1_PutBatchSameEpoch(b *testing.B) {
+	for _, batchSize := range []int{16, 128} {
+		b.Run(fmt.Sprintf("PebbleMemFS/n=%d", batchSize), func(b *testing.B) {
+			idx, _ := openBenchPebbleMemFS(b)
+			seed := make([]ColdIndexEntry, 4096)
+			for i := range seed {
+				seed[i] = makeBenchColdEntry(uint64(i + 1))
+			}
+			if err := idx.PutBatch(1, seed); err != nil {
+				b.Fatalf("PutBatch seed: %v", err)
+			}
+			if err := idx.Flush(context.Background()); err != nil {
+				b.Fatalf("Flush: %v", err)
+			}
+			// Prime epoch 2 once so spillEpoch == maxWrittenEpoch on every op.
+			if err := idx.PutBatch(2, []ColdIndexEntry{makeBenchColdEntry(10000)}); err != nil {
+				b.Fatalf("PutBatch prime: %v", err)
+			}
+			entries := make([]ColdIndexEntry, batchSize)
+			var seq uint64 = 10000
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				for j := range entries {
+					seq++
+					entries[j] = makeBenchColdEntry(seq)
+				}
+				if err := idx.PutBatch(2, entries); err != nil {
+					b.Fatalf("PutBatch: %v", err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkColdIndexV1_MarkDeleted measures v1 MarkDeleted latency at advancing
 // retire epochs against an existing flushed Pebble DB.
 func BenchmarkColdIndexV1_MarkDeleted(b *testing.B) {

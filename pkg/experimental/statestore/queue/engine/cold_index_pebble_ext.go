@@ -484,7 +484,12 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 
 	// Since every write updates MaxWrittenEpoch in the same atomic Pebble batch,
 	// no record can already exist at spillEpoch when spillEpoch > p.maxWrittenEpoch.
+	// For 'i'/'g' records, narrow the Pebble pre-read check using epoch-scoped
+	// write-kind tracking so repeated PutBatch/WriteSpillBatch writes at the
+	// same spillEpoch skip 2x Pebble Get per item when no delete marker exists.
 	checkExistingSameEpoch := spillEpoch <= p.maxWrittenEpoch
+	checkExistingItemDelete := p.hasExistingItemDeleteAtEpochLocked(spillEpoch)
+	checkExistingItemAny := p.hasExistingItemAnyAtEpochLocked(spillEpoch)
 
 	// 1. Live 'i' & 'g' records (reject colliding with an existing delete marker at spillEpoch).
 	for i := range batch.Items {
@@ -492,7 +497,7 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 		e.deleted = false
 		encodeColdIdxItemKey(&itemKeyBuf, e.ItemIDHash, spillEpoch)
 		encodeColdIdxGroupKey(&groupKeyBuf, e.GroupID, e.ItemIDHash, spillEpoch)
-		if checkExistingSameEpoch {
+		if checkExistingItemDelete {
 			if exists, isDel, _, gErr := p.inspectExistingItemOrGroupLocked(itemKeyBuf[:], false); gErr != nil {
 				return gErr
 			} else if exists && isDel {
@@ -518,7 +523,7 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 	for i := range itemMarkers {
 		im := itemMarkers[i]
 		encodeColdIdxItemKey(&itemKeyBuf, im.ItemIDHash, spillEpoch)
-		if checkExistingSameEpoch {
+		if checkExistingItemAny {
 			if exists, isDel, existingMut, gErr := p.inspectExistingItemOrGroupLocked(itemKeyBuf[:], false); gErr != nil {
 				return gErr
 			} else if exists {
@@ -543,7 +548,7 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 	for i := range groupMarkers {
 		gm := groupMarkers[i]
 		encodeColdIdxGroupKey(&groupKeyBuf, gm.GroupID, gm.ItemIDHash, spillEpoch)
-		if checkExistingSameEpoch {
+		if checkExistingItemAny {
 			if exists, isDel, existingMut, gErr := p.inspectExistingItemOrGroupLocked(groupKeyBuf[:], true); gErr != nil {
 				return gErr
 			} else if exists {
@@ -757,6 +762,12 @@ func (p *PebbleColdIndex) WriteSpillBatch(spillEpoch uint64, batch ColdSpillBatc
 
 	if err := p.db.Apply(b, pebble.NoSync); err != nil {
 		return err
+	}
+	if len(batch.Items) > 0 {
+		p.recordItemLiveEpochLocked(spillEpoch)
+	}
+	if len(itemMarkers) > 0 || len(groupMarkers) > 0 {
+		p.recordItemDeleteEpochLocked(spillEpoch)
 	}
 	if newMax != p.maxWrittenEpoch {
 		p.maxWrittenEpoch = newMax
@@ -2777,6 +2788,7 @@ func (p *PebbleColdIndex) RecordCheckpointCut(binding ColdCheckpointCutBinding) 
 	}
 	p.batch.Reset()
 	p.committedEpoch = newCommitted
+	p.pruneEpochTrackingLocked(newCommitted)
 	p.formatVersion = coldIdxFormatV1
 	p.writeSeq++
 	return nil
