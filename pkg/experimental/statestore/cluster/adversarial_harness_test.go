@@ -1410,29 +1410,6 @@ func discoverAdversarialPoints(t *testing.T, op func() error) []string {
 	return slices.Clone(seen)
 }
 
-// queueAdvReadWaitsAt lists the pauses where PeekPointer waits for the paused
-// operation.  at every other point the read must finish while the operation
-// is paused.  a listed read that finishes while paused fails the case, so the
-// entry is removed when the wait goes away.
-var queueAdvReadWaitsAt = map[string]string{
-	"queue.enqueue.before_stage": "Enqueue keeps the stripe lock from before_stripe through staging, " +
-		"and PeekPointer takes the same stripe lock",
-	"enqueue/shard.stage.before_wal": "Enqueue calls log.Stage with the stripe locked, " +
-		"and PeekPointer takes the same stripe lock",
-	"enqueue/shard.stage.after_wal": "Enqueue calls log.Stage with the stripe locked, " +
-		"and PeekPointer takes the same stripe lock",
-	"claim/shard.op.before_pin": "ClaimBatch calls log.Stage with the stripe locked, " +
-		"and PeekPointer takes the same stripe lock",
-	"claim/shard.stage.before_wal": "ClaimBatch calls log.Stage with the stripe locked, " +
-		"and PeekPointer takes the same stripe lock",
-	"claim/shard.stage.after_wal": "ClaimBatch calls log.Stage with the stripe locked, " +
-		"and PeekPointer takes the same stripe lock",
-	"queue.checkpoint.after_capture": "the checkpoint keeps coldGateMu locked through the cold block flush, " +
-		"and PeekPointer on a pointer with cold items takes coldGateMu",
-	"coldqueue.checkpoint.before_commit_footer": "the checkpoint keeps coldGateMu locked through the checkpoint file write, " +
-		"and PeekPointer on a pointer with cold items takes coldGateMu",
-}
-
 var adversarialAllFaultClasses = []adversarialErrorClass{
 	advErrNone,
 	advErrCallerValidation,
@@ -1470,16 +1447,16 @@ func runQueueAllPointsMatrix(t *testing.T) {
 func runQueueAllPointsCase(t *testing.T, f *queueAdvFixture, op queueAdvOp, point string, fc adversarialErrorClass, fence bool) {
 	ctx := context.Background()
 	readOp := fc != advErrCallerValidation && !fence
-	waitReason, readWaits := queueAdvReadWaitsAt[op.name+"/"+point]
-	if !readWaits {
-		waitReason, readWaits = queueAdvReadWaitsAt[point]
-	}
-	readWaits = readWaits && readOp
+	// PeekPointer needs coldGateMu until the cold blocks are flushed.
+	// Fence drains stageMu, which the writer holds while it runs the hook.
+	readWaits := readOp && point == "queue.checkpoint.after_capture"
+	fenceWaits := fence && point == "shard.stage.before_hook"
+	expectWait := readWaits || fenceWaits
 	res := runAdversarialPointInterleaving(t, adversarialInterleavingSpec{
 		Name:                          fmt.Sprintf("queue-%s-%s-%s", op.name, point, fc),
 		TargetPoint:                   point,
 		FaultClass:                    fc,
-		AllowConcurrentWaitForPrimary: readWaits,
+		AllowConcurrentWaitForPrimary: expectWait,
 		PrimaryOp: func(ctx context.Context) error {
 			return op.run(ctx, f)
 		},
@@ -1510,12 +1487,7 @@ func runQueueAllPointsCase(t *testing.T, f *queueAdvFixture, op queueAdvOp, poin
 			}
 		},
 	})
-	if readWaits {
-		require.False(t, res.ConcurrentRanWhilePaused,
-			"PeekPointer finished while paused at %s.  remove the queueAdvReadWaitsAt entry (%s)", point, waitReason)
-	} else {
-		require.True(t, res.ConcurrentRanWhilePaused)
-	}
+	require.Equal(t, !expectWait, res.ConcurrentRanWhilePaused, "unexpected progress at %s (fence=%t)", point, fence)
 	assertAdversarialLSNOrder(t, "queue-all-points", queueShardWatermarks(f.sh, f.w, f.sid))
 	if fc == advErrCallerValidation {
 		require.ErrorIs(t, res.ConcurrentErr, stqueue.ErrInvalidArg)

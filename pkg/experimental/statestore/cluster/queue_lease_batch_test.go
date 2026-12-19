@@ -393,8 +393,10 @@ func TestQueueLeaseBatch_ServerRejectsMisroutedTokenAndDuplicateHashConsistency(
 	require.ErrorIs(t, dupAckResp.Results[0].Err, stqueue.ErrInvalidArg)
 	require.ErrorIs(t, dupAckResp.Results[1].Err, stqueue.ErrInvalidArg)
 
-	// 5. Stale client routing table missing sid1 refreshes once on RouteQueueLease miss and succeeds.
+	// the client keeps its cached table when the version is unchanged.
 	staleTbl := tbl.Clone()
+	require.Positive(t, staleTbl.Version)
+	staleTbl.Version--
 	delete(staleTbl.Shards, sid1)
 	c.table.Store(staleTbl)
 
@@ -406,6 +408,7 @@ func TestQueueLeaseBatch_ServerRejectsMisroutedTokenAndDuplicateHashConsistency(
 	require.NoError(t, err)
 	require.Len(t, cResp.Results, 1)
 	require.NoError(t, cResp.Results[0].Err)
+	require.Greater(t, c.Table().Version, staleTbl.Version)
 
 	c.table.Store(staleTbl)
 	aResp, err := c.QueueAckLeaseBatch(ctx, stqueue.AckLeaseBatchReq{
@@ -416,6 +419,7 @@ func TestQueueLeaseBatch_ServerRejectsMisroutedTokenAndDuplicateHashConsistency(
 	require.NoError(t, err)
 	require.Len(t, aResp.Results, 1)
 	require.NoError(t, aResp.Results[0].Err)
+	require.Greater(t, c.Table().Version, staleTbl.Version)
 }
 
 func TestQueueConfirmLeaseBatch_PiggybackPark_CodecAndClusterRouting(t *testing.T) {

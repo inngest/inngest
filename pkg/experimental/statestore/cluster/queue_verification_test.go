@@ -2854,21 +2854,9 @@ func (s *catchupStartSpyTransport) counts(shardID uint32) (starts, blocks, aux i
 	return s.catchupStarts, s.blockFilesSeen[shardID], s.auxFilesSeen[shardID]
 }
 
-// TestQueueCluster3NodeProductionMountOptionsTCP exercises a real 3-node TCP
-// cluster (RF=2, NumKVShards=1, NumQueueShards=2) with all production storage
-// options mounted simultaneously:
-//   - DeferApply: true (mountQueueShard default)
-//   - Bounded ArenaMaxBytes: 64 KiB forcing live cold spills on primary & followers
-//   - Real PebbleColdIndex (QueueUseMemColdIndex: false) sharing the node's
-//     bounded *pebble.Cache with the real Pebble KV shard
-//   - Real ODirectFIFOWheelStore (QueueUseMemCold: false) on real disk TempDirs
-//
-// It verifies KV + Queue writes with live cold spills, ClaimWork -> Confirm ->
-// Extend -> Ack, mid-flight primary kill with active confirmed & provisional
-// leases surviving failover cleanly via default Client retry budget, wiped
-// follower restart triggering a real 2-family (SnapshotFamilyBlock +
-// SnapshotFamilyAux Pebble) catchup install over TCP, and full drain to zero
-// backlog with replica convergence and UnhealthyError() == nil.
+// TestQueueCluster3NodeProductionMountOptionsTCP checks failover with KV and
+// queue shards sharing a cache.  the cold blocks and the index must
+// both reach the new replica so it can serve every remaining item.
 func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -3323,9 +3311,7 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 		ackedByShard[sid0][string(it.ItemID)] = true
 	}
 
-	// 4. Claim two active leases on sid0 before killing origPrimary:
-	//    - leaseA: confirmed active lease (will call QueueExtendLease across failover)
-	//    - leaseB: provisional active lease (will call QueueConfirmLease across failover)
+	// 4.  only the confirmed lease reaches the follower through the WAL.
 	cwA, err := client.QueueClaimWork(ctx, sid0, stqueue.ClaimWorkReq{
 		OwnerID:    ownerID,
 		Seq:        seq,
@@ -3352,24 +3338,22 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 		Seq:        seq,
 		ClientID:   "prod-worker-fo-B",
 		MaxItems:   1,
-		LeaseTTLMS: 15_000, // Generous provisional TTL so it does not expire during 1-2s failover.
+		LeaseTTLMS: 15_000,
 		MaxWait:    2 * time.Second,
 	})
 	seq++
 	require.NoError(t, err)
 	require.Len(t, cwB.Items, 1)
 	leaseB := cwB.Items[0]
+	require.True(t, stqueue.IsVolatileLeaseToken(leaseB.LeaseToken))
 
-	// Ensure follower has applied both leases and cold items before primary crash.
 	preKillCommitted := origPrimaryQS.CommittedLSN()
-	queueTCPWaitUntil(t, 5*time.Second, "follower applied active leases before kill", func() bool {
+	queueTCPWaitUntil(t, 5*time.Second, "follower applied the confirmed lease before failover", func() bool {
 		_ = nodes[survivingFollower].PersistKVCommitsNow()
 		return followerQS.AppliedLSN() >= preKillCommitted && !followerQS.HasPendingApply()
 	})
 
-	// 5. Kill origPrimary mid-flight while active confirmed + provisional leases
-	// and cold items exist, then IMMEDIATELY call QueueExtendLease(leaseA) AND
-	// QueueConfirmLease(leaseB) via the default-retry Client across failover!
+	// 5.  send both requests before promotion so the client has to retry.
 	stopNode(origPrimary)
 
 	var (
@@ -3401,8 +3385,8 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 	foWG.Wait()
 	require.NoError(t, extErrA, "QueueExtendLease must survive live 3-node TCP primary failover cleanly")
 	require.GreaterOrEqual(t, extExpA, confExpA)
-	require.NoError(t, confErrB, "QueueConfirmLease must survive live 3-node TCP primary failover cleanly")
-	require.Positive(t, confExpB)
+	require.ErrorIs(t, confErrB, stqueue.ErrInvalidLease)
+	require.Zero(t, confExpB)
 
 	// Confirm survivingFollower is now the open primary of sid0.
 	queueTCPWaitUntil(t, 5*time.Second, "survivingFollower promoted to primary of sid0", func() bool {
@@ -3410,20 +3394,13 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 		return exists && cur.Primary == survivingFollower && cur.MinCommittedTerm >= cur.Term
 	})
 
-	// Ack both leases after failover.
+	// the new primary must offer the item from leaseB again during the drain.
 	require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
 		ItemIDHash: leaseA.ItemIDHash,
 		LeaseToken: leaseA.LeaseToken,
 		ClientID:   "prod-worker-fo-A",
 	}))
 	ackedByShard[sid0][string(leaseA.ItemID)] = true
-
-	require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
-		ItemIDHash: leaseB.ItemIDHash,
-		LeaseToken: leaseB.LeaseToken,
-		ClientID:   "prod-worker-fo-B",
-	}))
-	ackedByShard[sid0][string(leaseB.ItemID)] = true
 
 	// 6. Enqueue extra 2 KiB items on the new primary so its WAL rotates past
 	// segment 1, persist commits + reclaim WAL, then WIPE and restart origPrimary
@@ -3526,6 +3503,8 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 			}
 		}
 	}
+
+	require.True(t, ackedByShard[sid0][string(leaseB.ItemID)], "the provisional item must be reclaimed after failover")
 
 	// Verify KV entries remain intact across the entire failover + restart cycle.
 	for i, k := range kvKeys {
