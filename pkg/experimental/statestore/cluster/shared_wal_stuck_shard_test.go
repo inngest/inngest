@@ -4459,8 +4459,9 @@ func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) 
 	require.NoError(t, qs.ReclaimWALContext(ctx))
 	require.Greater(t, faultIdx.MaxWrittenEpoch(), uint64(0), "item 2 must spill into ColdIndex")
 
-	// Replicate LSN 2 uncommitted: an OpCancelItem for the cold item plus enough
-	// filler payload to fill most of the 8 KiB overlay so LSN 3 triggers ErrOverlayFull.
+	// Replicate LSN 2 uncommitted: a duplicate OpEnqueue for the spilled cold
+	// item (which hits coldItemBloom and MUST probe ColdIndex) with enough
+	// payload to fill most of the 12 KiB overlay so LSN 3 triggers ErrOverlayFull.
 	pl2 := queueengine.AppendMutations(nil, []queueengine.Mutation{
 		{
 			Op:         queueengine.OpCancelItem,
@@ -4471,8 +4472,8 @@ func TestNodeSharedWALQueueCommitAdvanceSurfacesFatalColdIndexErr(t *testing.T) 
 			Op:         queueengine.OpEnqueue,
 			Pointer:    ptr,
 			GroupID:    [16]byte{2},
-			ItemIDHash: stqueue.HashItemID([]byte("fill-item-2")),
-			ItemID:     []byte("fill-item-2"),
+			ItemIDHash: item2Hash,
+			ItemID:     []byte("cold-item-2"),
 			AtMS:       now + 2,
 			NowMS:      now + 2,
 			Payload:    bytes.Repeat([]byte("b"), 4500),
