@@ -57,28 +57,23 @@ type provStore struct {
 	nextSeq  uint64
 }
 
-func randomVolatileSeed() (uint8, uint64) {
+func randomVolatileSeq() uint64 {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
-	v := binary.LittleEndian.Uint64(b[:])
-	tag := uint8(v >> 56)
-	if tag == 0 {
-		tag = 1
-	}
-	seq := v & queue.LeaseTokenVolatileSeqMask
+	seq := binary.LittleEndian.Uint64(b[:]) & queue.LeaseTokenVolatileSeqMask
 	if seq == 0 {
 		seq = 1
 	}
-	return tag, seq
+	return seq
 }
 
 func newProvStore(prefix uint64, initTerm uint64) *provStore {
-	tag, seq := randomVolatileSeed()
-	if initTerm > 0 {
-		tag = uint8(initTerm)
-		if tag == 0 {
-			tag = 1
-		}
+	// Keep construction pure (no RNG calls) so NewTable/RestoreFromCheckpoint/
+	// RebuildFromWAL satisfy apply-purity static checks; nextSeq is lazily
+	// seeded with randomVolatileSeq() on the first primary-local Reserve().
+	tag := uint8(initTerm)
+	if tag == 0 {
+		tag = 1
 	}
 	return &provStore{
 		byID:     make(map[queue.ItemKey]provEntry),
@@ -86,7 +81,7 @@ func newProvStore(prefix uint64, initTerm uint64) *provStore {
 		prefix:   prefix & queue.LeaseTokenShardMask,
 		lastTerm: initTerm,
 		termTag:  tag,
-		nextSeq:  seq,
+		nextSeq:  0,
 	}
 }
 
@@ -107,8 +102,9 @@ func (s *provStore) SetTerm(term uint64) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, seq := randomVolatileSeed()
-	s.nextSeq = seq
+	// Reset nextSeq to 0 so the next primary-local Reserve() lazily seeds a
+	// fresh random offset off the deterministic apply/restore call graph.
+	s.nextSeq = 0
 	if term > 0 && term != s.lastTerm {
 		nextTag := uint8(term)
 		if nextTag == 0 {
@@ -133,9 +129,13 @@ func (s *provStore) SetTerm(term uint64) {
 }
 
 func (s *provStore) allocTokenLocked() uint64 {
-	s.nextSeq = (s.nextSeq + 1) & queue.LeaseTokenVolatileSeqMask
 	if s.nextSeq == 0 {
-		s.nextSeq = 1
+		s.nextSeq = randomVolatileSeq()
+	} else {
+		s.nextSeq = (s.nextSeq + 1) & queue.LeaseTokenVolatileSeqMask
+		if s.nextSeq == 0 {
+			s.nextSeq = 1
+		}
 	}
 	return queue.FormatVolatileLeaseToken(s.prefix, s.termTag, s.nextSeq)
 }

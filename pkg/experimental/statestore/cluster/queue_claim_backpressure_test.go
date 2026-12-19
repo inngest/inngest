@@ -65,8 +65,13 @@ func TestClaimWorkNode_BlockedFollower(t *testing.T) {
 			return err
 		})
 	}
-	for _, ms := range primaries {
-		for i, ptr := range findQueuePointersForShard(t, tbl, ms.shardID, 6) {
+	var firstPtrs []stqueue.PointerKey
+	for idx, ms := range primaries {
+		ptrs := findQueuePointersForShard(t, tbl, ms.shardID, 6)
+		if idx == 0 {
+			firstPtrs = ptrs
+		}
+		for i, ptr := range ptrs {
 			require.NoError(t, enqueue(ms, ptr, i))
 		}
 	}
@@ -77,6 +82,16 @@ func TestClaimWorkNode_BlockedFollower(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, before.Resp.Items, 1)
 	require.Equal(t, sid, before.ShardID)
+	// Park remaining pointers on sid so a filtered claim after expiry must stage
+	// a WAL OpUnparkBucket record (hot volatile ClaimBatch itself writes 0 WAL).
+	for _, p := range firstPtrs {
+		if p == before.Resp.Pointer {
+			continue
+		}
+		require.NoError(t, first.queue.WithTable(func(q *queueengine.Table) error {
+			return q.ParkBucket(ctx, stqueue.ParkBucketReq{Pointer: p, WakeAtMS: tc.clk.NowMS() + 50})
+		}))
+	}
 	rep := first.replica.Replicator()
 	require.NotNil(t, rep)
 	committed := rep.CommittedLSN()
@@ -124,6 +139,11 @@ func TestClaimWorkNode_BlockedFollower(t *testing.T) {
 	}
 	require.Equal(t, map[uint32]int{primaries[1].shardID: 4, primaries[2].shardID: 4}, counts)
 	require.Equal(t, head, rep.HeadLSN())
+
+	// Advance past the 50ms park wake time on sid (well below the 600ms sim
+	// primary lease TTL) so the filtered claim must stage a WAL OpUnparkBucket
+	// record and wait for follower replication.
+	tc.clk.Advance(100 * time.Millisecond)
 
 	// a filtered call has no sibling.  only one such call can enter the
 	// blocked shard and wait for commit.
@@ -241,12 +261,19 @@ func TestClaimWorkNode_OverlayRetries(t *testing.T) {
 func TestClaimWorkNode_AmbiguousClaimStopsScan(t *testing.T) {
 	for _, cause := range []error{stqueue.ErrFenced, stqueue.ErrOverlayFull} {
 		t.Run(cause.Error(), func(t *testing.T) {
-			h := newSingleNodeMultiShardQueueHarness(t, nil, 2, 16)
+			clk := sim.NewSimClock(time.Unix(1_750_000_000, 0))
+			h := newSingleNodeMultiShardQueueHarness(t, clk, 2, 16)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			for i, sid := range h.shards {
-				h.enqueueOnShard(ctx, sid, 10+uint64(i), fmt.Sprint("item-", i), h.clk.NowMS())
-			}
+			// Park h.shards[1]'s pointer and advance past expiry so claiming from
+			// h.shards[1] stages a WAL OpUnparkBucket record through the
+			// replication hook (hot volatile ClaimBatch itself writes 0 WAL).
+			h.enqueueOnShard(ctx, h.shards[0], 10, "item-0", clk.NowMS())
+			ptr1 := h.enqueueOnShard(ctx, h.shards[1], 11, "item-1", clk.NowMS())
+			require.NoError(t, h.node.QueueShard(h.shards[1]).WithTable(func(q *queueengine.Table) error {
+				return q.ParkBucket(ctx, stqueue.ParkBucketReq{Pointer: ptr1, WakeAtMS: clk.NowMS() + 5_000})
+			}))
+			clk.Advance(6 * time.Second)
 			// return a retryable error after WAL append.  the other shard
 			// must keep its item available for a different request.
 			hook := &queueTestLocalSyncHook{onMutation: func(ctx context.Context, rec wal.Record, waitLocal func() error) error {

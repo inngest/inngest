@@ -1405,6 +1405,7 @@ func isTerminalPromoteError(err error) bool {
 	}
 	return errors.Is(err, queue.ErrFenced) ||
 		errors.Is(err, queue.ErrClosed) ||
+		errors.Is(err, queue.ErrMutationOutcomeUnknown) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		isFatalColdStorageErr(err)

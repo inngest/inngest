@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
-	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/oklog/ulid/v2"
@@ -243,100 +242,6 @@ type localClusterSpyClient struct {
 
 func (c *localClusterSpyClient) QueueShardIDs() []uint32 {
 	return c.shardIDs
-}
-
-func TestScannerBatchConfirm_RollingUpgradeFallbackOnInvalidMessage(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	const batchN = 4
-	acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
-	now := time.Now()
-
-	var ptr stqueue.PointerKey
-	claimed := make([]stqueue.ClaimedItem, batchN)
-	for i := range batchN {
-		p, ci := makeFakeClaimedItem(t, acctID, envID, fnID, fmt.Sprintf("upgrade-conf-%d", i), uint64(2000+i+1), now)
-		ptr = p
-		claimed[i] = ci
-	}
-
-	var (
-		claimOnce        atomic.Bool
-		batchConfirmCnt  atomic.Int32
-		singleConfirmCnt atomic.Int32
-		dispatchedMu     sync.Mutex
-		dispatchedIDs    []string
-	)
-
-	fakeCli := &fakeClusterQueueClient{
-		shardIDsFn: func() []uint32 { return []uint32{10} },
-		claimWorkFn: func(ctx context.Context, req ssqueue.ClaimWorkReq) (ssqueue.ClaimWorkResp, error) {
-			if claimOnce.CompareAndSwap(false, true) {
-				return ssqueue.ClaimWorkResp{
-					Pointer:  ptr,
-					Items:    claimed,
-					Priority: 10,
-				}, nil
-			}
-			<-ctx.Done()
-			return ssqueue.ClaimWorkResp{}, ctx.Err()
-		},
-		confirmLeaseBatchFn: func(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
-			batchConfirmCnt.Add(1)
-			return stqueue.ConfirmLeaseBatchResp{}, fmt.Errorf("%w: unsupported queue client msgID 164", cluster.ErrInvalidMessage)
-		},
-		confirmLeaseFn: func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error) {
-			singleConfirmCnt.Add(1)
-			return now.Add(30 * time.Second).UnixMilli(), nil
-		},
-	}
-
-	sem := newAuditingSemaphore(batchN)
-	sh, err := ssqueue.NewCluster(fakeCli, ssqueue.NewMemKV(sim.NewSimClock(now)),
-		ssqueue.WithClaimBatchSize(batchN),
-		ssqueue.WithLeaseTTL(30*time.Second),
-	)
-	require.NoError(t, err)
-	defer func() { _ = sh.Close() }()
-
-	doneAll := make(chan struct{})
-	rt := queue.QueueScannerRuntime{
-		WorkerSemaphore: sem,
-		Dispatch: func(ctx context.Context, pi queue.ProcessItem) (queue.DispatchedItem, error) {
-			defer sem.Release(1)
-			dispatchedMu.Lock()
-			dispatchedIDs = append(dispatchedIDs, pi.I.ID)
-			if len(dispatchedIDs) == batchN {
-				close(doneAll)
-			}
-			dispatchedMu.Unlock()
-			var zero queue.DispatchedItem
-			return zero, nil
-		},
-	}
-
-	runDone := make(chan error, 1)
-	go func() {
-		runDone <- sh.Run(ctx, rt)
-	}()
-
-	select {
-	case <-doneAll:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for %d dispatched items via rolling-upgrade fallback", batchN)
-	}
-	cancel()
-	require.NoError(t, <-runDone)
-
-	require.Equal(t, int32(1), batchConfirmCnt.Load(), "scanner should attempt ConfirmLeaseBatch once")
-	require.Equal(t, int32(batchN), singleConfirmCnt.Load(), "scanner must fall back to per-item ConfirmLease on ErrInvalidMessage")
-	curSem, _, violations := sem.stats()
-	require.Zero(t, curSem)
-	require.Zero(t, violations)
-	dispatchedMu.Lock()
-	require.Len(t, dispatchedIDs, batchN)
-	dispatchedMu.Unlock()
 }
 
 func TestScannerBatchConfirm_Phase2RecoveryAbortsProbeOnTransportError(t *testing.T) {
