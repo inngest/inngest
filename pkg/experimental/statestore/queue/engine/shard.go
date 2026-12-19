@@ -241,6 +241,7 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 			DefaultProvisionalTTLMS:    opts.DefaultProvisionalTTLMS,
 			DefaultLeaseTTLMS:          opts.DefaultLeaseTTLMS,
 			LeaseTokenPrefix:           leaseTokenPrefix,
+			InitTerm:                   opts.Term,
 			PoisonOnFree:               opts.PoisonOnFree,
 			DisableColdPointerEviction: opts.DisableColdPointerEviction,
 			DisableColdRunEviction:     opts.DisableColdRunEviction,
@@ -266,6 +267,11 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		}
 	}
 
+	lifecycleObs := &provLifecycleObserver{
+		adapter: adapter,
+		inner:   opts.LifecycleObserver,
+	}
+
 	rt, err := shard.OpenRuntime(ctx, shard.RuntimeConfig{
 		ShardID:                   opts.ShardID,
 		RecordType:                recType,
@@ -277,7 +283,7 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		Clock:                     clk,
 		Logger:                    opts.Logger,
 		DirtySet:                  opts.DirtySet,
-		Observer:                  opts.LifecycleObserver,
+		Observer:                  lifecycleObs,
 		Term:                      opts.Term,
 		StartFenced:               opts.StartFenced,
 		CommitTracking:            opts.CommitTracking,
@@ -1207,4 +1213,53 @@ func (s *Shard) Close() error {
 
 	err := s.rt.Close()
 	return mapShardErr(err)
+}
+
+// provLifecycleObserver wraps shard.LifecycleObserver so every fence,
+// promotion/unfence, snapshot wipe/reset, and close drops primary-local
+// volatile provisional reservations and rotates the volatile term tag.
+type provLifecycleObserver struct {
+	adapter *ShardEngineAdapter
+	inner   shard.LifecycleObserver
+}
+
+func (o *provLifecycleObserver) clear(term uint64) {
+	if tbl := o.adapter.Table(); tbl != nil {
+		tbl.ClearVolatileProvisionals(term)
+	}
+}
+
+func (o *provLifecycleObserver) OnFenced() {
+	o.clear(0)
+	if o.inner != nil {
+		o.inner.OnFenced()
+	}
+}
+
+func (o *provLifecycleObserver) OnUnfenced(term uint64, primary bool) {
+	o.clear(term)
+	if o.inner != nil {
+		o.inner.OnUnfenced(term, primary)
+	}
+}
+
+func (o *provLifecycleObserver) OnWipeForInstall() {
+	o.clear(0)
+	if o.inner != nil {
+		o.inner.OnWipeForInstall()
+	}
+}
+
+func (o *provLifecycleObserver) OnResetFromSnapshot(lsn uint64) {
+	o.clear(0)
+	if o.inner != nil {
+		o.inner.OnResetFromSnapshot(lsn)
+	}
+}
+
+func (o *provLifecycleObserver) OnClosed() {
+	o.clear(0)
+	if o.inner != nil {
+		o.inner.OnClosed()
+	}
 }

@@ -162,6 +162,7 @@ type TableOptions struct {
 	DefaultLeaseTTLMS         int64
 	DefragAgeRewriteLSNWindow uint64
 	LeaseTokenPrefix          uint64
+	InitTerm                  uint64
 	PoisonOnFree              bool
 	// DisableColdPointerEviction disables automatic eviction of Cold-Wheel-only
 	// pointerState / ptrReg entries into ColdIndex ('h'/'p'). Defaults to false
@@ -1298,7 +1299,7 @@ func NewTable(o TableOptions) (*Table, error) {
 		arena:                     NewArenaWithFinalizePool(o.ArenaMaxBytes, o.FinalizePoolMaxBytes, o.PoisonOnFree),
 		l0:                        newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
 		inProg:                    newInProgStore(),
-		prov:                      newProvStore(o.LeaseTokenPrefix, 0),
+		prov:                      newProvStore(o.LeaseTokenPrefix, o.InitTerm),
 		seenRing:                  newSeenRing(),
 		runs:                      newRunTracker(),
 		pendingFinalizes:          newPendingFinalizeQueue(),
@@ -2903,6 +2904,7 @@ func (t *Table) Close() error {
 
 	t.pendingFinalizes.Clear()
 	t.seenRing.Clear()
+	t.prov.Clear()
 	t.scopeCtrl.Clear()
 	t.ptrReg.Clear()
 	e1 := t.arena.Close()
@@ -2925,6 +2927,95 @@ func (t *Table) Close() error {
 		return e3
 	}
 	return e4
+}
+
+// ClearVolatileProvisionals drops every primary-local volatile provisional
+// reservation and rotates the volatile term tag (using newTerm when non-zero).
+// Called on shard fence, promotion/unfence, snapshot wipe/reset, and close so
+// stale primary tokens never block or collide with a new primary term.
+func (t *Table) ClearVolatileProvisionals(newTerm uint64) {
+	if t == nil || t.prov == nil {
+		return
+	}
+	if newTerm > 0 {
+		t.prov.SetTerm(newTerm)
+	}
+	if t.prov.Len() == 0 {
+		return
+	}
+	ptrs := t.prov.ListPointers()
+	for _, ptr := range ptrs {
+		var events []queue.ReadyEvent
+		var notifyExternal bool
+		st := t.stripeOf(ptr)
+		st.mu.Lock()
+		removed := t.prov.DeletePointer(ptr)
+		ps := st.ptrs[ptr]
+		if len(removed) > 0 && ps != nil {
+			wasAwaiting := ps.awaitingConfirmLocked()
+			ps.provisionalCount = 0
+			ps.provisionalLeaseUntilMS = 0
+			ps.resetProvisionalWindowLocked()
+			if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+				notifyExternal = true
+			} else if !ps.coldMetaLoaded && wasAwaiting && !ps.awaitingConfirmLocked() {
+				ps.readyEventSeq = t.readyGen.Add(1)
+				notifyExternal = true
+			}
+			t.updatePointerReadinessLocked(ps, &events)
+			t.maybePrunePointerLocked(st, ps)
+		}
+		st.mu.Unlock()
+		t.emitEvents(events)
+		if notifyExternal {
+			t.notifyExternalReady()
+		}
+	}
+}
+
+// ReleaseVolatileTokens drops the exact (ItemIDHash, LeaseToken) volatile
+// reservations on ptr in DRAM (0 WAL). Used when a post-claim primary read
+// recheck fails so stale reservations do not linger if this node re-promotes.
+func (t *Table) ReleaseVolatileTokens(ptr queue.PointerKey, items []queue.ClaimedItem) {
+	if t == nil || t.prov == nil || len(items) == 0 {
+		return
+	}
+	var events []queue.ReadyEvent
+	var notifyExternal bool
+	st := t.stripeOf(ptr)
+	st.mu.Lock()
+	ps := st.ptrs[ptr]
+	var wasAwaiting bool
+	if ps != nil {
+		wasAwaiting = ps.awaitingConfirmLocked()
+	}
+	releasedAny := false
+	for _, it := range items {
+		if _, deleted := t.prov.DeleteIfToken(it.ItemIDHash, it.LeaseToken); deleted {
+			releasedAny = true
+			if ps != nil {
+				ps.decProvisionalLocked()
+			}
+		}
+	}
+	if releasedAny && ps != nil {
+		if ps.provisionalCount > 0 {
+			ps.provisionalLeaseUntilMS = t.prov.MaxExpiryForPointer(ptr)
+		}
+		if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+			notifyExternal = true
+		} else if !ps.coldMetaLoaded && wasAwaiting && !ps.awaitingConfirmLocked() {
+			ps.readyEventSeq = t.readyGen.Add(1)
+			notifyExternal = true
+		}
+		t.updatePointerReadinessLocked(ps, &events)
+		t.maybePrunePointerLocked(st, ps)
+	}
+	st.mu.Unlock()
+	t.emitEvents(events)
+	if notifyExternal {
+		t.notifyExternalReady()
+	}
 }
 
 // ResolveScopePriority returns the strict per-tier dispatch priority for

@@ -748,6 +748,10 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 				}
 				defer rep.claimProbe.Store(false)
 			}
+			termBefore, termErr := ms.replica.CheckPrimaryReadTerm()
+			if termErr != nil {
+				return stqueue.ClaimWorkResp{}, false, nil
+			}
 			singleReq := stqueue.ClaimWorkReq{
 				OwnerID:     cwReq.OwnerID,
 				Seq:         cwReq.Seq,
@@ -792,6 +796,13 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 				return stqueue.ClaimWorkResp{}, false, tryErr
 			}
 			if len(tryRes.Resp.Items) > 0 {
+				if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+					_ = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+						qTbl.ReleaseVolatileTokens(tryRes.Resp.Pointer, tryRes.Resp.Items)
+						return nil
+					})
+					return stqueue.ClaimWorkResp{}, false, nil
+				}
 				return tryRes.Resp, true, nil
 			}
 			if tryRes.NextWakeMS > 0 && (earliestWakeMS == 0 || tryRes.NextWakeMS < earliestWakeMS) {

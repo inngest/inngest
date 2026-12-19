@@ -344,3 +344,16 @@ func (s *provStore) ListPointers() []queue.PointerKey {
 	}
 	return out
 }
+
+// Clear drops every volatile reservation in DRAM (used during checkpoint
+// restore and table close after stripes have been reset).
+func (s *provStore) Clear() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	clear(s.byID)
+	clear(s.byPtr)
+	s.count.Store(0)
+	s.mu.Unlock()
+}

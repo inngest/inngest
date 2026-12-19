@@ -1185,6 +1185,7 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	for _, ip := range t.inProg.Clear() {
 		_ = t.arena.Free(ip.ArenaHandle)
 	}
+	t.prov.Clear()
 	t.trackerMu.Lock()
 	t.tracker.Clear()
 	t.clearInTransitColdLocked()

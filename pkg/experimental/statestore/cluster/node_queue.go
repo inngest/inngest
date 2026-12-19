@@ -970,7 +970,21 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			int64(len(payload)),
 		)
 		out.attributeQueue(req.Req.Pointer.Scope)
-		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		var (
+			ms         *mountedShard
+			termBefore uint64
+		)
+		if req.Req.Provisional {
+			// Volatile ClaimBatch writes 0 WAL records on the normal path; use
+			// write=false to capture live termBefore for post-claim recheckRead
+			// (catching fence and Term 1->2->3 ABA) and also verify primary write gate.
+			ms, _, termBefore, err = n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, false)
+			if err == nil {
+				err = ms.replica.CheckPrimaryWrite()
+			}
+		} else {
+			ms, _, _, err = n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		}
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -983,6 +997,18 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			res, opErr = qTbl.ClaimBatch(ctx, req.Req)
 			return opErr
 		})
+		if req.Req.Provisional && err == nil {
+			if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+				if len(res.Items) > 0 {
+					_ = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+						qTbl.ReleaseVolatileTokens(req.Req.Pointer, res.Items)
+						return nil
+					})
+					res = stqueue.ClaimBatchResp{}
+				}
+				err = rErr
+			}
+		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		b, encErr := EncodeQueueClaimBatchResp(QueueClaimBatchResp{
 			Err:  EncodeWireError(err),
@@ -1146,7 +1172,12 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			int64(len(payload)),
 		)
 		out.attributeQueue(req.Req.Pointer.Scope)
-		ms, _, _, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		// Pure volatile UnclaimAndPark (no park, volatile items only) writes
+		// 0 WAL records; capture termBefore and run recheckRead on success.
+		ms, _, termBefore, err := n.validateQueueShardByGroup(req.Header, req.Req.Pointer.Scope.L4, false)
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
+		}
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1156,6 +1187,9 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
 			return qTbl.UnclaimAndPark(ctx, req.Req)
 		})
+		if err == nil {
+			err = recheckRead(ms, termBefore, err)
+		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
 		b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{
@@ -1186,7 +1220,12 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		}
 		defer n.claimWorkActive.Add(-1)
 
-		ms, _, _, err := n.validateQueueShardDirect(req.Header, true)
+		// ClaimWork is always volatile (0 WAL); capture termBefore before
+		// RunClaimWork and recheck primary lease/term continuity afterwards.
+		ms, _, termBefore, err := n.validateQueueShardDirect(req.Header, false)
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
+		}
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1217,6 +1256,18 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			MaxParkSlice:                      stqueue.MaxClaimWorkParkSlice,
 			TriggerRotateProbe:                ms.queueRotateTrigger,
 		}, cwReq)
+		if err == nil {
+			if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+				if len(res.Items) > 0 {
+					_ = ms.queue.WithTable(func(qTbl *queueengine.Table) error {
+						qTbl.ReleaseVolatileTokens(res.Pointer, res.Items)
+						return nil
+					})
+					res = stqueue.ClaimWorkResp{}
+				}
+				err = rErr
+			}
+		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{
 			Err:  EncodeWireError(err),
@@ -1494,7 +1545,12 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			return msgID, b, queueDecodeErrOutcome(err), encErr
 		}
 		out := newQueueOutcome(zero16, zero16, int64(len(payload)))
-		ms, _, _, err := n.validateQueueShardDirect(req.Header, true)
+		// Volatile scavenge can complete with 0 WAL records; capture termBefore
+		// and recheck primary lease/term continuity on success.
+		ms, _, termBefore, err := n.validateQueueShardDirect(req.Header, false)
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
+		}
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1507,6 +1563,9 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 			res, opErr = qTbl.Scavenge(ctx, req.Req)
 			return opErr
 		})
+		if err == nil {
+			err = recheckRead(ms, termBefore, err)
+		}
 		err = n.mapFencedError(req.Header.ShardID, err)
 		out.wireErr = err
 		if err != nil {

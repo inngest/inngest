@@ -536,6 +536,145 @@ func TestQueueClaimWorkProvisionalExpiryAndFailover(t *testing.T) {
 	}))
 }
 
+func TestQueueVolatileProvisional_FailoverDropsReservationAndPreventsDoubleConfirm(t *testing.T) {
+	tc := newQueueTCPCluster(t, 3, 2, 2)
+	ctx := context.Background()
+	c := tc.client
+
+	shardIDs := c.QueueShardIDs()
+	require.Len(t, shardIDs, 2)
+	sid0 := shardIDs[0]
+
+	tbl := tc.coord.Table()
+	sr0, ok := tbl.Shard(sid0)
+	require.True(t, ok)
+	oldPrimary := sr0.Primary
+	var survivingFollower string
+	for _, r := range sr0.InSync {
+		if r != oldPrimary {
+			survivingFollower = r
+			break
+		}
+	}
+	require.NotEmpty(t, survivingFollower)
+
+	group0 := findQueueGroupForShard(t, tbl, sid0, 777)
+	ptr0 := makeQueuePointerForGroup(group0, 1, 777)
+
+	enq, err := c.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr0,
+		ItemID:  []byte("volatile-failover-job"),
+		GroupID: testBytes16(0x77),
+		AtMS:    tc.clk.NowMS() - 100,
+		Payload: []byte("vf-payload"),
+	})
+	require.NoError(t, err)
+
+	// Wait for follower to replicate the enqueue so it is eligible for promotion.
+	queueTCPWaitUntil(t, 5*time.Second, "survivingFollower replicated enqueue", func() bool {
+		pQ := tc.nodes[oldPrimary].QueueShard(sid0)
+		fQ := tc.nodes[survivingFollower].QueueShard(sid0)
+		return pQ != nil && fQ != nil && fQ.DurableLSN() >= pQ.CommittedLSN()
+	})
+
+	// Worker 1 takes a volatile provisional claim on oldPrimary (0 WAL, long TTL so
+	// it would NOT expire on its own).
+	oldPrimaryTbl := tc.nodes[oldPrimary].QueueShard(sid0).Table()
+	lsnBeforeClaim := oldPrimaryTbl.AppliedLSN()
+	claim1, err := c.QueueClaimWork(ctx, sid0, stqueue.ClaimWorkReq{
+		ClientID:   "vf-worker-1",
+		MaxItems:   1,
+		LeaseTTLMS: 60_000,
+		MaxWait:    1 * time.Second,
+	})
+	require.NoError(t, err)
+	require.Len(t, claim1.Items, 1)
+	it1 := claim1.Items[0]
+	require.Equal(t, enq.ItemIDHash, it1.ItemIDHash)
+	require.True(t, it1.Provisional)
+	require.True(t, stqueue.IsVolatileLeaseToken(it1.LeaseToken))
+	require.Equal(t, lsnBeforeClaim, oldPrimaryTbl.AppliedLSN(), "volatile ClaimWork must write 0 WAL")
+
+	// Crash oldPrimary and promote survivingFollower at a higher term.
+	ctrl := NewController(tc.coord, tc.nodes[survivingFollower].ControllerConfig(ControllerConfig{
+		Clock:         tc.clk,
+		LeaseTTL:      600 * time.Millisecond,
+		MaxDrift:      50 * time.Millisecond,
+		NodeDeadAfter: 400 * time.Millisecond,
+		StepInterval:  50 * time.Millisecond,
+	}))
+	ctrl.Start(ctx)
+	t.Cleanup(ctrl.Stop)
+
+	tc.stopNode(oldPrimary)
+
+	queueTCPWaitUntil(t, 10*time.Second, "survivingFollower promoted to primary for sid0", func() bool {
+		cur, exists := tc.coord.Table().Shard(sid0)
+		if !exists || cur.Primary != survivingFollower || cur.MinCommittedTerm < cur.Term {
+			return false
+		}
+		rep := tc.nodes[survivingFollower].Replica(sid0)
+		return rep != nil && rep.IsOpen() && rep.Mode() == ModePrimary
+	})
+
+	// New primary has no volatile reservation from oldPrimary, so Worker 2
+	// immediately claims the item with a distinct term-tagged token and confirms it.
+	claim2, err := c.QueueClaimWork(ctx, sid0, stqueue.ClaimWorkReq{
+		ClientID:   "vf-worker-2",
+		MaxItems:   1,
+		LeaseTTLMS: 60_000,
+		MaxWait:    2 * time.Second,
+	})
+	require.NoError(t, err)
+	require.Len(t, claim2.Items, 1)
+	it2 := claim2.Items[0]
+	require.Equal(t, enq.ItemIDHash, it2.ItemIDHash)
+	require.True(t, stqueue.IsVolatileLeaseToken(it2.LeaseToken))
+	require.NotEqual(t, it1.LeaseToken, it2.LeaseToken)
+	require.NotEqual(t,
+		stqueue.TermTagFromVolatileLeaseToken(it1.LeaseToken),
+		stqueue.TermTagFromVolatileLeaseToken(it2.LeaseToken),
+		"promoted primary must issue volatile token with a new term tag",
+	)
+
+	_, err = c.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+		ItemIDHash: it2.ItemIDHash,
+		LeaseToken: it2.LeaseToken,
+		LeaseTTLMS: 30_000,
+		ClientID:   "vf-worker-2",
+	})
+	require.NoError(t, err)
+
+	// Worker 1's retried ConfirmLease (single and batch) with stale token from
+	// oldPrimary MUST be rejected with ErrInvalidLease — never double-dispatched!
+	_, staleErr := c.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+		ItemIDHash: it1.ItemIDHash,
+		LeaseToken: it1.LeaseToken,
+		LeaseTTLMS: 30_000,
+		ClientID:   "vf-worker-1",
+	})
+	require.ErrorIs(t, staleErr, stqueue.ErrInvalidLease)
+
+	staleBatch, err := c.QueueConfirmLeaseBatch(ctx, stqueue.ConfirmLeaseBatchReq{
+		Items: []stqueue.ConfirmLeaseReq{{
+			ItemIDHash: it1.ItemIDHash,
+			LeaseToken: it1.LeaseToken,
+			LeaseTTLMS: 30_000,
+			ClientID:   "vf-worker-1",
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, staleBatch.Results, 1)
+	require.ErrorIs(t, staleBatch.Results[0].Err, stqueue.ErrInvalidLease)
+
+	// Worker 2 acks cleanly.
+	require.NoError(t, c.QueueAckLease(ctx, stqueue.AckLeaseReq{
+		ItemIDHash: it2.ItemIDHash,
+		LeaseToken: it2.LeaseToken,
+		ClientID:   "vf-worker-2",
+	}))
+}
+
 func TestQueueClaimWorkLimitRejectAndClientBackoff(t *testing.T) {
 	t.Run("node_limit_rejects_direct_RPC_and_client_backs_off_until_slot_frees", func(t *testing.T) {
 		tc := newQueueTCPClusterWithOpts(t, 3, 2, 2, func(cfg *NodeConfig) {

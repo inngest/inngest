@@ -2,11 +2,13 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
 func TestVolatileLeaseTokenLayoutAndTermTag(t *testing.T) {
@@ -178,5 +180,166 @@ func TestHeadWindowHelpersSkipVolatileReservations(t *testing.T) {
 	}
 	if viols := tbl.VerifyWatchdogInvariants(now); len(viols) != 0 {
 		t.Fatalf("VerifyWatchdogInvariants after cancel: %+v", viols)
+	}
+}
+
+func TestClearVolatileProvisionals_FenceAndPromotionRotatesTermTag(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	walFS := sim.NewSimFS(sim.NewRand(7701))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	sh, err := OpenShard(ctx, ShardOptions{
+		ShardID:     5,
+		VShard:      5,
+		WAL:         w,
+		Clock:       clk,
+		Term:        1,
+		AutoPersist: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard: %v", err)
+	}
+	defer func() { _ = sh.Close() }()
+
+	tbl := sh.Table()
+	ptr := makePtr(10, 20, 30)
+	gid := makeGroupIDWithTS(clk.NowMS(), 1)
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr,
+		GroupID: gid,
+		ItemID:  []byte("fence-item-1"),
+		AtMS:    clk.NowMS(),
+		Payload: []byte("p"),
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	cl1, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    1,
+		LeaseTTLMS:  10_000,
+		Provisional: true,
+		ClientID:    "w1",
+	})
+	if err != nil || len(cl1.Items) != 1 {
+		t.Fatalf("ClaimBatch term 1: len=%d err=%v", len(cl1.Items), err)
+	}
+	tok1 := cl1.Items[0].LeaseToken
+	if got := queue.TermTagFromVolatileLeaseToken(tok1); got != 1 {
+		t.Fatalf("term 1 volatile tag = %d, want 1", got)
+	}
+	if tbl.prov.Len() != 1 {
+		t.Fatalf("prov.Len() = %d, want 1", tbl.prov.Len())
+	}
+
+	// Fencing the shard runtime must clear all volatile provisional reservations via LifecycleObserver.
+	if _, _, _, err := sh.Runtime().Fence(); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	if tbl.prov.Len() != 0 {
+		t.Fatalf("prov.Len() after Fence = %d, want 0", tbl.prov.Len())
+	}
+	if lp := sh.ListPointers(ptr.Scope, queue.ScopeLevelL4); len(lp) != 1 || lp[0].ProvisionalCount != 0 || lp[0].AwaitingConfirm {
+		t.Fatalf("ListPointers after Fence = %+v, want ProvisionalCount=0 AwaitingConfirm=false", lp)
+	}
+	if viols := tbl.VerifyWatchdogInvariants(clk.NowMS()); len(viols) != 0 {
+		t.Fatalf("VerifyWatchdogInvariants after Fence: %+v", viols)
+	}
+
+	// Unfencing at term 2 rotates the volatile term tag so re-claiming issues a distinct token.
+	if err := sh.Runtime().Unfence(2); err != nil {
+		t.Fatalf("Unfence(2): %v", err)
+	}
+	cl2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    1,
+		LeaseTTLMS:  10_000,
+		Provisional: true,
+		ClientID:    "w2",
+	})
+	if err != nil || len(cl2.Items) != 1 {
+		t.Fatalf("ClaimBatch term 2: len=%d err=%v", len(cl2.Items), err)
+	}
+	tok2 := cl2.Items[0].LeaseToken
+	if tok2 == tok1 {
+		t.Fatalf("re-claimed token %#x collided with term 1 token %#x", tok2, tok1)
+	}
+	if got := queue.TermTagFromVolatileLeaseToken(tok2); got != 2 {
+		t.Fatalf("term 2 volatile tag = %d, want 2", got)
+	}
+	// Stale term 1 token must fail ConfirmLease; term 2 token succeeds.
+	if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+		ItemIDHash: cl1.Items[0].ItemIDHash,
+		LeaseToken: tok1,
+		LeaseTTLMS: 30_000,
+		ClientID:   "w1",
+	}); !errors.Is(err, queue.ErrInvalidLease) {
+		t.Fatalf("ConfirmLease stale term 1 token: got %v, want ErrInvalidLease", err)
+	}
+	if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+		ItemIDHash: cl2.Items[0].ItemIDHash,
+		LeaseToken: tok2,
+		LeaseTTLMS: 30_000,
+		ClientID:   "w2",
+	}); err != nil {
+		t.Fatalf("ConfirmLease term 2 token: %v", err)
+	}
+}
+
+func TestReleaseVolatileTokens_OnlyRemovesMatchingTokens(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
+	log := NewLocalLog()
+	tbl, err := NewTable(TableOptions{VShard: 1, Log: log, Clock: clk, InitTerm: 3})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	defer func() { _ = tbl.Close() }()
+	log.BindTable(tbl)
+
+	ptr := makePtr(1, 2, 99)
+	gid := makeGroupIDWithTS(clk.NowMS(), 1)
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr,
+		GroupID: gid,
+		ItemID:  []byte("rel-1"),
+		AtMS:    clk.NowMS(),
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    1,
+		LeaseTTLMS:  5_000,
+		Provisional: true,
+	})
+	if err != nil || len(cl.Items) != 1 {
+		t.Fatalf("ClaimBatch: len=%d err=%v", len(cl.Items), err)
+	}
+
+	// Calling ReleaseVolatileTokens with a mismatched token must leave the active reservation intact.
+	wrong := cl.Items[0]
+	wrong.LeaseToken++
+	tbl.ReleaseVolatileTokens(ptr, []queue.ClaimedItem{wrong})
+	if tbl.prov.Len() != 1 {
+		t.Fatalf("mismatched ReleaseVolatileTokens dropped active reservation")
+	}
+
+	// Calling with the exact token drops it cleanly with 0 WAL advance.
+	lsn0 := tbl.AppliedLSN()
+	tbl.ReleaseVolatileTokens(ptr, cl.Items)
+	if tbl.prov.Len() != 0 {
+		t.Fatalf("matching ReleaseVolatileTokens left %d entries", tbl.prov.Len())
+	}
+	if got := tbl.AppliedLSN(); got != lsn0 {
+		t.Fatalf("ReleaseVolatileTokens wrote WAL: %d -> %d", lsn0, got)
+	}
+	if viols := tbl.VerifyWatchdogInvariants(clk.NowMS()); len(viols) != 0 {
+		t.Fatalf("VerifyWatchdogInvariants: %+v", viols)
 	}
 }
