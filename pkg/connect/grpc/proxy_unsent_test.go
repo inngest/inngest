@@ -19,12 +19,12 @@ import (
 
 type assignmentCapacityRaceStateManager struct {
 	state.StateManager
-	failNextAssignment bool
+	rejectionsRemaining int
 }
 
 func (s *assignmentCapacityRaceStateManager) AssignRequestToWorker(ctx context.Context, envID uuid.UUID, instanceID, requestID string) error {
-	if s.failNextAssignment {
-		s.failNextAssignment = false
+	if s.rejectionsRemaining > 0 {
+		s.rejectionsRemaining--
 		return state.ErrWorkerCapacityExceeded
 	}
 	return s.StateManager.AssignRequestToWorker(ctx, envID, instanceID, requestID)
@@ -49,7 +49,10 @@ func TestProxyRetriesUnsentRequestWithoutWaitingForLeaseExpiry(t *testing.T) {
 			require.NoError(t, err)
 			defer rc.Close()
 			sm := state.NewRedisConnectionStateManager(rc)
-			manager := &assignmentCapacityRaceStateManager{StateManager: sm, failNextAssignment: tt.capacityRace}
+			manager := &assignmentCapacityRaceStateManager{StateManager: sm}
+			if tt.capacityRace {
+				manager.rejectionsRemaining = maxRouteAssignAttempts
+			}
 			gateway := &mockGatewayGRPCManager{}
 			connector := newGRPCConnector(ctx, GRPCConnectorOpts{
 				Tracer: trace.NewConditionalTracer(trace.ConnectTracer(), trace.AlwaysTrace), StateManager: manager,
@@ -93,7 +96,11 @@ func TestProxyRetriesUnsentRequestWithoutWaitingForLeaseExpiry(t *testing.T) {
 
 			if tt.missingConnection {
 				addWorker()
-			} else if !tt.capacityRace {
+			} else if tt.capacityRace {
+				// The only worker rejects the first assignment on retry but
+				// has a free slot by the next route check.
+				manager.rejectionsRemaining = 1
+			} else {
 				require.NoError(t, sm.DeleteRequestFromWorker(ctx, envID, instanceID, "other-work"))
 			}
 			capacity, err := sm.GetWorkerCapacities(ctx, envID, instanceID)
@@ -113,6 +120,9 @@ func TestProxyRetriesUnsentRequestWithoutWaitingForLeaseExpiry(t *testing.T) {
 			}()
 			require.Eventually(t, func() bool { return len(gateway.getForwardCalls()) == 1 }, time.Second, time.Millisecond,
 				"retry waited on an unsent request lease despite available capacity")
+			capacity, err = sm.GetWorkerCapacities(ctx, envID, instanceID)
+			require.NoError(t, err)
+			require.Zero(t, capacity.Available, "forwarded work must occupy the worker slot")
 			expected := &connectpb.SDKResponse{RequestId: requestID, Status: connectpb.SDKResponseStatus_DONE}
 			require.NoError(t, sm.SaveResponse(ctx, envID, requestID, expected))
 			gateway.sendResponse(requestID, expected)
