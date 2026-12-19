@@ -145,15 +145,6 @@ func (s *Service) ListInsightsTables(ctx context.Context, req *apiv2.ListInsight
 	}, nil
 }
 
-// QueryInsightsPrompt would generate an Insights SQL query from a natural
-// language prompt. No such capability exists anywhere in this codebase yet
-// (no LLM integration backs pkg/duckdb/insights) -- unlike QueryInsights/
-// ListInsightsTables, there's nothing here to wire up, so this stays a
-// stub until that capability exists.
-func (s *Service) QueryInsightsPrompt(ctx context.Context, req *apiv2.QueryInsightsPromptRequest) (*apiv2.QueryInsightsPromptResponse, error) {
-	return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Insights not implemented in OSS")
-}
-
 // ListInsightsEventSchemas would list every ingested event type's inferred
 // JSON schema. pkg/duckdb/insights has no event-schema-catalog concept --
 // it exposes six fixed logical tables (including a passthrough "events"
