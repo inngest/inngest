@@ -718,6 +718,7 @@ func TestColdBatch_ProvisionalClaimThenConfirmExtendHydratesEvictedFOERun(t *tes
 	}})
 	stageBoth([]Mutation{{
 		Op:             OpClaim,
+		Confirm:        true,
 		Pointer:        ptr,
 		ItemIDHash:     itemXHash,
 		GroupID:        gid,
@@ -726,21 +727,11 @@ func TestColdBatch_ProvisionalClaimThenConfirmExtendHydratesEvictedFOERun(t *tes
 		ExpectedMutLSN: lsnXMut,
 		NowMS:          claimNow,
 		Flags:          queue.ItemFlagFinalizeOnEmpty,
-		Provisional:    true,
 		LeaseToken:     tokX,
-		LeaseExpiresAt: claimNow + 30_000,
+		LeaseExpiresAt: claimNow + 60_000,
 		OwnerID:        [16]byte{1},
 		ItemID:         itemXID,
 		Payload:        []byte("px"),
-	}})
-	stageBoth([]Mutation{{
-		Op:             OpExtendLease,
-		Pointer:        ptr,
-		ItemIDHash:     itemXHash,
-		LeaseToken:     tokX,
-		LeaseExpiresAt: claimNow + 60_000,
-		NowMS:          claimNow + 5,
-		Confirm:        true,
 	}})
 	batchEnd := stageBoth([]Mutation{{
 		Op:         OpEnqueue,

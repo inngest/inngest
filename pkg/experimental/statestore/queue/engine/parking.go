@@ -65,18 +65,14 @@ func (t *Table) VerifyWatchdogInvariants(nowMS int64) []WatchdogViolation {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
-			volProv := t.volatileProvCountLocked(ps)
-			if ps.inProgCount > 0 || ps.provisionalCount != 0 || volProv != 0 {
-				actualProv, _ := t.inProg.ProvisionalStatsForPointer(ptr)
-				actualProv += volProv
-				if ps.provisionalCount != actualProv {
-					violations = append(violations, WatchdogViolation{
-						Pointer: ptr,
-						Backlog: t.unreservedBacklogLocked(ps),
-						Parked:  ps.parked,
-						Reason:  "provisionalCount mismatch with active provisional leases",
-					})
-				}
+			volProv := t.prov.CountForPointer(ptr)
+			if ps.provisionalCount != volProv {
+				violations = append(violations, WatchdogViolation{
+					Pointer: ptr,
+					Backlog: t.unreservedBacklogLocked(ps),
+					Parked:  ps.parked,
+					Reason:  "provisionalCount mismatch with active provisional leases",
+				})
 			}
 			backlog := t.unreservedBacklogLocked(ps)
 			if backlog <= 0 {

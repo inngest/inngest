@@ -110,7 +110,7 @@ func TestCodec_OpClaimLeanWireFormat(t *testing.T) {
 		LeaseExpiresAt:      1_700_000_030_000,
 		OwnerID:             owner,
 		NowMS:               1_700_000_000_000,
-		Provisional:         true,
+		Confirm:             true,
 		Sequential:          true,
 		ClientID:            cid,
 		GroupID:             gid,
@@ -148,7 +148,7 @@ func TestCodec_OpClaimLeanWireFormat(t *testing.T) {
 	if m.Op != OpClaim || m.Pointer != ptr || m.ItemIDHash != full.ItemIDHash ||
 		m.LeaseToken != full.LeaseToken || m.LeaseExpiresAt != full.LeaseExpiresAt ||
 		m.OwnerID != owner || m.NowMS != full.NowMS ||
-		!m.Provisional || !m.Sequential || !bytes.Equal(m.ClientID, cid) ||
+		!m.Confirm || !m.Sequential || !bytes.Equal(m.ClientID, cid) ||
 		m.GroupID != gid || m.AtMS != full.AtMS || m.EnqueueLSN != full.EnqueueLSN ||
 		m.Flags != full.Flags || m.Attempt != full.Attempt ||
 		m.ScavengeCount != full.ScavengeCount || m.ProvisionalExpiries != full.ProvisionalExpiries ||

@@ -3174,7 +3174,7 @@ func TestFinalizePool_FollowerReversedBatchProvisionalScavengeAndRearmOverCap(t 
 			Flags:          queue.ItemFlagFinalize,
 			LeaseToken:     tokPend,
 			LeaseExpiresAt: provExp,
-			Provisional:    true,
+			Confirm:        true,
 			NowMS:          claimNowMS,
 		},
 		{
@@ -3188,7 +3188,7 @@ func TestFinalizePool_FollowerReversedBatchProvisionalScavengeAndRearmOverCap(t 
 			Flags:          queue.ItemFlagFinalize,
 			LeaseToken:     tokHot,
 			LeaseExpiresAt: provExp,
-			Provisional:    true,
+			Confirm:        true,
 			NowMS:          claimNowMS,
 		},
 	})
@@ -3208,13 +3208,13 @@ func TestFinalizePool_FollowerReversedBatchProvisionalScavengeAndRearmOverCap(t 
 		t.Fatalf("follower pool = %d, want %d (2 leased via Force)", follower.FinalizePoolAllocatedBytes(), 2*arenaFinalizeChunkSize)
 	}
 
-	// Confirm F_pend's lease (extending TTL), leave F_hot provisional so it expires.
-	if err := leader.ConfirmLease(ctx, queue.ConfirmLeaseReq{
-		ItemIDHash: pendStored.ItemIDHash,
-		LeaseToken: tokPend,
-		LeaseTTLMS: 60_000,
+	// Extend F_pend's confirmed lease so it stays alive while F_hot expires and is scavenged.
+	if err := leader.ExtendLease(ctx, queue.ExtendLeaseReq{
+		ItemIDHash:    pendStored.ItemIDHash,
+		LeaseToken:    tokPend,
+		NewLeaseTTLMS: 60_000,
 	}); err != nil {
-		t.Fatalf("ConfirmLease pendGID: %v", err)
+		t.Fatalf("ExtendLease pendGID: %v", err)
 	}
 
 	// Enqueue and ack a normal step on a fresh pointer for pendGID while F_pend
@@ -3243,12 +3243,12 @@ func TestFinalizePool_FollowerReversedBatchProvisionalScavengeAndRearmOverCap(t 
 	}
 	syncFollower("after_late_step_saw_enqueue")
 
-	// Expire provisional lease on F_hot and scavenge it (requeues F_hot to hw
-	// with ProvisionalExpiries=1 while follower stays over cap at 128 B).
+	// Expire confirmed lease on F_hot and scavenge it (requeues F_hot to hw
+	// while follower stays over cap at 128 B).
 	clk.Advance(3 * time.Second)
 	scavResp, err := leader.Scavenge(ctx, queue.ScavengeReq{})
-	if err != nil || scavResp.ProvisionalRequeued != 1 {
-		t.Fatalf("Scavenge provisional F_hot: resp=%+v err=%v", scavResp, err)
+	if err != nil || scavResp.ConfirmedRequeued != 1 {
+		t.Fatalf("Scavenge F_hot: resp=%+v err=%v", scavResp, err)
 	}
 	syncFollower("after_provisional_scavenge")
 

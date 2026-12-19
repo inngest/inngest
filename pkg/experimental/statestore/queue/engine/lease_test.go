@@ -23,7 +23,7 @@ import (
 func TestRenewalVsScavenge_And_FreshParkVsExpiredUnparkClaim(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("confirm_lease_before_scavenge_fences_stale_scavenge_even_with_same_expiry", func(t *testing.T) {
+	t.Run("extend_lease_before_scavenge_fences_stale_scavenge_even_with_same_expiry", func(t *testing.T) {
 		env := openRealEnv(t, 1010, nil, nil)
 		tbl := env.sh.Table()
 		ptr := makePtr(8, 0, 8001)
@@ -31,7 +31,7 @@ func TestRenewalVsScavenge_And_FreshParkVsExpiredUnparkClaim(t *testing.T) {
 		gid := makeGroupIDWithTS(now, 1)
 
 		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
-			Pointer: ptr, ItemID: []byte("prov-1"), GroupID: gid, AtMS: now, Payload: []byte("p"),
+			Pointer: ptr, ItemID: []byte("conf-1"), GroupID: gid, AtMS: now, Payload: []byte("p"),
 		}); err != nil {
 			t.Fatalf("Enqueue: %v", err)
 		}
@@ -42,20 +42,28 @@ func TestRenewalVsScavenge_And_FreshParkVsExpiredUnparkClaim(t *testing.T) {
 			t.Fatalf("ClaimBatch: %v", err)
 		}
 		le := clm.Items[0]
+		if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+			ItemIDHash: le.ItemIDHash,
+			LeaseToken: le.LeaseToken,
+			LeaseTTLMS: 1000,
+			ClientID:   "w1",
+		}); err != nil {
+			t.Fatalf("ConfirmLease: %v", err)
+		}
 
-		// Advance clock to expiry; Scavenge detects provisional expiry and pauses
-		// at queue.scavenge.before_stage where ConfirmLease commits FIRST!
+		// Advance clock to expiry; confirmed Scavenge detects expiry and pauses
+		// at queue.scavenge.before_stage where ExtendLease commits FIRST!
 		env.clk.Advance(1000 * time.Millisecond)
 		var hookFired atomic.Bool
 		sim.SetPointHook(func(point string) {
 			if point == "queue.scavenge.before_stage" && hookFired.CompareAndSwap(false, true) {
-				if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
-					ItemIDHash: le.ItemIDHash,
-					LeaseToken: le.LeaseToken,
-					LeaseTTLMS: 5000,
-					ClientID:   "w1",
+				if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
+					ItemIDHash:    le.ItemIDHash,
+					LeaseToken:    le.LeaseToken,
+					NewLeaseTTLMS: 5000,
+					ClientID:      "w1",
 				}); err != nil {
-					t.Errorf("ConfirmLease during scavenge.before_stage: %v", err)
+					t.Errorf("ExtendLease during scavenge.before_stage: %v", err)
 				}
 			}
 		})
@@ -67,8 +75,8 @@ func TestRenewalVsScavenge_And_FreshParkVsExpiredUnparkClaim(t *testing.T) {
 		if !hookFired.Load() {
 			t.Fatalf("expected scavenge hook to fire")
 		}
-		if scavResp.Requeued != 0 || scavResp.ProvisionalRequeued != 0 {
-			t.Fatalf("stale Scavenge evicted confirmed lease! resp=%+v", scavResp)
+		if scavResp.Requeued != 0 || scavResp.ConfirmedRequeued != 0 {
+			t.Fatalf("stale Scavenge evicted extended lease! resp=%+v", scavResp)
 		}
 		// Lease MUST still be active & confirmed, and AckLease MUST succeed!
 		if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: le.ItemIDHash, LeaseToken: le.LeaseToken}); err != nil {
@@ -610,7 +618,7 @@ func TestInProgMinHeapCorrectnessAndFastPath(t *testing.T) {
 	}
 
 	// Extend earliest lease (id=1, 5000 -> 6000); new min must immediately be 5001!
-	if found, matched, _, _, _ := ip.Extend(coldqueue.ItemKeyFromUint64(1), 1, 6000, true, 10); !found || !matched {
+	if found, matched, _ := ip.Extend(coldqueue.ItemKeyFromUint64(1), 1, 6000, 10); !found || !matched {
 		t.Fatalf("Extend(1) failed: found=%v matched=%v", found, matched)
 	}
 	if got := ip.DetectExpiredLeases(5000, 10); len(got) != 0 {

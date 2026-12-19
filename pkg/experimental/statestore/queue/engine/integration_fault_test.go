@@ -32,8 +32,9 @@ type e2eOracleItem struct {
 	Payload             []byte
 	Attempt             uint32
 	ScavengeCount       uint32
-	ProvisionalExpiries uint32
-	InProg              bool
+	ProvisionalExpiries        uint32
+	DurableProvisionalExpiries uint32
+	InProg                     bool
 	LeaseToken          uint64
 	LeaseExpiresAtMS    int64
 	Provisional         bool
@@ -211,8 +212,9 @@ func (o *e2eOracle) verifyParity(t *testing.T, label string, sh *Shard, nowMS in
 			if got.EnqueueLSN != want.EnqueueLSN {
 				t.Fatalf("%s: item %x EnqueueLSN mismatch: got %d want %d", label, got.ItemIDHash, got.EnqueueLSN, want.EnqueueLSN)
 			}
-			if got.InProg != want.InProg {
-				t.Fatalf("%s: item %x InProg mismatch: got %v want %v", label, got.ItemIDHash, got.InProg, want.InProg)
+			wantInProg := want.InProg && !want.Provisional
+			if got.InProg != wantInProg {
+				t.Fatalf("%s: item %x InProg mismatch: got %v want %v (provisional=%v)", label, got.ItemIDHash, got.InProg, wantInProg, want.Provisional)
 			}
 		}
 	}
@@ -220,19 +222,25 @@ func (o *e2eOracle) verifyParity(t *testing.T, label string, sh *Shard, nowMS in
 	// hot/in-progress item directly against the oracle.
 	for _, oi := range o.items {
 		if oi.InProg {
+			if oi.Provisional {
+				// Volatile provisional reservations live in provStore (not inProg) and
+				// do not survive restart/failover.
+				continue
+			}
 			ip, ok := tbl.inProg.Get(oi.ItemIDHash)
 			if !ok {
 				t.Fatalf("%s: oracle InProg item %x missing from table.inProg", label, oi.ItemIDHash)
 			}
 			if ip.Pointer != oi.Pointer || ip.GroupID != oi.GroupID || ip.LeaseToken != oi.LeaseToken ||
-				ip.Provisional != oi.Provisional || ip.AtMS != oi.AtMS ||
+				ip.AtMS != oi.AtMS ||
 				ip.Attempt != oi.Attempt || ip.ScavengeCount != oi.ScavengeCount ||
-				ip.ProvisionalExpiries != oi.ProvisionalExpiries {
-				t.Fatalf("%s: InProg item %x metadata mismatch: got(ptr=%v tok=%d prov=%v at=%d att=%d scav=%d pexp=%d) want(ptr=%v tok=%d prov=%v at=%d att=%d scav=%d pexp=%d)",
+				ip.ProvisionalExpiries < oi.DurableProvisionalExpiries || ip.ProvisionalExpiries > oi.ProvisionalExpiries {
+				t.Fatalf("%s: InProg item %x metadata mismatch: got(ptr=%v tok=%d at=%d att=%d scav=%d pexp=%d) want(ptr=%v tok=%d at=%d att=%d scav=%d pexp=[%d..%d])",
 					label, oi.ItemIDHash,
-					ip.Pointer, ip.LeaseToken, ip.Provisional, ip.AtMS, ip.Attempt, ip.ScavengeCount, ip.ProvisionalExpiries,
-					oi.Pointer, oi.LeaseToken, oi.Provisional, oi.AtMS, oi.Attempt, oi.ScavengeCount, oi.ProvisionalExpiries)
+					ip.Pointer, ip.LeaseToken, ip.AtMS, ip.Attempt, ip.ScavengeCount, ip.ProvisionalExpiries,
+					oi.Pointer, oi.LeaseToken, oi.AtMS, oi.Attempt, oi.ScavengeCount, oi.DurableProvisionalExpiries, oi.ProvisionalExpiries)
 			}
+			oi.ProvisionalExpiries = ip.ProvisionalExpiries
 			idB, _, plB, err := tbl.arena.ReadPackedItemCopy(ip.ArenaHandle, ip.EncodedLen)
 			if err != nil {
 				t.Fatalf("%s: ReadPackedItemCopy(InProg %x): %v", label, oi.ItemIDHash, err)
@@ -255,12 +263,13 @@ func (o *e2eOracle) verifyParity(t *testing.T, label string, sh *Shard, nowMS in
 		if inHot {
 			if hot.AtMS != oi.AtMS || hot.GroupID != oi.GroupID ||
 				hot.Attempt != oi.Attempt || hot.ScavengeCount != oi.ScavengeCount ||
-				hot.ProvisionalExpiries != oi.ProvisionalExpiries {
-				t.Fatalf("%s: Hot item %x metadata mismatch: got(at=%d att=%d scav=%d pexp=%d) want(at=%d att=%d scav=%d pexp=%d)",
+				hot.ProvisionalExpiries < oi.DurableProvisionalExpiries || hot.ProvisionalExpiries > oi.ProvisionalExpiries {
+				t.Fatalf("%s: Hot item %x metadata mismatch: got(at=%d att=%d scav=%d pexp=%d) want(at=%d att=%d scav=%d pexp=[%d..%d])",
 					label, oi.ItemIDHash,
 					hot.AtMS, hot.Attempt, hot.ScavengeCount, hot.ProvisionalExpiries,
-					oi.AtMS, oi.Attempt, oi.ScavengeCount, oi.ProvisionalExpiries)
+					oi.AtMS, oi.Attempt, oi.ScavengeCount, oi.DurableProvisionalExpiries, oi.ProvisionalExpiries)
 			}
+			oi.ProvisionalExpiries = hot.ProvisionalExpiries
 			idB, _, plB, err := tbl.arena.ReadPackedItemCopy(hot.ArenaHandle, hot.EncodedLen)
 			if err != nil {
 				t.Fatalf("%s: ReadPackedItemCopy(Hot %x): %v", label, oi.ItemIDHash, err)
@@ -505,6 +514,20 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		return list[rng.Intn(len(list))]
 	}
 
+	pickConfirmed := func() *e2eOracleItem {
+		var list []*e2eOracleItem
+		for _, it := range oracle.items {
+			if it.InProg && !it.Provisional {
+				list = append(list, it)
+			}
+		}
+		if len(list) == 0 {
+			return nil
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash.Less(list[j].ItemIDHash) })
+		return list[rng.Intn(len(list))]
+	}
+
 	crashAndReplay := func(step int) {
 		t.Helper()
 		tail.drain(w, shardID, ops)
@@ -529,6 +552,18 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 		// bounded WAL replay strictly > ckptLSN.
 		w, cold, coldIdx, sh = openStack()
 		tbl = sh.Table()
+		// Volatile provisional reservations are primary-local DRAM state and
+		// are intentionally dropped on process crash / restart.
+		for _, it := range oracle.items {
+			it.DurableProvisionalExpiries = 0
+			if it.InProg && it.Provisional {
+				oracle.recordZombie(it)
+				it.InProg = false
+				it.Provisional = false
+				it.LeaseToken = 0
+				it.LeaseExpiresAtMS = 0
+			}
+		}
 		oracle.verifyParity(t, fmt.Sprintf("step=%d(post-crash)", step), sh, clk.NowMS())
 		requireColdCopiesAt(t, ctx, tbl, fmt.Sprintf("step=%d(post-crash)", step))
 	}
@@ -597,6 +632,12 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 					}
 				}
 				break
+			}
+			if oi.InProg && oi.Provisional {
+				oracle.recordZombie(oi)
+				oi.InProg = false
+				oi.LeaseToken = 0
+				oi.Provisional = false
 			}
 			if req.HasAtMS {
 				oi.AtMS = req.NewAtMS
@@ -753,12 +794,13 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				}
 				if ci.GroupID != oi.GroupID || ci.AtMS != oi.AtMS || ci.EnqueueLSN != oi.EnqueueLSN ||
 					ci.Attempt != oi.Attempt || ci.ScavengeCount != oi.ScavengeCount ||
-					ci.ProvisionalExpiries != oi.ProvisionalExpiries {
-					t.Fatalf("step %d: claimed item %x revision/meta mismatch: got(at=%d lsn=%d att=%d scav=%d pexp=%d) want(at=%d lsn=%d att=%d scav=%d pexp=%d)",
+					ci.ProvisionalExpiries < oi.DurableProvisionalExpiries || ci.ProvisionalExpiries > oi.ProvisionalExpiries {
+					t.Fatalf("step %d: claimed item %x revision/meta mismatch: got(at=%d lsn=%d att=%d scav=%d pexp=%d) want(at=%d lsn=%d att=%d scav=%d pexp=[%d..%d])",
 						step, ci.ItemIDHash,
 						ci.AtMS, ci.EnqueueLSN, ci.Attempt, ci.ScavengeCount, ci.ProvisionalExpiries,
-						oi.AtMS, oi.EnqueueLSN, oi.Attempt, oi.ScavengeCount, oi.ProvisionalExpiries)
+						oi.AtMS, oi.EnqueueLSN, oi.Attempt, oi.ScavengeCount, oi.DurableProvisionalExpiries, oi.ProvisionalExpiries)
 				}
+				oi.ProvisionalExpiries = ci.ProvisionalExpiries
 				oi.InProg = true
 				oi.LeaseToken = ci.LeaseToken
 				oi.LeaseExpiresAtMS = ci.LeaseExpiresAtMS
@@ -771,7 +813,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			if oi == nil {
 				break
 			}
-			if op == 50 {
+			if op == 50 && !oi.Provisional {
 				newPayload := []byte(fmt.Sprintf("requeued-pl-%d-%d-att%d", seed, step, oi.Attempt+1))
 				newAt := now + int64(rng.Intn(1000))
 				if oracle.sequential[oi.Pointer] {
@@ -808,31 +850,42 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				break
 			}
 			newTTL := int64(2500 + rng.Intn(4000))
+			var err error
 			if oi.Provisional && rng.Intn(2) == 0 {
-				if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+				err = tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
 					ItemIDHash: oi.ItemIDHash,
 					LeaseToken: oi.LeaseToken,
 					LeaseTTLMS: newTTL,
 					ClientID:   oi.ClientID,
-				}); err != nil {
-					t.Fatalf("step %d: ConfirmLease: %v", step, err)
-				}
+				})
 			} else {
-				if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
+				err = tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
 					ItemIDHash:    oi.ItemIDHash,
 					LeaseToken:    oi.LeaseToken,
 					NewLeaseTTLMS: newTTL,
 					Confirm:       true,
 					ClientID:      oi.ClientID,
-				}); err != nil {
-					t.Fatalf("step %d: ExtendLease: %v", step, err)
+				})
+			}
+			if oi.Provisional && scopes.pointerPaused(oi.Pointer) {
+				if !errors.Is(err, queue.ErrInvalidLease) {
+					t.Fatalf("step %d: ConfirmLease on paused scope: got %v, want ErrInvalidLease", step, err)
 				}
+				oracle.recordZombie(oi)
+				oi.InProg = false
+				oi.Provisional = false
+				oi.LeaseToken = 0
+				oi.LeaseExpiresAtMS = 0
+				break
+			}
+			if err != nil {
+				t.Fatalf("step %d: ExtendLease/ConfirmLease: %v", step, err)
 			}
 			oi.LeaseExpiresAtMS = now + newTTL
 			oi.Provisional = false
 
 		case op < 60: // AckLease
-			oi := pickLeased()
+			oi := pickConfirmed()
 			if oi == nil {
 				break
 			}
@@ -870,7 +923,7 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 			}
 
 		case op < 67: // CommitLease (atomic ack + enqueue follow-up)
-			oi := pickLeased()
+			oi := pickConfirmed()
 			if oi == nil {
 				break
 			}
@@ -1089,6 +1142,9 @@ func runEndToEndFaultSeed(t *testing.T, seed int64, crashMode sim.PowerLossMode,
 				t.Fatalf("step %d: FlushAndCheckpoint: %v", step, err)
 			}
 			if ckptLSN > 0 {
+				for _, it := range oracle.items {
+					it.DurableProvisionalExpiries = it.ProvisionalExpiries
+				}
 				checkpoints++
 				if err := sh.ReclaimWAL(ctx); err != nil {
 					t.Fatalf("step %d: ReclaimWAL: %v", step, err)

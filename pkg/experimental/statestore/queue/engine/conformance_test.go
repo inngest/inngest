@@ -239,6 +239,20 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 		return list[rng.Intn(len(list))]
 	}
 
+	pickConfirmed := func() *oracleItem {
+		var list []*oracleItem
+		for _, it := range oracle.items {
+			if it.InProg && !it.Provisional {
+				list = append(list, it)
+			}
+		}
+		if len(list) == 0 {
+			return nil
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash.Less(list[j].ItemIDHash) })
+		return list[rng.Intn(len(list))]
+	}
+
 	pickX := func(leased bool, preferCold bool) *oracleItem {
 		var all, cold []*oracleItem
 		for _, it := range oracle.items {
@@ -310,6 +324,12 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 					}
 				}
 				break
+			}
+			if oi.InProg && oi.Provisional {
+				// Any hot MutateItemByID clears a primary-local volatile reservation.
+				oi.InProg = false
+				oi.LeaseToken = 0
+				oi.Provisional = false
 			}
 			if req.HasAtMS {
 				oi.AtMS = req.NewAtMS
@@ -464,27 +484,39 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 				break
 			}
 			newTTL := int64(2000 + rng.Intn(5000))
+			var err error
 			if oi.Provisional && xrng.Intn(2) == 0 {
-				if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+				err = tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
 					ItemIDHash: oi.ItemIDHash,
 					LeaseToken: oi.LeaseToken,
 					LeaseTTLMS: newTTL,
-				}); err != nil {
-					t.Fatalf("step %d: ConfirmLease: %v", step, err)
+				})
+			} else {
+				err = tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
+					ItemIDHash:    oi.ItemIDHash,
+					LeaseToken:    oi.LeaseToken,
+					NewLeaseTTLMS: newTTL,
+					Confirm:       true,
+				})
+			}
+			if oi.Provisional && scopes.pointerPaused(oi.Pointer) {
+				if !errors.Is(err, queue.ErrInvalidLease) {
+					t.Fatalf("step %d: ConfirmLease on paused scope: got %v, want ErrInvalidLease", step, err)
 				}
-			} else if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
-				ItemIDHash:    oi.ItemIDHash,
-				LeaseToken:    oi.LeaseToken,
-				NewLeaseTTLMS: newTTL,
-				Confirm:       true,
-			}); err != nil {
-				t.Fatalf("step %d: ExtendLease: %v", step, err)
+				oi.InProg = false
+				oi.Provisional = false
+				oi.LeaseToken = 0
+				oi.LeaseExpiresAtMS = 0
+				break
+			}
+			if err != nil {
+				t.Fatalf("step %d: ExtendLease/ConfirmLease: %v", step, err)
 			}
 			oi.LeaseExpiresAtMS = now + newTTL
 			oi.Provisional = false
 
 		case op < 64: // AckLease
-			oi := pickLeased()
+			oi := pickConfirmed()
 			if oi == nil {
 				break
 			}
@@ -511,7 +543,7 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 			}
 
 		case op < 72: // CommitLease (atomic ack + enqueue next)
-			oi := pickLeased()
+			oi := pickConfirmed()
 			if oi == nil {
 				break
 			}
@@ -576,7 +608,7 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 			oracle.parked[oi.Pointer] = clampParkWakeAtMS(now, 0, parkTTL, maxParkTTLMS)
 
 		case op < 83: // Requeue
-			oi := pickLeased()
+			oi := pickConfirmed()
 			if oi == nil {
 				break
 			}
@@ -754,6 +786,16 @@ func runDifferentialOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 				}
 				tbl = newTbl
 				log.BindTable(tbl)
+				// Volatile provisional reservations are primary-local DRAM state and
+				// are intentionally dropped on process crash / restart.
+				for _, it := range oracle.items {
+					if it.InProg && it.Provisional {
+						it.InProg = false
+						it.Provisional = false
+						it.LeaseToken = 0
+						it.LeaseExpiresAtMS = 0
+					}
+				}
 			}
 		}
 
@@ -875,21 +917,23 @@ type realColdLedgerItem struct {
 	LeaseToken          uint64
 	ExpiresAtMS         int64
 	Provisional         bool
-	Attempt             uint32
-	ScavengeCount       uint32
-	ProvisionalExpiries uint32
+	Attempt                    uint32
+	ScavengeCount              uint32
+	ProvisionalExpiries        uint32
+	DurableProvisionalExpiries uint32
 }
 
 type realColdLedger struct {
-	items          map[queue.ItemKey]*realColdLedgerItem
-	canceledGroups map[[16]byte]bool
-	parked         map[queue.PointerKey]int64
-	sequential     map[queue.PointerKey]bool
-	nextEnqOrder   uint64
-	lastLeaseToken uint64
-	maxAtMS        int64
-	maxParkTTLMS   int64
-	scopes         *scopeControlModel
+	items               map[queue.ItemKey]*realColdLedgerItem
+	canceledGroups      map[[16]byte]bool
+	parked              map[queue.PointerKey]int64
+	sequential          map[queue.PointerKey]bool
+	nextEnqOrder        uint64
+	lastReplicatedToken uint64
+	lastVolatileToken   uint64
+	maxAtMS             int64
+	maxParkTTLMS        int64
+	scopes              *scopeControlModel
 }
 
 func newRealColdLedger(maxParkTTLMS int64) *realColdLedger {
@@ -1111,21 +1155,32 @@ func (l *realColdLedger) verifyAndApplyClaimBatch(
 			t.Fatalf("%s: ClaimBatch[%d] (%s) Payload mismatch (stale cold revert?): got %q want %q",
 				label, i, ci.ItemID, ci.Payload, want.Payload)
 		}
-		if ci.Attempt != want.Attempt || ci.ScavengeCount != want.ScavengeCount || ci.ProvisionalExpiries != want.ProvisionalExpiries {
-			t.Fatalf("%s: ClaimBatch[%d] (%s) counters mismatch: got (Attempt=%d Scavenge=%d ProvExp=%d) want (Attempt=%d Scavenge=%d ProvExp=%d)",
+		if ci.Attempt != want.Attempt || ci.ScavengeCount != want.ScavengeCount ||
+			ci.ProvisionalExpiries < want.DurableProvisionalExpiries || ci.ProvisionalExpiries > want.ProvisionalExpiries {
+			t.Fatalf("%s: ClaimBatch[%d] (%s) counters mismatch: got (Attempt=%d Scavenge=%d ProvExp=%d) want (Attempt=%d Scavenge=%d ProvExp=[%d..%d])",
 				label, i, ci.ItemID,
 				ci.Attempt, ci.ScavengeCount, ci.ProvisionalExpiries,
-				want.Attempt, want.ScavengeCount, want.ProvisionalExpiries)
+				want.Attempt, want.ScavengeCount, want.DurableProvisionalExpiries, want.ProvisionalExpiries)
 		}
+		want.ProvisionalExpiries = ci.ProvisionalExpiries
+		want.DurableProvisionalExpiries = ci.ProvisionalExpiries
 		if ci.Provisional != provisional {
 			t.Fatalf("%s: ClaimBatch[%d] (%s) Provisional=%v want %v",
 				label, i, ci.ItemID, ci.Provisional, provisional)
 		}
-		if ci.LeaseToken <= l.lastLeaseToken {
-			t.Fatalf("%s: ClaimBatch[%d] (%s) non-monotonic LeaseToken=%d <= last=%d",
-				label, i, ci.ItemID, ci.LeaseToken, l.lastLeaseToken)
+		if queue.IsVolatileLeaseToken(ci.LeaseToken) {
+			if ci.LeaseToken <= l.lastVolatileToken {
+				t.Fatalf("%s: ClaimBatch[%d] (%s) non-monotonic volatile LeaseToken=%#x <= last=%#x",
+					label, i, ci.ItemID, ci.LeaseToken, l.lastVolatileToken)
+			}
+			l.lastVolatileToken = ci.LeaseToken
+		} else {
+			if ci.LeaseToken <= l.lastReplicatedToken {
+				t.Fatalf("%s: ClaimBatch[%d] (%s) non-monotonic replicated LeaseToken=%d <= last=%d",
+					label, i, ci.ItemID, ci.LeaseToken, l.lastReplicatedToken)
+			}
+			l.lastReplicatedToken = ci.LeaseToken
 		}
-		l.lastLeaseToken = ci.LeaseToken
 
 		want.State = ledgerInProg
 		want.LeaseToken = ci.LeaseToken
@@ -1372,6 +1427,20 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 		return list[rng.Intn(len(list))]
 	}
 
+	pickConfirmedInProg := func() *realColdLedgerItem {
+		var list []*realColdLedgerItem
+		for _, it := range ledger.items {
+			if it.State == ledgerInProg && !it.Provisional {
+				list = append(list, it)
+			}
+		}
+		if len(list) == 0 {
+			return nil
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].ItemIDHash.Less(list[j].ItemIDHash) })
+		return list[rng.Intn(len(list))]
+	}
+
 	pickLive := func() *realColdLedgerItem {
 		var list []*realColdLedgerItem
 		for _, it := range ledger.items {
@@ -1576,21 +1645,45 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 			}
 			newTTL := int64(1500 + rng.Intn(4000))
 			confirm := it.Provisional && rng.Intn(2) == 0
+			if it.Provisional && !confirm {
+				// Decision 1: ExtendLease(Confirm: false) on an unconfirmed volatile lease must reject.
+				if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
+					ItemIDHash:    it.ItemIDHash,
+					LeaseToken:    it.LeaseToken,
+					NewLeaseTTLMS: newTTL,
+					Confirm:       false,
+				}); !errors.Is(err, queue.ErrInvalidLease) {
+					t.Fatalf("step %d: ExtendLease(Confirm=false) on volatile lease: got %v, want ErrInvalidLease", step, err)
+				}
+				break
+			}
+			var err error
 			if confirm && xrng.Intn(2) == 0 {
-				if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+				err = tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
 					ItemIDHash: it.ItemIDHash,
 					LeaseToken: it.LeaseToken,
 					LeaseTTLMS: newTTL,
-				}); err != nil {
-					t.Fatalf("step %d: ConfirmLease: %v", step, err)
+				})
+			} else {
+				err = tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
+					ItemIDHash:    it.ItemIDHash,
+					LeaseToken:    it.LeaseToken,
+					NewLeaseTTLMS: newTTL,
+					Confirm:       confirm,
+				})
+			}
+			if it.Provisional && scopes.pointerPaused(it.Pointer) {
+				if !errors.Is(err, queue.ErrInvalidLease) {
+					t.Fatalf("step %d: ConfirmLease on paused scope: got %v, want ErrInvalidLease", step, err)
 				}
-			} else if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
-				ItemIDHash:    it.ItemIDHash,
-				LeaseToken:    it.LeaseToken,
-				NewLeaseTTLMS: newTTL,
-				Confirm:       confirm,
-			}); err != nil {
-				t.Fatalf("step %d: ExtendLease: %v", step, err)
+				it.State = ledgerQueued
+				it.LeaseToken = 0
+				it.ExpiresAtMS = 0
+				it.Provisional = false
+				break
+			}
+			if err != nil {
+				t.Fatalf("step %d: ExtendLease/ConfirmLease: %v", step, err)
 			}
 			it.ExpiresAtMS = now + newTTL
 			if confirm {
@@ -1598,7 +1691,7 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 			}
 
 		case op < 64: // AckLease
-			it := pickInProg()
+			it := pickConfirmedInProg()
 			if it == nil {
 				break
 			}
@@ -1632,7 +1725,7 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 			}
 
 		case op < 70: // CommitLease (atomic ack + enqueue successor)
-			it := pickInProg()
+			it := pickConfirmedInProg()
 			if it == nil {
 				break
 			}
@@ -1704,7 +1797,7 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 			ledger.parked[it.Pointer] = clampParkWakeAtMS(now, 0, parkTTL, maxParkTTLMS)
 
 		case op < 82: // Requeue with ReplacePayload: true (bumps Attempt, updates AtMS & Payload!)
-			it := pickInProg()
+			it := pickConfirmedInProg()
 			if it == nil {
 				break
 			}
@@ -1868,6 +1961,18 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 			env.crashAndReopen(ctx)
 			totalCrashes++
 			tbl = env.sh.Table()
+			ledger.lastVolatileToken = 0
+			for _, it := range ledger.items {
+				// Volatile provisional scavenge increments ProvisionalExpiries in DRAM
+				// only (0 WAL), so an abrupt crash may revert it to its durable value.
+				it.DurableProvisionalExpiries = 0
+				if it.State == ledgerInProg && it.Provisional {
+					it.State = ledgerQueued
+					it.LeaseToken = 0
+					it.ExpiresAtMS = 0
+					it.Provisional = false
+				}
+			}
 			ledger.verifyParity(t, fmt.Sprintf("step %d post-crash-recovery", step), now, tbl)
 			requireLaneNormalMonotonicAndUnique(t, ctx, fmt.Sprintf("step %d post-crash-recovery", step), tbl, env.cold, env.shOpts.VShard, ptrs)
 			requireColdCopiesAt(t, ctx, tbl, fmt.Sprintf("step %d post-crash-recovery", step))
@@ -1925,6 +2030,7 @@ func runRealColdOracleSeed(t *testing.T, seed int64, steps int) *opCounts {
 			if it.Provisional {
 				it.Provisional = false
 				it.ProvisionalExpiries++
+				it.DurableProvisionalExpiries++
 				wantProv++
 			} else {
 				var dropped bool
@@ -2036,6 +2142,12 @@ func (l *realColdLedger) applyMutate(it *realColdLedgerItem, req queue.MutateIte
 		it.Provisional = false
 		return
 	}
+	if it.State == ledgerInProg && it.Provisional {
+		it.State = ledgerQueued
+		it.LeaseToken = 0
+		it.ExpiresAtMS = 0
+		it.Provisional = false
+	}
 	if req.HasAtMS {
 		it.AtMS = req.NewAtMS
 		l.maxAtMS = max(l.maxAtMS, it.AtMS)
@@ -2051,7 +2163,7 @@ func (l *realColdLedger) applyMutate(it *realColdLedgerItem, req queue.MutateIte
 	}
 }
 
-// pickLedgerX returns a random live item that is leased or queued as asked.
+// pickLedgerX returns a random live item that is confirmed-leased or unleased as asked.
 // with preferCold it picks from the items that GetItem reports in the cold
 // tier when there are any.
 func pickLedgerX(r *rand.Rand, tbl *Table, l *realColdLedger, leased, preferCold bool) *realColdLedgerItem {

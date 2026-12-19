@@ -12,13 +12,11 @@ import (
 var ErrBadPayload = errors.New("statestore/queue: malformed mutation payload")
 
 const (
-	mutFlagProvisional       uint8 = 1 << 0
-	mutFlagConfirm           uint8 = 1 << 1
+	mutFlagClaimConfirm      uint8 = 1 << 0
 	mutFlagHasPointer        uint8 = 1 << 2
 	mutFlagHasFlags          uint8 = 1 << 3
 	mutFlagReplacePayload    uint8 = 1 << 4
 	mutFlagSequential        uint8 = 1 << 5
-	mutFlagProvisionalExpiry uint8 = 1 << 6
 	mutFlagConfirmedScavenge uint8 = 1 << 7
 
 	// OpEnqueue-specific flags reusing bits unused by OpEnqueue.
@@ -268,8 +266,8 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		dst = append(dst, m.OwnerID[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.NowMS))
 		var bits uint8
-		if m.Provisional {
-			bits |= mutFlagProvisional
+		if m.Confirm {
+			bits |= mutFlagClaimConfirm
 		}
 		if m.Sequential {
 			bits |= mutFlagSequential
@@ -301,11 +299,7 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(m.LeaseExpiresAt))
-		var bits uint8
-		if m.Confirm {
-			bits |= mutFlagConfirm
-		}
-		dst = append(dst, bits)
+		dst = append(dst, 0)
 	case OpAckLease:
 		dst = append(dst, m.ItemIDHash[:]...)
 		dst = binary.LittleEndian.AppendUint64(dst, m.LeaseToken)
@@ -342,9 +336,6 @@ func AppendMutation(dst []byte, m *Mutation) []byte {
 		}
 		if m.ReplacePayload {
 			bits |= uint16(mutFlagReplacePayload)
-		}
-		if m.ProvisionalExpiry {
-			bits |= uint16(mutFlagProvisionalExpiry)
 		}
 		if m.ConfirmedScavenge {
 			bits |= uint16(mutFlagConfirmedScavenge)
@@ -684,10 +675,10 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		off += 8
 		bits := p[off]
 		off++
-		if bits&^(mutFlagProvisional|mutFlagSequential|mutFlagHasExpectedMutLSN|mutFlagHasLookaheadMS) != 0 {
+		if bits&^(mutFlagClaimConfirm|mutFlagSequential|mutFlagHasExpectedMutLSN|mutFlagHasLookaheadMS) != 0 {
 			return 0, false
 		}
-		m.Provisional = bits&mutFlagProvisional != 0
+		m.Confirm = bits&mutFlagClaimConfirm != 0
 		m.Sequential = bits&mutFlagSequential != 0
 		hasExpectedMutLSN := bits&mutFlagHasExpectedMutLSN != 0
 		hasLookaheadMS := bits&mutFlagHasLookaheadMS != 0
@@ -750,10 +741,9 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		off += 8
 		bits := p[off]
 		off++
-		if bits&^mutFlagConfirm != 0 {
+		if bits != 0 {
 			return 0, false
 		}
-		m.Confirm = bits&mutFlagConfirm != 0
 		return off, true
 
 	case OpAckLease:
@@ -826,7 +816,7 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		off += 8
 		bits := binary.LittleEndian.Uint16(p[off:])
 		off += 2
-		const allowedRequeueBits = uint16(mutFlagHasPointer|mutFlagHasFlags|mutFlagReplacePayload|mutFlagProvisionalExpiry|mutFlagConfirmedScavenge|mutFlagIsScavenge|mutFlagHasExpectedExpiry|mutFlagHasExpectedLeaseVersion) |
+		const allowedRequeueBits = uint16(mutFlagHasPointer|mutFlagHasFlags|mutFlagReplacePayload|mutFlagConfirmedScavenge|mutFlagIsScavenge|mutFlagHasExpectedExpiry|mutFlagHasExpectedLeaseVersion) |
 			mutFlagRequeueHasAttempt | mutFlagRequeueHasSupersedeLSN | mutFlagRequeueDropCanceled
 		if bits&^allowedRequeueBits != 0 {
 			return 0, false
@@ -834,7 +824,6 @@ func decodeMutation(m *Mutation, p []byte) (int, bool) {
 		m.HasPointer = bits&uint16(mutFlagHasPointer) != 0
 		m.HasFlags = bits&uint16(mutFlagHasFlags) != 0
 		m.ReplacePayload = bits&uint16(mutFlagReplacePayload) != 0
-		m.ProvisionalExpiry = bits&uint16(mutFlagProvisionalExpiry) != 0
 		m.ConfirmedScavenge = bits&uint16(mutFlagConfirmedScavenge) != 0
 		m.IsScavenge = bits&uint16(mutFlagIsScavenge) != 0
 		hasExpectedExpiry := bits&uint16(mutFlagHasExpectedExpiry) != 0

@@ -323,14 +323,11 @@ func (ps *pointerState) decProvisionalLocked() {
 	}
 }
 
-// releaseInProgLocked removes one lease of e from the pointer's in-progress
-// and provisional counts.  the caller locks the pointer's stripe.
-func (ps *pointerState) releaseInProgLocked(e *InProgEntry) {
+// releaseInProgLocked removes one confirmed lease of e from the pointer's
+// in-progress count. The caller locks the pointer's stripe.
+func (ps *pointerState) releaseInProgLocked(_ *InProgEntry) {
 	if ps.inProgCount > 0 {
 		ps.inProgCount--
-	}
-	if e.Provisional {
-		ps.decProvisionalLocked()
 	}
 }
 
@@ -438,12 +435,9 @@ func (ps *pointerState) canBeReady() bool {
 }
 
 // volatileProvCountLocked returns the number of primary-local volatile
-// reservations on ps. Caller locks st.mu.
+// reservations on ps in O(1). Caller locks st.mu.
 func (t *Table) volatileProvCountLocked(ps *pointerState) int64 {
-	if t.prov.Len() == 0 {
-		return 0
-	}
-	return t.prov.CountForPointer(ps.ptr)
+	return ps.provisionalCount
 }
 
 // unreservedHotLenLocked returns the number of unreserved items in ps.hw.

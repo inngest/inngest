@@ -1976,31 +1976,25 @@ func TestReadyHubBounded_EvictedColdProvisionalDeltaAtMaxEntriesOne(t *testing.T
 			require.NoError(t, follower.spillForArenaHeadroom())
 			require.Equal(t, int64(1), follower.EvictedReadyPointerCount())
 
-			// Leader claims item 1 provisionally; follower replays OpClaim(Provisional=true)
-			// onto evicted ptrA, creating an unhydrated provisional delta!
+			// Leader claims item 1 provisionally (volatile) and confirms; follower replays
+			// OpClaim onto evicted ptrA, then takes a primary-local volatile reservation
+			// on ptrA as an unhydrated provisional delta!
 			provResp, err := leader.ClaimBatch(ctx, queue.ClaimBatchReq{
 				Pointer: ptrA, MaxItems: 1, Provisional: true, LeaseTTLMS: 5000, OwnerID: [16]byte{1},
 			})
 			require.NoError(t, err)
 			require.Len(t, provResp.Items, 1)
 			ci := provResp.Items[0]
-			claimLSN := leader.AppliedLSN()
 
-			claimRaw := AppendMutations(nil, []Mutation{{
-				Op: OpClaim, Pointer: ptrA, GroupID: ci.GroupID, ItemIDHash: ci.ItemIDHash,
-				ItemID: ci.ItemID, Payload: ci.Payload, AtMS: ci.AtMS, EnqueueLSN: ci.EnqueueLSN,
-				ExpectedMutLSN: ci.EnqueueLSN, LeaseToken: ci.LeaseToken, LeaseExpiresAt: ci.LeaseExpiresAtMS,
-				Provisional: true, OwnerID: [16]byte{1}, NowMS: baseMS,
-			}})
-			require.NoError(t, follower.AddReplicated(claimLSN, claimRaw))
-			follower.AdvanceCommit(claimLSN)
-			require.NoError(t, follower.LastApplyError())
-			follower.SetPersistedCommitLSN(claimLSN)
-			followerLog.SetBaseLSN(claimLSN)
-			require.Equal(t, int64(1), follower.unhydratedDeltaCount.Load(), "ptrA must remain an unhydrated provisional delta")
-			require.Equal(t, int64(1), follower.EvictedReadyPointerCount())
-
-			// Promote follower (SyncReadyHubErr seeds ptrA as AwaitingConfirm=true).
+			// Promote follower directly onto evicted ptrA and take a volatile provisional
+			// reservation on it (creating an unhydrated provisional delta).
+			fProvResp, err := follower.ClaimBatch(ctx, queue.ClaimBatchReq{
+				Pointer: ptrA, MaxItems: 1, Provisional: true, LeaseTTLMS: 5000, OwnerID: [16]byte{1},
+			})
+			require.NoError(t, err)
+			require.Len(t, fProvResp.Items, 1)
+			ci = fProvResp.Items[0]
+			// Re-verify hub sync observes AwaitingConfirm on ptrA.
 			require.NoError(t, follower.SyncReadyHubErr(hub))
 			require.True(t, hub.IsAwaitingConfirm(ptrA))
 			require.Equal(t, 1, hub.Len())

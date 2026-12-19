@@ -104,14 +104,13 @@ func makeTestItemKey(id uint64) queue.ItemKey {
 	return k
 }
 
-func makeTestEntry(ptrID, itemID uint64, expMS int64, provisional bool) *InProgEntry {
+func makeTestEntry(ptrID, itemID uint64, expMS int64, _ bool) *InProgEntry {
 	return &InProgEntry{
 		Pointer:          makeTestPtr(ptrID),
 		ItemIDHash:       makeTestItemKey(itemID),
 		LeaseToken:       itemID + 1000,
 		LeaseVersion:     1,
 		LeaseExpiresAtMS: expMS,
-		Provisional:      provisional,
 		heapIdx:          -1,
 	}
 }
@@ -314,11 +313,11 @@ func TestInProgMutate(t *testing.T) {
 	}
 	assertInvariants(t, s)
 
-	if cnt, _ := s.ProvisionalStatsForPointer(makeTestPtr(1)); cnt != 0 {
-		t.Fatalf("expected 0 provisional on ptr 1 after pointer mutation, got %d", cnt)
+	if removed := s.RemoveByPointer(makeTestPtr(1)); len(removed) != 1 || removed[0] != e2 {
+		t.Fatalf("expected 1 remaining entry (e2) on ptr 1 after pointer mutation, got %+v", removed)
 	}
-	if cnt, maxExp := s.ProvisionalStatsForPointer(makeTestPtr(99)); cnt != 1 || maxExp != 1000 {
-		t.Fatalf("expected (1, 1000) on ptr 99 after pointer mutation, got (%d, %d)", cnt, maxExp)
+	if removed := s.RemoveByPointer(makeTestPtr(99)); len(removed) != 1 || removed[0].LeaseExpiresAtMS != 1000 {
+		t.Fatalf("expected 1 entry (exp=1000) on ptr 99 after pointer mutation, got %+v", removed)
 	}
 }
 
@@ -391,30 +390,34 @@ func TestInProgRemoveByPointer(t *testing.T) {
 func TestInProgRemoveMatching(t *testing.T) {
 	s := newInProgStore()
 
-	// Ptr 1 has 4 entries (two provisional, two confirmed).
-	// Ptr 2 has 2 entries (both provisional).
-	// Ptr 3 has 2 entries (both confirmed).
-	s.Put(makeTestEntry(1, 1, 1000, true))
-	s.Put(makeTestEntry(1, 2, 1100, false))
-	s.Put(makeTestEntry(1, 3, 1200, true))
-	s.Put(makeTestEntry(1, 4, 1300, false))
-	s.Put(makeTestEntry(2, 5, 1400, true))
-	s.Put(makeTestEntry(2, 6, 1500, true))
-	s.Put(makeTestEntry(3, 7, 1600, false))
-	s.Put(makeTestEntry(3, 8, 1700, false))
+	// Ptr 1 has 4 entries (two with Flags=1, two with Flags=0).
+	// Ptr 2 has 2 entries (both Flags=1).
+	// Ptr 3 has 2 entries (both Flags=0).
+	mark := func(e *InProgEntry, flag uint16) *InProgEntry {
+		e.Flags = flag
+		return e
+	}
+	s.Put(mark(makeTestEntry(1, 1, 1000, false), 1))
+	s.Put(mark(makeTestEntry(1, 2, 1100, false), 0))
+	s.Put(mark(makeTestEntry(1, 3, 1200, false), 1))
+	s.Put(mark(makeTestEntry(1, 4, 1300, false), 0))
+	s.Put(mark(makeTestEntry(2, 5, 1400, false), 1))
+	s.Put(mark(makeTestEntry(2, 6, 1500, false), 1))
+	s.Put(mark(makeTestEntry(3, 7, 1600, false), 0))
+	s.Put(mark(makeTestEntry(3, 8, 1700, false), 0))
 	assertInvariants(t, s)
 
 	// Partial removal on ptr 1 + full removal on ptr 2 + zero removal on ptr 3.
 	removed := s.RemoveMatching(func(e *InProgEntry) bool {
-		return e.Provisional
+		return e.Flags == 1
 	})
 	if len(removed) != 4 {
-		t.Fatalf("expected 4 removed provisional entries, got %d", len(removed))
+		t.Fatalf("expected 4 removed flagged entries, got %d", len(removed))
 	}
 	for _, e := range removed {
 		assertDetached(t, e)
-		if !e.Provisional {
-			t.Fatalf("removed non-provisional entry %s", e.ItemIDHash)
+		if e.Flags != 1 {
+			t.Fatalf("removed unflagged entry %s", e.ItemIDHash)
 		}
 	}
 	assertInvariants(t, s)
@@ -426,71 +429,34 @@ func TestInProgRemoveMatching(t *testing.T) {
 	}
 
 	// Zero matches leaves state untouched.
-	if none := s.RemoveMatching(func(e *InProgEntry) bool { return e.Provisional }); len(none) != 0 {
+	if none := s.RemoveMatching(func(e *InProgEntry) bool { return e.Flags == 1 }); len(none) != 0 {
 		t.Fatalf("expected 0 removed entries, got %d", len(none))
 	}
 	assertInvariants(t, s)
 }
 
-func TestInProgProvisionalStatsForPointer(t *testing.T) {
+func TestInProgExtendAndRemove(t *testing.T) {
 	s := newInProgStore()
 	ptr1 := makeTestPtr(1)
-	ptr2 := makeTestPtr(2)
 
-	// Non-existent pointer.
-	if cnt, maxExp := s.ProvisionalStatsForPointer(ptr1); cnt != 0 || maxExp != 0 {
-		t.Fatalf("missing ptr: got (%d, %d), want (0, 0)", cnt, maxExp)
-	}
-
-	e1 := makeTestEntry(1, 1, 1000, true)
-	e2 := makeTestEntry(1, 2, 3000, false) // confirmed, higher exp should be ignored
-	e3 := makeTestEntry(1, 3, 2500, true)
-	e4 := makeTestEntry(2, 4, 9999, true) // different pointer
+	e1 := makeTestEntry(1, 1, 1000, false)
+	e3 := makeTestEntry(1, 3, 2500, false)
 	s.Put(e1)
-	s.Put(e2)
 	s.Put(e3)
-	s.Put(e4)
 	assertInvariants(t, s)
 
-	if cnt, maxExp := s.ProvisionalStatsForPointer(ptr1); cnt != 2 || maxExp != 2500 {
-		t.Fatalf("mixed ptr1: got (%d, %d), want (2, 2500)", cnt, maxExp)
-	}
-	if cnt, maxExp := s.ProvisionalStatsForPointer(ptr2); cnt != 1 || maxExp != 9999 {
-		t.Fatalf("ptr2: got (%d, %d), want (1, 9999)", cnt, maxExp)
-	}
-
-	// Extend e1 without confirm -> updates maxExp.
-	found, matched, ptr, wasProv, stillProv := s.Extend(e1.ItemIDHash, e1.LeaseToken, 4000, false, 10)
-	if !found || !matched || ptr != ptr1 || !wasProv || !stillProv {
-		t.Fatalf("unexpected Extend(confirm=false) result: found=%v matched=%v wasProv=%v stillProv=%v",
-			found, matched, wasProv, stillProv)
+	found, matched, ptr := s.Extend(e1.ItemIDHash, e1.LeaseToken, 4000, 10)
+	if !found || !matched || ptr != ptr1 {
+		t.Fatalf("unexpected Extend result: found=%v matched=%v ptr=%v", found, matched, ptr)
 	}
 	assertInvariants(t, s)
-	if cnt, maxExp := s.ProvisionalStatsForPointer(ptr1); cnt != 2 || maxExp != 4000 {
-		t.Fatalf("after extend(confirm=false): got (%d, %d), want (2, 4000)", cnt, maxExp)
-	}
 
-	// Extend e1 with confirm=true -> drops count and lowers maxExp back to e3.
-	found, matched, ptr, wasProv, stillProv = s.Extend(e1.ItemIDHash, e1.LeaseToken, 5000, true, 11)
-	if !found || !matched || ptr != ptr1 || !wasProv || stillProv {
-		t.Fatalf("unexpected Extend(confirm=true) result: found=%v matched=%v wasProv=%v stillProv=%v",
-			found, matched, wasProv, stillProv)
-	}
-	assertInvariants(t, s)
-	if cnt, maxExp := s.ProvisionalStatsForPointer(ptr1); cnt != 1 || maxExp != 2500 {
-		t.Fatalf("after extend(confirm=true): got (%d, %d), want (1, 2500)", cnt, maxExp)
-	}
-
-	// Remove e3 -> 0 provisional left on ptr1 (even though confirmed leases remain).
 	rem, found, matched := s.Remove(e3.ItemIDHash, e3.LeaseToken, true)
 	if !found || !matched || rem != e3 {
 		t.Fatalf("Remove e3 failed")
 	}
 	assertDetached(t, rem)
 	assertInvariants(t, s)
-	if cnt, maxExp := s.ProvisionalStatsForPointer(ptr1); cnt != 0 || maxExp != 0 {
-		t.Fatalf("after removing last provisional: got (%d, %d), want (0, 0)", cnt, maxExp)
-	}
 }
 
 func TestInProgClear(t *testing.T) {
@@ -526,10 +492,10 @@ func TestInProgRandomizedStress(t *testing.T) {
 	s := newInProgStore()
 
 	type refEntry struct {
-		ptr         queue.PointerKey
-		token       uint64
-		expMS       int64
-		provisional bool
+		ptr   queue.PointerKey
+		token uint64
+		expMS int64
+		flag  uint16
 	}
 	ref := make(map[queue.ItemKey]refEntry)
 
@@ -548,22 +514,6 @@ func TestInProgRandomizedStress(t *testing.T) {
 	}
 
 	var nextToken uint64 = 1
-	checkStats := func(ptr queue.PointerKey) {
-		var wantCnt, wantMax int64
-		for _, re := range ref {
-			if re.ptr == ptr && re.provisional {
-				wantCnt++
-				if re.expMS > wantMax {
-					wantMax = re.expMS
-				}
-			}
-		}
-		gotCnt, gotMax := s.ProvisionalStatsForPointer(ptr)
-		if gotCnt != wantCnt || gotMax != wantMax {
-			t.Fatalf("ProvisionalStatsForPointer(%+v) = (%d, %d), want (%d, %d)",
-				ptr, gotCnt, gotMax, wantCnt, wantMax)
-		}
-	}
 
 	for step := 0; step < steps; step++ {
 		op := rng.Intn(100)
@@ -572,7 +522,7 @@ func TestInProgRandomizedStress(t *testing.T) {
 			itemKey := items[rng.Intn(numItems)]
 			ptr := ptrs[rng.Intn(numPtrs)]
 			expMS := int64(100 + rng.Intn(5000))
-			prov := rng.Intn(2) == 0
+			flag := uint16(rng.Intn(2))
 			tok := nextToken
 			nextToken++
 			e := &InProgEntry{
@@ -581,7 +531,7 @@ func TestInProgRandomizedStress(t *testing.T) {
 				LeaseToken:       tok,
 				LeaseVersion:     1,
 				LeaseExpiresAtMS: expMS,
-				Provisional:      prov,
+				Flags:            flag,
 				heapIdx:          -1,
 			}
 			_, hadOld := ref[itemKey]
@@ -595,7 +545,7 @@ func TestInProgRandomizedStress(t *testing.T) {
 			if prev != nil {
 				assertDetached(t, prev)
 			}
-			ref[itemKey] = refEntry{ptr: ptr, token: tok, expMS: expMS, provisional: prov}
+			ref[itemKey] = refEntry{ptr: ptr, token: tok, expMS: expMS, flag: flag}
 
 		case op < 55: // Remove
 			itemKey := items[rng.Intn(numItems)]
@@ -632,8 +582,7 @@ func TestInProgRandomizedStress(t *testing.T) {
 				tok++
 			}
 			newExp := int64(100 + rng.Intn(5000))
-			confirm := rng.Intn(2) == 0
-			found, matched, gotPtr, wasProv, stillProv := s.Extend(itemKey, tok, newExp, confirm, uint64(step+1))
+			found, matched, gotPtr := s.Extend(itemKey, tok, newExp, uint64(step+1))
 			if found != exists {
 				t.Fatalf("step %d: Extend found=%v want %v", step, found, exists)
 			}
@@ -646,16 +595,10 @@ func TestInProgRandomizedStress(t *testing.T) {
 						t.Fatalf("step %d: Extend wrong token matched", step)
 					}
 				} else {
-					if !matched || wasProv != re.provisional {
-						t.Fatalf("step %d: Extend mismatch matched=%v wasProv=%v want %v", step, matched, wasProv, re.provisional)
+					if !matched {
+						t.Fatalf("step %d: Extend expected match", step)
 					}
 					re.expMS = newExp
-					if confirm {
-						re.provisional = false
-					}
-					if stillProv != re.provisional {
-						t.Fatalf("step %d: Extend stillProv=%v want %v", step, stillProv, re.provisional)
-					}
 					ref[itemKey] = re
 				}
 			}
@@ -699,18 +642,18 @@ func TestInProgRandomizedStress(t *testing.T) {
 				delete(ref, e.ItemIDHash)
 			}
 
-		case op < 92: // RemoveMatching
+		case op < 95: // RemoveMatching
 			cutoff := int64(100 + rng.Intn(5000))
-			onlyProv := rng.Intn(2) == 0
+			onlyFlag := rng.Intn(2) == 0
 			removed := s.RemoveMatching(func(e *InProgEntry) bool {
-				if onlyProv && !e.Provisional {
+				if onlyFlag && e.Flags != 1 {
 					return false
 				}
 				return e.LeaseExpiresAtMS <= cutoff
 			})
 			want := make(map[queue.ItemKey]struct{})
 			for k, re := range ref {
-				if onlyProv && !re.provisional {
+				if onlyFlag && re.flag != 1 {
 					continue
 				}
 				if re.expMS <= cutoff {
@@ -728,9 +671,6 @@ func TestInProgRandomizedStress(t *testing.T) {
 				delete(ref, e.ItemIDHash)
 			}
 
-		case op < 98: // ProvisionalStatsForPointer
-			checkStats(ptrs[rng.Intn(numPtrs)])
-
 		default: // Clear
 			cleared := s.Clear()
 			if len(cleared) != len(ref) {
@@ -746,11 +686,6 @@ func TestInProgRandomizedStress(t *testing.T) {
 			t.Fatalf("step %d: Len()=%d want %d", step, s.Len(), len(ref))
 		}
 		assertInvariants(t, s)
-	}
-
-	// Final full check across all pointers.
-	for _, ptr := range ptrs {
-		checkStats(ptr)
 	}
 }
 
@@ -772,7 +707,6 @@ func buildBenchInProgStore(noiseCount int, targetPtrs []queue.PointerKey, perTar
 				LeaseToken:       nextItem + 1,
 				LeaseVersion:     1,
 				LeaseExpiresAtMS: int64(50000 + j*1000),
-				Provisional:      j%2 == 0,
 				heapIdx:          -1,
 			}
 			nextItem++
@@ -782,22 +716,6 @@ func buildBenchInProgStore(noiseCount int, targetPtrs []queue.PointerKey, perTar
 		targetGroups[gi] = group
 	}
 	return s, targetGroups
-}
-
-func BenchmarkInProgProvisionalStatsForPointer_50kNoise(b *testing.B) {
-	targetPtr := makeTestPtr(1)
-	s, _ := buildBenchInProgStore(50_000, []queue.PointerKey{targetPtr}, 4)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	var sink int64
-	for i := 0; i < b.N; i++ {
-		cnt, maxExp := s.ProvisionalStatsForPointer(targetPtr)
-		sink += cnt + maxExp
-	}
-	if sink == 0 {
-		b.Fatalf("unexpected zero sink")
-	}
 }
 
 func BenchmarkInProgRemoveByPointer_4Leases_50kNoise(b *testing.B) {

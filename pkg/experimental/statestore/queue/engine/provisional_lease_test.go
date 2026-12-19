@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -11,7 +12,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
-	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
 // TestScopeFilterWildcardColdRefLaneAndProvisionalExtendLease verifies the
@@ -69,7 +69,8 @@ func TestScopeFilterWildcardColdRefLaneAndProvisionalExtendLease(t *testing.T) {
 		t.Fatalf("wheel dedicated entry must preserve IsWheel=true: ok=%v got=%+v err=%v", ok, got, err)
 	}
 
-	// downward provisional ExtendLease recomputes provisionalLeaseUntilMS.
+	// Volatile provisional leases reject ExtendLease(Confirm: false) with ErrInvalidLease,
+	// and recompute exact ProvisionalLeaseUntilMS across confirms.
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.UnixMilli(1_700_000_000_000))
 	log := NewLocalLog()
@@ -91,68 +92,56 @@ func TestScopeFilterWildcardColdRefLaneAndProvisionalExtendLease(t *testing.T) {
 			t.Fatalf("Enqueue %d: %v", i, err)
 		}
 	}
-	cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+	cl0, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
 		Pointer:     ptr,
-		MaxItems:    2,
-		LeaseTTLMS:  10_000,
+		MaxItems:    1,
+		LeaseTTLMS:  5_000,
 		Provisional: true,
 		ClientID:    "w-prov",
 	})
-	if err != nil || len(cl.Items) != 2 {
-		t.Fatalf("ClaimBatch: err=%v len=%d", err, len(cl.Items))
+	if err != nil || len(cl0.Items) != 1 {
+		t.Fatalf("ClaimBatch 0: err=%v len=%d", err, len(cl0.Items))
 	}
-	// Extend item 0 upward to +30s -> ProvisionalLeaseUntilMS raises in O(1) to +30s.
+	cl1, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    1,
+		LeaseTTLMS:  12_000,
+		Provisional: true,
+		ClientID:    "w-prov",
+	})
+	if err != nil || len(cl1.Items) != 1 {
+		t.Fatalf("ClaimBatch 1: err=%v len=%d", err, len(cl1.Items))
+	}
+	wantHigh := clk.NowMS() + 12_000
+	if lp := tbl.ListPointers(queue.ScopePath{}, 0); len(lp) != 1 || lp[0].ProvisionalLeaseUntilMS != wantHigh {
+		t.Fatalf("ProvisionalLeaseUntilMS = %+v, want %d", lp, wantHigh)
+	}
+	// ExtendLease without Confirm on an unconfirmed volatile lease must reject with ErrInvalidLease.
 	if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
-		ItemIDHash:    cl.Items[0].ItemIDHash,
-		LeaseToken:    cl.Items[0].LeaseToken,
+		ItemIDHash:    cl0.Items[0].ItemIDHash,
+		LeaseToken:    cl0.Items[0].LeaseToken,
 		NewLeaseTTLMS: 30_000,
 		ClientID:      "w-prov",
-	}); err != nil {
-		t.Fatalf("ExtendLease upward: %v", err)
+	}); !errors.Is(err, queue.ErrInvalidLease) {
+		t.Fatalf("ExtendLease(Confirm=false) on volatile lease: got %v, want ErrInvalidLease", err)
 	}
-	wantHigh := clk.NowMS() + 30_000
-	if lp := tbl.ListPointers(queue.ScopePath{}, 0); len(lp) != 1 || lp[0].ProvisionalLeaseUntilMS != wantHigh {
-		t.Fatalf("ProvisionalLeaseUntilMS after upward extend = %+v, want %d", lp, wantHigh)
-	}
-	// While provisionalCount > 1, downward ExtendLease preserves the conservative
-	// upper bound in O(1) without scanning all in-progress leases on the shard.
-	if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
-		ItemIDHash:    cl.Items[0].ItemIDHash,
-		LeaseToken:    cl.Items[0].LeaseToken,
-		NewLeaseTTLMS: 5_000,
-		ClientID:      "w-prov",
-	}); err != nil {
-		t.Fatalf("ExtendLease downward (count=2): %v", err)
-	}
-	if lp := tbl.ListPointers(queue.ScopePath{}, 0); len(lp) != 1 || lp[0].ProvisionalLeaseUntilMS != wantHigh {
-		t.Fatalf("ProvisionalLeaseUntilMS after downward extend with count=2 = %+v, want conservative %d", lp, wantHigh)
-	}
-	// Confirm item 1 -> provisionalCount drops to 1; now downward ExtendLease on
-	// the sole remaining provisional lease shortens ProvisionalLeaseUntilMS in O(1)!
+	// Confirm item 1 (the longer TTL) -> ProvisionalLeaseUntilMS drops to exact remaining item 0 expiry (+5s).
 	if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
-		ItemIDHash: cl.Items[1].ItemIDHash,
-		LeaseToken: cl.Items[1].LeaseToken,
+		ItemIDHash: cl1.Items[0].ItemIDHash,
+		LeaseToken: cl1.Items[0].LeaseToken,
 		LeaseTTLMS: 30_000,
 		ClientID:   "w-prov",
 	}); err != nil {
 		t.Fatalf("ConfirmLease item 1: %v", err)
 	}
-	if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{
-		ItemIDHash:    cl.Items[0].ItemIDHash,
-		LeaseToken:    cl.Items[0].LeaseToken,
-		NewLeaseTTLMS: 4_000,
-		ClientID:      "w-prov",
-	}); err != nil {
-		t.Fatalf("ExtendLease downward (count=1): %v", err)
-	}
-	wantSole := clk.NowMS() + 4_000
+	wantSole := clk.NowMS() + 5_000
 	if lp := tbl.ListPointers(queue.ScopePath{}, 0); len(lp) != 1 || lp[0].ProvisionalLeaseUntilMS != wantSole {
-		t.Fatalf("ProvisionalLeaseUntilMS after downward extend with count=1 = %+v, want %d", lp, wantSole)
+		t.Fatalf("ProvisionalLeaseUntilMS after confirming longer item = %+v, want %d", lp, wantSole)
 	}
 	// Confirming the last provisional lease immediately clears ProvisionalLeaseUntilMS to 0.
 	if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
-		ItemIDHash: cl.Items[0].ItemIDHash,
-		LeaseToken: cl.Items[0].LeaseToken,
+		ItemIDHash: cl0.Items[0].ItemIDHash,
+		LeaseToken: cl0.Items[0].LeaseToken,
 		LeaseTTLMS: 30_000,
 		ClientID:   "w-prov",
 	}); err != nil {
@@ -240,12 +229,12 @@ func TestProvisionalLeaseTracking_AllTransitionsAndReadyObserver(t *testing.T) {
 	p2 := enqueueAndProvClaim("p-confirm-2", 9_000)
 	checkProv("after prov2", 2, true, now+9_000)
 
-	// Confirm p2 -> provisionalCount drops 2 -> 1 while ProvisionalLeaseUntilMS stays at the
-	// batch's conservative upper bound (now+9s) in O(1) without scanning inProg.
+	// Confirm p2 -> provisionalCount drops 2 -> 1 and ProvisionalLeaseUntilMS recomputes
+	// exact remaining max expiry (now+5s) from t.prov.
 	if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{ItemIDHash: p2.ItemIDHash, LeaseToken: p2.LeaseToken, LeaseTTLMS: 30_000}); err != nil {
 		t.Fatalf("ConfirmLease p2: %v", err)
 	}
-	checkProv("after confirm p2", 1, true, now+9_000)
+	checkProv("after confirm p2", 1, true, now+5_000)
 
 	// ExtendLease(Confirm=true) on p1 -> transitions 1 -> 0 and immediately clears ProvisionalLeaseUntilMS to 0!
 	if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{ItemIDHash: p1.ItemIDHash, LeaseToken: p1.LeaseToken, NewLeaseTTLMS: 30_000, Confirm: true}); err != nil {
@@ -257,23 +246,34 @@ func TestProvisionalLeaseTracking_AllTransitionsAndReadyObserver(t *testing.T) {
 	_ = tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: p1.ItemIDHash, LeaseToken: p1.LeaseToken})
 	_ = tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: p2.ItemIDHash, LeaseToken: p2.LeaseToken})
 
-	// B. AckLease directly on provisional lease.
-	pAck := enqueueAndProvClaim("p-ack", 4_000)
-	checkProv("before ack", 1, true, clk.NowMS()+4_000)
-	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: pAck.ItemIDHash, LeaseToken: pAck.LeaseToken}); err != nil {
-		t.Fatalf("AckLease prov: %v", err)
+	// B. Decision 1: AckLease / CommitLease / Requeue / ExtendLease(Confirm=false) directly
+	//    on an unconfirmed volatile provisional lease must reject with ErrInvalidLease
+	//    without dropping the reservation.
+	pGuard := enqueueAndProvClaim("p-decision1", 4_000)
+	checkProv("before decision1 checks", 1, true, clk.NowMS()+4_000)
+	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: pGuard.ItemIDHash, LeaseToken: pGuard.LeaseToken}); !errors.Is(err, queue.ErrInvalidLease) {
+		t.Fatalf("AckLease prov: got %v, want ErrInvalidLease", err)
 	}
-	checkProv("after ack", 0, false, 0)
-
-	// C. CommitLease directly on provisional lease.
-	pCommit := enqueueAndProvClaim("p-commit", 4_000)
-	checkProv("before commit", 1, true, clk.NowMS()+4_000)
 	if _, err := tbl.CommitLease(ctx, queue.CommitLeaseReq{
-		Ack: queue.AckLeaseReq{ItemIDHash: pCommit.ItemIDHash, LeaseToken: pCommit.LeaseToken},
-	}); err != nil {
-		t.Fatalf("CommitLease prov: %v", err)
+		Ack: queue.AckLeaseReq{ItemIDHash: pGuard.ItemIDHash, LeaseToken: pGuard.LeaseToken},
+	}); !errors.Is(err, queue.ErrInvalidLease) {
+		t.Fatalf("CommitLease prov: got %v, want ErrInvalidLease", err)
 	}
-	checkProv("after commit", 0, false, 0)
+	if err := tbl.Requeue(ctx, queue.RequeueReq{ItemIDHash: pGuard.ItemIDHash, LeaseToken: pGuard.LeaseToken, NewAtMS: clk.NowMS()}); !errors.Is(err, queue.ErrInvalidLease) {
+		t.Fatalf("Requeue prov: got %v, want ErrInvalidLease", err)
+	}
+	if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{ItemIDHash: pGuard.ItemIDHash, LeaseToken: pGuard.LeaseToken, NewLeaseTTLMS: 10_000}); !errors.Is(err, queue.ErrInvalidLease) {
+		t.Fatalf("ExtendLease(Confirm=false) prov: got %v, want ErrInvalidLease", err)
+	}
+	checkProv("after decision1 checks (still reserved)", 1, true, clk.NowMS()+4_000)
+	// Confirm then ack to clean up.
+	if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{ItemIDHash: pGuard.ItemIDHash, LeaseToken: pGuard.LeaseToken, LeaseTTLMS: 30_000}); err != nil {
+		t.Fatalf("ConfirmLease pGuard: %v", err)
+	}
+	checkProv("after confirm pGuard", 0, false, 0)
+	if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: pGuard.ItemIDHash, LeaseToken: pGuard.LeaseToken}); err != nil {
+		t.Fatalf("AckLease pGuard: %v", err)
+	}
 
 	// D. UnclaimAndPark on provisional lease.
 	pPark := enqueueAndProvClaim("p-park", 4_000)
@@ -289,17 +289,6 @@ func TestProvisionalLeaseTracking_AllTransitionsAndReadyObserver(t *testing.T) {
 	clk.Advance(2 * time.Second)
 	_, _ = tbl.PromoteDue(ctx, clk.NowMS())
 	// Drain pPark.
-	if cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 5_000}); err == nil && len(cl.Items) == 1 {
-		_ = tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: cl.Items[0].ItemIDHash, LeaseToken: cl.Items[0].LeaseToken})
-	}
-
-	// E. Requeue on provisional lease.
-	pReq := enqueueAndProvClaim("p-req", 4_000)
-	checkProv("before requeue", 1, true, clk.NowMS()+4_000)
-	if err := tbl.Requeue(ctx, queue.RequeueReq{ItemIDHash: pReq.ItemIDHash, LeaseToken: pReq.LeaseToken, NewAtMS: clk.NowMS()}); err != nil {
-		t.Fatalf("Requeue prov: %v", err)
-	}
-	checkProv("after requeue", 0, false, 0)
 	if cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 5_000}); err == nil && len(cl.Items) == 1 {
 		_ = tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: cl.Items[0].ItemIDHash, LeaseToken: cl.Items[0].LeaseToken})
 	}
@@ -359,72 +348,184 @@ func TestProvisionalLeaseTracking_AllTransitionsAndReadyObserver(t *testing.T) {
 	}
 }
 
-func TestProvisionalLeaseTracking_CheckpointRestore(t *testing.T) {
+func TestVolatileProvisional_ZeroWAL_ConfirmAcrossPark_AndSequentialPreserve(t *testing.T) {
 	ctx := context.Background()
-	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
-	walFS := sim.NewSimFS(sim.NewRand(9101))
-	coldFS := sim.NewSimFS(sim.NewRand(9102))
-	coldFS.SetRequireAlignedIO(coldqueue.PageSize)
+	tbl, _, clk, _, _ := newTestTable(t)
+	defer func() { _ = tbl.Close() }()
 
-	openShard := func() (*Shard, *wal.WAL, *coldqueue.ODirectFIFOWheelStore) {
-		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
-		if err != nil {
-			t.Fatalf("wal.Open: %v", err)
-		}
-		cq, err := coldqueue.Open(coldqueue.Options{
-			FS:                    coldFS,
-			Clock:                 clk,
-			SyncIO:                true,
-			PromoteThresholdBytes: 64 << 10,
-			MaxStagingBytes:       256 << 10,
-		})
-		if err != nil {
-			t.Fatalf("coldqueue.Open: %v", err)
-		}
-		sh, err := OpenShard(ctx, ShardOptions{
-			ShardID:     1,
-			VShard:      1,
-			WAL:         w,
-			Cold:        cq,
-			Clock:       clk,
-			AutoPersist: true,
-		})
-		if err != nil {
-			t.Fatalf("OpenShard: %v", err)
-		}
-		return sh, w, cq
-	}
-
-	sh1, w1, cq1 := openShard()
 	ptr := makeScopedPtr(9, 8, 7, 6, 1, 1)
 	gid := makeGroupIDWithTS(clk.NowMS(), 1)
-	if _, err := sh1.Table().Enqueue(ctx, queue.EnqueueReq{Pointer: ptr, ItemID: []byte("prov-ckpt"), GroupID: gid, AtMS: clk.NowMS()}); err != nil {
-		t.Fatalf("Enqueue: %v", err)
+	for i := range 3 {
+		if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("vol-%d", i)),
+			GroupID: gid,
+			AtMS:    clk.NowMS(),
+		}); err != nil {
+			t.Fatalf("Enqueue %d: %v", i, err)
+		}
 	}
-	clm, err := sh1.Table().ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 12_000, Provisional: true})
-	if err != nil || len(clm.Items) != 1 {
-		t.Fatalf("ClaimBatch: len=%d err=%v", len(clm.Items), err)
-	}
-	wantLeaseUntil := clk.NowMS() + 12_000
-	if _, err := sh1.FlushAndCheckpoint(ctx); err != nil {
-		t.Fatalf("FlushAndCheckpoint: %v", err)
-	}
-	_ = sh1.Close()
-	_ = cq1.Close()
-	_ = w1.Close()
 
-	sh2, w2, cq2 := openShard()
-	defer func() {
-		_ = sh2.Close()
-		_ = cq2.Close()
-		_ = w2.Close()
-	}()
-	if vs := sh2.Table().VerifyWatchdogInvariants(clk.NowMS()); len(vs) > 0 {
-		t.Fatalf("VerifyWatchdogInvariants after restore: %+v", vs)
+	// 1. Volatile ClaimBatch(Provisional: true) advances WAL LSN by 0.
+	lsn0 := tbl.AppliedLSN()
+	cl, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    3,
+		LeaseTTLMS:  5_000,
+		Provisional: true,
+		ClientID:    "w1",
+	})
+	if err != nil || len(cl.Items) != 3 {
+		t.Fatalf("ClaimBatch prov: len=%d err=%v", len(cl.Items), err)
 	}
-	list := sh2.ListPointers(ptr.Scope, queue.ScopeLevelL4)
-	if len(list) != 1 || list[0].ProvisionalCount != 1 || !list[0].AwaitingConfirm || list[0].ProvisionalLeaseUntilMS != wantLeaseUntil {
-		t.Fatalf("restored pointer summary unexpected: %+v (want leaseUntil=%d)", list, wantLeaseUntil)
+	if got := tbl.AppliedLSN(); got != lsn0 {
+		t.Fatalf("volatile ClaimBatch wrote WAL: LSN %d -> %d", lsn0, got)
+	}
+	for i, it := range cl.Items {
+		if !queue.IsVolatileLeaseToken(it.LeaseToken) {
+			t.Fatalf("item[%d] token %#x missing volatile bit", i, it.LeaseToken)
+		}
+	}
+
+	// 2. Volatile UnclaimAndPark with no park advances WAL LSN by 0.
+	if err := tbl.UnclaimAndPark(ctx, queue.UnclaimAndParkReq{
+		Pointer: ptr,
+		Items:   []queue.AckLeaseReq{{ItemIDHash: cl.Items[2].ItemIDHash, LeaseToken: cl.Items[2].LeaseToken}},
+	}); err != nil {
+		t.Fatalf("UnclaimAndPark no-park: %v", err)
+	}
+	if got := tbl.AppliedLSN(); got != lsn0 {
+		t.Fatalf("volatile UnclaimAndPark(no park) wrote WAL: LSN %d -> %d", lsn0, got)
+	}
+
+	// 3. Re-claim item 2 and let it expire via Scavenge -> 0 WAL advance.
+	cl2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    1,
+		LeaseTTLMS:  1_000,
+		Provisional: true,
+		ClientID:    "w1",
+	})
+	if err != nil || len(cl2.Items) != 1 || cl2.Items[0].ItemIDHash != cl.Items[2].ItemIDHash {
+		t.Fatalf("re-claim item 2: len=%d err=%v", len(cl2.Items), err)
+	}
+	clk.Advance(2 * time.Second)
+	scav, err := tbl.Scavenge(ctx, queue.ScavengeReq{MaxItems: 10})
+	if err != nil || scav.Requeued != 1 {
+		t.Fatalf("volatile Scavenge: resp=%+v err=%v", scav, err)
+	}
+	if got := tbl.AppliedLSN(); got != lsn0 {
+		t.Fatalf("volatile Scavenge wrote WAL: LSN %d -> %d", lsn0, got)
+	}
+
+	// 4. ConfirmLease writes exactly 1 WAL record and succeeds even if pointer was concurrently parked!
+	//    Park the pointer while cl.Items[0] is still provisionally held.
+	if err := tbl.UnclaimAndPark(ctx, queue.UnclaimAndParkReq{
+		Pointer:      ptr,
+		ParkWakeAtMS: clk.NowMS() + 60_000,
+	}); err != nil {
+		t.Fatalf("park pointer: %v", err)
+	}
+	lsnAfterPark := tbl.AppliedLSN()
+	if lsnAfterPark != lsn0+1 {
+		t.Fatalf("park pointer WAL advance: %d -> %d, want +1", lsn0, lsnAfterPark)
+	}
+	// ConfirmLease(cl.Items[0]) must succeed across the park (OpClaim{Confirm: true} skips ps.parked)
+	// and write exactly 1 WAL record.
+	cResp, err := tbl.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{
+		Items: []queue.ConfirmLeaseReq{{
+			ItemIDHash: cl.Items[0].ItemIDHash,
+			LeaseToken: cl.Items[0].LeaseToken,
+			LeaseTTLMS: 30_000,
+			ClientID:   "w1",
+		}},
+	})
+	if err != nil || len(cResp.Results) != 1 || cResp.Results[0].Err != nil {
+		t.Fatalf("ConfirmLeaseBatch across park: resp=%+v err=%v", cResp, err)
+	}
+	if got := tbl.AppliedLSN(); got != lsnAfterPark+1 {
+		t.Fatalf("ConfirmLeaseBatch WAL advance: %d -> %d, want +1", lsnAfterPark, got)
+	}
+	firstExp := cResp.Results[0].LeaseExpiresAtMS
+	// Idempotent retry of ConfirmLeaseBatch writes 0 WAL records and returns the same expiry.
+	lsnAfterConfirm := tbl.AppliedLSN()
+	cRetry, err := tbl.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{
+		Items: []queue.ConfirmLeaseReq{{
+			ItemIDHash: cl.Items[0].ItemIDHash,
+			LeaseToken: cl.Items[0].LeaseToken,
+			LeaseTTLMS: 30_000,
+			ClientID:   "w1",
+		}},
+	})
+	if err != nil || len(cRetry.Results) != 1 || cRetry.Results[0].Err != nil || cRetry.Results[0].LeaseExpiresAtMS != firstExp {
+		t.Fatalf("idempotent ConfirmLeaseBatch retry: resp=%+v err=%v wantExp=%d", cRetry, err, firstExp)
+	}
+	if got := tbl.AppliedLSN(); got != lsnAfterConfirm {
+		t.Fatalf("idempotent ConfirmLeaseBatch retry wrote WAL: %d -> %d", lsnAfterConfirm, got)
+	}
+
+	// 5. Sequential pointer confirm preservation:
+	//    Item B (AtMS=200) is provisionally reserved; earlier item A (AtMS=100) arrives;
+	//    ConfirmLease(B) must succeed (matching pre-volatile behavior), and ClaimBatch
+	//    must NOT claim A while B is in-progress until B is acked.
+	seqPtr := makeScopedPtr(9, 8, 7, 6, 1, 2)
+	baseMS := clk.NowMS()
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:    seqPtr,
+		ItemID:     []byte("seq-B"),
+		GroupID:    gid,
+		AtMS:       baseMS - 100,
+		Sequential: true,
+	}); err != nil {
+		t.Fatalf("Enqueue seq-B: %v", err)
+	}
+	seqClaim, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{
+		Pointer:     seqPtr,
+		MaxItems:    1,
+		LeaseTTLMS:  5_000,
+		Provisional: true,
+		ClientID:    "w-seq",
+	})
+	if err != nil || len(seqClaim.Items) != 1 {
+		t.Fatalf("ClaimBatch seq-B: len=%d err=%v", len(seqClaim.Items), err)
+	}
+	// Enqueue an earlier item A while B is provisionally held.
+	if _, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:    seqPtr,
+		ItemID:     []byte("seq-A"),
+		GroupID:    gid,
+		AtMS:       baseMS - 200,
+		Sequential: true,
+	}); err != nil {
+		t.Fatalf("Enqueue seq-A: %v", err)
+	}
+	// Another worker trying to claim seqPtr while B is provisionally reserved gets 0 items.
+	if blocked, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: seqPtr, MaxItems: 1, LeaseTTLMS: 5_000}); err != nil || len(blocked.Items) != 0 {
+		t.Fatalf("ClaimBatch while seq-B provisionally reserved: len=%d err=%v (want 0)", len(blocked.Items), err)
+	}
+	// ConfirmLease(seq-B) must succeed despite seq-A having earlier AtMS.
+	if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+		ItemIDHash: seqClaim.Items[0].ItemIDHash,
+		LeaseToken: seqClaim.Items[0].LeaseToken,
+		LeaseTTLMS: 30_000,
+		ClientID:   "w-seq",
+	}); err != nil {
+		t.Fatalf("ConfirmLease seq-B with earlier seq-A present: %v", err)
+	}
+	// While seq-B is confirmed in-progress, seq-A still cannot be claimed.
+	if blocked, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: seqPtr, MaxItems: 1, LeaseTTLMS: 5_000}); err != nil || len(blocked.Items) != 0 {
+		t.Fatalf("ClaimBatch while seq-B confirmed in-progress: len=%d err=%v (want 0)", len(blocked.Items), err)
+	}
+	// Ack seq-B -> seq-A becomes claimable.
+	if err := tbl.AckLease(ctx, queue.AckLeaseReq{
+		ItemIDHash: seqClaim.Items[0].ItemIDHash,
+		LeaseToken: seqClaim.Items[0].LeaseToken,
+	}); err != nil {
+		t.Fatalf("AckLease seq-B: %v", err)
+	}
+	nextClaim, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: seqPtr, MaxItems: 1, LeaseTTLMS: 5_000})
+	if err != nil || len(nextClaim.Items) != 1 || string(nextClaim.Items[0].ItemID) != "seq-A" {
+		t.Fatalf("ClaimBatch after ack seq-B: items=%+v err=%v", nextClaim.Items, err)
 	}
 }
 
@@ -678,35 +779,30 @@ func TestAIMDProvisionalWindowEdgeCases(t *testing.T) {
 			}
 		}
 
-		// Claim 2 provisional items (provisionalCount=2 < provLimit=5 -> not awaiting).
-		b2, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 2, LeaseTTLMS: 1_000, Provisional: true})
-		if err != nil || len(b2.Items) != 2 {
-			t.Fatalf("ClaimBatch b2: len=%d err=%v", len(b2.Items), err)
+		// Claim 2 provisional items with staggered TTLs so only b2a expires during Scavenge
+		// (provisionalCount=2 < provLimit=5 -> not awaiting).
+		b2a, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 1_000, Provisional: true})
+		if err != nil || len(b2a.Items) != 1 {
+			t.Fatalf("ClaimBatch b2a: len=%d err=%v", len(b2a.Items), err)
+		}
+		b2b, err := tbl.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 20_000, Provisional: true})
+		if err != nil || len(b2b.Items) != 1 {
+			t.Fatalf("ClaimBatch b2b: len=%d err=%v", len(b2b.Items), err)
 		}
 		if hub.IsAwaitingConfirm(ptr) {
 			t.Fatal("expected bucket selectable with provisionalCount=2 < provLimit=5")
 		}
 
-		// Extend item[1] so only item[0] expires, then install an item tombstone
-		// covering item[0] (simulating a tombstoned in-flight lease so Scavenge
-		// emits OpAckLease{IsScavenge: true} for b2[0]).
-		if err := tbl.ExtendLease(ctx, queue.ExtendLeaseReq{ItemIDHash: b2.Items[1].ItemIDHash, LeaseToken: b2.Items[1].LeaseToken, NewLeaseTTLMS: 20_000}); err != nil {
-			t.Fatalf("ExtendLease b2[1]: %v", err)
-		}
-		if err := tbl.tombstones.AddItem(b2.Items[0].ItemIDHash, tbl.AppliedLSN()+1); err != nil {
-			t.Fatalf("tombstones.AddItem: %v", err)
-		}
-
-		// Advance past b2[0] expiry: Scavenge emits OpAckLease{IsScavenge: true} for canceled item.
+		// Advance past b2a expiry: volatile Scavenge releases b2a in DRAM and resets provLimit=1.
 		clk.Advance(2 * time.Second)
 		scavResp, err := tbl.Scavenge(ctx, queue.ScavengeReq{MaxItems: 10})
 		if err != nil {
 			t.Fatalf("Scavenge: %v", err)
 		}
-		if scavResp.DroppedCanceled != 1 {
-			t.Fatalf("Scavenge DroppedCanceled=%d, want 1", scavResp.DroppedCanceled)
+		if scavResp.Requeued != 1 {
+			t.Fatalf("Scavenge Requeued=%d, want 1", scavResp.Requeued)
 		}
-		// provLimit must snap back to 1; since b2[1] is still provisional (count=1 >= 1),
+		// provLimit must snap back to 1; since b2b is still provisional (count=1 >= 1),
 		// ReadyHub must immediately defer the bucket.
 		st := tbl.stripeOf(ptr)
 		st.mu.Lock()
@@ -720,15 +816,15 @@ func TestAIMDProvisionalWindowEdgeCases(t *testing.T) {
 			t.Fatal("pointer state unexpectedly pruned")
 		}
 		if gotLimit != 1 {
-			t.Fatalf("scavenged canceled provisional ack must reset provLimit=1, got %d", gotLimit)
+			t.Fatalf("scavenged provisional lease must reset provLimit=1, got %d", gotLimit)
 		}
 		if !hub.IsAwaitingConfirm(ptr) {
-			t.Fatal("bucket must defer after scavenged canceled provisional ack snapped provLimit=1 with remaining provisional lease")
+			t.Fatal("bucket must defer after scavenged provisional lease snapped provLimit=1 with remaining provisional lease")
 		}
 
-		// Confirm b2[1] (provLimit -> 2), then verify CancelPointer resets provLimit=1.
-		if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{ItemIDHash: b2.Items[1].ItemIDHash, LeaseToken: b2.Items[1].LeaseToken, LeaseTTLMS: 20_000}); err != nil {
-			t.Fatalf("ConfirmLease b2[1]: %v", err)
+		// Confirm b2b (provLimit -> 2), then verify CancelPointer resets provLimit=1.
+		if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{ItemIDHash: b2b.Items[0].ItemIDHash, LeaseToken: b2b.Items[0].LeaseToken, LeaseTTLMS: 20_000}); err != nil {
+			t.Fatalf("ConfirmLease b2b: %v", err)
 		}
 		st.mu.Lock()
 		ps = st.ptrs[ptr]
@@ -802,11 +898,12 @@ func TestAIMDProvisionalWindowEdgeCases(t *testing.T) {
 			t.Fatalf("ClaimBatch b2: len=%d err=%v", len(b2.Items), err)
 		}
 
-		// Attempt a Requeue with a payload larger than the entire 256 KiB arena -> ErrArenaFull.
+		// Attempt a Requeue on a confirmed lease (b1[0]) with a payload larger than the
+		// entire 256 KiB arena -> ErrArenaFull.
 		huge := make([]byte, 512<<10)
 		rqErr := tbl.Requeue(ctx, queue.RequeueReq{
-			ItemIDHash:     b2.Items[0].ItemIDHash,
-			LeaseToken:     b2.Items[0].LeaseToken,
+			ItemIDHash:     b1.Items[0].ItemIDHash,
+			LeaseToken:     b1.Items[0].LeaseToken,
 			NewAtMS:        clk.NowMS(),
 			ReplacePayload: true,
 			Payload:        huge,
@@ -899,36 +996,29 @@ func TestAIMDProvisionalWindowEdgeCases(t *testing.T) {
 			t.Fatal("precondition: ReadyHub entry should be deferred")
 		}
 
-		// Ack 2 provisional items -> provisionalCount drops 4 -> 2 (< provLimit 3) while still > 0!
+		// Confirm 2 provisional items -> provisionalCount drops 4 -> 2 (< provLimit) while still > 0!
 		// Must un-defer the ReadyHub entry immediately and bump externalGen.
 		extBefore := hub.ExternalGen()
-		if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: b2.Items[0].ItemIDHash, LeaseToken: b2.Items[0].LeaseToken}); err != nil {
-			t.Fatalf("AckLease b2[0]: %v", err)
-		}
-		if !hub.IsAwaitingConfirm(ptr) {
-			t.Fatal("with provisionalCount=3 >= provLimit=3, must still be deferred")
-		}
-		if err := tbl.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: b2.Items[1].ItemIDHash, LeaseToken: b2.Items[1].LeaseToken}); err != nil {
-			t.Fatalf("AckLease b2[1]: %v", err)
+		if err := tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{ItemIDHash: b2.Items[0].ItemIDHash, LeaseToken: b2.Items[0].LeaseToken, LeaseTTLMS: 30_000}); err != nil {
+			t.Fatalf("ConfirmLease b2[0]: %v", err)
 		}
 		if hub.IsAwaitingConfirm(ptr) {
-			t.Fatal("unhydrated delta AckLease dropping provisionalCount(2) < provLimit(3) must immediately un-defer ReadyHub")
+			t.Fatal("after ConfirmLease b2[0] (provisionalCount=3 < provLimit=4), must un-defer ReadyHub")
 		}
 		if hub.ExternalGen() == extBefore {
 			t.Fatal("unhydrated delta awaitingConfirm true->false must call NotifyExternalReady")
 		}
 
-		// Now Requeue b2[2] to L0 (far future, so hot stays empty / canBeReady == false):
-		// provLimit snaps 3 -> 1 while b2[3] is still provisional (count=1 >= 1) -> must defer ReadyHub!
-		if err := tbl.Requeue(ctx, queue.RequeueReq{
-			ItemIDHash: b2.Items[2].ItemIDHash,
-			LeaseToken: b2.Items[2].LeaseToken,
-			NewAtMS:    clk.NowMS() + L0ImmediateHorizonMS + 60_000,
+		// Now UnclaimAndPark b2[1] (no park):
+		// provLimit snaps 4 -> 1 while b2[2..3] are still provisional (count=2 >= 1) -> must defer ReadyHub!
+		if err := tbl.UnclaimAndPark(ctx, queue.UnclaimAndParkReq{
+			Pointer: ptr,
+			Items:   []queue.AckLeaseReq{{ItemIDHash: b2.Items[1].ItemIDHash, LeaseToken: b2.Items[1].LeaseToken}},
 		}); err != nil {
-			t.Fatalf("Requeue b2[2] to L0: %v", err)
+			t.Fatalf("UnclaimAndPark b2[1]: %v", err)
 		}
 		if !hub.IsAwaitingConfirm(ptr) {
-			t.Fatal("unhydrated delta Requeue-to-L0 snapping provLimit=1 with remaining provisional lease must defer ReadyHub")
+			t.Fatal("unhydrated delta UnclaimAndPark snapping provLimit=1 with remaining provisional leases must defer ReadyHub")
 		}
 
 		// Verify metadata-only delta never admits a phantom entry if pointer is absent from ReadyHub.

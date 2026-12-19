@@ -68,7 +68,6 @@ type ckptInProgItem struct {
 	LeaseExpiresAtMS    int64
 	OwnerID             [16]byte
 	ClientID            []byte
-	Provisional         bool
 	ItemID              []byte
 	ConstraintKeys      []byte
 	Payload             []byte
@@ -270,11 +269,6 @@ func encodeCheckpointPayload(s *ckptSnapshot) []byte {
 		cidLen := min(len(it.ClientID), queue.MaxClientIDBytes)
 		dst = append(dst, uint8(cidLen))
 		dst = append(dst, it.ClientID[:cidLen]...)
-		if it.Provisional {
-			dst = append(dst, 1)
-		} else {
-			dst = append(dst, 0)
-		}
 		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(it.ItemID)))
 		dst = append(dst, it.ItemID...)
 		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(it.ConstraintKeys)))
@@ -796,11 +790,6 @@ func decodeCheckpointPayload(p []byte) (*ckptSnapshot, error) {
 					return nil, errBadCheckpoint
 				}
 			}
-			prov, ok := readBytes(1)
-			if !ok {
-				return nil, errBadCheckpoint
-			}
-			s.InProgItems[i].Provisional = prov[0] != 0
 			idLen, ok := readU16()
 			if !ok {
 				return nil, errBadCheckpoint

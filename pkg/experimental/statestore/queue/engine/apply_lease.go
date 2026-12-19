@@ -18,7 +18,7 @@ func claimCutoffMS(nowMS, lookaheadMS int64) int64 {
 	return nowMS + lookaheadMS
 }
 
-func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, preAllocHandle ArenaHandle, preAllocLen uint32, coldCache *applyColdCache) error {
+func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, totalMuts, mutIdx int, preAllocHandle ArenaHandle, preAllocLen uint32, coldCache *applyColdCache) error {
 	freePreAlloc := func() {
 		if preAllocHandle != InvalidArenaHandle {
 			_ = t.arena.Free(preAllocHandle)
@@ -37,6 +37,44 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	cutoffMS := claimCutoffMS(m.NowMS, m.LookaheadMS)
 
 	ps := st.ptrs[m.Pointer]
+	// rejectConfirmLocked records per-mutation rejection for OpClaim(Confirm: true)
+	// and drops any stale volatile reservation for m.ItemIDHash. Caller locks st.mu.
+	rejectConfirmLocked := func() {
+		var notifyExternal bool
+		if ps != nil {
+			wasAwaiting := ps.awaitingConfirmLocked()
+			if t.deleteProvisionalForItemLocked(ps, m.ItemIDHash) {
+				if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+					notifyExternal = true
+				} else if wasAwaiting && !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
+					ps.readyEventSeq = t.readyGen.Add(1)
+					notifyExternal = true
+				}
+				t.updatePointerReadinessLocked(ps, &events)
+			}
+		} else {
+			t.prov.Delete(m.ItemIDHash)
+		}
+		if m.Confirm && out != nil {
+			// If a racing ConfirmLease with the exact same token already moved the
+			// item into inProg, treat this duplicate confirm as idempotent success.
+			if _, sameLease := t.inProg.Validate(m.ItemIDHash, m.LeaseToken); !sameLease {
+				rejectErr := queue.ErrInvalidLease
+				if m.Flags&queue.ItemFlagFinalize == 0 && t.tombstones.HasAny() {
+					if t.tombstones.IsColdItemCanceled(m.Pointer.Scope.L4, m.Pointer.PointerHash(), m.GroupID, m.ItemIDHash, m.EnqueueLSN, m.ExpectedMutLSN) {
+						rejectErr = queue.ErrCanceled
+					}
+				}
+				out.setMutErr(totalMuts, mutIdx, rejectErr)
+			}
+		}
+		st.mu.Unlock()
+		freePreAlloc()
+		t.emitEvents(events)
+		if notifyExternal {
+			t.notifyExternalReady()
+		}
+	}
 	var evictedMeta ColdPointerMeta
 	hasEvictedMeta := false
 	isFinalizeClaim := queue.IsFinalizePointer(m.Pointer) || m.Flags&queue.ItemFlagFinalize != 0
@@ -48,8 +86,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		// coldCache BEFORE creating a delta pointerState so rejected/failed
 		// claims never leave a stray unhydrated delta in st.ptrs.
 		if t.scopeCtrl.IsPointerPaused(m.Pointer) {
-			st.mu.Unlock()
-			freePreAlloc()
+			rejectConfirmLocked()
 			return nil
 		}
 		if coldCache != nil && (t.coldSpillSeq.Load() != coldCache.spillSeq || t.ptrOwnerSeq.Load() != coldCache.ownerSeq) {
@@ -61,14 +98,12 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		if !ok || ptr != m.Pointer ||
 			(m.ExpectedMutLSN != 0 && ent.MutLSN != m.ExpectedMutLSN) ||
 			ent.AtMS > cutoffMS {
-			st.mu.Unlock()
-			freePreAlloc()
+			rejectConfirmLocked()
 			return nil
 		}
 		if meta, hasMeta := coldCache.lookupEvictedPtr(m.Pointer.PointerHash()); hasMeta {
-			if meta.Parked {
-				st.mu.Unlock()
-				freePreAlloc()
+			if meta.Parked && !m.Confirm {
+				rejectConfirmLocked()
 				return nil
 			}
 			evictedMeta = meta
@@ -80,9 +115,10 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	} else if ps != nil {
 		// Re-check parking and scope pause before any coldCache staleness check
 		// so paused/parked claims return immediately without retrying.
-		if ps.parked || t.scopeCtrl.IsPointerPaused(m.Pointer) {
-			st.mu.Unlock()
-			freePreAlloc()
+		// OpClaim(Confirm: true) skips ps.parked deterministically so a racing
+		// park from another worker never aborts an already-granted item.
+		if (ps.parked && !m.Confirm) || t.scopeCtrl.IsPointerPaused(m.Pointer) {
+			rejectConfirmLocked()
 			return nil
 		}
 		if !isFinalizeClaim {
@@ -112,14 +148,12 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		}
 		// Re-check evicted parking and sequential exclusivity at commit/apply
 		// time (guards against racing ParkBucket or competing ClaimBatch).
-		if hasEvictedMeta && evictedMeta.Parked {
-			st.mu.Unlock()
-			freePreAlloc()
+		if hasEvictedMeta && evictedMeta.Parked && !m.Confirm {
+			rejectConfirmLocked()
 			return nil
 		}
 		if isSequential && ps.inProgCount > 0 {
-			st.mu.Unlock()
-			freePreAlloc()
+			rejectConfirmLocked()
 			return nil
 		}
 	}
@@ -138,32 +172,27 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 	if inHW {
 		cand := hwCand
 		if m.ExpectedMutLSN != 0 && cand.mutLSN() != m.ExpectedMutLSN {
-			st.mu.Unlock()
-			freePreAlloc()
+			rejectConfirmLocked()
 			return nil
 		}
 		if cand.AtMS > cutoffMS {
-			st.mu.Unlock()
-			freePreAlloc()
+			rejectConfirmLocked()
 			return nil
 		}
-		if isSequential {
+		if isSequential && !m.Confirm {
 			minEntry, hasMin := ps.hw.PeekMin()
 			if !hasMin || minEntry.ItemIDHash != m.ItemIDHash {
-				st.mu.Unlock()
-				freePreAlloc()
+				rejectConfirmLocked()
 				return nil
 			}
 			if ps.l0Count > 0 && t.l0.HasEarlierForPointer(m.Pointer, cand.AtMS, cand.ItemIDHash) {
-				st.mu.Unlock()
-				freePreAlloc()
+				rejectConfirmLocked()
 				return nil
 			}
 		}
 		deleted, delOK := ps.hw.DeleteByID(m.ItemIDHash)
 		if !delOK {
-			st.mu.Unlock()
-			freePreAlloc()
+			rejectConfirmLocked()
 			return nil
 		}
 		t.syncHotFinPointerLocked(ps)
@@ -174,7 +203,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		var gotL0 bool
 		if ps != nil && ps.l0Count > 0 {
 			hwMin, hasHWMin := ps.hw.PeekMin()
-			l0Ent, gotL0 = t.l0.RemoveIf(m.ItemIDHash, isSequential, func(ent l0Entry) bool {
+			l0Ent, gotL0 = t.l0.RemoveIf(m.ItemIDHash, isSequential && !m.Confirm, func(ent l0Entry) bool {
 				if ent.Pointer != m.Pointer {
 					return false
 				}
@@ -184,7 +213,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 				if ent.Entry.AtMS > cutoffMS {
 					return false
 				}
-				if isSequential && hasHWMin && hotEntryLess(hwMin, ent.Entry) {
+				if isSequential && !m.Confirm && hasHWMin && hotEntryLess(hwMin, ent.Entry) {
 					return false
 				}
 				return true
@@ -212,8 +241,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 				queue.FinalizePointer(pe.Scope) != m.Pointer ||
 				(m.ExpectedMutLSN != 0 && pe.EnqueueLSN != m.ExpectedMutLSN) ||
 				pe.AtMS > cutoffMS {
-				st.mu.Unlock()
-				freePreAlloc()
+				rejectConfirmLocked()
 				return nil
 			}
 			st.mu.Unlock()
@@ -281,8 +309,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			}
 			t.trackerMu.Unlock()
 			if alreadyTracked {
-				st.mu.Unlock()
-				freePreAlloc()
+				rejectConfirmLocked()
 				return nil
 			}
 			var coldView applyColdItemView
@@ -292,8 +319,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 					t.tombstones.IsColdItemDead(m.Pointer.Scope.L4, m.Pointer.PointerHash(), it.Item.GroupID, m.ItemIDHash, it.Item.EnqueueLSN, itMutLSN) ||
 					(m.ExpectedMutLSN != 0 && itMutLSN != m.ExpectedMutLSN) ||
 					it.Item.AtMS > cutoffMS {
-					st.mu.Unlock()
-					freePreAlloc()
+					rejectConfirmLocked()
 					return nil
 				}
 			} else {
@@ -305,27 +331,23 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 						freePreAlloc()
 						return errApplyColdCacheStale
 					}
-					st.mu.Unlock()
-					freePreAlloc()
+					rejectConfirmLocked()
 					return nil
 				}
 				if coldView.ptr != m.Pointer ||
 					(m.ExpectedMutLSN != 0 && coldView.entry.MutLSN != m.ExpectedMutLSN) ||
 					coldView.entry.AtMS > cutoffMS {
-					st.mu.Unlock()
-					freePreAlloc()
+					rejectConfirmLocked()
 					return nil
 				}
 			}
-			if ps != nil && ps.sequential {
+			if ps != nil && ps.sequential && !m.Confirm {
 				if minEntry, hasMin := ps.hw.PeekMin(); hasMin && hotEntryCompareKey(minEntry, m.AtMS, m.ItemIDHash) < 0 {
-					st.mu.Unlock()
-					freePreAlloc()
+					rejectConfirmLocked()
 					return nil
 				}
 				if ps.l0Count > 0 && t.l0.HasEarlierForPointer(m.Pointer, m.AtMS, m.ItemIDHash) {
-					st.mu.Unlock()
-					freePreAlloc()
+					rejectConfirmLocked()
 					return nil
 				}
 			}
@@ -457,11 +479,19 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		ps.cancelClearedSeq = false
 	}
 	st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
+	var notifyExternal bool
+	wasAwaiting := ps.awaitingConfirmLocked()
+	if t.deleteProvisionalForItemLocked(ps, m.ItemIDHash) {
+		ps.onProvisionalConfirmedLocked()
+		if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+			notifyExternal = true
+		} else if wasAwaiting && !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
+			ps.readyEventSeq = t.readyGen.Add(1)
+			notifyExternal = true
+		}
+	}
 	ps.inProgCount++
 	ps.stateRev++
-	if m.Provisional {
-		ps.addProvisionalLocked(m.LeaseExpiresAt)
-	}
 	t.inProgCount.Add(1)
 	if entry.Flags&queue.ItemFlagFinalize != 0 {
 		t.inProgFinCount.Add(1)
@@ -496,7 +526,6 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		ClaimedAtMS:         m.NowMS,
 		LeaseExpiresAtMS:    m.LeaseExpiresAt,
 		OwnerID:             m.OwnerID,
-		Provisional:         m.Provisional,
 	}
 	ipEntry.ClientIDLen = setFixedClientID(&ipEntry.ClientID, m.ClientID)
 	if fromCold {
@@ -540,14 +569,13 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 		}
 	}
 
-	// a claim that is not provisional confirms the lease at once, and no
-	// ConfirmLease follows.  the run is tracked here, so a worker that takes a
-	// concurrency slot for this Start job always gets F later.
-	if !m.Provisional && entry.Flags&queue.ItemFlagFinalizeOnEmpty != 0 && entry.Flags&queue.ItemFlagFinalize == 0 {
+	// Every replicated OpClaim is a confirmed lease (either direct non-provisional
+	// claim or ConfirmLease), so opt FinalizeOnEmpty Start items into runTracker here.
+	if entry.Flags&queue.ItemFlagFinalizeOnEmpty != 0 && entry.Flags&queue.ItemFlagFinalize == 0 {
 		t.runs.OnConfirmFinalizeOnEmpty(entry.GroupID, m.Pointer.Scope, m.Pointer.PointerHash(), entry.ItemIDHash)
 	}
 
-	if out != nil {
+	if out != nil && !m.Confirm {
 		idBytes, ckBytes, plBytes, readErr := t.arena.ReadPackedItemCopy(entry.ArenaHandle, entry.EncodedLen)
 		if readErr != nil {
 			st.mu.Unlock()
@@ -568,7 +596,7 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 			LeaseToken:          m.LeaseToken,
 			LeaseExpiresAtMS:    m.LeaseExpiresAt,
 			ClientID:            ipEntry.clientIDString(),
-			Provisional:         m.Provisional,
+			Provisional:         false,
 			Attempt:             entry.Attempt,
 			ScavengeCount:       entry.ScavengeCount,
 			ProvisionalExpiries: entry.ProvisionalExpiries,
@@ -583,37 +611,15 @@ func (t *Table) applyClaimLocked(lsn uint64, m *Mutation, out *applyOutcome, pre
 
 	t.bufferTelemetryLocked(m.Pointer.Scope.L4, oldDepth, newDepth, claimClientKey, 1)
 	t.emitEvents(events)
+	if notifyExternal {
+		t.notifyExternalReady()
+	}
 	return nil
 }
 
 func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation) error {
-	var cur InProgEntry
-	var hasCur bool
-	var curMatched bool
-	t.inProg.WithEntry(m.ItemIDHash, func(e InProgEntry) {
-		cur = e
-		hasCur = true
-		curMatched = e.LeaseToken == m.LeaseToken
-	})
-	if !hasCur || !curMatched {
-		if !hasCur && t.tombstones.HasAny() {
-			if _, itemCanceled := t.tombstones.IsItemCanceled(m.ItemIDHash); itemCanceled {
-				return queue.ErrCanceled
-			}
-		}
-		return queue.ErrInvalidLease
-	}
-
-	needFinalizeOptIn := m.Confirm &&
-		(cur.Flags&queue.ItemFlagFinalizeOnEmpty != 0) &&
-		(cur.Flags&queue.ItemFlagFinalize == 0) &&
-		!t.runs.HasFinalizeOnEmpty(cur.GroupID)
-
-	found, matched, ptr, wasProvisional, stillProvisional := t.inProg.Extend(m.ItemIDHash, m.LeaseToken, m.LeaseExpiresAt, m.Confirm, lsn)
+	found, matched, _ := t.inProg.Extend(m.ItemIDHash, m.LeaseToken, m.LeaseExpiresAt, lsn)
 	if found && matched {
-		if needFinalizeOptIn {
-			t.runs.OnConfirmFinalizeOnEmpty(cur.GroupID, cur.Pointer.Scope, cur.Pointer.PointerHash(), cur.ItemIDHash)
-		}
 		t.trackerMu.Lock()
 		t.tracker.UpdateItem(m.ItemIDHash, func(ref *JobRef) {
 			if lsn > ref.LastMutLSN {
@@ -621,41 +627,6 @@ func (t *Table) applyExtendLeaseLocked(lsn uint64, m *Mutation) error {
 			}
 		})
 		t.trackerMu.Unlock()
-		if wasProvisional {
-			var events []queue.ReadyEvent
-			var notifyExternal bool
-			st := t.stripeOf(ptr)
-			st.mu.Lock()
-			if ps := st.ptrs[ptr]; ps != nil {
-				if !stillProvisional {
-					wasAwaiting := ps.awaitingConfirmLocked()
-					ps.decProvisionalLocked()
-					ps.onProvisionalConfirmedLocked()
-					if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
-						notifyExternal = true
-					} else if wasAwaiting && !ps.coldMetaLoaded && !ps.awaitingConfirmLocked() {
-						ps.readyEventSeq = t.readyGen.Add(1)
-						notifyExternal = true
-					}
-				} else if m.LeaseExpiresAt > ps.provisionalLeaseUntilMS {
-					ps.provisionalLeaseUntilMS = m.LeaseExpiresAt
-					if !ps.coldMetaLoaded {
-						ps.readyEventSeq = t.readyGen.Add(1)
-					}
-				} else if m.LeaseExpiresAt < ps.provisionalLeaseUntilMS && ps.provisionalCount <= 1 {
-					ps.provisionalLeaseUntilMS = m.LeaseExpiresAt
-					if !ps.coldMetaLoaded {
-						ps.readyEventSeq = t.readyGen.Add(1)
-					}
-				}
-				t.updatePointerReadinessLocked(ps, &events)
-			}
-			st.mu.Unlock()
-			t.emitEvents(events)
-			if notifyExternal {
-				t.notifyExternalReady()
-			}
-		}
 		return nil
 	}
 	if !found && t.tombstones.HasAny() {
@@ -750,14 +721,8 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		t.seenRing.Prune(msToSec(m.NowMS))
 	}
 
-	var notifyExternal bool
 	if ps := st.ptrs[ptr]; ps != nil {
-		wasProv := removed.Provisional
-		wasAwaiting := ps.awaitingConfirmLocked()
 		ps.releaseInProgLocked(removed)
-		if wasProv && m.IsScavenge {
-			ps.resetProvisionalWindowLocked()
-		}
 		if !m.IsScavenge {
 			ps.recordAckLocked(m.NowMS, m.NowMS-removed.ClaimedAtMS)
 		}
@@ -768,14 +733,6 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 			ps.lastUnparkedAtMS = m.NowMS
 			t.l0.ClearParked(ptr)
 			unparkCold = true
-		}
-		if wasProv {
-			if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
-				notifyExternal = true
-			} else if !ps.coldMetaLoaded && wasAwaiting && !ps.awaitingConfirmLocked() {
-				ps.readyEventSeq = t.readyGen.Add(1)
-				notifyExternal = true
-			}
 		}
 		t.updatePointerReadinessLocked(ps, &events)
 		if !deferPrune {
@@ -788,9 +745,6 @@ func (t *Table) applyAckLeaseLocked(lsn uint64, m *Mutation, deferPrune bool, de
 		t.cold.SetPointerParked(t.vshard, ptr.PointerHash(), false)
 	}
 	t.emitEvents(events)
-	if notifyExternal {
-		t.notifyExternalReady()
-	}
 	if reEnqueue != nil {
 		reAtMS := m.NowMS
 		if reAtMS <= 0 {
@@ -813,7 +767,7 @@ func (t *Table) applyUnclaimLocked(lsn uint64, m *Mutation) error {
 	if !ok {
 		return nil
 	}
-	_, _, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS, false, queue.PointerKey{}, false, 0, false, 0, false, nil, false, false, false, 0, false, nil)
+	_, _, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS, false, queue.PointerKey{}, false, 0, false, 0, false, nil, false, false, 0, false, nil)
 	return err
 }
 
@@ -838,9 +792,6 @@ func (t *Table) applyRequeueWithCacheLocked(lsn uint64, m *Mutation, out *applyO
 			return nil
 		}
 		if m.ExpectedExpiresAtMS != 0 && cur.LeaseExpiresAtMS != m.ExpectedExpiresAtMS {
-			return nil
-		}
-		if m.ProvisionalExpiry && !cur.Provisional {
 			return nil
 		}
 		if m.HasExpectedLeaseVersion && cur.LeaseVersion != m.ExpectedLeaseVersion {
@@ -890,12 +841,11 @@ func (t *Table) applyRequeueWithCacheLocked(lsn uint64, m *Mutation, out *applyO
 		return nil
 	}
 	// a lease that ends by scavenge is a lost worker, not a run of the job, so
-	// only the worker's own requeue raises Attempt.  the WAL record carries both
-	// flags, so the leader, followers and replay give the same Attempt.
-	bumpAttempt := !m.ProvisionalExpiry && !m.ConfirmedScavenge
+	// only the worker's own requeue raises Attempt.
+	bumpAttempt := !m.ConfirmedScavenge
 	requeued, droppedCanceled, err := t.reinsertFromInProgLocked(lsn, cur.Pointer, m.ItemIDHash, m.LeaseToken, m.AtMS, m.NowMS,
 		m.HasPointer && targetPtr != cur.Pointer, targetPtr, m.HasFlags, m.Flags, m.HasAttempt, m.Attempt, m.ReplacePayload, m.Payload,
-		bumpAttempt, m.ProvisionalExpiry, m.ConfirmedScavenge, m.SupersedeTombstoneLSN, m.DropCanceled, coldCache)
+		bumpAttempt, m.ConfirmedScavenge, m.SupersedeTombstoneLSN, m.DropCanceled, coldCache)
 	if err != nil {
 		if out != nil {
 			out.err = err
@@ -909,11 +859,7 @@ func (t *Table) applyRequeueWithCacheLocked(lsn uint64, m *Mutation, out *applyO
 		} else if requeued {
 			out.scavenged++
 			out.scavengedIDs = append(out.scavengedIDs, m.ItemIDHash)
-			if m.ProvisionalExpiry {
-				out.provisionalRequeued++
-			} else {
-				out.confirmedRequeued++
-			}
+			out.confirmedRequeued++
 		}
 	}
 	return nil
@@ -957,7 +903,6 @@ func (t *Table) reinsertFromInProgLocked(
 	replacePayload bool,
 	newPayload []byte,
 	bumpAttempt bool,
-	provisionalExpiry bool,
 	confirmedScavenge bool,
 	supersedeTombstoneLSN uint64,
 	dropCanceled bool,
@@ -990,18 +935,8 @@ func (t *Table) reinsertFromInProgLocked(
 		return false, false, nil
 	}
 	t.releaseInProgCountsLocked(removed)
-	var prevProvLimit int64
-	var wasAwaitingOld bool
 	if psOld := stOld.ptrs[oldPtr]; psOld != nil {
-		prevProvLimit = psOld.provLimit
-		wasAwaitingOld = psOld.awaitingConfirmLocked()
 		psOld.releaseInProgLocked(removed)
-		if removed.Provisional {
-			// Returning any provisional lease without confirming (OpUnclaim,
-			// provisional requeue, or provisional scavenge expiry) snaps the
-			// AIMD provisional window back to 1 (strict single-probe).
-			psOld.resetProvisionalWindowLocked()
-		}
 	}
 	if movePtr {
 		if removed.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(newPtr) {
@@ -1019,19 +954,12 @@ func (t *Table) reinsertFromInProgLocked(
 		t.trackerMu.Unlock()
 		toFinalize := t.runs.OnItemRemoved(removed.ItemIDHash)
 		_ = t.arena.Free(removed.ArenaHandle)
-		var notifyExternalOld bool
 		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
-			if removed.Provisional {
-				notifyExternalOld = t.recordUnhydratedAwaitingTransitionLocked(psOld, wasAwaitingOld, &events)
-			}
 			t.updatePointerReadinessLocked(psOld, &events)
 			t.maybePrunePointerLocked(stOld, psOld)
 		}
 		stOld.mu.Unlock()
 		t.emitEvents(events)
-		if notifyExternalOld {
-			t.notifyExternalReady()
-		}
 		if len(toFinalize) > 0 {
 			t.commitFinalizeSpecsLocked(lsn, nowMS, toFinalize)
 		}
@@ -1053,10 +981,6 @@ func (t *Table) reinsertFromInProgLocked(
 			}
 			if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 				psOld.inProgCount++
-				if removed.Provisional {
-					psOld.addProvisionalLocked(removed.LeaseExpiresAtMS)
-					psOld.provLimit = prevProvLimit
-				}
 			}
 			stOld.mu.Unlock()
 			return false, false, rErr
@@ -1073,10 +997,6 @@ func (t *Table) reinsertFromInProgLocked(
 			}
 			if psOld := stOld.ptrs[oldPtr]; psOld != nil {
 				psOld.inProgCount++
-				if removed.Provisional {
-					psOld.addProvisionalLocked(removed.LeaseExpiresAtMS)
-					psOld.provLimit = prevProvLimit
-				}
 			}
 			stOld.mu.Unlock()
 			if errors.Is(aErr, errArenaOutOfMemory) {
@@ -1089,19 +1009,12 @@ func (t *Table) reinsertFromInProgLocked(
 	}
 
 	if movePtr {
-		var notifyExternalOld bool
 		if psOld := stOld.ptrs[oldPtr]; psOld != nil {
-			if removed.Provisional {
-				notifyExternalOld = t.recordUnhydratedAwaitingTransitionLocked(psOld, wasAwaitingOld, &events)
-			}
 			t.updatePointerReadinessLocked(psOld, &events)
 			t.maybePrunePointerLocked(stOld, psOld)
 		}
 		stOld.mu.Unlock()
 		t.emitEvents(events)
-		if notifyExternalOld {
-			t.notifyExternalReady()
-		}
 		events = events[:0]
 	}
 
@@ -1139,10 +1052,6 @@ func (t *Table) reinsertFromInProgLocked(
 	if confirmedScavenge {
 		scavCount++
 	}
-	provExp := removed.ProvisionalExpiries
-	if provisionalExpiry {
-		provExp++
-	}
 
 	entry := hotEntry{
 		AtMS:                atMS,
@@ -1153,7 +1062,7 @@ func (t *Table) reinsertFromInProgLocked(
 		Flags:               itemFlags,
 		Attempt:             attempt,
 		ScavengeCount:       scavCount,
-		ProvisionalExpiries: provExp,
+		ProvisionalExpiries: removed.ProvisionalExpiries,
 		ArenaHandle:         handle,
 		EncodedLen:          encLen,
 	}
@@ -1220,17 +1129,10 @@ func (t *Table) reinsertFromInProgLocked(
 		t.tombstones.reopen(nil, targetPtr.PointerHash(), supersedeTombstoneLSN)
 	}
 	newDepth := ps.backlog()
-	var notifyExternal bool
-	if !movePtr && toL0 && removed.Provisional {
-		notifyExternal = t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaitingOld, &events)
-	}
 	t.updatePointerReadinessLocked(ps, &events)
 	stDst.mu.Unlock()
 
 	t.bufferTelemetryLocked(targetPtr.Scope.L4, oldDepth, newDepth, clientKey{}, 0)
 	t.emitEvents(events)
-	if notifyExternal {
-		t.notifyExternalReady()
-	}
 	return true, false, nil
 }

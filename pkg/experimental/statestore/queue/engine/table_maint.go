@@ -18,8 +18,9 @@ func (t *Table) DetectExpiredLeases(nowMS int64, maxItems int) []ExpiredLease {
 	return t.inProg.DetectExpiredLeases(nowMS, maxItems)
 }
 
-// Scavenge detects expired active leases and stages explicit OpRequeue (or
-// OpAckLease for canceled items) WAL records so followers never mutate on local
+// Scavenge releases expired primary-local volatile provisional reservations in
+// DRAM (0 WAL) and stages explicit OpRequeue (or OpAckLease for canceled items)
+// WAL records for expired confirmed leases so followers never mutate on local
 // timers.
 func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.ScavengeResp, error) {
 	if t.closed.Load() {
@@ -30,9 +31,76 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 		maxItems = 256
 	}
 	nowMS := t.stampedNowMS()
-	expired := t.inProg.DetectExpiredLeases(nowMS, maxItems)
+
+	// 1. Volatile provisional scavenge (primary-local DRAM only, zero WAL writes).
+	var volResp queue.ScavengeResp
+	if expiredProv := t.prov.CollectExpired(nowMS, maxItems); len(expiredProv) > 0 {
+		byPtr := make(map[queue.PointerKey][]provEntry, len(expiredProv))
+		for _, pe := range expiredProv {
+			byPtr[pe.Pointer] = append(byPtr[pe.Pointer], pe)
+		}
+		for ptr, entries := range byPtr {
+			var events []queue.ReadyEvent
+			var notifyExternal bool
+			var deaths []string
+			st := t.stripeOf(ptr)
+			st.mu.Lock()
+			ps := st.ptrs[ptr]
+			var wasAwaiting bool
+			if ps != nil {
+				wasAwaiting = ps.awaitingConfirmLocked()
+			}
+			releasedAny := false
+			for _, pe := range entries {
+				deleted, ok := t.prov.DeleteIfExpired(pe.ItemIDHash, pe.LeaseToken, nowMS)
+				if !ok {
+					continue
+				}
+				releasedAny = true
+				volResp.ProvisionalRequeued++
+				volResp.Requeued++
+				deaths = append(deaths, deleted.clientIDString())
+				if ps != nil {
+					ps.decProvisionalLocked()
+					ps.hw.UpdateByID(pe.ItemIDHash, func(he *hotEntry) {
+						he.ProvisionalExpiries++
+					})
+				}
+			}
+			if releasedAny && ps != nil {
+				if ps.provisionalCount > 0 {
+					ps.provisionalLeaseUntilMS = t.prov.MaxExpiryForPointer(ptr)
+				}
+				ps.resetProvisionalWindowLocked()
+				if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+					notifyExternal = true
+				} else if !ps.coldMetaLoaded && wasAwaiting && !ps.awaitingConfirmLocked() {
+					ps.readyEventSeq = t.readyGen.Add(1)
+					notifyExternal = true
+				}
+				t.updatePointerReadinessLocked(ps, &events)
+				t.maybePrunePointerLocked(st, ps)
+			}
+			st.mu.Unlock()
+			t.emitEvents(events)
+			if notifyExternal {
+				t.notifyExternalReady()
+			}
+			for _, cid := range deaths {
+				t.telemetry.RecordScavenge(nowMS, ptr, cid, true)
+			}
+		}
+	}
+
+	remaining := maxItems - volResp.Requeued
+	if remaining <= 0 {
+		return volResp, nil
+	}
+
+	// 2. Replicated confirmed lease scavenge.
+	expired := t.inProg.DetectExpiredLeases(nowMS, remaining)
 	if len(expired) == 0 {
-		return queue.ScavengeResp{}, nil
+		return volResp, nil
 	}
 
 	sim.BuggifyYield("queue.scavenge.before_stage")
@@ -40,10 +108,9 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 	muts := make([]Mutation, 0, len(expired))
 	var preResp queue.ScavengeResp
 	type deathRec struct {
-		itemIDHash  queue.ItemKey
-		ptr         queue.PointerKey
-		clientID    string
-		provisional bool
+		itemIDHash queue.ItemKey
+		ptr        queue.PointerKey
+		clientID   string
 	}
 	var deaths []deathRec
 
@@ -61,24 +128,6 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 				IsScavenge: true,
 			})
 			preResp.DroppedCanceled++
-		} else if ex.Provisional {
-			// Provisional expiry (executor died before starting work): requeue at
-			// original AtMS and increment ProvisionalExpiries (NOT ScavengeCount).
-			muts = append(muts, Mutation{
-				Op:                      OpRequeue,
-				ItemIDHash:              ex.ItemIDHash,
-				LeaseToken:              ex.LeaseToken,
-				AtMS:                    ex.AtMS,
-				NowMS:                   nowMS,
-				ProvisionalExpiry:       true,
-				IsScavenge:              true,
-				ExpectedExpiresAtMS:     ex.LeaseExpiresAtMS,
-				HasExpectedLeaseVersion: true,
-				ExpectedLeaseVersion:    ex.LeaseVersion,
-			})
-			preResp.ProvisionalRequeued++
-			preResp.Requeued++
-			deaths = append(deaths, deathRec{itemIDHash: ex.ItemIDHash, ptr: ex.Pointer, clientID: ex.ClientID, provisional: true})
 		} else {
 			// Confirmed lease expiry (executor died mid-execution): increment
 			// ScavengeCount; sequential pointers preserve head-of-line AtMS.
@@ -104,35 +153,34 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 			})
 			preResp.ConfirmedRequeued++
 			preResp.Requeued++
-			deaths = append(deaths, deathRec{itemIDHash: ex.ItemIDHash, ptr: ex.Pointer, clientID: ex.ClientID, provisional: false})
+			deaths = append(deaths, deathRec{itemIDHash: ex.ItemIDHash, ptr: ex.Pointer, clientID: ex.ClientID})
 		}
 	}
 
 	rec, err := t.prepareOverlayRec(muts, true)
 	if err != nil {
-		return queue.ScavengeResp{}, err
+		return volResp, err
 	}
 	s, err := t.stagePreparedBypassLocked(rec)
 	if err != nil {
-		return queue.ScavengeResp{}, err
+		return volResp, err
 	}
 	finErr := t.log.Finish(ctx, s)
 	if finErr != nil {
 		t.releaseOverlayRec(rec)
-		return queue.ScavengeResp{}, finErr
+		return volResp, finErr
 	}
 	out := t.waitOverlayOutcome(s.LSN, rec)
 	t.releaseOverlayRec(rec)
 	if out != nil && out.err != nil {
-		return queue.ScavengeResp{}, out.err
+		return volResp, out.err
 	}
 
 	resp := preResp
 	var scavengedSet map[queue.ItemKey]struct{}
 	if out != nil {
 		resp = queue.ScavengeResp{
-			Requeued:            out.provisionalRequeued + out.confirmedRequeued,
-			ProvisionalRequeued: out.provisionalRequeued,
+			Requeued:            out.confirmedRequeued,
 			ConfirmedRequeued:   out.confirmedRequeued,
 			DroppedCanceled:     out.droppedCanceled,
 			ScavengeDropped:     out.scavengeDropped,
@@ -150,8 +198,10 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 				continue
 			}
 		}
-		t.telemetry.RecordScavenge(nowMS, d.ptr, d.clientID, d.provisional)
+		t.telemetry.RecordScavenge(nowMS, d.ptr, d.clientID, false)
 	}
+	resp.Requeued += volResp.Requeued
+	resp.ProvisionalRequeued += volResp.ProvisionalRequeued
 	return resp, nil
 }
 

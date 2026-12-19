@@ -1718,18 +1718,21 @@ func (t *Table) collectApplyColdRunNeedsLocked(muts []Mutation) applyColdRunNeed
 					}
 				}
 				addRun(gid)
-			} else if !m.Provisional {
-				// Non-provisional claim may opt GroupID into FinalizeOnEmpty if
-				// candidate has ItemFlagFinalizeOnEmpty: check both resident
-				// groupID and cold 'i' entry's GroupID.
-				addRun(m.GroupID)
+			} else {
+				// Confirmed claim only touches t.runs when the item has
+				// ItemFlagFinalizeOnEmpty (to opt its GroupID into FOE).
+				// When the item is resident in hot/L0/in-transit, inspect its
+				// exact Flags so non-FOE singleton runs remain evicted in ColdIndex
+				// until AckLease/CommitLease.
 				var resGID [16]byte
+				var resFlags uint16
 				var foundRes bool
 				st := t.stripeOf(m.Pointer)
 				st.mu.Lock()
 				if ps := st.ptrs[m.Pointer]; ps != nil {
 					if e, ok := ps.hw.GetByID(m.ItemIDHash); ok {
 						resGID = e.GroupID
+						resFlags = e.Flags
 						foundRes = true
 					}
 				}
@@ -1737,30 +1740,34 @@ func (t *Table) collectApplyColdRunNeedsLocked(muts []Mutation) applyColdRunNeed
 				if !foundRes {
 					t.l0.WithEntry(m.ItemIDHash, func(ent l0Entry) {
 						resGID = ent.Entry.GroupID
+						resFlags = ent.Entry.Flags
 						foundRes = true
 					})
 				}
 				if !foundRes {
 					t.trackerMu.Lock()
-					if _, g, ok := t.tracker.GetByItem(m.ItemIDHash); ok {
-						resGID = g
-						foundRes = true
-					} else if it, ok := t.inTransitCold[m.ItemIDHash]; ok {
+					if it, ok := t.inTransitCold[m.ItemIDHash]; ok {
 						resGID = it.Item.GroupID
+						resFlags = it.Item.Flags
 						foundRes = true
 					}
 					t.trackerMu.Unlock()
 				}
 				if foundRes {
-					addRun(resGID)
-				} else if t.coldItemCount.Load() > 0 {
-					addClaimColdItem(m.ItemIDHash)
+					if resFlags&queue.ItemFlagFinalizeOnEmpty != 0 {
+						addRun(resGID)
+					}
+				} else {
+					addRun(m.GroupID)
+					t.trackerMu.Lock()
+					if _, g, ok := t.tracker.GetByItem(m.ItemIDHash); ok {
+						addRun(g)
+					}
+					t.trackerMu.Unlock()
+					if t.coldItemCount.Load() > 0 {
+						addClaimColdItem(m.ItemIDHash)
+					}
 				}
-			}
-
-		case OpExtendLease:
-			if cur, ok := t.inProg.Get(m.ItemIDHash); ok && (m.Confirm || cur.Flags&queue.ItemFlagFinalizeOnEmpty != 0) {
-				addRun(cur.GroupID)
 			}
 
 		case OpAckLease:

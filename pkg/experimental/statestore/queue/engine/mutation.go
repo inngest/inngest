@@ -99,14 +99,12 @@ type Mutation struct {
 	LeaseExpiresAt          int64
 	OwnerID                 [16]byte
 	ClientID                []byte
-	Provisional             bool
 	Sequential              bool
 	Confirm                 bool
 	HasPointer              bool
 	HasFlags                bool
 	HasAttempt              bool
 	ReplacePayload          bool
-	ProvisionalExpiry       bool
 	ConfirmedScavenge       bool
 	IsScavenge              bool
 	HasExpectedLeaseVersion bool

@@ -790,6 +790,186 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		return resp, nil
 	}
 
+	// Volatile provisional path: reserve items in primary-local DRAM with
+	// zero WAL writes (ConfirmLease writes the single replicated OpClaim).
+	if req.Provisional {
+		// If a direct caller hit an expired replicated park before UnparkExpired
+		// ran, clear the expired park via WAL first, then re-acquire st.mu.
+		if needUnpark {
+			st.mu.Unlock()
+			unparkMut := Mutation{
+				Op:                  OpUnparkBucket,
+				GroupScope:          req.Pointer.Scope.L4,
+				Pointer:             req.Pointer,
+				HasPointer:          true,
+				ConditionalOnExpiry: true,
+				NowMS:               nowMS,
+			}
+			rec, err := t.prepareOverlayRec([]Mutation{unparkMut}, true)
+			if err != nil {
+				return queue.ClaimBatchResp{}, err
+			}
+			s, err := t.stagePreparedBypassLocked(rec)
+			if err != nil {
+				return queue.ClaimBatchResp{}, err
+			}
+			if finErr := t.log.Finish(ctx, s); finErr != nil {
+				t.releaseOverlayRec(rec)
+				return queue.ClaimBatchResp{}, finErr
+			}
+			out := t.waitOverlayOutcome(s.LSN, rec)
+			t.releaseOverlayRec(rec)
+			if out != nil && out.err != nil {
+				return queue.ClaimBatchResp{}, out.err
+			}
+
+			st.mu.Lock()
+			ps = st.ptrs[req.Pointer]
+			if ps == nil {
+				st.mu.Unlock()
+				return queue.ClaimBatchResp{}, nil
+			}
+			if t.scopeCtrl.IsPointerPaused(req.Pointer) {
+				resp := queue.ClaimBatchResp{RemainingCount: t.unreservedBacklogLocked(ps)}
+				if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
+					resp.NextAtMS = minAt
+				}
+				st.mu.Unlock()
+				return resp, nil
+			}
+			if ps.parked {
+				resp := queue.ClaimBatchResp{
+					RemainingCount: t.unreservedBacklogLocked(ps),
+					Parked:         true,
+					WakeAtMS:       ps.wakeAtMS,
+				}
+				st.mu.Unlock()
+				return resp, nil
+			}
+			lastUnparked = ps.lastUnparkedAtMS
+			seqMode = ps.sequential || req.Sequential
+			if seqMode && (ps.inProgCount > 0 || ps.provisionalCount > 0 || st.pendingSeqClaim[req.Pointer] != nil) {
+				resp := queue.ClaimBatchResp{RemainingCount: t.unreservedBacklogLocked(ps)}
+				if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
+					resp.NextAtMS = minAt
+				}
+				st.mu.Unlock()
+				return resp, nil
+			}
+			maxTake := req.MaxItems
+			if seqMode && maxTake > 1 {
+				maxTake = 1
+			}
+			due = ps.hw.PeekDue(maxTake, claimCutoffMS, func(id queue.ItemKey) bool {
+				if _, pending := st.pendingClaims[id]; pending {
+					return true
+				}
+				return t.prov.Has(id)
+			}, nil)
+			if len(due) == 0 {
+				resp := queue.ClaimBatchResp{RemainingCount: t.unreservedBacklogLocked(ps)}
+				if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
+					resp.NextAtMS = minAt
+				}
+				st.mu.Unlock()
+				return resp, nil
+			}
+		}
+
+		maxRespBytes := overlayMaxPayload / 2
+		cidLen := min(len(req.ClientID), queue.MaxClientIDBytes)
+		baseRespFixed := 1 + queue.PointerKeyWireLen + 16 + 8 + 8 + 16 + 8 + 1 + 1 + cidLen +
+			16 + 8 + 8 + 2 + 4 + 4 + 4 + 16
+		if req.LookaheadMS != 0 {
+			baseRespFixed += 8
+		}
+		var respBytes int
+		clientIDBytes := []byte(req.ClientID)
+		claimed := make([]queue.ClaimedItem, 0, len(due))
+		wasAwaiting := ps.awaitingConfirmLocked()
+		for _, e := range due {
+			itemRespBytes := baseRespFixed + int(e.EncodedLen)
+			if len(claimed) > 0 && respBytes+itemRespBytes > maxRespBytes {
+				break
+			}
+			idBytes, ckBytes, plBytes, readErr := t.arena.ReadPackedItemCopy(e.ArenaHandle, e.EncodedLen)
+			if readErr != nil {
+				st.mu.Unlock()
+				return queue.ClaimBatchResp{}, readErr
+			}
+			pe := provEntry{
+				Pointer:             req.Pointer,
+				ItemIDHash:          e.ItemIDHash,
+				GroupID:             e.GroupID,
+				AtMS:                e.AtMS,
+				EnqueueLSN:          e.EnqueueLSN,
+				ExpectedMutLSN:      e.mutLSN(),
+				Flags:               e.Flags,
+				Attempt:             e.Attempt,
+				ScavengeCount:       e.ScavengeCount,
+				ProvisionalExpiries: e.ProvisionalExpiries,
+				ClaimedAtMS:         nowMS,
+				LeaseExpiresAtMS:    leaseExpMS,
+				OwnerID:             req.OwnerID,
+				Sequential:          seqMode,
+				LookaheadMS:         req.LookaheadMS,
+			}
+			pe.ClientIDLen = setFixedClientID(&pe.ClientID, clientIDBytes)
+			tok, reserved := t.prov.Reserve(pe)
+			if !reserved {
+				continue
+			}
+			ps.addProvisionalLocked(leaseExpMS)
+			respBytes += itemRespBytes
+			sysLat, sojLat := computeClaimLatency(nowMS, e.AtMS, lastUnparked)
+			claimed = append(claimed, queue.ClaimedItem{
+				Pointer:             req.Pointer,
+				ItemID:              idBytes,
+				ItemIDHash:          e.ItemIDHash,
+				GroupID:             e.GroupID,
+				AtMS:                e.AtMS,
+				EnqueueLSN:          e.EnqueueLSN,
+				Flags:               e.Flags,
+				ConstraintKeys:      ckBytes,
+				Payload:             plBytes,
+				LeaseToken:          tok,
+				LeaseExpiresAtMS:    leaseExpMS,
+				ClientID:            pe.clientIDString(),
+				Provisional:         true,
+				Attempt:             e.Attempt,
+				ScavengeCount:       e.ScavengeCount,
+				ProvisionalExpiries: e.ProvisionalExpiries,
+				SystemLatencyMS:     sysLat,
+				SojournLatencyMS:    sojLat,
+			})
+		}
+		var events []queue.ReadyEvent
+		var notifyExternal bool
+		if len(claimed) > 0 {
+			st.touchPointerLRULocked(ps, t.lruAccessSeq.Add(1))
+			if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+				notifyExternal = true
+			}
+			t.updatePointerReadinessLocked(ps, &events)
+		}
+		rem := t.unreservedBacklogLocked(ps)
+		var nextAt int64
+		if m, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
+			nextAt = m
+		}
+		st.mu.Unlock()
+		t.emitEvents(events)
+		if notifyExternal {
+			t.notifyExternalReady()
+		}
+		t.telemetry.RecordClaimBatch(nowMS, req.Pointer, claimed)
+		return queue.ClaimBatchResp{
+			Items:          claimed,
+			RemainingCount: rem,
+			NextAtMS:       nextAt,
+		}, nil
+	}
+
 	muts := make([]Mutation, 0, len(due)+1)
 	maxBatchWire := overlayMaxPayload / 2
 	// Even though Always-Lean OpClaim omits item payloads from the WAL record
@@ -858,7 +1038,6 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 			LeaseExpiresAt:      leaseExpMS,
 			OwnerID:             req.OwnerID,
 			ClientID:            clientIDBytes,
-			Provisional:         req.Provisional,
 			Sequential:          seqMode,
 			NowMS:               nowMS,
 		}
@@ -956,7 +1135,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 					LeaseToken:          ip.LeaseToken,
 					LeaseExpiresAtMS:    ip.LeaseExpiresAtMS,
 					ClientID:            ip.clientIDString(),
-					Provisional:         ip.Provisional,
+					Provisional:         false,
 					Attempt:             ip.Attempt,
 					ScavengeCount:       ip.ScavengeCount,
 					ProvisionalExpiries: ip.ProvisionalExpiries,
@@ -1009,24 +1188,40 @@ func (t *Table) ConfirmLeaseWithExpiry(ctx context.Context, req queue.ConfirmLea
 }
 
 func (t *Table) confirmLeaseWithExpiry(ctx context.Context, req queue.ConfirmLeaseReq, scopeOut *queue.ScopePath) (int64, error) {
-	ttl := req.LeaseTTLMS
-	if ttl <= 0 {
-		ttl = t.defaultLeaseTTL
+	if t.closed.Load() {
+		return 0, queue.ErrClosed
 	}
-	return t.extendLeaseWithExpiry(ctx, queue.ExtendLeaseReq{
-		ItemIDHash:    req.ItemIDHash,
-		LeaseToken:    req.LeaseToken,
-		NewLeaseTTLMS: ttl,
-		Confirm:       true,
-		ClientID:      req.ClientID,
-	}, scopeOut)
+	if req.LeaseToken == 0 {
+		return 0, queue.ErrInvalidArg
+	}
+	if scopeOut != nil {
+		if cur, ok := t.inProg.Validate(req.ItemIDHash, req.LeaseToken); ok {
+			*scopeOut = cur.Pointer.Scope
+		} else if pe, ok := t.prov.Validate(req.ItemIDHash, req.LeaseToken); ok {
+			*scopeOut = pe.Pointer.Scope
+		}
+	}
+	resp, err := t.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{
+		Items: []queue.ConfirmLeaseReq{req},
+	})
+	if err != nil {
+		return 0, err
+	}
+	if len(resp.Results) == 0 {
+		return 0, queue.ErrInvalidLease
+	}
+	if resp.Results[0].Err != nil {
+		return 0, resp.Results[0].Err
+	}
+	return resp.Results[0].LeaseExpiresAtMS, nil
 }
 
-// ConfirmLeaseBatch transitions multiple provisional leases (Provisional: true -> false)
-// and extends their deadlines in a single WAL record, preserving input order in
-// resp.Results. Invalid, expired, missing, canceled, or duplicate items within
-// the batch fail per-item without aborting valid items; if no items are valid,
-// no WAL record is written.
+// ConfirmLeaseBatch promotes multiple volatile provisional reservations into
+// replicated confirmed leases in a single WAL record ([OpClaim(Confirm: true)×k]),
+// preserving input order in resp.Results. Already-confirmed matching tokens
+// succeed idempotently without writing a WAL record. Invalid, expired, missing,
+// canceled, or duplicate items within the batch fail per-item without aborting
+// valid items; if no mutations need writing, no WAL record is written.
 func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBatchReq) (queue.ConfirmLeaseBatchResp, error) {
 	if t.closed.Load() {
 		return queue.ConfirmLeaseBatchResp{}, queue.ErrClosed
@@ -1066,7 +1261,38 @@ func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBat
 			results[i].Err = queue.ErrInvalidArg
 			continue
 		}
-		cur, ok := t.inProg.Get(item.ItemIDHash)
+
+		// 1. Idempotent retry: token already confirmed into replicated inProg.
+		var cur InProgEntry
+		var inInProg bool
+		t.inProg.WithEntry(item.ItemIDHash, func(e InProgEntry) {
+			cur = e
+			inInProg = true
+		})
+		if inInProg {
+			if cur.LeaseToken != item.LeaseToken {
+				cid := item.ClientID
+				if cid == "" {
+					cid = cur.clientIDString()
+				}
+				t.telemetry.RecordStaleTokenReject(nowMS, cid)
+				results[i].Err = queue.ErrInvalidLease
+				continue
+			}
+			if cur.Flags&queue.ItemFlagFinalize == 0 && hasTombstones {
+				gLSN, gc := t.tombstones.IsGroupCanceled(cur.GroupID)
+				iLSN, ic := t.tombstones.IsItemCanceled(item.ItemIDHash)
+				if (gc && cur.EnqueueLSN <= gLSN) || (ic && cur.EnqueueLSN <= iLSN) {
+					results[i].Err = queue.ErrCanceled
+					continue
+				}
+			}
+			results[i].LeaseExpiresAtMS = cur.LeaseExpiresAtMS
+			continue
+		}
+
+		// 2. Active primary-local volatile provisional reservation.
+		pe, ok := t.prov.Validate(item.ItemIDHash, item.LeaseToken)
 		if !ok {
 			if hasTombstones {
 				if _, itemCanceled := t.tombstones.IsItemCanceled(item.ItemIDHash); itemCanceled {
@@ -1074,23 +1300,20 @@ func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBat
 					continue
 				}
 			}
-			t.telemetry.RecordStaleTokenReject(nowMS, item.ClientID)
-			results[i].Err = queue.ErrInvalidLease
-			continue
-		}
-		if cur.LeaseToken != item.LeaseToken {
 			cid := item.ClientID
 			if cid == "" {
-				cid = cur.clientIDString()
+				if existing, exists := t.prov.Get(item.ItemIDHash); exists {
+					cid = existing.clientIDString()
+				}
 			}
 			t.telemetry.RecordStaleTokenReject(nowMS, cid)
 			results[i].Err = queue.ErrInvalidLease
 			continue
 		}
-		if cur.Flags&queue.ItemFlagFinalize == 0 && hasTombstones {
-			gLSN, gc := t.tombstones.IsGroupCanceled(cur.GroupID)
+		if pe.Flags&queue.ItemFlagFinalize == 0 && hasTombstones {
+			gLSN, gc := t.tombstones.IsGroupCanceled(pe.GroupID)
 			iLSN, ic := t.tombstones.IsItemCanceled(item.ItemIDHash)
-			if (gc && cur.EnqueueLSN <= gLSN) || (ic && cur.EnqueueLSN <= iLSN) {
+			if (gc && pe.EnqueueLSN <= gLSN) || (ic && pe.EnqueueLSN <= iLSN) {
 				results[i].Err = queue.ErrCanceled
 				continue
 			}
@@ -1101,12 +1324,30 @@ func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBat
 			ttl = t.defaultLeaseTTL
 		}
 		leaseExpiresAt := nowMS + ttl
+		cidStr := item.ClientID
+		if cidStr == "" {
+			cidStr = pe.clientIDString()
+		}
 		muts = append(muts, Mutation{
-			Op:             OpExtendLease,
-			ItemIDHash:     item.ItemIDHash,
-			LeaseToken:     item.LeaseToken,
-			LeaseExpiresAt: leaseExpiresAt,
-			Confirm:        true,
+			Op:                  OpClaim,
+			Confirm:             true,
+			Pointer:             pe.Pointer,
+			GroupID:             pe.GroupID,
+			ItemIDHash:          pe.ItemIDHash,
+			AtMS:                pe.AtMS,
+			EnqueueLSN:          pe.EnqueueLSN,
+			ExpectedMutLSN:      pe.ExpectedMutLSN,
+			LookaheadMS:         pe.LookaheadMS,
+			Flags:               pe.Flags,
+			Attempt:             pe.Attempt,
+			ScavengeCount:       pe.ScavengeCount,
+			ProvisionalExpiries: pe.ProvisionalExpiries,
+			LeaseToken:          pe.LeaseToken,
+			LeaseExpiresAt:      leaseExpiresAt,
+			OwnerID:             pe.OwnerID,
+			ClientID:            []byte(cidStr),
+			Sequential:          pe.Sequential,
+			NowMS:               nowMS,
 		})
 		staged = append(staged, stagedConfirm{
 			inputIdx:       i,
@@ -1114,7 +1355,7 @@ func (t *Table) ConfirmLeaseBatch(ctx context.Context, req queue.ConfirmLeaseBat
 			itemIDHash:     item.ItemIDHash,
 			leaseToken:     item.LeaseToken,
 			clientID:       item.ClientID,
-			curClientID:    cur.clientIDString(),
+			curClientID:    pe.clientIDString(),
 		})
 	}
 
@@ -1183,6 +1424,20 @@ func (t *Table) extendLeaseWithExpiry(ctx context.Context, req queue.ExtendLease
 	if req.LeaseToken == 0 || req.NewLeaseTTLMS <= 0 {
 		return 0, queue.ErrInvalidArg
 	}
+	if req.Confirm {
+		// If the lease is not yet confirmed in t.inProg, route to ConfirmLease
+		// (commits OpClaim{Confirm: true} from t.prov). If it is already in
+		// t.inProg, fall through so ExtendLease(Confirm: true) still extends
+		// the confirmed lease's TTL.
+		if _, alreadyConfirmed := t.inProg.Get(req.ItemIDHash); !alreadyConfirmed {
+			return t.confirmLeaseWithExpiry(ctx, queue.ConfirmLeaseReq{
+				ItemIDHash: req.ItemIDHash,
+				LeaseToken: req.LeaseToken,
+				LeaseTTLMS: req.NewLeaseTTLMS,
+				ClientID:   req.ClientID,
+			}, scopeOut)
+		}
+	}
 	nowMS := t.stampedNowMS()
 	cur, ok := t.inProg.Get(req.ItemIDHash)
 	if !ok {
@@ -1219,7 +1474,6 @@ func (t *Table) extendLeaseWithExpiry(ctx context.Context, req queue.ExtendLease
 		ItemIDHash:     req.ItemIDHash,
 		LeaseToken:     req.LeaseToken,
 		LeaseExpiresAt: leaseExpiresAt,
-		Confirm:        req.Confirm,
 	}
 	rec, err := t.prepareOverlayRec([]Mutation{mut}, true)
 	if err != nil {
@@ -1718,8 +1972,9 @@ func (t *Table) commitLease(ctx context.Context, req queue.CommitLeaseReq, scope
 	return resps, nil
 }
 
-// UnclaimAndPark returns leased items back to HeadWindow (or L0) and optionally
-// parks the pointer in L0 up to MaxParkTTLMS.
+// UnclaimAndPark releases volatile provisional reservations in DRAM (0 WAL)
+// and/or returns confirmed leases back to HeadWindow (or L0), optionally
+// parking the pointer in L0 up to MaxParkTTLMS.
 func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq) error {
 	if t.closed.Load() {
 		return queue.ErrClosed
@@ -1729,6 +1984,7 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq)
 	}
 	nowMS := t.stampedNowMS()
 	muts := make([]Mutation, 0, len(req.Items)+1)
+	var volItems []queue.AckLeaseReq
 	seen := make(map[queue.ItemKey]struct{}, len(req.Items))
 	for _, it := range req.Items {
 		if it.LeaseToken == 0 {
@@ -1738,6 +1994,13 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq)
 			return queue.ErrInvalidArg
 		}
 		seen[it.ItemIDHash] = struct{}{}
+		if pe, ok := t.prov.Validate(it.ItemIDHash, it.LeaseToken); ok {
+			if pe.Pointer != req.Pointer {
+				return queue.ErrInvalidArg
+			}
+			volItems = append(volItems, it)
+			continue
+		}
 		cur, ok := t.inProg.Validate(it.ItemIDHash, it.LeaseToken)
 		if !ok {
 			cid := it.ClientID
@@ -1778,6 +2041,55 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq)
 		}()
 	}
 
+	releaseVolItems := func() {
+		if len(volItems) == 0 {
+			return
+		}
+		var events []queue.ReadyEvent
+		var notifyExternal bool
+		st := t.stripeOf(req.Pointer)
+		st.mu.Lock()
+		ps := st.ptrs[req.Pointer]
+		var wasAwaiting bool
+		if ps != nil {
+			wasAwaiting = ps.awaitingConfirmLocked()
+		}
+		releasedAny := false
+		for _, it := range volItems {
+			if _, deleted := t.prov.DeleteIfToken(it.ItemIDHash, it.LeaseToken); deleted {
+				releasedAny = true
+				if ps != nil {
+					ps.decProvisionalLocked()
+				}
+			}
+		}
+		if releasedAny && ps != nil {
+			if ps.provisionalCount > 0 {
+				ps.provisionalLeaseUntilMS = t.prov.MaxExpiryForPointer(req.Pointer)
+			}
+			ps.resetProvisionalWindowLocked()
+			if t.recordUnhydratedAwaitingTransitionLocked(ps, wasAwaiting, &events) {
+				notifyExternal = true
+			} else if !ps.coldMetaLoaded && wasAwaiting && !ps.awaitingConfirmLocked() {
+				ps.readyEventSeq = t.readyGen.Add(1)
+				notifyExternal = true
+			}
+			t.updatePointerReadinessLocked(ps, &events)
+			t.maybePrunePointerLocked(st, ps)
+		}
+		st.mu.Unlock()
+		t.emitEvents(events)
+		if notifyExternal {
+			t.notifyExternalReady()
+		}
+	}
+
+	// Pure volatile unclaim without parking: release in DRAM with zero WAL writes.
+	if len(muts) == 0 {
+		releaseVolItems()
+		return nil
+	}
+
 	rec, err := t.prepareOverlayRec(muts, true)
 	if err != nil {
 		return err
@@ -1803,6 +2115,9 @@ func (t *Table) UnclaimAndPark(ctx context.Context, req queue.UnclaimAndParkReq)
 		}
 		return out.err
 	}
+	// Release volatile items AFTER OpParkBucket commits so another worker cannot
+	// claim them before the park is visible.
+	releaseVolItems()
 	if (req.ParkWakeAtMS > 0 || req.ParkTTLMS > 0) && !queue.IsFinalizePointer(req.Pointer) {
 		t.telemetry.RecordPark(nowMS, req.Pointer)
 		if t.cold != nil {

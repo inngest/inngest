@@ -132,10 +132,13 @@ type qsHarness struct {
 	claimedWhilePaused      bool
 	dupEnqSucceeded         bool
 	unleasedDeleted         map[int]bool
-	goTokToSpec             map[uint64]int
-	lastGoTok               uint64
-	nextSpecTok             int
-	observations            []qsObs
+	goTokToSpec         map[uint64]int
+	lastReplicatedGoTok uint64
+	lastVolatileGoTok   uint64
+	nextSpecTok         int
+	term                int
+	termBaseSpecTok     int
+	observations        []qsObs
 }
 
 func newQSHarness(t *testing.T, seed uint64, sequential bool) *qsHarness {
@@ -176,6 +179,8 @@ func newQSHarness(t *testing.T, seed uint64, sequential bool) *qsHarness {
 		unleasedDeleted: make(map[int]bool),
 		goTokToSpec:     make(map[uint64]int),
 		nextSpecTok:     1,
+		term:            1,
+		termBaseSpecTok: 1,
 	}
 }
 
@@ -273,10 +278,10 @@ func (h *qsHarness) toTick(ms int64) int {
 	return int((ms - h.baseMS) / qsTickMS)
 }
 
-// mapCommittedToken assigns a strictly monotonic spec token (1, 2, ...) to each
-// distinct committed Go LeaseToken while asserting Go's tokens are strictly
-// increasing. Aborted claims never commit a lease so spec nextToken stays
-// aligned with QueueSemantics.tla's ApplyClaim.
+// mapCommittedToken assigns a strictly monotonic spec token matching
+// QueueSemantics.tla's disjoint replicated (1, 2, ...) and volatile
+// (1000 + term*100 + localSeq) token spaces while asserting Go's tokens are
+// strictly increasing within each space.
 func (h *qsHarness) mapCommittedToken(goTok uint64) int {
 	h.t.Helper()
 	if goTok == 0 {
@@ -285,11 +290,23 @@ func (h *qsHarness) mapCommittedToken(goTok uint64) int {
 	if spec, ok := h.goTokToSpec[goTok]; ok {
 		return spec
 	}
-	if goTok <= h.lastGoTok {
-		h.t.Fatalf("non-monotonic Go lease token: got %d after %d", goTok, h.lastGoTok)
+	var spec int
+	if queue.IsVolatileLeaseToken(goTok) {
+		if goTok <= h.lastVolatileGoTok {
+			h.t.Fatalf("non-monotonic Go volatile lease token: got %#x after %#x", goTok, h.lastVolatileGoTok)
+		}
+		h.lastVolatileGoTok = goTok
+		localSeq := h.nextSpecTok - h.termBaseSpecTok + 1
+		// Matches QueueSemantics.tla AllocVolatileToken(term, localSeq) with
+		// MaxToken = 10 in QueueSemantics_Conformance.cfg (VolatileTokenBase = 11).
+		spec = h.term*11 + localSeq
+	} else {
+		if goTok <= h.lastReplicatedGoTok {
+			h.t.Fatalf("non-monotonic Go replicated lease token: got %d after %d", goTok, h.lastReplicatedGoTok)
+		}
+		h.lastReplicatedGoTok = goTok
+		spec = h.nextSpecTok
 	}
-	h.lastGoTok = goTok
-	spec := h.nextSpecTok
 	h.nextSpecTok++
 	h.goTokToSpec[goTok] = spec
 	return spec
@@ -325,10 +342,26 @@ func (h *qsHarness) enqueue(ctx context.Context, atTick int) int {
 	return idx
 }
 
-// claimObserved executes a real ClaimBatch while capturing ObserveClaim at
-// queue.claim.before_stage and ApplyClaim after commit.
+// claimObserved executes a real ClaimBatch while capturing either
+// VolatileProvisionalClaim (0-WAL atomic reservation) for Provisional: true,
+// or ObserveClaim/ApplyClaim around queue.claim.before_stage for confirmed claims.
 func (h *qsHarness) claimObserved(ctx context.Context, execID string, expectedItemIdx int, req queue.ClaimBatchReq) (queue.ClaimBatchResp, uint64, int) {
 	h.t.Helper()
+	if req.Provisional {
+		resp, err := h.tbl.ClaimBatch(ctx, req)
+		if err != nil {
+			h.t.Fatalf("ClaimBatch(%s, prov, item=%d): %v", execID, expectedItemIdx, err)
+		}
+		if len(resp.Items) != 1 || resp.Items[0].ItemIDHash != h.items[expectedItemIdx-1].hash {
+			h.t.Fatalf("unexpected ClaimBatch(%s, prov) result: %+v (want item %d hash=%x)",
+				execID, resp.Items, expectedItemIdx, h.items[expectedItemIdx-1].hash)
+		}
+		goTok := resp.Items[0].LeaseToken
+		specTok := h.mapCommittedToken(goTok)
+		h.execs[execID] = qsSpecExec{Item: expectedItemIdx, Token: specTok, Paused: false}
+		h.observe("VolatileProvisionalClaim")
+		return resp, goTok, specTok
+	}
 	var hookFired atomic.Bool
 	sim.SetPointHook(func(point string) {
 		if point == "queue.claim.before_stage" && hookFired.CompareAndSwap(false, true) {
@@ -355,9 +388,7 @@ func (h *qsHarness) claimObserved(ctx context.Context, execID string, expectedIt
 	}
 	goTok := resp.Items[0].LeaseToken
 	specTok := h.mapCommittedToken(goTok)
-	if !req.Provisional {
-		h.items[expectedItemIdx-1].confirmedClaims++
-	}
+	h.items[expectedItemIdx-1].confirmedClaims++
 	h.pendingClaim = qsNoPendingClaim()
 	h.execs[execID] = qsSpecExec{Item: expectedItemIdx, Token: specTok, Paused: false}
 	h.observe("ApplyClaim")
@@ -479,7 +510,7 @@ func (h *qsHarness) observe(action string) {
 		case inProg:
 			it.Loc = "inprog"
 			it.At = h.toTick(ip.AtMS)
-			it.Provisional = ip.Provisional
+			it.Provisional = false
 			it.Token = h.mapCommittedToken(ip.LeaseToken)
 			it.ExpiresAt = h.toTick(ip.LeaseExpiresAtMS)
 			it.Owner = ip.clientIDString()
@@ -493,6 +524,12 @@ func (h *qsHarness) observe(action string) {
 			it.ConfirmedScavenges = int(he.ScavengeCount)
 			ti.confirmedScavenges = int(he.ScavengeCount)
 			it.Attempt = int(he.Attempt)
+			if pe, isProv := h.tbl.prov.Get(ti.hash); isProv {
+				it.Provisional = true
+				it.Token = h.mapCommittedToken(pe.LeaseToken)
+				it.ExpiresAt = h.toTick(pe.LeaseExpiresAtMS)
+				it.Owner = pe.clientIDString()
+			}
 			specItems[i] = it
 		case inCold:
 			it.Loc = "cold"
@@ -670,22 +707,11 @@ func TestQueueSemanticsConform(t *testing.T) {
 		h.clk.Advance(time.Duration(qsProvTTLMS) * time.Millisecond)
 		h.observe("AdvanceTime")
 
-		// ObserveScavenge / ApplyScavenge on expired provisional lease:
+		// VolatileScavenge on expired volatile provisional lease (0 WAL):
 		// ProvisionalExpiries==1, ScavengeCount==0!
-		var scavHookFired atomic.Bool
-		sim.SetPointHook(func(point string) {
-			if point == "queue.scavenge.before_stage" && scavHookFired.CompareAndSwap(false, true) {
-				h.pendingScavenge = qsPendingScavenge{Active: true, Item: 1, Token: specTok1}
-				h.observe("ObserveScavenge")
-			}
-		})
 		scav, err := h.tbl.Scavenge(ctx, queue.ScavengeReq{MaxItems: 10})
-		sim.SetPointHook(nil)
 		if err != nil {
 			t.Fatalf("Scavenge: %v", err)
-		}
-		if !scavHookFired.Load() {
-			t.Fatalf("expected queue.scavenge.before_stage hook to fire")
 		}
 		if scav.Requeued != 1 || scav.ProvisionalRequeued != 1 || scav.ConfirmedRequeued != 0 {
 			t.Fatalf("expected 1 provisional requeue, got %+v", scav)
@@ -694,8 +720,7 @@ func TestQueueSemanticsConform(t *testing.T) {
 		if !ok || cd1.ProvisionalDeaths != 1 || cd1.ConfirmedDeaths != 0 {
 			t.Fatalf("expected e1 ProvisionalDeaths=1 ConfirmedDeaths=0, got %+v ok=%v", cd1, ok)
 		}
-		h.pendingScavenge = qsNoPendingScavenge()
-		h.observe("ApplyScavenge")
+		h.observe("VolatileScavenge")
 
 		// Confirmed ObserveClaim/ApplyClaim item 1 by e2 (TTL = LeaseTTL = 2 ticks).
 		claim2, tok2, _ := h.claimObserved(ctx, "e2", 1, queue.ClaimBatchReq{

@@ -1898,6 +1898,12 @@ func TestColdRunEviction_CommitLeaseSingletonHandoffFromEvictedRun(t *testing.T)
 	})
 	require.NoError(t, err)
 	require.Len(t, cl1.Items, 1)
+	require.NoError(t, tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+		ItemIDHash: enq1.ItemIDHash,
+		LeaseToken: cl1.Items[0].LeaseToken,
+		LeaseTTLMS: 5000,
+		ClientID:   "w-handoff",
+	}))
 	require.Equal(t, int64(1), tbl.evictedRunCount.Load(), "acked run must still be evicted before CommitLease")
 
 	resps1, err := tbl.CommitLease(ctx, queue.CommitLeaseReq{
@@ -1948,6 +1954,12 @@ func TestColdRunEviction_CommitLeaseSingletonHandoffFromEvictedRun(t *testing.T)
 	})
 	require.NoError(t, err)
 	require.Len(t, cl2.Items, 1)
+	require.NoError(t, tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+		ItemIDHash: enq2.ItemIDHash,
+		LeaseToken: cl2.Items[0].LeaseToken,
+		LeaseTTLMS: 5000,
+		ClientID:   "w-handoff",
+	}))
 	require.Equal(t, int64(2), tbl.evictedRunCount.Load())
 
 	resps2, err := tbl.CommitLease(ctx, queue.CommitLeaseReq{
@@ -2008,6 +2020,12 @@ func TestColdRunEviction_CommitLeaseSingletonHandoffFromEvictedRun(t *testing.T)
 	require.NoError(t, err)
 	require.Len(t, cl3.Items, 1)
 	require.Equal(t, enq3a.ItemIDHash, cl3.Items[0].ItemIDHash)
+	require.NoError(t, tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+		ItemIDHash: enq3a.ItemIDHash,
+		LeaseToken: cl3.Items[0].LeaseToken,
+		LeaseTTLMS: 5000,
+		ClientID:   "w-handoff",
+	}))
 
 	_, err = tbl.CommitLease(ctx, queue.CommitLeaseReq{
 		Ack: queue.AckLeaseReq{ItemIDHash: enq3a.ItemIDHash, LeaseToken: cl3.Items[0].LeaseToken, ClientID: "w-handoff"},

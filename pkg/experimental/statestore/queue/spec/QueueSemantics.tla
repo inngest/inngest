@@ -1477,7 +1477,7 @@ TakeCheckpoint ==
 CrashRestart ==
   /\ UNCHANGED tvars
   /\ ~staleClaimPending
-  /\ seenRing # durableSeen
+  /\ (seenRing # durableSeen \/ ProvSet = {})
   /\ seenRing' = durableSeen
   /\ LET m2 == [i \in Items |->
                   IF item[i].loc = "head" /\ item[i].provisional

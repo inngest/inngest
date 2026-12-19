@@ -577,7 +577,6 @@ func (t *Table) captureAndWriteCheckpointUnderColdGateLocked(ctx context.Context
 			LeaseExpiresAtMS:    ip.LeaseExpiresAtMS,
 			OwnerID:             ip.OwnerID,
 			ClientID:            cid,
-			Provisional:         ip.Provisional,
 			ItemID:              idB,
 			ConstraintKeys:      ckB,
 			Payload:             plB,
@@ -1549,9 +1548,6 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 		st.mu.Lock()
 		ps := t.getOrCreatePointerLocked(st, ip.Pointer)
 		ps.inProgCount++
-		if ip.Provisional {
-			ps.addProvisionalLocked(ip.LeaseExpiresAtMS)
-		}
 		t.inProgCount.Add(1)
 		if ip.Flags&queue.ItemFlagFinalize != 0 {
 			t.inProgFinCount.Add(1)
@@ -1574,7 +1570,6 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 			ClaimedAtMS:         ip.ClaimedAtMS,
 			LeaseExpiresAtMS:    ip.LeaseExpiresAtMS,
 			OwnerID:             ip.OwnerID,
-			Provisional:         ip.Provisional,
 		}
 		restoredIP.ClientIDLen = setFixedClientID(&restoredIP.ClientID, ip.ClientID)
 		t.inProg.Put(restoredIP)

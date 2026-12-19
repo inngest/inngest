@@ -1507,7 +1507,7 @@ func TestColdPtrEvict_MultiClaimReplayResumesAfterConcurrentSpill(t *testing.T) 
 	require.Len(t, out.claimed, 3)
 	// Direct call to applyClaimLocked for muts[3] with stale emptyCache MUST
 	// return errApplyColdCacheStale (previously i > 0 returned nil and skipped c3!).
-	c3Err := tbl.applyClaimLocked(claimLSN, &muts[3], out, InvalidArenaHandle, 0, &emptyCache)
+	c3Err := tbl.applyClaimLocked(claimLSN, &muts[3], out, len(muts), 3, InvalidArenaHandle, 0, &emptyCache)
 	tbl.cmu.Unlock()
 	require.ErrorIs(t, c3Err, errApplyColdCacheStale, "unapplied claim #3 must return errApplyColdCacheStale, never silently skip")
 

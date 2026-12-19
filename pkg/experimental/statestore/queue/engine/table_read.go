@@ -603,7 +603,7 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 				LeaseToken:          ip.LeaseToken,
 				LeaseExpiresAtMS:    ip.LeaseExpiresAtMS,
 				ClientID:            ip.clientIDString(),
-				Provisional:         ip.Provisional,
+				Provisional:         false,
 				Location:            queue.ItemLocInProg,
 			}, mutLSN, nil
 		}
@@ -681,6 +681,7 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 						Location:            queue.ItemLocHot,
 					}
 					if isProv {
+						stored.InProgress = true
 						stored.Location = queue.ItemLocInProg
 						stored.LeaseToken = pe.LeaseToken
 						stored.LeaseExpiresAtMS = pe.LeaseExpiresAtMS

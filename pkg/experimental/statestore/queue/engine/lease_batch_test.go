@@ -587,8 +587,15 @@ func TestConfirmLeaseBatchAndAckLeaseBatch_RecordLevelOutcomeError(t *testing.T)
 			if _, err := tbl.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{Items: confirmReqs}); !errors.Is(err, queue.ErrMutationOutcomeUnknown) {
 				t.Fatalf("ConfirmLeaseBatch(n=%d) with uncommitted LSN: got err=%v, want ErrMutationOutcomeUnknown", batchSize, err)
 			}
-			if _, err := tbl.AckLeaseBatch(ctx, queue.AckLeaseBatchReq{Items: ackReqs}); !errors.Is(err, queue.ErrMutationOutcomeUnknown) {
-				t.Fatalf("AckLeaseBatch(n=%d) with uncommitted LSN: got err=%v, want ErrMutationOutcomeUnknown", batchSize, err)
+			// Decision 1: AckLease / AckLeaseBatch on unconfirmed volatile tokens reject per-item with ErrInvalidLease (0 WAL).
+			if aResp, err := tbl.AckLeaseBatch(ctx, queue.AckLeaseBatchReq{Items: ackReqs}); err != nil {
+				t.Fatalf("AckLeaseBatch(n=%d) on unconfirmed volatile tokens: unexpected top-level err=%v", batchSize, err)
+			} else {
+				for i, r := range aResp.Results {
+					if !errors.Is(r.Err, queue.ErrInvalidLease) {
+						t.Fatalf("AckLeaseBatch(n=%d) unconfirmed[%d]: got %v, want ErrInvalidLease", batchSize, i, r.Err)
+					}
+				}
 			}
 			if batchSize == 1 {
 				if _, err := tbl.ExtendLeaseWithExpiry(ctx, queue.ExtendLeaseReq{
@@ -600,12 +607,12 @@ func TestConfirmLeaseBatchAndAckLeaseBatch_RecordLevelOutcomeError(t *testing.T)
 				}); !errors.Is(err, queue.ErrMutationOutcomeUnknown) {
 					t.Fatalf("ExtendLeaseWithExpiry with uncommitted LSN: got err=%v, want ErrMutationOutcomeUnknown", err)
 				}
-				if err := tbl.AckLease(ctx, ackReqs[0]); !errors.Is(err, queue.ErrMutationOutcomeUnknown) {
-					t.Fatalf("AckLease with uncommitted LSN: got err=%v, want ErrMutationOutcomeUnknown", err)
+				if err := tbl.AckLease(ctx, ackReqs[0]); !errors.Is(err, queue.ErrInvalidLease) {
+					t.Fatalf("AckLease on unconfirmed volatile token: got err=%v, want ErrInvalidLease", err)
 				}
 			}
 
-			// Truncate the uncommitted overlay records, re-enable commit, and verify normal batch confirm + ack succeed.
+			// Truncate the uncommitted overlay records, re-enable commit, and confirm the batch.
 			tbl.Truncate(tbl.committed.Load())
 			log.skipCommit = false
 			cResp, err := tbl.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{Items: confirmReqs})
@@ -617,6 +624,21 @@ func TestConfirmLeaseBatchAndAckLeaseBatch_RecordLevelOutcomeError(t *testing.T)
 					t.Fatalf("confirm[%d] after recovery: %v", i, r.Err)
 				}
 			}
+
+			// Now that the leases are confirmed, AckLeaseBatch and AckLease with uncommitted LSN
+			// must return top-level ErrMutationOutcomeUnknown.
+			log.skipCommit = true
+			if _, err := tbl.AckLeaseBatch(ctx, queue.AckLeaseBatchReq{Items: ackReqs}); !errors.Is(err, queue.ErrMutationOutcomeUnknown) {
+				t.Fatalf("AckLeaseBatch(n=%d) confirmed with uncommitted LSN: got err=%v, want ErrMutationOutcomeUnknown", batchSize, err)
+			}
+			if batchSize == 1 {
+				if err := tbl.AckLease(ctx, ackReqs[0]); !errors.Is(err, queue.ErrMutationOutcomeUnknown) {
+					t.Fatalf("AckLease confirmed with uncommitted LSN: got err=%v, want ErrMutationOutcomeUnknown", err)
+				}
+			}
+			tbl.Truncate(tbl.committed.Load())
+			log.skipCommit = false
+
 			aResp, err := tbl.AckLeaseBatch(ctx, queue.AckLeaseBatchReq{Items: ackReqs})
 			if err != nil {
 				t.Fatalf("AckLeaseBatch after recovery: %v", err)
