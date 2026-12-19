@@ -87,6 +87,7 @@ func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 	// include writes that passed the fence check before the flush.
 	r.stageMu.Lock()
 	r.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
+	r.waitFollowerStageAddDone()
 
 	if r.wal != nil {
 		if flushErr := r.wal.Flush(); flushErr != nil {
@@ -101,8 +102,28 @@ func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 			t, d, _, ph := r.WALState()
 			return t, d, ph, flushErr
 		}
+		// Ensure any StageReplicated whose WAL records were just flushed by
+		// r.wal.Flush() has also finished inserting them into engine staging
+		// before Fence() returns WALState().
+		for {
+			r.waitFollowerStageAddDone()
+			r.stageMu.Lock()
+			active := r.followerStageActiveAtomic.Load()
+			r.stageMu.Unlock()
+			if !active {
+				break
+			}
+		}
 		r.stageMu.RLock()
 		r.recordDurableCommitInWAL()
+		if st, ok := r.wal.ShardState(r.shardID); ok && st.LastTerm > 0 {
+			for {
+				cur := r.term.Load()
+				if st.LastTerm <= cur || r.term.CompareAndSwap(cur, st.LastTerm) {
+					break
+				}
+			}
+		}
 		r.stageMu.RUnlock()
 	}
 
@@ -160,6 +181,10 @@ type primaryUnfenceGuard interface {
 // Unfence opens the shard as primary.  new writes must wait for the engine to
 // expose the records committed before promotion.
 func (r *Runtime) Unfence(newTerm uint64) error {
+	r.waitFollowerStageAddDone()
+	if err := r.UnhealthyError(); err != nil {
+		return err
+	}
 	r.unfenceMu.Lock()
 	for {
 		r.waitEscalationLocked()
@@ -170,6 +195,20 @@ func (r *Runtime) Unfence(newTerm uint64) error {
 		if r.needsCatchup.Load() || r.installing.Load() {
 			r.unfenceMu.Unlock()
 			return ErrNeedsCatchup
+		}
+		if r.hasHealthErr.Load() {
+			r.unfenceMu.Unlock()
+			if err := r.UnhealthyError(); err != nil {
+				return err
+			}
+			r.unfenceMu.Lock()
+			continue
+		}
+		if r.followerStageActiveAtomic.Load() {
+			r.unfenceMu.Unlock()
+			r.waitFollowerStageAddDone()
+			r.unfenceMu.Lock()
+			continue
 		}
 		if r.walCoord != nil && !r.walRegistered.Load() {
 			r.unfenceMu.Unlock()
@@ -189,6 +228,17 @@ func (r *Runtime) Unfence(newTerm uint64) error {
 				return err
 			}
 		}
+		// When StageReplicated has advanced walLastLSN ahead of local WAL
+		// fsync durability, CanUnfencePrimary must verify the durable LSN so
+		// promotion never opens a primary whose durable WAL lags cold state.
+		if d := r.DurableLSN(); d < r.walLastLSN.Load() {
+			if guard, ok := r.engine.(primaryUnfenceGuard); ok {
+				if err := guard.CanUnfencePrimary(d); err != nil {
+					r.unfenceMu.Unlock()
+					return err
+				}
+			}
+		}
 
 		prevTerm := r.term.Load()
 		wasFollower := r.replicaOnly.Load()
@@ -199,7 +249,7 @@ func (r *Runtime) Unfence(newTerm uint64) error {
 			// replication or recovery is only in staging, so new writes wait
 			// until the applier puts it in memory.  without this, A passes the
 			// record and the applier never applies it.
-			floor = max(floor, r.walLastLSN.Load())
+			floor = max(floor, r.walLastLSN.Load(), r.DurableLSN())
 		}
 		if wasOpenPrimary {
 			// a second Unfence must keep the floor that the first one set.

@@ -2068,6 +2068,54 @@ func (s *IdemStore) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommitted
 	return nil
 }
 
+// StageReplicated validates recs against staging budget, appends them to the
+// WAL without waiting for fsync, and stages them into ListStaging.
+func (s *IdemStore) StageReplicated(recs []wal.Record) (shard.ReplicatedStage, error) {
+	if s.rt.Closed() {
+		return shard.ReplicatedStage{}, engine.ErrEngineClosed
+	}
+	if err := s.rt.UnhealthyError(); err != nil {
+		return shard.ReplicatedStage{}, err
+	}
+	st, err := s.rt.StageReplicated(recs)
+	if err != nil {
+		return shard.ReplicatedStage{}, mapIdemShardErr(err)
+	}
+	return st, nil
+}
+
+// WaitReplicatedDurable awaits WAL fsync durability for stage without holding
+// Runtime.applyMu.
+func (s *IdemStore) WaitReplicatedDurable(stage shard.ReplicatedStage) error {
+	return mapIdemShardErr(s.rt.WaitReplicatedDurable(stage))
+}
+
+// CompleteReplicatedWithCommit finalizes runtime watermarks after
+// WaitReplicatedDurable succeeds, advances the commit watermark under stage's
+// generation/role guard, and drains committed entries into stripes.
+func (s *IdemStore) CompleteReplicatedWithCommit(stage shard.ReplicatedStage, leaderCommittedLSN uint64) error {
+	if s.rt.Closed() {
+		return engine.ErrEngineClosed
+	}
+	if err := s.rt.UnhealthyError(); err != nil {
+		return err
+	}
+	if err := s.rt.CompleteReplicatedWithCommit(stage, leaderCommittedLSN); err != nil {
+		return mapIdemShardErr(err)
+	}
+	if leaderCommittedLSN > 0 {
+		if target := s.rt.CommittedLSN(); target > 0 && !s.rt.NeedsCatchup() && !s.rt.Installing() {
+			if err := s.applyCommittedUpTo(context.Background(), target); err != nil {
+				return mapIdemShardErr(err)
+			}
+			if s.pebble != nil {
+				s.maybePersistOverlay()
+			}
+		}
+	}
+	return nil
+}
+
 // applyCommittedUpTo drains committed staged records into in-memory stripes up
 // to target without writing wal.ckpt; IdemStore persists wal.ckpt before
 // flushing Pebble/idem.snap in ReclaimWAL / persistCommitted.

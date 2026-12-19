@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -104,6 +105,8 @@ func (r *Runtime) WipeForInstall() error {
 
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
+	releaseDrain := r.beginStagedDrain()
+	defer releaseDrain()
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -125,6 +128,8 @@ func (r *Runtime) WipeForInstall() error {
 	}
 	r.wipedForInstall.Store(true)
 	r.engine.Staging().Truncate(0)
+	r.followerStageFloorLSN.Store(math.MaxUint64)
+	r.lastTracedFollowerDurableLSN.Store(0)
 
 	r.checkpointLSN.Store(0)
 	r.appliedLSN.Store(0)
@@ -186,6 +191,8 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
+	releaseDrain := r.beginStagedDrain()
+	defer releaseDrain()
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -389,6 +396,8 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	r.checkpointLSN.Store(snapLSN)
 	r.replayStart.Store(newFloor)
 	r.unfenceFloor.Store(snapLSN)
+	r.followerStageFloorLSN.Store(math.MaxUint64)
+	r.lastTracedFollowerDurableLSN.Store(snapLSN)
 	r.emitTrace("shard.install.watermarks_set", "InstallSetWatermarks", RecordID{Term: r.term.Load(), LSN: snapLSN, StageGen: r.stageGen.Load()}, nil)
 
 	// a completed install clears only this shard's error.  a halted WAL still
@@ -448,6 +457,8 @@ func (r *Runtime) AbortSnapshotInstall() error {
 
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
+	releaseDrain := r.beginStagedDrain()
+	defer releaseDrain()
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 

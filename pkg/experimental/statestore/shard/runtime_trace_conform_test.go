@@ -683,6 +683,126 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 		requireShardConform(t, everystateBin, "shard_commit_no_commit_above_d", "ShardCommit.tla", "ShardCommit_Conformance.cfg", obs2, bundled2)
 	})
 
+	// 1d. ShardCommit_Conformance.cfg: two-phase staged follower replication
+	// (StageReplicated -> coalesced WaitReplicatedDurable -> reverse-order
+	// CompleteReplicatedWithCommit + fenced-before-complete) with ZERO hidden
+	// steps for FollowerAppendReplicated and FollowerFsync.
+	t.Run("ShardCommit_FollowerStagedPipelinedReverseCompleteAndFence", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+		walFS := sim.NewSimFS(sim.NewRand(1016))
+		engFS := sim.NewSimFS(sim.NewRand(1017))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		defer w.Close()
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		eng := newMapEngine(mapEngineConfig{
+			FS:   engFS,
+			Mode: VisibilityApplied,
+		})
+
+		collector := &liveTraceCollector{eng: eng}
+		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
+			ShardID:                  107,
+			RecordType:               wal.RecKVOp,
+			Engine:                   eng,
+			WAL:                      w,
+			WALCoord:                 coord,
+			Clock:                    clk,
+			VisibilityMode:           VisibilityApplied,
+			CommitTracking:           true,
+			DisableBackgroundApplier: true,
+			StartFenced:              true,
+			Term:                     1,
+		})
+		require.NoError(t, err)
+		defer rt.Close()
+		require.NoError(t, rt.UnfenceFollower(1))
+		collector.rt = rt
+		rt.SetTraceSink(collector.sink())
+
+		obs := []conformObs{{State: shardCommitStateFromRT("follower", rt)}}
+		bundled := runtimeBundledSteps{}
+
+		p1 := encodeMapOps(mapOp{Key: "s1", Val: "v1"})
+		h1 := wal.NextPrefixHash(0, 1, 1, wal.RecKVOp, p1)
+		rec1 := wal.Record{Type: wal.RecKVOp, ShardID: 107, Term: 1, LSN: 1, PrefixHash: h1, Payload: p1}
+
+		p2 := encodeMapOps(mapOp{Key: "s2", Val: "v2"})
+		h2 := wal.NextPrefixHash(h1, 1, 2, wal.RecKVOp, p2)
+		rec2 := wal.Record{Type: wal.RecKVOp, ShardID: 107, Term: 1, LSN: 2, PrefixHash: h2, Payload: p2}
+
+		p3 := encodeMapOps(mapOp{Key: "s3", Val: "v3"})
+		h3 := wal.NextPrefixHash(h2, 1, 3, wal.RecKVOp, p3)
+		rec3 := wal.Record{Type: wal.RecKVOp, ShardID: 107, Term: 1, LSN: 3, PrefixHash: h3, Payload: p3}
+
+		// Stage two pipelined batches sequentially before fsync (S: 0 -> 1 -> 2, D: 0).
+		st1, err := rt.StageReplicated([]wal.Record{rec1})
+		require.NoError(t, err)
+		st2, err := rt.StageReplicated([]wal.Record{rec2})
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), rt.StagedLSN())
+		require.Equal(t, uint64(0), rt.DurableLSN())
+
+		// Coalesce both into a single WAL fsync (D: 0 -> 2).
+		require.NoError(t, rt.WaitReplicatedDurable(st2))
+		require.NoError(t, rt.WaitReplicatedDurable(st1))
+
+		// Complete in REVERSE order (st2 BEFORE st1): FollowerFsync must emit
+		// ONCE at D=2 (no stutter, no backwards LSN) and commit advances C: 0->1->2.
+		require.NoError(t, rt.CompleteReplicatedWithCommit(st2, 1))
+		require.NoError(t, rt.CompleteReplicatedWithCommit(st1, 1))
+		rt.AdvanceCommit(2)
+		require.NoError(t, rt.DrainApply(context.Background()))
+		require.NoError(t, rt.PersistCommit(2))
+
+		// Stage rec3 (S: 2 -> 3, D: 2), then Fence() before CompleteReplicated;
+		// Fence flushes D: 2 -> 3 and bumps stageGen, so CompleteReplicated(st3)
+		// must fail with ErrFenced without emitting any spurious trace event.
+		st3, err := rt.StageReplicated([]wal.Record{rec3})
+		require.NoError(t, err)
+		_, _, _, err = rt.Fence()
+		require.NoError(t, err)
+		require.ErrorIs(t, rt.CompleteReplicatedWithCommit(st3, 3), ErrFenced)
+		require.Equal(t, uint64(2), rt.CommittedLSN())
+
+		recs := collector.snapshot()
+		require.NotEmpty(t, recs)
+
+		var sawAppend, sawFsync, sawFence int
+		for _, r := range recs {
+			action := r.ev.Action
+			var hidden []string
+			switch action {
+			case "FollowerAppendReplicated":
+				sawAppend++
+			case "FollowerFsync":
+				sawFsync++
+			case "FollowerAdvanceCommit":
+				hidden = []string{"LeaderCommitAdvance"}
+			case "ApplyCompleteHead":
+				action = "EnvApply"
+			case "PersistCommit":
+			case "CompleteFence":
+				sawFence++
+				// Fence flushes rec3 (FollowerFsync) and opens+completes the fence.
+				hidden = []string{"StartFence", "FollowerFsync"}
+			default:
+				t.Fatalf("unexpected TraceSink action in ShardCommit staged follower trace: %q", action)
+			}
+			obs = append(obs, conformObs{
+				Action: action,
+				State:  shardCommitStateFromRec("follower", r),
+			})
+			if len(hidden) > 0 {
+				bundled[len(obs)] = hidden
+			}
+		}
+		require.Equal(t, 3, sawAppend, "expected 3 FollowerAppendReplicated events (one per StageReplicated)")
+		require.Equal(t, 1, sawFsync, "expected exactly 1 coalesced FollowerFsync event despite reverse CompleteReplicated")
+		require.Equal(t, 1, sawFence)
+		requireShardConform(t, everystateBin, "shard_commit_follower_staged_pipelined", "ShardCommit.tla", "ShardCommit_Conformance.cfg", obs, bundled)
+	})
+
 	// 2. ShardApply_Conformance.cfg: real partial apply, deferred checkpoint, transient retry,
 	// NeedPersistedCommit + RuntimePersistAndSpill (via ArenaMaxOps), validation error, fatal error, quiesce+close.
 	t.Run("ShardApply_PartialSpillTransientValidationFatalQuiesceClose", func(t *testing.T) {

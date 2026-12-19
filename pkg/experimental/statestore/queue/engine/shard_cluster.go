@@ -304,20 +304,80 @@ func (s *Shard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN 
 		}
 	}
 	if leaderCommittedLSN > 0 {
-		s.rt.AdvanceCommit(leaderCommittedLSN)
-		if !s.deferApply {
-			target := s.rt.CommittedLSN()
-			for target > 0 && s.rt.AppliedLSN() < target {
-				progressed, needRetry, applyErr := s.rt.StepApplyUpTo(context.Background(), target)
-				if applyErr != nil {
-					if shard.ClassifyEngineOp(s.adapter, applyErr) == shard.ClassFatalStorage {
-						return mapShardErr(applyErr)
-					}
-					break
+		if err := s.advanceCommitAfterAppend(leaderCommittedLSN); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StageReplicated validates recs against overlay budget, appends them to the
+// WAL without waiting for fsync, and stages them into the uncommitted overlay.
+func (s *Shard) StageReplicated(recs []wal.Record) (shard.ReplicatedStage, error) {
+	if s.rt.Closed() {
+		return shard.ReplicatedStage{}, queue.ErrClosed
+	}
+	if err := s.rt.UnhealthyError(); err != nil {
+		return shard.ReplicatedStage{}, err
+	}
+	st, err := s.rt.StageReplicated(recs)
+	if err != nil {
+		return shard.ReplicatedStage{}, mapShardErr(err)
+	}
+	return st, nil
+}
+
+// WaitReplicatedDurable awaits WAL fsync durability for stage without holding
+// Runtime.applyMu.
+func (s *Shard) WaitReplicatedDurable(stage shard.ReplicatedStage) error {
+	return mapShardErr(s.rt.WaitReplicatedDurable(stage))
+}
+
+// CompleteReplicatedWithCommit finalizes runtime watermarks after
+// WaitReplicatedDurable succeeds and advances the commit watermark up to
+// min(leaderCommittedLSN, DurableLSN) under stage's generation/role guard.
+func (s *Shard) CompleteReplicatedWithCommit(stage shard.ReplicatedStage, leaderCommittedLSN uint64) error {
+	if s.rt.Closed() {
+		return queue.ErrClosed
+	}
+	if err := s.rt.UnhealthyError(); err != nil {
+		return err
+	}
+	if err := s.rt.CompleteReplicatedWithCommit(stage, leaderCommittedLSN); err != nil {
+		return mapShardErr(err)
+	}
+	if leaderCommittedLSN > 0 && !s.deferApply {
+		target := s.rt.CommittedLSN()
+		for target > 0 && s.rt.AppliedLSN() < target {
+			progressed, needRetry, applyErr := s.rt.StepApplyUpTo(context.Background(), target)
+			if applyErr != nil {
+				if shard.ClassifyEngineOp(s.adapter, applyErr) == shard.ClassFatalStorage {
+					return mapShardErr(applyErr)
 				}
-				if needRetry || !progressed {
-					break
+				break
+			}
+			if needRetry || !progressed {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Shard) advanceCommitAfterAppend(leaderCommittedLSN uint64) error {
+	s.rt.AdvanceCommit(leaderCommittedLSN)
+	if !s.deferApply {
+		target := s.rt.CommittedLSN()
+		for target > 0 && s.rt.AppliedLSN() < target {
+			progressed, needRetry, applyErr := s.rt.StepApplyUpTo(context.Background(), target)
+			if applyErr != nil {
+				if shard.ClassifyEngineOp(s.adapter, applyErr) == shard.ClassFatalStorage {
+					return mapShardErr(applyErr)
 				}
+				break
+			}
+			if needRetry || !progressed {
+				break
 			}
 		}
 	}

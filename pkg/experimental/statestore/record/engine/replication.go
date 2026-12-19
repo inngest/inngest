@@ -948,6 +948,87 @@ func (e *Engine) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLSN
 	return nil
 }
 
+// StageReplicated validates recs, appends them to the WAL without blocking on
+// Fdatasync, and stages them into ListStaging.
+func (e *Engine) StageReplicated(recs []wal.Record) (shard.ReplicatedStage, error) {
+	if e.closed.Load() || e.rt == nil {
+		return shard.ReplicatedStage{}, ErrEngineClosed
+	}
+	if e.rt.Installing() {
+		return shard.ReplicatedStage{}, ErrFenced
+	}
+	if err := e.rt.UnhealthyError(); err != nil {
+		return shard.ReplicatedStage{}, err
+	}
+	if len(recs) > 0 {
+		seenReset := false
+		for i := range recs {
+			rec := &recs[i]
+			if rec.ShardID != e.shardID {
+				continue
+			}
+			if seenReset {
+				return shard.ReplicatedStage{}, fmt.Errorf("%w: trailing record after shard reset at lsn %d", wal.ErrInvalidRecord, rec.LSN)
+			}
+			switch rec.Type {
+			case wal.RecShardReset:
+				seenReset = true
+			case wal.RecShardTruncate, wal.RecTermBarrier, wal.RecRunOp:
+			case 0:
+				return shard.ReplicatedStage{}, fmt.Errorf("%w: zero record type at lsn %d", wal.ErrInvalidRecord, rec.LSN)
+			default:
+				return shard.ReplicatedStage{}, fmt.Errorf("%w: record type %s is not a Run shard record at lsn %d", wal.ErrInvalidRecord, rec.Type, rec.LSN)
+			}
+		}
+	}
+	st, err := e.rt.StageReplicated(recs)
+	if err != nil {
+		return shard.ReplicatedStage{}, mapRunShardErr(err)
+	}
+	return st, nil
+}
+
+// WaitReplicatedDurable awaits WAL fsync durability for stage without holding
+// Runtime.applyMu.
+func (e *Engine) WaitReplicatedDurable(stage shard.ReplicatedStage) error {
+	if e.rt == nil {
+		return ErrEngineClosed
+	}
+	return mapRunShardErr(e.rt.WaitReplicatedDurable(stage))
+}
+
+// CompleteReplicatedWithCommit finalizes runtime watermarks after
+// WaitReplicatedDurable succeeds and advances commit/apply up to
+// min(leaderCommittedLSN, DurableLSN) under stage's generation/role guard.
+func (e *Engine) CompleteReplicatedWithCommit(stage shard.ReplicatedStage, leaderCommittedLSN uint64) error {
+	if e.closed.Load() || e.rt == nil {
+		return ErrEngineClosed
+	}
+	if e.rt.Installing() {
+		return ErrFenced
+	}
+	if err := e.rt.UnhealthyError(); err != nil {
+		return err
+	}
+	if err := e.rt.CompleteReplicatedWithCommit(stage, leaderCommittedLSN); err != nil {
+		return mapRunShardErr(err)
+	}
+	if leaderCommittedLSN > 0 {
+		target := min(leaderCommittedLSN, e.rt.CommittedLSN())
+		if e.rt.AppliedLSN() < target {
+			_, _, err := e.rt.StepApplyUpTo(context.Background(), target)
+			if err != nil {
+				if shard.ClassifyEngineOp(e.adapter, err) == shard.ClassTransient {
+					e.rt.WakeApplier()
+					return nil
+				}
+				return mapRunShardErr(err)
+			}
+		}
+	}
+	return nil
+}
+
 // FlushPendingReplicated applies the committed records in ListStaging to
 // in-memory engine state.  records above CommittedLSN stay staged.
 func (e *Engine) FlushPendingReplicated() error {

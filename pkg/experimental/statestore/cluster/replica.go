@@ -2229,6 +2229,7 @@ func (r *Replica) runPromotionTask(
 	}
 
 	r.follower.UpdateMembership(shard.Epoch, shard.Term)
+	r.follower.DrainInFlightDurable()
 	r.open.Store(false)
 
 	sim.BuggifyYield("replica.promote.before_fence")
@@ -4322,20 +4323,24 @@ func (r *Replica) storeRuntime() *shard.Runtime {
 // Staging without truncating the WAL) before calling UnfenceFollower.
 func (r *Replica) unfenceFollowerLocked(term uint64) {
 	if rt := r.storeRuntime(); rt != nil && rt.AllowPrimaryApplyBeforeCommit() && rt.AppliedLSN() > rt.CommittedLSN() {
-		end := rt.BeginFollowerDemotionRebuild()
-		var err error
-		if ras, ok := r.store.(rebuildAllStore); ok {
-			err = ras.RebuildFromWALAll()
-		} else {
-			_, durLSN, _ := r.durableWALState()
-			err = r.store.RebuildFromWAL(durLSN)
-		}
-		end()
-		if err != nil {
+		var rebuildErr error
+		r.follower.RunExclusive(func() {
+			end := rt.BeginFollowerDemotionRebuild()
+			if ras, ok := r.store.(rebuildAllStore); ok {
+				rebuildErr = ras.RebuildFromWALAll()
+			} else {
+				_, durLSN, _ := r.durableWALState()
+				rebuildErr = r.store.RebuildFromWAL(durLSN)
+			}
+			end()
+			if rebuildErr == nil {
+				r.follower.SyncFromStore()
+			}
+		})
+		if rebuildErr != nil {
 			r.follower.SetNeedsCatchup(true)
 			return
 		}
-		r.follower.SyncFromStore()
 	}
 	r.store.UnfenceFollower(term)
 	if !r.store.IsFenced() && r.cfg.OnUnfence != nil {

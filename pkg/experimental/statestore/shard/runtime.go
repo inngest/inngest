@@ -232,6 +232,19 @@ type Runtime struct {
 	applyValidationAppliedLSN   uint64
 	applyValidationResetGen     uint64
 	healthErr                   error
+	// followerStageActive is true between StageReplicated's AppendBatchStaged
+	// and staging.Add completing; inFlightWaitDurable counts goroutines
+	// currently blocked inside WaitReplicatedDurable; stagedDrainWaiters blocks
+	// new StageReplicated calls while Truncate/RebuildFromWAL drains active
+	// WaitReplicatedDurable callers. All three are guarded by applyStateMu and
+	// signaled via applyCond.
+	followerStageActive          bool
+	followerStageActiveAtomic    atomic.Bool
+	followerStageFloorLSN        atomic.Uint64
+	lastTracedFollowerDurableLSN atomic.Uint64
+	inFlightWaitDurable          int
+	stagedDrainWaiters           int
+	stagedDrainActive            atomic.Int32
 
 	// Isolate opActive on its own cache line so atomic engine pins in
 	// BeginEngineOp/EndEngineOp do not false-share with applyStateMu.
@@ -457,6 +470,7 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		snapPins:                      make(map[uint64]walPinEntry),
 	}
 	r.applyCond = sync.NewCond(&r.applyStateMu)
+	r.followerStageFloorLSN.Store(math.MaxUint64)
 	r.applyWaiterPool.New = func() any {
 		return &applyWaiter{
 			ch:  make(chan struct{}, 1),
@@ -1844,6 +1858,8 @@ func (r *Runtime) Close() error {
 
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
+	releaseDrain := r.beginStagedDrain()
+	defer releaseDrain()
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 

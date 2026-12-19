@@ -807,6 +807,49 @@ func (s *KVShard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommittedLS
 	return nil
 }
 
+// StageReplicated validates recs against overlay budget, appends them to the
+// WAL without waiting for fsync, and stages them into the uncommitted overlay.
+func (s *KVShard) StageReplicated(recs []wal.Record) (shard.ReplicatedStage, error) {
+	if s.rt.Closed() {
+		return shard.ReplicatedStage{}, engine.ErrEngineClosed
+	}
+	if err := s.rt.UnhealthyError(); err != nil {
+		return shard.ReplicatedStage{}, err
+	}
+	st, err := s.rt.StageReplicated(recs)
+	if err != nil {
+		return shard.ReplicatedStage{}, mapKVShardErr(err)
+	}
+	return st, nil
+}
+
+// WaitReplicatedDurable awaits WAL fsync durability for stage without holding
+// Runtime.applyMu.
+func (s *KVShard) WaitReplicatedDurable(stage shard.ReplicatedStage) error {
+	return mapKVShardErr(s.rt.WaitReplicatedDurable(stage))
+}
+
+// CompleteReplicatedWithCommit finalizes runtime watermarks after
+// WaitReplicatedDurable succeeds and advances the commit watermark up to
+// min(leaderCommittedLSN, DurableLSN) under stage's generation/role guard.
+func (s *KVShard) CompleteReplicatedWithCommit(stage shard.ReplicatedStage, leaderCommittedLSN uint64) error {
+	if s.rt.Closed() {
+		return engine.ErrEngineClosed
+	}
+	if err := s.rt.UnhealthyError(); err != nil {
+		return err
+	}
+	if err := s.rt.CompleteReplicatedWithCommit(stage, leaderCommittedLSN); err != nil {
+		return mapKVShardErr(err)
+	}
+	if leaderCommittedLSN > 0 && !s.deferEngineApply {
+		if err := s.PersistAndApplyCommitted(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // FlushPendingReplicated drains any already-committed overlay records into the
 // underlying engine without applying uncommitted records above CommittedLSN.
 func (s *KVShard) FlushPendingReplicated() error {

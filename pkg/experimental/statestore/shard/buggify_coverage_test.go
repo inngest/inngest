@@ -511,11 +511,15 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint64(2), env.rt.AppliedLSN())
 
-		// Append uncommitted LSN 3, Fence, Truncate back to LSN 2, Unfence primary, AppendTermBarrier.
+		// Append uncommitted LSN 3 via two-phase StageReplicated/WaitReplicatedDurable/CompleteReplicated,
+		// Fence, Truncate back to LSN 2, Unfence primary, AppendTermBarrier.
 		p3 := encodeMapOps(mapOp{Key: "d", Val: "4"})
 		h3 := wal.NextPrefixHash(h2, 1, 3, wal.RecKVOp, p3)
 		rec3 := wal.Record{Type: wal.RecKVOp, ShardID: env.shardID, Term: 1, LSN: 3, PrefixHash: h3, Payload: p3}
-		require.NoError(t, env.rt.AppendReplicated([]wal.Record{rec3}))
+		st3, err := env.rt.StageReplicated([]wal.Record{rec3})
+		require.NoError(t, err)
+		require.NoError(t, env.rt.WaitReplicatedDurable(st3))
+		require.NoError(t, env.rt.CompleteReplicated(st3))
 		_, _, _, err = env.rt.Fence()
 		require.NoError(t, err)
 		require.NoError(t, env.rt.Truncate(1, 2, h2))

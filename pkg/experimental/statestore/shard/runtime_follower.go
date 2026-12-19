@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -17,12 +18,24 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 	// a reset can reuse an LSN in the same batch.  exclude checkpoints
 	// until the WAL and runtime agree or the old commit point can commit
 	// a replacement record on recovery.
+	var hasReset, hasTrunc bool
 	for i := range recs {
-		if recs[i].Type == wal.RecShardReset && recs[i].ShardID == r.shardID {
-			r.reclaimMu.Lock()
-			defer r.reclaimMu.Unlock()
-			break
+		if recs[i].ShardID != r.shardID {
+			continue
 		}
+		if recs[i].Type == wal.RecShardReset {
+			hasReset = true
+		} else if recs[i].Type == wal.RecShardTruncate {
+			hasTrunc = true
+		}
+	}
+	if hasReset {
+		r.reclaimMu.Lock()
+		defer r.reclaimMu.Unlock()
+	}
+	if hasReset || hasTrunc {
+		releaseDrain := r.beginStagedDrain()
+		defer releaseDrain()
 	}
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
@@ -457,6 +470,8 @@ func (r *Runtime) minNonTruncatableExceptAppliedLSN() uint64 {
 // undo.  both stageGen and resetGen change because a new record can reuse a
 // discarded LSN.
 func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
+	releaseDrain := r.beginStagedDrain()
+	defer releaseDrain()
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -527,6 +542,8 @@ func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
 	r.stageMu.Unlock()
 
 	r.engine.Staging().Truncate(anchorLSN)
+	r.followerStageFloorLSN.Store(math.MaxUint64)
+	r.lastTracedFollowerDurableLSN.Store(min(r.lastTracedFollowerDurableLSN.Load(), anchorLSN))
 	r.applyStateMu.Lock()
 	r.applyLastErr = nil
 	r.applyLastIsValidation = false
@@ -587,7 +604,14 @@ func (r *Runtime) AppendTermBarrier(term uint64) (uint64, error) {
 
 		sim.BuggifyYield("shard.barrier.before_flush")
 
+		r.waitFollowerStageAddDone()
+
 		r.stageMu.Lock()
+		if r.followerStageActiveAtomic.Load() {
+			r.stageMu.Unlock()
+			r.waitFollowerStageAddDone()
+			continue
+		}
 		if r.closed.Load() || r.closing.Load() {
 			r.stageMu.Unlock()
 			return 0, ErrClosed
@@ -771,6 +795,8 @@ func (r *Runtime) ApplyLocalWALRecords(recs []wal.Record) error {
 func (r *Runtime) AppendShardReset(term, lsn, prefixHash uint64) error {
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
+	releaseDrain := r.beginStagedDrain()
+	defer releaseDrain()
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -836,6 +862,8 @@ func (r *Runtime) AppendShardReset(term, lsn, prefixHash uint64) error {
 	if lsn > 0 {
 		staging.AdvanceCommit(lsn)
 	}
+	r.followerStageFloorLSN.Store(math.MaxUint64)
+	r.lastTracedFollowerDurableLSN.Store(lsn)
 	r.broadcastCommitWaiters()
 	r.broadcastApplyWaiters()
 	r.assertLSNOrder()
@@ -848,6 +876,8 @@ func (r *Runtime) AppendShardReset(term, lsn, prefixHash uint64) error {
 func (r *Runtime) RollbackOverlayOrCatchup(maxLSN uint64) error {
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
+	releaseDrain := r.beginStagedDrain()
+	defer releaseDrain()
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -917,6 +947,8 @@ func (r *Runtime) RollbackOverlayOrCatchup(maxLSN uint64) error {
 	r.stageMu.Unlock()
 
 	r.engine.Staging().Truncate(maxLSN)
+	r.followerStageFloorLSN.Store(math.MaxUint64)
+	r.lastTracedFollowerDurableLSN.Store(min(r.lastTracedFollowerDurableLSN.Load(), maxLSN))
 	r.broadcastCommitWaiters()
 	r.broadcastApplyWaiters()
 	r.assertLSNOrder()
@@ -928,6 +960,8 @@ func (r *Runtime) RollbackOverlayOrCatchup(maxLSN uint64) error {
 // targetLSN can be below AppliedLSN because the primary already changed hot slabs.
 // call RebuildFromWAL after truncation to undo those changes in memory.
 func (r *Runtime) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
+	releaseDrain := r.beginStagedDrain()
+	defer releaseDrain()
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -998,6 +1032,8 @@ func (r *Runtime) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	r.stageMu.Unlock()
 
 	r.engine.Staging().Truncate(targetLSN)
+	r.followerStageFloorLSN.Store(math.MaxUint64)
+	r.lastTracedFollowerDurableLSN.Store(min(r.lastTracedFollowerDurableLSN.Load(), targetLSN))
 	r.applyStateMu.Lock()
 	r.applyLastErr = nil
 	r.applyLastIsValidation = false
@@ -1049,6 +1085,8 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 
 	r.reclaimMu.Lock()
 	defer r.reclaimMu.Unlock()
+	releaseDrain := r.beginStagedDrain()
+	defer releaseDrain()
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -1444,6 +1482,8 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 		}
 	}
 	staging.SetLastLSN(effectiveCap)
+	r.followerStageFloorLSN.Store(math.MaxUint64)
+	r.lastTracedFollowerDurableLSN.Store(min(r.lastTracedFollowerDurableLSN.Load(), effectiveCap))
 	// an AdvanceCommit after the stageMu.Unlock above can publish to staging
 	// before Reset, and Reset then lowers the staging commit point.  the
 	// exclusive lock waits for that AdvanceCommit to finish, so the commit

@@ -928,6 +928,21 @@ func (r *Runtime) AdvanceCommit(verifiedCommitLSN uint64) {
 }
 
 func (r *Runtime) advanceCommitGuarded(verifiedCommitLSN uint64, requireOpenPrimary, checkGen bool, expectedStageGen, expectedTerm uint64) error {
+	return r.advanceCommitGuardedFull(verifiedCommitLSN, requireOpenPrimary, checkGen, expectedStageGen, expectedTerm, false, 0, false)
+}
+
+func (r *Runtime) advanceCommitGuardedFollower(verifiedCommitLSN, expectedResetGen, expectedStageGen uint64, wasFollower bool) error {
+	return r.advanceCommitGuardedFull(verifiedCommitLSN, false, true, expectedStageGen, 0, true, expectedResetGen, wasFollower)
+}
+
+func (r *Runtime) advanceCommitGuardedFull(
+	verifiedCommitLSN uint64,
+	requireOpenPrimary, checkGen bool,
+	expectedStageGen, expectedTerm uint64,
+	checkResetGen bool,
+	expectedResetGen uint64,
+	requireNotPromoted bool,
+) error {
 	if verifiedCommitLSN == 0 {
 		return nil
 	}
@@ -950,7 +965,15 @@ func (r *Runtime) advanceCommitGuarded(verifiedCommitLSN uint64, requireOpenPrim
 		r.stageMu.RUnlock()
 		return ErrFenced
 	}
-	if checkGen && (r.stageGen.Load() != expectedStageGen || r.term.Load() != expectedTerm) {
+	if requireNotPromoted && !r.replicaOnly.Load() && !r.fenced.Load() {
+		r.stageMu.RUnlock()
+		return ErrFenced
+	}
+	if checkGen && (r.stageGen.Load() != expectedStageGen || (expectedTerm > 0 && r.term.Load() != expectedTerm)) {
+		r.stageMu.RUnlock()
+		return ErrFenced
+	}
+	if checkResetGen && r.resetGen.Load() != expectedResetGen {
 		r.stageMu.RUnlock()
 		return ErrFenced
 	}
@@ -972,6 +995,22 @@ func (r *Runtime) advanceCommitGuarded(verifiedCommitLSN uint64, requireOpenPrim
 			capLSN = max(capLSN, r.StagedLSN())
 		}
 		target = min(target, capLSN)
+	}
+	// Never publish a commit watermark past records that StageReplicated has
+	// appended to the WAL but not yet inserted into engine staging.
+	if floor := r.followerStageFloorLSN.Load(); target > floor {
+		target = floor
+	}
+	// Re-check shutdown/catchup after reading followerStageFloorLSN so a
+	// post-WAL staging failure that latched needsCatchup concurrently is
+	// always observed before publishing C.
+	if r.closed.Load() || r.closing.Load() {
+		r.stageMu.RUnlock()
+		return ErrClosed
+	}
+	if r.needsCatchup.Load() || r.installing.Load() {
+		r.stageMu.RUnlock()
+		return ErrNeedsCatchup
 	}
 
 	raised := false

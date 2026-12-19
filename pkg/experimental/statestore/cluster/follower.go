@@ -29,6 +29,18 @@ func isFollowerClosedErr(err error) bool {
 		errors.Is(err, wal.ErrWALClosed)
 }
 
+// isFollowerFencedErr reports a role-transition fence (e.g. promotion or
+// demotion fence) that superseded an in-flight off-mutex completion without
+// indicating WAL/memory divergence. Catchup-required errors are excluded.
+func isFollowerFencedErr(err error) bool {
+	if err == nil || errors.Is(err, shard.ErrNeedsCatchup) || errors.Is(err, ErrNeedCatchup) {
+		return false
+	}
+	return errors.Is(err, shard.ErrFenced) ||
+		errors.Is(err, engine.ErrFenced) ||
+		errors.Is(err, stqueue.ErrFenced)
+}
+
 // asOverloadError extracts a typed *shard.OverloadError from err, mapping
 // exported KV, Queue, and Idempotency overload sentinels onto their exact
 // shard.OverloadReason without error-text matching.
@@ -64,6 +76,27 @@ type followerStore interface {
 	SetCommittedLSN(lsn uint64)
 }
 
+// stagedFollowerStore is optionally implemented by follower stores backed by
+// shard.Runtime so Follower.HandleBatchWithToken can release f.mu (and
+// Runtime.applyMu) while waiting for WAL.WaitDurable and post-durable commit
+// completion. Concurrent pipelined same-term batches then stage into the WAL
+// without serializing behind the previous batch's fsync and coalesce into
+// shared WAL group-commit fsyncs.
+type stagedFollowerStore interface {
+	StageReplicated(recs []wal.Record) (shard.ReplicatedStage, error)
+	WaitReplicatedDurable(stage shard.ReplicatedStage) error
+	CompleteReplicatedWithCommit(stage shard.ReplicatedStage, leaderCommittedLSN uint64) error
+}
+
+type inFlightReplBatch struct {
+	records    []wal.Record
+	lastLSN    uint64
+	lastTerm   uint64
+	lastHash   uint64
+	batchTerm  uint64
+	batchEpoch uint64
+}
+
 const (
 	followerHistoryLimit           = 4096
 	followerAnchorRingLimit        = 128
@@ -82,9 +115,10 @@ type appliedMeta struct {
 // shard, term, LSN contiguity, and rolling PrefixHash integrity before applying
 // mutations to the local shard store.
 type Follower struct {
-	shardID uint32
-	clock   sys.Clock
-	store   followerStore
+	shardID     uint32
+	clock       sys.Clock
+	store       followerStore
+	stagedStore stagedFollowerStore
 
 	mu            sync.Mutex
 	logger        *slog.Logger
@@ -103,6 +137,25 @@ type Follower struct {
 	truncating    bool
 	abortGen      uint64
 	orderWaitCh   chan struct{}
+
+	// Pipelined off-mutex WAL durability state (guarded by f.mu).
+	// When inFlightDurable == 0:
+	//   stagedLSN == durableLSN, stagedTerm == lastTerm, stagedPrefixHash == prefixHash,
+	//   inFlightWaitFailed == false, len(inFlightBatches) == 0.
+	// When inFlightDurable > 0:
+	//   stagedLSN >= durableLSN tracks the tip of WAL-staged (not yet durable)
+	//   same-term batches; durableLSN/prefixHash/recentHistory/recentAnchors
+	//   and atomic mirrors ONLY reflect actually fsync-durable records.
+	inFlightDurable        int
+	inFlightBarrierWaiters int
+	exclusiveHolders       int
+	inFlightWaitCh         chan struct{}
+	inFlightWaitFailed     bool
+	inFlightFailGen        uint64
+	stagedLSN              uint64
+	stagedTerm             uint64
+	stagedPrefixHash       uint64
+	inFlightBatches        []inFlightReplBatch
 	// applyLatMu is a leaf mutex for applyLat.  ReportStats and
 	// RecordApplyLatency then do not wait for f.mu during a WAL fsync or a
 	// suffix truncation.
@@ -163,6 +216,231 @@ func (f *Follower) notifyOrderWaitersLocked() {
 	}
 }
 
+func (f *Follower) notifyInFlightWaitersLocked() {
+	if f.inFlightWaitCh != nil {
+		close(f.inFlightWaitCh)
+		f.inFlightWaitCh = make(chan struct{})
+	}
+}
+
+func (f *Follower) finishInFlightIfEmptyLocked() {
+	if f.inFlightDurable != 0 {
+		return
+	}
+	if len(f.inFlightBatches) > 0 {
+		clear(f.inFlightBatches)
+		f.inFlightBatches = f.inFlightBatches[:0]
+	}
+	f.stagedLSN = f.durableLSN
+	f.stagedTerm = f.lastTerm
+	f.stagedPrefixHash = f.prefixHash
+	f.inFlightWaitFailed = false
+	f.notifyInFlightWaitersLocked()
+}
+
+func (f *Follower) waitInFlightDurableNoCtxLocked() {
+	if f.inFlightDurable == 0 {
+		return
+	}
+	f.inFlightBarrierWaiters++
+	defer func() {
+		f.inFlightBarrierWaiters--
+		if f.inFlightBarrierWaiters == 0 {
+			f.notifyOrderWaitersLocked()
+		}
+	}()
+	for f.inFlightDurable > 0 {
+		if f.inFlightWaitCh == nil {
+			f.inFlightWaitCh = make(chan struct{})
+		}
+		ch := f.inFlightWaitCh
+		f.mu.Unlock()
+		<-ch
+		f.mu.Lock()
+	}
+}
+
+// DrainInFlightDurable waits until all in-flight off-mutex WAL durability
+// waits have completed.
+func (f *Follower) DrainInFlightDurable() {
+	f.mu.Lock()
+	f.waitInFlightDurableNoCtxLocked()
+	f.mu.Unlock()
+}
+
+// RunExclusive drains all in-flight off-mutex WAL durability waits (and any
+// prior RunExclusive holder), blocks new HandleBatchWithToken calls while fn
+// executes off f.mu (preventing concurrent WAL/staging mutations during
+// demotion rebuilds or resets), and then clears the barrier and wakes waiters.
+func (f *Follower) RunExclusive(fn func()) {
+	f.mu.Lock()
+	if f.inFlightDurable > 0 || f.exclusiveHolders > 0 {
+		f.inFlightBarrierWaiters++
+		for f.inFlightDurable > 0 || f.exclusiveHolders > 0 {
+			if f.inFlightWaitCh == nil {
+				f.inFlightWaitCh = make(chan struct{})
+			}
+			ch := f.inFlightWaitCh
+			f.mu.Unlock()
+			<-ch
+			f.mu.Lock()
+		}
+		f.inFlightBarrierWaiters--
+	}
+	f.exclusiveHolders++
+	f.notifyOrderWaitersLocked()
+	func() {
+		f.mu.Unlock()
+		defer func() {
+			f.mu.Lock()
+			f.exclusiveHolders--
+			f.notifyOrderWaitersLocked()
+			if f.exclusiveHolders == 0 {
+				f.notifyInFlightWaitersLocked()
+			}
+			f.mu.Unlock()
+		}()
+		if fn != nil {
+			fn()
+		}
+	}()
+}
+
+func (f *Follower) waitInFlightDurableLocked(ctx context.Context, abortToken uint64) (ReplAckMsg, bool) {
+	if f.inFlightDurable == 0 {
+		return ReplAckMsg{}, false
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	f.inFlightBarrierWaiters++
+	defer func() {
+		f.inFlightBarrierWaiters--
+		if f.inFlightBarrierWaiters == 0 {
+			f.notifyOrderWaitersLocked()
+		}
+	}()
+	for f.inFlightDurable > 0 {
+		if abortToken != 0 && f.abortGen != abortToken {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   f.lastTerm,
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     "replica role changing",
+			}, true
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   f.lastTerm,
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     ctx.Err().Error(),
+			}, true
+		}
+		if f.inFlightWaitCh == nil {
+			f.inFlightWaitCh = make(chan struct{})
+		}
+		waitCh := f.inFlightWaitCh
+		f.mu.Unlock()
+		var ctxCanceled bool
+		select {
+		case <-waitCh:
+		case <-ctxDone:
+			ctxCanceled = true
+		}
+		f.mu.Lock()
+		if abortToken != 0 && f.abortGen != abortToken {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   f.lastTerm,
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     "replica role changing",
+			}, true
+		}
+		if ctxCanceled {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   f.lastTerm,
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     ctx.Err().Error(),
+			}, true
+		}
+	}
+	return ReplAckMsg{}, false
+}
+
+func hasControlResetOrTrunc(shardID uint32, recs []wal.Record) bool {
+	for i := range recs {
+		if recs[i].ShardID == shardID && (recs[i].Type == wal.RecShardReset || recs[i].Type == wal.RecShardTruncate) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *Follower) canPipelineAppendLocked(batch ReplBatchMsg) bool {
+	if f.stagedStore == nil || f.inFlightDurable == 0 || f.inFlightWaitFailed || f.inFlightBarrierWaiters > 0 {
+		return false
+	}
+	if batch.TruncateToLSN > 0 || len(batch.Records) == 0 {
+		return false
+	}
+	if batch.Term != f.stagedTerm {
+		return false
+	}
+	firstLSN := batch.Records[0].LSN
+	if firstLSN != f.stagedLSN+1 {
+		return false
+	}
+	if f.stagedLSN > 0 {
+		if batch.PrevLSN != f.stagedLSN || batch.PrevPrefixHash == 0 || f.stagedPrefixHash == 0 || batch.PrevPrefixHash != f.stagedPrefixHash {
+			return false
+		}
+	}
+	return !hasControlResetOrTrunc(f.shardID, batch.Records)
+}
+
+func (f *Follower) canReorderWithInFlightLocked(batch ReplBatchMsg) bool {
+	if f.stagedStore == nil || f.inFlightDurable == 0 || f.inFlightWaitFailed || f.inFlightBarrierWaiters > 0 {
+		return false
+	}
+	if batch.TruncateToLSN > 0 || len(batch.Records) == 0 {
+		return false
+	}
+	if batch.Term != f.stagedTerm {
+		return false
+	}
+	firstLSN := batch.Records[0].LSN
+	if firstLSN <= f.stagedLSN+1 {
+		return false
+	}
+	if firstLSN-(f.stagedLSN+1) > maxFollowerReorderGapLSN {
+		return false
+	}
+	return !hasControlResetOrTrunc(f.shardID, batch.Records)
+}
+
 // AbortGen returns the current role-transition abort generation captured at
 // Replica batch admission to bind waitForReorderLocked cancellation.
 func (f *Follower) AbortGen() uint64 {
@@ -185,6 +463,7 @@ func (f *Follower) AbortOrderWaiters() uint64 {
 	gen := f.abortGen
 	f.atomicAbortGen.Store(gen)
 	f.notifyOrderWaitersLocked()
+	f.notifyInFlightWaitersLocked()
 	f.mu.Unlock()
 	return gen
 }
@@ -201,15 +480,18 @@ func NewFollower(shardID uint32, store followerStore, clock sys.Clock) *Follower
 	case *KVShard:
 		kind = ShardKindKV
 	}
+	stagedStore, _ := store.(stagedFollowerStore)
 	f := &Follower{
-		shardID:       shardID,
-		clock:         clock,
-		store:         store,
-		shardKind:     kind,
-		abortGen:      1,
-		orderWaitCh:   make(chan struct{}),
-		applyLat:      newLatencyWindow(defaultLatencyWindowDuration),
-		recentHistory: make(map[uint64]appliedMeta),
+		shardID:        shardID,
+		clock:          clock,
+		store:          store,
+		stagedStore:    stagedStore,
+		shardKind:      kind,
+		abortGen:       1,
+		orderWaitCh:    make(chan struct{}),
+		inFlightWaitCh: make(chan struct{}),
+		applyLat:       newLatencyWindow(defaultLatencyWindowDuration),
+		recentHistory:  make(map[uint64]appliedMeta),
 	}
 	f.atomicAbortGen.Store(1)
 	f.SyncFromStore()
@@ -326,6 +608,7 @@ func (f *Follower) recordApplyDivergedLocked(ctx context.Context, stage string, 
 // truncation anchor lookups can be verified against durable WAL records.
 func (f *Follower) SetWAL(w *wal.WAL) {
 	f.mu.Lock()
+	f.waitInFlightDurableNoCtxLocked()
 	f.wal = w
 	f.seedAnchorsFromWALLocked()
 	f.mu.Unlock()
@@ -649,6 +932,9 @@ func (f *Follower) executeTruncationLocked(anchorLSN, anchorTerm, anchorHash uin
 	f.durableLSN = anchorLSN
 	f.lastTerm = anchorTerm
 	f.prefixHash = anchorHash
+	f.stagedLSN = anchorLSN
+	f.stagedTerm = anchorTerm
+	f.stagedPrefixHash = anchorHash
 	if f.verifiedLSN > anchorLSN {
 		f.verifiedLSN = anchorLSN
 	}
@@ -833,9 +1119,10 @@ func (f *Follower) SyncFromStore() {
 	if f.store == nil {
 		return
 	}
+	f.mu.Lock()
+	f.waitInFlightDurableNoCtxLocked()
 	term, durableLSN, stagedLSN, prefixHash := f.store.WALState()
 	applied := f.store.AppliedLSN()
-	f.mu.Lock()
 	if durableLSN == 0 {
 		f.lastTerm = 0
 	} else {
@@ -853,6 +1140,9 @@ func (f *Follower) SyncFromStore() {
 	} else {
 		f.prefixHash = f.resolveDurablePrefixHashLocked(durableLSN)
 	}
+	f.stagedLSN = f.durableLSN
+	f.stagedTerm = f.lastTerm
+	f.stagedPrefixHash = f.prefixHash
 	f.clearGapLocked()
 	f.applyDiverged = false
 	f.atomicEmptyDiskLatch.Store(false)
@@ -1065,20 +1355,32 @@ func (f *Follower) applyP99(nowMono time.Duration) uint64 {
 	return p99
 }
 
+func (f *Follower) reorderTipLSNLocked() uint64 {
+	if f.inFlightDurable > 0 && !f.inFlightWaitFailed && f.stagedLSN > f.durableLSN {
+		return f.stagedLSN
+	}
+	return f.durableLSN
+}
+
 func (f *Follower) canWaitForReorderLocked(batch ReplBatchMsg, firstLSN uint64) bool {
 	if batch.TruncateToLSN > 0 || len(batch.Records) == 0 {
 		return false
 	}
-	if f.needsCatchup || f.applyDiverged || f.truncating {
+	if f.needsCatchup || f.applyDiverged || f.truncating || f.exclusiveHolders > 0 || f.inFlightWaitFailed {
 		return false
 	}
-	if f.term != 0 && batch.Term != f.term {
+	expectedTerm := f.term
+	if f.inFlightDurable > 0 && f.stagedTerm > expectedTerm {
+		expectedTerm = f.stagedTerm
+	}
+	if expectedTerm != 0 && batch.Term != expectedTerm {
 		return false
 	}
-	if firstLSN <= f.durableLSN+1 {
+	tip := f.reorderTipLSNLocked()
+	if firstLSN <= tip+1 {
 		return false
 	}
-	return firstLSN-(f.durableLSN+1) <= maxFollowerReorderGapLSN
+	return firstLSN-(tip+1) <= maxFollowerReorderGapLSN
 }
 
 func isBulkReplBatch(batch ReplBatchMsg) bool {
@@ -1146,7 +1448,11 @@ func (f *Follower) waitForReorderLocked(ctx context.Context, batch ReplBatchMsg,
 		ctxDone = ctx.Done()
 	}
 
+	startFailGen := f.inFlightFailGen
 	for f.canWaitForReorderLocked(batch, firstLSN) {
+		if f.inFlightFailGen != startFailGen {
+			break
+		}
 		if abortToken != 0 && f.abortGen != abortToken {
 			return roleChangingAck(), true
 		}
@@ -1183,7 +1489,7 @@ func (f *Follower) waitForReorderLocked(ctx context.Context, batch ReplBatchMsg,
 				ErrMsg:     ctx.Err().Error(),
 			}, true
 		}
-		if f.truncating {
+		if f.truncating || f.exclusiveHolders > 0 {
 			return ReplAckMsg{
 				ShardID:    f.shardID,
 				Epoch:      f.epoch,
@@ -1223,8 +1529,11 @@ func (f *Follower) waitForReorderLocked(ctx context.Context, batch ReplBatchMsg,
 				ErrMsg:     ErrTermStale.Error(),
 			}, true
 		}
+		if f.inFlightFailGen != startFailGen {
+			break
+		}
 		if timedOut {
-			if batch.Pipelined && firstLSN > f.durableLSN+1 && !f.needsCatchup && !f.applyDiverged && !f.truncating {
+			if batch.Pipelined && firstLSN > f.reorderTipLSNLocked()+1 && !f.needsCatchup && !f.applyDiverged && !f.truncating && f.exclusiveHolders == 0 {
 				return ReplAckMsg{
 					ShardID:     f.shardID,
 					Epoch:       f.epoch,
@@ -1269,161 +1578,9 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		}
 	}()
 
-	if f.truncating {
-		return ReplAckMsg{
-			ShardID:    f.shardID,
-			Epoch:      f.epoch,
-			Term:       f.term,
-			OK:         false,
-			LastTerm:   f.lastTerm,
-			DurableLSN: f.durableLSN,
-			AppliedLSN: f.appliedLSN,
-			PrefixHash: f.prefixHash,
-			ErrMsg:     "follower truncation in progress",
-		}
-	}
-
-	if batch.ShardID != f.shardID {
-		return ReplAckMsg{
-			ShardID:    f.shardID,
-			Epoch:      f.epoch,
-			Term:       f.term,
-			OK:         false,
-			LastTerm:   f.lastTerm,
-			DurableLSN: f.durableLSN,
-			AppliedLSN: f.appliedLSN,
-			PrefixHash: f.prefixHash,
-			ErrMsg:     fmt.Sprintf("wrong shard %d, expected %d", batch.ShardID, f.shardID),
-		}
-	}
-
-	if f.applyDiverged {
-		return ReplAckMsg{
-			ShardID:     f.shardID,
-			Epoch:       f.epoch,
-			Term:        f.term,
-			OK:          false,
-			NeedCatchup: true,
-			LastTerm:    f.lastTerm,
-			DurableLSN:  f.durableLSN,
-			AppliedLSN:  f.appliedLSN,
-			PrefixHash:  f.prefixHash,
-			ErrMsg:      "follower WAL and in-memory state diverged; catchup required",
-		}
-	}
-
-	// Refresh baseline from store so out-of-band resets or rebuilds are visible
-	// while keeping durableLSN (WAL tip) distinct from appliedLSN (in-memory tip).
-	if f.store != nil {
-		stTerm, stDur, stStaged, stHash := f.store.WALState()
-		stApplied := f.store.AppliedLSN()
-		if stDur != f.durableLSN {
-			f.durableLSN = stDur
-			f.appliedLSN = stApplied
-			f.verifiedTerm = 0
-			f.verifiedLSN = 0
-			if stDur == 0 {
-				f.lastTerm = 0
-				f.prefixHash = 0
-			} else {
-				f.lastTerm = stTerm
-				if stStaged == stDur && stHash != 0 {
-					f.prefixHash = stHash
-				} else {
-					f.prefixHash = f.resolveDurablePrefixHashLocked(stDur)
-				}
-			}
-			f.seedAnchorsFromWALLocked()
-			f.notifyOrderWaitersLocked()
-		} else {
-			f.appliedLSN = stApplied
-			if stDur > 0 && stTerm > f.lastTerm {
-				f.lastTerm = stTerm
-			}
-			if stDur == 0 {
-				f.prefixHash = 0
-			} else if stStaged == stDur && stHash != 0 {
-				f.prefixHash = stHash
-			} else if f.prefixHash == 0 {
-				f.prefixHash = f.resolveDurablePrefixHashLocked(stDur)
-			}
-			if f.durableLSN > 0 && f.prefixHash != 0 {
-				f.recordDurableLocked(f.durableLSN, f.lastTerm, f.prefixHash)
-			}
-		}
-	}
-
-	if batch.Term < f.term || batch.Term < f.lastTerm {
-		return ReplAckMsg{
-			ShardID:    f.shardID,
-			Epoch:      f.epoch,
-			Term:       f.term,
-			OK:         false,
-			LastTerm:   max(f.term, f.lastTerm),
-			DurableLSN: f.durableLSN,
-			AppliedLSN: f.appliedLSN,
-			PrefixHash: f.prefixHash,
-			ErrMsg:     ErrTermStale.Error(),
-		}
-	}
-
-	// Reject both heartbeats and data batches consistently before touching the
-	// WAL whenever the underlying shard store has latched a fatal health error.
-	if f.store != nil {
-		if hs, ok := f.store.(healthCheckStore); ok {
-			if unhealthyErr := hs.UnhealthyError(); unhealthyErr != nil {
-				if errors.Is(unhealthyErr, wal.ErrWALHalted) || (f.wal != nil && f.wal.Halted()) {
-					return ReplAckMsg{
-						ShardID:     f.shardID,
-						Epoch:       f.epoch,
-						Term:        f.term,
-						OK:          false,
-						NeedCatchup: false,
-						LastTerm:    f.lastTerm,
-						DurableLSN:  f.durableLSN,
-						AppliedLSN:  f.appliedLSN,
-						PrefixHash:  f.prefixHash,
-						ErrMsg:      fmt.Sprintf("store unhealthy: %v", unhealthyErr),
-					}
-				}
-				f.recordApplyDivergedLocked(ctx, "store_unhealthy", unhealthyErr)
-				return ReplAckMsg{
-					ShardID:     f.shardID,
-					Epoch:       f.epoch,
-					Term:        f.term,
-					OK:          false,
-					NeedCatchup: true,
-					LastTerm:    f.lastTerm,
-					DurableLSN:  f.durableLSN,
-					AppliedLSN:  f.appliedLSN,
-					PrefixHash:  f.prefixHash,
-					ErrMsg:      fmt.Sprintf("store unhealthy: %v", unhealthyErr),
-				}
-			}
-		}
-	}
-
-	// Replicated data records (LSN > 0) and non-zero truncate anchors must carry
-	// a non-zero PrefixHash before overlap verification, anchor verification, or
-	// WAL mutation so a missing hash can never bypass verification or let the
-	// WAL synthesize a hash from an unverified local prefix. Empty heartbeats
-	// and RecShardReset at LSN == 0 are unaffected.
-	if batch.TruncateToLSN > 0 && batch.TruncateToHash == 0 {
-		return ReplAckMsg{
-			ShardID:    f.shardID,
-			Epoch:      f.epoch,
-			Term:       f.term,
-			OK:         false,
-			LastTerm:   f.lastTerm,
-			DurableLSN: f.durableLSN,
-			AppliedLSN: f.appliedLSN,
-			PrefixHash: f.prefixHash,
-			ErrMsg:     fmt.Sprintf("truncate anchor at lsn %d missing prefix hash", batch.TruncateToLSN),
-		}
-	}
-	for i := range batch.Records {
-		rec := batch.Records[i]
-		if rec.LSN > 0 && rec.PrefixHash == 0 {
+	reorderWaited := false
+	for {
+		if f.truncating || f.exclusiveHolders > 0 {
 			return ReplAckMsg{
 				ShardID:    f.shardID,
 				Epoch:      f.epoch,
@@ -1433,64 +1590,210 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 				DurableLSN: f.durableLSN,
 				AppliedLSN: f.appliedLSN,
 				PrefixHash: f.prefixHash,
-				ErrMsg:     fmt.Sprintf("replicated record at lsn %d missing prefix hash", rec.LSN),
+				ErrMsg:     "follower truncation in progress",
 			}
 		}
+
+		if batch.ShardID != f.shardID {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   f.lastTerm,
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     fmt.Sprintf("wrong shard %d, expected %d", batch.ShardID, f.shardID),
+			}
+		}
+
+		if f.applyDiverged {
+			return ReplAckMsg{
+				ShardID:     f.shardID,
+				Epoch:       f.epoch,
+				Term:        f.term,
+				OK:          false,
+				NeedCatchup: true,
+				LastTerm:    f.lastTerm,
+				DurableLSN:  f.durableLSN,
+				AppliedLSN:  f.appliedLSN,
+				PrefixHash:  f.prefixHash,
+				ErrMsg:      "follower WAL and in-memory state diverged; catchup required",
+			}
+		}
+
+		// Refresh baseline from store only when no pipelined WaitDurable is in
+		// flight so out-of-band resets or rebuilds are visible while keeping
+		// durableLSN (WAL tip) distinct from appliedLSN (in-memory tip). While
+		// inFlightDurable > 0, stStaged > stDur is expected and out-of-band
+		// resets/rebuilds wait on batchGate / SyncFromStore's in-flight barrier.
+		if f.store != nil && f.inFlightDurable == 0 {
+			stTerm, stDur, stStaged, stHash := f.store.WALState()
+			stApplied := f.store.AppliedLSN()
+			if stDur != f.durableLSN {
+				f.durableLSN = stDur
+				f.appliedLSN = stApplied
+				f.verifiedTerm = 0
+				f.verifiedLSN = 0
+				if stDur == 0 {
+					f.lastTerm = 0
+					f.prefixHash = 0
+				} else {
+					f.lastTerm = stTerm
+					if stStaged == stDur && stHash != 0 {
+						f.prefixHash = stHash
+					} else {
+						f.prefixHash = f.resolveDurablePrefixHashLocked(stDur)
+					}
+				}
+				f.seedAnchorsFromWALLocked()
+				f.notifyOrderWaitersLocked()
+			} else {
+				f.appliedLSN = stApplied
+				if stDur > 0 && stTerm > f.lastTerm {
+					f.lastTerm = stTerm
+				}
+				if stDur == 0 {
+					f.prefixHash = 0
+				} else if stStaged == stDur && stHash != 0 {
+					f.prefixHash = stHash
+				} else if f.prefixHash == 0 {
+					f.prefixHash = f.resolveDurablePrefixHashLocked(stDur)
+				}
+				if f.durableLSN > 0 && f.prefixHash != 0 {
+					f.recordDurableLocked(f.durableLSN, f.lastTerm, f.prefixHash)
+				}
+			}
+			f.stagedLSN = f.durableLSN
+			f.stagedTerm = f.lastTerm
+			f.stagedPrefixHash = f.prefixHash
+		}
+
+		if batch.Term < f.term || batch.Term < f.lastTerm {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   max(f.term, f.lastTerm),
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     ErrTermStale.Error(),
+			}
+		}
+
+		// Reject both heartbeats and data batches consistently before touching the
+		// WAL whenever the underlying shard store has latched a fatal health error.
+		if unhealthyAck, unhealthy := f.checkStoreHealthLocked(ctx); unhealthy {
+			return unhealthyAck
+		}
+
+		// Replicated data records (LSN > 0) and non-zero truncate anchors must carry
+		// a non-zero PrefixHash before overlap verification, anchor verification, or
+		// WAL mutation so a missing hash can never bypass verification or let the
+		// WAL synthesize a hash from an unverified local prefix. Empty heartbeats
+		// and RecShardReset at LSN == 0 are unaffected.
+		if batch.TruncateToLSN > 0 && batch.TruncateToHash == 0 {
+			return ReplAckMsg{
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         false,
+				LastTerm:   f.lastTerm,
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
+				ErrMsg:     fmt.Sprintf("truncate anchor at lsn %d missing prefix hash", batch.TruncateToLSN),
+			}
+		}
+		for i := range batch.Records {
+			rec := batch.Records[i]
+			if rec.LSN > 0 && rec.PrefixHash == 0 {
+				return ReplAckMsg{
+					ShardID:    f.shardID,
+					Epoch:      f.epoch,
+					Term:       f.term,
+					OK:         false,
+					LastTerm:   f.lastTerm,
+					DurableLSN: f.durableLSN,
+					AppliedLSN: f.appliedLSN,
+					PrefixHash: f.prefixHash,
+					ErrMsg:     fmt.Sprintf("replicated record at lsn %d missing prefix hash", rec.LSN),
+				}
+			}
+		}
+
+		if f.inFlightDurable == 0 {
+			break
+		}
+		if f.canPipelineAppendLocked(batch) {
+			break
+		}
+		if !reorderWaited && f.canReorderWithInFlightLocked(batch) {
+			reorderWaited = true
+			if earlyAck, ok := f.waitForReorderLocked(ctx, batch, batch.Records[0].LSN, abortToken); ok {
+				return earlyAck
+			}
+			prevDurable, prevTerm, prevEpoch = f.durableLSN, f.term, f.epoch
+			prevNeedsCatchup, prevApplyDiverged = f.needsCatchup, f.applyDiverged
+			if f.inFlightDurable == 0 || f.canPipelineAppendLocked(batch) {
+				continue
+			}
+		}
+		// Serialization barrier: non-pipelined operations (truncation, term
+		// change, heartbeat, overlap, prefix mismatch, control record, or
+		// failed in-flight durability) wait until all in-flight WaitDurable
+		// calls complete before inspecting or mutating follower state.
+		if earlyAck, ok := f.waitInFlightDurableLocked(ctx, abortToken); ok {
+			return earlyAck
+		}
+		prevDurable, prevTerm, prevEpoch = f.durableLSN, f.term, f.epoch
+		prevNeedsCatchup, prevApplyDiverged = f.needsCatchup, f.applyDiverged
 	}
+
 	if batch.Term > f.leaderCommittedTerm {
 		f.leaderCommittedTerm = batch.Term
 		f.atomicLeaderCommitted.Store(batch.LeaderCommittedLSN)
-	} else if batch.LeaderCommittedLSN > f.atomicLeaderCommitted.Load() {
+	} else if batch.Term == f.leaderCommittedTerm && batch.LeaderCommittedLSN > f.atomicLeaderCommitted.Load() {
 		f.atomicLeaderCommitted.Store(batch.LeaderCommittedLSN)
 	}
 
-	// Execute in-band suffix truncation before contiguity/overlap checks when
-	// instructed by the primary (either to an explicit TruncateToLSN > 0, or
-	// back to LSN 0 when starting a conflicting Term at LSN 1).
-	if batch.TruncateToLSN > 0 {
-		if batch.TruncateToLSN < batch.LeaderCommittedLSN {
-			f.needsCatchup = true
-			detail := fmt.Sprintf("truncate anchor lsn %d below leader committed %d", batch.TruncateToLSN, batch.LeaderCommittedLSN)
-			f.recordDivergenceLocked(ctx, "truncate_failed", detail)
-			return ReplAckMsg{
-				ShardID:     f.shardID,
-				Epoch:       f.epoch,
-				Term:        f.term,
-				OK:          false,
-				NeedCatchup: true,
-				LastTerm:    f.lastTerm,
-				DurableLSN:  f.durableLSN,
-				AppliedLSN:  f.appliedLSN,
-				PrefixHash:  f.prefixHash,
-				ErrMsg:      detail,
+	var toApply []wal.Record
+	if f.inFlightDurable > 0 {
+		// Fast pipelined path: batch matched canPipelineAppendLocked against
+		// (f.stagedTerm, f.stagedLSN, f.stagedPrefixHash). Verify internal
+		// contiguity before staging directly onto the active WAL suffix.
+		toApply = batch.Records
+		expectedLSN := f.stagedLSN + 1
+		for _, rec := range toApply {
+			if rec.ShardID != f.shardID {
+				return ReplAckMsg{
+					ShardID:    f.shardID,
+					Epoch:      f.epoch,
+					Term:       f.term,
+					OK:         false,
+					LastTerm:   f.lastTerm,
+					DurableLSN: f.durableLSN,
+					AppliedLSN: f.appliedLSN,
+					PrefixHash: f.prefixHash,
+					ErrMsg:     fmt.Sprintf("batch record shard mismatch: %d != %d", rec.ShardID, f.shardID),
+				}
 			}
-		}
-		if batch.TruncateToLSN > f.durableLSN {
-			f.needsCatchup = true
-			detail := fmt.Sprintf("truncate anchor lsn %d exceeds local durable %d", batch.TruncateToLSN, f.durableLSN)
-			f.recordDivergenceLocked(ctx, "truncate_failed", detail)
-			return ReplAckMsg{
-				ShardID:     f.shardID,
-				Epoch:       f.epoch,
-				Term:        f.term,
-				OK:          false,
-				NeedCatchup: true,
-				LastTerm:    f.lastTerm,
-				DurableLSN:  f.durableLSN,
-				AppliedLSN:  f.appliedLSN,
-				PrefixHash:  f.prefixHash,
-				ErrMsg:      detail,
+			if rec.LSN != expectedLSN {
+				return f.lsnGapAckLocked(ctx, fmt.Sprintf("non-contiguous lsn %d, expected %d", rec.LSN, expectedLSN))
 			}
+			expectedLSN++
 		}
-		// the primary of batch.Term never changes its own records.  a truncate
-		// from it below a record that it sent or verified is a resent or delayed
-		// copy.  the follower keeps those records and checks the batch records
-		// against them, because the primary can count them as acked.
-		if batch.TruncateToLSN < f.durableLSN && f.lastTerm != batch.Term &&
-			(f.verifiedTerm != batch.Term || f.verifiedLSN <= batch.TruncateToLSN) {
-			if !f.verifyLocalAnchorLocked(batch.TruncateToLSN, batch.TruncateToTerm, batch.TruncateToHash) {
+	} else {
+		// Execute in-band suffix truncation before contiguity/overlap checks when
+		// instructed by the primary (either to an explicit TruncateToLSN > 0, or
+		// back to LSN 0 when starting a conflicting Term at LSN 1).
+		if batch.TruncateToLSN > 0 {
+			if batch.TruncateToLSN < batch.LeaderCommittedLSN {
 				f.needsCatchup = true
-				detail := fmt.Sprintf("truncate anchor mismatch at lsn %d", batch.TruncateToLSN)
+				detail := fmt.Sprintf("truncate anchor lsn %d below leader committed %d", batch.TruncateToLSN, batch.LeaderCommittedLSN)
 				f.recordDivergenceLocked(ctx, "truncate_failed", detail)
 				return ReplAckMsg{
 					ShardID:     f.shardID,
@@ -1505,9 +1808,9 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 					ErrMsg:      detail,
 				}
 			}
-			if err := f.executeTruncationLocked(batch.TruncateToLSN, batch.TruncateToTerm, batch.TruncateToHash); err != nil {
+			if batch.TruncateToLSN > f.durableLSN {
 				f.needsCatchup = true
-				detail := fmt.Sprintf("truncate suffix to lsn %d: %v", batch.TruncateToLSN, err)
+				detail := fmt.Sprintf("truncate anchor lsn %d exceeds local durable %d", batch.TruncateToLSN, f.durableLSN)
 				f.recordDivergenceLocked(ctx, "truncate_failed", detail)
 				return ReplAckMsg{
 					ShardID:     f.shardID,
@@ -1522,46 +1825,15 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 					ErrMsg:      detail,
 				}
 			}
-		} else if !f.verifyLocalAnchorLocked(batch.TruncateToLSN, batch.TruncateToTerm, batch.TruncateToHash) {
-			detail := fmt.Sprintf("truncate tip mismatch at lsn %d", batch.TruncateToLSN)
-			f.recordDivergenceLocked(ctx, "truncate_failed", detail)
-			if f.store != nil {
-				return f.needTruncateAckLocked(detail)
-			}
-			f.needsCatchup = true
-			return ReplAckMsg{
-				ShardID:     f.shardID,
-				Epoch:       f.epoch,
-				Term:        f.term,
-				OK:          false,
-				NeedCatchup: true,
-				LastTerm:    f.lastTerm,
-				DurableLSN:  f.durableLSN,
-				AppliedLSN:  f.appliedLSN,
-				PrefixHash:  f.prefixHash,
-				ErrMsg:      detail,
-			}
-		}
-		// the local WAL now ends at the primary's anchor.
-		f.verifiedTerm = batch.Term
-		f.verifiedLSN = batch.TruncateToLSN
-	} else if batch.TruncateToLSN == 0 && batch.TruncateToTerm == 0 && batch.TruncateToHash == 0 &&
-		batch.LeaderCommittedLSN == 0 &&
-		len(batch.Records) > 0 && batch.Records[0].LSN == 1 && f.durableLSN > 0 && f.store != nil {
-		applyStart := 0
-		for applyStart < len(batch.Records) && batch.Records[applyStart].LSN <= f.durableLSN {
-			applyStart++
-		}
-		anchorVerified := f.overlapPrefixAnchorVerifiedLocked(batch.Records, applyStart)
-		if !anchorVerified {
-			if err := f.verifyOverlapRecordsLocked(batch.Records[:1], false); err != nil {
-				// the records up to the local commit point are committed.  a
-				// primary that starts a new log at LSN 1 does not have them,
-				// so executeTruncationLocked refuses to drop them.
-				err := f.executeTruncationLocked(0, 0, 0)
-				if err != nil {
+			// the primary of batch.Term never changes its own records.  a truncate
+			// from it below a record that it sent or verified is a resent or delayed
+			// copy.  the follower keeps those records and checks the batch records
+			// against them, because the primary can count them as acked.
+			if batch.TruncateToLSN < f.durableLSN && f.lastTerm != batch.Term &&
+				(f.verifiedTerm != batch.Term || f.verifiedLSN <= batch.TruncateToLSN) {
+				if !f.verifyLocalAnchorLocked(batch.TruncateToLSN, batch.TruncateToTerm, batch.TruncateToHash) {
 					f.needsCatchup = true
-					detail := fmt.Sprintf("truncate suffix to lsn 0: %v", err)
+					detail := fmt.Sprintf("truncate anchor mismatch at lsn %d", batch.TruncateToLSN)
 					f.recordDivergenceLocked(ctx, "truncate_failed", detail)
 					return ReplAckMsg{
 						ShardID:     f.shardID,
@@ -1576,45 +1848,30 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 						ErrMsg:      detail,
 					}
 				}
-			}
-		}
-	}
-
-	// Membership-only table updates (such as AddReplica or ExpandInSync) advance
-	// ShardRow.Epoch without changing the shard primary or Term, so same-term
-	// batches with a slightly older Epoch remain valid and must not stall
-	// replication or planned primary handoffs.
-
-	if len(batch.Records) == 0 {
-		if batch.PrevLSN > f.durableLSN {
-			return f.lsnGapAckLocked(ctx, fmt.Sprintf("lsn gap: heartbeat prev %d, local durable %d", batch.PrevLSN, f.durableLSN))
-		}
-		if batch.Term > f.term {
-			f.term = batch.Term
-		}
-		if batch.Epoch > f.epoch {
-			f.epoch = batch.Epoch
-		}
-		if f.prefixHashMatchesLocked(batch.PrevLSN, batch.PrevPrefixHash) {
-			f.markVerifiedLocked(batch.Term, batch.PrevLSN)
-		}
-		commitLSN := f.commitLimitLocked(batch)
-		if f.store != nil && commitLSN > f.appliedLSN {
-			if err := f.store.ApplyReplicatedWithCommit(nil, commitLSN); err != nil {
-				if isFollowerClosedErr(err) {
+				if err := f.executeTruncationLocked(batch.TruncateToLSN, batch.TruncateToTerm, batch.TruncateToHash); err != nil {
+					f.needsCatchup = true
+					detail := fmt.Sprintf("truncate suffix to lsn %d: %v", batch.TruncateToLSN, err)
+					f.recordDivergenceLocked(ctx, "truncate_failed", detail)
 					return ReplAckMsg{
-						ShardID:    f.shardID,
-						Epoch:      f.epoch,
-						Term:       f.term,
-						OK:         false,
-						LastTerm:   f.lastTerm,
-						DurableLSN: f.durableLSN,
-						AppliedLSN: f.appliedLSN,
-						PrefixHash: f.prefixHash,
-						ErrMsg:     err.Error(),
+						ShardID:     f.shardID,
+						Epoch:       f.epoch,
+						Term:        f.term,
+						OK:          false,
+						NeedCatchup: true,
+						LastTerm:    f.lastTerm,
+						DurableLSN:  f.durableLSN,
+						AppliedLSN:  f.appliedLSN,
+						PrefixHash:  f.prefixHash,
+						ErrMsg:      detail,
 					}
 				}
-				f.recordApplyDivergedLocked(ctx, "heartbeat_commit_advance", err)
+			} else if !f.verifyLocalAnchorLocked(batch.TruncateToLSN, batch.TruncateToTerm, batch.TruncateToHash) {
+				detail := fmt.Sprintf("truncate tip mismatch at lsn %d", batch.TruncateToLSN)
+				f.recordDivergenceLocked(ctx, "truncate_failed", detail)
+				if f.store != nil {
+					return f.needTruncateAckLocked(detail)
+				}
+				f.needsCatchup = true
 				return ReplAckMsg{
 					ShardID:     f.shardID,
 					Epoch:       f.epoch,
@@ -1625,246 +1882,135 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 					DurableLSN:  f.durableLSN,
 					AppliedLSN:  f.appliedLSN,
 					PrefixHash:  f.prefixHash,
-					ErrMsg:      err.Error(),
+					ErrMsg:      detail,
 				}
 			}
-			f.appliedLSN = f.store.AppliedLSN()
-		}
-		// a follower that restarted has applied records above its persisted
-		// commit point.  a heartbeat then raises only the commit point.
-		if f.store != nil && min(commitLSN, f.appliedLSN) > f.store.CommittedLSN() {
-			f.store.SetCommittedLSN(min(commitLSN, f.appliedLSN))
-		}
-		return ReplAckMsg{
-			ShardID:    f.shardID,
-			Epoch:      f.epoch,
-			Term:       f.term,
-			OK:         true,
-			LastTerm:   f.lastTerm,
-			DurableLSN: f.durableLSN,
-			AppliedLSN: f.appliedLSN,
-			PrefixHash: f.prefixHash,
-		}
-	}
-
-	firstLSN := batch.Records[0].LSN
-	// Allow a bounded in-order wait when a pipelined batch arrives ahead of
-	// an earlier in-flight batch from the same term.
-	if firstLSN > f.durableLSN+1 {
-		if earlyAck, ok := f.waitForReorderLocked(ctx, batch, firstLSN, abortToken); ok {
-			return earlyAck
-		}
-		prevDurable, prevTerm, prevEpoch = f.durableLSN, f.term, f.epoch
-		prevNeedsCatchup, prevApplyDiverged = f.needsCatchup, f.applyDiverged
-	}
-	// Check for LSN gap above local durable WAL state.
-	if firstLSN > f.durableLSN+1 {
-		if batch.Pipelined && batch.TruncateToLSN == 0 && !f.needsCatchup && !f.applyDiverged && !f.truncating && (f.term == 0 || batch.Term == f.term) {
-			return ReplAckMsg{
-				ShardID:     f.shardID,
-				Epoch:       f.epoch,
-				Term:        f.term,
-				OK:          false,
-				NeedCatchup: false,
-				LastTerm:    f.lastTerm,
-				DurableLSN:  f.durableLSN,
-				AppliedLSN:  f.appliedLSN,
-				PrefixHash:  f.prefixHash,
-				ErrMsg:      fmt.Sprintf("pipelined lsn gap (retry): got %d, local durable %d", firstLSN, f.durableLSN),
+			// the local WAL now ends at the primary's anchor.
+			f.verifiedTerm = batch.Term
+			f.verifiedLSN = batch.TruncateToLSN
+		} else if batch.TruncateToLSN == 0 && batch.TruncateToTerm == 0 && batch.TruncateToHash == 0 &&
+			batch.LeaderCommittedLSN == 0 &&
+			len(batch.Records) > 0 && batch.Records[0].LSN == 1 && f.durableLSN > 0 && f.store != nil {
+			applyStart := 0
+			for applyStart < len(batch.Records) && batch.Records[applyStart].LSN <= f.durableLSN {
+				applyStart++
 			}
-		}
-		return f.lsnGapAckLocked(ctx, fmt.Sprintf("lsn gap: got %d, local durable %d", firstLSN, f.durableLSN))
-	}
-
-	// Check exact prefix hash match when the batch starts right at durableLSN+1.
-	if firstLSN == f.durableLSN+1 && batch.PrevLSN == f.durableLSN && batch.PrevPrefixHash != 0 {
-		if f.durableLSN > 0 && f.prefixHash == 0 {
-			f.prefixHash = f.resolveDurablePrefixHashLocked(f.durableLSN)
-		}
-		if f.prefixHash != 0 && batch.PrevPrefixHash != f.prefixHash {
-			reason := fmt.Sprintf("prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", f.durableLSN, batch.PrevPrefixHash, f.prefixHash)
-			f.recordDivergenceLocked(ctx, "prefix_mismatch", reason)
-			if f.store != nil {
-				return f.needTruncateAckLocked(reason)
-			}
-			f.needsCatchup = true
-			return ReplAckMsg{
-				ShardID:     f.shardID,
-				Epoch:       f.epoch,
-				Term:        f.term,
-				OK:          false,
-				NeedCatchup: true,
-				LastTerm:    f.lastTerm,
-				DurableLSN:  f.durableLSN,
-				AppliedLSN:  f.appliedLSN,
-				PrefixHash:  f.prefixHash,
-				ErrMsg:      reason,
-			}
-		}
-	}
-
-	// Verify every already-durable overlapping record against our local term
-	// and prefix-hash history before deduplicating it so a diverged follower
-	// never silently skips conflicting records.
-	applyStart := 0
-	for applyStart < len(batch.Records) && batch.Records[applyStart].LSN <= f.durableLSN {
-		applyStart++
-	}
-	if applyStart > 0 {
-		// Check whether the overlapping prefix is anchored by an exact match on
-		// (f.durableLSN, f.lastTerm, f.prefixHash), which cryptographically
-		// binds the contiguous prefix chain even when older records were
-		// compacted away by a snapshot or WAL reset.
-		anchorVerified := f.overlapPrefixAnchorVerifiedLocked(batch.Records, applyStart)
-
-		if err := f.verifyOverlapRecordsLocked(batch.Records[:applyStart], anchorVerified); err != nil {
-			reason := "prefix_mismatch"
-			if errors.Is(err, errOverlapUnverified) {
-				reason = "overlap_unverified"
-			}
-			f.recordDivergenceLocked(ctx, reason, err.Error())
-			if f.store != nil {
-				return f.needTruncateAckLocked(err.Error())
-			}
-			f.needsCatchup = true
-			return ReplAckMsg{
-				ShardID:     f.shardID,
-				Epoch:       f.epoch,
-				Term:        f.term,
-				OK:          false,
-				NeedCatchup: true,
-				LastTerm:    f.lastTerm,
-				DurableLSN:  f.durableLSN,
-				AppliedLSN:  f.appliedLSN,
-				PrefixHash:  f.prefixHash,
-				ErrMsg:      err.Error(),
-			}
-		}
-		f.markVerifiedLocked(batch.Term, batch.Records[applyStart-1].LSN)
-	}
-	if applyStart >= len(batch.Records) {
-		f.clearGapLocked()
-		if batch.Term > f.term {
-			f.term = batch.Term
-		}
-		if batch.Epoch > f.epoch {
-			f.epoch = batch.Epoch
-		}
-		commitLSN := f.commitLimitLocked(batch)
-		if f.store != nil && commitLSN > f.appliedLSN {
-			if err := f.store.ApplyReplicatedWithCommit(nil, commitLSN); err != nil {
-				if isFollowerClosedErr(err) {
-					return ReplAckMsg{
-						ShardID:    f.shardID,
-						Epoch:      f.epoch,
-						Term:       f.term,
-						OK:         false,
-						LastTerm:   f.lastTerm,
-						DurableLSN: f.durableLSN,
-						AppliedLSN: f.appliedLSN,
-						PrefixHash: f.prefixHash,
-						ErrMsg:     err.Error(),
+			anchorVerified := f.overlapPrefixAnchorVerifiedLocked(batch.Records, applyStart)
+			if !anchorVerified {
+				if err := f.verifyOverlapRecordsLocked(batch.Records[:1], false); err != nil {
+					// the records up to the local commit point are committed.  a
+					// primary that starts a new log at LSN 1 does not have them,
+					// so executeTruncationLocked refuses to drop them.
+					err := f.executeTruncationLocked(0, 0, 0)
+					if err != nil {
+						f.needsCatchup = true
+						detail := fmt.Sprintf("truncate suffix to lsn 0: %v", err)
+						f.recordDivergenceLocked(ctx, "truncate_failed", detail)
+						return ReplAckMsg{
+							ShardID:     f.shardID,
+							Epoch:       f.epoch,
+							Term:        f.term,
+							OK:          false,
+							NeedCatchup: true,
+							LastTerm:    f.lastTerm,
+							DurableLSN:  f.durableLSN,
+							AppliedLSN:  f.appliedLSN,
+							PrefixHash:  f.prefixHash,
+							ErrMsg:      detail,
+						}
 					}
 				}
-				f.recordApplyDivergedLocked(ctx, "overlap_commit_advance", err)
-				return ReplAckMsg{
-					ShardID:     f.shardID,
-					Epoch:       f.epoch,
-					Term:        f.term,
-					OK:          false,
-					NeedCatchup: true,
-					LastTerm:    f.lastTerm,
-					DurableLSN:  f.durableLSN,
-					AppliedLSN:  f.appliedLSN,
-					PrefixHash:  f.prefixHash,
-					ErrMsg:      err.Error(),
-				}
 			}
-			f.appliedLSN = f.store.AppliedLSN()
 		}
-		if f.store != nil && min(commitLSN, f.appliedLSN) > f.store.CommittedLSN() {
-			f.store.SetCommittedLSN(min(commitLSN, f.appliedLSN))
-		}
-		return ReplAckMsg{
-			ShardID:    f.shardID,
-			Epoch:      f.epoch,
-			Term:       f.term,
-			OK:         true,
-			LastTerm:   f.lastTerm,
-			DurableLSN: f.durableLSN,
-			AppliedLSN: f.appliedLSN,
-			PrefixHash: f.prefixHash,
-		}
-	}
-	toApply := batch.Records[applyStart:]
 
-	// Verify internal contiguity of the slice to persist.
-	expectedLSN := f.durableLSN + 1
-	for _, rec := range toApply {
-		if rec.ShardID != f.shardID {
+		// Membership-only table updates (such as AddReplica or ExpandInSync) advance
+		// ShardRow.Epoch without changing the shard primary or Term, so same-term
+		// batches with a slightly older Epoch remain valid and must not stall
+		// replication or planned primary handoffs.
+
+		if len(batch.Records) == 0 {
+			if batch.PrevLSN > f.durableLSN {
+				return f.lsnGapAckLocked(ctx, fmt.Sprintf("lsn gap: heartbeat prev %d, local durable %d", batch.PrevLSN, f.durableLSN))
+			}
+			if batch.Term > f.term {
+				f.term = batch.Term
+			}
+			if batch.Epoch > f.epoch {
+				f.epoch = batch.Epoch
+			}
+			if f.prefixHashMatchesLocked(batch.PrevLSN, batch.PrevPrefixHash) {
+				f.markVerifiedLocked(batch.Term, batch.PrevLSN)
+			}
+			commitLSN := f.commitLimitLocked(batch)
+			if f.store != nil && commitLSN > f.appliedLSN {
+				if err := f.store.ApplyReplicatedWithCommit(nil, commitLSN); err != nil {
+					if isFollowerClosedErr(err) {
+						return ReplAckMsg{
+							ShardID:    f.shardID,
+							Epoch:      f.epoch,
+							Term:       f.term,
+							OK:         false,
+							LastTerm:   f.lastTerm,
+							DurableLSN: f.durableLSN,
+							AppliedLSN: f.appliedLSN,
+							PrefixHash: f.prefixHash,
+							ErrMsg:     err.Error(),
+						}
+					}
+					f.recordApplyDivergedLocked(ctx, "heartbeat_commit_advance", err)
+					return ReplAckMsg{
+						ShardID:     f.shardID,
+						Epoch:       f.epoch,
+						Term:        f.term,
+						OK:          false,
+						NeedCatchup: true,
+						LastTerm:    f.lastTerm,
+						DurableLSN:  f.durableLSN,
+						AppliedLSN:  f.appliedLSN,
+						PrefixHash:  f.prefixHash,
+						ErrMsg:      err.Error(),
+					}
+				}
+				f.appliedLSN = f.store.AppliedLSN()
+			}
+			// a follower that restarted has applied records above its persisted
+			// commit point.  a heartbeat then raises only the commit point.
+			if f.store != nil && min(commitLSN, f.appliedLSN) > f.store.CommittedLSN() {
+				f.store.SetCommittedLSN(min(commitLSN, f.appliedLSN))
+			}
 			return ReplAckMsg{
 				ShardID:    f.shardID,
 				Epoch:      f.epoch,
 				Term:       f.term,
-				OK:         false,
+				OK:         true,
 				LastTerm:   f.lastTerm,
 				DurableLSN: f.durableLSN,
 				AppliedLSN: f.appliedLSN,
 				PrefixHash: f.prefixHash,
-				ErrMsg:     fmt.Sprintf("batch record shard mismatch: %d != %d", rec.ShardID, f.shardID),
 			}
 		}
-		if rec.LSN != expectedLSN {
-			return f.lsnGapAckLocked(ctx, fmt.Sprintf("non-contiguous lsn %d, expected %d", rec.LSN, expectedLSN))
-		}
-		expectedLSN++
-	}
 
-	if firstLSN == f.durableLSN+1 && batch.PrevLSN == f.durableLSN && f.prefixHashMatchesLocked(batch.PrevLSN, batch.PrevPrefixHash) {
-		f.markVerifiedLocked(batch.Term, batch.PrevLSN)
-	}
-
-	startMono := f.clock.MonoNow()
-	queueWaitUS := uint64(max(startMono-enterMono, 0) / time.Microsecond)
-	if f.store != nil {
-		// the WAL append checks the prefix hash chain from the local tip.  when
-		// it succeeds, the local WAL up to the last record of the batch matches
-		// the primary, so the commit limit is that record.
-		commitLSN := min(batch.LeaderCommittedLSN, toApply[len(toApply)-1].LSN)
-		if err := f.store.ApplyReplicatedWithCommit(toApply, commitLSN); err != nil {
-			isWALConflict := errors.Is(err, wal.ErrPrefixHashMismatch) ||
-				errors.Is(err, wal.ErrNonMonotonicLSN) ||
-				errors.Is(err, wal.ErrInvalidTermBarrier)
-			if isFollowerClosedErr(err) {
-				// the store closed after the WAL append.  after the next open the
-				// follower reads the record from the WAL, and the record applies
-				// when the primary commits it.
-				return ReplAckMsg{
-					ShardID:    f.shardID,
-					Epoch:      f.epoch,
-					Term:       f.term,
-					OK:         false,
-					LastTerm:   f.lastTerm,
-					DurableLSN: f.durableLSN,
-					AppliedLSN: f.appliedLSN,
-					PrefixHash: f.prefixHash,
-					ErrMsg:     err.Error(),
-				}
+		firstLSN := batch.Records[0].LSN
+		// Allow a bounded in-order wait when a pipelined batch arrives ahead of
+		// an earlier in-flight batch from the same term.
+		if !reorderWaited && firstLSN > f.durableLSN+1 {
+			if earlyAck, ok := f.waitForReorderLocked(ctx, batch, firstLSN, abortToken); ok {
+				return earlyAck
 			}
-			_, stDur, stStaged, _ := f.store.WALState()
-			if isWALConflict && max(stDur, stStaged) <= f.durableLSN {
-				f.recordDivergenceLocked(ctx, "prefix_mismatch", err.Error())
-				return f.needTruncateAckLocked(err.Error())
-			}
-			var overloadReason shard.OverloadReason
-			if oe, isOverload := asOverloadError(err); isOverload && max(stDur, stStaged) <= f.durableLSN {
-				overloadReason = oe.Reason
-				// Deliver the verified commit watermark even when the new batch
-				// cannot enter a full overlay so already-durable records on
-				// this follower can drain and clear overlay space.
-				if verifiedCommit := f.commitLimitLocked(batch); verifiedCommit > f.store.CommittedLSN() || verifiedCommit > f.appliedLSN {
-					if commitErr := f.store.ApplyReplicatedWithCommit(nil, verifiedCommit); commitErr != nil {
-						if isFollowerClosedErr(commitErr) {
+			prevDurable, prevTerm, prevEpoch = f.durableLSN, f.term, f.epoch
+			prevNeedsCatchup, prevApplyDiverged = f.needsCatchup, f.applyDiverged
+			// If a preceding batch entered Phase 1 while we waited in
+			// waitForReorderLocked, chain directly onto it if contiguous;
+			// otherwise wait for it to finish before checking against durableLSN.
+			if f.inFlightDurable > 0 {
+				if f.canPipelineAppendLocked(batch) {
+					if unhealthyAck, unhealthy := f.checkStoreHealthLocked(ctx); unhealthy {
+						return unhealthyAck
+					}
+					toApply = batch.Records
+					expectedLSN := f.stagedLSN + 1
+					for _, rec := range toApply {
+						if rec.ShardID != f.shardID {
 							return ReplAckMsg{
 								ShardID:    f.shardID,
 								Epoch:      f.epoch,
@@ -1874,58 +2020,247 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 								DurableLSN: f.durableLSN,
 								AppliedLSN: f.appliedLSN,
 								PrefixHash: f.prefixHash,
-								ErrMsg:     commitErr.Error(),
+								ErrMsg:     fmt.Sprintf("batch record shard mismatch: %d != %d", rec.ShardID, f.shardID),
 							}
 						}
-						if _, commitOverload := asOverloadError(commitErr); !commitOverload {
-							f.recordApplyDivergedLocked(ctx, "overlay_commit_advance", commitErr)
-							return ReplAckMsg{
-								ShardID:     f.shardID,
-								Epoch:       f.epoch,
-								Term:        f.term,
-								OK:          false,
-								NeedCatchup: true,
-								LastTerm:    f.lastTerm,
-								DurableLSN:  f.durableLSN,
-								AppliedLSN:  f.appliedLSN,
-								PrefixHash:  f.prefixHash,
-								ErrMsg:      commitErr.Error(),
-							}
+						if rec.LSN != expectedLSN {
+							return f.lsnGapAckLocked(ctx, fmt.Sprintf("non-contiguous lsn %d, expected %d", rec.LSN, expectedLSN))
 						}
+						expectedLSN++
+					}
+					goto applyPath
+				}
+				if earlyAck, ok := f.waitInFlightDurableLocked(ctx, abortToken); ok {
+					return earlyAck
+				}
+				prevDurable, prevTerm, prevEpoch = f.durableLSN, f.term, f.epoch
+				prevNeedsCatchup, prevApplyDiverged = f.needsCatchup, f.applyDiverged
+				if f.truncating || f.exclusiveHolders > 0 {
+					return ReplAckMsg{
+						ShardID:    f.shardID,
+						Epoch:      f.epoch,
+						Term:       f.term,
+						OK:         false,
+						LastTerm:   f.lastTerm,
+						DurableLSN: f.durableLSN,
+						AppliedLSN: f.appliedLSN,
+						PrefixHash: f.prefixHash,
+						ErrMsg:     "follower truncation in progress",
+					}
+				}
+				if f.applyDiverged {
+					return ReplAckMsg{
+						ShardID:     f.shardID,
+						Epoch:       f.epoch,
+						Term:        f.term,
+						OK:          false,
+						NeedCatchup: true,
+						LastTerm:    f.lastTerm,
+						DurableLSN:  f.durableLSN,
+						AppliedLSN:  f.appliedLSN,
+						PrefixHash:  f.prefixHash,
+						ErrMsg:      "follower WAL and in-memory state diverged; catchup required",
+					}
+				}
+				if batch.Term < f.term || batch.Term < f.lastTerm {
+					return ReplAckMsg{
+						ShardID:    f.shardID,
+						Epoch:      f.epoch,
+						Term:       f.term,
+						OK:         false,
+						LastTerm:   max(f.term, f.lastTerm),
+						DurableLSN: f.durableLSN,
+						AppliedLSN: f.appliedLSN,
+						PrefixHash: f.prefixHash,
+						ErrMsg:     ErrTermStale.Error(),
+					}
+				}
+			}
+			if unhealthyAck, unhealthy := f.checkStoreHealthLocked(ctx); unhealthy {
+				return unhealthyAck
+			}
+		}
+		// Check for LSN gap above local durable WAL state.
+		if firstLSN > f.durableLSN+1 {
+			if batch.Pipelined && batch.TruncateToLSN == 0 && !f.needsCatchup && !f.applyDiverged && !f.truncating && f.exclusiveHolders == 0 && (f.term == 0 || batch.Term == f.term) {
+				return ReplAckMsg{
+					ShardID:     f.shardID,
+					Epoch:       f.epoch,
+					Term:        f.term,
+					OK:          false,
+					NeedCatchup: false,
+					LastTerm:    f.lastTerm,
+					DurableLSN:  f.durableLSN,
+					AppliedLSN:  f.appliedLSN,
+					PrefixHash:  f.prefixHash,
+					ErrMsg:      fmt.Sprintf("pipelined lsn gap (retry): got %d, local durable %d", firstLSN, f.durableLSN),
+				}
+			}
+			return f.lsnGapAckLocked(ctx, fmt.Sprintf("lsn gap: got %d, local durable %d", firstLSN, f.durableLSN))
+		}
+
+		// Check exact prefix hash match when the batch starts right at durableLSN+1.
+		if firstLSN == f.durableLSN+1 && batch.PrevLSN == f.durableLSN && batch.PrevPrefixHash != 0 {
+			if f.durableLSN > 0 && f.prefixHash == 0 {
+				f.prefixHash = f.resolveDurablePrefixHashLocked(f.durableLSN)
+			}
+			if f.prefixHash != 0 && batch.PrevPrefixHash != f.prefixHash {
+				reason := fmt.Sprintf("prefix hash mismatch at lsn %d: got 0x%x, local 0x%x", f.durableLSN, batch.PrevPrefixHash, f.prefixHash)
+				f.recordDivergenceLocked(ctx, "prefix_mismatch", reason)
+				if f.store != nil {
+					return f.needTruncateAckLocked(reason)
+				}
+				f.needsCatchup = true
+				return ReplAckMsg{
+					ShardID:     f.shardID,
+					Epoch:       f.epoch,
+					Term:        f.term,
+					OK:          false,
+					NeedCatchup: true,
+					LastTerm:    f.lastTerm,
+					DurableLSN:  f.durableLSN,
+					AppliedLSN:  f.appliedLSN,
+					PrefixHash:  f.prefixHash,
+					ErrMsg:      reason,
+				}
+			}
+		}
+
+		// Verify every already-durable overlapping record against our local term
+		// and prefix-hash history before deduplicating it so a diverged follower
+		// never silently skips conflicting records.
+		applyStart := 0
+		for applyStart < len(batch.Records) && batch.Records[applyStart].LSN <= f.durableLSN {
+			applyStart++
+		}
+		if applyStart > 0 {
+			// Check whether the overlapping prefix is anchored by an exact match on
+			// (f.durableLSN, f.lastTerm, f.prefixHash), which cryptographically
+			// binds the contiguous prefix chain even when older records were
+			// compacted away by a snapshot or WAL reset.
+			anchorVerified := f.overlapPrefixAnchorVerifiedLocked(batch.Records, applyStart)
+
+			if err := f.verifyOverlapRecordsLocked(batch.Records[:applyStart], anchorVerified); err != nil {
+				reason := "prefix_mismatch"
+				if errors.Is(err, errOverlapUnverified) {
+					reason = "overlap_unverified"
+				}
+				f.recordDivergenceLocked(ctx, reason, err.Error())
+				if f.store != nil {
+					return f.needTruncateAckLocked(err.Error())
+				}
+				f.needsCatchup = true
+				return ReplAckMsg{
+					ShardID:     f.shardID,
+					Epoch:       f.epoch,
+					Term:        f.term,
+					OK:          false,
+					NeedCatchup: true,
+					LastTerm:    f.lastTerm,
+					DurableLSN:  f.durableLSN,
+					AppliedLSN:  f.appliedLSN,
+					PrefixHash:  f.prefixHash,
+					ErrMsg:      err.Error(),
+				}
+			}
+			f.markVerifiedLocked(batch.Term, batch.Records[applyStart-1].LSN)
+		}
+		if applyStart >= len(batch.Records) {
+			f.clearGapLocked()
+			if batch.Term > f.term {
+				f.term = batch.Term
+			}
+			if batch.Epoch > f.epoch {
+				f.epoch = batch.Epoch
+			}
+			commitLSN := f.commitLimitLocked(batch)
+			if f.store != nil && commitLSN > f.appliedLSN {
+				if err := f.store.ApplyReplicatedWithCommit(nil, commitLSN); err != nil {
+					if isFollowerClosedErr(err) {
+						return ReplAckMsg{
+							ShardID:    f.shardID,
+							Epoch:      f.epoch,
+							Term:       f.term,
+							OK:         false,
+							LastTerm:   f.lastTerm,
+							DurableLSN: f.durableLSN,
+							AppliedLSN: f.appliedLSN,
+							PrefixHash: f.prefixHash,
+							ErrMsg:     err.Error(),
+						}
+					}
+					f.recordApplyDivergedLocked(ctx, "overlap_commit_advance", err)
+					return ReplAckMsg{
+						ShardID:     f.shardID,
+						Epoch:       f.epoch,
+						Term:        f.term,
+						OK:          false,
+						NeedCatchup: true,
+						LastTerm:    f.lastTerm,
+						DurableLSN:  f.durableLSN,
+						AppliedLSN:  f.appliedLSN,
+						PrefixHash:  f.prefixHash,
+						ErrMsg:      err.Error(),
 					}
 				}
 				f.appliedLSN = f.store.AppliedLSN()
 			}
-			needCatchup := isWALConflict
-			if max(stDur, stStaged) > f.durableLSN {
-				// Step 1 appended records to the local WAL before Step 3 failed
-				// in-memory apply; refuse subsequent batches until state is
-				// rebuilt or caught up so retries can never silently skip records.
-				f.recordApplyDivergedLocked(ctx, "apply_replicated", err)
-				needCatchup = true
-			} else if hs, ok := f.store.(healthCheckStore); ok && hs.UnhealthyError() != nil {
-				f.recordApplyDivergedLocked(ctx, "store_unhealthy", hs.UnhealthyError())
-				needCatchup = true
-			} else if isWALConflict {
-				f.recordDivergenceLocked(ctx, "prefix_mismatch", err.Error())
-			}
-			if needCatchup {
-				f.needsCatchup = true
-				overloadReason = shard.OverloadUnknown
+			if f.store != nil && min(commitLSN, f.appliedLSN) > f.store.CommittedLSN() {
+				f.store.SetCommittedLSN(min(commitLSN, f.appliedLSN))
 			}
 			return ReplAckMsg{
-				ShardID:        f.shardID,
-				Epoch:          f.epoch,
-				Term:           f.term,
-				OK:             false,
-				NeedCatchup:    needCatchup,
-				LastTerm:       f.lastTerm,
-				DurableLSN:     f.durableLSN,
-				AppliedLSN:     f.appliedLSN,
-				PrefixHash:     f.prefixHash,
-				ErrMsg:         err.Error(),
-				OverloadReason: overloadReason,
+				ShardID:    f.shardID,
+				Epoch:      f.epoch,
+				Term:       f.term,
+				OK:         true,
+				LastTerm:   f.lastTerm,
+				DurableLSN: f.durableLSN,
+				AppliedLSN: f.appliedLSN,
+				PrefixHash: f.prefixHash,
 			}
+		}
+		toApply = batch.Records[applyStart:]
+
+		// Verify internal contiguity of the slice to persist.
+		expectedLSN := f.durableLSN + 1
+		for _, rec := range toApply {
+			if rec.ShardID != f.shardID {
+				return ReplAckMsg{
+					ShardID:    f.shardID,
+					Epoch:      f.epoch,
+					Term:       f.term,
+					OK:         false,
+					LastTerm:   f.lastTerm,
+					DurableLSN: f.durableLSN,
+					AppliedLSN: f.appliedLSN,
+					PrefixHash: f.prefixHash,
+					ErrMsg:     fmt.Sprintf("batch record shard mismatch: %d != %d", rec.ShardID, f.shardID),
+				}
+			}
+			if rec.LSN != expectedLSN {
+				return f.lsnGapAckLocked(ctx, fmt.Sprintf("non-contiguous lsn %d, expected %d", rec.LSN, expectedLSN))
+			}
+			expectedLSN++
+		}
+
+		if firstLSN == f.durableLSN+1 && batch.PrevLSN == f.durableLSN && f.prefixHashMatchesLocked(batch.PrevLSN, batch.PrevPrefixHash) {
+			f.markVerifiedLocked(batch.Term, batch.PrevLSN)
+		}
+	}
+
+applyPath:
+	startMono := f.clock.MonoNow()
+	queueWaitUS := uint64(max(startMono-enterMono, 0) / time.Microsecond)
+	if f.stagedStore != nil && !hasControlResetOrTrunc(f.shardID, toApply) {
+		return f.handleBatchStagedLocked(ctx, batch, toApply, startMono, queueWaitUS)
+	}
+	if f.store != nil {
+		// the WAL append checks the prefix hash chain from the local tip.  when
+		// it succeeds, the local WAL up to the last record of the batch matches
+		// the primary, so the commit limit is that record.
+		commitLSN := min(batch.LeaderCommittedLSN, toApply[len(toApply)-1].LSN)
+		if err := f.store.ApplyReplicatedWithCommit(toApply, commitLSN); err != nil {
+			return f.handleApplyErrorLocked(ctx, batch, err, f.durableLSN)
 		}
 	}
 	endMono := f.clock.MonoNow()
@@ -1964,6 +2299,9 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 	} else {
 		f.appliedLSN = last.LSN
 	}
+	f.stagedLSN = f.durableLSN
+	f.stagedTerm = f.lastTerm
+	f.stagedPrefixHash = f.prefixHash
 	f.markVerifiedLocked(batch.Term, last.LSN)
 	// a restarted follower has applied records above its persisted commit
 	// point.  the append drains only new records, so it does not commit them.
@@ -1987,5 +2325,356 @@ func (f *Follower) HandleBatchWithToken(ctx context.Context, batch ReplBatchMsg,
 		PrefixHash:         f.prefixHash,
 		ApplyLatencyUS:     applyUS,
 		QueueWaitLatencyUS: reportedQueueWaitUS,
+	}
+}
+
+func (f *Follower) handleBatchStagedLocked(
+	ctx context.Context,
+	batch ReplBatchMsg,
+	toApply []wal.Record,
+	startMono time.Duration,
+	queueWaitUS uint64,
+) ReplAckMsg {
+	prevTip := max(f.durableLSN, f.stagedLSN)
+	last := toApply[len(toApply)-1]
+	commitLSN := min(batch.LeaderCommittedLSN, last.LSN)
+
+	// Phase 1 (under f.mu, short Runtime.applyMu): admit budget, append to WAL
+	// without fsync, and stage into engine overlay in strict LSN order.
+	stage, err := f.stagedStore.StageReplicated(toApply)
+	if err != nil {
+		return f.handleApplyErrorLocked(ctx, batch, err, prevTip)
+	}
+
+	f.inFlightDurable++
+	inFlightReleased := false
+	defer func() {
+		if !inFlightReleased {
+			f.inFlightWaitFailed = true
+			f.inFlightFailGen++
+			f.notifyOrderWaitersLocked()
+			f.inFlightDurable--
+			f.finishInFlightIfEmptyLocked()
+		}
+	}()
+	f.stagedLSN = last.LSN
+	f.stagedTerm = max(f.stagedTerm, batch.Term, last.Term)
+	f.stagedPrefixHash = last.PrefixHash
+	f.inFlightBatches = append(f.inFlightBatches, inFlightReplBatch{
+		records:    toApply,
+		lastLSN:    last.LSN,
+		lastTerm:   last.Term,
+		lastHash:   last.PrefixHash,
+		batchTerm:  batch.Term,
+		batchEpoch: batch.Epoch,
+	})
+	// Wake any out-of-order pipelined batch waiting for stagedLSN to reach its
+	// firstLSN-1 so it can also join the same WAL group-commit fsync.
+	f.notifyOrderWaitersLocked()
+
+	// Phase 2 & 3 (OFF f.mu and OFF Runtime.applyMu): await WAL Fdatasync and
+	// run monotonic post-durable watermark/commit completion.
+	var (
+		waitErr     error
+		completeErr error
+	)
+	func() {
+		f.mu.Unlock()
+		defer f.mu.Lock()
+		waitErr = f.stagedStore.WaitReplicatedDurable(stage)
+		if waitErr == nil {
+			completeErr = f.stagedStore.CompleteReplicatedWithCommit(stage, commitLSN)
+		}
+	}()
+
+	// Phase 4 (back under f.mu): reconcile durable watermarks and release the
+	// in-flight slot.
+	if waitErr != nil || completeErr != nil {
+		opErr := waitErr
+		if opErr == nil {
+			opErr = completeErr
+		}
+		f.inFlightWaitFailed = true
+		f.inFlightFailGen++
+		f.notifyOrderWaitersLocked()
+		ack := f.handleApplyErrorLocked(ctx, batch, opErr, prevTip)
+		f.inFlightDurable--
+		inFlightReleased = true
+		f.finishInFlightIfEmptyLocked()
+		return ack
+	}
+
+	// If a concurrent sibling (or control path) latched fatal apply divergence
+	// while we were off f.mu, refuse to ack OK or advance durable/commit state.
+	if f.applyDiverged {
+		f.inFlightDurable--
+		inFlightReleased = true
+		f.finishInFlightIfEmptyLocked()
+		return ReplAckMsg{
+			ShardID:     f.shardID,
+			Epoch:       f.epoch,
+			Term:        f.term,
+			OK:          false,
+			NeedCatchup: true,
+			LastTerm:    f.lastTerm,
+			DurableLSN:  f.durableLSN,
+			AppliedLSN:  f.appliedLSN,
+			PrefixHash:  f.prefixHash,
+			ErrMsg:      "follower WAL and in-memory state diverged; catchup required",
+		}
+	}
+
+	endMono := f.clock.MonoNow()
+	applyUS := uint64(max(endMono-startMono, 0) / time.Microsecond)
+	f.RecordApplyLatency(endMono, applyUS)
+	f.clearGapLocked()
+	f.warnDiv.Succeed()
+
+	// Drain every contiguous in-flight batch covered by our durable WAL fsync
+	// in strict ascending LSN order so recentHistory and recentAnchors never
+	// observe out-of-order LSNs even when concurrent WaitDurable callers return
+	// out of order.
+	drained := 0
+	for drained < len(f.inFlightBatches) && f.inFlightBatches[drained].lastLSN <= last.LSN {
+		e := &f.inFlightBatches[drained]
+		if e.batchTerm > f.term {
+			f.term = e.batchTerm
+		}
+		if e.batchEpoch > f.epoch {
+			f.epoch = e.batchEpoch
+		}
+		for _, rec := range e.records {
+			f.recordDurableLocked(rec.LSN, rec.Term, rec.PrefixHash)
+		}
+		f.lastTerm = max(f.lastTerm, e.lastTerm)
+		if e.lastLSN > f.durableLSN {
+			f.durableLSN = e.lastLSN
+			f.prefixHash = e.lastHash
+		}
+		f.markVerifiedLocked(e.batchTerm, e.lastLSN)
+		drained++
+	}
+	if drained > 0 {
+		remaining := copy(f.inFlightBatches, f.inFlightBatches[drained:])
+		clear(f.inFlightBatches[remaining:])
+		f.inFlightBatches = f.inFlightBatches[:remaining]
+	}
+
+	f.inFlightDurable--
+	inFlightReleased = true
+	if f.store != nil {
+		if f.inFlightDurable == 0 && !f.inFlightWaitFailed && !f.applyDiverged {
+			stTerm, stDur, stStaged, stHash := f.store.WALState()
+			if stTerm > f.lastTerm {
+				f.lastTerm = stTerm
+			}
+			if stDur > f.durableLSN {
+				f.durableLSN = stDur
+			}
+			if stDur == f.durableLSN && stStaged == stDur && stHash != 0 {
+				f.prefixHash = stHash
+			}
+			if f.durableLSN > 0 {
+				f.recordDurableLocked(f.durableLSN, f.lastTerm, f.prefixHash)
+			}
+		}
+		if applied := f.store.AppliedLSN(); applied > f.appliedLSN {
+			f.appliedLSN = applied
+		}
+	}
+	f.finishInFlightIfEmptyLocked()
+
+	// Never return OK:true with a higher Term to a deposed primary if
+	// UpdateMembership advanced f.term while we were awaiting WaitDurable
+	// (ReplicatorPeer.tla BugWrongTermAck invariant). Our WAL records are
+	// already durably recorded above.
+	if batch.Term < f.term {
+		return ReplAckMsg{
+			ShardID:    f.shardID,
+			Epoch:      f.epoch,
+			Term:       f.term,
+			OK:         false,
+			LastTerm:   max(f.term, f.lastTerm),
+			DurableLSN: f.durableLSN,
+			AppliedLSN: f.appliedLSN,
+			PrefixHash: f.prefixHash,
+			ErrMsg:     ErrTermStale.Error(),
+		}
+	}
+
+	// a restarted follower has applied records above its persisted commit
+	// point.  the append drains only new records, so it does not commit them.
+	if commitTarget := min(f.commitLimitLocked(batch), f.appliedLSN); f.store != nil && commitTarget > f.store.CommittedLSN() {
+		f.store.SetCommittedLSN(commitTarget)
+	}
+
+	var reportedQueueWaitUS uint64
+	if batch.Pipelined {
+		reportedQueueWaitUS = queueWaitUS
+	}
+
+	return ReplAckMsg{
+		ShardID:            f.shardID,
+		Epoch:              f.epoch,
+		Term:               f.term,
+		OK:                 true,
+		LastTerm:           f.lastTerm,
+		DurableLSN:         f.durableLSN,
+		AppliedLSN:         f.appliedLSN,
+		PrefixHash:         f.prefixHash,
+		ApplyLatencyUS:     applyUS,
+		QueueWaitLatencyUS: reportedQueueWaitUS,
+	}
+}
+
+func (f *Follower) checkStoreHealthLocked(ctx context.Context) (ReplAckMsg, bool) {
+	if f.store == nil {
+		return ReplAckMsg{}, false
+	}
+	hs, ok := f.store.(healthCheckStore)
+	if !ok {
+		return ReplAckMsg{}, false
+	}
+	unhealthyErr := hs.UnhealthyError()
+	if unhealthyErr == nil {
+		return ReplAckMsg{}, false
+	}
+	if errors.Is(unhealthyErr, wal.ErrWALHalted) || (f.wal != nil && f.wal.Halted()) {
+		return ReplAckMsg{
+			ShardID:     f.shardID,
+			Epoch:       f.epoch,
+			Term:        f.term,
+			OK:          false,
+			NeedCatchup: false,
+			LastTerm:    f.lastTerm,
+			DurableLSN:  f.durableLSN,
+			AppliedLSN:  f.appliedLSN,
+			PrefixHash:  f.prefixHash,
+			ErrMsg:      fmt.Sprintf("store unhealthy: %v", unhealthyErr),
+		}, true
+	}
+	f.recordApplyDivergedLocked(ctx, "store_unhealthy", unhealthyErr)
+	return ReplAckMsg{
+		ShardID:     f.shardID,
+		Epoch:       f.epoch,
+		Term:        f.term,
+		OK:          false,
+		NeedCatchup: true,
+		LastTerm:    f.lastTerm,
+		DurableLSN:  f.durableLSN,
+		AppliedLSN:  f.appliedLSN,
+		PrefixHash:  f.prefixHash,
+		ErrMsg:      fmt.Sprintf("store unhealthy: %v", unhealthyErr),
+	}, true
+}
+
+func (f *Follower) handleApplyErrorLocked(ctx context.Context, batch ReplBatchMsg, err error, prevTip uint64) ReplAckMsg {
+	isWALConflict := errors.Is(err, wal.ErrPrefixHashMismatch) ||
+		errors.Is(err, wal.ErrNonMonotonicLSN) ||
+		errors.Is(err, wal.ErrInvalidTermBarrier)
+	if isFollowerClosedErr(err) || isFollowerFencedErr(err) {
+		// the store closed or transitioned role/fence generation after the WAL
+		// append.  neither indicates WAL/memory divergence, so never latch
+		// applyDiverged or NeedCatchup.
+		return ReplAckMsg{
+			ShardID:    f.shardID,
+			Epoch:      f.epoch,
+			Term:       f.term,
+			OK:         false,
+			LastTerm:   f.lastTerm,
+			DurableLSN: f.durableLSN,
+			AppliedLSN: f.appliedLSN,
+			PrefixHash: f.prefixHash,
+			ErrMsg:     err.Error(),
+		}
+	}
+	if errors.Is(err, wal.ErrWALHalted) || (f.wal != nil && f.wal.Halted()) {
+		return ReplAckMsg{
+			ShardID:     f.shardID,
+			Epoch:       f.epoch,
+			Term:        f.term,
+			OK:          false,
+			NeedCatchup: false,
+			LastTerm:    f.lastTerm,
+			DurableLSN:  f.durableLSN,
+			AppliedLSN:  f.appliedLSN,
+			PrefixHash:  f.prefixHash,
+			ErrMsg:      err.Error(),
+		}
+	}
+	_, stDur, stStaged, _ := f.store.WALState()
+	if isWALConflict && max(stDur, stStaged) <= prevTip {
+		f.recordDivergenceLocked(ctx, "prefix_mismatch", err.Error())
+		return f.needTruncateAckLocked(err.Error())
+	}
+	var overloadReason shard.OverloadReason
+	if oe, isOverload := asOverloadError(err); isOverload && max(stDur, stStaged) <= prevTip {
+		overloadReason = oe.Reason
+		// Deliver the verified commit watermark even when the new batch
+		// cannot enter a full overlay so already-durable records on
+		// this follower can drain and clear overlay space.
+		if verifiedCommit := f.commitLimitLocked(batch); verifiedCommit > f.store.CommittedLSN() || verifiedCommit > f.appliedLSN {
+			if commitErr := f.store.ApplyReplicatedWithCommit(nil, verifiedCommit); commitErr != nil {
+				if isFollowerClosedErr(commitErr) {
+					return ReplAckMsg{
+						ShardID:    f.shardID,
+						Epoch:      f.epoch,
+						Term:       f.term,
+						OK:         false,
+						LastTerm:   f.lastTerm,
+						DurableLSN: f.durableLSN,
+						AppliedLSN: f.appliedLSN,
+						PrefixHash: f.prefixHash,
+						ErrMsg:     commitErr.Error(),
+					}
+				}
+				if _, commitOverload := asOverloadError(commitErr); !commitOverload {
+					f.recordApplyDivergedLocked(ctx, "overlay_commit_advance", commitErr)
+					return ReplAckMsg{
+						ShardID:     f.shardID,
+						Epoch:       f.epoch,
+						Term:        f.term,
+						OK:          false,
+						NeedCatchup: true,
+						LastTerm:    f.lastTerm,
+						DurableLSN:  f.durableLSN,
+						AppliedLSN:  f.appliedLSN,
+						PrefixHash:  f.prefixHash,
+						ErrMsg:      commitErr.Error(),
+					}
+				}
+			}
+		}
+		f.appliedLSN = f.store.AppliedLSN()
+	}
+	needCatchup := isWALConflict
+	if max(stDur, stStaged) > prevTip {
+		// Step 1 appended records to the local WAL before Step 3 failed
+		// in-memory apply; refuse subsequent batches until state is
+		// rebuilt or caught up so retries can never silently skip records.
+		f.recordApplyDivergedLocked(ctx, "apply_replicated", err)
+		needCatchup = true
+	} else if hs, ok := f.store.(healthCheckStore); ok && hs.UnhealthyError() != nil {
+		f.recordApplyDivergedLocked(ctx, "store_unhealthy", hs.UnhealthyError())
+		needCatchup = true
+	} else if isWALConflict {
+		f.recordDivergenceLocked(ctx, "prefix_mismatch", err.Error())
+	}
+	if needCatchup {
+		f.needsCatchup = true
+		overloadReason = shard.OverloadUnknown
+	}
+	return ReplAckMsg{
+		ShardID:        f.shardID,
+		Epoch:          f.epoch,
+		Term:           f.term,
+		OK:             false,
+		NeedCatchup:    needCatchup,
+		LastTerm:       f.lastTerm,
+		DurableLSN:     f.durableLSN,
+		AppliedLSN:     f.appliedLSN,
+		PrefixHash:     f.prefixHash,
+		ErrMsg:         err.Error(),
+		OverloadReason: overloadReason,
 	}
 }

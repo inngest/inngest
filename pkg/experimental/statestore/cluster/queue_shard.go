@@ -770,6 +770,19 @@ func (s *QueueShard) ApplyReplicatedWithCommit(recs []wal.Record, leaderCommitte
 	return mapQueueError(s.shard.ApplyReplicatedWithCommit(recs, leaderCommittedLSN))
 }
 
+func (s *QueueShard) StageReplicated(recs []wal.Record) (shard.ReplicatedStage, error) {
+	st, err := s.shard.StageReplicated(recs)
+	return st, mapQueueError(err)
+}
+
+func (s *QueueShard) WaitReplicatedDurable(stage shard.ReplicatedStage) error {
+	return mapQueueError(s.shard.WaitReplicatedDurable(stage))
+}
+
+func (s *QueueShard) CompleteReplicatedWithCommit(stage shard.ReplicatedStage, leaderCommittedLSN uint64) error {
+	return mapQueueError(s.shard.CompleteReplicatedWithCommit(stage, leaderCommittedLSN))
+}
+
 func (s *QueueShard) FlushPendingReplicated() error {
 	return mapQueueError(s.shard.FlushPendingReplicated())
 }
