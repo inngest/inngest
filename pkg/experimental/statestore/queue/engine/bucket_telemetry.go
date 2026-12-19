@@ -395,29 +395,31 @@ func computeBurndown(depth, inProgCount int64, bucketRate, bucketExecMS, funcMea
 // computeBurndownLocked estimates seconds required to drain ps's current backlog
 // using bucket-level rate/exec time first and falling back to function-level
 // rolling telemetry. Caller locks st.mu.
-func (ps *pointerState) computeBurndownLocked(nowMS int64, funcMeanExecMS float64, funcCompletionRate float64) (burndownSec float64, known bool, source string) {
-	return computeBurndown(ps.backlog(), ps.inProgCount, ps.completionRateLocked(nowMS), ps.emaExecMS, funcMeanExecMS, funcCompletionRate)
+func (t *Table) computeBurndownLocked(ps *pointerState, nowMS int64, funcMeanExecMS float64, funcCompletionRate float64) (burndownSec float64, known bool, source string) {
+	volProv := t.volatileProvCountLocked(ps)
+	return computeBurndown(t.unreservedBacklogLocked(ps), ps.inProgCount+volProv, ps.completionRateLocked(nowMS), ps.emaExecMS, funcMeanExecMS, funcCompletionRate)
 }
 
 // bucketRankingEntryLocked builds a BucketRankingEntry snapshot for ps.
 // Caller locks st.mu.
-func (ps *pointerState) bucketRankingEntryLocked(nowMS int64, funcMeanExecMS float64, funcCompletionRate float64, topKeysCap int) queue.BucketRankingEntry {
+func (t *Table) bucketRankingEntryLocked(ps *pointerState, nowMS int64, funcMeanExecMS float64, funcCompletionRate float64, topKeysCap int) queue.BucketRankingEntry {
 	var nextAtMS int64
-	if minAt, ok := ps.minHotOrColdAtMS(); ok {
+	if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
 		nextAtMS = minAt
 	}
 	var parkWake int64
 	if ps.parked {
 		parkWake = ps.wakeAtMS
 	}
-	burndownSec, burndownKnown, burndownSource := ps.computeBurndownLocked(nowMS, funcMeanExecMS, funcCompletionRate)
+	volProv := t.volatileProvCountLocked(ps)
+	burndownSec, burndownKnown, burndownSource := t.computeBurndownLocked(ps, nowMS, funcMeanExecMS, funcCompletionRate)
 	return queue.BucketRankingEntry{
 		Pointer:        ps.ptr,
-		Depth:          ps.backlog(),
-		HotCount:       int64(ps.hw.Len()),
+		Depth:          t.unreservedBacklogLocked(ps),
+		HotCount:       t.unreservedHotLenLocked(ps),
 		L0Count:        ps.l0Count,
 		ColdCount:      ps.coldCount,
-		InProgCount:    ps.inProgCount,
+		InProgCount:    ps.inProgCount + volProv,
 		Parked:         ps.parked,
 		ParkWakeAtMS:   parkWake,
 		NextAtMS:       nextAtMS,

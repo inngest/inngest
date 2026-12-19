@@ -1569,8 +1569,8 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 			if hasScopeFilter && !pointerMatchesScopePath(ptr, *opts.FilterScope, opts.FilterLevel) {
 				continue
 			}
-			bl := ps.backlog()
-			ip := ps.inProgCount
+			bl := t.unreservedBacklogLocked(ps)
+			ip := ps.inProgCount + t.volatileProvCountLocked(ps)
 			estCard := ps.estCardinalityLocked()
 
 			if bl > 0 || estCard > 0 {
@@ -1582,7 +1582,7 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 				var burndownSec float64
 				var burndownKnown bool
 				if bl > 0 {
-					burndownSec, burndownKnown, _ = ps.computeBurndownLocked(nowMS, fnMeanExecMS, fnCompRate)
+					burndownSec, burndownKnown, _ = t.computeBurndownLocked(ps, nowMS, fnMeanExecMS, fnCompRate)
 				}
 				probe := queue.BucketRankingEntry{
 					Pointer:        ptr,
@@ -1595,7 +1595,7 @@ func (t *Table) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.Top
 				wantCard := estCard > 0 && topByCard.wouldAccept(probe)
 				wantBurndown := bl > 0 && burndownKnown && topByBurndown.wouldAccept(probe)
 				if wantDepth || wantCard || wantBurndown {
-					full := ps.bucketRankingEntryLocked(nowMS, fnMeanExecMS, fnCompRate, bucketRankingTopKeysCap)
+					full := t.bucketRankingEntryLocked(ps, nowMS, fnMeanExecMS, fnCompRate, bucketRankingTopKeysCap)
 					if wantDepth {
 						topByDepth.insert(full)
 					}

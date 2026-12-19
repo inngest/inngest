@@ -65,22 +65,24 @@ func (t *Table) VerifyWatchdogInvariants(nowMS int64) []WatchdogViolation {
 		st := &t.stripes[i]
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
-			if ps.inProgCount > 0 || ps.provisionalCount != 0 {
+			volProv := t.volatileProvCountLocked(ps)
+			if ps.inProgCount > 0 || ps.provisionalCount != 0 || volProv != 0 {
 				actualProv, _ := t.inProg.ProvisionalStatsForPointer(ptr)
+				actualProv += volProv
 				if ps.provisionalCount != actualProv {
 					violations = append(violations, WatchdogViolation{
 						Pointer: ptr,
-						Backlog: ps.backlog(),
+						Backlog: t.unreservedBacklogLocked(ps),
 						Parked:  ps.parked,
 						Reason:  "provisionalCount mismatch with active provisional leases",
 					})
 				}
 			}
-			backlog := ps.backlog()
+			backlog := t.unreservedBacklogLocked(ps)
 			if backlog <= 0 {
 				continue
 			}
-			minAt, hasMin := ps.minHotOrColdAtMS()
+			minAt, hasMin := t.minUnreservedHotOrColdAtMSLocked(ps)
 			if !hasMin || minAt > nowMS {
 				continue
 			}
@@ -97,8 +99,8 @@ func (t *Table) VerifyWatchdogInvariants(nowMS int64) []WatchdogViolation {
 				}
 				continue
 			}
-			if ps.sequential && ps.inProgCount > 0 {
-				// Sequential pointers validly suppress readiness while 1 item is in-progress.
+			if ps.sequential && (ps.inProgCount > 0 || volProv > 0) {
+				// Sequential pointers validly suppress readiness while 1 item is in-progress or reserved.
 				continue
 			}
 			if t.scopeCtrl.IsPointerPaused(ptr) {

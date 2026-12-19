@@ -496,14 +496,21 @@ func (hw *headWindow) PeekDue(limit int, maxAtMS int64, skip func(queue.ItemKey)
 // max(EnqueueLSN, LastMutLSN) <= maxLSN so only persisted-committed mutations
 // ever spill to cold.
 func (hw *headWindow) PopEvictableTail(maxCount int, maxLSN uint64, dst []hotEntry) []hotEntry {
+	return hw.PopEvictableTailFiltered(maxCount, maxLSN, nil, dst)
+}
+
+// PopEvictableTailFiltered behaves like PopEvictableTail while skipping any
+// entry for which skip(e.ItemIDHash) returns true (e.g. primary-local volatile
+// provisional reservations kept hot until ConfirmLease).
+func (hw *headWindow) PopEvictableTailFiltered(maxCount int, maxLSN uint64, skip func(queue.ItemKey) bool, dst []hotEntry) []hotEntry {
 	if hw.count == 0 || maxCount <= 0 {
 		return dst
 	}
 	if hw.root == nil {
 		popped := 0
 		for i := int(hw.inlineLen) - 1; i >= 0 && popped < maxCount; i-- {
-			if hw.inline[i].mutLSN() <= maxLSN {
-				e := hw.inline[i]
+			e := hw.inline[i]
+			if e.mutLSN() <= maxLSN && (skip == nil || !skip(e.ItemIDHash)) {
 				n := int(hw.inlineLen)
 				copy(hw.inline[i:n-1], hw.inline[i+1:n])
 				hw.inline[n-1] = hotEntry{}
@@ -518,7 +525,7 @@ func (hw *headWindow) PopEvictableTail(maxCount int, maxLSN uint64, dst []hotEnt
 	// Collect eligible tail keys in reverse order.
 	var toDelete []hotEntry
 	hw.root.forEachReverse(func(e hotEntry) bool {
-		if e.mutLSN() <= maxLSN {
+		if e.mutLSN() <= maxLSN && (skip == nil || !skip(e.ItemIDHash)) {
 			toDelete = append(toDelete, e)
 			if len(toDelete) >= maxCount {
 				return false
@@ -540,6 +547,12 @@ func (hw *headWindow) PopEvictableTail(maxCount int, maxLSN uint64, dst []hotEnt
 // are preserved so self-spilling for Arena headroom never evicts an item
 // earlier than the cold head being loaded.
 func (hw *headWindow) PopEvictableTailAfter(maxCount int, maxLSN uint64, minAtMS int64, minID queue.ItemKey, hasMinID bool, dst []hotEntry) []hotEntry {
+	return hw.PopEvictableTailAfterFiltered(maxCount, maxLSN, minAtMS, minID, hasMinID, nil, dst)
+}
+
+// PopEvictableTailAfterFiltered behaves like PopEvictableTailAfter while
+// skipping any entry for which skip(e.ItemIDHash) returns true.
+func (hw *headWindow) PopEvictableTailAfterFiltered(maxCount int, maxLSN uint64, minAtMS int64, minID queue.ItemKey, hasMinID bool, skip func(queue.ItemKey) bool, dst []hotEntry) []hotEntry {
 	if hw.count == 0 || maxCount <= 0 {
 		return dst
 	}
@@ -555,7 +568,7 @@ func (hw *headWindow) PopEvictableTailAfter(maxCount int, maxLSN uint64, minAtMS
 					break
 				}
 			}
-			if e.mutLSN() <= maxLSN {
+			if e.mutLSN() <= maxLSN && (skip == nil || !skip(e.ItemIDHash)) {
 				n := int(hw.inlineLen)
 				copy(hw.inline[i:n-1], hw.inline[i+1:n])
 				hw.inline[n-1] = hotEntry{}
@@ -577,7 +590,7 @@ func (hw *headWindow) PopEvictableTailAfter(maxCount int, maxLSN uint64, minAtMS
 				return false
 			}
 		}
-		if e.mutLSN() <= maxLSN {
+		if e.mutLSN() <= maxLSN && (skip == nil || !skip(e.ItemIDHash)) {
 			toDelete = append(toDelete, e)
 			if len(toDelete) >= maxCount {
 				return false
@@ -591,6 +604,37 @@ func (hw *headWindow) PopEvictableTailAfter(maxCount int, maxLSN uint64, minAtMS
 		}
 	}
 	return dst
+}
+
+// UpdateByID mutates non-key fields of the entry matching itemIDHash in place.
+// Callers must NOT modify AtMS or ItemIDHash.
+func (hw *headWindow) UpdateByID(itemIDHash queue.ItemKey, fn func(*hotEntry)) bool {
+	if hw.count == 0 {
+		return false
+	}
+	if hw.root == nil {
+		for i := 0; i < int(hw.inlineLen); i++ {
+			if hw.inline[i].ItemIDHash == itemIDHash {
+				fn(&hw.inline[i])
+				return true
+			}
+		}
+		return false
+	}
+	if hw.byID == nil {
+		for i := 0; i < hw.root.n; i++ {
+			if hw.root.items[i].ItemIDHash == itemIDHash {
+				fn(&hw.root.items[i])
+				return true
+			}
+		}
+		return false
+	}
+	atMS, ok := hw.byID[itemIDHash]
+	if !ok {
+		return false
+	}
+	return hw.root.update(atMS, itemIDHash, fn)
 }
 
 // ForEach visits every entry in ascending (AtMS, ItemIDHash) order until fn
@@ -636,6 +680,18 @@ func (n *hwNode) find(atMS int64, itemIDHash queue.ItemKey) (hotEntry, bool) {
 		return hotEntry{}, false
 	}
 	return n.children[i].find(atMS, itemIDHash)
+}
+
+func (n *hwNode) update(atMS int64, itemIDHash queue.ItemKey, fn func(*hotEntry)) bool {
+	i := n.search(atMS, itemIDHash)
+	if i < n.n && hotEntryCompareKey(n.items[i], atMS, itemIDHash) == 0 {
+		fn(&n.items[i])
+		return true
+	}
+	if n.leaf {
+		return false
+	}
+	return n.children[i].update(atMS, itemIDHash, fn)
 }
 
 func (n *hwNode) search(atMS int64, itemIDHash queue.ItemKey) int {

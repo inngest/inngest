@@ -607,8 +607,9 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		} else if ps != nil && ps.coldCount > 0 {
 			coldMinWM := min(coldWM0, ps.effectiveNormalWatermarkMS(coldWM1))
 			floor := min(ps.hw.coldFloorMS, coldMinWM)
-			head, hasHead := ps.hw.PeekMin()
-			if ps.hw.Len() < kHot/2 || ps.hw.Len() < req.MaxItems {
+			head, hasHead := t.peekMinUnreservedLocked(ps)
+			unresHWLen := int(t.unreservedHotLenLocked(ps))
+			if unresHWLen < kHot/2 || unresHWLen < req.MaxItems {
 				needRefill = true
 			} else if hasHead && coldMinWM < head.AtMS {
 				needRefill = true
@@ -622,6 +623,9 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 				ps.hw.ForEach(func(e hotEntry) bool {
 					if e.AtMS >= floor {
 						return false
+					}
+					if t.prov.Has(e.ItemIDHash) {
+						return true
 					}
 					beforeCold++
 					return beforeCold < req.MaxItems
@@ -640,7 +644,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 			if refillStrict {
 				st.mu.Lock()
 				if psCur := st.ptrs[req.Pointer]; psCur != nil {
-					if h, ok := psCur.hw.PeekMin(); ok {
+					if h, ok := t.peekMinUnreservedLocked(psCur); ok {
 						refilledHeadID = h.ItemIDHash
 						hasRefilledHead = true
 					}
@@ -680,8 +684,8 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 
 		// Re-check scope pause under stripe lock before claiming or staging.
 		if t.scopeCtrl.IsPointerPaused(req.Pointer) {
-			resp := queue.ClaimBatchResp{RemainingCount: ps.backlog()}
-			if minAt, ok := ps.minHotOrColdAtMS(); ok {
+			resp := queue.ClaimBatchResp{RemainingCount: t.unreservedBacklogLocked(ps)}
+			if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
 				resp.NextAtMS = minAt
 			}
 			st.mu.Unlock()
@@ -694,7 +698,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		if ps.parked {
 			if nowMS < ps.wakeAtMS {
 				resp := queue.ClaimBatchResp{
-					RemainingCount: ps.backlog(),
+					RemainingCount: t.unreservedBacklogLocked(ps),
 					Parked:         true,
 					WakeAtMS:       ps.wakeAtMS,
 				}
@@ -707,17 +711,17 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 
 		seqMode = ps.sequential || req.Sequential
 		if seqMode {
-			if ps.inProgCount > 0 {
-				resp := queue.ClaimBatchResp{RemainingCount: ps.backlog()}
-				if minAt, ok := ps.minHotOrColdAtMS(); ok {
+			if ps.inProgCount > 0 || t.volatileProvCountLocked(ps) > 0 {
+				resp := queue.ClaimBatchResp{RemainingCount: t.unreservedBacklogLocked(ps)}
+				if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
 					resp.NextAtMS = minAt
 				}
 				st.mu.Unlock()
 				return resp, nil
 			}
 			if _, busy := st.pendingSeqClaim[req.Pointer]; busy {
-				resp := queue.ClaimBatchResp{RemainingCount: ps.backlog()}
-				if minAt, ok := ps.minHotOrColdAtMS(); ok {
+				resp := queue.ClaimBatchResp{RemainingCount: t.unreservedBacklogLocked(ps)}
+				if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
 					resp.NextAtMS = minAt
 				}
 				st.mu.Unlock()
@@ -731,8 +735,10 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 		}
 
 		due = ps.hw.PeekDue(maxTake, claimCutoffMS, func(id queue.ItemKey) bool {
-			_, pending := st.pendingClaims[id]
-			return pending
+			if _, pending := st.pendingClaims[id]; pending {
+				return true
+			}
+			return t.prov.Has(id)
 		}, nil)
 
 		if seqMode && len(due) > 0 {
@@ -758,7 +764,7 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 					st.mu.Lock()
 					hasRefilledHead = false
 					if psCur := st.ptrs[req.Pointer]; psCur != nil {
-						if h, ok := psCur.hw.PeekMin(); ok {
+						if h, ok := t.peekMinUnreservedLocked(psCur); ok {
 							refilledHeadID = h.ItemIDHash
 							hasRefilledHead = true
 						}
@@ -772,9 +778,9 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	}
 
 	if len(due) == 0 {
-		backlog := ps.backlog()
+		backlog := t.unreservedBacklogLocked(ps)
 		resp := queue.ClaimBatchResp{RemainingCount: backlog}
-		if minAt, ok := ps.minHotOrColdAtMS(); ok {
+		if minAt, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
 			resp.NextAtMS = minAt
 		}
 		st.mu.Unlock()
@@ -968,8 +974,8 @@ func (t *Table) ClaimBatch(ctx context.Context, req queue.ClaimBatchReq) (queue.
 	var parked bool
 	var wakeAt int64
 	if ps := st.ptrs[req.Pointer]; ps != nil {
-		rem = ps.backlog()
-		if m, ok := ps.minHotOrColdAtMS(); ok {
+		rem = t.unreservedBacklogLocked(ps)
+		if m, ok := t.minUnreservedHotOrColdAtMSLocked(ps); ok {
 			nextAt = m
 		}
 		if len(liveClaimed) == 0 && ps.parked {

@@ -26,10 +26,10 @@ func (a *littlesAccum) timings() *queue.ScopeLatency {
 }
 
 func (t *Table) eligibleAgeLocked(ptr queue.PointerKey, ps *pointerState, nowMS int64) int64 {
-	if !ps.isReady || !ps.canBeReady() || ps.awaitingConfirmLocked() || t.scopeCtrl.IsPointerPaused(ptr) {
+	if !ps.isReady || !t.canBeReadyLocked(ps) || ps.awaitingConfirmLocked() || t.scopeCtrl.IsPointerPaused(ptr) {
 		return 0
 	}
-	at, ok := ps.minHotOrColdAtMS()
+	at, ok := t.minUnreservedHotOrColdAtMSLocked(ps)
 	if !ok {
 		return 0
 	}

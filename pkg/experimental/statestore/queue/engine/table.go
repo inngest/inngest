@@ -437,6 +437,123 @@ func (ps *pointerState) canBeReady() bool {
 	return ps.hw.Len() > 0 || (ps.coldCount > ps.coldWheelCount && ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS)
 }
 
+// volatileProvCountLocked returns the number of primary-local volatile
+// reservations on ps. Caller locks st.mu.
+func (t *Table) volatileProvCountLocked(ps *pointerState) int64 {
+	if t.prov.Len() == 0 {
+		return 0
+	}
+	return t.prov.CountForPointer(ps.ptr)
+}
+
+// unreservedHotLenLocked returns the number of unreserved items in ps.hw.
+// Caller locks st.mu.
+func (t *Table) unreservedHotLenLocked(ps *pointerState) int64 {
+	n := int64(ps.hw.Len()) - t.volatileProvCountLocked(ps)
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// unreservedBacklogLocked returns the pointer's queued backlog excluding
+// primary-local volatile provisional reservations. Caller locks st.mu.
+func (t *Table) unreservedBacklogLocked(ps *pointerState) int64 {
+	n := ps.backlog() - t.volatileProvCountLocked(ps)
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// peekMinUnreservedLocked returns the earliest entry in ps.hw that is not
+// currently held by a volatile provisional reservation. Caller locks st.mu.
+func (t *Table) peekMinUnreservedLocked(ps *pointerState) (hotEntry, bool) {
+	if t.prov.Len() == 0 {
+		return ps.hw.PeekMin()
+	}
+	var best hotEntry
+	var found bool
+	ps.hw.ForEach(func(e hotEntry) bool {
+		if t.prov.Has(e.ItemIDHash) {
+			return true
+		}
+		best = e
+		found = true
+		return false
+	})
+	return best, found
+}
+
+// minUnreservedHotOrColdAtMSLocked returns the earliest AtMS among unreserved
+// hot items and cold FIFO items on ps. Caller locks st.mu.
+func (t *Table) minUnreservedHotOrColdAtMSLocked(ps *pointerState) (int64, bool) {
+	has := false
+	var best int64
+	if e, ok := t.peekMinUnreservedLocked(ps); ok {
+		best = e.AtMS
+		has = true
+	}
+	if ps.coldCount > ps.coldWheelCount && ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS {
+		if !has || ps.hw.coldFloorMS < best {
+			best = ps.hw.coldFloorMS
+			has = true
+		}
+	}
+	return best, has
+}
+
+// canBeReadyLocked reports whether ps has claimable unreserved work and is
+// neither parked nor blocked by sequential exclusivity (confirmed or volatile).
+// Caller locks st.mu.
+func (t *Table) canBeReadyLocked(ps *pointerState) bool {
+	if ps.parked {
+		return false
+	}
+	if ps.sequential && (ps.inProgCount > 0 || t.volatileProvCountLocked(ps) > 0) {
+		return false
+	}
+	return t.unreservedHotLenLocked(ps) > 0 || (ps.coldCount > ps.coldWheelCount && ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS)
+}
+
+// deleteProvisionalForItemLocked drops any primary-local volatile reservation
+// for itemIDHash and updates ps.provisionalCount / ps.provisionalLeaseUntilMS.
+// Caller locks st.mu.
+func (t *Table) deleteProvisionalForItemLocked(ps *pointerState, itemIDHash queue.ItemKey) bool {
+	if t.prov.Len() == 0 {
+		return false
+	}
+	if _, deleted := t.prov.Delete(itemIDHash); !deleted {
+		return false
+	}
+	if ps != nil {
+		ps.decProvisionalLocked()
+		if ps.provisionalCount > 0 {
+			ps.provisionalLeaseUntilMS = t.prov.MaxExpiryForPointer(ps.ptr)
+		}
+	}
+	return true
+}
+
+// deleteProvisionalsForPointerLocked drops all primary-local volatile
+// reservations on ps.ptr. Caller locks st.mu.
+func (t *Table) deleteProvisionalsForPointerLocked(ps *pointerState) int {
+	if ps == nil || t.prov.Len() == 0 {
+		return 0
+	}
+	removed := t.prov.DeletePointer(ps.ptr)
+	if len(removed) == 0 {
+		return 0
+	}
+	for range removed {
+		ps.decProvisionalLocked()
+	}
+	if ps.provisionalCount > 0 {
+		ps.provisionalLeaseUntilMS = t.prov.MaxExpiryForPointer(ps.ptr)
+	}
+	return len(removed)
+}
+
 const unassignedPendingLSN = math.MaxUint64
 
 type pendingClaimRef struct {
@@ -796,6 +913,7 @@ type Table struct {
 	arena            *Arena
 	l0               *l0Wheel
 	inProg           *inProgStore
+	prov             *provStore
 	seenRing         *seenRing
 	runs             *runTracker
 	pendingFinalizes *pendingFinalizeQueue
@@ -1186,6 +1304,7 @@ func NewTable(o TableOptions) (*Table, error) {
 		arena:                     NewArenaWithFinalizePool(o.ArenaMaxBytes, o.FinalizePoolMaxBytes, o.PoisonOnFree),
 		l0:                        newL0Wheel(o.L0SlotMaxBytes, o.MaxParkTTLMS),
 		inProg:                    newInProgStore(),
+		prov:                      newProvStore(o.LeaseTokenPrefix, 0),
 		seenRing:                  newSeenRing(),
 		runs:                      newRunTracker(),
 		pendingFinalizes:          newPendingFinalizeQueue(),
@@ -1614,14 +1733,14 @@ func (t *Table) stampedNowMS() int64 {
 	return t.EffectiveNowMS(t.clock.NowMS())
 }
 
-// allocLeaseToken atomically advances the 44-bit per-shard lease sequence while
-// preserving the top-20-bit leaseTokenPrefix so 44-bit rollover wraps to
-// prefix|1 instead of overflowing into the shard ID prefix.
+// allocLeaseToken atomically advances the 43-bit replicated per-shard lease
+// sequence (bit 43 = 0, strictly below LeaseTokenVolatileBit) while preserving
+// the top-20-bit leaseTokenPrefix.
 func (t *Table) allocLeaseToken() uint64 {
 	prefix := t.leaseTokenPrefix
 	for {
 		cur := t.nextLeaseToken.Load()
-		seq := ((cur & queue.LeaseTokenSeqMask) + 1) & queue.LeaseTokenSeqMask
+		seq := ((cur & queue.LeaseTokenReplicatedSeqMask) + 1) & queue.LeaseTokenReplicatedSeqMask
 		if seq == 0 {
 			seq = 1
 		}
@@ -2548,7 +2667,7 @@ func (t *Table) notifyScopePriorityChanged(level uint8, scopeID [16]byte, ptr qu
 }
 
 func (t *Table) recordUnhydratedAwaitingTransitionLocked(ps *pointerState, wasAwaiting bool, events *[]queue.ReadyEvent) bool {
-	if ps == nil || ps.coldMetaLoaded || ps.canBeReady() {
+	if ps == nil || ps.coldMetaLoaded || t.canBeReadyLocked(ps) {
 		return false
 	}
 	nowAwaiting := ps.awaitingConfirmLocked()
@@ -2567,7 +2686,7 @@ func (t *Table) recordUnhydratedAwaitingTransitionLocked(ps *pointerState, wasAw
 				Kind:                    queue.ReadyEventReady,
 				Pointer:                 ps.ptr,
 				MinAtMS:                 math.MaxInt64,
-				Count:                   ps.backlog(),
+				Count:                   t.unreservedBacklogLocked(ps),
 				Priority:                t.scopeCtrl.ResolvePriority(ps.ptr),
 				ProvisionalCount:        ps.provisionalCount,
 				AwaitingConfirm:         nowAwaiting,
@@ -2595,8 +2714,8 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 		}
 		return
 	}
-	if ps.canBeReady() {
-		if minAt, hasMin := ps.minHotOrColdAtMS(); hasMin {
+	if t.canBeReadyLocked(ps) {
+		if minAt, hasMin := t.minUnreservedHotOrColdAtMSLocked(ps); hasMin {
 			awaiting := ps.awaitingConfirmLocked()
 			var leaseUntil int64
 			if awaiting {
@@ -2617,7 +2736,7 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 						Kind:                    queue.ReadyEventReady,
 						Pointer:                 ps.ptr,
 						MinAtMS:                 minAt,
-						Count:                   ps.backlog(),
+						Count:                   t.unreservedBacklogLocked(ps),
 						Priority:                t.scopeCtrl.ResolvePriority(ps.ptr),
 						ProvisionalCount:        ps.provisionalCount,
 						AwaitingConfirm:         awaiting,
@@ -2637,7 +2756,7 @@ func (t *Table) updatePointerReadinessLocked(ps *pointerState, events *[]queue.R
 						Kind:                    queue.ReadyEventReady,
 						Pointer:                 ps.ptr,
 						MinAtMS:                 minAt,
-						Count:                   ps.backlog(),
+						Count:                   t.unreservedBacklogLocked(ps),
 						Priority:                t.scopeCtrl.ResolvePriority(ps.ptr),
 						ProvisionalCount:        ps.provisionalCount,
 						AwaitingConfirm:         awaiting,

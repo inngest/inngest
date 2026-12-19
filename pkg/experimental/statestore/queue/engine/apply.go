@@ -753,7 +753,7 @@ func (t *Table) spillOneHotFinalizeLocked(preferredPtr queue.PointerKey, exclude
 			if e.Attempt != 0 || e.ScavengeCount != 0 || e.ProvisionalExpiries != 0 || e.LastMutLSN > e.EnqueueLSN {
 				return probes < maxSpillHotFinalizeProbes
 			}
-			if _, pending := st.pendingClaims[e.ItemIDHash]; pending {
+			if _, pending := st.pendingClaims[e.ItemIDHash]; pending || t.prov.Has(e.ItemIDHash) {
 				return probes < maxSpillHotFinalizeProbes
 			}
 			cand = e

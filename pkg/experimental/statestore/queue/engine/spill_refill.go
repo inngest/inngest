@@ -380,13 +380,17 @@ func (t *Table) spillPointerUpToInternalLocked(
 		return 0, nil
 	}
 	hwLen := ps.hw.Len()
+	var skipProv func(queue.ItemKey) bool
+	if t.prov.Len() > 0 {
+		skipProv = t.prov.Has
+	}
 	var evicted []hotEntry
 	if selfTailOnly {
 		if hwLen == 0 {
 			st.mu.Unlock()
 			return 0, nil
 		}
-		evicted = ps.hw.PopEvictableTailAfter(hwLen, persistedLSN, tailMinAtMS, tailMinID, hasTailMinID, nil)
+		evicted = ps.hw.PopEvictableTailAfterFiltered(hwLen, persistedLSN, tailMinAtMS, tailMinID, hasTailMinID, skipProv, nil)
 		if len(evicted) == 0 {
 			st.mu.Unlock()
 			return 0, nil
@@ -415,7 +419,7 @@ func (t *Table) spillPointerUpToInternalLocked(
 			return 0, nil
 		}
 		excess := hwLen - limit
-		evicted = ps.hw.PopEvictableTail(excess, persistedLSN, nil)
+		evicted = ps.hw.PopEvictableTailFiltered(excess, persistedLSN, skipProv, nil)
 		if len(evicted) == 0 {
 			st.mu.Unlock()
 			return 0, nil
@@ -912,7 +916,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 		return nil
 	}
 	strictOrder = strictOrder || ps.sequential
-	need := kHot - ps.hw.Len()
+	need := kHot - int(t.unreservedHotLenLocked(ps))
 	if need < minNeed {
 		need = minNeed
 	}
@@ -965,7 +969,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 		if psCur == nil {
 			return false
 		}
-		head, hasHead := psCur.hw.PeekMin()
+		head, hasHead := t.peekMinUnreservedLocked(psCur)
 		if !hasHead {
 			return inserted == 0
 		}
@@ -1162,6 +1166,9 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 			seen := 0
 			var kthAtMS int64
 			ps.hw.ForEach(func(e hotEntry) bool {
+				if t.prov.Has(e.ItemIDHash) {
+					return true
+				}
 				seen++
 				kthAtMS = e.AtMS
 				return seen < targetK

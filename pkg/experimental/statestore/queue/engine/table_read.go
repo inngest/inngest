@@ -654,15 +654,18 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 				var found bool
 				var idB, ckB, plB []byte
 				var readErr error
+				var pe provEntry
+				var isProv bool
 				if ps != nil {
 					entry, found = ps.hw.GetByID(itemIDHash)
 					if found {
+						pe, isProv = t.prov.Get(itemIDHash)
 						idB, ckB, plB, readErr = t.arena.ReadPackedItemCopy(entry.ArenaHandle, entry.EncodedLen)
 					}
 				}
 				st.mu.Unlock()
 				if found && readErr == nil {
-					return queue.StoredItem{
+					stored := queue.StoredItem{
 						Pointer:             ptr,
 						ItemID:              idB,
 						ItemIDHash:          entry.ItemIDHash,
@@ -676,7 +679,15 @@ func (t *Table) getItemWithMutLSN(ctx context.Context, itemIDHash queue.ItemKey)
 						ScavengeCount:       entry.ScavengeCount,
 						ProvisionalExpiries: entry.ProvisionalExpiries,
 						Location:            queue.ItemLocHot,
-					}, entry.mutLSN(), nil
+					}
+					if isProv {
+						stored.Location = queue.ItemLocInProg
+						stored.LeaseToken = pe.LeaseToken
+						stored.LeaseExpiresAtMS = pe.LeaseExpiresAtMS
+						stored.ClientID = pe.clientIDString()
+						stored.Provisional = true
+					}
+					return stored, entry.mutLSN(), nil
 				}
 				if attempt < 5 {
 					unlockAll()
@@ -1004,6 +1015,9 @@ func (t *Table) PeekPointer(ctx context.Context, req queue.PeekPointerReq) ([]qu
 			ps.hw.ForEach(func(e hotEntry) bool {
 				if req.UntilMS != 0 && e.AtMS > req.UntilMS {
 					return false
+				}
+				if t.prov.Has(e.ItemIDHash) {
+					return true
 				}
 				if !inRange(e.AtMS) || !afterCursor(e.AtMS, e.ItemIDHash) {
 					return true
@@ -1654,7 +1668,7 @@ func (t *Table) InspectBucketErr(ptr queue.PointerKey) (queue.BucketInspection, 
 		needColdBase := (ps == nil || !ps.coldMetaLoaded) && t.coldIdx != nil && t.coldEvictedPtrCount.Load() > 0
 		var entry queue.BucketRankingEntry
 		if ps != nil {
-			entry = ps.bucketRankingEntryLocked(nowMS, funcMeanExecMS, funcCompRate, bucketTopKCap)
+			entry = t.bucketRankingEntryLocked(ps, nowMS, funcMeanExecMS, funcCompRate, bucketTopKCap)
 		}
 		st.mu.Unlock()
 
@@ -1842,7 +1856,9 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 			}
 			ps.hw.ForEach(func(e hotEntry) bool {
 				if hotEntryCompareKey(e, item.AtMS, item.ItemIDHash) < 0 {
-					ahead++
+					if !t.prov.Has(e.ItemIDHash) {
+						ahead++
+					}
 					return true
 				}
 				return false
@@ -1872,7 +1888,9 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 				coldCount = ps.coldCount
 				ps.hw.ForEach(func(e hotEntry) bool {
 					if hotEntryCompareKey(e, item.AtMS, item.ItemIDHash) < 0 {
-						hotAhead++
+						if !t.prov.Has(e.ItemIDHash) {
+							hotAhead++
+						}
 						return true
 					}
 					return false
@@ -1996,7 +2014,9 @@ func (t *Table) InspectItemByReq(ctx context.Context, req queue.InspectItemReq) 
 				coldFIFOCount = max(int64(0), ps.coldCount-ps.coldWheelCount)
 				ps.hw.ForEach(func(e hotEntry) bool {
 					if hotEntryCompareKey(e, item.AtMS, item.ItemIDHash) < 0 {
-						hotAhead++
+						if !t.prov.Has(e.ItemIDHash) {
+							hotAhead++
+						}
 						return true
 					}
 					return false
@@ -2196,7 +2216,7 @@ func (t *Table) ScopeStatsErr(scope queue.ScopePath, level uint8) (queue.ScopeSt
 					continue
 				}
 				resp.PointerCount++
-				resp.InProgCount += ps.inProgCount
+				resp.InProgCount += ps.inProgCount + t.volatileProvCountLocked(ps)
 				resp.ColdCount += ps.coldCount
 				resp.FutureCount += ps.l0Count
 				if ps.parked {
@@ -2205,6 +2225,9 @@ func (t *Table) ScopeStatsErr(scope queue.ScopePath, level uint8) (queue.ScopeSt
 				if ps.hw.Len() > 0 {
 					var hwReady, hwFuture int64
 					ps.hw.ForEach(func(e hotEntry) bool {
+						if t.prov.Has(e.ItemIDHash) {
+							return true
+						}
 						if e.AtMS <= nowMS {
 							hwReady++
 						} else {
@@ -2243,7 +2266,7 @@ func (t *Table) ScopeStatsErr(scope queue.ScopePath, level uint8) (queue.ScopeSt
 					continue
 				}
 				resp.PointerCount++
-				resp.InProgCount += ps.inProgCount
+				resp.InProgCount += ps.inProgCount + t.volatileProvCountLocked(ps)
 				resp.ColdCount += ps.coldCount
 				resp.FutureCount += ps.l0Count
 				if ps.parked {
@@ -2252,6 +2275,9 @@ func (t *Table) ScopeStatsErr(scope queue.ScopePath, level uint8) (queue.ScopeSt
 				if ps.hw.Len() > 0 {
 					var hwReady, hwFuture int64
 					ps.hw.ForEach(func(e hotEntry) bool {
+						if t.prov.Has(e.ItemIDHash) {
+							return true
+						}
 						if e.AtMS <= nowMS {
 							hwReady++
 						} else {
@@ -2347,7 +2373,7 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 				if ps.backlog() == 0 && ps.inProgCount == 0 && !ps.parked {
 					continue
 				}
-				minAt, hasMin := ps.minHotOrColdAtMS()
+				minAt, hasMin := t.minUnreservedHotOrColdAtMSLocked(ps)
 				if ps.l0Count > 0 {
 					for _, ent := range t.l0.PeekForPointer(ptr, 0, 0) {
 						if !hasMin || ent.Entry.AtMS < minAt {
@@ -2366,14 +2392,15 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 				if ps.parked {
 					parkWake = ps.wakeAtMS
 				}
+				volProv := t.volatileProvCountLocked(ps)
 				out = append(out, queue.PointerSummary{
 					Pointer:                 ptr,
 					MinAtMS:                 minAt,
-					HotCount:                int64(ps.hw.Len()),
+					HotCount:                t.unreservedHotLenLocked(ps),
 					L0Count:                 ps.l0Count,
 					ColdCount:               ps.coldCount,
 					ColdWheelCount:          ps.coldWheelCount,
-					InProgCount:             ps.inProgCount,
+					InProgCount:             ps.inProgCount + volProv,
 					ProvisionalCount:        ps.provisionalCount,
 					AwaitingConfirm:         ps.provisionalCount > 0,
 					ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
@@ -2411,7 +2438,7 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 					hotIdx[ptr] = hotEntryRec{idx: -1, coldMetaLoaded: ps.coldMetaLoaded, cancelClearedSeq: ps.cancelClearedSeq}
 					continue
 				}
-				minAt, hasMin := ps.minHotOrColdAtMS()
+				minAt, hasMin := t.minUnreservedHotOrColdAtMSLocked(ps)
 				if ps.l0Count > 0 {
 					for _, ent := range t.l0.PeekForPointer(ptr, 0, 0) {
 						if !hasMin || ent.Entry.AtMS < minAt {
@@ -2430,15 +2457,16 @@ func (t *Table) ListPointersErr(scope queue.ScopePath, level uint8) ([]queue.Poi
 				if ps.parked {
 					parkWake = ps.wakeAtMS
 				}
+				volProv := t.volatileProvCountLocked(ps)
 				hotIdx[ptr] = hotEntryRec{idx: len(out), coldMetaLoaded: ps.coldMetaLoaded, cancelClearedSeq: ps.cancelClearedSeq, hasMin: hasMin}
 				out = append(out, queue.PointerSummary{
 					Pointer:                 ptr,
 					MinAtMS:                 minAt,
-					HotCount:                int64(ps.hw.Len()),
+					HotCount:                t.unreservedHotLenLocked(ps),
 					L0Count:                 ps.l0Count,
 					ColdCount:               ps.coldCount,
 					ColdWheelCount:          ps.coldWheelCount,
-					InProgCount:             ps.inProgCount,
+					InProgCount:             ps.inProgCount + volProv,
 					ProvisionalCount:        ps.provisionalCount,
 					AwaitingConfirm:         ps.provisionalCount > 0,
 					ProvisionalLeaseUntilMS: ps.provisionalLeaseUntilMS,
@@ -2610,21 +2638,22 @@ func (t *Table) collectDRAMReadyAndDeltas() ([]queue.ReadyEvent, map[queue.Point
 		st.mu.Lock()
 		for ptr, ps := range st.ptrs {
 			paused := t.scopeCtrl.IsPointerPaused(ptr)
-			seqBusy := ps.sequential && ps.inProgCount > 0
+			seqBusy := ps.sequential && (ps.inProgCount > 0 || t.volatileProvCountLocked(ps) > 0)
 			suppressed := ps.parked || paused || seqBusy
 			awaiting := ps.awaitingConfirmLocked()
 			var leaseUntil int64
 			if awaiting {
 				leaseUntil = ps.provisionalLeaseUntilMS
 			}
-			if ps.isReady && !suppressed && ps.canBeReady() {
-				if minAt, hasMin := ps.minHotOrColdAtMS(); hasMin {
+			unresBacklog := t.unreservedBacklogLocked(ps)
+			if ps.isReady && !suppressed && t.canBeReadyLocked(ps) {
+				if minAt, hasMin := t.minUnreservedHotOrColdAtMSLocked(ps); hasMin {
 					idx := len(out)
 					out = append(out, queue.ReadyEvent{
 						Kind:                    queue.ReadyEventReady,
 						Pointer:                 ptr,
 						MinAtMS:                 minAt,
-						Count:                   ps.backlog(),
+						Count:                   unresBacklog,
 						Priority:                t.scopeCtrl.ResolvePriority(ptr),
 						ProvisionalCount:        ps.provisionalCount,
 						AwaitingConfirm:         awaiting,
@@ -2633,7 +2662,7 @@ func (t *Table) collectDRAMReadyAndDeltas() ([]queue.ReadyEvent, map[queue.Point
 					hotIdx[ptr] = readyHotEntryRec{
 						idx:                     idx,
 						coldMetaLoaded:          ps.coldMetaLoaded,
-						deltaBacklog:            ps.backlog(),
+						deltaBacklog:            unresBacklog,
 						provisionalCount:        ps.provisionalCount,
 						awaitingConfirm:         awaiting,
 						provisionalLeaseUntilMS: leaseUntil,
@@ -2649,7 +2678,7 @@ func (t *Table) collectDRAMReadyAndDeltas() ([]queue.ReadyEvent, map[queue.Point
 				idx:                     -1,
 				coldMetaLoaded:          ps.coldMetaLoaded,
 				suppressed:              suppressed,
-				deltaBacklog:            ps.backlog(),
+				deltaBacklog:            unresBacklog,
 				provisionalCount:        ps.provisionalCount,
 				awaitingConfirm:         awaiting,
 				provisionalLeaseUntilMS: leaseUntil,
@@ -2723,10 +2752,10 @@ func (t *Table) ReadyPointersErr() ([]queue.ReadyEvent, error) {
 			st.mu.Lock()
 			for _, ptr := range st.readyList {
 				ps := st.ptrs[ptr]
-				if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !ps.canBeReady() {
+				if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !t.canBeReadyLocked(ps) {
 					continue
 				}
-				minAt, hasMin := ps.minHotOrColdAtMS()
+				minAt, hasMin := t.minUnreservedHotOrColdAtMSLocked(ps)
 				if !hasMin {
 					continue
 				}
@@ -2739,7 +2768,7 @@ func (t *Table) ReadyPointersErr() ([]queue.ReadyEvent, error) {
 					Kind:                    queue.ReadyEventReady,
 					Pointer:                 ptr,
 					MinAtMS:                 minAt,
-					Count:                   ps.backlog(),
+					Count:                   t.unreservedBacklogLocked(ps),
 					Priority:                t.scopeCtrl.ResolvePriority(ptr),
 					ProvisionalCount:        ps.provisionalCount,
 					AwaitingConfirm:         awaiting,
@@ -3016,13 +3045,13 @@ func (t *Table) scanColdOverflowPass(
 			st := t.stripeOf(cand.Pointer)
 			st.mu.Lock()
 			if ps := st.ptrs[cand.Pointer]; ps != nil {
-				if ps.parked || (ps.sequential && ps.inProgCount > 0) {
+				if ps.parked || (ps.sequential && (ps.inProgCount > 0 || t.volatileProvCountLocked(ps) > 0)) {
 					suppressed = true
 				} else if ps.coldMetaLoaded {
 					alreadyLoaded = true
 				} else {
-					count += ps.backlog()
-					if hotMin, hasHot := ps.minHotOrColdAtMS(); hasHot && hotMin < minAt {
+					count += t.unreservedBacklogLocked(ps)
+					if hotMin, hasHot := t.minUnreservedHotOrColdAtMSLocked(ps); hasHot && hotMin < minAt {
 						minAt = hotMin
 					}
 					provCount = ps.provisionalCount
@@ -3306,10 +3335,10 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 				ptr := st.readyList[i]
 				examined++
 				ps := st.ptrs[ptr]
-				if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !ps.canBeReady() {
+				if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !t.canBeReadyLocked(ps) {
 					continue
 				}
-				minAt, hasMin := ps.minHotOrColdAtMS()
+				minAt, hasMin := t.minUnreservedHotOrColdAtMSLocked(ps)
 				if !hasMin {
 					continue
 				}
@@ -3320,7 +3349,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 						Kind:                    queue.ReadyEventReady,
 						Pointer:                 ptr,
 						MinAtMS:                 minAt,
-						Count:                   ps.backlog(),
+						Count:                   t.unreservedBacklogLocked(ps),
 						Priority:                t.scopeCtrl.ResolvePriority(ptr),
 						ProvisionalCount:        ps.provisionalCount,
 						AwaitingConfirm:         true,
@@ -3358,7 +3387,7 @@ func (t *Table) ProbeOverflowIntoHub(hub *ReadyHub, nowMS, lookaheadMS int64, ro
 					Kind:     queue.ReadyEventReady,
 					Pointer:  ptr,
 					MinAtMS:  minAt,
-					Count:    ps.backlog(),
+					Count:    t.unreservedBacklogLocked(ps),
 					Priority: t.scopeCtrl.ResolvePriority(ptr),
 					EventSeq: ps.readyEventSeq,
 				})
@@ -3679,13 +3708,13 @@ func (t *Table) SeedEvictedReadyIntoHub(hub *ReadyHub, cutoffMS int64, limit int
 				st := t.stripeOf(cand.Pointer)
 				st.mu.Lock()
 				if ps := st.ptrs[cand.Pointer]; ps != nil {
-					if ps.parked || (ps.sequential && ps.inProgCount > 0) {
+					if ps.parked || (ps.sequential && (ps.inProgCount > 0 || t.volatileProvCountLocked(ps) > 0)) {
 						suppressed = true
 					} else if ps.coldMetaLoaded {
 						alreadyLoaded = true
 					} else {
-						count += ps.backlog()
-						if hotMin, hasHot := ps.minHotOrColdAtMS(); hasHot && hotMin < minAt {
+						count += t.unreservedBacklogLocked(ps)
+						if hotMin, hasHot := t.minUnreservedHotOrColdAtMSLocked(ps); hasHot && hotMin < minAt {
 							minAt = hotMin
 						}
 						provCount = ps.provisionalCount
@@ -3942,10 +3971,10 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 					ptr := st.readyList[off]
 					examined++
 					ps := st.ptrs[ptr]
-					if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !ps.canBeReady() {
+					if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !t.canBeReadyLocked(ps) {
 						continue
 					}
-					minAt, hasMin := ps.minHotOrColdAtMS()
+					minAt, hasMin := t.minUnreservedHotOrColdAtMSLocked(ps)
 					if !hasMin {
 						continue
 					}
@@ -3974,7 +4003,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 						Kind:                    queue.ReadyEventReady,
 						Pointer:                 ptr,
 						MinAtMS:                 minAt,
-						Count:                   ps.backlog(),
+						Count:                   t.unreservedBacklogLocked(ps),
 						Priority:                t.scopeCtrl.ResolvePriority(ptr),
 						ProvisionalCount:        ps.provisionalCount,
 						AwaitingConfirm:         awaiting,
@@ -4016,9 +4045,9 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 				if ps := st.ptrs[cand.Pointer]; ps != nil {
 					hasPS = true
 					coldMetaLoaded = ps.coldMetaLoaded
-					suppressed = ps.parked || (ps.sequential && ps.inProgCount > 0)
-					deltaBacklog = ps.backlog()
-					hotMinAt, hasHotMin = ps.minHotOrColdAtMS()
+					suppressed = ps.parked || (ps.sequential && (ps.inProgCount > 0 || t.volatileProvCountLocked(ps) > 0))
+					deltaBacklog = t.unreservedBacklogLocked(ps)
+					hotMinAt, hasHotMin = t.minUnreservedHotOrColdAtMSLocked(ps)
 					provCount = ps.provisionalCount
 					provAwaiting = ps.awaitingConfirmLocked()
 					provUntilMS = ps.provisionalLeaseUntilMS
@@ -4109,10 +4138,10 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 					st.mu.Lock()
 					for _, ptr := range st.readyList {
 						ps := st.ptrs[ptr]
-						if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !ps.canBeReady() {
+						if ps == nil || !ps.isReady || ps.parked || t.scopeCtrl.IsPointerPaused(ptr) || !t.canBeReadyLocked(ps) {
 							continue
 						}
-						minAt, hasMin := ps.minHotOrColdAtMS()
+						minAt, hasMin := t.minUnreservedHotOrColdAtMSLocked(ps)
 						if !hasMin {
 							continue
 						}
@@ -4125,7 +4154,7 @@ func (t *Table) SyncReadyHubErr(hub *ReadyHub) error {
 							Kind:                    queue.ReadyEventReady,
 							Pointer:                 ptr,
 							MinAtMS:                 minAt,
-							Count:                   ps.backlog(),
+							Count:                   t.unreservedBacklogLocked(ps),
 							Priority:                t.scopeCtrl.ResolvePriority(ptr),
 							ProvisionalCount:        ps.provisionalCount,
 							AwaitingConfirm:         awaiting,
@@ -4382,7 +4411,7 @@ func (t *Table) countUnpausedResidentReady() int64 {
 		st.mu.Lock()
 		for _, ptr := range st.readyList {
 			ps := st.ptrs[ptr]
-			if ps != nil && ps.isReady && !ps.parked && !t.scopeCtrl.IsPointerPaused(ptr) && ps.canBeReady() {
+			if ps != nil && ps.isReady && !ps.parked && !t.scopeCtrl.IsPointerPaused(ptr) && t.canBeReadyLocked(ps) {
 				count++
 			}
 		}
@@ -4412,11 +4441,20 @@ type DepthStats struct {
 // that count read the cold index on each dashboard refresh.
 func (t *Table) DepthStats() DepthStats {
 	pendingFin := int64(t.PendingFinalizeCount())
+	volProv := t.prov.Len()
+	backlog := t.backlogSize.Load() - volProv
+	if backlog < 0 {
+		backlog = 0
+	}
+	hot := t.hotItemCount.Load() - volProv
+	if hot < 0 {
+		hot = 0
+	}
 	return DepthStats{
-		Backlog:         t.backlogSize.Load() + pendingFin,
-		InProgress:      t.inProgCount.Load(),
+		Backlog:         backlog + pendingFin,
+		InProgress:      t.inProgCount.Load() + volProv,
 		ParkedPointers:  t.l0.ParkedCount(),
-		Hot:             t.hotItemCount.Load(),
+		Hot:             hot,
 		L0:              t.l0ItemCount.Load(),
 		Cold:            t.coldItemCount.Load(),
 		PendingFinalize: pendingFin,

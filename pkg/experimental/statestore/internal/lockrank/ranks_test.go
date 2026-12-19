@@ -16,6 +16,7 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 		qCold      Mutex[QueueCold]
 		qTombLeaf  RWMutex[QueueTombLeaf]
 		qReady     Mutex[QueueReady]
+		qProv      Mutex[QueueProv]
 		rtAppState Mutex[RuntimeApplyState]
 		rtComWait  Mutex[RuntimeCommitWait]
 		rtUnfence  Mutex[RuntimeUnfence]
@@ -37,7 +38,8 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	qCold.Lock()
 	qTombLeaf.RLock()
 	qReady.Lock()
-	// Band 3 sits strictly below all engine and cold locks (including QueueTombLeaf and QueueReady).
+	qProv.Lock()
+	// Band 3 sits strictly below all engine and cold locks (including QueueTombLeaf, QueueReady, and QueueProv).
 	rtAppState.Lock()
 	rtComWait.Lock()
 	rtUnfence.Lock()
@@ -53,6 +55,7 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	rtUnfence.Unlock()
 	rtComWait.Unlock()
 	rtAppState.Unlock()
+	qProv.Unlock()
 	qReady.Unlock()
 	qTombLeaf.RUnlock()
 	qCold.Unlock()
@@ -128,6 +131,22 @@ func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
 		rtAppState.Lock()
 		defer rtAppState.Unlock()
 		mustPanic(t, qReady.Lock, "lock order", "QueueReady", "RuntimeApplyState")
+	})
+
+	t.Run("QueueStripe_after_QueueProv", func(t *testing.T) {
+		var qStripe Mutex[QueueStripe]
+		var qProv Mutex[QueueProv]
+		qProv.Lock()
+		defer qProv.Unlock()
+		mustPanic(t, qStripe.Lock, "lock order", "QueueStripe", "QueueProv")
+	})
+
+	t.Run("QueueInProg_after_QueueProv", func(t *testing.T) {
+		var qInProg Mutex[QueueInProg]
+		var qProv Mutex[QueueProv]
+		qProv.Lock()
+		defer qProv.Unlock()
+		mustPanic(t, qInProg.Lock, "lock order", "QueueInProg", "QueueProv")
 	})
 
 	t.Run("RuntimeApplyState_before_QueueTombLeaf", func(t *testing.T) {

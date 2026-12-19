@@ -191,6 +191,7 @@ func (t *Table) cancelSingleRef(ptr queue.PointerKey, ref JobRef) {
 	case ref.StateFlags&jobFlagInHot != 0:
 		if ps != nil {
 			if e, ok := ps.hw.DeleteByID(ref.ItemIDHash); ok {
+				t.deleteProvisionalForItemLocked(ps, ref.ItemIDHash)
 				_ = t.arena.Free(e.ArenaHandle)
 				t.hotItemCount.Add(-1)
 				t.backlogSize.Add(-1)
@@ -268,7 +269,8 @@ func (t *Table) applyCancelPointerLocked(lsn uint64, m *Mutation) error {
 	var oldDepth int64
 	if ps != nil {
 		oldDepth = ps.backlog()
-		// Drain hot HeadWindow
+		// Drain hot HeadWindow and clear any volatile provisional reservations.
+		t.deleteProvisionalsForPointerLocked(ps)
 		for {
 			e, ok := ps.hw.PopMin()
 			if !ok {
@@ -465,6 +467,7 @@ func (t *Table) applyBulkCancelLocked(lsn uint64, m *Mutation) error {
 		})
 		for _, id := range toDelHot {
 			if e, ok := ps.hw.DeleteByID(id); ok {
+				t.deleteProvisionalForItemLocked(ps, id)
 				_ = t.arena.Free(e.ArenaHandle)
 				t.hotItemCount.Add(-1)
 				t.backlogSize.Add(-1)

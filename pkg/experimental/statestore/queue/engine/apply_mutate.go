@@ -115,6 +115,9 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 					var hwDeleted bool
 					if ps != nil {
 						deletedEntry, hwDeleted = ps.hw.DeleteByID(m.ItemIDHash)
+						if hwDeleted {
+							t.deleteProvisionalForItemLocked(ps, m.ItemIDHash)
+						}
 					}
 					t.tracker.RemoveItem(m.ItemIDHash)
 					toFinalize := t.runs.OnItemRemoved(m.ItemIDHash)
@@ -720,6 +723,7 @@ func (t *Table) applyMutateItemByIDLocked(lsn uint64, m *Mutation, out *applyOut
 				return nil
 			}
 			_, _ = ps.hw.DeleteByID(m.ItemIDHash)
+			t.deleteProvisionalForItemLocked(ps, m.ItemIDHash)
 			isFin := e.Flags&queue.ItemFlagFinalize != 0
 			if m.MutateHasAtMS {
 				e.AtMS = m.AtMS
