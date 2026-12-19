@@ -409,32 +409,6 @@ func (ps *pointerState) backlog() int64 {
 	return int64(ps.hw.Len()) + ps.l0Count + ps.coldCount + ps.inTransitCount
 }
 
-func (ps *pointerState) minHotOrColdAtMS() (int64, bool) {
-	has := false
-	var best int64
-	if e, ok := ps.hw.PeekMin(); ok {
-		best = e.AtMS
-		has = true
-	}
-	if ps.coldCount > ps.coldWheelCount && ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS {
-		if !has || ps.hw.coldFloorMS < best {
-			best = ps.hw.coldFloorMS
-			has = true
-		}
-	}
-	return best, has
-}
-
-func (ps *pointerState) canBeReady() bool {
-	if ps.parked {
-		return false
-	}
-	if ps.sequential && ps.inProgCount > 0 {
-		return false
-	}
-	return ps.hw.Len() > 0 || (ps.coldCount > ps.coldWheelCount && ps.hw.coldFloorMS != coldqueue.EmptyWatermarkMS)
-}
-
 // volatileProvCountLocked returns the number of primary-local volatile
 // reservations on ps in O(1). Caller locks st.mu.
 func (t *Table) volatileProvCountLocked(ps *pointerState) int64 {

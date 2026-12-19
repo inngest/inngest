@@ -90,7 +90,16 @@
  *                          eligibility and stage pendingClaim
  *   ApplyClaim             QueueShard.Claim apply phase: re-check ~parked, head
  *                          eligibility, and sequential invariant; abort if stale
- *   ConfirmLease           QueueShard.ConfirmLease (provisional -> confirmed TTL)
+ *   VolatileProvisionalClaim Table.ClaimBatch(Provisional: true): 0-WAL primary-
+ *                          local reservation with term-tagged volatile token
+ *   ConfirmLease           Table.ConfirmLease (1-WAL OpClaim{Confirm: true}
+ *                          promoting volatile reservation head -> inprog)
+ *   ConfirmLeaseAndPark    Table.ConfirmLeaseBatch with optional Park (1-WAL
+ *                          [OpClaim{Confirm: true}, OpParkBucket])
+ *   VolatileUnclaim        Table.UnclaimAndPark without park (0-WAL release)
+ *   VolatileScavenge       Table.Scavenge on expired volatile reservation (0-WAL)
+ *   PrimaryFailover        Table.ClearVolatileProvisionals(newTerm) on fence/promotion
+ *   StaleZombieConfirm     paused/dead zombie attempts ConfirmLease with stale token
  *   ExtendLease            QueueShard.ExtendLease (requires matching leaseToken)
  *   AckLease               QueueShard.Ack (Option A: matching token succeeds
  *                          until ApplyScavenge commits; unparks pointer and
@@ -720,7 +729,6 @@ ConfirmLeaseAndPark ==
   /\ UNCHANGED tvars
   /\ ~staleClaimPending
   /\ ~scopePaused
-  /\ (~parked \/ now >= parkedUntil)
   /\ \E e \in Executors :
        /\ execLease[e].item # 0
        /\ ~execLease[e].paused
@@ -1477,7 +1485,9 @@ TakeCheckpoint ==
 CrashRestart ==
   /\ UNCHANGED tvars
   /\ ~staleClaimPending
-  /\ (seenRing # durableSeen \/ ProvSet = {})
+  /\ ~pendingClaim.active
+  /\ ~pendingScavenge.active
+  /\ ~pendingUnpark
   /\ seenRing' = durableSeen
   /\ LET m2 == [i \in Items |->
                   IF item[i].loc = "head" /\ item[i].provisional

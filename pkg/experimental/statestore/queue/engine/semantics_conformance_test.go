@@ -422,7 +422,7 @@ func (h *qsHarness) observe(action string) {
 		if parked {
 			parkedUntil = h.toTick(ps.wakeAtMS)
 		}
-		if minAt, hasMin := ps.minHotOrColdAtMS(); ps.isReady && !h.tbl.scopeCtrl.IsPointerPaused(h.ptr) && hasMin && minAt <= nowMS {
+		if minAt, hasMin := h.tbl.minUnreservedHotOrColdAtMSLocked(ps); ps.isReady && !h.tbl.scopeCtrl.IsPointerPaused(h.ptr) && hasMin && minAt <= nowMS {
 			pointerReady = true
 		}
 		provLeaseCount = int(ps.provisionalCount)
@@ -588,6 +588,8 @@ func (h *qsHarness) observe(action string) {
 		State: map[string]any{
 			"sequential":              seq,
 			"now":                     h.nowTick(),
+			"term":                    h.term,
+			"termBaseToken":           h.termBaseSpecTok,
 			"nextToken":               h.nextSpecTok,
 			"nextEnq":                 h.enqCount + 1,
 			"item":                    specItems,
@@ -1555,5 +1557,329 @@ func TestQueueSemanticsConform(t *testing.T) {
 		h.observe("CancelPointer")
 
 		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 8: Volatile provisional lifecycle across racing ParkPointer,
+	// ConfirmLease (OpClaim{Confirm: true}), VolatileUnclaim (0-WAL), and
+	// ConfirmLeaseAndPark (1-WAL [OpClaim{Confirm: true}, OpParkBucket]).
+	var volConfirmObs []qsObs
+	var volConfirmIdx int
+	t.Run("parallel_volatile_confirm_park_and_unclaim", func(t *testing.T) {
+		h := newQSHarness(t, 7004, false)
+		defer h.close()
+
+		h.observe("") // Init
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+
+		lsn0 := h.tbl.AppliedLSN()
+		_, tok1, _ := h.claimObserved(ctx, "e1", 1, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			LeaseTTLMS:  qsProvTTLMS,
+			Provisional: true,
+			ClientID:    "e1",
+		})
+		if h.tbl.AppliedLSN() != lsn0 {
+			t.Fatalf("VolatileProvisionalClaim(e1) must write 0 WAL records: LSN %d -> %d", lsn0, h.tbl.AppliedLSN())
+		}
+
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+		lsn1 := h.tbl.AppliedLSN()
+		_, tok2, _ := h.claimObserved(ctx, "e2", 2, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			LeaseTTLMS:  qsProvTTLMS,
+			Provisional: true,
+			ClientID:    "e2",
+		})
+		if h.tbl.AppliedLSN() != lsn1 {
+			t.Fatalf("VolatileProvisionalClaim(e2) must write 0 WAL records: LSN %d -> %d", lsn1, h.tbl.AppliedLSN())
+		}
+
+		// Enqueue item 3 at tick 1 so item 2 (at=0) remains strictly earliest when re-claimed.
+		h.enqueue(ctx, 1)
+		h.observe("Enqueue")
+
+		// Racing ParkPointer while e1 and e2 hold volatile reservations.
+		if err := h.tbl.ParkBucket(ctx, queue.ParkBucketReq{
+			Pointer:  h.ptr,
+			WakeAtMS: h.clk.NowMS() + qsMaxParkTTLMS,
+		}); err != nil {
+			t.Fatalf("ParkBucket: %v", err)
+		}
+		h.parkStart = h.nowTick()
+		h.observe("ParkPointer")
+
+		// e1 confirms item 1 across the park (1 WAL OpClaim{Confirm: true}).
+		lsnBeforeConf := h.tbl.AppliedLSN()
+		if err := h.tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+			ItemIDHash: h.items[0].hash,
+			LeaseToken: tok1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		}); err != nil {
+			t.Fatalf("ConfirmLease across park: %v", err)
+		}
+		if h.tbl.AppliedLSN() != lsnBeforeConf+1 {
+			t.Fatalf("ConfirmLease expected 1 WAL record, got %d -> %d", lsnBeforeConf, h.tbl.AppliedLSN())
+		}
+		h.items[0].confirmedClaims++
+		h.observe("ConfirmLease")
+		volConfirmIdx = len(h.observations) - 1
+
+		// e2 unclaims item 2 without parking (0 WAL).
+		lsnBeforeUnclaim := h.tbl.AppliedLSN()
+		if err := h.tbl.UnclaimAndPark(ctx, queue.UnclaimAndParkReq{
+			Pointer: h.ptr,
+			Items:   []queue.AckLeaseReq{{ItemIDHash: h.items[1].hash, LeaseToken: tok2}},
+		}); err != nil {
+			t.Fatalf("VolatileUnclaim: %v", err)
+		}
+		if h.tbl.AppliedLSN() != lsnBeforeUnclaim {
+			t.Fatalf("VolatileUnclaim must write 0 WAL records: %d -> %d", lsnBeforeUnclaim, h.tbl.AppliedLSN())
+		}
+		h.execs["e2"] = qsIdleExec()
+		h.observe("VolatileUnclaim")
+
+		// Wake pointer, re-claim item 2 provisionally, then atomically confirm + park in 1 WAL record.
+		if err := h.tbl.WakeGroup(ctx, queue.WakeGroupReq{Pointer: &h.ptr}); err != nil {
+			t.Fatalf("WakeGroup: %v", err)
+		}
+		h.parkStart = 0
+		h.observe("WakePointer")
+
+		_, tok2b, _ := h.claimObserved(ctx, "e2", 2, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			LeaseTTLMS:  qsProvTTLMS,
+			Provisional: true,
+			ClientID:    "e2",
+		})
+		lsnBeforeConfPark := h.tbl.AppliedLSN()
+		confResp, err := h.tbl.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{
+			Items: []queue.ConfirmLeaseReq{{
+				ItemIDHash: h.items[1].hash,
+				LeaseToken: tok2b,
+				LeaseTTLMS: qsLeaseTTLMS,
+				ClientID:   "e2",
+			}},
+			Park: &queue.ConfirmLeasePark{
+				Pointer: h.ptr,
+				TTLMS:   qsMaxParkTTLMS,
+			},
+		})
+		if err != nil || len(confResp.Results) != 1 || confResp.Results[0].Err != nil {
+			t.Fatalf("ConfirmLeaseAndPark: resp=%+v err=%v", confResp, err)
+		}
+		if h.tbl.AppliedLSN() != lsnBeforeConfPark+1 {
+			t.Fatalf("ConfirmLeaseAndPark expected 1 WAL record, got %d -> %d", lsnBeforeConfPark, h.tbl.AppliedLSN())
+		}
+		h.items[1].confirmedClaims++
+		h.parkStart = h.nowTick()
+		h.observe("ConfirmLeaseAndPark")
+
+		// Ack e1 (unparks pointer) and e2.
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash:       h.items[0].hash,
+			LeaseToken:       tok1,
+			ClientID:         "e1",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease e1: %v", err)
+		}
+		h.execs["e1"] = qsIdleExec()
+		h.parkStart = 0
+		h.observe("AckLease")
+
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash:       h.items[1].hash,
+			LeaseToken:       tok2b,
+			ClientID:         "e2",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease e2: %v", err)
+		}
+		h.execs["e2"] = qsIdleExec()
+		h.observe("AckLease")
+
+		volConfirmObs = append([]qsObs(nil), h.observations...)
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	// Scenario 9: PrimaryFailover clears volatile provisionals & rotates term tag,
+	// StaleZombieConfirm is rejected with ErrInvalidLease, and CrashRestart drops
+	// live ProvSet without losing durable items.
+	var failoverObs []qsObs
+	var staleZombieConfirmIdx int
+	t.Run("volatile_failover_zombie_confirm_and_crash_drop", func(t *testing.T) {
+		h := newQSHarness(t, 7005, false)
+		defer h.close()
+
+		h.observe("") // Init
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+
+		// Term 1: e1 claims item 1 provisionally.
+		_, tok1, _ := h.claimObserved(ctx, "e1", 1, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			LeaseTTLMS:  qsProvTTLMS,
+			Provisional: true,
+			ClientID:    "e1",
+		})
+
+		// PrimaryFailover to Term 2: clears volatile provisionals and rotates term tag.
+		h.tbl.ClearVolatileProvisionals(2)
+		h.term = 2
+		h.termBaseSpecTok = h.nextSpecTok
+		h.lastVolatileGoTok = 0
+		e1 := h.execs["e1"]
+		e1.Paused = true
+		h.execs["e1"] = e1
+		h.observe("PrimaryFailover")
+
+		// Term 2: e2 re-claims item 1 with a term-2 volatile token and confirms it.
+		_, tok2, _ := h.claimObserved(ctx, "e2", 1, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			LeaseTTLMS:  qsProvTTLMS,
+			Provisional: true,
+			ClientID:    "e2",
+		})
+		if tok2 == tok1 {
+			t.Fatalf("term 2 volatile token collided with term 1 token %#x", tok1)
+		}
+		if err := h.tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+			ItemIDHash: h.items[0].hash,
+			LeaseToken: tok2,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e2",
+		}); err != nil {
+			t.Fatalf("ConfirmLease term 2: %v", err)
+		}
+		h.items[0].confirmedClaims++
+		h.observe("ConfirmLease")
+
+		// Stale zombie e1 retries ConfirmLease with term 1 token -> must fail ErrInvalidLease.
+		if err := h.tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+			ItemIDHash: h.items[0].hash,
+			LeaseToken: tok1,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e1",
+		}); !errors.Is(err, queue.ErrInvalidLease) {
+			t.Fatalf("StaleZombieConfirm: got %v, want ErrInvalidLease", err)
+		}
+		h.execs["e1"] = qsIdleExec()
+		h.observe("StaleZombieConfirm")
+		staleZombieConfirmIdx = len(h.observations) - 1
+
+		// Ack item 1 and take checkpoint.
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash:       h.items[0].hash,
+			LeaseToken:       tok2,
+			ClientID:         "e2",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease item 1: %v", err)
+		}
+		h.execs["e2"] = qsIdleExec()
+		h.observe("AckLease")
+
+		ckpt := h.checkpoint(ctx)
+		h.observe("TakeCheckpoint")
+
+		// Enqueue item 2, claim provisionally, then CrashRestart with ProvSet # {}.
+		h.enqueue(ctx, 0)
+		h.observe("Enqueue")
+		_, _, _ = h.claimObserved(ctx, "e1", 2, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			LeaseTTLMS:  qsProvTTLMS,
+			Provisional: true,
+			ClientID:    "e1",
+		})
+
+		h.restart(ctx, ckpt)
+		if h.tbl.prov.Len() != 0 {
+			t.Fatalf("CrashRestart left %d volatile provisionals", h.tbl.prov.Len())
+		}
+		h.lastVolatileGoTok = 0
+		e1Crash := h.execs["e1"]
+		e1Crash.Paused = true
+		h.execs["e1"] = e1Crash
+		h.observe("CrashRestart")
+
+		// e2 claims item 2 cleanly after crash-drop, confirms, and acks.
+		_, tok3, _ := h.claimObserved(ctx, "e2", 2, queue.ClaimBatchReq{
+			Pointer:     h.ptr,
+			MaxItems:    1,
+			LeaseTTLMS:  qsProvTTLMS,
+			Provisional: true,
+			ClientID:    "e2",
+		})
+		if err := h.tbl.ConfirmLease(ctx, queue.ConfirmLeaseReq{
+			ItemIDHash: h.items[1].hash,
+			LeaseToken: tok3,
+			LeaseTTLMS: qsLeaseTTLMS,
+			ClientID:   "e2",
+		}); err != nil {
+			t.Fatalf("ConfirmLease item 2 after crash: %v", err)
+		}
+		h.items[1].confirmedClaims++
+		h.observe("ConfirmLease")
+
+		if err := h.tbl.AckLease(ctx, queue.AckLeaseReq{
+			ItemIDHash:       h.items[1].hash,
+			LeaseToken:       tok3,
+			ClientID:         "e2",
+			IdempotencyTTLMS: 60_000,
+		}); err != nil {
+			t.Fatalf("AckLease item 2: %v", err)
+		}
+		h.execs["e2"] = qsIdleExec()
+		h.observe("AckLease")
+
+		failoverObs = append([]qsObs(nil), h.observations...)
+		requireQueueSemanticsConform(t, everystateBin, t.Name(), h.observations)
+	})
+
+	t.Run("volatile_negative_controls", func(t *testing.T) {
+		cloneQSObs := func(src []qsObs) []qsObs {
+			raw, err := json.Marshal(src)
+			if err != nil {
+				t.Fatalf("marshal clone: %v", err)
+			}
+			var out []qsObs
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatalf("unmarshal clone: %v", err)
+			}
+			return out
+		}
+		assertRejected := func(t *testing.T, name string, mut []qsObs) {
+			t.Helper()
+			tracePath := writeQueueTrace(t, name, mut)
+			out, err := runQueueConform(t, everystateBin, "QueueSemantics.tla", "QueueSemantics_Conformance.cfg", tracePath, qsConformHiddenSteps)
+			if err == nil {
+				t.Fatalf("negative control %s unexpectedly PASSED everystate conform!\n%s", name, out)
+			}
+		}
+
+		t.Run("stale_zombie_confirm_collision", func(t *testing.T) {
+			mut := cloneQSObs(failoverObs[:staleZombieConfirmIdx+1])
+			mut[staleZombieConfirmIdx].State["staleMutationOccurred"] = true
+			assertRejected(t, "qs_mut_stale_zombie_confirm", mut)
+		})
+
+		t.Run("provisional_lease_conservation_inprog_with_provisional", func(t *testing.T) {
+			mut := cloneQSObs(volConfirmObs[:volConfirmIdx+1])
+			last := &mut[volConfirmIdx]
+			items := last.State["item"].([]any)
+			it0 := items[0].(map[string]any)
+			it0["provisional"] = true
+			last.State["provLeaseCount"] = 2
+			assertRejected(t, "qs_mut_prov_conservation", mut)
+		})
 	})
 }
