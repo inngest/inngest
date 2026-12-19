@@ -183,22 +183,23 @@ func mapShardLogErr(err error, postStage bool) error {
 
 // Stage implements Log by delegating to the bound shard.Log.
 func (a *ShardLogAdapter) Stage(payload []byte) (Staged, error) {
-	return a.stage(payload, false, nil)
+	return a.stage(payload, false, nil, nil)
 }
 
 // StageBypassAdmission implements bypassAdmissionLog by delegating to
 // shard.Runtime.StageBypassAdmission inside WithEngine so non-growth drain,
 // ack, cancel, delete, and maintenance writes proceed under admission shedding.
 func (a *ShardLogAdapter) StageBypassAdmission(payload []byte) (Staged, error) {
-	return a.stage(payload, true, nil)
+	return a.stage(payload, true, nil, nil)
 }
 
 // stageWithHook runs onStaged under the shard stageMu read lock, so a
 // truncate or a control record cannot pass the LSN before the record is in
-// the overlay.  the runtime keeps the payload for replication after Finish,
-// so it gets a copy and the overlay buffer can go back to its pool.
-func (a *ShardLogAdapter) stageWithHook(payload []byte, bypassAdmission bool, onStaged func(lsn uint64) bool) (Staged, error) {
-	return a.stage(payload, bypassAdmission, onStaged)
+// the overlay.  the runtime calls onLSN under the WAL lock.  the runtime keeps
+// the payload for replication after Finish, so it gets a copy and the overlay
+// buffer can go back to its pool.
+func (a *ShardLogAdapter) stageWithHook(payload []byte, bypassAdmission bool, onLSN func(lsn uint64), onStaged func(lsn uint64) bool) (Staged, error) {
+	return a.stage(payload, bypassAdmission, onLSN, onStaged)
 }
 
 // wakeApplier starts an apply pass on the bound runtime.
@@ -208,7 +209,7 @@ func (a *ShardLogAdapter) wakeApplier() {
 	}
 }
 
-func (a *ShardLogAdapter) stage(payload []byte, bypassAdmission bool, onStaged func(lsn uint64) bool) (Staged, error) {
+func (a *ShardLogAdapter) stage(payload []byte, bypassAdmission bool, onLSN func(lsn uint64), onStaged func(lsn uint64) bool) (Staged, error) {
 	lp := a.log.Load()
 	if lp == nil || *lp == nil {
 		return Staged{}, queue.ErrFenced
@@ -246,12 +247,7 @@ func (a *ShardLogAdapter) stage(payload []byte, bypassAdmission bool, onStaged f
 					}
 					return nil
 				}
-				owned := bytes.Clone(payload)
-				if bypassAdmission {
-					st, stageErr = rt.StageWithHookBypassAdmission(owned, hook)
-				} else {
-					st, stageErr = rt.StageWithHook(owned, hook)
-				}
+				st, stageErr = rt.StageWithLSNHook(bytes.Clone(payload), bypassAdmission, onLSN, hook)
 			case bypassAdmission:
 				st, stageErr = rt.StageBypassAdmission(payload)
 			default:
@@ -274,6 +270,11 @@ func (a *ShardLogAdapter) stage(payload []byte, bypassAdmission bool, onStaged f
 		st  shard.Staged
 		err error
 	)
+	// a log that is not a runtime has no hook.  the stage takes its bound now
+	// and stays in flight until the insert below, so apply cannot pass its LSN.
+	if onLSN != nil {
+		onLSN(0)
+	}
 	b, ok := (*lp).(interface {
 		StageBypassAdmission(payload []byte) (shard.Staged, error)
 	})
@@ -285,8 +286,6 @@ func (a *ShardLogAdapter) stage(payload []byte, bypassAdmission bool, onStaged f
 	if err != nil {
 		return Staged{}, mapShardLogErr(err, false)
 	}
-	// a log that is not a runtime has no hook.  the stage stays in flight
-	// until this insert, so apply cannot pass its LSN.
 	if onStaged != nil {
 		onStaged(st.ID.LSN)
 	}

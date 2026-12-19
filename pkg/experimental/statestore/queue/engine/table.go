@@ -926,10 +926,13 @@ type Table struct {
 	// the overlay.  Cancel, the reconcile AddMissing stage and Truncate
 	// write-lock it, so no other record gets an LSN in their window.
 	qmu lockrank.RWMutex[lockrank.QueueOrder]
-	// omu guards overlayHead, overlayTail, pendingCancels and stageFloors.
-	// apply takes records out of the overlay under it, and the stage hook
-	// puts them in under it.
+	// omu guards overlayHead, overlayTail and pendingCancels.  apply takes
+	// records out of the overlay under it, and the stage hook puts them in
+	// under it.
 	omu lockrank.Mutex[lockrank.QueueOverlay]
+	// floorMu guards stageFloors.  it locks no other lock.  the WAL locks it
+	// under its own lock when it gives a stage its LSN, so it must stay short.
+	floorMu sync.Mutex
 
 	// pendingColdOps defers ColdQueueStore block drops and ColdIndex group
 	// dirty-mark scans generated under cmu (applyCancelPointerLocked /
@@ -1119,14 +1122,15 @@ type Table struct {
 	pendingCancelN atomic.Int64
 	overlayTail    *overlayRec
 	overlayUsed    atomic.Int64
-	// stageFloors has the lower bound of each stage that has the order lock
-	// and is not in the overlay yet, in ascending order.  apply does not pass
-	// the lowest bound, because that stage can still get the next LSN.
+	// stageFloors has the lower bound of each stage that can have an LSN and
+	// is not in the overlay yet, in ascending order.  apply does not pass the
+	// lowest bound.  a stage through LocalLog or a runtime adds its bound when
+	// it gets its LSN, and other stages add it before Stage.
 	stageFloors []stageFloor
 	// stageFloorMin is the lowest bound in stageFloors, or math.MaxUint64.
 	stageFloorMin atomic.Uint64
 	// stageExit wakes callers of waitStagesBelow when a stage leaves
-	// stageFloors.
+	// stageFloors.  it uses omu.
 	stageExit *sync.Cond
 
 	// Linearizability barrier for WakeGroup's zero-WAL fast path:

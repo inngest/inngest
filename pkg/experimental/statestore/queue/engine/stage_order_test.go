@@ -501,3 +501,94 @@ func testShardLateHookBlocksApply(t *testing.T, deferApply bool) {
 		require.NoError(t, err, id)
 	}
 }
+
+// a stage that waits before the log gives its LSN must not stop apply of the
+// LSNs that later stages get first.  that stage gets an LSN above them, so
+// the later Enqueue must apply and return while the first stage waits.
+func TestStageOrder_WaitBeforeLSNDoesNotBlockApply(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		withWAL    bool
+		deferApply bool
+		localLog   bool
+	}{
+		{name: "shard_wal_defer_apply", withWAL: true, deferApply: true},
+		{name: "shard_wal_sync_apply", withWAL: true},
+		{name: "shard_no_wal", deferApply: true},
+		{name: "local_log", localLog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_200_000, 0))
+			var tbl *Table
+			if tc.localLog {
+				tbl, _, _, _, _ = newTestTable(t, func(o *TableOptions) {
+					o.Clock = clk
+				})
+			} else {
+				opts := ShardOptions{
+					ShardID:    72,
+					VShard:     72,
+					Clock:      clk,
+					Term:       1,
+					DeferApply: tc.deferApply,
+				}
+				if tc.withWAL {
+					w, err := wal.Open(sim.NewSimFS(sim.NewRand(7003)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+					require.NoError(t, err)
+					t.Cleanup(func() { _ = w.Close() })
+					opts.WAL = w
+				}
+				sh, err := OpenShard(ctx, opts)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = sh.Close() })
+				tbl = sh.Table()
+			}
+			now := clk.NowMS()
+			enqueue := func(id string) (uint64, error) {
+				resp, err := tbl.Enqueue(ctx, queue.EnqueueReq{
+					Pointer: makePtr(43, 430, 1),
+					ItemID:  []byte(id),
+					GroupID: makeGroupIDWithTS(now, 1),
+					AtMS:    now,
+					Payload: []byte("p"),
+				})
+				return resp.LSN, err
+			}
+			_, err := enqueue("warm")
+			require.NoError(t, err)
+
+			paused, release := pauseFirstStageBeforeLog(t)
+			firstErr := make(chan error, 1)
+			go func() {
+				_, err := enqueue("waits-before-lsn")
+				firstErr <- err
+			}()
+			<-paused
+
+			type result struct {
+				lsn uint64
+				err error
+			}
+			second := make(chan result, 1)
+			go func() {
+				lsn, err := enqueue("gets-lsn-first")
+				second <- result{lsn: lsn, err: err}
+			}()
+			select {
+			case res := <-second:
+				require.NoError(t, res.err)
+				require.GreaterOrEqual(t, tbl.AppliedLSN(), res.lsn)
+			case <-time.After(5 * time.Second):
+				release()
+				t.Fatalf("an Enqueue did not return while a stage waited before its LSN: applied=%d committed=%d overlay=%v floor=%d", tbl.AppliedLSN(), tbl.committed.Load(), overlayLSNs(tbl), tbl.stageFloorMin.Load())
+			}
+			release()
+			require.NoError(t, <-firstErr)
+			for _, id := range []string{"waits-before-lsn", "gets-lsn-first"} {
+				_, err := tbl.GetItem(ctx, queue.HashItemID([]byte(id)))
+				require.NoError(t, err, id)
+			}
+		})
+	}
+}

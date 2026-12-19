@@ -13,9 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// a stage that waits before its WAL append stops apply below it.  a caller
-// that waits in Finish for a later record must not make the applier run again
-// and again until the stage finishes, which uses CPU for no progress.
+// a stage that waits between its WAL append and its hook stops apply below
+// its LSN.  a caller that waits in Finish for a later record must not make the
+// applier run again and again until the stage finishes, which uses CPU for no
+// progress.
 func TestStageOrder_GapDoesNotSpinApply(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_200_000, 0))
@@ -55,7 +56,7 @@ func TestStageOrder_GapDoesNotSpinApply(t *testing.T) {
 	var passes, trails atomic.Int64
 	var counting atomic.Bool
 	sim.SetPointHook(func(point string) {
-		if point == "queue.stage.before_log" && armed.CompareAndSwap(true, false) {
+		if point == "shard.stage.before_hook" && armed.CompareAndSwap(true, false) {
 			close(paused)
 			<-release
 		}

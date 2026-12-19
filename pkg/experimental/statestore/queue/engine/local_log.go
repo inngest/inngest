@@ -89,12 +89,13 @@ var _ stageHookLog = (*LocalLog)(nil)
 
 // Stage appends payload and assigns the next monotonic LSN under QueueStage.
 func (l *LocalLog) Stage(payload []byte) (Staged, error) {
-	return l.stageWithHook(payload, false, nil)
+	return l.stageWithHook(payload, false, nil, nil)
 }
 
 // stageWithHook runs onStaged before it unlocks stageMu, so TruncateTo cannot
-// drop the LSN before the record is in the overlay.
-func (l *LocalLog) stageWithHook(payload []byte, _ bool, onStaged func(lsn uint64) bool) (Staged, error) {
+// drop the LSN before the record is in the overlay.  it calls onLSN under mu
+// when it gives the LSN.
+func (l *LocalLog) stageWithHook(payload []byte, _ bool, onLSN func(lsn uint64), onStaged func(lsn uint64) bool) (Staged, error) {
 	l.stageMu.Lock()
 	defer l.stageMu.Unlock()
 
@@ -106,6 +107,9 @@ func (l *LocalLog) stageWithHook(payload []byte, _ bool, onStaged func(lsn uint6
 	}
 	l.nextLSN++
 	lsn := l.nextLSN
+	if onLSN != nil {
+		onLSN(lsn)
+	}
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
 	l.records = append(l.records, LocalWALRecord{LSN: lsn, Payload: cp})

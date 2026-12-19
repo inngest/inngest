@@ -1694,7 +1694,7 @@ func (w *WAL) AppendStagedSync(rec Record, forceSync bool) (StagedAppend, error)
 // blocking on disk Fdatasync.  callers with shard/sprig locks should release
 // them before calling WaitDurable(sa).
 func (w *WAL) AppendStaged(rec Record, forceSync bool) (StagedAppend, error) {
-	return w.appendStaged(rec, forceSync, false)
+	return w.appendStaged(rec, forceSync, false, nil)
 }
 
 // AppendStagedAutoCommit stages a standalone record and requests a commit
@@ -1705,10 +1705,21 @@ func (w *WAL) AppendStagedAutoCommit(rec Record, forceSync bool) (StagedAppend, 
 	if rec.Type == RecShardReset || rec.Type == RecShardTruncate {
 		return StagedAppend{}, fmt.Errorf("%w: cannot auto-commit a shard reset or truncate", ErrInvalidRecord)
 	}
-	return w.appendStaged(rec, forceSync, true)
+	return w.appendStaged(rec, forceSync, true, nil)
 }
 
-func (w *WAL) appendStaged(rec Record, forceSync, autoCommit bool) (StagedAppend, error) {
+// AppendStagedWithLSNHook is AppendStaged, or AppendStagedAutoCommit when
+// autoCommit is true, that calls onLSN with the LSN of rec under w.mu.  onLSN
+// runs after every check passed, so the append cannot fail after it, and
+// before a later record can get an LSN.  onLSN must not block or call w.
+func (w *WAL) AppendStagedWithLSNHook(rec Record, forceSync, autoCommit bool, onLSN func(lsn uint64)) (StagedAppend, error) {
+	if autoCommit && (rec.Type == RecShardReset || rec.Type == RecShardTruncate) {
+		return StagedAppend{}, fmt.Errorf("%w: cannot auto-commit a shard reset or truncate", ErrInvalidRecord)
+	}
+	return w.appendStaged(rec, forceSync, autoCommit, onLSN)
+}
+
+func (w *WAL) appendStaged(rec Record, forceSync, autoCommit bool, onLSN func(lsn uint64)) (StagedAppend, error) {
 	var (
 		clonedPayload  []byte
 		pooledBuf      *[]byte
@@ -1726,14 +1737,14 @@ func (w *WAL) appendStaged(rec Record, forceSync, autoCommit bool) (StagedAppend
 		}
 	}
 
-	sa, err := w.appendStagedWithPrecomputed(&rec, forceSync, autoCommit, false, clonedPayload, pooledBuf, payloadHash, hasPrecomputed)
+	sa, err := w.appendStagedWithPrecomputed(&rec, forceSync, autoCommit, false, clonedPayload, pooledBuf, payloadHash, hasPrecomputed, onLSN)
 	if err != nil && pooledBuf != nil {
 		putWALBuf(pooledBuf)
 	}
 	return sa, err
 }
 
-func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync, autoCommit, checkTruncateCommit bool, clonedPayload []byte, pooledBuf *[]byte, payloadHash uint64, hasPrecomputed bool) (StagedAppend, error) {
+func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync, autoCommit, checkTruncateCommit bool, clonedPayload []byte, pooledBuf *[]byte, payloadHash uint64, hasPrecomputed bool, onLSN func(lsn uint64)) (StagedAppend, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -1895,6 +1906,9 @@ func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync, autoCommit, ch
 		}
 		w.pendingAutoCommits[r.ShardID] = r.LSN
 		sa.waitForBatch = true
+	}
+	if onLSN != nil {
+		onLSN(r.LSN)
 	}
 	return sa, nil
 }
@@ -2360,7 +2374,7 @@ func (w *WAL) AppendShardTruncate(shardID uint32, targetTerm, targetLSN, targetH
 		LSN:        targetLSN,
 		PrefixHash: targetHash,
 	}
-	sa, err := w.appendStagedWithPrecomputed(&truncRec, true, false, true, nil, nil, 0, false)
+	sa, err := w.appendStagedWithPrecomputed(&truncRec, true, false, true, nil, nil, 0, false, nil)
 	if err != nil {
 		return err
 	}

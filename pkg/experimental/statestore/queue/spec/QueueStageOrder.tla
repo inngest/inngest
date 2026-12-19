@@ -17,6 +17,11 @@
  *     WAL append.  lb is a WAL LSN read before the append, so the stage gets
  *     an LSN above lb.  Enqueue and Move read lastLSN (through) and
  *     pendingCancels under the shared lock.
+ *   - with FloorAtAssign the gap guard and the trailing advance use a bound
+ *     that the stage takes in its WAL append step, under the WAL lock, one
+ *     below its LSN.  a stage that waits for the WAL lock then stops no
+ *     apply.  the bound must go in before the WAL lock is released, or the
+ *     next LSN can commit and apply first (BugFloorAfterWALUnlock).
  *   - shard.Runtime.StageWithHook appends to the WAL, which gives the LSN.
  *     then the hook, in one step under the overlay lock, inserts the record
  *     into the overlay in LSN order, sets the LSN of the stager's pending
@@ -98,11 +103,16 @@
  * out of scope, with the rule Go must follow
  *   - LocalLog.stageWithHook (local_log.go) calls the hook before it
  *     unlocks l.stageMu, so LocalLog is a stricter case of this model, with
- *     one stage between append and hook at a time.  a log with no hook
+ *     one stage between append and hook at a time.  it calls onLSN under
+ *     l.mu when it gives the LSN.  a log with no hook
  *     (any Log other than LocalLog and ShardLogAdapter) keeps the stager in
  *     the in-flight set and keeps the order lock until its overlay insert,
  *     which is the Hook step of this model run after the stage returns
- *     (stageOrderedWithAdmission, overlay.go).  LocalLog.truncateToImpl
+ *     (stageOrderedWithAdmission, overlay.go).  such a log, and a
+ *     ShardLogAdapter bound to a shard.Log that is not a runtime, use the
+ *     bound at the lock (FloorAtAssign FALSE).  a runtime with no WAL takes
+ *     the bound stagedLSN right before stagedLSN.Add, which is a lock bound
+ *     with no wait between it and the append.  LocalLog.truncateToImpl
  *     calls Table.Truncate after it unlocks l.stageMu, so truncateImpl
  *     takes qmu exclusive and then omu.  VERIFIED.
  *   - follower addReplicated (overlay.go) inserts at the tail under cmu and
@@ -156,6 +166,9 @@
  *   seenA            applied LSN that the DropMissing record carries
  *   lsn, sep         LSN and ep the WAL gave the stager's record
  *   lb               lower bound the stager entered the in-flight set with
+ *                    (FloorAtAssign FALSE).  with FloorAtAssign the bound is
+ *                    lsn - 1 (Bound).  Table.stageFloors under
+ *                    Table.floorMu has the bound of each Floored stage
  *   kc               commit LSN a hook reads for its wake (only with
  *                    BugKickStaleCommit)
  *   miss             TRUE if an enq read missed a cancel below its LSN
@@ -202,9 +215,11 @@
  *                    through = lastLSN and pendingCancelsHit before the
  *                    tombstone check.  stageOrderedWithAdmission calls
  *                    enterStage, which enters the in-flight set
- *                    (Table.stageFloors) under omu with lb = lastLSN.
+ *                    (Table.stageFloors) with lb = lastLSN.
  *                    lastLSN is at or below Len(wal), so Go has a lower lb
- *                    than the model and its guard stops earlier.  VERIFIED
+ *                    than the model and its guard stops earlier.  this is
+ *                    the path for a log with no hook.  a hooked stage
+ *                    takes no bound here when FloorAtAssign.  VERIFIED
  *   DropConfirm      reconcileDropMissing final re-check under cmu and st.mu
  *                    (apply_reconcile.go:1166-1184).  it reads seen and keeps
  *                    st.mu locked.  the first check (:1130-1144) and the cold
@@ -215,15 +230,22 @@
  *                    (apply_reconcile.go:1202).  VERIFIED
  *   DropDone         finishReconcileRecord returns after waitOverlayOutcome
  *                    (apply_reconcile.go:1536).  VERIFIED
- *   WALAppend        shard.Runtime.stageWithHook AppendStagedSync gives the LSN
- *                    under stageMu.RLock (runtime_stage.go:126, 219-224).
- *                    AddMissing scans the overlay first in the same step.
- *                    VERIFIED
+ *   WALAppend        shard.Runtime.stageWithHook calls
+ *                    WAL.AppendStagedWithLSNHook, which gives the LSN under
+ *                    stageMu.RLock (runtime_stage.go).  AddMissing scans the
+ *                    overlay first in the same step.  with FloorAtAssign,
+ *                    ShardLogAdapter.stage passes onLSN to
+ *                    Runtime.StageWithLSNHook, and the WAL calls it under w.mu
+ *                    after appendStagedWithPrecomputed picks the LSN and every
+ *                    check passed.  onLSN is the closure in
+ *                    stageOrderedWithAdmission that calls addStageFloor with
+ *                    lsn - 1 under Table.floorMu.  VERIFIED
+ *   FloorAfterUnlock BugFloorAfterWALUnlock only.  Go has no such step
  *   GiveUp           the stage returns an error.  stageOrderedWithAdmission
- *                    calls leaveStageLocked under omu, wakes the applier if
- *                    applyHasWorkLocked, and marks the pending entry
- *                    unassigned.  the caller deletes the entry
- *                    (table_ops.go).  VERIFIED
+ *                    calls leaveStageLocked under omu if the stage has a
+ *                    bound, wakes the applier if applyHasWorkLocked, and
+ *                    marks the pending entry unassigned.  the caller deletes
+ *                    the entry (table_ops.go).  VERIFIED
  *   Hook             onStaged under stageMu.RLock (runtime_stage.go
  *                    stageWithHook).  hooks of two stages run in any order.
  *                    ShardLogAdapter.stage passes a hook that calls
@@ -242,10 +264,11 @@
  *   DrainPop         drainCommittedWithModeLocked takes the head
  *                    (applyForceOne) or every overlay record at or below
  *                    limit = min(target, stageFloorMin), checked for each
- *                    record, under omu.  it prunes pendingCancels at or below
- *                    appliedLSN at each pop under omu.  readers skip entries
- *                    at or below appliedLSN, so the set they see is the
- *                    model's set.  VERIFIED
+ *                    record, under omu.  stageFloorMin is the lowest Bound
+ *                    of the Floored stages.  it prunes pendingCancels at or
+ *                    below appliedLSN at each pop under omu.  readers skip
+ *                    entries at or below appliedLSN, so the set they see is
+ *                    the model's set.  VERIFIED
  *   DrainApply       drainCommittedWithModeLocked applies the first popped
  *                    record and stores appliedLSN (overlay.go:1493-1495).  an
  *                    enq apply deletes the pendingEnqueues entry if its LSN is
@@ -308,6 +331,11 @@
  *                       uses this check
  *   ApplyRetry          an apply error can put the popped records back at the
  *                       overlay head
+ *   FloorAtAssign       TRUE is the Go code for LocalLog and a ShardLogAdapter
+ *                       bound to a runtime.  a stage takes its bound, one
+ *                       below its LSN, in its WAL append step, and keeps it
+ *                       until its hook.  FALSE is the bound at the lock,
+ *                       which the Go code keeps for a log with no hook
  *
  * rules for the Phase 2 Go code.  each rule names the cfg that fails
  * without it.
@@ -318,7 +346,9 @@
  *   3. a stager enters the in-flight set with lb before its WAL append.  the
  *      drain pops a record only if it is at or below every lb in flight, and
  *      checks each popped record, not only the head.  BugNoGapGuard,
- *      BugDrainGuardHeadOnly, DesignCountGuardStarves
+ *      BugDrainGuardHeadOnly, DesignCountGuardStarves.  with FloorAtAssign
+ *      the bound goes in under the WAL lock in the step that gives the LSN,
+ *      before any later LSN exists.  BugFloorAfterWALUnlock
  *   4. the hook cannot fail.  BugFallibleHook
  *   5. the hook inserts the record, sets the LSN of the pending entry, adds a
  *      cancel to pendingCancels and leaves the in-flight set in one critical
@@ -394,6 +424,15 @@
  *                                           check at DropMissing apply
  *   QueueStageOrder_ExactLiveCheck.cfg      the Go code.  exact AddMissing
  *                                           and the live check, two stripes
+ *   QueueStageOrder_FloorAtAssign.cfg       QueueStageOrder.cfg with the
+ *                                           bound taken at the WAL append
+ *   QueueStageOrder_FloorAtAssignLiveness.cfg
+ *                                           the same, GapWaitTerminates
+ *   QueueStageOrder_FloorAtAssignThreeStagers.cfg
+ *                                           the same, three stagers
+ *   QueueStageOrder_ExactLiveCheckFloorAtAssign.cfg
+ *                                           ExactLiveCheck with the bound
+ *                                           taken at the WAL append
  *   QueueStageOrder_Design<Name>.cfg        a design choice that fails
  *   QueueStageOrder_Bug<Name>.cfg           one Bug constant TRUE
  * the header of each cfg has its command.  a cfg that must fail has an
@@ -445,13 +484,16 @@ CONSTANTS
   BugNoExitKick,                 \* a hook or a failed stage does not wake the applier
   BugKickStaleCommit,            \* the hook decides its wake from a commit LSN read before the hook
   BugDropSeenAtStage,            \* DropMissing reads seen after the re-check unlocked cmu
-  BugTruncateClearsUnassigned    \* truncate drops pending entries that have no LSN yet
+  BugTruncateClearsUnassigned,   \* truncate drops pending entries that have no LSN yet
+  FloorAtAssign,                 \* a stage takes its bound when the WAL gives its LSN, not at its lock
+  BugFloorAfterWALUnlock         \* with FloorAtAssign, the bound goes in after the WAL lock is released
 
 ASSUME NumStagers \in Nat \ {0}
 ASSUME Ops \subseteq {"enq", "move", "ack", "cancel", "claim", "addmissing", "dropmissing"}
 ASSUME Keys \subseteq Nat \ {0}
 ASSUME NumStripes \in Nat \ {0}
 ASSUME DropReserve \in Nat
+ASSUME BugFloorAfterWALUnlock => FloorAtAssign
 
 \* the workers stage queue records.  Recon is the reconcile pass.  it stages
 \* DropMissing records one at a time, like ReconcileRunTracker under recon.mu.
@@ -472,7 +514,8 @@ None == 0
 NoKey == 0
 Removals == {"ack", "cancel"}
 \* stager steps that have a stage in progress.
-MidStage == {"registered", "confirmed", "locked", "appended", "exited", "hooked"}
+MidStage == {"registered", "confirmed", "locked", "assigned", "appended", "exited",
+             "hooked"}
 
 VARIABLES
   wal, ep, commitLSN, appliedLSN, overlay, popped, lastLSN, pendingCancels,
@@ -505,7 +548,15 @@ Lockless(o) == o = "ack" /\ BugAckSkipsOrderLock
 InFlight == {s \in Stagers : pc[s] \in {"locked", "appended"}}
 \* stages inside shard stageMu.RLock between the WAL append and the end of
 \* the hook.
-Unhooked == {s \in Stagers : pc[s] \in {"appended", "exited"}}
+Unhooked == {s \in Stagers : pc[s] \in {"assigned", "appended", "exited"}}
+\* the stages whose bound stops the gap guard and the trailing advance, and
+\* that bound.  with FloorAtAssign a stage has a bound only from its WAL
+\* append to its hook, and the bound is one below its LSN.  a stage that
+\* waits before its WAL append then stops no apply, because the WAL gives
+\* it an LSN above every LSN that exists.
+Floored == IF FloorAtAssign THEN {s \in Stagers : pc[s] = "appended"}
+                            ELSE InFlight
+Bound(s) == IF FloorAtAssign THEN lsn[s] - 1 ELSE lb[s]
 
 \* apply of the record r at LSN l to the job state.  the same step is the
 \* reference fold.  jst is the stripe of the job's pointer, which the run
@@ -580,7 +631,7 @@ PendingEnq(k, x) == \E e \in pend : e.t = "enq" /\ e.k = k /\ e.x = x
 \* until its stage returns, which is after the hook.
 StripeLocked(x) ==
   /\ ~BugDropMissingNoRecheck
-  /\ pc[Recon] \in {"confirmed", "locked", "appended", "exited"}
+  /\ pc[Recon] \in {"confirmed", "locked", "assigned", "appended", "exited"}
   /\ stp[Recon] = x
 
 \* the overlay head is committed.  the applier has work.
@@ -777,7 +828,9 @@ DropLock(s) ==
 
 \* the WAL gives the next LSN.  AddMissing scans in the same step.  with
 \* BugPruneUnderSharedLock an enq writes back the pendingCancels copy it read
-\* at its lock, minus the entries at or below the appliedLSN it read.
+\* at its lock, minus the entries at or below the appliedLSN it read.  with
+\* FloorAtAssign the stage takes its bound in this step, under the WAL lock.
+\* with BugFloorAfterWALUnlock it takes the bound in FloorAfterUnlock.
 WALAppend(s) ==
   /\ pc[s] = "locked"
   /\ Len(wal) < Cap(op[s])
@@ -788,7 +841,8 @@ WALAppend(s) ==
                              seen |-> seenA[s]])
      /\ lsn' = [lsn EXCEPT ![s] = l]
      /\ sep' = [sep EXCEPT ![s] = ep]
-     /\ pc' = [pc EXCEPT ![s] = "appended"]
+     /\ pc' = [pc EXCEPT ![s] = IF BugFloorAfterWALUnlock THEN "assigned"
+                                                        ELSE "appended"]
      /\ kc' = [kc EXCEPT ![s] = IF BugKickStaleCommit THEN commitLSN ELSE 0]
      /\ enqBad' = (enqBad \/ (op[s] \in EnqLike /\
                      (miss[s] \/ CancelLSNs(lb[s] + 1, Len(wal)) # {})))
@@ -809,13 +863,14 @@ WALAppend(s) ==
 \* the stage stops without a WAL record.  the stager deletes its pending
 \* entry.  a stager that leaves the in-flight set wakes the applier if the
 \* overlay head is committed, because the gap guard can have stopped a pass
-\* on its lb.
+\* on its lb.  with FloorAtAssign the stage has no bound yet and wakes no
+\* applier.
 GiveUp(s) ==
   /\ pc[s] \in {"registered", "confirmed", "locked"}
   /\ \/ Len(wal) >= Cap(op[s])
      \/ op[s] = "addmissing" /\ pc[s] = "locked" /\ ~AddMissingScanOK(s)
   /\ pend' = DropOwnPend(s)
-  /\ wake' = IF pc[s] = "locked" /\ ~BugNoExitKick
+  /\ wake' = IF pc[s] = "locked" /\ ~FloorAtAssign /\ ~BugNoExitKick
              THEN wake \/ HeadCommittedIn(overlay, commitLSN)
              ELSE wake
   /\ Unlock(s)
@@ -844,6 +899,16 @@ DropDone(s) ==
      ELSE lsn[s] <= appliedLSN \/ wal[lsn[s]].ep # sep[s]
   /\ ResetStager(s)
   /\ UNCHANGED <<wal, ep, commitLSN, truncs, tableVars, lockVars, drainVars,
+                 arenaVars, ghostVars>>
+
+\* BugFloorAfterWALUnlock.  the WAL lock is released and the stage takes
+\* its bound now.  another stage can get the next LSN, run its hook and
+\* commit before this step.
+FloorAfterUnlock(s) ==
+  /\ pc[s] = "assigned"
+  /\ pc' = [pc EXCEPT ![s] = "appended"]
+  /\ UNCHANGED <<wal, ep, commitLSN, truncs, tableVars, lockVars, op, key, lsn,
+                 sep, lb, miss, snapPC, snapAppl, stp, seenA, kc, drainVars,
                  arenaVars, ghostVars>>
 
 \* the hook inserts the record into the overlay in LSN order.  a hook for an
@@ -960,7 +1025,7 @@ Commit ==
 GapBlocks(h) ==
   /\ ~BugNoGapGuard
   /\ IF LowerBoundGapGuard
-     THEN \E s \in InFlight : h > lb[s]
+     THEN \E s \in Floored : h > Bound(s)
      ELSE InFlight # {} /\ h > appliedLSN + 1
 
 \* the applier takes the wake token and starts a pass.
@@ -1043,10 +1108,11 @@ DrainRequeue ==
                  appliedLSN, pend, lockVars, stagerVars, dcap, arenaVars,
                  ghostVars>>
 
-\* the cap of the trailing advance.  it is the lowest lb in flight and one
-\* below the overlay head.  Go must read both under the overlay lock.
+\* the cap of the trailing advance.  it is the lowest bound of the Floored
+\* stages and one below the overlay head.  Go must read both under the
+\* overlay lock.
 TrailCap ==
-  LET lbs == {lb[s] : s \in InFlight}
+  LET lbs == {Bound(s) : s \in Floored}
       ovs == IF BugTrailIgnoresOverlay THEN {} ELSE {l - 1 : l \in overlay}
   IN Min(lbs \cup ovs \cup {WALCap})
 
@@ -1121,7 +1187,7 @@ SetArenaCap ==
 
 StagerStep(s) ==
   \/ Lock(s) \/ WALAppend(s) \/ GiveUp(s) \/ Hook(s) \/ StageReturn(s)
-  \/ DropLock(s) \/ DropDone(s)
+  \/ DropLock(s) \/ DropDone(s) \/ FloorAfterUnlock(s)
 
 Next ==
   \/ \E s \in Workers, o \in StageOps \cap PendOps, k \in Keys :

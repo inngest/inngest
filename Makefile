@@ -214,6 +214,10 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"QueueStageOrder_RelaxedLiveCheckTwoWorkers.cfg:QueueStageOrder.tla" \
 		"QueueStageOrder_RelaxedLiveCheckLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
 		"QueueStageOrder_ExactLiveCheck.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_FloorAtAssign.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_FloorAtAssignLiveness.cfg:QueueStageOrder.tla:-lncheck final" \
+		"QueueStageOrder_FloorAtAssignThreeStagers.cfg:QueueStageOrder.tla" \
+		"QueueStageOrder_ExactLiveCheckFloorAtAssign.cfg:QueueStageOrder.tla" \
 		"QueueWorkConservation.cfg:QueueWorkConservation.tla" \
 		"QueueColdCopies.cfg:QueueColdCopies.tla" \
 		"QueueColdCopies_Repair.cfg:QueueColdCopies.tla" \

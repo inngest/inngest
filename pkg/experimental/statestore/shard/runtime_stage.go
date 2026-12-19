@@ -84,14 +84,14 @@ func (r *Runtime) CheckWriteAdmission() error {
 // overlay.  the caller owns the engine ordering lock across both operations
 // so replay sees the same order.
 func (r *Runtime) Stage(payload []byte) (Staged, error) {
-	return r.stageWithHook(payload, nil, true)
+	return r.stageWithHook(payload, nil, nil, true)
 }
 
 // StageBypassAdmission is like Stage but skips CheckWriteAdmission. It is
 // reserved for internal maintenance or cleanup writes that must proceed even
 // when client write admission is shedding load.
 func (r *Runtime) StageBypassAdmission(payload []byte) (Staged, error) {
-	return r.stageWithHook(payload, nil, false)
+	return r.stageWithHook(payload, nil, nil, false)
 }
 
 // StageWithHook assigns the WAL record an LSN and invokes onStaged(id) while
@@ -103,17 +103,26 @@ func (r *Runtime) StageBypassAdmission(payload []byte) (Staged, error) {
 // change it after the call.  Finish sends that buffer to replication without a
 // copy.
 func (r *Runtime) StageWithHook(payload []byte, onStaged func(id RecordID) error) (Staged, error) {
-	return r.stageWithHook(payload, onStaged, true)
+	return r.stageWithHook(payload, nil, onStaged, true)
 }
 
 // StageWithHookBypassAdmission is like StageWithHook but skips
 // CheckWriteAdmission for internal maintenance or cleanup writes that must
 // proceed even when client write admission is shedding load.
 func (r *Runtime) StageWithHookBypassAdmission(payload []byte, onStaged func(id RecordID) error) (Staged, error) {
-	return r.stageWithHook(payload, onStaged, false)
+	return r.stageWithHook(payload, nil, onStaged, false)
 }
 
-func (r *Runtime) stageWithHook(payload []byte, onStaged func(id RecordID) error, checkAdmission bool) (Staged, error) {
+// StageWithLSNHook is StageWithHook, or StageWithHookBypassAdmission when
+// bypassAdmission is true, that also calls onLSN with a lower bound of the
+// LSN before any later LSN exists.  with a WAL onLSN gets the LSN itself under
+// the WAL lock.  with no WAL it gets the next LSN before stagedLSN.Add, and a
+// concurrent stage can take that LSN first.  onLSN must not block.
+func (r *Runtime) StageWithLSNHook(payload []byte, bypassAdmission bool, onLSN func(lsn uint64), onStaged func(id RecordID) error) (Staged, error) {
+	return r.stageWithHook(payload, onLSN, onStaged, !bypassAdmission)
+}
+
+func (r *Runtime) stageWithHook(payload []byte, onLSN func(lsn uint64), onStaged func(id RecordID) error, checkAdmission bool) (Staged, error) {
 	if r.closed.Load() || r.closing.Load() {
 		return Staged{}, ErrClosed
 	}
@@ -163,6 +172,9 @@ func (r *Runtime) stageWithHook(payload []byte, onStaged func(id RecordID) error
 	term := r.term.Load()
 
 	if r.wal == nil {
+		if onLSN != nil {
+			onLSN(r.stagedLSN.Load() + 1)
+		}
 		lsn := r.stagedLSN.Add(1)
 		id := RecordID{Term: term, LSN: lsn, StageGen: gen}
 		if onStaged != nil {
@@ -217,11 +229,8 @@ func (r *Runtime) stageWithHook(payload []byte, onStaged func(id RecordID) error
 		sa  wal.StagedAppend
 		err error
 	)
-	if r.autoPersistInWAL && !r.commitTracking.Load() && !r.hasHook.Load() && !r.hookDetaching.Load() {
-		sa, err = r.wal.AppendStagedAutoCommit(rec, forceSync)
-	} else {
-		sa, err = r.wal.AppendStagedSync(rec, forceSync)
-	}
+	autoCommit := r.autoPersistInWAL && !r.commitTracking.Load() && !r.hasHook.Load() && !r.hookDetaching.Load()
+	sa, err = r.wal.AppendStagedWithLSNHook(rec, forceSync, autoCommit, onLSN)
 	if err != nil {
 		r.stageMu.RUnlock()
 		if Classify(err) == ClassFatalStorage {

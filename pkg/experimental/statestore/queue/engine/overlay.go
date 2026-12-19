@@ -34,8 +34,13 @@ type Log interface {
 // cannot fail, because the record is in the WAL when it runs.  it reports
 // whether apply has work, and the log then wakes the shard applier.  any other
 // Log gets its overlay insert after Stage returns.
+//
+// onLSN gets a lower bound of the LSN before the log gives a later LSN, so
+// apply stops below the record until onStaged puts it in the overlay.  a log
+// that cannot do that calls onLSN(0) before it stages, and the table then uses
+// lastLSN.
 type stageHookLog interface {
-	stageWithHook(payload []byte, bypassAdmission bool, onStaged func(lsn uint64) bool) (Staged, error)
+	stageWithHook(payload []byte, bypassAdmission bool, onLSN func(lsn uint64), onStaged func(lsn uint64) bool) (Staged, error)
 	// wakeApplier starts an apply pass when the shard applies in the
 	// background.
 	wakeApplier()
@@ -372,8 +377,15 @@ func (t *Table) enqueueOverlayLocked(r *overlayRec) {
 // so the stage gets a higher LSN.  the caller locks qmu and calls
 // leaveStageLocked once.
 func (t *Table) enterStage() uint64 {
-	t.omu.Lock()
 	lb := t.lastLSN.Load()
+	t.addStageFloor(lb)
+	return lb
+}
+
+// addStageFloor adds lb to stageFloors.  apply then does not pass lb until
+// leaveStageLocked removes it.
+func (t *Table) addStageFloor(lb uint64) {
+	t.floorMu.Lock()
 	i := len(t.stageFloors)
 	for i > 0 && t.stageFloors[i-1].lb > lb {
 		i--
@@ -382,15 +394,17 @@ func (t *Table) enterStage() uint64 {
 		t.stageFloors[i-1].n++
 	} else {
 		t.stageFloors = slices.Insert(t.stageFloors, i, stageFloor{lb: lb, n: 1})
+		if i == 0 {
+			t.stageFloorMin.Store(lb)
+		}
 	}
-	t.stageFloorMin.Store(t.stageFloors[0].lb)
-	t.omu.Unlock()
-	return lb
+	t.floorMu.Unlock()
 }
 
 // leaveStageLocked removes a stage that entered with lower bound lb.  the
 // caller locks omu.
 func (t *Table) leaveStageLocked(lb uint64) {
+	t.floorMu.Lock()
 	for i := range t.stageFloors {
 		if t.stageFloors[i].lb != lb {
 			continue
@@ -406,6 +420,7 @@ func (t *Table) leaveStageLocked(lb uint64) {
 	} else {
 		t.stageFloorMin.Store(t.stageFloors[0].lb)
 	}
+	t.floorMu.Unlock()
 	t.stageExit.Broadcast()
 }
 
@@ -490,12 +505,6 @@ func (t *Table) stagePreparedWithAdmissionLocked(r *overlayRec, bypassAdmission 
 // caller locks qmu, shared or exclusive, until it returns.  cancel is the
 // cancel that r adds to pendingCancels, or nil.
 func (t *Table) stageOrderedWithAdmission(r *overlayRec, bypassAdmission bool, cancel *Mutation) (Staged, error) {
-	lb := t.enterStage()
-	sim.BuggifyYield("queue.stage.before_log")
-	var (
-		s   Staged
-		err error
-	)
 	// only the engine's own logs take the hook path.  a test log that embeds
 	// one of them and overrides Stage gets its own Stage called.
 	var hl stageHookLog
@@ -506,8 +515,32 @@ func (t *Table) stageOrderedWithAdmission(r *overlayRec, bypassAdmission bool, c
 		hl = l
 	}
 	hooked := hl != nil
+	// a hooked stage adds its bound when the log gives its LSN.  a stage that
+	// waits for the WAL lock then does not stop apply of the LSNs that other
+	// stages get first.
+	var (
+		lb      uint64
+		floored bool
+	)
+	if !hooked {
+		lb = t.enterStage()
+		floored = true
+	}
+	sim.BuggifyYield("queue.stage.before_log")
+	var (
+		s   Staged
+		err error
+	)
 	if hooked {
-		s, err = hl.stageWithHook(r.payload, bypassAdmission, func(lsn uint64) bool {
+		s, err = hl.stageWithHook(r.payload, bypassAdmission, func(lsn uint64) {
+			if lsn == 0 {
+				lb = t.enterStage()
+			} else {
+				lb = lsn - 1
+				t.addStageFloor(lb)
+			}
+			floored = true
+		}, func(lsn uint64) bool {
 			return t.insertStaged(r, lsn, lb, cancel)
 		})
 	} else {
@@ -517,10 +550,13 @@ func (t *Table) stageOrderedWithAdmission(r *overlayRec, bypassAdmission bool, c
 		}
 	}
 	if err != nil {
-		t.omu.Lock()
-		t.leaveStageLocked(lb)
-		kick := t.applyHasWorkLocked()
-		t.omu.Unlock()
+		kick := false
+		if floored {
+			t.omu.Lock()
+			t.leaveStageLocked(lb)
+			kick = t.applyHasWorkLocked()
+			t.omu.Unlock()
+		}
 		if kick && hooked {
 			hl.wakeApplier()
 		}
