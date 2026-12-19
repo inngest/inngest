@@ -207,17 +207,17 @@ func (r *seenRing) pruneLocked(nowSec uint32) {
 // plus maxSeenSec in map order.  restore does not depend on the order, and
 // sorting a large ring delays claims that wait for coldGateMu.
 func (r *seenRing) SnapshotUnsorted() ([]seenRingEntry, uint32) {
-	r.mu.Lock()
+	r.mu.RLock()
 	cutoff := r.maxSeenSec
 	if len(r.itemExp) == 0 {
-		r.mu.Unlock()
+		r.mu.RUnlock()
 		return nil, cutoff
 	}
 	out := make([]seenRingEntry, 0, len(r.itemExp))
 	for id, exp := range r.itemExp {
 		out = append(out, seenRingEntry{ItemIDHash: id, ExpSec: exp})
 	}
-	r.mu.Unlock()
+	r.mu.RUnlock()
 	return out, cutoff
 }
 
