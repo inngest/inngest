@@ -172,6 +172,7 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 
 	cfg := Config{
 		NodeID:            "node-metrics-single",
+		Admission:         AdmissionConfig{DisableDiskAdmission: true},
 		AZ:                "az-a",
 		BindAddr:          "127.0.0.1:0",
 		RaftAddr:          reserveTCPAddr(t),
@@ -255,6 +256,11 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 		"inngest_statestore_raftcoord_raft_voters",
 		"inngest_statestore_raftcoord_table_version",
 	}
+	ageFamilies := []string{
+		"inngest_statestore_run_live_by_age",
+		"inngest_statestore_run_live_bytes_by_age_bytes",
+	}
+	ageBuckets := []string{"0_5m", "5m_1h", "1h_6h", "6h_24h", "1d_7d", "7d_30d", "30d_90d", "90d_365d", "over_365d"}
 	allowedLabels := []string{
 		"shard_kind",
 		"role",
@@ -281,7 +287,7 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 	forbiddenValues := []string{"127.0.0.1", s.NodeID()}
 
 	families := scrapeMetrics(t, s.HTTPAddr())
-	for _, want := range wantFamilies {
+	for _, want := range append(wantFamilies, ageFamilies...) {
 		require.Contains(t, families, want, "/metrics missing %s", want)
 	}
 	for name, fam := range families {
@@ -290,7 +296,12 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 		}
 		for _, m := range fam.GetMetric() {
 			for _, l := range m.GetLabel() {
-				require.Contains(t, allowedLabels, l.GetName(), "metric %s has unexpected label %s=%s", name, l.GetName(), l.GetValue())
+				if l.GetName() == "age" {
+					require.Contains(t, ageFamilies, name)
+					require.Contains(t, ageBuckets, l.GetValue())
+				} else {
+					require.Contains(t, allowedLabels, l.GetName(), "metric %s has unexpected label %s=%s", name, l.GetName(), l.GetValue())
+				}
 				for _, bad := range forbiddenValues {
 					require.NotContains(t, l.GetValue(), bad, "metric %s leaked high-cardinality label %s=%s", name, l.GetName(), l.GetValue())
 				}
@@ -362,6 +373,7 @@ func TestStoreMetricsUnderReplicated(t *testing.T) {
 	for i, id := range nodeIDs {
 		s, err := New(Config{
 			NodeID:            id,
+			Admission:         AdmissionConfig{DisableDiskAdmission: true},
 			AZ:                azs[i],
 			BindAddr:          rpcAddrs[i],
 			AdvertiseAddr:     rpcAddrs[i],

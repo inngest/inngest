@@ -147,6 +147,7 @@ func TestShardKindsReachTheNodeRow(t *testing.T) {
 	idemOnly := cluster.NewShardKindSet(cluster.ShardKindIdem)
 	cfg := Config{
 		NodeID:            "node-idem",
+		Admission:         AdmissionConfig{DisableDiskAdmission: true},
 		ShardKinds:        idemOnly,
 		BindAddr:          "127.0.0.1:0",
 		RaftAddr:          reserveTCPAddr(t),

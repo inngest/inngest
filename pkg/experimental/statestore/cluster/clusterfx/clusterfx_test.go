@@ -466,6 +466,7 @@ func TestSingleNodeStartupReadinessAndShutdown(t *testing.T) {
 
 	cfg := Config{
 		NodeID:            "node-single",
+		Admission:         AdmissionConfig{DisableDiskAdmission: true},
 		AZ:                "az-a",
 		BindAddr:          "127.0.0.1:0",
 		RaftAddr:          reserveTCPAddr(t),
@@ -589,6 +590,7 @@ func TestThreeNodeClusterReadinessAndGracefulDrain(t *testing.T) {
 	for i, id := range nodeIDs {
 		cfg := Config{
 			NodeID:            id,
+			Admission:         AdmissionConfig{DisableDiskAdmission: true},
 			AZ:                azs[i],
 			BindAddr:          rpcAddrs[i],
 			AdvertiseAddr:     rpcAddrs[i],
@@ -821,6 +823,7 @@ func TestRunGracefulShutdownOnSignal(t *testing.T) {
 func TestFxModuleLifecycle(t *testing.T) {
 	cfg := Config{
 		NodeID:            "node-fx",
+		Admission:         AdmissionConfig{DisableDiskAdmission: true},
 		BindAddr:          "127.0.0.1:0",
 		RaftAddr:          reserveTCPAddr(t),
 		HTTPAddr:          "127.0.0.1:0",
@@ -889,6 +892,7 @@ func TestRaftRejectsPlaintextAndNonMTLS(t *testing.T) {
 	raftAddr := reserveTCPAddr(t)
 	cfg := Config{
 		NodeID:            "node-mtls",
+		Admission:         AdmissionConfig{DisableDiskAdmission: true},
 		BindAddr:          "127.0.0.1:0",
 		RaftAddr:          raftAddr,
 		HTTPAddr:          "127.0.0.1:0",
@@ -1016,6 +1020,7 @@ func TestThreeNodeDynamicDiscoveryAndJoin(t *testing.T) {
 	for i, id := range nodeIDs {
 		cfg := Config{
 			NodeID:            id,
+			Admission:         AdmissionConfig{DisableDiskAdmission: true},
 			AZ:                azs[i],
 			BindAddr:          rpcAddrs[i],
 			AdvertiseAddr:     rpcAddrs[i],
@@ -1091,6 +1096,7 @@ func TestThreeNodeDynamicDiscoveryAndJoin(t *testing.T) {
 	joinerRaft := reserveTCPAddr(t)
 	joiner, err := New(Config{
 		NodeID:        "disc-4",
+		Admission:     AdmissionConfig{DisableDiskAdmission: true},
 		AZ:            "az-a",
 		BindAddr:      joinerRPC,
 		AdvertiseAddr: joinerRPC,

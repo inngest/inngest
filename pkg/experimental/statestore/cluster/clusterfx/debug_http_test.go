@@ -379,6 +379,7 @@ func TestDebugHTTPNonVoterNodeWithoutRaftCoord(t *testing.T) {
 
 	voter, err := New(Config{
 		NodeID:            "debug-voter",
+		Admission:         AdmissionConfig{DisableDiskAdmission: true},
 		AZ:                "az-a",
 		BindAddr:          voterRPC,
 		AdvertiseAddr:     voterRPC,
@@ -404,13 +405,14 @@ func TestDebugHTTPNonVoterNodeWithoutRaftCoord(t *testing.T) {
 	require.NoError(t, err)
 
 	nonVoter, err := New(Config{
-		NodeID:   "debug-nonvoter",
-		AZ:       "az-b",
-		BindAddr: "127.0.0.1:0",
-		HTTPAddr: "127.0.0.1:0",
-		Seeds:    []string{voterRPC},
-		DataDir:  t.TempDir(),
-		KeyTTL:   24 * time.Hour,
+		NodeID:    "debug-nonvoter",
+		Admission: AdmissionConfig{DisableDiskAdmission: true},
+		AZ:        "az-b",
+		BindAddr:  "127.0.0.1:0",
+		HTTPAddr:  "127.0.0.1:0",
+		Seeds:     []string{voterRPC},
+		DataDir:   t.TempDir(),
+		KeyTTL:    24 * time.Hour,
 		Observability: ObservabilityConfig{
 			Metrics: MetricsNone,
 		},

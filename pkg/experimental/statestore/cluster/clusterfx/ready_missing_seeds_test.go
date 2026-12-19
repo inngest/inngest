@@ -45,6 +45,7 @@ func TestReadyNamesMissingSeeds(t *testing.T) {
 
 	s, err := New(Config{
 		NodeID:            "seedless-1",
+		Admission:         AdmissionConfig{DisableDiskAdmission: true},
 		AZ:                "az-a",
 		BindAddr:          rpcAddr,
 		AdvertiseAddr:     rpcAddr,
