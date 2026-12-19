@@ -88,6 +88,7 @@ func spillSingleHotItemUnderColdGateLocked(
 		IsWheel:     false,
 		ItemID:      ci.ItemID,
 	}}))
+	tbl.coldItemBloom.Add(ci.ItemIDHash)
 	tbl.coldSpillSeq.Add(1)
 }
 

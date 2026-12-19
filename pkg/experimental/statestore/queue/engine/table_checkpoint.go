@@ -1246,6 +1246,10 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.ckptEvictedPendingFinCount = 0
 	t.evictedRunCount.Store(0)
 	t.evictedPendingFinCount.Store(0)
+	// Switch all cold Blooms to unseeded bypass and cancel any in-flight off-gate
+	// rebuild immediately during wipe so mid-restore errors or incremental count
+	// restoration never expose stale pre-restore bitsets.
+	t.resetAllColdBloomsUnseededLocked()
 	t.coldRunVersionWriteSeq.Store(0)
 	t.coldRunVersionScrubbedSeq.Store(0)
 	t.coldPendingFinCursor = coldPendingFinalizeScanCursor{}
@@ -1758,6 +1762,9 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	t.evictedPendingFinCount.Store(snap.EvictedPendingFinCount)
 	t.ckptEvictedRunCount = snap.EvictedRunCount
 	t.ckptEvictedPendingFinCount = snap.EvictedPendingFinCount
+	// Sync Bloom filters purely from restored cold counts (zero disk I/O):
+	// non-empty cold families enter conservative bypass until MaintainCold seeds them.
+	t.syncColdBloomsAfterRestoreLocked()
 	for _, pe := range overflowedHeadFin {
 		if t.pendingFinalizes.PushBack(pe) {
 			t.runs.SetPendingFinalize(pe.GroupID, true)

@@ -136,6 +136,7 @@ func (t *Table) writeShallowSpillUnderColdGateLocked(ptrHash coldqueue.PointerHa
 			Item: ci,
 		}
 	}
+	t.coldItemBloomAddEntries(idxEntries)
 	err := t.coldIdx.WriteSpillBatch(t.currentSpillEpoch.Load(), ColdSpillBatch{
 		Items:        idxEntries,
 		ShallowItems: shallowItems,
@@ -349,6 +350,7 @@ func (t *Table) promoteShallowAndAppendODirectUnderColdGateLocked(
 	}
 
 	retireEpoch := t.allocStagedEpochLocked()
+	t.coldItemBloomAddEntries(idxEntries)
 	batchErr := t.coldIdx.WriteSpillBatch(retireEpoch, ColdSpillBatch{
 		Items:             idxEntries,
 		RetireItemKeys:    dedupItemRetires,

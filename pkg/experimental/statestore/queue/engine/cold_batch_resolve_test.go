@@ -321,6 +321,10 @@ func TestColdBatch_DrainCommittedCoalescesAndHandlesColdDupsAndSpillFallback(t *
 	}
 	require.NotEmpty(t, coldDupID, "expected at least one spilled cold item")
 
+	// Force unseeded Bloom bypass so all 64 enqueues exercise the coalesced
+	// GetItemsBatch pre-resolution path (e.g. post-restore before MaintainCold).
+	tbl.coldItemBloom.ResetUnseeded()
+
 	// Block Finish (simulating a WAL group-commit flush) so 64 concurrent
 	// Enqueue records stage into the overlay and commit together in one
 	// drainCommittedWithModeLocked sweep.

@@ -844,6 +844,9 @@ func (t *Table) spillPointerUpToInternalLocked(
 					ItemID:      ci.ItemID,
 				}
 			}
+			// Update Bloom BEFORE PutBatch / coldSpillSeq so concurrent runApplier
+			// never observes the item in cold without its Bloom bit set.
+			t.coldItemBloomAddEntries(entries)
 			if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), entries); putErr != nil {
 				t.recordColdIdxFatalErr(putErr)
 			} else {
@@ -1794,6 +1797,7 @@ func (t *Table) refillPointerFromColdOpts(ctx context.Context, ptr queue.Pointer
 							}
 							t.trackerMu.Unlock()
 							if len(entries) > 0 {
+								t.coldItemBloomAddEntries(entries)
 								if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), entries); putErr != nil {
 									t.recordColdIdxFatalErr(putErr)
 								} else {
@@ -2238,6 +2242,7 @@ func (t *Table) spillFutureBatch(ctx context.Context, persistedLSN uint64, start
 				ItemID:      ci.ItemID,
 			}
 		}
+		t.coldItemBloomAddEntries(idxEntries)
 		if putErr = t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), idxEntries); putErr != nil {
 			t.recordColdIdxFatalErr(putErr)
 		} else {

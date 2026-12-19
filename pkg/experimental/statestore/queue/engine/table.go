@@ -1197,6 +1197,15 @@ type Table struct {
 	// in ProbeOverflowIntoHub when positive (primarily for deterministic budget tests).
 	coldProbePhysicalKeyBudget atomic.Int64
 
+	// Lock-free-read Bloom filters for cold items ('i') and evicted run families
+	// ('t', 'l', 'u', 'k'). Lazily allocated only on first cold spill/eviction.
+	coldItemBloom        coldBloom
+	coldRunBloom         coldBloom
+	coldLockBloom        coldBloom
+	coldRunItemBloom     coldBloom
+	coldPendingFinBloom  coldBloom
+	bloomRebuildInFlight atomic.Bool
+
 	closed atomic.Bool
 }
 
@@ -1341,6 +1350,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	t.stageFloorMin.Store(math.MaxUint64)
 	t.nextLeaseToken.Store(o.LeaseTokenPrefix)
 	t.runs.onCorrupt = t.recordRunTrackerAnomaly
+	t.initColdBlooms()
 	for i := range t.stripes {
 		t.stripes[i].ptrs = make(map[queue.PointerKey]*pointerState)
 		t.stripes[i].readyIdx = make(map[queue.PointerKey]int)
@@ -2439,7 +2449,7 @@ func (t *Table) lookupLiveColdItemErr(itemKey queue.ItemKey) (ColdIndexEntry, qu
 }
 
 func (t *Table) lookupLiveColdItemErrAt(itemKey queue.ItemKey, maxValid uint64, aborted []EpochRange) (ColdIndexEntry, queue.PointerKey, bool, error) {
-	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 {
+	if t.coldIdx == nil || t.coldItemCount.Load() <= 0 || !t.coldItemBloomMayContain(itemKey) {
 		return ColdIndexEntry{}, queue.PointerKey{}, false, nil
 	}
 	ent, found, err := t.coldIdx.GetItem(itemKey, maxValid, aborted)
@@ -2935,6 +2945,7 @@ func (t *Table) Close() error {
 	t.setEvictedShallowTombSafeLSNLocked(0)
 	t.resetEvictedShallowSweepLocked()
 	t.resetColdScrubLocked()
+	t.resetColdBloomsOnCloseLocked()
 	t.decApplyQuiesceWaitersLocked()
 	t.applyCond.Broadcast()
 	t.cmu.Unlock()

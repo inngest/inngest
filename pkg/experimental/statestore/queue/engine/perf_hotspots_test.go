@@ -1050,6 +1050,7 @@ func TestCI_ComplexityAndAllocationScalingGuards(t *testing.T) {
 			}
 			tbl.trackerMu.Unlock()
 			if tbl.coldIdx != nil {
+				tbl.coldItemBloomAddEntries(coldEntries)
 				if err := tbl.coldIdx.PutBatch(tbl.currentSpillEpoch.Load(), coldEntries); err != nil {
 					t.Fatalf("coldIdx.PutBatch: %v", err)
 				}

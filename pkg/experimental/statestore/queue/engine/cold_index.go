@@ -806,6 +806,11 @@ type ColdIndex interface {
 	// Found == false).
 	GetItemsBatch(itemKeys []queue.ItemKey, maxValidEpoch uint64, aborted []EpochRange) ([]ColdItemLookupResult, error)
 
+	// ScanLiveItemKeys invokes fn for each distinct ItemIDHash that has a live
+	// (non-deleted) 'i' record visible under (maxValidEpoch, aborted), stopping
+	// early if fn returns false or ctx is canceled.
+	ScanLiveItemKeys(ctx context.Context, maxValidEpoch uint64, aborted []EpochRange, fn func(queue.ItemKey) bool) error
+
 	// ItemsByGroup returns the newest valid entry per ItemIDHash in groupID,
 	// deduplicated by ItemIDHash and ordered by ItemIDHash ascending.
 	// Compact group records omit ItemID (returned entries have ItemID == nil).

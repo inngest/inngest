@@ -2085,7 +2085,9 @@ func (t *Table) collectApplyColdNeedsLocked(muts []Mutation) (needItems []queue.
 		m := &muts[i]
 		switch m.Op {
 		case OpEnqueue:
-			addItem(m.ItemIDHash)
+			if t.coldItemBloomMayContain(m.ItemIDHash) {
+				addItem(m.ItemIDHash)
+			}
 			if !m.Sequential {
 				checkSeqPtrNeed(m.Pointer)
 			}
@@ -2120,10 +2122,12 @@ func (t *Table) collectApplyColdNeedsLocked(muts []Mutation) (needItems []queue.
 			if tracked || inTransit {
 				continue
 			}
-			addItem(m.ItemIDHash)
-			addPayload(m.ItemIDHash)
-			if needEvictedMeta && hasEvicted {
-				addPtr(m.Pointer)
+			if t.coldItemBloomMayContain(m.ItemIDHash) {
+				addItem(m.ItemIDHash)
+				addPayload(m.ItemIDHash)
+				if needEvictedMeta && hasEvicted {
+					addPtr(m.Pointer)
+				}
 			}
 		case OpMutateItemByID:
 			t.trackerMu.Lock()
@@ -2131,15 +2135,17 @@ func (t *Table) collectApplyColdNeedsLocked(muts []Mutation) (needItems []queue.
 			it, inTransit := t.inTransitCold[m.ItemIDHash]
 			t.trackerMu.Unlock()
 			if !tracked && !inTransit {
-				addItem(m.ItemIDHash)
-				if !m.MutateDelete && m.HasPointer && hasPossibleEvictedSeq && !queue.IsFinalizePointer(m.Pointer) {
-					st := t.stripeOf(m.Pointer)
-					st.mu.Lock()
-					ps := st.ptrs[m.Pointer]
-					need := ps == nil || (!ps.coldMetaLoaded && !ps.sequential && !ps.cancelClearedSeq)
-					st.mu.Unlock()
-					if need {
-						addPtr(m.Pointer)
+				if t.coldItemBloomMayContain(m.ItemIDHash) {
+					addItem(m.ItemIDHash)
+					if !m.MutateDelete && m.HasPointer && hasPossibleEvictedSeq && !queue.IsFinalizePointer(m.Pointer) {
+						st := t.stripeOf(m.Pointer)
+						st.mu.Lock()
+						ps := st.ptrs[m.Pointer]
+						need := ps == nil || (!ps.coldMetaLoaded && !ps.sequential && !ps.cancelClearedSeq)
+						st.mu.Unlock()
+						if need {
+							addPtr(m.Pointer)
+						}
 					}
 				}
 			} else if inTransit && !m.MutateDelete && hasPossibleEvictedSeq && !queue.IsFinalizePointer(it.Pointer) {
@@ -2155,7 +2161,9 @@ func (t *Table) collectApplyColdNeedsLocked(muts []Mutation) (needItems []queue.
 		case OpReconcileRun:
 			if m.ReconcileKind == ReconcileKindDropMissing {
 				for _, k := range decodeReconcileKeys(m.Payload) {
-					addItem(k)
+					if t.coldItemBloomMayContain(k) {
+						addItem(k)
+					}
 				}
 			}
 		}

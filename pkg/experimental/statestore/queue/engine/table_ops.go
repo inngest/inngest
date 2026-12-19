@@ -358,7 +358,13 @@ retry:
 					return checkColdDupOnSingletonConflict(err)
 				}
 				needColdCheck = true
-			} else if t.evictedRunCount.Load() > 0 || t.runOwnerSeq.Load() != seq1 {
+			} else if t.evictedRunCount.Load() > 0 {
+				if t.coldLockBloomMayContain(ColdSingletonLockKey{ScopeL4: lk.ScopeL4, KeyHash: lk.KeyHash}) ||
+					(!t.runs.isTracked(req.GroupID) && t.coldRunBloomMayContain(req.GroupID)) ||
+					t.runOwnerSeq.Load() != seq1 {
+					needColdCheck = true
+				}
+			} else if t.runOwnerSeq.Load() != seq1 {
 				needColdCheck = true
 			}
 		}

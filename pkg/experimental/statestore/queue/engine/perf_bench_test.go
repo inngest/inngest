@@ -171,6 +171,7 @@ func BenchmarkRefillWith50kColdTracker(b *testing.B) {
 						ItemID:      ci.ItemID,
 					}
 				}
+				tbl.coldItemBloomAddEntries(entries)
 				if err := tbl.coldIdx.PutBatch(tbl.currentSpillEpoch.Load(), entries); err != nil {
 					b.Fatalf("coldIdx.PutBatch: %v", err)
 				}
@@ -404,6 +405,7 @@ func BenchmarkStormPromotionPeakArena(b *testing.B) {
 					ItemID:      ci.ItemID,
 				}
 			}
+			tbl.coldItemBloomAddEntries(entries)
 			if err := tbl.coldIdx.PutBatch(tbl.currentSpillEpoch.Load(), entries); err != nil {
 				b.Fatalf("coldIdx.PutBatch: %v", err)
 			}

@@ -1300,40 +1300,62 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 						})
 					}
 
-					if len(batchScratch.recs) >= 2 && recordsWithNeeds >= 2 {
-						var needPayloadsArg map[queue.ItemKey]struct{}
-						if len(batchScratch.needPayloads) > 0 {
-							needPayloadsArg = batchScratch.needPayloads
-						}
-						t.cmu.Unlock()
-						resolved, rErr := t.resolveApplyColdOffLock(batchScratch.needItems, needPayloadsArg, nil)
-						t.cmu.Lock()
-						if t.closed.Load() {
-							batchScratch.reset()
-							reattach(r)
-							return appliedAny, queue.ErrClosed
-						}
-						if t.applyQuiesceWaiters > 0 {
-							batchScratch.reset()
-							reattach(r)
-							return appliedAny, errApplyQuiesced
-						}
-						batchValid := false
-						if rErr == nil {
+					if len(batchScratch.recs) >= 2 {
+						var (
+							batchCache applyColdCache
+							batchValid bool
+						)
+						if recordsWithNeeds == 0 {
+							// All queued records in the batch skipped cold probes (e.g.
+							// via Bloom miss): execute directly under t.cmu without
+							// unlocking or calling resolveApplyColdOffLock.
 							curMax, curAborted := t.coldIdxReadState()
-							if curMax == resolved.maxValid &&
-								epochRangesEqual(curAborted, resolved.aborted) &&
-								resolved.ownerSeq == ownerSeqBefore &&
-								resolved.runOwnerSeq == runOwnerSeqBefore &&
-								resolved.spillSeq == spillSeqBefore &&
-								t.ptrOwnerSeq.Load() == ownerSeqBefore &&
+							if t.ptrOwnerSeq.Load() == ownerSeqBefore &&
 								t.runOwnerSeq.Load() == runOwnerSeqBefore &&
 								t.coldSpillSeq.Load() == spillSeqBefore {
+								batchCache = applyColdCache{
+									maxValid:    curMax,
+									aborted:     curAborted,
+									ownerSeq:    ownerSeqBefore,
+									runOwnerSeq: runOwnerSeqBefore,
+									spillSeq:    spillSeqBefore,
+								}
 								batchValid = true
+							}
+						} else {
+							var needPayloadsArg map[queue.ItemKey]struct{}
+							if len(batchScratch.needPayloads) > 0 {
+								needPayloadsArg = batchScratch.needPayloads
+							}
+							t.cmu.Unlock()
+							resolved, rErr := t.resolveApplyColdOffLock(batchScratch.needItems, needPayloadsArg, nil)
+							t.cmu.Lock()
+							if t.closed.Load() {
+								batchScratch.reset()
+								reattach(r)
+								return appliedAny, queue.ErrClosed
+							}
+							if t.applyQuiesceWaiters > 0 {
+								batchScratch.reset()
+								reattach(r)
+								return appliedAny, errApplyQuiesced
+							}
+							if rErr == nil {
+								curMax, curAborted := t.coldIdxReadState()
+								if curMax == resolved.maxValid &&
+									epochRangesEqual(curAborted, resolved.aborted) &&
+									resolved.ownerSeq == ownerSeqBefore &&
+									resolved.runOwnerSeq == runOwnerSeqBefore &&
+									resolved.spillSeq == spillSeqBefore &&
+									t.ptrOwnerSeq.Load() == ownerSeqBefore &&
+									t.runOwnerSeq.Load() == runOwnerSeqBefore &&
+									t.coldSpillSeq.Load() == spillSeqBefore {
+									batchCache = resolved
+									batchValid = true
+								}
 							}
 						}
 						if batchValid {
-							batchCache := resolved
 							fellBack := false
 							for i := range batchScratch.recs {
 								br := batchScratch.recs[i]

@@ -1809,6 +1809,104 @@ func (p *PebbleColdIndex) GetItemsBatch(itemKeys []queue.ItemKey, maxValidEpoch 
 	return results, nil
 }
 
+func decodeColdIdxItemLiveness(v []byte) (mutLSN uint64, deleted bool, err error) {
+	if len(v) < coldIdxItemValFixedLen {
+		return 0, false, fmt.Errorf("%w: item value length %d", ErrColdIndexCorrupt, len(v))
+	}
+	itemIDLen := int(binary.LittleEndian.Uint16(v[72:74]))
+	if len(v) != coldIdxItemValFixedLen+itemIDLen {
+		return 0, false, fmt.Errorf("%w: item value length %d != %d+%d", ErrColdIndexCorrupt, len(v), coldIdxItemValFixedLen, itemIDLen)
+	}
+	return binary.LittleEndian.Uint64(v[48:56]), (v[71] & coldIdxFlagDeleted) != 0, nil
+}
+
+// ScanLiveItemKeys scans the 'i' prefix linearly and invokes fn once for each
+// distinct ItemIDHash that has a live (non-deleted) entry visible under
+// (maxValidEpoch, aborted).
+func (p *PebbleColdIndex) ScanLiveItemKeys(ctx context.Context, maxValidEpoch uint64, aborted []EpochRange, fn func(queue.ItemKey) bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	db, err := p.enterReadIO()
+	if err != nil {
+		return err
+	}
+	defer p.leaveReadIO()
+	if maxValidEpoch == 0 {
+		return nil
+	}
+
+	it, err := db.NewIter(&pebble.IterOptions{
+		LowerBound: []byte{coldIdxPrefixItem},
+		UpperBound: []byte{coldIdxPrefixItem + 1},
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = it.Close() }()
+
+	var (
+		curKey        queue.ItemKey
+		hasCur        bool
+		foundLive     bool
+		deletedAll    bool
+		maxDeletedMut uint64
+		step          int
+	)
+	for ok := it.First(); ok; ok = it.Next() {
+		step++
+		if step&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		pk := it.Key()
+		if len(pk) != coldIdxItemKeyLen || pk[0] != coldIdxPrefixItem {
+			continue
+		}
+		var k queue.ItemKey
+		copy(k[:], pk[1:17])
+		if !hasCur || k != curKey {
+			curKey = k
+			hasCur = true
+			foundLive = false
+			deletedAll = false
+			maxDeletedMut = 0
+		}
+		if foundLive || deletedAll {
+			continue
+		}
+		ep := ^binary.BigEndian.Uint64(pk[17:25])
+		if !IsValidColdIdxEpoch(ep, maxValidEpoch, aborted) {
+			continue
+		}
+		val, vErr := it.ValueAndErr()
+		if vErr != nil {
+			return vErr
+		}
+		mutLSN, deleted, dErr := decodeColdIdxItemLiveness(val)
+		if dErr != nil {
+			return dErr
+		}
+		if deleted {
+			if mutLSN == 0 {
+				deletedAll = true
+			} else if mutLSN > maxDeletedMut {
+				maxDeletedMut = mutLSN
+			}
+			continue
+		}
+		if maxDeletedMut > 0 && mutLSN <= maxDeletedMut {
+			continue
+		}
+		foundLive = true
+		if !fn(curKey) {
+			return nil
+		}
+	}
+	return it.Error()
+}
+
 // ItemsByGroup scans the 'g' prefix for groupID and returns the newest valid
 // entry for each distinct ItemIDHash.
 func (p *PebbleColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, aborted []EpochRange) ([]ColdIndexEntry, error) {

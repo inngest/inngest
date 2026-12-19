@@ -883,7 +883,9 @@ func TestSim_ColdIndexErrorHaltsApplyAndBlocksCheckpoint(t *testing.T) {
 			log.SetBaseLSN(nextLSN)
 		}
 
-		// 1. Replicated Enqueue (checks ColdIndex for duplicate).
+		// 1. Replicated Enqueue (checks ColdIndex for duplicate; force unseeded
+		//    Bloom bypass so a fresh key probes ColdIndex and triggers the fault).
+		tbl.coldItemBloom.ResetUnseeded()
 		newID := []byte("fgi-new-enq")
 		verifyHaltedApply("Enqueue", Mutation{
 			Op:         OpEnqueue,

@@ -531,6 +531,7 @@ func TestLeanClaim_ConcurrentRefillAndSpillRaceRetriesUnderColdGate(t *testing.T
 			MutLSN:      1,
 			ItemID:      []byte("missing-cold-payload"),
 		}}))
+		tbl.coldItemBloom.Add(key)
 		tbl.coldItemCount.Add(1)
 
 		claimLSN := tbl.Stats().AppliedLSN + 1

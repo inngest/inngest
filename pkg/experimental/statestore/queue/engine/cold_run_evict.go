@@ -309,6 +309,8 @@ func (t *Table) evictOneColdRunBatchUnderColdGateLocked(limit, maxSlotScan int) 
 	}
 
 	// Atomic DRAM -> Pebble ownership handoff wrapped in odd/even runOwnerSeq.
+	// Update Bloom filters BEFORE publishing stageEp or incrementing evictedRunCount.
+	t.coldRunBloomsAddRuns(metas)
 	runSeqEntered := t.beginRunOwnerSeqLocked()
 	t.publishStagedEpochLocked(stageEp)
 	t.evictedRunCount.Add(int64(len(cands)))
@@ -633,6 +635,9 @@ func (t *Table) spillOnePendingFinalizeBatchUnderColdGateLocked(startGID [16]byt
 		return 0, nextGID, more, len(entries), nil
 	}
 
+	// Update Bloom filters BEFORE publishing stageEp or incrementing evicted counters.
+	t.coldRunBloomsAddRuns(runs)
+	t.coldPendingFinBloomAddEntries(pfs)
 	runSeqEntered := t.beginRunOwnerSeqLocked()
 	t.publishStagedEpochLocked(stageEp)
 	for i := range pfs {
@@ -1054,7 +1059,7 @@ func (t *Table) readColdSingletonWithSeqlock(scopeL4, keyHash [16]byte) ([16]byt
 			}
 			continue
 		}
-		if t.evictedRunCount.Load() == 0 {
+		if t.evictedRunCount.Load() == 0 || !t.coldLockBloomMayContain(ColdSingletonLockKey{ScopeL4: scopeL4, KeyHash: keyHash}) {
 			if t.runOwnerSeq.Load() == seq1 {
 				return [16]byte{}, false, nil
 			}
@@ -1079,7 +1084,7 @@ func (t *Table) readColdSingletonWithSeqlock(scopeL4, keyHash [16]byte) ([16]byt
 	if gid, ok := t.runs.GetRunID(lk); ok {
 		return gid, true, nil
 	}
-	if t.evictedRunCount.Load() == 0 {
+	if t.evictedRunCount.Load() == 0 || !t.coldLockBloomMayContain(ColdSingletonLockKey{ScopeL4: scopeL4, KeyHash: keyHash}) {
 		return [16]byte{}, false, nil
 	}
 	maxValid, aborted := t.coldIdxReadState()
@@ -1114,7 +1119,7 @@ func (t *Table) inspectRunWithSeqlock(scopeL4, groupID [16]byte) (queue.InspectR
 			}
 			continue
 		}
-		if t.evictedRunCount.Load() == 0 {
+		if t.evictedRunCount.Load() == 0 || !t.coldRunBloomMayContain(groupID) {
 			if t.runOwnerSeq.Load() == seq1 {
 				return queue.InspectRunResp{}, false, queue.ScopePath{}, nil
 			}
@@ -1147,7 +1152,7 @@ func (t *Table) inspectRunWithSeqlock(scopeL4, groupID [16]byte) (queue.InspectR
 	if resp, foe, scope := t.runs.InspectRunWithScope(scopeL4, groupID); resp.Tracked {
 		return resp, foe, scope, nil
 	}
-	if t.evictedRunCount.Load() == 0 {
+	if t.evictedRunCount.Load() == 0 || !t.coldRunBloomMayContain(groupID) {
 		return queue.InspectRunResp{}, false, queue.ScopePath{}, nil
 	}
 	maxValid, aborted := t.coldIdxReadState()
@@ -1189,7 +1194,7 @@ func (t *Table) lookupColdPendingFinalizeByItemKeyWithSeqlock(itemKey queue.Item
 			}
 			continue
 		}
-		if t.evictedPendingFinCount.Load() == 0 {
+		if t.evictedPendingFinCount.Load() == 0 || !t.coldPendingFinBloomMayContain(itemKey) {
 			if t.runOwnerSeq.Load() == seq1 {
 				return PendingFinalizeEntry{}, false, nil
 			}
@@ -1222,7 +1227,7 @@ func (t *Table) lookupColdPendingFinalizeByItemKeyWithSeqlock(itemKey queue.Item
 	if pe, ok := t.pendingFinalizes.PeekByItemKey(itemKey); ok {
 		return pe, true, nil
 	}
-	if t.evictedPendingFinCount.Load() == 0 {
+	if t.evictedPendingFinCount.Load() == 0 || !t.coldPendingFinBloomMayContain(itemKey) {
 		return PendingFinalizeEntry{}, false, nil
 	}
 	maxValid, aborted := t.coldIdxReadState()
@@ -1272,22 +1277,24 @@ func (t *Table) checkCanAcquireWithCold(lk singletonLockKey, groupID [16]byte) e
 		}
 		maxValid, aborted := t.coldIdxReadState()
 		// Check if another evicted run owns lk.
-		owner, hasOwner, err := t.coldIdx.GetColdSingletonLock(lk.ScopeL4, lk.KeyHash, maxValid, aborted)
-		if err != nil {
-			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
-				return queue.ErrClosed
+		if t.coldLockBloomMayContain(ColdSingletonLockKey{ScopeL4: lk.ScopeL4, KeyHash: lk.KeyHash}) {
+			owner, hasOwner, err := t.coldIdx.GetColdSingletonLock(lk.ScopeL4, lk.KeyHash, maxValid, aborted)
+			if err != nil {
+				if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+					return queue.ErrClosed
+				}
+				t.recordColdIdxErr(err)
+				return err
 			}
-			t.recordColdIdxErr(err)
-			return err
-		}
-		if hasOwner && owner != groupID {
-			if t.runOwnerSeq.Load() == seq1 {
-				return queue.ErrSingletonExists
+			if hasOwner && owner != groupID {
+				if t.runOwnerSeq.Load() == seq1 {
+					return queue.ErrSingletonExists
+				}
+				continue
 			}
-			continue
 		}
 		// Check if groupID itself is evicted under a different L4 or with a different singleton lock.
-		if !t.runs.isTracked(groupID) {
+		if !t.runs.isTracked(groupID) && t.coldRunBloomMayContain(groupID) {
 			meta, hasRun, rErr := t.coldIdx.GetColdRun(groupID, maxValid, aborted)
 			if rErr != nil {
 				if t.closed.Load() && errors.Is(rErr, ErrColdIndexClosed) {
@@ -1324,18 +1331,20 @@ func (t *Table) checkCanAcquireWithCold(lk singletonLockKey, groupID [16]byte) e
 		return nil
 	}
 	maxValid, aborted := t.coldIdxReadState()
-	owner, hasOwner, err := t.coldIdx.GetColdSingletonLock(lk.ScopeL4, lk.KeyHash, maxValid, aborted)
-	if err != nil {
-		if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
-			return queue.ErrClosed
+	if t.coldLockBloomMayContain(ColdSingletonLockKey{ScopeL4: lk.ScopeL4, KeyHash: lk.KeyHash}) {
+		owner, hasOwner, err := t.coldIdx.GetColdSingletonLock(lk.ScopeL4, lk.KeyHash, maxValid, aborted)
+		if err != nil {
+			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+				return queue.ErrClosed
+			}
+			t.recordColdIdxErr(err)
+			return err
 		}
-		t.recordColdIdxErr(err)
-		return err
+		if hasOwner && owner != groupID {
+			return queue.ErrSingletonExists
+		}
 	}
-	if hasOwner && owner != groupID {
-		return queue.ErrSingletonExists
-	}
-	if !t.runs.isTracked(groupID) {
+	if !t.runs.isTracked(groupID) && t.coldRunBloomMayContain(groupID) {
 		meta, hasRun, rErr := t.coldIdx.GetColdRun(groupID, maxValid, aborted)
 		if rErr != nil {
 			if t.closed.Load() && errors.Is(rErr, ErrColdIndexClosed) {
@@ -1380,7 +1389,7 @@ func (t *Table) checkCommitLeaseColdAt(ackItem queue.ItemKey, ackGroupID [16]byt
 		ackFreesRun     bool
 		ackReleasedLK   singletonLockKey
 	)
-	if ackGroupID != zero16 && !t.runs.isTracked(ackGroupID) {
+	if ackGroupID != zero16 && !t.runs.isTracked(ackGroupID) && t.coldRunBloomMayContain(ackGroupID) {
 		ackMeta, hasAckRun, err := t.coldIdx.GetColdRun(ackGroupID, maxValid, aborted)
 		if err != nil {
 			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
@@ -1415,18 +1424,20 @@ func (t *Table) checkCommitLeaseColdAt(ackItem queue.ItemKey, ackGroupID [16]byt
 			continue
 		}
 		lk := singletonLockKey{ScopeL4: s.Pointer.Scope.L4, KeyHash: s.SingletonKeyHash}
-		owner, hasOwner, err := t.coldIdx.GetColdSingletonLock(lk.ScopeL4, lk.KeyHash, maxValid, aborted)
-		if err != nil {
-			if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
-				return queue.ErrClosed
+		if t.coldLockBloomMayContain(ColdSingletonLockKey{ScopeL4: lk.ScopeL4, KeyHash: lk.KeyHash}) {
+			owner, hasOwner, err := t.coldIdx.GetColdSingletonLock(lk.ScopeL4, lk.KeyHash, maxValid, aborted)
+			if err != nil {
+				if t.closed.Load() && errors.Is(err, ErrColdIndexClosed) {
+					return queue.ErrClosed
+				}
+				t.recordColdIdxErr(err)
+				return err
 			}
-			t.recordColdIdxErr(err)
-			return err
+			if hasOwner && owner != s.GroupID && !(ackReleasesLock && lk == ackReleasedLK && owner == ackGroupID) {
+				return queue.ErrSingletonExists
+			}
 		}
-		if hasOwner && owner != s.GroupID && !(ackReleasesLock && lk == ackReleasedLK && owner == ackGroupID) {
-			return queue.ErrSingletonExists
-		}
-		if !t.runs.isTracked(s.GroupID) {
+		if !t.runs.isTracked(s.GroupID) && t.coldRunBloomMayContain(s.GroupID) {
 			meta, hasRun, rErr := t.coldIdx.GetColdRun(s.GroupID, maxValid, aborted)
 			if rErr != nil {
 				if t.closed.Load() && errors.Is(rErr, ErrColdIndexClosed) {
@@ -1622,7 +1633,7 @@ func (t *Table) collectApplyColdRunNeedsLocked(muts []Mutation) applyColdRunNeed
 	var zero16 [16]byte
 
 	addRun := func(gid [16]byte) {
-		if !hasEvictedRuns || gid == zero16 || t.runs.isTracked(gid) {
+		if !hasEvictedRuns || gid == zero16 || t.runs.isTracked(gid) || !t.coldRunBloomMayContain(gid) {
 			return
 		}
 		if seenRun == nil {
@@ -1641,6 +1652,9 @@ func (t *Table) collectApplyColdRunNeedsLocked(muts []Mutation) applyColdRunNeed
 			return
 		}
 		lk := ColdSingletonLockKey{ScopeL4: scopeL4, KeyHash: keyHash}
+		if !t.coldLockBloomMayContain(lk) {
+			return
+		}
 		if seenLock == nil {
 			seenLock = make(map[ColdSingletonLockKey]struct{}, 4)
 		}
@@ -1650,7 +1664,7 @@ func (t *Table) collectApplyColdRunNeedsLocked(muts []Mutation) applyColdRunNeed
 		}
 	}
 	addRunItem := func(itemKey queue.ItemKey) {
-		if !hasEvictedRuns || t.runs.hasResidentItem(itemKey) {
+		if !hasEvictedRuns || t.runs.hasResidentItem(itemKey) || !t.coldRunItemBloomMayContain(itemKey) {
 			return
 		}
 		if seenRunItem == nil {
@@ -1662,7 +1676,7 @@ func (t *Table) collectApplyColdRunNeedsLocked(muts []Mutation) applyColdRunNeed
 		}
 	}
 	addHydratePending := func(itemKey queue.ItemKey) {
-		if !hasEvictedPending || t.pendingFinalizes.HasItemKey(itemKey) {
+		if !hasEvictedPending || t.pendingFinalizes.HasItemKey(itemKey) || !t.coldPendingFinBloomMayContain(itemKey) {
 			return
 		}
 		if seenHydPending == nil {
@@ -1674,7 +1688,7 @@ func (t *Table) collectApplyColdRunNeedsLocked(muts []Mutation) applyColdRunNeed
 		}
 	}
 	addCheckPending := func(itemKey queue.ItemKey) {
-		if !hasEvictedPending || t.pendingFinalizes.HasItemKey(itemKey) {
+		if !hasEvictedPending || t.pendingFinalizes.HasItemKey(itemKey) || !t.coldPendingFinBloomMayContain(itemKey) {
 			return
 		}
 		if seenCheckPending == nil {
@@ -1686,7 +1700,7 @@ func (t *Table) collectApplyColdRunNeedsLocked(muts []Mutation) applyColdRunNeed
 		}
 	}
 	addClaimColdItem := func(itemKey queue.ItemKey) {
-		if !hasEvictedRuns {
+		if !hasEvictedRuns || !t.coldItemBloomMayContain(itemKey) {
 			return
 		}
 		if seenClaimCold == nil {
@@ -1914,6 +1928,9 @@ func (t *Table) probeApplyColdRunNeedsOffLock(needs applyColdRunNeeds) (needsGat
 	}
 	maxValid, aborted := t.coldIdxReadState()
 	for _, gid := range needs.runGIDs {
+		if !t.coldRunBloomMayContain(gid) {
+			continue
+		}
 		_, ok, rErr := t.coldIdx.GetColdRun(gid, maxValid, aborted)
 		if rErr != nil {
 			return false, nil, t.wrapApplyColdIdxReadErr(rErr)
@@ -1923,6 +1940,9 @@ func (t *Table) probeApplyColdRunNeedsOffLock(needs applyColdRunNeeds) (needsGat
 		}
 	}
 	for _, lk := range needs.lockKeys {
+		if !t.coldLockBloomMayContain(lk) {
+			continue
+		}
 		_, ok, rErr := t.coldIdx.GetColdSingletonLock(lk.ScopeL4, lk.KeyHash, maxValid, aborted)
 		if rErr != nil {
 			return false, nil, t.wrapApplyColdIdxReadErr(rErr)
@@ -1932,6 +1952,9 @@ func (t *Table) probeApplyColdRunNeedsOffLock(needs applyColdRunNeeds) (needsGat
 		}
 	}
 	for _, ik := range needs.runItemKeys {
+		if !t.coldRunItemBloomMayContain(ik) {
+			continue
+		}
 		_, ok, rErr := t.coldIdx.GetColdRunByItem(ik, maxValid, aborted)
 		if rErr != nil {
 			return false, nil, t.wrapApplyColdIdxReadErr(rErr)
@@ -1941,6 +1964,9 @@ func (t *Table) probeApplyColdRunNeedsOffLock(needs applyColdRunNeeds) (needsGat
 		}
 	}
 	for _, fk := range needs.hydratePendingKeys {
+		if !t.coldPendingFinBloomMayContain(fk) {
+			continue
+		}
 		_, ok, rErr := t.coldIdx.GetColdPendingFinalizeByItemKey(fk, maxValid, aborted)
 		if rErr != nil {
 			return false, nil, t.wrapApplyColdIdxReadErr(rErr)
@@ -1950,11 +1976,14 @@ func (t *Table) probeApplyColdRunNeedsOffLock(needs applyColdRunNeeds) (needsGat
 		}
 	}
 	for _, ik := range needs.claimColdItemKeys {
+		if !t.coldItemBloomMayContain(ik) {
+			continue
+		}
 		ent, _, ok, rErr := t.lookupLiveColdItemErrAt(ik, maxValid, aborted)
 		if rErr != nil {
 			return false, nil, rErr
 		}
-		if ok {
+		if ok && t.coldRunBloomMayContain(ent.GroupID) {
 			_, runOK, gErr := t.coldIdx.GetColdRun(ent.GroupID, maxValid, aborted)
 			if gErr != nil {
 				return false, nil, t.wrapApplyColdIdxReadErr(gErr)
@@ -1965,6 +1994,9 @@ func (t *Table) probeApplyColdRunNeedsOffLock(needs applyColdRunNeeds) (needsGat
 		}
 	}
 	for _, fk := range needs.checkPendingKeys {
+		if !t.coldPendingFinBloomMayContain(fk) {
+			continue
+		}
 		_, ok, rErr := t.coldIdx.GetColdPendingFinalizeByItemKey(fk, maxValid, aborted)
 		if rErr != nil {
 			return false, nil, t.wrapApplyColdIdxReadErr(rErr)
@@ -2075,9 +2107,10 @@ func (t *Table) executeWideColdCancelLocked(r *overlayRec, m *Mutation, resumeId
 		totalDelta              coldRunCancelDelta
 		retiredDelKeys          ColdRunDeleteKeys
 		retiredDelKeysOverflow  bool
-		wideCancelMutatedCurKey bool
-		wideCancelMatchedKey    ColdPendingFinalizeKey
-		ptrHash                 = m.Pointer.PointerHash()
+		wideCancelMutatedCurKey     bool
+		wideCancelMatchedKey        ColdPendingFinalizeKey
+		wideCancelNewPendingFinKeys []queue.ItemKey
+		ptrHash                     = m.Pointer.PointerHash()
 	)
 
 	// Bounded chunk loop strictly OFF cmu.
@@ -2239,6 +2272,7 @@ func (t *Table) executeWideColdCancelLocked(r *overlayRec, m *Mutation, resumeId
 					New:                next,
 				})
 				batch.PendingFinalizes = append(batch.PendingFinalizes, pf)
+				wideCancelNewPendingFinKeys = append(wideCancelNewPendingFinKeys, queue.FinalizeItemKey(pf.GroupID))
 				if t.coldPendingFinCursor.hasCursor &&
 					t.coldPendingFinCursor.hasEpochCursor &&
 					t.coldPendingFinCursor.afterEnqueueLSN == pf.EnqueueLSN &&
@@ -2322,6 +2356,8 @@ func (t *Table) executeWideColdCancelLocked(r *overlayRec, m *Mutation, resumeId
 		}
 	}
 
+	// Update pending-finalize Bloom BEFORE publishing stageEp / incrementing count.
+	t.coldPendingFinBloomAddKeys(wideCancelNewPendingFinKeys)
 	runSeqEntered := t.beginRunOwnerSeqLocked()
 	t.publishRunCancelEpochLocked(stageEp)
 	t.runs.applyColdRunCancelDelta(totalDelta)

@@ -1483,6 +1483,7 @@ func TestColdPtrEvict_MultiClaimReplayResumesAfterConcurrentSpill(t *testing.T) 
 		IsWheel:     false,
 		ItemID:      ci3.ItemID,
 	}}))
+	tbl.coldItemBloom.Add(ci3.ItemIDHash)
 	tbl.coldSpillSeq.Add(1)
 	tbl.coldGateMu.Unlock()
 

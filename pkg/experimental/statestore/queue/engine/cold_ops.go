@@ -1258,6 +1258,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 			}
 			var putErr error
 			if writeIdx && t.coldIdx != nil && len(idxEntries) > 0 {
+				t.coldItemBloomAddEntries(idxEntries)
 				putErr = t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), idxEntries)
 				if putErr != nil {
 					t.recordColdIdxFatalErr(putErr)
@@ -1468,6 +1469,7 @@ func (t *Table) insertPromotedColdBatch(batch []coldqueue.ColdItem, stormMode bo
 				}
 			}
 			if len(allEntries) > 0 {
+				t.coldItemBloomAddEntries(allEntries)
 				if putErr := t.coldIdx.PutBatch(t.currentSpillEpoch.Load(), allEntries); putErr != nil {
 					t.recordColdIdxFatalErr(putErr)
 					freeAllPlanHandles()

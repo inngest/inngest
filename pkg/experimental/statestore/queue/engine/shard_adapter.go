@@ -1730,7 +1730,7 @@ func (t *Table) HasPendingColdMaintWork() bool {
 		return true
 	}
 	if t.coldIdx != nil {
-		if t.coldScrubActive.Load() {
+		if t.coldScrubActive.Load() || t.HasPendingColdBloomMaint() {
 			return true
 		}
 		if t.checkpointLSN.Load() > 0 && t.committedSpillEpoch.Load() > 0 && t.persistedCommitLSN.Load() > 0 {

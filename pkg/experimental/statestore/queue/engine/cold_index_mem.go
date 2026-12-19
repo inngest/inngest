@@ -704,6 +704,43 @@ func (m *MemColdIndex) GetItemsBatch(itemKeys []queue.ItemKey, maxValidEpoch uin
 	return results, nil
 }
 
+// ScanLiveItemKeys invokes fn for each distinct ItemIDHash that has a live
+// (non-deleted) 'i' record visible under (maxValidEpoch, aborted).
+// Callbacks run strictly off m.mu.
+func (m *MemColdIndex) ScanLiveItemKeys(ctx context.Context, maxValidEpoch uint64, aborted []EpochRange, fn func(queue.ItemKey) bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ErrColdIndexClosed
+	}
+	if maxValidEpoch == 0 || len(m.items) == 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	live := make([]queue.ItemKey, 0, len(m.items))
+	for itemKey, byEpoch := range m.items {
+		if _, ok := resolveMemColdEntry(byEpoch, maxValidEpoch, aborted); ok {
+			live = append(live, itemKey)
+		}
+	}
+	m.mu.Unlock()
+
+	for i, k := range live {
+		if i&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if !fn(k) {
+			return nil
+		}
+	}
+	return nil
+}
+
 // ItemsByGroup returns the newest valid entry per distinct ItemIDHash in
 // groupID, sorted by ItemIDHash ascending with ItemID omitted.
 func (m *MemColdIndex) ItemsByGroup(groupID [16]byte, maxValidEpoch uint64, aborted []EpochRange) ([]ColdIndexEntry, error) {

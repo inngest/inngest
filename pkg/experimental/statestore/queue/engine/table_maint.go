@@ -1187,6 +1187,10 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 		}
 	}
 
+	// 4c. O(1) empty-family cold Bloom reclamation under coldGateMu (zero I/O);
+	//     full live-key seeding/rebuild scans run strictly off coldGateMu below.
+	t.resetEmptyColdBloomsUnderColdGateLocked()
+
 	var minLiveColdSegLSN uint64
 	if hasMaint {
 		minLiveColdSegLSN = maintStore.MinLiveSegmentLSN(t.vshard)
@@ -1202,6 +1206,12 @@ func (t *Table) MaintainCold(ctx context.Context, nowMS int64, walOldestRetained
 	t.coldGateMu.Unlock()
 
 	t.maintainPendingIdxDeletes(ctx)
+
+	// 4d. Off-gate cold Bloom seeding & threshold rebuilds (strictly off
+	//     coldGateMu so Pebble prefix scans never stall refills, spills, or checkpoints).
+	if bErr := t.maintainColdBloomsOffGate(ctx); bErr != nil {
+		recordErr(bErr)
+	}
 
 	// 5. Post-clearance tombstone GC (reclaims pointer tombstones and bulk rules
 	//    immediately once step 4/4b clears unscrubbedDropLSN and no deletes are pending).

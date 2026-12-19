@@ -111,6 +111,7 @@ func (t *Table) repairColdHintsLocked(ctx context.Context, moves []coldqueue.Rel
 		t.recordColdIdxErr(err)
 		return 0, err
 	}
+	t.coldItemBloomAddEntries(entries)
 	t.publishStagedEpochLocked(epoch)
 	t.setCurrentSpillEpoch(t.allocStagedEpochLocked())
 	t.pendingHintWrites += uint64(len(entries))
