@@ -171,6 +171,7 @@ type overlayRec struct {
 	refs               int32
 	hasCaller          bool
 	hasPark            bool
+	hasClaim           bool
 	outcome            atomic.Pointer[applyOutcome]
 	retryErr           atomic.Pointer[error]
 	resumeIdx          int
@@ -303,6 +304,7 @@ func (t *Table) prepareOverlayRec(muts []Mutation, callerRef bool) (*overlayRec,
 	r.cost = cost
 	r.hasCaller = callerRef
 	r.hasPark = hasPark
+	r.hasClaim = false
 	r.reservedArenaBytes.Store(0)
 	r.outcome.Store(nil)
 	r.resumeIdx = 0
@@ -615,6 +617,12 @@ func (t *Table) CanAdmitReplicatedBatch(payloads [][]byte) (bool, error) {
 }
 
 func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
+	var wakePrefetch bool
+	defer func() {
+		if wakePrefetch {
+			t.maybeWakeFollowerPrefetch()
+		}
+	}()
 	t.cmu.Lock()
 	defer t.cmu.Unlock()
 
@@ -640,6 +648,14 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 		t.overlayUsed.Add(cost)
 	}
 
+	hasClaim := false
+	for i := range muts {
+		if muts[i].Op == OpClaim && !queue.IsFinalizePointer(muts[i].Pointer) && muts[i].Flags&queue.ItemFlagFinalize == 0 {
+			hasClaim = true
+			break
+		}
+	}
+
 	b := getOverlayBuf(bufSize, class)
 	p := append(b.b[:0], payload...)
 	r := overlayRecPool.Get().(*overlayRec)
@@ -649,6 +665,7 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 	r.cost = cost
 	r.refs = 1
 	r.hasCaller = false
+	r.hasClaim = hasClaim
 	r.outcome.Store(nil)
 	r.next = nil
 	r.prev = nil
@@ -667,6 +684,10 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 		return fmt.Errorf("statestore/queue: replicated LSN %d at or below last LSN %d", lsn, last)
 	}
 	t.enqueueOverlayLocked(r)
+	if hasClaim {
+		t.raiseMaxReplicatedClaimLSN(lsn)
+		wakePrefetch = true
+	}
 	for i := range muts {
 		t.rememberCancelLocked(lsn, &muts[i])
 		if muts[i].Op == OpParkBucket {
@@ -831,6 +852,7 @@ func (t *Table) applyWithMode(lsn uint64, mode applyForceMode) error {
 	t.unlockCommit()
 	t.enqueueApplyAsyncSpills(spillPtrs, spillGen)
 	t.maybeScheduleAsyncArenaHeadroomSpill()
+	t.maybeWakeFollowerPrefetch()
 	t.tryDrainPendingColdOps()
 	return nil
 }
@@ -1054,8 +1076,17 @@ func (t *Table) truncateImpl(lsn uint64, strict bool) error {
 			break
 		}
 	}
+	for {
+		mc := t.maxReplicatedClaimLSN.Load()
+		if mc <= lsn || t.maxReplicatedClaimLSN.CompareAndSwap(mc, lsn) {
+			break
+		}
+	}
 	t.omu.Unlock()
 	t.qmu.Unlock()
+	if t.followerPrefetch != nil {
+		t.followerPrefetch.clear()
+	}
 
 	// Release dropped uncommitted records and clear any pending claim reservations
 	// staged at LSN > lsn.
@@ -1225,7 +1256,17 @@ func (t *Table) drainCommittedWithModeLocked(target uint64, mode applyForceMode)
 			t.overlayHead.prev = nil
 		}
 		last.next = nil
+		hasMoreOverlay := t.overlayHead != nil
 		t.omu.Unlock()
+		if t.followerPrefetch != nil {
+			t.followerPrefetch.clearSaturatedIfAt(first.lsn)
+			if hasMoreOverlay {
+				// Double-buffered pipelining: wake prefetcher immediately
+				// (strictly lock-free) so chunk N+1 prefetches in parallel
+				// while chunk N applies.
+				t.maybeWakeFollowerPrefetch()
+			}
+		}
 		sim.BuggifyYield("queue.apply.after_pop")
 
 		// every stage that got an LSN below the popped records is in the

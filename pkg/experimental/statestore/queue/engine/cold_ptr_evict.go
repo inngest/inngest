@@ -269,6 +269,10 @@ func (t *Table) resolvePointerKey(ptrHash coldqueue.PointerHash) (queue.PointerK
 }
 
 func (t *Table) resolvePointerKeyAt(ptrHash coldqueue.PointerHash, maxValid uint64, aborted []EpochRange) (queue.PointerKey, bool, error) {
+	return t.resolvePointerKeyAtMode(ptrHash, maxValid, aborted, true)
+}
+
+func (t *Table) resolvePointerKeyAtMode(ptrHash coldqueue.PointerHash, maxValid uint64, aborted []EpochRange, recordErrors bool) (queue.PointerKey, bool, error) {
 	if ptr, ok := t.ptrReg.Lookup(ptrHash); ok {
 		return ptr, true, nil
 	}
@@ -284,10 +288,14 @@ func (t *Table) resolvePointerKeyAt(ptrHash coldqueue.PointerHash, maxValid uint
 			return queue.PointerKey{}, false, err
 		}
 		if isFatalColdStorageErr(err) {
-			t.recordColdIdxFatalErr(err)
+			if recordErrors {
+				t.recordColdIdxFatalErr(err)
+			}
 			return queue.PointerKey{}, false, err
 		}
-		t.recordColdIdxErr(err)
+		if recordErrors {
+			t.recordColdIdxErr(err)
+		}
 		return queue.PointerKey{}, false, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
 	}
 	return ptr, ok, nil
@@ -2258,6 +2266,10 @@ type liveColdItemLookup struct {
 // filtering as lookupLiveColdItemErrAt.
 // The caller must not own cmu, st.mu, or trackerMu.
 func (t *Table) lookupLiveColdItemsBatchErrAt(itemKeys []queue.ItemKey, maxValid uint64, aborted []EpochRange) ([]liveColdItemLookup, error) {
+	return t.lookupLiveColdItemsBatchAt(itemKeys, maxValid, aborted, true)
+}
+
+func (t *Table) lookupLiveColdItemsBatchAt(itemKeys []queue.ItemKey, maxValid uint64, aborted []EpochRange, recordErrors bool) ([]liveColdItemLookup, error) {
 	if len(itemKeys) == 0 {
 		return nil, nil
 	}
@@ -2274,13 +2286,17 @@ func (t *Table) lookupLiveColdItemsBatchErrAt(itemKeys []queue.ItemKey, maxValid
 			return nil, err
 		}
 		if isFatalColdStorageErr(err) {
-			t.recordColdIdxFatalErr(err)
+			if recordErrors {
+				t.recordColdIdxFatalErr(err)
+			}
 			return nil, err
 		}
 		if isCallerValidationColdIdxErr(err) {
 			return nil, err
 		}
-		t.recordColdIdxErr(err)
+		if recordErrors {
+			t.recordColdIdxErr(err)
+		}
 		return nil, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
 	}
 	type resolvedPtr struct {
@@ -2305,14 +2321,14 @@ func (t *Table) lookupLiveColdItemsBatchErrAt(itemKeys []queue.ItemKey, maxValid
 			if cached, ok := ptrCache[ent.PointerHash]; ok {
 				ptr, hasPtr = cached.ptr, cached.found
 			} else {
-				ptr, hasPtr, pErr = t.resolvePointerKeyAt(ent.PointerHash, maxValid, aborted)
+				ptr, hasPtr, pErr = t.resolvePointerKeyAtMode(ent.PointerHash, maxValid, aborted, recordErrors)
 				if pErr != nil {
 					return nil, pErr
 				}
 				ptrCache[ent.PointerHash] = resolvedPtr{ptr: ptr, found: hasPtr}
 			}
 		} else {
-			ptr, hasPtr, pErr = t.resolvePointerKeyAt(ent.PointerHash, maxValid, aborted)
+			ptr, hasPtr, pErr = t.resolvePointerKeyAtMode(ent.PointerHash, maxValid, aborted, recordErrors)
 			if pErr != nil {
 				return nil, pErr
 			}
@@ -2336,10 +2352,204 @@ func (t *Table) lookupLiveColdItemsBatchErrAt(itemKeys []queue.ItemKey, maxValid
 	return out, nil
 }
 
+// hydrateColdItemPayloadsOffLock hydrates full ItemID/ConstraintKeys/Payload
+// bytes for payloadKeys already marked found in items, coalescing shallow
+// Pebble FIFO scans per pointer and ODirect disk reads via ReadItemsBatch.
+// Shared between resolveApplyColdOffLock and followerColdPrefetcher.
+// The caller must not own cmu, st.mu, or trackerMu.
+func (t *Table) hydrateColdItemPayloadsOffLock(items map[queue.ItemKey]applyColdItemView, payloadKeys []queue.ItemKey, maxValid uint64, aborted []EpochRange, recordErrors bool) error {
+	if len(payloadKeys) == 0 {
+		return nil
+	}
+	type shallowGroup struct {
+		ptrHash coldqueue.PointerHash
+		minAtMS int64
+		maxAtMS int64
+		keys    []queue.ItemKey
+	}
+	var shallowOrder []coldqueue.PointerHash
+	var shallowGroups map[coldqueue.PointerHash]*shallowGroup
+	var odirectKeys []queue.ItemKey
+	var odirectReqs []coldqueue.ReadItemReq
+
+	for _, k := range payloadKeys {
+		iv, ok := items[k]
+		if !ok || !iv.found || iv.hasPayload {
+			continue
+		}
+		ent := iv.entry
+		if ent.IsShallow && t.coldIdx != nil {
+			if shallowGroups == nil {
+				shallowGroups = make(map[coldqueue.PointerHash]*shallowGroup, 4)
+			}
+			g := shallowGroups[ent.PointerHash]
+			if g == nil {
+				g = &shallowGroup{
+					ptrHash: ent.PointerHash,
+					minAtMS: ent.AtMS,
+					maxAtMS: ent.AtMS,
+				}
+				shallowGroups[ent.PointerHash] = g
+				shallowOrder = append(shallowOrder, ent.PointerHash)
+			} else {
+				if ent.AtMS < g.minAtMS {
+					g.minAtMS = ent.AtMS
+				}
+				if ent.AtMS > g.maxAtMS {
+					g.maxAtMS = ent.AtMS
+				}
+			}
+			g.keys = append(g.keys, k)
+		} else {
+			odirectKeys = append(odirectKeys, k)
+			odirectReqs = append(odirectReqs, coldqueue.ReadItemReq{
+				Ptr:        ent.PointerHash,
+				ItemIDHash: ent.ItemIDHash,
+				EnqueueLSN: ent.EnqueueLSN,
+				MutLSN:     ent.MutLSN,
+				AtMS:       ent.AtMS,
+				Hint:       ent.ColdLoc,
+			})
+		}
+	}
+
+	// Hydrate shallow cold FIFO items ('q') coalesced per pointer.
+	for _, ph := range shallowOrder {
+		g := shallowGroups[ph]
+		scanned, err := t.coldIdx.ScanShallowFIFO(ShallowFIFOScanOptions{
+			PointerHash: g.ptrHash,
+			Lane:        coldqueue.LaneNormal,
+			HasFromMS:   true,
+			FromMS:      g.minAtMS,
+			HasUntilMS:  true,
+			UntilMS:     g.maxAtMS,
+			Limit:       math.MaxInt,
+		}, maxValid, aborted)
+		if err != nil {
+			if errors.Is(err, ErrColdIndexClosed) {
+				if t.closed.Load() {
+					return queue.ErrClosed
+				}
+				return err
+			}
+			if isFatalColdStorageErr(err) {
+				if recordErrors {
+					t.recordColdIdxFatalErr(err)
+				}
+				return err
+			}
+			if recordErrors {
+				t.recordColdIdxErr(err)
+			}
+			return fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
+		}
+		want := make(map[queue.ItemKey]ColdIndexEntry, len(g.keys))
+		for _, k := range g.keys {
+			want[k] = items[k].entry
+		}
+		for i := range scanned {
+			ci := &scanned[i].Item
+			ent, needed := want[ci.ItemIDHash]
+			if !needed {
+				continue
+			}
+			if ci.EnqueueLSN == ent.EnqueueLSN && coldItemMutLSN(ci) == ent.MutLSN {
+				iv := items[ci.ItemIDHash]
+				iv.hasPayload = true
+				iv.itemID = ci.ItemID
+				iv.constraintKeys = ci.ConstraintKeys
+				iv.payload = ci.Payload
+				items[ci.ItemIDHash] = iv
+				delete(want, ci.ItemIDHash)
+				if len(want) == 0 {
+					break
+				}
+			}
+		}
+		// If a shallow item was promoted to ODirect concurrently, fall back
+		// to ODirect lookup (same fallback path as GetItem).
+		for _, k := range g.keys {
+			if _, missing := want[k]; !missing {
+				continue
+			}
+			ent := items[k].entry
+			odirectKeys = append(odirectKeys, k)
+			odirectReqs = append(odirectReqs, coldqueue.ReadItemReq{
+				Ptr:        ent.PointerHash,
+				ItemIDHash: ent.ItemIDHash,
+				EnqueueLSN: ent.EnqueueLSN,
+				MutLSN:     ent.MutLSN,
+				AtMS:       ent.AtMS,
+				Hint:       ent.ColdLoc,
+			})
+		}
+	}
+
+	// Hydrate ODirect cold items with block/slot-coalesced batch reads.
+	if len(odirectReqs) > 0 && t.cold != nil {
+		handleColdReadErr := func(err error) error {
+			if errors.Is(err, coldqueue.ErrStoreClosed) {
+				if t.closed.Load() {
+					return queue.ErrClosed
+				}
+				return err
+			}
+			if isFatalColdStorageErr(err) {
+				if recordErrors {
+					t.recordColdIdxFatalErr(err)
+				}
+				return err
+			}
+			if recordErrors {
+				t.recordColdIdxErr(err)
+			}
+			return fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
+		}
+		if bs, ok := t.cold.(coldBatchReadStore); ok {
+			res, err := bs.ReadItemsBatch(context.Background(), t.vshard, odirectReqs)
+			if err != nil {
+				return handleColdReadErr(err)
+			}
+			for i, r := range res {
+				if !r.Found {
+					continue
+				}
+				k := odirectKeys[i]
+				iv := items[k]
+				iv.hasPayload = true
+				iv.itemID = r.Item.ItemID
+				iv.constraintKeys = r.Item.ConstraintKeys
+				iv.payload = r.Item.Payload
+				items[k] = iv
+			}
+		} else if ciStore, ok := t.cold.(coldInspectionStore); ok {
+			ctx := context.Background()
+			for i, req := range odirectReqs {
+				ci, found, err := ciStore.ReadItemAt(ctx, t.vshard, req.Ptr, req.ItemIDHash, req.EnqueueLSN, req.MutLSN, req.AtMS, req.Hint)
+				if err != nil {
+					return handleColdReadErr(err)
+				}
+				if !found {
+					continue
+				}
+				k := odirectKeys[i]
+				iv := items[k]
+				iv.hasPayload = true
+				iv.itemID = ci.ItemID
+				iv.constraintKeys = ci.ConstraintKeys
+				iv.payload = ci.Payload
+				items[k] = iv
+			}
+		}
+	}
+	return nil
+}
+
 // resolveApplyColdOffLock performs all ColdIndex lookups and OpClaim cold
 // payload hydrations for one overlay record (or coalesced batch window)
 // strictly OFF cmu, st.mu, and trackerMu.
 func (t *Table) resolveApplyColdOffLock(needItems []queue.ItemKey, needPayloads map[queue.ItemKey]struct{}, needPtrs []queue.PointerKey) (applyColdCache, error) {
+	restoreGen := t.restoreGen.Load()
 	maxValid, aborted := t.coldIdxReadState()
 	ownerSeq := t.ptrOwnerSeq.Load()
 	runOwnerSeq := t.runOwnerSeq.Load()
@@ -2353,183 +2563,63 @@ func (t *Table) resolveApplyColdOffLock(needItems []queue.ItemKey, needPayloads 
 	}
 	if len(needItems) > 0 {
 		cache.items = make(map[queue.ItemKey]applyColdItemView, len(needItems))
-		type shallowGroup struct {
-			ptrHash coldqueue.PointerHash
-			minAtMS int64
-			maxAtMS int64
-			keys    []queue.ItemKey
-		}
-		var shallowOrder []coldqueue.PointerHash
-		var shallowGroups map[coldqueue.PointerHash]*shallowGroup
-		var odirectKeys []queue.ItemKey
-		var odirectReqs []coldqueue.ReadItemReq
 
-		lookedUp, err := t.lookupLiveColdItemsBatchErrAt(needItems, maxValid, aborted)
-		if err != nil {
-			return applyColdCache{}, err
-		}
-		for i, k := range needItems {
-			ent, ptr, ok := lookedUp[i].entry, lookedUp[i].ptr, lookedUp[i].found
-			cache.items[k] = applyColdItemView{entry: ent, ptr: ptr, found: ok}
-			if !ok || len(needPayloads) == 0 {
-				continue
-			}
-			if _, wantPayload := needPayloads[k]; !wantPayload {
-				continue
-			}
-			if ent.IsShallow && t.coldIdx != nil {
-				if shallowGroups == nil {
-					shallowGroups = make(map[coldqueue.PointerHash]*shallowGroup, 4)
+		uncachedItems := needItems
+		if t.followerPrefetch != nil && len(needPayloads) > 0 {
+			if prefetched := t.followerPrefetch.takeBatch(needItems, needPayloads, restoreGen); len(prefetched) > 0 {
+				uncachedItems = nil
+				for i, k := range needItems {
+					if pf := prefetched[i]; pf != nil {
+						// Strictly validate against current epoch state,
+						// pending retirement masks, tombstones/coldSuperseded,
+						// and coldPrefetchGen (checked AFTER retired/tombstone
+						// checks so mask release or tombstone GC cannot create
+						// a zombie hit). Any failure falls back synchronously.
+						valid := pf.restoreGen == restoreGen &&
+							IsValidColdIdxEpoch(pf.entry.SpillEpoch, maxValid, aborted) &&
+							!t.isColdIdxEntryRetired(pf.entry.ItemIDHash, pf.entry.SpillEpoch, pf.entry.MutLSN) &&
+							!t.tombstones.IsColdItemDead(pf.ptr.Scope.L4, pf.entry.PointerHash, pf.entry.GroupID, pf.entry.ItemIDHash, pf.entry.EnqueueLSN, pf.entry.MutLSN) &&
+							pf.invalGen == t.coldPrefetchGen.Load() &&
+							t.restoreGen.Load() == restoreGen
+						if valid {
+							cache.items[k] = applyColdItemView{
+								entry:          pf.entry,
+								ptr:            pf.ptr,
+								found:          true,
+								hasPayload:     true,
+								itemID:         pf.itemID,
+								constraintKeys: pf.constraintKeys,
+								payload:        pf.payload,
+							}
+							t.followerPrefetch.cacheHits.Add(1)
+							continue
+						}
+						t.followerPrefetch.cacheRejects.Add(1)
+					}
+					uncachedItems = append(uncachedItems, k)
 				}
-				g := shallowGroups[ent.PointerHash]
-				if g == nil {
-					g = &shallowGroup{
-						ptrHash: ent.PointerHash,
-						minAtMS: ent.AtMS,
-						maxAtMS: ent.AtMS,
-					}
-					shallowGroups[ent.PointerHash] = g
-					shallowOrder = append(shallowOrder, ent.PointerHash)
-				} else {
-					if ent.AtMS < g.minAtMS {
-						g.minAtMS = ent.AtMS
-					}
-					if ent.AtMS > g.maxAtMS {
-						g.maxAtMS = ent.AtMS
-					}
-				}
-				g.keys = append(g.keys, k)
-			} else {
-				odirectKeys = append(odirectKeys, k)
-				odirectReqs = append(odirectReqs, coldqueue.ReadItemReq{
-					Ptr:        ent.PointerHash,
-					ItemIDHash: ent.ItemIDHash,
-					EnqueueLSN: ent.EnqueueLSN,
-					MutLSN:     ent.MutLSN,
-					AtMS:       ent.AtMS,
-					Hint:       ent.ColdLoc,
-				})
 			}
 		}
 
-		// Hydrate shallow cold FIFO items ('q') coalesced per pointer.
-		for _, ph := range shallowOrder {
-			g := shallowGroups[ph]
-			scanned, err := t.coldIdx.ScanShallowFIFO(ShallowFIFOScanOptions{
-				PointerHash: g.ptrHash,
-				Lane:        coldqueue.LaneNormal,
-				HasFromMS:   true,
-				FromMS:      g.minAtMS,
-				HasUntilMS:  true,
-				UntilMS:     g.maxAtMS,
-				Limit:       math.MaxInt,
-			}, maxValid, aborted)
+		if len(uncachedItems) > 0 {
+			lookedUp, err := t.lookupLiveColdItemsBatchErrAt(uncachedItems, maxValid, aborted)
 			if err != nil {
-				if errors.Is(err, ErrColdIndexClosed) {
-					if t.closed.Load() {
-						return applyColdCache{}, queue.ErrClosed
-					}
-					return applyColdCache{}, err
-				}
-				if isFatalColdStorageErr(err) {
-					t.recordColdIdxFatalErr(err)
-					return applyColdCache{}, err
-				}
-				t.recordColdIdxErr(err)
-				return applyColdCache{}, fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
+				return applyColdCache{}, err
 			}
-			want := make(map[queue.ItemKey]ColdIndexEntry, len(g.keys))
-			for _, k := range g.keys {
-				want[k] = cache.items[k].entry
-			}
-			for i := range scanned {
-				ci := &scanned[i].Item
-				ent, needed := want[ci.ItemIDHash]
-				if !needed {
+			var payloadKeys []queue.ItemKey
+			for i, k := range uncachedItems {
+				ent, ptr, ok := lookedUp[i].entry, lookedUp[i].ptr, lookedUp[i].found
+				cache.items[k] = applyColdItemView{entry: ent, ptr: ptr, found: ok}
+				if !ok || len(needPayloads) == 0 {
 					continue
 				}
-				if ci.EnqueueLSN == ent.EnqueueLSN && coldItemMutLSN(ci) == ent.MutLSN {
-					iv := cache.items[ci.ItemIDHash]
-					iv.hasPayload = true
-					iv.itemID = ci.ItemID
-					iv.constraintKeys = ci.ConstraintKeys
-					iv.payload = ci.Payload
-					cache.items[ci.ItemIDHash] = iv
-					delete(want, ci.ItemIDHash)
-					if len(want) == 0 {
-						break
-					}
+				if _, wantPayload := needPayloads[k]; wantPayload {
+					payloadKeys = append(payloadKeys, k)
 				}
 			}
-			// If a shallow item was promoted to ODirect concurrently, fall back
-			// to ODirect lookup (same fallback path as GetItem).
-			for _, k := range g.keys {
-				if _, missing := want[k]; !missing {
-					continue
-				}
-				ent := cache.items[k].entry
-				odirectKeys = append(odirectKeys, k)
-				odirectReqs = append(odirectReqs, coldqueue.ReadItemReq{
-					Ptr:        ent.PointerHash,
-					ItemIDHash: ent.ItemIDHash,
-					EnqueueLSN: ent.EnqueueLSN,
-					MutLSN:     ent.MutLSN,
-					AtMS:       ent.AtMS,
-					Hint:       ent.ColdLoc,
-				})
-			}
-		}
-
-		// Hydrate ODirect cold items with block/slot-coalesced batch reads.
-		if len(odirectReqs) > 0 && t.cold != nil {
-			handleColdReadErr := func(err error) error {
-				if errors.Is(err, coldqueue.ErrStoreClosed) {
-					if t.closed.Load() {
-						return queue.ErrClosed
-					}
-					return err
-				}
-				if isFatalColdStorageErr(err) {
-					t.recordColdIdxFatalErr(err)
-					return err
-				}
-				t.recordColdIdxErr(err)
-				return fmt.Errorf("%w: %w", errTransientColdIdxRead, err)
-			}
-			if bs, ok := t.cold.(coldBatchReadStore); ok {
-				res, err := bs.ReadItemsBatch(context.Background(), t.vshard, odirectReqs)
-				if err != nil {
-					return applyColdCache{}, handleColdReadErr(err)
-				}
-				for i, r := range res {
-					if !r.Found {
-						continue
-					}
-					k := odirectKeys[i]
-					iv := cache.items[k]
-					iv.hasPayload = true
-					iv.itemID = r.Item.ItemID
-					iv.constraintKeys = r.Item.ConstraintKeys
-					iv.payload = r.Item.Payload
-					cache.items[k] = iv
-				}
-			} else if ciStore, ok := t.cold.(coldInspectionStore); ok {
-				ctx := context.Background()
-				for i, req := range odirectReqs {
-					ci, found, err := ciStore.ReadItemAt(ctx, t.vshard, req.Ptr, req.ItemIDHash, req.EnqueueLSN, req.MutLSN, req.AtMS, req.Hint)
-					if err != nil {
-						return applyColdCache{}, handleColdReadErr(err)
-					}
-					if !found {
-						continue
-					}
-					k := odirectKeys[i]
-					iv := cache.items[k]
-					iv.hasPayload = true
-					iv.itemID = ci.ItemID
-					iv.constraintKeys = ci.ConstraintKeys
-					iv.payload = ci.Payload
-					cache.items[k] = iv
+			if len(payloadKeys) > 0 {
+				if err := t.hydrateColdItemPayloadsOffLock(cache.items, payloadKeys, maxValid, aborted, true); err != nil {
+					return applyColdCache{}, err
 				}
 			}
 		}

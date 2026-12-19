@@ -873,9 +873,10 @@ type Table struct {
 	logger      *slog.Logger
 	cold        coldqueue.ColdQueueStore
 	coldIdx     ColdIndex
-	ownsColdIdx bool
-	asyncSpill  *asyncSpillWorker
-	observer    queue.ReadyObserver
+	ownsColdIdx      bool
+	asyncSpill       *asyncSpillWorker
+	followerPrefetch *followerColdPrefetcher
+	observer         queue.ReadyObserver
 
 	overlayBudget             int64
 	maxHotDRAMBytes           int64
@@ -1160,9 +1161,11 @@ type Table struct {
 	committed          atomic.Uint64
 	persistedCommitLSN atomic.Uint64
 	appliedLSN         atomic.Uint64
-	checkpointLSN      atomic.Uint64
-	restoreGen         atomic.Uint64
-	nextLeaseToken     atomic.Uint64
+	checkpointLSN         atomic.Uint64
+	restoreGen            atomic.Uint64
+	maxReplicatedClaimLSN atomic.Uint64
+	coldPrefetchGen       atomic.Uint64
+	nextLeaseToken        atomic.Uint64
 	lastAppliedNowMS   atomic.Int64
 
 	backlogSize       atomic.Int64
@@ -1368,6 +1371,9 @@ func NewTable(o TableOptions) (*Table, error) {
 	}
 	if t.cold != nil && shouldStartAsyncSpill(o.AsyncColdSpill, o.Clock) {
 		t.asyncSpill = newAsyncSpillWorker(t, defaultAsyncSpillQueueCap)
+		if t.coldIdx != nil {
+			t.followerPrefetch = newFollowerColdPrefetcher(t, maxFollowerPrefetchEntries, maxFollowerPrefetchBytes)
+		}
 	}
 	t.coldGate.lastTombGC.Store(int64(t.clock.MonoNow()))
 	return t, nil
@@ -2233,6 +2239,9 @@ func (t *Table) abortRunCancelEpochLocked(stageEp uint64) {
 
 func (t *Table) pruneAbortedEpochsUpToLocked(scrubbed []EpochRange, maxEpoch uint64) {
 	t.coldIdxMetaMu.Lock()
+	// Bump coldPrefetchGen BEFORE subtracting aborted ranges so a prefetched
+	// entry read under an old aborted-range view cannot slip past validation.
+	t.coldPrefetchGen.Add(1)
 	t.rawColdIdxAborted = coalesceEpochRanges(subtractAbortedEpochsUpTo(t.rawColdIdxAborted, scrubbed, maxEpoch))
 	t.rebuildColdIdxViewLocked()
 	t.coldIdxMetaMu.Unlock()
@@ -2660,6 +2669,15 @@ func (t *Table) raiseMaxStagedParkLSN(lsn uint64) {
 	}
 }
 
+func (t *Table) raiseMaxReplicatedClaimLSN(lsn uint64) {
+	for {
+		cur := t.maxReplicatedClaimLSN.Load()
+		if lsn <= cur || t.maxReplicatedClaimLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
 func (t *Table) clearPendingAboveLSN(lsn uint64) {
 	for i := range t.stripes {
 		st := &t.stripes[i]
@@ -2870,6 +2888,9 @@ func (t *Table) Close() error {
 	if t.asyncSpill != nil {
 		t.asyncSpill.beginStop()
 	}
+	if t.followerPrefetch != nil {
+		t.followerPrefetch.beginStop()
+	}
 	// Quiesce any in-flight drainCommittedLocked strictly OFF coldGateMu so an
 	// apply retry that needs coldGateMu to resume can observe closed and exit
 	// without deadlocking, while applyQuiesceWaiters blocks new drains.
@@ -2881,11 +2902,14 @@ func (t *Table) Close() error {
 	}
 	t.cmu.Unlock()
 
-	// Wait for the async cold spill worker to exit strictly OFF coldGateMu /
-	// cmu so an in-flight spill finishes cleanly before teardown closes cold
-	// index and off-heap arenas.
+	// Wait for the async cold spill and follower prefetch workers to exit
+	// strictly OFF coldGateMu / cmu so any in-flight background work finishes
+	// cleanly before teardown closes cold index and off-heap arenas.
 	if t.asyncSpill != nil {
 		t.asyncSpill.waitStopped()
+	}
+	if t.followerPrefetch != nil {
+		t.followerPrefetch.waitStopped()
 	}
 
 	// Acquire coldGateMu -> cmu so any in-flight off-cmu spill/refill completes

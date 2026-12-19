@@ -133,6 +133,7 @@ func (t *Table) resetPendingIdxDeletesLocked() {
 	t.failedIdxDeletes = 0
 	t.runIdxDeleteFailed = false
 	t.idxDeleteMaintBehind.Store(0)
+	t.coldPrefetchGen.Add(1)
 	t.pendingIdxRetiredMu.Lock()
 	t.pendingIdxRetired = nil
 	t.pendingIdxRetiredMu.Unlock()
@@ -316,6 +317,10 @@ func (t *Table) releaseIdxMasksLocked(deleted [][]ColdIndexDeleteKey, oldest uin
 	if len(deleted) == 0 {
 		return
 	}
+	// Bump coldPrefetchGen BEFORE clearing pendingIdxRetired masks so any
+	// prefetchedColdClaim sampled before the ColdIndex delete cannot slip past
+	// both isColdIdxEntryRetired and coldPrefetchGen validation.
+	t.coldPrefetchGen.Add(1)
 	t.pendingIdxRetiredMu.Lock()
 	defer t.pendingIdxRetiredMu.Unlock()
 	if len(t.pendingIdxDeletes) == 0 {

@@ -336,6 +336,10 @@ func (t *Table) gcTombstonesAt(gen, minLiveColdSegLSN, walOldestRetainedLSN, min
 	if t.unscrubbedDropLSN.Load() > 0 {
 		maxPtrRuleSafe = math.MaxUint64
 	}
+	// Bump coldPrefetchGen unconditionally BEFORE GC removes tombstones so any
+	// prefetched cold item read prior to GC cannot pass both IsColdItemDead and
+	// coldPrefetchGen validation after its tombstone is pruned.
+	t.coldPrefetchGen.Add(1)
 	n := t.tombstones.GCWithBounds(minLiveColdSegLSN, walOldestRetainedLSN, minCatchupSnapLSN, maxPtrRuleSafe)
 	t.coldGate.lastTombGC.Store(int64(t.clock.MonoNow()))
 	return n

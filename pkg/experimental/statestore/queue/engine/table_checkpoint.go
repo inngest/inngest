@@ -1199,16 +1199,31 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 	}
 
 	t.restoreGen.Add(1)
+	t.maxReplicatedClaimLSN.Store(0)
+	t.coldPrefetchGen.Add(1)
 	t.applyTrackAsyncSpill = false
 	t.applyAsyncSpillPtrs = nil
 	if t.asyncSpill != nil {
 		t.asyncSpill.resetHeadroomBackoff()
+	}
+	if t.followerPrefetch != nil {
+		t.followerPrefetch.clear()
 	}
 	// Keep runOwnerSeq and ptrOwnerSeq odd across the entire in-place
 	// replacement (including early error returns) so lock-free readers never
 	// observe cleared DRAM state or counts before restored state is installed.
 	runSeqEntered := t.beginRunOwnerSeqLocked()
 	defer func() {
+		// Re-bump restoreGen & coldPrefetchGen and clear followerPrefetch
+		// AFTER all overlay/tombstone/ColdIndex restore mutations complete
+		// (including any early error exit) while cmu + coldGateMu are still
+		// held and ptrOwnerSeq is still odd, so no racing runPass() can admit
+		// pre-restore entries or poison lastScannedLSN under post-restore gens.
+		t.restoreGen.Add(1)
+		t.coldPrefetchGen.Add(1)
+		if t.followerPrefetch != nil {
+			t.followerPrefetch.clear()
+		}
 		t.endRunOwnerSeqLocked(runSeqEntered)
 		t.ptrOwnerSeq.Add(1)
 	}()

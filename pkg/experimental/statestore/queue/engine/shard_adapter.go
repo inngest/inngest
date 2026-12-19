@@ -808,11 +808,19 @@ func (s *ShardStaging) AdvanceCommit(lsn uint64) {
 	if tbl == nil {
 		return
 	}
+	advanced := false
 	for {
 		cur := tbl.committed.Load()
-		if lsn <= cur || tbl.committed.CompareAndSwap(cur, lsn) {
-			return
+		if lsn <= cur {
+			break
 		}
+		if tbl.committed.CompareAndSwap(cur, lsn) {
+			advanced = true
+			break
+		}
+	}
+	if advanced {
+		tbl.maybeWakeFollowerPrefetch()
 	}
 }
 
