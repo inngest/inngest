@@ -677,6 +677,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				usedPages := seg.usedPages
 
 				var items []ColdItem
+				itemBaseIdx := consumedIdx
 				hasItems := false
 				if wb.dedicated != nil && wb.dedicated.seg == seg {
 					if wb.dedicated.flushing && wb.dedicated.flushDone != nil {
@@ -693,7 +694,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					// so concurrent PutFuture opens a fresh wb.dedicated and newly appended
 					// items are never destroyed by retireSegLocked(seg).
 					var ramErr error
-					items, ramErr = decodeDedicatedRAMItems(wb.dedicated.buf, wb.dedicated.curPage, wb.dedicated.curPageOff)
+					items, ramErr = decodeDedicatedRAMItemsFrom(wb.dedicated.buf, wb.dedicated.curPage, wb.dedicated.curPageOff, int(itemBaseIdx))
 					if ramErr != nil {
 						s.mu.Unlock()
 						return cascadedItems, cascadedBytes, false, ramErr
@@ -727,7 +728,8 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				var bytesRead int64
 				var readErr error
 				if !hasItems {
-					items, bytesRead, readErr = s.readDiskSegmentItems(blockID, blockEpoch, blockType, slotIdx, usedPages)
+					itemBaseIdx = consumedIdx
+					items, bytesRead, readErr = s.readDiskSegmentItemsFrom(blockID, blockEpoch, blockType, slotIdx, usedPages, int(consumedIdx))
 				}
 				if readErr != nil {
 					s.mu.Lock()
@@ -759,14 +761,19 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				var entries []cascadeEntry
 				endIdx := int(consumedIdx)
 				budgetHit := false
-				for idx := int(consumedIdx); idx < len(items); idx++ {
-					it := items[idx]
+				startRel := 0
+				if consumedIdx > itemBaseIdx {
+					startRel = int(consumedIdx - itemBaseIdx)
+				}
+				for rel := startRel; rel < len(items); rel++ {
+					idx := int(itemBaseIdx) + rel
+					it := items[rel]
 					itBytes := int64(ItemRecordOverhead + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload))
 					if budget.MaxBytes > 0 && cascadedItems > 0 && cascadedBytes+itBytes > budget.MaxBytes {
 						budgetHit = true
 						break
 					}
-					if isCanceled != nil && isCanceled(&items[idx]) {
+					if isCanceled != nil && isCanceled(&items[rel]) {
 						entries = append(entries, cascadeEntry{
 							origIdx:    uint32(idx),
 							skipped:    true,
@@ -788,11 +795,13 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					}
 				}
 				nextMinAtMS := EmptyWatermarkMS
-				if endIdx < len(items) {
-					for idx := endIdx; idx < len(items); idx++ {
-						if items[idx].AtMS < nextMinAtMS {
-							nextMinAtMS = items[idx].AtMS
-						}
+				remRel := endIdx - int(itemBaseIdx)
+				if remRel < 0 {
+					remRel = 0
+				}
+				for rel := remRel; rel < len(items); rel++ {
+					if items[rel].AtMS < nextMinAtMS {
+						nextMinAtMS = items[rel].AtMS
 					}
 				}
 
@@ -925,7 +934,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					}
 				}
 				consumedIdx := slab.consumedIdx
-				items, decErr := decodeColdItemStream(slab.buf[SlotHeaderSize : SlotHeaderSize+slab.payloadLen])
+				items, decErr := decodeColdItemStreamFrom(slab.buf[SlotHeaderSize:SlotHeaderSize+slab.payloadLen], int(consumedIdx))
 				if decErr != nil {
 					s.mu.Unlock()
 					return cascadedItems, cascadedBytes, false, decErr
@@ -945,14 +954,15 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 				var entries []cascadeEntry
 				endIdx := int(consumedIdx)
 				budgetHit := false
-				for idx := int(consumedIdx); idx < len(items); idx++ {
-					it := items[idx]
+				for rel := 0; rel < len(items); rel++ {
+					idx := int(consumedIdx) + rel
+					it := items[rel]
 					itBytes := int64(ItemRecordOverhead + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload))
 					if budget.MaxBytes > 0 && cascadedItems > 0 && cascadedBytes+itBytes > budget.MaxBytes {
 						budgetHit = true
 						break
 					}
-					if isCanceled != nil && isCanceled(&items[idx]) {
+					if isCanceled != nil && isCanceled(&items[rel]) {
 						entries = append(entries, cascadeEntry{
 							origIdx:    uint32(idx),
 							skipped:    true,
@@ -974,11 +984,9 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 					}
 				}
 				nextMinAtMS := EmptyWatermarkMS
-				if endIdx < len(items) {
-					for idx := endIdx; idx < len(items); idx++ {
-						if items[idx].AtMS < nextMinAtMS {
-							nextMinAtMS = items[idx].AtMS
-						}
+				for rel := endIdx - int(consumedIdx); rel < len(items); rel++ {
+					if items[rel].AtMS < nextMinAtMS {
+						nextMinAtMS = items[rel].AtMS
 					}
 				}
 
@@ -1198,6 +1206,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					usedPages := seg.usedPages
 
 					var items []ColdItem
+					itemBaseIdx := consumedIdx
 					hasItems := false
 					if wb.dedicated != nil && wb.dedicated.seg == seg {
 						if wb.dedicated.flushing && wb.dedicated.flushDone != nil {
@@ -1213,7 +1222,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 						// Seal & detach wb.dedicated BEFORE unlocking s.mu so concurrent
 						// PutFuture opens a fresh wb.dedicated and cannot lose items.
 						var ramErr error
-						items, ramErr = decodeDedicatedRAMItems(wb.dedicated.buf, wb.dedicated.curPage, wb.dedicated.curPageOff)
+						items, ramErr = decodeDedicatedRAMItemsFrom(wb.dedicated.buf, wb.dedicated.curPage, wb.dedicated.curPageOff, int(itemBaseIdx))
 						if ramErr != nil {
 							s.mu.Unlock()
 							return ramErr
@@ -1247,7 +1256,8 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					var bytesRead int64
 					var readErr error
 					if !hasItems {
-						items, bytesRead, readErr = s.readDiskSegmentItems(blockID, blockEpoch, blockType, slotIdx, usedPages)
+						itemBaseIdx = consumedIdx
+						items, bytesRead, readErr = s.readDiskSegmentItemsFrom(blockID, blockEpoch, blockType, slotIdx, usedPages, int(consumedIdx))
 					}
 					if readErr != nil {
 						s.mu.Lock()
@@ -1276,9 +1286,14 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					var localBytes int64
 					newConsumedIdx := consumedIdx
 
-					for idx := int(consumedIdx); idx < len(items); idx++ {
-						it := items[idx]
-						if isCanceled != nil && isCanceled(&items[idx]) {
+					startRel := 0
+					if consumedIdx > itemBaseIdx {
+						startRel = int(consumedIdx - itemBaseIdx)
+					}
+					for rel := startRel; rel < len(items); rel++ {
+						idx := int(itemBaseIdx) + rel
+						it := items[rel]
+						if isCanceled != nil && isCanceled(&items[rel]) {
 							localSkippedKeys = append(localSkippedKeys, coldIndexKeyOf(it))
 							newConsumedIdx = uint32(idx + 1)
 							continue
@@ -1391,7 +1406,7 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 						}
 					}
 					consumedIdx := slab.consumedIdx
-					items, decErr := decodeColdItemStream(slab.buf[SlotHeaderSize : SlotHeaderSize+slab.payloadLen])
+					items, decErr := decodeColdItemStreamFrom(slab.buf[SlotHeaderSize:SlotHeaderSize+slab.payloadLen], int(consumedIdx))
 					if decErr != nil {
 						s.mu.Unlock()
 						return decErr
@@ -1407,9 +1422,10 @@ func (s *ODirectFIFOWheelStore) promoteDueLevel(
 					var localBytes int64
 					newConsumedIdx := consumedIdx
 
-					for idx := int(consumedIdx); idx < len(items); idx++ {
-						it := items[idx]
-						if isCanceled != nil && isCanceled(&items[idx]) {
+					for rel := 0; rel < len(items); rel++ {
+						idx := int(consumedIdx) + rel
+						it := items[rel]
+						if isCanceled != nil && isCanceled(&items[rel]) {
 							localSkippedKeys = append(localSkippedKeys, coldIndexKeyOf(it))
 							newConsumedIdx = uint32(idx + 1)
 							continue

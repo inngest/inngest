@@ -280,15 +280,9 @@ func appendToStagingSlab(slab *stagingSlab, item ColdItem) error {
 }
 
 func repackStagingSlab(slab *stagingSlab, sortByPriority bool) error {
-	items, err := decodeColdItemStream(slab.buf[SlotHeaderSize : SlotHeaderSize+slab.payloadLen])
+	rem, err := decodeColdItemStreamFrom(slab.buf[SlotHeaderSize:SlotHeaderSize+slab.payloadLen], int(slab.consumedIdx))
 	if err != nil {
 		return err
-	}
-	rem := items
-	if int(slab.consumedIdx) < len(items) {
-		rem = items[slab.consumedIdx:]
-	} else {
-		rem = nil
 	}
 	if sortByPriority && len(rem) > 1 {
 		sorted := true
@@ -432,6 +426,7 @@ func (s *ODirectFIFOWheelStore) openDedicatedFIFOLocked(st *ptrFIFOState) error 
 }
 
 func newDedicatedBuf(ownerKind uint8, vshard VShardID, ptr PointerHash, lane LaneID, level uint8, bucketSec int64, meta *BlockMeta, seg *coldSegRef) *dedicatedBuf {
+	bufPtr := getColdBuf(16 * PageSize)
 	db := &dedicatedBuf{
 		ownerKind:      ownerKind,
 		vshard:         vshard,
@@ -444,7 +439,8 @@ func newDedicatedBuf(ownerKind uint8, vshard VShardID, ptr PointerHash, lane Lan
 		blockType:      meta.BlockType,
 		seqNum:         meta.SeqNum,
 		seg:            seg,
-		buf:            make([]byte, 16*PageSize), // grows lazily up to DataPagesPerBlock*PageSize
+		bufPtr:         bufPtr,
+		buf:            *bufPtr, // grows lazily up to DataPagesPerBlock*PageSize
 		curPage:        1,
 		curPageOff:     0,
 		curPageFirst:   NoFirstRecOff,
@@ -477,9 +473,41 @@ func (db *dedicatedBuf) ensurePageCapacity(pageIdx uint16) {
 	if newSize > maxSize {
 		newSize = maxSize
 	}
-	next := make([]byte, newSize)
+	nextPtr := getColdBuf(newSize)
+	next := *nextPtr
 	copy(next, db.buf)
+	oldPtr := db.bufPtr
+	db.bufPtr = nextPtr
 	db.buf = next
+	if oldPtr != nil {
+		putColdBuf(oldPtr)
+	}
+}
+
+// releaseBufLocked returns db's pooled backing buffer once db is detached and
+// no off-lock flushDedicatedLocked is still reading writeSlice. Caller holds s.mu.
+func (db *dedicatedBuf) releaseBufLocked() {
+	if db == nil || !db.detached || db.flushing {
+		return
+	}
+	if db.bufPtr != nil {
+		p := db.bufPtr
+		db.bufPtr = nil
+		db.buf = nil
+		putColdBuf(p)
+		return
+	}
+	db.buf = nil
+}
+
+func (s *ODirectFIFOWheelStore) releaseAllDedicatedBufsLocked() {
+	for db := s.dedicatedHead; db != nil; {
+		next := db.lruNext
+		s.detachDedicatedLocked(db)
+		db = next
+	}
+	s.dedicatedHead = nil
+	s.dedicatedTail = nil
 }
 
 func (s *ODirectFIFOWheelStore) appendToDedicatedLocked(db *dedicatedBuf, item ColdItem) (ColdLocHint, bool, error) {
@@ -779,6 +807,8 @@ func (s *ODirectFIFOWheelStore) flushDedicatedLocked(db *dedicatedBuf, seal bool
 	hasPartial := db.curPage <= DataPagesPerBlock && db.curPageOff > 0
 	if hasPartial {
 		pageBase := int(db.curPage-1) * PageSize
+		// Zero-pad unused tail bytes so stale pooled buffer contents never leak to disk.
+		clear(db.buf[pageBase+PageFrameSize+int(db.curPageOff) : pageBase+PageSize])
 		encodePageFrame(db.buf[pageBase:pageBase+PageSize], PageFrame{
 			BlockEpoch:  db.blockEpoch,
 			PageIdx:     db.curPage,
@@ -879,6 +909,10 @@ func (s *ODirectFIFOWheelStore) flushDedicatedLocked(db *dedicatedBuf, seal bool
 	db.flushing = false
 	db.flushDone = nil
 	close(flushDone)
+	// If db was detached while this off-lock flush was running (e.g. DropPointerFIFO
+	// or resetInMemoryLocked), return its pooled backing buffer now that pwriteFull
+	// has finished reading writeSlice.
+	db.releaseBufLocked()
 	// Always wake waiters in evictOneDedicatedLocked (even for seal=false or error)
 	// so callers waiting for an in-flight flush to become evictable never deadlock.
 	s.notifyDedicatedWaitLocked()
@@ -948,6 +982,7 @@ func (s *ODirectFIFOWheelStore) detachDedicatedLocked(db *dedicatedBuf) {
 	}
 	db.detached = true
 	db.buf = nil
+	db.releaseBufLocked()
 	if s.resetGen != db.resetGen {
 		return
 	}
@@ -1755,6 +1790,10 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 // --- Segment Reading (runs WITHOUT s.mu locked!) ---
 
 func decodeDedicatedRAMItems(buf []byte, curPage uint16, curPageOff uint16) ([]ColdItem, error) {
+	return decodeDedicatedRAMItemsFrom(buf, curPage, curPageOff, 0)
+}
+
+func decodeDedicatedRAMItemsFrom(buf []byte, curPage uint16, curPageOff uint16, skipCount int) ([]ColdItem, error) {
 	if curPage == 0 {
 		return nil, nil
 	}
@@ -1765,7 +1804,9 @@ func decodeDedicatedRAMItems(buf []byte, curPage uint16, curPageOff uint16) ([]C
 	if lastPage == 0 {
 		return nil, nil
 	}
-	stream := make([]byte, 0, int(lastPage)*PagePayloadCapacity)
+	streamPtr := getColdBufZeroLen(int(lastPage) * PagePayloadCapacity)
+	defer putColdBuf(streamPtr)
+	stream := *streamPtr
 	for p := uint16(1); p <= lastPage; p++ {
 		pageBase := int(p-1) * PageSize
 		var valid int
@@ -1780,7 +1821,7 @@ func decodeDedicatedRAMItems(buf []byte, curPage uint16, curPageOff uint16) ([]C
 		}
 		stream = append(stream, buf[pageBase+PageFrameSize:pageBase+PageFrameSize+valid]...)
 	}
-	return decodeColdItemStream(stream)
+	return decodeColdItemStreamFrom(stream, skipCount)
 }
 
 type ramPageAnchor struct {
@@ -1789,6 +1830,7 @@ type ramPageAnchor struct {
 }
 
 type ramDedicatedChunk struct {
+	streamPtr   *[]byte
 	stream      []byte
 	anchors     []ramPageAnchor
 	baseIdx     uint32
@@ -1952,8 +1994,13 @@ func snapshotDedicatedRAMChunkLocked(
 
 	reachedEnd := nextP > lastPage || (!hasTailAnchor && nextP >= lastPage)
 
-	// copy selected payload bytes into a single contiguous buffer.
-	stream := make([]byte, 0, totalCopyBytes)
+	// copy selected payload bytes into a single contiguous pooled buffer.
+	var streamPtr *[]byte
+	var stream []byte
+	if totalCopyBytes > 0 {
+		streamPtr = getColdBufZeroLen(totalCopyBytes)
+		stream = *streamPtr
+	}
 	anchors := make([]ramPageAnchor, 0, int(endPage-startPage)+2)
 	for p := startPage; p <= endPage; p++ {
 		firstOff, valid, _ := db.pageMeta(p)
@@ -1979,6 +2026,7 @@ func snapshotDedicatedRAMChunkLocked(
 	}
 
 	return ramDedicatedChunk{
+		streamPtr:   streamPtr,
 		stream:      stream,
 		anchors:     anchors,
 		baseIdx:     baseIdx,
@@ -1991,6 +2039,9 @@ func snapshotDedicatedRAMChunkLocked(
 // skipping already-consumed prefix records (< consumedIdx) without allocating
 // ColdItem byte slices or verifying their CRCs.
 func decodeDedicatedRAMChunk(chunk ramDedicatedChunk) (items []ColdItem, itemBaseIdx uint32, anchorsOut []pageItemAnchor, reachedEnd bool, err error) {
+	if chunk.streamPtr != nil {
+		defer putColdBuf(chunk.streamPtr)
+	}
 	itemBaseIdx = chunk.baseIdx
 	if chunk.consumedIdx > itemBaseIdx {
 		itemBaseIdx = chunk.consumedIdx
@@ -2073,9 +2124,12 @@ type dedicatedReadLimits struct {
 	isolatedHint  bool
 }
 
-// readDiskDedicatedChunk returns complete items through the first read
-// that meets either limit.  an isolated hint needs every record starting
-// on its page because the page number alone cannot identify the item.
+// readDiskDedicatedChunk returns complete items starting at itemBaseIdx =
+// max(baseIdx, consumedIdx) through the first read that meets either limit.
+// Records before consumedIdx are validated (bounds, CRC, field lengths) and
+// skipped without allocating ColdItem slices; page anchors remain exact.
+// An isolated hint needs every record starting on its page because the page
+// number alone cannot identify the item.
 func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 	blockID uint32,
 	blockEpoch uint64,
@@ -2084,22 +2138,23 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 	baseIdx uint32,
 	consumedIdx uint32,
 	limits dedicatedReadLimits,
-) (items []ColdItem, anchorsOut []pageItemAnchor, reachedEnd bool, bytesRead int64, err error) {
+) (items []ColdItem, itemBaseIdx uint32, anchorsOut []pageItemAnchor, reachedEnd bool, bytesRead int64, err error) {
 	maxItems, maxBytes, needLookahead := limits.maxItems, limits.maxBytes, limits.needLookahead
-	if usedPages == 0 {
-		return nil, nil, true, 0, nil
-	}
 	if startPage < 1 {
 		startPage = 1
 		baseIdx = 0
 	}
-	if startPage > usedPages {
-		return nil, nil, true, 0, nil
+	itemBaseIdx = baseIdx
+	if consumedIdx > itemBaseIdx {
+		itemBaseIdx = consumedIdx
+	}
+	if usedPages == 0 || startPage > usedPages {
+		return nil, itemBaseIdx, nil, true, 0, nil
 	}
 
 	h, err := s.acquireHandle(blockID)
 	if err != nil {
-		return nil, nil, false, 0, err
+		return nil, itemBaseIdx, nil, false, 0, err
 	}
 	defer s.releaseHandle(h)
 
@@ -2116,11 +2171,16 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 		streamOff int
 	}
 	var anchors []pageAnchor
-	var stream []byte
-	var rawBuf []byte
+	var rawBufPtr *[]byte
+	var streamBufPtr *[]byte
+	defer func() {
+		putColdBuf(rawBufPtr)
+		putColdBuf(streamBufPtr)
+	}()
 
 	curPage := startPage
 	decodedOff := 0
+	decodedCount := uint32(0)
 	anchorCursor := 0
 	var availBytes int64
 	var prevAvailBytes int64
@@ -2136,60 +2196,66 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 			pagesToRead = rem
 		}
 		readBytes := int(pagesToRead) * PageSize
-		if len(rawBuf) < readBytes {
-			rawBuf = make([]byte, readBytes)
+		if rawBufPtr == nil || cap(*rawBufPtr) < readBytes {
+			putColdBuf(rawBufPtr)
+			rawBufPtr = getColdBuf(readBytes)
 		}
-		n, rerr := s.preadFull(h.file, rawBuf[:readBytes], int64(curPage)*PageSize)
+		rawBuf := (*rawBufPtr)[:readBytes]
+		n, rerr := s.preadFull(h.file, rawBuf, int64(curPage)*PageSize)
 		bytesRead += int64(n)
 		if rerr != nil {
-			return nil, nil, false, bytesRead, rerr
+			return nil, itemBaseIdx, nil, false, bytesRead, rerr
 		}
 
+		if streamBufPtr == nil {
+			streamBufPtr = getColdBufZeroLen(int(pagesToRead) * PagePayloadCapacity)
+		}
 		for i := uint16(0); i < pagesToRead; i++ {
 			p := curPage + i
 			pageSlice := rawBuf[int(i)*PageSize : int(i+1)*PageSize]
 			frame, ferr := decodePageFrame(pageSlice, blockEpoch, p)
 			if ferr != nil {
-				return nil, nil, false, bytesRead, ferr
+				return nil, itemBaseIdx, nil, false, bytesRead, ferr
 			}
 			valid := int(frame.ValidBytes)
 			if p == startPage {
 				if frame.FirstRecOff == NoFirstRecOff || int(frame.FirstRecOff) > valid {
-					return nil, nil, false, bytesRead, fmt.Errorf("%w: invalid startPage %d FirstRecOff=%d", ErrCorruptData, p, frame.FirstRecOff)
+					return nil, itemBaseIdx, nil, false, bytesRead, fmt.Errorf("%w: invalid startPage %d FirstRecOff=%d", ErrCorruptData, p, frame.FirstRecOff)
 				}
 				anchors = append(anchors, pageAnchor{pageIdx: p, streamOff: 0})
-				stream = append(stream, pageSlice[PageFrameSize+int(frame.FirstRecOff):PageFrameSize+valid]...)
+				streamBufPtr = appendColdBuf(streamBufPtr, pageSlice[PageFrameSize+int(frame.FirstRecOff):PageFrameSize+valid])
 			} else {
 				if frame.FirstRecOff != NoFirstRecOff && int(frame.FirstRecOff) < valid {
-					anchors = append(anchors, pageAnchor{pageIdx: p, streamOff: len(stream) + int(frame.FirstRecOff)})
+					anchors = append(anchors, pageAnchor{pageIdx: p, streamOff: len(*streamBufPtr) + int(frame.FirstRecOff)})
 				}
-				stream = append(stream, pageSlice[PageFrameSize:PageFrameSize+valid]...)
+				streamBufPtr = appendColdBuf(streamBufPtr, pageSlice[PageFrameSize:PageFrameSize+valid])
 			}
 		}
 		curPage += pagesToRead
 
+		stream := *streamBufPtr
 		// Decode all complete records currently available in stream.
 		var missingBytes int
 		for decodedOff < len(stream) {
 			if len(stream)-decodedOff < ItemRecordHeaderSize {
 				if curPage > usedPages {
-					return nil, nil, false, bytesRead, fmt.Errorf("%w: truncated trailing item header", ErrCorruptData)
+					return nil, itemBaseIdx, nil, false, bytesRead, fmt.Errorf("%w: truncated trailing item header", ErrCorruptData)
 				}
 				break // spans into next chunk
 			}
 			recLen := int(uint32(stream[decodedOff]) | uint32(stream[decodedOff+1])<<8 |
 				uint32(stream[decodedOff+2])<<16 | uint32(stream[decodedOff+3])<<24)
 			if recLen < ItemRecordOverhead || recLen > MaxDedicatedRecordBytes {
-				return nil, nil, false, bytesRead, fmt.Errorf("%w: invalid item TotalLen=%d", ErrCorruptData, recLen)
+				return nil, itemBaseIdx, nil, false, bytesRead, fmt.Errorf("%w: invalid item TotalLen=%d", ErrCorruptData, recLen)
 			}
 			if decodedOff+recLen > len(stream) {
 				if curPage > usedPages {
-					return nil, nil, false, bytesRead, fmt.Errorf("%w: truncated trailing item body", ErrCorruptData)
+					return nil, itemBaseIdx, nil, false, bytesRead, fmt.Errorf("%w: truncated trailing item body", ErrCorruptData)
 				}
 				missingBytes = decodedOff + recLen - len(stream)
 				break // multi-page record spans into next chunk
 			}
-			itemIdx := baseIdx + uint32(len(items))
+			itemIdx := baseIdx + decodedCount
 			for anchorCursor < len(anchors) && anchors[anchorCursor].streamOff < decodedOff {
 				anchorCursor++
 			}
@@ -2200,19 +2266,28 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 				})
 			}
 
+			if itemIdx < consumedIdx {
+				consumed, derr := skipColdItem(stream[decodedOff : decodedOff+recLen])
+				if derr != nil {
+					return nil, itemBaseIdx, nil, false, bytesRead, derr
+				}
+				decodedOff += consumed
+				decodedCount++
+				continue
+			}
+
 			it, consumed, derr := decodeColdItem(stream[decodedOff : decodedOff+recLen])
 			if derr != nil {
-				return nil, nil, false, bytesRead, derr
+				return nil, itemBaseIdx, nil, false, bytesRead, derr
 			}
-			if itemIdx >= consumedIdx {
-				prevAvailBytes = availBytes
-				availBytes += int64(consumed)
-			}
+			prevAvailBytes = availBytes
+			availBytes += int64(consumed)
 			items = append(items, it)
 			decodedOff += consumed
+			decodedCount++
 		}
 
-		availAfterConsumed := int(baseIdx) + len(items) - int(consumedIdx)
+		availAfterConsumed := int(baseIdx) + int(decodedCount) - int(consumedIdx)
 		if availAfterConsumed > 0 {
 			if needItems > 0 && availAfterConsumed >= needItems {
 				break
@@ -2238,10 +2313,14 @@ func (s *ODirectFIFOWheelStore) readDiskDedicatedChunk(
 		}
 	}
 
-	return items, anchorsOut, curPage > usedPages, bytesRead, nil
+	return items, itemBaseIdx, anchorsOut, curPage > usedPages, bytesRead, nil
 }
 
 func (s *ODirectFIFOWheelStore) readDiskSegmentItems(blockID uint32, blockEpoch uint64, blockType BlockType, slotIdx uint16, usedPages uint16) ([]ColdItem, int64, error) {
+	return s.readDiskSegmentItemsFrom(blockID, blockEpoch, blockType, slotIdx, usedPages, 0)
+}
+
+func (s *ODirectFIFOWheelStore) readDiskSegmentItemsFrom(blockID uint32, blockEpoch uint64, blockType BlockType, slotIdx uint16, usedPages uint16, skipCount int) ([]ColdItem, int64, error) {
 	h, err := s.acquireHandle(blockID)
 	if err != nil {
 		return nil, 0, err
@@ -2249,7 +2328,9 @@ func (s *ODirectFIFOWheelStore) readDiskSegmentItems(blockID uint32, blockEpoch 
 	defer s.releaseHandle(h)
 
 	if blockType == BlockTypeFIFOSharedSlab {
-		slotBuf := make([]byte, SharedSlotSize)
+		slotBufPtr := getColdBuf(SharedSlotSize)
+		defer putColdBuf(slotBufPtr)
+		slotBuf := *slotBufPtr
 		slotOff := int64(PageSize) + int64(slotIdx)*SharedSlotSize
 		n, err := s.preadFull(h.file, slotBuf, slotOff)
 		if err != nil {
@@ -2259,7 +2340,7 @@ func (s *ODirectFIFOWheelStore) readDiskSegmentItems(blockID uint32, blockEpoch 
 		if err != nil {
 			return nil, int64(n), err
 		}
-		items, err := decodeColdItemStream(slotBuf[SlotHeaderSize : SlotHeaderSize+int(hdr.ValidBytes)])
+		items, err := decodeColdItemStreamFrom(slotBuf[SlotHeaderSize:SlotHeaderSize+int(hdr.ValidBytes)], skipCount)
 		if err != nil {
 			return nil, int64(n), err
 		}
@@ -2269,12 +2350,16 @@ func (s *ODirectFIFOWheelStore) readDiskSegmentItems(blockID uint32, blockEpoch 
 	if usedPages == 0 {
 		return nil, 0, nil
 	}
-	raw := make([]byte, int(usedPages)*PageSize)
+	rawPtr := getColdBuf(int(usedPages) * PageSize)
+	defer putColdBuf(rawPtr)
+	raw := *rawPtr
 	n, err := s.preadFull(h.file, raw, PageSize)
 	if err != nil {
 		return nil, int64(n), err
 	}
-	stream := make([]byte, 0, int(usedPages)*PagePayloadCapacity)
+	streamPtr := getColdBufZeroLen(int(usedPages) * PagePayloadCapacity)
+	defer putColdBuf(streamPtr)
+	stream := *streamPtr
 	for p := uint16(1); p <= usedPages; p++ {
 		pageSlice := raw[int(p-1)*PageSize : int(p)*PageSize]
 		frame, err := decodePageFrame(pageSlice, blockEpoch, p)
@@ -2283,7 +2368,7 @@ func (s *ODirectFIFOWheelStore) readDiskSegmentItems(blockID uint32, blockEpoch 
 		}
 		stream = append(stream, pageSlice[PageFrameSize:PageFrameSize+int(frame.ValidBytes)]...)
 	}
-	items, err := decodeColdItemStream(stream)
+	items, err := decodeColdItemStreamFrom(stream, skipCount)
 	if err != nil {
 		return nil, int64(n), err
 	}
@@ -2537,12 +2622,13 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 				if readPage < 1 {
 					itemBaseIdx = 0
 				}
-				items, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
+				items, itemBaseIdx, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
 					blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx,
 					dedicatedReadLimits{maxItems: remMaxItems, maxBytes: remMaxBytes, needLookahead: lane == LanePriority},
 				)
 			} else {
-				items, bytesRead, readErr = s.readDiskSegmentItems(blockID, blockEpoch, blockType, slotIdx, usedPages)
+				itemBaseIdx = consumedIdx
+				items, bytesRead, readErr = s.readDiskSegmentItemsFrom(blockID, blockEpoch, blockType, slotIdx, usedPages, int(consumedIdx))
 			}
 			if readErr != nil {
 				stats.BytesRead += bytesRead
@@ -2625,7 +2711,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			}
 
 			nextMinAtMS := EmptyWatermarkMS
-			remRel := int(newConsumedIdx - itemBaseIdx)
+			remRel := int(newConsumedIdx) - int(itemBaseIdx)
 			if remRel < 0 {
 				remRel = 0
 			}
@@ -2755,7 +2841,7 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			slab.popDone = popDone
 			s.mu.Unlock()
 
-			items, decErr := decodeColdItemStream(slab.buf[SlotHeaderSize : SlotHeaderSize+payloadLen])
+			items, decErr := decodeColdItemStreamFrom(slab.buf[SlotHeaderSize:SlotHeaderSize+payloadLen], int(consumedIdx))
 			if decErr != nil {
 				s.mu.Lock()
 				slab.popping = false
@@ -2774,9 +2860,10 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			var slabPoppedBytes int64
 			localSkipped := 0
 			newConsumedIdx := consumedIdx
-			for idx := int(consumedIdx); idx < len(items); idx++ {
-				it := items[idx]
-				if isCanceled != nil && isCanceled(&items[idx]) {
+			for rel := 0; rel < len(items); rel++ {
+				idx := int(consumedIdx) + rel
+				it := items[rel]
+				if isCanceled != nil && isCanceled(&items[rel]) {
 					localSkipped++
 					slabSkippedKeys = append(slabSkippedKeys, coldIndexKeyOf(it))
 					newConsumedIdx = uint32(idx + 1)
@@ -2799,9 +2886,9 @@ func (s *ODirectFIFOWheelStore) PopFIFO(
 			}
 
 			nextMinAtMS := EmptyWatermarkMS
-			for idx := int(newConsumedIdx); idx < len(items); idx++ {
-				if items[idx].AtMS < nextMinAtMS {
-					nextMinAtMS = items[idx].AtMS
+			for rel := int(newConsumedIdx - consumedIdx); rel < len(items); rel++ {
+				if items[rel].AtMS < nextMinAtMS {
+					nextMinAtMS = items[rel].AtMS
 				}
 			}
 
@@ -3057,13 +3144,9 @@ func (s *ODirectFIFOWheelStore) DropPointerFIFO(vshard VShardID, ptr PointerHash
 				s.detachStagingSlabLocked(slab)
 			} else if slab.minEnqueueLSN <= upToLSN {
 				// Filter out items with effective LSN <= upToLSN from RAM staging slab.
-				items, err := decodeColdItemStream(slab.buf[SlotHeaderSize : SlotHeaderSize+slab.payloadLen])
+				rem, err := decodeColdItemStreamFrom(slab.buf[SlotHeaderSize:SlotHeaderSize+slab.payloadLen], int(slab.consumedIdx))
 				if err != nil {
 					return blocksFreed, err
-				}
-				var rem []ColdItem
-				if int(slab.consumedIdx) < len(items) {
-					rem = items[slab.consumedIdx:]
 				}
 				slab.payloadLen = 0
 				slab.itemCount = 0

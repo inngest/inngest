@@ -213,12 +213,13 @@ func (s *ODirectFIFOWheelStore) TrimDeadHead(
 				if readPage < 1 {
 					itemBaseIdx = 0
 				}
-				items, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
+				items, itemBaseIdx, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
 					blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx,
 					dedicatedReadLimits{maxItems: remMaxItems, needLookahead: true},
 				)
 			} else {
-				items, bytesRead, readErr = s.readDiskSegmentItems(blockID, blockEpoch, blockType, slotIdx, usedPages)
+				itemBaseIdx = consumedIdx
+				items, bytesRead, readErr = s.readDiskSegmentItemsFrom(blockID, blockEpoch, blockType, slotIdx, usedPages, int(consumedIdx))
 			}
 			if readErr != nil {
 				s.mu.Lock()
@@ -287,7 +288,7 @@ func (s *ODirectFIFOWheelStore) TrimDeadHead(
 			}
 
 			nextMinAtMS := EmptyWatermarkMS
-			remRel := int(newConsumedIdx - itemBaseIdx)
+			remRel := int(newConsumedIdx) - int(itemBaseIdx)
 			if remRel < 0 {
 				remRel = 0
 			}
@@ -402,7 +403,7 @@ func (s *ODirectFIFOWheelStore) TrimDeadHead(
 			slab.popDone = popDone
 			s.mu.Unlock()
 
-			items, decErr := decodeColdItemStream(slab.buf[SlotHeaderSize : SlotHeaderSize+payloadLen])
+			items, decErr := decodeColdItemStreamFrom(slab.buf[SlotHeaderSize:SlotHeaderSize+payloadLen], int(consumedIdx))
 			if decErr != nil {
 				s.mu.Lock()
 				slab.popping = false
@@ -419,15 +420,16 @@ func (s *ODirectFIFOWheelStore) TrimDeadHead(
 			var trimmedKeys []ColdIndexKey
 			hitLive := false
 			newConsumedIdx := consumedIdx
-			for idx := int(consumedIdx); idx < len(items); idx++ {
-				it := items[idx]
+			for rel := 0; rel < len(items); rel++ {
+				idx := int(consumedIdx) + rel
+				it := items[rel]
 				if lane == LanePriority && stopAtMS != EmptyWatermarkMS && it.AtMS > stopAtMS {
 					break
 				}
 				if stats.ItemsTrimmed+len(trimmedKeys) >= maxItems {
 					break
 				}
-				if !isDead(&items[idx]) {
+				if !isDead(&items[rel]) {
 					hitLive = true
 					break
 				}
@@ -436,9 +438,9 @@ func (s *ODirectFIFOWheelStore) TrimDeadHead(
 			}
 
 			nextMinAtMS := EmptyWatermarkMS
-			for idx := int(newConsumedIdx); idx < len(items); idx++ {
-				if items[idx].AtMS < nextMinAtMS {
-					nextMinAtMS = items[idx].AtMS
+			for rel := int(newConsumedIdx - consumedIdx); rel < len(items); rel++ {
+				if items[rel].AtMS < nextMinAtMS {
+					nextMinAtMS = items[rel].AtMS
 				}
 			}
 
@@ -691,12 +693,13 @@ func (s *ODirectFIFOWheelStore) TrimDeadWheel(
 					if readPage < 1 {
 						itemBaseIdx = 0
 					}
-					items, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
+					items, itemBaseIdx, pageAnchors, reachedSegEnd, bytesRead, readErr = s.readDiskDedicatedChunk(
 						blockID, blockEpoch, usedPages, readPage, itemBaseIdx, consumedIdx,
 						dedicatedReadLimits{maxItems: remMaxItems, maxBytes: remMaxBytes},
 					)
 				} else {
-					items, bytesRead, readErr = s.readDiskSegmentItems(blockID, blockEpoch, blockType, slotIdx, usedPages)
+					itemBaseIdx = consumedIdx
+					items, bytesRead, readErr = s.readDiskSegmentItemsFrom(blockID, blockEpoch, blockType, slotIdx, usedPages, int(consumedIdx))
 				}
 				if readErr != nil {
 					s.mu.Lock()
@@ -763,7 +766,7 @@ func (s *ODirectFIFOWheelStore) TrimDeadWheel(
 				}
 
 				nextMinAtMS := EmptyWatermarkMS
-				remRel := int(newConsumedIdx - itemBaseIdx)
+				remRel := int(newConsumedIdx) - int(itemBaseIdx)
 				if remRel < 0 {
 					remRel = 0
 				}
@@ -862,7 +865,7 @@ func (s *ODirectFIFOWheelStore) TrimDeadWheel(
 				slab.popDone = popDone
 				s.mu.Unlock()
 
-				items, decErr := decodeColdItemStream(slab.buf[SlotHeaderSize : SlotHeaderSize+payloadLen])
+				items, decErr := decodeColdItemStreamFrom(slab.buf[SlotHeaderSize:SlotHeaderSize+payloadLen], int(consumedIdx))
 				if decErr != nil {
 					s.mu.Lock()
 					slab.popping = false
@@ -875,12 +878,13 @@ func (s *ODirectFIFOWheelStore) TrimDeadWheel(
 				var trimmedKeys []ColdIndexKey
 				var localBytes int64
 				newConsumedIdx := consumedIdx
-				for idx := int(consumedIdx); idx < len(items); idx++ {
-					it := items[idx]
+				for rel := 0; rel < len(items); rel++ {
+					idx := int(consumedIdx) + rel
+					it := items[rel]
 					if budget.MaxItems > 0 && stats.ItemsTrimmed+len(trimmedKeys) >= budget.MaxItems {
 						break
 					}
-					if !isDead(&items[idx]) {
+					if !isDead(&items[rel]) {
 						break
 					}
 					itBytes := int64(ItemRecordOverhead + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload))
@@ -894,9 +898,9 @@ func (s *ODirectFIFOWheelStore) TrimDeadWheel(
 				}
 
 				nextMinAtMS := EmptyWatermarkMS
-				for idx := int(newConsumedIdx); idx < len(items); idx++ {
-					if items[idx].AtMS < nextMinAtMS {
-						nextMinAtMS = items[idx].AtMS
+				for rel := int(newConsumedIdx - consumedIdx); rel < len(items); rel++ {
+					if items[rel].AtMS < nextMinAtMS {
+						nextMinAtMS = items[rel].AtMS
 					}
 				}
 

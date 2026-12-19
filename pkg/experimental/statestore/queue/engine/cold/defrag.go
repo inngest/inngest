@@ -307,7 +307,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 			readErr = err
 			break
 		}
-		items, nRead, err := s.readDiskSegmentItems(blockID, blockEpoch, BlockTypeFIFOSharedSlab, sn.slotIdx, 0)
+		items, nRead, err := s.readDiskSegmentItemsFrom(blockID, blockEpoch, BlockTypeFIFOSharedSlab, sn.slotIdx, 0, int(sn.consumedIdx))
 		totalBytesRead += nRead
 		if err != nil {
 			readErr = err
@@ -345,7 +345,7 @@ func (s *ODirectFIFOWheelStore) defragSharedBlock(ctx context.Context, blockID u
 	for _, rr := range rawReads {
 		var live []ColdItem
 		var dropped []ColdItem
-		for idx := int(rr.snap.consumedIdx); idx < len(rr.items); idx++ {
+		for idx := 0; idx < len(rr.items); idx++ {
 			it := rr.items[idx]
 			if isDead != nil && isDead(&rr.items[idx]) {
 				dropped = append(dropped, it)
@@ -568,7 +568,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 
 	// Step 2: Read items (under activeOffLockIO), release activeOffLockIO,
 	// then evaluate isDead outside s.mu.
-	items, nRead, err := s.readDiskSegmentItems(blockID, blockEpoch, blockType, 0, usedPages)
+	items, nRead, err := s.readDiskSegmentItemsFrom(blockID, blockEpoch, blockType, 0, usedPages, int(snapConsumed))
 	if err != nil {
 		s.mu.Lock()
 		s.endOffLockIOLocked()
@@ -591,7 +591,7 @@ func (s *ODirectFIFOWheelStore) defragDedicatedBlock(ctx context.Context, blockI
 	var surviving []ColdItem
 	var dropped []ColdItem
 	var survivingBytes int
-	for idx := int(snapConsumed); idx < len(items); idx++ {
+	for idx := 0; idx < len(items); idx++ {
 		it := items[idx]
 		if isDead != nil && isDead(&items[idx]) {
 			dropped = append(dropped, it)

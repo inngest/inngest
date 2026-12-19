@@ -263,12 +263,12 @@ func (s *ODirectFIFOWheelStore) readSharedSlotLocked(meta *BlockMeta, seg *coldS
 	release := s.pinForReadLocked(meta)
 	s.mu.Unlock()
 
-	items, n, err := s.readDiskSegmentItems(blockID, blockEpoch, BlockTypeFIFOSharedSlab, slotIdx, 0)
+	items, n, err := s.readDiskSegmentItemsFrom(blockID, blockEpoch, BlockTypeFIFOSharedSlab, slotIdx, 0, int(consumedIdx))
 	release(n)
-	if err != nil || int(consumedIdx) >= len(items) {
+	if err != nil {
 		return nil, err
 	}
-	return items[consumedIdx:], nil
+	return items, nil
 }
 
 // dedWindow contains the result of one bounded read of a 0x10 or 0x12 block.
@@ -310,23 +310,17 @@ func (s *ODirectFIFOWheelStore) readDedWindowLocked(meta *BlockMeta, seg *coldSe
 	release := s.pinForReadLocked(meta)
 	s.mu.Unlock()
 
-	all, anchors, reachedEnd, n, err := s.readDiskDedicatedChunk(blockID, blockEpoch, usedPages, page, baseIdx, skipIdx, limits)
+	items, itemBaseIdx, anchors, reachedEnd, n, err := s.readDiskDedicatedChunk(blockID, blockEpoch, usedPages, page, baseIdx, skipIdx, limits)
 	release(n)
 	if err != nil {
 		return dedWindow{}, err
 	}
-	w := dedWindow{
+	return dedWindow{
+		items:      items,
 		anchors:    anchors,
-		nextIdx:    baseIdx + uint32(len(all)),
+		nextIdx:    itemBaseIdx + uint32(len(items)),
 		reachedEnd: reachedEnd,
-	}
-	if skipIdx < w.nextIdx {
-		w.items = all
-		if skipIdx > baseIdx {
-			w.items = all[skipIdx-baseIdx:]
-		}
-	}
-	return w, nil
+	}, nil
 }
 
 type hintWindow struct {

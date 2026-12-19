@@ -308,6 +308,9 @@ type dedicatedBuf struct {
 	seg        *coldSegRef
 
 	// Page-aligned backing buffer containing pages 1..allocatedPages (index 0 = page 1).
+	// bufPtr owns the pooled slice header; it is returned via releaseBufLocked only
+	// after detached && !flushing so off-lock pwriteFull never races with pool reuse.
+	bufPtr         *[]byte
 	buf            []byte
 	curPage        uint16 // 1..DataPagesPerBlock
 	curPageOff     uint16 // 0..PagePayloadCapacity
@@ -613,6 +616,7 @@ func (s *ODirectFIFOWheelStore) Close() error {
 		s.closed = true
 		s.notifyDedicatedWaitLocked()
 		s.waitOffLockIOLocked()
+		s.releaseAllDedicatedBufsLocked()
 		toClose := s.detachAllHandlesLocked(true)
 		s.mu.Unlock()
 

@@ -397,34 +397,88 @@ func decodeColdItem(src []byte) (ColdItem, int, error) {
 	item.ProvisionalExpiries = binary.LittleEndian.Uint32(src[86:90])
 
 	off := ItemRecordHeaderSize
-	if idLen > 0 {
-		item.ItemID = make([]byte, idLen)
-		copy(item.ItemID, src[off:off+idLen])
-		off += idLen
-	}
-	if cLen > 0 {
-		item.ConstraintKeys = make([]byte, cLen)
-		copy(item.ConstraintKeys, src[off:off+cLen])
-		off += cLen
-	}
-	if pLen > 0 {
-		item.Payload = make([]byte, pLen)
-		copy(item.Payload, src[off:off+pLen])
+	// Coalesce ItemID, ConstraintKeys, and Payload into one contiguous backing
+	// allocation with 3-index slices (cap == len) so callers never alias scratch
+	// buffers and append on one slice cannot overwrite an adjacent field.
+	if totalBlob := idLen + cLen + pLen; totalBlob > 0 {
+		blob := make([]byte, totalBlob)
+		pos := 0
+		if idLen > 0 {
+			copy(blob[pos:pos+idLen], src[off:off+idLen])
+			item.ItemID = blob[pos : pos+idLen : pos+idLen]
+			pos += idLen
+			off += idLen
+		}
+		if cLen > 0 {
+			copy(blob[pos:pos+cLen], src[off:off+cLen])
+			item.ConstraintKeys = blob[pos : pos+cLen : pos+cLen]
+			pos += cLen
+			off += cLen
+		}
+		if pLen > 0 {
+			copy(blob[pos:pos+pLen], src[off:off+pLen])
+			item.Payload = blob[pos : pos+pLen : pos+pLen]
+		}
 	}
 	return item, totalLen, nil
 }
 
+// skipColdItem validates one packed ColdItem record (bounds, Castagnoli CRC32C,
+// and field lengths) and returns its encoded byte length with zero allocations.
+func skipColdItem(src []byte) (int, error) {
+	if len(src) < ItemRecordOverhead {
+		return 0, fmt.Errorf("%w: truncated item header (%d bytes)", ErrCorruptData, len(src))
+	}
+	totalLen := int(binary.LittleEndian.Uint32(src[0:4]))
+	if totalLen < ItemRecordOverhead || totalLen > len(src) {
+		return 0, fmt.Errorf("%w: invalid item TotalLen=%d (avail=%d)", ErrCorruptData, totalLen, len(src))
+	}
+	wantCRC := binary.LittleEndian.Uint32(src[totalLen-4 : totalLen])
+	gotCRC := checksumCRC32C(src[:totalLen-4])
+	if wantCRC != gotCRC {
+		return 0, fmt.Errorf("%w: item CRC mismatch (got 0x%x, want 0x%x)", ErrCorruptData, gotCRC, wantCRC)
+	}
+	idLen := int(binary.LittleEndian.Uint16(src[90:92]))
+	cLen := int(binary.LittleEndian.Uint16(src[92:94]))
+	pLen := int(binary.LittleEndian.Uint32(src[94:98]))
+	if ItemRecordOverhead+idLen+cLen+pLen != totalLen {
+		return 0, fmt.Errorf("%w: item field lengths mismatch TotalLen", ErrCorruptData)
+	}
+	return totalLen, nil
+}
+
 // decodeColdItemStream decodes all packed ColdItems from a contiguous payload stream.
 func decodeColdItemStream(stream []byte) ([]ColdItem, error) {
+	return decodeColdItemStreamFrom(stream, 0)
+}
+
+// decodeColdItemStreamFrom decodes packed ColdItems from stream starting at
+// record index skipCount. Records before skipCount are validated (bounds, CRC,
+// field lengths) and skipped with zero heap allocations.
+func decodeColdItemStreamFrom(stream []byte, skipCount int) ([]ColdItem, error) {
+	if skipCount < 0 {
+		skipCount = 0
+	}
 	var items []ColdItem
 	off := 0
+	idx := 0
 	for off < len(stream) {
+		if idx < skipCount {
+			n, err := skipColdItem(stream[off:])
+			if err != nil {
+				return nil, err
+			}
+			off += n
+			idx++
+			continue
+		}
 		item, n, err := decodeColdItem(stream[off:])
 		if err != nil {
 			return nil, err
 		}
 		items = append(items, item)
 		off += n
+		idx++
 	}
 	return items, nil
 }

@@ -567,6 +567,7 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 }
 
 func (s *ODirectFIFOWheelStore) resetInMemoryLocked() {
+	s.releaseAllDedicatedBufsLocked()
 	s.resetGen++
 	s.blocks = make(map[uint32]*BlockMeta)
 	s.freeBlocks = nil
