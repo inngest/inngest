@@ -1757,6 +1757,7 @@ type serverStream struct {
 	replHandlerSem  chan struct{}
 	coordHandlerSem chan struct{}
 	watches         *watchPool
+	handlers        *handlerPool
 	ctx             context.Context
 	cancel          context.CancelFunc
 	onClose         func(*serverStream)
@@ -1783,6 +1784,7 @@ func newServerStream(
 	replHandlerSem chan struct{},
 	coordHandlerSem chan struct{},
 	watches *watchPool,
+	handlers *handlerPool,
 	bulkRecvBudget *nodeBulkRecvBudget,
 	onClose func(*serverStream),
 	wg *sync.WaitGroup,
@@ -1822,6 +1824,7 @@ func newServerStream(
 		replHandlerSem:  replHandlerSem,
 		coordHandlerSem: coordHandlerSem,
 		watches:         watches,
+		handlers:        handlers,
 		ctx:             ctx,
 		cancel:          cancel,
 		onClose:         onClose,
@@ -2006,11 +2009,106 @@ func (ss *serverStream) enqueueOverloaded(msgID uint8, reqID uint64, reason int)
 	}
 }
 
+// handlerJob is one admitted request passed to handleRequest.
+type handlerJob struct {
+	ss          *serverStream
+	reqCtx      context.Context
+	reqCancel   context.CancelFunc
+	sem         chan struct{}
+	msgID       uint8
+	reqID       uint64
+	payload     []byte
+	bp          *[]byte
+	poolClass   int
+	recvCharged int
+}
+
+func (j handlerJob) run() {
+	j.ss.handleRequest(j.reqCtx, j.reqCancel, j.sem, j.msgID, j.reqID, j.payload, j.bp, j.poolClass, j.recvCharged)
+}
+
+// handlerPool runs requests on goroutines that stay alive between requests.
+// a worker keeps the stack it grew in an earlier request.  a new goroutine
+// starts on a small stack and copies it each time the handler chain grows it.
+// when no worker is idle the request gets a new goroutine, so handlers that
+// block for a long time or wait on other requests never stall dispatch.
+type handlerPool struct {
+	jobs       chan handlerJob
+	stop       chan struct{}
+	maxWorkers int32
+	workers    atomic.Int32
+	wg         sync.WaitGroup
+}
+
+func newHandlerPool(maxWorkers int) *handlerPool {
+	return &handlerPool{
+		jobs:       make(chan handlerJob),
+		stop:       make(chan struct{}),
+		maxWorkers: int32(maxWorkers),
+	}
+}
+
+// dispatch never blocks.  it gives job to an idle worker, else starts a new
+// worker, else runs job on a goroutine that exits after the request.
+func (p *handlerPool) dispatch(job handlerJob) {
+	select {
+	case p.jobs <- job:
+		return
+	default:
+	}
+	if p.workers.Add(1) <= p.maxWorkers {
+		p.wg.Add(1)
+		go p.worker(job)
+		return
+	}
+	p.workers.Add(-1)
+	go job.run()
+}
+
+func (p *handlerPool) worker(job handlerJob) {
+	defer func() {
+		p.workers.Add(-1)
+		p.wg.Done()
+	}()
+	for {
+		job.run()
+		// an idle worker must not keep the last request's payload or stream alive.
+		job = handlerJob{}
+		select {
+		case job = <-p.jobs:
+		case <-p.stop:
+			return
+		}
+	}
+}
+
+// close stops idle workers and waits for all workers to exit.  the caller
+// must make sure no dispatch happens after close starts.
+func (p *handlerPool) close() {
+	close(p.stop)
+	p.wg.Wait()
+}
+
 func (ss *serverStream) startHandler(sem chan struct{}, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int, recvCharged int) {
 	reqCtx, reqCancel := context.WithCancel(ss.ctx)
 	ss.registerInFlight(reqID, reqCancel)
 	ss.handlersWG.Add(1)
-	go ss.handleRequest(reqCtx, reqCancel, sem, msgID, reqID, payload, bp, poolClass, recvCharged)
+	if ss.handlers == nil {
+		go ss.handleRequest(reqCtx, reqCancel, sem, msgID, reqID, payload, bp, poolClass, recvCharged)
+		return
+	}
+	ss.handlers.dispatch(handlerJob{
+		ss:          ss,
+		reqCtx:      reqCtx,
+		reqCancel:   reqCancel,
+		sem:         sem,
+		msgID:       msgID,
+		reqID:       reqID,
+		payload:     payload,
+		bp:          bp,
+		poolClass:   poolClass,
+		recvCharged: recvCharged,
+	})
 }
 
 func (ss *serverStream) enqueueOrHandle(sem chan struct{}, budget *pendingBudget, msgID uint8, reqID uint64, payload []byte, bp *[]byte, poolClass int, recvCharged int) bool {

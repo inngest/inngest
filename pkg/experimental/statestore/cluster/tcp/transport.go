@@ -201,6 +201,7 @@ type Transport struct {
 	bulkHandlerSem     chan struct{}
 	replBulkHandlerSem chan struct{}
 	nodeBulkRecvBudget *nodeBulkRecvBudget
+	handlers           *handlerPool
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -247,6 +248,7 @@ func New(cfg Config) *Transport {
 		bulkHandlerSem:     make(chan struct{}, cfg.MaxConcurrentBulkHandlers),
 		replBulkHandlerSem: make(chan struct{}, replBulkCap),
 		nodeBulkRecvBudget: newNodeBulkRecvBudget(cfg.MaxNodeBulkRecvBytes),
+		handlers:           newHandlerPool(cfg.MaxConcurrentHandlers),
 		watches: watchPool{
 			slots: make(chan struct{}, cfg.MaxConcurrentWatchHandlers),
 			pending: pendingBudget{
@@ -430,6 +432,7 @@ func (t *Transport) handleAcceptedConn(conn net.Conn, handler Handler) {
 		replHandlerSem,
 		t.coordHandlerSem,
 		&t.watches,
+		t.handlers,
 		bulkRecvBudget,
 		t.removeServerStream,
 		&t.wg,
@@ -918,6 +921,8 @@ func (t *Transport) Close() error {
 		}
 
 		t.wg.Wait()
+		// every server stream has returned, so no request can reach the pool now.
+		t.handlers.close()
 	})
 	return closeErr
 }

@@ -516,6 +516,7 @@ func TestSplitReplAndNormalBulkPendingBudgets(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		nil,
 		&wg,
 	)
 	defer func() {

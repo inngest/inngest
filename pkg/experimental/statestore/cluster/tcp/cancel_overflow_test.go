@@ -724,6 +724,7 @@ func TestPipeInterleavedCancelDuringRejectedMultiChunk(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		nil,
 		&wg,
 	)
 	defer func() {
@@ -1261,6 +1262,7 @@ func TestOverloadQueueCapFailsStreamInsteadOfSilentDrop(t *testing.T) {
 			nil,
 			nil,
 			nil,
+			nil,
 			&wg,
 		)
 		defer func() {
@@ -1443,6 +1445,7 @@ func TestRejectedChunksCapFailsStreamCleanly(t *testing.T) {
 			},
 			make(chan struct{}, 1),
 			make(chan struct{}, 1),
+			nil,
 			nil,
 			nil,
 			nil,
