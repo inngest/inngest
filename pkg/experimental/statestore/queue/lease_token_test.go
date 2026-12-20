@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -18,11 +19,11 @@ func mustLocalVolatile(t *testing.T, termTag uint8, seq uint64) uint64 {
 	return tok
 }
 
-func mustLocalReplicated(t *testing.T, seq uint64) uint64 {
+func mustLocalReplicated(t *testing.T, claimSeq partition.PartitionSeq) uint64 {
 	t.Helper()
-	tok, err := FormatLocalReplicatedToken(seq)
+	tok, err := FormatLocalReplicatedToken(claimSeq)
 	if err != nil {
-		t.Fatalf("FormatLocalReplicatedToken(%d): %v", seq, err)
+		t.Fatalf("FormatLocalReplicatedToken(%d): %v", claimSeq, err)
 	}
 	return tok
 }
@@ -47,154 +48,232 @@ func TestLegacyV1LeaseTokenHelpersUnchanged(t *testing.T) {
 	}
 }
 
-func TestLocalLeaseTokenBitLayoutAndFailClosedBounds(t *testing.T) {
-	if LocalLeaseTokenVolatileBit != uint64(1)<<63 {
-		t.Fatalf("LocalLeaseTokenVolatileBit = 0x%x, want bit 63", LocalLeaseTokenVolatileBit)
+func TestLocalLeaseTokenVersionTagsAndBounds(t *testing.T) {
+	if LocalLeaseTokenKindShift != 60 || LocalLeaseTokenKindMask != uint64(0xF)<<60 {
+		t.Fatalf("unexpected kind shift/mask: %d / 0x%x", LocalLeaseTokenKindShift, LocalLeaseTokenKindMask)
 	}
-	if LocalLeaseTokenVolatileSeqMask != (uint64(1)<<55)-1 {
-		t.Fatalf("LocalLeaseTokenVolatileSeqMask = 0x%x, want 55-bit mask", LocalLeaseTokenVolatileSeqMask)
+	if LocalLeaseTokenReplicatedSeqMask != (uint64(1)<<60)-1 {
+		t.Fatalf("LocalLeaseTokenReplicatedSeqMask = 0x%x, want 60-bit mask", LocalLeaseTokenReplicatedSeqMask)
+	}
+	if LocalLeaseTokenVolatileSeqMask != (uint64(1)<<52)-1 {
+		t.Fatalf("LocalLeaseTokenVolatileSeqMask = 0x%x, want 52-bit mask", LocalLeaseTokenVolatileSeqMask)
 	}
 
-	// Valid volatile tokens: bit 63 set, 8-bit term tag in [62:55], 55-bit seq in [54:0].
+	// Replicated tokens (tag 0x1): [63:60] = 0x1, [59:0] = non-zero PartitionSeq.
+	for _, claimSeq := range []partition.PartitionSeq{
+		1,
+		42,
+		partition.PartitionSeq(uint64(1) << 50), // exceeds legacy 43-bit limit
+		partition.PartitionSeq(LocalLeaseTokenReplicatedSeqMask),
+	} {
+		tok := mustLocalReplicated(t, claimSeq)
+		if tok&LocalLeaseTokenKindMask != LocalLeaseTokenKindReplicated {
+			t.Fatalf("replicated token tag = 0x%x, want 0x1", tok>>LocalLeaseTokenKindShift)
+		}
+		if !IsLocalReplicatedToken(tok) || IsLocalVolatileToken(tok) || !IsValidLocalToken(tok) {
+			t.Fatalf("unexpected predicates for replicated token 0x%x", tok)
+		}
+		gotSeq, ok := ParseLocalReplicatedToken(tok)
+		if !ok || gotSeq != claimSeq {
+			t.Fatalf("ParseLocalReplicatedToken(0x%x) = (%d, %v), want (%d, true)", tok, gotSeq, ok, claimSeq)
+		}
+		if _, _, ok := ParseLocalVolatileToken(tok); ok {
+			t.Fatalf("ParseLocalVolatileToken unexpectedly accepted replicated token 0x%x", tok)
+		}
+		if gotTag := TermTagFromLocalVolatileToken(tok); gotTag != 0 {
+			t.Fatalf("TermTagFromLocalVolatileToken(replicated) = %d, want 0", gotTag)
+		}
+	}
+
+	// Volatile tokens (tag 0x2): [63:60] = 0x2, [59:52] = 8-bit termTag, [51:0] = non-zero seq.
 	for _, tc := range []struct {
 		termTag uint8
 		seq     uint64
 	}{
 		{termTag: 0, seq: 1},
 		{termTag: 1, seq: 42},
-		{termTag: 0xA5, seq: uint64(1) << 40}, // exceeds v1 35-bit limit
+		{termTag: 0xA5, seq: uint64(1) << 40}, // exceeds legacy 35-bit limit
 		{termTag: 0xFF, seq: LocalLeaseTokenVolatileSeqMask},
 	} {
 		tok := mustLocalVolatile(t, tc.termTag, tc.seq)
-		if !IsLocalVolatileToken(tok) {
-			t.Fatalf("FormatLocalVolatileToken(%d, %d) not marked volatile: 0x%x", tc.termTag, tc.seq, tok)
+		if tok&LocalLeaseTokenKindMask != LocalLeaseTokenKindVolatile {
+			t.Fatalf("volatile token tag = 0x%x, want 0x2", tok>>LocalLeaseTokenKindShift)
 		}
-		if gotTag := TermTagFromLocalVolatileToken(tok); gotTag != tc.termTag {
-			t.Fatalf("TermTag = 0x%x, want 0x%x", gotTag, tc.termTag)
+		if !IsLocalVolatileToken(tok) || IsLocalReplicatedToken(tok) || !IsValidLocalToken(tok) {
+			t.Fatalf("unexpected predicates for volatile token 0x%x", tok)
 		}
-		if gotSeq := tok & LocalLeaseTokenVolatileSeqMask; gotSeq != tc.seq {
-			t.Fatalf("seq = 0x%x, want 0x%x", gotSeq, tc.seq)
+		gotTag, gotSeq, ok := ParseLocalVolatileToken(tok)
+		if !ok || gotTag != tc.termTag || gotSeq != tc.seq {
+			t.Fatalf("ParseLocalVolatileToken(0x%x) = (0x%x, 0x%x, %v), want (0x%x, 0x%x, true)",
+				tok, gotTag, gotSeq, ok, tc.termTag, tc.seq)
+		}
+		if TermTagFromLocalVolatileToken(tok) != tc.termTag {
+			t.Fatalf("TermTagFromLocalVolatileToken(0x%x) = 0x%x, want 0x%x", tok, TermTagFromLocalVolatileToken(tok), tc.termTag)
+		}
+		if _, ok := ParseLocalReplicatedToken(tok); ok {
+			t.Fatalf("ParseLocalReplicatedToken unexpectedly accepted volatile token 0x%x", tok)
 		}
 	}
 
-	// Invalid volatile sequences must fail closed with ErrInvalidLeaseToken (no 0->1 aliasing or truncation).
+	// Out-of-range replicated claimSeq must fail closed (including passing a volatile token).
+	volTok := mustLocalVolatile(t, 0x22, 777)
+	for _, badSeq := range []partition.PartitionSeq{
+		0,
+		partition.PartitionSeq(LocalLeaseTokenReplicatedSeqMask + 1),
+		partition.PartitionSeq(volTok),
+		math.MaxUint64,
+	} {
+		if tok, err := FormatLocalReplicatedToken(badSeq); !errors.Is(err, ErrInvalidLeaseToken) || !errors.Is(err, ErrInvalidLease) || tok != 0 {
+			t.Fatalf("FormatLocalReplicatedToken(0x%x) = (0x%x, %v), want (0, ErrInvalidLeaseToken)", uint64(badSeq), tok, err)
+		}
+	}
+
+	// Out-of-range volatile seq must fail closed (no 0->1 aliasing or truncation).
 	for _, badSeq := range []uint64{
 		0,
 		LocalLeaseTokenVolatileSeqMask + 1,
 		LocalLeaseTokenVolatileSeqMask + 2,
 		math.MaxUint64,
 	} {
-		if tok, err := FormatLocalVolatileToken(0x11, badSeq); !errors.Is(err, ErrInvalidLeaseToken) || tok != 0 {
+		if tok, err := FormatLocalVolatileToken(0x11, badSeq); !errors.Is(err, ErrInvalidLeaseToken) || !errors.Is(err, ErrInvalidLease) || tok != 0 {
 			t.Fatalf("FormatLocalVolatileToken(0x11, 0x%x) = (0x%x, %v), want (0, ErrInvalidLeaseToken)", badSeq, tok, err)
 		}
 	}
 
-	// Valid replicated tokens: bit 63 clear, 63-bit seq in [62:0].
-	for _, seq := range []uint64{
-		1,
-		uint64(1) << 50, // exceeds v1 43-bit limit
-		LocalLeaseTokenReplicatedSeqMask,
-	} {
-		tok := mustLocalReplicated(t, seq)
-		if IsLocalVolatileToken(tok) {
-			t.Fatalf("FormatLocalReplicatedToken(%d) unexpectedly marked volatile: 0x%x", seq, tok)
-		}
-		if tok != seq {
-			t.Fatalf("FormatLocalReplicatedToken(%d) = 0x%x, want 0x%x", seq, tok, seq)
-		}
-	}
-
-	// Invalid replicated sequences (including 0, mask+1, and passing a volatile token) must fail closed.
-	volTok := mustLocalVolatile(t, 0x22, 777)
-	for _, badSeq := range []uint64{
+	// Tag 0x0 (unversioned / shard-0 legacy tokens) and tags 0x3..0xF (including all-0xFF)
+	// plus zero-sequence tagged tokens must fail closed everywhere.
+	var invalidRaw []uint64
+	invalidRaw = append(invalidRaw,
 		0,
-		LocalLeaseTokenReplicatedSeqMask + 1,
-		volTok,
-		math.MaxUint64,
-	} {
-		if tok, err := FormatLocalReplicatedToken(badSeq); !errors.Is(err, ErrInvalidLeaseToken) || tok != 0 {
-			t.Fatalf("FormatLocalReplicatedToken(0x%x) = (0x%x, %v), want (0, ErrInvalidLeaseToken)", badSeq, tok, err)
+		1,                                     // unversioned tag 0x0
+		LeaseTokenPrefixForShard(0)|99,        // legacy shard-0 replicated token (tag 0x0)
+		FormatVolatileLeaseToken(0, 0x5A, 99), // legacy shard-0 volatile token (tag 0x0)
+		LocalLeaseTokenKindReplicated,         // tag 0x1 with zero seq
+		LocalLeaseTokenKindVolatile,           // tag 0x2 with zero seq
+		LocalLeaseTokenKindVolatile|(uint64(0xFF)<<LocalLeaseTokenTermShift), // tag 0x2 with termTag but zero seq
+		math.MaxUint64, // all-0xFF (tag 0xF)
+	)
+	for tag := uint64(0x3); tag <= 0xF; tag++ {
+		invalidRaw = append(invalidRaw, (tag<<LocalLeaseTokenKindShift)|1)
+	}
+	for _, raw := range invalidRaw {
+		if IsValidLocalToken(raw) || IsLocalReplicatedToken(raw) || IsLocalVolatileToken(raw) {
+			t.Fatalf("invalid token 0x%016x unexpectedly passed validity predicate", raw)
+		}
+		if _, ok := ParseLocalReplicatedToken(raw); ok {
+			t.Fatalf("ParseLocalReplicatedToken(0x%016x) = ok, want false", raw)
+		}
+		if _, _, ok := ParseLocalVolatileToken(raw); ok {
+			t.Fatalf("ParseLocalVolatileToken(0x%016x) = ok, want false", raw)
+		}
+		if gotTag := TermTagFromLocalVolatileToken(raw); gotTag != 0 {
+			t.Fatalf("TermTagFromLocalVolatileToken(invalid 0x%016x) = 0x%x, want 0", raw, gotTag)
+		}
+		lt := LogicalLeaseToken{PartitionID: 1, OwnershipEpoch: 1, Token: raw}
+		if lt.IsValid() || lt.Valid() {
+			t.Fatalf("LogicalLeaseToken with raw 0x%016x unexpectedly IsValid", raw)
+		}
+		if err := lt.ValidateForPartition(1, 1); !errors.Is(err, ErrInvalidLeaseToken) {
+			t.Fatalf("ValidateForPartition(raw 0x%016x) = %v, want ErrInvalidLeaseToken", raw, err)
 		}
 	}
 }
 
-func TestLogicalLeaseTokenValidationEpochFencingAndPartitionCheck(t *testing.T) {
+func TestLogicalLeaseTokenEpochGrantedInSemanticsAndPartitionCheck(t *testing.T) {
 	validRep := LogicalLeaseToken{
 		PartitionID:    10,
 		OwnershipEpoch: 3,
 		Token:          mustLocalReplicated(t, 42),
 	}
-	if !validRep.Valid() {
-		t.Fatal("expected replicated LogicalLeaseToken to be valid")
-	}
-
 	validVol := LogicalLeaseToken{
 		PartitionID:    10,
 		OwnershipEpoch: 3,
 		Token:          mustLocalVolatile(t, 7, uint64(1)<<45),
 	}
-	if !validVol.Valid() {
-		t.Fatal("expected volatile LogicalLeaseToken to be valid")
+	if !validRep.IsValid() || !validVol.IsValid() {
+		t.Fatal("expected replicated and volatile LogicalLeaseTokens to be valid")
 	}
 
-	invalid := []LogicalLeaseToken{
-		{PartitionID: 0, OwnershipEpoch: 1, Token: 1},
-		{PartitionID: 1, OwnershipEpoch: 0, Token: 1},
+	// Out-of-range uint32 PartitionID / OwnershipEpoch fail closed in IsValid.
+	for i, bad := range []LogicalLeaseToken{
+		{PartitionID: 0, OwnershipEpoch: 1, Token: validRep.Token},
+		{PartitionID: partition.PartitionID(math.MaxUint32) + 1, OwnershipEpoch: 1, Token: validRep.Token},
+		{PartitionID: 1, OwnershipEpoch: 0, Token: validRep.Token},
+		{PartitionID: 1, OwnershipEpoch: partition.OwnershipEpoch(math.MaxUint32) + 1, Token: validRep.Token},
 		{PartitionID: 1, OwnershipEpoch: 1, Token: 0},
-		{PartitionID: 1, OwnershipEpoch: 1, Token: LocalLeaseTokenVolatileBit}, // volatile bit with zero seq
-		{PartitionID: 1, OwnershipEpoch: 1, Token: LocalLeaseTokenVolatileBit | (uint64(0xFF) << LocalLeaseTokenTermShift)},
-	}
-	for i, tok := range invalid {
-		if tok.Valid() {
-			t.Fatalf("case %d (%+v): Valid() = true, want false", i, tok)
+	} {
+		if bad.IsValid() {
+			t.Fatalf("invalid case %d (%+v): IsValid() = true, want false", i, bad)
 		}
 	}
 
-	// Directional epoch fencing: got < want -> Stale (terminal), got > want -> Future (retryable redirect).
+	// CRITICAL semantic contract (#3): OwnershipEpoch is "granted in".
+	// granted <= current is VALID so healthy migrations and aborts preserve
+	// all in-flight leases with zero duplicate dispatch.
 	if err := validRep.ValidateEpoch(3); err != nil {
-		t.Fatalf("ValidateEpoch(3) unexpected error: %v", err)
+		t.Fatalf("ValidateEpoch(equal=3) = %v, want nil", err)
 	}
-	staleErr := validRep.ValidateEpoch(4)
-	if !errors.Is(staleErr, partition.ErrStaleOwnershipEpoch) || !errors.Is(staleErr, partition.ErrOwnershipEpochMismatch) || errors.Is(staleErr, partition.ErrFutureOwnershipEpoch) {
-		t.Fatalf("ValidateEpoch(4) = %v, want ErrStaleOwnershipEpoch + ErrOwnershipEpochMismatch (not Future)", staleErr)
+	if err := validRep.ValidateEpoch(4); err != nil {
+		t.Fatalf("ValidateEpoch(newer=4) = %v, want nil (granted <= current must survive migration)", err)
 	}
-	futureErr := validRep.ValidateEpoch(2)
-	if !errors.Is(futureErr, partition.ErrFutureOwnershipEpoch) || !errors.Is(futureErr, partition.ErrOwnershipEpochMismatch) || errors.Is(futureErr, partition.ErrStaleOwnershipEpoch) {
-		t.Fatalf("ValidateEpoch(2) = %v, want ErrFutureOwnershipEpoch + ErrOwnershipEpochMismatch (not Stale)", futureErr)
-	}
-	if err := validRep.ValidateEpoch(0); !errors.Is(err, partition.ErrInvalidOwnershipEpoch) {
-		t.Fatalf("ValidateEpoch(0) = %v, want partition.ErrInvalidOwnershipEpoch", err)
+	if err := validRep.ValidateEpoch(100); err != nil {
+		t.Fatalf("ValidateEpoch(much newer=100) = %v, want nil", err)
 	}
 
-	// ValidateForPartition combines structural validity, PartitionID match, and directional epoch fencing.
-	if err := validRep.ValidateForPartition(10, 3); err != nil {
-		t.Fatalf("ValidateForPartition(10, 3) unexpected error: %v", err)
+	// granted > current -> ErrFutureOwnershipEpoch (retryable redirect on lagging node, NOT ErrInvalidLease).
+	futureErr := validRep.ValidateEpoch(2)
+	if !errors.Is(futureErr, partition.ErrFutureOwnershipEpoch) || !errors.Is(futureErr, partition.ErrOwnershipEpochMismatch) || errors.Is(futureErr, partition.ErrStaleOwnershipEpoch) {
+		t.Fatalf("ValidateEpoch(lagging=2) = %v, want ErrFutureOwnershipEpoch", futureErr)
 	}
-	if err := validVol.ValidateForPartition(10, 3); err != nil {
-		t.Fatalf("validVol.ValidateForPartition(10, 3) unexpected error: %v", err)
+	if err := validRep.ValidateEpoch(0); !errors.Is(err, partition.ErrInvalidOwnershipEpoch) {
+		t.Fatalf("ValidateEpoch(0) = %v, want ErrInvalidOwnershipEpoch", err)
+	}
+	if err := validRep.ValidateEpoch(MaxLogicalLeaseOwnershipEpoch + 1); !errors.Is(err, partition.ErrInvalidOwnershipEpoch) {
+		t.Fatalf("ValidateEpoch(>MaxUint32) = %v, want ErrInvalidOwnershipEpoch", err)
+	}
+	oversizedEpochTok := LogicalLeaseToken{
+		PartitionID:    10,
+		OwnershipEpoch: MaxLogicalLeaseOwnershipEpoch + 1,
+		Token:          validRep.Token,
+	}
+	if err := oversizedEpochTok.ValidateEpoch(3); !errors.Is(err, partition.ErrInvalidOwnershipEpoch) {
+		t.Fatalf("oversizedEpochTok.ValidateEpoch(3) = %v, want ErrInvalidOwnershipEpoch", err)
+	}
+
+	// ValidateForPartition combines validity, PartitionID match, and granted <= current check.
+	if err := validRep.ValidateForPartition(10, 3); err != nil {
+		t.Fatalf("ValidateForPartition(10, 3) = %v, want nil", err)
+	}
+	if err := validRep.ValidateForPartition(10, 5); err != nil {
+		t.Fatalf("ValidateForPartition(10, 5) = %v, want nil (granted 3 <= current 5)", err)
+	}
+	if err := validVol.ValidateForPartition(10, 4); err != nil {
+		t.Fatalf("validVol.ValidateForPartition(10, 4) = %v, want nil", err)
 	}
 	if err := validRep.ValidateForPartition(0, 3); !errors.Is(err, ErrInvalidLease) || !errors.Is(err, partition.ErrInvalidPartitionID) {
 		t.Fatalf("ValidateForPartition(0, 3) = %v, want ErrInvalidLease + ErrInvalidPartitionID", err)
 	}
-	if err := (LogicalLeaseToken{PartitionID: 10, OwnershipEpoch: 3, Token: 0}).ValidateForPartition(10, 3); !errors.Is(err, ErrInvalidLease) {
-		t.Fatalf("ValidateForPartition(invalid token) = %v, want ErrInvalidLease", err)
+	if err := (LogicalLeaseToken{PartitionID: 10, OwnershipEpoch: 3, Token: 0}).ValidateForPartition(10, 3); !errors.Is(err, ErrInvalidLeaseToken) {
+		t.Fatalf("ValidateForPartition(invalid token) = %v, want ErrInvalidLeaseToken", err)
 	}
-	if err := validRep.ValidateForPartition(11, 3); !errors.Is(err, ErrInvalidLease) || !errors.Is(err, partition.ErrPartitionMismatch) {
-		t.Fatalf("ValidateForPartition(11, 3) = %v, want ErrInvalidLease + ErrPartitionMismatch", err)
+	if err := validRep.ValidateForPartition(11, 3); !errors.Is(err, ErrInvalidLease) || !errors.Is(err, partition.ErrWrongPartition) || !errors.Is(err, partition.ErrPartitionMismatch) {
+		t.Fatalf("ValidateForPartition(11, 3) = %v, want ErrInvalidLease + ErrWrongPartition", err)
 	}
-	if err := validRep.ValidateForPartition(10, 4); !errors.Is(err, partition.ErrStaleOwnershipEpoch) {
-		t.Fatalf("ValidateForPartition(10, 4) = %v, want ErrStaleOwnershipEpoch", err)
-	}
-	// Crucial P1-3 guard: a lagging server (currentEpoch < token.OwnershipEpoch)
-	// must surface ErrFutureOwnershipEpoch and NOT ErrInvalidLease so callers
-	// redirect/retry instead of killing a valid post-cutover lease.
+	// Lagging server (currentEpoch 2 < granted 3) returns ErrFutureOwnershipEpoch and NOT ErrInvalidLease.
 	lagErr := validRep.ValidateForPartition(10, 2)
 	if !errors.Is(lagErr, partition.ErrFutureOwnershipEpoch) || errors.Is(lagErr, ErrInvalidLease) {
 		t.Fatalf("ValidateForPartition(10, 2) = %v, want ErrFutureOwnershipEpoch (not ErrInvalidLease)", lagErr)
 	}
 }
 
-func TestLogicalLeaseTokenCodec(t *testing.T) {
+func TestLogicalLeaseTokenCompact16ByteWireCodec(t *testing.T) {
+	if LogicalLeaseTokenWireSize != 16 {
+		t.Fatalf("LogicalLeaseTokenWireSize = %d, want 16", LogicalLeaseTokenWireSize)
+	}
+	if MaxLogicalLeasePartitionID != math.MaxUint32 || MaxLogicalLeaseOwnershipEpoch != math.MaxUint32 {
+		t.Fatalf("unexpected max wire bounds: part=%d epoch=%d", MaxLogicalLeasePartitionID, MaxLogicalLeaseOwnershipEpoch)
+	}
+
 	cases := []LogicalLeaseToken{
 		{
 			PartitionID:    1,
@@ -202,102 +281,258 @@ func TestLogicalLeaseTokenCodec(t *testing.T) {
 			Token:          mustLocalReplicated(t, 1),
 		},
 		{
-			PartitionID:    math.MaxUint64,
-			OwnershipEpoch: math.MaxUint64,
+			PartitionID:    math.MaxUint32,
+			OwnershipEpoch: math.MaxUint32,
 			Token:          mustLocalVolatile(t, 0xEE, LocalLeaseTokenVolatileSeqMask),
 		},
 		{
-			PartitionID:    0x0102030405060708,
-			OwnershipEpoch: 0x1112131415161718,
-			Token:          mustLocalReplicated(t, 0x2122232425262728),
+			PartitionID:    0x01020304,
+			OwnershipEpoch: 0x11121314,
+			Token:          mustLocalReplicated(t, 0x0522232425262728),
 		},
 	}
 
 	for i, want := range cases {
-		raw, err := EncodeLogicalLeaseToken(want)
+		raw, err := want.MarshalBinary()
 		if err != nil {
-			t.Fatalf("case %d EncodeLogicalLeaseToken: %v", i, err)
+			t.Fatalf("case %d MarshalBinary: %v", i, err)
 		}
-		if len(raw) != LogicalLeaseTokenEncodedSize {
-			t.Fatalf("case %d len = %d, want %d", i, len(raw), LogicalLeaseTokenEncodedSize)
+		if len(raw) != LogicalLeaseTokenWireSize {
+			t.Fatalf("case %d len = %d, want %d", i, len(raw), LogicalLeaseTokenWireSize)
 		}
-		// Verify exact little-endian wire layout.
-		if gotPID := binary.LittleEndian.Uint64(raw[0:8]); gotPID != uint64(want.PartitionID) {
+		// Verify exact big-endian 16-byte layout.
+		if gotPID := binary.BigEndian.Uint32(raw[0:4]); uint64(gotPID) != uint64(want.PartitionID) {
 			t.Fatalf("case %d wire PartitionID = 0x%x, want 0x%x", i, gotPID, uint64(want.PartitionID))
 		}
-		if gotEpoch := binary.LittleEndian.Uint64(raw[8:16]); gotEpoch != uint64(want.OwnershipEpoch) {
+		if gotEpoch := binary.BigEndian.Uint32(raw[4:8]); uint64(gotEpoch) != uint64(want.OwnershipEpoch) {
 			t.Fatalf("case %d wire OwnershipEpoch = 0x%x, want 0x%x", i, gotEpoch, uint64(want.OwnershipEpoch))
 		}
-		if gotTok := binary.LittleEndian.Uint64(raw[16:24]); gotTok != want.Token {
+		if gotTok := binary.BigEndian.Uint64(raw[8:16]); gotTok != want.Token {
 			t.Fatalf("case %d wire Token = 0x%x, want 0x%x", i, gotTok, want.Token)
 		}
 
-		got, err := DecodeLogicalLeaseToken(raw)
-		if err != nil {
-			t.Fatalf("case %d DecodeLogicalLeaseToken: %v", i, err)
+		// EncodeBinary / MarshalBinaryTo / AppendLogicalLeaseToken must match byte-for-byte.
+		var buf [LogicalLeaseTokenWireSize]byte
+		if err := want.EncodeBinary(buf[:]); err != nil {
+			t.Fatalf("case %d EncodeBinary: %v", i, err)
+		}
+		if !bytes.Equal(buf[:], raw) {
+			t.Fatalf("case %d EncodeBinary mismatch", i)
+		}
+		appended, err := AppendLogicalLeaseToken(nil, want)
+		if err != nil || !bytes.Equal(appended, raw) {
+			t.Fatalf("case %d AppendLogicalLeaseToken = (%x, %v), want %x", i, appended, err, raw)
+		}
+
+		var got LogicalLeaseToken
+		if err := got.UnmarshalBinary(raw); err != nil {
+			t.Fatalf("case %d UnmarshalBinary: %v", i, err)
 		}
 		if got != want {
 			t.Fatalf("case %d round-trip = %+v, want %+v", i, got, want)
 		}
-	}
 
-	// Reject invalid encode inputs.
-	if _, err := EncodeLogicalLeaseToken(LogicalLeaseToken{}); !errors.Is(err, ErrInvalidLease) {
-		t.Fatalf("EncodeLogicalLeaseToken(zero) = %v, want ErrInvalidLease", err)
-	}
-
-	// Reject malformed decode inputs.
-	badInputs := [][]byte{
-		nil,
-		make([]byte, 23),
-		make([]byte, 25),
-		make([]byte, 24), // all zeroes
-	}
-	for i, b := range badInputs {
-		if _, err := DecodeLogicalLeaseToken(b); !errors.Is(err, ErrInvalidLease) {
-			t.Fatalf("bad input %d DecodeLogicalLeaseToken = %v, want ErrInvalidLease", i, err)
+		got2, err := DecodeLogicalLeaseToken(raw)
+		if err != nil || got2 != want {
+			t.Fatalf("case %d DecodeLogicalLeaseToken = (%+v, %v), want %+v", i, got2, err, want)
 		}
 	}
 
-	// Reject valid-length buffer with volatile bit set and zero seq.
-	buf := make([]byte, LogicalLeaseTokenEncodedSize)
-	binary.LittleEndian.PutUint64(buf[0:8], 1)
-	binary.LittleEndian.PutUint64(buf[8:16], 1)
-	binary.LittleEndian.PutUint64(buf[16:24], LocalLeaseTokenVolatileBit)
-	if _, err := DecodeLogicalLeaseToken(buf); !errors.Is(err, ErrInvalidLease) {
-		t.Fatalf("DecodeLogicalLeaseToken(volatile zero seq) = %v, want ErrInvalidLease", err)
+	// Reject invalid encode inputs (zero fields, > MaxUint32 ID/epoch, short dst).
+	validTok := cases[0]
+	for i, bad := range []LogicalLeaseToken{
+		{},
+		{PartitionID: partition.PartitionID(math.MaxUint32) + 1, OwnershipEpoch: 1, Token: validTok.Token},
+		{PartitionID: 1, OwnershipEpoch: partition.OwnershipEpoch(math.MaxUint32) + 1, Token: validTok.Token},
+		{PartitionID: 1, OwnershipEpoch: 1, Token: math.MaxUint64},
+	} {
+		if _, err := bad.MarshalBinary(); !errors.Is(err, ErrInvalidLeaseToken) {
+			t.Fatalf("bad encode %d MarshalBinary = %v, want ErrInvalidLeaseToken", i, err)
+		}
+		var dst [LogicalLeaseTokenWireSize]byte
+		if err := bad.MarshalBinaryTo(dst[:]); !errors.Is(err, ErrInvalidLeaseToken) {
+			t.Fatalf("bad encode %d MarshalBinaryTo = %v, want ErrInvalidLeaseToken", i, err)
+		}
+	}
+	if err := validTok.MarshalBinaryTo(make([]byte, LogicalLeaseTokenWireSize-1)); !errors.Is(err, partition.ErrShortBuffer) {
+		t.Fatalf("MarshalBinaryTo(short) = %v, want ErrShortBuffer", err)
+	}
+
+	// Short (<16B) unwraps to both ErrInvalidLeaseToken and partition.ErrShortBuffer;
+	// oversized (>16B) unwraps to ErrInvalidLeaseToken and MUST NOT match partition.ErrShortBuffer.
+	var probe LogicalLeaseToken
+	if err := probe.UnmarshalBinary(make([]byte, 15)); !errors.Is(err, ErrInvalidLeaseToken) || !errors.Is(err, partition.ErrShortBuffer) {
+		t.Fatalf("UnmarshalBinary(len=15) = %v, want ErrInvalidLeaseToken + partition.ErrShortBuffer", err)
+	}
+	if err := probe.UnmarshalBinary(make([]byte, 17)); !errors.Is(err, ErrInvalidLeaseToken) || errors.Is(err, partition.ErrShortBuffer) {
+		t.Fatalf("UnmarshalBinary(len=17) = %v, want ErrInvalidLeaseToken and !ErrShortBuffer", err)
+	}
+
+	// Reject malformed wire buffers: wrong lengths, all-0x00, all-0xFF, tag 0x0, tags 0x3..0xF, zero seq.
+	badWire := [][]byte{
+		nil,
+		make([]byte, 15),
+		make([]byte, 17),
+		make([]byte, 24),
+		make([]byte, 16),               // all 0x00
+		bytes.Repeat([]byte{0xFF}, 16), // all 0xFF (tag 0xF must fail closed!)
+	}
+	for _, tokVal := range []uint64{
+		0,
+		1,                             // tag 0x0
+		LocalLeaseTokenKindReplicated, // tag 0x1, seq 0
+		LocalLeaseTokenKindVolatile,   // tag 0x2, seq 0
+		(uint64(0x3) << LocalLeaseTokenKindShift) | 1,
+		(uint64(0xF) << LocalLeaseTokenKindShift) | 1,
+	} {
+		b := make([]byte, 16)
+		binary.BigEndian.PutUint32(b[0:4], 1)
+		binary.BigEndian.PutUint32(b[4:8], 1)
+		binary.BigEndian.PutUint64(b[8:16], tokVal)
+		badWire = append(badWire, b)
+	}
+	for i, b := range badWire {
+		dst := validTok // verify failed UnmarshalBinary does NOT mutate receiver
+		if err := dst.UnmarshalBinary(b); !errors.Is(err, ErrInvalidLeaseToken) || !errors.Is(err, ErrInvalidLease) {
+			t.Fatalf("bad wire %d UnmarshalBinary = %v, want ErrInvalidLeaseToken", i, err)
+		}
+		if dst != validTok {
+			t.Fatalf("bad wire %d mutated receiver on failed UnmarshalBinary", i)
+		}
 	}
 }
 
-func TestLogicalLeaseTokenCodecZeroAllocs(t *testing.T) {
+func TestLogicalLeaseTokenZeroAllocs(t *testing.T) {
 	tok := LogicalLeaseToken{
 		PartitionID:    42,
 		OwnershipEpoch: 9,
 		Token:          mustLocalVolatile(t, 3, 123456),
 	}
-	dst := make([]byte, 0, LogicalLeaseTokenEncodedSize)
+	var wire [LogicalLeaseTokenWireSize]byte
+	if err := tok.MarshalBinaryTo(wire[:]); err != nil {
+		t.Fatalf("MarshalBinaryTo: %v", err)
+	}
+	allFF := bytes.Repeat([]byte{0xFF}, LogicalLeaseTokenWireSize)
+	shortDst := make([]byte, LogicalLeaseTokenWireSize-1)
+	oversizedWire := make([]byte, LogicalLeaseTokenWireSize+1)
+	appendDst := make([]byte, 0, LogicalLeaseTokenWireSize)
+	badTok := LogicalLeaseToken{PartitionID: 42, OwnershipEpoch: 9, Token: math.MaxUint64}
 
-	appendAllocs := testing.AllocsPerRun(1000, func() {
-		var err error
-		dst, err = AppendLogicalLeaseToken(dst[:0], tok)
-		if err != nil {
-			t.Fatal(err)
-		}
-	})
-	if appendAllocs != 0 {
-		t.Fatalf("AppendLogicalLeaseToken allocs/op = %v, want 0", appendAllocs)
+	checks := []struct {
+		name string
+		fn   func()
+	}{
+		{name: "FormatLocalReplicatedToken_ok", fn: func() { _, _ = FormatLocalReplicatedToken(100) }},
+		{name: "FormatLocalReplicatedToken_reject", fn: func() { _, _ = FormatLocalReplicatedToken(0) }},
+		{name: "FormatLocalVolatileToken_ok", fn: func() { _, _ = FormatLocalVolatileToken(3, 100) }},
+		{name: "FormatLocalVolatileToken_reject", fn: func() { _, _ = FormatLocalVolatileToken(3, 0) }},
+		{name: "ValidateForPartition_ok_same_epoch", fn: func() { _ = tok.ValidateForPartition(42, 9) }},
+		{name: "ValidateForPartition_ok_later_epoch", fn: func() { _ = tok.ValidateForPartition(42, 12) }},
+		{name: "ValidateForPartition_reject_future_epoch", fn: func() { _ = tok.ValidateForPartition(42, 8) }},
+		{name: "ValidateForPartition_reject_wrong_part", fn: func() { _ = tok.ValidateForPartition(99, 9) }},
+		{name: "ValidateForPartition_reject_zero_part", fn: func() { _ = tok.ValidateForPartition(0, 9) }},
+		{name: "ValidateForPartition_reject_invalid_tok", fn: func() { _ = badTok.ValidateForPartition(42, 9) }},
+		{name: "MarshalBinaryTo_ok", fn: func() { _ = tok.MarshalBinaryTo(wire[:]) }},
+		{name: "MarshalBinaryTo_short", fn: func() { _ = tok.MarshalBinaryTo(shortDst) }},
+		{name: "MarshalBinaryTo_invalid", fn: func() { _ = badTok.MarshalBinaryTo(wire[:]) }},
+		{name: "UnmarshalBinary_ok", fn: func() {
+			var out LogicalLeaseToken
+			if err := out.UnmarshalBinary(wire[:]); err != nil || out != tok {
+				t.Fatal("unexpected unmarshal")
+			}
+		}},
+		{name: "UnmarshalBinary_allFF", fn: func() {
+			var out LogicalLeaseToken
+			_ = out.UnmarshalBinary(allFF)
+		}},
+		{name: "UnmarshalBinary_short", fn: func() {
+			var out LogicalLeaseToken
+			_ = out.UnmarshalBinary(shortDst)
+		}},
+		{name: "UnmarshalBinary_oversized", fn: func() {
+			var out LogicalLeaseToken
+			_ = out.UnmarshalBinary(oversizedWire)
+		}},
+		{name: "AppendLogicalLeaseToken_ok", fn: func() {
+			var err error
+			appendDst, err = AppendLogicalLeaseToken(appendDst[:0], tok)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "DecodeLogicalLeaseToken_ok", fn: func() {
+			got, err := DecodeLogicalLeaseToken(wire[:])
+			if err != nil || got != tok {
+				t.Fatal("mismatch")
+			}
+		}},
+		{name: "DecodeLogicalLeaseToken_reject", fn: func() {
+			_, _ = DecodeLogicalLeaseToken(allFF)
+		}},
 	}
 
-	decodeAllocs := testing.AllocsPerRun(1000, func() {
-		got, err := DecodeLogicalLeaseToken(dst)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != tok {
-			t.Fatal("mismatch")
+	for _, tc := range checks {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(1000, tc.fn)
+			if allocs != 0 {
+				t.Fatalf("%s allocs/op = %v, want 0", tc.name, allocs)
+			}
+		})
+	}
+}
+
+func BenchmarkLogicalLeaseTokenHotPaths(b *testing.B) {
+	repTok, err := FormatLocalReplicatedToken(123456)
+	if err != nil {
+		b.Fatal(err)
+	}
+	tok := LogicalLeaseToken{
+		PartitionID:    42,
+		OwnershipEpoch: 9,
+		Token:          repTok,
+	}
+	var wire [LogicalLeaseTokenWireSize]byte
+	if err := tok.MarshalBinaryTo(wire[:]); err != nil {
+		b.Fatal(err)
+	}
+	allFF := bytes.Repeat([]byte{0xFF}, LogicalLeaseTokenWireSize)
+
+	b.Run("ValidateForPartition_OK", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = tok.ValidateForPartition(42, 11)
 		}
 	})
-	if decodeAllocs != 0 {
-		t.Fatalf("DecodeLogicalLeaseToken allocs/op = %v, want 0", decodeAllocs)
-	}
+	b.Run("ValidateForPartition_RejectWrongPart", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = tok.ValidateForPartition(99, 9)
+		}
+	})
+	b.Run("ValidateForPartition_RejectFutureEpoch", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = tok.ValidateForPartition(42, 8)
+		}
+	})
+	b.Run("MarshalBinaryTo", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = tok.MarshalBinaryTo(wire[:])
+		}
+	})
+	b.Run("UnmarshalBinary_OK", func(b *testing.B) {
+		b.ReportAllocs()
+		var out LogicalLeaseToken
+		for b.Loop() {
+			_ = out.UnmarshalBinary(wire[:])
+		}
+	})
+	b.Run("UnmarshalBinary_RejectAllFF", func(b *testing.B) {
+		b.ReportAllocs()
+		var out LogicalLeaseToken
+		for b.Loop() {
+			_ = out.UnmarshalBinary(allFF)
+		}
+	})
 }

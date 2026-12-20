@@ -6,14 +6,15 @@ package partition
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"math"
 	"slices"
 )
 
 // PartitionID is the stable logical ownership and routing identity of a
 // partition. It survives live migration across physical replication groups.
-// Zero is reserved as unset/invalid.
+// Zero is reserved as unset/invalid. Control-plane IDs are assigned
+// sequentially from 1; compact queue lease tokens encode PartitionID within
+// uint32 wire bounds (1..math.MaxUint32).
 type PartitionID uint64
 
 // Valid reports whether id is a valid non-zero partition identifier.
@@ -35,7 +36,9 @@ func (seq PartitionSeq) Valid() bool {
 
 // OwnershipEpoch is the strictly monotonically increasing fencing epoch for a
 // partition. Every migration cutover or post-freeze abort increments the epoch
-// so stale primaries, clients, and leases are rejected. Zero is invalid.
+// so stale primaries and writers are fenced. Zero is invalid. Epochs are
+// assigned sequentially from 1; compact queue lease tokens encode
+// OwnershipEpoch within uint32 wire bounds (1..math.MaxUint32).
 type OwnershipEpoch uint64
 
 // Valid reports whether epoch is a valid non-zero ownership epoch.
@@ -53,6 +56,22 @@ func (lsn GroupLSN) Valid() bool {
 	return lsn != 0
 }
 
+type wrappedSentinel struct {
+	msg    string
+	parent error
+}
+
+func (e *wrappedSentinel) Error() string { return e.msg }
+func (e *wrappedSentinel) Unwrap() error { return e.parent }
+
+type pairSentinel struct {
+	msg  string
+	errs [2]error
+}
+
+func (e *pairSentinel) Error() string   { return e.msg }
+func (e *pairSentinel) Unwrap() []error { return e.errs[:] }
+
 var (
 	// ErrInvalidPartitionID is returned when a PartitionID is zero.
 	ErrInvalidPartitionID = errors.New("statestore/partition: invalid partition ID")
@@ -69,34 +88,119 @@ var (
 	// ErrOwnershipEpochMismatch is the umbrella sentinel returned whenever two valid OwnershipEpochs differ.
 	ErrOwnershipEpochMismatch = errors.New("statestore/partition: ownership epoch mismatch")
 	// ErrStaleOwnershipEpoch is returned when an observed OwnershipEpoch is strictly less than the authoritative owner epoch (terminal fencing).
-	ErrStaleOwnershipEpoch = errors.New("statestore/partition: stale ownership epoch")
+	ErrStaleOwnershipEpoch error = &wrappedSentinel{
+		msg:    "statestore/partition: stale ownership epoch",
+		parent: ErrOwnershipEpochMismatch,
+	}
 	// ErrFutureOwnershipEpoch is returned when an observed OwnershipEpoch is strictly greater than the local server's epoch (lagging server; retryable redirect).
-	ErrFutureOwnershipEpoch = errors.New("statestore/partition: future ownership epoch")
-	// ErrPartitionMismatch is returned when an operation or lease targets a different PartitionID than the local partition.
-	ErrPartitionMismatch = errors.New("statestore/partition: partition ID mismatch")
-	// ErrNonMonotonicPartitionSeq is returned when a next PartitionSeq is not strictly greater than the previous sequence.
-	ErrNonMonotonicPartitionSeq = errors.New("statestore/partition: non-monotonic partition sequence")
-	// ErrInvalidEnvelope is returned when an encoded MutationEnvelope fails framing, magic, version, or bounds validation.
+	ErrFutureOwnershipEpoch error = &wrappedSentinel{
+		msg:    "statestore/partition: future ownership epoch",
+		parent: ErrOwnershipEpochMismatch,
+	}
+	// ErrWrongPartition is returned when an operation or lease targets a different PartitionID than the local partition.
+	ErrWrongPartition = errors.New("statestore/partition: wrong partition ID")
+	// ErrPartitionMismatch is an alias for ErrWrongPartition.
+	ErrPartitionMismatch = ErrWrongPartition
+	// ErrNonMonotonicSeq is returned when a next PartitionSeq is not strictly greater than the previous sequence.
+	ErrNonMonotonicSeq = errors.New("statestore/partition: non-monotonic partition sequence")
+	// ErrNonMonotonicPartitionSeq is an alias for ErrNonMonotonicSeq.
+	ErrNonMonotonicPartitionSeq = ErrNonMonotonicSeq
+	// ErrNonContiguousSeq is returned when a next PartitionSeq is not strictly prev + 1.
+	ErrNonContiguousSeq = errors.New("statestore/partition: non-contiguous partition sequence")
+	// ErrShortBuffer is returned when a destination or source buffer is too small for the envelope header.
+	ErrShortBuffer = errors.New("statestore/partition: short buffer")
+	// ErrInvalidEnvelope is returned when an encoded MutationEnvelope fails version, bounds, or field validation.
 	ErrInvalidEnvelope = errors.New("statestore/partition: invalid mutation envelope")
+	// ErrUnsupportedEnvelopeVersion is returned when an encoded MutationEnvelope carries an unsupported format version.
+	ErrUnsupportedEnvelopeVersion error = &wrappedSentinel{
+		msg:    "statestore/partition: unsupported envelope version",
+		parent: ErrInvalidEnvelope,
+	}
+	// ErrPayloadTooLarge is returned when an envelope payload exceeds uint32 or buffer bounds.
+	ErrPayloadTooLarge error = &wrappedSentinel{
+		msg:    "statestore/partition: envelope payload too large",
+		parent: ErrInvalidEnvelope,
+	}
+
+	// Preallocated composite sentinels keep all hot rejection paths zero-alloc
+	// while preserving errors.Is matching against both ErrInvalidEnvelope and
+	// the underlying cause sentinel.
+	errEnvShortBuffer error = &pairSentinel{
+		msg:  "statestore/partition: invalid mutation envelope: short buffer",
+		errs: [2]error{ErrInvalidEnvelope, ErrShortBuffer},
+	}
+	errEnvInvalidPartitionID error = &pairSentinel{
+		msg:  "statestore/partition: invalid mutation envelope: invalid partition ID",
+		errs: [2]error{ErrInvalidEnvelope, ErrInvalidPartitionID},
+	}
+	errEnvInvalidOwnershipEpoch error = &pairSentinel{
+		msg:  "statestore/partition: invalid mutation envelope: invalid ownership epoch",
+		errs: [2]error{ErrInvalidEnvelope, ErrInvalidOwnershipEpoch},
+	}
+	errEnvInvalidPartitionSeq error = &pairSentinel{
+		msg:  "statestore/partition: invalid mutation envelope: invalid partition sequence",
+		errs: [2]error{ErrInvalidEnvelope, ErrInvalidPartitionSeq},
+	}
+	errEnvInvalidBatchCount error = &pairSentinel{
+		msg:  "statestore/partition: invalid mutation envelope: batch count must be >= 1",
+		errs: [2]error{ErrInvalidEnvelope, ErrInvalidBatchCount},
+	}
+	errEnvPartitionSeqOverflow error = &pairSentinel{
+		msg:  "statestore/partition: invalid mutation envelope: partition sequence overflow",
+		errs: [2]error{ErrInvalidEnvelope, ErrPartitionSeqOverflow},
+	}
 )
 
-// ValidateOwner verifies that got and want are valid non-zero epochs and match
-// exactly. Directional sentinels distinguish terminal stale fencing (got < want
-// -> ErrStaleOwnershipEpoch) from a lagging local server observing a newer
-// post-cutover epoch (got > want -> ErrFutureOwnershipEpoch). Both wrap
-// ErrOwnershipEpochMismatch.
-func ValidateOwner(got, want OwnershipEpoch) error {
-	if !want.Valid() {
-		return fmt.Errorf("%w: expected epoch is 0", ErrInvalidOwnershipEpoch)
+func wrapEnvelopeErr(err error) error {
+	switch err {
+	case ErrInvalidPartitionID:
+		return errEnvInvalidPartitionID
+	case ErrInvalidOwnershipEpoch:
+		return errEnvInvalidOwnershipEpoch
+	case ErrInvalidPartitionSeq:
+		return errEnvInvalidPartitionSeq
+	case ErrInvalidBatchCount:
+		return errEnvInvalidBatchCount
+	case ErrPartitionSeqOverflow:
+		return errEnvPartitionSeqOverflow
+	default:
+		return ErrInvalidEnvelope
 	}
-	if !got.Valid() {
-		return fmt.Errorf("%w: got epoch 0, want %d", ErrInvalidOwnershipEpoch, want)
+}
+
+// ValidateOwner verifies strict owner/write fencing: got and want must be valid
+// non-zero epochs and match exactly. Directional sentinels distinguish terminal
+// stale fencing (got < want -> ErrStaleOwnershipEpoch) from a lagging local
+// server observing a newer post-cutover epoch (got > want -> ErrFutureOwnershipEpoch).
+// Both wrap ErrOwnershipEpochMismatch and allocate nothing.
+func ValidateOwner(got, want OwnershipEpoch) error {
+	if !want.Valid() || !got.Valid() {
+		return ErrInvalidOwnershipEpoch
 	}
 	if got < want {
-		return fmt.Errorf("%w: %w: got epoch %d < want %d", ErrOwnershipEpochMismatch, ErrStaleOwnershipEpoch, got, want)
+		return ErrStaleOwnershipEpoch
 	}
 	if got > want {
-		return fmt.Errorf("%w: %w: got epoch %d > want %d", ErrOwnershipEpochMismatch, ErrFutureOwnershipEpoch, got, want)
+		return ErrFutureOwnershipEpoch
+	}
+	return nil
+}
+
+// ValidateLeaseEpoch validates a lease's issuance epoch against the partition's
+// current authoritative OwnershipEpoch.
+//
+// Unlike ValidateOwner (strict equality for writes), leases granted in an
+// earlier epoch remain valid after healthy partition migration or abort
+// (granted <= current -> nil), because the durable freeze prevents mutations on
+// the old owner and the destination verifies (item, token) against the migrated
+// live lease table. A lease minted in a newer epoch than this node has observed
+// (granted > current) returns ErrFutureOwnershipEpoch (retryable redirect).
+func ValidateLeaseEpoch(granted, current OwnershipEpoch) error {
+	if !current.Valid() || !granted.Valid() {
+		return ErrInvalidOwnershipEpoch
+	}
+	if granted > current {
+		return ErrFutureOwnershipEpoch
 	}
 	return nil
 }
@@ -105,7 +209,20 @@ func ValidateOwner(got, want OwnershipEpoch) error {
 // prev may be 0 before the first mutation on a partition; next must always be > prev (and thus >= 1).
 func ValidateNextSeq(prev, next PartitionSeq) error {
 	if next <= prev {
-		return fmt.Errorf("%w: next seq %d <= prev seq %d", ErrNonMonotonicPartitionSeq, next, prev)
+		return ErrNonMonotonicSeq
+	}
+	return nil
+}
+
+// ValidateContiguousNextSeq verifies that next == prev + 1 without uint64
+// wraparound. Callers streaming migration tails or applying ordered partition
+// batches use this where any sequence gap must fail closed.
+func ValidateContiguousNextSeq(prev, next PartitionSeq) error {
+	if prev == math.MaxUint64 {
+		return ErrPartitionSeqOverflow
+	}
+	if next != prev+1 {
+		return ErrNonContiguousSeq
 	}
 	return nil
 }
@@ -139,7 +256,7 @@ func (e MutationEnvelope) Validate() error {
 		return ErrInvalidBatchCount
 	}
 	if uint64(e.BatchCount-1) > math.MaxUint64-uint64(e.FirstSeq) {
-		return fmt.Errorf("%w: first=%d count=%d", ErrPartitionSeqOverflow, e.FirstSeq, e.BatchCount)
+		return ErrPartitionSeqOverflow
 	}
 	return nil
 }
@@ -155,7 +272,7 @@ func (e MutationEnvelope) LastSeq() (PartitionSeq, error) {
 	}
 	delta := uint64(e.BatchCount - 1)
 	if delta > math.MaxUint64-uint64(e.FirstSeq) {
-		return 0, fmt.Errorf("%w: first=%d count=%d", ErrPartitionSeqOverflow, e.FirstSeq, e.BatchCount)
+		return 0, ErrPartitionSeqOverflow
 	}
 	return e.FirstSeq + PartitionSeq(delta), nil
 }
@@ -167,7 +284,7 @@ func (e MutationEnvelope) SeqAt(index uint32) (PartitionSeq, error) {
 		return 0, err
 	}
 	if index >= e.BatchCount {
-		return 0, fmt.Errorf("%w: index %d >= batch count %d", ErrBatchIndexOutOfRange, index, e.BatchCount)
+		return 0, ErrBatchIndexOutOfRange
 	}
 	return e.FirstSeq + PartitionSeq(index), nil
 }
@@ -175,6 +292,13 @@ func (e MutationEnvelope) SeqAt(index uint32) (PartitionSeq, error) {
 // Sequencer assigns strictly monotonic, contiguous intra-batch PartitionSeq
 // ranges for a single partition. The zero value starts at sequence 0 (so the
 // first NextRange call starts at 1).
+//
+// Commit-uniqueness contract: assigned PartitionSeq values are unique ONLY once
+// committed. Uncommitted NextRange reservations do not roll back automatically
+// and may be reissued by a newly promoted primary after failover or WAL
+// truncation; callers must invoke Reset(committed) on WAL truncation or
+// failover fencing to rewind uncommitted reservations back to the committed
+// watermark.
 //
 // Sequencer is not concurrency-safe; callers synchronize access under the
 // partition's staging/apply lock.
@@ -187,7 +311,7 @@ func NewSequencer(initialLast PartitionSeq) *Sequencer {
 	return &Sequencer{last: initialLast}
 }
 
-// Last returns the highest PartitionSeq assigned or observed via AdvanceFloor.
+// Last returns the highest PartitionSeq assigned or observed via AdvanceFloor/Reset.
 func (s *Sequencer) Last() PartitionSeq {
 	return s.last
 }
@@ -195,12 +319,16 @@ func (s *Sequencer) Last() PartitionSeq {
 // NextRange reserves count contiguous PartitionSeq values [first, first+count-1]
 // and advances the sequencer's watermark to first+count-1. On error (zero count
 // or uint64 overflow), the sequencer state is left unchanged.
+//
+// Reservations are unique only once committed: if a staged batch fails to commit
+// or is truncated on failover, the caller must call Reset(committed) so the
+// sequence space rewinds cleanly without leaving uncommitted gaps.
 func (s *Sequencer) NextRange(count uint32) (first PartitionSeq, err error) {
 	if count == 0 {
 		return 0, ErrInvalidBatchCount
 	}
 	if uint64(count) > math.MaxUint64-uint64(s.last) {
-		return 0, fmt.Errorf("%w: last=%d count=%d", ErrPartitionSeqOverflow, s.last, count)
+		return 0, ErrPartitionSeqOverflow
 	}
 	first = s.last + 1
 	s.last += PartitionSeq(count)
@@ -216,64 +344,117 @@ func (s *Sequencer) AdvanceFloor(seq PartitionSeq) {
 	}
 }
 
-// Binary layout of an encoded MutationEnvelope (GroupLSN is intentionally
-// omitted because it is carried by the enclosing WAL Record.LSN):
+// Reset sets the sequencer's watermark to committed. Callers invoke Reset on
+// WAL truncation or failover fencing to rewind uncommitted NextRange
+// reservations back to the durable committed watermark.
+func (s *Sequencer) Reset(committed PartitionSeq) {
+	s.last = committed
+}
+
+// Compact 29-byte binary layout of an encoded MutationEnvelope (fields already
+// carried by wal.Record — RecordType, Record.LSN, Record.PayloadLen — are
+// intentionally not duplicated):
 //
-//	[0..4)    Magic          [4]byte ("PENV")
-//	[4..5)    Version        uint8   (EnvelopeVersion = 1)
-//	[5..8)    Reserved       [3]byte (must be zero; fails closed if non-zero)
-//	[8..16)   PartitionID    uint64 LE
-//	[16..24)  OwnershipEpoch uint64 LE
-//	[24..32)  FirstSeq       uint64 LE
-//	[32..36)  BatchCount     uint32 LE
-//	[36..40)  PayloadLen     uint32 LE
-//	[40..40+PayloadLen)      Payload
+//	[0]       Version        uint8  (EnvelopeVersion = 1)
+//	[1..9)    PartitionID    uint64 BE
+//	[9..17)   OwnershipEpoch uint64 BE
+//	[17..25)  FirstSeq       uint64 BE
+//	[25..29)  BatchCount     uint32 BE
+//	[29..]    Payload        []byte (length = len(raw) - EnvelopeHeaderSize)
 const (
-	// EnvelopeHeaderSize is the fixed binary header size of an encoded MutationEnvelope.
-	EnvelopeHeaderSize = 40
+	// EnvelopeHeaderSize is the fixed 29-byte binary header size of an encoded MutationEnvelope.
+	EnvelopeHeaderSize = 29
 	// EnvelopeVersion is the current binary format version for MutationEnvelope.
 	EnvelopeVersion uint8 = 1
 )
 
-var envelopeMagic = [4]byte{'P', 'E', 'N', 'V'}
+// PutEnvelopeHeader validates env and writes the compact 29-byte big-endian
+// header into dst[:EnvelopeHeaderSize] without allocating. Engines can reserve
+// EnvelopeHeaderSize bytes at the start of their encode buffer, serialize the
+// mutation payload into dst[EnvelopeHeaderSize:], and stamp the header in place.
+func PutEnvelopeHeader(dst []byte, env MutationEnvelope) error {
+	if err := env.Validate(); err != nil {
+		return wrapEnvelopeErr(err)
+	}
+	if len(dst) < EnvelopeHeaderSize {
+		return ErrShortBuffer
+	}
+	dst[0] = EnvelopeVersion
+	binary.BigEndian.PutUint64(dst[1:9], uint64(env.PartitionID))
+	binary.BigEndian.PutUint64(dst[9:17], uint64(env.OwnershipEpoch))
+	binary.BigEndian.PutUint64(dst[17:25], uint64(env.FirstSeq))
+	binary.BigEndian.PutUint32(dst[25:29], env.BatchCount)
+	return nil
+}
 
 // AppendEnvelope validates env and appends its binary encoding to dst without
 // extra allocations when dst has sufficient capacity. GroupLSN is not written
 // into the encoded bytes.
+//
+// AppendEnvelope is safe even when env.Payload aliases dst's backing array
+// (e.g. AppendEnvelope(raw[:0], env) where env.Payload aliases raw): it grows
+// dst once, moves env.Payload into dst[base+EnvelopeHeaderSize:total] first via
+// overlap-safe copy, and writes the 29-byte header into dst[base:base+EnvelopeHeaderSize].
 func AppendEnvelope(dst []byte, env MutationEnvelope) ([]byte, error) {
 	if err := env.Validate(); err != nil {
-		return dst, fmt.Errorf("%w: %w", ErrInvalidEnvelope, err)
+		return dst, wrapEnvelopeErr(err)
 	}
-	if uint64(len(env.Payload)) > math.MaxUint32 || len(env.Payload) > math.MaxInt-EnvelopeHeaderSize {
-		return dst, fmt.Errorf("%w: payload length %d exceeds maximum", ErrInvalidEnvelope, len(env.Payload))
+	payloadLen := len(env.Payload)
+	if uint64(payloadLen) > math.MaxUint32 || payloadLen > math.MaxInt-EnvelopeHeaderSize {
+		return dst, ErrPayloadTooLarge
 	}
+	base := len(dst)
+	needed := EnvelopeHeaderSize + payloadLen
+	if base > math.MaxInt-needed {
+		return dst, ErrPayloadTooLarge
+	}
+	total := base + needed
 
-	var hdr [EnvelopeHeaderSize]byte
-	copy(hdr[0:4], envelopeMagic[:])
-	hdr[4] = EnvelopeVersion
-	// hdr[5:8] reserved zero
-	binary.LittleEndian.PutUint64(hdr[8:16], uint64(env.PartitionID))
-	binary.LittleEndian.PutUint64(hdr[16:24], uint64(env.OwnershipEpoch))
-	binary.LittleEndian.PutUint64(hdr[24:32], uint64(env.FirstSeq))
-	binary.LittleEndian.PutUint32(hdr[32:36], env.BatchCount)
-	binary.LittleEndian.PutUint32(hdr[36:40], uint32(len(env.Payload)))
-
-	dst = slices.Grow(dst, EnvelopeHeaderSize+len(env.Payload))
-	dst = append(dst, hdr[:]...)
-	dst = append(dst, env.Payload...)
+	dst = slices.Grow(dst, needed)
+	dst = dst[:total]
+	// Copy payload BEFORE writing the header so overlapping dst/env.Payload
+	// slices (such as AppendEnvelope(raw[:0], env)) are never corrupted.
+	copy(dst[base+EnvelopeHeaderSize:total], env.Payload)
+	dst[base] = EnvelopeVersion
+	binary.BigEndian.PutUint64(dst[base+1:base+9], uint64(env.PartitionID))
+	binary.BigEndian.PutUint64(dst[base+9:base+17], uint64(env.OwnershipEpoch))
+	binary.BigEndian.PutUint64(dst[base+17:base+25], uint64(env.FirstSeq))
+	binary.BigEndian.PutUint32(dst[base+25:base+29], env.BatchCount)
 	return dst, nil
 }
 
 // EncodeEnvelope validates and encodes env into a newly allocated byte slice.
 func EncodeEnvelope(env MutationEnvelope) ([]byte, error) {
 	if err := env.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidEnvelope, err)
+		return nil, wrapEnvelopeErr(err)
 	}
 	if uint64(len(env.Payload)) > math.MaxUint32 || len(env.Payload) > math.MaxInt-EnvelopeHeaderSize {
-		return nil, fmt.Errorf("%w: payload length %d exceeds maximum", ErrInvalidEnvelope, len(env.Payload))
+		return nil, ErrPayloadTooLarge
 	}
 	buf := make([]byte, 0, EnvelopeHeaderSize+len(env.Payload))
 	return AppendEnvelope(buf, env)
+}
+
+// DecodeEnvelopeHeader parses and validates the compact 29-byte header at the
+// start of raw without inspecting or slicing the payload body. It allocates
+// nothing on either success or error.
+func DecodeEnvelopeHeader(raw []byte) (MutationEnvelope, error) {
+	if len(raw) < EnvelopeHeaderSize {
+		return MutationEnvelope{}, errEnvShortBuffer
+	}
+	if raw[0] != EnvelopeVersion {
+		return MutationEnvelope{}, ErrUnsupportedEnvelopeVersion
+	}
+	env := MutationEnvelope{
+		PartitionID:    PartitionID(binary.BigEndian.Uint64(raw[1:9])),
+		OwnershipEpoch: OwnershipEpoch(binary.BigEndian.Uint64(raw[9:17])),
+		FirstSeq:       PartitionSeq(binary.BigEndian.Uint64(raw[17:25])),
+		BatchCount:     binary.BigEndian.Uint32(raw[25:29]),
+	}
+	if err := env.Validate(); err != nil {
+		return MutationEnvelope{}, wrapEnvelopeErr(err)
+	}
+	return env, nil
 }
 
 // DecodeEnvelope parses and validates an encoded MutationEnvelope.
@@ -286,44 +467,23 @@ func EncodeEnvelope(env MutationEnvelope) ([]byte, error) {
 // GroupLSN is returned as 0; callers decoding from a WAL Record stamp GroupLSN
 // from Record.LSN.
 func DecodeEnvelope(raw []byte, zeroCopy bool) (MutationEnvelope, error) {
-	if len(raw) < EnvelopeHeaderSize {
-		return MutationEnvelope{}, fmt.Errorf("%w: truncated header length %d, want at least %d", ErrInvalidEnvelope, len(raw), EnvelopeHeaderSize)
+	env, err := DecodeEnvelopeHeader(raw)
+	if err != nil {
+		return MutationEnvelope{}, err
 	}
-	if raw[0] != envelopeMagic[0] || raw[1] != envelopeMagic[1] || raw[2] != envelopeMagic[2] || raw[3] != envelopeMagic[3] {
-		return MutationEnvelope{}, fmt.Errorf("%w: bad magic %q", ErrInvalidEnvelope, raw[0:4])
+	payloadLen := len(raw) - EnvelopeHeaderSize
+	if uint64(payloadLen) > math.MaxUint32 {
+		return MutationEnvelope{}, ErrPayloadTooLarge
 	}
-	if raw[4] != EnvelopeVersion {
-		return MutationEnvelope{}, fmt.Errorf("%w: unsupported version %d", ErrInvalidEnvelope, raw[4])
-	}
-	if raw[5] != 0 || raw[6] != 0 || raw[7] != 0 {
-		return MutationEnvelope{}, fmt.Errorf("%w: non-zero reserved header bytes", ErrInvalidEnvelope)
-	}
-
-	payloadLen := binary.LittleEndian.Uint32(raw[36:40])
-	avail := uint64(len(raw) - EnvelopeHeaderSize)
-	if uint64(payloadLen) != avail {
-		return MutationEnvelope{}, fmt.Errorf("%w: payload length mismatch: header=%d actual=%d", ErrInvalidEnvelope, payloadLen, avail)
-	}
-
-	env := MutationEnvelope{
-		PartitionID:    PartitionID(binary.LittleEndian.Uint64(raw[8:16])),
-		OwnershipEpoch: OwnershipEpoch(binary.LittleEndian.Uint64(raw[16:24])),
-		FirstSeq:       PartitionSeq(binary.LittleEndian.Uint64(raw[24:32])),
-		BatchCount:     binary.LittleEndian.Uint32(raw[32:36]),
-	}
-	if err := env.Validate(); err != nil {
-		return MutationEnvelope{}, fmt.Errorf("%w: %w", ErrInvalidEnvelope, err)
-	}
-
 	if payloadLen > 0 {
-		end := EnvelopeHeaderSize + int(payloadLen)
 		if zeroCopy {
 			// Full 3-index slice caps capacity to payloadLen so callers cannot
 			// corrupt trailing bytes in raw's backing array via append.
+			end := len(raw)
 			env.Payload = raw[EnvelopeHeaderSize:end:end]
 		} else {
-			payload := make([]byte, int(payloadLen))
-			copy(payload, raw[EnvelopeHeaderSize:end])
+			payload := make([]byte, payloadLen)
+			copy(payload, raw[EnvelopeHeaderSize:])
 			env.Payload = payload
 		}
 	}

@@ -111,20 +111,50 @@ func TestValidateOwner(t *testing.T) {
 	}
 }
 
-func TestValidateNextSeq(t *testing.T) {
-	valid := [][2]PartitionSeq{
+func TestValidateLeaseEpoch(t *testing.T) {
+	// Leases granted in earlier or current epochs remain valid across healthy
+	// migrations and aborts (granted <= current).
+	for _, pair := range [][2]OwnershipEpoch{
+		{1, 1},
+		{1, 2},
+		{1, 100},
+		{5, 5},
+		{math.MaxUint64 - 1, math.MaxUint64},
+		{math.MaxUint64, math.MaxUint64},
+	} {
+		if err := ValidateLeaseEpoch(pair[0], pair[1]); err != nil {
+			t.Fatalf("ValidateLeaseEpoch(%d, %d) = %v, want nil", pair[0], pair[1], err)
+		}
+	}
+
+	// Lagging local server observing a newer post-cutover lease epoch gets ErrFutureOwnershipEpoch.
+	err := ValidateLeaseEpoch(5, 4)
+	if !errors.Is(err, ErrFutureOwnershipEpoch) || !errors.Is(err, ErrOwnershipEpochMismatch) || errors.Is(err, ErrStaleOwnershipEpoch) {
+		t.Fatalf("ValidateLeaseEpoch(5, 4) = %v, want ErrFutureOwnershipEpoch (not Stale)", err)
+	}
+
+	// Zero epochs fail closed with ErrInvalidOwnershipEpoch.
+	for _, pair := range [][2]OwnershipEpoch{{0, 1}, {1, 0}, {0, 0}} {
+		if err := ValidateLeaseEpoch(pair[0], pair[1]); !errors.Is(err, ErrInvalidOwnershipEpoch) {
+			t.Fatalf("ValidateLeaseEpoch(%d, %d) = %v, want ErrInvalidOwnershipEpoch", pair[0], pair[1], err)
+		}
+	}
+}
+
+func TestValidateNextSeqAndContiguousNextSeq(t *testing.T) {
+	validMonotonic := [][2]PartitionSeq{
 		{0, 1},
 		{1, 2},
 		{5, 100},
 		{math.MaxUint64 - 1, math.MaxUint64},
 	}
-	for _, pair := range valid {
+	for _, pair := range validMonotonic {
 		if err := ValidateNextSeq(pair[0], pair[1]); err != nil {
 			t.Fatalf("ValidateNextSeq(%d, %d) unexpected error: %v", pair[0], pair[1], err)
 		}
 	}
 
-	invalid := [][2]PartitionSeq{
+	invalidMonotonic := [][2]PartitionSeq{
 		{0, 0},
 		{1, 0},
 		{1, 1},
@@ -132,10 +162,38 @@ func TestValidateNextSeq(t *testing.T) {
 		{math.MaxUint64, math.MaxUint64},
 		{math.MaxUint64, 0},
 	}
-	for _, pair := range invalid {
+	for _, pair := range invalidMonotonic {
 		err := ValidateNextSeq(pair[0], pair[1])
-		if !errors.Is(err, ErrNonMonotonicPartitionSeq) {
-			t.Fatalf("ValidateNextSeq(%d, %d) = %v, want ErrNonMonotonicPartitionSeq", pair[0], pair[1], err)
+		if !errors.Is(err, ErrNonMonotonicSeq) || !errors.Is(err, ErrNonMonotonicPartitionSeq) {
+			t.Fatalf("ValidateNextSeq(%d, %d) = %v, want ErrNonMonotonicSeq", pair[0], pair[1], err)
+		}
+	}
+
+	// Contiguous checks reject gaps and uint64 wraparound.
+	for _, pair := range [][2]PartitionSeq{
+		{0, 1},
+		{1, 2},
+		{99, 100},
+		{math.MaxUint64 - 1, math.MaxUint64},
+	} {
+		if err := ValidateContiguousNextSeq(pair[0], pair[1]); err != nil {
+			t.Fatalf("ValidateContiguousNextSeq(%d, %d) unexpected error: %v", pair[0], pair[1], err)
+		}
+	}
+	for _, pair := range [][2]PartitionSeq{
+		{0, 0},
+		{0, 2},
+		{5, 5},
+		{5, 4},
+		{5, 7},
+	} {
+		if err := ValidateContiguousNextSeq(pair[0], pair[1]); !errors.Is(err, ErrNonContiguousSeq) {
+			t.Fatalf("ValidateContiguousNextSeq(%d, %d) = %v, want ErrNonContiguousSeq", pair[0], pair[1], err)
+		}
+	}
+	for _, next := range []PartitionSeq{0, 1, math.MaxUint64} {
+		if err := ValidateContiguousNextSeq(math.MaxUint64, next); !errors.Is(err, ErrPartitionSeqOverflow) {
+			t.Fatalf("ValidateContiguousNextSeq(MaxUint64, %d) = %v, want ErrPartitionSeqOverflow", next, err)
 		}
 	}
 }
@@ -249,7 +307,7 @@ func TestMutationEnvelopeIntraBatchSeq(t *testing.T) {
 	}
 }
 
-func TestSequencer(t *testing.T) {
+func TestSequencerAndReset(t *testing.T) {
 	var seq Sequencer
 	if seq.Last() != 0 {
 		t.Fatalf("zero Sequencer.Last() = %d, want 0", seq.Last())
@@ -280,6 +338,20 @@ func TestSequencer(t *testing.T) {
 	seq.AdvanceFloor(6)
 	if seq.Last() != 6 {
 		t.Fatalf("AdvanceFloor(6) changed Last to %d", seq.Last())
+	}
+
+	// Reset rewinds uncommitted reservations back to committed watermark on truncation/failover.
+	seq.Reset(2)
+	if seq.Last() != 2 {
+		t.Fatalf("Reset(2) Last = %d, want 2", seq.Last())
+	}
+	first, err = seq.NextRange(3)
+	if err != nil || first != 3 || seq.Last() != 5 {
+		t.Fatalf("post-Reset NextRange(3) = (%d, %v), last=%d; want (3, nil), last=5", first, err, seq.Last())
+	}
+	seq.Reset(0)
+	if seq.Last() != 0 {
+		t.Fatalf("Reset(0) Last = %d, want 0", seq.Last())
 	}
 
 	// Simulate migration cutover / snapshot install at F = 500.
@@ -321,6 +393,83 @@ func TestSequencer(t *testing.T) {
 	first, err = maxBatchExact.NextRange(math.MaxUint32)
 	if err != nil || first != PartitionSeq(math.MaxUint64-uint64(math.MaxUint32)+1) || maxBatchExact.Last() != math.MaxUint64 {
 		t.Fatalf("NextRange(MaxUint32) exact = (%d, %v), last=%d", first, err, maxBatchExact.Last())
+	}
+}
+
+func TestEnvelopeCompactHeaderLayoutAndPutHeader(t *testing.T) {
+	if EnvelopeHeaderSize != 29 {
+		t.Fatalf("EnvelopeHeaderSize = %d, want 29", EnvelopeHeaderSize)
+	}
+
+	env := MutationEnvelope{
+		GroupLSN:       999,
+		PartitionID:    0x0102030405060708,
+		OwnershipEpoch: 0x1112131415161718,
+		FirstSeq:       0x2122232425262728,
+		BatchCount:     0x31323334,
+		Payload:        []byte("single-buffer-body"),
+	}
+
+	// Single-buffer direct encode: reserve 29 bytes, serialize payload, stamp header in place.
+	buf := make([]byte, EnvelopeHeaderSize+len(env.Payload))
+	copy(buf[EnvelopeHeaderSize:], env.Payload)
+	if err := PutEnvelopeHeader(buf, env); err != nil {
+		t.Fatalf("PutEnvelopeHeader: %v", err)
+	}
+
+	// Verify exact big-endian 29-byte layout.
+	if buf[0] != EnvelopeVersion {
+		t.Fatalf("wire version = %d, want %d", buf[0], EnvelopeVersion)
+	}
+	if got := binary.BigEndian.Uint64(buf[1:9]); got != uint64(env.PartitionID) {
+		t.Fatalf("wire PartitionID = 0x%x, want 0x%x", got, uint64(env.PartitionID))
+	}
+	if got := binary.BigEndian.Uint64(buf[9:17]); got != uint64(env.OwnershipEpoch) {
+		t.Fatalf("wire OwnershipEpoch = 0x%x, want 0x%x", got, uint64(env.OwnershipEpoch))
+	}
+	if got := binary.BigEndian.Uint64(buf[17:25]); got != uint64(env.FirstSeq) {
+		t.Fatalf("wire FirstSeq = 0x%x, want 0x%x", got, uint64(env.FirstSeq))
+	}
+	if got := binary.BigEndian.Uint32(buf[25:29]); got != env.BatchCount {
+		t.Fatalf("wire BatchCount = 0x%x, want 0x%x", got, env.BatchCount)
+	}
+
+	// Must match EncodeEnvelope byte-for-byte.
+	encoded, err := EncodeEnvelope(env)
+	if err != nil {
+		t.Fatalf("EncodeEnvelope: %v", err)
+	}
+	if !bytes.Equal(buf, encoded) {
+		t.Fatalf("PutEnvelopeHeader buffer differs from EncodeEnvelope:\n got: %x\nwant: %x", buf, encoded)
+	}
+
+	// DecodeEnvelopeHeader reads only the 29-byte header.
+	hdr, err := DecodeEnvelopeHeader(buf)
+	if err != nil {
+		t.Fatalf("DecodeEnvelopeHeader: %v", err)
+	}
+	if hdr.PartitionID != env.PartitionID || hdr.OwnershipEpoch != env.OwnershipEpoch || hdr.FirstSeq != env.FirstSeq || hdr.BatchCount != env.BatchCount || hdr.Payload != nil || hdr.GroupLSN != 0 {
+		t.Fatalf("DecodeEnvelopeHeader mismatch: got %+v", hdr)
+	}
+
+	// Short buffer rejected with ErrShortBuffer and leaves dst untouched.
+	shortBuf := bytes.Repeat([]byte{0xAB}, EnvelopeHeaderSize-1)
+	wantShort := append([]byte(nil), shortBuf...)
+	if err := PutEnvelopeHeader(shortBuf, env); !errors.Is(err, ErrShortBuffer) {
+		t.Fatalf("PutEnvelopeHeader(short) = %v, want ErrShortBuffer", err)
+	}
+	if !bytes.Equal(shortBuf, wantShort) {
+		t.Fatalf("PutEnvelopeHeader(short) mutated dst: got %x, want %x", shortBuf, wantShort)
+	}
+
+	// Invalid envelope rejected and leaves dst untouched.
+	guardBuf := bytes.Repeat([]byte{0xCD}, EnvelopeHeaderSize)
+	wantGuard := append([]byte(nil), guardBuf...)
+	if err := PutEnvelopeHeader(guardBuf, MutationEnvelope{}); !errors.Is(err, ErrInvalidEnvelope) {
+		t.Fatalf("PutEnvelopeHeader(invalid) = %v, want ErrInvalidEnvelope", err)
+	}
+	if !bytes.Equal(guardBuf, wantGuard) {
+		t.Fatalf("PutEnvelopeHeader(invalid) mutated dst: got %x, want %x", guardBuf, wantGuard)
 	}
 }
 
@@ -407,6 +556,100 @@ func TestEnvelopeCodecRoundTripAndGroupLSNOmitted(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestAppendEnvelopeOverlapSafety exercises >300 aliasing/overlap combinations
+// (raw[:0] exact reuse, non-empty prefixes, arbitrary payload offsets before,
+// inside, and past base+EnvelopeHeaderSize, empty payloads, and forced growth)
+// to verify AppendEnvelope never corrupts env.Payload or existing dst prefix.
+func TestAppendEnvelopeOverlapSafety(t *testing.T) {
+	// Direct regression for the exact bug caught in review: AppendEnvelope(raw[:0], env)
+	// where env.Payload aliases raw with spare capacity.
+	raw := make([]byte, 5, 128)
+	copy(raw, "hello")
+	env := MutationEnvelope{
+		PartitionID:    7,
+		OwnershipEpoch: 3,
+		FirstSeq:       11,
+		BatchCount:     2,
+		Payload:        raw,
+	}
+	encoded, err := AppendEnvelope(raw[:0], env)
+	if err != nil {
+		t.Fatalf("AppendEnvelope(raw[:0]): %v", err)
+	}
+	got, err := DecodeEnvelope(encoded, false)
+	if err != nil {
+		t.Fatalf("DecodeEnvelope: %v", err)
+	}
+	if string(got.Payload) != "hello" {
+		t.Fatalf("decoded payload = %q, want %q", got.Payload, "hello")
+	}
+
+	// Exhaustive matrix covering 400+ combinations of prefixLen, payloadOff,
+	// payloadLen, and spare capacity (both in-place reuse and forced growth).
+	prefixLens := []int{0, 1, 7, 29, 40}
+	payloadOffs := []int{0, 1, 5, 13, 28, 29, 30, 45}
+	payloadLens := []int{0, 1, 5, 29, 64}
+	extraCaps := []int{0, 16, 128}
+
+	casesRun := 0
+	for _, prefixLen := range prefixLens {
+		for _, payloadOff := range payloadOffs {
+			for _, payloadLen := range payloadLens {
+				for _, extraCap := range extraCaps {
+					casesRun++
+					minInit := prefixLen
+					if payloadOff+payloadLen > minInit {
+						minInit = payloadOff + payloadLen
+					}
+					backingCap := minInit + extraCap
+					backing := make([]byte, backingCap)
+					for i := range backing {
+						backing[i] = byte((i*31 + casesRun) & 0xFF)
+					}
+
+					wantPrefix := append([]byte(nil), backing[:prefixLen]...)
+					wantPayload := append([]byte(nil), backing[payloadOff:payloadOff+payloadLen]...)
+
+					dst := backing[:prefixLen:backingCap]
+					e := MutationEnvelope{
+						PartitionID:    PartitionID(casesRun),
+						OwnershipEpoch: 4,
+						FirstSeq:       PartitionSeq(casesRun * 10),
+						BatchCount:     3,
+						Payload:        backing[payloadOff : payloadOff+payloadLen],
+					}
+
+					out, err := AppendEnvelope(dst, e)
+					if err != nil {
+						t.Fatalf("case %d (prefix=%d off=%d len=%d extraCap=%d): AppendEnvelope: %v",
+							casesRun, prefixLen, payloadOff, payloadLen, extraCap, err)
+					}
+					if len(out) != prefixLen+EnvelopeHeaderSize+payloadLen {
+						t.Fatalf("case %d: len(out)=%d, want %d", casesRun, len(out), prefixLen+EnvelopeHeaderSize+payloadLen)
+					}
+					if !bytes.Equal(out[:prefixLen], wantPrefix) {
+						t.Fatalf("case %d: prefix corrupted: got %x, want %x", casesRun, out[:prefixLen], wantPrefix)
+					}
+					dec, err := DecodeEnvelope(out[prefixLen:], false)
+					if err != nil {
+						t.Fatalf("case %d: DecodeEnvelope: %v", casesRun, err)
+					}
+					if dec.PartitionID != e.PartitionID || dec.OwnershipEpoch != e.OwnershipEpoch || dec.FirstSeq != e.FirstSeq || dec.BatchCount != e.BatchCount {
+						t.Fatalf("case %d: header mismatch: got %+v, want %+v", casesRun, dec, e)
+					}
+					if !bytes.Equal(dec.Payload, wantPayload) {
+						t.Fatalf("case %d (prefix=%d off=%d len=%d extraCap=%d): payload corrupted: got %x, want %x",
+							casesRun, prefixLen, payloadOff, payloadLen, extraCap, dec.Payload, wantPayload)
+					}
+				}
+			}
+		}
+	}
+	if casesRun < 300 {
+		t.Fatalf("expected >= 300 overlap cases, ran %d", casesRun)
 	}
 }
 
@@ -531,45 +774,35 @@ func TestEnvelopeCodecRejectsMalformedInputs(t *testing.T) {
 		raw     func() []byte
 		wantErr error
 	}{
-		{name: "empty", raw: func() []byte { return nil }, wantErr: ErrInvalidEnvelope},
-		{name: "truncated_header", raw: func() []byte { return clone(validRaw[:EnvelopeHeaderSize-1]) }, wantErr: ErrInvalidEnvelope},
-		{name: "bad_magic", raw: func() []byte { b := clone(validRaw); b[0] = 'X'; return b }, wantErr: ErrInvalidEnvelope},
-		{name: "version_zero", raw: func() []byte { b := clone(validRaw); b[4] = 0; return b }, wantErr: ErrInvalidEnvelope},
-		{name: "future_version", raw: func() []byte { b := clone(validRaw); b[4] = 2; return b }, wantErr: ErrInvalidEnvelope},
-		{name: "reserved_byte_5", raw: func() []byte { b := clone(validRaw); b[5] = 1; return b }, wantErr: ErrInvalidEnvelope},
-		{name: "reserved_byte_6", raw: func() []byte { b := clone(validRaw); b[6] = 1; return b }, wantErr: ErrInvalidEnvelope},
-		{name: "reserved_byte_7", raw: func() []byte { b := clone(validRaw); b[7] = 1; return b }, wantErr: ErrInvalidEnvelope},
-		{name: "truncated_payload", raw: func() []byte { return clone(validRaw[:len(validRaw)-1]) }, wantErr: ErrInvalidEnvelope},
-		{name: "trailing_garbage", raw: func() []byte { return append(clone(validRaw), 0x00) }, wantErr: ErrInvalidEnvelope},
-		{name: "payload_len_too_large", raw: func() []byte {
-			b := clone(validRaw)
-			binary.LittleEndian.PutUint32(b[36:40], uint32(len(validEnv.Payload)+1))
-			return b
-		}, wantErr: ErrInvalidEnvelope},
+		{name: "empty", raw: func() []byte { return nil }, wantErr: ErrShortBuffer},
+		{name: "truncated_header", raw: func() []byte { return clone(validRaw[:EnvelopeHeaderSize-1]) }, wantErr: ErrShortBuffer},
+		{name: "version_zero", raw: func() []byte { b := clone(validRaw); b[0] = 0; return b }, wantErr: ErrUnsupportedEnvelopeVersion},
+		{name: "future_version", raw: func() []byte { b := clone(validRaw); b[0] = 2; return b }, wantErr: ErrUnsupportedEnvelopeVersion},
+		{name: "all_0xff", raw: func() []byte { return bytes.Repeat([]byte{0xFF}, EnvelopeHeaderSize+4) }, wantErr: ErrUnsupportedEnvelopeVersion},
 		{name: "zero_partition_id", raw: func() []byte {
 			b := clone(validRaw)
-			binary.LittleEndian.PutUint64(b[8:16], 0)
+			binary.BigEndian.PutUint64(b[1:9], 0)
 			return b
 		}, wantErr: ErrInvalidPartitionID},
 		{name: "zero_epoch", raw: func() []byte {
 			b := clone(validRaw)
-			binary.LittleEndian.PutUint64(b[16:24], 0)
+			binary.BigEndian.PutUint64(b[9:17], 0)
 			return b
 		}, wantErr: ErrInvalidOwnershipEpoch},
 		{name: "zero_first_seq", raw: func() []byte {
 			b := clone(validRaw)
-			binary.LittleEndian.PutUint64(b[24:32], 0)
+			binary.BigEndian.PutUint64(b[17:25], 0)
 			return b
 		}, wantErr: ErrInvalidPartitionSeq},
 		{name: "zero_batch_count", raw: func() []byte {
 			b := clone(validRaw)
-			binary.LittleEndian.PutUint32(b[32:36], 0)
+			binary.BigEndian.PutUint32(b[25:29], 0)
 			return b
 		}, wantErr: ErrInvalidBatchCount},
 		{name: "seq_overflow", raw: func() []byte {
 			b := clone(validRaw)
-			binary.LittleEndian.PutUint64(b[24:32], math.MaxUint64-1)
-			binary.LittleEndian.PutUint32(b[32:36], 3)
+			binary.BigEndian.PutUint64(b[17:25], math.MaxUint64-1)
+			binary.BigEndian.PutUint32(b[25:29], 3)
 			return b
 		}, wantErr: ErrPartitionSeqOverflow},
 	}
@@ -586,7 +819,7 @@ func TestEnvelopeCodecRejectsMalformedInputs(t *testing.T) {
 	}
 }
 
-func TestEnvelopeHotCodecZeroAllocs(t *testing.T) {
+func TestZeroAllocHotPathsAndRejections(t *testing.T) {
 	env := MutationEnvelope{
 		PartitionID:    123,
 		OwnershipEpoch: 4,
@@ -595,32 +828,229 @@ func TestEnvelopeHotCodecZeroAllocs(t *testing.T) {
 		Payload:        []byte("steady-state-hot-batch-payload"),
 	}
 	dst := make([]byte, 0, EnvelopeHeaderSize+len(env.Payload))
-
-	appendAllocs := testing.AllocsPerRun(1000, func() {
-		var err error
-		dst, err = AppendEnvelope(dst[:0], env)
-		if err != nil {
-			t.Fatal(err)
-		}
-	})
-	if appendAllocs != 0 {
-		t.Fatalf("AppendEnvelope allocs/op = %v, want 0", appendAllocs)
-	}
+	hdrBuf := make([]byte, EnvelopeHeaderSize)
+	shortBuf := make([]byte, EnvelopeHeaderSize-1)
 
 	raw, err := EncodeEnvelope(env)
 	if err != nil {
 		t.Fatalf("EncodeEnvelope: %v", err)
 	}
-	decodeAllocs := testing.AllocsPerRun(1000, func() {
-		got, err := DecodeEnvelope(raw, true)
+	badVer := append([]byte(nil), raw...)
+	badVer[0] = 99
+	badPart := append([]byte(nil), raw...)
+	binary.BigEndian.PutUint64(badPart[1:9], 0)
+
+	checks := []struct {
+		name string
+		fn   func()
+	}{
+		{name: "ValidateOwner_ok", fn: func() { _ = ValidateOwner(4, 4) }},
+		{name: "ValidateOwner_stale", fn: func() { _ = ValidateOwner(3, 4) }},
+		{name: "ValidateOwner_future", fn: func() { _ = ValidateOwner(5, 4) }},
+		{name: "ValidateOwner_invalid", fn: func() { _ = ValidateOwner(0, 4) }},
+		{name: "ValidateLeaseEpoch_ok", fn: func() { _ = ValidateLeaseEpoch(2, 4) }},
+		{name: "ValidateLeaseEpoch_future", fn: func() { _ = ValidateLeaseEpoch(5, 4) }},
+		{name: "ValidateLeaseEpoch_invalid", fn: func() { _ = ValidateLeaseEpoch(0, 4) }},
+		{name: "ValidateNextSeq_ok", fn: func() { _ = ValidateNextSeq(5, 6) }},
+		{name: "ValidateNextSeq_reject", fn: func() { _ = ValidateNextSeq(5, 5) }},
+		{name: "ValidateContiguousNextSeq_ok", fn: func() { _ = ValidateContiguousNextSeq(5, 6) }},
+		{name: "ValidateContiguousNextSeq_gap", fn: func() { _ = ValidateContiguousNextSeq(5, 7) }},
+		{name: "ValidateContiguousNextSeq_overflow", fn: func() { _ = ValidateContiguousNextSeq(math.MaxUint64, 0) }},
+		{name: "PutEnvelopeHeader_ok", fn: func() { _ = PutEnvelopeHeader(hdrBuf, env) }},
+		{name: "PutEnvelopeHeader_short", fn: func() { _ = PutEnvelopeHeader(shortBuf, env) }},
+		{name: "PutEnvelopeHeader_invalid", fn: func() { _ = PutEnvelopeHeader(hdrBuf, MutationEnvelope{}) }},
+		{name: "DecodeEnvelopeHeader_ok", fn: func() { _, _ = DecodeEnvelopeHeader(raw) }},
+		{name: "DecodeEnvelopeHeader_short", fn: func() { _, _ = DecodeEnvelopeHeader(shortBuf) }},
+		{name: "DecodeEnvelopeHeader_badver", fn: func() { _, _ = DecodeEnvelopeHeader(badVer) }},
+		{name: "DecodeEnvelopeHeader_badpart", fn: func() { _, _ = DecodeEnvelopeHeader(badPart) }},
+		{name: "AppendEnvelope_ok", fn: func() {
+			var err error
+			dst, err = AppendEnvelope(dst[:0], env)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "AppendEnvelope_invalid", fn: func() {
+			_, _ = AppendEnvelope(dst[:0], MutationEnvelope{})
+		}},
+		{name: "DecodeEnvelope_zeroCopy_ok", fn: func() {
+			got, err := DecodeEnvelope(raw, true)
+			if err != nil || got.FirstSeq != env.FirstSeq {
+				t.Fatal("unexpected decode result")
+			}
+		}},
+		{name: "DecodeEnvelope_zeroCopy_reject", fn: func() {
+			_, _ = DecodeEnvelope(badPart, true)
+		}},
+	}
+
+	for _, tc := range checks {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(1000, tc.fn)
+			if allocs != 0 {
+				t.Fatalf("%s allocs/op = %v, want 0", tc.name, allocs)
+			}
+		})
+	}
+}
+
+func FuzzDecodeEnvelope(f *testing.F) {
+	// Seed valid envelopes (empty, small, max boundary, binary).
+	for _, env := range []MutationEnvelope{
+		{PartitionID: 1, OwnershipEpoch: 1, FirstSeq: 1, BatchCount: 1, Payload: nil},
+		{PartitionID: 42, OwnershipEpoch: 7, FirstSeq: 9001, BatchCount: 16, Payload: []byte("hello-world")},
+		{PartitionID: math.MaxUint64, OwnershipEpoch: math.MaxUint64, FirstSeq: math.MaxUint64 - 1, BatchCount: 2, Payload: []byte{0x00, 0xFF, 0x01, 0xFE}},
+		{PartitionID: 9, OwnershipEpoch: 3, FirstSeq: PartitionSeq(math.MaxUint64 - uint64(math.MaxUint32) + 1), BatchCount: math.MaxUint32, Payload: []byte("max-batch")},
+	} {
+		raw, err := EncodeEnvelope(env)
 		if err != nil {
-			t.Fatal(err)
+			f.Fatalf("seed EncodeEnvelope: %v", err)
 		}
-		if got.FirstSeq != env.FirstSeq {
-			t.Fatal("unexpected seq")
+		f.Add(raw)
+	}
+
+	// Seed malformed / edge inputs: empty, truncated, bad versions, all-0x00,
+	// all-0xFF, oversized batch count overflow, zero fields.
+	f.Add([]byte{})
+	f.Add(make([]byte, EnvelopeHeaderSize-1))
+	f.Add(make([]byte, EnvelopeHeaderSize))
+	f.Add(bytes.Repeat([]byte{0xFF}, EnvelopeHeaderSize))
+	f.Add(bytes.Repeat([]byte{0xFF}, EnvelopeHeaderSize+16))
+
+	badVer := make([]byte, EnvelopeHeaderSize+4)
+	badVer[0] = 2
+	binary.BigEndian.PutUint64(badVer[1:9], 1)
+	binary.BigEndian.PutUint64(badVer[9:17], 1)
+	binary.BigEndian.PutUint64(badVer[17:25], 1)
+	binary.BigEndian.PutUint32(badVer[25:29], 1)
+	f.Add(badVer)
+
+	overflow := make([]byte, EnvelopeHeaderSize+2)
+	overflow[0] = EnvelopeVersion
+	binary.BigEndian.PutUint64(overflow[1:9], 1)
+	binary.BigEndian.PutUint64(overflow[9:17], 1)
+	binary.BigEndian.PutUint64(overflow[17:25], math.MaxUint64)
+	binary.BigEndian.PutUint32(overflow[25:29], math.MaxUint32)
+	f.Add(overflow)
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		hdr, hdrErr := DecodeEnvelopeHeader(data)
+		zc, zcErr := DecodeEnvelope(data, true)
+		cp, cpErr := DecodeEnvelope(data, false)
+
+		if (hdrErr == nil) != (zcErr == nil) || (zcErr == nil) != (cpErr == nil) {
+			t.Fatalf("inconsistent error states: hdrErr=%v zcErr=%v cpErr=%v", hdrErr, zcErr, cpErr)
+		}
+		if zcErr != nil {
+			if !errors.Is(zcErr, ErrInvalidEnvelope) {
+				t.Fatalf("error %v does not wrap ErrInvalidEnvelope", zcErr)
+			}
+			return
+		}
+
+		if hdr.PartitionID != zc.PartitionID || hdr.OwnershipEpoch != zc.OwnershipEpoch || hdr.FirstSeq != zc.FirstSeq || hdr.BatchCount != zc.BatchCount {
+			t.Fatalf("header vs decode mismatch: %+v vs %+v", hdr, zc)
+		}
+		if zc.GroupLSN != 0 || cp.GroupLSN != 0 {
+			t.Fatalf("decoded GroupLSN must be 0")
+		}
+		if !bytes.Equal(zc.Payload, cp.Payload) {
+			t.Fatalf("zeroCopy vs copy payload mismatch")
+		}
+		if len(zc.Payload) > 0 && cap(zc.Payload) != len(zc.Payload) {
+			t.Fatalf("zeroCopy cap(Payload)=%d != len=%d", cap(zc.Payload), len(zc.Payload))
+		}
+		if _, err := zc.LastSeq(); err != nil {
+			t.Fatalf("valid decoded envelope failed LastSeq: %v", err)
+		}
+
+		reencoded, err := EncodeEnvelope(zc)
+		if err != nil {
+			t.Fatalf("EncodeEnvelope on decoded envelope failed: %v", err)
+		}
+		if !bytes.Equal(reencoded, data) {
+			t.Fatalf("round-trip mismatch:\n got: %x\nwant: %x", reencoded, data)
+		}
+
+		// Verify overlap-safe AppendEnvelope on a mutable copy of data.
+		scratch := append([]byte(nil), data...)
+		reappended, err := AppendEnvelope(scratch[:0], MutationEnvelope{
+			PartitionID:    zc.PartitionID,
+			OwnershipEpoch: zc.OwnershipEpoch,
+			FirstSeq:       zc.FirstSeq,
+			BatchCount:     zc.BatchCount,
+			Payload:        scratch[EnvelopeHeaderSize:],
+		})
+		if err != nil {
+			t.Fatalf("overlap AppendEnvelope failed: %v", err)
+		}
+		if !bytes.Equal(reappended, data) {
+			t.Fatalf("overlap AppendEnvelope mismatch:\n got: %x\nwant: %x", reappended, data)
 		}
 	})
-	if decodeAllocs != 0 {
-		t.Fatalf("DecodeEnvelope(zeroCopy=true) allocs/op = %v, want 0", decodeAllocs)
+}
+
+func BenchmarkPartitionHotValidatorsAndCodecs(b *testing.B) {
+	env := MutationEnvelope{
+		PartitionID:    42,
+		OwnershipEpoch: 7,
+		FirstSeq:       1001,
+		BatchCount:     4,
+		Payload:        []byte("hot-mutation-batch-payload-64-bytes-0123456789abcdefghijklmnopqr"),
 	}
+	raw, err := EncodeEnvelope(env)
+	if err != nil {
+		b.Fatal(err)
+	}
+	hdrBuf := make([]byte, EnvelopeHeaderSize)
+	appendDst := make([]byte, 0, len(raw))
+
+	b.Run("ValidateOwner_RejectStale", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = ValidateOwner(6, 7)
+		}
+	})
+	b.Run("ValidateLeaseEpoch_AllowEarlier", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = ValidateLeaseEpoch(5, 7)
+		}
+	})
+	b.Run("ValidateLeaseEpoch_RejectFuture", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = ValidateLeaseEpoch(8, 7)
+		}
+	})
+	b.Run("ValidateContiguousNextSeq_RejectGap", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = ValidateContiguousNextSeq(10, 12)
+		}
+	})
+	b.Run("PutEnvelopeHeader", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = PutEnvelopeHeader(hdrBuf, env)
+		}
+	})
+	b.Run("DecodeEnvelopeHeader", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = DecodeEnvelopeHeader(raw)
+		}
+	})
+	b.Run("AppendEnvelope_Reuse", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			appendDst, _ = AppendEnvelope(appendDst[:0], env)
+		}
+	})
+	b.Run("DecodeEnvelope_ZeroCopy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = DecodeEnvelope(raw, true)
+		}
+	})
 }

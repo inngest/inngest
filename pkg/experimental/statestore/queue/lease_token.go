@@ -2,16 +2,54 @@ package queue
 
 import (
 	"encoding/binary"
-	"errors"
-	"fmt"
+	"math"
+	"slices"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
-// ErrInvalidLeaseToken is returned when constructing a partition-local lease
-// token with a zero or out-of-range sequence (failing closed instead of
-// silently truncating or aliasing 0 -> 1).
-var ErrInvalidLeaseToken = errors.New("statestore/queue: invalid lease token")
+type leaseWrappedErr struct {
+	msg    string
+	parent error
+}
+
+func (e *leaseWrappedErr) Error() string { return e.msg }
+func (e *leaseWrappedErr) Unwrap() error { return e.parent }
+
+type leasePairErr struct {
+	msg  string
+	errs [2]error
+}
+
+func (e *leasePairErr) Error() string   { return e.msg }
+func (e *leasePairErr) Unwrap() []error { return e.errs[:] }
+
+var (
+	// ErrInvalidLeaseToken is returned when constructing, decoding, or validating
+	// a versioned partition-local lease token that violates tag, range, or
+	// non-zero invariants. It wraps ErrInvalidLease and allocates nothing.
+	ErrInvalidLeaseToken error = &leaseWrappedErr{
+		msg:    "statestore/queue: invalid lease token",
+		parent: ErrInvalidLease,
+	}
+
+	errLeaseInvalidPartitionID error = &leasePairErr{
+		msg:  "statestore/queue: invalid lease partition ID",
+		errs: [2]error{ErrInvalidLease, partition.ErrInvalidPartitionID},
+	}
+	errLeaseWrongPartition error = &leasePairErr{
+		msg:  "statestore/queue: lease targets wrong partition",
+		errs: [2]error{ErrInvalidLease, partition.ErrWrongPartition},
+	}
+	errLeaseShortBuffer error = &leasePairErr{
+		msg:  "statestore/queue: logical lease token wire buffer too short",
+		errs: [2]error{ErrInvalidLeaseToken, partition.ErrShortBuffer},
+	}
+	errLeaseOversizedWire error = &leaseWrappedErr{
+		msg:    "statestore/queue: logical lease token wire buffer oversized",
+		parent: ErrInvalidLeaseToken,
+	}
+)
 
 // Temporary shard-ID bit-packed lease token layout used by existing queue
 // callers until Queue migrates to LogicalLeaseToken (removed in Phase 9 cleanup).
@@ -80,151 +118,301 @@ func TermTagFromVolatileLeaseToken(tok uint64) uint8 {
 	return uint8((tok & LeaseTokenTermMask) >> LeaseTokenTermShift)
 }
 
-// Partition-local lease token layout (zero physical shardID bits).
+// Versioned partition-local lease token layout (zero physical shardID bits).
 //
-// Bit 63 partitions primary-local volatile provisional tokens (bit 63 = 1)
-// from replicated lease tokens (bit 63 = 0):
+// The upper 4 bits [63:60] hold an explicit version/kind tag so unversioned
+// legacy tokens (tag 0x0, including shard-0 tokens) and uninitialized/corrupt
+// all-0xFF buffers (tag 0xF) fail closed:
 //
-//   - Replicated (bit 63 = 0):
-//     [62:0]  63-bit partition-local monotonic sequence (non-zero)
+//   - Replicated (tag 0x1):
+//     [63:60] 0x1 (LocalLeaseTokenKindReplicated)
+//     [59:0]  60-bit non-zero PartitionSeq of the claim mutation (1 .. (1<<60)-1)
 //
-//   - Volatile (bit 63 = 1):
-//     [62:55] 8-bit primary term tag (changes on promotion to fence stale ConfirmLease retries)
-//     [54:0]  55-bit random-seeded per-term monotonic sequence (non-zero)
+//   - Volatile provisional (tag 0x2):
+//     [63:60] 0x2 (LocalLeaseTokenKindVolatile)
+//     [59:52] 8-bit primary term tag (changes on promotion to fence stale ConfirmLease retries)
+//     [51:0]  52-bit random-seeded per-term monotonic sequence (1 .. (1<<52)-1)
+//
+//   - Tags 0x0 and 0x3..0xF are invalid and fail closed everywhere.
 const (
-	// LocalLeaseTokenVolatileBit marks primary-local volatile provisional tokens (bit 63 = 1).
-	LocalLeaseTokenVolatileBit = uint64(1) << 63
-	// LocalLeaseTokenReplicatedSeqMask selects the lower 63-bit replicated sequence space.
-	LocalLeaseTokenReplicatedSeqMask = LocalLeaseTokenVolatileBit - 1
+	// LocalLeaseTokenKindShift is the bit offset of the 4-bit version/kind tag.
+	LocalLeaseTokenKindShift = 60
+	// LocalLeaseTokenKindMask selects the upper 4-bit version/kind tag [63:60].
+	LocalLeaseTokenKindMask = uint64(0xF) << LocalLeaseTokenKindShift
+	// LocalLeaseTokenKindReplicated marks replicated lease tokens keyed by claim PartitionSeq (tag 0x1).
+	LocalLeaseTokenKindReplicated = uint64(0x1) << LocalLeaseTokenKindShift
+	// LocalLeaseTokenKindVolatile marks primary-local volatile provisional tokens (tag 0x2).
+	LocalLeaseTokenKindVolatile = uint64(0x2) << LocalLeaseTokenKindShift
+
+	// LocalLeaseTokenReplicatedSeqMask selects the lower 60-bit PartitionSeq space of a replicated token.
+	LocalLeaseTokenReplicatedSeqMask = (uint64(1) << LocalLeaseTokenKindShift) - 1
 	// LocalLeaseTokenTermShift is the bit offset of the 8-bit term tag inside a volatile local token.
-	LocalLeaseTokenTermShift = 55
-	// LocalLeaseTokenTermMask selects bits [62:55] (8-bit term tag) of a volatile local token.
+	LocalLeaseTokenTermShift = 52
+	// LocalLeaseTokenTermMask selects bits [59:52] (8-bit term tag) of a volatile local token.
 	LocalLeaseTokenTermMask = uint64(0xFF) << LocalLeaseTokenTermShift
-	// LocalLeaseTokenVolatileSeqMask selects bits [54:0] (55-bit sequence) of a volatile local token.
+	// LocalLeaseTokenVolatileSeqMask selects bits [51:0] (52-bit sequence) of a volatile local token.
 	LocalLeaseTokenVolatileSeqMask = (uint64(1) << LocalLeaseTokenTermShift) - 1
 
-	// LogicalLeaseTokenEncodedSize is the fixed little-endian binary size of LogicalLeaseToken.
-	LogicalLeaseTokenEncodedSize = 24
+	// LogicalLeaseTokenWireSize is the compact fixed 16-byte big-endian wire size of LogicalLeaseToken:
+	//   [0..4)  PartitionID    uint32 BE (1 .. MaxLogicalLeasePartitionID)
+	//   [4..8)  OwnershipEpoch uint32 BE (1 .. MaxLogicalLeaseOwnershipEpoch)
+	//   [8..16) Token          uint64 BE (tagged 0x1 replicated or 0x2 volatile, non-zero payload)
+	LogicalLeaseTokenWireSize = 16
+
+	// MaxLogicalLeasePartitionID is the maximum PartitionID representable in
+	// the compact 16-byte LogicalLeaseToken wire encoding (uint32).
+	MaxLogicalLeasePartitionID partition.PartitionID = math.MaxUint32
+	// MaxLogicalLeaseOwnershipEpoch is the maximum OwnershipEpoch representable
+	// in the compact 16-byte LogicalLeaseToken wire encoding (uint32).
+	MaxLogicalLeaseOwnershipEpoch partition.OwnershipEpoch = math.MaxUint32
 )
 
-// FormatLocalVolatileToken constructs a partition-local volatile provisional
-// token with bit 63 set, 8-bit termTag in bits [62:55], and 55-bit non-zero seq
-// in bits [54:0]. Zero physical shardID bits are embedded.
+// FormatLocalReplicatedToken constructs a versioned partition-local replicated
+// lease token (tag 0x1) directly from the claim mutation's monotonic
+// PartitionSeq. Because PartitionSeq is strictly monotonic per partition across
+// failovers and live migrations, replicated tokens are globally unique within
+// the partition without any physical shardID prefix.
 //
-// It fails closed with ErrInvalidLeaseToken if seq == 0 or exceeds the 55-bit
-// LocalLeaseTokenVolatileSeqMask (never silently truncating or aliasing 0 -> 1).
+// Fails closed with ErrInvalidLeaseToken (0 allocs) if claimSeq == 0 or
+// claimSeq > LocalLeaseTokenReplicatedSeqMask.
+func FormatLocalReplicatedToken(claimSeq partition.PartitionSeq) (uint64, error) {
+	if claimSeq == 0 || uint64(claimSeq) > LocalLeaseTokenReplicatedSeqMask {
+		return 0, ErrInvalidLeaseToken
+	}
+	return LocalLeaseTokenKindReplicated | uint64(claimSeq), nil
+}
+
+// ParseLocalReplicatedToken extracts the claim mutation's PartitionSeq from a
+// tag-0x1 replicated partition-local token. Returns (0, false) for volatile
+// tokens, tag-0x0 unversioned tokens, tags 0x3..0xF (including all-0xFF), or
+// zero-sequence tokens.
+func ParseLocalReplicatedToken(tok uint64) (partition.PartitionSeq, bool) {
+	if tok&LocalLeaseTokenKindMask != LocalLeaseTokenKindReplicated {
+		return 0, false
+	}
+	seq := tok & LocalLeaseTokenReplicatedSeqMask
+	if seq == 0 {
+		return 0, false
+	}
+	return partition.PartitionSeq(seq), true
+}
+
+// FormatLocalVolatileToken constructs a versioned partition-local volatile
+// provisional token (tag 0x2) with 8-bit termTag in bits [59:52] and 52-bit
+// non-zero seq in bits [51:0]. Zero physical shardID bits are embedded.
+//
+// Fails closed with ErrInvalidLeaseToken (0 allocs) if seq == 0 or
+// seq > LocalLeaseTokenVolatileSeqMask.
 func FormatLocalVolatileToken(termTag uint8, seq uint64) (uint64, error) {
 	if seq == 0 || seq > LocalLeaseTokenVolatileSeqMask {
-		return 0, fmt.Errorf("%w: volatile sequence %d out of range [1, %d]", ErrInvalidLeaseToken, seq, LocalLeaseTokenVolatileSeqMask)
+		return 0, ErrInvalidLeaseToken
 	}
-	return LocalLeaseTokenVolatileBit |
+	return LocalLeaseTokenKindVolatile |
 		(uint64(termTag) << LocalLeaseTokenTermShift) |
 		seq, nil
 }
 
-// FormatLocalReplicatedToken constructs a partition-local replicated lease
-// token with bit 63 clear and a 63-bit non-zero sequence in bits [62:0].
-//
-// It fails closed with ErrInvalidLeaseToken if seq == 0 or exceeds the 63-bit
-// LocalLeaseTokenReplicatedSeqMask (including any volatile token with bit 63 set).
-func FormatLocalReplicatedToken(seq uint64) (uint64, error) {
-	if seq == 0 || seq > LocalLeaseTokenReplicatedSeqMask {
-		return 0, fmt.Errorf("%w: replicated sequence %d out of range [1, %d]", ErrInvalidLeaseToken, seq, LocalLeaseTokenReplicatedSeqMask)
+// ParseLocalVolatileToken extracts (termTag, seq) from a tag-0x2 volatile
+// partition-local token. Returns (0, 0, false) for replicated tokens, tag-0x0
+// unversioned tokens, tags 0x3..0xF (including all-0xFF), or zero-sequence tokens.
+func ParseLocalVolatileToken(tok uint64) (termTag uint8, seq uint64, ok bool) {
+	if tok&LocalLeaseTokenKindMask != LocalLeaseTokenKindVolatile {
+		return 0, 0, false
 	}
-	return seq, nil
+	seq = tok & LocalLeaseTokenVolatileSeqMask
+	if seq == 0 {
+		return 0, 0, false
+	}
+	termTag = uint8((tok & LocalLeaseTokenTermMask) >> LocalLeaseTokenTermShift)
+	return termTag, seq, true
 }
 
-// IsLocalVolatileToken reports whether tok is a partition-local volatile
-// provisional token (bit 63 set).
+// IsLocalVolatileToken reports whether tok is a valid tag-0x2 partition-local
+// volatile provisional token with a non-zero sequence.
 func IsLocalVolatileToken(tok uint64) bool {
-	return tok&LocalLeaseTokenVolatileBit != 0
+	return tok&LocalLeaseTokenKindMask == LocalLeaseTokenKindVolatile &&
+		tok&LocalLeaseTokenVolatileSeqMask != 0
+}
+
+// IsLocalReplicatedToken reports whether tok is a valid tag-0x1 partition-local
+// replicated lease token with a non-zero claim PartitionSeq.
+func IsLocalReplicatedToken(tok uint64) bool {
+	return tok&LocalLeaseTokenKindMask == LocalLeaseTokenKindReplicated &&
+		tok&LocalLeaseTokenReplicatedSeqMask != 0
 }
 
 // TermTagFromLocalVolatileToken extracts the 8-bit primary term tag from a
-// partition-local volatile token.
+// valid tag-0x2 partition-local volatile token (returning 0 if tok is not a
+// valid volatile token, including tag-0x2 with zero sequence).
 func TermTagFromLocalVolatileToken(tok uint64) uint8 {
+	if !IsLocalVolatileToken(tok) {
+		return 0
+	}
 	return uint8((tok & LocalLeaseTokenTermMask) >> LocalLeaseTokenTermShift)
 }
 
-// LogicalLeaseToken decouples client-visible lease routing and ownership
-// fencing from physical replication-group shard IDs. Routing uses PartitionID,
-// fencing across live partition migration uses OwnershipEpoch, and Token holds
-// a partition-local volatile or replicated token without shardID bit-packing.
+// IsValidLocalToken reports whether tok carries a valid version/kind tag
+// (0x1 replicated or 0x2 volatile) and a non-zero sequence payload.
+func IsValidLocalToken(tok uint64) bool {
+	switch tok & LocalLeaseTokenKindMask {
+	case LocalLeaseTokenKindReplicated:
+		return tok&LocalLeaseTokenReplicatedSeqMask != 0
+	case LocalLeaseTokenKindVolatile:
+		return tok&LocalLeaseTokenVolatileSeqMask != 0
+	default:
+		return false
+	}
+}
+
+// LogicalLeaseToken decouples client-visible lease routing and ownership epoch
+// checks from physical replication-group shard IDs. Routing uses PartitionID,
+// OwnershipEpoch records the epoch in which the lease was granted ("granted in"
+// semantics: granted <= current remains valid across healthy migrations and
+// aborts), and Token holds a versioned partition-local token without shardID
+// bit-packing.
 type LogicalLeaseToken struct {
 	PartitionID    partition.PartitionID
 	OwnershipEpoch partition.OwnershipEpoch
-	Token          uint64 // partition-local token (no shardID bit-packing; volatile bit + termTag + seq OR replicated seq)
+	Token          uint64 // versioned partition-local token (tag 0x1 replicated PartitionSeq or tag 0x2 volatile termTag+seq)
 }
 
-// Valid reports whether t carries a non-zero PartitionID, a non-zero
-// OwnershipEpoch, and a well-formed non-zero partition-local Token sequence.
-func (t LogicalLeaseToken) Valid() bool {
-	if !t.PartitionID.Valid() || !t.OwnershipEpoch.Valid() {
+// IsValid reports whether t carries wire-representable non-zero PartitionID
+// (1..MaxLogicalLeasePartitionID), non-zero OwnershipEpoch
+// (1..MaxLogicalLeaseOwnershipEpoch), and a valid versioned partition-local
+// Token (tag 0x1 or 0x2 with non-zero sequence).
+func (t LogicalLeaseToken) IsValid() bool {
+	if !t.PartitionID.Valid() || t.PartitionID > MaxLogicalLeasePartitionID {
 		return false
 	}
-	if IsLocalVolatileToken(t.Token) {
-		return t.Token&LocalLeaseTokenVolatileSeqMask != 0
+	if !t.OwnershipEpoch.Valid() || t.OwnershipEpoch > MaxLogicalLeaseOwnershipEpoch {
+		return false
 	}
-	return t.Token != 0
+	return IsValidLocalToken(t.Token)
 }
 
-// ValidateEpoch verifies that t.OwnershipEpoch matches the partition's current
-// authoritative OwnershipEpoch. Stale epochs (got < current) return
-// partition.ErrStaleOwnershipEpoch (terminal fencing), while future epochs
-// (got > current) return partition.ErrFutureOwnershipEpoch (lagging server;
-// retryable redirect).
+// Valid is an alias for IsValid.
+func (t LogicalLeaseToken) Valid() bool {
+	return t.IsValid()
+}
+
+// ValidateEpoch validates the lease's issuance epoch against the partition's
+// current authoritative OwnershipEpoch via partition.ValidateLeaseEpoch:
+//   - granted <= current -> nil (preserves in-flight leases across healthy
+//     migrations and post-freeze aborts)
+//   - granted > current  -> partition.ErrFutureOwnershipEpoch (lagging server;
+//     retryable redirect)
+//   - zero or > MaxLogicalLeaseOwnershipEpoch -> partition.ErrInvalidOwnershipEpoch
 func (t LogicalLeaseToken) ValidateEpoch(current partition.OwnershipEpoch) error {
-	return partition.ValidateOwner(t.OwnershipEpoch, current)
+	if t.OwnershipEpoch > MaxLogicalLeaseOwnershipEpoch || current > MaxLogicalLeaseOwnershipEpoch {
+		return partition.ErrInvalidOwnershipEpoch
+	}
+	return partition.ValidateLeaseEpoch(t.OwnershipEpoch, current)
 }
 
-// ValidateForPartition verifies that t is structurally valid, targets wantPart,
-// and matches currentEpoch. Epoch errors are returned unwrapped from
-// ErrInvalidLease so callers can distinguish terminal fencing
-// (partition.ErrStaleOwnershipEpoch) from a retryable redirect on a lagging
-// server (partition.ErrFutureOwnershipEpoch).
+// ValidateForPartition checks structural validity, partition routing match, and
+// lease issuance epoch (granted <= current) with zero allocations.
+//
+// Security/correctness contract: ValidateForPartition does NOT by itself
+// authenticate an arbitrary token. Callers MUST additionally verify that
+// (item, t.Token) matches an active entry in the partition's live lease table
+// (which migrates atomically with the partition state).
+//
+// Epoch errors are returned unwrapped from ErrInvalidLease so callers can
+// redirect/retry on partition.ErrFutureOwnershipEpoch (lagging node) instead of
+// terminating a valid post-cutover lease.
 func (t LogicalLeaseToken) ValidateForPartition(wantPart partition.PartitionID, currentEpoch partition.OwnershipEpoch) error {
 	if !wantPart.Valid() {
-		return fmt.Errorf("%w: %w", ErrInvalidLease, partition.ErrInvalidPartitionID)
+		return errLeaseInvalidPartitionID
 	}
-	if !t.Valid() {
-		return fmt.Errorf("%w: invalid logical lease token", ErrInvalidLease)
+	if !t.IsValid() {
+		return ErrInvalidLeaseToken
 	}
 	if t.PartitionID != wantPart {
-		return fmt.Errorf("%w: %w: got partition %d, want %d", ErrInvalidLease, partition.ErrPartitionMismatch, t.PartitionID, wantPart)
+		return errLeaseWrongPartition
 	}
 	return t.ValidateEpoch(currentEpoch)
 }
 
-// AppendLogicalLeaseToken validates tok and appends its fixed 24-byte
-// little-endian encoding (PartitionID || OwnershipEpoch || Token) to dst.
+// MarshalBinaryTo validates t and writes its compact 16-byte big-endian wire
+// representation into dst[:LogicalLeaseTokenWireSize] with zero allocations.
+func (t LogicalLeaseToken) MarshalBinaryTo(dst []byte) error {
+	if !t.IsValid() {
+		return ErrInvalidLeaseToken
+	}
+	if len(dst) < LogicalLeaseTokenWireSize {
+		return partition.ErrShortBuffer
+	}
+	binary.BigEndian.PutUint32(dst[0:4], uint32(t.PartitionID))
+	binary.BigEndian.PutUint32(dst[4:8], uint32(t.OwnershipEpoch))
+	binary.BigEndian.PutUint64(dst[8:16], t.Token)
+	return nil
+}
+
+// EncodeBinary is an alias for MarshalBinaryTo.
+func (t LogicalLeaseToken) EncodeBinary(dst []byte) error {
+	return t.MarshalBinaryTo(dst)
+}
+
+// MarshalBinary validates t and returns its compact 16-byte big-endian wire
+// encoding (implements encoding.BinaryMarshaler).
+func (t LogicalLeaseToken) MarshalBinary() ([]byte, error) {
+	if !t.IsValid() {
+		return nil, ErrInvalidLeaseToken
+	}
+	buf := make([]byte, LogicalLeaseTokenWireSize)
+	binary.BigEndian.PutUint32(buf[0:4], uint32(t.PartitionID))
+	binary.BigEndian.PutUint32(buf[4:8], uint32(t.OwnershipEpoch))
+	binary.BigEndian.PutUint64(buf[8:16], t.Token)
+	return buf, nil
+}
+
+// UnmarshalBinary decodes and validates a compact 16-byte big-endian
+// LogicalLeaseToken (implements encoding.BinaryUnmarshaler) with zero
+// allocations. On error, *t is left unchanged. All-0x00 and all-0xFF buffers
+// fail closed with ErrInvalidLeaseToken.
+func (t *LogicalLeaseToken) UnmarshalBinary(data []byte) error {
+	if len(data) < LogicalLeaseTokenWireSize {
+		return errLeaseShortBuffer
+	}
+	if len(data) > LogicalLeaseTokenWireSize {
+		return errLeaseOversizedWire
+	}
+	cand := LogicalLeaseToken{
+		PartitionID:    partition.PartitionID(binary.BigEndian.Uint32(data[0:4])),
+		OwnershipEpoch: partition.OwnershipEpoch(binary.BigEndian.Uint32(data[4:8])),
+		Token:          binary.BigEndian.Uint64(data[8:16]),
+	}
+	if !cand.IsValid() {
+		return ErrInvalidLeaseToken
+	}
+	*t = cand
+	return nil
+}
+
+// AppendLogicalLeaseToken validates tok and appends its 16-byte big-endian
+// encoding to dst without allocations when dst has at least 16 bytes spare cap.
 func AppendLogicalLeaseToken(dst []byte, tok LogicalLeaseToken) ([]byte, error) {
-	if !tok.Valid() {
-		return dst, fmt.Errorf("%w: invalid logical lease token", ErrInvalidLease)
+	if !tok.IsValid() {
+		return dst, ErrInvalidLeaseToken
 	}
-	var buf [LogicalLeaseTokenEncodedSize]byte
-	binary.LittleEndian.PutUint64(buf[0:8], uint64(tok.PartitionID))
-	binary.LittleEndian.PutUint64(buf[8:16], uint64(tok.OwnershipEpoch))
-	binary.LittleEndian.PutUint64(buf[16:24], tok.Token)
-	return append(dst, buf[:]...), nil
+	base := len(dst)
+	dst = slices.Grow(dst, LogicalLeaseTokenWireSize)
+	dst = dst[:base+LogicalLeaseTokenWireSize]
+	_ = tok.MarshalBinaryTo(dst[base:])
+	return dst, nil
 }
 
-// EncodeLogicalLeaseToken validates and encodes tok into a 24-byte little-endian slice.
+// EncodeLogicalLeaseToken validates and encodes tok into a 16-byte big-endian slice.
 func EncodeLogicalLeaseToken(tok LogicalLeaseToken) ([]byte, error) {
-	return AppendLogicalLeaseToken(make([]byte, 0, LogicalLeaseTokenEncodedSize), tok)
+	return tok.MarshalBinary()
 }
 
-// DecodeLogicalLeaseToken decodes and validates a 24-byte little-endian LogicalLeaseToken.
+// DecodeLogicalLeaseToken decodes and validates a 16-byte big-endian LogicalLeaseToken
+// with zero allocations.
 func DecodeLogicalLeaseToken(b []byte) (LogicalLeaseToken, error) {
-	if len(b) != LogicalLeaseTokenEncodedSize {
-		return LogicalLeaseToken{}, fmt.Errorf("%w: logical lease token length %d, want %d", ErrInvalidLease, len(b), LogicalLeaseTokenEncodedSize)
-	}
-	tok := LogicalLeaseToken{
-		PartitionID:    partition.PartitionID(binary.LittleEndian.Uint64(b[0:8])),
-		OwnershipEpoch: partition.OwnershipEpoch(binary.LittleEndian.Uint64(b[8:16])),
-		Token:          binary.LittleEndian.Uint64(b[16:24]),
-	}
-	if !tok.Valid() {
-		return LogicalLeaseToken{}, fmt.Errorf("%w: invalid logical lease token fields", ErrInvalidLease)
+	var tok LogicalLeaseToken
+	if err := tok.UnmarshalBinary(b); err != nil {
+		return LogicalLeaseToken{}, err
 	}
 	return tok, nil
 }

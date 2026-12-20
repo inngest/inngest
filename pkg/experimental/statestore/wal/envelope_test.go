@@ -92,6 +92,9 @@ func TestPartitionBatchRecordRoundTripThroughWAL(t *testing.T) {
 				if rec.LSN != 0 {
 					t.Fatalf("batch %d rec.LSN = %d, want 0 before WAL append", i, rec.LSN)
 				}
+				if wantLen := partition.EnvelopeHeaderSize + len(b.payload); len(rec.Payload) != wantLen {
+					t.Fatalf("batch %d encoded len = %d, want %d (29-byte header + %d payload)", i, len(rec.Payload), wantLen, len(b.payload))
+				}
 				lsn, err := w.Append(rec)
 				if err != nil {
 					t.Fatalf("batch %d Append: %v", i, err)
@@ -180,8 +183,8 @@ func TestPartitionBatchRecordRoundTripThroughWAL(t *testing.T) {
 					}
 				}
 
-				if err := partition.ValidateNextSeq(prevSeq, want.env.FirstSeq); err != nil {
-					t.Fatalf("record %d ValidateNextSeq: %v", i, err)
+				if err := partition.ValidateContiguousNextSeq(prevSeq, want.env.FirstSeq); err != nil {
+					t.Fatalf("record %d ValidateContiguousNextSeq: %v", i, err)
 				}
 				lastSeq, err := want.env.LastSeq()
 				if err != nil {
@@ -285,11 +288,88 @@ func TestPartitionBatchRecordValidationErrors(t *testing.T) {
 		t.Fatalf("DecodePartitionBatchRecord(wrongType) = %v, want ErrInvalidRecord", err)
 	}
 
-	// Corrupted payload fails with ErrInvalidRecord + partition.ErrInvalidEnvelope.
-	corrupt := validRec
-	corrupt.Payload = append([]byte(nil), validRec.Payload[:len(validRec.Payload)-1]...)
-	if _, err := wal.DecodePartitionBatchRecord(corrupt, true); !errors.Is(err, wal.ErrInvalidRecord) || !errors.Is(err, partition.ErrInvalidEnvelope) {
-		t.Fatalf("DecodePartitionBatchRecord(corrupt) = %v, want ErrInvalidRecord + ErrInvalidEnvelope", err)
+	// Truncated header (< 29 bytes) fails with ErrInvalidRecord + partition.ErrInvalidEnvelope + partition.ErrShortBuffer.
+	truncated := validRec
+	truncated.Payload = append([]byte(nil), validRec.Payload[:partition.EnvelopeHeaderSize-1]...)
+	if _, err := wal.DecodePartitionBatchRecord(truncated, true); !errors.Is(err, wal.ErrInvalidRecord) || !errors.Is(err, partition.ErrInvalidEnvelope) || !errors.Is(err, partition.ErrShortBuffer) {
+		t.Fatalf("DecodePartitionBatchRecord(truncated) = %v, want ErrInvalidRecord + ErrInvalidEnvelope + ErrShortBuffer", err)
+	}
+
+	// Unsupported version fails with ErrInvalidRecord + partition.ErrUnsupportedEnvelopeVersion.
+	badVer := validRec
+	badVer.Payload = append([]byte(nil), validRec.Payload...)
+	badVer.Payload[0] = 99
+	if _, err := wal.DecodePartitionBatchRecord(badVer, true); !errors.Is(err, wal.ErrInvalidRecord) || !errors.Is(err, partition.ErrUnsupportedEnvelopeVersion) {
+		t.Fatalf("DecodePartitionBatchRecord(badVer) = %v, want ErrInvalidRecord + ErrUnsupportedEnvelopeVersion", err)
+	}
+}
+
+func TestPartitionBatchRecordSingleBufferPutEnvelopeHeader(t *testing.T) {
+	fs := sim.NewSimFS(sim.NewRand(5051))
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+
+	w, err := wal.Open(fs, wal.WithClock(clk))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	body := []byte("engine-serialized-batch-direct-into-wal-buf")
+	buf := make([]byte, partition.EnvelopeHeaderSize+len(body))
+	copy(buf[partition.EnvelopeHeaderSize:], body)
+	env := partition.MutationEnvelope{
+		PartitionID:    88,
+		OwnershipEpoch: 6,
+		FirstSeq:       41,
+		BatchCount:     5,
+	}
+	if err := partition.PutEnvelopeHeader(buf, env); err != nil {
+		t.Fatalf("PutEnvelopeHeader: %v", err)
+	}
+
+	lsn, err := w.Append(wal.Record{
+		Type:    wal.RecPartitionBatch,
+		ShardID: 4,
+		Term:    2,
+		Payload: buf,
+	})
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	w2, err := wal.Open(fs, wal.WithClock(clk))
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() {
+		if err := w2.Close(); err != nil {
+			t.Fatalf("Close reopened: %v", err)
+		}
+	}()
+
+	var count int
+	if err := w2.ReplayShard(4, 1, func(r wal.Record) error {
+		count++
+		got, err := wal.DecodePartitionBatchRecord(r, true)
+		if err != nil {
+			return err
+		}
+		if got.GroupLSN != partition.GroupLSN(lsn) ||
+			got.PartitionID != env.PartitionID ||
+			got.OwnershipEpoch != env.OwnershipEpoch ||
+			got.FirstSeq != env.FirstSeq ||
+			got.BatchCount != env.BatchCount ||
+			!bytes.Equal(got.Payload, body) {
+			t.Fatalf("decoded envelope mismatch: got %+v", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ReplayShard: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("replayed %d records, want 1", count)
 	}
 }
 

@@ -6,9 +6,16 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
-// NewPartitionBatchRecord validates env, encodes it into a RecPartitionBatch
-// WAL record payload (without duplicating GroupLSN inside the payload), and
-// returns a Record ready for WAL append.
+// NewPartitionBatchRecord validates env, encodes it with the compact 29-byte
+// partition envelope header into a RecPartitionBatch WAL record payload
+// (without duplicating RecordType, GroupLSN, or PayloadLen inside the payload),
+// and returns a Record ready for WAL append.
+//
+// Callers on the zero-copy single-buffer hot path can alternatively reserve
+// partition.EnvelopeHeaderSize bytes at the start of their encode buffer,
+// serialize the batch payload after the header, stamp the header via
+// partition.PutEnvelopeHeader, and pass Record{Type: RecPartitionBatch, ...}
+// directly to WAL.AppendStaged.
 //
 // Record.LSN is always set to 0 regardless of env.GroupLSN so forwarding a
 // decoded source envelope during live partition migration can never jump the
