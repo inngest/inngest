@@ -471,12 +471,18 @@ func (g *KVGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []Sn
 				snapSeq       partition.PartitionSeq
 			)
 			if meta.State == pebblepool.StateStaging {
-				// P1-A: Skip staging partitions whose PartOpSnapInstall has not
-				// yet committed so catchup snapshots never export an aborted or
-				// uncommitted local import.
-				p.mu.RLock()
-				installed := p.snapInstalled
-				p.mu.RUnlock()
+				// P1-A / P1-2: Treat meta.AppliedGroupLSN > 0 as authoritative
+				// proof that PartOpSnapInstall was applied at <= pinnedLSN
+				// (even if a later WAL PartOpReclaim already cleared in-memory
+				// p.snapInstalled under DeferEngineApply=true). Fall back to
+				// p.snapInstalled only when AppliedGroupLSN == 0 so uncommitted
+				// local imports are still skipped.
+				installed := meta.AppliedGroupLSN > 0
+				if !installed {
+					p.mu.RLock()
+					installed = p.snapInstalled
+					p.mu.RUnlock()
+				}
 				if !installed {
 					continue
 				}

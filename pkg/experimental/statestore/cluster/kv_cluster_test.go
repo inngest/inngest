@@ -39,10 +39,13 @@ type kvClusterOpts struct {
 	kvCommitPersistInterval time.Duration
 	kvSweepInterval         time.Duration
 	kvOverlayBytes          int64
+	kvPebblePoolDBs         int
 	walSegmentBytes         int64
 	walKeepReplayBytes      int64
 	clock                   sys.Clock
 	useMemTransport         bool
+	clientMaxRetries        int
+	clientRetryBackoff      time.Duration
 }
 
 type kvTestCluster struct {
@@ -239,6 +242,7 @@ func newKVTestCluster(t *testing.T, opts kvClusterOpts) *kvTestCluster {
 			KeyTTL:                     24 * time.Hour,
 			ClaimTTL:                   24 * time.Hour,
 			KVUseMemEngine:             opts.useMemEngine,
+			KVPebblePoolDBs:            opts.kvPebblePoolDBs,
 			KVCacheBytes:               64 << 20,
 			KVMemTableBytes:            4 << 20,
 			KVMinBlockCacheBytes:       8 << 20,
@@ -352,12 +356,20 @@ func newKVTestCluster(t *testing.T, opts kvClusterOpts) *kvTestCluster {
 		cTr = clientTr
 	}
 
+	maxRetries := opts.clientMaxRetries
+	if maxRetries <= 0 {
+		maxRetries = 10
+	}
+	retryBackoff := opts.clientRetryBackoff
+	if retryBackoff <= 0 {
+		retryBackoff = 15 * time.Millisecond
+	}
 	client, err := NewClient(ClientConfig{
 		Transport:    cTr,
 		Seeds:        seeds,
 		Clock:        clk,
-		MaxRetries:   10,
-		RetryBackoff: 15 * time.Millisecond,
+		MaxRetries:   maxRetries,
+		RetryBackoff: retryBackoff,
 	})
 	if err != nil {
 		cancel()
@@ -433,6 +445,7 @@ func (tc *kvTestCluster) startRestartedNode(id string) *Node {
 		KeyTTL:                     24 * time.Hour,
 		ClaimTTL:                   24 * time.Hour,
 		KVUseMemEngine:             tc.opts.useMemEngine,
+		KVPebblePoolDBs:            tc.opts.kvPebblePoolDBs,
 		KVCacheBytes:               64 << 20,
 		KVMemTableBytes:            4 << 20,
 		KVMinBlockCacheBytes:       8 << 20,

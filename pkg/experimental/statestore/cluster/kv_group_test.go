@@ -2385,3 +2385,358 @@ func TestKVGroupPass2_P1D_CPActivatedEpochsClearedOnOwnerLossAndWipe(t *testing.
 	require.NoError(t, g.WipeForInstall())
 	require.Equal(t, partition.OwnershipEpoch(0), g.cpActivatedEpochFor(partID))
 }
+
+// TestKVGroupInstallTailRejectsUncommittedImportAndSnapEpochMismatch verifies
+// P1-1: after a local uncommitted ImportPartition (snapInstalled=false,
+// committedSeq=0, appliedPartSeq=S), InstallPartitionTail with empty, <= S, or
+// S+1 batches MUST fail closed with ErrNeedCatchup without returning DurableSeq
+// or staging tail records, and mismatched SnapEpoch fails with ErrPartStaleEpoch.
+func TestKVGroupInstallTailRejectsUncommittedImportAndSnapEpochMismatch(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	const partID = partition.PartitionID(88)
+
+	src, _, _ := openTestKVGroupPair(t, 131, true, false, clk)
+	dst, _, _ := openTestKVGroupPair(t, 132, true, false, clk)
+	require.NoError(t, src.SyncPartitionsFromTable(makeKVGroupTestTable(131, partID)))
+
+	// Write 2 keys (seq 1..2) before snapshot cut S=2.
+	for i := 1; i <= 2; i++ {
+		k := makeDirKey(t, 88, kvstore.KindValue, "p11", "d", fmt.Sprintf("k%d", i))
+		_, err := src.partition(partID).tbl.Set(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: []byte(fmt.Sprintf("v%d", i)),
+			TTL:   time.Hour,
+		})
+		require.NoError(t, err)
+	}
+	readResp, err := src.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+		GroupID:        131,
+		PartitionID:    partID,
+		OwnershipEpoch: 1,
+		MaxBytes:       1 << 20,
+	})
+	require.NoError(t, err)
+	require.True(t, readResp.Done)
+	require.Equal(t, partition.PartitionSeq(2), readResp.SnapSeq)
+
+	// Write key 3 (seq 3) after snapshot cut so we have real tail batches at seq <= S and S+1.
+	k3 := makeDirKey(t, 88, kvstore.KindValue, "p11", "d", "k3")
+	_, err = src.partition(partID).tbl.Set(ctx, kvstore.SetReq{Key: k3, Value: []byte("v3"), TTL: time.Hour})
+	require.NoError(t, err)
+	tailAll, err := src.FetchPartitionTail(ctx, PartTailFetchReq{
+		GroupID:        131,
+		PartitionID:    partID,
+		OwnershipEpoch: 1,
+		AfterSeq:       0,
+		MaxBytes:       1 << 20,
+	})
+	require.NoError(t, err)
+	require.Len(t, tailAll.Batches, 3)
+
+	// Perform local uncommitted ImportPartition (StagePartitionSnapshotChunk, commitWAL=false):
+	// snapInstalled=false, committedSeq=0, appliedPartSeq=2!
+	stageResp, err := dst.StagePartitionSnapshotChunk(ctx, PartSnapInstallReq{
+		GroupID:       132,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        readResp.SnapID,
+		SnapSeq:       readResp.SnapSeq,
+		Entries:       readResp.Entries,
+		Final:         true,
+		TargetGen:     1,
+	})
+	require.NoError(t, err)
+	require.False(t, stageResp.SnapInstalled)
+	require.Equal(t, partition.PartitionSeq(0), stageResp.DurableSeq)
+
+	p := dst.partition(partID)
+	require.NotNil(t, p)
+	require.Equal(t, partition.PartitionSeq(2), p.tbl.AppliedPartitionSeq())
+	stagedBefore := dst.rt.StagedLSN()
+	committedBefore := dst.CommittedLSN()
+
+	// Empty batches, <= S batch, and S+1 batch MUST all fail closed with ErrNeedCatchup!
+	for _, tcCase := range []struct {
+		name    string
+		batches []PartTailBatch
+	}{
+		{"empty", nil},
+		{"le_S", []PartTailBatch{tailAll.Batches[0]}},
+		{"S_plus_1", []PartTailBatch{tailAll.Batches[2]}},
+	} {
+		t.Run(tcCase.name, func(t *testing.T) {
+			resp, tErr := dst.InstallPartitionTail(ctx, PartTailInstallReq{
+				GroupID:       132,
+				PartitionID:   partID,
+				ExpectedEpoch: 1,
+				Batches:       tcCase.batches,
+				TargetGen:     1,
+			})
+			require.ErrorIs(t, tErr, ErrNeedCatchup)
+			require.Zero(t, resp.DurableSeq)
+			require.Equal(t, stagedBefore, dst.rt.StagedLSN(), "rejected tail must never stage WAL records")
+			require.Equal(t, committedBefore, dst.CommittedLSN())
+		})
+	}
+
+	// Commit snapshot at SnapEpoch=1, then verify mismatched ExpectedEpoch fails closed with ErrPartStaleEpoch.
+	instResp, err := dst.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+		GroupID:       132,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        readResp.SnapID + 1,
+		SnapSeq:       readResp.SnapSeq,
+		Entries:       readResp.Entries,
+		Final:         true,
+		TargetGen:     2,
+	})
+	require.NoError(t, err)
+	require.True(t, instResp.SnapInstalled)
+
+	_, err = dst.InstallPartitionTail(ctx, PartTailInstallReq{
+		GroupID:       132,
+		PartitionID:   partID,
+		ExpectedEpoch: 2, // mismatched against SnapEpoch=1
+		Batches:       []PartTailBatch{tailAll.Batches[2]},
+		TargetGen:     2,
+	})
+	require.ErrorIs(t, err, ErrPartStaleEpoch)
+}
+
+// TestKVGroupPinSnapshotPreservesAppliedStagingAfterDeferredReclaim verifies
+// P1-2: under DeferEngineApply=true with the applier paused after PartOpSnapInstall
+// applied (meta.State=StateStaging, meta.AppliedGroupLSN>0), committing Tail(S+1)
+// and PartOpReclaim in WAL (which clears in-memory p.snapInstalled=false) MUST NOT
+// cause PinSnapshotWithHandle(snapLSN) to drop the applied staging partition!
+func TestKVGroupPinSnapshotPreservesAppliedStagingAfterDeferredReclaim(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	const partID = partition.PartitionID(89)
+
+	src, _, _ := openTestKVGroupPair(t, 133, true, false, clk)
+	dst, _, _ := openTestKVGroupPair(t, 134, true, true, clk) // Pebble + DeferEngineApply=true
+	require.NoError(t, src.SyncPartitionsFromTable(makeKVGroupTestTable(133, partID)))
+
+	for i := 1; i <= 2; i++ {
+		k := makeDirKey(t, 89, kvstore.KindValue, "p12s", "d", fmt.Sprintf("k%d", i))
+		_, err := src.partition(partID).tbl.Set(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: []byte(fmt.Sprintf("val-%d", i)),
+			TTL:   time.Hour,
+		})
+		require.NoError(t, err)
+	}
+	readResp, err := src.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+		GroupID:        133,
+		PartitionID:    partID,
+		OwnershipEpoch: 1,
+		MaxBytes:       1 << 20,
+	})
+	require.NoError(t, err)
+	require.True(t, readResp.Done)
+
+	// Write seq 3 tail on src.
+	k3 := makeDirKey(t, 89, kvstore.KindValue, "p12s", "d", "k3")
+	_, err = src.partition(partID).tbl.Set(ctx, kvstore.SetReq{Key: k3, Value: []byte("val-3"), TTL: time.Hour})
+	require.NoError(t, err)
+	tailResp, err := src.FetchPartitionTail(ctx, PartTailFetchReq{
+		GroupID:        133,
+		PartitionID:    partID,
+		OwnershipEpoch: 1,
+		AfterSeq:       readResp.SnapSeq,
+		MaxBytes:       1 << 20,
+	})
+	require.NoError(t, err)
+	require.Len(t, tailResp.Batches, 1)
+
+	// Install snapshot on dst and flush apply so Pebble has StateStaging with AppliedGroupLSN > 0!
+	instResp, err := dst.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+		GroupID:       134,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        readResp.SnapID,
+		SnapSeq:       readResp.SnapSeq,
+		Entries:       readResp.Entries,
+		Final:         true,
+		TargetGen:     1,
+	})
+	require.NoError(t, err)
+	require.True(t, instResp.SnapInstalled)
+	require.NoError(t, dst.PersistAndApplyCommitted())
+	snapAppliedLSN := dst.EngineAppliedLSN()
+	require.Greater(t, snapAppliedLSN, uint64(0))
+
+	p := dst.partition(partID)
+	require.NotNil(t, p)
+	require.Equal(t, pebblepool.StateStaging, p.rawEng.Meta().State)
+	require.Equal(t, snapAppliedLSN, p.rawEng.Meta().AppliedGroupLSN)
+
+	// Pause applier at snapAppliedLSN, then commit Tail(S+1) and Reclaim in WAL!
+	dst.rt.PauseAndDrainApply()
+	resumed := false
+	defer func() {
+		if !resumed {
+			dst.rt.ResumeApply()
+		}
+	}()
+
+	tiResp, err := dst.InstallPartitionTail(ctx, PartTailInstallReq{
+		GroupID:       134,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		Batches:       tailResp.Batches,
+		TargetGen:     1,
+	})
+	require.NoError(t, err)
+	require.Equal(t, partition.PartitionSeq(3), tiResp.DurableSeq)
+
+	recResp, err := dst.ReclaimPartition(ctx, PartReclaimReq{
+		GroupID:           134,
+		PartitionID:       partID,
+		ReclaimBelowEpoch: 2,
+		TargetGen:         1,
+	})
+	require.NoError(t, err)
+	require.True(t, recResp.Reclaimed)
+
+	// Confirm in-memory p.snapInstalled was cleared by future WAL Reclaim while Pebble is still at snapAppliedLSN!
+	p.mu.RLock()
+	inMemSnapInstalled := p.snapInstalled
+	inMemReclaimed := p.reclaimed
+	p.mu.RUnlock()
+	require.False(t, inMemSnapInstalled)
+	require.True(t, inMemReclaimed)
+	require.Equal(t, snapAppliedLSN, dst.EngineAppliedLSN())
+
+	// PinSnapshotWithHandle at snapAppliedLSN MUST STILL export the applied staging partition!
+	_, pinnedLSN, files, unpin, err := dst.PinSnapshotWithHandle(snapAppliedLSN)
+	require.NoError(t, err)
+	defer unpin()
+	require.Equal(t, snapAppliedLSN, pinnedLSN)
+
+	wantFile := fmt.Sprintf("part-%d.bin", partID)
+	var found bool
+	for _, f := range files {
+		if f.Name == wantFile {
+			found = true
+			break
+		}
+	}
+	require.True(t, found, "PinSnapshotWithHandle at applied snapLSN must preserve staging partition even after future deferred Reclaim cleared p.snapInstalled")
+
+	dst.rt.ResumeApply()
+	resumed = true
+}
+
+// TestKVGroupInstallTailPanicMidWindowDrainsStagedWithZeroTailGap verifies
+// P1-3: if a panic occurs mid-window during InstallPartitionTail after staging
+// records into the WAL, the guarded defer still finishes all already-staged
+// records cleanly so replication Tail sees zero LSN gaps and subsequent retries
+// complete cleanly.
+func TestKVGroupInstallTailPanicMidWindowDrainsStagedWithZeroTailGap(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	const partID = partition.PartitionID(90)
+
+	src, _, _ := openTestKVGroupPair(t, 135, false, false, clk)
+	dst, _, _ := openTestKVGroupPair(t, 136, false, false, clk)
+	require.NoError(t, src.SyncPartitionsFromTable(makeKVGroupTestTable(135, partID)))
+
+	// Wire live replication Tail on dst so we can verify zero LSN gaps!
+	tail := NewTail(1<<20, 64)
+	dst.SetTail(tail)
+
+	// Write 1 pre-snapshot key (seq 1).
+	k1 := makeDirKey(t, 90, kvstore.KindValue, "p13", "d", "k1")
+	_, err := src.partition(partID).tbl.Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1"), TTL: time.Hour})
+	require.NoError(t, err)
+	readResp, err := src.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+		GroupID:        135,
+		PartitionID:    partID,
+		OwnershipEpoch: 1,
+		MaxBytes:       1 << 20,
+	})
+	require.NoError(t, err)
+	instResp, err := dst.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+		GroupID:       136,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        readResp.SnapID,
+		SnapSeq:       readResp.SnapSeq,
+		Entries:       readResp.Entries,
+		Final:         true,
+		TargetGen:     1,
+	})
+	require.NoError(t, err)
+	require.True(t, instResp.SnapInstalled)
+	lsnAfterSnap := dst.rt.StagedLSN()
+
+	// Write 3 tail keys (seq 2..4) on src.
+	for i := 2; i <= 4; i++ {
+		k := makeDirKey(t, 90, kvstore.KindValue, "p13", "d", fmt.Sprintf("k%d", i))
+		_, err := src.partition(partID).tbl.Set(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: []byte(fmt.Sprintf("tail-%d", i)),
+			TTL:   time.Hour,
+		})
+		require.NoError(t, err)
+	}
+	tailResp, err := src.FetchPartitionTail(ctx, PartTailFetchReq{
+		GroupID:        135,
+		PartitionID:    partID,
+		OwnershipEpoch: 1,
+		AfterSeq:       readResp.SnapSeq,
+		MaxBytes:       1 << 20,
+	})
+	require.NoError(t, err)
+	require.Len(t, tailResp.Batches, 3)
+
+	// Inject panic right after staging batch index 1 (batches 0 and 1 are staged
+	// in window, batch 2 has not been staged yet).
+	panicHook := func(batchIdx int) {
+		if batchIdx == 1 {
+			panic("injected mid-window tail stage panic")
+		}
+	}
+	dst.afterTailStageHook.Store(&panicHook)
+
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		_, _ = dst.InstallPartitionTail(ctx, PartTailInstallReq{
+			GroupID:       136,
+			PartitionID:   partID,
+			ExpectedEpoch: 1,
+			Batches:       tailResp.Batches,
+			TargetGen:     1,
+		})
+	}()
+	dst.afterTailStageHook.Store(nil)
+	require.Equal(t, "injected mid-window tail stage panic", recovered)
+
+	// Verify defer finishWindow drained BOTH staged records into Tail with ZERO LSN gap!
+	stagedAfterPanic := dst.rt.StagedLSN()
+	require.Equal(t, lsnAfterSnap+2, stagedAfterPanic, "batches 0 and 1 should be staged")
+	require.Equal(t, stagedAfterPanic, dst.CommittedLSN(), "defer drain must finish all staged batches")
+
+	require.Equal(t, stagedAfterPanic, tail.MaxLSN(), "Tail MaxLSN must advance contiguously with zero LSN gap")
+	tailRecs, tailOK := tail.Range(lsnAfterSnap+1, 1<<20)
+	require.True(t, tailOK, "Tail must have contiguous records starting at lsnAfterSnap+1 with zero gap")
+	require.Len(t, tailRecs, 2)
+	require.Equal(t, lsnAfterSnap+1, tailRecs[0].LSN)
+	require.Equal(t, lsnAfterSnap+2, tailRecs[1].LSN)
+
+	// Retry InstallPartitionTail with all 3 batches -> completes idempotently to seq 4!
+	retryResp, err := dst.InstallPartitionTail(ctx, PartTailInstallReq{
+		GroupID:       136,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		Batches:       tailResp.Batches,
+		TargetGen:     1,
+	})
+	require.NoError(t, err)
+	require.Equal(t, partition.PartitionSeq(4), retryResp.DurableSeq)
+}

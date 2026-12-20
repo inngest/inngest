@@ -1592,6 +1592,14 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 		part.mu.RUnlock()
 		return PartTailInstallResp{}, ErrPartStaleEpoch
 	}
+	if !part.snapInstalled {
+		part.mu.RUnlock()
+		return PartTailInstallResp{}, ErrNeedCatchup
+	}
+	if part.snapEpoch != req.ExpectedEpoch {
+		part.mu.RUnlock()
+		return PartTailInstallResp{}, ErrPartStaleEpoch
+	}
 	localEpoch := part.localEpoch
 	part.mu.RUnlock()
 	if req.ExpectedEpoch < g.cpKnownEpochFor(req.PartitionID) {
@@ -1613,13 +1621,81 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 		}
 	}
 
-	for _, b := range req.Batches {
+	// Pipeline tail batches in bounded windows so WAL group-commit and
+	// PacificA replication coalesce contiguous tail records instead of paying
+	// one serial RF3 fsync round-trip per single mutation batch.
+	const tailInstallPipelineWindow = 64
+
+	finishWindow := func(window []shard.Staged) error {
+		if len(window) == 0 {
+			return nil
+		}
+		var (
+			firstErr error
+			maxLSN   uint64
+		)
+		if len(window) == 1 {
+			if err := g.rt.Finish(ctx, window[0]); err != nil {
+				return mapKVShardErr(err)
+			}
+			maxLSN = window[0].ID.LSN
+		} else {
+			var (
+				wg    sync.WaitGroup
+				errMu sync.Mutex
+			)
+			wg.Add(len(window))
+			for _, st := range window {
+				s := st
+				go func() {
+					defer wg.Done()
+					if fErr := g.rt.Finish(ctx, s); fErr != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = mapKVShardErr(fErr)
+						}
+						errMu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+			if firstErr != nil {
+				return firstErr
+			}
+			maxLSN = window[len(window)-1].ID.LSN
+		}
+		g.applyCommittedControlUpTo(maxLSN)
+		if !g.deferEngineApply && !g.rt.CommitTracking() {
+			if err := g.PersistAndApplyCommitted(); err != nil {
+				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
+			}
+		}
+		return nil
+	}
+
+	window := make([]shard.Staged, 0, min(len(req.Batches), tailInstallPipelineWindow))
+	// Panic-safe drain: always finish any already-staged WAL records before
+	// returning or unwinding so the replication Tail never sees an LSN gap.
+	defer func() {
+		if len(window) > 0 {
+			_ = finishWindow(window)
+		}
+	}()
+
+	var maxWantSeq partition.PartitionSeq
+	for batchIdx, b := range req.Batches {
+		if err := ctx.Err(); err != nil {
+			return PartTailInstallResp{}, contextCauseOrErr(ctx)
+		}
 		if len(b.Payload) == 0 || isKVPartControlPayload(b.Payload) {
 			return PartTailInstallResp{}, fmt.Errorf("%w: invalid tail batch payload", ErrInvalidMessage)
 		}
 		lastSeq, err := b.LastSeq()
 		if err != nil {
 			return PartTailInstallResp{}, err
+		}
+		if lastSeq > maxWantSeq {
+			maxWantSeq = lastSeq
 		}
 		curSeq := part.tbl.LastPartitionSeq()
 		if lastSeq <= curSeq {
@@ -1674,19 +1750,49 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 			}
 			return PartTailInstallResp{}, mapKVShardErr(err)
 		}
-		if err := g.rt.Finish(ctx, st); err != nil {
-			return PartTailInstallResp{}, mapKVShardErr(err)
+		window = append(window, st)
+		if hook := g.afterTailStageHook.Load(); hook != nil {
+			(*hook)(batchIdx)
 		}
-		g.applyCommittedControlUpTo(st.ID.LSN)
-		if !g.deferEngineApply && !g.rt.CommitTracking() {
-			if err := g.PersistAndApplyCommitted(); err != nil {
-				return PartTailInstallResp{}, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
+		if len(window) >= tailInstallPipelineWindow {
+			batch := window
+			window = window[:0]
+			if err := finishWindow(batch); err != nil {
+				return PartTailInstallResp{}, err
 			}
 		}
 	}
+	if len(window) > 0 {
+		batch := window
+		window = window[:0]
+		if err := finishWindow(batch); err != nil {
+			return PartTailInstallResp{}, err
+		}
+	}
+
+	// Ensure committedSeq reflects every quorum-committed record (including
+	// any idempotent replay of an earlier staged batch) and NEVER advertise an
+	// uncommitted staged LastPartitionSeq as DurableSeq.
+	g.applyCommittedControlUpTo(g.rt.CommittedLSN())
+	part.mu.RLock()
+	snapInstalled := part.snapInstalled
+	durableSeq := part.committedSeq
+	if snapInstalled && part.snapSeq > durableSeq {
+		durableSeq = part.snapSeq
+	}
+	part.mu.RUnlock()
+	if snapInstalled {
+		if applied := part.tbl.AppliedPartitionSeq(); applied > durableSeq {
+			durableSeq = applied
+		}
+	}
+	if maxWantSeq > 0 && durableSeq < maxWantSeq {
+		return PartTailInstallResp{}, fmt.Errorf("%w: tail seq %d staged but not yet quorum committed (durable=%d)",
+			engine.ErrMutationOutcomeUnknown, maxWantSeq, durableSeq)
+	}
 
 	return PartTailInstallResp{
-		DurableSeq: part.tbl.LastPartitionSeq(),
+		DurableSeq: durableSeq,
 	}, nil
 }
 
@@ -1757,7 +1863,7 @@ func (g *KVGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (PartF
 	defer func() {
 		part.mu.Lock()
 		part.freezeInProgress = false
-		if !stagedOrCommitted && !part.frozen {
+		if !stagedOrCommitted && !part.frozen && !part.reclaimed {
 			part.freezeFencing = false
 			part.stateGen.Add(1)
 		}

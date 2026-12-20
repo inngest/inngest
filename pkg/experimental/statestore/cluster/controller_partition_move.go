@@ -598,7 +598,7 @@ func (o *PartitionMoveOrchestrator) stepPreFreeze(
 	if err != nil {
 		return false, err
 	}
-	if !notHosted && (destStatus.Active || destStatus.Frozen) {
+	if !notHosted && !destStatus.Reclaimed && (destStatus.Active || destStatus.Frozen) {
 		if err := o.reclaimStaleTarget(ctx, row, destStatus); err != nil {
 			return false, err
 		}
@@ -786,7 +786,7 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 	if err != nil {
 		return false, err
 	}
-	if !notHosted && (destStatus.Active || destStatus.Frozen) {
+	if !notHosted && !destStatus.Reclaimed && (destStatus.Active || destStatus.Frozen) {
 		if err := o.reclaimStaleTarget(ctx, row, destStatus); err != nil {
 			return false, err
 		}

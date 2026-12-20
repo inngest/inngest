@@ -325,11 +325,12 @@ type KVGroup struct {
 	partSnapInstallBytes int64
 
 	// Hook accessors preserved for existing white-box tests.
-	hookMu           sync.Mutex
-	repHook          engine.ReplicationHook
-	readCommitWaiter engine.ReadCommitWaiter
-	beforeApplyHook  atomic.Pointer[func()]
-	afterApplyHook   atomic.Pointer[func()]
+	hookMu             sync.Mutex
+	repHook            engine.ReplicationHook
+	readCommitWaiter   engine.ReadCommitWaiter
+	beforeApplyHook    atomic.Pointer[func()]
+	afterApplyHook     atomic.Pointer[func()]
+	afterTailStageHook atomic.Pointer[func(int)]
 
 	statsMu      sync.Mutex
 	lastApplyErr error
@@ -1771,6 +1772,12 @@ func (g *KVGroup) applyControlToMemory(ent kvGroupApplyEntry) {
 		if p.localEpoch < c.reclaimBelowEpoch {
 			p.reclaimed = true
 			p.active = false
+			p.frozen = false
+			p.frozenEpoch = 0
+			p.frozenAtSeq = 0
+			p.snapInstalled = false
+			p.snapSeq = 0
+			p.snapEpoch = 0
 			p.cpActivatedEpoch = 0
 			p.freezeFencing = true
 			p.stateGen.Add(1)
