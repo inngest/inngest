@@ -173,11 +173,13 @@ type ShardRow struct {
 // PartitionMigration records durable control-plane state for an in-flight
 // 7-step live partition migration (ClusterPartitionMove.tla).
 type PartitionMigration struct {
-	SrcGroupID    uint32 `json:"src_group_id"`
-	TargetGroupID uint32 `json:"target_group_id,omitempty"` // empty during aborting unfreeze
-	TargetGen     uint64 `json:"target_gen,omitempty"`      // starts at 1 in StartMigration; incremented on every Retarget to fence ABA zombies
-	FreezeSent    bool   `json:"freeze_sent,omitempty"`     // durable cpFreezeSent (forbids same-epoch CancelPreFreeze)
-	Aborting      bool   `json:"aborting,omitempty"`        // true between AbortMigration and CompleteAbort
+	SrcGroupID    uint32                 `json:"src_group_id"`
+	TargetGroupID uint32                 `json:"target_group_id,omitempty"` // empty during aborting unfreeze
+	TargetGen     uint64                 `json:"target_gen,omitempty"`      // strictly monotonic via Table.NextTargetGen to fence ABA and cancel-retry zombies
+	FreezeSent    bool                   `json:"freeze_sent,omitempty"`     // durable cpFreezeSent (forbids same-epoch CancelPreFreeze)
+	Aborting      bool                   `json:"aborting,omitempty"`        // true between AbortMigration and CompleteAbort
+	FrozenAtSeq   partition.PartitionSeq `json:"frozen_at_seq,omitempty"`   // durable source frozen cut F recorded atomically in PublishOwner
+	SnapSeq       partition.PartitionSeq `json:"snap_seq,omitempty"`        // optional snapshot cut S recorded in PublishOwner
 }
 
 // PartitionRow records authoritative group ownership, fencing epoch, and
@@ -245,8 +247,12 @@ type Table struct {
 	KVSlotPartitions SlotTable `json:"kv_slot_partitions,omitzero"`
 	// Partitions maps each logical PartitionID to its authoritative ownership,
 	// fencing epoch, and durable migration state.
-	Partitions    map[partition.PartitionID]PartitionRow `json:"partitions,omitempty"`
-	QueueShardIDs []uint32                               `json:"queue_shard_ids,omitempty"`
+	Partitions map[partition.PartitionID]PartitionRow `json:"partitions,omitempty"`
+	// NextTargetGen is a table-wide strictly monotonic generation counter
+	// allocated on every CmdPartitionStartMigration and CmdPartitionRetarget so
+	// cancelled/restarted or ABA-retargeted migrations never reuse TargetGen.
+	NextTargetGen uint64   `json:"next_target_gen,omitempty"`
+	QueueShardIDs []uint32 `json:"queue_shard_ids,omitempty"`
 	// QueueSlots maps each slot to the queue shard that owns its group scopes.
 	// a table with no queue shards leaves the field out, so its bytes are the
 	// same as a table written before queue shards existed.
@@ -400,6 +406,8 @@ type Command struct {
 	ExpectedTargetGen      uint64                   `json:"expected_target_gen,omitempty"`
 	GroupID                uint32                   `json:"group_id,omitempty"`
 	NewTargetGroupID       uint32                   `json:"new_target_group_id,omitempty"`
+	FrozenAtSeq            partition.PartitionSeq   `json:"frozen_at_seq,omitempty"`
+	SnapSeq                partition.PartitionSeq   `json:"snap_seq,omitempty"`
 
 	// ExpectedRaftTerm, when non-zero, is stamped by RaftCoordinator.ProposeForTerm
 	// and verified deterministically in the Raft FSM against log.Term before
@@ -489,6 +497,7 @@ func (t *Table) Clone() *Table {
 		KVShardIDs:       slices.Clone(t.KVShardIDs),
 		KVSlots:          t.KVSlots.Clone(),
 		KVSlotPartitions: t.KVSlotPartitions.Clone(),
+		NextTargetGen:    t.NextTargetGen,
 		QueueShardIDs:    slices.Clone(t.QueueShardIDs),
 		QueueSlots:       t.QueueSlots.Clone(),
 		Epochs:           make([]PlacementEpoch, len(t.Epochs)),
@@ -940,6 +949,17 @@ func (t *Table) Apply(cmd Command) (*Table, error) {
 	}
 	next.Version++
 	next.normalize()
+	switch cmd.Type {
+	case CmdInit, CmdAddShards,
+		CmdPartitionStartMigration, CmdPartitionMarkFreezeSent,
+		CmdPartitionPublishOwner, CmdPartitionAckActivated,
+		CmdPartitionCompleteMigration, CmdPartitionCancelPreFreeze,
+		CmdPartitionAbortMigration, CmdPartitionCompleteAbort,
+		CmdPartitionRecoverDeadDest, CmdPartitionRetarget:
+		if err := next.validatePartitionInvariants(); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidCommand, err)
+		}
+	}
 	return next, nil
 }
 
@@ -1145,8 +1165,8 @@ func (t *Table) applyInit(cmd Command) error {
 	for range cmd.NumQueueShards {
 		replicas := placeReplicas(queueNodes, rf, queuePrimaryCounts, queueReplicaCounts, queueAZCounts)
 		id := t.nextShardID()
-		if uint64(id) > stqueue.MaxLeaseTokenShardID {
-			return fmt.Errorf("%w: queue shard ID %d exceeds 20-bit lease token limit (%d)", ErrInvalidCommand, id, stqueue.MaxLeaseTokenShardID)
+		if uint64(id) > stqueue.MaxLegacyLeaseShardID {
+			return fmt.Errorf("%w: queue shard ID %d exceeds legacy lease token limit (%d)", ErrInvalidCommand, id, stqueue.MaxLegacyLeaseShardID)
 		}
 		t.Shards[id] = ShardRow{
 			ShardID:          id,
@@ -1550,8 +1570,8 @@ func (t *Table) applyAddShards(cmd Command) error {
 	for range cmd.Count {
 		replicas := placeReplicas(eligible, rf, primaryCounts, replicaCounts, azCounts)
 		id := t.nextShardID()
-		if kind == ShardKindQueue && uint64(id) > stqueue.MaxLeaseTokenShardID {
-			return fmt.Errorf("%w: queue shard ID %d exceeds 20-bit lease token limit (%d)", ErrInvalidCommand, id, stqueue.MaxLeaseTokenShardID)
+		if kind == ShardKindQueue && uint64(id) > stqueue.MaxLegacyLeaseShardID {
+			return fmt.Errorf("%w: queue shard ID %d exceeds legacy lease token limit (%d)", ErrInvalidCommand, id, stqueue.MaxLegacyLeaseShardID)
 		}
 		t.Shards[id] = ShardRow{
 			ShardID:          id,
@@ -1681,8 +1701,8 @@ func (t *Table) ValidateInvariants() error {
 			return fmt.Errorf("duplicate queue shard ID %d", id)
 		}
 		seenQueue[id] = true
-		if uint64(id) > stqueue.MaxLeaseTokenShardID {
-			return fmt.Errorf("queue shard ID %d exceeds 20-bit lease token limit (%d)", id, stqueue.MaxLeaseTokenShardID)
+		if uint64(id) > stqueue.MaxLegacyLeaseShardID {
+			return fmt.Errorf("queue shard ID %d exceeds legacy lease token limit (%d)", id, stqueue.MaxLegacyLeaseShardID)
 		}
 		s, ok := t.Shards[id]
 		if !ok || s.Kind != ShardKindQueue {
@@ -2350,6 +2370,12 @@ func (t *Table) validatePartitionInvariants() error {
 		if m.TargetGen < 1 {
 			return fmt.Errorf("partition %d migration has invalid TargetGen %d", id, m.TargetGen)
 		}
+		if m.TargetGen > t.NextTargetGen {
+			return fmt.Errorf("partition %d migration TargetGen %d exceeds table NextTargetGen %d", id, m.TargetGen, t.NextTargetGen)
+		}
+		if m.SnapSeq > m.FrozenAtSeq {
+			return fmt.Errorf("partition %d migration snap_seq %d exceeds frozen_at_seq %d", id, m.SnapSeq, m.FrozenAtSeq)
+		}
 		src, ok := t.Shards[m.SrcGroupID]
 		if !ok || src.Kind != p.Kind {
 			return fmt.Errorf("partition %d migration src group %d missing or wrong kind %s", id, m.SrcGroupID, p.Kind)
@@ -2493,6 +2519,14 @@ func (t *Table) partitionAtEpoch(pid partition.PartitionID, expectedEpoch partit
 	return row, nil
 }
 
+func (t *Table) nextTargetGen() (uint64, error) {
+	if t.NextTargetGen == math.MaxUint64 {
+		return 0, fmt.Errorf("%w: target gen overflow", ErrInvalidCommand)
+	}
+	t.NextTargetGen++
+	return t.NextTargetGen, nil
+}
+
 // applyPartitionStartMigration implements Step 1a (StartMigration in ClusterPartitionMove.tla).
 func (t *Table) applyPartitionStartMigration(cmd Command) error {
 	row, err := t.partitionAtEpoch(cmd.PartitionID, cmd.ExpectedOwnershipEpoch)
@@ -2523,10 +2557,14 @@ func (t *Table) applyPartitionStartMigration(cmd Command) error {
 	if target.Kind != row.Kind {
 		return fmt.Errorf("%w: target group %d is %s, expected %s", ErrInvalidCommand, cmd.TargetGroupID, target.Kind, row.Kind)
 	}
+	nextGen, err := t.nextTargetGen()
+	if err != nil {
+		return err
+	}
 	row.Migration = &PartitionMigration{
 		SrcGroupID:    row.OwnerGroupID,
 		TargetGroupID: cmd.TargetGroupID,
-		TargetGen:     1,
+		TargetGen:     nextGen,
 		FreezeSent:    false,
 		Aborting:      false,
 	}
@@ -2537,8 +2575,8 @@ func (t *Table) applyPartitionStartMigration(cmd Command) error {
 // applyPartitionMarkFreezeSent implements Step 3a durable cpFreezeSent marking
 // (SendFreezeCmd in ClusterPartitionMove.tla). Persisted BEFORE sending
 // MsgPartFreezeReq so same-epoch CancelPreFreeze is forbidden thereafter.
-// Requires ExpectedTargetGroupID to fence stale commands from a prior
-// pre-freeze-canceled attempt at the same OwnershipEpoch.
+// Requires ExpectedTargetGroupID and ExpectedTargetGen to fence stale commands
+// from a prior pre-freeze-canceled attempt at the same OwnershipEpoch.
 func (t *Table) applyPartitionMarkFreezeSent(cmd Command) error {
 	row, err := t.partitionAtEpoch(cmd.PartitionID, cmd.ExpectedOwnershipEpoch)
 	if err != nil {
@@ -2559,7 +2597,7 @@ func (t *Table) applyPartitionMarkFreezeSent(cmd Command) error {
 	if cmd.ExpectedTargetGroupID == 0 || row.Migration.TargetGroupID != cmd.ExpectedTargetGroupID {
 		return fmt.Errorf("%w: partition %d target group is %d, expected %d", ErrInvalidCommand, cmd.PartitionID, row.Migration.TargetGroupID, cmd.ExpectedTargetGroupID)
 	}
-	if cmd.ExpectedTargetGen != 0 && row.Migration.TargetGen != cmd.ExpectedTargetGen {
+	if cmd.ExpectedTargetGen == 0 || row.Migration.TargetGen != cmd.ExpectedTargetGen {
 		return fmt.Errorf("%w: partition %d target gen is %d, expected %d", ErrInvalidCommand, cmd.PartitionID, row.Migration.TargetGen, cmd.ExpectedTargetGen)
 	}
 	row.Migration.FreezeSent = true
@@ -2570,7 +2608,8 @@ func (t *Table) applyPartitionMarkFreezeSent(cmd Command) error {
 // applyPartitionPublishOwner implements Step 5 (PublishEpoch in ClusterPartitionMove.tla).
 // Performs no live destination-health peeking; stale/zombie publishes (including
 // double-retarget ABA G2 -> G3 -> G2) are fenced purely by ExpectedOwnershipEpoch,
-// ExpectedTargetGroupID, and ExpectedTargetGen CAS.
+// ExpectedTargetGroupID, and ExpectedTargetGen CAS. Atomically persists
+// FrozenAtSeq (and optional SnapSeq) so Step 6 never falls back to target DurableSeq.
 func (t *Table) applyPartitionPublishOwner(cmd Command) error {
 	row, err := t.partitionAtEpoch(cmd.PartitionID, cmd.ExpectedOwnershipEpoch)
 	if err != nil {
@@ -2594,6 +2633,9 @@ func (t *Table) applyPartitionPublishOwner(cmd Command) error {
 	if cmd.ExpectedTargetGen == 0 || row.Migration.TargetGen != cmd.ExpectedTargetGen {
 		return fmt.Errorf("%w: partition %d target gen is %d, expected %d", ErrInvalidCommand, cmd.PartitionID, row.Migration.TargetGen, cmd.ExpectedTargetGen)
 	}
+	if cmd.SnapSeq > cmd.FrozenAtSeq {
+		return fmt.Errorf("%w: partition %d snap_seq %d exceeds frozen_at_seq %d", ErrInvalidCommand, cmd.PartitionID, cmd.SnapSeq, cmd.FrozenAtSeq)
+	}
 	target, ok := t.Shards[cmd.ExpectedTargetGroupID]
 	if !ok {
 		return fmt.Errorf("%w: target group %d", ErrShardNotFound, cmd.ExpectedTargetGroupID)
@@ -2607,6 +2649,8 @@ func (t *Table) applyPartitionPublishOwner(cmd Command) error {
 	row.OwnerGroupID = cmd.ExpectedTargetGroupID
 	row.OwnershipEpoch++
 	row.OwnerActivated = false
+	row.Migration.FrozenAtSeq = cmd.FrozenAtSeq
+	row.Migration.SnapSeq = cmd.SnapSeq
 	t.Partitions[cmd.PartitionID] = row
 	if row.Kind == ShardKindKV {
 		t.syncKVSlotsForPartition(cmd.PartitionID, row.OwnerGroupID)
@@ -2690,7 +2734,7 @@ func (t *Table) applyPartitionCancelPreFreeze(cmd Command) error {
 	if cmd.ExpectedTargetGroupID == 0 || row.Migration.TargetGroupID != cmd.ExpectedTargetGroupID {
 		return fmt.Errorf("%w: partition %d target group is %d, expected %d", ErrInvalidCommand, cmd.PartitionID, row.Migration.TargetGroupID, cmd.ExpectedTargetGroupID)
 	}
-	if cmd.ExpectedTargetGen != 0 && row.Migration.TargetGen != cmd.ExpectedTargetGen {
+	if cmd.ExpectedTargetGen == 0 || row.Migration.TargetGen != cmd.ExpectedTargetGen {
 		return fmt.Errorf("%w: partition %d target gen is %d, expected %d", ErrInvalidCommand, cmd.PartitionID, row.Migration.TargetGen, cmd.ExpectedTargetGen)
 	}
 	row.Migration = nil
@@ -2718,12 +2762,20 @@ func (t *Table) applyPartitionAbortMigration(cmd Command) error {
 	if row.OwnerGroupID != row.Migration.SrcGroupID {
 		return fmt.Errorf("%w: partition %d ownership already transferred to %d", ErrInvalidCommand, cmd.PartitionID, row.OwnerGroupID)
 	}
+	if cmd.ExpectedTargetGen == 0 || row.Migration.TargetGen != cmd.ExpectedTargetGen {
+		return fmt.Errorf("%w: partition %d target gen is %d, expected %d", ErrInvalidCommand, cmd.PartitionID, row.Migration.TargetGen, cmd.ExpectedTargetGen)
+	}
+	if cmd.ExpectedTargetGroupID != 0 && row.Migration.TargetGroupID != cmd.ExpectedTargetGroupID {
+		return fmt.Errorf("%w: partition %d target group is %d, expected %d", ErrInvalidCommand, cmd.PartitionID, row.Migration.TargetGroupID, cmd.ExpectedTargetGroupID)
+	}
 	if row.OwnershipEpoch == math.MaxUint64 {
 		return fmt.Errorf("%w: partition %d ownership epoch overflow", ErrInvalidCommand, cmd.PartitionID)
 	}
 	row.OwnershipEpoch++
 	row.Migration.TargetGroupID = 0
 	row.Migration.Aborting = true
+	row.Migration.FrozenAtSeq = 0
+	row.Migration.SnapSeq = 0
 	t.Partitions[cmd.PartitionID] = row
 	return nil
 }
@@ -2788,6 +2840,8 @@ func (t *Table) applyPartitionRecoverDeadDest(cmd Command) error {
 	row.OwnerActivated = true
 	row.Migration.TargetGroupID = 0
 	row.Migration.Aborting = true
+	row.Migration.FrozenAtSeq = 0
+	row.Migration.SnapSeq = 0
 	t.Partitions[cmd.PartitionID] = row
 	if row.Kind == ShardKindKV {
 		t.syncKVSlotsForPartition(cmd.PartitionID, row.OwnerGroupID)
@@ -2839,11 +2893,12 @@ func (t *Table) applyPartitionRetarget(cmd Command) error {
 	if target.Kind != row.Kind {
 		return fmt.Errorf("%w: new target group %d is %s, expected %s", ErrInvalidCommand, cmd.NewTargetGroupID, target.Kind, row.Kind)
 	}
-	if row.Migration.TargetGen == math.MaxUint64 {
-		return fmt.Errorf("%w: partition %d target gen overflow", ErrInvalidCommand, cmd.PartitionID)
+	nextGen, err := t.nextTargetGen()
+	if err != nil {
+		return err
 	}
 	row.Migration.TargetGroupID = cmd.NewTargetGroupID
-	row.Migration.TargetGen++
+	row.Migration.TargetGen = nextGen
 	t.Partitions[cmd.PartitionID] = row
 	return nil
 }

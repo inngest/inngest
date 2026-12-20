@@ -60,7 +60,13 @@ type PartitionMoveConfig struct {
 	// FreezeOnlyWhenZeroLag forces MaxFreezeTailGap to 0 so Step 3a waits
 	// until target DurableSeq == source CommittedSeq before marking FreezeSent.
 	FreezeOnlyWhenZeroLag bool
-	Logger                *slog.Logger
+	// AllowFrozenRetarget permits post-freeze CmdPartitionRetarget onto a cold
+	// replacement group (which holds the source frozen across a full snapshot
+	// transfer). When false (the default), post-freeze target death prefers
+	// CmdPartitionAbortMigration (abort + unfreeze + fresh restart) unless a
+	// replacement group already holds a warm snapshot at OwnershipEpoch.
+	AllowFrozenRetarget bool
+	Logger              *slog.Logger
 }
 
 func (cfg PartitionMoveConfig) withDefaults() PartitionMoveConfig {
@@ -353,7 +359,8 @@ func (o *PartitionMoveOrchestrator) stepAborting(
 }
 
 // stepPublished handles Step 6 activation (ActivatePartition -> AckActivated)
-// or dead-destination rollback (RecoverDeadDest) when Target died before Step 6.
+// or dead-destination rollback (RecoverDeadDest) when Target died or lost its
+// durable copy before Step 6.
 func (o *PartitionMoveOrchestrator) stepPublished(
 	ctx context.Context,
 	raftTerm uint64,
@@ -362,39 +369,19 @@ func (o *PartitionMoveOrchestrator) stepPublished(
 ) (bool, error) {
 	m := row.Migration
 	if !o.isGroupAlive(tbl, m.TargetGroupID) {
-		if !o.isGroupAlive(tbl, m.SrcGroupID) {
-			return false, fmt.Errorf("%w: both published target %d and source %d unavailable",
-				ErrPeerUnavailable, m.TargetGroupID, m.SrcGroupID)
-		}
-		if _, err := o.propose(ctx, raftTerm, Command{
-			Type:                   CmdPartitionRecoverDeadDest,
-			PartitionID:            row.PartitionID,
-			ExpectedOwnershipEpoch: row.OwnershipEpoch,
-		}); err != nil {
-			return false, err
-		}
-		return false, nil
+		return o.proposeRecoverDeadDest(ctx, raftTerm, tbl, row)
 	}
 
-	destStatus, err := o.queryStatus(ctx, m.TargetGroupID, row.PartitionID)
-	if err != nil {
-		return false, err
-	}
 	if row.OwnershipEpoch <= 1 {
 		return false, fmt.Errorf("%w: published partition %d has invalid epoch %d",
 			ErrPartStaleEpoch, row.PartitionID, row.OwnershipEpoch)
 	}
-	if destStatus.LocalEpoch > row.OwnershipEpoch {
-		return false, fmt.Errorf("%w: published target group %d epoch %d ahead of CP epoch %d",
-			ErrPartFutureEpoch, m.TargetGroupID, destStatus.LocalEpoch, row.OwnershipEpoch)
-	}
 	prevEpoch := row.OwnershipEpoch - 1
 
-	// Cross-check authoritative frozen cut F on the retained unreclaimed source
-	// whenever SrcGroupID is alive so ActivatePartition never echoes back a
-	// stale/corrupt target DurableSeq.
-	expectedSeq := destStatus.DurableSeq
-	hasAuthSeq := false
+	// Always derive ExpectedSeq from durable CP PartitionMigration.FrozenAtSeq
+	// (NEVER fall back to target's reported DurableSeq). When SrcGroupID is
+	// alive, cross-check that the retained frozen source still agrees.
+	expectedSeq := m.FrozenAtSeq
 	if o.isGroupAlive(tbl, m.SrcGroupID) {
 		srcStatus, err := o.queryStatus(ctx, m.SrcGroupID, row.PartitionID)
 		if err != nil {
@@ -404,13 +391,24 @@ func (o *PartitionMoveOrchestrator) stepPublished(
 			return false, fmt.Errorf("%w: retained source group %d invalid during Step 6 (frozen=%v reclaimed=%v epoch=%d want=%d)",
 				ErrPartStaleEpoch, m.SrcGroupID, srcStatus.Frozen, srcStatus.Reclaimed, srcStatus.LocalEpoch, prevEpoch)
 		}
-		expectedSeq = srcStatus.FrozenAtSeq
-		hasAuthSeq = true
+		if srcStatus.FrozenAtSeq != expectedSeq {
+			return false, fmt.Errorf("%w: retained source frozen seq %d != durable CP frozen_at_seq %d",
+				ErrPartSeqGap, srcStatus.FrozenAtSeq, expectedSeq)
+		}
 	}
 
-	if destStatus.Active && !destStatus.Reclaimed && destStatus.LocalEpoch == row.OwnershipEpoch {
-		if hasAuthSeq && destStatus.DurableSeq < expectedSeq {
-			return false, fmt.Errorf("%w: activated target durable seq %d < authoritative frozen seq %d",
+	destStatus, notHosted, err := o.queryStatusAllowAbsent(ctx, m.TargetGroupID, row.PartitionID)
+	if err != nil {
+		return false, err
+	}
+	if !notHosted && destStatus.LocalEpoch > row.OwnershipEpoch {
+		return false, fmt.Errorf("%w: published target group %d epoch %d ahead of CP epoch %d",
+			ErrPartFutureEpoch, m.TargetGroupID, destStatus.LocalEpoch, row.OwnershipEpoch)
+	}
+
+	if !notHosted && destStatus.Active && !destStatus.Reclaimed && destStatus.LocalEpoch == row.OwnershipEpoch {
+		if destStatus.DurableSeq < expectedSeq {
+			return false, fmt.Errorf("%w: activated target durable seq %d < durable CP frozen_at_seq %d",
 				ErrPartSeqGap, destStatus.DurableSeq, expectedSeq)
 		}
 		if _, err := o.propose(ctx, raftTerm, Command{
@@ -423,13 +421,17 @@ func (o *PartitionMoveOrchestrator) stepPublished(
 		}
 		return false, nil
 	}
-	if !destStatus.SnapInstalled || destStatus.Reclaimed || destStatus.SnapEpoch != prevEpoch {
-		return false, fmt.Errorf("%w: published target group %d lacks valid snapshot at epoch %d (installed=%v reclaimed=%v snap_epoch=%d)",
-			ErrPartSeqGap, m.TargetGroupID, prevEpoch, destStatus.SnapInstalled, destStatus.Reclaimed, destStatus.SnapEpoch)
-	}
-	if destStatus.DurableSeq != expectedSeq {
-		return false, fmt.Errorf("%w: published target group %d durable seq %d != authoritative frozen seq %d",
-			ErrPartSeqGap, m.TargetGroupID, destStatus.DurableSeq, expectedSeq)
+
+	// If an alive, non-activated published target lost its copy or holds a
+	// stale/mismatched snapshot or seq != FrozenAtSeq, treat it as lost for this
+	// partition and roll back cleanly via RecoverDeadDest instead of wedging.
+	invalidCopy := notHosted ||
+		destStatus.Reclaimed ||
+		!destStatus.SnapInstalled ||
+		destStatus.SnapEpoch != prevEpoch ||
+		destStatus.DurableSeq != expectedSeq
+	if invalidCopy {
+		return o.proposeRecoverDeadDest(ctx, raftTerm, tbl, row)
 	}
 
 	resp, err := o.transport.ActivatePartition(ctx, m.TargetGroupID, PartActivateReq{
@@ -437,6 +439,7 @@ func (o *PartitionMoveOrchestrator) stepPublished(
 		PartitionID: row.PartitionID,
 		Epoch:       row.OwnershipEpoch,
 		ExpectedSeq: expectedSeq,
+		TargetGen:   m.TargetGen,
 	})
 	if err != nil {
 		return false, err
@@ -468,8 +471,32 @@ func (o *PartitionMoveOrchestrator) stepPublished(
 	return false, nil
 }
 
+func (o *PartitionMoveOrchestrator) proposeRecoverDeadDest(
+	ctx context.Context,
+	raftTerm uint64,
+	tbl *Table,
+	row PartitionRow,
+) (bool, error) {
+	m := row.Migration
+	if !o.isGroupAlive(tbl, m.SrcGroupID) {
+		return false, fmt.Errorf("%w: published target %d unusable and source %d unavailable for rollback",
+			ErrPeerUnavailable, m.TargetGroupID, m.SrcGroupID)
+	}
+	if _, err := o.propose(ctx, raftTerm, Command{
+		Type:                   CmdPartitionRecoverDeadDest,
+		PartitionID:            row.PartitionID,
+		ExpectedOwnershipEpoch: row.OwnershipEpoch,
+	}); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 // stepActivatedReclaim executes Step 7 (SafeReclaim): reclaims former Src ONLY
 // after OwnerActivated == true, then commits CmdPartitionCompleteMigration.
+// If former Src is dead, completes Step 7 cleanly so a permanently dead source
+// never blocks future moves (if Src ever heals and is targeted later,
+// reclaimStaleTarget cleans it up safely before snapshot install).
 func (o *PartitionMoveOrchestrator) stepActivatedReclaim(
 	ctx context.Context,
 	raftTerm uint64,
@@ -478,7 +505,14 @@ func (o *PartitionMoveOrchestrator) stepActivatedReclaim(
 ) (bool, error) {
 	m := row.Migration
 	if !o.isGroupAlive(tbl, m.SrcGroupID) {
-		return false, fmt.Errorf("%w: source group %d unavailable for reclaim", ErrPeerUnavailable, m.SrcGroupID)
+		if _, err := o.propose(ctx, raftTerm, Command{
+			Type:                   CmdPartitionCompleteMigration,
+			PartitionID:            row.PartitionID,
+			ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		}); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 
 	srcStatus, notHosted, err := o.queryStatusAllowAbsent(ctx, m.SrcGroupID, row.PartitionID)
@@ -497,9 +531,12 @@ func (o *PartitionMoveOrchestrator) stepActivatedReclaim(
 	}
 
 	resp, err := o.transport.ReclaimPartition(ctx, m.SrcGroupID, PartReclaimReq{
-		GroupID:           m.SrcGroupID,
-		PartitionID:       row.PartitionID,
-		ReclaimBelowEpoch: row.OwnershipEpoch,
+		GroupID:            m.SrcGroupID,
+		PartitionID:        row.PartitionID,
+		ReclaimBelowEpoch:  row.OwnershipEpoch,
+		TargetGen:          m.TargetGen,
+		ExpectedLocalEpoch: srcStatus.LocalEpoch,
+		ExpectedSnapEpoch:  srcStatus.SnapEpoch,
 	})
 	if err != nil {
 		return false, err
@@ -547,7 +584,7 @@ func (o *PartitionMoveOrchestrator) stepPreFreeze(
 		return false, nil
 	}
 	if targetNeedsSnapshot(destStatus, notHosted, row.OwnershipEpoch) {
-		if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch); err != nil {
+		if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -569,7 +606,7 @@ func (o *PartitionMoveOrchestrator) stepPreFreeze(
 		// same-epoch CancelPreFreeze retry), fall back to a fresh snapshot
 		// instead of wedging the migration.
 		if errors.Is(rerr, ErrNeedCatchup) {
-			if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch); err != nil {
+			if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
 				return false, err
 			}
 			return false, nil
@@ -593,6 +630,7 @@ func (o *PartitionMoveOrchestrator) stepPreFreeze(
 			PartitionID:   row.PartitionID,
 			ExpectedEpoch: row.OwnershipEpoch,
 			Batches:       fetchResp.Batches,
+			TargetGen:     m.TargetGen,
 		})
 		if err != nil {
 			return false, err
@@ -675,8 +713,10 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 
 	frozenAtSeq := srcStatus.FrozenAtSeq
 
-	// Target died after FreezeSent: retarget to another healthy group if one
-	// exists, otherwise abort with an OwnershipEpoch bump.
+	// Target died after FreezeSent: by default (AllowFrozenRetarget == false),
+	// prefer AbortMigration (abort + unfreeze + fresh restart) so the partition
+	// is not held frozen across a cold snapshot copy, unless a replacement group
+	// already holds a warm snapshot at row.OwnershipEpoch.
 	if !o.isGroupAlive(tbl, m.TargetGroupID) {
 		if o.health != nil {
 			if nextTarget, ok := o.health.PickRetargetGroup(tbl, row); ok &&
@@ -684,23 +724,35 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 				nextTarget != m.SrcGroupID &&
 				nextTarget != m.TargetGroupID &&
 				o.isGroupAlive(tbl, nextTarget) {
-				if _, err := o.propose(ctx, raftTerm, Command{
-					Type:                   CmdPartitionRetarget,
-					PartitionID:            row.PartitionID,
-					ExpectedOwnershipEpoch: row.OwnershipEpoch,
-					ExpectedTargetGroupID:  m.TargetGroupID,
-					ExpectedTargetGen:      m.TargetGen,
-					NewTargetGroupID:       nextTarget,
-				}); err != nil {
-					return false, err
+				shouldRetarget := o.cfg.AllowFrozenRetarget
+				if !shouldRetarget {
+					candStatus, notHosted, qerr := o.queryStatusAllowAbsent(ctx, nextTarget, row.PartitionID)
+					if qerr == nil && !notHosted && !candStatus.Active && !candStatus.Frozen &&
+						!targetNeedsSnapshot(candStatus, notHosted, row.OwnershipEpoch) {
+						shouldRetarget = true
+					}
 				}
-				return false, nil
+				if shouldRetarget {
+					if _, err := o.propose(ctx, raftTerm, Command{
+						Type:                   CmdPartitionRetarget,
+						PartitionID:            row.PartitionID,
+						ExpectedOwnershipEpoch: row.OwnershipEpoch,
+						ExpectedTargetGroupID:  m.TargetGroupID,
+						ExpectedTargetGen:      m.TargetGen,
+						NewTargetGroupID:       nextTarget,
+					}); err != nil {
+						return false, err
+					}
+					return false, nil
+				}
 			}
 		}
 		if _, err := o.propose(ctx, raftTerm, Command{
 			Type:                   CmdPartitionAbortMigration,
 			PartitionID:            row.PartitionID,
 			ExpectedOwnershipEpoch: row.OwnershipEpoch,
+			ExpectedTargetGroupID:  m.TargetGroupID,
+			ExpectedTargetGen:      m.TargetGen,
 		}); err != nil {
 			return false, err
 		}
@@ -720,7 +772,7 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 		return false, nil
 	}
 	if targetNeedsSnapshot(destStatus, notHosted, row.OwnershipEpoch) {
-		if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch); err != nil {
+		if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -742,7 +794,7 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 		}
 		if rerr := fetchResp.Err.Err(); rerr != nil {
 			if errors.Is(rerr, ErrNeedCatchup) {
-				if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch); err != nil {
+				if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
 					return false, err
 				}
 				return false, nil
@@ -766,6 +818,7 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 			PartitionID:   row.PartitionID,
 			ExpectedEpoch: row.OwnershipEpoch,
 			Batches:       fetchResp.Batches,
+			TargetGen:     m.TargetGen,
 		})
 		if err != nil {
 			return false, err
@@ -782,13 +835,15 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 
 	// Step 4b (VerifyDestDurable) satisfied: Src is durably frozen at
 	// frozenAtSeq, Target has SnapInstalled and DurableSeq == frozenAtSeq.
-	// Step 5: Atomically publish new owner in CP with Epoch + Target + TargetGen CAS.
+	// Step 5: Atomically publish new owner in CP with Epoch + Target + TargetGen
+	// CAS and durable FrozenAtSeq.
 	if _, err := o.propose(ctx, raftTerm, Command{
 		Type:                   CmdPartitionPublishOwner,
 		PartitionID:            row.PartitionID,
 		ExpectedOwnershipEpoch: row.OwnershipEpoch,
 		ExpectedTargetGroupID:  m.TargetGroupID,
 		ExpectedTargetGen:      m.TargetGen,
+		FrozenAtSeq:            frozenAtSeq,
 	}); err != nil {
 		return false, err
 	}
@@ -855,9 +910,12 @@ func (o *PartitionMoveOrchestrator) reclaimStaleTarget(
 			ErrPartStaleEpoch, m.TargetGroupID, row.OwnerGroupID, row.OwnerActivated)
 	}
 	resp, err := o.transport.ReclaimPartition(ctx, m.TargetGroupID, PartReclaimReq{
-		GroupID:           m.TargetGroupID,
-		PartitionID:       row.PartitionID,
-		ReclaimBelowEpoch: row.OwnershipEpoch,
+		GroupID:            m.TargetGroupID,
+		PartitionID:        row.PartitionID,
+		ReclaimBelowEpoch:  row.OwnershipEpoch,
+		TargetGen:          m.TargetGen,
+		ExpectedLocalEpoch: destStatus.LocalEpoch,
+		ExpectedSnapEpoch:  destStatus.SnapEpoch,
 	})
 	if err != nil {
 		return err
@@ -882,6 +940,7 @@ func (o *PartitionMoveOrchestrator) transferSnapshot(
 	srcGroupID, targetGroupID uint32,
 	partID partition.PartitionID,
 	epoch partition.OwnershipEpoch,
+	targetGen uint64,
 ) error {
 	var (
 		snapID  uint64
@@ -938,6 +997,7 @@ func (o *PartitionMoveOrchestrator) transferSnapshot(
 			SnapSeq:       snapSeq,
 			Entries:       readResp.Entries,
 			Final:         readResp.Done,
+			TargetGen:     targetGen,
 		})
 		if err != nil {
 			return err

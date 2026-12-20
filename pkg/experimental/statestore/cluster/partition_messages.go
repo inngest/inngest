@@ -39,14 +39,6 @@ func IsPartitionMigrationMessageID(msgID uint8) bool {
 	return msgID >= MinPartMigMsgID && msgID <= MaxPartMigMsgID
 }
 
-type partWrappedSentinel struct {
-	msg    string
-	parent error
-}
-
-func (e *partWrappedSentinel) Error() string { return e.msg }
-func (e *partWrappedSentinel) Unwrap() error { return e.parent }
-
 var (
 	// ErrPartFrozen is returned when a mutation or read reaches a partition
 	// that has been durably frozen for migration.
@@ -55,32 +47,32 @@ var (
 	// ErrPartStaleEpoch is returned when a partition RPC carries an
 	// OwnershipEpoch strictly older than the group's authoritative epoch.
 	// Wraps partition.ErrStaleOwnershipEpoch (and partition.ErrOwnershipEpochMismatch).
-	ErrPartStaleEpoch error = &partWrappedSentinel{
-		msg:    "cluster: partition stale ownership epoch",
-		parent: partition.ErrStaleOwnershipEpoch,
+	ErrPartStaleEpoch error = &wireWrappedError{
+		msg:      "cluster: partition stale ownership epoch",
+		sentinel: partition.ErrStaleOwnershipEpoch,
 	}
 
 	// ErrPartFutureEpoch is returned when a partition RPC carries an
 	// OwnershipEpoch strictly newer than the group's local epoch (lagging group).
 	// Wraps partition.ErrFutureOwnershipEpoch (and partition.ErrOwnershipEpochMismatch).
-	ErrPartFutureEpoch error = &partWrappedSentinel{
-		msg:    "cluster: partition future ownership epoch",
-		parent: partition.ErrFutureOwnershipEpoch,
+	ErrPartFutureEpoch error = &wireWrappedError{
+		msg:      "cluster: partition future ownership epoch",
+		sentinel: partition.ErrFutureOwnershipEpoch,
 	}
 
 	// ErrPartNotFound is returned when a group does not host the requested
 	// logical partition. Wraps ErrPartitionNotFound.
-	ErrPartNotFound error = &partWrappedSentinel{
-		msg:    "cluster: partition not found on group",
-		parent: ErrPartitionNotFound,
+	ErrPartNotFound error = &wireWrappedError{
+		msg:      "cluster: partition not found on group",
+		sentinel: ErrPartitionNotFound,
 	}
 
 	// ErrPartSeqGap is returned when streamed tail batches are non-contiguous,
 	// out of order, or exceed the source's committed/frozen sequence watermark.
 	// Wraps partition.ErrNonContiguousSeq.
-	ErrPartSeqGap error = &partWrappedSentinel{
-		msg:    "cluster: partition sequence gap",
-		parent: partition.ErrNonContiguousSeq,
+	ErrPartSeqGap error = &wireWrappedError{
+		msg:      "cluster: partition sequence gap",
+		sentinel: partition.ErrNonContiguousSeq,
 	}
 
 	// ErrPartReclaimed is returned when a request targets a partition whose
@@ -222,7 +214,9 @@ type PartSnapReadResp struct {
 
 // PartSnapInstallReq pushes a logical snapshot chunk onto the destination group
 // primary. When Final is true, the destination atomically commits the snapshot
-// at SnapSeq and marks SnapInstalled = true.
+// at SnapSeq and marks SnapInstalled = true. TargetGen carries the monotonic
+// control-plane migration generation to fence stale chunks from canceled or
+// retargeted attempts at the same OwnershipEpoch.
 type PartSnapInstallReq struct {
 	GroupID       uint32
 	PartitionID   partition.PartitionID
@@ -231,6 +225,7 @@ type PartSnapInstallReq struct {
 	SnapSeq       partition.PartitionSeq
 	Entries       []PartSnapEntry
 	Final         bool
+	TargetGen     uint64
 }
 
 // PartSnapInstallResp acknowledges a PartSnapInstallReq.
@@ -284,12 +279,14 @@ type PartTailFetchResp struct {
 }
 
 // PartTailInstallReq installs contiguous committed tail batches onto the
-// destination group primary.
+// destination group primary. TargetGen carries the monotonic control-plane
+// migration generation to fence stale tail installs across retries/retargets.
 type PartTailInstallReq struct {
 	GroupID       uint32
 	PartitionID   partition.PartitionID
 	ExpectedEpoch partition.OwnershipEpoch
 	Batches       []PartTailBatch
+	TargetGen     uint64
 }
 
 // PartTailInstallResp acknowledges durable installation of tail batches on the
@@ -309,6 +306,10 @@ type PartFreezeReq struct {
 
 // PartFreezeResp reports whether the freeze record has quorum-committed on the
 // source group and its exact FrozenAtSeq cut F.
+//
+// Quorum-commit invariant: Committed MUST only be true after the freeze WAL
+// record is quorum-committed across the replication group (never merely
+// appended/uncommitted, which could be truncated on primary failover).
 type PartFreezeResp struct {
 	FrozenAtSeq partition.PartitionSeq
 	Committed   bool
@@ -323,6 +324,10 @@ type PartStatusReq struct {
 }
 
 // PartStatusResp reports a group's local durable partition state.
+//
+// Quorum-commit invariant: Frozen == true, FrozenAtSeq, and DurableSeq MUST
+// strictly reflect quorum-committed state (never merely appended/uncommitted
+// local WAL records that could be lost on primary failover).
 type PartStatusResp struct {
 	LocalEpoch    partition.OwnershipEpoch
 	Active        bool
@@ -336,7 +341,7 @@ type PartStatusResp struct {
 }
 
 // PartActivateReq delivers Step 6 activation to the newly published owner group,
-// fenced by Epoch and ExpectedSeq.
+// fenced by Epoch, ExpectedSeq, and TargetGen.
 //
 // Hard-fencing contract (ClusterPartitionMove.tla ActivateDest):
 // The destination group MUST validate (Epoch == cpEpoch && OwnerGroupID == GroupID)
@@ -350,6 +355,7 @@ type PartActivateReq struct {
 	PartitionID partition.PartitionID
 	Epoch       partition.OwnershipEpoch
 	ExpectedSeq partition.PartitionSeq
+	TargetGen   uint64
 }
 
 // PartActivateResp acknowledges Step 6 activation on the destination group.
@@ -373,12 +379,17 @@ type PartUnfreezeResp struct {
 	Err      PartWireError
 }
 
-// PartReclaimReq delivers Step 7 safe reclamation to the former source group
-// strictly after the new owner has activated at ReclaimBelowEpoch.
+// PartReclaimReq delivers Step 7 safe reclamation (or stale non-owner target
+// cleanup) strictly after the authoritative owner is active at
+// ReclaimBelowEpoch. ExpectedLocalEpoch and ExpectedSnapEpoch (when non-zero)
+// fence delayed reclaims against wiping a freshly staged copy at the same epoch.
 type PartReclaimReq struct {
-	GroupID           uint32
-	PartitionID       partition.PartitionID
-	ReclaimBelowEpoch partition.OwnershipEpoch
+	GroupID            uint32
+	PartitionID        partition.PartitionID
+	ReclaimBelowEpoch  partition.OwnershipEpoch
+	TargetGen          uint64
+	ExpectedLocalEpoch partition.OwnershipEpoch
+	ExpectedSnapEpoch  partition.OwnershipEpoch
 }
 
 // PartReclaimResp acknowledges Step 7 reclamation on the former source group.

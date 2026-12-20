@@ -9,6 +9,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/stretchr/testify/require"
 )
 
@@ -296,12 +297,22 @@ func TestPartitionHappyPathSevenStepMove(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrInvalidCommand)
 
-	// Step 3a: MarkFreezeSent (durable cpFreezeSent) — must be idempotent.
+	// Step 3a: MarkFreezeSent (durable cpFreezeSent) — must be idempotent and
+	// requires non-zero ExpectedTargetGen.
+	_, err = t1.Apply(Command{
+		Type:                   CmdPartitionMarkFreezeSent,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
+
 	t2, err := t1.Apply(Command{
 		Type:                   CmdPartitionMarkFreezeSent,
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
 	})
 	require.NoError(t, err)
 	require.NoError(t, t2.ValidateInvariants())
@@ -313,19 +324,35 @@ func TestPartitionHappyPathSevenStepMove(t *testing.T) {
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
 	})
 	require.NoError(t, err)
 	require.NoError(t, t2Again.ValidateInvariants())
 	row2Again, _ := t2Again.Partition(pid)
 	require.True(t, row2Again.Migration.FreezeSent)
 
-	// Step 5: PublishOwner G1 -> G2 (epoch 1 -> 2, OwnerActivated = false, KVSlots updated).
+	// PublishOwner rejects SnapSeq > FrozenAtSeq.
+	_, err = t2Again.Apply(Command{
+		Type:                   CmdPartitionPublishOwner,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
+		FrozenAtSeq:            10,
+		SnapSeq:                11,
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
+
+	// Step 5: PublishOwner G1 -> G2 (epoch 1 -> 2, OwnerActivated = false, KVSlots updated,
+	// FrozenAtSeq and SnapSeq persisted durably in CP).
 	t3, err := t2Again.Apply(Command{
 		Type:                   CmdPartitionPublishOwner,
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g2,
 		ExpectedTargetGen:      1,
+		FrozenAtSeq:            42,
+		SnapSeq:                30,
 	})
 	require.NoError(t, err)
 	require.NoError(t, t3.ValidateInvariants())
@@ -340,6 +367,8 @@ func TestPartitionHappyPathSevenStepMove(t *testing.T) {
 		TargetGen:     1,
 		FreezeSent:    true,
 		Aborting:      false,
+		FrozenAtSeq:   42,
+		SnapSeq:       30,
 	}, row3.Migration)
 
 	// Verify KVSlots and RouteKVPartition both switched to G2 for pid's slots,
@@ -434,12 +463,14 @@ func completeMove(t *testing.T, tbl *Table, pid partition.PartitionID, targetGro
 		TargetGroupID:          targetGroup,
 	})
 	require.NoError(t, err)
+	gen := tbl.Partitions[pid].Migration.TargetGen
 
 	tbl, err = tbl.Apply(Command{
 		Type:                   CmdPartitionMarkFreezeSent,
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: ep,
 		ExpectedTargetGroupID:  targetGroup,
+		ExpectedTargetGen:      gen,
 	})
 	require.NoError(t, err)
 
@@ -448,7 +479,7 @@ func completeMove(t *testing.T, tbl *Table, pid partition.PartitionID, targetGro
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: ep,
 		ExpectedTargetGroupID:  targetGroup,
-		ExpectedTargetGen:      1,
+		ExpectedTargetGen:      gen,
 	})
 	require.NoError(t, err)
 
@@ -537,15 +568,26 @@ func TestPartitionCancelPreFreezeAndFreezeSentGuard(t *testing.T) {
 		Type:                   CmdPartitionAbortMigration,
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
 	})
 	require.ErrorIs(t, err, ErrInvalidCommand)
 
-	// CancelPreFreeze requires matching ExpectedTargetGroupID.
+	// CancelPreFreeze requires matching ExpectedTargetGroupID and non-zero ExpectedTargetGen.
 	_, err = t1.Apply(Command{
 		Type:                   CmdPartitionCancelPreFreeze,
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g3,
+		ExpectedTargetGen:      1,
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
+
+	_, err = t1.Apply(Command{
+		Type:                   CmdPartitionCancelPreFreeze,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
 	})
 	require.ErrorIs(t, err, ErrInvalidCommand)
 
@@ -555,9 +597,11 @@ func TestPartitionCancelPreFreezeAndFreezeSentGuard(t *testing.T) {
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
 	})
 	require.NoError(t, err)
 	require.NoError(t, tCanceled.ValidateInvariants())
+	require.Equal(t, uint64(1), tCanceled.NextTargetGen)
 	row, _ := tCanceled.Partition(pid)
 	require.Equal(t, g1, row.OwnerGroupID)
 	require.Equal(t, partition.OwnershipEpoch(1), row.OwnershipEpoch)
@@ -573,9 +617,65 @@ func TestPartitionCancelPreFreezeAndFreezeSentGuard(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrInvalidCommand)
 
-	// Same-epoch attempt fencing (P2-5): start a new migration G1 -> G3 at the
-	// same epoch 1 and verify stale MarkFreezeSent(G2) and CancelPreFreeze(G2)
-	// from the canceled G1 -> G2 attempt are rejected.
+	// P2-6 same-target cancel-and-retry fencing: restarting G1 -> G2 at the SAME
+	// epoch allocates strictly larger TargetGen=2 via Table.NextTargetGen so
+	// stale gen=1 MarkFreezeSent, CancelPreFreeze, and PublishOwner all fail closed!
+	tRetryG2, err := tCanceled.Apply(Command{
+		Type:                   CmdPartitionStartMigration,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+		TargetGroupID:          g2,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), tRetryG2.NextTargetGen)
+	require.Equal(t, uint64(2), tRetryG2.Partitions[pid].Migration.TargetGen)
+
+	_, err = tRetryG2.Apply(Command{
+		Type:                   CmdPartitionMarkFreezeSent,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1, // stale gen=1!
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
+
+	_, err = tRetryG2.Apply(Command{
+		Type:                   CmdPartitionCancelPreFreeze,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1, // stale gen=1!
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
+
+	tRetryG2Frozen, err := tRetryG2.Apply(Command{
+		Type:                   CmdPartitionMarkFreezeSent,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      2,
+	})
+	require.NoError(t, err)
+
+	_, err = tRetryG2Frozen.Apply(Command{
+		Type:                   CmdPartitionPublishOwner,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1, // stale gen=1!
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
+
+	_, err = tRetryG2Frozen.Apply(Command{
+		Type:                   CmdPartitionAbortMigration,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1, // stale gen=1!
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
+
+	// Same-epoch attempt fencing across different targets: start G1 -> G3 from tCanceled (gen=2).
 	tG3, err := tCanceled.Apply(Command{
 		Type:                   CmdPartitionStartMigration,
 		PartitionID:            pid,
@@ -583,12 +683,14 @@ func TestPartitionCancelPreFreezeAndFreezeSentGuard(t *testing.T) {
 		TargetGroupID:          g3,
 	})
 	require.NoError(t, err)
+	require.Equal(t, uint64(2), tG3.Partitions[pid].Migration.TargetGen)
 
 	_, err = tG3.Apply(Command{
 		Type:                   CmdPartitionMarkFreezeSent,
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
 	})
 	require.ErrorIs(t, err, ErrInvalidCommand)
 
@@ -597,15 +699,17 @@ func TestPartitionCancelPreFreezeAndFreezeSentGuard(t *testing.T) {
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
 	})
 	require.ErrorIs(t, err, ErrInvalidCommand)
 
-	// MarkFreezeSent with matching target G3 succeeds.
+	// MarkFreezeSent with matching target G3 and gen=2 succeeds.
 	tFrozen, err := tG3.Apply(Command{
 		Type:                   CmdPartitionMarkFreezeSent,
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g3,
+		ExpectedTargetGen:      2,
 	})
 	require.NoError(t, err)
 
@@ -616,6 +720,7 @@ func TestPartitionCancelPreFreezeAndFreezeSentGuard(t *testing.T) {
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g3,
+		ExpectedTargetGen:      2,
 	})
 	require.ErrorIs(t, err, ErrInvalidCommand)
 }
@@ -637,14 +742,35 @@ func TestPartitionAbortMigrationAndZombiePublishRejection(t *testing.T) {
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
 	})
 	require.NoError(t, err)
+
+	// AbortMigration requires non-zero matching ExpectedTargetGen and rejects
+	// mismatched ExpectedTargetGroupID when specified.
+	_, err = t2.Apply(Command{
+		Type:                   CmdPartitionAbortMigration,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
+
+	_, err = t2.Apply(Command{
+		Type:                   CmdPartitionAbortMigration,
+		PartitionID:            pid,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g3,
+		ExpectedTargetGen:      1,
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
 
 	// AbortMigration bumps OwnershipEpoch (1 -> 2), clears TargetGroupID, sets Aborting = true.
 	tAborted, err := t2.Apply(Command{
 		Type:                   CmdPartitionAbortMigration,
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
 	})
 	require.NoError(t, err)
 	require.NoError(t, tAborted.ValidateInvariants())
@@ -756,6 +882,7 @@ func TestPartitionRetargetPostFreezeAndDoubleRetargetABAFencing(t *testing.T) {
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
 	})
 	require.NoError(t, err)
 
@@ -932,6 +1059,7 @@ func TestPartitionRecoverDeadDest(t *testing.T) {
 		PartitionID:            pid,
 		ExpectedOwnershipEpoch: 1,
 		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
 	})
 	require.NoError(t, err)
 
@@ -1142,6 +1270,7 @@ func TestPartitionCloneAndRouteIsolationAndJSONFrameSize(t *testing.T) {
 					PartitionID:            pid,
 					ExpectedOwnershipEpoch: 1,
 					ExpectedTargetGroupID:  g2,
+					ExpectedTargetGen:      1,
 				})
 				require.NoError(t, err)
 
@@ -1169,6 +1298,7 @@ func TestPartitionCloneAndRouteIsolationAndJSONFrameSize(t *testing.T) {
 				// Scatter every partition round-robin across groups (maximizing KVSlots RLE
 				// run fragmentation to numParts runs) and mark all partitions migrating.
 				scattered := tbl.Clone()
+				scattered.NextTargetGen = 2
 				for i := range numParts {
 					pid := partition.PartitionID(i + 1)
 					owner := groups[i%len(groups)]
@@ -1315,6 +1445,7 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 			PartitionID:            pid,
 			ExpectedOwnershipEpoch: math.MaxUint64 - 2,
 			ExpectedTargetGroupID:  g2,
+			ExpectedTargetGen:      1,
 		})
 		require.NoError(t, err)
 		h3, err := h2.Apply(Command{
@@ -1335,6 +1466,7 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 
 		// Defense-in-depth overflow guards on PublishOwner, AbortMigration, RecoverDeadDest, Retarget.
 		maxEp := base.Clone()
+		maxEp.NextTargetGen = math.MaxUint64
 		r = maxEp.Partitions[pid]
 		r.OwnershipEpoch = math.MaxUint64
 		r.Migration = &PartitionMigration{SrcGroupID: g1, TargetGroupID: g2, TargetGen: math.MaxUint64, FreezeSent: true}
@@ -1363,6 +1495,8 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 			Type:                   CmdPartitionAbortMigration,
 			PartitionID:            pid,
 			ExpectedOwnershipEpoch: math.MaxUint64,
+			ExpectedTargetGroupID:  g2,
+			ExpectedTargetGen:      math.MaxUint64,
 		})
 		require.ErrorIs(t, err, ErrInvalidCommand)
 
@@ -1437,6 +1571,7 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 			{
 				name: "migration_zero_target_gen",
 				mutate: func(tbl *Table) {
+					tbl.NextTargetGen = 1
 					r := tbl.Partitions[pid]
 					r.Migration = &PartitionMigration{SrcGroupID: g1, TargetGroupID: g2, TargetGen: 0}
 					tbl.Partitions[pid] = r
@@ -1444,8 +1579,29 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 				errSub: "invalid TargetGen 0",
 			},
 			{
+				name: "migration_target_gen_exceeds_table_next_target_gen",
+				mutate: func(tbl *Table) {
+					tbl.NextTargetGen = 1
+					r := tbl.Partitions[pid]
+					r.Migration = &PartitionMigration{SrcGroupID: g1, TargetGroupID: g2, TargetGen: 2}
+					tbl.Partitions[pid] = r
+				},
+				errSub: "exceeds table NextTargetGen",
+			},
+			{
+				name: "migration_snap_seq_exceeds_frozen_at_seq",
+				mutate: func(tbl *Table) {
+					tbl.NextTargetGen = 1
+					r := tbl.Partitions[pid]
+					r.Migration = &PartitionMigration{SrcGroupID: g1, TargetGroupID: g2, TargetGen: 1, FreezeSent: true, FrozenAtSeq: 5, SnapSeq: 6}
+					tbl.Partitions[pid] = r
+				},
+				errSub: "exceeds frozen_at_seq",
+			},
+			{
 				name: "migration_target_equals_src",
 				mutate: func(tbl *Table) {
+					tbl.NextTargetGen = 1
 					r := tbl.Partitions[pid]
 					r.Migration = &PartitionMigration{SrcGroupID: g1, TargetGroupID: g1, TargetGen: 1}
 					tbl.Partitions[pid] = r
@@ -1455,6 +1611,7 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 			{
 				name: "aborting_with_target",
 				mutate: func(tbl *Table) {
+					tbl.NextTargetGen = 1
 					r := tbl.Partitions[pid]
 					r.Migration = &PartitionMigration{SrcGroupID: g1, TargetGroupID: g2, TargetGen: 1, FreezeSent: true, Aborting: true}
 					tbl.Partitions[pid] = r
@@ -1464,6 +1621,7 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 			{
 				name: "aborting_without_freeze_sent",
 				mutate: func(tbl *Table) {
+					tbl.NextTargetGen = 1
 					r := tbl.Partitions[pid]
 					r.Migration = &PartitionMigration{SrcGroupID: g1, TargetGen: 1, FreezeSent: false, Aborting: true}
 					tbl.Partitions[pid] = r
@@ -1473,6 +1631,7 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 			{
 				name: "aborting_unactivated",
 				mutate: func(tbl *Table) {
+					tbl.NextTargetGen = 1
 					r := tbl.Partitions[pid]
 					r.OwnerActivated = false
 					r.Migration = &PartitionMigration{SrcGroupID: g1, TargetGen: 1, FreezeSent: true, Aborting: true}
@@ -1483,6 +1642,7 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 			{
 				name: "published_without_freeze_sent",
 				mutate: func(tbl *Table) {
+					tbl.NextTargetGen = 1
 					r := tbl.Partitions[pid]
 					r.OwnerGroupID = g2
 					r.OwnerActivated = false
@@ -1542,5 +1702,36 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 		require.NotEqual(t, string(raw), noKVSlots)
 		_, err = DecodeTable([]byte(noKVSlots))
 		require.ErrorContains(t, err, "kv slot table has 0 slots")
+	})
+
+	t.Run("queue_shard_id_capped_at_legacy_lease_limit", func(t *testing.T) {
+		tbl, err := NewTable().Apply(Command{
+			Type:         CmdInit,
+			Nodes:        partitionTestNodes(),
+			RF:           2,
+			NumRunShards: 1,
+		})
+		require.NoError(t, err)
+
+		// MaxLegacyLeaseShardID (0xFFFF) succeeds.
+		atMax := tbl.Clone()
+		atMax.NextShardID = uint32(stqueue.MaxLegacyLeaseShardID)
+		okTbl, err := atMax.Apply(Command{
+			Type:      CmdAddShards,
+			Count:     1,
+			ShardKind: ShardKindQueue,
+		})
+		require.NoError(t, err)
+		require.NoError(t, okTbl.ValidateInvariants())
+
+		// MaxLegacyLeaseShardID + 1 is rejected fail-closed with ErrInvalidCommand.
+		overMax := tbl.Clone()
+		overMax.NextShardID = uint32(stqueue.MaxLegacyLeaseShardID) + 1
+		_, err = overMax.Apply(Command{
+			Type:      CmdAddShards,
+			Count:     1,
+			ShardKind: ShardKindQueue,
+		})
+		require.ErrorIs(t, err, ErrInvalidCommand)
 	})
 }

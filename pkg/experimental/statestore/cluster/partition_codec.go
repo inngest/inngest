@@ -68,15 +68,41 @@ func getBoundedString(r *binReader, maxLen uint32, field string) (string, error)
 	return s, nil
 }
 
+func putBoundedBytes(w *binWriter, b []byte, maxLen uint32, field string) {
+	if uint64(len(b)) > uint64(maxLen) {
+		panic(fmt.Sprintf("cluster: partition codec: %s length %d exceeds max %d", field, len(b), maxLen))
+	}
+	w.putBytes(b)
+}
+
+func clampWireErrMsg(msg string) string {
+	if uint64(len(msg)) > uint64(MaxPartWireErrMsgBytes) {
+		return msg[:MaxPartWireErrMsgBytes]
+	}
+	return msg
+}
+
 func putPartWireError(w *binWriter, pe PartWireError) {
+	if pe.Code == PartErrWire && pe.Wire.Code == WireErrNone {
+		// Never emit an undecodable PartErrWire(WireErrNone) frame.
+		pe = PartWireError{
+			Code: PartErrGeneric,
+			Msg:  "cluster: malformed remote partition wire error",
+		}
+	}
 	w.putUint16(uint16(pe.Code))
 	switch pe.Code {
 	case PartErrNone:
 		return
 	case PartErrWire:
-		w.putWireError(pe.Wire)
+		we := pe.Wire
+		we.Msg = clampWireErrMsg(we.Msg)
+		if uint64(len(we.Data)) > uint64(MaxPartWireErrDataBytes) {
+			panic(fmt.Sprintf("cluster: partition codec: wire_err.data length %d exceeds max %d", len(we.Data), MaxPartWireErrDataBytes))
+		}
+		w.putWireError(we)
 	default:
-		w.putString(pe.Msg)
+		w.putString(clampWireErrMsg(pe.Msg))
 	}
 }
 
@@ -135,10 +161,13 @@ func partWireErrorSizeHint(pe PartWireError) int {
 }
 
 func putPartSnapEntries(w *binWriter, entries []PartSnapEntry) {
+	if uint64(len(entries)) > uint64(MaxPartSnapEntries) {
+		panic(fmt.Sprintf("cluster: partition codec: snap entry count %d exceeds max %d", len(entries), MaxPartSnapEntries))
+	}
 	w.putUint32(uint32(len(entries)))
 	for i := range entries {
-		w.putBytes(entries[i].Key)
-		w.putBytes(entries[i].Value)
+		putBoundedBytes(w, entries[i].Key, MaxPartBytesField, "snap_entry.key")
+		putBoundedBytes(w, entries[i].Value, MaxPartBytesField, "snap_entry.value")
 	}
 }
 
@@ -170,11 +199,14 @@ func getPartSnapEntries(r *binReader) ([]PartSnapEntry, error) {
 }
 
 func putPartTailBatches(w *binWriter, batches []PartTailBatch) {
+	if uint64(len(batches)) > uint64(MaxPartTailBatches) {
+		panic(fmt.Sprintf("cluster: partition codec: tail batch count %d exceeds max %d", len(batches), MaxPartTailBatches))
+	}
 	w.putUint32(uint32(len(batches)))
 	for i := range batches {
 		w.putUint64(uint64(batches[i].FirstSeq))
 		w.putUint32(batches[i].BatchCount)
-		w.putBytes(batches[i].Payload)
+		putBoundedBytes(w, batches[i].Payload, MaxPartBytesField, "tail_batch.payload")
 	}
 }
 
@@ -222,7 +254,7 @@ func EncodePartSnapReadReq(m PartSnapReadReq) []byte {
 	w.putUint64(uint64(m.PartitionID))
 	w.putUint64(uint64(m.OwnershipEpoch))
 	w.putUint64(m.SnapID)
-	w.putBytes(m.Cursor)
+	putBoundedBytes(&w, m.Cursor, MaxPartCursorBytes, "snap_read.cursor")
 	w.putUint32(m.MaxBytes)
 	return w.buf
 }
@@ -271,7 +303,7 @@ func EncodePartSnapReadResp(m PartSnapReadResp) []byte {
 	w.putUint64(uint64(m.SnapSeq))
 	w.putUint64(uint64(m.OwnershipEpoch))
 	putPartSnapEntries(&w, m.Entries)
-	w.putBytes(m.NextCursor)
+	putBoundedBytes(&w, m.NextCursor, MaxPartCursorBytes, "snap_read.next_cursor")
 	w.putBool(m.Done)
 	putPartWireError(&w, m.Err)
 	return w.buf
@@ -317,7 +349,7 @@ func DecodePartSnapReadResp(b []byte) (PartSnapReadResp, error) {
 
 // EncodePartSnapInstallReq encodes m into compact binary wire form.
 func EncodePartSnapInstallReq(m PartSnapInstallReq) []byte {
-	hint := 41
+	hint := 49
 	for i := range m.Entries {
 		hint += 8 + len(m.Entries[i].Key) + len(m.Entries[i].Value)
 	}
@@ -329,6 +361,7 @@ func EncodePartSnapInstallReq(m PartSnapInstallReq) []byte {
 	w.putUint64(uint64(m.SnapSeq))
 	putPartSnapEntries(&w, m.Entries)
 	w.putBool(m.Final)
+	w.putUint64(m.TargetGen)
 	return w.buf
 }
 
@@ -362,6 +395,9 @@ func DecodePartSnapInstallReq(b []byte) (PartSnapInstallReq, error) {
 		return m, err
 	}
 	if m.Final, err = getStrictBool(&r); err != nil {
+		return m, err
+	}
+	if m.TargetGen, err = r.getUint64(); err != nil {
 		return m, err
 	}
 	if err := r.checkExact(); err != nil {
@@ -495,7 +531,7 @@ func DecodePartTailFetchResp(b []byte) (PartTailFetchResp, error) {
 
 // EncodePartTailInstallReq encodes m into compact binary wire form.
 func EncodePartTailInstallReq(m PartTailInstallReq) []byte {
-	hint := 24
+	hint := 32
 	for i := range m.Batches {
 		hint += 16 + len(m.Batches[i].Payload)
 	}
@@ -504,6 +540,7 @@ func EncodePartTailInstallReq(m PartTailInstallReq) []byte {
 	w.putUint64(uint64(m.PartitionID))
 	w.putUint64(uint64(m.ExpectedEpoch))
 	putPartTailBatches(&w, m.Batches)
+	w.putUint64(m.TargetGen)
 	return w.buf
 }
 
@@ -526,6 +563,9 @@ func DecodePartTailInstallReq(b []byte) (PartTailInstallReq, error) {
 	}
 	m.ExpectedEpoch = partition.OwnershipEpoch(ep)
 	if m.Batches, err = getPartTailBatches(&r); err != nil {
+		return m, err
+	}
+	if m.TargetGen, err = r.getUint64(); err != nil {
 		return m, err
 	}
 	if err := r.checkExact(); err != nil {
@@ -721,11 +761,12 @@ func DecodePartStatusResp(b []byte) (PartStatusResp, error) {
 
 // EncodePartActivateReq encodes m into compact binary wire form.
 func EncodePartActivateReq(m PartActivateReq) []byte {
-	w := newBinWriter(28)
+	w := newBinWriter(36)
 	w.putUint32(m.GroupID)
 	w.putUint64(uint64(m.PartitionID))
 	w.putUint64(uint64(m.Epoch))
 	w.putUint64(uint64(m.ExpectedSeq))
+	w.putUint64(m.TargetGen)
 	return w.buf
 }
 
@@ -752,6 +793,9 @@ func DecodePartActivateReq(b []byte) (PartActivateReq, error) {
 		return m, err
 	}
 	m.ExpectedSeq = partition.PartitionSeq(seq)
+	if m.TargetGen, err = r.getUint64(); err != nil {
+		return m, err
+	}
 	if err := r.checkExact(); err != nil {
 		return m, err
 	}
@@ -853,10 +897,13 @@ func DecodePartUnfreezeResp(b []byte) (PartUnfreezeResp, error) {
 
 // EncodePartReclaimReq encodes m into compact binary wire form.
 func EncodePartReclaimReq(m PartReclaimReq) []byte {
-	w := newBinWriter(20)
+	w := newBinWriter(44)
 	w.putUint32(m.GroupID)
 	w.putUint64(uint64(m.PartitionID))
 	w.putUint64(uint64(m.ReclaimBelowEpoch))
+	w.putUint64(m.TargetGen)
+	w.putUint64(uint64(m.ExpectedLocalEpoch))
+	w.putUint64(uint64(m.ExpectedSnapEpoch))
 	return w.buf
 }
 
@@ -878,6 +925,19 @@ func DecodePartReclaimReq(b []byte) (PartReclaimReq, error) {
 		return m, err
 	}
 	m.ReclaimBelowEpoch = partition.OwnershipEpoch(belowEp)
+	if m.TargetGen, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	expLocalEp, err := r.getUint64()
+	if err != nil {
+		return m, err
+	}
+	m.ExpectedLocalEpoch = partition.OwnershipEpoch(expLocalEp)
+	expSnapEp, err := r.getUint64()
+	if err != nil {
+		return m, err
+	}
+	m.ExpectedSnapEpoch = partition.OwnershipEpoch(expSnapEp)
 	if err := r.checkExact(); err != nil {
 		return m, err
 	}

@@ -251,7 +251,8 @@ func TestPartitionCodecRoundTripAndMalformed(t *testing.T) {
 					{Key: []byte("a"), Value: []byte("1")},
 					{Key: []byte("b"), Value: []byte("2")},
 				},
-				Final: true,
+				Final:     true,
+				TargetGen: 9,
 			},
 		} {
 			enc := EncodePartSnapInstallReq(in)
@@ -320,6 +321,7 @@ func TestPartitionCodecRoundTripAndMalformed(t *testing.T) {
 				Batches: []PartTailBatch{
 					{FirstSeq: 20, BatchCount: 3, Payload: []byte{1, 2, 3, 4}},
 				},
+				TargetGen: 11,
 			},
 		} {
 			enc := EncodePartTailInstallReq(in)
@@ -408,7 +410,7 @@ func TestPartitionCodecRoundTripAndMalformed(t *testing.T) {
 	t.Run("PartActivateReq", func(t *testing.T) {
 		for _, in := range []PartActivateReq{
 			{},
-			{GroupID: 2, PartitionID: 3, Epoch: 6, ExpectedSeq: 500},
+			{GroupID: 2, PartitionID: 3, Epoch: 6, ExpectedSeq: 500, TargetGen: 14},
 		} {
 			enc := EncodePartActivateReq(in)
 			out, err := DecodePartActivateReq(enc)
@@ -460,7 +462,14 @@ func TestPartitionCodecRoundTripAndMalformed(t *testing.T) {
 	t.Run("PartReclaimReq", func(t *testing.T) {
 		for _, in := range []PartReclaimReq{
 			{},
-			{GroupID: 1, PartitionID: 11, ReclaimBelowEpoch: 3},
+			{
+				GroupID:            1,
+				PartitionID:        11,
+				ReclaimBelowEpoch:  3,
+				TargetGen:          15,
+				ExpectedLocalEpoch: 2,
+				ExpectedSnapEpoch:  1,
+			},
 		} {
 			enc := EncodePartReclaimReq(in)
 			out, err := DecodePartReclaimReq(enc)
@@ -551,5 +560,30 @@ func TestPartitionCodecCorruptLengthBoundsAndBools(t *testing.T) {
 		pe := PartWireError{Code: PartErrWire, Wire: WireError{Code: WireErrNone}}
 		require.False(t, pe.OK())
 		require.Error(t, pe.Err())
+
+		// Encoder converts malformed PartErrWire(WireErrNone) to decodable PartErrGeneric.
+		enc := EncodePartActivateResp(PartActivateResp{Err: pe})
+		dec, err := DecodePartActivateResp(enc)
+		require.NoError(t, err)
+		require.Equal(t, PartErrGeneric, dec.Err.Code)
+		require.Error(t, dec.Err.Err())
+	})
+
+	t.Run("encoder_enforces_decoder_bounds", func(t *testing.T) {
+		require.Panics(t, func() {
+			_ = EncodePartSnapReadReq(PartSnapReadReq{Cursor: make([]byte, MaxPartCursorBytes+1)})
+		})
+
+		// Oversized error messages are clamped safely to MaxPartWireErrMsgBytes.
+		hugeMsg := make([]byte, MaxPartWireErrMsgBytes+512)
+		for i := range hugeMsg {
+			hugeMsg[i] = 'x'
+		}
+		enc := EncodePartReclaimResp(PartReclaimResp{
+			Err: PartWireError{Code: PartErrGeneric, Msg: string(hugeMsg)},
+		})
+		dec, err := DecodePartReclaimResp(enc)
+		require.NoError(t, err)
+		require.Len(t, dec.Err.Msg, int(MaxPartWireErrMsgBytes))
 	})
 }

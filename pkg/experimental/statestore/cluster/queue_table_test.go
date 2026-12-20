@@ -271,13 +271,13 @@ func TestQueueTableValidateInvariantsShardIDLimit(t *testing.T) {
 		return tbl
 	}
 
-	// Maximum 20-bit shard ID (2^20 - 1) is valid.
-	validMax := makeTableWithQueueID((1 << 20) - 1)
+	// Maximum legacy 16-bit shard ID (2^16 - 1) is valid (keeps bits [63:60] disjoint from v2 tags).
+	validMax := makeTableWithQueueID((1 << 16) - 1)
 	require.NoError(t, validMax.ValidateInvariants())
 
-	// 2^20 overflows the 20-bit LeaseToken prefix and must be rejected.
-	overflow := makeTableWithQueueID(1 << 20)
-	require.ErrorContains(t, overflow.ValidateInvariants(), "20-bit lease token limit")
+	// 2^16 exceeds the legacy LeaseToken shard ID limit and must be rejected.
+	overflow := makeTableWithQueueID(1 << 16)
+	require.ErrorContains(t, overflow.ValidateInvariants(), "legacy lease token limit")
 
 	// Empty QueueShardIDs with populated QueueSlots must be rejected.
 	danglingSlots := base.Clone()

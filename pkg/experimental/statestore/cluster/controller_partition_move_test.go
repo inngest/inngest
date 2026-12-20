@@ -622,6 +622,12 @@ func (c *fakePartitionMoveCluster) ReclaimPartition(_ context.Context, groupID u
 	if ps.localEpoch >= req.ReclaimBelowEpoch {
 		return roundTripCodec(c.t, PartReclaimResp{Err: EncodePartError(ErrPartStaleEpoch)}, EncodePartReclaimResp, DecodePartReclaimResp), nil
 	}
+	if req.ExpectedLocalEpoch.Valid() && ps.localEpoch != req.ExpectedLocalEpoch {
+		return roundTripCodec(c.t, PartReclaimResp{Err: EncodePartError(ErrPartStaleEpoch)}, EncodePartReclaimResp, DecodePartReclaimResp), nil
+	}
+	if req.ExpectedSnapEpoch.Valid() && ps.snapEpoch != req.ExpectedSnapEpoch {
+		return roundTripCodec(c.t, PartReclaimResp{Err: EncodePartError(ErrPartStaleEpoch)}, EncodePartReclaimResp, DecodePartReclaimResp), nil
+	}
 	ps.reclaimed = true
 	ps.active = false
 	ps.frozen = false
@@ -877,7 +883,10 @@ func TestControllerPartitionMovePostFreezeTargetDeathRetargetWithFrozenTail(t *t
 		require.NoError(t, err)
 	}
 
-	orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+	orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{
+		FreezeOnlyWhenZeroLag: true,
+		AllowFrozenRetarget:   true,
+	})
 	ctx := context.Background()
 
 	_, err := orch.StartMove(ctx, 1, partID, g2)
@@ -1000,7 +1009,10 @@ func TestControllerPartitionMoveDoubleRetargetABAFencesZombiePublish(t *testing.
 	_, err := cl.Write(g1, partID, "aba-k1", "v1")
 	require.NoError(t, err)
 
-	orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+	orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{
+		FreezeOnlyWhenZeroLag: true,
+		AllowFrozenRetarget:   true,
+	})
 	ctx := context.Background()
 
 	_, err = orch.StartMove(ctx, 1, partID, g2)
@@ -1391,24 +1403,25 @@ func TestControllerPartitionMoveStep6RejectsStaleTargetDurableSeqAndSnapEpoch(t 
 		}
 	}
 
-	// Simulate corrupt/regressed DurableSeq on g2 (< authoritative frozen seq 3 on g1).
+	// Simulate corrupt/regressed DurableSeq on g2 (< durable CP FrozenAtSeq 3):
+	// target MUST NOT activate, and P1-2 rolls back cleanly via RecoverDeadDest!
 	cl.mu.Lock()
 	cl.parts[g2][partID].durableSeq = 1
 	cl.mu.Unlock()
 
-	_, err = orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
-	require.ErrorIs(t, err, ErrPartSeqGap)
+	done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+	require.NoError(t, err)
+	require.False(t, done)
 	require.Equal(t, 0, cl.activateCalls, "must never activate destination missing frozen writes")
 
-	// Restore DurableSeq=3, corrupt SnapEpoch=0 -> must still reject!
-	cl.mu.Lock()
-	cl.parts[g2][partID].durableSeq = 3
-	cl.parts[g2][partID].snapEpoch = 0
-	cl.mu.Unlock()
+	row, _ := cl.coord.Table().Partition(partID)
+	require.Equal(t, g1, row.OwnerGroupID)
+	require.Equal(t, partition.OwnershipEpoch(3), row.OwnershipEpoch)
+	require.NotNil(t, row.Migration)
+	require.True(t, row.Migration.Aborting)
 
-	_, err = orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
-	require.ErrorIs(t, err, ErrPartSeqGap)
-	require.Equal(t, 0, cl.activateCalls)
+	runMoveToCompletion(t, orch, cl.coord, partID, 10)
+	cl.assertOwnerMatchesOracle(partID)
 
 	// targetNeedsSnapshot must also treat SnapEpoch==0 as needing a fresh snapshot.
 	require.True(t, targetNeedsSnapshot(PartStatusResp{SnapInstalled: true, SnapEpoch: 0}, false, 1))
@@ -1492,7 +1505,7 @@ func TestControllerPartitionMoveTransferSnapshotProgressGuards(t *testing.T) {
 				Done:           false,
 			},
 		}, cl, PartitionMoveConfig{})
-		err := orch.transferSnapshot(context.Background(), g1, g2, partID, 1)
+		err := orch.transferSnapshot(context.Background(), g1, g2, partID, 1, 1)
 		require.ErrorIs(t, err, ErrInvalidMessage)
 	})
 
@@ -1508,7 +1521,7 @@ func TestControllerPartitionMoveTransferSnapshotProgressGuards(t *testing.T) {
 				Done:           false,
 			},
 		}, cl, PartitionMoveConfig{})
-		err := orch.transferSnapshot(context.Background(), g1, g2, partID, 1)
+		err := orch.transferSnapshot(context.Background(), g1, g2, partID, 1, 1)
 		require.ErrorIs(t, err, ErrCatchupStalled)
 	})
 }
@@ -1611,10 +1624,13 @@ func TestControllerPartitionMoveReclaimsHealedStaleActiveTargetAfterRecoverDeadD
 
 	t.Run("post_freeze_retarget_to_healed_g2", func(t *testing.T) {
 		cl, partID, g1, g2, g3 := setupRecoverDeadDestWithHealedStaleActiveG2(t)
-		orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+		orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{
+			FreezeOnlyWhenZeroLag: true,
+			AllowFrozenRetarget:   true,
+		})
 		ctx := context.Background()
 
-		// Start G1 -> G3 at epoch 3 and advance until G1 is durably frozen.
+		// Start G1 -> G3 at epoch 3 (TargetGen=2) and advance until G1 is durably frozen.
 		_, err := orch.StartMove(ctx, 2, partID, g3)
 		require.NoError(t, err)
 		for {
@@ -1628,7 +1644,7 @@ func TestControllerPartitionMoveReclaimsHealedStaleActiveTargetAfterRecoverDeadD
 			}
 		}
 
-		// Kill G3 post-freeze -> Retarget picks healed G2 (still Active=true, LocalEpoch=2)!
+		// Kill G3 post-freeze -> Retarget picks healed G2 (still Active=true, LocalEpoch=2), TargetGen=3!
 		cl.setGroupAlive(g3, false)
 		done, err := orch.StepPartitionMove(ctx, 2, cl.coord.Table(), partID)
 		require.NoError(t, err)
@@ -1636,7 +1652,7 @@ func TestControllerPartitionMoveReclaimsHealedStaleActiveTargetAfterRecoverDeadD
 		row, _ := cl.coord.Table().Partition(partID)
 		require.NotNil(t, row.Migration)
 		require.Equal(t, g2, row.Migration.TargetGroupID)
-		require.Equal(t, uint64(2), row.Migration.TargetGen)
+		require.Equal(t, uint64(3), row.Migration.TargetGen)
 
 		// Next step in stepPostFreeze reclaims stale G2 (epoch 2 < 3) instead of wedging frozen G1!
 		reclaimsBefore := cl.reclaimCalls
@@ -1715,15 +1731,369 @@ func TestControllerPartitionMoveStep6FutureEpochAndReclaimedGuards(t *testing.T)
 	require.Equal(t, 0, cl.activateCalls)
 
 	// Corrupt state Active=true && Reclaimed=true at exact CP epoch (2) must NOT
-	// propose CmdPartitionAckActivated.
+	// propose CmdPartitionAckActivated; P1-2 rolls back cleanly via RecoverDeadDest.
 	cl.mu.Lock()
 	cl.parts[g2][partID].localEpoch = 2
 	cl.parts[g2][partID].active = true
 	cl.parts[g2][partID].reclaimed = true
 	cl.mu.Unlock()
 
+	done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+	require.NoError(t, err)
+	require.False(t, done)
+	require.Equal(t, 0, cl.activateCalls)
+	row, _ := cl.coord.Table().Partition(partID)
+	require.Equal(t, g1, row.OwnerGroupID)
+	require.Equal(t, partition.OwnershipEpoch(3), row.OwnershipEpoch)
+	require.True(t, row.Migration.Aborting)
+}
+
+// P1-1 regression: Source is down for 1 tick in Step 6 while a late snapshot
+// chunk at a lower seq arrived on target. Because Step 6 uses durable CP
+// PartitionMigration.FrozenAtSeq (NEVER falling back to target DurableSeq),
+// target MUST NOT activate at the lower seq; once source recovers, rollback via
+// RecoverDeadDest preserves every committed write.
+func TestControllerPartitionMoveStep6SourceDownLateSnapshotDoesNotActivate(t *testing.T) {
+	cl := newFakePartitionMoveCluster(t, 3, 3)
+	groups := cl.kvGroupIDs()
+	g1, g2 := groups[0], groups[1]
+	partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+	for i := 1; i <= 5; i++ {
+		_, err := cl.Write(g1, partID, fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i))
+		require.NoError(t, err)
+	}
+
+	orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+	ctx := context.Background()
+	_, err := orch.StartMove(ctx, 1, partID, g2)
+	require.NoError(t, err)
+
+	// Advance to Step 5 PublishOwner (Owner=g2, Epoch=2, OwnerActivated=false, FrozenAtSeq=5).
+	for {
+		done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+		row, _ := cl.coord.Table().Partition(partID)
+		if row.OwnerGroupID == g2 && !row.OwnerActivated {
+			require.Equal(t, partition.PartitionSeq(5), row.Migration.FrozenAtSeq)
+			break
+		}
+	}
+
+	// Simulate: (1) source G1 temporarily down for 1 tick AND (2) a late snapshot
+	// chunk at a lower seq (2 < FrozenAtSeq=5) overwrote G2's staged copy!
+	cl.setGroupAlive(g1, false)
+	cl.mu.Lock()
+	cl.parts[g2][partID].durableSeq = 2
+	cl.parts[g2][partID].kv = map[string]string{"k1": "v1", "k2": "v2"}
+	cl.mu.Unlock()
+
+	// Tick 1: G1 is down; Step 6 MUST NOT fall back to G2's DurableSeq=2!
+	// It detects invalidCopy (2 != durable CP FrozenAtSeq 5) and waits for G1 to
+	// recover so RecoverDeadDest can roll back safely.
 	_, err = orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
-	require.ErrorIs(t, err, ErrPartSeqGap)
+	require.ErrorIs(t, err, ErrPeerUnavailable)
+	require.Equal(t, 0, cl.activateCalls, "target must NEVER activate at lower seq when source is down")
 	row, _ := cl.coord.Table().Partition(partID)
 	require.False(t, row.OwnerActivated)
+
+	// Tick 2: G1 comes back alive -> RecoverDeadDest rolls back to G1 at epoch 3,
+	// unfreezes G1, and completes abort with ALL 5 writes intact!
+	cl.setGroupAlive(g1, true)
+	runMoveToCompletion(t, orch, cl.coord, partID, 10)
+	row, _ = cl.coord.Table().Partition(partID)
+	require.Nil(t, row.Migration)
+	require.Equal(t, g1, row.OwnerGroupID)
+	require.Equal(t, partition.OwnershipEpoch(3), row.OwnershipEpoch)
+	cl.assertOwnerMatchesOracle(partID)
+}
+
+// P1-2 regression: Alive published target that lost its partition copy (returns
+// ErrPartNotFound) rolls back cleanly via RecoverDeadDest instead of wedging.
+func TestControllerPartitionMoveStep6AliveTargetLostCopyRollsBack(t *testing.T) {
+	cl := newFakePartitionMoveCluster(t, 3, 3)
+	groups := cl.kvGroupIDs()
+	g1, g2 := groups[0], groups[1]
+	partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+	for i := 1; i <= 3; i++ {
+		_, err := cl.Write(g1, partID, fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i))
+		require.NoError(t, err)
+	}
+
+	orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+	ctx := context.Background()
+	_, err := orch.StartMove(ctx, 1, partID, g2)
+	require.NoError(t, err)
+
+	for {
+		done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+		row, _ := cl.coord.Table().Partition(partID)
+		if row.OwnerGroupID == g2 && !row.OwnerActivated {
+			break
+		}
+	}
+
+	// G2 remains alive, but completely lost its local copy of partID!
+	cl.mu.Lock()
+	delete(cl.parts[g2], partID)
+	cl.mu.Unlock()
+
+	runMoveToCompletion(t, orch, cl.coord, partID, 10)
+	require.Equal(t, 0, cl.activateCalls)
+	row, _ := cl.coord.Table().Partition(partID)
+	require.Nil(t, row.Migration)
+	require.Equal(t, g1, row.OwnerGroupID)
+	require.Equal(t, partition.OwnershipEpoch(3), row.OwnershipEpoch)
+	_, err = cl.Write(g1, partID, "after-rollback", "ok")
+	require.NoError(t, err)
+	cl.assertOwnerMatchesOracle(partID)
+}
+
+// P2-6 & P2-8 regression: StartMove(G1->G2, gen=1) -> CancelPreFreeze ->
+// StartMove(G1->G2, gen=2) fences stale gen=1 MarkFreezeSent/PublishOwner, and
+// delayed ReclaimPartition with mismatched ExpectedLocalEpoch/ExpectedSnapEpoch
+// cannot wipe a fresh staging copy.
+func TestControllerPartitionMoveCancelPreFreezeSameTargetFencesStaleGenAndReclaim(t *testing.T) {
+	cl := newFakePartitionMoveCluster(t, 3, 3)
+	groups := cl.kvGroupIDs()
+	g1, g2 := groups[0], groups[1]
+	partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+	_, err := cl.Write(g1, partID, "k1", "v1")
+	require.NoError(t, err)
+
+	orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+	ctx := context.Background()
+
+	// Attempt 1: G1 -> G2 gets TargetGen=1.
+	_, err = orch.StartMove(ctx, 1, partID, g2)
+	require.NoError(t, err)
+	row, _ := cl.coord.Table().Partition(partID)
+	require.Equal(t, uint64(1), row.Migration.TargetGen)
+
+	// Target dies pre-freeze -> CancelPreFreeze.
+	cl.setGroupAlive(g2, false)
+	done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+	require.NoError(t, err)
+	require.True(t, done)
+
+	// Target heals -> Attempt 2 to SAME target G2 gets strictly larger TargetGen=2!
+	cl.setGroupAlive(g2, true)
+	_, err = orch.StartMove(ctx, 1, partID, g2)
+	require.NoError(t, err)
+	row, _ = cl.coord.Table().Partition(partID)
+	require.Equal(t, uint64(2), row.Migration.TargetGen)
+
+	// Stale MarkFreezeSent(gen=1) MUST fail closed!
+	_, err = cl.coord.Propose(ctx, Command{
+		Type:                   CmdPartitionMarkFreezeSent,
+		PartitionID:            partID,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
+
+	// Advance until FreezeSent=true (gen=2), then verify stale PublishOwner(gen=1) fails closed!
+	for {
+		done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+		row, _ = cl.coord.Table().Partition(partID)
+		if row.Migration != nil && row.Migration.FreezeSent {
+			break
+		}
+	}
+	_, err = cl.coord.Propose(ctx, Command{
+		Type:                   CmdPartitionPublishOwner,
+		PartitionID:            partID,
+		ExpectedOwnershipEpoch: 1,
+		ExpectedTargetGroupID:  g2,
+		ExpectedTargetGen:      1,
+		FrozenAtSeq:            1,
+	})
+	require.ErrorIs(t, err, ErrInvalidCommand)
+
+	// Delayed ReclaimPartition with mismatched ExpectedSnapEpoch cannot wipe G2's staged snapshot.
+	recResp, err := cl.ReclaimPartition(ctx, g2, PartReclaimReq{
+		GroupID:            g2,
+		PartitionID:        partID,
+		ReclaimBelowEpoch:  2,
+		TargetGen:          1,
+		ExpectedLocalEpoch: 0,
+		ExpectedSnapEpoch:  99, // mismatched!
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, recResp.Err.Err(), ErrPartStaleEpoch)
+
+	// Current orchestrator using gen=2 finishes cleanly!
+	runMoveToCompletion(t, orch, cl.coord, partID, 20)
+	cl.assertOwnerMatchesOracle(partID)
+}
+
+// P2-16 regression: If former SrcGroupID dies permanently during Step 7 after
+// OwnerActivated == true, Step 7 completes via CmdPartitionCompleteMigration so
+// future moves are never blocked; if former Src later heals and is targeted,
+// reclaimStaleTarget cleans it up safely before snapshot install.
+func TestControllerPartitionMoveStep7DeadSourceCompletesAndHealedReclaimsLater(t *testing.T) {
+	cl := newFakePartitionMoveCluster(t, 3, 3)
+	groups := cl.kvGroupIDs()
+	g1, g2, g3 := groups[0], groups[1], groups[2]
+	partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+	_, err := cl.Write(g1, partID, "k1", "v1")
+	require.NoError(t, err)
+
+	orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+	ctx := context.Background()
+	_, err = orch.StartMove(ctx, 1, partID, g2)
+	require.NoError(t, err)
+
+	// Advance until Step 6 OwnerActivated == true (before Step 7 Reclaim).
+	for {
+		done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+		row, _ := cl.coord.Table().Partition(partID)
+		if row.OwnerGroupID == g2 && row.OwnerActivated {
+			break
+		}
+	}
+
+	// Former source G1 dies permanently before Step 7 reclaim!
+	cl.setGroupAlive(g1, false)
+	done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+	require.NoError(t, err)
+	require.True(t, done, "dead former source in Step 7 must not block CompleteMigration")
+	require.Equal(t, 0, cl.reclaimCalls)
+
+	row, _ := cl.coord.Table().Partition(partID)
+	require.Nil(t, row.Migration)
+	require.Equal(t, g2, row.OwnerGroupID)
+	require.Equal(t, partition.OwnershipEpoch(2), row.OwnershipEpoch)
+
+	// Subsequent move G2 -> G3 proceeds unblocked while G1 is still dead!
+	_, err = cl.Write(g2, partID, "k2", "v2")
+	require.NoError(t, err)
+	_, err = orch.StartMove(ctx, 1, partID, g3)
+	require.NoError(t, err)
+	runMoveToCompletion(t, orch, cl.coord, partID, 20)
+	cl.assertOwnerMatchesOracle(partID)
+
+	// Later G1 heals (still frozen at stale epoch 1) and is targeted (G3 -> G1):
+	// reclaimStaleTarget cleans up stale G1 before snapshot install!
+	cl.setGroupAlive(g1, true)
+	_, err = cl.Write(g3, partID, "k3", "v3")
+	require.NoError(t, err)
+	_, err = orch.StartMove(ctx, 1, partID, g1)
+	require.NoError(t, err)
+	runMoveToCompletion(t, orch, cl.coord, partID, 20)
+
+	row, _ = cl.coord.Table().Partition(partID)
+	require.Nil(t, row.Migration)
+	require.Equal(t, g1, row.OwnerGroupID)
+	require.Equal(t, partition.OwnershipEpoch(4), row.OwnershipEpoch)
+	cl.assertOwnerMatchesOracle(partID)
+}
+
+// P2-17 regression: Default config (AllowFrozenRetarget=false) prefers
+// CmdPartitionAbortMigration over holding the source frozen across a cold
+// snapshot transfer when Target dies post-freeze, while still retargeting when
+// a replacement group already holds a warm snapshot at OwnershipEpoch.
+func TestControllerPartitionMovePostFreezePrefersAbortOverColdRetarget(t *testing.T) {
+	t.Run("cold_replacement_prefers_abort", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+		_, err := cl.Write(g1, partID, "k1", "v1")
+		require.NoError(t, err)
+
+		// Default AllowFrozenRetarget == false; g3 is alive and cold.
+		orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+		ctx := context.Background()
+		_, err = orch.StartMove(ctx, 1, partID, g2)
+		require.NoError(t, err)
+
+		for {
+			done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+			require.NoError(t, err)
+			require.False(t, done)
+			st, err := cl.PartitionStatus(ctx, g1, PartStatusReq{GroupID: g1, PartitionID: partID})
+			require.NoError(t, err)
+			if st.Frozen {
+				break
+			}
+		}
+
+		// Kill g2 post-freeze; g3 is alive but has no warm snapshot -> must AbortMigration!
+		cl.setGroupAlive(g2, false)
+		done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+
+		row, _ := cl.coord.Table().Partition(partID)
+		require.NotNil(t, row.Migration)
+		require.True(t, row.Migration.Aborting, "default config must prefer AbortMigration over cold frozen retarget")
+		require.Equal(t, partition.OwnershipEpoch(2), row.OwnershipEpoch)
+
+		runMoveToCompletion(t, orch, cl.coord, partID, 10)
+		_, err = cl.Write(g1, partID, "k2", "v2")
+		require.NoError(t, err)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("warm_replacement_retargets_under_default_config", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2, g3 := groups[0], groups[1], groups[2]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+		_, err := cl.Write(g1, partID, "k1", "v1")
+		require.NoError(t, err)
+
+		orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+		ctx := context.Background()
+		_, err = orch.StartMove(ctx, 1, partID, g2)
+		require.NoError(t, err)
+
+		for {
+			done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+			require.NoError(t, err)
+			require.False(t, done)
+			st, err := cl.PartitionStatus(ctx, g1, PartStatusReq{GroupID: g1, PartitionID: partID})
+			require.NoError(t, err)
+			if st.Frozen {
+				break
+			}
+		}
+
+		// Pre-warm g3 with a snapshot at epoch 1.
+		cl.mu.Lock()
+		ps3 := cl.getOrCreatePartLocked(g3, partID)
+		ps3.snapInstalled = true
+		ps3.snapEpoch = 1
+		ps3.durableSeq = 1
+		ps3.kv = map[string]string{"k1": "v1"}
+		cl.mu.Unlock()
+
+		// Kill g2 post-freeze -> warm g3 is retargeted immediately!
+		cl.setGroupAlive(g2, false)
+		done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+
+		row, _ := cl.coord.Table().Partition(partID)
+		require.NotNil(t, row.Migration)
+		require.False(t, row.Migration.Aborting)
+		require.Equal(t, g3, row.Migration.TargetGroupID)
+
+		runMoveToCompletion(t, orch, cl.coord, partID, 20)
+		cl.assertOwnerMatchesOracle(partID)
+	})
 }
