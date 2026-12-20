@@ -854,18 +854,18 @@ func (s *IdemStore) stagePrimaryKey(mk idemMapKey, token, gen uint64, payload []
 	if gen != s.rt.StageGen() || !st.ownsPrimaryGate(mk, token) {
 		return shard.Staged{}, shard.ErrFenced
 	}
-	stage := s.rt.StageWithHook
-	if bypassAdmission {
-		stage = s.rt.StageWithHookBypassAdmission
-	}
-	return stage(payload, func(id shard.RecordID) error {
+	hook := func(id shard.RecordID) error {
 		s.bindPrimaryKeyGateToLSN(mk, token, id.LSN)
 		if err := s.engAdapter.staging.AddStagedOwnedWithWaiter(id, payload); err != nil {
 			s.releaseKeyGateLSN(mk, id.LSN)
 			return err
 		}
 		return nil
-	})
+	}
+	if bypassAdmission {
+		return s.rt.StageWithHookBypassAdmission(payload, hook)
+	}
+	return s.rt.StageWithHook(payload, hook)
 }
 
 func (s *IdemStore) bindPrimaryKeyGateToLSN(mk idemMapKey, token, lsn uint64) {
