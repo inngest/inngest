@@ -77,10 +77,14 @@ func (a *devapi) addRoutes(AuthMiddleware func(http.Handler) http.Handler) {
 
 	a.Post("/dev/traces", a.OTLPTrace) // Intentionally outside the AuthMiddleware
 
+	// The dev UI loads its state from GET /dev without a signing key, so this
+	// endpoint stays outside the AuthMiddleware. Otherwise `inngest start
+	// --signing-key ...` returns an auth error to the UI and the dashboard
+	// fails to load. Info is read-only and already returns 404 in cloud mode.
+	a.Get("/dev", a.Info)
+
 	a.Group(func(r chi.Router) {
 		r.Use(AuthMiddleware)
-
-		r.Get("/dev", a.Info)
 
 		r.Post("/fn/register", a.Register)
 		// This allows tests to remove apps by URL

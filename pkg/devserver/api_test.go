@@ -1279,6 +1279,50 @@ func TestDevEndpoint_Returns404InCloudMode(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, w.Code)
 }
 
+// TestDevEndpoint_AccessibleWithSigningKey reproduces the dev UI failing to
+// load under `inngest start --signing-key ...` (issue #5200). The signing-key
+// middleware rejects unauthenticated requests, so GET /dev — which the UI polls
+// without a key — must stay outside the AuthMiddleware while mutating routes
+// such as /fn/register stay protected.
+func TestDevEndpoint_AccessibleWithSigningKey(t *testing.T) {
+	ds := newTestDevServer(t)
+	ds.Opts = StartOpts{
+		Config: config.Config{
+			ServerKind: headers.ServerKindDev,
+		},
+	}
+
+	// Stand in for SigningKeyMiddleware when a signing key is set: reject every
+	// request that reaches it, instead of calling next.
+	blockingAuth := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		})
+	}
+	api := NewDevAPI(ds, DevAPIOptions{AuthMiddleware: blockingAuth})
+
+	t.Run("GET /dev is reachable without a signing key", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/dev", nil)
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusOK, w.Code,
+			"the dev UI must load /dev without a signing key")
+
+		var info InfoResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &info))
+	})
+
+	t.Run("POST /fn/register still requires auth", func(t *testing.T) {
+		req := httptest.NewRequest("POST", "/fn/register", nil)
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, req)
+
+		require.Equal(t, http.StatusUnauthorized, w.Code,
+			"mutating routes must stay behind the signing-key middleware")
+	})
+}
+
 func TestRegister_URLDerivedAppKeepsFunctionVersionAcrossPlaceholderUpsert(t *testing.T) {
 	ctx := context.Background()
 
