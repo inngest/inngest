@@ -104,8 +104,8 @@ func TestIdemStoreGoMutants(t *testing.T) {
 			Edits: []idemMutantEdit{
 				{
 					RelPath: "cluster/idem_shard.go",
-					Anchor:  "\t\t\tif cur.runID != runID {\n\t\t\t\tst.mu.Unlock()\n\t\t\t\tnoOp = true\n\t\t\t\tnoOpLSN = cur.walLSN\n\t\t\t\tif noOpLSN == 0 {\n\t\t\t\t\tnoOpLSN = s.rt.CommittedLSN()\n\t\t\t\t}\n\t\t\t\treturn nil\n\t\t\t}",
-					Replace: "\t\t\tif false && cur.runID != runID {\n\t\t\t\tst.mu.Unlock()\n\t\t\t\tnoOp = true\n\t\t\t\tnoOpLSN = cur.walLSN\n\t\t\t\tif noOpLSN == 0 {\n\t\t\t\t\tnoOpLSN = s.rt.CommittedLSN()\n\t\t\t\t}\n\t\t\t\treturn nil\n\t\t\t}",
+					Anchor:  "\t\t\tif cur.runID != runID {\n\t\t\t\tunlock()\n\t\t\t\tnoOp = true\n\t\t\t\tnoOpLSN = cur.walLSN\n\t\t\t\tif noOpLSN == 0 {\n\t\t\t\t\tnoOpLSN = s.rt.CommittedLSN()\n\t\t\t\t}\n\t\t\t\treturn nil\n\t\t\t}",
+					Replace: "\t\t\tif false && cur.runID != runID {\n\t\t\t\tunlock()\n\t\t\t\tnoOp = true\n\t\t\t\tnoOpLSN = cur.walLSN\n\t\t\t\tif noOpLSN == 0 {\n\t\t\t\t\tnoOpLSN = s.rt.CommittedLSN()\n\t\t\t\t}\n\t\t\t\treturn nil\n\t\t\t}",
 				},
 			},
 			TargetTest: "^TestIdemAdversarialTombstoneNeverExtendsExpiryAndRejectsWrongOwner/memory$",
@@ -120,8 +120,13 @@ func TestIdemStoreGoMutants(t *testing.T) {
 				},
 				{
 					RelPath: "cluster/idem_shard.go",
-					Anchor:  "\t\tif errors.Is(err, shard.ErrNeedsCatchup) && !s.rt.CommitTracking() && !s.rt.Installing() && !s.rt.Wiping() && !s.rt.Closed() {",
-					Replace: "\t\tif errors.Is(err, shard.ErrNeedsCatchup) && !s.rt.CommitTracking() && !s.rt.Installing() && !s.rt.Closed() {",
+					Anchor:  "\t} else if !errors.Is(err, shard.ErrNeedsCatchup) || s.rt.CommitTracking() || s.rt.Installing() || s.rt.Wiping() || s.rt.Closed() {",
+					Replace: "\t} else if !errors.Is(err, shard.ErrNeedsCatchup) || s.rt.CommitTracking() || s.rt.Installing() || s.rt.Closed() {",
+				},
+				{
+					RelPath: "cluster/idem_shard.go",
+					Anchor:  "if err != nil && (gen != s.rt.StageGen() || !s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.Wiping() || s.rt.Closed()) {",
+					Replace: "if err != nil && (gen != s.rt.StageGen() || !s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.Closed()) {",
 				},
 			},
 			TargetTest: "^TestIdemAdversarialStandaloneLookupDuringWipePauseFastFails/memory$",

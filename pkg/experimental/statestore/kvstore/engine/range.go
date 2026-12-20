@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 )
@@ -17,6 +18,12 @@ const (
 	// before returning early with HasMore=true and NextCursor set to the last
 	// scanned key name so pagination always makes forward progress.
 	maxRangeExpiredScan = 4096
+
+	// deleted names hide engine rows but do not count toward the page
+	// limit.  bound their scan so writers can take the stripe again.
+	maxRangeDeletedBytes = 16 << 10
+	maxRangeDeletedScan  = 1024
+	maxRangeDeletedTime  = 250 * time.Microsecond
 
 	// rangeEntryOverhead is the fixed per-entry wire framing cost used when
 	// enforcing RangeReq.MaxBytes.
@@ -120,6 +127,7 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 		return kvstore.RangeResp{}, fmt.Errorf("statestore/kvstore: engine does not support RangeSnapshotter: %w", kvstore.ErrInvalidArg)
 	}
 
+	bounds := dirBounds{lower: lower, upper: upper, exclusive: lowerExclusive}
 	dirHash := dirKey.RouteHash()
 	st := t.stripeOf(&dirKey)
 
@@ -128,6 +136,9 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 		knownTruncGen uint64
 		snap          RangeSnapshot
 		overlay       []rangeOverlayEntry
+		deleted       []byte
+		deletedCursor string
+		ordered       bool
 		nowMS         int64
 		snapRetries   int
 	)
@@ -143,6 +154,15 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 			releaseEntry(&entries[i])
 		}
 	}
+	closeSnapshot := func() error {
+		if snap == nil {
+			return nil
+		}
+		current := snap
+		snap = nil
+		return current.Close()
+	}
+	defer closeSnapshot()
 	defer func() {
 		releaseOverlay(overlay)
 	}()
@@ -176,19 +196,29 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 			wait        uint64
 			hasInBounds bool
 		)
-		for head := st.dirRecs[dirHash]; head != nil; head = head.dirNext {
-			if !sameDir(&head.key, &dirKey) {
-				continue
+		if root := st.ordered[dirHash]; root != nil {
+			if sameDir(&root.head.key, &dirKey) {
+				highest := root.highest(bounds)
+				hasInBounds = highest != 0
+				if known == 0 && highest > c {
+					wait = highest
+				}
 			}
-			if !rangeNameInBounds(head.key.Name[:head.key.NameLen], lower, upper, req.After, req.Reverse) {
-				continue
-			}
-			hasInBounds = true
-			if known != 0 {
-				break
-			}
-			if head.lsn > c && head.lsn > wait {
-				wait = head.lsn
+		} else {
+			for head := st.dirRecs[dirHash]; head != nil; head = head.dirNext {
+				if !sameDir(&head.key, &dirKey) {
+					continue
+				}
+				if !rangeNameInBounds(head.key.Name[:head.key.NameLen], lower, upper, req.After, req.Reverse) {
+					continue
+				}
+				hasInBounds = true
+				if known != 0 {
+					break
+				}
+				if head.lsn > c && head.lsn > wait {
+					wait = head.lsn
+				}
 			}
 		}
 		st.mu.Unlock()
@@ -220,7 +250,7 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 		st.mu.Lock()
 		if t.truncateGen.Load() != truncGen {
 			st.mu.Unlock()
-			_ = snap.Close()
+			_ = closeSnapshot()
 			known = 0
 			if err := ctx.Err(); err != nil {
 				return kvstore.RangeResp{}, err
@@ -229,7 +259,7 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 		}
 		if st.dirUnlinkGen != unlinkGen {
 			st.mu.Unlock()
-			_ = snap.Close()
+			_ = closeSnapshot()
 			t.rangeSnapRetries.Add(1)
 			if err := ctx.Err(); err != nil {
 				return kvstore.RangeResp{}, err
@@ -253,20 +283,45 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 
 		overlay = overlay[:0]
 		var collectErr error
-		for head := st.dirRecs[dirHash]; head != nil; head = head.dirNext {
-			if !sameDir(&head.key, &dirKey) {
-				continue
-			}
+		root := st.ordered[dirHash]
+		ordered = root != nil
+		deleted = deleted[:0]
+		deletedCursor = ""
+		var live, expiredCount, deletedCount int
+		var deletedStart time.Duration
+		collect := func(head *rec) bool {
 			nameBytes := head.key.Name[:head.key.NameLen]
-			if !rangeNameInBounds(nameBytes, lower, upper, req.After, req.Reverse) {
-				continue
-			}
 			r := head
 			for r != nil && r.lsn > c {
 				r = r.older
 			}
 			if r == nil {
-				continue
+				return true
+			}
+			if ordered && r.op == OpDelete {
+				if deletedCount == 0 {
+					deletedStart = t.clock.MonoNow()
+					if deleted == nil {
+						deleted = make([]byte, 0, 512)
+					}
+				}
+				deletedCount++
+				size := len(deleted) + 1 + len(nameBytes)
+				// leave room for the next name so even the cursor fits.
+				if deletedCount >= maxRangeDeletedScan ||
+					size+1+kvstore.MaxNameLen > maxRangeDeletedBytes ||
+					deletedCount%64 == 0 && t.clock.MonoNow()-deletedStart >= maxRangeDeletedTime {
+					deletedCursor = string(nameBytes)
+					return false
+				}
+				if size > cap(deleted) {
+					buf := make([]byte, len(deleted), maxRangeDeletedBytes)
+					copy(buf, deleted)
+					deleted = buf
+				}
+				deleted = append(deleted, head.key.NameLen)
+				deleted = append(deleted, nameBytes...)
+				return true
 			}
 
 			ent := rangeOverlayEntry{
@@ -333,18 +388,49 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 				}
 			}
 			if collectErr != nil {
-				break
+				return false
 			}
 			overlay = append(overlay, ent)
+			if !ordered {
+				return true
+			}
+			// one extra live name proves there is another page.  engine
+			// rows can only bring the page or expiry limit closer.
+			if isExpired {
+				expiredCount++
+				return expiredCount < maxRangeExpiredScan
+			}
+			live++
+			return live <= limit
+		}
+		if ordered {
+			if sameDir(&root.head.key, &dirKey) {
+				root.scan(bounds, req.Reverse, collect)
+			}
+		} else {
+			for head := st.dirRecs[dirHash]; head != nil; head = head.dirNext {
+				if !sameDir(&head.key, &dirKey) {
+					continue
+				}
+				nameBytes := head.key.Name[:head.key.NameLen]
+				if !rangeNameInBounds(nameBytes, lower, upper, req.After, req.Reverse) {
+					continue
+				}
+				if !collect(head) {
+					break
+				}
+			}
 		}
 
 		truncated := t.truncateGen.Load() != truncGen
 		st.mu.Unlock()
 
 		if truncated {
+			deleted = deleted[:0]
+			deletedCursor = ""
 			releaseOverlay(overlay)
 			overlay = overlay[:0]
-			_ = snap.Close()
+			_ = closeSnapshot()
 			known = 0
 			if err := ctx.Err(); err != nil {
 				return kvstore.RangeResp{}, err
@@ -352,18 +438,20 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 			continue
 		}
 		if collectErr != nil {
-			_ = snap.Close()
+			_ = closeSnapshot()
 			return kvstore.RangeResp{}, collectErr
 		}
 		break
 	}
 
-	slices.SortFunc(overlay, func(a, b rangeOverlayEntry) int {
-		if req.Reverse {
-			return cmp.Compare(b.name, a.name)
-		}
-		return cmp.Compare(a.name, b.name)
-	})
+	if !ordered {
+		slices.SortFunc(overlay, func(a, b rangeOverlayEntry) int {
+			if req.Reverse {
+				return cmp.Compare(b.name, a.name)
+			}
+			return cmp.Compare(a.name, b.name)
+		})
+	}
 
 	var (
 		entries          []kvstore.Entry
@@ -383,6 +471,18 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 			return a > b
 		}
 		return a < b
+	}
+
+	hidden := func(name string) bool {
+		for len(deleted) > 0 {
+			end := 1 + int(deleted[0])
+			key := bytesAsString(deleted[1:end])
+			if !ahead(key, name) {
+				return key == name
+			}
+			deleted = deleted[end:]
+		}
+		return false
 	}
 
 	passesAfter := func(name string) bool {
@@ -514,7 +614,7 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 				valueSkipped = true
 				return false
 			}
-			if !drainOverlayBefore(engName) {
+			if !drainOverlayBefore(engName) || hidden(engName) {
 				valueSkipped = true
 				return false
 			}
@@ -542,6 +642,15 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 		}
 	}
 
+	// the cursor itself is deleted.  merge all earlier engine rows
+	// before returning it.  later rows can still have unseen deletes.
+	if deletedCursor != "" {
+		if req.Reverse {
+			lower, lowerExclusive = deletedCursor, true
+		} else {
+			upper = deletedCursor
+		}
+	}
 	scanErr := snap.ScanRange(dirKey, lower, upper, lowerExclusive, req.KeysOnly, req.Reverse, wantValue, func(engName string, engMeta kvstore.Meta, engVal []byte) bool {
 		skipped := valueSkipped
 		valueSkipped = false
@@ -553,6 +662,9 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 		}
 		if !drainOverlayBefore(engName) {
 			return false
+		}
+		if hidden(engName) {
+			return true
 		}
 		if oi < len(overlay) && overlay[oi].name == engName {
 			ov := &overlay[oi]
@@ -575,7 +687,7 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 		}
 		return visitLive(engName, engMeta, engVal, true, skipped)
 	})
-	closeErr := snap.Close()
+	closeErr := closeSnapshot()
 
 	if mergeErr != nil {
 		return kvstore.RangeResp{}, mergeErr
@@ -592,6 +704,9 @@ func (t *Table) RangeWithWireLimit(ctx context.Context, req kvstore.RangeReq, ma
 				break
 			}
 			oi++
+		}
+		if !stopped && deletedCursor != "" {
+			stopWithCursor(deletedCursor)
 		}
 		if mergeErr != nil {
 			return kvstore.RangeResp{}, mergeErr

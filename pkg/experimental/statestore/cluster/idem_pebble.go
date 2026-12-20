@@ -1103,6 +1103,11 @@ func (s *IdemStore) drainOverlayToPebbleReclaimLocked(upTo uint64, allowFenced b
 						continue
 					}
 					delete(st.entries, ev.mk)
+					if _, reading := st.coldReads[ev.mk]; reading {
+						saved := ev.ent
+						saved.prevs = nil
+						st.noteColdChangeLocked(ev.mk, &saved)
+					}
 					s.overlayCount.Add(-1)
 				}
 				st.mu.Unlock()
@@ -1402,6 +1407,7 @@ func (s *IdemStore) sweepPebbleExpiredWithRemaining(ctx context.Context, cutoffM
 			if p.db != nil {
 				batch := p.db.NewBatch()
 				batchRemoved := 0
+				var deletedReads []idemMapKey
 				for _, c := range b {
 					if _, inOverlay := st.entries[c.mk]; inOverlay {
 						continue
@@ -1421,6 +1427,9 @@ func (s *IdemStore) sweepPebbleExpiredWithRemaining(ctx context.Context, cutoffM
 					keyBuf = encodeIdemPrimaryKey(keyBuf[:0], c.mk.accountID, c.mk.key)
 					_ = batch.Delete(keyBuf, nil)
 					_ = batch.Delete(c.rawIndexKey, nil)
+					if _, reading := st.coldReads[c.mk]; reading {
+						deletedReads = append(deletedReads, c.mk)
+					}
 					batchRemoved++
 				}
 				if !batch.Empty() {
@@ -1429,6 +1438,9 @@ func (s *IdemStore) sweepPebbleExpiredWithRemaining(ctx context.Context, cutoffM
 					} else {
 						p.dirtyMem.Store(true)
 						removed += batchRemoved
+						for _, mk := range deletedReads {
+							st.noteColdChangeLocked(mk, nil)
+						}
 					}
 				}
 				_ = batch.Close()

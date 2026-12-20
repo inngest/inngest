@@ -10,32 +10,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 )
 
-// findListItemLocked resolves itemID in list k against overlay records at or
-// before cr, falling through to the engine ID index unless a clear or delete
-// barrier is hit.  the caller has the stripe lock.
-func (t *Table) findListItemLocked(cr *rec, k *kvstore.Key, itemID string) (seq uint64, valLen uint32, found bool, err error) {
-	idLen := uint8(len(itemID))
-	for p := cr; p != nil; p = p.older {
-		switch p.op {
-		case OpPutListItem:
-			if p.itemIDLen == idLen && string(p.itemID[:idLen]) == itemID {
-				return p.itemSeq, uint32(len(p.val)), true, nil
-			}
-		case OpDeleteListItem:
-			if p.itemIDLen == idLen && string(p.itemID[:idLen]) == itemID {
-				return 0, 0, false, nil
-			}
-		case OpDeleteListItems, OpDelete:
-			return 0, 0, false, nil
-		}
-	}
-	seq, valLen, ok, err := t.eng.GetListItemSeq(*k, itemID)
-	if err != nil || !ok {
-		return 0, 0, false, err
-	}
-	return seq, valLen, true, nil
-}
-
 // Push adds one item to the end of a list and returns true.  an item with
 // an ID that is in the list writes nothing and returns false, unless
 // req.Overwrite is set.  an overwrite replaces the item's value while keeping
@@ -55,33 +29,20 @@ func (t *Table) Push(ctx context.Context, req kvstore.PushReq) (bool, error) {
 	}
 	ttlMS := ttlMilliseconds(req.TTL)
 	st := t.stripeOf(k)
-	var known uint64
+	read := newListRead(k, []string{id})
+	defer read.release()
 	for {
 		st.mu.Lock()
-		now := t.clock.NowMS()
-		cr, rawMeta, rawOK, err := t.newestLocked(st, k)
+		src, cur, ok, now, err := t.newestListLocked(ctx, st, read)
 		if err != nil {
 			st.mu.Unlock()
 			return false, err
 		}
-		wasExpired := rawOK && expired(rawMeta.ExpiresAtMS, now)
-		live := rawOK && !wasExpired
-		var cur kvstore.Meta
-		if live {
-			cur = rawMeta
-		}
-
-		var (
-			existingSeq    uint64
-			existingValLen uint32
-			found          bool
-		)
-		if live {
-			existingSeq, existingValLen, found, err = t.findListItemLocked(cr, k, id)
-			if err != nil {
-				st.mu.Unlock()
-				return false, err
-			}
+		wasExpired := ok && expired(cur.ExpiresAtMS, now)
+		item := read.items[0].base
+		if !ok || wasExpired {
+			cur = kvstore.Meta{}
+			item = listItemState{}
 		}
 
 		count := int(cur.Count)
@@ -91,11 +52,11 @@ func (t *Table) Push(ctx context.Context, req kvstore.PushReq) (bool, error) {
 		var res error
 		write := true
 		switch {
-		case found && !req.Overwrite:
+		case item.found && !req.Overwrite:
 			write = false
-		case found:
-			itemSeq = existingSeq
-			newBytes := totalBytes - uint64(existingValLen) + uint64(len(val))
+		case item.found:
+			itemSeq = item.seq
+			newBytes := totalBytes - uint64(item.size) + uint64(len(val))
 			if req.MaxBytes > 0 && newBytes > uint64(req.MaxBytes) {
 				res = kvstore.ErrFull
 			}
@@ -114,9 +75,8 @@ func (t *Table) Push(ctx context.Context, req kvstore.PushReq) (bool, error) {
 			totalBytes = newBytes
 		}
 		if res != nil || !write {
-			src := recLSN(cr)
 			st.mu.Unlock()
-			again, err := t.confirm(ctx, src, &known)
+			again, err := t.confirm(ctx, src)
 			if err != nil {
 				return false, err
 			}
@@ -165,7 +125,10 @@ func (t *Table) Push(ctx context.Context, req kvstore.PushReq) (bool, error) {
 		}
 		n++
 
-		if err := t.stageBatchAndWait(ctx, st, muts[:n], false); err != nil {
+		if err := t.stageBatchAndWait(ctx, st, muts[:n], false, src.gen); err != nil {
+			if err == errWriteTruncated {
+				continue
+			}
 			return false, err
 		}
 		return true, nil
@@ -601,11 +564,6 @@ func (t *Table) mergeOverlayAndScanner(
 	return out, truncated, nil
 }
 
-type removeTarget struct {
-	id  string
-	seq uint64
-}
-
 // Remove removes the items with the given IDs.  when no item stays, it
 // deletes the list.
 func (t *Table) Remove(ctx context.Context, req kvstore.RemoveReq) error {
@@ -629,76 +587,28 @@ func (t *Table) Remove(ctx context.Context, req kvstore.RemoveReq) error {
 	}
 	ttlMS := ttlMilliseconds(req.TTL)
 	st := t.stripeOf(k)
-	var known uint64
+	read := newListRead(k, req.IDs)
+	defer read.release()
 	for {
 		st.mu.Lock()
-		now := t.clock.NowMS()
-		cr, cur, ok, err := t.newestLocked(st, k)
+		src, cur, ok, now, err := t.newestListLocked(ctx, st, read)
 		if err != nil {
 			st.mu.Unlock()
 			return err
 		}
-		live := ok && !expired(cur.ExpiresAtMS, now)
-		if !live {
-			src := recLSN(cr)
-			st.mu.Unlock()
-			again, err := t.confirm(ctx, src, &known)
-			if err != nil {
-				return err
-			}
-			if again {
-				continue
-			}
-			return nil
-		}
-
-		var (
-			stackTargets [8]removeTarget
-			seenMap      map[string]struct{}
-			removedBytes uint64
-		)
-		targets := stackTargets[:0]
-		if len(req.IDs) > 16 {
-			seenMap = make(map[string]struct{}, len(req.IDs))
-		}
-		var findErr error
-		for i, id := range req.IDs {
-			dup := false
-			if seenMap != nil {
-				if _, exists := seenMap[id]; exists {
-					dup = true
-				} else {
-					seenMap[id] = struct{}{}
-				}
-			} else {
-				for j := range i {
-					if req.IDs[j] == id {
-						dup = true
-						break
-					}
+		var removedBytes uint64
+		targets := 0
+		if ok && !expired(cur.ExpiresAtMS, now) {
+			for i := range read.items {
+				if item := &read.items[i]; item.base.found {
+					targets++
+					removedBytes += uint64(item.base.size)
 				}
 			}
-			if dup {
-				continue
-			}
-			seq, valLen, found, ferr := t.findListItemLocked(cr, k, id)
-			if ferr != nil {
-				findErr = ferr
-				break
-			}
-			if found {
-				targets = append(targets, removeTarget{id: id, seq: seq})
-				removedBytes += uint64(valLen)
-			}
 		}
-		if findErr != nil {
+		if targets == 0 {
 			st.mu.Unlock()
-			return findErr
-		}
-		if len(targets) == 0 {
-			src := recLSN(cr)
-			st.mu.Unlock()
-			again, err := t.confirm(ctx, src, &known)
+			again, err := t.confirm(ctx, src)
 			if err != nil {
 				return err
 			}
@@ -710,21 +620,27 @@ func (t *Table) Remove(ctx context.Context, req kvstore.RemoveReq) error {
 
 		var stackMuts [9]Mutation
 		var muts []Mutation
-		if len(targets)+1 <= len(stackMuts) {
-			muts = stackMuts[:len(targets)+1]
+		if targets+1 <= len(stackMuts) {
+			muts = stackMuts[:targets+1]
 		} else {
-			muts = make([]Mutation, len(targets)+1)
+			muts = make([]Mutation, targets+1)
 		}
-		for i, tgt := range targets {
-			muts[i] = Mutation{
+		n := 0
+		for i := range read.items {
+			tgt := &read.items[i]
+			if !tgt.base.found {
+				continue
+			}
+			muts[n] = Mutation{
 				Op:      OpDeleteListItem,
 				Key:     *k,
-				ItemSeq: tgt.seq,
+				ItemSeq: tgt.base.seq,
 			}
-			muts[i].SetItemID(tgt.id)
+			muts[n].SetItemID(tgt.id)
+			n++
 		}
-		if uint32(len(targets)) >= cur.Count {
-			muts[len(targets)] = Mutation{
+		if uint32(targets) >= cur.Count {
+			muts[targets] = Mutation{
 				Op:  OpDelete,
 				Key: *k,
 			}
@@ -733,19 +649,22 @@ func (t *Table) Remove(ctx context.Context, req kvstore.RemoveReq) error {
 			if exp == 0 {
 				exp = expiryAt(now, ttlMS)
 			}
-			muts[len(targets)] = Mutation{
+			muts[targets] = Mutation{
 				Op:  OpSetMeta,
 				Key: *k,
 				Meta: kvstore.Meta{
 					Version:     cur.Version + 1,
 					ExpiresAtMS: exp,
-					Count:       cur.Count - uint32(len(targets)),
+					Count:       cur.Count - uint32(targets),
 					Bytes:       cur.Bytes - removedBytes,
 					LastSeq:     cur.LastSeq,
 				},
 			}
 		}
-		return t.stageBatchAndWait(ctx, st, muts, true)
+		err = t.stageBatchAndWait(ctx, st, muts, true, src.gen)
+		if err != errWriteTruncated {
+			return err
+		}
 	}
 }
 
@@ -755,19 +674,17 @@ func (t *Table) Clear(ctx context.Context, k kvstore.Key) error {
 		return kvstore.ErrInvalidKey
 	}
 	st := t.stripeOf(&k)
-	var known uint64
 	for {
 		st.mu.Lock()
+		src, cur, ok, err := t.newestLocked(ctx, st, &k)
 		now := t.clock.NowMS()
-		cr, cur, ok, err := t.newestLocked(st, &k)
 		if err != nil {
 			st.mu.Unlock()
 			return err
 		}
 		if !ok || expired(cur.ExpiresAtMS, now) {
-			src := recLSN(cr)
 			st.mu.Unlock()
-			again, err := t.confirm(ctx, src, &known)
+			again, err := t.confirm(ctx, src)
 			if err != nil {
 				return err
 			}
@@ -780,7 +697,10 @@ func (t *Table) Clear(ctx context.Context, k kvstore.Key) error {
 			{Op: OpDeleteListItems, Key: k},
 			{Op: OpDelete, Key: k},
 		}
-		return t.stageBatchAndWait(ctx, st, muts[:], true)
+		err = t.stageBatchAndWait(ctx, st, muts[:], true, src.gen)
+		if err != errWriteTruncated {
+			return err
+		}
 	}
 }
 

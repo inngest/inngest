@@ -317,3 +317,87 @@ func BenchmarkTableRangeConcurrentWriteAndScan(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkRangePending keeps all versions in the overlay so the scan
+// cost excludes writes to the engine.
+func BenchmarkRangePending(b *testing.B) {
+	for _, mode := range []string{"live", "reverse", "deleted", "deleted128", "expired", "superseded"} {
+		b.Run(mode, func(b *testing.B) {
+			ctx := context.Background()
+			clk := newFakeClock(1_700_000_000_000)
+			log := &nopLog{}
+			tbl, err := NewTable(TableOptions{Engine: NewMemEngine(), Log: log, Clock: clk, OverlayBytes: 256 << 20})
+			if err != nil {
+				b.Fatal(err)
+			}
+			req := kvstore.RangeReq{Tenant: testTenant(1), Kind: kvstore.KindValue, Namespace: "ns", Directory: "dir", Limit: 10, KeysOnly: true}
+			if mode == "reverse" {
+				req.Reverse = true
+				req.After = "k16000"
+			}
+			width := 6
+			if mode == "deleted128" {
+				req.Limit = 1
+				width = kvstore.MaxNameLen
+			}
+			for i := range 32768 {
+				k := benchDirKey(b, 1, "ns", "dir", fmt.Sprintf("k%0*d", width-1, i))
+				set := kvstore.SetReq{Key: k, Value: []byte("v"), TTL: time.Second}
+				if _, err := tbl.Set(ctx, set); err != nil {
+					b.Fatal(err)
+				}
+				switch mode {
+				case "deleted", "deleted128":
+					if err := tbl.Delete(ctx, kvstore.DeleteReq{Key: k}); err != nil {
+						b.Fatal(err)
+					}
+				case "superseded":
+					if _, err := tbl.Set(ctx, set); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			tbl.AdvanceCommit(log.next)
+			want := req.Limit
+			if mode == "expired" {
+				clk.advance(time.Minute)
+			}
+			if mode == "deleted" || mode == "deleted128" || mode == "expired" {
+				want = 0
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				resp, err := tbl.Range(ctx, req)
+				if err != nil || len(resp.Entries) != want || !resp.HasMore {
+					b.Fatalf("Range len=%d more=%t err=%v", len(resp.Entries), resp.HasMore, err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkRangePendingMaintenance measures the cost to link and unlink
+// one directory.  records are reused so WAL and engine I/O stay out of
+// the measurement.
+func BenchmarkRangePendingMaintenance(b *testing.B) {
+	for _, size := range []int{32, 32768} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			records := make([]rec, size)
+			for i := range records {
+				records[i].key = benchDirKey(b, 1, "ns", "dir", fmt.Sprintf("k%05d", i))
+				records[i].lsn = uint64(i + 1)
+			}
+			st := stripe{recs: make(map[uint64]*rec, size)}
+			b.ReportAllocs()
+			for b.Loop() {
+				for i := range records {
+					st.linkLocked(&records[i])
+				}
+				for i := range records {
+					st.unlinkHeadLocked(&records[i])
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/(float64(size)*float64(b.N)), "ns/pair")
+		})
+	}
+}

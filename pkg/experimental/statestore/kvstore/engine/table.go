@@ -50,7 +50,7 @@ type TableOptions struct {
 
 // stripe is one key lock and the overlay records of the keys it guards.
 type stripe struct {
-	mu lockrank.Mutex[lockrank.KVStripe]
+	mu lockrank.TimedMutex[lockrank.KVStripe]
 	// recs maps a key's 64-bit KeyHash to a collision chain of newest overlay
 	// records (hashPrev/hashNext).  each head doubly-links older records of the
 	// same key via older/newer.  keying by uint64 avoids Go's >128B indirect
@@ -60,6 +60,8 @@ type stripe struct {
 	// (dirPrev/dirNext) of newest overlay records whose key has DirLen > 0.
 	// Lazily initialized on first directory write so flat keys incur zero overhead.
 	dirRecs map[uint64]*rec
+	ordered map[uint64]*dirNode
+	readers map[uint64]*metaWatch
 	// dirUnlinkGen increments under mu whenever unlinkRun unlinks any KindValue
 	// directory record on this stripe so Range can capture NewRangeSnapshot
 	// off-lock and detect concurrent Apply/Truncate unlinks before reading dirRecs.
@@ -79,6 +81,7 @@ func (st *stripe) getLocked(k *kvstore.Key) *rec {
 func (st *stripe) linkLocked(r *rec) {
 	h := r.key.KeyHash()
 	r.keyHash = h
+	st.recordWrite(r)
 	head := st.recs[h]
 	for cur := head; cur != nil; cur = cur.hashNext {
 		if cur.key == r.key {
@@ -106,12 +109,14 @@ func (st *stripe) linkLocked(r *rec) {
 					cur.dirPrev.dirNext = r
 				} else {
 					st.dirRecs[dh] = r
+					r.dirSize = cur.dirSize
 				}
 				if cur.dirNext != nil {
 					cur.dirNext.dirPrev = r
 				}
 				cur.dirPrev = nil
 				cur.dirNext = nil
+				st.setDirHead(&r.key, dh, r)
 			}
 			return
 		}
@@ -131,12 +136,15 @@ func (st *stripe) linkLocked(r *rec) {
 			st.dirRecs = make(map[uint64]*rec)
 		}
 		dhead := st.dirRecs[dh]
+		r.dirSize = 1
 		r.dirPrev = nil
 		r.dirNext = dhead
 		if dhead != nil {
 			dhead.dirPrev = r
+			r.dirSize += dhead.dirSize
 		}
 		st.dirRecs[dh] = r
+		st.setDirHead(&r.key, dh, r)
 	}
 }
 
@@ -166,6 +174,7 @@ func (st *stripe) unlinkHeadLocked(r *rec) {
 				r.dirPrev.dirNext = rep
 			} else {
 				st.dirRecs[dh] = rep
+				rep.dirSize = r.dirSize
 			}
 			if r.dirNext != nil {
 				r.dirNext.dirPrev = rep
@@ -184,10 +193,13 @@ func (st *stripe) unlinkHeadLocked(r *rec) {
 		}
 		if r.key.DirLen > 0 {
 			dh := r.dirHash
+			first := st.dirRecs[dh]
+			first.dirSize--
 			if r.dirPrev != nil {
 				r.dirPrev.dirNext = r.dirNext
 			} else if r.dirNext != nil {
 				st.dirRecs[dh] = r.dirNext
+				r.dirNext.dirSize = first.dirSize
 			} else {
 				delete(st.dirRecs, dh)
 			}
@@ -195,6 +207,9 @@ func (st *stripe) unlinkHeadLocked(r *rec) {
 				r.dirNext.dirPrev = r.dirPrev
 			}
 		}
+	}
+	if r.key.DirLen > 0 {
+		st.setDirHead(&r.key, r.dirHash, r.older)
 	}
 	r.hashPrev = nil
 	r.hashNext = nil
@@ -349,7 +364,8 @@ func validKey(k *kvstore.Key, kind kvstore.Kind) bool {
 		k.NameLen <= kvstore.MaxNameLen &&
 		kvstore.ValidPart(bytesAsString(k.NS[:k.NSLen])) &&
 		(k.DirLen == 0 || kvstore.ValidDir(bytesAsString(k.Dir[:k.DirLen]))) &&
-		kvstore.ValidName(bytesAsString(k.Name[:k.NameLen]))
+		kvstore.ValidName(bytesAsString(k.Name[:k.NameLen])) &&
+		zeroPadding(k)
 }
 
 func expired(expiresAtMS, nowMS int64) bool {
@@ -377,45 +393,6 @@ func expiryAt(nowMS, ttlMS int64) int64 {
 		return 0
 	}
 	return nowMS + ttlMS
-}
-
-// newestLocked returns the state of a key after every record that is
-// staged, committed or not.  r is the overlay record the state comes from,
-// or nil when it comes from the engine.  the caller has the stripe lock.
-// the expiry is not checked.
-func (t *Table) newestLocked(st *stripe, k *kvstore.Key) (r *rec, meta kvstore.Meta, ok bool, err error) {
-	if r = st.getLocked(k); r != nil {
-		if r.op == OpDelete {
-			return r, kvstore.Meta{}, false, nil
-		}
-		return r, r.meta, true, nil
-	}
-	meta, ok, err = t.eng.GetMeta(*k)
-	return nil, meta, ok, err
-}
-
-// recLSN returns the LSN of r, or zero for the engine.
-func recLSN(r *rec) uint64 {
-	if r == nil {
-		return 0
-	}
-	return r.lsn
-}
-
-// confirm is called by a write that staged nothing, before it answers.  src
-// is the LSN of the overlay record the answer was decided on.  when that
-// record is not committed, confirm waits for it and returns true, and the
-// caller decides again.  without the wait, a caller gets an answer from a
-// record that a truncate can remove.
-func (t *Table) confirm(ctx context.Context, src uint64, known *uint64) (again bool, err error) {
-	if src <= *known || src <= t.committed.Load() {
-		return false, nil
-	}
-	if err := t.log.WaitCommitted(ctx, src); err != nil {
-		return false, err
-	}
-	*known = src
-	return true, nil
 }
 
 // readLocked picks the overlay record that a read answers from.  the
@@ -617,11 +594,10 @@ func (t *Table) Set(ctx context.Context, req kvstore.SetReq) (kvstore.Meta, erro
 	}
 	ttlMS := ttlMilliseconds(req.TTL)
 	st := t.stripeOf(k)
-	var known uint64
 	for {
 		st.mu.Lock()
+		src, cur, ok, err := t.newestLocked(ctx, st, k)
 		now := t.clock.NowMS()
-		cr, cur, ok, err := t.newestLocked(st, k)
 		if err != nil {
 			st.mu.Unlock()
 			return kvstore.Meta{}, err
@@ -630,9 +606,8 @@ func (t *Table) Set(ctx context.Context, req kvstore.SetReq) (kvstore.Meta, erro
 			cur = kvstore.Meta{}
 		}
 		if req.Expected != nil && *req.Expected != cur.Version {
-			src := recLSN(cr)
 			st.mu.Unlock()
-			again, err := t.confirm(ctx, src, &known)
+			again, err := t.confirm(ctx, src)
 			if err != nil {
 				return kvstore.Meta{}, err
 			}
@@ -661,7 +636,10 @@ func (t *Table) Set(ctx context.Context, req kvstore.SetReq) (kvstore.Meta, erro
 			return kvstore.Meta{}, err
 		}
 		r.payload = append(r.payload, req.Value...)
-		if err := t.stageAndWait(ctx, st, r, false); err != nil {
+		if err := t.stageAndWait(ctx, st, r, false, src.gen); err != nil {
+			if err == errWriteTruncated {
+				continue
+			}
 			return kvstore.Meta{}, err
 		}
 		return meta, nil
@@ -675,11 +653,10 @@ func (t *Table) Delete(ctx context.Context, req kvstore.DeleteReq) error {
 		return kvstore.ErrInvalidKey
 	}
 	st := t.stripeOf(k)
-	var known uint64
 	for {
 		st.mu.Lock()
+		src, cur, ok, err := t.newestLocked(ctx, st, k)
 		now := t.clock.NowMS()
-		cr, cur, ok, err := t.newestLocked(st, k)
 		if err != nil {
 			st.mu.Unlock()
 			return err
@@ -691,9 +668,8 @@ func (t *Table) Delete(ctx context.Context, req kvstore.DeleteReq) error {
 		conflict := (req.Expected != nil && *req.Expected != cur.Version) ||
 			(req.ExpectedExpiresAtMS != nil && *req.ExpectedExpiresAtMS != cur.ExpiresAtMS)
 		if conflict || !live {
-			src := recLSN(cr)
 			st.mu.Unlock()
-			again, err := t.confirm(ctx, src, &known)
+			again, err := t.confirm(ctx, src)
 			if err != nil {
 				return err
 			}
@@ -705,7 +681,10 @@ func (t *Table) Delete(ctx context.Context, req kvstore.DeleteReq) error {
 			}
 			return nil
 		}
-		return t.stageSmall(ctx, st, OpDelete, k, &kvstore.Meta{}, true)
+		err = t.stageSmall(ctx, st, OpDelete, k, &kvstore.Meta{}, true, src.gen)
+		if err != errWriteTruncated {
+			return err
+		}
 	}
 }
 
@@ -721,20 +700,18 @@ func (t *Table) Extend(ctx context.Context, k kvstore.Key, expiresAtMS int64) er
 		return kvstore.ErrInvalidArg
 	}
 	st := t.stripeOf(&k)
-	var known uint64
 	for {
 		st.mu.Lock()
+		src, cur, ok, err := t.newestLocked(ctx, st, &k)
 		now := t.clock.NowMS()
-		cr, cur, ok, err := t.newestLocked(st, &k)
 		if err != nil {
 			st.mu.Unlock()
 			return err
 		}
 		live := ok && !expired(cur.ExpiresAtMS, now)
 		if !live || cur.ExpiresAtMS == 0 || expiresAtMS <= cur.ExpiresAtMS {
-			src := recLSN(cr)
 			st.mu.Unlock()
-			again, err := t.confirm(ctx, src, &known)
+			again, err := t.confirm(ctx, src)
 			if err != nil {
 				return err
 			}
@@ -747,31 +724,37 @@ func (t *Table) Extend(ctx context.Context, k kvstore.Key, expiresAtMS int64) er
 			return nil
 		}
 		cur.ExpiresAtMS = expiresAtMS
-		return t.stageSmall(ctx, st, OpSetMeta, &k, &cur, false)
+		err = t.stageSmall(ctx, st, OpSetMeta, &k, &cur, false, src.gen)
+		if err != errWriteTruncated {
+			return err
+		}
 	}
 }
 
 // stageSmall stages one record with no value, unlocks the stripe, and
 // waits for the commit.  the caller has the stripe lock.
-func (t *Table) stageSmall(ctx context.Context, st *stripe, op Op, k *kvstore.Key, meta *kvstore.Meta, bypassAdmission bool) error {
+func (t *Table) stageSmall(ctx context.Context, st *stripe, op Op, k *kvstore.Key, meta *kvstore.Meta, bypassAdmission bool, gen uint64) error {
 	r, err := t.newRec(op, k, meta, 0)
 	if err != nil {
 		st.mu.Unlock()
 		return err
 	}
-	return t.stageAndWait(ctx, st, r, bypassAdmission)
+	return t.stageAndWait(ctx, st, r, bypassAdmission, gen)
 }
 
 // stageAndWait stages r, unlocks the stripe, and waits for the commit.  the
 // caller has the stripe lock.  the wait runs without a lock, so a slow
 // commit does not stop other writes to the stripe.
-func (t *Table) stageAndWait(ctx context.Context, st *stripe, r *rec, bypassAdmission bool) error {
-	s, err := t.stageLocked(st, r, bypassAdmission)
+func (t *Table) stageAndWait(ctx context.Context, st *stripe, r *rec, bypassAdmission bool, gen uint64) error {
+	s, err := t.stageLocked(st, r, bypassAdmission, gen)
 	st.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	err = t.log.Finish(ctx, s)
-	t.release(r)
-	return err
+	return t.finishAndRelease(ctx, s, r)
+}
+
+func (t *Table) finishAndRelease(ctx context.Context, s Staged, r *rec) error {
+	defer t.release(r)
+	return t.log.Finish(ctx, s)
 }

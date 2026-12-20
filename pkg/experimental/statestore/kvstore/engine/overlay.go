@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -12,9 +13,8 @@ import (
 )
 
 const (
-	// recCost is the budget that one overlay record uses on top of its
-	// buffer.  it covers the rec struct (~832 bytes with 64-byte directories
-	// and 128-byte key names).
+	// recCost covers the allocator size class of a record with its
+	// directory node.  promoting a directory needs no extra admission.
 	recCost = 896
 
 	// applyMutationOverhead is the fixed byte cost charged per mutation in
@@ -63,6 +63,8 @@ type rec struct {
 	// refs counts the overlay and, on the primary, the write that waits in
 	// Log.Finish.  the rec and its buffer go back to their pools at zero.
 	refs int32
+	// only the first record in dirRecs holds the number of pending names.
+	dirSize uint32
 
 	// older and newer form a doubly-linked list of overlay records for the
 	// same key (the head with newer == nil is linked in st.recs[keyHash]),
@@ -81,6 +83,7 @@ type rec struct {
 	dirHash uint64
 	dirPrev *rec
 	dirNext *rec
+	dirNode dirNode
 	// next is the record after this one in the queue.
 	next *rec
 }
@@ -296,7 +299,14 @@ func (t *Table) newRec(op Op, k *kvstore.Key, meta *kvstore.Meta, valLen int) (*
 	return r, nil
 }
 
-func (t *Table) stageLog(payload []byte, bypassAdmission bool) (Staged, error) {
+// Truncate changes the generation under qmu.  discard a decision made
+// before a cut so a reused LSN cannot inherit the dropped record's state.
+var errWriteTruncated = errors.New("statestore/kvstore: write overlaps truncate")
+
+func (t *Table) stageLog(payload []byte, bypassAdmission bool, gen uint64) (Staged, error) {
+	if t.truncateGen.Load() != gen {
+		return Staged{}, errWriteTruncated
+	}
 	if bypassAdmission {
 		if bl, ok := t.log.(BypassAdmissionLog); ok {
 			return bl.StageBypassAdmission(payload)
@@ -305,33 +315,56 @@ func (t *Table) stageLog(payload []byte, bypassAdmission bool) (Staged, error) {
 	return t.log.Stage(payload)
 }
 
+// appendLocked releases both locks if the log panics.  Sweep can then
+// finish earlier deletes without holding a stripe or the queue lock.
+func (t *Table) appendLocked(st *stripe, first, last *rec, bypassAdmission bool, gen uint64) (s Staged, err error) {
+	t.qmu.Lock()
+	returned := false
+	defer func() {
+		t.qmu.Unlock()
+		if !returned {
+			st.mu.Unlock()
+		}
+		if !returned || err != nil {
+			last.refs = 1
+			for r := first; r != nil; {
+				next := r.next
+				t.release(r)
+				r = next
+			}
+		}
+	}()
+	s, err = t.stageLog(last.payload, bypassAdmission, gen)
+	returned = true
+	if err != nil {
+		return Staged{}, err
+	}
+	for r := first; r != nil; r = r.next {
+		r.lsn = s.LSN
+	}
+	t.enqueueLocked(first, last)
+	return s, nil
+}
+
 // stageLocked gives the payload of r to the log and puts r in the overlay.
 // the caller has the stripe lock of the key, so the record is the newest of
 // its key and has the highest LSN of it.  on an error r is free and nothing
 // was written.
-func (t *Table) stageLocked(st *stripe, r *rec, bypassAdmission bool) (Staged, error) {
+func (t *Table) stageLocked(st *stripe, r *rec, bypassAdmission bool, gen uint64) (Staged, error) {
 	if len(r.payload) != r.headLen+r.valLen {
-		n := len(r.payload) - r.headLen
+		n, want := len(r.payload)-r.headLen, r.valLen
 		r.refs = 1
 		t.release(r)
-		return Staged{}, fmt.Errorf("statestore/kvstore: value of %d bytes in a record made for %d", n, r.valLen)
+		return Staged{}, fmt.Errorf("statestore/kvstore: value of %d bytes in a record made for %d", n, want)
 	}
 	if r.op == OpPut {
 		r.val = r.payload[r.headLen:]
 	}
 
-	t.qmu.Lock()
-	s, err := t.stageLog(r.payload, bypassAdmission)
+	s, err := t.appendLocked(st, r, r, bypassAdmission, gen)
 	if err != nil {
-		t.qmu.Unlock()
-		r.refs = 1
-		t.release(r)
 		return Staged{}, err
 	}
-	r.lsn = s.LSN
-	t.enqueueLocked(r, r)
-	t.qmu.Unlock()
-
 	linkRecLocked(st, r)
 	return s, nil
 }
@@ -340,7 +373,7 @@ func (t *Table) stageLocked(st *stripe, r *rec, bypassAdmission bool) (Staged, e
 // key guarded by st) into one atomic WAL record, stages it, and links all
 // resulting overlay records under st.  it returns the final rec (which owns
 // the payload buffer and retains the caller's reference) and the Staged handle.
-func (t *Table) stageBatchLocked(st *stripe, muts []Mutation, bypassAdmission bool) (*rec, Staged, error) {
+func (t *Table) stageBatchLocked(st *stripe, muts []Mutation, bypassAdmission bool, gen uint64) (*rec, Staged, error) {
 	payloadLen := 0
 	for i := range muts {
 		payloadLen += mutationWireLen(&muts[i])
@@ -389,25 +422,10 @@ func (t *Table) stageBatchLocked(st *stripe, muts []Mutation, bypassAdmission bo
 	// it after Log.Finish.
 	last.refs = 2
 
-	t.qmu.Lock()
-	s, err := t.stageLog(last.payload, bypassAdmission)
+	s, err := t.appendLocked(st, first, last, bypassAdmission, gen)
 	if err != nil {
-		t.qmu.Unlock()
-		for r := first; r != nil; {
-			next := r.next
-			if r == last {
-				r.refs = 1
-			}
-			t.release(r)
-			r = next
-		}
 		return nil, Staged{}, err
 	}
-	for r := first; r != nil; r = r.next {
-		r.lsn = s.LSN
-	}
-	t.enqueueLocked(first, last)
-	t.qmu.Unlock()
 
 	// stop at last before reading last.next because enqueueLocked can link
 	// later records onto it once qmu is unlocked.
@@ -423,15 +441,13 @@ func (t *Table) stageBatchLocked(st *stripe, muts []Mutation, bypassAdmission bo
 
 // stageBatchAndWait stages muts as one atomic WAL record, unlocks st, and
 // waits for the commit.  the caller has the stripe lock.
-func (t *Table) stageBatchAndWait(ctx context.Context, st *stripe, muts []Mutation, bypassAdmission bool) error {
-	last, s, err := t.stageBatchLocked(st, muts, bypassAdmission)
+func (t *Table) stageBatchAndWait(ctx context.Context, st *stripe, muts []Mutation, bypassAdmission bool, gen uint64) error {
+	last, s, err := t.stageBatchLocked(st, muts, bypassAdmission, gen)
 	st.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	err = t.log.Finish(ctx, s)
-	t.release(last)
-	return err
+	return t.finishAndRelease(ctx, s, last)
 }
 
 // enqueueLocked puts the linked records first to last at the end of the
@@ -467,8 +483,7 @@ func linkRecLocked(st *stripe, r *rec) {
 }
 
 // unlinkRun removes a consecutive run of records sharing the same key from
-// st.recs in O(1) per record under one stripe lock so readers never see a
-// partial WAL record.
+// st.recs under one stripe lock so readers never see a partial WAL record.
 func (t *Table) unlinkRun(first, last *rec) {
 	st := t.stripeOf(&first.key)
 	st.mu.Lock()

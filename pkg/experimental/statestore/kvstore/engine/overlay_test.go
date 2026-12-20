@@ -392,8 +392,9 @@ func TestOverlay128ByteNameAndHashCollisionChain(t *testing.T) {
 }
 
 func TestOverlayStructCosts(t *testing.T) {
-	if sz := int(unsafe.Sizeof(rec{})); sz > recCost {
-		t.Fatalf("unsafe.Sizeof(rec{}) = %d exceeds recCost %d", sz, recCost)
+	const mallocHeader = 8
+	if sz := int(unsafe.Sizeof(rec{})) + mallocHeader; sz > recCost {
+		t.Fatalf("record with allocation header = %d bytes, exceeds recCost %d", sz, recCost)
 	}
 	if sz := int(unsafe.Sizeof(Mutation{})); sz > applyMutationOverhead {
 		t.Fatalf("unsafe.Sizeof(Mutation{}) = %d exceeds applyMutationOverhead %d", sz, applyMutationOverhead)

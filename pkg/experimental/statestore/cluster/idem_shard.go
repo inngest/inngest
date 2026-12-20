@@ -247,8 +247,9 @@ func recycleKeyGate(g *idemKeyGate) {
 }
 
 type idemStripe struct {
-	mu      sync.RWMutex
-	entries map[idemMapKey]idemEntry
+	mu        sync.RWMutex
+	entries   map[idemMapKey]idemEntry
+	coldReads map[idemMapKey]idemColdRead
 	// pebbleDelGen increments whenever TombstoneWithRunID deletes an expired
 	// key from Pebble so drainOverlayToPebbleReclaimLocked can apply overlay
 	// batches without locking mu and never write a stale pre-delete copy.
@@ -260,6 +261,91 @@ type idemStripe struct {
 	// gateMu is a strict leaf mutex guarding per-key serialization gates.
 	gateMu sync.Mutex
 	gates  map[idemMapKey]*idemKeyGate
+}
+
+// an overlay entry can reach pebble and leave the stripe while a read
+// is in progress.  keep the last change only until the final reader exits.
+type idemColdRead struct {
+	readers   int
+	version   uint64
+	persisted *idemEntry
+}
+
+func (st *idemStripe) noteColdChangeLocked(mk idemMapKey, persisted *idemEntry) {
+	if r, ok := st.coldReads[mk]; ok {
+		r.version++
+		r.persisted = persisted
+		st.coldReads[mk] = r
+	}
+}
+
+func (st *idemStripe) removeEntryLocked(mk idemMapKey) {
+	delete(st.entries, mk)
+	st.noteColdChangeLocked(mk, nil)
+}
+
+// readColdLocked returns with the stripe locked.  check both the overlay
+// and its last eviction so a slow read cannot hide a newer committed value.
+func (st *idemStripe) readColdLocked(mk idemMapKey, get func(idemMapKey) (idemEntry, bool, error)) (idemEntry, bool, bool, error) {
+	if st.coldReads == nil {
+		st.coldReads = make(map[idemMapKey]idemColdRead)
+	}
+	before := st.coldReads[mk]
+	before.readers++
+	st.coldReads[mk] = before
+	defer func() {
+		r := st.coldReads[mk]
+		r.readers--
+		if r.readers == 0 {
+			delete(st.coldReads, mk)
+		} else {
+			st.coldReads[mk] = r
+		}
+	}()
+	st.mu.Unlock()
+	ent, found, err := func() (idemEntry, bool, error) {
+		defer st.mu.Lock()
+		return get(mk)
+	}()
+	if err != nil {
+		return idemEntry{}, false, false, err
+	}
+	if cur, ok := st.entries[mk]; ok {
+		return cur, true, true, nil
+	}
+	if current := st.coldReads[mk]; current.version != before.version {
+		if current.persisted == nil {
+			return idemEntry{}, false, false, nil
+		}
+		return *current.persisted, true, false, nil
+	}
+	return ent, found, false, nil
+}
+
+func (s *IdemStore) readOverlay(st *idemStripe, mk idemMapKey) (idemEntry, bool, int64) {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	ent, ok := st.entries[mk]
+	if !ok && s.pebble != nil {
+		return ent, false, 0
+	}
+	return ent, ok, s.clock.NowMS()
+}
+
+// readEntry samples the clock with the validated owner.  a sweep can
+// remove the old owner while the stripe is unlocked for a Pebble read.
+func (s *IdemStore) readEntry(st *idemStripe, mk idemMapKey) (idemEntry, bool, bool, int64, error) {
+	ent, ok, nowMS := s.readOverlay(st, mk)
+	if ok || s.pebble == nil {
+		return ent, ok, ok, nowMS, nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if ent, ok = st.entries[mk]; ok {
+		return ent, true, true, s.clock.NowMS(), nil
+	}
+	ent, ok, inOverlay, err := st.readColdLocked(mk, s.pebble.get)
+	return ent, ok, inOverlay, s.clock.NowMS(), err
 }
 
 // IdemStore is a WAL-backed, 16-stripe idempotency store for 24-hour keys and
@@ -732,6 +818,15 @@ func closeKeyGateBound(g *idemKeyGate) {
 	}
 }
 
+// ownsPrimaryGate checks the token after the engine pin.  a snapshot
+// install can clear the gate while the caller waits for apply.
+func (st *idemStripe) ownsPrimaryGate(mk idemMapKey, token uint64) bool {
+	st.gateMu.Lock()
+	defer st.gateMu.Unlock()
+	g := st.gates[mk]
+	return g != nil && g.primary && g.token == token && !g.hasLSN()
+}
+
 func (s *IdemStore) releaseUnboundKeyGate(mk idemMapKey, token uint64) {
 	st := &s.stripes[idemStripeIndex(mk.accountID, mk.key)]
 	st.gateMu.Lock()
@@ -747,6 +842,29 @@ func (s *IdemStore) releaseUnboundKeyGate(mk idemMapKey, token uint64) {
 		}
 	}
 	st.gateMu.Unlock()
+}
+
+// stagePrimaryKey checks the gate under the lock used by replay and reset.
+// a replicated record for this key must finish before another owner can stage.
+func (s *IdemStore) stagePrimaryKey(mk idemMapKey, token, gen uint64, payload []byte, bypassAdmission bool) (shard.Staged, error) {
+	s.stageOrderMu.Lock()
+	defer s.stageOrderMu.Unlock()
+	st := &s.stripes[idemStripeIndex(mk.accountID, mk.key)]
+	if gen != s.rt.StageGen() || !st.ownsPrimaryGate(mk, token) {
+		return shard.Staged{}, shard.ErrFenced
+	}
+	stage := s.rt.StageWithHook
+	if bypassAdmission {
+		stage = s.rt.StageWithHookBypassAdmission
+	}
+	return stage(payload, func(id shard.RecordID) error {
+		s.bindPrimaryKeyGateToLSN(mk, token, id.LSN)
+		if err := s.engAdapter.staging.AddStagedOwnedWithWaiter(id, payload); err != nil {
+			s.releaseKeyGateLSN(mk, id.LSN)
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *IdemStore) bindPrimaryKeyGateToLSN(mk idemMapKey, token, lsn uint64) {
@@ -981,10 +1099,7 @@ func (s *IdemStore) Claim(
 	// health errors, and leadership loss are strictly honored.
 	if st.gateCount.Load() == 0 && s.rt.AppliedLSN() >= s.rt.CommittedLSN() &&
 		!s.rt.NeedsCatchup() && !s.rt.Installing() && !s.rt.Wiping() {
-		nowMS := s.clock.NowMS()
-		st.mu.RLock()
-		cur, hadCur := st.entries[mk]
-		st.mu.RUnlock()
+		cur, hadCur, nowMS := s.readOverlay(st, mk)
 		if hadCur && nowMS < cur.expiresAtMS {
 			if st.gateCount.Load() == 0 && !s.rt.Closed() && !s.rt.Fenced() && !s.rt.ReplicaOnly() &&
 				!s.rt.Wiping() && !s.rt.NeedsCatchup() && !s.rt.Installing() && s.rt.UnhealthyError() == nil {
@@ -1005,6 +1120,7 @@ func (s *IdemStore) Claim(
 		}
 	}
 
+	gen := s.rt.StageGen()
 	token, err := s.acquirePrimaryKeyGate(ctx, mk)
 	if err != nil {
 		return ulid.ULID{}, IdemClaimNotFound, err
@@ -1025,35 +1141,27 @@ func (s *IdemStore) Claim(
 	if err := s.rt.BeginEngineOp(); err != nil {
 		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
 	}
-	if s.rt.Fenced() || s.rt.ReplicaOnly() {
-		s.rt.EndEngineOp()
+	pinned := true
+	endOp := func() {
+		if pinned {
+			pinned = false
+			s.rt.EndEngineOp()
+		}
+	}
+	defer endOp()
+	if s.rt.Fenced() || s.rt.ReplicaOnly() || gen != s.rt.StageGen() || !st.ownsPrimaryGate(mk, token) {
 		return ulid.ULID{}, IdemClaimNotFound, engine.ErrFenced
 	}
 	if uErr := s.rt.UnhealthyError(); uErr != nil {
-		s.rt.EndEngineOp()
 		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(uErr)
 	}
 
-	nowMS := s.clock.NowMS()
+	cur, hadCur, inOverlay, nowMS, readErr := s.readEntry(st, mk)
 	expiresAtMS := nowMS + ttl.Milliseconds()
-
-	st.mu.RLock()
-	cur, hadCur := st.entries[mk]
-	inOverlay := hadCur
-	if !hadCur && s.pebble != nil {
-		pEnt, pFound, pErr := s.pebble.get(mk)
-		if pErr != nil {
-			st.mu.RUnlock()
-			s.rt.RecordReadError(pErr)
-			s.rt.EndEngineOp()
-			return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(pErr)
-		}
-		if pFound {
-			cur = pEnt
-			hadCur = true
-		}
+	if readErr != nil {
+		s.rt.RecordReadError(readErr)
+		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(readErr)
 	}
-	st.mu.RUnlock()
 
 	if hadCur && nowMS < cur.expiresAtMS {
 		noOpRunID := cur.runID
@@ -1065,7 +1173,7 @@ func (s *IdemStore) Claim(
 		if cur.tombstoned {
 			noOpStatus = IdemClaimTombstone
 		}
-		s.rt.EndEngineOp()
+		endOp()
 		if gateOwned {
 			s.releaseUnboundKeyGate(mk, token)
 			gateOwned = false
@@ -1098,7 +1206,6 @@ func (s *IdemStore) Claim(
 					"suppressed", suppressed,
 				)
 			}
-			s.rt.EndEngineOp()
 			return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(ovErr)
 		}
 		s.pebble.overlayFullWarn.Succeed()
@@ -1106,21 +1213,9 @@ func (s *IdemStore) Claim(
 
 	payload := encodeIdemWALPayload(idemWALOpClaim, accountID, key, runID, expiresAtMS)
 
-	s.stageOrderMu.Lock()
-	staged, stageErr := s.rt.StageWithHook(payload, func(id shard.RecordID) error {
-		// Runs while Runtime.stageMu.RLock() is STILL held so Fence,
-		// AppendTermBarrier, Truncate, and Reset cannot race ahead of
-		// staging enqueue or key-gate LSN binding.
-		s.bindPrimaryKeyGateToLSN(mk, token, id.LSN)
-		gateOwned = false
-		if addErr := s.engAdapter.staging.AddStagedOwnedWithWaiter(id, payload); addErr != nil {
-			s.releaseKeyGateLSN(mk, id.LSN)
-			return addErr
-		}
-		return nil
-	})
-	s.stageOrderMu.Unlock()
-	s.rt.EndEngineOp()
+	staged, stageErr := s.stagePrimaryKey(mk, token, gen, payload, false)
+	gateOwned = stageErr != nil
+	endOp()
 	if stageErr != nil {
 		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(stageErr)
 	}
@@ -1182,6 +1277,7 @@ func (s *IdemStore) TombstoneWithRunID(
 	mk := idemMapKey{accountID: accountID, key: key}
 	st := &s.stripes[idemStripeIndex(accountID, key)]
 
+	gen := s.rt.StageGen()
 	token, err := s.acquirePrimaryKeyGate(ctx, mk)
 	if err != nil {
 		return err
@@ -1210,30 +1306,35 @@ func (s *IdemStore) TombstoneWithRunID(
 	}
 	err = func() error {
 		defer s.rt.EndEngineOp()
-		if s.rt.Fenced() || s.rt.ReplicaOnly() {
+		if s.rt.Fenced() || s.rt.ReplicaOnly() || gen != s.rt.StageGen() || !st.ownsPrimaryGate(mk, token) {
 			return engine.ErrFenced
 		}
 		if uErr := s.rt.UnhealthyError(); uErr != nil {
 			return uErr
 		}
 
-		nowMS := s.clock.NowMS()
 		st.mu.Lock()
+		locked := true
+		unlock := func() {
+			if locked {
+				locked = false
+				st.mu.Unlock()
+			}
+		}
+		defer unlock()
 		cur, exists := st.entries[mk]
 		inOverlay := exists
 		if !exists && s.pebble != nil {
-			pEnt, pFound, pErr := s.pebble.get(mk)
-			if pErr != nil {
-				st.mu.Unlock()
-				s.rt.RecordReadError(pErr)
-				return pErr
-			}
-			if pFound {
-				cur = pEnt
-				exists = true
+			var readErr error
+			cur, exists, inOverlay, readErr = st.readColdLocked(mk, s.pebble.get)
+			if readErr != nil {
+				unlock()
+				s.rt.RecordReadError(readErr)
+				return readErr
 			}
 		}
 
+		nowMS := s.clock.NowMS()
 		if exists && nowMS >= cur.expiresAtMS {
 			if inOverlay {
 				pruneLSN := s.versionPruneCutoff(s.rt.AppliedLSN())
@@ -1241,12 +1342,12 @@ func (s *IdemStore) TombstoneWithRunID(
 					if s.pebble != nil {
 						st.pebbleDelGen.Add(1)
 						if delErr := s.pebble.deleteKeysFromPebbleStripeLocked([]idemMapKey{mk}); delErr != nil {
-							st.mu.Unlock()
+							unlock()
 							s.rt.RecordEngineOpError(delErr)
 							return delErr
 						}
 					}
-					delete(st.entries, mk)
+					st.removeEntryLocked(mk)
 					s.overlayCount.Add(-1)
 				}
 			}
@@ -1256,7 +1357,7 @@ func (s *IdemStore) TombstoneWithRunID(
 		targetExp := origExpiresAtMS
 		if exists {
 			if cur.runID != runID {
-				st.mu.Unlock()
+				unlock()
 				noOp = true
 				noOpLSN = cur.walLSN
 				if noOpLSN == 0 {
@@ -1269,7 +1370,7 @@ func (s *IdemStore) TombstoneWithRunID(
 				targetExp = cur.expiresAtMS
 			}
 			if cur.tombstoned && cur.expiresAtMS <= targetExp {
-				st.mu.Unlock()
+				unlock()
 				noOp = true
 				noOpLSN = cur.walLSN
 				if noOpLSN == 0 {
@@ -1278,7 +1379,7 @@ func (s *IdemStore) TombstoneWithRunID(
 				return nil
 			}
 		}
-		st.mu.Unlock()
+		unlock()
 
 		if targetExp <= nowMS {
 			noOp = true
@@ -1288,20 +1389,11 @@ func (s *IdemStore) TombstoneWithRunID(
 
 		payload := encodeIdemWALPayload(idemWALOpTombstone, accountID, key, runID, targetExp)
 
-		s.stageOrderMu.Lock()
-		stRes, stageErr := s.rt.StageWithHookBypassAdmission(payload, func(id shard.RecordID) error {
-			s.bindPrimaryKeyGateToLSN(mk, token, id.LSN)
-			gateOwned = false
-			if addErr := s.engAdapter.staging.AddStagedOwnedWithWaiter(id, payload); addErr != nil {
-				s.releaseKeyGateLSN(mk, id.LSN)
-				return addErr
-			}
-			return nil
-		})
-		s.stageOrderMu.Unlock()
+		stRes, stageErr := s.stagePrimaryKey(mk, token, gen, payload, true)
 		if stageErr != nil {
 			return stageErr
 		}
+		gateOwned = false
 		staged = stRes
 		return nil
 	}()
@@ -1402,48 +1494,26 @@ func (s *IdemStore) LookupContext(ctx context.Context, accountID, key string) (u
 		}
 	}
 
-	var (
-		ent       idemEntry
-		ok        bool
-		nowMS     int64
-		pebbleErr error
-	)
-
+	gen := s.rt.StageGen()
 	err := s.rt.BeginEngineOp()
 	if err == nil {
-		nowMS = s.clock.NowMS()
-		st.mu.RLock()
-		ent, ok = st.entries[mk]
-		if !ok && s.pebble != nil {
-			ent, ok, pebbleErr = s.pebble.get(mk)
+		defer s.rt.EndEngineOp()
+	} else if !errors.Is(err, shard.ErrNeedsCatchup) || s.rt.CommitTracking() || s.rt.Installing() || s.rt.Wiping() || s.rt.Closed() {
+		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
+	}
+	// a standalone store can retain intact keys after a refused rollback.
+	// without an engine pin, check for a concurrent install again after I/O.
+	ent, ok, _, nowMS, readErr := s.readEntry(st, mk)
+	if err != nil && (gen != s.rt.StageGen() || !s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.Wiping() || s.rt.Closed()) {
+		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
+	}
+	if readErr != nil {
+		if err == nil {
+			s.rt.RecordReadError(readErr)
+		} else if recordErr := s.recordStandaloneReadError(gen, readErr); recordErr != nil {
+			return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(recordErr)
 		}
-		st.mu.RUnlock()
-		if pebbleErr != nil {
-			s.rt.RecordReadError(pebbleErr)
-		}
-		s.rt.EndEngineOp()
-		if pebbleErr != nil {
-			return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(pebbleErr)
-		}
-	} else {
-		// On a standalone non-commit-tracked store whose RebuildFromWAL refused
-		// rollback without wiping live keys (NeedsCatchup && !Installing &&
-		// !Wiping), preserve read access to intact local keys.
-		if errors.Is(err, shard.ErrNeedsCatchup) && !s.rt.CommitTracking() && !s.rt.Installing() && !s.rt.Wiping() && !s.rt.Closed() {
-			nowMS = s.clock.NowMS()
-			st.mu.RLock()
-			ent, ok = st.entries[mk]
-			if !ok && s.pebble != nil {
-				ent, ok, pebbleErr = s.pebble.get(mk)
-			}
-			st.mu.RUnlock()
-			if pebbleErr != nil {
-				s.rt.RecordReadError(pebbleErr)
-				return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(pebbleErr)
-			}
-		} else {
-			return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(err)
-		}
+		return ulid.ULID{}, IdemClaimNotFound, mapIdemShardErr(readErr)
 	}
 
 	if !ok {
@@ -1456,6 +1526,18 @@ func (s *IdemStore) LookupContext(ctx context.Context, accountID, key string) (u
 		return ent.runID, IdemClaimTombstone, nil
 	}
 	return ent.runID, IdemClaimExists, nil
+}
+
+// recordStandaloneReadError holds the same lock as snapshot replacement.
+// an error from the old database must leave the restored shard healthy.
+func (s *IdemStore) recordStandaloneReadError(gen uint64, readErr error) error {
+	return s.rt.WithReclaim(func() error {
+		if gen != s.rt.StageGen() || !s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.Wiping() || s.rt.Closed() {
+			return shard.ErrNeedsCatchup
+		}
+		s.rt.RecordReadError(readErr)
+		return nil
+	})
 }
 
 // -----------------------------------------------------------------------------
@@ -1561,7 +1643,7 @@ func (s *IdemStore) sweepExpiredReclaimLocked(ctx context.Context) (int, error) 
 			if len(expiredKeys) > 0 {
 				if err := s.pebble.deleteKeysFromPebbleStripeLocked(expiredKeys); err == nil {
 					for _, k := range expiredKeys {
-						delete(st.entries, k)
+						st.removeEntryLocked(k)
 						s.overlayCount.Add(-1)
 						removed++
 						budget--
@@ -1574,7 +1656,7 @@ func (s *IdemStore) sweepExpiredReclaimLocked(ctx context.Context) (int, error) 
 					continue
 				}
 				if cutoffMS >= ent.expiresAtMS {
-					delete(st.entries, k)
+					st.removeEntryLocked(k)
 					removed++
 					budget--
 					if budget <= 0 {
@@ -1694,7 +1776,7 @@ func (s *IdemStore) checkpointMemoryReclaimLocked(ctx context.Context, upTo uint
 				if ent.walLSN <= safeLSN {
 					if cutoffMS >= eff.expiresAtMS {
 						if ent.walLSN <= pruneLSN {
-							delete(st.entries, k)
+							st.removeEntryLocked(k)
 						}
 						continue
 					}
@@ -1757,7 +1839,7 @@ func (s *IdemStore) checkpointMemoryReclaimLocked(ctx context.Context, upTo uint
 			if ent.walLSN <= safeLSN {
 				if cutoffMS >= eff.expiresAtMS {
 					if ent.walLSN <= pruneLSN {
-						delete(st.entries, k)
+						st.removeEntryLocked(k)
 					}
 					continue
 				}
@@ -1926,14 +2008,11 @@ func (s *IdemStore) applyRecordMemoryWithOutcome(rec wal.Record) (idemMapKey, id
 	inOverlay := exists
 	snapPinned := s.minSnapFloor.Load() > 0
 	if !exists && s.pebble != nil && snapPinned {
-		pEnt, pFound, pErr := s.pebble.get(mk)
-		if pErr != nil {
-			return idemMapKey{}, idemApplyOutcome{}, pErr
+		cur, exists, inOverlay, err = st.readColdLocked(mk, s.pebble.get)
+		if err != nil {
+			return idemMapKey{}, idemApplyOutcome{}, err
 		}
-		if pFound {
-			cur = pEnt
-			exists = true
-		}
+		snapPinned = s.minSnapFloor.Load() > 0
 	}
 
 	var (
@@ -2840,6 +2919,9 @@ func (s *IdemStore) clearAllStripes() {
 		st := &s.stripes[i]
 		st.mu.Lock()
 		clear(st.entries)
+		for k := range st.coldReads {
+			st.noteColdChangeLocked(k, nil)
+		}
 		st.mu.Unlock()
 	}
 	s.overlayCount.Store(0)

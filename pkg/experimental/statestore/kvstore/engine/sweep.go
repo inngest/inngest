@@ -90,13 +90,22 @@ func (t *Table) SweepBatch(ctx context.Context, cursor []byte, limit int) (next 
 	// every delete is staged before the first commit wait, so the waits
 	// share WAL syncs.
 	t.sweepStaged = t.sweepStaged[:0]
-	for i := range t.sweepKeys {
+	// finish earlier deletes even if a later engine read panics.  a
+	// missing Finish stops replication at the first skipped LSN.
+	defer func() {
+		var finishErr error
+		deleted, finishErr = t.finishSweep(ctx)
+		if err == nil && finishErr != nil {
+			next, err = cursor, finishErr
+		}
+	}()
+	for i := 0; i < len(t.sweepKeys); {
 		k := &t.sweepKeys[i]
 		st := t.stripeOf(k)
 		st.mu.Lock()
 		// the engine can be behind the overlay.  a write after the scan
 		// can have set a later expiry, and its record is the newest state.
-		_, cur, ok, serr := t.newestLocked(st, k)
+		src, cur, ok, serr := t.newestLocked(ctx, st, k)
 		if serr == nil && ok && expired(cur.ExpiresAtMS, now) {
 			var r *rec
 			var s Staged
@@ -105,9 +114,9 @@ func (t *Table) SweepBatch(ctx context.Context, cursor []byte, limit int) (next 
 					{Op: OpDeleteListItems, Key: *k},
 					{Op: OpDelete, Key: *k},
 				}
-				r, s, serr = t.stageBatchLocked(st, muts[:], true)
+				r, s, serr = t.stageBatchLocked(st, muts[:], true, src.gen)
 			} else if r, serr = t.newRec(OpDelete, k, &kvstore.Meta{}, 0); serr == nil {
-				s, serr = t.stageLocked(st, r, true)
+				s, serr = t.stageLocked(st, r, true, src.gen)
 			}
 			if serr == nil {
 				t.sweepStaged = append(t.sweepStaged, sweepStaged{
@@ -117,22 +126,27 @@ func (t *Table) SweepBatch(ctx context.Context, cursor []byte, limit int) (next 
 			}
 		}
 		st.mu.Unlock()
-		if serr != nil {
-			err = serr
-			break
+		if serr == errWriteTruncated {
+			continue
 		}
+		if serr != nil {
+			return cursor, scanned, 0, serr
+		}
+		i++
 	}
+	return next, scanned, 0, nil
+}
 
+func (t *Table) finishSweep(ctx context.Context) (int, error) {
+	defer clear(t.sweepStaged)
 	switch len(t.sweepStaged) {
 	case 0:
+		return 0, nil
 	case 1:
-		ferr := t.log.Finish(ctx, t.sweepStaged[0].s)
-		t.release(t.sweepStaged[0].r)
-		if ferr == nil {
-			deleted++
-		} else if err == nil {
-			err = ferr
+		if err := t.finishAndRelease(ctx, t.sweepStaged[0].s, t.sweepStaged[0].r); err != nil {
+			return 0, err
 		}
+		return 1, nil
 	default:
 		finishCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -146,8 +160,7 @@ func (t *Table) SweepBatch(ctx context.Context, cursor []byte, limit int) (next 
 		// a missing LSN stops replication of later writes.
 		for _, item := range t.sweepStaged {
 			wg.Go(func() {
-				ferr := t.log.Finish(finishCtx, item.s)
-				t.release(item.r)
+				ferr := t.finishAndRelease(finishCtx, item.s, item.r)
 				if ferr == nil {
 					delCount.Add(1)
 				} else {
@@ -159,14 +172,6 @@ func (t *Table) SweepBatch(ctx context.Context, cursor []byte, limit int) (next 
 			})
 		}
 		wg.Wait()
-		deleted += int(delCount.Load())
-		if err == nil && firstErr != nil {
-			err = firstErr
-		}
+		return int(delCount.Load()), firstErr
 	}
-	clear(t.sweepStaged)
-	if err != nil {
-		return cursor, scanned, deleted, err
-	}
-	return next, scanned, deleted, nil
 }
