@@ -185,6 +185,16 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		echo "==> Checking $$cfg ($$spec)"; \
 		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock $$flags -config "$$cfg" "$$spec"; \
 	done
+	@# ClusterPartitionMove specs run with deadlock checking ON so any wedged migration state fails CI.
+	@set -e; cd $(STATESTORE_SPEC_DIR); \
+	for pair in \
+		"ClusterPartitionMove.cfg:ClusterPartitionMove.tla" \
+		"ClusterPartitionMove_Liveness.cfg:ClusterPartitionMove.tla:-lncheck final"; do \
+		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
+		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
+		echo "==> Checking $$cfg ($$spec) [deadlock check ON]"; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) $$flags -config "$$cfg" "$$spec"; \
+	done
 	@# these two cfgs turn every area on and do not finish exhaustively.
 	@set -e; cd $(STATESTORE_SPEC_DIR); \
 	for cfg in StateStoreProtocol_DurableAcks.cfg StateStoreProtocol_Expand.cfg; do \
