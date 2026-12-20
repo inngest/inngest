@@ -95,6 +95,32 @@ func (s SlotTable) Clone() SlotTable {
 	return SlotTable{shards: slices.Clone(s.shards)}
 }
 
+// mapSlots returns a new SlotTable whose entries are fn(id) for each slot in s.
+// An empty SlotTable returns the zero value.
+func (s SlotTable) mapSlots(fn func(uint32) uint32) SlotTable {
+	if len(s.shards) == 0 {
+		return SlotTable{}
+	}
+	out := make([]uint32, len(s.shards))
+	for slot, id := range s.shards {
+		out[slot] = fn(id)
+	}
+	return SlotTable{shards: out}
+}
+
+// setSlotsMatching sets s.shards[slot] = newValue for every slot where
+// match.shards[slot] == target.
+func (s *SlotTable) setSlotsMatching(match SlotTable, target, newValue uint32) {
+	if len(s.shards) != SlotCount || len(match.shards) != SlotCount {
+		return
+	}
+	for slot, id := range match.shards {
+		if id == target {
+			s.shards[slot] = newValue
+		}
+	}
+}
+
 // validate checks that s is empty when kindShards is empty, and that each
 // slot points at a shard in kindShards when it is not.
 func (s SlotTable) validate(kind ShardKind, kindShards map[uint32]bool) error {
@@ -140,6 +166,9 @@ func (s *SlotTable) UnmarshalJSON(b []byte) error {
 	var total uint64
 	for _, run := range runs {
 		total += uint64(run[1])
+		if total > SlotCount {
+			return fmt.Errorf("slot table exceeds %d slots", SlotCount)
+		}
 	}
 	if total != 0 && total != SlotCount {
 		return fmt.Errorf("slot table has %d slots, expected 0 or %d", total, SlotCount)
