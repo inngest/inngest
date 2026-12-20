@@ -1,0 +1,11 @@
+package ssqueue
+
+import (
+	"context"
+	"github.com/inngest/inngest/pkg/execution/queue"
+)
+
+// Phase0Scan starts after the queue node returns a provisional reservation.
+func (s *Shard) Phase0Scan(ctx context.Context, rt queue.QueueScannerRuntime, qp queue.QueueProcessor, resp ClaimWorkResp) {
+	s.processClaimedBatch(ctx, rt, qp, true, qp.Options(), nil, resp, true, nil)
+}

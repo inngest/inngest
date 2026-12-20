@@ -1,0 +1,78 @@
+package cluster
+
+import (
+	"context"
+	api "github.com/inngest/inngest/pkg/constraintapi"
+	"github.com/inngest/inngest/pkg/util/errs"
+	"time"
+)
+
+type Phase0Result func() (*api.CapacityAcquireResponse, errs.InternalError)
+
+// Phase0Submit puts calls for one shard on the same stream.  each caller
+// waits for its own response so a late response cannot delay its peers.
+// a nil slice sends all callers through Acquire.
+func (c *Client) Phase0Submit(ctx context.Context, reqs []*api.CapacityAcquireRequest) []Phase0Result {
+	tbl := c.table.Load()
+	if tbl == nil {
+		c.refresh(ctx, "", "", 0)
+		tbl = c.table.Load()
+	}
+	if tbl == nil || len(reqs) == 0 {
+		return nil
+	}
+	shard := tbl.ShardOf(reqs[0].AccountID)
+	if shard < 0 {
+		return nil
+	}
+	for _, r := range reqs[1:] {
+		if tbl.ShardOf(r.AccountID) != shard {
+			return nil
+		}
+	}
+	info := tbl.Nodes[tbl.Shards[shard].Primary]
+	if info.Addr == "" {
+		return nil
+	}
+	st, err := c.stream(ctx, info.Addr, info.Protocols)
+	if err != nil || len(reqs) > st.max {
+		return nil
+	}
+	calls := make([]*call, len(reqs))
+	results := make([]Phase0Result, len(reqs))
+	for i, req := range reqs {
+		cl := &call{req: Request{Op: OpAcquire, Acquire: req}, done: make(chan struct{}, 1)}
+		calls[i] = cl
+		results[i] = func() (*api.CapacityAcquireResponse, errs.InternalError) {
+			select {
+			case <-cl.done:
+				if cl.down || (cl.resp.Err != nil && cl.resp.Err.NotPrimary != nil) {
+					return c.Acquire(ctx, req)
+				}
+				if cl.resp.Err != nil {
+					return nil, internalError(cl.resp.Err)
+				}
+				return cl.resp.Acquire, nil
+			case <-ctx.Done():
+				cl.canceled.Store(true)
+				return nil, errs.Wrap(0, true, "%w", ctx.Err())
+			}
+		}
+	}
+	st.mu.Lock()
+	if st.dead.Load() || len(st.queue)+len(calls) > st.maxQueue ||
+		len(st.inflight) > 0 && time.Since(time.Unix(0, st.lastProgress.Load())) >= st.staleTimeout {
+		st.mu.Unlock()
+		return nil
+	}
+	st.queue = append(st.queue, calls...)
+	wake := st.waiting && st.canSendLocked()
+	if wake {
+		st.waiting = false
+	}
+	st.mu.Unlock()
+	if wake {
+		st.wake <- struct{}{}
+	}
+	return results
+}

@@ -1,0 +1,48 @@
+{
+  "revision": "fba90a285",
+  "cluster": {"storage_nodes": 4, "storage_type": "i8g.4xlarge", "rf": 3, "shards": 48, "wal_delay_ms": 1},
+  "sources": {"queue": "124717_c856a5a2f_queue-fullthrottle-5m", "other": "113231_e6eba509b_all-other-engines-max"},
+  "suites": {
+    "queuesoak_full": {
+      "seconds": 300,
+      "historical_log_sha256": "7c01949d68cefc44366e6ba4eb6344cbf14c2db1354c6bd0c2d4393d86bd9063",
+      "historical_ack_cancel_races": 24,
+      "min_throughput": {"enq/s": 91558.2, "ack/s": 91337.6},
+      "max_server_p99_ms": {"queue_enqueue": 36.33, "queue_claim_work_node": 23.46, "queue_confirm_lease_batch": 27.90, "queue_ack_lease_batch": 22.10}
+    },
+    "01_run_idem_1k_w1024": {
+      "seconds": 90,
+      "min_throughput": {"runs/s": 49807.2, "ops/s": 297844.9},
+      "max_server_p99_ms": {"create_run": 8.71, "idem_claim": 16.49, "save_step": 8.82, "load_execution_state": 0.95},
+      "max_client_p99_ms": {"Create": 16.13}
+    },
+    "02_run_only_1k_w1024": {
+      "seconds": 90,
+      "min_throughput": {"runs/s": 70466.7, "ops/s": 421394.6},
+      "max_server_p99_ms": {"create_run": 7.90, "save_step": 7.31, "load_execution_state": 0.96, "delete_run": 7.67},
+      "max_client_p99_ms": {"Create": 6.73}
+    },
+    "03_run_mixed_w512": {
+      "seconds": 90,
+      "min_throughput": {"runs/s": 11929.6, "ops/s": 114374.0},
+      "max_server_p99_ms": {"create_run": 15.84, "save_step": 11.70},
+      "max_client_p99_ms": {"ColdLoad": 6.25}
+    },
+    "04_kv_flat4k_w1024": {
+      "seconds": 90,
+      "min_throughput": {"ops/s": 436305.9},
+      "max_server_p99_ms": {"kv_set": 9.34, "kv_get": 1.03, "kv_delete": 9.26}
+    },
+    "05_kv_mixed_w512": {
+      "seconds": 90,
+      "min_throughput": {"ops/s": 51516.1},
+      "max_server_p99_ms": {"kv_set": 18.61, "kv_get": 0.19, "kv_range": 6.49, "kv_list_push": 13.40}
+    },
+    "06_exec_e2e_all4": {
+      "seconds": 120,
+      "min_throughput": {"workflows/s": 10937.5, "steps/s": 39694.0},
+      "required_ops": ["create_run", "delete_run", "idem_claim", "kv_delete", "kv_get", "kv_set", "load_execution_state", "queue_ack_lease_batch", "queue_claim_work_node", "queue_commit_lease", "queue_confirm_lease_batch", "queue_enqueue", "save_step"],
+      "all_server_p99_ms_below": 10
+    }
+  }
+}

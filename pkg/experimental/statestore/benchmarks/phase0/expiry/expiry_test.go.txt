@@ -1,0 +1,103 @@
+package engine
+
+import (
+	"encoding/binary"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+)
+
+func BenchmarkPhase05Deferrals100K(b *testing.B) {
+	const total = 100_000
+	var gaps []time.Duration
+	maxBatch := 0
+	var maxHold time.Duration
+	recordHold := func(name string, d time.Duration) {
+		if name == "ready_hub" {
+			maxHold = max(maxHold, d)
+		}
+	}
+	b.StopTimer()
+	for range b.N {
+		clk := sys.NewRealClock()
+		h := NewReadyHub(clk, 0, 4)
+		now := clk.NowMS()
+		for i := range total {
+			h.OnReadyEvent(queue.ReadyEvent{
+				Kind: queue.ReadyEventReady, Pointer: testReadyHubPtrID(uint32(i+1), 1),
+				MinAtMS: now - 10, Count: 1, Priority: 100, AwaitingConfirm: true, ProvisionalLeaseUntilMS: now - 1,
+			})
+		}
+		var last time.Duration
+		released := 0
+		h.SetWakeSink(func(n int) {
+			ts := clk.MonoNow()
+			gaps = append(gaps, ts-last)
+			maxBatch = max(maxBatch, n)
+			released += n
+			last = clk.MonoNow()
+		})
+		lockrank.FlushHoldMax(func(string, time.Duration) {})
+		b.StartTimer()
+		last = clk.MonoNow()
+		h.ReleaseExpiredDeferrals(now)
+		b.StopTimer()
+		lockrank.FlushHoldMax(recordHold)
+		h.SetWakeSink(nil)
+		if released != total || h.HasExpiredDeferrals(now) {
+			b.Fatalf("released %d of %d", released, total)
+		}
+		h.Close()
+	}
+	slices.Sort(gaps)
+	b.ReportMetric(float64(maxHold.Nanoseconds())/1000, "us/hold_max")
+	b.ReportMetric(float64(len(gaps))/float64(b.N), "batches/op")
+	b.ReportMetric(float64(maxBatch), "items/max")
+	b.ReportMetric(float64(gaps[(len(gaps)*99-1)/100].Nanoseconds())/1000, "us/p99")
+	b.ReportMetric(float64(gaps[len(gaps)-1].Nanoseconds())/1000, "us/max")
+}
+
+func BenchmarkPhase05Provisional100K(b *testing.B) {
+	const total = 100_000
+	s := newProvStore(0, 1)
+	for i := range total {
+		var id queue.ItemKey
+		binary.LittleEndian.PutUint64(id[:], uint64(i))
+		if _, ok := s.Reserve(provEntry{Pointer: testReadyHubPtrID(uint32(i%1000+1), 1), ItemIDHash: id, LeaseExpiresAtMS: int64(1 + (i*7919)%total)}); !ok {
+			b.Fatal(i)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		due  int64
+	}{{"idle", 0}, {"one", 1}, {"all", total}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := len(s.CollectExpired(tc.due, 256)); got != min(int(tc.due), 256) {
+					b.Fatal(got)
+				}
+			}
+		})
+	}
+	b.Run("replace", func(b *testing.B) {
+		b.ReportAllocs()
+		i := 0
+		for b.Loop() {
+			var id queue.ItemKey
+			binary.LittleEndian.PutUint64(id[:], uint64(i%total))
+			e, ok := s.Delete(id)
+			if !ok {
+				b.Fatal(i)
+			}
+			if _, ok := s.Reserve(e); !ok {
+				b.Fatal(i)
+			}
+			i++
+		}
+	})
+}

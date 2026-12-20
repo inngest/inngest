@@ -1,0 +1,40 @@
+package cluster
+
+import (
+	"bytes"
+	"context"
+	"testing"
+	"time"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/benchmarks/phase0/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPhase0ColdClaim(t *testing.T) {
+	tc := newQueueTCPCluster(t, 3, 2, 3)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	c := tc.client
+	id := c.QueueShardIDs()[0]
+	sr, ok := tc.coord.Table().Shard(id)
+	require.True(t, ok)
+	ptr := makeQueuePointerForGroup(findQueueGroupForShard(t, tc.coord.Table(), id, 81), 1, 3)
+	data := bytes.Repeat([]byte("x"), 1229)
+	copy(data[1225:], "P0CD")
+	require.True(t, coldlog.Marked(data))
+	key := []byte("probe")
+	req := queue.EnqueueReq{Pointer: ptr, ItemID: key, GroupID: testBytes16(0x55), AtMS: tc.clk.NowMS() - 10, Payload: data}
+	_, err := c.QueueEnqueue(ctx, req)
+	require.NoError(t, err)
+	table := tc.nodes[sr.Primary].QueueShard(id).Table()
+	local, err := table.GetItem(ctx, queue.HashItemID(key))
+	require.NoError(t, err)
+	require.True(t, coldlog.IsRef(local.Payload))
+	resp, err := c.QueueClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr, MaxItems: 32, LeaseTTLMS: 60000})
+	require.NoError(t, err)
+	require.Len(t, resp.Items, 1)
+	item := resp.Items[0]
+	require.Equal(t, data, item.Payload)
+	require.NoError(t, c.QueueAckLease(ctx, queue.AckLeaseReq{ItemIDHash: item.ItemIDHash, LeaseToken: item.LeaseToken}))
+}

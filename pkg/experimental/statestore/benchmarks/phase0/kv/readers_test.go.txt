@@ -1,0 +1,74 @@
+package engine
+
+import (
+	"fmt"
+	"testing"
+)
+
+// the stripe stays locked while one writer updates every active list
+// reader.  exclude WAL, engine I/O and reader setup from this measurement.
+func BenchmarkPhase05ListReaders(b *testing.B) {
+	k := listKey(b, 1, "list")
+	h := k.KeyHash()
+	ids := make([]string, 4096)
+	records := make([]rec, len(ids))
+	for i := range ids {
+		ids[i] = fmt.Sprintf("item-%04d", i)
+		r := &records[i]
+		r.op, r.key, r.keyHash = OpDeleteListItem, k, h
+		r.itemIDLen = uint8(copy(r.itemID[:], ids[i]))
+	}
+	for _, count := range []int{0, 1, 8, 64} {
+		for _, batch := range []int{1, len(ids)} {
+			b.Run(fmt.Sprintf("readers=%d/records=%d", count, batch), func(b *testing.B) {
+				st := stripe{}
+				for range count {
+					m := newListRead(&k, ids)
+					defer m.release()
+					w := st.watchLocked(m)
+					defer st.unwatchLocked(w, m, w.version)
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					st.mu.Lock()
+					for i := range batch {
+						st.recordWrite(&records[i])
+					}
+					st.mu.Unlock()
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkPhase05ListReaderSetup(b *testing.B) {
+	k := listKey(b, 1, "list")
+	ids := make([]string, 4096)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("item-%04d", i)
+	}
+	for _, n := range []int{1, 4096} {
+		for _, count := range []int{1, 2, 3} {
+			b.Run(fmt.Sprintf("readers=%d/ids=%d", count, n), func(b *testing.B) {
+				var st stripe
+				var reads [3]*metaRead
+				for i := range count {
+					reads[i] = newListRead(&k, ids[:n])
+					defer reads[i].release()
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					st.mu.Lock()
+					var w *metaWatch
+					for i := range count {
+						w = st.watchLocked(reads[i])
+					}
+					for i := range count {
+						st.unwatchLocked(w, reads[i], 0)
+					}
+					st.mu.Unlock()
+				}
+			})
+		}
+	}
+}

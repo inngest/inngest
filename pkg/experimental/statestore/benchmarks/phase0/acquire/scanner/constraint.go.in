@@ -1,0 +1,90 @@
+// command constraint starts one of three temporary capacity nodes.
+// use an isolated network because the TCP listeners accept unauthenticated traffic.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net/netip"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/inngest/inngest/pkg/constraintapi/cluster"
+	"github.com/inngest/inngest/pkg/constraintapi/cluster/raftcoord"
+	"github.com/inngest/inngest/pkg/constraintapi/cluster/tcp"
+)
+
+func main() {
+	raw := flag.String("peers", "", "three comma-separated private IPv4 addresses with optional ports")
+	idx := flag.Int("index", -1, "zero-based index of this node")
+	flag.Parse()
+	hosts := strings.Split(*raw, ",")
+	if len(hosts) != 3 || *idx < 0 || *idx >= len(hosts) {
+		flag.Usage()
+		os.Exit(2)
+	}
+	peers := make([]raftcoord.Peer, len(hosts))
+	for i, host := range hosts {
+		if !strings.Contains(host, ":") {
+			host += ":9100"
+		}
+		addr, err := netip.ParseAddrPort(host)
+		if err != nil || !addr.Addr().Is4() || (!addr.Addr().IsPrivate() && !addr.Addr().IsLoopback()) || addr.Port() == 0 || addr.Port() == 65535 {
+			log.Fatalf("invalid private address %q", host)
+		}
+		peers[i] = raftcoord.Peer{
+			ID: fmt.Sprintf("n%d", i), Voter: true, Addr: addr.String(),
+			RaftAddr: netip.AddrPortFrom(addr.Addr(), addr.Port()+1).String(),
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, peers[*idx], peers); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context, me raftcoord.Peer, peers []raftcoord.Peer) error {
+	tr, mux := tcp.New(), cluster.NewMux()
+	ln, err := tr.Listen(me.Addr, mux.Accept)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	co, err := raftcoord.New(raftcoord.Config{
+		ID: me.ID, Addr: me.Addr, Peers: peers, Shards: 1, RF: len(peers),
+		Transport: tr, Mux: mux, InMemory: true,
+		HeartbeatInterval: 100 * time.Millisecond, HeartbeatTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	defer co.Close()
+	node, err := cluster.NewNode(cluster.Config{
+		Name: me.ID, Addr: me.Addr, Coordinator: co, Transport: tr, Mux: mux,
+		HeartbeatInterval: 100 * time.Millisecond, AckTimeout: 30 * time.Second, DialBackoff: 5 * time.Millisecond,
+	})
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+	log.Printf("node %s listening on %s and %s", me.ID, me.Addr, me.RaftAddr)
+	for {
+		tab, changed := co.Table()
+		if len(tab.Shards) == 1 && len(tab.Shards[0].InSync) == len(peers) && tab.Shards[0].Primary != "" {
+			log.Printf("READY node=%s primary=%s in_sync=%v", me.ID, tab.Shards[0].Primary, tab.Shards[0].InSync)
+			<-ctx.Done()
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-changed:
+		}
+	}
+}

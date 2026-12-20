@@ -1,0 +1,425 @@
+package acquire_test
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	api "github.com/inngest/inngest/pkg/constraintapi"
+	"github.com/inngest/inngest/pkg/constraintapi/cluster"
+	"github.com/inngest/inngest/pkg/constraintapi/cluster/tcp"
+	"github.com/inngest/inngest/pkg/enums"
+	"github.com/inngest/inngest/pkg/execution/queue"
+	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/inngest/inngest/pkg/util"
+	"github.com/inngest/inngest/pkg/util/errs"
+	"github.com/oklog/ulid/v2"
+	"github.com/stretchr/testify/require"
+)
+
+const expression = "event.data.account_id"
+
+type slotKey struct{}
+type scanItem struct {
+	group             *scanGroup
+	delay             <-chan struct{}
+	claim             ssqueue.ClaimWorkResp
+	custom            string
+	key               string
+	decision          time.Duration
+	lease, dispatched ulid.ULID
+	confirmed, parked bool
+}
+type scanGroup struct {
+	items      [width]scanItem
+	reserved   time.Time
+	dispatched atomic.Int32
+	mu         sync.Mutex
+	requests   []*api.CapacityAcquireRequest
+	results    []cluster.Phase0Result
+	ready      chan struct{}
+	timer      *time.Timer
+	flushed    bool
+}
+
+type scannerManager struct {
+	*cluster.Client
+	batch bool
+}
+
+// collect bounds the wait for missing reservations.  each scanner keeps
+// its own answer so dispatch can start before the last response arrives.
+func (m *scannerManager) collect(ctx context.Context, g *scanGroup, req *api.CapacityAcquireRequest) cluster.Phase0Result {
+	g.mu.Lock()
+	if g.flushed {
+		g.mu.Unlock()
+		return nil
+	}
+	idx := len(g.requests)
+	g.requests = append(g.requests, req)
+	flush := func() {
+		g.flushed = true
+		g.results = m.Phase0Submit(ctx, g.requests)
+		close(g.ready)
+	}
+	if idx == 0 {
+		g.timer = time.AfterFunc(2*time.Millisecond, func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if !g.flushed {
+				flush()
+			}
+		})
+	}
+	if len(g.requests) == width {
+		g.timer.Stop()
+		flush()
+	}
+	g.mu.Unlock()
+	<-g.ready
+	if g.results == nil {
+		return nil
+	}
+	return g.results[idx]
+}
+
+func (m *scannerManager) Acquire(ctx context.Context, req *api.CapacityAcquireRequest) (*api.CapacityAcquireResponse, errs.InternalError) {
+	slot := ctx.Value(slotKey{}).(*scanItem)
+	slot.key = req.IdempotencyKey
+	for _, c := range req.Constraints {
+		if c.Concurrency != nil && c.Concurrency.KeyExpressionHash == expression {
+			slot.custom = c.Concurrency.EvaluatedKeyHash
+		}
+	}
+	var wait cluster.Phase0Result
+	if m.batch {
+		wait = m.collect(ctx, slot.group, req)
+	}
+	var resp *api.CapacityAcquireResponse
+	var err errs.InternalError
+	if wait != nil {
+		resp, err = wait()
+	} else {
+		resp, err = m.Client.Acquire(ctx, req)
+	}
+	slot.decision = time.Since(slot.group.reserved)
+	if resp != nil && len(resp.Leases) == 1 {
+		slot.lease = resp.Leases[0].LeaseID
+	}
+	return resp, err
+}
+
+type queueStub struct{ ssqueue.QueueClient }
+
+func (queueStub) ConfirmLeaseBatch(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error) {
+	item := ctx.Value(slotKey{}).(*scanItem)
+	item.confirmed = len(req.Items) == 1 && req.Items[0].ItemIDHash == item.claim.Items[0].ItemIDHash
+	return stqueue.ConfirmLeaseBatchResp{Results: []stqueue.ConfirmLeaseItemResult{{LeaseExpiresAtMS: time.Now().Add(queue.QueueLeaseDuration).UnixMilli()}}}, nil
+}
+
+func (queueStub) UnclaimAndPark(ctx context.Context, req stqueue.UnclaimAndParkReq) error {
+	item := ctx.Value(slotKey{}).(*scanItem)
+	item.parked = len(req.Items) == 1 && req.Items[0].ItemIDHash == item.claim.Items[0].ItemIDHash && (req.ParkTTLMS > 0 || req.ParkWakeAtMS > 0)
+	return nil
+}
+
+type scannerTransport struct {
+	*meteredTransport
+	fault    string
+	injected atomic.Bool
+	held     chan cluster.Response
+	release  chan struct{}
+}
+type scannerStream struct {
+	cluster.Stream
+	tr      *scannerTransport
+	pending *cluster.Response
+}
+
+func (tr *scannerTransport) Dial(ctx context.Context, addr string) (cluster.Stream, error) {
+	s, err := tr.meteredTransport.Dial(ctx, addr)
+	if err != nil || tr.fault == "" {
+		return s, err
+	}
+	return &scannerStream{Stream: s, tr: tr}, nil
+}
+
+// drop or hold a real grant after replication.  the stream reader must
+// match all remaining answers by request ID.
+func (s *scannerStream) Recv() (cluster.Message, error) {
+	if s.pending != nil {
+		<-s.tr.release
+		resp := *s.pending
+		s.pending = nil
+		return cluster.ResponseFrame{Resps: []cluster.Response{resp}}, nil
+	}
+	msg, err := s.Stream.Recv()
+	f, ok := msg.(cluster.ResponseFrame)
+	if err != nil || !ok || len(f.Resps) == 0 {
+		return msg, err
+	}
+	first := f.Resps[0]
+	if first.Acquire == nil || len(first.Acquire.Leases) != 1 || !s.tr.injected.CompareAndSwap(false, true) {
+		return msg, err
+	}
+	s.tr.held <- first
+	if s.tr.fault == "lost" {
+		return nil, io.ErrUnexpectedEOF
+	}
+	s.pending = &first
+	f.Resps = f.Resps[1:]
+	return f, nil
+}
+
+type scanner struct {
+	ctx           context.Context
+	sh            *ssqueue.Shard
+	qp            queue.QueueProcessor
+	tr            *scannerTransport
+	acct, env, fn uuid.UUID
+	limit         int
+}
+
+func newScanner(t *testing.T, batch bool, limit int, fault string) *scanner {
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	t.Cleanup(cancel)
+	remote := os.Getenv("PHASE0_SCANNER_SEEDS")
+	seeds := strings.Split(remote, ",")
+	if remote == "" {
+		seeds = []string{startNodes(t, ctx)}
+	}
+	tr := &scannerTransport{meteredTransport: &meteredTransport{Transport: tcp.New()}, fault: fault, held: make(chan cluster.Response, 1), release: make(chan struct{})}
+	client, err := cluster.NewClient(cluster.ClientConfig{Seeds: seeds, Transport: tr})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	sh, err := ssqueue.NewCluster(queueStub{}, ssqueue.NewMemKV(sys.NewRealClock()))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sh.Close()) })
+	reg, err := queue.NewSingleShardRegistry(sh)
+	require.NoError(t, err)
+	qp, err := queue.New(ctx, "phase0", reg, queue.WithNumWorkers(width),
+		queue.WithCapacityManager(&scannerManager{client, batch}),
+		queue.WithPartitionConstraintConfigGetter(func(context.Context, queue.PartitionIdentifier) queue.PartitionConstraintConfig {
+			return queue.PartitionConstraintConfig{FunctionVersion: 1, Concurrency: queue.PartitionConcurrency{
+				AccountConcurrency: 1 << 30, FunctionConcurrency: 1 << 30,
+				CustomConcurrencyKeys: []queue.CustomConcurrencyLimit{{Mode: enums.ConcurrencyModeStep, Scope: enums.ConcurrencyScopeFn, HashedKeyExpression: expression, Limit: limit}},
+			}}
+		}))
+	require.NoError(t, err)
+	return &scanner{ctx, sh, qp, tr, uuid.New(), uuid.New(), uuid.New(), limit}
+}
+
+func (s *scanner) group(t *testing.T, mixed bool) *scanGroup {
+	g := &scanGroup{ready: make(chan struct{})}
+	now := time.Now()
+	for i := range g.items {
+		key := i
+		if mixed && i%2 != 0 {
+			key += width
+		}
+		id, run := ulid.Make().String(), ulid.Make()
+		qi := queue.QueueItem{ID: id, AtMS: now.UnixMilli(), WallTimeMS: now.UnixMilli(), FunctionID: s.fn, WorkspaceID: s.env, Data: queue.Item{
+			JobID: &id, WorkspaceID: s.env, Kind: queue.KindStart, Payload: queue.PayloadEdge{},
+			Identifier:            state.Identifier{AccountID: s.acct, WorkspaceID: s.env, AppID: s.env, WorkflowID: s.fn, RunID: run},
+			CustomConcurrencyKeys: []state.CustomConcurrency{{Key: fmt.Sprintf("f:%s:key-%02d", s.fn, key), Hash: expression, Limit: s.limit}},
+		}}
+		raw, err := ssqueue.EncodeQueueItem(qi)
+		require.NoError(t, err)
+		ptr := ssqueue.DefaultBucketKeyForItem(qi).PointerKey()
+		g.items[i] = scanItem{group: g, claim: ssqueue.ClaimWorkResp{Pointer: ptr, Items: []stqueue.ClaimedItem{{
+			Pointer: ptr, ItemID: []byte(id), ItemIDHash: stqueue.HashItemID([]byte(id)), GroupID: run, AtMS: now.UnixMilli(), Payload: raw, LeaseToken: uint64(i + 1), Provisional: true,
+		}}}}
+	}
+	return g
+}
+
+func (s *scanner) run(g *scanGroup) {
+	sem := util.NewTrackingSemaphore(width)
+	rt := queue.QueueScannerRuntime{Leaser: s.qp.(queue.QueueItemLeaser), WorkerSemaphore: sem,
+		Dispatch: func(ctx context.Context, pi queue.ProcessItem) (queue.DispatchedItem, error) {
+			defer sem.Release(1)
+			item := ctx.Value(slotKey{}).(*scanItem)
+			if pi.CapacityLease != nil && pi.I.ID == string(item.claim.Items[0].ItemID) {
+				item.dispatched = pi.CapacityLease.LeaseID
+			}
+			g.dispatched.Add(1)
+			return nil, nil
+		}}
+	var wg sync.WaitGroup
+	g.reserved = time.Now()
+	for i := range g.items {
+		item := &g.items[i]
+		item.claim.Items[0].LeaseExpiresAtMS = g.reserved.Add(2 * time.Second).UnixMilli()
+		wg.Go(func() {
+			if item.delay != nil {
+				<-item.delay
+			}
+			s.sh.Phase0Scan(context.WithValue(s.ctx, slotKey{}, item), rt, s.qp, item.claim)
+		})
+	}
+	wg.Wait()
+}
+
+func (g *scanGroup) check(t *testing.T, mixed bool) {
+	t.Helper()
+	keys := map[string]bool{}
+	leases := map[ulid.ULID]bool{}
+	for i, it := range g.items {
+		if it.custom == "" || keys[it.custom] || it.key == "" || it.decision <= 0 {
+			t.Fatalf("invalid or duplicate backlog %d, custom %q, key %q", i, it.custom, it.key)
+		}
+		keys[it.custom] = true
+		denied := mixed && i%2 == 0
+		if it.parked != denied || it.confirmed == denied || (it.lease == ulid.Zero) != denied || it.dispatched != it.lease || leases[it.lease] {
+			t.Fatalf("backlog %d expected denial %v, parked %v confirmed %v lease %v dispatched %v", i, denied, it.parked, it.confirmed, it.lease, it.dispatched)
+		}
+		if !denied {
+			leases[it.lease] = true
+		}
+	}
+	require.Equal(t, len(leases), int(g.dispatched.Load()))
+}
+
+func TestScannerLateReservation(t *testing.T) {
+	s := newScanner(t, true, 1, "")
+	delay := make(chan struct{})
+	release := sync.OnceFunc(func() { close(delay) })
+	defer release()
+	g := s.group(t, false)
+	g.items[0].delay = delay
+	done := make(chan struct{})
+	go func() { s.run(g); close(done) }()
+	require.Eventually(t, func() bool { return g.dispatched.Load() == width-1 }, 3*time.Second, time.Millisecond)
+	release()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("late reservation did not finish")
+	}
+	g.check(t, false)
+	require.NotEmpty(t, g.results)
+	require.Less(t, len(g.results), width)
+}
+
+func TestScannerBehavior(t *testing.T) {
+	for _, mode := range []string{"concurrent", "batch"} {
+		t.Run(mode+"/partial", func(t *testing.T) {
+			s := newScanner(t, mode == "batch", 1, "")
+			for _, mixed := range []bool{false, true} {
+				g := s.group(t, mixed)
+				s.run(g)
+				g.check(t, mixed)
+			}
+		})
+		for _, fault := range []string{"lost", "slow"} {
+			t.Run(mode+"/"+fault, func(t *testing.T) {
+				s := newScanner(t, mode == "batch", 1, fault)
+				release := sync.OnceFunc(func() { close(s.tr.release) })
+				defer release()
+				g := s.group(t, false)
+				done := make(chan struct{})
+				go func() { s.run(g); close(done) }()
+				var original cluster.Response
+				select {
+				case original = <-s.tr.held:
+				case <-time.After(5 * time.Second):
+					t.Fatal("no response intercepted")
+				}
+				if fault == "slow" {
+					want := int32(width / 2)
+					if mode == "batch" {
+						want = width - 1
+					}
+					require.Eventually(t, func() bool { return g.dispatched.Load() >= want }, 3*time.Second, time.Millisecond)
+					t.Logf("%d dispatches before releasing the delayed answer", g.dispatched.Load())
+					release()
+				}
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("scanner did not finish")
+				}
+				g.check(t, false)
+				lease := original.Acquire.Leases[0]
+				match := slices.IndexFunc(g.items[:], func(i scanItem) bool { return i.key == lease.IdempotencyKey })
+				require.NotEqual(t, -1, match)
+				require.Equal(t, lease.LeaseID, g.items[match].dispatched)
+				if mode == "batch" {
+					require.NotEmpty(t, g.results)
+				}
+				if fault == "lost" {
+					require.Greater(t, s.tr.frames.Load(), int64(1))
+				}
+			})
+		}
+	}
+}
+
+func TestScannerPaced(t *testing.T) {
+	const (
+		groups = 500
+		period = 2 * time.Millisecond
+	)
+	for trial := range 3 {
+		modes := []string{"concurrent", "batch"}
+		if trial%2 == 1 {
+			slices.Reverse(modes)
+		}
+		for _, mode := range modes {
+			t.Run(fmt.Sprintf("%d/%s", trial+1, mode), func(t *testing.T) {
+				s := newScanner(t, mode == "batch", 1<<30, "")
+				prepared := make([]*scanGroup, groups)
+				for i := range prepared {
+					prepared[i] = s.group(t, false)
+				}
+				for range 10 {
+					g := s.group(t, false)
+					s.run(g)
+					g.check(t, false)
+				}
+				s.tr.frames.Store(0)
+				var wg sync.WaitGroup
+				start := time.Now()
+				for i, g := range prepared {
+					time.Sleep(time.Until(start.Add(time.Duration(i) * period)))
+					wg.Go(func() { s.run(g) })
+				}
+				wg.Wait()
+				elapsed := max(time.Since(start), groups*period)
+				frames := s.tr.frames.Load()
+				decisions := make([]time.Duration, 0, groups*width)
+				late := make([]time.Duration, 0, groups)
+				submitted := 0
+				for i, g := range prepared {
+					g.check(t, false)
+					submitted += len(g.results)
+					late = append(late, g.reserved.Sub(start.Add(time.Duration(i)*period)))
+					for _, item := range g.items {
+						decisions = append(decisions, item.decision)
+					}
+				}
+				slices.Sort(decisions)
+				slices.Sort(late)
+				us := func(d time.Duration) float64 { return float64(d) / float64(time.Microsecond) }
+				if mode == "batch" {
+					require.Positive(t, submitted)
+				}
+				fmt.Printf("SCANNER %s %d %.3f %.1f %.1f %.1f %.1f %d\n", mode, trial+1,
+					float64(frames)/groups, float64(groups*width)/elapsed.Seconds(),
+					us(decisions[len(decisions)/2-1]), us(decisions[len(decisions)*99/100-1]),
+					us(late[len(late)*99/100-1]), submitted)
+			})
+		}
+	}
+}
