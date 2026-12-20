@@ -997,8 +997,9 @@ type Table struct {
 	coldGate                   coldGateRecorder
 	coldIdxAborted             atomic.Pointer[[]EpochRange]
 	pendingIdxDeletes          []pendingIdxDeleteBatch
-	pendingRunIdxDeletes       []pendingRunIdxDeleteBatch
-	pendingRunIdxDeleteBytes   int64                         // guarded by coldGateMu
+	pendingRunIdxDeletes        []pendingRunIdxDeleteBatch
+	pendingRunIdxDeleteBytes    int64         // guarded by coldGateMu
+	pendingRunIdxDeleteMinEpoch atomic.Uint64 // min retireEpoch in pendingRunIdxDeletes (0 when empty); updated under coldGateMu
 	failedIdxDeletes           int                           // guarded by coldGateMu; number of failed batches at the front of pendingIdxDeletes
 	runIdxDeleteFailed         bool                          // guarded by coldGateMu; pendingRunIdxDeletes contains a failed batch
 	idxDeleteCond              *sync.Cond                    // guarded by coldGateMu; signaled when idxDeleteInFlight reaches 0

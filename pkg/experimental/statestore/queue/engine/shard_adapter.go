@@ -1739,14 +1739,23 @@ func (a *ShardEngineAdapter) QuarantineLocal(markerLSN, walLSN uint64) error {
 // cold index scrubs, and tombstones.  these still need cleanup after the last
 // cold item disappears.
 func (t *Table) HasPendingColdMaintWork() bool {
+	return t.hasPendingColdMaintWork(true)
+}
+
+func (t *Table) hasPendingColdMaintWork(checkSupersededTombstones bool) bool {
 	if t == nil {
 		return false
 	}
 	if t.unscrubbedDropLSN.Load() > 0 || t.hasPendingColdOps.Load() || t.hasPendingIdxDeletes.Load() {
 		return true
 	}
-	if _, _, _, _, superseded := t.tombstones.Counts(); superseded > 0 {
+	if minEp := t.pendingRunIdxDeleteMinEpoch.Load(); minEp > 0 && minEp <= t.committedSpillEpoch.Load() {
 		return true
+	}
+	if checkSupersededTombstones {
+		if _, _, _, _, superseded := t.tombstones.Counts(); superseded > 0 {
+			return true
+		}
 	}
 	if t.coldIdx != nil {
 		if t.coldScrubActive.Load() || t.HasPendingColdBloomMaint() {

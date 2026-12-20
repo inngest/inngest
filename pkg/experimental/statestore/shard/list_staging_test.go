@@ -925,7 +925,7 @@ func TestListStaging_RuntimeIntegration_FollowerBudgetAnd10kApplies(t *testing.T
 	folRT, _ := openListTestRuntime(t, 503, folEng, func(c *RuntimeConfig) {
 		c.CommitTracking = true
 		c.StartFenced = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	require.NoError(t, folRT.UnfenceFollower(1))
 
@@ -981,7 +981,7 @@ func TestListStaging_RuntimeIntegration_FollowerBudgetAnd10kApplies(t *testing.T
 	soakRT, _ := openListTestRuntime(t, 504, soakEng, func(c *RuntimeConfig) {
 		c.CommitTracking = true
 		c.StartFenced = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	require.NoError(t, soakRT.UnfenceFollower(1))
 
@@ -1023,7 +1023,7 @@ func TestListStaging_RuntimeIntegration_RollbackVolatileCommitAndRecShardReset(t
 	rt, _ := openListTestRuntime(t, 505, eng, func(c *RuntimeConfig) {
 		c.CommitTracking = true
 		c.StartFenced = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	require.NoError(t, rt.UnfenceFollower(1))
 

@@ -117,6 +117,9 @@ func (t *Table) recordPendingRunIdxDeletesLocked(retireEpoch uint64, keys ColdRu
 		approxBytes: sz,
 	})
 	t.pendingRunIdxDeleteBytes += sz
+	if cur := t.pendingRunIdxDeleteMinEpoch.Load(); cur == 0 || retireEpoch < cur {
+		t.pendingRunIdxDeleteMinEpoch.Store(retireEpoch)
+	}
 }
 
 // drainPendingRunIdxDeletesUpToLocked physically purges retired run and
@@ -129,6 +132,7 @@ func (t *Table) drainPendingRunIdxDeletesUpToLocked(cutEpoch uint64) {
 	}
 	writeIdx := 0
 	var retainedBytes int64
+	var minRetainedEpoch uint64
 	t.runIdxDeleteFailed = false
 	for _, b := range t.pendingRunIdxDeletes {
 		if b.retireEpoch <= cutEpoch {
@@ -141,17 +145,24 @@ func (t *Table) drainPendingRunIdxDeletesUpToLocked(cutEpoch uint64) {
 				t.runIdxDeleteFailed = true
 				t.pendingRunIdxDeletes[writeIdx] = b
 				retainedBytes += b.approxBytes
+				if minRetainedEpoch == 0 || b.retireEpoch < minRetainedEpoch {
+					minRetainedEpoch = b.retireEpoch
+				}
 				writeIdx++
 			}
 		} else {
 			t.pendingRunIdxDeletes[writeIdx] = b
 			retainedBytes += b.approxBytes
+			if minRetainedEpoch == 0 || b.retireEpoch < minRetainedEpoch {
+				minRetainedEpoch = b.retireEpoch
+			}
 			writeIdx++
 		}
 	}
 	clear(t.pendingRunIdxDeletes[writeIdx:])
 	t.pendingRunIdxDeletes = t.pendingRunIdxDeletes[:writeIdx]
 	t.pendingRunIdxDeleteBytes = retainedBytes
+	t.pendingRunIdxDeleteMinEpoch.Store(minRetainedEpoch)
 	t.clearIdxDeleteErrLocked()
 }
 

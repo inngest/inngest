@@ -3842,6 +3842,18 @@ func (h *ReadyHub) hasExpiredDeferralLocked(nowMS int64) bool {
 	return len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS
 }
 
+// HasDeferrals reports whether ReadyHub currently holds any deferred entries
+// awaiting confirmation or transient deferral expiry.
+func (h *ReadyHub) HasDeferrals() bool {
+	if h == nil || h.closed.Load() {
+		return false
+	}
+	h.mu.Lock()
+	n := len(h.deferredHeap)
+	h.mu.Unlock()
+	return n > 0
+}
+
 // HasExpiredDeferrals reports whether ReadyHub currently holds at least one
 // deferred entry whose confirmation or transient deferral deadline is <= nowMS.
 func (h *ReadyHub) HasExpiredDeferrals(nowMS int64) bool {

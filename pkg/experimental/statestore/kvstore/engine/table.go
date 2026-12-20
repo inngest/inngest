@@ -275,6 +275,11 @@ type Table struct {
 	// off-lock RangeSnapshot and retried because a concurrent Apply/Truncate
 	// unlinked a directory KindValue record on the stripe before Phase 2.
 	rangeSnapRetries atomic.Int64
+	// hasData is a conservative hint indicating the table has received at least
+	// one KV mutation (primary or replicated/replayed) or recovered non-empty
+	// state from disk, so periodic TTL sweeps remain scheduled.  Control records
+	// alone (SetLastLSN) never set this flag.
+	hasData atomic.Bool
 }
 
 var (
@@ -306,6 +311,7 @@ func NewTable(o TableOptions) (*Table, error) {
 	}
 	t.budget.Store(o.OverlayBytes)
 	t.lastLSN.Store(o.Engine.AppliedLSN())
+	t.hasData.Store(o.Engine.AppliedLSN() > 0)
 	for i := range t.stripes {
 		t.stripes[i].recs = make(map[uint64]*rec)
 	}
@@ -330,6 +336,14 @@ func (t *Table) SetLastLSN(lsn uint64) {
 // LSN, so lastLSN+1 exceeds every prior version.
 func (t *Table) nextFirstVersion() uint64 {
 	return t.lastLSN.Load() + 1
+}
+
+// HasSweepableData reports conservatively whether this table may contain keys
+// eligible for TTL expiry sweeps (either restored from non-empty engine state
+// or mutated via primary/replicated writes).  Control records alone never flip
+// this hint to true.
+func (t *Table) HasSweepableData() bool {
+	return t != nil && t.hasData.Load()
 }
 
 // OverlayBytes returns the budget that overlay records use now.

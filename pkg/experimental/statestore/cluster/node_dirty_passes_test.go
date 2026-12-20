@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -469,7 +470,7 @@ func TestNodeQueueLeaderPassRemarkPromotesFutureDueItem(t *testing.T) {
 	require.Zero(t, node.QueueShard(qSID).Table().Stats().L0ItemCount, "future due L0 item must promote on tick 2 without new writes")
 }
 
-// queueShardHasMaintWork must return true when a shard
+// QueueShard.HasMaintenanceWork must return true when a shard
 // has pending post-crash aborted ColdIndex epochs even with zero live cold
 // items and zero cold blocks.
 func TestQueueShardHasMaintWorkDetectsAbortedColdIndexEpochs(t *testing.T) {
@@ -539,7 +540,7 @@ func TestQueueShardHasMaintWorkDetectsAbortedColdIndexEpochs(t *testing.T) {
 	require.Zero(t, st.CanceledItems)
 	require.Zero(t, st.CanceledPointers)
 	require.Zero(t, st.BulkCancelRules)
-	require.True(t, queueShardHasMaintWork(qs), "aborted ColdIndex epochs must keep shard in queueMaintDirty")
+	require.True(t, qs.HasMaintenanceWork(), "aborted ColdIndex epochs must keep shard in queueMaintDirty")
 }
 
 // TestNodeBufferedCommitDoesNotLosePersistenceWakeup verifies that when a
@@ -865,4 +866,146 @@ func TestNodeQueuePiggybackedWALCommitNotifiesTableAndTrimsCold(t *testing.T) {
 	}
 	require.Equal(t, c2, qs.Table().Stats().PersistedCommitLSN, "MaintainCold defense-in-depth must advance Table.PersistedCommitLSN")
 	require.Zero(t, qs.Table().Stats().ColdItemCount, "MaintainCold must trim dead cold items via defense-in-depth notify")
+}
+
+// TestNodeDirtyPassesKVTraceControlRecordAndHaltedStripeIsolation verifies:
+//  1. A control record alone (AppendTermBarrier) on an empty KV shard does NOT
+//     flip HasSweepableData or trigger repeated sweeps.
+//  2. PersistKVCommitsNow still emits KV.PersistCommit trace events through
+//     KVShard.OnCommitPersisted (with no concrete type assertions in node_kv.go).
+//  3. A halted WAL stripe is skipped and does not prevent healthy stripes from
+//     persisting commits or leave idle visits spinning.
+func TestNodeDirtyPassesKVTraceControlRecordAndHaltedStripeIsolation(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_200_000, 0))
+
+	var (
+		traceMu      sync.Mutex
+		persistTrace []uint64
+	)
+	walFS := sim.NewSimFS(sim.NewRand(7721))
+	n, err := NewNode(NodeConfig{
+		NodeID:     "dirty-iso",
+		Addr:       "dirty-iso:9000",
+		Clock:      clk,
+		WALFS:      walFS,
+		WALStripes: 2,
+		WALDelay:   time.Hour,
+		KVUseMemEngine: true,
+		KeyTTL:     time.Hour,
+		ClaimTTL:   time.Hour,
+		TraceSink: func(ev TraceEvent) {
+			if ev.Action == "KV.PersistCommit" {
+				traceMu.Lock()
+				if len(ev.Params) > 0 {
+					if lsn, ok := ev.Params[0].(uint64); ok {
+						persistTrace = append(persistTrace, lsn)
+					}
+				}
+				traceMu.Unlock()
+			}
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = n.Close() })
+
+	// Find two shard IDs landing on distinct WAL stripes.
+	var s0, s1 uint32
+	for sid := uint32(1); sid < 64 && (s0 == 0 || s1 == 0); sid++ {
+		if n.walLayout.Stripe(sid) == 0 && s0 == 0 {
+			s0 = sid
+		} else if n.walLayout.Stripe(sid) == 1 && s1 == 0 {
+			s1 = sid
+		}
+	}
+	require.NotZero(t, s0)
+	require.NotZero(t, s1)
+
+	openKV := func(sid uint32) *KVShard {
+		sh, openErr := OpenKVShard(KVShardConfig{
+			ShardID:          sid,
+			NodeID:           n.cfg.NodeID,
+			TraceSink:        n.cfg.TraceSink,
+			Clock:            clk,
+			WALCoord:         n.WALCoordinatorForShard(sid),
+			WAL:              n.shardWAL(sid),
+			DirtySet:         &n.runtimeDirty,
+			Backend:          NewMemKVSnapshotter(nil),
+			DeferEngineApply: true,
+		})
+		require.NoError(t, openErr)
+		n.mu.Lock()
+		n.replicas[sid] = &mountedShard{shardID: sid, kv: sh, store: sh}
+		n.mu.Unlock()
+		t.Cleanup(func() {
+			n.mu.Lock()
+			delete(n.replicas, sid)
+			n.mu.Unlock()
+			_ = sh.Close()
+		})
+		return sh
+	}
+
+	kv0 := openKV(s0)
+	kv1 := openKV(s1)
+
+	// 1. Control record alone must NOT mark KV shard as having sweepable data.
+	require.False(t, kv0.HasSweepableData())
+	_, err = kv0.AppendTermBarrier(2)
+	require.NoError(t, err)
+	require.False(t, kv0.HasSweepableData(), "term barrier alone must not trigger KV TTL sweeps")
+
+	// 2. Write a key on kv0 -> HasSweepableData flips true, and PersistKVCommitsNow emits KV.PersistCommit.
+	k0 := kvTestKey(t, kvstore.KindValue, "iso", "k0")
+	_, err = kv0.Table().Set(ctx, kvstore.SetReq{Key: k0, Value: []byte("v0")})
+	require.NoError(t, err)
+	require.True(t, kv0.HasSweepableData())
+
+	require.NoError(t, n.PersistKVCommitsNow())
+	traceMu.Lock()
+	gotTrace := append([]uint64(nil), persistTrace...)
+	traceMu.Unlock()
+	require.NotEmpty(t, gotTrace, "PersistKVCommitsNow must emit KV.PersistCommit via KVShard.OnCommitPersisted")
+
+	// Wait for kv0 apply to drain and verify idle PersistKVCommitsNow visits 0 shards.
+	require.Eventually(t, func() bool {
+		require.NoError(t, n.PersistKVCommitsNow())
+		return !kv0.HasPendingApply() && n.commitDirty.Len() == 0 && n.runtimeDirty.Len() == 0
+	}, 5*time.Second, 5*time.Millisecond)
+	n.persistVisitedShards.Store(0)
+	require.NoError(t, n.PersistKVCommitsNow())
+	require.Zero(t, n.persistVisitedShards.Load(), "idle shards must receive 0 visits")
+
+	// 3. Halt stripe 0 while writing to kv1 on stripe 1: PersistKVCommitsNow must
+	// persist stripe 1 cleanly and drop halted stripe 0 from commitDirty.
+	walFS.InjectWriteError(sim.ErrInjectedIO, 100)
+	w0 := n.shardWAL(s0)
+	_ = w0.PersistCommittedLSN(s0, kv0.CommittedLSN()+1) // forces write error -> halts stripe 0
+	// If PersistCommittedLSN didn't write (LSN already persisted or no-op), force a halt via Append + Flush.
+	if !w0.Halted() {
+		_, _ = kv0.AppendTermBarrier(3)
+	}
+	walFS.ClearFaults()
+	if !w0.Halted() {
+		// Ensure stripe 0 is truly halted via injected write fault on PersistCommittedAll.
+		n.commitDirty.MarkDirty(s0)
+		walFS.InjectWriteError(sim.ErrInjectedIO, 10)
+		_, _ = kv0.AppendTermBarrier(4)
+		walFS.ClearFaults()
+	}
+	require.True(t, w0.Halted(), "precondition: stripe 0 WAL must be halted")
+
+	k1 := kvTestKey(t, kvstore.KindValue, "iso", "k1")
+	_, err = kv1.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+	require.NoError(t, err)
+	n.commitDirty.MarkDirty(s0)
+	n.commitDirty.MarkDirty(s1)
+
+	require.NoError(t, n.PersistKVCommitsNow())
+	require.Equal(t, kv1.CommittedLSN(), n.shardWAL(s1).PersistedCommittedLSN(s1), "healthy stripe 1 must persist commits despite halted stripe 0")
+	// Halted stripe 0 must not be re-marked in commitDirty.
+	require.Eventually(t, func() bool {
+		require.NoError(t, n.PersistKVCommitsNow())
+		return !kv1.HasPendingApply() && n.commitDirty.Len() == 0
+	}, 5*time.Second, 5*time.Millisecond)
 }

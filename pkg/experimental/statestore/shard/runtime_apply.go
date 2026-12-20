@@ -193,12 +193,12 @@ func (r *Runtime) runApplier() {
 		default:
 		}
 
-		if r.beforeBackgroundApply != nil {
-			r.beforeBackgroundApply()
+		if fn := r.beforeBackgroundApply.Load(); fn != nil && *fn != nil {
+			(*fn)()
 		}
 		_, needRetry, lastErr, _ := r.runApplyLoop(context.Background(), 0, 0, false, &transientRetries)
-		if r.afterBackgroundApply != nil {
-			r.afterBackgroundApply()
+		if fn := r.afterBackgroundApply.Load(); fn != nil && *fn != nil {
+			(*fn)()
 		}
 		if !needRetry {
 			backoff = r.applierMinBackoff
@@ -368,6 +368,19 @@ func (r *Runtime) DrainApply(ctx context.Context) error {
 	}
 }
 
+// clearApplyTransientStateLocked resets transient apply error, retry, and
+// caller-validation caching fields while leaving fatal storage errors
+// (r.healthErr) untouched.  Caller must hold r.applyStateMu.
+func (r *Runtime) clearApplyTransientStateLocked() {
+	r.applyLastErr = nil
+	r.applyLastIsValidation = false
+	r.applyValidationCommittedLSN = 0
+	r.applyValidationAppliedLSN = 0
+	r.applyValidationResetGen = 0
+	r.applyNeedRetry = false
+	r.applyLastStalled = false
+}
+
 func (r *Runtime) latchFatalApplyErr(err error) {
 	r.latchHealthErr(err)
 	if errors.Is(err, ErrNeedsCatchup) {
@@ -418,11 +431,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			r.applyStateMu.Unlock()
 			return false, false, vErr, nil
 		}
-		r.applyLastErr = nil
-		r.applyLastIsValidation = false
-		r.applyValidationCommittedLSN = 0
-		r.applyValidationAppliedLSN = 0
-		r.applyValidationResetGen = 0
+		r.clearApplyTransientStateLocked()
 	}
 	r.applyRunning = true
 	r.applyRunningAtomic.Store(true)
@@ -454,12 +463,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 				r.applyValidationResetGen = 0
 			}
 		} else if !needRetry {
-			r.applyLastErr = nil
-			r.applyLastStalled = false
-			r.applyLastIsValidation = false
-			r.applyValidationCommittedLSN = 0
-			r.applyValidationAppliedLSN = 0
-			r.applyValidationResetGen = 0
+			r.clearApplyTransientStateLocked()
 		}
 		r.applyCond.Broadcast()
 		r.applyStateMu.Unlock()

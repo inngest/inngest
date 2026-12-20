@@ -463,21 +463,30 @@ func (r *Runtime) EscalateStuckFenced() (bool, error) {
 	r.broadcastApplyWaiters()
 	r.emitTrace("shard.escalate.latched", "ReleaseFloorLatchNeedsCatchup", RecordID{}, nil)
 
-	if r.walRegistered.Swap(false) {
-		sim.BuggifyYield("shard.escalate.before_forget")
-		r.advancePersistedLSN(r.PersistedCommittedLSN())
-		r.advanceReplayStartLSN(r.ReplayStartLSN())
-		r.reclaimFloor.Store(0)
-		if r.walCoord != nil {
-			r.walCoord.ForgetShard(r.shardID)
-		} else if r.wal != nil {
-			_ = r.wal.ForgetShard(r.shardID)
-		}
-		r.emitTrace("shard.escalate.forgotten", "ReleaseFloorForgetShard", RecordID{}, nil)
-		r.assertLSNOrder()
-	}
+	r.releaseWALAfterDurableMarkerLocked()
 
 	return true, nil
+}
+
+// releaseWALAfterDurableMarkerLocked releases WAL floor F while preserving
+// persisted commit P and replay start R so a subsequent crash or install never
+// loses watermark monotonicity.  Caller must hold reclaimMu and applyMu and
+// must have durably written the install marker beforehand.
+func (r *Runtime) releaseWALAfterDurableMarkerLocked() {
+	if !r.walRegistered.Swap(false) {
+		return
+	}
+	sim.BuggifyYield("shard.escalate.before_forget")
+	r.advancePersistedLSN(r.PersistedCommittedLSN())
+	r.advanceReplayStartLSN(r.ReplayStartLSN())
+	r.reclaimFloor.Store(0)
+	if r.walCoord != nil {
+		r.walCoord.ForgetShard(r.shardID)
+	} else if r.wal != nil {
+		_ = r.wal.ForgetShard(r.shardID)
+	}
+	r.emitTrace("shard.escalate.forgotten", "ReleaseFloorForgetShard", RecordID{}, nil)
+	r.assertLSNOrder()
 }
 
 // releaseWALForNeedsCatchupLocked keeps the WAL records until the install
@@ -495,17 +504,5 @@ func (r *Runtime) releaseWALForNeedsCatchupLocked() {
 		r.log().Warn("shard: write install marker failed during catchup WAL release", "shard_id", r.shardID, "err", err)
 		return
 	}
-	if r.walRegistered.Swap(false) {
-		sim.BuggifyYield("shard.escalate.before_forget")
-		r.advancePersistedLSN(r.PersistedCommittedLSN())
-		r.advanceReplayStartLSN(r.ReplayStartLSN())
-		r.reclaimFloor.Store(0)
-		if r.walCoord != nil {
-			r.walCoord.ForgetShard(r.shardID)
-		} else if r.wal != nil {
-			_ = r.wal.ForgetShard(r.shardID)
-		}
-		r.emitTrace("shard.escalate.forgotten", "ReleaseFloorForgetShard", RecordID{}, nil)
-		r.assertLSNOrder()
-	}
+	r.releaseWALAfterDurableMarkerLocked()
 }

@@ -15,7 +15,7 @@ import (
 func TestFinishWaitsForApplyPause(t *testing.T) {
 	const writes = 3000
 	env := newTestRuntimeEnv(t, 1, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = false
 	})
 

@@ -18,7 +18,7 @@ type fakeAdmissionSource struct {
 	pending    atomic.Int64
 }
 
-func (f *fakeAdmissionSource) DiskFull() bool          { return f.diskFull.Load() }
+func (f *fakeAdmissionSource) DiskFull() bool            { return f.diskFull.Load() }
 func (f *fakeAdmissionSource) MaxWALPendingBytes() int64 { return f.maxPending.Load() }
 func (f *fakeAdmissionSource) WALPendingBytes() int64    { return f.pending.Load() }
 
@@ -28,7 +28,7 @@ func TestRuntimeAdmissionZeroAlloc(t *testing.T) {
 	pending.Store(256)
 
 	env := newTestRuntimeEnv(t, 10, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = false
 		c.DiskFull = &diskFull
 		c.MaxWALPendingBytes = 4096
@@ -83,12 +83,12 @@ func TestRuntimeAdmissionZeroAlloc(t *testing.T) {
 	openNoWAL := func(withAdmission bool) *Runtime {
 		eng := newMapEngine(mapEngineConfig{Mode: VisibilityPrimaryPreCommit})
 		cfg := RuntimeConfig{
-			ShardID:                  11,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityPrimaryPreCommit,
-			Engine:                   eng,
-			Term:                     1,
-			DisableBackgroundApplier: true,
+			ShardID:        11,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityPrimaryPreCommit,
+			Engine:         eng,
+			Term:           1,
+			ApplyMode:      ApplyModeManual,
 		}
 		if withAdmission {
 			cfg.DiskFull = &diskFull
@@ -121,7 +121,7 @@ func TestRuntimeAdmissionZeroAlloc(t *testing.T) {
 func TestRuntimeAdmissionDiskFullAndRecovery(t *testing.T) {
 	var diskFull atomic.Bool
 	env := newTestRuntimeEnv(t, 12, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = true
 		c.DiskFull = &diskFull
 	})
@@ -170,7 +170,7 @@ func TestRuntimeAdmissionWALPendingAndSourceFallback(t *testing.T) {
 	pending.Store(512)
 
 	env := newTestRuntimeEnv(t, 13, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = true
 		c.MaxWALPendingBytes = 1024
 		c.AdmissionWALPendingFn = pending.Load
@@ -239,7 +239,7 @@ func TestRuntimeAdmissionRecoveryNotBlocked(t *testing.T) {
 	pending.Store(0)
 
 	env := newTestRuntimeEnv(t, 14, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = true
 		c.DiskFull = &diskFull
 		c.MaxWALPendingBytes = 1024
@@ -345,7 +345,7 @@ func TestRuntimeAdmissionDemotionFenceAndHealthPrecedence(t *testing.T) {
 	var pending atomic.Int64
 
 	env := newTestRuntimeEnv(t, 15, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = true
 		c.DiskFull = &diskFull
 		c.MaxWALPendingBytes = 1024
@@ -404,7 +404,7 @@ func TestRuntimeStageBypassAdmission(t *testing.T) {
 	var pending atomic.Int64
 
 	env := newTestRuntimeEnv(t, 16, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = true
 		c.DiskFull = &diskFull
 		c.MaxWALPendingBytes = 1024

@@ -479,71 +479,6 @@ func (n *Node) queueLeaderLoop(ctx context.Context) {
 	}
 }
 
-func queueShardHasLeaderWork(qs *QueueShard) bool {
-	if qs == nil {
-		return false
-	}
-	if qs.HasPendingApply() {
-		return true
-	}
-	tbl := qs.Table()
-	if tbl == nil {
-		return false
-	}
-	st := tbl.Stats()
-	if st.BacklogSize > 0 ||
-		st.InProgCount > 0 ||
-		st.ParkedPointerCount > 0 ||
-		st.L0ItemCount > 0 ||
-		st.ColdItemCount > 0 ||
-		st.PendingFinalizeCount > 0 ||
-		st.HotItemCount > 0 ||
-		st.OverlayBytes > 0 {
-		return true
-	}
-	return tbl.RunTrackerStats().TrackedRuns > 0
-}
-
-func queueShardHasMaintWork(qs *QueueShard) bool {
-	if qs == nil {
-		return false
-	}
-	if qs.MinActiveSnapLSN() > 0 {
-		return true
-	}
-	tbl := qs.Table()
-	if tbl == nil {
-		return false
-	}
-	st := tbl.Stats()
-	if st.ColdItemCount > 0 ||
-		st.CanceledGroups > 0 ||
-		st.CanceledItems > 0 ||
-		st.CanceledPointers > 0 ||
-		st.BulkCancelRules > 0 ||
-		tbl.HasPendingColdMaintWork() {
-		return true
-	}
-	if rt := qs.Runtime(); rt != nil {
-		if adapter, ok := rt.Engine().(*queueengine.ShardEngineAdapter); ok {
-			if cold := adapter.Cold(); cold != nil {
-				cs := cold.Stats()
-				if cs.LiveBlocks > cs.CheckpointBlocks ||
-					cs.DedicatedBlocks > 0 ||
-					cs.SharedSlabBlocks > 0 ||
-					cs.WheelBlocks > 0 ||
-					cs.AllocatedStagingSlabs > 0 ||
-					cs.PinnedBlocks > 0 ||
-					cs.LiveItems > 0 ||
-					cs.LiveSlots > 0 {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 func (n *Node) takeDirtyQueueShards(ds *shard.DirtySet) []*mountedShard {
 	if !n.dirtyTrackingEnabled {
 		n.mu.RLock()
@@ -605,7 +540,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 			if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.queue.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
 				// a lease can reopen without a new write.  keep the mark
 				// so delayed jobs still run.
-				if ms.replica != nil && ms.replica.Mode() == ModePrimary && queueShardHasLeaderWork(ms.queue) {
+				if ms.replica != nil && ms.replica.Mode() == ModePrimary && ms.queue.HasLeaderWork() {
 					n.queueLeaderDirty.MarkDirty(ms.shardID)
 				}
 				return
@@ -689,7 +624,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 			if replay := ms.queue.ClaimWorkReplay(); replay != nil {
 				replay.PruneExpired(nowMS)
 			}
-			if hadErr || shardCtx.Err() != nil || queueShardHasLeaderWork(ms.queue) {
+			if hadErr || shardCtx.Err() != nil || ms.queue.HasLeaderWork() {
 				n.queueLeaderDirty.MarkDirty(ms.shardID)
 			}
 		}(ms)
@@ -787,7 +722,7 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 				stats.BlocksFreed > 0 ||
 				stats.TombstonesGCd > 0 ||
 				stats.ColdIdxScrubbedKeys > 0
-			if hadErr || didWork || queueShardHasMaintWork(ms.queue) {
+			if hadErr || didWork || ms.queue.HasMaintenanceWork() {
 				n.queueMaintDirty.MarkDirty(ms.shardID)
 			}
 		}(ms)

@@ -154,13 +154,7 @@ func (r *Runtime) WipeForInstall() error {
 		}
 	}
 	r.applyStateMu.Lock()
-	r.applyLastErr = nil
-	r.applyLastIsValidation = false
-	r.applyValidationCommittedLSN = 0
-	r.applyValidationAppliedLSN = 0
-	r.applyValidationResetGen = 0
-	r.applyNeedRetry = false
-	r.applyLastStalled = false
+	r.clearApplyTransientStateLocked()
 	r.applyStateMu.Unlock()
 
 	r.emitTrace("shard.install.wiped", "InstallStart", RecordID{}, nil)
@@ -418,13 +412,7 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	r.needsCatchup.Store(false)
 	r.applyStalled.Store(false)
 	r.applyStateMu.Lock()
-	r.applyLastErr = nil
-	r.applyLastIsValidation = false
-	r.applyValidationCommittedLSN = 0
-	r.applyValidationAppliedLSN = 0
-	r.applyValidationResetGen = 0
-	r.applyNeedRetry = false
-	r.applyLastStalled = false
+	r.clearApplyTransientStateLocked()
 	r.applyStateMu.Unlock()
 	r.clearHealthErrOnInstallComplete()
 
@@ -466,13 +454,7 @@ func (r *Runtime) AbortSnapshotInstall() error {
 	r.latchNeedsCatchupAndFenceLocked()
 	r.unfenceMu.Unlock()
 	r.applyStateMu.Lock()
-	r.applyLastErr = nil
-	r.applyLastIsValidation = false
-	r.applyValidationCommittedLSN = 0
-	r.applyValidationAppliedLSN = 0
-	r.applyValidationResetGen = 0
-	r.applyNeedRetry = false
-	r.applyLastStalled = false
+	r.clearApplyTransientStateLocked()
 	r.applyStateMu.Unlock()
 	var abortErr error
 	// Never delete installed snapshot files unless install.inprogress is

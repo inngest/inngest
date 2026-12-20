@@ -1620,6 +1620,33 @@ func (s *ODirectFIFOWheelStore) evictOneDedicatedLocked() error {
 
 // --- Stats & Accounting ---
 
+// HasPendingBlockWork reports in O(1) (without scanning s.blocks or staging
+// slabs) whether the store holds any non-free, non-checkpoint blocks, staging
+// slabs, dedicated buffers, active snapshot pins, or retired metadata that
+// require periodic maintenance passes.
+func (s *ODirectFIFOWheelStore) HasPendingBlockWork() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.stagingCount > 0 ||
+		s.allocatedDedicatedBufs > 0 ||
+		len(s.pins) > 0 ||
+		len(s.pendingPins) > 0 ||
+		len(s.activeSharedFIFO) > 0 ||
+		len(s.activeSharedWheel) > 0 ||
+		len(s.retiredSlots) > 0 ||
+		len(s.wheelFastFwds) > 0 {
+		return true
+	}
+	ckptCount := 0
+	for _, ids := range s.ckptBlocks {
+		ckptCount += len(ids)
+	}
+	return len(s.blocks) > len(s.freeBlocks)+ckptCount
+}
+
 // Stats reports exact block, staging-slab, and I/O accounting.
 func (s *ODirectFIFOWheelStore) Stats() StoreStats {
 	s.mu.Lock()

@@ -645,6 +645,60 @@ func (s *QueueShard) HasUnpersistedCommit() bool { return s.shard.HasUnpersisted
 // min(C, D) without performing disk I/O.
 func (s *QueueShard) SyncDurableCommitToWAL() { s.shard.SyncDurableCommitToWAL() }
 
+// HasLeaderWork reports whether this queue shard has pending table/apply work,
+// ReadyHub deferrals, or unexpired claim replay cache entries requiring
+// periodic leader passes.
+func (s *QueueShard) HasLeaderWork() bool {
+	if s == nil || s.shard == nil {
+		return false
+	}
+	rt := s.shard.Runtime()
+	if rt == nil || rt.Closed() || rt.NeedsCatchup() || rt.Installing() {
+		return false
+	}
+	if s.shard.HasLeaderWork() {
+		return true
+	}
+	if s.hub != nil && s.hub.HasDeferrals() {
+		return true
+	}
+	return s.claimReplay != nil && s.claimReplay.Len() > 0
+}
+
+// HasMaintenanceWork reports whether this queue shard has active snapshot pins
+// or cold/index maintenance work requiring periodic maintenance passes.
+func (s *QueueShard) HasMaintenanceWork() bool {
+	if s == nil || s.shard == nil {
+		return false
+	}
+	return s.shard.HasMaintenanceWork()
+}
+
+// NeedsCommitPersistToUnblock reports whether persisting wal.ckpt now will
+// unblock queue cold spills or apply.  Queue cold spills are gated on
+// persistedCommitLSN even when HasPendingApply() is true (e.g., full arena).
+func (s *QueueShard) NeedsCommitPersistToUnblock(walCommitted, walPersisted uint64) bool {
+	return walCommitted > walPersisted
+}
+
+// NeedsPersistedNotify reports whether the queue table's persistedCommitLSN
+// lags the WAL's persisted commit watermark available to this shard.
+func (s *QueueShard) NeedsPersistedNotify(walPersisted uint64) bool {
+	if s == nil || s.shard == nil {
+		return false
+	}
+	return s.shard.NeedsPersistedNotify(walPersisted)
+}
+
+// TracesCommitPersist reports false (queue does not emit KV.PersistCommit traces).
+func (s *QueueShard) TracesCommitPersist() bool { return false }
+
+// OnCommitPersisted propagates any WAL-persisted commit watermark into the
+// queue shard so cold spills and deferred apply can proceed.
+func (s *QueueShard) OnCommitPersisted(_ uint64) {
+	s.NotifyPersistedCommit()
+}
+
 // MaintainCold runs one bounded step of cold storage maintenance using the
 // shard's store-side active snapshot pin watermark.
 func (s *QueueShard) MaintainCold(ctx context.Context, nowMS int64) (queueengine.ColdMaintStats, error) {

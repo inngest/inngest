@@ -78,15 +78,20 @@ func TestRuntimeInterleaving_CrashRecoveryIndependentLedger(t *testing.T) {
 					coord := wal.NewNodeWALCoordinator(w, clk)
 					eng := newMapEngine(mapEngineConfig{FS: engFS, Mode: mode})
 
+					localCommit := LocalCommitDeferred
+					if mode == VisibilityCommitOverlay {
+						localCommit = LocalCommitPersist
+					} else if mode == VisibilityApplied {
+						localCommit = LocalCommitInWAL
+					}
 					rt, err := OpenRuntime(ctx, RuntimeConfig{
 						ShardID:                   shardID,
 						RecordType:                wal.RecKVOp,
 						VisibilityMode:            mode,
 						ApplyNeedsPersistedCommit: mode == VisibilityCommitOverlay,
-						AutoPersist:               mode == VisibilityCommitOverlay,
-						AutoPersistInWAL:          mode == VisibilityApplied,
+						LocalCommitPolicy:         localCommit,
 						CommitTracking:            false,
-						DisableBackgroundApplier:  true,
+						ApplyMode:                 ApplyModeManual,
 						Engine:                    eng,
 						WAL:                       w,
 						WALCoord:                  coord,
@@ -190,7 +195,7 @@ func TestRuntimeInterleaving_CrashRecoveryIndependentLedger(t *testing.T) {
 						VisibilityMode:            mode,
 						ApplyNeedsPersistedCommit: mode == VisibilityCommitOverlay,
 						CommitTracking:            true,
-						DisableBackgroundApplier:  true,
+						ApplyMode:                 ApplyModeManual,
 						Engine:                    eng2,
 						WAL:                       w2,
 						WALCoord:                  coord2,
@@ -270,22 +275,30 @@ var (
 	_ MaxPersistedLSNProvider = (*quarantineOnlyEngine)(nil)
 )
 
-func (e *quarantineOnlyEngine) Staging() Staging                          { return e.inner.Staging() }
-func (e *quarantineOnlyEngine) Recover(ctx context.Context) (uint64, error) { return e.inner.Recover(ctx) }
+func (e *quarantineOnlyEngine) Staging() Staging { return e.inner.Staging() }
+func (e *quarantineOnlyEngine) Recover(ctx context.Context) (uint64, error) {
+	return e.inner.Recover(ctx)
+}
 func (e *quarantineOnlyEngine) Checkpoint(ctx context.Context, upTo uint64, persistCommit func(uint64) (uint64, error)) CheckpointResult {
 	return e.inner.Checkpoint(ctx, upTo, persistCommit)
 }
 func (e *quarantineOnlyEngine) SpillForHeadroom(ctx context.Context, persistedLSN uint64) error {
 	return e.inner.SpillForHeadroom(ctx, persistedLSN)
 }
-func (e *quarantineOnlyEngine) WipeLocal() error                        { return e.inner.WipeLocal() }
-func (e *quarantineOnlyEngine) ClassifyError(err error) (ErrorClass, bool) { return e.inner.ClassifyError(err) }
-func (e *quarantineOnlyEngine) Close() error                            { return e.inner.Close() }
-func (e *quarantineOnlyEngine) HasQuarantineMarker() (bool, error)      { return e.inner.HasQuarantineMarker() }
-func (e *quarantineOnlyEngine) WriteQuarantineMarker() error            { return e.inner.WriteQuarantineMarker() }
-func (e *quarantineOnlyEngine) RemoveQuarantineMarker() error           { return e.inner.RemoveQuarantineMarker() }
-func (e *quarantineOnlyEngine) HasLocalData() (bool, error)             { return e.inner.HasLocalData() }
-func (e *quarantineOnlyEngine) MaxPersistedLSN() uint64                 { return e.inner.MaxPersistedLSN() }
+func (e *quarantineOnlyEngine) WipeLocal() error { return e.inner.WipeLocal() }
+func (e *quarantineOnlyEngine) ClassifyError(err error) (ErrorClass, bool) {
+	return e.inner.ClassifyError(err)
+}
+func (e *quarantineOnlyEngine) Close() error { return e.inner.Close() }
+func (e *quarantineOnlyEngine) HasQuarantineMarker() (bool, error) {
+	return e.inner.HasQuarantineMarker()
+}
+func (e *quarantineOnlyEngine) WriteQuarantineMarker() error { return e.inner.WriteQuarantineMarker() }
+func (e *quarantineOnlyEngine) RemoveQuarantineMarker() error {
+	return e.inner.RemoveQuarantineMarker()
+}
+func (e *quarantineOnlyEngine) HasLocalData() (bool, error) { return e.inner.HasLocalData() }
+func (e *quarantineOnlyEngine) MaxPersistedLSN() uint64     { return e.inner.MaxPersistedLSN() }
 func (e *quarantineOnlyEngine) QuarantineLocal(markerLSN, walLSN uint64) error {
 	if err := e.inner.QuarantineLocal(markerLSN, walLSN); err != nil {
 		return err
@@ -312,17 +325,17 @@ func TestRuntimeInterleaving_InterruptedQuarantineRetainsMarker(t *testing.T) {
 		eng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  shardID,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityApplied,
-			AutoPersistInWAL:         true,
-			CommitTracking:           false,
-			DisableBackgroundApplier: true,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 coord,
-			Clock:                    clk,
-			Term:                     1,
+			ShardID:           shardID,
+			RecordType:        wal.RecKVOp,
+			VisibilityMode:    VisibilityApplied,
+			LocalCommitPolicy: LocalCommitInWAL,
+			CommitTracking:    false,
+			ApplyMode:         ApplyModeManual,
+			Engine:            eng,
+			WAL:               w,
+			WALCoord:          coord,
+			Clock:             clk,
+			Term:              1,
 		})
 		require.NoError(t, err)
 		_, err = eng.Put(ctx, rt, mapOp{Key: "k1", Val: "durable_val"})
@@ -351,15 +364,15 @@ func TestRuntimeInterleaving_InterruptedQuarantineRetainsMarker(t *testing.T) {
 		eng1 := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 		eng1.writeMarkerErr = sim.ErrInjectedIO
 		_, err = OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  shardID,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Engine:                   eng1,
-			WAL:                      w1,
-			WALCoord:                 coord1,
-			Clock:                    clk,
+			ShardID:        shardID,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Engine:         eng1,
+			WAL:            w1,
+			WALCoord:       coord1,
+			Clock:          clk,
 		})
 		require.ErrorIs(t, err, sim.ErrInjectedIO)
 		hasQM, qErr := eng1.HasQuarantineMarker()
@@ -386,15 +399,15 @@ func TestRuntimeInterleaving_InterruptedQuarantineRetainsMarker(t *testing.T) {
 			},
 		}
 		_, err = OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  shardID,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Engine:                   eng2,
-			WAL:                      w2,
-			WALCoord:                 coord2,
-			Clock:                    clk,
+			ShardID:        shardID,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Engine:         eng2,
+			WAL:            w2,
+			WALCoord:       coord2,
+			Clock:          clk,
 		})
 		require.ErrorIs(t, err, sim.ErrInjectedIO)
 		require.NoError(t, w2.Close())
@@ -407,15 +420,15 @@ func TestRuntimeInterleaving_InterruptedQuarantineRetainsMarker(t *testing.T) {
 		coord3 := wal.NewNodeWALCoordinator(w3, clk)
 		eng3 := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 		rt3, err := OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  shardID,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Engine:                   eng3,
-			WAL:                      w3,
-			WALCoord:                 coord3,
-			Clock:                    clk,
+			ShardID:        shardID,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Engine:         eng3,
+			WAL:            w3,
+			WALCoord:       coord3,
+			Clock:          clk,
 		})
 		require.NoError(t, err)
 		defer rt3.Close()
@@ -445,15 +458,15 @@ func TestRuntimeInterleaving_InterruptedQuarantineRetainsMarker(t *testing.T) {
 			},
 		}
 		_, err = OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  shardID,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Engine:                   eng1,
-			WAL:                      w1,
-			WALCoord:                 coord1,
-			Clock:                    clk,
+			ShardID:        shardID,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Engine:         eng1,
+			WAL:            w1,
+			WALCoord:       coord1,
+			Clock:          clk,
 		})
 		require.Error(t, err)
 		hasQM, qErr := eng1.HasQuarantineMarker()
@@ -470,15 +483,15 @@ func TestRuntimeInterleaving_InterruptedQuarantineRetainsMarker(t *testing.T) {
 		eng2 := &quarantineOnlyEngine{inner: newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})}
 
 		rt2, err := OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  shardID,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Engine:                   eng2,
-			WAL:                      w2,
-			WALCoord:                 coord2,
-			Clock:                    clk,
+			ShardID:        shardID,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Engine:         eng2,
+			WAL:            w2,
+			WALCoord:       coord2,
+			Clock:          clk,
 		})
 		require.NoError(t, err)
 		defer rt2.Close()
@@ -494,9 +507,9 @@ func TestRuntimeInterleaving_InterruptedQuarantineRetainsMarker(t *testing.T) {
 // the uncommitted replacement record.
 func TestRuntimeInterleaving_StaleFinishAfterTruncateAndReplacement(t *testing.T) {
 	pausePoints := []struct {
-		name             string
-		point            string
-		optionalWindow   bool
+		name           string
+		point          string
+		optionalWindow bool
 	}{
 		{name: "BeforeCommit", point: "shard.finish.before_commit"},
 		// If finishCommitPrimary publishes commit under its stageMu.RLock()
@@ -510,9 +523,9 @@ func TestRuntimeInterleaving_StaleFinishAfterTruncateAndReplacement(t *testing.T
 			ctx := context.Background()
 			env := newTestRuntimeEnv(t, 3020, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
 				c.CommitTracking = false
-				c.AutoPersist = true
+				c.LocalCommitPolicy = LocalCommitPersist
 				c.ApplyNeedsPersistedCommit = true
-				c.DisableBackgroundApplier = true
+				c.ApplyMode = ApplyModeManual
 			})
 
 			st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k_old", Val: "v_old"})
@@ -592,7 +605,7 @@ func TestRuntimeInterleaving_MixedTruncateCannotReplaceCommitted(t *testing.T) {
 		const shardID uint32 = 3030
 		env := newTestRuntimeEnv(t, shardID, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.StartFenced = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			c.CommitTracking = true
 		})
 		require.NoError(t, env.rt.UnfenceFollower(1))
@@ -636,7 +649,7 @@ func TestRuntimeInterleaving_MixedTruncateCannotReplaceCommitted(t *testing.T) {
 		const shardID uint32 = 3031
 		env := newTestRuntimeEnv(t, shardID, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.StartFenced = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			c.CommitTracking = true
 		})
 		require.NoError(t, env.rt.UnfenceFollower(1))
@@ -690,7 +703,7 @@ func TestRuntimeInterleaving_ArenaRetryStopsOnFatalOrClose(t *testing.T) {
 			Mode:        VisibilityApplied,
 			ArenaMaxOps: 1,
 		}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			c.CommitTracking = true
 		})
 
@@ -835,8 +848,8 @@ func TestRuntimeInterleaving_AbortInstallPreservesLSNOrder(t *testing.T) {
 	t.Run("UncheckpointedWithPersistedCommit", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 3050, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = false
-			c.AutoPersist = true
-			c.DisableBackgroundApplier = true
+			c.LocalCommitPolicy = LocalCommitPersist
+			c.ApplyMode = ApplyModeManual
 		})
 
 		// Commit and persist LSN 1 without checkpointing (K=0, A=1, C=1, P=1, F=1).
@@ -866,9 +879,9 @@ func TestRuntimeInterleaving_AbortInstallPreservesLSNOrder(t *testing.T) {
 	t.Run("CheckpointedShard", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 3051, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
 			c.CommitTracking = false
-			c.AutoPersist = true
+			c.LocalCommitPolicy = LocalCommitPersist
 			c.ApplyNeedsPersistedCommit = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		// Write, apply, and checkpoint LSN 1 (K=1, A=1, C=1, P=1, R=2, F=2).

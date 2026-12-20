@@ -390,9 +390,6 @@ type IdemStore struct {
 	activeSnapFloors []uint64
 	minSnapFloor     atomic.Uint64
 
-	flushPendingMu sync.Mutex
-	flushPending   *flushPendingWait
-
 	sweepStripe atomic.Uint32
 	hasData     atomic.Bool
 	dataGen     atomic.Uint64
@@ -501,6 +498,10 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 		rtEngine = &idemMarkerEngine{idemShardEngine: s.engAdapter}
 	}
 
+	applyMode := shard.ApplyModeBackground
+	if w == nil && !cfg.CommitTracking {
+		applyMode = shard.ApplyModeManual
+	}
 	rt, err := shard.OpenRuntime(context.Background(), shard.RuntimeConfig{
 		ShardID:                   cfg.ShardID,
 		RecordType:                wal.RecUpdateMeta,
@@ -514,7 +515,7 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 		DirtySet:                  cfg.DirtySet,
 		StartFenced:               cfg.StartFenced,
 		CommitTracking:            cfg.CommitTracking,
-		DisableBackgroundApplier:  w == nil && !cfg.CommitTracking,
+		ApplyMode:                 applyMode,
 	})
 	if err != nil {
 		_ = s.engAdapter.Close()
@@ -2288,35 +2289,15 @@ func (s *IdemStore) FlushPendingReplicatedContext(ctx context.Context) error {
 			return nil
 		}
 
-		s.flushPendingMu.Lock()
-		wait := s.flushPending
-		if wait == nil {
-			wait = &flushPendingWait{done: make(chan struct{})}
-			s.flushPending = wait
-			w := wait
-			if !s.rt.TrackFlush(func() {
-				err := s.FlushPendingReplicated()
-				s.flushPendingMu.Lock()
-				w.err = err
-				if s.flushPending == w {
-					s.flushPending = nil
-				}
-				s.flushPendingMu.Unlock()
-				close(w.done)
-			}) {
-				if s.flushPending == w {
-					s.flushPending = nil
-				}
-				s.flushPendingMu.Unlock()
-				return engine.ErrEngineClosed
-			}
+		done, getErr, _, ok := s.rt.StartOrJoinSharedFlush(s.FlushPendingReplicated)
+		if !ok {
+			return engine.ErrEngineClosed
 		}
-		s.flushPendingMu.Unlock()
 
 		select {
-		case <-wait.done:
-			if wait.err != nil {
-				return wait.err
+		case <-done:
+			if err := getErr(); err != nil {
+				return err
 			}
 		case <-ctx.Done():
 			return contextCauseOrErr(ctx)

@@ -455,6 +455,10 @@ type deferredApplyShard interface {
 	HasUnpersistedCommit() bool
 	SyncDurableCommitToWAL()
 	NotifyPersistedCommit()
+	NeedsCommitPersistToUnblock(walCommitted, walPersisted uint64) bool
+	NeedsPersistedNotify(walPersisted uint64) bool
+	TracesCommitPersist() bool
+	OnCommitPersisted(persistedLSN uint64)
 }
 
 var (
@@ -490,32 +494,22 @@ func (n *Node) mountedKVShards() []*KVShard {
 	return kvShards
 }
 
-func queueShardNeedsPersistedNotify(qs *QueueShard, w *wal.WAL) bool {
-	if qs == nil || w == nil || qs.NeedsCatchup() || qs.UnhealthyError() != nil {
-		return false
-	}
-	if rt := qs.Runtime(); rt == nil || rt.Closed() || rt.Installing() {
-		return false
-	}
-	tbl := qs.Table()
-	if tbl == nil {
-		return false
-	}
-	avail := min(w.PersistedCommittedLSN(qs.ShardID()), qs.CommittedLSN(), qs.DurableLSN())
-	return tbl.Stats().PersistedCommitLSN < avail
-}
-
 func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 	if ms == nil {
 		return
 	}
 	sid := ms.shardID
 	w := n.shardWAL(sid)
+	var walC, walP uint64
+	if w != nil {
+		walC = w.CommittedLSN(sid)
+		walP = w.PersistedCommittedLSN(sid)
+	}
 	if ms.kv != nil {
 		if ms.kv.HasPendingReclaim() || ms.kv.HasPendingApply() {
 			n.reclaimDirty.MarkDirty(sid)
 		}
-		if ms.kv.HasPendingApply() || ms.kv.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) {
+		if ms.kv.HasPendingApply() || ms.kv.HasUnpersistedCommit() || walC > walP || ms.kv.NeedsPersistedNotify(walP) {
 			n.commitDirty.MarkDirty(sid)
 		}
 		if ms.kv.HasSweepableData() {
@@ -527,13 +521,13 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 		if ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply() {
 			n.reclaimDirty.MarkDirty(sid)
 		}
-		if ms.queue.HasPendingApply() || ms.queue.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) || queueShardNeedsPersistedNotify(ms.queue, w) {
+		if ms.queue.HasPendingApply() || ms.queue.HasUnpersistedCommit() || walC > walP || ms.queue.NeedsPersistedNotify(walP) {
 			n.commitDirty.MarkDirty(sid)
 		}
-		if queueShardHasLeaderWork(ms.queue) {
+		if ms.queue.HasLeaderWork() {
 			n.queueLeaderDirty.MarkDirty(sid)
 		}
-		if queueShardHasMaintWork(ms.queue) {
+		if ms.queue.HasMaintenanceWork() {
 			n.queueMaintDirty.MarkDirty(sid)
 		}
 	}
@@ -590,8 +584,12 @@ func (n *Node) remarkDirtyDeferredApplyShards(shards []deferredApplyShard, persi
 		if w != nil && w.Halted() {
 			continue
 		}
-		qs, _ := sh.(*QueueShard)
-		if persistErr != nil || sh.HasPendingApply() || sh.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) || queueShardNeedsPersistedNotify(qs, w) {
+		var walC, walP uint64
+		if w != nil {
+			walC = w.CommittedLSN(sid)
+			walP = w.PersistedCommittedLSN(sid)
+		}
+		if persistErr != nil || sh.HasPendingApply() || sh.HasUnpersistedCommit() || walC > walP || sh.NeedsPersistedNotify(walP) {
 			n.commitDirty.MarkDirty(sid)
 		}
 	}
@@ -642,16 +640,8 @@ func (n *Node) hasUnpersistedCommitBlockingApply(shards []deferredApplyShard) bo
 		if found {
 			continue
 		}
-		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) {
-			// a queue with pending work can still need a sync.  a full
-			// arena blocks apply until the queue can spill committed items.
-			if _, isQueue := sh.(*QueueShard); isQueue {
-				found = true
-				continue
-			}
-			if !sh.HasPendingApply() {
-				found = true
-			}
+		if sh.NeedsCommitPersistToUnblock(w.CommittedLSN(sid), w.PersistedCommittedLSN(sid)) {
+			found = true
 		}
 	}
 	return found
@@ -698,7 +688,7 @@ func (n *Node) persistStripeCommits(shards []deferredApplyShard) error {
 	var advanced map[uint32]uint64
 	if w != nil && !w.Halted() && n.hasUnpersistedCommit(shards) {
 		for _, sh := range shards {
-			if kv, ok := sh.(*KVShard); ok && kv.traceSink != nil {
+			if sh.TracesCommitPersist() {
 				advanced = make(map[uint32]uint64)
 				break
 			}
@@ -713,14 +703,7 @@ func (n *Node) persistStripeCommits(shards []deferredApplyShard) error {
 	}
 
 	for _, sh := range shards {
-		if persisted := advanced[sh.ShardID()]; persisted > 0 {
-			if kvs, isKV := sh.(*KVShard); isKV && kvs.traceSink != nil {
-				kvs.emitKVTrace("KV.PersistCommit", []any{persisted}, map[string]any{"lsn": persisted})
-			}
-		}
-		if _, isQueue := sh.(*QueueShard); isQueue || sh.HasPendingApply() {
-			sh.NotifyPersistedCommit()
-		}
+		sh.OnCommitPersisted(advanced[sh.ShardID()])
 	}
 	n.remarkDirtyDeferredApplyShards(shards, persistErr)
 	return persistErr
@@ -846,9 +829,7 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 		// shard whose Table needs a WAL-piggybacked persisted commit) with zero I/O.
 		n.persistVisitedShards.Add(uint64(len(shards)))
 		for _, sh := range shards {
-			if _, isQueue := sh.(*QueueShard); isQueue || sh.HasPendingApply() {
-				sh.NotifyPersistedCommit()
-			}
+			sh.OnCommitPersisted(0)
 		}
 		n.remarkDirtyDeferredApplyShards(shards, nil)
 		lastPersistMono = n.clock.MonoNow()
@@ -877,9 +858,7 @@ func (n *Node) kvCommitPersistLoop(ctx context.Context) {
 		// Zero-I/O apply drain using WAL-piggybacked persisted commit watermarks.
 		n.persistVisitedShards.Add(uint64(len(shards)))
 		for _, sh := range shards {
-			if _, isQueue := sh.(*QueueShard); isQueue || sh.HasPendingApply() {
-				sh.NotifyPersistedCommit()
-			}
+			sh.OnCommitPersisted(0)
 		}
 		n.remarkDirtyDeferredApplyShards(shards, nil)
 	}

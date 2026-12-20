@@ -130,6 +130,7 @@ func (t *Table) resetPendingIdxDeletesLocked() {
 	t.pendingIdxDeletes = nil
 	t.pendingRunIdxDeletes = nil
 	t.pendingRunIdxDeleteBytes = 0
+	t.pendingRunIdxDeleteMinEpoch.Store(0)
 	t.failedIdxDeletes = 0
 	t.runIdxDeleteFailed = false
 	t.idxDeleteInFlightEpochs = nil

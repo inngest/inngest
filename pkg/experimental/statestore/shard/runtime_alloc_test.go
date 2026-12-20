@@ -19,7 +19,7 @@ func TestRuntimeBroadcastNoWaiterZeroAllocs(t *testing.T) {
 		t.Skip("a lockrank build records each lock and allocates")
 	}
 	env := newTestRuntimeEnv(t, 5101, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	allocs := testing.AllocsPerRun(100, func() {
 		env.rt.broadcastCommitWaiters()
@@ -57,7 +57,7 @@ func TestRuntimeFinishOwnedPayloadNoCopy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	env := newTestRuntimeEnv(t, 5103, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = false
 	})
 	hook := &captureReplicationHook{}

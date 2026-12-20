@@ -4462,6 +4462,65 @@ func (t *Table) DepthStats() DepthStats {
 	}
 }
 
+// PersistedCommitLSN returns the highest persisted WAL commit watermark known
+// to the table without calling Stats().
+func (t *Table) PersistedCommitLSN() uint64 {
+	if t == nil {
+		return 0
+	}
+	return t.persistedCommitLSN.Load()
+}
+
+// HasLeaderWork reports whether the table holds any queued, delayed, leased,
+// parked, pending-finalize, overlay, or tracked-run work requiring periodic
+// leader passes.  It reads only cheap in-memory counts and never calls Stats()
+// or reads cold storage.
+func (t *Table) HasLeaderWork() bool {
+	if t == nil {
+		return false
+	}
+	if t.overlayUsed.Load() > 0 ||
+		t.backlogSize.Load() > 0 ||
+		t.inProgCount.Load() > 0 ||
+		t.hotItemCount.Load() > 0 ||
+		t.l0ItemCount.Load() > 0 ||
+		t.coldItemCount.Load() > 0 ||
+		t.PendingFinalizeCount() > 0 ||
+		t.prov.Len() > 0 ||
+		t.l0.ParkedCount() > 0 {
+		return true
+	}
+	t.runs.mu.RLock()
+	tracked := int64(t.runs.runActive) + t.runs.evictedRunCount
+	t.runs.mu.RUnlock()
+	return tracked > 0
+}
+
+// HasMaintenanceWork reports whether the table or its attached cold storage has
+// cold items, tombstones, bulk cancel rules, materializable pending finalizes,
+// deferred cold operations, pending index deletes, aborted epochs, or cold
+// blocks/staging slabs requiring maintenance passes.  It never calls
+// Table.Stats() or cold.Stats().
+func (t *Table) HasMaintenanceWork() bool {
+	if t == nil {
+		return false
+	}
+	if t.coldItemCount.Load() > 0 || t.HasMaterializablePendingFinalizes() {
+		return true
+	}
+	cg, ci, cp, br, superseded := t.tombstones.Counts()
+	if cg > 0 || ci > 0 || cp > 0 || br > 0 || superseded > 0 {
+		return true
+	}
+	if t.hasPendingColdMaintWork(false) {
+		return true
+	}
+	if t.cold != nil && t.cold.HasPendingBlockWork() {
+		return true
+	}
+	return false
+}
+
 // Stats returns exact queue accounting and resource conservation metrics.
 func (t *Table) Stats() queue.QueueStats {
 	cg, ci, cp, br, _ := t.tombstones.Counts()

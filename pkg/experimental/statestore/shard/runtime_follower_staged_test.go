@@ -130,16 +130,16 @@ func newStagedFollowerTestEnv(t *testing.T, shardID uint32, maxStagingBytes int6
 		BudgetBytes: maxStagingBytes,
 	})
 	rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-		ShardID:                  shardID,
-		RecordType:               wal.RecKVOp,
-		VisibilityMode:           VisibilityApplied,
-		Engine:                   eng,
-		WAL:                      w,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		Term:                     1,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
+		ShardID:        shardID,
+		RecordType:     wal.RecKVOp,
+		VisibilityMode: VisibilityApplied,
+		Engine:         eng,
+		WAL:            w,
+		WALCoord:       coord,
+		Clock:          clk,
+		Term:           1,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
 	})
 	require.NoError(t, err)
 	rt.UnfenceFollower(1)
@@ -391,16 +391,16 @@ func TestRuntimeFollowerStageFloorBlocksAdvanceCommitAndFenceUntilStagingAdd(t *
 	}
 
 	rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-		ShardID:                  1,
-		RecordType:               wal.RecKVOp,
-		VisibilityMode:           VisibilityApplied,
-		Engine:                   wrapEng,
-		WAL:                      w,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		Term:                     1,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
+		ShardID:        1,
+		RecordType:     wal.RecKVOp,
+		VisibilityMode: VisibilityApplied,
+		Engine:         wrapEng,
+		WAL:            w,
+		WALCoord:       coord,
+		Clock:          clk,
+		Term:           1,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
 	})
 	require.NoError(t, err)
 	require.NoError(t, rt.UnfenceFollower(1))
@@ -506,16 +506,16 @@ func TestRuntimeFollowerStageReplicatedPartialAddFailureLatchesCatchup(t *testin
 	}
 
 	rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-		ShardID:                  1,
-		RecordType:               wal.RecKVOp,
-		VisibilityMode:           VisibilityApplied,
-		Engine:                   wrapEng,
-		WAL:                      w,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		Term:                     1,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
+		ShardID:        1,
+		RecordType:     wal.RecKVOp,
+		VisibilityMode: VisibilityApplied,
+		Engine:         wrapEng,
+		WAL:            w,
+		WALCoord:       coord,
+		Clock:          clk,
+		Term:           1,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
 	})
 	require.NoError(t, err)
 	require.NoError(t, rt.UnfenceFollower(1))
@@ -598,16 +598,16 @@ func TestRuntimeFollowerStageFloorStaysLatchedOnPostWALAddError(t *testing.T) {
 	}
 
 	rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-		ShardID:                  1,
-		RecordType:               wal.RecKVOp,
-		VisibilityMode:           VisibilityApplied,
-		Engine:                   wrapEng,
-		WAL:                      w,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		Term:                     1,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
+		ShardID:        1,
+		RecordType:     wal.RecKVOp,
+		VisibilityMode: VisibilityApplied,
+		Engine:         wrapEng,
+		WAL:            w,
+		WALCoord:       coord,
+		Clock:          clk,
+		Term:           1,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
 	})
 	require.NoError(t, err)
 	require.NoError(t, rt.UnfenceFollower(1))
@@ -650,17 +650,17 @@ func TestRuntimeUnfenceRejectsPreDurableWALLastLSNOnPrimaryGuard(t *testing.T) {
 	guardEng.minWALLSN.Store(2)
 
 	rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-		ShardID:                  1,
-		RecordType:               wal.RecKVOp,
-		VisibilityMode:           VisibilityApplied,
-		Engine:                   guardEng,
-		WAL:                      w,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		Term:                     1,
-		StartFenced:              true,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
+		ShardID:        1,
+		RecordType:     wal.RecKVOp,
+		VisibilityMode: VisibilityApplied,
+		Engine:         guardEng,
+		WAL:            w,
+		WALCoord:       coord,
+		Clock:          clk,
+		Term:           1,
+		StartFenced:    true,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
 	})
 	require.NoError(t, err)
 	require.NoError(t, rt.UnfenceFollower(1))

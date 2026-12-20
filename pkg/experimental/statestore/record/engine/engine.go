@@ -954,7 +954,7 @@ func New(opts ...Option) (*Engine, error) {
 		AllowZeroInitialTerm: true,
 		StartFenced:          cfg.startFenced,
 		CommitTracking:       commitTracking,
-		AutoPersist:          false,
+		LocalCommitPolicy:    shard.LocalCommitDeferred,
 		DiskFull:             cfg.diskFullFlag,
 		MaxWALPendingBytes:   cfg.maxWALPendingBytes,
 	})

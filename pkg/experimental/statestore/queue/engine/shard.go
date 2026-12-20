@@ -149,7 +149,6 @@ type Shard struct {
 	snapPinsMu    lockrank.Mutex[lockrank.QueueSnapPins]
 	nextSnapPinID uint64
 	snapPins      map[uint64]shardSnapPin
-	flushPending  *flushPendingWait
 }
 
 var _ Log = (*Shard)(nil)
@@ -273,6 +272,17 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		inner:   opts.LifecycleObserver,
 	}
 
+	localCommit := shard.LocalCommitDeferred
+	if opts.AutoPersistInWAL {
+		localCommit = shard.LocalCommitInWAL
+	} else if opts.AutoPersist {
+		localCommit = shard.LocalCommitPersist
+	}
+	applyMode := shard.ApplyModeBackground
+	if !opts.DeferApply {
+		applyMode = shard.ApplyModeManual
+	}
+
 	rt, err := shard.OpenRuntime(ctx, shard.RuntimeConfig{
 		ShardID:                   opts.ShardID,
 		RecordType:                recType,
@@ -288,9 +298,8 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 		Term:                      opts.Term,
 		StartFenced:               opts.StartFenced,
 		CommitTracking:            opts.CommitTracking,
-		AutoPersist:               opts.AutoPersist,
-		AutoPersistInWAL:          opts.AutoPersistInWAL,
-		DisableBackgroundApplier:  !opts.DeferApply,
+		LocalCommitPolicy:         localCommit,
+		ApplyMode:                 applyMode,
 		OnStagingPressure:         pressureFn,
 		StagingPressureBytes:      pressureThreshold,
 		DiskFull:                  opts.DiskFull,

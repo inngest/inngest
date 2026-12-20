@@ -8,19 +8,34 @@ import (
 )
 
 // VisibilityMode selects the progress a write needs before the caller can read
-// its result.
+// its result under the v2 Committed Visibility Contract:
+//
+//	Staged → Committed → Visible → Materialized → Checkpointed
+//
+// A successful mutation response guarantees that every subsequent linearizable
+// read observes the committed mutation (or a later mutation).  shard.Runtime
+// owns staging order, commit/truncate release, and WaitVisible, while each
+// engine chooses how Committed → Visible works:
+//   - VisibilityCommitOverlay: visible immediately in the shared committed
+//     overlay once committed; backing-store materialization runs asynchronously.
+//   - VisibilityApplied: visible once synchronous in-memory apply updates DRAM
+//     scheduling/lease state; cold materialization runs asynchronously.
 type VisibilityMode uint8
 
 const (
 	// VisibilityCommitOverlay lets KV acknowledge writes once reads can see
-	// the committed overlay.
+	// the committed overlay (Committed → Visible via overlay, async Materialized).
 	VisibilityCommitOverlay VisibilityMode = iota
 	// VisibilityApplied waits for the engine to apply the record so a queue
-	// caller can see the result.
+	// caller can see the result (Committed → Visible via synchronous apply,
+	// async cold Materialized).
 	VisibilityApplied
 	// VisibilityPrimaryPreCommit makes Finish wait for commit on the run primary.
 	// the primary already changed the hot slab, so Finish need not wait for the
 	// background applier.  followers apply only committed records (A <= C).
+	//
+	// Deprecated: to be retired in Phase 7 when Run migrates to a committed
+	// overlay; retained for record/engine until then.
 	VisibilityPrimaryPreCommit
 )
 

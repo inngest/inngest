@@ -362,8 +362,8 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		env := newTestRuntimeEnv(t, 1001, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
 			c.ApplyNeedsPersistedCommit = true
 			c.CommitTracking = false
-			c.AutoPersist = true
-			c.DisableBackgroundApplier = false
+			c.LocalCommitPolicy = LocalCommitPersist
+			c.ApplyMode = ApplyModeBackground
 		})
 		err := env.rt.WithEngine(func(Engine) error {
 			_, err := env.eng.Put(ctx, env.rt, mapOp{Key: "k1", Val: "v1"})
@@ -434,8 +434,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 			c.StartFenced = true
 			c.CommitTracking = true
 			c.ApplyNeedsPersistedCommit = true
-			c.ExternalCommitPersist = false
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			c.StalledThreshold = 2
 		})
 
@@ -482,7 +481,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 			rt, err := OpenRuntime(ctx, RuntimeConfig{
 				ShardID: 48, RecordType: wal.RecKVOp, VisibilityMode: VisibilityApplied,
 				Engine: stallEng, WAL: w, WALCoord: coord, Clock: clk,
-				CommitTracking: true, DisableBackgroundApplier: true,
+				CommitTracking: true, ApplyMode: ApplyModeManual,
 			})
 			require.NoError(t, err)
 			p := encodeMapOps(mapOp{Key: "s", Val: "1"})
@@ -560,7 +559,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		env := newTestRuntimeEnv(t, 1003, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.StartFenced = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		require.NoError(t, env.rt.WipeForInstall())
 		require.NoError(t, env.rt.AbortSnapshotInstall())
@@ -585,7 +584,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		require.NoError(t, eng.WriteInstallMarker())
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
 			ShardID: 41, RecordType: wal.RecKVOp, VisibilityMode: VisibilityApplied,
-			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, DisableBackgroundApplier: true,
+			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, ApplyMode: ApplyModeManual,
 		})
 		require.NoError(t, err)
 		require.True(t, rt.NeedsCatchup())
@@ -604,7 +603,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		require.NoError(t, eng.WriteQuarantineMarker())
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
 			ShardID: 42, RecordType: wal.RecKVOp, VisibilityMode: VisibilityApplied,
-			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, DisableBackgroundApplier: true,
+			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, ApplyMode: ApplyModeManual,
 		})
 		require.NoError(t, err)
 		require.True(t, rt.NeedsCatchup())
@@ -626,7 +625,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		}))
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
 			ShardID: 43, RecordType: wal.RecKVOp, VisibilityMode: VisibilityApplied,
-			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, DisableBackgroundApplier: true,
+			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, ApplyMode: ApplyModeManual,
 		})
 		require.NoError(t, err)
 		require.True(t, rt.NeedsCatchup())
@@ -651,7 +650,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		eng := newMapEngine(mapEngineConfig{FS: efs, Mode: VisibilityApplied})
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
 			ShardID: 44, RecordType: wal.RecKVOp, VisibilityMode: VisibilityApplied,
-			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, DisableBackgroundApplier: true,
+			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, ApplyMode: ApplyModeManual,
 		})
 		require.NoError(t, err)
 		require.True(t, rt.NeedsCatchup())
@@ -670,7 +669,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		eng := newMapEngine(mapEngineConfig{FS: efs, Mode: VisibilityApplied})
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
 			ShardID: 45, RecordType: wal.RecKVOp, VisibilityMode: VisibilityApplied,
-			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, DisableBackgroundApplier: true,
+			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, ApplyMode: ApplyModeManual,
 		})
 		require.NoError(t, err)
 		require.True(t, rt.NeedsCatchup())
@@ -698,7 +697,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		eng := newMapEngine(mapEngineConfig{FS: efs, Mode: VisibilityApplied})
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
 			ShardID: 46, RecordType: wal.RecKVOp, VisibilityMode: VisibilityApplied,
-			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, DisableBackgroundApplier: true,
+			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, ApplyMode: ApplyModeManual,
 		})
 		require.NoError(t, err)
 		require.True(t, rt.NeedsCatchup())
@@ -726,7 +725,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		eng := newMapEngine(mapEngineConfig{FS: efs, Mode: VisibilityApplied})
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
 			ShardID: 47, RecordType: wal.RecKVOp, VisibilityMode: VisibilityApplied,
-			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, DisableBackgroundApplier: true,
+			Engine: eng, WAL: w, WALCoord: coord, Clock: clk, ApplyMode: ApplyModeManual,
 		})
 		require.NoError(t, err)
 		require.True(t, rt.NeedsCatchup())
@@ -741,7 +740,7 @@ func TestShardBuggifyCoverage(t *testing.T) {
 			c.VisibilityMode = VisibilityPrimaryPreCommit
 			c.AllowPrimaryApplyBeforeCommit = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		var anchor Staged
 		for i := 1; i <= 3; i++ {

@@ -58,7 +58,7 @@ func openRebuildRaceFollower(t *testing.T, seed uint64) (*Runtime, *resetHookEng
 		Clock:                         clk,
 		CommitTracking:                true,
 		StartFenced:                   true,
-		DisableBackgroundApplier:      true,
+		ApplyMode:                     ApplyModeManual,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {

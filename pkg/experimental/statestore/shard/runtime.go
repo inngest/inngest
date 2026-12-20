@@ -69,6 +69,67 @@ type walPendingBytesSource interface {
 	PendingBytes() int64
 }
 
+// LocalCommitPolicy controls how standalone (non-commit-tracked) writes persist
+// their local commit watermark to the WAL.
+type LocalCommitPolicy uint8
+
+const (
+	// LocalCommitDeferred leaves commit persistence to periodic syncs or
+	// checkpoints (the default for replicated/deferred-apply shards).
+	LocalCommitDeferred LocalCommitPolicy = iota
+	// LocalCommitPersist explicitly persists the commit watermark when Finish
+	// commits a local write (and during recovery when commit tracking is off).
+	LocalCommitPersist
+	// LocalCommitInWAL piggybacks the local commit watermark into the record's
+	// WAL batch so one sync covers both (also enables recovery persistence when
+	// commit tracking is off).
+	LocalCommitInWAL
+)
+
+// String returns the human-readable name of p.
+func (p LocalCommitPolicy) String() string {
+	switch p {
+	case LocalCommitDeferred:
+		return "Deferred"
+	case LocalCommitPersist:
+		return "Persist"
+	case LocalCommitInWAL:
+		return "InWAL"
+	default:
+		return fmt.Sprintf("LocalCommitPolicy(%d)", uint8(p))
+	}
+}
+
+// ApplyMode selects who drives Staging.Apply for committed records.
+type ApplyMode uint8
+
+const (
+	// ApplyModeBackground runs a background applier goroutine triggered on
+	// commit (the default).
+	ApplyModeBackground ApplyMode = iota
+	// ApplyModeManual disables the background applier; the caller drives
+	// StepApply / DrainApply directly.
+	ApplyModeManual
+	// ApplyModeExternalPersist runs a background applier goroutine that waits
+	// for an external owner (e.g. cluster.Node) to persist WAL commits and call
+	// NotifyPersistedCommit before applying records.
+	ApplyModeExternalPersist
+)
+
+// String returns the human-readable name of m.
+func (m ApplyMode) String() string {
+	switch m {
+	case ApplyModeBackground:
+		return "Background"
+	case ApplyModeManual:
+		return "Manual"
+	case ApplyModeExternalPersist:
+		return "ExternalPersist"
+	default:
+		return fmt.Sprintf("ApplyMode(%d)", uint8(m))
+	}
+}
+
 // RuntimeConfig supplies the engine, WAL and commit rules for one shard.
 type RuntimeConfig struct {
 	ShardID                   uint32
@@ -80,9 +141,9 @@ type RuntimeConfig struct {
 	// past the committed LSN up to the staged LSN (A <= S).  followers (ReplicaOnly == true)
 	// must keep A <= C so they never apply an uncommitted record.
 	AllowPrimaryApplyBeforeCommit bool
-	// ExternalCommitPersist leaves commit persistence to the node.  it must
-	// call NotifyPersistedCommit to resume apply after a sync.
-	ExternalCommitPersist bool
+	// ApplyMode selects background apply, caller-driven manual apply, or
+	// externally persisted commit apply.
+	ApplyMode ApplyMode
 
 	Engine   Engine
 	WAL      *wal.WAL
@@ -113,14 +174,8 @@ type RuntimeConfig struct {
 	// CommitTracking makes Finish wait for the replicator.  a local WAL sync
 	// alone cannot confirm a replicated write.
 	CommitTracking bool
-	// AutoPersist saves the commit point when Finish commits a local write.
-	AutoPersist bool
-	// AutoPersistInWAL puts the local commit in the record's WAL batch so one
-	// sync covers both.
-	AutoPersistInWAL bool
-	// DisableBackgroundApplier leaves the caller responsible for applying
-	// committed records.
-	DisableBackgroundApplier bool
+	// LocalCommitPolicy selects how standalone local commits are persisted.
+	LocalCommitPolicy LocalCommitPolicy
 
 	// OnStagingPressure signals the node to free overlay space early.  it
 	// must return without waiting for a WAL sync.
@@ -141,11 +196,6 @@ type RuntimeConfig struct {
 	// NodeID identifies the source of events sent to TraceSink.
 	NodeID    string
 	TraceSink TraceSink
-
-	// BeforeBackgroundApply and AfterBackgroundApply run outside the interval
-	// that PauseAndDrainApply waits for.
-	BeforeBackgroundApply func()
-	AfterBackgroundApply  func()
 
 	// DiskFull optionally signals node-level disk headroom exhaustion for
 	// standalone shards without a WALCoord.
@@ -192,8 +242,8 @@ type Runtime struct {
 	autoPersistInWAL              bool
 	disableBackgroundApplier      bool
 	nodeID                        string
-	beforeBackgroundApply         func()
-	afterBackgroundApply          func()
+	beforeBackgroundApply         atomic.Pointer[func()]
+	afterBackgroundApply          atomic.Pointer[func()]
 
 	// Lock-free write admission controls and counters.
 	diskFull                    *atomic.Bool
@@ -232,6 +282,7 @@ type Runtime struct {
 	applyValidationAppliedLSN   uint64
 	applyValidationResetGen     uint64
 	healthErr                   error
+	sharedFlush                 *sharedFlushWait
 	// followerStageActive is true between StageReplicated's AppendBatchStaged
 	// and staging.Add completing; inFlightWaitDurable counts goroutines
 	// currently blocked inside WaitReplicatedDurable; stagedDrainWaiters blocks
@@ -372,16 +423,39 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	if cfg.StagingPressureBytes < 0 {
 		return nil, fmt.Errorf("statestore/shard: negative StagingPressureBytes")
 	}
+	if cfg.VisibilityMode > VisibilityPrimaryPreCommit {
+		return nil, fmt.Errorf("statestore/shard: invalid VisibilityMode %d", cfg.VisibilityMode)
+	}
+	if cfg.LocalCommitPolicy > LocalCommitInWAL {
+		return nil, fmt.Errorf("statestore/shard: invalid LocalCommitPolicy %d", cfg.LocalCommitPolicy)
+	}
+	if cfg.ApplyMode > ApplyModeExternalPersist {
+		return nil, fmt.Errorf("statestore/shard: invalid ApplyMode %d", cfg.ApplyMode)
+	}
+	if cfg.WAL != nil && cfg.WALCoord != nil && cfg.WAL != cfg.WALCoord.WAL() {
+		return nil, fmt.Errorf("statestore/shard: RuntimeConfig.WAL does not match WALCoord.WAL()")
+	}
+	if cfg.WALFS != nil && (cfg.WAL != nil || cfg.WALCoord != nil) {
+		return nil, fmt.Errorf("statestore/shard: RuntimeConfig.WALFS cannot be combined with WAL or WALCoord")
+	}
 
 	clk := cfg.Clock
 	if clk == nil {
 		clk = sys.NewRealClock()
 	}
-	w := cfg.WAL
-	ownWAL := false
-	if w == nil && cfg.WALCoord != nil {
-		w = cfg.WALCoord.WAL()
+	w := ResolveWAL(cfg.WAL, cfg.WALCoord)
+	if cfg.ApplyMode == ApplyModeExternalPersist {
+		if !cfg.ApplyNeedsPersistedCommit {
+			return nil, fmt.Errorf("statestore/shard: ApplyModeExternalPersist requires ApplyNeedsPersistedCommit")
+		}
+		if w == nil && cfg.WALFS == nil {
+			return nil, fmt.Errorf("statestore/shard: ApplyModeExternalPersist requires a WAL")
+		}
+		if cfg.LocalCommitPolicy != LocalCommitDeferred {
+			return nil, fmt.Errorf("statestore/shard: ApplyModeExternalPersist conflicts with LocalCommitPolicy %s", cfg.LocalCommitPolicy)
+		}
 	}
+	ownWAL := false
 	if w == nil && cfg.WALCoord == nil && cfg.WALFS != nil {
 		walOpts := cfg.WALOpts
 		if cfg.Logger != nil {
@@ -438,7 +512,7 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		visibilityMode:                cfg.VisibilityMode,
 		applyNeedsPersistedCommit:     cfg.ApplyNeedsPersistedCommit,
 		allowPrimaryApplyBeforeCommit: cfg.AllowPrimaryApplyBeforeCommit,
-		externalCommitPersist:         cfg.ExternalCommitPersist,
+		externalCommitPersist:         cfg.ApplyMode == ApplyModeExternalPersist,
 		engine:                        cfg.Engine,
 		bgErrChecker:                  bgErrChecker,
 		wal:                           w,
@@ -454,11 +528,9 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		applierMinBackoff:             minBackoff,
 		applierMaxBackoff:             maxBackoff,
 		stalledThreshold:              stalledThreshold,
-		autoPersistInWAL:              cfg.AutoPersistInWAL,
-		disableBackgroundApplier:      cfg.DisableBackgroundApplier,
+		autoPersistInWAL:              cfg.LocalCommitPolicy == LocalCommitInWAL,
+		disableBackgroundApplier:      cfg.ApplyMode == ApplyModeManual,
 		nodeID:                        cfg.NodeID,
-		beforeBackgroundApply:         cfg.BeforeBackgroundApply,
-		afterBackgroundApply:          cfg.AfterBackgroundApply,
 		diskFull:                      cfg.DiskFull,
 		maxWALPendingBytes:            cfg.MaxWALPendingBytes,
 		admissionWALPendingFn:         cfg.AdmissionWALPendingFn,
@@ -489,7 +561,7 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	}
 	r.hasTraceSink.Store(cfg.TraceSink != nil)
 	r.commitTracking.Store(cfg.CommitTracking)
-	r.autoPersist.Store(cfg.AutoPersist || cfg.AutoPersistInWAL)
+	r.autoPersist.Store(cfg.LocalCommitPolicy == LocalCommitPersist || cfg.LocalCommitPolicy == LocalCommitInWAL)
 	r.fenced.Store(cfg.StartFenced)
 	if cfg.Term > 0 {
 		r.term.Store(cfg.Term)
@@ -1043,6 +1115,11 @@ func (r *Runtime) HasUnpersistedCommit() bool {
 	return r.committedLSN.Load() > persisted || r.wal.CommittedLSN(r.shardID) > persisted
 }
 
+// ReplicationHook returns the currently installed ReplicationHook, or nil.
+func (r *Runtime) ReplicationHook() ReplicationHook {
+	return r.getReplicationHook()
+}
+
 func (r *Runtime) getReplicationHook() ReplicationHook {
 	r.hookMu.RLock()
 	h := r.repHook
@@ -1075,11 +1152,31 @@ func (r *Runtime) SetReadCommitWaiter(w ReadCommitWaiter) {
 	}
 }
 
+// ReadCommitWaiter returns the currently installed ReadCommitWaiter, or nil.
+func (r *Runtime) ReadCommitWaiter() ReadCommitWaiter {
+	return r.getReadCommitWaiter()
+}
+
 func (r *Runtime) getReadCommitWaiter() ReadCommitWaiter {
 	r.waiterMu.RLock()
 	w := r.readWaiter
 	r.waiterMu.RUnlock()
 	return w
+}
+
+// SetBackgroundApplyProbes installs optional before/after hooks executed by
+// the background applier goroutine strictly outside PauseAndDrainApply.
+func (r *Runtime) SetBackgroundApplyProbes(before, after func()) {
+	if before != nil {
+		r.beforeBackgroundApply.Store(&before)
+	} else {
+		r.beforeBackgroundApply.Store(nil)
+	}
+	if after != nil {
+		r.afterBackgroundApply.Store(&after)
+	} else {
+		r.afterBackgroundApply.Store(nil)
+	}
 }
 
 // SetTail attaches or clears an optional replication TailPublisher.
@@ -1292,6 +1389,9 @@ func (r *Runtime) WithEnginePinned(wait bool, fn func(Engine) error) error {
 		for r.opPauseCount.Load() > 0 && !r.closed.Load() && !r.closing.Load() {
 			r.applyCond.Wait()
 		}
+	} else if r.closed.Load() || r.closing.Load() {
+		r.applyStateMu.Unlock()
+		return ErrClosed
 	} else if r.opPauseCount.Load() > 0 || r.wiping.Load() {
 		r.applyStateMu.Unlock()
 		return ErrFenced
@@ -1780,6 +1880,55 @@ func nextFloorLSN(k uint64) uint64 {
 		return math.MaxUint64
 	}
 	return k + 1
+}
+
+type sharedFlushWait struct {
+	done chan struct{}
+	err  error
+}
+
+// StartOrJoinSharedFlush attaches the caller to an in-flight shared flush or
+// launches runOnce in a Close-tracked goroutine.  runOnce must be non-nil, and
+// callers must only invoke getErr after <-done closes.  A canceled caller may
+// stop waiting on done while leaving the shared flush running for other
+// callers.  Returns (done, getErr, joined, ok); ok is false iff Close has
+// started.
+func (r *Runtime) StartOrJoinSharedFlush(runOnce func() error) (done <-chan struct{}, getErr func() error, joined bool, ok bool) {
+	r.applyStateMu.Lock()
+	if r.closing.Load() || r.closed.Load() {
+		r.applyStateMu.Unlock()
+		return nil, nil, false, false
+	}
+	w := r.sharedFlush
+	if w != nil {
+		r.applyStateMu.Unlock()
+		return w.done, func() error { return w.err }, true, true
+	}
+	w = &sharedFlushWait{done: make(chan struct{})}
+	r.sharedFlush = w
+	r.flushWG.Add(1)
+	r.applyStateMu.Unlock()
+
+	go func() {
+		defer r.flushWG.Done()
+		var err error
+		completed := false
+		defer func() {
+			if !completed && err == nil {
+				err = errors.New("statestore/shard: shared flush panicked")
+			}
+			r.applyStateMu.Lock()
+			w.err = err
+			if r.sharedFlush == w {
+				r.sharedFlush = nil
+			}
+			r.applyStateMu.Unlock()
+			close(w.done)
+		}()
+		err = runOnce()
+		completed = true
+	}()
+	return w.done, func() error { return w.err }, false, true
 }
 
 // TrackFlush starts a flush that Close must wait for.  it returns false once

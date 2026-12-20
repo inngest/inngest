@@ -188,11 +188,6 @@ type pebbleHealthStatsEngine interface {
 
 const defaultKVReclaimFlushTimeout = 10 * time.Second
 
-type flushPendingWait struct {
-	done chan struct{}
-	err  error
-}
-
 type flushContextEngine interface {
 	FlushContext(ctx context.Context) (uint64, error)
 }
@@ -226,10 +221,7 @@ type KVShard struct {
 	eng        kvengine.Engine
 
 	statsMu         sync.Mutex
-	repHook         engine.ReplicationHook
-	readWaiter      engine.ReadCommitWaiter
 	lastApplyErr    error
-	flushPending    *flushPendingWait
 	applyErrors     atomic.Uint64
 	flushErrors     atomic.Uint64
 	lastApplyMsg    atomic.Pointer[string]
@@ -238,7 +230,6 @@ type KVShard struct {
 	flushErrWarn    storemetrics.WarnLimiter
 	beforeApplyHook atomic.Pointer[func()]
 	afterApplyHook  atomic.Pointer[func()]
-	hasKVData       atomic.Bool
 }
 
 var (
@@ -313,12 +304,19 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 		rtTraceSink = s.bridgeRuntimeTrace
 	}
 
+	localCommit := shard.LocalCommitPersist
+	applyMode := shard.ApplyModeManual
+	if cfg.DeferEngineApply {
+		localCommit = shard.LocalCommitDeferred
+		applyMode = shard.ApplyModeExternalPersist
+	}
+
 	rt, err := shard.OpenRuntime(context.Background(), shard.RuntimeConfig{
 		ShardID:                   cfg.ShardID,
 		RecordType:                wal.RecKVOp,
 		VisibilityMode:            shard.VisibilityCommitOverlay,
 		ApplyNeedsPersistedCommit: true,
-		ExternalCommitPersist:     cfg.DeferEngineApply,
+		ApplyMode:                 applyMode,
 		Engine:                    s.engAdapter,
 		WAL:                       w,
 		WALCoord:                  cfg.WALCoord,
@@ -327,22 +325,25 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 		DirtySet:                  cfg.DirtySet,
 		StartFenced:               cfg.StartFenced,
 		CommitTracking:            cfg.CommitTracking,
-		AutoPersist:               !cfg.DeferEngineApply,
-		DisableBackgroundApplier:  !cfg.DeferEngineApply,
+		LocalCommitPolicy:         localCommit,
 		OnStagingPressure:         pressureFn,
 		StagingPressureBytes:      pressureThreshold,
 		ReplayDrainBytes:          max(overlayLimit/2, 1),
 		NodeID:                    cfg.NodeID,
 		TraceSink:                 rtTraceSink,
-		BeforeBackgroundApply: func() {
-			if hookPtr := s.beforeApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
-				(*hookPtr)()
-			}
-		},
-		AfterBackgroundApply: func() {
-			if hookPtr := s.afterApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
-				(*hookPtr)()
-			}
+		OnRuntimeCreated: func(r *shard.Runtime) {
+			r.SetBackgroundApplyProbes(
+				func() {
+					if hookPtr := s.beforeApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
+						(*hookPtr)()
+					}
+				},
+				func() {
+					if hookPtr := s.afterApplyHook.Load(); hookPtr != nil && *hookPtr != nil {
+						(*hookPtr)()
+					}
+				},
+			)
 		},
 	})
 	if err != nil {
@@ -467,9 +468,6 @@ func (s *KVShard) EngineAppliedLSN() uint64 {
 // SetReplicationHook installs or clears the replication hook invoked after
 // staging a primary KV mutation into the WAL.
 func (s *KVShard) SetReplicationHook(hook engine.ReplicationHook) {
-	s.statsMu.Lock()
-	s.repHook = hook
-	s.statsMu.Unlock()
 	if hook == nil {
 		s.rt.SetReplicationHook(nil)
 		return
@@ -482,10 +480,14 @@ func (s *KVShard) SetReplicationHook(hook engine.ReplicationHook) {
 }
 
 func (s *KVShard) getReplicationHook() engine.ReplicationHook {
-	s.statsMu.Lock()
-	h := s.repHook
-	s.statsMu.Unlock()
-	return h
+	switch h := s.rt.ReplicationHook().(type) {
+	case *kvLocalSyncHookAdapter:
+		return h.base
+	case *kvRepHookAdapter:
+		return h.inner
+	default:
+		return nil
+	}
 }
 
 type kvRepHookAdapter struct {
@@ -532,30 +534,33 @@ func (s *KVShard) EnableCommitTracking(enabled bool) {
 	s.rt.SetCommitTracking(enabled)
 }
 
+type kvReadWaiterAdapter struct {
+	inner engine.ReadCommitWaiter
+}
+
+func (a *kvReadWaiterAdapter) WaitCommitted(ctx context.Context, lsn uint64) error {
+	err := a.inner(ctx, lsn)
+	if errors.Is(err, ErrNotPrimary) {
+		return fmt.Errorf("%w: %w", shard.ErrFenced, err)
+	}
+	return err
+}
+
 // SetReadCommitWaiter installs or clears the waiter invoked when a reader or
 // writer encounters an uncommitted overlay record.
 func (s *KVShard) SetReadCommitWaiter(fn engine.ReadCommitWaiter) {
-	s.statsMu.Lock()
-	s.readWaiter = fn
-	s.statsMu.Unlock()
 	if fn == nil {
 		s.rt.SetReadCommitWaiter(nil)
 		return
 	}
-	s.rt.SetReadCommitWaiter(shard.ReadCommitWaiterFunc(func(ctx context.Context, lsn uint64) error {
-		err := fn(ctx, lsn)
-		if errors.Is(err, ErrNotPrimary) {
-			return fmt.Errorf("%w: %w", shard.ErrFenced, err)
-		}
-		return err
-	}))
+	s.rt.SetReadCommitWaiter(&kvReadWaiterAdapter{inner: fn})
 }
 
 func (s *KVShard) getReadCommitWaiter() engine.ReadCommitWaiter {
-	s.statsMu.Lock()
-	fn := s.readWaiter
-	s.statsMu.Unlock()
-	return fn
+	if a, ok := s.rt.ReadCommitWaiter().(*kvReadWaiterAdapter); ok {
+		return a.inner
+	}
+	return nil
 }
 
 // CommittedLSN returns the highest WAL LSN confirmed committed on this shard.
@@ -636,7 +641,11 @@ func (s *KVShard) HealthStats() KVHealthStats {
 // HasSweepableData keeps the expiry sweep active after writes stop.  a shard
 // with only a new term barrier has no keys to expire.
 func (s *KVShard) HasSweepableData() bool {
-	return s.hasKVData.Load()
+	if s == nil || s.engAdapter == nil || s.engAdapter.rawEngine() == nil {
+		return false
+	}
+	tbl := s.Table()
+	return tbl != nil && tbl.HasSweepableData()
 }
 
 // HasPendingReclaim reports whether the shard still has WAL records,
@@ -693,6 +702,36 @@ func (s *KVShard) HasUnpersistedCommit() bool {
 // min(C, D) without performing disk I/O.
 func (s *KVShard) SyncDurableCommitToWAL() {
 	s.rt.SyncDurableCommitToWAL()
+}
+
+// NeedsCommitPersistToUnblock reports whether persisting wal.ckpt now will
+// immediately unblock deferred KV apply (the engine has drained previously
+// persisted records while a newer WAL commit awaits persistence).
+func (s *KVShard) NeedsCommitPersistToUnblock(walCommitted, walPersisted uint64) bool {
+	return walCommitted > walPersisted && !s.HasPendingApply()
+}
+
+// NeedsPersistedNotify reports whether this KV shard needs a commit-persist
+// notification pass to apply pending persisted records.
+func (s *KVShard) NeedsPersistedNotify(_ uint64) bool {
+	return s.HasPendingApply()
+}
+
+// TracesCommitPersist reports whether commit-persist passes should record
+// per-shard persisted LSN advances for KV trace emission.
+func (s *KVShard) TracesCommitPersist() bool {
+	return s.traceSink != nil
+}
+
+// OnCommitPersisted emits the KV.PersistCommit trace when persistedLSN > 0 and
+// wakes deferred apply when persisted work is pending.
+func (s *KVShard) OnCommitPersisted(persistedLSN uint64) {
+	if persistedLSN > 0 && s.traceSink != nil {
+		s.emitKVTrace("KV.PersistCommit", []any{persistedLSN}, map[string]any{"lsn": persistedLSN})
+	}
+	if s.HasPendingApply() {
+		s.NotifyPersistedCommit()
+	}
 }
 
 // ApplyPersisted applies committed overlay records up to
@@ -905,36 +944,15 @@ func (s *KVShard) FlushPendingReplicatedContext(ctx context.Context) error {
 			return nil
 		}
 
-		s.statsMu.Lock()
-		wait := s.flushPending
-		joined := wait != nil
-		if !joined {
-			wait = &flushPendingWait{done: make(chan struct{})}
-			s.flushPending = wait
-			w := wait
-			if !s.rt.TrackFlush(func() {
-				err := s.FlushPendingReplicated()
-				s.statsMu.Lock()
-				w.err = err
-				if s.flushPending == w {
-					s.flushPending = nil
-				}
-				s.statsMu.Unlock()
-				close(w.done)
-			}) {
-				if s.flushPending == w {
-					s.flushPending = nil
-				}
-				s.statsMu.Unlock()
-				return engine.ErrEngineClosed
-			}
+		done, getErr, _, ok := s.rt.StartOrJoinSharedFlush(s.FlushPendingReplicated)
+		if !ok {
+			return engine.ErrEngineClosed
 		}
-		s.statsMu.Unlock()
 
 		select {
-		case <-wait.done:
-			if wait.err != nil {
-				return wait.err
+		case <-done:
+			if err := getErr(); err != nil {
+				return err
 			}
 			if s.rt.Closed() {
 				return engine.ErrEngineClosed
@@ -1685,7 +1703,6 @@ func (l *kvShardLog) stage(payload []byte, bypassAdmission bool) (kvengine.Stage
 	if err != nil {
 		return kvengine.Staged{}, mapKVShardErr(err)
 	}
-	l.shard.hasKVData.Store(true)
 	return kvengine.Staged{
 		LSN:    st.ID.LSN,
 		Gen:    (st.ID.StageGen << 32) | (st.ResetGen & 0xffffffff),
@@ -1955,9 +1972,6 @@ func (e *kvShardEngine) Recover(_ context.Context) (uint64, error) {
 		return 0, err
 	}
 	e.installEngine(rawEng, tbl, log, staging)
-	if rawEng.AppliedLSN() > 0 {
-		e.shard.hasKVData.Store(true)
-	}
 	return rawEng.AppliedLSN(), nil
 }
 
@@ -1998,7 +2012,6 @@ func (e *kvShardEngine) VerifyCut(_ context.Context, manifest shard.SnapshotCutM
 	e.mu.Lock()
 	e.pendingInstallEng = newEng
 	e.mu.Unlock()
-	e.shard.hasKVData.Store(engLSN > 0)
 	return engLSN, nil
 }
 
@@ -2066,7 +2079,6 @@ func (e *kvShardEngine) WipeLocal() error {
 		if err := e.shard.backend.WipeForInstall(); err != nil {
 			return err
 		}
-		e.shard.hasKVData.Store(false)
 		return nil
 	}
 
@@ -2101,7 +2113,6 @@ func (e *kvShardEngine) WipeLocal() error {
 	if err := e.shard.backend.WipeLocal(); err != nil {
 		return err
 	}
-	e.shard.hasKVData.Store(false)
 	if _, err := e.openFreshEmpty(); err != nil {
 		return err
 	}
@@ -2117,7 +2128,6 @@ func (e *kvShardEngine) AbortSnapshotInstall() error {
 			"shard_id", e.shard.shardID, "err", wipeErr)
 		return wipeErr
 	}
-	e.shard.hasKVData.Store(false)
 	if !e.shard.rt.Closed() {
 		_, _ = e.openFreshEmpty()
 	}
@@ -2266,11 +2276,7 @@ func (w *kvStagingWrapper) Admit(items []shard.AdmitItem) (bool, error) {
 }
 
 func (w *kvStagingWrapper) Add(lsn uint64, payload []byte) error {
-	if err := w.inner.Add(lsn, payload); err != nil {
-		return err
-	}
-	w.shard.hasKVData.Store(true)
-	return nil
+	return w.inner.Add(lsn, payload)
 }
 
 func (w *kvStagingWrapper) SetLastLSN(lsn uint64) { w.inner.SetLastLSN(lsn) }

@@ -459,6 +459,7 @@ func (t *Table) enqueueLocked(first, last *rec) {
 		t.tail.next = first
 	}
 	t.tail = last
+	t.hasData.Store(true)
 	t.SetLastLSN(last.lsn)
 }
 

@@ -28,7 +28,7 @@ func reproRecord(term, lsn, prev uint64, value string) wal.Record {
 func reproFollower(t *testing.T) *testRuntimeEnv {
 	t.Helper()
 	env := newTestRuntimeEnv(t, reproShard, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.StartFenced = true
 	})
 	require.NoError(t, env.rt.UnfenceFollower(1))
@@ -47,16 +47,16 @@ func reproReopen(t *testing.T, env *testRuntimeEnv) (*Runtime, *mapEngine, error
 	t.Cleanup(func() { _ = w.Close() })
 	eng := newMapEngine(mapEngineConfig{FS: env.engFS, Mode: VisibilityApplied})
 	rt, err := OpenRuntime(t.Context(), RuntimeConfig{
-		ShardID:                  reproShard,
-		RecordType:               wal.RecKVOp,
-		Engine:                   eng,
-		Clock:                    env.clk,
-		WAL:                      w,
-		WALCoord:                 wal.NewNodeWALCoordinator(w, env.clk),
-		VisibilityMode:           VisibilityApplied,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
-		StartFenced:              true,
+		ShardID:        reproShard,
+		RecordType:     wal.RecKVOp,
+		Engine:         eng,
+		Clock:          env.clk,
+		WAL:            w,
+		WALCoord:       wal.NewNodeWALCoordinator(w, env.clk),
+		VisibilityMode: VisibilityApplied,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
+		StartFenced:    true,
 	})
 	if rt != nil {
 		t.Cleanup(func() { _ = rt.Close() })

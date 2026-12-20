@@ -380,15 +380,15 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 
 		collector := &liveTraceCollector{eng: eng}
 		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  100,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 coord,
-			Clock:                    clk,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Term:                     1,
+			ShardID:        100,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
 		})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -551,17 +551,17 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 		})
 		collector := &liveTraceCollector{eng: eng}
 		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  105,
-			RecordType:               wal.RecKVOp,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 coord,
-			Clock:                    clk,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			StartFenced:              true,
-			DisableBackgroundApplier: true,
-			Term:                     1,
+			ShardID:        105,
+			RecordType:     wal.RecKVOp,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			StartFenced:    true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
 		})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -636,16 +636,16 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 		eng2 := newMapEngine(mapEngineConfig{FS: sim.NewSimFS(sim.NewRand(1015)), Mode: VisibilityApplied})
 		col2 := &liveTraceCollector{eng: eng2}
 		rt2, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  106,
-			RecordType:               wal.RecKVOp,
-			Engine:                   eng2,
-			WAL:                      w2,
-			WALCoord:                 coord2,
-			Clock:                    clk,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Term:                     1,
+			ShardID:        106,
+			RecordType:     wal.RecKVOp,
+			Engine:         eng2,
+			WAL:            w2,
+			WALCoord:       coord2,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
 		})
 		require.NoError(t, err)
 		defer rt2.Close()
@@ -702,17 +702,17 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 
 		collector := &liveTraceCollector{eng: eng}
 		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  107,
-			RecordType:               wal.RecKVOp,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 coord,
-			Clock:                    clk,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			StartFenced:              true,
-			Term:                     1,
+			ShardID:        107,
+			RecordType:     wal.RecKVOp,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			StartFenced:    true,
+			Term:           1,
 		})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -822,15 +822,15 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 
 		collector := &liveTraceCollector{eng: eng}
 		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  101,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 coord,
-			Clock:                    clk,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Term:                     1,
+			ShardID:        101,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
 		})
 		require.NoError(t, err)
 		collector.rt = rt
@@ -1081,15 +1081,15 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 
 		collector := &liveTraceCollector{eng: eng}
 		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  102,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 coord,
-			Clock:                    clk,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Term:                     1,
+			ShardID:        102,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
 		})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -1322,15 +1322,15 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 
 		collector := &liveTraceCollector{eng: eng}
 		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  107,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 coord,
-			Clock:                    clk,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Term:                     1,
+			ShardID:        107,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
 		})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -1430,15 +1430,15 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 
 		collector := &liveTraceCollector{eng: eng}
 		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  108,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 coord,
-			Clock:                    clk,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Term:                     1,
+			ShardID:        108,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
 		})
 		require.NoError(t, err)
 		collector.rt = rt
@@ -1510,15 +1510,15 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 
 		var recEvents []TraceEvent
 		rt2, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  108,
-			Engine:                   eng2,
-			WAL:                      w2,
-			WALCoord:                 coord2,
-			Clock:                    clk,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Term:                     1,
+			ShardID:        108,
+			Engine:         eng2,
+			WAL:            w2,
+			WALCoord:       coord2,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
 			TraceSink: func(ev TraceEvent) {
 				recEvents = append(recEvents, ev)
 			},
@@ -1554,5 +1554,3 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 		requireShardConform(t, everystateBin, "shard_install_recover_marker", "ShardInstall.tla", "ShardInstall_Conformance.cfg", obs, bundled)
 	})
 }
-
-

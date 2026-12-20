@@ -14,11 +14,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-type flushPendingWait struct {
-	done chan struct{}
-	err  error
-}
-
 type coldQuarantiner interface {
 	Quarantine(lsn uint64, now time.Time, level slog.Level, attrs ...any) error
 }
@@ -231,6 +226,87 @@ func (s *Shard) UnhealthyError() error { return s.rt.UnhealthyError() }
 // ApplyStalled reports whether the background applier hit its consecutive
 // transient retry bound without latching UnhealthyError.
 func (s *Shard) ApplyStalled() bool { return s.rt.ApplyStalled() }
+
+// HasLeaderWork reports whether this shard still has pending apply work or
+// table work (queued, delayed, leased, parked, pending-finalize, overlay, or
+// tracked runs) that requires periodic leader passes.  A paused table returns
+// true so the pass retries; a closed or needs-catchup shard returns false.
+func (s *Shard) HasLeaderWork() bool {
+	if s == nil || s.rt == nil || s.rt.Closed() || s.rt.NeedsCatchup() || s.rt.Installing() {
+		return false
+	}
+	if s.HasPendingApply() {
+		return true
+	}
+	var has bool
+	err := s.withTablePinned(false, func(tbl *Table) error {
+		has = tbl.HasLeaderWork()
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, shard.ErrClosed) || errors.Is(err, queue.ErrClosed) ||
+			errors.Is(err, shard.ErrNeedsCatchup) || errors.Is(err, queue.ErrNeedCatchup) {
+			return false
+		}
+		return true
+	}
+	return has
+}
+
+// HasMaintenanceWork reports whether this shard has active snapshot pins, cold
+// items, tombstones, bulk cancel rules, deferred cold operations, pending index
+// deletes, aborted epochs, or cold blocks/staging slabs requiring maintenance
+// passes.  It never calls Table.Stats() or cold.Stats().
+func (s *Shard) HasMaintenanceWork() bool {
+	if s == nil || s.rt == nil || s.rt.Closed() || s.rt.NeedsCatchup() || s.rt.Installing() {
+		return false
+	}
+	if s.MinActiveSnapLSN() > 0 {
+		return true
+	}
+	var has bool
+	err := s.withTablePinned(false, func(tbl *Table) error {
+		has = tbl.HasMaintenanceWork()
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, shard.ErrClosed) || errors.Is(err, queue.ErrClosed) ||
+			errors.Is(err, shard.ErrNeedsCatchup) || errors.Is(err, queue.ErrNeedCatchup) {
+			return false
+		}
+		return true
+	}
+	return has
+}
+
+// NeedsPersistedNotify reports whether the table's persistedCommitLSN lags the
+// WAL's persisted commit watermark available to this shard (without calling
+// Table.Stats()).
+func (s *Shard) NeedsPersistedNotify(walPersisted uint64) bool {
+	if s == nil || s.rt == nil || s.rt.Closed() || s.rt.Installing() || s.rt.NeedsCatchup() || s.rt.UnhealthyError() != nil {
+		return false
+	}
+	if walPersisted == 0 {
+		return false
+	}
+	avail := min(walPersisted, s.rt.CommittedLSN(), s.rt.DurableLSN())
+	if avail == 0 {
+		return false
+	}
+	var needs bool
+	err := s.withTablePinned(false, func(tbl *Table) error {
+		needs = tbl.PersistedCommitLSN() < avail
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, shard.ErrClosed) || errors.Is(err, queue.ErrClosed) ||
+			errors.Is(err, shard.ErrNeedsCatchup) || errors.Is(err, queue.ErrNeedCatchup) {
+			return false
+		}
+		return true
+	}
+	return needs
+}
 
 // MinActiveSnapLSN returns the lowest non-zero snapshot LSN currently pinned on
 // this shard, or 0 if no snapshots are pinned.
@@ -482,36 +558,17 @@ func (s *Shard) FlushPendingReplicatedContext(ctx context.Context) error {
 			return err
 		}
 
-		s.snapPinsMu.Lock()
-		wait := s.flushPending
-		joined := wait != nil
-		if !joined {
-			wait = &flushPendingWait{done: make(chan struct{})}
-			s.flushPending = wait
-			w := wait
-			if !s.rt.TrackFlush(func() {
-				err := s.flushPendingOnce(context.Background())
-				s.snapPinsMu.Lock()
-				w.err = err
-				if s.flushPending == w {
-					s.flushPending = nil
-				}
-				s.snapPinsMu.Unlock()
-				close(w.done)
-			}) {
-				if s.flushPending == w {
-					s.flushPending = nil
-				}
-				s.snapPinsMu.Unlock()
-				return queue.ErrClosed
-			}
+		done, getErr, joined, ok := s.rt.StartOrJoinSharedFlush(func() error {
+			return s.flushPendingOnce(context.Background())
+		})
+		if !ok {
+			return queue.ErrClosed
 		}
-		s.snapPinsMu.Unlock()
 
 		select {
-		case <-wait.done:
-			if wait.err != nil {
-				return wait.err
+		case <-done:
+			if err := getErr(); err != nil {
+				return err
 			}
 			if s.rt.Installing() || s.rt.NeedsCatchup() {
 				return coldqueue.ErrNeedsCatchup

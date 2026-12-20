@@ -90,7 +90,7 @@ func newTestRuntimeEnv(t *testing.T, shardID uint32, engCfg mapEngineConfig, mut
 // 1. KV mode: VisibilityCommitOverlay + ApplyNeedsPersistedCommit.
 func TestRuntimePrimaryKVVisibilityAndPersistedApply(t *testing.T) {
 	env := newTestRuntimeEnv(t, 1, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = true
 	})
 
@@ -138,7 +138,7 @@ func TestRuntimePrimaryKVVisibilityAndPersistedApply(t *testing.T) {
 func TestRuntimePrimaryQueueVisibilityAppliedAndAutoPersistInWAL(t *testing.T) {
 	env := newTestRuntimeEnv(t, 2, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = false
-		c.AutoPersistInWAL = true
+		c.LocalCommitPolicy = LocalCommitInWAL
 		c.ApplyNeedsPersistedCommit = false
 	})
 
@@ -289,7 +289,7 @@ func TestRuntimeFollowerTruncationFloor(t *testing.T) {
 		eng.mapEngine = c.Engine.(*mapEngine)
 		c.Engine = &eng
 		c.StartFenced = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	require.NoError(t, env.rt.UnfenceFollower(1))
 	payload := encodeMapOps(mapOp{Key: "k", Val: "v"})
@@ -325,7 +325,7 @@ func TestRuntimeFollowerAppendReplicatedAndBudgetReject(t *testing.T) {
 		BudgetBytes: int64(len(p1) + 4),
 	}, func(c *RuntimeConfig) {
 		c.StartFenced = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.OnStagingPressure = func() { pressureCalls.Add(1) }
 	})
 	require.NoError(t, env.rt.UnfenceFollower(1))
@@ -398,7 +398,7 @@ func TestRuntimeFollowerAppendReplicatedAndBudgetReject(t *testing.T) {
 
 	// Also prove AdvanceCommit never commits StagedLSN > DurableLSN when WAL is not flushed.
 	env2 := newTestRuntimeEnv(t, 7, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = true
 	})
 	// Open a WAL with non-zero delay and non-autoSync so S > D briefly.
@@ -419,7 +419,7 @@ func TestRuntimeTruncateOrderingsAndPartialApply(t *testing.T) {
 		Mode:              VisibilityApplied,
 		PartialApplyLimit: 1,
 	}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = true
 	})
 
@@ -495,7 +495,7 @@ func TestRuntimeApplyFiveBehaviors(t *testing.T) {
 			Mode:              VisibilityApplied,
 			PartialApplyLimit: 1,
 		}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		st, err := env.eng.StageOnly(env.rt, mapOp{Key: "p1", Val: "v1"}, mapOp{Key: "p2", Val: "v2"})
@@ -529,7 +529,7 @@ func TestRuntimeApplyFiveBehaviors(t *testing.T) {
 			Mode:        VisibilityApplied,
 			ArenaMaxOps: 1,
 		}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "1"})
@@ -568,7 +568,7 @@ func TestRuntimeApplyFiveBehaviors(t *testing.T) {
 			Mode:         VisibilityApplied,
 			BatchMaxLSNs: 4,
 		}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		s1, err := env.eng.StageOnly(env.rt, mapOp{Key: "hot", Val: "v1"})
@@ -643,7 +643,7 @@ func TestRuntimeErrorClassificationAndHealthLatch(t *testing.T) {
 
 	t.Run("ValidationAndDeferredNeverLatchHealth", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 21, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		// Read validation error never latches health.
@@ -661,7 +661,7 @@ func TestRuntimeErrorClassificationAndHealthLatch(t *testing.T) {
 
 	t.Run("FatalApplyLatchesHealthStopsApplyAndReclaimNeverClearsHealth", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 22, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "f1", Val: "v1"})
@@ -729,7 +729,7 @@ func TestRuntimeFenceUnfenceEscalateAndWipeRaces(t *testing.T) {
 
 	t.Run("EscalateStuckFencedRunsOffUnfenceMuAndBlocksConcurrentUnfenceAndBarrier", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 31, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		// Commit, apply, persist, and checkpoint so P > 0 and R > 0 on disk!
@@ -842,7 +842,7 @@ func TestRuntimeFenceUnfenceEscalateAndWipeRaces(t *testing.T) {
 // 9. ReclaimWAL guards (Fence/Truncate race mid-checkpoint) and live WAL pins.
 func TestRuntimeReclaimGuardsAndPins(t *testing.T) {
 	env := newTestRuntimeEnv(t, 40, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "a", Val: "1"})
@@ -892,7 +892,7 @@ func TestRuntimeReclaimWhileFenced(t *testing.T) {
 	ctx := context.Background()
 	t.Run("committed", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 44, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		for i := 1; i <= 2; i++ {
 			st, err := env.eng.StageOnly(env.rt, mapOp{Key: fmt.Sprintf("k%d", i), Val: "v"})
@@ -913,7 +913,7 @@ func TestRuntimeReclaimWhileFenced(t *testing.T) {
 			c.VisibilityMode = VisibilityPrimaryPreCommit
 			c.AllowPrimaryApplyBeforeCommit = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		for i := 1; i <= 3; i++ {
 			st, err := env.rt.StageWithHook(encodeMapOps(mapOp{Key: fmt.Sprintf("k%d", i), Val: "v"}), func(id RecordID) error {
@@ -941,7 +941,7 @@ func TestRuntimeReclaimWhileFenced(t *testing.T) {
 		// pass read the applied LSN before that, so it must not publish a floor.
 		env := newTestRuntimeEnv(t, 47, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.AllowPrimaryApplyBeforeCommit = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		for i := 1; i <= 2; i++ {
 			st, err := env.eng.StageOnly(env.rt, mapOp{Key: fmt.Sprintf("k%d", i), Val: "v"})
@@ -963,7 +963,7 @@ func TestRuntimeReclaimWhileFenced(t *testing.T) {
 	})
 	t.Run("set_fenced_during_pass", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 46, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		st, err := env.eng.StageOnly(env.rt, mapOp{Key: "k", Val: "v"})
 		require.NoError(t, err)
@@ -982,7 +982,7 @@ func TestRuntimeReclaimWhileFenced(t *testing.T) {
 
 func TestRuntimeReclaimDuringReplicatedReset(t *testing.T) {
 	env := newTestRuntimeEnv(t, 41, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	st, err := env.eng.StageOnly(env.rt, mapOp{Key: "a", Val: "1"})
 	require.NoError(t, err)
@@ -1025,7 +1025,7 @@ func TestRuntimeReclaimExcludesReplicatedReset(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const id = 41
 				env := newTestRuntimeEnv(t, id, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-					c.DisableBackgroundApplier = true
+					c.ApplyMode = ApplyModeManual
 					c.StartFenced = true
 				})
 				require.NoError(t, env.rt.UnfenceFollower(1))
@@ -1081,7 +1081,7 @@ func TestRuntimeReclaimExcludesReplicatedReset(t *testing.T) {
 					ShardID: id, RecordType: wal.RecKVOp, Engine: eng, Clock: env.clk,
 					WAL: w, WALCoord: wal.NewNodeWALCoordinator(w, env.clk),
 					VisibilityMode: VisibilityApplied, CommitTracking: true,
-					DisableBackgroundApplier: true, StartFenced: true,
+					ApplyMode: ApplyModeManual, StartFenced: true,
 				})
 				require.NoError(t, err)
 				defer rt.Close()
@@ -1103,7 +1103,7 @@ func TestRuntimeReclaimExcludesReplicatedReset(t *testing.T) {
 
 func TestRuntimeReclaimResetDuringCheckpoint(t *testing.T) {
 	env := newTestRuntimeEnv(t, 41, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	st, err := env.eng.StageOnly(env.rt, mapOp{Key: "a", Val: "1"})
 	require.NoError(t, err)
@@ -1139,13 +1139,13 @@ func TestRuntimeRecoveryCoverageAndInitialFloor(t *testing.T) {
 		eng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 
 		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  50,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 coord,
-			Clock:                    clk,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
+			ShardID:        50,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
 		})
 		require.NoError(t, err)
 		// Fresh open: K=0, R=0 -> F MUST be K+1 = 1 (never 0!).
@@ -1178,13 +1178,13 @@ func TestRuntimeRecoveryCoverageAndInitialFloor(t *testing.T) {
 		coord2 := wal.NewNodeWALCoordinator(w2, clk)
 		eng2 := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 		rt2, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  50,
-			Engine:                   eng2,
-			WAL:                      w2,
-			WALCoord:                 coord2,
-			Clock:                    clk,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
+			ShardID:        50,
+			Engine:         eng2,
+			WAL:            w2,
+			WALCoord:       coord2,
+			Clock:          clk,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
 		})
 		require.NoError(t, err)
 		defer rt2.Close()
@@ -1208,14 +1208,14 @@ func TestRuntimeRecoveryCoverageAndInitialFloor(t *testing.T) {
 		coord3 := wal.NewNodeWALCoordinator(w3, clk)
 		eng3 := newMapEngine(mapEngineConfig{FS: engFS3, Mode: VisibilityApplied})
 		rt3, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  51,
-			Engine:                   eng3,
-			WAL:                      w3,
-			WALCoord:                 coord3,
-			Clock:                    clk,
-			CommitTracking:           false,
-			AutoPersist:              true,
-			DisableBackgroundApplier: true,
+			ShardID:           51,
+			Engine:            eng3,
+			WAL:               w3,
+			WALCoord:          coord3,
+			Clock:             clk,
+			CommitTracking:    false,
+			LocalCommitPolicy: LocalCommitPersist,
+			ApplyMode:         ApplyModeManual,
 		})
 		require.NoError(t, err)
 		for i := 1; i <= 2; i++ {
@@ -1240,13 +1240,13 @@ func TestRuntimeRecoveryCoverageAndInitialFloor(t *testing.T) {
 		coord4 := wal.NewNodeWALCoordinator(w4, clk)
 		eng4 := newMapEngine(mapEngineConfig{FS: engFS3, Mode: VisibilityApplied})
 		rt4, err := OpenRuntime(context.Background(), RuntimeConfig{
-			ShardID:                  51,
-			Engine:                   eng4,
-			WAL:                      w4,
-			WALCoord:                 coord4,
-			Clock:                    clk,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
+			ShardID:        51,
+			Engine:         eng4,
+			WAL:            w4,
+			WALCoord:       coord4,
+			Clock:          clk,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
 		})
 		require.NoError(t, err)
 		defer rt4.Close()
@@ -1292,12 +1292,12 @@ func TestRuntimeRecoveryCoverageAndInitialFloor(t *testing.T) {
 				coord := wal.NewNodeWALCoordinator(w, clk)
 				eng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 				rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-					ShardID:                  51,
-					Engine:                   eng,
-					WAL:                      w,
-					WALCoord:                 coord,
-					Clock:                    clk,
-					DisableBackgroundApplier: true,
+					ShardID:   51,
+					Engine:    eng,
+					WAL:       w,
+					WALCoord:  coord,
+					Clock:     clk,
+					ApplyMode: ApplyModeManual,
 				})
 				require.NoError(t, err)
 				defer rt.Close()
@@ -1345,12 +1345,12 @@ func TestRuntimeRecoveryCoverageAndInitialFloor(t *testing.T) {
 			coord := wal.NewNodeWALCoordinator(w, clk)
 			eng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 			rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-				ShardID:                  52,
-				Engine:                   eng,
-				WAL:                      w,
-				WALCoord:                 coord,
-				Clock:                    clk,
-				DisableBackgroundApplier: true,
+				ShardID:   52,
+				Engine:    eng,
+				WAL:       w,
+				WALCoord:  coord,
+				Clock:     clk,
+				ApplyMode: ApplyModeManual,
 			})
 			require.NoError(t, err)
 			defer rt.Close()
@@ -1375,12 +1375,12 @@ func TestRuntimeRecoveryCoverageAndInitialFloor(t *testing.T) {
 			coord := wal.NewNodeWALCoordinator(w, clk)
 			eng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 			rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-				ShardID:                  53,
-				Engine:                   eng,
-				WAL:                      w,
-				WALCoord:                 coord,
-				Clock:                    clk,
-				DisableBackgroundApplier: true,
+				ShardID:   53,
+				Engine:    eng,
+				WAL:       w,
+				WALCoord:  coord,
+				Clock:     clk,
+				ApplyMode: ApplyModeManual,
 			})
 			require.NoError(t, err)
 			defer rt.Close()
@@ -1395,7 +1395,7 @@ func TestRuntimeRecoveryCoverageAndInitialFloor(t *testing.T) {
 func TestRuntimeSnapshotInstallAndHealthClearing(t *testing.T) {
 	t.Run("HealthClearsOnlyAtInstallCompleteAfterCutVerifyAndMarkerRemoval", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 60, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		// Latch shard-local fatal health error.
@@ -1457,7 +1457,7 @@ func TestRuntimeSnapshotInstallAndHealthClearing(t *testing.T) {
 
 	t.Run("SharedWALHaltNeverClearedByShardInstall", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 61, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		// Inject a disk write error to halt the shared WAL.
@@ -1568,8 +1568,8 @@ func TestRuntimeCrashAtEveryBuggifyPoint(t *testing.T) {
 					VisibilityMode:            mode,
 					ApplyNeedsPersistedCommit: mode == VisibilityCommitOverlay,
 					CommitTracking:            false,
-					AutoPersist:               true,
-					DisableBackgroundApplier:  true,
+					LocalCommitPolicy:         LocalCommitPersist,
+					ApplyMode:                 ApplyModeManual,
 				})
 				if err != nil {
 					_ = w.Close()
@@ -1622,7 +1622,7 @@ func TestRuntimeCrashAtEveryBuggifyPoint(t *testing.T) {
 					VisibilityMode:            mode,
 					ApplyNeedsPersistedCommit: mode == VisibilityCommitOverlay,
 					CommitTracking:            true,
-					DisableBackgroundApplier:  true,
+					ApplyMode:                 ApplyModeManual,
 				})
 				require.NoError(t, err, "reopen Runtime after crash at %s", pt)
 
@@ -1718,9 +1718,9 @@ func TestRuntimeWipeForInstallGatesConcurrentOpsAndKeepsLSNOrderValid(t *testing
 	ctx := context.Background()
 	env := newTestRuntimeEnv(t, 2001, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = false
-		c.AutoPersist = true
+		c.LocalCommitPolicy = LocalCommitPersist
 		c.ApplyNeedsPersistedCommit = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	// Write, apply, and checkpoint LSN 1 so K=1, A=1, C=1, P=1, D=1, R=2, F=2, WALRegistered=true.
@@ -1804,7 +1804,7 @@ func TestRuntimePersistCommitRaceWithWipeForInstall(t *testing.T) {
 		env := newTestRuntimeEnv(t, 2002, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
 			c.ApplyNeedsPersistedCommit = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
@@ -1847,7 +1847,7 @@ func TestRuntimePersistCommitRaceWithWipeForInstall(t *testing.T) {
 		env := newTestRuntimeEnv(t, 2003, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
 			c.ApplyNeedsPersistedCommit = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
@@ -1883,14 +1883,14 @@ func TestRuntimeFinishNeverAcksUncommittedWithHookAndNoReadWaiter(t *testing.T) 
 	require.False(t, isOP, "test staging must not implement OutcomeProvider")
 
 	rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-		ShardID:                  204,
-		Engine:                   eng,
-		WAL:                      w,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		VisibilityMode:           VisibilityCommitOverlay,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
+		ShardID:        204,
+		Engine:         eng,
+		WAL:            w,
+		WALCoord:       coord,
+		Clock:          clk,
+		VisibilityMode: VisibilityCommitOverlay,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
 	})
 	require.NoError(t, err)
 	defer rt.Close()
@@ -1929,8 +1929,8 @@ func TestRuntimeFinishWaitVisibleSurvivesTransientApplyError(t *testing.T) {
 	ctx := context.Background()
 	env := newTestRuntimeEnv(t, 2006, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = false
-		c.AutoPersist = true
-		c.DisableBackgroundApplier = false
+		c.LocalCommitPolicy = LocalCommitPersist
+		c.ApplyMode = ApplyModeBackground
 		c.ApplierMinBackoff = 10 * time.Millisecond
 		c.ApplierMaxBackoff = 40 * time.Millisecond
 	})
@@ -1938,11 +1938,11 @@ func TestRuntimeFinishWaitVisibleSurvivesTransientApplyError(t *testing.T) {
 	var applyAttempts atomic.Int32
 	firstDone := make(chan struct{})
 	var once sync.Once
-	env.rt.afterBackgroundApply = func() {
+	env.rt.SetBackgroundApplyProbes(nil, func() {
 		if applyAttempts.Add(1) == 1 {
 			once.Do(func() { close(firstDone) })
 		}
-	}
+	})
 
 	// Inject 1 recoverable (non-stalled) ClassTransient apply error before Put.
 	env.eng.mu.Lock()
@@ -2000,14 +2000,14 @@ func TestRuntimeRecoveryFailsOnStalledReplayApply(t *testing.T) {
 	base := newMapEngine(mapEngineConfig{FS: efs, Mode: VisibilityApplied})
 	stallEng := &replayStallEngine{mapEngine: base, stallCount: 1}
 	rt, err := OpenRuntime(ctx, RuntimeConfig{
-		ShardID:                  207,
-		Engine:                   stallEng,
-		WAL:                      w2,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		VisibilityMode:           VisibilityApplied,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
+		ShardID:        207,
+		Engine:         stallEng,
+		WAL:            w2,
+		WALCoord:       coord,
+		Clock:          clk,
+		VisibilityMode: VisibilityApplied,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
 	})
 	require.Error(t, err, "OpenRuntime must return error when replay apply stalls instead of silently advancing A")
 	require.Nil(t, rt)
@@ -2031,15 +2031,15 @@ func TestRuntimeHeadroomRetryNoProgressSetsApplyStalled(t *testing.T) {
 	base := newMapEngine(mapEngineConfig{FS: efs, Mode: VisibilityApplied})
 	eng := &persistentHeadroomEngine{mapEngine: base}
 	rt, err := OpenRuntime(ctx, RuntimeConfig{
-		ShardID:                  208,
-		Engine:                   eng,
-		WAL:                      w,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		VisibilityMode:           VisibilityApplied,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
-		StalledThreshold:         1,
+		ShardID:          208,
+		Engine:           eng,
+		WAL:              w,
+		WALCoord:         coord,
+		Clock:            clk,
+		VisibilityMode:   VisibilityApplied,
+		CommitTracking:   true,
+		ApplyMode:        ApplyModeManual,
+		StalledThreshold: 1,
 	})
 	require.NoError(t, err)
 	defer rt.Close()
@@ -2063,7 +2063,7 @@ func TestRuntimeResetFromSnapshotRemoveMarkerFailureRollsBackCleanly(t *testing.
 	ctx := context.Background()
 	env := newTestRuntimeEnv(t, 2011, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	env.rt.RecordReadError(errMapFatalStorage)
@@ -2104,14 +2104,14 @@ func TestRuntimeReclaimWALNeverOverwritesConcurrentPinWAL(t *testing.T) {
 
 	eng := newMapEngine(mapEngineConfig{FS: efs, Mode: VisibilityApplied})
 	rt, err := OpenRuntime(ctx, RuntimeConfig{
-		ShardID:                  210,
-		Engine:                   eng,
-		WAL:                      w,
-		Clock:                    clk, // standalone WAL (walCoord == nil)
-		VisibilityMode:           VisibilityApplied,
-		CommitTracking:           false,
-		AutoPersist:              true,
-		DisableBackgroundApplier: true,
+		ShardID:           210,
+		Engine:            eng,
+		WAL:               w,
+		Clock:             clk, // standalone WAL (walCoord == nil)
+		VisibilityMode:    VisibilityApplied,
+		CommitTracking:    false,
+		LocalCommitPolicy: LocalCommitPersist,
+		ApplyMode:         ApplyModeManual,
 	})
 	require.NoError(t, err)
 	defer rt.Close()
@@ -2147,7 +2147,7 @@ func TestRuntimeUnfenceFollowerSetsReplicaOnlyBeforeClearingFenced(t *testing.T)
 	env := newTestRuntimeEnv(t, 2014, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.StartFenced = true
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	var sawHook, badOrder atomic.Bool
@@ -2201,19 +2201,19 @@ func TestRuntimeUnfenceFollowerSetsReplicaOnlyBeforeClearingFenced(t *testing.T)
 func TestRuntimeCloseStopsWorkersBeforeAcquiringLifecycleLocks(t *testing.T) {
 	env := newTestRuntimeEnv(t, 2015, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = false
-		c.AutoPersist = true
-		c.DisableBackgroundApplier = false
+		c.LocalCommitPolicy = LocalCommitPersist
+		c.ApplyMode = ApplyModeBackground
 	})
 
 	inWorker := make(chan struct{})
 	releaseWorker := make(chan struct{})
 	var once sync.Once
-	env.rt.beforeBackgroundApply = func() {
+	env.rt.SetBackgroundApplyProbes(func() {
 		once.Do(func() {
 			close(inWorker)
 			<-releaseWorker
 		})
-	}
+	}, nil)
 
 	st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
 	require.NoError(t, err)
@@ -2266,7 +2266,7 @@ func TestRuntimeCloseStopsWorkersBeforeAcquiringLifecycleLocks(t *testing.T) {
 func TestRuntimeAdvanceCommitDoesNotBlockBehindApply(t *testing.T) {
 	env := newTestRuntimeEnv(t, 2016, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
@@ -2386,14 +2386,14 @@ func TestRuntimeAdvanceCommitDoesNotBlockBehindPersistCommittedAll(t *testing.T)
 
 	eng := newMapEngine(mapEngineConfig{Mode: VisibilityApplied, FS: sim.NewSimFS(sim.NewRand(2018))})
 	rt, err := OpenRuntime(context.Background(), RuntimeConfig{
-		ShardID:                  2017,
-		RecordType:               wal.RecKVOp,
-		VisibilityMode:           VisibilityApplied,
-		Engine:                   eng,
-		WAL:                      w,
-		Clock:                    clk,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
+		ShardID:        2017,
+		RecordType:     wal.RecKVOp,
+		VisibilityMode: VisibilityApplied,
+		Engine:         eng,
+		WAL:            w,
+		Clock:          clk,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rt.Close() })
@@ -2489,7 +2489,7 @@ func TestRuntimeTrackA_BufferedPrimaryWALAndDepositionAndStandaloneAndAutoPersis
 			VisibilityMode:            VisibilityCommitOverlay,
 			ApplyNeedsPersistedCommit: true,
 			CommitTracking:            true,
-			DisableBackgroundApplier:  true,
+			ApplyMode:                 ApplyModeManual,
 			Engine:                    eng,
 			WAL:                       w,
 			WALCoord:                  coord,
@@ -2548,16 +2548,16 @@ func TestRuntimeTrackA_BufferedPrimaryWALAndDepositionAndStandaloneAndAutoPersis
 		eng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityCommitOverlay})
 
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  4002,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityCommitOverlay,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 coord,
-			Clock:                    clk,
-			Term:                     1,
+			ShardID:        4002,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityCommitOverlay,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			Term:           1,
 		})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -2597,19 +2597,22 @@ func TestRuntimeTrackA_BufferedPrimaryWALAndDepositionAndStandaloneAndAutoPersis
 				coord := wal.NewNodeWALCoordinator(w, clk)
 				eng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 
+				localCommit := LocalCommitPersist
+				if autoPersistInWAL {
+					localCommit = LocalCommitInWAL
+				}
 				rt, err := OpenRuntime(ctx, RuntimeConfig{
-					ShardID:                  4003,
-					RecordType:               wal.RecKVOp,
-					VisibilityMode:           VisibilityApplied,
-					CommitTracking:           false,
-					AutoPersist:              !autoPersistInWAL,
-					AutoPersistInWAL:         autoPersistInWAL,
-					DisableBackgroundApplier: true,
-					Engine:                   eng,
-					WAL:                      w,
-					WALCoord:                 coord,
-					Clock:                    clk,
-					Term:                     1,
+					ShardID:           4003,
+					RecordType:        wal.RecKVOp,
+					VisibilityMode:    VisibilityApplied,
+					CommitTracking:    false,
+					LocalCommitPolicy: localCommit,
+					ApplyMode:         ApplyModeManual,
+					Engine:            eng,
+					WAL:               w,
+					WALCoord:          coord,
+					Clock:             clk,
+					Term:              1,
 				})
 				require.NoError(t, err)
 
@@ -2632,15 +2635,15 @@ func TestRuntimeTrackA_BufferedPrimaryWALAndDepositionAndStandaloneAndAutoPersis
 				defer w2.Close()
 				eng2 := newMapEngine(mapEngineConfig{FS: reopenEngFS, Mode: VisibilityApplied})
 				rt2, err := OpenRuntime(ctx, RuntimeConfig{
-					ShardID:                  4003,
-					RecordType:               wal.RecKVOp,
-					VisibilityMode:           VisibilityApplied,
-					CommitTracking:           true,
-					DisableBackgroundApplier: true,
-					Engine:                   eng2,
-					WAL:                      w2,
-					WALCoord:                 wal.NewNodeWALCoordinator(w2, clk),
-					Clock:                    clk,
+					ShardID:        4003,
+					RecordType:     wal.RecKVOp,
+					VisibilityMode: VisibilityApplied,
+					CommitTracking: true,
+					ApplyMode:      ApplyModeManual,
+					Engine:         eng2,
+					WAL:            w2,
+					WALCoord:       wal.NewNodeWALCoordinator(w2, clk),
+					Clock:          clk,
 				})
 				require.NoError(t, err)
 				defer rt2.Close()
@@ -2659,8 +2662,8 @@ func TestRuntimeTrackA_BufferedPrimaryWALAndDepositionAndStandaloneAndAutoPersis
 		ctx := context.Background()
 		env := newTestRuntimeEnv(t, 4004, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = false
-			c.AutoPersistInWAL = true
-			c.DisableBackgroundApplier = true
+			c.LocalCommitPolicy = LocalCommitInWAL
+			c.ApplyMode = ApplyModeManual
 		})
 
 		// Stage two records BEFORE flushing so both land in one synced WAL batch
@@ -2697,8 +2700,8 @@ func TestRuntimeTrackA_ResetFromSnapshotPinnedAgainstReclaimAndWipeDeadlock(t *t
 		ctx := context.Background()
 		env := newTestRuntimeEnv(t, 4010, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = false
-			c.AutoPersist = true
-			c.DisableBackgroundApplier = true
+			c.LocalCommitPolicy = LocalCommitPersist
+			c.ApplyMode = ApplyModeManual
 		})
 
 		// Seed, checkpoint (K=1, F=2), and WipeForInstall (forgets shard 4010).
@@ -2771,7 +2774,7 @@ func TestRuntimeTrackA_ResetFromSnapshotPinnedAgainstReclaimAndWipeDeadlock(t *t
 		ctx := context.Background()
 		env := newTestRuntimeEnv(t, 4011, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		inFinish := make(chan struct{})
@@ -2822,8 +2825,8 @@ func TestRuntimeTrackA_FollowerResetTruncateRollbackUnfenceAndUnhealthyReclaim(t
 	t.Run("AppendShardResetKeepsFLessOrEqualKPlus1", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 4020, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = false
-			c.AutoPersist = true
-			c.DisableBackgroundApplier = true
+			c.LocalCommitPolicy = LocalCommitPersist
+			c.ApplyMode = ApplyModeManual
 		})
 
 		_, err := env.eng.Put(ctx, env.rt, mapOp{Key: "k1", Val: "v1"})
@@ -2844,7 +2847,7 @@ func TestRuntimeTrackA_FollowerResetTruncateRollbackUnfenceAndUnhealthyReclaim(t
 		env := newTestRuntimeEnv(t, 4021, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.StartFenced = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		require.NoError(t, env.rt.UnfenceFollower(1))
 		stageBefore := env.rt.StageGen()
@@ -2864,7 +2867,7 @@ func TestRuntimeTrackA_FollowerResetTruncateRollbackUnfenceAndUnhealthyReclaim(t
 	t.Run("RollbackOverlayOrCatchupBumpsBothGensAndRefusesBelowP", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 4022, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "r1", Val: "1"})
@@ -2895,7 +2898,7 @@ func TestRuntimeTrackA_FollowerResetTruncateRollbackUnfenceAndUnhealthyReclaim(t
 		env := newTestRuntimeEnv(t, 4023, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.StartFenced = false
 			c.Term = 1
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		require.False(t, env.rt.Fenced())
 		require.False(t, env.rt.ReplicaOnly())
@@ -2908,7 +2911,7 @@ func TestRuntimeTrackA_FollowerResetTruncateRollbackUnfenceAndUnhealthyReclaim(t
 	t.Run("ReclaimWALReleasesFloorWhenUnhealthyAndNeedsCatchup", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 4024, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		// Shard starts registered with F=1.
 		require.True(t, env.rt.WALRegistered())
@@ -2937,17 +2940,17 @@ func TestRuntimeTrackA_FollowerResetTruncateRollbackUnfenceAndUnhealthyReclaim(t
 		require.NoError(t, err)
 		eng := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  sid,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           false,
-			AutoPersist:              true,
-			DisableBackgroundApplier: true,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 wal.NewNodeWALCoordinator(w, clk),
-			Clock:                    clk,
-			Term:                     1,
+			ShardID:           sid,
+			RecordType:        wal.RecKVOp,
+			VisibilityMode:    VisibilityApplied,
+			CommitTracking:    false,
+			LocalCommitPolicy: LocalCommitPersist,
+			ApplyMode:         ApplyModeManual,
+			Engine:            eng,
+			WAL:               w,
+			WALCoord:          wal.NewNodeWALCoordinator(w, clk),
+			Clock:             clk,
+			Term:              1,
 		})
 		require.NoError(t, err)
 
@@ -2971,15 +2974,15 @@ func TestRuntimeTrackA_FollowerResetTruncateRollbackUnfenceAndUnhealthyReclaim(t
 		coord2 := wal.NewNodeWALCoordinator(w2, clk)
 		eng2 := newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})
 		rt2, err := OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  sid,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityApplied,
-			CommitTracking:           true,
-			DisableBackgroundApplier: true,
-			Engine:                   eng2,
-			WAL:                      w2,
-			WALCoord:                 coord2,
-			Clock:                    clk,
+			ShardID:        sid,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Engine:         eng2,
+			WAL:            w2,
+			WALCoord:       coord2,
+			Clock:          clk,
 		})
 		require.NoError(t, err)
 		defer rt2.Close()
@@ -3004,15 +3007,15 @@ func TestRuntimeTrackA_FollowerResetTruncateRollbackUnfenceAndUnhealthyReclaim(t
 		require.NoError(t, eng.WriteInstallMarker())
 
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  4026,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityApplied,
-			DisableBackgroundApplier: true,
-			Engine:                   eng,
-			WAL:                      w,
-			WALCoord:                 wal.NewNodeWALCoordinator(w, clk),
-			Clock:                    clk,
-			Term:                     7,
+			ShardID:        4026,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityApplied,
+			ApplyMode:      ApplyModeManual,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       wal.NewNodeWALCoordinator(w, clk),
+			Clock:          clk,
+			Term:           7,
 		})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -3030,7 +3033,7 @@ func TestRuntimeTrackA_CallerValidationDoesNotSpinOrWedgeAndWaitVisibleNoMissedW
 		ctx := context.Background()
 		env := newTestRuntimeEnv(t, 4030, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "v1", Val: "ok1"})
@@ -3072,8 +3075,7 @@ func TestRuntimeTrackA_CallerValidationDoesNotSpinOrWedgeAndWaitVisibleNoMissedW
 			env := newTestRuntimeEnv(t, uint32(4100+trial), mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 				c.CommitTracking = true
 				c.ApplyNeedsPersistedCommit = true
-				c.ExternalCommitPersist = true // background applier cannot apply until P advances
-				c.DisableBackgroundApplier = false
+				c.ApplyMode = ApplyModeExternalPersist // background applier cannot apply until P advances
 			})
 
 			st, err := env.eng.StageOnly(env.rt, mapOp{Key: "w", Val: "1"})
@@ -3240,7 +3242,7 @@ func TestRuntimeSnapshotCutVerifierAndPrefixHash(t *testing.T) {
 		var cvEng *cutVerifyingMapEngine
 		env := newTestRuntimeEnv(t, 4101, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			cvEng = &cutVerifyingMapEngine{mapEngine: c.Engine.(*mapEngine)}
 			c.Engine = cvEng
 		})
@@ -3275,7 +3277,7 @@ func TestRuntimeSnapshotCutVerifierAndPrefixHash(t *testing.T) {
 		var cvEng *cutVerifyingMapEngine
 		env := newTestRuntimeEnv(t, 4102, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			cvEng = &cutVerifyingMapEngine{mapEngine: c.Engine.(*mapEngine)}
 			c.Engine = cvEng
 		})
@@ -3317,7 +3319,7 @@ func TestRuntimeSnapshotCutVerifierAndPrefixHash(t *testing.T) {
 		var cvEng *cutVerifyingMapEngine
 		env := newTestRuntimeEnv(t, 4103, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			cvEng = &cutVerifyingMapEngine{mapEngine: c.Engine.(*mapEngine)}
 			c.Engine = cvEng
 		})
@@ -3352,7 +3354,7 @@ func TestRuntimeSnapshotCutVerifierAndPrefixHash(t *testing.T) {
 func TestRuntimeWipeForInstallFastFailsConcurrentReads(t *testing.T) {
 	env := newTestRuntimeEnv(t, 4104, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	wipeEntered := make(chan struct{})
@@ -3418,7 +3420,7 @@ func TestRuntimeHealthChPinWALAfterCloseAndMarkerAlias(t *testing.T) {
 
 	env := newTestRuntimeEnv(t, 4105, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	// HealthCh starts open, closes on fatal error, and reopens ONLY on install complete.
@@ -3489,7 +3491,7 @@ func TestRuntimeHealthChPinWALAfterCloseAndMarkerAlias(t *testing.T) {
 func TestRuntimeAdvanceCommitRaisesCBeforeWALRecordCommit(t *testing.T) {
 	env := newTestRuntimeEnv(t, 4201, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	// stage exactly 1000 durable records in a single batch so AdvanceCommit can step
@@ -3604,7 +3606,7 @@ func TestRuntimeWaitCommittedAlreadyCommittedWhenUnhealthyAndSingleHealthCheck(t
 	// 1. Already-committed LSN returns nil even after fatal storage error is latched.
 	env := newTestRuntimeEnv(t, 4202, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
 	require.NoError(t, err)
@@ -3635,16 +3637,16 @@ func TestRuntimeWaitCommittedAlreadyCommittedWhenUnhealthyAndSingleHealthCheck(t
 		onFirstBg: func() { close(enteredLoop) },
 	}
 	rt, err := OpenRuntime(ctx, RuntimeConfig{
-		ShardID:                  4203,
-		RecordType:               wal.RecKVOp,
-		VisibilityMode:           VisibilityApplied,
-		Engine:                   eng,
-		WAL:                      w,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
-		Term:                     1,
+		ShardID:        4203,
+		RecordType:     wal.RecKVOp,
+		VisibilityMode: VisibilityApplied,
+		Engine:         eng,
+		WAL:            w,
+		WALCoord:       coord,
+		Clock:          clk,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
+		Term:           1,
 	})
 	require.NoError(t, err)
 	defer rt.Close()
@@ -3720,16 +3722,16 @@ func TestRuntimePersistentCallerValidationReportsApplyStalledWithoutSpinning(t *
 	eng := &countingValidationEngine{mapEngine: baseEng, st: stWrap}
 
 	rt, err := OpenRuntime(ctx, RuntimeConfig{
-		ShardID:                  4205,
-		RecordType:               wal.RecKVOp,
-		VisibilityMode:           VisibilityApplied,
-		Engine:                   eng,
-		WAL:                      w,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		CommitTracking:           true,
-		DisableBackgroundApplier: false,
-		Term:                     1,
+		ShardID:        4205,
+		RecordType:     wal.RecKVOp,
+		VisibilityMode: VisibilityApplied,
+		Engine:         eng,
+		WAL:            w,
+		WALCoord:       coord,
+		Clock:          clk,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeBackground,
+		Term:           1,
 	})
 	require.NoError(t, err)
 	defer rt.Close()
@@ -3791,19 +3793,21 @@ func TestRuntimeAdvanceCommitWakesApplierBeforeCommitWaiters(t *testing.T) {
 	var parkOnce sync.Once
 
 	rt, err := OpenRuntime(ctx, RuntimeConfig{
-		ShardID:                  4207,
-		RecordType:               wal.RecKVOp,
-		VisibilityMode:           VisibilityApplied,
-		Engine:                   eng,
-		Clock:                    clk,
-		CommitTracking:           true,
-		DisableBackgroundApplier: false,
-		Term:                     1,
-		BeforeBackgroundApply: func() {
-			parkOnce.Do(func() {
-				close(applierParked)
-				<-applierRelease
-			})
+		ShardID:        4207,
+		RecordType:     wal.RecKVOp,
+		VisibilityMode: VisibilityApplied,
+		Engine:         eng,
+		Clock:          clk,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeBackground,
+		Term:           1,
+		OnRuntimeCreated: func(r *Runtime) {
+			r.SetBackgroundApplyProbes(func() {
+				parkOnce.Do(func() {
+					close(applierParked)
+					<-applierRelease
+				})
+			}, nil)
 		},
 	})
 	require.NoError(t, err)
@@ -3860,7 +3864,7 @@ func TestRuntimeAbortSnapshotInstallBumpsResetGen(t *testing.T) {
 	ctx := context.Background()
 	env := newTestRuntimeEnv(t, 4208, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	require.NoError(t, env.rt.WipeForInstall())
@@ -3886,7 +3890,7 @@ func TestRuntimeInstallTailOrderAndRNeverExceedsKPlus1(t *testing.T) {
 	ctx := context.Background()
 	env := newTestRuntimeEnv(t, 4209, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	require.NoError(t, env.rt.WipeForInstall())
@@ -3957,7 +3961,7 @@ func TestRuntimeLSNOrderQuorumWALlessAndPersistAssert(t *testing.T) {
 	t.Run("HasQVerifiedOnPrimary", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 4210, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
@@ -3999,13 +4003,13 @@ func TestRuntimeLSNOrderQuorumWALlessAndPersistAssert(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 		eng := newMapEngine(mapEngineConfig{FS: sim.NewSimFS(sim.NewRand(4211)), Mode: VisibilityApplied})
 		rt, err := OpenRuntime(ctx, RuntimeConfig{
-			ShardID:                  4211,
-			RecordType:               wal.RecKVOp,
-			VisibilityMode:           VisibilityApplied,
-			Engine:                   eng,
-			Clock:                    clk,
-			DisableBackgroundApplier: true,
-			Term:                     1,
+			ShardID:        4211,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityApplied,
+			Engine:         eng,
+			Clock:          clk,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
 		})
 		require.NoError(t, err)
 		defer rt.Close()
@@ -4031,7 +4035,7 @@ func TestRuntimeLSNOrderQuorumWALlessAndPersistAssert(t *testing.T) {
 	t.Run("PersistRaiseAssertsLSNOrder", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 4212, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		st1, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
 		require.NoError(t, err)
@@ -4072,7 +4076,7 @@ func TestRuntimeFinishClonesPayloadAtMostOnce(t *testing.T) {
 	ctx := context.Background()
 	env := newTestRuntimeEnv(t, 4213, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
 		c.CommitTracking = false
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	hook := &captureHook{}
@@ -4159,7 +4163,7 @@ func TestRuntimeInstallMarkerFailureLogsWarning(t *testing.T) {
 
 	env := newTestRuntimeEnv(t, 4214, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	// 1. Failing WriteInstallMarker inside releaseWALForNeedsCatchupLocked (via ReclaimWAL).
@@ -4248,7 +4252,7 @@ func TestRuntimePreCommitWatermarkContract(t *testing.T) {
 		c.VisibilityMode = VisibilityPrimaryPreCommit
 		c.AllowPrimaryApplyBeforeCommit = true
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	require.True(t, env.rt.AllowPrimaryApplyBeforeCommit())
 	require.True(t, env.rt.Watermarks().Primary)
@@ -4298,7 +4302,7 @@ func TestRuntimeFinishWaitsForPrimaryCommit(t *testing.T) {
 		c.VisibilityMode = VisibilityPrimaryPreCommit
 		c.AllowPrimaryApplyBeforeCommit = true
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	// Primary mutates hot slabs before Stage without queueing into follower Staging,
@@ -4364,7 +4368,7 @@ func TestRuntimePreCommitTruncateAndRebuildFromWAL(t *testing.T) {
 			c.VisibilityMode = VisibilityPrimaryPreCommit
 			c.AllowPrimaryApplyBeforeCommit = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		var staged []Staged
@@ -4460,7 +4464,7 @@ func TestRuntimePreCommitTruncateAndRebuildFromWAL(t *testing.T) {
 			c.VisibilityMode = VisibilityPrimaryPreCommit
 			c.AllowPrimaryApplyBeforeCommit = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		for i := 1; i <= 4; i++ {
@@ -4518,7 +4522,7 @@ func TestRuntimePreCommitTruncateAndRebuildFromWAL(t *testing.T) {
 			c.VisibilityMode = VisibilityPrimaryPreCommit
 			c.AllowPrimaryApplyBeforeCommit = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		for i := 1; i <= 3; i++ {
@@ -4556,7 +4560,7 @@ func TestRuntimePreCommitTruncateAndRebuildFromWAL(t *testing.T) {
 			c.VisibilityMode = VisibilityPrimaryPreCommit
 			c.AllowPrimaryApplyBeforeCommit = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 
 		payload := encodeMapOps(mapOp{Key: "p1", Val: "v1"})
@@ -4593,7 +4597,7 @@ func TestRuntimeWALQueryHelpers(t *testing.T) {
 		VisibilityMode:                VisibilityPrimaryPreCommit,
 		AllowPrimaryApplyBeforeCommit: true,
 		Engine:                        engNoWAL,
-		DisableBackgroundApplier:      true,
+		ApplyMode:                     ApplyModeManual,
 	})
 	require.NoError(t, err)
 	defer func() { _ = rtNoWAL.Close() }()
@@ -4612,7 +4616,7 @@ func TestRuntimeWALQueryHelpers(t *testing.T) {
 		c.VisibilityMode = VisibilityPrimaryPreCommit
 		c.AllowPrimaryApplyBeforeCommit = true
 		c.CommitTracking = false
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	require.True(t, env.rt.HasWAL())
 	require.True(t, env.rt.WALPerShardLSN())
@@ -4746,7 +4750,7 @@ func TestRuntimePreCommitUnfenceFollowerRefusesAppliedAheadOfCommitted(t *testin
 		c.VisibilityMode = VisibilityPrimaryPreCommit
 		c.AllowPrimaryApplyBeforeCommit = true
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	var staged []Staged
@@ -4833,7 +4837,7 @@ func TestRuntimeFollowerRebuildFromWALPreservesUncommittedStaging(t *testing.T) 
 		Clock:                         clk,
 		CommitTracking:                true,
 		StartFenced:                   true,
-		DisableBackgroundApplier:      true,
+		ApplyMode:                     ApplyModeManual,
 	})
 	require.NoError(t, err)
 	defer func() { _ = rt.Close() }()
@@ -4918,7 +4922,7 @@ func TestRuntimeRebuildFromWALBlocksConcurrentUnfenceAndStage(t *testing.T) {
 		c.VisibilityMode = VisibilityPrimaryPreCommit
 		c.AllowPrimaryApplyBeforeCommit = true
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 
 	for i := 1; i <= 2; i++ {
@@ -5003,7 +5007,7 @@ func TestRuntimeWaitCommittedFollowerTermBumpAndPrimaryTruncate(t *testing.T) {
 	t.Run("FollowerWaitCommittedSucceedsAcrossTermBump", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 4504, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			c.StartFenced = true
 		})
 		require.NoError(t, env.rt.UnfenceFollower(1))
@@ -5048,7 +5052,7 @@ func TestRuntimeWaitCommittedFollowerTermBumpAndPrimaryTruncate(t *testing.T) {
 	t.Run("SetTermWakesFinishCommitWaiterPromptly", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 4505, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		st, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
 		require.NoError(t, err)
@@ -5076,7 +5080,7 @@ func TestRuntimeWaitCommittedFollowerTermBumpAndPrimaryTruncate(t *testing.T) {
 	t.Run("PrimaryWaitCommittedWakesWithErrFencedOnFenceTruncateUnfence", func(t *testing.T) {
 		env := newTestRuntimeEnv(t, 4506, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		st, err := env.eng.StageOnly(env.rt, mapOp{Key: "k1", Val: "v1"})
 		require.NoError(t, err)
@@ -5129,7 +5133,7 @@ func TestRuntimePrimaryPreCommitFinishNeverAcksUncommittedOnHookDetachOrBuffered
 			WALCoord:                      coord,
 			Clock:                         clk,
 			CommitTracking:                true,
-			DisableBackgroundApplier:      true,
+			ApplyMode:                     ApplyModeManual,
 		})
 		require.NoError(t, err)
 		defer func() { _ = rt.Close() }()
@@ -5180,7 +5184,7 @@ func TestRuntimePrimaryPreCommitFinishNeverAcksUncommittedOnHookDetachOrBuffered
 			WALCoord:                      coord,
 			Clock:                         clk,
 			CommitTracking:                true,
-			DisableBackgroundApplier:      true,
+			ApplyMode:                     ApplyModeManual,
 		})
 		require.NoError(t, err)
 		defer func() { _ = rt.Close() }()
@@ -5208,7 +5212,7 @@ func TestRuntimePrimaryPreCommitFinishNeverAcksUncommittedOnHookDetachOrBuffered
 			c.VisibilityMode = VisibilityPrimaryPreCommit
 			c.AllowPrimaryApplyBeforeCommit = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			c.WALCoord = nil
 		})
 		st, err := env.rt.StageWithHook(encodeMapOps(mapOp{Key: "k4", Val: "v4"}), func(id RecordID) error {
@@ -5235,7 +5239,7 @@ func TestRuntimePrimaryPreCommitFinishNeverAcksUncommittedOnHookDetachOrBuffered
 			c.VisibilityMode = VisibilityPrimaryPreCommit
 			c.AllowPrimaryApplyBeforeCommit = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			c.WALCoord = nil
 		})
 		env.rt.SetReplicationHook(noopReplicationHook{})
@@ -5259,7 +5263,7 @@ func TestRuntimePrimaryPreCommitFinishNeverAcksUncommittedOnHookDetachOrBuffered
 			c.VisibilityMode = VisibilityPrimaryPreCommit
 			c.AllowPrimaryApplyBeforeCommit = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 		})
 		st, err := env.rt.StageWithHook(encodeMapOps(mapOp{Key: "k5", Val: "v5"}), func(id RecordID) error {
 			env.rt.AdvancePrimaryAppliedLSN(id.LSN)
@@ -5282,7 +5286,7 @@ func TestRuntimeResetFromSnapshotInvokesOnInstallRollback(t *testing.T) {
 	var obsEng *rollbackObserverMapEngine
 	env := newTestRuntimeEnv(t, 4511, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		obsEng = &rollbackObserverMapEngine{mapEngine: c.Engine.(*mapEngine)}
 		c.Engine = obsEng
 	})
@@ -5331,7 +5335,7 @@ func TestRuntimeRecoverOnOpenRejectsUnexpectedRecordType(t *testing.T) {
 		Engine:                        eng,
 		WAL:                           w,
 		Clock:                         clk,
-		DisableBackgroundApplier:      true,
+		ApplyMode:                     ApplyModeManual,
 	})
 	require.ErrorIs(t, err, wal.ErrInvalidRecord,
 		"recoverOnOpen must reject unexpected non-control WAL record type with wal.ErrInvalidRecord")
@@ -5349,7 +5353,7 @@ func TestRuntimeNoWALFailedStageHookKeepsDurableLSN(t *testing.T) {
 		VisibilityMode:                VisibilityPrimaryPreCommit,
 		AllowPrimaryApplyBeforeCommit: true,
 		Engine:                        eng,
-		DisableBackgroundApplier:      true,
+		ApplyMode:                     ApplyModeManual,
 	})
 	require.NoError(t, err)
 	defer func() { _ = rt.Close() }()
@@ -5384,7 +5388,7 @@ func TestRuntimePreCommitUnfenceWaitsForStagedReplicatedTail(t *testing.T) {
 		c.VisibilityMode = VisibilityPrimaryPreCommit
 		c.AllowPrimaryApplyBeforeCommit = true
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.StartFenced = true
 	})
 	require.NoError(t, env.rt.UnfenceFollower(1))
@@ -5561,7 +5565,7 @@ func TestRuntimeBufferedPrimaryCommitCapAndStageMuLowering(t *testing.T) {
 			Clock:                         clk,
 			Term:                          1,
 			CommitTracking:                true,
-			DisableBackgroundApplier:      true,
+			ApplyMode:                     ApplyModeManual,
 		})
 		require.NoError(t, err)
 		defer func() { _ = rt.Close() }()
@@ -5627,7 +5631,7 @@ func TestRuntimeBufferedPrimaryCommitCapAndStageMuLowering(t *testing.T) {
 			Clock:                         clk,
 			Term:                          1,
 			CommitTracking:                true,
-			DisableBackgroundApplier:      true,
+			ApplyMode:                     ApplyModeManual,
 		})
 		require.NoError(t, err)
 		defer func() { _ = rt.Close() }()
@@ -5753,7 +5757,7 @@ func TestRuntimeUnfenceGuardOrderingAndTermWakeups(t *testing.T) {
 			Term:                          1,
 			StartFenced:                   true,
 			CommitTracking:                true,
-			DisableBackgroundApplier:      true,
+			ApplyMode:                     ApplyModeManual,
 		})
 		require.NoError(t, err)
 		defer func() { _ = rt.Close() }()
@@ -5811,7 +5815,7 @@ func TestRuntimeUnfenceGuardOrderingAndTermWakeups(t *testing.T) {
 			c.VisibilityMode = VisibilityPrimaryPreCommit
 			c.AllowPrimaryApplyBeforeCommit = true
 			c.CommitTracking = true
-			c.DisableBackgroundApplier = true
+			c.ApplyMode = ApplyModeManual
 			c.StartFenced = true
 		})
 		require.NoError(t, env.rt.UnfenceFollower(1))
@@ -5935,7 +5939,7 @@ func TestRuntimeFinishPrimaryPreCommitWithHookAndReadCommitWaiter(t *testing.T) 
 		c.VisibilityMode = VisibilityPrimaryPreCommit
 		c.AllowPrimaryApplyBeforeCommit = true
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.WALCoord = nil
 	})
 
@@ -5982,13 +5986,13 @@ func TestRuntimeFinishWaitLocalBuggifyYieldOnBufferedPrimary(t *testing.T) {
 		RecordType:                    wal.RecRunOp,
 		VisibilityMode:                VisibilityPrimaryPreCommit,
 		AllowPrimaryApplyBeforeCommit: true,
-		AutoPersistInWAL:              true,
+		LocalCommitPolicy:             LocalCommitInWAL,
 		Engine:                        eng,
 		WAL:                           w,
 		Clock:                         clk,
 		Term:                          1,
 		CommitTracking:                false,
-		DisableBackgroundApplier:      true,
+		ApplyMode:                     ApplyModeManual,
 	})
 	require.NoError(t, err)
 	defer func() { _ = rt.Close() }()

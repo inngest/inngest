@@ -459,6 +459,11 @@ type ColdQueueStore interface {
 	AbortSnapshotInstall() error
 
 	// Accounting & Lifecycle
+	// HasPendingBlockWork reports in O(1) (without scanning all blocks or
+	// staging slabs) whether the store has any non-checkpoint live or
+	// pending-recycle blocks, staging slabs, dedicated buffers, pins, or
+	// retired metadata that require periodic maintenance.
+	HasPendingBlockWork() bool
 	Stats() StoreStats
 	Close() error
 }

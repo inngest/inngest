@@ -268,13 +268,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			r.stageMu.Unlock()
 			staging.Truncate(rec.LSN)
 			r.applyStateMu.Lock()
-			r.applyLastErr = nil
-			r.applyLastIsValidation = false
-			r.applyValidationCommittedLSN = 0
-			r.applyValidationAppliedLSN = 0
-			r.applyValidationResetGen = 0
-			r.applyNeedRetry = false
-			r.applyLastStalled = false
+			r.clearApplyTransientStateLocked()
 			r.applyStateMu.Unlock()
 			r.broadcastCommitWaiters()
 			r.broadcastApplyWaiters()
@@ -545,13 +539,7 @@ func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
 	r.followerStageFloorLSN.Store(math.MaxUint64)
 	r.lastTracedFollowerDurableLSN.Store(min(r.lastTracedFollowerDurableLSN.Load(), anchorLSN))
 	r.applyStateMu.Lock()
-	r.applyLastErr = nil
-	r.applyLastIsValidation = false
-	r.applyValidationCommittedLSN = 0
-	r.applyValidationAppliedLSN = 0
-	r.applyValidationResetGen = 0
-	r.applyNeedRetry = false
-	r.applyLastStalled = false
+	r.clearApplyTransientStateLocked()
 	r.applyStateMu.Unlock()
 
 	r.broadcastCommitWaiters()
@@ -1035,13 +1023,7 @@ func (r *Runtime) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	r.followerStageFloorLSN.Store(math.MaxUint64)
 	r.lastTracedFollowerDurableLSN.Store(min(r.lastTracedFollowerDurableLSN.Load(), targetLSN))
 	r.applyStateMu.Lock()
-	r.applyLastErr = nil
-	r.applyLastIsValidation = false
-	r.applyValidationCommittedLSN = 0
-	r.applyValidationAppliedLSN = 0
-	r.applyValidationResetGen = 0
-	r.applyNeedRetry = false
-	r.applyLastStalled = false
+	r.clearApplyTransientStateLocked()
 	r.applyStateMu.Unlock()
 
 	r.broadcastCommitWaiters()
@@ -1495,13 +1477,7 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 	r.stageMu.Unlock()
 
 	r.applyStateMu.Lock()
-	r.applyLastErr = nil
-	r.applyLastIsValidation = false
-	r.applyValidationCommittedLSN = 0
-	r.applyValidationAppliedLSN = 0
-	r.applyValidationResetGen = 0
-	r.applyNeedRetry = false
-	r.applyLastStalled = false
+	r.clearApplyTransientStateLocked()
 	r.applyStateMu.Unlock()
 
 	r.broadcastCommitWaiters()

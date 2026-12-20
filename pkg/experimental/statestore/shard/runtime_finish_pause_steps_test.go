@@ -50,7 +50,7 @@ func newFinishPauseEnv(t *testing.T, onStep func(e *finishPauseEnv, step int64))
 		hook: &stepHookEngine{},
 	}
 	e.testRuntimeEnv = newTestRuntimeEnv(t, 1, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 		c.CommitTracking = false
 		e.hook.mapEngine = c.Engine.(*mapEngine)
 		c.Engine = e.hook
@@ -362,7 +362,7 @@ func TestResumeApplyEndsPauseUnderLock(t *testing.T) {
 		minRounds   = 5000
 	)
 	env := newTestRuntimeEnv(t, 1, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	rt := env.rt
 	var beforeReturn, late atomic.Int64

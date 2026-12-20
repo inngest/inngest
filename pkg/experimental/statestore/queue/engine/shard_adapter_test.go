@@ -84,23 +84,31 @@ func openQueueRuntimeTestEnv(t *testing.T, opts queueRuntimeTestOpts) *queueRunt
 		MaxOverlayBytes: opts.maxOverlayBytes,
 	})
 
+	localCommit := shard.LocalCommitDeferred
+	if opts.autoPersist {
+		localCommit = shard.LocalCommitPersist
+	}
+	applyMode := shard.ApplyModeBackground
+	if opts.disableBgApplier {
+		applyMode = shard.ApplyModeManual
+	}
 	rt, err := shard.OpenRuntime(context.Background(), shard.RuntimeConfig{
-		ShardID:                  opts.shardID,
-		RecordType:               DefaultQueueRecordType,
-		VisibilityMode:           shard.VisibilityApplied,
-		Engine:                   adapter,
-		WAL:                      w,
-		WALCoord:                 coord,
-		Clock:                    clk,
-		Term:                     1,
-		CommitTracking:           opts.commitTracking,
-		AutoPersist:              opts.autoPersist,
-		DisableBackgroundApplier: opts.disableBgApplier,
-		StalledThreshold:         opts.stalledThreshold,
-		OnStagingPressure:        opts.onPressure,
-		StagingPressureBytes:     opts.pressureBytes,
-		ApplierMinBackoff:        5 * time.Millisecond,
-		ApplierMaxBackoff:        25 * time.Millisecond,
+		ShardID:              opts.shardID,
+		RecordType:           DefaultQueueRecordType,
+		VisibilityMode:       shard.VisibilityApplied,
+		Engine:               adapter,
+		WAL:                  w,
+		WALCoord:             coord,
+		Clock:                clk,
+		Term:                 1,
+		CommitTracking:       opts.commitTracking,
+		LocalCommitPolicy:    localCommit,
+		ApplyMode:            applyMode,
+		StalledThreshold:     opts.stalledThreshold,
+		OnStagingPressure:    opts.onPressure,
+		StagingPressureBytes: opts.pressureBytes,
+		ApplierMinBackoff:    5 * time.Millisecond,
+		ApplierMaxBackoff:    25 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	adapter.AttachLog(rt)
@@ -887,15 +895,15 @@ func TestQueueShardAdapterReclaimRecoverAndInstallMarkers(t *testing.T) {
 		Cold:    cold1,
 	})
 	rt1, err := shard.OpenRuntime(ctx, shard.RuntimeConfig{
-		ShardID:        shardID,
-		RecordType:     DefaultQueueRecordType,
-		VisibilityMode: shard.VisibilityApplied,
-		Engine:         adapter1,
-		WAL:            w1,
-		WALCoord:       coord1,
-		Clock:          clk,
-		Term:           1,
-		AutoPersist:    true,
+		ShardID:           shardID,
+		RecordType:        DefaultQueueRecordType,
+		VisibilityMode:    shard.VisibilityApplied,
+		Engine:            adapter1,
+		WAL:               w1,
+		WALCoord:          coord1,
+		Clock:             clk,
+		Term:              1,
+		LocalCommitPolicy: shard.LocalCommitPersist,
 	})
 	require.NoError(t, err)
 	adapter1.AttachLog(rt1)
@@ -936,15 +944,15 @@ func TestQueueShardAdapterReclaimRecoverAndInstallMarkers(t *testing.T) {
 		Cold:    cold2,
 	})
 	rt2, err := shard.OpenRuntime(ctx, shard.RuntimeConfig{
-		ShardID:        shardID,
-		RecordType:     DefaultQueueRecordType,
-		VisibilityMode: shard.VisibilityApplied,
-		Engine:         adapter2,
-		WAL:            w2,
-		WALCoord:       coord2,
-		Clock:          clk,
-		Term:           1,
-		AutoPersist:    true,
+		ShardID:           shardID,
+		RecordType:        DefaultQueueRecordType,
+		VisibilityMode:    shard.VisibilityApplied,
+		Engine:            adapter2,
+		WAL:               w2,
+		WALCoord:          coord2,
+		Clock:             clk,
+		Term:              1,
+		LocalCommitPolicy: shard.LocalCommitPersist,
 	})
 	require.NoError(t, err)
 	adapter2.AttachLog(rt2)

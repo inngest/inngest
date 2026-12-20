@@ -177,7 +177,7 @@ func TestRuntimeInstallMarkerRemoveFailureThenAbort(t *testing.T) {
 			Term:                      1,
 			CommitTracking:            true,
 			StartFenced:               true,
-			DisableBackgroundApplier:  true,
+			ApplyMode:                 ApplyModeManual,
 		})
 		require.NoError(t, err)
 		return w, coord, eng, rt

@@ -20,7 +20,7 @@ func newPreCommitRollbackEnv(t *testing.T, shardID uint32) *testRuntimeEnv {
 		c.VisibilityMode = VisibilityPrimaryPreCommit
 		c.AllowPrimaryApplyBeforeCommit = true
 		c.CommitTracking = true
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 }
 
@@ -136,10 +136,10 @@ func TestRuntimePreCommitRebuildRefusesWithoutAnchor(t *testing.T) {
 			wal.WithPerShardLSN(true),
 			wal.WithSegmentBytes(256),
 		},
-		Clock:                    clk,
-		Term:                     1,
-		CommitTracking:           true,
-		DisableBackgroundApplier: true,
+		Clock:          clk,
+		Term:           1,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
 	})
 	require.NoError(t, err)
 	defer func() { _ = rt.Close() }()

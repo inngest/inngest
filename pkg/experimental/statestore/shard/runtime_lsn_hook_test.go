@@ -12,7 +12,7 @@ import (
 // apply passes the record before its hook puts it in the overlay.
 func TestStageWithLSNHook_NoLaterLSNBeforeOnLSN(t *testing.T) {
 	env := newTestRuntimeEnv(t, 46, mapEngineConfig{Mode: VisibilityCommitOverlay}, func(c *RuntimeConfig) {
-		c.DisableBackgroundApplier = true
+		c.ApplyMode = ApplyModeManual
 	})
 	type staged struct {
 		lsn uint64
