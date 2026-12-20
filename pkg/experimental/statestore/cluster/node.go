@@ -2188,7 +2188,7 @@ func (n *Node) walAboveFastReclaimThreshold() bool {
 	var bytes int64
 	sealed := false
 	for _, coord := range n.walCoordinators() {
-		if w := coord.WAL(); w != nil {
+		if w := coord.WAL(); w != nil && !w.Halted() {
 			st := w.Stats()
 			bytes = satAddInt64(bytes, st.CurrentDiskBytes)
 			sealed = sealed || st.SealedSegments > 0
@@ -2314,7 +2314,7 @@ func (n *Node) reclaimSharedWALFast() (int, error) {
 	targets := n.walUnpinnedShards.TakeDirty(nil)
 	var blockers [MaxWALStripes]wal.ReclaimBlocker
 	for i, c := range n.walCoordinators() {
-		if w := c.WAL(); w != nil {
+		if w := c.WAL(); w != nil && !w.Halted() {
 			b := w.ReclaimBlockedBy()
 			blockers[i] = b
 			if b.Reason == "floor" && !slices.Contains(targets, b.ShardID) {
@@ -2336,7 +2336,7 @@ func (n *Node) reclaimSharedWALFast() (int, error) {
 	// when the next shard takes its turn before any file is removed.
 	if reclaimed == 0 {
 		for i, c := range n.walCoordinators() {
-			if w := c.WAL(); w != nil {
+			if w := c.WAL(); w != nil && !w.Halted() {
 				if next := w.ReclaimBlockedBy(); next.Reason == "floor" && next != blockers[i] {
 					n.fastReclaimResetBackoff.Store(true)
 					break
@@ -2987,7 +2987,9 @@ func (n *Node) reclaimStripe(parentCtx context.Context, coord *wal.NodeWALCoordi
 			lastReclaim, _ = n.clockTimes()
 		}
 	}
-	reclaim()
+	if !w.Halted() || firstErr == nil {
+		reclaim()
+	}
 	return reclaimed, firstErr
 }
 

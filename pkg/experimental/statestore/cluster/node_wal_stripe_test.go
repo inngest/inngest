@@ -235,3 +235,114 @@ func TestNodeWALStripeTraceProgress(t *testing.T) {
 		require.Equal(t, []uint32{sid}, got)
 	}
 }
+
+type stripeFailRenameFS struct {
+	sys.FileStore
+	prefix string
+	fail   atomic.Bool
+}
+
+func (s *stripeFailRenameFS) Rename(oldName, newName string) error {
+	if s.fail.Load() && strings.HasPrefix(newName, s.prefix) {
+		return errors.New("injected stripe rename error")
+	}
+	return s.FileStore.Rename(oldName, newName)
+}
+
+func TestNodeWALStripeHaltedIsolation(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	fs := &stripeFailRenameFS{
+		FileStore: sim.NewSimFS(sim.NewRand(9401)),
+		prefix:    "wal-striped-01-",
+	}
+	n, err := NewNode(NodeConfig{
+		NodeID:          "n1",
+		Clock:           clk,
+		WALFS:           fs,
+		WALStripes:      2,
+		WALSegmentBytes: 4096,
+		KeyTTL:          time.Hour,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = n.Close() })
+
+	require.NoError(t, n.walLayout.Bind(1))
+	require.NoError(t, n.walLayout.Bind(2))
+	require.NotSame(t, n.shardWAL(1), n.shardWAL(2))
+
+	kv1, err := OpenKVShard(KVShardConfig{
+		ShardID:          1,
+		Clock:            clk,
+		WALCoord:         n.WALCoordinatorForShard(1),
+		Backend:          NewMemKVSnapshotter(nil),
+		DeferEngineApply: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = kv1.Close() })
+
+	kv2, err := OpenKVShard(KVShardConfig{
+		ShardID:          2,
+		Clock:            clk,
+		WALCoord:         n.WALCoordinatorForShard(2),
+		Backend:          NewMemKVSnapshotter(nil),
+		DeferEngineApply: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = kv2.Close() })
+
+	// Write incompressible data on stripe 1 (shard 2) until it exceeds the fast-reclaim threshold.
+	rng := sim.NewRand(9402)
+	bigVal := make([]byte, 2048)
+	for i := 0; n.shardWAL(2).Stats().SealedSegments == 0 || n.shardWAL(2).Stats().CurrentDiskBytes < n.walFastReclaimThresholdBytes(); i++ {
+		for off := 0; off < len(bigVal); off += 8 {
+			v := rng.Uint64()
+			bigVal[off] = byte(v)
+			bigVal[off+1] = byte(v >> 8)
+			bigVal[off+2] = byte(v >> 16)
+			bigVal[off+3] = byte(v >> 24)
+			bigVal[off+4] = byte(v >> 32)
+			bigVal[off+5] = byte(v >> 40)
+			bigVal[off+6] = byte(v >> 48)
+			bigVal[off+7] = byte(v >> 56)
+		}
+		key := kvTestKey(t, kvstore.KindValue, "ns", string(rune('a'+(i%26)))+string(rune('0'+(i/26))))
+		_, err := kv2.Table().Set(t.Context(), kvstore.SetReq{Key: key, Value: bigVal})
+		require.NoError(t, err)
+	}
+	require.True(t, n.walAboveFastReclaimThreshold(), "stripe 1 must cross fast-reclaim threshold before halt")
+
+	// Force stripe 1 to halt on its next wal.ckpt rename while keeping stripe 0 healthy.
+	fs.fail.Store(true)
+	require.Error(t, n.persistDeferredCommits([]deferredApplyShard{kv2}))
+	require.True(t, n.shardWAL(2).Halted())
+	require.False(t, n.shardWAL(1).Halted())
+
+	// P1-1: halted stripe 1 must not keep commitDirty armed, trigger blocking-apply
+	// checks, or cause further persist errors when healthy stripe 0 writes & persists.
+	require.False(t, n.hasUnpersistedCommit([]deferredApplyShard{kv2}))
+	require.False(t, n.hasUnpersistedCommitBlockingApply([]deferredApplyShard{kv2}))
+	n.remarkDirtyDeferredApplyShards([]deferredApplyShard{kv2}, nil)
+	require.Empty(t, n.commitDirty.TakeDirty(nil))
+
+	errBefore := n.kvMetrics.persistErrors.Load()
+	key1 := kvTestKey(t, kvstore.KindValue, "ns", "healthy")
+	_, err = kv1.Table().Set(t.Context(), kvstore.SetReq{Key: key1, Value: []byte("ok")})
+	require.NoError(t, err)
+	require.NoError(t, n.persistDeferredCommits([]deferredApplyShard{kv1, kv2}))
+	require.Equal(t, errBefore, n.kvMetrics.persistErrors.Load())
+	require.Equal(t, kv1.CommittedLSN(), n.shardWAL(1).PersistedCommittedLSN(1))
+
+	// P1-2: halted stripe 1's sealed segments must not arm fast reclaim or fail
+	// healthy reclaim passes.
+	require.False(t, n.walAboveFastReclaimThreshold())
+	reclaimErrsBefore := n.walReclaimErrors.Load()
+	_, err = n.reclaimWALShards([]*mountedShard{
+		{shardID: 1, kv: kv1},
+		{shardID: 2, kv: kv2},
+	}, true)
+	require.NoError(t, err)
+	require.Equal(t, reclaimErrsBefore, n.walReclaimErrors.Load())
+	_, err = n.reclaimSharedWALFast()
+	require.NoError(t, err)
+	require.Equal(t, reclaimErrsBefore, n.walReclaimErrors.Load())
+}

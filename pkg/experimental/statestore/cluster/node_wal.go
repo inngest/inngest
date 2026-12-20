@@ -59,8 +59,19 @@ func (n *Node) reclaimStripes(ctx context.Context, replicas []*mountedShard, fas
 		i := n.walLayout.Stripe(ms.shardID)
 		work[i].replicas = append(work[i].replicas, ms)
 	}
+	healthy := 0
+	for _, coord := range n.walCoords {
+		if w := coord.WAL(); w != nil && !w.Halted() {
+			healthy++
+		}
+	}
 	var wg sync.WaitGroup
 	for i, coord := range n.walCoords {
+		if healthy > 0 {
+			if w := coord.WAL(); w != nil && w.Halted() {
+				continue
+			}
+		}
 		wg.Go(func() {
 			job := &work[i]
 			job.count, job.err = n.reclaimStripe(ctx, coord, job.replicas, fast)

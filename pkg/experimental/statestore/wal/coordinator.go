@@ -246,11 +246,17 @@ func ShareNodeAdmission(coords []*NodeWALCoordinator) {
 	}
 	var shared *nodeAdmission
 	for _, c := range coords {
+		if c != nil && c.nodeAdmission != nil {
+			shared = c.nodeAdmission
+			break
+		}
+	}
+	if shared == nil {
+		shared = &nodeAdmission{}
+	}
+	for _, c := range coords {
 		if c == nil {
 			continue
-		}
-		if shared == nil {
-			shared = c.nodeAdmission
 		}
 		if c.wal != nil && !slices.Contains(shared.stripes, c.wal) {
 			shared.stripes = append(shared.stripes, c.wal)
@@ -835,6 +841,9 @@ func (c *NodeWALCoordinator) MaxWALPendingBytes() int64 {
 // on another stripe can finish while the samples are collected.
 func (c *NodeWALCoordinator) WALPendingBytes() int64 {
 	if c.nodeAdmission == nil || len(c.stripes) == 0 {
+		if c.wal == nil {
+			return 0
+		}
 		return c.wal.PendingBytes()
 	}
 	var total int64

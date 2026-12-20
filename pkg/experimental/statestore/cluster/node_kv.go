@@ -587,6 +587,9 @@ func (n *Node) remarkDirtyDeferredApplyShards(shards []deferredApplyShard, persi
 	for _, sh := range shards {
 		sid := sh.ShardID()
 		w := n.shardWAL(sid)
+		if w != nil && w.Halted() {
+			continue
+		}
 		qs, _ := sh.(*QueueShard)
 		if persistErr != nil || sh.HasPendingApply() || sh.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) || queueShardNeedsPersistedNotify(qs, w) {
 			n.commitDirty.MarkDirty(sid)
@@ -602,7 +605,7 @@ func (n *Node) hasUnpersistedCommit(shards []deferredApplyShard) bool {
 	for _, sh := range shards {
 		sid := sh.ShardID()
 		w := n.shardWAL(sid)
-		if w == nil {
+		if w == nil || w.Halted() {
 			continue
 		}
 		sh.SyncDurableCommitToWAL()
@@ -632,7 +635,7 @@ func (n *Node) hasUnpersistedCommitBlockingApply(shards []deferredApplyShard) bo
 	for _, sh := range shards {
 		sid := sh.ShardID()
 		w := n.shardWAL(sid)
-		if w == nil {
+		if w == nil || w.Halted() {
 			continue
 		}
 		sh.SyncDurableCommitToWAL()
@@ -693,7 +696,7 @@ func (n *Node) persistStripeCommits(shards []deferredApplyShard) error {
 	w := n.shardWAL(shards[0].ShardID())
 	var persistErr error
 	var advanced map[uint32]uint64
-	if w != nil && n.hasUnpersistedCommit(shards) {
+	if w != nil && !w.Halted() && n.hasUnpersistedCommit(shards) {
 		for _, sh := range shards {
 			if kv, ok := sh.(*KVShard); ok && kv.traceSink != nil {
 				advanced = make(map[uint32]uint64)
