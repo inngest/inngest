@@ -58,7 +58,9 @@ CONSTANTS
     BugLateUnfreeze,
     BugLateFreeze,
     BugStaleReadOnFrozenSource,
-    BugUnfencedLateActivate
+    BugUnfencedLateActivate,
+    BugServeBeforeAck,
+    BugDropLeasesOnMove
 
 ASSUME MaxEpoch >= 1 + MaxMoves + MaxDeaths
 
@@ -70,7 +72,7 @@ Phases == {
     "frozen", "dest_ready", "published", "active", "aborting", "recovering"
 }
 FreezeStates == {"none", "appended", "committed"}
-NoWrite == [op |-> 0, seq |-> 0, epoch |-> 0]
+NoWrite == [op |-> 0, seq |-> 0, epoch |-> 0, term |-> 0]
 AllLeaseHandles == (1..MaxLeases) \X (1..MaxEpoch)
 
 VARIABLES
@@ -93,11 +95,13 @@ VARIABLES
     groupAlive,             \* [Groups -> BOOLEAN] whether group is alive
     groupActive,            \* [Groups -> BOOLEAN] whether group is locally active owner
     groupReclaimed,         \* [Groups -> BOOLEAN] whether group data has been reclaimed
+    reclaimedAtEpoch,       \* [Groups -> 0..MaxEpoch] cpEpoch when group was last reclaimed (0 if unreclaimed)
     groupTerm,              \* [Groups -> 1..MaxTerm] PacificA replication term
     groupGroupLSN,          \* [Groups -> 0..MaxGroupLSN] independent physical WAL LSN
     groupCommittedSeq,      \* [Groups -> 0..MaxSeqVal] highest quorum-committed PartitionSeq
-    groupPendingWrite,      \* [Groups -> PendingWriteDomain] uncommitted write in local log
+    groupPendingWrite,      \* [Groups -> PendingWriteDomain] uncommitted write in local log (carries term)
     groupEpoch,             \* [Groups -> 0..MaxEpoch] group's local OwnershipEpoch
+    groupAckedEpoch,        \* [Groups -> 0..MaxEpoch] highest epoch where group observed CP OwnerActivated == TRUE
     groupOps,               \* [Groups -> SUBSET (1..MaxWrites)] durable committed hot writes
     groupPendingOutbox,     \* [Groups -> SUBSET (1..MaxWrites)] durable unretired outbox intents
     groupRetiredThrough,    \* [Groups -> 0..MaxWrites] durable monotonic RetiredThroughOpID
@@ -107,6 +111,7 @@ VARIABLES
     groupFreezeState,       \* [Groups -> FreezeStates]
     groupFrozenAt,          \* [Groups -> 0..MaxWrites]
     groupFrozenEpoch,       \* [Groups -> 0..MaxEpoch]
+    groupFrozenTerm,        \* [Groups -> 0..MaxTerm] replication term of appended/committed freeze entry
     everFrozenAt,           \* Ghost: [1..MaxEpoch -> {-1} \cup (0..MaxWrites)]
 
     \* Snapshot & destination migration durability state
@@ -139,51 +144,62 @@ VARIABLES
     retiredOps,             \* SUBSET (1..MaxWrites): all opIDs ever retired
     doubleDelivered,        \* TRUE if a retired outbox intent was ever re-delivered
     issuedLeases,           \* SUBSET AllLeaseHandles: globally issued concrete leases
+    liveLeases,             \* SUBSET AllLeaseHandles: committed live (unreleased) leases
     badLeaseOpObserved,     \* TRUE if any unissued/stale/wrong-epoch lease mutation succeeded
     redirectedLeaseMutated, \* Witness that Step 6 cross-epoch lease redirect succeeded
     staleReadObserved       \* TRUE if LinearizableRead ever returned stale state
 
 cpVars == <<ownerGroup, cpEpoch, srcGroup, targetGroup, cpFreezeSent, cpOwnerActivated>>
 coordVars == <<migPhase, movesStarted, coordCrashes, failoversSoFar, deathsSoFar>>
-groupBaseVars == <<groupAlive, groupActive, groupReclaimed, groupTerm, groupGroupLSN,
-                   groupCommittedSeq, groupPendingWrite, groupEpoch,
+groupBaseVars == <<groupAlive, groupActive, groupReclaimed, reclaimedAtEpoch, groupTerm,
+                   groupGroupLSN, groupCommittedSeq, groupPendingWrite, groupEpoch,
+                   groupAckedEpoch,
                    groupOps, groupPendingOutbox, groupRetiredThrough, groupLeases>>
-freezeVars == <<groupFreezeState, groupFrozenAt, groupFrozenEpoch, everFrozenAt>>
+freezeVars == <<groupFreezeState, groupFrozenAt, groupFrozenEpoch, groupFrozenTerm, everFrozenAt>>
 snapVars == <<snapSeq, snapOps, snapPendingOutbox, snapRetiredThrough, snapLeases,
               destSnapInstalled, destDurableSeq>>
 netVars == <<freezeCmds, unfreezeCmds, inFlightPubs, activateCmds, zombiePubRejected>>
 pubGhostVars == <<publishedWithFreeze, publishedFreezeSeq, publishedDestDurable, publishedDestRetired, publishedSrcRetired>>
 oracleVars == <<nextOp, committedHistory, globalRetiredThrough, retiredOps, doubleDelivered,
-                issuedLeases, badLeaseOpObserved, redirectedLeaseMutated, staleReadObserved>>
+                issuedLeases, liveLeases, badLeaseOpObserved, redirectedLeaseMutated, staleReadObserved>>
 
 vars == <<ownerGroup, cpEpoch, srcGroup, targetGroup, cpFreezeSent, cpOwnerActivated,
           migPhase, movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
-          groupAlive, groupActive, groupReclaimed, groupTerm, groupGroupLSN,
-          groupCommittedSeq, groupPendingWrite, groupEpoch,
+          groupAlive, groupActive, groupReclaimed, reclaimedAtEpoch, groupTerm,
+          groupGroupLSN, groupCommittedSeq, groupPendingWrite, groupEpoch,
+          groupAckedEpoch,
           groupOps, groupPendingOutbox, groupRetiredThrough, groupLeases,
-          groupFreezeState, groupFrozenAt, groupFrozenEpoch, everFrozenAt,
+          groupFreezeState, groupFrozenAt, groupFrozenEpoch, groupFrozenTerm, everFrozenAt,
           snapSeq, snapOps, snapPendingOutbox, snapRetiredThrough, snapLeases,
           destSnapInstalled, destDurableSeq,
           freezeCmds, unfreezeCmds, inFlightPubs, activateCmds, zombiePubRejected,
           publishedWithFreeze, publishedFreezeSeq, publishedDestDurable, publishedDestRetired, publishedSrcRetired,
           nextOp, committedHistory, globalRetiredThrough, retiredOps, doubleDelivered,
-          issuedLeases, badLeaseOpObserved, redirectedLeaseMutated, staleReadObserved>>
+          issuedLeases, liveLeases, badLeaseOpObserved, redirectedLeaseMutated, staleReadObserved>>
 
 -----------------------------------------------------------------------------
 (* Helpers *)
 
 PendingWriteDomain ==
-    {NoWrite} \cup [op : 1..MaxWrites, seq : 1..MaxSeqVal, epoch : 1..MaxEpoch]
+    {NoWrite} \cup [op : 1..MaxWrites, seq : 1..MaxSeqVal, epoch : 1..MaxEpoch, term : 1..MaxTerm]
 
 HistoryRecord ==
     [op : 1..MaxWrites, seq : 1..MaxSeqVal, group : Groups,
      epoch : 1..MaxEpoch, authGroup : Groups, authEpoch : 1..MaxEpoch]
 
 ValidLeaseOp(g, l) ==
-    /\ l \in issuedLeases
+    /\ l \in liveLeases
     /\ l[2] <= groupEpoch[g]
     /\ g = ownerGroup
     /\ groupEpoch[g] = cpEpoch
+
+\* Whether group g is currently effectively frozen (either quorum-committed
+\* freeze, or an uncommitted freeze appended in the current primary term).
+\* A deposed primary's uncommitted freeze (groupFrozenTerm[g] < groupTerm[g])
+\* is fenced by term and does NOT freeze the new primary!
+GroupEffectivelyFrozen(g) ==
+    \/ groupFreezeState[g] = "committed"
+    \/ (groupFreezeState[g] = "appended" /\ groupFrozenTerm[g] = groupTerm[g])
 
 \* Canonical reset of per-attempt snapshot & ghost-publish fields on return to "idle".
 ResetAttemptSnapAndPub ==
@@ -208,23 +224,29 @@ OpsAtSeq(ops, s) ==
             committedHistory[j].op \in ops /\ committedHistory[j].seq = s } }
 
 \* Strictly group-local writability check (no global CP peeking!).
-\* A group may serve writes/reads/leases only if alive, activated, unreclaimed,
-\* holding a valid local epoch, and NOT frozen (unless BugStaleOwnerWrite).
+\* A group may serve writes/reads/leases ONLY if alive, locally activated,
+\* unreclaimed, holding a valid local epoch, having observed CP OwnerActivated
+\* at its epoch (groupEpoch[g] <= groupAckedEpoch[g], unless BugServeBeforeAck),
+\* and NOT effectively frozen (unless BugStaleOwnerWrite).
 GroupLocallyWritable(g) ==
     /\ groupAlive[g]
     /\ groupActive[g]
     /\ ~groupReclaimed[g]
     /\ groupEpoch[g] > 0
-    /\ (groupFreezeState[g] = "none" \/ BugStaleOwnerWrite)
+    /\ (groupEpoch[g] <= groupAckedEpoch[g] \/ BugServeBeforeAck)
+    /\ (~GroupEffectivelyFrozen(g) \/ BugStaleOwnerWrite)
 
-\* Global liveness predicate: authoritative CP owner is alive, active, unfrozen,
-\* unreclaimed, and serving at cpEpoch.
+\* Global liveness predicate: authoritative CP owner is alive, active, acked
+\* (OwnerActivated == TRUE observed at cpEpoch), unfrozen, unreclaimed, and
+\* serving at cpEpoch.
 PartitionWritable ==
     /\ groupAlive[ownerGroup]
     /\ groupActive[ownerGroup]
     /\ ~groupReclaimed[ownerGroup]
+    /\ cpOwnerActivated
     /\ groupEpoch[ownerGroup] = cpEpoch
-    /\ groupFreezeState[ownerGroup] = "none"
+    /\ groupEpoch[ownerGroup] <= groupAckedEpoch[ownerGroup]
+    /\ ~GroupEffectivelyFrozen(ownerGroup)
 
 -----------------------------------------------------------------------------
 (* Type Invariant & Initial State *)
@@ -244,11 +266,13 @@ TypeOK ==
     /\ groupAlive \in [Groups -> BOOLEAN]
     /\ groupActive \in [Groups -> BOOLEAN]
     /\ groupReclaimed \in [Groups -> BOOLEAN]
+    /\ reclaimedAtEpoch \in [Groups -> 0..MaxEpoch]
     /\ groupTerm \in [Groups -> 1..MaxTerm]
     /\ groupGroupLSN \in [Groups -> 0..MaxGroupLSN]
     /\ groupCommittedSeq \in [Groups -> 0..MaxSeqVal]
     /\ groupPendingWrite \in [Groups -> PendingWriteDomain]
     /\ groupEpoch \in [Groups -> 0..MaxEpoch]
+    /\ groupAckedEpoch \in [Groups -> 0..MaxEpoch]
     /\ groupOps \in [Groups -> SUBSET (1..MaxWrites)]
     /\ groupPendingOutbox \in [Groups -> SUBSET (1..MaxWrites)]
     /\ groupRetiredThrough \in [Groups -> 0..MaxWrites]
@@ -256,6 +280,7 @@ TypeOK ==
     /\ groupFreezeState \in [Groups -> FreezeStates]
     /\ groupFrozenAt \in [Groups -> 0..MaxWrites]
     /\ groupFrozenEpoch \in [Groups -> 0..MaxEpoch]
+    /\ groupFrozenTerm \in [Groups -> 0..MaxTerm]
     /\ everFrozenAt \in [1..MaxEpoch -> {-1} \cup (0..MaxWrites)]
     /\ snapSeq \in 0..MaxWrites
     /\ snapOps \subseteq 1..MaxWrites
@@ -281,6 +306,7 @@ TypeOK ==
     /\ retiredOps \subseteq 1..MaxWrites
     /\ doubleDelivered \in BOOLEAN
     /\ issuedLeases \subseteq AllLeaseHandles
+    /\ liveLeases \subseteq issuedLeases
     /\ badLeaseOpObserved \in BOOLEAN
     /\ redirectedLeaseMutated \in BOOLEAN
     /\ staleReadObserved \in BOOLEAN
@@ -300,11 +326,13 @@ Init ==
     /\ groupAlive = [g \in Groups |-> TRUE]
     /\ groupActive = [g \in Groups |-> g = "G1"]
     /\ groupReclaimed = [g \in Groups |-> FALSE]
+    /\ reclaimedAtEpoch = [g \in Groups |-> 0]
     /\ groupTerm = [g \in Groups |-> 1]
     /\ groupGroupLSN = [g \in Groups |-> IF g = "G1" THEN SrcInitGroupLSN ELSE 0]
     /\ groupCommittedSeq = [g \in Groups |-> 0]
     /\ groupPendingWrite = [g \in Groups |-> NoWrite]
     /\ groupEpoch = [g \in Groups |-> IF g = "G1" THEN 1 ELSE 0]
+    /\ groupAckedEpoch = [g \in Groups |-> IF g = "G1" THEN 1 ELSE 0]
     /\ groupOps = [g \in Groups |-> {}]
     /\ groupPendingOutbox = [g \in Groups |-> {}]
     /\ groupRetiredThrough = [g \in Groups |-> 0]
@@ -312,6 +340,7 @@ Init ==
     /\ groupFreezeState = [g \in Groups |-> "none"]
     /\ groupFrozenAt = [g \in Groups |-> 0]
     /\ groupFrozenEpoch = [g \in Groups |-> 0]
+    /\ groupFrozenTerm = [g \in Groups |-> 0]
     /\ everFrozenAt = [e \in 1..MaxEpoch |-> -1]
     /\ snapSeq = 0
     /\ snapOps = {}
@@ -336,6 +365,7 @@ Init ==
     /\ retiredOps = {}
     /\ doubleDelivered = FALSE
     /\ issuedLeases = {}
+    /\ liveLeases = {}
     /\ badLeaseOpObserved = FALSE
     /\ redirectedLeaseMutated = FALSE
     /\ staleReadObserved = FALSE
@@ -343,30 +373,36 @@ Init ==
 -----------------------------------------------------------------------------
 (* Client Writes (Append + Quorum Commit), Linearizable Reads, Outbox & Leases *)
 
-\* Append an uncommitted write to group g's local log. Guarded strictly by
-\* group-local state; can be truncated by GroupFailover(g) before CommitGroupWrite(g).
+\* Append an uncommitted write to group g's local log carrying groupTerm[g].
+\* Guarded strictly by group-local state; if GroupFailover(g) bumps groupTerm[g]
+\* before CommitGroupWrite(g), the stale-term entry is rejected on commit and
+\* may be overwritten by the new primary.
 AppendWrite(g) ==
     /\ g \in Groups
     /\ GroupLocallyWritable(g)
-    /\ groupPendingWrite[g] = NoWrite
+    /\ (groupPendingWrite[g] = NoWrite \/ groupPendingWrite[g].term < groupTerm[g])
     /\ nextOp <= MaxWrites
-    /\ LET w == [op |-> nextOp, seq |-> groupCommittedSeq[g] + 1, epoch |-> groupEpoch[g]]
+    /\ LET w == [op |-> nextOp, seq |-> groupCommittedSeq[g] + 1,
+                 epoch |-> groupEpoch[g], term |-> groupTerm[g]]
        IN /\ groupPendingWrite' = [groupPendingWrite EXCEPT ![g] = w]
           /\ groupGroupLSN' = [groupGroupLSN EXCEPT ![g] = @ + 1]
           /\ nextOp' = nextOp + 1
     /\ UNCHANGED <<cpVars, coordVars, groupAlive, groupActive, groupReclaimed,
-                   groupTerm, groupCommittedSeq, groupEpoch, groupOps,
+                   reclaimedAtEpoch, groupTerm, groupCommittedSeq, groupEpoch,
+                   groupAckedEpoch, groupOps,
                    groupPendingOutbox, groupRetiredThrough, groupLeases,
                    freezeVars, snapVars, netVars, pubGhostVars,
                    committedHistory, globalRetiredThrough, retiredOps, doubleDelivered,
-                   issuedLeases, badLeaseOpObserved, redirectedLeaseMutated, staleReadObserved>>
+                   issuedLeases, liveLeases, badLeaseOpObserved, redirectedLeaseMutated, staleReadObserved>>
 
 \* Quorum-commit the pending write on group g, linearizing it into
 \* committedHistory and creating a pending durable outbox intent.
+\* Rejects any stale-term pending write from a deposed primary (w.term = groupTerm[g]).
 CommitGroupWrite(g) ==
     /\ g \in Groups
     /\ groupAlive[g]
     /\ groupPendingWrite[g] # NoWrite
+    /\ groupPendingWrite[g].term = groupTerm[g]
     /\ LET w == groupPendingWrite[g]
            rec == [op |-> w.op, seq |-> w.seq, group |-> g,
                    epoch |-> w.epoch, authGroup |-> ownerGroup, authEpoch |-> cpEpoch]
@@ -376,10 +412,11 @@ CommitGroupWrite(g) ==
           /\ groupPendingOutbox' = [groupPendingOutbox EXCEPT ![g] = @ \cup {w.op}]
           /\ committedHistory' = Append(committedHistory, rec)
     /\ UNCHANGED <<cpVars, coordVars, groupAlive, groupActive, groupReclaimed,
-                   groupTerm, groupGroupLSN, groupEpoch, groupRetiredThrough, groupLeases,
+                   reclaimedAtEpoch, groupTerm, groupGroupLSN, groupEpoch,
+                   groupAckedEpoch, groupRetiredThrough, groupLeases,
                    freezeVars, snapVars, netVars, pubGhostVars,
                    nextOp, globalRetiredThrough, retiredOps, doubleDelivered,
-                   issuedLeases, badLeaseOpObserved, redirectedLeaseMutated, staleReadObserved>>
+                   issuedLeases, liveLeases, badLeaseOpObserved, redirectedLeaseMutated, staleReadObserved>>
 
 \* Deliver and durably retire the next pending outbox intent on group g,
 \* advancing durable RetiredThroughOpID monotonically. Allowed before snapshot,
@@ -397,9 +434,10 @@ DeliverAndRetireOutbox(g) ==
         /\ retiredOps' = retiredOps \cup {op}
         /\ globalRetiredThrough' = IF op > globalRetiredThrough THEN op ELSE globalRetiredThrough
     /\ UNCHANGED <<cpVars, coordVars, groupAlive, groupActive, groupReclaimed,
-                   groupTerm, groupCommittedSeq, groupPendingWrite, groupEpoch,
+                   reclaimedAtEpoch, groupTerm, groupCommittedSeq, groupPendingWrite,
+                   groupEpoch, groupAckedEpoch,
                    groupOps, groupLeases, freezeVars, snapVars, netVars, pubGhostVars,
-                   nextOp, committedHistory, issuedLeases, badLeaseOpObserved,
+                   nextOp, committedHistory, issuedLeases, liveLeases, badLeaseOpObserved,
                    redirectedLeaseMutated, staleReadObserved>>
 
 \* Acquire a concrete lease handle <<leaseID, grantedEpoch>> on group g.
@@ -410,17 +448,41 @@ AcquireLease(g) ==
     /\ LET lid == Cardinality(issuedLeases) + 1
            h == <<lid, groupEpoch[g]>>
        IN /\ issuedLeases' = issuedLeases \cup {h}
+          /\ liveLeases' = liveLeases \cup {h}
           /\ groupLeases' = [groupLeases EXCEPT ![g] = @ \cup {h}]
     /\ UNCHANGED <<cpVars, coordVars, groupAlive, groupActive, groupReclaimed,
-                   groupTerm, groupGroupLSN, groupCommittedSeq, groupPendingWrite,
-                   groupEpoch, groupOps, groupPendingOutbox, groupRetiredThrough,
+                   reclaimedAtEpoch, groupTerm, groupGroupLSN, groupCommittedSeq,
+                   groupPendingWrite, groupEpoch, groupAckedEpoch,
+                   groupOps, groupPendingOutbox, groupRetiredThrough,
                    freezeVars, snapVars, netVars, pubGhostVars,
                    nextOp, committedHistory, globalRetiredThrough, retiredOps,
                    doubleDelivered, badLeaseOpObserved, redirectedLeaseMutated, staleReadObserved>>
 
+\* Explicitly release/ACK a live concrete lease handle on group g once
+\* migration moves complete (testing post-migration lease release & removal
+\* from liveLeases without duplicating full multi-hop move trees).
+ReleaseLease(g, l) ==
+    /\ g \in Groups
+    /\ migPhase = "idle"
+    /\ movesStarted = MaxMoves
+    /\ l \in liveLeases
+    /\ GroupLocallyWritable(g)
+    /\ l \in groupLeases[g]
+    /\ l[2] <= groupEpoch[g]
+    /\ liveLeases' = liveLeases \ {l}
+    /\ groupLeases' = [groupLeases EXCEPT ![g] = @ \ {l}]
+    /\ UNCHANGED <<cpVars, coordVars, groupAlive, groupActive, groupReclaimed,
+                   reclaimedAtEpoch, groupTerm, groupGroupLSN, groupCommittedSeq,
+                   groupPendingWrite, groupEpoch, groupAckedEpoch,
+                   groupOps, groupPendingOutbox, groupRetiredThrough,
+                   freezeVars, snapVars, netVars, pubGhostVars,
+                   nextOp, committedHistory, globalRetiredThrough, retiredOps,
+                   doubleDelivered, issuedLeases, badLeaseOpObserved,
+                   redirectedLeaseMutated, staleReadObserved>>
+
 \* Mutate / ACK concrete lease handle `l = <<lid, grantedEpoch>>` on group `g`.
 \* Clean protocol requires:
-\*   - g is locally writable (alive, active, unfrozen, unreclaimed),
+\*   - g is locally writable (alive, active, OwnerActivated observed, unfrozen, unreclaimed),
 \*   - l \in groupLeases[g] (must be a live issued lease present in durable state;
 \*     unissued/ghost handles are rejected),
 \*   - l[2] <= groupEpoch[g] (granted in <= current epoch; allows Step 6
@@ -446,13 +508,13 @@ MutateLease(g, l) ==
     /\ UNCHANGED <<cpVars, coordVars, groupBaseVars, freezeVars, snapVars,
                    netVars, pubGhostVars, nextOp, committedHistory,
                    globalRetiredThrough, retiredOps, doubleDelivered,
-                   issuedLeases, staleReadObserved>>
+                   issuedLeases, liveLeases, staleReadObserved>>
 
 \* Linearizable read served by group g.
-\* Clean protocol requires GroupLocallyWritable(g) (frozen source cannot serve
-\* reads!). BugStaleReadOnFrozenSource allows a frozen unreclaimed source to
-\* serve a read. Only records state transition if the read is stale (avoiding
-\* no-op state bloat while exhaustively checking freshness at every state!).
+\* Clean protocol requires GroupLocallyWritable(g) (frozen source and unacked
+\* destination cannot serve reads!). BugStaleReadOnFrozenSource allows a frozen
+\* unreclaimed source to serve a read. Only records state transition if the read
+\* is stale (avoiding no-op state bloat while exhaustively checking freshness!).
 LinearizableRead(g) ==
     /\ g \in Groups
     /\ groupAlive[g]
@@ -465,7 +527,7 @@ LinearizableRead(g) ==
     /\ UNCHANGED <<cpVars, coordVars, groupBaseVars, freezeVars, snapVars,
                    netVars, pubGhostVars, nextOp, committedHistory,
                    globalRetiredThrough, retiredOps, doubleDelivered,
-                   issuedLeases, badLeaseOpObserved, redirectedLeaseMutated>>
+                   issuedLeases, liveLeases, badLeaseOpObserved, redirectedLeaseMutated>>
 
 -----------------------------------------------------------------------------
 (* 7-Step Live Partition Migration Protocol (Multi-Hop, Async Commands) *)
@@ -504,7 +566,7 @@ InstallInitialSnapshot ==
     /\ srcGroup \in Groups
     /\ targetGroup \in Groups
     /\ ownerGroup = srcGroup
-    /\ groupFreezeState[srcGroup] = "none"
+    /\ ~GroupEffectivelyFrozen(srcGroup)
     /\ LET s == srcGroup
            t == targetGroup
        IN /\ groupAlive[s] /\ groupAlive[t]
@@ -522,16 +584,20 @@ InstallInitialSnapshot ==
                 /\ snapLeases' = ls
                 /\ destSnapInstalled' = [destSnapInstalled EXCEPT ![t] = TRUE]
                 /\ destDurableSeq' = [destDurableSeq EXCEPT ![t] = cut]
+                /\ groupActive' = [groupActive EXCEPT ![t] = FALSE]
                 /\ groupReclaimed' = [groupReclaimed EXCEPT ![t] = FALSE]
+                /\ reclaimedAtEpoch' = [reclaimedAtEpoch EXCEPT ![t] = 0]
+                /\ groupAckedEpoch' = [groupAckedEpoch EXCEPT ![t] = 0]
                 /\ groupOps' = [groupOps EXCEPT ![t] = ops]
                 /\ groupPendingOutbox' = [groupPendingOutbox EXCEPT ![t] =
                         IF BugLostOutboxIntent THEN {} ELSE ob]
                 /\ groupRetiredThrough' = [groupRetiredThrough EXCEPT ![t] =
                         IF BugLostOutboxRetire THEN 0 ELSE ret]
-                /\ groupLeases' = [groupLeases EXCEPT ![t] = ls]
+                /\ groupLeases' = [groupLeases EXCEPT ![t] =
+                        IF BugDropLeasesOnMove THEN {} ELSE ls]
                 /\ groupGroupLSN' = [groupGroupLSN EXCEPT ![t] = @ + 1]
     /\ UNCHANGED <<cpVars, movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
-                   groupAlive, groupActive, groupTerm, groupCommittedSeq,
+                   groupAlive, groupTerm, groupCommittedSeq,
                    groupPendingWrite, groupEpoch, freezeVars, netVars, pubGhostVars, oracleVars>>
 
 \* Step 2 — StreamTail:
@@ -558,6 +624,7 @@ StreamTail ==
                       /\ migPhase' = "streaming"
              \/ /\ BugStreamUncommittedTail
                 /\ groupPendingWrite[s] # NoWrite
+                /\ groupPendingWrite[s].term = groupTerm[s]
                 /\ destDurableSeq[t] = groupCommittedSeq[s]
                 /\ LET w == groupPendingWrite[s]
                    IN /\ destDurableSeq' = [destDurableSeq EXCEPT ![t] = w.seq]
@@ -567,14 +634,15 @@ StreamTail ==
                       /\ groupGroupLSN' = [groupGroupLSN EXCEPT ![t] = @ + 1]
                       /\ migPhase' = "streaming"
     /\ UNCHANGED <<cpVars, movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
-                   groupAlive, groupActive, groupReclaimed, groupTerm,
+                   groupAlive, groupActive, groupReclaimed, reclaimedAtEpoch, groupTerm,
                    groupCommittedSeq, groupPendingWrite, groupEpoch,
+                   groupAckedEpoch,
                    groupRetiredThrough, groupLeases, freezeVars,
                    snapSeq, snapOps, snapPendingOutbox, snapRetiredThrough, snapLeases,
                    destSnapInstalled, netVars, pubGhostVars, oracleVars>>
 
 \* Sync outbox retirement watermark (post-snapshot retirements) and live leases
-\* from source to target during Step 2 / Step 4.
+\* (acquisitions and releases) from source to target during Step 2 / Step 4.
 SyncTailMetadata ==
     /\ migPhase \in {"snapshotted", "streaming", "frozen"}
     /\ srcGroup \in Groups /\ targetGroup \in Groups
@@ -584,16 +652,18 @@ SyncTailMetadata ==
        IN /\ groupAlive[s] /\ groupAlive[t]
           /\ destSnapInstalled[t]
           /\ ( (~BugLostOutboxRetire /\ groupRetiredThrough[t] < groupRetiredThrough[s])
-             \/ ~(groupLeases[s] \subseteq groupLeases[t]) )
+             \/ (~BugDropLeasesOnMove /\ groupLeases[t] # groupLeases[s]) )
           /\ groupRetiredThrough' = [groupRetiredThrough EXCEPT ![t] =
                 IF BugLostOutboxRetire THEN @ ELSE groupRetiredThrough[s]]
           /\ groupPendingOutbox' = [groupPendingOutbox EXCEPT ![t] =
                 IF BugLostOutboxRetire THEN @
                 ELSE { op \in @ : op > groupRetiredThrough[s] }]
-          /\ groupLeases' = [groupLeases EXCEPT ![t] = @ \cup groupLeases[s]]
+          /\ groupLeases' = [groupLeases EXCEPT ![t] =
+                IF BugDropLeasesOnMove THEN @ ELSE groupLeases[s]]
           /\ groupGroupLSN' = [groupGroupLSN EXCEPT ![t] = @ + 1]
     /\ UNCHANGED <<cpVars, coordVars, groupAlive, groupActive, groupReclaimed,
-                   groupTerm, groupCommittedSeq, groupPendingWrite, groupEpoch, groupOps,
+                   reclaimedAtEpoch, groupTerm, groupCommittedSeq, groupPendingWrite,
+                   groupEpoch, groupAckedEpoch, groupOps,
                    freezeVars, snapVars, netVars, pubGhostVars, oracleVars>>
 
 \* Step 3a — SendFreezeCmd:
@@ -626,28 +696,32 @@ DeliverFreezeCmd(g, expEpoch) ==
     /\ groupAlive[g]
     /\ groupActive[g]
     /\ ~groupReclaimed[g]
-    /\ groupFreezeState[g] = "none"
-    /\ groupPendingWrite[g] = NoWrite
+    /\ ~GroupEffectivelyFrozen(g)
+    /\ (groupPendingWrite[g] = NoWrite \/ groupPendingWrite[g].term < groupTerm[g])
     /\ (expEpoch = groupEpoch[g] \/ BugLateFreeze)
     /\ groupFreezeState' = [groupFreezeState EXCEPT ![g] = "appended"]
     /\ groupFrozenAt' = [groupFrozenAt EXCEPT ![g] = groupCommittedSeq[g]]
     /\ groupFrozenEpoch' = [groupFrozenEpoch EXCEPT ![g] = groupEpoch[g]]
+    /\ groupFrozenTerm' = [groupFrozenTerm EXCEPT ![g] = groupTerm[g]]
     /\ groupGroupLSN' = [groupGroupLSN EXCEPT ![g] = @ + 1]
     /\ UNCHANGED <<cpVars, coordVars, groupAlive, groupActive, groupReclaimed,
-                   groupTerm, groupCommittedSeq, groupPendingWrite, groupEpoch,
+                   reclaimedAtEpoch, groupTerm, groupCommittedSeq, groupPendingWrite,
+                   groupEpoch, groupAckedEpoch,
                    groupOps, groupPendingOutbox, groupRetiredThrough, groupLeases,
                    everFrozenAt, snapVars, netVars, pubGhostVars, oracleVars>>
 
 \* Step 3c — CommitFreeze(g):
 \* Quorum-commit the appended freeze record on group g (now survives failover!).
+\* Rejects any stale-term appended freeze from a deposed primary (groupFrozenTerm[g] = groupTerm[g]).
 CommitFreeze(g) ==
     /\ g \in Groups
     /\ groupAlive[g]
     /\ groupFreezeState[g] = "appended"
+    /\ groupFrozenTerm[g] = groupTerm[g]
     /\ groupFreezeState' = [groupFreezeState EXCEPT ![g] = "committed"]
     /\ everFrozenAt' = [everFrozenAt EXCEPT ![groupFrozenEpoch[g]] = groupFrozenAt[g]]
     /\ UNCHANGED <<cpVars, coordVars, groupBaseVars, groupFrozenAt, groupFrozenEpoch,
-                   snapVars, netVars, pubGhostVars, oracleVars>>
+                   groupFrozenTerm, snapVars, netVars, pubGhostVars, oracleVars>>
 
 \* Step 3d — ObserveFreeze:
 \* Coordinator observes durable quorum-committed freeze on srcGroup at cpEpoch.
@@ -659,7 +733,8 @@ ObserveFreeze ==
     /\ groupAlive[srcGroup]
     /\ groupFrozenEpoch[srcGroup] = cpEpoch
     /\ \/ groupFreezeState[srcGroup] = "committed"
-       \/ (BugUncommittedFreezeAck /\ groupFreezeState[srcGroup] = "appended")
+       \/ (BugUncommittedFreezeAck /\ groupFreezeState[srcGroup] = "appended"
+           /\ groupFrozenTerm[srcGroup] = groupTerm[srcGroup])
     /\ everFrozenAt' =
         IF BugUncommittedFreezeAck /\ everFrozenAt[cpEpoch] < 0
         THEN [everFrozenAt EXCEPT ![cpEpoch] = groupFrozenAt[srcGroup]]
@@ -667,7 +742,7 @@ ObserveFreeze ==
     /\ migPhase' = "frozen"
     /\ UNCHANGED <<cpVars, movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
                    groupBaseVars, groupFreezeState, groupFrozenAt, groupFrozenEpoch,
-                   snapVars, netVars, pubGhostVars, oracleVars>>
+                   groupFrozenTerm, snapVars, netVars, pubGhostVars, oracleVars>>
 
 \* Step 4a — InstallFrozenTailStep:
 \* Target durably installs remaining contiguous frozen tail mutations up to F.
@@ -690,7 +765,8 @@ InstallFrozenTailStep ==
                         IF BugLostOutboxIntent THEN @ ELSE @ \cup newOb]
                 /\ groupGroupLSN' = [groupGroupLSN EXCEPT ![t] = @ + 1]
     /\ UNCHANGED <<cpVars, coordVars, groupAlive, groupActive, groupReclaimed,
-                   groupTerm, groupCommittedSeq, groupPendingWrite, groupEpoch,
+                   reclaimedAtEpoch, groupTerm, groupCommittedSeq, groupPendingWrite,
+                   groupEpoch, groupAckedEpoch,
                    groupRetiredThrough, groupLeases, freezeVars,
                    snapSeq, snapOps, snapPendingOutbox, snapRetiredThrough, snapLeases,
                    destSnapInstalled, netVars, pubGhostVars, oracleVars>>
@@ -705,7 +781,7 @@ VerifyDestDurable ==
            t == targetGroup
        IN /\ groupAlive[s] /\ groupAlive[t]
           /\ destSnapInstalled[t]
-          /\ groupLeases[s] \subseteq groupLeases[t]
+          /\ (groupLeases[t] = groupLeases[s] \/ BugDropLeasesOnMove)
           /\ (groupRetiredThrough[t] = groupRetiredThrough[s] \/ BugLostOutboxRetire)
           /\ \/ /\ migPhase = "frozen"
                 /\ (groupFreezeState[s] = "committed" \/ BugUncommittedFreezeAck)
@@ -757,48 +833,69 @@ PublishEpoch(t) ==
                    groupBaseVars, freezeVars, snapVars,
                    freezeCmds, unfreezeCmds, inFlightPubs, zombiePubRejected, oracleVars>>
 
-\* Step 6 — ActivateDest(t, ep):
-\* Asynchronous delivery of persistent ActivateCmd <<t, ep>> \in activateCmds.
-\* Hard-fencing contract: before activating and accepting writes, target t MUST
-\* validate (ep = cpEpoch /\ ownerGroup = t) against CP (CP-fenced epoch lease
-\* check). This guarantees a partitioned destination holding a stale <<t, ep>>
-\* command cannot activate after RecoverDeadPublishedDest bumps cpEpoch > ep.
-\* Under BugUnfencedLateActivate, a reconnected destination skips the CP epoch
-\* check on a stale <<t, ep>> (ep < cpEpoch), causing split-brain writes!
+\* Step 6a — ActivateDest(t, ep):
+\* Destination RPC handler applying persistent ActivateCmd <<t, ep>> \in activateCmds.
+\* Sets local groupActive'[t] = TRUE and groupEpoch'[t] = ep WITHOUT committing
+\* cpOwnerActivated = TRUE yet!
+\* Because groupAckedEpoch[t] < ep, GroupLocallyWritable(t) remains FALSE until
+\* Step 6b AckActivated(t, ep) commits CmdPartitionAckActivated in CP and
+\* propagates OwnerActivated == TRUE (allowing RecoverDeadPublishedDest in
+\* between with zero lost writes!).
+\* Hard-fencing contract: destination MUST validate (ep = cpEpoch /\ ownerGroup = t
+\* /\ ~cpOwnerActivated). Under BugUnfencedLateActivate, a reconnected destination
+\* omits the CP epoch check on a stale <<t, ep>> (ep < cpEpoch) and begins serving
+\* at stale epoch ep, violating SingleAuthoritativeOwner!
 ActivateDest(t, ep) ==
     /\ <<t, ep>> \in activateCmds
+    /\ groupAlive[t]
     /\ ~groupActive[t]
-    /\ \/ /\ migPhase = "published"
-          /\ srcGroup \in Groups
-          /\ ownerGroup = t
-          /\ ~cpOwnerActivated
-          /\ ep = cpEpoch
-          /\ groupAlive[t]
-          /\ groupActive' = [groupActive EXCEPT ![t] = TRUE]
-          /\ groupEpoch' = [groupEpoch EXCEPT ![t] = ep]
-          /\ groupCommittedSeq' = [groupCommittedSeq EXCEPT ![t] =
-                IF BugSeqResetToGroupLSN THEN groupGroupLSN[t] ELSE destDurableSeq[t]]
-          /\ cpOwnerActivated' = TRUE
-          /\ migPhase' = "active"
-          /\ UNCHANGED groupAlive
-       \/ /\ BugUnfencedLateActivate
-          /\ ep < cpEpoch
-          /\ groupAlive' = [groupAlive EXCEPT ![t] = TRUE]
-          /\ groupActive' = [groupActive EXCEPT ![t] = TRUE]
-          /\ groupEpoch' = [groupEpoch EXCEPT ![t] = ep]
-          /\ groupCommittedSeq' = [groupCommittedSeq EXCEPT ![t] = destDurableSeq[t]]
-          /\ UNCHANGED <<cpOwnerActivated, migPhase>>
+    /\ ~groupReclaimed[t]
+    /\ groupEpoch[t] < ep
+    /\ \/ (ep = cpEpoch /\ ownerGroup = t /\ ~cpOwnerActivated)
+       \/ (BugUnfencedLateActivate /\ ep < cpEpoch)
+    /\ groupActive' = [groupActive EXCEPT ![t] = TRUE]
+    /\ groupEpoch' = [groupEpoch EXCEPT ![t] = ep]
+    /\ groupCommittedSeq' = [groupCommittedSeq EXCEPT ![t] =
+            IF BugSeqResetToGroupLSN THEN groupGroupLSN[t] ELSE destDurableSeq[t]]
+    /\ groupAckedEpoch' =
+            IF BugUnfencedLateActivate /\ ep < cpEpoch
+            THEN [groupAckedEpoch EXCEPT ![t] = ep]
+            ELSE groupAckedEpoch
+    /\ UNCHANGED <<cpVars, coordVars, groupAlive, groupReclaimed, reclaimedAtEpoch,
+                   groupTerm, groupGroupLSN, groupPendingWrite, groupOps,
+                   groupPendingOutbox, groupRetiredThrough, groupLeases,
+                   freezeVars, snapVars, netVars, pubGhostVars, oracleVars>>
+
+\* Step 6b — AckActivated(t, ep):
+\* Control plane commits CmdPartitionAckActivated (fenced by ownerGroup = t /\
+\* cpEpoch = ep /\ ~cpOwnerActivated) after destination t completed Step 6a
+\* ActivateDest at ep, and propagates OwnerActivated == TRUE at ep to t
+\* (groupAckedEpoch'[t] = ep) so t may now serve writes/reads/leases.
+AckActivated(t, ep) ==
+    /\ migPhase = "published"
+    /\ srcGroup \in Groups
+    /\ ownerGroup = t
+    /\ cpEpoch = ep
+    /\ ~cpOwnerActivated
+    /\ groupAlive[t]
+    /\ groupActive[t]
+    /\ groupEpoch[t] = ep
+    /\ cpOwnerActivated' = TRUE
+    /\ groupAckedEpoch' = [groupAckedEpoch EXCEPT ![t] = ep]
+    /\ migPhase' = "active"
     /\ UNCHANGED <<ownerGroup, cpEpoch, srcGroup, targetGroup, cpFreezeSent,
                    movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
-                   groupReclaimed, groupTerm, groupGroupLSN,
-                   groupPendingWrite, groupOps, groupPendingOutbox,
+                   groupAlive, groupActive, groupReclaimed, reclaimedAtEpoch,
+                   groupTerm, groupGroupLSN, groupCommittedSeq, groupPendingWrite,
+                   groupEpoch, groupOps, groupPendingOutbox,
                    groupRetiredThrough, groupLeases, freezeVars, snapVars,
                    netVars, pubGhostVars, oracleVars>>
 
 \* Step 7 — ReclaimSource:
-\* Reclaim old srcGroup data ONLY after Step 5 publish AND Step 6 destination
-\* activation ack (cpOwnerActivated = TRUE). Returns migPhase to "idle" so
-\* multi-hop moves can proceed cleanly!
+\* Reclaim old srcGroup data ONLY after Step 5 publish AND Step 6b destination
+\* activation ack (cpOwnerActivated = TRUE). Records reclaimedAtEpoch[s] = cpEpoch
+\* so SafeReclaim is evaluated non-vacuously on reachable clean post-reclaim states,
+\* and returns migPhase to "idle" so multi-hop moves can proceed cleanly!
 ReclaimSource ==
     /\ srcGroup \in Groups
     /\ ~groupReclaimed[srcGroup]
@@ -806,7 +903,9 @@ ReclaimSource ==
        \/ (BugEarlyReclaim /\ migPhase \in {"frozen", "dest_ready", "published"})
     /\ LET s == srcGroup
        IN /\ groupReclaimed' = [groupReclaimed EXCEPT ![s] = TRUE]
+          /\ reclaimedAtEpoch' = [reclaimedAtEpoch EXCEPT ![s] = cpEpoch]
           /\ groupActive' = [groupActive EXCEPT ![s] = FALSE]
+          /\ groupAckedEpoch' = [groupAckedEpoch EXCEPT ![s] = 0]
           /\ groupPendingWrite' = [groupPendingWrite EXCEPT ![s] = NoWrite]
           /\ groupOps' = [groupOps EXCEPT ![s] = {}]
           /\ groupPendingOutbox' = [groupPendingOutbox EXCEPT ![s] = {}]
@@ -815,6 +914,7 @@ ReclaimSource ==
           /\ groupFreezeState' = [groupFreezeState EXCEPT ![s] = "none"]
           /\ groupFrozenAt' = [groupFrozenAt EXCEPT ![s] = 0]
           /\ groupFrozenEpoch' = [groupFrozenEpoch EXCEPT ![s] = 0]
+          /\ groupFrozenTerm' = [groupFrozenTerm EXCEPT ![s] = 0]
           /\ IF migPhase = "active"
              THEN /\ srcGroup' = "None"
                   /\ targetGroup' = "None"
@@ -828,10 +928,11 @@ ReclaimSource ==
                    everFrozenAt, netVars, oracleVars>>
 
 -----------------------------------------------------------------------------
-(* Destination Permanent Death & Recovery Paths *)
+(* Destination Permanent Death / Partition & Recovery Paths *)
 
-\* Permanent destination group death at ANY point from Step 1a through Step 5
-\* (including AFTER PublishEpoch BEFORE Step 6 ActivateDest!).
+\* Destination group death or CP partition at ANY point from Step 1a through
+\* Step 6a (including AFTER PublishEpoch and AFTER ActivateDest BEFORE Step 6b
+\* AckActivated!).
 GroupDeath(t) ==
     /\ t \in Groups
     /\ deathsSoFar < MaxDeaths
@@ -844,8 +945,29 @@ GroupDeath(t) ==
     /\ groupAlive' = [groupAlive EXCEPT ![t] = FALSE]
     /\ deathsSoFar' = deathsSoFar + 1
     /\ UNCHANGED <<cpVars, migPhase, movesStarted, coordCrashes, failoversSoFar,
-                   groupActive, groupReclaimed, groupTerm, groupGroupLSN,
+                   groupActive, groupReclaimed, reclaimedAtEpoch, groupTerm, groupGroupLSN,
                    groupCommittedSeq, groupPendingWrite, groupEpoch,
+                   groupAckedEpoch,
+                   groupOps, groupPendingOutbox, groupRetiredThrough, groupLeases,
+                   freezeVars, snapVars, netVars, pubGhostVars, oracleVars>>
+
+\* A published destination that was partitioned from CP (so CP fenced it via
+\* RecoverDeadPublishedDest and bumped cpEpoch > ep) reconnects to the network
+\* while its stale ActivateCmd <<g, ep>> remains in activateCmds.
+\* Proves BOTH:
+\*   1. Clean ActivateDest rejects stale <<g, ep>> strictly via CP epoch check.
+\*   2. Clean GroupLocallyWritable fences an already-activated unacked dest.
+GroupReconnect(g) ==
+    /\ g \in Groups
+    /\ migPhase = "aborting"
+    /\ ~groupAlive[g]
+    /\ g # ownerGroup
+    /\ g # targetGroup
+    /\ \E ep \in 1..MaxEpoch : <<g, ep>> \in activateCmds /\ ep < cpEpoch
+    /\ groupAlive' = [groupAlive EXCEPT ![g] = TRUE]
+    /\ UNCHANGED <<cpVars, coordVars, groupActive, groupReclaimed, reclaimedAtEpoch,
+                   groupTerm, groupGroupLSN, groupCommittedSeq, groupPendingWrite,
+                   groupEpoch, groupAckedEpoch,
                    groupOps, groupPendingOutbox, groupRetiredThrough, groupLeases,
                    freezeVars, snapVars, netVars, pubGhostVars, oracleVars>>
 
@@ -857,7 +979,7 @@ CancelPreFreezeMigration ==
     /\ ownerGroup = srcGroup
     /\ ~groupAlive[targetGroup]
     /\ ~cpFreezeSent
-    /\ groupFreezeState[srcGroup] = "none"
+    /\ ~GroupEffectivelyFrozen(srcGroup)
     /\ migPhase \in {"preparing", "snapshotted", "streaming"}
     /\ srcGroup' = "None"
     /\ targetGroup' = "None"
@@ -927,12 +1049,14 @@ DeliverUnfreezeCmd(g, expEp, newEp) ==
     /\ groupFreezeState[g] = "committed"
     /\ (expEp = groupEpoch[g] \/ BugLateUnfreeze)
     /\ groupEpoch' = [groupEpoch EXCEPT ![g] = IF newEp > @ THEN newEp ELSE @]
+    /\ groupAckedEpoch' = [groupAckedEpoch EXCEPT ![g] = IF newEp > @ THEN newEp ELSE @]
     /\ groupGroupLSN' = [groupGroupLSN EXCEPT ![g] = @ + 1]
     /\ groupFreezeState' = [groupFreezeState EXCEPT ![g] = "none"]
     /\ groupFrozenAt' = [groupFrozenAt EXCEPT ![g] = 0]
     /\ groupFrozenEpoch' = [groupFrozenEpoch EXCEPT ![g] = 0]
+    /\ groupFrozenTerm' = [groupFrozenTerm EXCEPT ![g] = 0]
     /\ UNCHANGED <<cpVars, coordVars, groupAlive, groupActive, groupReclaimed,
-                   groupTerm, groupCommittedSeq, groupPendingWrite,
+                   reclaimedAtEpoch, groupTerm, groupCommittedSeq, groupPendingWrite,
                    groupOps, groupPendingOutbox, groupRetiredThrough, groupLeases,
                    everFrozenAt, snapVars, netVars, pubGhostVars, oracleVars>>
 
@@ -943,7 +1067,7 @@ CompleteAbort ==
     /\ srcGroup \in Groups
     /\ ownerGroup = srcGroup
     /\ targetGroup = "None"
-    /\ groupFreezeState[srcGroup] = "none"
+    /\ ~GroupEffectivelyFrozen(srcGroup)
     /\ groupEpoch[srcGroup] = cpEpoch
     /\ srcGroup' = "None"
     /\ cpFreezeSent' = FALSE
@@ -985,8 +1109,9 @@ ZombiePublish(t, ep) ==
             /\ zombiePubRejected' = TRUE
             /\ UNCHANGED <<cpVars, migPhase, groupAlive, activateCmds, pubGhostVars>>
     /\ UNCHANGED <<movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
-                   groupActive, groupReclaimed, groupTerm, groupGroupLSN,
+                   groupActive, groupReclaimed, reclaimedAtEpoch, groupTerm, groupGroupLSN,
                    groupCommittedSeq, groupPendingWrite, groupEpoch,
+                   groupAckedEpoch,
                    groupOps, groupPendingOutbox, groupRetiredThrough, groupLeases,
                    freezeVars, snapVars, freezeCmds, unfreezeCmds, inFlightPubs, oracleVars>>
 
@@ -1028,30 +1153,36 @@ RetargetInstallSnapshot ==
           /\ groupFrozenEpoch[srcGroup] = cpEpoch
           /\ destSnapInstalled' = [destSnapInstalled EXCEPT ![t] = TRUE]
           /\ destDurableSeq' = [destDurableSeq EXCEPT ![t] = snapSeq]
+          /\ groupActive' = [groupActive EXCEPT ![t] = FALSE]
           /\ groupReclaimed' = [groupReclaimed EXCEPT ![t] = FALSE]
+          /\ reclaimedAtEpoch' = [reclaimedAtEpoch EXCEPT ![t] = 0]
+          /\ groupAckedEpoch' = [groupAckedEpoch EXCEPT ![t] = 0]
           /\ groupOps' = [groupOps EXCEPT ![t] = snapOps]
           /\ groupPendingOutbox' = [groupPendingOutbox EXCEPT ![t] =
                 IF BugLostOutboxIntent THEN {} ELSE snapPendingOutbox]
           /\ groupRetiredThrough' = [groupRetiredThrough EXCEPT ![t] =
                 IF BugLostOutboxRetire THEN 0 ELSE snapRetiredThrough]
-          /\ groupLeases' = [groupLeases EXCEPT ![t] = snapLeases]
+          /\ groupLeases' = [groupLeases EXCEPT ![t] =
+                IF BugDropLeasesOnMove THEN {} ELSE snapLeases]
           /\ groupGroupLSN' = [groupGroupLSN EXCEPT ![t] = @ + 1]
           /\ migPhase' = IF BugRetargetSkipsTail THEN "dest_ready" ELSE "frozen"
           /\ inFlightPubs' = IF BugRetargetSkipsTail
                              THEN inFlightPubs \cup {<<t, cpEpoch>>}
                              ELSE inFlightPubs
     /\ UNCHANGED <<cpVars, movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
-                   groupAlive, groupActive, groupTerm, groupCommittedSeq,
+                   groupAlive, groupTerm, groupCommittedSeq,
                    groupPendingWrite, groupEpoch, freezeVars,
                    snapSeq, snapOps, snapPendingOutbox, snapRetiredThrough, snapLeases,
                    freezeCmds, unfreezeCmds, activateCmds, zombiePubRejected, pubGhostVars, oracleVars>>
 
 -----------------------------------------------------------------------------
-(* Group Primary Failover (With Uncommitted Log Truncation) & Coord Crash *)
+(* Group Primary Failover (With Term Fencing) & Coord Crash *)
 
 \* Group primary failover at groupTerm[g] + 1:
-\*   - Truncates any uncommitted write (groupPendingWrite[g])
-\*   - Truncates any uncommitted freeze (groupFreezeState[g] = "appended")
+\*   - Increments groupTerm[g], making any stale-term uncommitted write
+\*     (groupPendingWrite[g].term < groupTerm'[g]) and any stale-term uncommitted
+\*     freeze (groupFrozenTerm[g] < groupTerm'[g]) rejected on commit and
+\*     overwritable by the new primary!
 \*   - Preserves quorum-committed freeze (unless BugFreezeLostOnFailover!)
 \*   - Advances physical groupGroupLSN[g] (term barrier) without touching PartitionSeq
 GroupFailover(g) ==
@@ -1064,15 +1195,16 @@ GroupFailover(g) ==
     /\ failoversSoFar' = failoversSoFar + 1
     /\ groupTerm' = [groupTerm EXCEPT ![g] = @ + 1]
     /\ groupGroupLSN' = [groupGroupLSN EXCEPT ![g] = @ + 1]
-    /\ groupPendingWrite' = [groupPendingWrite EXCEPT ![g] = NoWrite]
-    /\ IF groupFreezeState[g] = "appended" \/ (BugFreezeLostOnFailover /\ groupFreezeState[g] = "committed")
+    /\ IF BugFreezeLostOnFailover /\ groupFreezeState[g] = "committed"
        THEN /\ groupFreezeState' = [groupFreezeState EXCEPT ![g] = "none"]
             /\ groupFrozenAt' = [groupFrozenAt EXCEPT ![g] = 0]
             /\ groupFrozenEpoch' = [groupFrozenEpoch EXCEPT ![g] = 0]
-       ELSE UNCHANGED <<groupFreezeState, groupFrozenAt, groupFrozenEpoch>>
+            /\ groupFrozenTerm' = [groupFrozenTerm EXCEPT ![g] = 0]
+       ELSE UNCHANGED <<groupFreezeState, groupFrozenAt, groupFrozenEpoch, groupFrozenTerm>>
     /\ UNCHANGED <<cpVars, migPhase, movesStarted, coordCrashes, deathsSoFar,
-                   groupAlive, groupActive, groupReclaimed,
-                   groupCommittedSeq, groupEpoch, groupOps, groupPendingOutbox,
+                   groupAlive, groupActive, groupReclaimed, reclaimedAtEpoch,
+                   groupCommittedSeq, groupPendingWrite, groupEpoch,
+                   groupAckedEpoch, groupOps, groupPendingOutbox,
                    groupRetiredThrough, groupLeases, everFrozenAt,
                    snapVars, netVars, pubGhostVars, oracleVars>>
 
@@ -1110,45 +1242,25 @@ CoordinatorRecover ==
     /\ UNCHANGED <<cpVars, movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
                    groupBaseVars, freezeVars, snapVars, netVars, pubGhostVars, oracleVars>>
 
-\* Quiescent terminal step (only enabled when idle, writable, and no uncommitted
-\* writes or freezes remain). Deadlock freedom guarantees no wedged states!
+\* Quiescent terminal step (only enabled when idle, writable, and no current-term
+\* uncommitted writes or effective freezes remain). Deadlock freedom guarantees no wedged states!
 Done ==
     /\ migPhase = "idle"
     /\ PartitionWritable
-    /\ \A g \in Groups : groupPendingWrite[g] = NoWrite /\ groupFreezeState[g] = "none"
+    /\ \A g \in Groups :
+        /\ (groupPendingWrite[g] = NoWrite \/ groupPendingWrite[g].term < groupTerm[g])
+        /\ ~GroupEffectivelyFrozen(g)
     /\ UNCHANGED vars
 
 -----------------------------------------------------------------------------
 (* Next-State Relation & Specifications *)
-
-ProgressActions ==
-    \/ \E g \in Groups : CommitGroupWrite(g)
-    \/ InstallInitialSnapshot
-    \/ StreamTail
-    \/ SyncTailMetadata
-    \/ SendFreezeCmd
-    \/ \E g \in Groups, ep \in 1..MaxEpoch : DeliverFreezeCmd(g, ep)
-    \/ \E g \in Groups : CommitFreeze(g)
-    \/ ObserveFreeze
-    \/ InstallFrozenTailStep
-    \/ VerifyDestDurable
-    \/ \E t \in Groups : PublishEpoch(t)
-    \/ \E t \in Groups, ep \in 1..MaxEpoch : ActivateDest(t, ep)
-    \/ ReclaimSource
-    \/ CancelPreFreezeMigration
-    \/ AbortPublishEpoch
-    \/ RecoverDeadPublishedDest
-    \/ \E g \in Groups, ep1 \in 1..MaxEpoch, ep2 \in 1..MaxEpoch : DeliverUnfreezeCmd(g, ep1, ep2)
-    \/ CompleteAbort
-    \/ \E t2 \in Groups : RetargetMigration(t2)
-    \/ RetargetInstallSnapshot
-    \/ CoordinatorRecover
 
 Next ==
     \/ \E g \in Groups : AppendWrite(g)
     \/ \E g \in Groups : CommitGroupWrite(g)
     \/ \E g \in Groups : DeliverAndRetireOutbox(g)
     \/ \E g \in Groups : AcquireLease(g)
+    \/ \E g \in Groups, l \in AllLeaseHandles : ReleaseLease(g, l)
     \/ \E g \in Groups, l \in AllLeaseHandles : MutateLease(g, l)
     \/ \E g \in Groups : LinearizableRead(g)
     \/ \E t \in Groups : StartMigration(t)
@@ -1163,8 +1275,10 @@ Next ==
     \/ VerifyDestDurable
     \/ \E t \in Groups : PublishEpoch(t)
     \/ \E t \in Groups, ep \in 1..MaxEpoch : ActivateDest(t, ep)
+    \/ \E t \in Groups, ep \in 1..MaxEpoch : AckActivated(t, ep)
     \/ ReclaimSource
     \/ \E t \in Groups : GroupDeath(t)
+    \/ \E g \in Groups : GroupReconnect(g)
     \/ CancelPreFreezeMigration
     \/ AbortPublishEpoch
     \/ RecoverDeadPublishedDest
@@ -1180,10 +1294,36 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* Per-action weak fairness: every protocol progress action has its own
+\* independent WF_vars constraint (no coarse cross-action disjunction that could
+\* mask starvation of one sub-action when another remains enabled).
+Fairness ==
+    /\ \A g \in Groups : WF_vars(CommitGroupWrite(g))
+    /\ WF_vars(InstallInitialSnapshot)
+    /\ WF_vars(StreamTail)
+    /\ WF_vars(SyncTailMetadata)
+    /\ WF_vars(SendFreezeCmd)
+    /\ \A g \in Groups : WF_vars(\E ep \in 1..MaxEpoch : DeliverFreezeCmd(g, ep))
+    /\ \A g \in Groups : WF_vars(CommitFreeze(g))
+    /\ WF_vars(ObserveFreeze)
+    /\ WF_vars(InstallFrozenTailStep)
+    /\ WF_vars(VerifyDestDurable)
+    /\ \A t \in Groups : WF_vars(PublishEpoch(t))
+    /\ \A t \in Groups : WF_vars(\E ep \in 1..MaxEpoch : ActivateDest(t, ep))
+    /\ \A t \in Groups : WF_vars(\E ep \in 1..MaxEpoch : AckActivated(t, ep))
+    /\ WF_vars(ReclaimSource)
+    /\ WF_vars(CancelPreFreezeMigration)
+    /\ WF_vars(AbortPublishEpoch)
+    /\ WF_vars(RecoverDeadPublishedDest)
+    /\ \A g \in Groups : WF_vars(\E ep1, ep2 \in 1..MaxEpoch : DeliverUnfreezeCmd(g, ep1, ep2))
+    /\ WF_vars(CompleteAbort)
+    /\ WF_vars(RetargetInstallSnapshot)
+    /\ WF_vars(CoordinatorRecover)
+
 LivenessSpec ==
     /\ Init
     /\ [][Next]_vars
-    /\ WF_vars(ProgressActions)
+    /\ Fairness
 
 -----------------------------------------------------------------------------
 (* Safety Invariants *)
@@ -1246,19 +1386,25 @@ NoPublishBeforeDurable ==
         /\ destDurableSeq[ownerGroup] >= publishedFreezeSeq
         /\ publishedDestRetired = publishedSrcRetired
 
-\* Every accepted lease mutation must be for a genuine issued handle, at
+\* Every accepted lease mutation must be for a genuine live handle, at
 \* grantedEpoch <= groupEpoch, on the current authoritative owner at cpEpoch.
 StaleLeaseFenced ==
     ~badLeaseOpObserved
 
+\* Every committed live (unreleased) lease survives live migration and is
+\* durably held by the authoritative owner across cutover, activation, and aborts.
+LiveLeasesPreservedAcrossMove ==
+    \A l \in liveLeases : l \in groupLeases[ownerGroup]
+
 \* Linearizable reads always observe all committed writes (frozen/stale sources
-\* never serve stale reads).
+\* and unacked destinations never serve stale reads).
 LinearizableReadsFresh ==
     ~staleReadObserved
 
 \* At every reachable state (including while a newly published owner is dead
-\* prior to activation), at least one alive, unreclaimed group durably holds
-\* all committed writes, all unretired outbox intents, and globalRetiredThrough.
+\* prior to Step 6b AckActivated), at least one alive, unreclaimed group durably
+\* holds all committed writes, all unretired outbox intents, globalRetiredThrough,
+\* and all live leases.
 SurvivingDurableCopy ==
     \E g \in Groups :
         /\ groupAlive[g]
@@ -1266,27 +1412,39 @@ SurvivingDurableCopy ==
         /\ AllCommittedOps \subseteq groupOps[g]
         /\ (AllCommittedOps \ retiredOps) \subseteq groupPendingOutbox[g]
         /\ groupRetiredThrough[g] = globalRetiredThrough
+        /\ liveLeases \subseteq groupLeases[g]
 
 \* Old source data is never reclaimed while source is still owner or before the
-\* new owner has activated with durable state >= F (protecting dead-published-dest
-\* rollback recovery!).
+\* new owner has completed Step 6b activation ack (cpOwnerActivated = TRUE) and
+\* durably holds all committed state (protecting dead-published-dest rollback!).
+\* Non-vacuous on clean runs: after every clean ReclaimSource,
+\* (groupReclaimed[g] /\ reclaimedAtEpoch[g] = cpEpoch) holds on reachable states.
 SafeReclaim ==
-    (srcGroup \in Groups /\ groupReclaimed[srcGroup]) =>
-        /\ ownerGroup # srcGroup
-        /\ cpOwnerActivated
-        /\ groupActive[ownerGroup]
-        /\ publishedWithFreeze
-        /\ publishedFreezeSeq >= 0
-        /\ destDurableSeq[ownerGroup] >= publishedFreezeSeq
+    \A g \in Groups :
+        (groupReclaimed[g] /\ reclaimedAtEpoch[g] = cpEpoch) =>
+            /\ g # ownerGroup
+            /\ cpOwnerActivated
+            /\ groupActive[ownerGroup]
+            /\ groupAckedEpoch[ownerGroup] = cpEpoch
+            /\ groupAlive[ownerGroup]
+            /\ AllCommittedOps \subseteq groupOps[ownerGroup]
+            /\ (AllCommittedOps \ retiredOps) \subseteq groupPendingOutbox[ownerGroup]
+            /\ groupRetiredThrough[ownerGroup] = globalRetiredThrough
+            /\ liveLeases \subseteq groupLeases[ownerGroup]
+
+\* Witness predicate (for reachability verification): confirms SafeReclaim's
+\* antecedent is genuinely satisfied on reachable clean post-reclaim states.
+SafeReclaimWitnessReached ==
+    \E g \in Groups : groupReclaimed[g] /\ reclaimedAtEpoch[g] = cpEpoch
 
 -----------------------------------------------------------------------------
 (* Liveness Properties *)
 
-\* Whenever any group enters a freeze state, the partition ALWAYS eventually
-\* returns to an unfrozen, alive, writable state (via normal cutover, abort,
-\* dead-published-dest recovery, or retarget).
+\* Whenever any group enters an effective freeze state, the partition ALWAYS
+\* eventually returns to an unfrozen, alive, acked, writable state (via normal
+\* cutover, abort, dead-published-dest recovery, or retarget).
 NoPermanentWedge ==
-    []((\E g \in Groups : groupFreezeState[g] # "none") => <>PartitionWritable)
+    []((\E g \in Groups : GroupEffectivelyFrozen(g)) => <>PartitionWritable)
 
 \* EVERY started migration attempt (initial, canceled, aborted, recovered,
 \* retargeted, or multi-hop) eventually resolves back to idle & writable!
