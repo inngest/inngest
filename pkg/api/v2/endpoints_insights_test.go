@@ -155,20 +155,12 @@ func TestListInsightsTables_RunsTableColumns(t *testing.T) {
 	require.NotEmpty(t, runs.Columns[0].Description)
 }
 
-// QueryInsightsPrompt and ListInsightsEventSchemas have no backing
-// implementation anywhere in this codebase (no NL->SQL capability, no
-// event-schema-catalog concept in pkg/duckdb/insights) -- they stay 501
-// stubs regardless of DuckDB availability.
-func TestInsightsPromptAndEventSchemasStillStubbed(t *testing.T) {
+// ListInsightsEventSchemas has no backing event-schema-catalog implementation
+// in pkg/duckdb/insights and stays a 501 stub regardless of DuckDB availability.
+func TestInsightsEventSchemasStillStubbed(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 	service := NewService(ServiceOptions{DuckDB: db})
-
-	t.Run("QueryInsightsPrompt", func(t *testing.T) {
-		_, err := service.QueryInsightsPrompt(context.Background(), &apiv2.QueryInsightsPromptRequest{Prompt: "top functions by failure rate"})
-		require.Equal(t, codes.Unimplemented, status.Code(err))
-		require.ErrorContains(t, err, "Insights not implemented in OSS")
-	})
 
 	t.Run("ListInsightsEventSchemas", func(t *testing.T) {
 		_, err := service.ListInsightsEventSchemas(context.Background(), &apiv2.ListInsightsEventSchemasRequest{})
