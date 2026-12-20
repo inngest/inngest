@@ -11,9 +11,10 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/consts"
-	"github.com/inngest/inngest/pkg/logger"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/clusterfx"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
+	"github.com/inngest/inngest/pkg/logger"
 	"github.com/urfave/cli/v3"
 )
 
@@ -362,11 +363,17 @@ func nodeCommand() *cli.Command {
 				Sources:  env("IDEM_PEBBLE_CACHE_BYTES"),
 				Usage:    "Shared Pebble cache size in bytes for disk-backed idempotency shards. 0 sizes the cache automatically with a 128 MiB minimum.",
 			},
+			&cli.IntFlag{
+				Name:     "kv-pebble-pool-dbs",
+				Category: catMemoryDisk,
+				Sources:  env("KV_PEBBLE_POOL_DBS"),
+				Usage:    fmt.Sprintf("Number of Pebble DB instances in the node-wide KV pebblepool (0 defaults to %d; range 1..%d).", pebblepool.DefaultKVNumDBs, pebblepool.MaxNumDBs),
+			},
 			&cli.Int64Flag{
 				Name:     "kv-cache-bytes",
 				Category: catMemoryDisk,
 				Sources:  env("KV_CACHE_BYTES"),
-				Usage:    "Shared Pebble cache size in bytes for KV shards and queue cold indexes. 0 sizes the cache automatically with a 1 GiB minimum. Must cover kvReplicas*3*kv-memtable-bytes + queueReplicas*2*queue-cold-index-memtable-bytes + 256 MiB for blocks.",
+				Usage:    "Shared Pebble cache size in bytes for KV shards and queue cold indexes. 0 sizes the cache automatically with a 1 GiB minimum. Must cover kvPoolDBs*4*kv-memtable-bytes + queueReplicas*2*queue-cold-index-memtable-bytes + 256 MiB for blocks.",
 			},
 			&cli.IntFlag{
 				Name:     "kv-memtable-bytes",
@@ -732,6 +739,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 			PebbleMaxConcurrentCompactions:  cmd.Int("pebble-max-concurrent-compactions"),
 			PebbleTargetByteDeletionRate:    cmd.Int("pebble-target-byte-deletion-rate"),
 			IdemPebbleCacheBytes:            cmd.Int64("idem-pebble-cache-bytes"),
+			KVPebblePoolDBs:                 cmd.Int("kv-pebble-pool-dbs"),
 			KVCacheBytes:                    cmd.Int64("kv-cache-bytes"),
 			KVMemTableBytes:                 cmd.Int("kv-memtable-bytes"),
 			QueueColdIndexMemTableBytes:     cmd.Int("queue-cold-index-memtable-bytes"),

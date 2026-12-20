@@ -3,9 +3,11 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -2739,4 +2741,305 @@ func TestKVGroupInstallTailPanicMidWindowDrainsStagedWithZeroTailGap(t *testing.
 	})
 	require.NoError(t, err)
 	require.Equal(t, partition.PartitionSeq(4), retryResp.DurableSeq)
+}
+
+// TestKVGroupStreamingSnapInstallOver64MiB streams 70 MiB (70 chunks x 1 MiB of
+// 4 KiB entries) through InstallPartitionSnapshotChunkWithFollowers + follower
+// StagePartitionSnapshotChunk on real disk-backed pebblepool-kv, proving the
+// old 64 MiB RAM cap is eliminated, SST rotation + digest verification succeed
+// on both primary and follower, and zero temp SST files or pins leak.
+func TestKVGroupStreamingSnapInstallOver64MiB(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+
+	openDiskGroup := func(nodeID string, groupID uint32) (*KVGroup, *pebblepool.Pool, string) {
+		dir := t.TempDir()
+		poolDir := filepath.Join(dir, "kvpool")
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:                poolDir,
+			FS:                 vfs.Default,
+			Class:              pebblepool.ClassKV,
+			NumDBs:             1,
+			MemTableBytes:      4 << 20,
+			DisableAutoReclaim: true,
+			Clock:              clk,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = pool.Close() })
+
+		wfs := sim.NewSimFS(sim.NewRand(uint64(groupID*31 + 17)))
+		w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = w.Close() })
+		wc := wal.NewNodeWALCoordinator(w, clk)
+		t.Cleanup(func() { _ = wc.Close() })
+
+		g, err := OpenKVGroup(KVGroupConfig{
+			GroupID:          groupID,
+			NodeID:           nodeID,
+			Clock:            clk,
+			WALCoord:         wc,
+			WAL:              w,
+			PebbleDB:         pool.DBForGroup(groupID),
+			PebbleFS:         vfs.Default,
+			SnapshotDir:      filepath.Join(dir, fmt.Sprintf("shard-%d", groupID), "kv"),
+			MetaFS:           sim.NewSimFS(sim.NewRand(uint64(groupID*31 + 29))),
+			DeferEngineApply: false,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = g.Close() })
+		return g, pool, poolDir
+	}
+
+	const (
+		groupID       uint32                 = 201
+		partID        partition.PartitionID  = 42
+		snapID        uint64                 = 777
+		snapSeq       partition.PartitionSeq = 500
+		numChunks                            = 70
+		entriesPerChk                        = 256 // 256 * 4 KiB = 1 MiB per chunk -> 70 MiB total (> 64 MiB)
+		valSize                              = 4096
+	)
+
+	primary, primaryPool, primaryPoolDir := openDiskGroup("n1", groupID)
+	follower, followerPool, followerPoolDir := openDiskGroup("n2", groupID)
+
+	expectedDigest := newPartSnapDigestState()
+	valBase := bytes.Repeat([]byte("S"), valSize)
+
+	for ch := 0; ch < numChunks; ch++ {
+		entries := make([]PartSnapEntry, entriesPerChk)
+		for i := 0; i < entriesPerChk; i++ {
+			globalIdx := ch*entriesPerChk + i
+			k := []byte(fmt.Sprintf("stream-k-%07d", globalIdx))
+			v := make([]byte, valSize)
+			copy(v, valBase)
+			binary.BigEndian.PutUint64(v[:8], uint64(globalIdx))
+			entries[i] = PartSnapEntry{Key: k, Value: v}
+			expectedDigest.add(k, v)
+		}
+
+		req := PartSnapInstallReq{
+			GroupID:       groupID,
+			PartitionID:   partID,
+			ExpectedEpoch: 1,
+			SnapID:        snapID,
+			SnapSeq:       snapSeq,
+			Entries:       entries,
+			Final:         ch == numChunks-1,
+			TargetGen:     1,
+		}
+
+		resp, err := primary.InstallPartitionSnapshotChunkWithFollowers(ctx, req, func(fctx context.Context, freq PartSnapInstallReq) error {
+			_, ferr := follower.StagePartitionSnapshotChunk(fctx, freq)
+			return ferr
+		})
+		require.NoError(t, err, "chunk %d failed", ch)
+
+		// Exercise O(1)-RAM idempotent retry on a mid-stream chunk.
+		if ch == numChunks/2 {
+			retryResp, retryErr := primary.InstallPartitionSnapshotChunkWithFollowers(ctx, req, func(fctx context.Context, freq PartSnapInstallReq) error {
+				_, ferr := follower.StagePartitionSnapshotChunk(fctx, freq)
+				return ferr
+			})
+			require.NoError(t, retryErr, "idempotent mid-stream retry on chunk %d failed", ch)
+			require.False(t, retryResp.SnapInstalled)
+		}
+
+		if req.Final {
+			require.True(t, resp.SnapInstalled)
+			require.Equal(t, snapSeq, resp.DurableSeq)
+		} else {
+			require.False(t, resp.SnapInstalled)
+		}
+	}
+
+	wantDigest := expectedDigest.finalize()
+	for _, tc := range []struct {
+		name    string
+		g       *KVGroup
+		pool    *pebblepool.Pool
+		poolDir string
+	}{
+		{"primary", primary, primaryPool, primaryPoolDir},
+		{"follower", follower, followerPool, followerPoolDir},
+	} {
+		p := tc.g.partition(partID)
+		require.NotNil(t, p, "%s missing staged partition", tc.name)
+		meta := p.rawEng.Meta()
+		require.Equal(t, pebblepool.StateStaging, meta.State, "%s state", tc.name)
+		require.Equal(t, uint64(snapSeq), meta.AppliedPartitionSeq, "%s seq", tc.name)
+		require.Equal(t, wantDigest, meta.SnapDigest, "%s SnapDigest mismatch", tc.name)
+
+		// Spot-check first, middle, across-64MiB-SST-boundary, and last keys.
+		for _, idx := range []int{0, 1, 8960, 16383, 16384, numChunks*entriesPerChk - 1} {
+			k := []byte(fmt.Sprintf("stream-k-%07d", idx))
+			got, found, err := p.pebbleHandle.Get(k)
+			require.NoError(t, err, "%s get key %d", tc.name, idx)
+			require.True(t, found, "%s missing key %d", tc.name, idx)
+			require.Len(t, got, valSize, "%s key %d value len", tc.name, idx)
+			require.Equal(t, uint64(idx), binary.BigEndian.Uint64(got[:8]), "%s key %d value prefix", tc.name, idx)
+		}
+
+		// Verify zero leaked temp SST files in ingest-tmp.
+		tmpDir := filepath.Join(tc.poolDir, "db-0", "ingest-tmp")
+		dirEntries, readErr := os.ReadDir(tmpDir)
+		if readErr != nil {
+			require.True(t, os.IsNotExist(readErr), "%s read ingest-tmp: %v", tc.name, readErr)
+		} else {
+			require.Empty(t, dirEntries, "%s leaked temp SST files in ingest-tmp", tc.name)
+		}
+
+		// Verify zero leaked incarnation pins.
+		require.Equal(t, int64(0), tc.pool.DBForGroup(groupID).PinnedCount(), "%s leaked incarnation pin", tc.name)
+	}
+}
+
+// TestKVGroupReadSnapSessionReplacesPriorSamePartition verifies that opening
+// 100 consecutive ReadPartitionSnapshotChunk(SnapID: 0) sessions on the same
+// PartitionID without finishing any of them replaces and closes the prior
+// session cleanly: 0 cap errors, active sessions <= 1, PinnedCount() <= 1, and
+// PinnedCount() drops to 0 on Close().
+func TestKVGroupReadSnapSessionReplacesPriorSamePartition(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+
+	dir := t.TempDir()
+	pool, err := pebblepool.Open(pebblepool.PoolConfig{
+		Dir:                filepath.Join(dir, "kvpool"),
+		FS:                 vfs.Default,
+		Class:              pebblepool.ClassKV,
+		NumDBs:             1,
+		MemTableBytes:      1 << 20,
+		DisableAutoReclaim: true,
+		Clock:              clk,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pool.Close() })
+
+	const (
+		groupID uint32                = 210
+		partID  partition.PartitionID = 7
+	)
+	db := pool.DBForGroup(groupID)
+
+	wfs := sim.NewSimFS(sim.NewRand(21001))
+	w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+	wc := wal.NewNodeWALCoordinator(w, clk)
+	t.Cleanup(func() { _ = wc.Close() })
+
+	g, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          groupID,
+		NodeID:           "n1",
+		Clock:            clk,
+		WALCoord:         wc,
+		WAL:              w,
+		PebbleDB:         db,
+		PebbleFS:         vfs.Default,
+		SnapshotDir:      filepath.Join(dir, "shard-210", "kv"),
+		MetaFS:           sim.NewSimFS(sim.NewRand(21002)),
+		DeferEngineApply: false,
+	})
+	require.NoError(t, err)
+	require.NoError(t, g.SyncPartitionsFromTable(makeKVGroupTestTable(groupID, partID)))
+
+	// Write 10 keys so a small MaxBytes leaves every SnapID=0 read unfinished.
+	p := g.partition(partID)
+	require.NotNil(t, p)
+	for i := 0; i < 10; i++ {
+		k := makeDirKey(t, 77, kvstore.KindValue, "ns", "dir", fmt.Sprintf("k-%02d", i))
+		_, setErr := p.tbl.Set(ctx, kvstore.SetReq{
+			Key:   k,
+			Value: bytes.Repeat([]byte{byte('a' + i)}, 256),
+			TTL:   time.Hour,
+		})
+		require.NoError(t, setErr)
+	}
+
+	var prevSnapID uint64
+	for i := 0; i < 100; i++ {
+		resp, readErr := g.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+			GroupID:        groupID,
+			PartitionID:    partID,
+			OwnershipEpoch: 1,
+			SnapID:         0,
+			MaxBytes:       128,
+		})
+		require.NoError(t, readErr, "iteration %d failed", i)
+		require.False(t, resp.Done, "iteration %d should leave session open", i)
+		require.NotZero(t, resp.SnapID)
+		require.NotEqual(t, prevSnapID, resp.SnapID)
+		prevSnapID = resp.SnapID
+
+		g.partMigMu.Lock()
+		activeSessions := len(g.partSnapReads)
+		g.partMigMu.Unlock()
+		require.LessOrEqual(t, activeSessions, 1, "active read sessions leaked at iter %d", i)
+		require.LessOrEqual(t, db.PinnedCount(), int64(1), "pebblepool PinnedCount leaked at iter %d", i)
+	}
+
+	require.NoError(t, g.Close())
+	require.Equal(t, int64(0), db.PinnedCount(), "PinnedCount must drop to 0 after Close")
+}
+
+// TestNodeDefaultKVPebblePoolDBsIsFour verifies that a disk-backed Node with
+// KVPebblePoolDBs == 0 defaults to pebblepool.DefaultKVNumDBs (4) and opens
+// db-0..db-3 on disk.
+func TestNodeDefaultKVPebblePoolDBsIsFour(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	dataDir := t.TempDir()
+
+	node, err := NewNode(NodeConfig{
+		NodeID:          "n-default-4dbs",
+		Addr:            "n-default-4dbs:9000",
+		AZ:              "az-a",
+		BootID:          "boot-1",
+		DataDir:         dataDir,
+		Clock:           clk,
+		KeyTTL:          time.Hour,
+		ClaimTTL:        time.Hour,
+		KVUseMemEngine:  false,
+		KVPebblePoolDBs: 0, // zero must default to pebblepool.DefaultKVNumDBs (4)
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = node.Close() })
+
+	tbl := NewTable()
+	tbl.Version = 1
+	tbl.RF = 1
+	tbl.Nodes["n-default-4dbs"] = NodeRow{
+		ID:     "n-default-4dbs",
+		Addr:   "n-default-4dbs:9000",
+		BootID: "boot-1",
+	}
+	tbl.Shards[1] = ShardRow{
+		ShardID:          1,
+		Kind:             ShardKindKV,
+		Primary:          "n-default-4dbs",
+		PrimaryBootID:    "boot-1",
+		Replicas:         []string{"n-default-4dbs"},
+		InSync:           []string{"n-default-4dbs"},
+		Term:             1,
+		MinCommittedTerm: 1,
+		Epoch:            1,
+	}
+	tbl.KVShardIDs = []uint32{1}
+
+	appendTermOneBarriers(t, node, 1)
+	require.NoError(t, node.ReconcileTable(ctx, tbl))
+
+	require.NotNil(t, node.kvPool)
+	require.Equal(t, pebblepool.DefaultKVNumDBs, node.kvPool.NumDBs())
+	require.Equal(t, 4, node.kvPool.NumDBs())
+
+	for i := 0; i < 4; i++ {
+		st, statErr := os.Stat(filepath.Join(dataDir, "kvpool", fmt.Sprintf("db-%d", i)))
+		require.NoError(t, statErr, "expected kvpool/db-%d to exist", i)
+		require.True(t, st.IsDir())
+	}
+	_, err = os.Stat(filepath.Join(dataDir, "kvpool", "db-4"))
+	require.True(t, os.IsNotExist(err), "kvpool/db-4 should not exist when NumDBs=4")
 }

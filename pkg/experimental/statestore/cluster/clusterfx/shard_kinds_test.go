@@ -6,12 +6,12 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/stretchr/testify/require"
 )
 
-const kvReplicaMemTableBytes = int64(kvpebble.DefaultMemTableStopWritesThreshold * cluster.DefaultKVMemTableBytes)
+const kvPoolDBMemTableBytes = int64(pebblepool.KVMemTableStopWritesThreshold * cluster.DefaultKVMemTableBytes)
 
 func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	cfg := Config{
@@ -44,13 +44,16 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 
 	cfg.Tuning.KVCacheBytes = 0
 	cfg.KVShardCount = 24
-	minCache := cluster.DefaultMinKVBlockCacheBytes + int64(cfg.KVShardCount)*kvReplicaMemTableBytes
+	minCache := cluster.DefaultMinKVBlockCacheBytes + int64(pebblepool.DefaultKVNumDBs)*kvPoolDBMemTableBytes
 	require.NoError(t, cfg.Validate())
 	require.GreaterOrEqual(t, cfg.withDefaults().Tuning.KVCacheBytes, minCache)
-	// half the node memory is below the minimum for all 24 replicas.
+	// When node memory is small enough that role-ratio share is below the
+	// pool floor, auto-sizing clamps up to minCache (with 8 DBs * 4 * 32 MiB + 256 MiB = 1280 MiB).
 	tightKV := cfg
-	tightKV.Admission.NodeMemoryTotalBytes = 4 << 30
-	require.Equal(t, minCache, tightKV.withDefaults().Tuning.KVCacheBytes)
+	tightKV.Tuning.KVPebblePoolDBs = pebblepool.MaxNumDBs
+	tightKV.Admission.NodeMemoryTotalBytes = 2 << 30
+	minCache8 := cluster.DefaultMinKVBlockCacheBytes + int64(pebblepool.MaxNumDBs)*kvPoolDBMemTableBytes
+	require.Equal(t, minCache8, tightKV.withDefaults().Tuning.KVCacheBytes)
 
 	cfg.Tuning.KVCacheBytes = minCache - 1
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
@@ -58,14 +61,17 @@ func TestConfigValidateRejectsUnknownShardKind(t *testing.T) {
 	cfg.Tuning.KVCacheBytes = minCache
 	require.NoError(t, cfg.Validate())
 
-	// a KV-only node must budget for all 24 shards because the other nodes
-	// can refuse KV shards.  2 GiB fits the 16 replicas on a shared node.
+	// With KVPebblePoolDBs=8 and 64 MiB memtables, 2 GiB is below the 2304 MiB floor.
+	cfg.Tuning.KVPebblePoolDBs = pebblepool.MaxNumDBs
+	cfg.Tuning.KVMemTableBytes = 64 << 20
 	cfg.Tuning.KVCacheBytes = 2 << 30
 	cfg.BootstrapExpect = 3
 	cfg.Join = []string{"127.0.0.1:9001"}
 	cfg.ReplicationFactor = 2
 	require.ErrorContains(t, cfg.Validate(), "kv cache")
 
+	cfg.Tuning.KVPebblePoolDBs = 0
+	cfg.Tuning.KVMemTableBytes = 0
 	cfg.ShardKinds = 0
 	require.NoError(t, cfg.Validate())
 	cfg.ShardKinds = allShardKindSet

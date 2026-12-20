@@ -546,7 +546,7 @@ func TestKVNodeHardeningOrphanShardWALCleanup(t *testing.T) {
 			KeyTTL:                  time.Hour,
 			ClaimTTL:                time.Hour,
 			KVUseMemEngine:          false,
-			KVCacheBytes:            64 << 20,
+			KVCacheBytes:            96 << 20,
 			KVMemTableBytes:         4 << 20,
 			KVMinBlockCacheBytes:    8 << 20,
 			KVCommitPersistInterval: 20 * time.Millisecond,

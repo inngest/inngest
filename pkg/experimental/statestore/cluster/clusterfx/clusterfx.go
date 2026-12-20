@@ -28,6 +28,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/admin"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/raftcoord"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -82,7 +83,7 @@ const (
 	// queueBulkHandlerHeadroom reserves 512 bulk transport handler slots above
 	// ClaimWorkLimit so parked ClaimWork long-polls cannot starve snapshots,
 	// catchup chunks, or KV/queue bulk reads (total >= ClaimWorkLimit + 512).
-	queueBulkHandlerHeadroom      = 512
+	queueBulkHandlerHeadroom = 512
 
 	// Mixed 4-engine baseline Pebble cache budgets for joining nodes whose shard
 	// counts are not known at startup (25% Run + 15% Queue + 5% Finalize + 8% KV
@@ -207,6 +208,7 @@ type TuningConfig struct {
 	PebbleMaxConcurrentCompactions  int
 	PebbleTargetByteDeletionRate    int
 	IdemPebbleCacheBytes            int64
+	KVPebblePoolDBs                 int
 	KVCacheBytes                    int64
 	KVMemTableBytes                 int
 	KVUseMemEngine                  bool
@@ -256,9 +258,9 @@ type TuningConfig struct {
 	// replacement and 2-voter quorum recovery.
 	DisableAutoVoterReplace bool
 	InMemoryRaft            bool
-	EngineOpts                  []engine.Option
-	TuneRaft                    func(*raft.Config)
-	SkipDrain                   bool
+	EngineOpts              []engine.Option
+	TuneRaft                func(*raft.Config)
+	SkipDrain               bool
 }
 
 // Config configures one State Store cluster node.
@@ -466,6 +468,9 @@ func (c Config) Validate() error {
 	if c.KVShardCount < 0 {
 		return fmt.Errorf("clusterfx: KVShardCount must be >= 0, got %d", c.KVShardCount)
 	}
+	if c.Tuning.KVPebblePoolDBs < 0 || c.Tuning.KVPebblePoolDBs > pebblepool.MaxNumDBs {
+		return fmt.Errorf("clusterfx: KVPebblePoolDBs must be in [0, %d] (got %d): %w", pebblepool.MaxNumDBs, c.Tuning.KVPebblePoolDBs, statestore.ErrInvalidArg)
+	}
 	if c.Tuning.KVCacheBytes < 0 {
 		return fmt.Errorf("clusterfx: KVCacheBytes must be >= 0, got %d", c.Tuning.KVCacheBytes)
 	}
@@ -584,14 +589,14 @@ func (c Config) Validate() error {
 			}
 		}
 	}
-	var kvReplicas, queueReplicas int
-	if c.KVShardCount > 0 && !c.Tuning.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
-		kvReplicas = c.estimateKVReplicasPerNode()
+	var kvDBs, queueReplicas int
+	if (c.KVShardCount > 0 || !c.hasBootstrapShards()) && !c.Tuning.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
+		kvDBs = c.effectiveKVPebblePoolDBs()
 	}
 	if c.QueueShardCount > 0 && !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
 		queueReplicas = c.estimateQueueReplicasPerNode()
 	}
-	if kvReplicas > 0 || queueReplicas > 0 {
+	if kvDBs > 0 || queueReplicas > 0 {
 		cacheBytes, err := c.resolvedKVCacheBytes()
 		if err != nil {
 			return fmt.Errorf("clusterfx: %w", err)
@@ -607,7 +612,7 @@ func (c Config) Validate() error {
 		if err := cluster.ValidateSharedPebbleCacheBudget(
 			cacheBytes,
 			cluster.DefaultMinKVBlockCacheBytes,
-			kvReplicas,
+			kvDBs,
 			int64(kvMemTableBytes),
 			queueReplicas,
 			int64(queueMemTableBytes),
@@ -805,6 +810,13 @@ func (c Config) estimateReplicasPerNode(shardCount int) int {
 	return est
 }
 
+func (c Config) effectiveKVPebblePoolDBs() int {
+	if c.Tuning.KVPebblePoolDBs > 0 {
+		return c.Tuning.KVPebblePoolDBs
+	}
+	return pebblepool.DefaultKVNumDBs
+}
+
 func (c Config) estimateKVReplicasPerNode() int {
 	return c.estimateReplicasPerNode(c.KVShardCount)
 }
@@ -949,14 +961,14 @@ func (c Config) resolvedKVCacheBytes() (int64, error) {
 			}
 		}
 	}
-	var kvReplicas, queueReplicas int
-	if c.KVShardCount > 0 && kvPebbleEnabled {
-		kvReplicas = c.estimateKVReplicasPerNode()
+	var kvDBs, queueReplicas int
+	if (c.KVShardCount > 0 || !c.hasBootstrapShards()) && kvPebbleEnabled {
+		kvDBs = c.effectiveKVPebblePoolDBs()
 	}
 	if c.QueueShardCount > 0 && queuePebbleEnabled {
 		queueReplicas = c.estimateQueueReplicasPerNode()
 	}
-	if kvReplicas == 0 && queueReplicas == 0 {
+	if kvDBs == 0 && queueReplicas == 0 {
 		return base, nil
 	}
 	kvMemTableBytes := c.Tuning.KVMemTableBytes
@@ -969,7 +981,7 @@ func (c Config) resolvedKVCacheBytes() (int64, error) {
 	}
 	req, err := cluster.RequiredSharedPebbleCacheBytes(
 		cluster.DefaultMinKVBlockCacheBytes,
-		kvReplicas,
+		kvDBs,
 		int64(kvMemTableBytes),
 		queueReplicas,
 		int64(queueMemTableBytes),
@@ -1655,27 +1667,27 @@ func (s *Store) startLocked(ctx context.Context) error {
 			raftBootstrapExpect = cfg.BootstrapExpect
 		}
 		rcfg := raftcoord.Config{
-			ID:                cfg.NodeID,
-			Addr:              advertiseAddr,
-			RaftAddr:          cfg.RaftAddr,
-			RaftAdvertiseAddr: cfg.RaftAdvertiseAddr,
-			Peers:             peers,
-			NoBootstrap:       cfg.NoBootstrap,
-			Join:              cfg.Join,
-			BootstrapExpect:   raftBootstrapExpect,
-			DNSResolver:       cfg.Tuning.DNSResolver,
-			Transport:         tr,
-			DiscoveryInterval: cfg.Tuning.DiscoveryInterval,
-			DiscoveryTimeout:  cfg.Tuning.DiscoveryTimeout,
-			DataDir:           filepath.Join(cfg.DataDir, "raft"),
-			InMemory:          cfg.Tuning.InMemoryRaft,
-			Clock:             cfg.Clock,
-			LeaseTTL:          cfg.Tuning.LeaseTTL,
-			MaxDrift:          cfg.Tuning.MaxDrift,
-			TLSConfig:         cfg.Security.TLSConfig,
-			RaftServerTLS:     cmp.Or(cfg.Security.RaftServerTLS, cfg.Security.ServerTLS, cfg.Security.TLSConfig),
-			RaftClientTLS:     cmp.Or(cfg.Security.RaftClientTLS, cfg.Security.ClientTLS, cfg.Security.TLSConfig),
-			LoopbackOnly:      cfg.Security.LoopbackOnly,
+			ID:                      cfg.NodeID,
+			Addr:                    advertiseAddr,
+			RaftAddr:                cfg.RaftAddr,
+			RaftAdvertiseAddr:       cfg.RaftAdvertiseAddr,
+			Peers:                   peers,
+			NoBootstrap:             cfg.NoBootstrap,
+			Join:                    cfg.Join,
+			BootstrapExpect:         raftBootstrapExpect,
+			DNSResolver:             cfg.Tuning.DNSResolver,
+			Transport:               tr,
+			DiscoveryInterval:       cfg.Tuning.DiscoveryInterval,
+			DiscoveryTimeout:        cfg.Tuning.DiscoveryTimeout,
+			DataDir:                 filepath.Join(cfg.DataDir, "raft"),
+			InMemory:                cfg.Tuning.InMemoryRaft,
+			Clock:                   cfg.Clock,
+			LeaseTTL:                cfg.Tuning.LeaseTTL,
+			MaxDrift:                cfg.Tuning.MaxDrift,
+			TLSConfig:               cfg.Security.TLSConfig,
+			RaftServerTLS:           cmp.Or(cfg.Security.RaftServerTLS, cfg.Security.ServerTLS, cfg.Security.TLSConfig),
+			RaftClientTLS:           cmp.Or(cfg.Security.RaftClientTLS, cfg.Security.ClientTLS, cfg.Security.TLSConfig),
+			LoopbackOnly:            cfg.Security.LoopbackOnly,
 			Logger:                  s.logr.With("component", "raft"),
 			MetricsInterval:         cfg.Observability.MetricsInterval,
 			VoterReplaceAfter:       cfg.Tuning.VoterReplaceAfter,
@@ -1797,6 +1809,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		PebbleTargetByteDeletionRate:    cfg.Tuning.PebbleTargetByteDeletionRate,
 		IdemPebbleCacheBytes:            cfg.Tuning.IdemPebbleCacheBytes,
 		KVUseMemEngine:                  cfg.Tuning.KVUseMemEngine,
+		KVPebblePoolDBs:                 cfg.Tuning.KVPebblePoolDBs,
 		KVCacheBytes:                    cfg.Tuning.KVCacheBytes,
 		KVMemTableBytes:                 cfg.Tuning.KVMemTableBytes,
 		QueueUseMemCold:                 cfg.Tuning.QueueUseMemCold,

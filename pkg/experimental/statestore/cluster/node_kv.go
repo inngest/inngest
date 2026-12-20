@@ -131,7 +131,7 @@ func (c NodeConfig) validateKVConfig() error {
 
 func (c NodeConfig) withKVDefaults() NodeConfig {
 	if c.KVPebblePoolDBs == 0 {
-		c.KVPebblePoolDBs = pebblepool.MinNumDBs
+		c.KVPebblePoolDBs = pebblepool.DefaultKVNumDBs
 	}
 	if c.KVCacheBytes == 0 {
 		c.KVCacheBytes = DefaultKVCacheBytes
@@ -197,7 +197,7 @@ func (n *Node) openKVPool() error {
 		}
 		numDBs := n.cfg.KVPebblePoolDBs
 		if numDBs <= 0 {
-			numDBs = pebblepool.MinNumDBs
+			numDBs = pebblepool.DefaultKVNumDBs
 		}
 		sharedCache := n.getOrCreateKVCache()
 		pool, err := pebblepool.Open(pebblepool.PoolConfig{

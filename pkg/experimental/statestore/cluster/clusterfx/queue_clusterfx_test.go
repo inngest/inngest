@@ -11,6 +11,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/logger"
@@ -82,7 +83,7 @@ func TestConfigValidateQueueAndSharedPebbleCache(t *testing.T) {
 		// replicas fit alone but cannot share the cache with both KV replicas.
 		cfg := base()
 		cfg.KVShardCount = 2
-		cfg.Tuning.KVCacheBytes = cluster.DefaultMinKVBlockCacheBytes + int64(cfg.KVShardCount)*kvReplicaMemTableBytes
+		cfg.Tuning.KVCacheBytes = cluster.DefaultMinKVBlockCacheBytes + int64(pebblepool.DefaultKVNumDBs)*kvPoolDBMemTableBytes
 		cfg.QueueShardCount = 0
 		require.NoError(t, cfg.Validate(), "KV alone should fit")
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/stretchr/testify/require"
@@ -419,9 +420,10 @@ func TestClusterFX_DefaultFourEngine256ShardsOn64GiBPasses(t *testing.T) {
 		require.GreaterOrEqual(t, plan.PerShardStagingMaxBytes, cluster.MinPerShardStagingBytes)
 		require.LessOrEqual(t, int64(256)*plan.PerShardQueueFinalizePoolBytes, plan.NodeQueueFinalizeBudgetBytes)
 
-		// Default zero Pebble caches auto-size to exact required memtable + block cache floors.
+		// Default zero Pebble caches auto-size to exact required memtable + block cache floors
+		// (using pebblepool-kv's DefaultKVNumDBs * KVMemTableStopWritesThreshold = 4 * 4).
 		def := cfg.withDefaults()
-		wantKVCache := int64(256)*3*int64(cluster.DefaultKVMemTableBytes) +
+		wantKVCache := int64(pebblepool.DefaultKVNumDBs)*int64(pebblepool.KVMemTableStopWritesThreshold)*int64(cluster.DefaultKVMemTableBytes) +
 			int64(256)*2*int64(cluster.DefaultQueueColdIndexMemTableBytes) +
 			cluster.DefaultMinKVBlockCacheBytes
 		wantIdemCache := int64(256)*2*cluster.DefaultIdemPebbleMemTableBytes +
@@ -561,7 +563,7 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 				require.NoError(t, cluster.ValidateSharedPebbleCacheBudget(
 					def.Tuning.KVCacheBytes,
 					cluster.DefaultMinKVBlockCacheBytes,
-					50,
+					pebblepool.DefaultKVNumDBs,
 					int64(cluster.DefaultKVMemTableBytes),
 					0,
 					0,
@@ -569,7 +571,7 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 				require.NoError(t, cluster.ValidateSharedPebbleCacheBudget(
 					def.Tuning.KVCacheBytes,
 					cluster.DefaultMinKVBlockCacheBytes,
-					45,
+					pebblepool.MaxNumDBs,
 					int64(cluster.DefaultKVMemTableBytes),
 					45,
 					int64(cluster.DefaultQueueColdIndexMemTableBytes),
@@ -652,6 +654,7 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 	})
 
 	t.Run("explicit_small_caches_on_joining_node_are_honored", func(t *testing.T) {
+		// 4 default KV pool DBs * 4 * 32 MiB + 256 MiB min block cache = 768 MiB floor.
 		cfg := Config{
 			NodeID:   "join-explicit",
 			BindAddr: "127.0.0.1:0",
@@ -663,7 +666,7 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 				NodeMemoryTotalBytes: 64 << 30,
 			},
 			Tuning: TuningConfig{
-				KVCacheBytes:         512 << 20,
+				KVCacheBytes:         768 << 20,
 				IdemPebbleCacheBytes: 64 << 20,
 			},
 		}
@@ -673,12 +676,108 @@ func TestClusterFX_JoiningNodePebbleCacheSizing(t *testing.T) {
 		require.NoError(t, err)
 		idemResolved, err := cfg.resolvedIdemPebbleCacheBytes()
 		require.NoError(t, err)
-		require.Equal(t, int64(512<<20), kvResolved)
+		require.Equal(t, int64(768<<20), kvResolved)
 		require.Equal(t, int64(64<<20), idemResolved)
 
 		def := cfg.withDefaults()
-		require.Equal(t, int64(512<<20), def.Tuning.KVCacheBytes)
+		require.Equal(t, int64(768<<20), def.Tuning.KVCacheBytes)
 		require.Equal(t, int64(64<<20), def.Tuning.IdemPebbleCacheBytes)
+
+		// Undersized explicit KVCacheBytes on a KV-accepting joining node is rejected.
+		tooSmall := cfg
+		tooSmall.Tuning.KVCacheBytes = (768 << 20) - 1
+		require.ErrorIs(t, tooSmall.Validate(), statestore.ErrInvalidArg)
+	})
+
+	t.Run("kv_pebble_pool_4_and_8_dbs_64MiB_memtables_and_joining_node", func(t *testing.T) {
+		const (
+			MiB = int64(1 << 20)
+			GiB = int64(1 << 30)
+		)
+		// 1) KVPebblePoolDBs=4, KVMemTableBytes=64 MiB -> required = 4*4*64 + 256 = 1280 MiB.
+		cfg4 := Config{
+			NodeID:            "kv-pool-4",
+			BindAddr:          "127.0.0.1:0",
+			RaftAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindKV),
+			KVShardCount:      4,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 4 * GiB,
+			},
+			Tuning: TuningConfig{
+				KVPebblePoolDBs: 4,
+				KVMemTableBytes: int(64 * MiB),
+			},
+		}
+		require.NoError(t, cfg4.Validate())
+		def4 := cfg4.withDefaults()
+		require.GreaterOrEqual(t, def4.Tuning.KVCacheBytes, 1280*MiB)
+		require.NoError(t, def4.Validate())
+
+		cfg4Bad := cfg4
+		cfg4Bad.Tuning.KVCacheBytes = 1280*MiB - 1
+		require.ErrorIs(t, cfg4Bad.Validate(), statestore.ErrInvalidArg)
+		cfg4Exact := cfg4
+		cfg4Exact.Tuning.KVCacheBytes = 1280 * MiB
+		require.NoError(t, cfg4Exact.Validate())
+
+		// 2) KVPebblePoolDBs=8, KVMemTableBytes=64 MiB -> required = 8*4*64 + 256 = 2304 MiB.
+		cfg8 := Config{
+			NodeID:            "kv-pool-8",
+			BindAddr:          "127.0.0.1:0",
+			RaftAddr:          "127.0.0.1:0",
+			DataDir:           t.TempDir(),
+			ShardKinds:        cluster.NewShardKindSet(cluster.ShardKindKV),
+			KVShardCount:      4,
+			ReplicationFactor: 1,
+			KeyTTL:            24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 8 * GiB,
+			},
+			Tuning: TuningConfig{
+				KVPebblePoolDBs: 8,
+				KVMemTableBytes: int(64 * MiB),
+			},
+		}
+		require.NoError(t, cfg8.Validate())
+		def8 := cfg8.withDefaults()
+		require.GreaterOrEqual(t, def8.Tuning.KVCacheBytes, 2304*MiB)
+		require.NoError(t, def8.Validate())
+
+		cfg8Bad := cfg8
+		cfg8Bad.Tuning.KVCacheBytes = 2304*MiB - 1
+		require.ErrorIs(t, cfg8Bad.Validate(), statestore.ErrInvalidArg)
+		cfg8Exact := cfg8
+		cfg8Exact.Tuning.KVCacheBytes = 2304 * MiB
+		require.NoError(t, cfg8Exact.Validate())
+
+		// 3) Joining node (!hasBootstrapShards) accepting KV with KVPebblePoolDBs=0 (->4)
+		// and KVMemTableBytes=64 MiB must auto-size >= 1280 MiB and reject 1 GiB.
+		join64 := Config{
+			NodeID:      "kv-join-64",
+			BindAddr:    "127.0.0.1:0",
+			RaftAddr:    "127.0.0.1:0",
+			DataDir:     t.TempDir(),
+			NoBootstrap: true,
+			KeyTTL:      24 * time.Hour,
+			Admission: AdmissionConfig{
+				NodeMemoryTotalBytes: 8 * GiB, // 8% of 8 GiB = 640 MiB < 1280 MiB floor
+			},
+			Tuning: TuningConfig{
+				KVMemTableBytes: int(64 * MiB),
+			},
+		}
+		require.NoError(t, join64.Validate())
+		joinDef := join64.withDefaults()
+		require.Equal(t, 1280*MiB, joinDef.Tuning.KVCacheBytes)
+		require.NoError(t, joinDef.Validate())
+
+		joinBad := join64
+		joinBad.Tuning.KVCacheBytes = 1 * GiB
+		require.ErrorIs(t, joinBad.Validate(), statestore.ErrInvalidArg)
 	})
 }
 

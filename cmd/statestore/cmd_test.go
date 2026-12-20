@@ -56,6 +56,7 @@ func TestCommandFlagsAndDefaults(t *testing.T) {
 	require.Equal(t, dataDir, cfg.DataDir)
 	require.Equal(t, 16, cfg.ShardCount)
 	require.Equal(t, 4, cfg.IdemShardCount)
+	require.Zero(t, cfg.Tuning.KVPebblePoolDBs)
 	require.Zero(t, cfg.Tuning.KVCacheBytes)
 	require.Equal(t, cluster.DefaultKVMemTableBytes, cfg.Tuning.KVMemTableBytes)
 	require.Equal(t, cluster.DefaultQueueColdIndexMemTableBytes, cfg.Tuning.QueueColdIndexMemTableBytes)
@@ -112,7 +113,7 @@ func TestCommandAutomaticPebbleCaches(t *testing.T) {
 	require.Equal(t, 2, code)
 	require.ErrorContains(t, err, "shared pebble idem cache")
 
-	t.Setenv(envPrefix+"KV_CACHE_BYTES", fmt.Sprint(cluster.DefaultKVCacheBytes))
+	t.Setenv(envPrefix+"KV_CACHE_BYTES", fmt.Sprint(512<<20))
 	_, code, err = parseNodeConfig(t, args...)
 	require.Equal(t, 2, code)
 	require.ErrorContains(t, err, "shared pebble kv cache")
@@ -295,6 +296,7 @@ func TestCommandShardKinds(t *testing.T) {
 	require.Equal(t, 0, cfg.ShardCount)
 	require.Equal(t, 0, cfg.IdemShardCount)
 	require.Equal(t, 6, cfg.KVShardCount)
+	require.Zero(t, cfg.Tuning.KVPebblePoolDBs)
 	require.Zero(t, cfg.Tuning.KVCacheBytes)
 	require.Equal(t, cluster.DefaultKVMemTableBytes, cfg.Tuning.KVMemTableBytes)
 
@@ -622,6 +624,62 @@ func TestCommandValidationRejectsInvalidFlags(t *testing.T) {
 			require.Zero(t, code)
 			require.Equal(t, good, cfg.Tuning.KVMemTableBytes)
 		}
+	})
+
+	t.Run("kv-pebble-pool-dbs range validation", func(t *testing.T) {
+		for _, bad := range []int{-1, 9, 16} {
+			_, code, err := parseNodeConfig(t, base("--kv-pebble-pool-dbs", fmt.Sprintf("%d", bad))...)
+			require.Error(t, err, "expected error for --kv-pebble-pool-dbs=%d", bad)
+			require.Equal(t, 2, code)
+			require.ErrorContains(t, err, "KVPebblePoolDBs")
+		}
+		for _, good := range []int{0, 1, 4, 8} {
+			cfg, code, err := parseNodeConfig(t, base("--kv-pebble-pool-dbs", fmt.Sprintf("%d", good))...)
+			require.NoError(t, err, "expected valid --kv-pebble-pool-dbs=%d", good)
+			require.Zero(t, code)
+			require.Equal(t, good, cfg.Tuning.KVPebblePoolDBs)
+		}
+		cfg, code, err := parseNodeConfig(t, base(
+			"--shard-kinds", "kv",
+			"--kv-shards", "4",
+			"--kv-pebble-pool-dbs", "4",
+			"--kv-memtable-bytes", fmt.Sprintf("%d", 64<<20),
+		)...)
+		require.NoError(t, err)
+		require.Zero(t, code)
+		require.Equal(t, 4, cfg.Tuning.KVPebblePoolDBs)
+		require.Equal(t, 64<<20, cfg.Tuning.KVMemTableBytes)
+
+		// 4 pool DBs * 4 * 64 MiB + 256 MiB = 1280 MiB; explicit 1 GiB must be rejected.
+		_, code, err = parseNodeConfig(t, base(
+			"--shard-kinds", "kv",
+			"--kv-shards", "4",
+			"--kv-pebble-pool-dbs", "4",
+			"--kv-memtable-bytes", fmt.Sprintf("%d", 64<<20),
+			"--kv-cache-bytes", fmt.Sprintf("%d", int64(1<<30)),
+		)...)
+		require.Error(t, err)
+		require.Equal(t, 2, code)
+		require.ErrorContains(t, err, "shared pebble kv cache")
+
+		// 8 pool DBs * 4 * 64 MiB + 256 MiB = 2304 MiB; exact cache passes.
+		cfg, code, err = parseNodeConfig(t, base(
+			"--shard-kinds", "kv",
+			"--kv-shards", "4",
+			"--kv-pebble-pool-dbs", "8",
+			"--kv-memtable-bytes", fmt.Sprintf("%d", 64<<20),
+			"--kv-cache-bytes", fmt.Sprintf("%d", int64(2304<<20)),
+		)...)
+		require.NoError(t, err)
+		require.Zero(t, code)
+		require.Equal(t, 8, cfg.Tuning.KVPebblePoolDBs)
+		require.Equal(t, int64(2304<<20), cfg.Tuning.KVCacheBytes)
+
+		t.Setenv(envPrefix+"KV_PEBBLE_POOL_DBS", "6")
+		cfg, code, err = parseNodeConfig(t, base()...)
+		require.NoError(t, err)
+		require.Zero(t, code)
+		require.Equal(t, 6, cfg.Tuning.KVPebblePoolDBs)
 	})
 
 	t.Run("queue flags validation", func(t *testing.T) {

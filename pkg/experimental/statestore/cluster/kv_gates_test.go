@@ -1410,7 +1410,7 @@ func (sc *kvSimCluster) createAndStartNode(id, bootID string) error {
 		ClaimTTL:                   24 * time.Hour,
 		KVUseMemEngine:             !sc.opts.usePebble,
 		KVPebbleFS:                 disk.currentPebbleFS(),
-		KVCacheBytes:               64 << 20,
+		KVCacheBytes:               96 << 20,
 		KVMemTableBytes:            memTableBytes,
 		KVMinBlockCacheBytes:       8 << 20,
 		KVOverlayBytes:             sc.opts.kvOverlayBytes,

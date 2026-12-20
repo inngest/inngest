@@ -19,6 +19,7 @@ import (
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -45,7 +46,7 @@ func RequiredSharedPebbleCacheBytes(
 			minBlockCacheBytes, kvReplicas, kvMemTableBytes, queueReplicas, queueMemTableBytes, statestore.ErrInvalidArg,
 		)
 	}
-	const kvMemTableCountPerShard = int64(kvpebble.DefaultMemTableStopWritesThreshold)
+	const kvMemTableCountPerShard = int64(pebblepool.KVMemTableStopWritesThreshold)
 	var kvBudget int64
 	if kvReplicas > 0 {
 		if kvMemTableBytes <= 0 {
@@ -93,10 +94,10 @@ func RequiredSharedPebbleCacheBytes(
 }
 
 // ValidateSharedPebbleCacheBudget verifies that a node's shared Pebble cache is
-// large enough to fit DefaultMemTableStopWritesThreshold (3) memtables for
-// every mounted KV replica and two memtables (active plus recycled) for every
-// mounted Queue PebbleColdIndex replica while retaining at least
-// minBlockCacheBytes for index, filter, and hot data blocks.
+// large enough to fit KVMemTableStopWritesThreshold (4) memtables for every
+// KV pebblepool DB and two memtables (active plus recycled) for every mounted
+// Queue PebbleColdIndex replica while retaining at least minBlockCacheBytes
+// for index, filter, and hot data blocks.
 func ValidateSharedPebbleCacheBudget(
 	cacheBytes, minBlockCacheBytes int64,
 	kvReplicas int, kvMemTableBytes int64,
@@ -115,14 +116,14 @@ func ValidateSharedPebbleCacheBudget(
 	if cacheBytes < required {
 		return fmt.Errorf(
 			"cluster: shared pebble kv cache %d bytes < required %d bytes (%d kv replicas * %d * %d + %d queue replicas * 2 * %d + %d min block cache): %w",
-			cacheBytes, required, kvReplicas, kvpebble.DefaultMemTableStopWritesThreshold, kvMemTableBytes, queueReplicas, queueMemTableBytes, minBlockCacheBytes, statestore.ErrInvalidArg,
+			cacheBytes, required, kvReplicas, pebblepool.KVMemTableStopWritesThreshold, kvMemTableBytes, queueReplicas, queueMemTableBytes, minBlockCacheBytes, statestore.ErrInvalidArg,
 		)
 	}
 	return nil
 }
 
 // ValidateKVCacheBudget verifies that a node's shared Pebble cache is large
-// enough to fit DefaultMemTableStopWritesThreshold (3) memtables per KV replica
+// enough to fit KVMemTableStopWritesThreshold (4) memtables per KV pool DB
 // while retaining at least minBlockCacheBytes for index, filter, and hot data
 // blocks.
 func ValidateKVCacheBudget(cacheBytes, memTableBytes int64, replicasPerNode int, minBlockCacheBytes int64) error {

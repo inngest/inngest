@@ -315,14 +315,13 @@ type KVGroup struct {
 	snap kvGroupSnapState
 
 	// Per-partition live migration session state.
-	partMigMu            sync.Mutex
-	snapIDSalt           uint64
-	nextPartSnapID       uint64
-	partSnapReads        map[uint64]*partSnapReadSession
-	partSnapInstalls     map[partSnapInstallKey]*partSnapInstallBuffer
-	partSnapCompleted    map[partSnapInstallKey]partSnapCompletedRecord
-	partStagingGen       map[partition.PartitionID]uint64
-	partSnapInstallBytes int64
+	partMigMu         sync.Mutex
+	snapIDSalt        uint64
+	nextPartSnapID    uint64
+	partSnapReads     map[uint64]*partSnapReadSession
+	partSnapInstalls  map[partSnapInstallKey]*partSnapInstallBuffer
+	partSnapCompleted map[partSnapInstallKey]partSnapCompletedRecord
+	partStagingGen    map[partition.PartitionID]uint64
 
 	// Hook accessors preserved for existing white-box tests.
 	hookMu             sync.Mutex
@@ -1460,14 +1459,17 @@ func (g *KVGroup) closeAllPartitions() {
 func (g *KVGroup) closeAllMigrationSessions() {
 	g.partMigMu.Lock()
 	reads := g.partSnapReads
+	installs := g.partSnapInstalls
 	g.partSnapReads = nil
 	g.partSnapInstalls = nil
 	g.partSnapCompleted = nil
 	g.partStagingGen = nil
-	g.partSnapInstallBytes = 0
 	g.partMigMu.Unlock()
 	for _, s := range reads {
 		s.closeLocked()
+	}
+	for _, b := range installs {
+		b.abort()
 	}
 }
 

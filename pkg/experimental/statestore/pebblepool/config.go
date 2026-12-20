@@ -74,7 +74,9 @@ const (
 	indexBlockBytes = 256 << 10
 	bloomBitsPerKey = 10
 
-	kvMemTableStopWritesThreshold = 4
+	// KVMemTableStopWritesThreshold is the Pebble MemTableStopWritesThreshold
+	// used by ClassKV pool DBs (active + immutable memtables before write stall).
+	KVMemTableStopWritesThreshold = 4
 	kvL0StopWritesThreshold       = 24
 	kvCompactionMinConcurrency    = 2
 	kvCompactionMaxConcurrency    = 4
@@ -271,7 +273,7 @@ func buildPebbleOptions(cfg PoolConfig, listener *pebble.EventListener) *pebble.
 	switch cfg.Class {
 	case ClassKV:
 		po.Comparer = pebble.DefaultComparer
-		po.MemTableStopWritesThreshold = kvMemTableStopWritesThreshold
+		po.MemTableStopWritesThreshold = KVMemTableStopWritesThreshold
 		po.L0StopWritesThreshold = kvL0StopWritesThreshold
 		po.CompactionConcurrencyRange = func() (int, int) {
 			return kvCompactionMinConcurrency, kvCompactionMaxConcurrency
