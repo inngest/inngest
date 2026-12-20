@@ -11,7 +11,14 @@ import (
 	"sync"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
+
+// MemSnapshotListItem aliases LogicalSnapshotListItem for MemEngine logical snapshots.
+type MemSnapshotListItem = LogicalSnapshotListItem
+
+// MemSnapshotEntry aliases LogicalSnapshotEntry for MemEngine logical snapshots.
+type MemSnapshotEntry = LogicalSnapshotEntry
 
 var errMemEngineClosed = errors.New("statestore/kvstore: memory engine is closed")
 
@@ -79,21 +86,25 @@ type MemEngine struct {
 	live    map[kvstore.Key]memEntry
 	durable map[kvstore.Key]memEntry
 	// dirty contains the keys that live and durable can differ on.
-	dirty        map[kvstore.Key]struct{}
-	liveLists    map[kvstore.Key]*memList
-	durableLists map[kvstore.Key]*memList
-	dirtyLists   map[kvstore.Key]struct{}
-	applied      uint64
-	flushed      uint64
-	closed       bool
-	undo         []memUndo
+	dirty          map[kvstore.Key]struct{}
+	liveLists      map[kvstore.Key]*memList
+	durableLists   map[kvstore.Key]*memList
+	dirtyLists     map[kvstore.Key]struct{}
+	applied        uint64
+	flushed        uint64
+	livePartSeq    partition.PartitionSeq
+	durablePartSeq partition.PartitionSeq
+	closed         bool
+	undo           []memUndo
 }
 
 var (
-	_ Engine           = (*MemEngine)(nil)
-	_ ListMetaScanner  = (*MemEngine)(nil)
-	_ ListSnapshotter  = (*MemEngine)(nil)
-	_ RangeSnapshotter = (*MemEngine)(nil)
+	_ Engine               = (*MemEngine)(nil)
+	_ PartitionSeqEngine   = (*MemEngine)(nil)
+	_ PartitionSnapshotter = (*MemEngine)(nil)
+	_ ListMetaScanner      = (*MemEngine)(nil)
+	_ ListSnapshotter      = (*MemEngine)(nil)
+	_ RangeSnapshotter     = (*MemEngine)(nil)
 )
 
 // NewMemEngine returns an empty engine with applied LSN zero.
@@ -114,6 +125,18 @@ func NewMemEngine() *MemEngine {
 // unknown op, or an OpSetMeta for a KindValue key with no record returns an
 // error and changes nothing.
 func (e *MemEngine) Apply(muts []Mutation, lsn uint64) error {
+	return e.apply(muts, lsn, 0, false)
+}
+
+// ApplyWithPartitionSeq atomically writes muts, advances the physical applied
+// GroupLSN to groupLSN, and records the partition-local logical PartitionSeq.
+// Control-record catch-up calls with len(muts) == 0 preserve partSeq without
+// requiring it to strictly increase.
+func (e *MemEngine) ApplyWithPartitionSeq(muts []Mutation, groupLSN uint64, partSeq partition.PartitionSeq) error {
+	return e.apply(muts, groupLSN, partSeq, true)
+}
+
+func (e *MemEngine) apply(muts []Mutation, lsn uint64, partSeq partition.PartitionSeq, withPartSeq bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -121,6 +144,18 @@ func (e *MemEngine) Apply(muts []Mutation, lsn uint64) error {
 	}
 	if lsn <= e.applied {
 		return fmt.Errorf("statestore/kvstore: apply of LSN %d at applied LSN %d", lsn, e.applied)
+	}
+	if withPartSeq {
+		if len(muts) > 0 {
+			if !partSeq.Valid() {
+				return fmt.Errorf("statestore/kvstore: apply at LSN %d with invalid PartitionSeq: %w", lsn, partition.ErrInvalidPartitionSeq)
+			}
+			if partSeq <= e.livePartSeq {
+				return fmt.Errorf("statestore/kvstore: apply of PartitionSeq %d at or below applied PartitionSeq %d: %w", partSeq, e.livePartSeq, partition.ErrNonMonotonicSeq)
+			}
+		} else if partSeq < e.livePartSeq {
+			return fmt.Errorf("statestore/kvstore: apply of PartitionSeq %d below applied PartitionSeq %d: %w", partSeq, e.livePartSeq, partition.ErrNonMonotonicSeq)
+		}
 	}
 
 	e.undo = e.undo[:0]
@@ -306,6 +341,9 @@ func (e *MemEngine) Apply(muts []Mutation, lsn uint64) error {
 			}
 		}
 		e.applied = lsn
+		if withPartSeq {
+			e.livePartSeq = partSeq
+		}
 	}
 	clear(e.undo)
 	e.undo = e.undo[:0]
@@ -317,6 +355,14 @@ func (e *MemEngine) AppliedLSN() uint64 {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.applied
+}
+
+// AppliedPartitionSeq returns the partition-local logical PartitionSeq of the
+// last ApplyWithPartitionSeq or ImportLogicalSnapshot that reads can see.
+func (e *MemEngine) AppliedPartitionSeq() partition.PartitionSeq {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.livePartSeq
 }
 
 // Flush makes the applied state the state that survives Crash.
@@ -343,12 +389,13 @@ func (e *MemEngine) Flush() (uint64, error) {
 	}
 	clear(e.dirtyLists)
 	e.flushed = e.applied
+	e.durablePartSeq = e.livePartSeq
 	return e.flushed, nil
 }
 
 // Crash drops every mutation that was applied after the last Flush and sets
-// the applied LSN back to the flushed LSN.  tests call it in place of a
-// process crash.  the engine can be used again after it.
+// the applied LSN and PartitionSeq back to their flushed watermarks.  tests
+// call it in place of a process crash.  the engine can be used again after it.
 func (e *MemEngine) Crash() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -369,6 +416,125 @@ func (e *MemEngine) Crash() {
 	}
 	clear(e.dirtyLists)
 	e.applied = e.flushed
+	e.livePartSeq = e.durablePartSeq
+}
+
+// ExportLogicalSnapshot exports a deterministic, deep-copied logical snapshot
+// of all live keys and list items alongside the current AppliedPartitionSeq
+// (independent of physical GroupLSN).
+func (e *MemEngine) ExportLogicalSnapshot() (partition.PartitionSeq, []MemSnapshotEntry) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.closed {
+		return 0, nil
+	}
+	type sortRow struct {
+		pos   []byte
+		entry MemSnapshotEntry
+	}
+	rows := make([]sortRow, 0, len(e.live))
+	for k, ent := range e.live {
+		snap := MemSnapshotEntry{
+			Key:   k,
+			Meta:  ent.meta,
+			Value: bytes.Clone(ent.val),
+		}
+		if k.Kind == kvstore.KindList {
+			if ml := e.liveLists[k]; ml != nil && len(ml.items) > 0 {
+				items := make([]MemSnapshotListItem, 0, len(ml.items))
+				for seq, it := range ml.items {
+					items = append(items, MemSnapshotListItem{
+						Seq:   seq,
+						ID:    it.id,
+						Value: bytes.Clone(it.val),
+					})
+				}
+				slices.SortFunc(items, func(a, b MemSnapshotListItem) int {
+					return cmp.Compare(a.Seq, b.Seq)
+				})
+				snap.Items = items
+			}
+		}
+		rows = append(rows, sortRow{
+			pos:   appendMemScanPos(nil, &k),
+			entry: snap,
+		})
+	}
+	slices.SortFunc(rows, func(a, b sortRow) int {
+		return bytes.Compare(a.pos, b.pos)
+	})
+	entries := make([]MemSnapshotEntry, len(rows))
+	for i := range rows {
+		entries[i] = rows[i].entry
+	}
+	return e.livePartSeq, entries
+}
+
+// ImportLogicalSnapshot replaces the engine's live and durable state with a
+// logical partition snapshot at partSeq, resetting physical GroupLSN (applied
+// and flushed) to 0 so the destination group can apply new records starting
+// from its own GroupLSN space while preserving logical PartitionSeq continuity.
+func (e *MemEngine) ImportLogicalSnapshot(partSeq partition.PartitionSeq, entries []MemSnapshotEntry) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return errMemEngineClosed
+	}
+	if len(entries) > 0 && !partSeq.Valid() {
+		return fmt.Errorf("statestore/kvstore: import logical snapshot with %d entries requires valid PartitionSeq: %w", len(entries), partition.ErrInvalidPartitionSeq)
+	}
+	for i := range entries {
+		ent := &entries[i]
+		if ent.Key.Kind == kvstore.KindList {
+			for j := range ent.Items {
+				if ent.Items[j].Seq == 0 {
+					return fmt.Errorf("statestore/kvstore: import logical snapshot list item with zero sequence: %w", kvstore.ErrInvalidArg)
+				}
+			}
+		}
+	}
+	clear(e.live)
+	clear(e.durable)
+	clear(e.dirty)
+	clear(e.liveLists)
+	clear(e.durableLists)
+	clear(e.dirtyLists)
+	e.applied = 0
+	e.flushed = 0
+	e.livePartSeq = partSeq
+	e.durablePartSeq = partSeq
+	for i := range entries {
+		ent := &entries[i]
+		me := memEntry{
+			meta: ent.Meta,
+			val:  bytes.Clone(ent.Value),
+		}
+		e.live[ent.Key] = me
+		e.durable[ent.Key] = me
+		if ent.Key.Kind == kvstore.KindList && len(ent.Items) > 0 {
+			ml := &memList{
+				items: make(map[uint64]memListItem, len(ent.Items)),
+				byID:  make(map[string]memListID, len(ent.Items)),
+			}
+			for j := range ent.Items {
+				it := &ent.Items[j]
+				iv := bytes.Clone(it.Value)
+				ml.items[it.Seq] = memListItem{
+					id:  it.ID,
+					val: iv,
+				}
+				if it.ID != "" {
+					ml.byID[it.ID] = memListID{
+						seq:    it.Seq,
+						valLen: uint32(len(iv)),
+					}
+				}
+			}
+			e.liveLists[ent.Key] = ml
+			e.durableLists[ent.Key] = ml.clone()
+		}
+	}
+	return nil
 }
 
 func (e *MemEngine) GetMeta(k kvstore.Key) (kvstore.Meta, bool, error) {

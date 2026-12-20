@@ -4,6 +4,7 @@ import (
 	"io"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
 // Engine stores committed records for one shard.  the Table is its only
@@ -46,6 +47,37 @@ type Engine interface {
 	ScanMeta(cursor []byte, limit int, fn func(kvstore.Key, kvstore.Meta) bool) ([]byte, error)
 
 	Close() error
+}
+
+// PartitionSeqEngine is implemented by backing engines that persist
+// partition-local logical PartitionSeq alongside physical GroupLSN.
+type PartitionSeqEngine interface {
+	AppliedPartitionSeq() partition.PartitionSeq
+	ApplyWithPartitionSeq(muts []Mutation, groupLSN uint64, partSeq partition.PartitionSeq) error
+}
+
+// LogicalSnapshotListItem is one committed list item in a logical partition snapshot.
+type LogicalSnapshotListItem struct {
+	Seq   uint64
+	ID    string
+	Value []byte
+}
+
+// LogicalSnapshotEntry is one committed key (value or list header plus its items)
+// in a logical partition snapshot exported or imported across partition migration.
+type LogicalSnapshotEntry struct {
+	Key   kvstore.Key
+	Meta  kvstore.Meta
+	Value []byte
+	Items []LogicalSnapshotListItem
+}
+
+// PartitionSnapshotter is an optional Engine capability for exporting and
+// importing a logical partition snapshot keyed by PartitionSeq (decoupled from
+// physical GroupLSN).
+type PartitionSnapshotter interface {
+	ExportLogicalSnapshot() (partition.PartitionSeq, []LogicalSnapshotEntry)
+	ImportLogicalSnapshot(partSeq partition.PartitionSeq, entries []LogicalSnapshotEntry) error
 }
 
 // ListMetaScanner is an optional Engine capability that reads a list's header

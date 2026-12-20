@@ -3,10 +3,12 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
@@ -20,7 +22,13 @@ func ClassifyError(err error) (shard.ErrorClass, bool) {
 	if err == nil {
 		return shard.ClassNone, false
 	}
-	if errors.Is(err, ErrBadPayload) || errors.Is(err, errOverlayState) || isKVPebbleDecodeError(err) {
+	if errors.Is(err, ErrBadPayload) ||
+		errors.Is(err, errOverlayState) ||
+		errors.Is(err, partition.ErrInvalidEnvelope) ||
+		errors.Is(err, partition.ErrWrongPartition) ||
+		errors.Is(err, partition.ErrNonContiguousSeq) ||
+		errors.Is(err, partition.ErrPartitionSeqOverflow) ||
+		isKVPebbleDecodeError(err) {
 		return shard.ClassFatalStorage, true
 	}
 	if errors.Is(err, kvstore.ErrOverlayFull) {
@@ -218,6 +226,8 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 	if !hasResetOrTrunc {
 		var payloadBuf [64][]byte
 		payloads := payloadBuf[:0]
+		useEnv := s.tbl.usePartitionEnvelope
+		prevSeq := partition.PartitionSeq(s.tbl.lastPartSeq.Load())
 		for i := range items {
 			it := &items[i]
 			switch it.Kind {
@@ -228,6 +238,23 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 					}
 				}
 			case shard.AdmitEngineRecord:
+				if useEnv {
+					env, err := partition.DecodeEnvelopeHeader(it.Payload)
+					if err != nil {
+						return false, err
+					}
+					if env.PartitionID != s.tbl.partitionID {
+						return false, fmt.Errorf("statestore/kvstore: envelope partition %d != table partition %d: %w", env.PartitionID, s.tbl.partitionID, partition.ErrWrongPartition)
+					}
+					if err := partition.ValidateContiguousNextSeq(prevSeq, env.FirstSeq); err != nil {
+						return false, fmt.Errorf("statestore/kvstore: admit PartitionSeq %d after %d at LSN %d: %w", env.FirstSeq, prevSeq, it.LSN, err)
+					}
+					lastSeq, err := env.LastSeq()
+					if err != nil {
+						return false, err
+					}
+					prevSeq = lastSeq
+				}
 				payloads = append(payloads, it.Payload)
 			}
 		}
@@ -247,12 +274,15 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 	}
 
 	type batchOverlayItem struct {
-		lsn  uint64
-		cost int64
+		lsn     uint64
+		cost    int64
+		lastSeq partition.PartitionSeq
 	}
 	var (
 		baseUsed    = s.tbl.OverlayBytes()
 		budget      = s.maxOverlayBytes.Load()
+		useEnv      = s.tbl.usePartitionEnvelope
+		prevSeq     = partition.PartitionSeq(s.tbl.lastPartSeq.Load())
 		inBatchBuf  [32]batchOverlayItem
 		inBatch     = inBatchBuf[:0]
 		inBatchCost int64
@@ -274,6 +304,11 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 		// full cost for other anchors to avoid admitting more than will fit.
 		if anchorLSN == 0 {
 			baseUsed = 0
+			prevSeq = partition.PartitionSeq(s.tbl.appliedPartSeq.Load())
+		} else if len(inBatch) > 0 {
+			prevSeq = inBatch[len(inBatch)-1].lastSeq
+		} else if useEnv {
+			prevSeq = s.tbl.partSeqAtLSN(anchorLSN)
 		}
 	}
 
@@ -289,17 +324,39 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 				}
 			}
 		case shard.AdmitEngineRecord:
+			var lastSeq partition.PartitionSeq
+			if useEnv {
+				env, err := partition.DecodeEnvelopeHeader(it.Payload)
+				if err != nil {
+					return false, err
+				}
+				if env.PartitionID != s.tbl.partitionID {
+					return false, fmt.Errorf("statestore/kvstore: envelope partition %d != table partition %d: %w", env.PartitionID, s.tbl.partitionID, partition.ErrWrongPartition)
+				}
+				if err := partition.ValidateContiguousNextSeq(prevSeq, env.FirstSeq); err != nil {
+					return false, fmt.Errorf("statestore/kvstore: admit PartitionSeq %d after %d at LSN %d: %w", env.FirstSeq, prevSeq, it.LSN, err)
+				}
+				lastSeq, err = env.LastSeq()
+				if err != nil {
+					return false, err
+				}
+			}
 			onePayload[0] = it.Payload
 			cost, err := s.tbl.ReplicatedBatchOverlayCost(onePayload[:])
 			if err != nil {
 				return false, err
 			}
+			if useEnv {
+				prevSeq = lastSeq
+			}
 			if budget >= 0 {
 				if cost > budget || baseUsed > budget-cost || inBatchCost > budget-cost-baseUsed {
 					return false, nil
 				}
-				inBatch = append(inBatch, batchOverlayItem{lsn: it.LSN, cost: cost})
 				inBatchCost += cost
+			}
+			if budget >= 0 || useEnv {
+				inBatch = append(inBatch, batchOverlayItem{lsn: it.LSN, cost: cost, lastSeq: lastSeq})
 			}
 		}
 	}

@@ -22,6 +22,11 @@ const (
 	// lastSeq and valueLen in a payload.
 	metaWireLen = 8 + 8 + 4 + 8 + 8 + 4
 
+	// maxSmallMutationHead is the most bytes an OpDelete, OpDeleteListItems, or
+	// OpSetMeta mutation encodes (used for rec.head inline storage without
+	// allocating an overlay buffer).
+	maxSmallMutationHead = 1 + 1 + 32 + 1 + kvstore.MaxNamespaceLen + 1 + kvstore.MaxDirectoryLen + 1 + kvstore.MaxNameLen + metaWireLen
+
 	// maxMutationHead is the most bytes one mutation has before its value.
 	// OpPutListItem has the largest header: op(1) + kind(1) + tenant(32) +
 	// nsLen(1) + ns(32) + dirLen(1) + dir(64) + nameLen(1) + name(128) +

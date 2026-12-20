@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
 const (
@@ -35,15 +36,14 @@ const (
 )
 
 // rec is one mutation that is staged in the WAL and not yet dropped from
-// the overlay.
+// the overlay.  fields are ordered by alignment so sizeof(rec)+mallocHeader
+// fits within recCost.
 type rec struct {
-	lsn       uint64
-	op        Op
-	key       kvstore.Key
-	meta      kvstore.Meta
-	itemSeq   uint64
-	itemIDLen uint8
-	itemID    [kvstore.MaxItemIDLen]byte
+	lsn      uint64
+	firstSeq partition.PartitionSeq
+	itemSeq  uint64
+	cost     int64
+	meta     kvstore.Meta
 	// val is the value of an OpPut or OpPutListItem.  it is a slice of buf
 	// (either this rec's buf, or for a staged multi-mutation record, the last
 	// rec's buf, which is always released after earlier recs in the same LSN).
@@ -52,20 +52,7 @@ type rec struct {
 	// it is a slice of buf or head and does not change until the rec is free,
 	// because the log can read it until Finish returns.
 	payload []byte
-	head    [maxMutationHead]byte
 	buf     *obuf
-	// headLen and valLen are the payload bytes before the value and of the
-	// value for the single-mutation newRec path.
-	headLen int
-	valLen  int
-	// cost is what the rec took from the budget.
-	cost int64
-	// refs counts the overlay and, on the primary, the write that waits in
-	// Log.Finish.  the rec and its buffer go back to their pools at zero.
-	refs int32
-	// only the first record in dirRecs holds the number of pending names.
-	dirSize uint32
-
 	// older and newer form a doubly-linked list of overlay records for the
 	// same key (the head with newer == nil is linked in st.recs[keyHash]),
 	// allowing O(1) unlinking under the stripe lock.
@@ -83,9 +70,33 @@ type rec struct {
 	dirHash uint64
 	dirPrev *rec
 	dirNext *rec
-	dirNode dirNode
 	// next is the record after this one in the queue.
-	next *rec
+	next    *rec
+	dirNode dirNode
+
+	batchCount uint32
+	// refs counts the overlay and, on the primary, the write that waits in
+	// Log.Finish.  the rec and its buffer go back to their pools at zero.
+	refs int32
+	// only the first record in dirRecs holds the number of pending names.
+	dirSize uint32
+	// headLen and valLen are the payload bytes before the value and of the
+	// value for the single-mutation newRec path.
+	headLen int32
+	valLen  int32
+
+	key       kvstore.Key
+	itemIDLen uint8
+	itemID    [kvstore.MaxItemIDLen]byte
+	op        Op
+	head      [partition.EnvelopeHeaderSize + maxSmallMutationHead]byte
+}
+
+func (r *rec) lastPartSeq() partition.PartitionSeq {
+	if !r.firstSeq.Valid() || r.batchCount == 0 {
+		return 0
+	}
+	return r.firstSeq + partition.PartitionSeq(r.batchCount-1)
 }
 
 // obuf is one overlay buffer.  class is the index of its pool, or -1 for an
@@ -201,6 +212,24 @@ func (t *Table) CanAdmitOverlay(payloadBytes int64) bool {
 	return estimateOverlayCost(payloadBytes) <= rem
 }
 
+// decodeReplicatedPayload unwraps the 29-byte MutationEnvelope when
+// UsePartitionEnvelope is enabled (using a zero-copy 3-index slice) and
+// verifies PartitionID matches the table. Callers must not retain the returned
+// body slice past payload's lifetime.
+func (t *Table) decodeReplicatedPayload(payload []byte) (partition.MutationEnvelope, []byte, error) {
+	if !t.usePartitionEnvelope {
+		return partition.MutationEnvelope{}, payload, nil
+	}
+	env, err := partition.DecodeEnvelope(payload, true)
+	if err != nil {
+		return partition.MutationEnvelope{}, nil, err
+	}
+	if env.PartitionID != t.partitionID {
+		return partition.MutationEnvelope{}, nil, fmt.Errorf("statestore/kvstore: envelope partition %d != table partition %d: %w", env.PartitionID, t.partitionID, partition.ErrWrongPartition)
+	}
+	return env, env.Payload, nil
+}
+
 // ReplicatedBatchOverlayCost decodes every WAL payload in payloads and returns
 // the exact overlay budget cost in bytes that AddReplicatedBounded would charge
 // for the batch.  If any payload is malformed, it returns (0, err).
@@ -213,7 +242,11 @@ func (t *Table) ReplicatedBatchOverlayCost(payloads [][]byte) (int64, error) {
 
 	var total int64
 	for _, payload := range payloads {
-		muts, err := DecodeMutations(t.decoded[:0], payload)
+		_, body, err := t.decodeReplicatedPayload(payload)
+		if err != nil {
+			return 0, err
+		}
+		muts, err := DecodeMutations(t.decoded[:0], body)
 		t.decoded = muts
 		if err != nil {
 			return 0, err
@@ -268,11 +301,15 @@ func mutationWireLen(m *Mutation) int {
 // the caller appends exactly valLen bytes to r.payload, which has room for
 // them.  it returns ErrOverlayFull when the budget has no room.
 func (t *Table) newRec(op Op, k *kvstore.Key, meta *kvstore.Meta, valLen int) (*rec, error) {
+	envPrefix := 0
+	if t.usePartitionEnvelope {
+		envPrefix = partition.EnvelopeHeaderSize
+	}
 	cost := int64(recCost)
 	bufSize := 0
 	class := -1
 	if op == OpPut {
-		headLen := 2 + 32 + 1 + int(min(k.NSLen, kvstore.MaxNamespaceLen)) + 1 + int(min(k.DirLen, kvstore.MaxDirectoryLen)) + 1 + int(min(k.NameLen, kvstore.MaxNameLen)) + metaWireLen
+		headLen := envPrefix + 2 + 32 + 1 + int(min(k.NSLen, kvstore.MaxNamespaceLen)) + 1 + int(min(k.DirLen, kvstore.MaxDirectoryLen)) + 1 + int(min(k.NameLen, kvstore.MaxNameLen)) + metaWireLen
 		bufSize, class = bufSizeAndClass(headLen + valLen)
 		cost += int64(bufSize)
 	}
@@ -284,18 +321,18 @@ func (t *Table) newRec(op Op, k *kvstore.Key, meta *kvstore.Meta, valLen int) (*
 	r.op = op
 	r.key = *k
 	r.meta = *meta
-	r.valLen = valLen
+	r.valLen = int32(valLen)
 	r.cost = cost
 	// one reference is for the overlay and one for the caller, which
 	// releases it after Log.Finish.
 	r.refs = 2
 	if op == OpPut {
 		r.buf = getBuf(bufSize, class)
-		r.payload = appendMutationHead(r.buf.b[:0], op, k, meta, valLen)
+		r.payload = appendMutationHead(r.buf.b[:envPrefix], op, k, meta, valLen)
 	} else {
-		r.payload = appendMutationHead(r.head[:0], op, k, meta, 0)
+		r.payload = appendMutationHead(r.head[:envPrefix], op, k, meta, 0)
 	}
-	r.headLen = len(r.payload)
+	r.headLen = int32(len(r.payload))
 	return r, nil
 }
 
@@ -320,7 +357,12 @@ func (t *Table) stageLog(payload []byte, bypassAdmission bool, gen uint64) (Stag
 func (t *Table) appendLocked(st *stripe, first, last *rec, bypassAdmission bool, gen uint64) (s Staged, err error) {
 	t.qmu.Lock()
 	returned := false
+	prevPartSeq := t.partSeq.Last()
+	reservedPartSeq := false
 	defer func() {
+		if (!returned || err != nil) && reservedPartSeq {
+			t.partSeq.Reset(prevPartSeq)
+		}
 		t.qmu.Unlock()
 		if !returned {
 			st.mu.Unlock()
@@ -334,6 +376,42 @@ func (t *Table) appendLocked(st *stripe, first, last *rec, bypassAdmission bool,
 			}
 		}
 	}()
+	if t.truncateGen.Load() != gen {
+		returned = true
+		return Staged{}, errWriteTruncated
+	}
+	const batchCount uint32 = 1
+	var firstSeq partition.PartitionSeq
+	if t.usePartitionEnvelope {
+		firstSeq, err = t.partSeq.NextRange(batchCount)
+		if err != nil {
+			returned = true
+			return Staged{}, err
+		}
+		reservedPartSeq = true
+		env := partition.MutationEnvelope{
+			PartitionID:    t.partitionID,
+			OwnershipEpoch: t.OwnershipEpoch(),
+			FirstSeq:       firstSeq,
+			BatchCount:     batchCount,
+		}
+		if err = partition.PutEnvelopeHeader(last.payload[:partition.EnvelopeHeaderSize], env); err != nil {
+			returned = true
+			return Staged{}, err
+		}
+	} else {
+		// In non-envelope mode, keep partSeq at or above any floor raised by
+		// SetLastLSN or imported snapshots so PartitionSeq never lags behind.
+		t.partSeq.AdvanceFloor(partition.PartitionSeq(t.lastPartSeq.Load()))
+		prevPartSeq = t.partSeq.Last()
+		firstSeq, err = t.partSeq.NextRange(batchCount)
+		if err != nil {
+			returned = true
+			return Staged{}, err
+		}
+		reservedPartSeq = true
+	}
+
 	s, err = t.stageLog(last.payload, bypassAdmission, gen)
 	returned = true
 	if err != nil {
@@ -341,6 +419,8 @@ func (t *Table) appendLocked(st *stripe, first, last *rec, bypassAdmission bool,
 	}
 	for r := first; r != nil; r = r.next {
 		r.lsn = s.LSN
+		r.firstSeq = firstSeq
+		r.batchCount = batchCount
 	}
 	t.enqueueLocked(first, last)
 	return s, nil
@@ -351,14 +431,16 @@ func (t *Table) appendLocked(st *stripe, first, last *rec, bypassAdmission bool,
 // its key and has the highest LSN of it.  on an error r is free and nothing
 // was written.
 func (t *Table) stageLocked(st *stripe, r *rec, bypassAdmission bool, gen uint64) (Staged, error) {
-	if len(r.payload) != r.headLen+r.valLen {
-		n, want := len(r.payload)-r.headLen, r.valLen
+	headLen := int(r.headLen)
+	valLen := int(r.valLen)
+	if len(r.payload) != headLen+valLen {
+		n, want := len(r.payload)-headLen, valLen
 		r.refs = 1
 		t.release(r)
 		return Staged{}, fmt.Errorf("statestore/kvstore: value of %d bytes in a record made for %d", n, want)
 	}
 	if r.op == OpPut {
-		r.val = r.payload[r.headLen:]
+		r.val = r.payload[headLen:]
 	}
 
 	s, err := t.appendLocked(st, r, r, bypassAdmission, gen)
@@ -374,7 +456,11 @@ func (t *Table) stageLocked(st *stripe, r *rec, bypassAdmission bool, gen uint64
 // resulting overlay records under st.  it returns the final rec (which owns
 // the payload buffer and retains the caller's reference) and the Staged handle.
 func (t *Table) stageBatchLocked(st *stripe, muts []Mutation, bypassAdmission bool, gen uint64) (*rec, Staged, error) {
-	payloadLen := 0
+	envPrefix := 0
+	if t.usePartitionEnvelope {
+		envPrefix = partition.EnvelopeHeaderSize
+	}
+	payloadLen := envPrefix
 	for i := range muts {
 		payloadLen += mutationWireLen(&muts[i])
 	}
@@ -390,7 +476,7 @@ func (t *Table) stageBatchLocked(st *stripe, muts []Mutation, bypassAdmission bo
 	}
 
 	b := getBuf(bufSize, class)
-	p := b.b[:0]
+	p := b.b[:envPrefix]
 	var first, prev *rec
 	for i := range muts {
 		m := &muts[i]
@@ -459,12 +545,21 @@ func (t *Table) enqueueLocked(first, last *rec) {
 		t.tail.next = first
 	}
 	t.tail = last
+	lastSeq := last.lastPartSeq()
 	for r := first; r != nil; r = r.next {
 		if (r.op == OpPut || r.op == OpSetMeta) && r.meta.ExpiresAtMS > 0 {
 			for {
 				cur := t.lastTTLLSN.Load()
 				if last.lsn <= cur || t.lastTTLLSN.CompareAndSwap(cur, last.lsn) {
 					break
+				}
+			}
+			if lastSeq > 0 {
+				for {
+					cur := t.lastTTLPartSeq.Load()
+					if uint64(lastSeq) <= cur || t.lastTTLPartSeq.CompareAndSwap(cur, uint64(lastSeq)) {
+						break
+					}
 				}
 			}
 			for {
@@ -476,6 +571,9 @@ func (t *Table) enqueueLocked(first, last *rec) {
 			}
 			break
 		}
+	}
+	if lastSeq > 0 {
+		t.raiseLastPartSeq(lastSeq)
 	}
 	t.SetLastLSN(last.lsn)
 }
@@ -576,7 +674,11 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 	t.rmu.Lock()
 	defer t.rmu.Unlock()
 
-	muts, err := DecodeMutations(t.decoded[:0], payload)
+	env, body, err := t.decodeReplicatedPayload(payload)
+	if err != nil {
+		return err
+	}
+	muts, err := DecodeMutations(t.decoded[:0], body)
 	if err != nil {
 		return err
 	}
@@ -585,9 +687,39 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 
 	t.qmu.Lock()
 	last := t.lastLSN.Load()
+	prevPartSeq := t.partSeq.Last()
+	if !t.usePartitionEnvelope {
+		if floor := partition.PartitionSeq(t.lastPartSeq.Load()); floor > prevPartSeq {
+			prevPartSeq = floor
+		}
+	}
 	t.qmu.Unlock()
 	if lsn <= last {
 		return fmt.Errorf("statestore/kvstore: replicated LSN %d at or below the last LSN %d", lsn, last)
+	}
+
+	var (
+		firstSeq   partition.PartitionSeq
+		lastSeq    partition.PartitionSeq
+		batchCount uint32
+	)
+	if t.usePartitionEnvelope {
+		if err := partition.ValidateContiguousNextSeq(prevPartSeq, env.FirstSeq); err != nil {
+			return fmt.Errorf("statestore/kvstore: replicated PartitionSeq %d after %d at LSN %d: %w", env.FirstSeq, prevPartSeq, lsn, err)
+		}
+		lastSeq, err = env.LastSeq()
+		if err != nil {
+			return err
+		}
+		firstSeq = env.FirstSeq
+		batchCount = env.BatchCount
+	} else {
+		if prevPartSeq == math.MaxUint64 {
+			return fmt.Errorf("statestore/kvstore: replicated PartitionSeq overflow at LSN %d: %w", lsn, partition.ErrPartitionSeqOverflow)
+		}
+		firstSeq = prevPartSeq + 1
+		lastSeq = firstSeq
+		batchCount = 1
 	}
 
 	totalCost := mutationsOverlayCost(muts)
@@ -608,6 +740,8 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 		m := &muts[i]
 		r := recPool.Get().(*rec)
 		r.lsn = lsn
+		r.firstSeq = firstSeq
+		r.batchCount = batchCount
 		r.op = m.Op
 		r.key = m.Key
 		r.meta = m.Meta
@@ -651,6 +785,7 @@ func (t *Table) addReplicated(lsn uint64, payload []byte, bounded bool) error {
 	}
 
 	t.qmu.Lock()
+	t.partSeq.AdvanceFloor(lastSeq)
 	t.enqueueLocked(first, prev)
 	t.qmu.Unlock()
 	return nil
@@ -766,8 +901,18 @@ func (t *Table) Apply(lsn uint64) error {
 			break
 		}
 
+		lastPartSeq := last.lastPartSeq()
 		t.batch = t.coalesceValueBatch(t.batch)
-		err := t.eng.Apply(t.batch, last.lsn)
+		var err error
+		if t.usePartSeqApply {
+			if pse, ok := t.eng.(PartitionSeqEngine); ok {
+				err = pse.ApplyWithPartitionSeq(t.batch, last.lsn, lastPartSeq)
+			} else {
+				err = t.eng.Apply(t.batch, last.lsn)
+			}
+		} else {
+			err = t.eng.Apply(t.batch, last.lsn)
+		}
 		clear(t.batch)
 		if cap(t.batch) > 2*maxApplyBatchMutations {
 			// Release oversized scratch backing array after an unusually large
@@ -776,6 +921,15 @@ func (t *Table) Apply(lsn uint64) error {
 		}
 		if err != nil {
 			return err
+		}
+
+		if lastPartSeq > 0 {
+			for {
+				cur := t.appliedPartSeq.Load()
+				if uint64(lastPartSeq) <= cur || t.appliedPartSeq.CompareAndSwap(cur, uint64(lastPartSeq)) {
+					break
+				}
+			}
 		}
 
 		t.qmu.Lock()
@@ -789,7 +943,17 @@ func (t *Table) Apply(lsn uint64) error {
 	}
 
 	if t.eng.AppliedLSN() < target {
-		if err := t.eng.Apply(nil, target); err != nil {
+		var err error
+		if t.usePartSeqApply {
+			if pse, ok := t.eng.(PartitionSeqEngine); ok {
+				err = pse.ApplyWithPartitionSeq(nil, target, partition.PartitionSeq(t.appliedPartSeq.Load()))
+			} else {
+				err = t.eng.Apply(nil, target)
+			}
+		} else {
+			err = t.eng.Apply(nil, target)
+		}
+		if err != nil {
 			return err
 		}
 		t.SetLastLSN(target)
@@ -806,6 +970,22 @@ func (t *Table) Apply(lsn uint64) error {
 func (t *Table) Commit(lsn uint64) error {
 	t.AdvanceCommit(lsn)
 	return t.Apply(lsn)
+}
+
+// partSeqAtLSN returns the logical PartitionSeq remaining if the overlay were
+// truncated to lsn (the lastPartSeq of the highest overlay record with
+// r.lsn <= lsn, or appliedPartSeq if none remains).  Acquires only qmu.
+func (t *Table) partSeqAtLSN(lsn uint64) partition.PartitionSeq {
+	t.qmu.Lock()
+	defer t.qmu.Unlock()
+	var keep *rec
+	for r := t.head; r != nil && r.lsn <= lsn; r = r.next {
+		keep = r
+	}
+	if keep != nil {
+		return keep.lastPartSeq()
+	}
+	return partition.PartitionSeq(t.appliedPartSeq.Load())
 }
 
 // Truncate drops every overlay record with an LSN above lsn and lowers both
@@ -830,13 +1010,30 @@ func (t *Table) Truncate(lsn uint64) {
 		keep.next = nil
 	}
 	t.tail = keep
-	// Advance truncateGen to odd before lowering lastLSN/committed or unlocking
-	// qmu so concurrent readers observe a mid-truncate seqlock state immediately
-	// and any post-truncate write at a reused LSN has a strictly newer generation.
+
+	keepPartSeq := partition.PartitionSeq(t.appliedPartSeq.Load())
+	keepLSN := t.eng.AppliedLSN()
+	if keep != nil {
+		keepPartSeq = keep.lastPartSeq()
+		keepLSN = keep.lsn
+	}
+	remainingPartSeq := keepPartSeq
+	if !t.usePartitionEnvelope {
+		if floor := min(partition.PartitionSeq(lsn), partition.PartitionSeq(t.lastPartSeq.Load())); floor > remainingPartSeq {
+			remainingPartSeq = floor
+		}
+	}
+	t.partSeq.Reset(remainingPartSeq)
+	// Advance truncateGen to odd before lowering lastLSN/lastPartSeq/committed or
+	// unlocking qmu so concurrent readers observe a mid-truncate seqlock state
+	// immediately and any post-truncate write at a reused LSN has a strictly
+	// newer generation.
 	t.truncateGen.Add(1)
+	t.lastPartSeq.Store(uint64(remainingPartSeq))
+	targetLastLSN := max(lsn, t.eng.AppliedLSN())
 	for {
 		cur := t.lastLSN.Load()
-		if cur <= lsn || t.lastLSN.CompareAndSwap(cur, lsn) {
+		if cur <= targetLastLSN || t.lastLSN.CompareAndSwap(cur, targetLastLSN) {
 			break
 		}
 	}
@@ -848,7 +1045,13 @@ func (t *Table) Truncate(lsn uint64) {
 	}
 	for {
 		ttlLSN := t.lastTTLLSN.Load()
-		if ttlLSN <= lsn || t.lastTTLLSN.CompareAndSwap(ttlLSN, lsn) {
+		if ttlLSN <= keepLSN || t.lastTTLLSN.CompareAndSwap(ttlLSN, keepLSN) {
+			break
+		}
+	}
+	for {
+		ttlSeq := t.lastTTLPartSeq.Load()
+		if ttlSeq <= uint64(keepPartSeq) || t.lastTTLPartSeq.CompareAndSwap(ttlSeq, uint64(keepPartSeq)) {
 			break
 		}
 	}

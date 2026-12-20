@@ -78,6 +78,11 @@ func (t *Table) SweepBatch(ctx context.Context, cursor []byte, limit int) (next 
 	if cursor == nil {
 		t.sweepStartState = t.ttlState.Load()
 		t.sweepStartApplied = t.eng.AppliedLSN()
+		if pse, ok := t.eng.(PartitionSeqEngine); ok && t.usePartSeqApply {
+			t.sweepStartAppliedPartSeq = uint64(pse.AppliedPartitionSeq())
+		} else {
+			t.sweepStartAppliedPartSeq = t.appliedPartSeq.Load()
+		}
 		t.sweepFullActive = true
 		t.sweepSawTTL = false
 		t.sweepExpectCursor = nil
@@ -106,7 +111,9 @@ func (t *Table) SweepBatch(ctx context.Context, cursor []byte, limit int) (next 
 		if next == nil {
 			t.sweepFullActive = false
 			t.sweepExpectCursor = nil
-			if !t.sweepSawTTL && t.sweepStartApplied >= t.lastTTLLSN.Load() {
+			if !t.sweepSawTTL &&
+				t.sweepStartApplied >= t.lastTTLLSN.Load() &&
+				t.sweepStartAppliedPartSeq >= t.lastTTLPartSeq.Load() {
 				t.ttlState.CompareAndSwap(t.sweepStartState, t.sweepStartState&^1)
 			}
 		} else {

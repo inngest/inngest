@@ -9,6 +9,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
@@ -46,6 +47,22 @@ type TableOptions struct {
 	// WAL record is never split, so a record larger than the bound is a batch
 	// of its own.  zero means DefaultApplyBatchBytes.
 	ApplyBatchBytes int
+	// PartitionID is the stable logical partition identity for this table.
+	// Required (non-zero) when UsePartitionEnvelope is true.
+	PartitionID partition.PartitionID
+	// OwnershipEpoch is the initial fencing epoch for this table's logical
+	// partition. Required (non-zero) when UsePartitionEnvelope is true unless
+	// OwnershipEpochFn is provided. Can be updated via SetOwnershipEpoch.
+	OwnershipEpoch partition.OwnershipEpoch
+	// OwnershipEpochFn optionally supplies the current OwnershipEpoch
+	// dynamically when stamping MutationEnvelope headers. When nil, the table
+	// uses its atomic ownershipEpoch field (initialized from OwnershipEpoch
+	// and updated via SetOwnershipEpoch).
+	OwnershipEpochFn func() partition.OwnershipEpoch
+	// UsePartitionEnvelope wraps every staged KV WAL payload in a 29-byte
+	// partition.MutationEnvelope header and decodes replicated payloads as
+	// envelopes, decoupling logical PartitionSeq from physical GroupLSN.
+	UsePartitionEnvelope bool
 }
 
 // stripe is one key lock and the overlay records of the keys it guards.
@@ -226,11 +243,16 @@ func (st *stripe) unlinkHeadLocked(r *rec) {
 // time, and it calls Commit(lsn) only after AddReplicated returned for
 // every replicated record up to lsn.  Commit can run on another goroutine.
 type Table struct {
-	eng        Engine
-	log        Log
-	clock      sys.Clock
-	budget     atomic.Int64
-	batchBytes int
+	eng                  Engine
+	log                  Log
+	clock                sys.Clock
+	budget               atomic.Int64
+	batchBytes           int
+	partitionID          partition.PartitionID
+	ownershipEpoch       atomic.Uint64
+	ownershipEpochFn     func() partition.OwnershipEpoch
+	usePartitionEnvelope bool
+	usePartSeqApply      bool
 
 	stripes [stripeCount]stripe
 
@@ -245,13 +267,16 @@ type Table struct {
 	// waits/yields while truncateGen&1 != 0 so it never observes mid-truncate state.
 	truncateGen atomic.Uint64
 
-	// qmu guards the queue of overlay records in LSN order.  a write keeps it
-	// locked from Log.Stage until its record is in the queue, so the queue
-	// order is the LSN order and Apply never sees a gap.
-	qmu     lockrank.Mutex[lockrank.KVQueue]
-	head    *rec
-	tail    *rec
-	lastLSN atomic.Uint64
+	// qmu guards the queue of overlay records in LSN order and partSeq.  a write
+	// keeps it locked from Log.Stage until its record is in the queue, so the
+	// queue order is the LSN order and Apply never sees a gap.
+	qmu            lockrank.Mutex[lockrank.KVQueue]
+	head           *rec
+	tail           *rec
+	lastLSN        atomic.Uint64
+	partSeq        *partition.Sequencer
+	lastPartSeq    atomic.Uint64
+	appliedPartSeq atomic.Uint64
 
 	// cmu makes Apply and Truncate run one at a time.
 	cmu         lockrank.Mutex[lockrank.KVCommit]
@@ -263,14 +288,15 @@ type Table struct {
 	decoded []Mutation
 
 	// smu guards the scratch slices and full-scan tracking of Sweep.
-	smu               lockrank.Mutex[lockrank.KVSweep]
-	sweepKeys         []kvstore.Key
-	sweepStaged       []sweepStaged
-	sweepFullActive   bool
-	sweepSawTTL       bool
-	sweepStartState   uint64
-	sweepStartApplied uint64
-	sweepExpectCursor []byte
+	smu                      lockrank.Mutex[lockrank.KVSweep]
+	sweepKeys                []kvstore.Key
+	sweepStaged              []sweepStaged
+	sweepFullActive          bool
+	sweepSawTTL              bool
+	sweepStartState          uint64
+	sweepStartApplied        uint64
+	sweepStartAppliedPartSeq uint64
+	sweepExpectCursor        []byte
 
 	// peekScanRetries counts how many times PeekRangeBoundedWithMeta had to
 	// discard and retry an engine scan (expected 0 when Engine implements
@@ -284,9 +310,11 @@ type Table struct {
 	// with ExpiresAtMS > 0 enters the overlay or when NewTable opens a non-empty
 	// engine, and is cleared via CAS when a full keyspace sweep (cursor == nil
 	// to next == nil) observes zero TTL keys with no concurrent TTL writes and
-	// all prior TTL writes already applied (sweepStartApplied >= lastTTLLSN).
-	ttlState   atomic.Uint64
-	lastTTLLSN atomic.Uint64
+	// all prior TTL writes already applied (sweepStartApplied >= lastTTLLSN
+	// and sweepStartAppliedPartSeq >= lastTTLPartSeq).
+	ttlState       atomic.Uint64
+	lastTTLLSN     atomic.Uint64
+	lastTTLPartSeq atomic.Uint64
 }
 
 var (
@@ -304,24 +332,66 @@ func NewTable(o TableOptions) (*Table, error) {
 	if o.OverlayBytes < 0 || o.ApplyBatchBytes < 0 {
 		return nil, fmt.Errorf("statestore/kvstore: negative size in TableOptions: %w", kvstore.ErrInvalidArg)
 	}
+	if o.UsePartitionEnvelope {
+		if !o.PartitionID.Valid() {
+			return nil, fmt.Errorf("statestore/kvstore: UsePartitionEnvelope requires valid PartitionID: %w", kvstore.ErrInvalidArg)
+		}
+		if o.OwnershipEpochFn == nil && !o.OwnershipEpoch.Valid() {
+			return nil, fmt.Errorf("statestore/kvstore: UsePartitionEnvelope requires valid OwnershipEpoch: %w", kvstore.ErrInvalidArg)
+		}
+		if _, ok := o.Engine.(PartitionSeqEngine); !ok {
+			return nil, fmt.Errorf("statestore/kvstore: UsePartitionEnvelope requires PartitionSeqEngine: %w", kvstore.ErrInvalidArg)
+		}
+	}
 	if o.OverlayBytes == 0 {
 		o.OverlayBytes = DefaultOverlayBytes
 	}
 	if o.ApplyBatchBytes == 0 {
 		o.ApplyBatchBytes = DefaultApplyBatchBytes
 	}
-	t := &Table{
-		eng:        o.Engine,
-		log:        o.Log,
-		clock:      o.Clock,
-		batchBytes: o.ApplyBatchBytes,
+	appliedLSN := o.Engine.AppliedLSN()
+	var (
+		initialPartSeq  partition.PartitionSeq
+		usePartSeqApply bool
+	)
+	if pse, ok := o.Engine.(PartitionSeqEngine); ok {
+		engPartSeq := pse.AppliedPartitionSeq()
+		if o.UsePartitionEnvelope {
+			initialPartSeq = engPartSeq
+			usePartSeqApply = true
+		} else if engPartSeq > partition.PartitionSeq(appliedLSN) {
+			// Migrated logical snapshot opened without envelope framing: preserve
+			// PartitionSeq continuity and persist it through ApplyWithPartitionSeq.
+			initialPartSeq = engPartSeq
+			usePartSeqApply = true
+		} else {
+			initialPartSeq = partition.PartitionSeq(appliedLSN)
+		}
+	} else {
+		initialPartSeq = partition.PartitionSeq(appliedLSN)
 	}
+	t := &Table{
+		eng:                  o.Engine,
+		log:                  o.Log,
+		clock:                o.Clock,
+		batchBytes:           o.ApplyBatchBytes,
+		partitionID:          o.PartitionID,
+		ownershipEpochFn:     o.OwnershipEpochFn,
+		usePartitionEnvelope: o.UsePartitionEnvelope,
+		usePartSeqApply:      usePartSeqApply,
+		partSeq:              partition.NewSequencer(initialPartSeq),
+	}
+	t.ownershipEpoch.Store(uint64(o.OwnershipEpoch))
 	t.budget.Store(o.OverlayBytes)
-	t.lastLSN.Store(o.Engine.AppliedLSN())
-	if o.Engine.AppliedLSN() > 0 {
+	t.lastLSN.Store(appliedLSN)
+	t.lastPartSeq.Store(uint64(initialPartSeq))
+	t.appliedPartSeq.Store(uint64(initialPartSeq))
+	if appliedLSN > 0 || initialPartSeq > 0 {
 		// Control-only shards (e.g. RecTermBarrier applied with zero mutations)
-		// advance AppliedLSN without writing any meta keys.  Probe at most one
-		// meta record so an empty reopened engine stays idle without sweeping.
+		// advance AppliedLSN without writing any meta keys, while freshly
+		// migrated partitions open with AppliedLSN == 0 and initialPartSeq > 0.
+		// Probe at most one meta record so empty reopened engines stay idle
+		// without sweeping and migrated partitions with keys seed TTL sweeps.
 		hasMeta := false
 		_, err := o.Engine.ScanMeta(nil, 1, func(kvstore.Key, kvstore.Meta) bool {
 			hasMeta = true
@@ -337,24 +407,68 @@ func NewTable(o TableOptions) (*Table, error) {
 	return t, nil
 }
 
-// SetLastLSN raises the table's last-seen LSN floor to at least lsn without
-// taking any Table mutex.  the shard lifecycle calls it after recovery,
-// snapshot reset, or non-KV WAL records so new keys never reuse an earlier
-// version.
+// PartitionID returns the logical partition ID configured for this table (0 if unset).
+func (t *Table) PartitionID() partition.PartitionID {
+	return t.partitionID
+}
+
+// OwnershipEpoch returns the table's current partition fencing epoch.
+func (t *Table) OwnershipEpoch() partition.OwnershipEpoch {
+	if t.ownershipEpochFn != nil {
+		return t.ownershipEpochFn()
+	}
+	return partition.OwnershipEpoch(t.ownershipEpoch.Load())
+}
+
+// SetOwnershipEpoch updates the table's atomic partition fencing epoch.
+func (t *Table) SetOwnershipEpoch(ep partition.OwnershipEpoch) {
+	t.ownershipEpoch.Store(uint64(ep))
+}
+
+// AppliedPartitionSeq returns the highest logical PartitionSeq applied to the engine.
+func (t *Table) AppliedPartitionSeq() partition.PartitionSeq {
+	return partition.PartitionSeq(t.appliedPartSeq.Load())
+}
+
+// LastPartitionSeq returns the highest logical PartitionSeq staged, replicated,
+// or applied on this table.
+func (t *Table) LastPartitionSeq() partition.PartitionSeq {
+	return partition.PartitionSeq(t.lastPartSeq.Load())
+}
+
+// SetLastLSN raises the table's last-seen physical GroupLSN floor to at least
+// lsn without taking any Table mutex.  When UsePartitionEnvelope is true,
+// WAL control records (e.g. RecTermBarrier, RecShardReset) advance only
+// GroupLSN and never advance logical PartitionSeq.  In legacy non-envelope
+// mode, SetLastLSN also raises the legacy version floor to at least lsn.
 func (t *Table) SetLastLSN(lsn uint64) {
 	for {
 		cur := t.lastLSN.Load()
 		if lsn <= cur || t.lastLSN.CompareAndSwap(cur, lsn) {
+			break
+		}
+	}
+	if !t.usePartitionEnvelope {
+		t.raiseLastPartSeq(partition.PartitionSeq(lsn))
+	}
+}
+
+func (t *Table) raiseLastPartSeq(seq partition.PartitionSeq) {
+	for {
+		cur := t.lastPartSeq.Load()
+		if uint64(seq) <= cur || t.lastPartSeq.CompareAndSwap(cur, uint64(seq)) {
 			return
 		}
 	}
 }
 
-// nextFirstVersion returns the version for a key that does not exist or is
-// expired.  every earlier version on this shard is at or below its record's
-// LSN, so lastLSN+1 exceeds every prior version.
+// nextFirstVersion returns the logical version for a key that does not exist
+// or is expired.  Every earlier version and list ItemSeq on this partition is
+// at or below its record's PartitionSeq, so max(lastPartSeq, appliedPartSeq)+1
+// exceeds every prior version even across partition migrations that reset
+// physical GroupLSN.
 func (t *Table) nextFirstVersion() uint64 {
-	return t.lastLSN.Load() + 1
+	return max(t.lastPartSeq.Load(), t.appliedPartSeq.Load()) + 1
 }
 
 // HasSweepableData reports conservatively whether this table may contain keys
