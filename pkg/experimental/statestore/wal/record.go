@@ -37,6 +37,7 @@ const (
 	RecKVOp                RecordType = 17
 	RecQueueOp             RecordType = 18
 	RecRunOp               RecordType = 19
+	RecPartitionBatch      RecordType = 20
 )
 
 // String returns a human-readable name for the RecordType.
@@ -80,6 +81,8 @@ func (t RecordType) String() string {
 		return "QueueOp"
 	case RecRunOp:
 		return "RunOp"
+	case RecPartitionBatch:
+		return "PartitionBatch"
 	default:
 		return fmt.Sprintf("RecordType(%d)", uint8(t))
 	}
