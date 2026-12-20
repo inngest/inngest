@@ -1,7 +1,7 @@
 // Package pebblepool provides workload-class-isolated Pebble DB pools for
 // multi-partition statestore engines (KV and Queue).
 //
-// Each Pool owns 1..4 Pebble DB instances tuned for a single WorkloadClass
+// Each Pool owns 1..8 Pebble DB instances tuned for a single WorkloadClass
 // (ClassKV or ClassQueue), multiplexing logical partitions inside a single
 // physical keyspace separated by namespace byte, PartitionID, and monotonic
 // incarnation.
@@ -27,7 +27,7 @@ type WorkloadClass uint8
 
 const (
 	// ClassKV configures Pebble for KV workloads: DefaultComparer, Snappy
-	// compression, 32 MiB memtables, and ValueSeparation for values >= 16 KiB.
+	// compression, 64 MiB memtables, and ValueSeparation for values >= 16 KiB.
 	ClassKV WorkloadClass = 1
 	// ClassQueue configures Pebble for Queue cold-index workloads: custom
 	// prefix-bloom comparer, NoCompression across L0-L6, 4 MiB memtables,
@@ -53,8 +53,8 @@ func (c WorkloadClass) Valid() bool {
 }
 
 const (
-	// DefaultKVMemTableBytes is the default Pebble memtable size for ClassKV (32 MiB).
-	DefaultKVMemTableBytes uint64 = 32 << 20
+	// DefaultKVMemTableBytes is the default Pebble memtable size for ClassKV (64 MiB).
+	DefaultKVMemTableBytes uint64 = 64 << 20
 	// DefaultQueueMemTableBytes is the default Pebble memtable size for ClassQueue (4 MiB).
 	DefaultQueueMemTableBytes uint64 = 4 << 20
 	// DefaultTinyIngestMaxBytes is the maximum logical payload size (64 KiB)
@@ -64,15 +64,20 @@ const (
 	DefaultReclaimInterval = 5 * time.Second
 
 	// MinNumDBs and MaxNumDBs bound the number of Pebble DBs per Pool.
-	MinNumDBs = 1
-	MaxNumDBs = 4
+	// DefaultKVNumDBs is the recommended multi-DB fan-out for ClassKV pools to
+	// avoid single-DB commitPipeline and L0 stalls under high concurrency.
+	MinNumDBs       = 1
+	MaxNumDBs       = 8
+	DefaultKVNumDBs = 4
 
 	dataBlockBytes  = 32 << 10
 	indexBlockBytes = 256 << 10
 	bloomBitsPerKey = 10
 
-	kvMemTableStopWritesThreshold = 3
-	kvL0StopWritesThreshold       = 12
+	kvMemTableStopWritesThreshold = 4
+	kvL0StopWritesThreshold       = 24
+	kvCompactionMinConcurrency    = 2
+	kvCompactionMaxConcurrency    = 4
 	kvValueSeparationMinBytes     = 16 << 10
 	kvValueSeparationMaxDepth     = 10
 	kvValueSeparationGarbageRatio = 0.20
@@ -123,7 +128,7 @@ type PoolConfig struct {
 	FS vfs.FS
 	// Class selects ClassKV or ClassQueue tuning and comparer. Required.
 	Class WorkloadClass
-	// NumDBs is the number of Pebble DB instances in this pool (1..4). Zero defaults to 1.
+	// NumDBs is the number of Pebble DB instances in this pool (1..8). Zero defaults to 1.
 	NumDBs int
 	// Cache is an optional caller-owned shared Pebble block cache. The caller
 	// retains ownership and must Unref it after Pool.Close returns.
@@ -131,7 +136,7 @@ type PoolConfig struct {
 	// Compactions is an optional node-wide compaction scheduler.
 	Compactions *pebblecompaction.Scheduler
 	// MemTableBytes overrides the per-DB memtable size. Zero uses the class
-	// default (32 MiB for ClassKV, 4 MiB for ClassQueue).
+	// default (64 MiB for ClassKV, 4 MiB for ClassQueue).
 	MemTableBytes uint64
 	// TinyIngestMaxBytes sets the maximum total logical key+value bytes imported
 	// via a single Pebble batch instead of SST ingestion. Zero defaults to 64 KiB.
@@ -268,6 +273,9 @@ func buildPebbleOptions(cfg PoolConfig, listener *pebble.EventListener) *pebble.
 		po.Comparer = pebble.DefaultComparer
 		po.MemTableStopWritesThreshold = kvMemTableStopWritesThreshold
 		po.L0StopWritesThreshold = kvL0StopWritesThreshold
+		po.CompactionConcurrencyRange = func() (int, int) {
+			return kvCompactionMinConcurrency, kvCompactionMaxConcurrency
+		}
 		snappyCompression := func() *sstable.CompressionProfile { return sstable.SnappyCompression }
 		for i := range po.Levels {
 			po.Levels[i].BlockSize = dataBlockBytes

@@ -28,7 +28,7 @@ type MemPool struct {
 	closed  bool
 }
 
-// NewMemPool creates an in-memory MemPool with numDBs (1..4, default 1) DBs.
+// NewMemPool creates an in-memory MemPool with numDBs (1..8, default 1) DBs.
 func NewMemPool(class WorkloadClass, numDBs int, tinyIngestMaxBytes int64, clock sys.Clock) (*MemPool, error) {
 	if !class.Valid() {
 		return nil, fmt.Errorf("%w: unsupported workload class %d", ErrInvalidConfig, class)
@@ -1645,6 +1645,402 @@ func ImportMemPartition(
 	return ImportMemPartitionWithOptions(ctx, db, groupID, partID, meta, iter, ImportOptions{})
 }
 
+// MemPartitionImporter mirrors PartitionImporter on MemDB.
+type MemPartitionImporter struct {
+	mu      sync.Mutex
+	db      *MemDB
+	groupID uint32
+	partID  partition.PartitionID
+
+	dstInc uint64
+	prefix [DataPrefixLen]byte
+	rk     string
+
+	tinyMaxBytes    int64
+	maxSSTFileBytes int64
+
+	closed       bool
+	spilled      bool
+	hasPrev      bool
+	lastKey      []byte
+	entryCount   uint64
+	totalBytes   int64
+	tinyEntries  []Entry
+	sstEntries   []Entry
+	sstFiles     int
+	sstFileBytes int64
+}
+
+// NewMemPartitionImporter reserves a fresh monotonic staging incarnation
+// (persisting [0x04] + [0x02][partID][dstInc] durably) and returns a streaming
+// MemPartitionImporter for (groupID, partID).
+func (d *MemDB) NewMemPartitionImporter(
+	ctx context.Context,
+	groupID uint32,
+	partID partition.PartitionID,
+) (*MemPartitionImporter, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d == nil {
+		return nil, fmt.Errorf("%w: nil MemDB", ErrInvalidConfig)
+	}
+	if !partID.Valid() {
+		return nil, partition.ErrInvalidPartitionID
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	d.incMu.Lock()
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		d.incMu.Unlock()
+		return nil, ErrClosed
+	}
+	if d.nextIncarnation >= math.MaxUint64-1 {
+		d.mu.Unlock()
+		d.incMu.Unlock()
+		return nil, ErrIncarnationExhaust
+	}
+	dstInc := d.nextIncarnation + 1
+	d.nextIncarnation = dstInc
+	d.pinLocked(partID, dstInc)
+
+	var cBuf [counterValLen]byte
+	var rkBuf [ReclaimKeyLen]byte
+	var rvBuf [reclaimValLen]byte
+	rk, err := EncodeReclaimKey(&rkBuf, partID, dstInc)
+	if err != nil {
+		delete(d.incPins, incKey{partID: partID, inc: dstInc})
+		d.mu.Unlock()
+		d.incMu.Unlock()
+		return nil, err
+	}
+	rkStr := string(rk)
+	d.live[string(counterKey)] = slices.Clone(encodeCounterVal(&cBuf, dstInc))
+	d.live[rkStr] = slices.Clone(encodeReclaimVal(&rvBuf, ReclaimReasonStaging, d.clock.Now().UnixNano()))
+	d.durable = cloneKVMap(d.live)
+	d.mu.Unlock()
+	d.incMu.Unlock()
+	d.pendingReclaims.Add(1)
+
+	lower, err := DataLowerBound(partID, dstInc)
+	if err != nil {
+		d.unpin(partID, dstInc)
+		return nil, err
+	}
+	var prefix [DataPrefixLen]byte
+	copy(prefix[:], lower)
+
+	return &MemPartitionImporter{
+		db:              d,
+		groupID:         groupID,
+		partID:          partID,
+		dstInc:          dstInc,
+		prefix:          prefix,
+		rk:              rkStr,
+		tinyMaxBytes:    d.tinyIngestMaxBytes,
+		maxSSTFileBytes: maxIngestSSTBytes,
+	}, nil
+}
+
+// Add appends one logical key/value pair in strictly ascending logical key order.
+func (imp *MemPartitionImporter) Add(logicalKey, val []byte) error {
+	if imp == nil {
+		return fmt.Errorf("%w: nil MemPartitionImporter", ErrInvalidConfig)
+	}
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+
+	if imp.closed {
+		return ErrClosed
+	}
+	if imp.hasPrev && bytes.Compare(imp.lastKey, logicalKey) >= 0 {
+		return fmt.Errorf("%w: prev=%x cur=%x", ErrUnsortedKeys, imp.lastKey, logicalKey)
+	}
+
+	kCopy := make([]byte, len(logicalKey))
+	copy(kCopy, logicalKey)
+	vCopy := make([]byte, len(val))
+	copy(vCopy, val)
+	entry := Entry{Key: kCopy, Value: vCopy}
+
+	newTotalBytes := imp.totalBytes + int64(len(logicalKey)+len(val))
+	if !imp.spilled && newTotalBytes <= imp.tinyMaxBytes {
+		imp.tinyEntries = append(imp.tinyEntries, entry)
+	} else {
+		if !imp.spilled {
+			for _, e := range imp.tinyEntries {
+				imp.appendSSTEntryLocked(e)
+			}
+			imp.tinyEntries = nil
+			imp.spilled = true
+		}
+		imp.appendSSTEntryLocked(entry)
+	}
+
+	imp.lastKey = append(imp.lastKey[:0], logicalKey...)
+	imp.hasPrev = true
+	imp.entryCount++
+	imp.totalBytes = newTotalBytes
+	return nil
+}
+
+func (imp *MemPartitionImporter) appendSSTEntryLocked(e Entry) {
+	if imp.sstFiles == 0 || imp.sstFileBytes >= imp.maxSSTFileBytes {
+		imp.sstFiles++
+		imp.sstFileBytes = 0
+	}
+	imp.sstEntries = append(imp.sstEntries, e)
+	imp.sstFileBytes += int64(DataPrefixLen + len(e.Key) + len(e.Value))
+}
+
+// LastKey returns a copy of the last accepted logical key, or nil if no keys
+// have been added yet.
+func (imp *MemPartitionImporter) LastKey() []byte {
+	if imp == nil {
+		return nil
+	}
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+	if !imp.hasPrev {
+		return nil
+	}
+	out := make([]byte, len(imp.lastKey))
+	copy(out, imp.lastKey)
+	return out
+}
+
+// EntryCount returns the number of entries accepted so far.
+func (imp *MemPartitionImporter) EntryCount() uint64 {
+	if imp == nil {
+		return 0
+	}
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+	return imp.entryCount
+}
+
+// TotalBytes returns the total logical key+value bytes accepted so far.
+func (imp *MemPartitionImporter) TotalBytes() int64 {
+	if imp == nil {
+		return 0
+	}
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+	return imp.totalBytes
+}
+
+// Incarnation returns the reserved destination incarnation for this import.
+func (imp *MemPartitionImporter) Incarnation() uint64 {
+	if imp == nil {
+		return 0
+	}
+	return imp.dstInc
+}
+
+// Finish completes the import, atomically activates [0x01][groupID][partID]
+// subject to opts CAS preconditions, flushes durability, and releases all
+// importer resources. One-shot: safe against errors and panics.
+func (imp *MemPartitionImporter) Finish(
+	ctx context.Context,
+	meta PartitionMeta,
+	opts ImportOptions,
+) (ImportStats, error) {
+	if imp == nil {
+		return ImportStats{}, fmt.Errorf("%w: nil MemPartitionImporter", ErrInvalidConfig)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+
+	if imp.closed {
+		return ImportStats{}, ErrClosed
+	}
+	defer imp.releaseLocked()
+
+	if err := ctx.Err(); err != nil {
+		return ImportStats{}, err
+	}
+
+	if meta.Version == 0 {
+		meta.Version = PartitionMetaVersion
+	}
+	if meta.State == 0 {
+		meta.State = StateActive
+	}
+	if meta.State == StateDeleted || !meta.State.Valid() {
+		return ImportStats{}, fmt.Errorf("%w: invalid import state %d", ErrInvalidMeta, meta.State)
+	}
+
+	usedFastPath := !imp.spilled
+	outMeta := meta
+	outMeta.Version = PartitionMetaVersion
+	outMeta.Incarnation = imp.dstInc
+
+	if !usedFastPath {
+		// Mirror DB.Ingest: ingested SSTs are durable immediately before activation.
+		imp.db.mu.Lock()
+		if imp.db.closed {
+			imp.db.mu.Unlock()
+			return ImportStats{}, ErrClosed
+		}
+		for _, e := range imp.sstEntries {
+			pk := string(EncodeDataKey(nil, imp.prefix, e.Key))
+			imp.db.live[pk] = slices.Clone(e.Value)
+			imp.db.durable[pk] = slices.Clone(e.Value)
+		}
+		imp.db.mu.Unlock()
+
+		if hook := imp.db.onAfterIngestBeforeActivate; hook != nil {
+			if err := hook(); err != nil {
+				return ImportStats{}, err
+			}
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return ImportStats{}, err
+	}
+
+	var mkBuf [PartMetaKeyLen]byte
+	var mvBuf [partMetaValLen]byte
+	var mv []byte
+
+	retiredOld := false
+	if err := func() error {
+		imp.db.incMu.Lock()
+		defer imp.db.incMu.Unlock()
+
+		imp.db.mu.RLock()
+		if imp.db.closed {
+			imp.db.mu.RUnlock()
+			return ErrClosed
+		}
+		existing, found, err := imp.db.readPartMetaLocked(imp.groupID, imp.partID)
+		imp.db.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+
+		hasLive := found && existing.State != StateDeleted
+		if opts.RequireAbsent && hasLive {
+			return fmt.Errorf("%w: group=%d part=%d inc=%d", ErrPartitionExists, imp.groupID, imp.partID, existing.Incarnation)
+		}
+		if opts.ExpectedOldIncarnation != 0 {
+			if !hasLive || existing.Incarnation != opts.ExpectedOldIncarnation {
+				return fmt.Errorf("%w: expected old inc=%d found=%v state=%s inc=%d",
+					ErrIncarnationMismatch, opts.ExpectedOldIncarnation, found, existing.State, existing.Incarnation)
+			}
+		}
+		if hasLive && existing.OwnershipEpoch > outMeta.OwnershipEpoch {
+			return fmt.Errorf("%w: existing epoch=%d > incoming epoch=%d for group=%d part=%d",
+				ErrStaleEpoch, existing.OwnershipEpoch, outMeta.OwnershipEpoch, imp.groupID, imp.partID)
+		}
+		if found && existing.ReclaimedBelowEpoch > outMeta.ReclaimedBelowEpoch {
+			outMeta.ReclaimedBelowEpoch = existing.ReclaimedBelowEpoch
+		}
+		mv, err = EncodePartMeta(&mvBuf, outMeta)
+		if err != nil {
+			return err
+		}
+
+		var oldInc uint64
+		var oldRK []byte
+		var oldRKBuf [ReclaimKeyLen]byte
+		var oldRVBuf [reclaimValLen]byte
+		if hasLive && existing.Incarnation != imp.dstInc {
+			oldInc = existing.Incarnation
+			oldRK, err = EncodeReclaimKey(&oldRKBuf, imp.partID, oldInc)
+			if err != nil {
+				return err
+			}
+			retiredOld = true
+		}
+
+		var transitioned []*MemPartitionHandle
+		if retiredOld {
+			transitioned = imp.db.hideRegisteredHandlesLocked(imp.partID, oldInc)
+		}
+		applied := false
+		defer func() {
+			if !applied {
+				restoreMemHiddenHandlesLocked(transitioned)
+			}
+		}()
+
+		imp.db.mu.Lock()
+		if imp.db.closed {
+			imp.db.mu.Unlock()
+			return ErrClosed
+		}
+		if usedFastPath {
+			for _, e := range imp.tinyEntries {
+				pk := string(EncodeDataKey(nil, imp.prefix, e.Key))
+				imp.db.live[pk] = slices.Clone(e.Value)
+			}
+		}
+		if retiredOld {
+			imp.db.live[string(oldRK)] = slices.Clone(encodeReclaimVal(&oldRVBuf, ReclaimReasonRetired, imp.db.clock.Now().UnixNano()))
+		}
+		delete(imp.db.live, imp.rk)
+		imp.db.live[string(EncodePartMetaKey(&mkBuf, imp.groupID, imp.partID))] = slices.Clone(mv)
+		imp.db.mu.Unlock()
+		applied = true
+		return nil
+	}(); err != nil {
+		return ImportStats{}, err
+	}
+
+	if !retiredOld {
+		imp.db.pendingReclaims.Add(-1)
+	}
+	if err := imp.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
+		return ImportStats{}, err
+	}
+
+	st := ImportStats{
+		Incarnation:       imp.dstInc,
+		Keys:              imp.entryCount,
+		Bytes:             uint64(imp.totalBytes),
+		UsedBatchFastPath: usedFastPath,
+	}
+	if !usedFastPath {
+		st.SSTFiles = imp.sstFiles
+		st.IngestBytes = uint64(imp.totalBytes)
+	}
+	return st, nil
+}
+
+// Abort cancels an in-progress MemPartitionImporter and releases its staging
+// incarnation pin. Idempotent: safe to call multiple times or after Finish.
+func (imp *MemPartitionImporter) Abort() error {
+	if imp == nil {
+		return nil
+	}
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+	imp.releaseLocked()
+	return nil
+}
+
+func (imp *MemPartitionImporter) releaseLocked() {
+	if imp.closed {
+		return
+	}
+	imp.closed = true
+	imp.tinyEntries = nil
+	imp.sstEntries = nil
+	if imp.db != nil {
+		imp.db.unpin(imp.partID, imp.dstInc)
+	}
+}
+
 // ImportMemPartitionWithOptions mirrors ImportPartitionWithOptions on MemDB.
 func ImportMemPartitionWithOptions(
 	ctx context.Context,
@@ -1678,214 +2074,27 @@ func ImportMemPartitionWithOptions(
 		return ImportStats{}, fmt.Errorf("%w: invalid import state %d", ErrInvalidMeta, meta.State)
 	}
 
-	// Reserve monotonic incarnation, pin it, persist [0x04]+[0x02], and flush.
-	db.incMu.Lock()
-	db.mu.Lock()
-	if db.closed {
-		db.mu.Unlock()
-		db.incMu.Unlock()
-		return ImportStats{}, ErrClosed
-	}
-	if db.nextIncarnation >= math.MaxUint64-1 {
-		db.mu.Unlock()
-		db.incMu.Unlock()
-		return ImportStats{}, ErrIncarnationExhaust
-	}
-	dstInc := db.nextIncarnation + 1
-	db.nextIncarnation = dstInc
-	db.pinLocked(partID, dstInc)
-
-	var cBuf [counterValLen]byte
-	var rkBuf [ReclaimKeyLen]byte
-	var rvBuf [reclaimValLen]byte
-	rk, err := EncodeReclaimKey(&rkBuf, partID, dstInc)
-	if err != nil {
-		delete(db.incPins, incKey{partID: partID, inc: dstInc})
-		db.mu.Unlock()
-		db.incMu.Unlock()
-		return ImportStats{}, err
-	}
-	db.live[string(counterKey)] = slices.Clone(encodeCounterVal(&cBuf, dstInc))
-	db.live[string(rk)] = slices.Clone(encodeReclaimVal(&rvBuf, ReclaimReasonStaging, db.clock.Now().UnixNano()))
-	db.durable = cloneKVMap(db.live)
-	db.mu.Unlock()
-	db.incMu.Unlock()
-	db.pendingReclaims.Add(1)
-	defer db.unpin(partID, dstInc)
-
-	lower, err := DataLowerBound(partID, dstInc)
+	imp, err := db.NewMemPartitionImporter(ctx, groupID, partID)
 	if err != nil {
 		return ImportStats{}, err
 	}
-	var prefix [DataPrefixLen]byte
-	copy(prefix[:], lower)
+	defer func() { _ = imp.Abort() }()
 
-	var (
-		entries    []Entry
-		prevKey    []byte
-		hasPrev    bool
-		totalBytes int64
-	)
 	if iter != nil {
 		for iter.Next() {
 			if err := ctx.Err(); err != nil {
 				return ImportStats{}, err
 			}
-			k := iter.Key()
-			v := iter.Value()
-			if hasPrev && bytes.Compare(prevKey, k) >= 0 {
-				return ImportStats{}, fmt.Errorf("%w: prev=%x cur=%x", ErrUnsortedKeys, prevKey, k)
+			if err := imp.Add(iter.Key(), iter.Value()); err != nil {
+				return ImportStats{}, err
 			}
-			prevKey = append(prevKey[:0], k...)
-			hasPrev = true
-			totalBytes += int64(len(k) + len(v))
-			entries = append(entries, Entry{
-				Key:   slices.Clone(k),
-				Value: slices.Clone(v),
-			})
 		}
 		if err := iter.Err(); err != nil {
 			return ImportStats{}, err
 		}
 	}
 
-	usedFastPath := totalBytes <= db.tinyIngestMaxBytes
-	outMeta := meta
-	outMeta.Version = PartitionMetaVersion
-	outMeta.Incarnation = dstInc
-
-	if !usedFastPath {
-		// Mirror DB.Ingest: ingested SSTs are durable immediately before activation.
-		db.mu.Lock()
-		if db.closed {
-			db.mu.Unlock()
-			return ImportStats{}, ErrClosed
-		}
-		for _, e := range entries {
-			pk := string(EncodeDataKey(nil, prefix, e.Key))
-			db.live[pk] = slices.Clone(e.Value)
-			db.durable[pk] = slices.Clone(e.Value)
-		}
-		db.mu.Unlock()
-
-		if hook := db.onAfterIngestBeforeActivate; hook != nil {
-			if err := hook(); err != nil {
-				return ImportStats{}, err
-			}
-		}
-	}
-
-	if err := ctx.Err(); err != nil {
-		return ImportStats{}, err
-	}
-
-	var mkBuf [PartMetaKeyLen]byte
-	var mvBuf [partMetaValLen]byte
-	var mv []byte
-
-	retiredOld := false
-	if err := func() error {
-		db.incMu.Lock()
-		defer db.incMu.Unlock()
-
-		db.mu.RLock()
-		if db.closed {
-			db.mu.RUnlock()
-			return ErrClosed
-		}
-		existing, found, err := db.readPartMetaLocked(groupID, partID)
-		db.mu.RUnlock()
-		if err != nil {
-			return err
-		}
-
-		hasLive := found && existing.State != StateDeleted
-		if opts.RequireAbsent && hasLive {
-			return fmt.Errorf("%w: group=%d part=%d inc=%d", ErrPartitionExists, groupID, partID, existing.Incarnation)
-		}
-		if opts.ExpectedOldIncarnation != 0 {
-			if !hasLive || existing.Incarnation != opts.ExpectedOldIncarnation {
-				return fmt.Errorf("%w: expected old inc=%d found=%v state=%s inc=%d",
-					ErrIncarnationMismatch, opts.ExpectedOldIncarnation, found, existing.State, existing.Incarnation)
-			}
-		}
-		if hasLive && existing.OwnershipEpoch > outMeta.OwnershipEpoch {
-			return fmt.Errorf("%w: existing epoch=%d > incoming epoch=%d for group=%d part=%d",
-				ErrStaleEpoch, existing.OwnershipEpoch, outMeta.OwnershipEpoch, groupID, partID)
-		}
-		if found && existing.ReclaimedBelowEpoch > outMeta.ReclaimedBelowEpoch {
-			outMeta.ReclaimedBelowEpoch = existing.ReclaimedBelowEpoch
-		}
-		mv, err = EncodePartMeta(&mvBuf, outMeta)
-		if err != nil {
-			return err
-		}
-
-		var oldInc uint64
-		var oldRK []byte
-		var oldRKBuf [ReclaimKeyLen]byte
-		var oldRVBuf [reclaimValLen]byte
-		if hasLive && existing.Incarnation != dstInc {
-			oldInc = existing.Incarnation
-			oldRK, err = EncodeReclaimKey(&oldRKBuf, partID, oldInc)
-			if err != nil {
-				return err
-			}
-			retiredOld = true
-		}
-
-		var transitioned []*MemPartitionHandle
-		if retiredOld {
-			transitioned = db.hideRegisteredHandlesLocked(partID, oldInc)
-		}
-		applied := false
-		defer func() {
-			if !applied {
-				restoreMemHiddenHandlesLocked(transitioned)
-			}
-		}()
-
-		db.mu.Lock()
-		if db.closed {
-			db.mu.Unlock()
-			return ErrClosed
-		}
-		if usedFastPath {
-			for _, e := range entries {
-				pk := string(EncodeDataKey(nil, prefix, e.Key))
-				db.live[pk] = slices.Clone(e.Value)
-			}
-		}
-		if retiredOld {
-			db.live[string(oldRK)] = slices.Clone(encodeReclaimVal(&oldRVBuf, ReclaimReasonRetired, db.clock.Now().UnixNano()))
-		}
-		delete(db.live, string(rk))
-		db.live[string(EncodePartMetaKey(&mkBuf, groupID, partID))] = slices.Clone(mv)
-		db.mu.Unlock()
-		applied = true
-		return nil
-	}(); err != nil {
-		return ImportStats{}, err
-	}
-
-	if !retiredOld {
-		db.pendingReclaims.Add(-1)
-	}
-	if err := db.FlushContext(context.WithoutCancel(ctx)); err != nil {
-		return ImportStats{}, err
-	}
-
-	st := ImportStats{
-		Incarnation:       dstInc,
-		Keys:              uint64(len(entries)),
-		Bytes:             uint64(totalBytes),
-		UsedBatchFastPath: usedFastPath,
-	}
-	if !usedFastPath {
-		st.SSTFiles = 1
-		st.IngestBytes = uint64(totalBytes)
-	}
-	return st, nil
+	return imp.Finish(ctx, meta, opts)
 }
 
 // RunReclaimOnce physically removes unpinned, inactive incarnations in MemDB.

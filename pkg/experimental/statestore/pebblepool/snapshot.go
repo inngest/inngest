@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/objstorage/objstorageprovider"
@@ -240,6 +242,436 @@ func ImportPartition(
 	return ImportPartitionWithOptions(ctx, db, groupID, partID, meta, iter, ImportOptions{})
 }
 
+// PartitionImporter streams sorted logical key/value pairs directly into
+// bounded-RAM on-disk SST files (or a single Pebble batch when total bytes stay
+// within TinyIngestMaxBytes) under a freshly reserved monotonic incarnation.
+//
+// Callers MUST terminate every PartitionImporter with either Finish or Abort
+// (e.g. `defer func() { _ = imp.Abort() }()` right after NewPartitionImporter)
+// so the staging incarnation pin, DB op refcount, and temp SST files are always
+// released.
+type PartitionImporter struct {
+	mu      sync.Mutex
+	db      *DB
+	groupID uint32
+	partID  partition.PartitionID
+
+	dstInc uint64
+	dstPin *atomic.Int64
+	prefix [DataPrefixLen]byte
+
+	tinyMaxBytes    int64
+	maxSSTFileBytes int64
+
+	closed      bool
+	spilled     bool
+	writeErr    error
+	hasPrev     bool
+	lastKey     []byte
+	entryCount  uint64
+	totalBytes  int64
+	tinyEntries []Entry
+
+	sstPaths       []string
+	sstWriter      *sstable.Writer
+	sstFileBytes   int64
+	sstFileIdx     int
+	physKeyBuf     []byte
+	writerOpts     sstable.WriterOptions
+	writerOptsInit bool
+	tmpDirCreated  bool
+}
+
+// NewPartitionImporter reserves a fresh monotonic staging incarnation (persisting
+// [0x04] + [0x02][partID][dstInc] and flushing once) and returns a streaming
+// PartitionImporter for (groupID, partID).
+func (d *DB) NewPartitionImporter(
+	ctx context.Context,
+	groupID uint32,
+	partID partition.PartitionID,
+) (*PartitionImporter, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d == nil {
+		return nil, fmt.Errorf("%w: nil DB", ErrInvalidConfig)
+	}
+	if !partID.Valid() {
+		return nil, partition.ErrInvalidPartitionID
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := d.acquireOp(); err != nil {
+		return nil, err
+	}
+	ok := false
+	var dstPin *atomic.Int64
+	defer func() {
+		if !ok {
+			if dstPin != nil {
+				dstPin.Add(-1)
+			}
+			d.releaseOp()
+		}
+	}()
+
+	dstInc, pin, err := d.reserveStagingIncarnation(ctx, partID)
+	if err != nil {
+		return nil, err
+	}
+	dstPin = pin
+
+	lower, err := DataLowerBound(partID, dstInc)
+	if err != nil {
+		return nil, err
+	}
+	var prefix [DataPrefixLen]byte
+	copy(prefix[:], lower)
+
+	ok = true
+	return &PartitionImporter{
+		db:              d,
+		groupID:         groupID,
+		partID:          partID,
+		dstInc:          dstInc,
+		dstPin:          dstPin,
+		prefix:          prefix,
+		tinyMaxBytes:    d.tinyIngestMaxBytes,
+		maxSSTFileBytes: maxIngestSSTBytes,
+	}, nil
+}
+
+// Add appends one logical key/value pair in strictly ascending logical key order.
+// While total logical bytes remain <= TinyIngestMaxBytes, entries are buffered in
+// memory for the single-batch fast path. Once the threshold is exceeded, buffered
+// entries are spilled to an on-disk SST file, RAM is released, and all subsequent
+// entries stream directly to rotated L6 SST files.
+func (imp *PartitionImporter) Add(logicalKey, val []byte) error {
+	if imp == nil {
+		return fmt.Errorf("%w: nil PartitionImporter", ErrInvalidConfig)
+	}
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+
+	if imp.closed {
+		return ErrClosed
+	}
+	if imp.writeErr != nil {
+		return imp.writeErr
+	}
+	if imp.hasPrev && bytes.Compare(imp.lastKey, logicalKey) >= 0 {
+		return fmt.Errorf("%w: prev=%x cur=%x", ErrUnsortedKeys, imp.lastKey, logicalKey)
+	}
+
+	newTotalBytes := imp.totalBytes + int64(len(logicalKey)+len(val))
+	if !imp.spilled && newTotalBytes <= imp.tinyMaxBytes {
+		kCopy := make([]byte, len(logicalKey))
+		copy(kCopy, logicalKey)
+		vCopy := make([]byte, len(val))
+		copy(vCopy, val)
+		imp.tinyEntries = append(imp.tinyEntries, Entry{Key: kCopy, Value: vCopy})
+		imp.lastKey = append(imp.lastKey[:0], logicalKey...)
+		imp.hasPrev = true
+		imp.entryCount++
+		imp.totalBytes = newTotalBytes
+		return nil
+	}
+
+	if !imp.spilled {
+		for _, e := range imp.tinyEntries {
+			if err := imp.writeToSSTLocked(e.Key, e.Value); err != nil {
+				imp.writeErr = err
+				return err
+			}
+		}
+		imp.tinyEntries = nil
+		imp.spilled = true
+	}
+	if err := imp.writeToSSTLocked(logicalKey, val); err != nil {
+		imp.writeErr = err
+		return err
+	}
+
+	imp.lastKey = append(imp.lastKey[:0], logicalKey...)
+	imp.hasPrev = true
+	imp.entryCount++
+	imp.totalBytes = newTotalBytes
+	return nil
+}
+
+// LastKey returns a copy of the last accepted logical key, or nil if no keys
+// have been added yet.
+func (imp *PartitionImporter) LastKey() []byte {
+	if imp == nil {
+		return nil
+	}
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+	if !imp.hasPrev {
+		return nil
+	}
+	out := make([]byte, len(imp.lastKey))
+	copy(out, imp.lastKey)
+	return out
+}
+
+// EntryCount returns the number of entries accepted so far.
+func (imp *PartitionImporter) EntryCount() uint64 {
+	if imp == nil {
+		return 0
+	}
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+	return imp.entryCount
+}
+
+// TotalBytes returns the total logical key+value bytes accepted so far.
+func (imp *PartitionImporter) TotalBytes() int64 {
+	if imp == nil {
+		return 0
+	}
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+	return imp.totalBytes
+}
+
+// Incarnation returns the reserved destination incarnation for this import.
+func (imp *PartitionImporter) Incarnation() uint64 {
+	if imp == nil {
+		return 0
+	}
+	return imp.dstInc
+}
+
+// Finish completes the import (applying the tiny batch or ingesting spilled
+// SSTs), atomically activates [0x01][groupID][partID] subject to opts CAS
+// preconditions, flushes durability, and releases all importer resources.
+//
+// Finish is one-shot: whether it succeeds, fails, or panics, the importer is
+// closed and its staging pin, DB op refcount, and temp SST files are released.
+func (imp *PartitionImporter) Finish(
+	ctx context.Context,
+	meta PartitionMeta,
+	opts ImportOptions,
+) (ImportStats, error) {
+	if imp == nil {
+		return ImportStats{}, fmt.Errorf("%w: nil PartitionImporter", ErrInvalidConfig)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+
+	if imp.closed {
+		return ImportStats{}, ErrClosed
+	}
+	defer func() { _ = imp.releaseLocked() }()
+
+	if imp.writeErr != nil {
+		return ImportStats{}, imp.writeErr
+	}
+	if err := ctx.Err(); err != nil {
+		return ImportStats{}, err
+	}
+
+	if meta.Version == 0 {
+		meta.Version = PartitionMetaVersion
+	}
+	if meta.State == 0 {
+		meta.State = StateActive
+	}
+	if meta.State == StateDeleted || !meta.State.Valid() {
+		return ImportStats{}, fmt.Errorf("%w: invalid import state %d", ErrInvalidMeta, meta.State)
+	}
+
+	outMeta := meta
+	outMeta.Version = PartitionMetaVersion
+	outMeta.Incarnation = imp.dstInc
+
+	// Fast path: tiny partition (<= TinyIngestMaxBytes, including empty 0-key).
+	if !imp.spilled {
+		b := imp.db.pebble.NewBatch()
+		defer func() { _ = b.Close() }()
+
+		for _, e := range imp.tinyEntries {
+			imp.physKeyBuf = EncodeDataKey(imp.physKeyBuf[:0], imp.prefix, e.Key)
+			if err := b.Set(imp.physKeyBuf, e.Value, nil); err != nil {
+				return ImportStats{}, err
+			}
+		}
+		retiredOld, err := imp.db.commitActivationBatch(b, imp.groupID, imp.partID, imp.dstInc, outMeta, opts)
+		if err != nil {
+			return ImportStats{}, err
+		}
+		if !retiredOld {
+			imp.db.pendingReclaims.Add(-1)
+		}
+		// Activation is already committed in memory (and any replaced oldInc
+		// handles are hidden); flush without honoring caller ctx cancellation
+		// (still bounded by db.closed).
+		if err := imp.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
+			return ImportStats{}, err
+		}
+		return ImportStats{
+			Incarnation:       imp.dstInc,
+			Keys:              imp.entryCount,
+			Bytes:             uint64(imp.totalBytes),
+			UsedBatchFastPath: true,
+		}, nil
+	}
+
+	// SST ingest path: finish & sync final SST file, then ingest into Pebble.
+	if imp.sstWriter != nil {
+		w := imp.sstWriter
+		imp.sstWriter = nil
+		if err := w.Close(); err != nil {
+			return ImportStats{}, fmt.Errorf("statestore/pebblepool: close ingest sst: %w", err)
+		}
+	}
+
+	ingestStats, err := imp.db.pebble.IngestWithStats(ctx, imp.sstPaths)
+	if err != nil {
+		return ImportStats{}, fmt.Errorf("statestore/pebblepool: ingest sst: %w", err)
+	}
+
+	if hook := imp.db.onAfterIngestBeforeActivate; hook != nil {
+		if err := hook(); err != nil {
+			return ImportStats{}, err
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return ImportStats{}, err
+	}
+
+	b := imp.db.pebble.NewBatch()
+	defer func() { _ = b.Close() }()
+
+	retiredOld, err := imp.db.commitActivationBatch(b, imp.groupID, imp.partID, imp.dstInc, outMeta, opts)
+	if err != nil {
+		return ImportStats{}, err
+	}
+	if !retiredOld {
+		imp.db.pendingReclaims.Add(-1)
+	}
+	if err := imp.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
+		return ImportStats{}, err
+	}
+
+	return ImportStats{
+		Incarnation:              imp.dstInc,
+		Keys:                     imp.entryCount,
+		Bytes:                    uint64(imp.totalBytes),
+		UsedBatchFastPath:        false,
+		SSTFiles:                 len(imp.sstPaths),
+		IngestBytes:              ingestStats.Bytes,
+		MemtableOverlappingFiles: ingestStats.MemtableOverlappingFiles,
+		ApproxIngestedIntoL0:     ingestStats.ApproxIngestedIntoL0Bytes,
+	}, nil
+}
+
+// Abort cancels an in-progress import, closing any open SST writer, deleting
+// all temporary SST files, and releasing the staging incarnation pin and DB op
+// refcount. Safe to call multiple times or after Finish (idempotent no-op).
+// Any reserved [0x02][partID][dstInc] entry remains in reclaim_queue for safe
+// background reclamation.
+func (imp *PartitionImporter) Abort() error {
+	if imp == nil {
+		return nil
+	}
+	imp.mu.Lock()
+	defer imp.mu.Unlock()
+	return imp.releaseLocked()
+}
+
+func (imp *PartitionImporter) openNextSSTLocked() error {
+	if imp.sstWriter != nil {
+		w := imp.sstWriter
+		imp.sstWriter = nil
+		if err := w.Close(); err != nil {
+			return fmt.Errorf("statestore/pebblepool: close ingest sst: %w", err)
+		}
+		imp.sstFileBytes = 0
+	}
+	if !imp.tmpDirCreated {
+		if err := imp.db.fs.MkdirAll(imp.db.ingestTmpDir(), 0o755); err != nil {
+			return fmt.Errorf("statestore/pebblepool: mkdir ingest-tmp: %w", err)
+		}
+		imp.tmpDirCreated = true
+	}
+	if !imp.writerOptsInit {
+		imp.writerOpts = imp.db.opts.MakeWriterOptions(6, imp.db.pebble.FormatMajorVersion().MaxTableFormat())
+		imp.writerOptsInit = true
+	}
+	name := fmt.Sprintf("import-%d-%d-%d.sst", imp.partID, imp.dstInc, imp.sstFileIdx)
+	imp.sstFileIdx++
+	path := imp.db.fs.PathJoin(imp.db.ingestTmpDir(), name)
+	f, err := imp.db.fs.Create(path, vfs.WriteCategoryUnspecified)
+	if err != nil {
+		return fmt.Errorf("statestore/pebblepool: create temp sst %s: %w", path, err)
+	}
+	imp.sstPaths = append(imp.sstPaths, path)
+	imp.sstWriter = sstable.NewWriter(objstorageprovider.NewFileWritable(f), imp.writerOpts)
+	return nil
+}
+
+func (imp *PartitionImporter) writeToSSTLocked(lk, val []byte) error {
+	if imp.sstWriter == nil || imp.sstFileBytes >= imp.maxSSTFileBytes {
+		if err := imp.openNextSSTLocked(); err != nil {
+			return err
+		}
+	}
+	imp.physKeyBuf = EncodeDataKey(imp.physKeyBuf[:0], imp.prefix, lk)
+	if err := imp.sstWriter.Set(imp.physKeyBuf, val); err != nil {
+		return fmt.Errorf("statestore/pebblepool: write sst entry: %w", err)
+	}
+	imp.sstFileBytes += int64(len(imp.physKeyBuf) + len(val))
+	return nil
+}
+
+func (imp *PartitionImporter) removeTempSSTsLocked() {
+	for _, p := range imp.sstPaths {
+		if rerr := imp.db.fs.Remove(p); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			imp.db.logger.Warn("pebblepool: failed removing temp ingest sst", "path", p, "err", rerr)
+		}
+	}
+	imp.sstPaths = nil
+}
+
+func (imp *PartitionImporter) releaseLocked() error {
+	if imp.closed {
+		return nil
+	}
+	imp.closed = true
+	imp.tinyEntries = nil
+
+	// Outer defer ensures dstPin and opState are ALWAYS released even if
+	// sstWriter.Close() or fs.Remove() panics.
+	defer func() {
+		if imp.dstPin != nil {
+			imp.dstPin.Add(-1)
+			imp.dstPin = nil
+		}
+		if imp.db != nil {
+			imp.db.releaseOp()
+		}
+	}()
+	defer imp.removeTempSSTsLocked()
+
+	if imp.sstWriter != nil {
+		w := imp.sstWriter
+		imp.sstWriter = nil
+		if err := w.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ImportPartitionWithOptions behaves like ImportPartition while additionally
 // enforcing optional CAS preconditions in opts atomically during activation.
 func ImportPartitionWithOptions(
@@ -274,134 +706,18 @@ func ImportPartitionWithOptions(
 		return ImportStats{}, fmt.Errorf("%w: invalid import state %d", ErrInvalidMeta, meta.State)
 	}
 
-	if err := db.acquireOp(); err != nil {
-		return ImportStats{}, err
-	}
-	defer db.releaseOp()
-
-	dstInc, dstPin, err := db.reserveStagingIncarnation(ctx, partID)
+	imp, err := db.NewPartitionImporter(ctx, groupID, partID)
 	if err != nil {
 		return ImportStats{}, err
 	}
-	defer dstPin.Add(-1)
-
-	lower, err := DataLowerBound(partID, dstInc)
-	if err != nil {
-		return ImportStats{}, err
-	}
-	var prefix [DataPrefixLen]byte
-	copy(prefix[:], lower)
-
-	var (
-		buffered       []Entry
-		prevKey        []byte
-		hasPrev        bool
-		keyCount       uint64
-		totalBytes     int64
-		sstPaths       []string
-		sstWriter      *sstable.Writer
-		sstFileBytes   int64
-		sstFileIdx     int
-		physKeyBuf     []byte
-		writerOpts     sstable.WriterOptions
-		writerOptsInit bool
-		tmpDirCreated  bool
-	)
-
-	// Panic-safe and error-safe cleanup of any open writer and temp SST files.
-	defer func() {
-		if sstWriter != nil {
-			_ = sstWriter.Close()
-			sstWriter = nil
-		}
-		for _, p := range sstPaths {
-			if rerr := db.fs.Remove(p); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				db.logger.Warn("pebblepool: failed removing temp ingest sst", "path", p, "err", rerr)
-			}
-		}
-	}()
-
-	openNextSST := func() error {
-		if sstWriter != nil {
-			w := sstWriter
-			sstWriter = nil
-			if err := w.Close(); err != nil {
-				return fmt.Errorf("statestore/pebblepool: close ingest sst: %w", err)
-			}
-			sstFileBytes = 0
-		}
-		if !tmpDirCreated {
-			if err := db.fs.MkdirAll(db.ingestTmpDir(), 0o755); err != nil {
-				return fmt.Errorf("statestore/pebblepool: mkdir ingest-tmp: %w", err)
-			}
-			tmpDirCreated = true
-		}
-		if !writerOptsInit {
-			writerOpts = db.opts.MakeWriterOptions(6, db.pebble.FormatMajorVersion().MaxTableFormat())
-			writerOptsInit = true
-		}
-		name := fmt.Sprintf("import-%d-%d-%d.sst", partID, dstInc, sstFileIdx)
-		sstFileIdx++
-		path := db.fs.PathJoin(db.ingestTmpDir(), name)
-		f, err := db.fs.Create(path, vfs.WriteCategoryUnspecified)
-		if err != nil {
-			return fmt.Errorf("statestore/pebblepool: create temp sst %s: %w", path, err)
-		}
-		sstPaths = append(sstPaths, path)
-		sstWriter = sstable.NewWriter(objstorageprovider.NewFileWritable(f), writerOpts)
-		return nil
-	}
-
-	writeToSST := func(lk, val []byte) error {
-		if sstWriter == nil || sstFileBytes >= maxIngestSSTBytes {
-			if err := openNextSST(); err != nil {
-				return err
-			}
-		}
-		physKeyBuf = EncodeDataKey(physKeyBuf[:0], prefix, lk)
-		if err := sstWriter.Set(physKeyBuf, val); err != nil {
-			return fmt.Errorf("statestore/pebblepool: write sst entry: %w", err)
-		}
-		sstFileBytes += int64(len(physKeyBuf) + len(val))
-		return nil
-	}
+	defer func() { _ = imp.Abort() }()
 
 	if iter != nil {
 		for iter.Next() {
 			if err := ctx.Err(); err != nil {
 				return ImportStats{}, err
 			}
-			k := iter.Key()
-			v := iter.Value()
-			if hasPrev && bytes.Compare(prevKey, k) >= 0 {
-				return ImportStats{}, fmt.Errorf("%w: prev=%x cur=%x", ErrUnsortedKeys, prevKey, k)
-			}
-			prevKey = append(prevKey[:0], k...)
-			hasPrev = true
-
-			entryBytes := int64(len(k) + len(v))
-			totalBytes += entryBytes
-			keyCount++
-
-			if sstWriter == nil && totalBytes <= db.tinyIngestMaxBytes {
-				kCopy := make([]byte, len(k))
-				copy(kCopy, k)
-				vCopy := make([]byte, len(v))
-				copy(vCopy, v)
-				buffered = append(buffered, Entry{Key: kCopy, Value: vCopy})
-				continue
-			}
-
-			// Crossed TinyIngestMaxBytes threshold: spill buffered entries to SST.
-			if len(buffered) > 0 {
-				for _, e := range buffered {
-					if err := writeToSST(e.Key, e.Value); err != nil {
-						return ImportStats{}, err
-					}
-				}
-				buffered = nil
-			}
-			if err := writeToSST(k, v); err != nil {
+			if err := imp.Add(iter.Key(), iter.Value()); err != nil {
 				return ImportStats{}, err
 			}
 		}
@@ -410,93 +726,7 @@ func ImportPartitionWithOptions(
 		}
 	}
 
-	outMeta := meta
-	outMeta.Version = PartitionMetaVersion
-	outMeta.Incarnation = dstInc
-
-	// Fast path: tiny partition (<= TinyIngestMaxBytes, including empty 0-key).
-	if len(sstPaths) == 0 {
-		if err := ctx.Err(); err != nil {
-			return ImportStats{}, err
-		}
-		b := db.pebble.NewBatch()
-		defer func() { _ = b.Close() }()
-
-		for _, e := range buffered {
-			physKeyBuf = EncodeDataKey(physKeyBuf[:0], prefix, e.Key)
-			if err := b.Set(physKeyBuf, e.Value, nil); err != nil {
-				return ImportStats{}, err
-			}
-		}
-		retiredOld, err := db.commitActivationBatch(b, groupID, partID, dstInc, outMeta, opts)
-		if err != nil {
-			return ImportStats{}, err
-		}
-		if !retiredOld {
-			db.pendingReclaims.Add(-1)
-		}
-		// Activation is already committed in memory (and any replaced oldInc
-		// handles are hidden); flush without honoring caller ctx cancellation
-		// (still bounded by db.closed).
-		if err := db.FlushContext(context.WithoutCancel(ctx)); err != nil {
-			return ImportStats{}, err
-		}
-		return ImportStats{
-			Incarnation:       dstInc,
-			Keys:              keyCount,
-			Bytes:             uint64(totalBytes),
-			UsedBatchFastPath: true,
-		}, nil
-	}
-
-	// SST ingest path: finish & sync final SST file, then ingest into Pebble.
-	if sstWriter != nil {
-		w := sstWriter
-		sstWriter = nil
-		if err := w.Close(); err != nil {
-			return ImportStats{}, fmt.Errorf("statestore/pebblepool: close ingest sst: %w", err)
-		}
-	}
-
-	ingestStats, err := db.pebble.IngestWithStats(ctx, sstPaths)
-	if err != nil {
-		return ImportStats{}, fmt.Errorf("statestore/pebblepool: ingest sst: %w", err)
-	}
-
-	if hook := db.onAfterIngestBeforeActivate; hook != nil {
-		if err := hook(); err != nil {
-			return ImportStats{}, err
-		}
-	}
-
-	if err := ctx.Err(); err != nil {
-		return ImportStats{}, err
-	}
-
-	b := db.pebble.NewBatch()
-	defer func() { _ = b.Close() }()
-
-	retiredOld, err := db.commitActivationBatch(b, groupID, partID, dstInc, outMeta, opts)
-	if err != nil {
-		return ImportStats{}, err
-	}
-	if !retiredOld {
-		db.pendingReclaims.Add(-1)
-	}
-	if err := db.FlushContext(context.WithoutCancel(ctx)); err != nil {
-		return ImportStats{}, err
-	}
-
-	return ImportStats{
-		Incarnation:              dstInc,
-		Keys:                     keyCount,
-		Bytes:                    uint64(totalBytes),
-		UsedBatchFastPath:        false,
-		SSTFiles:                 len(sstPaths),
-		IngestBytes:              ingestStats.Bytes,
-		MemtableOverlappingFiles: ingestStats.MemtableOverlappingFiles,
-		ApproxIngestedIntoL0:     ingestStats.ApproxIngestedIntoL0Bytes,
-	}, nil
+	return imp.Finish(ctx, meta, opts)
 }
 
 // commitActivationBatch atomically under d.incMu.Lock():

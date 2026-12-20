@@ -76,10 +76,59 @@ func TestConfigValidationAndPoolMetaMismatch(t *testing.T) {
 	_, err = Open(PoolConfig{Dir: "/p", FS: fs, Class: WorkloadClass(99), Cache: cache})
 	require.ErrorIs(t, err, ErrInvalidConfig)
 
-	_, err = Open(PoolConfig{Dir: "/p", FS: fs, Class: ClassKV, NumDBs: 5, Cache: cache})
+	_, err = Open(PoolConfig{Dir: "/p", FS: fs, Class: ClassKV, NumDBs: MaxNumDBs + 1, Cache: cache})
+	require.ErrorIs(t, err, ErrInvalidConfig)
+
+	_, err = Open(PoolConfig{Dir: "/p", FS: fs, Class: ClassKV, NumDBs: -1, Cache: cache})
 	require.ErrorIs(t, err, ErrInvalidConfig)
 
 	_, err = Open(PoolConfig{Dir: "/p", FS: fs, Class: ClassKV, TinyIngestMaxBytes: -1, Cache: cache})
+	require.ErrorIs(t, err, ErrInvalidConfig)
+
+	// Verify ClassKV tuned defaults (multi-DB fan-out + write-stall thresholds).
+	require.Equal(t, 8, MaxNumDBs)
+	require.Equal(t, 4, DefaultKVNumDBs)
+	require.Equal(t, uint64(64<<20), DefaultKVMemTableBytes)
+
+	kvCfg, err := (PoolConfig{
+		Dir:    "/kv-opts-check",
+		FS:     fs,
+		Class:  ClassKV,
+		NumDBs: DefaultKVNumDBs,
+		Cache:  cache,
+	}).validateAndNormalize()
+	require.NoError(t, err)
+	require.Equal(t, DefaultKVNumDBs, kvCfg.NumDBs)
+	require.Equal(t, DefaultKVMemTableBytes, kvCfg.MemTableBytes)
+	kvOpts := buildPebbleOptions(kvCfg, nil)
+	require.Equal(t, DefaultKVMemTableBytes, kvOpts.MemTableSize)
+	require.Equal(t, 4, kvOpts.MemTableStopWritesThreshold)
+	require.Equal(t, 24, kvOpts.L0StopWritesThreshold)
+	minC, maxC := kvOpts.CompactionConcurrencyRange()
+	require.Equal(t, 2, minC)
+	require.Equal(t, 4, maxC)
+
+	// Verify NumDBs == MaxNumDBs (8) opens cleanly on both Pool and MemPool.
+	pMax, err := Open(PoolConfig{
+		Dir:                "/pool-max-dbs",
+		FS:                 fs,
+		Class:              ClassKV,
+		NumDBs:             MaxNumDBs,
+		Cache:              cache,
+		MemTableBytes:      1 << 20,
+		DisableAutoReclaim: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, MaxNumDBs, pMax.NumDBs())
+	require.Same(t, pMax.DBForGroup(0), pMax.DBForGroup(uint32(MaxNumDBs)))
+	require.NotSame(t, pMax.DBForGroup(0), pMax.DBForGroup(7))
+	require.NoError(t, pMax.Close())
+
+	mpMax, err := NewMemPool(ClassKV, MaxNumDBs, 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, MaxNumDBs, mpMax.NumDBs())
+	require.NoError(t, mpMax.Close())
+	_, err = NewMemPool(ClassKV, MaxNumDBs+1, 0, nil)
 	require.ErrorIs(t, err, ErrInvalidConfig)
 
 	// Open a valid 2-DB KV pool, close it, then try reopening with wrong class or NumDBs.
@@ -2306,4 +2355,610 @@ func TestHardeningH1_AdversarialP1Regressions(t *testing.T) {
 	require.Equal(t, 0, pinMapLen, "incPinCounters must be empty after Hide -> Reclaim -> Handle.Close")
 	require.Equal(t, int64(0), db.PinnedCount())
 	require.NoError(t, pool.Close())
+}
+
+func countTempSSTFiles(t *testing.T, db *DB) int {
+	t.Helper()
+	entries, err := db.fs.List(db.ingestTmpDir())
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	require.NoError(t, err)
+	n := 0
+	for _, name := range entries {
+		if strings.HasSuffix(name, ".sst") {
+			n++
+		}
+	}
+	return n
+}
+
+func TestPartitionImporter_StreamingMultiChunkAndSSTRotation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pebble", func(t *testing.T) {
+		fs := vfs.NewMem()
+		cache := pebble.NewCache(16 << 20)
+		defer cache.Unref()
+		pool, err := Open(PoolConfig{
+			Dir:                "/imp-stream-pebble",
+			FS:                 fs,
+			Class:              ClassKV,
+			NumDBs:             1,
+			Cache:              cache,
+			MemTableBytes:      2 << 20,
+			TinyIngestMaxBytes: 1024,
+			DisableAutoReclaim: true,
+		})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, pool.Close()) }()
+		db := pool.DBForGroup(1)
+
+		// 1. Empty 0-key fast path.
+		impEmpty, err := db.NewPartitionImporter(ctx, 1, 10)
+		require.NoError(t, err)
+		require.Nil(t, impEmpty.LastKey())
+		require.Equal(t, uint64(0), impEmpty.EntryCount())
+		require.Equal(t, int64(0), impEmpty.TotalBytes())
+		require.Positive(t, impEmpty.Incarnation())
+		stEmpty, err := impEmpty.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		require.NoError(t, err)
+		require.True(t, stEmpty.UsedBatchFastPath)
+		require.Equal(t, uint64(0), stEmpty.Keys)
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		// 2. Tiny batch fast path (<= TinyIngestMaxBytes).
+		impTiny, err := db.NewPartitionImporter(ctx, 1, 11)
+		require.NoError(t, err)
+		require.NoError(t, impTiny.Add([]byte("a"), []byte("1")))
+		require.NoError(t, impTiny.Add([]byte("b"), []byte("2")))
+		lk := impTiny.LastKey()
+		require.Equal(t, []byte("b"), lk)
+		lk[0] = 'Z' // mutating returned copy must not corrupt importer state
+		require.Equal(t, []byte("b"), impTiny.LastKey())
+		require.Equal(t, uint64(2), impTiny.EntryCount())
+		require.Equal(t, int64(4), impTiny.TotalBytes())
+		stTiny, err := impTiny.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		require.NoError(t, err)
+		require.True(t, stTiny.UsedBatchFastPath)
+		require.Equal(t, uint64(2), stTiny.Keys)
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		// 3. Multi-chunk streaming import exceeding TinyIngestMaxBytes with SST rotation.
+		imp, err := db.NewPartitionImporter(ctx, 1, 12)
+		require.NoError(t, err)
+		imp.maxSSTFileBytes = 4096 // force rotation across multiple SST files
+
+		const (
+			chunks       = 4
+			keysPerChunk = 32
+			totalKeys    = chunks * keysPerChunk
+			valSize      = 256
+		)
+		expected := make(map[string][]byte, totalKeys)
+		var wantBytes int64
+		for c := range chunks {
+			for i := range keysPerChunk {
+				idx := c*keysPerChunk + i
+				k := fmt.Sprintf("chunk-%02d-key-%05d", c, idx)
+				v := bytes.Repeat([]byte{byte((idx % 251) + 1)}, valSize)
+				expected[k] = v
+				wantBytes += int64(len(k) + len(v))
+				require.NoError(t, imp.Add([]byte(k), v))
+			}
+			require.Equal(t, uint64((c+1)*keysPerChunk), imp.EntryCount())
+			require.Equal(t, wantBytes, imp.TotalBytes())
+		}
+		require.True(t, imp.spilled)
+		require.Nil(t, imp.tinyEntries, "tinyEntries buffer must be released after spill")
+		require.Greater(t, len(imp.sstPaths), 1, "expected SST rotation across >1 file")
+		require.Equal(t, len(imp.sstPaths), countTempSSTFiles(t, db))
+		require.Equal(t, int64(1), db.PinnedCount())
+
+		st, err := imp.Finish(ctx, PartitionMeta{
+			State:               StateActive,
+			AppliedPartitionSeq: 99,
+			OwnershipEpoch:      3,
+		}, ImportOptions{})
+		require.NoError(t, err)
+		require.False(t, st.UsedBatchFastPath)
+		require.Equal(t, uint64(totalKeys), st.Keys)
+		require.Equal(t, uint64(wantBytes), st.Bytes)
+		require.Greater(t, st.SSTFiles, 1, "expected >1 ingested SST file")
+		require.Equal(t, 0, st.MemtableOverlappingFiles)
+		require.Equal(t, 0, countTempSSTFiles(t, db))
+		require.Equal(t, int64(0), db.PinnedCount())
+		require.Equal(t, int64(0), db.ReclaimMetrics().PendingReclaims)
+
+		h, err := db.OpenPartition(1, 12)
+		require.NoError(t, err)
+		defer func() { _ = h.Close() }()
+		require.Equal(t, st.Incarnation, h.Incarnation())
+		require.Equal(t, uint64(99), h.Meta().AppliedPartitionSeq)
+		for k, wantV := range expected {
+			got, ok, gerr := h.Get([]byte(k))
+			require.NoError(t, gerr)
+			require.True(t, ok, "missing key %s", k)
+			require.Equal(t, wantV, got)
+		}
+	})
+
+	t.Run("mempool", func(t *testing.T) {
+		mp, err := NewMemPool(ClassKV, 1, 1024, nil)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, mp.Close()) }()
+		db := mp.DBForGroup(1)
+
+		// 1. Empty 0-key fast path.
+		impEmpty, err := db.NewMemPartitionImporter(ctx, 1, 10)
+		require.NoError(t, err)
+		require.Nil(t, impEmpty.LastKey())
+		stEmpty, err := impEmpty.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		require.NoError(t, err)
+		require.True(t, stEmpty.UsedBatchFastPath)
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		// 2. Multi-chunk streaming import exceeding TinyIngestMaxBytes with SST rotation.
+		imp, err := db.NewMemPartitionImporter(ctx, 1, 12)
+		require.NoError(t, err)
+		imp.maxSSTFileBytes = 4096
+
+		const (
+			chunks       = 4
+			keysPerChunk = 32
+			totalKeys    = chunks * keysPerChunk
+			valSize      = 256
+		)
+		expected := make(map[string][]byte, totalKeys)
+		var wantBytes int64
+		for c := range chunks {
+			for i := range keysPerChunk {
+				idx := c*keysPerChunk + i
+				k := fmt.Sprintf("chunk-%02d-key-%05d", c, idx)
+				v := bytes.Repeat([]byte{byte((idx % 251) + 1)}, valSize)
+				expected[k] = v
+				wantBytes += int64(len(k) + len(v))
+				require.NoError(t, imp.Add([]byte(k), v))
+			}
+			require.Equal(t, uint64((c+1)*keysPerChunk), imp.EntryCount())
+			require.Equal(t, wantBytes, imp.TotalBytes())
+		}
+		lk := imp.LastKey()
+		require.Equal(t, fmt.Sprintf("chunk-03-key-%05d", totalKeys-1), string(lk))
+		lk[0] = 'X'
+		require.Equal(t, fmt.Sprintf("chunk-03-key-%05d", totalKeys-1), string(imp.LastKey()))
+		require.True(t, imp.spilled)
+		require.Nil(t, imp.tinyEntries)
+		require.Equal(t, int64(1), db.PinnedCount())
+
+		st, err := imp.Finish(ctx, PartitionMeta{
+			State:               StateActive,
+			AppliedPartitionSeq: 99,
+			OwnershipEpoch:      3,
+		}, ImportOptions{})
+		require.NoError(t, err)
+		require.False(t, st.UsedBatchFastPath)
+		require.Equal(t, uint64(totalKeys), st.Keys)
+		require.Equal(t, uint64(wantBytes), st.Bytes)
+		require.Greater(t, st.SSTFiles, 1, "expected >1 rotated SST file")
+		require.Equal(t, int64(0), db.PinnedCount())
+		require.Equal(t, int64(0), db.ReclaimMetrics().PendingReclaims)
+
+		h, err := db.OpenPartition(1, 12)
+		require.NoError(t, err)
+		defer func() { _ = h.Close() }()
+		for k, wantV := range expected {
+			got, ok, gerr := h.Get([]byte(k))
+			require.NoError(t, gerr)
+			require.True(t, ok)
+			require.Equal(t, wantV, got)
+		}
+	})
+}
+
+func TestPartitionImporter_AbortMidStreamBeforeAndAfterSpill(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pebble", func(t *testing.T) {
+		fs := vfs.NewMem()
+		cache := pebble.NewCache(16 << 20)
+		defer cache.Unref()
+		pool, err := Open(PoolConfig{
+			Dir:                "/imp-abort-pebble",
+			FS:                 fs,
+			Class:              ClassKV,
+			NumDBs:             1,
+			Cache:              cache,
+			MemTableBytes:      2 << 20,
+			TinyIngestMaxBytes: 512,
+			DisableAutoReclaim: true,
+		})
+		require.NoError(t, err)
+		db := pool.DBForGroup(1)
+
+		// 1. Abort before spill.
+		impBefore, err := db.NewPartitionImporter(ctx, 1, 20)
+		require.NoError(t, err)
+		require.NoError(t, impBefore.Add([]byte("k1"), []byte("v1")))
+		require.False(t, impBefore.spilled)
+		require.Equal(t, int64(1), db.PinnedCount())
+		require.NoError(t, impBefore.Abort())
+		require.Equal(t, int64(0), db.PinnedCount())
+		require.Equal(t, 0, countTempSSTFiles(t, db))
+		_, err = db.OpenPartition(1, 20)
+		require.ErrorIs(t, err, ErrPartitionNotFound)
+
+		// 2. Abort after spill (across >1 rotated SST file).
+		impAfter, err := db.NewPartitionImporter(ctx, 1, 21)
+		require.NoError(t, err)
+		impAfter.maxSSTFileBytes = 2048
+		val := bytes.Repeat([]byte("A"), 256)
+		for i := range 32 {
+			require.NoError(t, impAfter.Add([]byte(fmt.Sprintf("k-%04d", i)), val))
+		}
+		require.True(t, impAfter.spilled)
+		require.Greater(t, countTempSSTFiles(t, db), 1)
+		require.Equal(t, int64(1), db.PinnedCount())
+
+		require.NoError(t, impAfter.Abort())
+		require.Equal(t, 0, countTempSSTFiles(t, db), "all temp SST files must be deleted on Abort")
+		require.Equal(t, int64(0), db.PinnedCount())
+		_, err = db.OpenPartition(1, 21)
+		require.ErrorIs(t, err, ErrPartitionNotFound)
+
+		// RunReclaimOnce cleans up both reserved [0x02] entries cleanly.
+		rs, err := db.RunReclaimOnce(ctx, true)
+		require.NoError(t, err)
+		require.Equal(t, 2, rs.Reclaimed)
+		require.Equal(t, int64(0), db.ReclaimMetrics().PendingReclaims)
+
+		// DB.Close must complete without deadlocking on opState.
+		require.NoError(t, pool.Close())
+	})
+
+	t.Run("mempool", func(t *testing.T) {
+		mp, err := NewMemPool(ClassKV, 1, 512, nil)
+		require.NoError(t, err)
+		db := mp.DBForGroup(1)
+
+		// 1. Abort before spill.
+		impBefore, err := db.NewMemPartitionImporter(ctx, 1, 20)
+		require.NoError(t, err)
+		require.NoError(t, impBefore.Add([]byte("k1"), []byte("v1")))
+		require.False(t, impBefore.spilled)
+		require.Equal(t, int64(1), db.PinnedCount())
+		require.NoError(t, impBefore.Abort())
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		// 2. Abort after spill.
+		impAfter, err := db.NewMemPartitionImporter(ctx, 1, 21)
+		require.NoError(t, err)
+		impAfter.maxSSTFileBytes = 2048
+		val := bytes.Repeat([]byte("A"), 256)
+		for i := range 32 {
+			require.NoError(t, impAfter.Add([]byte(fmt.Sprintf("k-%04d", i)), val))
+		}
+		require.True(t, impAfter.spilled)
+		require.Greater(t, impAfter.sstFiles, 1)
+		require.NoError(t, impAfter.Abort())
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		rs, err := db.RunReclaimOnce(ctx, true)
+		require.NoError(t, err)
+		require.Equal(t, 2, rs.Reclaimed)
+		require.Equal(t, int64(0), db.ReclaimMetrics().PendingReclaims)
+		require.NoError(t, mp.Close())
+	})
+}
+
+func TestPartitionImporter_UnsortedKeysAndCleanup(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pebble", func(t *testing.T) {
+		fs := vfs.NewMem()
+		cache := pebble.NewCache(16 << 20)
+		defer cache.Unref()
+		pool, err := Open(PoolConfig{
+			Dir:                "/imp-unsorted-pebble",
+			FS:                 fs,
+			Class:              ClassKV,
+			NumDBs:             1,
+			Cache:              cache,
+			MemTableBytes:      2 << 20,
+			TinyIngestMaxBytes: 256,
+			DisableAutoReclaim: true,
+		})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, pool.Close()) }()
+		db := pool.DBForGroup(1)
+
+		imp, err := db.NewPartitionImporter(ctx, 1, 30)
+		require.NoError(t, err)
+		val := bytes.Repeat([]byte("v"), 128)
+		require.NoError(t, imp.Add([]byte("k-001"), val))
+		require.NoError(t, imp.Add([]byte("k-002"), val))
+		require.NoError(t, imp.Add([]byte("k-005"), val)) // triggers spill
+		require.True(t, imp.spilled)
+		require.Positive(t, countTempSSTFiles(t, db))
+
+		// Duplicate key and descending key rejected without mutating counters/LastKey.
+		require.ErrorIs(t, imp.Add([]byte("k-005"), val), ErrUnsortedKeys)
+		require.ErrorIs(t, imp.Add([]byte("k-003"), val), ErrUnsortedKeys)
+		require.Equal(t, uint64(3), imp.EntryCount())
+		require.Equal(t, []byte("k-005"), imp.LastKey())
+
+		require.NoError(t, imp.Abort())
+		require.Equal(t, 0, countTempSSTFiles(t, db))
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		rs, err := db.RunReclaimOnce(ctx, true)
+		require.NoError(t, err)
+		require.Equal(t, 1, rs.Reclaimed)
+		require.Equal(t, int64(0), db.ReclaimMetrics().PendingReclaims)
+	})
+
+	t.Run("mempool", func(t *testing.T) {
+		mp, err := NewMemPool(ClassKV, 1, 256, nil)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, mp.Close()) }()
+		db := mp.DBForGroup(1)
+
+		imp, err := db.NewMemPartitionImporter(ctx, 1, 30)
+		require.NoError(t, err)
+		val := bytes.Repeat([]byte("v"), 128)
+		require.NoError(t, imp.Add([]byte("k-001"), val))
+		require.NoError(t, imp.Add([]byte("k-002"), val))
+		require.NoError(t, imp.Add([]byte("k-005"), val))
+		require.True(t, imp.spilled)
+
+		require.ErrorIs(t, imp.Add([]byte("k-005"), val), ErrUnsortedKeys)
+		require.ErrorIs(t, imp.Add([]byte("k-003"), val), ErrUnsortedKeys)
+		require.Equal(t, uint64(3), imp.EntryCount())
+		require.Equal(t, []byte("k-005"), imp.LastKey())
+
+		require.NoError(t, imp.Abort())
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		rs, err := db.RunReclaimOnce(ctx, true)
+		require.NoError(t, err)
+		require.Equal(t, 1, rs.Reclaimed)
+	})
+}
+
+func TestPartitionImporter_EpochCASRejectionAfterSpill(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pebble", func(t *testing.T) {
+		fs := vfs.NewMem()
+		cache := pebble.NewCache(16 << 20)
+		defer cache.Unref()
+		pool, err := Open(PoolConfig{
+			Dir:                "/imp-cas-pebble",
+			FS:                 fs,
+			Class:              ClassKV,
+			NumDBs:             1,
+			Cache:              cache,
+			MemTableBytes:      2 << 20,
+			TinyIngestMaxBytes: 512,
+			DisableAutoReclaim: true,
+		})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, pool.Close()) }()
+		db := pool.DBForGroup(1)
+
+		// Create live partition at OwnershipEpoch 5.
+		h, err := db.CreatePartition(ctx, 1, 40, 5)
+		require.NoError(t, err)
+		defer func() { _ = h.Close() }()
+		require.NoError(t, h.Apply(func(w *PartitionWriter) error {
+			return w.Set([]byte("live"), []byte("epoch5"))
+		}, PartitionMeta{AppliedPartitionSeq: 1, OwnershipEpoch: 5}, 1))
+
+		// Stream multi-SST payload and attempt Finish with stale epoch 3.
+		imp, err := db.NewPartitionImporter(ctx, 1, 40)
+		require.NoError(t, err)
+		imp.maxSSTFileBytes = 2048
+		orphanInc := imp.Incarnation()
+		val := bytes.Repeat([]byte("S"), 256)
+		for i := range 24 {
+			require.NoError(t, imp.Add([]byte(fmt.Sprintf("stale-%04d", i)), val))
+		}
+		require.True(t, imp.spilled)
+
+		_, err = imp.Finish(ctx, PartitionMeta{
+			State:          StateActive,
+			OwnershipEpoch: 3,
+		}, ImportOptions{})
+		require.ErrorIs(t, err, ErrStaleEpoch)
+		require.Equal(t, 0, countTempSSTFiles(t, db))
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		// Live epoch-5 partition must be untouched.
+		got, ok, err := h.Get([]byte("live"))
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []byte("epoch5"), got)
+
+		// Orphan SST keys exist until RunReclaimOnce cleans them up completely.
+		lo, err := DataLowerBound(40, orphanInc)
+		require.NoError(t, err)
+		hi, err := DataUpperBound(40, orphanInc)
+		require.NoError(t, err)
+		require.Equal(t, 24, countRawKeysInRange(t, db, lo, hi))
+
+		rs, err := db.RunReclaimOnce(ctx, true)
+		require.NoError(t, err)
+		require.Equal(t, 1, rs.Reclaimed)
+		require.Equal(t, 0, countRawKeysInRange(t, db, lo, hi))
+		require.Equal(t, int64(0), db.ReclaimMetrics().PendingReclaims)
+	})
+
+	t.Run("mempool", func(t *testing.T) {
+		mp, err := NewMemPool(ClassKV, 1, 512, nil)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, mp.Close()) }()
+		db := mp.DBForGroup(1)
+
+		h, err := db.CreatePartition(ctx, 1, 40, 5)
+		require.NoError(t, err)
+		defer func() { _ = h.Close() }()
+		require.NoError(t, h.Apply(func(w *MemPartitionWriter) error {
+			return w.Set([]byte("live"), []byte("epoch5"))
+		}, PartitionMeta{AppliedPartitionSeq: 1, OwnershipEpoch: 5}, 1))
+
+		imp, err := db.NewMemPartitionImporter(ctx, 1, 40)
+		require.NoError(t, err)
+		imp.maxSSTFileBytes = 2048
+		val := bytes.Repeat([]byte("S"), 256)
+		for i := range 24 {
+			require.NoError(t, imp.Add([]byte(fmt.Sprintf("stale-%04d", i)), val))
+		}
+		require.True(t, imp.spilled)
+
+		_, err = imp.Finish(ctx, PartitionMeta{
+			State:          StateActive,
+			OwnershipEpoch: 3,
+		}, ImportOptions{})
+		require.ErrorIs(t, err, ErrStaleEpoch)
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		got, ok, err := h.Get([]byte("live"))
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []byte("epoch5"), got)
+
+		rs, err := db.RunReclaimOnce(ctx, true)
+		require.NoError(t, err)
+		require.Equal(t, 1, rs.Reclaimed)
+		require.Equal(t, int64(0), db.ReclaimMetrics().PendingReclaims)
+	})
+}
+
+func TestPartitionImporter_PanicSafetyAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pebble", func(t *testing.T) {
+		fs := vfs.NewMem()
+		cache := pebble.NewCache(16 << 20)
+		defer cache.Unref()
+		pool, err := Open(PoolConfig{
+			Dir:                "/imp-panic-pebble",
+			FS:                 fs,
+			Class:              ClassKV,
+			NumDBs:             1,
+			Cache:              cache,
+			MemTableBytes:      2 << 20,
+			TinyIngestMaxBytes: 256,
+			DisableAutoReclaim: true,
+		})
+		require.NoError(t, err)
+		db := pool.DBForGroup(1)
+
+		// 1. Double Abort is idempotent; Add/Finish after Abort return ErrClosed.
+		imp1, err := db.NewPartitionImporter(ctx, 1, 50)
+		require.NoError(t, err)
+		require.NoError(t, imp1.Abort())
+		require.NoError(t, imp1.Abort())
+		require.ErrorIs(t, imp1.Add([]byte("a"), []byte("1")), ErrClosed)
+		_, err = imp1.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		require.ErrorIs(t, err, ErrClosed)
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		// 2. Finish then Abort is idempotent; second Finish returns ErrClosed.
+		imp2, err := db.NewPartitionImporter(ctx, 1, 51)
+		require.NoError(t, err)
+		require.NoError(t, imp2.Add([]byte("a"), []byte("1")))
+		_, err = imp2.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		require.NoError(t, err)
+		require.NoError(t, imp2.Abort())
+		_, err = imp2.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		require.ErrorIs(t, err, ErrClosed)
+		require.ErrorIs(t, imp2.Add([]byte("b"), []byte("2")), ErrClosed)
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		// 3. Panic inside Finish (after SST ingest) releases pin, opState, and temp SSTs.
+		imp3, err := db.NewPartitionImporter(ctx, 1, 52)
+		require.NoError(t, err)
+		val := bytes.Repeat([]byte("P"), 256)
+		for i := range 8 {
+			require.NoError(t, imp3.Add([]byte(fmt.Sprintf("pk-%04d", i)), val))
+		}
+		db.onAfterIngestBeforeActivate = func() error {
+			panic("boom-importer-finish")
+		}
+		func() {
+			defer func() {
+				r := recover()
+				require.Equal(t, "boom-importer-finish", r)
+			}()
+			_, _ = imp3.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		}()
+		db.onAfterIngestBeforeActivate = nil
+
+		require.NoError(t, imp3.Abort()) // idempotent after panicked Finish
+		require.Equal(t, 0, countTempSSTFiles(t, db))
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		rs, err := db.RunReclaimOnce(ctx, true)
+		require.NoError(t, err)
+		require.Equal(t, 2, rs.Reclaimed) // imp1 + imp3
+		require.Equal(t, int64(0), db.ReclaimMetrics().PendingReclaims)
+
+		// Pool.Close must not deadlock (proves zero leaked opState refcounts).
+		require.NoError(t, pool.Close())
+	})
+
+	t.Run("mempool", func(t *testing.T) {
+		mp, err := NewMemPool(ClassKV, 1, 256, nil)
+		require.NoError(t, err)
+		db := mp.DBForGroup(1)
+
+		// 1. Double Abort is idempotent; Add/Finish after Abort return ErrClosed.
+		imp1, err := db.NewMemPartitionImporter(ctx, 1, 50)
+		require.NoError(t, err)
+		require.NoError(t, imp1.Abort())
+		require.NoError(t, imp1.Abort())
+		require.ErrorIs(t, imp1.Add([]byte("a"), []byte("1")), ErrClosed)
+		_, err = imp1.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		require.ErrorIs(t, err, ErrClosed)
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		// 2. Finish then Abort is idempotent; second Finish returns ErrClosed.
+		imp2, err := db.NewMemPartitionImporter(ctx, 1, 51)
+		require.NoError(t, err)
+		require.NoError(t, imp2.Add([]byte("a"), []byte("1")))
+		_, err = imp2.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		require.NoError(t, err)
+		require.NoError(t, imp2.Abort())
+		_, err = imp2.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		require.ErrorIs(t, err, ErrClosed)
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		// 3. Panic inside Finish releases pin cleanly.
+		imp3, err := db.NewMemPartitionImporter(ctx, 1, 52)
+		require.NoError(t, err)
+		val := bytes.Repeat([]byte("P"), 256)
+		for i := range 8 {
+			require.NoError(t, imp3.Add([]byte(fmt.Sprintf("pk-%04d", i)), val))
+		}
+		db.onAfterIngestBeforeActivate = func() error {
+			panic("boom-mem-importer-finish")
+		}
+		func() {
+			defer func() {
+				r := recover()
+				require.Equal(t, "boom-mem-importer-finish", r)
+			}()
+			_, _ = imp3.Finish(ctx, PartitionMeta{State: StateActive, OwnershipEpoch: 1}, ImportOptions{})
+		}()
+		db.onAfterIngestBeforeActivate = nil
+
+		require.NoError(t, imp3.Abort())
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		rs, err := db.RunReclaimOnce(ctx, true)
+		require.NoError(t, err)
+		require.Equal(t, 2, rs.Reclaimed)
+		require.NoError(t, mp.Close())
+	})
 }

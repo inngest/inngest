@@ -93,7 +93,7 @@ func (l *eventLogLimiter) allow(nowNS int64, interval time.Duration) (bool, uint
 	return true, l.suppressed.Swap(0)
 }
 
-// Pool manages 1..4 Pebble DB instances tuned for a single WorkloadClass.
+// Pool manages 1..8 Pebble DB instances tuned for a single WorkloadClass.
 type Pool struct {
 	cfg PoolConfig
 	dbs []*DB
