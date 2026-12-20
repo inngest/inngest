@@ -8,14 +8,13 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
-// ErrInvalidLeaseToken is returned when constructing a v2 partition-local lease
+// ErrInvalidLeaseToken is returned when constructing a partition-local lease
 // token with a zero or out-of-range sequence (failing closed instead of
 // silently truncating or aliasing 0 -> 1).
 var ErrInvalidLeaseToken = errors.New("statestore/queue: invalid lease token")
 
-// Legacy v1 shard-ID bit-packed lease token layout (to be retired in Phase 9).
-// Keep all v1 constants and helpers intact while mixed-version callers exist;
-// new v2 paths must use LogicalLeaseToken and partition-local tokens below.
+// Temporary shard-ID bit-packed lease token layout used by existing queue
+// callers until Queue migrates to LogicalLeaseToken (removed in Phase 9 cleanup).
 const (
 	// LeaseTokenShardShift is the bit offset of the 20-bit ShardID prefix
 	// embedded in lease tokens when TableOptions.LeaseTokenPrefix is set.
@@ -47,31 +46,23 @@ const (
 )
 
 // LeaseTokenPrefixForShard returns the upper 20-bit lease token prefix for shardID.
-//
-// Legacy v1 shard-ID bit-packing (to be retired in Phase 9).
 func LeaseTokenPrefixForShard(shardID uint32) uint64 {
 	return (uint64(shardID) & MaxLeaseTokenShardID) << LeaseTokenShardShift
 }
 
 // ShardIDFromLeaseToken extracts the 20-bit ShardID prefix from tok.
-//
-// Legacy v1 shard-ID bit-packing (to be retired in Phase 9).
 func ShardIDFromLeaseToken(tok uint64) uint32 {
 	return uint32((tok & LeaseTokenShardMask) >> LeaseTokenShardShift)
 }
 
 // IsVolatileLeaseToken reports whether tok was allocated in the primary-local
 // volatile provisional token space (bit 43 set).
-//
-// Legacy v1 shard-ID bit-packing (to be retired in Phase 9).
 func IsVolatileLeaseToken(tok uint64) bool {
 	return tok&LeaseTokenVolatileBit != 0
 }
 
 // FormatVolatileLeaseToken constructs a volatile provisional lease token with
 // the upper 20-bit shard prefix, bit 43 set, 8-bit termTag, and 35-bit seq.
-//
-// Legacy v1 shard-ID bit-packing (to be retired in Phase 9).
 func FormatVolatileLeaseToken(prefix uint64, termTag uint8, seq uint64) uint64 {
 	s := seq & LeaseTokenVolatileSeqMask
 	if s == 0 {
@@ -85,13 +76,11 @@ func FormatVolatileLeaseToken(prefix uint64, termTag uint8, seq uint64) uint64 {
 
 // TermTagFromVolatileLeaseToken extracts the 8-bit term tag from a volatile
 // lease token.
-//
-// Legacy v1 shard-ID bit-packing (to be retired in Phase 9).
 func TermTagFromVolatileLeaseToken(tok uint64) uint8 {
 	return uint8((tok & LeaseTokenTermMask) >> LeaseTokenTermShift)
 }
 
-// v2 partition-local lease token layout (zero physical shardID bits).
+// Partition-local lease token layout (zero physical shardID bits).
 //
 // Bit 63 partitions primary-local volatile provisional tokens (bit 63 = 1)
 // from replicated lease tokens (bit 63 = 0):
@@ -118,7 +107,7 @@ const (
 	LogicalLeaseTokenEncodedSize = 24
 )
 
-// FormatLocalVolatileToken constructs a v2 partition-local volatile provisional
+// FormatLocalVolatileToken constructs a partition-local volatile provisional
 // token with bit 63 set, 8-bit termTag in bits [62:55], and 55-bit non-zero seq
 // in bits [54:0]. Zero physical shardID bits are embedded.
 //
@@ -133,7 +122,7 @@ func FormatLocalVolatileToken(termTag uint8, seq uint64) (uint64, error) {
 		seq, nil
 }
 
-// FormatLocalReplicatedToken constructs a v2 partition-local replicated lease
+// FormatLocalReplicatedToken constructs a partition-local replicated lease
 // token with bit 63 clear and a 63-bit non-zero sequence in bits [62:0].
 //
 // It fails closed with ErrInvalidLeaseToken if seq == 0 or exceeds the 63-bit
@@ -145,13 +134,13 @@ func FormatLocalReplicatedToken(seq uint64) (uint64, error) {
 	return seq, nil
 }
 
-// IsLocalVolatileToken reports whether tok is a v2 partition-local volatile
+// IsLocalVolatileToken reports whether tok is a partition-local volatile
 // provisional token (bit 63 set).
 func IsLocalVolatileToken(tok uint64) bool {
 	return tok&LocalLeaseTokenVolatileBit != 0
 }
 
-// TermTagFromLocalVolatileToken extracts the 8-bit primary term tag from a v2
+// TermTagFromLocalVolatileToken extracts the 8-bit primary term tag from a
 // partition-local volatile token.
 func TermTagFromLocalVolatileToken(tok uint64) uint8 {
 	return uint8((tok & LocalLeaseTokenTermMask) >> LocalLeaseTokenTermShift)
@@ -238,68 +227,4 @@ func DecodeLogicalLeaseToken(b []byte) (LogicalLeaseToken, error) {
 		return LogicalLeaseToken{}, fmt.Errorf("%w: invalid logical lease token fields", ErrInvalidLease)
 	}
 	return tok, nil
-}
-
-// FromLegacyShardLeaseToken translates a legacy v1 shard-ID bit-packed uint64
-// lease token into a LogicalLeaseToken scoped to (partitionID, epoch) for
-// Phase 9 mixed-version compatibility.
-func FromLegacyShardLeaseToken(legacy uint64, partitionID partition.PartitionID, epoch partition.OwnershipEpoch) (LogicalLeaseToken, error) {
-	if !partitionID.Valid() {
-		return LogicalLeaseToken{}, fmt.Errorf("%w: %w", ErrInvalidLease, partition.ErrInvalidPartitionID)
-	}
-	if !epoch.Valid() {
-		return LogicalLeaseToken{}, fmt.Errorf("%w: %w", ErrInvalidLease, partition.ErrInvalidOwnershipEpoch)
-	}
-	var (
-		local uint64
-		err   error
-	)
-	if IsVolatileLeaseToken(legacy) {
-		seq := legacy & LeaseTokenVolatileSeqMask
-		if seq == 0 {
-			return LogicalLeaseToken{}, fmt.Errorf("%w: legacy volatile lease token has zero sequence", ErrInvalidLease)
-		}
-		local, err = FormatLocalVolatileToken(TermTagFromVolatileLeaseToken(legacy), seq)
-	} else {
-		seq := legacy & LeaseTokenReplicatedSeqMask
-		if seq == 0 {
-			return LogicalLeaseToken{}, fmt.Errorf("%w: legacy replicated lease token has zero sequence", ErrInvalidLease)
-		}
-		local, err = FormatLocalReplicatedToken(seq)
-	}
-	if err != nil {
-		return LogicalLeaseToken{}, fmt.Errorf("%w: %w", ErrInvalidLease, err)
-	}
-	return LogicalLeaseToken{
-		PartitionID:    partitionID,
-		OwnershipEpoch: epoch,
-		Token:          local,
-	}, nil
-}
-
-// ToLegacyShardLeaseToken translates a LogicalLeaseToken back into a legacy v1
-// shard-ID bit-packed uint64 lease token for Phase 9 mixed-version compatibility.
-// It fails closed without truncating if shardID exceeds 20 bits or if the
-// partition-local sequence exceeds the narrower legacy v1 bit-width (35-bit
-// volatile or 43-bit replicated).
-func ToLegacyShardLeaseToken(tok LogicalLeaseToken, shardID uint32) (uint64, error) {
-	if !tok.Valid() {
-		return 0, fmt.Errorf("%w: invalid logical lease token", ErrInvalidLease)
-	}
-	if uint64(shardID) > MaxLeaseTokenShardID {
-		return 0, fmt.Errorf("%w: shard ID %d exceeds legacy 20-bit max %d", ErrInvalidLease, shardID, MaxLeaseTokenShardID)
-	}
-	prefix := LeaseTokenPrefixForShard(shardID)
-	if IsLocalVolatileToken(tok.Token) {
-		seq := tok.Token & LocalLeaseTokenVolatileSeqMask
-		if seq > LeaseTokenVolatileSeqMask {
-			return 0, fmt.Errorf("%w: volatile sequence %d exceeds legacy 35-bit max", ErrInvalidLease, seq)
-		}
-		return FormatVolatileLeaseToken(prefix, TermTagFromLocalVolatileToken(tok.Token), seq), nil
-	}
-	seq := tok.Token & LocalLeaseTokenReplicatedSeqMask
-	if seq > LeaseTokenReplicatedSeqMask {
-		return 0, fmt.Errorf("%w: replicated sequence %d exceeds legacy 43-bit max", ErrInvalidLease, seq)
-	}
-	return prefix | seq, nil
 }
