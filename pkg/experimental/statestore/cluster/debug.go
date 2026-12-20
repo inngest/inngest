@@ -93,6 +93,10 @@ type PeerReplDebug struct {
 	AppliedLSN          uint64 `json:"applied_lsn"`
 	LagLSN              uint64 `json:"lag_lsn"`
 	AckP99US            uint64 `json:"ack_p99_us,omitempty"`
+	CommitWaitP99US     uint64 `json:"commit_wait_p99_us,omitempty"`
+	CommitWaitSamples   int    `json:"commit_wait_samples,omitempty"`
+	CommitWaitLSN       uint64 `json:"commit_wait_lsn,omitempty"`
+	CommitWaitPendingUS uint64 `json:"commit_wait_pending_us,omitempty"`
 	ConsecutiveErrs     int    `json:"consecutive_errs,omitempty"`
 	LastErr             string `json:"last_err,omitempty"`
 	LastErrAt           int64  `json:"last_err_at,omitempty"`

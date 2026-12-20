@@ -11,6 +11,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
@@ -761,6 +762,7 @@ type nodeMetrics struct {
 	payloadBytes     [shardKindCount][2]atomic.Int64
 	payloadBytesHist [shardKindCount][2]storemetrics.Hist
 
+	peerCommitWaitDur      [shardKindCount]storemetrics.Hist
 	quorumCommitDur        [shardKindCount][2]storemetrics.Hist
 	kvCommitWaits          atomic.Int64
 	kvCommitWakes          [kvCommitWakeCount]atomic.Int64
@@ -787,6 +789,7 @@ type nodeMetrics struct {
 	prepareOnce           sync.Once
 	opDurationPrep        [opCount]*metrics.PreparedHistogram
 	payloadBytesPrep      [shardKindCount][2]*metrics.PreparedHistogram
+	peerCommitWaitPrep    [shardKindCount]*metrics.PreparedHistogram
 	quorumCommitPrep      [shardKindCount][2]*metrics.PreparedHistogram
 	kvCommitWaitPrep      *metrics.PreparedHistogram
 	kvPersistPrep         *metrics.PreparedHistogram
@@ -862,6 +865,7 @@ func (m *nodeMetrics) prepare(ctx context.Context) {
 				"result":     resultOKNames[res],
 			}))
 		}
+		m.peerCommitWaitPrep[k], _ = metrics.PrepareStatestorePeerCommitWaitDuration(ctx, opt(map[string]any{"shard_kind": shardKindNames[k]}))
 		m.replLagLSNPrep[k], _ = metrics.PrepareStatestoreReplicationLagLSN(ctx, opt(map[string]any{
 			"shard_kind": shardKindNames[k],
 		}))
@@ -1339,6 +1343,12 @@ func (n *Node) FlushMetrics(ctx context.Context, open bool) {
 			Tags:    tags,
 		})
 	}
+	lockrank.FlushHoldMax(func(name string, d time.Duration) {
+		if !open {
+			d = 0
+		}
+		gauge(metrics.GaugeStatestoreLockHoldMax, d.Nanoseconds(), map[string]any{"lock": name})
+	})
 	counter := func(fn func(context.Context, int64, metrics.CounterOpt), v int64, tags map[string]any) {
 		if v != 0 {
 			fn(ctx, v, metrics.CounterOpt{
@@ -1388,6 +1398,7 @@ func (n *Node) FlushMetrics(ctx context.Context, open bool) {
 		for res := range 2 {
 			m.quorumCommitDur[k][res].Flush(ctx, metrics.StatestoreLatencyBoundaries, m.quorumCommitPrep[k][res])
 		}
+		m.peerCommitWaitDur[k].Flush(ctx, metrics.StatestoreLatencyBoundaries, m.peerCommitWaitPrep[k])
 		m.catchupPacingWaitDur[k].Flush(ctx, metrics.StatestoreMaintenanceDurationBoundaries, m.catchupPacingWaitPrep[k])
 	}
 

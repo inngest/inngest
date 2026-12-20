@@ -675,6 +675,9 @@ type peerState struct {
 	lastSlowNotifyHard     bool
 	lat                    *latencyWindow
 	rawLat                 *latencyWindow
+	commitWaitLat          *latencyWindow
+	commitWaitLSN          uint64
+	commitWaitSince        time.Duration
 	warnLim                storemetrics.WarnLimiter
 
 	inFlightWG    sync.WaitGroup
@@ -691,6 +694,7 @@ type peerState struct {
 // acked.  the new process can have started on an empty disk, so only its own
 // acks count toward commit and toward FlushPeers.
 func (p *peerState) resetForNewBootLocked(bootID string, durableLSN, appliedLSN uint64) {
+	p.commitWaitLSN = 0
 	p.bootID = bootID
 	if durableLSN < p.ackedLSN {
 		p.ackedLSN = durableLSN
@@ -1742,6 +1746,9 @@ func (r *Replicator) UpdateMembers(epoch, term uint64, replicas, inSync, expandi
 			wasTableExpanding := p.tableExpanding
 			p.inSync = isInSync
 			p.tableExpanding = isTableExpanding
+			if !isInSync && !isTableExpanding {
+				p.commitWaitLSN = 0
+			}
 			if isInSync {
 				clearPacingAndRetry = append(clearPacingAndRetry, id)
 				if !wasInSync || epochAdvanced {
@@ -1890,6 +1897,7 @@ func (r *Replicator) RegisterExpanding(peerID string, peerBootID string, fromLSN
 		p.mu.Lock()
 		isInSync := p.inSync
 		p.resetGen++
+		p.commitWaitLSN = 0
 		p.bootID = peerBootID
 		p.expanding = true
 		p.seenPostCatchupAck = false
@@ -1960,6 +1968,7 @@ func (r *Replicator) newPeerLocked(peerID string, inSync, expanding, tableExpand
 		lastAckProgress:      r.cfg.Clock.MonoNow(),
 		lat:                  newLatencyWindow(defaultLatencyWindowDuration),
 		rawLat:               newLatencyWindow(defaultLatencyWindowDuration),
+		commitWaitLat:        newLatencyWindow(defaultLatencyWindowDuration),
 		inFlightCh:           make(chan struct{}, 1),
 		wakeCh:               make(chan struct{}, 1),
 		backoffWakeCh:        make(chan struct{}, 1),
@@ -2278,6 +2287,10 @@ type PeerStatus struct {
 	AppliedLSN          uint64 `json:"applied_lsn"`
 	LagLSN              uint64 `json:"lag_lsn"`
 	AckP99US            uint64 `json:"ack_p99_us,omitempty"`
+	CommitWaitP99US     uint64 `json:"commit_wait_p99_us,omitempty"`
+	CommitWaitSamples   int    `json:"commit_wait_samples,omitempty"`
+	CommitWaitLSN       uint64 `json:"commit_wait_lsn,omitempty"`
+	CommitWaitPendingUS uint64 `json:"commit_wait_pending_us,omitempty"`
 	ConsecutiveErrs     int    `json:"consecutive_errs,omitempty"`
 	LastErr             string `json:"last_err,omitempty"`
 	LastErrAt           int64  `json:"last_err_at,omitempty"`
@@ -2289,7 +2302,11 @@ type PeerStatus struct {
 // follower's replication progress, lag, latency, and error state, sorted by
 // NodeID.
 func (r *Replicator) PeerStatuses() []PeerStatus {
-	nowMono := r.cfg.Clock.MonoNow()
+	var nowMono time.Duration
+	if r.cfg.Clock != nil {
+		nowMono = r.cfg.Clock.MonoNow()
+	}
+	stopped := r.stopped.Load()
 	r.mu.Lock()
 	headLSN := max(r.headLSN, r.committedLSN.Load())
 	peers := make([]*peerState, 0, len(r.peers))
@@ -2312,6 +2329,15 @@ func (r *Replicator) PeerStatuses() []PeerStatus {
 		overlayBP := p.hasOverlayBackpressure
 		truncAttempts := p.truncateAttempts
 		p99, _ := p.lat.p99(nowMono)
+		var waitP99, pending uint64
+		var samples int
+		if p.commitWaitLat != nil {
+			waitP99, samples = p.commitWaitLat.p99(nowMono)
+		}
+		waitLSN := p.commitWaitLSN
+		if waitLSN != 0 && !stopped && r.cfg.Clock != nil {
+			pending = uint64(max(nowMono-p.commitWaitSince, 0).Microseconds())
+		}
 		p.mu.Unlock()
 
 		_, lastErr, lastErrAt := p.warnLim.Snapshot()
@@ -2328,6 +2354,10 @@ func (r *Replicator) PeerStatuses() []PeerStatus {
 			AppliedLSN:          applied,
 			LagLSN:              lagLSN,
 			AckP99US:            p99,
+			CommitWaitP99US:     waitP99,
+			CommitWaitSamples:   samples,
+			CommitWaitPendingUS: pending,
+			CommitWaitLSN:       waitLSN,
 			ConsecutiveErrs:     errs,
 			LastErr:             lastErr,
 			LastErrAt:           lastErrAt,
@@ -2351,14 +2381,18 @@ func (r *Replicator) PeerDebugStats() []PeerReplDebug {
 	out := make([]PeerReplDebug, 0, len(statuses))
 	for _, st := range statuses {
 		out = append(out, PeerReplDebug{
-			NodeID:          st.NodeID,
-			InSync:          st.InSync,
-			Expanding:       st.Expanding,
-			AckedLSN:        st.AckedLSN,
-			AppliedLSN:      st.AppliedLSN,
-			LagLSN:          st.LagLSN,
-			AckP99US:        st.AckP99US,
-			ConsecutiveErrs: st.ConsecutiveErrs,
+			NodeID:              st.NodeID,
+			InSync:              st.InSync,
+			Expanding:           st.Expanding,
+			AckedLSN:            st.AckedLSN,
+			AppliedLSN:          st.AppliedLSN,
+			LagLSN:              st.LagLSN,
+			AckP99US:            st.AckP99US,
+			CommitWaitP99US:     st.CommitWaitP99US,
+			CommitWaitSamples:   st.CommitWaitSamples,
+			CommitWaitLSN:       st.CommitWaitLSN,
+			CommitWaitPendingUS: st.CommitWaitPendingUS,
+			ConsecutiveErrs:     st.ConsecutiveErrs,
 		})
 	}
 	return out
@@ -2717,6 +2751,30 @@ func (r *Replicator) broadcastCommitWaiters() {
 	}
 }
 
+// observeCommitWaitLocked keeps one target per required peer.  moving the
+// target on each append would hide completed waits under continuous load.
+// the caller holds r.mu and p.mu.
+func (r *Replicator) observeCommitWaitLocked(p *peerState, now time.Duration, candidate, committed uint64) {
+	if p.commitWaitLat == nil || r.cfg.Clock == nil {
+		return
+	}
+	if p.commitWaitLSN > candidate || candidate < r.cfg.BarrierLSN {
+		p.commitWaitLSN = 0
+	}
+	if p.commitWaitLSN != 0 && p.ackedLSN >= p.commitWaitLSN {
+		us := max(now-p.commitWaitSince, 0).Microseconds()
+		p.commitWaitLat.add(now, uint64(us))
+		if m := r.cfg.metrics; m != nil {
+			m.peerCommitWaitDur[shardKindIndex(r.cfg.shardKind)].Observe(metrics.StatestoreLatencyBoundaries, us)
+		}
+		p.commitWaitLSN = 0
+	}
+	if p.commitWaitLSN == 0 && candidate > committed && candidate >= r.cfg.BarrierLSN && candidate > p.ackedLSN {
+		p.commitWaitLSN = candidate
+		p.commitWaitSince = now
+	}
+}
+
 // recomputeCommittedLocked updates committedLSN based on local primary
 // durability and the lowest durable ack of the InSync ∪ Expanding peers,
 // returning notifications and deferred slab reclamation callbacks to invoke
@@ -2727,10 +2785,16 @@ func (r *Replicator) recomputeCommittedLocked() (commitNotify, error) {
 	}
 	var ackBuf [8]uint64
 	quorumAcks := ackBuf[:0]
+	candidate := min(r.headLSN, max(r.localDurableLSN, r.localStagedLSN))
+	var now time.Duration
+	if len(r.peers) > 0 && r.cfg.Clock != nil {
+		now = r.cfg.Clock.MonoNow()
+	}
 	for _, p := range r.peers {
 		p.mu.Lock()
 		if p.inSync || p.tableExpanding {
 			quorumAcks = append(quorumAcks, p.ackedLSN)
+			r.observeCommitWaitLocked(p, now, candidate, r.committedLSN.Load())
 		}
 		p.mu.Unlock()
 	}
@@ -3516,6 +3580,7 @@ func (r *Replicator) sendCommitHeartbeat(
 	if ack.BootID != "" {
 		if (p.expanding || p.tableExpanding) && p.bootID != "" && p.bootID != ack.BootID {
 			bootIDChangedFrom = p.bootID
+			p.commitWaitLSN = 0
 			p.expanding = false
 			p.seenPostCatchupAck = false
 			if p.tableExpanding {
@@ -4598,6 +4663,9 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			p.mu.Unlock()
 			return true, false
 		}
+		if ack.BootID != "" && p.bootID != "" && ack.BootID != p.bootID {
+			p.commitWaitLSN = 0
+		}
 		if credited > p.ackedLSN {
 			p.ackedLSN = credited
 			p.closeAckWaitLocked(nowMono)
@@ -4693,6 +4761,7 @@ func (r *Replicator) handleDataBatchResult(p *peerState, b *inFlightBatch) (okCo
 			// before entering InSync; abort expansion so it must complete a
 			// fresh catchup under the new boot identity.
 			bootIDChangedFrom = p.bootID
+			p.commitWaitLSN = 0
 			p.expanding = false
 			p.seenPostCatchupAck = false
 			if p.tableExpanding {

@@ -287,6 +287,7 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 		"otel_scope_schema_url",
 	}
 	forbiddenValues := []string{"127.0.0.1", s.NodeID()}
+	lockClasses := []string{"ready_hub", "prov_store", "queue_stripe", "queue_commit", "queue_cold_gate", "kv_stripe", "wal"}
 	syncBounds := []string{"+Inf"}
 	for _, bound := range wal.FsyncDurationBoundsUS {
 		syncBounds = append(syncBounds, strconv.FormatInt(bound, 10))
@@ -306,6 +307,9 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 				case "age":
 					require.Contains(t, ageFamilies, name)
 					require.Contains(t, ageBuckets, l.GetValue())
+				case "lock":
+					require.Equal(t, "inngest_statestore_lock_hold_max_nanoseconds", name)
+					require.Contains(t, lockClasses, l.GetValue())
 				case "stripe":
 					require.True(t, strings.HasPrefix(name, "inngest_statestore_wal_stripe_"))
 					require.Equal(t, "0", l.GetValue())

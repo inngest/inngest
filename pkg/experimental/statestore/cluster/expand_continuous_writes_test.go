@@ -216,8 +216,10 @@ func TestCheckExpandLockedWaitsForCommittedAndIgnoresBootIDChange(t *testing.T) 
 	// A heartbeat ack with a changed BootID must abort expansion without firing OnExpandingReady.
 	p.hasExpandAttempt = false
 	p.ackedLSN = 15
+	p.commitWaitLSN = 16
 	ok, _ := rep.sendCommitHeartbeat(p, 0, 15, false, 0, 0, 0, false)
 	require.True(t, ok)
+	require.Zero(t, p.commitWaitLSN)
 	require.Equal(t, int32(1), slowCalls.Load())
 	require.Equal(t, int32(0), readyCalls.Load())
 }

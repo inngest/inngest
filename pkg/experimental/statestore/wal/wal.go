@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
@@ -440,7 +441,7 @@ const (
 // group-commit delay lets writes share one flush, but AppendTermBarrier syncs
 // immediately so the start of the new term survives a restart.
 type WAL struct {
-	mu             sync.RWMutex
+	mu             lockrank.WALMutex
 	leaderCond     *sync.Cond
 	flushing       bool
 	reclaiming     bool
@@ -595,6 +596,9 @@ func Open(fs sys.FileStore, opts ...Option) (_ *WAL, err error) {
 	var segFiles []segFileInfo
 	hasCheckpoint := false
 	for _, name := range names {
+		if name == stripeManifest || name == stripeTmp || strings.HasPrefix(name, "wal-striped-") {
+			return nil, fmt.Errorf("%w: striped WAL file %q cannot be opened with 1 stripe; pass matching --wal-stripes", ErrCorruptSegment, name)
+		}
 		if strings.HasPrefix(name, "wal-s") {
 			return nil, fmt.Errorf("%w: legacy striped WAL file %q is unsupported", ErrCorruptSegment, name)
 		}

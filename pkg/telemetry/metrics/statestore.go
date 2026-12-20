@@ -1027,3 +1027,11 @@ const CounterStatestoreCodecTrailingBytesIgnored = "inngest_statestore_codec_tra
 func IncrStatestoreCodecTrailingBytesIgnoredCounter(ctx context.Context, n int64, opts CounterOpt) {
 	statestoreCounter(ctx, n, "codec_trailing_bytes_ignored_total", "Unknown trailing wire bytes ignored by state store RPC decoders during mixed-version rolling upgrades", "", opts)
 }
+
+func GaugeStatestoreLockHoldMax(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "lock_hold_max", "Longest completed exclusive lock hold since the last process flush, tagged by lock", "ns", opts)
+}
+
+func PrepareStatestorePeerCommitWaitDuration(ctx context.Context, opts HistogramOpt) (*PreparedHistogram, error) {
+	return PrepareHistogram(ctx, statestoreHistogramOpt("peer_commit_wait_duration", "Time waiting for a required peer to acknowledge a pending commit target, tagged by shard_kind", "us", StatestoreLatencyBoundaries, opts))
+}

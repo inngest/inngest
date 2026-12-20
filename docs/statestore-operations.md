@@ -11,7 +11,7 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 1. [Architecture Mental Model](#1-architecture-mental-model)
 2. [Capacity Planning & Empirical Soak Baselines](#2-capacity-planning--empirical-soak-baselines)
 3. [Key Configuration Reference](#3-key-configuration-reference)
-4. [Complete Metrics Reference (210 Metrics)](#4-complete-metrics-reference-210-metrics)
+4. [Complete Metrics Reference (212 Metrics)](#4-complete-metrics-reference-212-metrics)
 5. [Alerting Matrix & SLOs](#5-alerting-matrix--slos)
 6. [Cluster Lifecycle & Day-2 Operations](#6-cluster-lifecycle--day-2-operations)
    - [6.6 16h+ Soak Findings: Operational Gotchas, Backpressure & Recent Fixes](#66-16h-soak-findings-operational-gotchas-backpressure--recent-fixes)
@@ -165,7 +165,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 
 ---
 
-## 4. Complete Metrics Reference (210 Metrics)
+## 4. Complete Metrics Reference (212 Metrics)
 
 ### Naming, Units & Prometheus Exposition
 
@@ -175,7 +175,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
   - Unit `ms` → `_milliseconds` (even when the OTel name ends in `_ms`, e.g., `inngest_statestore_lease_min_remaining_ms_milliseconds`, `inngest_statestore_kv_persist_latency_ms_milliseconds`, `inngest_statestore_raftcoord_raft_last_contact_milliseconds`).
   - Unit `us` → `_microseconds` (e.g., `inngest_statestore_op_duration_microseconds_{bucket,sum,count}`, `inngest_statestore_kv_persist_latency_us_microseconds`).
   - Counters end in `_total`; histograms emit `_bucket`, `_sum`, `_count`.
-- **Cardinality discipline:** Labels are strictly bounded enums (`shard_kind`, `role`, `mode`, `kind`, `status`, `result`, `op`, `reason`, `direction`, `stage`, `action`, `state`, `compression`, `lane`, `tier`, `block_kind`, `trigger`, `volume`, `age`). **Never** node ID, shard ID, run ID, or tenant ID.
+- **Cardinality discipline:** Labels are strictly bounded enums (`shard_kind`, `role`, `mode`, `kind`, `status`, `result`, `op`, `reason`, `direction`, `stage`, `action`, `state`, `compression`, `lane`, `tier`, `block_kind`, `trigger`, `volume`, `age`, `lock`). **Never** node ID, shard ID, run ID, or tenant ID.
 - **Standard Histogram Buckets:**
   - Latency (`us`): `25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 1000000, 5000000`
   - Maintenance / Pacing (`ms`): `1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 10000, 30000`
@@ -336,7 +336,7 @@ Compare stall time in seconds by cause over the same window. Use the change in
 sum by (reason) (increase(inngest_statestore_kv_pebble_stall_duration_microseconds_total[5m])) / 1e6
 ```
 
-### 4.5 Replication, Catchup, A1/A3, Leases & Controller (57 Metrics)
+### 4.5 Replication, Catchup, A1/A3, Leases & Controller (59 Metrics)
 
 | OTel Metric Name | Type (Unit) | Labels | Healthy Soak Range / Meaning |
 |---|---|---|---|
@@ -374,6 +374,8 @@ sum by (reason) (increase(inngest_statestore_kv_pebble_stall_duration_microsecon
 | `inngest_statestore_lease_renewal_errors_total` | Counter | `reason` | `0` steady state; spikes during Raft leader election (`~1–2s`) |
 | `inngest_statestore_lease_min_remaining_ms` | Gauge (`ms`) | — | **Healthy `> 1000 ms`** (`1,206–1,356 ms` in 5h soak, TTL `1,500 ms`); `< 500 ms` risks read/write fencing |
 | `inngest_statestore_quorum_commit_duration` | Histogram (`us`) | `shard_kind`, `result` | Append-to-quorum-commit latency |
+| `inngest_statestore_peer_commit_wait_duration` | Histogram (`us`) | `shard_kind` | Each required peer contributes a sample when it acknowledges a previously blocked commit target. Waits can overlap across peers. |
+| `inngest_statestore_lock_hold_max` | Gauge (`ns`) | `lock` | Maximum completed exclusive hold per process since the last flush. Idle intervals report zero. Values include scheduler pauses during the hold. |
 | `inngest_statestore_slow_follower_events_total` | Counter | `action` | `0` steady state; rises during network/NVMe brownouts |
 | `inngest_statestore_isr_changes_total` | Counter | `action`, `reason` | ISR shrinks/expands (`0` in steady state) |
 | `inngest_statestore_tombstone_outbox_depth` | Gauge | — | Queued tombstones across up to 64 lanes.  Each lane has 4,096 slots shared by pending deletes and queued keys, plus 8 delivery workers. |
@@ -397,6 +399,12 @@ sum by (reason) (increase(inngest_statestore_kv_pebble_stall_duration_microsecon
 | `inngest_statestore_shard_mount_errors_total` | Counter | `shard_kind` | **Must be `0`**; non-zero = shard failed to open/mount (e.g., Pebble cache budget or disk error) |
 | `inngest_statestore_node_register_attempts_total` | Counter | `result` | Registration attempts on startup / rejoin |
 | `inngest_statestore_remote_coord_watch_errors_total` | Counter | — | Remote coordinator watch stream errors (if running non-embedded client/node) |
+
+#### Reading peer waits and lock holds
+
+For a primary shard, inspect the peer debug records alongside the quorum histogram.  `commit_wait_lsn` is the first locally eligible commit target still waiting on that peer.  `commit_wait_pending_us` reports its current age.  Further appends keep that target in place until a commit check observes its acknowledgement.  A peer leaving the required set or starting a new process discards the unfinished wait.  `commit_wait_p99_us` and `commit_wait_samples` cover up to 128 completed waits in the last 10 seconds.  A healthy peer can be waiting at the same time as a slow one.  Adding their latencies overstates the delay seen by a client.
+
+The seven lock labels are `ready_hub`, `prov_store`, `queue_stripe`, `queue_commit`, `queue_cold_gate`, `kv_stripe` and `wal`.  The WAL gauge covers writers.  Each flush takes the process maximum across all shards and WAL stripes, including any other nodes in the same process.  Use a mutex profile for time spent waiting to acquire a lock.
 
 ### 4.6 Queue Shards & Run Tracker (30 Metrics)
 
