@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -20,7 +19,7 @@ type MemSnapshotListItem = LogicalSnapshotListItem
 // MemSnapshotEntry aliases LogicalSnapshotEntry for MemEngine logical snapshots.
 type MemSnapshotEntry = LogicalSnapshotEntry
 
-var errMemEngineClosed = errors.New("statestore/kvstore: memory engine is closed")
+var errMemEngineClosed = fmt.Errorf("statestore/kvstore: memory engine is closed: %w", ErrClosed)
 
 // memEntry is both records of one key.  val is never changed after Apply
 // stores it, so Get returns it without a copy.
@@ -421,12 +420,12 @@ func (e *MemEngine) Crash() {
 
 // ExportLogicalSnapshot exports a deterministic, deep-copied logical snapshot
 // of all live keys and list items alongside the current AppliedPartitionSeq
-// (independent of physical GroupLSN).
-func (e *MemEngine) ExportLogicalSnapshot() (partition.PartitionSeq, []MemSnapshotEntry) {
+// (independent of physical GroupLSN). Returns ErrClosed if the engine is closed.
+func (e *MemEngine) ExportLogicalSnapshot() (partition.PartitionSeq, []MemSnapshotEntry, error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	if e.closed {
-		return 0, nil
+		return 0, nil, errMemEngineClosed
 	}
 	type sortRow struct {
 		pos   []byte
@@ -467,7 +466,7 @@ func (e *MemEngine) ExportLogicalSnapshot() (partition.PartitionSeq, []MemSnapsh
 	for i := range rows {
 		entries[i] = rows[i].entry
 	}
-	return e.livePartSeq, entries
+	return e.livePartSeq, entries, nil
 }
 
 // ImportLogicalSnapshot replaces the engine's live and durable state with a

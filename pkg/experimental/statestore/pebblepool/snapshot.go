@@ -69,10 +69,25 @@ type ImportStats struct {
 	ApproxIngestedIntoL0     uint64
 }
 
-// ExportPartition exports a consistent snapshot cut of handle, reading
-// [0x01][groupID][partID] and iterating [P, nextPrefix(P)) from the exact same
-// Pebble snapshot. The physical 17-byte prefix is stripped before invoking fn.
-// Both the iterator and snapshot are closed on error or panic.
+// ImportOptions configures optional CAS preconditions for
+// ImportPartitionWithOptions and ImportMemPartitionWithOptions.
+type ImportOptions struct {
+	// ExpectedOldIncarnation, when non-zero, requires the currently active or
+	// frozen partition at (groupID, partID) to have this exact Incarnation
+	// before replacement; otherwise ErrIncarnationMismatch is returned.
+	ExpectedOldIncarnation uint64
+	// RequireAbsent, when true, rejects overwriting any existing non-deleted
+	// partition at (groupID, partID) with ErrPartitionExists.
+	RequireAbsent bool
+}
+
+// ExportPartition exports a consistent snapshot cut of handle using a
+// range-scoped Pebble EventuallyFileOnlySnapshot covering only
+// [0x01][groupID][partID] and [P, nextPrefix(P)). Reading metadata and data
+// from the exact same snapshot guarantees cut consistency without blocking
+// compaction for sibling partitions. The physical 17-byte prefix is stripped
+// before invoking fn. Both the iterator and snapshot are closed on error or
+// panic.
 func ExportPartition(
 	ctx context.Context,
 	handle *PartitionHandle,
@@ -91,49 +106,108 @@ func ExportPartition(
 		return PartitionMeta{}, err
 	}
 
-	snap, err := handle.NewSnapshot()
+	prefix, upperBound, _, _, inc, pin, err := handle.acquirePinnedRead()
 	if err != nil {
 		return PartitionMeta{}, err
 	}
-	defer func() { _ = snap.Close() }()
+	// Outer defer ensures pin & op refcount are ALWAYS released even if
+	// efos.Close() or it.Close() panics.
+	defer func() {
+		pin.Add(-1)
+		handle.db.releaseOp()
+	}()
 
-	meta, err := snap.ReadMeta()
+	var mkBuf [PartMetaKeyLen]byte
+	metaKey := make([]byte, PartMetaKeyLen)
+	copy(metaKey, EncodePartMetaKey(&mkBuf, handle.groupID, handle.partID))
+	metaEnd := make([]byte, PartMetaKeyLen+1)
+	copy(metaEnd, metaKey)
+	metaEnd[PartMetaKeyLen] = 0x00
+
+	lower := make([]byte, DataPrefixLen)
+	copy(lower, prefix[:])
+	upper := make([]byte, DataPrefixLen)
+	copy(upper, upperBound[:])
+
+	// Strictly ordered, non-overlapping ranges: nsPartMeta (0x01) < nsData (0x03).
+	efos := handle.db.pebble.NewEventuallyFileOnlySnapshot([]pebble.KeyRange{
+		{Start: metaKey, End: metaEnd},
+		{Start: lower, End: upper},
+	})
+	efosClosed := false
+	closeEFOS := func() error {
+		if efosClosed {
+			return nil
+		}
+		efosClosed = true
+		return efos.Close()
+	}
+	defer func() { _ = closeEFOS() }()
+
+	mv, closer, err := efos.Get(metaKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return PartitionMeta{}, ErrPartitionNotFound
+	}
 	if err != nil {
 		return PartitionMeta{}, err
+	}
+	meta, derr := DecodePartMeta(mv)
+	cerr := closer.Close()
+	if derr != nil {
+		return PartitionMeta{}, derr
+	}
+	if cerr != nil {
+		return PartitionMeta{}, cerr
 	}
 	if meta.State == StateDeleted {
 		return PartitionMeta{}, ErrPartitionDeleted
 	}
-	if meta.Incarnation != snap.inc {
-		return PartitionMeta{}, fmt.Errorf("%w: snapshot inc=%d meta inc=%d", ErrIncarnationMismatch, snap.inc, meta.Incarnation)
+	if meta.Incarnation != inc {
+		return PartitionMeta{}, fmt.Errorf("%w: snapshot inc=%d meta inc=%d", ErrIncarnationMismatch, inc, meta.Incarnation)
 	}
 
-	it, err := snap.NewIter(nil, nil)
+	it, err := efos.NewIterWithContext(ctx, &pebble.IterOptions{
+		LowerBound:   lower,
+		UpperBound:   upper,
+		UseL6Filters: true,
+	})
 	if err != nil {
 		return PartitionMeta{}, err
 	}
-	defer func() { _ = it.Close() }()
+	itClosed := false
+	closeIter := func() error {
+		if itClosed {
+			return nil
+		}
+		itClosed = true
+		return it.Close()
+	}
+	defer func() { _ = closeIter() }()
 
 	for ok := it.First(); ok; ok = it.Next() {
 		if err := ctx.Err(); err != nil {
 			return PartitionMeta{}, err
 		}
-		lk := it.LogicalKey()
+		k := it.Key()
+		if len(k) < DataPrefixLen {
+			return PartitionMeta{}, fmt.Errorf("%w: short physical data key length %d", ErrInvalidKey, len(k))
+		}
+		lk := k[DataPrefixLen:len(k):len(k)]
 		val, verr := it.ValueAndErr()
 		if verr != nil {
 			return PartitionMeta{}, verr
 		}
-		if err := fn(lk, val); err != nil {
+		if err := fn(lk, val[:len(val):len(val)]); err != nil {
 			return PartitionMeta{}, err
 		}
 	}
 	if err := it.Error(); err != nil {
 		return PartitionMeta{}, err
 	}
-	if err := it.Close(); err != nil {
+	if err := closeIter(); err != nil {
 		return PartitionMeta{}, err
 	}
-	if err := snap.Close(); err != nil {
+	if err := closeEFOS(); err != nil {
 		return PartitionMeta{}, err
 	}
 	return meta, nil
@@ -163,6 +237,20 @@ func ImportPartition(
 	meta PartitionMeta,
 	iter EntryIterator,
 ) (ImportStats, error) {
+	return ImportPartitionWithOptions(ctx, db, groupID, partID, meta, iter, ImportOptions{})
+}
+
+// ImportPartitionWithOptions behaves like ImportPartition while additionally
+// enforcing optional CAS preconditions in opts atomically during activation.
+func ImportPartitionWithOptions(
+	ctx context.Context,
+	db *DB,
+	groupID uint32,
+	partID partition.PartitionID,
+	meta PartitionMeta,
+	iter EntryIterator,
+	opts ImportOptions,
+) (ImportStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -191,11 +279,11 @@ func ImportPartition(
 	}
 	defer db.releaseOp()
 
-	dstInc, err := db.reserveStagingIncarnation(ctx, partID)
+	dstInc, dstPin, err := db.reserveStagingIncarnation(ctx, partID)
 	if err != nil {
 		return ImportStats{}, err
 	}
-	defer db.unpinIncarnation(partID, dstInc)
+	defer dstPin.Add(-1)
 
 	lower, err := DataLowerBound(partID, dstInc)
 	if err != nil {
@@ -340,7 +428,7 @@ func ImportPartition(
 				return ImportStats{}, err
 			}
 		}
-		retiredOld, err := db.commitActivationBatch(b, groupID, partID, dstInc, outMeta)
+		retiredOld, err := db.commitActivationBatch(b, groupID, partID, dstInc, outMeta, opts)
 		if err != nil {
 			return ImportStats{}, err
 		}
@@ -388,7 +476,7 @@ func ImportPartition(
 	b := db.pebble.NewBatch()
 	defer func() { _ = b.Close() }()
 
-	retiredOld, err := db.commitActivationBatch(b, groupID, partID, dstInc, outMeta)
+	retiredOld, err := db.commitActivationBatch(b, groupID, partID, dstInc, outMeta, opts)
 	if err != nil {
 		return ImportStats{}, err
 	}
@@ -412,6 +500,8 @@ func ImportPartition(
 }
 
 // commitActivationBatch atomically under d.incMu.Lock():
+//   - validates CAS preconditions (RequireAbsent, ExpectedOldIncarnation, and
+//     rejects overwriting a non-deleted partition with existing.OwnershipEpoch > outMeta.OwnershipEpoch)
 //   - retires any pre-existing live incarnation at [0x01][groupID][partID] into [0x02]
 //   - marks all registered handles for that replaced incarnation hidden BEFORE applyBatch
 //   - deletes [0x02][partID][dstInc]
@@ -423,6 +513,7 @@ func (d *DB) commitActivationBatch(
 	partID partition.PartitionID,
 	dstInc uint64,
 	outMeta PartitionMeta,
+	opts ImportOptions,
 ) (retiredOld bool, err error) {
 	d.incMu.Lock()
 	defer d.incMu.Unlock()
@@ -431,8 +522,22 @@ func (d *DB) commitActivationBatch(
 	if err != nil {
 		return false, err
 	}
+	hasLive := found && existing.State != StateDeleted
+	if opts.RequireAbsent && hasLive {
+		return false, fmt.Errorf("%w: group=%d part=%d inc=%d", ErrPartitionExists, groupID, partID, existing.Incarnation)
+	}
+	if opts.ExpectedOldIncarnation != 0 {
+		if !hasLive || existing.Incarnation != opts.ExpectedOldIncarnation {
+			return false, fmt.Errorf("%w: expected old inc=%d found=%v state=%s inc=%d",
+				ErrIncarnationMismatch, opts.ExpectedOldIncarnation, found, existing.State, existing.Incarnation)
+		}
+	}
+	if hasLive && existing.OwnershipEpoch > outMeta.OwnershipEpoch {
+		return false, fmt.Errorf("%w: existing epoch=%d > incoming epoch=%d for group=%d part=%d",
+			ErrStaleEpoch, existing.OwnershipEpoch, outMeta.OwnershipEpoch, groupID, partID)
+	}
 	var oldInc uint64
-	if found && existing.State != StateDeleted && existing.Incarnation != dstInc {
+	if hasLive && existing.Incarnation != dstInc {
 		oldInc = existing.Incarnation
 		var oldRKBuf [ReclaimKeyLen]byte
 		var oldRVBuf [reclaimValLen]byte

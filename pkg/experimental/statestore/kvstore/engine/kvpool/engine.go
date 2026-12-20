@@ -94,17 +94,24 @@ type Engine struct {
 	// suffixValue record from the underlying backend.
 	valueReads atomic.Int64
 
-	// closeMu guards isClosed and synchronizes snapWG.Add(1) against Close's
-	// snapWG.Wait() so active snapshots, iterators, point reads, exports, and
-	// flushes drain before closing the underlying PartitionHandle.
+	// Lock-free in-flight read/snapshot/export/flush tracking against Close.
+	// Bit 63 (engClosingBit) is set once by Close(); bits 0..62 count active ops.
+	opState    atomic.Uint64
+	opsDrained chan struct{}
+
+	// closeMu serializes Close() initiation and closeDone/closeErr publication.
 	closeMu     sync.Mutex
 	isClosed    bool
 	closeDone   chan struct{}
 	closeErr    error
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
-	snapWG      sync.WaitGroup
 }
+
+const (
+	engClosingBit uint64 = 1 << 63
+	engCountMask  uint64 = engClosingBit - 1
+)
 
 var (
 	_ kvengine.Engine                  = (*Engine)(nil)
@@ -146,6 +153,7 @@ func newEngine(b partitionBackend) (*Engine, error) {
 	e := &Engine{
 		backend:     b,
 		groupGate:   acquireGroupGate(b.DBKey(), b.GroupID()),
+		opsDrained:  make(chan struct{}),
 		closeDone:   make(chan struct{}),
 		closeCtx:    closeCtx,
 		closeCancel: closeCancel,
@@ -156,25 +164,25 @@ func newEngine(b partitionBackend) (*Engine, error) {
 }
 
 func (e *Engine) closed() bool {
-	e.closeMu.Lock()
-	c := e.isClosed
-	e.closeMu.Unlock()
-	return c
+	return e.opState.Load()&engClosingBit != 0
 }
 
 func (e *Engine) acquireSnap() error {
-	e.closeMu.Lock()
-	if e.isClosed {
-		e.closeMu.Unlock()
-		return pebblepool.ErrClosed
+	for {
+		cur := e.opState.Load()
+		if cur&engClosingBit != 0 {
+			return pebblepool.ErrClosed
+		}
+		if e.opState.CompareAndSwap(cur, cur+1) {
+			return nil
+		}
 	}
-	e.snapWG.Add(1)
-	e.closeMu.Unlock()
-	return nil
 }
 
 func (e *Engine) releaseSnap() {
-	e.snapWG.Done()
+	if e.opState.Add(^uint64(0)) == engClosingBit {
+		close(e.opsDrained)
+	}
 }
 
 // GroupID returns the replication group ID bound to this partition handle.
@@ -245,6 +253,7 @@ func (e *Engine) apply(muts []kvengine.Mutation, groupLSN uint64, partSeq partit
 
 	curPartSeq := partition.PartitionSeq(e.appliedPartSeq.Load())
 	newPartSeq := curPartSeq
+	advancePartSeq := withPartSeq
 	if withPartSeq {
 		if len(muts) > 0 {
 			if !partSeq.Valid() {
@@ -260,14 +269,30 @@ func (e *Engine) apply(muts []kvengine.Mutation, groupLSN uint64, partSeq partit
 			}
 			newPartSeq = partSeq
 		}
+	} else if len(muts) > 0 {
+		// Legacy 2-arg Apply fallback: monotonically advance AppliedPartitionSeq
+		// (>= curPartSeq+1 and >= groupLSN) so data mutations are never persisted
+		// with AppliedPartitionSeq == 0.
+		if uint64(curPartSeq) == math.MaxUint64 {
+			return fmt.Errorf("statestore/kvpool: apply at LSN %d overflows PartitionSeq: %w", groupLSN, partition.ErrPartitionSeqOverflow)
+		}
+		nextSeq := curPartSeq + 1
+		if glSeq := partition.PartitionSeq(groupLSN); glSeq > nextSeq {
+			nextSeq = glSeq
+		}
+		newPartSeq = nextSeq
+		advancePartSeq = true
 	}
 
 	meta := e.backend.Meta()
 	if meta.State == pebblepool.StateDeleted {
 		return pebblepool.ErrPartitionDeleted
 	}
+	if meta.State == pebblepool.StateFrozen {
+		return pebblepool.ErrPartitionFrozen
+	}
 	meta.AppliedGroupLSN = groupLSN
-	if withPartSeq {
+	if advancePartSeq {
 		meta.AppliedPartitionSeq = uint64(newPartSeq)
 	}
 
@@ -278,13 +303,13 @@ func (e *Engine) apply(muts []kvengine.Mutation, groupLSN uint64, partSeq partit
 		}
 	}
 
-	if err := e.applyWithGroupGuard(writeFn, meta, groupLSN); err != nil {
+	if err := e.applyWithGroupGuard(writeFn, meta, groupLSN, false); err != nil {
 		return err
 	}
 
 	// Store appliedPartSeq before appliedGroupLSN so concurrent readers never
 	// observe a newer AppliedLSN paired with an older AppliedPartitionSeq.
-	if withPartSeq {
+	if advancePartSeq {
 		e.appliedPartSeq.Store(uint64(newPartSeq))
 	}
 	e.appliedGroupLSN.Store(groupLSN)
@@ -292,21 +317,25 @@ func (e *Engine) apply(muts []kvengine.Mutation, groupLSN uint64, partSeq partit
 }
 
 // applyWithGroupGuard serializes [0x00][groupID] updates across sibling
-// partitions sharing (db, groupID) so [0x00][groupID] is strictly monotonically
-// non-decreasing. Caller holds e.applyMu.
-func (e *Engine) applyWithGroupGuard(writeFn func(w batchWriter) error, meta pebblepool.PartitionMeta, groupLSN uint64) error {
+// partitions sharing (db, groupID) using the backing DB's in-memory cached
+// group LSN (zero per-write Pebble reads) so [0x00][groupID] is strictly
+// monotonically non-decreasing. Caller holds e.applyMu.
+func (e *Engine) applyWithGroupGuard(writeFn func(w batchWriter) error, meta pebblepool.PartitionMeta, groupLSN uint64, isControl bool) error {
 	e.groupGate.mu.Lock()
 	defer e.groupGate.mu.Unlock()
 
 	writeGroupLSN := groupLSN
 	if writeGroupLSN > 0 {
-		gm, ok, err := e.backend.ReadGroupMeta()
+		curGroupLSN, err := e.backend.CachedGroupAppliedLSN()
 		if err != nil {
 			return err
 		}
-		if ok && gm.AppliedGroupLSN >= writeGroupLSN {
+		if curGroupLSN >= writeGroupLSN {
 			writeGroupLSN = 0
 		}
+	}
+	if isControl {
+		return e.backend.ApplyControlMeta(meta, writeGroupLSN)
 	}
 	return e.backend.Apply(writeFn, meta, writeGroupLSN)
 }
@@ -425,7 +454,7 @@ func (e *Engine) ApplyControlMeta(meta pebblepool.PartitionMeta, groupLSN uint64
 	if meta.OwnershipEpoch == 0 {
 		meta.OwnershipEpoch = curMeta.OwnershipEpoch
 	} else if meta.OwnershipEpoch < curMeta.OwnershipEpoch {
-		return fmt.Errorf("statestore/kvpool: control meta OwnershipEpoch %d below current %d: %w", meta.OwnershipEpoch, curMeta.OwnershipEpoch, pebblepool.ErrInvalidMeta)
+		return fmt.Errorf("statestore/kvpool: control meta OwnershipEpoch %d below current %d: %w (%w)", meta.OwnershipEpoch, curMeta.OwnershipEpoch, pebblepool.ErrStaleEpoch, pebblepool.ErrInvalidMeta)
 	}
 	if meta.State == pebblepool.StateFrozen && curMeta.State == pebblepool.StateFrozen {
 		if meta.FrozenAtSeq == 0 {
@@ -458,7 +487,7 @@ func (e *Engine) ApplyControlMeta(meta pebblepool.PartitionMeta, groupLSN uint64
 		return fmt.Errorf("statestore/kvpool: control meta PartitionSeq %d below applied PartitionSeq %d: %w", meta.AppliedPartitionSeq, curPartSeq, partition.ErrNonMonotonicSeq)
 	}
 
-	if err := e.applyWithGroupGuard(nil, meta, groupLSN); err != nil {
+	if err := e.applyWithGroupGuard(nil, meta, groupLSN, true); err != nil {
 		return err
 	}
 
@@ -560,11 +589,23 @@ func (e *Engine) Close() error {
 	cancel := e.closeCancel
 	e.closeMu.Unlock()
 
+	var prevOps uint64
+	for {
+		cur := e.opState.Load()
+		if e.opState.CompareAndSwap(cur, cur|engClosingBit) {
+			prevOps = cur
+			break
+		}
+	}
+	if prevOps&engCountMask == 0 {
+		close(e.opsDrained)
+	}
+
 	defer close(e.closeDone)
 	defer releaseGroupGate(e.groupGate)
 
 	cancel()
-	e.snapWG.Wait()
+	<-e.opsDrained
 
 	e.applyMu.Lock()
 	defer e.applyMu.Unlock()
@@ -584,12 +625,12 @@ var scratchPool = sync.Pool{
 	New: func() any { return new(keyScratch) },
 }
 
-// pinnedCloser releases the iterator and Engine snapWG pin backing a Pinned
+// pinnedCloser releases the iterator and Engine op refcount backing a Pinned
 // value. It is never pooled so double-Release cannot alias another reader.
 type pinnedCloser struct {
-	closed  atomic.Bool
-	iter    poolIter
-	onClose func()
+	closed atomic.Bool
+	iter   poolIter
+	eng    *Engine
 }
 
 func (c *pinnedCloser) Close() error {
@@ -597,10 +638,27 @@ func (c *pinnedCloser) Close() error {
 		return nil
 	}
 	defer func() {
-		if c.onClose != nil {
-			c.onClose()
+		if c.eng != nil {
+			c.eng.releaseSnap()
 		}
 	}()
+	return c.iter.Close()
+}
+
+// pebblePinnedGet combines the PartitionIter and Engine op closer into a single
+// heap allocation for the Pebble hot Get/GetWithMaxBytes path. It is never
+// pooled so double-Release cannot alias another reader.
+type pebblePinnedGet struct {
+	closed atomic.Bool
+	iter   pebblepool.PartitionIter
+	eng    *Engine
+}
+
+func (c *pebblePinnedGet) Close() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer c.eng.releaseSnap()
 	return c.iter.Close()
 }
 
@@ -617,20 +675,11 @@ func (e *Engine) GetMeta(k kvstore.Key) (meta kvstore.Meta, found bool, err erro
 	n := encodeKeyPrefix(r.buf1[:], k)
 	r.buf1[n] = suffixMeta
 
-	v, closer, ok, err := e.backend.GetPinned(r.buf1[:n+1])
+	raw, ok, err := e.backend.GetInto(r.buf2[:0], r.buf1[:n+1])
 	if err != nil || !ok {
 		return kvstore.Meta{}, false, err
 	}
-	if closer != nil {
-		defer func() {
-			if cerr := closer.Close(); cerr != nil && err == nil {
-				err = cerr
-				found = false
-				meta = kvstore.Meta{}
-			}
-		}()
-	}
-	m, err := decodeMeta(v)
+	m, err := decodeMeta(raw)
 	if err != nil {
 		return kvstore.Meta{}, false, err
 	}
@@ -651,6 +700,87 @@ func (e *Engine) GetWithMaxBytes(k kvstore.Key, maxValBytes int) (kvstore.Meta, 
 	if err := e.acquireSnap(); err != nil {
 		return kvstore.Meta{}, kvengine.Pinned{}, false, err
 	}
+	if pb, isPebble := e.backend.(*pebbleBackend); isPebble {
+		return e.getWithMaxBytesPebble(pb, k, maxValBytes)
+	}
+	return e.getWithMaxBytesGeneric(k, maxValBytes)
+}
+
+func (e *Engine) getWithMaxBytesPebble(pb *pebbleBackend, k kvstore.Key, maxValBytes int) (kvstore.Meta, kvengine.Pinned, bool, error) {
+	handedOff := false
+	// Register releaseSnap in its own outer defer so a panic inside iter.Close()
+	// can never skip e.releaseSnap() and deadlock Engine.Close().
+	defer func() {
+		if !handedOff {
+			e.releaseSnap()
+		}
+	}()
+
+	r := scratchPool.Get().(*keyScratch)
+	defer scratchPool.Put(r)
+
+	n := encodeKeyPrefix(r.buf1[:], k)
+	r.buf1[n] = suffixMeta
+	metaKey := r.buf1[:n+1]
+
+	copy(r.buf2[:n], r.buf1[:n])
+	r.buf2[n] = suffixValue
+	valueKey := r.buf2[:n+1]
+
+	pg := &pebblePinnedGet{eng: e}
+	if err := pb.h.OpenIterInto(&pg.iter, nil, nil); err != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	iterOpen := true
+	defer func() {
+		if !handedOff && iterOpen {
+			_ = pg.iter.Close()
+		}
+	}()
+
+	if !pg.iter.SeekPrefixGE(metaKey) {
+		err := pg.iter.Error()
+		cerr := pg.iter.Close()
+		iterOpen = false
+		if err == nil {
+			err = cerr
+		}
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	mv, err := pg.iter.ValueAndErr()
+	if err != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	m, err := decodeMeta(mv)
+	if err != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	if maxValBytes >= 0 && uint64(m.ValueLen) > uint64(maxValBytes) {
+		cerr := pg.iter.Close()
+		iterOpen = false
+		if cerr != nil {
+			return kvstore.Meta{}, kvengine.Pinned{}, false, cerr
+		}
+		return m, kvengine.Pinned{}, true, kvstore.ErrTooLarge
+	}
+
+	e.valueReads.Add(1)
+	if !pg.iter.SeekPrefixGE(valueKey) {
+		err := pg.iter.Error()
+		if err == nil {
+			err = errNoValue
+		}
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	v, err := pg.iter.ValueAndErr()
+	if err != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	handedOff = true
+	return m, kvengine.NewPinned(v, pg), true, nil
+}
+
+func (e *Engine) getWithMaxBytesGeneric(k kvstore.Key, maxValBytes int) (kvstore.Meta, kvengine.Pinned, bool, error) {
 	handedOff := false
 	// Register releaseSnap in its own outer defer so a panic inside it.Close()
 	// can never skip e.releaseSnap() and deadlock Engine.Close().
@@ -727,8 +857,8 @@ func (e *Engine) GetWithMaxBytes(k kvstore.Key, maxValBytes int) (kvstore.Meta, 
 	}
 	v = v[:len(v):len(v)]
 	closer := &pinnedCloser{
-		iter:    it,
-		onClose: e.releaseSnap,
+		iter: it,
+		eng:  e,
 	}
 	handedOff = true
 	return m, kvengine.NewPinned(v, closer), true, nil
@@ -749,21 +879,11 @@ func (e *Engine) GetListItemSeq(k kvstore.Key, itemID string) (seq uint64, valLe
 	defer scratchPool.Put(r)
 
 	idKey := encodeListIDKeyString(&r.buf1, k, itemID)
-	v, closer, ok, err := e.backend.GetPinned(idKey)
+	raw, ok, err := e.backend.GetInto(r.buf2[:0], idKey)
 	if err != nil || !ok {
 		return 0, 0, false, err
 	}
-	if closer != nil {
-		defer func() {
-			if cerr := closer.Close(); cerr != nil && err == nil {
-				err = cerr
-				found = false
-				seq = 0
-				valLen = 0
-			}
-		}()
-	}
-	seq, valLen, err = decodeListIDValue(v)
+	seq, valLen, err = decodeListIDValue(raw)
 	if err != nil {
 		return 0, 0, false, err
 	}

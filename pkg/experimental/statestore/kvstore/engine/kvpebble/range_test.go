@@ -30,11 +30,13 @@ func newRangeFakeClock(ms int64) *rangeFakeClock {
 	return c
 }
 
-func (c *rangeFakeClock) Now() time.Time                         { return time.UnixMilli(c.ms.Load()) }
-func (c *rangeFakeClock) NowMS() int64                           { return c.ms.Load() }
-func (c *rangeFakeClock) MonoNow() time.Duration                 { return time.Duration(c.ms.Load()) * time.Millisecond }
+func (c *rangeFakeClock) Now() time.Time { return time.UnixMilli(c.ms.Load()) }
+func (c *rangeFakeClock) NowMS() int64   { return c.ms.Load() }
+func (c *rangeFakeClock) MonoNow() time.Duration {
+	return time.Duration(c.ms.Load()) * time.Millisecond
+}
 func (c *rangeFakeClock) AfterFunc(time.Duration, func()) sys.Timer { panic("unused") }
-func (c *rangeFakeClock) advance(d time.Duration)                { c.ms.Add(d.Milliseconds()) }
+func (c *rangeFakeClock) advance(d time.Duration)                   { c.ms.Add(d.Milliseconds()) }
 
 type rangeTestLog struct {
 	mu      sync.Mutex
@@ -351,7 +353,14 @@ func TestRangeDifferentialMemVsPebble(t *testing.T) {
 			{"prefix-colon-fwd", func() kvstore.RangeReq { r := base; r.Prefix = "ord:2026:"; r.Limit = 2; return r }()},
 			{"prefix-colon-rev", func() kvstore.RangeReq { r := base; r.Prefix = "ord:2026:"; r.Limit = 2; r.Reverse = true; return r }()},
 			{"bounds-fwd", func() kvstore.RangeReq { r := base; r.Start = "a-"; r.End = "ord:2026:z"; r.Limit = 2; return r }()},
-			{"bounds-rev", func() kvstore.RangeReq { r := base; r.Start = "a-"; r.End = "ord:2026:z"; r.Limit = 2; r.Reverse = true; return r }()},
+			{"bounds-rev", func() kvstore.RangeReq {
+				r := base
+				r.Start = "a-"
+				r.End = "ord:2026:z"
+				r.Limit = 2
+				r.Reverse = true
+				return r
+			}()},
 			{"maxBytes-small-fwd", func() kvstore.RangeReq { r := base; r.MaxBytes = 150; return r }()},
 			{"maxBytes-small-rev", func() kvstore.RangeReq { r := base; r.MaxBytes = 150; r.Reverse = true; return r }()},
 		}

@@ -284,7 +284,8 @@ func TestPartitionSeqMigrationGroupLSNResetNoVersionRegression(t *testing.T) {
 	require.Greater(t, srcListStat.LastSeq, uint64(0))
 
 	// Export logical snapshot from Source at PartitionSeq == 50.
-	snapPartSeq, entries := srcEng.ExportLogicalSnapshot()
+	snapPartSeq, entries, err := srcEng.ExportLogicalSnapshot()
+	require.NoError(t, err)
 	require.Equal(t, partition.PartitionSeq(50), snapPartSeq)
 	require.NotEmpty(t, entries)
 
@@ -553,8 +554,7 @@ func TestPartitionEnvelopeZeroCopyRoundTripAndContiguousValidation(t *testing.T)
 		UsePartitionEnvelope: true,
 	})
 	require.NoError(t, err)
-	folTbl.SetOwnershipEpoch(epoch2)
-	require.Equal(t, epoch2, folTbl.OwnershipEpoch())
+	require.Equal(t, epoch1, folTbl.OwnershipEpoch())
 	staging := NewShardStaging(folTbl, folEng, DefaultOverlayBytes)
 
 	// Reject malformed/truncated envelope in both Admit and AddReplicated.
@@ -591,7 +591,7 @@ func TestPartitionEnvelopeZeroCopyRoundTripAndContiguousValidation(t *testing.T)
 	err = folTbl.AddReplicated(101, priLog.payload(lsn2))
 	require.ErrorIs(t, err, partition.ErrNonContiguousSeq)
 
-	// Admit and replay lsn1..lsn4 cleanly.
+	// Admit and replay lsn1..lsn4 cleanly (lsn1..2 at epoch1, lsn3..4 at epoch2 >= epoch1).
 	var admitItems []shard.AdmitItem
 	for _, lsn := range lsns[:4] {
 		admitItems = append(admitItems, shard.AdmitItem{
@@ -607,6 +607,10 @@ func TestPartitionEnvelopeZeroCopyRoundTripAndContiguousValidation(t *testing.T)
 		require.NoError(t, staging.Add(lsn, priLog.payload(lsn)))
 	}
 	require.Equal(t, partition.PartitionSeq(4), folTbl.LastPartitionSeq())
+
+	// Advance follower epoch to epoch2 after lsn1..lsn2 committed.
+	folTbl.SetOwnershipEpoch(epoch2)
+	require.Equal(t, epoch2, folTbl.OwnershipEpoch())
 
 	// Reject duplicate / regressive FirstSeq (FirstSeq=4 after prev=4) in Admit and AddReplicated.
 	dupSeqRaw, err := partition.EncodeEnvelope(partition.MutationEnvelope{
@@ -998,4 +1002,129 @@ func TestLegacyAddReplicatedOverflowAndClassifyPartitionErrors(t *testing.T) {
 		require.Equal(t, shard.ClassFatalStorage, cls, "ClassifyError(%v)", pe)
 		require.Equal(t, shard.ClassFatalStorage, shard.Classify(pe), "shard.Classify(%v)", pe)
 	}
+}
+
+// TestEnvelopeOwnershipEpochValidation verifies P2-11: when UsePartitionEnvelope
+// is true, AddReplicated and ShardStaging.Admit reject envelopes carrying a
+// stale OwnershipEpoch (< table.OwnershipEpoch()) with partition.ErrStaleOwnershipEpoch
+// and fail closed when either envelope or table epoch is 0.
+func TestEnvelopeOwnershipEpochValidation(t *testing.T) {
+	const partID = partition.PartitionID(42)
+	eng := NewMemEngine()
+	tbl, err := NewTable(TableOptions{
+		Engine:               eng,
+		Log:                  newControllableLog(0),
+		Clock:                newFakeClock(1000),
+		PartitionID:          partID,
+		OwnershipEpoch:       9,
+		UsePartitionEnvelope: true,
+	})
+	require.NoError(t, err)
+	staging := NewShardStaging(tbl, eng, DefaultOverlayBytes)
+
+	k := valueKey(t, 1, "epoch-check")
+
+	// Table at epoch 9 MUST reject an epoch-1 envelope in both Admit and AddReplicated.
+	staleEnv, err := partition.EncodeEnvelope(partition.MutationEnvelope{
+		PartitionID:    partID,
+		OwnershipEpoch: 1,
+		FirstSeq:       1,
+		BatchCount:     1,
+		Payload:        encodePutPayload(k, 1, []byte("stale")),
+	})
+	require.NoError(t, err)
+
+	ok, err := staging.Admit([]shard.AdmitItem{{Kind: shard.AdmitEngineRecord, LSN: 1, Payload: staleEnv}})
+	require.False(t, ok)
+	require.ErrorIs(t, err, partition.ErrStaleOwnershipEpoch)
+
+	// Also verify Admit's reset/truncate branch rejects stale epochs.
+	ok, err = staging.Admit([]shard.AdmitItem{
+		{Kind: shard.AdmitShardTruncate, AnchorLSN: 0},
+		{Kind: shard.AdmitEngineRecord, LSN: 1, Payload: staleEnv},
+	})
+	require.False(t, ok)
+	require.ErrorIs(t, err, partition.ErrStaleOwnershipEpoch)
+
+	err = tbl.AddReplicated(1, staleEnv)
+	require.ErrorIs(t, err, partition.ErrStaleOwnershipEpoch)
+	require.Equal(t, partition.PartitionSeq(0), tbl.LastPartitionSeq())
+
+	// Epoch == 9 (equal) and Epoch == 10 (newer) MUST be accepted.
+	eqEnv, err := partition.EncodeEnvelope(partition.MutationEnvelope{
+		PartitionID:    partID,
+		OwnershipEpoch: 9,
+		FirstSeq:       1,
+		BatchCount:     1,
+		Payload:        encodePutPayload(k, 1, []byte("v9")),
+	})
+	require.NoError(t, err)
+	ok, err = staging.Admit([]shard.AdmitItem{{Kind: shard.AdmitEngineRecord, LSN: 1, Payload: eqEnv}})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, tbl.AddReplicated(1, eqEnv))
+
+	newerEnv, err := partition.EncodeEnvelope(partition.MutationEnvelope{
+		PartitionID:    partID,
+		OwnershipEpoch: 10,
+		FirstSeq:       2,
+		BatchCount:     1,
+		Payload:        encodePutPayload(k, 2, []byte("v10")),
+	})
+	require.NoError(t, err)
+	ok, err = staging.Admit([]shard.AdmitItem{{Kind: shard.AdmitEngineRecord, LSN: 2, Payload: newerEnv}})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, tbl.AddReplicated(2, newerEnv))
+
+	// Fail closed when table OwnershipEpoch is zeroed.
+	tbl.SetOwnershipEpoch(0)
+	nextEnv, err := partition.EncodeEnvelope(partition.MutationEnvelope{
+		PartitionID:    partID,
+		OwnershipEpoch: 10,
+		FirstSeq:       3,
+		BatchCount:     1,
+		Payload:        encodePutPayload(k, 3, []byte("zero-tbl")),
+	})
+	require.NoError(t, err)
+	ok, err = staging.Admit([]shard.AdmitItem{{Kind: shard.AdmitEngineRecord, LSN: 3, Payload: nextEnv}})
+	require.False(t, ok)
+	require.ErrorIs(t, err, partition.ErrStaleOwnershipEpoch)
+	err = tbl.AddReplicated(3, nextEnv)
+	require.ErrorIs(t, err, partition.ErrStaleOwnershipEpoch)
+
+	// Raw envelope with OwnershipEpoch == 0 fails closed on decode.
+	tbl.SetOwnershipEpoch(9)
+	zeroEpochEnv := append([]byte(nil), nextEnv...)
+	// Envelope header layout: [version:1][partID:8][epoch:8]... -> bytes 9..17 are epoch.
+	for i := 9; i < 17; i++ {
+		zeroEpochEnv[i] = 0
+	}
+	ok, err = staging.Admit([]shard.AdmitItem{{Kind: shard.AdmitEngineRecord, LSN: 3, Payload: zeroEpochEnv}})
+	require.False(t, ok)
+	require.ErrorIs(t, err, partition.ErrInvalidOwnershipEpoch)
+	err = tbl.AddReplicated(3, zeroEpochEnv)
+	require.ErrorIs(t, err, partition.ErrInvalidOwnershipEpoch)
+}
+
+// TestMemEngineExportLogicalSnapshotClosed verifies P2-15: ExportLogicalSnapshot
+// returns ErrClosed when called on a closed MemEngine instead of (0, nil).
+func TestMemEngineExportLogicalSnapshotClosed(t *testing.T) {
+	eng := NewMemEngine()
+	k := valueKey(t, 1, "closed-snap")
+	require.NoError(t, eng.ApplyWithPartitionSeq([]Mutation{
+		{Op: OpPut, Key: k, Meta: kvstore.Meta{Version: 1, ValueLen: 2}, Value: []byte("ok")},
+	}, 1, 1))
+
+	seq, entries, err := eng.ExportLogicalSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, partition.PartitionSeq(1), seq)
+	require.Len(t, entries, 1)
+
+	require.NoError(t, eng.Close())
+
+	seq, entries, err = eng.ExportLogicalSnapshot()
+	require.ErrorIs(t, err, ErrClosed)
+	require.Equal(t, partition.PartitionSeq(0), seq)
+	require.Nil(t, entries)
 }

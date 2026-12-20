@@ -212,10 +212,24 @@ func (t *Table) CanAdmitOverlay(payloadBytes int64) bool {
 	return estimateOverlayCost(payloadBytes) <= rem
 }
 
+// validateEnvelope verifies that env targets this table's PartitionID and
+// carries a valid OwnershipEpoch >= the table's current OwnershipEpoch
+// (failing closed on epoch 0 or stale epoch with ErrStaleOwnershipEpoch).
+func (t *Table) validateEnvelope(env partition.MutationEnvelope) error {
+	if env.PartitionID != t.partitionID {
+		return fmt.Errorf("statestore/kvstore: envelope partition %d != table partition %d: %w", env.PartitionID, t.partitionID, partition.ErrWrongPartition)
+	}
+	curEpoch := t.OwnershipEpoch()
+	if !curEpoch.Valid() || !env.OwnershipEpoch.Valid() || env.OwnershipEpoch < curEpoch {
+		return fmt.Errorf("statestore/kvstore: envelope ownership epoch %d < table epoch %d: %w", env.OwnershipEpoch, curEpoch, partition.ErrStaleOwnershipEpoch)
+	}
+	return nil
+}
+
 // decodeReplicatedPayload unwraps the 29-byte MutationEnvelope when
 // UsePartitionEnvelope is enabled (using a zero-copy 3-index slice) and
-// verifies PartitionID matches the table. Callers must not retain the returned
-// body slice past payload's lifetime.
+// verifies PartitionID and OwnershipEpoch against the table. Callers must not
+// retain the returned body slice past payload's lifetime.
 func (t *Table) decodeReplicatedPayload(payload []byte) (partition.MutationEnvelope, []byte, error) {
 	if !t.usePartitionEnvelope {
 		return partition.MutationEnvelope{}, payload, nil
@@ -224,10 +238,21 @@ func (t *Table) decodeReplicatedPayload(payload []byte) (partition.MutationEnvel
 	if err != nil {
 		return partition.MutationEnvelope{}, nil, err
 	}
-	if env.PartitionID != t.partitionID {
-		return partition.MutationEnvelope{}, nil, fmt.Errorf("statestore/kvstore: envelope partition %d != table partition %d: %w", env.PartitionID, t.partitionID, partition.ErrWrongPartition)
+	if err := t.validateEnvelope(env); err != nil {
+		return partition.MutationEnvelope{}, nil, err
 	}
 	return env, env.Payload, nil
+}
+
+// PayloadOverlayCost decodes an inner KV mutation batch payload (without the
+// 29-byte partition.MutationEnvelope header) and returns the exact overlay
+// budget cost in bytes that AddReplicatedBounded would charge for it.
+func PayloadOverlayCost(body []byte) (int64, error) {
+	muts, err := DecodeMutations(nil, body)
+	if err != nil {
+		return 0, err
+	}
+	return mutationsOverlayCost(muts), nil
 }
 
 // ReplicatedBatchOverlayCost decodes every WAL payload in payloads and returns
@@ -970,6 +995,28 @@ func (t *Table) Apply(lsn uint64) error {
 func (t *Table) Commit(lsn uint64) error {
 	t.AdvanceCommit(lsn)
 	return t.Apply(lsn)
+}
+
+// PartSeqAtLSN returns the logical PartitionSeq remaining if the overlay were
+// truncated to lsn (the lastPartSeq of the highest overlay record with
+// r.lsn <= lsn, or appliedPartSeq if none remains).
+func (t *Table) PartSeqAtLSN(lsn uint64) partition.PartitionSeq {
+	return t.partSeqAtLSN(lsn)
+}
+
+// ResetPartitionSeq resets the partition sequencer and logical sequence
+// watermarks to seq. Used on partition activation and snapshot installation.
+func (t *Table) ResetPartitionSeq(seq partition.PartitionSeq) {
+	t.qmu.Lock()
+	t.partSeq.Reset(seq)
+	t.lastPartSeq.Store(uint64(seq))
+	for {
+		cur := t.appliedPartSeq.Load()
+		if uint64(seq) <= cur || t.appliedPartSeq.CompareAndSwap(cur, uint64(seq)) {
+			break
+		}
+	}
+	t.qmu.Unlock()
 }
 
 // partSeqAtLSN returns the logical PartitionSeq remaining if the overlay were

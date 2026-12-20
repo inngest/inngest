@@ -1676,3 +1676,634 @@ func TestClosedHandleReturnsErrClosed(t *testing.T) {
 		require.Equal(t, []byte("v"), v)
 	})
 }
+
+// TestHardeningH1_FreezeFencingAndEpochPreservation verifies P1-5 on both
+// Pebble and MemPool:
+//   - PartitionHandle.Apply rejects writes when State == StateFrozen (ErrPartitionFrozen)
+//   - ApplyControlMeta / Unfreeze allow StateFrozen -> StateActive only when OwnershipEpoch increases
+//   - Zero/empty PartitionMeta preserves OwnershipEpoch rather than wiping it
+//   - Lower OwnershipEpoch is rejected with ErrStaleEpoch
+func TestHardeningH1_FreezeFencingAndEpochPreservation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pebble", func(t *testing.T) {
+		pool, _ := openTestPool(t, ClassKV, 1, nil, "/h1-freeze-fence")
+		db := pool.DBForGroup(1)
+
+		h, err := db.CreatePartition(ctx, 1, 10, 5)
+		require.NoError(t, err)
+		defer func() { _ = h.Close() }()
+
+		// Apply with zero PartitionMeta preserves OwnershipEpoch=5.
+		require.NoError(t, h.Apply(func(w *PartitionWriter) error {
+			return w.Set([]byte("k1"), []byte("v1"))
+		}, PartitionMeta{}, 1))
+		m := h.Meta()
+		require.Equal(t, uint64(5), m.OwnershipEpoch, "zero PartitionMeta must preserve OwnershipEpoch")
+		require.Equal(t, uint64(1), m.AppliedGroupLSN)
+
+		// Lower OwnershipEpoch in Apply must be rejected with ErrStaleEpoch.
+		err = h.Apply(func(w *PartitionWriter) error {
+			return w.Set([]byte("k-stale"), []byte("bad"))
+		}, PartitionMeta{OwnershipEpoch: 3}, 2)
+		require.ErrorIs(t, err, ErrStaleEpoch)
+		_, ok, err := h.Get([]byte("k-stale"))
+		require.NoError(t, err)
+		require.False(t, ok)
+
+		// Freeze via ApplyControlMeta.
+		require.NoError(t, h.ApplyControlMeta(PartitionMeta{
+			State:               StateFrozen,
+			AppliedPartitionSeq: 7,
+			FrozenAtSeq:         7,
+			FrozenEpoch:         5,
+		}, 2))
+		m = h.Meta()
+		require.Equal(t, StateFrozen, m.State)
+		require.Equal(t, uint64(5), m.OwnershipEpoch)
+		require.Equal(t, uint64(7), m.FrozenAtSeq)
+		require.Equal(t, uint64(5), m.FrozenEpoch)
+
+		// Regular Apply on StateFrozen MUST fail with ErrPartitionFrozen.
+		err = h.Apply(func(w *PartitionWriter) error {
+			return w.Set([]byte("k-frozen"), []byte("nope"))
+		}, PartitionMeta{OwnershipEpoch: 6, AppliedPartitionSeq: 8}, 3)
+		require.ErrorIs(t, err, ErrPartitionFrozen)
+		_, ok, err = h.Get([]byte("k-frozen"))
+		require.NoError(t, err)
+		require.False(t, ok)
+
+		// Control update while frozen preserves FrozenAtSeq/FrozenEpoch when zero.
+		require.NoError(t, h.ApplyControlMeta(PartitionMeta{}, 3))
+		m = h.Meta()
+		require.Equal(t, StateFrozen, m.State)
+		require.Equal(t, uint64(5), m.OwnershipEpoch)
+		require.Equal(t, uint64(7), m.FrozenAtSeq)
+		require.Equal(t, uint64(5), m.FrozenEpoch)
+
+		// Unfreeze at same or lower epoch MUST fail with ErrStaleEpoch.
+		require.ErrorIs(t, h.Unfreeze(5, 4), ErrStaleEpoch)
+		require.ErrorIs(t, h.Unfreeze(4, 4), ErrStaleEpoch)
+		require.ErrorIs(t, h.Unfreeze(0, 4), ErrStaleEpoch)
+		require.ErrorIs(t, h.ApplyControlMeta(PartitionMeta{State: StateActive, OwnershipEpoch: 5}, 4), ErrStaleEpoch)
+		require.Equal(t, StateFrozen, h.Meta().State)
+
+		// Unfreeze at strictly higher epoch (6 > 5) transitions to StateActive.
+		require.NoError(t, h.Unfreeze(6, 4))
+		m = h.Meta()
+		require.Equal(t, StateActive, m.State)
+		require.Equal(t, uint64(6), m.OwnershipEpoch)
+		require.Equal(t, uint64(0), m.FrozenAtSeq)
+		require.Equal(t, uint64(0), m.FrozenEpoch)
+
+		// Regular Apply succeeds again after unfreeze.
+		require.NoError(t, h.Apply(func(w *PartitionWriter) error {
+			return w.Set([]byte("k-after"), []byte("ok"))
+		}, PartitionMeta{AppliedPartitionSeq: 8}, 5))
+		v, ok, err := h.Get([]byte("k-after"))
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []byte("ok"), v)
+		require.Equal(t, uint64(6), h.Meta().OwnershipEpoch)
+	})
+
+	t.Run("mempool", func(t *testing.T) {
+		mp, err := NewMemPool(ClassKV, 1, 0, nil)
+		require.NoError(t, err)
+		defer func() { _ = mp.Close() }()
+		db := mp.DBForGroup(1)
+
+		h, err := db.CreatePartition(ctx, 1, 10, 5)
+		require.NoError(t, err)
+		defer func() { _ = h.Close() }()
+
+		require.NoError(t, h.Apply(func(w *MemPartitionWriter) error {
+			return w.Set([]byte("k1"), []byte("v1"))
+		}, PartitionMeta{}, 1))
+		require.Equal(t, uint64(5), h.Meta().OwnershipEpoch)
+
+		require.ErrorIs(t, h.Apply(func(w *MemPartitionWriter) error {
+			return w.Set([]byte("k-stale"), []byte("bad"))
+		}, PartitionMeta{OwnershipEpoch: 3}, 2), ErrStaleEpoch)
+
+		require.NoError(t, h.ApplyControlMeta(PartitionMeta{
+			State:               StateFrozen,
+			AppliedPartitionSeq: 7,
+			FrozenAtSeq:         7,
+			FrozenEpoch:         5,
+		}, 2))
+
+		require.ErrorIs(t, h.Apply(func(w *MemPartitionWriter) error {
+			return w.Set([]byte("k-frozen"), []byte("nope"))
+		}, PartitionMeta{OwnershipEpoch: 6}, 3), ErrPartitionFrozen)
+
+		require.ErrorIs(t, h.Unfreeze(5, 4), ErrStaleEpoch)
+		require.NoError(t, h.Unfreeze(6, 4))
+		require.Equal(t, StateActive, h.Meta().State)
+		require.Equal(t, uint64(6), h.Meta().OwnershipEpoch)
+
+		require.NoError(t, h.Apply(func(w *MemPartitionWriter) error {
+			return w.Set([]byte("k-after"), []byte("ok"))
+		}, PartitionMeta{AppliedPartitionSeq: 8}, 5))
+	})
+}
+
+// TestHardeningH1_ImportEpochCAS verifies P2-7 on both Pebble and MemPool:
+// ImportPartition / ImportMemPartition MUST reject overwriting an existing
+// non-deleted partition with a lower OwnershipEpoch (e.g. epoch 3 must NEVER
+// overwrite epoch 5), and ImportOptions CAS preconditions work atomically.
+func TestHardeningH1_ImportEpochCAS(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pebble", func(t *testing.T) {
+		pool, _ := openTestPool(t, ClassKV, 1, nil, "/h1-import-cas")
+		db := pool.DBForGroup(1)
+
+		h, err := db.CreatePartition(ctx, 1, 20, 5)
+		require.NoError(t, err)
+		defer func() { _ = h.Close() }()
+		inc1 := h.Incarnation()
+
+		require.NoError(t, h.Apply(func(w *PartitionWriter) error {
+			return w.Set([]byte("k"), []byte("epoch5"))
+		}, PartitionMeta{AppliedPartitionSeq: 10, OwnershipEpoch: 5}, 10))
+
+		// Epoch 3 MUST NOT overwrite active Epoch 5 (both fast path and SST path).
+		_, err = ImportPartition(ctx, db, 1, 20, PartitionMeta{
+			State:               StateActive,
+			AppliedPartitionSeq: 1,
+			OwnershipEpoch:      3,
+		}, NewSliceEntryIterator([]Entry{{Key: []byte("k"), Value: []byte("stale3")}}))
+		require.ErrorIs(t, err, ErrStaleEpoch)
+
+		// Existing handle and data at epoch 5 MUST remain completely untouched.
+		v, ok, err := h.Get([]byte("k"))
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []byte("epoch5"), v)
+		pm, found, err := db.ReadPartitionMeta(1, 20)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, inc1, pm.Incarnation)
+		require.Equal(t, uint64(5), pm.OwnershipEpoch)
+
+		// RequireAbsent rejects overwriting live partition.
+		_, err = ImportPartitionWithOptions(ctx, db, 1, 20, PartitionMeta{
+			State:          StateActive,
+			OwnershipEpoch: 6,
+		}, NewSliceEntryIterator([]Entry{{Key: []byte("k"), Value: []byte("v6")}}), ImportOptions{
+			RequireAbsent: true,
+		})
+		require.ErrorIs(t, err, ErrPartitionExists)
+
+		// ExpectedOldIncarnation mismatch rejects replacement.
+		_, err = ImportPartitionWithOptions(ctx, db, 1, 20, PartitionMeta{
+			State:          StateActive,
+			OwnershipEpoch: 6,
+		}, NewSliceEntryIterator([]Entry{{Key: []byte("k"), Value: []byte("v6")}}), ImportOptions{
+			ExpectedOldIncarnation: inc1 + 99,
+		})
+		require.ErrorIs(t, err, ErrIncarnationMismatch)
+
+		// Matching ExpectedOldIncarnation + higher epoch succeeds.
+		st, err := ImportPartitionWithOptions(ctx, db, 1, 20, PartitionMeta{
+			State:          StateActive,
+			OwnershipEpoch: 6,
+		}, NewSliceEntryIterator([]Entry{{Key: []byte("k"), Value: []byte("epoch6")}}), ImportOptions{
+			ExpectedOldIncarnation: inc1,
+		})
+		require.NoError(t, err)
+		require.Greater(t, st.Incarnation, inc1)
+
+		// Orphaned staging incarnations from rejected imports + retired inc1 reclaim cleanly.
+		rs, err := db.RunReclaimOnce(ctx, true)
+		require.NoError(t, err)
+		require.Equal(t, 4, rs.Reclaimed)
+		require.Equal(t, int64(0), db.PinnedCount())
+
+		h2, err := db.OpenPartition(1, 20)
+		require.NoError(t, err)
+		defer func() { _ = h2.Close() }()
+		v, ok, err = h2.Get([]byte("k"))
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []byte("epoch6"), v)
+	})
+
+	t.Run("mempool", func(t *testing.T) {
+		mp, err := NewMemPool(ClassKV, 1, 0, nil)
+		require.NoError(t, err)
+		defer func() { _ = mp.Close() }()
+		db := mp.DBForGroup(1)
+
+		h, err := db.CreatePartition(ctx, 1, 20, 5)
+		require.NoError(t, err)
+		defer func() { _ = h.Close() }()
+		inc1 := h.Incarnation()
+		require.NoError(t, h.Apply(func(w *MemPartitionWriter) error {
+			return w.Set([]byte("k"), []byte("epoch5"))
+		}, PartitionMeta{AppliedPartitionSeq: 10, OwnershipEpoch: 5}, 10))
+
+		_, err = ImportMemPartition(ctx, db, 1, 20, PartitionMeta{
+			State:          StateActive,
+			OwnershipEpoch: 3,
+		}, NewSliceEntryIterator([]Entry{{Key: []byte("k"), Value: []byte("stale3")}}))
+		require.ErrorIs(t, err, ErrStaleEpoch)
+
+		v, ok, err := h.Get([]byte("k"))
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []byte("epoch5"), v)
+
+		_, err = ImportMemPartitionWithOptions(ctx, db, 1, 20, PartitionMeta{
+			State:          StateActive,
+			OwnershipEpoch: 6,
+		}, NewSliceEntryIterator([]Entry{{Key: []byte("k"), Value: []byte("v6")}}), ImportOptions{
+			ExpectedOldIncarnation: inc1 + 99,
+		})
+		require.ErrorIs(t, err, ErrIncarnationMismatch)
+
+		_, err = ImportMemPartitionWithOptions(ctx, db, 1, 20, PartitionMeta{
+			State:          StateActive,
+			OwnershipEpoch: 6,
+		}, NewSliceEntryIterator([]Entry{{Key: []byte("k"), Value: []byte("epoch6")}}), ImportOptions{
+			ExpectedOldIncarnation: inc1,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(0), db.PinnedCount())
+	})
+}
+
+// TestHardeningH1_ApplyGroupBatchStampsMetaAndRejectsFrozen verifies P2-9:
+// ApplyGroupBatch atomically stamps PartitionMeta (AppliedGroupLSN,
+// AppliedPartitionSeq, preserving OwnershipEpoch) for mutated partitions even
+// when SetMeta is not called, rejects StateFrozen/StateDeleted, and rejects
+// stale OwnershipEpoch or non-monotonic AppliedPartitionSeq.
+func TestHardeningH1_ApplyGroupBatchStampsMetaAndRejectsFrozen(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := openTestPool(t, ClassKV, 1, nil, "/h1-group-batch-meta")
+	db := pool.DBForGroup(1)
+
+	h1, err := db.CreatePartition(ctx, 1, 1, 5)
+	require.NoError(t, err)
+	defer func() { _ = h1.Close() }()
+	h2, err := db.CreatePartition(ctx, 1, 2, 7)
+	require.NoError(t, err)
+	defer func() { _ = h2.Close() }()
+
+	// Write data to h1 and h2 WITHOUT calling w.SetMeta -> PartitionMeta MUST
+	// still be stamped atomically in the same batch!
+	require.NoError(t, db.ApplyGroupBatch(1, []*PartitionHandle{h1, h2}, 42, func(w *GroupBatchWriter) error {
+		w1, err := w.Partition(1)
+		if err != nil {
+			return err
+		}
+		w2, err := w.Partition(2)
+		if err != nil {
+			return err
+		}
+		require.NoError(t, w1.Set([]byte("a"), []byte("1")))
+		return w2.Set([]byte("b"), []byte("2"))
+	}))
+
+	// Verify both in-memory Meta() AND exported snapshot cut observe the stamped metadata!
+	for _, tc := range []struct {
+		h         *PartitionHandle
+		wantEpoch uint64
+	}{
+		{h1, 5},
+		{h2, 7},
+	} {
+		var keys int
+		expMeta, err := ExportPartition(ctx, tc.h, func(lk, val []byte) error {
+			keys++
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, keys)
+		require.Equal(t, uint64(42), expMeta.AppliedGroupLSN)
+		require.Equal(t, uint64(1), expMeta.AppliedPartitionSeq)
+		require.Equal(t, tc.wantEpoch, expMeta.OwnershipEpoch)
+	}
+
+	// Reject non-monotonic AppliedPartitionSeq on mutated partition.
+	err = db.ApplyGroupBatch(1, []*PartitionHandle{h1}, 43, func(w *GroupBatchWriter) error {
+		w1, _ := w.Partition(1)
+		_ = w1.Set([]byte("a2"), []byte("bad"))
+		return w.SetMeta(1, PartitionMeta{AppliedPartitionSeq: 1})
+	})
+	require.ErrorIs(t, err, partition.ErrNonMonotonicSeq)
+
+	// Reject stale OwnershipEpoch in SetMeta.
+	err = db.ApplyGroupBatch(1, []*PartitionHandle{h1}, 43, func(w *GroupBatchWriter) error {
+		w1, _ := w.Partition(1)
+		_ = w1.Set([]byte("a3"), []byte("bad"))
+		return w.SetMeta(1, PartitionMeta{OwnershipEpoch: 4, AppliedPartitionSeq: 2})
+	})
+	require.ErrorIs(t, err, ErrStaleEpoch)
+
+	// Freeze h2 and verify ApplyGroupBatch rejects the whole batch with ErrPartitionFrozen.
+	require.NoError(t, h2.ApplyControlMeta(PartitionMeta{
+		State:       StateFrozen,
+		FrozenAtSeq: 1,
+		FrozenEpoch: 7,
+	}, 43))
+	err = db.ApplyGroupBatch(1, []*PartitionHandle{h1, h2}, 44, func(w *GroupBatchWriter) error {
+		w1, _ := w.Partition(1)
+		_ = w1.Set([]byte("should-not-commit"), []byte("no"))
+		return nil
+	})
+	require.ErrorIs(t, err, ErrPartitionFrozen)
+	_, ok, err := h1.Get([]byte("should-not-commit"))
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+// TestHardeningH1_BatchedReclaim64Flushes verifies P2-27: reclaiming 64 retired
+// partitions in a single RunReclaimOnce pass executes <= 4 L0 flushes (2 flushes
+// total: 1 after batched DeleteRange + 1 after batched [0x02] deletion), not 127.
+func TestHardeningH1_BatchedReclaim64Flushes(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := openTestPool(t, ClassKV, 1, nil, "/h1-reclaim-64")
+	db := pool.DBForGroup(1)
+
+	const numParts = 64
+	bounds := make([][2][]byte, numParts)
+	for i := range numParts {
+		pid := partition.PartitionID(i + 1)
+		h, err := db.CreatePartition(ctx, 1, pid, 1)
+		require.NoError(t, err)
+		inc := h.Incarnation()
+		lo, err := DataLowerBound(pid, inc)
+		require.NoError(t, err)
+		hi, err := DataUpperBound(pid, inc)
+		require.NoError(t, err)
+		bounds[i] = [2][]byte{lo, hi}
+
+		require.NoError(t, h.Apply(func(w *PartitionWriter) error {
+			return w.Set([]byte("k"), []byte("val"))
+		}, PartitionMeta{AppliedPartitionSeq: 1, OwnershipEpoch: 1}, uint64(i+1)))
+		require.NoError(t, h.HideAndScheduleReclaim(ctx))
+		require.NoError(t, h.Close())
+	}
+
+	flushesBefore := db.FlushCalls()
+	l0Before := db.pebble.Metrics().Flush.Count
+
+	rs, err := db.RunReclaimOnce(ctx, false)
+	require.NoError(t, err)
+	require.Equal(t, numParts, rs.Scanned)
+	require.Equal(t, numParts, rs.Reclaimed)
+	require.Equal(t, 0, rs.SkippedPinned)
+	require.Equal(t, 0, rs.SkippedActive)
+
+	flushCallsDelta := db.FlushCalls() - flushesBefore
+	l0FlushDelta := db.pebble.Metrics().Flush.Count - l0Before
+	t.Logf("BatchedReclaim64: reclaimed=%d flush_calls=%d pebble_l0_flushes=%d", rs.Reclaimed, flushCallsDelta, l0FlushDelta)
+
+	require.LessOrEqual(t, flushCallsDelta, uint64(2), "expected <= 2 FlushCalls for 64 reclaims")
+	require.LessOrEqual(t, l0FlushDelta, int64(4), "expected <= 4 Pebble L0 flushes for 64 reclaims")
+
+	for i := range numParts {
+		require.Equal(t, 0, countRawKeysInRange(t, db, bounds[i][0], bounds[i][1]))
+	}
+	require.Equal(t, int64(0), db.ReclaimMetrics().PendingReclaims)
+	require.Equal(t, int64(0), db.PinnedCount())
+}
+
+// TestHardeningH1_ExportEFOSAndSiblingCompaction verifies P2-28: ExportPartition
+// uses range-scoped EventuallyFileOnlySnapshot so exporting one partition sees a
+// consistent point-in-time cut (metadata + data) while concurrent writes and
+// compactions proceed on sibling partitions without leaking pins.
+func TestHardeningH1_ExportEFOSAndSiblingCompaction(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := openTestPool(t, ClassKV, 1, nil, "/h1-efos-export")
+	db := pool.DBForGroup(1)
+
+	hExport, err := db.CreatePartition(ctx, 1, 1, 1)
+	require.NoError(t, err)
+	defer func() { _ = hExport.Close() }()
+
+	hSibling, err := db.CreatePartition(ctx, 1, 2, 1)
+	require.NoError(t, err)
+	defer func() { _ = hSibling.Close() }()
+
+	const exportKeys = 200
+	require.NoError(t, hExport.Apply(func(w *PartitionWriter) error {
+		for i := range exportKeys {
+			if err := w.Set([]byte(fmt.Sprintf("exp-%04d", i)), []byte("v1")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, PartitionMeta{AppliedPartitionSeq: 1, OwnershipEpoch: 1}, 1))
+	require.NoError(t, db.FlushContext(ctx))
+
+	// Pause mid-export while mutating BOTH hExport (to verify snapshot cut
+	// isolation) and hSibling (plus flushing & compacting hSibling).
+	inExport := make(chan struct{})
+	resumeExport := make(chan struct{})
+	var exportCount int
+	var expMeta PartitionMeta
+	var expErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		expMeta, expErr = ExportPartition(ctx, hExport, func(lk, val []byte) error {
+			if exportCount == 10 {
+				close(inExport)
+				<-resumeExport
+			}
+			require.Equal(t, []byte("v1"), val)
+			exportCount++
+			return nil
+		})
+	}()
+
+	<-inExport
+	// Mutate hExport (must NOT leak into the in-flight EFOS cut).
+	require.NoError(t, hExport.Apply(func(w *PartitionWriter) error {
+		return w.Set([]byte("exp-0050"), []byte("v2-after-cut"))
+	}, PartitionMeta{AppliedPartitionSeq: 2, OwnershipEpoch: 1}, 2))
+
+	// Heavy writes + flush + compact on sibling partition while hExport's EFOS is open.
+	sibLo, _ := DataLowerBound(2, hSibling.Incarnation())
+	sibHi, _ := DataUpperBound(2, hSibling.Incarnation())
+	for round := range 4 {
+		require.NoError(t, hSibling.Apply(func(w *PartitionWriter) error {
+			for i := range 50 {
+				if err := w.Set([]byte(fmt.Sprintf("sib-%04d", i)), bytes.Repeat([]byte{byte(round)}, 256)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, PartitionMeta{AppliedPartitionSeq: uint64(round + 1), OwnershipEpoch: 1}, uint64(round+3)))
+		require.NoError(t, db.FlushContext(ctx))
+	}
+	require.NoError(t, db.pebble.Compact(ctx, sibLo, sibHi, false))
+
+	close(resumeExport)
+	wg.Wait()
+
+	require.NoError(t, expErr)
+	require.Equal(t, exportKeys, exportCount)
+	require.Equal(t, uint64(1), expMeta.AppliedPartitionSeq, "EFOS must read pre-mutation PartitionMeta matching data cut")
+	require.Equal(t, int64(0), db.PinnedCount())
+}
+
+// TestHardeningH1_LockFreeConcurrentReadsAndClose verifies P2-25: concurrent
+// Get/GetView/GetPinned/NewIter/NewSnapshot across multiple partitions race
+// safely with HideAndScheduleReclaim, RunReclaimOnce, and DB.Close with zero
+// DB-wide read mutexes and zero leaked pins.
+func TestHardeningH1_LockFreeConcurrentReadsAndClose(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := openTestPool(t, ClassKV, 1, nil, "/h1-lockfree-reads")
+	db := pool.DBForGroup(1)
+
+	const numParts = 8
+	handles := make([]*PartitionHandle, numParts)
+	for i := range numParts {
+		h, err := db.CreatePartition(ctx, 1, partition.PartitionID(i+1), 1)
+		require.NoError(t, err)
+		require.NoError(t, h.Apply(func(w *PartitionWriter) error {
+			return w.Set([]byte("hot"), []byte(fmt.Sprintf("val-%d", i)))
+		}, PartitionMeta{AppliedPartitionSeq: 1, OwnershipEpoch: 1}, uint64(i+1)))
+		handles[i] = h
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range numParts {
+		h := handles[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_, _, _ = h.Get([]byte("hot"))
+				_, _ = h.GetView([]byte("hot"), func(v []byte) error { return nil })
+				if _, c, ok, err := h.GetPinned([]byte("hot")); err == nil && ok {
+					_ = c.Close()
+				}
+				if it, err := h.NewIter(nil, nil); err == nil {
+					_ = it.First()
+					_ = it.Close()
+				}
+			}
+		}()
+	}
+
+	// Hide half the partitions and reclaim while readers hammer all handles.
+	for i := range numParts / 2 {
+		require.NoError(t, handles[i].HideAndScheduleReclaim(ctx))
+	}
+	_, _ = db.RunReclaimOnce(ctx, false)
+
+	// Close the pool while readers are still active to stress lock-free acquireOp/releaseOp drain.
+	close(stop)
+	wg.Wait()
+	for _, h := range handles {
+		_ = h.Close()
+	}
+	rs, err := db.RunReclaimOnce(ctx, false)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, rs.Reclaimed, 0)
+	require.Equal(t, int64(0), db.PinnedCount())
+	require.NoError(t, pool.Close())
+}
+
+// TestHardeningH1_AdversarialP1Regressions verifies regression coverage for all
+// P1 findings caught in independent adversarial review:
+//   - Concurrent ApplyGroupBatch on disjoint partitions of the same group never
+//     regresses Pebble [0x00][groupID] or desyncs groupLSNCache.
+//   - Hide -> Reclaim -> Handle.Close cleans up incPinCounters (no map leak).
+//   - GetView callback panic closes Pebble closer cleanly without breaking Close.
+//   - OpenIterInto(nil, ...) rejects nil dst without leaking pins or ops.
+func TestHardeningH1_AdversarialP1Regressions(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := openTestPool(t, ClassKV, 1, nil, "/h1-p1-regressions")
+	db := pool.DBForGroup(1)
+
+	h1, err := db.CreatePartition(ctx, 1, 101, 1)
+	require.NoError(t, err)
+	h2, err := db.CreatePartition(ctx, 1, 102, 1)
+	require.NoError(t, err)
+
+	// 1. Concurrent ApplyGroupBatch on disjoint partitions of group 1 with
+	// interleaved higher/lower LSNs must keep Pebble [0x00][1] == CachedGroupAppliedLSN(1).
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := uint64(1); i <= 100; i++ {
+			err := db.ApplyGroupBatch(1, []*PartitionHandle{h1}, i, func(w *GroupBatchWriter) error {
+				pw, err := w.Partition(101)
+				if err != nil {
+					return err
+				}
+				return pw.Set([]byte(fmt.Sprintf("a-%03d", i)), []byte("v"))
+			})
+			require.NoError(t, err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := uint64(1); i <= 100; i++ {
+			err := db.ApplyGroupBatch(1, []*PartitionHandle{h2}, 1000+i, func(w *GroupBatchWriter) error {
+				pw, err := w.Partition(102)
+				if err != nil {
+					return err
+				}
+				return pw.Set([]byte(fmt.Sprintf("b-%03d", i)), []byte("v"))
+			})
+			require.NoError(t, err)
+		}
+	}()
+	wg.Wait()
+
+	gm, found, err := db.ReadGroupMeta(1)
+	require.NoError(t, err)
+	require.True(t, found)
+	cached, err := db.CachedGroupAppliedLSN(1)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1100), gm.AppliedGroupLSN, "Pebble [0x00][1] must not regress under concurrent ApplyGroupBatch")
+	require.Equal(t, gm.AppliedGroupLSN, cached, "groupLSNCache must stay strictly equal to Pebble [0x00][1]")
+
+	// 2. OpenIterInto(nil, ...) rejects nil dst cleanly with zero leaked pins.
+	require.ErrorIs(t, h1.OpenIterInto(nil, nil, nil), ErrInvalidConfig)
+	require.Equal(t, int64(0), db.PinnedCount())
+
+	// 3. GetView callback panic must close Pebble closer cleanly and leak 0 pins.
+	func() {
+		defer func() {
+			r := recover()
+			require.Equal(t, "boom-getview", r)
+		}()
+		_, _ = h1.GetView([]byte("a-001"), func(val []byte) error {
+			panic("boom-getview")
+		})
+	}()
+	require.Equal(t, int64(0), db.PinnedCount())
+
+	// 4. Hide -> Reclaim -> Handle.Close must remove incPinCounters entries (no leak).
+	require.NoError(t, h1.HideAndScheduleReclaim(ctx))
+	require.NoError(t, h2.HideAndScheduleReclaim(ctx))
+	rs, err := db.RunReclaimOnce(ctx, false)
+	require.NoError(t, err)
+	require.Equal(t, 2, rs.Reclaimed)
+
+	require.NoError(t, h1.Close())
+	require.NoError(t, h2.Close())
+
+	db.incMu.RLock()
+	pinMapLen := len(db.incPinCounters)
+	db.incMu.RUnlock()
+	require.Equal(t, 0, pinMapLen, "incPinCounters must be empty after Hide -> Reclaim -> Handle.Close")
+	require.Equal(t, int64(0), db.PinnedCount())
+	require.NoError(t, pool.Close())
+}

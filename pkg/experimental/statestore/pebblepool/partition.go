@@ -40,6 +40,9 @@ type PartitionHandle struct {
 	incarnation uint64
 	prefix      [DataPrefixLen]byte
 	upper       [DataPrefixLen]byte
+	prefixSlice []byte
+	upperSlice  []byte
+	incPin      *atomic.Int64
 	meta        PartitionMeta
 	hidden      bool
 	closed      bool
@@ -60,11 +63,14 @@ func newPartitionHandle(d *DB, groupID uint32, partID partition.PartitionID, met
 		partID:      partID,
 		batch:       d.pebble.NewBatch(),
 		incarnation: meta.Incarnation,
+		incPin:      new(atomic.Int64),
 		meta:        meta,
 		hidden:      meta.State == StateDeleted,
 	}
 	copy(h.prefix[:], lower)
 	copy(h.upper[:], upper)
+	h.prefixSlice = h.prefix[:]
+	h.upperSlice = h.upper[:]
 	return h, nil
 }
 
@@ -270,8 +276,9 @@ func (h *PartitionHandle) Close() error {
 		return nil
 	}
 	h.closed = true
+	wasHidden := h.hidden
 	h.stateMu.Unlock()
-	h.db.unregisterHandleLocked(h)
+	h.db.unregisterHandleLocked(h, wasHidden)
 	h.db.incMu.Unlock()
 
 	if h.batch != nil {
@@ -285,21 +292,24 @@ func (h *PartitionHandle) Close() error {
 // PartitionWriter stages prefix-isolated mutations for a single partition
 // inside a Pebble batch.
 type PartitionWriter struct {
-	batch  *pebble.Batch
-	prefix [DataPrefixLen]byte
-	upper  [DataPrefixLen]byte
-	keyBuf []byte
-	endBuf []byte
+	batch   *pebble.Batch
+	prefix  [DataPrefixLen]byte
+	upper   [DataPrefixLen]byte
+	keyBuf  []byte
+	endBuf  []byte
+	mutated bool
 }
 
 // Set writes logicalKey -> val under this partition incarnation's prefix.
 func (w *PartitionWriter) Set(logicalKey, val []byte) error {
+	w.mutated = true
 	w.keyBuf = EncodeDataKey(w.keyBuf[:0], w.prefix, logicalKey)
 	return w.batch.Set(w.keyBuf, val, nil)
 }
 
 // Delete deletes logicalKey under this partition incarnation's prefix.
 func (w *PartitionWriter) Delete(logicalKey []byte) error {
+	w.mutated = true
 	w.keyBuf = EncodeDataKey(w.keyBuf[:0], w.prefix, logicalKey)
 	return w.batch.Delete(w.keyBuf, nil)
 }
@@ -323,12 +333,130 @@ func (w *PartitionWriter) DeleteRange(startLogical, endLogical []byte) error {
 	if cmp == 0 {
 		return nil
 	}
+	w.mutated = true
 	return w.batch.DeleteRange(w.keyBuf, end, nil)
+}
+
+// mergeApplyMeta validates and merges incoming meta against curMeta for regular
+// data Apply (rejecting StateFrozen, StateDeleted, stale OwnershipEpoch, and
+// regressive AppliedPartitionSeq while preserving non-zero fields when zero).
+func mergeApplyMeta(curMeta PartitionMeta, inc uint64, meta PartitionMeta, groupAppliedLSN uint64) (PartitionMeta, error) {
+	if curMeta.State == StateDeleted {
+		return PartitionMeta{}, ErrPartitionDeleted
+	}
+	if curMeta.State == StateFrozen {
+		return PartitionMeta{}, ErrPartitionFrozen
+	}
+	if meta.Version == 0 {
+		meta.Version = PartitionMetaVersion
+	}
+	if meta.State == 0 {
+		meta.State = curMeta.State
+	}
+	if meta.State == StateDeleted {
+		return PartitionMeta{}, fmt.Errorf("%w: use HideAndScheduleReclaim to delete a partition", ErrInvalidMeta)
+	}
+	if !meta.State.Valid() {
+		return PartitionMeta{}, fmt.Errorf("%w: invalid partition state %d", ErrInvalidMeta, meta.State)
+	}
+	if meta.Incarnation == 0 {
+		meta.Incarnation = inc
+	}
+	if meta.Incarnation != inc {
+		return PartitionMeta{}, fmt.Errorf("%w: handle inc=%d meta inc=%d", ErrIncarnationMismatch, inc, meta.Incarnation)
+	}
+	if meta.OwnershipEpoch == 0 {
+		meta.OwnershipEpoch = curMeta.OwnershipEpoch
+	} else if meta.OwnershipEpoch < curMeta.OwnershipEpoch {
+		return PartitionMeta{}, fmt.Errorf("%w: meta epoch=%d < current epoch=%d", ErrStaleEpoch, meta.OwnershipEpoch, curMeta.OwnershipEpoch)
+	}
+	if groupAppliedLSN > 0 && meta.AppliedGroupLSN == 0 {
+		meta.AppliedGroupLSN = groupAppliedLSN
+	}
+	if meta.AppliedGroupLSN == 0 {
+		meta.AppliedGroupLSN = curMeta.AppliedGroupLSN
+	}
+	if meta.AppliedPartitionSeq == 0 {
+		meta.AppliedPartitionSeq = curMeta.AppliedPartitionSeq
+	} else if meta.AppliedPartitionSeq < curMeta.AppliedPartitionSeq {
+		return PartitionMeta{}, fmt.Errorf("%w: meta partSeq=%d < current partSeq=%d", partition.ErrNonMonotonicSeq, meta.AppliedPartitionSeq, curMeta.AppliedPartitionSeq)
+	}
+	return meta, nil
+}
+
+// mergeControlMeta validates and merges incoming control metadata against
+// curMeta for ApplyControlMeta / Unfreeze. Allows updates while StateFrozen
+// and permits StateFrozen -> StateActive transitions only when OwnershipEpoch
+// strictly exceeds the frozen epoch (or current epoch when FrozenEpoch == 0).
+func mergeControlMeta(curMeta PartitionMeta, inc uint64, meta PartitionMeta, groupAppliedLSN uint64) (PartitionMeta, error) {
+	if curMeta.State == StateDeleted {
+		return PartitionMeta{}, ErrPartitionDeleted
+	}
+	if meta.Version == 0 {
+		meta.Version = PartitionMetaVersion
+	}
+	if meta.State == 0 {
+		meta.State = curMeta.State
+	}
+	if meta.State == StateDeleted {
+		return PartitionMeta{}, fmt.Errorf("%w: use HideAndScheduleReclaim to delete a partition", ErrInvalidMeta)
+	}
+	if !meta.State.Valid() {
+		return PartitionMeta{}, fmt.Errorf("%w: invalid partition state %d", ErrInvalidMeta, meta.State)
+	}
+	if meta.Incarnation == 0 {
+		meta.Incarnation = inc
+	}
+	if meta.Incarnation != inc {
+		return PartitionMeta{}, fmt.Errorf("%w: handle inc=%d meta inc=%d", ErrIncarnationMismatch, inc, meta.Incarnation)
+	}
+	if meta.OwnershipEpoch == 0 {
+		meta.OwnershipEpoch = curMeta.OwnershipEpoch
+	} else if meta.OwnershipEpoch < curMeta.OwnershipEpoch {
+		return PartitionMeta{}, fmt.Errorf("%w: meta epoch=%d < current epoch=%d", ErrStaleEpoch, meta.OwnershipEpoch, curMeta.OwnershipEpoch)
+	}
+	if curMeta.State == StateFrozen {
+		switch meta.State {
+		case StateActive:
+			// Unfreezing requires a strictly higher OwnershipEpoch than the epoch
+			// at which the partition was frozen (or current epoch if FrozenEpoch == 0).
+			minEpoch := curMeta.FrozenEpoch
+			if minEpoch == 0 {
+				minEpoch = curMeta.OwnershipEpoch
+			}
+			if meta.OwnershipEpoch <= minEpoch {
+				return PartitionMeta{}, fmt.Errorf("%w: unfreeze requires OwnershipEpoch > %d (got %d)", ErrStaleEpoch, minEpoch, meta.OwnershipEpoch)
+			}
+		case StateFrozen:
+			if meta.FrozenAtSeq == 0 {
+				meta.FrozenAtSeq = curMeta.FrozenAtSeq
+			}
+			if meta.FrozenEpoch == 0 {
+				meta.FrozenEpoch = curMeta.FrozenEpoch
+			}
+		}
+	}
+	if groupAppliedLSN > 0 && meta.AppliedGroupLSN == 0 {
+		meta.AppliedGroupLSN = groupAppliedLSN
+	}
+	if meta.AppliedGroupLSN == 0 {
+		meta.AppliedGroupLSN = curMeta.AppliedGroupLSN
+	}
+	if meta.AppliedPartitionSeq == 0 {
+		meta.AppliedPartitionSeq = curMeta.AppliedPartitionSeq
+	} else if meta.AppliedPartitionSeq < curMeta.AppliedPartitionSeq {
+		return PartitionMeta{}, fmt.Errorf("%w: meta partSeq=%d < current partSeq=%d", partition.ErrNonMonotonicSeq, meta.AppliedPartitionSeq, curMeta.AppliedPartitionSeq)
+	}
+	return meta, nil
 }
 
 // Apply atomically applies data mutations from fn under this partition's
 // prefix, updates [0x01][groupID][partID] with meta, and (when
 // groupAppliedLSN > 0) updates [0x00][groupID] in a single Pebble batch.
+//
+// Rejects writes on StateFrozen with ErrPartitionFrozen and StateDeleted with
+// ErrPartitionDeleted. Preserves OwnershipEpoch when meta.OwnershipEpoch == 0
+// and rejects meta.OwnershipEpoch < current with ErrStaleEpoch.
 func (h *PartitionHandle) Apply(fn func(w *PartitionWriter) error, meta PartitionMeta, groupAppliedLSN uint64) error {
 	h.applyMu.Lock()
 	defer h.applyMu.Unlock()
@@ -357,27 +485,14 @@ func (h *PartitionHandle) Apply(fn func(w *PartitionWriter) error, meta Partitio
 	inc := h.incarnation
 	prefix := h.prefix
 	upper := h.upper
-	curState := h.meta.State
+	curMeta := h.meta
 	h.stateMu.RUnlock()
 
-	if meta.Version == 0 {
-		meta.Version = PartitionMetaVersion
+	merged, err := mergeApplyMeta(curMeta, inc, meta, groupAppliedLSN)
+	if err != nil {
+		return err
 	}
-	if meta.State == 0 {
-		meta.State = curState
-	}
-	if meta.State == StateDeleted {
-		return fmt.Errorf("%w: use HideAndScheduleReclaim to delete a partition", ErrInvalidMeta)
-	}
-	if meta.Incarnation == 0 {
-		meta.Incarnation = inc
-	}
-	if meta.Incarnation != inc {
-		return fmt.Errorf("%w: handle inc=%d meta inc=%d", ErrIncarnationMismatch, inc, meta.Incarnation)
-	}
-	if groupAppliedLSN > 0 && meta.AppliedGroupLSN == 0 {
-		meta.AppliedGroupLSN = groupAppliedLSN
-	}
+	meta = merged
 
 	b := h.batch
 	b.Reset()
@@ -404,20 +519,32 @@ func (h *PartitionHandle) Apply(fn func(w *PartitionWriter) error, meta Partitio
 		return err
 	}
 
+	var gs *groupLSNState
 	if groupAppliedLSN > 0 {
-		var gkBuf [GroupMetaKeyLen]byte
-		var gvBuf [groupMetaValLen]byte
-		if err := b.Set(
-			EncodeGroupMetaKey(&gkBuf, h.groupID),
-			EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}),
-			nil,
-		); err != nil {
+		gs, err = h.db.groupLSNEntry(h.groupID)
+		if err != nil {
 			return err
+		}
+		gs.mu.Lock()
+		defer gs.mu.Unlock()
+		if groupAppliedLSN > gs.lsn.Load() {
+			var gkBuf [GroupMetaKeyLen]byte
+			var gvBuf [groupMetaValLen]byte
+			if err := b.Set(
+				EncodeGroupMetaKey(&gkBuf, h.groupID),
+				EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}),
+				nil,
+			); err != nil {
+				return err
+			}
 		}
 	}
 
 	if _, err := h.db.applyBatch(b); err != nil {
 		return err
+	}
+	if gs != nil {
+		advanceAtomicMax(&gs.lsn, groupAppliedLSN)
 	}
 
 	h.stateMu.Lock()
@@ -426,43 +553,152 @@ func (h *PartitionHandle) Apply(fn func(w *PartitionWriter) error, meta Partitio
 	return nil
 }
 
-// acquirePinnedRead checks handle liveness and pins (partID, inc) + DB op
-// atomically under h.stateMu.RLock so HideAndScheduleReclaim / replacement +
-// RunReclaimOnce cannot reclaim the incarnation before the caller finishes.
-func (h *PartitionHandle) acquirePinnedRead() (prefix, upper [DataPrefixLen]byte, inc uint64, err error) {
+// ApplyControlMeta atomically updates [0x01][groupID][partID] (and optionally
+// [0x00][groupID] when groupAppliedLSN > 0) without writing data keys.
+// Unlike Apply, ApplyControlMeta is permitted on StateFrozen partitions (e.g.,
+// to bump OwnershipEpoch or transition StateFrozen -> StateActive when
+// OwnershipEpoch increases).
+func (h *PartitionHandle) ApplyControlMeta(meta PartitionMeta, groupAppliedLSN uint64) error {
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
+	if err := h.db.acquireOp(); err != nil {
+		return err
+	}
+	defer h.db.releaseOp()
+
+	h.db.incMu.RLock()
+	defer h.db.incMu.RUnlock()
+
 	h.stateMu.RLock()
 	if h.closed {
 		h.stateMu.RUnlock()
-		return prefix, upper, 0, ErrClosed
+		return ErrClosed
 	}
 	if h.hidden {
 		h.stateMu.RUnlock()
-		return prefix, upper, 0, ErrPartitionDeleted
+		return ErrPartitionDeleted
 	}
+	inc := h.incarnation
+	curMeta := h.meta
+	h.stateMu.RUnlock()
+
+	merged, err := mergeControlMeta(curMeta, inc, meta, groupAppliedLSN)
+	if err != nil {
+		return err
+	}
+	meta = merged
+
+	b := h.batch
+	b.Reset()
+	defer b.Reset()
+
+	var mkBuf [PartMetaKeyLen]byte
+	var mvBuf [partMetaValLen]byte
+	mv, err := EncodePartMeta(&mvBuf, meta)
+	if err != nil {
+		return err
+	}
+	if err := b.Set(EncodePartMetaKey(&mkBuf, h.groupID, h.partID), mv, nil); err != nil {
+		return err
+	}
+
+	var gs *groupLSNState
+	if groupAppliedLSN > 0 {
+		gs, err = h.db.groupLSNEntry(h.groupID)
+		if err != nil {
+			return err
+		}
+		gs.mu.Lock()
+		defer gs.mu.Unlock()
+		if groupAppliedLSN > gs.lsn.Load() {
+			var gkBuf [GroupMetaKeyLen]byte
+			var gvBuf [groupMetaValLen]byte
+			if err := b.Set(
+				EncodeGroupMetaKey(&gkBuf, h.groupID),
+				EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}),
+				nil,
+			); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err := h.db.applyBatch(b); err != nil {
+		return err
+	}
+	if gs != nil {
+		advanceAtomicMax(&gs.lsn, groupAppliedLSN)
+	}
+
+	h.stateMu.Lock()
+	h.meta = meta
+	h.stateMu.Unlock()
+	return nil
+}
+
+// Unfreeze transitions a StateFrozen partition back to StateActive at a
+// strictly higher newEpoch, clearing FrozenAtSeq and FrozenEpoch.
+func (h *PartitionHandle) Unfreeze(newEpoch uint64, groupAppliedLSN uint64) error {
+	if newEpoch == 0 {
+		return fmt.Errorf("%w: unfreeze requires non-zero epoch", ErrStaleEpoch)
+	}
+	return h.ApplyControlMeta(PartitionMeta{
+		State:          StateActive,
+		OwnershipEpoch: newEpoch,
+	}, groupAppliedLSN)
+}
+
+// acquirePinnedRead checks handle liveness and pins (partID, inc) + DB op
+// atomically under h.stateMu.RLock using lock-free atomics (zero DB-wide
+// mutexes) so HideAndScheduleReclaim / replacement + RunReclaimOnce cannot
+// reclaim the incarnation before the caller finishes.
+func (h *PartitionHandle) acquirePinnedRead() (prefix, upper [DataPrefixLen]byte, prefixSlice, upperSlice []byte, inc uint64, pin *atomic.Int64, err error) {
+	h.stateMu.RLock()
+	if h.closed {
+		h.stateMu.RUnlock()
+		return prefix, upper, nil, nil, 0, nil, ErrClosed
+	}
+	if h.hidden {
+		h.stateMu.RUnlock()
+		return prefix, upper, nil, nil, 0, nil, ErrPartitionDeleted
+	}
+	if err := h.db.acquireOp(); err != nil {
+		h.stateMu.RUnlock()
+		return prefix, upper, nil, nil, 0, nil, err
+	}
+	pin = h.incPin
+	pin.Add(1)
 	inc = h.incarnation
 	prefix = h.prefix
 	upper = h.upper
-	if err := h.db.acquireOp(); err != nil {
-		h.stateMu.RUnlock()
-		return prefix, upper, 0, err
-	}
-	h.db.pinIncarnation(h.partID, inc)
+	prefixSlice = h.prefixSlice
+	upperSlice = h.upperSlice
 	h.stateMu.RUnlock()
-	return prefix, upper, inc, nil
+	return prefix, upper, prefixSlice, upperSlice, inc, pin, nil
+}
+
+type physKeyScratch struct {
+	buf [DataPrefixLen + 300]byte
+}
+
+var physKeyPool = sync.Pool{
+	New: func() any { return new(physKeyScratch) },
 }
 
 // Get reads logicalKey from this partition and returns an owned copy of its
 // value. Returns (nil, false, nil) if the key does not exist.
 func (h *PartitionHandle) Get(logicalKey []byte) ([]byte, bool, error) {
-	prefix, _, inc, err := h.acquirePinnedRead()
+	prefix, _, _, _, _, pin, err := h.acquirePinnedRead()
 	if err != nil {
 		return nil, false, err
 	}
 	defer h.db.releaseOp()
-	defer h.db.unpinIncarnation(h.partID, inc)
+	defer pin.Add(-1)
 
-	var stackBuf [DataPrefixLen + 64]byte
-	physKey := EncodeDataKey(stackBuf[:0], prefix, logicalKey)
+	ks := physKeyPool.Get().(*physKeyScratch)
+	defer physKeyPool.Put(ks)
+	physKey := EncodeDataKey(ks.buf[:0], prefix, logicalKey)
 	v, closer, err := h.db.pebble.Get(physKey)
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, false, nil
@@ -478,12 +714,79 @@ func (h *PartitionHandle) Get(logicalKey []byte) ([]byte, bool, error) {
 	return out, true, nil
 }
 
+// GetInto reads logicalKey from this partition and appends its value into dst
+// (zero heap allocations when cap(dst) >= len(val) and len(logicalKey) <= 300).
+// Returns (dst, false, nil) if the key does not exist.
+func (h *PartitionHandle) GetInto(dst, logicalKey []byte) ([]byte, bool, error) {
+	prefix, _, _, _, _, pin, err := h.acquirePinnedRead()
+	if err != nil {
+		return dst, false, err
+	}
+	defer h.db.releaseOp()
+	defer pin.Add(-1)
+
+	ks := physKeyPool.Get().(*physKeyScratch)
+	defer physKeyPool.Put(ks)
+	physKey := EncodeDataKey(ks.buf[:0], prefix, logicalKey)
+	v, closer, err := h.db.pebble.Get(physKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return dst, false, nil
+	}
+	if err != nil {
+		return dst, false, err
+	}
+	dst = append(dst, v...)
+	if cerr := closer.Close(); cerr != nil {
+		return dst, false, cerr
+	}
+	return dst, true, nil
+}
+
+// GetView reads logicalKey from this partition and invokes fn with a zero-copy
+// 3-index bounded (cap == len) value slice valid only for the duration of fn.
+// Returns (false, nil) if the key does not exist. Performs zero heap
+// allocations for logical keys up to 300 bytes.
+func (h *PartitionHandle) GetView(logicalKey []byte, fn func(val []byte) error) (bool, error) {
+	prefix, _, _, _, _, pin, err := h.acquirePinnedRead()
+	if err != nil {
+		return false, err
+	}
+	defer h.db.releaseOp()
+	defer pin.Add(-1)
+
+	ks := physKeyPool.Get().(*physKeyScratch)
+	defer physKeyPool.Put(ks)
+	physKey := EncodeDataKey(ks.buf[:0], prefix, logicalKey)
+	v, closer, err := h.db.pebble.Get(physKey)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	closerClosed := false
+	defer func() {
+		if !closerClosed {
+			_ = closer.Close()
+		}
+	}()
+	fnErr := fn(v[:len(v):len(v)])
+	closerClosed = true
+	cerr := closer.Close()
+	if fnErr != nil {
+		return true, fnErr
+	}
+	if cerr != nil {
+		return false, cerr
+	}
+	return true, nil
+}
+
 type pinnedCloser struct {
 	closed atomic.Bool
 	closer io.Closer
 	db     *DB
-	partID partition.PartitionID
-	inc    uint64
+	pin    *atomic.Int64
 }
 
 func (c *pinnedCloser) Close() error {
@@ -491,7 +794,7 @@ func (c *pinnedCloser) Close() error {
 		return nil
 	}
 	defer func() {
-		c.db.unpinIncarnation(c.partID, c.inc)
+		c.pin.Add(-1)
 		c.db.releaseOp()
 	}()
 	return c.closer.Close()
@@ -500,7 +803,7 @@ func (c *pinnedCloser) Close() error {
 // GetPinned reads logicalKey without copying the value slice. The returned
 // slice is 3-index bounded (cap == len) and valid until closer.Close() is called.
 func (h *PartitionHandle) GetPinned(logicalKey []byte) ([]byte, io.Closer, bool, error) {
-	prefix, _, inc, err := h.acquirePinnedRead()
+	prefix, _, _, _, _, pin, err := h.acquirePinnedRead()
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -511,13 +814,14 @@ func (h *PartitionHandle) GetPinned(logicalKey []byte) ([]byte, io.Closer, bool,
 			if closer != nil {
 				_ = closer.Close()
 			}
-			h.db.unpinIncarnation(h.partID, inc)
+			pin.Add(-1)
 			h.db.releaseOp()
 		}
 	}()
 
-	var stackBuf [DataPrefixLen + 64]byte
-	physKey := EncodeDataKey(stackBuf[:0], prefix, logicalKey)
+	ks := physKeyPool.Get().(*physKeyScratch)
+	defer physKeyPool.Put(ks)
+	physKey := EncodeDataKey(ks.buf[:0], prefix, logicalKey)
 	v, c, err := h.db.pebble.Get(physKey)
 	if err != nil {
 		if errors.Is(err, pebble.ErrNotFound) {
@@ -531,8 +835,7 @@ func (h *PartitionHandle) GetPinned(logicalKey []byte) ([]byte, io.Closer, bool,
 	return bounded, &pinnedCloser{
 		closer: closer,
 		db:     h.db,
-		partID: h.partID,
-		inc:    inc,
+		pin:    pin,
 	}, true, nil
 }
 
@@ -562,21 +865,25 @@ func clampIterBounds(prefix, upperBound [DataPrefixLen]byte, lowerLogical, upper
 type PartitionIter struct {
 	iter    *pebble.Iterator
 	db      *DB
-	partID  partition.PartitionID
-	inc     uint64
+	pin     *atomic.Int64
 	prefix  [DataPrefixLen]byte
 	seekBuf []byte
+	seekArr [DataPrefixLen + 300]byte
 	ownsPin bool
 	closed  atomic.Bool
 }
 
-// NewIter opens a strictly bounded iterator over [lowerLogical, upperLogical).
-// Passing nil bounds iterates over the full partition incarnation [P, nextPrefix(P));
-// Pebble never receives nil bounds.
-func (h *PartitionHandle) NewIter(lowerLogical, upperLogical []byte) (*PartitionIter, error) {
-	prefix, upperBound, inc, err := h.acquirePinnedRead()
+// OpenIterInto initializes dst as a strictly bounded iterator over
+// [lowerLogical, upperLogical) without heap-allocating the PartitionIter struct
+// itself. Passing nil bounds iterates over the full partition incarnation
+// [P, nextPrefix(P)) with zero bound-slice allocations.
+func (h *PartitionHandle) OpenIterInto(dst *PartitionIter, lowerLogical, upperLogical []byte) error {
+	if dst == nil {
+		return fmt.Errorf("%w: nil PartitionIter", ErrInvalidConfig)
+	}
+	prefix, upperBound, prefixSlice, upperSlice, _, pin, err := h.acquirePinnedRead()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	ok := false
 	var it *pebble.Iterator
@@ -585,29 +892,46 @@ func (h *PartitionHandle) NewIter(lowerLogical, upperLogical []byte) (*Partition
 			if it != nil {
 				_ = it.Close()
 			}
-			h.db.unpinIncarnation(h.partID, inc)
+			pin.Add(-1)
 			h.db.releaseOp()
 		}
 	}()
 
-	lower, upper := clampIterBounds(prefix, upperBound, lowerLogical, upperLogical)
+	var lower, upper []byte
+	if len(lowerLogical) == 0 && upperLogical == nil && len(prefixSlice) == DataPrefixLen && len(upperSlice) == DataPrefixLen {
+		lower = prefixSlice
+		upper = upperSlice
+	} else {
+		lower, upper = clampIterBounds(prefix, upperBound, lowerLogical, upperLogical)
+	}
 	it, err = h.db.pebble.NewIter(&pebble.IterOptions{
 		LowerBound:   lower,
 		UpperBound:   upper,
 		UseL6Filters: true,
 	})
 	if err != nil {
+		return err
+	}
+	dst.iter = it
+	dst.db = h.db
+	dst.pin = pin
+	dst.prefix = prefix
+	dst.seekBuf = dst.seekArr[:0]
+	dst.ownsPin = true
+	dst.closed.Store(false)
+	ok = true
+	return nil
+}
+
+// NewIter opens a strictly bounded iterator over [lowerLogical, upperLogical).
+// Passing nil bounds iterates over the full partition incarnation [P, nextPrefix(P));
+// Pebble never receives nil bounds.
+func (h *PartitionHandle) NewIter(lowerLogical, upperLogical []byte) (*PartitionIter, error) {
+	dst := new(PartitionIter)
+	if err := h.OpenIterInto(dst, lowerLogical, upperLogical); err != nil {
 		return nil, err
 	}
-	ok = true
-	return &PartitionIter{
-		iter:    it,
-		db:      h.db,
-		partID:  h.partID,
-		inc:     inc,
-		prefix:  prefix,
-		ownsPin: true,
-	}, nil
+	return dst, nil
 }
 
 func (it *PartitionIter) First() bool { return it.iter.First() }
@@ -619,18 +943,25 @@ func (it *PartitionIter) Error() error {
 	return it.iter.Error()
 }
 
+func (it *PartitionIter) ensureSeekBuf() []byte {
+	if it.seekBuf == nil {
+		it.seekBuf = it.seekArr[:0]
+	}
+	return it.seekBuf[:0]
+}
+
 func (it *PartitionIter) SeekGE(logicalKey []byte) bool {
-	it.seekBuf = EncodeDataKey(it.seekBuf[:0], it.prefix, logicalKey)
+	it.seekBuf = EncodeDataKey(it.ensureSeekBuf(), it.prefix, logicalKey)
 	return it.iter.SeekGE(it.seekBuf)
 }
 
 func (it *PartitionIter) SeekLT(logicalKey []byte) bool {
-	it.seekBuf = EncodeDataKey(it.seekBuf[:0], it.prefix, logicalKey)
+	it.seekBuf = EncodeDataKey(it.ensureSeekBuf(), it.prefix, logicalKey)
 	return it.iter.SeekLT(it.seekBuf)
 }
 
 func (it *PartitionIter) SeekPrefixGE(logicalKey []byte) bool {
-	it.seekBuf = EncodeDataKey(it.seekBuf[:0], it.prefix, logicalKey)
+	it.seekBuf = EncodeDataKey(it.ensureSeekBuf(), it.prefix, logicalKey)
 	return it.iter.SeekPrefixGE(it.seekBuf)
 }
 
@@ -666,7 +997,7 @@ func (it *PartitionIter) Close() error {
 	}
 	if it.ownsPin {
 		defer func() {
-			it.db.unpinIncarnation(it.partID, it.inc)
+			it.pin.Add(-1)
 			it.db.releaseOp()
 		}()
 	}
@@ -676,19 +1007,22 @@ func (it *PartitionIter) Close() error {
 // PartitionSnapshot holds a consistent Pebble snapshot pinned to one partition
 // incarnation. Callers must call Close() when done.
 type PartitionSnapshot struct {
-	snap    *pebble.Snapshot
-	db      *DB
-	groupID uint32
-	partID  partition.PartitionID
-	inc     uint64
-	prefix  [DataPrefixLen]byte
-	upper   [DataPrefixLen]byte
-	closed  atomic.Bool
+	snap        *pebble.Snapshot
+	db          *DB
+	groupID     uint32
+	partID      partition.PartitionID
+	inc         uint64
+	pin         *atomic.Int64
+	prefix      [DataPrefixLen]byte
+	upper       [DataPrefixLen]byte
+	prefixSlice []byte
+	upperSlice  []byte
+	closed      atomic.Bool
 }
 
 // NewSnapshot opens a consistent snapshot pinned to this partition incarnation.
 func (h *PartitionHandle) NewSnapshot() (*PartitionSnapshot, error) {
-	prefix, upperBound, inc, err := h.acquirePinnedRead()
+	prefix, upperBound, prefixSlice, upperSlice, inc, pin, err := h.acquirePinnedRead()
 	if err != nil {
 		return nil, err
 	}
@@ -699,20 +1033,23 @@ func (h *PartitionHandle) NewSnapshot() (*PartitionSnapshot, error) {
 			if snap != nil {
 				_ = snap.Close()
 			}
-			h.db.unpinIncarnation(h.partID, inc)
+			pin.Add(-1)
 			h.db.releaseOp()
 		}
 	}()
 	snap = h.db.pebble.NewSnapshot()
 	ok = true
 	return &PartitionSnapshot{
-		snap:    snap,
-		db:      h.db,
-		groupID: h.groupID,
-		partID:  h.partID,
-		inc:     inc,
-		prefix:  prefix,
-		upper:   upperBound,
+		snap:        snap,
+		db:          h.db,
+		groupID:     h.groupID,
+		partID:      h.partID,
+		inc:         inc,
+		pin:         pin,
+		prefix:      prefix,
+		upper:       upperBound,
+		prefixSlice: prefixSlice,
+		upperSlice:  upperSlice,
 	}, nil
 }
 
@@ -745,8 +1082,9 @@ func (s *PartitionSnapshot) Get(logicalKey []byte) ([]byte, bool, error) {
 	if s.closed.Load() {
 		return nil, false, ErrClosed
 	}
-	var stackBuf [DataPrefixLen + 64]byte
-	physKey := EncodeDataKey(stackBuf[:0], s.prefix, logicalKey)
+	ks := physKeyPool.Get().(*physKeyScratch)
+	defer physKeyPool.Put(ks)
+	physKey := EncodeDataKey(ks.buf[:0], s.prefix, logicalKey)
 	v, closer, err := s.snap.Get(physKey)
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, false, nil
@@ -767,7 +1105,13 @@ func (s *PartitionSnapshot) NewIter(lowerLogical, upperLogical []byte) (*Partiti
 	if s.closed.Load() {
 		return nil, ErrClosed
 	}
-	lower, upper := clampIterBounds(s.prefix, s.upper, lowerLogical, upperLogical)
+	var lower, upper []byte
+	if len(lowerLogical) == 0 && upperLogical == nil && len(s.prefixSlice) == DataPrefixLen && len(s.upperSlice) == DataPrefixLen {
+		lower = s.prefixSlice
+		upper = s.upperSlice
+	} else {
+		lower, upper = clampIterBounds(s.prefix, s.upper, lowerLogical, upperLogical)
+	}
 	it, err := s.snap.NewIter(&pebble.IterOptions{
 		LowerBound:   lower,
 		UpperBound:   upper,
@@ -776,14 +1120,15 @@ func (s *PartitionSnapshot) NewIter(lowerLogical, upperLogical []byte) (*Partiti
 	if err != nil {
 		return nil, err
 	}
-	return &PartitionIter{
+	dst := &PartitionIter{
 		iter:    it,
 		db:      s.db,
-		partID:  s.partID,
-		inc:     s.inc,
+		pin:     s.pin,
 		prefix:  s.prefix,
-		ownsPin: false, // snapshot itself owns the pin & snapWG entry
-	}, nil
+		ownsPin: false, // snapshot itself owns the pin & op refcount
+	}
+	dst.seekBuf = dst.seekArr[:0]
+	return dst, nil
 }
 
 // Close releases the Pebble snapshot and unpins the incarnation (idempotent, panic-safe).
@@ -792,7 +1137,7 @@ func (s *PartitionSnapshot) Close() error {
 		return nil
 	}
 	defer func() {
-		s.db.unpinIncarnation(s.partID, s.inc)
+		s.pin.Add(-1)
 		s.db.releaseOp()
 	}()
 	return s.snap.Close()
@@ -1041,7 +1386,7 @@ func (d *DB) ApplyGroupBatch(
 		metas:   make(map[partition.PartitionID]PartitionMeta, len(sorted)),
 		updated: make(map[partition.PartitionID]bool, len(sorted)),
 	}
-	origStates := make(map[partition.PartitionID]PartitionState, len(sorted))
+	origMetas := make(map[partition.PartitionID]PartitionMeta, len(sorted))
 	origIncs := make(map[partition.PartitionID]uint64, len(sorted))
 	for _, h := range sorted {
 		h.stateMu.RLock()
@@ -1049,9 +1394,13 @@ func (d *DB) ApplyGroupBatch(
 			h.stateMu.RUnlock()
 			return ErrClosed
 		}
-		if h.hidden {
+		if h.hidden || h.meta.State == StateDeleted {
 			h.stateMu.RUnlock()
 			return ErrPartitionDeleted
+		}
+		if h.meta.State == StateFrozen {
+			h.stateMu.RUnlock()
+			return ErrPartitionFrozen
 		}
 		prefix := h.prefix
 		upper := h.upper
@@ -1065,7 +1414,7 @@ func (d *DB) ApplyGroupBatch(
 			upper:  upper,
 		}
 		gw.metas[h.partID] = meta
-		origStates[h.partID] = meta.State
+		origMetas[h.partID] = meta
 		origIncs[h.partID] = inc
 	}
 
@@ -1076,28 +1425,80 @@ func (d *DB) ApplyGroupBatch(
 	}
 
 	for _, h := range sorted {
-		if !gw.updated[h.partID] {
+		origMeta := origMetas[h.partID]
+		origInc := origIncs[h.partID]
+		mutated := gw.writers[h.partID].mutated
+		explicitMeta := gw.updated[h.partID]
+
+		if !explicitMeta && !mutated && groupAppliedLSN <= origMeta.AppliedGroupLSN {
 			continue
 		}
-		m := gw.metas[h.partID]
-		if m.Version == 0 {
+
+		var m PartitionMeta
+		if explicitMeta {
+			m = gw.metas[h.partID]
+			if m.Version == 0 {
+				m.Version = PartitionMetaVersion
+			}
+			if m.State == 0 {
+				m.State = origMeta.State
+			}
+			if m.State == StateDeleted {
+				return fmt.Errorf("%w: cannot set StateDeleted in group batch", ErrInvalidMeta)
+			}
+			if !m.State.Valid() {
+				return fmt.Errorf("%w: invalid partition state %d", ErrInvalidMeta, m.State)
+			}
+			if m.Incarnation == 0 {
+				m.Incarnation = origInc
+			}
+			if m.Incarnation != origInc {
+				return fmt.Errorf("%w: handle inc=%d meta inc=%d", ErrIncarnationMismatch, origInc, m.Incarnation)
+			}
+			if m.OwnershipEpoch == 0 {
+				m.OwnershipEpoch = origMeta.OwnershipEpoch
+			} else if m.OwnershipEpoch < origMeta.OwnershipEpoch {
+				return fmt.Errorf("%w: meta epoch=%d < current epoch=%d", ErrStaleEpoch, m.OwnershipEpoch, origMeta.OwnershipEpoch)
+			}
+			if groupAppliedLSN > 0 && m.AppliedGroupLSN == 0 {
+				m.AppliedGroupLSN = groupAppliedLSN
+			}
+			if m.AppliedGroupLSN == 0 {
+				m.AppliedGroupLSN = origMeta.AppliedGroupLSN
+			}
+			if m.AppliedPartitionSeq == 0 {
+				if mutated {
+					if origMeta.AppliedPartitionSeq == math.MaxUint64 {
+						return fmt.Errorf("%w: partition %d seq overflow", partition.ErrPartitionSeqOverflow, h.partID)
+					}
+					m.AppliedPartitionSeq = origMeta.AppliedPartitionSeq + 1
+				} else {
+					m.AppliedPartitionSeq = origMeta.AppliedPartitionSeq
+				}
+			} else if mutated && m.AppliedPartitionSeq <= origMeta.AppliedPartitionSeq {
+				return fmt.Errorf("%w: partition %d AppliedPartitionSeq %d <= %d", partition.ErrNonMonotonicSeq, h.partID, m.AppliedPartitionSeq, origMeta.AppliedPartitionSeq)
+			} else if !mutated && m.AppliedPartitionSeq < origMeta.AppliedPartitionSeq {
+				return fmt.Errorf("%w: partition %d AppliedPartitionSeq %d < %d", partition.ErrNonMonotonicSeq, h.partID, m.AppliedPartitionSeq, origMeta.AppliedPartitionSeq)
+			}
+		} else {
+			// Stamp PartitionMeta atomically in the same batch as data writes
+			// so ExportPartition can never observe a mutation whose PartitionMeta
+			// says it has not happened.
+			m = origMeta
 			m.Version = PartitionMetaVersion
+			m.Incarnation = origInc
+			if groupAppliedLSN > m.AppliedGroupLSN {
+				m.AppliedGroupLSN = groupAppliedLSN
+			}
+			if mutated {
+				if origMeta.AppliedPartitionSeq == math.MaxUint64 {
+					return fmt.Errorf("%w: partition %d seq overflow", partition.ErrPartitionSeqOverflow, h.partID)
+				}
+				m.AppliedPartitionSeq = origMeta.AppliedPartitionSeq + 1
+			}
+			gw.updated[h.partID] = true
 		}
-		if m.State == 0 {
-			m.State = origStates[h.partID]
-		}
-		if m.State == StateDeleted {
-			return fmt.Errorf("%w: cannot set StateDeleted in group batch", ErrInvalidMeta)
-		}
-		if m.Incarnation == 0 {
-			m.Incarnation = origIncs[h.partID]
-		}
-		if m.Incarnation != origIncs[h.partID] {
-			return fmt.Errorf("%w: handle inc=%d meta inc=%d", ErrIncarnationMismatch, origIncs[h.partID], m.Incarnation)
-		}
-		if groupAppliedLSN > 0 && m.AppliedGroupLSN == 0 {
-			m.AppliedGroupLSN = groupAppliedLSN
-		}
+
 		var mkBuf [PartMetaKeyLen]byte
 		var mvBuf [partMetaValLen]byte
 		mv, err := EncodePartMeta(&mvBuf, m)
@@ -1110,20 +1511,33 @@ func (d *DB) ApplyGroupBatch(
 		gw.metas[h.partID] = m
 	}
 
+	var gs *groupLSNState
 	if groupAppliedLSN > 0 {
-		var gkBuf [GroupMetaKeyLen]byte
-		var gvBuf [groupMetaValLen]byte
-		if err := b.Set(
-			EncodeGroupMetaKey(&gkBuf, groupID),
-			EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}),
-			nil,
-		); err != nil {
+		var err error
+		gs, err = d.groupLSNEntry(groupID)
+		if err != nil {
 			return err
+		}
+		gs.mu.Lock()
+		defer gs.mu.Unlock()
+		if groupAppliedLSN > gs.lsn.Load() {
+			var gkBuf [GroupMetaKeyLen]byte
+			var gvBuf [groupMetaValLen]byte
+			if err := b.Set(
+				EncodeGroupMetaKey(&gkBuf, groupID),
+				EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}),
+				nil,
+			); err != nil {
+				return err
+			}
 		}
 	}
 
 	if _, err := d.applyBatch(b); err != nil {
 		return err
+	}
+	if gs != nil {
+		advanceAtomicMax(&gs.lsn, groupAppliedLSN)
 	}
 
 	for _, h := range sorted {

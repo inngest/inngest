@@ -383,8 +383,10 @@ func (p *Pool) Close() error {
 //
 // Lock hierarchy (strict DAG, never invert):
 //
-//	PartitionHandle.applyMu -> DB.incMu -> PartitionHandle.stateMu -> DB.flushMu / DB.pinMu
-//	DB.reclaimMu -> DB.flushMu, DB.pinMu
+//	PartitionHandle.applyMu -> DB.incMu -> PartitionHandle.stateMu
+//	PartitionHandle.applyMu -> DB.incMu -> groupLSNState.mu
+//	DB.reclaimMu -> DB.incMu, DB.flushMu
+//	DB.groupLSNMu (strict leaf, held only for map lookup / one-time seed)
 //	DB.bgJobMu (strict leaf)
 type DB struct {
 	pebble *pebble.DB
@@ -405,13 +407,18 @@ type DB struct {
 	flushedSeq atomic.Uint64
 	flushCalls atomic.Uint64
 
-	// flushMu guards isClosed, activeFlush, and snapWG.Add(1) synchronization with Close.
+	// Lock-free in-flight DB operation tracking against Close.
+	// Bit 63 (opClosingBit) is set once by Close(); bits 0..62 count active ops.
+	// When closing is set and the active count drops to 0, opsDrained is closed.
+	opState    atomic.Uint64
+	opsDrained chan struct{}
+
+	// flushMu guards isClosed, activeFlush, and flushWG.Add(1) synchronization with Close.
 	flushMu          sync.Mutex
 	activeFlush      *inFlightFlush
 	isClosed         bool
 	closed           chan struct{}
 	flushWG          sync.WaitGroup
-	snapWG           sync.WaitGroup
 	pendingFlushDone <-chan struct{}
 	pendingFlushSeq  uint64
 
@@ -447,17 +454,22 @@ type DB struct {
 	pendingCategorizedErrs []error
 
 	// incMu serializes monotonic nextIncarnation allocation, handle registry
-	// mutations, partition creation/opening, hide/replacement invalidation, and
-	// counter/activation batch applies (write lock), while allowing concurrent
-	// sibling PartitionHandle.Apply / ApplyGroupBatch calls (read lock).
+	// mutations, incPinCounters creation/cleanup, partition creation/opening,
+	// hide/replacement invalidation, and counter/activation batch applies (write
+	// lock), while allowing concurrent sibling PartitionHandle.Apply /
+	// ApplyGroupBatch calls (read lock). Hot-path reads take ZERO DB-wide locks
+	// because each PartitionHandle caches a direct *atomic.Int64 pin pointer.
 	incMu           sync.RWMutex
 	nextIncarnation uint64
 	handles         map[incKey]map[*PartitionHandle]struct{}
+	incPinCounters  map[incKey]*atomic.Int64
 
-	// pinMu guards incPins so async DeleteRange never reclaims an incarnation
-	// while any snapshot, iterator, point read, or in-flight import holds a pin.
-	pinMu   sync.Mutex
-	incPins map[incKey]int64
+	// groupLSNMu guards groupLSNCache map lookups/creation. Each entry owns its
+	// own per-group mu serializing [0x00][groupID] Pebble writes with its atomic
+	// lsn cache so concurrent Apply / ApplyGroupBatch / SetGroupAppliedLSN can
+	// never regress Pebble or desync the cache.
+	groupLSNMu    sync.RWMutex
+	groupLSNCache map[uint32]*groupLSNState
 
 	// Background and explicit reclamation state + metrics.
 	reclaimMu             sync.Mutex
@@ -473,6 +485,16 @@ type DB struct {
 	onAfterIngestBeforeActivate func() error
 }
 
+type groupLSNState struct {
+	mu  sync.Mutex
+	lsn atomic.Uint64
+}
+
+const (
+	opClosingBit uint64 = 1 << 63
+	opCountMask  uint64 = opClosingBit - 1
+)
+
 func openDB(cfg PoolConfig, dir string, index int) (*DB, error) {
 	d := &DB{
 		fs:                 cfg.FS,
@@ -483,13 +505,15 @@ func openDB(cfg PoolConfig, dir string, index int) (*DB, error) {
 		reclaimInterval:    cfg.ReclaimInterval,
 		logger:             cfg.Logger,
 		clock:              cfg.Clock,
+		opsDrained:         make(chan struct{}),
 		closed:             make(chan struct{}),
 		stallWake:          make(chan struct{}, 1),
 		bgErr:              make(chan error, 1),
 		compactSeq:         make(map[int]uint64),
 		flushSeq:           make(map[int]uint64),
 		handles:            make(map[incKey]map[*PartitionHandle]struct{}),
-		incPins:            make(map[incKey]int64),
+		incPinCounters:     make(map[incKey]*atomic.Int64),
+		groupLSNCache:      make(map[uint32]*groupLSNState),
 	}
 
 	listener := &pebble.EventListener{
@@ -650,9 +674,11 @@ func (d *DB) NextIncarnation() uint64 {
 	return d.nextIncarnation
 }
 
-// registerHandleLocked registers h in d.handles under d.incMu.Lock().
+// registerHandleLocked registers h in d.handles under d.incMu.Lock() and binds
+// h.incPin to the shared per-incarnation atomic pin counter.
 func (d *DB) registerHandleLocked(h *PartitionHandle) {
 	k := incKey{partID: h.partID, inc: h.incarnation}
+	h.incPin = d.getOrCreateIncPinLocked(h.partID, h.incarnation)
 	set := d.handles[k]
 	if set == nil {
 		set = make(map[*PartitionHandle]struct{}, 1)
@@ -661,13 +687,21 @@ func (d *DB) registerHandleLocked(h *PartitionHandle) {
 	set[h] = struct{}{}
 }
 
-// unregisterHandleLocked removes h from d.handles under d.incMu.Lock().
-func (d *DB) unregisterHandleLocked(h *PartitionHandle) {
+// unregisterHandleLocked removes h from d.handles under d.incMu.Lock(). If the
+// handle's incarnation was already hidden and no handles or active pins remain,
+// its incPinCounters entry is also reclaimed to prevent map leaks when
+// RunReclaimOnce finishes before Handle.Close().
+func (d *DB) unregisterHandleLocked(h *PartitionHandle, wasHidden bool) {
 	k := incKey{partID: h.partID, inc: h.incarnation}
 	if set := d.handles[k]; set != nil {
 		delete(set, h)
 		if len(set) == 0 {
 			delete(d.handles, k)
+		}
+	}
+	if wasHidden && len(d.handles[k]) == 0 {
+		if c := d.incPinCounters[k]; c != nil && c.Load() == 0 {
+			delete(d.incPinCounters, k)
 		}
 	}
 }
@@ -703,58 +737,135 @@ func restoreHiddenHandlesLocked(handles []*PartitionHandle) {
 	}
 }
 
-// acquireOp registers an in-flight DB operation against Close.
+// acquireOp registers an in-flight DB operation against Close using a lock-free
+// atomic refcount (bit 63 = closing, bits 0..62 = active op count).
 func (d *DB) acquireOp() error {
-	d.flushMu.Lock()
-	if d.isClosed || d.pebble == nil {
-		d.flushMu.Unlock()
-		return ErrClosed
+	for {
+		cur := d.opState.Load()
+		if cur&opClosingBit != 0 {
+			return ErrClosed
+		}
+		if d.opState.CompareAndSwap(cur, cur+1) {
+			return nil
+		}
 	}
-	d.snapWG.Add(1)
-	d.flushMu.Unlock()
-	return nil
 }
 
 func (d *DB) releaseOp() {
-	d.snapWG.Done()
-}
-
-func (d *DB) pinIncarnation(partID partition.PartitionID, inc uint64) {
-	k := incKey{partID: partID, inc: inc}
-	d.pinMu.Lock()
-	d.incPins[k]++
-	d.pinMu.Unlock()
-}
-
-func (d *DB) unpinIncarnation(partID partition.PartitionID, inc uint64) {
-	k := incKey{partID: partID, inc: inc}
-	d.pinMu.Lock()
-	n := d.incPins[k]
-	if n <= 1 {
-		delete(d.incPins, k)
-	} else {
-		d.incPins[k] = n - 1
+	if d.opState.Add(^uint64(0)) == opClosingBit {
+		close(d.opsDrained)
 	}
-	d.pinMu.Unlock()
+}
+
+// getOrCreateIncPinLocked returns the shared per-incarnation atomic pin counter
+// for (partID, inc). Caller MUST hold d.incMu.Lock().
+func (d *DB) getOrCreateIncPinLocked(partID partition.PartitionID, inc uint64) *atomic.Int64 {
+	k := incKey{partID: partID, inc: inc}
+	c := d.incPinCounters[k]
+	if c == nil {
+		c = new(atomic.Int64)
+		d.incPinCounters[k] = c
+	}
+	return c
 }
 
 func (d *DB) isPinned(partID partition.PartitionID, inc uint64) bool {
-	d.pinMu.Lock()
-	n := d.incPins[incKey{partID: partID, inc: inc}]
-	d.pinMu.Unlock()
-	return n > 0
+	d.incMu.RLock()
+	c := d.incPinCounters[incKey{partID: partID, inc: inc}]
+	d.incMu.RUnlock()
+	return c != nil && c.Load() > 0
+}
+
+// cleanupReclaimedPins removes incPinCounters entries for reclaimed incarnations
+// that have zero active pins and zero registered handles so long-lived DBs never
+// accumulate map entries across millions of reclaims.
+func (d *DB) cleanupReclaimedPins(keys []incKey) {
+	if len(keys) == 0 {
+		return
+	}
+	d.incMu.Lock()
+	for _, k := range keys {
+		if len(d.handles[k]) == 0 {
+			if c := d.incPinCounters[k]; c != nil && c.Load() == 0 {
+				delete(d.incPinCounters, k)
+			}
+		}
+	}
+	d.incMu.Unlock()
 }
 
 // PinnedCount returns the total number of active incarnation pins (snapshots,
 // iterators, point reads, and in-flight imports). Useful for leak assertions.
 func (d *DB) PinnedCount() int64 {
-	d.pinMu.Lock()
-	defer d.pinMu.Unlock()
+	d.incMu.RLock()
+	defer d.incMu.RUnlock()
 	var total int64
-	for _, n := range d.incPins {
-		total += n
+	for _, c := range d.incPinCounters {
+		total += c.Load()
 	}
 	return total
+}
+
+func advanceAtomicMax(dst *atomic.Uint64, val uint64) {
+	for {
+		cur := dst.Load()
+		if val <= cur || dst.CompareAndSwap(cur, val) {
+			return
+		}
+	}
+}
+
+func (d *DB) groupLSNEntry(groupID uint32) (*groupLSNState, error) {
+	d.groupLSNMu.RLock()
+	entry := d.groupLSNCache[groupID]
+	d.groupLSNMu.RUnlock()
+	if entry != nil {
+		return entry, nil
+	}
+
+	d.groupLSNMu.Lock()
+	defer d.groupLSNMu.Unlock()
+	if entry = d.groupLSNCache[groupID]; entry != nil {
+		return entry, nil
+	}
+
+	var seeded uint64
+	var kBuf [GroupMetaKeyLen]byte
+	v, closer, err := d.pebble.Get(EncodeGroupMetaKey(&kBuf, groupID))
+	if err == nil {
+		gm, derr := DecodeGroupMeta(v)
+		cerr := closer.Close()
+		if derr != nil {
+			return nil, derr
+		}
+		if cerr != nil {
+			return nil, cerr
+		}
+		seeded = gm.AppliedGroupLSN
+	} else if !errors.Is(err, pebble.ErrNotFound) {
+		return nil, err
+	}
+
+	entry = &groupLSNState{}
+	entry.lsn.Store(seeded)
+	d.groupLSNCache[groupID] = entry
+	return entry, nil
+}
+
+// CachedGroupAppliedLSN returns the cached [0x00][groupID] AppliedGroupLSN for
+// groupID, seeding lazily once from Pebble on first access. Subsequent calls
+// perform zero Pebble reads.
+func (d *DB) CachedGroupAppliedLSN(groupID uint32) (uint64, error) {
+	if err := d.acquireOp(); err != nil {
+		return 0, err
+	}
+	defer d.releaseOp()
+
+	entry, err := d.groupLSNEntry(groupID)
+	if err != nil {
+		return 0, err
+	}
+	return entry.lsn.Load(), nil
 }
 
 // applyBatch commits b to Pebble (NoSync) and advances writeSeq strictly AFTER
@@ -776,25 +887,34 @@ func (d *DB) deleteRange(start, end []byte) (uint64, error) {
 }
 
 // reserveStagingIncarnation allocates a fresh monotonic incarnation, pins it in
-// incPins, persists [0x04] + [0x02][partID][inc] in one batch, and flushes the
+// incPinCounters, persists [0x04] + [0x02][partID][inc] in one batch, and flushes the
 // DB so both crash-safe orphan cleanup and non-reuse are guaranteed before any
-// SST is written or ingested. Caller MUST call unpinIncarnation(partID, inc).
-func (d *DB) reserveStagingIncarnation(ctx context.Context, partID partition.PartitionID) (uint64, error) {
+// SST is written or ingested. Caller MUST call pin.Add(-1).
+func (d *DB) reserveStagingIncarnation(ctx context.Context, partID partition.PartitionID) (uint64, *atomic.Int64, error) {
 	if !partID.Valid() {
-		return 0, partition.ErrInvalidPartitionID
+		return 0, nil, partition.ErrInvalidPartitionID
 	}
 
 	d.incMu.Lock()
 	if d.nextIncarnation >= math.MaxUint64-1 {
 		d.incMu.Unlock()
-		return 0, ErrIncarnationExhaust
+		return 0, nil, ErrIncarnationExhaust
 	}
 	inc := d.nextIncarnation + 1
 	d.nextIncarnation = inc
 
 	// Pin BEFORE writing [0x02] so concurrent RunReclaimOnce cannot reclaim the
 	// staging incarnation while ImportPartition is building/ingesting SSTs.
-	d.pinIncarnation(partID, inc)
+	pin := d.getOrCreateIncPinLocked(partID, inc)
+	pin.Add(1)
+	cleanupPinLocked := func() {
+		if pin.Add(-1) == 0 {
+			k := incKey{partID: partID, inc: inc}
+			if len(d.handles[k]) == 0 && d.incPinCounters[k] == pin {
+				delete(d.incPinCounters, k)
+			}
+		}
+	}
 
 	b := d.pebble.NewBatch()
 	var cBuf [counterValLen]byte
@@ -803,37 +923,37 @@ func (d *DB) reserveStagingIncarnation(ctx context.Context, partID partition.Par
 	rk, err := EncodeReclaimKey(&rkBuf, partID, inc)
 	if err != nil {
 		_ = b.Close()
-		d.unpinIncarnation(partID, inc)
+		cleanupPinLocked()
 		d.incMu.Unlock()
-		return 0, err
+		return 0, nil, err
 	}
 	if err := b.Set(counterKey, encodeCounterVal(&cBuf, inc), nil); err != nil {
 		_ = b.Close()
-		d.unpinIncarnation(partID, inc)
+		cleanupPinLocked()
 		d.incMu.Unlock()
-		return 0, err
+		return 0, nil, err
 	}
 	if err := b.Set(rk, encodeReclaimVal(&rvBuf, ReclaimReasonStaging, d.clock.Now().UnixNano()), nil); err != nil {
 		_ = b.Close()
-		d.unpinIncarnation(partID, inc)
+		cleanupPinLocked()
 		d.incMu.Unlock()
-		return 0, err
+		return 0, nil, err
 	}
 	_, applyErr := d.applyBatch(b)
 	_ = b.Close()
-	d.incMu.Unlock()
-
 	if applyErr != nil {
-		d.unpinIncarnation(partID, inc)
-		return 0, applyErr
+		cleanupPinLocked()
+		d.incMu.Unlock()
+		return 0, nil, applyErr
 	}
+	d.incMu.Unlock()
 	d.pendingReclaims.Add(1)
 
 	if err := d.FlushContext(ctx); err != nil {
-		d.unpinIncarnation(partID, inc)
-		return 0, err
+		pin.Add(-1)
+		return 0, nil, err
 	}
-	return inc, nil
+	return inc, pin, nil
 }
 
 // ReadGroupMeta reads [0x00][groupID].
@@ -860,6 +980,45 @@ func (d *DB) ReadGroupMeta(groupID uint32) (GroupMeta, bool, error) {
 		return GroupMeta{}, false, cerr
 	}
 	return m, true, nil
+}
+
+// SetGroupAppliedLSN writes [0x00][groupID] = GroupMeta{AppliedGroupLSN: lsn}
+// in a single batch without mutating any partition data keys. Used for
+// control-only WAL records (RecTermBarrier, RecShardReset), WipeForInstall
+// resets (lsn == 0), and group-level snapshot installs.
+func (d *DB) SetGroupAppliedLSN(groupID uint32, lsn uint64) error {
+	if err := d.acquireOp(); err != nil {
+		return err
+	}
+	defer d.releaseOp()
+
+	d.incMu.RLock()
+	defer d.incMu.RUnlock()
+
+	gs, err := d.groupLSNEntry(groupID)
+	if err != nil {
+		return err
+	}
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+
+	b := d.pebble.NewBatch()
+	defer func() { _ = b.Close() }()
+
+	var gkBuf [GroupMetaKeyLen]byte
+	var gvBuf [groupMetaValLen]byte
+	if err := b.Set(
+		EncodeGroupMetaKey(&gkBuf, groupID),
+		EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: lsn}),
+		nil,
+	); err != nil {
+		return err
+	}
+	if _, err := d.applyBatch(b); err != nil {
+		return err
+	}
+	gs.lsn.Store(lsn)
+	return nil
 }
 
 // ReadPartitionMeta reads [0x01][groupID][partID].
@@ -975,12 +1134,25 @@ func (d *DB) Close() error {
 	cancel := d.reclaimCancel
 	d.flushMu.Unlock()
 
+	// Atomically set opClosingBit so no new acquireOp can succeed.
+	var prevOps uint64
+	for {
+		cur := d.opState.Load()
+		if d.opState.CompareAndSwap(cur, cur|opClosingBit) {
+			prevOps = cur
+			break
+		}
+	}
+	if prevOps&opCountMask == 0 {
+		close(d.opsDrained)
+	}
+
 	if cancel != nil {
 		cancel()
 	}
 	d.reclaimWG.Wait()
 	d.flushWG.Wait()
-	d.snapWG.Wait()
+	<-d.opsDrained
 
 	if d.pebble == nil {
 		return nil

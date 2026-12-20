@@ -1,11 +1,15 @@
 package engine
 
 import (
+	"errors"
 	"io"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
+
+// ErrClosed is returned when an Engine operation is invoked after Close.
+var ErrClosed = errors.New("statestore/kvstore: engine is closed")
 
 // Engine stores committed records for one shard.  the Table is its only
 // caller.  Apply is called from one goroutine at a time, in LSN order.
@@ -76,7 +80,7 @@ type LogicalSnapshotEntry struct {
 // importing a logical partition snapshot keyed by PartitionSeq (decoupled from
 // physical GroupLSN).
 type PartitionSnapshotter interface {
-	ExportLogicalSnapshot() (partition.PartitionSeq, []LogicalSnapshotEntry)
+	ExportLogicalSnapshot() (partition.PartitionSeq, []LogicalSnapshotEntry, error)
 	ImportLogicalSnapshot(partSeq partition.PartitionSeq, entries []LogicalSnapshotEntry) error
 }
 

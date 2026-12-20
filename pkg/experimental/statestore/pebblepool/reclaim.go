@@ -58,10 +58,21 @@ func (d *DB) reclaimLoop(ctx context.Context) {
 	}
 }
 
+type reclaimTarget struct {
+	cand  incKey
+	lower []byte
+	upper []byte
+}
+
 // RunReclaimOnce scans [0x02]..[0x03) (reclaim_queue) and physically deletes
-// unpinned, inactive partition incarnations via db.DeleteRange + Flush
-// (and optional db.Compact when compact is true), then removes their [0x02]
-// markers and flushes.
+// all unpinned, inactive partition incarnations in a single batched pass:
+//  1. Verify all candidates against pins + ONE Pebble snapshot of [0x01]/[0x02]
+//     + post-snapshot pin recheck (T0 -> T1/T2 -> T3).
+//  2. Issue db.DeleteRange for every verified candidate -> ONE FlushContext
+//     (plus optional db.Compact per range when compact is true).
+//  3. Delete all completed [0x02] markers in ONE pebble.Batch -> ONE FlushContext.
+//
+// This keeps L0 flush count O(1) (2 flushes total) regardless of batch size.
 func (d *DB) RunReclaimOnce(ctx context.Context, compact bool) (ReclaimStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -81,44 +92,50 @@ func (d *DB) RunReclaimOnce(ctx context.Context, compact bool) (ReclaimStats, er
 	if err != nil {
 		return ReclaimStats{}, err
 	}
+	if len(candidates) == 0 {
+		return ReclaimStats{}, nil
+	}
 
 	var stats ReclaimStats
+	// T0: filter out currently pinned candidates before taking the verification snapshot.
+	t0Unpinned := make([]incKey, 0, len(candidates))
 	for _, cand := range candidates {
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
 		stats.Scanned++
-
-		// Safety protocol (T0 -> T1 -> T2 -> T3):
-		//  T0: verify not pinned (rules out any in-flight ImportPartition that
-		//      hasn't completed activation yet).
-		//  T1/T2: take a consistent Pebble snapshot and verify [0x02] still
-		//         exists and [0x01] does not reference (partID, inc) as active/frozen.
-		//  T3: verify not pinned again after T1 (rules out any reader/snapshot
-		//      opened before HideAndScheduleReclaim completed).
 		if d.isPinned(cand.partID, cand.inc) {
 			stats.SkippedPinned++
 			continue
 		}
+		t0Unpinned = append(t0Unpinned, cand)
+	}
+	if len(t0Unpinned) == 0 {
+		return stats, nil
+	}
 
-		reclaimable, isActive, err := d.verifyReclaimableInSnapshot(cand)
-		if err != nil {
+	// T1/T2: take ONE consistent Pebble snapshot to confirm [0x02] still exists
+	// and [0x01] does not reference any candidate as active/frozen.
+	reclaimable, skippedActive, err := d.verifyReclaimableBatchInSnapshot(t0Unpinned)
+	if err != nil {
+		return stats, err
+	}
+	stats.SkippedActive += skippedActive
+	if len(reclaimable) == 0 {
+		return stats, nil
+	}
+
+	// T3: re-verify not pinned after T1/T2 (rules out any reader/snapshot opened
+	// before HideAndScheduleReclaim completed) and compute physical bounds.
+	targets := make([]reclaimTarget, 0, len(reclaimable))
+	for _, cand := range reclaimable {
+		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		if isActive {
-			stats.SkippedActive++
-			continue
-		}
-		if !reclaimable {
-			// Entry disappeared (e.g., ImportPartition completed and deleted [0x02]).
-			continue
-		}
 		if d.isPinned(cand.partID, cand.inc) {
 			stats.SkippedPinned++
 			continue
 		}
-
-		start := d.clock.MonoNow()
 		lower, err := DataLowerBound(cand.partID, cand.inc)
 		if err != nil {
 			return stats, err
@@ -127,45 +144,85 @@ func (d *DB) RunReclaimOnce(ctx context.Context, compact bool) (ReclaimStats, er
 		if err != nil {
 			return stats, err
 		}
+		targets = append(targets, reclaimTarget{
+			cand:  cand,
+			lower: lower,
+			upper: upper,
+		})
+	}
+	if len(targets) == 0 {
+		return stats, nil
+	}
 
-		if _, err := d.deleteRange(lower, upper); err != nil {
+	start := d.clock.MonoNow()
+
+	// Phase 1: Issue DeleteRange for all verified candidates, then ONE Flush.
+	for _, tgt := range targets {
+		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		if err := d.FlushContext(ctx); err != nil {
+		if _, err := d.deleteRange(tgt.lower, tgt.upper); err != nil {
 			return stats, err
 		}
-		if compact {
-			if err := d.pebble.Compact(ctx, lower, upper, false); err != nil {
+	}
+	if err := d.FlushContext(ctx); err != nil {
+		return stats, err
+	}
+	if compact {
+		for _, tgt := range targets {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			if err := d.pebble.Compact(ctx, tgt.lower, tgt.upper, false); err != nil {
 				return stats, err
 			}
 			stats.Compacted++
 		}
+	}
 
-		// Delete the [0x02] reclaim_queue entry and flush so restarts won't repeat.
-		var rkBuf [ReclaimKeyLen]byte
-		rk, err := EncodeReclaimKey(&rkBuf, cand.partID, cand.inc)
+	// Phase 2: Delete all completed [0x02] reclaim_queue markers in ONE batch, then ONE Flush.
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+	b := d.pebble.NewBatch()
+	var rkBuf [ReclaimKeyLen]byte
+	for _, tgt := range targets {
+		rk, err := EncodeReclaimKey(&rkBuf, tgt.cand.partID, tgt.cand.inc)
 		if err != nil {
+			_ = b.Close()
 			return stats, err
 		}
-		b := d.pebble.NewBatch()
 		if err := b.Delete(rk, nil); err != nil {
 			_ = b.Close()
 			return stats, err
 		}
-		_, applyErr := d.applyBatch(b)
-		_ = b.Close()
-		if applyErr != nil {
-			return stats, applyErr
-		}
-		if err := d.FlushContext(ctx); err != nil {
-			return stats, err
-		}
+	}
+	_, applyErr := d.applyBatch(b)
+	_ = b.Close()
+	if applyErr != nil {
+		return stats, applyErr
+	}
 
-		durNS := int64(d.clock.MonoNow() - start)
-		d.physicalReclaims.Add(1)
-		d.lastPhysicalReclaimNS.Store(durNS)
-		d.pendingReclaims.Add(-1)
-		stats.Reclaimed++
+	// All [0x02] markers are already deleted in Pebble's live memtable; account
+	// for reclaimed counters and clean up pin entries immediately so a later
+	// flush error/cancellation cannot permanently strand pendingReclaims or
+	// leak incPinCounters, then flush without honoring caller ctx cancellation
+	// (still bounded by d.closed).
+	durNS := int64(d.clock.MonoNow() - start)
+	n := len(targets)
+	d.physicalReclaims.Add(uint64(n))
+	d.lastPhysicalReclaimNS.Store(durNS)
+	d.pendingReclaims.Add(-int64(n))
+	stats.Reclaimed += n
+
+	cleaned := make([]incKey, n)
+	for i, tgt := range targets {
+		cleaned[i] = tgt.cand
+	}
+	d.cleanupReclaimedPins(cleaned)
+
+	if err := d.FlushContext(context.WithoutCancel(ctx)); err != nil {
+		return stats, err
 	}
 
 	return stats, nil
@@ -195,59 +252,65 @@ func (d *DB) scanReclaimQueue() ([]incKey, error) {
 	return out, nil
 }
 
-func (d *DB) verifyReclaimableInSnapshot(cand incKey) (reclaimable bool, isActive bool, err error) {
+func (d *DB) verifyReclaimableBatchInSnapshot(candidates []incKey) (reclaimable []incKey, skippedActive int, err error) {
 	snap := d.pebble.NewSnapshot()
 	defer func() { _ = snap.Close() }()
 
-	// Confirm [0x02][partID][inc] still exists in this snapshot.
-	var rkBuf [ReclaimKeyLen]byte
-	rk, err := EncodeReclaimKey(&rkBuf, cand.partID, cand.inc)
-	if err != nil {
-		return false, false, err
-	}
-	_, closer, err := snap.Get(rk)
-	if errors.Is(err, pebble.ErrNotFound) {
-		return false, false, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
-	if cerr := closer.Close(); cerr != nil {
-		return false, false, cerr
-	}
-
-	// Scan [0x01] in the SAME snapshot to ensure no group references cand as active/frozen.
+	// Scan [0x01] once in this snapshot to collect all live (active/frozen) incarnations.
+	activeSet := make(map[incKey]struct{})
 	it, err := snap.NewIter(&pebble.IterOptions{
 		LowerBound: partMetaLower,
 		UpperBound: partMetaUpper,
 	})
 	if err != nil {
-		return false, false, err
+		return nil, 0, err
 	}
 	defer func() { _ = it.Close() }()
 
 	for ok := it.First(); ok; ok = it.Next() {
 		_, pid, err := DecodePartMetaKey(it.Key())
 		if err != nil {
-			return false, false, err
-		}
-		if pid != cand.partID {
-			continue
+			return nil, 0, err
 		}
 		mv, err := it.ValueAndErr()
 		if err != nil {
-			return false, false, err
+			return nil, 0, err
 		}
 		meta, err := DecodePartMeta(mv)
 		if err != nil {
-			return false, false, err
+			return nil, 0, err
 		}
-		if meta.State != StateDeleted && meta.Incarnation == cand.inc {
-			return false, true, nil
+		if meta.State != StateDeleted {
+			activeSet[incKey{partID: pid, inc: meta.Incarnation}] = struct{}{}
 		}
 	}
 	if err := it.Error(); err != nil {
-		return false, false, err
+		return nil, 0, err
 	}
-	return true, false, nil
+
+	reclaimable = make([]incKey, 0, len(candidates))
+	var rkBuf [ReclaimKeyLen]byte
+	for _, cand := range candidates {
+		rk, err := EncodeReclaimKey(&rkBuf, cand.partID, cand.inc)
+		if err != nil {
+			return nil, skippedActive, err
+		}
+		_, closer, gerr := snap.Get(rk)
+		if errors.Is(gerr, pebble.ErrNotFound) {
+			// Entry disappeared (e.g., ImportPartition completed and deleted [0x02]).
+			continue
+		}
+		if gerr != nil {
+			return nil, skippedActive, gerr
+		}
+		if cerr := closer.Close(); cerr != nil {
+			return nil, skippedActive, cerr
+		}
+		if _, active := activeSet[cand]; active {
+			skippedActive++
+			continue
+		}
+		reclaimable = append(reclaimable, cand)
+	}
+	return reclaimable, skippedActive, nil
 }

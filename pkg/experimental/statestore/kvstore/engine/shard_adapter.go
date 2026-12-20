@@ -243,8 +243,8 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 					if err != nil {
 						return false, err
 					}
-					if env.PartitionID != s.tbl.partitionID {
-						return false, fmt.Errorf("statestore/kvstore: envelope partition %d != table partition %d: %w", env.PartitionID, s.tbl.partitionID, partition.ErrWrongPartition)
+					if err := s.tbl.validateEnvelope(env); err != nil {
+						return false, err
 					}
 					if err := partition.ValidateContiguousNextSeq(prevSeq, env.FirstSeq); err != nil {
 						return false, fmt.Errorf("statestore/kvstore: admit PartitionSeq %d after %d at LSN %d: %w", env.FirstSeq, prevSeq, it.LSN, err)
@@ -330,8 +330,8 @@ func (s *ShardStaging) Admit(items []shard.AdmitItem) (bool, error) {
 				if err != nil {
 					return false, err
 				}
-				if env.PartitionID != s.tbl.partitionID {
-					return false, fmt.Errorf("statestore/kvstore: envelope partition %d != table partition %d: %w", env.PartitionID, s.tbl.partitionID, partition.ErrWrongPartition)
+				if err := s.tbl.validateEnvelope(env); err != nil {
+					return false, err
 				}
 				if err := partition.ValidateContiguousNextSeq(prevSeq, env.FirstSeq); err != nil {
 					return false, fmt.Errorf("statestore/kvstore: admit PartitionSeq %d after %d at LSN %d: %w", env.FirstSeq, prevSeq, it.LSN, err)

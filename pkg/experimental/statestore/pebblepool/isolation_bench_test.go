@@ -639,3 +639,194 @@ func BenchmarkLogicalHideVsPhysicalReclaim(b *testing.B) {
 		b.ReportMetric(float64(totalReclaimNS)/float64(b.N)/1e6, "reclaim_ms/op")
 	}
 }
+
+// TestWriteIsolation_NoisyVsQuietKV verifies P2-23: measures quiet-partition
+// Apply p50/p95/p99 write latency while a sibling noisy partition inside the
+// same pebblepool-kv DB performs heavy overwrite and delete churn.
+func TestWriteIsolation_NoisyVsQuietKV(t *testing.T) {
+	ctx := context.Background()
+	cache := pebble.NewCache(128 << 20)
+	defer cache.Unref()
+	sched := pebblecompaction.New(4, 0)
+
+	pool, err := Open(PoolConfig{
+		Dir:                t.TempDir(),
+		Class:              ClassKV,
+		NumDBs:             1,
+		Cache:              cache,
+		Compactions:        sched,
+		MemTableBytes:      8 << 20,
+		DisableAutoReclaim: true,
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, pool.Close()) }()
+
+	db := pool.DBForGroup(1)
+
+	quiet, err := db.CreatePartition(ctx, 1, 1, 1)
+	require.NoError(t, err)
+	defer func() { _ = quiet.Close() }()
+
+	noisy, err := db.CreatePartition(ctx, 1, 2, 1)
+	require.NoError(t, err)
+	defer func() { _ = noisy.Close() }()
+
+	stopChurn := make(chan struct{})
+	var noisyOps atomic.Uint64
+	var noisyWG sync.WaitGroup
+	noisyWG.Add(1)
+	go func() {
+		defer noisyWG.Done()
+		rng := rand.New(rand.NewSource(42))
+		val := make([]byte, 1024)
+		for i := range val {
+			val[i] = byte(i * 17)
+		}
+		var seq uint64
+		for {
+			select {
+			case <-stopChurn:
+				return
+			default:
+			}
+			seq++
+			_ = noisy.Apply(func(w *PartitionWriter) error {
+				for range 64 {
+					k := fmt.Sprintf("noisy-%05d", rng.Intn(4096))
+					if rng.Intn(3) == 0 {
+						if err := w.Delete([]byte(k)); err != nil {
+							return err
+						}
+					} else {
+						val[0] = byte(seq)
+						if err := w.Set([]byte(k), val); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}, PartitionMeta{AppliedPartitionSeq: seq, OwnershipEpoch: 1}, 0)
+			noisyOps.Add(64)
+			if seq%16 == 0 {
+				_ = db.FlushContext(ctx)
+			}
+		}
+	}()
+
+	// Warm up noisy churn briefly.
+	time.Sleep(25 * time.Millisecond)
+
+	const numWrites = 2000
+	latencies := make([]time.Duration, numWrites)
+	quietVal := bytes.Repeat([]byte("w"), 256)
+	for i := range numWrites {
+		k := []byte(fmt.Sprintf("quiet-w-%06d", i))
+		start := time.Now()
+		err := quiet.Apply(func(w *PartitionWriter) error {
+			return w.Set(k, quietVal)
+		}, PartitionMeta{AppliedPartitionSeq: uint64(i + 1), OwnershipEpoch: 1}, 0)
+		latencies[i] = time.Since(start)
+		require.NoError(t, err)
+	}
+
+	close(stopChurn)
+	noisyWG.Wait()
+
+	slices.Sort(latencies)
+	p50 := percentileDuration(latencies, 0.50)
+	p95 := percentileDuration(latencies, 0.95)
+	p99 := percentileDuration(latencies, 0.99)
+	maxLat := latencies[len(latencies)-1]
+	hs := pool.HealthStats()
+	cs := pool.CompactionStats()
+
+	t.Logf("WriteIsolation_NoisyVsQuietKV: quiet_writes=%d p50=%s p95=%s p99=%s max=%s noisy_ops=%d kv_l0_files=%d kv_l0_stalls=%d kv_write_stalls=%d",
+		numWrites, p50, p95, p99, maxLat, noisyOps.Load(), cs.L0Files, hs.L0StallCount, hs.WriteStallCount)
+	require.Equal(t, uint64(0), hs.CompactionErrors)
+	require.Equal(t, uint64(0), hs.FlushErrors)
+
+	// Verify final quiet write persisted intact.
+	got, ok, err := quiet.Get([]byte(fmt.Sprintf("quiet-w-%06d", numWrites-1)))
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, quietVal, got)
+}
+
+func BenchmarkNoisyVsQuietKVWrite(b *testing.B) {
+	ctx := context.Background()
+	cache := pebble.NewCache(128 << 20)
+	defer cache.Unref()
+	sched := pebblecompaction.New(4, 0)
+
+	pool, err := Open(PoolConfig{
+		Dir:                b.TempDir(),
+		Class:              ClassKV,
+		NumDBs:             1,
+		Cache:              cache,
+		Compactions:        sched,
+		MemTableBytes:      8 << 20,
+		DisableAutoReclaim: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = pool.Close() }()
+
+	db := pool.DBForGroup(1)
+	quiet, err := db.CreatePartition(ctx, 1, 1, 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = quiet.Close() }()
+	noisy, err := db.CreatePartition(ctx, 1, 2, 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = noisy.Close() }()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rng := rand.New(rand.NewSource(42))
+		val := make([]byte, 1024)
+		var seq uint64
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			seq++
+			_ = noisy.Apply(func(w *PartitionWriter) error {
+				for range 32 {
+					k := fmt.Sprintf("noisy-%05d", rng.Intn(4096))
+					_ = w.Set([]byte(k), val)
+				}
+				return nil
+			}, PartitionMeta{AppliedPartitionSeq: seq, OwnershipEpoch: 1}, 0)
+		}
+	}()
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+
+	const keySpace = 2000
+	keys := make([][]byte, keySpace)
+	for i := range keySpace {
+		keys[i] = []byte(fmt.Sprintf("quiet-w-%06d", i))
+	}
+	quietVal := bytes.Repeat([]byte("w"), 256)
+
+	b.ResetTimer()
+	for i := range b.N {
+		if err := quiet.Apply(func(w *PartitionWriter) error {
+			return w.Set(keys[i%keySpace], quietVal)
+		}, PartitionMeta{AppliedPartitionSeq: uint64(i + 1), OwnershipEpoch: 1}, 0); err != nil {
+			b.Fatalf("quiet.Apply failed: %v", err)
+		}
+	}
+	b.StopTimer()
+}

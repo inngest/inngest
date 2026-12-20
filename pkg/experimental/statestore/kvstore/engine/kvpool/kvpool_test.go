@@ -2234,3 +2234,245 @@ func TestConcurrentReadsApplyAndHide_NoPinLeak(t *testing.T) {
 		})
 	}
 }
+
+// TestHardeningH1_LegacyApplyAdvancesPartitionSeqAndRejectsFrozen verifies P1-4:
+//   - Legacy 2-arg Engine.Apply advances AppliedPartitionSeq monotonically when
+//     len(muts) > 0 instead of leaving AppliedPartitionSeq == 0.
+//   - Engine.Apply and Engine.ApplyWithPartitionSeq reject StateFrozen with
+//     pebblepool.ErrPartitionFrozen.
+func TestHardeningH1_LegacyApplyAdvancesPartitionSeqAndRejectsFrozen(t *testing.T) {
+	for _, kind := range []backendKind{backendPebbleMemFS, backendMemPool} {
+		env := newTestPoolEnv(t, kind)
+		t.Run(env.name, func(t *testing.T) {
+			eng := env.createEngine(t, 70, 700, 3)
+			defer func() { require.NoError(t, eng.Close()) }()
+
+			k1 := valueKey(t, 1, "ns", "legacy-1")
+			k2 := valueKey(t, 1, "ns", "legacy-2")
+
+			// Empty control-only legacy Apply keeps AppliedPartitionSeq == 0.
+			require.NoError(t, eng.Apply(nil, 1))
+			require.Equal(t, uint64(1), eng.AppliedLSN())
+			require.Equal(t, partition.PartitionSeq(0), eng.AppliedPartitionSeq())
+
+			// Legacy Apply with mutations advances AppliedPartitionSeq monotonically.
+			require.NoError(t, eng.Apply([]kvengine.Mutation{
+				{Op: kvengine.OpPut, Key: k1, Meta: kvstore.Meta{Version: 1, ValueLen: 2}, Value: []byte("v1")},
+			}, 5))
+			seq1 := eng.AppliedPartitionSeq()
+			require.GreaterOrEqual(t, uint64(seq1), uint64(5))
+			require.Equal(t, uint64(seq1), eng.Meta().AppliedPartitionSeq)
+
+			require.NoError(t, eng.Apply([]kvengine.Mutation{
+				{Op: kvengine.OpPut, Key: k2, Meta: kvstore.Meta{Version: 2, ValueLen: 2}, Value: []byte("v2")},
+			}, 6))
+			seq2 := eng.AppliedPartitionSeq()
+			require.Greater(t, seq2, seq1)
+			require.Equal(t, uint64(seq2), eng.Meta().AppliedPartitionSeq)
+
+			// Freeze partition via ApplyControlMeta.
+			require.NoError(t, eng.ApplyControlMeta(pebblepool.PartitionMeta{
+				State:       pebblepool.StateFrozen,
+				FrozenAtSeq: uint64(seq2),
+				FrozenEpoch: 3,
+			}, 7))
+
+			// Both Apply and ApplyWithPartitionSeq MUST reject StateFrozen.
+			err := eng.Apply([]kvengine.Mutation{
+				{Op: kvengine.OpPut, Key: k1, Meta: kvstore.Meta{Version: 3, ValueLen: 3}, Value: []byte("bad")},
+			}, 8)
+			require.ErrorIs(t, err, pebblepool.ErrPartitionFrozen)
+
+			err = eng.ApplyWithPartitionSeq([]kvengine.Mutation{
+				{Op: kvengine.OpPut, Key: k1, Meta: kvstore.Meta{Version: 3, ValueLen: 3}, Value: []byte("bad")},
+			}, 8, seq2+1)
+			require.ErrorIs(t, err, pebblepool.ErrPartitionFrozen)
+
+			// Unfreeze with bumped epoch re-enables ApplyWithPartitionSeq.
+			require.NoError(t, eng.ApplyControlMeta(pebblepool.PartitionMeta{
+				State:          pebblepool.StateActive,
+				OwnershipEpoch: 4,
+			}, 8))
+			require.NoError(t, eng.ApplyWithPartitionSeq([]kvengine.Mutation{
+				{Op: kvengine.OpPut, Key: k1, Meta: kvstore.Meta{Version: 4, ValueLen: 4}, Value: []byte("good")},
+			}, 9, seq2+1))
+		})
+	}
+}
+
+// TestHardeningH1_CachedGroupLSNAndZeroAllocs verifies P2-25 and P2-26:
+//   - kvpool.Get and kvpool.GetMeta perform <= 1 heap allocation per call.
+//   - CachedGroupAppliedLSN stays coherent across Apply, ApplyControlMeta,
+//     and SetGroupAppliedLSN without per-write Pebble reads.
+func TestHardeningH1_CachedGroupLSNAndZeroAllocs(t *testing.T) {
+	env := newTestPoolEnv(t, backendPebbleMemFS)
+	const (
+		gid = uint32(71)
+		pid = partition.PartitionID(701)
+	)
+	eng := env.createEngine(t, gid, pid, 1)
+	defer func() { require.NoError(t, eng.Close()) }()
+
+	k := valueKey(t, 1, "ns", "hot-key")
+	val := bytes.Repeat([]byte("z"), 128)
+	require.NoError(t, eng.ApplyWithPartitionSeq([]kvengine.Mutation{
+		{Op: kvengine.OpPut, Key: k, Meta: kvstore.Meta{Version: 1, ValueLen: uint32(len(val))}, Value: val},
+	}, 10, 1))
+	_, err := eng.Flush()
+	require.NoError(t, err)
+
+	// Verify cached group LSN matches persisted [0x00][gid] and tracks SetGroupAppliedLSN.
+	db := env.pool.DBForGroup(gid)
+	cached, err := db.CachedGroupAppliedLSN(gid)
+	require.NoError(t, err)
+	require.Equal(t, uint64(10), cached)
+
+	require.NoError(t, db.SetGroupAppliedLSN(gid, 0))
+	cached, err = db.CachedGroupAppliedLSN(gid)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), cached)
+
+	require.NoError(t, eng.ApplyWithPartitionSeq([]kvengine.Mutation{
+		{Op: kvengine.OpPut, Key: k, Meta: kvstore.Meta{Version: 2, ValueLen: uint32(len(val))}, Value: val},
+	}, 15, 2))
+	cached, err = db.CachedGroupAppliedLSN(gid)
+	require.NoError(t, err)
+	require.Equal(t, uint64(15), cached)
+	_, err = eng.Flush()
+	require.NoError(t, err)
+
+	// Warm up sync.Pool and Pebble block cache.
+	for range 16 {
+		_, pin, ok, gerr := eng.Get(k)
+		require.NoError(t, gerr)
+		require.True(t, ok)
+		pin.Release()
+		_, ok, gerr = eng.GetMeta(k)
+		require.NoError(t, gerr)
+		require.True(t, ok)
+	}
+
+	// Skip strict alloc count assertions under -race or -tags=invariants
+	// (both add runtime instrumentation allocations inside Go/Pebble).
+	if !raceEnabled && !invariantsEnabled {
+		getAllocs := testing.AllocsPerRun(200, func() {
+			_, pin, ok, gerr := eng.Get(k)
+			if gerr != nil || !ok {
+				t.Fatalf("Get failed: ok=%v err=%v", ok, gerr)
+			}
+			pin.Release()
+		})
+		metaAllocs := testing.AllocsPerRun(200, func() {
+			_, ok, gerr := eng.GetMeta(k)
+			if gerr != nil || !ok {
+				t.Fatalf("GetMeta failed: ok=%v err=%v", ok, gerr)
+			}
+		})
+		t.Logf("kvpool allocs/op: Get=%.2f GetMeta=%.2f", getAllocs, metaAllocs)
+		require.LessOrEqual(t, getAllocs, 1.0, "kvpool.Get must perform <= 1 alloc/op")
+		require.LessOrEqual(t, metaAllocs, 1.0, "kvpool.GetMeta must perform <= 1 alloc/op")
+	}
+}
+
+func BenchmarkEngineGet(b *testing.B) {
+	ctx := context.Background()
+	cache := pebble.NewCache(64 << 20)
+	defer cache.Unref()
+	pool, err := pebblepool.Open(pebblepool.PoolConfig{
+		Dir:                b.TempDir(),
+		Class:              pebblepool.ClassKV,
+		NumDBs:             1,
+		Cache:              cache,
+		DisableAutoReclaim: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = pool.Close() }()
+
+	h, err := pool.CreatePartition(ctx, 1, 1, 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	eng, err := New(h)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	k, err := kvstore.NewKey([32]byte{1}, kvstore.KindValue, "ns", "bench-key")
+	if err != nil {
+		b.Fatal(err)
+	}
+	val := bytes.Repeat([]byte("v"), 256)
+	if err := eng.ApplyWithPartitionSeq([]kvengine.Mutation{
+		{Op: kvengine.OpPut, Key: k, Meta: kvstore.Meta{Version: 1, ValueLen: uint32(len(val))}, Value: val},
+	}, 1, 1); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := eng.Flush(); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, pin, ok, err := eng.Get(k)
+		if err != nil || !ok {
+			b.Fatalf("Get failed: ok=%v err=%v", ok, err)
+		}
+		pin.Release()
+	}
+	b.StopTimer()
+}
+
+func BenchmarkEngineGetMeta(b *testing.B) {
+	ctx := context.Background()
+	cache := pebble.NewCache(64 << 20)
+	defer cache.Unref()
+	pool, err := pebblepool.Open(pebblepool.PoolConfig{
+		Dir:                b.TempDir(),
+		Class:              pebblepool.ClassKV,
+		NumDBs:             1,
+		Cache:              cache,
+		DisableAutoReclaim: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = pool.Close() }()
+
+	h, err := pool.CreatePartition(ctx, 1, 1, 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	eng, err := New(h)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	k, err := kvstore.NewKey([32]byte{1}, kvstore.KindValue, "ns", "bench-meta")
+	if err != nil {
+		b.Fatal(err)
+	}
+	val := bytes.Repeat([]byte("v"), 256)
+	if err := eng.ApplyWithPartitionSeq([]kvengine.Mutation{
+		{Op: kvengine.OpPut, Key: k, Meta: kvstore.Meta{Version: 1, ValueLen: uint32(len(val))}, Value: val},
+	}, 1, 1); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := eng.Flush(); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_, ok, err := eng.GetMeta(k)
+		if err != nil || !ok {
+			b.Fatalf("GetMeta failed: ok=%v err=%v", ok, err)
+		}
+	}
+	b.StopTimer()
+}

@@ -45,9 +45,13 @@ type partitionBackend interface {
 	Incarnation() uint64
 	Meta() pebblepool.PartitionMeta
 	ReadGroupMeta() (pebblepool.GroupMeta, bool, error)
+	CachedGroupAppliedLSN() (uint64, error)
 
 	Apply(fn func(w batchWriter) error, meta pebblepool.PartitionMeta, groupAppliedLSN uint64) error
+	ApplyControlMeta(meta pebblepool.PartitionMeta, groupAppliedLSN uint64) error
 	GetPinned(logicalKey []byte) ([]byte, io.Closer, bool, error)
+	GetInto(dst, logicalKey []byte) ([]byte, bool, error)
+	GetView(logicalKey []byte, fn func(val []byte) error) (bool, error)
 	NewSnapshot() (poolSnapshot, error)
 
 	FlushContext(ctx context.Context) error
@@ -73,6 +77,9 @@ func (b *pebbleBackend) Meta() pebblepool.PartitionMeta     { return b.h.Meta() 
 func (b *pebbleBackend) ReadGroupMeta() (pebblepool.GroupMeta, bool, error) {
 	return b.h.DB().ReadGroupMeta(b.h.GroupID())
 }
+func (b *pebbleBackend) CachedGroupAppliedLSN() (uint64, error) {
+	return b.h.DB().CachedGroupAppliedLSN(b.h.GroupID())
+}
 
 func (b *pebbleBackend) Apply(fn func(w batchWriter) error, meta pebblepool.PartitionMeta, groupAppliedLSN uint64) error {
 	if fn == nil {
@@ -83,8 +90,20 @@ func (b *pebbleBackend) Apply(fn func(w batchWriter) error, meta pebblepool.Part
 	}, meta, groupAppliedLSN)
 }
 
+func (b *pebbleBackend) ApplyControlMeta(meta pebblepool.PartitionMeta, groupAppliedLSN uint64) error {
+	return b.h.ApplyControlMeta(meta, groupAppliedLSN)
+}
+
 func (b *pebbleBackend) GetPinned(logicalKey []byte) ([]byte, io.Closer, bool, error) {
 	return b.h.GetPinned(logicalKey)
+}
+
+func (b *pebbleBackend) GetInto(dst, logicalKey []byte) ([]byte, bool, error) {
+	return b.h.GetInto(dst, logicalKey)
+}
+
+func (b *pebbleBackend) GetView(logicalKey []byte, fn func(val []byte) error) (bool, error) {
+	return b.h.GetView(logicalKey, fn)
 }
 
 func (b *pebbleBackend) NewIter(lowerLogical, upperLogical []byte) (poolIter, error) {
@@ -161,6 +180,9 @@ func (b *memBackend) Meta() pebblepool.PartitionMeta     { return b.h.Meta() }
 func (b *memBackend) ReadGroupMeta() (pebblepool.GroupMeta, bool, error) {
 	return b.h.DB().ReadGroupMeta(b.h.GroupID())
 }
+func (b *memBackend) CachedGroupAppliedLSN() (uint64, error) {
+	return b.h.DB().CachedGroupAppliedLSN(b.h.GroupID())
+}
 
 func (b *memBackend) Apply(fn func(w batchWriter) error, meta pebblepool.PartitionMeta, groupAppliedLSN uint64) error {
 	if fn == nil {
@@ -171,12 +193,24 @@ func (b *memBackend) Apply(fn func(w batchWriter) error, meta pebblepool.Partiti
 	}, meta, groupAppliedLSN)
 }
 
+func (b *memBackend) ApplyControlMeta(meta pebblepool.PartitionMeta, groupAppliedLSN uint64) error {
+	return b.h.ApplyControlMeta(meta, groupAppliedLSN)
+}
+
 func (b *memBackend) GetPinned(logicalKey []byte) ([]byte, io.Closer, bool, error) {
 	v, ok, err := b.h.Get(logicalKey)
 	if err != nil || !ok {
 		return nil, nil, ok, err
 	}
 	return v[:len(v):len(v)], nil, true, nil
+}
+
+func (b *memBackend) GetInto(dst, logicalKey []byte) ([]byte, bool, error) {
+	return b.h.GetInto(dst, logicalKey)
+}
+
+func (b *memBackend) GetView(logicalKey []byte, fn func(val []byte) error) (bool, error) {
+	return b.h.GetView(logicalKey, fn)
 }
 
 func (b *memBackend) NewIter(lowerLogical, upperLogical []byte) (poolIter, error) {

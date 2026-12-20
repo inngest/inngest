@@ -132,6 +132,7 @@ type MemDB struct {
 	durable         map[string][]byte
 	nextIncarnation uint64
 	incPins         map[incKey]int64
+	groupLSNCache   map[uint32]*atomic.Uint64
 
 	logicalHides          atomic.Uint64
 	physicalReclaims      atomic.Uint64
@@ -152,6 +153,7 @@ func newMemDB(class WorkloadClass, index int, tinyIngestMaxBytes int64, clock sy
 		live:               make(map[string][]byte),
 		durable:            make(map[string][]byte),
 		incPins:            make(map[incKey]int64),
+		groupLSNCache:      make(map[uint32]*atomic.Uint64),
 	}
 }
 
@@ -283,6 +285,7 @@ func (d *MemDB) Crash() error {
 	}
 	d.live = cloneKVMap(d.durable)
 	d.incPins = make(map[incKey]int64)
+	d.groupLSNCache = make(map[uint32]*atomic.Uint64)
 
 	var maxInc uint64
 	if raw, ok := d.live[string(counterKey)]; ok {
@@ -346,6 +349,88 @@ func (d *MemDB) ReadGroupMeta(groupID uint32) (GroupMeta, bool, error) {
 		return GroupMeta{}, false, err
 	}
 	return m, true, nil
+}
+
+// SetGroupAppliedLSN writes [0x00][groupID] = GroupMeta{AppliedGroupLSN: lsn}
+// in MemDB without mutating any partition data keys.
+func (d *MemDB) SetGroupAppliedLSN(groupID uint32, lsn uint64) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return ErrClosed
+	}
+	var gkBuf [GroupMetaKeyLen]byte
+	var gvBuf [groupMetaValLen]byte
+	d.live[string(EncodeGroupMetaKey(&gkBuf, groupID))] = slices.Clone(EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: lsn}))
+	entry := d.groupLSNCache[groupID]
+	if entry == nil {
+		entry = new(atomic.Uint64)
+		d.groupLSNCache[groupID] = entry
+	}
+	entry.Store(lsn)
+	return nil
+}
+
+// CachedGroupAppliedLSN returns the cached [0x00][groupID] AppliedGroupLSN for
+// groupID in MemDB, seeding lazily from live state on first access.
+func (d *MemDB) CachedGroupAppliedLSN(groupID uint32) (uint64, error) {
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return 0, ErrClosed
+	}
+	entry := d.groupLSNCache[groupID]
+	d.mu.RUnlock()
+	if entry != nil {
+		return entry.Load(), nil
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return 0, ErrClosed
+	}
+	if entry = d.groupLSNCache[groupID]; entry != nil {
+		return entry.Load(), nil
+	}
+	var seeded uint64
+	var kBuf [GroupMetaKeyLen]byte
+	if raw, ok := d.live[string(EncodeGroupMetaKey(&kBuf, groupID))]; ok {
+		gm, err := DecodeGroupMeta(raw)
+		if err != nil {
+			return 0, err
+		}
+		seeded = gm.AppliedGroupLSN
+	}
+	entry = new(atomic.Uint64)
+	entry.Store(seeded)
+	d.groupLSNCache[groupID] = entry
+	return seeded, nil
+}
+
+func (d *MemDB) writeGroupLSNIfHigherLocked(groupID uint32, lsn uint64) {
+	if lsn == 0 {
+		return
+	}
+	var gkBuf [GroupMetaKeyLen]byte
+	gk := string(EncodeGroupMetaKey(&gkBuf, groupID))
+	entry := d.groupLSNCache[groupID]
+	if entry == nil {
+		var seeded uint64
+		if raw, ok := d.live[gk]; ok {
+			if gm, err := DecodeGroupMeta(raw); err == nil {
+				seeded = gm.AppliedGroupLSN
+			}
+		}
+		entry = new(atomic.Uint64)
+		entry.Store(seeded)
+		d.groupLSNCache[groupID] = entry
+	}
+	if lsn > entry.Load() {
+		var gvBuf [groupMetaValLen]byte
+		d.live[gk] = slices.Clone(EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: lsn}))
+		entry.Store(lsn)
+	}
 }
 
 func (d *MemDB) ReadPartitionMeta(groupID uint32, partID partition.PartitionID) (PartitionMeta, bool, error) {
@@ -710,27 +795,14 @@ func (h *MemPartitionHandle) Apply(fn func(w *MemPartitionWriter) error, meta Pa
 	inc := h.incarnation
 	prefix := h.prefix
 	upper := h.upper
-	curState := h.meta.State
+	curMeta := h.meta
 	h.stateMu.RUnlock()
 
-	if meta.Version == 0 {
-		meta.Version = PartitionMetaVersion
+	merged, err := mergeApplyMeta(curMeta, inc, meta, groupAppliedLSN)
+	if err != nil {
+		return err
 	}
-	if meta.State == 0 {
-		meta.State = curState
-	}
-	if meta.State == StateDeleted {
-		return fmt.Errorf("%w: use HideAndScheduleReclaim to delete a partition", ErrInvalidMeta)
-	}
-	if meta.Incarnation == 0 {
-		meta.Incarnation = inc
-	}
-	if meta.Incarnation != inc {
-		return fmt.Errorf("%w: handle inc=%d meta inc=%d", ErrIncarnationMismatch, inc, meta.Incarnation)
-	}
-	if groupAppliedLSN > 0 && meta.AppliedGroupLSN == 0 {
-		meta.AppliedGroupLSN = groupAppliedLSN
-	}
+	meta = merged
 
 	var w MemPartitionWriter
 	w.prefix = prefix
@@ -756,9 +828,7 @@ func (h *MemPartitionHandle) Apply(fn func(w *MemPartitionWriter) error, meta Pa
 	applyMemOpsLocked(h.db.live, w.ops)
 	h.db.live[string(EncodePartMetaKey(&mkBuf, h.groupID, h.partID))] = slices.Clone(mv)
 	if groupAppliedLSN > 0 {
-		var gkBuf [GroupMetaKeyLen]byte
-		var gvBuf [groupMetaValLen]byte
-		h.db.live[string(EncodeGroupMetaKey(&gkBuf, h.groupID))] = slices.Clone(EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}))
+		h.db.writeGroupLSNIfHigherLocked(h.groupID, groupAppliedLSN)
 	}
 	h.db.mu.Unlock()
 
@@ -766,6 +836,84 @@ func (h *MemPartitionHandle) Apply(fn func(w *MemPartitionWriter) error, meta Pa
 	h.meta = meta
 	h.stateMu.Unlock()
 	return nil
+}
+
+// ApplyControlMeta mirrors PartitionHandle.ApplyControlMeta on MemPartitionHandle.
+func (h *MemPartitionHandle) ApplyControlMeta(meta PartitionMeta, groupAppliedLSN uint64) error {
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
+	h.db.incMu.RLock()
+	defer h.db.incMu.RUnlock()
+
+	h.stateMu.RLock()
+	if h.closed {
+		h.stateMu.RUnlock()
+		return ErrClosed
+	}
+	if h.hidden {
+		h.stateMu.RUnlock()
+		return ErrPartitionDeleted
+	}
+	inc := h.incarnation
+	curMeta := h.meta
+	h.stateMu.RUnlock()
+
+	merged, err := mergeControlMeta(curMeta, inc, meta, groupAppliedLSN)
+	if err != nil {
+		return err
+	}
+	meta = merged
+
+	var mkBuf [PartMetaKeyLen]byte
+	var mvBuf [partMetaValLen]byte
+	mv, err := EncodePartMeta(&mvBuf, meta)
+	if err != nil {
+		return err
+	}
+
+	h.db.mu.Lock()
+	if h.db.closed {
+		h.db.mu.Unlock()
+		return ErrClosed
+	}
+	h.db.live[string(EncodePartMetaKey(&mkBuf, h.groupID, h.partID))] = slices.Clone(mv)
+	if groupAppliedLSN > 0 {
+		h.db.writeGroupLSNIfHigherLocked(h.groupID, groupAppliedLSN)
+	}
+	h.db.mu.Unlock()
+
+	h.stateMu.Lock()
+	h.meta = meta
+	h.stateMu.Unlock()
+	return nil
+}
+
+// Unfreeze mirrors PartitionHandle.Unfreeze on MemPartitionHandle.
+func (h *MemPartitionHandle) Unfreeze(newEpoch uint64, groupAppliedLSN uint64) error {
+	if newEpoch == 0 {
+		return fmt.Errorf("%w: unfreeze requires non-zero epoch", ErrStaleEpoch)
+	}
+	return h.ApplyControlMeta(PartitionMeta{
+		State:          StateActive,
+		OwnershipEpoch: newEpoch,
+	}, groupAppliedLSN)
+}
+
+func (h *MemPartitionHandle) GetInto(dst, logicalKey []byte) ([]byte, bool, error) {
+	v, ok, err := h.Get(logicalKey)
+	if err != nil || !ok {
+		return dst, false, err
+	}
+	return append(dst, v...), true, nil
+}
+
+func (h *MemPartitionHandle) GetView(logicalKey []byte, fn func(val []byte) error) (bool, error) {
+	v, ok, err := h.Get(logicalKey)
+	if err != nil || !ok {
+		return false, err
+	}
+	return true, fn(v[:len(v):len(v)])
 }
 
 func (h *MemPartitionHandle) Get(logicalKey []byte) ([]byte, bool, error) {
@@ -1243,6 +1391,19 @@ func ImportMemPartition(
 	meta PartitionMeta,
 	iter EntryIterator,
 ) (ImportStats, error) {
+	return ImportMemPartitionWithOptions(ctx, db, groupID, partID, meta, iter, ImportOptions{})
+}
+
+// ImportMemPartitionWithOptions mirrors ImportPartitionWithOptions on MemDB.
+func ImportMemPartitionWithOptions(
+	ctx context.Context,
+	db *MemDB,
+	groupID uint32,
+	partID partition.PartitionID,
+	meta PartitionMeta,
+	iter EntryIterator,
+	opts ImportOptions,
+) (ImportStats, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1390,11 +1551,26 @@ func ImportMemPartition(
 			return err
 		}
 
+		hasLive := found && existing.State != StateDeleted
+		if opts.RequireAbsent && hasLive {
+			return fmt.Errorf("%w: group=%d part=%d inc=%d", ErrPartitionExists, groupID, partID, existing.Incarnation)
+		}
+		if opts.ExpectedOldIncarnation != 0 {
+			if !hasLive || existing.Incarnation != opts.ExpectedOldIncarnation {
+				return fmt.Errorf("%w: expected old inc=%d found=%v state=%s inc=%d",
+					ErrIncarnationMismatch, opts.ExpectedOldIncarnation, found, existing.State, existing.Incarnation)
+			}
+		}
+		if hasLive && existing.OwnershipEpoch > outMeta.OwnershipEpoch {
+			return fmt.Errorf("%w: existing epoch=%d > incoming epoch=%d for group=%d part=%d",
+				ErrStaleEpoch, existing.OwnershipEpoch, outMeta.OwnershipEpoch, groupID, partID)
+		}
+
 		var oldInc uint64
 		var oldRK []byte
 		var oldRKBuf [ReclaimKeyLen]byte
 		var oldRVBuf [reclaimValLen]byte
-		if found && existing.State != StateDeleted && existing.Incarnation != dstInc {
+		if hasLive && existing.Incarnation != dstInc {
 			oldInc = existing.Incarnation
 			oldRK, err = EncodeReclaimKey(&oldRKBuf, partID, oldInc)
 			if err != nil {
