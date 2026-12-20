@@ -652,8 +652,7 @@ func (t *Table) tryEvictPointerUnderColdGateLocked(ptr queue.PointerKey) (bool, 
 		t.evictedShallowItemCount.Add(metaFIFOCount)
 	}
 	cur.setColdStorageTierLocked(t, ColdStorageTierNone)
-	delete(st.ptrs, ptr)
-	st.unlinkPointerLRULocked(cur)
+	st.removePointerLocked(cur)
 	t.ptrReg.Unregister(ptr)
 	if meta.Sequential {
 		t.evictedSeqPtrCount.Add(1)
@@ -950,8 +949,7 @@ func (t *Table) hydratePointerUnderColdGateLocked(ptr queue.PointerKey) (bool, e
 	if ps == nil {
 		ps = newPointerState(ptr)
 		ps.coldMetaLoaded = true
-		st.ptrs[ptr] = ps
-		st.linkPointerLRUHeadLocked(ps, t.lruAccessSeq.Add(1))
+		st.insertPointerLocked(ps, t.lruAccessSeq.Add(1))
 		t.ptrReg.Register(ptr)
 	} else {
 		wasUnhydrated = !ps.coldMetaLoaded

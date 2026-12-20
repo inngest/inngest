@@ -37,9 +37,19 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 	}
 	nowMS := t.stampedNowMS()
 
-	// 1. Volatile provisional scavenge (primary-local DRAM only, zero WAL writes).
+	// reserve part of each pass for confirmed leases.  alternate single
+	// slots so a continuous backlog in either heap cannot block the other.
+	expired := t.inProg.DetectExpiredLeases(nowMS, maxItems)
+	provLimit := maxItems - min(len(expired), maxItems/2)
+	if maxItems == 1 && len(expired) > 0 && t.scavengeTurn.Add(1)%2 == 0 {
+		provLimit = 0
+	}
 	var volResp queue.ScavengeResp
-	if expiredProv := t.prov.CollectExpired(nowMS, maxItems); len(expiredProv) > 0 {
+	var expiredProv []provEntry
+	if provLimit > 0 {
+		expiredProv = t.prov.CollectExpired(nowMS, provLimit)
+	}
+	if len(expiredProv) > 0 {
 		byPtr := make(map[queue.PointerKey][]provEntry, len(expiredProv))
 		for _, pe := range expiredProv {
 			byPtr[pe.Pointer] = append(byPtr[pe.Pointer], pe)
@@ -97,13 +107,7 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 		}
 	}
 
-	remaining := maxItems - volResp.Requeued
-	if remaining <= 0 {
-		return volResp, nil
-	}
-
-	// 2. Replicated confirmed lease scavenge.
-	expired := t.inProg.DetectExpiredLeases(nowMS, remaining)
+	expired = expired[:min(len(expired), maxItems-volResp.Requeued)]
 	if len(expired) == 0 {
 		return volResp, nil
 	}
@@ -185,10 +189,10 @@ func (t *Table) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.Scav
 	var scavengedSet map[queue.ItemKey]struct{}
 	if out != nil {
 		resp = queue.ScavengeResp{
-			Requeued:            out.confirmedRequeued,
-			ConfirmedRequeued:   out.confirmedRequeued,
-			DroppedCanceled:     out.droppedCanceled,
-			ScavengeDropped:     out.scavengeDropped,
+			Requeued:          out.confirmedRequeued,
+			ConfirmedRequeued: out.confirmedRequeued,
+			DroppedCanceled:   out.droppedCanceled,
+			ScavengeDropped:   out.scavengeDropped,
 		}
 		if len(out.scavengedIDs) > 0 {
 			scavengedSet = make(map[queue.ItemKey]struct{}, len(out.scavengedIDs))

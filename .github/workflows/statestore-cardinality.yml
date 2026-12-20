@@ -1,0 +1,36 @@
+name: State store queue cardinality
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "pkg/experimental/statestore/queue/engine/**"
+      - ".github/workflows/statestore-cardinality.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  cardinality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version-file: ./go.mod
+      - name: Measure queue memory before enqueue, at one million jobs and after drain
+        working-directory: pkg/experimental/statestore
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p benchmarks/cardinality
+          go test -run '^$' -bench '^Benchmark(QueueCardinality|ArenaPackedClasses)$' \
+            -benchtime=1x -benchmem -timeout=15m ./queue/engine \
+            | tee benchmarks/cardinality/queue.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: statestore-cardinality
+          path: pkg/experimental/statestore/benchmarks/cardinality/queue.txt
+          if-no-files-found: error

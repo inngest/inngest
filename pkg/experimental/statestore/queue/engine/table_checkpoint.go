@@ -1320,7 +1320,8 @@ func (t *Table) restoreFromCheckpointUnlocked(ckpt coldqueue.CheckpointData) err
 				_ = t.arena.Free(e.ArenaHandle)
 			}
 		}
-		clear(st.ptrs)
+		st.ptrs = make(map[queue.PointerKey]*pointerState)
+		st.ptrPeak = 0
 		st.clearLRULocked()
 		st.clearReadyLocked()
 		clear(st.pendingEnqueues)

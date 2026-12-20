@@ -19,6 +19,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func coldPtrTestCache(t *testing.T, size int64) *pebble.Cache {
+	cache := pebble.NewCache(size)
+	t.Cleanup(cache.Unref)
+	return cache
+}
+
 // lockAssertingColdIndex wraps a ColdIndex and verifies on every call (when
 // armed) that Table.cmu and the target stripe lock are NOT held by the caller.
 type lockAssertingColdIndex struct {
@@ -757,7 +763,7 @@ func TestColdPtrEvict_ScrubResumedAcrossCheckpointMovingOwnership(t *testing.T) 
 				peb, pErr := OpenPebbleColdIndex(PebbleColdIndexOptions{
 					Dir:           "/scrub-ownership-move",
 					FS:            vfs.NewMem(),
-					Cache:         pebble.NewCache(8 << 20),
+					Cache:         coldPtrTestCache(t, 8<<20),
 					MemTableBytes: 1 << 20,
 				})
 				require.NoError(t, pErr)
@@ -910,7 +916,7 @@ func TestColdPtrEvict_LockAwareColdIndexIOAndMergedReads(t *testing.T) {
 	peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/lock-aware-io",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(8 << 20),
+		Cache:         coldPtrTestCache(t, 8<<20),
 		MemTableBytes: 1 << 20,
 	})
 	require.NoError(t, err)
@@ -1117,7 +1123,7 @@ func TestColdPtrEvict_StagedEvictionRevalidationAbort(t *testing.T) {
 	rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/staged-evict-abort",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         coldPtrTestCache(t, 4<<20),
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -1216,7 +1222,7 @@ func TestColdPtrEvict_MaintainColdDropClearanceSafety(t *testing.T) {
 	rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/maint-drop-safety",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         coldPtrTestCache(t, 4<<20),
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -1380,7 +1386,7 @@ func TestColdPtrEvict_MultiClaimReplayResumesAfterConcurrentSpill(t *testing.T) 
 	peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/multi-claim-resume",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         coldPtrTestCache(t, 4<<20),
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -1553,7 +1559,7 @@ func TestColdPtrEvict_WheelRemovalAccountingRetriedExactlyOnceOnPebbleFailure(t 
 			peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 				Dir:           "/wheel-retry-" + path,
 				FS:            vfs.NewMem(),
-				Cache:         pebble.NewCache(4 << 20),
+				Cache:         coldPtrTestCache(t, 4<<20),
 				MemTableBytes: 2 << 20,
 			})
 			require.NoError(t, err)
@@ -1641,7 +1647,7 @@ func TestColdPtrEvict_SlimCheckpointRestoreRejectsEmptyOrMismatchedAuxIndex(t *t
 	goodIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/good-aux",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         coldPtrTestCache(t, 4<<20),
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -1690,7 +1696,7 @@ func TestColdPtrEvict_SlimCheckpointRestoreRejectsEmptyOrMismatchedAuxIndex(t *t
 	emptyStamped, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/empty-stamped",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         coldPtrTestCache(t, 4<<20),
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -1705,7 +1711,7 @@ func TestColdPtrEvict_SlimCheckpointRestoreRejectsEmptyOrMismatchedAuxIndex(t *t
 	emptyBound, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/empty-bound",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         coldPtrTestCache(t, 4<<20),
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -1764,7 +1770,7 @@ func TestColdPtrEvict_PointerReadsAndTransientLookupErrorRouting(t *testing.T) {
 	peb, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/reads-and-fatal",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         coldPtrTestCache(t, 4<<20),
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)

@@ -375,9 +375,9 @@ func TestScale_TrackerDRAMBoundedToHotOnly(t *testing.T) {
 		hotResident := int(st.HotItemCount + st.L0ItemCount + st.InProgCount)
 		target.trackerMu.Lock()
 		occupied := target.tracker.occupied
-		itemCount := len(target.tracker.itemToGroup)
+		itemCount := target.tracker.itemToGroup.count
 		for _, sc := range sampleCold {
-			if _, inTracker := target.tracker.itemToGroup[sc.key]; inTracker {
+			if _, inTracker := target.tracker.itemToGroup.get(sc.key); inTracker {
 				target.trackerMu.Unlock()
 				t.Fatalf("%s: cold item %s unexpectedly resident in DRAM tracker", label, sc.id)
 			}
@@ -565,7 +565,7 @@ func TestScale_TrackerDRAMBoundedToHotOnly(t *testing.T) {
 	stFinal := tbl2.Stats()
 	tbl2.trackerMu.Lock()
 	finalOccupied := tbl2.tracker.occupied
-	finalItems := len(tbl2.tracker.itemToGroup)
+	finalItems := tbl2.tracker.itemToGroup.count
 	tbl2.trackerMu.Unlock()
 
 	if stFinal.BacklogSize != 0 || stFinal.HotItemCount != 0 || stFinal.ColdItemCount != 0 || stFinal.InProgCount != 0 {

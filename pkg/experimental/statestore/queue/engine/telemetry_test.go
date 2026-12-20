@@ -55,8 +55,8 @@ func TestBoundedDrainedPointersTrackerSketchesTelemetry(t *testing.T) {
 	}
 
 	tbl.ptrReg.mu.RLock()
-	ptrByHashLen := len(tbl.ptrReg.ptrByHash)
-	scopeLen := len(tbl.ptrReg.scopeToPtrs)
+	ptrByHashLen := tbl.ptrReg.ptrByHash.count
+	scopeLen := tbl.ptrReg.scopeToPtrs.count
 	tbl.ptrReg.mu.RUnlock()
 	if ptrByHashLen != 0 || scopeLen != 0 {
 		t.Fatalf("expected 0 retained pointers in ptrReg, got ptrByHash=%d scopeToPtrs=%d", ptrByHashLen, scopeLen)
@@ -129,8 +129,8 @@ func TestSketchRegistryNewGroupInitAndTrackerPtrByHashNoLeak(t *testing.T) {
 		t.Fatalf("RestoreFromCheckpoint: %v", err)
 	}
 	tbl2.ptrReg.mu.RLock()
-	ptrByHashLen := len(tbl2.ptrReg.ptrByHash)
-	scopeLen := len(tbl2.ptrReg.scopeToPtrs)
+	ptrByHashLen := tbl2.ptrReg.ptrByHash.count
+	scopeLen := tbl2.ptrReg.scopeToPtrs.count
 	tbl2.ptrReg.mu.RUnlock()
 	if ptrByHashLen != 1 || scopeLen != 1 {
 		t.Fatalf("expected 1 ptrReg entry for active parked pointer after RestoreFromCheckpoint, got ptrByHash=%d scopeToPtrs=%d", ptrByHashLen, scopeLen)
@@ -142,8 +142,8 @@ func TestSketchRegistryNewGroupInitAndTrackerPtrByHashNoLeak(t *testing.T) {
 		t.Fatalf("UnparkExpired: %v", err)
 	}
 	tbl2.ptrReg.mu.RLock()
-	ptrByHashLen = len(tbl2.ptrReg.ptrByHash)
-	scopeLen = len(tbl2.ptrReg.scopeToPtrs)
+	ptrByHashLen = tbl2.ptrReg.ptrByHash.count
+	scopeLen = tbl2.ptrReg.scopeToPtrs.count
 	tbl2.ptrReg.mu.RUnlock()
 	if ptrByHashLen != 0 || scopeLen != 0 {
 		t.Fatalf("expected 0 ptrReg entries after unparking empty parked pointer, got ptrByHash=%d scopeToPtrs=%d", ptrByHashLen, scopeLen)

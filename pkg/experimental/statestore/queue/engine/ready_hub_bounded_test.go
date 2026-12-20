@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -948,7 +947,7 @@ func TestReadyHubBounded_BudgetHitAndTransientDrainingRetryWithoutGenChange(t *t
 		rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/draining-retry-idx",
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         coldPtrTestCache(t, 4 << 20),
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, err)
@@ -1055,7 +1054,7 @@ func TestReadyHubBounded_AllColdFailoverAndBoundedSyncVsCompleteReadyPointers(t 
 				pIdx, pErr := OpenPebbleColdIndex(PebbleColdIndexOptions{
 					Dir:           "/all-cold-failover-idx",
 					FS:            vfs.NewMem(),
-					Cache:         pebble.NewCache(4 << 20),
+					Cache:         coldPtrTestCache(t, 4 << 20),
 					MemTableBytes: 2 << 20,
 				})
 				require.NoError(t, pErr)

@@ -60,16 +60,13 @@ const (
 	// frequent cold spills and read-back IOPS.
 	DefaultQueueArenaMaxBytes int64 = 1 << 30
 
-	// arenaNumUserClasses is the number of user-data size-classed off-heap slab
-	// pools: 256 B, 512 B, 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB.
-	arenaNumUserClasses = 7
+	// arenaNumUserClasses excludes the reserved slots for finalize jobs.
+	arenaNumUserClasses = 8
 
 	// arenaFinalizeClass is the dedicated 64-byte off-heap slab class for
 	// payload-free queue-generated finalize jobs F.
 	arenaFinalizeClass = arenaNumUserClasses
 
-	// arenaNumClasses is the total number of slab-backed classes (7 user-data
-	// classes plus the dedicated 64-byte finalize class).
 	arenaNumClasses = arenaNumUserClasses + 1
 
 	// arenaJumboClass identifies an exact page-rounded off-heap mmap allocation
@@ -79,9 +76,8 @@ const (
 	// InvalidArenaHandle is the zero sentinel ArenaHandle.
 	InvalidArenaHandle ArenaHandle = 0
 
-	// Handle bit layout (64 bits):
-	//   [classPlus1:4][slabIdx:20][chunkIdx:10][tag:30]
-	// classPlus1 in [1..9], ensuring every valid handle is non-zero.
+	// the high four bits store the class plus one so zero is never a
+	// valid handle.  the remaining bits store the slab, chunk and tag.
 	arenaTagBits   = 30
 	arenaChunkBits = 10
 	arenaSlabBits  = 20
@@ -104,23 +100,19 @@ const (
 )
 
 var (
-	// arenaClassSizes defines the chunk byte size for every slab-backed class
-	// (classes 0..6 for user data, class 7 for payload-free finalize jobs).
+	// arenaClassSizes keeps user slots in increasing size order so the
+	// first slot that fits wastes the fewest bytes.  finalize slots come last.
 	arenaClassSizes = [arenaNumClasses]int{
-		256,                    // Class 0: 256 B   (1024 chunks / 256 KiB slab)
-		512,                    // Class 1: 512 B   (1024 chunks / 512 KiB slab)
-		1 << 10,                // Class 2: 1 KiB   (1024 chunks / 1 MiB slab)
-		4 << 10,                // Class 3: 4 KiB   (1024 chunks / 4 MiB slab)
-		16 << 10,               // Class 4: 16 KiB  (256 chunks / 4 MiB slab)
-		64 << 10,               // Class 5: 64 KiB  (64 chunks / 4 MiB slab)
-		256 << 10,              // Class 6: 256 KiB (16 chunks / 4 MiB slab)
-		arenaFinalizeChunkSize, // Class 7: 64 B    (1024 chunks / 64 KiB slab)
+		256, 512, 1 << 10, 2 << 10, 4 << 10,
+		16 << 10, 64 << 10, 256 << 10,
+		arenaFinalizeChunkSize,
 	}
 
 	arenaSlabSizes = [arenaNumClasses]int{
 		256 << 10,
 		512 << 10,
 		1 << 20,
+		2 << 20,
 		arenaSlabSize,
 		arenaSlabSize,
 		arenaSlabSize,
@@ -129,6 +121,7 @@ var (
 	}
 
 	arenaChunksPerSlab = [arenaNumClasses]uint16{
+		1024,
 		1024,
 		1024,
 		1024,
@@ -210,10 +203,9 @@ type arenaJumbo struct {
 	used bool
 }
 
-// Arena is a self-contained off-heap mmap slab allocator with 7 user-data size
-// classes (256 B, 512 B, 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB), jumbo fallback,
-// and an independent 64-byte slab pool for payload-free finalize jobs. Stored
-// item bytes live entirely outside the Go heap (zero GC scanning).
+// Arena stores item bytes outside the heap so the GC skips them.
+// finalize jobs have a separate pool so user payloads cannot consume
+// the slots needed to finish a run.
 type Arena struct {
 	mu                   sync.RWMutex
 	maxBytes             int64

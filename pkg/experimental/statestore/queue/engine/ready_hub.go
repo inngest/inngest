@@ -56,6 +56,9 @@ const (
 	// single SelectNext call releases back into the selectable index under
 	// ReadyHub.mu, bounding lock hold time during mass lease-expiry bursts.
 	readyHubSelectDeferralReleaseBatch = 128
+	// a large ready tree can make one batch slow.  check elapsed time
+	// between entries so other tenants can use the hub during a drain.
+	readyHubDeferralReleaseBudget = 400 * time.Microsecond
 )
 
 var (
@@ -665,7 +668,7 @@ type readyWaiter struct {
 // clock calls). ReadyHub.mu has lockrank.QueueReady [36] and is a strict leaf
 // lock: it must never be held while acquiring any Table or Shard lock.
 type ReadyHub struct {
-	mu       lockrank.Mutex[lockrank.QueueReady]
+	mu       lockrank.TimedMutex[lockrank.QueueReady]
 	clock    sys.Clock
 	closed   atomic.Bool
 	scopeCap int // L4 -> L5 cap
@@ -3778,26 +3781,61 @@ func (h *ReadyHub) DeferTransient(ptr queue.PointerKey, deadlineMS int64) {
 	h.addOrUpdateDeferredLocked(e)
 }
 
-// ReleaseExpiredDeferrals releases any deferrals whose deadline has passed and
-// wakes a waiting worker for each released pointer (unless resyncing).
+// ReleaseExpiredDeferrals wakes workers for expired pointers in bounded batches.
 func (h *ReadyHub) ReleaseExpiredDeferrals(nowMS int64) {
+	h.ReleaseExpiredDeferralsContext(context.Background(), nowMS)
+}
+
+// ReleaseExpiredDeferralsContext runs one batch even if earlier work used
+// the leader's time budget.  check for cancellation between batches so a
+// slow leader pass cannot starve expired pointers.
+func (h *ReadyHub) ReleaseExpiredDeferralsContext(ctx context.Context, nowMS int64) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	remaining := h.releaseExpiredDeferralBatch(nowMS, math.MaxInt)
+	for remaining > 0 && ctx.Err() == nil {
+		remaining = h.releaseExpiredDeferralBatch(nowMS, remaining)
+	}
+}
+
+func (h *ReadyHub) releaseExpiredDeferralBatch(nowMS int64, remaining int) int {
 	h.mu.Lock()
 	defer h.unlockAndNotify()
+	if h.closed.Load() || !h.hasExpiredDeferralLocked(nowMS) {
+		return 0
+	}
+	// new deferrals between batches must not keep this call running forever.
+	remaining = min(remaining, len(h.deferredHeap))
+	start := h.clock.MonoNow()
 	resyncing := h.resyncing.Load()
-	for len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS {
-		e := h.deferredHeap[0]
-		h.removeDeferredLocked(e)
-		e.awaitingConfirm = false
-		e.confirmDeadlineMS = 0
-		if cur, stillReady := h.ready[e.ptr]; stillReady && cur == e && !e.isSelectable() {
-			h.nextVer++
-			e.ver = h.nextVer
-			h.pushSelectableLocked(e)
-			if !resyncing {
-				h.wakeForPointerLocked(e.ptr)
-			}
+	for range min(remaining, readyHubSelectDeferralReleaseBatch) {
+		if e := h.releaseDeferralLocked(); e != nil && !resyncing {
+			h.wakeForPointerLocked(e.ptr)
+		}
+		remaining--
+		if !h.hasExpiredDeferralLocked(nowMS) {
+			return 0
+		}
+		if h.clock.MonoNow()-start >= readyHubDeferralReleaseBudget {
+			break
 		}
 	}
+	return remaining
+}
+
+func (h *ReadyHub) releaseDeferralLocked() *readyEntry {
+	e := h.deferredHeap[0]
+	h.removeDeferredLocked(e)
+	e.awaitingConfirm = false
+	e.confirmDeadlineMS = 0
+	if h.ready[e.ptr] != e || e.isSelectable() {
+		return nil
+	}
+	h.nextVer++
+	e.ver = h.nextVer
+	h.pushSelectableLocked(e)
+	return e
 }
 
 func (h *ReadyHub) hasExpiredDeferralLocked(nowMS int64) bool {
@@ -3822,21 +3860,12 @@ func (h *ReadyHub) HasExpiredDeferrals(nowMS int64) bool {
 func (h *ReadyHub) releaseExpiredDeferralsLocked(nowMS int64, maxRelease int) int64 {
 	released := 0
 	resyncing := h.resyncing.Load()
-	for len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS {
+	for h.hasExpiredDeferralLocked(nowMS) {
 		if maxRelease > 0 && released >= maxRelease {
 			break
 		}
-		e := h.deferredHeap[0]
-		h.removeDeferredLocked(e)
-		e.awaitingConfirm = false
-		e.confirmDeadlineMS = 0
-		if cur, stillReady := h.ready[e.ptr]; stillReady && cur == e && !e.isSelectable() {
-			h.nextVer++
-			e.ver = h.nextVer
-			h.pushSelectableLocked(e)
-			if !resyncing {
-				h.wakeScopedForPointerLocked(e.ptr)
-			}
+		if e := h.releaseDeferralLocked(); e != nil && !resyncing {
+			h.wakeScopedForPointerLocked(e.ptr)
 		}
 		released++
 	}

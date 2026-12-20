@@ -684,12 +684,12 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 				)
 			}
 			if hub := ms.queue.ReadyHub(); hub != nil {
-				hub.ReleaseExpiredDeferrals(nowMS)
+				hub.ReleaseExpiredDeferralsContext(shardCtx, nowMS)
 			}
 			if replay := ms.queue.ClaimWorkReplay(); replay != nil {
 				replay.PruneExpired(nowMS)
 			}
-			if hadErr || queueShardHasLeaderWork(ms.queue) {
+			if hadErr || shardCtx.Err() != nil || queueShardHasLeaderWork(ms.queue) {
 				n.queueLeaderDirty.MarkDirty(ms.shardID)
 			}
 		}(ms)

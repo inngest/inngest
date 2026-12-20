@@ -600,8 +600,9 @@ func (p *pendingEnqueueRef) waitStaged(ctx context.Context) (uint64, bool) {
 }
 
 type stripe struct {
-	mu              lockrank.Mutex[lockrank.QueueStripe]
+	mu              lockrank.TimedMutex[lockrank.QueueStripe]
 	ptrs            map[queue.PointerKey]*pointerState
+	ptrPeak         int
 	lruHead         *pointerState                         // most recently active pointer in this stripe
 	lruTail         *pointerState                         // least recently active pointer in this stripe
 	lruCount        int                                   // exact node count in intrusive LRU list
@@ -613,6 +614,27 @@ type stripe struct {
 	pendingSeqClaim map[queue.PointerKey]*pendingClaimRef // sequential pointer -> in-flight claim ref
 	coldDirtyPtrs   map[coldqueue.PointerHash]struct{}    // pointers that may have unpopped dead/mutated cold copies
 	coldDirtyGen    uint64                                // incremented on every markColdDirtyLocked
+}
+
+func (st *stripe) insertPointerLocked(ps *pointerState, seq uint64) {
+	st.ptrs[ps.ptr] = ps
+	st.ptrPeak = max(st.ptrPeak, len(st.ptrs))
+	st.linkPointerLRUHeadLocked(ps, seq)
+}
+
+func (st *stripe) removePointerLocked(ps *pointerState) {
+	delete(st.ptrs, ps.ptr)
+	st.unlinkPointerLRULocked(ps)
+	if !shouldShrink(len(st.ptrs), st.ptrPeak) {
+		return
+	}
+	// walk the LRU list so a large sparse map cannot stall the stripe.
+	next := make(map[queue.PointerKey]*pointerState, len(st.ptrs))
+	for cur := st.lruHead; cur != nil; cur = cur.lruNext {
+		next[cur.ptr] = cur
+	}
+	st.ptrs = next
+	st.ptrPeak = len(next)
 }
 
 func (st *stripe) linkPointerLRUHeadLocked(ps *pointerState, seq uint64) {
@@ -775,6 +797,15 @@ func (st *stripe) removeReadyLocked(ptr queue.PointerKey) {
 	st.readyList[lastIdx] = queue.PointerKey{}
 	st.readyList = st.readyList[:lastIdx]
 	delete(st.readyIdx, ptr)
+	if shouldShrink(len(st.readyList), cap(st.readyList)) {
+		next := make([]queue.PointerKey, len(st.readyList))
+		copy(next, st.readyList)
+		st.readyList = next
+		st.readyIdx = make(map[queue.PointerKey]int, len(next))
+		for i, p := range next {
+			st.readyIdx[p] = i
+		}
+	}
 	if st.readyRemoveGen != nil {
 		st.readyRemoveGen.Add(1)
 	}
@@ -782,9 +813,8 @@ func (st *stripe) removeReadyLocked(ptr queue.PointerKey) {
 
 func (st *stripe) clearReadyLocked() {
 	hadAny := len(st.readyList) > 0
-	clear(st.readyList)
-	st.readyList = st.readyList[:0]
-	clear(st.readyIdx)
+	st.readyList = nil
+	st.readyIdx = nil
 	if hadAny && st.readyRemoveGen != nil {
 		st.readyRemoveGen.Add(1)
 	}
@@ -867,12 +897,12 @@ type retiredIdxMask struct {
 // Table is the 256-stripe per-shard hot queue engine implementing both
 // QueueStore and Committer.
 type Table struct {
-	vshard      coldqueue.VShardID
-	log         Log
-	clock       sys.Clock
-	logger      *slog.Logger
-	cold        coldqueue.ColdQueueStore
-	coldIdx     ColdIndex
+	vshard           coldqueue.VShardID
+	log              Log
+	clock            sys.Clock
+	logger           *slog.Logger
+	cold             coldqueue.ColdQueueStore
+	coldIdx          ColdIndex
 	ownsColdIdx      bool
 	asyncSpill       *asyncSpillWorker
 	followerPrefetch *followerColdPrefetcher
@@ -899,6 +929,7 @@ type Table struct {
 	l0               *l0Wheel
 	inProg           *inProgStore
 	prov             *provStore
+	scavengeTurn     atomic.Uint32
 	seenRing         *seenRing
 	runs             *runTracker
 	pendingFinalizes *pendingFinalizeQueue
@@ -921,8 +952,8 @@ type Table struct {
 	// checkpoint encoding and disk fsyncs while keeping ColdQueueStore and
 	// ColdIndex consistent with the captured snapshot.
 	// Lock order: QueueReclaim (15) < QueueApply (16) < QueueColdGate (17) < QueueCommit (18).
-	coldGateMu lockrank.ContextMutex[lockrank.QueueColdGate]
-	cmu        lockrank.Mutex[lockrank.QueueCommit]
+	coldGateMu lockrank.TimedContextMutex[lockrank.QueueColdGate]
+	cmu        lockrank.TimedMutex[lockrank.QueueCommit]
 	// qmu is the order lock.  a stager read-locks it until its record is in
 	// the overlay.  Cancel, the reconcile AddMissing stage and Truncate
 	// write-lock it, so no other record gets an LSN in their window.
@@ -1162,16 +1193,16 @@ type Table struct {
 	applyTrackAsyncSpill bool
 	applyAsyncSpillPtrs  []queue.PointerKey
 
-	lastLSN            atomic.Uint64
-	committed          atomic.Uint64
-	persistedCommitLSN atomic.Uint64
-	appliedLSN         atomic.Uint64
+	lastLSN               atomic.Uint64
+	committed             atomic.Uint64
+	persistedCommitLSN    atomic.Uint64
+	appliedLSN            atomic.Uint64
 	checkpointLSN         atomic.Uint64
 	restoreGen            atomic.Uint64
 	maxReplicatedClaimLSN atomic.Uint64
 	coldPrefetchGen       atomic.Uint64
 	nextLeaseToken        atomic.Uint64
-	lastAppliedNowMS   atomic.Int64
+	lastAppliedNowMS      atomic.Int64
 
 	backlogSize       atomic.Int64
 	hotItemCount      atomic.Int64
@@ -2032,8 +2063,7 @@ func (t *Table) getOrCreatePointerLocked(st *stripe, ptr queue.PointerKey) *poin
 			ps.coldMetaLoaded = false
 			t.unhydratedDeltaCount.Add(1)
 		}
-		st.ptrs[ptr] = ps
-		st.linkPointerLRUHeadLocked(ps, t.lruAccessSeq.Add(1))
+		st.insertPointerLocked(ps, t.lruAccessSeq.Add(1))
 		t.ptrReg.Register(ptr)
 	}
 	return ps
@@ -2066,8 +2096,7 @@ func (t *Table) maybePrunePointerLocked(st *stripe, ps *pointerState) bool {
 	if _, hasPendingSeq := st.pendingSeqClaim[ps.ptr]; hasPendingSeq {
 		return false
 	}
-	delete(st.ptrs, ps.ptr)
-	st.unlinkPointerLRULocked(ps)
+	st.removePointerLocked(ps)
 	st.removeReadyLocked(ps.ptr)
 	t.ptrReg.Unregister(ps.ptr)
 	return true
@@ -2942,7 +2971,8 @@ func (t *Table) Close() error {
 	for i := range t.stripes {
 		st := &t.stripes[i]
 		st.mu.Lock()
-		clear(st.ptrs)
+		st.ptrs = make(map[queue.PointerKey]*pointerState)
+		st.ptrPeak = 0
 		st.clearLRULocked()
 		st.clearReadyLocked()
 		clear(st.coldDirtyPtrs)

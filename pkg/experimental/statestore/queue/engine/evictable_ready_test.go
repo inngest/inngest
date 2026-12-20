@@ -45,7 +45,7 @@ func openEvictableReadyStack(
 		pIdx, pErr := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/evictable-ready-idx",
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         coldPtrTestCache(t, 4<<20),
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, pErr)
@@ -425,10 +425,12 @@ func TestEvictableReady_StagedAbortRollback(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = cq.Close() }()
 
+	cache := pebble.NewCache(4 << 20)
+	defer cache.Unref()
 	rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/ready-staged-abort",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         cache,
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -710,10 +712,12 @@ func TestEvictableReady_EvictedHeadOnlyBulkCancelAndShallowTombSafeLSN(t *testin
 			require.NoError(t, err)
 			defer func() { _ = cq.Close() }()
 
+			cache := pebble.NewCache(4 << 20)
+			defer cache.Unref()
 			rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 				Dir:           "/evict-bulk-cancel",
 				FS:            vfs.NewMem(),
-				Cache:         pebble.NewCache(4 << 20),
+				Cache:         cache,
 				MemTableBytes: 2 << 20,
 			})
 			require.NoError(t, err)
@@ -1037,10 +1041,12 @@ func TestEvictableReady_EvictedCancelRace_DirtyTrim_DefragAndScrubProtection(t *
 		require.NoError(t, err)
 		defer func() { _ = cq.Close() }()
 
+		cache := pebble.NewCache(4 << 20)
+		defer cache.Unref()
 		pIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/evict-defrag-idx",
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         cache,
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, err)
@@ -1310,10 +1316,12 @@ func TestReadyPointers_MergeDeltaEvicted_PeekAndFollowerClaim(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = cq.Close() }()
 
+		cache := pebble.NewCache(4 << 20)
+		defer cache.Unref()
 		rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/merge-ready-idx",
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         cache,
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, err)
@@ -1453,10 +1461,12 @@ func TestReadyPointers_MergeDeltaEvicted_PeekAndFollowerClaim(t *testing.T) {
 				cq, err := coldqueue.Open(coldqueue.Options{FS: coldFS, Clock: clk, SyncIO: true})
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = cq.Close() })
+				cache := pebble.NewCache(4 << 20)
+				t.Cleanup(cache.Unref)
 				pIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 					Dir:           "/follower-claim-idx",
 					FS:            vfs.NewMem(),
-					Cache:         pebble.NewCache(4 << 20),
+					Cache:         cache,
 					MemTableBytes: 2 << 20,
 				})
 				require.NoError(t, err)
@@ -1907,10 +1917,12 @@ func TestEvictableReady_PendingFIFODecsClearedOnCancelAndReconciledOnHydrate(t *
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = cq.Close() })
 
+		cache := pebble.NewCache(4 << 20)
+		t.Cleanup(cache.Unref)
 		rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/pending-fifo-dec-idx",
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         cache,
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, err)
@@ -2237,7 +2249,7 @@ func TestEvictableReady_SyncReadyHubErrPreservesHubOnDraining(t *testing.T) {
 	rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/sync-hub-err-idx",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         coldPtrTestCache(t, 4<<20),
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -2317,10 +2329,12 @@ func TestEvictableReady_ODirectBulkCancelWatermarkRefreshAndSharedBlock(t *testi
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = cq.Close() })
 
+		cache := pebble.NewCache(4 << 20)
+		t.Cleanup(cache.Unref)
 		rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/odirect-bc-idx",
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         cache,
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, err)
@@ -2523,10 +2537,12 @@ func TestReadyPointers_PtrOwnerSeqMidScanOwnershipRetry(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = cq.Close() }()
 
+	cache := pebble.NewCache(4 << 20)
+	defer cache.Unref()
 	rawIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 		Dir:           "/owner-seq-retry-idx",
 		FS:            vfs.NewMem(),
-		Cache:         pebble.NewCache(4 << 20),
+		Cache:         cache,
 		MemTableBytes: 2 << 20,
 	})
 	require.NoError(t, err)
@@ -2985,10 +3001,12 @@ func TestEvictableReady_ScanReadyCandidatesMidScopeContinuationFilters(t *testin
 		t.Helper()
 		mIdx := NewMemColdIndex()
 		t.Cleanup(func() { _ = mIdx.Close() })
+		cache := pebble.NewCache(4 << 20)
+		t.Cleanup(cache.Unref)
 		pIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/midscope-filter-idx",
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         cache,
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, err)
@@ -3819,10 +3837,12 @@ func TestEvictableReady_MidScopeResumeBudgetAndMaxScopes(t *testing.T) {
 		t.Helper()
 		mIdx := NewMemColdIndex()
 		t.Cleanup(func() { _ = mIdx.Close() })
+		cache := pebble.NewCache(4 << 20)
+		t.Cleanup(cache.Unref)
 		pIdx, err := OpenPebbleColdIndex(PebbleColdIndexOptions{
 			Dir:           "/midscope-budget-idx",
 			FS:            vfs.NewMem(),
-			Cache:         pebble.NewCache(4 << 20),
+			Cache:         cache,
 			MemTableBytes: 2 << 20,
 		})
 		require.NoError(t, err)

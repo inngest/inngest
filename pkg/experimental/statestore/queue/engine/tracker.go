@@ -89,7 +89,7 @@ type groupJobTracker struct {
 
 	// itemToGroup enables O(1) lookup of GroupID from ItemIDHash (for CancelItem
 	// when caller omits GroupID, existence checks, and state-transition updates).
-	itemToGroup map[queue.ItemKey][16]byte
+	itemToGroup drainMap[queue.ItemKey, [16]byte]
 }
 
 func newGroupJobTracker() (*groupJobTracker, error) {
@@ -98,8 +98,7 @@ func newGroupJobTracker() (*groupJobTracker, error) {
 		return nil, err
 	}
 	return &groupJobTracker{
-		tbl:         tbl,
-		itemToGroup: make(map[queue.ItemKey][16]byte),
+		tbl: tbl,
 	}, nil
 }
 
@@ -209,10 +208,10 @@ func (g *groupJobTracker) findSlotLocked(groupID [16]byte) (idx int, found bool,
 
 // HasItem reports whether itemIDHash is currently tracked in Hot, L0, or InProg.
 func (g *groupJobTracker) HasItem(itemIDHash queue.ItemKey) bool {
-	if g.tbl == nil || g.itemToGroup == nil {
+	if g.tbl == nil {
 		return false
 	}
-	_, ok := g.itemToGroup[itemIDHash]
+	_, ok := g.itemToGroup.get(itemIDHash)
 	return ok
 }
 
@@ -239,7 +238,7 @@ func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {
 	if idx < 0 {
 		return fmt.Errorf("statestore/queue: group job tracker table full")
 	}
-	g.itemToGroup[ref.ItemIDHash] = groupID
+	g.itemToGroup.put(ref.ItemIDHash, groupID)
 	sl := g.tbl.slot(idx)
 	if !found {
 		if sl[0] == trackerSlotDeleted {
@@ -299,10 +298,10 @@ func (g *groupJobTracker) Upsert(groupID [16]byte, ref JobRef) error {
 
 // GetByItem returns the JobRef and GroupID for itemIDHash if tracked.
 func (g *groupJobTracker) GetByItem(itemIDHash queue.ItemKey) (JobRef, [16]byte, bool) {
-	if g.tbl == nil || g.itemToGroup == nil {
+	if g.tbl == nil {
 		return JobRef{}, [16]byte{}, false
 	}
-	gid, ok := g.itemToGroup[itemIDHash]
+	gid, ok := g.itemToGroup.get(itemIDHash)
 	if !ok {
 		return JobRef{}, [16]byte{}, false
 	}
@@ -332,10 +331,10 @@ func (g *groupJobTracker) GetByItem(itemIDHash queue.ItemKey) (JobRef, [16]byte,
 
 // UpdateItem updates an existing JobRef in place via fn.
 func (g *groupJobTracker) UpdateItem(itemIDHash queue.ItemKey, fn func(*JobRef)) bool {
-	if g.tbl == nil || g.itemToGroup == nil {
+	if g.tbl == nil {
 		return false
 	}
-	gid, ok := g.itemToGroup[itemIDHash]
+	gid, ok := g.itemToGroup.get(itemIDHash)
 	if !ok {
 		return false
 	}
@@ -369,14 +368,14 @@ func (g *groupJobTracker) UpdateItem(itemIDHash queue.ItemKey, fn func(*JobRef))
 
 // RemoveItem removes one JobRef by itemIDHash and returns it.
 func (g *groupJobTracker) RemoveItem(itemIDHash queue.ItemKey) (JobRef, [16]byte, bool) {
-	if g.tbl == nil || g.itemToGroup == nil {
+	if g.tbl == nil {
 		return JobRef{}, [16]byte{}, false
 	}
-	gid, ok := g.itemToGroup[itemIDHash]
+	gid, ok := g.itemToGroup.get(itemIDHash)
 	if !ok {
 		return JobRef{}, [16]byte{}, false
 	}
-	delete(g.itemToGroup, itemIDHash)
+	g.itemToGroup.remove(itemIDHash)
 	idx, found, _ := g.findSlotLocked(gid)
 	if !found {
 		return JobRef{}, [16]byte{}, false
@@ -480,12 +479,12 @@ func (g *groupJobTracker) RemoveGroup(groupID [16]byte) []JobRef {
 	for k := 0; k < inlineN; k++ {
 		off := trackerJob0Off + k*trackerJobRefBytes
 		ref := decodeJobRef(sl[off : off+trackerJobRefBytes])
-		delete(g.itemToGroup, ref.ItemIDHash)
+		g.itemToGroup.remove(ref.ItemIDHash)
 		out = append(out, ref)
 	}
 	if ovfIdx > 0 {
 		for _, ref := range g.overflows[ovfIdx-1] {
-			delete(g.itemToGroup, ref.ItemIDHash)
+			g.itemToGroup.remove(ref.ItemIDHash)
 			out = append(out, ref)
 		}
 		g.overflows[ovfIdx-1] = g.overflows[ovfIdx-1][:0]
@@ -505,9 +504,9 @@ func (g *groupJobTracker) Clear() {
 	}
 	g.occupied = 0
 	g.deleted = 0
-	g.overflows = g.overflows[:0]
-	g.freeOvf = g.freeOvf[:0]
-	clear(g.itemToGroup)
+	g.overflows = nil
+	g.freeOvf = nil
+	g.itemToGroup = drainMap[queue.ItemKey, [16]byte]{}
 }
 
 // Close unmaps the off-heap mmap table.
@@ -521,6 +520,6 @@ func (g *groupJobTracker) Close() error {
 	g.deleted = 0
 	g.overflows = nil
 	g.freeOvf = nil
-	g.itemToGroup = nil
+	g.itemToGroup = drainMap[queue.ItemKey, [16]byte]{}
 	return err
 }

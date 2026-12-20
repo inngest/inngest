@@ -24,7 +24,7 @@ func totalResidentPointers(t *Table) int {
 
 func ptrRegLen(t *Table) int {
 	t.ptrReg.mu.RLock()
-	n := len(t.ptrReg.ptrByHash)
+	n := t.ptrReg.ptrByHash.count
 	t.ptrReg.mu.RUnlock()
 	return n
 }

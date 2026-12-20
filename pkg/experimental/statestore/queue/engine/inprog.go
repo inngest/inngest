@@ -410,17 +410,16 @@ func (s *inProgStore) DetectExpiredLeases(nowMS int64, maxItems int) []ExpiredLe
 	if n == 0 || maxItems <= 0 || s.expHeap[0].LeaseExpiresAtMS > nowMS {
 		return nil
 	}
-	var out []ExpiredLease
-	var stackBuf [64]int
-	stack := append(stackBuf[:0], 0)
-	for len(stack) > 0 && len(out) < maxItems {
-		idx := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
+	var batch [256]int
+	matches := earliestExpired(batch[:0], n, maxItems, func(i, j int) bool {
+		return inProgHeapLess(s.expHeap[i], s.expHeap[j])
+	}, func(i int) bool {
+		return s.expHeap[i].LeaseExpiresAtMS <= nowMS
+	})
+	out := make([]ExpiredLease, len(matches))
+	for i, idx := range matches {
 		e := s.expHeap[idx]
-		if e.LeaseExpiresAtMS > nowMS {
-			continue
-		}
-		out = append(out, ExpiredLease{
+		out[i] = ExpiredLease{
 			Pointer:          e.Pointer,
 			ItemIDHash:       e.ItemIDHash,
 			GroupID:          e.GroupID,
@@ -432,14 +431,6 @@ func (s *inProgStore) DetectExpiredLeases(nowMS int64, maxItems int) []ExpiredLe
 			LastMutLSN:       e.LastMutLSN,
 			Attempt:          e.Attempt,
 			ClientID:         e.clientIDString(),
-		})
-		right := 2*idx + 2
-		if right < n && s.expHeap[right].LeaseExpiresAtMS <= nowMS {
-			stack = append(stack, right)
-		}
-		left := 2*idx + 1
-		if left < n && s.expHeap[left].LeaseExpiresAtMS <= nowMS {
-			stack = append(stack, left)
 		}
 	}
 	return out

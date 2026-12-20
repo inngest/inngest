@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"container/heap"
 	"crypto/rand"
 	"encoding/binary"
 	"sync/atomic"
@@ -41,15 +42,53 @@ func (e *provEntry) clientIDString() string {
 	return string(e.ClientID[:e.ClientIDLen])
 }
 
+// provReservation keeps the heap position out of the copies returned to callers.
+type provReservation struct {
+	provEntry
+	heapIdx int
+}
+
+type provExpiryHeap []*provReservation
+
+func (h provExpiryHeap) Len() int { return len(h) }
+
+func (h provExpiryHeap) Less(i, j int) bool {
+	if h[i].LeaseExpiresAtMS != h[j].LeaseExpiresAtMS {
+		return h[i].LeaseExpiresAtMS < h[j].LeaseExpiresAtMS
+	}
+	return h[i].ItemIDHash.Less(h[j].ItemIDHash)
+}
+
+func (h provExpiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIdx, h[j].heapIdx = i, j
+}
+
+func (h *provExpiryHeap) Push(x any) {
+	e := x.(*provReservation)
+	e.heapIdx = len(*h)
+	*h = append(*h, e)
+}
+
+func (h *provExpiryHeap) Pop() any {
+	last := len(*h) - 1
+	e := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	e.heapIdx = -1
+	return e
+}
+
 // provStore tracks primary-local volatile provisional reservations under its
 // own strict leaf lock rank (QueueProv). Callers that also lock a stripe must
 // always acquire QueueStripe before QueueProv.
 type provStore struct {
-	mu lockrank.Mutex[lockrank.QueueProv]
+	mu lockrank.TimedMutex[lockrank.QueueProv]
 
-	byID  map[queue.ItemKey]provEntry
-	byPtr map[queue.PointerKey]map[queue.ItemKey]struct{}
-	count atomic.Int64
+	byID    map[queue.ItemKey]*provReservation
+	byPtr   map[queue.PointerKey]map[queue.ItemKey]struct{}
+	expHeap provExpiryHeap
+	count   atomic.Int64
 
 	prefix   uint64
 	lastTerm uint64
@@ -76,7 +115,7 @@ func newProvStore(prefix uint64, initTerm uint64) *provStore {
 		tag = 1
 	}
 	return &provStore{
-		byID:     make(map[queue.ItemKey]provEntry),
+		byID:     make(map[queue.ItemKey]*provReservation),
 		byPtr:    make(map[queue.PointerKey]map[queue.ItemKey]struct{}),
 		prefix:   prefix & queue.LeaseTokenShardMask,
 		lastTerm: initTerm,
@@ -150,7 +189,9 @@ func (s *provStore) Reserve(e provEntry) (uint64, bool) {
 	}
 	tok := s.allocTokenLocked()
 	e.LeaseToken = tok
-	s.byID[e.ItemIDHash] = e
+	r := &provReservation{provEntry: e}
+	s.byID[e.ItemIDHash] = r
+	heap.Push(&s.expHeap, r)
 	set := s.byPtr[e.Pointer]
 	if set == nil {
 		set = make(map[queue.ItemKey]struct{}, 4)
@@ -178,19 +219,17 @@ func (s *provStore) Get(itemIDHash queue.ItemKey) (provEntry, bool) {
 		return provEntry{}, false
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	e, ok := s.byID[itemIDHash]
-	s.mu.Unlock()
-	return e, ok
+	if !ok {
+		return provEntry{}, false
+	}
+	return e.provEntry, true
 }
 
 // Validate returns the reservation if itemIDHash is reserved with leaseToken.
 func (s *provStore) Validate(itemIDHash queue.ItemKey, leaseToken uint64) (provEntry, bool) {
-	if s == nil || s.count.Load() == 0 {
-		return provEntry{}, false
-	}
-	s.mu.Lock()
-	e, ok := s.byID[itemIDHash]
-	s.mu.Unlock()
+	e, ok := s.Get(itemIDHash)
 	if !ok || e.LeaseToken != leaseToken {
 		return provEntry{}, false
 	}
@@ -202,6 +241,7 @@ func (s *provStore) deleteLocked(itemIDHash queue.ItemKey) (provEntry, bool) {
 	if !ok {
 		return provEntry{}, false
 	}
+	heap.Remove(&s.expHeap, e.heapIdx)
 	delete(s.byID, itemIDHash)
 	if set := s.byPtr[e.Pointer]; set != nil {
 		delete(set, itemIDHash)
@@ -210,7 +250,7 @@ func (s *provStore) deleteLocked(itemIDHash queue.ItemKey) (provEntry, bool) {
 		}
 	}
 	s.count.Store(int64(len(s.byID)))
-	return e, true
+	return e.provEntry, true
 }
 
 // Delete removes any volatile reservation for itemIDHash regardless of token.
@@ -299,7 +339,8 @@ func (s *provStore) DeletePointer(ptr queue.PointerKey) []provEntry {
 	removed := make([]provEntry, 0, len(set))
 	for id := range set {
 		if e, ok := s.byID[id]; ok {
-			removed = append(removed, e)
+			removed = append(removed, e.provEntry)
+			heap.Remove(&s.expHeap, e.heapIdx)
 			delete(s.byID, id)
 		}
 	}
@@ -337,9 +378,8 @@ func (s *provStore) MaxExpiryForPointer(ptr queue.PointerKey) int64 {
 	return maxExp
 }
 
-// CollectExpired snapshots up to maxItems reservations with
-// LeaseExpiresAtMS <= nowMS without mutating the store so callers can release
-// them under QueueStripe -> QueueProv order.
+// CollectExpired copies expired reservations so Scavenge can lock the
+// stripe before it checks the token again in DeleteIfExpired.
 func (s *provStore) CollectExpired(nowMS int64, maxItems int) []provEntry {
 	if s == nil || s.count.Load() == 0 {
 		return nil
@@ -349,14 +389,17 @@ func (s *provStore) CollectExpired(nowMS int64, maxItems int) []provEntry {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []provEntry
-	for _, e := range s.byID {
-		if e.LeaseExpiresAtMS <= nowMS {
-			out = append(out, e)
-			if len(out) >= maxItems {
-				break
-			}
-		}
+	n := len(s.expHeap)
+	if n == 0 || s.expHeap[0].LeaseExpiresAtMS > nowMS {
+		return nil
+	}
+	var batch [256]int
+	matches := earliestExpired(batch[:0], n, maxItems, s.expHeap.Less, func(i int) bool {
+		return s.expHeap[i].LeaseExpiresAtMS <= nowMS
+	})
+	out := make([]provEntry, len(matches))
+	for i, index := range matches {
+		out[i] = s.expHeap[index].provEntry
 	}
 	return out
 }
@@ -388,6 +431,7 @@ func (s *provStore) Clear() {
 	s.mu.Lock()
 	clear(s.byID)
 	clear(s.byPtr)
+	s.expHeap = nil
 	s.count.Store(0)
 	s.mu.Unlock()
 }
