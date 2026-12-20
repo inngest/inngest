@@ -108,6 +108,9 @@ func (d *DB) CreatePartition(_ context.Context, groupID uint32, partID partition
 		Incarnation:    inc,
 		OwnershipEpoch: epoch,
 	}
+	if found && existing.ReclaimedBelowEpoch > meta.ReclaimedBelowEpoch {
+		meta.ReclaimedBelowEpoch = existing.ReclaimedBelowEpoch
+	}
 	b := d.pebble.NewBatch()
 	var cBuf [counterValLen]byte
 	var mkBuf [PartMetaKeyLen]byte
@@ -206,6 +209,9 @@ func (d *DB) OpenOrCreatePartition(_ context.Context, groupID uint32, partID par
 		Incarnation:    inc,
 		OwnershipEpoch: epoch,
 	}
+	if found && existing.ReclaimedBelowEpoch > meta.ReclaimedBelowEpoch {
+		meta.ReclaimedBelowEpoch = existing.ReclaimedBelowEpoch
+	}
 	b := d.pebble.NewBatch()
 	var cBuf [counterValLen]byte
 	var mkBuf [PartMetaKeyLen]byte
@@ -235,6 +241,155 @@ func (d *DB) OpenOrCreatePartition(_ context.Context, groupID uint32, partID par
 	}
 	d.registerHandleLocked(h)
 	return h, nil
+}
+
+// RecordPartitionTombstone durably records or raises ReclaimedBelowEpoch on
+// [0x01][groupID][partID] (creating a StateDeleted tombstone if absent) so
+// catchup snapshots and restarts never lose reclaim epochs.
+func (d *DB) RecordPartitionTombstone(_ context.Context, groupID uint32, partID partition.PartitionID, reclaimedBelowEpoch uint64) error {
+	if !partID.Valid() {
+		return partition.ErrInvalidPartitionID
+	}
+	if reclaimedBelowEpoch == 0 {
+		return nil
+	}
+	if err := d.acquireOp(); err != nil {
+		return err
+	}
+	defer d.releaseOp()
+
+	d.incMu.Lock()
+	defer d.incMu.Unlock()
+
+	existing, found, err := d.readPartitionMetaUnchecked(groupID, partID)
+	if err != nil {
+		return err
+	}
+	var (
+		meta        PartitionMeta
+		bumpCounter bool
+		inc         uint64
+	)
+	if found {
+		if existing.ReclaimedBelowEpoch >= reclaimedBelowEpoch {
+			return nil
+		}
+		meta = existing
+		meta.Version = PartitionMetaVersion
+		meta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+	} else {
+		if d.nextIncarnation >= math.MaxUint64-1 {
+			return ErrIncarnationExhaust
+		}
+		inc = d.nextIncarnation + 1
+		d.nextIncarnation = inc
+		bumpCounter = true
+		meta = PartitionMeta{
+			Version:             PartitionMetaVersion,
+			State:               StateDeleted,
+			Incarnation:         inc,
+			ReclaimedBelowEpoch: reclaimedBelowEpoch,
+		}
+	}
+	var mkBuf [PartMetaKeyLen]byte
+	var mvBuf [partMetaValLen]byte
+	mv, err := EncodePartMeta(&mvBuf, meta)
+	if err != nil {
+		return err
+	}
+	b := d.pebble.NewBatch()
+	defer func() { _ = b.Close() }()
+	if bumpCounter {
+		var cBuf [counterValLen]byte
+		if err := b.Set(counterKey, encodeCounterVal(&cBuf, inc), nil); err != nil {
+			return err
+		}
+	}
+	if err := b.Set(EncodePartMetaKey(&mkBuf, groupID, partID), mv, nil); err != nil {
+		return err
+	}
+	_, err = d.applyBatch(b)
+	return err
+}
+
+// ClearGroupTombstones removes all StateDeleted [0x01][groupID][*] tombstone
+// metadata entries so WipeForInstall does not carry stale pre-wipe reclaim
+// floors into a freshly installed catchup snapshot.
+func (d *DB) ClearGroupTombstones(_ context.Context, groupID uint32) error {
+	if err := d.acquireOp(); err != nil {
+		return err
+	}
+	defer d.releaseOp()
+
+	d.incMu.Lock()
+	defer d.incMu.Unlock()
+
+	var lower [1 + 4]byte
+	lower[0] = nsPartMeta
+	lower[1] = byte(groupID >> 24)
+	lower[2] = byte(groupID >> 16)
+	lower[3] = byte(groupID >> 8)
+	lower[4] = byte(groupID)
+
+	var upper []byte
+	if groupID == math.MaxUint32 {
+		upper = partMetaUpper
+	} else {
+		var u [1 + 4]byte
+		nextG := groupID + 1
+		u[0] = nsPartMeta
+		u[1] = byte(nextG >> 24)
+		u[2] = byte(nextG >> 16)
+		u[3] = byte(nextG >> 8)
+		u[4] = byte(nextG)
+		upper = u[:]
+	}
+
+	it, err := d.pebble.NewIter(&pebble.IterOptions{
+		LowerBound: lower[:],
+		UpperBound: upper,
+	})
+	if err != nil {
+		return err
+	}
+	var toDelete [][]byte
+	for ok := it.First(); ok; ok = it.Next() {
+		v, verr := it.ValueAndErr()
+		if verr != nil {
+			_ = it.Close()
+			return verr
+		}
+		m, derr := DecodePartMeta(v)
+		if derr != nil {
+			_ = it.Close()
+			return derr
+		}
+		if m.State == StateDeleted {
+			k := make([]byte, len(it.Key()))
+			copy(k, it.Key())
+			toDelete = append(toDelete, k)
+		}
+	}
+	ierr := it.Error()
+	cerr := it.Close()
+	if ierr != nil {
+		return ierr
+	}
+	if cerr != nil {
+		return cerr
+	}
+	if len(toDelete) == 0 {
+		return nil
+	}
+	b := d.pebble.NewBatch()
+	defer func() { _ = b.Close() }()
+	for _, k := range toDelete {
+		if err := b.Delete(k, nil); err != nil {
+			return err
+		}
+	}
+	_, err = d.applyBatch(b)
+	return err
 }
 
 // DB returns the underlying pool DB.
@@ -381,6 +536,9 @@ func mergeApplyMeta(curMeta PartitionMeta, inc uint64, meta PartitionMeta, group
 	} else if meta.AppliedPartitionSeq < curMeta.AppliedPartitionSeq {
 		return PartitionMeta{}, fmt.Errorf("%w: meta partSeq=%d < current partSeq=%d", partition.ErrNonMonotonicSeq, meta.AppliedPartitionSeq, curMeta.AppliedPartitionSeq)
 	}
+	if meta.ReclaimedBelowEpoch < curMeta.ReclaimedBelowEpoch {
+		meta.ReclaimedBelowEpoch = curMeta.ReclaimedBelowEpoch
+	}
 	return meta, nil
 }
 
@@ -446,6 +604,9 @@ func mergeControlMeta(curMeta PartitionMeta, inc uint64, meta PartitionMeta, gro
 		meta.AppliedPartitionSeq = curMeta.AppliedPartitionSeq
 	} else if meta.AppliedPartitionSeq < curMeta.AppliedPartitionSeq {
 		return PartitionMeta{}, fmt.Errorf("%w: meta partSeq=%d < current partSeq=%d", partition.ErrNonMonotonicSeq, meta.AppliedPartitionSeq, curMeta.AppliedPartitionSeq)
+	}
+	if meta.ReclaimedBelowEpoch < curMeta.ReclaimedBelowEpoch {
+		meta.ReclaimedBelowEpoch = curMeta.ReclaimedBelowEpoch
 	}
 	return meta, nil
 }
@@ -1149,6 +1310,14 @@ func (s *PartitionSnapshot) Close() error {
 // Physical DeleteRange reclamation happens asynchronously once all open
 // snapshots and iterators on oldInc close.
 func (h *PartitionHandle) HideAndScheduleReclaim(ctx context.Context) error {
+	return h.HideAndScheduleReclaimWithMeta(ctx, 0, 0)
+}
+
+// HideAndScheduleReclaimWithMeta atomically hides this partition with
+// StateDeleted, records ReclaimedBelowEpoch (if higher than current), optionally
+// advances [0x00][groupID] AppliedGroupLSN, enqueues physical DeleteRange
+// reclamation, and flushes the DB for crash durability.
+func (h *PartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context, reclaimedBelowEpoch uint64, groupAppliedLSN uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1239,6 +1408,15 @@ func (h *PartitionHandle) HideAndScheduleReclaim(ctx context.Context) error {
 
 		deletedMeta.Version = PartitionMetaVersion
 		deletedMeta.State = StateDeleted
+		if reclaimedBelowEpoch > deletedMeta.ReclaimedBelowEpoch {
+			deletedMeta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+		}
+		if persisted.ReclaimedBelowEpoch > deletedMeta.ReclaimedBelowEpoch {
+			deletedMeta.ReclaimedBelowEpoch = persisted.ReclaimedBelowEpoch
+		}
+		if groupAppliedLSN > deletedMeta.AppliedGroupLSN {
+			deletedMeta.AppliedGroupLSN = groupAppliedLSN
+		}
 
 		b := h.batch
 		b.Reset()
@@ -1262,6 +1440,26 @@ func (h *PartitionHandle) HideAndScheduleReclaim(ctx context.Context) error {
 		if err := b.Set(rk, encodeReclaimVal(&rvBuf, ReclaimReasonRetired, h.db.clock.Now().UnixNano()), nil); err != nil {
 			return err
 		}
+		var gs *groupLSNState
+		if groupAppliedLSN > 0 {
+			gs, err = h.db.groupLSNEntry(h.groupID)
+			if err != nil {
+				return err
+			}
+			gs.mu.Lock()
+			defer gs.mu.Unlock()
+			if groupAppliedLSN > gs.lsn.Load() {
+				var gkBuf [GroupMetaKeyLen]byte
+				var gvBuf [groupMetaValLen]byte
+				if err := b.Set(
+					EncodeGroupMetaKey(&gkBuf, h.groupID),
+					EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}),
+					nil,
+				); err != nil {
+					return err
+				}
+			}
+		}
 
 		// Mark all registered handles for (partID, oldInc) hidden BEFORE
 		// writing [0x02] to Pebble so no new reader can pin oldInc after [0x02]
@@ -1276,6 +1474,9 @@ func (h *PartitionHandle) HideAndScheduleReclaim(ctx context.Context) error {
 
 		if _, err := h.db.applyBatch(b); err != nil {
 			return err
+		}
+		if gs != nil {
+			advanceAtomicMax(&gs.lsn, groupAppliedLSN)
 		}
 		applied = true
 		h.stateMu.Lock()

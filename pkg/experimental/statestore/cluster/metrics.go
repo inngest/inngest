@@ -1230,21 +1230,21 @@ func mountedShardArenaOverLimitBytes(ms *mountedShard) (runBytes, queueBytes int
 	return runBytes, queueBytes
 }
 
-func kvPebbleCompactionStats(s *KVShard) (pebbleCompactionStats, bool) {
-	if s == nil || s.engAdapter == nil {
+func kvPebbleCompactionStats(s *KVGroup) (pebbleCompactionStats, bool) {
+	if s == nil {
 		return pebbleCompactionStats{}, false
 	}
-	if pe, ok := s.engAdapter.rawEngine().(pebbleCompactionStatsEngine); ok {
-		st := pe.CompactionStats()
-		return pebbleCompactionStats{
-			estimatedDebtBytes: st.EstimatedDebtBytes,
-			inProgressBytes:    st.InProgressBytes,
-			l0Files:            st.L0Files,
-			l0Sublevels:        st.L0Sublevels,
-			l0Bytes:            st.L0Bytes,
-		}, true
+	st, ok := s.CompactionStats()
+	if !ok {
+		return pebbleCompactionStats{}, false
 	}
-	return pebbleCompactionStats{}, false
+	return pebbleCompactionStats{
+		estimatedDebtBytes: st.EstimatedDebtBytes,
+		inProgressBytes:    st.InProgressBytes,
+		l0Files:            st.L0Files,
+		l0Sublevels:        st.L0Sublevels,
+		l0Bytes:            st.L0Bytes,
+	}, true
 }
 
 func idemPebbleCompactionStats(s *IdemStore) (pebbleCompactionStats, bool) {
@@ -1294,8 +1294,8 @@ func mountedShardRuntime(ms *mountedShard) *shard.Runtime {
 	if ms.idem != nil {
 		return ms.idem.Runtime()
 	}
-	if ms.kv != nil {
-		return ms.kv.Runtime()
+	if ms.kvGroup != nil {
+		return ms.kvGroup.Runtime()
 	}
 	if ms.queue != nil && ms.queue.shard != nil {
 		return ms.queue.shard.Runtime()
@@ -2454,14 +2454,14 @@ func (n *Node) flushShardHealthMetrics(
 	n.mu.RLock()
 	closed := n.closed
 	var (
-		kvShards    []*KVShard
+		kvShards    []*KVGroup
 		idemShards  []*IdemStore
 		queueShards []*QueueShard
 	)
 	if !closed {
 		for _, ms := range n.replicas {
-			if ms.kv != nil {
-				kvShards = append(kvShards, ms.kv)
+			if ms.kvGroup != nil {
+				kvShards = append(kvShards, ms.kvGroup)
 			}
 			if ms.idem != nil {
 				idemShards = append(idemShards, ms.idem)

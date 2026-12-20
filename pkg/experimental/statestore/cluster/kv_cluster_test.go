@@ -330,11 +330,9 @@ func newKVTestCluster(t *testing.T, opts kvClusterOpts) *kvTestCluster {
 			kv := nodes[nid].KVShard(sid)
 			require.NotNil(t, kv, "node %s missing KVShard %d", nid, sid)
 			if opts.useMemEngine {
-				_, isMem := kv.backend.(*MemKVSnapshotter)
-				require.True(t, isMem, "expected MemKVSnapshotter on %s shard %d, got %T", nid, sid, kv.backend)
+				require.True(t, kv.IsMemBacked(), "expected mem-backed KVGroup on %s shard %d", nid, sid)
 			} else {
-				_, isPebble := kv.backend.(*PebbleKVSnapshotter)
-				require.True(t, isPebble, "expected PebbleKVSnapshotter on %s shard %d, got %T", nid, sid, kv.backend)
+				require.False(t, kv.IsMemBacked(), "expected pebblepool-backed KVGroup on %s shard %d", nid, sid)
 			}
 		}
 	}
@@ -582,60 +580,66 @@ type kvEngineDump struct {
 	Lists  map[kvstore.Key]kvListDump
 }
 
-func snapshotKVEngineState(t *testing.T, kv *KVShard) kvEngineDump {
+func snapshotKVEngineState(t *testing.T, kv *KVGroup) kvEngineDump {
 	t.Helper()
-	eng := kv.engAdapter.rawEngine()
-	require.NotNil(t, eng)
+	require.NotNil(t, kv)
 
 	dump := kvEngineDump{
 		Values: make(map[kvstore.Key]kvstore.Entry),
 		Lists:  make(map[kvstore.Key]kvListDump),
 	}
 
-	var keys []kvstore.Key
-	metas := make(map[kvstore.Key]kvstore.Meta)
-	var cursor []byte
-	for {
-		next, err := eng.ScanMeta(cursor, 256, func(k kvstore.Key, m kvstore.Meta) bool {
-			keys = append(keys, k)
-			metas[k] = m
-			return true
-		})
-		require.NoError(t, err)
-		if next == nil {
-			break
+	parts := kv.sortedPartitionsSnapshot()
+	for _, part := range parts {
+		if part == nil || part.rawEng == nil {
+			continue
 		}
-		cursor = next
-	}
-
-	for _, k := range keys {
-		m := metas[k]
-		switch k.Kind {
-		case kvstore.KindValue:
-			gotMeta, pin, ok, err := eng.Get(k)
-			require.NoError(t, err)
-			require.True(t, ok, "meta existed without value for key %v", k)
-			valCopy := append([]byte(nil), pin.Bytes...)
-			pin.Release()
-			dump.Values[k] = kvstore.Entry{
-				Key:   k,
-				Meta:  gotMeta,
-				Value: valCopy,
-			}
-		case kvstore.KindList:
-			var items []kvstore.Item
-			err := eng.ScanListItems(k, 0, kvstore.NoMaxSeq, func(seq uint64, itemID string, val []byte) bool {
-				items = append(items, kvstore.Item{
-					ID:    itemID,
-					Seq:   seq,
-					Value: append([]byte(nil), val...),
-				})
+		eng := part.rawEng
+		var keys []kvstore.Key
+		metas := make(map[kvstore.Key]kvstore.Meta)
+		var cursor []byte
+		for {
+			next, err := eng.ScanMeta(cursor, 256, func(k kvstore.Key, m kvstore.Meta) bool {
+				keys = append(keys, k)
+				metas[k] = m
 				return true
 			})
 			require.NoError(t, err)
-			dump.Lists[k] = kvListDump{
-				Meta:  m,
-				Items: items,
+			if next == nil {
+				break
+			}
+			cursor = next
+		}
+
+		for _, k := range keys {
+			m := metas[k]
+			switch k.Kind {
+			case kvstore.KindValue:
+				gotMeta, pin, ok, err := eng.Get(k)
+				require.NoError(t, err)
+				require.True(t, ok, "meta existed without value for key %v", k)
+				valCopy := append([]byte(nil), pin.Bytes...)
+				pin.Release()
+				dump.Values[k] = kvstore.Entry{
+					Key:   k,
+					Meta:  gotMeta,
+					Value: valCopy,
+				}
+			case kvstore.KindList:
+				var items []kvstore.Item
+				err := eng.ScanListItems(k, 0, kvstore.NoMaxSeq, func(seq uint64, itemID string, val []byte) bool {
+					items = append(items, kvstore.Item{
+						ID:    itemID,
+						Seq:   seq,
+						Value: append([]byte(nil), val...),
+					})
+					return true
+				})
+				require.NoError(t, err)
+				dump.Lists[k] = kvListDump{
+					Meta:  m,
+					Items: items,
+				}
 			}
 		}
 	}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -427,12 +428,16 @@ func TestClockDeterminismNodeKVSweepTick(t *testing.T) {
 	defer func() { _ = sweepWAL.Close() }()
 	sweepCoord := wal.NewNodeWALCoordinator(sweepWAL, baseClk)
 
-	kvShard, err := OpenKVShard(KVShardConfig{
-		ShardID:        61,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, baseClk)
+	require.NoError(t, err)
+	defer func() { _ = memPool.Close() }()
+
+	kvShard, err := OpenKVGroup(KVGroupConfig{
+		GroupID:        61,
 		Clock:          baseClk,
 		WALCoord:       sweepCoord,
 		WAL:            sweepWAL,
-		Backend:        NewMemKVSnapshotter(nil),
+		MemDB:          memPool.DBForGroup(61),
 		CommitTracking: true,
 		StartFenced:    true,
 	})
@@ -488,7 +493,7 @@ func TestClockDeterminismNodeKVSweepTick(t *testing.T) {
 		cfg:   NodeConfig{NodeID: "n1", BootID: "b1", KVSweepBatchLimit: batchLimit},
 		clock: nodeClk,
 		replicas: map[uint32]*mountedShard{
-			61: {shardID: 61, kind: ShardKindKV, kv: kvShard, replica: rep},
+			61: {shardID: 61, kind: ShardKindKV, kvGroup: kvShard, replica: rep},
 		},
 	}
 	cursors := map[uint32][]byte{61: nil}
@@ -509,7 +514,7 @@ func TestClockDeterminismNodeKVSweepTick(t *testing.T) {
 		cfg:   NodeConfig{NodeID: "n1", BootID: "b1", KVSweepBatchLimit: batchLimit},
 		clock: nodeClk,
 		replicas: map[uint32]*mountedShard{
-			61: {shardID: 61, kind: ShardKindKV, kv: kvShard, replica: rep},
+			61: {shardID: 61, kind: ShardKindKV, kvGroup: kvShard, replica: rep},
 		},
 	}
 	nodeClk.enableStep(maxAdaptiveSweepTimePerShard)

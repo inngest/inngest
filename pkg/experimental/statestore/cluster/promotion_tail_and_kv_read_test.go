@@ -9,8 +9,6 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -256,29 +254,23 @@ func TestKVGetLargeReadSinglePebbleValueLoadOverTCP(t *testing.T) {
 	node.mu.RLock()
 	ms := node.replicas[kvShardID]
 	node.mu.RUnlock()
-	if ms == nil || ms.kv == nil {
-		t.Fatalf("KVShard %d not mounted", kvShardID)
+	if ms == nil || ms.kvGroup == nil {
+		t.Fatalf("KVGroup %d not mounted", kvShardID)
 	}
-	pebEng, ok := ms.kv.eng.(*kvpebble.Engine)
-	if !ok {
-		t.Fatalf("expected *kvpebble.Engine, got %T", ms.kv.eng)
+	if ms.kvGroup.IsMemBacked() {
+		t.Fatalf("expected pebblepool-backed KVGroup, got mem-backed")
 	}
 
 	// Wait for background apply to drain the overlay into Pebble.
 	drainDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(drainDeadline) {
-		var overlayBytes int64
-		_ = ms.kv.WithTable(func(tbl *kvengine.Table) error {
-			overlayBytes = tbl.OverlayBytes()
-			return nil
-		})
-		if overlayBytes == 0 {
+		if ms.kvGroup.OverlayBytes() == 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	beforeReads := pebEng.ValueReads()
+	beforeReads := ms.kvGroup.ValueReads()
 	meta, gotVal, err := client.KVGet(ctx, kBig)
 	if err != nil {
 		t.Fatalf("KVGet(128KiB): %v", err)
@@ -289,7 +281,7 @@ func TestKVGetLargeReadSinglePebbleValueLoadOverTCP(t *testing.T) {
 	if meta.ValueLen != uint32(len(payload)) {
 		t.Fatalf("meta.ValueLen = %d, want %d", meta.ValueLen, len(payload))
 	}
-	if delta := pebEng.ValueReads() - beforeReads; delta != 1 {
+	if delta := ms.kvGroup.ValueReads() - beforeReads; delta != 1 {
 		t.Fatalf("large KVGet over TCP performed %d Pebble value reads, want 1 (control-lane probe must not load value blob)", delta)
 	}
 }

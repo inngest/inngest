@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
@@ -1549,6 +1550,43 @@ func DecodeWrongShardError(b []byte) (WrongShardError, error) {
 		return e, err
 	}
 	if e.Reason, err = r.getString(); err != nil {
+		return e, err
+	}
+	if err := r.checkDone(); err != nil {
+		return e, err
+	}
+	return e, nil
+}
+
+// EncodePartitionMovedError encodes a PartitionMovedError to compact binary form.
+func EncodePartitionMovedError(e PartitionMovedError) []byte {
+	w := newBinWriter(24 + len(e.PrimaryAddr))
+	w.putUint64(uint64(e.PartitionID))
+	w.putUint32(e.OwnerGroupID)
+	w.putUint64(uint64(e.OwnershipEpoch))
+	w.putString(e.PrimaryAddr)
+	return w.buf
+}
+
+// DecodePartitionMovedError decodes a binary PartitionMovedError.
+func DecodePartitionMovedError(b []byte) (PartitionMovedError, error) {
+	r := newBinReader(b)
+	var e PartitionMovedError
+	var err error
+	pid, err := r.getUint64()
+	if err != nil {
+		return e, err
+	}
+	e.PartitionID = partition.PartitionID(pid)
+	if e.OwnerGroupID, err = r.getUint32(); err != nil {
+		return e, err
+	}
+	ep, err := r.getUint64()
+	if err != nil {
+		return e, err
+	}
+	e.OwnershipEpoch = partition.OwnershipEpoch(ep)
+	if e.PrimaryAddr, err = r.getString(); err != nil {
 		return e, err
 	}
 	if err := r.checkDone(); err != nil {

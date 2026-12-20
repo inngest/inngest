@@ -453,7 +453,7 @@ func checkWALBlockerFirst(t *testing.T, fast bool) {
 	pass := &Node{
 		clock: n.clock, walCoord: n.walCoord, dirtyTrackingEnabled: true,
 		replicas: map[uint32]*mountedShard{
-			kvID:    {shardID: kvID, kv: kv, store: observed},
+			kvID:    {shardID: kvID, kvGroup: kv, store: observed},
 			queueID: {shardID: queueID, queue: n.QueueShard(queueID)},
 		},
 	}
@@ -507,8 +507,8 @@ func TestNodeReclaimSharedWALFollowsMixedSegmentBlockers(t *testing.T) {
 	pass := &Node{
 		clock: n.clock, walCoord: n.walCoord, dirtyTrackingEnabled: true,
 		replicas: map[uint32]*mountedShard{
-			kvID:    {shardID: kvID, kv: n.KVShard(kvID)},
-			otherID: {shardID: otherID, kv: other, store: checkUnlink},
+			kvID:    {shardID: kvID, kvGroup: n.KVShard(kvID)},
+			otherID: {shardID: otherID, kvGroup: other, store: checkUnlink},
 			queueID: {shardID: queueID, queue: queue, store: checkBatch},
 		},
 	}

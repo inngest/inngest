@@ -477,7 +477,7 @@ func NewFollower(shardID uint32, store followerStore, clock sys.Clock) *Follower
 	switch store.(type) {
 	case *IdemStore:
 		kind = ShardKindIdem
-	case *KVShard:
+	case *KVShard, *KVGroup:
 		kind = ShardKindKV
 	}
 	stagedStore, _ := store.(stagedFollowerStore)

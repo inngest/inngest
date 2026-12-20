@@ -18,6 +18,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -2339,6 +2340,7 @@ func wrapReadObservingEngine(inner kvengine.Engine, s *KVShard) kvengine.Engine 
 	ls, hasLS := inner.(kvengine.ListSnapshotter)
 	lm, hasLM := inner.(kvengine.ListMetaScanner)
 	rs, hasRS := inner.(kvengine.RangeSnapshotter)
+	ps, hasPS := inner.(kvengine.PartitionSeqEngine)
 	const (
 		bitVG = 1 << iota
 		bitLS
@@ -2362,6 +2364,123 @@ func wrapReadObservingEngine(inner kvengine.Engine, s *KVShard) kvengine.Engine 
 	oLS := kvReadObservingLS{base, ls}
 	oLM := kvReadObservingLM{base, lm}
 	oRS := kvReadObservingRS{base, rs}
+	if hasPS {
+		oPS := kvReadObservingPS{base, ps}
+		switch mask {
+		case bitVG | bitLS | bitLM | bitRS:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingVG
+				kvReadObservingLS
+				kvReadObservingLM
+				kvReadObservingRS
+				kvReadObservingPS
+			}{base, oVG, oLS, oLM, oRS, oPS}
+		case bitVG | bitLS | bitLM:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingVG
+				kvReadObservingLS
+				kvReadObservingLM
+				kvReadObservingPS
+			}{base, oVG, oLS, oLM, oPS}
+		case bitVG | bitLS | bitRS:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingVG
+				kvReadObservingLS
+				kvReadObservingRS
+				kvReadObservingPS
+			}{base, oVG, oLS, oRS, oPS}
+		case bitVG | bitLM | bitRS:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingVG
+				kvReadObservingLM
+				kvReadObservingRS
+				kvReadObservingPS
+			}{base, oVG, oLM, oRS, oPS}
+		case bitLS | bitLM | bitRS:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingLS
+				kvReadObservingLM
+				kvReadObservingRS
+				kvReadObservingPS
+			}{base, oLS, oLM, oRS, oPS}
+		case bitVG | bitLS:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingVG
+				kvReadObservingLS
+				kvReadObservingPS
+			}{base, oVG, oLS, oPS}
+		case bitVG | bitLM:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingVG
+				kvReadObservingLM
+				kvReadObservingPS
+			}{base, oVG, oLM, oPS}
+		case bitVG | bitRS:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingVG
+				kvReadObservingRS
+				kvReadObservingPS
+			}{base, oVG, oRS, oPS}
+		case bitLS | bitLM:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingLS
+				kvReadObservingLM
+				kvReadObservingPS
+			}{base, oLS, oLM, oPS}
+		case bitLS | bitRS:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingLS
+				kvReadObservingRS
+				kvReadObservingPS
+			}{base, oLS, oRS, oPS}
+		case bitLM | bitRS:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingLM
+				kvReadObservingRS
+				kvReadObservingPS
+			}{base, oLM, oRS, oPS}
+		case bitVG:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingVG
+				kvReadObservingPS
+			}{base, oVG, oPS}
+		case bitLS:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingLS
+				kvReadObservingPS
+			}{base, oLS, oPS}
+		case bitLM:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingLM
+				kvReadObservingPS
+			}{base, oLM, oPS}
+		case bitRS:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingRS
+				kvReadObservingPS
+			}{base, oRS, oPS}
+		default:
+			return struct {
+				*kvReadObservingEngine
+				kvReadObservingPS
+			}{base, oPS}
+		}
+	}
 	switch mask {
 	case bitVG | bitLS | bitLM | bitRS:
 		return struct {
@@ -2475,6 +2594,23 @@ func (e *kvReadObservingEngine) Apply(muts []kvengine.Mutation, lsn uint64) erro
 }
 
 func (e *kvReadObservingEngine) AppliedLSN() uint64 { return e.inner.AppliedLSN() }
+
+type kvReadObservingPS struct {
+	base *kvReadObservingEngine
+	ps   kvengine.PartitionSeqEngine
+}
+
+func (e kvReadObservingPS) AppliedPartitionSeq() partition.PartitionSeq {
+	return e.ps.AppliedPartitionSeq()
+}
+
+func (e kvReadObservingPS) ApplyWithPartitionSeq(muts []kvengine.Mutation, groupLSN uint64, partSeq partition.PartitionSeq) error {
+	err := e.ps.ApplyWithPartitionSeq(muts, groupLSN, partSeq)
+	if err != nil && e.base.shard.rt != nil {
+		e.base.shard.rt.RecordEngineOpError(err)
+	}
+	return err
+}
 
 func (e *kvReadObservingEngine) Flush() (uint64, error) {
 	lsn, err := e.inner.Flush()

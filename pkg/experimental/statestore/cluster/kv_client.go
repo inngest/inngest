@@ -9,6 +9,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
@@ -56,11 +57,31 @@ func (c *Client) callKV(
 		var (
 			routeMissing bool
 			retryReason  string
+			routedPartID partition.PartitionID
+			routedEpoch  partition.OwnershipEpoch
 		)
 		route := func(tbl *Table) (ShardRow, bool) {
+			if part, sr, ok := tbl.RouteKVKeyPartition(k); ok {
+				routeMissing = false
+				routedPartID = part.PartitionID
+				routedEpoch = part.OwnershipEpoch
+				return sr, true
+			}
 			sr, ok := tbl.RouteKVKey(k)
 			routeMissing = !ok
+			if ok {
+				routedPartID = defaultKVPartitionIDForGroup(sr.ShardID)
+				routedEpoch = 1
+			} else {
+				routedPartID = 0
+				routedEpoch = 0
+			}
 			return sr, ok
+		}
+		wrappedBuild := func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			hdr.PartitionID = routedPartID
+			hdr.OwnershipEpoch = routedEpoch
+			return buildPayload(dst, hdr)
 		}
 		wrappedDecodeErr := func(respBytes []byte) (error, error) {
 			wErr, decErr := decodeErr(respBytes)
@@ -78,7 +99,7 @@ func (c *Client) callKV(
 			}
 			return wErr, decErr
 		}
-		_, err := c.routeAndCallWithPolicy(ctx, route, msgID, buildPayload, forceBulk, idempotent, wrappedDecodeErr)
+		_, err := c.routeAndCallWithPolicy(ctx, route, msgID, wrappedBuild, forceBulk, idempotent, wrappedDecodeErr)
 		if err != nil {
 			if errors.Is(err, ErrWrongShard) && routeMissing {
 				return ErrShardNotFound

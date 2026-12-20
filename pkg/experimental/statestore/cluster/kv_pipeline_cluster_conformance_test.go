@@ -19,7 +19,9 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpool"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -186,7 +188,7 @@ func (r *kvClusterTraceRecorder) sink(ev TraceEvent) {
 	if nodeID == "" {
 		return
 	}
-	sh, _ := ev.State["kv_shard"].(*KVShard)
+	sh, _ := ev.State["kv_group"].(*KVGroup)
 	if sh == nil {
 		return
 	}
@@ -238,7 +240,7 @@ func (r *kvClusterTraceRecorder) snapshotNode(nodeID string) {
 }
 
 func (r *kvClusterTraceRecorder) readDurableEngLocked(nodeID string) (kvSpecEng, bool) {
-	disk := r.sc.disks[nodeID]
+	disk := r.sc.disk(nodeID)
 	if disk == nil {
 		return kvEmptyEng(), false
 	}
@@ -247,19 +249,51 @@ func (r *kvClusterTraceRecorder) readDurableEngLocked(nodeID string) (kvSpecEng,
 		if kvFS == nil {
 			return kvEmptyEng(), true
 		}
-		blob, found, err := loadMemSnapFile(kvFS)
+		blob, found, err := loadKVGroupMemSnapFile(kvFS)
 		if err != nil {
 			return kvEmptyEng(), false
 		}
 		if !found {
 			return kvEmptyEng(), true
 		}
-		eng, err := decodeMemEngineSnapshot(blob)
+		man, blobs, err := decodeKVGroupMemSnap(blob)
 		if err != nil {
 			return kvEmptyEng(), false
 		}
-		defer func() { _ = eng.Close() }()
-		return r.readEngState(eng)
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
+		if err != nil {
+			return kvEmptyEng(), false
+		}
+		defer func() { _ = mp.Close() }()
+		db := mp.DBForGroup(r.shardID)
+		for _, pr := range man.Parts {
+			it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+			if _, err := pebblepool.ImportMemPartition(context.Background(), db, r.shardID, pr.PartID, pr.Meta, it); err != nil {
+				return kvEmptyEng(), false
+			}
+		}
+		res := kvSpecEng{Marker: int(man.SnapLSN)}
+		for _, pr := range man.Parts {
+			h, err := db.OpenPartition(r.shardID, pr.PartID)
+			if err != nil {
+				continue
+			}
+			eng, err := kvpool.NewMem(h)
+			if err != nil {
+				_ = h.Close()
+				return kvEmptyEng(), false
+			}
+			st, ok := r.readEngState(eng)
+			_ = eng.Close()
+			if !ok {
+				return kvEmptyEng(), false
+			}
+			if st.Entry.Present {
+				res.Entry = st.Entry
+				break
+			}
+		}
+		return res, true
 	}
 
 	pfs := disk.currentPebbleFS()
@@ -268,24 +302,86 @@ func (r *kvClusterTraceRecorder) readDurableEngLocked(nodeID string) (kvSpecEng,
 		return kvEmptyEng(), false
 	}
 	cloneFS := memFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
-	kvDir := fmt.Sprintf("shard-%d/kv", r.shardID)
-	names, err := cloneFS.List(kvDir)
+	poolDir := "kvpool"
+	names, err := cloneFS.List(poolDir)
 	if errors.Is(err, os.ErrNotExist) || len(names) == 0 {
 		return kvEmptyEng(), true
 	}
 	if err != nil {
 		return kvEmptyEng(), false
 	}
-	eng, err := kvpebble.Open(kvpebble.Options{
-		Dir:           kvDir,
+	pool, err := pebblepool.Open(pebblepool.PoolConfig{
+		Dir:           poolDir,
 		FS:            cloneFS,
+		Class:         pebblepool.ClassKV,
+		NumDBs:        1,
 		MemTableBytes: 256 << 10,
 	})
 	if err != nil {
 		return kvEmptyEng(), false
 	}
-	defer func() { _ = eng.Close() }()
-	return r.readEngState(eng)
+	defer func() { _ = pool.Close() }()
+	db := pool.DBForGroup(r.shardID)
+	gm, hasGM, err := db.ReadGroupMeta(r.shardID)
+	if err != nil {
+		return kvEmptyEng(), false
+	}
+	var marker int
+	if hasGM {
+		marker = int(gm.AppliedGroupLSN)
+	}
+	res := kvSpecEng{Marker: marker}
+	entries, err := db.ListPartitions(r.shardID)
+	if err != nil {
+		return kvEmptyEng(), false
+	}
+	for _, ent := range entries {
+		h, err := db.OpenPartition(r.shardID, ent.PartitionID)
+		if err != nil {
+			continue
+		}
+		eng, err := kvpool.New(h)
+		if err != nil {
+			_ = h.Close()
+			return kvEmptyEng(), false
+		}
+		st, ok := r.readEngState(eng)
+		_ = eng.Close()
+		if !ok {
+			return kvEmptyEng(), false
+		}
+		if st.Marker > res.Marker {
+			res.Marker = st.Marker
+		}
+		if st.Entry.Present {
+			res.Entry = st.Entry
+		}
+	}
+	return res, true
+}
+
+func (r *kvClusterTraceRecorder) readGroupEngState(sh *KVGroup) (kvSpecEng, bool) {
+	if sh == nil {
+		return kvEmptyEng(), true
+	}
+	res := kvSpecEng{Marker: int(sh.EngineAppliedLSN())}
+	for _, part := range sh.sortedPartitionsSnapshot() {
+		if part == nil || part.rawEng == nil {
+			continue
+		}
+		st, ok := r.readEngState(part.rawEng)
+		if !ok {
+			return kvEmptyEng(), false
+		}
+		if st.Marker > res.Marker {
+			res.Marker = st.Marker
+		}
+		if st.Entry.Present {
+			res.Entry = st.Entry
+			break
+		}
+	}
+	return res, true
 }
 
 func (r *kvClusterTraceRecorder) readEngState(eng kvengine.Engine) (kvSpecEng, bool) {
@@ -347,11 +443,33 @@ func kvDecodeExpSafe(expiresAtMS, baseMS int64) (int, error) {
 	return int(diff / kvConformExpUnitMS), nil
 }
 
+func decodeKVWALRecordPayload(rec wal.Record) ([]byte, bool, error) {
+	switch rec.Type {
+	case wal.RecKVOp:
+		return rec.Payload, true, nil
+	case wal.RecPartitionBatch:
+		env, err := partition.DecodeEnvelope(rec.Payload, true)
+		if err != nil {
+			return nil, false, err
+		}
+		if isKVPartControlPayload(env.Payload) {
+			return nil, false, nil
+		}
+		return env.Payload, true, nil
+	default:
+		return nil, false, nil
+	}
+}
+
 func (r *kvClusterTraceRecorder) decodeWALRecord(rec wal.Record) (kvSpecRec, error) {
-	if rec.Type != wal.RecKVOp {
+	payload, ok, err := decodeKVWALRecordPayload(rec)
+	if err != nil {
+		return kvSpecRec{}, err
+	}
+	if !ok {
 		return kvSpecRec{Op: "Other"}, nil
 	}
-	muts, err := kvengine.DecodeMutations(nil, rec.Payload)
+	muts, err := kvengine.DecodeMutations(nil, payload)
 	if err != nil {
 		return kvSpecRec{}, err
 	}
@@ -483,7 +601,7 @@ func (r *kvClusterTraceRecorder) clusterQuorumCommitLocked() int {
 func (r *kvClusterTraceRecorder) captureLocked(
 	tr *kvNodePipelineTrace,
 	nodeID string,
-	sh *KVShard,
+	sh *KVGroup,
 	ev TraceEvent,
 ) {
 	if sh.rt != nil && sh.rt.Closed() {
@@ -500,7 +618,7 @@ func (r *kvClusterTraceRecorder) captureLocked(
 	// contains only the fields that BeginInstall sets, as observeBeginInstall
 	// does in kv_pipeline_conformance_test.go.
 	if sh.rt != nil && sh.rt.Installing() {
-		marked, err := sh.backend.HasInstallMarker()
+		marked, err := sh.HasInstallMarker()
 		if err != nil {
 			return
 		}
@@ -526,8 +644,7 @@ func (r *kvClusterTraceRecorder) captureLocked(
 		return
 	}
 
-	eng := sh.engAdapter.rawEngine()
-	engMem, ok := r.readEngState(eng)
+	engMem, ok := r.readGroupEngState(sh)
 	if !ok {
 		return
 	}
@@ -540,7 +657,7 @@ func (r *kvClusterTraceRecorder) captureLocked(
 	}
 	fenced := sh.IsFenced()
 	needsCatchup := sh.NeedsCatchup()
-	marked, err := sh.backend.HasInstallMarker()
+	marked, err := sh.HasInstallMarker()
 	if err != nil {
 		return
 	}
@@ -603,8 +720,8 @@ func (r *kvClusterTraceRecorder) captureLocked(
 		overlayKnown bool
 		overlayMap   map[int]kvSpecRec
 	)
-	if tbl := sh.Table(); tbl != nil {
-		ovBytes := tbl.OverlayBytes()
+	{
+		ovBytes := sh.OverlayBytes()
 		switch {
 		case ovBytes == 0 && engMem.Marker == len(walRecs):
 			overlayKnown = true
@@ -754,6 +871,7 @@ func kvPipelineConformArgs(t *testing.T, tracePath string, maxLSN, hidden int) [
 	return []string{
 		"-stutter",
 		"-hidden", fmt.Sprint(hidden),
+		"-limit", "500000",
 		"-config", cfgPath,
 		"-trace", tracePath,
 		specPath,
@@ -789,7 +907,7 @@ func requireKVPipelineRejectedDynamic(t *testing.T, everystateBin, name string, 
 // kvReadyForReclaim checks both applied LSNs.  the engine advances before
 // the apply trace returns.  reclaim uses the runtime LSN, which advances
 // after the trace returns.
-func kvReadyForReclaim(kv *KVShard, target uint64) bool {
+func kvReadyForReclaim(kv *KVGroup, target uint64) bool {
 	return kv != nil && kv.CommittedLSN() >= target && kv.AppliedLSN() >= target &&
 		kv.EngineAppliedLSN() >= target && !kv.HasPendingApply()
 }
@@ -944,7 +1062,7 @@ func TestKVPipelineClusterEverystateConform(t *testing.T) {
 				ExpiresAtMS: baseMS + kvEncodeTTL(2).Milliseconds(),
 			})
 			require.NoError(t, err)
-			require.Equal(t, uint64(2), m2.Version)
+			require.Equal(t, uint64(1), m2.Version)
 			waitDrained(2, "LSN 2 applied via live persist loop")
 
 			// LSN 3: Extend(trackedKey)
@@ -1144,7 +1262,7 @@ func TestKVPipelineClusterEverystateConform(t *testing.T) {
 				ExpiresAtMS: baseMS + kvEncodeTTL(2).Milliseconds(),
 			})
 			require.NoError(t, err)
-			require.Equal(t, uint64(2), m2.Version)
+			require.Equal(t, uint64(1), m2.Version)
 			kvClusterWaitUntil(t, 10*time.Second, "LSN 2 applied on all 3 nodes", func() bool {
 				simClk.Advance(10 * time.Millisecond)
 				for _, nid := range sc.nodeOrder {
@@ -1171,7 +1289,7 @@ func TestKVPipelineClusterEverystateConform(t *testing.T) {
 			uncommDone := make(chan struct{})
 			go func() {
 				defer close(uncommDone)
-				_, _ = sc.node(p0).KVShard(kvSID).Table().Set(wCtx, kvstore.SetReq{
+				_, _ = sc.node(p0).KVShard(kvSID).TableForKey(sc.coord.Table(), trackedKey).Set(wCtx, kvstore.SetReq{
 					Key:         trackedKey,
 					Value:       kvEncodeVal(3, ""),
 					ExpiresAtMS: baseMS + kvEncodeTTL(3).Milliseconds(),

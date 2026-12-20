@@ -536,6 +536,9 @@ func (d *DB) commitActivationBatch(
 		return false, fmt.Errorf("%w: existing epoch=%d > incoming epoch=%d for group=%d part=%d",
 			ErrStaleEpoch, existing.OwnershipEpoch, outMeta.OwnershipEpoch, groupID, partID)
 	}
+	if found && existing.ReclaimedBelowEpoch > outMeta.ReclaimedBelowEpoch {
+		outMeta.ReclaimedBelowEpoch = existing.ReclaimedBelowEpoch
+	}
 	var oldInc uint64
 	if hasLive && existing.Incarnation != dstInc {
 		oldInc = existing.Incarnation

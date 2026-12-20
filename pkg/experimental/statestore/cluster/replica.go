@@ -257,7 +257,7 @@ func (c ReplicaConfig) withDefaults() ReplicaConfig {
 			c.Kind = ShardKindIdem
 		case c.Store != nil:
 			switch c.Store.(type) {
-			case *KVShard:
+			case *KVShard, *KVGroup:
 				c.Kind = ShardKindKV
 			case *QueueShard:
 				c.Kind = ShardKindQueue

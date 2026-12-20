@@ -3,6 +3,7 @@ package pebblepool
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -459,6 +460,14 @@ func (d *MemDB) readPartMetaLocked(groupID uint32, partID partition.PartitionID)
 }
 
 func (d *MemDB) ListPartitions(groupID uint32) ([]PartitionEntry, error) {
+	return d.listPartitions(groupID, false)
+}
+
+func (d *MemDB) ListAllPartitions(groupID uint32) ([]PartitionEntry, error) {
+	return d.listPartitions(groupID, true)
+}
+
+func (d *MemDB) listPartitions(groupID uint32, includeDeleted bool) ([]PartitionEntry, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if d.closed {
@@ -481,7 +490,7 @@ func (d *MemDB) ListPartitions(groupID uint32) ([]PartitionEntry, error) {
 		if err != nil {
 			return nil, err
 		}
-		if m.State == StateDeleted {
+		if !includeDeleted && m.State == StateDeleted {
 			continue
 		}
 		out = append(out, PartitionEntry{GroupID: gid, PartitionID: pid, Meta: m})
@@ -595,6 +604,10 @@ func (d *MemDB) createPartitionLocked(groupID uint32, partID partition.Partition
 	if d.nextIncarnation >= math.MaxUint64-1 {
 		return nil, ErrIncarnationExhaust
 	}
+	existing, found, err := d.readPartMetaLocked(groupID, partID)
+	if err != nil {
+		return nil, err
+	}
 	inc := d.nextIncarnation + 1
 	d.nextIncarnation = inc
 	meta := PartitionMeta{
@@ -602,6 +615,9 @@ func (d *MemDB) createPartitionLocked(groupID uint32, partID partition.Partition
 		State:          StateActive,
 		Incarnation:    inc,
 		OwnershipEpoch: epoch,
+	}
+	if found && existing.ReclaimedBelowEpoch > meta.ReclaimedBelowEpoch {
+		meta.ReclaimedBelowEpoch = existing.ReclaimedBelowEpoch
 	}
 	var cBuf [counterValLen]byte
 	var mkBuf [PartMetaKeyLen]byte
@@ -613,6 +629,97 @@ func (d *MemDB) createPartitionLocked(groupID uint32, partID partition.Partition
 	d.live[string(counterKey)] = slices.Clone(encodeCounterVal(&cBuf, inc))
 	d.live[string(EncodePartMetaKey(&mkBuf, groupID, partID))] = slices.Clone(mv)
 	return newMemPartitionHandle(d, groupID, partID, meta)
+}
+
+// RecordPartitionTombstone mirrors DB.RecordPartitionTombstone on MemDB.
+func (d *MemDB) RecordPartitionTombstone(_ context.Context, groupID uint32, partID partition.PartitionID, reclaimedBelowEpoch uint64) error {
+	if !partID.Valid() {
+		return partition.ErrInvalidPartitionID
+	}
+	if reclaimedBelowEpoch == 0 {
+		return nil
+	}
+	d.incMu.Lock()
+	defer d.incMu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return ErrClosed
+	}
+	existing, found, err := d.readPartMetaLocked(groupID, partID)
+	if err != nil {
+		return err
+	}
+	var (
+		meta        PartitionMeta
+		bumpCounter bool
+		inc         uint64
+	)
+	if found {
+		if existing.ReclaimedBelowEpoch >= reclaimedBelowEpoch {
+			return nil
+		}
+		meta = existing
+		meta.Version = PartitionMetaVersion
+		meta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+	} else {
+		if d.nextIncarnation >= math.MaxUint64-1 {
+			return ErrIncarnationExhaust
+		}
+		inc = d.nextIncarnation + 1
+		d.nextIncarnation = inc
+		bumpCounter = true
+		meta = PartitionMeta{
+			Version:             PartitionMetaVersion,
+			State:               StateDeleted,
+			Incarnation:         inc,
+			ReclaimedBelowEpoch: reclaimedBelowEpoch,
+		}
+	}
+	var mkBuf [PartMetaKeyLen]byte
+	var mvBuf [partMetaValLen]byte
+	mv, err := EncodePartMeta(&mvBuf, meta)
+	if err != nil {
+		return err
+	}
+	if bumpCounter {
+		var cBuf [counterValLen]byte
+		d.live[string(counterKey)] = slices.Clone(encodeCounterVal(&cBuf, inc))
+	}
+	d.live[string(EncodePartMetaKey(&mkBuf, groupID, partID))] = slices.Clone(mv)
+	return nil
+}
+
+// ClearGroupTombstones mirrors DB.ClearGroupTombstones on MemDB.
+func (d *MemDB) ClearGroupTombstones(_ context.Context, groupID uint32) error {
+	d.incMu.Lock()
+	defer d.incMu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return ErrClosed
+	}
+	for k, v := range d.live {
+		kb := []byte(k)
+		if len(kb) != PartMetaKeyLen || kb[0] != nsPartMeta {
+			continue
+		}
+		gid, _, err := DecodePartMetaKey(kb)
+		if err != nil {
+			return err
+		}
+		if gid != groupID {
+			continue
+		}
+		m, err := DecodePartMeta(v)
+		if err != nil {
+			return err
+		}
+		if m.State == StateDeleted {
+			delete(d.live, k)
+		}
+	}
+	return nil
 }
 
 func (d *MemDB) pinLocked(partID partition.PartitionID, inc uint64) {
@@ -1189,6 +1296,11 @@ func (s *MemPartitionSnapshot) Close() error {
 }
 
 func (h *MemPartitionHandle) HideAndScheduleReclaim(ctx context.Context) error {
+	return h.HideAndScheduleReclaimWithMeta(ctx, 0, 0)
+}
+
+// HideAndScheduleReclaimWithMeta mirrors PartitionHandle.HideAndScheduleReclaimWithMeta.
+func (h *MemPartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context, reclaimedBelowEpoch uint64, groupAppliedLSN uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1273,6 +1385,15 @@ func (h *MemPartitionHandle) HideAndScheduleReclaim(ctx context.Context) error {
 
 		deletedMeta.Version = PartitionMetaVersion
 		deletedMeta.State = StateDeleted
+		if reclaimedBelowEpoch > deletedMeta.ReclaimedBelowEpoch {
+			deletedMeta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+		}
+		if persisted.ReclaimedBelowEpoch > deletedMeta.ReclaimedBelowEpoch {
+			deletedMeta.ReclaimedBelowEpoch = persisted.ReclaimedBelowEpoch
+		}
+		if groupAppliedLSN > deletedMeta.AppliedGroupLSN {
+			deletedMeta.AppliedGroupLSN = groupAppliedLSN
+		}
 
 		var mkBuf [PartMetaKeyLen]byte
 		var mvBuf [partMetaValLen]byte
@@ -1302,6 +1423,20 @@ func (h *MemPartitionHandle) HideAndScheduleReclaim(ctx context.Context) error {
 		}
 		h.db.live[string(EncodePartMetaKey(&mkBuf, h.groupID, h.partID))] = slices.Clone(mv)
 		h.db.live[string(rk)] = slices.Clone(encodeReclaimVal(&rvBuf, ReclaimReasonRetired, h.db.clock.Now().UnixNano()))
+		if groupAppliedLSN > 0 {
+			var gkBuf [GroupMetaKeyLen]byte
+			var gvBuf [groupMetaValLen]byte
+			gKey := string(EncodeGroupMetaKey(&gkBuf, h.groupID))
+			var curGLSN uint64
+			if raw, ok := h.db.live[gKey]; ok {
+				if gm, gErr := DecodeGroupMeta(raw); gErr == nil {
+					curGLSN = gm.AppliedGroupLSN
+				}
+			}
+			if groupAppliedLSN > curGLSN {
+				h.db.live[gKey] = slices.Clone(EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}))
+			}
+		}
 		h.db.mu.Unlock()
 
 		applied = true
@@ -1325,6 +1460,122 @@ func (h *MemPartitionHandle) HideAndScheduleReclaim(ctx context.Context) error {
 	h.db.logicalHides.Add(1)
 	h.db.lastLogicalHideNS.Store(durNS)
 	return nil
+}
+
+// MemDurablePartitionExport holds one partition's metadata and sorted logical
+// KV pairs exported atomically from MemDB's durable snapshot.
+type MemDurablePartitionExport struct {
+	PartitionID partition.PartitionID
+	Meta        PartitionMeta
+	Entries     []Entry
+}
+
+// ExportMemGroupDurable exports GroupMeta and all non-deleted partitions (plus
+// deleted tombstones in deletedMetas) for groupID from a single atomic read of
+// d.durable under d.mu.RLock(), preventing torn cross-partition snapshots.
+func (d *MemDB) ExportMemGroupDurable(ctx context.Context, groupID uint32) (GroupMeta, []MemDurablePartitionExport, []PartitionEntry, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return GroupMeta{}, nil, nil, err
+		}
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		return GroupMeta{}, nil, nil, ErrClosed
+	}
+
+	var gm GroupMeta
+	var gkBuf [GroupMetaKeyLen]byte
+	if raw, ok := d.durable[string(EncodeGroupMetaKey(&gkBuf, groupID))]; ok {
+		decoded, err := DecodeGroupMeta(raw)
+		if err != nil {
+			return GroupMeta{}, nil, nil, err
+		}
+		gm = decoded
+	}
+
+	var (
+		active  []MemDurablePartitionExport
+		deleted []PartitionEntry
+	)
+	for k, v := range d.durable {
+		kb := []byte(k)
+		if len(kb) != PartMetaKeyLen || kb[0] != nsPartMeta {
+			continue
+		}
+		gid, pid, err := DecodePartMetaKey(kb)
+		if err != nil {
+			return GroupMeta{}, nil, nil, err
+		}
+		if gid != groupID {
+			continue
+		}
+		m, err := DecodePartMeta(v)
+		if err != nil {
+			return GroupMeta{}, nil, nil, err
+		}
+		if m.State == StateDeleted {
+			deleted = append(deleted, PartitionEntry{GroupID: gid, PartitionID: pid, Meta: m})
+			continue
+		}
+		active = append(active, MemDurablePartitionExport{
+			PartitionID: pid,
+			Meta:        m,
+		})
+	}
+	slices.SortFunc(active, func(a, b MemDurablePartitionExport) int {
+		if a.PartitionID < b.PartitionID {
+			return -1
+		}
+		if a.PartitionID > b.PartitionID {
+			return 1
+		}
+		return 0
+	})
+	slices.SortFunc(deleted, func(a, b PartitionEntry) int {
+		if a.PartitionID < b.PartitionID {
+			return -1
+		}
+		if a.PartitionID > b.PartitionID {
+			return 1
+		}
+		return 0
+	})
+
+	type partLookup struct {
+		idx int
+		inc uint64
+	}
+	byPart := make(map[partition.PartitionID]partLookup, len(active))
+	for i := range active {
+		byPart[active[i].PartitionID] = partLookup{idx: i, inc: active[i].Meta.Incarnation}
+	}
+
+	for k, v := range d.durable {
+		if len(k) < DataPrefixLen || k[0] != nsData {
+			continue
+		}
+		pid := partition.PartitionID(binary.BigEndian.Uint64([]byte(k[1:9])))
+		pl, ok := byPart[pid]
+		if !ok {
+			continue
+		}
+		inc := binary.BigEndian.Uint64([]byte(k[9:17]))
+		if inc != pl.inc {
+			continue
+		}
+		active[pl.idx].Entries = append(active[pl.idx].Entries, Entry{
+			Key:   []byte(k[DataPrefixLen:]),
+			Value: slices.Clone(v),
+		})
+	}
+	for i := range active {
+		slices.SortFunc(active[i].Entries, func(a, b Entry) int {
+			return bytes.Compare(a.Key, b.Key)
+		})
+	}
+	return gm, active, deleted, nil
 }
 
 // ExportMemPartition mirrors ExportPartition on MemPartitionHandle.
@@ -1530,10 +1781,7 @@ func ImportMemPartitionWithOptions(
 
 	var mkBuf [PartMetaKeyLen]byte
 	var mvBuf [partMetaValLen]byte
-	mv, err := EncodePartMeta(&mvBuf, outMeta)
-	if err != nil {
-		return ImportStats{}, err
-	}
+	var mv []byte
 
 	retiredOld := false
 	if err := func() error {
@@ -1564,6 +1812,13 @@ func ImportMemPartitionWithOptions(
 		if hasLive && existing.OwnershipEpoch > outMeta.OwnershipEpoch {
 			return fmt.Errorf("%w: existing epoch=%d > incoming epoch=%d for group=%d part=%d",
 				ErrStaleEpoch, existing.OwnershipEpoch, outMeta.OwnershipEpoch, groupID, partID)
+		}
+		if found && existing.ReclaimedBelowEpoch > outMeta.ReclaimedBelowEpoch {
+			outMeta.ReclaimedBelowEpoch = existing.ReclaimedBelowEpoch
+		}
+		mv, err = EncodePartMeta(&mvBuf, outMeta)
+		if err != nil {
+			return err
 		}
 
 		var oldInc uint64

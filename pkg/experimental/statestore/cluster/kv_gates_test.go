@@ -21,6 +21,8 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpool"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -172,10 +174,14 @@ func evalKVWALPrefix(t *testing.T, w *wal.WAL, shardID uint32, trackedKey kvstor
 		present bool
 	)
 	err := w.ReplayShardRange(shardID, 1, uptoLSN, func(rec wal.Record) error {
-		if rec.Type != wal.RecKVOp {
+		payload, ok, decErr := decodeKVWALRecordPayload(rec)
+		if decErr != nil {
+			return decErr
+		}
+		if !ok {
 			return nil
 		}
-		muts, decErr := kvengine.DecodeMutations(nil, rec.Payload)
+		muts, decErr := kvengine.DecodeMutations(nil, payload)
 		if decErr != nil {
 			return decErr
 		}
@@ -1502,14 +1508,20 @@ func (sc *kvSimCluster) restartNode(id string) {
 	require.NoError(sc.t, sc.createAndStartNode(id, bootID), "restart node %s", id)
 }
 
+func (sc *kvSimCluster) disk(id string) *kvGateNodeDisk {
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+	return sc.disks[id]
+}
+
 func (sc *kvSimCluster) wipeNodeDisk(id string) {
 	sc.t.Helper()
 	idx := slices.Index(sc.nodeOrder, id)
 	require.GreaterOrEqual(sc.t, idx, 0, "unknown node %s", id)
 	sc.mu.Lock()
 	seq := sc.bootSeq[id] + 1
-	sc.mu.Unlock()
 	sc.disks[id] = newKVGateNodeDiskWithPebble(sc.opts.seed+uint64(seq*7919)+uint64((idx+1)*1000), sc.opts.usePebble)
+	sc.mu.Unlock()
 }
 
 func (sc *kvSimCluster) assertZeroTailOverflows(t *testing.T) {
@@ -3059,6 +3071,64 @@ func initKVConformObs() kvPipelineObs {
 	}
 }
 
+func readKVGroupSpecEng(t *testing.T, sh *KVGroup, trackedKey kvstore.Key, baseMS int64) kvSpecEng {
+	t.Helper()
+	res := kvSpecEng{Marker: int(sh.EngineAppliedLSN())}
+	for _, part := range sh.sortedPartitionsSnapshot() {
+		if part == nil || part.rawEng == nil {
+			continue
+		}
+		st := readKVSpecEng(t, part.rawEng, trackedKey, baseMS)
+		if st.Marker > res.Marker {
+			res.Marker = st.Marker
+		}
+		if st.Entry.Present {
+			res.Entry = st.Entry
+			break
+		}
+	}
+	return res
+}
+
+func readKVGroupDurableMemSpecEng(t *testing.T, kvFS *sim.SimFS, groupID uint32, trackedKey kvstore.Key, baseMS int64) kvSpecEng {
+	t.Helper()
+	if kvFS == nil {
+		return kvEmptyEng()
+	}
+	blob, found, err := loadKVGroupMemSnapFile(kvFS)
+	require.NoError(t, err)
+	if !found {
+		return kvEmptyEng()
+	}
+	man, blobs, err := decodeKVGroupMemSnap(blob)
+	require.NoError(t, err)
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
+	require.NoError(t, err)
+	defer func() { _ = mp.Close() }()
+	db := mp.DBForGroup(groupID)
+	for _, pr := range man.Parts {
+		it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+		_, err := pebblepool.ImportMemPartition(context.Background(), db, groupID, pr.PartID, pr.Meta, it)
+		require.NoError(t, err)
+	}
+	res := kvSpecEng{Marker: int(man.SnapLSN)}
+	for _, pr := range man.Parts {
+		h, err := db.OpenPartition(groupID, pr.PartID)
+		if err != nil {
+			continue
+		}
+		eng, err := kvpool.NewMem(h)
+		require.NoError(t, err)
+		st := readKVSpecEng(t, eng, trackedKey, baseMS)
+		_ = eng.Close()
+		if st.Entry.Present {
+			res.Entry = st.Entry
+			break
+		}
+	}
+	return res
+}
+
 func observeClusterKVShard(
 	t *testing.T,
 	ctx context.Context,
@@ -3080,11 +3150,10 @@ func observeClusterKVShard(
 	fenced := sh.IsFenced()
 	lastLSN := int(sh.rt.StagedLSN())
 
-	eng := sh.engAdapter.rawEngine()
-	engMem := readKVSpecEng(t, eng, rec.trackedKey, rec.baseMS)
-	engDisk := readKVSpecDurableEng(t, &kvBackendHarness{kind: kvBackendMem, simFS: kvFS}, rec.trackedKey, rec.baseMS)
+	engMem := readKVGroupSpecEng(t, sh, rec.trackedKey, rec.baseMS)
+	engDisk := readKVGroupDurableMemSpecEng(t, kvFS, shardID, rec.trackedKey, rec.baseMS)
 
-	marked, err := sh.backend.HasInstallMarker()
+	marked, err := sh.HasInstallMarker()
 	require.NoError(t, err)
 	needsCatchup := sh.NeedsCatchup()
 
@@ -3107,7 +3176,7 @@ func observeClusterKVShard(
 		st["installPhase"] = "none"
 	}
 
-	overlayBytes := sh.Table().OverlayBytes()
+	overlayBytes := sh.OverlayBytes()
 	switch {
 	case overlayBytes > 0:
 		overlay := kvEmptyOverlay()
@@ -3130,7 +3199,9 @@ func observeClusterKVShard(
 	// Cross-check live primary/follower table reads when usable and fully committed.
 	if !fenced && !needsCatchup && commitLSN == len(walRecs) && engMem.Marker == len(walRecs) {
 		wantVisible := kvEvalVisible(engMem.Entry, kvEmptyOverlay())
-		gotMeta, gotVal, gErr := sh.Table().Get(ctx, rec.trackedKey, nil)
+		kvTbl := sh.TableForKey(n.currentTable(), rec.trackedKey)
+		require.NotNil(t, kvTbl)
+		gotMeta, gotVal, gErr := kvTbl.Get(ctx, rec.trackedKey, nil)
 		if !wantVisible.Present {
 			require.ErrorIs(t, gErr, kvstore.ErrNotFound)
 		} else {

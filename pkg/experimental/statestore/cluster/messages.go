@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -214,6 +215,9 @@ var (
 	// ErrTransferInProgress is returned when a primary transfer is requested
 	// for a shard that already has an active planned leadership transfer.
 	ErrTransferInProgress = errors.New("cluster: primary transfer already in progress")
+	// ErrPartitionMoved is returned when a partition has migrated to a different
+	// replication group or higher OwnershipEpoch.
+	ErrPartitionMoved = errors.New("cluster: partition moved")
 )
 
 // NotPrimaryError provides routing hints when a request reaches a replica that
@@ -257,6 +261,24 @@ func (e *WrongShardError) Error() string {
 
 func (e *WrongShardError) Unwrap() error {
 	return ErrWrongShard
+}
+
+// PartitionMovedError provides routing hints when a partition has moved to a
+// new owner group or higher OwnershipEpoch.
+type PartitionMovedError struct {
+	PartitionID    partition.PartitionID
+	OwnerGroupID   uint32
+	OwnershipEpoch partition.OwnershipEpoch
+	PrimaryAddr    string
+}
+
+func (e *PartitionMovedError) Error() string {
+	return fmt.Sprintf("cluster: partition %d moved to group %d epoch %d (primary=%q)",
+		e.PartitionID, e.OwnerGroupID, e.OwnershipEpoch, e.PrimaryAddr)
+}
+
+func (e *PartitionMovedError) Unwrap() error {
+	return ErrPartitionMoved
 }
 
 // LogAnchor identifies one durable WAL position (LSN, Term, PrefixHash) used

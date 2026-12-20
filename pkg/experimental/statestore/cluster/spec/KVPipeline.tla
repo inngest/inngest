@@ -257,7 +257,27 @@ Cur == IF BugResolveSkipsOverlay THEN engMem.entry ELSE VisibleEntry
 \* the version of a key that has no entry.  every earlier version of the key
 \* is at or below the LSN of its record, and lastLSN is at or above the LSN of
 \* the record that deleted the key.
-FirstVersion == IF BugVersionRestartsAtOne THEN 1 ELSE lastLSN + 1
+\* In KVGroup, per-partition PartitionSeq advances by 1 on every tracked-key
+\* record (Put/Del/Meta) and by 0 or 1 on Other records (0 for term barriers or
+\* sibling-partition writes, 1 for same-partition writes to another key), so
+\* the first version of an absent key lies in:
+\*   (max(MaxPutVer, CountTracked) + 1) .. (lastLSN + 1)
+\* Legacy single-partition KVShard always picks the upper bound lastLSN + 1.
+RECURSIVE CountTracked(_, _)
+CountTracked(i, n) ==
+  IF i > n THEN 0
+  ELSE (IF wal[i].op \in {"Put", "Del", "Meta"} THEN 1 ELSE 0) + CountTracked(i + 1, n)
+
+RECURSIVE MaxPutVer(_, _)
+MaxPutVer(i, n) ==
+  IF i > n THEN 0
+  ELSE LET rest == MaxPutVer(i + 1, n) IN
+       IF wal[i].op = "Put" /\ wal[i].ver > rest THEN wal[i].ver ELSE rest
+
+FirstVersionSet ==
+  IF BugVersionRestartsAtOne THEN {1}
+  ELSE IF lastLSN = 0 THEN {1}
+  ELSE (ShardLSN!MaxLSN(MaxPutVer(1, lastLSN), CountTracked(1, lastLSN)) + 1)..(lastLSN + 1)
 
 StageRec(r) ==
   LET k == Len(wal) + 1 IN
@@ -275,11 +295,15 @@ StageRec(r) ==
 \* space finite.
 StagePut ==
   /\ Normal /\ Len(wal) < MaxLSN
-  /\ LET k == Len(wal) + 1
-         v == IF Cur.present THEN Cur.ver + 1 ELSE FirstVersion
-     IN
-     /\ v <= MaxLSN
-     /\ StageRec([op |-> "Put", ver |-> v, val |-> k, exp |-> k])
+  /\ LET k == Len(wal) + 1 IN
+     IF Cur.present THEN
+       LET v == Cur.ver + 1 IN
+       /\ v <= MaxLSN
+       /\ StageRec([op |-> "Put", ver |-> v, val |-> k, exp |-> k])
+     ELSE
+       \E v \in FirstVersionSet :
+         /\ v <= MaxLSN
+         /\ StageRec([op |-> "Put", ver |-> v, val |-> k, exp |-> k])
 
 StageDel ==
   /\ Normal /\ Len(wal) < MaxLSN

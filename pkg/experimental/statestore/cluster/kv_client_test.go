@@ -355,7 +355,14 @@ func TestKVClientRedirectOnNotPrimaryAndWrongShard(t *testing.T) {
 				break
 			}
 		}
-		tblV2.KVSlots.shards[KVSlot(k)] = otherShardID
+		if row, _, ok := tblV2.RouteKVKeyPartition(k); ok {
+			row.OwnerGroupID = otherShardID
+			row.OwnershipEpoch++
+			tblV2.Partitions[row.PartitionID] = row
+			tblV2.KVSlots.setSlotsMatching(tblV2.KVSlotPartitions, uint32(row.PartitionID), otherShardID)
+		} else {
+			tblV2.KVSlots.shards[KVSlot(k)] = otherShardID
+		}
 		sr2 := tblV2.Shards[otherShardID]
 		node2, _ := tblV2.Node(sr2.Primary)
 

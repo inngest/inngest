@@ -8,6 +8,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -155,6 +156,14 @@ const (
 	// WireErrOverloaded preserves typed *shard.OverloadError rejections across
 	// RPC boundaries, carrying the 1-byte shard.OverloadReason in WireError.Data.
 	WireErrOverloaded
+
+	// Partition routing & fencing sentinels.
+	WireErrPartitionMoved
+	WireErrPartitionFrozen
+	WireErrStaleOwnershipEpoch
+	WireErrFutureOwnershipEpoch
+	WireErrPartitionReclaimed
+	WireErrPartitionNotFound
 )
 
 // WireError carries a structured error code, message, and optional binary
@@ -212,6 +221,14 @@ func EncodeWireError(err error) WireError {
 			Code: WireErrWrongShard,
 			Msg:  err.Error(),
 			Data: EncodeWrongShardError(*wse),
+		}
+	}
+	var pme *PartitionMovedError
+	if errors.As(err, &pme) {
+		return WireError{
+			Code: WireErrPartitionMoved,
+			Msg:  err.Error(),
+			Data: EncodePartitionMovedError(*pme),
 		}
 	}
 	var nle *NotLeaderError
@@ -375,6 +392,18 @@ func EncodeWireError(err error) WireError {
 		return WireError{Code: WireErrKVTooLarge, Msg: err.Error()}
 	case errors.Is(err, kvstore.ErrOverlayFull):
 		return WireError{Code: WireErrKVOverlayFull, Msg: err.Error()}
+	case errors.Is(err, ErrPartitionMoved):
+		return WireError{Code: WireErrPartitionMoved, Msg: err.Error()}
+	case errors.Is(err, ErrPartFrozen):
+		return WireError{Code: WireErrPartitionFrozen, Msg: err.Error()}
+	case errors.Is(err, ErrPartStaleEpoch) || errors.Is(err, partition.ErrStaleOwnershipEpoch):
+		return WireError{Code: WireErrStaleOwnershipEpoch, Msg: err.Error()}
+	case errors.Is(err, ErrPartFutureEpoch) || errors.Is(err, partition.ErrFutureOwnershipEpoch):
+		return WireError{Code: WireErrFutureOwnershipEpoch, Msg: err.Error()}
+	case errors.Is(err, ErrPartReclaimed):
+		return WireError{Code: WireErrPartitionReclaimed, Msg: err.Error()}
+	case errors.Is(err, ErrPartNotFound):
+		return WireError{Code: WireErrPartitionNotFound, Msg: err.Error()}
 	case errors.Is(err, kvstore.ErrInvalidKey):
 		return WireError{Code: WireErrKVInvalidKey, Msg: err.Error()}
 	default:
@@ -404,6 +433,23 @@ func DecodeWireError(we WireError) error {
 			}
 		}
 		return wrapSentinel(ErrWrongShard, we.Msg)
+	case WireErrPartitionMoved:
+		if len(we.Data) > 0 {
+			if pme, err := DecodePartitionMovedError(we.Data); err == nil {
+				return &pme
+			}
+		}
+		return wrapSentinel(ErrPartitionMoved, we.Msg)
+	case WireErrPartitionFrozen:
+		return wrapSentinel(ErrPartFrozen, we.Msg)
+	case WireErrStaleOwnershipEpoch:
+		return wrapSentinel(ErrPartStaleEpoch, we.Msg)
+	case WireErrFutureOwnershipEpoch:
+		return wrapSentinel(ErrPartFutureEpoch, we.Msg)
+	case WireErrPartitionReclaimed:
+		return wrapSentinel(ErrPartReclaimed, we.Msg)
+	case WireErrPartitionNotFound:
+		return wrapSentinel(ErrPartNotFound, we.Msg)
 	case WireErrNotLeader:
 		return &NotLeaderError{
 			LeaderAddr: string(we.Data),
@@ -1289,10 +1335,12 @@ func (r *binReader) getMailboxWaitSet() (record.MailboxWaitSet, error) {
 // ClientHeader carries routing fields at the start of each request.
 // record RPCs carry Attribution at the end so older nodes can read the body.
 type ClientHeader struct {
-	Attribution  Attribution
-	ShardID      uint32
-	Epoch        uint64
-	TableVersion uint64
+	Attribution    Attribution
+	ShardID        uint32
+	Epoch          uint64
+	TableVersion   uint64
+	PartitionID    partition.PartitionID
+	OwnershipEpoch partition.OwnershipEpoch
 }
 
 func (w *binWriter) putClientHeader(h ClientHeader) {

@@ -20,6 +20,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -91,6 +93,9 @@ func ValidateKVMemTableBytes(memTableBytes int) error {
 }
 
 func (c NodeConfig) validateKVConfig() error {
+	if c.KVPebblePoolDBs < 0 || c.KVPebblePoolDBs > pebblepool.MaxNumDBs {
+		return fmt.Errorf("cluster: NodeConfig.KVPebblePoolDBs must be in [0, %d] (got %d): %w", pebblepool.MaxNumDBs, c.KVPebblePoolDBs, statestore.ErrInvalidArg)
+	}
 	if c.KVCacheBytes < 0 {
 		return fmt.Errorf("cluster: NodeConfig.KVCacheBytes must be >= 0 (got %d): %w", c.KVCacheBytes, statestore.ErrInvalidArg)
 	}
@@ -125,6 +130,9 @@ func (c NodeConfig) validateKVConfig() error {
 }
 
 func (c NodeConfig) withKVDefaults() NodeConfig {
+	if c.KVPebblePoolDBs == 0 {
+		c.KVPebblePoolDBs = pebblepool.MinNumDBs
+	}
 	if c.KVCacheBytes == 0 {
 		c.KVCacheBytes = DefaultKVCacheBytes
 	}
@@ -158,14 +166,83 @@ func (c NodeConfig) withKVDefaults() NodeConfig {
 	return c
 }
 
-// KVShard returns the mounted *KVShard for a KV shard, or nil if not hosted
-// here or if shardID is not a KV shard.
-func (n *Node) KVShard(shardID uint32) *KVShard {
+// KVGroup returns the mounted *KVGroup for a KV replication group (shardID),
+// or nil if not hosted here or if shardID is not a KV group.
+func (n *Node) KVGroup(shardID uint32) *KVGroup {
 	ms := n.mountedShardFast(shardID)
 	if ms == nil {
 		return nil
 	}
-	return ms.kv
+	return ms.kvGroup
+}
+
+// KVShard returns the mounted *KVGroup for shardID. Retained as a compatibility
+// alias for Node.KVGroup until Phase 9 cleanup.
+func (n *Node) KVShard(shardID uint32) *KVGroup {
+	return n.KVGroup(shardID)
+}
+
+func (n *Node) openKVPool() error {
+	if n.usesPebbleKV() {
+		if n.kvPool != nil {
+			return nil
+		}
+		pfs := n.cfg.KVPebbleFS
+		if pfs == nil {
+			pfs = vfs.Default
+		}
+		poolDir := "kvpool"
+		if n.cfg.DataDir != "" {
+			poolDir = filepath.Join(n.cfg.DataDir, "kvpool")
+		}
+		numDBs := n.cfg.KVPebblePoolDBs
+		if numDBs <= 0 {
+			numDBs = pebblepool.MinNumDBs
+		}
+		sharedCache := n.getOrCreateKVCache()
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           poolDir,
+			FS:            pfs,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        numDBs,
+			Cache:         sharedCache,
+			Compactions:   n.pebbleCompactions,
+			MemTableBytes: uint64(n.cfg.KVMemTableBytes),
+			Logger:        n.logger,
+			Clock:         n.clock,
+		})
+		if err != nil {
+			return fmt.Errorf("cluster: open node kv pebblepool: %w", err)
+		}
+		n.kvPool = pool
+		return nil
+	}
+	if n.kvMemPool != nil {
+		return nil
+	}
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, n.clock)
+	if err != nil {
+		return fmt.Errorf("cluster: open node kv mempool: %w", err)
+	}
+	n.kvMemPool = mp
+	return nil
+}
+
+func (n *Node) closeKVPool() error {
+	var firstErr error
+	if n.kvPool != nil {
+		if err := n.kvPool.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		n.kvPool = nil
+	}
+	if n.kvMemPool != nil {
+		if err := n.kvMemPool.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		n.kvMemPool = nil
+	}
+	return firstErr
 }
 
 func (n *Node) getOrCreateKVCache() *pebble.Cache {
@@ -280,10 +357,8 @@ func (n *Node) KVMetrics() KVNodeMetrics {
 		out.LastSweepErr = *msg
 	}
 	for _, kv := range kvShards {
-		if tbl := kv.Table(); tbl != nil {
-			out.OverlayBytes += tbl.OverlayBytes()
-			out.OverlayBudgetBytes += tbl.OverlayBudget()
-		}
+		out.OverlayBytes += kv.OverlayBytes()
+		out.OverlayBudgetBytes += kv.OverlayBudget()
 		committed := kv.CommittedLSN()
 		if w := n.shardWAL(kv.ShardID()); w != nil {
 			if wc := w.CommittedLSN(kv.ShardID()); wc > committed {
@@ -305,10 +380,10 @@ func (n *Node) KVMetrics() KVNodeMetrics {
 func (n *Node) mountedPebbleCounts() (kvCount, queueCount int) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
+	if n.kvPool != nil {
+		kvCount = n.kvPool.NumDBs()
+	}
 	for _, ms := range n.replicas {
-		if ms.kv != nil && ms.kvPebble {
-			kvCount++
-		}
 		if ms.queue != nil && ms.queuePebble {
 			queueCount++
 		}
@@ -321,10 +396,16 @@ func (n *Node) usesPebbleKV() bool {
 }
 
 func (n *Node) validatePebbleKVShardMount(sr ShardRow, targetKVCount, targetQueueCount int) error {
+	kvDBs := targetKVCount
+	if n.kvPool != nil {
+		kvDBs = n.kvPool.NumDBs()
+	} else if n.cfg.KVPebblePoolDBs > 0 && kvDBs > n.cfg.KVPebblePoolDBs {
+		kvDBs = n.cfg.KVPebblePoolDBs
+	}
 	if err := ValidateSharedPebbleCacheBudget(
 		n.cfg.KVCacheBytes,
 		n.cfg.KVMinBlockCacheBytes,
-		targetKVCount,
+		kvDBs,
 		int64(n.cfg.KVMemTableBytes),
 		targetQueueCount,
 		int64(n.cfg.QueueColdIndexMemTableBytes),
@@ -336,30 +417,35 @@ func (n *Node) validatePebbleKVShardMount(sr ShardRow, targetKVCount, targetQueu
 
 func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, repCfg *ReplicaConfig, skipBudgetCheck bool) error {
 	var (
-		backend  KVSnapshotEngine
+		pebbleDB *pebblepool.DB
+		memDB    *pebblepool.MemDB
+		pfs      vfs.FS
+		kvDir    string
 		isPebble bool
 	)
 	if !n.usesPebbleKV() {
-		var memSnap *MemKVSnapshotter
-		if kvFS != nil {
-			memSnap = NewMemKVSnapshotterWithFS(nil, kvFS)
-		} else {
-			memSnap = NewMemKVSnapshotter(nil)
-		}
-		memSnap.SetLogger(n.logger)
-		backend = memSnap
-	} else {
-		if !skipBudgetCheck {
-			kvCount, queueCount := n.mountedPebbleCounts()
-			if err := n.validatePebbleKVShardMount(sr, kvCount+1, queueCount); err != nil {
+		if n.kvMemPool == nil {
+			if err := n.openKVPool(); err != nil {
 				return err
 			}
 		}
-		pfs := n.cfg.KVPebbleFS
+		memDB = n.kvMemPool.DBForGroup(sr.ShardID)
+	} else {
+		if !skipBudgetCheck {
+			kvCount, queueCount := n.mountedPebbleCounts()
+			if err := n.validatePebbleKVShardMount(sr, kvCount, queueCount); err != nil {
+				return err
+			}
+		}
+		if n.kvPool == nil {
+			if err := n.openKVPool(); err != nil {
+				return err
+			}
+		}
+		pfs = n.cfg.KVPebbleFS
 		if pfs == nil {
 			pfs = vfs.Default
 		}
-		var kvDir string
 		if n.cfg.DataDir != "" {
 			kvDir = filepath.Join(n.cfg.DataDir, fmt.Sprintf("shard-%d", sr.ShardID), "kv")
 		} else {
@@ -378,31 +464,23 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 				return fmt.Errorf("cluster: sync kv grandparent dir for shard %d: %w", sr.ShardID, err)
 			}
 		}
-		sharedCache := n.getOrCreateKVCache()
-		var err error
-		backend, err = NewPebbleKVSnapshotter(kvpebble.Options{
-			Dir:           kvDir,
-			FS:            pfs,
-			Cache:         sharedCache,
-			Compactions:   n.pebbleCompactions,
-			MemTableBytes: uint64(n.cfg.KVMemTableBytes),
-			Logger:        n.logger,
-		})
-		if err != nil {
-			return fmt.Errorf("cluster: create kv pebble snapshotter shard %d: %w", sr.ShardID, err)
-		}
+		pebbleDB = n.kvPool.DBForGroup(sr.ShardID)
 		isPebble = true
 	}
 
-	kvShard, err := OpenKVShard(KVShardConfig{
-		ShardID:              sr.ShardID,
+	kvGroup, err := OpenKVGroup(KVGroupConfig{
+		GroupID:              sr.ShardID,
 		NodeID:               n.cfg.NodeID,
 		TraceSink:            n.cfg.TraceSink,
 		Clock:                n.clock,
 		WALCoord:             n.WALCoordinatorForShard(sr.ShardID),
 		WAL:                  n.shardWAL(sr.ShardID),
 		DirtySet:             &n.runtimeDirty,
-		Backend:              backend,
+		PebbleDB:             pebbleDB,
+		MemDB:                memDB,
+		PebbleFS:             pfs,
+		SnapshotDir:          kvDir,
+		MetaFS:               kvFS,
 		CommitTracking:       true,
 		StartFenced:          true,
 		DeferEngineApply:     true,
@@ -412,28 +490,34 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		Logger:               n.logger,
 	})
 	if err != nil {
-		return fmt.Errorf("cluster: open kv shard %d: %w", sr.ShardID, err)
+		return fmt.Errorf("cluster: open kv group %d: %w", sr.ShardID, err)
+	}
+	if curTbl := n.currentTable(); curTbl != nil {
+		if err := kvGroup.SyncPartitionsFromTable(curTbl); err != nil {
+			_ = kvGroup.Close()
+			return fmt.Errorf("cluster: sync kv group %d partitions: %w", sr.ShardID, err)
+		}
 	}
 
-	ms.kv = kvShard
+	ms.kvGroup = kvGroup
 	ms.kvPebble = isPebble
 	bulkReadCap := n.cfg.KVMaxConcurrentBulkReadsPerShard
 	if bulkReadCap <= 0 {
 		bulkReadCap = DefaultKVMaxConcurrentBulkReadsPerShard
 	}
 	ms.kvBulkReadSem = make(chan struct{}, bulkReadCap)
-	ms.store = kvShard
-	ms.snap = kvShard
-	repCfg.Store = kvShard
+	ms.store = kvGroup
+	ms.snap = kvGroup
+	repCfg.Store = kvGroup
 	sid := sr.ShardID
 	repCfg.OnPrimaryOpen = func() {
-		if kvShard.HasSweepableData() {
+		if kvGroup.HasSweepableData() {
 			n.sweepDirty.MarkDirty(sid)
 		}
-		if kvShard.HasPendingReclaim() || kvShard.HasPendingApply() {
+		if kvGroup.HasPendingReclaim() || kvGroup.HasPendingApply() {
 			n.reclaimDirty.MarkDirty(sid)
 		}
-		if kvShard.HasPendingApply() {
+		if kvGroup.HasPendingApply() {
 			n.commitDirty.MarkDirty(sid)
 		}
 	}
@@ -463,6 +547,7 @@ type deferredApplyShard interface {
 
 var (
 	_ deferredApplyShard = (*KVShard)(nil)
+	_ deferredApplyShard = (*KVGroup)(nil)
 	_ deferredApplyShard = (*QueueShard)(nil)
 )
 
@@ -478,16 +563,16 @@ func (n *Node) signalKVCommitPersist() {
 	n.signalCommitPersist()
 }
 
-func (n *Node) mountedKVShards() []*KVShard {
+func (n *Node) mountedKVShards() []*KVGroup {
 	n.mu.RLock()
 	if n.closed {
 		n.mu.RUnlock()
 		return nil
 	}
-	kvShards := make([]*KVShard, 0, len(n.replicas))
+	kvShards := make([]*KVGroup, 0, len(n.replicas))
 	for _, ms := range n.replicas {
-		if ms.kv != nil {
-			kvShards = append(kvShards, ms.kv)
+		if ms.kvGroup != nil {
+			kvShards = append(kvShards, ms.kvGroup)
 		}
 	}
 	n.mu.RUnlock()
@@ -505,14 +590,14 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 		walC = w.CommittedLSN(sid)
 		walP = w.PersistedCommittedLSN(sid)
 	}
-	if ms.kv != nil {
-		if ms.kv.HasPendingReclaim() || ms.kv.HasPendingApply() {
+	if ms.kvGroup != nil {
+		if ms.kvGroup.HasPendingReclaim() || ms.kvGroup.HasPendingApply() {
 			n.reclaimDirty.MarkDirty(sid)
 		}
-		if ms.kv.HasPendingApply() || ms.kv.HasUnpersistedCommit() || walC > walP || ms.kv.NeedsPersistedNotify(walP) {
+		if ms.kvGroup.HasPendingApply() || ms.kvGroup.HasUnpersistedCommit() || walC > walP || ms.kvGroup.NeedsPersistedNotify(walP) {
 			n.commitDirty.MarkDirty(sid)
 		}
-		if ms.kv.HasSweepableData() {
+		if ms.kvGroup.HasSweepableData() {
 			n.sweepDirty.MarkDirty(sid)
 		}
 		return
@@ -542,8 +627,8 @@ func (n *Node) takeDirtyDeferredApplyShards() []deferredApplyShard {
 		}
 		shards := make([]deferredApplyShard, 0, len(n.replicas))
 		for _, ms := range n.replicas {
-			if ms.kv != nil {
-				shards = append(shards, ms.kv)
+			if ms.kvGroup != nil {
+				shards = append(shards, ms.kvGroup)
 			} else if ms.queue != nil {
 				shards = append(shards, ms.queue)
 			}
@@ -567,8 +652,8 @@ func (n *Node) takeDirtyDeferredApplyShards() []deferredApplyShard {
 		if ms == nil {
 			continue
 		}
-		if ms.kv != nil {
-			shards = append(shards, ms.kv)
+		if ms.kvGroup != nil {
+			shards = append(shards, ms.kvGroup)
 		} else if ms.queue != nil {
 			shards = append(shards, ms.queue)
 		}
@@ -963,7 +1048,7 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 		shards = make([]*mountedShard, 0, len(dirtyIDs))
 		for _, id := range dirtyIDs {
 			ms := n.replicas[id]
-			if ms == nil || ms.kv == nil {
+			if ms == nil || ms.kvGroup == nil {
 				delete(cursors, id)
 				delete(initialized, id)
 				continue
@@ -972,14 +1057,14 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 		}
 		if len(cursors) > len(n.replicas) {
 			for id := range cursors {
-				if ms := n.replicas[id]; ms == nil || ms.kv == nil {
+				if ms := n.replicas[id]; ms == nil || ms.kvGroup == nil {
 					delete(cursors, id)
 				}
 			}
 		}
 		if len(initialized) > len(n.replicas) {
 			for id := range initialized {
-				if ms := n.replicas[id]; ms == nil || ms.kv == nil {
+				if ms := n.replicas[id]; ms == nil || ms.kvGroup == nil {
 					delete(initialized, id)
 				}
 			}
@@ -993,7 +1078,7 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 		}
 		shards = make([]*mountedShard, 0, len(n.replicas))
 		for _, ms := range n.replicas {
-			if ms.kv != nil {
+			if ms.kvGroup != nil {
 				shards = append(shards, ms)
 			}
 		}
@@ -1010,21 +1095,23 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 			n.sweepDirty.MarkDirty(ms.shardID)
 			continue
 		}
-		if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.kv.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
+		if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.kvGroup.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
+			ms.kvGroup.ResetSweepCursors()
 			delete(cursors, ms.shardID)
 			delete(initialized, ms.shardID)
-			// a lease can reopen without another write.  keep the mark so
+			// a lease can reopen without another write. keep the mark so
 			// existing keys still expire.
-			if ms.replica != nil && ms.replica.Mode() == ModePrimary && ms.kv.HasSweepableData() {
+			if ms.replica != nil && ms.replica.Mode() == ModePrimary && ms.kvGroup.HasSweepableData() {
 				n.sweepDirty.MarkDirty(ms.shardID)
 			}
 			continue
 		}
-		if n.dirtyTrackingEnabled && !ms.kv.HasSweepableData() {
+		if n.dirtyTrackingEnabled && !ms.kvGroup.HasSweepableData() {
 			continue
 		}
 		n.kvSweepVisitedShards.Add(1)
-		if !initialized[ms.shardID] {
+		preInitialized := initialized[ms.shardID]
+		if !preInitialized {
 			seed := kvSweepSeed(ms.shardID, n.cfg.BootID, clk.Now().UnixNano())
 			cursors[ms.shardID] = kvengine.SweepStartCursor(seed)
 			initialized[ms.shardID] = true
@@ -1038,7 +1125,8 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 			if pass > 0 && clk.MonoNow()-shardStartMono >= maxAdaptiveSweepTimePerShard {
 				break
 			}
-			if pass > 0 && (ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.kv.IsFenced() || ms.replica.CheckPrimaryWrite() != nil) {
+			if pass > 0 && (ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.kvGroup.IsFenced() || ms.replica.CheckPrimaryWrite() != nil) {
+				ms.kvGroup.ResetSweepCursors()
 				delete(cursors, ms.shardID)
 				delete(initialized, ms.shardID)
 				stillPrimary = ms.replica != nil && ms.replica.Mode() == ModePrimary
@@ -1047,19 +1135,66 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 			if rep := ms.replica.Replicator(); rep != nil && rep.pacingActive.Load() {
 				break
 			}
-			next := cursors[ms.shardID]
-			var deleted int
-			var err error
-			for remaining := batchLimit; remaining > 0; {
-				var scanned, count int
-				err = ms.kv.withMutation(ctx, func(ctx context.Context, tbl *kvengine.Table) error {
-					var sweepErr error
-					next, scanned, count, sweepErr = tbl.SweepBatch(ctx, next, remaining)
-					return sweepErr
-				})
-				deleted += count
-				remaining -= scanned
-				if err != nil || next == nil || scanned == 0 || remaining <= 0 {
+
+			parts := ms.kvGroup.ActiveSweepPartitions(n.dirtyTrackingEnabled)
+			if len(parts) == 0 {
+				break
+			}
+
+			var (
+				deleted int
+				hasMore bool
+				err     error
+			)
+			remaining := batchLimit
+			for partIdx, part := range parts {
+				if remaining <= 0 || ctx.Err() != nil {
+					break
+				}
+				useExternal := len(parts) == 1 && pass == 0 && preInitialized
+				seed := kvSweepSeed(ms.shardID^uint32(part.partID), n.cfg.BootID, clk.Now().UnixNano())
+				next := part.getSweepCursor(seed, cursors[ms.shardID], useExternal)
+				partEpoch := part.ownershipEpoch()
+				for remaining > 0 {
+					var scanned, count int
+					err = ms.kvGroup.withPartitionMutation(ctx, part, partEpoch, func(ctx context.Context, tbl *kvengine.Table) error {
+						var sweepErr error
+						next, scanned, count, sweepErr = tbl.SweepBatch(ctx, next, remaining)
+						return sweepErr
+					})
+					if errors.Is(err, ErrPartFrozen) ||
+						errors.Is(err, ErrPartReclaimed) ||
+						errors.Is(err, ErrPartStaleEpoch) ||
+						errors.Is(err, ErrPartFutureEpoch) ||
+						errors.Is(err, ErrPartNotFound) {
+						// Partition transitioned out of sweepable state mid-pass.
+						err = nil
+						next = nil
+						break
+					}
+					deleted += count
+					remaining -= scanned
+					if err != nil {
+						break
+					}
+					part.setSweepCursor(next)
+					if len(parts) == 1 && partIdx == 0 {
+						cursors[ms.shardID] = next
+					}
+					if next != nil {
+						hasMore = true
+					}
+					if next == nil || scanned == 0 || remaining <= 0 {
+						break
+					}
+					if rep := ms.replica.Replicator(); rep != nil && rep.pacingActive.Load() {
+						break
+					}
+					if clk.MonoNow()-shardStartMono >= maxAdaptiveSweepTimePerShard || ms.replica.CheckPrimaryWrite() != nil {
+						break
+					}
+				}
+				if err != nil {
 					break
 				}
 				if rep := ms.replica.Replicator(); rep != nil && rep.pacingActive.Load() {
@@ -1069,12 +1204,14 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 					break
 				}
 			}
+
 			n.kvMetrics.sweepPasses.Add(1)
 			if deleted > 0 {
 				n.kvMetrics.sweepKeysDeleted.Add(uint64(deleted))
 			}
 			if err != nil {
 				if errors.Is(err, engine.ErrFenced) || errors.Is(err, ErrNotPrimary) || errors.Is(err, engine.ErrEngineClosed) {
+					ms.kvGroup.ResetSweepCursors()
 					delete(cursors, ms.shardID)
 					delete(initialized, ms.shardID)
 					stillPrimary = !errors.Is(err, engine.ErrEngineClosed) && ms.replica != nil && ms.replica.Mode() == ModePrimary
@@ -1099,31 +1236,203 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 				break
 			}
 			n.kvMetrics.sweepErrWarn.Succeed()
-			// Keep initialized[ms.shardID] set when wrapping next == nil so the
-			// following pass sweeps from the start of the keyspace.
-			cursors[ms.shardID] = next
-			if deleted == 0 || next == nil {
+			if deleted == 0 || !hasMore {
 				break
 			}
 		}
 		// Keep active primary KV shards in sweepDirty so future TTLs expire on
 		// schedule; idle never-written shards and followers are skipped.
-		if stillPrimary && ms.kv.HasSweepableData() {
+		if stillPrimary && ms.kvGroup.HasSweepableData() {
 			n.sweepDirty.MarkDirty(ms.shardID)
 		}
 	}
 }
 
-func (n *Node) validateKVShardAccess(hdr ClientHeader, key kvstore.Key, isWrite bool) (*mountedShard, *Table, uint64, error) {
-	return n.validateShardAccess(hdr, isWrite, shardAccessSpec{
-		kind:             ShardKindKV,
-		routeReason:      "kv key routes to a different shard",
-		notMountedReason: "kv shard not mounted on node",
-		route: func(tbl *Table) (uint32, bool) {
-			expected, ok := tbl.RouteKVKey(key)
-			return expected.ShardID, ok
-		},
-	})
+func (n *Node) primaryAddrForGroup(tbl *Table, groupID uint32) string {
+	if tbl == nil || groupID == 0 {
+		return ""
+	}
+	sr, ok := tbl.Shard(groupID)
+	if !ok || sr.Primary == "" {
+		return ""
+	}
+	return n.resolveNodeAddr(tbl, sr.Primary)
+}
+
+func (n *Node) maybePartitionMovedError(
+	shardID uint32,
+	partID partition.PartitionID,
+	reqEpoch partition.OwnershipEpoch,
+	err error,
+) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, engine.ErrMutationOutcomeUnknown) || !partID.Valid() {
+		return err
+	}
+	if !errors.Is(err, ErrPartNotFound) &&
+		!errors.Is(err, ErrPartReclaimed) &&
+		!errors.Is(err, ErrPartStaleEpoch) {
+		return err
+	}
+	tbl := n.currentTable()
+	if tbl == nil {
+		return err
+	}
+	row, ok := tbl.Partition(partID)
+	if !ok {
+		return err
+	}
+	if row.OwnerGroupID != shardID || (reqEpoch > 0 && row.OwnershipEpoch > reqEpoch) {
+		return &PartitionMovedError{
+			PartitionID:    row.PartitionID,
+			OwnerGroupID:   row.OwnerGroupID,
+			OwnershipEpoch: row.OwnershipEpoch,
+			PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+		}
+	}
+	return err
+}
+
+func (n *Node) validateKVShardAccess(
+	hdr ClientHeader,
+	key kvstore.Key,
+	isWrite bool,
+) (*mountedShard, *kvGroupPartition, kvPartReadToken, partition.OwnershipEpoch, uint64, error) {
+	tbl := n.currentTable()
+	var (
+		tableVer   uint64
+		expectedID uint32
+		partRow    PartitionRow
+		hasPartRow bool
+	)
+	if tbl != nil {
+		tableVer = tbl.Version
+		if row, sr, ok := tbl.RouteKVKeyPartition(key); ok {
+			expectedID = sr.ShardID
+			partRow = row
+			hasPartRow = true
+			if sr.ShardID != hdr.ShardID {
+				if hdr.PartitionID == row.PartitionID {
+					return nil, nil, kvPartReadToken{}, 0, 0, &PartitionMovedError{
+						PartitionID:    row.PartitionID,
+						OwnerGroupID:   row.OwnerGroupID,
+						OwnershipEpoch: row.OwnershipEpoch,
+						PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+					}
+				}
+				return nil, nil, kvPartReadToken{}, 0, 0, &WrongShardError{
+					ShardID:         hdr.ShardID,
+					ExpectedShardID: sr.ShardID,
+					TableVersion:    tableVer,
+					Reason:          "kv key routes to a different shard",
+				}
+			}
+			if hdr.PartitionID != 0 && hdr.PartitionID != row.PartitionID {
+				return nil, nil, kvPartReadToken{}, 0, 0, &WrongShardError{
+					ShardID:         hdr.ShardID,
+					ExpectedShardID: sr.ShardID,
+					TableVersion:    tableVer,
+					Reason:          "kv key routes to a different partition",
+				}
+			}
+			if hdr.OwnershipEpoch != 0 && hdr.OwnershipEpoch < row.OwnershipEpoch {
+				return nil, nil, kvPartReadToken{}, 0, 0, &PartitionMovedError{
+					PartitionID:    row.PartitionID,
+					OwnerGroupID:   row.OwnerGroupID,
+					OwnershipEpoch: row.OwnershipEpoch,
+					PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+				}
+			}
+		} else if expected, ok := tbl.RouteKVKey(key); ok {
+			expectedID = expected.ShardID
+			if expected.ShardID != hdr.ShardID {
+				return nil, nil, kvPartReadToken{}, 0, 0, &WrongShardError{
+					ShardID:         hdr.ShardID,
+					ExpectedShardID: expected.ShardID,
+					TableVersion:    tableVer,
+					Reason:          "kv key routes to a different shard",
+				}
+			}
+		}
+	}
+
+	ms := n.mountedShardFast(hdr.ShardID)
+	if !mountedShardMatchesKind(ms, ShardKindKV) {
+		if hasPartRow && partRow.OwnerGroupID != hdr.ShardID {
+			return nil, nil, kvPartReadToken{}, 0, 0, &PartitionMovedError{
+				PartitionID:    partRow.PartitionID,
+				OwnerGroupID:   partRow.OwnerGroupID,
+				OwnershipEpoch: partRow.OwnershipEpoch,
+				PrimaryAddr:    n.primaryAddrForGroup(tbl, partRow.OwnerGroupID),
+			}
+		}
+		return nil, nil, kvPartReadToken{}, 0, 0, &WrongShardError{
+			ShardID:         hdr.ShardID,
+			ExpectedShardID: expectedID,
+			TableVersion:    tableVer,
+			Reason:          "kv shard not mounted on node",
+		}
+	}
+
+	var termBefore uint64
+	if isWrite {
+		if err := ms.replica.CheckPrimaryWrite(); err != nil {
+			return ms, nil, kvPartReadToken{}, 0, 0, err
+		}
+	} else {
+		term, err := ms.replica.CheckPrimaryReadTerm()
+		if err != nil {
+			return ms, nil, kvPartReadToken{}, 0, 0, err
+		}
+		termBefore = term
+	}
+
+	partID := hdr.PartitionID
+	reqEpoch := hdr.OwnershipEpoch
+	if partID == 0 {
+		if hasPartRow {
+			partID = partRow.PartitionID
+		} else {
+			partID = defaultKVPartitionIDForGroup(hdr.ShardID)
+		}
+	}
+	if reqEpoch == 0 {
+		if hasPartRow && partRow.OwnershipEpoch > 0 {
+			reqEpoch = partRow.OwnershipEpoch
+		} else {
+			reqEpoch = 1
+		}
+	}
+
+	part, readTok, err := ms.kvGroup.PartitionForAccess(partID, reqEpoch, isWrite)
+	if err != nil {
+		return ms, nil, kvPartReadToken{}, reqEpoch, termBefore, n.maybePartitionMovedError(hdr.ShardID, partID, reqEpoch, err)
+	}
+	return ms, part, readTok, reqEpoch, termBefore, nil
+}
+
+// recheckKVRead re-verifies primary lease/term continuity AND partition
+// freeze/epoch validity after a linearizable KV read completes, closing the
+// LinearizableReadsFresh race window with concurrent FreezePartition or epoch
+// transitions.
+func (n *Node) recheckKVRead(
+	ms *mountedShard,
+	part *kvGroupPartition,
+	termBefore uint64,
+	readTok kvPartReadToken,
+	err error,
+) error {
+	if checkErr := recheckRead(ms, termBefore, nil); checkErr != nil {
+		return checkErr
+	}
+	if part != nil {
+		if checkErr := part.CheckReadStillValid(readTok); checkErr != nil {
+			return n.maybePartitionMovedError(ms.shardID, part.partID, readTok.epoch, checkErr)
+		}
+	}
+	return err
 }
 
 // acquireKVBulkReadSem claims a per-shard bulk read slot without blocking so a
@@ -1173,7 +1482,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, encErr
 		}
 		out := kvOutcomeForKey(req.Key)
-		ms, _, termBefore, err := n.validateKVShardAccess(req.Header, req.Key, false)
+		ms, part, readTok, _, termBefore, err := n.validateKVShardAccess(req.Header, req.Key, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1203,7 +1512,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			valLen   int64
 			tooLarge bool
 		)
-		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+		err = ms.kvGroup.WithPartitionTable(part, func(kvTbl *kvengine.Table) error {
 			getErr := kvTbl.GetViewWithMaxBytes(ctx, req.Key, maxValBytes, func(meta kvstore.Meta, val []byte) error {
 				valLen = int64(len(val))
 				if maxResp > 0 && kvGetRespEncodedLen(len(val)) > maxResp {
@@ -1222,7 +1531,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			}
 			return getErr
 		})
-		if err = recheckRead(ms, termBefore, err); err != nil {
+		if err = n.recheckKVRead(ms, part, termBefore, readTok, err); err != nil {
 			err = n.mapFencedError(req.Header.ShardID, err)
 			out.wireErr = err
 			b, errEnc := EncodeKVGetResp(KVGetResp{
@@ -1244,7 +1553,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(req.Value))
-		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, part, _, reqEpoch, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1252,7 +1561,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, out, encErr
 		}
 		var meta kvstore.Meta
-		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
+		err = ms.kvGroup.withPartitionMutation(ctx, part, reqEpoch, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			var setErr error
 			meta, setErr = kvTbl.Set(ctx, kvstore.SetReq{
 				Key:         req.Key,
@@ -1263,7 +1572,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			})
 			return setErr
 		})
-		err = n.mapFencedError(req.Header.ShardID, err)
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVSetResp(KVSetResp{
 			Err:  EncodeWireError(err),
@@ -1279,21 +1588,21 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(payload))
-		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, part, _, reqEpoch, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
 			b, encErr := EncodeKVDeleteResp(KVDeleteResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
+		err = ms.kvGroup.withPartitionMutation(ctx, part, reqEpoch, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			return kvTbl.Delete(ctx, kvstore.DeleteReq{
 				Key:                 req.Key,
 				Expected:            req.Expected,
 				ExpectedExpiresAtMS: req.ExpectedExpiresAtMS,
 			})
 		})
-		err = n.mapFencedError(req.Header.ShardID, err)
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVDeleteResp(KVDeleteResp{
 			Err: EncodeWireError(err),
@@ -1308,17 +1617,17 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(payload))
-		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, part, _, reqEpoch, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
 			b, encErr := EncodeKVExtendResp(KVExtendResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
+		err = ms.kvGroup.withPartitionMutation(ctx, part, reqEpoch, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			return kvTbl.Extend(ctx, req.Key, req.ExpiresAtMS)
 		})
-		err = n.mapFencedError(req.Header.ShardID, err)
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVExtendResp(KVExtendResp{
 			Err: EncodeWireError(err),
@@ -1333,7 +1642,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(req.Item.Value))
-		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, part, _, reqEpoch, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1341,7 +1650,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, out, encErr
 		}
 		var pushed bool
-		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
+		err = ms.kvGroup.withPartitionMutation(ctx, part, reqEpoch, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			var pushErr error
 			pushed, pushErr = kvTbl.Push(ctx, kvstore.PushReq{
 				Key:         req.Key,
@@ -1354,7 +1663,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			})
 			return pushErr
 		})
-		err = n.mapFencedError(req.Header.ShardID, err)
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVListPushResp(KVListPushResp{
 			Err:    EncodeWireError(err),
@@ -1369,7 +1678,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, encErr
 		}
 		out := kvOutcomeForKey(req.Key)
-		ms, _, termBefore, err := n.validateKVShardAccess(req.Header, req.Key, false)
+		ms, part, readTok, _, termBefore, err := n.validateKVShardAccess(req.Header, req.Key, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1388,7 +1697,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			meta      kvstore.Meta
 			truncated bool
 		)
-		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+		err = ms.kvGroup.WithPartitionTable(part, func(kvTbl *kvengine.Table) error {
 			var peekErr error
 			items, meta, truncated, peekErr = kvTbl.PeekRangeBoundedWithMeta(
 				ctx,
@@ -1401,7 +1710,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			)
 			return peekErr
 		})
-		if err = recheckRead(ms, termBefore, err); err != nil {
+		if err = n.recheckKVRead(ms, part, termBefore, readTok, err); err != nil {
 			items = nil
 			meta = kvstore.Meta{}
 			truncated = false
@@ -1432,14 +1741,14 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(payload))
-		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, part, _, reqEpoch, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
 			b, encErr := EncodeKVListRemoveResp(KVListRemoveResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
+		err = ms.kvGroup.withPartitionMutation(ctx, part, reqEpoch, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			return kvTbl.Remove(ctx, kvstore.RemoveReq{
 				Key:         req.Key,
 				IDs:         req.IDs,
@@ -1447,7 +1756,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 				ExpiresAtMS: req.ExpiresAtMS,
 			})
 		})
-		err = n.mapFencedError(req.Header.ShardID, err)
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVListRemoveResp(KVListRemoveResp{
 			Err: EncodeWireError(err),
@@ -1462,17 +1771,17 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 		}
 		out := kvOutcomeForKey(req.Key)
 		out.writeBytes = int64(len(payload))
-		ms, _, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
+		ms, part, _, reqEpoch, _, err := n.validateKVShardAccess(req.Header, req.Key, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
 			b, encErr := EncodeKVListClearResp(KVListClearResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		err = ms.kv.withMutation(ctx, func(ctx context.Context, kvTbl *kvengine.Table) error {
+		err = ms.kvGroup.withPartitionMutation(ctx, part, reqEpoch, func(ctx context.Context, kvTbl *kvengine.Table) error {
 			return kvTbl.Clear(ctx, req.Key)
 		})
-		err = n.mapFencedError(req.Header.ShardID, err)
+		err = n.maybePartitionMovedError(req.Header.ShardID, part.partID, reqEpoch, n.mapFencedError(req.Header.ShardID, err))
 		out.wireErr = err
 		b, encErr := EncodeKVListClearResp(KVListClearResp{
 			Err: EncodeWireError(err),
@@ -1486,7 +1795,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, encErr
 		}
 		out := kvOutcomeForKey(req.Key)
-		ms, _, termBefore, err := n.validateKVShardAccess(req.Header, req.Key, false)
+		ms, part, readTok, _, termBefore, err := n.validateKVShardAccess(req.Header, req.Key, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1494,12 +1803,12 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, out, encErr
 		}
 		var stat kvstore.ListStat
-		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+		err = ms.kvGroup.WithPartitionTable(part, func(kvTbl *kvengine.Table) error {
 			var statErr error
 			stat, statErr = kvTbl.Stat(ctx, req.Key)
 			return statErr
 		})
-		if err = recheckRead(ms, termBefore, err); err != nil {
+		if err = n.recheckKVRead(ms, part, termBefore, readTok, err); err != nil {
 			stat = kvstore.ListStat{}
 		}
 		err = n.mapFencedError(req.Header.ShardID, err)
@@ -1530,7 +1839,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			return msgID, b, clientRPCOutcome{shardKind: ShardKindKV, wireErr: err}, encErr
 		}
 		out := kvOutcomeForKey(routeKey)
-		ms, _, termBefore, err := n.validateKVShardAccess(req.Header, routeKey, false)
+		ms, part, readTok, _, termBefore, err := n.validateKVShardAccess(req.Header, routeKey, false)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1551,7 +1860,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			resp     kvstore.RangeResp
 			tooLarge bool
 		)
-		err = ms.kv.WithTable(func(kvTbl *kvengine.Table) error {
+		err = ms.kvGroup.WithPartitionTable(part, func(kvTbl *kvengine.Table) error {
 			var rangeErr error
 			resp, rangeErr = kvTbl.RangeWithWireLimit(ctx, kvstore.RangeReq{
 				Tenant:    req.Tenant,
@@ -1573,7 +1882,7 @@ func (n *Node) dispatchKVClientRPC(ctx context.Context, msgID uint8, payload []b
 			}
 			return rangeErr
 		})
-		if err = recheckRead(ms, termBefore, err); err != nil {
+		if err = n.recheckKVRead(ms, part, termBefore, readTok, err); err != nil {
 			resp = kvstore.RangeResp{}
 			tooLarge = false
 		}

@@ -8,15 +8,49 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
 const (
-	kvClientHeaderSize = 20 // ShardID(4) + Epoch(8) + TableVersion(8)
+	kvClientHeaderSize = 36 // ShardID(4) + Epoch(8) + TableVersion(8) + PartitionID(8) + OwnershipEpoch(8)
 	kvKeyFixedSize     = 36 // Tenant(32) + Kind(1) + NSLen(1) + DirLen(1) + NameLen(1)
 	kvMetaWireSize     = 40 // Version(8) + ExpiresAtMS(8) + ValueLen(4) + Count(4) + Bytes(8) + LastSeq(8)
 	kvListStatWireSize = 28 // Count(4) + Bytes(8) + LastSeq(8) + ExpiresAtMS(8)
 	kvItemMinWireSize  = KVListPeekItemWireOverhead
 )
+
+func (w *binWriter) putKVClientHeader(h ClientHeader) {
+	w.putUint32(h.ShardID)
+	w.putUint64(h.Epoch)
+	w.putUint64(h.TableVersion)
+	w.putUint64(uint64(h.PartitionID))
+	w.putUint64(uint64(h.OwnershipEpoch))
+}
+
+func (r *binReader) getKVClientHeader() (ClientHeader, error) {
+	var h ClientHeader
+	var err error
+	if h.ShardID, err = r.getUint32(); err != nil {
+		return h, err
+	}
+	if h.Epoch, err = r.getUint64(); err != nil {
+		return h, err
+	}
+	if h.TableVersion, err = r.getUint64(); err != nil {
+		return h, err
+	}
+	pid, err := r.getUint64()
+	if err != nil {
+		return h, err
+	}
+	h.PartitionID = partition.PartitionID(pid)
+	ep, err := r.getUint64()
+	if err != nil {
+		return h, err
+	}
+	h.OwnershipEpoch = partition.OwnershipEpoch(ep)
+	return h, nil
+}
 
 func validateKVKeyBounds(k kvstore.Key) error {
 	if k.NSLen > kvstore.MaxNamespaceLen || k.DirLen > kvstore.MaxDirectoryLen || k.NameLen > kvstore.MaxNameLen {
@@ -300,7 +334,7 @@ func appendKVGetReq(dst []byte, req KVGetReq) ([]byte, error) {
 		return nil, err
 	}
 	w := newBinWriterInto(dst, kvClientHeaderSize+kvKeyWireSize(req.Key))
-	w.putClientHeader(req.Header)
+	w.putKVClientHeader(req.Header)
 	w.putKVKey(req.Key)
 	return w.buf, nil
 }
@@ -310,7 +344,7 @@ func DecodeKVGetReq(b []byte) (KVGetReq, error) {
 	r := newBinReader(b)
 	var req KVGetReq
 	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
+	if req.Header, err = r.getKVClientHeader(); err != nil {
 		return req, err
 	}
 	if req.Key, err = r.getKVKey(); err != nil {
@@ -385,7 +419,7 @@ func appendKVSetReq(dst []byte, req KVSetReq) ([]byte, error) {
 	}
 	hint := kvClientHeaderSize + kvKeyWireSize(req.Key) + 4 + len(req.Value) + 9 + 16
 	w := newBinWriterInto(dst, hint)
-	w.putClientHeader(req.Header)
+	w.putKVClientHeader(req.Header)
 	w.putKVKey(req.Key)
 	w.putBytes(req.Value)
 	w.putOptUint64(req.Expected)
@@ -409,7 +443,7 @@ func decodeKVSetReq(b []byte, borrowValue bool) (KVSetReq, error) {
 	r := newBinReader(b)
 	var req KVSetReq
 	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
+	if req.Header, err = r.getKVClientHeader(); err != nil {
 		return req, err
 	}
 	if req.Key, err = r.getKVKey(); err != nil {
@@ -487,7 +521,7 @@ func appendKVDeleteReq(dst []byte, req KVDeleteReq) ([]byte, error) {
 	}
 	hint := kvClientHeaderSize + kvKeyWireSize(req.Key) + 18
 	w := newBinWriterInto(dst, hint)
-	w.putClientHeader(req.Header)
+	w.putKVClientHeader(req.Header)
 	w.putKVKey(req.Key)
 	w.putOptUint64(req.Expected)
 	w.putOptInt64(req.ExpectedExpiresAtMS)
@@ -499,7 +533,7 @@ func DecodeKVDeleteReq(b []byte) (KVDeleteReq, error) {
 	r := newBinReader(b)
 	var req KVDeleteReq
 	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
+	if req.Header, err = r.getKVClientHeader(); err != nil {
 		return req, err
 	}
 	if req.Key, err = r.getKVKey(); err != nil {
@@ -551,7 +585,7 @@ func appendKVExtendReq(dst []byte, req KVExtendReq) ([]byte, error) {
 	}
 	hint := kvClientHeaderSize + kvKeyWireSize(req.Key) + 8
 	w := newBinWriterInto(dst, hint)
-	w.putClientHeader(req.Header)
+	w.putKVClientHeader(req.Header)
 	w.putKVKey(req.Key)
 	w.putInt64(req.ExpiresAtMS)
 	return w.buf, nil
@@ -562,7 +596,7 @@ func DecodeKVExtendReq(b []byte) (KVExtendReq, error) {
 	r := newBinReader(b)
 	var req KVExtendReq
 	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
+	if req.Header, err = r.getKVClientHeader(); err != nil {
 		return req, err
 	}
 	if req.Key, err = r.getKVKey(); err != nil {
@@ -614,7 +648,7 @@ func appendKVListPushReq(dst []byte, req KVListPushReq) ([]byte, error) {
 	}
 	hint := kvClientHeaderSize + kvKeyWireSize(req.Key) + kvItemMinWireSize + len(req.Item.ID) + len(req.Item.Value) + 1 + 32
 	w := newBinWriterInto(dst, hint)
-	w.putClientHeader(req.Header)
+	w.putKVClientHeader(req.Header)
 	w.putKVKey(req.Key)
 	w.putKVItem(req.Item)
 	w.putBool(req.Overwrite)
@@ -641,7 +675,7 @@ func decodeKVListPushReq(b []byte, borrowValue bool) (KVListPushReq, error) {
 	r := newBinReader(b)
 	var req KVListPushReq
 	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
+	if req.Header, err = r.getKVClientHeader(); err != nil {
 		return req, err
 	}
 	if req.Key, err = r.getKVKey(); err != nil {
@@ -721,7 +755,7 @@ func appendKVListPeekReq(dst []byte, req KVListPeekReq) ([]byte, error) {
 	}
 	hint := kvClientHeaderSize + kvKeyWireSize(req.Key) + 24
 	w := newBinWriterInto(dst, hint)
-	w.putClientHeader(req.Header)
+	w.putKVClientHeader(req.Header)
 	w.putKVKey(req.Key)
 	w.putInt64(int64(req.Limit))
 	w.putUint64(req.MinSeq)
@@ -734,7 +768,7 @@ func DecodeKVListPeekReq(b []byte) (KVListPeekReq, error) {
 	r := newBinReader(b)
 	var req KVListPeekReq
 	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
+	if req.Header, err = r.getKVClientHeader(); err != nil {
 		return req, err
 	}
 	if req.Key, err = r.getKVKey(); err != nil {
@@ -858,7 +892,7 @@ func appendKVListRemoveReq(dst []byte, req KVListRemoveReq) ([]byte, error) {
 		hint += 4 + len(id)
 	}
 	w := newBinWriterInto(dst, hint)
-	w.putClientHeader(req.Header)
+	w.putKVClientHeader(req.Header)
 	w.putKVKey(req.Key)
 	w.putStringSlice(req.IDs)
 	w.putInt64(int64(req.TTL))
@@ -871,7 +905,7 @@ func DecodeKVListRemoveReq(b []byte) (KVListRemoveReq, error) {
 	r := newBinReader(b)
 	var req KVListRemoveReq
 	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
+	if req.Header, err = r.getKVClientHeader(); err != nil {
 		return req, err
 	}
 	if req.Key, err = r.getKVKey(); err != nil {
@@ -927,7 +961,7 @@ func appendKVListClearReq(dst []byte, req KVListClearReq) ([]byte, error) {
 		return nil, err
 	}
 	w := newBinWriterInto(dst, kvClientHeaderSize+kvKeyWireSize(req.Key))
-	w.putClientHeader(req.Header)
+	w.putKVClientHeader(req.Header)
 	w.putKVKey(req.Key)
 	return w.buf, nil
 }
@@ -937,7 +971,7 @@ func DecodeKVListClearReq(b []byte) (KVListClearReq, error) {
 	r := newBinReader(b)
 	var req KVListClearReq
 	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
+	if req.Header, err = r.getKVClientHeader(); err != nil {
 		return req, err
 	}
 	if req.Key, err = r.getKVKey(); err != nil {
@@ -982,7 +1016,7 @@ func appendKVListStatReq(dst []byte, req KVListStatReq) ([]byte, error) {
 		return nil, err
 	}
 	w := newBinWriterInto(dst, kvClientHeaderSize+kvKeyWireSize(req.Key))
-	w.putClientHeader(req.Header)
+	w.putKVClientHeader(req.Header)
 	w.putKVKey(req.Key)
 	return w.buf, nil
 }
@@ -992,7 +1026,7 @@ func DecodeKVListStatReq(b []byte) (KVListStatReq, error) {
 	r := newBinReader(b)
 	var req KVListStatReq
 	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
+	if req.Header, err = r.getKVClientHeader(); err != nil {
 		return req, err
 	}
 	if req.Key, err = r.getKVKey(); err != nil {
@@ -1090,7 +1124,7 @@ func appendKVRangeReq(dst []byte, req KVRangeReq) ([]byte, error) {
 		4 + len(req.After) +
 		4 + 4 + 1
 	w := newBinWriterInto(dst, hint)
-	w.putClientHeader(req.Header)
+	w.putKVClientHeader(req.Header)
 	w.buf = append(w.buf, req.Tenant[:]...)
 	w.putUint8(uint8(req.Kind))
 	w.putString(req.Namespace)
@@ -1117,7 +1151,7 @@ func DecodeKVRangeReq(b []byte) (KVRangeReq, error) {
 	r := newBinReader(b)
 	var req KVRangeReq
 	var err error
-	if req.Header, err = r.getClientHeader(); err != nil {
+	if req.Header, err = r.getKVClientHeader(); err != nil {
 		return req, err
 	}
 	if r.remaining() < 32 {

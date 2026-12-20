@@ -1004,12 +1004,19 @@ func (t *Table) PartSeqAtLSN(lsn uint64) partition.PartitionSeq {
 	return t.partSeqAtLSN(lsn)
 }
 
-// ResetPartitionSeq resets the partition sequencer and logical sequence
-// watermarks to seq. Used on partition activation and snapshot installation.
-func (t *Table) ResetPartitionSeq(seq partition.PartitionSeq) {
+// AdvancePartitionSeqFloor monotonically advances the partition sequencer and
+// both logical sequence watermarks (lastPartSeq and appliedPartSeq) to at least
+// seq. It NEVER regresses backwards even if higher-seq writes were already
+// staged under DeferEngineApply.
+func (t *Table) AdvancePartitionSeqFloor(seq partition.PartitionSeq) {
 	t.qmu.Lock()
-	t.partSeq.Reset(seq)
-	t.lastPartSeq.Store(uint64(seq))
+	t.partSeq.AdvanceFloor(seq)
+	for {
+		cur := t.lastPartSeq.Load()
+		if uint64(seq) <= cur || t.lastPartSeq.CompareAndSwap(cur, uint64(seq)) {
+			break
+		}
+	}
 	for {
 		cur := t.appliedPartSeq.Load()
 		if uint64(seq) <= cur || t.appliedPartSeq.CompareAndSwap(cur, uint64(seq)) {
@@ -1017,6 +1024,155 @@ func (t *Table) ResetPartitionSeq(seq partition.PartitionSeq) {
 		}
 	}
 	t.qmu.Unlock()
+}
+
+// AdvanceStagedPartitionSeqFloor monotonically advances the staged partition
+// sequencer and lastPartSeq to at least seq WITHOUT advancing appliedPartSeq.
+// Used when staging replicated PartOpSnapInstall/PartOpActivate so subsequent
+// data batches validate contiguously while Truncate can still roll back cleanly
+// to appliedPartSeq if the control op is truncated before commit.
+func (t *Table) AdvanceStagedPartitionSeqFloor(seq partition.PartitionSeq) {
+	t.qmu.Lock()
+	t.partSeq.AdvanceFloor(seq)
+	for {
+		cur := t.lastPartSeq.Load()
+		if uint64(seq) <= cur || t.lastPartSeq.CompareAndSwap(cur, uint64(seq)) {
+			break
+		}
+	}
+	t.qmu.Unlock()
+}
+
+// ResetPartitionSeq resets the partition sequencer and logical sequence
+// watermarks to seq. Deprecated in favor of AdvancePartitionSeqFloor for
+// monotonic control transitions.
+func (t *Table) ResetPartitionSeq(seq partition.PartitionSeq) {
+	t.AdvancePartitionSeqFloor(seq)
+}
+
+// StageReplicatedEnvelope pre-validates a RecPartitionBatch envelope (including
+// DecodeMutations and contiguous PartitionSeq), stages it via stageFn in the
+// canonical lock order (KVReplicated -> stageFn; then KVStripe; then KVQueue)
+// without holding KVQueue across stageFn or holding stageFn's lock across
+// KVStripe/KVQueue, and infallibly links and enqueues the overlay records.
+// If onEnqueued is non-nil it is invoked via defer once enqueue completes (even
+// on panic) to release any apply barrier waiting on the staged LSN.
+func (t *Table) StageReplicatedEnvelope(
+	raw []byte,
+	stageFn func(raw []byte, lastSeq partition.PartitionSeq) (lsn uint64, release func(), err error),
+) (uint64, partition.PartitionSeq, error) {
+	env, err := partition.DecodeEnvelope(raw, true)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(env.Payload) == 0 {
+		return 0, 0, fmt.Errorf("statestore/kvstore: empty replicated envelope payload")
+	}
+	lastSeq, err := env.LastSeq()
+	if err != nil {
+		return 0, 0, err
+	}
+	muts, err := DecodeMutations(nil, env.Payload)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(muts) == 0 {
+		return 0, 0, fmt.Errorf("statestore/kvstore: replicated envelope contains zero mutations")
+	}
+
+	// Pre-allocate overlay records BEFORE taking locks or staging to WAL so
+	// post-stage linking and enqueueing cannot fail.
+	totalCost := mutationsOverlayCost(muts)
+	var first, prev *rec
+	for i := range muts {
+		m := &muts[i]
+		r := recPool.Get().(*rec)
+		r.firstSeq = env.FirstSeq
+		r.batchCount = env.BatchCount
+		r.op = m.Op
+		r.key = m.Key
+		r.meta = m.Meta
+		r.itemSeq = m.ItemSeq
+		r.itemIDLen = m.ItemIDLen
+		r.itemID = m.ItemID
+		r.cost = recCost
+		r.refs = 1
+		if (m.Op == OpPut || m.Op == OpPutListItem) && len(m.Value) > 0 {
+			bufSize, class := bufSizeAndClass(len(m.Value))
+			r.buf = getBuf(bufSize, class)
+			r.val = append(r.buf.b[:0], m.Value...)
+			r.cost += int64(bufSize)
+		}
+		if first == nil {
+			first = r
+		} else {
+			prev.next = r
+		}
+		prev = r
+	}
+	enqueued := false
+	defer func() {
+		if !enqueued {
+			for r := first; r != nil; {
+				next := r.next
+				r.next = nil
+				if r.buf != nil {
+					putBuf(r.buf)
+				}
+				*r = rec{}
+				recPool.Put(r)
+				r = next
+			}
+		}
+	}()
+
+	t.rmu.Lock()
+	defer t.rmu.Unlock()
+
+	t.qmu.Lock()
+	prevPartSeq := t.partSeq.Last()
+	t.qmu.Unlock()
+	if err := partition.ValidateContiguousNextSeq(prevPartSeq, env.FirstSeq); err != nil {
+		return 0, 0, fmt.Errorf("statestore/kvstore: tail PartitionSeq %d after %d: %w", env.FirstSeq, prevPartSeq, err)
+	}
+
+	lsn, release, err := stageFn(raw, lastSeq)
+	if err != nil {
+		return 0, 0, err
+	}
+	if release != nil {
+		defer release()
+	}
+
+	// Stamp assigned GroupLSN on every pre-allocated rec, charge overlay bytes,
+	// link per-key stripes one at a time, and enqueue onto t.head/t.tail.
+	for r := first; r != nil; r = r.next {
+		r.lsn = lsn
+	}
+	t.used.Add(totalCost)
+	for r := first; r != nil; {
+		runFirst := r
+		runLast := r
+		for runLast.next != nil && runLast.next.key == runFirst.key {
+			runLast = runLast.next
+		}
+		st := t.stripeOf(&runFirst.key)
+		st.mu.Lock()
+		for p := runFirst; ; p = p.next {
+			linkRecLocked(st, p)
+			if p == runLast {
+				break
+			}
+		}
+		st.mu.Unlock()
+		r = runLast.next
+	}
+	t.qmu.Lock()
+	t.partSeq.AdvanceFloor(lastSeq)
+	t.enqueueLocked(first, prev)
+	t.qmu.Unlock()
+	enqueued = true
+	return lsn, lastSeq, nil
 }
 
 // partSeqAtLSN returns the logical PartitionSeq remaining if the overlay were
@@ -1039,6 +1195,12 @@ func (t *Table) partSeqAtLSN(lsn uint64) partition.PartitionSeq {
 // lastLSN and the in-memory commit point to at most lsn.  a write that waits
 // in Log.Finish for a dropped record gets its answer from the log.
 func (t *Table) Truncate(lsn uint64) {
+	// Acquire rmu (KVReplicated, rank 4) before cmu (KVCommit, rank 5) and qmu
+	// (KVQueue, rank 7) so a concurrent StageReplicatedEnvelope can never link
+	// or enqueue zombie records behind Truncate.
+	t.rmu.Lock()
+	defer t.rmu.Unlock()
+
 	t.cmu.Lock()
 	defer t.cmu.Unlock()
 

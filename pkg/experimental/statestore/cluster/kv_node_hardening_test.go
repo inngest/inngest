@@ -17,6 +17,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -686,9 +688,8 @@ func TestKVNodeHardeningCacheBudgetAndMemTableRange(t *testing.T) {
 	})
 
 	t.Run("mount-time cache budget caps Pebble KV shards at four", func(t *testing.T) {
-		// each replica needs three 4 MiB memtables.  a fifth replica
-		// would leave less than 8 MiB for the block cache.
-		const capacity = 4
+		// With node-wide pebblepool-kv (default 1 DB), mounting 11 KV groups
+		// shares ONE Pebble DB and stays well inside the 64 MiB cache budget.
 		node, err := NewNode(NodeConfig{
 			NodeID:               "n-pebble-cap",
 			Addr:                 "n-pebble-cap",
@@ -699,6 +700,7 @@ func TestKVNodeHardeningCacheBudgetAndMemTableRange(t *testing.T) {
 			KeyTTL:               time.Hour,
 			ClaimTTL:             time.Hour,
 			KVUseMemEngine:       false,
+			KVPebblePoolDBs:      1,
 			KVCacheBytes:         64 << 20,
 			KVMemTableBytes:      4 << 20,
 			KVMinBlockCacheBytes: 8 << 20,
@@ -730,13 +732,35 @@ func TestKVNodeHardeningCacheBudgetAndMemTableRange(t *testing.T) {
 		}
 
 		appendTermOneBarriers(t, node, tbl.KVShardIDs...)
-		err = node.ReconcileTable(ctx, tbl)
+		require.NoError(t, node.ReconcileTable(ctx, tbl))
+		require.Len(t, node.mountedKVShards(), 11)
+		require.Equal(t, 11, node.KVMetrics().MountedShards)
+
+		// However, configuring KVPebblePoolDBs=4 with a cache budget too small
+		// for 4 Pebble DBs (4 * 3 * 4 MiB = 48 MiB > 40 - 8 MiB) must fail at
+		// mount time with ErrInvalidArg.
+		nodeSmall, err := NewNode(NodeConfig{
+			NodeID:               "n-pebble-cap",
+			Addr:                 "n-pebble-cap",
+			AZ:                   "az-a",
+			BootID:               "boot-1",
+			DataDir:              t.TempDir(),
+			Clock:                clk,
+			KeyTTL:               time.Hour,
+			ClaimTTL:             time.Hour,
+			KVUseMemEngine:       false,
+			KVPebblePoolDBs:      4,
+			KVCacheBytes:         40 << 20,
+			KVMemTableBytes:      4 << 20,
+			KVMinBlockCacheBytes: 8 << 20,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = nodeSmall.Close() })
+		appendTermOneBarriers(t, nodeSmall, tbl.KVShardIDs...)
+		err = nodeSmall.ReconcileTable(ctx, tbl)
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
 		require.ErrorContains(t, err, "kv cache")
-
-		mounted := node.mountedKVShards()
-		require.Len(t, mounted, capacity)
-		require.Equal(t, capacity, node.KVMetrics().MountedShards)
+		require.Empty(t, nodeSmall.mountedKVShards())
 	})
 }
 
@@ -764,6 +788,20 @@ type failingSweepEngine struct {
 
 func (e *failingSweepEngine) ScanMeta(cursor []byte, _ int, _ func(k kvstore.Key, m kvstore.Meta) bool) ([]byte, error) {
 	return cursor, e.err
+}
+
+func (e *failingSweepEngine) ApplyWithPartitionSeq(muts []kvengine.Mutation, groupLSN uint64, partSeq partition.PartitionSeq) error {
+	if pse, ok := e.Engine.(kvengine.PartitionSeqEngine); ok {
+		return pse.ApplyWithPartitionSeq(muts, groupLSN, partSeq)
+	}
+	return e.Engine.Apply(muts, groupLSN)
+}
+
+func (e *failingSweepEngine) AppliedPartitionSeq() partition.PartitionSeq {
+	if pse, ok := e.Engine.(kvengine.PartitionSeqEngine); ok {
+		return pse.AppliedPartitionSeq()
+	}
+	return 0
 }
 
 func (b *failingSweepBackend) Open() (kvengine.Engine, error) {
@@ -799,15 +837,22 @@ func TestKVNodeHardeningSweepLoggingAndMetrics(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 
+	sweepPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sweepPool.Close() })
+
 	// 1. Unexpected sweep error is counted and logged.
 	sweepErr := errors.New("injected scan corruption")
-	kvBad, err := OpenKVShard(KVShardConfig{
-		ShardID:        1,
+	kvBad, err := OpenKVGroup(KVGroupConfig{
+		GroupID:        1,
 		Clock:          clk,
 		WALCoord:       wc,
-		Backend:        &failingSweepBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil), err: sweepErr},
+		MemDB:          sweepPool.DBForGroup(1),
 		CommitTracking: true,
 		StartFenced:    true,
+		wrapEngine: func(eng kvengine.Engine) kvengine.Engine {
+			return &failingSweepEngine{Engine: eng, err: sweepErr}
+		},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = kvBad.Close() })
@@ -842,6 +887,7 @@ func TestKVNodeHardeningSweepLoggingAndMetrics(t *testing.T) {
 	}
 	tbl.KVShardIDs = []uint32{1}
 	require.NoError(t, repBad.ApplyTable(ctx, tbl))
+	require.NoError(t, kvBad.SyncPartitionsFromTable(tbl))
 	repBad.OnReportAckTagged(1, 1, clk.MonoNow(), 10*time.Second, clk.NowMS())
 	require.True(t, repBad.IsOpen())
 
@@ -849,7 +895,7 @@ func TestKVNodeHardeningSweepLoggingAndMetrics(t *testing.T) {
 		cfg:   NodeConfig{NodeID: "n1", BootID: "b1", KVSweepBatchLimit: 64},
 		clock: clk,
 		replicas: map[uint32]*mountedShard{
-			1: {shardID: 1, kind: ShardKindKV, kv: kvBad, replica: repBad},
+			1: {shardID: 1, kind: ShardKindKV, kvGroup: kvBad, replica: repBad},
 		},
 	}
 
@@ -868,13 +914,16 @@ func TestKVNodeHardeningSweepLoggingAndMetrics(t *testing.T) {
 	canceledCtx, cancelFn := context.WithCancel(ctx)
 	cancelFn()
 	// Verify benign context.Canceled returned from Scan is skipped cleanly.
-	kvCanceled, err := OpenKVShard(KVShardConfig{
-		ShardID:        2,
+	kvCanceled, err := OpenKVGroup(KVGroupConfig{
+		GroupID:        2,
 		Clock:          clk,
 		WALCoord:       wc,
-		Backend:        &failingSweepBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil), err: context.Canceled},
+		MemDB:          sweepPool.DBForGroup(2),
 		CommitTracking: true,
 		StartFenced:    true,
+		wrapEngine: func(eng kvengine.Engine) kvengine.Engine {
+			return &failingSweepEngine{Engine: eng, err: context.Canceled}
+		},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = kvCanceled.Close() })
@@ -906,9 +955,10 @@ func TestKVNodeHardeningSweepLoggingAndMetrics(t *testing.T) {
 	}
 	tbl2.KVShardIDs = []uint32{1, 2}
 	require.NoError(t, repCanceled.ApplyTable(ctx, tbl2))
+	require.NoError(t, kvCanceled.SyncPartitionsFromTable(tbl2))
 	repCanceled.OnReportAckTagged(1, 1, clk.MonoNow(), 10*time.Second, clk.NowMS())
 	node.replicas = map[uint32]*mountedShard{
-		2: {shardID: 2, kind: ShardKindKV, kv: kvCanceled, replica: repCanceled},
+		2: {shardID: 2, kind: ShardKindKV, kvGroup: kvCanceled, replica: repCanceled},
 	}
 	node.sweepMountedKVShards(ctx, cursors, initialized)
 	_ = canceledCtx
@@ -1042,7 +1092,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 
 	// 1. Key routing to a different shard -> WrongShardError with expected shard ID.
 	t.Run("wrong shard routing returns WrongShardError with expected shard", func(t *testing.T) {
-		_, _, _, err := n1.validateKVShardAccess(ClientHeader{ShardID: kvFollowerSID}, keyOnPrimary, true)
+		_, _, _, _, _, err := n1.validateKVShardAccess(ClientHeader{ShardID: kvFollowerSID}, keyOnPrimary, true)
 		var wse *WrongShardError
 		require.ErrorAs(t, err, &wse)
 		require.Equal(t, kvFollowerSID, wse.ShardID)
@@ -1157,7 +1207,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 			{name: "run shard", sid: runSID},
 			{name: "idem shard", sid: idemSID},
 		} {
-			_, _, _, accessErr := n1.validateKVShardAccess(ClientHeader{ShardID: nonKV.sid}, keyOnPrimary, true)
+			_, _, _, _, _, accessErr := n1.validateKVShardAccess(ClientHeader{ShardID: nonKV.sid}, keyOnPrimary, true)
 			var wse *WrongShardError
 			require.ErrorAs(t, accessErr, &wse, nonKV.name)
 			require.Equal(t, nonKV.sid, wse.ShardID)
@@ -1186,7 +1236,7 @@ func TestKVNodeHardeningNegativeRPCAccessControl(t *testing.T) {
 			},
 		}
 		for _, sid := range []uint32{runSID, idemSID} {
-			_, _, _, err := nNoTbl.validateKVShardAccess(ClientHeader{ShardID: sid}, keyOnPrimary, false)
+			_, _, _, _, _, err := nNoTbl.validateKVShardAccess(ClientHeader{ShardID: sid}, keyOnPrimary, false)
 			var wse *WrongShardError
 			require.ErrorAs(t, err, &wse)
 			require.Contains(t, wse.Reason, "kv shard not mounted")

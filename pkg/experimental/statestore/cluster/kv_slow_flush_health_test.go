@@ -10,6 +10,8 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -456,7 +458,9 @@ func TestKVPromotionSlowDrainRecoversWithoutRestart(t *testing.T) {
 
 		// Pre-mount the upcoming KV shard with a stalledHealthEngine so its
 		// synchronous promotion drain blocks past defaultPromoteFlushTimeout (10s).
-		h := newKVBackendHarness(t, kvBackendPebble, 9402)
+		stalledPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(t, err)
+		defer func() { _ = stalledPool.Close() }()
 		stalledEng := &stalledHealthEngine{
 			applyBlockCh: make(chan struct{}),
 			applyEntered: make(chan struct{}, 4),
@@ -465,15 +469,19 @@ func TestKVPromotionSlowDrainRecoversWithoutRestart(t *testing.T) {
 		unblockApply := func() { unblockOnce.Do(func() { close(stalledEng.applyBlockCh) }) }
 		defer unblockApply()
 
-		sh, err := OpenKVShard(KVShardConfig{
-			ShardID:          shardID,
+		sh, err := OpenKVGroup(KVGroupConfig{
+			GroupID:          shardID,
 			Clock:            clk,
 			WALCoord:         node.walCoord,
 			WAL:              node.walCoord.WAL(),
-			Backend:          &stalledHealthBackend{KVSnapshotEngine: h.newBackend(t), eng: stalledEng},
+			MemDB:            stalledPool.DBForGroup(shardID),
 			CommitTracking:   false,
 			StartFenced:      false,
 			DeferEngineApply: true,
+			wrapEngine: func(eng kvengine.Engine) kvengine.Engine {
+				stalledEng.Engine = eng
+				return stalledEng
+			},
 		})
 		require.NoError(t, err)
 
@@ -507,7 +515,7 @@ func TestKVPromotionSlowDrainRecoversWithoutRestart(t *testing.T) {
 		node.replicas[shardID] = &mountedShard{
 			shardID: shardID,
 			kind:    ShardKindKV,
-			kv:      sh,
+			kvGroup: sh,
 			store:   sh,
 			snap:    sh,
 			replica: rep,

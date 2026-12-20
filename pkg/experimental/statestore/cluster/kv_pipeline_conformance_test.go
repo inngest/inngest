@@ -293,8 +293,16 @@ func (r *kvPipelineRecorder) readWAL(t *testing.T, w *wal.WAL) []kvSpecRec {
 		switch rec.Type {
 		case wal.RecShardReset, wal.RecShardTruncate:
 			return nil
-		case wal.RecKVOp:
-			muts, decErr := kvengine.DecodeMutations(nil, rec.Payload)
+		case wal.RecKVOp, wal.RecPartitionBatch:
+			payload, ok, decErr := decodeKVWALRecordPayload(rec)
+			if decErr != nil {
+				return decErr
+			}
+			if !ok {
+				recs = append(recs, kvSpecRec{Op: "Other"})
+				return nil
+			}
+			muts, decErr := kvengine.DecodeMutations(nil, payload)
 			if decErr != nil {
 				return decErr
 			}

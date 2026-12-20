@@ -24,6 +24,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -3415,6 +3416,32 @@ func (e *stalledHealthEngine) Apply(muts []kvengine.Mutation, lsn uint64) error 
 		return *p
 	}
 	return e.Engine.Apply(muts, lsn)
+}
+
+func (e *stalledHealthEngine) ApplyWithPartitionSeq(muts []kvengine.Mutation, lsn uint64, partSeq partition.PartitionSeq) error {
+	if e.applyBlockCh != nil {
+		if e.applyEntered != nil {
+			select {
+			case e.applyEntered <- struct{}{}:
+			default:
+			}
+		}
+		<-e.applyBlockCh
+	}
+	if p := e.applyErr.Load(); p != nil {
+		return *p
+	}
+	if pse, ok := e.Engine.(kvengine.PartitionSeqEngine); ok {
+		return pse.ApplyWithPartitionSeq(muts, lsn, partSeq)
+	}
+	return e.Engine.Apply(muts, lsn)
+}
+
+func (e *stalledHealthEngine) AppliedPartitionSeq() partition.PartitionSeq {
+	if pse, ok := e.Engine.(kvengine.PartitionSeqEngine); ok {
+		return pse.AppliedPartitionSeq()
+	}
+	return 0
 }
 
 func (e *stalledHealthEngine) BackgroundError() error {

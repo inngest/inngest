@@ -752,6 +752,18 @@ func isRetryableClientError(err error) (retryable bool, hintAddr string, immedia
 	if errors.As(err, &wse) {
 		return true, "", true
 	}
+	var pme *PartitionMovedError
+	if errors.As(err, &pme) {
+		return true, pme.PrimaryAddr, pme.PrimaryAddr != ""
+	}
+	if errors.Is(err, ErrPartitionMoved) ||
+		errors.Is(err, ErrPartFrozen) ||
+		errors.Is(err, ErrPartStaleEpoch) ||
+		errors.Is(err, ErrPartFutureEpoch) ||
+		errors.Is(err, ErrPartReclaimed) ||
+		errors.Is(err, ErrPartNotFound) {
+		return true, "", false
+	}
 	if errors.Is(err, engine.ErrFenced) ||
 		errors.Is(err, engine.ErrEngineClosed) ||
 		errors.Is(err, stqueue.ErrFenced) ||
@@ -990,6 +1002,15 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			switch {
 			case errors.Is(wireErr, ErrWrongShard):
 				reason = "wrong_shard"
+			case errors.Is(wireErr, ErrPartitionMoved),
+				errors.Is(wireErr, ErrPartReclaimed),
+				errors.Is(wireErr, ErrPartNotFound):
+				reason = "partition_moved"
+			case errors.Is(wireErr, ErrPartFrozen):
+				reason = "partition_frozen"
+			case errors.Is(wireErr, ErrPartStaleEpoch),
+				errors.Is(wireErr, ErrPartFutureEpoch):
+				reason = "partition_epoch"
 			case errors.Is(wireErr, ErrNotPrimary),
 				errors.Is(wireErr, engine.ErrFenced),
 				errors.Is(wireErr, engine.ErrEngineClosed),

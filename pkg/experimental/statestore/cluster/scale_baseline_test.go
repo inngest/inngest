@@ -760,7 +760,7 @@ func measureFullListPassesAtScale(tb testing.TB, totalShards int) fullListPassRo
 			if err != nil {
 				tb.Fatalf("NewKey: %v", err)
 			}
-			if _, err := ms.kv.Table().Set(ctx, kvstore.SetReq{
+			if _, err := ms.kvGroup.Table().Set(ctx, kvstore.SetReq{
 				Key:   k,
 				Value: kvVal,
 				TTL:   time.Second,

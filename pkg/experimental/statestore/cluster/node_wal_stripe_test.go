@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/stretchr/testify/require"
@@ -270,21 +271,25 @@ func TestNodeWALStripeHaltedIsolation(t *testing.T) {
 	require.NoError(t, n.walLayout.Bind(2))
 	require.NotSame(t, n.shardWAL(1), n.shardWAL(2))
 
-	kv1, err := OpenKVShard(KVShardConfig{
-		ShardID:          1,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = memPool.Close() })
+
+	kv1, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          1,
 		Clock:            clk,
 		WALCoord:         n.WALCoordinatorForShard(1),
-		Backend:          NewMemKVSnapshotter(nil),
+		MemDB:            memPool.DBForGroup(1),
 		DeferEngineApply: true,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = kv1.Close() })
 
-	kv2, err := OpenKVShard(KVShardConfig{
-		ShardID:          2,
+	kv2, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          2,
 		Clock:            clk,
 		WALCoord:         n.WALCoordinatorForShard(2),
-		Backend:          NewMemKVSnapshotter(nil),
+		MemDB:            memPool.DBForGroup(2),
 		DeferEngineApply: true,
 	})
 	require.NoError(t, err)
@@ -337,8 +342,8 @@ func TestNodeWALStripeHaltedIsolation(t *testing.T) {
 	require.False(t, n.walAboveFastReclaimThreshold())
 	reclaimErrsBefore := n.walReclaimErrors.Load()
 	_, err = n.reclaimWALShards([]*mountedShard{
-		{shardID: 1, kv: kv1},
-		{shardID: 2, kv: kv2},
+		{shardID: 1, kvGroup: kv1},
+		{shardID: 2, kvGroup: kv2},
 	}, true)
 	require.NoError(t, err)
 	require.Equal(t, reclaimErrsBefore, n.walReclaimErrors.Load())

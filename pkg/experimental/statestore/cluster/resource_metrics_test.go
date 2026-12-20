@@ -447,7 +447,7 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 	require.NotNil(t, kvMS)
 	require.NotNil(t, idemMS)
 	require.NotNil(t, qMS)
-	kvShard := kvMS.kv
+	kvShard := kvMS.kvGroup
 	idemShard := idemMS.idem
 	qShard := qMS.queue
 	require.NotNil(t, kvShard)
@@ -1367,7 +1367,7 @@ func TestMetricsCatchupTXEqualsRXDeltaAndSnapshotLive(t *testing.T) {
 	// Seed 2 replicated writes while RF=2 is in sync so both replicas share a common WAL prefix.
 	writeKV("seed-1", 256)
 	writeKV("seed-2", 512)
-	_, pDurSeed, _, _ := pNode.replicas[shardID].kv.WALState()
+	_, pDurSeed, _, _ := pNode.replicas[shardID].kvGroup.WALState()
 	require.Eventually(t, func() bool {
 		clk.Advance(25 * time.Millisecond)
 		grantLease()

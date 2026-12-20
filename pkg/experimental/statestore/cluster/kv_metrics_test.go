@@ -7,8 +7,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
@@ -187,17 +187,22 @@ func TestReplicatorRF1ShrinkWakesBufferedWaiterAfterPartialAdvance(t *testing.T)
 }
 
 func TestKVPebbleStallMetrics(t *testing.T) {
-	eng := &failingApplyFlushEngine{MemEngine: kvengine.NewMemEngine(), pebble: kvpebble.PebbleHealthStats{
-		MemTableStalledBatches: 3, MemTableStallUS: 1250,
-		L0StalledBatches: 1, L0StallUS: 300,
-	}}
-	kv, err := OpenKVShard(KVShardConfig{
-		ShardID: 1,
-		Backend: &slowFlushBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil), eng: eng},
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
+	require.NoError(t, err)
+	defer func() { _ = memPool.Close() }()
+	kv, err := OpenKVGroup(KVGroupConfig{
+		GroupID: 1,
+		MemDB:   memPool.DBForGroup(1),
+		healthStatsFn: func() kvpebble.PebbleHealthStats {
+			return kvpebble.PebbleHealthStats{
+				MemTableStalledBatches: 3, MemTableStallUS: 1250,
+				L0StalledBatches: 1, L0StallUS: 300,
+			}
+		},
 	})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, kv.Close()) }()
-	n := &Node{replicas: map[uint32]*mountedShard{1: {shardID: 1, kind: ShardKindKV, kv: kv}}}
+	n := &Node{replicas: map[uint32]*mountedShard{1: {shardID: 1, kind: ShardKindKV, kvGroup: kv}}}
 	sd, ok := n.ShardDebug(1)
 	require.True(t, ok)
 	require.Equal(t, uint64(1250), sd.KVPebbleMemStallUS)

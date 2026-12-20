@@ -742,7 +742,11 @@ func readKVWALOps(
 	var minSeen uint64
 	if w != nil {
 		err := w.ReplayShardRange(shardID, 1, 0, func(rec wal.Record) error {
-			if rec.Type != wal.RecKVOp {
+			payload, ok, decErr := decodeKVWALRecordPayload(rec)
+			if decErr != nil {
+				return decErr
+			}
+			if !ok {
 				return nil
 			}
 			if minSeen == 0 || rec.LSN < minSeen {
@@ -751,7 +755,7 @@ func readKVWALOps(
 			if rec.LSN > maxLSN {
 				maxLSN = rec.LSN
 			}
-			muts, decErr := kvengine.DecodeMutations(nil, rec.Payload)
+			muts, decErr := kvengine.DecodeMutations(nil, payload)
 			if decErr != nil {
 				return decErr
 			}
@@ -1910,7 +1914,7 @@ func readShardCommitWAL(
 			kind := "data"
 			if rec.Type == wal.RecTermBarrier {
 				kind = "barrier"
-			} else if rec.Type != wal.RecKVOp && rec.Type != wal.RecQueueOp {
+			} else if rec.Type != wal.RecKVOp && rec.Type != wal.RecPartitionBatch && rec.Type != wal.RecQueueOp {
 				return nil
 			}
 			byLSN[rec.LSN] = shardCommitWALRec{

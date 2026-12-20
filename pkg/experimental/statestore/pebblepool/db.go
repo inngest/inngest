@@ -1054,9 +1054,19 @@ func (d *DB) readPartitionMetaUnchecked(groupID uint32, partID partition.Partiti
 	return m, true, nil
 }
 
-// ListPartitions returns all non-deleted (StateActive or StateFrozen)
-// partitions belonging to groupID.
+// ListPartitions returns all non-deleted (StateActive, StateFrozen, or
+// StateStaging) partitions belonging to groupID.
 func (d *DB) ListPartitions(groupID uint32) ([]PartitionEntry, error) {
+	return d.listPartitions(groupID, false)
+}
+
+// ListAllPartitions returns all partition metadata entries belonging to groupID,
+// including StateDeleted tombstones (used to recover durable ReclaimedBelowEpoch).
+func (d *DB) ListAllPartitions(groupID uint32) ([]PartitionEntry, error) {
+	return d.listPartitions(groupID, true)
+}
+
+func (d *DB) listPartitions(groupID uint32, includeDeleted bool) ([]PartitionEntry, error) {
 	if err := d.acquireOp(); err != nil {
 		return nil, err
 	}
@@ -1106,7 +1116,7 @@ func (d *DB) ListPartitions(groupID uint32) ([]PartitionEntry, error) {
 		if err != nil {
 			return nil, err
 		}
-		if meta.State == StateDeleted {
+		if !includeDeleted && meta.State == StateDeleted {
 			continue
 		}
 		out = append(out, PartitionEntry{

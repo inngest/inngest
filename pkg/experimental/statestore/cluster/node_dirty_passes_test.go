@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -42,7 +43,7 @@ func TestNodeDirtySetPeriodicPassesSkipIdleShards(t *testing.T) {
 	node.mu.RLock()
 	for sid, ms := range node.replicas {
 		switch {
-		case ms.kv != nil:
+		case ms.kvGroup != nil:
 			kvIDs = append(kvIDs, sid)
 		case ms.queue != nil:
 			queueIDs = append(queueIDs, sid)
@@ -280,7 +281,7 @@ func TestNodeDirtySetSurvivesTransientLeaseLapseAndReopen(t *testing.T) {
 	var kvSID, qSID uint32
 	node.mu.RLock()
 	for sid, ms := range node.replicas {
-		if ms.kv != nil && kvSID == 0 {
+		if ms.kvGroup != nil && kvSID == 0 {
 			kvSID = sid
 		}
 		if ms.queue != nil && qSID == 0 {
@@ -562,7 +563,7 @@ func TestNodeBufferedCommitDoesNotLosePersistenceWakeup(t *testing.T) {
 	var sid uint32
 	node.mu.RLock()
 	for id, ms := range node.replicas {
-		if ms.kv != nil {
+		if ms.kvGroup != nil {
 			sid = id
 			break
 		}
@@ -739,7 +740,7 @@ func TestNodeQueuePiggybackedWALCommitNotifiesTableAndTrimsCold(t *testing.T) {
 	var kvSID, qSID uint32
 	node.mu.RLock()
 	for sid, ms := range node.replicas {
-		if ms.kv != nil {
+		if ms.kvGroup != nil {
 			kvSID = sid
 		}
 		if ms.queue != nil {
@@ -922,21 +923,25 @@ func TestNodeDirtyPassesKVTraceControlRecordAndHaltedStripeIsolation(t *testing.
 	require.NotZero(t, s0)
 	require.NotZero(t, s1)
 
-	openKV := func(sid uint32) *KVShard {
-		sh, openErr := OpenKVShard(KVShardConfig{
-			ShardID:          sid,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = memPool.Close() })
+
+	openKV := func(sid uint32) *KVGroup {
+		sh, openErr := OpenKVGroup(KVGroupConfig{
+			GroupID:          sid,
 			NodeID:           n.cfg.NodeID,
 			TraceSink:        n.cfg.TraceSink,
 			Clock:            clk,
 			WALCoord:         n.WALCoordinatorForShard(sid),
 			WAL:              n.shardWAL(sid),
 			DirtySet:         &n.runtimeDirty,
-			Backend:          NewMemKVSnapshotter(nil),
+			MemDB:            memPool.DBForGroup(sid),
 			DeferEngineApply: true,
 		})
 		require.NoError(t, openErr)
 		n.mu.Lock()
-		n.replicas[sid] = &mountedShard{shardID: sid, kv: sh, store: sh}
+		n.replicas[sid] = &mountedShard{shardID: sid, kvGroup: sh, store: sh}
 		n.mu.Unlock()
 		t.Cleanup(func() {
 			n.mu.Lock()

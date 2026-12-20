@@ -334,8 +334,8 @@ func (n *Node) Status() NodeStatus {
 			out.OpenPrimaries++
 		}
 		if !closed {
-			if ms.kv != nil {
-				if cs, ok := kvPebbleCompactionStats(ms.kv); ok {
+			if ms.kvGroup != nil {
+				if cs, ok := kvPebbleCompactionStats(ms.kvGroup); ok {
 					pebbleCompact.add(cs)
 				}
 			}
@@ -633,12 +633,10 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		}
 	}
 
-	if ms.kv != nil {
-		if kvTbl := ms.kv.Table(); kvTbl != nil {
-			sd.KVOverlayBytes = kvTbl.OverlayBytes()
-			sd.KVOverlayBudget = kvTbl.OverlayBudget()
-		}
-		hs := ms.kv.HealthStats()
+	if ms.kvGroup != nil {
+		sd.KVOverlayBytes = ms.kvGroup.OverlayBytes()
+		sd.KVOverlayBudget = ms.kvGroup.OverlayBudget()
+		hs := ms.kvGroup.HealthStats()
 		sd.KVApplyErrors = hs.ApplyErrors
 		sd.KVFlushErrors = hs.FlushErrors
 		sd.KVLastApplyErr = hs.LastApplyErr

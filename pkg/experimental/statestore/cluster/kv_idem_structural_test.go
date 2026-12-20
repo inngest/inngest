@@ -20,6 +20,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -789,12 +790,16 @@ func TestKVAndIdemHealthStatsAndWarnLogging(t *testing.T) {
 	defer func() { _ = sweepWAL.Close() }()
 	sweepCoord := wal.NewNodeWALCoordinator(sweepWAL, clk)
 
-	kvSweep, err := OpenKVShard(KVShardConfig{
-		ShardID:        60,
+	sweepPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	defer func() { _ = sweepPool.Close() }()
+
+	kvSweep, err := OpenKVGroup(KVGroupConfig{
+		GroupID:        60,
 		Clock:          clk,
 		WALCoord:       sweepCoord,
 		WAL:            sweepWAL,
-		Backend:        NewMemKVSnapshotter(nil),
+		MemDB:          sweepPool.DBForGroup(60),
 		CommitTracking: true,
 		StartFenced:    true,
 	})
@@ -848,7 +853,7 @@ func TestKVAndIdemHealthStatsAndWarnLogging(t *testing.T) {
 		cfg:   NodeConfig{NodeID: "n1", BootID: "b1", KVSweepBatchLimit: 50},
 		clock: clk,
 		replicas: map[uint32]*mountedShard{
-			60: {shardID: 60, kind: ShardKindKV, kv: kvSweep, replica: repSweep},
+			60: {shardID: 60, kind: ShardKindKV, kvGroup: kvSweep, replica: repSweep},
 		},
 	}
 	// Start from cursor nil (start of keyspace) so all 150 expired keys lie ahead

@@ -996,8 +996,8 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 	// DecodeKVRangeResp rejects entry count > MaxRangeLimit without OOM.
 	var badRangeResp []byte
 	badRangeResp = binary.LittleEndian.AppendUint16(badRangeResp, uint16(WireErrNone))
-	badRangeResp = append(badRangeResp, 0)                                          // HasMore = false
-	badRangeResp = binary.LittleEndian.AppendUint32(badRangeResp, 0)                // empty NextCursor
+	badRangeResp = append(badRangeResp, 0)                           // HasMore = false
+	badRangeResp = binary.LittleEndian.AppendUint32(badRangeResp, 0) // empty NextCursor
 	badRangeResp = binary.LittleEndian.AppendUint32(badRangeResp, kvstore.MaxRangeLimit+1)
 	if _, err := DecodeKVRangeResp(badRangeResp); !errors.Is(err, ErrInvalidMessage) {
 		t.Fatalf("DecodeKVRangeResp(MaxRangeLimit+1): got %v, want ErrInvalidMessage", err)
@@ -1055,6 +1055,8 @@ func TestKVCodecRejectsInvalidKeyAndOversizedLengths(t *testing.T) {
 	oversizedRem = binary.LittleEndian.AppendUint32(oversizedRem, hdr.ShardID)
 	oversizedRem = binary.LittleEndian.AppendUint64(oversizedRem, hdr.Epoch)
 	oversizedRem = binary.LittleEndian.AppendUint64(oversizedRem, hdr.TableVersion)
+	oversizedRem = binary.LittleEndian.AppendUint64(oversizedRem, uint64(hdr.PartitionID))
+	oversizedRem = binary.LittleEndian.AppendUint64(oversizedRem, uint64(hdr.OwnershipEpoch))
 	oversizedRem = append(oversizedRem, validKey.Tenant[:]...)
 	oversizedRem = append(oversizedRem, uint8(validKey.Kind))
 	oversizedRem = append(oversizedRem, validKey.NSLen)
@@ -1382,6 +1384,8 @@ func TestKVCodecGoldenWireLayout(t *testing.T) {
 		b = binary.LittleEndian.AppendUint32(b, hdr.ShardID)
 		b = binary.LittleEndian.AppendUint64(b, hdr.Epoch)
 		b = binary.LittleEndian.AppendUint64(b, hdr.TableVersion)
+		b = binary.LittleEndian.AppendUint64(b, uint64(hdr.PartitionID))
+		b = binary.LittleEndian.AppendUint64(b, uint64(hdr.OwnershipEpoch))
 		return b
 	}
 	appendKey := func(b []byte, k kvstore.Key) []byte {

@@ -26,13 +26,14 @@ const (
 	// [0x03][partID:8B BE][incarnation:8B BE].
 	DataPrefixLen = 1 + 8 + 8
 
-	groupMetaVersion     uint8 = 1
-	groupMetaValLen            = 1 + 8
-	PartitionMetaVersion uint8 = 1
-	partMetaValLen             = 1 + 1 + 6*8 // 50 bytes
-	reclaimValVersion    uint8 = 1
-	reclaimValLen              = 1 + 1 + 8 // 10 bytes
-	counterValLen              = 8
+	groupMetaVersion       uint8 = 1
+	groupMetaValLen              = 1 + 8
+	PartitionMetaVersion   uint8 = 1
+	partMetaValLenV1Legacy       = 1 + 1 + 6*8 // 50 bytes
+	partMetaValLen               = 1 + 1 + 7*8 // 58 bytes
+	reclaimValVersion      uint8 = 1
+	reclaimValLen                = 1 + 1 + 8 // 10 bytes
+	counterValLen                = 8
 )
 
 var (
@@ -53,11 +54,14 @@ const (
 	StateFrozen PartitionState = 2
 	// StateDeleted indicates a logically hidden partition pending physical reclamation.
 	StateDeleted PartitionState = 3
+	// StateStaging indicates a migration destination partition receiving
+	// snapshot/tail data prior to activation (not serving client traffic).
+	StateStaging PartitionState = 4
 )
 
 // Valid reports whether s is a defined PartitionState.
 func (s PartitionState) Valid() bool {
-	return s == StateActive || s == StateFrozen || s == StateDeleted
+	return s == StateActive || s == StateFrozen || s == StateDeleted || s == StateStaging
 }
 
 // String returns a human-readable representation of s.
@@ -69,6 +73,8 @@ func (s PartitionState) String() string {
 		return "frozen"
 	case StateDeleted:
 		return "deleted"
+	case StateStaging:
+		return "staging"
 	default:
 		return fmt.Sprintf("unknown(%d)", uint8(s))
 	}
@@ -92,6 +98,7 @@ type PartitionMeta struct {
 	OwnershipEpoch      uint64
 	FrozenAtSeq         uint64
 	FrozenEpoch         uint64
+	ReclaimedBelowEpoch uint64
 }
 
 // ReclaimReason distinguishes pre-registered staging incarnations from retired
@@ -189,12 +196,13 @@ func EncodePartMeta(dst *[partMetaValLen]byte, m PartitionMeta) ([]byte, error) 
 	binary.BigEndian.PutUint64(dst[26:34], m.OwnershipEpoch)
 	binary.BigEndian.PutUint64(dst[34:42], m.FrozenAtSeq)
 	binary.BigEndian.PutUint64(dst[42:50], m.FrozenEpoch)
+	binary.BigEndian.PutUint64(dst[50:58], m.ReclaimedBelowEpoch)
 	return dst[:], nil
 }
 
 // DecodePartMeta decodes a versioned binary PartitionMeta value.
 func DecodePartMeta(raw []byte) (PartitionMeta, error) {
-	if len(raw) != partMetaValLen {
+	if len(raw) != partMetaValLen && len(raw) != partMetaValLenV1Legacy {
 		return PartitionMeta{}, fmt.Errorf("%w: partition meta length %d != %d", ErrCorruptMeta, len(raw), partMetaValLen)
 	}
 	ver := raw[0]
@@ -209,6 +217,10 @@ func DecodePartMeta(raw []byte) (PartitionMeta, error) {
 	if !ValidIncarnation(inc) {
 		return PartitionMeta{}, fmt.Errorf("%w: invalid incarnation %d", ErrCorruptMeta, inc)
 	}
+	var reclaimedBelow uint64
+	if len(raw) == partMetaValLen {
+		reclaimedBelow = binary.BigEndian.Uint64(raw[50:58])
+	}
 	return PartitionMeta{
 		Version:             ver,
 		State:               state,
@@ -218,6 +230,7 @@ func DecodePartMeta(raw []byte) (PartitionMeta, error) {
 		OwnershipEpoch:      binary.BigEndian.Uint64(raw[26:34]),
 		FrozenAtSeq:         binary.BigEndian.Uint64(raw[34:42]),
 		FrozenEpoch:         binary.BigEndian.Uint64(raw[42:50]),
+		ReclaimedBelowEpoch: reclaimedBelow,
 	}, nil
 }
 

@@ -4009,7 +4009,7 @@ func TestNodeSharedWALPebbleReinstallKeepsMarkerAfterWALRelease(t *testing.T) {
 			n := newStuckWALNode(t, 9435)
 			sid := n.kvs[0]
 			escalate := n.node.KVShard(sid).EscalateStuckFenced
-			hasMarker := n.node.KVShard(sid).backend.HasInstallMarker
+			hasMarker := n.node.KVShard(sid).HasInstallMarker
 			if kind == ShardKindIdem {
 				sid = n.idems[0]
 				escalate = n.node.IdemStore(sid).EscalateStuckFenced
