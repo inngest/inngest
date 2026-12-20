@@ -427,6 +427,23 @@ Since `pkg/experimental/statestore` has never been deployed, replace mixed-versi
 
 ## Phase-by-Phase Acceptance, Benchmark Gates & Transition Plan
 
+### Engineering, Seam-Testing & Transaction Rules (All Phases)
+
+Per [pkg/experimental/statestore/AGENTS.md](../../pkg/experimental/statestore/AGENTS.md), every implementation pass from Phase 2.3 through Phase 9 follows four non-negotiable engineering rules:
+
+1. **Single-seam scoped passes (~1,000–1,500 LOC max):** Never bundle multiple state machines (storage + replication + wire codecs + client retries + broad test rewrites) into one pass. Land, review, and commit each seam independently.
+2. **Pre-code 4-point seam contract:**
+   - Persist every protocol state explicitly on disk (zero memory-only safety flags that vanish across restart or stale table replay).
+   - Specify both **primary and RF3 follower** semantics for every new WAL op/record (followers must fail closed with catchup rather than ACKing empty state for out-of-band imports).
+   - Enforce **deferred-apply lag safety** (`Apply(old)` running after newer `Stage`/`Commit` or bounce-back must be monotonic and epoch-fenced).
+   - Register every new cross-component mutex in `internal/lockrank` so `-tags=lockrank` catches AB-BA inversions automatically.
+3. **Mandatory seam & failure-case tests alongside implementation:** Every stateful change must include tests for (a) RF3 follower failover immediately after every new op/import, (b) paused background applier (`DeferEngineApply`) lag interleavings, (c) crash + shared-WAL replay after multi-hop `G1 → G2 → G1`, (d) restart mid-every-phase + background sweep/maintenance tick, and (e) stale CP table / delayed RPC / timeout-after-commit delivery.
+4. **Full-stack transaction coverage (Go + Conformance + Tests + TLA+):** Every multi-step or cross-partition transaction (CAS, `CommitLease`, `Idem + Run`, durable outbox + `RetiredThroughOpID`, 7-step `PartitionMove` / split `Activate + Ack`, abort/compensation) must be verified across all four layers:
+   - **TLA+:** Model every real split RPC/CP step separately (no fused atomic steps), crashes between every pair of steps, delayed/reordered messages, and negative `*_Bug*.cfg` controls with real teeth.
+   - **Go:** Defense-in-depth fencing at CP (CAS + monotonic epoch/gen), group handler, and storage layer (rejecting frozen/stale writes; never trusting unverified watermarks).
+   - **Trace conformance (`everystate conform`, zero `-stutter`):** Validate real Go execution traces (happy path, abort, failover, rollback) directly against the matching `.tla` spec.
+   - **Go fault-injection tests:** Crash at every transaction boundary, `ErrMutationOutcomeUnknown` non-idempotent retry safety, delayed post-GC duplicates, concurrent conflicting transactions, and live migration of either participant mid-transaction.
+
 Every phase must pass the **common exit bar** before the next phase starts:
 1. Independent read-only adversarial review (0 P0 / 0 P1 findings; re-audit any newly added barriers or protocol transitions).
 2. TLA+ & `everystate conform` (zero `-stutter`) for every touched protocol/state machine, plus all `*_Bug*.cfg` negative controls passing.

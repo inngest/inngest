@@ -6,6 +6,67 @@ formal TLA+ specifications (`shard/spec/*.tla`, `cluster/spec/*.tla`,
 enforcement (`-tags=lockrank`), buggify/mutant suites, and TLA+ trace
 conformance tests.
 
+## Engineering & Pre-Code Seam Rules
+
+Before writing non-trivial stateful code in `cluster/`, `shard/`, `kvstore/`,
+`queue/`, `record/`, `pebblepool/`, or `coldlog/`:
+
+1. **Keep implementation passes narrow (~1,000–1,500 LOC, one seam per pass):**
+   - Never bundle multiple state machines (e.g., storage engine + replication +
+     wire codecs + client retries + large test migrations) into a single pass.
+     Land and review each seam independently before wiring them together.
+2. **Write the 4-point seam contract before coding:**
+   - **Persistent protocol states:** Every protocol state must have an explicit
+     durable representation on disk (e.g., `StateStaging`, `StateFrozen`,
+     `ReclaimedBelowEpoch`, durable cut `FrozenAtSeq`). Never track safety
+     fences solely in memory where restart or stale table replay can drop them.
+   - **Primary AND RF3 follower semantics:** Explicitly define what a follower
+     does for every new WAL record/op type (especially metadata-only control
+     ops referencing out-of-band snapshots or files — followers must fail closed
+     with catchup rather than ACKing empty state).
+   - **Deferred-apply lag safety (`DeferEngineApply=true`):** Assume `Apply(old)`
+     runs *after* newer `Stage`/`Commit` ops or bounce-back imports. Every
+     apply/control handler must be monotonic and epoch-fenced against newer
+     staged state (never unconditionally resetting watermarks backwards).
+   - **Ranked mutexes by default:** Every new mutex in `cluster/`, `shard/`,
+     `kvstore/`, `queue/`, `record/`, and `pebblepool/` that participates in
+     cross-component locking must use `internal/lockrank` (`lockrank.Mutex` /
+     `lockrank.RWMutex`) with an explicit rank so `-tags=lockrank` catches AB-BA
+     inversions automatically.
+3. **Mandatory seam & failure-case tests (written alongside the code, not after review):**
+   - **RF3 follower failover** immediately after every new WAL op, snapshot
+     import, freeze, or control record (verifying followers actually hold the
+     data/fence, not just the primary).
+   - **Paused background applier (`DeferEngineApply`)** interleaving newer
+     writes, cutovers, reclaims, or bounce-backs ahead of lagging `Apply(old)`.
+   - **Crash + shared-WAL replay** after multi-hop `G1 → G2 → G1` reuse (old
+     epoch WAL records replaying against a higher-epoch partition).
+   - **Restart mid-every-phase** (staging, frozen, published-unacked, aborting)
+     followed by background maintenance/TTL sweep ticks.
+   - **Stale CP table, delayed/reordered RPCs, and post-timeout commits**
+     arriving after reclaim, cancel, abort, retarget, or retirement.
+4. **Full-stack transaction coverage (Go + Conformance + Tests + TLA+):**
+   Every multi-step, atomic, or cross-partition transaction (CAS, `CommitLease`,
+   `Idem Claim + CreateRun`, durable outbox `CreateRun + Enqueue` /
+   `RetiredThroughOpID`, 7-step `PartitionMove` / split `ActivateDest +
+   AckActivated`, abort/compensation) must be covered across all four layers:
+   - **TLA+ spec:** Model every split RPC/CP step separately (never fuse two
+     real commits into one atomic TLA+ step), model delayed/reordered commands
+     and crashes between every pair of steps, and include negative `*_Bug*.cfg`
+     controls that genuinely violate the target invariant.
+   - **Go runtime & storage:** Enforce fencing/atomicity at every layer (CP CAS
+     with monotonic generation/epoch + group/partition handler + storage-engine
+     defense-in-depth rejecting frozen/stale writes; never fall back to
+     unverified local/target watermarks).
+   - **Trace conformance (`everystate conform`, zero `-stutter`):** Emit
+     structured traces from real Go execution covering happy paths, aborts,
+     retries, failovers, and rollbacks, and validate them against the `.tla`
+     spec.
+   - **Go fault-injection & differential tests:** Exercise crashes at every
+     transaction boundary, `ErrMutationOutcomeUnknown` / non-idempotent retry
+     fencing, delayed duplicates post-GC/retirement, concurrent conflicting
+     transactions, and live migration of either participant mid-transaction.
+
 ## Mandatory Review Gates Before Committing
 
 Every change touching locking, off-lock I/O, replication, fencing, WAL,
