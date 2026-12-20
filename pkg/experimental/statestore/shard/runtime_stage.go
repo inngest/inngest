@@ -514,7 +514,7 @@ func (r *Runtime) finishCommitPrimary(s Staged) error {
 		return err
 	}
 
-	needPersist := !r.externalCommitPersist && (r.autoPersist.Load() || r.applyNeedsPersistedCommit)
+	needPersist := !r.externalCommitPersist && (r.autoPersist || r.applyNeedsPersistedCommit)
 	if !needPersist {
 		return nil
 	}

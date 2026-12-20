@@ -80,6 +80,7 @@ type ClaimWorkReplayCache struct {
 	entryCount     atomic.Int64
 	minExpiresAtMS atomic.Int64 // math.MaxInt64 when empty; mirrors expHeap[0].expiresAtMS
 	minRemMS       atomic.Int64 // mirrors minRemainingMS for lock-free fast-paths
+	onNonEmpty     atomic.Pointer[func()]
 	maxEntries     int
 	maxBytes       int64
 	minRemainingMS int64
@@ -291,6 +292,26 @@ func (c *ClaimWorkReplayCache) Gen() uint64 {
 	return c.clearGen.Load()
 }
 
+// SetOnNonEmpty installs an optional callback invoked strictly outside c.mu
+// whenever Record or RecordIfGen transitions the replay cache from empty to
+// non-empty so idle shards get marked dirty for replay expiry.
+func (c *ClaimWorkReplayCache) SetOnNonEmpty(fn func()) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.onNonEmpty.Store(nil)
+		return
+	}
+	c.onNonEmpty.Store(&fn)
+}
+
+func (c *ClaimWorkReplayCache) notifyNonEmpty() {
+	if fn := c.onNonEmpty.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+}
+
 // Record stores a non-empty ClaimWorkResp under key until expiresAtMS.  it
 // evicts expired entries at the head of the list, then the oldest entries
 // while len(entries) > maxEntries or totalBytes > maxBytes.  entries larger
@@ -303,8 +324,13 @@ func (c *ClaimWorkReplayCache) Record(key ClaimWorkNonceKey, resp queue.ClaimWor
 	entryBytes := estimateClaimWorkRespBytes(cloned)
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	wasEmpty := len(c.entries) == 0
 	c.recordLocked(key, cloned, entryBytes, expiresAtMS, nowMS)
+	becameNonEmpty := wasEmpty && len(c.entries) > 0
+	c.mu.Unlock()
+	if becameNonEmpty {
+		c.notifyNonEmpty()
+	}
 }
 
 // RecordIfGen stores resp only if the replay cache has not been cleared since
@@ -317,11 +343,17 @@ func (c *ClaimWorkReplayCache) RecordIfGen(expectedGen uint64, key ClaimWorkNonc
 	entryBytes := estimateClaimWorkRespBytes(cloned)
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.clearGen.Load() != expectedGen {
+		c.mu.Unlock()
 		return false
 	}
+	wasEmpty := len(c.entries) == 0
 	c.recordLocked(key, cloned, entryBytes, expiresAtMS, nowMS)
+	becameNonEmpty := wasEmpty && len(c.entries) > 0
+	c.mu.Unlock()
+	if becameNonEmpty {
+		c.notifyNonEmpty()
+	}
 	return true
 }
 

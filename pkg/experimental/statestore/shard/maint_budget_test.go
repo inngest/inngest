@@ -62,4 +62,14 @@ func TestMaintBudgetItemAndDurationCaps(t *testing.T) {
 		require.False(t, b.Exceeded(1_000_000))
 		require.Zero(t, b.Elapsed())
 	})
+
+	t.Run("NilClockRealClockZeroAllocs", func(t *testing.T) {
+		allocs := testing.AllocsPerRun(100, func() {
+			b := StartMaintBudget(16, time.Second, nil)
+			if b.Exceeded(1) {
+				t.Fatal("unexpected exceed")
+			}
+		})
+		require.Zero(t, allocs, "StartMaintBudget with nil Clock must allocate 0 times")
+	})
 }

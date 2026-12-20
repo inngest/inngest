@@ -462,14 +462,14 @@ func TestColdBloom_EvictedRunLockItemAndPendingFinalize(t *testing.T) {
 	log.AutoCommit = true
 	log.AutoPersist = true
 	tbl, err := NewTable(TableOptions{
-		VShard:                 12,
-		Log:                    log,
-		Clock:                  clk,
-		Cold:                   cold,
-		ColdIndex:              counted,
-		MaxKHot:                2,
-		MinKHot:                0,
-		AllowZeroMinKHot:       true,
+		VShard:               12,
+		Log:                  log,
+		Clock:                clk,
+		Cold:                 cold,
+		ColdIndex:            counted,
+		MaxKHot:              2,
+		MinKHot:              0,
+		AllowZeroMinKHot:     true,
 		FinalizePoolMaxBytes: 64, // tight finalize pool so pending finalizes stay staged and spillable
 	})
 	require.NoError(t, err)
@@ -681,11 +681,11 @@ func TestColdBloom_RestorePurityAndMaintainColdSeeding(t *testing.T) {
 	log1.AutoCommit = true
 	log1.AutoPersist = true
 	tbl1, err := NewTable(TableOptions{
-		VShard:                 13,
-		Log:                    log1,
-		Clock:                  clk,
-		Cold:                   cold,
-		ColdIndex:              pebbleIdx,
+		VShard:           13,
+		Log:              log1,
+		Clock:            clk,
+		Cold:             cold,
+		ColdIndex:        pebbleIdx,
 		MaxKHot:          2,
 		MinKHot:          0,
 		AllowZeroMinKHot: true,
@@ -729,11 +729,11 @@ func TestColdBloom_RestorePurityAndMaintainColdSeeding(t *testing.T) {
 	log2.AutoCommit = true
 	log2.AutoPersist = true
 	tbl2, err := NewTable(TableOptions{
-		VShard:                 13,
-		Log:                    log2,
-		Clock:                  clk,
-		Cold:                   cold,
-		ColdIndex:              counted,
+		VShard:           13,
+		Log:              log2,
+		Clock:            clk,
+		Cold:             cold,
+		ColdIndex:        counted,
 		MaxKHot:          2,
 		MinKHot:          0,
 		AllowZeroMinKHot: true,
@@ -753,7 +753,7 @@ func TestColdBloom_RestorePurityAndMaintainColdSeeding(t *testing.T) {
 	require.False(t, tbl2.coldLockBloom.IsSeeded())
 	require.False(t, tbl2.coldRunItemBloom.IsSeeded())
 	require.True(t, tbl2.HasPendingColdBloomMaint())
-	require.True(t, tbl2.HasPendingColdMaintWork())
+	require.True(t, tbl2.HasMaintenanceWork())
 
 	// Immediately AFTER restore and BEFORE MaintainCold: cold duplicate & singleton
 	// conflict MUST STILL be caught via conservative bypass!
@@ -957,13 +957,13 @@ func TestColdBloom_ConcurrentRace(t *testing.T) {
 	log.AutoCommit = true
 	log.AutoPersist = true
 	tbl, err := NewTable(TableOptions{
-		VShard:                 15,
-		Log:                    log,
-		Clock:                  clk,
-		Cold:                   cold,
-		ColdIndex:              pebbleIdx,
-		MaxKHot:                4,
-		MinKHot:                1,
+		VShard:              15,
+		Log:                 log,
+		Clock:               clk,
+		Cold:                cold,
+		ColdIndex:           pebbleIdx,
+		MaxKHot:             4,
+		MinKHot:             1,
 		ShallowColdMaxBytes: 4 << 10,
 	})
 	require.NoError(t, err)

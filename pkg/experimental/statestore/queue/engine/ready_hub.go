@@ -155,7 +155,7 @@ type readyEntry struct {
 	routeHash         uint64
 	entryID           uint64 // monotonic per-entry tie-breaker for inner readyWeightTree
 	minAtMS           int64
-	indexedMinAtMS    int64  // minAtMS currently keyed in owning l4ReadyGroup.ptrs
+	indexedMinAtMS    int64 // minAtMS currently keyed in owning l4ReadyGroup.ptrs
 	count             int64
 	priority          uint16
 	treeWeight        uint16 // cached resolved weight >= 1 when indexed in l4ReadyGroup.ptrs (0 when solo/non-selectable)
@@ -688,6 +688,7 @@ type ReadyHub struct {
 	ready             map[queue.PointerKey]*readyEntry
 	deferred          map[queue.PointerKey]*readyEntry
 	deferredHeap      deferredEntryHeap
+	deferredCount     atomic.Int64 // mirrors len(deferredHeap) for lock-free HasDeferrals
 	deferredMaxHeap   deferredEntryMaxHeap
 	scopeDeferredMax  map[[16]byte]*scopeDeferredMaxHeap
 	scopeTotalCount   map[[16]byte]int
@@ -1994,6 +1995,7 @@ func (h *ReadyHub) addOrUpdateDeferredLocked(e *readyEntry) {
 		heap.Fix(&h.deferredHeap, e.deferredIdx)
 	} else {
 		heap.Push(&h.deferredHeap, e)
+		h.deferredCount.Store(int64(len(h.deferredHeap)))
 	}
 	if e.deferredMaxIdx >= 0 {
 		heap.Fix(&h.deferredMaxHeap, e.deferredMaxIdx)
@@ -2025,6 +2027,7 @@ func (h *ReadyHub) removeDeferredLocked(e *readyEntry) {
 	}
 	if e.deferredIdx >= 0 {
 		heap.Remove(&h.deferredHeap, e.deferredIdx)
+		h.deferredCount.Store(int64(len(h.deferredHeap)))
 	}
 	if e.deferredMaxIdx >= 0 {
 		heap.Remove(&h.deferredMaxHeap, e.deferredMaxIdx)
@@ -2086,6 +2089,7 @@ func (h *ReadyHub) reclaimEmptyStorageLocked() {
 	h.l1Tree.clear()
 	h.selectableMaxHeap = nil
 	h.deferredHeap = nil
+	h.deferredCount.Store(0)
 	h.deferredMaxHeap = nil
 	h.peakReadyLen = 0
 }
@@ -2524,6 +2528,9 @@ func (h *ReadyHub) VerifyInvariants() error {
 
 	if len(h.deferred) != len(h.deferredHeap) {
 		return fmt.Errorf("readyHub: deferred map len (%d) != deferredHeap len (%d)", len(h.deferred), len(h.deferredHeap))
+	}
+	if got := h.deferredCount.Load(); got != int64(len(h.deferredHeap)) {
+		return fmt.Errorf("readyHub: deferredCount (%d) != deferredHeap len (%d)", got, len(h.deferredHeap))
 	}
 	if len(h.deferred) != len(h.deferredMaxHeap) {
 		return fmt.Errorf("readyHub: deferred map len (%d) != deferredMaxHeap len (%d)", len(h.deferred), len(h.deferredMaxHeap))
@@ -3242,6 +3249,7 @@ func (h *ReadyHub) syncReadyBounded(
 	h.selectableMaxHeap = h.selectableMaxHeap[:0]
 	clear(h.deferredHeap)
 	h.deferredHeap = h.deferredHeap[:0]
+	h.deferredCount.Store(0)
 	clear(h.deferredMaxHeap)
 	h.deferredMaxHeap = h.deferredMaxHeap[:0]
 	h.selectableCount = 0
@@ -3842,16 +3850,11 @@ func (h *ReadyHub) hasExpiredDeferralLocked(nowMS int64) bool {
 	return len(h.deferredHeap) > 0 && h.deferredHeap[0].confirmDeadlineMS <= nowMS
 }
 
-// HasDeferrals reports whether ReadyHub currently holds any deferred entries
-// awaiting confirmation or transient deferral expiry.
+// HasDeferrals reports in O(1) without acquiring ReadyHub.mu whether ReadyHub
+// currently holds any deferred entries awaiting confirmation or transient
+// deferral expiry.
 func (h *ReadyHub) HasDeferrals() bool {
-	if h == nil || h.closed.Load() {
-		return false
-	}
-	h.mu.Lock()
-	n := len(h.deferredHeap)
-	h.mu.Unlock()
-	return n > 0
+	return h != nil && !h.closed.Load() && h.deferredCount.Load() > 0
 }
 
 // HasExpiredDeferrals reports whether ReadyHub currently holds at least one

@@ -118,6 +118,9 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 				LSN:     rec.LSN,
 				Payload: rec.Payload,
 			})
+		default:
+			return fmt.Errorf("%w: shard %d unexpected replicated WAL record type %s (expected %s) at lsn %d",
+				wal.ErrInvalidRecord, r.shardID, rec.Type, r.recordType, rec.LSN)
 		}
 	}
 

@@ -1059,6 +1059,7 @@ func (s *ODirectFIFOWheelStore) writeCompactedSharedSlotLocked(orig *coldSegRef,
 			ak := sharedActiveKey{vshard: orig.vshard, parked: parked}
 			if activeMap[ak] == w {
 				delete(activeMap, ak)
+				s.refreshPendingBlockWorkLocked()
 			}
 			if curDestMeta.activeWriter == w {
 				curDestMeta.activeWriter = nil
@@ -1094,12 +1095,14 @@ func (s *ODirectFIFOWheelStore) writeCompactedDedicatedBlockLocked(orig *coldSeg
 	}
 	allocGen := s.resetGen
 	s.allocatedDedicatedBufs++
+	s.refreshPendingBlockWorkLocked()
 	reserved := true
 	defer func() {
 		if reserved {
 			if s.resetGen == allocGen && s.allocatedDedicatedBufs > 0 {
 				s.allocatedDedicatedBufs--
 			}
+			s.refreshPendingBlockWorkLocked()
 			s.notifyDedicatedWaitLocked()
 		}
 	}()

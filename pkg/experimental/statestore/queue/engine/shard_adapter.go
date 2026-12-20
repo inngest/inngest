@@ -1735,13 +1735,9 @@ func (a *ShardEngineAdapter) QuarantineLocal(markerLSN, walLSN uint64) error {
 	return nil
 }
 
-// HasPendingColdMaintWork includes aborted index writes, pending deletes,
-// cold index scrubs, and tombstones.  these still need cleanup after the last
-// cold item disappears.
-func (t *Table) HasPendingColdMaintWork() bool {
-	return t.hasPendingColdMaintWork(true)
-}
-
+// hasPendingColdMaintWork reports whether aborted index writes, pending
+// deletes, cold index scrubs, or (optionally) superseded tombstones still need
+// cleanup after the last cold item disappears.
 func (t *Table) hasPendingColdMaintWork(checkSupersededTombstones bool) bool {
 	if t == nil {
 		return false

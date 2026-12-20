@@ -346,6 +346,7 @@ func (s *ODirectFIFOWheelStore) commitCheckpointCutLocked(c *checkpointCut) erro
 
 	oldBlocks := s.ckptBlocks[vshard]
 	s.ckptBlocks[vshard] = chunkIDs
+	s.refreshPendingBlockWorkLocked()
 	// buildMergedCheckpointLocked copies the input payload.  LatestCheckpoint copies it for each reader.
 	s.ckptData[vshard] = merged
 	s.ckptSeq[vshard] = seq

@@ -227,20 +227,10 @@ func (s *Shard) UnhealthyError() error { return s.rt.UnhealthyError() }
 // transient retry bound without latching UnhealthyError.
 func (s *Shard) ApplyStalled() bool { return s.rt.ApplyStalled() }
 
-// HasLeaderWork reports whether this shard still has pending apply work or
-// table work (queued, delayed, leased, parked, pending-finalize, overlay, or
-// tracked runs) that requires periodic leader passes.  A paused table returns
-// true so the pass retries; a closed or needs-catchup shard returns false.
-func (s *Shard) HasLeaderWork() bool {
-	if s == nil || s.rt == nil || s.rt.Closed() || s.rt.NeedsCatchup() || s.rt.Installing() {
-		return false
-	}
-	if s.HasPendingApply() {
-		return true
-	}
-	var has bool
+func (s *Shard) withPinnedEligibility(fn func(*Table) bool) bool {
+	var ok bool
 	err := s.withTablePinned(false, func(tbl *Table) error {
-		has = tbl.HasLeaderWork()
+		ok = fn(tbl)
 		return nil
 	})
 	if err != nil {
@@ -250,7 +240,24 @@ func (s *Shard) HasLeaderWork() bool {
 		}
 		return true
 	}
-	return has
+	return ok
+}
+
+// HasLeaderWork reports whether this shard still has pending apply work or
+// table work (queued, delayed, leased, parked, pending-finalize, overlay, or
+// tracked runs) that requires periodic leader passes.  A paused table returns
+// true so the pass retries; a closed, unhealthy, installing, or needs-catchup
+// shard returns false.
+func (s *Shard) HasLeaderWork() bool {
+	if s == nil || s.rt == nil || s.rt.Closed() || s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.UnhealthyError() != nil {
+		return false
+	}
+	if s.HasPendingApply() {
+		return true
+	}
+	return s.withPinnedEligibility(func(tbl *Table) bool {
+		return tbl.HasLeaderWork()
+	})
 }
 
 // HasMaintenanceWork reports whether this shard has active snapshot pins, cold
@@ -258,25 +265,15 @@ func (s *Shard) HasLeaderWork() bool {
 // deletes, aborted epochs, or cold blocks/staging slabs requiring maintenance
 // passes.  It never calls Table.Stats() or cold.Stats().
 func (s *Shard) HasMaintenanceWork() bool {
-	if s == nil || s.rt == nil || s.rt.Closed() || s.rt.NeedsCatchup() || s.rt.Installing() {
+	if s == nil || s.rt == nil || s.rt.Closed() || s.rt.NeedsCatchup() || s.rt.Installing() || s.rt.UnhealthyError() != nil {
 		return false
 	}
 	if s.MinActiveSnapLSN() > 0 {
 		return true
 	}
-	var has bool
-	err := s.withTablePinned(false, func(tbl *Table) error {
-		has = tbl.HasMaintenanceWork()
-		return nil
+	return s.withPinnedEligibility(func(tbl *Table) bool {
+		return tbl.HasMaintenanceWork()
 	})
-	if err != nil {
-		if errors.Is(err, shard.ErrClosed) || errors.Is(err, queue.ErrClosed) ||
-			errors.Is(err, shard.ErrNeedsCatchup) || errors.Is(err, queue.ErrNeedCatchup) {
-			return false
-		}
-		return true
-	}
-	return has
 }
 
 // NeedsPersistedNotify reports whether the table's persistedCommitLSN lags the
@@ -293,19 +290,9 @@ func (s *Shard) NeedsPersistedNotify(walPersisted uint64) bool {
 	if avail == 0 {
 		return false
 	}
-	var needs bool
-	err := s.withTablePinned(false, func(tbl *Table) error {
-		needs = tbl.PersistedCommitLSN() < avail
-		return nil
+	return s.withPinnedEligibility(func(tbl *Table) bool {
+		return tbl.PersistedCommitLSN() < avail
 	})
-	if err != nil {
-		if errors.Is(err, shard.ErrClosed) || errors.Is(err, queue.ErrClosed) ||
-			errors.Is(err, shard.ErrNeedsCatchup) || errors.Is(err, queue.ErrNeedCatchup) {
-			return false
-		}
-		return true
-	}
-	return needs
 }
 
 // MinActiveSnapLSN returns the lowest non-zero snapshot LSN currently pinned on

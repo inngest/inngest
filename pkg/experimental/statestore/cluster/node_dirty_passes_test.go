@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -885,15 +886,15 @@ func TestNodeDirtyPassesKVTraceControlRecordAndHaltedStripeIsolation(t *testing.
 	)
 	walFS := sim.NewSimFS(sim.NewRand(7721))
 	n, err := NewNode(NodeConfig{
-		NodeID:     "dirty-iso",
-		Addr:       "dirty-iso:9000",
-		Clock:      clk,
-		WALFS:      walFS,
-		WALStripes: 2,
-		WALDelay:   time.Hour,
+		NodeID:         "dirty-iso",
+		Addr:           "dirty-iso:9000",
+		Clock:          clk,
+		WALFS:          walFS,
+		WALStripes:     2,
+		WALDelay:       time.Hour,
 		KVUseMemEngine: true,
-		KeyTTL:     time.Hour,
-		ClaimTTL:   time.Hour,
+		KeyTTL:         time.Hour,
+		ClaimTTL:       time.Hour,
 		TraceSink: func(ev TraceEvent) {
 			if ev.Action == "KV.PersistCommit" {
 				traceMu.Lock()
@@ -955,9 +956,14 @@ func TestNodeDirtyPassesKVTraceControlRecordAndHaltedStripeIsolation(t *testing.
 	require.NoError(t, err)
 	require.False(t, kv0.HasSweepableData(), "term barrier alone must not trigger KV TTL sweeps")
 
-	// 2. Write a key on kv0 -> HasSweepableData flips true, and PersistKVCommitsNow emits KV.PersistCommit.
+	// 2. Non-TTL write leaves HasSweepableData false; TTL write flips it true, and PersistKVCommitsNow emits KV.PersistCommit.
+	kNoTTL := kvTestKey(t, kvstore.KindValue, "iso", "k-nottl")
+	_, err = kv0.Table().Set(ctx, kvstore.SetReq{Key: kNoTTL, Value: []byte("v-nottl")})
+	require.NoError(t, err)
+	require.False(t, kv0.HasSweepableData(), "non-TTL write must not trigger KV TTL sweeps")
+
 	k0 := kvTestKey(t, kvstore.KindValue, "iso", "k0")
-	_, err = kv0.Table().Set(ctx, kvstore.SetReq{Key: k0, Value: []byte("v0")})
+	_, err = kv0.Table().Set(ctx, kvstore.SetReq{Key: k0, Value: []byte("v0"), TTL: time.Hour})
 	require.NoError(t, err)
 	require.True(t, kv0.HasSweepableData())
 
@@ -967,11 +973,19 @@ func TestNodeDirtyPassesKVTraceControlRecordAndHaltedStripeIsolation(t *testing.
 	traceMu.Unlock()
 	require.NotEmpty(t, gotTrace, "PersistKVCommitsNow must emit KV.PersistCommit via KVShard.OnCommitPersisted")
 
-	// Wait for kv0 apply to drain and verify idle PersistKVCommitsNow visits 0 shards.
+	// Wait for kv0 apply to drain, then synchronize with the background applier
+	// so any trailing markDirty() emitted after advanceAppliedLSN is drained
+	// deterministically before asserting 0 idle visits.
 	require.Eventually(t, func() bool {
 		require.NoError(t, n.PersistKVCommitsNow())
-		return !kv0.HasPendingApply() && n.commitDirty.Len() == 0 && n.runtimeDirty.Len() == 0
+		return !kv0.HasPendingApply()
 	}, 5*time.Second, 5*time.Millisecond)
+	kv0.rt.PauseAndDrainApply()
+	kv0.rt.ResumeApply()
+	require.NoError(t, n.PersistKVCommitsNow())
+	require.Zero(t, n.commitDirty.Len())
+	require.Zero(t, n.runtimeDirty.Len())
+
 	n.persistVisitedShards.Store(0)
 	require.NoError(t, n.PersistKVCommitsNow())
 	require.Zero(t, n.persistVisitedShards.Load(), "idle shards must receive 0 visits")
@@ -996,7 +1010,7 @@ func TestNodeDirtyPassesKVTraceControlRecordAndHaltedStripeIsolation(t *testing.
 	require.True(t, w0.Halted(), "precondition: stripe 0 WAL must be halted")
 
 	k1 := kvTestKey(t, kvstore.KindValue, "iso", "k1")
-	_, err = kv1.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+	_, err = kv1.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1"), TTL: time.Hour})
 	require.NoError(t, err)
 	n.commitDirty.MarkDirty(s0)
 	n.commitDirty.MarkDirty(s1)
@@ -1006,6 +1020,128 @@ func TestNodeDirtyPassesKVTraceControlRecordAndHaltedStripeIsolation(t *testing.
 	// Halted stripe 0 must not be re-marked in commitDirty.
 	require.Eventually(t, func() bool {
 		require.NoError(t, n.PersistKVCommitsNow())
-		return !kv1.HasPendingApply() && n.commitDirty.Len() == 0
+		return !kv1.HasPendingApply()
 	}, 5*time.Second, 5*time.Millisecond)
+	kv1.rt.PauseAndDrainApply()
+	kv1.rt.ResumeApply()
+	require.NoError(t, n.PersistKVCommitsNow())
+	require.Zero(t, n.commitDirty.Len())
+}
+
+// TestNodeDirtyPassesQueueClaimReplayExpiryOnIdleShard verifies that inserting
+// an entry into an idle QueueShard's ClaimWorkReplayCache marks runtimeDirty
+// via the empty-to-non-empty callback so runQueueLeaderPass visits the shard
+// and prunes the expired replay entry, then returns to 0 idle visits.
+func TestNodeDirtyPassesQueueClaimReplayExpiryOnIdleShard(t *testing.T) {
+	ctx := context.Background()
+	h := newScaleNode(t, scaleNodeConfig{
+		numQueue: 1,
+		seed:     7721,
+	})
+	defer h.close()
+
+	n := h.node
+	clk := h.clk
+
+	var qid uint32
+	n.mu.RLock()
+	for sid, ms := range n.replicas {
+		if ms.queue != nil {
+			qid = sid
+			break
+		}
+	}
+	n.mu.RUnlock()
+	require.NotZero(t, qid)
+	qs := n.QueueShard(qid)
+	require.NotNil(t, qs)
+
+	// Drain initial dirty state (including reclaimDirty) so the shard starts
+	// completely idle and walReclaimLoop does not fire during clk.Advance.
+	require.Eventually(t, func() bool {
+		require.NoError(t, n.PersistKVCommitsNow())
+		_, rErr := n.ReclaimSharedWAL()
+		require.NoError(t, rErr)
+		n.runQueueLeaderPass(ctx)
+		n.runQueueMaintPass(ctx)
+		return !qs.HasLeaderWork() && !qs.HasPendingReclaim() &&
+			n.runtimeDirty.Len() == 0 && n.queueLeaderDirty.Len() == 0 && n.reclaimDirty.Len() == 0
+	}, 5*time.Second, 5*time.Millisecond)
+
+	n.queueLeaderVisitedShards.Store(0)
+	n.runQueueLeaderPass(ctx)
+	require.Zero(t, n.queueLeaderVisitedShards.Load(), "idle shard must receive 0 leader visits")
+
+	// Insert a replay entry via RecordIfGen after the last dirty mark.
+	nowMS := clk.NowMS()
+	key := queueengine.ClaimWorkNonceKey{OwnerID: [16]byte{7}, Seq: 1}
+	resp := stqueue.ClaimWorkResp{
+		Items: []stqueue.ClaimedItem{{ItemID: []byte("replayed-1")}},
+	}
+	require.True(t, qs.claimReplay.RecordIfGen(qs.claimReplay.Gen(), key, resp, nowMS+2_000, nowMS))
+	require.Equal(t, 1, qs.claimReplay.Len())
+	require.Positive(t, n.runtimeDirty.Len(), "empty-to-non-empty replay insert must mark runtimeDirty")
+	require.True(t, qs.HasLeaderWork())
+
+	// Advance clock past replay expiry (below trackerDigestIntervalMS=10s so no
+	// OpTrackerDigest WAL record is staged) and run leader pass: shard must be
+	// visited and the expired replay entry pruned automatically.
+	clk.Advance(5 * time.Second)
+	n.queueLeaderVisitedShards.Store(0)
+	n.runQueueLeaderPass(ctx)
+	require.Equal(t, uint64(1), n.queueLeaderVisitedShards.Load(), "runQueueLeaderPass must visit shard to expire replay cache")
+	require.Equal(t, 0, qs.claimReplay.Len(), "expired replay entry must be pruned")
+	require.False(t, qs.HasLeaderWork(), "shard must return to idle once replay entry expires")
+
+	// Subsequent pass visits 0 shards.
+	n.queueLeaderVisitedShards.Store(0)
+	n.runQueueLeaderPass(ctx)
+	require.Zero(t, n.queueLeaderVisitedShards.Load(), "idle shard must return to 0 leader visits after replay expiry")
+}
+
+// TestNodeDirtyPassesUnhealthyQueueShardStopsSpinning verifies that if a queue
+// shard latches UnhealthyError() while already present in queueLeaderDirty or
+// queueMaintDirty, runQueueLeaderPass and runQueueMaintPass short-circuit it
+// without executing work or re-marking it dirty.
+func TestNodeDirtyPassesUnhealthyQueueShardStopsSpinning(t *testing.T) {
+	ctx := context.Background()
+	h := newScaleNode(t, scaleNodeConfig{
+		numQueue: 1,
+		seed:     7722,
+	})
+	defer h.close()
+
+	n := h.node
+	var qid uint32
+	n.mu.RLock()
+	for sid, ms := range n.replicas {
+		if ms.queue != nil {
+			qid = sid
+			break
+		}
+	}
+	n.mu.RUnlock()
+	require.NotZero(t, qid)
+	qs := n.QueueShard(qid)
+	require.NotNil(t, qs)
+
+	// Mark the shard dirty in both leader and maintenance dirty sets, then
+	// latch a fatal storage error (simulating a shard becoming unhealthy while
+	// already queued in the dirty sets).
+	n.queueLeaderDirty.MarkDirty(qid)
+	n.queueMaintDirty.MarkDirty(qid)
+	qs.shard.Runtime().RecordReadError(syscall.EIO)
+	require.Error(t, qs.UnhealthyError())
+	require.False(t, qs.HasLeaderWork())
+	require.False(t, qs.HasMaintenanceWork())
+
+	n.queueLeaderVisitedShards.Store(0)
+	n.queueMaintVisitedShards.Store(0)
+	n.runQueueLeaderPass(ctx)
+	n.runQueueMaintPass(ctx)
+
+	require.Zero(t, n.queueLeaderVisitedShards.Load(), "unhealthy shard must be skipped by runQueueLeaderPass")
+	require.Zero(t, n.queueMaintVisitedShards.Load(), "unhealthy shard must be skipped by runQueueMaintPass")
+	require.Zero(t, n.queueLeaderDirty.Len(), "unhealthy shard must NOT be re-marked in queueLeaderDirty")
+	require.Zero(t, n.queueMaintDirty.Len(), "unhealthy shard must NOT be re-marked in queueMaintDirty")
 }

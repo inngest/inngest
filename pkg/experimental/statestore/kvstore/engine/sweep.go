@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"sync"
@@ -74,17 +75,43 @@ func (t *Table) SweepBatch(ctx context.Context, cursor []byte, limit int) (next 
 	if err := ctx.Err(); err != nil {
 		return cursor, 0, 0, err
 	}
+	if cursor == nil {
+		t.sweepStartState = t.ttlState.Load()
+		t.sweepStartApplied = t.eng.AppliedLSN()
+		t.sweepFullActive = true
+		t.sweepSawTTL = false
+		t.sweepExpectCursor = nil
+	} else if t.sweepFullActive && (len(t.sweepExpectCursor) == 0 || !bytes.Equal(cursor, t.sweepExpectCursor)) {
+		t.sweepFullActive = false
+		t.sweepExpectCursor = nil
+	}
 	now := t.clock.NowMS()
 	t.sweepKeys = t.sweepKeys[:0]
 	next, err = t.eng.ScanMeta(cursor, limit, func(k kvstore.Key, m kvstore.Meta) bool {
 		scanned++
-		if expired(m.ExpiresAtMS, now) {
-			t.sweepKeys = append(t.sweepKeys, k)
+		if m.ExpiresAtMS > 0 {
+			t.sweepSawTTL = true
+			if expired(m.ExpiresAtMS, now) {
+				t.sweepKeys = append(t.sweepKeys, k)
+			}
 		}
 		return len(t.sweepKeys) < maxSweepDeletes
 	})
 	if err != nil {
+		t.sweepFullActive = false
+		t.sweepExpectCursor = nil
 		return cursor, 0, 0, err
+	}
+	if t.sweepFullActive {
+		if next == nil {
+			t.sweepFullActive = false
+			t.sweepExpectCursor = nil
+			if !t.sweepSawTTL && t.sweepStartApplied >= t.lastTTLLSN.Load() {
+				t.ttlState.CompareAndSwap(t.sweepStartState, t.sweepStartState&^1)
+			}
+		} else {
+			t.sweepExpectCursor = append(t.sweepExpectCursor[:0], next...)
+		}
 	}
 
 	// every delete is staged before the first commit wait, so the waits

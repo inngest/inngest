@@ -287,7 +287,7 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 			return err
 		}
 	}
-	if !r.commitTracking.Load() && r.autoPersist.Load() && initC > r.PersistedCommittedLSN() {
+	if !r.commitTracking.Load() && r.autoPersist && initC > r.PersistedCommittedLSN() {
 		if err := r.wal.PersistCommittedLSN(r.shardID, initC); err != nil {
 			return err
 		}

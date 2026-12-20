@@ -124,6 +124,7 @@ func (r *Runtime) WipeForInstall() error {
 
 	if err := r.engine.WipeLocal(); err != nil {
 		r.installing.Store(false)
+		r.markDirty()
 		return err
 	}
 	r.wipedForInstall.Store(true)

@@ -577,9 +577,9 @@ func TestIdxDelete_CrashScrubsQueuedRecords(t *testing.T) {
 }
 
 // TestReproH5 verifies that an idle shard with a pending post-crash cold index
-// scrub reports HasPendingColdMaintWork()==true so maintenance schedules
+// scrub reports HasMaintenanceWork()==true so maintenance schedules
 // MaintainCold until all deleted records are scrubbed, and then transitions
-// HasPendingColdMaintWork() back to false so idle shards stop spinning.
+// hasPendingColdMaintWork back to false so idle shards stop spinning.
 func TestReproH5(t *testing.T) {
 	const records = 2 * maintainColdIdxScrubBudget
 	for _, tc := range []struct {
@@ -626,10 +626,10 @@ func TestReproH5(t *testing.T) {
 			if seq < done+coldPtrVersionScrubThreshold || st.ColdItemCount != 0 {
 				t.Fatal("the shard is not idle with a scrub requested")
 			}
-			if !tbl.HasPendingColdMaintWork() {
-				t.Fatal("HasPendingColdMaintWork() must be true while post-crash scrub is pending")
+			if !tbl.HasMaintenanceWork() {
+				t.Fatal("HasMaintenanceWork() must be true while post-crash scrub is pending")
 			}
-			dirty := tc.marked || tbl.HasPendingColdMaintWork()
+			dirty := tc.marked || tbl.hasPendingColdMaintWork(true)
 			passes := 0
 			for dirty && passes < 64 {
 				passes++
@@ -639,7 +639,7 @@ func TestReproH5(t *testing.T) {
 				}
 				did := stats.FIFOItemsTrimmed > 0 || stats.WheelItemsTrimmed > 0 || stats.DefragReclaimed > 0 ||
 					stats.BlocksFreed > 0 || stats.TombstonesGCd > 0 || stats.ColdIdxScrubbedKeys > 0
-				dirty = tc.ignore || did || tbl.HasPendingColdMaintWork()
+				dirty = tc.ignore || did || tbl.hasPendingColdMaintWork(true)
 			}
 			left := 0
 			for _, k := range keys {
@@ -654,8 +654,8 @@ func TestReproH5(t *testing.T) {
 			if left != 0 {
 				t.Fatalf("%d passes, %d of %d deleted records left", passes, left, records)
 			}
-			if tbl.HasPendingColdMaintWork() {
-				t.Fatalf("HasPendingColdMaintWork() must return false after all %d deleted records are scrubbed", records)
+			if tbl.hasPendingColdMaintWork(true) {
+				t.Fatalf("hasPendingColdMaintWork(true) must return false after all %d deleted records are scrubbed", records)
 			}
 		})
 	}

@@ -178,6 +178,9 @@ func (r *Runtime) StageReplicated(recs []wal.Record) (ReplicatedStage, error) {
 				LSN:     rec.LSN,
 				Payload: rec.Payload,
 			})
+		default:
+			return ReplicatedStage{}, fmt.Errorf("%w: shard %d unexpected replicated WAL record type %s (expected %s) at lsn %d",
+				wal.ErrInvalidRecord, r.shardID, rec.Type, r.recordType, rec.LSN)
 		}
 	}
 	if len(items) == 0 {

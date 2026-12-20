@@ -179,12 +179,14 @@ func (s *ODirectFIFOWheelStore) openDedicatedWheelLocked(wb *wheelBucketState) e
 	}
 	allocGen := s.resetGen
 	s.allocatedDedicatedBufs++
+	s.refreshPendingBlockWorkLocked()
 	reserved := true
 	defer func() {
 		if reserved {
 			if s.resetGen == allocGen && s.allocatedDedicatedBufs > 0 {
 				s.allocatedDedicatedBufs--
 			}
+			s.refreshPendingBlockWorkLocked()
 			s.notifyDedicatedWaitLocked()
 		}
 	}()
@@ -657,6 +659,7 @@ func (s *ODirectFIFOWheelStore) cascadeLevel(
 							BucketTimeSec: childMin,
 						}
 						s.fastForwards++
+						s.refreshPendingBlockWorkLocked()
 						s.mu.Unlock()
 						continue
 					}

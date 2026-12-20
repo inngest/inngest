@@ -6,6 +6,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
+var defaultMaintClock = sys.NewRealClock()
+
 // MaintBudget bounds a single maintenance pass by both processed item count and
 // elapsed monotonic duration.  A zero or negative MaxItems or MaxDuration
 // disables that respective cap.
@@ -22,8 +24,8 @@ type MaintBudget struct {
 }
 
 // StartMaintBudget constructs a MaintBudget and immediately captures its start
-// timestamp from clk (defaulting to sys.NewRealClock() when MaxDuration > 0 and
-// clk is nil).
+// timestamp from clk (defaulting to a shared real clock when MaxDuration > 0
+// and clk is nil).
 func StartMaintBudget(maxItems int, maxDuration time.Duration, clk sys.Clock) MaintBudget {
 	b := MaintBudget{
 		MaxItems:    maxItems,
@@ -41,7 +43,7 @@ func (b *MaintBudget) Start() {
 		return
 	}
 	if b.Clock == nil {
-		b.Clock = sys.NewRealClock()
+		b.Clock = defaultMaintClock
 	}
 	b.start = b.Clock.MonoNow()
 	b.started = true

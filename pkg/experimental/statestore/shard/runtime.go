@@ -76,6 +76,8 @@ type LocalCommitPolicy uint8
 const (
 	// LocalCommitDeferred leaves commit persistence to periodic syncs or
 	// checkpoints (the default for replicated/deferred-apply shards).
+	// When ApplyNeedsPersistedCommit is enabled without ApplyModeExternalPersist,
+	// Finish still persists the local commit per write so apply can proceed.
 	LocalCommitDeferred LocalCommitPolicy = iota
 	// LocalCommitPersist explicitly persists the commit watermark when Finish
 	// commits a local write (and during recovery when commit tracking is off).
@@ -239,6 +241,7 @@ type Runtime struct {
 	applierMinBackoff             time.Duration
 	applierMaxBackoff             time.Duration
 	stalledThreshold              int
+	autoPersist                   bool
 	autoPersistInWAL              bool
 	disableBackgroundApplier      bool
 	nodeID                        string
@@ -375,7 +378,6 @@ type Runtime struct {
 
 	commitTracking       atomic.Bool
 	hasQuorumLSN         atomic.Bool
-	autoPersist          atomic.Bool
 	fenced               atomic.Bool
 	replicaOnly          atomic.Bool
 	needsCatchup         atomic.Bool
@@ -426,11 +428,17 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	if cfg.VisibilityMode > VisibilityPrimaryPreCommit {
 		return nil, fmt.Errorf("statestore/shard: invalid VisibilityMode %d", cfg.VisibilityMode)
 	}
+	if cfg.VisibilityMode == VisibilityPrimaryPreCommit {
+		cfg.AllowPrimaryApplyBeforeCommit = true
+	}
 	if cfg.LocalCommitPolicy > LocalCommitInWAL {
 		return nil, fmt.Errorf("statestore/shard: invalid LocalCommitPolicy %d", cfg.LocalCommitPolicy)
 	}
 	if cfg.ApplyMode > ApplyModeExternalPersist {
 		return nil, fmt.Errorf("statestore/shard: invalid ApplyMode %d", cfg.ApplyMode)
+	}
+	if cfg.AllowPrimaryApplyBeforeCommit && (cfg.ApplyNeedsPersistedCommit || cfg.ApplyMode == ApplyModeExternalPersist) {
+		return nil, fmt.Errorf("statestore/shard: AllowPrimaryApplyBeforeCommit cannot be combined with ApplyNeedsPersistedCommit or ApplyModeExternalPersist")
 	}
 	if cfg.WAL != nil && cfg.WALCoord != nil && cfg.WAL != cfg.WALCoord.WAL() {
 		return nil, fmt.Errorf("statestore/shard: RuntimeConfig.WAL does not match WALCoord.WAL()")
@@ -528,6 +536,7 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		applierMinBackoff:             minBackoff,
 		applierMaxBackoff:             maxBackoff,
 		stalledThreshold:              stalledThreshold,
+		autoPersist:                   cfg.LocalCommitPolicy == LocalCommitPersist || cfg.LocalCommitPolicy == LocalCommitInWAL,
 		autoPersistInWAL:              cfg.LocalCommitPolicy == LocalCommitInWAL,
 		disableBackgroundApplier:      cfg.ApplyMode == ApplyModeManual,
 		nodeID:                        cfg.NodeID,
@@ -561,7 +570,6 @@ func OpenRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	}
 	r.hasTraceSink.Store(cfg.TraceSink != nil)
 	r.commitTracking.Store(cfg.CommitTracking)
-	r.autoPersist.Store(cfg.LocalCommitPolicy == LocalCommitPersist || cfg.LocalCommitPolicy == LocalCommitInWAL)
 	r.fenced.Store(cfg.StartFenced)
 	if cfg.Term > 0 {
 		r.term.Store(cfg.Term)

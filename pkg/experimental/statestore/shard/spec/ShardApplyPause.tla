@@ -2,7 +2,7 @@
 (*
  * A Finish that applies its own record while other goroutines pause apply.
  *
- * A shard with DisableBackgroundApplier has no apply worker.  waitVisible in
+ * A shard with ApplyModeManual has no apply worker.  waitVisible in
  * shard/runtime_stage.go runs the apply step, and PauseAndDrainApply can stop
  * that step at any point.  the record is committed before this model starts,
  * so Finish must never report an unknown outcome because of a pause.

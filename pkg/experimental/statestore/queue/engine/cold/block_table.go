@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -503,7 +504,8 @@ type ODirectFIFOWheelStore struct {
 	defragCycles int64
 	fastForwards int64
 
-	closeOnce sync.Once
+	closeOnce           sync.Once
+	hasPendingBlockWork atomic.Bool
 }
 
 type ptrKey struct {
@@ -614,9 +616,11 @@ func (s *ODirectFIFOWheelStore) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
+		s.refreshPendingBlockWorkLocked()
 		s.notifyDedicatedWaitLocked()
 		s.waitOffLockIOLocked()
 		s.releaseAllDedicatedBufsLocked()
+		s.refreshPendingBlockWorkLocked()
 		toClose := s.detachAllHandlesLocked(true)
 		s.mu.Unlock()
 
@@ -953,6 +957,7 @@ func (s *ODirectFIFOWheelStore) allocateBlockLocked(hdr BlockHeader) (*BlockMeta
 		ScrubBarrierLSN: hdr.ScrubBarrierLSN,
 	}
 	s.blocks[blockID] = meta
+	s.refreshPendingBlockWorkLocked()
 
 	page0 := encodeBlockHeaderPage(hdr)
 	allocGen := s.resetGen
@@ -1022,6 +1027,7 @@ func (s *ODirectFIFOWheelStore) allocateBlockLocked(hdr BlockHeader) (*BlockMeta
 			}
 			s.freeBlocks = append(s.freeBlocks, blockID)
 		}
+		s.refreshPendingBlockWorkLocked()
 	}
 
 	if ioErr != nil {
@@ -1161,6 +1167,7 @@ func (s *ODirectFIFOWheelStore) markBlockFreeLocked(blockID uint32, deferUntilCk
 		meta.Slots[i] = nil
 	}
 	meta.State = BlockStatePendingRecycle
+	s.refreshPendingBlockWorkLocked()
 	return meta
 }
 
@@ -1188,6 +1195,7 @@ func (s *ODirectFIFOWheelStore) recordRetiredSlotLocked(blockID uint32, blockEpo
 		blockEpoch: blockEpoch,
 		slotIdx:    slotIdx,
 	}] = struct{}{}
+	s.refreshPendingBlockWorkLocked()
 }
 
 // recycleBlockLocked transitions meta from BlockStatePendingRecycle to
@@ -1286,6 +1294,7 @@ func (s *ODirectFIFOWheelStore) recycleBlockLocked(meta *BlockMeta) {
 	meta.RecycleAfterCkptSeq = 0
 	s.freeBlocks = append(s.freeBlocks, blockID)
 	s.blocksFreed++
+	s.refreshPendingBlockWorkLocked()
 	if oldType != BlockTypeCheckpointMeta {
 		s.pruneWatermarksLocked(oldVShard)
 	}
@@ -1457,6 +1466,7 @@ func (s *ODirectFIFOWheelStore) addStagingLRULocked(slab *stagingSlab) {
 	}
 	s.stagingHead = slab
 	s.stagingCount++
+	s.refreshPendingBlockWorkLocked()
 }
 
 func (s *ODirectFIFOWheelStore) touchStagingLRULocked(slab *stagingSlab) {
@@ -1479,6 +1489,7 @@ func (s *ODirectFIFOWheelStore) removeStagingLRULocked(slab *stagingSlab) {
 	if s.stagingCount > 0 {
 		s.stagingCount--
 	}
+	s.refreshPendingBlockWorkLocked()
 }
 
 func (s *ODirectFIFOWheelStore) unlinkStagingLRULocked(slab *stagingSlab) {
@@ -1620,13 +1631,15 @@ func (s *ODirectFIFOWheelStore) evictOneDedicatedLocked() error {
 
 // --- Stats & Accounting ---
 
-// HasPendingBlockWork reports in O(1) (without scanning s.blocks or staging
-// slabs) whether the store holds any non-free, non-checkpoint blocks, staging
-// slabs, dedicated buffers, active snapshot pins, or retired metadata that
-// require periodic maintenance passes.
+// HasPendingBlockWork reports in O(1) without acquiring s.mu whether the store
+// holds any non-free, non-checkpoint blocks, staging slabs, dedicated buffers,
+// active snapshot pins, or retired metadata that require periodic maintenance
+// passes.
 func (s *ODirectFIFOWheelStore) HasPendingBlockWork() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.hasPendingBlockWork.Load()
+}
+
+func (s *ODirectFIFOWheelStore) computePendingBlockWorkLocked() bool {
 	if s.closed {
 		return false
 	}
@@ -1645,6 +1658,10 @@ func (s *ODirectFIFOWheelStore) HasPendingBlockWork() bool {
 		ckptCount += len(ids)
 	}
 	return len(s.blocks) > len(s.freeBlocks)+ckptCount
+}
+
+func (s *ODirectFIFOWheelStore) refreshPendingBlockWorkLocked() {
+	s.hasPendingBlockWork.Store(s.computePendingBlockWorkLocked())
 }
 
 // Stats reports exact block, staging-slab, and I/O accounting.

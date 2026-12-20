@@ -262,10 +262,15 @@ type Table struct {
 	rmu     lockrank.Mutex[lockrank.KVReplicated]
 	decoded []Mutation
 
-	// smu guards the scratch slices of Sweep.
-	smu         lockrank.Mutex[lockrank.KVSweep]
-	sweepKeys   []kvstore.Key
-	sweepStaged []sweepStaged
+	// smu guards the scratch slices and full-scan tracking of Sweep.
+	smu               lockrank.Mutex[lockrank.KVSweep]
+	sweepKeys         []kvstore.Key
+	sweepStaged       []sweepStaged
+	sweepFullActive   bool
+	sweepSawTTL       bool
+	sweepStartState   uint64
+	sweepStartApplied uint64
+	sweepExpectCursor []byte
 
 	// peekScanRetries counts how many times PeekRangeBoundedWithMeta had to
 	// discard and retry an engine scan (expected 0 when Engine implements
@@ -275,11 +280,13 @@ type Table struct {
 	// off-lock RangeSnapshot and retried because a concurrent Apply/Truncate
 	// unlinked a directory KindValue record on the stripe before Phase 2.
 	rangeSnapRetries atomic.Int64
-	// hasData is a conservative hint indicating the table has received at least
-	// one KV mutation (primary or replicated/replayed) or recovered non-empty
-	// state from disk, so periodic TTL sweeps remain scheduled.  Control records
-	// alone (SetLastLSN) never set this flag.
-	hasData atomic.Bool
+	// ttlState packs (writeGen << 1) | hasTTL.  Bit 0 is set whenever a record
+	// with ExpiresAtMS > 0 enters the overlay or when NewTable opens a non-empty
+	// engine, and is cleared via CAS when a full keyspace sweep (cursor == nil
+	// to next == nil) observes zero TTL keys with no concurrent TTL writes and
+	// all prior TTL writes already applied (sweepStartApplied >= lastTTLLSN).
+	ttlState   atomic.Uint64
+	lastTTLLSN atomic.Uint64
 }
 
 var (
@@ -311,7 +318,19 @@ func NewTable(o TableOptions) (*Table, error) {
 	}
 	t.budget.Store(o.OverlayBytes)
 	t.lastLSN.Store(o.Engine.AppliedLSN())
-	t.hasData.Store(o.Engine.AppliedLSN() > 0)
+	if o.Engine.AppliedLSN() > 0 {
+		// Control-only shards (e.g. RecTermBarrier applied with zero mutations)
+		// advance AppliedLSN without writing any meta keys.  Probe at most one
+		// meta record so an empty reopened engine stays idle without sweeping.
+		hasMeta := false
+		_, err := o.Engine.ScanMeta(nil, 1, func(kvstore.Key, kvstore.Meta) bool {
+			hasMeta = true
+			return false
+		})
+		if err != nil || hasMeta {
+			t.ttlState.Store(1)
+		}
+	}
 	for i := range t.stripes {
 		t.stripes[i].recs = make(map[uint64]*rec)
 	}
@@ -339,11 +358,11 @@ func (t *Table) nextFirstVersion() uint64 {
 }
 
 // HasSweepableData reports conservatively whether this table may contain keys
-// eligible for TTL expiry sweeps (either restored from non-empty engine state
-// or mutated via primary/replicated writes).  Control records alone never flip
-// this hint to true.
+// with TTL/expiry eligible for periodic sweeps.  Control records and non-TTL
+// writes do not set the hint, and a completed full-keyspace sweep with zero
+// TTL keys clears it once no concurrent or unapplied TTL writes remain.
 func (t *Table) HasSweepableData() bool {
-	return t != nil && t.hasData.Load()
+	return t != nil && (t.ttlState.Load()&1) != 0
 }
 
 // OverlayBytes returns the budget that overlay records use now.

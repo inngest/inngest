@@ -54,6 +54,7 @@ func (s *ODirectFIFOWheelStore) recoverInternal(ctx context.Context, allowInstal
 	s.inRecover = true
 	defer func() {
 		s.inRecover = false
+		s.refreshPendingBlockWorkLocked()
 		if s.recoverDone != nil {
 			close(s.recoverDone)
 			s.recoverDone = nil
@@ -602,6 +603,7 @@ func (s *ODirectFIFOWheelStore) resetInMemoryLocked() {
 	s.maxPersistedLSN = 0
 	s.pins = make(map[uint64]*snapshotPin)
 	s.pendingPins = make(map[uint64]*pendingSnapshotPin)
+	s.refreshPendingBlockWorkLocked()
 }
 
 func (s *ODirectFIFOWheelStore) recoverDedicatedBlockLocked(
@@ -1670,6 +1672,7 @@ func (s *ODirectFIFOWheelStore) PruneToCheckpoint(ctx context.Context, vshard VS
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.refreshPendingBlockWorkLocked()
 	if s.closed {
 		return ErrStoreClosed
 	}

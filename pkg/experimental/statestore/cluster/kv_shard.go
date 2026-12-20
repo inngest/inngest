@@ -308,7 +308,11 @@ func OpenKVShard(cfg KVShardConfig) (*KVShard, error) {
 	applyMode := shard.ApplyModeManual
 	if cfg.DeferEngineApply {
 		localCommit = shard.LocalCommitDeferred
-		applyMode = shard.ApplyModeExternalPersist
+		if w != nil {
+			applyMode = shard.ApplyModeExternalPersist
+		} else {
+			applyMode = shard.ApplyModeBackground
+		}
 	}
 
 	rt, err := shard.OpenRuntime(context.Background(), shard.RuntimeConfig{
@@ -479,17 +483,6 @@ func (s *KVShard) SetReplicationHook(hook engine.ReplicationHook) {
 	s.rt.SetReplicationHook(&kvRepHookAdapter{inner: hook})
 }
 
-func (s *KVShard) getReplicationHook() engine.ReplicationHook {
-	switch h := s.rt.ReplicationHook().(type) {
-	case *kvLocalSyncHookAdapter:
-		return h.base
-	case *kvRepHookAdapter:
-		return h.inner
-	default:
-		return nil
-	}
-}
-
 type kvRepHookAdapter struct {
 	inner engine.ReplicationHook
 }
@@ -554,13 +547,6 @@ func (s *KVShard) SetReadCommitWaiter(fn engine.ReadCommitWaiter) {
 		return
 	}
 	s.rt.SetReadCommitWaiter(&kvReadWaiterAdapter{inner: fn})
-}
-
-func (s *KVShard) getReadCommitWaiter() engine.ReadCommitWaiter {
-	if a, ok := s.rt.ReadCommitWaiter().(*kvReadWaiterAdapter); ok {
-		return a.inner
-	}
-	return nil
 }
 
 // CommittedLSN returns the highest WAL LSN confirmed committed on this shard.

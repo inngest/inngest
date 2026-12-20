@@ -479,6 +479,7 @@ func (s *ODirectFIFOWheelStore) BeginPinSnapshotContext(ctx context.Context, min
 		live:      live,
 		pinnedIDs: pinnedIDs,
 	}
+	s.refreshPendingBlockWorkLocked()
 	return pinID, actualSnapLSN, nil
 }
 
@@ -499,6 +500,7 @@ func (s *ODirectFIFOWheelStore) FinishPinSnapshotContext(ctx context.Context, pi
 	pending, ok := s.pendingPins[pinID]
 	if ok {
 		delete(s.pendingPins, pinID)
+		s.refreshPendingBlockWorkLocked()
 	}
 	if err := s.checkOpenLocked(); err != nil {
 		if ok {
@@ -631,6 +633,7 @@ func (s *ODirectFIFOWheelStore) FinishPinSnapshotContext(ctx context.Context, pi
 		files:    fileMap,
 		blockIDs: pending.pinnedIDs,
 	}
+	s.refreshPendingBlockWorkLocked()
 	s.mu.Unlock()
 
 	var once sync.Once
@@ -653,6 +656,7 @@ func (s *ODirectFIFOWheelStore) AbortPendingPin(pinID uint64) {
 	}
 	delete(s.pendingPins, pinID)
 	s.unpinPendingBlocksLocked(pending)
+	s.refreshPendingBlockWorkLocked()
 }
 
 func (s *ODirectFIFOWheelStore) unpinPendingBlocksLocked(pending *pendingSnapshotPin) {
@@ -701,6 +705,7 @@ func (s *ODirectFIFOWheelStore) releasePin(pinID uint64) {
 			s.maybeRecycleDeferredLocked(meta)
 		}
 	}
+	s.refreshPendingBlockWorkLocked()
 }
 
 // ReadSnapshotChunkForPin reads up to len(buf) bytes from file name at byte

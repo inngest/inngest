@@ -166,6 +166,13 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 		cancel:            cancel,
 		resyncWake:        make(chan struct{}, 1),
 	}
+	if cfg.DirtySet != nil {
+		dirtySet := cfg.DirtySet
+		shardID := cfg.ShardID
+		qs.claimReplay.SetOnNonEmpty(func() {
+			dirtySet.MarkDirty(shardID)
+		})
+	}
 
 	sh, err := queueengine.OpenShard(ctx, queueengine.ShardOptions{
 		ShardID:                 cfg.ShardID,
@@ -653,7 +660,7 @@ func (s *QueueShard) HasLeaderWork() bool {
 		return false
 	}
 	rt := s.shard.Runtime()
-	if rt == nil || rt.Closed() || rt.NeedsCatchup() || rt.Installing() {
+	if rt == nil || rt.Closed() || rt.NeedsCatchup() || rt.Installing() || rt.UnhealthyError() != nil {
 		return false
 	}
 	if s.shard.HasLeaderWork() {

@@ -358,12 +358,14 @@ func (s *ODirectFIFOWheelStore) openDedicatedFIFOLocked(st *ptrFIFOState) error 
 	}
 	allocGen := s.resetGen
 	s.allocatedDedicatedBufs++
+	s.refreshPendingBlockWorkLocked()
 	reserved := true
 	defer func() {
 		if reserved {
 			if s.resetGen == allocGen && s.allocatedDedicatedBufs > 0 {
 				s.allocatedDedicatedBufs--
 			}
+			s.refreshPendingBlockWorkLocked()
 			s.notifyDedicatedWaitLocked()
 		}
 	}()
@@ -999,6 +1001,7 @@ func (s *ODirectFIFOWheelStore) detachDedicatedLocked(db *dedicatedBuf) {
 	if s.allocatedDedicatedBufs > 0 {
 		s.allocatedDedicatedBufs--
 	}
+	s.refreshPendingBlockWorkLocked()
 	s.notifyDedicatedWaitLocked()
 }
 
@@ -1378,6 +1381,7 @@ func (s *ODirectFIFOWheelStore) flushStagingSlabLocked(slab *stagingSlab, forceS
 			ak := sharedActiveKey{vshard: w.vshard, parked: parked}
 			if activeMap[ak] == w {
 				delete(activeMap, ak)
+				s.refreshPendingBlockWorkLocked()
 			}
 			if curMeta.activeWriter == w {
 				curMeta.activeWriter = nil
@@ -1439,6 +1443,7 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, own
 			}
 			if m, exists := s.blocks[w.blockID]; !exists || m.State != BlockStateActive || m.BlockEpoch != w.blockEpoch || m.activeWriter != w {
 				delete(activeMap, ak)
+				s.refreshPendingBlockWorkLocked()
 				continue
 			}
 			// in simulation only, seal a partly used 0x11 block early.  the next
@@ -1503,6 +1508,7 @@ func (s *ODirectFIFOWheelStore) getOrOpenSharedWriterLocked(vshard VShardID, own
 		}
 		meta.activeWriter = w
 		activeMap[ak] = w
+		s.refreshPendingBlockWorkLocked()
 		return w, nil
 	}
 }
@@ -1532,6 +1538,7 @@ func (s *ODirectFIFOWheelStore) syncSharedWriterLocked(w *sharedBlockWriter) err
 	if !ok || meta.State != BlockStateActive || meta.BlockEpoch != w.blockEpoch || meta.activeWriter != w {
 		if activeMap[ak] == w {
 			delete(activeMap, ak)
+			s.refreshPendingBlockWorkLocked()
 		}
 		return nil
 	}
@@ -1651,6 +1658,7 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 		meta.State != BlockStateActive {
 		if activeMap[ak] == w {
 			delete(activeMap, ak)
+			s.refreshPendingBlockWorkLocked()
 		}
 		if ok && meta.BlockEpoch == w.blockEpoch && meta.activeWriter == w {
 			meta.activeWriter = nil
@@ -1660,6 +1668,7 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 	if w.nextSlot == 0 {
 		if activeMap[ak] == w {
 			delete(activeMap, ak)
+			s.refreshPendingBlockWorkLocked()
 		}
 		if meta.activeWriter == w {
 			meta.activeWriter = nil
@@ -1773,6 +1782,7 @@ func (s *ODirectFIFOWheelStore) sealSharedWriterLocked(w *sharedBlockWriter) err
 		}
 		if activeMap[ak] == w {
 			delete(activeMap, ak)
+			s.refreshPendingBlockWorkLocked()
 		}
 		if metaExists && curMeta == meta && curMeta.activeWriter == w {
 			curMeta.activeWriter = nil

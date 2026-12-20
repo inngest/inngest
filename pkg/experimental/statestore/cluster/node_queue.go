@@ -537,6 +537,9 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 				n.queueLeaderDirty.MarkDirty(ms.shardID)
 				return
 			}
+			if ms.queue == nil || ms.queue.UnhealthyError() != nil {
+				return
+			}
 			if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.queue.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
 				// a lease can reopen without a new write.  keep the mark
 				// so delayed jobs still run.
@@ -624,7 +627,7 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 			if replay := ms.queue.ClaimWorkReplay(); replay != nil {
 				replay.PruneExpired(nowMS)
 			}
-			if hadErr || shardCtx.Err() != nil || ms.queue.HasLeaderWork() {
+			if ms.queue.UnhealthyError() == nil && (hadErr || shardCtx.Err() != nil || ms.queue.HasLeaderWork()) {
 				n.queueLeaderDirty.MarkDirty(ms.shardID)
 			}
 		}(ms)
@@ -686,7 +689,7 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 			n.queueMaintDirty.MarkDirty(ms.shardID)
 			continue
 		}
-		if ms.queue == nil || ms.queue.NeedsCatchup() {
+		if ms.queue == nil || ms.queue.NeedsCatchup() || ms.queue.UnhealthyError() != nil {
 			continue
 		}
 		wg.Add(1)
@@ -699,7 +702,7 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 				n.queueMaintDirty.MarkDirty(ms.shardID)
 				return
 			}
-			if ms.queue == nil || ms.queue.NeedsCatchup() {
+			if ms.queue == nil || ms.queue.NeedsCatchup() || ms.queue.UnhealthyError() != nil {
 				return
 			}
 			n.queueMaintVisitedShards.Add(1)
@@ -722,7 +725,7 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 				stats.BlocksFreed > 0 ||
 				stats.TombstonesGCd > 0 ||
 				stats.ColdIdxScrubbedKeys > 0
-			if hadErr || didWork || ms.queue.HasMaintenanceWork() {
+			if ms.queue.UnhealthyError() == nil && (hadErr || didWork || ms.queue.HasMaintenanceWork()) {
 				n.queueMaintDirty.MarkDirty(ms.shardID)
 			}
 		}(ms)

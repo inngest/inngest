@@ -459,7 +459,24 @@ func (t *Table) enqueueLocked(first, last *rec) {
 		t.tail.next = first
 	}
 	t.tail = last
-	t.hasData.Store(true)
+	for r := first; r != nil; r = r.next {
+		if (r.op == OpPut || r.op == OpSetMeta) && r.meta.ExpiresAtMS > 0 {
+			for {
+				cur := t.lastTTLLSN.Load()
+				if last.lsn <= cur || t.lastTTLLSN.CompareAndSwap(cur, last.lsn) {
+					break
+				}
+			}
+			for {
+				cur := t.ttlState.Load()
+				next := ((cur>>1)+1)<<1 | 1
+				if t.ttlState.CompareAndSwap(cur, next) {
+					break
+				}
+			}
+			break
+		}
+	}
 	t.SetLastLSN(last.lsn)
 }
 
@@ -826,6 +843,12 @@ func (t *Table) Truncate(lsn uint64) {
 	for {
 		c := t.committed.Load()
 		if c <= lsn || t.committed.CompareAndSwap(c, lsn) {
+			break
+		}
+	}
+	for {
+		ttlLSN := t.lastTTLLSN.Load()
+		if ttlLSN <= lsn || t.lastTTLLSN.CompareAndSwap(ttlLSN, lsn) {
 			break
 		}
 	}

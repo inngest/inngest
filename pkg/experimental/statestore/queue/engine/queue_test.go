@@ -931,7 +931,7 @@ func (f *fakeColdQueueStore) WipeForInstall() error                             
 func (f *fakeColdQueueStore) WriteSnapshotChunk(_ string, _ int64, _ []byte) error { return nil }
 func (f *fakeColdQueueStore) FinalizeSnapshotFile(_ string, _ uint32) error        { return nil }
 func (f *fakeColdQueueStore) ResetFromSnapshot(_ context.Context) error            { return nil }
-func (f *fakeColdQueueStore) AbortSnapshotInstall() error { return nil }
+func (f *fakeColdQueueStore) AbortSnapshotInstall() error                          { return nil }
 func (f *fakeColdQueueStore) HasPendingBlockWork() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

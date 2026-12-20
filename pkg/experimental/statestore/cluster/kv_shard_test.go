@@ -3380,6 +3380,7 @@ type stalledHealthEngine struct {
 	applyBlockCh chan struct{}
 	applyEntered chan struct{}
 	flushErr     atomic.Pointer[error]
+	applyErr     atomic.Pointer[error]
 	bgErr        atomic.Pointer[error]
 }
 
@@ -3409,6 +3410,9 @@ func (e *stalledHealthEngine) Apply(muts []kvengine.Mutation, lsn uint64) error 
 			}
 		}
 		<-e.applyBlockCh
+	}
+	if p := e.applyErr.Load(); p != nil {
+		return *p
 	}
 	return e.Engine.Apply(muts, lsn)
 }
@@ -6614,4 +6618,187 @@ func TestKVShardFlushForSnapshotFlushesBufferedWAL(t *testing.T) {
 	// Genuinely unstaged future LSN must still be rejected.
 	kv.SetCommittedLSN(snapLSN + 1)
 	require.ErrorIs(t, kv.FlushForSnapshot(ctx, snapLSN+1, 0), ErrCatchupAborted)
+}
+
+func (s *KVShard) getReplicationHook() engine.ReplicationHook {
+	switch h := s.rt.ReplicationHook().(type) {
+	case *kvLocalSyncHookAdapter:
+		return h.base
+	case *kvRepHookAdapter:
+		return h.inner
+	default:
+		return nil
+	}
+}
+
+func (s *KVShard) getReadCommitWaiter() engine.ReadCommitWaiter {
+	if a, ok := s.rt.ReadCommitWaiter().(*kvReadWaiterAdapter); ok {
+		return a.inner
+	}
+	return nil
+}
+
+// TestKVShardDeferredApplyWithoutWAL verifies that embedded in-memory KV shards
+// configured with DeferEngineApply=true and no WAL/WALCoord open cleanly using
+// ApplyModeBackground, drain writes to the engine, clear the pending overlay,
+// and serve accurate readback.
+func TestKVShardDeferredApplyWithoutWAL(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_200_000, 0))
+
+	sh, err := OpenKVShard(KVShardConfig{
+		ShardID:          kvTestShard,
+		Clock:            clk,
+		Backend:          NewMemKVSnapshotter(nil),
+		DeferEngineApply: true,
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, sh.Close()) }()
+
+	k1 := kvTestKey(t, kvstore.KindValue, "inmem", "k1")
+	_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("val-1")})
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, sh.CommittedLSN(), uint64(1))
+
+	require.Eventually(t, func() bool {
+		return sh.AppliedLSN() >= sh.CommittedLSN() &&
+			sh.EngineAppliedLSN() >= sh.CommittedLSN() &&
+			sh.Table().OverlayBytes() == 0
+	}, 5*time.Second, 5*time.Millisecond)
+
+	meta, val, err := sh.Table().Get(ctx, k1, nil)
+	require.NoError(t, err)
+	require.Positive(t, meta.Version)
+	require.Equal(t, []byte("val-1"), val)
+}
+
+// TestKVShardFlushPendingReplicatedContextSharedFlushCoalescesAndPropagatesError
+// verifies that concurrent FlushPendingReplicatedContext callers coalesce onto
+// a single in-flight shared flush, canceling one caller leaves the shared flush
+// running for siblings, and flush errors propagate to coalesced waiters.
+func TestKVShardFlushPendingReplicatedContextSharedFlushCoalescesAndPropagatesError(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_200_100, 0))
+
+	t.Run("CoalesceAndCancelOneWaiterLeavesSiblingRunning", func(t *testing.T) {
+		h := newKVBackendHarness(t, kvBackendPebble, 9611)
+		stalledEng := &stalledHealthEngine{
+			applyBlockCh: make(chan struct{}),
+			applyEntered: make(chan struct{}, 4),
+		}
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(stalledEng.applyBlockCh) }) }
+
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9612)), &stalledHealthBackend{
+			KVSnapshotEngine: h.newBackend(t),
+			eng:              stalledEng,
+		}, func(c *KVShardConfig) {
+			c.DeferEngineApply = true
+		})
+		defer func() {
+			unblock()
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		k1 := kvTestKey(t, kvstore.KindValue, "shared", "k1")
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), sh.CommittedLSN())
+
+		// Caller 1 starts the shared flush and will be canceled.
+		ctx1, cancel1 := context.WithCancel(ctx)
+		err1Ch := make(chan error, 1)
+		go func() {
+			err1Ch <- sh.FlushPendingReplicatedContext(ctx1)
+		}()
+
+		// Wait until the shared flush actually enters Engine.Apply.
+		select {
+		case <-stalledEng.applyEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for shared flush to enter Engine.Apply")
+		}
+
+		// Caller 2 joins the same in-flight shared flush.
+		err2Ch := make(chan error, 1)
+		go func() {
+			err2Ch <- sh.FlushPendingReplicatedContext(ctx)
+		}()
+		time.Sleep(15 * time.Millisecond)
+
+		// Cancel caller 1: caller 1 must return context.Canceled while caller 2 stays blocked.
+		cancel1()
+		select {
+		case err1 := <-err1Ch:
+			require.ErrorIs(t, err1, context.Canceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for canceled caller 1")
+		}
+		select {
+		case err2 := <-err2Ch:
+			t.Fatalf("caller 2 completed prematurely before unblock: %v", err2)
+		case <-time.After(15 * time.Millisecond):
+		}
+
+		// Unblock Engine.Apply -> caller 2 succeeds cleanly via the single coalesced flush.
+		unblock()
+		select {
+		case err2 := <-err2Ch:
+			require.NoError(t, err2)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for sibling caller 2")
+		}
+		require.GreaterOrEqual(t, sh.EngineAppliedLSN(), uint64(1))
+	})
+
+	t.Run("PropagatesFlushErrorToCoalescedWaiters", func(t *testing.T) {
+		h := newKVBackendHarness(t, kvBackendPebble, 9613)
+		stalledEng := &stalledHealthEngine{
+			applyBlockCh: make(chan struct{}),
+			applyEntered: make(chan struct{}, 4),
+		}
+		fatalErr := errors.New("injected apply failure")
+		stalledEng.applyErr.Store(&fatalErr)
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(stalledEng.applyBlockCh) }) }
+
+		sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(9614)), &stalledHealthBackend{
+			KVSnapshotEngine: h.newBackend(t),
+			eng:              stalledEng,
+		}, func(c *KVShardConfig) {
+			c.DeferEngineApply = true
+		})
+		defer func() {
+			unblock()
+			_ = sh.Close()
+			_ = coord.Close()
+		}()
+
+		k1 := kvTestKey(t, kvstore.KindValue, "shared-err", "k1")
+		_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k1, Value: []byte("v1")})
+		require.NoError(t, err)
+
+		err1Ch := make(chan error, 1)
+		err2Ch := make(chan error, 1)
+		go func() { err1Ch <- sh.FlushPendingReplicatedContext(ctx) }()
+		select {
+		case <-stalledEng.applyEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for shared flush entry")
+		}
+		go func() { err2Ch <- sh.FlushPendingReplicatedContext(ctx) }()
+		time.Sleep(15 * time.Millisecond)
+
+		unblock()
+		for i, ch := range []chan error{err1Ch, err2Ch} {
+			select {
+			case gotErr := <-ch:
+				require.Error(t, gotErr, "caller %d must observe shared flush error", i+1)
+				require.ErrorIs(t, gotErr, fatalErr)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for caller %d error", i+1)
+			}
+		}
+	})
 }
