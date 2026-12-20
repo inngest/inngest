@@ -170,6 +170,23 @@ func (c *MemCoordinator) Table() *Table {
 	return c.table
 }
 
+// GetAuthoritativeTable returns a linearizable snapshot of the committed
+// routing table if this coordinator is the current leader, or ErrNotLeader.
+func (c *MemCoordinator) GetAuthoritativeTable(ctx context.Context) (*Table, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, context.Canceled
+	}
+	if !c.isLeader {
+		return nil, ErrNotLeader
+	}
+	return c.table, nil
+}
+
 // Watch blocks until the committed table version exceeds afterVersion, ctx is
 // cancelled, or the coordinator is closed.
 func (c *MemCoordinator) Watch(ctx context.Context, afterVersion uint64) (*Table, error) {

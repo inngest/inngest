@@ -1354,6 +1354,17 @@ func TestKVGroupP0_4_StagingAddAdvancesFloorAndTruncateRollsBack(t *testing.T) {
 	fol, _, _ := openTestKVGroupPair(t, 105, true, true, clk)
 	const partID = partition.PartitionID(21)
 
+	// Pre-stage local snapshot at seq=5 so P0-1 Activate(expectedSeq=5) seq guard is satisfied.
+	_, err := fol.StagePartitionSnapshotChunk(ctx, PartSnapInstallReq{
+		GroupID:       105,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        1,
+		SnapSeq:       5,
+		Final:         true,
+	})
+	require.NoError(t, err)
+
 	actPayload, err := encodeKVPartControlEnvelope(partID, 2, 5, kvPartControlOp{
 		op:          kvPartOpActivate,
 		epoch:       2,
@@ -1385,16 +1396,14 @@ func TestKVGroupP0_4_StagingAddAdvancesFloorAndTruncateRollsBack(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, admitted)
 
-	// Add both in sequence: Add(Activate(5)) MUST advance staged partSeq floor to 5
-	// so Add(Data(FirstSeq=6)) succeeds!
+	// Add both in sequence: Add(Activate(5)) + Add(Data(FirstSeq=6)) advances staged partSeq to 6!
 	require.NoError(t, fol.staging.Add(1, actPayload))
 	require.NoError(t, fol.staging.Add(2, dataPayload))
 	require.Equal(t, partition.PartitionSeq(6), fol.partition(partID).tbl.LastPartitionSeq())
 
-	// Truncate(0) before commit MUST roll staged partSeq back to AppliedPartitionSeq (0)!
+	// Truncate(0) before commit MUST roll staged partSeq back to AppliedPartitionSeq (5)!
 	fol.staging.Truncate(0)
-	require.Equal(t, partition.PartitionSeq(0), fol.partition(partID).tbl.LastPartitionSeq())
-	_ = ctx
+	require.Equal(t, partition.PartitionSeq(5), fol.partition(partID).tbl.LastPartitionSeq())
 }
 
 // TestKVGroupP0_5_InstallPartitionTailGuardsAndConcurrentWrites verifies:
@@ -2193,7 +2202,7 @@ func TestKVGroupPass2_P1A_UncommittedStagingImportHiddenFromStatusAndSnapshot(t 
 		OwnershipEpoch:      2,
 	}, pebblepool.NewSliceEntryIterator(nil))
 	require.NoError(t, err)
-	_, err = g.reopenPartitionAfterImport(partID, 2, 5, false)
+	_, err = g.reopenPartitionAfterImport(partID, 2, 5, 0, 0, false)
 	require.NoError(t, err)
 
 	st, err := g.PartitionStatus(ctx, PartStatusReq{PartitionID: partID})

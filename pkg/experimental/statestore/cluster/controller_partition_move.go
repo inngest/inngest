@@ -149,13 +149,34 @@ func (o *PartitionMoveOrchestrator) StartMove(
 	partID partition.PartitionID,
 	targetGroupID uint32,
 ) (*Table, error) {
+	if o.coord == nil {
+		return nil, fmt.Errorf("%w: coordinator is nil", ErrInvalidCommand)
+	}
+	return o.StartMoveWithTable(ctx, raftTerm, o.coord.Table(), partID, targetGroupID)
+}
+
+// StartMoveWithTable proposes Step 1a (CmdPartitionStartMigration) against a
+// caller-snapshotted routing table tbl (e.g. captured alongside leaderTerm in
+// Controller.StartPartitionMove).
+func (o *PartitionMoveOrchestrator) StartMoveWithTable(
+	ctx context.Context,
+	raftTerm uint64,
+	tbl *Table,
+	partID partition.PartitionID,
+	targetGroupID uint32,
+) (*Table, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if o.coord == nil {
 		return nil, fmt.Errorf("%w: coordinator is nil", ErrInvalidCommand)
 	}
-	tbl := o.coord.Table()
+	if tbl == nil {
+		tbl = o.coord.Table()
+	}
+	if tbl == nil {
+		return nil, fmt.Errorf("%w: routing table unavailable", ErrInvalidCommand)
+	}
 	row, ok := tbl.Partition(partID)
 	if !ok {
 		return nil, fmt.Errorf("%w: partition %d", ErrPartitionNotFound, partID)

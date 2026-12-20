@@ -20,130 +20,136 @@ type (
 	// RuntimeApply serializes replicated batch admission, truncation, and apply drains.
 	RuntimeApply [3]struct{}
 
+	// KVGroupSnapImport is KVGroup.snapImportMu, serializing group catchup
+	// snapshot exports (RLock) against live partition snapshot imports (Lock)
+	// strictly above KVCommit (acquired by reopenPartitionAfterImport) and
+	// RuntimeApplyState (acquired by PauseAndDrainApply).
+	KVGroupSnapImport [4]struct{}
+
 	// KV engine locks.
 	// KVReplicated is Table.rmu.
-	KVReplicated [4]struct{}
+	KVReplicated [5]struct{}
 	// KVCommit is Table.cmu.
-	KVCommit [5]struct{}
+	KVCommit [6]struct{}
 	// KVStripe is the mu of one stripe of Table.  a goroutine never has two of them.
-	KVStripe [6]struct{}
+	KVStripe [7]struct{}
 	// KVQueue is Table.qmu.  a write keeps it locked while Log.Stage locks RuntimeStage.
-	KVQueue [7]struct{}
+	KVQueue [8]struct{}
 	// KVGroupStageOrder is KVGroup.stageOrderMu, held across Runtime.Stage and
 	// applyQueue enqueue to keep GroupLSNs strictly ordered across sibling
 	// partitions (acquired under KVReplicated or KVQueue, strictly above RuntimeStage).
-	KVGroupStageOrder [8]struct{}
+	KVGroupStageOrder [9]struct{}
 
 	// Queue engine locks (ordered strictly below KV engine locks so
 	// TestRanksAreInOrder keeps a single monotonic sequence).
 	// QueueReclaim serializes Table-level cold checkpoint flushes.
-	QueueReclaim [9]struct{}
+	QueueReclaim [10]struct{}
 	// QueueColdGate serializes non-WAL cold transitions (refill, wheel promotion,
 	// spills, and deferred cold block drops) against checkpoint FlushUpTo/WriteCheckpoint.
-	QueueColdGate [10]struct{}
+	QueueColdGate [11]struct{}
 	// QueueCommit serializes overlay commit and truncation drains.
-	QueueCommit [11]struct{}
+	QueueCommit [12]struct{}
 	// QueueStripe is one of the 256 per-pointer stripe locks in queueengine.Table.
 	// A goroutine never owns two QueueStripe locks simultaneously.
-	QueueStripe [12]struct{}
+	QueueStripe [13]struct{}
 	// QueueInProg protects active lease maps and the 100ms in-progress wheel.
-	QueueInProg [13]struct{}
+	QueueInProg [14]struct{}
 	// QueueTracker protects GroupJobTracker and off-heap tombstone/cancel tables.
-	QueueTracker [14]struct{}
+	QueueTracker [15]struct{}
 	// QueueWheel protects the DRAM L0 timing wheel and parked-bucket wakeups.
-	QueueWheel [15]struct{}
+	QueueWheel [16]struct{}
 	// QueueOrder is queueengine.Table.qmu, the order lock.  stagers read-lock it
 	// across Log.Stage and the overlay insert.  Cancel, the reconcile AddMissing
 	// stage and Truncate write-lock it.
-	QueueOrder [16]struct{}
+	QueueOrder [17]struct{}
 	// QueueStage is the standalone LocalLog / queuebench WAL staging lock.
-	QueueStage [17]struct{}
+	QueueStage [18]struct{}
 
 	// IdemOrder is IdemStore.stageOrderMu, held across Runtime.Stage and
 	// ListStaging.AddStaged and acquired by ListStaging.Truncate/Add.
-	IdemOrder [18]struct{}
+	IdemOrder [19]struct{}
 
 	// Run engine outer locks (strictly below Band 1 RuntimeReclaim < RuntimeApply
 	// and strictly above Band 2 RuntimeStage).
 	// RunLifecycle is record/engine.Engine.lifecycleMu.
-	RunLifecycle [19]struct{}
+	RunLifecycle [20]struct{}
 	// RunSprig is one per-sprig lock in record/engine.RunIndex.
-	RunSprig [20]struct{}
+	RunSprig [21]struct{}
 
 	// Runtime Band 2: WAL staging lock acquired inside engine Stage paths,
 	// strictly below KVQueue, KVGroupStageOrder, QueueOrder, IdemOrder, and
 	// RunSprig, and strictly above KVGroupControlApply, QueueCold, and RunSlab.
-	RuntimeStage [21]struct{}
+	RuntimeStage [22]struct{}
 
 	// KVGroupControlApply is KVGroup.controlApplyMu, serializing in-memory
 	// committed control transitions from AdvanceCommit (under RuntimeStage) and
 	// Apply (under RuntimeApply). Acquires only unranked leaf KVGroup locks.
-	KVGroupControlApply [22]struct{}
+	KVGroupControlApply [23]struct{}
 
 	// QueueOverlay is queueengine.Table.omu.  it guards the overlay list,
 	// pendingCancels and the stages that have the order lock and are not in
 	// the overlay yet.  the shard stage hook locks it under RuntimeStage, and
 	// it locks no other rank.
-	QueueOverlay [23]struct{}
+	QueueOverlay [24]struct{}
 
 	// QueueCold protects ODirectFIFOWheelStore block/chain/wheel metadata.
-	QueueCold [24]struct{}
+	QueueCold [25]struct{}
 	// QueueColdIO protects ODirectFIFOWheelStore file handle LRU cache.
-	QueueColdIO [25]struct{}
+	QueueColdIO [26]struct{}
 	// QueueColdIndex guards ColdIndex (PebbleColdIndex / MemColdIndex)
 	// metadata, snapshot pins, and flush state; acquired under QueueColdGate,
 	// QueueCommit -> QueueStripe, or QueueTracker; never acquires any Table or
 	// coldqueue lock.
-	QueueColdIndex [26]struct{}
+	QueueColdIndex [27]struct{}
 	// QueuePtrRegistry is a strict leaf RWMutex for pointerRegistry
 	// (ptrByHash + scopeToPtrs), readable from coldqueue callbacks; never
 	// acquires any other lock.
-	QueuePtrRegistry [27]struct{}
+	QueuePtrRegistry [28]struct{}
 	// QueueTombLeaf is a strict leaf RWMutex for tombstones + coldSuperseded,
 	// readable from coldqueue callbacks; never acquires any other lock.
-	QueueTombLeaf [28]struct{}
+	QueueTombLeaf [29]struct{}
 	// QueueSnapPins is queueengine.Shard.snapPinsMu (strict leaf; never held
 	// while calling into Table or lower ranks).
-	QueueSnapPins [29]struct{}
+	QueueSnapPins [30]struct{}
 	// QueueReady is ReadyHub.mu (strict leaf; never held while acquiring any
 	// Table or Shard lock).
-	QueueReady [30]struct{}
+	QueueReady [31]struct{}
 	// QueueProv is provStore.mu (strict leaf for primary-local volatile
 	// provisional reservations; acquired under QueueStripe and never acquires
 	// any other lock).
-	QueueProv [31]struct{}
+	QueueProv [32]struct{}
 
 	// Run engine inner/cold/leaf locks (strictly below Band 2 RuntimeStage and
 	// strictly above Band 3 runtime strict leaves).
 	// RunSlab protects off-heap slab allocator state.
-	RunSlab [32]struct{}
+	RunSlab [33]struct{}
 	// RunColdWrite serializes cold block writes for the Runs engine.
-	RunColdWrite [33]struct{}
+	RunColdWrite [34]struct{}
 	// RunColdMeta protects Runs cold block index/metadata state.
-	RunColdMeta [34]struct{}
+	RunColdMeta [35]struct{}
 	// RunColdIO protects Runs cold block file handle I/O cache.
-	RunColdIO [35]struct{}
+	RunColdIO [36]struct{}
 	// RunTombLeaf is a strict leaf lock for Runs tombstones.
-	RunTombLeaf [36]struct{}
+	RunTombLeaf [37]struct{}
 
 	// Runtime Band 3: strict leaf locks for shard.Runtime, strictly below ALL
 	// engine and cold locks (including QueueTombLeaf, QueueReady, QueueProv, and RunTombLeaf).
 	// RuntimeApplyState guards apply/op pause counters, in-flight counts, and health errors.
-	RuntimeApplyState [37]struct{}
+	RuntimeApplyState [38]struct{}
 	// RuntimeCommitWait guards the commit-waiter broadcast channel.
-	RuntimeCommitWait [38]struct{}
+	RuntimeCommitWait [39]struct{}
 	// RuntimeUnfence guards fence/unfence transitions and escalation state.
-	RuntimeUnfence [39]struct{}
+	RuntimeUnfence [40]struct{}
 	// RuntimeHook guards the installed ReplicationHook.
-	RuntimeHook [40]struct{}
+	RuntimeHook [41]struct{}
 	// RuntimeWaiter guards the installed ReadCommitWaiter.
-	RuntimeWaiter [41]struct{}
+	RuntimeWaiter [42]struct{}
 	// RuntimeTail guards the attached replication Tail.
-	RuntimeTail [42]struct{}
+	RuntimeTail [43]struct{}
 	// RuntimeSnapPins guards active snapshot pins.
-	RuntimeSnapPins [43]struct{}
+	RuntimeSnapPins [44]struct{}
 	// RuntimeHealth guards the health-change broadcast channel.
-	RuntimeHealth [44]struct{}
+	RuntimeHealth [45]struct{}
 	// RuntimeApplyWait guards the LSN-targeted apply-waiter heap.
-	RuntimeApplyWait [45]struct{}
+	RuntimeApplyWait [46]struct{}
 )

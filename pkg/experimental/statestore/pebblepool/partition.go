@@ -539,6 +539,12 @@ func mergeApplyMeta(curMeta PartitionMeta, inc uint64, meta PartitionMeta, group
 	if meta.ReclaimedBelowEpoch < curMeta.ReclaimedBelowEpoch {
 		meta.ReclaimedBelowEpoch = curMeta.ReclaimedBelowEpoch
 	}
+	if meta.StagingTargetGen < curMeta.StagingTargetGen {
+		meta.StagingTargetGen = curMeta.StagingTargetGen
+	}
+	if meta.SnapDigest == 0 {
+		meta.SnapDigest = curMeta.SnapDigest
+	}
 	return meta, nil
 }
 
@@ -607,6 +613,12 @@ func mergeControlMeta(curMeta PartitionMeta, inc uint64, meta PartitionMeta, gro
 	}
 	if meta.ReclaimedBelowEpoch < curMeta.ReclaimedBelowEpoch {
 		meta.ReclaimedBelowEpoch = curMeta.ReclaimedBelowEpoch
+	}
+	if meta.StagingTargetGen < curMeta.StagingTargetGen {
+		meta.StagingTargetGen = curMeta.StagingTargetGen
+	}
+	if meta.SnapDigest == 0 {
+		meta.SnapDigest = curMeta.SnapDigest
 	}
 	return meta, nil
 }

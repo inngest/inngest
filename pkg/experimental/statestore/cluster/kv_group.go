@@ -98,10 +98,12 @@ type kvGroupPartition struct {
 	frozenEpoch      partition.OwnershipEpoch
 	frozenAtSeq      partition.PartitionSeq
 
-	snapInstalled bool
-	snapEpoch     partition.OwnershipEpoch
-	snapSeq       partition.PartitionSeq
-	committedSeq  partition.PartitionSeq
+	snapInstalled    bool
+	snapEpoch        partition.OwnershipEpoch
+	snapSeq          partition.PartitionSeq
+	stagingTargetGen uint64
+	snapDigest       uint64
+	committedSeq     partition.PartitionSeq
 
 	inFlightWrites int
 	writeDrainCh   chan struct{}
@@ -275,16 +277,17 @@ type KVGroup struct {
 
 	// snapImportMu serializes group catchup snapshot exports (RLock in
 	// PinSnapshotWithHandle) against live partition snapshot imports (Lock in
-	// InstallPartitionSnapshotChunk) so PinSnapshotWithHandle never reads a
-	// half-imported partition or races with reopenPartitionAfterImport.
-	snapImportMu sync.RWMutex
+	// InstallPartitionSnapshotChunk / StagePartitionSnapshotChunk) strictly
+	// above KVCommit and RuntimeApplyState.
+	snapImportMu lockrank.RWMutex[lockrank.KVGroupSnapImport]
 
-	// mu guards partitions, reclaimedBelow, cpActivatedEpochs, and partOpLocks.
+	// mu guards partitions, reclaimedBelow, cpActivatedEpochs, cpKnownEpochs, and partOpLocks.
 	// Never held across kvengine.Table.qmu or Pebble/WAL I/O.
 	mu                sync.RWMutex
 	partitions        map[partition.PartitionID]*kvGroupPartition
 	reclaimedBelow    map[partition.PartitionID]partition.OwnershipEpoch
 	cpActivatedEpochs map[partition.PartitionID]partition.OwnershipEpoch
+	cpKnownEpochs     map[partition.PartitionID]partition.OwnershipEpoch
 	partOpLocks       map[partition.PartitionID]*sync.Mutex
 
 	// stageOrderMu serializes primary rt.Stage + enqueueApplyEntry across
@@ -313,9 +316,12 @@ type KVGroup struct {
 
 	// Per-partition live migration session state.
 	partMigMu            sync.Mutex
+	snapIDSalt           uint64
 	nextPartSnapID       uint64
 	partSnapReads        map[uint64]*partSnapReadSession
 	partSnapInstalls     map[partSnapInstallKey]*partSnapInstallBuffer
+	partSnapCompleted    map[partSnapInstallKey]partSnapCompletedRecord
+	partStagingGen       map[partition.PartitionID]uint64
 	partSnapInstallBytes int64
 
 	// Hook accessors preserved for existing white-box tests.
@@ -405,7 +411,9 @@ func OpenKVGroup(cfg KVGroupConfig) (*KVGroup, error) {
 		partitions:        make(map[partition.PartitionID]*kvGroupPartition),
 		reclaimedBelow:    make(map[partition.PartitionID]partition.OwnershipEpoch),
 		cpActivatedEpochs: make(map[partition.PartitionID]partition.OwnershipEpoch),
+		cpKnownEpochs:     make(map[partition.PartitionID]partition.OwnershipEpoch),
 		partOpLocks:       make(map[partition.PartitionID]*sync.Mutex),
+		snapIDSalt:        nextKVGroupSnapIDSalt(),
 	}
 	if cfg.DeferEngineApply {
 		g.maxOverlayBytes.Store(overlayLimit)
@@ -648,6 +656,27 @@ func (g *KVGroup) clearCPActivatedEpoch(partID partition.PartitionID) {
 	g.mu.Unlock()
 }
 
+func (g *KVGroup) cpKnownEpochFor(partID partition.PartitionID) partition.OwnershipEpoch {
+	g.mu.RLock()
+	ep := g.cpKnownEpochs[partID]
+	g.mu.RUnlock()
+	return ep
+}
+
+func (g *KVGroup) recordCPKnownEpoch(partID partition.PartitionID, epoch partition.OwnershipEpoch) {
+	if !partID.Valid() || !epoch.Valid() {
+		return
+	}
+	g.mu.Lock()
+	if g.cpKnownEpochs == nil {
+		g.cpKnownEpochs = make(map[partition.PartitionID]partition.OwnershipEpoch)
+	}
+	if epoch > g.cpKnownEpochs[partID] {
+		g.cpKnownEpochs[partID] = epoch
+	}
+	g.mu.Unlock()
+}
+
 // isStaleDataRecord reports whether a WAL data record for (partID, envEpoch,
 // lastSeq) is already superseded by durable engine state (e.g. after a G1->G2->G1
 // bounce-back, including an empty partition bounce-back, or a flushed higher
@@ -679,8 +708,10 @@ func (g *KVGroup) isStaleDataRecord(partID partition.PartitionID, envEpoch parti
 func (g *KVGroup) isStaleControlRecord(partID partition.PartitionID, ctrl kvPartControlOp) bool {
 	rb := g.reclaimedBelowFor(partID)
 	var (
-		engEpoch partition.OwnershipEpoch
-		engState pebblepool.PartitionState
+		engEpoch     partition.OwnershipEpoch
+		engState     pebblepool.PartitionState
+		engSeq       partition.PartitionSeq
+		engTargetGen uint64
 	)
 	if p := g.partition(partID); p != nil && p.rawEng != nil {
 		m := p.rawEng.Meta()
@@ -690,13 +721,16 @@ func (g *KVGroup) isStaleControlRecord(partID partition.PartitionID, ctrl kvPart
 		if m.State != pebblepool.StateDeleted {
 			engEpoch = partition.OwnershipEpoch(m.OwnershipEpoch)
 			engState = m.State
+			engSeq = partition.PartitionSeq(m.AppliedPartitionSeq)
+			engTargetGen = m.StagingTargetGen
 		}
 	}
 	switch ctrl.op {
 	case kvPartOpInit:
 		return ctrl.epoch < rb || engEpoch > ctrl.epoch
 	case kvPartOpSnapInstall:
-		return ctrl.snapEpoch < rb || engEpoch > ctrl.snapEpoch
+		return ctrl.snapEpoch < rb || engEpoch > ctrl.snapEpoch ||
+			(engEpoch == ctrl.snapEpoch && (engSeq > ctrl.snapSeq || (ctrl.targetGen > 0 && engTargetGen > ctrl.targetGen)))
 	case kvPartOpFreeze:
 		return ctrl.frozenEpoch < rb || engEpoch > ctrl.frozenEpoch
 	case kvPartOpUnfreeze:
@@ -729,17 +763,23 @@ func (g *KVGroup) validateSnapInstallLocalData(partID partition.PartitionID, ctr
 			return fmt.Errorf("%w: follower snapshot incomplete for partition %d (have epoch=%d seq=%d, need epoch=%d seq=%d)",
 				shard.ErrNeedsCatchup, partID, curMeta.OwnershipEpoch, curMeta.AppliedPartitionSeq, ctrl.snapEpoch, ctrl.snapSeq)
 		}
+		if ctrl.snapDigest != 0 && curMeta.SnapDigest != ctrl.snapDigest {
+			return fmt.Errorf("%w: follower snapshot digest mismatch for partition %d (have 0x%x, need 0x%x)",
+				shard.ErrNeedsCatchup, partID, curMeta.SnapDigest, ctrl.snapDigest)
+		}
 		return nil
 	}
 	// snapSeq == 0 (empty snapshot): fail closed if local partition holds stale
-	// non-empty keys or earlier-epoch data so we never overwrite OwnershipEpoch
-	// in place over stale keys.
+	// non-empty keys, earlier-epoch data, or a mismatched snapshot digest so we
+	// never overwrite OwnershipEpoch in place over stale keys.
 	if p != nil && p.rawEng != nil {
 		curMeta := p.rawEng.Meta()
 		if curMeta.State != pebblepool.StateDeleted &&
-			(curMeta.AppliedPartitionSeq > 0 || (curMeta.OwnershipEpoch > 0 && curMeta.OwnershipEpoch < uint64(ctrl.snapEpoch))) {
-			return fmt.Errorf("%w: follower holds stale local data for empty snap install on partition %d (have epoch=%d seq=%d, snap epoch=%d)",
-				shard.ErrNeedsCatchup, partID, curMeta.OwnershipEpoch, curMeta.AppliedPartitionSeq, ctrl.snapEpoch)
+			(curMeta.AppliedPartitionSeq > 0 ||
+				(curMeta.OwnershipEpoch > 0 && curMeta.OwnershipEpoch < uint64(ctrl.snapEpoch)) ||
+				(ctrl.snapDigest != 0 && curMeta.SnapDigest != 0 && curMeta.SnapDigest != ctrl.snapDigest)) {
+			return fmt.Errorf("%w: follower holds stale local data for empty snap install on partition %d (have epoch=%d seq=%d digest=0x%x, snap epoch=%d digest=0x%x)",
+				shard.ErrNeedsCatchup, partID, curMeta.OwnershipEpoch, curMeta.AppliedPartitionSeq, curMeta.SnapDigest, ctrl.snapEpoch, ctrl.snapDigest)
 		}
 	}
 	return nil
@@ -958,6 +998,15 @@ func (g *KVGroup) SyncPartitionsFromTable(tbl *Table) error {
 			return err
 		}
 		return nil
+	}
+
+	// Record monotonic cpKnownEpochs across ALL KV partitions in tbl (never
+	// resetting to 0 when ownership leaves this group, e.g. on RecoverDeadDest)
+	// so delayed older-epoch SnapInstall/TailInstall RPCs always fail closed.
+	for _, row := range tbl.Partitions {
+		if row.Kind == ShardKindKV && row.OwnershipEpoch.Valid() {
+			g.recordCPKnownEpoch(row.PartitionID, row.OwnershipEpoch)
+		}
 	}
 
 	ownedKV := make(map[partition.PartitionID]PartitionRow, len(rows))
@@ -1223,6 +1272,8 @@ func (g *KVGroup) reopenPartitionAfterImport(
 	partID partition.PartitionID,
 	epoch partition.OwnershipEpoch,
 	snapSeq partition.PartitionSeq,
+	stagingTargetGen uint64,
+	snapDigest uint64,
 	active bool,
 ) (*kvGroupPartition, error) {
 	ph, mh, rawEng, err := g.openPoolPartitionHandle(context.Background(), partID, epoch, false)
@@ -1244,6 +1295,8 @@ func (g *KVGroup) reopenPartitionAfterImport(
 		snapInstalled:    false,
 		snapEpoch:        epoch,
 		snapSeq:          snapSeq,
+		stagingTargetGen: stagingTargetGen,
+		snapDigest:       snapDigest,
 		committedSeq:     0,
 	}
 	tbl, pLog, err := g.buildPartitionTable(partID, rawEng, part)
@@ -1310,19 +1363,30 @@ func (g *KVGroup) reopenAllPartitionsFromDB(
 		frozen := ent.Meta.State == pebblepool.StateFrozen
 		active := ent.Meta.State == pebblepool.StateActive || frozen
 		var (
-			snapInstalled bool
-			snapEpoch     partition.OwnershipEpoch
-			snapSeq       partition.PartitionSeq
+			snapInstalled    bool
+			snapEpoch        partition.OwnershipEpoch
+			snapSeq          partition.PartitionSeq
+			stagingTargetGen = ent.Meta.StagingTargetGen
+			snapDigest       = ent.Meta.SnapDigest
 		)
 		if sr, ok := snapRecords[ent.PartitionID]; ok {
 			active = sr.Meta.State == pebblepool.StateActive || sr.Meta.State == pebblepool.StateFrozen
 			snapInstalled = sr.SnapInstalled
 			snapEpoch = sr.SnapEpoch
 			snapSeq = sr.SnapSeq
+			if sr.Meta.StagingTargetGen > stagingTargetGen {
+				stagingTargetGen = sr.Meta.StagingTargetGen
+			}
+			if sr.Meta.SnapDigest != 0 {
+				snapDigest = sr.Meta.SnapDigest
+			}
 		} else if ent.Meta.State == pebblepool.StateStaging && ent.Meta.AppliedGroupLSN > 0 {
 			snapInstalled = true
 			snapEpoch = effEpoch
 			snapSeq = partition.PartitionSeq(ent.Meta.AppliedPartitionSeq)
+		}
+		if stagingTargetGen > 0 {
+			g.advanceStagingGen(ent.PartitionID, nil, stagingTargetGen, false)
 		}
 		var committedSeq partition.PartitionSeq
 		if active || snapInstalled {
@@ -1346,6 +1410,8 @@ func (g *KVGroup) reopenAllPartitionsFromDB(
 			snapInstalled:    snapInstalled,
 			snapEpoch:        snapEpoch,
 			snapSeq:          snapSeq,
+			stagingTargetGen: stagingTargetGen,
+			snapDigest:       snapDigest,
 			committedSeq:     committedSeq,
 		}
 		tbl, pLog, err := g.buildPartitionTable(ent.PartitionID, rawEng, part)
@@ -1395,6 +1461,8 @@ func (g *KVGroup) closeAllMigrationSessions() {
 	reads := g.partSnapReads
 	g.partSnapReads = nil
 	g.partSnapInstalls = nil
+	g.partSnapCompleted = nil
+	g.partStagingGen = nil
 	g.partSnapInstallBytes = 0
 	g.partMigMu.Unlock()
 	for _, s := range reads {
@@ -1470,6 +1538,7 @@ func (g *KVGroup) hideAndResetGroupInDB(ctx context.Context) error {
 	g.mu.Lock()
 	clear(g.reclaimedBelow)
 	clear(g.cpActivatedEpochs)
+	clear(g.cpKnownEpochs)
 	g.mu.Unlock()
 
 	g.applyQMu.Lock()
@@ -1620,6 +1689,12 @@ func (g *KVGroup) applyControlToMemory(ent kvGroupApplyEntry) {
 			p.snapInstalled = true
 			p.snapEpoch = c.snapEpoch
 			p.snapSeq = c.snapSeq
+			if c.targetGen > p.stagingTargetGen {
+				p.stagingTargetGen = c.targetGen
+			}
+			if c.snapDigest != 0 {
+				p.snapDigest = c.snapDigest
+			}
 			if c.snapSeq > p.committedSeq {
 				p.committedSeq = c.snapSeq
 			}
@@ -1767,6 +1842,12 @@ func (g *KVGroup) applyControlEntryToEngine(ent kvGroupApplyEntry) error {
 		if uint64(c.snapSeq) > meta.AppliedPartitionSeq {
 			meta.AppliedPartitionSeq = uint64(c.snapSeq)
 		}
+		if c.targetGen > meta.StagingTargetGen {
+			meta.StagingTargetGen = c.targetGen
+		}
+		if c.snapDigest != 0 {
+			meta.SnapDigest = c.snapDigest
+		}
 		meta.AppliedGroupLSN = ent.lsn
 		if err := p.rawEng.ApplyControlMeta(meta, ent.lsn); err != nil {
 			return err
@@ -1819,25 +1900,38 @@ func (g *KVGroup) applyControlEntryToEngine(ent kvGroupApplyEntry) error {
 		return nil
 
 	case kvPartOpActivate:
-		p, err := g.ensurePartition(context.Background(), ent.partID, c.epoch, true, 0)
-		if errors.Is(err, ErrPartReclaimed) {
-			return g.setDBGroupAppliedLSN(ent.lsn)
-		}
-		if err != nil {
-			return err
+		var (
+			p   *kvGroupPartition
+			err error
+		)
+		if c.expectedSeq > 0 {
+			p = g.partition(ent.partID)
+			if p == nil || p.rawEng == nil {
+				return fmt.Errorf("%w: missing partition %d engine for activate expectedSeq=%d",
+					shard.ErrNeedsCatchup, ent.partID, c.expectedSeq)
+			}
+		} else {
+			p, err = g.ensurePartition(context.Background(), ent.partID, c.epoch, true, 0)
+			if errors.Is(err, ErrPartReclaimed) {
+				return g.setDBGroupAppliedLSN(ent.lsn)
+			}
+			if err != nil {
+				return err
+			}
 		}
 		meta := p.rawEng.Meta()
 		if meta.OwnershipEpoch > uint64(c.epoch) {
 			return g.setDBGroupAppliedLSN(ent.lsn)
+		}
+		if c.expectedSeq > 0 && meta.AppliedPartitionSeq < uint64(c.expectedSeq) {
+			return fmt.Errorf("%w: partition %d applied seq %d < activate expected seq %d",
+				shard.ErrNeedsCatchup, ent.partID, meta.AppliedPartitionSeq, c.expectedSeq)
 		}
 		meta.State = pebblepool.StateActive
 		meta.FrozenEpoch = 0
 		meta.FrozenAtSeq = 0
 		if uint64(c.epoch) > meta.OwnershipEpoch {
 			meta.OwnershipEpoch = uint64(c.epoch)
-		}
-		if uint64(c.expectedSeq) > meta.AppliedPartitionSeq {
-			meta.AppliedPartitionSeq = uint64(c.expectedSeq)
 		}
 		meta.AppliedGroupLSN = ent.lsn
 		if err := p.rawEng.ApplyControlMeta(meta, ent.lsn); err != nil {
@@ -2990,7 +3084,12 @@ func (s *kvGroupStaging) Admit(items []shard.AdmitItem) (bool, error) {
 						prevSeqByP[env.PartitionID] = ctrl.snapSeq
 					}
 				} else if ctrl.op == kvPartOpActivate {
-					if cur := getPrevSeq(env.PartitionID); ctrl.expectedSeq > cur {
+					curSeq := getPrevSeq(env.PartitionID)
+					if ctrl.expectedSeq > 0 && curSeq < ctrl.expectedSeq {
+						return false, fmt.Errorf("%w: follower missing partition %d data for activate (have seq=%d, expected=%d)",
+							shard.ErrNeedsCatchup, env.PartitionID, curSeq, ctrl.expectedSeq)
+					}
+					if ctrl.expectedSeq > curSeq {
 						prevSeqByP[env.PartitionID] = ctrl.expectedSeq
 					}
 				}
@@ -3081,9 +3180,22 @@ func (s *kvGroupStaging) Add(lsn uint64, payload []byte) error {
 				return err
 			}
 		case kvPartOpActivate:
-			p, err := g.ensurePartition(context.Background(), env.PartitionID, ctrl.epoch, false, 0)
-			if err != nil {
-				return err
+			p := g.partition(env.PartitionID)
+			if ctrl.expectedSeq > 0 {
+				var have partition.PartitionSeq
+				if p != nil && p.tbl != nil {
+					have = p.tbl.LastPartitionSeq()
+				}
+				if p == nil || p.tbl == nil || have < ctrl.expectedSeq {
+					return fmt.Errorf("%w: follower missing partition %d data for activate in Add (have seq=%d, expected=%d)",
+						shard.ErrNeedsCatchup, env.PartitionID, have, ctrl.expectedSeq)
+				}
+			} else {
+				var err error
+				p, err = g.ensurePartition(context.Background(), env.PartitionID, ctrl.epoch, false, 0)
+				if err != nil {
+					return err
+				}
 			}
 			if p != nil && p.tbl != nil {
 				p.tbl.AdvanceStagedPartitionSeqFloor(ctrl.expectedSeq)

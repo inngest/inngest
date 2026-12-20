@@ -30,7 +30,8 @@ const (
 
 	kvGroupSnapManifestName = "manifest.bin"
 	kvGroupSnapMagic        = "KVGS"
-	kvGroupSnapVersion      = uint8(1)
+	kvGroupSnapVersionV1    = uint8(1)
+	kvGroupSnapVersion      = uint8(2)
 
 	kvGroupSnapFlagActive        uint8 = 1 << 0
 	kvGroupSnapFlagSnapInstalled uint8 = 1 << 1
@@ -88,6 +89,8 @@ func encodeKVGroupManifest(m kvGroupSnapManifest) []byte {
 		w.putUint64(p.Meta.FrozenAtSeq)
 		w.putUint64(p.Meta.FrozenEpoch)
 		w.putUint64(p.Meta.ReclaimedBelowEpoch)
+		w.putUint64(p.Meta.StagingTargetGen)
+		w.putUint64(p.Meta.SnapDigest)
 		var flags uint8
 		if p.Active {
 			flags |= kvGroupSnapFlagActive
@@ -121,7 +124,7 @@ func decodeKVGroupManifest(raw []byte) (kvGroupSnapManifest, error) {
 	if err != nil {
 		return m, err
 	}
-	if ver != kvGroupSnapVersion {
+	if ver != kvGroupSnapVersionV1 && ver != kvGroupSnapVersion {
 		return m, fmt.Errorf("%w: unsupported kvgroup snapshot version %d", ErrIncompatibleFormat, ver)
 	}
 	if m.SnapLSN, err = r.getUint64(); err != nil {
@@ -176,6 +179,14 @@ func decodeKVGroupManifest(raw []byte) (kvGroupSnapManifest, error) {
 		}
 		if rec.Meta.ReclaimedBelowEpoch, err = r.getUint64(); err != nil {
 			return m, err
+		}
+		if ver >= kvGroupSnapVersion {
+			if rec.Meta.StagingTargetGen, err = r.getUint64(); err != nil {
+				return m, err
+			}
+			if rec.Meta.SnapDigest, err = r.getUint64(); err != nil {
+				return m, err
+			}
 		}
 		flags, err := r.getUint8()
 		if err != nil {

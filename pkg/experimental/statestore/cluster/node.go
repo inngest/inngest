@@ -4952,10 +4952,10 @@ func (n *Node) resolveNodeAddr(tbl *Table, nodeID string) string {
 	return nodeID
 }
 
-// HandleRPC dispatches all inbound wire frames across the four protocol
+// HandleRPC dispatches all inbound wire frames across the five protocol
 // namespaces: replication/catchup (1..31), client state operations (32..63 and
-// 128..191), coordinator control-plane operations (64..95), and live admin
-// controls (96..127).
+// 128..191), coordinator control-plane operations (64..95), live admin
+// controls (96..127), and internal partition migration RPCs (192..209).
 func (n *Node) HandleRPC(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
 	respID, respBytes, _, _, err := n.handleRPCPooled(ctx, msgID, payload, false)
 	return respID, respBytes, err
@@ -4989,6 +4989,9 @@ func (n *Node) handleRPCPooled(ctx context.Context, msgID uint8, payload []byte,
 	case msgID >= 96 && msgID <= 127:
 		respID, respBytes, err := n.handleAdminRPC(ctx, msgID, payload)
 		return respID, respBytes, nil, nil, err
+	case IsPartitionMigrationMessageID(msgID):
+		respID, respBytes, err := n.handlePartitionMigrationMessage(ctx, msgID, payload)
+		return respID, respBytes, nil, nil, err
 	default:
 		return 0, nil, nil, nil, fmt.Errorf("%w: unsupported msgID %d", ErrInvalidMessage, msgID)
 	}
@@ -4997,6 +5000,10 @@ func (n *Node) handleRPCPooled(ctx context.Context, msgID uint8, payload []byte,
 // --- Replication & Catchup RPC Dispatch (1..31) ---
 
 func (n *Node) handleReplRPC(ctx context.Context, msgID uint8, payload []byte, poolResp bool) (uint8, []byte, *[]byte, error) {
+	if msgID == MsgPartSnapStageReq {
+		respID, respBytes, err := n.handlePartSnapStageFollower(ctx, payload)
+		return respID, respBytes, nil, err
+	}
 	if len(payload) < 4 {
 		return 0, nil, nil, fmt.Errorf("%w: replication payload too short (%d bytes)", ErrInvalidMessage, len(payload))
 	}
@@ -6487,6 +6494,15 @@ func (n *Node) handleCoordinatorRPC(ctx context.Context, msgID uint8, payload []
 			b, encErr := EncodeProposeResp(nil, err)
 			return MsgProposeResp, b, encErr
 		case MsgGetTableReq:
+			req, decErr := DecodeGetTableReq(payload)
+			if decErr != nil {
+				b, encErr := EncodeGetTableResp(nil, "", decErr)
+				return MsgGetTableResp, b, encErr
+			}
+			if req.Linearizable {
+				b, encErr := EncodeGetTableResp(nil, "", err)
+				return MsgGetTableResp, b, encErr
+			}
 			b, encErr := EncodeGetTableResp(n.currentTable(), "", nil)
 			return MsgGetTableResp, b, encErr
 		case MsgWatchTableReq:
@@ -6534,8 +6550,25 @@ func (n *Node) handleCoordinatorRPC(ctx context.Context, msgID uint8, payload []
 		return MsgProposeResp, b, encErr
 
 	case MsgGetTableReq:
-		if _, err := DecodeGetTableReq(payload); err != nil {
+		req, err := DecodeGetTableReq(payload)
+		if err != nil {
 			b, encErr := EncodeGetTableResp(nil, "", err)
+			return MsgGetTableResp, b, encErr
+		}
+		if req.Linearizable {
+			authCoord, ok := n.coord.(interface {
+				GetAuthoritativeTable(context.Context) (*Table, error)
+			})
+			if !ok {
+				err = &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
+				b, encErr := EncodeGetTableResp(nil, n.coord.LeaderAddr(), err)
+				return MsgGetTableResp, b, encErr
+			}
+			tbl, err := authCoord.GetAuthoritativeTable(ctx)
+			if errors.Is(err, ErrNotLeader) {
+				err = &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
+			}
+			b, encErr := EncodeGetTableResp(tbl, n.coord.LeaderAddr(), err)
 			return MsgGetTableResp, b, encErr
 		}
 		tbl := n.coord.Table()
@@ -6836,12 +6869,16 @@ func (n *Node) requireCoordinatorLeader() error {
 	return nil
 }
 
-// ControllerConfig returns base with Clock, TransferPrimaryFunc, and
+// ControllerConfig returns base with Clock, Transport, TransferPrimaryFunc, and
 // PrimaryShrinkFunc wired to this node when unset so controllers execute
-// primary-owned transfers and route planned shrinks through the live primary.
+// primary-owned transfers, route planned shrinks through the live primary, and
+// drive live partition migrations.
 func (n *Node) ControllerConfig(base ControllerConfig) ControllerConfig {
 	if base.Clock == nil {
 		base.Clock = n.clock
+	}
+	if base.Transport == nil {
+		base.Transport = n.transport
 	}
 	if base.TransferPrimaryFunc == nil {
 		base.TransferPrimaryFunc = n.SendTransferPrimary

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
@@ -147,26 +148,28 @@ type ControllerConfig struct {
 	// node into one slowness episode. AntiFlapMaxShrinks counts distinct
 	// episodes within AntiFlapWindow rather than raw per-shard shrinks.
 	// Defaults to AntiFlapCooldown when non-positive.
-	AntiFlapCoalesceWindow         time.Duration
-	AntiFlapHealthyLatencyUS       uint64
-	KVAntiFlapHealthyLatencyUS     uint64
-	AntiFlapWindow                 time.Duration
-	AntiFlapMaxShrinks             int
-	RF1CircuitBreakerRatio         float64
-	CorrelatedAZBrownoutThreshold  int
-	PrimaryRebalanceSettle         time.Duration
-	PrimaryRebalanceInterval       time.Duration
-	DisablePrimaryRebalance        bool
-	ReplicaRebalanceSettle         time.Duration
-	ReplicaRebalanceInterval       time.Duration
-	MaxConcurrentReplicaMoves      int
-	ReplicaMoveTimeout             time.Duration
-	ReplicaMoveAbortCooldown       time.Duration
-	DisableReplicaRebalance        bool
-	TransferPrimaryFunc            TransferPrimaryFunc
-	PrimaryShrinkFunc              PrimaryShrinkFunc
-	AllowUnfencedTransferForTest   bool
-	Logger                         *slog.Logger
+	AntiFlapCoalesceWindow        time.Duration
+	AntiFlapHealthyLatencyUS      uint64
+	KVAntiFlapHealthyLatencyUS    uint64
+	AntiFlapWindow                time.Duration
+	AntiFlapMaxShrinks            int
+	RF1CircuitBreakerRatio        float64
+	CorrelatedAZBrownoutThreshold int
+	PrimaryRebalanceSettle        time.Duration
+	PrimaryRebalanceInterval      time.Duration
+	DisablePrimaryRebalance       bool
+	ReplicaRebalanceSettle        time.Duration
+	ReplicaRebalanceInterval      time.Duration
+	MaxConcurrentReplicaMoves     int
+	ReplicaMoveTimeout            time.Duration
+	ReplicaMoveAbortCooldown      time.Duration
+	DisableReplicaRebalance       bool
+	TransferPrimaryFunc           TransferPrimaryFunc
+	PrimaryShrinkFunc             PrimaryShrinkFunc
+	Transport                     RPCTransport
+	PartitionMoveConfig           PartitionMoveConfig
+	AllowUnfencedTransferForTest  bool
+	Logger                        *slog.Logger
 }
 
 func (cfg ControllerConfig) withDefaults() ControllerConfig {
@@ -344,9 +347,10 @@ func makeAZPair(a, b string) azPair {
 // primaries/followers, anti-flap quarantine, and planned RF+1 replica moves.
 // It can be driven synchronously via Step(ctx) or asynchronously via Start(ctx).
 type Controller struct {
-	coord  Coordinator
-	cfg    ControllerConfig
-	logger *slog.Logger
+	coord     Coordinator
+	cfg       ControllerConfig
+	logger    *slog.Logger
+	partMover *PartitionMoveOrchestrator
 
 	mu                         sync.Mutex
 	quarantineSem              chan struct{}
@@ -376,6 +380,8 @@ type Controller struct {
 	rebalanceInFlightShardID   uint32
 	rebalanceInFlightFromTerm  uint64
 	rebalanceWG                sync.WaitGroup
+	partMoveInFlight           bool
+	partMoveWG                 sync.WaitGroup
 
 	stepsTotal              uint64
 	syncBudgetExceededTotal uint64
@@ -393,6 +399,7 @@ type Controller struct {
 	warnRebalance storemetrics.WarnLimiter
 	warnBreaker   storemetrics.WarnLimiter
 	warnFailover  storemetrics.WarnLimiter
+	warnPartMove  storemetrics.WarnLimiter
 
 	running bool
 	cancel  context.CancelFunc
@@ -403,7 +410,7 @@ type Controller struct {
 // NewController constructs a Controller backed by coord and cfg.
 func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 	cfg = cfg.withDefaults()
-	return &Controller{
+	c := &Controller{
 		coord:                      coord,
 		cfg:                        cfg,
 		logger:                     cfg.Logger,
@@ -424,6 +431,128 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		lastReplicaMoveStartedAt:   map[ShardKind]time.Duration{},
 		hasStartedReplicaMove:      map[ShardKind]bool{},
 	}
+	if cfg.Transport != nil && coord != nil {
+		pmCfg := cfg.PartitionMoveConfig
+		if pmCfg.Logger == nil {
+			pmCfg.Logger = cfg.Logger
+		}
+		c.partMover = NewPartitionMoveOrchestrator(
+			coord,
+			NewTransportPartitionMoveClient(coord.Table, cfg.Transport),
+			NewControllerPartitionHealth(c),
+			pmCfg,
+		)
+	}
+	return c
+}
+
+// StartPartitionMove proposes Step 1a (CmdPartitionStartMigration) at the
+// controller's current leader term and the partition's current OwnershipEpoch.
+// Rejects requests during the post-election leadership grace window or onto an
+// unhealthy target group.
+func (c *Controller) StartPartitionMove(
+	ctx context.Context,
+	partID partition.PartitionID,
+	targetGroupID uint32,
+) error {
+	if c == nil || c.coord == nil {
+		return ErrNotLeader
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	leaderTerm, fenced, tbl, snap := c.leaderSnapshot()
+	nowMono := c.cfg.Clock.MonoNow()
+	if !snap.IsLeader {
+		return ErrNotLeader
+	}
+	if nowMono < snap.GraceUntil {
+		return fmt.Errorf("%w: controller in leadership grace window", ErrPeerUnavailable)
+	}
+	if tbl == nil {
+		return fmt.Errorf("%w: routing table unavailable", ErrInvalidCommand)
+	}
+	if c.partMover != nil {
+		health := newControllerPartitionHealthSnapshot(c, snap.Reports, nowMono)
+		if !health.IsGroupHealthyTarget(tbl, targetGroupID) {
+			return fmt.Errorf("%w: target group %d is not healthy", ErrPartTargetDead, targetGroupID)
+		}
+		orch := NewPartitionMoveOrchestrator(c.coord, c.partMover.transport, health, c.partMover.cfg)
+		_, err := orch.StartMoveWithTable(ctx, leaderTerm, tbl, partID, targetGroupID)
+		return err
+	}
+	row, ok := tbl.Partition(partID)
+	if !ok {
+		return fmt.Errorf("%w: partition %d", ErrPartitionNotFound, partID)
+	}
+	if row.Migration != nil {
+		return fmt.Errorf("%w: partition %d already has an active migration", ErrInvalidCommand, partID)
+	}
+	cmd := Command{
+		Type:                   CmdPartitionStartMigration,
+		PartitionID:            partID,
+		ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		TargetGroupID:          targetGroupID,
+	}
+	if fenced {
+		_, err := c.coord.(termFencedCoordinator).ProposeForTerm(ctx, leaderTerm, cmd)
+		return err
+	}
+	if !c.coord.IsLeader() {
+		return ErrNotLeader
+	}
+	_, err := c.coord.Propose(ctx, cmd)
+	return err
+}
+
+// StepPartitionMovesNow synchronously executes one bounded partition-migration
+// step against the current leader snapshot. Intended for deterministic tests
+// and explicit operator triggers without waiting on the background loop.
+func (c *Controller) StepPartitionMovesNow(ctx context.Context) error {
+	if c == nil || c.coord == nil {
+		return ErrNotLeader
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	leaderTerm, _, tbl, snap := c.leaderSnapshot()
+	nowMono := c.cfg.Clock.MonoNow()
+	if !snap.IsLeader {
+		return ErrNotLeader
+	}
+	if nowMono < snap.GraceUntil || c.partMover == nil || !tableHasActivePartitionMigration(tbl) {
+		return nil
+	}
+	return c.runPartitionMoveStep(ctx, leaderTerm, tbl, snap.Reports, nowMono)
+}
+
+func (c *Controller) runPartitionMoveStep(
+	ctx context.Context,
+	leaderTerm uint64,
+	tbl *Table,
+	reports map[string]NodeReportState,
+	nowMono time.Duration,
+) error {
+	if c.partMover == nil || !tableHasActivePartitionMigration(tbl) {
+		return nil
+	}
+	health := newControllerPartitionHealthSnapshot(c, reports, nowMono)
+	orch := NewPartitionMoveOrchestrator(c.coord, c.partMover.transport, health, c.partMover.cfg)
+	moveCtx, cancelMove := c.partitionMoveStepContext(ctx)
+	moveErr := orch.StepAllPartitions(moveCtx, leaderTerm, tbl)
+	cancelMove()
+	if moveErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(moveErr, ErrNotLeader) {
+			return moveErr
+		}
+		c.recordActionErr(ctx, "partition_move", c.cfg.Clock.MonoNow(), moveErr)
+		return nil
+	}
+	c.recordActionOK(ctx, "partition_move")
+	return nil
 }
 
 func (c *Controller) log() *slog.Logger {
@@ -500,6 +629,8 @@ func (c *Controller) warnLimiterForAction(action string) *storemetrics.WarnLimit
 		return &c.warnTransfer
 	case "replace_replica":
 		return &c.warnReplace
+	case "partition_move":
+		return &c.warnPartMove
 	default:
 		return &c.warnRebalance
 	}
@@ -648,6 +779,7 @@ func (c *Controller) loop(ctx context.Context, cancel context.CancelFunc, stopCh
 	defer func() {
 		cancel()
 		c.rebalanceWG.Wait()
+		c.partMoveWG.Wait()
 		c.mu.Lock()
 		if c.stopCh == stopCh {
 			c.running = false
@@ -1470,6 +1602,55 @@ func (c *Controller) step(ctx context.Context, asyncRebalance bool) error {
 	if err := c.rebalancePrimaries(ctx, t, reports, nowMono, asyncRebalance, proposeCmd); err != nil {
 		c.recordStepOutcome(ctx, "err", err)
 		return err
+	}
+
+	// Drive any active logical partition migrations (Steps 1..7) strictly from
+	// durable control-plane Table state. When invoked from Controller.loop
+	// (asyncRebalance == true), launch a single-flight bounded goroutine so
+	// snapshot transfers never stall failover reconciliation ticks.
+	if c.partMover != nil {
+		if cur := c.coord.Table(); cur != nil {
+			t = cur
+		}
+		if tableHasActivePartitionMigration(t) {
+			if asyncRebalance {
+				c.mu.Lock()
+				alreadyRunning := c.partMoveInFlight
+				if !alreadyRunning {
+					c.partMoveInFlight = true
+				}
+				c.mu.Unlock()
+				if !alreadyRunning {
+					stepTbl := t
+					stepReports := reports
+					stepMono := nowMono
+					stepTerm := leaderTerm
+					c.partMoveWG.Add(1)
+					go func() {
+						defer c.partMoveWG.Done()
+						defer func() {
+							c.mu.Lock()
+							c.partMoveInFlight = false
+							c.mu.Unlock()
+						}()
+						_ = c.runPartitionMoveStep(ctx, stepTerm, stepTbl, stepReports, stepMono)
+					}()
+				}
+			} else {
+				moveErr := c.runPartitionMoveStep(ctx, leaderTerm, t, reports, nowMono)
+				if moveErr != nil {
+					if ctx.Err() != nil {
+						c.recordStepOutcome(ctx, "err", ctx.Err())
+						return ctx.Err()
+					}
+					if errors.Is(moveErr, ErrNotLeader) {
+						c.clearRebalanceHealth()
+						c.recordStepOutcome(ctx, "not_leader", nil)
+						return nil
+					}
+				}
+			}
+		}
 	}
 
 	c.recordStepOutcome(ctx, "ok", nil)

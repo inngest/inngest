@@ -37,6 +37,8 @@ const (
 	MsgTransferPrimaryResp   uint8 = 22
 	MsgCatchupDeltaChunkReq  uint8 = 23
 	MsgCatchupDeltaChunkResp uint8 = 24
+	MsgPartSnapStageReq      uint8 = 25
+	MsgPartSnapStageResp     uint8 = 26
 
 	// State Store Client RPCs (32..63).
 	MsgCreateRun          uint8 = 32

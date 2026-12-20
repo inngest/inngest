@@ -1328,3 +1328,39 @@ func TestCloseConcurrentWaitsForShutdown(t *testing.T) {
 		}
 	}
 }
+
+func TestRaftCoordinatorGetAuthoritativeTable(t *testing.T) {
+	tc := newRaftTestCluster(t, 3)
+	leader := tc.waitLeader()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	initTbl, err := leader.coord.Propose(ctx, cluster.Command{
+		Type: cluster.CmdInit,
+		Nodes: []cluster.NodeRow{
+			{ID: "n1", Addr: tc.nodes[0].addr, AZ: "az-a", BootID: "b1", Voter: true},
+			{ID: "n2", Addr: tc.nodes[1].addr, AZ: "az-b", BootID: "b2", Voter: true},
+			{ID: "n3", Addr: tc.nodes[2].addr, AZ: "az-c", BootID: "b3", Voter: true},
+		},
+		RF:           2,
+		NumRunShards: 1,
+		NumKVShards:  2,
+	})
+	require.NoError(t, err)
+
+	// Leader returns linearizable authoritative table matching committed version.
+	got, err := leader.coord.GetAuthoritativeTable(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, initTbl.Version, got.Version)
+
+	// Followers MUST reject GetAuthoritativeTable with ErrNotLeader.
+	for _, n := range tc.nodes {
+		if n.id == leader.id {
+			continue
+		}
+		_, ferr := n.coord.GetAuthoritativeTable(ctx)
+		require.ErrorIs(t, ferr, cluster.ErrNotLeader)
+	}
+}

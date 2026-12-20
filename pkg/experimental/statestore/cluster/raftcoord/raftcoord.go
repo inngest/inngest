@@ -838,6 +838,30 @@ func (c *RaftCoordinator) Table() *cluster.Table {
 	return c.table
 }
 
+// GetAuthoritativeTable executes a coalesced Raft barrier and returns a
+// linearizable committed routing table only if this node remains the active
+// Raft leader for the same term. Non-leaders return cluster.ErrNotLeader.
+func (c *RaftCoordinator) GetAuthoritativeTable(ctx context.Context) (*cluster.Table, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	term, ok := c.activeLeaderTerm()
+	if !ok {
+		return nil, cluster.ErrNotLeader
+	}
+	if err := c.barrierLeader(ctx); err != nil {
+		return nil, err
+	}
+	c.leaderMu.Lock()
+	if !c.isLeaderForTermLocked(term) {
+		c.leaderMu.Unlock()
+		return nil, cluster.ErrNotLeader
+	}
+	t := c.Table()
+	c.leaderMu.Unlock()
+	return t, nil
+}
+
 // Watch blocks until the committed table version exceeds afterVersion, ctx is
 // cancelled, or the coordinator is closed.
 func (c *RaftCoordinator) Watch(ctx context.Context, afterVersion uint64) (*cluster.Table, error) {

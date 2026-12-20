@@ -26,14 +26,15 @@ const (
 	// [0x03][partID:8B BE][incarnation:8B BE].
 	DataPrefixLen = 1 + 8 + 8
 
-	groupMetaVersion       uint8 = 1
-	groupMetaValLen              = 1 + 8
-	PartitionMetaVersion   uint8 = 1
-	partMetaValLenV1Legacy       = 1 + 1 + 6*8 // 50 bytes
-	partMetaValLen               = 1 + 1 + 7*8 // 58 bytes
-	reclaimValVersion      uint8 = 1
-	reclaimValLen                = 1 + 1 + 8 // 10 bytes
-	counterValLen                = 8
+	groupMetaVersion        uint8 = 1
+	groupMetaValLen               = 1 + 8
+	PartitionMetaVersion    uint8 = 1
+	partMetaValLenV1Legacy        = 1 + 1 + 6*8 // 50 bytes
+	partMetaValLenV1Reclaim       = 1 + 1 + 7*8 // 58 bytes
+	partMetaValLen                = 1 + 1 + 9*8 // 74 bytes (+ StagingTargetGen + SnapDigest)
+	reclaimValVersion       uint8 = 1
+	reclaimValLen                 = 1 + 1 + 8 // 10 bytes
+	counterValLen                 = 8
 )
 
 var (
@@ -99,6 +100,8 @@ type PartitionMeta struct {
 	FrozenAtSeq         uint64
 	FrozenEpoch         uint64
 	ReclaimedBelowEpoch uint64
+	StagingTargetGen    uint64
+	SnapDigest          uint64
 }
 
 // ReclaimReason distinguishes pre-registered staging incarnations from retired
@@ -197,12 +200,14 @@ func EncodePartMeta(dst *[partMetaValLen]byte, m PartitionMeta) ([]byte, error) 
 	binary.BigEndian.PutUint64(dst[34:42], m.FrozenAtSeq)
 	binary.BigEndian.PutUint64(dst[42:50], m.FrozenEpoch)
 	binary.BigEndian.PutUint64(dst[50:58], m.ReclaimedBelowEpoch)
+	binary.BigEndian.PutUint64(dst[58:66], m.StagingTargetGen)
+	binary.BigEndian.PutUint64(dst[66:74], m.SnapDigest)
 	return dst[:], nil
 }
 
 // DecodePartMeta decodes a versioned binary PartitionMeta value.
 func DecodePartMeta(raw []byte) (PartitionMeta, error) {
-	if len(raw) != partMetaValLen && len(raw) != partMetaValLenV1Legacy {
+	if len(raw) != partMetaValLen && len(raw) != partMetaValLenV1Reclaim && len(raw) != partMetaValLenV1Legacy {
 		return PartitionMeta{}, fmt.Errorf("%w: partition meta length %d != %d", ErrCorruptMeta, len(raw), partMetaValLen)
 	}
 	ver := raw[0]
@@ -217,9 +222,17 @@ func DecodePartMeta(raw []byte) (PartitionMeta, error) {
 	if !ValidIncarnation(inc) {
 		return PartitionMeta{}, fmt.Errorf("%w: invalid incarnation %d", ErrCorruptMeta, inc)
 	}
-	var reclaimedBelow uint64
-	if len(raw) == partMetaValLen {
+	var (
+		reclaimedBelow   uint64
+		stagingTargetGen uint64
+		snapDigest       uint64
+	)
+	if len(raw) >= partMetaValLenV1Reclaim {
 		reclaimedBelow = binary.BigEndian.Uint64(raw[50:58])
+	}
+	if len(raw) == partMetaValLen {
+		stagingTargetGen = binary.BigEndian.Uint64(raw[58:66])
+		snapDigest = binary.BigEndian.Uint64(raw[66:74])
 	}
 	return PartitionMeta{
 		Version:             ver,
@@ -231,6 +244,8 @@ func DecodePartMeta(raw []byte) (PartitionMeta, error) {
 		FrozenAtSeq:         binary.BigEndian.Uint64(raw[34:42]),
 		FrozenEpoch:         binary.BigEndian.Uint64(raw[42:50]),
 		ReclaimedBelowEpoch: reclaimedBelow,
+		StagingTargetGen:    stagingTargetGen,
+		SnapDigest:          snapDigest,
 	}, nil
 }
 

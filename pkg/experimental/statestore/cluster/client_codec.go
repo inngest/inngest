@@ -2745,8 +2745,12 @@ func DecodeProposeResp(b []byte) (*Table, error) {
 }
 
 // GetTableReq requests the latest routing table known to a node or coordinator.
+// When Linearizable is true, the receiver MUST execute a linearizable Raft
+// leader barrier (GetAuthoritativeTable) and return *NotLeaderError on
+// non-leaders instead of serving a cached/follower table.
 type GetTableReq struct {
 	KnownVersion uint64
+	Linearizable bool
 }
 
 // GetTableResp carries the routing table and current coordinator leader address.
@@ -2756,20 +2760,47 @@ type GetTableResp struct {
 	LeaderAddr string
 }
 
-// EncodeGetTableReq encodes GetTableReq.
+// EncodeGetTableReq encodes GetTableReq. Non-linearizable requests keep the
+// legacy 8-byte encoding; linearizable requests append a 1-byte flag (1).
 func EncodeGetTableReq(req GetTableReq) []byte {
+	if req.Linearizable {
+		w := newBinWriter(9)
+		w.putUint64(req.KnownVersion)
+		w.putUint8(1)
+		return w.buf
+	}
 	w := newBinWriter(8)
 	w.putUint64(req.KnownVersion)
 	return w.buf
 }
 
-// DecodeGetTableReq decodes GetTableReq.
+// DecodeGetTableReq decodes GetTableReq, supporting legacy empty/8-byte cached
+// requests, a 1-byte linearizable flag ({1}), and 9-byte [KnownVersion][flag].
 func DecodeGetTableReq(b []byte) (GetTableReq, error) {
+	if len(b) == 0 {
+		return GetTableReq{}, nil
+	}
+	if len(b) == 1 {
+		if b[0] > 1 {
+			return GetTableReq{}, fmt.Errorf("%w: invalid GetTableReq linearizable flag %d", ErrInvalidMessage, b[0])
+		}
+		return GetTableReq{Linearizable: b[0] == 1}, nil
+	}
 	r := newBinReader(b)
 	var req GetTableReq
 	var err error
 	if req.KnownVersion, err = r.getUint64(); err != nil {
 		return req, err
+	}
+	if r.remaining() == 1 {
+		flag, err := r.getUint8()
+		if err != nil {
+			return req, err
+		}
+		if flag > 1 {
+			return req, fmt.Errorf("%w: invalid GetTableReq linearizable flag %d", ErrInvalidMessage, flag)
+		}
+		req.Linearizable = flag == 1
 	}
 	if err := r.checkDone(); err != nil {
 		return req, err
