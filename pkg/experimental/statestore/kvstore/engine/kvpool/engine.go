@@ -1,0 +1,1372 @@
+// Package kvpool adapts a pebblepool PartitionHandle (or MemPartitionHandle) to
+// all kvstore/engine storage interfaces for multi-partition KV groups.
+package kvpool
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"sync"
+	"sync/atomic"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
+)
+
+// groupGateKey identifies a replication group's [0x00][groupID] watermark
+// within one backing pool DB (*pebblepool.DB or *pebblepool.MemDB).
+type groupGateKey struct {
+	db      any
+	groupID uint32
+}
+
+// groupGate serializes [0x00][groupID] read-check-write updates across sibling
+// partitions belonging to the same (db, groupID) so concurrent per-partition
+// Apply / ApplyControlMeta calls can never regress the group watermark.
+type groupGate struct {
+	key  groupGateKey
+	mu   sync.Mutex
+	refs int64
+}
+
+var (
+	groupGatesMu sync.Mutex
+	groupGates   = make(map[groupGateKey]*groupGate)
+)
+
+func acquireGroupGate(db any, groupID uint32) *groupGate {
+	k := groupGateKey{db: db, groupID: groupID}
+	groupGatesMu.Lock()
+	g := groupGates[k]
+	if g == nil {
+		g = &groupGate{key: k}
+		groupGates[k] = g
+	}
+	g.refs++
+	groupGatesMu.Unlock()
+	return g
+}
+
+func releaseGroupGate(g *groupGate) {
+	if g == nil {
+		return
+	}
+	groupGatesMu.Lock()
+	g.refs--
+	if g.refs <= 0 {
+		delete(groupGates, g.key)
+	}
+	groupGatesMu.Unlock()
+}
+
+// Engine implements all kvstore/engine storage interfaces over a single
+// pebblepool partition handle (*pebblepool.PartitionHandle or
+// *pebblepool.MemPartitionHandle).
+//
+// Lock hierarchy (strict DAG, never invert):
+//
+//	Engine.applyMu -> groupGate.mu -> pebblepool handle/DB locks
+//	Engine.applyMu -> Engine.closeMu (leaf)
+//	groupGatesMu (strict leaf, held only for map refcount in newEngine/Close)
+//	kvpoolListSnapshot.mu / kvpoolRangeSnapshot.mu -> pebblepool snapshot locks
+type Engine struct {
+	backend   partitionBackend
+	groupGate *groupGate
+
+	// applyMu serializes Apply, ApplyWithPartitionSeq, ApplyControlMeta,
+	// HideAndScheduleReclaim, and Close handle teardown, and guards the
+	// reusable encode scratch buffers.
+	applyMu  sync.Mutex
+	keyBuf   [maxPhysKeyLen]byte
+	keyBuf2  [maxPhysKeyLen]byte
+	metaBuf  [metaLen]byte
+	idValBuf [listIDValLen]byte
+
+	appliedGroupLSN atomic.Uint64
+	appliedPartSeq  atomic.Uint64
+	flushedGroupLSN atomic.Uint64
+
+	// valueReads counts how many times Get/GetWithMaxBytes or ScanRange read a
+	// suffixValue record from the underlying backend.
+	valueReads atomic.Int64
+
+	// closeMu guards isClosed and synchronizes snapWG.Add(1) against Close's
+	// snapWG.Wait() so active snapshots, iterators, point reads, exports, and
+	// flushes drain before closing the underlying PartitionHandle.
+	closeMu     sync.Mutex
+	isClosed    bool
+	closeDone   chan struct{}
+	closeErr    error
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	snapWG      sync.WaitGroup
+}
+
+var (
+	_ kvengine.Engine                  = (*Engine)(nil)
+	_ kvengine.PartitionSeqEngine      = (*Engine)(nil)
+	_ kvengine.ListMetaScanner         = (*Engine)(nil)
+	_ kvengine.ListSnapshotter         = (*Engine)(nil)
+	_ kvengine.RangeSnapshotter        = (*Engine)(nil)
+	_ kvengine.ValueGetterWithMaxBytes = (*Engine)(nil)
+)
+
+// New returns an Engine backed by a Pebble-based pebblepool.PartitionHandle.
+func New(handle *pebblepool.PartitionHandle) (*Engine, error) {
+	if handle == nil || handle.DB() == nil {
+		return nil, fmt.Errorf("statestore/kvpool: nil partition handle: %w", pebblepool.ErrInvalidConfig)
+	}
+	if handle.DB().Class() != pebblepool.ClassKV {
+		return nil, fmt.Errorf("statestore/kvpool: expected ClassKV pool, got %s: %w", handle.DB().Class(), pebblepool.ErrInvalidConfig)
+	}
+	return newEngine(&pebbleBackend{h: handle})
+}
+
+// NewMem returns an Engine backed by an in-memory pebblepool.MemPartitionHandle.
+func NewMem(handle *pebblepool.MemPartitionHandle) (*Engine, error) {
+	if handle == nil || handle.DB() == nil {
+		return nil, fmt.Errorf("statestore/kvpool: nil mem partition handle: %w", pebblepool.ErrInvalidConfig)
+	}
+	if handle.DB().Class() != pebblepool.ClassKV {
+		return nil, fmt.Errorf("statestore/kvpool: expected ClassKV mempool, got %s: %w", handle.DB().Class(), pebblepool.ErrInvalidConfig)
+	}
+	return newEngine(&memBackend{h: handle})
+}
+
+func newEngine(b partitionBackend) (*Engine, error) {
+	meta := b.Meta()
+	if meta.State == pebblepool.StateDeleted {
+		return nil, pebblepool.ErrPartitionDeleted
+	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	e := &Engine{
+		backend:     b,
+		groupGate:   acquireGroupGate(b.DBKey(), b.GroupID()),
+		closeDone:   make(chan struct{}),
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
+	}
+	e.appliedPartSeq.Store(meta.AppliedPartitionSeq)
+	e.appliedGroupLSN.Store(meta.AppliedGroupLSN)
+	return e, nil
+}
+
+func (e *Engine) closed() bool {
+	e.closeMu.Lock()
+	c := e.isClosed
+	e.closeMu.Unlock()
+	return c
+}
+
+func (e *Engine) acquireSnap() error {
+	e.closeMu.Lock()
+	if e.isClosed {
+		e.closeMu.Unlock()
+		return pebblepool.ErrClosed
+	}
+	e.snapWG.Add(1)
+	e.closeMu.Unlock()
+	return nil
+}
+
+func (e *Engine) releaseSnap() {
+	e.snapWG.Done()
+}
+
+// GroupID returns the replication group ID bound to this partition handle.
+func (e *Engine) GroupID() uint32 { return e.backend.GroupID() }
+
+// PartitionID returns the logical partition ID bound to this partition handle.
+func (e *Engine) PartitionID() partition.PartitionID { return e.backend.PartitionID() }
+
+// Incarnation returns the immutable physical incarnation of this partition handle.
+func (e *Engine) Incarnation() uint64 { return e.backend.Incarnation() }
+
+// Meta returns the partition handle's latest committed PartitionMeta.
+func (e *Engine) Meta() pebblepool.PartitionMeta { return e.backend.Meta() }
+
+// ValueReads returns the number of suffixValue reads performed on the backend.
+func (e *Engine) ValueReads() int64 { return e.valueReads.Load() }
+
+// BackgroundError returns the most recent active Pebble background error, or nil.
+func (e *Engine) BackgroundError() error { return e.backend.BackgroundError() }
+
+// HealthStats returns Pebble background error and write-stall counters for the
+// backing pool DB.
+func (e *Engine) HealthStats() pebblepool.HealthStats { return e.backend.HealthStats() }
+
+// CompactionStats returns Pebble LSM compaction metrics for the backing pool DB.
+func (e *Engine) CompactionStats() pebblepool.CompactionStats { return e.backend.CompactionStats() }
+
+// AppliedLSN returns the physical AppliedGroupLSN of the last completed Apply.
+func (e *Engine) AppliedLSN() uint64 {
+	return e.appliedGroupLSN.Load()
+}
+
+// AppliedPartitionSeq returns the partition-local logical PartitionSeq of the
+// last completed ApplyWithPartitionSeq (or imported/control metadata).
+func (e *Engine) AppliedPartitionSeq() partition.PartitionSeq {
+	return partition.PartitionSeq(e.appliedPartSeq.Load())
+}
+
+// Apply atomically writes muts and advances AppliedGroupLSN to groupLSN in one
+// batch, updating both [0x01][groupID][partID] and [0x00][groupID].
+func (e *Engine) Apply(muts []kvengine.Mutation, groupLSN uint64) error {
+	return e.apply(muts, groupLSN, 0, false)
+}
+
+// ApplyWithPartitionSeq atomically writes muts, advances AppliedGroupLSN to
+// groupLSN, and updates AppliedPartitionSeq to partSeq in one batch, updating
+// both [0x01][groupID][partID] and [0x00][groupID].
+//
+// For len(muts) > 0, partSeq must be valid and strictly greater than the
+// current AppliedPartitionSeq. For len(muts) == 0 (control-record catch-up),
+// partSeq must not regress below the current AppliedPartitionSeq.
+func (e *Engine) ApplyWithPartitionSeq(muts []kvengine.Mutation, groupLSN uint64, partSeq partition.PartitionSeq) error {
+	return e.apply(muts, groupLSN, partSeq, true)
+}
+
+func (e *Engine) apply(muts []kvengine.Mutation, groupLSN uint64, partSeq partition.PartitionSeq, withPartSeq bool) error {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+
+	if e.closed() {
+		return pebblepool.ErrClosed
+	}
+
+	curLSN := e.appliedGroupLSN.Load()
+	if groupLSN <= curLSN {
+		return fmt.Errorf("statestore/kvpool: apply of LSN %d at applied LSN %d", groupLSN, curLSN)
+	}
+
+	curPartSeq := partition.PartitionSeq(e.appliedPartSeq.Load())
+	newPartSeq := curPartSeq
+	if withPartSeq {
+		if len(muts) > 0 {
+			if !partSeq.Valid() {
+				return fmt.Errorf("statestore/kvpool: apply at LSN %d with invalid PartitionSeq: %w", groupLSN, partition.ErrInvalidPartitionSeq)
+			}
+			if partSeq <= curPartSeq {
+				return fmt.Errorf("statestore/kvpool: apply of PartitionSeq %d at or below applied PartitionSeq %d: %w", partSeq, curPartSeq, partition.ErrNonMonotonicSeq)
+			}
+			newPartSeq = partSeq
+		} else {
+			if partSeq < curPartSeq {
+				return fmt.Errorf("statestore/kvpool: apply of PartitionSeq %d below applied PartitionSeq %d: %w", partSeq, curPartSeq, partition.ErrNonMonotonicSeq)
+			}
+			newPartSeq = partSeq
+		}
+	}
+
+	meta := e.backend.Meta()
+	if meta.State == pebblepool.StateDeleted {
+		return pebblepool.ErrPartitionDeleted
+	}
+	meta.AppliedGroupLSN = groupLSN
+	if withPartSeq {
+		meta.AppliedPartitionSeq = uint64(newPartSeq)
+	}
+
+	var writeFn func(w batchWriter) error
+	if len(muts) > 0 {
+		writeFn = func(w batchWriter) error {
+			return e.encodeMutations(w, muts)
+		}
+	}
+
+	if err := e.applyWithGroupGuard(writeFn, meta, groupLSN); err != nil {
+		return err
+	}
+
+	// Store appliedPartSeq before appliedGroupLSN so concurrent readers never
+	// observe a newer AppliedLSN paired with an older AppliedPartitionSeq.
+	if withPartSeq {
+		e.appliedPartSeq.Store(uint64(newPartSeq))
+	}
+	e.appliedGroupLSN.Store(groupLSN)
+	return nil
+}
+
+// applyWithGroupGuard serializes [0x00][groupID] updates across sibling
+// partitions sharing (db, groupID) so [0x00][groupID] is strictly monotonically
+// non-decreasing. Caller holds e.applyMu.
+func (e *Engine) applyWithGroupGuard(writeFn func(w batchWriter) error, meta pebblepool.PartitionMeta, groupLSN uint64) error {
+	e.groupGate.mu.Lock()
+	defer e.groupGate.mu.Unlock()
+
+	writeGroupLSN := groupLSN
+	if writeGroupLSN > 0 {
+		gm, ok, err := e.backend.ReadGroupMeta()
+		if err != nil {
+			return err
+		}
+		if ok && gm.AppliedGroupLSN >= writeGroupLSN {
+			writeGroupLSN = 0
+		}
+	}
+	return e.backend.Apply(writeFn, meta, writeGroupLSN)
+}
+
+func (e *Engine) encodeMutations(w batchWriter, muts []kvengine.Mutation) error {
+	for i := range muts {
+		m := &muts[i]
+		switch m.Op {
+		case kvengine.OpPut:
+			n := encodeKeyPrefix(e.keyBuf[:], m.Key)
+			key := e.keyBuf[:n+1]
+			key[n] = suffixMeta
+			encodeMeta(&e.metaBuf, m.Meta)
+			if err := w.Set(key, e.metaBuf[:]); err != nil {
+				return err
+			}
+			key[n] = suffixValue
+			if err := w.Set(key, m.Value); err != nil {
+				return err
+			}
+		case kvengine.OpSetMeta:
+			n := encodeKeyPrefix(e.keyBuf[:], m.Key)
+			key := e.keyBuf[:n+1]
+			key[n] = suffixMeta
+			encodeMeta(&e.metaBuf, m.Meta)
+			if err := w.Set(key, e.metaBuf[:]); err != nil {
+				return err
+			}
+		case kvengine.OpDelete:
+			n := encodeKeyPrefix(e.keyBuf[:], m.Key)
+			key := e.keyBuf[:n+1]
+			key[n] = suffixMeta
+			if err := w.Delete(key); err != nil {
+				return err
+			}
+			key[n] = suffixValue
+			if err := w.Delete(key); err != nil {
+				return err
+			}
+		case kvengine.OpPutListItem:
+			if m.Key.Kind != kvstore.KindList || m.ItemSeq == 0 {
+				return fmt.Errorf("statestore/kvpool: invalid list item put")
+			}
+			itemKey := encodeListItemKey(&e.keyBuf, m.Key, m.ItemSeq, m.ItemIDBytes())
+			if err := w.Set(itemKey, m.Value); err != nil {
+				return err
+			}
+			if m.ItemIDLen > 0 {
+				idKey := encodeListIDKey(&e.keyBuf, m.Key, m.ItemIDBytes())
+				encodeListIDValue(&e.idValBuf, m.ItemSeq, uint32(len(m.Value)))
+				if err := w.Set(idKey, e.idValBuf[:]); err != nil {
+					return err
+				}
+			}
+		case kvengine.OpDeleteListItem:
+			if m.Key.Kind != kvstore.KindList || m.ItemSeq == 0 {
+				return fmt.Errorf("statestore/kvpool: invalid list item delete")
+			}
+			itemKey := encodeListItemKey(&e.keyBuf, m.Key, m.ItemSeq, m.ItemIDBytes())
+			if err := w.Delete(itemKey); err != nil {
+				return err
+			}
+			if m.ItemIDLen > 0 {
+				idKey := encodeListIDKey(&e.keyBuf, m.Key, m.ItemIDBytes())
+				if err := w.Delete(idKey); err != nil {
+					return err
+				}
+			}
+		case kvengine.OpDeleteListItems:
+			if m.Key.Kind != kvstore.KindList {
+				return fmt.Errorf("statestore/kvpool: invalid list items delete")
+			}
+			start, end := encodeListItemsRange(&e.keyBuf, &e.keyBuf2, m.Key)
+			if err := w.DeleteRange(start, end); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("statestore/kvpool: unknown op %d", m.Op)
+		}
+	}
+	return nil
+}
+
+// ApplyControlMeta atomically persists partition control transitions (such as
+// StateFrozen, FrozenAtSeq, FrozenEpoch, OwnershipEpoch, AppliedPartitionSeq)
+// alongside [0x00][groupID] AppliedGroupLSN (when groupLSN > 0) in ONE batch.
+//
+// Zero-valued Version, State, Incarnation, OwnershipEpoch, AppliedGroupLSN, and
+// AppliedPartitionSeq inherit the handle's current values so callers cannot
+// accidentally regress watermarks or clear ownership metadata.
+func (e *Engine) ApplyControlMeta(meta pebblepool.PartitionMeta, groupLSN uint64) error {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+
+	if e.closed() {
+		return pebblepool.ErrClosed
+	}
+
+	curMeta := e.backend.Meta()
+	if curMeta.State == pebblepool.StateDeleted {
+		return pebblepool.ErrPartitionDeleted
+	}
+
+	curLSN := e.appliedGroupLSN.Load()
+	curPartSeq := e.appliedPartSeq.Load()
+
+	if meta.Version == 0 {
+		meta.Version = pebblepool.PartitionMetaVersion
+	}
+	if meta.State == 0 {
+		meta.State = curMeta.State
+	}
+	if meta.Incarnation == 0 {
+		meta.Incarnation = curMeta.Incarnation
+	}
+	if meta.OwnershipEpoch == 0 {
+		meta.OwnershipEpoch = curMeta.OwnershipEpoch
+	} else if meta.OwnershipEpoch < curMeta.OwnershipEpoch {
+		return fmt.Errorf("statestore/kvpool: control meta OwnershipEpoch %d below current %d: %w", meta.OwnershipEpoch, curMeta.OwnershipEpoch, pebblepool.ErrInvalidMeta)
+	}
+	if meta.State == pebblepool.StateFrozen && curMeta.State == pebblepool.StateFrozen {
+		if meta.FrozenAtSeq == 0 {
+			meta.FrozenAtSeq = curMeta.FrozenAtSeq
+		}
+		if meta.FrozenEpoch == 0 {
+			meta.FrozenEpoch = curMeta.FrozenEpoch
+		}
+	}
+
+	if groupLSN > 0 {
+		if meta.AppliedGroupLSN == 0 {
+			meta.AppliedGroupLSN = groupLSN
+		} else if meta.AppliedGroupLSN != groupLSN {
+			return fmt.Errorf("statestore/kvpool: control meta AppliedGroupLSN %d != groupLSN %d: %w", meta.AppliedGroupLSN, groupLSN, pebblepool.ErrInvalidMeta)
+		}
+		if groupLSN < curLSN {
+			return fmt.Errorf("statestore/kvpool: control meta LSN %d below applied LSN %d: %w", groupLSN, curLSN, pebblepool.ErrInvalidMeta)
+		}
+	} else {
+		if meta.AppliedGroupLSN != 0 && meta.AppliedGroupLSN != curLSN {
+			return fmt.Errorf("statestore/kvpool: control meta AppliedGroupLSN %d cannot advance when groupLSN == 0 (current %d): %w", meta.AppliedGroupLSN, curLSN, pebblepool.ErrInvalidMeta)
+		}
+		meta.AppliedGroupLSN = curLSN
+	}
+
+	if meta.AppliedPartitionSeq == 0 {
+		meta.AppliedPartitionSeq = curPartSeq
+	} else if meta.AppliedPartitionSeq < curPartSeq {
+		return fmt.Errorf("statestore/kvpool: control meta PartitionSeq %d below applied PartitionSeq %d: %w", meta.AppliedPartitionSeq, curPartSeq, partition.ErrNonMonotonicSeq)
+	}
+
+	if err := e.applyWithGroupGuard(nil, meta, groupLSN); err != nil {
+		return err
+	}
+
+	e.appliedPartSeq.Store(meta.AppliedPartitionSeq)
+	e.appliedGroupLSN.Store(meta.AppliedGroupLSN)
+	return nil
+}
+
+// Flush flushes the backing pool DB memtable and returns the durable flushed
+// AppliedGroupLSN for this partition.
+func (e *Engine) Flush() (uint64, error) {
+	return e.FlushContext(context.Background())
+}
+
+// FlushContext flushes the backing pool DB memtable while respecting ctx
+// cancellation (and Engine.Close()) and returns the durable flushed
+// AppliedGroupLSN for this partition.
+func (e *Engine) FlushContext(ctx context.Context) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return e.flushedGroupLSN.Load(), err
+	}
+	if err := e.acquireSnap(); err != nil {
+		return e.flushedGroupLSN.Load(), err
+	}
+	defer e.releaseSnap()
+
+	// Derive a context cancelled when either caller ctx or Engine.Close() fires
+	// so Engine.Close() never blocks indefinitely on a stalled DB flush.
+	flushCtx, cancel := context.WithCancel(ctx)
+	stopCloseWatch := context.AfterFunc(e.closeCtx, cancel)
+	defer func() {
+		stopCloseWatch()
+		cancel()
+	}()
+
+	// Snapshot appliedGroupLSN BEFORE FlushContext so every batch up to lsn
+	// has already incremented DB.writeSeq before DB.FlushContext reads it.
+	lsn := e.appliedGroupLSN.Load()
+	if err := e.backend.FlushContext(flushCtx); err != nil {
+		if e.closeCtx.Err() != nil && ctx.Err() == nil {
+			return e.flushedGroupLSN.Load(), pebblepool.ErrClosed
+		}
+		return e.flushedGroupLSN.Load(), err
+	}
+	return e.advanceFlushedGroupLSN(lsn), nil
+}
+
+func (e *Engine) advanceFlushedGroupLSN(target uint64) uint64 {
+	for {
+		cur := e.flushedGroupLSN.Load()
+		if target <= cur {
+			return cur
+		}
+		if e.flushedGroupLSN.CompareAndSwap(cur, target) {
+			return target
+		}
+	}
+}
+
+// ExportSnapshot streams a consistent snapshot cut of this partition's logical
+// keys and values in strictly ascending key order, returning the exact
+// PartitionMeta read from the same snapshot cut.
+func (e *Engine) ExportSnapshot(ctx context.Context, emit func(key, val []byte) error) (pebblepool.PartitionMeta, error) {
+	if err := e.acquireSnap(); err != nil {
+		return pebblepool.PartitionMeta{}, err
+	}
+	defer e.releaseSnap()
+	return e.backend.ExportSnapshot(ctx, emit)
+}
+
+// HideAndScheduleReclaim logically deletes/hides this partition and schedules
+// asynchronous physical reclamation of its incarnation once open snapshots
+// close.
+func (e *Engine) HideAndScheduleReclaim(ctx context.Context) error {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+
+	if e.closed() {
+		return pebblepool.ErrClosed
+	}
+	return e.backend.HideAndScheduleReclaim(ctx)
+}
+
+// Close cancels in-flight flushes, drains all active snapshots, iterators,
+// reads, and exports, then closes the underlying PartitionHandle without hiding
+// or deleting data. Close is idempotent and concurrent callers block until
+// teardown completes.
+func (e *Engine) Close() error {
+	e.closeMu.Lock()
+	if e.isClosed {
+		e.closeMu.Unlock()
+		<-e.closeDone
+		return e.closeErr
+	}
+	e.isClosed = true
+	cancel := e.closeCancel
+	e.closeMu.Unlock()
+
+	defer close(e.closeDone)
+	defer releaseGroupGate(e.groupGate)
+
+	cancel()
+	e.snapWG.Wait()
+
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
+	err := e.backend.Close()
+	e.closeErr = err
+	return err
+}
+
+// keyScratch holds stack-sized key buffers pooled across read operations.
+type keyScratch struct {
+	buf1 [maxPhysKeyLen]byte
+	buf2 [maxPhysKeyLen]byte
+	buf3 [maxKeyLen]byte
+}
+
+var scratchPool = sync.Pool{
+	New: func() any { return new(keyScratch) },
+}
+
+// pinnedCloser releases the iterator and Engine snapWG pin backing a Pinned
+// value. It is never pooled so double-Release cannot alias another reader.
+type pinnedCloser struct {
+	closed  atomic.Bool
+	iter    poolIter
+	onClose func()
+}
+
+func (c *pinnedCloser) Close() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	}()
+	return c.iter.Close()
+}
+
+// GetMeta reads the meta record of k without reading its value record.
+func (e *Engine) GetMeta(k kvstore.Key) (meta kvstore.Meta, found bool, err error) {
+	if err := e.acquireSnap(); err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	defer e.releaseSnap()
+
+	r := scratchPool.Get().(*keyScratch)
+	defer scratchPool.Put(r)
+
+	n := encodeKeyPrefix(r.buf1[:], k)
+	r.buf1[n] = suffixMeta
+
+	v, closer, ok, err := e.backend.GetPinned(r.buf1[:n+1])
+	if err != nil || !ok {
+		return kvstore.Meta{}, false, err
+	}
+	if closer != nil {
+		defer func() {
+			if cerr := closer.Close(); cerr != nil && err == nil {
+				err = cerr
+				found = false
+				meta = kvstore.Meta{}
+			}
+		}()
+	}
+	m, err := decodeMeta(v)
+	if err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	return m, true, nil
+}
+
+// Get reads the meta record and value record of k through one iterator so both
+// observe the same committed Apply. The returned Pinned slice is 3-index
+// bounded (cap == len) and valid until Release.
+func (e *Engine) Get(k kvstore.Key) (kvstore.Meta, kvengine.Pinned, bool, error) {
+	return e.GetWithMaxBytes(k, -1)
+}
+
+// GetWithMaxBytes reads the meta record of k and, when maxValBytes >= 0 and
+// meta.ValueLen exceeds maxValBytes, returns (meta, Pinned{}, true,
+// kvstore.ErrTooLarge) without seeking or loading the value record.
+func (e *Engine) GetWithMaxBytes(k kvstore.Key, maxValBytes int) (kvstore.Meta, kvengine.Pinned, bool, error) {
+	if err := e.acquireSnap(); err != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	handedOff := false
+	// Register releaseSnap in its own outer defer so a panic inside it.Close()
+	// can never skip e.releaseSnap() and deadlock Engine.Close().
+	defer func() {
+		if !handedOff {
+			e.releaseSnap()
+		}
+	}()
+	var it poolIter
+	defer func() {
+		if !handedOff && it != nil {
+			_ = it.Close()
+		}
+	}()
+
+	r := scratchPool.Get().(*keyScratch)
+	defer scratchPool.Put(r)
+
+	n := encodeKeyPrefix(r.buf1[:], k)
+	r.buf1[n] = suffixMeta
+	metaKey := r.buf1[:n+1]
+
+	copy(r.buf2[:n], r.buf1[:n])
+	r.buf2[n] = suffixValue
+	valueKey := r.buf2[:n+1]
+
+	copy(r.buf3[:n], r.buf1[:n])
+	r.buf3[n] = suffixValue + 1
+	upperKey := r.buf3[:n+1]
+
+	var err error
+	it, err = e.backend.NewIter(metaKey, upperKey)
+	if err != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+
+	if !it.SeekPrefixGE(metaKey) {
+		err := it.Error()
+		cerr := it.Close()
+		it = nil
+		if err == nil {
+			err = cerr
+		}
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	mv, err := it.ValueAndErr()
+	if err != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	m, err := decodeMeta(mv)
+	if err != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	if maxValBytes >= 0 && uint64(m.ValueLen) > uint64(maxValBytes) {
+		cerr := it.Close()
+		it = nil
+		if cerr != nil {
+			return kvstore.Meta{}, kvengine.Pinned{}, false, cerr
+		}
+		return m, kvengine.Pinned{}, true, kvstore.ErrTooLarge
+	}
+
+	e.valueReads.Add(1)
+	if !it.SeekPrefixGE(valueKey) {
+		err := it.Error()
+		if err == nil {
+			err = errNoValue
+		}
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	v, err := it.ValueAndErr()
+	if err != nil {
+		return kvstore.Meta{}, kvengine.Pinned{}, false, err
+	}
+	v = v[:len(v):len(v)]
+	closer := &pinnedCloser{
+		iter:    it,
+		onClose: e.releaseSnap,
+	}
+	handedOff = true
+	return m, kvengine.NewPinned(v, closer), true, nil
+}
+
+// GetListItemSeq looks up the arrival number and value byte length of itemID
+// in list k using the ID index.
+func (e *Engine) GetListItemSeq(k kvstore.Key, itemID string) (seq uint64, valLen uint32, found bool, err error) {
+	if len(itemID) > kvstore.MaxItemIDLen {
+		return 0, 0, false, nil
+	}
+	if err := e.acquireSnap(); err != nil {
+		return 0, 0, false, err
+	}
+	defer e.releaseSnap()
+
+	r := scratchPool.Get().(*keyScratch)
+	defer scratchPool.Put(r)
+
+	idKey := encodeListIDKeyString(&r.buf1, k, itemID)
+	v, closer, ok, err := e.backend.GetPinned(idKey)
+	if err != nil || !ok {
+		return 0, 0, false, err
+	}
+	if closer != nil {
+		defer func() {
+			if cerr := closer.Close(); cerr != nil && err == nil {
+				err = cerr
+				found = false
+				seq = 0
+				valLen = 0
+			}
+		}()
+	}
+	seq, valLen, err = decodeListIDValue(v)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return seq, valLen, true, nil
+}
+
+// ScanListItems scans list k's items with minSeq <= seq <= maxSeq in ascending
+// arrival order, stopping early when fn returns false.
+func (e *Engine) ScanListItems(k kvstore.Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	if maxSeq == 0 || minSeq > maxSeq {
+		return nil
+	}
+	if err := e.acquireSnap(); err != nil {
+		return err
+	}
+	defer e.releaseSnap()
+	return scanListItems(e.backend, k, minSeq, maxSeq, fn)
+}
+
+func scanListItems(src poolIterSource, k kvstore.Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) (err error) {
+	if maxSeq == 0 || minSeq > maxSeq {
+		return nil
+	}
+	r := scratchPool.Get().(*keyScratch)
+	defer scratchPool.Put(r)
+
+	prefixLen := encodeKeyPrefix(r.buf1[:], k)
+	r.buf1[prefixLen] = suffixListItem
+	binary.BigEndian.PutUint64(r.buf1[prefixLen+1:prefixLen+1+seqLen], minSeq)
+	lower := r.buf1[:prefixLen+1+seqLen]
+
+	copy(r.buf2[:prefixLen], r.buf1[:prefixLen])
+	var upper []byte
+	if maxSeq == math.MaxUint64 {
+		r.buf2[prefixLen] = suffixListID
+		upper = r.buf2[:prefixLen+1]
+	} else {
+		r.buf2[prefixLen] = suffixListItem
+		binary.BigEndian.PutUint64(r.buf2[prefixLen+1:prefixLen+1+seqLen], maxSeq+1)
+		upper = r.buf2[:prefixLen+1+seqLen]
+	}
+
+	it, err := src.NewIter(lower, upper)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := it.Close(); err == nil {
+			err = cerr
+		}
+	}()
+
+	minItemKeyLen := prefixLen + 1 + seqLen
+	for ok := it.First(); ok; ok = it.Next() {
+		lk := it.LogicalKey()
+		if len(lk) < minItemKeyLen || len(lk) > minItemKeyLen+kvstore.MaxItemIDLen || lk[prefixLen] != suffixListItem {
+			return errBadKey
+		}
+		seq := binary.BigEndian.Uint64(lk[prefixLen+1 : minItemKeyLen])
+		itemID := string(lk[minItemKeyLen:])
+		v, err := it.ValueAndErr()
+		if err != nil {
+			return err
+		}
+		if !fn(seq, itemID, v[:len(v):len(v)]) {
+			break
+		}
+	}
+	return it.Error()
+}
+
+// ScanListWithMeta reads k's meta record and scans its items in [minSeq, maxSeq]
+// through one iterator so header validation and item reads observe the same
+// committed Apply.
+func (e *Engine) ScanListWithMeta(
+	k kvstore.Key,
+	minSeq, maxSeq uint64,
+	checkMeta func(kvstore.Meta) bool,
+	fn func(seq uint64, itemID string, val []byte) bool,
+) (meta kvstore.Meta, found bool, err error) {
+	if err := e.acquireSnap(); err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	defer e.releaseSnap()
+
+	r := scratchPool.Get().(*keyScratch)
+	defer scratchPool.Put(r)
+
+	prefixLen := encodeKeyPrefix(r.buf1[:], k)
+	r.buf1[prefixLen] = suffixMeta
+	lower := r.buf1[:prefixLen+1]
+
+	copy(r.buf2[:prefixLen], r.buf1[:prefixLen])
+	var upper []byte
+	if maxSeq == math.MaxUint64 {
+		r.buf2[prefixLen] = suffixListID
+		upper = r.buf2[:prefixLen+1]
+	} else {
+		r.buf2[prefixLen] = suffixListItem
+		binary.BigEndian.PutUint64(r.buf2[prefixLen+1:prefixLen+1+seqLen], maxSeq+1)
+		upper = r.buf2[:prefixLen+1+seqLen]
+	}
+
+	it, err := e.backend.NewIter(lower, upper)
+	if err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	defer func() {
+		if cerr := it.Close(); err == nil && cerr != nil {
+			err = cerr
+			found = false
+		}
+	}()
+
+	if !it.First() {
+		return kvstore.Meta{}, false, it.Error()
+	}
+	lk := it.LogicalKey()
+	if len(lk) != prefixLen+1 || lk[prefixLen] != suffixMeta {
+		return kvstore.Meta{}, false, it.Error()
+	}
+	mv, err := it.ValueAndErr()
+	if err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	m, err := decodeMeta(mv)
+	if err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	if checkMeta != nil && !checkMeta(m) {
+		return m, true, nil
+	}
+	if maxSeq == 0 || minSeq > maxSeq {
+		return m, true, nil
+	}
+
+	var seekBuf [maxKeyLen + seqLen]byte
+	copy(seekBuf[:prefixLen], r.buf1[:prefixLen])
+	seekBuf[prefixLen] = suffixListItem
+	binary.BigEndian.PutUint64(seekBuf[prefixLen+1:prefixLen+1+seqLen], minSeq)
+	minItemKeyLen := prefixLen + 1 + seqLen
+	for ok := it.SeekGE(seekBuf[:minItemKeyLen]); ok; ok = it.Next() {
+		lk := it.LogicalKey()
+		if len(lk) < minItemKeyLen || len(lk) > minItemKeyLen+kvstore.MaxItemIDLen || lk[prefixLen] != suffixListItem {
+			return kvstore.Meta{}, false, errBadKey
+		}
+		seq := binary.BigEndian.Uint64(lk[prefixLen+1 : minItemKeyLen])
+		itemID := string(lk[minItemKeyLen:])
+		v, err := it.ValueAndErr()
+		if err != nil {
+			return kvstore.Meta{}, false, err
+		}
+		if !fn(seq, itemID, v[:len(v):len(v)]) {
+			break
+		}
+	}
+	if err := it.Error(); err != nil {
+		return kvstore.Meta{}, false, err
+	}
+	return m, true, nil
+}
+
+// ScanMeta calls fn for meta records in logical key order starting strictly
+// after cursor (or at the first key when cursor is nil), stopping when fn
+// returns false or limit records were emitted. Returns a copied logical cursor
+// or nil when the end of the partition is reached.
+func (e *Engine) ScanMeta(cursor []byte, limit int, fn func(kvstore.Key, kvstore.Meta) bool) (next []byte, err error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("statestore/kvpool: scan limit %d", limit)
+	}
+	var lower []byte
+	if cursor != nil {
+		ck, suffix, err := decodeKey(cursor)
+		if err != nil || suffix != suffixMeta {
+			return nil, fmt.Errorf("statestore/kvpool: scan cursor: %w", errBadKey)
+		}
+		lower = make([]byte, len(cursor))
+		copy(lower, cursor)
+		if ck.Kind == kvstore.KindList {
+			lower[len(lower)-1] = suffixListEnd
+		} else {
+			lower[len(lower)-1] = suffixValue + 1
+		}
+	}
+
+	if err := e.acquireSnap(); err != nil {
+		return nil, err
+	}
+	defer e.releaseSnap()
+
+	it, err := e.backend.NewIter(lower, keysEnd)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := it.Close(); err == nil {
+			err = cerr
+		}
+	}()
+
+	var skipBuf [maxPhysKeyLen]byte
+	n := 0
+	for ok := it.First(); ok; {
+		lk := it.LogicalKey()
+		k, prefixLen, suffix, err := decodeKeyPrefix(lk)
+		if err != nil {
+			return nil, err
+		}
+		switch suffix {
+		case suffixMeta:
+			if len(lk) != prefixLen+1 {
+				return nil, errBadKey
+			}
+			mv, err := it.ValueAndErr()
+			if err != nil {
+				return nil, err
+			}
+			m, err := decodeMeta(mv)
+			if err != nil {
+				return nil, err
+			}
+			n++
+			if !fn(k, m) || n == limit {
+				out := make([]byte, len(lk))
+				copy(out, lk)
+				return out[:len(out):len(out)], nil
+			}
+			if k.Kind == kvstore.KindList {
+				copy(skipBuf[:prefixLen], lk[:prefixLen])
+				skipBuf[prefixLen] = suffixListEnd
+				ok = it.SeekGE(skipBuf[:prefixLen+1])
+			} else {
+				ok = it.Next()
+			}
+		case suffixValue:
+			if len(lk) != prefixLen+1 {
+				return nil, errBadKey
+			}
+			ok = it.Next()
+		case suffixListItem, suffixListID:
+			copy(skipBuf[:prefixLen], lk[:prefixLen])
+			skipBuf[prefixLen] = suffixListEnd
+			ok = it.SeekGE(skipBuf[:prefixLen+1])
+		default:
+			return nil, errBadKey
+		}
+	}
+	return nil, it.Error()
+}
+
+type kvpoolListSnapshot struct {
+	mu      sync.RWMutex
+	closed  bool
+	snap    poolSnapshot
+	onClose func()
+}
+
+func (s *kvpoolListSnapshot) ScanListItems(k kvstore.Key, minSeq, maxSeq uint64, fn func(seq uint64, itemID string, val []byte) bool) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return pebblepool.ErrClosed
+	}
+	return scanListItems(s.snap, k, minSeq, maxSeq, fn)
+}
+
+func (s *kvpoolListSnapshot) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	snap := s.snap
+	onClose := s.onClose
+	s.snap = nil
+	s.onClose = nil
+	defer func() {
+		if onClose != nil {
+			onClose()
+		}
+	}()
+	return snap.Close()
+}
+
+// NewListSnapshot captures an immutable point-in-time snapshot pinned to this
+// partition incarnation for scanning list items off-lock.
+func (e *Engine) NewListSnapshot(_ kvstore.Key) (kvengine.ListSnapshot, error) {
+	if err := e.acquireSnap(); err != nil {
+		return nil, err
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			e.releaseSnap()
+		}
+	}()
+	snap, err := e.backend.NewSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	handedOff = true
+	return &kvpoolListSnapshot{
+		snap:    snap,
+		onClose: e.releaseSnap,
+	}, nil
+}
+
+type kvpoolRangeSnapshot struct {
+	mu         sync.RWMutex
+	closed     bool
+	snap       poolSnapshot
+	valueReads *atomic.Int64
+	onClose    func()
+}
+
+func (s *kvpoolRangeSnapshot) ScanRange(
+	dirKey kvstore.Key,
+	lower, upper string,
+	lowerExclusive, keysOnly, reverse bool,
+	wantValue func(name string, meta kvstore.Meta) bool,
+	fn func(name string, meta kvstore.Meta, val []byte) bool,
+) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return pebblepool.ErrClosed
+	}
+	return scanRange(s.snap, s.valueReads, dirKey, lower, upper, lowerExclusive, keysOnly, reverse, wantValue, fn)
+}
+
+func (s *kvpoolRangeSnapshot) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	snap := s.snap
+	onClose := s.onClose
+	s.snap = nil
+	s.onClose = nil
+	defer func() {
+		if onClose != nil {
+			onClose()
+		}
+	}()
+	return snap.Close()
+}
+
+// NewRangeSnapshot captures an immutable point-in-time snapshot pinned to this
+// partition incarnation for scanning directory entries off-lock.
+func (e *Engine) NewRangeSnapshot() (kvengine.RangeSnapshot, error) {
+	if err := e.acquireSnap(); err != nil {
+		return nil, err
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			e.releaseSnap()
+		}
+	}()
+	snap, err := e.backend.NewSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	handedOff = true
+	return &kvpoolRangeSnapshot{
+		snap:       snap,
+		valueReads: &e.valueReads,
+		onClose:    e.releaseSnap,
+	}, nil
+}
+
+func scanRange(
+	src poolIterSource,
+	valueReads *atomic.Int64,
+	dirKey kvstore.Key,
+	lower, upper string,
+	lowerExclusive, keysOnly, reverse bool,
+	wantValue func(name string, meta kvstore.Meta) bool,
+	fn func(name string, meta kvstore.Meta, val []byte) bool,
+) (err error) {
+	if lower != "" && upper != "" && lower >= upper {
+		return nil
+	}
+	if len(lower) > kvstore.MaxNameLen || len(upper) > kvstore.MaxNameLen {
+		return kvstore.ErrInvalidArg
+	}
+	r := scratchPool.Get().(*keyScratch)
+	defer scratchPool.Put(r)
+
+	dirPrefixLen := encodeDirPrefix(r.buf1[:], dirKey)
+	lowerLen := dirPrefixLen + copy(r.buf1[dirPrefixLen:], lower)
+	if lower != "" && lowerExclusive {
+		// Seek strictly past both suffixMeta (0) and suffixValue (1) of lower
+		// without touching its value blob; any longer name sharing lower as a
+		// prefix has its next byte >= 0x2d > 0x00 and sorts strictly above this.
+		r.buf1[lowerLen] = 0
+		r.buf1[lowerLen+1] = suffixValue + 1
+		lowerLen += 2
+	}
+	lowerBound := r.buf1[:lowerLen]
+
+	copy(r.buf2[:dirPrefixLen], r.buf1[:dirPrefixLen])
+	var upperBound []byte
+	if upper == "" {
+		// dirPrefix ends with 0x00 terminating dir; flipping that byte to 0x01
+		// bounds the scan tightly above every key in this directory and below
+		// any other directory (all valid directory bytes are >= 0x2d).
+		r.buf2[dirPrefixLen-1] = 1
+		upperBound = r.buf2[:dirPrefixLen]
+	} else {
+		upperLen := dirPrefixLen + copy(r.buf2[dirPrefixLen:], upper)
+		upperBound = r.buf2[:upperLen]
+	}
+	if bytes.Compare(lowerBound, upperBound) >= 0 {
+		return nil
+	}
+
+	it, err := src.NewIter(lowerBound, upperBound)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := it.Close(); err == nil {
+			err = cerr
+		}
+	}()
+
+	if !reverse {
+		for ok := it.First(); ok; ok = it.Next() {
+			lk := it.LogicalKey()
+			if len(lk) < dirPrefixLen+3 || lk[len(lk)-2] != 0 {
+				return errBadKey
+			}
+			suffix := lk[len(lk)-1]
+			nameBytes := lk[dirPrefixLen : len(lk)-2]
+			if len(nameBytes) > kvstore.MaxNameLen || indexZero(nameBytes) >= 0 {
+				return errBadKey
+			}
+			switch suffix {
+			case suffixMeta:
+				mv, err := it.ValueAndErr()
+				if err != nil {
+					return err
+				}
+				m, err := decodeMeta(mv)
+				if err != nil {
+					return err
+				}
+				name := string(nameBytes)
+				if keysOnly {
+					if !fn(name, m, nil) {
+						return it.Error()
+					}
+					continue
+				}
+				if wantValue != nil && !wantValue(name, m) {
+					if !fn(name, m, nil) {
+						return it.Error()
+					}
+					// Skip the paired suffixValue without calling ValueAndErr
+					// so Pebble never reads its blob file.
+					expectedLen := dirPrefixLen + len(name) + 2
+					if !it.Next() {
+						if err := it.Error(); err != nil {
+							return err
+						}
+						return errNoValue
+					}
+					vlk := it.LogicalKey()
+					if len(vlk) != expectedLen || vlk[len(vlk)-1] != suffixValue || vlk[len(vlk)-2] != 0 ||
+						string(vlk[dirPrefixLen:len(vlk)-2]) != name {
+						return errNoValue
+					}
+					continue
+				}
+				expectedLen := dirPrefixLen + len(name) + 2
+				if !it.Next() {
+					if err := it.Error(); err != nil {
+						return err
+					}
+					return errNoValue
+				}
+				vlk := it.LogicalKey()
+				if len(vlk) != expectedLen || vlk[len(vlk)-1] != suffixValue || vlk[len(vlk)-2] != 0 ||
+					string(vlk[dirPrefixLen:len(vlk)-2]) != name {
+					return errNoValue
+				}
+				if valueReads != nil {
+					valueReads.Add(1)
+				}
+				val, err := it.ValueAndErr()
+				if err != nil {
+					return err
+				}
+				if !fn(name, m, val[:len(val):len(val)]) {
+					return it.Error()
+				}
+			case suffixValue:
+				if !keysOnly {
+					return errBadKey
+				}
+			default:
+				return errBadKey
+			}
+		}
+		return it.Error()
+	}
+
+	for ok := it.Last(); ok; ok = it.Prev() {
+		lk := it.LogicalKey()
+		if len(lk) < dirPrefixLen+3 || lk[len(lk)-2] != 0 {
+			return errBadKey
+		}
+		suffix := lk[len(lk)-1]
+		nameBytes := lk[dirPrefixLen : len(lk)-2]
+		if len(nameBytes) > kvstore.MaxNameLen || indexZero(nameBytes) >= 0 {
+			return errBadKey
+		}
+		if keysOnly {
+			if suffix == suffixValue {
+				continue
+			}
+			if suffix != suffixMeta {
+				return errBadKey
+			}
+			mv, err := it.ValueAndErr()
+			if err != nil {
+				return err
+			}
+			m, err := decodeMeta(mv)
+			if err != nil {
+				return err
+			}
+			if !fn(string(nameBytes), m, nil) {
+				return it.Error()
+			}
+			continue
+		}
+		switch suffix {
+		case suffixValue:
+			name := string(nameBytes)
+			expectedLen := dirPrefixLen + len(name) + 2
+			// Step to suffixMeta first so wantValue can reject skipped/oversized
+			// keys before calling ValueAndErr on the value blob.
+			if !it.Prev() {
+				if err := it.Error(); err != nil {
+					return err
+				}
+				return errBadKey
+			}
+			mlk := it.LogicalKey()
+			if len(mlk) != expectedLen || mlk[len(mlk)-1] != suffixMeta || mlk[len(mlk)-2] != 0 ||
+				string(mlk[dirPrefixLen:len(mlk)-2]) != name {
+				return errBadKey
+			}
+			mv, err := it.ValueAndErr()
+			if err != nil {
+				return err
+			}
+			m, err := decodeMeta(mv)
+			if err != nil {
+				return err
+			}
+			if wantValue != nil && !wantValue(name, m) {
+				if !fn(name, m, nil) {
+					return it.Error()
+				}
+				continue
+			}
+			if !it.Next() {
+				if err := it.Error(); err != nil {
+					return err
+				}
+				return errNoValue
+			}
+			vlk := it.LogicalKey()
+			if len(vlk) != expectedLen || vlk[len(vlk)-1] != suffixValue || vlk[len(vlk)-2] != 0 ||
+				string(vlk[dirPrefixLen:len(vlk)-2]) != name {
+				return errNoValue
+			}
+			if valueReads != nil {
+				valueReads.Add(1)
+			}
+			v, err := it.ValueAndErr()
+			if err != nil {
+				return err
+			}
+			if !fn(name, m, v[:len(v):len(v)]) {
+				return it.Error()
+			}
+			// Step back to suffixMeta so the loop's it.Prev() moves directly to
+			// the previous key's suffixValue.
+			if !it.Prev() {
+				return it.Error()
+			}
+		case suffixMeta:
+			return errNoValue
+		default:
+			return errBadKey
+		}
+	}
+	return it.Error()
+}
