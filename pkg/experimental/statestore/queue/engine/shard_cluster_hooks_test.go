@@ -881,12 +881,18 @@ func TestQueueShard_LeaseTokenPrefixAndRestoreValidation(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_060_000, 0))
 
-	// Reject ShardID exceeding 20-bit prefix range.
+	// Reject ShardID exceeding legacy 16-bit prefix range (keeps bits [63:60] disjoint from v2 tags).
 	if _, err := OpenShard(ctx, ShardOptions{
-		ShardID: uint32(queue.MaxLeaseTokenShardID) + 1,
+		ShardID: uint32(queue.MaxLegacyLeaseShardID) + 1,
 		Clock:   clk,
 	}); !errors.Is(err, queue.ErrInvalidArg) {
-		t.Fatalf("expected ErrInvalidArg for ShardID > MaxLeaseTokenShardID, got %v", err)
+		t.Fatalf("expected ErrInvalidArg for ShardID > MaxLegacyLeaseShardID, got %v", err)
+	}
+	if _, err := OpenShard(ctx, ShardOptions{
+		LeaseTokenPrefix: queue.LocalLeaseTokenKindReplicated,
+		Clock:            clk,
+	}); !errors.Is(err, queue.ErrInvalidArg) {
+		t.Fatalf("expected ErrInvalidArg for LeaseTokenPrefix with v2 tag bits, got %v", err)
 	}
 
 	walFS := sim.NewSimFS(sim.NewRand(7601))

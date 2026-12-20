@@ -64,6 +64,14 @@ const (
 	LeaseTokenSeqMask = (uint64(1) << LeaseTokenShardShift) - 1
 	// MaxLeaseTokenShardID is the maximum ShardID representable in the 20-bit prefix.
 	MaxLeaseTokenShardID = (uint64(1) << 20) - 1
+	// MaxLegacyLeaseShardID is the maximum ShardID permitted for legacy v1
+	// shard-prefixed lease token helpers (16-bit, 0xFFFF). Restricting legacy
+	// shard IDs to [0..0xFFFF] keeps bits [63:60] strictly 0x0, guaranteeing
+	// all legacy v1 tokens produced by LeaseTokenPrefixForShard /
+	// FormatVolatileLeaseToken are 100% disjoint from versioned v2
+	// partition-local tokens whose top nibble [63:60] is 0x1 (replicated) or
+	// 0x2 (volatile).
+	MaxLegacyLeaseShardID = (uint64(1) << 16) - 1
 
 	// LeaseTokenVolatileBit partitions primary-local volatile provisional tokens
 	// (bit 43 = 1) from replicated non-provisional lease tokens (bit 43 = 0).
@@ -83,9 +91,14 @@ const (
 	LeaseTokenVolatileSeqMask = (uint64(1) << LeaseTokenTermShift) - 1
 )
 
-// LeaseTokenPrefixForShard returns the upper 20-bit lease token prefix for shardID.
+// LeaseTokenPrefixForShard returns the upper lease token prefix for shardID.
+// Panics if shardID > MaxLegacyLeaseShardID (0xFFFF) so bits [63:60] remain
+// 0x0 and can never collide with v2 LocalLeaseTokenKind tags (0x1 / 0x2).
 func LeaseTokenPrefixForShard(shardID uint32) uint64 {
-	return (uint64(shardID) & MaxLeaseTokenShardID) << LeaseTokenShardShift
+	if uint64(shardID) > MaxLegacyLeaseShardID {
+		panic("statestore/queue: legacy lease token shardID exceeds MaxLegacyLeaseShardID (0xFFFF)")
+	}
+	return uint64(shardID) << LeaseTokenShardShift
 }
 
 // ShardIDFromLeaseToken extracts the 20-bit ShardID prefix from tok.
@@ -100,8 +113,13 @@ func IsVolatileLeaseToken(tok uint64) bool {
 }
 
 // FormatVolatileLeaseToken constructs a volatile provisional lease token with
-// the upper 20-bit shard prefix, bit 43 set, 8-bit termTag, and 35-bit seq.
+// the upper shard prefix, bit 43 set, 8-bit termTag, and 35-bit seq.
+// Panics if prefix sets any bits in [63:60] (LocalLeaseTokenKindMask), ensuring
+// legacy volatile tokens never collide with v2 versioned local tokens.
 func FormatVolatileLeaseToken(prefix uint64, termTag uint8, seq uint64) uint64 {
+	if prefix&LocalLeaseTokenKindMask != 0 {
+		panic("statestore/queue: legacy volatile lease token prefix collides with v2 kind tag bits [63:60]")
+	}
 	s := seq & LeaseTokenVolatileSeqMask
 	if s == 0 {
 		s = 1

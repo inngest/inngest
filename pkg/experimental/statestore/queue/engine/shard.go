@@ -167,13 +167,13 @@ func OpenShard(ctx context.Context, opts ShardOptions) (*Shard, error) {
 	}
 	var leaseTokenPrefix uint64
 	if opts.LeaseTokenPrefix != 0 {
-		if opts.LeaseTokenPrefix&queue.LeaseTokenSeqMask != 0 {
-			return nil, fmt.Errorf("statestore/queue: LeaseTokenPrefix %#x has non-zero sequence bits: %w", opts.LeaseTokenPrefix, queue.ErrInvalidArg)
+		if opts.LeaseTokenPrefix&(queue.LeaseTokenSeqMask|queue.LocalLeaseTokenKindMask) != 0 {
+			return nil, fmt.Errorf("statestore/queue: LeaseTokenPrefix %#x has non-zero sequence or v2 tag bits: %w", opts.LeaseTokenPrefix, queue.ErrInvalidArg)
 		}
 		leaseTokenPrefix = opts.LeaseTokenPrefix
 	} else if opts.ShardID > 0 {
-		if uint64(opts.ShardID) > queue.MaxLeaseTokenShardID {
-			return nil, fmt.Errorf("statestore/queue: shardID %d exceeds MaxLeaseTokenShardID (%d): %w", opts.ShardID, queue.MaxLeaseTokenShardID, queue.ErrInvalidArg)
+		if uint64(opts.ShardID) > queue.MaxLegacyLeaseShardID {
+			return nil, fmt.Errorf("statestore/queue: shardID %d exceeds MaxLegacyLeaseShardID (%d): %w", opts.ShardID, queue.MaxLegacyLeaseShardID, queue.ErrInvalidArg)
 		}
 		leaseTokenPrefix = queue.LeaseTokenPrefixForShard(opts.ShardID)
 	}

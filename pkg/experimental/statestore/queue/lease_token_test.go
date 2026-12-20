@@ -48,6 +48,89 @@ func TestLegacyV1LeaseTokenHelpersUnchanged(t *testing.T) {
 	}
 }
 
+func TestLegacyShardTokensDisjointFromV2LocalTokens(t *testing.T) {
+	if MaxLegacyLeaseShardID != 0xFFFF {
+		t.Fatalf("MaxLegacyLeaseShardID = 0x%x, want 0xFFFF", MaxLegacyLeaseShardID)
+	}
+	if MaxLegacyLeaseShardID > MaxLeaseTokenShardID {
+		t.Fatalf("MaxLegacyLeaseShardID (0x%x) > MaxLeaseTokenShardID (0x%x)", MaxLegacyLeaseShardID, MaxLeaseTokenShardID)
+	}
+
+	// Exhaustively verify every valid legacy shardID (0..0xFFFF) produces bits
+	// [63:60] == 0x0 and can NEVER pass any v2 local token predicate/parser.
+	for sid := uint32(0); uint64(sid) <= MaxLegacyLeaseShardID; sid++ {
+		prefix := LeaseTokenPrefixForShard(sid)
+		if prefix&LocalLeaseTokenKindMask != 0 {
+			t.Fatalf("shard %d prefix 0x%016x has non-zero v2 kind nibble", sid, prefix)
+		}
+
+		samples := [...]uint64{
+			prefix | 1,
+			prefix | LeaseTokenReplicatedSeqMask,
+			prefix | LeaseTokenSeqMask,
+			FormatVolatileLeaseToken(prefix, 0x00, 1),
+			FormatVolatileLeaseToken(prefix, 0xFF, LeaseTokenVolatileSeqMask),
+		}
+		for _, tok := range samples {
+			if gotSID := ShardIDFromLeaseToken(tok); gotSID != sid {
+				t.Fatalf("ShardIDFromLeaseToken(0x%016x) = %d, want %d", tok, gotSID, sid)
+			}
+			if IsValidLocalToken(tok) || IsLocalReplicatedToken(tok) || IsLocalVolatileToken(tok) {
+				t.Fatalf("legacy token 0x%016x (shard %d) unexpectedly passed v2 local token predicate", tok, sid)
+			}
+			if _, ok := ParseLocalReplicatedToken(tok); ok {
+				t.Fatalf("ParseLocalReplicatedToken unexpectedly accepted legacy token 0x%016x (shard %d)", tok, sid)
+			}
+			if _, _, ok := ParseLocalVolatileToken(tok); ok {
+				t.Fatalf("ParseLocalVolatileToken unexpectedly accepted legacy token 0x%016x (shard %d)", tok, sid)
+			}
+		}
+	}
+
+	// Out-of-range legacy shardIDs (including 0x10000..0x2FFFF that would collide
+	// with v2 tags 0x1 and 0x2) must panic rather than silently aliasing.
+	for _, badShard := range []uint32{0x10000, 0x10001, 0x1FFFF, 0x20000, 0x2FFFF, 0xFFFFF, math.MaxUint32} {
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("LeaseTokenPrefixForShard(0x%x) did not panic", badShard)
+				}
+			}()
+			_ = LeaseTokenPrefixForShard(badShard)
+		}()
+	}
+
+	// FormatVolatileLeaseToken must panic if caller supplies a prefix with v2
+	// tag bits [63:60] set.
+	for _, badPrefix := range []uint64{
+		LocalLeaseTokenKindReplicated,
+		LocalLeaseTokenKindVolatile,
+		uint64(0xF) << LocalLeaseTokenKindShift,
+	} {
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("FormatVolatileLeaseToken(0x%016x, ...) did not panic", badPrefix)
+				}
+			}()
+			_ = FormatVolatileLeaseToken(badPrefix, 1, 1)
+		}()
+	}
+
+	// Conversely, valid v2 local tokens always extract ShardID > MaxLegacyLeaseShardID,
+	// so legacy shard routers can never confuse a v2 token with a valid legacy shard.
+	for _, v2Tok := range []uint64{
+		mustLocalReplicated(t, 1),
+		mustLocalReplicated(t, partition.PartitionSeq(LocalLeaseTokenReplicatedSeqMask)),
+		mustLocalVolatile(t, 0, 1),
+		mustLocalVolatile(t, 0xFF, LocalLeaseTokenVolatileSeqMask),
+	} {
+		if sid := ShardIDFromLeaseToken(v2Tok); uint64(sid) <= MaxLegacyLeaseShardID {
+			t.Fatalf("v2 token 0x%016x aliased to valid legacy shardID 0x%x", v2Tok, sid)
+		}
+	}
+}
+
 func TestLocalLeaseTokenVersionTagsAndBounds(t *testing.T) {
 	if LocalLeaseTokenKindShift != 60 || LocalLeaseTokenKindMask != uint64(0xF)<<60 {
 		t.Fatalf("unexpected kind shift/mask: %d / 0x%x", LocalLeaseTokenKindShift, LocalLeaseTokenKindMask)

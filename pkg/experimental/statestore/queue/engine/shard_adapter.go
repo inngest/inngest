@@ -1030,7 +1030,7 @@ func NewShardEngineAdapter(cfg ShardEngineAdapterConfig) *ShardEngineAdapter {
 	}
 	baseOpts.Cold = cold
 	baseOpts.ColdIndex = coldIdx
-	if baseOpts.LeaseTokenPrefix == 0 && cfg.ShardID > 0 && uint64(cfg.ShardID) <= queue.MaxLeaseTokenShardID {
+	if baseOpts.LeaseTokenPrefix == 0 && cfg.ShardID > 0 && uint64(cfg.ShardID) <= queue.MaxLegacyLeaseShardID {
 		baseOpts.LeaseTokenPrefix = queue.LeaseTokenPrefixForShard(cfg.ShardID)
 	}
 
