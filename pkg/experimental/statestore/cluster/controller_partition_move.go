@@ -1,0 +1,982 @@
+package cluster
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+)
+
+// Default thresholds for PartitionMoveOrchestrator.
+const (
+	// DefaultPartSnapChunkBytes is the default payload byte budget per logical
+	// snapshot chunk RPC (1 MiB).
+	DefaultPartSnapChunkBytes uint32 = 1 << 20
+	// DefaultPartTailFetchBytes is the default payload byte budget per tail
+	// batch fetch RPC (1 MiB).
+	DefaultPartTailFetchBytes uint32 = 1 << 20
+	// DefaultPartMaxFreezeTailGap is the default pre-freeze sequence lag
+	// ceiling between source CommittedSeq and target DurableSeq before
+	// durably marking FreezeSent in the control plane.
+	DefaultPartMaxFreezeTailGap uint64 = 16
+)
+
+// PartitionMoveTransport abstracts inter-group partition migration RPCs so the
+// 7-step controller orchestrator is decoupled from raw TCP framing and testable
+// under deterministic fault injection.
+type PartitionMoveTransport interface {
+	ReadSnapshotChunk(ctx context.Context, groupID uint32, req PartSnapReadReq) (PartSnapReadResp, error)
+	InstallSnapshotChunk(ctx context.Context, groupID uint32, req PartSnapInstallReq) (PartSnapInstallResp, error)
+	FetchTail(ctx context.Context, groupID uint32, req PartTailFetchReq) (PartTailFetchResp, error)
+	InstallTail(ctx context.Context, groupID uint32, req PartTailInstallReq) (PartTailInstallResp, error)
+	FreezePartition(ctx context.Context, groupID uint32, req PartFreezeReq) (PartFreezeResp, error)
+	PartitionStatus(ctx context.Context, groupID uint32, req PartStatusReq) (PartStatusResp, error)
+	ActivatePartition(ctx context.Context, groupID uint32, req PartActivateReq) (PartActivateResp, error)
+	UnfreezePartition(ctx context.Context, groupID uint32, req PartUnfreezeReq) (PartUnfreezeResp, error)
+	ReclaimPartition(ctx context.Context, groupID uint32, req PartReclaimReq) (PartReclaimResp, error)
+}
+
+// PartitionGroupHealth supplies replication-group liveness and post-freeze
+// retarget selection to PartitionMoveOrchestrator.
+type PartitionGroupHealth interface {
+	IsGroupAlive(tbl *Table, groupID uint32) bool
+	PickRetargetGroup(tbl *Table, row PartitionRow) (uint32, bool)
+}
+
+// PartitionMoveConfig configures chunk sizes and freeze-lag thresholds for
+// PartitionMoveOrchestrator. Zero values fall back to package defaults.
+type PartitionMoveConfig struct {
+	SnapChunkBytes uint32
+	TailFetchBytes uint32
+	// MaxFreezeTailGap sets the maximum sequence lag allowed between source
+	// CommittedSeq and target DurableSeq before proposing
+	// CmdPartitionMarkFreezeSent. Zero defaults to DefaultPartMaxFreezeTailGap
+	// unless FreezeOnlyWhenZeroLag is true.
+	MaxFreezeTailGap uint64
+	// FreezeOnlyWhenZeroLag forces MaxFreezeTailGap to 0 so Step 3a waits
+	// until target DurableSeq == source CommittedSeq before marking FreezeSent.
+	FreezeOnlyWhenZeroLag bool
+	Logger                *slog.Logger
+}
+
+func (cfg PartitionMoveConfig) withDefaults() PartitionMoveConfig {
+	if cfg.SnapChunkBytes == 0 {
+		cfg.SnapChunkBytes = DefaultPartSnapChunkBytes
+	}
+	if cfg.TailFetchBytes == 0 {
+		cfg.TailFetchBytes = DefaultPartTailFetchBytes
+	}
+	if cfg.MaxFreezeTailGap == 0 && !cfg.FreezeOnlyWhenZeroLag {
+		cfg.MaxFreezeTailGap = DefaultPartMaxFreezeTailGap
+	}
+	return cfg
+}
+
+// PartitionMoveOrchestrator drives the 7-step live partition migration state
+// machine (ClusterPartitionMove.tla) strictly from durable control-plane
+// Table state and idempotent PartitionStatus queries on source/target groups.
+// It keeps zero mandatory volatile per-migration state so controller failover
+// (CoordinatorRecover) resumes any in-flight migration seamlessly.
+type PartitionMoveOrchestrator struct {
+	coord     Coordinator
+	transport PartitionMoveTransport
+	health    PartitionGroupHealth
+	cfg       PartitionMoveConfig
+}
+
+// NewPartitionMoveOrchestrator constructs a stateless orchestrator backed by
+// coord, transport, and health.
+func NewPartitionMoveOrchestrator(
+	coord Coordinator,
+	transport PartitionMoveTransport,
+	health PartitionGroupHealth,
+	cfg PartitionMoveConfig,
+) *PartitionMoveOrchestrator {
+	return &PartitionMoveOrchestrator{
+		coord:     coord,
+		transport: transport,
+		health:    health,
+		cfg:       cfg.withDefaults(),
+	}
+}
+
+func (o *PartitionMoveOrchestrator) log() *slog.Logger {
+	return defaultLogger(o.cfg.Logger)
+}
+
+func (o *PartitionMoveOrchestrator) maxFreezeTailGap() uint64 {
+	if o.cfg.FreezeOnlyWhenZeroLag {
+		return 0
+	}
+	return o.cfg.MaxFreezeTailGap
+}
+
+func (o *PartitionMoveOrchestrator) isGroupAlive(tbl *Table, groupID uint32) bool {
+	if o.health == nil {
+		return true
+	}
+	return o.health.IsGroupAlive(tbl, groupID)
+}
+
+func (o *PartitionMoveOrchestrator) propose(ctx context.Context, raftTerm uint64, cmd Command) (*Table, error) {
+	if raftTerm > 0 {
+		if tfc, ok := o.coord.(termFencedCoordinator); ok {
+			return tfc.ProposeForTerm(ctx, raftTerm, cmd)
+		}
+		cmd.ExpectedRaftTerm = raftTerm
+	}
+	if !o.coord.IsLeader() {
+		return nil, ErrNotLeader
+	}
+	return o.coord.Propose(ctx, cmd)
+}
+
+// StartMove proposes Step 1a (CmdPartitionStartMigration) to begin migrating
+// partID from its current owner group to targetGroupID.
+func (o *PartitionMoveOrchestrator) StartMove(
+	ctx context.Context,
+	raftTerm uint64,
+	partID partition.PartitionID,
+	targetGroupID uint32,
+) (*Table, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if o.coord == nil {
+		return nil, fmt.Errorf("%w: coordinator is nil", ErrInvalidCommand)
+	}
+	tbl := o.coord.Table()
+	row, ok := tbl.Partition(partID)
+	if !ok {
+		return nil, fmt.Errorf("%w: partition %d", ErrPartitionNotFound, partID)
+	}
+	if row.Migration != nil {
+		return nil, fmt.Errorf("%w: partition %d already has an active migration", ErrInvalidCommand, partID)
+	}
+	if !o.isGroupAlive(tbl, row.OwnerGroupID) {
+		return nil, fmt.Errorf("%w: source group %d is not alive", ErrPeerUnavailable, row.OwnerGroupID)
+	}
+	if !o.isGroupAlive(tbl, targetGroupID) {
+		return nil, fmt.Errorf("%w: target group %d is not alive", ErrPartTargetDead, targetGroupID)
+	}
+	return o.propose(ctx, raftTerm, Command{
+		Type:                   CmdPartitionStartMigration,
+		PartitionID:            partID,
+		ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		TargetGroupID:          targetGroupID,
+	})
+}
+
+// StepAllPartitions advances every partition in tbl that has an active
+// migration by one idempotent step, in deterministic PartitionID order.
+func (o *PartitionMoveOrchestrator) StepAllPartitions(ctx context.Context, raftTerm uint64, tbl *Table) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if o.coord == nil || o.transport == nil {
+		return fmt.Errorf("%w: orchestrator missing coordinator or transport", ErrInvalidCommand)
+	}
+	if tbl == nil {
+		tbl = o.coord.Table()
+	}
+	if tbl == nil || len(tbl.Partitions) == 0 {
+		return nil
+	}
+	var ids []partition.PartitionID
+	for id, row := range tbl.Partitions {
+		if row.Migration != nil {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	var firstErr error
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := o.StepPartitionMove(ctx, raftTerm, tbl, id)
+		if err != nil {
+			if errors.Is(err, ErrNotLeader) || ctx.Err() != nil {
+				return err
+			}
+			o.log().Warn("controller: partition migration step failed",
+				"partition_id", id,
+				"err", err,
+			)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// StepPartitionMove executes one idempotent state-machine step for partID
+// strictly according to ClusterPartitionMove.tla and durable Table state.
+//
+// It returns done=true when partID has resolved to the idle state
+// (Migration == nil), either because it was already idle or because this step
+// committed a terminal command (CompleteMigration, CancelPreFreeze, or
+// CompleteAbort). It returns done=false, err=nil when progress was made (or
+// waiting on async commit) and another step should be scheduled against the
+// updated Table.
+func (o *PartitionMoveOrchestrator) StepPartitionMove(
+	ctx context.Context,
+	raftTerm uint64,
+	tbl *Table,
+	partID partition.PartitionID,
+) (done bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if o.coord == nil || o.transport == nil {
+		return false, fmt.Errorf("%w: orchestrator missing coordinator or transport", ErrInvalidCommand)
+	}
+	if tbl == nil {
+		tbl = o.coord.Table()
+	}
+	row, ok := tbl.Partition(partID)
+	if !ok {
+		return false, fmt.Errorf("%w: partition %d", ErrPartitionNotFound, partID)
+	}
+
+	// Branch 1: Idle.
+	if row.Migration == nil {
+		return true, nil
+	}
+	m := row.Migration
+
+	// Branch 2: Aborting (entered via AbortMigration or RecoverDeadDest).
+	if m.Aborting {
+		return o.stepAborting(ctx, raftTerm, tbl, row)
+	}
+
+	// Branch 3: Published to Target, not yet activated (Step 6 or RecoverDeadDest).
+	if row.OwnerGroupID == m.TargetGroupID && !row.OwnerActivated {
+		return o.stepPublished(ctx, raftTerm, tbl, row)
+	}
+
+	// Branch 4: Published and activated on Target (Step 7 SafeReclaim).
+	if row.OwnerGroupID == m.TargetGroupID && row.OwnerActivated {
+		return o.stepActivatedReclaim(ctx, raftTerm, tbl, row)
+	}
+
+	// Branch 5: Source still owns the partition.
+	if row.OwnerGroupID != m.SrcGroupID {
+		return false, fmt.Errorf("%w: partition %d owner %d is neither src %d nor target %d",
+			ErrInvalidCommand, partID, row.OwnerGroupID, m.SrcGroupID, m.TargetGroupID)
+	}
+	if !m.FreezeSent {
+		// Branch 5a: Pre-freeze (Steps 1b, 2, 3a, or CancelPreFreeze).
+		return o.stepPreFreeze(ctx, raftTerm, tbl, row)
+	}
+	// Branch 5b: Post-freeze (Steps 3b-3d, 4a-4b, 5, Retarget, or AbortMigration).
+	return o.stepPostFreeze(ctx, raftTerm, tbl, row)
+}
+
+// stepAborting drives DeliverUnfreezeCmd + CompleteAbort for both
+// AbortMigration (localEpoch == cpEpoch-1) and RecoverDeadDest
+// (localEpoch == cpEpoch-2), querying Src status rather than guessing the delta.
+func (o *PartitionMoveOrchestrator) stepAborting(
+	ctx context.Context,
+	raftTerm uint64,
+	tbl *Table,
+	row PartitionRow,
+) (bool, error) {
+	m := row.Migration
+	if row.OwnerGroupID != m.SrcGroupID {
+		return false, fmt.Errorf("%w: aborting partition %d owner %d != src %d",
+			ErrInvalidCommand, row.PartitionID, row.OwnerGroupID, m.SrcGroupID)
+	}
+	if !o.isGroupAlive(tbl, m.SrcGroupID) {
+		return false, fmt.Errorf("%w: source group %d unavailable during abort", ErrPeerUnavailable, m.SrcGroupID)
+	}
+
+	srcStatus, err := o.queryStatus(ctx, m.SrcGroupID, row.PartitionID)
+	if err != nil {
+		return false, err
+	}
+	if srcStatus.Reclaimed {
+		return false, fmt.Errorf("%w: aborting source group %d already reclaimed partition %d",
+			ErrPartReclaimed, m.SrcGroupID, row.PartitionID)
+	}
+	if srcStatus.LocalEpoch > row.OwnershipEpoch {
+		return false, fmt.Errorf("%w: aborting source epoch %d ahead of CP epoch %d",
+			ErrPartFutureEpoch, srcStatus.LocalEpoch, row.OwnershipEpoch)
+	}
+
+	// Idempotent recovery: strictly match ClusterPartitionMove.tla CompleteAbort
+	// + PartitionWritable (active, unfrozen, unreclaimed at exact CP epoch).
+	if !srcStatus.Frozen && srcStatus.LocalEpoch == row.OwnershipEpoch {
+		if !srcStatus.Active {
+			return false, fmt.Errorf("%w: aborting source group %d is not active at epoch %d",
+				ErrPartStaleEpoch, m.SrcGroupID, row.OwnershipEpoch)
+		}
+		if _, err := o.propose(ctx, raftTerm, Command{
+			Type:                   CmdPartitionCompleteAbort,
+			PartitionID:            row.PartitionID,
+			ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		}); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	// Src is still frozen (or at a lower epoch than row.OwnershipEpoch):
+	// deliver UnfreezePartition with ExpectedEpoch == srcStatus.LocalEpoch and
+	// NewEpoch == row.OwnershipEpoch.
+	if !srcStatus.LocalEpoch.Valid() || srcStatus.LocalEpoch >= row.OwnershipEpoch {
+		return false, fmt.Errorf("%w: partition %d frozen source epoch %d incompatible with CP epoch %d",
+			ErrPartStaleEpoch, row.PartitionID, srcStatus.LocalEpoch, row.OwnershipEpoch)
+	}
+	resp, err := o.transport.UnfreezePartition(ctx, m.SrcGroupID, PartUnfreezeReq{
+		GroupID:       m.SrcGroupID,
+		PartitionID:   row.PartitionID,
+		ExpectedEpoch: srcStatus.LocalEpoch,
+		NewEpoch:      row.OwnershipEpoch,
+	})
+	if err != nil {
+		return false, err
+	}
+	if rerr := resp.Err.Err(); rerr != nil {
+		return false, rerr
+	}
+	// Yield so the next step verifies status and commits CmdPartitionCompleteAbort.
+	return false, nil
+}
+
+// stepPublished handles Step 6 activation (ActivatePartition -> AckActivated)
+// or dead-destination rollback (RecoverDeadDest) when Target died before Step 6.
+func (o *PartitionMoveOrchestrator) stepPublished(
+	ctx context.Context,
+	raftTerm uint64,
+	tbl *Table,
+	row PartitionRow,
+) (bool, error) {
+	m := row.Migration
+	if !o.isGroupAlive(tbl, m.TargetGroupID) {
+		if !o.isGroupAlive(tbl, m.SrcGroupID) {
+			return false, fmt.Errorf("%w: both published target %d and source %d unavailable",
+				ErrPeerUnavailable, m.TargetGroupID, m.SrcGroupID)
+		}
+		if _, err := o.propose(ctx, raftTerm, Command{
+			Type:                   CmdPartitionRecoverDeadDest,
+			PartitionID:            row.PartitionID,
+			ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		}); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+
+	destStatus, err := o.queryStatus(ctx, m.TargetGroupID, row.PartitionID)
+	if err != nil {
+		return false, err
+	}
+	if row.OwnershipEpoch <= 1 {
+		return false, fmt.Errorf("%w: published partition %d has invalid epoch %d",
+			ErrPartStaleEpoch, row.PartitionID, row.OwnershipEpoch)
+	}
+	if destStatus.LocalEpoch > row.OwnershipEpoch {
+		return false, fmt.Errorf("%w: published target group %d epoch %d ahead of CP epoch %d",
+			ErrPartFutureEpoch, m.TargetGroupID, destStatus.LocalEpoch, row.OwnershipEpoch)
+	}
+	prevEpoch := row.OwnershipEpoch - 1
+
+	// Cross-check authoritative frozen cut F on the retained unreclaimed source
+	// whenever SrcGroupID is alive so ActivatePartition never echoes back a
+	// stale/corrupt target DurableSeq.
+	expectedSeq := destStatus.DurableSeq
+	hasAuthSeq := false
+	if o.isGroupAlive(tbl, m.SrcGroupID) {
+		srcStatus, err := o.queryStatus(ctx, m.SrcGroupID, row.PartitionID)
+		if err != nil {
+			return false, err
+		}
+		if srcStatus.Reclaimed || !srcStatus.Frozen || srcStatus.LocalEpoch != prevEpoch {
+			return false, fmt.Errorf("%w: retained source group %d invalid during Step 6 (frozen=%v reclaimed=%v epoch=%d want=%d)",
+				ErrPartStaleEpoch, m.SrcGroupID, srcStatus.Frozen, srcStatus.Reclaimed, srcStatus.LocalEpoch, prevEpoch)
+		}
+		expectedSeq = srcStatus.FrozenAtSeq
+		hasAuthSeq = true
+	}
+
+	if destStatus.Active && !destStatus.Reclaimed && destStatus.LocalEpoch == row.OwnershipEpoch {
+		if hasAuthSeq && destStatus.DurableSeq < expectedSeq {
+			return false, fmt.Errorf("%w: activated target durable seq %d < authoritative frozen seq %d",
+				ErrPartSeqGap, destStatus.DurableSeq, expectedSeq)
+		}
+		if _, err := o.propose(ctx, raftTerm, Command{
+			Type:                   CmdPartitionAckActivated,
+			PartitionID:            row.PartitionID,
+			ExpectedOwnershipEpoch: row.OwnershipEpoch,
+			GroupID:                m.TargetGroupID,
+		}); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if !destStatus.SnapInstalled || destStatus.Reclaimed || destStatus.SnapEpoch != prevEpoch {
+		return false, fmt.Errorf("%w: published target group %d lacks valid snapshot at epoch %d (installed=%v reclaimed=%v snap_epoch=%d)",
+			ErrPartSeqGap, m.TargetGroupID, prevEpoch, destStatus.SnapInstalled, destStatus.Reclaimed, destStatus.SnapEpoch)
+	}
+	if destStatus.DurableSeq != expectedSeq {
+		return false, fmt.Errorf("%w: published target group %d durable seq %d != authoritative frozen seq %d",
+			ErrPartSeqGap, m.TargetGroupID, destStatus.DurableSeq, expectedSeq)
+	}
+
+	resp, err := o.transport.ActivatePartition(ctx, m.TargetGroupID, PartActivateReq{
+		GroupID:     m.TargetGroupID,
+		PartitionID: row.PartitionID,
+		Epoch:       row.OwnershipEpoch,
+		ExpectedSeq: expectedSeq,
+	})
+	if err != nil {
+		return false, err
+	}
+	if rerr := resp.Err.Err(); rerr != nil {
+		return false, rerr
+	}
+	if !resp.Activated {
+		return false, nil
+	}
+
+	// Commit CmdPartitionAckActivated immediately (unless Target already
+	// committed it inside ActivatePartition) so Target can observe
+	// OwnerActivated == true without waiting an extra controller tick.
+	if latestRow, ok := o.coord.Table().Partition(row.PartitionID); ok &&
+		latestRow.OwnershipEpoch == row.OwnershipEpoch &&
+		latestRow.OwnerGroupID == m.TargetGroupID &&
+		latestRow.OwnerActivated {
+		return false, nil
+	}
+	if _, err := o.propose(ctx, raftTerm, Command{
+		Type:                   CmdPartitionAckActivated,
+		PartitionID:            row.PartitionID,
+		ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		GroupID:                m.TargetGroupID,
+	}); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// stepActivatedReclaim executes Step 7 (SafeReclaim): reclaims former Src ONLY
+// after OwnerActivated == true, then commits CmdPartitionCompleteMigration.
+func (o *PartitionMoveOrchestrator) stepActivatedReclaim(
+	ctx context.Context,
+	raftTerm uint64,
+	tbl *Table,
+	row PartitionRow,
+) (bool, error) {
+	m := row.Migration
+	if !o.isGroupAlive(tbl, m.SrcGroupID) {
+		return false, fmt.Errorf("%w: source group %d unavailable for reclaim", ErrPeerUnavailable, m.SrcGroupID)
+	}
+
+	srcStatus, notHosted, err := o.queryStatusAllowAbsent(ctx, m.SrcGroupID, row.PartitionID)
+	if err != nil {
+		return false, err
+	}
+	if notHosted || srcStatus.Reclaimed {
+		if _, err := o.propose(ctx, raftTerm, Command{
+			Type:                   CmdPartitionCompleteMigration,
+			PartitionID:            row.PartitionID,
+			ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		}); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	resp, err := o.transport.ReclaimPartition(ctx, m.SrcGroupID, PartReclaimReq{
+		GroupID:           m.SrcGroupID,
+		PartitionID:       row.PartitionID,
+		ReclaimBelowEpoch: row.OwnershipEpoch,
+	})
+	if err != nil {
+		return false, err
+	}
+	if rerr := resp.Err.Err(); rerr != nil && !errors.Is(rerr, ErrPartReclaimed) && !errors.Is(rerr, ErrPartNotFound) {
+		return false, rerr
+	}
+	return false, nil
+}
+
+// stepPreFreeze executes Steps 1b (snapshot install), 2 (committed tail
+// catch-up), and 3a (durable CmdPartitionMarkFreezeSent) — or CancelPreFreeze
+// if Target died before FreezeSent was committed.
+func (o *PartitionMoveOrchestrator) stepPreFreeze(
+	ctx context.Context,
+	raftTerm uint64,
+	tbl *Table,
+	row PartitionRow,
+) (bool, error) {
+	m := row.Migration
+	if !o.isGroupAlive(tbl, m.TargetGroupID) {
+		if _, err := o.propose(ctx, raftTerm, Command{
+			Type:                   CmdPartitionCancelPreFreeze,
+			PartitionID:            row.PartitionID,
+			ExpectedOwnershipEpoch: row.OwnershipEpoch,
+			ExpectedTargetGroupID:  m.TargetGroupID,
+			ExpectedTargetGen:      m.TargetGen,
+		}); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if !o.isGroupAlive(tbl, m.SrcGroupID) {
+		return false, fmt.Errorf("%w: source group %d unavailable", ErrPeerUnavailable, m.SrcGroupID)
+	}
+
+	destStatus, notHosted, err := o.queryStatusAllowAbsent(ctx, m.TargetGroupID, row.PartitionID)
+	if err != nil {
+		return false, err
+	}
+	if !notHosted && (destStatus.Active || destStatus.Frozen) {
+		if err := o.reclaimStaleTarget(ctx, row, destStatus); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if targetNeedsSnapshot(destStatus, notHosted, row.OwnershipEpoch) {
+		if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+
+	// Step 2: Fetch and install strictly committed tail batches after destStatus.DurableSeq.
+	fetchResp, err := o.transport.FetchTail(ctx, m.SrcGroupID, PartTailFetchReq{
+		GroupID:        m.SrcGroupID,
+		PartitionID:    row.PartitionID,
+		OwnershipEpoch: row.OwnershipEpoch,
+		AfterSeq:       destStatus.DurableSeq,
+		MaxBytes:       o.cfg.TailFetchBytes,
+	})
+	if err != nil {
+		return false, err
+	}
+	if rerr := fetchResp.Err.Err(); rerr != nil {
+		// If source compacted its WAL past destStatus.DurableSeq (e.g. after a
+		// same-epoch CancelPreFreeze retry), fall back to a fresh snapshot
+		// instead of wedging the migration.
+		if errors.Is(rerr, ErrNeedCatchup) {
+			if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		return false, rerr
+	}
+	if fetchResp.CommittedSeq < destStatus.DurableSeq {
+		return false, fmt.Errorf("%w: target durable seq %d exceeds source committed seq %d",
+			ErrPartSeqGap, destStatus.DurableSeq, fetchResp.CommittedSeq)
+	}
+
+	lagBefore := uint64(fetchResp.CommittedSeq - destStatus.DurableSeq)
+	durableSeq := destStatus.DurableSeq
+	if len(fetchResp.Batches) > 0 {
+		lastSeq, err := validateTailBatches(durableSeq, fetchResp.CommittedSeq, fetchResp.Batches)
+		if err != nil {
+			return false, err
+		}
+		instResp, err := o.transport.InstallTail(ctx, m.TargetGroupID, PartTailInstallReq{
+			GroupID:       m.TargetGroupID,
+			PartitionID:   row.PartitionID,
+			ExpectedEpoch: row.OwnershipEpoch,
+			Batches:       fetchResp.Batches,
+		})
+		if err != nil {
+			return false, err
+		}
+		if rerr := instResp.Err.Err(); rerr != nil {
+			return false, rerr
+		}
+		if instResp.DurableSeq < lastSeq || instResp.DurableSeq > fetchResp.CommittedSeq {
+			return false, fmt.Errorf("%w: target tail install returned durable seq %d (expected [%d, %d])",
+				ErrPartSeqGap, instResp.DurableSeq, lastSeq, fetchResp.CommittedSeq)
+		}
+		durableSeq = instResp.DurableSeq
+	}
+
+	remainingLag := uint64(fetchResp.CommittedSeq - durableSeq)
+	maxGap := o.maxFreezeTailGap()
+	if len(fetchResp.Batches) == 0 && remainingLag > maxGap {
+		return false, fmt.Errorf("%w: source committed seq %d exceeds target durable seq %d with empty tail fetch",
+			ErrPartSeqGap, fetchResp.CommittedSeq, durableSeq)
+	}
+	if lagBefore > maxGap || remainingLag > maxGap {
+		// Still catching up tail; yield for another Step 2 round.
+		return false, nil
+	}
+
+	// Step 3a: Durably commit FreezeSent in CP BEFORE ever calling FreezePartition.
+	if _, err := o.propose(ctx, raftTerm, Command{
+		Type:                   CmdPartitionMarkFreezeSent,
+		PartitionID:            row.PartitionID,
+		ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		ExpectedTargetGroupID:  m.TargetGroupID,
+		ExpectedTargetGen:      m.TargetGen,
+	}); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// stepPostFreeze executes Steps 3b-3d (durable freeze on Src), post-freeze
+// target death recovery (Retarget or epoch-bumped AbortMigration), Step 4a
+// (retarget snapshot + frozen tail through F), Step 4b (VerifyDestDurable),
+// and Step 5 (CmdPartitionPublishOwner).
+func (o *PartitionMoveOrchestrator) stepPostFreeze(
+	ctx context.Context,
+	raftTerm uint64,
+	tbl *Table,
+	row PartitionRow,
+) (bool, error) {
+	m := row.Migration
+	if !o.isGroupAlive(tbl, m.SrcGroupID) {
+		return false, fmt.Errorf("%w: source group %d unavailable", ErrPeerUnavailable, m.SrcGroupID)
+	}
+
+	// Steps 3b-3d: Always ensure Src is durably frozen at row.OwnershipEpoch
+	// before Retarget, AbortMigration, or frozen tail verification.
+	srcStatus, err := o.queryStatus(ctx, m.SrcGroupID, row.PartitionID)
+	if err != nil {
+		return false, err
+	}
+	if !(srcStatus.Frozen && srcStatus.LocalEpoch == row.OwnershipEpoch) {
+		if srcStatus.LocalEpoch > row.OwnershipEpoch {
+			return false, fmt.Errorf("%w: source epoch %d ahead of CP epoch %d",
+				ErrPartFutureEpoch, srcStatus.LocalEpoch, row.OwnershipEpoch)
+		}
+		freezeResp, err := o.transport.FreezePartition(ctx, m.SrcGroupID, PartFreezeReq{
+			GroupID:       m.SrcGroupID,
+			PartitionID:   row.PartitionID,
+			ExpectedEpoch: row.OwnershipEpoch,
+		})
+		if err != nil {
+			return false, err
+		}
+		if rerr := freezeResp.Err.Err(); rerr != nil {
+			return false, rerr
+		}
+		// Never treat an uncommitted freeze as durable (ClusterPartitionMove.tla).
+		// Yield in both cases so crash recovery after freeze commit is cleanly separated.
+		return false, nil
+	}
+
+	frozenAtSeq := srcStatus.FrozenAtSeq
+
+	// Target died after FreezeSent: retarget to another healthy group if one
+	// exists, otherwise abort with an OwnershipEpoch bump.
+	if !o.isGroupAlive(tbl, m.TargetGroupID) {
+		if o.health != nil {
+			if nextTarget, ok := o.health.PickRetargetGroup(tbl, row); ok &&
+				nextTarget != 0 &&
+				nextTarget != m.SrcGroupID &&
+				nextTarget != m.TargetGroupID &&
+				o.isGroupAlive(tbl, nextTarget) {
+				if _, err := o.propose(ctx, raftTerm, Command{
+					Type:                   CmdPartitionRetarget,
+					PartitionID:            row.PartitionID,
+					ExpectedOwnershipEpoch: row.OwnershipEpoch,
+					ExpectedTargetGroupID:  m.TargetGroupID,
+					ExpectedTargetGen:      m.TargetGen,
+					NewTargetGroupID:       nextTarget,
+				}); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
+		}
+		if _, err := o.propose(ctx, raftTerm, Command{
+			Type:                   CmdPartitionAbortMigration,
+			PartitionID:            row.PartitionID,
+			ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		}); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+
+	// Step 4a: Ensure Target has snapshot installed (required after Retarget
+	// to a fresh group) and all frozen tail batches through frozenAtSeq.
+	destStatus, notHosted, err := o.queryStatusAllowAbsent(ctx, m.TargetGroupID, row.PartitionID)
+	if err != nil {
+		return false, err
+	}
+	if !notHosted && (destStatus.Active || destStatus.Frozen) {
+		if err := o.reclaimStaleTarget(ctx, row, destStatus); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if targetNeedsSnapshot(destStatus, notHosted, row.OwnershipEpoch) {
+		if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if destStatus.DurableSeq > frozenAtSeq {
+		return false, fmt.Errorf("%w: target durable seq %d exceeds frozen seq %d",
+			ErrPartSeqGap, destStatus.DurableSeq, frozenAtSeq)
+	}
+	if destStatus.DurableSeq < frozenAtSeq {
+		fetchResp, err := o.transport.FetchTail(ctx, m.SrcGroupID, PartTailFetchReq{
+			GroupID:        m.SrcGroupID,
+			PartitionID:    row.PartitionID,
+			OwnershipEpoch: row.OwnershipEpoch,
+			AfterSeq:       destStatus.DurableSeq,
+			MaxBytes:       o.cfg.TailFetchBytes,
+		})
+		if err != nil {
+			return false, err
+		}
+		if rerr := fetchResp.Err.Err(); rerr != nil {
+			if errors.Is(rerr, ErrNeedCatchup) {
+				if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
+			return false, rerr
+		}
+		if !fetchResp.Frozen || fetchResp.FrozenAtSeq != frozenAtSeq {
+			return false, fmt.Errorf("%w: source freeze watermark mismatch (frozen=%v seq=%d, expected=%d)",
+				ErrPartSeqGap, fetchResp.Frozen, fetchResp.FrozenAtSeq, frozenAtSeq)
+		}
+		if len(fetchResp.Batches) == 0 {
+			return false, fmt.Errorf("%w: empty frozen tail fetch after seq %d (frozen at %d)",
+				ErrPartSeqGap, destStatus.DurableSeq, frozenAtSeq)
+		}
+		lastSeq, err := validateTailBatches(destStatus.DurableSeq, frozenAtSeq, fetchResp.Batches)
+		if err != nil {
+			return false, err
+		}
+		instResp, err := o.transport.InstallTail(ctx, m.TargetGroupID, PartTailInstallReq{
+			GroupID:       m.TargetGroupID,
+			PartitionID:   row.PartitionID,
+			ExpectedEpoch: row.OwnershipEpoch,
+			Batches:       fetchResp.Batches,
+		})
+		if err != nil {
+			return false, err
+		}
+		if rerr := instResp.Err.Err(); rerr != nil {
+			return false, rerr
+		}
+		if instResp.DurableSeq < lastSeq || instResp.DurableSeq > frozenAtSeq {
+			return false, fmt.Errorf("%w: target frozen tail install returned durable seq %d (expected [%d, %d])",
+				ErrPartSeqGap, instResp.DurableSeq, lastSeq, frozenAtSeq)
+		}
+		return false, nil
+	}
+
+	// Step 4b (VerifyDestDurable) satisfied: Src is durably frozen at
+	// frozenAtSeq, Target has SnapInstalled and DurableSeq == frozenAtSeq.
+	// Step 5: Atomically publish new owner in CP with Epoch + Target + TargetGen CAS.
+	if _, err := o.propose(ctx, raftTerm, Command{
+		Type:                   CmdPartitionPublishOwner,
+		PartitionID:            row.PartitionID,
+		ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		ExpectedTargetGroupID:  m.TargetGroupID,
+		ExpectedTargetGen:      m.TargetGen,
+	}); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func (o *PartitionMoveOrchestrator) queryStatus(
+	ctx context.Context,
+	groupID uint32,
+	partID partition.PartitionID,
+) (PartStatusResp, error) {
+	resp, err := o.transport.PartitionStatus(ctx, groupID, PartStatusReq{
+		GroupID:     groupID,
+		PartitionID: partID,
+	})
+	if err != nil {
+		return PartStatusResp{}, err
+	}
+	if rerr := resp.Err.Err(); rerr != nil {
+		return PartStatusResp{}, rerr
+	}
+	return resp, nil
+}
+
+func (o *PartitionMoveOrchestrator) queryStatusAllowAbsent(
+	ctx context.Context,
+	groupID uint32,
+	partID partition.PartitionID,
+) (resp PartStatusResp, notHosted bool, err error) {
+	resp, err = o.transport.PartitionStatus(ctx, groupID, PartStatusReq{
+		GroupID:     groupID,
+		PartitionID: partID,
+	})
+	if err != nil {
+		return PartStatusResp{}, false, err
+	}
+	if rerr := resp.Err.Err(); rerr != nil {
+		if errors.Is(rerr, ErrPartNotFound) || errors.Is(rerr, ErrPartReclaimed) {
+			return PartStatusResp{}, true, nil
+		}
+		return PartStatusResp{}, false, rerr
+	}
+	return resp, false, nil
+}
+
+// reclaimStaleTarget cleans up a non-owner staging target that still reports
+// Active or Frozen from a strictly older epoch (e.g. a healed destination that
+// was activated at epoch E, died before CmdPartitionAckActivated, and was rolled
+// back via RecoverDeadDest to Src at epoch E+1). SafeReclaim is preserved
+// because OwnerGroupID == SrcGroupID, OwnerActivated == true, TargetGroupID !=
+// OwnerGroupID, and ReclaimBelowEpoch fences strictly on < row.OwnershipEpoch.
+func (o *PartitionMoveOrchestrator) reclaimStaleTarget(
+	ctx context.Context,
+	row PartitionRow,
+	destStatus PartStatusResp,
+) error {
+	m := row.Migration
+	if !destStatus.LocalEpoch.Valid() || destStatus.LocalEpoch >= row.OwnershipEpoch {
+		return fmt.Errorf("%w: staging target group %d for partition %d is unexpectedly active=%v frozen=%v at epoch %d (cp epoch %d)",
+			ErrPartStaleEpoch, m.TargetGroupID, row.PartitionID, destStatus.Active, destStatus.Frozen, destStatus.LocalEpoch, row.OwnershipEpoch)
+	}
+	if !row.OwnerActivated || row.OwnerGroupID != m.SrcGroupID || m.TargetGroupID == row.OwnerGroupID {
+		return fmt.Errorf("%w: cannot reclaim target group %d while owner=%d activated=%v",
+			ErrPartStaleEpoch, m.TargetGroupID, row.OwnerGroupID, row.OwnerActivated)
+	}
+	resp, err := o.transport.ReclaimPartition(ctx, m.TargetGroupID, PartReclaimReq{
+		GroupID:           m.TargetGroupID,
+		PartitionID:       row.PartitionID,
+		ReclaimBelowEpoch: row.OwnershipEpoch,
+	})
+	if err != nil {
+		return err
+	}
+	if rerr := resp.Err.Err(); rerr != nil && !errors.Is(rerr, ErrPartReclaimed) && !errors.Is(rerr, ErrPartNotFound) {
+		return rerr
+	}
+	return nil
+}
+
+func targetNeedsSnapshot(destStatus PartStatusResp, notHosted bool, epoch partition.OwnershipEpoch) bool {
+	if notHosted || !destStatus.SnapInstalled || destStatus.Reclaimed {
+		return true
+	}
+	return destStatus.SnapEpoch != epoch
+}
+
+// transferSnapshot streams logical snapshot chunks from srcGroupID and installs
+// them onto targetGroupID until Final is durably committed at SnapSeq.
+func (o *PartitionMoveOrchestrator) transferSnapshot(
+	ctx context.Context,
+	srcGroupID, targetGroupID uint32,
+	partID partition.PartitionID,
+	epoch partition.OwnershipEpoch,
+) error {
+	var (
+		snapID  uint64
+		snapSeq partition.PartitionSeq
+		cursor  []byte
+		started bool
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		readResp, err := o.transport.ReadSnapshotChunk(ctx, srcGroupID, PartSnapReadReq{
+			GroupID:        srcGroupID,
+			PartitionID:    partID,
+			OwnershipEpoch: epoch,
+			SnapID:         snapID,
+			Cursor:         cursor,
+			MaxBytes:       o.cfg.SnapChunkBytes,
+		})
+		if err != nil {
+			return err
+		}
+		if rerr := readResp.Err.Err(); rerr != nil {
+			return rerr
+		}
+		if readResp.OwnershipEpoch != epoch {
+			if readResp.OwnershipEpoch < epoch {
+				return fmt.Errorf("%w: snapshot read epoch %d < expected %d", ErrPartStaleEpoch, readResp.OwnershipEpoch, epoch)
+			}
+			return fmt.Errorf("%w: snapshot read epoch %d > expected %d", ErrPartFutureEpoch, readResp.OwnershipEpoch, epoch)
+		}
+		if !readResp.Done {
+			if readResp.SnapID == 0 {
+				return fmt.Errorf("%w: multi-chunk snapshot read returned zero snap_id", ErrInvalidMessage)
+			}
+			if len(readResp.NextCursor) == 0 || bytes.Equal(cursor, readResp.NextCursor) {
+				return fmt.Errorf("%w: snapshot read made no progress (cursor empty or unchanged)", ErrCatchupStalled)
+			}
+		}
+		if !started {
+			snapID = readResp.SnapID
+			snapSeq = readResp.SnapSeq
+			started = true
+		} else if readResp.SnapID != snapID || readResp.SnapSeq != snapSeq {
+			return fmt.Errorf("%w: snapshot stream changed mid-transfer (snap_id %d->%d, snap_seq %d->%d)",
+				ErrPartSeqGap, snapID, readResp.SnapID, snapSeq, readResp.SnapSeq)
+		}
+
+		instResp, err := o.transport.InstallSnapshotChunk(ctx, targetGroupID, PartSnapInstallReq{
+			GroupID:       targetGroupID,
+			PartitionID:   partID,
+			ExpectedEpoch: epoch,
+			SnapID:        snapID,
+			SnapSeq:       snapSeq,
+			Entries:       readResp.Entries,
+			Final:         readResp.Done,
+		})
+		if err != nil {
+			return err
+		}
+		if rerr := instResp.Err.Err(); rerr != nil {
+			return rerr
+		}
+
+		if readResp.Done {
+			if !instResp.SnapInstalled || instResp.DurableSeq != snapSeq {
+				return fmt.Errorf("%w: final snapshot chunk acked SnapInstalled=%v DurableSeq=%d (expected true, %d)",
+					ErrPartSeqGap, instResp.SnapInstalled, instResp.DurableSeq, snapSeq)
+			}
+			return nil
+		}
+		cursor = readResp.NextCursor
+	}
+}
+
+// validateTailBatches verifies that batches form a strictly contiguous
+// non-overflowing sequence starting at afterSeq+1 and not exceeding maxSeq.
+func validateTailBatches(
+	afterSeq partition.PartitionSeq,
+	maxSeq partition.PartitionSeq,
+	batches []PartTailBatch,
+) (partition.PartitionSeq, error) {
+	prev := afterSeq
+	for i, b := range batches {
+		if err := partition.ValidateContiguousNextSeq(prev, b.FirstSeq); err != nil {
+			return 0, fmt.Errorf("%w: batch[%d] first_seq %d after %d (%v)", ErrPartSeqGap, i, b.FirstSeq, prev, err)
+		}
+		lastSeq, err := b.LastSeq()
+		if err != nil {
+			return 0, fmt.Errorf("%w: batch[%d] invalid range (%v)", ErrPartSeqGap, i, err)
+		}
+		if lastSeq > maxSeq {
+			return 0, fmt.Errorf("%w: batch[%d] last_seq %d exceeds source watermark %d", ErrPartSeqGap, i, lastSeq, maxSeq)
+		}
+		prev = lastSeq
+	}
+	return prev, nil
+}
