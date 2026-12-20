@@ -8,6 +8,8 @@ import (
 	"time"
 
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
 )
 
@@ -507,8 +509,28 @@ func TestQueueConfirmLeaseBatch_PiggybackPark_CodecAndClusterRouting(t *testing.
 		require.NoError(t, err)
 	}
 
-	primaryTbl := tc.nodes[sr0.Primary].QueueShard(sid0).Table()
-	lsnBeforeClaim := primaryTbl.AppliedLSN()
+	// the primary can append a tracker digest between client requests.
+	// count the other WAL records so a digest cannot hide an extra park record.
+	primary := tc.nodes[sr0.Primary]
+	w := primary.WALCoordinatorForShard(sid0).WAL()
+	from := primary.QueueShard(sid0).DurableLSN() + 1
+	checkRecords := func(want int) {
+		t.Helper()
+		records := 0
+		require.NoError(t, w.ReplayShard(sid0, from, func(rec wal.Record) error {
+			require.Equal(t, wal.RecQueueOp, rec.Type)
+			ops, err := queueengine.DecodeMutations(nil, rec.Payload)
+			if err != nil {
+				return err
+			}
+			if len(ops) == 1 && ops[0].Op == queueengine.OpTrackerDigest {
+				return nil
+			}
+			records++
+			return nil
+		}))
+		require.Equal(t, want, records)
+	}
 	cl, err := c.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
 		Pointer:     ptr0,
 		MaxItems:    3,
@@ -518,7 +540,7 @@ func TestQueueConfirmLeaseBatch_PiggybackPark_CodecAndClusterRouting(t *testing.
 	})
 	require.NoError(t, err)
 	require.Len(t, cl.Items, 3)
-	require.Equal(t, lsnBeforeClaim, primaryTbl.AppliedLSN(), "volatile ClaimBatch must write 0 WAL")
+	checkRecords(0)
 
 	// Confirm item 0 + park ptr0 in 1 RPC & 1 WAL record.
 	cResp, err := c.QueueConfirmLeaseBatch(ctx, stqueue.ConfirmLeaseBatchReq{
@@ -536,7 +558,7 @@ func TestQueueConfirmLeaseBatch_PiggybackPark_CodecAndClusterRouting(t *testing.
 	require.NoError(t, err)
 	require.Len(t, cResp.Results, 1)
 	require.NoError(t, cResp.Results[0].Err)
-	require.Equal(t, lsnBeforeClaim+1, primaryTbl.AppliedLSN(), "ConfirmLeaseBatch+Park must write 1 WAL record")
+	checkRecords(1)
 
 	// Releasing ungranted volatile items 1..2 with no park writes 0 WAL records.
 	require.NoError(t, c.QueueUnclaimAndPark(ctx, stqueue.UnclaimAndParkReq{
@@ -546,7 +568,7 @@ func TestQueueConfirmLeaseBatch_PiggybackPark_CodecAndClusterRouting(t *testing.
 			{ItemIDHash: cl.Items[2].ItemIDHash, LeaseToken: cl.Items[2].LeaseToken, ClientID: "cw1"},
 		},
 	}))
-	require.Equal(t, lsnBeforeClaim+1, primaryTbl.AppliedLSN())
+	checkRecords(1)
 
 	// Pointer is parked on primary.
 	blocked, err := c.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{Pointer: ptr0, MaxItems: 2, Provisional: true, LeaseTTLMS: 5_000})

@@ -1263,6 +1263,16 @@ func (c *shardTraceColdIdx) CommittedEpoch() uint64 {
 	return c.ColdIndex.CommittedEpoch()
 }
 
+// a missing ID can skip the cold index through the Bloom filter.
+// use the checkpointed item so the follower sees the read error.
+// the wrong revision keeps the item unchanged when the read succeeds.
+func queueTraceColdProbe(nowMS int64) queueengine.Mutation {
+	return queueengine.Mutation{
+		Op: queueengine.OpMutateItemByID, ItemIDHash: stqueue.HashItemID([]byte(queueConformItemID(1, 1))),
+		ExpectedMutLSN: 99, NowMS: nowMS,
+	}
+}
+
 func (c *shardTraceColdIdx) setGetItemErr(err error) {
 	c.mu.Lock()
 	c.getItemErr = err
@@ -1270,7 +1280,7 @@ func (c *shardTraceColdIdx) setGetItemErr(err error) {
 	c.mu.Unlock()
 }
 
-func (c *shardTraceColdIdx) setGetItemErrFor(itemKey stqueue.ItemKey, err error) {
+func (c *shardTraceColdIdx) setBatchReadErrFor(itemKey stqueue.ItemKey, err error) {
 	c.mu.Lock()
 	c.getItemErr = err
 	c.getItemErrHash = itemKey
@@ -1328,7 +1338,8 @@ func (c *shardTraceColdIdx) itemReadErr(itemKeys ...stqueue.ItemKey) error {
 }
 
 func (c *shardTraceColdIdx) GetItem(itemKey stqueue.ItemKey, maxValidEpoch uint64, aborted []queueengine.EpochRange) (queueengine.ColdIndexEntry, bool, error) {
-	if err := c.itemReadErr(itemKey); err != nil {
+	// trace sampling reads one item.  only apply reads a batch.
+	if err := c.itemReadErr(); err != nil {
 		return queueengine.ColdIndexEntry{}, false, err
 	}
 	return c.ColdIndex.GetItem(itemKey, maxValidEpoch, aborted)
@@ -3936,10 +3947,10 @@ func recordShardCommitQueueFollowerRealBudgetAndTruncate(t *testing.T, kind queu
 	require.NoError(t, err)
 	emit("WriteOutsideWAL")
 
-	// LSN 2: cold-gated record so Follower.HandleBatch heartbeat observes FollowerAdvanceCommit with A lagging (0 hidden steps)!
+	coldProbe := queueTraceColdProbe(nowMS)
 	qh.coldIdx.setGetItemErr(queueengine.ErrColdIndexDraining)
 	rec2 := makeQueueMultiMutationRecord(qh.shardID, 2, 2, prevHash, []queueengine.Mutation{
-		{Op: queueengine.OpMutateItemByID, ItemIDHash: stqueue.HashItemID([]byte("fol-miss-2")), MutateDelete: true, NowMS: nowMS},
+		coldProbe,
 		{Op: queueengine.OpEnqueue, Pointer: qh.ptr, ItemIDHash: stqueue.HashItemID([]byte(queueConformItemID(2, 2))), ItemID: []byte(queueConformItemID(2, 2)), GroupID: qh.gid, AtMS: farFuture, NowMS: nowMS, Payload: kvConformValBytes(2, 1)},
 	})
 	ack2 := follower.HandleBatch(ReplBatchMsg{ShardID: qh.shardID, Epoch: 1, Term: 2, PrevLSN: 1, PrevPrefixHash: prevHash, LeaderCommittedLSN: 1, Records: []wal.Record{rec2}})
@@ -3975,7 +3986,7 @@ func recordShardCommitQueueFollowerRealBudgetAndTruncate(t *testing.T, kind queu
 		var rec wal.Record
 		if lsn == 3 {
 			rec = makeQueueMultiMutationRecord(qh.shardID, 2, lsn, prevHash, []queueengine.Mutation{
-				{Op: queueengine.OpMutateItemByID, ItemIDHash: stqueue.HashItemID([]byte("fol-gate-3")), MutateDelete: true, NowMS: nowMS},
+				coldProbe,
 				{Op: queueengine.OpEnqueue, Pointer: qh.ptr, ItemIDHash: stqueue.HashItemID([]byte(queueConformItemID(1, 3))), ItemID: []byte(queueConformItemID(1, 3)), GroupID: qh.gid, AtMS: nowMS, NowMS: nowMS, Payload: val},
 			})
 		} else {
@@ -4828,12 +4839,11 @@ func recordShardApplyQueueMain(t *testing.T, kind queueBackendKind, seed uint64)
 	obs = append(obs, sCkpt.toObs("CheckpointComplete"))
 
 	// 3. Batch apply 2 records (LSN 2: k2="2" 6KB cold-gated, LSN 3: k1="2" small) in 1 FlushPendingReplicatedContext.
-	// Scope the injected ErrColdIndexDraining to the synthetic gate hash so live reads of k1-lsn-1 still read cold storage.
-	batchGateHash := stqueue.HashItemID([]byte("batch-gate-2"))
-	qh.coldIdx.setGetItemErrFor(batchGateHash, queueengine.ErrColdIndexDraining)
+	coldProbe := queueTraceColdProbe(qh.clk.NowMS())
+	qh.coldIdx.setBatchReadErrFor(coldProbe.ItemIDHash, queueengine.ErrColdIndexDraining)
 	_, _, _, prevHash := qh.qs.WALState()
 	rec2 := makeQueueMultiMutationRecord(qh.shardID, 1, 2, prevHash, []queueengine.Mutation{
-		{Op: queueengine.OpMutateItemByID, ItemIDHash: batchGateHash, MutateDelete: true, NowMS: qh.clk.NowMS()},
+		coldProbe,
 		{Op: queueengine.OpEnqueue, Pointer: qh.ptr, ItemIDHash: stqueue.HashItemID([]byte(queueConformItemID(2, 2))), ItemID: []byte(queueConformItemID(2, 2)), GroupID: qh.gid, AtMS: farFuture, NowMS: qh.clk.NowMS(), Payload: kvConformValBytes(2, 6<<10)},
 	})
 	emit("ReserveBudget", func(s *shardApplySample) { s.pendingReserve = true })
@@ -5100,10 +5110,10 @@ func recordShardApplyQueueFatal(t *testing.T, kind queueBackendKind, seed uint64
 	emit("CheckpointComplete", nil)
 
 	// Stage LSN 2 cold-gated record while transiently blocked, commit, then arm fatal ErrColdIndexCorrupt.
-	fatalGateHash := stqueue.HashItemID([]byte("fatal-q-2"))
-	qh.coldIdx.setGetItemErrFor(fatalGateHash, queueengine.ErrColdIndexDraining)
+	coldProbe := queueTraceColdProbe(qh.clk.NowMS())
+	qh.coldIdx.setBatchReadErrFor(coldProbe.ItemIDHash, queueengine.ErrColdIndexDraining)
 	rec2 := makeQueueMultiMutationRecord(qh.shardID, 1, 2, rec1.PrefixHash, []queueengine.Mutation{
-		{Op: queueengine.OpMutateItemByID, ItemIDHash: fatalGateHash, MutateDelete: true, NowMS: qh.clk.NowMS()},
+		coldProbe,
 		{Op: queueengine.OpEnqueue, Pointer: qh.ptr, ItemIDHash: stqueue.HashItemID([]byte(queueConformItemID(2, 2))), ItemID: []byte(queueConformItemID(2, 2)), GroupID: qh.gid, AtMS: farFuture, NowMS: qh.clk.NowMS(), Payload: kvConformValBytes(2, 1)},
 	})
 	emit("ReserveBudget", func(s *shardApplySample) { s.pendingReserve = true })
@@ -5115,7 +5125,7 @@ func recordShardApplyQueueFatal(t *testing.T, kind queueBackendKind, seed uint64
 	qh.qs.SetCommittedLSN(2)
 	emit("EnvAdvanceCommit", nil)
 
-	qh.coldIdx.setGetItemErrFor(fatalGateHash, fmt.Errorf("injected corrupt cold index: %w", queueengine.ErrColdIndexCorrupt))
+	qh.coldIdx.setBatchReadErrFor(coldProbe.ItemIDHash, fmt.Errorf("injected corrupt cold index: %w", queueengine.ErrColdIndexCorrupt))
 	require.Error(t, qh.qs.FlushPendingReplicatedContext(ctx))
 	require.Error(t, qh.qs.UnhealthyError())
 	emit("ApplyFatalError", nil)
@@ -5167,10 +5177,10 @@ func recordShardApplyQueueFatalResetXFail(t *testing.T, kind queueBackendKind, s
 	require.NoError(t, err)
 	emit("CheckpointComplete", nil)
 
-	fatalResetGateHash := stqueue.HashItemID([]byte("fatal-r-2"))
-	qh.coldIdx.setGetItemErrFor(fatalResetGateHash, queueengine.ErrColdIndexDraining)
+	coldProbe := queueTraceColdProbe(qh.clk.NowMS())
+	qh.coldIdx.setBatchReadErrFor(coldProbe.ItemIDHash, queueengine.ErrColdIndexDraining)
 	rec2 := makeQueueMultiMutationRecord(qh.shardID, 1, 2, rec1.PrefixHash, []queueengine.Mutation{
-		{Op: queueengine.OpMutateItemByID, ItemIDHash: fatalResetGateHash, MutateDelete: true, NowMS: qh.clk.NowMS()},
+		coldProbe,
 		{Op: queueengine.OpEnqueue, Pointer: qh.ptr, ItemIDHash: stqueue.HashItemID([]byte(queueConformItemID(2, 2))), ItemID: []byte(queueConformItemID(2, 2)), GroupID: qh.gid, AtMS: farFuture, NowMS: qh.clk.NowMS(), Payload: kvConformValBytes(2, 1)},
 	})
 	emit("ReserveBudget", func(s *shardApplySample) { s.pendingReserve = true })
@@ -5181,7 +5191,7 @@ func recordShardApplyQueueFatalResetXFail(t *testing.T, kind queueBackendKind, s
 	qh.qs.SetCommittedLSN(2)
 	emit("EnvAdvanceCommit", nil)
 
-	qh.coldIdx.setGetItemErrFor(fatalResetGateHash, fmt.Errorf("injected corrupt cold index: %w", queueengine.ErrColdIndexCorrupt))
+	qh.coldIdx.setBatchReadErrFor(coldProbe.ItemIDHash, fmt.Errorf("injected corrupt cold index: %w", queueengine.ErrColdIndexCorrupt))
 	require.Error(t, qh.qs.FlushPendingReplicatedContext(ctx))
 	emit("ApplyFatalError", nil)
 

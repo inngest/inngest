@@ -44,7 +44,7 @@ The State Store separates **control-plane metadata** from **data-plane replicati
 
 1. **Isolate KV pools from Run/Idem and Queue pools** (`--shard-kinds=kv` vs `--shard-kinds=run,idem` / `queue`). Sharing a node-wide WAL with multi-MiB KV writes degrades `IdemClaim` / `Run` write `P99` latency by >1,000× under heavy large-value traffic, and Pebble compaction across colocated KV/Idem/Queue-index DBs competes heavily for CPU (~21%) and heap headroom.
 2. **Keep the production default of `--wal-delay=1ms`.** Primaries group concurrent writes before syncing the WAL.  Followers flush replicated batches immediately.  Setting `0s` forces immediate batch syncs and can saturate NVMe under load.  Both settings keep WAL sync enabled.
-3. **One process per NVMe drive on multi-NVMe hosts.** Each process uses one shared WAL; on `i8g.16xlarge` (4× 3.75 TB NVMe), run 4 processes with distinct `--data-dir`, `--bind-addr`, `--raft-addr`, and `--http-addr` to scale throughput ~3.8–3.9×.
+3. **One process per NVMe drive on multi-NVMe hosts.** Each process defaults to one WAL stripe.  On `i8g.16xlarge` (4× 3.75 TB NVMe), run 4 processes with distinct `--data-dir`, `--bind-addr`, `--raft-addr`, and `--http-addr` to scale throughput ~3.8–3.9×.
 
 ---
 
@@ -150,6 +150,7 @@ All CLI flags accept `STATE_STORE_<UPPER_SNAKE>` environment variables (`cmd/sta
 | **Shard Pool** | `--shard-kinds`, `--shards`, `--idem-shards`, `--kv-shards`, `--queue-shards` | `16R / 4I / 0KV / 0Q` | Isolate pools: `--shard-kinds=run,idem` (`12–48` Run + `12–48` Idem) vs `--shard-kinds=kv` (`12–24` KV) |
 | **Security** | `--auth-token-file`, `--accepted-auth-tokens-file`, `--debug-auth-token-file`, `--tls-cert`, `--tls-key`, `--tls-ca`, `--tls-mtls` | disabled | Always enable TLS/mTLS + `--auth-token-file` in prod (use `--accepted-auth-tokens-file` for zero-downtime token rotation). When cluster auth is enabled without `--debug-auth-token-file`, plain-HTTP `/debug/*` fails closed (`403`); use `inngest statestore debug` over TLS RPC or configure a distinct `--debug-auth-token-file` for loopback-only plain-HTTP `/debug/*` (or configure `HTTPServerTLS`) |
 | **WAL** | `--wal-dir`, `--wal-delay`, `--disable-lz4-wal` | `<data-dir>/wal`, `1ms`, LZ4 enabled (`64 MiB` segs) | Keep `--wal-delay=1ms` and LZ4 enabled.  With `WALKeepReplayBytes=0`, reclaim runs every `30s` and on startup. |
+| **WAL stripes** | `--wal-stripes` or `STATE_STORE_WAL_STRIPES` | `1` | Choose 1–16 stripes on a new WAL directory.  For multiple stripes, `wal-stripes` in that directory records the shard bindings.  Reuse the same count on restart.  A mismatch stops startup.  All stripes share disk headroom and the node's pending byte limit. |
 | **A1 Stuck Fence** | `StuckFenceEscalateAfter`, `StuckFenceEscalateBytes` | `10m` / `clamp(10% free, 2 GiB, 16 GiB)` | Time trigger checks primary liveness (within `LeaseTTL`); byte trigger escalates regardless of primary reachability to prevent node-wide ENOSPC (`1m` min fence on `InSync` peers) |
 | **Run Engine** | `--run-index-budget-bytes`, `--run-arena-bytes`, `--run-flush-age`, `--run-high-watermark`, `--key-ttl` | `40% RAM` / `512 MiB` / `300s` / `0.75` / `24h` | Rely on 40% auto-budget in sized containers; monitor soft pressure (`85%`) |
 | **Pebble compactions** | `--pebble-max-concurrent-compactions` | `4` per node | KV, Idem and Queue ColdIndex share the slots.  Zero selects the default.  Pebble schedules flushes, downloads and delete-only compactions separately. |
@@ -264,7 +265,10 @@ The two live age gauges sum the latest completed scan from each open primary.  A
 | `inngest_statestore_wal_bytes_written_total` | Counter (`By`) | `kind` | `raw` (uncompressed) vs `disk` (post-LZ4) — tracks compression ratio & write amplification |
 | `inngest_statestore_wal_batches_total` | Counter | `compression` | `lz4` vs `raw` group-commit batches |
 | `inngest_statestore_wal_fsync_duration` | Histogram (`us`) | — | NVMe `Fdatasync` latency; healthy Nitro NVMe `< 500–2000 us` |
-| `inngest_statestore_wal_halted` | Gauge | — | **Must be `0`**; `1` = `fsyncgate` latched on fatal WAL I/O error |
+| `inngest_statestore_wal_halted` | Gauge | — | `1` if any stripe has halted.  Check `halted_wal_stripes` on `/health`. |
+| `inngest_statestore_wal_stripe_{halted,pending_bytes,fsync_max_us}` | Gauge | `stripe` | Per-stripe halt flag, pending bytes and maximum sync duration in the last reporting interval.  A single stripe has label `stripe="0"`. |
+| `inngest_statestore_wal_stripe_fsync_total` | Counter | `stripe`, `upper_us` | Each sync increments one duration bucket.  Sum the rates across buckets for syncs per second.  The last bucket uses `+Inf`. |
+| `inngest_statestore_wal_stripe_{records,batches,raw_bytes,disk_bytes}_total` | Counter | `stripe` | Compare rates by stripe to detect skew.  Node totals already include these writes. |
 | `inngest_statestore_wal_errors_total` | Counter | `op` | **Must be `0`** (`fsync`, `write`, `rotate`, `checkpoint`, `reclaim`, `forget`) |
 | `inngest_statestore_wal_reclaims_total` | Counter | `result` | Periodic (`30s`) + startup reclaim passes; `err` should be `0` |
 | `inngest_statestore_wal_reclaimed_segments_total` | Counter | — | Monotonically rising under write traffic (`731–32k` in soaks) |
@@ -482,7 +486,7 @@ Watch saturation signals in order so on-call scales out before shedding begins:
 
 | Alert Name | PromQL Expression | For | Impact & Runbook |
 |---|---|---|---|
-| **StateStoreWALHalted** | `max(inngest_statestore_wal_halted) > 0` | `0m` | Fatal NVMe WAL error; node halted → **[RB-8](#rb-8-fatal-storage-halt-wal_halted--cold_halted)** |
+| **StateStoreWALHalted** | `max(inngest_statestore_wal_halted) > 0` | `0m` | Fatal WAL error on one or more stripes.  See **[RB-8](#rb-8-fatal-storage-halt-wal_halted--cold_halted)** |
 | **StateStoreColdHalted** | `max(inngest_statestore_cold_halted) > 0` | `0m` | Fatal NVMe cold-tier error; node degraded → **[RB-8](#rb-8-fatal-storage-halt-wal_halted--cold_halted)** |
 | **StateStoreShardsWithoutPrimary** | `max(inngest_statestore_raftcoord_leader_shards_without_primary) > 0` | `15s` | Writes & reads failing for affected shards → **[RB-12](#rb-12-total-quorum-loss--disaster-recovery)** |
 | **StateStorePrimariesNotOpen** | `sum(inngest_statestore_primaries_not_open) > 0` | `30s` | Assigned primary unable to open → **[RB-2](#rb-2-empty-disk-node-replacement-on-reused-ip)** / **[RB-12](#rb-12-total-quorum-loss--disaster-recovery)** |
@@ -629,6 +633,8 @@ For a dedicated KV pool, replace `--shard-kinds=run,idem --shards=12 --idem-shar
 
 > **Data-Loss Prevention Rule:** On an `RF = 3` pool, **never overlap node restarts**. Never advance on a fixed timer (`sleep 75s`); two overlapping restarts plus `ProposeTimeoutShrink` / failover can collapse a shard's `InSync` set to `RF = 1` (`shards_single_copy > 0`). If a Spot termination or hardware failure hits that sole surviving `InSync` node before followers finish catchup, committed data on that shard can be stranded (`no_candidate`).
 
+A restarted node waits for its own boot ID in the routing table before it mounts replicas or discards unassigned WAL records.  Use a unique boot ID for each process.  Check the restarted node's `/ready` endpoint and verify replication again.  The first cluster status response can still describe the previous process.
+
 #### Hard Invariants (Must Hold Before Stopping Any Node)
 
 Verify across **every live node** in the pool before initiating a restart (including Node #1):
@@ -754,7 +760,7 @@ Operators should distinguish **healthy typed retryable shedding** (`inngest_stat
 | **KV bulk read cap** | `> 64` concurrent bulk reads/shard | `reason="limit_exceeded"` | Protects KV shard latency from uncached fan-out reads (**[RB-9](#rb-9-kv-overlay-pressure-pebble-stalls--read-shedding)**). |
 | **Catchup write pacing (`A3`)** | Slow follower replay behind primary | Pacing wait `<= 250 ms`/write (max `60s` or 8 stall timeouts) | Smooths primary write `P99.9` temporarily (`100–350 ms`); falls back to unpaced full snapshot on budget expiry (**[RB-6](#rb-6-catchup-pacing-active-a3--tail-overflows)**). |
 | **`RF=1` shrink circuit breaker** | Dropping live slow follower would put `> 10%` of shard kind at `RF=1` (or any drop if `< 10` shards) | `controller: action blocked by circuit breaker` | Intentionally stalls shard writes until follower acks or is stopped/dead (**[RB-4](#rb-4-slow-follower-brownout--degraded-node-triage)**). |
-| **Fatal storage halt** | NVMe EIO / ENOSPC on WAL or Cold | `wal_halted == 1` / `cold_halted == 1`, `/ready = 503` | Latches fail-closed; **do not** clear in place — drain and replace host (**[RB-8](#rb-8-fatal-storage-halt-wal_halted--cold_halted)**). |
+| **Fatal storage halt** | NVMe EIO / ENOSPC on WAL or Cold | `wal_halted == 1` / `cold_halted == 1`.  A partial WAL halt can keep `/ready` at 200. | Latches fail-closed; **do not** clear in place — drain and replace host (**[RB-8](#rb-8-fatal-storage-halt-wal_halted--cold_halted)**). |
 | **Cold reclaim lag** | Eligible nonlive bytes grow while data volume free space falls | Sustained growth can trigger `disk_full` | [Adaptive reclaim](#cold-reclaim-alerts) starts before disk admission closes.  Check age flushes and reduce incoming work if reclaim falls behind. |
 | **Queue bursts** | Sudden fast-workflow `AppendItem` bursts | `engine: slab arena out of memory` | Reserve queue slab headroom and limit caller concurrency. |
 
@@ -894,6 +900,8 @@ Operators should distinguish **healthy typed retryable shedding** (`inngest_stat
 ### RB-8: Fatal Storage Halt (`wal_halted` / `cold_halted`)
 
 **Symptoms:** `inngest_statestore_wal_halted == 1` or `inngest_statestore_cold_halted == 1`, `node_degraded == 1`, `wal_errors_total > 0` or `cold_flushes_total{result="err"} > 0`.
+
+**Check which shards are affected.**  On nodes with multiple WAL stripes, `/debug/status` lists each stripe in `wal_stripes` and `/debug/shards` reports `wal_stripe` and `wal_halted` per shard.  Stripe numbers start at zero.  A partial halt leaves the other stripes in service.  Readiness fails if every assigned shard uses a halted stripe or a remaining shard fails its readiness checks.  A halt on every stripe fails both `/health` and `/ready`.  Disk headroom applies to the whole node.
 
 **Why This Latches:** Both the WAL (`fsyncgate`) and Cold store intentionally halt on fatal I/O errors (e.g., failing NVMe, read-only filesystem remount, ENOSPC) rather than risking silent corruption or un-fsynced acks. **Do not try to un-halt in place.**
 

@@ -14,9 +14,8 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
-// NodeStatus is a read-only operational snapshot of a storage Node, including
-// shard counts by role and kind, shared WAL stats, KV overlay metrics, and
-// TCP transport telemetry when running over tcp.Transport.
+// NodeStatus includes the node totals and each WAL stripe in manifest order.
+// use the shard report for durability because LSNs are local to each shard.
 type NodeStatus struct {
 	NodeID                     string                        `json:"node_id"`
 	Addr                       string                        `json:"addr"`
@@ -42,6 +41,7 @@ type NodeStatus struct {
 	PrimariesByKind            map[string]int                `json:"primaries_by_kind"`
 	FollowersByKind            map[string]int                `json:"followers_by_kind"`
 	WAL                        wal.Stats                     `json:"wal"`
+	WALStripes                 []wal.Stats                   `json:"wal_stripes,omitempty"`
 	WALReclaimErrors           uint64                        `json:"wal_reclaim_errors,omitempty"`
 	LastWALReclaimErr          string                        `json:"last_wal_reclaim_err,omitempty"`
 	LastWALReclaimErrAt        int64                         `json:"last_wal_reclaim_err_at,omitempty"`
@@ -119,6 +119,8 @@ type ShardDebug struct {
 	AppliedLSN                  uint64              `json:"applied_lsn"`
 	CheckpointLSN               uint64              `json:"checkpoint_lsn"`
 	MinActivePinLSN             uint64              `json:"min_active_pin_lsn,omitempty"`
+	WALStripe                   int                 `json:"wal_stripe"`
+	WALHalted                   bool                `json:"wal_halted,omitempty"`
 	WALCoordSafeLSN             uint64              `json:"wal_coord_safe_lsn"`
 	WALRegistered               bool                `json:"wal_registered"`
 	ApplyLagLSN                 uint64              `json:"apply_lag_lsn"`
@@ -372,7 +374,7 @@ func (n *Node) Status() NodeStatus {
 	}
 	var walDiskKnown, dataDiskKnown bool
 	if n.walCoord != nil {
-		out.WALAutoSyncShards = n.walCoord.AutoSyncCount()
+		out.WAL, out.WALStripes, out.WALAutoSyncShards = n.walStats()
 		free, total, diskFull := n.walCoord.DiskSpaceSnapshot()
 		out.DiskFull = diskFull
 		if total > 0 {
@@ -391,9 +393,6 @@ func (n *Node) Status() NodeStatus {
 			out.DataDiskFreeBytes = dataVol.FreeBytes
 			out.DataDiskTotalBytes = dataVol.TotalBytes
 			out.DataDiskFull = dataVol.DiskFull
-		}
-		if w := n.walCoord.WAL(); w != nil {
-			out.WAL = w.Stats()
 		}
 	}
 	if (!dataDiskKnown || out.DiskTotalBytes == 0) && n.cfg.DataDir != "" {
@@ -488,8 +487,14 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 			sd.WALRegistered = rt.WALRegistered()
 		}
 	}
-	if n.walCoord != nil {
-		sd.WALCoordSafeLSN, _ = n.walCoord.EffectiveSafeLSN(ms.shardID)
+	if coord := n.WALCoordinatorForShard(ms.shardID); coord != nil {
+		sd.WALCoordSafeLSN, _ = coord.EffectiveSafeLSN(ms.shardID)
+		if n.walLayout != nil {
+			sd.WALStripe = n.walLayout.Stripe(ms.shardID)
+		}
+		if w := coord.WAL(); w != nil {
+			sd.WALHalted = w.Halted()
+		}
 	}
 	if ms.catchupWarn != nil {
 		sd.CatchupConsecutiveErrs, sd.LastCatchupErr, sd.LastCatchupErrAt = ms.catchupWarn.Snapshot()
@@ -644,10 +649,8 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		sd.KVPebbleL0StalledBatches = hs.Pebble.L0StalledBatches
 		sd.KVPebbleL0StallUS = hs.Pebble.L0StallUS
 		sd.KVPebbleLastBgErr = hs.Pebble.LastBgErr
-		if n.walCoord != nil && n.walCoord.WAL() != nil {
-			if wc := n.walCoord.WAL().CommittedLSN(ms.shardID); wc > sd.CommittedLSN {
-				sd.CommittedLSN = wc
-			}
+		if w := n.shardWAL(ms.shardID); w != nil {
+			sd.CommittedLSN = max(sd.CommittedLSN, w.CommittedLSN(ms.shardID))
 		}
 	}
 	if ms.idem != nil {
@@ -749,4 +752,64 @@ func (n *Node) TopKWithMode(opts topk.TopKOptions, shardID int, primariesOnly bo
 		snaps = append(snaps, ms.topk.Snapshot(now, opts))
 	}
 	return topk.MergeTopK(snaps, opts), len(snaps), nil
+}
+
+// walStats reads each stripe once so the node totals match the stripe reports.
+// the node gauge shows the slowest of the last syncs on each stripe.
+func (n *Node) walStats() (total wal.Stats, stripes []wal.Stats, autoSync int) {
+	coords := n.walCoordinators()
+	if len(coords) > 1 {
+		stripes = make([]wal.Stats, len(coords))
+	}
+	for i, coord := range coords {
+		autoSync += coord.AutoSyncCount()
+		w := coord.WAL()
+		if w == nil {
+			continue
+		}
+		st := w.Stats()
+		if len(coords) == 1 {
+			return st, nil, autoSync
+		}
+		stripes[i] = st
+		total.Segments += st.Segments
+		total.ActiveSegments += st.ActiveSegments
+		total.SealedSegments += st.SealedSegments
+		total.PinnedSegments += st.PinnedSegments
+		if total.ReclaimBlockedBy.Reason == "" {
+			total.ReclaimBlockedBy = st.ReclaimBlockedBy
+		}
+		total.SealedMaxLSN = max(total.SealedMaxLSN, st.SealedMaxLSN)
+		total.DurableLSN = max(total.DurableLSN, st.DurableLSN)
+		total.StagedLSN = max(total.StagedLSN, st.StagedLSN)
+		if st.OldestRetainedLSN > 0 && (total.OldestRetainedLSN == 0 || st.OldestRetainedLSN < total.OldestRetainedLSN) {
+			total.OldestRetainedLSN = st.OldestRetainedLSN
+		}
+		total.PendingRecords += st.PendingRecords
+		total.PendingBytes += st.PendingBytes
+		total.BatchesWritten += st.BatchesWritten
+		total.LZ4Batches += st.LZ4Batches
+		total.RawBatches += st.RawBatches
+		total.RecordsWritten += st.RecordsWritten
+		total.RawBytesWritten += st.RawBytesWritten
+		total.DiskBytesWritten += st.DiskBytesWritten
+		total.CurrentDiskBytes += st.CurrentDiskBytes
+		total.ReclaimedSegments += st.ReclaimedSegments
+		for j, v := range st.FsyncDurationBuckets {
+			total.FsyncDurationBuckets[j] += v
+		}
+		total.LastFsyncUS = max(total.LastFsyncUS, st.LastFsyncUS)
+		total.MaxFsyncUS = max(total.MaxFsyncUS, st.MaxFsyncUS)
+		if st.Halted && !total.Halted {
+			total.Halted = true
+			total.HaltErr = fmt.Sprintf("stripe %d: %s", i, st.HaltErr)
+		}
+		total.FsyncErrors += st.FsyncErrors
+		total.WriteErrors += st.WriteErrors
+		total.RotateErrors += st.RotateErrors
+		total.CheckpointErrors += st.CheckpointErrors
+		total.ReclaimErrors += st.ReclaimErrors
+		total.ForgetErrors += st.ForgetErrors
+	}
+	return total, stripes, autoSync
 }

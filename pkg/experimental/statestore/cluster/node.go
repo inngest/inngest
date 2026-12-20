@@ -205,6 +205,9 @@ type NodeConfig struct {
 	Controller  *Controller
 	Transport   RPCTransport
 
+	// WALStripes sets the layout for a new WAL directory.  zero and one
+	// use the original files.  a restart must use the same layout.
+	WALStripes         int
 	WALSegmentBytes    int64
 	WALDelay           time.Duration
 	WALKeepReplayBytes int64
@@ -643,25 +646,25 @@ var (
 )
 
 type mountedShard struct {
-	shardID            uint32
-	kind               ShardKind
-	eng                *engine.Engine
-	idem               *IdemStore
-	idemPebble         bool
-	kv                 *KVShard
-	kvPebble           bool
-	kvBulkReadSem      chan struct{}
+	shardID             uint32
+	kind                ShardKind
+	eng                 *engine.Engine
+	idem                *IdemStore
+	idemPebble          bool
+	kv                  *KVShard
+	kvPebble            bool
+	kvBulkReadSem       chan struct{}
 	queue               *QueueShard
 	queuePebble         bool
 	queueRotateTrigger  func(nowMS, lookaheadMS int64)
 	queueHasMatPending  func() bool
 	checkPrimaryWriteFn func() error
 	store               shardStore
-	snap               FileSnapshotStore
-	reclaimer          *DeferredReclaimer
-	replica            *Replica
-	catchupFS          sys.FileStore
-	topk               *topk.Tracker
+	snap                FileSnapshotStore
+	reclaimer           *DeferredReclaimer
+	replica             *Replica
+	catchupFS           sys.FileStore
+	topk                *topk.Tracker
 
 	// Guarded by Node.reconcileMu; tracks last observed primary ISR for metric deltas.
 	lastInSyncInit bool
@@ -777,6 +780,8 @@ type Node struct {
 	coord          Coordinator
 	transport      RPCTransport
 	walCoord       *wal.NodeWALCoordinator
+	walCoords      []*wal.NodeWALCoordinator
+	walLayout      *wal.StripeLayout
 	catchupLimiter *wal.DrainLimiter
 	runIndexBudget *engine.RunIndexBudget
 	replByteBudget *ReplByteBudget
@@ -923,6 +928,14 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	if cfg.ReplNodeByteBudgetBytes < 0 {
 		return nil, fmt.Errorf("cluster: NodeConfig.ReplNodeByteBudgetBytes must be >= 0 (got %d): %w", cfg.ReplNodeByteBudgetBytes, statestore.ErrInvalidArg)
 	}
+	if cfg.WALStripes < 0 || cfg.WALStripes > MaxWALStripes {
+		return nil, fmt.Errorf("cluster: invalid WAL stripe count %d: %w", cfg.WALStripes, statestore.ErrInvalidArg)
+	}
+
+	pureInMemory := cfg.InMemory && cfg.WALFS == nil && cfg.WALDir == "" && cfg.DataDir == ""
+	if pureInMemory && cfg.WALStripes > 1 {
+		return nil, errors.New("cluster: WAL stripes require persistent storage")
+	}
 	if err := cfg.validateRunConfig(); err != nil {
 		return nil, err
 	}
@@ -949,7 +962,8 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 
 	var walCoord *wal.NodeWALCoordinator
-	pureInMemory := cfg.InMemory && cfg.WALFS == nil && cfg.WALDir == "" && cfg.DataDir == ""
+	var coords []*wal.NodeWALCoordinator
+	var layout *wal.StripeLayout
 	if !pureInMemory {
 		walFS := cfg.WALFS
 		if walFS == nil {
@@ -979,11 +993,17 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		if cfg.WALDelay > 0 {
 			walOpts = append(walOpts, wal.WithWALDelay(cfg.WALDelay))
 		}
-		w, err := wal.Open(walFS, walOpts...)
+		var logs []*wal.WAL
+		var err error
+		logs, layout, err = wal.OpenStripes(walFS, max(1, cfg.WALStripes), walOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("cluster: open node wal: %w", err)
 		}
-		walCoord = wal.NewNodeWALCoordinator(w, cfg.Clock)
+		for _, w := range logs {
+			coords = append(coords, wal.NewNodeWALCoordinator(w, cfg.Clock))
+		}
+		wal.ShareNodeAdmission(coords)
+		walCoord = coords[0]
 		if cfg.WALMaxPendingBytes > 0 {
 			walCoord.SetMaxWALPendingBytes(cfg.WALMaxPendingBytes)
 		} else {
@@ -1017,6 +1037,8 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		coord:                cfg.Coordinator,
 		transport:            cfg.Transport,
 		walCoord:             walCoord,
+		walCoords:            coords,
+		walLayout:            layout,
 		catchupLimiter:       catchupLimiter,
 		runCatchupSem:        make(chan struct{}, cfg.MaxConcurrentCatchups),
 		nonRunCatchupSem:     make(chan struct{}, cfg.MaxConcurrentCatchups),
@@ -1083,8 +1105,15 @@ func (n *Node) log() *slog.Logger {
 	return defaultLogger(n.logger)
 }
 
-// WALCoordinator returns the node's shared WAL coordinator.
+// WALCoordinator returns the first stripe.  use WALCoordinatorForShard for shard operations.
 func (n *Node) WALCoordinator() *wal.NodeWALCoordinator { return n.walCoord }
+
+func (n *Node) shardWAL(id uint32) *wal.WAL {
+	if c := n.WALCoordinatorForShard(id); c != nil {
+		return c.WAL()
+	}
+	return nil
+}
 
 // RunIndexBudget returns the node-wide shared RunIndexBudget, or nil when no
 // RunIndex byte budget is configured.
@@ -1254,10 +1283,16 @@ func (n *Node) Start(ctx context.Context) error {
 	return nil
 }
 
-// WALHalted reports whether the node's shared WAL has halted due to a fatal
-// durability I/O error. Lock-free.
+// WALHalted reports a failure on any stripe.  shard admission checks only its own WAL.
 func (n *Node) WALHalted() bool {
-	return n != nil && n.walCoord != nil && n.walCoord.WAL() != nil && n.walCoord.WAL().Halted()
+	if n != nil {
+		for _, c := range n.walCoordinators() {
+			if w := c.WAL(); w != nil && w.Halted() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // DiskFull reports whether the node's disk-full admission latch is tripped on
@@ -2150,15 +2185,16 @@ func (n *Node) walFastReclaimThresholdBytes() int64 {
 }
 
 func (n *Node) walAboveFastReclaimThreshold() bool {
-	if n.walCoord == nil {
-		return false
+	var bytes int64
+	sealed := false
+	for _, coord := range n.walCoordinators() {
+		if w := coord.WAL(); w != nil {
+			st := w.Stats()
+			bytes = satAddInt64(bytes, st.CurrentDiskBytes)
+			sealed = sealed || st.SealedSegments > 0
+		}
 	}
-	w := n.walCoord.WAL()
-	if w == nil {
-		return false
-	}
-	wst := w.Stats()
-	return wst.SealedSegments > 0 && wst.CurrentDiskBytes >= n.walFastReclaimThresholdBytes()
+	return sealed && bytes >= n.walFastReclaimThresholdBytes()
 }
 
 // syncRunWALBudgets uses the WAL volume for checkpoint limits and the
@@ -2169,7 +2205,7 @@ func (n *Node) syncRunWALBudgets() {
 	}
 	n.runWALBudgetMu.Lock()
 	defer n.runWALBudgetMu.Unlock()
-	wm := n.walSoftWatermarkBytes()
+	wm := n.stripeCheckpointBudget()
 	snap := n.replicasSnap.Load()
 	if snap == nil {
 		return
@@ -2230,35 +2266,29 @@ func shouldKickRunWALBudget(ms *mountedShard, wst wal.Stats) bool {
 }
 
 func (n *Node) kickWALBudgetRunShardsIfOverWatermark() {
-	if n.walCoord == nil {
-		return
-	}
-	w := n.walCoord.WAL()
-	if w == nil {
-		return
-	}
-	wst := w.Stats()
 	snap := n.replicasSnap.Load()
 	if snap == nil {
 		return
 	}
-	// Prioritize the exact Run shard reported as blocking the oldest sealed
-	// segment, then kick any other eligible mounted Run shard whose checkpoint
-	// still lags behind its excess sealed WAL segments so lagging shards drain
-	// in parallel.
-	kicked := make(map[uint32]struct{})
-	if b := wst.ReclaimBlockedBy; b.Reason == "floor" && b.ShardID != 0 {
-		if ms := (*snap)[b.ShardID]; shouldKickRunWALBudget(ms, wst) {
-			ms.eng.KickWALBudgetFlush()
-			kicked[b.ShardID] = struct{}{}
-		}
-	}
-	for sid, ms := range *snap {
-		if _, already := kicked[sid]; already {
+	for _, coord := range n.walCoordinators() {
+		w := coord.WAL()
+		if w == nil || w.Halted() {
 			continue
 		}
-		if shouldKickRunWALBudget(ms, wst) {
-			ms.eng.KickWALBudgetFlush()
+		wst := w.Stats()
+		blocker := wst.ReclaimBlockedBy
+		if blocker.Reason == "floor" {
+			if ms := (*snap)[blocker.ShardID]; shouldKickRunWALBudget(ms, wst) {
+				ms.eng.KickWALBudgetFlush()
+			}
+		}
+		for sid, ms := range *snap {
+			if ms.eng == nil || (blocker.Reason == "floor" && sid == blocker.ShardID) || n.WALCoordinatorForShard(sid) != coord {
+				continue
+			}
+			if shouldKickRunWALBudget(ms, wst) {
+				ms.eng.KickWALBudgetFlush()
+			}
 		}
 	}
 }
@@ -2281,14 +2311,16 @@ func (n *Node) reclaimSharedWALFast() (int, error) {
 	if n.walCoord == nil || n.isClosed() {
 		return 0, nil
 	}
-	w := n.walCoord.WAL()
-	if w == nil {
-		return 0, nil
-	}
-	blocker := w.ReclaimBlockedBy()
 	targets := n.walUnpinnedShards.TakeDirty(nil)
-	if blocker.Reason == "floor" && !slices.Contains(targets, blocker.ShardID) {
-		targets = append(targets, blocker.ShardID)
+	var blockers [MaxWALStripes]wal.ReclaimBlocker
+	for i, c := range n.walCoordinators() {
+		if w := c.WAL(); w != nil {
+			b := w.ReclaimBlockedBy()
+			blockers[i] = b
+			if b.Reason == "floor" && !slices.Contains(targets, b.ShardID) {
+				targets = append(targets, b.ShardID)
+			}
+		}
 	}
 	var replicas []*mountedShard
 	if snap := n.replicasSnap.Load(); snap != nil {
@@ -2302,8 +2334,15 @@ func (n *Node) reclaimSharedWALFast() (int, error) {
 	reclaimed, err := n.reclaimWALShards(replicas, true)
 	// several shards can block one segment.  keep the fast interval
 	// when the next shard takes its turn before any file is removed.
-	if next := w.ReclaimBlockedBy(); reclaimed == 0 && next.Reason == "floor" && next != blocker {
-		n.fastReclaimResetBackoff.Store(true)
+	if reclaimed == 0 {
+		for i, c := range n.walCoordinators() {
+			if w := c.WAL(); w != nil {
+				if next := w.ReclaimBlockedBy(); next.Reason == "floor" && next != blockers[i] {
+					n.fastReclaimResetBackoff.Store(true)
+					break
+				}
+			}
+		}
 	}
 	return reclaimed, err
 }
@@ -2355,7 +2394,7 @@ func (n *Node) isShardPinningWALAbove(shardID uint32, safeLSN uint64, byteCap in
 	if n.walCoord == nil || byteCap <= 0 {
 		return false
 	}
-	w := n.walCoord.WAL()
+	w := n.shardWAL(shardID)
 	if w == nil {
 		return false
 	}
@@ -2459,7 +2498,7 @@ func (n *Node) assessFencedShard(
 		n.resetFencedTracking(ms)
 		return fencedShardAssessment{}
 	}
-	safeLSN, registered := n.walCoord.EffectiveSafeLSN(ms.shardID)
+	safeLSN, registered := n.WALCoordinatorForShard(ms.shardID).EffectiveSafeLSN(ms.shardID)
 	esc, ok := store.(stuckFencedEscalatableStore)
 	if !registered || ms.replica.storeNeedsCatchup() || (ok && esc.NeedsCatchup()) {
 		// a snapshot retry removes the shard from the WAL during install.
@@ -2545,7 +2584,7 @@ func (n *Node) fenceTriggerCurrentLocked(ms *mountedShard, st fencedShardAssessm
 	if store == nil || !store.IsFenced() {
 		return false
 	}
-	safeLSN, registered := n.walCoord.EffectiveSafeLSN(ms.shardID)
+	safeLSN, registered := n.WALCoordinatorForShard(ms.shardID).EffectiveSafeLSN(ms.shardID)
 	if !registered {
 		return false
 	}
@@ -2599,7 +2638,7 @@ func (n *Node) fencedEscalationTarget(ms *mountedShard, st fencedShardAssessment
 	// a silent primary can leave this follower as the only election candidate.
 	// a full WAL disk stops all shards, so the byte limit still applies.
 	if st.triggerReason == "bytes" {
-		safeLSN, registered := n.walCoord.EffectiveSafeLSN(ms.shardID)
+		safeLSN, registered := n.WALCoordinatorForShard(ms.shardID).EffectiveSafeLSN(ms.shardID)
 		if !registered || !n.isShardPinningWALAbove(ms.shardID, safeLSN, st.byteCap) {
 			return ShardRow{}, nil
 		}
@@ -2832,7 +2871,7 @@ func (n *Node) prioritizeWALBlockers(replicas []*mountedShard, blocker wal.Recla
 		return 0
 	}
 	replicas[0], replicas[first] = replicas[first], replicas[0]
-	limits := n.walCoord.WAL().ReclaimLimits(blocker.SegmentID)
+	limits := n.shardWAL(blocker.ShardID).ReclaimLimits(blocker.SegmentID)
 	end := 1
 	for i := 1; i < len(replicas); i++ {
 		id := replicas[i].shardID
@@ -2840,7 +2879,7 @@ func (n *Node) prioritizeWALBlockers(replicas []*mountedShard, blocker wal.Recla
 		if !ok {
 			continue
 		}
-		if safe, registered := n.walCoord.EffectiveSafeLSN(id); registered && safe <= limit {
+		if safe, registered := n.WALCoordinatorForShard(id).EffectiveSafeLSN(id); registered && safe <= limit {
 			replicas[end], replicas[i] = replicas[i], replicas[end]
 			end++
 		}
@@ -2848,12 +2887,8 @@ func (n *Node) prioritizeWALBlockers(replicas []*mountedShard, blocker wal.Recla
 	return end
 }
 
-func (n *Node) reclaimWALShards(replicas []*mountedShard, fast bool) (int, error) {
-	parentCtx := n.nodeCtx
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	w := n.walCoord.WAL()
+func (n *Node) reclaimStripe(parentCtx context.Context, coord *wal.NodeWALCoordinator, replicas []*mountedShard, fast bool) (int, error) {
+	w := coord.WAL()
 	if w == nil {
 		return 0, nil
 	}
@@ -2863,7 +2898,7 @@ func (n *Node) reclaimWALShards(replicas []*mountedShard, fast bool) (int, error
 	var firstErr error
 	var reclaimed int
 	reclaim := func() error {
-		count, err := n.walCoord.Reclaim(n.cfg.WALKeepReplayBytes)
+		count, err := coord.Reclaim(n.stripeReplayBytes())
 		reclaimed += count
 		if err != nil && firstErr == nil {
 			firstErr = err
@@ -2896,7 +2931,7 @@ func (n *Node) reclaimWALShards(replicas []*mountedShard, fast bool) (int, error
 		case contextReclaimableStore:
 			shardErr = n.reclaimShardWAL(parentCtx, s)
 		case replayReclaimableStore:
-			_, shardErr = s.ReclaimWAL(n.cfg.WALKeepReplayBytes)
+			_, shardErr = s.ReclaimWAL(n.stripeReplayBytes())
 		case reclaimableStore:
 			shardErr = s.ReclaimWAL()
 		}
@@ -2937,7 +2972,7 @@ func (n *Node) reclaimWALShards(replicas []*mountedShard, fast bool) (int, error
 		}
 		ready := false
 		if i+1 == groupEnd {
-			safe, registered := n.walCoord.EffectiveSafeLSN(blocker.ShardID)
+			safe, registered := coord.EffectiveSafeLSN(blocker.ShardID)
 			ready = registered && safe > blocker.MaxLSN
 		}
 		// release the first group immediately.  batch later groups by
@@ -2952,12 +2987,20 @@ func (n *Node) reclaimWALShards(replicas []*mountedShard, fast bool) (int, error
 			lastReclaim, _ = n.clockTimes()
 		}
 	}
+	reclaim()
+	return reclaimed, firstErr
+}
+
+func (n *Node) reclaimWALShards(replicas []*mountedShard, fast bool) (int, error) {
+	parentCtx := n.nodeCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	reclaimed, firstErr := n.reclaimStripes(parentCtx, replicas, fast)
 	if !fast {
 		n.evaluateFencedWALPinning(replicas)
 	}
-	if reclaim() == nil {
-		n.kickWALBudgetRunShardsIfOverWatermark()
-	}
+	n.kickWALBudgetRunShardsIfOverWatermark()
 	if fast && firstErr == nil {
 		if n.walReclaimWarn != nil {
 			if recovered, prevConsec, suppressed := n.walReclaimWarn.Succeed(); recovered {
@@ -3286,7 +3329,7 @@ func (n *Node) ReconcileTable(ctx context.Context, tbl *Table) error {
 }
 
 func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool) error {
-	if tbl == nil {
+	if tbl == nil || (tbl.Version == 0 && n.coord != nil) {
 		return nil
 	}
 
@@ -3313,6 +3356,15 @@ func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool
 		tbl = curTbl
 	} else if curTbl == nil || tbl.Version >= curTbl.Version {
 		n.advanceTable(tbl, true)
+	}
+	// a table from before this node joined can discard WAL files needed
+	// for recovery.  wait for this process's registration before mounting.
+	// after a partial mount, later tables must still revoke old primaries.
+	if n.coord != nil && n.reconciledVer == 0 && len(n.replicas) == 0 {
+		if row, ok := tbl.Node(n.cfg.NodeID); !ok || row.Removed || row.BootID != n.cfg.BootID {
+			n.mu.Unlock()
+			return nil
+		}
 	}
 	leaderNowMS := n.lastLeaderNowMS
 	existing := make(map[uint32]*mountedShard, len(n.replicas))
@@ -3994,6 +4046,12 @@ func (n *Node) mountShardsParallel(toMount []ShardRow) (mounted map[uint32]*moun
 // validates the memory budgets of sr before it calls openShardForMount,
 // because openShardFS creates the shard directories on disk.
 func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmPreReserved func()) (*mountedShard, error) {
+	if n.walLayout != nil {
+		if err := n.walLayout.Bind(sr.ShardID); err != nil {
+			return nil, fmt.Errorf("cluster: bind WAL for shard %d: %w", sr.ShardID, err)
+		}
+	}
+	coord := n.WALCoordinatorForShard(sr.ShardID)
 	coldFS, _, catchupFS, err := n.openShardFS(sr.ShardID, sr.Kind)
 	if err != nil {
 		return nil, err
@@ -4028,7 +4086,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		BootID:           n.cfg.BootID,
 		SelfAddr:         n.cfg.Addr,
 		Clock:            n.clock,
-		WALCoord:         n.walCoord,
+		WALCoord:         coord,
 		Coordinator:      n.coord,
 		ProposeFunc:      n.proposeForward,
 		LeaderShrinkFunc: n.forwardLeaderTimeoutShrink,
@@ -4100,7 +4158,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 				)
 			}
 		}
-		if (coldFS != nil || n.walCoord != nil) && n.cfg.RunMaintInterval == 0 {
+		if (coldFS != nil || coord != nil) && n.cfg.RunMaintInterval == 0 {
 			opts = append(opts,
 				engine.WithBackgroundMaintenance(DefaultRunMaintInterval),
 				engine.WithMaintenanceErrorHandler(maintErrHandler),
@@ -4126,7 +4184,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		}
 		if n.cfg.RunMaintInterval < 0 {
 			opts = append(opts, engine.WithBackgroundMaintenance(0))
-		} else if (coldFS != nil || n.walCoord != nil) && n.cfg.RunMaintInterval > 0 {
+		} else if (coldFS != nil || coord != nil) && n.cfg.RunMaintInterval > 0 {
 			opts = append(opts,
 				engine.WithBackgroundMaintenance(n.cfg.RunMaintInterval),
 				engine.WithMaintenanceErrorHandler(maintErrHandler),
@@ -4148,9 +4206,9 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 				opts = append(opts, engine.WithPreReservedRunIndexBytes(preReservedRunBytes, disarmPreReserved))
 			}
 		}
-		if n.walCoord != nil {
+		if coord != nil {
 			opts = append(opts,
-				engine.WithSharedWAL(n.walCoord),
+				engine.WithSharedWAL(coord),
 				engine.WithOnWALCheckpointAdvance(n.onRunCheckpointAdvance),
 			)
 		}
@@ -4162,8 +4220,8 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		if err != nil {
 			return nil, fmt.Errorf("cluster: open engine shard %d: %w", sr.ShardID, err)
 		}
-		if n.walCoord != nil && !eng.HasCustomWALCheckpointBudget() {
-			eng.SetWALCheckpointBudget(n.walSoftWatermarkBytes())
+		if coord != nil && !eng.HasCustomWALCheckpointBudget() {
+			eng.SetWALCheckpointBudget(n.stripeCheckpointBudget())
 		}
 		ms.eng = eng
 		ms.store = eng
@@ -4177,7 +4235,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 			ShardID:        sr.ShardID,
 			Clock:          n.clock,
 			Logger:         n.logger,
-			WALCoord:       n.walCoord,
+			WALCoord:       coord,
 			DirtySet:       &n.runtimeDirty,
 			SnapFS:         coldFS,
 			DefaultTTL:     n.cfg.KeyTTL,
@@ -4236,8 +4294,8 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 			rep.follower.SetEmptyDiskNeedsCatchup()
 		}
 	}
-	if n.walCoord != nil {
-		n.walCoord.SetShardAutoSync(sr.ShardID, len(sr.InSync) <= 1)
+	if coord != nil {
+		coord.SetShardAutoSync(sr.ShardID, len(sr.InSync) <= 1)
 	}
 	if tail := rep.Tail(); tail != nil {
 		tail.SetShardMeta(sr.ShardID, sr.Kind)
@@ -4248,6 +4306,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 }
 
 func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
+	coord := n.WALCoordinatorForShard(ms.shardID)
 	n.mu.Lock()
 	delete(n.replicas, ms.shardID)
 	delete(n.nonRuntimeShards, ms.shardID)
@@ -4296,8 +4355,8 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	if ms.idem == nil {
 		_ = ms.closeStore()
 	}
-	if forgetWAL && n.walCoord != nil {
-		if w := n.walCoord.WAL(); w != nil {
+	if forgetWAL && coord != nil {
+		if w := coord.WAL(); w != nil {
 			// The RecShardReset must be durable before idem.snap is removed.
 			// If idem.snap goes first, a restart replays only the WAL tail and
 			// loses the keys in idem.snap. On an error the files stay as they
@@ -4321,8 +4380,8 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 		}
 		_ = ms.idem.Close()
 	}
-	if forgetWAL && n.walCoord != nil {
-		n.walCoord.ForgetShard(ms.shardID)
+	if forgetWAL && coord != nil {
+		coord.ForgetShard(ms.shardID)
 	}
 }
 
@@ -4331,34 +4390,33 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 // shards removed while this node was down (or after an unmount failure) do not
 // pin sealed shared-WAL segments forever.
 func (n *Node) forgetOrphanWALShards(assignedSet map[uint32]ShardRow) {
-	if n.walCoord == nil {
-		return
-	}
-	w := n.walCoord.WAL()
-	if w == nil {
-		return
-	}
-	for shardID := range w.AllShardStates() {
-		if _, assigned := assignedSet[shardID]; assigned {
+	for _, coord := range n.walCoordinators() {
+		w := coord.WAL()
+		if w == nil {
 			continue
 		}
-		n.mu.RLock()
-		closed := n.closed
-		_, mounted := n.replicas[shardID]
-		n.mu.RUnlock()
-		if closed {
-			return
-		}
-		if mounted || w.IsShardForgotten(shardID) {
-			continue
-		}
-		n.walCoord.ForgetShard(shardID)
-		if !w.IsShardForgotten(shardID) {
-			n.log().Warn("cluster: failed to forget orphan wal shard",
-				"node_id", n.cfg.NodeID,
-				"shard_id", shardID,
-				"wal_halt_err", w.HaltErr(),
-			)
+		for shardID := range w.AllShardStates() {
+			if _, assigned := assignedSet[shardID]; assigned {
+				continue
+			}
+			n.mu.RLock()
+			closed := n.closed
+			_, mounted := n.replicas[shardID]
+			n.mu.RUnlock()
+			if closed {
+				return
+			}
+			if mounted || w.IsShardForgotten(shardID) {
+				continue
+			}
+			coord.ForgetShard(shardID)
+			if !w.IsShardForgotten(shardID) {
+				n.log().Warn("cluster: failed to forget orphan wal shard",
+					"node_id", n.cfg.NodeID,
+					"shard_id", shardID,
+					"wal_halt_err", w.HaltErr(),
+				)
+			}
 		}
 	}
 }
@@ -4648,7 +4706,7 @@ func (n *Node) PrepareForRestart(ctx context.Context) (RestartCheckpointResult, 
 	defer stop()
 
 	result.Shards = len(*snap)
-	if n.WALHalted() {
+	if len(n.walCoords) <= 1 && n.WALHalted() {
 		result.Skipped = result.Shards
 		return result, wal.ErrWALHalted
 	}
@@ -4666,7 +4724,13 @@ func (n *Node) PrepareForRestart(ctx context.Context) (RestartCheckpointResult, 
 		err    error
 	}
 	work := make([]checkpoint, 0, result.Shards)
+	var errs []error
 	for _, ms := range *snap {
+		if n.shardWAL(ms.shardID).Halted() {
+			result.Skipped++
+			errs = append(errs, fmt.Errorf("checkpoint shard %d: %w", ms.shardID, wal.ErrWALHalted))
+			continue
+		}
 		store, ok := ms.mountedStore().(interface {
 			runtimeProviderStore
 			contextReclaimableStore
@@ -4698,12 +4762,16 @@ func (n *Node) PrepareForRestart(ctx context.Context) (RestartCheckpointResult, 
 	var wg sync.WaitGroup
 	for range min(2, len(work)) {
 		wg.Go(func() {
-			for ctx.Err() == nil && !n.DiskFull() && !n.WALHalted() {
+			for ctx.Err() == nil && !n.DiskFull() {
 				i := int(next.Add(1)) - 1
 				if i >= len(work) {
 					return
 				}
 				job := &work[i]
+				if n.shardWAL(job.ms.shardID).Halted() {
+					job.err = wal.ErrWALHalted
+					continue
+				}
 				if n.mountedShardFast(job.ms.shardID) != job.ms || job.rt.Fenced() || job.rt.NeedsCatchup() {
 					continue
 				}
@@ -4725,12 +4793,16 @@ func (n *Node) PrepareForRestart(ctx context.Context) (RestartCheckpointResult, 
 	}
 	wg.Wait()
 
-	var errs []error
 	// a deadline can leave completed checkpoints in memory.  save their
 	// guarded floors in wal.ckpt unless shutdown was cut short.
 	if len(work) > 0 && !errors.Is(ctx.Err(), context.Canceled) {
-		if err := n.walCoord.PersistCheckpoints(); err != nil {
-			errs = append(errs, fmt.Errorf("persist wal.ckpt: %w", err))
+		for i, coord := range n.walCoordinators() {
+			if coord.WAL().Halted() {
+				continue
+			}
+			if err := coord.PersistCheckpoints(); err != nil {
+				errs = append(errs, fmt.Errorf("persist wal.ckpt stripe %d: %w", i, err))
+			}
 		}
 	}
 	for _, job := range work {
@@ -4795,7 +4867,11 @@ func (n *Node) Close() error {
 	}
 	n.closeKVCache()
 	n.closeIdemCache()
-	if n.walCoord != nil {
+	if n.walLayout != nil {
+		if err := n.walLayout.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	} else if n.walCoord != nil {
 		if err := n.walCoord.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}

@@ -251,6 +251,7 @@ type gateClusterOpts struct {
 	rf              int
 	numRunShards    int
 	numIdemShards   int
+	walStripes      map[string]int
 	walSegmentBytes int64
 	disableLZ4WAL   bool
 	reportInterval  time.Duration
@@ -605,6 +606,7 @@ func (gc *gateCluster) createNode(nodeID, bootID string) error {
 		Coordinator:     gc.coordForNode(nodeID),
 		Controller:      gc.ctrlForNode(nodeID),
 		Transport:       gc.mt.Client(spec.Addr),
+		WALStripes:      gc.opts.walStripes[nodeID],
 		WALSegmentBytes: gc.opts.walSegmentBytes,
 		DisableLZ4WAL:   gc.opts.disableLZ4WAL,
 		ReportInterval:  gc.opts.reportInterval,

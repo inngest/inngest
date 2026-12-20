@@ -312,7 +312,8 @@ type stuckWALNode struct {
 	started bool
 	// quiet stops the heartbeats that churn sends to the stuck shard, as a
 	// follower that is cut off from its primary sees.
-	quiet bool
+	quiet      bool
+	walStripes int
 	// memIdem keeps idem shards in memory and SnapFS with no Pebble, as on a
 	// sim node.
 	memIdem bool
@@ -323,6 +324,11 @@ func newStuckWALNode(t *testing.T, seed uint64) *stuckWALNode {
 }
 
 func newStuckWALNodeWith(t *testing.T, seed uint64, memIdem bool) *stuckWALNode {
+	t.Helper()
+	return newStuckWALNodeWithStripes(t, seed, memIdem, 0)
+}
+
+func newStuckWALNodeWithStripes(t *testing.T, seed uint64, memIdem bool, stripes int) *stuckWALNode {
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC))
@@ -384,6 +390,7 @@ func newStuckWALNodeWith(t *testing.T, seed uint64, memIdem bool) *stuckWALNode 
 		kvNext:     make(map[uint32]int),
 		queueItems: make(map[uint32]map[stqueue.ItemKey][]byte),
 		memIdem:    memIdem,
+		walStripes: stripes,
 	}
 	n.open(0)
 	t.Cleanup(func() {
@@ -409,6 +416,7 @@ func (n *stuckWALNode) open(skip uint32) {
 		BootID:             "n1-boot-1",
 		Voter:              true,
 		WALFS:              n.disks.walFS,
+		WALStripes:         n.walStripes,
 		WALSegmentBytes:    stuckNodeSegBytes,
 		WALKeepReplayBytes: stuckNodeKeepReplay,
 		// the default byte trigger is 2 GiB.  this node has 32 KiB segments,
@@ -436,7 +444,10 @@ func (n *stuckWALNode) open(skip uint32) {
 		// the table confirms stuckNodeTerm, so the WAL of a new node has the
 		// barrier of that term for each shard.
 		for _, sid := range n.shardIDs() {
-			_, err = node.WALCoordinator().WAL().AppendTermBarrier(sid, stuckNodeTerm, 0, 0)
+			if node.walLayout != nil {
+				require.NoError(n.t, node.walLayout.Bind(sid))
+			}
+			_, err = node.shardWAL(sid).AppendTermBarrier(sid, stuckNodeTerm, 0, 0)
 			require.NoError(n.t, err)
 		}
 		n.started = true

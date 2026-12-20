@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"math"
 	"math/bits"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -165,8 +166,8 @@ type shardCoordState struct {
 type NodeWALCoordinator struct {
 	wal    *WAL
 	clock  sys.Clock
-	drain  *DrainLimiter
 	logger atomic.Pointer[slog.Logger]
+	*nodeAdmission
 
 	reclaimMu sync.Mutex // serializes Reclaim passes
 
@@ -177,11 +178,14 @@ type NodeWALCoordinator struct {
 	hardResetGen   map[uint32]uint64
 	forgotten      map[uint32]struct{}
 	autoSyncShards map[uint32]struct{}
+}
 
-	// Lock-free disk-full and WAL-pending admission state. diskMu serializes
-	// SetDiskSpaceLimits, UpdateDiskSpace, and UpdateDataDiskSpace transitions
-	// so concurrent updates never observe torn threshold sets while hot-path
-	// readers stay lock-free.
+type nodeAdmission struct {
+	stripes []*WAL
+	drain   *DrainLimiter
+
+	// diskMu protects both volume samples so a healthy disk cannot clear
+	// the rejection caused by a full disk.
 	diskMu             sync.Mutex
 	hasWALDisk         bool
 	walFreeBytes       uint64
@@ -218,7 +222,7 @@ func NewNodeWALCoordinator(w *WAL, clock sys.Clock) *NodeWALCoordinator {
 	c := &NodeWALCoordinator{
 		wal:            w,
 		clock:          clock,
-		drain:          NewDrainLimiter(DefaultDrainBytesPerSec, clock),
+		nodeAdmission:  &nodeAdmission{drain: NewDrainLimiter(DefaultDrainBytesPerSec, clock)},
 		shards:         make(map[uint32]*shardCoordState),
 		resetGen:       make(map[uint32]uint64),
 		hardResetGen:   make(map[uint32]uint64),
@@ -231,6 +235,28 @@ func NewNodeWALCoordinator(w *WAL, clock sys.Clock) *NodeWALCoordinator {
 	c.rejectUsedPct.Store(defaultDiskRejectUsedPct)
 	c.recoverUsedPct.Store(defaultDiskRecoverUsedPct)
 	return c
+}
+
+// ShareNodeAdmission gives all WAL stripes on one volume a single pending
+// byte limit, disk state and drain rate.  call once before configuring or
+// publishing the coordinators because reads do not lock the stripe list.
+func ShareNodeAdmission(coords []*NodeWALCoordinator) {
+	if len(coords) < 2 {
+		return
+	}
+	var shared *nodeAdmission
+	for _, c := range coords {
+		if c == nil {
+			continue
+		}
+		if shared == nil {
+			shared = c.nodeAdmission
+		}
+		if c.wal != nil && !slices.Contains(shared.stripes, c.wal) {
+			shared.stripes = append(shared.stripes, c.wal)
+		}
+		c.nodeAdmission = shared
+	}
 }
 
 // SetLogger overrides the logger used by NodeWALCoordinator (nil falls back to
@@ -805,13 +831,17 @@ func (c *NodeWALCoordinator) MaxWALPendingBytes() int64 {
 	return c.maxWALPendingBytes.Load()
 }
 
-// WALPendingBytes returns the underlying WAL's current buffered, unflushed
-// byte count. Lock-free.
+// WALPendingBytes samples each stripe without taking its lock.  a flush
+// on another stripe can finish while the samples are collected.
 func (c *NodeWALCoordinator) WALPendingBytes() int64 {
-	if c.wal == nil {
-		return 0
+	if c.nodeAdmission == nil || len(c.stripes) == 0 {
+		return c.wal.PendingBytes()
 	}
-	return c.wal.PendingBytes()
+	var total int64
+	for _, w := range c.stripes {
+		total += w.PendingBytes()
+	}
+	return total
 }
 
 // DiskSpaceSnapshot returns the most-constrained volume's free bytes, total

@@ -156,7 +156,7 @@ func nodeCommand() *cli.Command {
 				Category:  catCore,
 				Sources:   env("WAL_DIR"),
 				TakesFile: true,
-				Usage:     "Optional override directory for the node's shared WAL (defaults to <data-dir>/wal).",
+				Usage:     "Directory for all WAL stripes (defaults to <data-dir>/wal).",
 			},
 
 			// Cluster & Shards
@@ -533,7 +533,14 @@ func nodeCommand() *cli.Command {
 				Name:     "disable-lz4-wal",
 				Category: catAdvanced,
 				Sources:  env("DISABLE_LZ4_WAL"),
-				Usage:    "Disable LZ4 compression on the node's shared WAL.",
+				Usage:    "Disable LZ4 compression on all WAL stripes.",
+			},
+			&cli.IntFlag{
+				Name:     "wal-stripes",
+				Category: catAdvanced,
+				Value:    1,
+				Sources:  env("WAL_STRIPES"),
+				Usage:    fmt.Sprintf("Number of WAL stripes in a new WAL directory (1–%d).  Keep the same count on restart.", cluster.MaxWALStripes),
 			},
 			&cli.DurationFlag{
 				Name:     "wal-delay",
@@ -737,6 +744,7 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 			DrainTimeout:                    cmd.Duration("drain-timeout"),
 			LeaseTTL:                        cmd.Duration("lease-ttl"),
 			MaxDrift:                        cmd.Duration("max-drift"),
+			WALStripes:                      cmd.Int("wal-stripes"),
 			WALDelay:                        cmd.Duration("wal-delay"),
 			DisableLZ4WAL:                   cmd.Bool("disable-lz4-wal"),
 			MaxConcurrentCatchups:           cmd.Int("max-concurrent-catchups"),
@@ -754,6 +762,9 @@ func nodeConfig(ctx context.Context, cmd *cli.Command) (clusterfx.Config, error)
 			SkipDrain:                       cmd.Bool("skip-drain"),
 		},
 		Logger: logr,
+	}
+	if cfg.Tuning.WALStripes < 1 {
+		return clusterfx.Config{}, cli.Exit("--wal-stripes must be at least 1", 2)
 	}
 	if err := cfg.Validate(); err != nil {
 		return clusterfx.Config{}, cli.Exit(err.Error(), 2)

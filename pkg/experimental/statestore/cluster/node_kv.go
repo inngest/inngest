@@ -262,10 +262,6 @@ func (n *Node) recordKVPersist(elapsedNS int64, err error) {
 // KV shards mounted on this node.
 func (n *Node) KVMetrics() KVNodeMetrics {
 	kvShards := n.mountedKVShards()
-	var w *wal.WAL
-	if n.walCoord != nil {
-		w = n.walCoord.WAL()
-	}
 	out := KVNodeMetrics{
 		MountedShards:        len(kvShards),
 		OverlayPressureWakes: n.kvMetrics.overlayPressureWakes.Load(),
@@ -289,7 +285,7 @@ func (n *Node) KVMetrics() KVNodeMetrics {
 			out.OverlayBudgetBytes += tbl.OverlayBudget()
 		}
 		committed := kv.CommittedLSN()
-		if w != nil {
+		if w := n.shardWAL(kv.ShardID()); w != nil {
 			if wc := w.CommittedLSN(kv.ShardID()); wc > committed {
 				committed = wc
 			}
@@ -398,17 +394,13 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		isPebble = true
 	}
 
-	var w *wal.WAL
-	if n.walCoord != nil {
-		w = n.walCoord.WAL()
-	}
 	kvShard, err := OpenKVShard(KVShardConfig{
 		ShardID:              sr.ShardID,
 		NodeID:               n.cfg.NodeID,
 		TraceSink:            n.cfg.TraceSink,
 		Clock:                n.clock,
-		WALCoord:             n.walCoord,
-		WAL:                  w,
+		WALCoord:             n.WALCoordinatorForShard(sr.ShardID),
+		WAL:                  n.shardWAL(sr.ShardID),
 		DirtySet:             &n.runtimeDirty,
 		Backend:              backend,
 		CommitTracking:       true,
@@ -517,11 +509,8 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 	if ms == nil {
 		return
 	}
-	var w *wal.WAL
-	if n.walCoord != nil {
-		w = n.walCoord.WAL()
-	}
 	sid := ms.shardID
+	w := n.shardWAL(sid)
 	if ms.kv != nil {
 		if ms.kv.HasPendingReclaim() || ms.kv.HasPendingApply() {
 			n.reclaimDirty.MarkDirty(sid)
@@ -595,12 +584,9 @@ func (n *Node) takeDirtyDeferredApplyShards() []deferredApplyShard {
 }
 
 func (n *Node) remarkDirtyDeferredApplyShards(shards []deferredApplyShard, persistErr error) {
-	var w *wal.WAL
-	if n.walCoord != nil {
-		w = n.walCoord.WAL()
-	}
 	for _, sh := range shards {
 		sid := sh.ShardID()
+		w := n.shardWAL(sid)
 		qs, _ := sh.(*QueueShard)
 		if persistErr != nil || sh.HasPendingApply() || sh.HasUnpersistedCommit() || (w != nil && w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid)) || queueShardNeedsPersistedNotify(qs, w) {
 			n.commitDirty.MarkDirty(sid)
@@ -612,17 +598,14 @@ func (n *Node) remarkDirtyDeferredApplyShards(shards []deferredApplyShard, persi
 // for any selected shard.  it first pushes any buffered quorum commits whose
 // WAL records have since flushed into the WAL's in-memory commit map.
 func (n *Node) hasUnpersistedCommit(shards []deferredApplyShard) bool {
-	if n.walCoord == nil {
-		return false
-	}
-	w := n.walCoord.WAL()
-	if w == nil {
-		return false
-	}
 	found := false
 	for _, sh := range shards {
-		sh.SyncDurableCommitToWAL()
 		sid := sh.ShardID()
+		w := n.shardWAL(sid)
+		if w == nil {
+			continue
+		}
+		sh.SyncDurableCommitToWAL()
 		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) {
 			found = true
 		}
@@ -645,20 +628,17 @@ func (n *Node) hasBufferedUnpersistedCommit(shards []deferredApplyShard) bool {
 // hasUnpersistedCommitBlockingApply identifies shards that need a commit sync
 // before apply or a spill can continue.
 func (n *Node) hasUnpersistedCommitBlockingApply(shards []deferredApplyShard) bool {
-	if n.walCoord == nil {
-		return false
-	}
-	w := n.walCoord.WAL()
-	if w == nil {
-		return false
-	}
 	found := false
 	for _, sh := range shards {
+		sid := sh.ShardID()
+		w := n.shardWAL(sid)
+		if w == nil {
+			continue
+		}
 		sh.SyncDurableCommitToWAL()
 		if found {
 			continue
 		}
-		sid := sh.ShardID()
 		if w.CommittedLSN(sid) > w.PersistedCommittedLSN(sid) {
 			// a queue with pending work can still need a sync.  a full
 			// arena blocks apply until the queue can spill committed items.
@@ -679,33 +659,59 @@ func (n *Node) persistDeferredCommits(shards []deferredApplyShard) error {
 		return nil
 	}
 	n.persistVisitedShards.Add(uint64(len(shards)))
+	if len(n.walCoords) <= 1 || len(shards) == 1 {
+		return n.persistStripeCommits(shards)
+	}
 
-	var persistErr error
-	persistedAny := false
-	if n.hasUnpersistedCommit(shards) {
-		if w := n.walCoord.WAL(); w != nil {
-			// one rewrite of wal.ckpt saves the commit point of every dirty
-			// shard on the node.  a shard.Runtime.PersistCommit call for each
-			// shard rewrites and syncs wal.ckpt once per shard.
-			start := n.clock.MonoNow()
-			err := w.PersistCommittedAll()
-			elapsedNS := (n.clock.MonoNow() - start).Nanoseconds()
-			n.recordKVPersist(elapsedNS, err)
-			if err != nil && !errors.Is(err, wal.ErrWALClosed) {
-				persistErr = err
-			} else if err == nil {
-				persistedAny = true
+	// each stripe has its own wal.ckpt.  a failed sync must not stop
+	// another stripe from applying its persisted commits.
+	groups := make([][]deferredApplyShard, len(n.walCoords))
+	for _, sh := range shards {
+		i := n.walLayout.Stripe(sh.ShardID())
+		groups[i] = append(groups[i], sh)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, len(groups))
+	for i, group := range groups {
+		if len(group) == 0 {
+			continue
+		}
+		if len(group) == len(shards) {
+			return n.persistStripeCommits(group)
+		}
+		wg.Go(func() {
+			if err := n.persistStripeCommits(group); err != nil {
+				errs[i] = fmt.Errorf("persist WAL stripe %d: %w", i, err)
 			}
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (n *Node) persistStripeCommits(shards []deferredApplyShard) error {
+	w := n.shardWAL(shards[0].ShardID())
+	var persistErr error
+	var advanced map[uint32]uint64
+	if w != nil && n.hasUnpersistedCommit(shards) {
+		for _, sh := range shards {
+			if kv, ok := sh.(*KVShard); ok && kv.traceSink != nil {
+				advanced = make(map[uint32]uint64)
+				break
+			}
+		}
+		start := n.clock.MonoNow()
+		err := w.PersistCommittedAllTrace(advanced)
+		elapsedNS := (n.clock.MonoNow() - start).Nanoseconds()
+		n.recordKVPersist(elapsedNS, err)
+		if err != nil && !errors.Is(err, wal.ErrWALClosed) {
+			persistErr = err
 		}
 	}
 
 	for _, sh := range shards {
-		if persistedAny {
+		if persisted := advanced[sh.ShardID()]; persisted > 0 {
 			if kvs, isKV := sh.(*KVShard); isKV && kvs.traceSink != nil {
-				var persisted uint64
-				if w := n.walCoord.WAL(); w != nil {
-					persisted = w.PersistedCommittedLSN(kvs.ShardID())
-				}
 				kvs.emitKVTrace("KV.PersistCommit", []any{persisted}, map[string]any{"lsn": persisted})
 			}
 		}

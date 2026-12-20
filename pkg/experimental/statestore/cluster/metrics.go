@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 )
 
@@ -306,44 +308,44 @@ var opShardKindIdx = [opCount]int{
 }
 
 var opIsWrite = [opCount]bool{
-	opCreateRun:             true,
-	opSaveStep:              true,
-	opSavePending:           true,
-	opUpdateMetadata:        true,
-	opUpdateStack:           true,
-	opDeleteRun:             true,
-	opMigrateRun:            true,
-	opDeferOp:               true,
-	opInboxOp:               true,
-	opFinalizationClaim:     true,
-	opIncrementMetadataSize: true,
-	opIdemClaim:             true,
-	opKVSet:                 true,
-	opKVDelete:              true,
-	opKVExtend:              true,
-	opKVListPush:            true,
-	opKVListRemove:          true,
-	opKVListClear:           true,
-	opQueueEnqueue:          true,
-	opQueueClaimBatch:       true,
-	opQueueClaimWork:        true,
-	opQueueConfirmLease:     true,
-	opQueueExtendLease:      true,
-	opQueueAckLease:         true,
-	opQueueRequeue:          true,
-	opQueueUnclaimAndPark:   true,
-	opQueueCommitLease:      true,
-	opQueueCancelItem:       true,
-	opQueueCancelPointer:    true,
-	opQueueCancelGroup:      true,
-	opQueueBulkCancel:       true,
-	opQueueParkBucket:       true,
-	opQueueWakeGroup:        true,
-	opQueueScavenge:         true,
-	opQueueSetScopePriority: true,
-	opQueuePauseScope:       true,
-	opQueueUnpauseScope:     true,
-	opQueueMutateItemByID:   true,
+	opCreateRun:              true,
+	opSaveStep:               true,
+	opSavePending:            true,
+	opUpdateMetadata:         true,
+	opUpdateStack:            true,
+	opDeleteRun:              true,
+	opMigrateRun:             true,
+	opDeferOp:                true,
+	opInboxOp:                true,
+	opFinalizationClaim:      true,
+	opIncrementMetadataSize:  true,
+	opIdemClaim:              true,
+	opKVSet:                  true,
+	opKVDelete:               true,
+	opKVExtend:               true,
+	opKVListPush:             true,
+	opKVListRemove:           true,
+	opKVListClear:            true,
+	opQueueEnqueue:           true,
+	opQueueClaimBatch:        true,
+	opQueueClaimWork:         true,
+	opQueueConfirmLease:      true,
+	opQueueExtendLease:       true,
+	opQueueAckLease:          true,
+	opQueueRequeue:           true,
+	opQueueUnclaimAndPark:    true,
+	opQueueCommitLease:       true,
+	opQueueCancelItem:        true,
+	opQueueCancelPointer:     true,
+	opQueueCancelGroup:       true,
+	opQueueBulkCancel:        true,
+	opQueueParkBucket:        true,
+	opQueueWakeGroup:         true,
+	opQueueScavenge:          true,
+	opQueueSetScopePriority:  true,
+	opQueuePauseScope:        true,
+	opQueueUnpauseScope:      true,
+	opQueueMutateItemByID:    true,
 	opQueueReleaseSingleton:  true,
 	opQueueConfirmLeaseBatch: true,
 	opQueueAckLeaseBatch:     true,
@@ -801,6 +803,7 @@ type nodeMetrics struct {
 	// Delta baselines guarded by flushMu (only touched by FlushMetrics).
 	flushMu                      sync.Mutex
 	emittedShardKeys             map[nodeShardGaugeKey]struct{}
+	prevWALStripes               []wal.Stats
 	prevWALRawBytes              int64
 	prevWALDiskBytes             int64
 	prevWALLZ4Batches            int64
@@ -1464,12 +1467,12 @@ func (n *Node) flushWALMetrics(
 ) {
 	m := &n.metrics
 	var (
-		walBytes        int64
-		walPendingBytes int64
-		walFsyncLastUS  int64
-		walFsyncMaxUS   int64
-		activeSegs      int64
-		sealedSegs      int64
+		walBytes           int64
+		walPendingBytes    int64
+		walFsyncLastUS     int64
+		walFsyncMaxUS      int64
+		activeSegs         int64
+		sealedSegs         int64
 		walHalted          int64
 		walAutoSync        int64
 		walDiskFreeBytes   int64
@@ -1493,7 +1496,6 @@ func (n *Node) flushWALMetrics(
 	var walDiskKnown, dataDiskKnown bool
 	if n.walCoord != nil {
 		if open {
-			walAutoSync = int64(n.walCoord.AutoSyncCount())
 			walVol, dataVol := n.walCoord.DiskSpaceByVolume()
 			if walVol.Known {
 				walDiskKnown = true
@@ -1512,60 +1514,97 @@ func (n *Node) flushWALMetrics(
 				}
 			}
 		}
-		if w := n.walCoord.WAL(); w != nil {
-			st := w.Stats()
-			if open {
-				walBytes = st.CurrentDiskBytes
-				walPendingBytes = int64(st.PendingBytes)
-				walFsyncLastUS = st.LastFsyncUS
-				walFsyncMaxUS = w.SwapWindowMaxFsyncUS()
-				activeSegs = int64(st.ActiveSegments)
-				sealedSegs = int64(st.SealedSegments)
-				if st.Halted {
-					walHalted = 1
-				}
-			}
-			m.flushMu.Lock()
-			if st.RawBytesWritten >= m.prevWALRawBytes {
-				rawDelta = st.RawBytesWritten - m.prevWALRawBytes
-			}
-			if st.DiskBytesWritten >= m.prevWALDiskBytes {
-				diskDelta = st.DiskBytesWritten - m.prevWALDiskBytes
-			}
-			if st.LZ4Batches >= m.prevWALLZ4Batches {
-				lz4Delta = st.LZ4Batches - m.prevWALLZ4Batches
-			}
-			if st.RawBatches >= m.prevWALRawBatches {
-				rawBatDelta = st.RawBatches - m.prevWALRawBatches
-			}
-			if st.ReclaimedSegments >= m.prevWALReclaimedSegs {
-				reclaimedDelta = st.ReclaimedSegments - m.prevWALReclaimedSegs
-			}
-			fsyncErrDelta = uint64Delta(st.FsyncErrors, m.prevWALFsyncErrors)
-			writeErrDelta = uint64Delta(st.WriteErrors, m.prevWALWriteErrors)
-			rotateErrDelta = uint64Delta(st.RotateErrors, m.prevWALRotateErrors)
-			ckptErrDelta = uint64Delta(st.CheckpointErrors, m.prevWALCheckpointErrors)
-			reclaimErrDelta = uint64Delta(st.ReclaimErrors, m.prevWALReclaimErrors)
-			forgetErrDelta = uint64Delta(st.ForgetErrors, m.prevWALForgetErrors)
-
-			m.prevWALRawBytes = st.RawBytesWritten
-			m.prevWALDiskBytes = st.DiskBytesWritten
-			m.prevWALLZ4Batches = st.LZ4Batches
-			m.prevWALRawBatches = st.RawBatches
-			m.prevWALReclaimedSegs = st.ReclaimedSegments
-			m.prevWALFsyncErrors = st.FsyncErrors
-			m.prevWALWriteErrors = st.WriteErrors
-			m.prevWALRotateErrors = st.RotateErrors
-			m.prevWALCheckpointErrors = st.CheckpointErrors
-			m.prevWALReclaimErrors = st.ReclaimErrors
-			m.prevWALForgetErrors = st.ForgetErrors
-			m.flushMu.Unlock()
-
-			buckets := w.DrainFsyncDurationBuckets()
-			flushWALFsyncBuckets(ctx, buckets, m.walFsyncPrep)
-		} else if open {
-			walPendingBytes = n.walCoord.WALPendingBytes()
+		st, stripes, autoSync := n.walStats()
+		if len(stripes) == 0 {
+			stripes = []wal.Stats{st}
 		}
+		if open {
+			walAutoSync = int64(autoSync)
+			walBytes = st.CurrentDiskBytes
+			walPendingBytes = int64(st.PendingBytes)
+			walFsyncLastUS = st.LastFsyncUS
+			activeSegs = int64(st.ActiveSegments)
+			sealedSegs = int64(st.SealedSegments)
+			if st.Halted {
+				walHalted = 1
+			}
+		}
+		m.flushMu.Lock()
+		if st.RawBytesWritten >= m.prevWALRawBytes {
+			rawDelta = st.RawBytesWritten - m.prevWALRawBytes
+		}
+		if st.DiskBytesWritten >= m.prevWALDiskBytes {
+			diskDelta = st.DiskBytesWritten - m.prevWALDiskBytes
+		}
+		if st.LZ4Batches >= m.prevWALLZ4Batches {
+			lz4Delta = st.LZ4Batches - m.prevWALLZ4Batches
+		}
+		if st.RawBatches >= m.prevWALRawBatches {
+			rawBatDelta = st.RawBatches - m.prevWALRawBatches
+		}
+		if st.ReclaimedSegments >= m.prevWALReclaimedSegs {
+			reclaimedDelta = st.ReclaimedSegments - m.prevWALReclaimedSegs
+		}
+		fsyncErrDelta = uint64Delta(st.FsyncErrors, m.prevWALFsyncErrors)
+		writeErrDelta = uint64Delta(st.WriteErrors, m.prevWALWriteErrors)
+		rotateErrDelta = uint64Delta(st.RotateErrors, m.prevWALRotateErrors)
+		ckptErrDelta = uint64Delta(st.CheckpointErrors, m.prevWALCheckpointErrors)
+		reclaimErrDelta = uint64Delta(st.ReclaimErrors, m.prevWALReclaimErrors)
+		forgetErrDelta = uint64Delta(st.ForgetErrors, m.prevWALForgetErrors)
+
+		m.prevWALRawBytes = st.RawBytesWritten
+		m.prevWALDiskBytes = st.DiskBytesWritten
+		m.prevWALLZ4Batches = st.LZ4Batches
+		m.prevWALRawBatches = st.RawBatches
+		m.prevWALReclaimedSegs = st.ReclaimedSegments
+		m.prevWALFsyncErrors = st.FsyncErrors
+		m.prevWALWriteErrors = st.WriteErrors
+		m.prevWALRotateErrors = st.RotateErrors
+		m.prevWALCheckpointErrors = st.CheckpointErrors
+		m.prevWALReclaimErrors = st.ReclaimErrors
+		m.prevWALForgetErrors = st.ForgetErrors
+		previous := m.prevWALStripes
+		m.prevWALStripes = stripes
+		m.flushMu.Unlock()
+
+		var buckets [16]uint64
+		for i, coord := range n.walCoordinators() {
+			w := coord.WAL()
+			if w == nil {
+				continue
+			}
+			var peak int64
+			if open {
+				peak = w.SwapWindowMaxFsyncUS()
+				walFsyncMaxUS = max(walFsyncMaxUS, peak)
+			}
+			durations := w.DrainFsyncDurationBuckets()
+			for j, count := range durations {
+				buckets[j] += count
+			}
+			// count every sync once per stripe.  the node histogram samples
+			// large batches and cannot recover the distribution on a busy stripe.
+			for j, count := range durations {
+				if count == 0 {
+					continue
+				}
+				upper := "+Inf"
+				if j < len(wal.FsyncDurationBoundsUS) {
+					upper = strconv.FormatInt(wal.FsyncDurationBoundsUS[j], 10)
+				}
+				metrics.RecordCounterMetric(ctx, clampUint64ToInt64(count), metrics.CounterOpt{
+					PkgName: storemetrics.PkgName, MetricName: "statestore_wal_stripe_fsync_total",
+					Description: "WAL syncs by stripe and noncumulative duration bucket",
+					Tags:        map[string]any{"stripe": strconv.Itoa(i), "upper_us": upper},
+				})
+			}
+			var prev wal.Stats
+			if i < len(previous) {
+				prev = previous[i]
+			}
+			flushStripeMetrics(ctx, i, open, stripes[i], prev, peak)
+		}
+		flushWALFsyncBuckets(ctx, buckets, m.walFsyncPrep)
 	}
 	if open {
 		if !dataDiskKnown && n.cfg.DataDir != "" {
@@ -1606,6 +1645,39 @@ func (n *Node) flushWALMetrics(
 	counter(metrics.IncrStatestoreWALErrorsCounter, ckptErrDelta, map[string]any{"op": "checkpoint"})
 	counter(metrics.IncrStatestoreWALErrorsCounter, reclaimErrDelta, map[string]any{"op": "reclaim"})
 	counter(metrics.IncrStatestoreWALErrorsCounter, forgetErrDelta, map[string]any{"op": "forget"})
+}
+
+// flushStripeMetrics uses separate names so queries that sum node metrics
+// do not count each record twice.
+func flushStripeMetrics(ctx context.Context, index int, open bool, st, prev wal.Stats, peak int64) {
+	tags := map[string]any{"stripe": strconv.Itoa(index)}
+	gauge := func(name, description string, value int64) {
+		if !open {
+			value = 0
+		}
+		metrics.RecordGaugeMetric(ctx, value, metrics.GaugeOpt{
+			PkgName: storemetrics.PkgName, MetricName: "statestore_wal_stripe_" + name, Description: description, Tags: tags,
+		})
+	}
+	counter := func(name, description string, delta int64) {
+		if delta <= 0 {
+			return
+		}
+		metrics.RecordCounterMetric(ctx, delta, metrics.CounterOpt{
+			PkgName: storemetrics.PkgName, MetricName: "statestore_wal_stripe_" + name, Description: description, Tags: tags,
+		})
+	}
+	var halted int64
+	if st.Halted {
+		halted = 1
+	}
+	gauge("halted", "WAL stripe halted due to an I/O failure", halted)
+	gauge("pending_bytes", "Bytes pending on the WAL stripe", int64(st.PendingBytes))
+	gauge("fsync_max_us", "Maximum WAL stripe sync duration in the last interval in microseconds", peak)
+	counter("records_total", "Records written to the WAL stripe", st.RecordsWritten-prev.RecordsWritten)
+	counter("batches_total", "Batches written to the WAL stripe", st.BatchesWritten-prev.BatchesWritten)
+	counter("raw_bytes_total", "Raw bytes written to the WAL stripe", st.RawBytesWritten-prev.RawBytesWritten)
+	counter("disk_bytes_total", "Frame bytes written to the WAL stripe", st.DiskBytesWritten-prev.DiskBytesWritten)
 }
 
 func (n *Node) flushTransportMetrics(
@@ -1788,7 +1860,7 @@ func (n *Node) flushShardAndStorageMetrics(
 			replBudgetUsed = n.replByteBudget.UsedBytes()
 			replBudgetLimit = n.replByteBudget.Limit()
 		}
-		if n.walCoord != nil && n.walCoord.WAL() != nil && n.walCoord.WAL().Halted() {
+		if n.WALHalted() {
 			degraded = true
 		}
 

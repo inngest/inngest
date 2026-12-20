@@ -156,9 +156,17 @@ func RenderStatus(w io.Writer, resp StatusResponse, asJSON bool) error {
 			orDash(resp.RaftState), resp.RaftTerm, orDash(resp.RaftLeader))
 	}
 
-	fmt.Fprintf(w, "wal:              %d segments (%d active, %d sealed), durable LSN %d, disk %s, halted %s\n",
-		st.WAL.Segments, st.WAL.ActiveSegments, st.WAL.SealedSegments,
-		st.WAL.DurableLSN, FormatBytes(st.WAL.CurrentDiskBytes), yesNo(st.WAL.Halted))
+	if len(st.WALStripes) > 1 {
+		fmt.Fprintf(w, "wal:              %d stripes, disk %s, halted %d\n", len(st.WALStripes), FormatBytes(st.WAL.CurrentDiskBytes), len(haltedWALStripes(&st)))
+		for i, stripe := range st.WALStripes {
+			fmt.Fprintf(w, "  stripe %d:       %d records, %d batches, pending %s, disk %s, halted %s\n",
+				i, stripe.RecordsWritten, stripe.BatchesWritten, FormatBytes(int64(stripe.PendingBytes)), FormatBytes(stripe.CurrentDiskBytes), yesNo(stripe.Halted))
+		}
+	} else {
+		fmt.Fprintf(w, "wal:              %d segments (%d active, %d sealed), durable LSN %d, disk %s, halted %s\n",
+			st.WAL.Segments, st.WAL.ActiveSegments, st.WAL.SealedSegments,
+			st.WAL.DurableLSN, FormatBytes(st.WAL.CurrentDiskBytes), yesNo(st.WAL.Halted))
+	}
 	if st.KV.MountedShards > 0 || st.KV.OverlayBudgetBytes > 0 {
 		fmt.Fprintf(w, "kv:               %d shards, overlay %s / %s, max apply lag %d\n",
 			st.KV.MountedShards, FormatBytes(st.KV.OverlayBytes), FormatBytes(st.KV.OverlayBudgetBytes), st.KV.MaxApplyLagLSN)
@@ -209,6 +217,9 @@ func RenderClusterStatus(w io.Writer, res ClusterStatusResult, asJSON bool) erro
 			state = "closed"
 		} else if st.WAL.Halted {
 			state = "wal_halted"
+			if halted := len(haltedWALStripes(&st)); halted < len(st.WALStripes) {
+				state = fmt.Sprintf("wal_degraded (%d/%d halted)", halted, len(st.WALStripes))
+			}
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\tyes\t%d/%d\t%d\t%s\t%s\t%s\n",
 			orDash(n.NodeID), orDash(n.Addr), orDash(st.AZ), yesNo(st.Voter),
@@ -386,6 +397,7 @@ func RenderShard(w io.Writer, resp ShardDebugResponse, asJSON bool) error {
 	fmt.Fprintf(w, "shard:            %d (%s)\n", d.ShardID, orDash(d.Kind))
 	fmt.Fprintf(w, "role / mode:      %s / %s (open=%s, fenced=%s)\n",
 		orDash(d.Role), orDash(d.Mode), yesNo(d.Open), yesNo(d.Fenced))
+	fmt.Fprintf(w, "wal stripe:       %d (halted=%s)\n", d.WALStripe, yesNo(d.WALHalted))
 	fmt.Fprintf(w, "term / epoch:     term %d, epoch %d\n", d.Term, d.Epoch)
 	fmt.Fprintf(w, "membership:       primary=%s replicas=%s in_sync=%s expanding=%s\n",
 		orDash(d.Primary),

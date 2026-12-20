@@ -1984,22 +1984,77 @@ func TestWaitCommittedFailsClosedWithoutReplicator(t *testing.T) {
 // durable WAL, stay healthy in InSync (accepting subsequent writes seamlessly),
 // and preserve 100% of acknowledged writes across a subsequent primary crash.
 func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
+	testRF3DoubleFollowerReboot(t, nil)
+}
+
+func TestRF3MixedWALStripeFailover(t *testing.T) {
+	testRF3DoubleFollowerReboot(t, map[string]int{"n1": 1, "n2": 2, "n3": 4})
+}
+
+func testRF3DoubleFollowerReboot(t *testing.T, stripes map[string]int) {
+	t.Helper()
 	ctx := context.Background()
+	runShards := 1
+	if len(stripes) != 0 {
+		// shard 3 uses a different local WAL on each replica.  shard 1
+		// would use stripe 0 on all three nodes.
+		runShards = 3
+	}
 	gc := newGateCluster(t, gateClusterOpts{
+		walStripes: stripes,
 		nodes: []gateNodeSpec{
 			{ID: "n1", AZ: "az-a"},
 			{ID: "n2", AZ: "az-b"},
 			{ID: "n3", AZ: "az-c"},
 		},
 		rf:            3,
-		numRunShards:  1,
+		numRunShards:  runShards,
 		numIdemShards: 1,
 	})
-	sid := gc.coord.Table().RunShardIDs[0]
+	sid := uint32(runShards)
+	require.Contains(t, gc.coord.Table().RunShardIDs, sid)
+	checkStripes := func(committed uint64) {
+		t.Helper()
+		if len(stripes) == 0 {
+			return
+		}
+		for nodeID, node := range gc.nodes {
+			count := stripes[nodeID]
+			coords := node.WALCoordinators()
+			require.Len(t, coords, count)
+			want := map[int]int{1: 0, 2: 1, 4: 2}[count]
+			require.Same(t, coords[want], node.WALCoordinatorForShard(sid), "node %s", nodeID)
+			debug, ok := node.ShardDebug(sid)
+			require.True(t, ok)
+			require.Equal(t, want, debug.WALStripe, "node %s", nodeID)
+			for i, coord := range coords {
+				durable := coord.WAL().ShardDurableLSN(sid)
+				if i == want {
+					require.GreaterOrEqual(t, durable, committed, "node %s stripe %d", nodeID, i)
+				} else {
+					require.Zero(t, durable, "node %s stripe %d", nodeID, i)
+				}
+			}
+		}
+	}
 
+	seq := uint64(9000)
+	nextRun := func() statev2.ID {
+		t.Helper()
+		tbl := gc.coord.Table()
+		for range 1000 {
+			id := gateRunID(uint64(gc.clk.NowMS()), seq)
+			seq++
+			if row, _, ok := tbl.RouteRun(id.RunID); ok && row.ShardID == sid {
+				return id
+			}
+		}
+		t.Fatalf("no run ID routed to shard %d", sid)
+		return statev2.ID{}
+	}
 	var ids []statev2.ID
 	for i := range 5 {
-		id := gateRunID(uint64(gc.clk.NowMS()), uint64(9000+i))
+		id := nextRun()
 		_, err := extCreate(ctx, gc.client, gateCreateState(id, fmt.Sprintf("rf3-dbl-%d", i), 64))
 		require.NoError(t, err)
 		_, err = extSvc(gc.client).SaveStep(ctx, id, "s1", []byte(fmt.Sprintf(`{"v":%d}`, i)))
@@ -2009,6 +2064,9 @@ func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
 
 	sr0, _ := gc.coord.Table().Shard(sid)
 	prim := sr0.Primary
+	before := gc.nodes[prim].Engine(sid).CommittedLSN()
+	require.Positive(t, before)
+	checkStripes(before)
 	var followers []string
 	for _, nid := range sr0.InSync {
 		if nid != prim {
@@ -2034,14 +2092,31 @@ func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
 	srAfter, ok := gc.coord.Table().Shard(sid)
 	require.True(t, ok)
 	require.Len(t, srAfter.InSync, 3)
+	checkStripes(before)
+
+	// one follower of run shard 3 also hosts the idem primary.  the
+	// next create needs a new idem lease after that follower restarts.
+	waitUntil(t, 5*time.Second, "idem primary open after reboot", func() bool {
+		gc.advanceClock(20 * time.Millisecond)
+		gc.sendAllReports(ctx)
+		_ = gc.ctrl.Step(ctx)
+		tbl := gc.coord.Table()
+		sr := tbl.Shards[tbl.IdemShardIDs[0]]
+		return sr.Primary != "" && sr.MinCommittedTerm >= sr.Term && gc.nodes[sr.Primary].Replica(sr.ShardID).IsOpen()
+	})
+	_, err := gc.client.RefreshTable(ctx)
+	require.NoError(t, err)
 
 	// Commit an additional write across all 3 replicas after the followers rebooted.
-	postID := gateRunID(uint64(gc.clk.NowMS()), 9999)
-	_, err := extCreate(ctx, gc.client, gateCreateState(postID, "rf3-dbl-post", 64))
+	postID := nextRun()
+	_, err = extCreate(ctx, gc.client, gateCreateState(postID, "rf3-dbl-post", 64))
 	require.NoError(t, err)
 	_, err = extSvc(gc.client).SaveStep(ctx, postID, "s1", []byte(`{"v":5}`))
 	require.NoError(t, err)
 	ids = append(ids, postID)
+	after := gc.nodes[prim].Engine(sid).CommittedLSN()
+	require.Greater(t, after, before)
+	checkStripes(after)
 
 	// Now crash the original primary and verify every acknowledged write survives!
 	gc.crashNode(prim, sim.PowerLossDropAll)
@@ -2059,6 +2134,7 @@ func TestRF3DoubleFollowerRebootPreservesData(t *testing.T) {
 	})
 	_, err = gc.client.RefreshTable(ctx)
 	require.NoError(t, err)
+	checkStripes(after)
 
 	for i, id := range ids {
 		steps, err := extSvc(gc.client).LoadSteps(ctx, id)

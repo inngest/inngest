@@ -61,6 +61,16 @@ func newLoadRF3Cluster(tb testing.TB, cfg loadClusterConfig) *loadRF3Cluster {
 		cfg.walDelay = 2 * time.Millisecond
 	}
 
+	stripes := 1
+	if value := os.Getenv("STATESTORE_LOAD_WAL_STRIPES"); value != "" {
+		k, err := strconv.Atoi(value)
+		if err != nil || k < 1 || k > MaxWALStripes {
+			tb.Fatalf("invalid STATESTORE_LOAD_WAL_STRIPES %q", value)
+		}
+		stripes = k
+	}
+	tb.Logf("wal_stripes=%d", stripes)
+
 	clk := sys.NewRealClock()
 
 	nodeIDs := []string{"load-n1", "load-n2", "load-n3"}
@@ -146,6 +156,7 @@ func newLoadRF3Cluster(tb testing.TB, cfg loadClusterConfig) *loadRF3Cluster {
 			Coordinator:    coord,
 			Transport:      transports[id],
 			WALDelay:       cfg.walDelay,
+			WALStripes:     stripes,
 			LZ4WAL:         true,
 			ReportInterval: 200 * time.Millisecond,
 			KeyTTL:         24 * time.Hour,

@@ -21,7 +21,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
-	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
 const (
@@ -290,17 +289,12 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		isPebble = true
 	}
 
-	var w *wal.WAL
-	if n.walCoord != nil {
-		w = n.walCoord.WAL()
-	}
-
 	qCfg := QueueShardConfig{
 		ShardID:              sr.ShardID,
 		VShard:               coldqueue.VShardID(sr.ShardID),
 		Clock:                n.clock,
-		WALCoord:             n.walCoord,
-		WAL:                  w,
+		WALCoord:             n.WALCoordinatorForShard(sr.ShardID),
+		WAL:                  n.shardWAL(sr.ShardID),
 		Logger:               n.logger,
 		DirtySet:             &n.runtimeDirty,
 		ColdStore:            coldStore,

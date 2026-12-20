@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
@@ -495,6 +496,22 @@ func (s *Server) handleDebugTenant(payload []byte) TenantResponse {
 	}
 }
 
+func haltedWALStripes(st *cluster.NodeStatus) []int {
+	if !st.WAL.Halted {
+		return nil
+	}
+	if len(st.WALStripes) == 0 {
+		return []int{0}
+	}
+	var halted []int
+	for i, w := range st.WALStripes {
+		if w.Halted {
+			halted = append(halted, i)
+		}
+	}
+	return halted
+}
+
 func defaultReadiness(
 	st cluster.NodeStatus,
 	shards []cluster.ShardDebug,
@@ -508,7 +525,21 @@ func defaultReadiness(
 	var unhealthy []uint32
 	var applyStalled []uint32
 	var unopenedPrimaries []uint32
+	halted := haltedWALStripes(&st)
+	haltedShards := 0
+	availablePrimaries := st.OpenPrimaries
+	assignedPrimaries := expectedPrimaries
 	for _, sd := range shards {
+		if sd.WALHalted || slices.Contains(halted, sd.WALStripe) {
+			haltedShards++
+			if sd.Role == "primary" {
+				assignedPrimaries--
+				if sd.Open {
+					availablePrimaries--
+				}
+			}
+			continue
+		}
 		if sd.UnhealthyErr != "" {
 			unhealthy = append(unhealthy, sd.ShardID)
 		}
@@ -529,6 +560,10 @@ func defaultReadiness(
 		"expected_primaries": expectedPrimaries,
 		"wal_halted":         st.WAL.Halted,
 		"disk_full":          st.DiskFull,
+	}
+	if len(halted) > 0 {
+		details["wal_stripes"] = max(1, len(st.WALStripes))
+		details["halted_wal_stripes"] = halted
 	}
 	if len(unhealthy) > 0 {
 		details["unhealthy_shards"] = unhealthy
@@ -563,8 +598,10 @@ func defaultReadiness(
 	switch {
 	case st.Closed:
 		return false, "node is closed", details
-	case st.WAL.Halted:
+	case st.WAL.Halted && len(halted) >= len(st.WALStripes):
 		return false, "shared WAL is halted", details
+	case haltedShards > 0 && haltedShards == len(shards):
+		return false, "all assigned shards have halted WALs", details
 	case st.DiskFull:
 		return false, "disk full", details
 	case st.TableVersion == 0:
@@ -577,8 +614,8 @@ func defaultReadiness(
 		return false, fmt.Sprintf("shard %d apply is stalled", applyStalled[0]), details
 	case len(unopenedPrimaries) > 0:
 		return false, fmt.Sprintf("primary shard %d is not open", unopenedPrimaries[0]), details
-	case st.OpenPrimaries < expectedPrimaries:
-		return false, fmt.Sprintf("%d of %d primary shards are open", st.OpenPrimaries, expectedPrimaries), details
+	case availablePrimaries < assignedPrimaries:
+		return false, fmt.Sprintf("%d of %d primary shards are open", availablePrimaries, assignedPrimaries), details
 	case coord != nil && raftMembersErr != "":
 		return false, fmt.Sprintf("raft membership unreadable: %s", raftMembersErr), details
 	case coord != nil && raftLeader == "":

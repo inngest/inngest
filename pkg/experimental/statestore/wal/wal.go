@@ -483,6 +483,8 @@ type WAL struct {
 	pending             []Record
 	pendingArena        []byte
 	pendingPooled       []*[]byte
+	stripeCount         int
+	detachedBytes       int
 	pendingBytes        int
 	pendingBytesAtomic  atomic.Int64
 	pendingDone         chan struct{}
@@ -1871,7 +1873,7 @@ func (w *WAL) appendStagedWithPrecomputed(rec *Record, forceSync, autoCommit, ch
 		w.pendingPooled = append(w.pendingPooled, pooledBuf)
 	}
 	w.pendingBytes += sz
-	w.pendingBytesAtomic.Store(int64(w.pendingBytes))
+	w.pendingBytesAtomic.Store(int64(w.pendingBytes + w.detachedBytes))
 	w.stagedSeq++
 	mySeq := w.stagedSeq
 	if w.perShardLSN || r.Type == RecShardReset {
@@ -2734,7 +2736,7 @@ func (w *WAL) commitStagedLocked(prepared []Record, addedBytes int, lastLSN uint
 		}
 	}
 	w.pendingBytes += addedBytes
-	w.pendingBytesAtomic.Store(int64(w.pendingBytes))
+	w.pendingBytesAtomic.Store(int64(w.pendingBytes + w.detachedBytes))
 	w.stagedSeq += uint64(len(prepared))
 	mySeq := w.stagedSeq
 	if w.perShardLSN {
@@ -2801,6 +2803,12 @@ func (w *WAL) haltLocked(op string, cause error) error {
 			w.haltErrStr = cause.Error()
 		}
 		w.haltedAtomic.Store(true)
+		// the pending batch cannot flush again.  keep its length so Close
+		// reports the lost writes without holding their payloads.
+		clear(w.pending)
+		w.pendingArena = nil
+		w.pendingBytes = 0
+		w.pendingBytesAtomic.Store(int64(w.detachedBytes))
 		w.Logger().Error("wal: permanently halted on I/O error", "op", op, "err", cause)
 	}
 	w.stopFlushTimerLocked()
@@ -2811,9 +2819,6 @@ func (w *WAL) haltLocked(op string, cause error) error {
 		w.stagedShards[sid] = st
 	}
 	if len(w.pendingPooled) > 0 {
-		for i := range w.pending {
-			w.pending[i].Payload = nil
-		}
 		releaseWALBufs(w.pendingPooled)
 		w.pendingPooled = nil
 	}
@@ -3021,8 +3026,14 @@ func (w *WAL) leadFlushLocked() error {
 	w.recyclePending = nil
 	w.recycleArena = nil
 	w.recyclePooled = nil
+	// keep this batch in the shared budget while the stripe writes it.
+	// otherwise each stripe can detach a full node budget during a stall.
+	if w.stripeCount > 1 {
+		w.detachedBytes = w.pendingBytes
+	} else {
+		w.pendingBytesAtomic.Store(0)
+	}
 	w.pendingBytes = 0
-	w.pendingBytesAtomic.Store(0)
 	w.firstPendingMono = 0
 
 	activeFile := w.active.file
@@ -3152,9 +3163,13 @@ func (w *WAL) leadFlushLocked() error {
 
 	w.mu.Lock()
 
+	if w.detachedBytes != 0 {
+		w.detachedBytes = 0
+		w.pendingBytesAtomic.Store(int64(w.pendingBytes))
+	}
 	if ioErr != nil {
 		clear(batch)
-		w.encScratch.resetOrShrink(walScratchMaxCap)
+		w.encScratch.resetOrShrink(walScratchMaxCap / max(1, w.stripeCount))
 		err := w.haltLocked(ioOp, ioErr)
 		if batchDone != nil {
 			close(batchDone)
@@ -3296,22 +3311,22 @@ func (w *WAL) leadFlushLocked() error {
 	w.diskBytesWritten += int64(len(frame))
 
 	clear(batch)
-	if cap(batch) > walPendingMaxCap {
+	if cap(batch) > walPendingMaxCap/max(1, w.stripeCount) {
 		w.recyclePending = nil
 	} else {
 		w.recyclePending = batch[:0]
 	}
-	if cap(batchArena) > walScratchMaxCap {
+	if cap(batchArena) > walScratchMaxCap/max(1, w.stripeCount) {
 		w.recycleArena = nil
 	} else {
 		w.recycleArena = batchArena[:0]
 	}
-	if cap(batchPooled) > walPendingMaxCap {
+	if cap(batchPooled) > walPendingMaxCap/max(1, w.stripeCount) {
 		w.recyclePooled = nil
 	} else {
 		w.recyclePooled = batchPooled[:0]
 	}
-	w.encScratch.resetOrShrink(walScratchMaxCap)
+	w.encScratch.resetOrShrink(walScratchMaxCap / max(1, w.stripeCount))
 
 	// Wake all followers from this durable batch IMMEDIATELY — before any
 	// off-lock segment rotation runs! Because durableSeqAtomic >= batchMaxSeq is
@@ -4697,6 +4712,12 @@ func (w *WAL) hasUnpersistedCommittedLocked() bool {
 // When no shard has an unpersisted committed LSN, PersistCommittedAll returns
 // nil with zero disk I/O. Any I/O failure halts the WAL.
 func (w *WAL) PersistCommittedAll() error {
+	return w.PersistCommittedAllTrace(nil)
+}
+
+// PersistCommittedAllTrace adds only the commit points advanced by this
+// checkpoint to advanced.  a WAL batch can save the same LSN during checkpoint I/O.
+func (w *WAL) PersistCommittedAllTrace(advanced map[uint32]uint64) error {
 	if w.closedAtomic.Load() {
 		return ErrWALClosed
 	}
@@ -4737,7 +4758,7 @@ func (w *WAL) PersistCommittedAll() error {
 		return nil
 	}
 
-	return w.persistCheckpointsLocked()
+	return w.persistCheckpointsTraceLocked(advanced)
 }
 
 // ShardResetAnchor returns the most recent RecShardReset anchor record
@@ -4780,6 +4801,10 @@ func (w *WAL) ShardResetGens() map[uint32]uint64 {
 // w.ckptMu and leaves w.mu unlocked.  Any I/O failure halts the WAL to
 // preserve fsyncgate halt semantics.
 func (w *WAL) persistCheckpointsLocked() error {
+	return w.persistCheckpointsTraceLocked(nil)
+}
+
+func (w *WAL) persistCheckpointsTraceLocked(advanced map[uint32]uint64) error {
 	entries := make([]checkpointEntry, 0, len(w.ckpts))
 	for sid, clsn := range w.ckpts {
 		if clsn > 0 {
@@ -4858,6 +4883,9 @@ func (w *WAL) persistCheckpointsLocked() error {
 	for _, e := range commitEntries {
 		w.ckptCommitted[e.ShardID] = e.LSN
 		if e.LSN > w.persistedCommitted[e.ShardID] {
+			if advanced != nil {
+				advanced[e.ShardID] = e.LSN
+			}
 			w.persistedCommitted[e.ShardID] = e.LSN
 		}
 		w.syncDirtyCommitLocked(e.ShardID)
@@ -5135,7 +5163,7 @@ func (w *WAL) Close() error {
 	w.recyclePending = nil
 	w.recycleArena = nil
 	w.recyclePooled = nil
-	w.encScratch.resetOrShrink(walScratchMaxCap)
+	w.encScratch.resetOrShrink(walScratchMaxCap / max(1, w.stripeCount))
 	w.encScratch = batchEncoderScratch{}
 	w.leaderCond.Broadcast()
 	if flushErr != nil {
@@ -5152,8 +5180,8 @@ func (w *WAL) DurableLSN() uint64 {
 	return w.durableLSNAtomic.Load()
 }
 
-// PendingBytes returns the current number of buffered, unflushed WAL bytes
-// without acquiring the WAL mutex.
+// PendingBytes returns the buffered WAL bytes without locking.  striped
+// WALs include the batch in flight until its file sync returns.
 func (w *WAL) PendingBytes() int64 {
 	if w == nil {
 		return 0
@@ -5652,7 +5680,7 @@ func (w *WAL) Stats() Stats {
 		StagedLSN:            w.stagedLSN,
 		OldestRetainedLSN:    w.oldestRetainedLSN,
 		PendingRecords:       len(w.pending),
-		PendingBytes:         w.pendingBytes,
+		PendingBytes:         w.pendingBytes + w.detachedBytes,
 		BatchesWritten:       w.batchesWritten,
 		LZ4Batches:           w.lz4Batches,
 		RawBatches:           w.rawBatches,

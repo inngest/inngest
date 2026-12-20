@@ -794,6 +794,34 @@ func kvReadyForReclaim(kv *KVShard, target uint64) bool {
 		kv.EngineAppliedLSN() >= target && !kv.HasPendingApply()
 }
 
+// replication retries use the simulated clock.  a synchronous write after
+// follower restart can wait forever if only the caller advances that clock.
+func kvClusterClockRunner(ctx context.Context, simClk *sim.SimClock) func(func(context.Context) error) error {
+	return func(fn func(opCtx context.Context) error) error {
+		opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			ticker := time.NewTicker(2 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-ticker.C:
+					simClk.Advance(5 * time.Millisecond)
+				}
+			}
+		}()
+		err := fn(opCtx)
+		close(stopCh)
+		<-doneCh
+		return err
+	}
+}
+
 // TestKVPipelineClusterEverystateConform drives production-shaped 3-node
 // simulated clusters (both real Pebble on crashable MemFS and MemEngine, with
 // live Node.kvCommitPersistLoop, KVShard.runApplyWorker, and Controller),
@@ -974,7 +1002,9 @@ func TestKVPipelineClusterEverystateConform(t *testing.T) {
 			r.snapshotNode(origPrimary)
 
 			// LSN 8: Extend on new primary origFollower, replicated to restarted follower.
-			require.NoError(t, sc.client.KVExtend(ctx, trackedKey, baseMS+kvEncodeTTL(8).Milliseconds()))
+			require.NoError(t, kvClusterClockRunner(ctx, simClk)(func(opCtx context.Context) error {
+				return sc.client.KVExtend(opCtx, trackedKey, baseMS+kvEncodeTTL(8).Milliseconds())
+			}))
 			waitDrained(8, "LSN 8 applied on both replicas")
 
 			// Final reclaim on both replicas.
@@ -1525,32 +1555,7 @@ func runKVClusterConformChaosSeed(t *testing.T, everystateBin string, seed uint6
 		r.snapshotNode(nid)
 	}
 
-	// runWithClock advances simClk in small increments while fn runs so client
-	// backoff timers and lease/commit loops using SimClock never stall when a
-	// client RPC retries after a transfer or follower restart.
-	runWithClock := func(fn func(opCtx context.Context) error) error {
-		opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		stopCh := make(chan struct{})
-		doneCh := make(chan struct{})
-		go func() {
-			defer close(doneCh)
-			ticker := time.NewTicker(2 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopCh:
-					return
-				case <-ticker.C:
-					simClk.Advance(5 * time.Millisecond)
-				}
-			}
-		}()
-		err := fn(opCtx)
-		close(stopCh)
-		<-doneCh
-		return err
-	}
+	runWithClock := kvClusterClockRunner(ctx, simClk)
 
 	// Track key presence so randomized ops stay meaningful (Set, Extend,
 	// Delete, ListPush, Reclaim, TransferPrimary, Crash+Restart) within a

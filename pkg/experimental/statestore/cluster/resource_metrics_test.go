@@ -99,6 +99,14 @@ func TestMetricsOverloadDiskFullLabel(t *testing.T) {
 }
 
 func TestMetricsWALAdmissionAndDiskFull(t *testing.T) {
+	testMetricsWALAdmission(t, 1)
+}
+
+func TestMetricsStripedWALAdmissionAndDiskFull(t *testing.T) {
+	testMetricsWALAdmission(t, 4)
+}
+
+func testMetricsWALAdmission(t *testing.T, stripes int) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_767_001_000, 0))
 	walFS := &metricsClockAdvancingFS{
@@ -112,6 +120,7 @@ func TestMetricsWALAdmissionAndDiskFull(t *testing.T) {
 		Addr:                        "n-admission-wal:9000",
 		Clock:                       clk,
 		WALFS:                       walFS,
+		WALStripes:                  stripes,
 		WALDelay:                    10 * time.Second,
 		DiskRejectUsedPct:           90,
 		ShardFSFactory:              makeQueueSimShardFSFactory(7310),
@@ -155,21 +164,25 @@ func TestMetricsWALAdmissionAndDiskFull(t *testing.T) {
 	// Window 1: perform two synced WAL flushes with distinct deterministic fsync
 	// latencies (3500 us, then 600 us) so wal_fsync_last_us == 600 and
 	// windowed wal_fsync_max_us == 3500.
-	w := n.walCoord.WAL()
+	// write directly to an unmounted shard.  a write to a mounted shard
+	// advances its WAL past its runtime and fences it before admission.
+	const pendingShard = 101
+	require.NoError(t, n.walLayout.Bind(pendingShard))
+	w := n.shardWAL(pendingShard)
 	require.NotNil(t, w)
 	walFS.delayNS.Store(3500 * int64(time.Microsecond))
-	_, err = w.Append(wal.Record{ShardID: 1, Term: 1, LSN: 1, Type: wal.RecCreateRun, Payload: []byte("init-1")})
+	_, err = w.Append(wal.Record{ShardID: pendingShard, Term: 1, LSN: 1, Type: wal.RecCreateRun, Payload: []byte("init-1")})
 	require.NoError(t, err)
 	require.NoError(t, w.Flush())
 
 	walFS.delayNS.Store(600 * int64(time.Microsecond))
-	_, err = w.Append(wal.Record{ShardID: 1, Term: 1, LSN: 2, Type: wal.RecSaveStep, Payload: []byte("init-2")})
+	_, err = w.Append(wal.Record{ShardID: pendingShard, Term: 1, LSN: 2, Type: wal.RecSaveStep, Payload: []byte("init-2")})
 	require.NoError(t, err)
 	require.NoError(t, w.Flush())
 
 	// Append a buffered record without flushing so wal_pending_bytes > 0.
 	pendingPayload := bytes.Repeat([]byte("p"), 2048)
-	_, err = w.Append(wal.Record{ShardID: 1, Term: 1, LSN: 3, Type: wal.RecSaveStep, Payload: pendingPayload})
+	_, err = w.Append(wal.Record{ShardID: pendingShard, Term: 1, LSN: 3, Type: wal.RecSaveStep, Payload: pendingPayload})
 	require.NoError(t, err)
 	wantPending := int64(w.Stats().PendingBytes)
 	require.Greater(t, wantPending, int64(0))
@@ -473,7 +486,10 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 	nowMS := clk.NowMS()
 	gid := ulid.MustNew(uint64(nowMS), nil)
 	ptrHash := queue.PointerHash{0x12, 0x34, 0x56, 0x78}
-	for epoch := uint64(1); epoch <= 3; epoch++ {
+	// one flush leaves a file in L0.  multiple overlapping files can
+	// compact before the metrics scrape reads them.
+	{
+		const epoch = uint64(1)
 		entries := make([]queueengine.ColdIndexEntry, 0, 20)
 		for i := range 20 {
 			id := []byte(fmt.Sprintf("q-pebble-e%d-i%03d", epoch, i))
@@ -504,10 +520,10 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 	// Verify all 3 Pebble stores produced non-empty L0 state.
 	require.Greater(t, kvCS.l0Files, int64(0), "expected KV Pebble L0 files > 0 after 3 flushes")
 	require.Greater(t, idemCS.l0Files, int64(0), "expected Idem Pebble L0 files > 0 after 3 flushes")
-	require.Greater(t, qCS.l0Files, int64(0), "expected Queue PebbleColdIndex L0 files > 0 after 3 flushes")
+	require.Greater(t, qCS.l0Files, int64(0), "expected Queue PebbleColdIndex L0 files > 0 after flush")
 	require.Greater(t, kvCS.l0Bytes, int64(0), "expected KV Pebble L0 bytes > 0 after 3 flushes")
 	require.Greater(t, idemCS.l0Bytes, int64(0), "expected Idem Pebble L0 bytes > 0 after 3 flushes")
-	require.Greater(t, qCS.l0Bytes, int64(0), "expected Queue PebbleColdIndex L0 bytes > 0 after 3 flushes")
+	require.Greater(t, qCS.l0Bytes, int64(0), "expected Queue PebbleColdIndex L0 bytes > 0 after flush")
 
 	// FlushMetrics and unconditionally assert non-zero L0 files, L0 bytes, and
 	// L0 sublevels on the exported gauges for every Pebble store (kv, idem, queue).

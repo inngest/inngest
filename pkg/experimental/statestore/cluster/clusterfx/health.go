@@ -70,6 +70,8 @@ type HealthStatus struct {
 	MountedShards      int    `json:"mounted_shards"`
 	OpenPrimaries      int    `json:"open_primaries"`
 	WALHalted          bool   `json:"wal_halted,omitempty"`
+	WALStripes         int    `json:"wal_stripes,omitempty"`
+	HaltedWALStripes   []int  `json:"halted_wal_stripes,omitempty"`
 	DiskFull           bool   `json:"disk_full,omitempty"`
 	UnhealthyShards    int    `json:"unhealthy_shards,omitempty"`
 	ApplyStalledShards int    `json:"apply_stalled_shards,omitempty"`
@@ -112,10 +114,11 @@ type DebugReportsResponse struct {
 
 // DebugShardsResponse is the JSON payload served by GET /debug/shards.
 type DebugShardsResponse struct {
-	ReclaimBlockedBy wal.ReclaimBlocker   `json:"reclaim_blocked_by,omitzero"`
-	NodeID           string               `json:"node_id"`
-	TableVersion     uint64               `json:"table_version"`
-	Shards           []cluster.ShardDebug `json:"shards"`
+	ReclaimBlockedBy   wal.ReclaimBlocker         `json:"reclaim_blocked_by,omitzero"`
+	WALReclaimBlockers map[int]wal.ReclaimBlocker `json:"wal_reclaim_blockers,omitempty"`
+	NodeID             string                     `json:"node_id"`
+	TableVersion       uint64                     `json:"table_version"`
+	Shards             []cluster.ShardDebug       `json:"shards"`
 }
 
 // DebugTopKResponse is the JSON payload served by GET /debug/topk.
@@ -170,7 +173,7 @@ func (s *Store) HealthStatus() HealthStatus {
 		st.Reason = "node was removed from cluster"
 		return st
 	}
-	if st.WALHalted {
+	if st.allWALsHalted() {
 		st.Status = statusUnhealthy
 		st.Reason = "shared WAL is halted"
 		return st
@@ -179,11 +182,17 @@ func (s *Store) HealthStatus() HealthStatus {
 	return st
 }
 
-// ReadyStatus computes the current readiness status of the node: it must be
-// started, not draining or closed, have a healthy WAL and disk headroom, have a
-// non-empty routing table with a known coordinator leader, be registered in the
-// table, and have all assigned shards mounted, healthy, not apply-stalled, and
-// open/in-sync.
+func shardWALHalted(node *cluster.Node, id uint32) bool {
+	coord := node.WALCoordinatorForShard(id)
+	return coord != nil && coord.WAL() != nil && coord.WAL().Halted()
+}
+
+func (st HealthStatus) allWALsHalted() bool {
+	return st.WALHalted && len(st.HaltedWALStripes) == st.WALStripes
+}
+
+// ReadyStatus checks the node and all assigned shards on working WAL stripes.
+// a halted stripe must not remove other stripes from service.
 func (s *Store) ReadyStatus() HealthStatus {
 	st := s.baseStatus()
 	if rc := s.raftCoordPtr.Load(); rc != nil {
@@ -204,7 +213,7 @@ func (s *Store) ReadyStatus() HealthStatus {
 		st.Status = statusNotReady
 		st.Reason = "node is not started"
 		return st
-	case st.WALHalted:
+	case st.allWALsHalted():
 		st.Status = statusNotReady
 		st.Reason = "shared WAL is halted"
 		return st
@@ -235,6 +244,11 @@ func (s *Store) ReadyStatus() HealthStatus {
 		st.Reason = "node was removed from cluster"
 		return st
 	}
+	if row.BootID != node.BootID() {
+		st.Status = statusNotReady
+		st.Reason = "routing table names a previous process"
+		return st
+	}
 	if row.Drain {
 		st.Status = statusNotReady
 		st.Reason = "node is marked draining"
@@ -247,7 +261,12 @@ func (s *Store) ReadyStatus() HealthStatus {
 	}
 
 	assigned := tbl.ShardsForNode(s.cfg.NodeID)
+	halted := 0
 	for _, sr := range assigned {
+		if st.WALHalted && shardWALHalted(node, sr.ShardID) {
+			halted++
+			continue
+		}
 		rep := s.replicaHealth(sr.ShardID)
 		if rep == nil {
 			st.Status = statusNotReady
@@ -277,6 +296,11 @@ func (s *Store) ReadyStatus() HealthStatus {
 		}
 	}
 
+	if halted > 0 && halted == len(assigned) {
+		st.Status = statusNotReady
+		st.Reason = "all assigned shards have halted WALs"
+		return st
+	}
 	st.Status = statusReady
 	return st
 }
@@ -290,7 +314,14 @@ func (s *Store) baseStatus() HealthStatus {
 	}
 	node := s.nodePtr.Load()
 	if node != nil {
-		st.WALHalted = node.WALHalted()
+		coords := node.WALCoordinators()
+		st.WALStripes = len(coords)
+		for i, wc := range coords {
+			if w := wc.WAL(); w != nil && w.Halted() {
+				st.HaltedWALStripes = append(st.HaltedWALStripes, i)
+			}
+		}
+		st.WALHalted = len(st.HaltedWALStripes) > 0
 		st.DiskFull = node.DiskFull()
 	}
 	coord := s.currentCoord()
@@ -321,7 +352,7 @@ func (s *Store) baseStatus() HealthStatus {
 		if sr.Primary == s.cfg.NodeID && rep.IsOpen() {
 			st.OpenPrimaries++
 		}
-		if rep.UnhealthyError() != nil {
+		if rep.UnhealthyError() != nil || (st.WALHalted && shardWALHalted(node, sr.ShardID)) {
 			st.UnhealthyShards++
 		}
 		if rep.ApplyStalled() {
@@ -547,14 +578,32 @@ func (s *Store) handleDebugShards(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	var blocker wal.ReclaimBlocker
-	if coord := node.WALCoordinator(); coord != nil && coord.WAL() != nil {
-		blocker = coord.WAL().ReclaimBlockedBy()
+	coords := node.WALCoordinators()
+	var blockers map[int]wal.ReclaimBlocker
+	for i, coord := range coords {
+		if coord.WAL() == nil {
+			continue
+		}
+		b := coord.WAL().ReclaimBlockedBy()
+		if b.Reason == "" {
+			continue
+		}
+		if blocker.Reason == "" {
+			blocker = b
+		}
+		if len(coords) > 1 {
+			if blockers == nil {
+				blockers = make(map[int]wal.ReclaimBlocker)
+			}
+			blockers[i] = b
+		}
 	}
 	writeJSON(w, http.StatusOK, DebugShardsResponse{
-		ReclaimBlockedBy: blocker,
-		NodeID:           s.cfg.NodeID,
-		TableVersion:     tableVersion,
-		Shards:           shards,
+		ReclaimBlockedBy:   blocker,
+		WALReclaimBlockers: blockers,
+		NodeID:             s.cfg.NodeID,
+		TableVersion:       tableVersion,
+		Shards:             shards,
 	})
 }
 

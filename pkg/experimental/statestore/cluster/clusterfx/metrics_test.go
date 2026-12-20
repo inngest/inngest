@@ -3,6 +3,7 @@ package clusterfx
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/inngest/inngest/pkg/logger"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
@@ -285,6 +287,10 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 		"otel_scope_schema_url",
 	}
 	forbiddenValues := []string{"127.0.0.1", s.NodeID()}
+	syncBounds := []string{"+Inf"}
+	for _, bound := range wal.FsyncDurationBoundsUS {
+		syncBounds = append(syncBounds, strconv.FormatInt(bound, 10))
+	}
 
 	families := scrapeMetrics(t, s.HTTPAddr())
 	for _, want := range append(wantFamilies, ageFamilies...) {
@@ -296,10 +302,17 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 		}
 		for _, m := range fam.GetMetric() {
 			for _, l := range m.GetLabel() {
-				if l.GetName() == "age" {
+				switch l.GetName() {
+				case "age":
 					require.Contains(t, ageFamilies, name)
 					require.Contains(t, ageBuckets, l.GetValue())
-				} else {
+				case "stripe":
+					require.True(t, strings.HasPrefix(name, "inngest_statestore_wal_stripe_"))
+					require.Equal(t, "0", l.GetValue())
+				case "upper_us":
+					require.Equal(t, "inngest_statestore_wal_stripe_fsync_total", name)
+					require.Contains(t, syncBounds, l.GetValue())
+				default:
 					require.Contains(t, allowedLabels, l.GetName(), "metric %s has unexpected label %s=%s", name, l.GetName(), l.GetValue())
 				}
 				for _, bad := range forbiddenValues {

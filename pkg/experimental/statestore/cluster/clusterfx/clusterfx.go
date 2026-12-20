@@ -228,6 +228,7 @@ type TuningConfig struct {
 	MaxDrift                time.Duration
 	StepInterval            time.Duration
 	WALSegmentBytes         int64
+	WALStripes              int
 	WALDelay                time.Duration
 	StuckFenceEscalateBytes int64
 	StuckFenceEscalateAfter time.Duration
@@ -649,6 +650,9 @@ func (c Config) Validate() error {
 	}
 	if c.Tuning.WALSegmentBytes < 0 {
 		return fmt.Errorf("clusterfx: WALSegmentBytes must be >= 0, got %d", c.Tuning.WALSegmentBytes)
+	}
+	if c.Tuning.WALStripes < 0 || c.Tuning.WALStripes > cluster.MaxWALStripes {
+		return fmt.Errorf("clusterfx: WALStripes must be between 0 and %d, got %d", cluster.MaxWALStripes, c.Tuning.WALStripes)
 	}
 	if c.Tuning.WALDelay < 0 {
 		return fmt.Errorf("clusterfx: WALDelay must be >= 0, got %s", c.Tuning.WALDelay)
@@ -1250,6 +1254,9 @@ func (c Config) withDefaults() Config {
 	if c.Admission.WALMaxPendingBytes == 0 {
 		c.Admission.WALMaxPendingBytes = cluster.DefaultWALMaxPendingBytes
 	}
+	if c.Tuning.WALStripes == 0 {
+		c.Tuning.WALStripes = 1
+	}
 	if hasRun, _, _, _ := c.activeShardKinds(); c.Tuning.RunIndexBudgetBytes == 0 && hasRun {
 		if _, resolved, err := c.planNodeMemoryBudget(); err == nil {
 			c.Tuning.RunIndexBudgetBytes = resolved
@@ -1482,6 +1489,7 @@ func (s *Store) readySnapshot() (bool, map[string]any) {
 		"assigned_shards": st.AssignedShards,
 		"mounted_shards":  st.MountedShards,
 		"open_primaries":  st.OpenPrimaries,
+		"wal_stripes":     st.WALStripes,
 	}
 	if st.LeaderAddr != "" {
 		details["leader_addr"] = st.LeaderAddr
@@ -1491,6 +1499,7 @@ func (s *Store) readySnapshot() (bool, map[string]any) {
 	}
 	if st.WALHalted {
 		details["wal_halted"] = true
+		details["halted_wal_stripes"] = st.HaltedWALStripes
 	}
 	if st.DiskFull {
 		details["disk_full"] = true
@@ -1761,6 +1770,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 		Transport:                       tr,
 		Logger:                          slogr.With("component", "node"),
 		WALSegmentBytes:                 cfg.Tuning.WALSegmentBytes,
+		WALStripes:                      cfg.Tuning.WALStripes,
 		WALDelay:                        cfg.Tuning.WALDelay,
 		WALMaxPendingBytes:              cfg.Admission.WALMaxPendingBytes,
 		NodeMemoryTotalBytes:            cfg.Admission.NodeMemoryTotalBytes,

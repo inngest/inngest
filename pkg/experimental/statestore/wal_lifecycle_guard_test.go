@@ -23,6 +23,8 @@ const walImportPath = "github.com/inngest/inngest/pkg/experimental/statestore/wa
 // open WAL / coordinator instances and must never be referenced from guarded
 // KV or Queue production code outside pkg/experimental/statestore/shard.
 var forbiddenWALPackageFuncs = map[string]bool{
+	"OpenStripes":           true,
+	"ShareNodeAdmission":    true,
 	"NewNodeWALCoordinator": true,
 	"Open":                  true,
 }
