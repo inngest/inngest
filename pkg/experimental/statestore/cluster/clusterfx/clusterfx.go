@@ -1695,6 +1695,7 @@ func (s *Store) startLocked(ctx context.Context) error {
 
 		s.ctrl = cluster.NewController(rc, cluster.ControllerConfig{
 			Clock:        cfg.Clock,
+			Transport:    tr,
 			LeaseTTL:     cfg.Tuning.LeaseTTL,
 			MaxDrift:     cfg.Tuning.MaxDrift,
 			StepInterval: cfg.Tuning.StepInterval,
