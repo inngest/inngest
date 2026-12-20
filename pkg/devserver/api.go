@@ -142,8 +142,13 @@ func (a devapi) UI(w http.ResponseWriter, r *http.Request) {
 
 // Info returns information about the dev server and its registered functions.
 func (a devapi) Info(w http.ResponseWriter, r *http.Request) {
-	// Return 404 in self-hosted mode
-	if a.devserver.Opts.Config.ServerKind == "cloud" {
+	// `inngest start` runs in cloud mode but still serves the dashboard, which
+	// loads its status from this endpoint (the UI uses isSingleNodeService to
+	// adapt). Serve it whenever the UI is enabled; keep the endpoint hidden
+	// only when the UI is disabled in cloud mode. Connection strings that can
+	// carry credentials are redacted below, so this is safe to serve without a
+	// signing key.
+	if a.devserver.Opts.Config.ServerKind == "cloud" && a.disableUI {
 		http.NotFound(w, r)
 		return
 	}
@@ -197,9 +202,16 @@ func (a devapi) Info(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// This endpoint is served without a signing key so the dev UI can load.
+	// Redact connection strings, which can embed credentials in self-hosted
+	// mode; the UI does not use them.
+	opts := a.devserver.Opts
+	opts.PostgresURI = ""
+	opts.RedisURI = ""
+
 	ir := InfoResponse{
 		Version:             version.Print(),
-		StartOpts:           a.devserver.Opts,
+		StartOpts:           opts,
 		Functions:           funcs,
 		Handlers:            a.devserver.handlers,
 		IsSingleNodeService: a.devserver.IsSingleNodeService(),
