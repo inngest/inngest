@@ -895,10 +895,16 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 				}
 				g.mu.Unlock()
 
+				// Evict all ReadyHub entries and clear replay cache for this
+				// reclaimed partition before closing p.qv2 (off p.mu/g.mu).
+				p.clearClaimReplay()
+				g.evictPartitionFromReadyHubDirect(ent.partID, p)
+
 				// Never block applyUpTo on waitInFlightWrites(); ReclaimPartition
 				// drains in-flight writers before staging qPartOpReclaim, and
 				// p.retired + concurrency-safe Close() handle any stragglers.
 				p.retired.Store(true)
+				p.signalWake()
 
 				p.outboxMu.Lock()
 				p.outboxStaging = nil
@@ -1100,6 +1106,11 @@ func (g *QueueGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (Pa
 		drainCh = part.writeDrainCh
 	}
 	part.mu.Unlock()
+
+	// Evict frozen partition's pointers from ReadyHub, clear its replay cache,
+	// and wake any parked ClaimWork callers immediately so they observe ErrPartFrozen.
+	part.clearClaimReplay()
+	g.evictPartitionFromReadyHub(req.PartitionID, part)
 
 	stagedOrCommitted := false
 	defer func() {
@@ -1741,6 +1752,10 @@ func (g *QueueGroup) ActivatePartition(ctx context.Context, req PartActivateReq,
 	}); err != nil {
 		return PartActivateResp{}, err
 	}
+	part.signalWake()
+	if part.isActiveForReady() && g.Role() == queuev2.RolePrimary && !g.rt.Fenced() {
+		g.syncPartitionReadyIntoHub(part)
+	}
 	return PartActivateResp{Activated: true}, nil
 }
 
@@ -1808,12 +1823,18 @@ func (g *QueueGroup) UnfreezePartition(ctx context.Context, req PartUnfreezeReq)
 	}
 
 	curSeq := part.currentLastSeq()
+	part.clearClaimReplay()
 	if _, err := g.stageAndCommitControlOp(ctx, req.PartitionID, req.NewEpoch, curSeq, qPartControlOp{
 		op:            qPartOpUnfreeze,
 		expectedEpoch: req.ExpectedEpoch,
 		newEpoch:      req.NewEpoch,
 	}); err != nil {
 		return PartUnfreezeResp{}, err
+	}
+	part.clearClaimReplay()
+	part.signalWake()
+	if part.isActiveForReady() && g.Role() == queuev2.RolePrimary && !g.rt.Fenced() {
+		g.syncPartitionReadyIntoHub(part)
 	}
 	return PartUnfreezeResp{Unfrozen: true}, nil
 }
@@ -1911,6 +1932,11 @@ func (g *QueueGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (
 	part.reclaimFencing = true
 	part.stateGen.Add(1)
 	part.mu.Unlock()
+
+	// Evict reclaimed partition's pointers from ReadyHub, clear its replay cache,
+	// and wake any parked ClaimWork callers immediately so they observe ErrPartReclaimed.
+	part.clearClaimReplay()
+	g.evictPartitionFromReadyHub(req.PartitionID, part)
 
 	reclaimStaged := false
 	defer func() {

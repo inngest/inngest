@@ -164,6 +164,11 @@ type stagedItemKeyEntry struct {
 	resetGen uint64
 }
 
+type claimReplayEpochEntry struct {
+	epoch partition.OwnershipEpoch
+	gen   uint64
+}
+
 type queueGroupPartition struct {
 	partID       partition.PartitionID
 	group        *QueueGroup
@@ -193,6 +198,17 @@ type queueGroupPartition struct {
 	// quorum commit.
 	stagedKeysMu   sync.Mutex
 	stagedItemKeys map[stqueue.ItemKey]stagedItemKeyEntry
+
+	// Per-partition ClaimWork replay cache and epoch fence (standalone leaf locks;
+	// never held across QueueGroup, queuev2, or ReadyHub locks).
+	claimReplay      *queueengine.ClaimWorkReplayCache
+	claimReplayMu    sync.RWMutex
+	claimReplayEpoch map[queueengine.ClaimWorkNonceKey]claimReplayEpochEntry
+
+	// partWakeMu guards partWakeCh, closed and replaced whenever this partition
+	// becomes ready, frozen, reclaimed, activated, or deactivated. Leaf lock.
+	partWakeMu sync.Mutex
+	partWakeCh chan struct{}
 
 	// mu guards partition lifecycle, fencing, epoch, watermarks, and migration state.
 	// Lock hierarchy: QueueGroup.mu -> queueGroupPartition.mu.
@@ -457,6 +473,11 @@ func (p *queueGroupPartition) noteUncheckpointedGroupLSN(lsn uint64) {
 
 func (p *queueGroupPartition) closeHandles() {
 	p.retired.Store(true)
+	p.clearClaimReplay()
+	p.signalWake()
+	if p.group != nil && p.group.readyHub != nil {
+		p.group.readyHub.WakeAll()
+	}
 	if p.qv2 != nil {
 		_ = p.qv2.Close()
 	}
@@ -492,18 +513,36 @@ type QueueGroup struct {
 	metaFS           sys.FileStore
 	deferEngineApply bool
 
-	arenaBudget *queuev2.ElasticArenaBudget
-	readPool    *coldlog.ReadBufferPool
-	readyHub    *queueengine.ReadyHub
-	readySink   queuev2.ReadySink
-	outboxReg   *outbox.DestRegistry
+	arenaBudget  *queuev2.ElasticArenaBudget
+	readPool     *coldlog.ReadBufferPool
+	readyHub     *queueengine.ReadyHub
+	ownsReadyHub bool
+	readySink    queuev2.ReadySink
+	outboxReg    *outbox.DestRegistry
 
 	overlayBytes         int64
 	overlayBytesOverride atomic.Int64
 	maxOverlayBytes      atomic.Int64
 
-	roleMu sync.Mutex
-	role   atomic.Uint32
+	roleMu      sync.Mutex
+	role        atomic.Uint32
+	primaryChMu sync.Mutex
+	primaryCh   chan struct{}
+
+	// ptrPartMu guards ptrToPart, a lightweight routing hint from PointerKey
+	// to owning PartitionID for ReadyHub-backed ClaimWork. Strict leaf lock.
+	ptrPartMu sync.RWMutex
+	ptrToPart map[stqueue.PointerKey]partition.PartitionID
+
+	// nonceFlightMu deduplicates concurrent ClaimWorkAnyPartition calls carrying
+	// the same (OwnerID, Seq) nonce across partitions. Leaf lock.
+	nonceFlightMu sync.Mutex
+	nonceFlight   map[queueengine.ClaimWorkNonceKey]chan struct{}
+
+	// syncHubMu serializes SyncReadyHub passes; readyNotifyGen bumps on live
+	// OnPointerReady notifications so SyncReadyHub never drops concurrent enqueues.
+	syncHubMu      sync.Mutex
+	readyNotifyGen atomic.Uint64
 
 	unflushedControlLSN atomic.Uint64
 
@@ -630,9 +669,15 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		}
 	}
 
+	readyHub := cfg.ReadyHub
+	ownsReadyHub := false
+	if readyHub == nil {
+		readyHub = queueengine.NewReadyHub(clk, 0, 0)
+		ownsReadyHub = true
+	}
 	readySink := cfg.ReadySink
-	if readySink == nil && cfg.ReadyHub != nil {
-		readySink = ReadyHubSink{Hub: cfg.ReadyHub}
+	if readySink == nil && readyHub != nil {
+		readySink = ReadyHubSink{Hub: readyHub}
 	}
 
 	outboxReg := cfg.OutboxRegistry
@@ -647,6 +692,11 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		} else {
 			initRole = queuev2.RolePrimary
 		}
+	}
+
+	primaryCh := make(chan struct{})
+	if initRole != queuev2.RolePrimary || cfg.StartFenced {
+		close(primaryCh)
 	}
 
 	g := &QueueGroup{
@@ -664,10 +714,14 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		deferEngineApply:  cfg.DeferEngineApply,
 		arenaBudget:       cfg.ArenaBudget,
 		readPool:          cfg.ReadBufferPool,
-		readyHub:          cfg.ReadyHub,
+		readyHub:          readyHub,
+		ownsReadyHub:      ownsReadyHub,
 		readySink:         readySink,
 		outboxReg:         outboxReg,
 		overlayBytes:      overlayLimit,
+		primaryCh:         primaryCh,
+		ptrToPart:         make(map[stqueue.PointerKey]partition.PartitionID),
+		nonceFlight:       make(map[queueengine.ClaimWorkNonceKey]chan struct{}),
 		partitions:        make(map[partition.PartitionID]*queueGroupPartition),
 		reclaimedBelow:    make(map[partition.PartitionID]partition.OwnershipEpoch),
 		cpActivatedEpochs: make(map[partition.PartitionID]partition.OwnershipEpoch),
@@ -813,21 +867,41 @@ func (g *QueueGroup) SetRole(role queuev2.Role) {
 		return
 	}
 	g.roleMu.Lock()
-	defer g.roleMu.Unlock()
-	if role == queuev2.RolePrimary && g.rt != nil && (g.rt.Fenced() || g.rt.ReplicaOnly()) {
+	if role == queuev2.RolePrimary && g.rt != nil && (g.rt.Closed() || g.rt.Fenced() || g.rt.ReplicaOnly()) {
 		role = queuev2.RoleFollower
 	}
 	g.role.Store(uint32(role))
-	for _, p := range g.sortedPartitionsSnapshot() {
+	if role == queuev2.RolePrimary {
+		g.reopenPrimaryAbortCh()
+	} else {
+		g.closePrimaryAbortCh()
+	}
+	parts := g.sortedPartitionsSnapshot()
+	for _, p := range parts {
 		if p.qv2 != nil {
 			p.qv2.SetRole(role)
 		}
 	}
+	g.roleMu.Unlock()
+
+	if role == queuev2.RoleFollower {
+		for _, p := range parts {
+			p.clearClaimReplay()
+			p.signalWake()
+		}
+		if g.readyHub != nil {
+			g.readyHub.WakeAll()
+		}
+	}
 }
 
-// OnBecamePrimary switches all mounted partitions to RolePrimary when unfenced.
+// OnBecamePrimary switches all mounted partitions to RolePrimary when unfenced
+// and populates ReadyHub from active partitions.
 func (g *QueueGroup) OnBecamePrimary() {
 	g.SetRole(queuev2.RolePrimary)
+	if g.Role() == queuev2.RolePrimary {
+		_ = g.SyncReadyHub(context.Background())
+	}
 }
 
 // OnSteppedDown switches all mounted partitions to RoleFollower and closes any
@@ -1024,6 +1098,7 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 		}
 		p.mu.RLock()
 		rec := p.reclaimed
+		frozen := p.frozen || p.freezeFencing
 		partAppliedLSN := p.lastAppliedGroupLSN
 		partAppliedSeq := p.appliedPartSeq
 		clDigest := p.coldLogDigest
@@ -1031,9 +1106,47 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 		if rec || p.qv2 == nil {
 			continue
 		}
+		if frozen || p.poolMeta().State == pebblepool.StateFrozen {
+			// FreezePartition already durably checkpointed p.qv2 before entering
+			// StateFrozen. When p.qv2 pins no WAL records, still record the sidecar
+			// and clear minUncheckpointedGroupLSN after flushDBContext so frozen
+			// partitions never wedge WALReclaimFloor().
+			if p.qv2.WALReclaimFloor() == 0 {
+				ckptSeq := max(p.qv2.CheckpointSeq(), partAppliedSeq)
+				ckptLSN := partAppliedLSN
+				if ckptLSN == 0 && lsn > 0 {
+					ckptLSN = lsn
+				}
+				recs = append(recs, ckptRecord{
+					p:             p,
+					ckptLSN:       ckptLSN,
+					ckptSeq:       ckptSeq,
+					coldLogDigest: clDigest,
+					hasCkpt:       true,
+				})
+			}
+			continue
+		}
 		info, err := p.qv2.Checkpoint(ctx)
 		if err != nil {
 			if p.retired.Load() {
+				continue
+			}
+			if errors.Is(err, pebblepool.ErrPartitionFrozen) {
+				if p.qv2.WALReclaimFloor() == 0 {
+					ckptSeq := max(p.qv2.CheckpointSeq(), partAppliedSeq)
+					ckptLSN := partAppliedLSN
+					if ckptLSN == 0 && lsn > 0 {
+						ckptLSN = lsn
+					}
+					recs = append(recs, ckptRecord{
+						p:             p,
+						ckptLSN:       ckptLSN,
+						ckptSeq:       ckptSeq,
+						coldLogDigest: clDigest,
+						hasCkpt:       true,
+					})
+				}
 				continue
 			}
 			return 0, err
@@ -1218,12 +1331,20 @@ func (g *QueueGroup) MarkCPActivated(partID partition.PartitionID, epoch partiti
 	g.recordCPKnownEpoch(partID, epoch)
 	g.recordCPActivatedEpoch(partID, epoch)
 	if p := g.partition(partID); p != nil {
+		activatedNow := false
 		p.mu.Lock()
 		if !p.reclaimed && epoch > p.cpActivatedEpoch {
 			p.cpActivatedEpoch = epoch
 			p.stateGen.Add(1)
+			activatedNow = p.active && !p.frozen && !p.freezeFencing
 		}
 		p.mu.Unlock()
+		if activatedNow {
+			p.signalWake()
+			if g.Role() == queuev2.RolePrimary && g.rt != nil && !g.rt.Fenced() {
+				g.syncPartitionReadyIntoHub(p)
+			}
+		}
 	}
 }
 
@@ -1239,6 +1360,9 @@ func (g *QueueGroup) PartitionForAccess(
 	}
 	part := g.partition(partID)
 	if part == nil {
+		if reqEpoch.Valid() && reqEpoch < g.reclaimedBelowFor(partID) {
+			return nil, qPartReadToken{}, ErrPartReclaimed
+		}
 		return nil, qPartReadToken{}, ErrPartNotFound
 	}
 	part.mu.RLock()
@@ -1299,20 +1423,27 @@ func (g *QueueGroup) SyncPartitionsFromTable(tbl *Table) error {
 			if row.OwnerActivated {
 				cpEp = row.OwnershipEpoch
 			}
-			_, err := g.ensurePartition(context.Background(), row.PartitionID, row.OwnershipEpoch, row.OwnerActivated, cpEp)
+			created, err := g.ensurePartition(context.Background(), row.PartitionID, row.OwnershipEpoch, row.OwnerActivated, cpEp)
 			if errors.Is(err, ErrPartReclaimed) {
 				continue
 			}
 			if err != nil {
 				return err
 			}
+			if row.OwnerActivated && created != nil && created.isActiveForReady() && g.Role() == queuev2.RolePrimary && !g.rt.Fenced() {
+				g.syncPartitionReadyIntoHub(created)
+				created.signalWake()
+			}
 			continue
 		}
 
 		existing.mu.Lock()
 		clearCachedCP := false
+		becameActive := false
+		deactivated := false
 		if !existing.reclaimed {
 			if row.OwnerActivated {
+				wasActive := existing.active && !existing.frozen && !existing.freezeFencing && existing.cpActivatedEpoch >= existing.localEpoch
 				if row.OwnershipEpoch > existing.cpActivatedEpoch {
 					existing.cpActivatedEpoch = row.OwnershipEpoch
 					existing.stateGen.Add(1)
@@ -1321,17 +1452,29 @@ func (g *QueueGroup) SyncPartitionsFromTable(tbl *Table) error {
 					existing.active = true
 					existing.stateGen.Add(1)
 				}
+				nowActive := existing.active && !existing.frozen && !existing.freezeFencing && existing.cpActivatedEpoch >= existing.localEpoch
+				becameActive = !wasActive && nowActive
 			} else if row.OwnershipEpoch >= existing.localEpoch {
 				clearCachedCP = true
 				if existing.cpActivatedEpoch != 0 {
 					existing.cpActivatedEpoch = 0
 					existing.stateGen.Add(1)
+					deactivated = true
 				}
 			}
 		}
 		existing.mu.Unlock()
 		if clearCachedCP {
 			g.clearCPActivatedEpoch(row.PartitionID)
+		}
+		if deactivated {
+			existing.clearClaimReplay()
+			g.evictPartitionFromReadyHub(existing.partID, existing)
+		} else if becameActive {
+			existing.signalWake()
+			if g.Role() == queuev2.RolePrimary && !g.rt.Fenced() {
+				g.syncPartitionReadyIntoHub(existing)
+			}
 		}
 	}
 
@@ -1340,12 +1483,18 @@ func (g *QueueGroup) SyncPartitionsFromTable(tbl *Table) error {
 			continue
 		}
 		g.clearCPActivatedEpoch(p.partID)
+		deactivated := false
 		p.mu.Lock()
 		if p.cpActivatedEpoch != 0 {
 			p.cpActivatedEpoch = 0
 			p.stateGen.Add(1)
+			deactivated = true
 		}
 		p.mu.Unlock()
+		if deactivated {
+			p.clearClaimReplay()
+			g.evictPartitionFromReadyHub(p.partID, p)
+		}
 	}
 	return nil
 }
@@ -1487,6 +1636,10 @@ func (g *QueueGroup) buildPartitionEngines(
 		return err
 	}
 
+	sink := g.cfg.ReadySink
+	if sink == nil && g.readyHub != nil {
+		sink = queueGroupReadySink{group: g, part: part, hub: g.readyHub}
+	}
 	qv2Cfg := queuev2.Config{
 		PartitionID:             partID,
 		OwnershipEpoch:          epoch,
@@ -1496,7 +1649,7 @@ func (g *QueueGroup) buildPartitionEngines(
 		FS:                      partFS,
 		Clock:                   g.clock,
 		Logger:                  g.logger,
-		ReadySink:               g.readySink,
+		ReadySink:               sink,
 		Budget:                  g.arenaBudget,
 		ArenaMaxBytes:           g.cfg.ArenaMaxBytes,
 		HotHeadMaxItems:         g.cfg.HotHeadMaxItems,
@@ -1862,6 +2015,7 @@ func (g *QueueGroup) reopenAllPartitionsFromDB(
 	g.mu.Lock()
 	g.partitions = nextParts
 	g.mu.Unlock()
+	g.clearPtrToPart()
 
 	for _, p := range nextParts {
 		p.qv2.SetRole(g.Role())
@@ -2013,6 +2167,7 @@ func (g *QueueGroup) hideAndResetGroupInDB(ctx context.Context) error {
 	clear(g.cpKnownEpochs)
 	clear(g.knownColdLogParts)
 	g.mu.Unlock()
+	g.clearPtrToPart()
 
 	g.applyQMu.Lock()
 	g.applyQueue = nil
@@ -2215,6 +2370,9 @@ func (g *QueueGroup) preparePrimaryWrite(
 	}
 	part := g.partition(partID)
 	if part == nil {
+		if epoch.Valid() && epoch < g.reclaimedBelowFor(partID) {
+			return nil, ErrPartReclaimed
+		}
 		return nil, ErrPartNotFound
 	}
 	if err := part.beginWrite(epoch); err != nil {
@@ -2404,30 +2562,61 @@ func validateGroupEnqueueReq(req *stqueue.EnqueueReq) (stqueue.ItemKey, error) {
 	if len(req.ItemID) == 0 || len(req.ItemID) > stqueue.MaxItemIDBytes {
 		return stqueue.ItemKey{}, stqueue.ErrInvalidArg
 	}
+	if stqueue.IsFinalizeItemID(req.ItemID) {
+		return stqueue.ItemKey{}, stqueue.ErrInvalidArg
+	}
+	if stqueue.IsFinalizePointer(req.Pointer) {
+		return stqueue.ItemKey{}, stqueue.ErrInvalidArg
+	}
 	if len(req.ConstraintKeys) > stqueue.MaxConstraintKeysBytes {
 		return stqueue.ItemKey{}, stqueue.ErrInvalidArg
 	}
 	if len(req.Payload) > stqueue.MaxItemPayloadBytes {
 		return stqueue.ItemKey{}, stqueue.ErrInvalidArg
 	}
+	if req.HasSingletonKey || req.FinalizeOnEmpty || (req.Flags&stqueue.ItemFlagFinalizeOnEmpty != 0) {
+		if req.GroupID == ([16]byte{}) {
+			return stqueue.ItemKey{}, stqueue.ErrInvalidArg
+		}
+	}
+	if req.PriorityHint > 0 {
+		lvl := req.PriorityScopeLevel
+		if lvl == 0 {
+			lvl = stqueue.ScopeLevelL4
+		}
+		if lvl != stqueue.ScopeLevelL4 && lvl != stqueue.ScopeLevelPointer {
+			return stqueue.ItemKey{}, stqueue.ErrInvalidArg
+		}
+	}
 	return stqueue.HashItemID(req.ItemID), nil
 }
 
 func buildQueueWALEnqueueOp(req stqueue.EnqueueReq, itemKey stqueue.ItemKey, nowMS int64) queuev2.WALOp {
+	flags := req.Flags &^ stqueue.ItemFlagFinalize
+	if req.FinalizeOnEmpty {
+		flags |= stqueue.ItemFlagFinalizeOnEmpty
+	}
 	return queuev2.WALOp{
-		Kind:           queuev2.OpEnqueue,
-		NowMS:          nowMS,
-		Pointer:        req.Pointer,
-		ItemID:         slices.Clone(req.ItemID),
-		ItemKey:        itemKey,
-		GroupID:        req.GroupID,
-		AtMS:           req.AtMS,
-		Flags:          req.Flags,
-		Attempt:        req.Attempt,
-		PointerFlags:   req.PointerFlags,
-		Sequential:     req.Sequential || (req.PointerFlags&stqueue.PointerFlagSequential != 0),
-		ConstraintKeys: slices.Clone(req.ConstraintKeys),
-		Payload:        slices.Clone(req.Payload),
+		Kind:               queuev2.OpEnqueue,
+		NowMS:              nowMS,
+		Pointer:            req.Pointer,
+		ItemID:             slices.Clone(req.ItemID),
+		ItemKey:            itemKey,
+		GroupID:            req.GroupID,
+		AtMS:               req.AtMS,
+		Flags:              flags,
+		Attempt:            req.Attempt,
+		PointerFlags:       req.PointerFlags,
+		Sequential:         req.Sequential || (req.PointerFlags&stqueue.PointerFlagSequential != 0),
+		ConstraintKeys:     slices.Clone(req.ConstraintKeys),
+		Payload:            slices.Clone(req.Payload),
+		SingletonKeyHash:   req.SingletonKeyHash,
+		HasSingletonKey:    req.HasSingletonKey,
+		TrackSingleton:     req.TrackSingleton,
+		FinalizeOnEmpty:    req.FinalizeOnEmpty || (flags&stqueue.ItemFlagFinalizeOnEmpty != 0),
+		PriorityHint:       req.PriorityHint,
+		PriorityVersion:    req.PriorityVersion,
+		PriorityScopeLevel: req.PriorityScopeLevel,
 	}
 }
 
@@ -2440,7 +2629,7 @@ func (g *QueueGroup) Enqueue(ctx context.Context, partID partition.PartitionID, 
 	}
 	defer part.endWrite()
 
-	if g.deferEngineApply {
+	if g.deferEngineApply && !req.HasSingletonKey && !req.TrackSingleton {
 		itemKey, err := validateGroupEnqueueReq(&req)
 		if err != nil {
 			return queuev2.EnqueueResp{}, err
@@ -2472,7 +2661,14 @@ func (g *QueueGroup) EnqueueBatch(ctx context.Context, partID partition.Partitio
 	if len(reqs) == 0 {
 		return nil, nil
 	}
-	if g.deferEngineApply {
+	hasSingleton := false
+	for i := range reqs {
+		if reqs[i].HasSingletonKey || reqs[i].TrackSingleton {
+			hasSingleton = true
+			break
+		}
+	}
+	if g.deferEngineApply && !hasSingleton {
 		nowMS := g.clock.NowMS()
 		children := make([]queuev2.WALOp, len(reqs))
 		resps := make([]queuev2.EnqueueResp, len(reqs))
@@ -2714,8 +2910,19 @@ func (g *QueueGroup) SetScopePriority(ctx context.Context, partID partition.Part
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	return part.qv2.SetScopePriority(ctx, req)
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			unlock()
+		}
+	}()
+	err = part.qv2.SetScopePriority(ctx, req)
+	unlocked = true
+	unlock()
+	if err == nil {
+		g.syncPartitionReadyIntoHub(part)
+	}
+	return err
 }
 
 // PauseScope pauses readiness dispatch for a scope on partID.
@@ -2730,8 +2937,19 @@ func (g *QueueGroup) PauseScope(ctx context.Context, partID partition.PartitionI
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	return part.qv2.PauseScope(ctx, req)
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			unlock()
+		}
+	}()
+	err = part.qv2.PauseScope(ctx, req)
+	unlocked = true
+	unlock()
+	if err == nil {
+		g.evictPausedPointersFromHub(part)
+	}
+	return err
 }
 
 // UnpauseScope unpauses readiness dispatch for a scope on partID.
@@ -2746,8 +2964,19 @@ func (g *QueueGroup) UnpauseScope(ctx context.Context, partID partition.Partitio
 	if err != nil {
 		return err
 	}
-	defer unlock()
-	return part.qv2.UnpauseScope(ctx, req)
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			unlock()
+		}
+	}()
+	err = part.qv2.UnpauseScope(ctx, req)
+	unlocked = true
+	unlock()
+	if err == nil {
+		g.syncPartitionReadyIntoHub(part)
+	}
+	return err
 }
 
 // ReadLeasedPayload lazily resolves and returns the payload of an actively
@@ -3204,26 +3433,34 @@ func (g *QueueGroup) RebuildFromWAL(maxLSN uint64) error {
 }
 
 func (g *QueueGroup) Fence() (term, lastLSN, prefixHash uint64, err error) {
+	term, lastLSN, prefixHash, err = g.rt.Fence()
 	g.SetRole(queuev2.RoleFollower)
 	g.closeAllPartSnapReads()
-	term, lastLSN, prefixHash, err = g.rt.Fence()
+	if g.readyHub != nil {
+		g.readyHub.WakeAll()
+	}
 	return term, lastLSN, prefixHash, mapQueueGroupErr(err)
 }
 
 func (g *QueueGroup) SetFenced(fenced bool) {
+	g.rt.SetFenced(fenced)
 	if fenced {
 		g.SetRole(queuev2.RoleFollower)
 		g.closeAllPartSnapReads()
-	}
-	g.rt.SetFenced(fenced)
-	if !fenced {
+	} else {
 		g.SetRole(queuev2.RolePrimary)
+		if g.Role() == queuev2.RolePrimary {
+			_ = g.SyncReadyHub(context.Background())
+		}
 	}
 }
 
 func (g *QueueGroup) Unfence(newTerm uint64) {
 	if err := g.rt.Unfence(newTerm); err == nil {
 		g.SetRole(queuev2.RolePrimary)
+		if g.Role() == queuev2.RolePrimary {
+			_ = g.SyncReadyHub(context.Background())
+		}
 	}
 }
 
@@ -3294,7 +3531,20 @@ func (g *QueueGroup) ReclaimWALContext(ctx context.Context) error {
 }
 
 func (g *QueueGroup) Close() error {
-	return g.rt.Close()
+	g.closePrimaryAbortCh()
+	for _, p := range g.sortedPartitionsSnapshot() {
+		p.clearClaimReplay()
+		p.signalWake()
+	}
+	g.clearPtrToPart()
+	err := g.rt.Close()
+	if g.readyHub != nil {
+		g.readyHub.WakeAll()
+		if g.ownsReadyHub {
+			g.readyHub.Close()
+		}
+	}
+	return err
 }
 
 func (g *QueueGroup) recordFlushStats(err error) {
@@ -4159,6 +4409,9 @@ func (s *queueGroupStaging) Truncate(lsn uint64) {
 // demotion rebuild.
 func (s *queueGroupStaging) Reset(baseLSN uint64) {
 	g := s.group
+	for _, p := range g.sortedPartitionsSnapshot() {
+		p.clearClaimReplay()
+	}
 	g.applyQMu.Lock()
 	g.applyQueue = nil
 	g.applyQueueBytes = 0
