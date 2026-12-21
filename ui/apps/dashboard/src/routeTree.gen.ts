@@ -89,7 +89,6 @@ import { Route as AuthedEnvEnvSlugEventTypesEventTypeNameIndexRouteImport } from
 import { Route as AuthedEnvEnvSlugEventsEventIDIndexRouteImport } from './routes/_authed/env/$envSlug/events/$eventID/index'
 import { Route as AuthedEnvEnvSlugFunctionsSlugIndexRouteImport } from './routes/_authed/env/$envSlug/functions/$slug/index'
 import { Route as AuthedEnvEnvSlugManageIngestKeysIndexRouteImport } from './routes/_authed/env/$envSlug/manage/$ingestKeys/index'
-import { Route as AuthedEnvEnvSlugManageSecretsIndexRouteImport } from './routes/_authed/env/$envSlug/manage/secrets/index'
 import { Route as AuthedEnvEnvSlugManageSigningKeyIndexRouteImport } from './routes/_authed/env/$envSlug/manage/signing-key/index'
 import { Route as AuthedEnvEnvSlugOnboardingStepIndexRouteImport } from './routes/_authed/env/$envSlug/onboarding/$step/index'
 import { Route as AuthedEnvEnvSlugRunsRunIDIndexRouteImport } from './routes/_authed/env/$envSlug/runs/$runID/index'
@@ -566,12 +565,6 @@ const AuthedEnvEnvSlugManageIngestKeysIndexRoute =
     path: '/',
     getParentRoute: () => AuthedEnvEnvSlugManageIngestKeysRouteRoute,
   } as any)
-const AuthedEnvEnvSlugManageSecretsIndexRoute =
-  AuthedEnvEnvSlugManageSecretsIndexRouteImport.update({
-    id: '/secrets/',
-    path: '/secrets/',
-    getParentRoute: () => AuthedEnvEnvSlugManageRouteRoute,
-  } as any)
 const AuthedEnvEnvSlugManageSigningKeyIndexRoute =
   AuthedEnvEnvSlugManageSigningKeyIndexRouteImport.update({
     id: '/signing-key/',
@@ -803,7 +796,6 @@ export interface FileRoutesByFullPath {
   '/env/$envSlug/events/$eventID/': typeof AuthedEnvEnvSlugEventsEventIDIndexRoute
   '/env/$envSlug/functions/$slug/': typeof AuthedEnvEnvSlugFunctionsSlugIndexRoute
   '/env/$envSlug/manage/$ingestKeys/': typeof AuthedEnvEnvSlugManageIngestKeysIndexRoute
-  '/env/$envSlug/manage/secrets/': typeof AuthedEnvEnvSlugManageSecretsIndexRoute
   '/env/$envSlug/manage/signing-key/': typeof AuthedEnvEnvSlugManageSigningKeyIndexRoute
   '/env/$envSlug/onboarding/$step/': typeof AuthedEnvEnvSlugOnboardingStepIndexRoute
   '/env/$envSlug/runs/$runID/': typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
@@ -897,7 +889,6 @@ export interface FileRoutesByTo {
   '/env/$envSlug/events/$eventID': typeof AuthedEnvEnvSlugEventsEventIDIndexRoute
   '/env/$envSlug/functions/$slug': typeof AuthedEnvEnvSlugFunctionsSlugIndexRoute
   '/env/$envSlug/manage/$ingestKeys': typeof AuthedEnvEnvSlugManageIngestKeysIndexRoute
-  '/env/$envSlug/manage/secrets': typeof AuthedEnvEnvSlugManageSecretsIndexRoute
   '/env/$envSlug/manage/signing-key': typeof AuthedEnvEnvSlugManageSigningKeyIndexRoute
   '/env/$envSlug/onboarding/$step': typeof AuthedEnvEnvSlugOnboardingStepIndexRoute
   '/env/$envSlug/runs/$runID': typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
@@ -1006,7 +997,6 @@ export interface FileRoutesById {
   '/_authed/env/$envSlug/events/$eventID/': typeof AuthedEnvEnvSlugEventsEventIDIndexRoute
   '/_authed/env/$envSlug/functions/$slug/': typeof AuthedEnvEnvSlugFunctionsSlugIndexRoute
   '/_authed/env/$envSlug/manage/$ingestKeys/': typeof AuthedEnvEnvSlugManageIngestKeysIndexRoute
-  '/_authed/env/$envSlug/manage/secrets/': typeof AuthedEnvEnvSlugManageSecretsIndexRoute
   '/_authed/env/$envSlug/manage/signing-key/': typeof AuthedEnvEnvSlugManageSigningKeyIndexRoute
   '/_authed/env/$envSlug/onboarding/$step/': typeof AuthedEnvEnvSlugOnboardingStepIndexRoute
   '/_authed/env/$envSlug/runs/$runID/': typeof AuthedEnvEnvSlugRunsRunIDIndexRoute
@@ -1115,7 +1105,6 @@ export interface FileRouteTypes {
     | '/env/$envSlug/events/$eventID/'
     | '/env/$envSlug/functions/$slug/'
     | '/env/$envSlug/manage/$ingestKeys/'
-    | '/env/$envSlug/manage/secrets/'
     | '/env/$envSlug/manage/signing-key/'
     | '/env/$envSlug/onboarding/$step/'
     | '/env/$envSlug/runs/$runID/'
@@ -1209,7 +1198,6 @@ export interface FileRouteTypes {
     | '/env/$envSlug/events/$eventID'
     | '/env/$envSlug/functions/$slug'
     | '/env/$envSlug/manage/$ingestKeys'
-    | '/env/$envSlug/manage/secrets'
     | '/env/$envSlug/manage/signing-key'
     | '/env/$envSlug/onboarding/$step'
     | '/env/$envSlug/runs/$runID'
@@ -1317,7 +1305,6 @@ export interface FileRouteTypes {
     | '/_authed/env/$envSlug/events/$eventID/'
     | '/_authed/env/$envSlug/functions/$slug/'
     | '/_authed/env/$envSlug/manage/$ingestKeys/'
-    | '/_authed/env/$envSlug/manage/secrets/'
     | '/_authed/env/$envSlug/manage/signing-key/'
     | '/_authed/env/$envSlug/onboarding/$step/'
     | '/_authed/env/$envSlug/runs/$runID/'
@@ -1928,13 +1915,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedEnvEnvSlugManageIngestKeysIndexRouteImport
       parentRoute: typeof AuthedEnvEnvSlugManageIngestKeysRouteRoute
     }
-    '/_authed/env/$envSlug/manage/secrets/': {
-      id: '/_authed/env/$envSlug/manage/secrets/'
-      path: '/secrets'
-      fullPath: '/env/$envSlug/manage/secrets/'
-      preLoaderRoute: typeof AuthedEnvEnvSlugManageSecretsIndexRouteImport
-      parentRoute: typeof AuthedEnvEnvSlugManageRouteRoute
-    }
     '/_authed/env/$envSlug/manage/signing-key/': {
       id: '/_authed/env/$envSlug/manage/signing-key/'
       path: '/signing-key'
@@ -2307,7 +2287,6 @@ const AuthedEnvEnvSlugManageIngestKeysRouteRouteWithChildren =
 interface AuthedEnvEnvSlugManageRouteRouteChildren {
   AuthedEnvEnvSlugManageIngestKeysRouteRoute: typeof AuthedEnvEnvSlugManageIngestKeysRouteRouteWithChildren
   AuthedEnvEnvSlugManageIndexRoute: typeof AuthedEnvEnvSlugManageIndexRoute
-  AuthedEnvEnvSlugManageSecretsIndexRoute: typeof AuthedEnvEnvSlugManageSecretsIndexRoute
   AuthedEnvEnvSlugManageSigningKeyIndexRoute: typeof AuthedEnvEnvSlugManageSigningKeyIndexRoute
 }
 
@@ -2316,8 +2295,6 @@ const AuthedEnvEnvSlugManageRouteRouteChildren: AuthedEnvEnvSlugManageRouteRoute
     AuthedEnvEnvSlugManageIngestKeysRouteRoute:
       AuthedEnvEnvSlugManageIngestKeysRouteRouteWithChildren,
     AuthedEnvEnvSlugManageIndexRoute: AuthedEnvEnvSlugManageIndexRoute,
-    AuthedEnvEnvSlugManageSecretsIndexRoute:
-      AuthedEnvEnvSlugManageSecretsIndexRoute,
     AuthedEnvEnvSlugManageSigningKeyIndexRoute:
       AuthedEnvEnvSlugManageSigningKeyIndexRoute,
   }

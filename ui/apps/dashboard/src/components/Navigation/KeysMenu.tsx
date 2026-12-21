@@ -56,15 +56,6 @@ export default function KeysMenu({
               Signing keys
             </Listbox.Option>
           </Link>
-
-          <Link to={pathCreator.secrets({ envSlug: activeEnv.slug })}>
-            <Listbox.Option
-              className={cn(headlessMenuItemClassName)}
-              value="secrets"
-            >
-              Secrets
-            </Listbox.Option>
-          </Link>
         </Listbox.Options>
       </div>
     </Listbox>

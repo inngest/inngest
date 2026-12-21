@@ -15,7 +15,6 @@ export const ManageHeader = () => {
         ...(pathname.includes('/webhooks') ? [{ text: 'Webhooks' }] : []),
         ...(pathname.includes('/keys') ? [{ text: 'Event Keys' }] : []),
         ...(pathname.includes('/signing-key') ? [{ text: 'Signing Key' }] : []),
-        ...(pathname.includes('/manage/secrets') ? [{ text: 'Secrets' }] : []),
       ]}
       infoIcon={
         <>
