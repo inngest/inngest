@@ -73,6 +73,17 @@ export function SandboxesLayout({ children }: { children: ReactNode }) {
             ) : (
               <SandboxSecretsPanel
                 environmentID={environment.id}
+                description={
+                  <>
+                    <p className="text-subtle text-sm">
+                      Store credentials for your sandboxes. Select a saved name
+                      at launch to use it as an environment variable.
+                    </p>
+                    <code className="border-subtle bg-canvasSubtle text-basis mt-3 block overflow-x-auto rounded border px-3 py-2.5 text-xs">
+                      {'secrets: ["OPENAI_API_KEY"]'}
+                    </code>
+                  </>
+                }
                 view={view}
                 onViewChange={setView}
                 onBack={() => requestNavigation('list')}

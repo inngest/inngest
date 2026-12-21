@@ -11,6 +11,7 @@ import {
   RiTerminalBoxLine,
 } from '@remixicon/react';
 import { ComputeSetupInstructions } from '@/components/Apps/ComputeSetupInstructions';
+import { computeTabs } from './computeTabs';
 import {
   type ComputeTracking,
   useComputeDiscovery,
@@ -61,7 +62,7 @@ export function ComputeOverview({
     <>
       <Header
         breadcrumb={[{ text: 'Compute' }]}
-        tabs={[{ href: `/env/${envSlug}/compute`, children: 'Overview' }]}
+        tabs={computeTabs(envSlug)}
         action={
           <Button
             kind="primary"
