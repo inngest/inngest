@@ -1265,7 +1265,7 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 	}
 
 	// 2. Walk only pointers with live items for groupID.
-	ptrCounts := p.tracker.pointersAndCountsForGroup(groupID)
+	qidCounts := p.tracker.qidsAndCountsForGroup(groupID)
 	type coldScanPtr struct {
 		ptr       queue.PointerKey
 		qid       uint64
@@ -1273,42 +1273,45 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 	}
 	var coldPtrs []coldScanPtr
 	var totalExpected uint32
-	for _, pc := range ptrCounts {
-		totalExpected += pc.count
-		ptr := pc.ptr
-		st := &p.stripes[ptr.StripeIndex()]
+	for _, qc := range qidCounts {
+		totalExpected += qc.count
+		stripeIdx, qid := unpackQID(qc.qid)
+		st := &p.stripes[stripeIdx]
 		st.mu.Lock()
-		h, d, found := st.store.LookupByPointer(ptr)
+		h, d, found := st.store.LookupByID(qid)
 		if found {
-			_ = st.store.ForEachHot(h, func(hi desc.HotItem) bool {
-				if hi.GroupID != groupID {
+			ptr, hasPtr := st.store.PointerKeyFor(d)
+			if hasPtr {
+				_ = st.store.ForEachHot(h, func(hi desc.HotItem) bool {
+					if hi.GroupID != groupID {
+						return true
+					}
+					if _, dup := seen[hi.ItemKey]; dup {
+						return true
+					}
+					if !isFinalizeHotItem(ptr, hi) &&
+						(p.tracker.isCanceled(hi.ItemKey, hi.GroupID, ptr.Scope.L4, hi.EnqueueSeq) ||
+							p.tracker.isPointerCanceledAt(ptr, hi.EnqueueSeq)) {
+						return true
+					}
+					seen[hi.ItemKey] = struct{}{}
+					foundOnPtr[ptr]++
+					items = append(items, queue.GroupJobSummary{
+						ItemIDHash:  hi.ItemKey,
+						PointerHash: ptr.PointerHash(),
+						Pointer:     ptr,
+						AtMS:        hi.AtMS,
+						EnqueueLSN:  hi.EnqueueSeq,
+						InProg:      p.prov.IsReserved(hi.ItemKey),
+						InCold:      false,
+					})
 					return true
-				}
-				if _, dup := seen[hi.ItemKey]; dup {
-					return true
-				}
-				if !isFinalizeHotItem(ptr, hi) &&
-					(p.tracker.isCanceled(hi.ItemKey, hi.GroupID, ptr.Scope.L4, hi.EnqueueSeq) ||
-						p.tracker.isPointerCanceledAt(ptr, hi.EnqueueSeq)) {
-					return true
-				}
-				seen[hi.ItemKey] = struct{}{}
-				foundOnPtr[ptr]++
-				items = append(items, queue.GroupJobSummary{
-					ItemIDHash:  hi.ItemKey,
-					PointerHash: ptr.PointerHash(),
-					Pointer:     ptr,
-					AtMS:        hi.AtMS,
-					EnqueueLSN:  hi.EnqueueSeq,
-					InProg:      p.prov.IsReserved(hi.ItemKey),
-					InCold:      false,
 				})
-				return true
-			})
-			// Skip scanning coldstore on this pointer when all live items of
-			// groupID on ptr were already accounted for in inProg and hot.
-			if d.ColdCount() > 0 && foundOnPtr[ptr] < pc.count {
-				coldPtrs = append(coldPtrs, coldScanPtr{ptr: ptr, qid: d.QueueID(), coldCount: d.ColdCount()})
+				// Skip scanning coldstore on this pointer when all live items of
+				// groupID on ptr were already accounted for in inProg and hot.
+				if d.ColdCount() > 0 && foundOnPtr[ptr] < qc.count {
+					coldPtrs = append(coldPtrs, coldScanPtr{ptr: ptr, qid: qid, coldCount: d.ColdCount()})
+				}
 			}
 		}
 		st.mu.Unlock()

@@ -1058,11 +1058,11 @@ func TestQueryInspectionAndZeroHotArenaReads(t *testing.T) {
 }
 
 // TestAdversarialRegressionsSeam52B2a provides targeted regression coverage for
-// all P0/P1 findings caught during the independent adversarial review.
+// concurrency, mutation, tombstone, and recovery edge cases.
 func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. P0 #1: MutateItemByID(UnleasedOnly: true) racing with provisional ClaimBatch
+	// 1. MutateItemByID(UnleasedOnly: true) racing with provisional ClaimBatch
 	// during OnEnvelope must never diverge Primary vs Follower.
 	t.Run("MutateUnleasedOnlyRacingProvNoDivergence", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC))
@@ -1116,7 +1116,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		assertFollowerZeroHydration(t, "f", f)
 	})
 
-	// 2. P0 #2: Stale duplicate OpMutateItemByID must not corrupt ColdCount of
+	// 2. Stale duplicate OpMutateItemByID must not corrupt ColdCount of
 	// sibling cold items or resurrect a deleted item.
 	t.Run("StaleMutateDoesNotCorruptColdCountOrResurrect", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC))
@@ -1208,7 +1208,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 
-	// 3. P0 #3: Cold finalize job F re-enqueued at same opSeq + pointerless CancelItem
+	// 3. Cold finalize job F re-enqueued at same opSeq + pointerless CancelItem
 	// must NOT self-tombstone or hide F2.
 	t.Run("ColdFinalizeReEnqueueAndPointerlessCancelImmunity", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC))
@@ -1278,7 +1278,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 
-	// 4. P1 #4: PrevalidateEnqueue checks NowMS (expired seenRing allowed) and Singleton conflicts.
+	// 4. PrevalidateEnqueue checks NowMS (expired seenRing allowed) and Singleton conflicts.
 	t.Run("PrevalidateEnqueueExpiryAndSingleton", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC))
 		rep := newTestReplica(t, 404, clk, 1, 1, RolePrimary, nil)
@@ -1326,7 +1326,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 
-	// 5. P1 #5 & #6: ResetAttempt on cold inProg survives UnclaimAndPark(RequeueAtMS) & Scavenge,
+	// 5. ResetAttempt on cold inProg survives UnclaimAndPark(RequeueAtMS) & Scavenge,
 	// and UnclaimAndPark with stale token returns ErrInvalidLease.
 	t.Run("ColdInProgResetAttemptPreservedAndStaleUnclaimErrors", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 8, 12, 0, 0, 0, 0, time.UTC))
@@ -1380,7 +1380,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 
-	// 6. P0-1: Racing ConfirmLeaseBatch / raw OpConfirmLease against MutateItemByID(Delete)
+	// 6. Racing ConfirmLeaseBatch / raw OpConfirmLease against MutateItemByID(Delete)
 	// and AckLease on a pointer with a cold sibling Y must never create phantom leases
 	// or decrement Y's ColdCount.
 	t.Run("P0_1_RacingConfirmLeasePreservesSiblingColdCount", func(t *testing.T) {
@@ -1469,7 +1469,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 
-	// 7. P0-2: Duplicate CancelItem and MutateItemByID after hot AckLease/CancelGroup
+	// 7. Duplicate CancelItem and MutateItemByID after hot AckLease/CancelGroup
 	// must never decrement sibling ColdCount or resurrect deleted/acked items.
 	t.Run("P0_2_DuplicateCancelAndMutateAfterHotAckPreserveSiblingColdCount", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC))
@@ -1544,7 +1544,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 
-	// 8. P0-3: Canceling a cold Singleton/FOE tracked item pins WALReclaimFloor > 0
+	// 8. Canceling a cold Singleton/FOE tracked item pins WALReclaimFloor > 0
 	// even after coldstore flushes.
 	t.Run("P0_3_CancelColdTrackedItemPinsWALReclaimFloor", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC))
@@ -1593,7 +1593,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 
-	// 9. P0-4: Crash recovery with pre-loaded 0x7C|0x05 and 0x7C|0x06 tombstones
+	// 9. Crash recovery with pre-loaded 0x7C|0x05 and 0x7C|0x06 tombstones
 	// preserves batch siblings, Singleton locks, and FinalizeOnEmpty transitions.
 	t.Run("P0_4_CrashReplayPreloadedTombstonesPreserveSiblingsSingletonAndFOE", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC))
@@ -1679,7 +1679,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 
-	// 10. P1-1: MutateItemByID(ResetAttempt: true) on cold inProg item preserved across
+	// 10. MutateItemByID(ResetAttempt: true) on cold inProg item preserved across
 	// in-place UnclaimAndPark (no RequeueAtMS) AND Checkpoint v3 on Primary & promoted Follower.
 	t.Run("P1_1_ColdInProgResetAttemptPreservedOnInPlaceUnclaimRF3", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC))
@@ -1745,7 +1745,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 
-	// 11. P1-2: PeekPointer and ClaimBatch expand scanLimit across hot+cold boundaries.
+	// 11. PeekPointer and ClaimBatch expand scanLimit across hot+cold boundaries.
 	t.Run("P1_2_ScanLimitExpansionAcrossHotColdBoundaries", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC))
 		rep := newTestReplica(t, 416, clk, 1, 1, RolePrimary, func(c *Config) {
@@ -1816,7 +1816,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 
-	// 12. P2/P3 hardening: single-item ConfirmLease idempotent retry, CommitLease rejecting
+	// 12. Edge-case hardening: single-item ConfirmLease idempotent retry, CommitLease rejecting
 	// FinalizeOnEmpty, Requeue illegal flag/pointer/payload checks, InspectItem exact=false
 	// on canceled cold pointer, and Scavenge counting raced-canceled drops.
 	t.Run("P2_P3_ConfirmRetryRequeueCommitInspectScavengeHardening", func(t *testing.T) {

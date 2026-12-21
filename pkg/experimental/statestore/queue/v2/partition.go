@@ -582,6 +582,25 @@ func (p *Partition) SetRole(role Role) {
 		p.inProg.ClearCachedMetaAll()
 		p.termCounter++
 		p.prov.SetTerm(p.termCounter)
+		if prev == RoleFollower && role == RolePrimary && p.tracker.hasAnyCancels() {
+			var toSeed []uint64
+			for i := range p.stripes {
+				st := &p.stripes[i]
+				st.mu.Lock()
+				for qid := range st.liveQIDs {
+					if _, d, ok := st.store.LookupByID(qid); ok && d.ColdCount() > 0 {
+						if ptr, okPtr := st.store.PointerKeyFor(d); okPtr && !queue.IsFinalizePointer(ptr) {
+							toSeed = append(toSeed, packQID(i, qid))
+						}
+					}
+				}
+				st.mu.Unlock()
+			}
+			if len(toSeed) > 0 {
+				p.tracker.markDirtyColdCancelQIDs(toSeed)
+				p.markDirtyCheckpointLocked()
+			}
+		}
 	}
 }
 
@@ -710,6 +729,31 @@ func (p *Partition) LookupQueueID(ptr queue.PointerKey) (uint64, bool) {
 	}
 	st.mu.Unlock()
 	return qid, ok
+}
+
+func (p *Partition) lookupPointerByPackedQID(packed uint64) (queue.PointerKey, bool) {
+	if packed == 0 {
+		return queue.PointerKey{}, false
+	}
+	stripeIdx, qid := unpackQID(packed)
+	st := &p.stripes[stripeIdx]
+	st.mu.Lock()
+	_, d, ok := st.store.LookupByID(qid)
+	var ptr queue.PointerKey
+	var hasPtr bool
+	if ok {
+		ptr, hasPtr = st.store.PointerKeyFor(d)
+	}
+	st.mu.Unlock()
+	return ptr, hasPtr
+}
+
+func (p *Partition) hasAnyColdStoreData() bool {
+	cs := p.cold.Stats()
+	if cs.PendingDeltaEntries > 0 || cs.SpillPoolInUseBytes > 0 {
+		return true
+	}
+	return len(p.cold.ListSegmentManifests()) > 0
 }
 
 // PointerCounts returns descriptor counts and park status for ptr.
@@ -1164,6 +1208,7 @@ type dueCandidate struct {
 	itemKey             queue.ItemKey
 	enqueueSeq          uint64
 	isCold              bool
+	bodyDecoded         bool
 	hotItem             desc.HotItem
 	coldItem            coldstore.ColdItem
 	body                itemBody
@@ -1251,46 +1296,85 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 
 	qid := d.QueueID()
 	coldCount := d.ColdCount()
-	hotItems, _ := st.store.PeekDueBatch(h, maxItems+32, cutoffMS, func(k queue.ItemKey) bool {
-		return p.prov.IsReserved(k) || p.inProg.Contains(k)
-	}, nil)
+	hotLen := d.HotLen()
+	var hotItems []desc.HotItem
+	if hotLen > 0 {
+		hotItems, _ = st.store.PeekDueBatch(h, maxItems+32, cutoffMS, func(k queue.ItemKey) bool {
+			return p.prov.IsReserved(k) || p.inProg.Contains(k)
+		}, nil)
+	}
 	st.mu.Unlock()
 
 	// Step 2: Merge hot + cold metadata in ascending (AtMS, ItemKey) order and
 	// fetch cold payloads in small batches so unneeded cold payloads are never
-	// read and >32 bounded-BulkCancel tombstones never starve live items.
-	hotCandidates := make([]dueCandidate, 0, len(hotItems))
-	hotKeys := make(map[queue.ItemKey]struct{}, len(hotItems))
-	for _, hi := range hotItems {
-		if p.inProg.Contains(hi.ItemKey) || p.prov.IsReserved(hi.ItemKey) {
-			continue
+	// read and expanding cold scans memoize already-decoded prefixes instead of
+	// re-reading canceled items from disk.
+	var hotCandidates []dueCandidate
+	var hotKeys map[queue.ItemKey]struct{}
+	if len(hotItems) > 0 {
+		hotCandidates = make([]dueCandidate, 0, len(hotItems))
+		hotKeys = make(map[queue.ItemKey]struct{}, len(hotItems))
+		for _, hi := range hotItems {
+			if p.inProg.Contains(hi.ItemKey) || p.prov.IsReserved(hi.ItemKey) {
+				continue
+			}
+			if !isFinalizeHotItem(req.Pointer, hi) &&
+				(p.tracker.isCanceled(hi.ItemKey, hi.GroupID, req.Pointer.Scope.L4, hi.EnqueueSeq) ||
+					p.tracker.isPointerCanceledAt(req.Pointer, hi.EnqueueSeq)) {
+				continue
+			}
+			hotKeys[hi.ItemKey] = struct{}{}
+			hotCandidates = append(hotCandidates, dueCandidate{
+				atMS:                hi.AtMS,
+				itemKey:             hi.ItemKey,
+				enqueueSeq:          hi.EnqueueSeq,
+				isCold:              false,
+				hotItem:             hi,
+				scavengeCount:       uint32(hi.ScavengeCount),
+				provisionalExpiries: uint32(hi.ProvisionalExpiries),
+			})
 		}
-		if !isFinalizeHotItem(req.Pointer, hi) &&
-			(p.tracker.isCanceled(hi.ItemKey, hi.GroupID, req.Pointer.Scope.L4, hi.EnqueueSeq) ||
-				p.tracker.isPointerCanceledAt(req.Pointer, hi.EnqueueSeq)) {
-			continue
-		}
-		hotKeys[hi.ItemKey] = struct{}{}
-		hotCandidates = append(hotCandidates, dueCandidate{
-			atMS:                hi.AtMS,
-			itemKey:             hi.ItemKey,
-			enqueueSeq:          hi.EnqueueSeq,
-			isCold:              false,
-			hotItem:             hi,
-			scavengeCount:       uint32(hi.ScavengeCount),
-			provisionalExpiries: uint32(hi.ProvisionalExpiries),
-		})
+	}
+
+	type coldMemoKey struct {
+		itemKey    queue.ItemKey
+		enqueueSeq uint64
+	}
+	type coldMemoVal struct {
+		canceled            bool
+		body                itemBody
+		scavengeCount       uint32
+		provisionalExpiries uint32
 	}
 
 	var live []dueCandidate
-	scanLimit := maxItems + p.inProg.CountByPointer(req.Pointer) + p.prov.CountByPointer(req.Pointer) + 32
-	maxScanLimit := int(coldCount) + p.inProg.CountByPointer(req.Pointer) + p.prov.CountByPointer(req.Pointer) + 256
+	inProgPtr := p.inProg.CountByPointer(req.Pointer)
+	provPtr := p.prov.CountByPointer(req.Pointer)
+	slack := 2
+	if p.tracker.hasAnyCancels() {
+		slack = 32
+	} else if inProgPtr > 0 || provPtr > 0 {
+		slack = 16
+	}
+	scanLimit := maxItems + len(hotKeys) + inProgPtr + provPtr + slack
+	maxScanLimit := int(coldCount) + inProgPtr + provPtr + 256
 	if maxScanLimit < scanLimit {
 		maxScanLimit = scanLimit
 	}
 
+	var (
+		filteredCold []coldstore.ColdItem
+		merged       []dueCandidate
+		inProgKeys   map[queue.ItemKey]struct{}
+		provKeys     map[queue.ItemKey]struct{}
+		coldMemo     map[coldMemoKey]coldMemoVal
+		expandedOnce bool
+		hotRawBuf    []byte
+	)
+
 	for {
 		var coldItems []coldstore.ColdItem
+		var needPayloadCancelCheck bool
 		if coldCount > 0 {
 			var err error
 			coldItems, err = p.cold.ScanDueOrder(ctx, qid, cutoffMS, scanLimit)
@@ -1299,45 +1383,92 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			}
 		}
 
+		// Snapshot per-pointer inProg and prov key sets once per scan iteration
+		// instead of acquiring both mutexes per scanned cold item.
+		if len(coldItems) > 0 {
+			if inProgKeys != nil {
+				clear(inProgKeys)
+			}
+			if p.inProg.Len() > 0 {
+				inProgKeys = p.inProg.CopyKeysByPointer(req.Pointer, inProgKeys)
+			}
+			if provKeys != nil {
+				clear(provKeys)
+			}
+			if p.prov.Len() > 0 {
+				provKeys = p.prov.CopyKeysByPointer(req.Pointer, provKeys)
+			}
+			filteredCold, needPayloadCancelCheck = p.tracker.filterColdCandidatesMeta(req.Pointer, coldItems, filteredCold[:0])
+		} else {
+			filteredCold = filteredCold[:0]
+		}
+
 		// Merge hot + cold metadata before fetching payloads.
 		// Hot items always take precedence over cold shadows of the same ItemKey,
 		// but cold candidates with the same ItemKey (e.g. an older record canceled
 		// by a time-windowed BulkCancel followed by a newer live re-enqueue) must
 		// not suppress each other until cancellation is checked after payload decode.
-		merged := make([]dueCandidate, 0, len(hotCandidates)+len(coldItems))
-		merged = append(merged, hotCandidates...)
-		for _, ci := range coldItems {
-			if _, dup := hotKeys[ci.ItemKey]; dup {
-				continue
+		merged = merged[:0]
+		if len(hotCandidates) > 0 {
+			merged = append(merged, hotCandidates...)
+		}
+		for _, ci := range filteredCold {
+			if hotKeys != nil {
+				if _, dup := hotKeys[ci.ItemKey]; dup {
+					continue
+				}
 			}
-			if p.inProg.Contains(ci.ItemKey) || p.prov.IsReserved(ci.ItemKey) {
-				continue
+			if inProgKeys != nil {
+				if _, leased := inProgKeys[ci.ItemKey]; leased {
+					continue
+				}
 			}
-			if p.tracker.isItemTombstonedForPointer(req.Pointer, ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(req.Pointer, ci.EnqueueSeq) {
-				continue
+			if provKeys != nil {
+				if _, res := provKeys[ci.ItemKey]; res {
+					continue
+				}
 			}
-			merged = append(merged, dueCandidate{
+			cand := dueCandidate{
 				atMS:       ci.AtMS,
 				itemKey:    ci.ItemKey,
 				enqueueSeq: ci.EnqueueSeq,
 				isCold:     true,
 				coldItem:   ci,
 				encodedLen: ci.EncodedLen,
-			})
+			}
+			if coldMemo != nil {
+				if mv, cached := coldMemo[coldMemoKey{itemKey: ci.ItemKey, enqueueSeq: ci.EnqueueSeq}]; cached {
+					if mv.canceled {
+						continue
+					}
+					cand.body = mv.body
+					cand.bodyDecoded = true
+					cand.scavengeCount = mv.scavengeCount
+					cand.provisionalExpiries = mv.provisionalExpiries
+				}
+			}
+			merged = append(merged, cand)
 		}
-		slices.SortFunc(merged, compareDueCandidate)
+		if len(hotCandidates) > 0 && len(merged) > len(hotCandidates) {
+			slices.SortFunc(merged, compareDueCandidate)
+		}
 
 		// Resolve payloads lazily in batches of up to maxItems so we never read
 		// cold payloads beyond the needed items.
 		live = live[:0]
-		liveKeys := make(map[queue.ItemKey]struct{}, maxItems)
+		var liveKeys map[queue.ItemKey]struct{}
+		if maxItems > 1 {
+			liveKeys = make(map[queue.ItemKey]struct{}, maxItems)
+		}
+		var batchColdRefs []coldlog.PayloadRef
+		var batchColdPos []int
 		for offset := 0; offset < len(merged) && len(live) < maxItems; {
 			need := maxItems - len(live)
 			chunkEnd := min(offset+need, len(merged))
-			var batchColdRefs []coldlog.PayloadRef
-			var batchColdPos []int
+			batchColdRefs = batchColdRefs[:0]
+			batchColdPos = batchColdPos[:0]
 			for idx := offset; idx < chunkEnd; idx++ {
-				if merged[idx].isCold {
+				if merged[idx].isCold && !merged[idx].bodyDecoded {
 					batchColdRefs = append(batchColdRefs, merged[idx].coldItem.Ref)
 					batchColdPos = append(batchColdPos, idx)
 				}
@@ -1355,6 +1486,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 							return derr
 						}
 						merged[pos].body = body
+						merged[pos].bodyDecoded = true
 						merged[pos].scavengeCount = body.ScavengeCount
 						merged[pos].provisionalExpiries = body.ProvisionalExpiries
 					}
@@ -1363,18 +1495,41 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					return ClaimBatchResp{}, err
 				}
 			}
-			var hotRawBuf []byte
 			for idx := offset; idx < chunkEnd && len(live) < maxItems; idx++ {
 				c := merged[idx]
-				if _, dup := liveKeys[c.itemKey]; dup {
-					continue
-				}
-				if c.isCold {
-					if !isFinalizeItem(c.body.Flags, req.Pointer, c.body.GroupID, c.itemKey) &&
-						p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) {
+				if liveKeys != nil {
+					if _, dup := liveKeys[c.itemKey]; dup {
 						continue
 					}
-					liveKeys[c.itemKey] = struct{}{}
+				}
+				if c.isCold {
+					canceled := false
+					if needPayloadCancelCheck &&
+						!isFinalizeItem(c.body.Flags, req.Pointer, c.body.GroupID, c.itemKey) &&
+						p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) {
+						canceled = true
+					}
+					if expandedOnce {
+						if coldMemo == nil {
+							coldMemo = make(map[coldMemoKey]coldMemoVal, len(merged))
+						}
+						mk := coldMemoKey{itemKey: c.itemKey, enqueueSeq: c.enqueueSeq}
+						if canceled {
+							coldMemo[mk] = coldMemoVal{canceled: true}
+						} else {
+							coldMemo[mk] = coldMemoVal{
+								body:                c.body,
+								scavengeCount:       c.scavengeCount,
+								provisionalExpiries: c.provisionalExpiries,
+							}
+						}
+					}
+					if canceled {
+						continue
+					}
+					if liveKeys != nil {
+						liveKeys[c.itemKey] = struct{}{}
+					}
 					live = append(live, c)
 				} else {
 					var ok bool
@@ -1394,7 +1549,9 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					if body.ProvisionalExpiries > c.provisionalExpiries {
 						c.provisionalExpiries = body.ProvisionalExpiries
 					}
-					liveKeys[c.itemKey] = struct{}{}
+					if liveKeys != nil {
+						liveKeys[c.itemKey] = struct{}{}
+					}
 					live = append(live, c)
 				}
 			}
@@ -1419,6 +1576,35 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			}
 		}
 		if needMoreCold {
+			if !expandedOnce {
+				expandedOnce = true
+				if coldMemo == nil {
+					coldMemo = make(map[coldMemoKey]coldMemoVal, len(merged))
+				}
+				// Seed coldMemo with all cold candidates decoded during iteration 1
+				// so iteration 2 never re-reads or re-decodes them from disk.
+				liveByKey := make(map[coldMemoKey]struct{}, len(live))
+				for _, lc := range live {
+					if lc.isCold {
+						mk := coldMemoKey{itemKey: lc.itemKey, enqueueSeq: lc.enqueueSeq}
+						liveByKey[mk] = struct{}{}
+						coldMemo[mk] = coldMemoVal{
+							body:                lc.body,
+							scavengeCount:       lc.scavengeCount,
+							provisionalExpiries: lc.provisionalExpiries,
+						}
+					}
+				}
+				for _, mc := range merged {
+					if !mc.isCold || !mc.bodyDecoded {
+						continue
+					}
+					mk := coldMemoKey{itemKey: mc.itemKey, enqueueSeq: mc.enqueueSeq}
+					if _, isLive := liveByKey[mk]; !isLive {
+						coldMemo[mk] = coldMemoVal{canceled: true}
+					}
+				}
+			}
 			nextLimit := scanLimit * 2
 			if nextLimit > maxScanLimit {
 				nextLimit = maxScanLimit

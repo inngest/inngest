@@ -33,7 +33,7 @@ func TestPartitionConcurrentCloseAndLifecycle(t *testing.T) {
 	clk := sim.NewSimClock(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC))
 
 	// Use an external shared Arena (!ownsArena) so we can verify Close() frees
-	// every live hot handle with zero Arena bytes leaked (P1-6).
+	// every live hot handle with zero Arena bytes leaked.
 	sharedArena := NewArena(ArenaConfig{
 		MaxBytes: 4 << 20,
 	})
@@ -46,7 +46,7 @@ func TestPartitionConcurrentCloseAndLifecycle(t *testing.T) {
 		c.Arena = sharedArena
 		c.HotHeadMaxItems = 8
 		c.OnEnvelope = func(env partition.MutationEnvelope) error {
-			// Verify strict FirstSeq ordering of OnEnvelope delivery (P0-5).
+			// Verify strict FirstSeq ordering of OnEnvelope delivery.
 			onEnvOrderMu.Lock()
 			defer onEnvOrderMu.Unlock()
 			if env.FirstSeq <= lastEnvSeq {
@@ -80,7 +80,7 @@ func TestPartitionConcurrentCloseAndLifecycle(t *testing.T) {
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
 
-	// Writers with mix of normal and short-canceled contexts (exercises P0-5 abort+drain).
+	// Writers with mix of normal and short-canceled contexts (exercises abort+drain).
 	for g := 0; g < 4; g++ {
 		gid := g
 		wg.Add(1)
@@ -204,7 +204,7 @@ func TestPartitionConcurrentCloseAndLifecycle(t *testing.T) {
 // TestPartitionTwoPartitionElasticBudgetReclaim wires two Partitions to one
 // shared ElasticArenaBudget and verifies Partition.TryReclaimBytes actively
 // spills hot items to coldstore without losing items, leaking Arena handles,
-// or duplicating items across crash+reopen (P0-6 + P1-1).
+// or duplicating items across crash+reopen.
 func TestPartitionTwoPartitionElasticBudgetReclaim(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC))
@@ -317,12 +317,12 @@ func TestPartitionTwoPartitionElasticBudgetReclaim(t *testing.T) {
 //   - Checkpoint + crash with a leased cold item + tombstones + parked bucket + pointerPriorities + groupPtrs
 //     under both PowerLossReorderSubset and PowerLossTornPage
 //   - ErrCorruptCheckpoint on truncated/corrupt/oversized-count checkpoint blobs
-//   - AckCheckpointPersisted when cfg.FS == nil (P2-1)
+//   - AckCheckpointPersisted when cfg.FS == nil
 func TestPartitionDeferApplyLagAndCrashModes(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC))
 
-	// Part A: FS == nil keeps WALReclaimFloor pinned until AckCheckpointPersisted (P2-1).
+	// Part A: FS == nil keeps WALReclaimFloor pinned until AckCheckpointPersisted.
 	rNoFS := newTestReplica(t, 521, clk, 51, 1, RolePrimary, func(c *Config) {
 		c.FS = nil
 	})
@@ -377,7 +377,7 @@ func TestPartitionDeferApplyLagAndCrashModes(t *testing.T) {
 	if ok, _, err := r.part.ApplyNextCommitted(ctx); err != nil || !ok {
 		t.Fatalf("ApplyNextCommitted 1: ok=%v err=%v", ok, err)
 	}
-	// GroupLSN (10) != PartitionSeq (1): verify WALReclaimFloor uses GroupLSN=10 (P0-1)!
+	// GroupLSN (10) != PartitionSeq (1): verify WALReclaimFloor uses GroupLSN=10.
 	if floor := r.part.WALReclaimFloor(); floor != 10 {
 		t.Fatalf("expected WALReclaimFloor=GroupLSN(10), got %d", floor)
 	}
@@ -387,14 +387,14 @@ func TestPartitionDeferApplyLagAndCrashModes(t *testing.T) {
 	if n, err := r.part.ApplyAllCommitted(ctx); err != nil || n != 2 {
 		t.Fatalf("ApplyAllCommitted remaining 2: n=%d err=%v", n, err)
 	}
-	// OpCancelItem at GroupLSN=30 must pin WALReclaimFloor <= 30 (P0-2)!
+	// OpCancelItem at GroupLSN=30 must pin WALReclaimFloor <= 30.
 	if floor := r.part.WALReclaimFloor(); floor == 0 || floor > 30 {
 		t.Fatalf("expected WALReclaimFloor pinned <= 30 after OpCancelItem, got %d", floor)
 	}
 
 	// Bump to epoch 3, checkpoint, crash, reopen with config epoch=1 (verifying
 	// checkpoint restores epoch=3!), and replay a stale epoch-1 envelope whose
-	// FirstSeq > AppliedSeq -> MUST fail with ErrEpochStale (P2-2)!
+	// FirstSeq > AppliedSeq -> must fail with ErrEpochStale.
 	if err := r.part.SetOwnershipEpoch(3); err != nil {
 		t.Fatalf("SetOwnershipEpoch(3): %v", err)
 	}
@@ -517,7 +517,7 @@ func TestPartitionDeferApplyLagAndCrashModes(t *testing.T) {
 			t.Fatalf("mode %v resurrected canceled dead-item across crash: err=%v", mode, err)
 		}
 
-		// Verify ErrCorruptCheckpoint on truncated, bit-flipped, and malicious huge-count blobs (P1-8)!
+		// Verify ErrCorruptCheckpoint on truncated, bit-flipped, and malicious huge-count blobs.
 		if err := rc.part.RestoreFromCheckpoint(ctx, ckptC.Data[:len(ckptC.Data)/2]); !errors.Is(err, ErrCorruptCheckpoint) {
 			t.Fatalf("truncated checkpoint: want ErrCorruptCheckpoint, got %v", err)
 		}
@@ -528,7 +528,7 @@ func TestPartitionDeferApplyLagAndCrashModes(t *testing.T) {
 		}
 		// Craft a full 54-byte CRC32C-valid header (magic, ver=2, partID=53, epoch=1,
 		// ckptSeq=1, ckptWALSeq=1, nextQID=1, descCount=0xFFFFFFFF + valid CRC) so
-		// it passes CRC verification and exercises the descCount OOM pre-alloc guard (P2-1)!
+		// it passes CRC verification and exercises the descCount OOM pre-alloc guard.
 		var bomb []byte
 		bomb = binary.BigEndian.AppendUint32(bomb, checkpointMagic)
 		bomb = binary.BigEndian.AppendUint16(bomb, checkpointVersion)
@@ -691,13 +691,13 @@ func TestPartitionRealPebblePoolCrashClone(t *testing.T) {
 }
 
 // TestPartitionReplicaPlacementMismatchAndCodecHardening covers:
-//   - P0-3: OpConfirmLease deterministic Follower apply (never branching on p.prov/Role)
-//   - P0-4: Primary (hot) vs Follower (cold) placement mismatch on Requeue, Scavenge, CancelItem
-//   - P1-2: Stale Scavenge racing with ExtendLease is a clean no-op
-//   - P1-3: Cold poison-pill ScavengeCount persistence & ScavengeDropLimit drop
-//   - P1-4: Cold ClaimBatch pagination past >32 bounded BulkCancel tombstones
-//   - P2-4: Pointerless CancelItem (Pointer == zero)
-//   - P0-7 / P1-8 / P3-2: EnqueueBatch intra-batch dup rejection + decodeWALOp hardening
+//   - OpConfirmLease deterministic Follower apply (never branching on p.prov/Role)
+//   - Primary (hot) vs Follower (cold) placement mismatch on Requeue, Scavenge, CancelItem
+//   - Stale Scavenge racing with ExtendLease is a clean no-op
+//   - Cold poison-pill ScavengeCount persistence & ScavengeDropLimit drop
+//   - Cold ClaimBatch pagination past >32 bounded BulkCancel tombstones
+//   - Pointerless CancelItem (Pointer == zero)
+//   - EnqueueBatch intra-batch dup rejection + decodeWALOp hardening
 func TestPartitionReplicaPlacementMismatchAndCodecHardening(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC))
@@ -740,7 +740,7 @@ func TestPartitionReplicaPlacementMismatchAndCodecHardening(t *testing.T) {
 	// Advance clock so all 4 items (now..now+30ms) are due!
 	clk.Advance(100 * time.Millisecond)
 
-	// Provisional Claim + ConfirmLease (P0-3), then Requeue changing AtMS + Payload (P0-4)!
+	// Provisional Claim + ConfirmLease, then Requeue changing AtMS + Payload.
 	prov, err := pri.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 2, Provisional: true, LeaseTTLMS: 5000})
 	if err != nil || len(prov.Items) != 2 {
 		t.Fatalf("prov claim: %+v err=%v", prov, err)
@@ -768,7 +768,7 @@ func TestPartitionReplicaPlacementMismatchAndCodecHardening(t *testing.T) {
 	if err != nil || len(c2.Items) != 1 {
 		t.Fatalf("claim item 2: %+v err=%v", c2, err)
 	}
-	// Verify ExtendLease vs stale OpScavenge race guard (P1-2):
+	// Verify ExtendLease vs stale OpScavenge race guard:
 	// Extend conf0 well past nowMS, then directly apply a stale OpScavenge with old NowMS!
 	if err := pri.part.ExtendLease(ctx, ExtendLeaseReq{
 		ItemKey: prov.Items[0].ItemKey, Token: conf0.Token, NewLeaseTTLMS: 30_000,
@@ -799,7 +799,7 @@ func TestPartitionReplicaPlacementMismatchAndCodecHardening(t *testing.T) {
 		t.Fatalf("Scavenge mismatch item: resp=%+v err=%v", sr, err)
 	}
 
-	// CancelItem on item 3 (hot on Primary, cold on Follower!) + pointerless CancelItem (P2-4).
+	// CancelItem on item 3 (hot on Primary, cold on Follower) + pointerless CancelItem.
 	if err := pri.part.CancelItem(ctx, queue.CancelItemReq{
 		Pointer: ptr, ItemIDHash: queue.HashItemID([]byte("mismatch-3")),
 	}); err != nil {
@@ -844,7 +844,7 @@ func TestPartitionReplicaPlacementMismatchAndCodecHardening(t *testing.T) {
 		t.Fatalf("promoted follower mismatch: got=%v", got)
 	}
 
-	// Cold poison-pill ScavengeDropLimit=3 test (P1-3):
+	// Cold poison-pill ScavengeDropLimit=3 test:
 	pPoison := makePtr(7, 71, 701)
 	if _, err := flw.part.Enqueue(ctx, queue.EnqueueReq{
 		Pointer: pPoison, ItemID: []byte("cold-poison"), AtMS: clk.NowMS() + 120_000, Payload: []byte("bad"),
@@ -876,7 +876,7 @@ func TestPartitionReplicaPlacementMismatchAndCodecHardening(t *testing.T) {
 		}
 	}
 
-	// ClaimBatch pagination past >32 bounded BulkCancel cold items (P1-4):
+	// ClaimBatch pagination past >32 bounded BulkCancel cold items:
 	pPage := makePtr(7, 72, 702)
 	gBulkDead := makeGroupID(clk.NowMS(), 50)
 	gBulkLive := makeGroupID(clk.NowMS()+50_000, 51)
@@ -907,7 +907,7 @@ func TestPartitionReplicaPlacementMismatchAndCodecHardening(t *testing.T) {
 		t.Fatalf("ClaimBatch cold pagination past 40 BulkCanceled items: got %d items, want 3 (err=%v)", len(paged.Items), err)
 	}
 
-	// EnqueueBatch intra-batch duplicate rejection (P0-7):
+	// EnqueueBatch intra-batch duplicate rejection:
 	dupID := []byte("intra-dup")
 	if _, err := flw.part.EnqueueBatch(ctx, []queue.EnqueueReq{
 		{Pointer: pPage, ItemID: dupID, AtMS: clk.NowMS(), Payload: []byte("a")},
@@ -916,7 +916,7 @@ func TestPartitionReplicaPlacementMismatchAndCodecHardening(t *testing.T) {
 		t.Fatalf("EnqueueBatch intra-batch dup: want ErrDuplicateItem, got %v", err)
 	}
 
-	// decodeWALOp hardening (P1-8 + P3-2): nested batch depth > 1, illegal child kind, unknown bits.
+	// decodeWALOp hardening: nested batch depth > 1, illegal child kind, unknown bits.
 	badNested := WALOp{
 		Kind: OpEnqueueBatch,
 		Items: []WALOp{{
@@ -956,7 +956,7 @@ func TestPartitionReplicaPlacementMismatchAndCodecHardening(t *testing.T) {
 	}
 }
 
-// TestPartitionP0ColdDuplicatePrevalidationNoRF3Divergence verifies P0-A:
+// TestPartitionP0ColdDuplicatePrevalidationNoRF3Divergence verifies that:
 // direct-to-cold Enqueue(K) followed by duplicate Enqueue(K) and CommitLease(Ack: A, Next: [K])
 // are both rejected cleanly on Primary under commitMu BEFORE allocating PartitionSeq
 // or emitting WAL envelopes, keeping Primary and Follower 100% identical (A still leased,
@@ -1047,7 +1047,7 @@ func TestPartitionP0ColdDuplicatePrevalidationNoRF3Divergence(t *testing.T) {
 	}
 }
 
-// TestPartitionP0SequentialScavengeHotPrimaryColdFollower verifies P0-B:
+// TestPartitionP0SequentialScavengeHotPrimaryColdFollower verifies that:
 // a Sequential pointer item that is hot on Primary and cold on Follower preserves
 // exact ItemID and Payload on Follower after Scavenge + failover!
 func TestPartitionP0SequentialScavengeHotPrimaryColdFollower(t *testing.T) {
@@ -1126,7 +1126,7 @@ func TestPartitionP0SequentialScavengeHotPrimaryColdFollower(t *testing.T) {
 	}
 }
 
-// TestPartitionP0EnqueueSeqInvariantHotPrimaryColdFollowerRequeueAck verifies P0-C:
+// TestPartitionP0EnqueueSeqInvariantHotPrimaryColdFollowerRequeueAck verifies that:
 // when an item is hot on Primary and cold on Follower, Requeue(NewAtMS) -> ClaimBatch ->
 // failover to Follower preserves identical EnqueueSeq across hot/cold tiers so
 // ReadLeasedPayload succeeds with exact bytes AND AckLease cleanly deletes the item

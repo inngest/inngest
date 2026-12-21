@@ -12,7 +12,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
 
-// provEntry holds one primary-local volatile provisional reservation in DRAM
+// provEntry tracks one primary-local volatile provisional reservation in DRAM
 // prior to ConfirmLease. Cold reservations never allocate hot Arena bytes.
 type provEntry struct {
 	QueueID             uint64
@@ -150,6 +150,9 @@ func (s *provStore) allocVolatileTokenLocked(partID partition.PartitionID, epoch
 }
 
 func (s *provStore) IsReserved(key queue.ItemKey) bool {
+	if s.count.Load() == 0 {
+		return false
+	}
 	s.mu.Lock()
 	_, ok := s.byID[key]
 	s.mu.Unlock()
@@ -157,10 +160,31 @@ func (s *provStore) IsReserved(key queue.ItemKey) bool {
 }
 
 func (s *provStore) CountByPointer(ptr queue.PointerKey) int {
+	if s.count.Load() == 0 {
+		return 0
+	}
 	s.mu.Lock()
 	n := len(s.byPtr[ptr])
 	s.mu.Unlock()
 	return n
+}
+
+func (s *provStore) CopyKeysByPointer(ptr queue.PointerKey, dst map[queue.ItemKey]struct{}) map[queue.ItemKey]struct{} {
+	if s.count.Load() == 0 {
+		return dst
+	}
+	s.mu.Lock()
+	pm := s.byPtr[ptr]
+	if len(pm) > 0 {
+		if dst == nil {
+			dst = make(map[queue.ItemKey]struct{}, len(pm))
+		}
+		for k := range pm {
+			dst[k] = struct{}{}
+		}
+	}
+	s.mu.Unlock()
+	return dst
 }
 
 func (s *provStore) CountsByPointer(ptr queue.PointerKey) (hotProv, coldProv int64) {

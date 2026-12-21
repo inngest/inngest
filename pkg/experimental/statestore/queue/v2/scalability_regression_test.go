@@ -1930,9 +1930,11 @@ func TestCrashReplaySamePointerRequeuePreservesSiblingGroupPtr(t *testing.T) {
 			if st := r.part.Stats(); st.ColdItems != 1 || st.HotItems != 0 || st.InProgItems != 0 {
 				t.Fatalf("unexpected Stats after same-pointer Requeue crash replay: %+v", st)
 			}
-			r.part.tracker.mu.Lock()
-			gpCount := r.part.tracker.groupPtrs[gid][ptr]
-			r.part.tracker.mu.Unlock()
+			qid, okQID := r.part.LookupQueueID(ptr)
+			if !okQID {
+				t.Fatalf("missing QueueID for ptr after same-pointer Requeue crash replay")
+			}
+			gpCount := r.part.tracker.groupPtrCountFor(gid, qid)
 			if gpCount != 1 {
 				t.Fatalf("groupPtrs[G][P] after same-pointer Requeue crash replay = %d, want 1", gpCount)
 			}

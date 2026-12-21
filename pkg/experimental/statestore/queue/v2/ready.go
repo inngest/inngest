@@ -2,11 +2,31 @@ package queuev2
 
 import (
 	"math"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue/desc"
 	"github.com/zeebo/xxh3"
 )
+
+// packQID validates and returns the canonical 64-bit stripe-tagged QueueID.
+// desc.EncodeQueueID already packs the 56-bit monotonic sequence in bits 8..63
+// and the 8-bit stripe index in bits 0..7, so lookups jump directly to
+// p.stripes[stripeIdx] in O(1) without losing any sequence bits.
+func packQID(stripeIdx int, qid uint64) uint64 {
+	assertInvariant(stripeIdx >= 0 && stripeIdx < queue.StripeCount, "stripeIdx out of range")
+	assertInvariant(qid != 0 && desc.QueueIDSeqNum(qid) > 0, "qid must have non-zero sequence")
+	assertInvariant(int(desc.QueueIDStripe(qid)) == stripeIdx, "qid stripe tag mismatch")
+	return qid
+}
+
+// unpackQID extracts the stripe index and QueueID from a packed QueueID.
+func unpackQID(packed uint64) (stripeIdx int, qid uint64) {
+	assertInvariant(packed != 0, "zero packedQID")
+	return int(desc.QueueIDStripe(packed)), packed
+}
 
 // ReadySink receives synchronous pointer readiness lifecycle notifications
 // decoupled from legacy queue/engine.ReadyHub. Implementations must not call
@@ -69,29 +89,32 @@ type coldAckTombstone struct {
 	ackOpSeq   uint64
 }
 
-// itemPtrIndex maps live hot ItemKeys to their current PointerKey under a leaf
-// ranked RWMutex so pointerless lookups avoid scanning all 256 stripes.
+// itemPtrIndex maps live hot ItemKeys to their packed QueueID under a leaf
+// ranked RWMutex so pointerless lookups jump directly to the owning stripe in O(1).
 type itemPtrIndex struct {
 	mu lockrank.RWMutex[lockrank.QueueTombLeaf]
-	m  map[queue.ItemKey]queue.PointerKey
+	m  map[queue.ItemKey]uint64
 }
 
 func newItemPtrIndex() *itemPtrIndex {
 	return &itemPtrIndex{
-		m: make(map[queue.ItemKey]queue.PointerKey),
+		m: make(map[queue.ItemKey]uint64),
 	}
 }
 
-func (idx *itemPtrIndex) Get(key queue.ItemKey) (queue.PointerKey, bool) {
+func (idx *itemPtrIndex) Get(key queue.ItemKey) (uint64, bool) {
 	idx.mu.RLock()
-	ptr, ok := idx.m[key]
+	packed, ok := idx.m[key]
 	idx.mu.RUnlock()
-	return ptr, ok
+	return packed, ok
 }
 
-func (idx *itemPtrIndex) Set(key queue.ItemKey, ptr queue.PointerKey) {
+func (idx *itemPtrIndex) Set(key queue.ItemKey, packedQID uint64) {
+	if packedQID == 0 {
+		return
+	}
 	idx.mu.Lock()
-	idx.m[key] = ptr
+	idx.m[key] = packedQID
 	idx.mu.Unlock()
 }
 
@@ -119,37 +142,83 @@ type itemCancelEntry struct {
 	shadowOnly bool
 }
 
-// trackerStore holds cancel tombstones, refcounted group-to-pointer routing
+type groupPtrEntry struct {
+	firstQID   uint64
+	firstCount uint32
+	overflow   map[uint64]uint32 // nil for single-pointer groups
+}
+
+type ptrGroupEntry struct {
+	firstGroup [16]byte
+	hasFirst   bool
+	overflow   map[[16]byte]struct{} // nil for single-group pointers
+}
+
+type scopePtrEntry struct {
+	firstQID uint64
+	hasFirst bool
+	overflow map[uint64]struct{} // nil for singleton scopes
+}
+
+type groupQIDCount struct {
+	qid   uint64
+	count uint32
+}
+
+// trackerStore tracks cancel tombstones, refcounted group-to-pointer routing
 // hints, scope priorities, and scope pause flags under lockrank.QueueTracker.
 type trackerStore struct {
 	mu lockrank.Mutex[lockrank.QueueTracker]
 
-	itemCancels       map[queue.ItemKey]itemCancelEntry
-	coldAckTombstones map[queue.ItemKey]coldAckTombstone
-	groupCancels      map[[16]byte]scopeCancelEntry
-	pointerCancels    map[queue.PointerKey]scopeCancelEntry
-	bulkCancels       []bulkCancelRule
-	groupPtrs         map[[16]byte]map[queue.PointerKey]uint32
-	ptrGroups         map[queue.PointerKey]map[[16]byte]struct{}
-	scopePtrs         map[[16]byte]map[queue.PointerKey]struct{}
-	scopePriorities   map[scopeKey]scopePriorityEntry
-	pointerPriorities map[queue.PointerKey]scopePriorityEntry
-	scopePauses       map[scopeKey]scopePauseEntry
+	hasAnyCancelsAtomic       atomic.Bool
+	hasAnyItemOrAckAtomic     atomic.Bool
+	hasAnyPointerCancelAtomic atomic.Bool
+	hasAnyGroupOrBulkAtomic   atomic.Bool
+	hasAnyPauseAtomic         atomic.Bool
+
+	itemCancels         map[queue.ItemKey]itemCancelEntry
+	coldAckTombstones   map[queue.ItemKey]coldAckTombstone
+	groupCancels        map[[16]byte]scopeCancelEntry
+	pointerCancels      map[queue.PointerKey]scopeCancelEntry
+	bulkCancels         []bulkCancelRule
+	groupPtrs           map[[16]byte]groupPtrEntry
+	ptrGroups           map[uint64]ptrGroupEntry
+	scopePtrs           map[[16]byte]scopePtrEntry
+	dirtyColdCancelQIDs map[uint64]struct{}
+	scopePriorities     map[scopeKey]scopePriorityEntry
+	pointerPriorities   map[queue.PointerKey]scopePriorityEntry
+	scopePauses         map[scopeKey]scopePauseEntry
 }
 
 func newTrackerStore() *trackerStore {
 	return &trackerStore{
-		itemCancels:       make(map[queue.ItemKey]itemCancelEntry),
-		coldAckTombstones: make(map[queue.ItemKey]coldAckTombstone),
-		groupCancels:      make(map[[16]byte]scopeCancelEntry),
-		pointerCancels:    make(map[queue.PointerKey]scopeCancelEntry),
-		groupPtrs:         make(map[[16]byte]map[queue.PointerKey]uint32),
-		ptrGroups:         make(map[queue.PointerKey]map[[16]byte]struct{}),
-		scopePtrs:         make(map[[16]byte]map[queue.PointerKey]struct{}),
-		scopePriorities:   make(map[scopeKey]scopePriorityEntry),
-		pointerPriorities: make(map[queue.PointerKey]scopePriorityEntry),
-		scopePauses:       make(map[scopeKey]scopePauseEntry),
+		itemCancels:         make(map[queue.ItemKey]itemCancelEntry),
+		coldAckTombstones:   make(map[queue.ItemKey]coldAckTombstone),
+		groupCancels:        make(map[[16]byte]scopeCancelEntry),
+		pointerCancels:      make(map[queue.PointerKey]scopeCancelEntry),
+		groupPtrs:           make(map[[16]byte]groupPtrEntry),
+		ptrGroups:           make(map[uint64]ptrGroupEntry),
+		scopePtrs:           make(map[[16]byte]scopePtrEntry),
+		dirtyColdCancelQIDs: make(map[uint64]struct{}),
+		scopePriorities:     make(map[scopeKey]scopePriorityEntry),
+		pointerPriorities:   make(map[queue.PointerKey]scopePriorityEntry),
+		scopePauses:         make(map[scopeKey]scopePauseEntry),
 	}
+}
+
+func (t *trackerStore) refreshAtomicFlagsLocked() {
+	hasItemOrAck := len(t.itemCancels) > 0 || len(t.coldAckTombstones) > 0
+	hasPtr := len(t.pointerCancels) > 0
+	hasGrpOrBulk := len(t.groupCancels) > 0 || len(t.bulkCancels) > 0
+	t.hasAnyItemOrAckAtomic.Store(hasItemOrAck)
+	t.hasAnyPointerCancelAtomic.Store(hasPtr)
+	t.hasAnyGroupOrBulkAtomic.Store(hasGrpOrBulk)
+	t.hasAnyCancelsAtomic.Store(hasItemOrAck || hasPtr || hasGrpOrBulk)
+	t.hasAnyPauseAtomic.Store(len(t.scopePauses) > 0)
+}
+
+func (t *trackerStore) hasAnyCancels() bool {
+	return t.hasAnyCancelsAtomic.Load()
 }
 
 func groupTimestampMS(gid [16]byte) int64 {
@@ -172,219 +241,485 @@ func groupIDHash64(gid [16]byte) uint64 {
 	return h
 }
 
-func (t *trackerStore) noteScopePointer(ptr queue.PointerKey) (addedNew bool) {
+func (t *trackerStore) addPtrGroupLocked(packedQID uint64, groupID [16]byte) {
+	e, ok := t.ptrGroups[packedQID]
+	if !ok || !e.hasFirst {
+		t.ptrGroups[packedQID] = ptrGroupEntry{firstGroup: groupID, hasFirst: true}
+		return
+	}
+	if e.firstGroup == groupID {
+		return
+	}
+	if e.overflow == nil {
+		e.overflow = make(map[[16]byte]struct{})
+	}
+	e.overflow[groupID] = struct{}{}
+	t.ptrGroups[packedQID] = e
+}
+
+func (t *trackerStore) removePtrGroupLocked(packedQID uint64, groupID [16]byte) {
+	e, ok := t.ptrGroups[packedQID]
+	if !ok {
+		return
+	}
+	if e.hasFirst && e.firstGroup == groupID {
+		if len(e.overflow) > 0 {
+			var prom [16]byte
+			for gid := range e.overflow {
+				prom = gid
+				break
+			}
+			delete(e.overflow, prom)
+			if len(e.overflow) == 0 {
+				e.overflow = nil
+			}
+			e.firstGroup = prom
+			t.ptrGroups[packedQID] = e
+			return
+		}
+		delete(t.ptrGroups, packedQID)
+		return
+	}
+	if e.overflow != nil {
+		delete(e.overflow, groupID)
+		if len(e.overflow) == 0 {
+			e.overflow = nil
+			t.ptrGroups[packedQID] = e
+		}
+	}
+}
+
+func (t *trackerStore) deleteGroupQIDLocked(groupID [16]byte, packedQID uint64) {
+	e, ok := t.groupPtrs[groupID]
+	if !ok {
+		return
+	}
+	if e.firstQID == packedQID {
+		if len(e.overflow) > 0 {
+			var promQID uint64
+			var promCnt uint32
+			for q, c := range e.overflow {
+				promQID, promCnt = q, c
+				break
+			}
+			delete(e.overflow, promQID)
+			if len(e.overflow) == 0 {
+				e.overflow = nil
+			}
+			e.firstQID = promQID
+			e.firstCount = promCnt
+			t.groupPtrs[groupID] = e
+			return
+		}
+		delete(t.groupPtrs, groupID)
+		return
+	}
+	if e.overflow != nil {
+		delete(e.overflow, packedQID)
+		if len(e.overflow) == 0 {
+			e.overflow = nil
+			t.groupPtrs[groupID] = e
+		}
+	}
+}
+
+func (t *trackerStore) addScopePtrLocked(scopeL4 [16]byte, packedQID uint64) (addedNew bool) {
+	e, ok := t.scopePtrs[scopeL4]
+	if !ok || !e.hasFirst {
+		t.scopePtrs[scopeL4] = scopePtrEntry{firstQID: packedQID, hasFirst: true}
+		return true
+	}
+	if e.firstQID == packedQID {
+		return false
+	}
+	if e.overflow == nil {
+		e.overflow = make(map[uint64]struct{})
+	}
+	if _, exists := e.overflow[packedQID]; exists {
+		return false
+	}
+	e.overflow[packedQID] = struct{}{}
+	t.scopePtrs[scopeL4] = e
+	return true
+}
+
+func (t *trackerStore) removeScopePtrLocked(scopeL4 [16]byte, packedQID uint64) {
+	e, ok := t.scopePtrs[scopeL4]
+	if !ok {
+		return
+	}
+	if e.hasFirst && e.firstQID == packedQID {
+		if len(e.overflow) > 0 {
+			var prom uint64
+			for q := range e.overflow {
+				prom = q
+				break
+			}
+			delete(e.overflow, prom)
+			if len(e.overflow) == 0 {
+				e.overflow = nil
+			}
+			e.firstQID = prom
+			t.scopePtrs[scopeL4] = e
+			return
+		}
+		delete(t.scopePtrs, scopeL4)
+		return
+	}
+	if e.overflow != nil {
+		delete(e.overflow, packedQID)
+		if len(e.overflow) == 0 {
+			e.overflow = nil
+			t.scopePtrs[scopeL4] = e
+		}
+	}
+}
+
+func (t *trackerStore) setGroupPtrCountLocked(groupID [16]byte, packedQID uint64, count uint32) {
+	if groupID == ([16]byte{}) || packedQID == 0 || count == 0 {
+		return
+	}
+	e, ok := t.groupPtrs[groupID]
+	if !ok || e.firstCount == 0 {
+		t.groupPtrs[groupID] = groupPtrEntry{firstQID: packedQID, firstCount: count}
+		t.addPtrGroupLocked(packedQID, groupID)
+		return
+	}
+	if e.firstQID == packedQID {
+		e.firstCount = count
+		t.groupPtrs[groupID] = e
+		return
+	}
+	if e.overflow == nil {
+		e.overflow = make(map[uint64]uint32)
+	}
+	if _, exists := e.overflow[packedQID]; !exists {
+		t.addPtrGroupLocked(packedQID, groupID)
+	}
+	e.overflow[packedQID] = count
+	t.groupPtrs[groupID] = e
+}
+
+func (t *trackerStore) noteScopePointer(packedQID uint64, scopeL4 [16]byte) (addedNew bool) {
+	if packedQID == 0 {
+		return false
+	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	sm := t.scopePtrs[ptr.Scope.L4]
-	if sm == nil {
-		sm = make(map[queue.PointerKey]struct{})
-		t.scopePtrs[ptr.Scope.L4] = sm
-	}
-	if _, exists := sm[ptr]; !exists {
-		sm[ptr] = struct{}{}
-		addedNew = true
-	}
+	addedNew = t.addScopePtrLocked(scopeL4, packedQID)
+	t.mu.Unlock()
 	return addedNew
 }
 
-func (t *trackerStore) addGroupItem(ptr queue.PointerKey, groupID [16]byte) (addedNew bool) {
+func (t *trackerStore) addGroupItem(packedQID uint64, scopeL4 [16]byte, groupID [16]byte) (addedNew bool) {
+	if packedQID == 0 {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if groupID != ([16]byte{}) {
-		m := t.groupPtrs[groupID]
-		if m == nil {
-			m = make(map[queue.PointerKey]uint32)
-			t.groupPtrs[groupID] = m
-		}
-		prev := m[ptr]
-		if prev == 0 {
+		e, ok := t.groupPtrs[groupID]
+		if !ok || e.firstCount == 0 {
+			t.groupPtrs[groupID] = groupPtrEntry{firstQID: packedQID, firstCount: 1}
 			addedNew = true
-			pg := t.ptrGroups[ptr]
-			if pg == nil {
-				pg = make(map[[16]byte]struct{})
-				t.ptrGroups[ptr] = pg
+			t.addPtrGroupLocked(packedQID, groupID)
+		} else if e.firstQID == packedQID {
+			if e.firstCount < math.MaxUint32 {
+				e.firstCount++
+				t.groupPtrs[groupID] = e
 			}
-			pg[groupID] = struct{}{}
-		}
-		if prev < math.MaxUint32 {
-			m[ptr] = prev + 1
+		} else {
+			if e.overflow == nil {
+				e.overflow = make(map[uint64]uint32)
+			}
+			prev := e.overflow[packedQID]
+			if prev == 0 {
+				addedNew = true
+				t.addPtrGroupLocked(packedQID, groupID)
+			}
+			if prev < math.MaxUint32 {
+				e.overflow[packedQID] = prev + 1
+			}
+			t.groupPtrs[groupID] = e
 		}
 	}
-	sm := t.scopePtrs[ptr.Scope.L4]
-	if sm == nil {
-		sm = make(map[queue.PointerKey]struct{})
-		t.scopePtrs[ptr.Scope.L4] = sm
-	}
-	if _, exists := sm[ptr]; !exists {
-		sm[ptr] = struct{}{}
+	if t.addScopePtrLocked(scopeL4, packedQID) {
 		addedNew = true
 	}
 	return addedNew
 }
 
-func (t *trackerStore) removeGroupItem(ptr queue.PointerKey, groupID [16]byte) {
-	if groupID == ([16]byte{}) {
+func (t *trackerStore) removeGroupItem(packedQID uint64, groupID [16]byte) {
+	if groupID == ([16]byte{}) || packedQID == 0 {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	m := t.groupPtrs[groupID]
-	if m == nil {
+	e, ok := t.groupPtrs[groupID]
+	if !ok {
 		return
 	}
-	cnt := m[ptr]
-	if cnt <= 1 {
-		delete(m, ptr)
-		if len(m) == 0 {
+	if e.firstQID == packedQID {
+		if e.firstCount > 1 {
+			e.firstCount--
+			t.groupPtrs[groupID] = e
+			return
+		}
+		if len(e.overflow) > 0 {
+			var promQID uint64
+			var promCnt uint32
+			for q, c := range e.overflow {
+				promQID, promCnt = q, c
+				break
+			}
+			delete(e.overflow, promQID)
+			if len(e.overflow) == 0 {
+				e.overflow = nil
+			}
+			e.firstQID = promQID
+			e.firstCount = promCnt
+			t.groupPtrs[groupID] = e
+		} else {
 			delete(t.groupPtrs, groupID)
 		}
-		if pg := t.ptrGroups[ptr]; pg != nil {
-			delete(pg, groupID)
-			if len(pg) == 0 {
-				delete(t.ptrGroups, ptr)
-			}
-		}
+		t.removePtrGroupLocked(packedQID, groupID)
 		return
 	}
-	m[ptr] = cnt - 1
+	if e.overflow == nil {
+		return
+	}
+	cnt, exists := e.overflow[packedQID]
+	if !exists {
+		return
+	}
+	if cnt <= 1 {
+		delete(e.overflow, packedQID)
+		if len(e.overflow) == 0 {
+			e.overflow = nil
+			t.groupPtrs[groupID] = e
+		}
+		t.removePtrGroupLocked(packedQID, groupID)
+		return
+	}
+	e.overflow[packedQID] = cnt - 1
 }
 
-func (t *trackerStore) removeGroupNonFinalize(groupID [16]byte) {
-	if groupID == ([16]byte{}) {
+func (t *trackerStore) removeGroupQIDs(groupID [16]byte, packedQIDs []uint64) {
+	if groupID == ([16]byte{}) || len(packedQIDs) == 0 {
 		return
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	m := t.groupPtrs[groupID]
-	if len(m) == 0 {
-		return
-	}
-	for ptr := range m {
-		if queue.IsFinalizePointer(ptr) {
+	for _, qid := range packedQIDs {
+		if qid == 0 {
 			continue
 		}
-		delete(m, ptr)
-		if pg := t.ptrGroups[ptr]; pg != nil {
-			delete(pg, groupID)
-			if len(pg) == 0 {
-				delete(t.ptrGroups, ptr)
-			}
-		}
+		t.deleteGroupQIDLocked(groupID, qid)
+		t.removePtrGroupLocked(qid, groupID)
 	}
-	if len(m) == 0 {
-		delete(t.groupPtrs, groupID)
-	}
+	t.mu.Unlock()
 }
 
-func (t *trackerStore) removeGroupsMatchingBulkCancel(ptr queue.PointerKey, startMS, endMS int64) {
-	if queue.IsFinalizePointer(ptr) {
+func (t *trackerStore) removeGroupsMatchingBulkCancel(packedQID uint64, startMS, endMS int64) {
+	if packedQID == 0 {
 		return
 	}
 	fullRange := startMS <= 0 && endMS == math.MaxInt64
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	pg := t.ptrGroups[ptr]
-	if len(pg) == 0 {
+	e, ok := t.ptrGroups[packedQID]
+	if !ok || !e.hasFirst {
 		return
 	}
-	for gid := range pg {
-		if !fullRange {
-			ts := groupTimestampMS(gid)
-			if ts < startMS || ts > endMS {
-				continue
+	matches := func(gid [16]byte) bool {
+		if fullRange {
+			return true
+		}
+		ts := groupTimestampMS(gid)
+		return ts >= startMS && ts <= endMS
+	}
+	if e.overflow != nil {
+		for gid := range e.overflow {
+			if matches(gid) {
+				delete(e.overflow, gid)
+				t.deleteGroupQIDLocked(gid, packedQID)
 			}
 		}
-		delete(pg, gid)
-		if gm := t.groupPtrs[gid]; gm != nil {
-			delete(gm, ptr)
-			if len(gm) == 0 {
-				delete(t.groupPtrs, gid)
-			}
+		if len(e.overflow) == 0 {
+			e.overflow = nil
 		}
 	}
-	if len(pg) == 0 {
-		delete(t.ptrGroups, ptr)
+	if matches(e.firstGroup) {
+		t.deleteGroupQIDLocked(e.firstGroup, packedQID)
+		if len(e.overflow) > 0 {
+			var prom [16]byte
+			for gid := range e.overflow {
+				prom = gid
+				break
+			}
+			delete(e.overflow, prom)
+			if len(e.overflow) == 0 {
+				e.overflow = nil
+			}
+			e.firstGroup = prom
+			t.ptrGroups[packedQID] = e
+		} else {
+			delete(t.ptrGroups, packedQID)
+		}
+	} else {
+		t.ptrGroups[packedQID] = e
 	}
 }
 
-func (t *trackerStore) releasePointer(ptr queue.PointerKey) {
+func (t *trackerStore) releasePointer(packedQID uint64, scopeL4 [16]byte) {
+	if packedQID == 0 {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if sm := t.scopePtrs[ptr.Scope.L4]; sm != nil {
-		delete(sm, ptr)
-		if len(sm) == 0 {
-			delete(t.scopePtrs, ptr.Scope.L4)
+	delete(t.dirtyColdCancelQIDs, packedQID)
+	t.removeScopePtrLocked(scopeL4, packedQID)
+	if e, ok := t.ptrGroups[packedQID]; ok {
+		if e.hasFirst {
+			t.deleteGroupQIDLocked(e.firstGroup, packedQID)
 		}
-	}
-	if pg := t.ptrGroups[ptr]; pg != nil {
-		for gid := range pg {
-			if gm := t.groupPtrs[gid]; gm != nil {
-				delete(gm, ptr)
-				if len(gm) == 0 {
-					delete(t.groupPtrs, gid)
-				}
-			}
+		for gid := range e.overflow {
+			t.deleteGroupQIDLocked(gid, packedQID)
 		}
-		delete(t.ptrGroups, ptr)
+		delete(t.ptrGroups, packedQID)
 	}
 }
 
-type groupPtrCount struct {
-	ptr   queue.PointerKey
-	count uint32
+func (t *trackerStore) markDirtyColdCancelQID(packedQID uint64) {
+	if packedQID == 0 {
+		return
+	}
+	t.mu.Lock()
+	t.dirtyColdCancelQIDs[packedQID] = struct{}{}
+	t.mu.Unlock()
 }
 
-func (t *trackerStore) pointersAndCountsForGroup(groupID [16]byte) []groupPtrCount {
+func (t *trackerStore) markDirtyColdCancelQIDs(packedQIDs []uint64) {
+	if len(packedQIDs) == 0 {
+		return
+	}
+	t.mu.Lock()
+	for _, qid := range packedQIDs {
+		if qid != 0 {
+			t.dirtyColdCancelQIDs[qid] = struct{}{}
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) clearDirtyColdCancelQID(packedQID uint64) {
+	if packedQID == 0 {
+		return
+	}
+	t.mu.Lock()
+	delete(t.dirtyColdCancelQIDs, packedQID)
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) hasDirtyColdCancelQIDs() bool {
+	t.mu.Lock()
+	n := len(t.dirtyColdCancelQIDs)
+	t.mu.Unlock()
+	return n > 0
+}
+
+func (t *trackerStore) peekDirtyColdCancelBatch(limit int) []uint64 {
+	if limit <= 0 {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.dirtyColdCancelQIDs) == 0 {
+		return nil
+	}
+	n := min(limit, len(t.dirtyColdCancelQIDs))
+	out := make([]uint64, 0, n)
+	for qid := range t.dirtyColdCancelQIDs {
+		out = append(out, qid)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func (t *trackerStore) groupPtrCountFor(groupID [16]byte, packedQID uint64) uint32 {
+	if groupID == ([16]byte{}) || packedQID == 0 {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.groupPtrs[groupID]
+	if !ok {
+		return 0
+	}
+	if e.firstQID == packedQID {
+		return e.firstCount
+	}
+	if e.overflow != nil {
+		return e.overflow[packedQID]
+	}
+	return 0
+}
+
+func (t *trackerStore) qidsAndCountsForGroup(groupID [16]byte) []groupQIDCount {
 	if groupID == ([16]byte{}) {
 		return nil
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	m := t.groupPtrs[groupID]
-	if len(m) == 0 {
+	e, ok := t.groupPtrs[groupID]
+	if !ok || e.firstCount == 0 {
 		return nil
 	}
-	out := make([]groupPtrCount, 0, len(m))
-	for ptr, cnt := range m {
-		out = append(out, groupPtrCount{ptr: ptr, count: cnt})
+	out := make([]groupQIDCount, 0, 1+len(e.overflow))
+	out = append(out, groupQIDCount{qid: e.firstQID, count: e.firstCount})
+	for qid, cnt := range e.overflow {
+		out = append(out, groupQIDCount{qid: qid, count: cnt})
 	}
 	return out
 }
 
-func (t *trackerStore) pointersForGroup(groupID [16]byte) []queue.PointerKey {
+func (t *trackerStore) appendQIDsForGroup(dst []uint64, groupID [16]byte) []uint64 {
 	if groupID == ([16]byte{}) {
-		return nil
+		return dst
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	m := t.groupPtrs[groupID]
-	if len(m) == 0 {
-		return nil
+	if e, ok := t.groupPtrs[groupID]; ok && e.firstCount > 0 {
+		dst = append(dst, e.firstQID)
+		for qid := range e.overflow {
+			dst = append(dst, qid)
+		}
 	}
-	out := make([]queue.PointerKey, 0, len(m))
-	for ptr := range m {
-		out = append(out, ptr)
-	}
-	return out
+	t.mu.Unlock()
+	return dst
 }
 
-func (t *trackerStore) pointersForScope(scopeL4 [16]byte) []queue.PointerKey {
+func (t *trackerStore) qidsForGroup(groupID [16]byte) []uint64 {
+	return t.appendQIDsForGroup(nil, groupID)
+}
+
+func (t *trackerStore) appendQIDsForScope(dst []uint64, scopeL4 [16]byte) []uint64 {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	m := t.scopePtrs[scopeL4]
-	if len(m) == 0 {
-		return nil
+	if e, ok := t.scopePtrs[scopeL4]; ok && e.hasFirst {
+		dst = append(dst, e.firstQID)
+		for qid := range e.overflow {
+			dst = append(dst, qid)
+		}
 	}
-	out := make([]queue.PointerKey, 0, len(m))
-	for ptr := range m {
-		out = append(out, ptr)
-	}
-	return out
+	t.mu.Unlock()
+	return dst
+}
+
+func (t *trackerStore) qidsForScope(scopeL4 [16]byte) []uint64 {
+	return t.appendQIDsForScope(nil, scopeL4)
 }
 
 func (t *trackerStore) addItemCancel(key queue.ItemKey, seq uint64) {
@@ -400,6 +735,7 @@ func (t *trackerStore) addItemCancelWithShadow(key queue.ItemKey, seq uint64, sh
 		cur.shadowOnly = true
 		t.itemCancels[key] = cur
 	}
+	t.refreshAtomicFlagsLocked()
 	t.mu.Unlock()
 }
 
@@ -425,12 +761,14 @@ func (t *trackerStore) addGroupCancel(groupID [16]byte, seq, walSeq uint64) {
 		cur.walSeq = walSeq
 	}
 	t.groupCancels[groupID] = cur
+	t.refreshAtomicFlagsLocked()
 	t.mu.Unlock()
 }
 
 func (t *trackerStore) addBulkCancel(rule bulkCancelRule) {
 	t.mu.Lock()
 	t.bulkCancels = append(t.bulkCancels, rule)
+	t.refreshAtomicFlagsLocked()
 	t.mu.Unlock()
 }
 
@@ -447,11 +785,12 @@ func (t *trackerStore) addPointerCancel(ptr queue.PointerKey, seq, walSeq uint64
 		cur.walSeq = walSeq
 	}
 	t.pointerCancels[ptr] = cur
+	t.refreshAtomicFlagsLocked()
 	t.mu.Unlock()
 }
 
 func (t *trackerStore) isPointerCanceled(ptr queue.PointerKey) bool {
-	if queue.IsFinalizePointer(ptr) {
+	if queue.IsFinalizePointer(ptr) || !t.hasAnyPointerCancelAtomic.Load() {
 		return false
 	}
 	t.mu.Lock()
@@ -461,7 +800,7 @@ func (t *trackerStore) isPointerCanceled(ptr queue.PointerKey) bool {
 }
 
 func (t *trackerStore) isPointerCanceledAt(ptr queue.PointerKey, enqueueSeq uint64) bool {
-	if queue.IsFinalizePointer(ptr) {
+	if queue.IsFinalizePointer(ptr) || !t.hasAnyPointerCancelAtomic.Load() {
 		return false
 	}
 	t.mu.Lock()
@@ -471,13 +810,121 @@ func (t *trackerStore) isPointerCanceledAt(ptr queue.PointerKey, enqueueSeq uint
 }
 
 func (t *trackerStore) isGroupHashCanceledAt(gHash, enqueueSeq uint64) bool {
-	if gHash == 0 {
+	if gHash == 0 || !t.hasAnyGroupOrBulkAtomic.Load() {
 		return false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for gid, ent := range t.groupCancels {
 		if enqueueSeq <= ent.seq && groupIDHash64(gid) == gHash {
+			return true
+		}
+	}
+	return false
+}
+
+// filterColdCandidatesMeta filters coldItems in a single tracker.mu hold,
+// returning surviving cold items and whether post-decode payload inspection is
+// still required for time-windowed BulkCancel or zero-GroupIDHash items.
+func (t *trackerStore) filterColdCandidatesMeta(
+	ptr queue.PointerKey,
+	coldItems []coldstore.ColdItem,
+	dst []coldstore.ColdItem,
+) (kept []coldstore.ColdItem, needPayloadCancelCheck bool) {
+	if len(coldItems) == 0 {
+		return dst, false
+	}
+	if !t.hasAnyCancelsAtomic.Load() {
+		return append(dst, coldItems...), false
+	}
+	isFinPtr := queue.IsFinalizePointer(ptr)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	var ptrCancelSeq uint64
+	if !isFinPtr {
+		if ent, ok := t.pointerCancels[ptr]; ok {
+			ptrCancelSeq = ent.seq
+		}
+	}
+
+	var fullRangeBulkSeq uint64
+	hasWindowedBulk := false
+	if !isFinPtr && len(t.bulkCancels) > 0 {
+		for _, r := range t.bulkCancels {
+			if r.ScopeL4 != ptr.Scope.L4 {
+				continue
+			}
+			if r.StartMS <= 0 && r.EndMS == math.MaxInt64 {
+				if r.MaxSeq > fullRangeBulkSeq {
+					fullRangeBulkSeq = r.MaxSeq
+				}
+			} else {
+				hasWindowedBulk = true
+			}
+		}
+	}
+	hasGroupCancels := !isFinPtr && len(t.groupCancels) > 0
+
+	for _, ci := range coldItems {
+		if aEnt, aOK := t.coldAckTombstones[ci.ItemKey]; aOK && ci.EnqueueSeq <= aEnt.enqueueSeq {
+			continue
+		}
+		isFinItem := isFinPtr || ci.Flags&queue.ItemFlagFinalize != 0
+		if !isFinItem {
+			if cEnt, cOK := t.itemCancels[ci.ItemKey]; cOK && ci.EnqueueSeq <= cEnt.seq {
+				continue
+			}
+			if ptrCancelSeq > 0 && ci.EnqueueSeq <= ptrCancelSeq {
+				continue
+			}
+			if fullRangeBulkSeq > 0 && ci.EnqueueSeq <= fullRangeBulkSeq {
+				continue
+			}
+			if hasGroupCancels && ci.GroupIDHash != 0 {
+				canceled := false
+				for gid, ent := range t.groupCancels {
+					if ci.EnqueueSeq <= ent.seq && groupIDHash64(gid) == ci.GroupIDHash {
+						canceled = true
+						break
+					}
+				}
+				if canceled {
+					continue
+				}
+			}
+			if hasWindowedBulk || (hasGroupCancels && ci.GroupIDHash == 0) {
+				needPayloadCancelCheck = true
+			}
+		}
+		dst = append(dst, ci)
+	}
+	return dst, needPayloadCancelCheck
+}
+
+func (t *trackerStore) isFullRangeBulkCanceled(scopeL4 [16]byte, enqueueSeq uint64) bool {
+	if !t.hasAnyGroupOrBulkAtomic.Load() {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, r := range t.bulkCancels {
+		if r.ScopeL4 == scopeL4 && r.StartMS <= 0 && r.EndMS == math.MaxInt64 && enqueueSeq <= r.MaxSeq {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *trackerStore) hasWindowedBulkCancelForScopeAt(scopeL4 [16]byte, enqueueSeq uint64) bool {
+	if !t.hasAnyGroupOrBulkAtomic.Load() {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, r := range t.bulkCancels {
+		if r.ScopeL4 == scopeL4 && enqueueSeq <= r.MaxSeq && !(r.StartMS <= 0 && r.EndMS == math.MaxInt64) {
 			return true
 		}
 	}
@@ -495,6 +942,9 @@ func (t *trackerStore) counts() (canceledGroups, canceledItems, canceledPointers
 }
 
 func (t *trackerStore) isCanceled(itemKey queue.ItemKey, groupID [16]byte, scopeL4 [16]byte, enqueueSeq uint64) bool {
+	if !t.hasAnyCancelsAtomic.Load() {
+		return false
+	}
 	if groupID != ([16]byte{}) && queue.IsFinalizeItemKey(groupID, itemKey) {
 		return false
 	}
@@ -528,6 +978,9 @@ func (t *trackerStore) isCanceled(itemKey queue.ItemKey, groupID [16]byte, scope
 }
 
 func (t *trackerStore) isCanceledAtOp(itemKey queue.ItemKey, groupID [16]byte, scopeL4 [16]byte, enqueueSeq, opSeq uint64) bool {
+	if !t.hasAnyCancelsAtomic.Load() {
+		return false
+	}
 	if groupID != ([16]byte{}) && queue.IsFinalizeItemKey(groupID, itemKey) {
 		return false
 	}
@@ -561,6 +1014,9 @@ func (t *trackerStore) isCanceledAtOp(itemKey queue.ItemKey, groupID [16]byte, s
 }
 
 func (t *trackerStore) hasBulkCancelForScopeAt(scopeL4 [16]byte, enqueueSeq uint64) bool {
+	if !t.hasAnyGroupOrBulkAtomic.Load() {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, r := range t.bulkCancels {
@@ -572,6 +1028,9 @@ func (t *trackerStore) hasBulkCancelForScopeAt(scopeL4 [16]byte, enqueueSeq uint
 }
 
 func (t *trackerStore) isBulkCanceled(scopeL4 [16]byte, groupID [16]byte, enqueueSeq uint64) bool {
+	if !t.hasAnyGroupOrBulkAtomic.Load() {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.bulkCancels) == 0 {
@@ -594,6 +1053,9 @@ func (t *trackerStore) isBulkCanceled(scopeL4 [16]byte, groupID [16]byte, enqueu
 }
 
 func (t *trackerStore) hasGroupOrBulkCancelsForScope(scopeL4 [16]byte) bool {
+	if !t.hasAnyGroupOrBulkAtomic.Load() {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.groupCancels) > 0 {
@@ -620,11 +1082,12 @@ func (t *trackerStore) addColdAckTombstone(itemKey queue.ItemKey, enqueueSeq, ac
 		cur.ackOpSeq = ackOpSeq
 	}
 	t.coldAckTombstones[itemKey] = cur
+	t.refreshAtomicFlagsLocked()
 	t.mu.Unlock()
 }
 
 func (t *trackerStore) collectPrunableColdAcksUpTo(maxSeq uint64) []queue.ItemKey {
-	if maxSeq == 0 {
+	if maxSeq == 0 || !t.hasAnyItemOrAckAtomic.Load() {
 		return nil
 	}
 	t.mu.Lock()
@@ -648,11 +1111,12 @@ func (t *trackerStore) deletePrunedColdAcks(keys []queue.ItemKey, maxSeq uint64)
 			delete(t.coldAckTombstones, k)
 		}
 	}
+	t.refreshAtomicFlagsLocked()
 	t.mu.Unlock()
 }
 
 func (t *trackerStore) pruneColdAckTombstonesUpTo(maxSeq uint64) []queue.ItemKey {
-	if maxSeq == 0 {
+	if maxSeq == 0 || !t.hasAnyItemOrAckAtomic.Load() {
 		return nil
 	}
 	t.mu.Lock()
@@ -664,11 +1128,14 @@ func (t *trackerStore) pruneColdAckTombstonesUpTo(maxSeq uint64) []queue.ItemKey
 			pruned = append(pruned, k)
 		}
 	}
+	if len(pruned) > 0 {
+		t.refreshAtomicFlagsLocked()
+	}
 	return pruned
 }
 
 func (t *trackerStore) collectPrunableItemCancelsUpTo(maxSeq uint64, noLiveCold bool) ([]queue.ItemKey, bool) {
-	if maxSeq == 0 {
+	if maxSeq == 0 || !t.hasAnyItemOrAckAtomic.Load() {
 		return nil, false
 	}
 	t.mu.Lock()
@@ -696,11 +1163,12 @@ func (t *trackerStore) deletePrunedItemCancels(keys []queue.ItemKey, maxSeq uint
 			delete(t.itemCancels, k)
 		}
 	}
+	t.refreshAtomicFlagsLocked()
 	t.mu.Unlock()
 }
 
 func (t *trackerStore) pruneItemCancelsUpTo(maxSeq uint64, noLiveCold bool) []queue.ItemKey {
-	if maxSeq == 0 {
+	if maxSeq == 0 || !t.hasAnyItemOrAckAtomic.Load() {
 		return nil
 	}
 	t.mu.Lock()
@@ -712,11 +1180,17 @@ func (t *trackerStore) pruneItemCancelsUpTo(maxSeq uint64, noLiveCold bool) []qu
 			pruned = append(pruned, k)
 		}
 	}
+	if len(pruned) > 0 {
+		t.refreshAtomicFlagsLocked()
+	}
 	return pruned
 }
 
 func (t *trackerStore) pruneScopeCancelsUpTo(maxSeq, minInProgEnqSeq uint64, noLiveCold bool) bool {
 	if maxSeq == 0 || !noLiveCold {
+		return false
+	}
+	if !t.hasAnyGroupOrBulkAtomic.Load() && !t.hasAnyPointerCancelAtomic.Load() {
 		return false
 	}
 	canPrune := func(cancelSeq uint64) bool {
@@ -755,10 +1229,16 @@ func (t *trackerStore) pruneScopeCancelsUpTo(maxSeq, minInProgEnqSeq uint64, noL
 			t.bulkCancels = keep
 		}
 	}
+	if prunedAny {
+		t.refreshAtomicFlagsLocked()
+	}
 	return prunedAny
 }
 
 func (t *trackerStore) itemCancelSeq(itemKey queue.ItemKey) (uint64, bool) {
+	if !t.hasAnyItemOrAckAtomic.Load() {
+		return 0, false
+	}
 	t.mu.Lock()
 	ent, ok := t.itemCancels[itemKey]
 	t.mu.Unlock()
@@ -766,6 +1246,9 @@ func (t *trackerStore) itemCancelSeq(itemKey queue.ItemKey) (uint64, bool) {
 }
 
 func (t *trackerStore) isItemTombstoned(itemKey queue.ItemKey, enqueueSeq uint64) bool {
+	if !t.hasAnyItemOrAckAtomic.Load() {
+		return false
+	}
 	t.mu.Lock()
 	cEnt, cOK := t.itemCancels[itemKey]
 	aEnt, aOK := t.coldAckTombstones[itemKey]
@@ -774,6 +1257,9 @@ func (t *trackerStore) isItemTombstoned(itemKey queue.ItemKey, enqueueSeq uint64
 }
 
 func (t *trackerStore) isColdAckTombstoned(itemKey queue.ItemKey, enqueueSeq uint64) bool {
+	if !t.hasAnyItemOrAckAtomic.Load() {
+		return false
+	}
 	t.mu.Lock()
 	aEnt, aOK := t.coldAckTombstones[itemKey]
 	t.mu.Unlock()
@@ -781,6 +1267,9 @@ func (t *trackerStore) isColdAckTombstoned(itemKey queue.ItemKey, enqueueSeq uin
 }
 
 func (t *trackerStore) isColdAckTombstonedBeforeOrAt(itemKey queue.ItemKey, enqueueSeq, opSeq uint64) bool {
+	if !t.hasAnyItemOrAckAtomic.Load() {
+		return false
+	}
 	t.mu.Lock()
 	aEnt, aOK := t.coldAckTombstones[itemKey]
 	t.mu.Unlock()
@@ -788,6 +1277,9 @@ func (t *trackerStore) isColdAckTombstonedBeforeOrAt(itemKey queue.ItemKey, enqu
 }
 
 func (t *trackerStore) isFutureRecoveryTombstoned(itemKey queue.ItemKey, enqueueSeq, opSeq uint64) bool {
+	if !t.hasAnyItemOrAckAtomic.Load() {
+		return false
+	}
 	t.mu.Lock()
 	cEnt, cOK := t.itemCancels[itemKey]
 	aEnt, aOK := t.coldAckTombstones[itemKey]
@@ -797,6 +1289,9 @@ func (t *trackerStore) isFutureRecoveryTombstoned(itemKey queue.ItemKey, enqueue
 }
 
 func (t *trackerStore) isItemTombstonedForPointer(ptr queue.PointerKey, itemKey queue.ItemKey, enqueueSeq uint64) bool {
+	if !t.hasAnyItemOrAckAtomic.Load() {
+		return false
+	}
 	if queue.IsFinalizePointer(ptr) {
 		return t.isColdAckTombstoned(itemKey, enqueueSeq)
 	}
@@ -804,7 +1299,7 @@ func (t *trackerStore) isItemTombstonedForPointer(ptr queue.PointerKey, itemKey 
 }
 
 func (t *trackerStore) isGroupCanceled(groupID [16]byte) bool {
-	if groupID == ([16]byte{}) {
+	if groupID == ([16]byte{}) || !t.hasAnyGroupOrBulkAtomic.Load() {
 		return false
 	}
 	t.mu.Lock()
@@ -814,6 +1309,9 @@ func (t *trackerStore) isGroupCanceled(groupID [16]byte) bool {
 }
 
 func (t *trackerStore) hasItemCancel(itemKey queue.ItemKey) bool {
+	if !t.hasAnyItemOrAckAtomic.Load() {
+		return false
+	}
 	t.mu.Lock()
 	_, ok := t.itemCancels[itemKey]
 	t.mu.Unlock()
@@ -890,12 +1388,17 @@ func (t *trackerStore) setScopePaused(level uint8, scopeID [16]byte, paused bool
 	}
 	if !paused && version == 0 {
 		delete(t.scopePauses, k)
+		t.refreshAtomicFlagsLocked()
 		return
 	}
 	t.scopePauses[k] = scopePauseEntry{paused: paused, version: version}
+	t.refreshAtomicFlagsLocked()
 }
 
 func (t *trackerStore) isScopePaused(level uint8, scopeID [16]byte) bool {
+	if !t.hasAnyPauseAtomic.Load() {
+		return false
+	}
 	t.mu.Lock()
 	e, ok := t.scopePauses[scopeKey{level: level, scopeID: scopeID}]
 	t.mu.Unlock()
@@ -903,7 +1406,7 @@ func (t *trackerStore) isScopePaused(level uint8, scopeID [16]byte) bool {
 }
 
 func (t *trackerStore) isPointerPaused(ptr queue.PointerKey) bool {
-	if queue.IsFinalizePointer(ptr) {
+	if queue.IsFinalizePointer(ptr) || !t.hasAnyPauseAtomic.Load() {
 		return false
 	}
 	t.mu.Lock()

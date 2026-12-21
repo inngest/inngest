@@ -1053,7 +1053,7 @@ func TestArenaStandaloneMaxBytesAndUnboundedBudgetHardCap(t *testing.T) {
 }
 
 func TestArenaUnregisterFreeReregisterConservation(t *testing.T) {
-	// P0 regression: Unregister with live general + headroom items -> Free all
+	// Unregister with live general + headroom items -> Free all
 	// while detached -> re-Register -> Alloc/ReclaimIdleSlabs + CheckConservation.
 	budget := NewElasticArenaBudget(ArenaBudgetConfig{
 		TotalBytes:            512 << 10,
@@ -1143,7 +1143,7 @@ func TestArenaUnregisterFreeReregisterConservation(t *testing.T) {
 }
 
 func TestArenaManyActiveL1TenantsLinearAndBoundedCache(t *testing.T) {
-	// P1 regression: 8,192+ distinct active L1 tenants must stay linear-time
+	// 8,192+ distinct active L1 tenants must stay linear-time
 	// under Arena.mu and evict inactive l1Counters in O(1) on Free.
 	budget := NewElasticArenaBudget(ArenaBudgetConfig{
 		TotalBytes:            16 << 20,
@@ -1194,7 +1194,7 @@ func TestArenaManyActiveL1TenantsLinearAndBoundedCache(t *testing.T) {
 }
 
 func TestArenaConcurrentRegisterUnregisterClose(t *testing.T) {
-	// P2 #3 & P3-6 regression: concurrent Register/Unregister/Close cannot leave
+	// Concurrent Register/Unregister/Close cannot leave
 	// orphaned arenas in b.arenas, and Register after budget.Close is rejected.
 	budget := NewElasticArenaBudget(ArenaBudgetConfig{
 		TotalBytes: 4 << 20,
@@ -1248,7 +1248,7 @@ func TestArenaConcurrentRegisterUnregisterClose(t *testing.T) {
 }
 
 func TestArenaBelowFloorFreeAndEmptyClearsNeedsFloor(t *testing.T) {
-	// P2 #4 regression:
+	// Verify below-floor free and empty clear needsFloor:
 	// (a) A live arena at or below effectiveFloorBytes must not surrender its
 	//     below-floor credits when freeing an item while another arena has pending demand.
 	// (b) Emptying an arena that has needsFloor armed must clear floorNeedCount.
@@ -1333,7 +1333,7 @@ func TestArenaBelowFloorFreeAndEmptyClearsNeedsFloor(t *testing.T) {
 }
 
 func TestArenaMaxBytesWithHeadroomEnsureFloorNoWastedEviction(t *testing.T) {
-	// P2 #5 regression: MaxBytes cap must account for headroom usage so
+	// MaxBytes cap must account for headroom usage so
 	// EnsureFloor and serviceDemand do not trigger wasted donor evictions or
 	// leave floorNeedCount stuck > 0 when an arena is at MaxBytes.
 	budget := NewElasticArenaBudget(ArenaBudgetConfig{
@@ -1411,7 +1411,7 @@ func TestArenaMaxBytesWithHeadroomEnsureFloorNoWastedEviction(t *testing.T) {
 }
 
 func TestArenaUnboundedBudgetCloseNoUnderflowAndConfigDefaults(t *testing.T) {
-	// P2 #6 regression: TotalBytes == 0 with TenantHardCapBytes > 0 must not
+	// TotalBytes == 0 with TenantHardCapBytes > 0 must not
 	// underflow UsedGeneralBytes when closing an arena with live items.
 	unbounded := NewElasticArenaBudget(ArenaBudgetConfig{
 		TotalBytes:         0,
@@ -1433,7 +1433,7 @@ func TestArenaUnboundedBudgetCloseNoUnderflowAndConfigDefaults(t *testing.T) {
 		t.Fatalf("expected 0 L1Bytes after Close, got %d", unbounded.L1Bytes(l1))
 	}
 
-	// P3 checks: negative PerArenaFloorBytes disables floor; NaN SpillHighWaterRatio defaults to 0.80.
+	// Config normalization: negative PerArenaFloorBytes disables floor; NaN SpillHighWaterRatio defaults to 0.80.
 	cfgBudget := NewElasticArenaBudget(ArenaBudgetConfig{
 		TotalBytes:          1 << 20,
 		PerArenaFloorBytes:  -1,

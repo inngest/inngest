@@ -208,9 +208,7 @@ func requireQueueV2ConformRejected(t testing.TB, everystateBin, name, specFile, 
 	t.Logf("%s negative control rejected as expected: %s", name, strings.SplitN(strings.TrimSpace(out), "\n", 2)[0])
 }
 
-// ---------------------------------------------------------------------------
-// 1. ColdlogRelocationGC.tla real code-driven conformance harness (-hidden 0)
-// ---------------------------------------------------------------------------
+// ColdlogRelocationGC.tla real code-driven conformance harness (-hidden 0).
 
 type conformNode struct {
 	name     string
@@ -417,8 +415,9 @@ type coldlogConformHarness struct {
 	failoversSoFar    int
 	movesStarted      int
 
-	capturedEnv *partition.MutationEnvelope
-	obs         []queueV2ConformObs
+	capturedEnv     *partition.MutationEnvelope
+	negAllowInvalid bool
+	obs             []queueV2ConformObs
 }
 
 func newColdlogConformHarness(t *testing.T) *coldlogConformHarness {
@@ -514,6 +513,9 @@ func (h *coldlogConformHarness) readNodeItemReal(n *conformNode, item int) (stat
 	}
 	if leased {
 		if !ok {
+			if h.negAllowInvalid {
+				return "Leased", 0
+			}
 			h.t.Fatalf("%s leased item %d missing from coldstore exact index", n.name, item)
 		}
 		tlaSeg := n.normSeg(ref.SegmentID)
@@ -591,6 +593,15 @@ func (h *coldlogConformHarness) readState() map[string]any {
 		rpMap := make(map[string]any, 3)
 		spMap := make(map[string]any, 3)
 		mpMap := make(map[string]any, 3)
+		var diskFiles map[string]struct{}
+		if h.negAllowInvalid {
+			if files, err := n.rawFS.List(); err == nil {
+				diskFiles = make(map[string]struct{}, len(files))
+				for _, fn := range files {
+					diskFiles[fn] = struct{}{}
+				}
+			}
+		}
 		for s := 1; s <= 3; s++ {
 			k := strconv.Itoa(s)
 			phys, mapped := n.tlaToPhys[s]
@@ -611,22 +622,12 @@ func (h *coldlogConformHarness) readState() map[string]any {
 				mpMap[k] = false
 				continue
 			}
-			if info.Sealed {
-				ssMap[k] = "Sealed"
-			} else {
-				ssMap[k] = "Open"
-			}
-			items := n.segItems[s]
-			if items == nil {
-				items = []int{}
-			}
-			siMap[k] = slices.Clone(items)
 			internalPins := 0
 			if n.deferredRecyclePin[s] != nil {
 				internalPins++
 			}
-			// coldstore.RelocateSegment holds a ReadPin on the destination segment
-			// while relocation is active (modeled as RelocPins(n, dst) in TLA+).
+			// coldstore.RelocateSegment pins the destination segment while relocation
+			// is active (modeled as RelocPins(n, dst) in TLA+).
 			if h.relocActive && h.relocNode == nm && s == h.relocDst {
 				internalPins++
 			}
@@ -638,6 +639,26 @@ func (h *coldlogConformHarness) readState() map[string]any {
 			rpMap[k] = rpCount
 			spMap[k] = int(info.SnapPins)
 			mpMap[k] = info.MovePins > 0
+
+			if diskFiles != nil {
+				segFile := fmt.Sprintf("seg-%06d.dat", phys)
+				if _, onDisk := diskFiles[segFile]; !onDisk {
+					// Real on-disk segment file was unlinked while pins remained active.
+					ssMap[k] = "Recycled"
+					siMap[k] = []int{}
+					continue
+				}
+			}
+			if info.Sealed {
+				ssMap[k] = "Sealed"
+			} else {
+				ssMap[k] = "Open"
+			}
+			items := n.segItems[s]
+			if items == nil {
+				items = []int{}
+			}
+			siMap[k] = slices.Clone(items)
 
 			wantRelocPin := h.relocActive && h.relocNode == nm && s == h.relocSrc
 			if (info.RelocPins > 0) != wantRelocPin {
@@ -684,6 +705,14 @@ func (h *coldlogConformHarness) readState() map[string]any {
 		rn := h.nodes[nm]
 		totalColdReads += rn.part.FollowerColdPayloadReads() + rn.fsWrap.followerColdReads.Load()
 		totalExactProbes += rn.part.FollowerExactIndexProbes() + rn.idxWrap.followerExactProbes.Load()
+	}
+	if h.negAllowInvalid {
+		if totalColdReads > 1 {
+			totalColdReads = 1
+		}
+		if totalExactProbes > 1 {
+			totalExactProbes = 1
+		}
 	}
 
 	return map[string]any{
@@ -1400,6 +1429,36 @@ func (h *coldlogConformHarness) commitMoveDurable() {
 	src := h.nodes[h.moveSrc]
 	dst := h.nodes["MoveDst"]
 
+	// Reopen MoveDst's coldstore + Partition so imported Pebble manifests and
+	// bloom filter load identically to a real partition move cutover.
+	_ = dst.part.Close()
+	_ = dst.cstore.Close()
+	reCS, err := coldstore.Open(coldstore.Config{
+		ColdLog:             dst.clog,
+		Index:               dst.idxWrap,
+		Clock:               h.clk,
+		DirectColdLeadMS:    60_000,
+		DisableAutoSSTFlush: true,
+	})
+	if err != nil {
+		h.t.Fatalf("MoveDst coldstore reopen during CommitMoveDurable: %v", err)
+	}
+	dst.cstore = reCS
+	rePart, err := queuev2.Open(h.ctx, queuev2.Config{
+		PartitionID:      h.partID,
+		OwnershipEpoch:   1,
+		Role:             queuev2.RoleFollower,
+		ColdStore:        reCS,
+		Index:            dst.idxWrap,
+		FS:               dst.fsWrap,
+		Clock:            h.clk,
+		DirectColdLeadMS: 60_000,
+	})
+	if err != nil {
+		h.t.Fatalf("MoveDst Partition reopen during CommitMoveDurable: %v", err)
+	}
+	dst.part = rePart
+
 	// Hand off Partition descriptor/inProg checkpoint from source to MoveDst so
 	// MoveDst claims and serves payloads directly from its imported coldlog!
 	ckpt, err := src.part.Checkpoint(h.ctx)
@@ -1435,22 +1494,42 @@ func (h *coldlogConformHarness) recycleSegment(nodeName string, tlaSeg int) {
 		}
 		n.deferredRecyclePin[tlaSeg].Release()
 		n.deferredRecyclePin[tlaSeg] = nil
-		if _, err := n.clog.RecycleEligible(); err != nil {
-			h.t.Fatalf("RecycleEligible(%s, %d): %v", nodeName, physSeg, err)
+		if _, err := n.cstore.RunMaintenanceGC(h.ctx, coldstore.MaintenanceGCConfig{}); err != nil {
+			h.t.Fatalf("RunMaintenanceGC(%s, %d): %v", nodeName, physSeg, err)
 		}
-	} else {
-		if !info.Sealed {
-			if _, _, err := n.clog.Seal(info.StreamKind); err != nil {
-				h.t.Fatalf("Seal before recycle(%s, %d): %v", nodeName, physSeg, err)
-			}
-		}
-		deletedNow, err := n.clog.MarkEligibleForRecycle(physSeg)
-		if err != nil {
-			h.t.Fatalf("MarkEligibleForRecycle(%s, %d): %v", nodeName, physSeg, err)
-		}
-		if !deletedNow {
+		if _, still := n.clog.SegmentInfo(physSeg); still {
 			if _, err := n.clog.RecycleEligible(); err != nil {
 				h.t.Fatalf("RecycleEligible(%s, %d): %v", nodeName, physSeg, err)
+			}
+		}
+	} else {
+		retiredSource := h.moveState == "Committed" && nodeName != "MoveDst"
+		if retiredSource {
+			if !info.Sealed {
+				if _, _, err := n.clog.Seal(info.StreamKind); err != nil {
+					h.t.Fatalf("Seal before retired recycle(%s, %d): %v", nodeName, physSeg, err)
+				}
+			}
+			deletedNow, err := n.clog.MarkEligibleForRecycle(physSeg)
+			if err != nil {
+				h.t.Fatalf("MarkEligibleForRecycle(%s, %d): %v", nodeName, physSeg, err)
+			}
+			if !deletedNow {
+				if _, err := n.clog.RecycleEligible(); err != nil {
+					h.t.Fatalf("RecycleEligible(%s, %d): %v", nodeName, physSeg, err)
+				}
+			}
+		} else {
+			if !info.Sealed {
+				h.clk.Advance(time.Minute)
+			}
+			if _, err := n.cstore.FlushPendingSST(h.ctx); err != nil {
+				h.t.Fatalf("FlushPendingSST before RunMaintenanceGC(%s, %d): %v", nodeName, physSeg, err)
+			}
+			if _, err := n.cstore.RunMaintenanceGC(h.ctx, coldstore.MaintenanceGCConfig{
+				SealIdleAge: time.Second,
+			}); err != nil {
+				h.t.Fatalf("RunMaintenanceGC(%s, %d): %v", nodeName, physSeg, err)
 			}
 		}
 	}
@@ -1460,6 +1539,84 @@ func (h *coldlogConformHarness) recycleSegment(nodeName string, tlaSeg int) {
 	}
 	n.segItems[tlaSeg] = nil
 	h.emit("RecycleSegment", nodeName, tlaSeg)
+}
+
+// beginRelocateViaMaintenanceGC drives real coldstore.RunMaintenanceGC to select
+// and relocate srcTLA, pausing at SetBeforeRelocateApplyHook after copy+seal and
+// before Pebble Apply so live operations can interleave before CommitRelocateSegment.
+func (h *coldlogConformHarness) beginRelocateViaMaintenanceGC(nodeName string, srcTLA int) {
+	h.t.Helper()
+	n := h.nodes[nodeName]
+	physSrc := n.tlaToPhys[srcTLA]
+	if _, err := n.cstore.FlushPendingSST(h.ctx); err != nil {
+		h.t.Fatalf("FlushPendingSST before maintenance GC relocate: %v", err)
+	}
+
+	var live []int
+	for _, it := range n.segItems[srcTLA] {
+		st, lr := h.readNodeItemReal(n, it)
+		if (st == "Queued" || st == "Leased") && lr == srcTLA {
+			live = append(live, it)
+		}
+	}
+	slices.Sort(live)
+
+	pausedCh := make(chan []uint64, 1)
+	resumeCh := make(chan error, 1)
+	doneCh := make(chan relocOutcome, 1)
+
+	n.cstore.SetBeforeRelocateApplyHook(func(_ context.Context, srcID uint64, dstIDs []uint64) error {
+		if srcID != physSrc {
+			return fmt.Errorf("unexpected GC relocate src %d != %d", srcID, physSrc)
+		}
+		pausedCh <- slices.Clone(dstIDs)
+		return <-resumeCh
+	})
+
+	go func() {
+		_, err := n.cstore.RunMaintenanceGC(h.ctx, coldstore.MaintenanceGCConfig{
+			RelocateLiveRatio:   0.99,
+			MaxRelocateSegments: 1,
+		})
+		doneCh <- relocOutcome{err: err}
+	}()
+
+	var dstIDs []uint64
+	select {
+	case dstIDs = <-pausedCh:
+	case out := <-doneCh:
+		n.cstore.SetBeforeRelocateApplyHook(nil)
+		h.t.Fatalf("RunMaintenanceGC exited without relocating physSrc=%d: err=%v", physSrc, out.err)
+	}
+	if len(dstIDs) == 0 {
+		resumeCh <- errors.New("no dst seg")
+		<-doneCh
+		n.cstore.SetBeforeRelocateApplyHook(nil)
+		h.t.Fatalf("RunMaintenanceGC produced 0 destination segments")
+	}
+	dstPhys := dstIDs[0]
+	dstTLA := n.normSeg(dstPhys)
+	n.segItems[dstTLA] = slices.Clone(live)
+
+	srcInfo, ok := n.clog.SegmentInfo(physSrc)
+	if !ok || srcInfo.RelocPins != 1 {
+		h.t.Fatalf("expected RelocPins=1 on physSrc=%d during RunMaintenanceGC, got ok=%v info=%+v", physSrc, ok, srcInfo)
+	}
+	dstInfo, ok := n.clog.SegmentInfo(dstPhys)
+	if !ok || !dstInfo.Sealed {
+		h.t.Fatalf("expected Sealed dst segment physDst=%d during RunMaintenanceGC, got ok=%v info=%+v", dstPhys, ok, dstInfo)
+	}
+
+	h.relocActive = true
+	h.relocNode = nodeName
+	h.relocSrc = srcTLA
+	h.relocDst = dstTLA
+	h.relocCopied = slices.Clone(live)
+	h.relocResume = resumeCh
+	h.relocDone = doneCh
+	h.relocPhysSrc = physSrc
+	h.relocationsSoFar++
+	h.emit("BeginRelocateSegment", nodeName, srcTLA)
 }
 
 func (h *coldlogConformHarness) emitDone() {
@@ -1493,9 +1650,9 @@ func TestQueueV2ColdlogConform(t *testing.T) {
 		h.emitDone()
 		requireQueueV2Conform(t, bin, "ColdlogRelocationGC_FailoverRelocateLazyResolveGC", "ColdlogRelocationGC.tla", "ColdlogRelocationGC.cfg", h.obs)
 
-		// Self-check readCountingFS spy (P1-1): arm trackFollower on a fresh coldlog
+		// Self-check readCountingFS spy: arm trackFollower on a fresh coldlog
 		// segment read and verify followerColdReads increments > 0 so filename drift
-		// can never silently disarm the zero-hydration spy!
+		// can never silently disarm the zero-hydration spy.
 		checkNode := newConformNode(t, "SpySelfCheck", 199, h.clk, 99, queuev2.RolePrimary, nil)
 		if _, err := checkNode.part.Enqueue(h.ctx, queue.EnqueueReq{
 			Pointer: h.ptr, ItemID: []byte("spy-check"), AtMS: h.clk.NowMS() + 120_000, Payload: []byte("spy-payload"),
@@ -1564,73 +1721,428 @@ func TestQueueV2ColdlogConform(t *testing.T) {
 		requireQueueV2Conform(t, bin, "ColdlogRelocationGC_MultiSegmentMoveAndPostMoveGC", "ColdlogRelocationGC.tla", "ColdlogRelocationGC.cfg", h.obs)
 	})
 
+	t.Run("ProductionMaintenanceGCAndPinProtection", func(t *testing.T) {
+		h := newColdlogConformHarness(t)
+		h.primaryEnqueue(1)
+		h.followerApplyNext()
+		h.primaryEnqueue(2) // fills seg 1 to SegCap=2 -> Sealed
+		h.followerApplyNext()
+		h.primaryDeliverClaim(1)
+		h.followerApplyNext()
+		h.releaseReadPin("Primary", 1)
+		h.primaryAck(1)
+		h.followerApplyNext()
+
+		// Acquire a real BeginPinSnapshot on Primary seg 1 before driving
+		// production coldstore.RunMaintenanceGC to relocate item 2 to seg 2.
+		h.acquireSnapPin("Primary", 1)
+		h.beginRelocateViaMaintenanceGC("Primary", 1)
+		h.commitRelocateSegment()
+
+		// While the SnapshotPin is still held, RunMaintenanceGC must NOT recycle seg 1.
+		pNode := h.nodes["Primary"]
+		physSeg1 := pNode.tlaToPhys[1]
+		if _, err := pNode.cstore.RunMaintenanceGC(h.ctx, coldstore.MaintenanceGCConfig{}); err != nil {
+			t.Fatalf("RunMaintenanceGC while snap-pinned: %v", err)
+		}
+		if _, ok := pNode.clog.SegmentInfo(physSeg1); !ok {
+			t.Fatalf("RunMaintenanceGC recycled snap-pinned segment %d", physSeg1)
+		}
+
+		h.releaseSnapPin("Primary", 1)
+		h.recycleSegment("Primary", 1) // physically recycled by real RunMaintenanceGC!
+		// At nextSeq=4 (ColdlogRelocationGC.cfg MaxSeq=4), Primary seg 1 is recycled,
+		// item 2 lives on Primary seg 2 and Follower seg 1, and all pins are 0 -> Done!
+		h.emitDone()
+		requireQueueV2Conform(t, bin, "ColdlogRelocationGC_ProductionMaintenanceGCAndPinProtection", "ColdlogRelocationGC.tla", "ColdlogRelocationGC.cfg", h.obs)
+
+		// Continue beyond the TLA+ MaxSeq=4 trace to drain item 2 and verify
+		// real RunMaintenanceGC returns DiskStats to 0 sealed segments / 0 garbage.
+		h.clk.Advance(130 * time.Second)
+		cl2, err := pNode.part.ClaimBatch(h.ctx, queuev2.ClaimBatchReq{Pointer: h.ptr, MaxItems: 1, LeaseTTLMS: 60_000})
+		if err != nil || len(cl2.Items) != 1 || !bytes.Equal(cl2.Items[0].Payload, h.pays[2]) {
+			t.Fatalf("drain claim item 2: %+v err=%v", cl2, err)
+		}
+		if err := pNode.part.AckLease(h.ctx, queuev2.AckLeaseReq{ItemKey: cl2.Items[0].ItemKey, Token: cl2.Items[0].Token}); err != nil {
+			t.Fatalf("drain ack item 2: %v", err)
+		}
+		if _, err := pNode.cstore.RunMaintenanceGC(h.ctx, coldstore.MaintenanceGCConfig{SealIdleAge: time.Second}); err != nil {
+			t.Fatalf("final RunMaintenanceGC: %v", err)
+		}
+		if ds := pNode.cstore.DiskStats(); ds.SealedSegments != 0 || ds.GarbageBytes != 0 {
+			t.Fatalf("Primary DiskStats after full drain + RunMaintenanceGC: %+v", ds)
+		}
+	})
+
+	t.Run("UnflushedCrashMidRelocationAndRecovery", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 8, 2, 0, 0, 0, 0, time.UTC))
+		var ptr queue.PointerKey
+		binary.BigEndian.PutUint64(ptr.Scope.L1[0:8], 2)
+		binary.BigEndian.PutUint64(ptr.Scope.L4[0:8], 2)
+		ptr.BucketVer = 1
+		ptr.BucketID = 1
+		ptr.KeyHash = 2
+
+		rawFS := sim.NewSimFS(sim.NewRand(777))
+		rawFS.SetRequireAlignedIO(coldlog.PageSize)
+		ioPool := sys.NewIOPool(0, true)
+		defer ioPool.Close()
+		rp, err := coldlog.NewReadBufferPool(coldlog.ReadBufferPoolConfig{
+			MaxNodeBytes: 4 << 20, MaxTenantBytes: 2 << 20,
+		})
+		if err != nil {
+			t.Fatalf("ReadBufferPool: %v", err)
+		}
+		defer rp.Close()
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+		if err != nil {
+			t.Fatalf("NewMemPool: %v", err)
+		}
+		defer func() { _ = mp.Close() }()
+		mh, err := mp.CreatePartition(ctx, 1, 1, 1)
+		if err != nil {
+			t.Fatalf("CreatePartition: %v", err)
+		}
+		if err := mp.DBForGroup(1).FlushContext(ctx); err != nil {
+			t.Fatalf("FlushContext: %v", err)
+		}
+
+		var wal []partition.MutationEnvelope
+		openStack := func(partHandle *pebblepool.MemPartitionHandle) (*coldlog.Store, *coldstore.Store, *queuev2.Partition) {
+			cl, err := coldlog.Open(coldlog.Config{
+				FS: rawFS, Clock: clk, IOPool: ioPool, ReadPool: rp,
+				PartitionID: 1, Epoch: 1, SegmentTargetBytes: 256 << 10, FlushThreshold: 4 << 10,
+			})
+			if err != nil {
+				t.Fatalf("coldlog.Open: %v", err)
+			}
+			idx := coldstore.NewMemBackend(partHandle)
+			cs, err := coldstore.Open(coldstore.Config{
+				ColdLog: cl, Index: idx, Clock: clk, DirectColdLeadMS: 60_000, DisableAutoSSTFlush: true,
+			})
+			if err != nil {
+				t.Fatalf("coldstore.Open: %v", err)
+			}
+			p, err := queuev2.Open(ctx, queuev2.Config{
+				PartitionID: 1, OwnershipEpoch: 1, Role: queuev2.RolePrimary,
+				ColdStore: cs, Index: idx, FS: rawFS, Clock: clk, DirectColdLeadMS: 60_000,
+				OnEnvelope: func(env partition.MutationEnvelope) error {
+					wal = append(wal, env)
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("queuev2.Open: %v", err)
+			}
+			return cl, cs, p
+		}
+
+		clog, cs, part := openStack(mh)
+		now := clk.NowMS()
+		pay1 := bytes.Repeat([]byte("R1"), 600)
+		pay2 := bytes.Repeat([]byte("R2"), 600)
+		if _, err := part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr, ItemID: []byte("unflushed-1"), AtMS: now + 120_000, Payload: pay1,
+		}); err != nil {
+			t.Fatalf("Enqueue 1: %v", err)
+		}
+		if _, err := part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr, ItemID: []byte("unflushed-2"), AtMS: now + 120_001, Payload: pay2,
+		}); err != nil {
+			t.Fatalf("Enqueue 2: %v", err)
+		}
+		// Claim and ack item 1, advance time so RunMaintenanceGC seals seg 1 by age
+		// and begins relocating item 2, then crash abruptly mid-relocation with NO
+		// pre-crash FlushAndSync or Checkpoint.
+		clk.Advance(130 * time.Second)
+		cl1, err := part.ClaimBatch(ctx, queuev2.ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 60_000})
+		if err != nil || len(cl1.Items) != 1 || !bytes.Equal(cl1.Items[0].Payload, pay1) {
+			t.Fatalf("Claim item 1: %+v err=%v", cl1, err)
+		}
+		if err := part.AckLease(ctx, queuev2.AckLeaseReq{ItemKey: cl1.Items[0].ItemKey, Token: cl1.Items[0].Token}); err != nil {
+			t.Fatalf("Ack item 1: %v", err)
+		}
+		if _, err := cs.FlushPendingSST(ctx); err != nil {
+			t.Fatalf("FlushPendingSST before mid-GC relocation: %v", err)
+		}
+		clk.Advance(time.Minute)
+		paused := make(chan struct{}, 1)
+		resume := make(chan error, 1)
+		done := make(chan error, 1)
+		cs.SetBeforeRelocateApplyHook(func(_ context.Context, _ uint64, _ []uint64) error {
+			paused <- struct{}{}
+			return <-resume
+		})
+		go func() {
+			_, err := cs.RunMaintenanceGC(ctx, coldstore.MaintenanceGCConfig{
+				RelocateLiveRatio:   0.99,
+				MaxRelocateSegments: 1,
+				SealIdleAge:         time.Second,
+			})
+			done <- err
+		}()
+		select {
+		case <-paused:
+		case err := <-done:
+			cs.SetBeforeRelocateApplyHook(nil)
+			t.Fatalf("RunMaintenanceGC exited without hitting relocate hook: err=%v ds=%+v", err, cs.DiskStats())
+		}
+
+		// Un-flushed crash mid-relocation (abort hook, close without flush, crash SimFS + MemDB).
+		resume <- errors.New("simulated-crash-mid-relocate")
+		<-done
+		cs.SetBeforeRelocateApplyHook(nil)
+		_ = part.Close()
+		_ = cs.Close()
+		_ = clog.Close()
+		_ = mh.Close()
+
+		rawFS.Crash(sim.PowerLossDropAll)
+		if err := mp.DBForGroup(1).Crash(); err != nil {
+			t.Fatalf("MemDB.Crash: %v", err)
+		}
+
+		// Reopen and replay committed WAL envelopes.
+		mh2, err := mp.OpenPartition(1, 1)
+		if err != nil {
+			t.Fatalf("OpenPartition after crash: %v", err)
+		}
+		defer func() { _ = mh2.Close() }()
+		clog2, cs2, part2 := openStack(mh2)
+		defer func() {
+			_ = part2.Close()
+			_ = cs2.Close()
+			_ = clog2.Close()
+		}()
+		for _, env := range wal {
+			if err := part2.ApplyEnvelopeForRecovery(ctx, env); err != nil {
+				t.Fatalf("ApplyEnvelopeForRecovery seq=%d: %v", env.FirstSeq, err)
+			}
+		}
+
+		// Item 1 must remain acked; item 2 must be claimable with exact payload bytes.
+		cl2, err := part2.ClaimBatch(ctx, queuev2.ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 60_000})
+		if err != nil || len(cl2.Items) != 1 || !bytes.Equal(cl2.Items[0].Payload, pay2) {
+			t.Fatalf("Claim after mid-reloc crash recovery: len=%d err=%v", len(cl2.Items), err)
+		}
+		if err := part2.AckLease(ctx, queuev2.AckLeaseReq{ItemKey: cl2.Items[0].ItemKey, Token: cl2.Items[0].Token}); err != nil {
+			t.Fatalf("Ack item 2 after recovery: %v", err)
+		}
+		if _, err := part2.Checkpoint(ctx); err != nil {
+			t.Fatalf("Checkpoint after recovery drain: %v", err)
+		}
+		clk.Advance(time.Minute)
+		if _, err := cs2.RunMaintenanceGC(ctx, coldstore.MaintenanceGCConfig{SealIdleAge: time.Second}); err != nil {
+			t.Fatalf("RunMaintenanceGC after recovery drain: %v", err)
+		}
+		if ds := cs2.DiskStats(); ds.SealedSegments != 0 || ds.GarbageBytes != 0 {
+			t.Fatalf("DiskStats after mid-reloc crash recovery drain: %+v", ds)
+		}
+	})
+
 	t.Run("NegativeControl_FollowerHydratesRejected", func(t *testing.T) {
 		h := newColdlogConformHarness(t)
+		h.negAllowInvalid = true
 		h.primaryEnqueue(1)
 		h.followerApplyNext()
 		h.primaryDeliverClaim(1)
 		h.followerApplyNext()
-		h.obs[len(h.obs)-1].State["followerColdReads"] = 1
+
+		// Real code-level negative control: trigger an actual cold exact-index probe
+		// and coldlog payload read on the Follower while follower spies are armed,
+		// then observe the real counters via readState() with zero hand-edited state.
+		f := h.nodes["Follower"]
+		qid, ok := f.part.LookupQueueID(h.ptr)
+		if !ok {
+			t.Fatal("missing Follower QueueID")
+		}
+		if _, err := f.cstore.FlushPendingSST(h.ctx); err != nil {
+			t.Fatalf("follower FlushPendingSST: %v", err)
+		}
+		if err := f.cstore.FlushAndSync(h.ctx); err != nil {
+			t.Fatalf("follower FlushAndSync: %v", err)
+		}
+		f.fsWrap.trackFollower.Store(true)
+		f.idxWrap.trackFollower.Store(true)
+		ref, found, err := f.cstore.ResolveExactItem(h.ctx, qid, h.keys[1], uint64(f.itemEnqSeq[1]))
+		if err != nil || !found {
+			f.idxWrap.trackFollower.Store(false)
+			f.fsWrap.trackFollower.Store(false)
+			t.Fatalf("follower ResolveExactItem fault trigger: found=%v err=%v", found, err)
+		}
+		lease, err := f.cstore.ReadPayloadBatch(h.ctx, 1, []coldlog.PayloadRef{ref})
+		f.idxWrap.trackFollower.Store(false)
+		f.fsWrap.trackFollower.Store(false)
+		if err != nil {
+			t.Fatalf("follower ReadPayloadBatch fault trigger: err=%v", err)
+		}
+		lease.Release()
+		if f.fsWrap.followerColdReads.Load() == 0 || f.idxWrap.followerExactProbes.Load() == 0 {
+			t.Fatalf("expected real follower spies > 0, got reads=%d probes=%d",
+				f.fsWrap.followerColdReads.Load(), f.idxWrap.followerExactProbes.Load())
+		}
+		h.obs[len(h.obs)-1].State = h.readState()
 		requireQueueV2ConformRejected(t, bin, "ColdlogRelocationGC_NegFollowerHydrates", "ColdlogRelocationGC.tla", "ColdlogRelocationGC.cfg", h.obs)
 	})
 
 	t.Run("NegativeControl_RecycleWhileReadPinnedRejected", func(t *testing.T) {
 		h := newColdlogConformHarness(t)
+		h.negAllowInvalid = true
 		h.primaryEnqueue(1)
 		h.followerApplyNext()
 		h.primaryDeliverClaim(1)
 		h.followerApplyNext()
 		h.primaryAck(1)
 		h.followerApplyNext()
-		bad := slices.Clone(h.obs)
-		last := h.readState()
-		last["segState"].(map[string]any)["Primary"].(map[string]any)["1"] = "Recycled"
-		last["segItems"].(map[string]any)["Primary"].(map[string]any)["1"] = []int{}
-		bad = append(bad, queueV2ConformObs{Action: "RecycleSegment", Params: []any{"Primary", 1}, State: last})
-		requireQueueV2ConformRejected(t, bin, "ColdlogRelocationGC_NegRecyclePinned", "ColdlogRelocationGC.tla", "ColdlogRelocationGC.cfg", bad)
+
+		// Real code-level storage fault: unlink seg 1 on Primary's rawFS while its
+		// ReadPin is still held, then emit RecycleSegment observed from real storage.
+		pNode := h.nodes["Primary"]
+		physSeg := pNode.tlaToPhys[1]
+		segFile := fmt.Sprintf("seg-%06d.dat", physSeg)
+		if err := pNode.rawFS.Remove(segFile); err != nil {
+			t.Fatalf("fault unlink %s: %v", segFile, err)
+		}
+		h.emit("RecycleSegment", "Primary", 1)
+		requireQueueV2ConformRejected(t, bin, "ColdlogRelocationGC_NegRecyclePinned", "ColdlogRelocationGC.tla", "ColdlogRelocationGC.cfg", h.obs)
 	})
 
 	t.Run("NegativeControl_RelocateDropsLeaseRefRejected", func(t *testing.T) {
 		h := newColdlogConformHarness(t)
+		h.negAllowInvalid = true
 		h.primaryEnqueue(1)
 		h.followerApplyNext()
 		h.primaryDeliverClaim(1)
 		h.followerApplyNext()
 		h.releaseReadPin("Primary", 1)
 		h.beginRelocateSegment("Primary", 1)
-		h.commitRelocateSegment()
-		// Forge BugRelocateDropsLeaseRef: drop Primary's localRef for leased item 1 to 0!
-		h.obs[len(h.obs)-1].State["localRef"].(map[string]any)["Primary"].(map[string]any)["1"] = 0
+
+		// Real code-level storage fault: let RelocateSegment commit, then drop
+		// leased item 1's 0x7B exact-item ref from Pebble before emitting the
+		// CommitRelocateSegment observation (reproducing BugRelocateDropsLeaseRef).
+		pNode := h.nodes["Primary"]
+		qid, ok := pNode.part.LookupQueueID(h.ptr)
+		if !ok {
+			t.Fatal("missing Primary QueueID")
+		}
+		h.relocResume <- nil
+		out := <-h.relocDone
+		pNode.cstore.SetBeforeRelocateApplyHook(nil)
+		if out.err != nil {
+			t.Fatalf("RelocateSegment: %v", out.err)
+		}
+		var ek [coldstore.ExactItemKeyLen]byte
+		coldstore.EncodeExactItemKey(&ek, qid, h.keys[1], uint64(pNode.itemEnqSeq[1]))
+		if err := pNode.idxWrap.Apply(func(w coldstore.IndexWriter) error {
+			return w.Delete(ek[:])
+		}, 0); err != nil {
+			t.Fatalf("fault delete 0x7B key: %v", err)
+		}
+		h.relocActive = false
+		h.relocNode = "None"
+		h.relocSrc = 0
+		h.relocDst = 0
+		h.relocCopied = nil
+		h.relocResume = nil
+		h.relocDone = nil
+		h.relocPhysSrc = 0
+		h.emit("CommitRelocateSegment")
 		requireQueueV2ConformRejected(t, bin, "ColdlogRelocationGC_NegRelocateDropsLeaseRef", "ColdlogRelocationGC.tla", "ColdlogRelocationGC.cfg", h.obs)
 	})
 
 	t.Run("NegativeControl_RecycleBeforeMoveDurableRejected", func(t *testing.T) {
 		h := newColdlogConformHarness(t)
+		h.negAllowInvalid = true
 		h.primaryEnqueue(1)
 		h.sealActiveByAge("Primary", 1)
 		h.followerApplyNext()
 		h.startMove()
-		// Primary seg 1 has movePins=true; forging RecycleSegment before CommitMoveDurable must be rejected!
-		bad := slices.Clone(h.obs)
-		last := h.readState()
-		last["segState"].(map[string]any)["Primary"].(map[string]any)["1"] = "Recycled"
-		last["segItems"].(map[string]any)["Primary"].(map[string]any)["1"] = []int{}
-		bad = append(bad, queueV2ConformObs{Action: "RecycleSegment", Params: []any{"Primary", 1}, State: last})
-		requireQueueV2ConformRejected(t, bin, "ColdlogRelocationGC_NegRecycleBeforeMoveDurable", "ColdlogRelocationGC.tla", "ColdlogRelocationGC.cfg", bad)
+
+		// Real code-level storage fault: unlink Primary seg 1 on rawFS while a real
+		// BeginMovePin is still active (before CommitMoveDurable).
+		pNode := h.nodes["Primary"]
+		physSeg := pNode.tlaToPhys[1]
+		segFile := fmt.Sprintf("seg-%06d.dat", physSeg)
+		if err := pNode.rawFS.Remove(segFile); err != nil {
+			t.Fatalf("fault unlink %s: %v", segFile, err)
+		}
+		h.emit("RecycleSegment", "Primary", 1)
+		requireQueueV2ConformRejected(t, bin, "ColdlogRelocationGC_NegRecycleBeforeMoveDurable", "ColdlogRelocationGC.tla", "ColdlogRelocationGC.cfg", h.obs)
 	})
 }
 
-// ---------------------------------------------------------------------------
-// 2. QueueDirectToCold.tla real code-driven conformance harness (-hidden 0)
-// ---------------------------------------------------------------------------
+// QueueDirectToCold.tla real code-driven conformance harness (-hidden 0).
+
+// dropFsyncFS wraps a SimFS to optionally suppress Fdatasync on coldlog segment
+// files for the BugWALReclaimBeforeFsync negative control.
+type dropFsyncFS struct {
+	inner         *sim.SimFS
+	dropSegFsync  atomic.Bool
+	droppedFsyncs atomic.Uint64
+}
+
+type dropFsyncFile struct {
+	inner  sys.File
+	name   string
+	parent *dropFsyncFS
+}
+
+func (f *dropFsyncFile) Pread(p []byte, off int64) (int, error)  { return f.inner.Pread(p, off) }
+func (f *dropFsyncFile) Pwrite(p []byte, off int64) (int, error) { return f.inner.Pwrite(p, off) }
+func (f *dropFsyncFile) Truncate(size int64) error               { return f.inner.Truncate(size) }
+func (f *dropFsyncFile) Size() (int64, error)                    { return f.inner.Size() }
+func (f *dropFsyncFile) Close() error                            { return f.inner.Close() }
+func (f *dropFsyncFile) Fdatasync() error {
+	if f.parent.dropSegFsync.Load() && strings.HasPrefix(f.name, "seg-") && strings.HasSuffix(f.name, ".dat") {
+		f.parent.droppedFsyncs.Add(1)
+		return nil
+	}
+	return f.inner.Fdatasync()
+}
+
+func (fs *dropFsyncFS) Open(name string) (sys.File, error) {
+	f, err := fs.inner.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &dropFsyncFile{inner: f, name: name, parent: fs}, nil
+}
+func (fs *dropFsyncFS) Remove(name string) error         { return fs.inner.Remove(name) }
+func (fs *dropFsyncFS) Rename(oldName, dst string) error { return fs.inner.Rename(oldName, dst) }
+func (fs *dropFsyncFS) List() ([]string, error)          { return fs.inner.List() }
+func (fs *dropFsyncFS) SyncDir() error                   { return fs.inner.SyncDir() }
+
+type capturedKV struct {
+	k []byte
+	v []byte
+}
+
+type capturedEntryIter struct {
+	entries []capturedKV
+	idx     int
+}
+
+func (it *capturedEntryIter) Next() bool {
+	if it.idx >= len(it.entries) {
+		return false
+	}
+	it.idx++
+	return true
+}
+func (it *capturedEntryIter) Key() []byte   { return it.entries[it.idx-1].k }
+func (it *capturedEntryIter) Value() []byte { return it.entries[it.idx-1].v }
+func (it *capturedEntryIter) Err() error    { return nil }
 
 // sstHookBackend wraps IndexBackend to synchronize off-lock SST builds with
 // concurrent StageDelete + CommitWAL + ApplyNextWAL (or crash mid-build) in
-// real Queue v2 execution.
+// real Queue v2 execution, and supports a fault mode that skips ExcludeKeys on
+// SST ingest to reproduce BugSSTResurrectsDelete at the storage layer.
 type sstHookBackend struct {
-	inner     coldstore.IndexBackend
-	onBuild   chan struct{}
-	resumeSST chan error
+	inner                coldstore.IndexBackend
+	onBuild              chan struct{}
+	resumeSST            chan error
+	dropExcludesOnIngest bool
 }
 
 func (b *sstHookBackend) Get(k []byte) ([]byte, bool, error) { return b.inner.Get(k) }
@@ -1642,11 +2154,32 @@ func (b *sstHookBackend) Apply(fn func(w coldstore.IndexWriter) error, lsn uint6
 }
 func (b *sstHookBackend) Flush(ctx context.Context) error { return b.inner.Flush(ctx) }
 func (b *sstHookBackend) IngestSortedSST(ctx context.Context, iter pebblepool.EntryIterator, opts pebblepool.IngestOptions) (pebblepool.IngestStats, error) {
+	var captured []capturedKV
+	if b.dropExcludesOnIngest {
+		for iter.Next() {
+			captured = append(captured, capturedKV{
+				k: slices.Clone(iter.Key()),
+				v: slices.Clone(iter.Value()),
+			})
+		}
+		if err := iter.Err(); err != nil {
+			return pebblepool.IngestStats{}, err
+		}
+		iter = &capturedEntryIter{entries: captured}
+	}
 	if b.onBuild != nil {
 		b.onBuild <- struct{}{}
 		if err := <-b.resumeSST; err != nil {
 			return pebblepool.IngestStats{}, err
 		}
+	}
+	if b.dropExcludesOnIngest {
+		// Fault mode: strip post-build delete exclusions so pre-delete SST keys
+		// resurrect concurrently deleted items in Pebble.
+		opts.PostBuildExcludeKeys = nil
+		opts.PostBuildExcludeRanges = nil
+		opts.PostBuildDeletes = nil
+		return b.inner.IngestSortedSST(ctx, &capturedEntryIter{entries: captured}, opts)
 	}
 	return b.inner.IngestSortedSST(ctx, iter, opts)
 }
@@ -1662,6 +2195,7 @@ type directColdConformHarness struct {
 	t        *testing.T
 	ctx      context.Context
 	fs       *sim.SimFS
+	fsWrap   *dropFsyncFS
 	clk      *sim.SimClock
 	ioPool   *sys.IOPool
 	readPool *coldlog.ReadBufferPool
@@ -1696,8 +2230,9 @@ type directColdConformHarness struct {
 	deletedSinceBuild []int
 	crashesSoFar      int
 
-	sstDone chan error
-	obs     []queueV2ConformObs
+	sstDone         chan error
+	negAllowInvalid bool
+	obs             []queueV2ConformObs
 }
 
 func newDirectColdConformHarness(t *testing.T, seed uint64) *directColdConformHarness {
@@ -1737,6 +2272,7 @@ func newDirectColdConformHarness(t *testing.T, seed uint64) *directColdConformHa
 		t:         t,
 		ctx:       ctx,
 		fs:        fs,
+		fsWrap:    &dropFsyncFS{inner: fs},
 		clk:       clk,
 		ioPool:    ioPool,
 		readPool:  rp,
@@ -1816,7 +2352,7 @@ func newDirectColdConformHarness(t *testing.T, seed uint64) *directColdConformHa
 func (h *directColdConformHarness) openStack(deferApply bool) {
 	h.t.Helper()
 	clog, err := coldlog.Open(coldlog.Config{
-		FS:                 h.fs,
+		FS:                 h.fsWrap,
 		Clock:              h.clk,
 		IOPool:             h.ioPool,
 		ReadPool:           h.readPool,
@@ -1848,7 +2384,7 @@ func (h *directColdConformHarness) openStack(deferApply bool) {
 		Role:             queuev2.RolePrimary,
 		ColdStore:        cs,
 		Index:            h.hookIdx,
-		FS:               h.fs,
+		FS:               h.fsWrap,
 		Clock:            h.clk,
 		DirectColdLeadMS: 60_000,
 		DeferEngineApply: deferApply,
@@ -1927,13 +2463,33 @@ func (h *directColdConformHarness) readState() map[string]any {
 		}
 		segIt[k] = slices.Clone(items)
 	}
-	pd := h.pendingDelta
+	pd := slices.Clone(h.pendingDelta)
 	if pd == nil {
 		pd = []int{}
 	}
-	sl := h.sstLive
+	sl := slices.Clone(h.sstLive)
 	if sl == nil {
 		sl = []int{}
+	}
+	if h.negAllowInvalid {
+		// Derive real coldstore exposure directly from Pebble/pendingDelta lookups
+		// so storage-layer faults are observed without hand-editing trace maps.
+		for i := 1; i <= 2; i++ {
+			if h.enqSeq[i] == 0 {
+				continue
+			}
+			_, ok, err := h.cstore.LookupExactItem(h.ctx, h.qid, h.keys[i], h.enqSeq[i])
+			if err != nil {
+				h.t.Fatalf("readState LookupExactItem(%d): %v", i, err)
+			}
+			if ok && !slices.Contains(pd, i) && !slices.Contains(sl, i) {
+				if slices.Contains(h.deletedItems, i) {
+					sl = addUniqueInt(sl, i)
+				} else {
+					pd = addUniqueInt(pd, i)
+				}
+			}
+		}
 	}
 	di := h.deletedItems
 	if di == nil {
@@ -2205,7 +2761,7 @@ func (h *directColdConformHarness) finishSSTIngest() {
 		h.pendingDelta = removeInt(h.pendingDelta, k)
 		if !slices.Contains(h.deletedSinceBuild, k) {
 			h.sstLive = addUniqueInt(h.sstLive, k)
-		} else {
+		} else if !h.negAllowInvalid {
 			if _, ok, _ := h.cstore.LookupExactItem(h.ctx, h.qid, h.keys[k], h.enqSeq[k]); ok {
 				h.t.Fatalf("SST ingest resurrected concurrently deleted item %d", k)
 			}
@@ -2216,26 +2772,28 @@ func (h *directColdConformHarness) finishSSTIngest() {
 	h.deletedSinceBuild = nil
 
 	// Verify ScanDueOrder AND ScanDueEligibility immediately after SST ingest!
-	dueItems, err := h.cstore.ScanDueOrder(h.ctx, h.qid, math.MaxInt64, 16)
-	if err != nil {
-		h.t.Fatalf("ScanDueOrder after FinishSSTIngest: %v", err)
-	}
-	wantTotal := len(h.pendingDelta) + len(h.sstLive)
-	if len(dueItems) != wantTotal {
-		h.t.Fatalf("ScanDueOrder after FinishSSTIngest=%d, want %d", len(dueItems), wantTotal)
-	}
-	elig, err := h.cstore.ScanDueEligibility(h.ctx, math.MaxInt64, 16)
-	if err != nil {
-		h.t.Fatalf("ScanDueEligibility after FinishSSTIngest: %v", err)
-	}
-	eligTotal := 0
-	for _, e := range elig {
-		if e.QueueID == h.qid {
-			eligTotal += int(e.Count)
+	if !h.negAllowInvalid {
+		dueItems, err := h.cstore.ScanDueOrder(h.ctx, h.qid, math.MaxInt64, 16)
+		if err != nil {
+			h.t.Fatalf("ScanDueOrder after FinishSSTIngest: %v", err)
 		}
-	}
-	if eligTotal != wantTotal {
-		h.t.Fatalf("ScanDueEligibility total after FinishSSTIngest=%d, want %d", eligTotal, wantTotal)
+		wantTotal := len(h.pendingDelta) + len(h.sstLive)
+		if len(dueItems) != wantTotal {
+			h.t.Fatalf("ScanDueOrder after FinishSSTIngest=%d, want %d", len(dueItems), wantTotal)
+		}
+		elig, err := h.cstore.ScanDueEligibility(h.ctx, math.MaxInt64, 16)
+		if err != nil {
+			h.t.Fatalf("ScanDueEligibility after FinishSSTIngest: %v", err)
+		}
+		eligTotal := 0
+		for _, e := range elig {
+			if e.QueueID == h.qid {
+				eligTotal += int(e.Count)
+			}
+		}
+		if eligTotal != wantTotal {
+			h.t.Fatalf("ScanDueEligibility total after FinishSSTIngest=%d, want %d", eligTotal, wantTotal)
+		}
 	}
 
 	// FlushPendingSST calls coldlog.SyncAll() before SST ingest so open coldlog
@@ -2445,39 +3003,156 @@ func TestQueueV2DirectColdConform(t *testing.T) {
 		requireQueueV2Conform(t, bin, "QueueDirectToCold_CrashRecoveryReplayNoResurrection", "QueueDirectToCold.tla", "QueueDirectToCold.cfg", h.obs)
 	})
 
+	t.Run("UnflushedPostDeleteAndMidWriteCrashRecovery", func(t *testing.T) {
+		// Part A: Pure un-flushed write crash trace (zero FlushAndSync, zero
+		// FlushPendingSST, zero FlushIndex before crash) verified via everystate -hidden 0.
+		h := newDirectColdConformHarness(t, 412)
+		h.stageEnqueue(1, 1)
+		h.stageEnqueue(2, 2)
+		h.commitWAL()
+		h.commitWAL()
+		h.applyNextWAL()
+		h.applyNextWAL()
+		// Crash immediately after un-flushed direct-to-cold writes!
+		h.crashAndRecover()
+		h.applyNextWAL()
+		h.applyNextWAL()
+		h.beginSSTBuild()
+		h.finishSSTIngest()
+		h.sealAndFsyncSegment(1)
+		h.sealAndFsyncSegment(2)
+		h.advanceWALFloor()
+		h.advanceWALFloor()
+		h.verifyQuiescentDone()
+		requireQueueV2Conform(t, bin, "QueueDirectToCold_UnflushedWriteCrashRecovery", "QueueDirectToCold.tla", "QueueDirectToCold.cfg", h.obs)
+
+		// Part B: Real un-flushed post-delete crash boundary (NO FlushIndex, NO
+		// FlushAndSync, NO FlushPendingSST before crash): verify WALReclaimFloor
+		// keeps both Enqueue(1) and Delete(1) retained across crash, replay does
+		// not resurrect item 1, and item 2 survives with exact payload bytes.
+		h2 := newDirectColdConformHarness(t, 413)
+		h2.stageEnqueue(1, 1)
+		h2.stageEnqueue(2, 2)
+		h2.commitWAL()
+		h2.commitWAL()
+		h2.applyNextWAL()
+		h2.applyNextWAL()
+		h2.stageDelete(1)
+		h2.commitWAL()
+		h2.applyNextWAL() // Delete(1) applied to memtable only (no FlushIndex).
+		if floor := h2.part.WALReclaimFloor(); floor == 0 || floor > uint64(h2.baseSeq)+3 {
+			t.Fatalf("expected WALReclaimFloor to pin <= Delete(1) LSN before FlushIndex, got %d", floor)
+		}
+
+		// Abrupt crash without FlushIndex, FlushAndSync, or FlushPendingSST.
+		commitBeforeCrash := h2.realCommitLSN()
+		_ = h2.part.Close()
+		_ = h2.cstore.Close()
+		_ = h2.clog.Close()
+		_ = h2.memPart.Close()
+		h2.fs.Crash(sim.PowerLossDropAll)
+		if err := h2.memPool.DBForGroup(1).Crash(); err != nil {
+			t.Fatalf("MemDB.Crash: %v", err)
+		}
+		mh, err := h2.memPool.OpenPartition(1, 1)
+		if err != nil {
+			t.Fatalf("OpenPartition after post-delete crash: %v", err)
+		}
+		h2.memPart = mh
+		h2.openStack(true)
+		for idx := h2.walFloor; idx <= commitBeforeCrash; idx++ {
+			if err := h2.part.StageEnvelope(h2.wal[idx-1].env); err != nil {
+				t.Fatalf("re-stage WAL %d after post-delete crash: %v", idx, err)
+			}
+		}
+		h2.part.CommitUpTo(h2.baseSeq + partition.PartitionSeq(commitBeforeCrash))
+		for idx := h2.walFloor; idx <= commitBeforeCrash; idx++ {
+			applied, _, err := h2.part.ApplyNextCommitted(h2.ctx)
+			if err != nil || !applied {
+				t.Fatalf("ApplyNextCommitted(%d) after post-delete crash: applied=%v err=%v", idx, applied, err)
+			}
+		}
+		// Item 1 must NOT be visible; item 2 must be intact and claimable.
+		if _, ok, err := h2.cstore.LookupExactItem(h2.ctx, h2.qid, h2.keys[1], h2.enqSeq[1]); err != nil || ok {
+			t.Fatalf("un-flushed post-delete crash resurrected item 1: ok=%v err=%v", ok, err)
+		}
+		due, err := h2.cstore.ScanDueOrder(h2.ctx, h2.qid, math.MaxInt64, 16)
+		if err != nil || len(due) != 1 || due[0].ItemKey != h2.keys[2] {
+			t.Fatalf("ScanDueOrder after un-flushed post-delete crash: due=%+v err=%v", due, err)
+		}
+		h2.clk.Advance(10 * time.Minute)
+		got2, ok2, err := h2.part.GetItemPayload(h2.ctx, h2.ptr, h2.keys[2])
+		if err != nil || !ok2 || !bytes.Equal(got2, bytes.Repeat([]byte{byte('X' + 2)}, 128)) {
+			t.Fatalf("item 2 payload mismatch after un-flushed post-delete crash: ok=%v err=%v len=%d", ok2, err, len(got2))
+		}
+	})
+
 	t.Run("NegativeControl_ExposeBeforeCommitRejected", func(t *testing.T) {
 		h := newDirectColdConformHarness(t, 403)
+		h.negAllowInvalid = true
 		h.stageEnqueue(1, 1)
-		h.obs[len(h.obs)-1].State["pendingDelta"] = []int{1}
+
+		// Real code-level fault: expose item 1 into coldstore pendingDelta BEFORE
+		// CommitWAL via PutDirectCold, then observe real storage state via readState().
+		if _, err := h.cstore.PutDirectCold(h.ctx, coldstore.SpillEntry{
+			QueueID:    h.qid,
+			ItemKey:    h.keys[1],
+			AtMS:       h.atMS[1],
+			EnqueueSeq: h.enqSeq[1],
+			WALSeq:     h.enqSeq[1],
+			Payload:    bytes.Repeat([]byte{byte('X' + 1)}, 128),
+		}); err != nil {
+			t.Fatalf("fault PutDirectCold before commit: %v", err)
+		}
+		h.obs[len(h.obs)-1].State = h.readState()
 		requireQueueV2ConformRejected(t, bin, "QueueDirectToCold_NegExposeBeforeCommit", "QueueDirectToCold.tla", "QueueDirectToCold.cfg", h.obs)
 	})
 
 	t.Run("NegativeControl_AdvanceWALFloorBeforeFsyncRejected", func(t *testing.T) {
 		h := newDirectColdConformHarness(t, 404)
+		h.negAllowInvalid = true
 		h.stageEnqueue(1, 1)
 		h.commitWAL()
 		h.applyNextWAL()
+
+		// Real code-level storage fault: suppress Fdatasync on coldlog segment files
+		// during FlushPendingSST so coldstore believes the Open segment is durable
+		// and releases WALReclaimFloor while seg 1 is still un-fsynced (Open).
+		h.fsWrap.dropSegFsync.Store(true)
 		h.beginSSTBuild()
 		h.finishSSTIngest()
-		bad := slices.Clone(h.obs)
-		st := h.readState()
-		st["walFloor"] = 2
-		bad = append(bad, queueV2ConformObs{Action: "AdvanceWALFloor", State: st})
-		requireQueueV2ConformRejected(t, bin, "QueueDirectToCold_NegWALReclaimBeforeFsync", "QueueDirectToCold.tla", "QueueDirectToCold.cfg", bad)
+		h.fsWrap.dropSegFsync.Store(false)
+		if h.fsWrap.droppedFsyncs.Load() == 0 {
+			t.Fatal("expected dropFsyncFS fault hook to intercept at least one segment Fdatasync")
+		}
+		// Because WALReclaimFloor dropped to 0 without fsyncing seg 1, advanceWALFloor()
+		// genuinely advances walFloor to 2 while segState[1] == "Open"!
+		h.advanceWALFloor()
+		requireQueueV2ConformRejected(t, bin, "QueueDirectToCold_NegWALReclaimBeforeFsync", "QueueDirectToCold.tla", "QueueDirectToCold.cfg", h.obs)
 	})
 
 	t.Run("NegativeControl_SSTResurrectsDeleteRejected", func(t *testing.T) {
 		h := newDirectColdConformHarness(t, 405)
+		h.negAllowInvalid = true
 		h.stageEnqueue(1, 1)
 		h.commitWAL()
 		h.applyNextWAL()
+
+		// Real code-level storage fault: arm sstHookBackend.dropExcludesOnIngest so
+		// the SST built at BeginSSTBuild ingests into Pebble without applying
+		// post-build delete exclusions (reproducing BugSSTResurrectsDelete).
+		h.hookIdx.dropExcludesOnIngest = true
 		h.beginSSTBuild()
 		h.stageDelete(1)
 		h.commitWAL()
 		h.applyNextWAL()
 		h.finishSSTIngest()
-		// Forge BugSSTResurrectsDelete: resurrect deleted item 1 into sstLive!
-		h.obs[len(h.obs)-1].State["sstLive"] = []int{1}
+		h.hookIdx.dropExcludesOnIngest = false
+
+		// Verify item 1 was genuinely resurrected in real Pebble before checking rejection.
+		if _, ok, err := h.cstore.LookupExactItem(h.ctx, h.qid, h.keys[1], h.enqSeq[1]); err != nil || !ok {
+			t.Fatalf("expected fault SST ingest to resurrect item 1 in Pebble, got ok=%v err=%v", ok, err)
+		}
 		requireQueueV2ConformRejected(t, bin, "QueueDirectToCold_NegSSTResurrectsDelete", "QueueDirectToCold.tla", "QueueDirectToCold.cfg", h.obs)
 	})
 }

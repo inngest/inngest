@@ -746,7 +746,7 @@ func TestPartitionRF3ParityAndZeroFollowerHydration(t *testing.T) {
 
 	// Self-check FS spy: flush f1's active coldlog segment to disk so a real
 	// cold payload read executes file.Pread on seg-*.dat and MUST increment
-	// segPreads > 0 so filename drift can never silently disarm the spy (P1-1).
+	// segPreads > 0 so filename drift can never silently disarm the spy.
 	if err := f1.cstore.FlushAndSync(ctx); err != nil {
 		t.Fatalf("f1 FlushAndSync before spy self-check: %v", err)
 	}
@@ -907,7 +907,7 @@ func TestPartitionZeroColdArenaAndWhaleIsolation(t *testing.T) {
 	}
 
 	// Exercise cold in-place Requeue (Attempt unchanged, same AtMS/Pointer) + AckLease,
-	// proving 0 hot Arena bytes are ever allocated across the full cold lifecycle (P3-1).
+	// proving 0 hot Arena bytes are ever allocated across the full cold lifecycle.
 	sameAttempt := uint32(0)
 	if err := rCold.part.Requeue(ctx, RequeueReq{
 		ItemKey: conf.Items[0].ItemKey, Token: conf.Items[0].Token,
@@ -986,7 +986,7 @@ func TestPartitionZeroColdArenaAndWhaleIsolation(t *testing.T) {
 		t.Fatalf("expected quiet tenant to draw from ReservedHeadroomBytes (HeadroomHits=%d)", bStats.HeadroomHits)
 	}
 
-	// Drain and verify all 60 whale items and all 8 quiet items are delivered intact (P3-1).
+	// Drain and verify all 60 whale items and all 8 quiet items are delivered intact.
 	clk.Advance(time.Second)
 	drainPointer := func(ptr queue.PointerKey, wantCount int, wantPrefix string, wantPay byte) {
 		t.Helper()

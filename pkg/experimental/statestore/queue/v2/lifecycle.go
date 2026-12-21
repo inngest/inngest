@@ -1204,6 +1204,7 @@ func (p *Partition) insertFinalizeItemLocked(
 		return nil
 	}
 	qid := d.QueueID()
+	packedQID := packQID(int(ptr.StripeIndex()), qid)
 
 	routeCold := false
 	hotHandle, allocErr := p.arena.Alloc(ptr.Scope.L1, encoded)
@@ -1227,10 +1228,10 @@ func (p *Partition) insertFinalizeItemLocked(
 			return err
 		}
 		st.store.TouchLRU(h)
-		p.itemPtrHint.Set(itemKey, ptr)
+		p.itemPtrHint.Set(itemKey, packedQID)
 		p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
 		st.mu.Unlock()
-		p.tracker.addGroupItem(ptr, spec.GroupID)
+		p.tracker.addGroupItem(packedQID, ptr.Scope.L4, spec.GroupID)
 		p.noteHotUncheckpointedLocked(walSeq)
 		return nil
 	}
@@ -1262,7 +1263,7 @@ func (p *Partition) insertFinalizeItemLocked(
 		p.recordPointerReadyNotificationLocked(st, h2, d2, ptr, notifications)
 	}
 	st.mu.Unlock()
-	p.tracker.addGroupItem(ptr, spec.GroupID)
+	p.tracker.addGroupItem(packedQID, ptr.Scope.L4, spec.GroupID)
 	p.noteHotUncheckpointedLocked(walSeq)
 	return nil
 }

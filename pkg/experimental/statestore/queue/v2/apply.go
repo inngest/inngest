@@ -1143,7 +1143,7 @@ func (p *Partition) applyOneOpLocked(
 								_ = st.store.SetColdState(h, nc, cm, chs)
 							}
 							if ins.addedGroupPtr {
-								p.tracker.removeGroupItem(ins.ptr, ins.groupID)
+								p.tracker.removeGroupItem(d.QueueID(), ins.groupID)
 							}
 							p.maybeReleaseEmptyPointerLocked(st, h, d)
 						}
@@ -1160,7 +1160,7 @@ func (p *Partition) applyOneOpLocked(
 								removedHot = true
 								freed = ArenaHandle(hi.PayloadRef)
 								p.itemPtrHint.Delete(ins.itemKey)
-								p.tracker.removeGroupItem(ins.ptr, ins.groupID)
+								p.tracker.removeGroupItem(coldQID, ins.groupID)
 								p.maybeReleaseEmptyPointerLocked(st, h, d)
 							}
 						}
@@ -1182,7 +1182,7 @@ func (p *Partition) applyOneOpLocked(
 										chs = 0
 									}
 									_ = st.store.SetColdState(h, nc, cm, chs)
-									p.tracker.removeGroupItem(ins.ptr, ins.groupID)
+									p.tracker.removeGroupItem(coldQID, ins.groupID)
 									p.maybeReleaseEmptyPointerLocked(st, h, d)
 								}
 								st.mu.Unlock()
@@ -1544,10 +1544,12 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 	} else if alreadyInCold {
 		newlySeq := false
 		addedColdCnt := false
+		var existingQID uint64
 		st := &p.stripes[op.Pointer.StripeIndex()]
 		st.mu.Lock()
 		if h, d, ok := st.store.LookupByPointer(op.Pointer); ok {
 			qid := d.QueueID()
+			existingQID = packQID(int(op.Pointer.StripeIndex()), qid)
 			if op.Sequential && !d.HasFlag(desc.FlagSequential) {
 				_ = st.store.SetFlag(h, desc.FlagSequential)
 				newlySeq = true
@@ -1576,14 +1578,14 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 			op.Pointer.Scope,
 			op.Pointer.PointerHash(),
 		)
-		addedPtrMeta := p.tracker.addGroupItem(op.Pointer, op.GroupID)
+		addedPtrMeta := p.tracker.addGroupItem(existingQID, op.Pointer.Scope.L4, op.GroupID)
 		if newlySeq || addedPtrMeta || op.GroupID != ([16]byte{}) || op.HasSingletonKey || op.TrackSingleton || op.PriorityHint > 0 || p.runs.HasItem(op.ItemKey) {
 			p.noteHotUncheckpointedLocked(walSeq)
 		}
 		return EnqueueResp{Seq: opSeq, ItemKey: op.ItemKey, DirectCold: true}, undo, enqueueMaterialization{
 			alreadyInCold:  true,
 			addedColdCount: addedColdCnt,
-			addedGroupPtr:  op.GroupID != ([16]byte{}),
+			addedGroupPtr:  existingQID != 0 && op.GroupID != ([16]byte{}),
 		}, nil
 	}
 
@@ -1678,7 +1680,7 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 					op.Pointer.Scope,
 					op.Pointer.PointerHash(),
 				)
-				p.tracker.addGroupItem(op.Pointer, op.GroupID)
+				p.tracker.addGroupItem(packQID(int(op.Pointer.StripeIndex()), qid), op.Pointer.Scope.L4, op.GroupID)
 				p.noteHotUncheckpointedLocked(walSeq)
 				return EnqueueResp{Seq: opSeq, ItemKey: op.ItemKey, DirectCold: true}, undo, enqueueMaterialization{
 					alreadyInCold:  true,
@@ -1754,7 +1756,7 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 			return EnqueueResp{ItemKey: op.ItemKey}, enqueueRunUndo{}, enqueueMaterialization{}, err
 		}
 		st.store.TouchLRU(h)
-		p.itemPtrHint.Set(op.ItemKey, op.Pointer)
+		p.itemPtrHint.Set(op.ItemKey, packQID(int(op.Pointer.StripeIndex()), qid))
 	}
 	st.mu.Unlock()
 
@@ -1861,7 +1863,7 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 	}
 	st.mu.Unlock()
 
-	addedPtrMeta := p.tracker.addGroupItem(op.Pointer, op.GroupID)
+	addedPtrMeta := p.tracker.addGroupItem(packQID(int(op.Pointer.StripeIndex()), qid), op.Pointer.Scope.L4, op.GroupID)
 
 	// Pin hot WAL reclaim floor whenever pointer metadata, flags, group
 	// mappings/refcounts, run/singleton state, or hot Arena items were mutated.
@@ -2148,7 +2150,7 @@ func (p *Partition) applyRequeueLocked(
 		}
 		srcStripe.mu.Unlock()
 		if !entry.SkipGroupRemove {
-			p.tracker.removeGroupItem(entry.Pointer, entry.GroupID)
+			p.tracker.removeGroupItem(entry.QueueID, entry.GroupID)
 		}
 		toFin := p.runs.OnItemRemoved(entry.ItemKey)
 		return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
@@ -2196,6 +2198,7 @@ func (p *Partition) applyRequeueLocked(
 			dstStripe.mu.Unlock()
 			return err
 		}
+		dstQID := packQID(int(targetPtr.StripeIndex()), d.QueueID())
 		coldCnt := d.ColdCount() + 1
 		coldMin, coldHeadSeq, hasCold := dstStripe.store.ColdMeta(h)
 		if !hasCold || op.AtMS < coldMin {
@@ -2206,7 +2209,7 @@ func (p *Partition) applyRequeueLocked(
 		p.recordPointerReadyNotificationLocked(dstStripe, h, d, targetPtr, notifications)
 		dstStripe.mu.Unlock()
 		if entry.SkipGroupRemove {
-			p.tracker.addGroupItem(targetPtr, entry.GroupID)
+			p.tracker.addGroupItem(dstQID, targetPtr.Scope.L4, entry.GroupID)
 		}
 		return nil
 	}
@@ -2216,7 +2219,7 @@ func (p *Partition) applyRequeueLocked(
 		if err := p.cold.DeleteItemWithWALSeq(ctx, entry.QueueID, entry.AtMS, entry.ItemKey, entry.EnqueueSeq, walSeq); err != nil {
 			return err
 		}
-		err := p.insertExistingItemLocked(ctx, opSeq, walSeq, targetPtr, entry.ItemKey, entry.GroupID,
+		dstQID, err := p.insertExistingItemLocked(ctx, opSeq, walSeq, targetPtr, entry.ItemKey, entry.GroupID,
 			op.AtMS, entry.EnqueueSeq, newFlags, newAttempt, newScav, entry.ProvisionalExpiries,
 			itemBody{
 				Flags:               newFlags,
@@ -2233,12 +2236,12 @@ func (p *Partition) applyRequeueLocked(
 		}
 		if targetPtr != entry.Pointer {
 			if !entry.SkipGroupRemove {
-				p.tracker.removeGroupItem(entry.Pointer, entry.GroupID)
+				p.tracker.removeGroupItem(entry.QueueID, entry.GroupID)
 			}
-			p.tracker.addGroupItem(targetPtr, entry.GroupID)
+			p.tracker.addGroupItem(dstQID, targetPtr.Scope.L4, entry.GroupID)
 			p.runs.OnItemMoved(entry.ItemKey, targetPtr.PointerHash())
 		} else if entry.SkipGroupRemove {
-			p.tracker.addGroupItem(targetPtr, entry.GroupID)
+			p.tracker.addGroupItem(dstQID, targetPtr.Scope.L4, entry.GroupID)
 		}
 		return nil
 	}
@@ -2322,20 +2325,21 @@ func (p *Partition) applyRequeueLocked(
 			dstStripe.mu.Unlock()
 			return err
 		}
+		dstQID := packQID(int(targetPtr.StripeIndex()), qid)
 		dstStripe.store.TouchLRU(h)
-		p.itemPtrHint.Set(entry.ItemKey, targetPtr)
+		p.itemPtrHint.Set(entry.ItemKey, dstQID)
 		p.recordPointerReadyNotificationLocked(dstStripe, h, d, targetPtr, notifications)
 		dstStripe.mu.Unlock()
 		if targetPtr != entry.Pointer {
 			if !entry.SkipGroupRemove {
-				p.tracker.removeGroupItem(entry.Pointer, entry.GroupID)
+				p.tracker.removeGroupItem(entry.QueueID, entry.GroupID)
 			}
-			p.tracker.addGroupItem(targetPtr, entry.GroupID)
+			p.tracker.addGroupItem(dstQID, targetPtr.Scope.L4, entry.GroupID)
 			p.runs.OnItemMoved(entry.ItemKey, targetPtr.PointerHash())
 		} else if entry.SkipGroupRemove {
-			p.tracker.addGroupItem(targetPtr, entry.GroupID)
+			p.tracker.addGroupItem(dstQID, targetPtr.Scope.L4, entry.GroupID)
 		} else {
-			p.tracker.noteScopePointer(targetPtr)
+			p.tracker.noteScopePointer(dstQID, targetPtr.Scope.L4)
 		}
 		return nil
 	}
@@ -2366,6 +2370,7 @@ func (p *Partition) applyRequeueLocked(
 	}
 	p.arena.Free(entry.HotHandle)
 
+	dstQID := packQID(int(targetPtr.StripeIndex()), qid)
 	dstStripe.mu.Lock()
 	if h2, d2, ok := dstStripe.store.LookupByID(qid); ok {
 		coldCnt := d2.ColdCount() + 1
@@ -2380,14 +2385,14 @@ func (p *Partition) applyRequeueLocked(
 	dstStripe.mu.Unlock()
 	if targetPtr != entry.Pointer {
 		if !entry.SkipGroupRemove {
-			p.tracker.removeGroupItem(entry.Pointer, entry.GroupID)
+			p.tracker.removeGroupItem(entry.QueueID, entry.GroupID)
 		}
-		p.tracker.addGroupItem(targetPtr, entry.GroupID)
+		p.tracker.addGroupItem(dstQID, targetPtr.Scope.L4, entry.GroupID)
 		p.runs.OnItemMoved(entry.ItemKey, targetPtr.PointerHash())
 	} else if entry.SkipGroupRemove {
-		p.tracker.addGroupItem(targetPtr, entry.GroupID)
+		p.tracker.addGroupItem(dstQID, targetPtr.Scope.L4, entry.GroupID)
 	} else {
-		p.tracker.noteScopePointer(targetPtr)
+		p.tracker.noteScopePointer(dstQID, targetPtr.Scope.L4)
 	}
 	return nil
 }
@@ -2481,7 +2486,7 @@ func (p *Partition) finishRemovedLeaseWithOptsLocked(
 	}
 	st.mu.Unlock()
 	if !entry.SkipGroupRemove {
-		p.tracker.removeGroupItem(entry.Pointer, entry.GroupID)
+		p.tracker.removeGroupItem(entry.QueueID, entry.GroupID)
 	}
 
 	// Record entry.EnqueueSeq (not opSeq) as the item watermark and opSeq as
@@ -2522,7 +2527,7 @@ func (p *Partition) applyCommitLeaseLocked(
 	}
 
 	// Validate all follow-up items before mutating any state (duplicates take
-	// precedence over ErrCanceled, matching legacy queue/engine).
+	// precedence over ErrCanceled).
 	nowSec := msToSec(op.NowMS)
 	p.seen.Prune(nowSec)
 	seen := make(map[queue.ItemKey]struct{}, len(op.Items))
@@ -2676,21 +2681,27 @@ func (p *Partition) applyCancelItemLocked(
 	// orphaned when Pointer is omitted.
 	if op.Pointer == (queue.PointerKey{}) {
 		removedViaHint := false
-		if hintPtr, hasHint := p.itemPtrHint.Get(op.ItemKey); hasHint && !queue.IsFinalizePointer(hintPtr) {
-			st := &p.stripes[hintPtr.StripeIndex()]
+		if packed, hasHint := p.itemPtrHint.Get(op.ItemKey); hasHint {
+			stripeIdx, qid := unpackQID(packed)
+			st := &p.stripes[stripeIdx]
 			var freed ArenaHandle
 			st.mu.Lock()
-			if h, d, ok := st.store.LookupByPointer(hintPtr); ok {
-				if hi, removedHot, _ := st.store.DeleteByID(h, op.ItemKey); removedHot {
-					if isFinalizeHotItem(hintPtr, hi) {
-						_ = st.store.PushHot(h, hi)
-					} else {
-						freed = ArenaHandle(hi.PayloadRef)
-						p.itemPtrHint.Delete(op.ItemKey)
-						p.tracker.removeGroupItem(hintPtr, hi.GroupID)
-						p.recordPointerReadyNotificationLocked(st, h, d, hintPtr, notifications)
-						p.maybeReleaseEmptyPointerLocked(st, h, d)
-						removedViaHint = true
+			if h, d, ok := st.store.LookupByID(qid); ok {
+				hintPtr, okPtr := st.store.PointerKeyFor(d)
+				if !okPtr || !queue.IsFinalizePointer(hintPtr) {
+					if hi, removedHot, _ := st.store.DeleteByID(h, op.ItemKey); removedHot {
+						if okPtr && isFinalizeHotItem(hintPtr, hi) {
+							_ = st.store.PushHot(h, hi)
+						} else {
+							freed = ArenaHandle(hi.PayloadRef)
+							p.itemPtrHint.Delete(op.ItemKey)
+							p.tracker.removeGroupItem(packed, hi.GroupID)
+							if okPtr {
+								p.recordPointerReadyNotificationLocked(st, h, d, hintPtr, notifications)
+							}
+							p.maybeReleaseEmptyPointerLocked(st, h, d)
+							removedViaHint = true
+						}
 					}
 				}
 			}
@@ -2721,8 +2732,8 @@ func (p *Partition) applyCancelItemLocked(
 						}
 						freed = ArenaHandle(hi.PayloadRef)
 						p.itemPtrHint.Delete(op.ItemKey)
+						p.tracker.removeGroupItem(packQID(i, qid), hi.GroupID)
 						if okPtr {
-							p.tracker.removeGroupItem(ptr, hi.GroupID)
 							p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
 						}
 						p.maybeReleaseEmptyPointerLocked(st, h, d)
@@ -2738,6 +2749,10 @@ func (p *Partition) applyCancelItemLocked(
 			}
 			if !foundScan && !alreadyTombstoned {
 				p.tracker.markItemCancelShadowOnly(op.ItemKey, uint64(opSeq))
+				if op.GroupID != ([16]byte{}) {
+					var qidBuf [8]uint64
+					p.tracker.markDirtyColdCancelQIDs(p.tracker.appendQIDsForGroup(qidBuf[:0], op.GroupID))
+				}
 			}
 		}
 		p.noteHotUncheckpointedLocked(walSeq)
@@ -2753,21 +2768,25 @@ func (p *Partition) applyCancelItemLocked(
 		// Check hot itemPtrHint in case a pipelined Requeue moved the item
 		// onto a different pointer after CancelItem prevalidation.
 		removedMovedHot := false
-		if hintPtr, hasHint := p.itemPtrHint.Get(op.ItemKey); hasHint && hintPtr != op.Pointer && !queue.IsFinalizePointer(hintPtr) {
-			hst := &p.stripes[hintPtr.StripeIndex()]
+		if packed, hasHint := p.itemPtrHint.Get(op.ItemKey); hasHint {
+			stripeIdx, qid := unpackQID(packed)
+			hst := &p.stripes[stripeIdx]
 			var movedFreed ArenaHandle
 			hst.mu.Lock()
-			if hh, hd, hok := hst.store.LookupByPointer(hintPtr); hok {
-				if hi, ok, _ := hst.store.DeleteByID(hh, op.ItemKey); ok {
-					if isFinalizeHotItem(hintPtr, hi) {
-						_ = hst.store.PushHot(hh, hi)
-					} else {
-						movedFreed = ArenaHandle(hi.PayloadRef)
-						p.itemPtrHint.Delete(op.ItemKey)
-						p.tracker.removeGroupItem(hintPtr, hi.GroupID)
-						p.recordPointerReadyNotificationLocked(hst, hh, hd, hintPtr, notifications)
-						p.maybeReleaseEmptyPointerLocked(hst, hh, hd)
-						removedMovedHot = true
+			if hh, hd, hok := hst.store.LookupByID(qid); hok {
+				hintPtr, okPtr := hst.store.PointerKeyFor(hd)
+				if okPtr && hintPtr != op.Pointer && !queue.IsFinalizePointer(hintPtr) {
+					if hi, ok, _ := hst.store.DeleteByID(hh, op.ItemKey); ok {
+						if isFinalizeHotItem(hintPtr, hi) {
+							_ = hst.store.PushHot(hh, hi)
+						} else {
+							movedFreed = ArenaHandle(hi.PayloadRef)
+							p.itemPtrHint.Delete(op.ItemKey)
+							p.tracker.removeGroupItem(packed, hi.GroupID)
+							p.recordPointerReadyNotificationLocked(hst, hh, hd, hintPtr, notifications)
+							p.maybeReleaseEmptyPointerLocked(hst, hh, hd)
+							removedMovedHot = true
+						}
 					}
 				}
 			}
@@ -2792,6 +2811,7 @@ func (p *Partition) applyCancelItemLocked(
 		return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 	}
 	qid := d.QueueID()
+	packedQID := packQID(int(op.Pointer.StripeIndex()), qid)
 	removedHot := false
 	deletedCold := false
 	hadColdOnPtr := d.ColdCount() > 0
@@ -2805,7 +2825,7 @@ func (p *Partition) applyCancelItemLocked(
 		removedHot = true
 		freedHandle = ArenaHandle(hi.PayloadRef)
 		p.itemPtrHint.Delete(op.ItemKey)
-		p.tracker.removeGroupItem(op.Pointer, hi.GroupID)
+		p.tracker.removeGroupItem(packedQID, hi.GroupID)
 	}
 	if !removedHot && !alreadyTombstoned && d.ColdCount() > 0 && op.EnqueueSeq > 0 {
 		coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
@@ -2819,7 +2839,7 @@ func (p *Partition) applyCancelItemLocked(
 		}
 		_ = st.store.SetColdState(h, newCold, coldMin, coldHeadSeq)
 		if op.GroupID != ([16]byte{}) {
-			p.tracker.removeGroupItem(op.Pointer, op.GroupID)
+			p.tracker.removeGroupItem(packedQID, op.GroupID)
 		}
 		deletedCold = true
 	}
@@ -2830,21 +2850,25 @@ func (p *Partition) applyCancelItemLocked(
 	st.mu.Unlock()
 
 	if !removedHot && !deletedCold {
-		if hintPtr, hasHint := p.itemPtrHint.Get(op.ItemKey); hasHint && hintPtr != op.Pointer && !queue.IsFinalizePointer(hintPtr) {
-			hst := &p.stripes[hintPtr.StripeIndex()]
+		if packed, hasHint := p.itemPtrHint.Get(op.ItemKey); hasHint && packed != packedQID {
+			stripeIdx, hQID := unpackQID(packed)
+			hst := &p.stripes[stripeIdx]
 			var movedFreed ArenaHandle
 			hst.mu.Lock()
-			if hh, hd, hok := hst.store.LookupByPointer(hintPtr); hok {
-				if hi, ok, _ := hst.store.DeleteByID(hh, op.ItemKey); ok {
-					if isFinalizeHotItem(hintPtr, hi) {
-						_ = hst.store.PushHot(hh, hi)
-					} else {
-						movedFreed = ArenaHandle(hi.PayloadRef)
-						p.itemPtrHint.Delete(op.ItemKey)
-						p.tracker.removeGroupItem(hintPtr, hi.GroupID)
-						p.recordPointerReadyNotificationLocked(hst, hh, hd, hintPtr, notifications)
-						p.maybeReleaseEmptyPointerLocked(hst, hh, hd)
-						removedHot = true
+			if hh, hd, hok := hst.store.LookupByID(hQID); hok {
+				hintPtr, okPtr := hst.store.PointerKeyFor(hd)
+				if okPtr && hintPtr != op.Pointer && !queue.IsFinalizePointer(hintPtr) {
+					if hi, ok, _ := hst.store.DeleteByID(hh, op.ItemKey); ok {
+						if isFinalizeHotItem(hintPtr, hi) {
+							_ = hst.store.PushHot(hh, hi)
+						} else {
+							movedFreed = ArenaHandle(hi.PayloadRef)
+							p.itemPtrHint.Delete(op.ItemKey)
+							p.tracker.removeGroupItem(packed, hi.GroupID)
+							p.recordPointerReadyNotificationLocked(hst, hh, hd, hintPtr, notifications)
+							p.maybeReleaseEmptyPointerLocked(hst, hh, hd)
+							removedHot = true
+						}
 					}
 				}
 			}
@@ -2873,6 +2897,9 @@ func (p *Partition) applyCancelItemLocked(
 	} else if !removedHot {
 		if !alreadyTombstoned && (hadColdOnPtr || op.EnqueueSeq == 0) {
 			p.tracker.markItemCancelShadowOnly(op.ItemKey, uint64(opSeq))
+			if hadColdOnPtr && !releasedPtr {
+				p.tracker.markDirtyColdCancelQID(packedQID)
+			}
 			p.noteHotUncheckpointedLocked(walSeq)
 		} else if p.index == nil {
 			p.noteHotUncheckpointedLocked(walSeq)
@@ -2911,78 +2938,71 @@ func (p *Partition) applyCancelGroupLocked(
 		}
 	}
 
-	ptrs := p.tracker.pointersForGroup(op.GroupID)
-	gHash := groupIDHash64(op.GroupID)
-	visitedQIDs := make(map[uint64]struct{}, len(ptrs))
-	for _, ptr := range ptrs {
-		if queue.IsFinalizePointer(ptr) {
-			continue
-		}
-		var toFree []ArenaHandle
-		var coldQID uint64
+	var qidBuf [8]uint64
+	qids := p.tracker.appendQIDsForGroup(qidBuf[:0], op.GroupID)
+	var nonFinBuf [8]uint64
+	nonFinQIDs := nonFinBuf[:0]
+	var dirtyColdBuf [8]uint64
+	dirtyColdQIDs := dirtyColdBuf[:0]
+	anyCold := false
 
-		st := &p.stripes[ptr.StripeIndex()]
+	for _, packed := range qids {
+		stripeIdx, qid := unpackQID(packed)
+		var toFree []ArenaHandle
+
+		st := &p.stripes[stripeIdx]
 		st.mu.Lock()
-		h, d, found := st.store.LookupByPointer(ptr)
+		h, d, found := st.store.LookupByID(qid)
 		if found {
-			visitedQIDs[d.QueueID()] = struct{}{}
-			var keys []queue.ItemKey
-			_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
-				if it.GroupID == op.GroupID && it.EnqueueSeq <= uint64(opSeq) && !isFinalizeHotItem(ptr, it) {
-					keys = append(keys, it.ItemKey)
-				}
-				return true
-			})
-			for _, k := range keys {
-				if hi, ok, _ := st.store.DeleteByID(h, k); ok {
-					toFree = append(toFree, ArenaHandle(hi.PayloadRef))
-					p.itemPtrHint.Delete(k)
+			ptr, hasPtr := st.store.PointerKeyFor(d)
+			if hasPtr && queue.IsFinalizePointer(ptr) {
+				st.mu.Unlock()
+				continue
+			}
+			nonFinQIDs = append(nonFinQIDs, packed)
+			if d.HotLen() > 0 {
+				var keys []queue.ItemKey
+				_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
+					if it.GroupID == op.GroupID && it.EnqueueSeq <= uint64(opSeq) && (!hasPtr || !isFinalizeHotItem(ptr, it)) {
+						keys = append(keys, it.ItemKey)
+					}
+					return true
+				})
+				for _, k := range keys {
+					if hi, ok, _ := st.store.DeleteByID(h, k); ok {
+						toFree = append(toFree, ArenaHandle(hi.PayloadRef))
+						p.itemPtrHint.Delete(k)
+					}
 				}
 			}
 			if d.ColdCount() > 0 {
-				coldQID = d.QueueID()
+				anyCold = true
+				dirtyColdQIDs = append(dirtyColdQIDs, packed)
 			}
-			p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
+			if hasPtr {
+				p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
+			}
 			p.maybeReleaseEmptyPointerLocked(st, h, d)
+		} else {
+			nonFinQIDs = append(nonFinQIDs, packed)
 		}
 		st.mu.Unlock()
 
 		for _, fh := range toFree {
 			p.arena.Free(fh)
 		}
-		if coldQID != 0 && gHash != 0 {
-			if err := p.cold.CancelGroup(ctx, coldQID, gHash, uint64(opSeq)); err != nil {
-				return err
-			}
-		}
 	}
 
-	// Cover any cold pointers whose groupPtrs hint wasn't populated (e.g. post-restore).
-	if gHash != 0 {
-		for i := range p.stripes {
-			var extraColdQIDs []uint64
-			st := &p.stripes[i]
-			st.mu.Lock()
-			for qid := range st.liveQIDs {
-				if _, seen := visitedQIDs[qid]; seen {
-					continue
-				}
-				if _, d, ok := st.store.LookupByID(qid); ok && d.ColdCount() > 0 {
-					if ptr, okPtr := st.store.PointerKeyFor(d); okPtr && queue.IsFinalizePointer(ptr) {
-						continue
-					}
-					extraColdQIDs = append(extraColdQIDs, qid)
-				}
-			}
-			st.mu.Unlock()
-			for _, qid := range extraColdQIDs {
-				if err := p.cold.CancelGroup(ctx, qid, gHash, uint64(opSeq)); err != nil {
-					return err
-				}
-			}
+	if len(dirtyColdQIDs) > 0 {
+		p.tracker.markDirtyColdCancelQIDs(dirtyColdQIDs)
+	}
+	gHash := groupIDHash64(op.GroupID)
+	if gHash != 0 && (anyCold || p.hasAnyColdStoreData()) {
+		if err := p.cold.CancelGroup(ctx, 0, gHash, uint64(opSeq)); err != nil {
+			return err
 		}
 	}
-	p.tracker.removeGroupNonFinalize(op.GroupID)
+	p.tracker.removeGroupQIDs(op.GroupID, nonFinQIDs)
 	toFin := p.runs.OnCancelGroup(op.GroupID)
 	return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 }
@@ -3019,45 +3039,59 @@ func (p *Partition) applyBulkCancelLocked(
 	}
 
 	fullRange := op.StartMS <= 0 && op.EndMS == math.MaxInt64
-	ptrs := p.tracker.pointersForScope(op.ScopeID)
-	for _, ptr := range ptrs {
-		if queue.IsFinalizePointer(ptr) {
-			continue
-		}
+	var qidBuf [16]uint64
+	qids := p.tracker.appendQIDsForScope(qidBuf[:0], op.ScopeID)
+	var dirtyColdBuf [16]uint64
+	dirtyColdQIDs := dirtyColdBuf[:0]
+	for _, packed := range qids {
+		stripeIdx, qid := unpackQID(packed)
 		var toFree []ArenaHandle
 		var coldQID uint64
 
-		st := &p.stripes[ptr.StripeIndex()]
+		st := &p.stripes[stripeIdx]
 		st.mu.Lock()
-		h, d, found := st.store.LookupByPointer(ptr)
+		h, d, found := st.store.LookupByID(qid)
 		if found {
-			var keys []queue.ItemKey
-			_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
-				if isFinalizeHotItem(ptr, it) {
+			ptr, hasPtr := st.store.PointerKeyFor(d)
+			if hasPtr && queue.IsFinalizePointer(ptr) {
+				st.mu.Unlock()
+				continue
+			}
+			if d.HotLen() > 0 {
+				var keys []queue.ItemKey
+				_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
+					if hasPtr && isFinalizeHotItem(ptr, it) {
+						return true
+					}
+					if !fullRange && it.GroupID == ([16]byte{}) {
+						return true
+					}
+					ts := groupTimestampMS(it.GroupID)
+					if it.EnqueueSeq <= uint64(opSeq) && ts >= op.StartMS && ts <= op.EndMS {
+						keys = append(keys, it.ItemKey)
+					}
 					return true
-				}
-				if !fullRange && it.GroupID == ([16]byte{}) {
-					return true
-				}
-				ts := groupTimestampMS(it.GroupID)
-				if it.EnqueueSeq <= uint64(opSeq) && ts >= op.StartMS && ts <= op.EndMS {
-					keys = append(keys, it.ItemKey)
-				}
-				return true
-			})
-			for _, k := range keys {
-				if hi, ok, _ := st.store.DeleteByID(h, k); ok {
-					toFree = append(toFree, ArenaHandle(hi.PayloadRef))
-					p.itemPtrHint.Delete(k)
-					p.tracker.removeGroupItem(ptr, hi.GroupID)
+				})
+				for _, k := range keys {
+					if hi, ok, _ := st.store.DeleteByID(h, k); ok {
+						toFree = append(toFree, ArenaHandle(hi.PayloadRef))
+						p.itemPtrHint.Delete(k)
+						p.tracker.removeGroupItem(packed, hi.GroupID)
+					}
 				}
 			}
-			p.tracker.removeGroupsMatchingBulkCancel(ptr, op.StartMS, op.EndMS)
-			if fullRange && d.ColdCount() > 0 {
-				coldQID = d.QueueID()
-				_ = st.store.SetColdState(h, 0, desc.EmptyWatermarkMS, 0)
+			p.tracker.removeGroupsMatchingBulkCancel(packed, op.StartMS, op.EndMS)
+			if d.ColdCount() > 0 {
+				if fullRange {
+					coldQID = qid
+					_ = st.store.SetColdState(h, 0, desc.EmptyWatermarkMS, 0)
+				} else {
+					dirtyColdQIDs = append(dirtyColdQIDs, packed)
+				}
 			}
-			p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
+			if hasPtr {
+				p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
+			}
 			p.maybeReleaseEmptyPointerLocked(st, h, d)
 		}
 		st.mu.Unlock()
@@ -3071,6 +3105,9 @@ func (p *Partition) applyBulkCancelLocked(
 			}
 		}
 	}
+	if len(dirtyColdQIDs) > 0 {
+		p.tracker.markDirtyColdCancelQIDs(dirtyColdQIDs)
+	}
 	toFin := p.runs.OnBulkCancel(op.ScopeID, op.StartMS, op.EndMS)
 	return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 }
@@ -3079,10 +3116,12 @@ func (p *Partition) applyParkBucketLocked(op *WALOp, notifications *[]readyNotif
 	if queue.IsFinalizePointer(op.Pointer) {
 		return
 	}
+	var packed uint64
 	st := &p.stripes[op.Pointer.StripeIndex()]
 	st.mu.Lock()
-	h, _, _, _, err := p.getOrCreatePointerLocked(st, op.Pointer, false)
+	h, d, _, _, err := p.getOrCreatePointerLocked(st, op.Pointer, false)
 	if err == nil {
+		packed = packQID(int(op.Pointer.StripeIndex()), d.QueueID())
 		_ = st.store.SetFlag(h, desc.FlagParked)
 		_ = st.store.SetParkSide(h, desc.ParkSide{WakeAtMS: op.ParkWakeAtMS})
 		*notifications = append(*notifications, readyNotification{
@@ -3092,39 +3131,56 @@ func (p *Partition) applyParkBucketLocked(op *WALOp, notifications *[]readyNotif
 		})
 	}
 	st.mu.Unlock()
-	p.tracker.noteScopePointer(op.Pointer)
+	if packed != 0 {
+		p.tracker.noteScopePointer(packed, op.Pointer.Scope.L4)
+	}
 }
 
 func (p *Partition) applyWakeGroupLocked(op *WALOp, notifications *[]readyNotification) {
-	var ptrs []queue.PointerKey
-	if op.HasNewPointer {
-		ptrs = []queue.PointerKey{op.NewPointer}
-	} else {
-		ptrs = p.tracker.pointersForScope(op.ScopeID)
-	}
-
-	for _, ptr := range ptrs {
-		st := &p.stripes[ptr.StripeIndex()]
-		st.mu.Lock()
-		h, d, found := st.store.LookupByPointer(ptr)
-		if found && d.HasFlag(desc.FlagParked) {
-			_ = st.store.ClearFlag(h, desc.FlagParked)
-			_ = st.store.ClearParkSide(h)
-			cnt := int64(d.HotLen()) + int64(d.ColdCount())
-			minAt := p.pointerMinAtLocked(st, h, d)
+	unparkDesc := func(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor, ptr queue.PointerKey) {
+		if !d.HasFlag(desc.FlagParked) {
+			return
+		}
+		_ = st.store.ClearFlag(h, desc.FlagParked)
+		_ = st.store.ClearParkSide(h)
+		cnt := int64(d.HotLen()) + int64(d.ColdCount())
+		minAt := p.pointerMinAtLocked(st, h, d)
+		*notifications = append(*notifications, readyNotification{
+			kind:    notifyUnparked,
+			ptr:     ptr,
+			minAtMS: minAt,
+			count:   cnt,
+		})
+		if cnt > 0 {
 			*notifications = append(*notifications, readyNotification{
-				kind:    notifyUnparked,
+				kind:    notifyReady,
 				ptr:     ptr,
 				minAtMS: minAt,
 				count:   cnt,
 			})
-			if cnt > 0 {
-				*notifications = append(*notifications, readyNotification{
-					kind:    notifyReady,
-					ptr:     ptr,
-					minAtMS: minAt,
-					count:   cnt,
-				})
+		}
+	}
+
+	if op.HasNewPointer {
+		ptr := op.NewPointer
+		st := &p.stripes[ptr.StripeIndex()]
+		st.mu.Lock()
+		if h, d, found := st.store.LookupByPointer(ptr); found {
+			unparkDesc(st, h, d, ptr)
+		}
+		st.mu.Unlock()
+		return
+	}
+
+	var qidBuf [16]uint64
+	qids := p.tracker.appendQIDsForScope(qidBuf[:0], op.ScopeID)
+	for _, packed := range qids {
+		stripeIdx, qid := unpackQID(packed)
+		st := &p.stripes[stripeIdx]
+		st.mu.Lock()
+		if h, d, found := st.store.LookupByID(qid); found {
+			if ptr, hasPtr := st.store.PointerKeyFor(d); hasPtr {
+				unparkDesc(st, h, d, ptr)
 			}
 		}
 		st.mu.Unlock()
@@ -3248,7 +3304,7 @@ func (p *Partition) maybeReleaseEmptyPointerLocked(st *partitionStripe, h desc.Q
 	if err := st.store.Release(h); err == nil {
 		delete(st.liveQIDs, qid)
 		if hasPtr {
-			p.tracker.releasePointer(ptr)
+			p.tracker.releasePointer(qid, ptr.Scope.L4)
 		}
 		return true
 	}

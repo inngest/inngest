@@ -110,7 +110,7 @@ type WALOp struct {
 	PriorityVersion    uint64
 	PriorityScopeLevel uint8
 
-	// Items holds child OpEnqueue records for OpEnqueueBatch and OpCommitLease.
+	// Items stores child OpEnqueue records for OpEnqueueBatch and OpCommitLease.
 	Items []WALOp
 }
 

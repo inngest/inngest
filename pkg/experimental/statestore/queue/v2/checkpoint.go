@@ -143,11 +143,22 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	p.checkpointMu.Lock()
 	defer p.checkpointMu.Unlock()
 
-	// Phase 1: Clean-skip check and fast in-memory snapshot under commitMu.
+	// Phase 1: Reconcile ghost ColdCount left by CancelGroup/BulkCancel once
+	// RunMaintenanceGC has swept all cold segments empty, then run clean-skip
+	// check and fast in-memory snapshot under commitMu.
 	p.commitMu.Lock()
 	if p.closed {
 		p.commitMu.Unlock()
 		return CheckpointInfo{}, queue.ErrClosed
+	}
+	var reconcileNotifs []readyNotification
+	if p.reconcileDirtyColdCancelQIDsLocked(ctx, &reconcileNotifs) || p.tracker.hasDirtyColdCancelQIDs() {
+		p.dirtyCheckpoint = true
+	}
+	if cg, ci, cp, bc := p.tracker.counts(); cg > 0 || ci > 0 || cp > 0 || bc > 0 {
+		if p.reconcileEmptyColdStoreLocked(&reconcileNotifs) {
+			p.dirtyCheckpoint = true
+		}
 	}
 	if p.cfg.FS != nil && p.hasCheckpointed &&
 		p.appliedSeq == p.checkpointSeq &&
@@ -161,6 +172,7 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 			OwnershipEpoch:   p.ownershipEpoch,
 		}
 		p.commitMu.Unlock()
+		p.dispatchReadyNotifications(reconcileNotifs)
 		return info, nil
 	}
 
@@ -178,6 +190,7 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 
 	snap := p.captureCheckpointSnapshotLocked(appliedPartSeq, appliedWALSeq, nextQID, epoch)
 	p.commitMu.Unlock()
+	p.dispatchReadyNotifications(reconcileNotifs)
 
 	clearInFlight := true
 	defer func() {
@@ -227,12 +240,14 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		}
 	}
 
-	// Phase 3: Under commitMu, atomically prune superseded tombstones (and
-	// delete their Pebble keys before unlocking so concurrent re-cancels/acks
-	// at newer seqs can never be clobbered). Watermarks only advance after all
-	// Pebble flushes succeed.
+	// Phase 3: Under commitMu, reconcile any ghost ColdCount now that Phase 2
+	// flushed Pebble (WALReclaimFloor == 0), then atomically prune superseded
+	// tombstones (and delete their Pebble keys before unlocking so concurrent
+	// re-cancels/acks at newer seqs can never be clobbered). Watermarks only
+	// advance after all Pebble flushes succeed.
 	needPostMetaFlush := false
 	snapshotChangedInPhase3 := false
+	var phase3ReconcileNotifs []readyNotification
 	p.commitMu.Lock()
 	if p.closed {
 		clearInFlight = false
@@ -241,6 +256,8 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		return CheckpointInfo{}, queue.ErrClosed
 	}
 	if p.cfg.FS != nil {
+		reconciledDirty := p.reconcileDirtyColdCancelQIDsLocked(ctx, &phase3ReconcileNotifs)
+		reconciledEmptyCold := p.reconcileEmptyColdStoreLocked(&phase3ReconcileNotifs)
 		liveNoLiveCold := p.hasNoLiveColdLocked()
 		liveMinInProg := p.inProg.MinEnqueueSeq()
 		prunedAckKeys := p.tracker.collectPrunableColdAcksUpTo(uint64(appliedPartSeq))
@@ -261,6 +278,7 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 				return nil
 			}); err != nil {
 				p.commitMu.Unlock()
+				p.dispatchReadyNotifications(phase3ReconcileNotifs)
 				return CheckpointInfo{}, err
 			}
 			needPostMetaFlush = true
@@ -268,9 +286,11 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		p.tracker.deletePrunedColdAcks(prunedAckKeys, uint64(appliedPartSeq))
 		p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(appliedPartSeq), liveNoLiveCold)
 		prunedScope := p.tracker.pruneScopeCancelsUpTo(uint64(appliedPartSeq), liveMinInProg, liveNoLiveCold)
-		// Only mark the checkpoint dirty if Phase 3 pruned shadow/scope cancels
-		// that were still encoded into the Phase 2 snapshot.
-		snapshotChangedInPhase3 = liveNoLiveCold && !noLiveCold && (prunedScope || prunedShadow)
+		// Only mark the checkpoint dirty if Phase 3 reconciled descriptors,
+		// left remaining dirty cold-cancel QIDs, or pruned shadow/scope cancels
+		// still encoded into the Phase 2 snapshot.
+		snapshotChangedInPhase3 = reconciledDirty || reconciledEmptyCold || p.tracker.hasDirtyColdCancelQIDs() ||
+			(liveNoLiveCold && !noLiveCold && (prunedScope || prunedShadow))
 
 		if !needPostMetaFlush {
 			if appliedPartSeq > p.checkpointSeq {
@@ -288,10 +308,14 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 			p.ckptInFlight = false
 		}
 	} else {
+		if p.reconcileDirtyColdCancelQIDsLocked(ctx, &phase3ReconcileNotifs) || p.tracker.hasDirtyColdCancelQIDs() {
+			p.dirtyCheckpoint = true
+		}
 		clearInFlight = false
 		p.ckptInFlight = false
 	}
 	p.commitMu.Unlock()
+	p.dispatchReadyNotifications(phase3ReconcileNotifs)
 
 	// Phase 4: When Phase 3 deleted Pebble tombstone keys, flush Pebble off
 	// commitMu before advancing checkpoint watermarks and clearing dirty flags.
@@ -327,6 +351,232 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		OwnershipEpoch:   epoch,
 		Data:             data,
 	}, nil
+}
+
+const maxDirtyColdReconcilePerTick = 256
+
+// reconcileDirtyColdCancelQIDsLocked reconciles exact unclaimed live ColdCount
+// and ColdMinAtMS on up to 256 cold pointers touched by CancelGroup, BulkCancel,
+// or shadow CancelItem, regardless of whether unrelated live cold jobs remain
+// in the same partition. Caller holds p.commitMu; stripe locks are always
+// released before calling p.cold to preserve strict lockrank ordering.
+func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, notifications *[]readyNotification) bool {
+	if p.cold.WALReclaimFloor() != 0 {
+		return false
+	}
+	batch := p.tracker.peekDirtyColdCancelBatch(maxDirtyColdReconcilePerTick)
+	if len(batch) == 0 {
+		return false
+	}
+
+	reconciledAny := false
+	var unclaimedBuf []coldstore.ColdItem
+	var metaFilteredBuf []coldstore.ColdItem
+
+	for _, packed := range batch {
+		stripeIdx, qid := unpackQID(packed)
+		st := &p.stripes[stripeIdx]
+
+		st.mu.Lock()
+		h, d, ok := st.store.LookupByID(qid)
+		if !ok {
+			st.mu.Unlock()
+			p.tracker.clearDirtyColdCancelQID(packed)
+			continue
+		}
+		ptr, hasPtr := st.store.PointerKeyFor(d)
+		curCold := d.ColdCount()
+		curMinAt, curHeadSeq, hasCurCold := st.store.ColdMeta(h)
+		st.mu.Unlock()
+
+		if !hasPtr || curCold == 0 || queue.IsFinalizePointer(ptr) {
+			p.tracker.clearDirtyColdCancelQID(packed)
+			continue
+		}
+
+		inProgOnPtr := p.inProg.CountByPointer(ptr)
+		scanLimit := int(curCold) + inProgOnPtr + 64
+		maxScanLimit := max(scanLimit*4, 1<<20)
+		var coldItems []coldstore.ColdItem
+		saturated := false
+		for {
+			var err error
+			coldItems, err = p.cold.ScanDueOrder(ctx, qid, math.MaxInt64, scanLimit)
+			if err != nil {
+				saturated = true
+				break
+			}
+			if len(coldItems) < scanLimit {
+				break
+			}
+			if scanLimit >= maxScanLimit {
+				saturated = true
+				break
+			}
+			nextLimit := scanLimit * 2
+			if nextLimit > maxScanLimit {
+				nextLimit = maxScanLimit
+			}
+			scanLimit = nextLimit
+		}
+		if saturated {
+			continue
+		}
+
+		// Exclude confirmed inProg leases on this pointer (provisional cold
+		// reservations remain part of ColdCount until ConfirmLease/Cancel).
+		unclaimedBuf = unclaimedBuf[:0]
+		for _, ci := range coldItems {
+			if ip, inIP := p.inProg.Get(ci.ItemKey); inIP && ip.IsCold && ip.QueueID == qid && ip.EnqueueSeq == ci.EnqueueSeq {
+				continue
+			}
+			unclaimedBuf = append(unclaimedBuf, ci)
+		}
+
+		metaFilteredBuf = metaFilteredBuf[:0]
+		filtered, needPayloadCheck := p.tracker.filterColdCandidatesMeta(ptr, unclaimedBuf, metaFilteredBuf)
+
+		var exactLiveCount uint32
+		exactMinAtMS := desc.EmptyWatermarkMS
+		var exactMinSeq uint64
+		skipApply := false
+
+		if !needPayloadCheck || len(filtered) == 0 {
+			for _, ci := range filtered {
+				if exactLiveCount == 0 {
+					exactMinAtMS = ci.AtMS
+					exactMinSeq = ci.EnqueueSeq
+				}
+				exactLiveCount++
+			}
+		} else if p.Role() == RoleFollower {
+			// Followers must never read coldlog payloads; keep upper-bound ColdCount
+			// when time-windowed BulkCancel rules require payload GroupID inspection.
+			p.tracker.clearDirtyColdCancelQID(packed)
+			continue
+		} else {
+			var needRefs []coldlog.PayloadRef
+			var needPos []int
+			for idx, ci := range filtered {
+				isFin := ci.Flags&queue.ItemFlagFinalize != 0
+				if !isFin && (ci.GroupIDHash == 0 || p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq)) {
+					needRefs = append(needRefs, ci.Ref)
+					needPos = append(needPos, idx)
+				}
+			}
+			canceledIdx := make(map[int]struct{}, len(needPos))
+			if len(needRefs) > 0 {
+				if err := func() error {
+					lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), needRefs)
+					if rerr != nil {
+						return rerr
+					}
+					defer lease.Release()
+					for i, pos := range needPos {
+						body, derr := decodeItemBody(lease.Payload(i))
+						if derr != nil {
+							return derr
+						}
+						ci := filtered[pos]
+						if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
+							p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
+							canceledIdx[pos] = struct{}{}
+						}
+					}
+					return nil
+				}(); err != nil {
+					skipApply = true
+				}
+			}
+			if !skipApply {
+				for idx, ci := range filtered {
+					if _, canceled := canceledIdx[idx]; canceled {
+						continue
+					}
+					if exactLiveCount == 0 {
+						exactMinAtMS = ci.AtMS
+						exactMinSeq = ci.EnqueueSeq
+					}
+					exactLiveCount++
+				}
+			}
+		}
+
+		if skipApply {
+			continue
+		}
+
+		st.mu.Lock()
+		if h2, d2, ok2 := st.store.LookupByID(qid); ok2 {
+			newMinAt := desc.EmptyWatermarkMS
+			var newHeadSeq uint64
+			if exactLiveCount > 0 {
+				newMinAt = exactMinAtMS
+				newHeadSeq = exactMinSeq
+			}
+			if exactLiveCount != curCold || (exactLiveCount > 0 && (!hasCurCold || newMinAt != curMinAt || newHeadSeq != curHeadSeq)) {
+				_ = st.store.SetColdState(h2, exactLiveCount, newMinAt, newHeadSeq)
+				p.recordPointerReadyNotificationLocked(st, h2, d2, ptr, notifications)
+				p.maybeReleaseEmptyPointerLocked(st, h2, d2)
+				reconciledAny = true
+			}
+		}
+		st.mu.Unlock()
+		p.tracker.clearDirtyColdCancelQID(packed)
+	}
+
+	return reconciledAny
+}
+
+// reconcileEmptyColdStoreLocked zeroes stale ColdCount on descriptors and
+// releases now-empty pointers when coldstore has zero live items across all
+// segments, pending delta, and spill buffers (for example after CancelGroup or
+// BulkCancel masked cold items and RunMaintenanceGC swept the dead segments).
+// Caller holds p.commitMu.
+func (p *Partition) reconcileEmptyColdStoreLocked(notifications *[]readyNotification) bool {
+	if p.cold.WALReclaimFloor() != 0 {
+		return false
+	}
+	if _, anyLiveManifest := p.minLiveColdSegmentWALSeq(); anyLiveManifest {
+		return false
+	}
+	cs := p.cold.Stats()
+	if cs.PendingDeltaEntries != 0 || cs.SpillPoolInUseBytes != 0 {
+		return false
+	}
+	if _, coldProv := p.prov.TotalHotColdCounts(); coldProv != 0 {
+		return false
+	}
+	for _, ip := range p.inProg.SnapshotAll() {
+		if ip.IsCold {
+			return false
+		}
+	}
+
+	reconciledAny := false
+	for i := range p.stripes {
+		st := &p.stripes[i]
+		st.mu.Lock()
+		var toRelease []uint64
+		for qid := range st.liveQIDs {
+			if _, d, ok := st.store.LookupByID(qid); ok && d.ColdCount() > 0 {
+				toRelease = append(toRelease, qid)
+			}
+		}
+		for _, qid := range toRelease {
+			if h, d, ok := st.store.LookupByID(qid); ok && d.ColdCount() > 0 {
+				ptr, hasPtr := st.store.PointerKeyFor(d)
+				_ = st.store.SetColdState(h, 0, desc.EmptyWatermarkMS, 0)
+				if hasPtr {
+					p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
+				}
+				p.maybeReleaseEmptyPointerLocked(st, h, d)
+				reconciledAny = true
+			}
+		}
+		st.mu.Unlock()
+	}
+	return reconciledAny
 }
 
 func (p *Partition) hasNoLiveColdLocked() bool {
@@ -1003,8 +1253,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	if err != nil {
 		return err
 	}
-	groupPtrs := make(map[[16]byte]map[queue.PointerKey]uint32, min(int(groupPtrsCnt), maxPreallocCap))
-	ptrGroups := make(map[queue.PointerKey]map[[16]byte]struct{})
+	decodedGroupPtrs := make([]ckptGroupPtrEntry, 0, min(int(groupPtrsCnt), maxPreallocCap))
 	for i := uint32(0); i < groupPtrsCnt; i++ {
 		if pos+16 > len(b) {
 			return fmt.Errorf("%w: short groupPtrs key", ErrCorruptCheckpoint)
@@ -1016,7 +1265,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		if err != nil {
 			return err
 		}
-		pm := make(map[queue.PointerKey]uint32, min(int(pCnt), maxPreallocCap))
+		ptrs := make([]ckptGroupPtrCount, 0, min(int(pCnt), maxPreallocCap))
 		for j := uint32(0); j < pCnt; j++ {
 			if pos+queue.PointerKeyWireLen > len(b) {
 				return fmt.Errorf("%w: short groupPtrs ptr", ErrCorruptCheckpoint)
@@ -1030,16 +1279,10 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			if cnt == 0 {
 				continue
 			}
-			pm[ptr] = cnt
-			pg := ptrGroups[ptr]
-			if pg == nil {
-				pg = make(map[[16]byte]struct{})
-				ptrGroups[ptr] = pg
-			}
-			pg[gid] = struct{}{}
+			ptrs = append(ptrs, ckptGroupPtrCount{ptr: ptr, count: cnt})
 		}
-		if len(pm) > 0 {
-			groupPtrs[gid] = pm
+		if len(ptrs) > 0 {
+			decodedGroupPtrs = append(decodedGroupPtrs, ckptGroupPtrEntry{gid: gid, ptrs: ptrs})
 		}
 	}
 
@@ -1216,15 +1459,25 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		}
 	}()
 
+	hasShadowItemCancels := false
+	for _, ic := range itemCancels {
+		if ic.shadowOnly {
+			hasShadowItemCancels = true
+			break
+		}
+	}
+	hasRestoredColdCancels := len(groupCancels) > 0 || len(bulkCancels) > 0 || len(pointerCancels) > 0 || hasShadowItemCancels
+
 	p.tracker.mu.Lock()
 	p.tracker.itemCancels = itemCancels
 	clear(p.tracker.coldAckTombstones)
 	p.tracker.groupCancels = groupCancels
 	p.tracker.bulkCancels = bulkCancels
 	p.tracker.pointerCancels = pointerCancels
-	p.tracker.groupPtrs = groupPtrs
-	p.tracker.ptrGroups = ptrGroups
+	clear(p.tracker.groupPtrs)
+	clear(p.tracker.ptrGroups)
 	clear(p.tracker.scopePtrs)
+	clear(p.tracker.dirtyColdCancelQIDs)
 	clear(p.tracker.scopePriorities)
 	clear(p.tracker.pointerPriorities)
 	clear(p.tracker.scopePauses)
@@ -1237,10 +1490,17 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	for _, sp := range scopePauses {
 		p.tracker.scopePauses[sp.k] = sp.v
 	}
+	p.tracker.refreshAtomicFlagsLocked()
 	p.tracker.mu.Unlock()
 
+	ptrToQID := make(map[queue.PointerKey]uint64, len(descs))
 	spilledAny := false
 	for _, cd := range descs {
+		if cd.qid == 0 || desc.QueueIDSeqNum(cd.qid) == 0 || desc.QueueIDStripe(cd.qid) != cd.ptr.StripeIndex() {
+			return fmt.Errorf("%w: invalid descriptor queue id %d for stripe %d", ErrCorruptCheckpoint, cd.qid, cd.ptr.StripeIndex())
+		}
+		packedQID := packQID(int(cd.ptr.StripeIndex()), cd.qid)
+		ptrToQID[cd.ptr] = packedQID
 		st := &p.stripes[cd.ptr.StripeIndex()]
 		st.mu.Lock()
 		h, d, err := st.store.Create(cd.ptr, cd.qid)
@@ -1280,7 +1540,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 				st.mu.Unlock()
 				return perr
 			}
-			p.itemPtrHint.Set(item.ItemKey, cd.ptr)
+			p.itemPtrHint.Set(item.ItemKey, packedQID)
 		}
 		st.store.TouchLRU(h)
 		st.mu.Unlock()
@@ -1318,7 +1578,22 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			st.mu.Unlock()
 		}
 		_ = d
-		p.tracker.noteScopePointer(cd.ptr)
+		p.tracker.noteScopePointer(packedQID, cd.ptr.Scope.L4)
+		if hasRestoredColdCancels && (cd.coldCount > 0 || len(spilled) > 0) && !queue.IsFinalizePointer(cd.ptr) {
+			p.tracker.markDirtyColdCancelQID(packedQID)
+		}
+	}
+
+	if len(decodedGroupPtrs) > 0 {
+		p.tracker.mu.Lock()
+		for _, gp := range decodedGroupPtrs {
+			for _, pc := range gp.ptrs {
+				if packedQID, ok := ptrToQID[pc.ptr]; ok {
+					p.tracker.setGroupPtrCountLocked(gp.gid, packedQID, pc.count)
+				}
+			}
+		}
+		p.tracker.mu.Unlock()
 	}
 
 	for _, ip := range inProgs {
@@ -1353,7 +1628,12 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			}
 		}
 		p.inProg.Put(e)
-		p.tracker.noteScopePointer(e.Pointer)
+		if e.QueueID != 0 {
+			if desc.QueueIDSeqNum(e.QueueID) == 0 || desc.QueueIDStripe(e.QueueID) != e.Pointer.StripeIndex() {
+				return fmt.Errorf("%w: invalid inprog queue id %d for stripe %d", ErrCorruptCheckpoint, e.QueueID, e.Pointer.StripeIndex())
+			}
+			p.tracker.noteScopePointer(packQID(int(e.Pointer.StripeIndex()), e.QueueID), e.Pointer.Scope.L4)
+		}
 
 		st := &p.stripes[e.Pointer.StripeIndex()]
 		st.mu.Lock()
@@ -1558,14 +1838,25 @@ func (p *Partition) captureCheckpointSnapshotLocked(
 		}
 	}
 	if len(p.tracker.groupPtrs) > 0 {
+		qidToPtr := make(map[uint64]queue.PointerKey, len(snap.descs))
+		for i := range snap.descs {
+			ds := &snap.descs[i]
+			qidToPtr[ds.qid] = ds.ptr
+		}
 		snap.groupPtrs = make([]ckptGroupPtrEntry, 0, len(p.tracker.groupPtrs))
-		for gid, pm := range p.tracker.groupPtrs {
-			if len(pm) == 0 {
+		for gid, ent := range p.tracker.groupPtrs {
+			if ent.firstCount == 0 {
 				continue
 			}
-			ptrs := make([]ckptGroupPtrCount, 0, len(pm))
-			for ptr, cnt := range pm {
-				if cnt > 0 {
+			ptrs := make([]ckptGroupPtrCount, 0, 1+len(ent.overflow))
+			if ptr, ok := qidToPtr[ent.firstQID]; ok {
+				ptrs = append(ptrs, ckptGroupPtrCount{ptr: ptr, count: ent.firstCount})
+			}
+			for qid, cnt := range ent.overflow {
+				if cnt == 0 {
+					continue
+				}
+				if ptr, ok := qidToPtr[qid]; ok {
 					ptrs = append(ptrs, ckptGroupPtrCount{ptr: ptr, count: cnt})
 				}
 			}

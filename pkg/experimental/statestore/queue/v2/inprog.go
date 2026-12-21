@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"math"
 	"slices"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -96,6 +97,7 @@ type inProgStore struct {
 	byPtr   map[queue.PointerKey]map[queue.ItemKey]*inProgNode
 	byGroup map[[16]byte]map[queue.ItemKey]*inProgNode
 	expHeap inProgExpiryHeap
+	count   atomic.Int64
 }
 
 func newInProgStore() *inProgStore {
@@ -107,13 +109,13 @@ func newInProgStore() *inProgStore {
 }
 
 func (s *inProgStore) Len() int {
-	s.mu.Lock()
-	n := len(s.byID)
-	s.mu.Unlock()
-	return n
+	return int(s.count.Load())
 }
 
 func (s *inProgStore) Contains(key queue.ItemKey) bool {
+	if s.count.Load() == 0 {
+		return false
+	}
 	s.mu.Lock()
 	_, ok := s.byID[key]
 	s.mu.Unlock()
@@ -121,6 +123,9 @@ func (s *inProgStore) Contains(key queue.ItemKey) bool {
 }
 
 func (s *inProgStore) Get(key queue.ItemKey) (InProgEntry, bool) {
+	if s.count.Load() == 0 {
+		return InProgEntry{}, false
+	}
 	s.mu.Lock()
 	n, ok := s.byID[key]
 	if !ok {
@@ -213,10 +218,31 @@ func (s *inProgStore) RemoveByPointer(ptr queue.PointerKey) []InProgEntry {
 }
 
 func (s *inProgStore) CountByPointer(ptr queue.PointerKey) int {
+	if s.count.Load() == 0 {
+		return 0
+	}
 	s.mu.Lock()
 	n := len(s.byPtr[ptr])
 	s.mu.Unlock()
 	return n
+}
+
+func (s *inProgStore) CopyKeysByPointer(ptr queue.PointerKey, dst map[queue.ItemKey]struct{}) map[queue.ItemKey]struct{} {
+	if s.count.Load() == 0 {
+		return dst
+	}
+	s.mu.Lock()
+	pm := s.byPtr[ptr]
+	if len(pm) > 0 {
+		if dst == nil {
+			dst = make(map[queue.ItemKey]struct{}, len(pm))
+		}
+		for k := range pm {
+			dst[k] = struct{}{}
+		}
+	}
+	s.mu.Unlock()
+	return dst
 }
 
 func (s *inProgStore) Put(e InProgEntry) (prev InProgEntry, replaced bool) {
@@ -226,7 +252,7 @@ func (s *inProgStore) Put(e InProgEntry) (prev InProgEntry, replaced bool) {
 	if old, ok := s.byID[e.ItemKey]; ok {
 		prev = old.entry
 		replaced = true
-		s.deleteNodeLocked(old)
+		s.unlinkNodeLocked(old)
 	}
 	n := &inProgNode{entry: e, heapIdx: -1}
 	s.byID[e.ItemKey] = n
@@ -245,6 +271,7 @@ func (s *inProgStore) Put(e InProgEntry) (prev InProgEntry, replaced bool) {
 		gm[e.ItemKey] = n
 	}
 	heap.Push(&s.expHeap, n)
+	s.count.Store(int64(len(s.byID)))
 	return prev, replaced
 }
 
@@ -433,10 +460,11 @@ func (s *inProgStore) Clear() []InProgEntry {
 	clear(s.byPtr)
 	clear(s.byGroup)
 	s.expHeap = nil
+	s.count.Store(0)
 	return out
 }
 
-func (s *inProgStore) deleteNodeLocked(n *inProgNode) {
+func (s *inProgStore) unlinkNodeLocked(n *inProgNode) {
 	delete(s.byID, n.entry.ItemKey)
 	if pm := s.byPtr[n.entry.Pointer]; pm != nil {
 		delete(pm, n.entry.ItemKey)
@@ -455,4 +483,9 @@ func (s *inProgStore) deleteNodeLocked(n *inProgNode) {
 	if n.heapIdx >= 0 && n.heapIdx < len(s.expHeap) {
 		heap.Remove(&s.expHeap, n.heapIdx)
 	}
+}
+
+func (s *inProgStore) deleteNodeLocked(n *inProgNode) {
+	s.unlinkNodeLocked(n)
+	s.count.Store(int64(len(s.byID)))
 }
