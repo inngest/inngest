@@ -272,8 +272,8 @@ serve = { port = 8080, path = "/api/inngest" }
 # Optional.  Environment secrets the app gets, such as a database URL or an
 # API key.  Each one is set as an environment variable with the same name when
 # an instance starts, so it never has to be in the image.  Create them in the
-# Inngest dashboard under Keys, Secrets.  A deploy fails when the environment
-# has no secret with a listed name.
+# Inngest dashboard under Compute, Secrets.  A deploy fails when the
+# environment has no secret with a listed name.
 # secrets = ["DATABASE_URL", "STRIPE_API_KEY"]
 
 # Optional.  A description of the app.
