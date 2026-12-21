@@ -310,6 +310,7 @@ func TestDynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 	require.NotNil(t, node.ReadyHubBudget())
 	require.Equal(t, 4, node.ReadyHubBudget().Stats().RegisteredHubs)
 	require.Equal(t, int64(100), node.ReadyHubBudget().EffectiveFloor())
+	require.Equal(t, int64(80), node.ReadyHubBudget().MaxEntriesPerL1())
 	for _, sid := range []uint32{1, 2, 3, 4, 101, 102, 103, 104} {
 		require.Equal(t, 1<<20, node.Replica(sid).Tail().MaxBytes())
 	}
@@ -683,37 +684,64 @@ func TestRebalanceTightensReadyHubL1BeforeGlobalCap(t *testing.T) {
 	}
 	require.Equal(t, whaleInitial+smallInitial, hub1.Len())
 
-	// Mount Shard 2 -> triggers elastic budget registration which reclaims
-	// Shard 2's guaranteed floor (40 / 2 = 20) from Shard 1 while preserving
-	// configured per-scope (30) and per-L1 (24) bounds. Shard 2 starts fenced
-	// so its idle SyncReady(nil) leaves those 20 reclaimed credits free in the
-	// shared budget until Shard 2 opens and admits work.
+	// Mount Shard 2 (idle): strictly lazy floors perform zero eager eviction
+	// from Shard 1 while Shard 2 has 0 entries.
 	require.NoError(t, node.ReconcileTable(ctx, buildTable(2, []uint32{201, 202})))
+	rep2 := node.Replica(202)
+	require.NotNil(t, rep2)
+	rep2.OnReportAckTagged(1, 1, nowMono, 30*time.Second, nowMS)
+	require.True(t, rep2.IsOpen())
+	qs2 := node.QueueShard(202)
+	require.NotNil(t, qs2)
+	hub2 := qs2.ReadyHub()
+	require.NotNil(t, hub2)
+	queueWaitUntil(t, 5*time.Second, nil, func() bool {
+		return !qs2.IsFenced() && !hub2.IsResyncing()
+	}, "shard 202 ReadyHub resync")
+
 	require.Equal(t, 40, hub1.MaxEntries())
 	require.Equal(t, 30, hub1.MaxEntriesPerScope())
 	require.Equal(t, 24, hub1.MaxEntriesPerL1())
-	require.Equal(t, 20, hub1.Len())
-	require.Equal(t, int64(20), hub1.BudgetGranted())
-	require.Equal(t, int64(20), node.ReadyHubBudget().Stats().FreeEntries)
-	hub2 := node.QueueShard(202).ReadyHub()
-	require.NotNil(t, hub2)
+	require.Equal(t, 32, hub1.Len(), "mounting an idle shard must not eagerly evict busy shard entries")
+	require.Zero(t, hub2.BudgetGranted(), "idle newly mounted shard must not hoard credits")
+
+	// When a third tenant activates on Shard 2, Shard 2 reclaims its guaranteed
+	// floor (40 / 2 = 20) from Shard 1 (while node-wide MaxEntriesPerL1 = 24
+	// remains enforced across both shards).
+	var tenant3L1 [16]byte
+	tenant3L1[15] = 3
+	hub2.OnPointerReady(makePtr(tenant3L1, 2, 500), nowMS, 1)
+	require.Eventually(t, func() bool {
+		return hub2.BudgetGranted() >= 20
+	}, 2*time.Second, time.Millisecond)
 	for i := 0; i < 20; i++ {
-		hub2.OnPointerReady(makePtr(smallL1, 2, uint64(500+i)), nowMS+int64(i), 1)
+		hub2.OnPointerReady(makePtr(tenant3L1, 2, uint64(500+i)), nowMS+int64(i), 1)
 	}
 	require.Equal(t, 20, hub2.Len())
+	require.Equal(t, 20, hub1.Len())
+	require.Equal(t, int64(20), hub1.BudgetGranted())
 	require.Equal(t, int64(20), hub2.BudgetGranted())
 	require.NoError(t, hub1.VerifyInvariants())
 	require.NoError(t, hub2.VerifyInvariants())
 
-	// Drain Shard 1's ReadyHub and verify credits return cleanly to the budget.
-	drained := 0
+	// Drain Shard 1's ReadyHub and confirm tenant-aware reclamation trimmed
+	// Whale from 24 to 12 while preserving all 8 of Small's newer entries.
+	var whaleSurvived, smallSurvived int
 	for {
 		ptr, _, _, _, ok := hub1.SelectNext(nowMS+10_000, 0)
 		if !ok {
 			break
 		}
-		drained++
+		switch ptr.Scope.L1 {
+		case whaleL1:
+			whaleSurvived++
+		case smallL1:
+			smallSurvived++
+		default:
+			t.Fatalf("unexpected L1 tenant %x in ReadyHub", ptr.Scope.L1)
+		}
 		hub1.OnPointerEmpty(ptr)
 	}
-	require.Equal(t, 20, drained)
+	require.Equal(t, 12, whaleSurvived, "whale tenant must be reclaimed first (24 -> 12)")
+	require.Equal(t, smallInitial, smallSurvived, "small tenant's newer entries must survive elastic reclamation")
 }

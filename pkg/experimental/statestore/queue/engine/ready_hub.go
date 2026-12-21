@@ -690,6 +690,8 @@ type ReadyHub struct {
 	budget           ReadyHubBudget // guarded by mu
 	budgetGranted    atomic.Int64   // written under mu, read lock-free by budget
 	budgetNeedsFloor atomic.Bool    // written under mu, read lock-free by reclaimer
+	budgetNeedsFair  atomic.Bool    // written under mu, read lock-free by reclaimer
+	budgetActive     atomic.Bool    // written under mu; mirrors membership in eb.activeHubs
 	entryCount       atomic.Int64   // mirrors len(ready), written under mu, read lock-free
 
 	resyncing  atomic.Bool
@@ -703,6 +705,8 @@ type ReadyHub struct {
 	scopeDeferredMax  map[[16]byte]*scopeDeferredMaxHeap
 	scopeTotalCount   map[[16]byte]int
 	l1TotalCount      map[l1GroupKey]int
+	l1CountNodes      map[l1GroupKey]*l1CountEntry        // O(1) lookup into l1CountHeap
+	l1CountHeap       l1CountMaxHeap                      // O(1) heaviest L1 tenant peek for reclamation
 	l1SelectableMax   map[l1GroupKey]*l1SelectableMaxHeap // maintained lazily only when maxEntriesPerL1 > 0
 	l1DeferredMax     map[l1GroupKey]*l1DeferredMaxHeap   // maintained lazily only when maxEntriesPerL1 > 0
 	l1Groups          map[l1GroupKey]*l1ReadyGroup
@@ -866,6 +870,7 @@ func NewReadyHubWithOptions(opts ReadyHubOptions) *ReadyHub {
 		scopeDeferredMax:         make(map[[16]byte]*scopeDeferredMaxHeap),
 		scopeTotalCount:          make(map[[16]byte]int),
 		l1TotalCount:             make(map[l1GroupKey]int),
+		l1CountNodes:             make(map[l1GroupKey]*l1CountEntry),
 		l1Groups:                 make(map[l1GroupKey]*l1ReadyGroup),
 		l2Groups:                 make(map[l2GroupKey]*l2ReadyGroup),
 		l3Groups:                 make(map[l3GroupKey]*l3ReadyGroup),
@@ -958,6 +963,141 @@ func (h *ReadyHub) BudgetGranted() int64 {
 	return h.budgetGranted.Load()
 }
 
+type l1CountEntry struct {
+	key   l1GroupKey
+	count int
+	idx   int
+}
+
+type l1CountMaxHeap []*l1CountEntry
+
+func (h *l1CountMaxHeap) push(e *l1CountEntry) {
+	e.idx = len(*h)
+	*h = append(*h, e)
+	h.up(e.idx)
+}
+
+func (h *l1CountMaxHeap) fix(e *l1CountEntry) {
+	if e.idx < 0 || e.idx >= len(*h) {
+		return
+	}
+	if !h.down(e.idx, len(*h)) {
+		h.up(e.idx)
+	}
+}
+
+func (h *l1CountMaxHeap) remove(e *l1CountEntry) {
+	i := e.idx
+	if i < 0 || i >= len(*h) {
+		return
+	}
+	n := len(*h) - 1
+	if i != n {
+		(*h)[i] = (*h)[n]
+		(*h)[i].idx = i
+	}
+	(*h)[n] = nil
+	*h = (*h)[:n]
+	e.idx = -1
+	if i < n {
+		if !h.down(i, n) {
+			h.up(i)
+		}
+	}
+}
+
+func (h *l1CountMaxHeap) up(j int) {
+	s := *h
+	for {
+		i := (j - 1) / 2
+		if i == j || s[j].count <= s[i].count {
+			break
+		}
+		s[i], s[j] = s[j], s[i]
+		s[i].idx = i
+		s[j].idx = j
+		j = i
+	}
+}
+
+func (h *l1CountMaxHeap) down(i0, n int) bool {
+	s := *h
+	i := i0
+	for {
+		j1 := 2*i + 1
+		if j1 >= n || j1 < 0 {
+			break
+		}
+		j := j1
+		if j2 := j1 + 1; j2 < n && s[j2].count > s[j1].count {
+			j = j2
+		}
+		if s[j].count <= s[i].count {
+			break
+		}
+		s[i], s[j] = s[j], s[i]
+		s[i].idx = i
+		s[j].idx = j
+		i = j
+	}
+	return i > i0
+}
+
+func (h *ReadyHub) incL1CountLocked(k1 l1GroupKey) {
+	n := h.l1TotalCount[k1] + 1
+	h.l1TotalCount[k1] = n
+	if node := h.l1CountNodes[k1]; node != nil {
+		node.count = n
+		h.l1CountHeap.fix(node)
+		return
+	}
+	node := &l1CountEntry{key: k1, count: n, idx: -1}
+	h.l1CountNodes[k1] = node
+	h.l1CountHeap.push(node)
+}
+
+func (h *ReadyHub) decL1CountLocked(k1 l1GroupKey) {
+	n := h.l1TotalCount[k1] - 1
+	if n <= 0 {
+		delete(h.l1TotalCount, k1)
+		if node := h.l1CountNodes[k1]; node != nil {
+			h.l1CountHeap.remove(node)
+			delete(h.l1CountNodes, k1)
+		}
+		return
+	}
+	h.l1TotalCount[k1] = n
+	if node := h.l1CountNodes[k1]; node != nil {
+		node.count = n
+		h.l1CountHeap.fix(node)
+	}
+}
+
+func (h *ReadyHub) syncBudgetActiveLocked() {
+	eb, ok := h.budget.(*ElasticReadyHubBudget)
+	if !ok || eb.totalEntries <= 0 {
+		return
+	}
+	wantActive := h.budgetGranted.Load() > 0 || h.budgetNeedsFloor.Load() || h.budgetNeedsFair.Load()
+	if wantActive {
+		if h.budgetActive.CompareAndSwap(false, true) {
+			eb.activeHubs.Add(1)
+		}
+	} else {
+		if h.budgetActive.CompareAndSwap(true, false) {
+			eb.activeHubs.Add(-1)
+		}
+	}
+}
+
+func (h *ReadyHub) clearBudgetActiveLocked() {
+	if h.budgetActive.CompareAndSwap(true, false) {
+		if eb, ok := h.budget.(*ElasticReadyHubBudget); ok {
+			eb.activeHubs.Add(-1)
+		}
+	}
+}
+
 func (h *ReadyHub) markNeedsFloorLocked(eb *ElasticReadyHubBudget) {
 	if eb == nil {
 		return
@@ -965,6 +1105,7 @@ func (h *ReadyHub) markNeedsFloorLocked(eb *ElasticReadyHubBudget) {
 	if h.budgetNeedsFloor.CompareAndSwap(false, true) {
 		eb.floorNeedCount.Add(1)
 	}
+	h.syncBudgetActiveLocked()
 }
 
 func (h *ReadyHub) clearNeedsFloorLocked() {
@@ -973,6 +1114,7 @@ func (h *ReadyHub) clearNeedsFloorLocked() {
 			eb.floorNeedCount.Add(-1)
 		}
 	}
+	h.syncBudgetActiveLocked()
 }
 
 func (h *ReadyHub) clearNeedsFloorIfSatisfied(eb *ElasticReadyHubBudget, floor int64) {
@@ -981,6 +1123,72 @@ func (h *ReadyHub) clearNeedsFloorIfSatisfied(eb *ElasticReadyHubBudget, floor i
 		h.clearNeedsFloorLocked()
 	}
 	h.mu.Unlock()
+}
+
+func (h *ReadyHub) markNeedsFairLocked(eb *ElasticReadyHubBudget) {
+	if eb == nil {
+		return
+	}
+	if h.budgetNeedsFair.CompareAndSwap(false, true) {
+		eb.fairNeedCount.Add(1)
+	}
+	h.syncBudgetActiveLocked()
+}
+
+func (h *ReadyHub) clearNeedsFairLocked() {
+	if h.budgetNeedsFair.CompareAndSwap(true, false) {
+		if eb, ok := h.budget.(*ElasticReadyHubBudget); ok {
+			eb.fairNeedCount.Add(-1)
+		}
+	}
+	h.syncBudgetActiveLocked()
+}
+
+func (h *ReadyHub) clearNeedsFairIfSatisfied(eb *ElasticReadyHubBudget, fair int64) {
+	h.mu.Lock()
+	if h.budget == eb && h.budgetGranted.Load() >= fair {
+		h.clearNeedsFairLocked()
+	}
+	h.mu.Unlock()
+}
+
+func (h *ReadyHub) clearNeedsFairIfSatisfiedOrHasHeadroom(eb *ElasticReadyHubBudget, fair int64) {
+	h.mu.Lock()
+	if h.budget == eb {
+		granted := h.budgetGranted.Load()
+		if granted >= fair || int64(len(h.ready)) < granted || (h.maxEntries.Load() > 0 && granted >= h.maxEntries.Load()) {
+			h.clearNeedsFairLocked()
+		}
+	}
+	h.mu.Unlock()
+}
+
+func (h *ReadyHub) releaseAllNodeL1Locked() {
+	eb, ok := h.budget.(*ElasticReadyHubBudget)
+	if !ok || eb.maxEntriesPerL1 <= 0 {
+		return
+	}
+	for k1, cnt := range h.l1TotalCount {
+		if cnt > 0 {
+			eb.releaseL1(k1, int64(cnt))
+		}
+	}
+}
+
+func (h *ReadyHub) enableL1HeapsLocked() {
+	if h.l1SelectableMax != nil {
+		return
+	}
+	h.l1SelectableMax = make(map[l1GroupKey]*l1SelectableMaxHeap, len(h.l1Groups))
+	h.l1DeferredMax = make(map[l1GroupKey]*l1DeferredMaxHeap)
+	for _, e := range h.ready {
+		k1 := effectiveL1Key(e.ptr.Scope)
+		if e.isSelectable() {
+			h.pushL1SelectableMaxLocked(k1, e)
+		} else if _, isDef := h.deferred[e.ptr]; isDef {
+			h.pushL1DeferredMaxLocked(k1, e)
+		}
+	}
 }
 
 func (h *ReadyHub) attachBudget(b ReadyHubBudget, initialGrant int64, credited *int64) bool {
@@ -997,13 +1205,31 @@ func (h *ReadyHub) attachBudget(b ReadyHubBudget, initialGrant int64, credited *
 	var oldDrained int64
 	if h.budget != nil {
 		h.clearNeedsFloorLocked()
+		h.clearNeedsFairLocked()
+		h.clearBudgetActiveLocked()
+		h.releaseAllNodeL1Locked()
 		oldB = h.budget
 		oldDrained = h.budgetGranted.Swap(0)
 		h.budget = nil
 	}
-	h.budget = b
+
+	eb, isElastic := b.(*ElasticReadyHubBudget)
 	total := b.TotalEntries()
 	accept := int64(0)
+	evictedAny := false
+
+	// Configure caps and trim pre-existing entries BEFORE binding h.budget so
+	// eviction does not prematurely release un-acquired node-wide L1 counts.
+	if isElastic && eb.maxEntriesPerL1 > 0 {
+		prevL1 := h.maxEntriesPerL1.Load()
+		if prevL1 == 0 || prevL1 > eb.maxEntriesPerL1 {
+			h.maxEntriesPerL1.Store(eb.maxEntriesPerL1)
+		}
+		if prevL1 == 0 {
+			h.enableL1HeapsLocked()
+		}
+	}
+
 	if total > 0 {
 		curMax := h.maxEntries.Load()
 		if curMax == 0 || curMax > total {
@@ -1017,14 +1243,6 @@ func (h *ReadyHub) attachBudget(b ReadyHubBudget, initialGrant int64, credited *
 		if curMax > 0 && accept > curMax {
 			accept = curMax
 		}
-		h.budgetGranted.Store(accept)
-		if eb, ok := b.(*ElasticReadyHubBudget); ok && accept > 0 {
-			eb.inFlightReclaim.Add(-accept)
-		}
-		if credited != nil {
-			*credited = accept
-		}
-		evictedAny := false
 		for int64(len(h.ready)) > accept {
 			var victim *readyEntry
 			if len(h.deferredMaxHeap) > 0 {
@@ -1038,17 +1256,57 @@ func (h *ReadyHub) attachBudget(b ReadyHubBudget, initialGrant int64, credited *
 			h.evictCapVictimLocked(victim)
 			evictedAny = true
 		}
-		if evictedAny {
-			h.externalGen.Add(1)
-			if !h.closed.Load() && !h.resyncing.Load() {
-				h.wakeOneLocked()
+	}
+
+	// Acquire node-wide L1 counts for any surviving pre-existing entries,
+	// evicting excess per-L1 entries on h if another shard already holds the L1 cap.
+	if isElastic && eb.maxEntriesPerL1 > 0 && len(h.ready) > 0 {
+		for k1, count := range h.l1TotalCount {
+			acquired := 0
+			for acquired < count {
+				if eb.tryAcquireL1(k1) {
+					acquired++
+				} else {
+					break
+				}
 			}
-			for rotCap := h.rotationQueueCap(); h.rotLen > rotCap && h.rotTail != nil; {
-				h.removeFromRotationQueueLocked(h.rotTail)
+			for h.l1TotalCount[k1] > acquired {
+				var victim *readyEntry
+				if ld := h.l1DeferredMax[k1]; ld != nil && len(*ld) > 0 {
+					victim = (*ld)[0]
+				} else if ls := h.l1SelectableMax[k1]; ls != nil && len(*ls) > 0 {
+					victim = (*ls)[0]
+				}
+				if victim == nil {
+					break
+				}
+				h.evictCapVictimLocked(victim)
+				evictedAny = true
 			}
 		}
+	}
+
+	h.budget = b
+	if total > 0 {
+		h.budgetGranted.Store(accept)
+		if isElastic && accept > 0 {
+			eb.inFlightReclaim.Add(-accept)
+		}
+		if credited != nil {
+			*credited = accept
+		}
+		h.syncBudgetActiveLocked()
 	} else {
 		h.budgetGranted.Store(0)
+	}
+	if evictedAny {
+		h.externalGen.Add(1)
+		if !h.closed.Load() && !h.resyncing.Load() {
+			h.wakeOneLocked()
+		}
+		for rotCap := h.rotationQueueCap(); h.rotLen > rotCap && h.rotTail != nil; {
+			h.removeFromRotationQueueLocked(h.rotTail)
+		}
 	}
 	if oldB != nil {
 		defer func() {
@@ -1069,6 +1327,9 @@ func (h *ReadyHub) detachBudget(b ReadyHubBudget) int64 {
 		return 0
 	}
 	h.clearNeedsFloorLocked()
+	h.clearNeedsFairLocked()
+	h.clearBudgetActiveLocked()
+	h.releaseAllNodeL1Locked()
 	drained := h.budgetGranted.Swap(0)
 	h.budget = nil
 	return drained
@@ -1088,6 +1349,7 @@ func (h *ReadyHub) grantBudgetCredits(eb *ElasticReadyHubBudget, n int64, credit
 	if maxG := h.maxEntries.Load(); maxG > 0 {
 		if cur >= maxG {
 			h.clearNeedsFloorLocked()
+			h.clearNeedsFairLocked()
 			return 0
 		}
 		if cur+accept > maxG {
@@ -1103,14 +1365,97 @@ func (h *ReadyHub) grantBudgetCredits(eb *ElasticReadyHubBudget, n int64, credit
 		*credited = accept
 	}
 	floor := eb.EffectiveFloor()
-	if newGranted >= floor || (h.maxEntries.Load() > 0 && newGranted >= h.maxEntries.Load()) {
+	fair := eb.FairShare()
+	maxG := h.maxEntries.Load()
+	if newGranted >= floor || (maxG > 0 && newGranted >= maxG) {
 		h.clearNeedsFloorLocked()
 	}
+	if newGranted >= fair || (maxG > 0 && newGranted >= maxG) {
+		h.clearNeedsFairLocked()
+	}
+	h.syncBudgetActiveLocked()
 	if h.overflowed.Load() && !h.resyncing.Load() {
 		h.externalGen.Add(1)
 		h.wakeOneLocked()
 	}
 	return accept
+}
+
+func latestChildOf[C tierChild](g *tierGroup[C]) (C, bool) {
+	if g.tree != nil {
+		return g.tree.max()
+	}
+	if len(g.small) > 0 {
+		return g.small[len(g.small)-1], true
+	}
+	if g.hasSolo {
+		return g.solo, true
+	}
+	var zero C
+	return zero, false
+}
+
+func latestEntryForL1Group(l1g *l1ReadyGroup) *readyEntry {
+	if l1g == nil {
+		return nil
+	}
+	l2g, ok := latestChildOf(&l1g.tierGroup)
+	if !ok || l2g == nil {
+		return nil
+	}
+	l3g, ok := latestChildOf(&l2g.tierGroup)
+	if !ok || l3g == nil {
+		return nil
+	}
+	l4g, ok := latestChildOf(&l3g.tierGroup)
+	if !ok || l4g == nil {
+		return nil
+	}
+	return l4g.latestEntry()
+}
+
+func (h *ReadyHub) pickReclaimVictimLocked() *readyEntry {
+	// Fast path for single-tenant hubs: O(1) global deferred-before-selectable.
+	if len(h.l1CountHeap) <= 1 {
+		if len(h.deferredMaxHeap) > 0 {
+			return h.deferredMaxHeap[0]
+		}
+		if len(h.selectableMaxHeap) > 0 {
+			return h.selectableMaxHeap[0]
+		}
+		return nil
+	}
+
+	// Multi-tenant O(1) peek of the heaviest local L1 tenant via l1CountHeap[0].
+	heavyK1 := h.l1CountHeap[0].key
+	if h.l1CapEnabledLocked() {
+		if ld := h.l1DeferredMax[heavyK1]; ld != nil && len(*ld) > 0 {
+			return (*ld)[0]
+		}
+		if ls := h.l1SelectableMax[heavyK1]; ls != nil && len(*ls) > 0 {
+			return (*ls)[0]
+		}
+		if len(h.deferredMaxHeap) > 0 {
+			return h.deferredMaxHeap[0]
+		}
+		if len(h.selectableMaxHeap) > 0 {
+			return h.selectableMaxHeap[0]
+		}
+		return nil
+	}
+
+	// Without per-L1 heaps: preserve deferred-before-claimable in O(1), then
+	// target the heaviest L1 tenant's latest selectable entry in O(log N).
+	if len(h.deferredMaxHeap) > 0 {
+		return h.deferredMaxHeap[0]
+	}
+	if e := latestEntryForL1Group(h.l1Groups[heavyK1]); e != nil {
+		return e
+	}
+	if len(h.selectableMaxHeap) > 0 {
+		return h.selectableMaxHeap[0]
+	}
+	return nil
 }
 
 func (h *ReadyHub) reclaimExcessEntries(eb *ElasticReadyHubBudget, need, floor, maxEvict int64, reclaimedOut *int64) int64 {
@@ -1140,12 +1485,7 @@ func (h *ReadyHub) reclaimExcessEntries(eb *ElasticReadyHubBudget, need, floor, 
 	}
 	var evicted int64
 	for evicted < remain && len(h.ready) > 0 {
-		var victim *readyEntry
-		if len(h.deferredMaxHeap) > 0 {
-			victim = h.deferredMaxHeap[0]
-		} else if len(h.selectableMaxHeap) > 0 {
-			victim = h.selectableMaxHeap[0]
-		}
+		victim := h.pickReclaimVictimLocked()
 		if victim == nil {
 			break
 		}
@@ -1157,6 +1497,7 @@ func (h *ReadyHub) reclaimExcessEntries(eb *ElasticReadyHubBudget, need, floor, 
 		return 0
 	}
 	h.budgetGranted.Add(-reclaimed)
+	h.syncBudgetActiveLocked()
 	eb.inFlightReclaim.Add(reclaimed)
 	if reclaimedOut != nil {
 		*reclaimedOut += reclaimed
@@ -1182,9 +1523,11 @@ func (h *ReadyHub) maybeReturnBudgetCreditsLocked() {
 	used := int64(len(h.ready))
 	if maxG > 0 && granted >= maxG {
 		h.clearNeedsFloorLocked()
+		h.clearNeedsFairLocked()
 	}
 	if used == 0 && !h.overflowed.Load() {
 		h.clearNeedsFloorLocked()
+		h.clearNeedsFairLocked()
 	}
 	if granted <= 0 {
 		return
@@ -1212,6 +1555,7 @@ func (h *ReadyHub) maybeReturnBudgetCreditsLocked() {
 	}
 	if ret > 0 {
 		h.budgetGranted.Add(-ret)
+		h.syncBudgetActiveLocked()
 		h.budget.ReturnCredits(ret)
 	}
 }
@@ -1309,6 +1653,7 @@ func (h *ReadyHub) SetLimits(maxEntries, maxEntriesPerScope int) {
 	}
 	if maxEntries > 0 && h.budgetGranted.Load() >= int64(maxEntries) {
 		h.clearNeedsFloorLocked()
+		h.clearNeedsFairLocked()
 	}
 	if evictedAny || (maxEntries > 0 && h.budgetGranted.Load() > int64(maxEntries)) {
 		h.maybeReturnBudgetCreditsLocked()
@@ -1330,6 +1675,11 @@ func (h *ReadyHub) SetL1Limit(maxEntriesPerL1 int) {
 	}
 	h.mu.Lock()
 	defer h.unlockAndNotify()
+	if eb, ok := h.budget.(*ElasticReadyHubBudget); ok && eb.maxEntriesPerL1 > 0 {
+		if maxEntriesPerL1 == 0 || int64(maxEntriesPerL1) > eb.maxEntriesPerL1 {
+			maxEntriesPerL1 = int(eb.maxEntriesPerL1)
+		}
+	}
 	prev := int(h.maxEntriesPerL1.Swap(int64(maxEntriesPerL1)))
 	if maxEntriesPerL1 == 0 {
 		if prev > 0 {
@@ -1398,6 +1748,11 @@ func (h *ReadyHub) SetAllLimits(maxEntries, maxEntriesPerScope, maxEntriesPerL1 
 	}
 	h.mu.Lock()
 	defer h.unlockAndNotify()
+	if eb, ok := h.budget.(*ElasticReadyHubBudget); ok && eb.maxEntriesPerL1 > 0 {
+		if maxEntriesPerL1 == 0 || int64(maxEntriesPerL1) > eb.maxEntriesPerL1 {
+			maxEntriesPerL1 = int(eb.maxEntriesPerL1)
+		}
+	}
 	h.maxEntries.Store(int64(maxEntries))
 	h.maxEntriesPerScope.Store(int64(maxEntriesPerScope))
 	prevL1 := int(h.maxEntriesPerL1.Swap(int64(maxEntriesPerL1)))
@@ -1487,6 +1842,7 @@ func (h *ReadyHub) SetAllLimits(maxEntries, maxEntriesPerScope, maxEntriesPerL1 
 	}
 	if maxEntries > 0 && h.budgetGranted.Load() >= int64(maxEntries) {
 		h.clearNeedsFloorLocked()
+		h.clearNeedsFairLocked()
 	}
 	if evictedAny || (maxEntries > 0 && h.budgetGranted.Load() > int64(maxEntries)) {
 		h.maybeReturnBudgetCreditsLocked()
@@ -2355,7 +2711,7 @@ func (h *ReadyHub) insertReadyMapLocked(e *readyEntry) {
 	h.ready[e.ptr] = e
 	h.entryCount.Store(int64(len(h.ready)))
 	h.scopeTotalCount[e.ptr.Scope.L4]++
-	h.l1TotalCount[effectiveL1Key(e.ptr.Scope)]++
+	h.incL1CountLocked(effectiveL1Key(e.ptr.Scope))
 	if n := len(h.ready); n > h.peakReadyLen {
 		h.peakReadyLen = n
 	}
@@ -2374,6 +2730,8 @@ func (h *ReadyHub) reclaimEmptyStorageLocked() {
 	h.scopeDeferredMax = make(map[[16]byte]*scopeDeferredMaxHeap)
 	h.scopeTotalCount = make(map[[16]byte]int)
 	h.l1TotalCount = make(map[l1GroupKey]int)
+	h.l1CountNodes = make(map[l1GroupKey]*l1CountEntry)
+	h.l1CountHeap = nil
 	if h.l1CapEnabledLocked() {
 		h.l1SelectableMax = make(map[l1GroupKey]*l1SelectableMaxHeap)
 		h.l1DeferredMax = make(map[l1GroupKey]*l1DeferredMaxHeap)
@@ -2410,10 +2768,9 @@ func (h *ReadyHub) deleteEntryLocked(e *readyEntry) {
 			h.scopeTotalCount[l4] = n
 		}
 		k1 := effectiveL1Key(e.ptr.Scope)
-		if n := h.l1TotalCount[k1] - 1; n <= 0 {
-			delete(h.l1TotalCount, k1)
-		} else {
-			h.l1TotalCount[k1] = n
+		h.decL1CountLocked(k1)
+		if eb, ok := h.budget.(*ElasticReadyHubBudget); ok && eb.maxEntriesPerL1 > 0 {
+			eb.releaseL1(k1, 1)
 		}
 		if len(h.ready) == 0 {
 			h.reclaimEmptyStorageLocked()
@@ -2688,6 +3045,29 @@ func (h *ReadyHub) admitNewEntryLocked(
 	maxL1 := int(h.maxEntriesPerL1.Load())
 	atScopeCap := maxScope > 0 && h.scopeTotalCount[l4] >= maxScope
 	atL1Cap := maxL1 > 0 && h.l1TotalCount[k1] >= maxL1
+
+	var (
+		eb             *ElasticReadyHubBudget
+		hasNodeL1      bool
+		nodeL1Acquired bool
+	)
+	if b, ok := h.budget.(*ElasticReadyHubBudget); ok && b.maxEntriesPerL1 > 0 {
+		eb = b
+		hasNodeL1 = true
+		if !atL1Cap {
+			if eb.tryAcquireL1(k1) {
+				nodeL1Acquired = true
+			} else {
+				atL1Cap = true
+			}
+		}
+	}
+	releaseOnReject := func() {
+		if nodeL1Acquired {
+			eb.releaseL1(k1, 1)
+		}
+	}
+
 	atGlobalCap := maxGlobal > 0 && len(h.ready) >= maxGlobal
 	if !atGlobalCap && !atScopeCap && !atL1Cap && h.budget != nil && h.budget.TotalEntries() > 0 {
 		granted := h.budgetGranted.Load()
@@ -2701,6 +3081,10 @@ func (h *ReadyHub) admitNewEntryLocked(
 				if newGranted >= h.budget.EffectiveFloor() || (maxGlobal > 0 && newGranted >= int64(maxGlobal)) {
 					h.clearNeedsFloorLocked()
 				}
+				if eb != nil && (newGranted >= eb.FairShare() || (maxGlobal > 0 && newGranted >= int64(maxGlobal))) {
+					h.clearNeedsFairLocked()
+				}
+				h.syncBudgetActiveLocked()
 			} else {
 				atGlobalCap = true
 			}
@@ -2715,6 +3099,7 @@ func (h *ReadyHub) admitNewEntryLocked(
 			if sd != nil && len(*sd) > 0 && (*sd)[0].confirmDeadlineMS > ev.ProvisionalLeaseUntilMS {
 				l4Victim = (*sd)[0]
 			} else {
+				releaseOnReject()
 				h.markOverflowedLocked(ev.MinAtMS, true, ev.ProvisionalLeaseUntilMS)
 				return nil, false
 			}
@@ -2724,6 +3109,7 @@ func (h *ReadyHub) admitNewEntryLocked(
 			if ld != nil && len(*ld) > 0 && (*ld)[0].confirmDeadlineMS > ev.ProvisionalLeaseUntilMS {
 				l1Victim = (*ld)[0]
 			} else {
+				releaseOnReject()
 				h.markOverflowedLocked(ev.MinAtMS, true, ev.ProvisionalLeaseUntilMS)
 				return nil, false
 			}
@@ -2732,9 +3118,13 @@ func (h *ReadyHub) admitNewEntryLocked(
 			if len(h.deferredMaxHeap) > 0 && h.deferredMaxHeap[0].confirmDeadlineMS > ev.ProvisionalLeaseUntilMS {
 				globalVictim = h.deferredMaxHeap[0]
 			} else {
+				releaseOnReject()
 				h.markOverflowedLocked(ev.MinAtMS, true, ev.ProvisionalLeaseUntilMS)
 				return nil, false
 			}
+		}
+		if hasNodeL1 && !nodeL1Acquired {
+			eb.addL1(k1, 1)
 		}
 		if l4Victim != nil {
 			h.evictCapVictimLocked(l4Victim)
@@ -2768,6 +3158,7 @@ func (h *ReadyHub) admitNewEntryLocked(
 		} else if victim := h.pickSelectableVictimLocked(l4, ev.MinAtMS, rotateAdmit, cutoffMS, true); victim != nil {
 			l4Victim = victim
 		} else {
+			releaseOnReject()
 			wasOverflowed := h.overflowed.Load()
 			h.markOverflowedLocked(ev.MinAtMS, false, 0)
 			h.capRejectNotifyLocked(ev, wasOverflowed, notifyCapReject)
@@ -2780,6 +3171,7 @@ func (h *ReadyHub) admitNewEntryLocked(
 		} else if victim := h.pickL1SelectableVictimLocked(k1, ev.MinAtMS, rotateAdmit, cutoffMS); victim != nil {
 			l1Victim = victim
 		} else {
+			releaseOnReject()
 			wasOverflowed := h.overflowed.Load()
 			h.markOverflowedLocked(ev.MinAtMS, false, 0)
 			h.capRejectNotifyLocked(ev, wasOverflowed, notifyCapReject)
@@ -2792,11 +3184,16 @@ func (h *ReadyHub) admitNewEntryLocked(
 		} else if victim := h.pickSelectableVictimLocked(l4, ev.MinAtMS, rotateAdmit, cutoffMS, false); victim != nil {
 			globalVictim = victim
 		} else {
+			releaseOnReject()
 			wasOverflowed := h.overflowed.Load()
 			h.markOverflowedLocked(ev.MinAtMS, false, 0)
 			h.capRejectNotifyLocked(ev, wasOverflowed, notifyCapReject)
 			return nil, false
 		}
+	}
+
+	if hasNodeL1 && !nodeL1Acquired {
+		eb.addL1(k1, 1)
 	}
 
 	if l4Victim != nil {
@@ -3208,6 +3605,27 @@ func (h *ReadyHub) VerifyInvariants() error {
 	if len(countedPerL1) != len(h.l1TotalCount) {
 		return fmt.Errorf("readyHub: l1TotalCount len (%d) != actual L1 scopes (%d)", len(h.l1TotalCount), len(countedPerL1))
 	}
+	if len(h.l1CountNodes) != len(h.l1TotalCount) || len(h.l1CountHeap) != len(h.l1TotalCount) {
+		return fmt.Errorf("readyHub: l1CountHeap (%d) / l1CountNodes (%d) != l1TotalCount (%d)",
+			len(h.l1CountHeap), len(h.l1CountNodes), len(h.l1TotalCount))
+	}
+	for i, node := range h.l1CountHeap {
+		if node == nil || node.idx != i {
+			return fmt.Errorf("readyHub: l1CountHeap[%d] invalid idx", i)
+		}
+		if cur, ok := h.l1CountNodes[node.key]; !ok || cur != node {
+			return fmt.Errorf("readyHub: l1CountHeap[%d] missing from l1CountNodes", i)
+		}
+		if got := h.l1TotalCount[node.key]; got != node.count {
+			return fmt.Errorf("readyHub: l1CountHeap[%d].count (%d) != l1TotalCount (%d)", i, node.count, got)
+		}
+		if i > 0 {
+			parent := (i - 1) / 2
+			if h.l1CountHeap[i].count > h.l1CountHeap[parent].count {
+				return fmt.Errorf("readyHub: l1CountHeap order violated at %d > parent %d", i, parent)
+			}
+		}
+	}
 	maxL1 := int(h.maxEntriesPerL1.Load())
 	for k1, want := range countedPerL1 {
 		got, ok := h.l1TotalCount[k1]
@@ -3561,12 +3979,16 @@ func (h *ReadyHub) syncReadyBounded(
 		h.resolveScopePriority = scopeFn
 	}
 	h.clearRotationQueueLocked()
+	h.releaseAllNodeL1Locked()
 	clear(h.ready)
 	h.entryCount.Store(0)
 	clear(h.deferred)
 	clear(h.scopeDeferredMax)
 	clear(h.scopeTotalCount)
 	clear(h.l1TotalCount)
+	clear(h.l1CountNodes)
+	clear(h.l1CountHeap)
+	h.l1CountHeap = h.l1CountHeap[:0]
 	clear(h.l1SelectableMax)
 	clear(h.l1DeferredMax)
 	clear(h.l1Groups)
@@ -4986,6 +5408,9 @@ func (h *ReadyHub) Close() {
 		h.resyncDone = nil
 	}
 	h.clearNeedsFloorLocked()
+	h.clearNeedsFairLocked()
+	h.clearBudgetActiveLocked()
+	h.releaseAllNodeL1Locked()
 	b := h.budget
 	drained := h.budgetGranted.Swap(0)
 	h.budget = nil

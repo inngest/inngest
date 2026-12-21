@@ -16,13 +16,17 @@ const (
 	DefaultReadyHubBudgetChunk = 64
 	// DefaultReadyHubBudgetReclaimBatch caps how many entries a single reclaim
 	// step evicts under a borrower's ReadyHub.mu so borrower SelectNext tail
-	// latency stays low during wake-up reclamation.
+	// latency stays low during wake-up and fair-share reclamation.
 	DefaultReadyHubBudgetReclaimBatch = 64
 	// DefaultReadyHubBudgetPerHubFloor is the default guaranteed per-hub entry
 	// floor when ElasticReadyHubBudgetConfig.PerHubFloor is 0 and TotalEntries > 0.
 	// Automatically clamped to TotalEntries / registeredHubs whenever
 	// PerHubFloor * registeredHubs > TotalEntries.
 	DefaultReadyHubBudgetPerHubFloor = 256
+	// readyHubBudgetL1GCThreshold is the number of L1 counters transitioning
+	// to zero before reclaimLoop is signaled to sweep tombstoned entries from
+	// l1Counts off ReadyHub.mu.
+	readyHubBudgetL1GCThreshold = 1024
 )
 
 // ReadyHubBudget coordinates a node-wide ReadyHub entry cap across multiple
@@ -59,6 +63,9 @@ type ElasticReadyHubBudgetConfig struct {
 	// Automatically clamped to TotalEntries / numHubs when
 	// PerHubFloor * numHubs > TotalEntries.
 	PerHubFloor int
+	// MaxEntriesPerL1 caps total ready+deferred entries per L1 tenant across
+	// ALL registered hubs on the node (0 = unbounded at node level).
+	MaxEntriesPerL1 int
 	// ChunkSize is the lock-free borrow/return credit chunk size
 	// (default DefaultReadyHubBudgetChunk = 64).
 	ChunkSize int
@@ -76,6 +83,7 @@ type ReadyHubBudgetStats struct {
 	FreeEntries      int64
 	RegisteredHubs   int
 	EffectiveFloor   int64
+	FairShare        int64
 	Reclaims         uint64
 	ReclaimedEntries uint64
 	BorrowHits       uint64
@@ -83,32 +91,43 @@ type ReadyHubBudgetStats struct {
 }
 
 // ElasticReadyHubBudget manages a node-wide ReadyHub entry budget with a small
-// guaranteed floor per registered shard, lock-free chunked elastic borrowing of
-// idle capacity, zero hoarding by idle shards, and bounded-batch reclamation
-// when newly mounted or waking shards require their guaranteed floor.
+// guaranteed floor per active shard, lock-free chunked elastic borrowing of
+// idle capacity, zero hoarding by idle shards, fair-share reclamation among
+// multiple active hubs, optional node-wide per-L1 tenant caps, and bounded-batch
+// reclamation.
 //
 // Lock ordering:
 //   - Hot path under ReadyHub.mu (lockrank.QueueReady) uses pure atomics and
-//     never acquires ElasticReadyHubBudget.mu.
+//     sync.Map and never acquires ElasticReadyHubBudget.mu.
 //   - Cold/reclaim paths acquire ElasticReadyHubBudget.mu
 //     (lockrank.QueueReadyBudget, strictly above QueueReady) only to snapshot
 //     or mutate the hub registry, and release it before invoking any ReadyHub
 //     method.
 type ElasticReadyHubBudget struct {
-	totalEntries int64
-	configFloor  int64
-	chunkSize    int64
-	reclaimBatch int64
+	totalEntries    int64
+	configFloor     int64
+	maxEntriesPerL1 int64
+	chunkSize       int64
+	reclaimBatch    int64
 
 	free            atomic.Int64
 	effectiveFloor  atomic.Int64
+	activeHubs      atomic.Int64
 	floorNeedCount  atomic.Int64
+	fairNeedCount   atomic.Int64
 	inFlightReclaim atomic.Int64
+	zeroL1Count     atomic.Int64
 
 	borrowHits       atomic.Uint64
 	borrowMisses     atomic.Uint64
 	reclaims         atomic.Uint64
 	reclaimedEntries atomic.Uint64
+
+	// l1Counts maps l1GroupKey -> *atomic.Int64 tracking total resident entries
+	// per L1 tenant across all registered hubs (lock-free under QueueReady).
+	// Lazy cleanup tombstones zero counters via CAS(0, -1) before CompareAndDelete
+	// to avoid split-counter ABA races.
+	l1Counts sync.Map
 
 	mu   lockrank.Mutex[lockrank.QueueReadyBudget]
 	hubs map[*ReadyHub]struct{}
@@ -123,7 +142,7 @@ var _ ReadyHubBudget = (*ElasticReadyHubBudget)(nil)
 
 // NewElasticReadyHubBudget constructs a node-wide elastic ReadyHub entry budget.
 // Call Close when shutting down the owning Node (or test) to stop the
-// background floor-reclamation goroutine cleanly.
+// background floor/fair-share reclamation goroutine cleanly.
 func NewElasticReadyHubBudget(cfg ElasticReadyHubBudgetConfig) *ElasticReadyHubBudget {
 	total := max(int64(0), int64(cfg.TotalEntries))
 	chunk := int64(cfg.ChunkSize)
@@ -147,17 +166,24 @@ func NewElasticReadyHubBudget(cfg ElasticReadyHubBudgetConfig) *ElasticReadyHubB
 	if total > 0 && cfgFloor > total {
 		cfgFloor = total
 	}
+	maxPerL1 := max(int64(0), int64(cfg.MaxEntriesPerL1))
+	if total > 0 && maxPerL1 > total {
+		maxPerL1 = total
+	}
 
 	b := &ElasticReadyHubBudget{
-		totalEntries: total,
-		configFloor:  cfgFloor,
-		chunkSize:    chunk,
-		reclaimBatch: reclaimBatch,
-		hubs:         make(map[*ReadyHub]struct{}),
+		totalEntries:    total,
+		configFloor:     cfgFloor,
+		maxEntriesPerL1: maxPerL1,
+		chunkSize:       chunk,
+		reclaimBatch:    reclaimBatch,
+		hubs:            make(map[*ReadyHub]struct{}),
 	}
 	b.free.Store(total)
 	if total > 0 {
 		b.effectiveFloor.Store(min(cfgFloor, total))
+	}
+	if total > 0 || maxPerL1 > 0 {
 		b.reclaimCh = make(chan struct{}, 1)
 		b.stopCh = make(chan struct{})
 		b.wg.Add(1)
@@ -166,8 +192,8 @@ func NewElasticReadyHubBudget(cfg ElasticReadyHubBudgetConfig) *ElasticReadyHubB
 	return b
 }
 
-// Close stops the background floor-reclamation goroutine. Safe to call multiple
-// times.
+// Close stops the background reclamation goroutine and cleans up zero L1
+// counters. Safe to call multiple times.
 func (b *ElasticReadyHubBudget) Close() {
 	if b == nil {
 		return
@@ -179,6 +205,7 @@ func (b *ElasticReadyHubBudget) Close() {
 		close(b.stopCh)
 		b.wg.Wait()
 	}
+	b.gcZeroL1Counters()
 }
 
 // TotalEntries returns the configured node-wide entry cap (0 = unbounded).
@@ -198,12 +225,144 @@ func (b *ElasticReadyHubBudget) EffectiveFloor() int64 {
 	return b.effectiveFloor.Load()
 }
 
+// FairShare returns the current dynamic fair-share target across active hubs.
+// Rebounds immediately as hubs drain to zero or unregister. Lock-free.
+func (b *ElasticReadyHubBudget) FairShare() int64 {
+	if b == nil || b.totalEntries <= 0 {
+		return 0
+	}
+	floor := b.effectiveFloor.Load()
+	active := b.activeHubs.Load()
+	if active <= 0 {
+		active = 1
+	}
+	fair := b.totalEntries / active
+	if fair < floor {
+		fair = floor
+	}
+	return fair
+}
+
+// MaxEntriesPerL1 returns the configured node-wide per-L1 entry cap (0 = unbounded).
+func (b *ElasticReadyHubBudget) MaxEntriesPerL1() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.maxEntriesPerL1
+}
+
 // ChunkSize returns the lock-free borrow/return chunk size.
 func (b *ElasticReadyHubBudget) ChunkSize() int64 {
 	if b == nil {
 		return DefaultReadyHubBudgetChunk
 	}
 	return b.chunkSize
+}
+
+// L1Count returns the current node-wide resident entry count tracked for l1ID
+// across all registered hubs (for observability and tests).
+func (b *ElasticReadyHubBudget) L1Count(l1ID [16]byte) int64 {
+	if b == nil || b.maxEntriesPerL1 <= 0 {
+		return 0
+	}
+	k1 := l1GroupKey{id: l1ID}
+	if v, ok := b.l1Counts.Load(k1); ok {
+		if n := v.(*atomic.Int64).Load(); n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func (b *ElasticReadyHubBudget) l1Counter(k1 l1GroupKey) *atomic.Int64 {
+	if v, ok := b.l1Counts.Load(k1); ok {
+		return v.(*atomic.Int64)
+	}
+	c := &atomic.Int64{}
+	actual, _ := b.l1Counts.LoadOrStore(k1, c)
+	return actual.(*atomic.Int64)
+}
+
+func (b *ElasticReadyHubBudget) tryAcquireL1(k1 l1GroupKey) bool {
+	if b == nil || b.maxEntriesPerL1 <= 0 {
+		return true
+	}
+	for {
+		c := b.l1Counter(k1)
+		for {
+			cur := c.Load()
+			if cur < 0 {
+				// Counter was tombstoned by lazy GC; remove and retry fresh load.
+				b.l1Counts.CompareAndDelete(k1, c)
+				break
+			}
+			if cur >= b.maxEntriesPerL1 {
+				return false
+			}
+			if c.CompareAndSwap(cur, cur+1) {
+				return true
+			}
+		}
+	}
+}
+
+// addL1 unconditionally adds delta > 0 for an in-place same-L1 replacement
+// where a same-L1 victim is about to be evicted under ReadyHub.mu.
+func (b *ElasticReadyHubBudget) addL1(k1 l1GroupKey, delta int64) {
+	if b == nil || b.maxEntriesPerL1 <= 0 || delta <= 0 {
+		return
+	}
+	for {
+		c := b.l1Counter(k1)
+		for {
+			cur := c.Load()
+			if cur < 0 {
+				b.l1Counts.CompareAndDelete(k1, c)
+				break
+			}
+			if c.CompareAndSwap(cur, cur+delta) {
+				return
+			}
+		}
+	}
+}
+
+func (b *ElasticReadyHubBudget) releaseL1(k1 l1GroupKey, n int64) {
+	if b == nil || b.maxEntriesPerL1 <= 0 || n <= 0 {
+		return
+	}
+	if v, ok := b.l1Counts.Load(k1); ok {
+		if v.(*atomic.Int64).Add(-n) == 0 {
+			if b.zeroL1Count.Add(1) >= readyHubBudgetL1GCThreshold {
+				b.signalReclaim()
+			}
+		}
+	}
+}
+
+func (b *ElasticReadyHubBudget) l1MapLen() int {
+	if b == nil {
+		return 0
+	}
+	n := 0
+	b.l1Counts.Range(func(_, _ any) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+func (b *ElasticReadyHubBudget) gcZeroL1Counters() {
+	if b == nil || b.maxEntriesPerL1 <= 0 {
+		return
+	}
+	b.l1Counts.Range(func(k, v any) bool {
+		c := v.(*atomic.Int64)
+		if c.Load() == 0 && c.CompareAndSwap(0, -1) {
+			b.l1Counts.CompareAndDelete(k, c)
+		}
+		return true
+	})
 }
 
 // Stats returns a point-in-time snapshot of budget usage and reclamation stats.
@@ -220,6 +379,7 @@ func (b *ElasticReadyHubBudget) Stats() ReadyHubBudgetStats {
 		granted += h.budgetGranted.Load()
 	}
 	floor := b.effectiveFloor.Load()
+	fair := b.FairShare()
 	b.mu.Unlock()
 
 	return ReadyHubBudgetStats{
@@ -229,11 +389,16 @@ func (b *ElasticReadyHubBudget) Stats() ReadyHubBudgetStats {
 		FreeEntries:      b.free.Load(),
 		RegisteredHubs:   regCount,
 		EffectiveFloor:   floor,
+		FairShare:        fair,
 		Reclaims:         b.reclaims.Load(),
 		ReclaimedEntries: b.reclaimedEntries.Load(),
 		BorrowHits:       b.borrowHits.Load(),
 		BorrowMisses:     b.borrowMisses.Load(),
 	}
+}
+
+func (b *ElasticReadyHubBudget) hasPendingDemand() bool {
+	return b.floorNeedCount.Load() > 0 || b.fairNeedCount.Load() > 0
 }
 
 func (b *ElasticReadyHubBudget) recomputeEffectiveFloorLocked() int64 {
@@ -257,7 +422,11 @@ func (b *ElasticReadyHubBudget) removeHub(h *ReadyHub) {
 	b.mu.Lock()
 	delete(b.hubs, h)
 	b.recomputeEffectiveFloorLocked()
+	empty := len(b.hubs) == 0
 	b.mu.Unlock()
+	if empty {
+		b.gcZeroL1Counters()
+	}
 }
 
 func (b *ElasticReadyHubBudget) snapshotHubs(dst []*ReadyHub) ([]*ReadyHub, int64) {
@@ -303,7 +472,7 @@ func (b *ElasticReadyHubBudget) returnInFlightToFree(n int64) {
 	}
 	b.free.Add(n)
 	b.inFlightReclaim.Add(-n)
-	if b.floorNeedCount.Load() > 0 {
+	if b.hasPendingDemand() {
 		b.signalReclaim()
 	}
 }
@@ -319,7 +488,7 @@ func (b *ElasticReadyHubBudget) grantInFlightToHub(h *ReadyHub, n int64) int64 {
 		}
 	}()
 	h.grantBudgetCredits(b, n, &credited)
-	if credited > 0 && b.floorNeedCount.Load() > 0 {
+	if credited > 0 && b.hasPendingDemand() {
 		b.signalReclaim()
 	}
 	return credited
@@ -327,22 +496,42 @@ func (b *ElasticReadyHubBudget) grantInFlightToHub(h *ReadyHub, n int64) int64 {
 
 // TryBorrow attempts a lock-free atomic borrow of entry credits from the shared
 // pool on the ReadyHub.mu hot path. It never acquires ElasticReadyHubBudget.mu.
-// When curGranted < EffectiveFloor and free credits are exhausted, it marks h
-// as needing its floor and wakes the background reclaimer.
+// When credits are exhausted, it marks h for Priority-1 floor reclamation (if
+// below EffectiveFloor) or Priority-2 fair-share reclamation (if below FairShare)
+// and wakes the background reclaimer.
 func (b *ElasticReadyHubBudget) TryBorrow(h *ReadyHub, curGranted, maxBorrow int64) int64 {
 	if b == nil || b.totalEntries <= 0 {
 		return 0
 	}
-	targetFloor := b.effectiveFloor.Load()
-	if maxBorrow > 0 && curGranted+maxBorrow < targetFloor {
-		targetFloor = curGranted + maxBorrow
+	floor := b.effectiveFloor.Load()
+	fair := b.FairShare()
+	targetFloor := floor
+	targetFair := fair
+	if maxBorrow > 0 {
+		capLimit := curGranted + maxBorrow
+		if capLimit < targetFloor {
+			targetFloor = capLimit
+		}
+		if capLimit < targetFair {
+			targetFair = capLimit
+		}
 	}
 	belowFloor := curGranted < targetFloor
+	belowFair := curGranted < targetFair
 
-	// Yield newly freed credits to waking below-floor hubs before letting
-	// over-floor elastic borrowers expand further.
+	// Priority 1: yield freed credits to waking below-floor hubs first.
 	floorDemand := b.floorNeedCount.Load() > 0
 	if !belowFloor && floorDemand {
+		b.borrowMisses.Add(1)
+		if belowFair && h != nil {
+			h.markNeedsFairLocked(b)
+			b.signalReclaim()
+		}
+		return 0
+	}
+	// Priority 2: yield freed credits to active hubs climbing toward fairShare.
+	fairDemand := b.fairNeedCount.Load() > 0
+	if !belowFair && fairDemand {
 		b.borrowMisses.Add(1)
 		return 0
 	}
@@ -351,6 +540,10 @@ func (b *ElasticReadyHubBudget) TryBorrow(h *ReadyHub, curGranted, maxBorrow int
 	if belowFloor && floorDemand {
 		if toFloor := targetFloor - curGranted; want > toFloor {
 			want = toFloor
+		}
+	} else if belowFair && fairDemand {
+		if toFair := targetFair - curGranted; want > toFair {
+			want = toFair
 		}
 	}
 	if maxBorrow > 0 && want > maxBorrow {
@@ -364,18 +557,28 @@ func (b *ElasticReadyHubBudget) TryBorrow(h *ReadyHub, curGranted, maxBorrow int
 		avail := b.free.Load()
 		if avail <= 0 {
 			b.borrowMisses.Add(1)
-			if belowFloor && h != nil {
-				h.markNeedsFloorLocked(b)
-				b.signalReclaim()
+			if h != nil {
+				if belowFloor {
+					h.markNeedsFloorLocked(b)
+					b.signalReclaim()
+				} else if belowFair {
+					h.markNeedsFairLocked(b)
+					b.signalReclaim()
+				}
 			}
 			return 0
 		}
 		take := min(want, avail)
 		if b.free.CompareAndSwap(avail, avail-take) {
 			b.borrowHits.Add(1)
-			if belowFloor && curGranted+take < targetFloor && avail-take == 0 && h != nil {
-				h.markNeedsFloorLocked(b)
-				b.signalReclaim()
+			if avail-take == 0 && h != nil {
+				if belowFloor && curGranted+take < targetFloor {
+					h.markNeedsFloorLocked(b)
+					b.signalReclaim()
+				} else if belowFair && curGranted+take < targetFair {
+					h.markNeedsFairLocked(b)
+					b.signalReclaim()
+				}
 			}
 			return take
 		}
@@ -389,16 +592,20 @@ func (b *ElasticReadyHubBudget) ReturnCredits(n int64) {
 		return
 	}
 	b.free.Add(n)
-	if b.floorNeedCount.Load() > 0 {
+	if b.hasPendingDemand() {
 		b.signalReclaim()
 	}
 }
 
-// Register attaches h to this budget. Idle hubs do not hoard credits when the
-// shared pool already has at least EffectiveFloor free credits. If the free
-// pool has fewer than EffectiveFloor credits because busy shards borrowed idle
-// capacity (or if h already holds entries), Register immediately reclaims from
-// over-floor borrowers in bounded steps so h starts with its guaranteed floor.
+// Register attaches h to this budget with strictly lazy floors:
+//   - An idle hub (0 entries) attaches with granted == 0 and performs zero
+//     eager borrowing or eviction from busy shards. Credits are acquired lazily
+//     on first demand via TryBorrow / reclaimLoop.
+//   - A pre-filled hub (existing > 0 entries) takes free credits first and
+//     reclaims at most EffectiveFloor from other hubs, clamping h itself if
+//     existing exceeds min(existing, max(free, EffectiveFloor)) so one newly
+//     registered pre-filled hub can never evict the rest of the node.
+//
 // Must NOT be called while holding h.mu.
 func (b *ElasticReadyHubBudget) Register(h *ReadyHub) {
 	if b == nil || h == nil || h.IsClosed() {
@@ -430,18 +637,6 @@ func (b *ElasticReadyHubBudget) Register(h *ReadyHub) {
 		return
 	}
 
-	existing := int64(h.Len())
-	freeNow := b.free.Load()
-	var target int64
-	if existing > 0 {
-		target = max(existing, floor)
-	} else if freeNow < floor {
-		target = floor
-	}
-	if maxG := int64(h.MaxEntries()); maxG > 0 && target > maxG {
-		target = maxG
-	}
-
 	var held int64
 	var credited int64
 	defer func() {
@@ -450,13 +645,24 @@ func (b *ElasticReadyHubBudget) Register(h *ReadyHub) {
 		}
 	}()
 
-	if target > 0 {
-		if taken := b.takeFree(target); taken > 0 {
+	existing := int64(h.Len())
+	if existing > 0 {
+		maxGrant := existing
+		if maxG := int64(h.MaxEntries()); maxG > 0 && maxGrant > maxG {
+			maxGrant = maxG
+		}
+		if maxGrant > b.totalEntries {
+			maxGrant = b.totalEntries
+		}
+		if taken := b.takeFree(maxGrant); taken > 0 {
 			b.inFlightReclaim.Add(taken)
 			held += taken
 		}
-		if held < target {
-			b.reclaimIntoInFlight(target-held, h, &held)
+		// Never reclaim more than effectiveFloor for a pre-filled hub; excess
+		// entries on h itself are trimmed inside attachBudget.
+		reclaimCap := min(maxGrant, floor)
+		if held < reclaimCap {
+			b.reclaimIntoInFlight(reclaimCap-held, floor, h, &held)
 		}
 	}
 
@@ -476,7 +682,7 @@ func (b *ElasticReadyHubBudget) Register(h *ReadyHub) {
 		b.Unregister(h)
 		return
 	}
-	if b.floorNeedCount.Load() > 0 {
+	if b.hasPendingDemand() {
 		b.signalReclaim()
 	}
 }
@@ -491,14 +697,18 @@ func (b *ElasticReadyHubBudget) Unregister(h *ReadyHub) {
 	b.mu.Lock()
 	delete(b.hubs, h)
 	b.recomputeEffectiveFloorLocked()
+	empty := len(b.hubs) == 0
 	b.mu.Unlock()
 
 	drained := h.detachBudget(b)
 	if drained > 0 && b.totalEntries > 0 {
 		b.free.Add(drained)
-		if b.floorNeedCount.Load() > 0 {
+		if b.hasPendingDemand() {
 			b.signalReclaim()
 		}
+	}
+	if empty {
+		b.gcZeroL1Counters()
 	}
 }
 
@@ -529,7 +739,7 @@ func (b *ElasticReadyHubBudget) EnsureFloor(h *ReadyHub) int64 {
 		}
 	}
 	if need > 0 {
-		b.reclaimFromBorrowers(need, h, h)
+		b.reclaimFromBorrowersAtCap(need, floor, h, h)
 	}
 	return h.budgetGranted.Load()
 }
@@ -541,7 +751,7 @@ func (b *ElasticReadyHubBudget) ReclaimFor(need int64) int64 {
 	if b == nil || b.totalEntries <= 0 || need <= 0 {
 		return 0
 	}
-	return b.reclaimFromBorrowers(need, nil, nil)
+	return b.reclaimFromBorrowersAtCap(need, b.effectiveFloor.Load(), nil, nil)
 }
 
 type borrowerCandidate struct {
@@ -549,7 +759,7 @@ type borrowerCandidate struct {
 	excess int64
 }
 
-func (b *ElasticReadyHubBudget) reclaimIntoInFlight(need int64, exclude *ReadyHub, heldOut *int64) int64 {
+func (b *ElasticReadyHubBudget) reclaimIntoInFlight(need, minDonorFloor int64, exclude *ReadyHub, heldOut *int64) int64 {
 	if need <= 0 || b.totalEntries <= 0 {
 		return 0
 	}
@@ -561,12 +771,13 @@ func (b *ElasticReadyHubBudget) reclaimIntoInFlight(need int64, exclude *ReadyHu
 	)
 	for totalGot < need {
 		hubsBuf, floor = b.snapshotHubs(hubsBuf)
+		donorFloor := max(floor, minDonorFloor)
 		borrowers = borrowers[:0]
 		for _, h := range hubsBuf {
 			if h == exclude || h.IsClosed() {
 				continue
 			}
-			if excess := h.budgetGranted.Load() - floor; excess > 0 {
+			if excess := h.budgetGranted.Load() - donorFloor; excess > 0 {
 				borrowers = append(borrowers, borrowerCandidate{hub: h, excess: excess})
 			}
 		}
@@ -588,7 +799,7 @@ func (b *ElasticReadyHubBudget) reclaimIntoInFlight(need int64, exclude *ReadyHu
 				break
 			}
 			remain := need - totalGot
-			got := cand.hub.reclaimExcessEntries(b, remain, floor, b.reclaimBatch, heldOut)
+			got := cand.hub.reclaimExcessEntries(b, remain, donorFloor, b.reclaimBatch, heldOut)
 			if got <= 0 {
 				continue
 			}
@@ -607,7 +818,7 @@ func (b *ElasticReadyHubBudget) reclaimIntoInFlight(need int64, exclude *ReadyHu
 	return totalGot
 }
 
-func (b *ElasticReadyHubBudget) reclaimFromBorrowers(need int64, exclude, targetHub *ReadyHub) int64 {
+func (b *ElasticReadyHubBudget) reclaimFromBorrowersAtCap(need, minDonorFloor int64, exclude, targetHub *ReadyHub) int64 {
 	if need <= 0 || b.totalEntries <= 0 {
 		return 0
 	}
@@ -622,12 +833,13 @@ func (b *ElasticReadyHubBudget) reclaimFromBorrowers(need int64, exclude, target
 			break
 		}
 		hubsBuf, floor = b.snapshotHubs(hubsBuf)
+		donorFloor := max(floor, minDonorFloor)
 		borrowers = borrowers[:0]
 		for _, h := range hubsBuf {
 			if h == exclude || h == targetHub || h.IsClosed() {
 				continue
 			}
-			if excess := h.budgetGranted.Load() - floor; excess > 0 {
+			if excess := h.budgetGranted.Load() - donorFloor; excess > 0 {
 				borrowers = append(borrowers, borrowerCandidate{hub: h, excess: excess})
 			}
 		}
@@ -651,13 +863,17 @@ func (b *ElasticReadyHubBudget) reclaimFromBorrowers(need int64, exclude, target
 			}
 			remain := need - totalGot
 			if targetHub != nil {
-				targetFloor := floor
-				if maxG := int64(targetHub.MaxEntries()); maxG > 0 && targetFloor > maxG {
-					targetFloor = maxG
+				targetCap := donorFloor
+				if maxG := int64(targetHub.MaxEntries()); maxG > 0 && targetCap > maxG {
+					targetCap = maxG
 				}
-				shortfall := targetFloor - targetHub.budgetGranted.Load()
+				shortfall := targetCap - targetHub.budgetGranted.Load()
 				if shortfall <= 0 {
-					targetHub.clearNeedsFloorIfSatisfied(b, targetFloor)
+					if donorFloor <= floor {
+						targetHub.clearNeedsFloorIfSatisfied(b, targetCap)
+					} else {
+						targetHub.clearNeedsFairIfSatisfied(b, targetCap)
+					}
 					return totalGot
 				}
 				if remain > shortfall {
@@ -672,7 +888,7 @@ func (b *ElasticReadyHubBudget) reclaimFromBorrowers(need int64, exclude, target
 						b.returnInFlightToFree(got)
 					}
 				}()
-				cand.hub.reclaimExcessEntries(b, remain, floor, b.reclaimBatch, &got)
+				cand.hub.reclaimExcessEntries(b, remain, donorFloor, b.reclaimBatch, &got)
 				if got <= 0 {
 					return
 				}
@@ -714,17 +930,27 @@ func (b *ElasticReadyHubBudget) reclaimLoop() {
 		case <-b.stopCh:
 			return
 		case <-b.reclaimCh:
-			hubsBuf = b.serviceFloorDemand(hubsBuf)
+			if b.totalEntries > 0 {
+				hubsBuf = b.serviceDemand(hubsBuf)
+			}
+			if b.zeroL1Count.Load() >= readyHubBudgetL1GCThreshold {
+				b.zeroL1Count.Store(0)
+				b.gcZeroL1Counters()
+			}
 		}
 	}
 }
 
-func (b *ElasticReadyHubBudget) serviceFloorDemand(hubsBuf []*ReadyHub) []*ReadyHub {
+func (b *ElasticReadyHubBudget) serviceDemand(hubsBuf []*ReadyHub) []*ReadyHub {
 	for !b.closed.Load() {
 		var floor int64
 		hubsBuf, floor = b.snapshotHubs(hubsBuf)
+		fair := b.FairShare()
+
 		anyNeedy := false
 		anyProgress := false
+
+		// Priority 1: bring all below-floor demanding hubs up to effectiveFloor.
 		for _, h := range hubsBuf {
 			if b.closed.Load() {
 				return hubsBuf
@@ -754,12 +980,53 @@ func (b *ElasticReadyHubBudget) serviceFloorDemand(hubsBuf []*ReadyHub) []*Ready
 				}
 			}
 			if need > 0 {
-				if got := b.reclaimFromBorrowers(need, h, h); got > 0 {
+				if got := b.reclaimFromBorrowersAtCap(need, floor, h, h); got > 0 {
 					anyProgress = true
 				}
 			}
 		}
-		if !anyNeedy || !anyProgress || b.floorNeedCount.Load() <= 0 {
+
+		// Priority 2: bring demanding hubs below fairShare up in demand-driven
+		// proportional steps from borrowers strictly above fairShare.
+		for _, h := range hubsBuf {
+			if b.closed.Load() {
+				return hubsBuf
+			}
+			if !h.budgetNeedsFair.Load() {
+				continue
+			}
+			targetFair := fair
+			if maxG := int64(h.MaxEntries()); maxG > 0 && targetFair > maxG {
+				targetFair = maxG
+			}
+			cur := h.budgetGranted.Load()
+			if cur >= targetFair {
+				h.clearNeedsFairIfSatisfied(b, targetFair)
+				continue
+			}
+			anyNeedy = true
+			step := min(targetFair-cur, max(b.chunkSize*4, cur))
+			need := step
+			if taken := b.takeFree(need); taken > 0 {
+				b.inFlightReclaim.Add(taken)
+				accepted := b.grantInFlightToHub(h, taken)
+				if accepted > 0 {
+					anyProgress = true
+					need -= accepted
+				} else {
+					h.clearNeedsFairIfSatisfiedOrHasHeadroom(b, targetFair)
+					continue
+				}
+			}
+			if need > 0 {
+				if got := b.reclaimFromBorrowersAtCap(need, fair, h, h); got > 0 {
+					anyProgress = true
+				}
+			}
+			h.clearNeedsFairIfSatisfiedOrHasHeadroom(b, targetFair)
+		}
+
+		if !anyNeedy || !anyProgress || !b.hasPendingDemand() {
 			return hubsBuf
 		}
 	}

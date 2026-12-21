@@ -75,6 +75,9 @@ type QueueShardConfig struct {
 	ReadyHubMaxEntriesPerL1          int
 	ReadyHubOverflowProbeInterval    uint64
 	ReadyHubRotationDispatchInterval uint64
+	// ReadyHubBudget optionally attaches the shard's ReadyHub to a node-wide
+	// elastic budget BEFORE OpenShard / initial ReadyHub sync populates it.
+	ReadyHubBudget queueengine.ReadyHubBudget
 	// OnLifecycleChange is invoked (with no QueueShard locks held) when the
 	// shard fences, loses primaryship, or closes.
 	OnLifecycleChange func()
@@ -141,6 +144,9 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 	var hub *queueengine.ReadyHub
 	if h, ok := cfg.Observer.(*queueengine.ReadyHub); ok {
 		hub = h
+		if cfg.ReadyHubBudget != nil {
+			cfg.ReadyHubBudget.Register(hub)
+		}
 	} else {
 		hub = queueengine.NewReadyHubWithOptions(queueengine.ReadyHubOptions{
 			Clock:                    clk,
@@ -149,6 +155,7 @@ func OpenQueueShard(cfg QueueShardConfig) (*QueueShard, error) {
 			MaxEntriesPerL1:          cfg.ReadyHubMaxEntriesPerL1,
 			OverflowProbeInterval:    cfg.ReadyHubOverflowProbeInterval,
 			RotationDispatchInterval: cfg.ReadyHubRotationDispatchInterval,
+			Budget:                   cfg.ReadyHubBudget,
 		})
 	}
 	obs := cfg.Observer

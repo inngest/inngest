@@ -162,3 +162,124 @@ func TestNodeElasticReadyHubBudgetIntegration(t *testing.T) {
 	require.Zero(t, st.GrantedEntries)
 	require.Equal(t, int64(totalEntries), st.FreeEntries)
 }
+
+// TestNodeElasticReadyHubNodeWideL1Cap verifies that cluster.Node wires
+// QueueReadyHubMaxEntriesPerL1 into ElasticReadyHubBudget so a single tenant
+// spread across multiple mounted queue shards cannot exceed the node-wide L1
+// cap and starve other tenants.
+func TestNodeElasticReadyHubNodeWideL1Cap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	coord := NewMemCoordinator(clk)
+	mt := NewMemTransport(clk)
+	const addr = "127.0.0.1:19243"
+
+	const (
+		numQueueShards  = 8
+		totalEntries    = 1000
+		maxEntriesPerL1 = 200
+	)
+
+	node, err := NewNode(NodeConfig{
+		NodeID:                          "n1",
+		Addr:                            addr,
+		AZ:                              "az-a",
+		BootID:                          "n1-boot-1",
+		Voter:                           true,
+		RF:                              1,
+		Clock:                           clk,
+		Coordinator:                     coord,
+		Transport:                       mt.Client(addr),
+		WALFS:                           sim.NewSimFS(sim.NewRand(7601)),
+		ShardFSFactory:                  makeSimShardFSFactory(7700),
+		KeyTTL:                          24 * time.Hour,
+		QueueUseMemCold:                 true,
+		QueueUseMemColdIndex:            true,
+		QueueArenaMaxBytes:              16 << 20,
+		QueueReadyHubMaxEntries:         totalEntries,
+		QueueReadyHubMaxEntriesPerScope: maxEntriesPerL1,
+		QueueReadyHubMaxEntriesPerL1:    maxEntriesPerL1,
+	})
+	require.NoError(t, err)
+	mt.Register(addr, node.HandleRPC)
+	t.Cleanup(func() { _ = node.Close() })
+
+	queueIDs := make([]uint32, numQueueShards)
+	for i := range queueIDs {
+		queueIDs[i] = uint32(401 + i)
+	}
+	appendTermOneBarriers(t, node, queueIDs...)
+
+	tbl := NewTable()
+	tbl.Version = 1
+	tbl.RF = 1
+	tbl.Nodes["n1"] = NodeRow{ID: "n1", Addr: addr, BootID: "n1-boot-1", Voter: true}
+	for _, id := range queueIDs {
+		tbl.Shards[id] = ShardRow{
+			ShardID:          id,
+			Kind:             ShardKindQueue,
+			Replicas:         []string{"n1"},
+			InSync:           []string{"n1"},
+			Primary:          "n1",
+			PrimaryBootID:    "n1-boot-1",
+			Term:             1,
+			MinCommittedTerm: 1,
+			Epoch:            1,
+		}
+		tbl.QueueShardIDs = append(tbl.QueueShardIDs, id)
+	}
+	require.NoError(t, node.ReconcileTable(ctx, tbl))
+
+	budget := node.ReadyHubBudget()
+	require.NotNil(t, budget)
+	require.Equal(t, int64(maxEntriesPerL1), budget.MaxEntriesPerL1())
+
+	nowMono := clk.MonoNow()
+	nowMS := clk.NowMS()
+	for _, qid := range queueIDs {
+		rep := node.Replica(qid)
+		rep.OnReportAckTagged(1, 1, nowMono, 30*time.Second, nowMS)
+		qs := node.QueueShard(qid)
+		hub := qs.ReadyHub()
+		queueWaitUntil(t, 5*time.Second, nil, func() bool {
+			return !qs.IsFenced() && !hub.IsResyncing()
+		}, "queue shard resync")
+	}
+
+	makePtr := func(tenant, fn, key uint64) stqueue.PointerKey {
+		var l1, l4 [16]byte
+		binary.BigEndian.PutUint64(l1[8:], tenant)
+		binary.BigEndian.PutUint64(l4[8:], fn)
+		return stqueue.PointerKey{
+			Scope:     stqueue.ScopePath{L1: l1, L4: l4},
+			BucketVer: 1,
+			BucketID:  1,
+			KeyHash:   key,
+		}
+	}
+
+	// Tenant 1 floods all 8 shards with 100 entries each (800 attempted).
+	for i, qid := range queueIDs {
+		hub := node.QueueShard(qid).ReadyHub()
+		for k := uint64(1); k <= 100; k++ {
+			hub.OnPointerReady(makePtr(1, uint64(i+1), k), nowMS+int64(k), 1)
+		}
+	}
+	var totalT1 int
+	for _, qid := range queueIDs {
+		totalT1 += node.QueueShard(qid).ReadyHub().Len()
+	}
+	require.LessOrEqual(t, totalT1, maxEntriesPerL1,
+		"Tenant 1 across all 8 shards must be bounded by node-wide QueueReadyHubMaxEntriesPerL1")
+
+	// Tenant 2 on shard 7 must admit 100/100 entries cleanly.
+	hubLast := node.QueueShard(queueIDs[numQueueShards-1]).ReadyHub()
+	beforeLast := hubLast.Len()
+	for k := uint64(1); k <= 100; k++ {
+		hubLast.OnPointerReady(makePtr(2, 99, k), nowMS+int64(k), 1)
+	}
+	require.Equal(t, beforeLast+100, hubLast.Len())
+	require.NoError(t, hubLast.VerifyInvariants())
+}

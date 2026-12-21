@@ -1037,7 +1037,8 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	var readyHubBudget *queueengine.ElasticReadyHubBudget
 	if cfg.QueueReadyHubMaxEntries > 0 {
 		readyHubBudget = queueengine.NewElasticReadyHubBudget(queueengine.ElasticReadyHubBudgetConfig{
-			TotalEntries: cfg.QueueReadyHubMaxEntries,
+			TotalEntries:    cfg.QueueReadyHubMaxEntries,
+			MaxEntriesPerL1: cfg.QueueReadyHubMaxEntriesPerL1,
 		})
 	}
 

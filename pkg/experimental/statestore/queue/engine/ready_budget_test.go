@@ -51,12 +51,18 @@ func percentileDuration(samples []time.Duration, pct float64) time.Duration {
 //     PerHubFloor  = DefaultReadyHubBudgetPerHubFloor = 256,
 //     ChunkSize    = DefaultReadyHubBudgetChunk = 64,
 //     ReclaimBatch = DefaultReadyHubBudgetReclaimBatch = 64).
+//   - Scope/L1 config note: MaxEntriesPerScope=0 and MaxEntriesPerL1=0 here to
+//     isolate pure shard-level elastic borrowing for 1M distinct key queues on
+//     1 function. In multi-tenant production (MaxEntriesPerScope=2,500,
+//     MaxEntriesPerL1=10,000), a single L4 function is capped at 2,500 while
+//     multi-function/multi-tenant shards elastically borrow up to TotalEntries.
 //   - Note: cluster/memlimit.go:641 queue arena division is separate and
 //     untouched in Phase 4.2.
 //   - 63 hubs remain idle (hoarding 0 credits) while 1 active hub receives
 //     1,000,000 distinct runnable key queues on 1 L4 function and elastically
 //     borrows up to 100% of TotalEntries (500,000 vs rigid 1/64 = 7,812).
-//   - During active wake-up reclamation of idle hubs, measures both:
+//   - During active wake-up reclamation of idle hubs while the borrower is
+//     actively claiming and refilling concurrently, measures both:
 //     1. Borrower's SelectNext p99 latency under active reclamation, and
 //     2. Woken shard's wall-clock time to reach its guaranteed floor.
 func TestElasticReadyHub64Shards1MQueues(t *testing.T) {
@@ -103,8 +109,6 @@ func TestElasticReadyHub64Shards1MQueues(t *testing.T) {
 	// into active hub 0 while hubs 1..63 remain idle.
 	active := hubs[0]
 	for k := uint64(1); k <= totalQueues; k++ {
-		// Use descending/mixed timestamps so early entries stay resident while
-		// cap eviction also gets exercised across the full 1M key-queue stream.
 		minAt := nowMS - int64(k%10_000)
 		active.OnPointerReady(makeBudgetTestPtr(1, 1, k), minAt, 1)
 	}
@@ -121,40 +125,41 @@ func TestElasticReadyHub64Shards1MQueues(t *testing.T) {
 	require.Equal(t, int64(totalEntries), st.GrantedEntries)
 	require.Zero(t, st.FreeEntries)
 
-	// Measure borrower SelectNext latency concurrently while waking idle shards.
+	// Measure borrower SelectNext latency while the borrower actively claims
+	// and refills concurrently during idle-shard wake-up reclamation.
 	var (
-		stopSelect atomic.Bool
-		selectDone = make(chan []time.Duration, 1)
+		stopBorrower atomic.Bool
+		selectDone   = make(chan []time.Duration, 1)
 	)
 	go func() {
 		samples := make([]time.Duration, 0, 8192)
-		for !stopSelect.Load() {
+		refillKey := uint64(totalQueues + 1)
+		for !stopBorrower.Load() {
 			t0 := time.Now()
-			_, _, _, _, ok := active.SelectNext(nowMS+1_000, 0)
+			ptr, _, _, _, ok := active.SelectNext(nowMS+1_000, 0)
 			dt := time.Since(t0)
 			if ok {
 				samples = append(samples, dt)
+				active.OnPointerEmpty(ptr)
+				active.OnPointerReady(makeBudgetTestPtr(1, 1, refillKey), nowMS-int64(refillKey%10_000), 1)
+				refillKey++
 			}
 		}
 		selectDone <- samples
 	}()
 
-	// Wait briefly so the SelectNext worker is actively running before wake-up.
+	// Wait briefly so the active borrower claim+refill loop is running before wake-up.
 	time.Sleep(2 * time.Millisecond)
 
-	// Wake up 16 idle shards sequentially and time each shard's path from
-	// initial wake (at 0 credits, node free == 0) to reaching its guaranteed
-	// floor of perHubFloor entries.
+	// Wake up 16 idle shards sequentially while borrower is claiming + refilling
+	// and time each shard from initial wake to reaching its guaranteed floor.
 	const wakeShards = 16
 	wakeTimes := make([]time.Duration, 0, wakeShards)
 	for s := 1; s <= wakeShards; s++ {
 		woken := hubs[s]
 		startWake := time.Now()
-		// Trigger wake-up through the lock-free TryBorrow hot path.
 		woken.OnPointerReady(makeBudgetTestPtr(uint64(s+1), uint64(s+1), 1), nowMS, 1)
 
-		// Wait until background reclamation grants the guaranteed floor, while
-		// admitting entries as credits arrive.
 		deadline := time.Now().Add(5 * time.Second)
 		admitted := woken.Len()
 		nextKey := uint64(2)
@@ -177,7 +182,7 @@ func TestElasticReadyHub64Shards1MQueues(t *testing.T) {
 		require.GreaterOrEqual(t, admitted, perHubFloor)
 	}
 
-	stopSelect.Store(true)
+	stopBorrower.Store(true)
 	selectSamples := <-selectDone
 	require.NotEmpty(t, selectSamples, "borrower must serve SelectNext during reclamation")
 
@@ -189,8 +194,9 @@ func TestElasticReadyHub64Shards1MQueues(t *testing.T) {
 	wakeMax := percentileDuration(wakeTimes, 1.00)
 
 	afterStats := budget.Stats()
-	t.Logf("64-shard 1M-queue elastic ReadyHub (TotalEntries=%d, PerHubFloor=%d, ReclaimBatch=%d): "+
-		"borrowed=%d vs rigid_1/64=%d (%.1fx); borrower SelectNext samples=%d p50=%v p99=%v max=%v; "+
+	t.Logf("64-shard 1M-queue elastic ReadyHub (TotalEntries=%d, PerHubFloor=%d, ReclaimBatch=%d, "+
+		"MaxEntriesPerScope=0/MaxEntriesPerL1=0 pure single-fn elastic test; multi-tenant defaults 2500/10000): "+
+		"borrowed=%d vs rigid_1/64=%d (%.1fx); active borrower (claim+refill) SelectNext samples=%d p50=%v p99=%v max=%v; "+
 		"woken shard time-to-floor (%d shards): p50=%v p99=%v max=%v; reclaims=%d reclaimed_entries=%d",
 		totalEntries, perHubFloor, reclaimBatch,
 		borrowed, rigidShare, float64(borrowed)/float64(rigidShare),
@@ -217,12 +223,15 @@ func TestElasticReadyHub64Shards1MQueues(t *testing.T) {
 	require.Equal(t, int64(totalEntries), finalStats.FreeEntries)
 	require.Zero(t, budget.inFlightReclaim.Load())
 	require.Zero(t, budget.floorNeedCount.Load())
+	require.Zero(t, budget.fairNeedCount.Load())
 }
 
 // BenchmarkElasticReadyHub64Shards1MQueues benchmarks the Plan 015 Track 4.2
-// 64-shard / 63-idle / 1M-distinct-key-queues workload (TotalEntries=500,000,
-// PerHubFloor=256, ChunkSize=64, ReclaimBatch=64; cluster/memlimit.go:641
-// queue arena division is separate and untouched in Phase 4.2).
+// 64-shard / 63-idle / 1M-distinct-key-queues workload under concurrent active
+// borrower claim+refill load (TotalEntries=500,000, PerHubFloor=256,
+// ChunkSize=64, ReclaimBatch=64, MaxEntriesPerScope=0, MaxEntriesPerL1=0 for
+// pure single-function elastic borrowing vs multi-tenant 2,500/10,000 caps;
+// cluster/memlimit.go:641 queue arena division is separate and untouched).
 func BenchmarkElasticReadyHub64Shards1MQueues(b *testing.B) {
 	const (
 		numShards    = 64
@@ -267,6 +276,7 @@ func BenchmarkElasticReadyHub64Shards1MQueues(b *testing.B) {
 	var (
 		allSelectSamples []time.Duration
 		allWakeTimes     []time.Duration
+		nextRefillKey    = uint64(totalQueues + 1)
 	)
 
 	b.ResetTimer()
@@ -276,23 +286,29 @@ func BenchmarkElasticReadyHub64Shards1MQueues(b *testing.B) {
 
 		// Ensure active hub holds full capacity before each wake measurement.
 		for k := uint64(1); active.BudgetGranted() < int64(totalEntries) && k <= uint64(perHubFloor*4); k++ {
-			active.OnPointerReady(makeBudgetTestPtr(1, 1, totalQueues+uint64(iter*1000)+k), nowMS-20_000, 1)
+			active.OnPointerReady(makeBudgetTestPtr(1, 1, nextRefillKey), nowMS-20_000, 1)
+			nextRefillKey++
 		}
 
 		var stopSel atomic.Bool
 		selCh := make(chan []time.Duration, 1)
-		go func() {
+		startRefill := nextRefillKey
+		nextRefillKey += 100_000
+		go func(refillKey uint64) {
 			samples := make([]time.Duration, 0, 512)
 			for !stopSel.Load() {
 				t0 := time.Now()
-				_, _, _, _, ok := active.SelectNext(nowMS+1_000, 0)
+				ptr, _, _, _, ok := active.SelectNext(nowMS+1_000, 0)
 				dt := time.Since(t0)
 				if ok {
 					samples = append(samples, dt)
+					active.OnPointerEmpty(ptr)
+					active.OnPointerReady(makeBudgetTestPtr(1, 1, refillKey), nowMS-int64(refillKey%10_000), 1)
+					refillKey++
 				}
 			}
 			selCh <- samples
-		}()
+		}(startRefill)
 
 		startWake := time.Now()
 		woken.OnPointerReady(makeBudgetTestPtr(uint64(wokenIdx+1), uint64(wokenIdx+1), 1), nowMS, 1)
@@ -316,7 +332,8 @@ func BenchmarkElasticReadyHub64Shards1MQueues(b *testing.B) {
 
 	b.ReportMetric(float64(borrowed), "borrowed_entries")
 	b.ReportMetric(float64(rigidShare), "rigid_1_64_entries")
-	b.ReportMetric(float64(percentileDuration(allSelectSamples, 0.99).Microseconds()), "borrower_select_p99_us")
+	b.ReportMetric(float64(percentileDuration(allSelectSamples, 0.99).Nanoseconds())/1000.0, "borrower_select_p99_us")
+	b.ReportMetric(float64(percentileDuration(allWakeTimes, 0.50).Microseconds()), "woken_time_to_floor_p50_us")
 	b.ReportMetric(float64(percentileDuration(allWakeTimes, 0.99).Microseconds()), "woken_time_to_floor_p99_us")
 }
 
@@ -662,16 +679,22 @@ func TestElasticReadyHubTinyAndEdgeCases(t *testing.T) {
 		require.Equal(t, 200, h0.Len())
 		require.Zero(t, b.Stats().FreeEntries)
 
-		// Mount 3 more hubs while h0 is full: each Register immediately reclaims
-		// its clamped guaranteed floor from h0.
+		// Mount 3 more idle hubs while h0 is full: strictly lazy floors perform
+		// zero eager evictions until those hubs actually receive demand.
 		others := make([]*ReadyHub, 3)
 		for i := range others {
 			others[i] = NewReadyHubWithOptions(ReadyHubOptions{Clock: clk, Budget: b})
 			defer others[i].Close()
 		}
 		require.Equal(t, int64(50), b.EffectiveFloor())
+		require.Equal(t, 200, h0.Len(), "idle late-mounted hubs must not eagerly evict h0")
 		for i, h := range others {
-			require.GreaterOrEqual(t, h.BudgetGranted(), int64(50), "late-mounted hub %d must receive its floor", i+1)
+			require.Zero(t, h.BudgetGranted(), "idle late-mounted hub %d must hold 0 credits", i+1)
+			// First arrival triggers lazy reclamation of clamped floor (50).
+			h.OnPointerReady(makeBudgetTestPtr(uint64(i+2), uint64(i+2), 1), nowMS, 1)
+			require.Eventually(t, func() bool {
+				return h.BudgetGranted() >= 50
+			}, 2*time.Second, time.Millisecond)
 			require.NoError(t, h.VerifyInvariants())
 		}
 		require.NoError(t, h0.VerifyInvariants())
@@ -839,6 +862,7 @@ func TestElasticReadyHubRegressionMaxEntriesBelowFloorClearsNeed(t *testing.T) {
 	// clears floorNeedCount immediately even when slack == 0 and evictedAny == false.
 	hubC := NewReadyHubWithOptions(ReadyHubOptions{Clock: clk, Budget: b})
 	defer hubC.Close()
+	b.EnsureFloor(hubC)
 	for k := uint64(1); k <= 64; k++ {
 		hubC.OnPointerReady(makeBudgetTestPtr(3, 3, k), nowMS, 1)
 	}
@@ -970,13 +994,17 @@ func TestElasticReadyHubRegressionWakeSinkPanicConservesCredits(t *testing.T) {
 	st := b.Stats()
 	require.Equal(t, int64(totalEntries), st.GrantedEntries+st.FreeEntries)
 
-	// Refill borrower to 200, then test panicking wakeSink on borrower during Register (reclaimIntoInFlight).
+	// Refill borrower to 200, then test panicking wakeSink on borrower during
+	// Register of a pre-filled hub (reclaimIntoInFlight).
 	for k := uint64(1001); k <= 1050; k++ {
 		hubBorrower.OnPointerReady(makeBudgetTestPtr(1, 1, k), nowMS-int64(k), 1)
 	}
 	require.Equal(t, totalEntries, hubBorrower.Len())
 	hubBorrower.SetWakeSink(func(int) { panic("injected register reclaim wakeSink panic") })
 	hubLate := NewReadyHubWithOptions(ReadyHubOptions{Clock: clk})
+	for k := uint64(1); k <= 30; k++ {
+		hubLate.OnPointerReady(makeBudgetTestPtr(9, 9, k), nowMS, 1)
+	}
 	func() {
 		defer func() {
 			r := recover()
@@ -1056,4 +1084,625 @@ func TestElasticReadyHubRegressionEmptyZeroGrantClearsNeedsFloor(t *testing.T) {
 	require.Zero(t, hub.BudgetGranted())
 	require.Zero(t, b.floorNeedCount.Load(), "empty non-overflowed hub with granted==0 must clear floorNeedCount")
 	require.False(t, hub.budgetNeedsFloor.Load())
+}
+
+// TestElasticReadyHubFairShareTwoActiveShards verifies P1-1:
+// 64 hubs mounted on TotalEntries=100,000, PerHubFloor=256. Hub 0 fills to
+// 100,000 while 63 hubs are idle. Then Hub 0 and Hub 1 both claim and refill
+// at equal rates for 200 rounds. Hub 1 must converge to fair share (>= 40,000,
+// not pinned at 256) and Hub 0 must drop proportionally (<= 60,000).
+func TestElasticReadyHubFairShareTwoActiveShards(t *testing.T) {
+	const (
+		numShards    = 64
+		totalEntries = 100_000
+		perHubFloor  = 256
+		rounds       = 200
+		claimPerRnd  = 128
+		refillPerRnd = 512
+	)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	nowMS := clk.NowMS()
+
+	budget := NewElasticReadyHubBudget(ElasticReadyHubBudgetConfig{
+		TotalEntries: totalEntries,
+		PerHubFloor:  perHubFloor,
+		ChunkSize:    DefaultReadyHubBudgetChunk,
+		ReclaimBatch: DefaultReadyHubBudgetReclaimBatch,
+	})
+	defer budget.Close()
+
+	hubs := make([]*ReadyHub, numShards)
+	for i := range numShards {
+		hubs[i] = NewReadyHubWithOptions(ReadyHubOptions{
+			Clock:  clk,
+			Budget: budget,
+		})
+		defer hubs[i].Close()
+	}
+
+	// Phase 1: Hub 0 fills 100% of TotalEntries while 63 hubs remain idle.
+	hub0 := hubs[0]
+	hub1 := hubs[1]
+	for k := uint64(1); k <= totalEntries; k++ {
+		hub0.OnPointerReady(makeBudgetTestPtr(1, 1, k), nowMS+int64(k), 1)
+	}
+	require.Equal(t, totalEntries, hub0.Len())
+	require.Equal(t, int64(totalEntries), hub0.BudgetGranted())
+
+	// Phase 2: Hub 0 and Hub 1 both claim and refill at equal rates across 200 rounds.
+	nextKey0 := uint64(totalEntries + 1)
+	nextKey1 := uint64(1)
+	for r := 0; r < rounds; r++ {
+		for range claimPerRnd {
+			if ptr, _, _, _, ok := hub0.SelectNext(nowMS+1_000_000, 0); ok {
+				hub0.OnPointerEmpty(ptr)
+			}
+			if ptr, _, _, _, ok := hub1.SelectNext(nowMS+1_000_000, 0); ok {
+				hub1.OnPointerEmpty(ptr)
+			}
+		}
+		for range refillPerRnd {
+			hub0.OnPointerReady(makeBudgetTestPtr(1, 1, nextKey0), nowMS+int64(nextKey0), 1)
+			nextKey0++
+			hub1.OnPointerReady(makeBudgetTestPtr(2, 2, nextKey1), nowMS+int64(nextKey1), 1)
+			nextKey1++
+		}
+		if hub1.BudgetGranted() < 45_000 {
+			time.Sleep(200 * time.Microsecond)
+		}
+	}
+
+	t.Logf("Fair-share convergence after %d equal claim/refill rounds (TotalEntries=%d): "+
+		"hub0 len=%d granted=%d, hub1 len=%d granted=%d, fairShare=%d, reclaims=%d reclaimed_entries=%d",
+		rounds, totalEntries,
+		hub0.Len(), hub0.BudgetGranted(),
+		hub1.Len(), hub1.BudgetGranted(),
+		budget.FairShare(), budget.Stats().Reclaims, budget.Stats().ReclaimedEntries)
+
+	require.GreaterOrEqual(t, hub1.Len(), 40_000, "hub1 must converge to fair share (>= 40,000), not stay pinned at floor 256")
+	require.LessOrEqual(t, hub0.Len(), 60_000, "hub0 must drop proportionally (<= 60,000)")
+	require.NoError(t, hub0.VerifyInvariants())
+	require.NoError(t, hub1.VerifyInvariants())
+
+	st := budget.Stats()
+	require.Equal(t, int64(totalEntries), st.GrantedEntries+st.FreeEntries)
+}
+
+// TestElasticReadyHubMountRecoveryNeverOverrunsNodeBudget verifies P1-2:
+// 8 hubs/shards each recovering/syncing 50,000 entries into a 50,000-entry
+// node budget must never exceed TotalEntries in combined residency and must
+// distribute entries fairly rather than letting the last shard evict the node.
+func TestElasticReadyHubMountRecoveryNeverOverrunsNodeBudget(t *testing.T) {
+	const (
+		numShards       = 8
+		totalEntries    = 50_000
+		entriesPerShard = 50_000
+		perHubFloor     = 256
+	)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	nowMS := clk.NowMS()
+
+	t.Run("budget_attached_before_recovery_sync", func(t *testing.T) {
+		budget := NewElasticReadyHubBudget(ElasticReadyHubBudgetConfig{
+			TotalEntries: totalEntries,
+			PerHubFloor:  perHubFloor,
+			ChunkSize:    DefaultReadyHubBudgetChunk,
+			ReclaimBatch: DefaultReadyHubBudgetReclaimBatch,
+		})
+		defer budget.Close()
+
+		hubs := make([]*ReadyHub, numShards)
+		for i := range numShards {
+			hubs[i] = NewReadyHubWithOptions(ReadyHubOptions{
+				Clock:  clk,
+				Budget: budget,
+			})
+			defer hubs[i].Close()
+		}
+
+		var peakUsed atomic.Int64
+		var stopMonitor atomic.Bool
+		monDone := make(chan struct{})
+		go func() {
+			defer close(monDone)
+			for !stopMonitor.Load() {
+				var sum int64
+				for _, h := range hubs {
+					sum += h.entryCount.Load()
+				}
+				for prev := peakUsed.Load(); sum > prev; prev = peakUsed.Load() {
+					if peakUsed.CompareAndSwap(prev, sum) {
+						break
+					}
+				}
+				runtime.Gosched()
+			}
+		}()
+
+		var wg sync.WaitGroup
+		for i := range numShards {
+			h := hubs[i]
+			sid := uint64(i + 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				evs := make([]queue.ReadyEvent, entriesPerShard)
+				for k := range entriesPerShard {
+					evs[k] = queue.ReadyEvent{
+						Kind:    queue.ReadyEventReady,
+						Pointer: makeBudgetTestPtr(sid, sid, uint64(k+1)),
+						MinAtMS: nowMS + int64(k),
+						Count:   1,
+					}
+				}
+				h.SyncReady(evs)
+			}()
+		}
+		wg.Wait()
+		stopMonitor.Store(true)
+		<-monDone
+
+		var totalLen int
+		minLen := totalEntries
+		maxLen := 0
+		for i, h := range hubs {
+			l := h.Len()
+			totalLen += l
+			if l < minLen {
+				minLen = l
+			}
+			if l > maxLen {
+				maxLen = l
+			}
+			require.NoError(t, h.VerifyInvariants(), "hub %d invariants", i)
+		}
+		t.Logf("8-shard concurrent 50k recovery into 50k budget: peak_residency=%d, final_total=%d, min_shard=%d, max_shard=%d",
+			peakUsed.Load(), totalLen, minLen, maxLen)
+		require.LessOrEqual(t, peakUsed.Load(), int64(totalEntries), "peak total residency must never exceed TotalEntries")
+		require.LessOrEqual(t, totalLen, totalEntries)
+		require.Less(t, maxLen, totalEntries, "no single shard should monopolize 100% of recovered budget")
+		st := budget.Stats()
+		require.Equal(t, int64(totalEntries), st.GrantedEntries+st.FreeEntries)
+	})
+
+	t.Run("prefilled_register_capped_at_floor", func(t *testing.T) {
+		budget := NewElasticReadyHubBudget(ElasticReadyHubBudgetConfig{
+			TotalEntries: 10_000,
+			PerHubFloor:  256,
+			ChunkSize:    64,
+			ReclaimBatch: 64,
+		})
+		defer budget.Close()
+
+		hub0 := NewReadyHubWithOptions(ReadyHubOptions{Clock: clk, Budget: budget})
+		defer hub0.Close()
+		for k := uint64(1); k <= 10_000; k++ {
+			hub0.OnPointerReady(makeBudgetTestPtr(1, 1, k), nowMS+int64(k), 1)
+		}
+		require.Equal(t, 10_000, hub0.Len())
+
+		// Register a pre-filled hub with 10,000 entries: Register must reclaim at
+		// most effectiveFloor (256) from hub0 and clamp the new hub itself to 256.
+		prefilled := NewReadyHubWithOptions(ReadyHubOptions{Clock: clk})
+		defer prefilled.Close()
+		for k := uint64(1); k <= 10_000; k++ {
+			prefilled.OnPointerReady(makeBudgetTestPtr(2, 2, k), nowMS+int64(k), 1)
+		}
+		budget.Register(prefilled)
+
+		require.Equal(t, 256, prefilled.Len(), "pre-filled Register must clamp new hub to effectiveFloor rather than evicting the node")
+		require.Equal(t, 10_000-256, hub0.Len(), "existing hub must lose at most effectiveFloor entries")
+		require.NoError(t, hub0.VerifyInvariants())
+		require.NoError(t, prefilled.VerifyInvariants())
+	})
+}
+
+// TestElasticReadyHubNodeWideL1CapPreventsCrossShardStarvation verifies P2-1:
+// 64 hubs mounted on TotalEntries=500,000, MaxEntriesPerL1=10,000. Tenant 1
+// floods all 64 hubs -> total Tenant 1 entries across ALL 64 hubs must stay
+// <= 10,000, and Tenant 2 on hub 63 must admit 300/300 entries.
+func TestElasticReadyHubNodeWideL1CapPreventsCrossShardStarvation(t *testing.T) {
+	const (
+		numShards       = 64
+		totalEntries    = DefaultReadyHubMaxEntries      // 500,000
+		maxEntriesPerL1 = DefaultReadyHubMaxEntriesPerL1 // 10,000
+		tenant2Entries  = 300
+	)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	nowMS := clk.NowMS()
+
+	budget := NewElasticReadyHubBudget(ElasticReadyHubBudgetConfig{
+		TotalEntries:    totalEntries,
+		PerHubFloor:     DefaultReadyHubBudgetPerHubFloor,
+		MaxEntriesPerL1: maxEntriesPerL1,
+		ChunkSize:       DefaultReadyHubBudgetChunk,
+		ReclaimBatch:    DefaultReadyHubBudgetReclaimBatch,
+	})
+	defer budget.Close()
+
+	hubs := make([]*ReadyHub, numShards)
+	for i := range numShards {
+		hubs[i] = NewReadyHubWithOptions(ReadyHubOptions{
+			Clock:           clk,
+			Budget:          budget,
+			MaxEntriesPerL1: maxEntriesPerL1,
+		})
+	}
+
+	// Tenant 1 floods 1,000 entries per hub across all 64 hubs (64,000 attempted).
+	for i := range numShards {
+		for k := uint64(1); k <= 1000; k++ {
+			hubs[i].OnPointerReady(makeBudgetTestPtr(1, uint64(i+1), k), nowMS+int64(k), 1)
+		}
+	}
+
+	var totalTenant1 int
+	for i := range numShards {
+		totalTenant1 += hubs[i].Len()
+		require.NoError(t, hubs[i].VerifyInvariants())
+	}
+	var t1ID [16]byte
+	binary.BigEndian.PutUint64(t1ID[8:], 1)
+	require.LessOrEqual(t, totalTenant1, maxEntriesPerL1,
+		"total Tenant 1 entries across all 64 hubs must be capped at node-wide MaxEntriesPerL1 (%d)", maxEntriesPerL1)
+	require.Equal(t, int64(totalTenant1), budget.L1Count(t1ID))
+
+	// Tenant 2 on hub 63 must admit 300/300 entries with zero starvation.
+	hub63 := hubs[numShards-1]
+	before63 := hub63.Len()
+	for k := uint64(1); k <= tenant2Entries; k++ {
+		hub63.OnPointerReady(makeBudgetTestPtr(2, 64, k), nowMS+int64(k), 1)
+	}
+	var t2ID [16]byte
+	binary.BigEndian.PutUint64(t2ID[8:], 2)
+	require.Equal(t, int64(tenant2Entries), budget.L1Count(t2ID), "Tenant 2 must admit 300/300 entries on hub 63")
+	require.Equal(t, before63+tenant2Entries, hub63.Len())
+	require.NoError(t, hub63.VerifyInvariants())
+
+	// Close all hubs and verify L1 counters and credits return cleanly to 0 / TotalEntries.
+	for _, h := range hubs {
+		h.Close()
+	}
+	require.Zero(t, budget.L1Count(t1ID))
+	require.Zero(t, budget.L1Count(t2ID))
+	st := budget.Stats()
+	require.Zero(t, st.GrantedEntries)
+	require.Equal(t, int64(totalEntries), st.FreeEntries)
+}
+
+// TestElasticReadyHubLazyFloorOnIdleMountZeroEvictions verifies P2-2:
+// Hub 0 fills TotalEntries, then 32 idle hubs call Register -> 0 entries are
+// evicted from Hub 0 (Hub 0 retains TotalEntries), and the instant idle Hub 1
+// receives work it promptly acquires its guaranteed floor.
+func TestElasticReadyHubLazyFloorOnIdleMountZeroEvictions(t *testing.T) {
+	const (
+		totalEntries = 10_000
+		perHubFloor  = 64
+		idleMounts   = 32
+	)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	nowMS := clk.NowMS()
+
+	budget := NewElasticReadyHubBudget(ElasticReadyHubBudgetConfig{
+		TotalEntries: totalEntries,
+		PerHubFloor:  perHubFloor,
+		ChunkSize:    32,
+		ReclaimBatch: 32,
+	})
+	defer budget.Close()
+
+	hub0 := NewReadyHubWithOptions(ReadyHubOptions{Clock: clk, Budget: budget})
+	defer hub0.Close()
+	for k := uint64(1); k <= totalEntries; k++ {
+		hub0.OnPointerReady(makeBudgetTestPtr(1, 1, k), nowMS+int64(k), 1)
+	}
+	require.Equal(t, totalEntries, hub0.Len())
+	require.Equal(t, int64(totalEntries), hub0.BudgetGranted())
+
+	// Mount 32 idle hubs after Hub 0 filled TotalEntries.
+	idleHubs := make([]*ReadyHub, idleMounts)
+	for i := range idleMounts {
+		idleHubs[i] = NewReadyHubWithOptions(ReadyHubOptions{Clock: clk, Budget: budget})
+		defer idleHubs[i].Close()
+	}
+
+	// Zero eager evictions and zero credit hoarding by idle hubs.
+	require.Equal(t, totalEntries, hub0.Len(), "mounting 32 idle hubs must evict 0 entries from hub0")
+	require.Equal(t, int64(totalEntries), hub0.BudgetGranted())
+	require.Zero(t, budget.Stats().Reclaims, "mounting idle hubs must trigger 0 reclaims")
+	for i, h := range idleHubs {
+		require.Zero(t, h.BudgetGranted(), "idle hub %d must hold 0 credits", i)
+	}
+
+	// The instant idle hub 0 actually receives work, it gets its guaranteed floor.
+	woken := idleHubs[0]
+	woken.OnPointerReady(makeBudgetTestPtr(2, 2, 1), nowMS, 1)
+	require.Eventually(t, func() bool {
+		return woken.BudgetGranted() >= perHubFloor
+	}, 2*time.Second, time.Millisecond)
+	for k := uint64(1); k <= perHubFloor; k++ {
+		woken.OnPointerReady(makeBudgetTestPtr(2, 2, k), nowMS+int64(k), 1)
+	}
+	require.Equal(t, perHubFloor, woken.Len())
+	require.Equal(t, totalEntries-perHubFloor, hub0.Len())
+	require.NoError(t, hub0.VerifyInvariants())
+	require.NoError(t, woken.VerifyInvariants())
+}
+
+// TestElasticReadyHubReclaimEvictsHeavyTenantBeforeSmallTenant verifies that
+// tenant-aware victim selection during elastic reclamation evicts from the
+// heaviest L1 tenant on a borrower hub before touching a small/quiet tenant on
+// that same hub (even when the small tenant has later/newer due timestamps).
+func TestElasticReadyHubReclaimEvictsHeavyTenantBeforeSmallTenant(t *testing.T) {
+	const (
+		totalEntries = 5010
+		heavyEntries = 5000
+		smallEntries = 10
+		perHubFloor  = 256
+	)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	nowMS := clk.NowMS()
+
+	for _, withL1Cap := range []bool{true, false} {
+		name := "without_l1_cap"
+		maxL1 := 0
+		if withL1Cap {
+			name = "with_l1_cap"
+			maxL1 = 5000
+		}
+		t.Run(name, func(t *testing.T) {
+			budget := NewElasticReadyHubBudget(ElasticReadyHubBudgetConfig{
+				TotalEntries:    totalEntries,
+				PerHubFloor:     perHubFloor,
+				MaxEntriesPerL1: maxL1,
+				ChunkSize:       64,
+				ReclaimBatch:    64,
+			})
+			defer budget.Close()
+
+			hub0 := NewReadyHubWithOptions(ReadyHubOptions{
+				Clock:           clk,
+				Budget:          budget,
+				MaxEntriesPerL1: maxL1,
+			})
+			hub1 := NewReadyHubWithOptions(ReadyHubOptions{
+				Clock:           clk,
+				Budget:          budget,
+				MaxEntriesPerL1: maxL1,
+			})
+			defer hub0.Close()
+			defer hub1.Close()
+
+			// Heavy tenant L1=1 has 5,000 older entries; small tenant L1=2 has
+			// 10 newer (later minAtMS) entries that global max-heap eviction
+			// would normally target first.
+			for k := uint64(1); k <= heavyEntries; k++ {
+				hub0.OnPointerReady(makeBudgetTestPtr(1, 1, k), nowMS-10_000+int64(k), 1)
+			}
+			for k := uint64(1); k <= smallEntries; k++ {
+				hub0.OnPointerReady(makeBudgetTestPtr(2, 2, k), nowMS+5_000+int64(k), 1)
+			}
+			require.Equal(t, totalEntries, hub0.Len())
+
+			// Wake hub1 and reclaim its guaranteed floor (256) from hub0.
+			require.Equal(t, int64(perHubFloor), budget.EnsureFloor(hub1))
+			require.Equal(t, totalEntries-perHubFloor, hub0.Len())
+			require.NoError(t, hub0.VerifyInvariants())
+
+			// Drain hub0 and verify ALL 10 small tenant entries survived while
+			// all 256 evictions came from the heavy tenant.
+			var heavyL1, smallL1 [16]byte
+			binary.BigEndian.PutUint64(heavyL1[8:], 1)
+			binary.BigEndian.PutUint64(smallL1[8:], 2)
+			var heavySurvived, smallSurvived int
+			for {
+				ptr, _, _, _, ok := hub0.SelectNext(nowMS+100_000, 0)
+				if !ok {
+					break
+				}
+				switch ptr.Scope.L1 {
+				case heavyL1:
+					heavySurvived++
+				case smallL1:
+					smallSurvived++
+				default:
+					t.Fatalf("unexpected tenant %x", ptr.Scope.L1)
+				}
+				hub0.OnPointerEmpty(ptr)
+			}
+			require.Equal(t, smallEntries, smallSurvived, "small tenant entries must survive reclamation")
+			require.Equal(t, heavyEntries-perHubFloor, heavySurvived, "reclamation must evict from heavy tenant first")
+		})
+	}
+}
+
+// TestElasticReadyHubReclaimStrictSubMillisecondWithHighL1AndDeferred verifies
+// P1-1 + P1-2: with 10,000 distinct L1 tenants plus deferred entries on a
+// borrower hub, ReclaimBatch=64 uses the O(1)/O(log |L1|) l1CountHeap and
+// O(1) deferred-before-claimable selection (zero linear scans), evicting from
+// the heavy tenant first in sub-millisecond/low-millisecond time.
+func TestElasticReadyHubReclaimStrictSubMillisecondWithHighL1AndDeferred(t *testing.T) {
+	const (
+		quietTenants = 10_000
+		heavyEntries = 1_000
+		deferredCnt  = 1_000
+		totalEntries = quietTenants + heavyEntries + deferredCnt
+		reclaimBatch = 64
+	)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	nowMS := clk.NowMS()
+
+	for _, withL1Cap := range []bool{true, false} {
+		name := "without_l1_cap"
+		maxL1 := 0
+		if withL1Cap {
+			name = "with_l1_cap"
+			maxL1 = 2000
+		}
+		t.Run(name, func(t *testing.T) {
+			budget := NewElasticReadyHubBudget(ElasticReadyHubBudgetConfig{
+				TotalEntries:    totalEntries,
+				PerHubFloor:     64,
+				MaxEntriesPerL1: maxL1,
+				ChunkSize:       64,
+				ReclaimBatch:    reclaimBatch,
+			})
+			defer budget.Close()
+
+			hub := NewReadyHubWithOptions(ReadyHubOptions{
+				Clock:           clk,
+				Budget:          budget,
+				MaxEntriesPerL1: maxL1,
+			})
+			defer hub.Close()
+
+			// 10,000 quiet L1 tenants (1 entry each).
+			for i := uint64(1); i <= quietTenants; i++ {
+				hub.OnPointerReady(makeBudgetTestPtr(i+10, i+10, 1), nowMS+5_000, 1)
+			}
+			// Heavy L1=1 with 1,000 selectable entries (older timestamps) + 1,000 deferred entries.
+			for k := uint64(1); k <= heavyEntries; k++ {
+				hub.OnPointerReady(makeBudgetTestPtr(1, 1, k), nowMS-5_000+int64(k), 1)
+			}
+			for k := uint64(1); k <= deferredCnt; k++ {
+				hub.OnReadyEvent(queue.ReadyEvent{
+					Kind:                    queue.ReadyEventReady,
+					Pointer:                 makeBudgetTestPtr(1, 1, heavyEntries+k),
+					MinAtMS:                 nowMS - 1_000 + int64(k),
+					Count:                   1,
+					AwaitingConfirm:         true,
+					ProvisionalLeaseUntilMS: nowMS + 60_000 + int64(k),
+				})
+			}
+			require.Equal(t, totalEntries, hub.Len())
+
+			start := time.Now()
+			reclaimed := budget.ReclaimFor(reclaimBatch)
+			elapsed := time.Since(start)
+			t.Logf("%s: ReclaimFor(%d) across %d distinct L1 tenants + %d deferred took %v",
+				name, reclaimBatch, quietTenants+1, deferredCnt, elapsed)
+
+			require.Equal(t, int64(reclaimBatch), reclaimed)
+			require.Less(t, elapsed, 10*time.Millisecond, "reclamation must be O(batch log N), never O(|L1|) or O(|deferred|)")
+			require.Equal(t, totalEntries-reclaimBatch, hub.Len())
+
+			// All 64 evictions must have come from heavy tenant L1=1's deferred entries,
+			// preserving 100% of the 10,000 quiet tenants.
+			hub.mu.Lock()
+			var heavyL1 [16]byte
+			binary.BigEndian.PutUint64(heavyL1[8:], 1)
+			heavyLeft := hub.l1TotalCount[l1GroupKey{id: heavyL1}]
+			quietCount := len(hub.l1TotalCount) - 1
+			hub.mu.Unlock()
+			require.Equal(t, heavyEntries+deferredCnt-reclaimBatch, heavyLeft)
+			require.Equal(t, quietTenants, quietCount, "all 10,000 quiet tenants must survive untouched")
+			require.NoError(t, hub.VerifyInvariants())
+		})
+	}
+}
+
+// TestElasticReadyHubFairShareReboundsAfterHubsDrain verifies P1-3:
+// TotalEntries=1200, PerHubFloor=256. 4 hubs fill to 300 each (fairShare=300).
+// 2 hubs drain to 0 (activeHubs drops 4 -> 2, fairShare rebounds 300 -> 600).
+// Hub A grabs all 600 freed credits (A=900, free=0). Hub B (at 300) bursts and
+// must converge to ~600 rather than staying starved at the stale fairShare 300.
+func TestElasticReadyHubFairShareReboundsAfterHubsDrain(t *testing.T) {
+	const (
+		totalEntries = 1200
+		perHubFloor  = 256
+	)
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	nowMS := clk.NowMS()
+
+	budget := NewElasticReadyHubBudget(ElasticReadyHubBudgetConfig{
+		TotalEntries: totalEntries,
+		PerHubFloor:  perHubFloor,
+		ChunkSize:    30, // exact divisor of 300 so each of 4 hubs holds exactly 300 credits
+		ReclaimBatch: 30,
+	})
+	defer budget.Close()
+
+	hubs := make([]*ReadyHub, 4)
+	for i := range 4 {
+		hubs[i] = NewReadyHubWithOptions(ReadyHubOptions{Clock: clk, Budget: budget})
+		defer hubs[i].Close()
+	}
+
+	// All 4 hubs fill to 300 entries each.
+	for i, h := range hubs {
+		for k := uint64(1); k <= 300; k++ {
+			h.OnPointerReady(makeBudgetTestPtr(uint64(i+1), uint64(i+1), k), nowMS+int64(k), 1)
+		}
+	}
+	require.Equal(t, int64(4), budget.activeHubs.Load())
+	require.Equal(t, int64(300), budget.FairShare())
+
+	// Hubs C and D drain back to 0 -> activeHubs drops 4 -> 2, fairShare rebounds 300 -> 600!
+	hubs[2].SyncReady(nil)
+	hubs[3].SyncReady(nil)
+	require.Equal(t, int64(2), budget.activeHubs.Load())
+	require.Equal(t, int64(600), budget.FairShare())
+
+	// Hub A grabs all 600 freed credits (A=900, free=0).
+	hubA, hubB := hubs[0], hubs[1]
+	for k := uint64(301); k <= 900; k++ {
+		hubA.OnPointerReady(makeBudgetTestPtr(1, 1, k), nowMS+int64(k), 1)
+	}
+	require.Equal(t, 900, hubA.Len())
+	require.Zero(t, budget.Stats().FreeEntries)
+
+	// Hub B (currently at 300) bursts: must trigger fair-share reclamation up to ~600!
+	nextB := uint64(301)
+	require.Eventually(t, func() bool {
+		for range 64 {
+			hubB.OnPointerReady(makeBudgetTestPtr(2, 2, nextB), nowMS+int64(nextB), 1)
+			nextB++
+		}
+		return hubB.Len() >= 550 && hubA.Len() <= 650
+	}, 3*time.Second, 2*time.Millisecond, "hubB must rebound to fair share ~600 after hubs C and D drained (got B=%d A=%d)", hubB.Len(), hubA.Len())
+
+	require.NoError(t, hubA.VerifyInvariants())
+	require.NoError(t, hubB.VerifyInvariants())
+}
+
+// TestElasticReadyHubL1CountsGCUnderNonSaturatedAndUnboundedLoad verifies P2:
+// ephemeral L1 counters in b.l1Counts are swept off ReadyHub.mu after draining
+// even when TotalEntries is never saturated, and when TotalEntries == 0 with
+// MaxEntriesPerL1 > 0.
+func TestElasticReadyHubL1CountsGCUnderNonSaturatedAndUnboundedLoad(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	nowMS := clk.NowMS()
+
+	for _, totalEntries := range []int{100_000, 0} {
+		name := "non_saturated_bounded"
+		if totalEntries == 0 {
+			name = "unbounded_total_with_l1_cap"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := NewElasticReadyHubBudget(ElasticReadyHubBudgetConfig{
+				TotalEntries:    totalEntries,
+				MaxEntriesPerL1: 100,
+			})
+			defer b.Close()
+
+			h := NewReadyHubWithOptions(ReadyHubOptions{Clock: clk, Budget: b})
+			defer h.Close()
+
+			// Churn 2,048 ephemeral L1 tenants (2 * readyHubBudgetL1GCThreshold,
+			// well below TotalEntries saturation).
+			const ephemeralTenants = 2 * readyHubBudgetL1GCThreshold
+			for i := uint64(1); i <= ephemeralTenants; i++ {
+				p := makeBudgetTestPtr(i, i, 1)
+				h.OnPointerReady(p, nowMS, 1)
+				h.OnPointerEmpty(p)
+			}
+
+			require.Eventually(t, func() bool {
+				return b.l1MapLen() < readyHubBudgetL1GCThreshold
+			}, 2*time.Second, 2*time.Millisecond,
+				"zero L1 counters must stay bounded below GC threshold after %d ephemeral tenants drain (remaining=%d)",
+				ephemeralTenants, b.l1MapLen())
+			require.NoError(t, h.VerifyInvariants())
+		})
+	}
 }
