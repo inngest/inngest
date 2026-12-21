@@ -154,7 +154,8 @@ export function useThreadTotals(time: string) {
   });
 }
 
-// `time` bounds the run stats; the agents themselves always list.
+// `time` bounds the counts only: every agent is listed, with its latest
+// activity, whatever it is.
 export function useAgents(time = '') {
   return useQuery({
     queryKey: ['agents', 'list', time],

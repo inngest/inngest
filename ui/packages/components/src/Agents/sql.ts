@@ -39,23 +39,27 @@ function since(column: string, time: string, now: number): string {
 }
 
 // Threads are counted by `agent_session`, the top-level thread a run belongs
-// to, so an agent's count is the number of threads it took part in.
-export const agentStatsSql = (scope: SqlScope = devServerScope, time = '', now = Date.now()) => `
+// to, so an agent's count is the number of threads it took part in. The time
+// window bounds the counts; last activity is the agent's latest ever.
+export const agentStatsSql = (scope: SqlScope = devServerScope, time = '', now = Date.now()) => {
+  const inWindow = `queued_at >= ${sinceSql(time, now) ?? 'toDateTime64(0, 3)'}`;
+  return `
 SELECT
   ${aliased(scope.functionColumn, 'function_slug')},
   argMax(${scope.appColumn}, queued_at) AS app,
-  uniqExact(${
+  uniqExactIf(${
     scope.cloud ? 's.id' : "sessions.id[indexOf(sessions.key, 'agent_session')]"
-  }) AS threads,
-  count() AS runs,
-  countIf(status = 'Failed') AS failed_runs,
+  }, ${inWindow}) AS threads,
+  countIf(${inWindow}) AS runs,
+  countIf(status = 'Failed' AND ${inWindow}) AS failed_runs,
   max(coalesce(ended_at, started_at, queued_at)) AS last_activity_at
 FROM runs${scope.cloud ? ' ARRAY JOIN sessions AS s' : ''}
 WHERE ${
-  scope.cloud ? "s.key = 'agent_session'" : "has(sessions.key, 'agent_session')"
-} AND ${notThreadFn(scope)}${since('queued_at', time, now)}
+    scope.cloud ? "s.key = 'agent_session'" : "has(sessions.key, 'agent_session')"
+  } AND ${notThreadFn(scope)}
 GROUP BY function_slug
 `;
+};
 
 export type AgentStatsRow = {
   function_slug: string;
