@@ -58,17 +58,24 @@ it('limits discovery to enrolled accounts outside branch environments and waits 
     (env) => useComputeOverviewAccess(env),
     { initialProps: production },
   );
-  expect(result.current).toEqual({ compute: null, isPending: true });
+  expect(result.current).toEqual({
+    compute: null,
+    branch: false,
+    isPending: true,
+  });
   query.mockReturnValue([{ data: { account } }]);
   rerender(production);
   expect(result.current.compute?.status).toBe('VERIFIED');
   rerender(staging);
+  expect(result.current).toMatchObject({ branch: false });
   expect(result.current.compute?.status).toBe('VERIFIED');
+  // A branch still checks access, so a link to its Compute pages can explain
+  // that branches are not supported instead of showing not found.
   rerender(branch);
-  expect(result.current.compute).toBeNull();
-  expect(query).toHaveBeenLastCalledWith(
-    expect.objectContaining({ pause: true }),
-  );
+  expect(result.current).toMatchObject({ branch: true });
+  expect(result.current.compute?.status).toBe('VERIFIED');
+  rerender({ type: EnvironmentType.BranchParent, hasParent: false });
+  expect(result.current).toMatchObject({ branch: true });
   account.computeVerification.status = 'DISABLED';
   rerender(production);
   expect(result.current.compute).toBeNull();
