@@ -1762,3 +1762,225 @@ func (d *DB) ApplyGroupBatch(
 	}
 	return nil
 }
+
+// GroupPartitionApply describes one partition's mutations and updated
+// PartitionMeta to apply atomically inside DB.ApplyGroupOps.
+type GroupPartitionApply struct {
+	Handle *PartitionHandle
+	Fn     func(w *PartitionWriter) error
+	Meta   PartitionMeta
+}
+
+// ApplyGroupOps atomically applies mutations and PartitionMeta updates across
+// multiple PartitionHandles belonging to (d, groupID) and monotonically updates
+// [0x00][groupID] in ONE Pebble batch.
+//
+// Handles are locked in strictly ascending PartitionID order to guarantee
+// deadlock freedom across concurrent multi-partition batches, and the batch
+// owned by the lowest-PartitionID handle is reused with zero map or batch
+// allocations. Any validation or callback error aborts the entire batch without
+// mutating Pebble or handle metadata.
+func (d *DB) ApplyGroupOps(groupID uint32, groupAppliedLSN uint64, ops []GroupPartitionApply) error {
+	if len(ops) == 0 {
+		if groupAppliedLSN == 0 {
+			return nil
+		}
+		if err := d.acquireOp(); err != nil {
+			return err
+		}
+		defer d.releaseOp()
+
+		d.incMu.RLock()
+		defer d.incMu.RUnlock()
+
+		gs, err := d.groupLSNEntry(groupID)
+		if err != nil {
+			return err
+		}
+		gs.mu.Lock()
+		defer gs.mu.Unlock()
+		if groupAppliedLSN <= gs.lsn.Load() {
+			return nil
+		}
+		b := d.pebble.NewBatch()
+		defer func() { _ = b.Close() }()
+		var gkBuf [GroupMetaKeyLen]byte
+		var gvBuf [groupMetaValLen]byte
+		if err := b.Set(
+			EncodeGroupMetaKey(&gkBuf, groupID),
+			EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}),
+			nil,
+		); err != nil {
+			return err
+		}
+		if _, err := d.applyBatch(b); err != nil {
+			return err
+		}
+		advanceAtomicMax(&gs.lsn, groupAppliedLSN)
+		return nil
+	}
+
+	if len(ops) == 1 {
+		h := ops[0].Handle
+		if h == nil || h.db != d || h.groupID != groupID {
+			return fmt.Errorf("%w: handle does not belong to (db, group=%d)", ErrInvalidGroupBatch, groupID)
+		}
+		return h.Apply(ops[0].Fn, ops[0].Meta, groupAppliedLSN)
+	}
+
+	var orderBuf [16]int
+	var order []int
+	if len(ops) <= len(orderBuf) {
+		order = orderBuf[:len(ops)]
+	} else {
+		order = make([]int, len(ops))
+	}
+	for i := range ops {
+		h := ops[i].Handle
+		if h == nil || h.db != d || h.groupID != groupID {
+			return fmt.Errorf("%w: handle does not belong to (db, group=%d)", ErrInvalidGroupBatch, groupID)
+		}
+		order[i] = i
+	}
+	// Sort indices ascending by PartitionID so applyMu is always acquired in
+	// strict canonical ascending PartitionID order (zero AB-BA deadlock).
+	for i := 1; i < len(order); i++ {
+		idx := order[i]
+		pid := ops[idx].Handle.partID
+		j := i - 1
+		for j >= 0 && ops[order[j]].Handle.partID > pid {
+			order[j+1] = order[j]
+			j--
+		}
+		order[j+1] = idx
+	}
+	for i := 1; i < len(order); i++ {
+		if ops[order[i-1]].Handle.partID == ops[order[i]].Handle.partID {
+			return fmt.Errorf("%w: duplicate partition %d", ErrInvalidGroupBatch, ops[order[i]].Handle.partID)
+		}
+	}
+
+	locked := 0
+	defer func() {
+		for i := locked - 1; i >= 0; i-- {
+			ops[order[i]].Handle.applyMu.Unlock()
+		}
+	}()
+	for _, idx := range order {
+		ops[idx].Handle.applyMu.Lock()
+		locked++
+	}
+
+	if err := d.acquireOp(); err != nil {
+		return err
+	}
+	defer d.releaseOp()
+
+	d.incMu.RLock()
+	defer d.incMu.RUnlock()
+
+	type groupOpState struct {
+		prefix [DataPrefixLen]byte
+		upper  [DataPrefixLen]byte
+		merged PartitionMeta
+	}
+	var statesBuf [16]groupOpState
+	var states []groupOpState
+	if len(order) <= len(statesBuf) {
+		states = statesBuf[:len(order)]
+	} else {
+		states = make([]groupOpState, len(order))
+	}
+
+	// Validate every handle and merge metadata before writing anything to the batch.
+	for k, idx := range order {
+		h := ops[idx].Handle
+		h.stateMu.RLock()
+		if h.closed {
+			h.stateMu.RUnlock()
+			return ErrClosed
+		}
+		if h.hidden {
+			h.stateMu.RUnlock()
+			return ErrPartitionDeleted
+		}
+		inc := h.incarnation
+		prefix := h.prefix
+		upper := h.upper
+		curMeta := h.meta
+		h.stateMu.RUnlock()
+
+		merged, err := mergeApplyMeta(curMeta, inc, ops[idx].Meta, groupAppliedLSN)
+		if err != nil {
+			return err
+		}
+		states[k] = groupOpState{
+			prefix: prefix,
+			upper:  upper,
+			merged: merged,
+		}
+	}
+
+	b := ops[order[0]].Handle.batch
+	b.Reset()
+	defer b.Reset()
+
+	w := PartitionWriter{batch: b}
+	var mkBuf [PartMetaKeyLen]byte
+	var mvBuf [partMetaValLen]byte
+	for k, idx := range order {
+		op := &ops[idx]
+		st := &states[k]
+		if op.Fn != nil {
+			w.prefix = st.prefix
+			w.upper = st.upper
+			w.mutated = false
+			if err := op.Fn(&w); err != nil {
+				return err
+			}
+		}
+		mv, err := EncodePartMeta(&mvBuf, st.merged)
+		if err != nil {
+			return err
+		}
+		if err := b.Set(EncodePartMetaKey(&mkBuf, groupID, op.Handle.partID), mv, nil); err != nil {
+			return err
+		}
+	}
+
+	var gs *groupLSNState
+	if groupAppliedLSN > 0 {
+		var err error
+		gs, err = d.groupLSNEntry(groupID)
+		if err != nil {
+			return err
+		}
+		gs.mu.Lock()
+		defer gs.mu.Unlock()
+		if groupAppliedLSN > gs.lsn.Load() {
+			var gkBuf [GroupMetaKeyLen]byte
+			var gvBuf [groupMetaValLen]byte
+			if err := b.Set(
+				EncodeGroupMetaKey(&gkBuf, groupID),
+				EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}),
+				nil,
+			); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err := d.applyBatch(b); err != nil {
+		return err
+	}
+	if gs != nil {
+		advanceAtomicMax(&gs.lsn, groupAppliedLSN)
+	}
+	for k, idx := range order {
+		h := ops[idx].Handle
+		h.stateMu.Lock()
+		h.meta = states[k].merged
+		h.stateMu.Unlock()
+	}
+	return nil
+}

@@ -314,7 +314,7 @@ func (r *kvClusterTraceRecorder) readDurableEngLocked(nodeID string) (kvSpecEng,
 		Dir:           poolDir,
 		FS:            cloneFS,
 		Class:         pebblepool.ClassKV,
-		NumDBs:        1,
+		NumDBs:        pebblepool.DefaultKVNumDBs,
 		MemTableBytes: 256 << 10,
 	})
 	if err != nil {

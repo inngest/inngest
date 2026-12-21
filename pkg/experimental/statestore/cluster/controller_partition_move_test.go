@@ -65,8 +65,10 @@ type fakePartitionMoveCluster struct {
 	failSnapChunkOnce    bool // optional: inject transient error after chunk 1
 	disableRetarget      bool
 	onAfterActivate      func() // optional hook to simulate crash between ActivatePartition and AckActivated
+	onInstallTail        func(groupID uint32, partID partition.PartitionID, durableSeq partition.PartitionSeq)
 
 	// Protocol audit counters and invariant latches.
+	fetchTailCalls        int
 	freezeCalls           int
 	reclaimCalls          int
 	unfreezeCalls         int
@@ -410,6 +412,7 @@ func (c *fakePartitionMoveCluster) FetchTail(_ context.Context, groupID uint32, 
 	req = roundTripCodec(c.t, req, EncodePartTailFetchReq, DecodePartTailFetchReq)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.fetchTailCalls++
 	if !c.alive[groupID] {
 		return PartTailFetchResp{}, ErrPeerUnavailable
 	}
@@ -481,6 +484,12 @@ func (c *fakePartitionMoveCluster) InstallTail(_ context.Context, groupID uint32
 		ps.log = append(ps.log, fakePartOp{seq: ps.durableSeq, key: k, val: v})
 	}
 	resp := PartTailInstallResp{DurableSeq: ps.durableSeq}
+	hook := c.onInstallTail
+	c.mu.Unlock()
+	if hook != nil {
+		hook(groupID, req.PartitionID, resp.DurableSeq)
+	}
+	c.mu.Lock()
 	return roundTripCodec(c.t, resp, EncodePartTailInstallResp, DecodePartTailInstallResp), nil
 }
 
@@ -2094,6 +2103,180 @@ func TestControllerPartitionMovePostFreezePrefersAbortOverColdRetarget(t *testin
 		require.Equal(t, g3, row.Migration.TargetGroupID)
 
 		runMoveToCompletion(t, orch, cl.coord, partID, 20)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+}
+
+// TestPartitionMovePreFreezeHotTailConvergence verifies Fix 1 (Step 2 tight
+// catchup loop and stall safeguard) when FreezeOnlyWhenZeroLag is false:
+//
+//   - Subtest A: a hot partition where every FetchTail sees lagBefore > maxGap
+//     (and concurrent writes keep arriving while InstallTail runs) converges in
+//     a tight loop inside a single StepPartitionMove call, proposes
+//     CmdPartitionMarkFreezeSent once remainingLag <= maxGap, and completes all
+//     7 steps with zero data loss.
+//   - Subtest B: a sustained ultra-hot partition whose write rate exceeds the
+//     single-stream drain rate (remainingLag plateaus/grows above maxGap but
+//     <= defaultMaxPreFreezeForceFreezeLag) breaks out via the 3-round stall
+//     safeguard, freezes, drains the frozen tail, and completes all 7 steps
+//     with zero data loss.
+func TestPartitionMovePreFreezeHotTailConvergence(t *testing.T) {
+	t.Run("hot_partition_converges_in_tight_loop_despite_lagBefore_gt_maxGap", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+		for i := 1; i <= 5; i++ {
+			_, err := cl.Write(g1, partID, fmt.Sprintf("k%03d", i), fmt.Sprintf("v%03d", i))
+			require.NoError(t, err)
+		}
+
+		// Each encoded fakePartOp payload for "k001"/"v001" is 16 bytes, so
+		// TailFetchBytes=120 drains 7 batches per FetchTail round.
+		orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{
+			TailFetchBytes:   120,
+			MaxFreezeTailGap: 4,
+		})
+
+		ctx := context.Background()
+		_, err := orch.StartMove(ctx, 1, partID, g2)
+		require.NoError(t, err)
+
+		// Step 1b: install snapshot at seq 5 on g2.
+		done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+
+		// Queue 18 writes (seqs 6..23) so round 0 starts with lagBefore = 18 > maxGap (4).
+		writeIdx := 5
+		writeBatch := func(n int) {
+			for range n {
+				writeIdx++
+				_, werr := cl.Write(g1, partID, fmt.Sprintf("k%03d", writeIdx), fmt.Sprintf("v%03d", writeIdx))
+				if errors.Is(werr, ErrPartFrozen) {
+					return
+				}
+				require.NoError(t, werr)
+			}
+		}
+		writeBatch(18)
+
+		// Continuously append writes during InstallTail so EVERY FetchTail
+		// round observes lagBefore > maxGap (under the old single-round
+		// lagBefore > maxGap gate this livelocked Step 2 forever):
+		//   round 0: lagBefore=18, drains 7 -> remainingLag=11; hook adds 3 (g1=26)
+		//   round 1: lagBefore=14, drains 7 -> remainingLag=7;  hook adds 2 (g1=28)
+		//   round 2: lagBefore=9,  drains 7 -> remainingLag=2 <= 4 -> MarkFreezeSent!
+		//            hook adds 5 more concurrently during InstallTail (drained post-freeze).
+		installRound := 0
+		cl.onInstallTail = func(_ uint32, _ partition.PartitionID, _ partition.PartitionSeq) {
+			installRound++
+			switch installRound {
+			case 1:
+				writeBatch(3)
+			case 2:
+				writeBatch(2)
+			case 3:
+				writeBatch(5)
+			}
+		}
+
+		// A single StepPartitionMove must run the tight catchup loop and commit
+		// CmdPartitionMarkFreezeSent without yielding between rounds.
+		done, err = orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+
+		row, ok := cl.coord.Table().Partition(partID)
+		require.True(t, ok)
+		require.NotNil(t, row.Migration)
+		require.True(t, row.Migration.FreezeSent, "tight catchup loop must commit FreezeSent in one step once remainingLag <= maxGap")
+		require.Equal(t, 3, cl.fetchTailCalls, "expected 3 tight FetchTail rounds inside one stepPreFreeze call")
+
+		// Disable hook writes once past freeze and finish Steps 3..7 cleanly.
+		cl.onInstallTail = nil
+		runMoveToCompletion(t, orch, cl.coord, partID, 25)
+
+		row, ok = cl.coord.Table().Partition(partID)
+		require.True(t, ok)
+		require.Nil(t, row.Migration)
+		require.Equal(t, g2, row.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(2), row.OwnershipEpoch)
+		require.True(t, row.OwnerActivated)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("sustained_ultra_hot_partition_breaks_out_via_stall_safeguard", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+		for i := 1; i <= 5; i++ {
+			_, err := cl.Write(g1, partID, fmt.Sprintf("k%03d", i), fmt.Sprintf("v%03d", i))
+			require.NoError(t, err)
+		}
+
+		// TailFetchBytes=50 drains 3 batches (48 bytes) per FetchTail round.
+		orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{
+			TailFetchBytes:   50,
+			MaxFreezeTailGap: 4,
+		})
+
+		ctx := context.Background()
+		_, err := orch.StartMove(ctx, 1, partID, g2)
+		require.NoError(t, err)
+
+		// Step 1b: install snapshot at seq 5 on g2.
+		done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+
+		writeIdx := 5
+		writeBatch := func(n int) {
+			for range n {
+				writeIdx++
+				_, werr := cl.Write(g1, partID, fmt.Sprintf("k%03d", writeIdx), fmt.Sprintf("v%03d", writeIdx))
+				if errors.Is(werr, ErrPartFrozen) {
+					return
+				}
+				require.NoError(t, werr)
+			}
+		}
+		// Start 10 batches behind snapshot.
+		writeBatch(10)
+
+		// Write 4 batches on every InstallTail (> 3 batches drained/round) so
+		// remainingLag grows 7 -> 8 -> 9 -> 10 across rounds 0..3.
+		cl.onInstallTail = func(_ uint32, _ partition.PartitionID, _ partition.PartitionSeq) {
+			writeBatch(4)
+		}
+
+		// Round 0: lag=7; Round 1: lag=8 (stall=1); Round 2: lag=9 (stall=2);
+		// Round 3: lag=10 (stall=3 >= preFreezeStallThreshold && <= forceFreezeLag)
+		// -> breaks out early and proposes CmdPartitionMarkFreezeSent!
+		done, err = orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+
+		row, ok := cl.coord.Table().Partition(partID)
+		require.True(t, ok)
+		require.NotNil(t, row.Migration)
+		require.True(t, row.Migration.FreezeSent, "stall safeguard must break out and mark FreezeSent")
+		require.Equal(t, 4, cl.fetchTailCalls, "expected stall safeguard to break out after 4 rounds (1 baseline + 3 stalled)")
+
+		// Complete Steps 3..7 (source freezes, rejecting any further hook writes
+		// with ErrPartFrozen, Step 4a drains the remaining frozen tail across
+		// multiple rounds, and Steps 5..7 activate and reclaim cleanly).
+		runMoveToCompletion(t, orch, cl.coord, partID, 40)
+
+		row, ok = cl.coord.Table().Partition(partID)
+		require.True(t, ok)
+		require.Nil(t, row.Migration)
+		require.Equal(t, g2, row.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(2), row.OwnershipEpoch)
+		require.True(t, row.OwnerActivated)
 		cl.assertOwnerMatchesOracle(partID)
 	})
 }

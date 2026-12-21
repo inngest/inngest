@@ -874,6 +874,7 @@ type Node struct {
 	kvCacheMu     sync.Mutex
 	kvSharedCache *pebble.Cache
 	kvOwnedCache  bool
+	kvPoolInitMu  sync.Mutex
 	kvPool        *pebblepool.Pool
 	kvMemPool     *pebblepool.MemPool
 	kvMetrics     kvNodeMetricsState

@@ -17,12 +17,27 @@ const (
 	// snapshot chunk RPC (1 MiB).
 	DefaultPartSnapChunkBytes uint32 = 1 << 20
 	// DefaultPartTailFetchBytes is the default payload byte budget per tail
-	// batch fetch RPC (1 MiB).
-	DefaultPartTailFetchBytes uint32 = 1 << 20
+	// batch fetch RPC (4 MiB, safely within CallBulk's 40 MiB frame limit).
+	DefaultPartTailFetchBytes uint32 = 4 << 20
 	// DefaultPartMaxFreezeTailGap is the default pre-freeze sequence lag
 	// ceiling between source CommittedSeq and target DurableSeq before
 	// durably marking FreezeSent in the control plane.
-	DefaultPartMaxFreezeTailGap uint64 = 16
+	DefaultPartMaxFreezeTailGap uint64 = 512
+
+	// defaultMaxPreFreezeCatchupRounds bounds tight consecutive FetchTail +
+	// InstallTail catchup rounds inside a single stepPreFreeze call so hot
+	// partitions converge without yielding Controller.StepInterval per round
+	// while still bounding per-tick controller work.
+	defaultMaxPreFreezeCatchupRounds = 16
+	// defaultMaxPreFreezeForceFreezeLag caps the remaining lag under which
+	// stepPreFreeze proceeds to CmdPartitionMarkFreezeSent when catchup stalls
+	// or exhausts its tight round budget on a sustained hot writer (Step 3
+	// Freeze + Step 4a frozen tail drain safely finishes any bounded lag).
+	defaultMaxPreFreezeForceFreezeLag uint64 = 16384
+	// preFreezeStallThreshold is the number of consecutive non-shrinking
+	// catchup rounds before breaking out to FreezeSent when within
+	// defaultMaxPreFreezeForceFreezeLag.
+	preFreezeStallThreshold = 3
 )
 
 // PartitionMoveTransport abstracts inter-group partition migration RPCs so the
@@ -612,69 +627,165 @@ func (o *PartitionMoveOrchestrator) stepPreFreeze(
 	}
 
 	// Step 2: Fetch and install strictly committed tail batches after destStatus.DurableSeq.
-	fetchResp, err := o.transport.FetchTail(ctx, m.SrcGroupID, PartTailFetchReq{
-		GroupID:        m.SrcGroupID,
-		PartitionID:    row.PartitionID,
-		OwnershipEpoch: row.OwnershipEpoch,
-		AfterSeq:       destStatus.DurableSeq,
-		MaxBytes:       o.cfg.TailFetchBytes,
-	})
-	if err != nil {
-		return false, err
-	}
-	if rerr := fetchResp.Err.Err(); rerr != nil {
-		// If source compacted its WAL past destStatus.DurableSeq (e.g. after a
-		// same-epoch CancelPreFreeze retry), fall back to a fresh snapshot
-		// instead of wedging the migration.
-		if errors.Is(rerr, ErrNeedCatchup) {
-			if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
-				return false, err
-			}
-			return false, nil
-		}
-		return false, rerr
-	}
-	if fetchResp.CommittedSeq < destStatus.DurableSeq {
-		return false, fmt.Errorf("%w: target durable seq %d exceeds source committed seq %d",
-			ErrPartSeqGap, destStatus.DurableSeq, fetchResp.CommittedSeq)
-	}
-
-	lagBefore := uint64(fetchResp.CommittedSeq - destStatus.DurableSeq)
-	durableSeq := destStatus.DurableSeq
-	if len(fetchResp.Batches) > 0 {
-		lastSeq, err := validateTailBatches(durableSeq, fetchResp.CommittedSeq, fetchResp.Batches)
-		if err != nil {
-			return false, err
-		}
-		instResp, err := o.transport.InstallTail(ctx, m.TargetGroupID, PartTailInstallReq{
-			GroupID:       m.TargetGroupID,
-			PartitionID:   row.PartitionID,
-			ExpectedEpoch: row.OwnershipEpoch,
-			Batches:       fetchResp.Batches,
-			TargetGen:     m.TargetGen,
+	maxGap := o.maxFreezeTailGap()
+	if o.cfg.FreezeOnlyWhenZeroLag {
+		// Preserve exact single-round strict zero-lag semantics for deterministic
+		// unit and everystate conformance tests.
+		fetchResp, err := o.transport.FetchTail(ctx, m.SrcGroupID, PartTailFetchReq{
+			GroupID:        m.SrcGroupID,
+			PartitionID:    row.PartitionID,
+			OwnershipEpoch: row.OwnershipEpoch,
+			AfterSeq:       destStatus.DurableSeq,
+			MaxBytes:       o.cfg.TailFetchBytes,
 		})
 		if err != nil {
 			return false, err
 		}
-		if rerr := instResp.Err.Err(); rerr != nil {
+		if rerr := fetchResp.Err.Err(); rerr != nil {
+			// If source compacted its WAL past destStatus.DurableSeq (e.g. after a
+			// same-epoch CancelPreFreeze retry), fall back to a fresh snapshot
+			// instead of wedging the migration.
+			if errors.Is(rerr, ErrNeedCatchup) {
+				if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
 			return false, rerr
 		}
-		if instResp.DurableSeq < lastSeq || instResp.DurableSeq > fetchResp.CommittedSeq {
-			return false, fmt.Errorf("%w: target tail install returned durable seq %d (expected [%d, %d])",
-				ErrPartSeqGap, instResp.DurableSeq, lastSeq, fetchResp.CommittedSeq)
+		if fetchResp.CommittedSeq < destStatus.DurableSeq {
+			return false, fmt.Errorf("%w: target durable seq %d exceeds source committed seq %d",
+				ErrPartSeqGap, destStatus.DurableSeq, fetchResp.CommittedSeq)
 		}
-		durableSeq = instResp.DurableSeq
-	}
 
-	remainingLag := uint64(fetchResp.CommittedSeq - durableSeq)
-	maxGap := o.maxFreezeTailGap()
-	if len(fetchResp.Batches) == 0 && remainingLag > maxGap {
-		return false, fmt.Errorf("%w: source committed seq %d exceeds target durable seq %d with empty tail fetch",
-			ErrPartSeqGap, fetchResp.CommittedSeq, durableSeq)
-	}
-	if lagBefore > maxGap || remainingLag > maxGap {
-		// Still catching up tail; yield for another Step 2 round.
-		return false, nil
+		lagBefore := uint64(fetchResp.CommittedSeq - destStatus.DurableSeq)
+		durableSeq := destStatus.DurableSeq
+		if len(fetchResp.Batches) > 0 {
+			lastSeq, err := validateTailBatches(durableSeq, fetchResp.CommittedSeq, fetchResp.Batches)
+			if err != nil {
+				return false, err
+			}
+			instResp, err := o.transport.InstallTail(ctx, m.TargetGroupID, PartTailInstallReq{
+				GroupID:       m.TargetGroupID,
+				PartitionID:   row.PartitionID,
+				ExpectedEpoch: row.OwnershipEpoch,
+				Batches:       fetchResp.Batches,
+				TargetGen:     m.TargetGen,
+			})
+			if err != nil {
+				return false, err
+			}
+			if rerr := instResp.Err.Err(); rerr != nil {
+				return false, rerr
+			}
+			if instResp.DurableSeq < lastSeq || instResp.DurableSeq > fetchResp.CommittedSeq {
+				return false, fmt.Errorf("%w: target tail install returned durable seq %d (expected [%d, %d])",
+					ErrPartSeqGap, instResp.DurableSeq, lastSeq, fetchResp.CommittedSeq)
+			}
+			durableSeq = instResp.DurableSeq
+		}
+
+		remainingLag := uint64(fetchResp.CommittedSeq - durableSeq)
+		if len(fetchResp.Batches) == 0 && remainingLag > maxGap {
+			return false, fmt.Errorf("%w: source committed seq %d exceeds target durable seq %d with empty tail fetch",
+				ErrPartSeqGap, fetchResp.CommittedSeq, durableSeq)
+		}
+		if lagBefore > maxGap || remainingLag > maxGap {
+			// Still catching up tail; yield for another Step 2 round.
+			return false, nil
+		}
+	} else {
+		// Run a bounded tight catchup loop without yielding Controller.StepInterval
+		// between rounds so hot partitions converge and never livelock Step 2.
+		curDurableSeq := destStatus.DurableSeq
+		var (
+			prevRemainingLag uint64
+			stalledRounds    int
+			readyToFreeze    bool
+		)
+		for round := 0; round < defaultMaxPreFreezeCatchupRounds; round++ {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			fetchResp, err := o.transport.FetchTail(ctx, m.SrcGroupID, PartTailFetchReq{
+				GroupID:        m.SrcGroupID,
+				PartitionID:    row.PartitionID,
+				OwnershipEpoch: row.OwnershipEpoch,
+				AfterSeq:       curDurableSeq,
+				MaxBytes:       o.cfg.TailFetchBytes,
+			})
+			if err != nil {
+				return false, err
+			}
+			if rerr := fetchResp.Err.Err(); rerr != nil {
+				// If source compacted its WAL past curDurableSeq (e.g. after a
+				// same-epoch CancelPreFreeze retry), fall back to a fresh snapshot
+				// instead of wedging the migration.
+				if errors.Is(rerr, ErrNeedCatchup) {
+					if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+						return false, err
+					}
+					return false, nil
+				}
+				return false, rerr
+			}
+			if fetchResp.CommittedSeq < curDurableSeq {
+				return false, fmt.Errorf("%w: target durable seq %d exceeds source committed seq %d",
+					ErrPartSeqGap, curDurableSeq, fetchResp.CommittedSeq)
+			}
+
+			if len(fetchResp.Batches) > 0 {
+				lastSeq, err := validateTailBatches(curDurableSeq, fetchResp.CommittedSeq, fetchResp.Batches)
+				if err != nil {
+					return false, err
+				}
+				instResp, err := o.transport.InstallTail(ctx, m.TargetGroupID, PartTailInstallReq{
+					GroupID:       m.TargetGroupID,
+					PartitionID:   row.PartitionID,
+					ExpectedEpoch: row.OwnershipEpoch,
+					Batches:       fetchResp.Batches,
+					TargetGen:     m.TargetGen,
+				})
+				if err != nil {
+					return false, err
+				}
+				if rerr := instResp.Err.Err(); rerr != nil {
+					return false, rerr
+				}
+				if instResp.DurableSeq < lastSeq || instResp.DurableSeq > fetchResp.CommittedSeq {
+					return false, fmt.Errorf("%w: target tail install returned durable seq %d (expected [%d, %d])",
+						ErrPartSeqGap, instResp.DurableSeq, lastSeq, fetchResp.CommittedSeq)
+				}
+				curDurableSeq = instResp.DurableSeq
+			}
+
+			remainingLag := uint64(fetchResp.CommittedSeq - curDurableSeq)
+			if len(fetchResp.Batches) == 0 && remainingLag > maxGap {
+				return false, fmt.Errorf("%w: source committed seq %d exceeds target durable seq %d with empty tail fetch",
+					ErrPartSeqGap, fetchResp.CommittedSeq, curDurableSeq)
+			}
+			if remainingLag <= maxGap {
+				readyToFreeze = true
+				break
+			}
+			if round > 0 {
+				if remainingLag >= prevRemainingLag {
+					stalledRounds++
+				} else {
+					stalledRounds = 0
+				}
+			}
+			prevRemainingLag = remainingLag
+			if stalledRounds >= preFreezeStallThreshold && remainingLag <= defaultMaxPreFreezeForceFreezeLag {
+				readyToFreeze = true
+				break
+			}
+		}
+		if !readyToFreeze {
+			// Still actively shrinking (or above force-freeze lag cap); yield
+			// for controller fairness and continue draining on the next tick.
+			return false, nil
+		}
 	}
 
 	// Step 3a: Durably commit FreezeSent in CP BEFORE ever calling FreezePartition.

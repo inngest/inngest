@@ -945,6 +945,172 @@ func (h *MemPartitionHandle) Apply(fn func(w *MemPartitionWriter) error, meta Pa
 	return nil
 }
 
+// MemGroupPartitionApply describes one partition's mutations and updated
+// PartitionMeta to apply atomically inside MemDB.ApplyGroupOps.
+type MemGroupPartitionApply struct {
+	Handle *MemPartitionHandle
+	Fn     func(w *MemPartitionWriter) error
+	Meta   PartitionMeta
+}
+
+// ApplyGroupOps mirrors DB.ApplyGroupOps on MemDB: atomically applies
+// mutations and PartitionMeta updates across multiple MemPartitionHandles
+// belonging to (d, groupID) and monotonically updates [0x00][groupID] under
+// one MemDB.mu lock.
+func (d *MemDB) ApplyGroupOps(groupID uint32, groupAppliedLSN uint64, ops []MemGroupPartitionApply) error {
+	if len(ops) == 0 {
+		if groupAppliedLSN == 0 {
+			return nil
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.closed {
+			return ErrClosed
+		}
+		d.writeGroupLSNIfHigherLocked(groupID, groupAppliedLSN)
+		return nil
+	}
+
+	if len(ops) == 1 {
+		h := ops[0].Handle
+		if h == nil || h.db != d || h.groupID != groupID {
+			return fmt.Errorf("%w: handle does not belong to (db, group=%d)", ErrInvalidGroupBatch, groupID)
+		}
+		return h.Apply(ops[0].Fn, ops[0].Meta, groupAppliedLSN)
+	}
+
+	var orderBuf [16]int
+	var order []int
+	if len(ops) <= len(orderBuf) {
+		order = orderBuf[:len(ops)]
+	} else {
+		order = make([]int, len(ops))
+	}
+	for i := range ops {
+		h := ops[i].Handle
+		if h == nil || h.db != d || h.groupID != groupID {
+			return fmt.Errorf("%w: handle does not belong to (db, group=%d)", ErrInvalidGroupBatch, groupID)
+		}
+		order[i] = i
+	}
+	for i := 1; i < len(order); i++ {
+		idx := order[i]
+		pid := ops[idx].Handle.partID
+		j := i - 1
+		for j >= 0 && ops[order[j]].Handle.partID > pid {
+			order[j+1] = order[j]
+			j--
+		}
+		order[j+1] = idx
+	}
+	for i := 1; i < len(order); i++ {
+		if ops[order[i-1]].Handle.partID == ops[order[i]].Handle.partID {
+			return fmt.Errorf("%w: duplicate partition %d", ErrInvalidGroupBatch, ops[order[i]].Handle.partID)
+		}
+	}
+
+	locked := 0
+	defer func() {
+		for i := locked - 1; i >= 0; i-- {
+			ops[order[i]].Handle.applyMu.Unlock()
+		}
+	}()
+	for _, idx := range order {
+		ops[idx].Handle.applyMu.Lock()
+		locked++
+	}
+
+	d.incMu.RLock()
+	defer d.incMu.RUnlock()
+
+	type memOpState struct {
+		prefix  [DataPrefixLen]byte
+		upper   [DataPrefixLen]byte
+		merged  PartitionMeta
+		writer  MemPartitionWriter
+		metaKey [PartMetaKeyLen]byte
+		metaVal [partMetaValLen]byte
+		mvLen   int
+	}
+	var statesBuf [16]memOpState
+	var states []memOpState
+	if len(order) <= len(statesBuf) {
+		states = statesBuf[:len(order)]
+	} else {
+		states = make([]memOpState, len(order))
+	}
+
+	// Validate all handles and merge metadata before executing any Fn callbacks.
+	for k, idx := range order {
+		h := ops[idx].Handle
+		h.stateMu.RLock()
+		if h.closed {
+			h.stateMu.RUnlock()
+			return ErrClosed
+		}
+		if h.hidden {
+			h.stateMu.RUnlock()
+			return ErrPartitionDeleted
+		}
+		inc := h.incarnation
+		prefix := h.prefix
+		upper := h.upper
+		curMeta := h.meta
+		h.stateMu.RUnlock()
+
+		merged, err := mergeApplyMeta(curMeta, inc, ops[idx].Meta, groupAppliedLSN)
+		if err != nil {
+			return err
+		}
+		states[k].prefix = prefix
+		states[k].upper = upper
+		states[k].merged = merged
+	}
+
+	// Stage all mutations and encode metadata before taking d.mu so any error
+	// aborts atomically without touching d.live.
+	for k, idx := range order {
+		op := &ops[idx]
+		st := &states[k]
+		if op.Fn != nil {
+			st.writer.prefix = st.prefix
+			st.writer.upper = st.upper
+			if err := op.Fn(&st.writer); err != nil {
+				return err
+			}
+		}
+		EncodePartMetaKey(&st.metaKey, groupID, op.Handle.partID)
+		mv, err := EncodePartMeta(&st.metaVal, st.merged)
+		if err != nil {
+			return err
+		}
+		st.mvLen = len(mv)
+	}
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return ErrClosed
+	}
+	for k := range states {
+		st := &states[k]
+		applyMemOpsLocked(d.live, st.writer.ops)
+		d.live[string(st.metaKey[:])] = slices.Clone(st.metaVal[:st.mvLen])
+	}
+	if groupAppliedLSN > 0 {
+		d.writeGroupLSNIfHigherLocked(groupID, groupAppliedLSN)
+	}
+	d.mu.Unlock()
+
+	for k, idx := range order {
+		h := ops[idx].Handle
+		h.stateMu.Lock()
+		h.meta = states[k].merged
+		h.stateMu.Unlock()
+	}
+	return nil
+}
+
 // ApplyControlMeta mirrors PartitionHandle.ApplyControlMeta on MemPartitionHandle.
 func (h *MemPartitionHandle) ApplyControlMeta(meta PartitionMeta, groupAppliedLSN uint64) error {
 	h.applyMu.Lock()

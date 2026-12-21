@@ -185,10 +185,11 @@ func (n *Node) usesPebbleQueue() bool {
 }
 
 func (n *Node) validatePebbleQueueShardMount(sr ShardRow, targetKVCount, targetQueueCount int) error {
+	kvDBs := n.effectiveKVPoolDBCount(targetKVCount)
 	if err := ValidateSharedPebbleCacheBudget(
 		n.cfg.KVCacheBytes,
 		n.cfg.KVMinBlockCacheBytes,
-		targetKVCount,
+		kvDBs,
 		int64(n.cfg.KVMemTableBytes),
 		targetQueueCount,
 		int64(n.cfg.QueueColdIndexMemTableBytes),

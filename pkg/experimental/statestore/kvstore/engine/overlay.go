@@ -986,6 +986,129 @@ func (t *Table) Apply(lsn uint64) error {
 	return nil
 }
 
+// CollectedApplyBatch holds coalesced overlay mutations collected by
+// Table.CollectApplyBatch for an external multi-partition atomic apply.
+// Muts aliases Table's reusable batch scratch slice and remains valid only
+// until the caller invokes either FinishApplyBatch or AbortApplyBatch.
+type CollectedApplyBatch struct {
+	Muts        []Mutation
+	LastLSN     uint64
+	LastPartSeq partition.PartitionSeq
+
+	first      *rec
+	last       *rec
+	target     uint64
+	hasRecords bool
+}
+
+// CollectApplyBatch collects and coalesces all committed overlay records with
+// LSN <= min(target, committed) into Table's reusable batch scratch slice and
+// returns them without modifying overlay state or retaining Table.cmu.
+//
+// Releasing Table.cmu before returning allows callers (such as KVGroup.applyUpTo
+// under RuntimeApply) to collect sibling partitions without ever holding two
+// KVCommit locks simultaneously. Callers must serialize CollectApplyBatch +
+// FinishApplyBatch/AbortApplyBatch against concurrent Apply and Truncate on t,
+// and must invoke either FinishApplyBatch or AbortApplyBatch whenever ok is true.
+func (t *Table) CollectApplyBatch(target uint64) (CollectedApplyBatch, bool) {
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+
+	effTarget := min(target, t.committed.Load())
+	if effTarget == 0 {
+		return CollectedApplyBatch{}, false
+	}
+
+	t.batch = t.batch[:0]
+	var last *rec
+	t.qmu.Lock()
+	for r := t.head; r != nil && r.lsn <= effTarget; r = r.next {
+		t.batch = append(t.batch, Mutation{
+			Op:        r.op,
+			Key:       r.key,
+			Meta:      r.meta,
+			ItemSeq:   r.itemSeq,
+			ItemIDLen: r.itemIDLen,
+			ItemID:    r.itemID,
+			Value:     r.val,
+		})
+		last = r
+	}
+	first := t.head
+	t.qmu.Unlock()
+	if last == nil {
+		return CollectedApplyBatch{}, false
+	}
+
+	lastPartSeq := last.lastPartSeq()
+	t.batch = t.coalesceValueBatch(t.batch)
+	return CollectedApplyBatch{
+		Muts:        t.batch[:len(t.batch):len(t.batch)],
+		LastLSN:     last.lsn,
+		LastPartSeq: lastPartSeq,
+		first:       first,
+		last:        last,
+		target:      effTarget,
+		hasRecords:  true,
+	}, true
+}
+
+// FinishApplyBatch completes a previously collected batch after the engine has
+// durably applied cb.Muts: it clears the scratch slice, advances appliedPartSeq,
+// dequeues cb.first..cb.last from the overlay queue, unlinks and releases the
+// overlay records, and raises lastLSN to at least cb.LastLSN.
+func (t *Table) FinishApplyBatch(cb CollectedApplyBatch) {
+	if !cb.hasRecords {
+		return
+	}
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+
+	clear(t.batch)
+	if cap(t.batch) > 2*maxApplyBatchMutations {
+		t.batch = nil
+	} else {
+		t.batch = t.batch[:0]
+	}
+
+	if cb.LastPartSeq > 0 {
+		for {
+			cur := t.appliedPartSeq.Load()
+			if uint64(cb.LastPartSeq) <= cur || t.appliedPartSeq.CompareAndSwap(cur, uint64(cb.LastPartSeq)) {
+				break
+			}
+		}
+	}
+
+	t.qmu.Lock()
+	t.head = cb.last.next
+	if t.head == nil {
+		t.tail = nil
+	}
+	t.qmu.Unlock()
+
+	t.unlinkAndReleaseRange(cb.first, cb.last)
+	t.SetLastLSN(cb.LastLSN)
+}
+
+// AbortApplyBatch discards a previously collected batch's scratch slice without
+// modifying the overlay queue, stripes, or watermarks so a subsequent retry
+// replays the records cleanly.
+func (t *Table) AbortApplyBatch(cb CollectedApplyBatch) {
+	if !cb.hasRecords {
+		return
+	}
+	t.cmu.Lock()
+	defer t.cmu.Unlock()
+
+	clear(t.batch)
+	if cap(t.batch) > 2*maxApplyBatchMutations {
+		t.batch = nil
+	} else {
+		t.batch = t.batch[:0]
+	}
+}
+
 // Commit raises the commit point to at least lsn and applies every overlay
 // record with an LSN up to lsn to the engine, dropping applied records from
 // the overlay.  a record stays readable in the overlay until the engine has

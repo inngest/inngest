@@ -245,6 +245,7 @@ type kvGroupApplyEntry struct {
 	skip         bool
 	ctrl         kvPartControlOp
 	lastPartSeq  partition.PartitionSeq
+	payloadBytes int32
 	memCommitted bool
 	ready        chan struct{}
 }
@@ -2721,10 +2722,11 @@ func (l *kvGroupPartitionLog) stage(payload []byte, bypassAdmission bool) (kveng
 			return stageErr
 		}
 		g.enqueueApplyEntry(kvGroupApplyEntry{
-			lsn:         st.ID.LSN,
-			partID:      l.partID,
-			isControl:   false,
-			lastPartSeq: lastSeq,
+			lsn:          st.ID.LSN,
+			partID:       l.partID,
+			isControl:    false,
+			lastPartSeq:  lastSeq,
+			payloadBytes: int32(min(len(payload), math.MaxInt32)),
 		})
 		return nil
 	})
@@ -3249,10 +3251,11 @@ func (s *kvGroupStaging) Add(lsn uint64, payload []byte) error {
 		return err
 	}
 	g.enqueueApplyEntry(kvGroupApplyEntry{
-		lsn:         lsn,
-		partID:      env.PartitionID,
-		isControl:   false,
-		lastPartSeq: lastSeq,
+		lsn:          lsn,
+		partID:       env.PartitionID,
+		isControl:    false,
+		lastPartSeq:  lastSeq,
+		payloadBytes: int32(min(len(payload), math.MaxInt32)),
 	})
 	return nil
 }
@@ -3372,48 +3375,136 @@ func (g *KVGroup) applyUpTo(upTo uint64) error {
 			continue
 		}
 		if !head.isControl {
-			// Batch consecutive same-partition data entries <= upTo.
-			runLen := 1
-			runEndLSN := head.lsn
-			var readyChs []chan struct{}
+			const (
+				maxGroupApplyEntries = 512
+				minApplyEntryBytes   = 384
+			)
+			maxBytes := g.applyBatchBytes
+			if maxBytes <= 0 {
+				maxBytes = kvengine.DefaultApplyBatchBytes
+			}
+			singlePartOnly := g.wrapEngine != nil
+
+			var touchedBuf [8]kvGroupTouchedPart
+			touched := touchedBuf[:0]
+			addTouched := func(pid partition.PartitionID, lsn uint64) {
+				for i := range touched {
+					if touched[i].partID == pid {
+						if lsn > touched[i].maxLSN {
+							touched[i].maxLSN = lsn
+						}
+						return
+					}
+				}
+				touched = append(touched, kvGroupTouchedPart{partID: pid, maxLSN: lsn})
+			}
+
+			var readyBuf [4]chan struct{}
+			readyChs := readyBuf[:0]
 			if head.ready != nil {
 				readyChs = append(readyChs, head.ready)
 			}
-			for runLen < len(g.applyQueue) {
-				next := g.applyQueue[runLen]
-				if next.lsn > upTo || next.isControl || next.skip || next.partID != head.partID {
+
+			spanLen := 1
+			spanEndLSN := head.lsn
+			spanBytes := max(int(head.payloadBytes), minApplyEntryBytes)
+			firstRunLen := 1
+			firstRunEndLSN := head.lsn
+			inFirstRun := true
+			addTouched(head.partID, head.lsn)
+
+			// Collect a contiguous span of non-control, non-skip data entries
+			// <= upTo across sibling partitions so interleaved writes commit in
+			// ONE atomic Pebble batch. Stop strictly before any control or skip
+			// boundary, and preserve single-partition runs when wrapEngine hooks
+			// are installed.
+			for spanLen < len(g.applyQueue) && (singlePartOnly || spanLen < maxGroupApplyEntries) {
+				next := g.applyQueue[spanLen]
+				if next.lsn > upTo || next.isControl || next.skip {
 					break
+				}
+				if singlePartOnly && next.partID != head.partID {
+					break
+				}
+				if !singlePartOnly {
+					entryBytes := max(int(next.payloadBytes), minApplyEntryBytes)
+					if spanBytes+entryBytes > maxBytes {
+						break
+					}
+					spanBytes += entryBytes
 				}
 				if next.ready != nil {
 					readyChs = append(readyChs, next.ready)
 				}
-				runEndLSN = next.lsn
-				runLen++
+				spanEndLSN = next.lsn
+				addTouched(next.partID, next.lsn)
+				if inFirstRun && next.partID == head.partID {
+					firstRunLen++
+					firstRunEndLSN = next.lsn
+				} else {
+					inFirstRun = false
+				}
+				spanLen++
 			}
 			g.applyQMu.Unlock()
 
 			// Wait for any StageReplicatedEnvelope enqueueLocked to finish
-			// before calling part.tbl.Apply(runEndLSN).
+			// before reading any touched partition's overlay queue.
 			for _, ch := range readyChs {
 				<-ch
 			}
 
-			part := g.partition(head.partID)
-			if part != nil && part.tbl != nil {
-				part.tbl.AdvanceCommit(runEndLSN)
-				if err := part.tbl.Apply(runEndLSN); err != nil {
-					return err
+			popLen := spanLen
+			appliedLSN := spanEndLSN
+			if len(touched) == 1 {
+				part := g.partition(head.partID)
+				if part != nil && part.tbl != nil {
+					part.tbl.AdvanceCommit(spanEndLSN)
+					if err := part.tbl.Apply(spanEndLSN); err != nil {
+						return err
+					}
+				} else {
+					if err := g.setDBGroupAppliedLSN(spanEndLSN); err != nil {
+						return err
+					}
 				}
 			} else {
-				if err := g.setDBGroupAppliedLSN(runEndLSN); err != nil {
-					return err
+				allValid := true
+				for i := range touched {
+					p := g.partition(touched[i].partID)
+					if p == nil || p.tbl == nil || p.rawEng == nil {
+						allValid = false
+						break
+					}
+					touched[i].part = p
+				}
+				if allValid {
+					if err := g.applyMultiPartitionSpan(touched, spanEndLSN); err != nil {
+						return err
+					}
+				} else {
+					// Fallback when any partition in the span is missing/reclaimed:
+					// apply the first consecutive same-partition run and continue.
+					popLen = firstRunLen
+					appliedLSN = firstRunEndLSN
+					part := g.partition(head.partID)
+					if part != nil && part.tbl != nil {
+						part.tbl.AdvanceCommit(firstRunEndLSN)
+						if err := part.tbl.Apply(firstRunEndLSN); err != nil {
+							return err
+						}
+					} else {
+						if err := g.setDBGroupAppliedLSN(firstRunEndLSN); err != nil {
+							return err
+						}
+					}
 				}
 			}
-			g.advanceAppliedGroupLSN(runEndLSN)
+			g.advanceAppliedGroupLSN(appliedLSN)
 
 			g.applyQMu.Lock()
-			if len(g.applyQueue) >= runLen {
-				g.applyQueue = g.applyQueue[runLen:]
+			if len(g.applyQueue) >= popLen {
+				g.applyQueue = g.applyQueue[popLen:]
 				if len(g.applyQueue) == 0 {
 					g.applyQueue = nil
 				}
@@ -3453,6 +3544,74 @@ func (g *KVGroup) applyUpTo(upTo uint64) error {
 			}
 		}
 		g.mu.RUnlock()
+	}
+	return nil
+}
+
+type kvGroupTouchedPart struct {
+	partID partition.PartitionID
+	maxLSN uint64
+	part   *kvGroupPartition
+}
+
+// applyMultiPartitionSpan atomically commits committed overlay mutations across
+// all touched partitions in ONE pebblepool batch (and updates [0x00][groupID]
+// to spanEndLSN). On any error or panic before completion, every collected
+// partition's overlay batch is aborted so no sibling loses overlay records.
+func (g *KVGroup) applyMultiPartitionSpan(touched []kvGroupTouchedPart, spanEndLSN uint64) error {
+	for i := range touched {
+		touched[i].part.tbl.AdvanceCommit(touched[i].maxLSN)
+	}
+
+	type collectedPart struct {
+		part *kvGroupPartition
+		cb   kvengine.CollectedApplyBatch
+	}
+	var collectedBuf [8]collectedPart
+	collected := collectedBuf[:0]
+	var itemsBuf [8]kvpool.GroupBatchItem
+	items := itemsBuf[:0]
+
+	finished := false
+	defer func() {
+		if !finished {
+			for i := range collected {
+				collected[i].part.tbl.AbortApplyBatch(collected[i].cb)
+			}
+		}
+	}()
+
+	for i := range touched {
+		p := touched[i].part
+		cb, ok := p.tbl.CollectApplyBatch(touched[i].maxLSN)
+		if !ok {
+			continue
+		}
+		collected = append(collected, collectedPart{part: p, cb: cb})
+		items = append(items, kvpool.GroupBatchItem{
+			Engine:   p.rawEng,
+			Muts:     cb.Muts,
+			GroupLSN: cb.LastLSN,
+			PartSeq:  cb.LastPartSeq,
+		})
+	}
+
+	if len(items) > 0 {
+		if err := kvpool.ApplyGroupBatch(g.groupID, spanEndLSN, items); err != nil {
+			return err
+		}
+		for i := range collected {
+			cb := collected[i].cb
+			collected[i].cb = kvengine.CollectedApplyBatch{}
+			collected[i].part.tbl.FinishApplyBatch(cb)
+		}
+		finished = true
+		return nil
+	}
+
+	finished = true
+	if g.appliedGroupLSN.Load() < spanEndLSN {
+		return g.setDBGroupAppliedLSN(spanEndLSN)
 	}
 	return nil
 }

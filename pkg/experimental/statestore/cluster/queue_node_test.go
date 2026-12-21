@@ -44,7 +44,7 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 			DataDir:                     dataDir,
 			KeyTTL:                      time.Hour,
 			ClaimTTL:                    time.Hour,
-			KVCacheBytes:                64 << 20,
+			KVCacheBytes:                128 << 20,
 			KVMinBlockCacheBytes:        8 << 20,
 			KVMemTableBytes:             4 << 20,
 			QueueColdIndexMemTableBytes: 4 << 20,
@@ -106,10 +106,10 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		const GiB = int64(1 << 30)
 
 		// Combined KV + Queue exact boundary:
-		// 4 KV * 3 * 20 MiB (240 MiB) + 8 Queue * 2 * 4 MiB (64 MiB) + 256 MiB = 560 MiB.
-		require.NoError(t, ValidateSharedPebbleCacheBudget(560*MiB, 256*MiB, 4, 20*MiB, 8, 4*MiB))
+		// 4 KV * 4 * 20 MiB (320 MiB) + 8 Queue * 2 * 4 MiB (64 MiB) + 256 MiB = 640 MiB.
+		require.NoError(t, ValidateSharedPebbleCacheBudget(640*MiB, 256*MiB, 4, 20*MiB, 8, 4*MiB))
 		require.NoError(t, ValidateSharedPebbleCacheBudget(1*GiB, 256*MiB, 4, 20*MiB, 8, 4*MiB))
-		require.ErrorIs(t, ValidateSharedPebbleCacheBudget(560*MiB-1, 256*MiB, 4, 20*MiB, 8, 4*MiB), statestore.ErrInvalidArg)
+		require.ErrorIs(t, ValidateSharedPebbleCacheBudget(640*MiB-1, 256*MiB, 4, 20*MiB, 8, 4*MiB), statestore.ErrInvalidArg)
 
 		// Queue-only and zero-replica edge cases.
 		require.NoError(t, ValidateSharedPebbleCacheBudget(320*MiB, 256*MiB, 0, 0, 8, 4*MiB))
@@ -141,14 +141,16 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		require.ErrorIs(t, ValidateSharedPebbleCacheBudget(math.MaxInt64, math.MaxInt64-100, 0, 0, 1, 1*MiB), statestore.ErrInvalidArg)
 
 		// ValidateKVCacheBudget delegates to ValidateSharedPebbleCacheBudget.
-		require.NoError(t, ValidateKVCacheBudget(1216*MiB, 20*MiB, 16, 256*MiB))
-		require.ErrorIs(t, ValidateKVCacheBudget(1216*MiB-1, 20*MiB, 16, 256*MiB), statestore.ErrInvalidArg)
+		// 16 KV * 4 * 20 MiB (1280 MiB) + 256 MiB = 1536 MiB.
+		require.NoError(t, ValidateKVCacheBudget(1536*MiB, 20*MiB, 16, 256*MiB))
+		require.ErrorIs(t, ValidateKVCacheBudget(1536*MiB-1, 20*MiB, 16, 256*MiB), statestore.ErrInvalidArg)
 	})
 
 	t.Run("shared pebble cache between KV and Queue shards on one Node", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
-		// Budget = 28 MiB: fits 1 KV (3*4 MiB = 12 MiB) + 1 Queue (2*4 MiB = 8 MiB) + 8 MiB min block cache = 28 MiB.
-		// Adding a 2nd Queue (+8 MiB = 36 MiB) or 2nd KV (+12 MiB = 40 MiB) exceeds 28 MiB and must fail.
+		// Budget = 32 MiB: fits 1 KV pool DB (4*4 MiB = 16 MiB) + 1 Queue (2*4 MiB = 8 MiB) + 8 MiB min block cache = 32 MiB.
+		// Adding a 2nd Queue (+8 MiB = 40 MiB) exceeds 32 MiB and must fail,
+		// whereas mounting a 2nd KV shard shares the already-open 1-DB KV pool and succeeds.
 		n, err := NewNode(NodeConfig{
 			NodeID:                      "n-shared",
 			Addr:                        "n-shared:9000",
@@ -157,7 +159,8 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 			ShardFSFactory:              makeQueueSimShardFSFactory(8100),
 			KeyTTL:                      time.Hour,
 			ClaimTTL:                    time.Hour,
-			KVCacheBytes:                28 << 20,
+			KVPebblePoolDBs:             1,
+			KVCacheBytes:                32 << 20,
 			KVMinBlockCacheBytes:        8 << 20,
 			KVMemTableBytes:             4 << 20,
 			KVPebbleFS:                  vfs.NewMem(),
@@ -191,15 +194,15 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 		n.kvCacheMu.Unlock()
 		require.Same(t, sharedCache, afterQueueCache, "KV and Queue Pebble shards must share one *pebble.Cache")
 
-		// Mounting a 2nd Queue Pebble shard exceeds combined budget (36 MiB > 28 MiB).
+		// Mounting a 2nd Queue Pebble shard exceeds combined budget (40 MiB > 32 MiB).
 		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 3, Kind: ShardKindQueue}})
 		require.ErrorIs(t, mountErrs[3], statestore.ErrInvalidArg)
 		require.Nil(t, n.QueueShard(3))
 
-		// Mounting a 2nd KV Pebble shard also exceeds combined budget (40 MiB > 28 MiB).
+		// Mounting a 2nd KV shard shares the existing 1-DB KV pool (still 32 MiB <= 32 MiB).
 		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 4, Kind: ShardKindKV}})
-		require.ErrorIs(t, mountErrs[4], statestore.ErrInvalidArg)
-		require.Nil(t, n.KVShard(4))
+		require.NoError(t, mountErrs[4])
+		require.NotNil(t, n.KVShard(4))
 
 		kvCnt, qCnt = n.mountedPebbleCounts()
 		require.Equal(t, 1, kvCnt)
@@ -243,6 +246,156 @@ func TestQueueNodeFailClosedAndSharedCacheBudget(t *testing.T) {
 			QueueReadyHubMaxEntriesPerL1: -1,
 		})
 		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+	})
+}
+
+// TestSharedPebbleCacheBudgetCountsKVPoolDBs verifies Fix 2: mountShardsParallel
+// and validatePebbleQueueShardMount count the KV pebblepool DB count (e.g. 4)
+// rather than the number of mounted KV shards (e.g. 16), while never
+// under-counting before openKVPool() runs.
+func TestSharedPebbleCacheBudgetCountsKVPoolDBs(t *testing.T) {
+	t.Run("16_kv_shards_and_4_queue_shards_in_one_mountShardsParallel", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		// Exact shared cache budget for 4 KV pool DBs + 4 Queue shards:
+		//   4 KV pool DBs * 4 * 4 MiB = 64 MiB
+		// + 4 Queue shards * 2 * 4 MiB = 32 MiB
+		// + 8 MiB min block cache      =  8 MiB
+		// Total                        = 104 MiB
+		// (Counting 16 KV shards instead of 4 pool DBs would demand >= 296 MiB
+		// and spuriously reject all Queue shards during bootstrap.)
+		n, err := NewNode(NodeConfig{
+			NodeID:                      "n-pool-budget",
+			Addr:                        "n-pool-budget:9000",
+			Clock:                       clk,
+			WALFS:                       sim.NewSimFS(sim.NewRand(8201)),
+			ShardFSFactory:              makeQueueSimShardFSFactory(8200),
+			KeyTTL:                      time.Hour,
+			ClaimTTL:                    time.Hour,
+			KVPebblePoolDBs:             4,
+			KVCacheBytes:                104 << 20,
+			KVMinBlockCacheBytes:        8 << 20,
+			KVMemTableBytes:             4 << 20,
+			KVPebbleFS:                  vfs.NewMem(),
+			QueueColdIndexMemTableBytes: 4 << 20,
+			QueuePebbleFS:               vfs.NewMem(),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = n.Close() })
+
+		rows := make([]ShardRow, 0, 20)
+		for i := uint32(1); i <= 16; i++ {
+			rows = append(rows, ShardRow{ShardID: i, Kind: ShardKindKV})
+		}
+		for i := uint32(17); i <= 20; i++ {
+			rows = append(rows, ShardRow{ShardID: i, Kind: ShardKindQueue})
+		}
+
+		mounted, mountErrs, closed := n.mountShardsParallel(rows)
+		require.False(t, closed)
+		require.Empty(t, mountErrs, "16 KV shards + 4 Queue shards must mount with zero cache budget errors")
+		require.Len(t, mounted, 20)
+		for i := uint32(1); i <= 16; i++ {
+			require.NotNil(t, n.KVShard(i), "KV shard %d must be mounted", i)
+		}
+		for i := uint32(17); i <= 20; i++ {
+			require.NotNil(t, n.QueueShard(i), "Queue shard %d must be mounted", i)
+		}
+
+		kvDBs, queueCnt := n.mountedPebbleCounts()
+		require.Equal(t, 4, kvDBs)
+		require.Equal(t, 4, queueCnt)
+
+		// A 5th Queue shard still exceeds the exact 104 MiB budget (112 MiB > 104 MiB)
+		// and must fail closed.
+		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 21, Kind: ShardKindQueue}})
+		require.ErrorIs(t, mountErrs[21], statestore.ErrInvalidArg)
+		require.Nil(t, n.QueueShard(21))
+	})
+
+	t.Run("unopened_kv_pool_never_undercounts_and_caps_at_pool_dbs", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		// ShardKinds = Queue-only keeps n.kvPool == nil in NewNode.
+		nQueueOnly, err := NewNode(NodeConfig{
+			NodeID:                      "n-q-only",
+			Addr:                        "n-q-only:9000",
+			Clock:                       clk,
+			ShardKinds:                  NewShardKindSet(ShardKindQueue),
+			WALFS:                       sim.NewSimFS(sim.NewRand(8202)),
+			ShardFSFactory:              makeQueueSimShardFSFactory(8210),
+			KeyTTL:                      time.Hour,
+			ClaimTTL:                    time.Hour,
+			KVPebblePoolDBs:             4,
+			KVCacheBytes:                40 << 20, // enough for 4 queue shards (32+8=40 MiB), NOT enough for 4 KV pool DBs (64+8=72 MiB)
+			KVMinBlockCacheBytes:        8 << 20,
+			KVMemTableBytes:             4 << 20,
+			KVPebbleFS:                  vfs.NewMem(),
+			QueueColdIndexMemTableBytes: 4 << 20,
+			QueuePebbleFS:               vfs.NewMem(),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = nQueueOnly.Close() })
+
+		require.Nil(t, nQueueOnly.kvPool)
+		require.Equal(t, 0, nQueueOnly.effectiveKVPoolDBCount(0))
+		require.Equal(t, 4, nQueueOnly.effectiveKVPoolDBCount(1), "opening the first KV shard opens all KVPebblePoolDBs DBs")
+		require.Equal(t, 4, nQueueOnly.effectiveKVPoolDBCount(16), "pool DB count must cap at KVPebblePoolDBs")
+
+		// Mounting 4 Queue shards with 0 KV shards fits in 40 MiB (32 + 8 = 40 MiB).
+		qRows := []ShardRow{
+			{ShardID: 1, Kind: ShardKindQueue},
+			{ShardID: 2, Kind: ShardKindQueue},
+			{ShardID: 3, Kind: ShardKindQueue},
+			{ShardID: 4, Kind: ShardKindQueue},
+		}
+		_, mountErrs, _ := nQueueOnly.mountShardsParallel(qRows)
+		require.Empty(t, mountErrs)
+
+		// Even 1 KV shard requires all 4 KV pool DBs (64 MiB), which exceeds 40 MiB and must fail closed.
+		err = nQueueOnly.validatePebbleKVShardMount(ShardRow{ShardID: 5, Kind: ShardKindKV}, 1, 0)
+		require.ErrorIs(t, err, statestore.ErrInvalidArg)
+	})
+
+	t.Run("concurrent_lazy_openKVPool_and_budget_reads_race_free", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		n, err := NewNode(NodeConfig{
+			NodeID:                      "n-lazy-pool-race",
+			Addr:                        "n-lazy-pool-race:9000",
+			Clock:                       clk,
+			ShardKinds:                  NewShardKindSet(ShardKindQueue), // leaves kvPool nil until lazy open
+			WALFS:                       sim.NewSimFS(sim.NewRand(8203)),
+			ShardFSFactory:              makeQueueSimShardFSFactory(8220),
+			KeyTTL:                      time.Hour,
+			ClaimTTL:                    time.Hour,
+			KVPebblePoolDBs:             4,
+			KVCacheBytes:                96 << 20,
+			KVMinBlockCacheBytes:        8 << 20,
+			KVMemTableBytes:             4 << 20,
+			KVPebbleFS:                  vfs.NewMem(),
+			QueueColdIndexMemTableBytes: 4 << 20,
+			QueuePebbleFS:               vfs.NewMem(),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = n.Close() })
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 8)
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = n.effectiveKVPoolDBCount(8)
+				_, _ = n.mountedPebbleCounts()
+				errCh <- n.openKVPool()
+				_ = n.effectiveKVPoolDBCount(8)
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			require.NoError(t, e)
+		}
+		kvCnt, _ := n.mountedPebbleCounts()
+		require.Equal(t, 4, kvCnt)
 	})
 }
 

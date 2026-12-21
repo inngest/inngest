@@ -182,9 +182,19 @@ func (n *Node) KVShard(shardID uint32) *KVGroup {
 	return n.KVGroup(shardID)
 }
 
+func (n *Node) getKVPool() (*pebblepool.Pool, *pebblepool.MemPool) {
+	n.mu.RLock()
+	p, mp := n.kvPool, n.kvMemPool
+	n.mu.RUnlock()
+	return p, mp
+}
+
 func (n *Node) openKVPool() error {
+	n.kvPoolInitMu.Lock()
+	defer n.kvPoolInitMu.Unlock()
+
 	if n.usesPebbleKV() {
-		if n.kvPool != nil {
+		if p, _ := n.getKVPool(); p != nil {
 			return nil
 		}
 		pfs := n.cfg.KVPebbleFS
@@ -214,33 +224,45 @@ func (n *Node) openKVPool() error {
 		if err != nil {
 			return fmt.Errorf("cluster: open node kv pebblepool: %w", err)
 		}
+		n.mu.Lock()
 		n.kvPool = pool
+		n.mu.Unlock()
 		return nil
 	}
-	if n.kvMemPool != nil {
+	if _, mp := n.getKVPool(); mp != nil {
 		return nil
 	}
 	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, n.clock)
 	if err != nil {
 		return fmt.Errorf("cluster: open node kv mempool: %w", err)
 	}
+	n.mu.Lock()
 	n.kvMemPool = mp
+	n.mu.Unlock()
 	return nil
 }
 
 func (n *Node) closeKVPool() error {
+	n.kvPoolInitMu.Lock()
+	defer n.kvPoolInitMu.Unlock()
+
+	n.mu.Lock()
+	pool := n.kvPool
+	n.kvPool = nil
+	mp := n.kvMemPool
+	n.kvMemPool = nil
+	n.mu.Unlock()
+
 	var firstErr error
-	if n.kvPool != nil {
-		if err := n.kvPool.Close(); err != nil && firstErr == nil {
+	if pool != nil {
+		if err := pool.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		n.kvPool = nil
 	}
-	if n.kvMemPool != nil {
-		if err := n.kvMemPool.Close(); err != nil && firstErr == nil {
+	if mp != nil {
+		if err := mp.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		n.kvMemPool = nil
 	}
 	return firstErr
 }
@@ -395,13 +417,30 @@ func (n *Node) usesPebbleKV() bool {
 	return !n.cfg.KVUseMemEngine && (n.cfg.DataDir != "" || n.cfg.KVPebbleFS != nil)
 }
 
-func (n *Node) validatePebbleKVShardMount(sr ShardRow, targetKVCount, targetQueueCount int) error {
-	kvDBs := targetKVCount
-	if n.kvPool != nil {
-		kvDBs = n.kvPool.NumDBs()
-	} else if n.cfg.KVPebblePoolDBs > 0 && kvDBs > n.cfg.KVPebblePoolDBs {
-		kvDBs = n.cfg.KVPebblePoolDBs
+// effectiveKVPoolDBCount returns the actual number of KV pebblepool DBs
+// sharing the node's Pebble cache. Once n.kvPool is open, all NumDBs() DBs are
+// live regardless of how many KV shards are mounted; before openKVPool() runs,
+// mounting any KV shard opens the full configured pool (KVPebblePoolDBs, or
+// pebblepool.DefaultKVNumDBs when unset).
+func (n *Node) effectiveKVPoolDBCount(kvShardCount int) int {
+	n.mu.RLock()
+	pool := n.kvPool
+	n.mu.RUnlock()
+	if pool != nil {
+		return pool.NumDBs()
 	}
+	if kvShardCount <= 0 {
+		return 0
+	}
+	poolDBs := n.cfg.KVPebblePoolDBs
+	if poolDBs <= 0 {
+		poolDBs = pebblepool.DefaultKVNumDBs
+	}
+	return poolDBs
+}
+
+func (n *Node) validatePebbleKVShardMount(sr ShardRow, targetKVCount, targetQueueCount int) error {
+	kvDBs := n.effectiveKVPoolDBCount(targetKVCount)
 	if err := ValidateSharedPebbleCacheBudget(
 		n.cfg.KVCacheBytes,
 		n.cfg.KVMinBlockCacheBytes,
@@ -424,22 +463,32 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 		isPebble bool
 	)
 	if !n.usesPebbleKV() {
-		if n.kvMemPool == nil {
+		_, mp := n.getKVPool()
+		if mp == nil {
 			if err := n.openKVPool(); err != nil {
 				return err
 			}
+			_, mp = n.getKVPool()
+			if mp == nil {
+				return engine.ErrEngineClosed
+			}
 		}
-		memDB = n.kvMemPool.DBForGroup(sr.ShardID)
+		memDB = mp.DBForGroup(sr.ShardID)
 	} else {
 		if !skipBudgetCheck {
 			kvCount, queueCount := n.mountedPebbleCounts()
-			if err := n.validatePebbleKVShardMount(sr, kvCount, queueCount); err != nil {
+			if err := n.validatePebbleKVShardMount(sr, kvCount+1, queueCount); err != nil {
 				return err
 			}
 		}
-		if n.kvPool == nil {
+		pool, _ := n.getKVPool()
+		if pool == nil {
 			if err := n.openKVPool(); err != nil {
 				return err
+			}
+			pool, _ = n.getKVPool()
+			if pool == nil {
+				return engine.ErrEngineClosed
 			}
 		}
 		pfs = n.cfg.KVPebbleFS
@@ -464,7 +513,7 @@ func (n *Node) mountKVShard(sr ShardRow, kvFS sys.FileStore, ms *mountedShard, r
 				return fmt.Errorf("cluster: sync kv grandparent dir for shard %d: %w", sr.ShardID, err)
 			}
 		}
-		pebbleDB = n.kvPool.DBForGroup(sr.ShardID)
+		pebbleDB = pool.DBForGroup(sr.ShardID)
 		isPebble = true
 	}
 

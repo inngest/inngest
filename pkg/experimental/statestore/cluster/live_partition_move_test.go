@@ -1629,3 +1629,165 @@ func TestLiveKVPartitionMovePausedApplierLag(t *testing.T) {
 	require.Equal(t, "lag-item-1", items[0].ID)
 	require.Equal(t, []byte("lag-list-val"), items[0].Value)
 }
+
+// TestLivePartitionMoveHotWritersDefaultConfig verifies that an RF3 disk-backed
+// live partition migration (forward G1 -> G2 and bounce-back G2 -> G1) using
+// default PartitionMoveConfig{} (NOT FreezeOnlyWhenZeroLag) and default
+// Controller.StepInterval (250ms) completes cleanly under continuous high-rate
+// concurrent writes with 0 client errors, 0 version regressions, and 0 lost
+// committed writes.
+func TestLivePartitionMoveHotWritersDefaultConfig(t *testing.T) {
+	ctx := context.Background()
+	tc := newKVTestCluster(t, kvClusterOpts{
+		numNodes:           3,
+		numKVShards:        2,
+		rf:                 3,
+		useMemEngine:       false, // real disk-backed pebblepool-kv
+		useMemTransport:    false, // real loopback TCP
+		clientMaxRetries:   60,
+		clientRetryBackoff: 15 * time.Millisecond,
+	})
+	defer tc.close()
+
+	tbl := tc.coord.Table()
+	require.Len(t, tbl.KVShardIDs, 2)
+	g1, g2 := tbl.KVShardIDs[0], tbl.KVShardIDs[1]
+	partP := tbl.PartitionsForGroup(g1)[0].PartitionID
+
+	const numWriters = 8
+	keys := findKVKeysForPartition(t, tbl, partP, "hotdefault", numWriters)
+
+	// Explicitly use default PartitionMoveConfig{} and default StepInterval (250ms),
+	// matching the production AWS Spot configuration where the old Step 2
+	// lagBefore > 16 check livelocked above 64 writes/s.
+	ctrlNode := tc.nodes[tc.nodeOrder[0]]
+	ctrl := NewController(tc.coord, ctrlNode.ControllerConfig(ControllerConfig{
+		Clock:               tc.clk,
+		PartitionMoveConfig: PartitionMoveConfig{},
+	}))
+	waitForKVGroupsAlive(t, tc, ctrl, g1, g2)
+	ctrl.Start(ctx)
+	defer ctrl.Stop()
+
+	type finalWrite struct {
+		key kvstore.Key
+		val []byte
+		ver uint64
+	}
+	var (
+		errMu          sync.Mutex
+		workerErrs     []string
+		finalMu        sync.Mutex
+		finals         = make([]finalWrite, numWriters)
+		totalWrites    atomic.Int64
+		verRegressions atomic.Int64
+	)
+	recordErr := func(format string, args ...any) {
+		errMu.Lock()
+		workerErrs = append(workerErrs, fmt.Sprintf(format, args...))
+		errMu.Unlock()
+	}
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range numWriters {
+		wIdx := i
+		key := keys[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var (
+				step    int
+				lastVer uint64
+				lastVal []byte
+			)
+			for {
+				select {
+				case <-stopCh:
+					finalMu.Lock()
+					finals[wIdx] = finalWrite{key: key, val: lastVal, ver: lastVer}
+					finalMu.Unlock()
+					return
+				default:
+				}
+				step++
+				val := []byte(fmt.Sprintf("hot-w%d-s%d", wIdx, step))
+				meta, err := tc.client.KVSet(ctx, kvstore.SetReq{
+					Key:   key,
+					Value: val,
+					TTL:   time.Hour,
+				})
+				if err != nil {
+					recordErr("writer[%d] step %d KVSet failed: %v", wIdx, step, err)
+					return
+				}
+				if meta.Version <= lastVer {
+					verRegressions.Add(1)
+				}
+				lastVer = meta.Version
+				lastVal = val
+				totalWrites.Add(1)
+			}
+		}()
+	}
+
+	// Ensure hot writers are actively pushing sustained write traffic before Hop 1.
+	kvClusterWaitUntil(t, 10*time.Second, "hot writers warm up", func() bool {
+		return totalWrites.Load() >= 150
+	})
+
+	waitMoveIdle := func(wantOwner uint32, wantEpoch partition.OwnershipEpoch) {
+		t.Helper()
+		kvClusterWaitUntil(t, 30*time.Second, fmt.Sprintf("partition %d reaches owner=%d epoch=%d", partP, wantOwner, wantEpoch), func() bool {
+			row, ok := tc.coord.Table().Partition(partP)
+			return ok && row.Migration == nil && row.OwnerGroupID == wantOwner && row.OwnerActivated && row.OwnershipEpoch == wantEpoch
+		})
+	}
+
+	// Hop 1: G1 -> G2 (Epoch 1 -> 2) under sustained concurrent writes.
+	require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
+	waitMoveIdle(g2, 2)
+
+	writesAfterHop1 := totalWrites.Load()
+	kvClusterWaitUntil(t, 10*time.Second, "sustained hot writes on G2 before bounce-back", func() bool {
+		return totalWrites.Load() >= writesAfterHop1+100
+	})
+
+	// Hop 2 (bounce-back): G2 -> G1 (Epoch 2 -> 3) under sustained concurrent writes.
+	require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g1))
+	waitMoveIdle(g1, 3)
+
+	writesAfterHop2 := totalWrites.Load()
+	kvClusterWaitUntil(t, 10*time.Second, "post-bounce-back hot writes on G1", func() bool {
+		return totalWrites.Load() >= writesAfterHop2+50
+	})
+
+	close(stopCh)
+	wg.Wait()
+
+	require.Empty(t, workerErrs, "expected 0 client errors across both live hops: %v", workerErrs)
+	require.Zero(t, verRegressions.Load(), "expected 0 version regressions across both live hops")
+	require.GreaterOrEqual(t, totalWrites.Load(), int64(300))
+	t.Logf("live RF3 default-config G1->G2->G1 completed under hot writers: totalWrites=%d", totalWrites.Load())
+
+	finalTbl := tc.coord.Table()
+	finalRow, ok := finalTbl.Partition(partP)
+	require.True(t, ok)
+	require.Nil(t, finalRow.Migration)
+	require.Equal(t, g1, finalRow.OwnerGroupID)
+	require.Equal(t, partition.OwnershipEpoch(3), finalRow.OwnershipEpoch)
+	require.True(t, finalRow.OwnerActivated)
+	require.Len(t, finalTbl.Shards[g1].InSync, 3)
+	require.Len(t, finalTbl.Shards[g2].InSync, 3)
+
+	// Read back every writer's final committed value and version: 0 lost writes.
+	_, err := tc.client.RefreshTable(ctx)
+	require.NoError(t, err)
+	for i, fw := range finals {
+		require.Greater(t, fw.ver, uint64(0), "writer %d must have committed writes", i)
+		gotMeta, gotVal, gErr := tc.client.KVGet(ctx, fw.key)
+		require.NoError(t, gErr)
+		require.Equal(t, fw.ver, gotMeta.Version, "writer %d version mismatch", i)
+		require.Equal(t, fw.val, gotVal, "writer %d value mismatch", i)
+	}
+}

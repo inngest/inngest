@@ -340,6 +340,242 @@ func (e *Engine) applyWithGroupGuard(writeFn func(w batchWriter) error, meta peb
 	return e.backend.Apply(writeFn, meta, writeGroupLSN)
 }
 
+// GroupBatchItem describes one partition's mutations and target watermarks to
+// apply atomically inside ApplyGroupBatch.
+type GroupBatchItem struct {
+	Engine   *Engine
+	Muts     []kvengine.Mutation
+	GroupLSN uint64
+	PartSeq  partition.PartitionSeq
+}
+
+// ApplyGroupBatch atomically writes mutations and advances per-partition
+// AppliedGroupLSN / AppliedPartitionSeq and [0x00][groupID] AppliedGroupLSN
+// across multiple sibling Engines sharing the same backing pool DB and groupID
+// in ONE atomic Pebble (or MemDB) batch.
+//
+// Engine.applyMu locks are acquired in strictly ascending PartitionID order
+// before acquiring groupGate.mu once, preserving the global lock DAG with zero
+// AB-BA deadlock risk. Any validation or storage error aborts the entire batch
+// leaving every engine's data and in-memory watermarks unchanged.
+func ApplyGroupBatch(groupID uint32, groupAppliedLSN uint64, items []GroupBatchItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(items) == 1 {
+		item := &items[0]
+		if item.Engine == nil || item.Engine.GroupID() != groupID {
+			return fmt.Errorf("statestore/kvpool: invalid engine in group batch for group %d: %w", groupID, pebblepool.ErrInvalidGroupBatch)
+		}
+		if groupAppliedLSN <= item.GroupLSN {
+			return item.Engine.ApplyWithPartitionSeq(item.Muts, item.GroupLSN, item.PartSeq)
+		}
+	}
+
+	var orderBuf [16]int
+	var order []int
+	if len(items) <= len(orderBuf) {
+		order = orderBuf[:len(items)]
+	} else {
+		order = make([]int, len(items))
+	}
+
+	firstEng := items[0].Engine
+	if firstEng == nil {
+		return fmt.Errorf("statestore/kvpool: nil engine in group batch: %w", pebblepool.ErrInvalidGroupBatch)
+	}
+	firstDBKey := firstEng.backend.DBKey()
+	firstGate := firstEng.groupGate
+	var (
+		pebbleDB *pebblepool.DB
+		memDB    *pebblepool.MemDB
+	)
+	switch b := firstEng.backend.(type) {
+	case *pebbleBackend:
+		pebbleDB = b.h.DB()
+	case *memBackend:
+		memDB = b.h.DB()
+	default:
+		return fmt.Errorf("statestore/kvpool: unsupported backend %T in group batch: %w", firstEng.backend, pebblepool.ErrInvalidGroupBatch)
+	}
+
+	for i := range items {
+		e := items[i].Engine
+		if e == nil || e.GroupID() != groupID || e.backend.DBKey() != firstDBKey || e.groupGate != firstGate {
+			return fmt.Errorf("statestore/kvpool: engine mismatch in group batch for group %d: %w", groupID, pebblepool.ErrInvalidGroupBatch)
+		}
+		if pebbleDB != nil {
+			if _, ok := e.backend.(*pebbleBackend); !ok {
+				return fmt.Errorf("statestore/kvpool: mixed backend in group batch for group %d: %w", groupID, pebblepool.ErrInvalidGroupBatch)
+			}
+		} else {
+			if _, ok := e.backend.(*memBackend); !ok {
+				return fmt.Errorf("statestore/kvpool: mixed backend in group batch for group %d: %w", groupID, pebblepool.ErrInvalidGroupBatch)
+			}
+		}
+		order[i] = i
+	}
+
+	// Sort indices ascending by PartitionID so Engine.applyMu is always acquired
+	// in strict canonical ascending PartitionID order.
+	for i := 1; i < len(order); i++ {
+		idx := order[i]
+		pid := items[idx].Engine.PartitionID()
+		j := i - 1
+		for j >= 0 && items[order[j]].Engine.PartitionID() > pid {
+			order[j+1] = order[j]
+			j--
+		}
+		order[j+1] = idx
+	}
+	for i := 1; i < len(order); i++ {
+		if items[order[i-1]].Engine.PartitionID() == items[order[i]].Engine.PartitionID() {
+			return fmt.Errorf("statestore/kvpool: duplicate partition %d in group batch: %w", items[order[i]].Engine.PartitionID(), pebblepool.ErrInvalidGroupBatch)
+		}
+	}
+
+	locked := 0
+	defer func() {
+		for i := locked - 1; i >= 0; i-- {
+			items[order[i]].Engine.applyMu.Unlock()
+		}
+	}()
+	for _, idx := range order {
+		items[idx].Engine.applyMu.Lock()
+		locked++
+	}
+
+	firstGate.mu.Lock()
+	defer firstGate.mu.Unlock()
+
+	var metasBuf [16]pebblepool.PartitionMeta
+	var metas []pebblepool.PartitionMeta
+	if len(order) <= len(metasBuf) {
+		metas = metasBuf[:len(order)]
+	} else {
+		metas = make([]pebblepool.PartitionMeta, len(order))
+	}
+
+	effectiveGroupLSN := groupAppliedLSN
+	for k, idx := range order {
+		item := &items[idx]
+		e := item.Engine
+		if e.closed() {
+			return pebblepool.ErrClosed
+		}
+		curLSN := e.appliedGroupLSN.Load()
+		if item.GroupLSN <= curLSN {
+			return fmt.Errorf("statestore/kvpool: apply of LSN %d at applied LSN %d", item.GroupLSN, curLSN)
+		}
+		curPartSeq := partition.PartitionSeq(e.appliedPartSeq.Load())
+		if len(item.Muts) > 0 {
+			if !item.PartSeq.Valid() {
+				return fmt.Errorf("statestore/kvpool: apply at LSN %d with invalid PartitionSeq: %w", item.GroupLSN, partition.ErrInvalidPartitionSeq)
+			}
+			if item.PartSeq <= curPartSeq {
+				return fmt.Errorf("statestore/kvpool: apply of PartitionSeq %d at or below applied PartitionSeq %d: %w", item.PartSeq, curPartSeq, partition.ErrNonMonotonicSeq)
+			}
+		} else {
+			if item.PartSeq < curPartSeq {
+				return fmt.Errorf("statestore/kvpool: apply of PartitionSeq %d below applied PartitionSeq %d: %w", item.PartSeq, curPartSeq, partition.ErrNonMonotonicSeq)
+			}
+		}
+
+		meta := e.backend.Meta()
+		if meta.State == pebblepool.StateDeleted {
+			return pebblepool.ErrPartitionDeleted
+		}
+		if meta.State == pebblepool.StateFrozen {
+			return pebblepool.ErrPartitionFrozen
+		}
+		meta.AppliedGroupLSN = item.GroupLSN
+		meta.AppliedPartitionSeq = uint64(item.PartSeq)
+		metas[k] = meta
+		if item.GroupLSN > effectiveGroupLSN {
+			effectiveGroupLSN = item.GroupLSN
+		}
+	}
+
+	writeGroupLSN := effectiveGroupLSN
+	if writeGroupLSN > 0 {
+		curGroupLSN, err := firstEng.backend.CachedGroupAppliedLSN()
+		if err != nil {
+			return err
+		}
+		if curGroupLSN >= writeGroupLSN {
+			writeGroupLSN = 0
+		}
+	}
+
+	if pebbleDB != nil {
+		var opsBuf [16]pebblepool.GroupPartitionApply
+		var ops []pebblepool.GroupPartitionApply
+		if len(order) <= len(opsBuf) {
+			ops = opsBuf[:len(order)]
+		} else {
+			ops = make([]pebblepool.GroupPartitionApply, len(order))
+		}
+		for k, idx := range order {
+			item := &items[idx]
+			e := item.Engine
+			pb := e.backend.(*pebbleBackend)
+			var fn func(w *pebblepool.PartitionWriter) error
+			if len(item.Muts) > 0 {
+				muts := item.Muts
+				fn = func(w *pebblepool.PartitionWriter) error {
+					return e.encodeMutations(w, muts)
+				}
+			}
+			ops[k] = pebblepool.GroupPartitionApply{
+				Handle: pb.h,
+				Fn:     fn,
+				Meta:   metas[k],
+			}
+		}
+		if err := pebbleDB.ApplyGroupOps(groupID, writeGroupLSN, ops); err != nil {
+			return err
+		}
+	} else {
+		var opsBuf [16]pebblepool.MemGroupPartitionApply
+		var ops []pebblepool.MemGroupPartitionApply
+		if len(order) <= len(opsBuf) {
+			ops = opsBuf[:len(order)]
+		} else {
+			ops = make([]pebblepool.MemGroupPartitionApply, len(order))
+		}
+		for k, idx := range order {
+			item := &items[idx]
+			e := item.Engine
+			mb := e.backend.(*memBackend)
+			var fn func(w *pebblepool.MemPartitionWriter) error
+			if len(item.Muts) > 0 {
+				muts := item.Muts
+				fn = func(w *pebblepool.MemPartitionWriter) error {
+					return e.encodeMutations(w, muts)
+				}
+			}
+			ops[k] = pebblepool.MemGroupPartitionApply{
+				Handle: mb.h,
+				Fn:     fn,
+				Meta:   metas[k],
+			}
+		}
+		if err := memDB.ApplyGroupOps(groupID, writeGroupLSN, ops); err != nil {
+			return err
+		}
+	}
+
+	// Store appliedPartSeq before appliedGroupLSN on every engine so concurrent
+	// readers never observe a newer AppliedLSN paired with an older PartitionSeq.
+	for _, idx := range order {
+		item := &items[idx]
+		e := item.Engine
+		e.appliedPartSeq.Store(uint64(item.PartSeq))
+		e.appliedGroupLSN.Store(item.GroupLSN)
+	}
+	return nil
+}
+
 func (e *Engine) encodeMutations(w batchWriter, muts []kvengine.Mutation) error {
 	for i := range muts {
 		m := &muts[i]

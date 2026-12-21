@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -123,7 +124,7 @@ const (
 	kvPartOpReclaim     byte = 6 // [tag:1][op:1][reclaimBelowEpoch:8] = 10B
 
 	defaultPartSnapChunkBytes = 1 << 20
-	defaultPartTailFetchBytes = 1 << 20
+	defaultPartTailFetchBytes = 4 << 20
 
 	maxPartSnapReadSessions = 64
 	partSnapSessionIdleTTL  = 60 * time.Second
@@ -1857,7 +1858,7 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 	// Pipeline tail batches in bounded windows so WAL group-commit and
 	// PacificA replication coalesce contiguous tail records instead of paying
 	// one serial RF3 fsync round-trip per single mutation batch.
-	const tailInstallPipelineWindow = 64
+	const tailInstallPipelineWindow = 256
 
 	finishWindow := func(window []shard.Staged) error {
 		if len(window) == 0 {
@@ -1967,11 +1968,12 @@ func (g *KVGroup) InstallPartitionTail(ctx context.Context, req PartTailInstallR
 				}
 				ready := make(chan struct{})
 				g.enqueueApplyEntry(kvGroupApplyEntry{
-					lsn:         st.ID.LSN,
-					partID:      req.PartitionID,
-					isControl:   false,
-					lastPartSeq: seq,
-					ready:       ready,
+					lsn:          st.ID.LSN,
+					partID:       req.PartitionID,
+					isControl:    false,
+					lastPartSeq:  seq,
+					payloadBytes: int32(min(len(encoded), math.MaxInt32)),
+					ready:        ready,
 				})
 				return st.ID.LSN, func() { close(ready) }, nil
 			})

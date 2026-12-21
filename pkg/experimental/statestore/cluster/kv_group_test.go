@@ -3043,3 +3043,433 @@ func TestNodeDefaultKVPebblePoolDBsIsFour(t *testing.T) {
 	_, err = os.Stat(filepath.Join(dataDir, "kvpool", "db-4"))
 	require.True(t, os.IsNotExist(err), "kvpool/db-4 should not exist when NumDBs=4")
 }
+
+// TestKVGroupMultiPartitionSpanBatchApply verifies atomic multi-partition span
+// batching in KVGroup.applyUpTo across 6 interleaved partitions (both Pebble
+// and MemPool), strict fencing before mid-stream control ops (FreezePartition),
+// and exact WAL crash-and-recovery from GroupMeta.AppliedGroupLSN with zero
+// duplicates or gaps.
+func TestKVGroupMultiPartitionSpanBatchApply(t *testing.T) {
+	for _, usePebble := range []bool{false, true} {
+		name := "mem"
+		if usePebble {
+			name = "pebble"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+			const groupID uint32 = 91
+			partIDs := []partition.PartitionID{1, 2, 3, 4, 5, 6}
+
+			wfs := sim.NewSimFS(sim.NewRand(9107))
+			metaFS := sim.NewSimFS(sim.NewRand(9111))
+			w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = w.Close() })
+			wc := wal.NewNodeWALCoordinator(w, clk)
+			t.Cleanup(func() { _ = wc.Close() })
+
+			var (
+				pfs      vfs.FS
+				pool     *pebblepool.Pool
+				mp       *pebblepool.MemPool
+				pebbleDB *pebblepool.DB
+				memDB    *pebblepool.MemDB
+			)
+			if usePebble {
+				pfs = vfs.NewMem()
+				pool, err = pebblepool.Open(pebblepool.PoolConfig{
+					Dir:           "kvpool",
+					FS:            pfs,
+					Class:         pebblepool.ClassKV,
+					NumDBs:        1,
+					MemTableBytes: 2 << 20,
+					Clock:         clk,
+				})
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = pool.Close() })
+				pebbleDB = pool.DBForGroup(groupID)
+			} else {
+				mp, err = pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = mp.Close() })
+				memDB = mp.DBForGroup(groupID)
+			}
+
+			openGroup := func(deferApply bool) *KVGroup {
+				g, openErr := OpenKVGroup(KVGroupConfig{
+					GroupID:          groupID,
+					NodeID:           "n1",
+					Clock:            clk,
+					WALCoord:         wc,
+					WAL:              w,
+					PebbleDB:         pebbleDB,
+					MemDB:            memDB,
+					PebbleFS:         pfs,
+					SnapshotDir:      fmt.Sprintf("shard-%d/kv", groupID),
+					MetaFS:           metaFS,
+					DeferEngineApply: deferApply,
+				})
+				require.NoError(t, openErr)
+				return g
+			}
+
+			g := openGroup(true)
+			tbl := makeKVGroupTestTable(groupID, partIDs...)
+			require.NoError(t, g.SyncPartitionsFromTable(tbl))
+
+			// Phase 1: Stage 60 interleaved writes across 6 partitions (10/partition)
+			// with DeferEngineApply=true so all 60 land in ONE multi-partition span.
+			const rounds = 10
+			for r := 0; r < rounds; r++ {
+				for _, pid := range partIDs {
+					p := g.partition(pid)
+					require.NotNil(t, p)
+					k := makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "dir", fmt.Sprintf("k-%02d", r))
+					val := []byte(fmt.Sprintf("p%d-r%d", pid, r))
+					_, setErr := p.tbl.Set(ctx, kvstore.SetReq{Key: k, Value: val, TTL: time.Hour})
+					require.NoError(t, setErr)
+				}
+			}
+
+			// Verify all 60 entries are queued and unapplied before PersistAndApplyCommitted.
+			g.applyQMu.Lock()
+			queued := len(g.applyQueue)
+			g.applyQMu.Unlock()
+			require.Equal(t, rounds*len(partIDs), queued)
+
+			require.NoError(t, g.PersistAndApplyCommitted())
+
+			// Verify all 6 partitions persisted every key and exact PartitionSeq.
+			for _, pid := range partIDs {
+				p := g.partition(pid)
+				require.Equal(t, partition.PartitionSeq(rounds), p.rawEng.AppliedPartitionSeq())
+				require.Equal(t, partition.PartitionSeq(rounds), p.tbl.AppliedPartitionSeq())
+				require.Equal(t, int64(0), p.tbl.OverlayBytes(), "overlay must be empty after span apply")
+				for r := 0; r < rounds; r++ {
+					k := makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "dir", fmt.Sprintf("k-%02d", r))
+					_, pinned, ok, getErr := p.rawEng.Get(k)
+					require.NoError(t, getErr)
+					require.True(t, ok, "missing key p=%d r=%d", pid, r)
+					require.Equal(t, []byte(fmt.Sprintf("p%d-r%d", pid, r)), pinned.Bytes)
+					pinned.Release()
+				}
+			}
+			appliedAfterPhase1 := g.AppliedLSN()
+			require.GreaterOrEqual(t, appliedAfterPhase1, uint64(rounds*len(partIDs)))
+
+			// Phase 2: Mid-stream control op (Freeze partition 2) strictly fences
+			// the multi-partition span before the control op.
+			for _, pid := range partIDs {
+				p := g.partition(pid)
+				k := makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "dir", "pre-freeze")
+				_, setErr := p.tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("before"), TTL: time.Hour})
+				require.NoError(t, setErr)
+			}
+			freezeResp, freezeErr := g.FreezePartition(ctx, PartFreezeReq{
+				PartitionID:   2,
+				ExpectedEpoch: 1,
+			})
+			require.NoError(t, freezeErr)
+			require.True(t, freezeResp.Committed)
+			require.Equal(t, partition.PartitionSeq(rounds+1), freezeResp.FrozenAtSeq)
+
+			// Stage post-freeze writes on active siblings (1, 3, 4, 5, 6).
+			for _, pid := range []partition.PartitionID{1, 3, 4, 5, 6} {
+				p := g.partition(pid)
+				k := makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "dir", "post-freeze")
+				_, setErr := p.tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("after"), TTL: time.Hour})
+				require.NoError(t, setErr)
+			}
+			// Apply all queued spans + mid-stream Freeze control op.
+			require.NoError(t, g.PersistAndApplyCommitted())
+
+			// Partition 2 must be frozen at rounds+1 with its pre-freeze key persisted.
+			p2 := g.partition(2)
+			require.Equal(t, pebblepool.StateFrozen, p2.rawEng.Meta().State)
+			require.Equal(t, uint64(rounds+1), p2.rawEng.Meta().FrozenAtSeq)
+			require.Equal(t, partition.PartitionSeq(rounds+1), p2.rawEng.AppliedPartitionSeq())
+			_, pinned, ok, err := p2.rawEng.Get(makeDirKey(t, 2, kvstore.KindValue, "ns", "dir", "pre-freeze"))
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, []byte("before"), pinned.Bytes)
+			pinned.Release()
+
+			// Siblings must have both pre-freeze and post-freeze keys persisted.
+			for _, pid := range []partition.PartitionID{1, 3, 4, 5, 6} {
+				p := g.partition(pid)
+				require.Equal(t, partition.PartitionSeq(rounds+2), p.rawEng.AppliedPartitionSeq())
+				for _, suffix := range []string{"pre-freeze", "post-freeze"} {
+					_, pVal, found, getErr := p.rawEng.Get(makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "dir", suffix))
+					require.NoError(t, getErr)
+					require.True(t, found)
+					pVal.Release()
+				}
+			}
+
+			// Phase 3: Flush DB to checkpoint current state, then stage additional
+			// interleaved writes across siblings WITHOUT applying to engine, close,
+			// and reopen to verify WAL recovery from GroupMeta.AppliedGroupLSN.
+			if usePebble {
+				require.NoError(t, pebbleDB.Flush())
+			} else {
+				require.NoError(t, memDB.Flush())
+			}
+			for _, pid := range []partition.PartitionID{1, 3, 4, 5, 6} {
+				p := g.partition(pid)
+				k := makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "dir", "wal-replay")
+				_, setErr := p.tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte(fmt.Sprintf("recovered-%d", pid)), TTL: time.Hour})
+				require.NoError(t, setErr)
+			}
+			// Close WITHOUT calling PersistAndApplyCommitted so the last 5 writes exist only in WAL.
+			require.NoError(t, g.Close())
+
+			// Reopen and replay WAL tail into Pebble/MemDB.
+			g2 := openGroup(false)
+			defer func() { _ = g2.Close() }()
+			require.NoError(t, g2.SyncPartitionsFromTable(tbl))
+			require.NoError(t, g2.PersistAndApplyCommitted())
+
+			for _, pid := range []partition.PartitionID{1, 3, 4, 5, 6} {
+				p := g2.partition(pid)
+				require.NotNil(t, p)
+				require.Equal(t, partition.PartitionSeq(rounds+3), p.rawEng.AppliedPartitionSeq())
+				k := makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "dir", "wal-replay")
+				_, pVal, found, getErr := p.rawEng.Get(k)
+				require.NoError(t, getErr)
+				require.True(t, found, "WAL-replayed key missing on partition %d", pid)
+				require.Equal(t, []byte(fmt.Sprintf("recovered-%d", pid)), pVal.Bytes)
+				pVal.Release()
+			}
+			// Partition 2 remains frozen at rounds+1.
+			p2Rec := g2.partition(2)
+			require.NotNil(t, p2Rec)
+			require.Equal(t, pebblepool.StateFrozen, p2Rec.rawEng.Meta().State)
+			require.Equal(t, partition.PartitionSeq(rounds+1), p2Rec.rawEng.AppliedPartitionSeq())
+		})
+	}
+}
+
+// TestKVGroupMultiPartitionSpanBatchErrorPreservesOverlay verifies that when one
+// partition in an interleaved multi-partition span fails in Pebble/MemDB (e.g.,
+// StateFrozen), NO sibling partition drops its overlay records or advances its
+// engine watermarks, and once unblocked a subsequent retry applies every
+// partition cleanly.
+func TestKVGroupMultiPartitionSpanBatchErrorPreservesOverlay(t *testing.T) {
+	for _, usePebble := range []bool{false, true} {
+		name := "mem"
+		if usePebble {
+			name = "pebble"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+			const groupID uint32 = 92
+			partIDs := []partition.PartitionID{1, 2, 3, 4}
+
+			g, _, _ := openTestKVGroupPair(t, groupID, usePebble, true, clk)
+			tbl := makeKVGroupTestTable(groupID, partIDs...)
+			require.NoError(t, g.SyncPartitionsFromTable(tbl))
+
+			// Stage interleaved writes across all 4 partitions.
+			for r := 0; r < 3; r++ {
+				for _, pid := range partIDs {
+					p := g.partition(pid)
+					k := makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "dir", fmt.Sprintf("k-%d", r))
+					_, err := p.tbl.Set(ctx, kvstore.SetReq{
+						Key:   k,
+						Value: []byte(fmt.Sprintf("val-%d-%d", pid, r)),
+						TTL:   time.Hour,
+					})
+					require.NoError(t, err)
+				}
+			}
+
+			// Directly freeze partition 3 at the storage layer (without advancing
+			// groupAppliedLSN) so the multi-partition batch fails atomically.
+			p3 := g.partition(3)
+			require.NoError(t, p3.rawEng.ApplyControlMeta(pebblepool.PartitionMeta{
+				State:       pebblepool.StateFrozen,
+				FrozenEpoch: 1,
+				FrozenAtSeq: 0,
+			}, 0))
+
+			err := g.applyUpTo(g.rt.CommittedLSN())
+			require.ErrorIs(t, err, pebblepool.ErrPartitionFrozen)
+
+			// Verify ZERO sibling partitions dropped overlay records or updated storage.
+			require.Equal(t, uint64(0), g.appliedGroupLSN.Load())
+			require.Equal(t, uint64(0), g.AppliedLSN())
+			for _, pid := range partIDs {
+				p := g.partition(pid)
+				require.Equal(t, uint64(0), p.rawEng.AppliedLSN(), "partition %d engine LSN must remain 0", pid)
+				require.Equal(t, partition.PartitionSeq(0), p.rawEng.AppliedPartitionSeq(), "partition %d engine seq must remain 0", pid)
+				require.Greater(t, p.tbl.OverlayBytes(), int64(0), "partition %d overlay records must be preserved", pid)
+
+				// Every key must still be readable from the overlay.
+				for r := 0; r < 3; r++ {
+					k := makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "dir", fmt.Sprintf("k-%d", r))
+					_, gotVal, getErr := p.tbl.Get(ctx, k, nil)
+					require.NoError(t, getErr, "overlay key missing on partition %d r=%d", pid, r)
+					require.Equal(t, []byte(fmt.Sprintf("val-%d-%d", pid, r)), gotVal)
+				}
+			}
+
+			// Unfreeze partition 3 at epoch 2 at the storage layer and retry apply.
+			if usePebble {
+				require.NoError(t, p3.pebbleHandle.Unfreeze(2, 0))
+			} else {
+				require.NoError(t, p3.memHandle.Unfreeze(2, 0))
+			}
+
+			require.NoError(t, g.PersistAndApplyCommitted())
+
+			// All 4 partitions must now be applied cleanly with empty overlays.
+			require.GreaterOrEqual(t, g.AppliedLSN(), uint64(12))
+			for _, pid := range partIDs {
+				p := g.partition(pid)
+				require.Equal(t, partition.PartitionSeq(3), p.rawEng.AppliedPartitionSeq())
+				require.Equal(t, int64(0), p.tbl.OverlayBytes())
+				for r := 0; r < 3; r++ {
+					k := makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "dir", fmt.Sprintf("k-%d", r))
+					_, pinned, ok, getErr := p.rawEng.Get(k)
+					require.NoError(t, getErr)
+					require.True(t, ok, "applied key missing on partition %d r=%d", pid, r)
+					require.Equal(t, []byte(fmt.Sprintf("val-%d-%d", pid, r)), pinned.Bytes)
+					pinned.Release()
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkKVGroupInterleavedApply(b *testing.B) {
+	const (
+		groupID      uint32 = 100
+		numParts            = 6
+		batchEntries        = 120 // 20 interleaved writes per partition per applyUpTo call
+	)
+	partIDs := make([]partition.PartitionID, numParts)
+	for i := range partIDs {
+		partIDs[i] = partition.PartitionID(i + 1)
+	}
+
+	for _, valSize := range []int{256, 4096} {
+		val := bytes.Repeat([]byte("x"), valSize)
+		for _, tc := range []struct {
+			name       string
+			wrapEngine func(kvengine.Engine) kvengine.Engine
+		}{
+			{name: "multi_partition_span", wrapEngine: nil},
+			{name: "single_partition_run_fallback", wrapEngine: func(e kvengine.Engine) kvengine.Engine { return e }},
+		} {
+			b.Run(fmt.Sprintf("%dB/%s", valSize, tc.name), func(b *testing.B) {
+				clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+				wfs := sim.NewSimFS(sim.NewRand(10007))
+				w, err := wal.Open(wfs, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithDisableSync(true))
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer func() { _ = w.Close() }()
+				wc := wal.NewNodeWALCoordinator(w, clk)
+				defer func() { _ = wc.Close() }()
+
+				pfs := vfs.NewMem()
+				pool, err := pebblepool.Open(pebblepool.PoolConfig{
+					Dir:           "kvpool-bench",
+					FS:            pfs,
+					Class:         pebblepool.ClassKV,
+					NumDBs:        1,
+					MemTableBytes: 64 << 20,
+					Clock:         clk,
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer func() { _ = pool.Close() }()
+
+				g, err := OpenKVGroup(KVGroupConfig{
+					GroupID:          groupID,
+					NodeID:           "n1",
+					Clock:            clk,
+					WALCoord:         wc,
+					WAL:              w,
+					PebbleDB:         pool.DBForGroup(groupID),
+					PebbleFS:         pfs,
+					SnapshotDir:      "shard-100/kv",
+					MetaFS:           sim.NewSimFS(sim.NewRand(10011)),
+					DeferEngineApply: true,
+					wrapEngine:       tc.wrapEngine,
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer func() { _ = g.Close() }()
+
+				tbl := makeKVGroupTestTable(groupID, partIDs...)
+				if err := g.SyncPartitionsFromTable(tbl); err != nil {
+					b.Fatal(err)
+				}
+
+				// Pre-encode mutation envelopes (header + payload) for each slot so
+				// staging inside StopTimer takes microseconds rather than WAL I/O.
+				payloads := make([][]byte, batchEntries)
+				for i := 0; i < batchEntries; i++ {
+					var tenant [32]byte
+					tenant[0] = byte((i % numParts) + 1)
+					k, err := kvstore.NewKey(tenant, kvstore.KindValue, "bench", fmt.Sprintf("k-%04d", i))
+					if err != nil {
+						b.Fatal(err)
+					}
+					body := kvengine.AppendMutation(nil, kvengine.Mutation{
+						Op:    kvengine.OpPut,
+						Key:   k,
+						Meta:  kvstore.Meta{Version: 1, ValueLen: uint32(len(val))},
+						Value: val,
+					})
+					buf := make([]byte, partition.EnvelopeHeaderSize+len(body))
+					copy(buf[partition.EnvelopeHeaderSize:], body)
+					payloads[i] = buf
+				}
+
+				var nextLSN uint64
+				var partSeqs [numParts]partition.PartitionSeq
+
+				b.ResetTimer()
+				var applyDur time.Duration
+				for iter := 0; iter < b.N; iter++ {
+					b.StopTimer()
+					for i := 0; i < batchEntries; i++ {
+						pIdx := i % numParts
+						nextLSN++
+						partSeqs[pIdx]++
+						if err := partition.PutEnvelopeHeader(payloads[i][:partition.EnvelopeHeaderSize], partition.MutationEnvelope{
+							PartitionID:    partIDs[pIdx],
+							OwnershipEpoch: 1,
+							FirstSeq:       partSeqs[pIdx],
+							BatchCount:     1,
+						}); err != nil {
+							b.Fatal(err)
+						}
+						if err := g.staging.Add(nextLSN, payloads[i]); err != nil {
+							b.Fatal(err)
+						}
+					}
+					g.staging.AdvanceCommit(nextLSN)
+					b.StartTimer()
+					t0 := time.Now()
+					if err := g.applyUpTo(nextLSN); err != nil {
+						b.Fatal(err)
+					}
+					applyDur += time.Since(t0)
+				}
+				b.StopTimer()
+				totalEntries := float64(b.N * batchEntries)
+				if applyDur > 0 {
+					b.ReportMetric(float64(applyDur.Nanoseconds())/totalEntries, "ns/entry")
+					b.ReportMetric(totalEntries/applyDur.Seconds(), "entries/sec")
+				}
+			})
+		}
+	}
+}

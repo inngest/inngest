@@ -687,7 +687,7 @@ func (bc *benchPebbleCluster) diskUsageBytes() (pebbleBytes, walBytes, totalByte
 			switch {
 			case strings.HasPrefix(slash, "wal/"):
 				walBytes += sz
-			case strings.Contains(slash, "/kv/"):
+			case strings.HasPrefix(slash, "kvpool/") || strings.Contains(slash, "/kv/"):
 				pebbleBytes += sz
 			}
 			return nil
@@ -908,7 +908,7 @@ func TestClusterBaselineSmoke(t *testing.T) {
 		numRunShards:            1,
 		numIdemShards:           2,
 		numKVShards:             4,
-		kvCacheBytes:            64 << 20,
+		kvCacheBytes:            96 << 20,
 		kvMemTableBytes:         4 << 20,
 		kvMinBlockCacheBytes:    8 << 20,
 		kvOverlayBytes:          32 << 20,
@@ -1809,7 +1809,7 @@ func measureOperationalTimings(t *testing.T) operationalTimingsReport {
 			rf:                      2,
 			numRunShards:            1,
 			numKVShards:             1,
-			kvCacheBytes:            256 << 20,
+			kvCacheBytes:            512 << 20,
 			kvMemTableBytes:         20 << 20,
 			kvMinBlockCacheBytes:    64 << 20,
 			kvOverlayBytes:          64 << 20,
