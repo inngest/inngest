@@ -3473,3 +3473,209 @@ func BenchmarkKVGroupInterleavedApply(b *testing.B) {
 		}
 	}
 }
+
+// TestKVGroupSweepRoundRobinFairness verifies that KVGroup rotates its active
+// sweep partition list by PartitionID across passes and sweep ticks so a noisy
+// lower-ID partition with > batchLimit live or continuously expiring keys can
+// never starve higher-ID partitions in the same KVGroup.
+func TestKVGroupSweepRoundRobinFairness(t *testing.T) {
+	t.Run("active_sweep_partition_rotation_and_cursor_stability", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		g, _, _ := openTestKVGroupPair(t, 70, false, false, clk)
+		tbl := makeKVGroupTestTable(70, 10, 20, 30)
+		require.NoError(t, g.SyncPartitionsFromTable(tbl))
+
+		for _, pid := range []partition.PartitionID{10, 20, 30} {
+			k := makeDirKey(t, byte(pid), kvstore.KindValue, "ns", "rr", fmt.Sprintf("k-%d", pid))
+			_, err := g.TableForPartition(pid).Set(ctx, kvstore.SetReq{Key: k, Value: []byte("v"), TTL: time.Hour})
+			require.NoError(t, err)
+		}
+
+		idsOf := func(parts []*kvGroupPartition) []partition.PartitionID {
+			out := make([]partition.PartitionID, len(parts))
+			for i, p := range parts {
+				out[i] = p.partID
+			}
+			return out
+		}
+
+		require.Equal(t, partition.PartitionID(0), g.NextSweepPartitionID())
+		require.Equal(t, []partition.PartitionID{10, 20, 30}, idsOf(g.ActiveSweepPartitions(true)))
+
+		g.SetNextSweepPartitionID(11)
+		require.Equal(t, []partition.PartitionID{20, 30, 10}, idsOf(g.ActiveSweepPartitions(true)))
+
+		g.SetNextSweepPartitionID(21)
+		require.Equal(t, []partition.PartitionID{30, 10, 20}, idsOf(g.ActiveSweepPartitions(true)))
+
+		// Cursor beyond highest PartitionID wraps cleanly to the lowest PartitionID.
+		g.SetNextSweepPartitionID(31)
+		require.Equal(t, []partition.PartitionID{10, 20, 30}, idsOf(g.ActiveSweepPartitions(true)))
+
+		// Partition removal (freeze) keeps cursor stable on the next >= PartitionID.
+		g.SetNextSweepPartitionID(11)
+		resp, err := g.FreezePartition(ctx, PartFreezeReq{PartitionID: 20, ExpectedEpoch: 1})
+		require.NoError(t, err)
+		require.True(t, resp.Committed)
+		require.Equal(t, []partition.PartitionID{30, 10}, idsOf(g.ActiveSweepPartitions(true)))
+
+		// ResetSweepCursors resets the round-robin cursor back to 0.
+		g.ResetSweepCursors()
+		require.Equal(t, partition.PartitionID(0), g.NextSweepPartitionID())
+		require.Equal(t, []partition.PartitionID{10, 30}, idsOf(g.ActiveSweepPartitions(true)))
+	})
+
+	t.Run("sweepMountedKVShards_does_not_starve_higher_partitions", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		const (
+			shardID    uint32 = 1
+			batchLimit        = 16
+		)
+		node, err := NewNode(NodeConfig{
+			NodeID:            "n-rr-sweep",
+			Addr:              "n-rr-sweep:9000",
+			AZ:                "az-a",
+			BootID:            "boot-rr",
+			DataDir:           t.TempDir(),
+			Clock:             clk,
+			WALFS:             sim.NewSimFS(sim.NewRand(9701)),
+			KVUseMemEngine:    true,
+			KVSweepBatchLimit: batchLimit,
+			KeyTTL:            time.Hour,
+			ClaimTTL:          time.Hour,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = node.Close() })
+
+		tbl := NewTable()
+		tbl.Version = 1
+		tbl.RF = 1
+		tbl.Nodes["n-rr-sweep"] = NodeRow{ID: "n-rr-sweep", Addr: "n-rr-sweep:9000", BootID: "boot-rr"}
+		tbl.Shards[shardID] = ShardRow{
+			ShardID:          shardID,
+			Kind:             ShardKindKV,
+			Primary:          "n-rr-sweep",
+			PrimaryBootID:    "boot-rr",
+			Replicas:         []string{"n-rr-sweep"},
+			InSync:           []string{"n-rr-sweep"},
+			Term:             1,
+			MinCommittedTerm: 1,
+			Epoch:            1,
+		}
+		tbl.KVShardIDs = []uint32{shardID}
+		tbl.Partitions = map[partition.PartitionID]PartitionRow{
+			1: {PartitionID: 1, Kind: ShardKindKV, OwnerGroupID: shardID, OwnershipEpoch: 1, OwnerActivated: true},
+			2: {PartitionID: 2, Kind: ShardKindKV, OwnerGroupID: shardID, OwnershipEpoch: 1, OwnerActivated: true},
+			3: {PartitionID: 3, Kind: ShardKindKV, OwnerGroupID: shardID, OwnershipEpoch: 1, OwnerActivated: true},
+		}
+
+		appendTermOneBarriers(t, node, shardID)
+		require.NoError(t, node.ReconcileTable(ctx, tbl))
+		rep := node.Replica(shardID)
+		require.NotNil(t, rep)
+		rep.OnReportAckTagged(1, 1, clk.MonoNow(), time.Hour, clk.NowMS())
+		require.True(t, rep.IsOpen())
+		require.NoError(t, rep.CheckPrimaryWrite())
+
+		g := node.KVGroup(shardID)
+		require.NotNil(t, g)
+		p1 := g.TableForPartition(1)
+		p2 := g.TableForPartition(2)
+		p3 := g.TableForPartition(3)
+		require.NotNil(t, p1)
+		require.NotNil(t, p2)
+		require.NotNil(t, p3)
+
+		// Scenario A: Partition 1 holds 160 (> 10*batchLimit) LIVE TTL keys;
+		// partitions 2 and 3 hold expired keys. Without round-robin rotation,
+		// partition 1 would burn the entire batchLimit on every tick for 10+
+		// ticks until it wrapped, starving partitions 2 and 3.
+		for i := 0; i < batchLimit*10; i++ {
+			k := makeDirKey(t, 1, kvstore.KindValue, "ns", "live", fmt.Sprintf("p1-live-%03d", i))
+			_, err = p1.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("live"), TTL: 2 * time.Hour})
+			require.NoError(t, err)
+		}
+		p2Keys := make([]kvstore.Key, 6)
+		p3Keys := make([]kvstore.Key, 6)
+		for i := range p2Keys {
+			p2Keys[i] = makeDirKey(t, 2, kvstore.KindValue, "ns", "exp", fmt.Sprintf("p2-exp-%02d", i))
+			_, err = p2.Set(ctx, kvstore.SetReq{Key: p2Keys[i], Value: []byte("v2"), TTL: 10 * time.Second})
+			require.NoError(t, err)
+			p3Keys[i] = makeDirKey(t, 3, kvstore.KindValue, "ns", "exp", fmt.Sprintf("p3-exp-%02d", i))
+			_, err = p3.Set(ctx, kvstore.SetReq{Key: p3Keys[i], Value: []byte("v3"), TTL: 10 * time.Second})
+			require.NoError(t, err)
+		}
+
+		// Advance clock past 10s TTL (P1 keys remain live with 2h TTL).
+		clk.Advance(time.Minute)
+		require.NoError(t, node.PersistKVCommitsNow())
+		require.NoError(t, g.FlushPendingReplicatedContext(ctx))
+
+		// Pin per-partition cursors to keyspace start (nil) so Tick 1 deterministically
+		// hits P1's 160 live keys and exhausts batchLimit=16 on P1.
+		g.partition(1).setSweepCursor(nil)
+		g.partition(2).setSweepCursor(nil)
+		g.partition(3).setSweepCursor(nil)
+
+		cursors := make(map[uint32][]byte)
+		initialized := make(map[uint32]bool)
+		node.sweepDirty.MarkDirty(shardID)
+
+		// Tick 1: P1 consumes batchLimit=16 scanning live keys and advances nextSweepPartID to 2.
+		node.sweepMountedKVShards(ctx, cursors, initialized)
+		require.Equal(t, partition.PartitionID(2), g.NextSweepPartitionID())
+
+		// Tick 2: starts at P2 (then P3) and sweeps all 12 expired keys cleanly
+		// without waiting for P1's 160 live keys to wrap!
+		node.sweepMountedKVShards(ctx, cursors, initialized)
+		require.NoError(t, node.PersistKVCommitsNow())
+		require.NoError(t, g.FlushPendingReplicatedContext(ctx))
+
+		for i, k := range p2Keys {
+			_, found, getErr := g.partition(2).rawEng.GetMeta(k)
+			require.NoError(t, getErr)
+			require.False(t, found, "partition 2 expired key %d must be swept", i)
+		}
+		for i, k := range p3Keys {
+			_, found, getErr := g.partition(3).rawEng.GetMeta(k)
+			require.NoError(t, getErr)
+			require.False(t, found, "partition 3 expired key %d must be swept", i)
+		}
+
+		// Scenario B: Continuous expired-key churn on P1 (> maxAdaptiveSweepPasses*batchLimit)
+		// alongside expired keys on P2. A SINGLE sweepMountedKVShards tick must
+		// rotate across adaptive passes and sweep P2's expired keys immediately!
+		g.ResetSweepCursors()
+		for i := 0; i < batchLimit*10; i++ {
+			k := makeDirKey(t, 1, kvstore.KindValue, "ns", "churn", fmt.Sprintf("p1-exp-%03d", i))
+			_, err = p1.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("exp"), TTL: 10 * time.Second})
+			require.NoError(t, err)
+		}
+		p2ChurnKeys := make([]kvstore.Key, 5)
+		for i := range p2ChurnKeys {
+			p2ChurnKeys[i] = makeDirKey(t, 2, kvstore.KindValue, "ns", "churn", fmt.Sprintf("p2-churn-%02d", i))
+			_, err = p2.Set(ctx, kvstore.SetReq{Key: p2ChurnKeys[i], Value: []byte("v2"), TTL: 10 * time.Second})
+			require.NoError(t, err)
+		}
+
+		clk.Advance(time.Minute)
+		require.NoError(t, node.PersistKVCommitsNow())
+		require.NoError(t, g.FlushPendingReplicatedContext(ctx))
+
+		g.partition(1).setSweepCursor(nil)
+		g.partition(2).setSweepCursor(nil)
+
+		node.sweepDirty.MarkDirty(shardID)
+		node.sweepMountedKVShards(ctx, cursors, initialized)
+		require.NoError(t, node.PersistKVCommitsNow())
+		require.NoError(t, g.FlushPendingReplicatedContext(ctx))
+
+		for i, k := range p2ChurnKeys {
+			_, found, getErr := g.partition(2).rawEng.GetMeta(k)
+			require.NoError(t, getErr)
+			require.False(t, found, "partition 2 expired key %d must be swept in same tick despite P1 churn", i)
+		}
+	})
+}

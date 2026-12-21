@@ -16,6 +16,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
@@ -820,6 +821,8 @@ type nodeMetrics struct {
 	prevWALForgetErrors          uint64
 	prevKVMetrics                KVNodeMetrics
 	prevKVHealth                 map[uint32]KVHealthStats
+	prevKVPebbleHealth           map[*pebblepool.DB]kvpebble.PebbleHealthStats
+	kvPoolClosed                 bool
 	prevIdemHealth               map[uint32]IdemHealthStats
 	prevColdReclaim              map[uint32]coldReclaimCounters
 	prevColdPreads               map[uint32]int64
@@ -1228,6 +1231,17 @@ func mountedShardArenaOverLimitBytes(ms *mountedShard) (runBytes, queueBytes int
 		}
 	}
 	return runBytes, queueBytes
+}
+
+func pebblePoolDBCompactionStats(db *pebblepool.DB) pebbleCompactionStats {
+	st := db.CompactionStats()
+	return pebbleCompactionStats{
+		estimatedDebtBytes: st.EstimatedDebtBytes,
+		inProgressBytes:    st.InProgressBytes,
+		l0Files:            st.L0Files,
+		l0Sublevels:        st.L0Sublevels,
+		l0Bytes:            st.L0Bytes,
+	}
 }
 
 func kvPebbleCompactionStats(s *KVGroup) (pebbleCompactionStats, bool) {
@@ -2454,11 +2468,13 @@ func (n *Node) flushShardHealthMetrics(
 	n.mu.RLock()
 	closed := n.closed
 	var (
+		kvPool      *pebblepool.Pool
 		kvShards    []*KVGroup
 		idemShards  []*IdemStore
 		queueShards []*QueueShard
 	)
 	if !closed {
+		kvPool = n.kvPool
 		for _, ms := range n.replicas {
 			if ms.kvGroup != nil {
 				kvShards = append(kvShards, ms.kvGroup)
@@ -2474,8 +2490,13 @@ func (n *Node) flushShardHealthMetrics(
 	n.mu.RUnlock()
 
 	type kvHealthSnap struct {
-		shardID uint32
-		hs      KVHealthStats
+		shardID           uint32
+		hs                KVHealthStats
+		useSharedDBPebble bool
+	}
+	type kvPebbleHealthSnap struct {
+		db *pebblepool.DB
+		ps kvpebble.PebbleHealthStats
 	}
 	type idemHealthSnap struct {
 		shardID uint32
@@ -2488,18 +2509,54 @@ func (n *Node) flushShardHealthMetrics(
 		queueCompact pebbleCompactionAggregate
 	)
 
+	seenKVDBs := make(map[*pebblepool.DB]struct{})
+	var kvPebbleDBs []*pebblepool.DB
+	if !closed && kvPool != nil {
+		for _, db := range kvPool.DBs() {
+			if db == nil {
+				continue
+			}
+			if _, ok := seenKVDBs[db]; !ok {
+				seenKVDBs[db] = struct{}{}
+				kvPebbleDBs = append(kvPebbleDBs, db)
+			}
+		}
+	}
+
 	kvSnaps := make([]kvHealthSnap, 0, len(kvShards))
 	var kvWriteStallsActive int64
 	for _, kv := range kvShards {
+		db := kv.PebbleDB()
+		useSharedDBPebble := db != nil && !kv.hasHealthStatsHook()
 		hs := kv.HealthStats()
-		kvSnaps = append(kvSnaps, kvHealthSnap{shardID: kv.ShardID(), hs: hs})
+		if useSharedDBPebble {
+			if _, ok := seenKVDBs[db]; !ok {
+				seenKVDBs[db] = struct{}{}
+				kvPebbleDBs = append(kvPebbleDBs, db)
+			}
+			// Pebble stats for DB-backed groups without a test healthStatsFn
+			// hook are deduplicated per unique *pebblepool.DB below so N groups
+			// sharing one DB are reported 1x.
+			hs.Pebble = kvpebble.PebbleHealthStats{}
+		} else if open && !closed && hs.Pebble.WriteStallsActive > 0 {
+			kvWriteStallsActive += int64(hs.Pebble.WriteStallsActive)
+		}
+		kvSnaps = append(kvSnaps, kvHealthSnap{
+			shardID:           kv.ShardID(),
+			hs:                hs,
+			useSharedDBPebble: useSharedDBPebble,
+		})
+	}
+
+	kvPebbleSnaps := make([]kvPebbleHealthSnap, 0, len(kvPebbleDBs))
+	for _, db := range kvPebbleDBs {
+		ps := pebblePoolHealthStats(db.HealthStats())
+		kvPebbleSnaps = append(kvPebbleSnaps, kvPebbleHealthSnap{db: db, ps: ps})
 		if open && !closed {
-			if hs.Pebble.WriteStallsActive > 0 {
-				kvWriteStallsActive += int64(hs.Pebble.WriteStallsActive)
+			if ps.WriteStallsActive > 0 {
+				kvWriteStallsActive += int64(ps.WriteStallsActive)
 			}
-			if cs, ok := kvPebbleCompactionStats(kv); ok {
-				kvCompact.add(cs)
-			}
+			kvCompact.add(pebblePoolDBCompactionStats(db))
 		}
 	}
 
@@ -2545,7 +2602,13 @@ func (n *Node) flushShardHealthMetrics(
 		idemWriteStallsDelta   int64
 	)
 
-	if !closed {
+	if closed {
+		m.flushMu.Lock()
+		m.kvPoolClosed = true
+		clear(m.prevKVPebbleHealth)
+		m.prevKVPebbleHealth = nil
+		m.flushMu.Unlock()
+	} else {
 		m.flushMu.Lock()
 		if m.prevKVHealth == nil {
 			m.prevKVHealth = make(map[uint32]KVHealthStats, len(kvSnaps))
@@ -2554,31 +2617,67 @@ func (n *Node) flushShardHealthMetrics(
 		for _, snap := range kvSnaps {
 			mountedKV[snap.shardID] = struct{}{}
 			prev, hasPrev := m.prevKVHealth[snap.shardID]
-			p := snap.hs.Pebble
-			kvMemTableBatches += uint64Delta(p.MemTableStalledBatches, prev.Pebble.MemTableStalledBatches)
-			kvMemTableStallUS += uint64Delta(p.MemTableStallUS, prev.Pebble.MemTableStallUS)
-			kvL0Batches += uint64Delta(p.L0StalledBatches, prev.Pebble.L0StalledBatches)
-			kvL0StallUS += uint64Delta(p.L0StallUS, prev.Pebble.L0StallUS)
 			if hasPrev {
 				kvApplyErrDelta += uint64Delta(snap.hs.ApplyErrors, prev.ApplyErrors)
 				kvFlushErrDelta += uint64Delta(snap.hs.FlushErrors, prev.FlushErrors)
-				kvCompactionErrDelta += uint64Delta(snap.hs.Pebble.CompactionErrors, prev.Pebble.CompactionErrors)
-				kvPebbleFlushDelta += uint64Delta(snap.hs.Pebble.FlushErrors, prev.Pebble.FlushErrors)
-				kvOtherBgDelta += uint64Delta(snap.hs.Pebble.OtherBgErrors, prev.Pebble.OtherBgErrors)
-				kvWriteStallsDelta += uint64Delta(snap.hs.Pebble.WriteStallCount, prev.Pebble.WriteStallCount)
 			} else {
 				kvApplyErrDelta += clampUint64ToInt64(snap.hs.ApplyErrors)
 				kvFlushErrDelta += clampUint64ToInt64(snap.hs.FlushErrors)
-				kvCompactionErrDelta += clampUint64ToInt64(snap.hs.Pebble.CompactionErrors)
-				kvPebbleFlushDelta += clampUint64ToInt64(snap.hs.Pebble.FlushErrors)
-				kvOtherBgDelta += clampUint64ToInt64(snap.hs.Pebble.OtherBgErrors)
-				kvWriteStallsDelta += clampUint64ToInt64(snap.hs.Pebble.WriteStallCount)
+			}
+			if !snap.useSharedDBPebble {
+				p := snap.hs.Pebble
+				kvMemTableBatches += uint64Delta(p.MemTableStalledBatches, prev.Pebble.MemTableStalledBatches)
+				kvMemTableStallUS += uint64Delta(p.MemTableStallUS, prev.Pebble.MemTableStallUS)
+				kvL0Batches += uint64Delta(p.L0StalledBatches, prev.Pebble.L0StalledBatches)
+				kvL0StallUS += uint64Delta(p.L0StallUS, prev.Pebble.L0StallUS)
+				if hasPrev {
+					kvCompactionErrDelta += uint64Delta(p.CompactionErrors, prev.Pebble.CompactionErrors)
+					kvPebbleFlushDelta += uint64Delta(p.FlushErrors, prev.Pebble.FlushErrors)
+					kvOtherBgDelta += uint64Delta(p.OtherBgErrors, prev.Pebble.OtherBgErrors)
+					kvWriteStallsDelta += uint64Delta(p.WriteStallCount, prev.Pebble.WriteStallCount)
+				} else {
+					kvCompactionErrDelta += clampUint64ToInt64(p.CompactionErrors)
+					kvPebbleFlushDelta += clampUint64ToInt64(p.FlushErrors)
+					kvOtherBgDelta += clampUint64ToInt64(p.OtherBgErrors)
+					kvWriteStallsDelta += clampUint64ToInt64(p.WriteStallCount)
+				}
 			}
 			m.prevKVHealth[snap.shardID] = snap.hs
 		}
 		for sid := range m.prevKVHealth {
 			if _, ok := mountedKV[sid]; !ok {
 				delete(m.prevKVHealth, sid)
+			}
+		}
+
+		if !m.kvPoolClosed {
+			if len(kvPebbleSnaps) > 0 && m.prevKVPebbleHealth == nil {
+				m.prevKVPebbleHealth = make(map[*pebblepool.DB]kvpebble.PebbleHealthStats, len(kvPebbleSnaps))
+			}
+			for _, snap := range kvPebbleSnaps {
+				prev, hasPrev := m.prevKVPebbleHealth[snap.db]
+				p := snap.ps
+				kvMemTableBatches += uint64Delta(p.MemTableStalledBatches, prev.MemTableStalledBatches)
+				kvMemTableStallUS += uint64Delta(p.MemTableStallUS, prev.MemTableStallUS)
+				kvL0Batches += uint64Delta(p.L0StalledBatches, prev.L0StalledBatches)
+				kvL0StallUS += uint64Delta(p.L0StallUS, prev.L0StallUS)
+				if hasPrev {
+					kvCompactionErrDelta += uint64Delta(p.CompactionErrors, prev.CompactionErrors)
+					kvPebbleFlushDelta += uint64Delta(p.FlushErrors, prev.FlushErrors)
+					kvOtherBgDelta += uint64Delta(p.OtherBgErrors, prev.OtherBgErrors)
+					kvWriteStallsDelta += uint64Delta(p.WriteStallCount, prev.WriteStallCount)
+				} else {
+					kvCompactionErrDelta += clampUint64ToInt64(p.CompactionErrors)
+					kvPebbleFlushDelta += clampUint64ToInt64(p.FlushErrors)
+					kvOtherBgDelta += clampUint64ToInt64(p.OtherBgErrors)
+					kvWriteStallsDelta += clampUint64ToInt64(p.WriteStallCount)
+				}
+				m.prevKVPebbleHealth[snap.db] = p
+			}
+			for db := range m.prevKVPebbleHealth {
+				if _, ok := seenKVDBs[db]; !ok {
+					delete(m.prevKVPebbleHealth, db)
+				}
 			}
 		}
 

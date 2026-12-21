@@ -221,12 +221,24 @@ func (p *kvGroupPartition) resetSweepCursor() {
 	p.mu.Unlock()
 }
 
-// ResetSweepCursors clears per-partition TTL sweep cursors across all hosted
-// partitions (called when a primary demotes, fences, or closes).
+// ResetSweepCursors clears per-partition TTL sweep cursors and resets the
+// round-robin partition cursor across all hosted partitions (called when a
+// primary demotes, fences, or closes).
 func (g *KVGroup) ResetSweepCursors() {
+	g.nextSweepPartID.Store(0)
 	for _, p := range g.sortedPartitionsSnapshot() {
 		p.resetSweepCursor()
 	}
+}
+
+// NextSweepPartitionID returns the current round-robin TTL sweep start PartitionID.
+func (g *KVGroup) NextSweepPartitionID() partition.PartitionID {
+	return partition.PartitionID(g.nextSweepPartID.Load())
+}
+
+// SetNextSweepPartitionID updates the round-robin TTL sweep start PartitionID.
+func (g *KVGroup) SetNextSweepPartitionID(id partition.PartitionID) {
+	g.nextSweepPartID.Store(uint64(id))
 }
 
 func (p *kvGroupPartition) closeHandles() {
@@ -311,6 +323,7 @@ type KVGroup struct {
 	committedLSN       atomic.Uint64
 	persistedCommitLSN atomic.Uint64
 	maxOverlayBytes    atomic.Int64
+	nextSweepPartID    atomic.Uint64
 
 	// Group-level catchup snapshot state.
 	snap kvGroupSnapState
@@ -960,7 +973,9 @@ func (g *KVGroup) PartitionForAccess(
 }
 
 // ActiveSweepPartitions returns all hosted partitions eligible for primary TTL
-// sweep (owned, active, CP-activated, unfrozen, non-reclaimed). When
+// sweep (owned, active, CP-activated, unfrozen, non-reclaimed), rotated to
+// start at the first partition with PartitionID >= nextSweepPartID (wrapping to
+// index 0) for round-robin fairness across hosted partitions. When
 // requireSweepableData is true, partitions without TTL keys are skipped.
 func (g *KVGroup) ActiveSweepPartitions(requireSweepableData bool) []*kvGroupPartition {
 	parts := g.sortedPartitionsSnapshot()
@@ -974,7 +989,27 @@ func (g *KVGroup) ActiveSweepPartitions(requireSweepableData bool) []*kvGroupPar
 			out = append(out, p)
 		}
 	}
-	return out
+	if len(out) <= 1 {
+		return out
+	}
+	startID := g.NextSweepPartitionID()
+	if startID == 0 {
+		return out
+	}
+	startIdx := 0
+	for i, p := range out {
+		if p.partID >= startID {
+			startIdx = i
+			break
+		}
+	}
+	if startIdx == 0 {
+		return out
+	}
+	rotated := make([]*kvGroupPartition, len(out))
+	n := copy(rotated, out[startIdx:])
+	copy(rotated[n:], out[:startIdx])
+	return rotated
 }
 
 // SyncPartitionsFromTable ensures all KV partitions assigned to this group in
@@ -2090,6 +2125,21 @@ func (g *KVGroup) UnhealthyError() error {
 	return g.rt.UnhealthyError()
 }
 
+func pebblePoolHealthStats(ps pebblepool.HealthStats) kvpebble.PebbleHealthStats {
+	return kvpebble.PebbleHealthStats{
+		CompactionErrors:       ps.CompactionErrors,
+		FlushErrors:            ps.FlushErrors,
+		OtherBgErrors:          ps.OtherBgErrors,
+		WriteStallCount:        ps.WriteStallCount,
+		WriteStallsActive:      ps.WriteStallActive,
+		MemTableStalledBatches: ps.MemTableStallCount,
+		MemTableStallUS:        ps.MemTableStallUS,
+		L0StalledBatches:       ps.L0StallCount,
+		L0StallUS:              ps.L0StallUS,
+		LastBgErr:              ps.LastBgErr,
+	}
+}
+
 func (g *KVGroup) HealthStats() KVHealthStats {
 	out := KVHealthStats{
 		ApplyErrors: g.applyErrors.Load(),
@@ -2104,21 +2154,22 @@ func (g *KVGroup) HealthStats() KVHealthStats {
 	if g.healthStatsFn != nil {
 		out.Pebble = g.healthStatsFn()
 	} else if g.pebbleDB != nil {
-		ps := g.pebbleDB.HealthStats()
-		out.Pebble = kvpebble.PebbleHealthStats{
-			CompactionErrors:       ps.CompactionErrors,
-			FlushErrors:            ps.FlushErrors,
-			OtherBgErrors:          ps.OtherBgErrors,
-			WriteStallCount:        ps.WriteStallCount,
-			WriteStallsActive:      ps.WriteStallActive,
-			MemTableStalledBatches: ps.MemTableStallCount,
-			MemTableStallUS:        ps.MemTableStallUS,
-			L0StalledBatches:       ps.L0StallCount,
-			L0StallUS:              ps.L0StallUS,
-			LastBgErr:              ps.LastBgErr,
-		}
+		out.Pebble = pebblePoolHealthStats(g.pebbleDB.HealthStats())
 	}
 	return out
+}
+
+// PebbleDB returns the shared pebblepool.DB backing this KVGroup, or nil for
+// MemDB-backed groups.
+func (g *KVGroup) PebbleDB() *pebblepool.DB {
+	if g == nil {
+		return nil
+	}
+	return g.pebbleDB
+}
+
+func (g *KVGroup) hasHealthStatsHook() bool {
+	return g != nil && g.healthStatsFn != nil
 }
 
 // IsMemBacked reports whether this KVGroup is backed by an in-memory MemDB.

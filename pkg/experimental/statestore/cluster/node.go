@@ -1071,13 +1071,6 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	n.publishReplicasSnapshotLocked()
 
-	if cfg.ShardKinds.Accepts(ShardKindKV) {
-		if err := n.openKVPool(); err != nil {
-			_ = n.Close()
-			return nil, err
-		}
-	}
-
 	if shouldEnableAsyncQueueRotateProbe(cfg.Clock) {
 		n.queueRotateProbe.Store(newQueueRotateProbePool(nodeCtx, queueRotateProbeConcurrency, n.startBGGoroutine, n.runQueueRotateProbe))
 	}
@@ -6707,6 +6700,9 @@ func (n *Node) handleAdminRPC(ctx context.Context, msgID uint8, payload []byte) 
 		}
 		err = n.executeMoveShard(ctx, req.ShardID, req.FromNodeID, req.ToNodeID)
 		return msgID, EncodeErrorResp(err), nil
+
+	case MsgAdminMovePartition:
+		return n.handleAdminMovePartition(ctx, payload)
 
 	case MsgAdminDrainNode:
 		req, err := DecodeAdminDrainNodeReq(payload)

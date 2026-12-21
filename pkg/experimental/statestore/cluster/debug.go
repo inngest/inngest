@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -261,6 +262,10 @@ func (n *Node) Status() NodeStatus {
 
 	n.mu.RLock()
 	closed := n.closed
+	var kvPool *pebblepool.Pool
+	if !closed {
+		kvPool = n.kvPool
+	}
 	replicas := make([]*mountedShard, 0, len(n.replicas))
 	for _, ms := range n.replicas {
 		replicas = append(replicas, ms)
@@ -315,6 +320,20 @@ func (n *Node) Status() NodeStatus {
 	}
 
 	var pebbleCompact pebbleCompactionAggregate
+	var seenKVDBs map[*pebblepool.DB]struct{}
+	if !closed && kvPool != nil {
+		dbs := kvPool.DBs()
+		seenKVDBs = make(map[*pebblepool.DB]struct{}, len(dbs))
+		for _, db := range dbs {
+			if db == nil {
+				continue
+			}
+			if _, ok := seenKVDBs[db]; !ok {
+				seenKVDBs[db] = struct{}{}
+				pebbleCompact.add(pebblePoolDBCompactionStats(db))
+			}
+		}
+	}
 	for _, ms := range replicas {
 		kind := ms.kind.String()
 		isPrimary := false
@@ -335,8 +354,14 @@ func (n *Node) Status() NodeStatus {
 		}
 		if !closed {
 			if ms.kvGroup != nil {
-				if cs, ok := kvPebbleCompactionStats(ms.kvGroup); ok {
-					pebbleCompact.add(cs)
+				if db := ms.kvGroup.PebbleDB(); db != nil {
+					if seenKVDBs == nil {
+						seenKVDBs = make(map[*pebblepool.DB]struct{})
+					}
+					if _, ok := seenKVDBs[db]; !ok {
+						seenKVDBs[db] = struct{}{}
+						pebbleCompact.add(pebblePoolDBCompactionStats(db))
+					}
 				}
 			}
 			if ms.idem != nil {

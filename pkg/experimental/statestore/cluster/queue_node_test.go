@@ -397,6 +397,56 @@ func TestSharedPebbleCacheBudgetCountsKVPoolDBs(t *testing.T) {
 		kvCnt, _ := n.mountedPebbleCounts()
 		require.Equal(t, 4, kvCnt)
 	})
+
+	t.Run("default_shard_kinds_lazy_kv_pool_mounts_queue_shards_on_small_cache", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		// Default zero-value ShardKinds accepts all kinds (including KV), yet
+		// NewNode must NOT eagerly open the 4-DB kvPool (4*4*20 = 320 MiB > 64 MiB),
+		// so Queue-only workloads mount cleanly within a 64 MiB shared cache.
+		n, err := NewNode(NodeConfig{
+			NodeID:                      "n-default-kinds-small-cache",
+			Addr:                        "n-default-kinds-small-cache:9000",
+			Clock:                       clk,
+			WALFS:                       sim.NewSimFS(sim.NewRand(8204)),
+			ShardFSFactory:              makeQueueSimShardFSFactory(8230),
+			KeyTTL:                      time.Hour,
+			ClaimTTL:                    time.Hour,
+			KVCacheBytes:                64 << 20,
+			KVMinBlockCacheBytes:        8 << 20,
+			KVMemTableBytes:             20 << 20,
+			KVPebbleFS:                  vfs.NewMem(),
+			QueueColdIndexMemTableBytes: 4 << 20,
+			QueuePebbleFS:               vfs.NewMem(),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = n.Close() })
+
+		require.True(t, n.cfg.ShardKinds.Accepts(ShardKindKV))
+		require.Nil(t, n.kvPool, "NewNode must lazily defer opening kvPool until the first KV shard mounts")
+
+		// Mount 4 Queue shards (4 * 2 * 4 MiB + 8 MiB = 40 MiB <= 64 MiB).
+		qRows := []ShardRow{
+			{ShardID: 1, Kind: ShardKindQueue},
+			{ShardID: 2, Kind: ShardKindQueue},
+			{ShardID: 3, Kind: ShardKindQueue},
+			{ShardID: 4, Kind: ShardKindQueue},
+		}
+		mounted, mountErrs, closed := n.mountShardsParallel(qRows)
+		require.False(t, closed)
+		require.Empty(t, mountErrs)
+		require.Len(t, mounted, 4)
+		require.Nil(t, n.kvPool, "mounting Queue shards must not open kvPool")
+
+		kvDBs, queueCnt := n.mountedPebbleCounts()
+		require.Equal(t, 0, kvDBs)
+		require.Equal(t, 4, queueCnt)
+
+		// Attempting to mount a KV shard still enforces the full 4-DB pool budget and fails closed.
+		_, mountErrs, _ = n.mountShardsParallel([]ShardRow{{ShardID: 5, Kind: ShardKindKV}})
+		require.ErrorIs(t, mountErrs[5], statestore.ErrInvalidArg)
+		require.Nil(t, n.KVShard(5))
+		require.Nil(t, n.kvPool)
+	})
 }
 
 func TestNodeConfig_QueueFinalizePoolMaxBytes(t *testing.T) {

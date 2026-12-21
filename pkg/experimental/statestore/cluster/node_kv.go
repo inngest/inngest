@@ -193,6 +193,13 @@ func (n *Node) openKVPool() error {
 	n.kvPoolInitMu.Lock()
 	defer n.kvPoolInitMu.Unlock()
 
+	n.mu.RLock()
+	closed := n.closed
+	n.mu.RUnlock()
+	if closed {
+		return engine.ErrEngineClosed
+	}
+
 	if n.usesPebbleKV() {
 		if p, _ := n.getKVPool(); p != nil {
 			return nil
@@ -225,8 +232,16 @@ func (n *Node) openKVPool() error {
 			return fmt.Errorf("cluster: open node kv pebblepool: %w", err)
 		}
 		n.mu.Lock()
+		if n.closed {
+			n.mu.Unlock()
+			_ = pool.Close()
+			return engine.ErrEngineClosed
+		}
 		n.kvPool = pool
 		n.mu.Unlock()
+		n.metrics.flushMu.Lock()
+		n.metrics.kvPoolClosed = false
+		n.metrics.flushMu.Unlock()
 		return nil
 	}
 	if _, mp := n.getKVPool(); mp != nil {
@@ -237,6 +252,11 @@ func (n *Node) openKVPool() error {
 		return fmt.Errorf("cluster: open node kv mempool: %w", err)
 	}
 	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		_ = mp.Close()
+		return engine.ErrEngineClosed
+	}
 	n.kvMemPool = mp
 	n.mu.Unlock()
 	return nil
@@ -264,6 +284,11 @@ func (n *Node) closeKVPool() error {
 			firstErr = err
 		}
 	}
+	n.metrics.flushMu.Lock()
+	n.metrics.kvPoolClosed = true
+	clear(n.metrics.prevKVPebbleHealth)
+	n.metrics.prevKVPebbleHealth = nil
+	n.metrics.flushMu.Unlock()
 	return firstErr
 }
 
@@ -1200,6 +1225,10 @@ func (n *Node) sweepMountedKVShards(ctx context.Context, cursors map[uint32][]by
 				if remaining <= 0 || ctx.Err() != nil {
 					break
 				}
+				// Advance the round-robin cursor past this partition so the next
+				// pass or sweep tick starts at the following PartitionID even if
+				// this partition exhausts remaining budget or the 200ms time cap.
+				ms.kvGroup.SetNextSweepPartitionID(part.partID + 1)
 				useExternal := len(parts) == 1 && pass == 0 && preInitialized
 				seed := kvSweepSeed(ms.shardID^uint32(part.partID), n.cfg.BootID, clk.Now().UnixNano())
 				next := part.getSweepCursor(seed, cursors[ms.shardID], useExternal)
