@@ -6,7 +6,6 @@ import type {
   ThreadRun,
   ThreadRunRow,
   ThreadStepRow,
-  ThreadToolCall,
   ThreadTurn,
 } from './threadTypes';
 

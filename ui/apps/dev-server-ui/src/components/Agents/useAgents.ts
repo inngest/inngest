@@ -6,6 +6,13 @@ import type {
 import { useQuery } from '@tanstack/react-query';
 
 import { client } from '@/store/baseApi';
+import {
+  agentStatsSql,
+  agentStepsSql,
+  type AgentStatsRow,
+  type AgentStepsRow,
+} from '@inngest/components/Agents/sql';
+
 import { queryInsights } from './insights';
 
 const functionsQuery = `
@@ -31,39 +38,6 @@ type FunctionsResult = {
     config: string;
     app: { name: string; externalID: string } | null;
   }>;
-};
-
-// Aliases must not shadow a column another aggregate reads.
-const statsSql = `
-SELECT
-  function_slug,
-  uniqExact(sessions.id[indexOf(sessions.key, 'agent_thread')]) AS threads,
-  count() AS runs,
-  countIf(status = 'Failed') AS failed_runs,
-  max(coalesce(ended_at, started_at, queued_at)) AS last_activity_at
-FROM runs
-WHERE has(sessions.key, 'agent_thread')
-GROUP BY function_slug
-`;
-
-const stepsSql = `
-SELECT
-  r.function_slug AS fn,
-  avgIf(dateDiff('millisecond', s.started_at, s.ended_at), s.id LIKE 'agent:model:%') AS model_ms,
-  uniqExactIf(concat(s.run_id, extract(s.id, '^agent:([0-9]+\\.[0-9]+):')), s.id NOT LIKE 'agent:model:%') AS tool_calls
-FROM step_attempts s JOIN runs r ON r.id = s.run_id
-WHERE s.id LIKE 'agent:%'
-GROUP BY fn
-`;
-
-type StepsRow = { fn: string; model_ms: number | null; tool_calls: number };
-
-type StatsRow = {
-  function_slug: string;
-  threads: number;
-  runs: number;
-  failed_runs: number;
-  last_activity_at: string | null;
 };
 
 type Metadata = {
@@ -144,8 +118,8 @@ export function useAgents() {
     queryFn: async (): Promise<AgentSummary[]> => {
       const [{ functions }, stats, steps] = await Promise.all([
         client.request<FunctionsResult>(functionsQuery),
-        queryInsights<StatsRow>(statsSql),
-        queryInsights<StepsRow>(stepsSql),
+        queryInsights<AgentStatsRow>(agentStatsSql()),
+        queryInsights<AgentStepsRow>(agentStepsSql()),
       ]);
       const stepsBySlug = new Map(steps.map((row) => [row.fn, row]));
       const bySlug = new Map<string, AgentStats>(
