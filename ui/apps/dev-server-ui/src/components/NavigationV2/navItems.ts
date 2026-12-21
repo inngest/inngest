@@ -52,6 +52,20 @@ export const sessionsNavItem: NavItemConfig = {
   Icon: SessionsIcon,
 };
 
+// Agents pages read with Insights SQL, so they are gated behind the insights
+// flags -- see Navigation.tsx.
+export const agentsNavItem: NavItemConfig = {
+  label: 'Agents',
+  href: '/agents',
+  Icon: FunctionsIcon,
+};
+
+export const threadsNavItem: NavItemConfig = {
+  label: 'Threads',
+  href: '/threads',
+  Icon: SessionsIcon,
+};
+
 // Item order matches the cloud dashboard's AI section.
 export const ai: NavGroupConfig = {
   heading: 'AI',

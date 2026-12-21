@@ -13,6 +13,18 @@ export const pathCreator = {
   runPopout({ runID }: { runID: string }): string {
     return `/run?runID=${runID}`;
   },
+  agents(): string {
+    return '/agents';
+  },
+  agent({ functionSlug }: { functionSlug: string }): string {
+    return `/agents/${encodeURIComponent(functionSlug)}`;
+  },
+  threads(): string {
+    return '/threads';
+  },
+  thread({ thread }: { thread: string }): string {
+    return `/threads/${encodeURIComponent(thread)}`;
+  },
   sessions({ sessionKey }: { sessionKey?: string }): string {
     if (!sessionKey) {
       return '/sessions';
