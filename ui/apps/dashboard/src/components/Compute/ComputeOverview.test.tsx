@@ -13,8 +13,16 @@ import { EnvironmentType } from '@/utils/environments';
 import { useComputeOverviewAccess } from './useComputeOverviewAccess';
 
 const { track, query } = vi.hoisted(() => ({ track: vi.fn(), query: vi.fn() }));
+const apps = vi.hoisted(() =>
+  vi.fn((): { data?: unknown[]; error?: Error } => ({ data: [] })),
+);
+vi.mock('@/components/Apps/useApps', () => ({ useApps: apps }));
+vi.mock('@/components/Environments/environment-context', () => ({
+  useEnvironment: () => ({ id: 'env' }),
+}));
 vi.mock('urql', () => ({ useQuery: query }));
 vi.mock('@clerk/tanstack-react-start', () => ({
+  useAuth: () => ({ userId: 'user' }),
   useOrganization: () => ({
     isLoaded: true,
     organization: { publicMetadata: { accountID: 'acct' } },
@@ -33,6 +41,7 @@ vi.mock('@/components/Apps/useComputeDiscovery', () => ({
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 it('limits discovery to enrolled accounts outside branch environments and waits for verification status', () => {
@@ -99,4 +108,69 @@ it('keeps verification available before the first deployment', () => {
   expect(screen.getByText('Verify account').getAttribute('href')).toContain(
     'account_id=acct',
   );
+});
+
+it('shows only hosted apps and keeps deployment available', () => {
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe = vi.fn();
+      disconnect = vi.fn();
+    },
+  );
+  apps.mockReturnValueOnce({
+    data: [
+      {
+        id: 'a',
+        name: 'Agent',
+        externalID: 'my agent',
+        isDeployedOnInngest: true,
+        functionCount: 4,
+        status: 'success',
+      },
+      { id: 'b', name: 'External', isDeployedOnInngest: false },
+    ],
+  });
+  render(
+    <ComputeOverview
+      tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+      envSlug="staging"
+    />,
+  );
+  expect(apps).toHaveBeenCalledWith({
+    envID: 'env',
+    userId: 'user',
+    isArchived: false,
+  });
+  expect(screen.getByRole('link', { name: 'Agent' }).getAttribute('href')).toBe(
+    '/env/staging/apps/my%20agent',
+  );
+  expect(screen.getByText('Success')).toBeTruthy();
+  expect(screen.queryByText('External')).toBeNull();
+  expect(screen.queryByText('Free to start')).toBeNull();
+  const target = screen
+    .getByText('Deploy from your terminal')
+    .closest('[tabindex]') as HTMLElement;
+  target.scrollIntoView = vi.fn();
+  expect(target.closest('details')?.open).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Deploy app' }));
+  expect(target.closest('details')?.open).toBe(true);
+});
+
+it('does not show onboarding while loading or on a failed request', () => {
+  apps
+    .mockReturnValueOnce({})
+    .mockReturnValueOnce({ error: new Error('failed') });
+  const view = () => (
+    <ComputeOverview
+      tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+      envSlug="production"
+    />
+  );
+  const { rerender } = render(view());
+  expect(screen.getByRole('status')).toBeTruthy();
+  expect(screen.queryByText('Get started')).toBeNull();
+  rerender(view());
+  expect(screen.getByRole('alert')).toBeTruthy();
+  expect(screen.queryByText('Get started')).toBeNull();
 });
