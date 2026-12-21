@@ -141,7 +141,7 @@ export function AgentsTable({
         />
       </StatCards>
       <FilterBar onClear={search || time !== defaultTime ? clear : undefined}>
-        <FilterSelect label="Time" value={time} options={timeOptions} onChange={onTimeChange} />
+        <FilterSelect label="Stats" value={time} options={timeOptions} onChange={onTimeChange} />
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by agent name" />
       </FilterBar>
       <ListTable
