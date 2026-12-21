@@ -126,6 +126,8 @@ func newSSQueueFinalizeProdCluster(t *testing.T, arenaMaxBytes int64) *ssqueueTC
 			ClaimTTL:                    24 * time.Hour,
 			KVCacheBytes:                64 << 20,
 			KVMinBlockCacheBytes:        8 << 20,
+			KVMemTableBytes:             4 << 20,
+			KVPebblePoolDBs:             2,
 			QueueUseMemCold:             false, // real ODirectFIFOWheelStore
 			QueueUseMemColdIndex:        false, // real PebbleColdIndex
 			QueueColdIndexMemTableBytes: 4 << 20,

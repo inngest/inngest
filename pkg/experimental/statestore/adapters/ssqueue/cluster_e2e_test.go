@@ -137,6 +137,8 @@ func newSSQueueTCPCluster(t *testing.T, numNodes, numKVShards, numQueueShards, r
 			ClaimTTL:                    24 * time.Hour,
 			KVCacheBytes:                64 << 20,
 			KVMinBlockCacheBytes:        8 << 20,
+			KVMemTableBytes:             4 << 20,
+			KVPebblePoolDBs:             2,
 			QueueColdIndexMemTableBytes: 4 << 20,
 			QueueUseMemColdIndex:        true,
 			QueueLeaderInterval:         50 * time.Millisecond,
@@ -326,17 +328,17 @@ func TestNewClusterRejectsNilKV(t *testing.T) {
 type d11HookQueueClient struct {
 	ssqueue.QueueClient
 
-	enqueueFn        func(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error)
-	getItemFn        func(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error)
+	enqueueFn           func(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error)
+	getItemFn           func(ctx context.Context, req stqueue.GetItemReq) (stqueue.StoredItem, error)
 	confirmLeaseFn      func(ctx context.Context, req stqueue.ConfirmLeaseReq) (int64, error)
 	confirmLeaseBatchFn func(ctx context.Context, req stqueue.ConfirmLeaseBatchReq) (stqueue.ConfirmLeaseBatchResp, error)
-	extendLeaseFn    func(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error)
-	unclaimAndParkFn func(ctx context.Context, req stqueue.UnclaimAndParkReq) error
-	parkBucketFn     func(ctx context.Context, req stqueue.ParkBucketReq) error
-	peekPointerFn    func(ctx context.Context, req stqueue.PeekPointerReq) (stqueue.PeekPointerResp, error)
-	mutateItemFn     func(ctx context.Context, req stqueue.MutateItemByIDReq) error
-	itemsByGroupFn   func(ctx context.Context, req stqueue.ItemsByGroupReq) (stqueue.ItemsByGroupResp, error)
-	cancelGroupFn    func(ctx context.Context, req stqueue.CancelGroupReq) error
+	extendLeaseFn       func(ctx context.Context, req stqueue.ExtendLeaseReq) (int64, error)
+	unclaimAndParkFn    func(ctx context.Context, req stqueue.UnclaimAndParkReq) error
+	parkBucketFn        func(ctx context.Context, req stqueue.ParkBucketReq) error
+	peekPointerFn       func(ctx context.Context, req stqueue.PeekPointerReq) (stqueue.PeekPointerResp, error)
+	mutateItemFn        func(ctx context.Context, req stqueue.MutateItemByIDReq) error
+	itemsByGroupFn      func(ctx context.Context, req stqueue.ItemsByGroupReq) (stqueue.ItemsByGroupResp, error)
+	cancelGroupFn       func(ctx context.Context, req stqueue.CancelGroupReq) error
 }
 
 func (h *d11HookQueueClient) Enqueue(ctx context.Context, req ssqueue.EnqueueReq) (stqueue.EnqueueResp, error) {

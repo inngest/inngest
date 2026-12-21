@@ -1246,6 +1246,20 @@ func (g *QueueGroup) IsScopePaused(
 	return paused, nil
 }
 
+// normalizeStoredItemClientLeaseToken reports the client-issued provisional
+// lease token for confirmed in-progress leases that originated from a
+// provisional claim. Wire callers (including ssqueue confirm-ambiguity
+// recovery and LoadQueueItem) retain the ClaimBatch-issued token after
+// ConfirmLease and match StoredItem.LeaseToken against it.
+func normalizeStoredItemClientLeaseToken(qv2 *queuev2.Partition, item *stqueue.StoredItem) {
+	if qv2 == nil || item == nil || !item.InProgress || item.Provisional {
+		return
+	}
+	if entry, ok := qv2.GetInProg(item.ItemIDHash); ok && entry.ProvToken != 0 && entry.Token.Token == item.LeaseToken {
+		item.LeaseToken = entry.ProvToken
+	}
+}
+
 // GetItem returns a point-in-time snapshot of one live item by itemIDHash on partID.
 func (g *QueueGroup) GetItem(
 	ctx context.Context,
@@ -1257,6 +1271,9 @@ func (g *QueueGroup) GetItem(
 	err := g.withLinearizableRead(ctx, partID, reqEpoch, func(part *queueGroupPartition) error {
 		var rerr error
 		item, rerr = part.qv2.GetItem(ctx, itemIDHash)
+		if rerr == nil {
+			normalizeStoredItemClientLeaseToken(part.qv2, &item)
+		}
 		return rerr
 	})
 	if err != nil {
@@ -1276,6 +1293,11 @@ func (g *QueueGroup) PeekPointer(
 	err := g.withLinearizableRead(ctx, partID, reqEpoch, func(part *queueGroupPartition) error {
 		var rerr error
 		items, rerr = part.qv2.PeekPointer(ctx, req)
+		if rerr == nil {
+			for i := range items {
+				normalizeStoredItemClientLeaseToken(part.qv2, &items[i])
+			}
+		}
 		return rerr
 	})
 	if err != nil {
@@ -1390,6 +1412,9 @@ func (g *QueueGroup) InspectItem(
 	err := g.withLinearizableRead(ctx, partID, reqEpoch, func(part *queueGroupPartition) error {
 		var rerr error
 		resp, rerr = part.qv2.InspectItem(ctx, itemIDHash)
+		if rerr == nil {
+			normalizeStoredItemClientLeaseToken(part.qv2, &resp.Item)
+		}
 		return rerr
 	})
 	if err != nil {

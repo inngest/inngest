@@ -1364,6 +1364,7 @@ func (g *QueueGroup) V2MetricsSnapshot() QueueGroupV2Metrics {
 			cs := p.coldStore.Stats()
 			out.SSTIngestsTotal += cs.SSTIngests
 			out.SSTWriteStallsTotal += cs.WriteStalls
+			out.PendingDeltaEntries += int64(cs.PendingDeltaEntries)
 		}
 		if p.qv2 != nil {
 			out.FollowerColdPayloadReads += p.qv2.FollowerColdPayloadReads()

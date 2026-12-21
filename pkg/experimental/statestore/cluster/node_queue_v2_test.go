@@ -3600,5 +3600,507 @@ func TestNodeQueueV2AdversarialFixRegressions(t *testing.T) {
 	})
 }
 
+// TestNodeQueueV2RF3PostDrainAllReplicasAndLeaderTickScaling verifies:
+//   - PendingDeltaEntries metric accurately reflects coldstore pendingExact
+//     before SST ingest and returns to 0 after FlushColdPendingSST.
+//   - Part A: After sustained hot + far-future cold churn (1.5 KiB payloads,
+//     requeues replacing payloads, cancels) and full drain via Client RPCs,
+//     normal production runQueueGroupMaintTick cycles return coldlog disk/garbage,
+//     QueueIDPointerCacheLen, arena live bytes, and PendingDeltaEntries to
+//     baseline on EVERY replica (primary and both followers).
+//   - Part B: With 2,000+ idle/future-cold pointers mounted, PromoteDueColdPointers
+//     runs in O(due) time (< 5 ms per idle tick, zero SyncReadyHub calls) and
+//     promotes newly due pointers promptly when the clock advances.
+func TestNodeQueueV2RF3PostDrainAllReplicasAndLeaderTickScaling(t *testing.T) {
+	t.Run("PendingDeltaEntries_BeforeAndAfterSSTFlush", func(t *testing.T) {
+		ctx := context.Background()
+		clk := newOffsetWallClock()
+		w, err := wal.Open(sim.NewSimFS(sim.NewRand(2101)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+		require.NoError(t, err)
+		defer func() { _ = mp.Close() }()
+		openFS, removeFS := newSimColdLogFSFactory(2102)
+
+		qg, err := OpenQueueGroup(QueueGroupConfig{
+			GroupID:              1,
+			NodeID:               "pending-delta-n1",
+			WAL:                  w,
+			MemDB:                mp.DBForGroup(1),
+			Clock:                clk,
+			InitialRole:          queuev2.RolePrimary,
+			CommitTracking:       false,
+			DeferEngineApply:     false,
+			ColdLogFSFactory:     openFS,
+			ColdLogRemoveFS:      removeFS,
+			DirectColdLeadMS:     60_000,
+			ColdLogDisableAdvise: true,
+		})
+		require.NoError(t, err)
+		defer func() { _ = qg.Close() }()
+
+		partID := defaultQueuePartitionIDForGroup(1)
+		epoch := partition.OwnershipEpoch(1)
+		qg.recordCPKnownEpoch(partID, epoch)
+		qg.recordCPActivatedEpoch(partID, epoch)
+		_, err = qg.ensurePartition(ctx, partID, epoch, true, epoch)
+		require.NoError(t, err)
+
+		ptr := makeQueuePointerForGroup(makeQueueV2Scope16(0x5501, 1), 1, 1)
+		nowMS := clk.NowMS()
+		const nItems = 12
+		for i := range nItems {
+			_, err := qg.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  fmt.Appendf(nil, "pending-delta-%02d", i),
+				GroupID: makeQueueV2Scope16(0x5502, uint64(i+1)),
+				AtMS:    nowMS + 180_000 + int64(i),
+				Payload: bytes.Repeat([]byte{'p'}, 1536),
+			})
+			require.NoError(t, err)
+		}
+
+		// Flush spill buffers into pendingExact without triggering SST ingest.
+		p := qg.partition(partID)
+		require.NotNil(t, p)
+		require.NoError(t, p.coldStore.FlushSpillBuffers(ctx))
+
+		before := qg.V2MetricsSnapshot()
+		require.Equal(t, int64(nItems), before.PendingDeltaEntries,
+			"V2MetricsSnapshot().PendingDeltaEntries must reflect pending coldstore entries before SST ingest")
+
+		flushed, err := qg.FlushColdPendingSST(ctx)
+		require.NoError(t, err)
+		require.True(t, flushed)
+
+		after := qg.V2MetricsSnapshot()
+		require.Equal(t, int64(0), after.PendingDeltaEntries,
+			"V2MetricsSnapshot().PendingDeltaEntries must return to 0 after FlushColdPendingSST")
+		require.Greater(t, after.SSTIngestsTotal, before.SSTIngestsTotal)
+	})
+
+	t.Run("PartA_RF3PostDrainAllReplicas", func(t *testing.T) {
+		clk := newOffsetWallClock()
+		tc := newQueueV2TCPCluster(t, queueV2TCPClusterOpts{
+			numNodes:       3,
+			numQueueShards: 1,
+			queuePartCount: 1,
+			rf:             3,
+			clk:            clk,
+			mutateNodeCfg: func(_ string, cfg *NodeConfig) {
+				cfg.QueueDirectColdLeadMS = 60_000
+				cfg.QueueColdLogSegmentBytes = 64 << 10
+				cfg.QueueColdLogSealIdleAge = 15 * time.Millisecond
+				cfg.QueueLeaderInterval = 25 * time.Millisecond
+				cfg.QueueMaintInterval = time.Hour // drive production maint ticks explicitly
+			},
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+
+		tbl := tc.coord.Table()
+		require.Len(t, tbl.QueueShardIDs, 1)
+		sid := tbl.QueueShardIDs[0]
+		priID := tbl.Shards[sid].Primary
+		priNode := tc.nodes[priID]
+
+		groupScope := findQueueGroupForShard(t, tbl, sid, 0xD300)
+		nowMS := clk.NowMS()
+
+		makePayload := func(tag byte, id int) []byte {
+			b := make([]byte, 1536) // realistic 1.5 KiB payload
+			b[0] = tag
+			binary.LittleEndian.PutUint64(b[1:9], uint64(id))
+			for i := 9; i < len(b); i++ {
+				b[i] = byte((int(tag) + id + i) % 251)
+			}
+			return b
+		}
+
+		// 1. Sustained churn: 40 immediate hot items + 80 far-future cold items
+		// (1.5 KiB payloads across multiple pointers and groups).
+		const (
+			hotPtrs      = 4
+			hotPerPtr    = 10
+			coldPtrs     = 4
+			coldPerPtr   = 20
+			requeueCount = 10
+		)
+		liveGrp := makeQueueV2Scope16(0xD301, 1)
+		cancelGrp := makeQueueV2Scope16(0xD302, 1)
+
+		hotLiveCount := 0
+		hotReqs := make([]stqueue.EnqueueReq, 0, hotPtrs*hotPerPtr)
+		for p := range hotPtrs {
+			ptr := makeQueuePointerForGroup(groupScope, uint64(p+1), uint64(p+1))
+			for i := range hotPerPtr {
+				idx := p*hotPerPtr + i
+				grp := liveGrp
+				if i < 2 {
+					grp = cancelGrp
+				} else {
+					hotLiveCount++
+				}
+				hotReqs = append(hotReqs, stqueue.EnqueueReq{
+					Pointer: ptr,
+					ItemID:  fmt.Appendf(nil, "drain-hot-%03d", idx),
+					GroupID: grp,
+					AtMS:    nowMS + int64(i),
+					Payload: makePayload('H', idx),
+				})
+			}
+		}
+		hotRes, err := tc.client.QueueEnqueueBatch(ctx, hotReqs)
+		require.NoError(t, err)
+		for i, r := range hotRes {
+			require.NoError(t, r.Err, "hot enqueue %d", i)
+		}
+
+		coldAtMS := nowMS + 120_000
+		coldLiveCount := 0
+		cancelColdPtr := makeQueuePointerForGroup(groupScope, 100, 100)
+		var cancelItemKeys []struct {
+			ptr stqueue.PointerKey
+			key stqueue.ItemKey
+			grp [16]byte
+		}
+		coldReqs := make([]stqueue.EnqueueReq, 0, coldPtrs*coldPerPtr)
+		for p := range coldPtrs {
+			ptr := makeQueuePointerForGroup(groupScope, uint64(100+p), uint64(100+p))
+			for i := range coldPerPtr {
+				idx := p*coldPerPtr + i
+				coldReqs = append(coldReqs, stqueue.EnqueueReq{
+					Pointer: ptr,
+					ItemID:  fmt.Appendf(nil, "drain-cold-%03d", idx),
+					GroupID: liveGrp,
+					AtMS:    coldAtMS + int64(idx),
+					Payload: makePayload('C', idx),
+				})
+			}
+		}
+		coldRes, err := tc.client.QueueEnqueueBatch(ctx, coldReqs)
+		require.NoError(t, err)
+		for i, r := range coldRes {
+			require.NoError(t, r.Err, "cold enqueue %d", i)
+			pIdx := i / coldPerPtr
+			inPtr := i % coldPerPtr
+			if pIdx == 0 {
+				continue // canceled via QueueCancelPointer below
+			}
+			if inPtr < 2 {
+				cancelItemKeys = append(cancelItemKeys, struct {
+					ptr stqueue.PointerKey
+					key stqueue.ItemKey
+					grp [16]byte
+				}{ptr: coldReqs[i].Pointer, key: r.Resp.ItemIDHash, grp: liveGrp})
+				continue
+			}
+			coldLiveCount++
+		}
+
+		// Wait for all 3 replicas to apply the cold batch and run one production
+		// maint tick on every replica so all 3 replicas materialize on-disk coldlog
+		// segments and SSTs before drain/cancel (proving real disk return later).
+		preDrainLSN := priNode.QueueGroup(sid).CommittedLSN()
+		queueTCPWaitUntil(t, 5*time.Second, "all RF3 replicas apply pre-drain cold batch", func() bool {
+			for _, nid := range tc.nodeOrder {
+				qg := tc.nodes[nid].QueueGroup(sid)
+				if qg == nil || qg.AppliedLSN() < preDrainLSN {
+					return false
+				}
+			}
+			return true
+		})
+		for _, nid := range tc.nodeOrder {
+			nd := tc.nodes[nid]
+			ms := nd.mountedShardFast(sid)
+			require.NotNil(t, ms)
+			nd.runQueueGroupMaintTick(ctx, ms)
+			vmPre := nd.QueueGroup(sid).V2MetricsSnapshot()
+			require.Greater(t, vmPre.ColdLogDiskBytes, uint64(0),
+				"replica %s must materialize on-disk coldlog bytes before drain", nid)
+		}
+
+		// Cancel cancelGrp (hot items), cancel one entire cold pointer, and cancel
+		// individual cold items via real Client RPCs.
+		require.NoError(t, tc.client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{
+			GroupID:    cancelGrp,
+			GroupScope: groupScope,
+		}))
+		byCancelGrp, err := tc.client.QueueItemsByGroup(ctx, stqueue.ItemsByGroupReq{
+			GroupID:    cancelGrp,
+			GroupScope: groupScope,
+		})
+		require.NoError(t, err)
+		require.Empty(t, byCancelGrp.Items, "canceled group must have 0 live items")
+		require.NoError(t, tc.client.QueueCancelPointer(ctx, cancelColdPtr))
+		for _, ci := range cancelItemKeys {
+			require.NoError(t, tc.client.QueueCancelItem(ctx, stqueue.CancelItemReq{
+				Pointer:    ci.ptr,
+				ItemIDHash: ci.key,
+				GroupID:    ci.grp,
+			}))
+		}
+
+		// 2. Claim & requeue a subset of hot items replacing their 1.5 KiB payloads
+		// (half immediate, half pushed far-future into cold).
+		ownerID := makeQueueV2Scope16(0xD399, 1)
+		var claimSeq uint64
+		requeued := 0
+		for requeued < requeueCount {
+			claimSeq++
+			cw, err := tc.client.QueueClaimWork(ctx, sid, stqueue.ClaimWorkReq{
+				OwnerID:    ownerID,
+				Seq:        claimSeq,
+				ClientID:   "requeue-worker",
+				MaxItems:   min(4, requeueCount-requeued),
+				LeaseTTLMS: 10_000,
+				MaxWait:    500 * time.Millisecond,
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, cw.Items)
+			for _, it := range cw.Items {
+				_, err := tc.client.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+					ItemIDHash: it.ItemIDHash,
+					LeaseToken: it.LeaseToken,
+					LeaseTTLMS: 10_000,
+					ClientID:   "requeue-worker",
+				})
+				require.NoError(t, err)
+				newAt := nowMS
+				if requeued%2 == 1 {
+					newAt = coldAtMS + 500 + int64(requeued)
+				}
+				require.NoError(t, tc.client.QueueRequeue(ctx, stqueue.RequeueReq{
+					ItemIDHash:     it.ItemIDHash,
+					LeaseToken:     it.LeaseToken,
+					NewAtMS:        newAt,
+					Payload:        makePayload('R', requeued),
+					ReplacePayload: true,
+					ClientID:       "requeue-worker",
+				}))
+				requeued++
+			}
+		}
+
+		// 3. Advance wall clock past far-future deadline and drain 100% of remaining
+		// items via real Client ClaimWork + ConfirmLease + AckLease RPCs.
+		clk.AdvanceWall(130 * time.Second)
+		wantDrain := hotLiveCount + coldLiveCount
+		drained := 0
+		deadline := time.Now().Add(20 * time.Second)
+		for drained < wantDrain && time.Now().Before(deadline) {
+			claimSeq++
+			cw, err := tc.client.QueueClaimWork(ctx, sid, stqueue.ClaimWorkReq{
+				OwnerID:    ownerID,
+				Seq:        claimSeq,
+				ClientID:   "drain-worker",
+				MaxItems:   16,
+				LeaseTTLMS: 10_000,
+				MaxWait:    200 * time.Millisecond,
+			})
+			require.NoError(t, err)
+			for _, it := range cw.Items {
+				require.Equal(t, 1536, len(it.Payload), "drained item must preserve 1.5 KiB payload")
+				_, err := tc.client.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+					ItemIDHash: it.ItemIDHash,
+					LeaseToken: it.LeaseToken,
+					LeaseTTLMS: 10_000,
+					ClientID:   "drain-worker",
+				})
+				require.NoError(t, err)
+				require.NoError(t, tc.client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+					ItemIDHash: it.ItemIDHash,
+					LeaseToken: it.LeaseToken,
+					ClientID:   "drain-worker",
+				}))
+				drained++
+			}
+		}
+		require.Equal(t, wantDrain, drained, "all non-canceled hot and cold items must drain cleanly")
+
+		qStats, err := tc.client.QueueStats(ctx)
+		require.NoError(t, err)
+		require.Zero(t, qStats.BacklogSize)
+		require.Zero(t, qStats.InProgCount)
+
+		// 4. Wait for all 3 replicas (primary + both followers) to apply up to CommittedLSN.
+		commitLSN := priNode.QueueGroup(sid).CommittedLSN()
+		queueTCPWaitUntil(t, 5*time.Second, "all RF3 replicas apply post-drain commitLSN", func() bool {
+			for _, nid := range tc.nodeOrder {
+				qg := tc.nodes[nid].QueueGroup(sid)
+				if qg == nil || qg.AppliedLSN() < commitLSN {
+					return false
+				}
+			}
+			return true
+		})
+
+		// 5. Run normal production runQueueGroupMaintTick cycles on ALL 3 nodes
+		// (Primary + both Followers) after letting SealIdleAge elapse.
+		time.Sleep(30 * time.Millisecond)
+		for round := range 4 {
+			if round > 0 {
+				time.Sleep(25 * time.Millisecond)
+			}
+			for _, nid := range tc.nodeOrder {
+				nd := tc.nodes[nid]
+				ms := nd.mountedShardFast(sid)
+				require.NotNil(t, ms)
+				nd.runQueueGroupMaintTick(ctx, ms)
+			}
+		}
+
+		// 6. Assert resource return to baseline on EVERY replica (primary + followers).
+		for _, nid := range tc.nodeOrder {
+			qg := tc.nodes[nid].QueueGroup(sid)
+			require.NotNil(t, qg)
+			vm := qg.V2MetricsSnapshot()
+			require.Equal(t, uint64(0), vm.ColdLogDiskBytes, "replica %s ColdLogDiskBytes must return to 0", nid)
+			require.Equal(t, uint64(0), vm.ColdLogGarbageBytes, "replica %s ColdLogGarbageBytes must return to 0", nid)
+			require.Equal(t, uint64(0), vm.ColdLogLiveBytes, "replica %s ColdLogLiveBytes must return to 0", nid)
+			require.Equal(t, int64(0), vm.PendingDeltaEntries, "replica %s PendingDeltaEntries must return to 0", nid)
+			require.Equal(t, int64(0), vm.ArenaLiveBytes, "replica %s ArenaLiveBytes must return to 0", nid)
+			require.Equal(t, 0, qg.QueueIDPointerCacheLen(), "replica %s QueueIDPointerCacheLen must return to 0", nid)
+			require.Greater(t, vm.ColdLogRecycledTotal, uint64(0), "replica %s must have recycled coldlog segments", nid)
+			if nid != priID {
+				require.Equal(t, uint64(0), vm.FollowerColdPayloadReads, "follower %s must have 0 cold payload reads", nid)
+				require.Equal(t, uint64(0), vm.FollowerExactIndexProbes, "follower %s must have 0 exact-index probes", nid)
+			}
+		}
+	})
+
+	t.Run("PartB_LeaderTickScaling_2000IdleColdPointers", func(t *testing.T) {
+		ctx := context.Background()
+		clk := newOffsetWallClock()
+		w, err := wal.Open(sim.NewSimFS(sim.NewRand(2103)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		defer func() { _ = w.Close() }()
+
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+		require.NoError(t, err)
+		defer func() { _ = mp.Close() }()
+		openFS, removeFS := newSimColdLogFSFactory(2104)
+
+		qg, err := OpenQueueGroup(QueueGroupConfig{
+			GroupID:              1,
+			NodeID:               "scale-n1",
+			WAL:                  w,
+			MemDB:                mp.DBForGroup(1),
+			Clock:                clk,
+			InitialRole:          queuev2.RolePrimary,
+			CommitTracking:       false,
+			DeferEngineApply:     false,
+			ColdLogFSFactory:     openFS,
+			ColdLogRemoveFS:      removeFS,
+			DirectColdLeadMS:     60_000,
+			ColdLogDisableAdvise: true,
+		})
+		require.NoError(t, err)
+		defer func() { _ = qg.Close() }()
+
+		partID := defaultQueuePartitionIDForGroup(1)
+		epoch := partition.OwnershipEpoch(1)
+		qg.recordCPKnownEpoch(partID, epoch)
+		qg.recordCPActivatedEpoch(partID, epoch)
+		_, err = qg.ensurePartition(ctx, partID, epoch, true, epoch)
+		require.NoError(t, err)
+
+		const (
+			totalPointers = 2048
+			dueSoonCount  = 16
+		)
+		nowMS := clk.NowMS()
+		scope := makeQueueV2Scope16(0x5600, 1)
+		dueSoonKeys := make(map[stqueue.ItemKey]struct{}, dueSoonCount)
+
+		// Enqueue 2,048 distinct far-future cold pointers in batches: 16 due at +120s,
+		// 2,032 due at +300s.
+		const batchSize = 64
+		for start := 0; start < totalPointers; start += batchSize {
+			end := min(start+batchSize, totalPointers)
+			reqs := make([]stqueue.EnqueueReq, 0, end-start)
+			for i := start; i < end; i++ {
+				ptr := makeQueuePointerForGroup(scope, uint64(i+1), uint64(i+1))
+				atMS := nowMS + 300_000 + int64(i)
+				if i < dueSoonCount {
+					atMS = nowMS + 120_000 + int64(i)
+				}
+				reqs = append(reqs, stqueue.EnqueueReq{
+					Pointer: ptr,
+					ItemID:  fmt.Appendf(nil, "scale-cold-%04d", i),
+					GroupID: makeQueueV2Scope16(0x5601, uint64(i+1)),
+					AtMS:    atMS,
+					Payload: []byte("scale-cold-payload"),
+				})
+			}
+			res, err := qg.EnqueueBatch(ctx, partID, epoch, reqs)
+			require.NoError(t, err)
+			for j, r := range res {
+				if start+j < dueSoonCount {
+					dueSoonKeys[r.ItemKey] = struct{}{}
+				}
+			}
+		}
+
+		flushed, err := qg.FlushColdPendingSST(ctx)
+		require.NoError(t, err)
+		require.True(t, flushed)
+		require.Equal(t, int64(0), qg.V2MetricsSnapshot().PendingDeltaEntries)
+
+		// Warm up once and measure 10 idle PromoteDueColdPointers ticks.
+		syncBefore := qg.SyncReadyHubCalls()
+		promoted, err := qg.PromoteDueColdPointers(ctx, clk.NowMS())
+		require.NoError(t, err)
+		require.Equal(t, 0, promoted)
+
+		const idleTicks = 10
+		t0 := time.Now()
+		for range idleTicks {
+			p, err := qg.PromoteDueColdPointers(ctx, clk.NowMS())
+			require.NoError(t, err)
+			require.Equal(t, 0, p)
+		}
+		avgIdleTick := time.Since(t0) / idleTicks
+		require.Less(t, avgIdleTick, 5*time.Millisecond,
+			"idle PromoteDueColdPointers with %d future-cold pointers must complete in < 5ms (got %v)", totalPointers, avgIdleTick)
+		require.Equal(t, syncBefore, qg.SyncReadyHubCalls(),
+			"idle PromoteDueColdPointers must execute 0 SyncReadyHub calls")
+
+		// Advance clock past the +120s subset (16 pointers due, 2,032 still future)
+		// and verify O(due) promotion pushes all 16 promptly with 0 SyncReadyHub calls.
+		clk.AdvanceWall(130 * time.Second)
+		tPromote := time.Now()
+		promoted, err = qg.PromoteDueColdPointers(ctx, clk.NowMS())
+		promoteDur := time.Since(tPromote)
+		require.NoError(t, err)
+		require.Equal(t, dueSoonCount, promoted, "must promote exactly the %d newly due cold pointers", dueSoonCount)
+		require.Less(t, promoteDur, 250*time.Millisecond, "promoting %d due pointers must be prompt", dueSoonCount)
+		require.Equal(t, syncBefore, qg.SyncReadyHubCalls(),
+			"active PromoteDueColdPointers must execute 0 SyncReadyHub calls")
+
+		// Claim and ack all 16 newly promoted cold pointers to prove they are immediately deliverable.
+		claimed := 0
+		for claimed < dueSoonCount {
+			cw, err := qg.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+				ClientID:   "scale-worker",
+				MaxItems:   16,
+				LeaseTTLMS: 10_000,
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, cw.Items)
+			for _, it := range cw.Items {
+				_, ok := dueSoonKeys[it.ItemIDHash]
+				require.True(t, ok, "unexpected item claimed from future-cold set")
+				_, err := qg.AckLeaseWire(ctx, partID, epoch, it.ItemIDHash, it.LeaseToken, "scale-worker", 0)
+				require.NoError(t, err)
+				claimed++
+			}
+		}
+	})
+}
+
 // Verify errors import stays used if needed across subtests.
 var _ = errors.Is

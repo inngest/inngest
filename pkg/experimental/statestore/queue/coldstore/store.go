@@ -159,6 +159,7 @@ type Stats struct {
 	Relocations                 uint64
 	RelocatedLiveItems          uint64
 	RelocatedSkippedItems       uint64
+	PendingDeltaEntries         uint64
 }
 
 // Store implements the Queue v2 cold storage tier combining placement streams
@@ -2443,6 +2444,9 @@ func (s *Store) SetStoreMeta(ctx context.Context, meta StoreMeta) error {
 
 // Stats returns a point-in-time snapshot of Store metrics.
 func (s *Store) Stats() Stats {
+	s.metaMu.Lock()
+	pendingDelta := uint64(len(s.pendingExact))
+	s.metaMu.Unlock()
 	return Stats{
 		SchedulingIndexBytesWritten: s.statsSchedIndexBytes.Load(),
 		ExactItemIndexBytesWritten:  s.statsExactIndexBytes.Load(),
@@ -2463,5 +2467,6 @@ func (s *Store) Stats() Stats {
 		Relocations:                 s.statsRelocations.Load(),
 		RelocatedLiveItems:          s.statsRelocatedLive.Load(),
 		RelocatedSkippedItems:       s.statsRelocatedSkipped.Load(),
+		PendingDeltaEntries:         pendingDelta,
 	}
 }
