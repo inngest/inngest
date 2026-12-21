@@ -6,7 +6,6 @@ import type {
   ThreadRun,
   ThreadRunRow,
   ThreadStepRow,
-  ThreadToolCall,
   ThreadTurn,
 } from './threadTypes';
 
@@ -25,9 +24,11 @@ function isObject(value: unknown): value is Json {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function ms(value: string | null | undefined): number | undefined {
+// Times arrive as ISO strings, or as epoch milliseconds from Cloud Insights,
+// which only prints timestamps to the second.
+function ms(value: string | number | null | undefined): number | undefined {
   if (!value) return undefined;
-  const t = Date.parse(value);
+  const t = /^\d+$/.test(String(value)) ? Number(value) : Date.parse(String(value));
   return Number.isNaN(t) ? undefined : t;
 }
 

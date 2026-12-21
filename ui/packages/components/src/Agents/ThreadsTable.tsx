@@ -156,6 +156,11 @@ export function ThreadsTable({
           label="Failed"
           value={totals ? totals.failed.toLocaleString() : '-'}
           tone={totals && totals.failed > 0 ? 'error' : 'default'}
+          action={
+            totals && totals.failed > 0 && filters.status !== 'Failed'
+              ? { label: 'View', onClick: () => set({ status: 'Failed' }) }
+              : undefined
+          }
           detail={
             totals && totals.threads > 0
               ? `/ ${Math.round((totals.failed / totals.threads) * 100)}%`

@@ -401,7 +401,7 @@ function RunCard({
       <div
         id={run.key}
         className={cn(
-          'flex items-center gap-3 px-4 py-3',
+          'flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3',
           selected === run.key && 'bg-canvasSubtle'
         )}
       >
@@ -420,7 +420,7 @@ function RunCard({
         <button
           type="button"
           onClick={() => onSelect(run.key)}
-          className="flex min-w-0 flex-1 items-center gap-3 text-left"
+          className="flex min-w-[12rem] flex-1 items-center gap-3 text-left"
         >
           <StatusLabel status={run.status} />
           <span className="text-basis truncate font-mono text-sm">{run.id}</span>

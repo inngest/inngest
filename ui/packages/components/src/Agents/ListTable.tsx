@@ -71,8 +71,8 @@ export function ListTable<T>({
     cn('px-4 py-3 text-sm', column.align === 'right' ? 'text-right' : 'text-left');
 
   return (
-    <section className="bg-canvasSubtle rounded-lg p-1">
-      <table className="w-full border-separate border-spacing-0">
+    <section className="bg-canvasSubtle overflow-x-auto rounded-lg p-1">
+      <table className="w-full border-separate border-spacing-0 whitespace-nowrap">
         <thead>
           <tr>
             {columns.map((column) => {
