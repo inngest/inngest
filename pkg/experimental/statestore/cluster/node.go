@@ -884,6 +884,7 @@ type Node struct {
 	claimWorkNodeRR   atomic.Uint64
 	queueWakeHub      *nodeQueueWakeHub
 	queueRotateProbe  atomic.Pointer[queueRotateProbePool]
+	readyHubBudget    *queueengine.ElasticReadyHubBudget
 
 	idemCacheMu sync.Mutex
 	idemCache   *pebble.Cache
@@ -1033,6 +1034,13 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		runIndexBudget = engine.NewRunIndexBudget(cfg.RunIndexBudgetBytes)
 	}
 
+	var readyHubBudget *queueengine.ElasticReadyHubBudget
+	if cfg.QueueReadyHubMaxEntries > 0 {
+		readyHubBudget = queueengine.NewElasticReadyHubBudget(queueengine.ElasticReadyHubBudgetConfig{
+			TotalEntries: cfg.QueueReadyHubMaxEntries,
+		})
+	}
+
 	replByteBudget := NewReplByteBudget(cfg.ReplNodeByteBudgetBytes, DefaultNodeReplOversizedSlots())
 
 	nodeCtx, nodeCancel := context.WithCancel(context.Background())
@@ -1068,6 +1076,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		kvPersistWakeCh:      make(chan struct{}, 1),
 		idemReemitWake:       make(chan struct{}, 1),
 		queueWakeHub:         newNodeQueueWakeHub(cfg.Clock),
+		readyHubBudget:       readyHubBudget,
 	}
 	n.publishReplicasSnapshotLocked()
 
@@ -1130,6 +1139,15 @@ func (n *Node) RunIndexBudget() *engine.RunIndexBudget {
 		return nil
 	}
 	return n.runIndexBudget
+}
+
+// ReadyHubBudget returns the node-wide elastic ReadyHub entry budget, or nil
+// when QueueReadyHubMaxEntries is unbounded (0).
+func (n *Node) ReadyHubBudget() *queueengine.ElasticReadyHubBudget {
+	if n == nil {
+		return nil
+	}
+	return n.readyHubBudget
 }
 
 func (n *Node) getOrCreateIdemCache() *pebble.Cache {
@@ -3771,21 +3789,19 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 		}
 	}
 	if hasReadyHubBudget && queueCount > 0 {
-		if n.cfg.QueueReadyHubMaxEntries > 0 {
-			perShardEntries := max(1, n.cfg.QueueReadyHubMaxEntries/queueCount)
-			perScopeEntries := n.cfg.QueueReadyHubMaxEntriesPerScope
-			if perScopeEntries > 0 {
-				scaledScope := int(max(int64(1), (int64(perShardEntries)*int64(perScopeEntries))/int64(n.cfg.QueueReadyHubMaxEntries)))
-				perScopeEntries = min(perScopeEntries, min(perShardEntries, scaledScope))
-			}
-			perL1Entries := n.cfg.QueueReadyHubMaxEntriesPerL1
-			if perL1Entries > 0 {
-				scaledL1 := int(max(int64(1), (int64(perShardEntries)*int64(perL1Entries))/int64(n.cfg.QueueReadyHubMaxEntries)))
-				perL1Entries = min(perL1Entries, min(perShardEntries, scaledL1))
-			}
+		if n.readyHubBudget != nil {
+			// Share QueueReadyHubMaxEntries elastically across mounted queue
+			// shards rather than dividing rigidly by queueCount, keeping
+			// per-scope and per-L1 limits at their configured fair bounds so
+			// one active shard out of many is not throttled to 1/N.
 			for _, qs := range queueShards {
 				if hub := qs.ReadyHub(); hub != nil {
-					hub.SetAllLimits(perShardEntries, perScopeEntries, perL1Entries)
+					n.readyHubBudget.Register(hub)
+					hub.SetAllLimits(
+						n.cfg.QueueReadyHubMaxEntries,
+						n.cfg.QueueReadyHubMaxEntriesPerScope,
+						n.cfg.QueueReadyHubMaxEntriesPerL1,
+					)
 				}
 			}
 		} else if n.cfg.QueueReadyHubMaxEntriesPerL1 > 0 {
@@ -4335,6 +4351,11 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	n.queueLeaderDirty.Remove(ms.shardID)
 	n.queueMaintDirty.Remove(ms.shardID)
 	if ms.queue != nil {
+		if n.readyHubBudget != nil {
+			if hub := ms.queue.ReadyHub(); hub != nil {
+				n.readyHubBudget.Unregister(hub)
+			}
+		}
 		if n.queueWakeHub != nil {
 			n.queueWakeHub.NotifyTopologyChange(ms.shardID)
 		}
@@ -4879,6 +4900,9 @@ func (n *Node) Close() error {
 		if err := ms.closeStore(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if n.readyHubBudget != nil {
+		n.readyHubBudget.Close()
 	}
 	if err := n.closeKVPool(); err != nil && firstErr == nil {
 		firstErr = err

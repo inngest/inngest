@@ -394,11 +394,16 @@ func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	repCfg.Store = qShard
 	sid := sr.ShardID
 	ms.queueRotateTrigger = n.triggerRotateProbeFn(sid)
-	if hub := qShard.ReadyHub(); hub != nil && n.queueWakeHub != nil {
-		hub.SetWakeSink(func(wake int) {
-			n.queueWakeHub.SignalShard(sid, wake)
-		})
-		hub.SetExternalWaiterCheck(n.queueWakeHub.HasWaiters)
+	if hub := qShard.ReadyHub(); hub != nil {
+		if n.readyHubBudget != nil {
+			n.readyHubBudget.Register(hub)
+		}
+		if n.queueWakeHub != nil {
+			hub.SetWakeSink(func(wake int) {
+				n.queueWakeHub.SignalShard(sid, wake)
+			})
+			hub.SetExternalWaiterCheck(n.queueWakeHub.HasWaiters)
+		}
 	}
 	repCfg.OnPrimaryOpen = func() {
 		// a new primary can inherit pending work without receiving a

@@ -117,6 +117,10 @@ type ReadyHubOptions struct {
 	MaxEntriesPerL1          int
 	OverflowProbeInterval    uint64 // default DefaultReadyHubOverflowProbeInterval (8)
 	RotationDispatchInterval uint64 // default DefaultReadyHubRotationDispatchInterval (4)
+	// Budget optionally attaches this hub to a node-wide elastic ReadyHubBudget
+	// so idle shards do not hoard capacity while active shards borrow unused
+	// node capacity up to Budget.TotalEntries().
+	Budget ReadyHubBudget
 }
 
 type dramProbeCursor struct {
@@ -665,8 +669,9 @@ type readyWaiter struct {
 // deferred entries combined.
 //
 // All time measurements and timers use the injected sys.Clock (no direct wall
-// clock calls). ReadyHub.mu has lockrank.QueueReady [36] and is a strict leaf
-// lock: it must never be held while acquiring any Table or Shard lock.
+// clock calls). ReadyHub.mu has lockrank.QueueReady [32] and is a strict leaf
+// lock: it must never be held while acquiring any Table, Shard, or
+// QueueReadyBudget lock.
 type ReadyHub struct {
 	mu       lockrank.TimedMutex[lockrank.QueueReady]
 	clock    sys.Clock
@@ -681,6 +686,11 @@ type ReadyHub struct {
 	maxEntriesPerL1          atomic.Int64
 	overflowProbeInterval    uint64
 	rotationDispatchInterval uint64
+
+	budget           ReadyHubBudget // guarded by mu
+	budgetGranted    atomic.Int64   // written under mu, read lock-free by budget
+	budgetNeedsFloor atomic.Bool    // written under mu, read lock-free by reclaimer
+	entryCount       atomic.Int64   // mirrors len(ready), written under mu, read lock-free
 
 	resyncing  atomic.Bool
 	resyncDone chan struct{}
@@ -871,6 +881,9 @@ func NewReadyHubWithOptions(opts ReadyHubOptions) *ReadyHub {
 	h.maxEntries.Store(int64(maxEntries))
 	h.maxEntriesPerScope.Store(int64(maxPerScope))
 	h.maxEntriesPerL1.Store(int64(maxPerL1))
+	if opts.Budget != nil {
+		opts.Budget.Register(h)
+	}
 	return h
 }
 
@@ -930,6 +943,277 @@ func (h *ReadyHub) MaxEntriesPerScope() int {
 // entries (0 means unbounded).
 func (h *ReadyHub) MaxEntriesPerL1() int {
 	return int(h.maxEntriesPerL1.Load())
+}
+
+// Budget returns the attached node-wide ReadyHubBudget, or nil if standalone.
+func (h *ReadyHub) Budget() ReadyHubBudget {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.budget
+}
+
+// BudgetGranted returns the number of entry credits currently granted to this
+// ReadyHub by its attached ReadyHubBudget (0 when standalone). Lock-free.
+func (h *ReadyHub) BudgetGranted() int64 {
+	return h.budgetGranted.Load()
+}
+
+func (h *ReadyHub) markNeedsFloorLocked(eb *ElasticReadyHubBudget) {
+	if eb == nil {
+		return
+	}
+	if h.budgetNeedsFloor.CompareAndSwap(false, true) {
+		eb.floorNeedCount.Add(1)
+	}
+}
+
+func (h *ReadyHub) clearNeedsFloorLocked() {
+	if h.budgetNeedsFloor.CompareAndSwap(true, false) {
+		if eb, ok := h.budget.(*ElasticReadyHubBudget); ok {
+			eb.floorNeedCount.Add(-1)
+		}
+	}
+}
+
+func (h *ReadyHub) clearNeedsFloorIfSatisfied(eb *ElasticReadyHubBudget, floor int64) {
+	h.mu.Lock()
+	if h.budget == eb && h.budgetGranted.Load() >= floor {
+		h.clearNeedsFloorLocked()
+	}
+	h.mu.Unlock()
+}
+
+func (h *ReadyHub) attachBudget(b ReadyHubBudget, initialGrant int64, credited *int64) bool {
+	h.mu.Lock()
+	if h.closed.Load() {
+		h.mu.Unlock()
+		return false
+	}
+	if h.budget == b {
+		h.mu.Unlock()
+		return true
+	}
+	var oldB ReadyHubBudget
+	var oldDrained int64
+	if h.budget != nil {
+		h.clearNeedsFloorLocked()
+		oldB = h.budget
+		oldDrained = h.budgetGranted.Swap(0)
+		h.budget = nil
+	}
+	h.budget = b
+	total := b.TotalEntries()
+	accept := int64(0)
+	if total > 0 {
+		curMax := h.maxEntries.Load()
+		if curMax == 0 || curMax > total {
+			h.maxEntries.Store(total)
+			curMax = total
+		}
+		accept = initialGrant
+		if accept < 0 {
+			accept = 0
+		}
+		if curMax > 0 && accept > curMax {
+			accept = curMax
+		}
+		h.budgetGranted.Store(accept)
+		if eb, ok := b.(*ElasticReadyHubBudget); ok && accept > 0 {
+			eb.inFlightReclaim.Add(-accept)
+		}
+		if credited != nil {
+			*credited = accept
+		}
+		evictedAny := false
+		for int64(len(h.ready)) > accept {
+			var victim *readyEntry
+			if len(h.deferredMaxHeap) > 0 {
+				victim = h.deferredMaxHeap[0]
+			} else if len(h.selectableMaxHeap) > 0 {
+				victim = h.selectableMaxHeap[0]
+			}
+			if victim == nil {
+				break
+			}
+			h.evictCapVictimLocked(victim)
+			evictedAny = true
+		}
+		if evictedAny {
+			h.externalGen.Add(1)
+			if !h.closed.Load() && !h.resyncing.Load() {
+				h.wakeOneLocked()
+			}
+			for rotCap := h.rotationQueueCap(); h.rotLen > rotCap && h.rotTail != nil; {
+				h.removeFromRotationQueueLocked(h.rotTail)
+			}
+		}
+	} else {
+		h.budgetGranted.Store(0)
+	}
+	if oldB != nil {
+		defer func() {
+			if oldDrained > 0 {
+				oldB.ReturnCredits(oldDrained)
+			}
+			oldB.Unregister(h)
+		}()
+	}
+	h.unlockAndNotify()
+	return true
+}
+
+func (h *ReadyHub) detachBudget(b ReadyHubBudget) int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.budget != b {
+		return 0
+	}
+	h.clearNeedsFloorLocked()
+	drained := h.budgetGranted.Swap(0)
+	h.budget = nil
+	return drained
+}
+
+func (h *ReadyHub) grantBudgetCredits(eb *ElasticReadyHubBudget, n int64, credited *int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.unlockAndNotify()
+	if h.closed.Load() || h.budget != eb {
+		return 0
+	}
+	cur := h.budgetGranted.Load()
+	accept := n
+	if maxG := h.maxEntries.Load(); maxG > 0 {
+		if cur >= maxG {
+			h.clearNeedsFloorLocked()
+			return 0
+		}
+		if cur+accept > maxG {
+			accept = maxG - cur
+		}
+	}
+	if accept <= 0 {
+		return 0
+	}
+	newGranted := h.budgetGranted.Add(accept)
+	eb.inFlightReclaim.Add(-accept)
+	if credited != nil {
+		*credited = accept
+	}
+	floor := eb.EffectiveFloor()
+	if newGranted >= floor || (h.maxEntries.Load() > 0 && newGranted >= h.maxEntries.Load()) {
+		h.clearNeedsFloorLocked()
+	}
+	if h.overflowed.Load() && !h.resyncing.Load() {
+		h.externalGen.Add(1)
+		h.wakeOneLocked()
+	}
+	return accept
+}
+
+func (h *ReadyHub) reclaimExcessEntries(eb *ElasticReadyHubBudget, need, floor, maxEvict int64, reclaimedOut *int64) int64 {
+	if need <= 0 {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.unlockAndNotify()
+	if h.closed.Load() || h.budget != eb {
+		return 0
+	}
+	granted := h.budgetGranted.Load()
+	excess := granted - floor
+	if excess <= 0 {
+		return 0
+	}
+	target := min(need, excess)
+
+	// Reclaim unused local slack first before evicting any resident entry.
+	used := int64(len(h.ready))
+	slack := max(int64(0), granted-used)
+	reclaimed := min(target, slack)
+
+	remain := target - reclaimed
+	if maxEvict > 0 && remain > maxEvict {
+		remain = maxEvict
+	}
+	var evicted int64
+	for evicted < remain && len(h.ready) > 0 {
+		var victim *readyEntry
+		if len(h.deferredMaxHeap) > 0 {
+			victim = h.deferredMaxHeap[0]
+		} else if len(h.selectableMaxHeap) > 0 {
+			victim = h.selectableMaxHeap[0]
+		}
+		if victim == nil {
+			break
+		}
+		h.evictCapVictimLocked(victim)
+		evicted++
+	}
+	reclaimed += evicted
+	if reclaimed <= 0 {
+		return 0
+	}
+	h.budgetGranted.Add(-reclaimed)
+	eb.inFlightReclaim.Add(reclaimed)
+	if reclaimedOut != nil {
+		*reclaimedOut += reclaimed
+	}
+	if evicted > 0 {
+		h.externalGen.Add(1)
+		if !h.closed.Load() && !h.resyncing.Load() {
+			h.wakeOneLocked()
+		}
+		for rotCap := h.rotationQueueCap(); h.rotLen > rotCap && h.rotTail != nil; {
+			h.removeFromRotationQueueLocked(h.rotTail)
+		}
+	}
+	return reclaimed
+}
+
+func (h *ReadyHub) maybeReturnBudgetCreditsLocked() {
+	if h.budget == nil || h.budget.TotalEntries() <= 0 {
+		return
+	}
+	granted := h.budgetGranted.Load()
+	maxG := h.maxEntries.Load()
+	used := int64(len(h.ready))
+	if maxG > 0 && granted >= maxG {
+		h.clearNeedsFloorLocked()
+	}
+	if used == 0 && !h.overflowed.Load() {
+		h.clearNeedsFloorLocked()
+	}
+	if granted <= 0 {
+		return
+	}
+	slack := granted - used
+	if slack <= 0 {
+		return
+	}
+	chunk := h.budget.ChunkSize()
+	if chunk <= 0 {
+		chunk = DefaultReadyHubBudgetChunk
+	}
+
+	var ret int64
+	if used == 0 && !h.overflowed.Load() {
+		// Return all credits once a non-overflowed hub drains completely so
+		// idle shards never hoard node capacity.
+		ret = granted
+	} else if slack >= 2*chunk {
+		// Retain one chunk of headroom above used to prevent boundary thrashing.
+		ret = slack - chunk
+	}
+	if maxG > 0 && granted-ret > maxG {
+		ret = min(slack, granted-maxG)
+	}
+	if ret > 0 {
+		h.budgetGranted.Add(-ret)
+		h.budget.ReturnCredits(ret)
+	}
 }
 
 // OverflowProbeInterval returns the number of successful claims between
@@ -1023,6 +1307,12 @@ func (h *ReadyHub) SetLimits(maxEntries, maxEntriesPerScope int) {
 	for rotCap := h.rotationQueueCap(); h.rotLen > rotCap && h.rotTail != nil; {
 		h.removeFromRotationQueueLocked(h.rotTail)
 	}
+	if maxEntries > 0 && h.budgetGranted.Load() >= int64(maxEntries) {
+		h.clearNeedsFloorLocked()
+	}
+	if evictedAny || (maxEntries > 0 && h.budgetGranted.Load() > int64(maxEntries)) {
+		h.maybeReturnBudgetCreditsLocked()
+	}
 }
 
 // SetL1Limit dynamically updates the optional per-L1 entry cap (0 = unbounded)
@@ -1086,6 +1376,7 @@ func (h *ReadyHub) SetL1Limit(maxEntriesPerL1 int) {
 		if !h.closed.Load() && !h.resyncing.Load() {
 			h.wakeOneLocked()
 		}
+		h.maybeReturnBudgetCreditsLocked()
 	}
 }
 
@@ -1193,6 +1484,12 @@ func (h *ReadyHub) SetAllLimits(maxEntries, maxEntriesPerScope, maxEntriesPerL1 
 	}
 	for rotCap := h.rotationQueueCap(); h.rotLen > rotCap && h.rotTail != nil; {
 		h.removeFromRotationQueueLocked(h.rotTail)
+	}
+	if maxEntries > 0 && h.budgetGranted.Load() >= int64(maxEntries) {
+		h.clearNeedsFloorLocked()
+	}
+	if evictedAny || (maxEntries > 0 && h.budgetGranted.Load() > int64(maxEntries)) {
+		h.maybeReturnBudgetCreditsLocked()
 	}
 }
 
@@ -2056,6 +2353,7 @@ func (h *ReadyHub) removeDeferredByPtrLocked(ptr queue.PointerKey) {
 
 func (h *ReadyHub) insertReadyMapLocked(e *readyEntry) {
 	h.ready[e.ptr] = e
+	h.entryCount.Store(int64(len(h.ready)))
 	h.scopeTotalCount[e.ptr.Scope.L4]++
 	h.l1TotalCount[effectiveL1Key(e.ptr.Scope)]++
 	if n := len(h.ready); n > h.peakReadyLen {
@@ -2103,6 +2401,7 @@ func (h *ReadyHub) deleteEntryLocked(e *readyEntry) {
 	h.removeDeferredLocked(e)
 	if cur, ok := h.ready[e.ptr]; ok && cur == e {
 		delete(h.ready, e.ptr)
+		h.entryCount.Store(int64(len(h.ready)))
 		h.entryLossGen++
 		l4 := e.ptr.Scope.L4
 		if n := h.scopeTotalCount[l4] - 1; n <= 0 {
@@ -2390,6 +2689,23 @@ func (h *ReadyHub) admitNewEntryLocked(
 	atScopeCap := maxScope > 0 && h.scopeTotalCount[l4] >= maxScope
 	atL1Cap := maxL1 > 0 && h.l1TotalCount[k1] >= maxL1
 	atGlobalCap := maxGlobal > 0 && len(h.ready) >= maxGlobal
+	if !atGlobalCap && !atScopeCap && !atL1Cap && h.budget != nil && h.budget.TotalEntries() > 0 {
+		granted := h.budgetGranted.Load()
+		if int64(len(h.ready)) >= granted {
+			var maxBorrow int64
+			if maxGlobal > 0 {
+				maxBorrow = int64(maxGlobal) - granted
+			}
+			if got := h.budget.TryBorrow(h, granted, maxBorrow); got > 0 {
+				newGranted := h.budgetGranted.Add(got)
+				if newGranted >= h.budget.EffectiveFloor() || (maxGlobal > 0 && newGranted >= int64(maxGlobal)) {
+					h.clearNeedsFloorLocked()
+				}
+			} else {
+				atGlobalCap = true
+			}
+		}
+	}
 
 	if ev.AwaitingConfirm {
 		// Incoming deferred entry: never evict a claimable selectable entry.
@@ -2847,6 +3163,21 @@ func (h *ReadyHub) VerifyInvariants() error {
 	if maxG := int(h.maxEntries.Load()); maxG > 0 && len(h.ready) > maxG {
 		return fmt.Errorf("readyHub: len(ready) (%d) exceeds maxEntries (%d)", len(h.ready), maxG)
 	}
+	if got := h.entryCount.Load(); got != int64(len(h.ready)) {
+		return fmt.Errorf("readyHub: entryCount (%d) != len(ready) (%d)", got, len(h.ready))
+	}
+	if h.budget != nil && h.budget.TotalEntries() > 0 {
+		granted := h.budgetGranted.Load()
+		if granted < 0 {
+			return fmt.Errorf("readyHub: negative budgetGranted (%d)", granted)
+		}
+		if int64(len(h.ready)) > granted {
+			return fmt.Errorf("readyHub: len(ready) (%d) exceeds budgetGranted (%d)", len(h.ready), granted)
+		}
+		if granted > h.budget.TotalEntries() {
+			return fmt.Errorf("readyHub: budgetGranted (%d) exceeds budget TotalEntries (%d)", granted, h.budget.TotalEntries())
+		}
+	}
 
 	countedPerScope := make(map[[16]byte]int, len(h.scopeTotalCount))
 	countedPerL1 := make(map[l1GroupKey]int, len(h.l1TotalCount))
@@ -3231,6 +3562,7 @@ func (h *ReadyHub) syncReadyBounded(
 	}
 	h.clearRotationQueueLocked()
 	clear(h.ready)
+	h.entryCount.Store(0)
 	clear(h.deferred)
 	clear(h.scopeDeferredMax)
 	clear(h.scopeTotalCount)
@@ -3338,6 +3670,7 @@ func (h *ReadyHub) syncReadyBounded(
 		h.overflowed.Store(true)
 		h.externalGen.Add(1)
 	}
+	h.maybeReturnBudgetCreditsLocked()
 }
 
 type probeCursorSnapshot struct {
@@ -3433,6 +3766,9 @@ func (h *ReadyHub) commitProbeCursors(
 		h.cursorGen++
 	}
 	h.overflowed.Store(h.dramOverflowed.Load() || h.coldOverflowed.Load())
+	if !h.overflowed.Load() && len(h.ready) == 0 {
+		h.maybeReturnBudgetCreditsLocked()
+	}
 }
 
 // ShouldActiveClaimProbe increments the successful-claim counter and reports
@@ -3527,6 +3863,7 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 				return
 			}
 			h.deleteEntryLocked(e)
+			h.maybeReturnBudgetCreditsLocked()
 		} else {
 			h.removeDeferredByPtrLocked(ev.Pointer)
 		}
@@ -3554,6 +3891,7 @@ func (h *ReadyHub) OnReadyEvent(ev queue.ReadyEvent) {
 			if !h.resyncing.Load() {
 				h.wakeAllLocked()
 			}
+			h.maybeReturnBudgetCreditsLocked()
 		}
 
 	case queue.ReadyEventScopeUnpaused:
@@ -3679,6 +4017,7 @@ func (h *ReadyHub) OnPointerEmpty(ptr queue.PointerKey) {
 	defer h.mu.Unlock()
 	if e, ok := h.ready[ptr]; ok {
 		h.deleteEntryLocked(e)
+		h.maybeReturnBudgetCreditsLocked()
 	} else {
 		h.removeDeferredByPtrLocked(ptr)
 	}
@@ -3690,6 +4029,7 @@ func (h *ReadyHub) OnPointerParked(ptr queue.PointerKey, _ int64) {
 	defer h.mu.Unlock()
 	if e, ok := h.ready[ptr]; ok {
 		h.deleteEntryLocked(e)
+		h.maybeReturnBudgetCreditsLocked()
 	} else {
 		h.removeDeferredByPtrLocked(ptr)
 	}
@@ -3706,6 +4046,7 @@ func (h *ReadyHub) EvictIfVersion(ptr queue.PointerKey, snapVer uint64) bool {
 		return false
 	}
 	h.deleteEntryLocked(e)
+	h.maybeReturnBudgetCreditsLocked()
 	return true
 }
 
@@ -4631,8 +4972,8 @@ func (h *ReadyHub) waitForReadyWithAbortAt(
 // Close permanently shuts down the ReadyHub and wakes all waiting goroutines.
 func (h *ReadyHub) Close() {
 	h.mu.Lock()
-	defer h.unlockAndNotify()
 	if h.closed.Load() {
+		h.unlockAndNotify()
 		return
 	}
 	h.closed.Store(true)
@@ -4644,5 +4985,18 @@ func (h *ReadyHub) Close() {
 		close(h.resyncDone)
 		h.resyncDone = nil
 	}
+	h.clearNeedsFloorLocked()
+	b := h.budget
+	drained := h.budgetGranted.Swap(0)
+	h.budget = nil
 	h.wakeAllLocked()
+	if b != nil {
+		defer func() {
+			if drained > 0 {
+				b.ReturnCredits(drained)
+			}
+			b.Unregister(h)
+		}()
+	}
+	h.unlockAndNotify()
 }

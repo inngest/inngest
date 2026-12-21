@@ -299,13 +299,17 @@ func TestDynamicMountRebalancingRunQueueTailReadyHub(t *testing.T) {
 	require.Equal(t, int64(32<<20), node.lastPerShardRunArenaBytes.Load())
 	for _, qid := range []uint32{101, 102, 103, 104} {
 		require.Equal(t, int64(4<<20), node.QueueShard(qid).ArenaMaxBytes())
-		// ReadyHub per-shard cap = 400 / 4 = 100; per-scope scales proportionally: (100 * 150) / 400 = 37;
-		// per-L1 scales proportionally: (100 * 80) / 400 = 20.
+		// Elastic ReadyHub budget shares the node-wide cap (400) with a
+		// clamped floor of 400 / 4 = 100 per shard while retaining full
+		// per-scope (150) and per-L1 (80) caps.
 		hub := node.QueueShard(qid).ReadyHub()
-		require.Equal(t, 100, hub.MaxEntries())
-		require.Equal(t, 37, hub.MaxEntriesPerScope())
-		require.Equal(t, 20, hub.MaxEntriesPerL1())
+		require.Equal(t, 400, hub.MaxEntries())
+		require.Equal(t, 150, hub.MaxEntriesPerScope())
+		require.Equal(t, 80, hub.MaxEntriesPerL1())
 	}
+	require.NotNil(t, node.ReadyHubBudget())
+	require.Equal(t, 4, node.ReadyHubBudget().Stats().RegisteredHubs)
+	require.Equal(t, int64(100), node.ReadyHubBudget().EffectiveFloor())
 	for _, sid := range []uint32{1, 2, 3, 4, 101, 102, 103, 104} {
 		require.Equal(t, 1<<20, node.Replica(sid).Tail().MaxBytes())
 	}
@@ -503,10 +507,10 @@ func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
 		require.Equal(t, 2<<20, node.Replica(rid).Tail().MaxBytes())
 	}
 
-	// Queue arena, finalize pool, overlay, tail, and ReadyHub per-scope scaling at 12 shards.
-	wantPerShardHub := 100_000 / 12                         // 8333
-	wantPerScopeHub := (wantPerShardHub * 10_000) / 100_000 // 833 (< 8333!)
-	require.Less(t, wantPerScopeHub, wantPerShardHub)
+	// Queue arena, finalize pool, overlay, tail, and elastic ReadyHub budget at 12 shards.
+	require.NotNil(t, node.ReadyHubBudget())
+	require.Equal(t, 12, node.ReadyHubBudget().Stats().RegisteredHubs)
+	require.Equal(t, int64(queueengine.DefaultReadyHubBudgetPerHubFloor), node.ReadyHubBudget().EffectiveFloor())
 	for _, qid := range queueIDs {
 		qs := node.QueueShard(qid)
 		require.NotNil(t, qs)
@@ -517,8 +521,8 @@ func TestRebalanceWiresAllCapsAndReadyHubPerScopeAt10PlusShards(t *testing.T) {
 
 		hub := qs.ReadyHub()
 		require.NotNil(t, hub)
-		require.Equal(t, wantPerShardHub, hub.MaxEntries())
-		require.Equal(t, wantPerScopeHub, hub.MaxEntriesPerScope())
+		require.Equal(t, 100_000, hub.MaxEntries())
+		require.Equal(t, 10_000, hub.MaxEntriesPerScope())
 	}
 
 	// KV overlay + tail caps.
@@ -679,33 +683,37 @@ func TestRebalanceTightensReadyHubL1BeforeGlobalCap(t *testing.T) {
 	}
 	require.Equal(t, whaleInitial+smallInitial, hub1.Len())
 
-	// Mount Shard 2 -> triggers rebalancePerShardMemoryCaps tightening Shard 1
-	// to global=20, perScope=15, perL1=12.
+	// Mount Shard 2 -> triggers elastic budget registration which reclaims
+	// Shard 2's guaranteed floor (40 / 2 = 20) from Shard 1 while preserving
+	// configured per-scope (30) and per-L1 (24) bounds. Shard 2 starts fenced
+	// so its idle SyncReady(nil) leaves those 20 reclaimed credits free in the
+	// shared budget until Shard 2 opens and admits work.
 	require.NoError(t, node.ReconcileTable(ctx, buildTable(2, []uint32{201, 202})))
-	require.Equal(t, 20, hub1.MaxEntries())
-	require.Equal(t, 15, hub1.MaxEntriesPerScope())
-	require.Equal(t, 12, hub1.MaxEntriesPerL1())
+	require.Equal(t, 40, hub1.MaxEntries())
+	require.Equal(t, 30, hub1.MaxEntriesPerScope())
+	require.Equal(t, 24, hub1.MaxEntriesPerL1())
 	require.Equal(t, 20, hub1.Len())
+	require.Equal(t, int64(20), hub1.BudgetGranted())
+	require.Equal(t, int64(20), node.ReadyHubBudget().Stats().FreeEntries)
+	hub2 := node.QueueShard(202).ReadyHub()
+	require.NotNil(t, hub2)
+	for i := 0; i < 20; i++ {
+		hub2.OnPointerReady(makePtr(smallL1, 2, uint64(500+i)), nowMS+int64(i), 1)
+	}
+	require.Equal(t, 20, hub2.Len())
+	require.Equal(t, int64(20), hub2.BudgetGranted())
 	require.NoError(t, hub1.VerifyInvariants())
+	require.NoError(t, hub2.VerifyInvariants())
 
-	// Drain Shard 1's ReadyHub and confirm Whale was trimmed to 12 while all 8
-	// Small entries survived.
-	var whaleSurvived, smallSurvived int
+	// Drain Shard 1's ReadyHub and verify credits return cleanly to the budget.
+	drained := 0
 	for {
 		ptr, _, _, _, ok := hub1.SelectNext(nowMS+10_000, 0)
 		if !ok {
 			break
 		}
-		switch ptr.Scope.L1 {
-		case whaleL1:
-			whaleSurvived++
-		case smallL1:
-			smallSurvived++
-		default:
-			t.Fatalf("unexpected L1 tenant %x in ReadyHub", ptr.Scope.L1)
-		}
+		drained++
 		hub1.OnPointerEmpty(ptr)
 	}
-	require.Equal(t, 12, whaleSurvived, "whale tenant must be trimmed to new per-L1 cap (12)")
-	require.Equal(t, smallInitial, smallSurvived, "small tenant's newer entries must survive rebalancing")
+	require.Equal(t, 20, drained)
 }

@@ -6,24 +6,25 @@ import "testing"
 
 func TestRuntimeBandsValidOrder(t *testing.T) {
 	var (
-		kvSweep    Mutex[KVSweep]
-		rtReclaim  Mutex[RuntimeReclaim]
-		rtApply    Mutex[RuntimeApply]
-		kvQueue    Mutex[KVQueue]
-		qColdGate  Mutex[QueueColdGate]
-		qOrder     Mutex[QueueOrder]
-		rtStage    RWMutex[RuntimeStage]
-		qCold      Mutex[QueueCold]
-		qTombLeaf  RWMutex[QueueTombLeaf]
-		qReady     Mutex[QueueReady]
-		qProv      Mutex[QueueProv]
-		rtAppState Mutex[RuntimeApplyState]
-		rtComWait  Mutex[RuntimeCommitWait]
-		rtUnfence  Mutex[RuntimeUnfence]
-		rtHook     RWMutex[RuntimeHook]
-		rtWaiter   RWMutex[RuntimeWaiter]
-		rtTail     RWMutex[RuntimeTail]
-		rtSnapPins Mutex[RuntimeSnapPins]
+		kvSweep      Mutex[KVSweep]
+		rtReclaim    Mutex[RuntimeReclaim]
+		rtApply      Mutex[RuntimeApply]
+		kvQueue      Mutex[KVQueue]
+		qColdGate    Mutex[QueueColdGate]
+		qOrder       Mutex[QueueOrder]
+		rtStage      RWMutex[RuntimeStage]
+		qCold        Mutex[QueueCold]
+		qTombLeaf    RWMutex[QueueTombLeaf]
+		qReadyBudget Mutex[QueueReadyBudget]
+		qReady       Mutex[QueueReady]
+		qProv        Mutex[QueueProv]
+		rtAppState   Mutex[RuntimeApplyState]
+		rtComWait    Mutex[RuntimeCommitWait]
+		rtUnfence    Mutex[RuntimeUnfence]
+		rtHook       RWMutex[RuntimeHook]
+		rtWaiter     RWMutex[RuntimeWaiter]
+		rtTail       RWMutex[RuntimeTail]
+		rtSnapPins   Mutex[RuntimeSnapPins]
 	)
 
 	// Band 1 sits below KVSweep and above both KV and Queue engine locks.
@@ -37,6 +38,7 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	rtStage.RLock()
 	qCold.Lock()
 	qTombLeaf.RLock()
+	qReadyBudget.Lock()
 	qReady.Lock()
 	qProv.Lock()
 	// Band 3 sits strictly below all engine and cold locks (including QueueTombLeaf, QueueReady, and QueueProv).
@@ -57,6 +59,7 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	rtAppState.Unlock()
 	qProv.Unlock()
 	qReady.Unlock()
+	qReadyBudget.Unlock()
 	qTombLeaf.RUnlock()
 	qCold.Unlock()
 	rtStage.RUnlock()
@@ -123,6 +126,14 @@ func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
 		qCold.Lock()
 		defer qCold.Unlock()
 		mustPanic(t, rtStage.Lock, "lock order", "RuntimeStage", "QueueCold")
+	})
+
+	t.Run("QueueReadyBudget_after_QueueReady", func(t *testing.T) {
+		var qReadyBudget Mutex[QueueReadyBudget]
+		var qReady Mutex[QueueReady]
+		qReady.Lock()
+		defer qReady.Unlock()
+		mustPanic(t, qReadyBudget.Lock, "lock order", "QueueReadyBudget", "QueueReady")
 	})
 
 	t.Run("RuntimeApplyState_before_QueueReady", func(t *testing.T) {
