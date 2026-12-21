@@ -102,8 +102,8 @@ const (
 	//               Prefix split: DataPrefixLen + 1 + 8 = 26 B (family + QueueID Bloom).
 	//   0x7A ('z'): Eligibility index [0x7A][orderInt64(dueAt):8B][QueueID:8B BE]
 	//               Full-key split (range scan by dueAt).
-	//   0x7B ('{'): Exact item index  [0x7B][ItemKey:16B]
-	//               Prefix split: DataPrefixLen + 1 + 16 = 34 B (family + ItemKey Bloom).
+	//   0x7B ('{'): Exact item index  [0x7B][QueueID:8B BE][ItemKey:16B][EnqueueSeq:8B BE]
+	//               Prefix split: DataPrefixLen + 1 + 8 + 16 = 42 B (family + QueueID + ItemKey Bloom).
 	//   0x7C ('|'): Meta / segment manifest / tombstones
 	//               Full-key split.
 	QueueV2OrderFamily       byte = 0x79
@@ -111,12 +111,14 @@ const (
 	QueueV2ItemFamily        byte = 0x7B
 	QueueV2MetaFamily        byte = 0x7C
 
-	queueInnerPrefixLen          = 1 + 16      // 17 B: prefix byte + 16-byte hash/scope (or Queue v2 ItemKey)
+	queueInnerPrefixLen          = 1 + 16      // 17 B: prefix byte + 16-byte hash/scope
 	queueInnerSingletonPrefixLen = 1 + 16 + 16 // 33 B: 'l' + ScopeL4 + KeyHash
 	queueV2OrderInnerPrefixLen   = 1 + 8       // 9 B: 0x79 + QueueID(8B BE)
+	queueV2ItemInnerPrefixLen    = 1 + 8 + 16  // 25 B: 0x7B + QueueID(8B BE) + ItemKey(16B)
 	queueFullPrefixLen           = DataPrefixLen + queueInnerPrefixLen
 	queueFullSingletonPrefixLen  = DataPrefixLen + queueInnerSingletonPrefixLen
 	queueV2OrderFullPrefixLen    = DataPrefixLen + queueV2OrderInnerPrefixLen
+	queueV2ItemFullPrefixLen     = DataPrefixLen + queueV2ItemInnerPrefixLen
 )
 
 // Sentinel errors returned by pebblepool.
@@ -219,7 +221,7 @@ func (cfg PoolConfig) validateAndNormalize() (PoolConfig, error) {
 
 func isQueuePrefixedKey(prefix byte) bool {
 	switch prefix {
-	case 'i', 'g', 'h', 'p', 'q', 's', 't', 'u', 'v', 'w', 'k', 'x', QueueV2ItemFamily:
+	case 'i', 'g', 'h', 'p', 'q', 's', 't', 'u', 'v', 'w', 'k', 'x':
 		return true
 	default:
 		return false
@@ -232,8 +234,8 @@ func isQueuePrefixedKey(prefix byte) bool {
 // supports both legacy queue/engine coldIndexComparer prefixes and Queue v2
 // QueueID-keyed prefixes, all offset by DataPrefixLen (17 bytes):
 //   - 17 + 33 = 50 byte prefix Split for logical prefix 'l' (singleton lock)
+//   - 17 + 25 = 42 byte prefix Split for Queue v2 Exact Item family 0x7B ('{', family + QueueID(8B BE) + ItemKey(16B))
 //   - 17 + 17 = 34 byte prefix Split for legacy prefixes 'i','g','h','p','q','s','t','u','v','w','k','x'
-//     and Queue v2 Exact Item family 0x7B ('{', family + ItemKey(16B))
 //   - 17 + 9 = 26 byte prefix Split for Queue v2 Order family 0x79 ('y', family + QueueID(8B BE))
 //   - full-key Split (len(key)) for Queue v2 Eligibility (0x7A), Meta (0x7C),
 //     all other data keys, and metadata namespaces
@@ -253,6 +255,9 @@ var QueueComparer = &pebble.Comparer{
 			if len(key) >= queueFullSingletonPrefixLen && logicalPrefix == 'l' {
 				return queueFullSingletonPrefixLen
 			}
+			if len(key) >= queueV2ItemFullPrefixLen && logicalPrefix == QueueV2ItemFamily {
+				return queueV2ItemFullPrefixLen
+			}
 			if len(key) >= queueFullPrefixLen && isQueuePrefixedKey(logicalPrefix) {
 				return queueFullPrefixLen
 			}
@@ -265,6 +270,14 @@ var QueueComparer = &pebble.Comparer{
 	ImmediateSuccessor: func(dst, a []byte) []byte {
 		if len(a) == queueFullSingletonPrefixLen && a[0] == nsData && a[DataPrefixLen] == 'l' {
 			for i := queueFullSingletonPrefixLen - 1; i >= 0; i-- {
+				if a[i] != 0xff {
+					dst = append(dst, a[:i]...)
+					return append(dst, a[i]+1)
+				}
+			}
+		}
+		if len(a) == queueV2ItemFullPrefixLen && a[0] == nsData && a[DataPrefixLen] == QueueV2ItemFamily {
+			for i := queueV2ItemFullPrefixLen - 1; i >= 0; i-- {
 				if a[i] != 0xff {
 					dst = append(dst, a[:i]...)
 					return append(dst, a[i]+1)

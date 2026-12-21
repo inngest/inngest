@@ -77,6 +77,11 @@ func NewReadBufferPool(cfg ReadBufferPoolConfig) (*ReadBufferPool, error) {
 	}, nil
 }
 
+// MaxLeaseBytes returns the largest single aligned lease this pool can satisfy.
+func (p *ReadBufferPool) MaxLeaseBytes() int64 {
+	return p.maxLeaseBytes()
+}
+
 // maxLeaseBytes returns the largest single aligned lease this pool can satisfy.
 func (p *ReadBufferPool) maxLeaseBytes() int64 {
 	if p.maxTenantBytes > 0 && p.maxTenantBytes < p.maxNodeBytes {

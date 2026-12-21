@@ -36,11 +36,22 @@ func makeQueueV2EligibilityKey(dueAt uint64, queueID uint64) []byte {
 	return k
 }
 
-func makeQueueV2ItemKey(itemID uint64) []byte {
-	k := make([]byte, 1+16)
+func makeQueueV2ItemPrefix(queueID uint64, itemID uint64) []byte {
+	k := make([]byte, 1+8+16)
 	k[0] = QueueV2ItemFamily
-	binary.BigEndian.PutUint64(k[1:9], itemID)
-	binary.BigEndian.PutUint64(k[9:17], itemID^0xa5a5a5a5a5a5a5a5)
+	binary.BigEndian.PutUint64(k[1:9], queueID)
+	binary.BigEndian.PutUint64(k[9:17], itemID)
+	binary.BigEndian.PutUint64(k[17:25], itemID^0xa5a5a5a5a5a5a5a5)
+	return k
+}
+
+func makeQueueV2ItemKey(queueID uint64, itemID uint64, enqueueSeq uint64) []byte {
+	k := make([]byte, 1+8+16+8)
+	k[0] = QueueV2ItemFamily
+	binary.BigEndian.PutUint64(k[1:9], queueID)
+	binary.BigEndian.PutUint64(k[9:17], itemID)
+	binary.BigEndian.PutUint64(k[17:25], itemID^0xa5a5a5a5a5a5a5a5)
+	binary.BigEndian.PutUint64(k[25:33], enqueueSeq)
 	return k
 }
 
@@ -119,18 +130,18 @@ func TestQueueComparerV2FamilyPrefixesAndBloom(t *testing.T) {
 	require.Greater(t, bytes.Compare(eligSucc, eligPhys), 0)
 	require.Equal(t, len(eligSucc), QueueComparer.Split(eligSucc))
 
-	// 3. Exact item index (0x7B): prefix split = 17 + 1 + 16 = 34 bytes (both exact and suffixed).
-	itemPhys := EncodeDataKey(nil, prefix, makeQueueV2ItemKey(99))
-	require.Equal(t, DataPrefixLen+1+16, QueueComparer.Split(itemPhys))
-	itemSuffixed := append(slices.Clone(itemPhys), 0x01, 0x02)
-	require.Equal(t, DataPrefixLen+1+16, QueueComparer.Split(itemSuffixed))
-	itemPfx := itemSuffixed[:QueueComparer.Split(itemSuffixed)]
+	// 3. Exact item index (0x7B): prefix split = 17 + 1 + 8 + 16 = 42 bytes (prefix and full key with EnqueueSeq).
+	itemPrefixPhys := EncodeDataKey(nil, prefix, makeQueueV2ItemPrefix(42, 99))
+	require.Equal(t, DataPrefixLen+1+8+16, QueueComparer.Split(itemPrefixPhys))
+	itemFullPhys := EncodeDataKey(nil, prefix, makeQueueV2ItemKey(42, 99, 7))
+	require.Equal(t, DataPrefixLen+1+8+16, QueueComparer.Split(itemFullPhys))
+	itemPfx := itemFullPhys[:QueueComparer.Split(itemFullPhys)]
 	itemSucc := QueueComparer.ImmediateSuccessor(nil, itemPfx)
-	require.Greater(t, bytes.Compare(itemSucc, itemSuffixed), 0)
+	require.Greater(t, bytes.Compare(itemSucc, itemFullPhys), 0)
 	require.Equal(t, len(itemSucc), QueueComparer.Split(itemSucc))
 
-	// Carry across all-0xff ItemKey bytes: must carry into family byte 0x7B -> 0x7C.
-	itemAllFF := make([]byte, 1+16)
+	// Carry across all-0xff QueueID+ItemKey bytes: must carry into family byte 0x7B -> 0x7C.
+	itemAllFF := make([]byte, 1+8+16)
 	itemAllFF[0] = QueueV2ItemFamily
 	for i := 1; i < len(itemAllFF); i++ {
 		itemAllFF[i] = 0xff
@@ -163,7 +174,7 @@ func TestQueueComparerV2FamilyPrefixesAndBloom(t *testing.T) {
 	}
 	for id := uint64(2); id <= 400; id += 2 {
 		entries = append(entries, Entry{
-			Key:   makeQueueV2ItemKey(id),
+			Key:   makeQueueV2ItemKey(42, id, id*10),
 			Value: []byte(fmt.Sprintf("item-%d", id)),
 		})
 	}
@@ -199,18 +210,18 @@ func TestQueueComparerV2FamilyPrefixesAndBloom(t *testing.T) {
 
 	// Existing and absent odd 0x7B exact item lookups strictly inside [2, 400].
 	// Clean IngestSortedSST lands directly at L6; PartitionIter sets UseL6Filters=true
-	// so SeekPrefixGE exercises the 34-byte (family + ItemKey) L6 Bloom filter.
+	// so SeekPrefixGE exercises the 42-byte (family + QueueID + ItemKey) L6 Bloom filter.
 	beforeItem := db.pebble.Metrics().Filter
-	v, ok, err := h.Get(makeQueueV2ItemKey(42))
+	v, ok, err := h.Get(makeQueueV2ItemKey(42, 42, 420))
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, "item-42", string(v))
 
-	require.True(t, it.SeekPrefixGE(makeQueueV2ItemKey(42)))
+	require.True(t, it.SeekPrefixGE(makeQueueV2ItemPrefix(42, 42)))
 	require.Equal(t, "item-42", string(it.Value()))
 
 	for missingItem := uint64(3); missingItem < 400; missingItem += 2 {
-		require.False(t, it.SeekPrefixGE(makeQueueV2ItemKey(missingItem)))
+		require.False(t, it.SeekPrefixGE(makeQueueV2ItemPrefix(42, missingItem)))
 	}
 	afterItem := db.pebble.Metrics().Filter
 	itemFilterHits := afterItem.Hits - beforeItem.Hits
@@ -786,7 +797,7 @@ func TestIngestSortedSSTZeroResurrectionAndStallStats(t *testing.T) {
 		// Put live keys in memtable without flushing.
 		require.NoError(t, h2.Apply(func(w *PartitionWriter) error {
 			for i := 0; i < 200; i += 2 {
-				k := makeQueueV2ItemKey(uint64(i + 1))
+				k := makeQueueV2ItemKey(1, uint64(i+1), uint64(i+1))
 				if err := w.Set(k, []byte("from-memtable")); err != nil {
 					return err
 				}
@@ -798,7 +809,7 @@ func TestIngestSortedSSTZeroResurrectionAndStallStats(t *testing.T) {
 		var overlapEntries []Entry
 		for i := 1; i < 200; i += 2 {
 			overlapEntries = append(overlapEntries, Entry{
-				Key:   makeQueueV2ItemKey(uint64(i + 1)),
+				Key:   makeQueueV2ItemKey(1, uint64(i+1), uint64(i+1)),
 				Value: []byte("from-ingested-sst"),
 			})
 		}
@@ -813,7 +824,7 @@ func TestIngestSortedSSTZeroResurrectionAndStallStats(t *testing.T) {
 		assertNoLeakedTempSSTs(t, fs, db)
 
 		for i := range 200 {
-			got, ok, gerr := h2.Get(makeQueueV2ItemKey(uint64(i + 1)))
+			got, ok, gerr := h2.Get(makeQueueV2ItemKey(1, uint64(i+1), uint64(i+1)))
 			require.NoError(t, gerr)
 			require.True(t, ok)
 			if i%2 == 0 {
@@ -987,7 +998,7 @@ func TestIngestSortedSSTExportImportG1G2G1(t *testing.T) {
 				Value: fmt.Appendf(nil, "order-%d-%d", qid, seq),
 			})
 			dataset = append(dataset, Entry{
-				Key:   makeQueueV2ItemKey(itemID),
+				Key:   makeQueueV2ItemKey(qid, itemID, seq),
 				Value: bytes.Repeat([]byte{byte(qid)}, 64),
 			})
 		}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -39,6 +40,47 @@ func (l *RangeLease) Release() {
 		l.bufLease.Release()
 		l.bufLease = nil
 	}
+}
+
+// MaxReadLeaseBytes returns the maximum single aligned read-buffer lease size
+// supported by this Store's ReadBufferPool, or 0 when no ReadBufferPool is configured.
+func (s *Store) MaxReadLeaseBytes() int64 {
+	if s.readPool == nil {
+		return 0
+	}
+	return s.readPool.MaxLeaseBytes()
+}
+
+// AcquireReadBuffer reserves a single 4 KiB-aligned buffer of size bytes from
+// the Store's ReadBufferPool (or allocates an aligned slice if no pool is
+// configured). Callers can use this to reserve credit atomically for a multi-run
+// batch up front, preventing hold-and-wait deadlocks on ReadBufferPool.
+func (s *Store) AcquireReadBuffer(ctx context.Context, tenantID uint64, size int) (*RangeLease, error) {
+	if size <= 0 {
+		return nil, fmt.Errorf("%w: size must be positive", ErrInvalidConfig)
+	}
+	if size > math.MaxInt-(PageSize-1) {
+		return nil, fmt.Errorf("%w: requested %d overflows page alignment", ErrBufferTooLarge, size)
+	}
+	alignedLen := alignUpInt(size, PageSize)
+	if s.readPool != nil {
+		lease, err := s.readPool.Acquire(ctx, tenantID, alignedLen)
+		if err != nil {
+			return nil, err
+		}
+		buf := lease.Bytes()
+		return &RangeLease{
+			bufLease: lease,
+			data:     buf[:alignedLen:alignedLen],
+		}, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	buf := make([]byte, alignedLen)
+	return &RangeLease{data: buf[:alignedLen:alignedLen]}, nil
 }
 
 // VerifyRecordView validates a raw record byte slice (header magic, lengths,
@@ -79,42 +121,77 @@ func VerifyRecordView(raw []byte, segID uint64, offset uint32) (meta, payload []
 	return metaView, payloadView, hdr.WALSeq, hdr.Flags, hdr.PayloadCRC32C, nil
 }
 
-// ReadRangeLease reads [offset, offset+length) from segID using a single 4 KiB
-// aligned Pread when disk-backed and returns a zero-copy RangeLease backed by
-// the Store's ReadBufferPool (if configured).
-func (s *Store) ReadRangeLease(ctx context.Context, tenantID uint64, segID uint64, offset uint64, length uint64) (*RangeLease, error) {
+// VerifyRecordInRange verifies a raw record slice read from segID and checks
+// payload CRC against expectedCRC. If sealed is true and verification fails,
+// the Store latches halt matching ReadRecord.
+func (s *Store) VerifyRecordInRange(raw []byte, segID uint64, offset uint32, expectedCRC uint32, sealed bool) (meta, payload []byte, err error) {
+	meta, payload, _, _, gotCRC, verr := VerifyRecordView(raw, segID, offset)
+	if verr != nil {
+		if sealed {
+			s.latchHalt(verr)
+		}
+		return nil, nil, verr
+	}
+	if gotCRC != expectedCRC {
+		crcErr := fmt.Errorf("%w: ref crc mismatch at seg=%d off=%d (ref=%#x rec=%#x)",
+			ErrCorruptRecord, segID, offset, expectedCRC, gotCRC)
+		if sealed {
+			s.latchHalt(crcErr)
+		}
+		return nil, nil, crcErr
+	}
+	return meta, payload, nil
+}
+
+// ReadRangeInto reads [offset, offset+length) from segID directly into the
+// caller-supplied 4 KiB-aligned dst buffer without acquiring any ReadBufferPool
+// credit. dst must have length >= alignUp(offset+length, PageSize) - alignDown(offset, PageSize).
+// Returns a 3-index bounded view of [offset, offset+length) within dst and
+// whether the read targeted a sealed segment.
+func (s *Store) ReadRangeInto(ctx context.Context, segID uint64, offset uint64, length uint64, dst []byte) (view []byte, sealed bool, err error) {
 	if length == 0 {
-		return nil, fmt.Errorf("%w: zero read length", ErrOffsetOutOfRange)
+		return nil, false, fmt.Errorf("%w: zero read length", ErrOffsetOutOfRange)
 	}
 	if offset < HeaderSize {
-		return nil, fmt.Errorf("%w: offset %d below header", ErrOffsetOutOfRange, offset)
+		return nil, false, fmt.Errorf("%w: offset %d below header", ErrOffsetOutOfRange, offset)
 	}
 	if offset > maxSegmentDataEnd || length > maxSegmentDataEnd-offset {
-		return nil, fmt.Errorf("%w: range [%d, +%d) exceeds maximum segment offset", ErrOffsetOutOfRange, offset, length)
+		return nil, false, fmt.Errorf("%w: range [%d, +%d) exceeds maximum segment offset", ErrOffsetOutOfRange, offset, length)
+	}
+	if ctx != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, false, cerr
+		}
 	}
 	endOff := offset + length
+	alignedOff := alignDownInt64(int64(offset), PageSize)
+	alignedEnd := alignUpInt64(int64(endOff), PageSize)
+	alignedLen := int(alignedEnd - alignedOff)
+	if len(dst) < alignedLen || alignedLen%PageSize != 0 {
+		return nil, false, fmt.Errorf("%w: dst buffer len %d < alignedLen %d", ErrInvalidConfig, len(dst), alignedLen)
+	}
 
 	s.metaMu.Lock()
 	if s.closed {
 		s.metaMu.Unlock()
-		return nil, ErrClosed
+		return nil, false, ErrClosed
 	}
 	if s.installing {
 		s.metaMu.Unlock()
-		return nil, ErrInstallInProgress
+		return nil, false, ErrInstallInProgress
 	}
 	seg, ok := s.segments[segID]
 	if !ok || seg.deleting || seg.deleted {
 		s.metaMu.Unlock()
-		return nil, fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
+		return nil, false, fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
 	}
 	if endOff > seg.validEndOff {
 		s.metaMu.Unlock()
-		return nil, fmt.Errorf("%w: range [%d,%d) exceeds validEndOff %d", ErrOffsetOutOfRange, offset, endOff, seg.validEndOff)
+		return nil, false, fmt.Errorf("%w: range [%d,%d) exceeds validEndOff %d", ErrOffsetOutOfRange, offset, endOff, seg.validEndOff)
 	}
 	seg.readPins++
 	segName := seg.name
-	sealed := seg.sealed
+	sealed = seg.sealed
 	flushedOff := seg.flushedOff
 	gen := s.installGen
 	s.metaMu.Unlock()
@@ -122,70 +199,32 @@ func (s *Store) ReadRangeLease(ctx context.Context, tenantID uint64, segID uint6
 	defer s.releaseReadPinEntry(seg)
 
 	if sealed || endOff <= flushedOff {
-		rl, err := s.readDiskRangeLease(ctx, tenantID, segName, int64(offset), int(length), sealed, gen)
-		if err != nil {
-			if sealed && !isNonFatalReadErr(err) {
-				s.latchHalt(err)
+		view, rerr := s.readDiskRangeInto(segName, int64(offset), int(length), dst[:alignedLen], sealed, gen)
+		if rerr != nil {
+			if sealed && !isNonFatalReadErr(rerr) {
+				s.latchHalt(rerr)
 			}
-			return nil, err
+			return nil, sealed, rerr
 		}
-		return rl, nil
+		return view, sealed, nil
 	}
 
-	raw, wasSealed, err := s.readActiveRange(ctx, tenantID, segID, segName, offset, length, gen)
-	if err != nil {
-		if wasSealed && !isNonFatalReadErr(err) {
-			s.latchHalt(err)
+	view, wasSealed, rerr := s.readActiveRangeInto(segID, segName, offset, length, dst[:alignedLen], gen)
+	if wasSealed {
+		sealed = true
+	}
+	if rerr != nil {
+		if sealed && !isNonFatalReadErr(rerr) {
+			s.latchHalt(rerr)
 		}
-		return nil, err
+		return nil, sealed, rerr
 	}
-	if s.readPool == nil {
-		return &RangeLease{data: raw[:len(raw):len(raw)]}, nil
-	}
-	alignedLen := alignUpInt(len(raw), PageSize)
-	lease, err := s.readPool.Acquire(ctx, tenantID, alignedLen)
-	if err != nil {
-		return nil, err
-	}
-	buf := lease.Bytes()
-	copy(buf[:len(raw)], raw)
-	return &RangeLease{
-		bufLease: lease,
-		data:     buf[:len(raw):len(raw)],
-	}, nil
+	return view, sealed, nil
 }
 
-func (s *Store) readDiskRangeLease(ctx context.Context, tenantID uint64, segName string, off int64, length int, adviseDontNeed bool, expectedGen uint64) (*RangeLease, error) {
+func (s *Store) readDiskRangeInto(segName string, off int64, length int, alignedDst []byte, adviseDontNeed bool, expectedGen uint64) ([]byte, error) {
 	alignedOff := alignDownInt64(off, PageSize)
-	alignedEnd := alignUpInt64(off+int64(length), PageSize)
-	alignedLen := int(alignedEnd - alignedOff)
-
-	var (
-		lease *ReadBufLease
-		buf   []byte
-	)
-	if s.readPool != nil {
-		var err error
-		lease, err = s.readPool.Acquire(ctx, tenantID, alignedLen)
-		if err != nil {
-			return nil, err
-		}
-		buf = lease.Bytes()
-	} else {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		buf = make([]byte, alignedLen)
-	}
-
-	ok := false
-	defer func() {
-		if !ok && lease != nil {
-			lease.Release()
-		}
-	}()
+	alignedLen := len(alignedDst)
 
 	s.metaMu.Lock()
 	if s.closed {
@@ -206,7 +245,7 @@ func (s *Store) readDiskRangeLease(ctx context.Context, tenantID uint64, segName
 	}
 	defer s.fdCache.release(fd)
 
-	n, err := s.preadAlignedFull(fd.file, buf, alignedOff)
+	n, err := s.preadAlignedFull(fd.file, alignedDst, alignedOff)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
@@ -219,10 +258,113 @@ func (s *Store) readDiskRangeLease(ctx context.Context, tenantID uint64, segName
 			_ = adv.AdviseDontNeed(alignedOff, int64(alignedLen))
 		}
 	}
+	return alignedDst[relStart : relStart+length : relStart+length], nil
+}
 
+func (s *Store) readActiveRangeInto(segID uint64, segName string, startOff, length uint64, alignedDst []byte, expectedGen uint64) ([]byte, bool, error) {
+	endOff := startOff + length
+
+	s.writeMu.Lock()
+	if s.writeInstallGen != expectedGen {
+		s.writeMu.Unlock()
+		return nil, false, ErrInstallInProgress
+	}
+	var as *activeSegment
+	for _, cand := range s.active {
+		if cand.segID == segID {
+			as = cand
+			break
+		}
+	}
+	if as == nil {
+		s.metaMu.Lock()
+		closed := s.closed
+		installing := s.installing || s.installGen != expectedGen
+		seg := s.segments[segID]
+		isSealed := seg != nil && !seg.deleting && !seg.deleted && seg.sealed
+		s.metaMu.Unlock()
+		s.writeMu.Unlock()
+
+		if closed {
+			return nil, false, ErrClosed
+		}
+		if installing {
+			return nil, false, ErrInstallInProgress
+		}
+		if !isSealed {
+			return nil, false, fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
+		}
+		view, err := s.readDiskRangeInto(segName, int64(startOff), int(length), alignedDst, true, expectedGen)
+		return view, true, err
+	}
+	if endOff > as.writeOff {
+		s.writeMu.Unlock()
+		return nil, false, ErrOffsetOutOfRange
+	}
+	if startOff >= as.bufBaseOff {
+		copy(alignedDst[:length], as.buf[startOff-as.bufBaseOff:endOff-as.bufBaseOff])
+		s.writeMu.Unlock()
+		return alignedDst[:length:length], false, nil
+	}
+	if endOff <= as.bufBaseOff {
+		s.writeMu.Unlock()
+		view, err := s.readDiskRangeInto(segName, int64(startOff), int(length), alignedDst, false, expectedGen)
+		return view, false, err
+	}
+	// Straddles disk [startOff, bufBaseOff) and active buffer [bufBaseOff, endOff).
+	splitOff := as.bufBaseOff
+	suffixLen := endOff - splitOff
+	suffix := make([]byte, suffixLen)
+	copy(suffix, as.buf[:suffixLen])
+	s.writeMu.Unlock()
+
+	prefixLen := int(splitOff - startOff)
+	alignedOff := alignDownInt64(int64(startOff), PageSize)
+	prefixAlignedLen := int(alignUpInt64(int64(splitOff), PageSize) - alignedOff)
+	prefixView, err := s.readDiskRangeInto(segName, int64(startOff), prefixLen, alignedDst[:prefixAlignedLen], false, expectedGen)
+	if err != nil {
+		return nil, false, err
+	}
+	relStart := int(int64(startOff) - alignedOff)
+	copy(alignedDst[relStart:relStart+prefixLen], prefixView)
+	copy(alignedDst[relStart+prefixLen:relStart+int(length)], suffix)
+	return alignedDst[relStart : relStart+int(length) : relStart+int(length)], false, nil
+}
+
+// ReadRangeLease reads [offset, offset+length) from segID using a single 4 KiB
+// aligned Pread when disk-backed and returns a zero-copy RangeLease backed by
+// the Store's ReadBufferPool (if configured).
+func (s *Store) ReadRangeLease(ctx context.Context, tenantID uint64, segID uint64, offset uint64, length uint64) (*RangeLease, error) {
+	if length == 0 {
+		return nil, fmt.Errorf("%w: zero read length", ErrOffsetOutOfRange)
+	}
+	if offset < HeaderSize {
+		return nil, fmt.Errorf("%w: offset %d below header", ErrOffsetOutOfRange, offset)
+	}
+	if offset > maxSegmentDataEnd || length > maxSegmentDataEnd-offset {
+		return nil, fmt.Errorf("%w: range [%d, +%d) exceeds maximum segment offset", ErrOffsetOutOfRange, offset, length)
+	}
+	endOff := offset + length
+	alignedOff := alignDownInt64(int64(offset), PageSize)
+	alignedEnd := alignUpInt64(int64(endOff), PageSize)
+	alignedLen := int(alignedEnd - alignedOff)
+
+	rl, err := s.AcquireReadBuffer(ctx, tenantID, alignedLen)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			rl.Release()
+		}
+	}()
+
+	view, _, err := s.ReadRangeInto(ctx, segID, offset, length, rl.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	rl.data = view
 	ok = true
-	return &RangeLease{
-		bufLease: lease,
-		data:     buf[relStart : relStart+length : relStart+length],
-	}, nil
+	return rl, nil
 }
