@@ -185,11 +185,16 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		echo "==> Checking $$cfg ($$spec)"; \
 		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock $$flags -config "$$cfg" "$$spec"; \
 	done
-	@# ClusterPartitionMove specs run with deadlock checking ON so any wedged migration state fails CI.
+	@# ClusterPartitionMove, OutboxOutcome, and IdemColocation specs run with deadlock checking ON so any wedged state fails CI.
 	@set -e; cd $(STATESTORE_SPEC_DIR); \
 	for pair in \
 		"ClusterPartitionMove.cfg:ClusterPartitionMove.tla" \
-		"ClusterPartitionMove_Liveness.cfg:ClusterPartitionMove.tla:-lncheck final"; do \
+		"ClusterPartitionMove_Liveness.cfg:ClusterPartitionMove.tla:-lncheck final" \
+		"OutboxOutcome.cfg:OutboxOutcome.tla" \
+		"OutboxOutcome_ConcurrentMoves.cfg:OutboxOutcome.tla:-lncheck final" \
+		"OutboxOutcome_Liveness.cfg:OutboxOutcome.tla:-lncheck final" \
+		"IdemColocation.cfg:IdemColocation.tla" \
+		"IdemColocation_Liveness.cfg:IdemColocation.tla:-lncheck final"; do \
 		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
 		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
 		echo "==> Checking $$cfg ($$spec) [deadlock check ON]"; \
