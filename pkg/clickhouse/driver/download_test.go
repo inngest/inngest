@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAssetNameForPlatform(t *testing.T) {
@@ -657,5 +658,31 @@ func TestDownloadHTTPClientHonorsProxyEnv(t *testing.T) {
 	}
 	if n != int64(len("proxied-body")) {
 		t.Fatalf("unexpected byte count: %d", n)
+	}
+}
+
+func TestBinaryVersionCheckTimeout(t *testing.T) {
+	if binaryVersionCheckTimeout < 30*time.Second {
+		t.Fatalf("binaryVersionCheckTimeout = %s, want >= 30s to allow first-run macOS Gatekeeper/XProtect scan", binaryVersionCheckTimeout)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	slowBin := filepath.Join(t.TempDir(), "slow-clickhouse")
+	if err := os.WriteFile(slowBin, []byte("#!/bin/sh\nsleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := binaryVersionCheckTimeout
+	binaryVersionCheckTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { binaryVersionCheckTimeout = orig })
+
+	_, _, err := checkClickHouseBinaryVersion(context.Background(), slowBin)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout message, got: %v", err)
 	}
 }

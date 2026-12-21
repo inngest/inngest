@@ -36,7 +36,11 @@ const maxExtractSize = 2 << 30
 // for trace v3 JSON/Dynamic types and SQL SECURITY DEFINER views.
 const minClickHouseMajorVersion = 26
 
-const binaryVersionCheckTimeout = 5 * time.Second
+// binaryVersionCheckTimeout bounds `<bin> --version` checks. On macOS, the
+// first execution of a freshly downloaded ~600-800 MB ClickHouse Mach-O binary
+// triggers Gatekeeper/XProtect/syspolicyd verification and routinely takes
+// 10-30s before subsequent runs become instantaneous.
+var binaryVersionCheckTimeout = 60 * time.Second
 
 var clickHouseVersionRe = regexp.MustCompile(`(?i)clickhouse[^\n]*\bversion\s+(\d+(?:\.\d+)*)`)
 
@@ -233,6 +237,9 @@ func checkClickHouseBinaryVersion(ctx context.Context, binPath string) (string, 
 
 	out, err := exec.CommandContext(vctx, binPath, "--version").CombinedOutput()
 	if err != nil {
+		if errors.Is(vctx.Err(), context.DeadlineExceeded) {
+			return "", 0, fmt.Errorf("running %q --version timed out after %s: %w", binPath, binaryVersionCheckTimeout, vctx.Err())
+		}
 		return "", 0, fmt.Errorf("running %q --version: %w (output: %s)", binPath, err, strings.TrimSpace(string(out)))
 	}
 	ver, major, err := parseClickHouseVersion(string(out))
@@ -260,6 +267,9 @@ func parseClickHouseVersion(output string) (string, int, error) {
 }
 
 func verifyExtractedBinary(ctx context.Context, binPath string) error {
+	slog.InfoContext(ctx, "verifying downloaded ClickHouse binary (first run on macOS may take 10-30s while OS security scan completes)",
+		"path", binPath,
+	)
 	ver, major, err := checkClickHouseBinaryVersion(ctx, binPath)
 	if err != nil {
 		return fmt.Errorf("clickhouse: extracted binary failed sanity check: %w", err)
