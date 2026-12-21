@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -34,6 +35,9 @@ type app struct {
 	Connect     *appConnect      `toml:"connect"`
 	Serve       *appServe        `toml:"serve"`
 	ServeConfig *appServeRuntime `toml:"serve_config"`
+	// Secrets are the environment secrets that the app gets, each as an
+	// env var with the same name.
+	Secrets []string `toml:"secrets"`
 }
 
 type appSpec struct {
@@ -126,6 +130,9 @@ func (a *app) validate(name string) error {
 			return fmt.Errorf("serve.path %q must be an absolute path such as /api/inngest, without a query or fragment", *p)
 		}
 	}
+	if err := validateSecretNames(a.Secrets); err != nil {
+		return err
+	}
 	if rt := a.ServeConfig; rt != nil {
 		if rt.Multiplex != nil && *rt.Multiplex > 255 {
 			return fmt.Errorf("serve_config.multiplex %d must be between 0 and 255", *rt.Multiplex)
@@ -140,6 +147,35 @@ func (a *app) validate(name string) error {
 			if d, err := time.ParseDuration(*setting.value); err != nil || d < 0 {
 				return fmt.Errorf("serve_config.%s %q must be a nonnegative duration such as 15s or 15m", setting.key, *setting.value)
 			}
+		}
+	}
+	return nil
+}
+
+// maxSecrets is the most secrets one app can name.  the server checks it too.
+const maxSecrets = 64
+
+var secretNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// reservedSecretNames are the variables that Inngest sets in an app's
+// environment itself.  names that start with SIMCITY_ are reserved too.
+var reservedSecretNames = []string{"INNGEST_SIGNING_KEY", "INNGEST_SIGNING_KEY_FALLBACK", "INNGEST_ENV", "INNGEST_CONNECT_INSTANCE_ID"}
+
+// validateSecretNames checks the names in secrets.  each one becomes an env
+// var name, so it must be one, and must not be a name Inngest sets itself.
+// the server applies the same rules, and checks that each secret exists.
+func validateSecretNames(names []string) error {
+	if len(names) > maxSecrets {
+		return fmt.Errorf("secrets can name at most %d secrets", maxSecrets)
+	}
+	for i, name := range names {
+		switch {
+		case !secretNamePattern.MatchString(name) || len(name) > 256:
+			return fmt.Errorf("secrets: %q must be an environment variable name: letters, digits, and _, not starting with a digit", name)
+		case slices.Contains(reservedSecretNames, name) || strings.HasPrefix(name, "SIMCITY_"):
+			return fmt.Errorf("secrets: %q cannot be used: Inngest sets %s itself", name, name)
+		case slices.Contains(names[:i], name):
+			return fmt.Errorf("secrets: %q is named more than once", name)
 		}
 	}
 	return nil
@@ -169,6 +205,7 @@ func (a *app) dockerfile() string {
 func (a *app) deployConfig() *apiv2.DeployConfig {
 	config := &apiv2.DeployConfig{
 		Description: a.Description,
+		Secrets:     a.Secrets,
 	}
 	if a.Spec != nil {
 		config.Spec = &apiv2.DeploySpec{
@@ -231,6 +268,13 @@ serve = { port = 8080, path = "/api/inngest" }
 #   lifetime:     drain an instance after it runs for this long.
 # Durations use Go syntax, such as 15s or 15m.
 # serve_config = { multiplex = 10, max_requests = 50, idle = "15s", lifetime = "15m" }
+
+# Optional.  Environment secrets the app gets, such as a database URL or an
+# API key.  Each one is set as an environment variable with the same name when
+# an instance starts, so it never has to be in the image.  Create them in the
+# Inngest dashboard under Keys, Secrets.  A deploy fails when the environment
+# has no secret with a listed name.
+# secrets = ["DATABASE_URL", "STRIPE_API_KEY"]
 
 # Optional.  A description of the app.
 # description = "Serves my app's functions"
