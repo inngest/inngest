@@ -178,6 +178,8 @@ const (
 	V2ResumeFunctionsProcedure = "/api.v2.V2/ResumeFunctions"
 	// V2GetFunctionsProcedure is the fully-qualified name of the V2's GetFunctions RPC.
 	V2GetFunctionsProcedure = "/api.v2.V2/GetFunctions"
+	// V2ListFunctionsProcedure is the fully-qualified name of the V2's ListFunctions RPC.
+	V2ListFunctionsProcedure = "/api.v2.V2/ListFunctions"
 	// V2ListEventsProcedure is the fully-qualified name of the V2's ListEvents RPC.
 	V2ListEventsProcedure = "/api.v2.V2/ListEvents"
 	// V2GetEventProcedure is the fully-qualified name of the V2's GetEvent RPC.
@@ -287,6 +289,7 @@ type V2Client interface {
 	PauseFunctions(context.Context, *connect.Request[v2.PauseFunctionsRequest]) (*connect.Response[v2.PauseFunctionsResponse], error)
 	ResumeFunctions(context.Context, *connect.Request[v2.ResumeFunctionsRequest]) (*connect.Response[v2.ResumeFunctionsResponse], error)
 	GetFunctions(context.Context, *connect.Request[v2.GetFunctionsRequest]) (*connect.Response[v2.GetFunctionsResponse], error)
+	ListFunctions(context.Context, *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error)
 	ListEvents(context.Context, *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error)
 	GetEvent(context.Context, *connect.Request[v2.GetEventRequest]) (*connect.Response[v2.GetEventResponse], error)
 	SendEvent(context.Context, *connect.Request[v2.SendEventRequest]) (*connect.Response[v2.SendEventResponse], error)
@@ -730,6 +733,12 @@ func NewV2Client(httpClient connect.HTTPClient, baseURL string, opts ...connect.
 			connect.WithSchema(v2Methods.ByName("GetFunctions")),
 			connect.WithClientOptions(opts...),
 		),
+		listFunctions: connect.NewClient[v2.ListFunctionsRequest, v2.ListFunctionsResponse](
+			httpClient,
+			baseURL+V2ListFunctionsProcedure,
+			connect.WithSchema(v2Methods.ByName("ListFunctions")),
+			connect.WithClientOptions(opts...),
+		),
 		listEvents: connect.NewClient[v2.ListEventsRequest, v2.ListEventsResponse](
 			httpClient,
 			baseURL+V2ListEventsProcedure,
@@ -900,6 +909,7 @@ type v2Client struct {
 	pauseFunctions             *connect.Client[v2.PauseFunctionsRequest, v2.PauseFunctionsResponse]
 	resumeFunctions            *connect.Client[v2.ResumeFunctionsRequest, v2.ResumeFunctionsResponse]
 	getFunctions               *connect.Client[v2.GetFunctionsRequest, v2.GetFunctionsResponse]
+	listFunctions              *connect.Client[v2.ListFunctionsRequest, v2.ListFunctionsResponse]
 	listEvents                 *connect.Client[v2.ListEventsRequest, v2.ListEventsResponse]
 	getEvent                   *connect.Client[v2.GetEventRequest, v2.GetEventResponse]
 	sendEvent                  *connect.Client[v2.SendEventRequest, v2.SendEventResponse]
@@ -1263,6 +1273,11 @@ func (c *v2Client) GetFunctions(ctx context.Context, req *connect.Request[v2.Get
 	return c.getFunctions.CallUnary(ctx, req)
 }
 
+// ListFunctions calls api.v2.V2.ListFunctions.
+func (c *v2Client) ListFunctions(ctx context.Context, req *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error) {
+	return c.listFunctions.CallUnary(ctx, req)
+}
+
 // ListEvents calls api.v2.V2.ListEvents.
 func (c *v2Client) ListEvents(ctx context.Context, req *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error) {
 	return c.listEvents.CallUnary(ctx, req)
@@ -1417,6 +1432,7 @@ type V2Handler interface {
 	PauseFunctions(context.Context, *connect.Request[v2.PauseFunctionsRequest]) (*connect.Response[v2.PauseFunctionsResponse], error)
 	ResumeFunctions(context.Context, *connect.Request[v2.ResumeFunctionsRequest]) (*connect.Response[v2.ResumeFunctionsResponse], error)
 	GetFunctions(context.Context, *connect.Request[v2.GetFunctionsRequest]) (*connect.Response[v2.GetFunctionsResponse], error)
+	ListFunctions(context.Context, *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error)
 	ListEvents(context.Context, *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error)
 	GetEvent(context.Context, *connect.Request[v2.GetEventRequest]) (*connect.Response[v2.GetEventResponse], error)
 	SendEvent(context.Context, *connect.Request[v2.SendEventRequest]) (*connect.Response[v2.SendEventResponse], error)
@@ -1856,6 +1872,12 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 		connect.WithSchema(v2Methods.ByName("GetFunctions")),
 		connect.WithHandlerOptions(opts...),
 	)
+	v2ListFunctionsHandler := connect.NewUnaryHandler(
+		V2ListFunctionsProcedure,
+		svc.ListFunctions,
+		connect.WithSchema(v2Methods.ByName("ListFunctions")),
+		connect.WithHandlerOptions(opts...),
+	)
 	v2ListEventsHandler := connect.NewUnaryHandler(
 		V2ListEventsProcedure,
 		svc.ListEvents,
@@ -2092,6 +2114,8 @@ func NewV2Handler(svc V2Handler, opts ...connect.HandlerOption) (string, http.Ha
 			v2ResumeFunctionsHandler.ServeHTTP(w, r)
 		case V2GetFunctionsProcedure:
 			v2GetFunctionsHandler.ServeHTTP(w, r)
+		case V2ListFunctionsProcedure:
+			v2ListFunctionsHandler.ServeHTTP(w, r)
 		case V2ListEventsProcedure:
 			v2ListEventsHandler.ServeHTTP(w, r)
 		case V2GetEventProcedure:
@@ -2407,6 +2431,10 @@ func (UnimplementedV2Handler) ResumeFunctions(context.Context, *connect.Request[
 
 func (UnimplementedV2Handler) GetFunctions(context.Context, *connect.Request[v2.GetFunctionsRequest]) (*connect.Response[v2.GetFunctionsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.GetFunctions is not implemented"))
+}
+
+func (UnimplementedV2Handler) ListFunctions(context.Context, *connect.Request[v2.ListFunctionsRequest]) (*connect.Response[v2.ListFunctionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("api.v2.V2.ListFunctions is not implemented"))
 }
 
 func (UnimplementedV2Handler) ListEvents(context.Context, *connect.Request[v2.ListEventsRequest]) (*connect.Response[v2.ListEventsResponse], error) {
