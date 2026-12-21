@@ -1,3 +1,4 @@
+import type { LogSource } from './useComputeLogs';
 import { useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import { Header } from '@inngest/components/Header/Header';
@@ -10,7 +11,7 @@ import { Deployments, DeploymentDetail } from './Deployments';
 import { LogExplorer } from './LogExplorer';
 import type { Deployment } from './fixtures';
 
-export function ComputeDashboard() {
+export function ComputeDashboard({ logSource }: { logSource: LogSource }) {
   const [deploymentApp, setDeploymentApp] = useState('All apps');
   const [tab, setTab] = useState('Overview');
   const [detail, setDetail] = useState<Deployment>();
@@ -26,7 +27,11 @@ export function ComputeDashboard() {
       <Header
         showDivider={!!detail}
         breadcrumb={[{ text: 'Compute' }]}
-        infoIcon={<span className="text-muted text-xs">Sample data</span>}
+        infoIcon={
+          logSource === 'sample' || tab !== 'Logs' || detail ? (
+            <span className="text-muted text-xs">Sample data</span>
+          ) : undefined
+        }
         action={
           <Button
             label="Deploy app"
@@ -87,7 +92,7 @@ export function ComputeDashboard() {
               <Deployments open={setDetail} initialApp={deploymentApp} />
             </Tabs.Content>
             <Tabs.Content value="Logs">
-              <LogExplorer />
+              <LogExplorer logSource={logSource} />
             </Tabs.Content>
           </div>
         </Tabs>

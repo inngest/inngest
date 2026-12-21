@@ -1,35 +1,104 @@
 import { useInfiniteQuery } from '@tanstack/react-query';
+import type { InngestAPIFetch } from '@/queries/useInngestAPIFetch';
 import { readPage, deployments, instances, now } from './fixtures';
-import { windows, type WindowName, type LogRequest } from './logs';
+import { describeLine, type LogRequest } from './logs';
+import { fetchLogPage, LogReadError } from './restLogs';
 
-// Replace this adapter with the cursor endpoint. A scoped instance list must
-// never fall back to an account-wide request, even when the list is empty.
+export type LogSource =
+  | 'sample'
+  | { environmentID: string; apiFetch: InngestAPIFetch };
+
+const day = 86400000;
+// [oldest, newest] offsets from the start of a fresh read.
+export const logWindows = {
+  'Last 5 minutes': [300000, 0],
+  'Last hour': [3600000, 0],
+  'Last 24 hours': [day, 0],
+  'Last 7 days': [7 * day, 0],
+  '7–14 days ago': [14 * day, 7 * day],
+  '14–21 days ago': [21 * day, 14 * day],
+  '21–28 days ago': [28 * day, 21 * day],
+  '28–30 days ago': [30 * day, 28 * day],
+} as const;
+export type LogWindow = keyof typeof logWindows;
+type NextPage = { cursor: string; anchor: number };
+
 export function useComputeLogs({
+  source,
   period,
   errorsOnly,
+  paused,
   ...filters
-}: Omit<LogRequest, 'start' | 'end'> & {
-  period: WindowName;
+}: Omit<LogRequest, 'start' | 'end' | 'instanceIDs'> & {
+  source: LogSource;
+  period: LogWindow;
   errorsOnly: boolean;
+  paused: boolean;
 }) {
-  const request = {
-    ...filters,
-    start: now - windows[period] * 60000,
-    end: now,
-  };
+  const sample = source === 'sample';
+  const [fromOffset, untilOffset] = logWindows[period];
+  // Historical windows never advance. Avoid automatically repeating slow
+  // searches or refetching an entire cursor chain while it is being read.
+  const canPoll = (pages: number) =>
+    !sample && !untilOffset && !filters.search && pages <= 1;
   const query = useInfiniteQuery({
-    queryKey: ['compute', 'logs', request, errorsOnly],
-    initialPageParam: undefined as string | undefined,
-    queryFn: async ({ pageParam }) => readPage(request, pageParam, errorsOnly),
-    getNextPageParam: (page) => page.nextCursor,
+    queryKey: [
+      'compute',
+      'logs',
+      sample ? 'sample' : source.environmentID,
+      period,
+      filters,
+      sample && errorsOnly,
+    ],
+    initialPageParam: undefined as NextPage | undefined,
+    queryFn: async ({ pageParam, signal }) => {
+      // Freeze both bounds across cursors. A refresh starts a new window
+      // and rereads late arrivals, including lines with identical timestamps.
+      const anchor = pageParam?.anchor ?? (sample ? now : Date.now());
+      const request = {
+        ...filters,
+        start: anchor - fromOffset,
+        end: anchor - untilOffset,
+      };
+      const page = sample
+        ? readPage(request, pageParam?.cursor, errorsOnly)
+        : await fetchLogPage(
+            source.apiFetch,
+            request,
+            signal,
+            pageParam?.cursor,
+          );
+      return { ...page, request, anchor };
+    },
+    getNextPageParam: ({ nextCursor, anchor }) =>
+      nextCursor ? { cursor: nextCursor, anchor } : undefined,
     retry: false,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    gcTime: 0,
+    refetchInterval: ({ state }) =>
+      paused || state.error || !canPoll(state.data?.pages.length ?? 0)
+        ? false
+        : 10000,
   });
+  const pages = query.data?.pages;
+  const loaded = pages?.flatMap((page) => page.lines) ?? [];
+  const lines =
+    errorsOnly && !sample
+      ? loaded.filter((line) => describeLine(line).error)
+      : loaded;
   return {
     ...query,
-    request,
-    instances: filters.instanceIDs ?? instances,
-    builds: deployments.map((d) => d.buildID),
-    lines: query.data?.pages.flatMap((page) => page.lines) ?? [],
+    pollingAvailable: !query.isError && canPoll(pages?.length ?? 0),
+    request: pages?.[0]?.request,
+    instances: sample
+      ? instances
+      : Array.from(new Set(loaded.map((line) => line.instanceID))),
+    builds: sample ? deployments.map((d) => d.buildID) : [],
+    lines,
+    errorMessage:
+      query.error instanceof LogReadError
+        ? query.error.message
+        : 'Unable to load logs. Try refreshing.',
   };
 }

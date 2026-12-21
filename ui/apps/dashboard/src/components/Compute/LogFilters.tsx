@@ -1,3 +1,4 @@
+import { Input } from '@inngest/components/Forms/Input';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -11,15 +12,53 @@ import {
   RiCloseLine,
   RiFilter3Line,
 } from '@remixicon/react';
-import { useRef, useState } from 'react';
+import { useRef, useState, useId } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
 export type LogFilter = {
   label: string;
   value: string;
   options: string[];
+  uuid?: boolean;
   onChange: (value: string) => void;
 };
+
+function IDFilter({ label, options, value, onChange }: LogFilter) {
+  const list = useId();
+  const current = value === options[0] ? '' : value;
+  return (
+    <div className="flex items-center gap-1 px-2">
+      <span className="text-muted">{label}</span>
+      <Input
+        key={current}
+        aria-label={label + ' ID'}
+        placeholder="Paste UUID"
+        className="w-40 border-0 font-mono invalid:text-error"
+        inngestSize="small"
+        defaultValue={current}
+        list={list}
+        pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        title="Enter a valid UUID"
+        onChange={(event) => {
+          const input = event.currentTarget;
+          if (input.validity.valid) onChange(input.value || options[0]);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') event.currentTarget.reportValidity();
+        }}
+        onBlur={(event) => {
+          if (!event.currentTarget.validity.valid)
+            event.currentTarget.value = current;
+        }}
+      />
+      <datalist id={list}>
+        {options.slice(1).map((id) => (
+          <option key={id} value={id} />
+        ))}
+      </datalist>
+    </div>
+  );
+}
 
 export function LogFilters({ filters }: { filters: LogFilter[] }) {
   const addButton = useRef<HTMLButtonElement>(null);
@@ -44,57 +83,61 @@ export function LogFilters({ filters }: { filters: LogFilter[] }) {
             key={label}
             className="border-muted inline-flex h-7 max-w-full items-stretch rounded-md border text-xs"
           >
-            <DropdownMenu
-              modal={false}
-              open={open === label}
-              onOpenChange={(next) => setOpen(next ? label : '')}
-            >
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  ref={(node) => {
-                    if (node) triggers.current.set(label, node);
-                    else triggers.current.delete(label);
-                  }}
-                  className="hover:bg-canvasSubtle data-[state=open]:bg-canvasSubtle inline-flex min-w-0 items-center gap-1.5 rounded-l-md px-2"
-                >
-                  <span className="text-muted">{label}</span>
-                  <span className="max-w-40 truncate font-medium">
-                    {value === options[0] ? 'All' : value}
-                  </span>
-                  <RiArrowDownSLine size={14} aria-hidden="true" />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent
-                onEscapeKeyDown={() => triggers.current.get(label)?.focus()}
-                align="start"
-                aria-label={`Choose ${label}`}
-                collisionPadding={10}
-                className="max-h-64 overflow-y-auto"
+            {filter.uuid ? (
+              <IDFilter {...filter} />
+            ) : (
+              <DropdownMenu
+                modal={false}
+                open={open === label}
+                onOpenChange={(next) => setOpen(next ? label : '')}
               >
-                {options.map((option) => (
-                  <DropdownMenuItem
-                    key={option}
-                    role="menuitemradio"
-                    aria-checked={option === value}
-                    onSelect={() => {
-                      onChange(option);
-                      triggers.current.get(label)?.focus();
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    ref={(node) => {
+                      if (node) triggers.current.set(label, node);
+                      else triggers.current.delete(label);
                     }}
+                    className="hover:bg-canvasSubtle data-[state=open]:bg-canvasSubtle inline-flex min-w-0 items-center gap-1.5 rounded-l-md px-2"
                   >
-                    <RiCheckLine
-                      size={14}
-                      aria-hidden="true"
-                      className={cn(
-                        'shrink-0',
-                        option !== value && 'invisible',
-                      )}
-                    />
-                    <span className="max-w-56 break-all">{option}</span>
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
+                    <span className="text-muted">{label}</span>
+                    <span className="max-w-40 truncate font-medium">
+                      {value === options[0] ? 'All' : value}
+                    </span>
+                    <RiArrowDownSLine size={14} aria-hidden="true" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  onEscapeKeyDown={() => triggers.current.get(label)?.focus()}
+                  align="start"
+                  aria-label={`Choose ${label}`}
+                  collisionPadding={10}
+                  className="max-h-64 overflow-y-auto"
+                >
+                  {options.map((option) => (
+                    <DropdownMenuItem
+                      key={option}
+                      role="menuitemradio"
+                      aria-checked={option === value}
+                      onSelect={() => {
+                        onChange(option);
+                        triggers.current.get(label)?.focus();
+                      }}
+                    >
+                      <RiCheckLine
+                        size={14}
+                        aria-hidden="true"
+                        className={cn(
+                          'shrink-0',
+                          option !== value && 'invisible',
+                        )}
+                      />
+                      <span className="max-w-56 break-all">{option}</span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
             <button
               type="button"
               aria-label={`Remove ${label} filter`}
@@ -140,12 +183,12 @@ export function LogFilters({ filters }: { filters: LogFilter[] }) {
             collisionPadding={10}
             className="w-40"
           >
-            {available.map(({ label }) => (
+            {available.map(({ label, uuid }) => (
               <DropdownMenuItem
                 key={label}
                 onSelect={() => {
                   setAdded([...order, label]);
-                  setOpen(label);
+                  setOpen(uuid ? '' : label);
                 }}
               >
                 {label}

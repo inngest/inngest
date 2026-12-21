@@ -7,7 +7,7 @@ import {
   TooltipTrigger,
 } from '@inngest/components/Tooltip';
 import { MetricTooltip } from './MetricTooltip';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button } from '@inngest/components/Button';
 import { Pill } from '@inngest/components/Pill';
 import {
@@ -21,14 +21,13 @@ import { cn } from '@inngest/components/utils/classNames';
 import { LogFilters, type LogFilter } from './LogFilters';
 import { Filter, Search } from './Controls';
 
+import { describeLine, histogram, type LogLine } from './logs';
 import {
-  describeLine,
-  histogram,
-  windows,
-  type LogLine,
-  type WindowName,
-} from './logs';
-import { useComputeLogs } from './useComputeLogs';
+  useComputeLogs,
+  logWindows,
+  type LogWindow,
+  type LogSource,
+} from './useComputeLogs';
 
 function Volume({
   lines,
@@ -217,15 +216,18 @@ function LogTable({
   long,
   onFocus,
   empty,
+  onInspect,
 }: {
   lines: LogLine[];
   compact: boolean;
   long: boolean;
   onFocus?: (id: string) => void;
   empty: string;
+  onInspect: (inspecting: boolean) => void;
 }) {
   // Equal timestamps are valid. Use position within this query's ordered pages.
   const [expanded, setExpanded] = useState<string[]>([]);
+  useEffect(() => () => onInspect(false), [onInspect]);
   const rows = lines.map((line, i) => ({ line, id: String(i) }));
   type Entry = (typeof rows)[number];
   return (
@@ -233,11 +235,13 @@ function LogTable({
       rows={rows}
       empty={empty}
       className="[&_table]:min-w-[700px] [&_td]:text-xs [&_th:last-child]:w-full [&_tr:has(.text-error)]:bg-error"
-      onOpen={({ id }) =>
-        setExpanded((ids) =>
-          ids.includes(id) ? ids.filter((i) => i !== id) : [...ids, id],
-        )
-      }
+      onOpen={({ id }) => {
+        const next = expanded.includes(id)
+          ? expanded.filter((i) => i !== id)
+          : [...expanded, id];
+        setExpanded(next);
+        onInspect(next.length > 0);
+      }}
       expansion={{
         ids: expanded,
         render: ({ line }) => (
@@ -260,7 +264,7 @@ function LogTable({
               <time dateTime={line.timestamp} title={line.timestamp}>
                 {long && !compact
                   ? line.timestamp.slice(5, 19).replace('T', ' ')
-                  : line.timestamp.slice(11, 23)}
+                  : line.timestamp.slice(11, 23).replace('Z', '')}
               </time>
             </button>
           ),
@@ -296,7 +300,14 @@ function LogTable({
               },
               {
                 label: 'Instance',
-                render: ({ line }: Entry) => <code>{line.instanceID}</code>,
+                render: ({ line }: Entry) => (
+                  <code
+                    className="block max-w-32 truncate"
+                    title={line.instanceID}
+                  >
+                    {line.instanceID}
+                  </code>
+                ),
               },
             ]),
         {
@@ -321,14 +332,16 @@ function LogTable({
 
 type Scope = {
   buildID?: string;
-  initialWindow?: WindowName;
+  initialWindow?: LogWindow;
+  logSource: LogSource;
 };
 export function LogExplorer({
+  logSource,
   buildID,
   initialWindow = 'Last 5 minutes',
 }: Scope) {
   const compact = buildID !== undefined;
-  const [period, setPeriod] = useState<WindowName>(initialWindow);
+  const [period, setPeriod] = useState<LogWindow>(initialWindow);
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [stream, setStream] = useState('All streams');
   const [source, setSource] = useState('All kinds');
@@ -336,7 +349,12 @@ export function LogExplorer({
   const [instance, setInstance] = useState('All instances');
   const [build, setBuild] = useState('All builds');
   const [search, setSearch] = useState('');
+  const remote = logSource !== 'sample';
+  const [paused, setPaused] = useState(false);
+  const [inspecting, setInspecting] = useState(false);
   const logs = useComputeLogs({
+    source: logSource,
+    paused: paused || inspecting,
     period,
     errorsOnly,
     instanceID: instance === 'All instances' ? undefined : instance,
@@ -354,8 +372,7 @@ export function LogExplorer({
     buildID: buildID ?? (build === 'All builds' ? undefined : build),
     search,
   });
-  const { lines, request } = logs;
-  const { start, end } = request;
+  const { lines, request, pollingAvailable } = logs;
   const canFocus = !compact && instance === 'All instances';
   const streamFilter: LogFilter = {
     label: 'Stream',
@@ -367,6 +384,7 @@ export function LogExplorer({
     streamFilter,
     {
       label: 'Instance',
+      uuid: remote,
       value: instance,
       options: ['All instances', ...logs.instances],
       onChange: setInstance,
@@ -381,6 +399,7 @@ export function LogExplorer({
     });
     filters.push({
       label: 'Build',
+      uuid: remote,
       value: build,
       options: ['All builds', ...logs.builds],
       onChange: setBuild,
@@ -395,9 +414,9 @@ export function LogExplorer({
         {!compact && (
           <Filter
             label="Time range"
-            options={Object.keys(windows)}
+            options={Object.keys(logWindows)}
             value={period}
-            onChange={(s) => setPeriod(s as WindowName)}
+            onChange={(s) => setPeriod(s as LogWindow)}
           />
         )}
         <Tooltip>
@@ -416,8 +435,8 @@ export function LogExplorer({
             />
           </TooltipTrigger>
           <TooltipContent>
-            Matches error levels in JSON and common error messages. Some errors
-            may be missed.
+            Matches JSON error levels and common error messages in loaded lines.
+            Some errors may be missed.
           </TooltipContent>
         </Tooltip>
         {compact ? (
@@ -433,36 +452,58 @@ export function LogExplorer({
         ) : (
           <LogFilters filters={filters} />
         )}
-        <Button
-          kind="secondary"
-          appearance="outlined"
-          size="small"
-          className="ml-auto h-7 w-7"
-          aria-label="Refresh logs"
-          tooltip="Refresh logs"
-          icon={<RiRefreshLine />}
-          loading={logs.isRefetching}
-          disabled={logs.isFetchingNextPage}
-          onClick={() => void logs.refetch()}
-        />
+        <div className="ml-auto flex items-center gap-2">
+          {pollingAvailable && !inspecting && (
+            <Button
+              kind="secondary"
+              appearance="outlined"
+              size="small"
+              className="h-7"
+              label={paused ? 'Resume refresh' : 'Pause refresh'}
+              tooltip={
+                paused
+                  ? 'Refresh every 10 seconds'
+                  : 'Pause automatic refresh every 10 seconds'
+              }
+              onClick={() => setPaused(!paused)}
+            />
+          )}
+          <Button
+            kind="secondary"
+            appearance="outlined"
+            size="small"
+            className="h-7 w-7"
+            aria-label="Refresh logs"
+            tooltip="Refresh logs"
+            icon={<RiRefreshLine />}
+            loading={logs.isRefetching}
+            disabled={logs.isFetchingNextPage}
+            onClick={() => void logs.refetch()}
+          />
+        </div>
       </div>
-      {!compact && <Volume lines={lines} start={start} end={end} />}
+      {!compact && request && (
+        <Volume lines={lines} start={request.start} end={request.end} />
+      )}
       <LogTable
         key={JSON.stringify([request, errorsOnly])}
         lines={lines}
         compact={compact}
-        long={end - start >= 86400000}
+        long={!!request && request.end - request.start >= 86400000}
+        onInspect={setInspecting}
         onFocus={canFocus ? setInstance : undefined}
         empty={
           logs.isPending
             ? 'Loading logs…'
             : logs.isError
-            ? 'Unable to load logs. Try refreshing.'
+            ? logs.errorMessage
+            : errorsOnly && logs.hasNextPage
+            ? 'No errors detected in loaded lines. Load more to check the next page.'
             : 'No lines match these filters and time range.'
         }
       />
       {logs.isError && !!lines.length && (
-        <div role="alert">Could not update logs. Try again.</div>
+        <div role="alert">{logs.errorMessage}</div>
       )}
       {logs.hasNextPage && (
         <div className="flex justify-center">

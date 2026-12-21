@@ -11,7 +11,7 @@ if (import.meta.env.DEV) {
     <QueryClientProvider client={new QueryClient()}>
       <TooltipProvider>
         <main className="bg-canvasBase text-basis flex h-screen flex-col">
-          <ComputeDashboard />
+          <ComputeDashboard logSource="sample" />
           <Toaster />
         </main>
       </TooltipProvider>

@@ -352,6 +352,7 @@ export function DeploymentDetail({
         )}
         <h2 className="mb-4 mt-8 text-base font-medium">Deployment logs</h2>
         <LogExplorer
+          logSource="sample"
           key={d.buildID}
           buildID={d.buildID}
           initialWindow={period}
