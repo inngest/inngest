@@ -1,10 +1,24 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { StatusDot } from '@inngest/components/Status/StatusDot';
 import { getStatusTextClass } from '@inngest/components/Status/statusClasses';
 import { Time } from '@inngest/components/Time';
 
-import { ListTable, type ListColumn } from './ListTable';
-import { FilterBar, FilterSearch, FilterSelect, StatCard, StatCards, duration } from './primitives';
+import { ListTable, type ListColumn, type ListSort } from './ListTable';
+import {
+  FilterBar,
+  FilterSearch,
+  FilterSelect,
+  StatCard,
+  StatCards,
+  duration,
+  type FilterOption,
+} from './primitives';
+import {
+  noThreadFilters,
+  type ThreadFilters,
+  type ThreadSort,
+  type ThreadTotals,
+} from './threadsQuery';
 import type { ThreadSummary } from './types';
 
 // A function slug is `<app>-<agent id>`.
@@ -42,28 +56,27 @@ const columns: ListColumn<ThreadSummary>[] = [
     id: 'runs',
     header: 'Runs',
     align: 'right',
-    sortValue: (row) => row.runs,
+    sortable: true,
     cell: (row) => <span className={num}>{row.runs}</span>,
   },
   {
     id: 'toolCalls',
     header: 'Tool calls',
     align: 'right',
-    sortValue: (row) => row.toolCalls,
     cell: (row) => <span className={num}>{row.toolCalls}</span>,
   },
   {
     id: 'runMs',
     header: 'Run time',
     align: 'right',
-    sortValue: (row) => row.runMs,
+    sortable: true,
     cell: (row) => <span className="text-muted font-mono text-xs">{duration(row.runMs)}</span>,
   },
   {
     id: 'lastActivity',
     header: 'Last activity',
     align: 'right',
-    sortValue: (row) => new Date(row.lastActivityAt).getTime(),
+    sortable: true,
     cell: (row) => (
       <span className="text-muted flex justify-end">
         <Time value={row.lastActivityAt} format="relative" />
@@ -78,11 +91,6 @@ const timeOptions = [
   { value: '24h', label: 'Last 24 hours' },
   { value: '7d', label: 'Last 7 days' },
 ];
-const windowMs: Record<string, number> = {
-  '1h': 3_600_000,
-  '24h': 86_400_000,
-  '7d': 604_800_000,
-};
 
 const statusOptions = [
   { value: '', label: 'All' },
@@ -92,101 +100,113 @@ const statusOptions = [
 ];
 
 type Props = {
+  // The page of threads the filters and sort select; the query applies both.
   threads: ThreadSummary[];
+  // Counts over every matching thread, not only the ones listed.
+  totals: ThreadTotals | undefined;
+  filters: ThreadFilters;
+  onFiltersChange: (filters: ThreadFilters) => void;
+  sort: ThreadSort;
+  onSortChange: (sort: ThreadSort) => void;
+  // Agents to filter by: value is the function slug, label the agent's name.
+  agents: FilterOption[];
   isLoading: boolean;
   getThreadHref: (thread: ThreadSummary) => string;
   onOpen: (thread: ThreadSummary) => void;
 };
 
-export function ThreadsTable({ threads, isLoading, getThreadHref, onOpen }: Props) {
-  const [time, setTime] = useState('');
-  const [status, setStatus] = useState('');
-  const [agent, setAgent] = useState('');
-  const [search, setSearch] = useState('');
+export function ThreadsTable({
+  threads,
+  totals,
+  filters,
+  onFiltersChange,
+  sort,
+  onSortChange,
+  agents,
+  isLoading,
+  getThreadHref,
+  onOpen,
+}: Props) {
+  // The search box answers at once; the query follows when typing pauses.
+  const [search, setSearch] = useState(filters.search);
+  useEffect(() => {
+    setSearch(filters.search);
+  }, [filters.search]);
+  useEffect(() => {
+    if (search === filters.search) return;
+    const timer = setTimeout(() => onFiltersChange({ ...filters, search }), 300);
+    return () => clearTimeout(timer);
+  }, [search, filters, onFiltersChange]);
 
-  const inWindow = useMemo(() => {
-    if (!time) return threads;
-    const cutoff = Date.now() - windowMs[time]!;
-    return threads.filter((t) => new Date(t.lastActivityAt).getTime() >= cutoff);
-  }, [threads, time]);
-
-  const agentOptions = useMemo(
-    () => [
-      { value: '', label: 'All' },
-      ...[...new Set(threads.map(agentName))].sort().map((a) => ({ value: a, label: a })),
-    ],
-    [threads]
-  );
-
-  const rows = useMemo(() => {
-    const needle = search.trim().toLowerCase();
-    return inWindow.filter(
-      (t) =>
-        (!status || t.status === status) &&
-        (!agent || agentName(t) === agent) &&
-        (!needle || t.thread.toLowerCase().includes(needle))
-    );
-  }, [inWindow, status, agent, search]);
-
-  const failed = inWindow.filter((t) => t.status === 'Failed').length;
-  const running = inWindow.filter((t) => t.status === 'Running').length;
-  const filtered = Boolean(time || status || agent || search);
+  const set = (patch: Partial<ThreadFilters>) => onFiltersChange({ ...filters, ...patch });
+  const clear = () => {
+    setSearch('');
+    onFiltersChange(noThreadFilters);
+  };
+  const filtered = Boolean(filters.time || filters.status || filters.agent || filters.search);
+  const agentOptions = [{ value: '', label: 'All' }, ...agents];
+  const hidden = totals ? totals.matching - threads.length : 0;
 
   return (
     <div className="flex flex-col gap-4 p-6">
       <StatCards>
-        <StatCard label="Threads" value={inWindow.length} />
-        <StatCard label="Running" value={running} />
+        <StatCard label="Threads" value={totals ? totals.threads.toLocaleString() : '-'} />
+        <StatCard label="Running" value={totals ? totals.running.toLocaleString() : '-'} />
         <StatCard
           label="Failed"
-          value={failed}
-          tone={failed > 0 ? 'error' : 'default'}
+          value={totals ? totals.failed.toLocaleString() : '-'}
+          tone={totals && totals.failed > 0 ? 'error' : 'default'}
           detail={
-            inWindow.length > 0 ? `/ ${Math.round((failed / inWindow.length) * 100)}%` : undefined
+            totals && totals.threads > 0
+              ? `/ ${Math.round((totals.failed / totals.threads) * 100)}%`
+              : undefined
           }
         />
       </StatCards>
-      <FilterBar
-        onClear={
-          filtered
-            ? () => {
-                setTime('');
-                setStatus('');
-                setAgent('');
-                setSearch('');
-              }
-            : undefined
-        }
-      >
-        <FilterSelect label="Time" value={time} options={timeOptions} onChange={setTime} />
-        <FilterSelect label="Status" value={status} options={statusOptions} onChange={setStatus} />
-        <FilterSelect label="Agent" value={agent} options={agentOptions} onChange={setAgent} />
+      <FilterBar onClear={filtered || search ? clear : undefined}>
+        <FilterSelect
+          label="Time"
+          value={filters.time}
+          options={timeOptions}
+          onChange={(time) => set({ time })}
+        />
+        <FilterSelect
+          label="Status"
+          value={filters.status}
+          options={statusOptions}
+          onChange={(status) => set({ status })}
+        />
+        <FilterSelect
+          label="Lead agent"
+          value={filters.agent}
+          options={agentOptions}
+          onChange={(agent) => set({ agent })}
+        />
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by thread ID" />
       </FilterBar>
       <ListTable
         columns={columns}
-        rows={rows}
+        rows={threads}
         rowKey={(t) => t.thread}
         rowHref={getThreadHref}
         onOpen={onOpen}
         isLoading={isLoading}
-        defaultSort={{ id: 'lastActivity', desc: true }}
+        sort={sort}
+        onSortChange={(next: ListSort) => onSortChange(next as ThreadSort)}
+        footer={
+          hidden > 0
+            ? `Showing the first ${threads.length.toLocaleString()} of ${(
+                totals?.matching ?? 0
+              ).toLocaleString()} threads in this order. Filter or search to reach the rest.`
+            : undefined
+        }
         empty={
-          threads.length === 0 ? (
+          !filtered ? (
             'No threads yet. A thread appears here when one of your agents takes its first message.'
           ) : (
             <>
               No threads match these filters.
-              <button
-                type="button"
-                className="text-link ml-2 hover:underline"
-                onClick={() => {
-                  setTime('');
-                  setStatus('');
-                  setAgent('');
-                  setSearch('');
-                }}
-              >
+              <button type="button" className="text-link ml-2 hover:underline" onClick={clear}>
                 Clear filters
               </button>
             </>

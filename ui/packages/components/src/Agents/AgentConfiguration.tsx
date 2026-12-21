@@ -52,9 +52,11 @@ function Instructions({ system }: { system: string }) {
 type Props = {
   agent: AgentConfig;
   functionHref: string;
+  // The threads list, filtered to the threads this agent leads.
+  threadsHref: string;
 };
 
-export function AgentConfiguration({ agent, functionHref }: Props) {
+export function AgentConfiguration({ agent, functionHref, threadsHref }: Props) {
   const words = agent.system ? agent.system.trim().split(/\s+/).length : 0;
   const limits = agent.limits && Object.keys(agent.limits).length > 0 ? agent.limits : null;
   const persona: Array<[string, React.ReactNode]> = [];
@@ -68,16 +70,6 @@ export function AgentConfiguration({ agent, functionHref }: Props) {
     ['Tools', agent.tools.length],
     ['Sandboxes', agent.sandboxes.length > 0 ? agent.sandboxes.join(', ') : 'None'],
   ];
-  if (agent.triggers.length > 0) {
-    reach.push([
-      'Triggers',
-      <span key="t" className="flex flex-col gap-0.5 font-mono">
-        {agent.triggers.map((t) => (
-          <span key={t}>{t}</span>
-        ))}
-      </span>,
-    ]);
-  }
 
   return (
     <div className="flex flex-col gap-6 p-6">
@@ -129,19 +121,28 @@ export function AgentConfiguration({ agent, functionHref }: Props) {
               {agent.description && <p className="text-basis text-sm">{agent.description}</p>}
               <div className="grid grid-cols-2 gap-4">
                 {agent.model && (
-                  <Field label="Model">
-                    <span className="font-mono">{agent.model}</span>
-                  </Field>
+                  <div className="col-span-2">
+                    <Field label="Model">
+                      <span className="break-all font-mono">{agent.model}</span>
+                    </Field>
+                  </div>
+                )}
+                {agent.triggers.length > 0 && (
+                  <div className="col-span-2">
+                    <Field label="Started by">
+                      <span className="flex flex-col gap-0.5 break-all font-mono">
+                        {agent.triggers.map((t) => (
+                          <span key={t}>{t}</span>
+                        ))}
+                      </span>
+                    </Field>
+                  </div>
                 )}
                 {limits && <Field label="Limits">{formatLimits(limits)}</Field>}
-                {agent.triggers.length > 0 && (
-                  <Field label="Started by">
-                    <span className="font-mono">{agent.triggers.join(', ')}</span>
-                  </Field>
-                )}
                 {agent.app && <Field label="App">{agent.app}</Field>}
               </div>
-              <div>
+              <div className="flex gap-4">
+                <Link href={threadsHref}>View threads</Link>
                 <Link href={functionHref}>View function</Link>
               </div>
             </div>
