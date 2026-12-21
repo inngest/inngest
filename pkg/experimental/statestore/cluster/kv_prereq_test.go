@@ -17,6 +17,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -433,11 +434,15 @@ func TestKVPrereqReplicaWiresCommitTrackingAndWaiterForKVShard(t *testing.T) {
 	wc := wal.NewNodeWALCoordinator(w, clk)
 	t.Cleanup(func() { _ = wc.Close() })
 
-	kvSh, err := OpenKVShard(KVShardConfig{
-		ShardID:        shardID,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = memPool.Close() })
+
+	kvSh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:        shardID,
 		Clock:          clk,
 		WALCoord:       wc,
-		Backend:        NewMemKVSnapshotter(nil),
+		MemDB:          memPool.DBForGroup(shardID),
 		CommitTracking: false, // NewReplica must promote this to true.
 		StartFenced:    true,
 	})
@@ -501,7 +506,7 @@ func TestKVPrereqReplicaWiresCommitTrackingAndWaiterForKVShard(t *testing.T) {
 
 // TestKVPrereqNodeLifecycleHooksForKVShard verifies that Node.ReclaimSharedWAL,
 // Node.unmountShard (both success and failed wipe), and Node.Close operate
-// cleanly on generic mounted stores (such as *KVShard) via promoted interfaces.
+// cleanly on generic mounted stores (such as *KVGroup) via promoted interfaces.
 func TestKVPrereqNodeLifecycleHooksForKVShard(t *testing.T) {
 	t.Run("ReclaimSharedWAL and unmountShard wipe + forget KVShard", func(t *testing.T) {
 		ctx := context.Background()
@@ -512,11 +517,16 @@ func TestKVPrereqNodeLifecycleHooksForKVShard(t *testing.T) {
 		t.Cleanup(func() { _ = wc.Close() })
 
 		metaFS := sim.NewSimFS(sim.NewRand(7302))
-		kvSh, err := OpenKVShard(KVShardConfig{
-			ShardID:        10,
+		memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = memPool.Close() })
+
+		kvSh, err := OpenKVGroup(KVGroupConfig{
+			GroupID:        10,
 			Clock:          clk,
 			WALCoord:       wc,
-			Backend:        NewMemKVSnapshotterWithFS(nil, metaFS),
+			MemDB:          memPool.DBForGroup(10),
+			MetaFS:         metaFS,
 			CommitTracking: true,
 			StartFenced:    true,
 		})
@@ -572,8 +582,8 @@ func TestKVPrereqNodeLifecycleHooksForKVShard(t *testing.T) {
 		// unmountShard(forgetWAL=true) must wipe through FileSnapshotStore,
 		// close the KVShard, and reset/forget the shard WAL state.
 		n.unmountShard(ms, true)
-		require.True(t, kvSh.rt.Closed(), "unmountShard must close mounted KVShard")
-		marked, err := kvSh.backend.HasInstallMarker()
+		require.True(t, kvSh.rt.Closed(), "unmountShard must close mounted KVGroup")
+		marked, err := kvSh.HasInstallMarker()
 		require.NoError(t, err)
 		require.True(t, marked, "unmountShard(forgetWAL=true) must invoke FileSnapshotStore.WipeForInstall")
 		st, _ := w.ShardState(10)
@@ -652,11 +662,15 @@ func TestKVPrereqNodeLifecycleHooksForKVShard(t *testing.T) {
 		require.NoError(t, err)
 		wc := wal.NewNodeWALCoordinator(w, clk)
 
-		kvSh, err := OpenKVShard(KVShardConfig{
-			ShardID:        12,
+		memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = memPool.Close() })
+
+		kvSh, err := OpenKVGroup(KVGroupConfig{
+			GroupID:        12,
 			Clock:          clk,
 			WALCoord:       wc,
-			Backend:        NewMemKVSnapshotter(nil),
+			MemDB:          memPool.DBForGroup(12),
 			CommitTracking: true,
 			StartFenced:    true,
 		})

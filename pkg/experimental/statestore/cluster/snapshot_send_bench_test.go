@@ -17,7 +17,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -216,18 +216,25 @@ func BenchmarkForegroundP99DuringSnapshotSend(b *testing.B) {
 		defer func() { _ = coord.Close() }()
 
 		const shardID uint32 = 7101
-		kvBackend, err := NewPebbleKVSnapshotter(kvpebble.Options{
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
 			Dir:           filepath.Join(dir, "kv-pebble"),
 			FS:            vfs.Default,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        1,
 			MemTableBytes: 2 << 20,
+			Clock:         clk,
 		})
 		require.NoError(b, err)
-		kvs, err := OpenKVShard(KVShardConfig{
-			ShardID:          shardID,
+		defer func() { _ = pool.Close() }()
+
+		kvs, err := OpenKVGroup(KVGroupConfig{
+			GroupID:          shardID,
 			Clock:            clk,
 			WAL:              w,
 			WALCoord:         coord,
-			Backend:          kvBackend,
+			PebbleDB:         pool.DBForGroup(shardID),
+			PebbleFS:         vfs.Default,
+			SnapshotDir:      filepath.Join(dir, "kv-snap"),
 			DeferEngineApply: false,
 		})
 		require.NoError(b, err)

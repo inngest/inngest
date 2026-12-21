@@ -25,16 +25,16 @@ func TestSnapshotTransferMutants(t *testing.T) {
 
 	mutants := []idemMutant{
 		{
-			Name: "BugKVShardMissingWALPin",
+			Name: "BugKVGroupMissingWALPin",
 			Edits: []idemMutantEdit{
 				{
-					RelPath: "cluster/kv_shard.go",
-					Anchor:  "\t\t\tpreWalUnpin = s.rt.PinWAL(prePinLSN)",
+					RelPath: "cluster/kv_group_snapshot.go",
+					Anchor:  "\t\t\tpreWalUnpin = g.rt.PinWAL(prePinLSN)",
 					Replace: "\t\t\t_ = prePinLSN\n\t\t\tpreWalUnpin = func() {}",
 				},
 				{
-					RelPath: "cluster/kv_shard.go",
-					Anchor:  "\t\t\twalUnpin = s.rt.PinWAL(pinLSN)",
+					RelPath: "cluster/kv_group_snapshot.go",
+					Anchor:  "\t\t\twalUnpin = g.rt.PinWAL(pinLSN)",
 					Replace: "\t\t\t_ = pinLSN\n\t\t\twalUnpin = func() {}",
 				},
 			},

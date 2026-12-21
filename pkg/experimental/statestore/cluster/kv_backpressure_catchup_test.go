@@ -13,6 +13,8 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -31,7 +33,7 @@ func openBackpressureKVShard(
 	deferApply bool,
 	commitTracking bool,
 	onPressure func(),
-) (*KVShard, *wal.NodeWALCoordinator) {
+) (*KVGroup, *wal.NodeWALCoordinator) {
 	t.Helper()
 	wfs := sim.NewSimFS(sim.NewRand(uint64(shardID) + 9001))
 	w, err := wal.Open(wfs,
@@ -40,23 +42,25 @@ func openBackpressureKVShard(
 		wal.WithSegmentBytes(32<<20),
 	)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
 	coord := wal.NewNodeWALCoordinator(w, clk)
-	sh, err := OpenKVShard(KVShardConfig{
-		ShardID:           shardID,
+	t.Cleanup(func() { _ = coord.Close() })
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mp.Close() })
+	sh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:           shardID,
 		Clock:             clk,
 		WALCoord:          coord,
 		WAL:               w,
-		Backend:           NewMemKVSnapshotter(nil),
+		MemDB:             mp.DBForGroup(shardID),
 		OverlayBytes:      overlayBytes,
 		CommitTracking:    commitTracking,
 		DeferEngineApply:  deferApply,
 		OnOverlayPressure: onPressure,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = sh.Close()
-		_ = w.Close()
-	})
+	t.Cleanup(func() { _ = sh.Close() })
 	return sh, coord
 }
 
@@ -76,7 +80,7 @@ func makeDeterministicVal(size int, seed byte) []byte {
 	return v
 }
 
-func recordKVSetOnPrimary(t *testing.T, ctx context.Context, sh *KVShard, k kvstore.Key, val []byte) {
+func recordKVSetOnPrimary(t *testing.T, ctx context.Context, sh interface{ Table() *kvengine.Table }, k kvstore.Key, val []byte) {
 	t.Helper()
 	_, err := sh.Table().Set(ctx, kvstore.SetReq{Key: k, Value: val})
 	require.NoError(t, err)
@@ -488,7 +492,7 @@ func TestKVReplicatorBackpressureRecoversUnderSustainedLoad(t *testing.T) {
 type kvCatchupReplicaNode struct {
 	id       string
 	addr     string
-	shard    *KVShard
+	shard    *KVGroup
 	walCoord *wal.NodeWALCoordinator
 	replica  *Replica
 }
@@ -834,8 +838,7 @@ func TestKVOverlayFullAckDetection(t *testing.T) {
 	require.False(t, isOverloadAck(ReplAckMsg{OK: false, ErrMsg: "io error"}))
 }
 
-type slowApplyKVSnapshotEngine struct {
-	*MemKVSnapshotter
+type slowApplyKVController struct {
 	delayEnabled atomic.Bool
 	applyDelay   time.Duration
 	applyCalls   atomic.Int32
@@ -843,8 +846,10 @@ type slowApplyKVSnapshotEngine struct {
 
 type slowApplyKVEngine struct {
 	kvengine.Engine
-	owner *slowApplyKVSnapshotEngine
+	owner *slowApplyKVController
 }
+
+var _ kvengine.PartitionSeqEngine = (*slowApplyKVEngine)(nil)
 
 func (e *slowApplyKVEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	if e.owner.delayEnabled.Load() && e.owner.applyDelay > 0 {
@@ -854,20 +859,16 @@ func (e *slowApplyKVEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	return e.Engine.Apply(muts, lsn)
 }
 
-func (e *slowApplyKVSnapshotEngine) Open() (kvengine.Engine, error) {
-	eng, err := e.MemKVSnapshotter.Open()
-	if err != nil {
-		return nil, err
+func (e *slowApplyKVEngine) ApplyWithPartitionSeq(muts []kvengine.Mutation, groupLSN uint64, partSeq partition.PartitionSeq) error {
+	if e.owner.delayEnabled.Load() && e.owner.applyDelay > 0 {
+		e.owner.applyCalls.Add(1)
+		time.Sleep(e.owner.applyDelay)
 	}
-	return &slowApplyKVEngine{Engine: eng, owner: e}, nil
+	return e.Engine.(kvengine.PartitionSeqEngine).ApplyWithPartitionSeq(muts, groupLSN, partSeq)
 }
 
-func (e *slowApplyKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvengine.Engine, error) {
-	eng, err := e.MemKVSnapshotter.CommitInstall(snapLSN)
-	if err != nil {
-		return nil, err
-	}
-	return &slowApplyKVEngine{Engine: eng, owner: e}, nil
+func (e *slowApplyKVEngine) AppliedPartitionSeq() partition.PartitionSeq {
+	return e.Engine.(kvengine.PartitionSeqEngine).AppliedPartitionSeq()
 }
 
 func TestKVCatchupReplayKeepalivePreventsStallTimeout(t *testing.T) {
@@ -900,7 +901,7 @@ func TestKVCatchupReplayKeepalivePreventsStallTimeout(t *testing.T) {
 		addr string,
 		overlayBytes int64,
 		deferApply bool,
-		backend KVSnapshotEngine,
+		slowCtrl *slowApplyKVController,
 		onIntercept func(msgID uint8, payload []byte, next func() (uint8, []byte, error)) (uint8, []byte, error),
 	) *kvCatchupReplicaNode {
 		t.Helper()
@@ -911,22 +912,31 @@ func TestKVCatchupReplayKeepalivePreventsStallTimeout(t *testing.T) {
 			wal.WithSegmentBytes(32<<20),
 		)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = w.Close() })
 		wCoord := wal.NewNodeWALCoordinator(w, clk)
-		sh, err := OpenKVShard(KVShardConfig{
-			ShardID:          shardID,
+		t.Cleanup(func() { _ = wCoord.Close() })
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = mp.Close() })
+		var wrapFn func(kvengine.Engine) kvengine.Engine
+		if slowCtrl != nil {
+			wrapFn = func(eng kvengine.Engine) kvengine.Engine {
+				return &slowApplyKVEngine{Engine: eng, owner: slowCtrl}
+			}
+		}
+		sh, err := OpenKVGroup(KVGroupConfig{
+			GroupID:          shardID,
 			Clock:            clk,
 			WALCoord:         wCoord,
 			WAL:              w,
-			Backend:          backend,
+			MemDB:            mp.DBForGroup(shardID),
 			OverlayBytes:     overlayBytes,
 			CommitTracking:   true,
 			DeferEngineApply: deferApply,
+			wrapEngine:       wrapFn,
 		})
 		require.NoError(t, err)
-		t.Cleanup(func() {
-			_ = sh.Close()
-			_ = w.Close()
-		})
+		t.Cleanup(func() { _ = sh.Close() })
 		rep, err := NewReplica(ReplicaConfig{
 			ShardID:             shardID,
 			Kind:                ShardKindKV,
@@ -966,7 +976,7 @@ func TestKVCatchupReplayKeepalivePreventsStallTimeout(t *testing.T) {
 		}
 	}
 
-	n1 := openNode("n1", "n1:9000", 64<<20, false, NewMemKVSnapshotter(nil),
+	n1 := openNode("n1", "n1:9000", 64<<20, false, nil,
 		func(msgID uint8, payload []byte, next func() (uint8, []byte, error)) (uint8, []byte, error) {
 			if msgID == MsgCatchupBlockChunkReq {
 				if req, decErr := DecodeCatchupChunkReq(payload); decErr == nil && req.Filename == "" && req.Length == 0 && req.Offset > 0 {
@@ -981,9 +991,8 @@ func TestKVCatchupReplayKeepalivePreventsStallTimeout(t *testing.T) {
 			return next()
 		},
 	)
-	slowBackend := &slowApplyKVSnapshotEngine{
-		MemKVSnapshotter: NewMemKVSnapshotter(nil),
-		applyDelay:       perDrainDelay,
+	slowBackend := &slowApplyKVController{
+		applyDelay: perDrainDelay,
 	}
 	n2 := openNode("n2", "n2:9000", followerOverlayBytes, true, slowBackend, nil)
 
@@ -1124,8 +1133,11 @@ func TestKVMutationReleasesTableBeforePacing(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
+	require.NotNil(t, s.Table())
+	part := s.partition(defaultKVPartitionIDForGroup(s.GroupID()))
+	require.NotNil(t, part)
 	go func() {
-		done <- s.withMutation(ctx, func(ctx context.Context, tbl *kvengine.Table) error {
+		done <- s.withPartitionMutation(ctx, part, 1, func(ctx context.Context, tbl *kvengine.Table) error {
 			_, err := tbl.Set(ctx, kvstore.SetReq{Key: makeKVTestKey("pace", "key"), Value: []byte("value")})
 			return err
 		})
@@ -1248,8 +1260,10 @@ func TestKVSweepBatchExecutesDeferredPacingWait(t *testing.T) {
 		return nil
 	}))
 
+	part := s.partition(defaultKVPartitionIDForGroup(s.GroupID()))
+	require.NotNil(t, part)
 	var scanned, deleted int
-	err := s.withMutation(ctx, func(mutCtx context.Context, tbl *kvengine.Table) error {
+	err := s.withPartitionMutation(ctx, part, 1, func(mutCtx context.Context, tbl *kvengine.Table) error {
 		var sweepErr error
 		_, scanned, deleted, sweepErr = tbl.SweepBatch(mutCtx, nil, 100)
 		sweepReturned.Store(true)

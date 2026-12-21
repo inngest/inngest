@@ -22,6 +22,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpool"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -31,21 +32,37 @@ import (
 )
 
 // -----------------------------------------------------------------------------
-// Fault-injecting KV engine & snapshot wrappers for engine-boundary mutations
+// Fault-injecting KV engine wrapper for engine-boundary mutations
 // -----------------------------------------------------------------------------
 
 type faultKVEngine struct {
 	inner        kvengine.Engine
-	onApply      func(inner kvengine.Engine, muts []kvengine.Mutation, lsn uint64) error
+	onApply      func(inner kvengine.Engine, muts []kvengine.Mutation, lsn uint64, partSeq partition.PartitionSeq, withPartSeq bool) error
 	onFlush      func(inner kvengine.Engine) (uint64, error)
 	onAppliedLSN func(inner kvengine.Engine) uint64
 }
 
+func applyInnerKVEngine(inner kvengine.Engine, muts []kvengine.Mutation, lsn uint64, partSeq partition.PartitionSeq, withPartSeq bool) error {
+	if withPartSeq {
+		if pse, ok := inner.(kvengine.PartitionSeqEngine); ok {
+			return pse.ApplyWithPartitionSeq(muts, lsn, partSeq)
+		}
+	}
+	return inner.Apply(muts, lsn)
+}
+
 func (f *faultKVEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	if f.onApply != nil {
-		return f.onApply(f.inner, muts, lsn)
+		return f.onApply(f.inner, muts, lsn, 0, false)
 	}
 	return f.inner.Apply(muts, lsn)
+}
+
+func (f *faultKVEngine) ApplyWithPartitionSeq(muts []kvengine.Mutation, groupLSN uint64, partSeq partition.PartitionSeq) error {
+	if f.onApply != nil {
+		return f.onApply(f.inner, muts, groupLSN, partSeq, true)
+	}
+	return applyInnerKVEngine(f.inner, muts, groupLSN, partSeq, true)
 }
 
 func (f *faultKVEngine) AppliedLSN() uint64 {
@@ -53,6 +70,13 @@ func (f *faultKVEngine) AppliedLSN() uint64 {
 		return f.onAppliedLSN(f.inner)
 	}
 	return f.inner.AppliedLSN()
+}
+
+func (f *faultKVEngine) AppliedPartitionSeq() partition.PartitionSeq {
+	if pse, ok := f.inner.(kvengine.PartitionSeqEngine); ok {
+		return pse.AppliedPartitionSeq()
+	}
+	return 0
 }
 
 func (f *faultKVEngine) Flush() (uint64, error) {
@@ -84,41 +108,6 @@ func (f *faultKVEngine) ScanMeta(cursor []byte, limit int, fn func(kvstore.Key, 
 
 func (f *faultKVEngine) Close() error {
 	return f.inner.Close()
-}
-
-type faultKVSnapshotBackend struct {
-	*MemKVSnapshotter
-	wrapEngine    func(kvengine.Engine) kvengine.Engine
-	onPinSnapshot func(inner *MemKVSnapshotter, eng kvengine.Engine, minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error)
-}
-
-func (b *faultKVSnapshotBackend) Open() (kvengine.Engine, error) {
-	eng, err := b.MemKVSnapshotter.Open()
-	if err != nil {
-		return nil, err
-	}
-	if b.wrapEngine != nil {
-		return b.wrapEngine(eng), nil
-	}
-	return eng, nil
-}
-
-func (b *faultKVSnapshotBackend) PinSnapshotWithHandle(eng kvengine.Engine, minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
-	if b.onPinSnapshot != nil {
-		return b.onPinSnapshot(b.MemKVSnapshotter, eng, minSnapLSN)
-	}
-	return b.MemKVSnapshotter.PinSnapshotWithHandle(eng, minSnapLSN)
-}
-
-func (b *faultKVSnapshotBackend) CommitInstall(snapLSN uint64) (kvengine.Engine, error) {
-	eng, err := b.MemKVSnapshotter.CommitInstall(snapLSN)
-	if err != nil {
-		return nil, err
-	}
-	if b.wrapEngine != nil {
-		return b.wrapEngine(eng), nil
-	}
-	return eng, nil
 }
 
 func runKVPipelineConformHidden(t *testing.T, everystateBin, tracePath string, hidden int) (string, error) {
@@ -244,32 +233,206 @@ func checkEngineMatchesWALPrefix(
 	return nil
 }
 
-func openKVGateShard(
+func openKVGateGroup(
 	t *testing.T,
 	clk *sim.SimClock,
 	walFS sys.FileStore,
-	backend KVSnapshotEngine,
+	metaFS sys.FileStore,
+	wrapEngine func(kvengine.Engine) kvengine.Engine,
 	walOpts ...wal.Option,
-) (*KVShard, *wal.NodeWALCoordinator) {
+) (*KVGroup, *pebblepool.MemPool, *wal.NodeWALCoordinator) {
 	t.Helper()
 	opts := append([]wal.Option{wal.WithClock(clk), wal.WithPerShardLSN(true)}, walOpts...)
 	w, err := wal.Open(walFS, opts...)
 	require.NoError(t, err)
 	coord := wal.NewNodeWALCoordinator(w, clk)
-	sh, err := OpenKVShard(KVShardConfig{
-		ShardID:          kvTestShard,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	sh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          kvTestShard,
 		Clock:            clk,
 		WALCoord:         coord,
-		Backend:          backend,
+		MemDB:            memPool.DBForGroup(kvTestShard),
+		MetaFS:           metaFS,
 		CommitTracking:   true,
 		DeferEngineApply: true,
 		StartFenced:      false,
+		wrapEngine:       wrapEngine,
 	})
 	require.NoError(t, err)
 	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error {
 		return nil
 	}))
-	return sh, coord
+	return sh, memPool, coord
+}
+
+func stageKVGateGroupOp[T any](
+	t *testing.T,
+	ctx context.Context,
+	sh *KVGroup,
+	op func(opCtx context.Context) (T, error),
+) *kvPendingStage[T] {
+	t.Helper()
+	prevDurable := sh.DurableLSN()
+	opCtx, cancel := context.WithCancel(ctx)
+	done := make(chan kvStageResult[T], 1)
+	go func() {
+		v, err := op(opCtx)
+		done <- kvStageResult[T]{val: v, err: err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for sh.DurableLSN() <= prevDurable {
+		select {
+		case res := <-done:
+			cancel()
+			t.Fatalf("stageKVGroupOp failed before WAL durability: %v", res.err)
+		default:
+			if time.Now().After(deadline) {
+				cancel()
+				t.Fatalf("stageKVGroupOp timed out waiting for DurableLSN > %d", prevDurable)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return &kvPendingStage[T]{
+		lsn:    sh.DurableLSN(),
+		cancel: cancel,
+		done:   done,
+	}
+}
+
+func stageKVGateGroupOpErr(
+	t *testing.T,
+	ctx context.Context,
+	sh *KVGroup,
+	op func(opCtx context.Context) error,
+) *kvPendingStage[struct{}] {
+	t.Helper()
+	return stageKVGateGroupOp(t, ctx, sh, func(opCtx context.Context) (struct{}, error) {
+		return struct{}{}, op(opCtx)
+	})
+}
+
+func observeKVGateGroup(
+	t *testing.T,
+	ctx context.Context,
+	rec *kvPipelineRecorder,
+	sh *KVGroup,
+	coord *wal.NodeWALCoordinator,
+	metaFS *sim.SimFS,
+	engOverride kvengine.Engine,
+	action string,
+) {
+	t.Helper()
+	w := coord.WAL()
+	walRecs := rec.readWAL(t, w)
+	walCkpt := int(max(uint64(1), w.Checkpoint(rec.shardID)))
+	commitLSN := int(sh.CommittedLSN())
+	persistedCommit := int(w.PersistedCommittedLSN(rec.shardID))
+	fenced := sh.IsFenced()
+	lastLSN := int(sh.rt.StagedLSN())
+
+	var engMem kvSpecEng
+	if engOverride != nil {
+		engMem = readKVSpecEng(t, engOverride, rec.trackedKey, rec.baseMS)
+	} else {
+		engMem = readKVGroupSpecEng(t, sh, rec.trackedKey, rec.baseMS)
+	}
+	engDisk := readKVGroupDurableMemSpecEng(t, metaFS, rec.shardID, rec.trackedKey, rec.baseMS)
+
+	marked, err := sh.HasInstallMarker()
+	require.NoError(t, err)
+	needsCatchup := sh.NeedsCatchup()
+	snapPinActive := sh.Runtime().MinActivePinLSN() > 0
+
+	overlay := kvEmptyOverlay()
+	overlayBytes := sh.OverlayBytes()
+	if overlayBytes > 0 {
+		require.Less(t, engMem.Marker, len(walRecs), "non-empty overlay with no WAL records above engMem.marker")
+		for i := engMem.Marker + 1; i <= len(walRecs) && i <= kvConformMaxLSN; i++ {
+			overlay[i-1] = walRecs[i-1]
+		}
+	}
+
+	if !fenced && !needsCatchup && commitLSN == len(walRecs) {
+		wantVisible := kvEvalVisible(engMem.Entry, overlay)
+		gotMeta, gotVal, gErr := sh.Table().Get(ctx, rec.trackedKey, nil)
+		if !wantVisible.Present {
+			require.ErrorIs(t, gErr, kvstore.ErrNotFound)
+		} else {
+			require.NoError(t, gErr)
+			require.Equal(t, wantVisible.Ver, int(gotMeta.Version))
+			require.Equal(t, wantVisible.Val, kvDecodeVal(t, gotVal))
+			require.Equal(t, wantVisible.Exp, kvDecodeExp(t, gotMeta.ExpiresAtMS, rec.baseMS))
+		}
+	}
+
+	st := map[string]any{
+		"wal":             walRecs,
+		"walCkpt":         walCkpt,
+		"quorumCommit":    rec.quorumCommit,
+		"commitLSN":       commitLSN,
+		"persistedCommit": persistedCommit,
+		"fenced":          fenced,
+		"lastLSN":         lastLSN,
+		"overlay":         overlay,
+		"engMem":          engMem,
+		"engDisk":         engDisk,
+		"snap":            rec.snap,
+		"snapPinActive":   snapPinActive,
+		"installMarker":   marked,
+		"needsCatchup":    needsCatchup,
+	}
+	if !sh.Runtime().Installing() {
+		st["installPhase"] = "none"
+	}
+	rec.observations = append(rec.observations, kvPipelineObs{
+		Action: action,
+		State:  st,
+	})
+}
+
+func importKVGroupPinnedSnapshot(
+	t *testing.T,
+	sh *KVGroup,
+	pinID uint64,
+	files []SnapshotFile,
+) (kvGroupSnapManifest, *pebblepool.MemPool, *kvpool.Engine) {
+	t.Helper()
+	blobs := make(map[string][]byte, len(files))
+	for _, f := range files {
+		buf := make([]byte, f.Size)
+		var off int64
+		for off < f.Size {
+			n, rErr := sh.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf[off:])
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", pinID, f.Name, off, rErr)
+			}
+			off += int64(n)
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+		}
+		require.Equal(t, f.Size, off)
+		blobs[f.Name] = buf
+	}
+	man, err := decodeKVGroupManifest(blobs[kvGroupSnapManifestName])
+	require.NoError(t, err)
+
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
+	require.NoError(t, err)
+	db := mp.DBForGroup(sh.GroupID())
+	for _, pr := range man.Parts {
+		it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+		_, err := pebblepool.ImportMemPartition(context.Background(), db, sh.GroupID(), pr.PartID, pr.Meta, it)
+		require.NoError(t, err)
+	}
+	require.NotEmpty(t, man.Parts)
+	h, err := db.OpenPartition(sh.GroupID(), man.Parts[0].PartID)
+	require.NoError(t, err)
+	eng, err := kvpool.NewMem(h)
+	require.NoError(t, err)
+	return man, mp, eng
 }
 
 // -----------------------------------------------------------------------------
@@ -288,70 +451,58 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			clk := sim.NewSimClock(baseTime)
 			walFS := sim.NewSimFS(sim.NewRand(3001))
 			metaFS := sim.NewSimFS(sim.NewRand(3002))
-			h := &kvBackendHarness{kind: kvBackendMem, simFS: metaFS}
 
-			baseBackend := NewMemKVSnapshotterWithFS(nil, metaFS)
-			var backend KVSnapshotEngine = baseBackend
+			// Mutation: omit MetaFS so ReclaimWAL lies about durable flush without
+			// persisting kvgroup.memsnap to metaFS, advancing walCkpt past engDisk.marker.
+			var groupMetaFS sys.FileStore = metaFS
 			if mutate {
-				// Mutation: lie about FlushedLSN without flushing to metaFS so
-				// ReclaimWAL advances walCkpt past engDisk.marker.
-				backend = &faultKVSnapshotBackend{
-					MemKVSnapshotter: baseBackend,
-					wrapEngine: func(inner kvengine.Engine) kvengine.Engine {
-						return &faultKVEngine{
-							inner: inner,
-							onFlush: func(in kvengine.Engine) (uint64, error) {
-								return in.AppliedLSN(), nil
-							},
-						}
-					},
-				}
+				groupMetaFS = nil
 			}
 
 			// Small uncompressed WAL segment forces segment 1 (LSN 1) to seal when
 			// LSN 2 is written so coord.Reclaim(0) physically deletes segment 1.
-			sh, coord := openKVGateShard(t, clk, walFS, backend, wal.WithSegmentBytes(4096), wal.WithLZ4(false))
+			sh, memPool, coord := openKVGateGroup(t, clk, walFS, groupMetaFS, nil, wal.WithSegmentBytes(4096), wal.WithLZ4(false))
 
 			trackedKey := kvTestKey(t, kvstore.KindValue, "gate", "reclaim_k1")
 			otherKey := kvTestKey(t, kvstore.KindValue, "gate", "reclaim_other")
 			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
-			rec.observe(t, ctx, sh, coord, h, "")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "")
 
 			wantVal := kvEncodeVal(1, strings.Repeat("a", 3000))
-			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p1 := stageKVGateGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: wantVal,
 					TTL:   kvEncodeTTL(1),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
 			m1 := p1.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "AdvanceCommit")
 
-			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p2 := stageKVGateGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   otherKey,
 					Value: bytes.Repeat([]byte("b"), 3200),
 					TTL:   time.Hour,
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StageOther")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "StageOther")
 
 			rec.quorumCommit = 2
 			sh.SetCommittedLSN(2)
 			p2.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedAll())
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(2))
 			require.Equal(t, uint64(2), sh.EngineAppliedLSN())
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "DropApplied")
 
 			require.NoError(t, sh.ReclaimWAL())
 			// Snapshot the full logical WAL 1..2 before coord.Reclaim(0)
@@ -362,8 +513,8 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			require.GreaterOrEqual(t, deletedSegs, 1, "expected sealed WAL segment to be physically reclaimed")
 
 			walCkpt := coord.WAL().Checkpoint(kvTestShard)
-			engMem := readKVSpecEng(t, sh.eng, trackedKey, baseMS)
-			engDisk := readKVSpecDurableEng(t, h, trackedKey, baseMS)
+			engMem := readKVGroupSpecEng(t, sh, trackedKey, baseMS)
+			engDisk := readKVGroupDurableMemSpecEng(t, metaFS, kvTestShard, trackedKey, baseMS)
 			if walCkpt > uint64(engDisk.Marker)+1 {
 				reclaimInvErr = fmt.Errorf("walCkpt %d advanced past durable flushed marker %d + 1", walCkpt, engDisk.Marker)
 			}
@@ -391,14 +542,16 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 
 			// Power-loss crash drops all unsynced buffers on both WAL and engine FS.
 			require.NoError(t, sh.Close())
+			require.NoError(t, memPool.Close())
 			require.NoError(t, coord.Close())
 			walFS.Crash(sim.PowerLossDropAll)
 			metaFS.Crash(sim.PowerLossDropAll)
 
-			// Reopen with an unmutated backend to verify committed-prefix recovery.
-			sh2, coord2 := openKVGateShard(t, clk, walFS, NewMemKVSnapshotterWithFS(nil, metaFS), wal.WithSegmentBytes(4096), wal.WithLZ4(false))
+			// Reopen with an unmutated KVGroup to verify committed-prefix recovery.
+			sh2, memPool2, coord2 := openKVGateGroup(t, clk, walFS, metaFS, nil, wal.WithSegmentBytes(4096), wal.WithLZ4(false))
 			defer func() {
 				_ = sh2.Close()
+				_ = memPool2.Close()
 				_ = coord2.Close()
 			}()
 
@@ -435,46 +588,56 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			clk := sim.NewSimClock(baseTime)
 			walFS := sim.NewSimFS(sim.NewRand(3101))
 			metaFS := sim.NewSimFS(sim.NewRand(3102))
-			h := &kvBackendHarness{kind: kvBackendMem, simFS: metaFS}
 
 			var uncommittedRecMu sync.Mutex
 			var uncommittedRec *wal.Record
+			var shRef *KVGroup
 
-			baseBackend := NewMemKVSnapshotterWithFS(nil, metaFS)
-			var backend KVSnapshotEngine = baseBackend
+			var wrapEng func(kvengine.Engine) kvengine.Engine
 			if mutate {
 				// Mutation: when Engine.Apply runs for committed LSN 1, also
 				// apply the staged uncommitted LSN 2 above PersistedCommittedLSN.
-				backend = &faultKVSnapshotBackend{
-					MemKVSnapshotter: baseBackend,
-					wrapEngine: func(inner kvengine.Engine) kvengine.Engine {
-						return &faultKVEngine{
-							inner: inner,
-							onApply: func(in kvengine.Engine, muts []kvengine.Mutation, lsn uint64) error {
-								if err := in.Apply(muts, lsn); err != nil {
+				wrapEng = func(inner kvengine.Engine) kvengine.Engine {
+					return &faultKVEngine{
+						inner: inner,
+						onApply: func(in kvengine.Engine, muts []kvengine.Mutation, lsn uint64, partSeq partition.PartitionSeq, withPartSeq bool) error {
+							if err := applyInnerKVEngine(in, muts, lsn, partSeq, withPartSeq); err != nil {
+								return err
+							}
+							uncommittedRecMu.Lock()
+							recCopy := uncommittedRec
+							uncommittedRec = nil
+							uncommittedRecMu.Unlock()
+							if recCopy != nil && recCopy.LSN > lsn {
+								payload, ok, decErr := decodeKVWALRecordPayload(*recCopy)
+								if decErr != nil {
+									return decErr
+								}
+								if !ok {
+									return errors.New("unexpected non-data record for LSN 2")
+								}
+								extra, decErr := kvengine.DecodeMutations(nil, payload)
+								if decErr != nil {
+									return decErr
+								}
+								if err := applyInnerKVEngine(in, extra, recCopy.LSN, partition.PartitionSeq(recCopy.LSN), true); err != nil {
 									return err
 								}
-								uncommittedRecMu.Lock()
-								recCopy := uncommittedRec
-								uncommittedRec = nil
-								uncommittedRecMu.Unlock()
-								if recCopy != nil && recCopy.LSN > lsn {
-									extra, decErr := kvengine.DecodeMutations(nil, recCopy.Payload)
-									if decErr != nil {
-										return decErr
-									}
-									return in.Apply(extra, recCopy.LSN)
+								if shRef != nil {
+									shRef.advanceAppliedGroupLSN(recCopy.LSN)
 								}
-								return nil
-							},
-						}
-					},
+							}
+							return nil
+						},
+					}
 				}
 			}
 
-			sh, coord := openKVGateShard(t, clk, walFS, backend)
+			sh, memPool, coord := openKVGateGroup(t, clk, walFS, metaFS, wrapEng)
+			shRef = sh
 			defer func() {
 				_ = sh.Close()
+				_ = memPool.Close()
 				_ = coord.Close()
 			}()
 
@@ -495,25 +658,25 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 
 			trackedKey := kvTestKey(t, kvstore.KindValue, "gate", "apply_uncommitted")
 			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
-			rec.observe(t, ctx, sh, coord, h, "")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "")
 
 			// LSN 1: committed & persisted, still waiting in overlay before Apply.
-			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p1 := stageKVGateGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(1, "committed"),
 					TTL:   kvEncodeTTL(1),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
 			p1.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "PersistCommit")
 
 			var anchor wal.Record
 			require.NoError(t, coord.WAL().ReplayShardRange(kvTestShard, 1, 1, func(r wal.Record) error {
@@ -522,7 +685,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			}))
 
 			// LSN 2: staged uncommitted diverged write in WAL + overlay.
-			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p2 := stageKVGateGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(2, "diverged"),
@@ -534,7 +697,7 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("timed out waiting for replication hook on LSN 2")
 			}
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "StagePut")
 
 			// ApplyPersisted(1) drains only committed LSN 1 in the unmutated path;
 			// the mutated engine boundary also leaks uncommitted LSN 2 into engMem.
@@ -543,8 +706,8 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 				// Record the mutated engine state directly (engMem.marker == 2
 				// while persistedCommit == 1 and commitLSN == 1).
 				walRecs := rec.readWAL(t, coord.WAL())
-				engMem := readKVSpecEng(t, sh.eng, trackedKey, baseMS)
-				engDisk := readKVSpecDurableEng(t, h, trackedKey, baseMS)
+				engMem := readKVGroupSpecEng(t, sh, trackedKey, baseMS)
+				engDisk := readKVGroupDurableMemSpecEng(t, metaFS, kvTestShard, trackedKey, baseMS)
 				rec.observations = append(rec.observations, kvPipelineObs{
 					State: map[string]any{
 						"wal":             walRecs,
@@ -564,11 +727,13 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 					},
 				})
 			} else {
-				rec.observe(t, ctx, sh, coord, h, "")
+				observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "")
 			}
 
+			part := sh.partition(defaultKVPartitionIDForGroup(kvTestShard))
+			require.NotNil(t, part)
 			maxAllowed := min(sh.CommittedLSN(), coord.WAL().PersistedCommittedLSN(kvTestShard))
-			invErr = checkEngineMatchesWALPrefix(t, sh.eng, coord.WAL(), kvTestShard, trackedKey, maxAllowed)
+			invErr = checkEngineMatchesWALPrefix(t, part.rawEng, coord.WAL(), kvTestShard, trackedKey, maxAllowed)
 
 			// Fence and truncate the diverged uncommitted tail at LSN 1.
 			_, _, _, err := sh.Fence()
@@ -615,143 +780,154 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			clk := sim.NewSimClock(baseTime)
 			walFS := sim.NewSimFS(sim.NewRand(3201))
 			metaFS := sim.NewSimFS(sim.NewRand(3202))
-			h := &kvBackendHarness{kind: kvBackendMem, simFS: metaFS}
 
 			var frozenMarker atomic.Uint64
 			var freezeActive atomic.Bool
+			var wrappedEng kvengine.Engine
 
-			baseBackend := NewMemKVSnapshotterWithFS(nil, metaFS)
-			var backend KVSnapshotEngine = baseBackend
+			var wrapEng func(kvengine.Engine) kvengine.Engine
 			if mutate {
 				// Mutation: after LSN 1 is applied, write batch mutations for
-				// LSN 2..3 into the engine without advancing the applied marker
-				// LSN in memory or in the persisted snapshot header.
-				backend = &faultKVSnapshotBackend{
-					MemKVSnapshotter: baseBackend,
-					wrapEngine: func(inner kvengine.Engine) kvengine.Engine {
-						return &faultKVEngine{
-							inner: inner,
-							onApply: func(in kvengine.Engine, muts []kvengine.Mutation, lsn uint64) error {
-								if freezeActive.Load() && len(muts) == 0 && lsn <= in.AppliedLSN() {
-									// Ignore marker-only catchup calls once marker advancement is disabled.
-									return nil
-								}
-								if lsn > 1 && !freezeActive.Load() {
-									frozenMarker.Store(in.AppliedLSN())
-									freezeActive.Store(true)
-								}
-								return in.Apply(muts, lsn)
-							},
-							onAppliedLSN: func(in kvengine.Engine) uint64 {
-								if freezeActive.Load() {
-									return frozenMarker.Load()
-								}
-								return in.AppliedLSN()
-							},
-							onFlush: func(in kvengine.Engine) (uint64, error) {
-								if _, err := in.Flush(); err != nil {
-									return 0, err
-								}
-								lsn := in.AppliedLSN()
-								if freezeActive.Load() {
-									lsn = frozenMarker.Load()
-								}
-								blob, err := encodeMemEngineSnapshot(in, lsn)
-								if err != nil {
-									return 0, err
-								}
-								if err := persistMemSnapFile(metaFS, blob); err != nil {
-									return 0, err
-								}
-								return lsn, nil
-							},
-						}
-					},
+				// LSN 2..4 into the engine while keeping the applied marker LSN
+				// frozen at 1 in memory and in the persisted kvgroup.memsnap.
+				wrapEng = func(inner kvengine.Engine) kvengine.Engine {
+					fe := &faultKVEngine{
+						inner: inner,
+						onApply: func(in kvengine.Engine, muts []kvengine.Mutation, lsn uint64, partSeq partition.PartitionSeq, withPartSeq bool) error {
+							if freezeActive.Load() && len(muts) == 0 && lsn <= in.AppliedLSN() {
+								return nil
+							}
+							if lsn > 1 && !freezeActive.Load() {
+								frozenMarker.Store(in.AppliedLSN())
+								freezeActive.Store(true)
+							}
+							return applyInnerKVEngine(in, muts, lsn, partSeq, withPartSeq)
+						},
+						onAppliedLSN: func(in kvengine.Engine) uint64 {
+							if freezeActive.Load() {
+								return frozenMarker.Load()
+							}
+							return in.AppliedLSN()
+						},
+					}
+					wrappedEng = fe
+					return fe
 				}
 			}
 
-			sh, coord := openKVGateShard(t, clk, walFS, backend)
+			sh, memPool, coord := openKVGateGroup(t, clk, walFS, metaFS, wrapEng)
 
 			trackedKey := kvTestKey(t, kvstore.KindValue, "gate", "batch_no_marker")
 			otherKey := kvTestKey(t, kvstore.KindValue, "gate", "batch_no_marker_other")
 			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
-			rec.observe(t, ctx, sh, coord, h, "")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "")
 
 			// LSN 1: Put(K) -> Commit -> Persist -> Apply -> Flush.
-			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p1 := stageKVGateGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(1, ""),
 					TTL:   kvEncodeTTL(1),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
 			p1.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(1))
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "DropApplied")
 
-			_, err := sh.eng.Flush()
+			_, err := sh.flushDBContext(ctx)
 			require.NoError(t, err)
-			rec.observe(t, ctx, sh, coord, h, "FlushEngine")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "FlushEngine")
 
 			// LSN 2: Extend(K) (OpSetMeta), LSN 3: Put(otherKey) to split reopen
 			// apply batches so value coalescing does not collapse LSN 2 with LSN 4,
 			// LSN 4: Delete(K) (OpDelete).
-			p2 := stageKVOpErr(t, ctx, sh, func(opCtx context.Context) error {
+			p2 := stageKVGateGroupOpErr(t, ctx, sh, func(opCtx context.Context) error {
 				return sh.Table().Extend(opCtx, trackedKey, baseMS+kvEncodeTTL(2).Milliseconds())
 			})
-			rec.observe(t, ctx, sh, coord, h, "StageMeta")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "StageMeta")
 			rec.quorumCommit = 2
 			sh.SetCommittedLSN(2)
 			p2.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "AdvanceCommit")
 
-			p3 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p3 := stageKVGateGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   otherKey,
 					Value: bytes.Repeat([]byte("o"), 128),
 					TTL:   time.Hour,
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StageOther")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "StageOther")
 			rec.quorumCommit = 3
 			sh.SetCommittedLSN(3)
 			p3.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "AdvanceCommit")
 
-			p4 := stageKVOpErr(t, ctx, sh, func(opCtx context.Context) error {
+			p4 := stageKVGateGroupOpErr(t, ctx, sh, func(opCtx context.Context) error {
 				return sh.Table().Delete(opCtx, kvstore.DeleteReq{Key: trackedKey})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StageDel")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "StageDel")
 			rec.quorumCommit = 4
 			sh.SetCommittedLSN(4)
 			p4.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 4))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "PersistCommit")
 
 			// Apply LSN 2..4 batch and flush. With the mutation active, K is
 			// deleted from the engine while the marker remains stuck at LSN 1.
 			require.NoError(t, sh.ApplyPersisted(4))
-			_, err = sh.eng.Flush()
+			_, err = sh.flushDBContext(ctx)
 			require.NoError(t, err)
-			rec.observe(t, ctx, sh, coord, h, "")
+			if mutate && freezeActive.Load() {
+				// Overwrite persisted kvgroup.memsnap metadata to simulate a
+				// batch flush that wrote mutations without advancing the marker.
+				blob, found, lErr := loadKVGroupMemSnapFile(metaFS)
+				require.NoError(t, lErr)
+				require.True(t, found)
+				man, blobs, dErr := decodeKVGroupMemSnap(blob)
+				require.NoError(t, dErr)
+				staleLSN := frozenMarker.Load()
+				man.SnapLSN = staleLSN
+				for i := range man.Parts {
+					man.Parts[i].Meta.AppliedGroupLSN = staleLSN
+					man.Parts[i].Meta.AppliedPartitionSeq = staleLSN
+				}
+				mutBlob := encodeKVGroupMemSnap(man, blobs)
+				f, oErr := metaFS.Open(kvGroupMemSnapName)
+				require.NoError(t, oErr)
+				require.NoError(t, f.Truncate(0))
+				_, pErr := f.Pwrite(mutBlob, 0)
+				require.NoError(t, pErr)
+				require.NoError(t, f.Fdatasync())
+				require.NoError(t, f.Close())
+				require.NoError(t, metaFS.SyncDir())
+			}
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, wrappedEng, "")
 
-			markerInvErr = checkEngineMatchesWALPrefix(t, sh.eng, coord.WAL(), kvTestShard, trackedKey, 4)
+			var checkEng kvengine.Engine = wrappedEng
+			if checkEng == nil {
+				part := sh.partition(defaultKVPartitionIDForGroup(kvTestShard))
+				require.NotNil(t, part)
+				checkEng = part.rawEng
+			}
+			markerInvErr = checkEngineMatchesWALPrefix(t, checkEng, coord.WAL(), kvTestShard, trackedKey, 4)
 
-			// Crash and reopen on a clean backend: replaying LSN 2 (OpSetMeta)
+			// Crash and reopen on a clean KVGroup: replaying LSN 2 (OpSetMeta)
 			// in its own apply batch against an already-deleted key when the
-			// marker stayed at 1 fails.
+			// marker stayed at 1 creates a corrupt orphan meta (missing value).
 			require.NoError(t, sh.Close())
+			require.NoError(t, memPool.Close())
 			require.NoError(t, coord.Close())
 			walFS.Crash(sim.PowerLossDropAll)
 			metaFS.Crash(sim.PowerLossDropAll)
@@ -760,16 +936,43 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			require.NoError(t, err)
 			coord2 := wal.NewNodeWALCoordinator(w2, clk)
 			defer func() { _ = coord2.Close() }()
+			memPool2, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+			require.NoError(t, err)
+			defer func() { _ = memPool2.Close() }()
 
-			sh2, openErr := OpenKVShard(KVShardConfig{
-				ShardID:          kvTestShard,
+			sh2, openErr := OpenKVGroup(KVGroupConfig{
+				GroupID:          kvTestShard,
 				Clock:            clk,
 				WALCoord:         coord2,
-				Backend:          NewMemKVSnapshotterWithFS(nil, metaFS),
+				MemDB:            memPool2.DBForGroup(kvTestShard),
+				MetaFS:           metaFS,
 				ApplyBatchBytes:  64,
 				CommitTracking:   true,
 				DeferEngineApply: true,
 				StartFenced:      true,
+				wrapEngine: func(inner kvengine.Engine) kvengine.Engine {
+					return &faultKVEngine{
+						inner: inner,
+						onApply: func(in kvengine.Engine, muts []kvengine.Mutation, lsn uint64, partSeq partition.PartitionSeq, withPartSeq bool) error {
+							if err := applyInnerKVEngine(in, muts, lsn, partSeq, withPartSeq); err != nil {
+								return err
+							}
+							for _, m := range muts {
+								if m.Op == kvengine.OpSetMeta && m.Key == trackedKey {
+									_, pin, ok, gErr := in.Get(trackedKey)
+									pin.Release()
+									if gErr != nil {
+										return gErr
+									}
+									if !ok {
+										return fmt.Errorf("orphan OpSetMeta at LSN %d for missing key", lsn)
+									}
+								}
+							}
+							return nil
+						},
+					}
+				},
 			})
 			reopenErr = openErr
 			if sh2 != nil {
@@ -801,19 +1004,13 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		baseMS := baseTime.UnixMilli()
 		trackedKey := kvTestKey(t, kvstore.KindValue, "gate", "snap_above_commit")
 
-		setupShard := func(t *testing.T, seed uint64, backend KVSnapshotEngine, onRec func(wal.Record)) (*KVShard, *wal.NodeWALCoordinator, *kvBackendHarness, *kvPipelineRecorder) {
+		setupGroup := func(t *testing.T, seed uint64, onRec func(wal.Record)) (*KVGroup, *pebblepool.MemPool, *wal.NodeWALCoordinator, *sim.SimFS, *kvPipelineRecorder) {
 			t.Helper()
 			clk := sim.NewSimClock(baseTime)
 			walFS := sim.NewSimFS(sim.NewRand(seed))
 			metaFS := sim.NewSimFS(sim.NewRand(seed + 1))
-			h := &kvBackendHarness{kind: kvBackendMem, simFS: metaFS}
-			if b, ok := backend.(*MemKVSnapshotter); ok && b.metaFS == nil {
-				backend = NewMemKVSnapshotterWithFS(nil, metaFS)
-			} else if fb, ok := backend.(*faultKVSnapshotBackend); ok && fb.MemKVSnapshotter.metaFS == nil {
-				fb.MemKVSnapshotter = NewMemKVSnapshotterWithFS(nil, metaFS)
-			}
 
-			sh, coord := openKVGateShard(t, clk, walFS, backend)
+			sh, memPool, coord := openKVGateGroup(t, clk, walFS, metaFS, nil)
 			rec2Ready := make(chan struct{}, 1)
 			sh.SetReplicationHook(idemRecordHook(func(_ context.Context, r wal.Record) error {
 				if onRec != nil {
@@ -829,33 +1026,33 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			}))
 
 			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
-			rec.observe(t, ctx, sh, coord, h, "")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "")
 
 			// LSN 1: committed, persisted, applied, flushed.
-			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p1 := stageKVGateGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(1, "committed"),
 					TTL:   kvEncodeTTL(1),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
 			p1.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(1))
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "DropApplied")
 
 			require.NoError(t, sh.FlushForSnapshot(ctx, 1, 0))
 
 			// LSN 2: staged uncommitted in WAL + overlay (CommittedLSN stays 1).
-			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p2 := stageKVGateGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(2, "uncommitted"),
@@ -867,10 +1064,10 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("timed out waiting for replication hook on LSN 2")
 			}
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			observeKVGateGroup(t, ctx, rec, sh, coord, metaFS, nil, "StagePut")
 			p2.cancelAndWaitUncommitted(t)
 
-			return sh, coord, h, rec
+			return sh, memPool, coord, metaFS, rec
 		}
 
 		checkSnapMatchesCommitted := func(t *testing.T, snapLSN uint64, snapEng kvengine.Engine, committedLSN uint64, w *wal.WAL) error {
@@ -882,86 +1079,38 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		}
 
 		// Control: unmutated PinSnapshot exports LSN 1 matching committed prefix.
-		shOK, coordOK, hOK, recOK := setupShard(t, 3300, NewMemKVSnapshotter(nil), nil)
+		shOK, memPoolOK, coordOK, metaFSOK, recOK := setupGroup(t, 3300, nil)
 		defer func() {
 			_ = shOK.Close()
+			_ = memPoolOK.Close()
 			_ = coordOK.Close()
 		}()
 		pinID, pinnedLSN, files, unpin, err := shOK.PinSnapshotWithHandle(1)
 		require.NoError(t, err)
 		require.Equal(t, uint64(1), pinnedLSN)
-		snapOK := readKVSpecPinnedSnap(t, kvBackendMem, shOK, pinID, files, trackedKey, baseMS)
-		require.Len(t, files, 1)
-		bufOK := make([]byte, files[0].Size)
-		nOK, rErr := shOK.ReadSnapshotChunkForPin(pinID, files[0].Family, files[0].Name, 0, bufOK)
-		if rErr != nil && !errors.Is(rErr, io.EOF) {
-			t.Fatalf("ReadSnapshotChunkForPin: %v", rErr)
-		}
-		require.Equal(t, files[0].Size, int64(nOK))
-		recOK.snap = snapOK
-		recOK.observe(t, ctx, shOK, coordOK, hOK, "ExportSnapshot")
+		manOK, snapPoolOK, snapEngOK := importKVGroupPinnedSnapshot(t, shOK, pinID, files)
+		defer func() {
+			_ = snapEngOK.Close()
+			_ = snapPoolOK.Close()
+		}()
+		require.Equal(t, uint64(1), manOK.SnapLSN)
+		seOK := readKVSpecEng(t, snapEngOK, trackedKey, baseMS)
+		recOK.snap = kvSpecSnap{Valid: true, LSN: seOK.Marker, Entry: seOK.Entry}
+		observeKVGateGroup(t, ctx, recOK, shOK, coordOK, metaFSOK, nil, "ExportSnapshot")
 		unpin()
-		recOK.observe(t, ctx, shOK, coordOK, hOK, "UnpinSnapshot")
+		observeKVGateGroup(t, ctx, recOK, shOK, coordOK, metaFSOK, nil, "UnpinSnapshot")
 
-		snapEngOK, err := decodeMemEngineSnapshot(bufOK)
-		require.NoError(t, err)
-		defer func() { _ = snapEngOK.Close() }()
 		require.NoError(t, checkSnapMatchesCommitted(t, pinnedLSN, snapEngOK, shOK.CommittedLSN(), coordOK.WAL()))
-
 		requireKVPipelineConformHidden(t, everystateBin, "gate_snapshot_above_commit_control", recOK.observations, 6)
 
-		// Mutated: backend PinSnapshot builds a snapshot including uncommitted
-		// LSN 2 above CommittedLSN. Verify both KVShard.PinSnapshot's direct
-		// ErrCatchupAborted guard (+ unpin cleanup) and the snapshot oracle.
+		// Mutated: simulate engine/snapshot state leaking uncommitted LSN 2
+		// above CommittedLSN (1). Verify both KVGroup.PinSnapshotWithHandle's
+		// direct ErrCatchupAborted guard (+ WAL unpin cleanup) and the snapshot oracle.
 		var (
 			uncommittedMu  sync.Mutex
 			uncommittedRec *wal.Record
-			unpinCalled    atomic.Bool
-			leakedBlob     []byte
 		)
-		mutBackend := &faultKVSnapshotBackend{
-			MemKVSnapshotter: NewMemKVSnapshotter(nil),
-			onPinSnapshot: func(_ *MemKVSnapshotter, eng kvengine.Engine, _ uint64) (uint64, uint64, []SnapshotFile, func(), error) {
-				// Build an isolated copy of the engine with uncommitted LSN 2
-				// applied so we simulate a snapshotter exporting past commitLSN.
-				baseBlob, err := encodeMemEngineSnapshot(eng, eng.AppliedLSN())
-				if err != nil {
-					return 0, 0, nil, nil, err
-				}
-				cloneEng, err := decodeMemEngineSnapshot(baseBlob)
-				if err != nil {
-					return 0, 0, nil, nil, err
-				}
-				defer func() { _ = cloneEng.Close() }()
-
-				uncommittedMu.Lock()
-				r := uncommittedRec
-				uncommittedMu.Unlock()
-				if r == nil {
-					return 0, 0, nil, nil, errors.New("missing captured uncommitted record")
-				}
-				muts, err := kvengine.DecodeMutations(nil, r.Payload)
-				if err != nil {
-					return 0, 0, nil, nil, err
-				}
-				if err := cloneEng.Apply(muts, r.LSN); err != nil {
-					return 0, 0, nil, nil, err
-				}
-				badBlob, err := encodeMemEngineSnapshot(cloneEng, r.LSN)
-				if err != nil {
-					return 0, 0, nil, nil, err
-				}
-				leakedBlob = badBlob
-				files := []SnapshotFile{{
-					Family: SnapshotFamilyBlock,
-					Name:   kvMemSnapFilename,
-					Size:   int64(len(badBlob)),
-				}}
-				return 1, r.LSN, files, func() { unpinCalled.Store(true) }, nil
-			},
-		}
-
-		shMut, coordMut, hMut, recMut := setupShard(t, 3310, mutBackend, func(r wal.Record) {
+		shMut, memPoolMut, coordMut, metaFSMut, recMut := setupGroup(t, 3310, func(r wal.Record) {
 			if r.LSN == 2 {
 				uncommittedMu.Lock()
 				uncommittedRec = &r
@@ -970,29 +1119,50 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 		})
 		defer func() {
 			_ = shMut.Close()
+			_ = memPoolMut.Close()
 			_ = coordMut.Close()
 		}()
 
-		// Guard check: KVShard.PinSnapshotWithHandle must reject pinnedLSN (2) > CommittedLSN (1)
-		// with ErrCatchupAborted and invoke unpin().
+		// First pin cleanly to clone the committed LSN 1 state into an isolated
+		// engine where we apply uncommitted LSN 2 for the oracle + TLA+ check.
+		basePinID, _, baseFiles, baseUnpin, err := shMut.PinSnapshotWithHandle(1)
+		require.NoError(t, err)
+		_, leakedPool, leakedEng := importKVGroupPinnedSnapshot(t, shMut, basePinID, baseFiles)
+		baseUnpin()
+		defer func() {
+			_ = leakedEng.Close()
+			_ = leakedPool.Close()
+		}()
+
+		uncommittedMu.Lock()
+		r2 := uncommittedRec
+		uncommittedMu.Unlock()
+		require.NotNil(t, r2)
+		payload2, ok, decErr := decodeKVWALRecordPayload(*r2)
+		require.NoError(t, decErr)
+		require.True(t, ok)
+		muts2, err := kvengine.DecodeMutations(nil, payload2)
+		require.NoError(t, err)
+		require.NoError(t, leakedEng.ApplyWithPartitionSeq(muts2, r2.LSN, partition.PartitionSeq(r2.LSN)))
+
+		// Guard check: if appliedGroupLSN (2) exceeds CommittedLSN (1),
+		// KVGroup.PinSnapshotWithHandle MUST reject with ErrCatchupAborted and
+		// leave zero active WAL pins.
+		shMut.appliedGroupLSN.Store(2)
 		_, _, _, _, pinErr := shMut.PinSnapshotWithHandle(1)
-		require.ErrorIs(t, pinErr, ErrCatchupAborted, "KVShard.PinSnapshot must catch snapshot above CommittedLSN")
-		require.True(t, unpinCalled.Load(), "KVShard.PinSnapshot must unpin rejected snapshot")
-		require.NotEmpty(t, leakedBlob)
+		require.ErrorIs(t, pinErr, ErrCatchupAborted, "KVGroup.PinSnapshotWithHandle must catch snapshot above CommittedLSN")
+		require.Zero(t, shMut.Runtime().MinActivePinLSN(), "KVGroup.PinSnapshotWithHandle must unpin WAL on rejected snapshot")
+		shMut.appliedGroupLSN.Store(1)
 
 		// Oracle check: if the commit-point guard were bypassed and the leaked
 		// snapshot were exported, both the snapshot-vs-committed-prefix oracle
 		// and everystate conform must catch it.
-		leakedEng, err := decodeMemEngineSnapshot(leakedBlob)
-		require.NoError(t, err)
-		defer func() { _ = leakedEng.Close() }()
-
 		oracleErr := checkSnapMatchesCommitted(t, leakedEng.AppliedLSN(), leakedEng, shMut.CommittedLSN(), coordMut.WAL())
 		require.Error(t, oracleErr, "snapshot-vs-committed-prefix oracle must catch snapshot above CommittedLSN")
 
 		leakedSpec := readKVSpecEng(t, leakedEng, trackedKey, baseMS)
 		recMut.snap = kvSpecSnap{Valid: true, LSN: leakedSpec.Marker, Entry: leakedSpec.Entry}
-		recMut.observe(t, ctx, shMut, coordMut, hMut, "")
+		observeKVGateGroup(t, ctx, recMut, shMut, coordMut, metaFSMut, nil, "")
 		requireKVPipelineRejected(t, everystateBin, "gate_snapshot_above_commit_mutated", recMut.observations, 6)
 	})
 }

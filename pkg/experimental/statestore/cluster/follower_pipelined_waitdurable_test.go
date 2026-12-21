@@ -10,6 +10,8 @@ import (
 	"time"
 
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -110,17 +112,28 @@ func makeKVReplBatch(shardID uint32, term uint64, startLSN uint64, prevHash uint
 	recs := make([]wal.Record, count)
 	h := prevHash
 	val := makeDeterministicVal(valSize, byte(term))
+	partID := defaultKVPartitionIDForGroup(shardID)
 	for i := 0; i < count; i++ {
 		lsn := startLSN + uint64(i)
 		k := makeKVTestKey("ns", fmt.Sprintf("k-%d-%d", term, lsn))
-		payload := kvengine.AppendMutation(nil, kvengine.Mutation{
+		mutPayload := kvengine.AppendMutation(nil, kvengine.Mutation{
 			Op:    kvengine.OpPut,
 			Key:   k,
 			Value: val,
 		})
-		h = wal.NextPrefixHash(h, term, lsn, wal.RecKVOp, payload)
+		payload, err := partition.EncodeEnvelope(partition.MutationEnvelope{
+			PartitionID:    partID,
+			OwnershipEpoch: 1,
+			FirstSeq:       partition.PartitionSeq(lsn),
+			BatchCount:     1,
+			Payload:        mutPayload,
+		})
+		if err != nil {
+			panic(err)
+		}
+		h = wal.NextPrefixHash(h, term, lsn, wal.RecPartitionBatch, payload)
 		recs[i] = wal.Record{
-			Type:       wal.RecKVOp,
+			Type:       wal.RecPartitionBatch,
 			ShardID:    shardID,
 			Term:       term,
 			LSN:        lsn,
@@ -140,7 +153,7 @@ func makeKVReplBatch(shardID uint32, term uint64, startLSN uint64, prevHash uint
 	}, h
 }
 
-func openGatedKVFollower(t testing.TB, shardID uint32, overlayBytes int64) (*Follower, *KVShard, *wal.WAL, *followerSyncGateFS) {
+func openGatedKVFollower(t testing.TB, shardID uint32, overlayBytes int64) (*Follower, *KVGroup, *wal.WAL, *followerSyncGateFS) {
 	t.Helper()
 	clk := sys.NewRealClock()
 	gateFS := newFollowerSyncGateFS(sim.NewSimFS(sim.NewRand(uint64(shardID) + 7701)))
@@ -151,12 +164,14 @@ func openGatedKVFollower(t testing.TB, shardID uint32, overlayBytes int64) (*Fol
 	)
 	require.NoError(t, err)
 	coord := wal.NewNodeWALCoordinator(w, clk)
-	sh, err := OpenKVShard(KVShardConfig{
-		ShardID:          shardID,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	sh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          shardID,
 		Clock:            clk,
 		WALCoord:         coord,
 		WAL:              w,
-		Backend:          NewMemKVSnapshotter(nil),
+		MemDB:            memPool.DBForGroup(shardID),
 		OverlayBytes:     overlayBytes,
 		CommitTracking:   true,
 		DeferEngineApply: true,
@@ -166,12 +181,13 @@ func openGatedKVFollower(t testing.TB, shardID uint32, overlayBytes int64) (*Fol
 
 	f := NewFollower(shardID, sh, clk)
 	f.SetWAL(w)
-	require.NotNil(t, f.stagedStore, "KVShard must implement stagedFollowerStore")
+	require.NotNil(t, f.stagedStore, "KVGroup must implement stagedFollowerStore")
 
 	t.Cleanup(func() {
 		if !sh.Runtime().Closed() {
 			_ = sh.Close()
 		}
+		_ = memPool.Close()
 		_ = w.Close()
 	})
 	return f, sh, w, gateFS
@@ -180,7 +196,7 @@ func openGatedKVFollower(t testing.TB, shardID uint32, overlayBytes int64) (*Fol
 func TestAllProductionShardKindsImplementStagedFollowerStore(t *testing.T) {
 	var (
 		_ stagedFollowerStore = (*QueueShard)(nil)
-		_ stagedFollowerStore = (*KVShard)(nil)
+		_ stagedFollowerStore = (*KVGroup)(nil)
 		_ stagedFollowerStore = (*IdemStore)(nil)
 		_ stagedFollowerStore = (*engine.Engine)(nil)
 	)
@@ -782,7 +798,7 @@ func TestFollowerPipelinedWaitDurableCloseDuringInFlight(t *testing.T) {
 }
 
 type reverseCompleteHookStore struct {
-	*KVShard
+	*KVGroup
 	pauseFirstEnter   chan struct{}
 	pauseFirstRelease chan struct{}
 	calls             atomic.Int32
@@ -793,7 +809,7 @@ func (s *reverseCompleteHookStore) CompleteReplicatedWithCommit(stage shard.Repl
 		close(s.pauseFirstEnter)
 		<-s.pauseFirstRelease
 	}
-	return s.KVShard.CompleteReplicatedWithCommit(stage, leaderCommittedLSN)
+	return s.KVGroup.CompleteReplicatedWithCommit(stage, leaderCommittedLSN)
 }
 
 func TestFollowerPipelinedWaitDurableReversePhase4Completion(t *testing.T) {
@@ -802,12 +818,14 @@ func TestFollowerPipelinedWaitDurableReversePhase4Completion(t *testing.T) {
 	w, err := wal.Open(gateFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(32<<20))
 	require.NoError(t, err)
 	coord := wal.NewNodeWALCoordinator(w, clk)
-	sh, err := OpenKVShard(KVShardConfig{
-		ShardID:          25,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	sh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          25,
 		Clock:            clk,
 		WALCoord:         coord,
 		WAL:              w,
-		Backend:          NewMemKVSnapshotter(nil),
+		MemDB:            memPool.DBForGroup(25),
 		OverlayBytes:     8 << 20,
 		CommitTracking:   true,
 		DeferEngineApply: true,
@@ -816,11 +834,12 @@ func TestFollowerPipelinedWaitDurableReversePhase4Completion(t *testing.T) {
 	sh.UnfenceFollower(1)
 	t.Cleanup(func() {
 		_ = sh.Close()
+		_ = memPool.Close()
 		_ = w.Close()
 	})
 
 	hook := &reverseCompleteHookStore{
-		KVShard:           sh,
+		KVGroup:           sh,
 		pauseFirstEnter:   make(chan struct{}),
 		pauseFirstRelease: make(chan struct{}),
 	}
@@ -859,11 +878,11 @@ func TestFollowerPipelinedWaitDurableReversePhase4Completion(t *testing.T) {
 	f.mu.Unlock()
 }
 
-// legacyFollowerStoreAdapter wraps *KVShard exposing only followerStore (hiding
+// legacyFollowerStoreAdapter wraps *KVGroup exposing only followerStore (hiding
 // stagedFollowerStore) so benchmarks can compare off-mutex WaitDurable vs the
 // legacy held-mutex path on identical hardware and WAL configuration.
 type legacyFollowerStoreAdapter struct {
-	inner *KVShard
+	inner *KVGroup
 }
 
 func (a legacyFollowerStoreAdapter) ApplyReplicated(recs []wal.Record) error {
@@ -902,12 +921,14 @@ func BenchmarkFollowerHandleBatchPipelinedWaitDurable(b *testing.B) {
 		)
 		require.NoError(b, err)
 		coord := wal.NewNodeWALCoordinator(w, clk)
-		sh, err := OpenKVShard(KVShardConfig{
-			ShardID:          31,
+		memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(b, err)
+		sh, err := OpenKVGroup(KVGroupConfig{
+			GroupID:          31,
 			Clock:            clk,
 			WALCoord:         coord,
 			WAL:              w,
-			Backend:          NewMemKVSnapshotter(nil),
+			MemDB:            memPool.DBForGroup(31),
 			OverlayBytes:     64 << 20,
 			CommitTracking:   true,
 			DeferEngineApply: true,
@@ -916,6 +937,7 @@ func BenchmarkFollowerHandleBatchPipelinedWaitDurable(b *testing.B) {
 		sh.UnfenceFollower(1)
 		b.Cleanup(func() {
 			_ = sh.Close()
+			_ = memPool.Close()
 			_ = w.Close()
 		})
 
@@ -1011,7 +1033,7 @@ func TestFollowerRunExclusiveDrainsInFlightAndBlocksNewBatches(t *testing.T) {
 }
 
 type fencedBeforeCompleteHookStore struct {
-	*KVShard
+	*KVGroup
 	enterComplete   chan struct{}
 	releaseComplete chan struct{}
 	once            sync.Once
@@ -1022,7 +1044,7 @@ func (s *fencedBeforeCompleteHookStore) CompleteReplicatedWithCommit(stage shard
 		close(s.enterComplete)
 		<-s.releaseComplete
 	})
-	return s.KVShard.CompleteReplicatedWithCommit(stage, leaderCommittedLSN)
+	return s.KVGroup.CompleteReplicatedWithCommit(stage, leaderCommittedLSN)
 }
 
 func TestFollowerPipelinedWaitDurablePromotionFencedDoesNotLatchDivergence(t *testing.T) {
@@ -1031,12 +1053,14 @@ func TestFollowerPipelinedWaitDurablePromotionFencedDoesNotLatchDivergence(t *te
 	w, err := wal.Open(gateFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(32<<20))
 	require.NoError(t, err)
 	coord := wal.NewNodeWALCoordinator(w, clk)
-	sh, err := OpenKVShard(KVShardConfig{
-		ShardID:          33,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	sh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          33,
 		Clock:            clk,
 		WALCoord:         coord,
 		WAL:              w,
-		Backend:          NewMemKVSnapshotter(nil),
+		MemDB:            memPool.DBForGroup(33),
 		OverlayBytes:     8 << 20,
 		CommitTracking:   true,
 		DeferEngineApply: true,
@@ -1045,11 +1069,12 @@ func TestFollowerPipelinedWaitDurablePromotionFencedDoesNotLatchDivergence(t *te
 	sh.UnfenceFollower(1)
 	t.Cleanup(func() {
 		_ = sh.Close()
+		_ = memPool.Close()
 		_ = w.Close()
 	})
 
 	hook := &fencedBeforeCompleteHookStore{
-		KVShard:         sh,
+		KVGroup:         sh,
 		enterComplete:   make(chan struct{}),
 		releaseComplete: make(chan struct{}),
 	}
@@ -1074,7 +1099,7 @@ func TestFollowerPipelinedWaitDurablePromotionFencedDoesNotLatchDivergence(t *te
 }
 
 type divergingSiblingHookStore struct {
-	*KVShard
+	*KVGroup
 	b1Enter   chan struct{}
 	b1Release chan struct{}
 	calls     atomic.Int32
@@ -1084,7 +1109,7 @@ func (s *divergingSiblingHookStore) CompleteReplicatedWithCommit(stage shard.Rep
 	c := s.calls.Add(1)
 	if c == 1 {
 		// B1 succeeds CompleteReplicatedWithCommit, then pauses before returning to Phase 4.
-		err := s.KVShard.CompleteReplicatedWithCommit(stage, leaderCommittedLSN)
+		err := s.KVGroup.CompleteReplicatedWithCommit(stage, leaderCommittedLSN)
 		close(s.b1Enter)
 		<-s.b1Release
 		return err
@@ -1099,12 +1124,14 @@ func TestFollowerPipelinedWaitDurableSurvivingSiblingRejectsOnApplyDiverged(t *t
 	w, err := wal.Open(gateFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(32<<20))
 	require.NoError(t, err)
 	coord := wal.NewNodeWALCoordinator(w, clk)
-	sh, err := OpenKVShard(KVShardConfig{
-		ShardID:          34,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	sh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          34,
 		Clock:            clk,
 		WALCoord:         coord,
 		WAL:              w,
-		Backend:          NewMemKVSnapshotter(nil),
+		MemDB:            memPool.DBForGroup(34),
 		OverlayBytes:     8 << 20,
 		CommitTracking:   true,
 		DeferEngineApply: true,
@@ -1113,11 +1140,12 @@ func TestFollowerPipelinedWaitDurableSurvivingSiblingRejectsOnApplyDiverged(t *t
 	sh.UnfenceFollower(1)
 	t.Cleanup(func() {
 		_ = sh.Close()
+		_ = memPool.Close()
 		_ = w.Close()
 	})
 
 	hook := &divergingSiblingHookStore{
-		KVShard:   sh,
+		KVGroup:   sh,
 		b1Enter:   make(chan struct{}),
 		b1Release: make(chan struct{}),
 	}
@@ -1229,7 +1257,7 @@ func TestFollowerStaleTermAndAbortedBarrierDoNotCorruptLeaderCommittedLSN(t *tes
 }
 
 type panicWaitHookStore struct {
-	*KVShard
+	*KVGroup
 	panicOnce sync.Once
 	failErr   error
 }
@@ -1245,7 +1273,7 @@ func (s *panicWaitHookStore) WaitReplicatedDurable(stage shard.ReplicatedStage) 
 	if didPanic {
 		panic("simulated WaitReplicatedDurable panic")
 	}
-	return s.KVShard.WaitReplicatedDurable(stage)
+	return s.KVGroup.WaitReplicatedDurable(stage)
 }
 
 func TestFollowerPipelinedWaitDurablePanicReleasesInFlightSlot(t *testing.T) {
@@ -1254,12 +1282,14 @@ func TestFollowerPipelinedWaitDurablePanicReleasesInFlightSlot(t *testing.T) {
 	w, err := wal.Open(gateFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(32<<20))
 	require.NoError(t, err)
 	coord := wal.NewNodeWALCoordinator(w, clk)
-	sh, err := OpenKVShard(KVShardConfig{
-		ShardID:          37,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	sh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          37,
 		Clock:            clk,
 		WALCoord:         coord,
 		WAL:              w,
-		Backend:          NewMemKVSnapshotter(nil),
+		MemDB:            memPool.DBForGroup(37),
 		OverlayBytes:     8 << 20,
 		CommitTracking:   true,
 		DeferEngineApply: true,
@@ -1268,10 +1298,11 @@ func TestFollowerPipelinedWaitDurablePanicReleasesInFlightSlot(t *testing.T) {
 	sh.UnfenceFollower(1)
 	t.Cleanup(func() {
 		_ = sh.Close()
+		_ = memPool.Close()
 		_ = w.Close()
 	})
 
-	hook := &panicWaitHookStore{KVShard: sh}
+	hook := &panicWaitHookStore{KVGroup: sh}
 	f := NewFollower(37, hook, clk)
 	f.SetWAL(w)
 
@@ -1305,12 +1336,14 @@ func TestFollowerReorderWaiterWakesImmediatelyOnSoleInFlightClosedErr(t *testing
 	w, err := wal.Open(gateFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(32<<20))
 	require.NoError(t, err)
 	coord := wal.NewNodeWALCoordinator(w, clk)
-	sh, err := OpenKVShard(KVShardConfig{
-		ShardID:          38,
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	sh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          38,
 		Clock:            clk,
 		WALCoord:         coord,
 		WAL:              w,
-		Backend:          NewMemKVSnapshotter(nil),
+		MemDB:            memPool.DBForGroup(38),
 		OverlayBytes:     8 << 20,
 		CommitTracking:   true,
 		DeferEngineApply: true,
@@ -1319,6 +1352,7 @@ func TestFollowerReorderWaiterWakesImmediatelyOnSoleInFlightClosedErr(t *testing
 	sh.UnfenceFollower(1)
 	t.Cleanup(func() {
 		_ = sh.Close()
+		_ = memPool.Close()
 		_ = w.Close()
 	})
 
@@ -1326,7 +1360,7 @@ func TestFollowerReorderWaiterWakesImmediatelyOnSoleInFlightClosedErr(t *testing
 	waitEntered := make(chan struct{})
 	waitRelease := make(chan struct{})
 	hook := &closedWaitHookStore{
-		KVShard:     sh,
+		KVGroup:     sh,
 		waitEntered: waitEntered,
 		waitRelease: waitRelease,
 	}
@@ -1362,7 +1396,7 @@ func TestFollowerReorderWaiterWakesImmediatelyOnSoleInFlightClosedErr(t *testing
 }
 
 type closedWaitHookStore struct {
-	*KVShard
+	*KVGroup
 	waitEntered chan struct{}
 	waitRelease chan struct{}
 	once        sync.Once
@@ -1378,7 +1412,7 @@ func (s *closedWaitHookStore) WaitReplicatedDurable(stage shard.ReplicatedStage)
 	if closed {
 		return wal.ErrWALClosed
 	}
-	return s.KVShard.WaitReplicatedDurable(stage)
+	return s.KVGroup.WaitReplicatedDurable(stage)
 }
 
 func TestFollowerPipelinedWaitDurableWrongTermAckRejectedAfterMembershipAdvance(t *testing.T) {

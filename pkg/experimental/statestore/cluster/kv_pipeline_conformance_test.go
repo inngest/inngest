@@ -12,15 +12,22 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpool"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
 )
@@ -536,7 +543,6 @@ func runKVPipelineConform(t *testing.T, everystateBin, tracePath string) (string
 	cmd := exec.Command(
 		everystateBin,
 		"conform",
-		"-stutter",
 		"-hidden", fmt.Sprint(kvConformHiddenSteps),
 		"-config", filepath.Join(specDir, "KVPipeline_Conformance.cfg"),
 		"-trace", tracePath,
@@ -556,6 +562,569 @@ func requireKVPipelineConform(t *testing.T, everystateBin, name string, obs []kv
 			err, out, tracePath, string(traceBytes))
 	}
 	t.Logf("%s (%d observations): %s", name, len(obs), strings.TrimSpace(out))
+}
+
+// =============================================================================
+// KVGroup Conformance Harness (OpenKVGroup / pebblepool / MemPool)
+// =============================================================================
+
+type kvGroupConformHarness struct {
+	kind      kvBackendKind
+	groupID   uint32
+	clk       sys.Clock
+	metaFS    *sim.SimFS
+	pebbleFS  *vfs.MemFS
+	pebbleDir string
+	snapDir   string
+	pool      *pebblepool.Pool
+	memPool   *pebblepool.MemPool
+}
+
+func newKVGroupConformHarness(t *testing.T, kind kvBackendKind, groupID uint32, clk sys.Clock, seed uint64) *kvGroupConformHarness {
+	t.Helper()
+	h := &kvGroupConformHarness{
+		kind:      kind,
+		groupID:   groupID,
+		clk:       clk,
+		pebbleDir: "kvpool",
+		snapDir:   fmt.Sprintf("shard-%d/kv", groupID),
+	}
+	switch kind {
+	case kvBackendMem:
+		h.metaFS = sim.NewSimFS(sim.NewRand(seed))
+	case kvBackendPebble:
+		h.pebbleFS = vfs.NewCrashableMem()
+	default:
+		t.Fatalf("unknown kv backend kind %q", kind)
+	}
+	return h
+}
+
+func (h *kvGroupConformHarness) openPool(t *testing.T, pfsOverride vfs.FS) (*pebblepool.DB, *pebblepool.MemDB) {
+	t.Helper()
+	switch h.kind {
+	case kvBackendMem:
+		if h.memPool != nil {
+			_ = h.memPool.Close()
+			h.memPool = nil
+		}
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, h.clk)
+		require.NoError(t, err)
+		h.memPool = mp
+		return nil, mp.DBForGroup(h.groupID)
+	case kvBackendPebble:
+		if h.pool != nil {
+			_ = h.pool.Close()
+			h.pool = nil
+		}
+		pfs := pfsOverride
+		if pfs == nil {
+			pfs = h.pebbleFS
+		}
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           h.pebbleDir,
+			FS:            pfs,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        1,
+			MemTableBytes: 256 << 10,
+			Clock:         h.clk,
+		})
+		require.NoError(t, err)
+		h.pool = pool
+		return pool.DBForGroup(h.groupID), nil
+	default:
+		t.Fatalf("unknown kv backend kind %q", h.kind)
+		return nil, nil
+	}
+}
+
+func (h *kvGroupConformHarness) closePool() error {
+	var err error
+	if h.pool != nil {
+		err = h.pool.Close()
+		h.pool = nil
+	}
+	if h.memPool != nil {
+		if mErr := h.memPool.Close(); err == nil {
+			err = mErr
+		}
+		h.memPool = nil
+	}
+	return err
+}
+
+func closeKVGroupAndHarness(t *testing.T, g *KVGroup, coord *wal.NodeWALCoordinator, h *kvGroupConformHarness) {
+	t.Helper()
+	if g != nil {
+		_ = g.Close()
+	}
+	if h != nil {
+		_ = h.closePool()
+	}
+	if coord != nil {
+		_ = coord.Close()
+	}
+}
+
+func openKVTestGroup(
+	t *testing.T,
+	clk *sim.SimClock,
+	walFS *sim.SimFS,
+	h *kvGroupConformHarness,
+	mutateCfg func(*KVGroupConfig),
+) (*KVGroup, *wal.NodeWALCoordinator) {
+	t.Helper()
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	pdb, mdb := h.openPool(t, nil)
+	cfg := KVGroupConfig{
+		GroupID:     h.groupID,
+		NodeID:      "n1",
+		Clock:       clk,
+		WALCoord:    coord,
+		WAL:         w,
+		PebbleDB:    pdb,
+		MemDB:       mdb,
+		PebbleFS:    h.pebbleFS,
+		SnapshotDir: h.snapDir,
+		MetaFS:      h.metaFS,
+	}
+	if mutateCfg != nil {
+		mutateCfg(&cfg)
+	}
+	g, err := OpenKVGroup(cfg)
+	require.NoError(t, err)
+	return g, coord
+}
+
+func openKVConformGroup(
+	t *testing.T,
+	clk *sim.SimClock,
+	walFS *sim.SimFS,
+	h *kvGroupConformHarness,
+	startFenced bool,
+	traceSink func(TraceEvent),
+) (*KVGroup, *wal.NodeWALCoordinator) {
+	t.Helper()
+	g, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
+		c.CommitTracking = true
+		c.DeferEngineApply = true
+		c.StartFenced = startFenced
+		c.TraceSink = traceSink
+	})
+	// Install a no-op replication hook without auto-committing so primary
+	// Table writes stage into the WAL and overlay and then wait in
+	// Runtime.Finish until the test drives AdvanceCommit (or Fence/cancel),
+	// letting the test observe Stage, AdvanceCommit, PersistCommit,
+	// ApplyPersisted, Flush, and ReclaimWAL as distinct steps.
+	g.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error {
+		return nil
+	}))
+	return g, coord
+}
+
+type kvGroupTraceCounter struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func newKVGroupTraceCounter() *kvGroupTraceCounter {
+	return &kvGroupTraceCounter{counts: make(map[string]int)}
+}
+
+func (c *kvGroupTraceCounter) sink(ev TraceEvent) {
+	if !strings.HasPrefix(ev.Action, "KV.") {
+		return
+	}
+	c.mu.Lock()
+	c.counts[ev.Action]++
+	c.mu.Unlock()
+}
+
+func (c *kvGroupTraceCounter) count(action string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[action]
+}
+
+func readKVGroupConformDurableEng(t *testing.T, h *kvGroupConformHarness, trackedKey kvstore.Key, baseMS int64) kvSpecEng {
+	t.Helper()
+	switch h.kind {
+	case kvBackendMem:
+		return readKVGroupDurableMemSpecEng(t, h.metaFS, h.groupID, trackedKey, baseMS)
+	case kvBackendPebble:
+		cloneFS := h.pebbleFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+		names, err := cloneFS.List(h.pebbleDir)
+		if errors.Is(err, os.ErrNotExist) || len(names) == 0 {
+			return kvEmptyEng()
+		}
+		require.NoError(t, err)
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           h.pebbleDir,
+			FS:            cloneFS,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        1,
+			MemTableBytes: 256 << 10,
+			Clock:         h.clk,
+		})
+		require.NoError(t, err)
+		defer func() { _ = pool.Close() }()
+		db := pool.DBForGroup(h.groupID)
+		gm, hasGM, err := db.ReadGroupMeta(h.groupID)
+		require.NoError(t, err)
+		var marker int
+		if hasGM {
+			marker = int(gm.AppliedGroupLSN)
+		}
+		res := kvSpecEng{Marker: marker}
+		entries, err := db.ListPartitions(h.groupID)
+		require.NoError(t, err)
+		for _, ent := range entries {
+			ph, err := db.OpenPartition(h.groupID, ent.PartitionID)
+			require.NoError(t, err)
+			eng, err := kvpool.New(ph)
+			require.NoError(t, err)
+			st := readKVSpecEng(t, eng, trackedKey, baseMS)
+			_ = eng.Close()
+			if st.Marker > res.Marker {
+				res.Marker = st.Marker
+			}
+			if st.Entry.Present {
+				res.Entry = st.Entry
+				break
+			}
+		}
+		return res
+	default:
+		t.Fatalf("unknown backend kind %q", h.kind)
+		return kvEmptyEng()
+	}
+}
+
+func readKVGroupConformPinnedSnap(
+	t *testing.T,
+	g *KVGroup,
+	pinID uint64,
+	files []SnapshotFile,
+	trackedKey kvstore.Key,
+	baseMS int64,
+) kvSpecSnap {
+	t.Helper()
+	blobs := make(map[string][]byte, len(files))
+	for _, f := range files {
+		buf := make([]byte, f.Size)
+		var off int64
+		for off < f.Size {
+			n, err := g.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf[off:])
+			if err != nil && !errors.Is(err, io.EOF) {
+				t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", pinID, f.Name, off, err)
+			}
+			off += int64(n)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+		}
+		require.Equal(t, f.Size, off)
+		blobs[f.Name] = buf
+	}
+	manBlob, ok := blobs[kvGroupSnapManifestName]
+	require.True(t, ok, "missing %s in pinned KVGroup snapshot", kvGroupSnapManifestName)
+	man, err := decodeKVGroupManifest(manBlob)
+	require.NoError(t, err)
+
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
+	require.NoError(t, err)
+	defer func() { _ = mp.Close() }()
+	db := mp.DBForGroup(g.GroupID())
+	for _, pr := range man.Parts {
+		it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+		_, err := pebblepool.ImportMemPartition(context.Background(), db, g.GroupID(), pr.PartID, pr.Meta, it)
+		require.NoError(t, err)
+	}
+	var entry kvSpecEntry
+	for _, pr := range man.Parts {
+		ph, err := db.OpenPartition(g.GroupID(), pr.PartID)
+		require.NoError(t, err)
+		eng, err := kvpool.NewMem(ph)
+		require.NoError(t, err)
+		st := readKVSpecEng(t, eng, trackedKey, baseMS)
+		_ = eng.Close()
+		if st.Entry.Present {
+			entry = st.Entry
+			break
+		}
+	}
+	return kvSpecSnap{Valid: true, LSN: int(man.SnapLSN), Entry: entry}
+}
+
+func (r *kvPipelineRecorder) observeGroup(
+	t *testing.T,
+	ctx context.Context,
+	g *KVGroup,
+	coord *wal.NodeWALCoordinator,
+	h *kvGroupConformHarness,
+	action string,
+) {
+	t.Helper()
+	w := coord.WAL()
+	walRecs := r.readWAL(t, w)
+	walCkpt := int(max(uint64(1), w.Checkpoint(r.shardID)))
+	commitLSN := int(g.CommittedLSN())
+	persistedCommit := int(w.PersistedCommittedLSN(r.shardID))
+	fenced := g.IsFenced()
+	lastLSN := int(g.rt.StagedLSN())
+	engMem := readKVGroupSpecEng(t, g, r.trackedKey, r.baseMS)
+	engDisk := readKVGroupConformDurableEng(t, h, r.trackedKey, r.baseMS)
+
+	marked, err := g.HasInstallMarker()
+	require.NoError(t, err)
+	needsCatchup := g.NeedsCatchup()
+	snapPinActive := g.Runtime().MinActivePinLSN() > 0
+
+	overlay := kvEmptyOverlay()
+	overlayBytes := g.OverlayBytes()
+	if overlayBytes > 0 {
+		require.Less(t, engMem.Marker, len(walRecs), "non-empty overlay with no WAL records above engMem.marker")
+		for i := engMem.Marker + 1; i <= len(walRecs) && i <= kvConformMaxLSN; i++ {
+			overlay[i-1] = walRecs[i-1]
+		}
+	}
+
+	// When the group is usable, unfenced, and all WAL records are committed,
+	// cross-check Table.Get against Fold(overlay, engMem.entry) so overlay reads
+	// are verified on the live Go table as well as in TLA+.
+	if !fenced && !needsCatchup && commitLSN == len(walRecs) {
+		wantVisible := kvEvalVisible(engMem.Entry, overlay)
+		gotMeta, gotVal, gErr := g.Table().Get(ctx, r.trackedKey, nil)
+		if !wantVisible.Present {
+			require.ErrorIs(t, gErr, kvstore.ErrNotFound)
+		} else {
+			require.NoError(t, gErr)
+			require.Equal(t, wantVisible.Ver, int(gotMeta.Version))
+			require.Equal(t, wantVisible.Val, kvDecodeVal(t, gotVal))
+			require.Equal(t, wantVisible.Exp, kvDecodeExp(t, gotMeta.ExpiresAtMS, r.baseMS))
+		}
+	}
+
+	st := map[string]any{
+		"wal":             walRecs,
+		"walCkpt":         walCkpt,
+		"quorumCommit":    r.quorumCommit,
+		"commitLSN":       commitLSN,
+		"persistedCommit": persistedCommit,
+		"fenced":          fenced,
+		"lastLSN":         lastLSN,
+		"overlay":         overlay,
+		"engMem":          engMem,
+		"engDisk":         engDisk,
+		"snap":            r.snap,
+		"snapPinActive":   snapPinActive,
+		"installMarker":   marked,
+		"needsCatchup":    needsCatchup,
+	}
+	if !g.Runtime().Installing() {
+		st["installPhase"] = "none"
+	}
+	r.observations = append(r.observations, kvPipelineObs{
+		Action: action,
+		State:  st,
+	})
+}
+
+func (r *kvPipelineRecorder) observeGroupBeginInstall(t *testing.T, g *KVGroup) {
+	t.Helper()
+	marked, err := g.HasInstallMarker()
+	require.NoError(t, err)
+	r.observations = append(r.observations, kvPipelineObs{
+		Action: "BeginInstall",
+		State: map[string]any{
+			"fenced":        g.IsFenced(),
+			"snapPinActive": g.Runtime().MinActivePinLSN() > 0,
+			"installMarker": marked,
+			"needsCatchup":  g.NeedsCatchup(),
+			"installPhase":  "wiped",
+		},
+	})
+}
+
+func (r *kvPipelineRecorder) observeGroupQuarantineMarked(t *testing.T, h *kvGroupConformHarness) {
+	t.Helper()
+	var (
+		marked bool
+		err    error
+	)
+	switch h.kind {
+	case kvBackendMem:
+		marked, err = installmarker.Has(h.metaFS)
+	case kvBackendPebble:
+		mgr, mgrErr := pebblesnap.NewManager(h.snapDir, h.pebbleFS)
+		require.NoError(t, mgrErr)
+		marked, err = mgr.HasInstallMarker()
+		require.NoError(t, mgr.Close())
+	default:
+		t.Fatalf("unknown backend kind %v", h.kind)
+	}
+	require.NoError(t, err)
+	require.True(t, marked, "install.inprogress marker must be durably written before QuarantineLocal crash")
+	engDisk := readKVGroupConformDurableEng(t, h, r.trackedKey, r.baseMS)
+	r.observations = append(r.observations, kvPipelineObs{
+		Action: "QuarantineStep1",
+		State: map[string]any{
+			"wal":             make([]kvSpecRec, 0),
+			"walCkpt":         1,
+			"quorumCommit":    0,
+			"commitLSN":       0,
+			"persistedCommit": 0,
+			"fenced":          true,
+			"engDisk":         engDisk,
+			"snapPinActive":   false,
+			"installMarker":   marked,
+			"needsCatchup":    true,
+			"installPhase":    "none",
+		},
+	})
+}
+
+// stageKVGroupOp launches a primary KV write on *KVGroup asynchronously and
+// waits until its WAL record is durable (and staged in the overlay).
+func stageKVGroupOp[T any](
+	t *testing.T,
+	ctx context.Context,
+	g *KVGroup,
+	op func(opCtx context.Context) (T, error),
+) *kvPendingStage[T] {
+	t.Helper()
+	prevDurable := g.DurableLSN()
+	opCtx, cancel := context.WithCancel(ctx)
+	done := make(chan kvStageResult[T], 1)
+	go func() {
+		v, err := op(opCtx)
+		done <- kvStageResult[T]{val: v, err: err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for g.DurableLSN() <= prevDurable {
+		select {
+		case res := <-done:
+			cancel()
+			t.Fatalf("stageKVGroupOp failed before WAL durability: %v", res.err)
+		default:
+			if time.Now().After(deadline) {
+				cancel()
+				t.Fatalf("stageKVGroupOp timed out waiting for DurableLSN > %d", prevDurable)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return &kvPendingStage[T]{
+		lsn:    g.DurableLSN(),
+		cancel: cancel,
+		done:   done,
+	}
+}
+
+func stageKVGroupOpErr(
+	t *testing.T,
+	ctx context.Context,
+	g *KVGroup,
+	op func(opCtx context.Context) error,
+) *kvPendingStage[struct{}] {
+	t.Helper()
+	return stageKVGroupOp(t, ctx, g, func(opCtx context.Context) (struct{}, error) {
+		return struct{}{}, op(opCtx)
+	})
+}
+
+// crashKVGroup simulates an abrupt power loss that drops any unflushed engine
+// memtable state before closing the live KVGroup and pebblepool/MemPool handles.
+func crashKVGroup(t *testing.T, g *KVGroup, coord *wal.NodeWALCoordinator, walFS *sim.SimFS, h *kvGroupConformHarness) {
+	t.Helper()
+	if h.kind == kvBackendPebble {
+		crashedFS := h.pebbleFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+		require.NoError(t, g.Close())
+		require.NoError(t, h.closePool())
+		require.NoError(t, coord.Close())
+		h.pebbleFS = crashedFS
+	} else {
+		require.NoError(t, g.Close())
+		require.NoError(t, h.closePool())
+		require.NoError(t, coord.Close())
+		h.metaFS.Crash(sim.PowerLossDropAll)
+	}
+	walFS.Crash(sim.PowerLossDropAll)
+}
+
+// installEmptyKVGroupSnapshot performs a full FileSnapshotStore transfer of a
+// valid LSN-0 snapshot from a fresh source KVGroup of the same backend kind.
+func installEmptyKVGroupSnapshot(t *testing.T, clk *sim.SimClock, kind kvBackendKind, seed uint64, dst *KVGroup, onWiped func()) {
+	t.Helper()
+	srcH := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed)
+	src, srcCoord := openKVTestGroup(t, clk, sim.NewSimFS(sim.NewRand(seed+1)), srcH, nil)
+	defer closeKVGroupAndHarness(t, src, srcCoord, srcH)
+
+	pinID, pinnedLSN, files, unpin, err := src.PinSnapshotWithHandle(0)
+	require.NoError(t, err)
+	require.Zero(t, pinnedLSN)
+	defer unpin()
+	require.NotEmpty(t, files)
+
+	require.NoError(t, dst.WipeForInstall())
+	if onWiped != nil {
+		onWiped()
+	}
+
+	buf := make([]byte, 4096)
+	for _, f := range files {
+		if f.Size == 0 {
+			require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
+			continue
+		}
+		for off := int64(0); off < f.Size; {
+			n, rErr := src.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", pinID, f.Name, off, rErr)
+			}
+			if n > 0 {
+				require.NoError(t, dst.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
+				off += int64(n)
+			}
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+		}
+		require.NoError(t, dst.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
+	}
+	require.NoError(t, dst.ResetFromSnapshot(0, 0, 0))
+	dst.Unfence(0)
+}
+
+// failMemSnapRemoveFS wraps SimFS so WriteInstallMarker succeeds while
+// removeMemGroupSnap fails during QuarantineLocal, simulating a crash between
+// writing install.inprogress and clearing durable local engine state.
+type failMemSnapRemoveFS struct {
+	*sim.SimFS
+}
+
+func (f failMemSnapRemoveFS) Remove(name string) error {
+	if name == kvGroupMemSnapName {
+		return errors.New("injected crash before memsnap quarantine removal")
+	}
+	return f.SimFS.Remove(name)
+}
+
+// failFlushPebbleFS wraps a Pebble vfs.FS so DB open & read succeed, then
+// armed .sst file creation fails during QuarantineLocal's FlushContext after
+// WriteInstallMarker has already persisted install.inprogress.
+type failFlushPebbleFS struct {
+	vfs.FS
+	failCreate atomic.Bool
+}
+
+func (f *failFlushPebbleFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if f.failCreate.Load() && strings.HasSuffix(name, ".sst") {
+		return nil, errors.New("injected crash during pebble quarantine flush")
+	}
+	return f.FS.Create(name, category)
 }
 
 func openKVConformShard(
@@ -752,141 +1321,146 @@ func recordStageCommitPersistApplyDrop(t *testing.T, kind kvBackendKind, seed ui
 	baseMS := baseTime.UnixMilli()
 	clk := sim.NewSimClock(baseTime)
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
+	traceCtr := newKVGroupTraceCounter()
 
-	sh, coord := openKVConformShard(t, clk, walFS, h, false)
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	sh, coord := openKVConformGroup(t, clk, walFS, h, false, traceCtr.sink)
+	defer closeKVGroupAndHarness(t, sh, coord, h)
 
 	trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
 	otherKey := kvTestKey(t, kvstore.KindValue, "ns", "other")
 	rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
 
 	// Initial empty state.
-	rec.observe(t, ctx, sh, coord, h, "")
+	rec.observeGroup(t, ctx, sh, coord, h, "")
 
 	// LSN 1: Put(K) -> AdvanceCommit(1).
-	p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+	p1 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 		return sh.Table().Set(opCtx, kvstore.SetReq{
 			Key:   trackedKey,
 			Value: kvEncodeVal(1, ""),
 			TTL:   kvEncodeTTL(1),
 		})
 	})
-	rec.observe(t, ctx, sh, coord, h, "StagePut")
+	rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 	rec.quorumCommit = 1
 	sh.SetCommittedLSN(1)
 	m1 := p1.waitCommitted(t)
 	require.Equal(t, uint64(1), m1.Version)
-	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+	rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// LSN 2: Extend(K) resolved directly from uncommitted-to-engine overlay -> AdvanceCommit(2).
-	p2 := stageKVOpErr(t, ctx, sh, func(opCtx context.Context) error {
+	p2 := stageKVGroupOpErr(t, ctx, sh, func(opCtx context.Context) error {
 		return sh.Table().Extend(opCtx, trackedKey, baseMS+kvEncodeTTL(2).Milliseconds())
 	})
-	rec.observe(t, ctx, sh, coord, h, "StageMeta")
+	rec.observeGroup(t, ctx, sh, coord, h, "StageMeta")
 
 	rec.quorumCommit = 2
 	sh.SetCommittedLSN(2)
 	p2.waitCommitted(t)
-	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+	rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// PersistCommittedLSN(2) -> ApplyPersisted(2) -> explicit FlushEngine.
 	require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 2))
-	rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+	rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 	require.NoError(t, sh.ApplyPersisted(2))
 	require.Equal(t, uint64(2), sh.EngineAppliedLSN())
-	require.Zero(t, sh.Table().OverlayBytes())
-	rec.observe(t, ctx, sh, coord, h, "DropApplied")
+	require.Zero(t, sh.OverlayBytes())
+	rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
 
-	flushedLSN, err := sh.eng.Flush()
+	flushedLSN, err := sh.flushDBContext(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), flushedLSN)
-	rec.observe(t, ctx, sh, coord, h, "FlushEngine")
+	rec.observeGroup(t, ctx, sh, coord, h, "FlushEngine")
 
 	// LSN 3: Put(K) overwrite -> AdvanceCommit(3).
-	p3 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+	p3 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 		return sh.Table().Set(opCtx, kvstore.SetReq{
 			Key:   trackedKey,
 			Value: kvEncodeVal(3, ""),
 			TTL:   kvEncodeTTL(3),
 		})
 	})
-	rec.observe(t, ctx, sh, coord, h, "StagePut")
+	rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 	rec.quorumCommit = 3
 	sh.SetCommittedLSN(3)
 	m3 := p3.waitCommitted(t)
 	require.Equal(t, uint64(2), m3.Version)
-	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+	rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// LSN 4: Delete(K) -> AdvanceCommit(4).
-	p4 := stageKVOpErr(t, ctx, sh, func(opCtx context.Context) error {
+	p4 := stageKVGroupOpErr(t, ctx, sh, func(opCtx context.Context) error {
 		return sh.Table().Delete(opCtx, kvstore.DeleteReq{Key: trackedKey})
 	})
-	rec.observe(t, ctx, sh, coord, h, "StageDel")
+	rec.observeGroup(t, ctx, sh, coord, h, "StageDel")
 
 	rec.quorumCommit = 4
 	sh.SetCommittedLSN(4)
 	p4.waitCommitted(t)
-	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+	rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// LSN 5: Put(K) recreate after delete; version must strictly exceed previous.
-	p5 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+	p5 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 		return sh.Table().Set(opCtx, kvstore.SetReq{
 			Key:   trackedKey,
 			Value: kvEncodeVal(5, ""),
 			TTL:   kvEncodeTTL(5),
 		})
 	})
-	rec.observe(t, ctx, sh, coord, h, "StagePut")
+	rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 	rec.quorumCommit = 5
 	sh.SetCommittedLSN(5)
 	m5 := p5.waitCommitted(t)
 	require.Greater(t, m5.Version, m3.Version, "recreated key version must strictly exceed prior version")
-	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+	rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// LSN 6: Write to another key ("Other") -> AdvanceCommit(6).
-	p6 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+	p6 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 		return sh.Table().Set(opCtx, kvstore.SetReq{
 			Key:   otherKey,
 			Value: []byte("other-val"),
 			TTL:   time.Hour,
 		})
 	})
-	rec.observe(t, ctx, sh, coord, h, "StageOther")
+	rec.observeGroup(t, ctx, sh, coord, h, "StageOther")
 
 	rec.quorumCommit = 6
 	sh.SetCommittedLSN(6)
 	p6.waitCommitted(t)
-	rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+	rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 	// PersistCommittedAll -> ApplyPersisted(6) -> ReclaimWAL (flushes engDisk & advances walCkpt to 7).
 	require.NoError(t, coord.WAL().PersistCommittedAll())
 	require.Equal(t, uint64(6), coord.WAL().PersistedCommittedLSN(kvTestShard))
-	rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+	rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 	require.NoError(t, sh.ApplyPersisted(6))
 	require.Equal(t, uint64(6), sh.EngineAppliedLSN())
-	require.Zero(t, sh.Table().OverlayBytes())
-	rec.observe(t, ctx, sh, coord, h, "DropApplied")
+	require.Zero(t, sh.OverlayBytes())
+	rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
 
 	require.NoError(t, sh.ReclaimWAL())
 	_, err = coord.Reclaim(0)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), coord.WAL().Checkpoint(kvTestShard))
-	rec.observe(t, ctx, sh, coord, h, "FinishReclaim")
+	rec.observeGroup(t, ctx, sh, coord, h, "FinishReclaim")
+
+	// Verify KVGroup emitted expected KV.* trace events and wrote RecPartitionBatch.
+	require.GreaterOrEqual(t, traceCtr.count("KV.Open"), 1)
+	require.GreaterOrEqual(t, traceCtr.count("KV.Stage"), 6)
+	require.GreaterOrEqual(t, traceCtr.count("KV.AdvanceCommit"), 6)
+	require.GreaterOrEqual(t, traceCtr.count("KV.FinishApply"), 2)
+	require.GreaterOrEqual(t, traceCtr.count("KV.FinishReclaim"), 1)
 
 	return rec.observations
 }
 
-// generateKVConformPrimaryRecords runs ops on a fresh primary KVShard starting
-// at LSN 1 and returns cloned RecKVOp records for follower replication tests.
+// generateKVConformPrimaryRecords runs ops on a fresh primary KVGroup starting
+// at LSN 1 and returns cloned RecPartitionBatch records for follower replication tests.
 func generateKVConformPrimaryRecords(
 	t *testing.T,
 	baseTime time.Time,
@@ -897,14 +1471,12 @@ func generateKVConformPrimaryRecords(
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(baseTime)
-	h := newKVBackendHarness(t, kind, seed)
-	sh, coord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(seed+1)), h.newBackend(t), nil)
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed)
+	sh, coord := openKVTestGroup(t, clk, sim.NewSimFS(sim.NewRand(seed+1)), h, nil)
+	defer closeKVGroupAndHarness(t, sh, coord, h)
 	var recs []wal.Record
 	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, rec wal.Record) error {
+		require.Equal(t, wal.RecPartitionBatch, rec.Type, "KVGroup must emit RecPartitionBatch WAL records")
 		recs = append(recs, cloneWALRecord(rec))
 		return nil
 	}))
@@ -929,82 +1501,84 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			baseMS := baseTime.UnixMilli()
 			clk := sim.NewSimClock(baseTime)
 			walFS := sim.NewSimFS(sim.NewRand(9200))
-			h := newKVBackendHarness(t, kind, 9201)
+			h := newKVGroupConformHarness(t, kind, kvTestShard, clk, 9201)
+			traceCtr := newKVGroupTraceCounter()
 
-			sh, coord := openKVConformShard(t, clk, walFS, h, false)
+			sh, coord := openKVConformGroup(t, clk, walFS, h, false, traceCtr.sink)
 			trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
 			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
-			rec.observe(t, ctx, sh, coord, h, "")
+			rec.observeGroup(t, ctx, sh, coord, h, "")
 
 			// Put(1) -> Commit -> Persist -> Apply.
-			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p1 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(1, ""),
 					TTL:   kvEncodeTTL(1),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
 			p1.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(1))
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
 
 			// Export snapshot via FlushForSnapshot + PinSnapshotWithHandle.
 			require.NoError(t, sh.FlushForSnapshot(ctx, 1, 0))
 			pinID, pinnedLSN, files, unpin, err := sh.PinSnapshotWithHandle(1)
 			require.NoError(t, err)
 			require.Equal(t, uint64(1), pinnedLSN)
-			rec.snap = readKVSpecPinnedSnap(t, kind, sh, pinID, files, trackedKey, baseMS)
+			rec.snap = readKVGroupConformPinnedSnap(t, sh, pinID, files, trackedKey, baseMS)
 			require.Equal(t, 1, rec.snap.LSN)
 			require.True(t, rec.snap.Entry.Present)
-			rec.observe(t, ctx, sh, coord, h, "ExportSnapshot")
+			rec.observeGroup(t, ctx, sh, coord, h, "ExportSnapshot")
 			unpin()
-			rec.observe(t, ctx, sh, coord, h, "UnpinSnapshot")
+			rec.observeGroup(t, ctx, sh, coord, h, "UnpinSnapshot")
 
 			// Stage Put(2) uncommitted in WAL + overlay, then crash and reopen.
-			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p2 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(2, ""),
 					TTL:   kvEncodeTTL(2),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 			p2.cancelAndWaitUncommitted(t)
 
-			crashKVShard(t, sh, coord, walFS, h)
+			crashKVGroup(t, sh, coord, walFS, h)
 
-			sh2, coord2 := openKVConformShard(t, clk, walFS, h, true)
-			defer func() {
-				_ = sh2.Close()
-				_ = coord2.Close()
-			}()
+			sh2, coord2 := openKVConformGroup(t, clk, walFS, h, true, traceCtr.sink)
+			defer closeKVGroupAndHarness(t, sh2, coord2, h)
 			require.Equal(t, uint64(1), sh2.CommittedLSN())
 			require.Equal(t, uint64(1), sh2.EngineAppliedLSN())
-			require.Positive(t, sh2.Table().OverlayBytes(), "uncommitted LSN 2 must be preserved in overlay after crash")
-			rec.observe(t, ctx, sh2, coord2, h, "CrashAndRecover")
+			require.Positive(t, sh2.OverlayBytes(), "uncommitted LSN 2 must be preserved in overlay after crash")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "CrashAndRecover")
 
 			// Unfence and commit + persist + apply LSN 2, then verify visible value.
 			sh2.Unfence(0)
-			rec.observe(t, ctx, sh2, coord2, h, "UnfenceStore")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "UnfenceStore")
 
 			rec.quorumCommit = 2
 			sh2.SetCommittedLSN(2)
-			rec.observe(t, ctx, sh2, coord2, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "AdvanceCommit")
 
 			require.NoError(t, coord2.WAL().PersistCommittedLSN(kvTestShard, 2))
-			rec.observe(t, ctx, sh2, coord2, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "PersistCommit")
 
 			require.NoError(t, sh2.ApplyPersisted(2))
-			rec.observe(t, ctx, sh2, coord2, h, "DropApplied")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "DropApplied")
+
+			require.GreaterOrEqual(t, traceCtr.count("KV.ExportSnapshot"), 1)
+			require.GreaterOrEqual(t, traceCtr.count("KV.FlushEngine"), 1)
+			require.GreaterOrEqual(t, traceCtr.count("KV.Unfence"), 1)
 
 			requireKVPipelineConform(t, everystateBin, "export_snapshot_and_restart_"+string(kind), rec.observations)
 		})
@@ -1017,37 +1591,35 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			baseMS := baseTime.UnixMilli()
 			clk := sim.NewSimClock(baseTime)
 			walFS := sim.NewSimFS(sim.NewRand(9300))
-			h := newKVBackendHarness(t, kind, 9301)
+			h := newKVGroupConformHarness(t, kind, kvTestShard, clk, 9301)
+			traceCtr := newKVGroupTraceCounter()
 
-			sh, coord := openKVConformShard(t, clk, walFS, h, false)
-			defer func() {
-				_ = sh.Close()
-				_ = coord.Close()
-			}()
+			sh, coord := openKVConformGroup(t, clk, walFS, h, false, traceCtr.sink)
+			defer closeKVGroupAndHarness(t, sh, coord, h)
 			trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
 			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
-			rec.observe(t, ctx, sh, coord, h, "")
+			rec.observeGroup(t, ctx, sh, coord, h, "")
 
 			// Put(1) -> Commit -> Persist -> Apply.
-			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p1 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(1, "committed"),
 					TTL:   kvEncodeTTL(1),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
 			p1.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(1))
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
 
 			var anchor wal.Record
 			require.NoError(t, coord.WAL().ReplayShardRange(kvTestShard, 1, 1, func(r wal.Record) error {
@@ -1057,15 +1629,15 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			require.Equal(t, uint64(1), anchor.LSN)
 
 			// Put(2) uncommitted in WAL + overlay.
-			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p2 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(2, "diverged"),
 					TTL:   kvEncodeTTL(2),
 				})
 			})
-			require.Positive(t, sh.Table().OverlayBytes())
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			require.Positive(t, sh.OverlayBytes())
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 			// Fence -> verify writes are rejected -> TruncateWAL(1) + RebuildFromWAL(1):
 			// overlay drops LSN 2, engine stays at 1.
@@ -1078,45 +1650,50 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 				TTL:   kvEncodeTTL(3),
 			})
 			require.ErrorIs(t, err, engine.ErrFenced)
-			rec.observe(t, ctx, sh, coord, h, "FenceStore")
+			rec.observeGroup(t, ctx, sh, coord, h, "FenceStore")
 
 			require.NoError(t, sh.TruncateWAL(anchor.Term, 1, anchor.PrefixHash))
 			require.NoError(t, sh.RebuildFromWAL(1))
-			require.Zero(t, sh.Table().OverlayBytes(), "overlay must drop truncated LSN 2")
+			require.Zero(t, sh.OverlayBytes(), "overlay must drop truncated LSN 2")
 			require.Equal(t, uint64(1), sh.EngineAppliedLSN())
-			rec.observe(t, ctx, sh, coord, h, "TruncateOverlay")
+			rec.observeGroup(t, ctx, sh, coord, h, "TruncateOverlay")
 
 			// Unfence and confirm reads still see committed LSN 1, then write a new LSN 2.
 			sh.Unfence(anchor.Term)
-			rec.observe(t, ctx, sh, coord, h, "UnfenceStore")
+			rec.observeGroup(t, ctx, sh, coord, h, "UnfenceStore")
 
 			_, gotVal, err := sh.Table().Get(ctx, trackedKey, nil)
 			require.NoError(t, err)
 			require.Equal(t, kvEncodeVal(1, "committed"), gotVal)
 
-			p2Repl := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p2Repl := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(2, "replacement"),
 					TTL:   kvEncodeTTL(2),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 2
 			sh.SetCommittedLSN(2)
 			p2Repl.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 2))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(2))
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
 
 			_, gotVal, err = sh.Table().Get(ctx, trackedKey, nil)
 			require.NoError(t, err)
 			require.Equal(t, kvEncodeVal(2, "replacement"), gotVal)
+
+			require.GreaterOrEqual(t, traceCtr.count("KV.Fence"), 1)
+			require.GreaterOrEqual(t, traceCtr.count("KV.TruncateWAL"), 1)
+			require.GreaterOrEqual(t, traceCtr.count("KV.TruncateOverlay"), 1)
+			require.GreaterOrEqual(t, traceCtr.count("KV.Unfence"), 1)
 
 			requireKVPipelineConform(t, everystateBin, "fence_truncate_overlay_"+string(kind), rec.observations)
 		})
@@ -1129,127 +1706,146 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			baseMS := baseTime.UnixMilli()
 			clk := sim.NewSimClock(baseTime)
 			walFS := sim.NewSimFS(sim.NewRand(9400))
-			h := newKVBackendHarness(t, kind, 9401)
+			h := newKVGroupConformHarness(t, kind, kvTestShard, clk, 9401)
+			traceCtr := newKVGroupTraceCounter()
 
-			sh, coord := openKVConformShard(t, clk, walFS, h, false)
+			sh, coord := openKVConformGroup(t, clk, walFS, h, false, traceCtr.sink)
 			trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
 			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
-			rec.observe(t, ctx, sh, coord, h, "")
+			rec.observeGroup(t, ctx, sh, coord, h, "")
 
 			// Populate durable engine state at LSN 1 and reclaim WAL.
-			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p1 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(1, ""),
 					TTL:   kvEncodeTTL(1),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
 			p1.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(1))
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
 
 			require.NoError(t, sh.ReclaimWAL())
 			_, err := coord.Reclaim(0)
 			require.NoError(t, err)
-			rec.observe(t, ctx, sh, coord, h, "FinishReclaim")
+			rec.observeGroup(t, ctx, sh, coord, h, "FinishReclaim")
 
-			require.NoError(t, sh.Close())
-			require.NoError(t, coord.Close())
+			closeKVGroupAndHarness(t, sh, coord, h)
 
 			// Simulate WAL external loss + crash right after WriteInstallMarker
-			// and before Quarantine rename, verifying marker-first ordering.
+			// and before QuarantineLocal finishes wiping durable local engine state,
+			// verifying marker-first ordering.
 			freshWAL := sim.NewSimFS(sim.NewRand(9402))
 			wFail, err := wal.Open(freshWAL, wal.WithClock(clk), wal.WithPerShardLSN(true))
 			require.NoError(t, err)
 			failCoord := wal.NewNodeWALCoordinator(wFail, clk)
-			var failBackend KVSnapshotEngine
-			switch kind {
-			case kvBackendMem:
-				failBackend = NewMemKVSnapshotterWithFS(nil, quarantineNoRenameFS{SimFS: h.simFS})
-			case kvBackendPebble:
-				failBackend, err = NewPebbleKVSnapshotter(kvpebble.Options{
-					Dir:           h.pebbleDir,
-					FS:            pebbleNoRenameFS{FS: h.pebbleFS},
-					MemTableBytes: 256 << 10,
-				})
-				require.NoError(t, err)
-			}
-			_, err = OpenKVShard(KVShardConfig{
-				ShardID:          kvTestShard,
+			failCfg := KVGroupConfig{
+				GroupID:          kvTestShard,
+				NodeID:           "n1",
 				Clock:            clk,
 				WALCoord:         failCoord,
-				Backend:          failBackend,
+				WAL:              wFail,
 				CommitTracking:   true,
 				DeferEngineApply: true,
 				StartFenced:      true,
-			})
-			require.Error(t, err)
-			require.NoError(t, failCoord.Close())
+				TraceSink:        traceCtr.sink,
+			}
+			var postFailCrashFS *vfs.MemFS
+			switch kind {
+			case kvBackendMem:
+				_, mdb := h.openPool(t, nil)
+				failCfg.MemDB = mdb
+				failCfg.MetaFS = failMemSnapRemoveFS{SimFS: h.metaFS}
+				_, err = OpenKVGroup(failCfg)
+				require.Error(t, err)
+				require.NoError(t, h.closePool())
+				require.NoError(t, failCoord.Close())
+			case kvBackendPebble:
+				failPFS := &failFlushPebbleFS{FS: h.pebbleFS}
+				pdb, _ := h.openPool(t, failPFS)
+				// Arm SST creation failure AFTER pebblepool.Open succeeds so
+				// Recover reads LSN 1, WriteInstallMarker persists install.inprogress
+				// on healthy h.pebbleFS, and QuarantineLocal's FlushContext fails.
+				failPFS.failCreate.Store(true)
+				failCfg.PebbleDB = pdb
+				failCfg.PebbleFS = h.pebbleFS
+				failCfg.SnapshotDir = h.snapDir
+				_, err = OpenKVGroup(failCfg)
+				require.Error(t, err)
+				postFailCrashFS = h.pebbleFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+				require.NoError(t, h.closePool())
+				require.NoError(t, failCoord.Close())
+				h.pebbleFS = postFailCrashFS
+			}
 
+			// Verify install.inprogress is durably latched while durable engine
+			// state still holds LSN 1.
 			rec.quorumCommit = 0
-			rec.observeQuarantineMarked(t, failBackend, h)
+			rec.observeGroupQuarantineMarked(t, h)
 
-			// Reopen on healthy FS: completes quarantine, wipes local engine,
+			// Reopen on healthy FS: sees install.inprogress, wipes local engine,
 			// and leaves NeedsCatchup + install.inprogress latched.
-			sh2, coord2 := openKVConformShard(t, clk, freshWAL, h, true)
+			sh2, coord2 := openKVConformGroup(t, clk, freshWAL, h, true, traceCtr.sink)
 			require.True(t, sh2.NeedsCatchup())
 			require.True(t, sh2.IsFenced())
-			require.True(t, h.hasQuarantineEntry(t))
-			rec.snap = kvEmptySnap()
-			rec.observe(t, ctx, sh2, coord2, h, "CrashAndRecover")
-
-			require.NoError(t, sh2.Close())
-			require.NoError(t, coord2.Close())
-
-			// Second crash/reopen before catchup restore MUST preserve NeedsCatchup & marker.
-			sh3, coord3 := openKVConformShard(t, clk, freshWAL, h, true)
-			defer func() {
-				_ = sh3.Close()
-				_ = coord3.Close()
-			}()
-			require.True(t, sh3.NeedsCatchup())
-			marked, err := sh3.backend.HasInstallMarker()
+			marked, err := sh2.HasInstallMarker()
 			require.NoError(t, err)
 			require.True(t, marked)
-			rec.observe(t, ctx, sh3, coord3, h, "CrashAndRecover")
+			rec.snap = kvEmptySnap()
+			rec.observeGroup(t, ctx, sh2, coord2, h, "CrashAndRecover")
+
+			closeKVGroupAndHarness(t, sh2, coord2, h)
+
+			// Second crash/reopen before catchup restore MUST preserve NeedsCatchup & marker.
+			sh3, coord3 := openKVConformGroup(t, clk, freshWAL, h, true, traceCtr.sink)
+			defer closeKVGroupAndHarness(t, sh3, coord3, h)
+			require.True(t, sh3.NeedsCatchup())
+			marked, err = sh3.HasInstallMarker()
+			require.NoError(t, err)
+			require.True(t, marked)
+			rec.observeGroup(t, ctx, sh3, coord3, h, "CrashAndRecover")
 
 			// Complete catchup restore from snapshot clears marker and resumes cleanly.
-			installEmptySnapshot(t, clk, kind, 9410, sh3, nil)
+			installEmptyKVGroupSnapshot(t, clk, kind, 9410, sh3, nil)
 			require.False(t, sh3.NeedsCatchup())
-			marked, err = sh3.backend.HasInstallMarker()
+			marked, err = sh3.HasInstallMarker()
 			require.NoError(t, err)
 			require.False(t, marked)
-			rec.observe(t, ctx, sh3, coord3, h, "CompleteCatchupRestore")
+			rec.observeGroup(t, ctx, sh3, coord3, h, "CompleteCatchupRestore")
 
 			// Fresh write after catchup restore conforms cleanly.
-			pPost := stageKVOp(t, ctx, sh3, func(opCtx context.Context) (kvstore.Meta, error) {
+			pPost := stageKVGroupOp(t, ctx, sh3, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh3.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(1, "post-restore"),
 					TTL:   kvEncodeTTL(1),
 				})
 			})
-			rec.observe(t, ctx, sh3, coord3, h, "StagePut")
+			rec.observeGroup(t, ctx, sh3, coord3, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh3.SetCommittedLSN(1)
 			pPost.waitCommitted(t)
-			rec.observe(t, ctx, sh3, coord3, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh3, coord3, h, "AdvanceCommit")
 
 			require.NoError(t, coord3.WAL().PersistCommittedLSN(kvTestShard, 1))
-			rec.observe(t, ctx, sh3, coord3, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh3, coord3, h, "PersistCommit")
 
 			require.NoError(t, sh3.ApplyPersisted(1))
-			rec.observe(t, ctx, sh3, coord3, h, "DropApplied")
+			rec.observeGroup(t, ctx, sh3, coord3, h, "DropApplied")
+
+			require.GreaterOrEqual(t, traceCtr.count("KV.QuarantineStep1"), 1)
+			require.GreaterOrEqual(t, traceCtr.count("KV.CompleteCatchupRestore"), 1)
 
 			requireKVPipelineConform(t, everystateBin, "quarantine_double_crash_catchup_"+string(kind), rec.observations)
 		})
@@ -1262,96 +1858,97 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			baseMS := baseTime.UnixMilli()
 			clk := sim.NewSimClock(baseTime)
 			walFS := sim.NewSimFS(sim.NewRand(9500))
-			h := newKVBackendHarness(t, kind, 9501)
+			h := newKVGroupConformHarness(t, kind, kvTestShard, clk, 9501)
+			traceCtr := newKVGroupTraceCounter()
 
-			sh, coord := openKVConformShard(t, clk, walFS, h, false)
-			defer func() {
-				_ = sh.Close()
-				_ = coord.Close()
-			}()
+			sh, coord := openKVConformGroup(t, clk, walFS, h, false, traceCtr.sink)
+			defer closeKVGroupAndHarness(t, sh, coord, h)
 			trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
 			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
-			rec.observe(t, ctx, sh, coord, h, "")
+			rec.observeGroup(t, ctx, sh, coord, h, "")
 
 			// Put(1) committed, persisted, applied, and flushed.
-			p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p1 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(1, ""),
 					TTL:   kvEncodeTTL(1),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
 			p1.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(1))
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
 
-			_, err := sh.eng.Flush()
+			_, err := sh.flushDBContext(ctx)
 			require.NoError(t, err)
-			rec.observe(t, ctx, sh, coord, h, "FlushEngine")
+			rec.observeGroup(t, ctx, sh, coord, h, "FlushEngine")
 
 			// Put(2) committed and persisted in WAL, still pending in overlay (unapplied).
-			p2 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			p2 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(2, ""),
 					TTL:   kvEncodeTTL(2),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 2
 			sh.SetCommittedLSN(2)
 			p2.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 2))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
-			// Fence shard before beginning full catchup install.
+			// Fence group before beginning full catchup install.
 			_, _, _, err = sh.Fence()
 			require.NoError(t, err)
-			rec.observe(t, ctx, sh, coord, h, "FenceStore")
+			rec.observeGroup(t, ctx, sh, coord, h, "FenceStore")
 
 			// WipeForInstall -> verify concurrent ApplyPersisted & ReclaimWAL are
 			// ignored during install -> ResetFromSnapshot -> Unfence.
-			installEmptySnapshot(t, clk, kind, 9510, sh, func() {
-				rec.observeBeginInstall(t, sh)
+			installEmptyKVGroupSnapshot(t, clk, kind, 9510, sh, func() {
+				rec.observeGroupBeginInstall(t, sh)
 				require.NoError(t, sh.ApplyPersisted(2))
 				require.NoError(t, sh.ReclaimWAL())
 			})
 			rec.quorumCommit = 0
 			rec.snap = kvEmptySnap()
-			rec.observe(t, ctx, sh, coord, h, "CompleteCatchupRestore")
+			rec.observeGroup(t, ctx, sh, coord, h, "CompleteCatchupRestore")
 
 			// Post-install write confirms clean resumed state.
-			pResumed := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+			pResumed := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 				return sh.Table().Set(opCtx, kvstore.SetReq{
 					Key:   trackedKey,
 					Value: kvEncodeVal(1, "resumed"),
 					TTL:   kvEncodeTTL(1),
 				})
 			})
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			sh.SetCommittedLSN(1)
 			pResumed.waitCommitted(t)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(1))
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
+
+			require.GreaterOrEqual(t, traceCtr.count("KV.BeginInstall"), 1)
+			require.GreaterOrEqual(t, traceCtr.count("KV.CompleteCatchupRestore"), 1)
 
 			requireKVPipelineConform(t, everystateBin, "begin_install_concurrent_apply_reset_"+string(kind), rec.observations)
 		})
@@ -1420,134 +2017,132 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 
 			clk := sim.NewSimClock(baseTime)
 			walFS := sim.NewSimFS(sim.NewRand(9704))
-			h := newKVBackendHarness(t, kind, 9705)
+			h := newKVGroupConformHarness(t, kind, kvTestShard, clk, 9705)
+			traceCtr := newKVGroupTraceCounter()
 
-			sh, coord := openKVConformShard(t, clk, walFS, h, false)
+			sh, coord := openKVConformGroup(t, clk, walFS, h, false, traceCtr.sink)
 			rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
-			rec.observe(t, ctx, sh, coord, h, "")
+			rec.observeGroup(t, ctx, sh, coord, h, "")
 
 			// Transition into follower-only mode (client writes blocked; replication allowed).
 			_, _, _, err := sh.Fence()
 			require.NoError(t, err)
-			rec.observe(t, ctx, sh, coord, h, "FenceStore")
+			rec.observeGroup(t, ctx, sh, coord, h, "FenceStore")
 			sh.UnfenceFollower(0)
-			rec.observe(t, ctx, sh, coord, h, "UnfenceStore")
+			rec.observeGroup(t, ctx, sh, coord, h, "UnfenceStore")
 			_, err = sh.Table().Set(ctx, kvstore.SetReq{Key: trackedKey, Value: []byte("client-blocked")})
 			require.ErrorIs(t, err, engine.ErrFenced)
 
 			// LSN 1: Put(K) replicated uncommitted, then committed via leaderCommittedLSN.
 			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[0]}, 0))
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 			rec.quorumCommit = 1
 			require.NoError(t, sh.ApplyReplicatedWithCommit(nil, 1))
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			// LSN 2: Meta(K) replicated uncommitted, then committed via SetCommittedLSN.
 			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[1]}, 1))
-			rec.observe(t, ctx, sh, coord, h, "StageMeta")
+			rec.observeGroup(t, ctx, sh, coord, h, "StageMeta")
 
 			rec.quorumCommit = 2
 			sh.SetCommittedLSN(2)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			// PersistCommittedAll -> ApplyPersisted(2) -> FlushEngine.
 			require.NoError(t, coord.WAL().PersistCommittedAll())
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(2))
 			require.Equal(t, uint64(2), sh.EngineAppliedLSN())
-			require.Zero(t, sh.Table().OverlayBytes())
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			require.Zero(t, sh.OverlayBytes())
+			rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
 
-			flushedLSN, err := sh.eng.Flush()
+			flushedLSN, err := sh.flushDBContext(ctx)
 			require.NoError(t, err)
 			require.Equal(t, uint64(2), flushedLSN)
-			rec.observe(t, ctx, sh, coord, h, "FlushEngine")
+			rec.observeGroup(t, ctx, sh, coord, h, "FlushEngine")
 
 			// LSN 3: Put(K) overwrite replicated and committed together via leaderCommittedLSN.
 			rec.quorumCommit = 3
 			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[2]}, 3))
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			// LSN 4: Del(K) replicated uncommitted, then committed.
 			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[3]}, 3))
-			rec.observe(t, ctx, sh, coord, h, "StageDel")
+			rec.observeGroup(t, ctx, sh, coord, h, "StageDel")
 
 			rec.quorumCommit = 4
 			require.NoError(t, sh.ApplyReplicatedWithCommit(nil, 4))
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			// LSN 5: Other key replicated uncommitted, then committed.
 			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[4]}, 4))
-			rec.observe(t, ctx, sh, coord, h, "StageOther")
+			rec.observeGroup(t, ctx, sh, coord, h, "StageOther")
 
 			rec.quorumCommit = 5
 			sh.SetCommittedLSN(5)
-			rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 			// PersistCommittedAll -> ApplyPersisted(5) -> ReclaimWAL.
 			require.NoError(t, coord.WAL().PersistCommittedAll())
-			rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 			require.NoError(t, sh.ApplyPersisted(5))
 			require.Equal(t, uint64(5), sh.EngineAppliedLSN())
-			require.Zero(t, sh.Table().OverlayBytes())
-			rec.observe(t, ctx, sh, coord, h, "DropApplied")
+			require.Zero(t, sh.OverlayBytes())
+			rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
 
 			require.NoError(t, sh.ReclaimWAL())
 			_, err = coord.Reclaim(0)
 			require.NoError(t, err)
 			require.Equal(t, uint64(6), coord.WAL().Checkpoint(kvTestShard))
-			rec.observe(t, ctx, sh, coord, h, "FinishReclaim")
+			rec.observeGroup(t, ctx, sh, coord, h, "FinishReclaim")
 
 			// LSN 6 (diverged tail) replicated uncommitted into WAL + overlay.
 			require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{recsA[5]}, 5))
 			require.Equal(t, uint64(5), sh.CommittedLSN())
 			require.Equal(t, uint64(5), sh.EngineAppliedLSN())
-			require.Positive(t, sh.Table().OverlayBytes())
-			rec.observe(t, ctx, sh, coord, h, "StagePut")
+			require.Positive(t, sh.OverlayBytes())
+			rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 			// Crash and reopen: uncommitted replicated overlay at LSN 6 MUST be preserved.
-			crashKVShard(t, sh, coord, walFS, h)
+			crashKVGroup(t, sh, coord, walFS, h)
 
-			sh2, coord2 := openKVConformShard(t, clk, walFS, h, true)
-			defer func() {
-				_ = sh2.Close()
-				_ = coord2.Close()
-			}()
+			sh2, coord2 := openKVConformGroup(t, clk, walFS, h, true, traceCtr.sink)
+			defer closeKVGroupAndHarness(t, sh2, coord2, h)
 			require.True(t, sh2.IsFenced())
 			require.Equal(t, uint64(5), sh2.CommittedLSN())
 			require.Equal(t, uint64(5), sh2.EngineAppliedLSN())
-			require.Positive(t, sh2.Table().OverlayBytes(), "uncommitted replicated LSN 6 must survive crash in overlay")
-			rec.observe(t, ctx, sh2, coord2, h, "CrashAndRecover")
+			require.Positive(t, sh2.OverlayBytes(), "uncommitted replicated LSN 6 must survive crash in overlay")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "CrashAndRecover")
 
 			// While fenced, truncate the diverged tail at LSN 5 via TruncateWAL + RebuildFromWAL.
 			require.NoError(t, sh2.TruncateWAL(recsA[4].Term, 5, recsA[4].PrefixHash))
 			require.NoError(t, sh2.RebuildFromWAL(5))
-			require.Zero(t, sh2.Table().OverlayBytes())
+			require.Zero(t, sh2.OverlayBytes())
 			require.Equal(t, uint64(5), sh2.EngineAppliedLSN())
-			rec.observe(t, ctx, sh2, coord2, h, "TruncateOverlay")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "TruncateOverlay")
 
 			// Unfence as follower, replicate replacement LSN 6, commit, persist, and apply.
 			sh2.UnfenceFollower(recsA[4].Term)
-			rec.observe(t, ctx, sh2, coord2, h, "UnfenceStore")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "UnfenceStore")
 			_, err = sh2.Table().Set(ctx, kvstore.SetReq{Key: trackedKey, Value: []byte("still-blocked")})
 			require.ErrorIs(t, err, engine.ErrFenced)
 
 			require.NoError(t, sh2.ApplyReplicatedWithCommit([]wal.Record{recsB[5]}, 5))
-			rec.observe(t, ctx, sh2, coord2, h, "StagePut")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "StagePut")
 
 			rec.quorumCommit = 6
 			require.NoError(t, sh2.ApplyReplicatedWithCommit(nil, 6))
-			rec.observe(t, ctx, sh2, coord2, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "AdvanceCommit")
 
 			require.NoError(t, coord2.WAL().PersistCommittedAll())
-			rec.observe(t, ctx, sh2, coord2, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "PersistCommit")
 
 			require.NoError(t, sh2.ApplyPersisted(6))
 			require.Equal(t, uint64(6), sh2.EngineAppliedLSN())
-			rec.observe(t, ctx, sh2, coord2, h, "DropApplied")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "DropApplied")
 
 			gotMeta, gotVal, err := sh2.Table().Get(ctx, trackedKey, nil)
 			require.NoError(t, err)
@@ -1557,32 +2152,37 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 			// Fence and reset the follower via snapshot install, then replicate a fresh LSN 1.
 			_, _, _, err = sh2.Fence()
 			require.NoError(t, err)
-			rec.observe(t, ctx, sh2, coord2, h, "FenceStore")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "FenceStore")
 
-			installEmptySnapshot(t, clk, kind, 9710, sh2, func() {
-				rec.observeBeginInstall(t, sh2)
+			installEmptyKVGroupSnapshot(t, clk, kind, 9710, sh2, func() {
+				rec.observeGroupBeginInstall(t, sh2)
 			})
 			rec.quorumCommit = 0
 			rec.snap = kvEmptySnap()
-			rec.observe(t, ctx, sh2, coord2, h, "CompleteCatchupRestore")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "CompleteCatchupRestore")
 
 			require.NoError(t, sh2.ApplyReplicatedWithCommit([]wal.Record{recsA[0]}, 0))
-			rec.observe(t, ctx, sh2, coord2, h, "StagePut")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "StagePut")
 
 			rec.quorumCommit = 1
 			require.NoError(t, sh2.ApplyReplicatedWithCommit(nil, 1))
-			rec.observe(t, ctx, sh2, coord2, h, "AdvanceCommit")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "AdvanceCommit")
 
 			require.NoError(t, coord2.WAL().PersistCommittedAll())
-			rec.observe(t, ctx, sh2, coord2, h, "PersistCommit")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "PersistCommit")
 
 			require.NoError(t, sh2.ApplyPersisted(1))
-			rec.observe(t, ctx, sh2, coord2, h, "DropApplied")
+			rec.observeGroup(t, ctx, sh2, coord2, h, "DropApplied")
 
 			gotMeta, gotVal, err = sh2.Table().Get(ctx, trackedKey, nil)
 			require.NoError(t, err)
 			require.Equal(t, uint64(1), gotMeta.Version)
 			require.Equal(t, kvEncodeVal(1, ""), gotVal)
+
+			require.GreaterOrEqual(t, traceCtr.count("KV.Stage"), 8)
+			require.GreaterOrEqual(t, traceCtr.count("KV.AdvanceCommit"), 7)
+			require.GreaterOrEqual(t, traceCtr.count("KV.TruncateOverlay"), 1)
+			require.GreaterOrEqual(t, traceCtr.count("KV.CompleteCatchupRestore"), 1)
 
 			requireKVPipelineConform(t, everystateBin, "follower_apply_replicated_commit_truncate_reset_"+string(kind), rec.observations)
 		})
@@ -1590,47 +2190,44 @@ func TestKVPipelineEverystateConform(t *testing.T) {
 
 	t.Run("MutatedTraceRejected", func(t *testing.T) {
 		// Build a short valid baseline trace (Put(1) -> Commit -> Persist -> Apply -> Flush -> Reclaim)
-		// from a real KVShard so mutations test the conformance harness directly.
+		// from a real KVGroup so mutations test the conformance harness directly.
 		ctx := context.Background()
 		baseTime := time.Unix(kvConformBaseUnix, 0)
 		baseMS := baseTime.UnixMilli()
 		clk := sim.NewSimClock(baseTime)
 		walFS := sim.NewSimFS(sim.NewRand(9600))
-		h := newKVBackendHarness(t, kvBackendMem, 9601)
+		h := newKVGroupConformHarness(t, kvBackendMem, kvTestShard, clk, 9601)
 
-		sh, coord := openKVConformShard(t, clk, walFS, h, false)
-		defer func() {
-			_ = sh.Close()
-			_ = coord.Close()
-		}()
+		sh, coord := openKVConformGroup(t, clk, walFS, h, false, nil)
+		defer closeKVGroupAndHarness(t, sh, coord, h)
 		trackedKey := kvTestKey(t, kvstore.KindValue, "ns", "tracked")
 		rec := newKVPipelineRecorder(kvTestShard, trackedKey, baseMS)
-		rec.observe(t, ctx, sh, coord, h, "")
+		rec.observeGroup(t, ctx, sh, coord, h, "")
 
-		p1 := stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+		p1 := stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 			return sh.Table().Set(opCtx, kvstore.SetReq{
 				Key:   trackedKey,
 				Value: kvEncodeVal(1, ""),
 				TTL:   kvEncodeTTL(1),
 			})
 		})
-		rec.observe(t, ctx, sh, coord, h, "StagePut")
+		rec.observeGroup(t, ctx, sh, coord, h, "StagePut")
 
 		rec.quorumCommit = 1
 		sh.SetCommittedLSN(1)
 		p1.waitCommitted(t)
-		rec.observe(t, ctx, sh, coord, h, "AdvanceCommit")
+		rec.observeGroup(t, ctx, sh, coord, h, "AdvanceCommit")
 
 		require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
-		rec.observe(t, ctx, sh, coord, h, "PersistCommit")
+		rec.observeGroup(t, ctx, sh, coord, h, "PersistCommit")
 
 		require.NoError(t, sh.ApplyPersisted(1))
-		rec.observe(t, ctx, sh, coord, h, "DropApplied")
+		rec.observeGroup(t, ctx, sh, coord, h, "DropApplied")
 
 		require.NoError(t, sh.ReclaimWAL())
 		_, err := coord.Reclaim(0)
 		require.NoError(t, err)
-		rec.observe(t, ctx, sh, coord, h, "FinishReclaim")
+		rec.observeGroup(t, ctx, sh, coord, h, "FinishReclaim")
 
 		// Confirm baseline trace conforms before mutating it.
 		requireKVPipelineConform(t, everystateBin, "negative_control_baseline", rec.observations)

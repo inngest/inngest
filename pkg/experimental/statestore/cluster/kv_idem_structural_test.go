@@ -17,9 +17,11 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -49,22 +51,26 @@ func TestNeedsCatchupKVAndIdemDoNotPinSharedWAL(t *testing.T) {
 		defer func() { _ = w.Close() }()
 		coord := wal.NewNodeWALCoordinator(w, clk)
 
-		kv1, err := OpenKVShard(KVShardConfig{
-			ShardID:  1,
+		memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(t, err)
+		defer func() { _ = memPool.Close() }()
+
+		kv1, err := OpenKVGroup(KVGroupConfig{
+			GroupID:  1,
 			Clock:    clk,
 			WALCoord: coord,
 			WAL:      w,
-			Backend:  NewMemKVSnapshotter(nil),
+			MemDB:    memPool.DBForGroup(1),
 		})
 		require.NoError(t, err)
 		defer func() { _ = kv1.Close() }()
 
-		kv2, err := OpenKVShard(KVShardConfig{
-			ShardID:  2,
+		kv2, err := OpenKVGroup(KVGroupConfig{
+			GroupID:  2,
 			Clock:    clk,
 			WALCoord: coord,
 			WAL:      w,
-			Backend:  NewMemKVSnapshotter(nil),
+			MemDB:    memPool.DBForGroup(2),
 		})
 		require.NoError(t, err)
 		defer func() { _ = kv2.Close() }()
@@ -482,10 +488,12 @@ func TestIdemSweepExpiredIsBoundedPerPass(t *testing.T) {
 	require.Equal(t, IdemClaimCreated, st)
 }
 
-// slowFlushOnlyEngine wraps kvstore.MemEngine without implementing
-// flushContextEngine so KVShard.flushEngineContext takes the async Flush() path.
-type slowFlushOnlyEngine struct {
-	*kvengine.MemEngine
+// slowSSTFlushVFS wraps a Pebble vfs.FS and stalls SST file creation while
+// armed, tracking concurrent and total Pebble memtable flushes.
+type slowSSTFlushVFS struct {
+	vfs.FS
+	stall        atomic.Bool
+	stallFirst   atomic.Bool
 	blockCh      chan struct{}
 	flushStarted chan struct{}
 	startOnce    sync.Once
@@ -494,34 +502,29 @@ type slowFlushOnlyEngine struct {
 	totalFlushes atomic.Int32
 }
 
-func (e *slowFlushOnlyEngine) Flush() (uint64, error) {
-	cur := e.active.Add(1)
-	for {
-		prev := e.maxActive.Load()
-		if cur <= prev || e.maxActive.CompareAndSwap(prev, cur) {
-			break
+func (f *slowSSTFlushVFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if strings.HasSuffix(name, ".sst") && (f.stall.Load() || f.stallFirst.Load()) {
+		cur := f.active.Add(1)
+		for {
+			prev := f.maxActive.Load()
+			if cur <= prev || f.maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		callNum := f.totalFlushes.Add(1)
+		defer f.active.Add(-1)
+		if f.stall.Load() || (f.stallFirst.Load() && callNum == 1) {
+			f.startOnce.Do(func() { close(f.flushStarted) })
+			<-f.blockCh
 		}
 	}
-	e.totalFlushes.Add(1)
-	e.startOnce.Do(func() { close(e.flushStarted) })
-	defer e.active.Add(-1)
-	<-e.blockCh
-	return e.MemEngine.Flush()
-}
-
-type slowFlushBackend struct {
-	KVSnapshotEngine
-	eng kvengine.Engine
-}
-
-func (b *slowFlushBackend) Open() (kvengine.Engine, error) {
-	return b.eng, nil
+	return f.FS.Create(name, category)
 }
 
 // TestKVReclaimWALContextDoesNotLeakGoroutinesOnTimeout verifies
-// 5 consecutive short-timeout ReclaimWALContext calls against an engine whose
-// Flush() blocks must share a single in-flight async flush goroutine instead of
-// spawning and leaking a new goroutine on every timeout.
+// 5 consecutive short-timeout ReclaimWALContext calls against a pebblepool DB
+// whose FlushContext blocks must share a single in-flight async flush goroutine
+// instead of spawning and leaking a new goroutine on every timeout.
 func TestKVReclaimWALContextDoesNotLeakGoroutinesOnTimeout(t *testing.T) {
 	ctx := context.Background()
 	clk := sys.NewRealClock()
@@ -531,25 +534,40 @@ func TestKVReclaimWALContextDoesNotLeakGoroutinesOnTimeout(t *testing.T) {
 	defer func() { _ = w.Close() }()
 	coord := wal.NewNodeWALCoordinator(w, clk)
 
-	slowEng := &slowFlushOnlyEngine{
-		MemEngine:    kvengine.NewMemEngine(),
+	slowFS := &slowSSTFlushVFS{
+		FS:           vfs.NewMem(),
 		blockCh:      make(chan struct{}),
 		flushStarted: make(chan struct{}),
 	}
-	kv, err := OpenKVShard(KVShardConfig{
-		ShardID:  40,
-		Clock:    clk,
-		WALCoord: coord,
-		WAL:      w,
-		Backend:  &slowFlushBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil), eng: slowEng},
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(slowFS.blockCh) }) }
+
+	pool, err := pebblepool.Open(pebblepool.PoolConfig{
+		Dir:           "kvpool",
+		FS:            slowFS,
+		Class:         pebblepool.ClassKV,
+		NumDBs:        1,
+		MemTableBytes: 256 << 10,
+		Clock:         clk,
 	})
 	require.NoError(t, err)
 	defer func() {
-		select {
-		case <-slowEng.blockCh:
-		default:
-			close(slowEng.blockCh)
-		}
+		unblock()
+		_ = pool.Close()
+	}()
+
+	kv, err := OpenKVGroup(KVGroupConfig{
+		GroupID:     40,
+		Clock:       clk,
+		WALCoord:    coord,
+		WAL:         w,
+		PebbleDB:    pool.DBForGroup(40),
+		PebbleFS:    slowFS,
+		SnapshotDir: "kvsnap",
+	})
+	require.NoError(t, err)
+	defer func() {
+		unblock()
 		_ = kv.Close()
 	}()
 
@@ -561,6 +579,7 @@ func TestKVReclaimWALContextDoesNotLeakGoroutinesOnTimeout(t *testing.T) {
 		return setErr
 	}))
 
+	slowFS.stall.Store(true)
 	baseGoroutines := runtime.NumGoroutine()
 
 	for i := range 5 {
@@ -570,55 +589,69 @@ func TestKVReclaimWALContextDoesNotLeakGoroutinesOnTimeout(t *testing.T) {
 		require.ErrorIs(t, rErr, context.DeadlineExceeded, "call %d should time out while flush is blocked", i)
 	}
 
-	<-slowEng.flushStarted
-	require.Equal(t, int32(1), slowEng.totalFlushes.Load(), "repeated timeouts must reuse the single in-flight Flush goroutine")
-	require.Equal(t, int32(1), slowEng.maxActive.Load(), "at most 1 Flush goroutine may run concurrently")
+	<-slowFS.flushStarted
+	require.Equal(t, int32(1), slowFS.totalFlushes.Load(), "repeated timeouts must reuse the single in-flight Flush goroutine")
+	require.Equal(t, int32(1), slowFS.maxActive.Load(), "at most 1 Flush goroutine may run concurrently")
 	require.LessOrEqual(t, runtime.NumGoroutine()-baseGoroutines, 4, "goroutine count must remain bounded across repeated timeouts")
 
 	// Unblock flush and confirm subsequent ReclaimWALContext succeeds cleanly.
-	close(slowEng.blockCh)
+	slowFS.stall.Store(false)
+	unblock()
 	require.NoError(t, kv.ReclaimWALContext(ctx))
-	require.Equal(t, int32(0), slowEng.active.Load())
+	require.Equal(t, int32(0), slowFS.active.Load())
 }
 
-// failingApplyFlushEngine wraps MemEngine and injects configurable Apply, Flush,
-// and PebbleHealthStats values for HealthStats observability testing.
-type failingApplyFlushEngine struct {
-	*kvengine.MemEngine
+// failingApplyEngine wraps kvengine.Engine and injects a configurable Apply error.
+type failingApplyEngine struct {
+	kvengine.Engine
 	mu       sync.Mutex
 	applyErr error
-	flushErr error
-	pebble   kvpebble.PebbleHealthStats
 }
 
-func (e *failingApplyFlushEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
+func (e *failingApplyEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	e.mu.Lock()
 	err := e.applyErr
 	e.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	return e.MemEngine.Apply(muts, lsn)
+	return e.Engine.Apply(muts, lsn)
 }
 
-func (e *failingApplyFlushEngine) Flush() (uint64, error) {
+func (e *failingApplyEngine) ApplyWithPartitionSeq(muts []kvengine.Mutation, groupLSN uint64, partSeq partition.PartitionSeq) error {
 	e.mu.Lock()
-	err := e.flushErr
+	err := e.applyErr
 	e.mu.Unlock()
 	if err != nil {
-		return 0, err
+		return err
 	}
-	return e.MemEngine.Flush()
+	if pse, ok := e.Engine.(kvengine.PartitionSeqEngine); ok {
+		return pse.ApplyWithPartitionSeq(muts, groupLSN, partSeq)
+	}
+	return e.Engine.Apply(muts, groupLSN)
 }
 
-func (e *failingApplyFlushEngine) HealthStats() kvpebble.PebbleHealthStats {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.pebble
+func (e *failingApplyEngine) AppliedPartitionSeq() partition.PartitionSeq {
+	if pse, ok := e.Engine.(kvengine.PartitionSeqEngine); ok {
+		return pse.AppliedPartitionSeq()
+	}
+	return 0
+}
+
+type failFlushMetaFS struct {
+	sys.FileStore
+	err error
+}
+
+func (f *failFlushMetaFS) Open(name string) (sys.File, error) {
+	if name == kvGroupMemSnapTmpName && f.err != nil {
+		return nil, f.err
+	}
+	return f.FileStore.Open(name)
 }
 
 // TestKVAndIdemHealthStatsAndWarnLogging verifies:
-//   - KVShard.HealthStats() reports apply, flush, and Pebble errors and emits
+//   - KVGroup.HealthStats() reports apply, flush, and Pebble errors and emits
 //     rate-limited slog.Warn logs when runApplyWorker / ReclaimWALContext fail.
 //   - IdemStore.HealthStats() reports overlay items, persist errors, and Pebble
 //     EventListener errors/write stalls and emits slog.Warn / slog.Error logs.
@@ -642,33 +675,42 @@ func TestKVAndIdemHealthStatsAndWarnLogging(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 
-	// --- Part A: KVShard.HealthStats() + apply/flush warn logging ---
+	// --- Part A: KVGroup.HealthStats() + apply/flush warn logging ---
 	walFS := sim.NewSimFS(sim.NewRand(5))
 	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 	require.NoError(t, err)
 	defer func() { _ = w.Close() }()
 	coord := wal.NewNodeWALCoordinator(w, clk)
 
-	eng := &failingApplyFlushEngine{
-		MemEngine: kvengine.NewMemEngine(),
-		applyErr:  fmt.Errorf("injected kv apply disk fault: %w", kvstore.ErrOverlayFull),
-		flushErr:  errors.New("injected kv flush io error"),
-		pebble: kvpebble.PebbleHealthStats{
-			CompactionErrors:  2,
-			FlushErrors:       1,
-			OtherBgErrors:     3,
-			WriteStallCount:   4,
-			WriteStallsActive: 1,
-			LastBgErr:         "injected pebble bg err",
-		},
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	defer func() { _ = memPool.Close() }()
+
+	injectedPebble := kvpebble.PebbleHealthStats{
+		CompactionErrors:  2,
+		FlushErrors:       1,
+		OtherBgErrors:     3,
+		WriteStallCount:   4,
+		WriteStallsActive: 1,
+		LastBgErr:         "injected pebble bg err",
 	}
-	kv, err := OpenKVShard(KVShardConfig{
-		ShardID:          50,
+	kv, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          50,
 		Clock:            clk,
 		WALCoord:         coord,
 		WAL:              w,
-		Backend:          &slowFlushBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil), eng: eng},
+		MemDB:            memPool.DBForGroup(50),
+		MetaFS:           &failFlushMetaFS{FileStore: sim.NewSimFS(sim.NewRand(51)), err: errors.New("injected kv flush io error")},
 		DeferEngineApply: true,
+		wrapEngine: func(inner kvengine.Engine) kvengine.Engine {
+			return &failingApplyEngine{
+				Engine:   inner,
+				applyErr: fmt.Errorf("injected kv apply disk fault: %w", kvstore.ErrOverlayFull),
+			}
+		},
+		healthStatsFn: func() kvpebble.PebbleHealthStats {
+			return injectedPebble
+		},
 	})
 	require.NoError(t, err)
 	defer func() { _ = kv.Close() }()
@@ -704,9 +746,9 @@ func TestKVAndIdemHealthStatsAndWarnLogging(t *testing.T) {
 	require.Equal(t, "injected pebble bg err", kvStats.Pebble.LastBgErr)
 
 	logs := readLogs()
-	require.Contains(t, logs, "cluster: kv apply persisted failed")
+	require.Contains(t, logs, "cluster: kvgroup apply persisted failed")
 	require.Contains(t, logs, "injected kv apply disk fault")
-	require.Contains(t, logs, "cluster: kv flush failed")
+	require.Contains(t, logs, "cluster: kvgroup flush failed")
 	require.Contains(t, logs, "injected kv flush io error")
 
 	// --- Part B: IdemStore.HealthStats() + persist & Pebble EventListener logging ---
@@ -876,16 +918,16 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
-type failMarkerKVBackend struct {
-	KVSnapshotEngine
+type failMarkerFileStore struct {
+	sys.FileStore
 	failWrite atomic.Bool
 }
 
-func (b *failMarkerKVBackend) WriteInstallMarker() error {
-	if b.failWrite.Load() {
-		return errors.New("injected kv install marker write error")
+func (f *failMarkerFileStore) Open(name string) (sys.File, error) {
+	if f.failWrite.Load() && name == installmarker.FileName {
+		return nil, errors.New("injected kv install marker write error")
 	}
-	return b.KVSnapshotEngine.WriteInstallMarker()
+	return f.FileStore.Open(name)
 }
 
 type failMarkerVFS struct {
@@ -917,23 +959,28 @@ func TestKVIdemNeedsCatchupNeverForgetsWALWithoutDurableInstallMarker(t *testing
 		defer func() { _ = w.Close() }()
 		coord := wal.NewNodeWALCoordinator(w, clk)
 
-		kv1, err := OpenKVShard(KVShardConfig{
-			ShardID:  1,
+		memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(t, err)
+		defer func() { _ = memPool.Close() }()
+
+		kv1, err := OpenKVGroup(KVGroupConfig{
+			GroupID:  1,
 			Clock:    clk,
 			WALCoord: coord,
 			WAL:      w,
-			Backend:  NewMemKVSnapshotter(nil),
+			MemDB:    memPool.DBForGroup(1),
 		})
 		require.NoError(t, err)
 		defer func() { _ = kv1.Close() }()
 
-		backend2 := &failMarkerKVBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil)}
-		kv2, err := OpenKVShard(KVShardConfig{
-			ShardID:  2,
+		metaFS2 := &failMarkerFileStore{FileStore: sim.NewSimFS(sim.NewRand(204))}
+		kv2, err := OpenKVGroup(KVGroupConfig{
+			GroupID:  2,
 			Clock:    clk,
 			WALCoord: coord,
 			WAL:      w,
-			Backend:  backend2,
+			MemDB:    memPool.DBForGroup(2),
+			MetaFS:   metaFS2,
 		})
 		require.NoError(t, err)
 		defer func() { _ = kv2.Close() }()
@@ -965,11 +1012,11 @@ func TestKVIdemNeedsCatchupNeverForgetsWALWithoutDurableInstallMarker(t *testing
 		// Arm marker write failure and force RebuildFromWAL(0) rollback refusal:
 		// needsCatchup latches in memory, WriteInstallMarker fails, and ReclaimWAL
 		// MUST keep WAL pinned (never ForgetShard without durable marker).
-		backend2.failWrite.Store(true)
+		metaFS2.failWrite.Store(true)
 		err = kv2.RebuildFromWAL(0)
 		require.ErrorIs(t, err, ErrNeedCatchup)
 		require.True(t, kv2.NeedsCatchup())
-		hasMarker, mErr := backend2.HasInstallMarker()
+		hasMarker, mErr := kv2.HasInstallMarker()
 		require.NoError(t, mErr)
 		require.False(t, hasMarker)
 
@@ -983,9 +1030,9 @@ func TestKVIdemNeedsCatchupNeverForgetsWALWithoutDurableInstallMarker(t *testing
 		require.Equal(t, 0, reclaimedWhileFailed, "shared WAL must remain pinned while install marker cannot be written")
 
 		// Disarm marker write failure: next ReclaimWAL writes durable marker and forgets shard 2.
-		backend2.failWrite.Store(false)
+		metaFS2.failWrite.Store(false)
 		require.NoError(t, kv2.ReclaimWAL())
-		hasMarker, mErr = backend2.HasInstallMarker()
+		hasMarker, mErr = kv2.HasInstallMarker()
 		require.NoError(t, mErr)
 		require.True(t, hasMarker, "releaseWALForNeedsCatchup must persist missing install marker before ForgetShard")
 		require.True(t, w.IsShardForgotten(2))
@@ -1263,57 +1310,11 @@ func TestIdemPebbleResetFromSnapshotReregistersWALAndSurvivesImmediateReclaim(t 
 	}
 }
 
-// fallbackFlushTestEngine embeds *kvstore.MemEngine without implementing
-// flushContextEngine so KVShard.flushEngineContext exercises the async Flush()
-// fallback goroutine. It supports blocking the first Flush() at the pre-block
-// applied LSN and detecting any Close() racing with an active Flush().
-type fallbackFlushTestEngine struct {
-	*kvengine.MemEngine
-	blockFirst   chan struct{}
-	firstEntered chan struct{}
-	firstOnce    sync.Once
-	flushActive  atomic.Int32
-	totalFlushes atomic.Int32
-	closeRaced   atomic.Bool
-	lagFirstLSN  bool
-}
-
-func (e *fallbackFlushTestEngine) Flush() (uint64, error) {
-	e.flushActive.Add(1)
-	defer e.flushActive.Add(-1)
-	callNum := e.totalFlushes.Add(1)
-	if callNum == 1 && e.blockFirst != nil {
-		var snapLSN uint64
-		if e.lagFirstLSN {
-			// Simulate a flush that began at an earlier LSN before a newer commit
-			// arrived while Flush() was still in flight.
-			var err error
-			snapLSN, err = e.MemEngine.Flush()
-			if err != nil {
-				return 0, err
-			}
-		}
-		e.firstOnce.Do(func() { close(e.firstEntered) })
-		<-e.blockFirst
-		if e.lagFirstLSN {
-			return snapLSN, nil
-		}
-	}
-	return e.MemEngine.Flush()
-}
-
-func (e *fallbackFlushTestEngine) Close() error {
-	if e.flushActive.Load() > 0 {
-		e.closeRaced.Store(true)
-	}
-	return e.MemEngine.Close()
-}
-
 // TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN checks how close,
 // install, and snapshot operations wait for a running flush.
 //
-//   - Close() and WipeForInstall() MUST wait for any in-flight async fallback
-//     Flush() goroutine to exit BEFORE calling oldEng.Close().
+//   - Pool.Close() and WipeForInstall() MUST wait for any in-flight async
+//     Flush() goroutine to exit BEFORE closing/wiping the backing DB.
 //   - FlushForSnapshot MUST verify the returned flushedLSN >= snapLSN and run
 //     one more flush pass if an already-in-flight flush completed at an earlier
 //     LSN.
@@ -1329,17 +1330,33 @@ func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
 				defer func() { _ = w.Close() }()
 				coord := wal.NewNodeWALCoordinator(w, clk)
 
-				eng := &fallbackFlushTestEngine{
-					MemEngine:    kvengine.NewMemEngine(),
-					blockFirst:   make(chan struct{}),
-					firstEntered: make(chan struct{}),
+				slowFS := &slowSSTFlushVFS{
+					FS:           vfs.NewMem(),
+					blockCh:      make(chan struct{}),
+					flushStarted: make(chan struct{}),
 				}
-				kv, err := OpenKVShard(KVShardConfig{
-					ShardID:  41,
-					Clock:    clk,
-					WALCoord: coord,
-					WAL:      w,
-					Backend:  &slowFlushBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil), eng: eng},
+				var unblockOnce sync.Once
+				unblock := func() { unblockOnce.Do(func() { close(slowFS.blockCh) }) }
+				defer unblock()
+
+				pool, err := pebblepool.Open(pebblepool.PoolConfig{
+					Dir:           "kvpool",
+					FS:            slowFS,
+					Class:         pebblepool.ClassKV,
+					NumDBs:        1,
+					MemTableBytes: 256 << 10,
+					Clock:         clk,
+				})
+				require.NoError(t, err)
+
+				kv, err := OpenKVGroup(KVGroupConfig{
+					GroupID:     41,
+					Clock:       clk,
+					WALCoord:    coord,
+					WAL:         w,
+					PebbleDB:    pool.DBForGroup(41),
+					PebbleFS:    slowFS,
+					SnapshotDir: "kvsnap",
 				})
 				require.NoError(t, err)
 
@@ -1351,36 +1368,41 @@ func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
 					return setErr
 				}))
 
-				// Start async fallback Flush() via short-timeout ReclaimWALContext.
+				// Start async Pebble Flush() via short-timeout ReclaimWALContext.
+				slowFS.stallFirst.Store(true)
 				tCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 				rErr := kv.ReclaimWALContext(tCtx)
 				cancel()
 				require.ErrorIs(t, rErr, context.DeadlineExceeded)
-				<-eng.firstEntered
-				require.Equal(t, int32(1), eng.flushActive.Load())
+				<-slowFS.flushStarted
+				require.Equal(t, int32(1), slowFS.active.Load())
 
 				done := make(chan error, 1)
 				go func() {
 					if mode == "wipe" {
 						done <- kv.WipeForInstall()
 					} else {
-						done <- kv.Close()
+						if cErr := kv.Close(); cErr != nil {
+							done <- cErr
+							return
+						}
+						done <- pool.Close()
 					}
 				}()
 
 				// Must remain blocked until the in-flight Flush() exits.
 				select {
 				case err := <-done:
-					t.Fatalf("%s returned early while async Flush() was still running (err=%v, closeRaced=%v)", mode, err, eng.closeRaced.Load())
+					t.Fatalf("%s returned early while async Flush() was still running (err=%v, flushActive=%d)", mode, err, slowFS.active.Load())
 				case <-time.After(30 * time.Millisecond):
 				}
 
-				close(eng.blockFirst)
+				unblock()
 				require.NoError(t, <-done)
-				require.False(t, eng.closeRaced.Load(), "%s must never call oldEng.Close() while fallback Flush() is still active", mode)
-				require.Equal(t, int32(0), eng.flushActive.Load())
+				require.Equal(t, int32(0), slowFS.active.Load())
 				if mode == "wipe" {
 					require.NoError(t, kv.Close())
+					require.NoError(t, pool.Close())
 				}
 			})
 		}
@@ -1395,18 +1417,35 @@ func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
 		defer func() { _ = w.Close() }()
 		coord := wal.NewNodeWALCoordinator(w, clk)
 
-		eng := &fallbackFlushTestEngine{
-			MemEngine:    kvengine.NewMemEngine(),
-			blockFirst:   make(chan struct{}),
-			firstEntered: make(chan struct{}),
-			lagFirstLSN:  true,
+		rawFS := vfs.NewCrashableMem()
+		slowFS := &slowSSTFlushVFS{
+			FS:           rawFS,
+			blockCh:      make(chan struct{}),
+			flushStarted: make(chan struct{}),
 		}
-		kv, err := OpenKVShard(KVShardConfig{
-			ShardID:  42,
-			Clock:    clk,
-			WALCoord: coord,
-			WAL:      w,
-			Backend:  &slowFlushBackend{KVSnapshotEngine: NewMemKVSnapshotter(nil), eng: eng},
+		var unblockOnce sync.Once
+		unblock := func() { unblockOnce.Do(func() { close(slowFS.blockCh) }) }
+		defer unblock()
+
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           "kvpool",
+			FS:            slowFS,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        1,
+			MemTableBytes: 256 << 10,
+			Clock:         clk,
+		})
+		require.NoError(t, err)
+		defer func() { _ = pool.Close() }()
+
+		kv, err := OpenKVGroup(KVGroupConfig{
+			GroupID:     42,
+			Clock:       clk,
+			WALCoord:    coord,
+			WAL:         w,
+			PebbleDB:    pool.DBForGroup(42),
+			PebbleFS:    slowFS,
+			SnapshotDir: "kvsnap",
 		})
 		require.NoError(t, err)
 		defer func() { _ = kv.Close() }()
@@ -1421,16 +1460,17 @@ func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
 			}))
 		}
 
-		// Write LSN 1 and start an async fallback flush that captures LSN 1 then blocks.
+		// Write LSN 1 and start an async Pebble flush that captures LSN 1 then blocks.
 		setKey("k1", "v1")
 		lsn1 := kv.AppliedLSN()
 		require.Equal(t, uint64(1), lsn1)
 
+		slowFS.stallFirst.Store(true)
 		tCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 		rErr := kv.ReclaimWALContext(tCtx)
 		cancel()
 		require.ErrorIs(t, rErr, context.DeadlineExceeded)
-		<-eng.firstEntered
+		<-slowFS.flushStarted
 
 		// Commit LSN 2 while the first flush is still in flight at LSN 1.
 		setKey("k2", "v2")
@@ -1444,14 +1484,27 @@ func TestKVShardFallbackFlushCloseSafetyAndFlushForSnapshotLSN(t *testing.T) {
 
 		// Give FlushForSnapshot a moment to join the in-flight flush, then release it.
 		time.Sleep(20 * time.Millisecond)
-		close(eng.blockFirst)
+		unblock()
 
 		require.NoError(t, <-flushDone)
-		require.Equal(t, int32(2), eng.totalFlushes.Load(), "FlushForSnapshot must run a second flush pass when the joined in-flight flush returned flushedLSN < snapLSN")
+		require.Equal(t, int32(2), slowFS.totalFlushes.Load(), "FlushForSnapshot must run a second flush pass when the joined in-flight flush returned flushedLSN < snapLSN")
 
-		// Verify LSN 2 actually reached durable engine state (survives Crash()).
-		eng.Crash()
-		require.GreaterOrEqual(t, eng.AppliedLSN(), lsn2)
+		// Verify LSN 2 actually reached durable Pebble SST state (survives power-loss CrashClone).
+		crashedFS := rawFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+		checkPool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           "kvpool",
+			FS:            crashedFS,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        1,
+			MemTableBytes: 256 << 10,
+			Clock:         clk,
+		})
+		require.NoError(t, err)
+		defer func() { _ = checkPool.Close() }()
+		gm, ok, err := checkPool.DBForGroup(42).ReadGroupMeta(42)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.GreaterOrEqual(t, gm.AppliedGroupLSN, lsn2)
 	})
 }
 

@@ -11,7 +11,8 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
-	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -684,15 +685,15 @@ func TestCatchupConcurrencySemaphore(t *testing.T) {
 	require.Empty(t, n2.runCatchupSem)
 }
 
-type slowResetKVSnapshotEngine struct {
-	*MemKVSnapshotter
+type slowResetKVGroup struct {
+	*KVGroup
 	delay        time.Duration
 	inReset      atomic.Bool
 	resetEntered chan struct{}
 	enterOnce    sync.Once
 }
 
-func (s *slowResetKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvengine.Engine, error) {
+func (s *slowResetKVGroup) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 	s.inReset.Store(true)
 	defer s.inReset.Store(false)
 	s.enterOnce.Do(func() {
@@ -703,7 +704,7 @@ func (s *slowResetKVSnapshotEngine) CommitInstall(snapLSN uint64) (kvengine.Engi
 	if s.delay > 0 {
 		time.Sleep(s.delay)
 	}
-	return s.MemKVSnapshotter.CommitInstall(snapLSN)
+	return s.KVGroup.ResetFromSnapshot(term, snapLSN, prefixHash)
 }
 
 func TestResetFromSnapshotKeepalive(t *testing.T) {
@@ -722,31 +723,40 @@ func TestResetFromSnapshotKeepalive(t *testing.T) {
 	var (
 		keepalivesTotal       atomic.Int32
 		keepalivesDuringReset atomic.Int32
-		resetBackend          *slowResetKVSnapshotEngine
+		resetGroup            *slowResetKVGroup
 	)
 
 	openKVNode := func(
 		nodeID, addr string,
-		backend KVSnapshotEngine,
+		wrapStore func(*KVGroup) shardStore,
 		intercept func(msgID uint8, payload []byte, next func() (uint8, []byte, error)) (uint8, []byte, error),
-	) (*KVShard, *Replica) {
+	) (*KVGroup, *Replica) {
 		t.Helper()
 		w, err := wal.Open(sim.NewSimFS(sim.NewRand(61000+uint64(nodeID[1]))), wal.WithPerShardLSN(true), wal.WithClock(clk))
 		require.NoError(t, err)
 		wCoord := wal.NewNodeWALCoordinator(w, clk)
 		t.Cleanup(func() { _ = wCoord.Close() })
 
-		sh, err := OpenKVShard(KVShardConfig{
-			ShardID:        shardID,
+		memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = memPool.Close() })
+
+		sh, err := OpenKVGroup(KVGroupConfig{
+			GroupID:        shardID,
 			Clock:          clk,
 			WALCoord:       wCoord,
 			WAL:            w,
-			Backend:        backend,
+			MemDB:          memPool.DBForGroup(shardID),
 			CommitTracking: true,
 			StartFenced:    true,
 		})
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = sh.Close() })
+
+		var store shardStore = sh
+		if wrapStore != nil {
+			store = wrapStore(sh)
+		}
 
 		rep, err := NewReplica(ReplicaConfig{
 			ShardID:             shardID,
@@ -758,7 +768,7 @@ func TestResetFromSnapshotKeepalive(t *testing.T) {
 			WALCoord:            wCoord,
 			Coordinator:         coord,
 			Transport:           mt,
-			Store:               sh,
+			Store:               store,
 			TailMaxBytes:        16 << 20,
 			TailMaxRecords:      2048,
 			CatchupLiveBufSize:  1024,
@@ -781,18 +791,12 @@ func TestResetFromSnapshotKeepalive(t *testing.T) {
 		return sh, rep
 	}
 
-	resetBackend = &slowResetKVSnapshotEngine{
-		MemKVSnapshotter: NewMemKVSnapshotter(nil),
-		delay:            resetDelay,
-		resetEntered:     make(chan struct{}),
-	}
-
-	n1Shard, n1Rep := openKVNode("n1", "n1:9000", NewMemKVSnapshotter(nil),
+	n1Shard, n1Rep := openKVNode("n1", "n1:9000", nil,
 		func(msgID uint8, payload []byte, next func() (uint8, []byte, error)) (uint8, []byte, error) {
 			if msgID == MsgCatchupBlockChunkReq {
 				if req, decErr := DecodeCatchupChunkReq(payload); decErr == nil && req.Filename == "" && req.Length == 0 {
 					keepalivesTotal.Add(1)
-					if resetBackend.inReset.Load() {
+					if resetGroup != nil && resetGroup.inReset.Load() {
 						keepalivesDuringReset.Add(1)
 					}
 				}
@@ -800,7 +804,14 @@ func TestResetFromSnapshotKeepalive(t *testing.T) {
 			return next()
 		},
 	)
-	n2Shard, n2Rep := openKVNode("n2", "n2:9000", resetBackend, nil)
+	n2Shard, n2Rep := openKVNode("n2", "n2:9000", func(g *KVGroup) shardStore {
+		resetGroup = &slowResetKVGroup{
+			KVGroup:      g,
+			delay:        resetDelay,
+			resetEntered: make(chan struct{}),
+		}
+		return resetGroup
+	}, nil)
 
 	_, err := coord.Propose(ctx, Command{
 		Type: CmdInit,
@@ -820,13 +831,19 @@ func TestResetFromSnapshotKeepalive(t *testing.T) {
 	require.NoError(t, n1Rep.ApplyTable(ctx, tbl))
 	grantKVTestLease(n1Rep, clk, 60*time.Second)
 
+	setOnPrimary := func(k kvstore.Key, val []byte) {
+		t.Helper()
+		_, setErr := n1Shard.Table().Set(ctx, kvstore.SetReq{Key: k, Value: val})
+		require.NoError(t, setErr)
+	}
+
 	// Seed snapshot keys on primary n1.
 	initialKeys := make(map[string][]byte, 4)
 	for i := range 4 {
 		name := fmt.Sprintf("snap-%d", i)
 		val := makeDeterministicVal(64<<10, byte(i+1))
 		initialKeys[name] = val
-		recordKVSetOnPrimary(t, ctx, n1Shard, makeKVTestKey("ka", name), val)
+		setOnPrimary(makeKVTestKey("ka", name), val)
 	}
 	require.NoError(t, n1Shard.FlushPendingReplicated())
 
@@ -848,10 +865,10 @@ func TestResetFromSnapshotKeepalive(t *testing.T) {
 		catchupErrCh <- n2Rep.RunFullCatchup(ctx, "n1:9000", catchupFS)
 	}()
 
-	// Wait until follower enters ResetFromSnapshot (CommitInstall), then write
-	// live mutations on primary n1 so replay tail replay is also exercised!
+	// Wait until follower enters ResetFromSnapshot, then write live mutations
+	// on primary n1 so replay tail replay is also exercised!
 	select {
-	case <-resetBackend.resetEntered:
+	case <-resetGroup.resetEntered:
 	case err := <-catchupErrCh:
 		t.Fatalf("catchup exited before entering ResetFromSnapshot: %v", err)
 	case <-time.After(10 * time.Second):
@@ -863,7 +880,7 @@ func TestResetFromSnapshotKeepalive(t *testing.T) {
 		name := fmt.Sprintf("live-%d", i)
 		val := makeDeterministicVal(4<<10, byte(i+40))
 		liveKeys[name] = val
-		recordKVSetOnPrimary(t, ctx, n1Shard, makeKVTestKey("ka", name), val)
+		setOnPrimary(makeKVTestKey("ka", name), val)
 	}
 
 	select {

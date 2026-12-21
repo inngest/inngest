@@ -41,14 +41,18 @@ func TestNodeWALStripeCheckpointIsolation(t *testing.T) {
 	n, err := NewNode(NodeConfig{NodeID: "n1", Clock: clk, WALFS: fs, WALStripes: 2, KeyTTL: time.Hour})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = n.Close() })
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = memPool.Close() })
+
 	var shards []deferredApplyShard
 	for _, sid := range []uint32{1, 2} {
 		require.NoError(t, n.walLayout.Bind(sid))
-		kv, err := OpenKVShard(KVShardConfig{
-			ShardID:          sid,
+		kv, err := OpenKVGroup(KVGroupConfig{
+			GroupID:          sid,
 			Clock:            clk,
 			WALCoord:         n.WALCoordinatorForShard(sid),
-			Backend:          NewMemKVSnapshotter(nil),
+			MemDB:            memPool.DBForGroup(sid),
 			DeferEngineApply: true,
 		})
 		require.NoError(t, err)
@@ -81,7 +85,7 @@ func TestNodeWALStripeCheckpointIsolation(t *testing.T) {
 		t.Fatal("no checkpoint rename")
 	}
 	require.Eventually(t, func() bool {
-		return shards[0].(*KVShard).EngineAppliedLSN()+shards[1].(*KVShard).EngineAppliedLSN() == 1
+		return shards[0].(*KVGroup).EngineAppliedLSN()+shards[1].(*KVGroup).EngineAppliedLSN() == 1
 	}, 5*time.Second, time.Millisecond)
 	release()
 	require.ErrorContains(t, <-done, "injected checkpoint rename failure")
@@ -89,7 +93,7 @@ func TestNodeWALStripeCheckpointIsolation(t *testing.T) {
 	require.Equal(t, uint64(2), n.KVMetrics().PersistCalls)
 	require.Equal(t, uint64(1), n.KVMetrics().PersistErrors)
 	for _, sh := range shards {
-		kv := sh.(*KVShard)
+		kv := sh.(*KVGroup)
 		sid := sh.ShardID()
 		w := n.shardWAL(sid)
 		if w.Halted() {
@@ -213,11 +217,15 @@ func TestNodeWALStripeTraceProgress(t *testing.T) {
 	n, err := NewNode(NodeConfig{NodeID: "n1", Clock: clk, WALFS: sim.NewSimFS(sim.NewRand(9345)), WALStripes: 2, KeyTTL: time.Hour})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = n.Close() })
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = memPool.Close() })
+
 	var got []uint32
 	var shards []deferredApplyShard
 	for _, sid := range []uint32{1, 4} {
 		require.NoError(t, n.walLayout.Bind(sid))
-		kv, err := OpenKVShard(KVShardConfig{ShardID: sid, Clock: clk, WALCoord: n.WALCoordinatorForShard(sid), Backend: NewMemKVSnapshotter(nil), DeferEngineApply: true, TraceSink: func(ev TraceEvent) {
+		kv, err := OpenKVGroup(KVGroupConfig{GroupID: sid, Clock: clk, WALCoord: n.WALCoordinatorForShard(sid), MemDB: memPool.DBForGroup(sid), DeferEngineApply: true, TraceSink: func(ev TraceEvent) {
 			if ev.Action == "KV.PersistCommit" {
 				got = append(got, sid)
 			}
@@ -229,7 +237,7 @@ func TestNodeWALStripeTraceProgress(t *testing.T) {
 	require.Same(t, n.shardWAL(1), n.shardWAL(4))
 	for i, sid := range []uint32{1, 4} {
 		key := kvTestKey(t, kvstore.KindValue, "ns", "stripe")
-		_, err := shards[i].(*KVShard).Table().Set(t.Context(), kvstore.SetReq{Key: key, Value: []byte("v")})
+		_, err := shards[i].(*KVGroup).Table().Set(t.Context(), kvstore.SetReq{Key: key, Value: []byte("v")})
 		require.NoError(t, err)
 		got = nil
 		require.NoError(t, n.persistDeferredCommits(shards))

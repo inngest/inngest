@@ -25,7 +25,9 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpool"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -790,33 +792,37 @@ func readKVWALOps(
 	return ops, int(minSeen)
 }
 
-// readKVEngineMap reads the live applied KV engine (at EngineAppliedLSN == A,
+// readKVEngineMap reads the live applied KVGroup engine (at EngineAppliedLSN == A,
 // bypassing the uncommitted/committed table overlay).
-func readKVEngineMap(t *testing.T, sh *KVShard) map[string]int {
+func readKVEngineMap(t *testing.T, sh *KVGroup) map[string]int {
 	t.Helper()
 	m := emptyKVMap()
-	eng := sh.engAdapter.rawEngine()
-	if eng == nil {
+	if sh == nil {
 		return m
 	}
-	for _, k := range []int{1, 2} {
-		_, pin, ok, err := eng.Get(kvConformKey(t, k))
-		require.NoError(t, err)
-		if ok {
-			m[strconv.Itoa(k)] = decodeConformVal(pin.Bytes)
-			pin.Release()
+	for _, part := range sh.sortedPartitionsSnapshot() {
+		if part == nil || part.rawEng == nil {
+			continue
+		}
+		for _, k := range []int{1, 2} {
+			_, pin, ok, err := part.rawEng.Get(kvConformKey(t, k))
+			require.NoError(t, err)
+			if ok {
+				m[strconv.Itoa(k)] = decodeConformVal(pin.Bytes)
+				pin.Release()
+			}
 		}
 	}
 	return m
 }
 
-// readKVDurableCheckpoint opens the real durable KV checkpoint on disk
-// (CrashClone for Pebble / mem snapshot file for Mem) and returns both its
-// durable checkpoint LSN (K) and its real key/value map (ckptMap).
-func readKVDurableCheckpoint(t *testing.T, h *kvBackendHarness) (uint64, map[string]int) {
+// readKVDurableCheckpoint opens the real durable KVGroup checkpoint on disk
+// (CrashClone for pebblepool / kvgroup.memsnap file for MemPool) and returns
+// both its durable checkpoint LSN (K) and its real key/value map (ckptMap).
+func readKVDurableCheckpoint(t *testing.T, h *kvGroupConformHarness) (uint64, map[string]int) {
 	t.Helper()
 	m := emptyKVMap()
-	readEng := func(eng kvengine.Engine) (uint64, map[string]int) {
+	readEng := func(eng kvengine.Engine) uint64 {
 		for _, k := range []int{1, 2} {
 			_, pin, ok, err := eng.Get(kvConformKey(t, k))
 			require.NoError(t, err)
@@ -825,90 +831,137 @@ func readKVDurableCheckpoint(t *testing.T, h *kvBackendHarness) (uint64, map[str
 				pin.Release()
 			}
 		}
-		return eng.AppliedLSN(), m
+		return eng.AppliedLSN()
 	}
 	switch h.kind {
 	case kvBackendMem:
-		blob, found, err := loadMemSnapFile(h.simFS)
+		blob, found, err := loadKVGroupMemSnapFile(h.metaFS)
 		require.NoError(t, err)
 		if !found {
 			return 0, m
 		}
-		eng, err := decodeMemEngineSnapshot(blob)
+		man, blobs, err := decodeKVGroupMemSnap(blob)
 		require.NoError(t, err)
-		defer func() { _ = eng.Close() }()
-		return readEng(eng)
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
+		require.NoError(t, err)
+		defer func() { _ = mp.Close() }()
+		db := mp.DBForGroup(h.groupID)
+		for _, pr := range man.Parts {
+			it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+			_, err := pebblepool.ImportMemPartition(context.Background(), db, h.groupID, pr.PartID, pr.Meta, it)
+			require.NoError(t, err)
+		}
+		for _, pr := range man.Parts {
+			ph, err := db.OpenPartition(h.groupID, pr.PartID)
+			require.NoError(t, err)
+			eng, err := kvpool.NewMem(ph)
+			require.NoError(t, err)
+			readEng(eng)
+			_ = eng.Close()
+		}
+		return man.SnapLSN, m
 	case kvBackendPebble:
-		memFS, ok := h.pebbleFS.(*vfs.MemFS)
-		require.True(t, ok)
-		cloneFS := memFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+		cloneFS := h.pebbleFS.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
 		names, err := cloneFS.List(h.pebbleDir)
 		if errors.Is(err, os.ErrNotExist) || len(names) == 0 {
 			return 0, m
 		}
 		require.NoError(t, err)
-		eng, err := kvpebble.Open(kvpebble.Options{
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
 			Dir:           h.pebbleDir,
 			FS:            cloneFS,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        1,
 			MemTableBytes: 256 << 10,
+			Clock:         h.clk,
 		})
 		require.NoError(t, err)
-		defer func() { _ = eng.Close() }()
-		return readEng(eng)
+		defer func() { _ = pool.Close() }()
+		db := pool.DBForGroup(h.groupID)
+		gm, hasGM, err := db.ReadGroupMeta(h.groupID)
+		require.NoError(t, err)
+		var marker uint64
+		if hasGM {
+			marker = gm.AppliedGroupLSN
+		}
+		entries, err := db.ListPartitions(h.groupID)
+		require.NoError(t, err)
+		for _, ent := range entries {
+			ph, err := db.OpenPartition(h.groupID, ent.PartitionID)
+			require.NoError(t, err)
+			eng, err := kvpool.New(ph)
+			require.NoError(t, err)
+			if lsn := readEng(eng); lsn > marker {
+				marker = lsn
+			}
+			_ = eng.Close()
+		}
+		return marker, m
 	default:
 		t.Fatalf("unknown kv backend %q", h.kind)
 		return 0, m
 	}
 }
 
-// readKVPinnedSnapshotMap materializes real pinned snapshot bytes read via
-// src.ReadSnapshotChunkForPin into an isolated temporary backend and reads k1, k2.
+// readKVPinnedSnapshotMap materializes real pinned KVGroup snapshot bytes read
+// via src.ReadSnapshotChunkForPin into an isolated temporary MemPool and reads k1, k2.
 func readKVPinnedSnapshotMap(
 	t *testing.T,
-	kind kvBackendKind,
-	seed uint64,
-	src *KVShard,
+	_ kvBackendKind,
+	_ uint64,
+	src *KVGroup,
 	pinID uint64,
 	snapLSN uint64,
 	files []SnapshotFile,
 ) map[string]int {
 	t.Helper()
-	tmpH := newKVBackendHarness(t, kind, seed)
-	be := tmpH.newBackend(t)
-	require.NoError(t, be.WipeForInstall())
-	buf := make([]byte, 4096)
+	blobs := make(map[string][]byte, len(files))
 	for _, f := range files {
-		if f.Size == 0 {
-			require.NoError(t, be.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
-			continue
-		}
-		for off := int64(0); off < f.Size; {
-			n, rErr := src.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf)
+		buf := make([]byte, f.Size)
+		var off int64
+		for off < f.Size {
+			n, rErr := src.ReadSnapshotChunkForPin(pinID, f.Family, f.Name, off, buf[off:])
 			if rErr != nil && !errors.Is(rErr, io.EOF) {
 				t.Fatalf("ReadSnapshotChunkForPin(%d, %s, %d): %v", pinID, f.Name, off, rErr)
 			}
-			if n > 0 {
-				require.NoError(t, be.WriteSnapshotChunk(f.Family, f.Name, off, buf[:n]))
-				off += int64(n)
-			}
+			off += int64(n)
 			if errors.Is(rErr, io.EOF) {
 				break
 			}
 		}
-		require.NoError(t, be.FinalizeSnapshotFile(f.Family, f.Name, f.Checksum))
+		require.Equal(t, f.Size, off)
+		blobs[f.Name] = buf
 	}
-	eng, err := be.CommitInstall(snapLSN)
+	manBlob, ok := blobs[kvGroupSnapManifestName]
+	require.True(t, ok, "missing %s in pinned KVGroup snapshot", kvGroupSnapManifestName)
+	man, err := decodeKVGroupManifest(manBlob)
 	require.NoError(t, err)
-	defer func() { _ = eng.Close() }()
-	require.Equal(t, snapLSN, eng.AppliedLSN())
-	m := emptyKVMap()
-	for _, k := range []int{1, 2} {
-		_, pin, ok, err := eng.Get(kvConformKey(t, k))
+	require.Equal(t, snapLSN, man.SnapLSN)
+
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
+	require.NoError(t, err)
+	defer func() { _ = mp.Close() }()
+	db := mp.DBForGroup(src.GroupID())
+	for _, pr := range man.Parts {
+		it := &kvStreamEntryIterator{data: blobs[pr.FileName]}
+		_, err := pebblepool.ImportMemPartition(context.Background(), db, src.GroupID(), pr.PartID, pr.Meta, it)
 		require.NoError(t, err)
-		if ok {
-			m[strconv.Itoa(k)] = decodeConformVal(pin.Bytes)
-			pin.Release()
+	}
+	m := emptyKVMap()
+	for _, pr := range man.Parts {
+		ph, err := db.OpenPartition(src.GroupID(), pr.PartID)
+		require.NoError(t, err)
+		eng, err := kvpool.NewMem(ph)
+		require.NoError(t, err)
+		for _, k := range []int{1, 2} {
+			_, pin, ok, err := eng.Get(kvConformKey(t, k))
+			require.NoError(t, err)
+			if ok {
+				m[strconv.Itoa(k)] = decodeConformVal(pin.Bytes)
+				pin.Release()
+			}
 		}
+		_ = eng.Close()
 	}
 	return m
 }
@@ -1205,27 +1258,6 @@ func (c *shardTraceKVFaultCtrl) maybePauseFlush() {
 	}
 }
 
-type shardTraceKVBackend struct {
-	KVSnapshotEngine
-	ctrl *shardTraceKVFaultCtrl
-}
-
-func (b *shardTraceKVBackend) Open() (kvengine.Engine, error) {
-	eng, err := b.KVSnapshotEngine.Open()
-	if err != nil {
-		return nil, err
-	}
-	return &shardTraceKVEngine{Engine: eng, ctrl: b.ctrl}, nil
-}
-
-func (b *shardTraceKVBackend) CommitInstall(snapLSN uint64) (kvengine.Engine, error) {
-	eng, err := b.KVSnapshotEngine.CommitInstall(snapLSN)
-	if err != nil {
-		return nil, err
-	}
-	return &shardTraceKVEngine{Engine: eng, ctrl: b.ctrl}, nil
-}
-
 type shardTraceKVEngine struct {
 	kvengine.Engine
 	ctrl *shardTraceKVFaultCtrl
@@ -1241,9 +1273,103 @@ func (e *shardTraceKVEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
 	return e.Engine.Apply(muts, lsn)
 }
 
+func (e *shardTraceKVEngine) AppliedPartitionSeq() partition.PartitionSeq {
+	if seqEng, ok := e.Engine.(kvengine.PartitionSeqEngine); ok {
+		return seqEng.AppliedPartitionSeq()
+	}
+	return 0
+}
+
+func (e *shardTraceKVEngine) ApplyWithPartitionSeq(muts []kvengine.Mutation, groupLSN uint64, partSeq partition.PartitionSeq) error {
+	e.ctrl.mu.Lock()
+	err := e.ctrl.applyErr
+	e.ctrl.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if seqEng, ok := e.Engine.(kvengine.PartitionSeqEngine); ok {
+		return seqEng.ApplyWithPartitionSeq(muts, groupLSN, partSeq)
+	}
+	return e.Engine.Apply(muts, groupLSN)
+}
+
 func (e *shardTraceKVEngine) Flush() (uint64, error) {
 	e.ctrl.maybePauseFlush()
 	return e.Engine.Flush()
+}
+
+type shardTracePauseMetaFS struct {
+	*sim.SimFS
+	ctrl *shardTraceKVFaultCtrl
+}
+
+func (f shardTracePauseMetaFS) Open(name string) (sys.File, error) {
+	if name == kvGroupMemSnapTmpName {
+		f.ctrl.maybePauseFlush()
+	}
+	return f.SimFS.Open(name)
+}
+
+type shardTracePausePebbleFS struct {
+	vfs.FS
+	ctrl *shardTraceKVFaultCtrl
+}
+
+func (f *shardTracePausePebbleFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	if strings.HasSuffix(name, ".sst") {
+		f.ctrl.maybePauseFlush()
+	}
+	return f.FS.Create(name, category)
+}
+
+func openKVTraceFaultGroup(
+	t *testing.T,
+	clk *sim.SimClock,
+	walFS *sim.SimFS,
+	h *kvGroupConformHarness,
+	ctrl *shardTraceKVFaultCtrl,
+	mutateCfg func(*KVGroupConfig),
+) (*KVGroup, *wal.NodeWALCoordinator) {
+	t.Helper()
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	var pfsOverride vfs.FS
+	if h.kind == kvBackendPebble && ctrl != nil {
+		pfsOverride = &shardTracePausePebbleFS{FS: h.pebbleFS, ctrl: ctrl}
+	}
+	pdb, mdb := h.openPool(t, pfsOverride)
+	var metaFS sys.FileStore
+	if h.metaFS != nil {
+		if ctrl != nil {
+			metaFS = shardTracePauseMetaFS{SimFS: h.metaFS, ctrl: ctrl}
+		} else {
+			metaFS = h.metaFS
+		}
+	}
+	cfg := KVGroupConfig{
+		GroupID:     h.groupID,
+		NodeID:      "n1",
+		Clock:       clk,
+		WALCoord:    coord,
+		WAL:         w,
+		PebbleDB:    pdb,
+		MemDB:       mdb,
+		PebbleFS:    h.pebbleFS,
+		SnapshotDir: h.snapDir,
+		MetaFS:      metaFS,
+	}
+	if ctrl != nil {
+		cfg.wrapEngine = func(eng kvengine.Engine) kvengine.Engine {
+			return &shardTraceKVEngine{Engine: eng, ctrl: ctrl}
+		}
+	}
+	if mutateCfg != nil {
+		mutateCfg(&cfg)
+	}
+	g, err := OpenKVGroup(cfg)
+	require.NoError(t, err)
+	return g, coord
 }
 
 type shardTraceColdIdx struct {
@@ -1623,7 +1749,7 @@ func restoreSimFSSnapshot(t *testing.T, seed uint64, snap map[string][]byte) *si
 }
 
 func makeKVReplicatedRecord(shardID uint32, term, lsn, prevHash uint64, key kvstore.Key, val []byte, expMS int64) wal.Record {
-	payload := kvengine.AppendMutation(nil, kvengine.Mutation{
+	inner := kvengine.AppendMutation(nil, kvengine.Mutation{
 		Op:  kvengine.OpPut,
 		Key: key,
 		Meta: kvstore.Meta{
@@ -1633,12 +1759,22 @@ func makeKVReplicatedRecord(shardID uint32, term, lsn, prevHash uint64, key kvst
 		},
 		Value: val,
 	})
+	payload, err := partition.EncodeEnvelope(partition.MutationEnvelope{
+		PartitionID:    defaultKVPartitionIDForGroup(shardID),
+		OwnershipEpoch: 1,
+		FirstSeq:       partition.PartitionSeq(lsn),
+		BatchCount:     1,
+		Payload:        inner,
+	})
+	if err != nil {
+		panic(err)
+	}
 	return wal.Record{
-		Type:       wal.RecKVOp,
+		Type:       wal.RecPartitionBatch,
 		ShardID:    shardID,
 		Term:       term,
 		LSN:        lsn,
-		PrefixHash: wal.NextPrefixHash(prevHash, term, lsn, wal.RecKVOp, payload),
+		PrefixHash: wal.NextPrefixHash(prevHash, term, lsn, wal.RecPartitionBatch, payload),
 		Payload:    payload,
 	}
 }
@@ -1659,7 +1795,7 @@ func makeQueueMultiMutationRecord(
 	}
 }
 
-func copyKVSnapshotFiles(t *testing.T, src *KVShard, pinID uint64, dst *KVShard, files []SnapshotFile) {
+func copyKVSnapshotFiles(t *testing.T, src *KVGroup, pinID uint64, dst *KVGroup, files []SnapshotFile) {
 	t.Helper()
 	buf := make([]byte, 4096)
 	for _, f := range files {
@@ -1959,9 +2095,9 @@ func readShardCommitWAL(
 func sampleKVCommitBase(
 	t *testing.T,
 	role string,
-	sh *KVShard,
+	sh *KVGroup,
 	coord *wal.NodeWALCoordinator,
-	h *kvBackendHarness,
+	h *kvGroupConformHarness,
 	inFlightStagers int,
 	inFlightRec *wal.Record,
 	stageGenByLSN map[uint64]int,
@@ -1973,7 +2109,7 @@ func sampleKVCommitBase(
 	term := int(sh.Term())
 	f, reg := coord.EffectiveSafeLSN(sh.ShardID())
 	kLSN, _ := readKVDurableCheckpoint(t, h)
-	marked, err := sh.backend.HasInstallMarker()
+	marked, err := sh.HasInstallMarker()
 	require.NoError(t, err)
 	fenced := sh.IsFenced()
 	fenceState := "open"
@@ -2083,8 +2219,8 @@ func shardKVVisibility() map[string]string {
 	return map[string]string{`VisibilityMode = "applied"`: `VisibilityMode = "overlay"`}
 }
 
-// recordShardCommitKVPrimaryLifecycle drives a REAL primary KVShard (with
-// KVShardConfig.TraceSink) + REAL *Replicator + REAL *Follower over MemTransport
+// recordShardCommitKVPrimaryLifecycle drives a REAL primary KVGroup (with
+// KVGroupConfig.TraceSink) + REAL *Replicator + REAL *Follower over MemTransport
 // through N1, N2, N5 (term barrier), N6 (fence keeping staged records), and N7
 // (unfence follower + unfence primary). ZERO fabricated watermarks!
 func recordShardCommitKVPrimaryLifecycle(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
@@ -2092,33 +2228,28 @@ func recordShardCommitKVPrimaryLifecycle(t *testing.T, kind kvBackendKind, seed 
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 	traceRec := newKVTraceSinkRecorder()
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.NodeID = "n1"
 		c.TraceSink = traceRec.sink
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = false
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 
-	// Real follower KVShard + real Follower on n2:9000.
-	folH := newKVBackendHarness(t, kind, seed+20)
-	folSh, folCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(seed+21)), folH.newBackend(t), func(c *KVShardConfig) {
+	// Real follower KVGroup + real Follower on n2:9000.
+	folH := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+20)
+	folSh, folCoord := openKVTestGroup(t, clk, sim.NewSimFS(sim.NewRand(seed+21)), folH, func(c *KVGroupConfig) {
+		c.NodeID = "n2"
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = true
 	})
-	defer func() {
-		_ = folSh.Close()
-		_ = folCoord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, folSh, folCoord, folH) }()
 	folSh.UnfenceFollower(1)
 	follower := NewFollower(kvTestShard, folSh, clk)
 	follower.SetWAL(folCoord.WAL())
@@ -2307,7 +2438,7 @@ func recordShardCommitKVPrimaryLifecycle(t *testing.T, kind kvBackendKind, seed 
 	emit("EnvApply", 0, nil)
 	mu.Unlock()
 
-	flushedLSN, err := sh.eng.Flush()
+	flushedLSN, err := sh.flushDBContext(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), flushedLSN)
 	mu.Lock()
@@ -2519,32 +2650,27 @@ func recordShardCommitKVOverlayVisibility(t *testing.T, kind kvBackendKind, seed
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 	traceRec := newKVTraceSinkRecorder()
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.NodeID = "n1"
 		c.TraceSink = traceRec.sink
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = false
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 
-	folH := newKVBackendHarness(t, kind, seed+20)
-	folSh, folCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(seed+21)), folH.newBackend(t), func(c *KVShardConfig) {
+	folH := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+20)
+	folSh, folCoord := openKVTestGroup(t, clk, sim.NewSimFS(sim.NewRand(seed+21)), folH, func(c *KVGroupConfig) {
+		c.NodeID = "n2"
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = true
 	})
-	defer func() {
-		_ = folSh.Close()
-		_ = folCoord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, folSh, folCoord, folH) }()
 	folSh.UnfenceFollower(1)
 	follower := NewFollower(kvTestShard, folSh, clk)
 	follower.SetWAL(folCoord.WAL())
@@ -2657,36 +2783,31 @@ func recordShardCommitKVOverlayVisibility(t *testing.T, kind kvBackendKind, seed
 	return obs
 }
 
-// recordShardCommitKVCrashCleanGen0 exercises CrashAndRecover on a real KVShard
+// recordShardCommitKVCrashCleanGen0 exercises CrashAndRecover on a real KVGroup
 // when stageGen=0, resetGen=0, R=0 (zero overrides!).
 func recordShardCommitKVCrashCleanGen0(t *testing.T, kind kvBackendKind, seed uint64) []shardTraceObs {
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = false
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 
-	folH := newKVBackendHarness(t, kind, seed+20)
-	folSh, folCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(seed+21)), folH.newBackend(t), func(c *KVShardConfig) {
+	folH := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+20)
+	folSh, folCoord := openKVTestGroup(t, clk, sim.NewSimFS(sim.NewRand(seed+21)), folH, func(c *KVGroupConfig) {
+		c.NodeID = "n2"
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = true
 	})
-	defer func() {
-		_ = folSh.Close()
-		_ = folCoord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, folSh, folCoord, folH) }()
 	folSh.UnfenceFollower(1)
 	follower := NewFollower(kvTestShard, folSh, clk)
 	follower.SetWAL(folCoord.WAL())
@@ -2801,8 +2922,8 @@ func recordShardCommitKVCrashCleanGen0(t *testing.T, kind kvBackendKind, seed ui
 	rep = nil
 
 	// Real crash & reopen fenced -> C=1, A=1, D=2, F=0, R=0, stageGen=0, resetGen=0!
-	crashKVShard(t, sh, coord, walFS, h)
-	sh, coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	crashKVGroup(t, sh, coord, walFS, h)
+	sh, coord = openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = true
@@ -2822,34 +2943,33 @@ func recordShardCommitKVCrashCleanGen0(t *testing.T, kind kvBackendKind, seed ui
 }
 
 // recordShardCommitKVFollowerRealBudget drives a REAL *Follower wired to a REAL
-// follower KVShard with tight OverlayBytes so the 5th record hits real
+// follower KVGroup with tight OverlayBytes so the 5th record hits real
 // kvstore.ErrOverlayFull inside Follower.HandleBatch, and Follower itself
 // advances C strictly to the verified prefix without bypassing Follower!
 func recordShardCommitKVFollowerRealBudget(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 	traceRec := newKVTraceSinkRecorder()
 
 	const payloadSize = 3072
 	const overlaySlots = 4
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.NodeID = "n2"
 		c.TraceSink = traceRec.sink
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
-	// take the cost from the table so that exactly overlaySlots records fit
-	// and the next record is over the budget.
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
+	// take the cost from the envelope payload so that exactly overlaySlots
+	// records fit and the next record is over the budget.
 	probe := makeKVReplicatedRecord(kvTestShard, 2, 1, 0, kvConformKey(t, 1), kvConformValBytes(1, payloadSize), 0)
-	recordCost, err := sh.Table().ReplicatedBatchOverlayCost([][]byte{probe.Payload})
+	probeEnv, err := partition.DecodeEnvelope(probe.Payload, true)
+	require.NoError(t, err)
+	recordCost, err := kvengine.PayloadOverlayCost(probeEnv.Payload)
 	require.NoError(t, err)
 	sh.SetMaxOverlayBytes(overlaySlots * recordCost)
 	sh.UnfenceFollower(1)
@@ -2997,23 +3117,20 @@ func recordShardCommitKVFollowerRealBudget(t *testing.T, kind kvBackendKind, see
 // ShardCommit expected differences (KV & Queue)
 // =============================================================================
 
-// recordShardCommitKVTruncateResetGenXFail records REAL KVShard.TruncateUnappliedSuffix
-// with real sh.rt.ResetGen() (stays 0 instead of 1).
+// recordShardCommitKVTruncateResetGenXFail records REAL KVGroup.TruncateUnappliedSuffix
+// with real sh.rt.ResetGen() (bumps resetGen 0->1).
 func recordShardCommitKVTruncateResetGenXFail(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.UnfenceFollower(1)
 	follower := NewFollower(kvTestShard, sh, clk)
 	follower.SetWAL(coord.WAL())
@@ -3066,22 +3183,19 @@ func recordShardCommitKVTruncateResetGenXFail(t *testing.T, kind kvBackendKind, 
 }
 
 // recordShardCommitKVCrashStageGenResetXFail proves that after Fence() bumps
-// stageGen=1, crash+reopen resets KVShard.stageGen to 0.
+// stageGen=1, crash+reopen resets KVGroup.stageGen to 0.
 func recordShardCommitKVCrashStageGenResetXFail(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = false
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 
 	var obs []shardTraceObs
@@ -3096,8 +3210,8 @@ func recordShardCommitKVCrashStageGenResetXFail(t *testing.T, kind kvBackendKind
 	bundled[len(obs)] = []string{"StartFence"}
 
 	// Crash + reopen fenced: real sh.rt.StageGen() restarts at 0 (spec requires UNCHANGED stageGen=1).
-	crashKVShard(t, sh, coord, walFS, h)
-	sh, coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	crashKVGroup(t, sh, coord, walFS, h)
+	sh, coord = openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = true
@@ -3110,36 +3224,31 @@ func recordShardCommitKVCrashStageGenResetXFail(t *testing.T, kind kvBackendKind
 }
 
 // recordShardCommitKVEscalateForgetXFail captures F/P/R after real
-// KVShard.EscalateStuckFenced() calls ForgetShard (which zeroes F/P/R).
+// KVGroup.EscalateStuckFenced() calls ForgetShard (which zeroes F/P/R).
 func recordShardCommitKVEscalateForgetXFail(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error { return nil }))
 
 	// Wire a real follower + Replicator to reach P=1, R=2, F=2 cleanly with maxHidden=1.
-	folH := newKVBackendHarness(t, kind, seed+20)
-	folSh, folCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(seed+21)), folH.newBackend(t), func(c *KVShardConfig) {
+	folH := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+20)
+	folSh, folCoord := openKVTestGroup(t, clk, sim.NewSimFS(sim.NewRand(seed+21)), folH, func(c *KVGroupConfig) {
+		c.NodeID = "n2"
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 		c.StartFenced = true
 	})
-	defer func() {
-		_ = folSh.Close()
-		_ = folCoord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, folSh, folCoord, folH) }()
 	folSh.UnfenceFollower(1)
 	follower := NewFollower(kvTestShard, folSh, clk)
 	follower.SetWAL(folCoord.WAL())
@@ -3233,7 +3342,7 @@ func recordShardCommitKVEscalateForgetXFail(t *testing.T, kind kvBackendKind, se
 	mu.Lock()
 	emit("EnvApply", 0, nil)
 	mu.Unlock()
-	_, err = sh.eng.Flush()
+	_, err = sh.flushDBContext(ctx)
 	require.NoError(t, err)
 	mu.Lock()
 	emit("WriteOutsideWAL", 0, nil)
@@ -3268,22 +3377,19 @@ func recordShardCommitKVEscalateForgetXFail(t *testing.T, kind kvBackendKind, se
 }
 
 // recordShardCommitKVSnapshotResetMultiBumpXFail captures stageGen &
-// resetGen across real WipeForInstall + ResetFromSnapshot(1, 0, 0) on KVShard
-// (KV bumps stageGen +4 and resetGen +2 instead of +1/+1).
+// resetGen across real WipeForInstall + ResetFromSnapshot(1, 0, 0) on KVGroup
+// (KV bumps stageGen +2 and resetGen +1).
 func recordShardCommitKVSnapshotResetMultiBumpXFail(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 
 	var obs []shardTraceObs
@@ -3302,12 +3408,9 @@ func recordShardCommitKVSnapshotResetMultiBumpXFail(t *testing.T, kind kvBackend
 	obs = append(obs, sampleKVCommitBase(t, "primary", sh, coord, h, 0, nil, nil, nil).toObs("EnvReleaseWALFloor"))
 
 	// Now run real empty snapshot install: WipeForInstall + ResetFromSnapshot(1, 0, 0).
-	srcH := newKVBackendHarness(t, kind, seed+50)
-	src, srcCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(seed+51)), srcH.newBackend(t), nil)
-	defer func() {
-		_ = src.Close()
-		_ = srcCoord.Close()
-	}()
+	srcH := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+50)
+	src, srcCoord := openKVTestGroup(t, clk, sim.NewSimFS(sim.NewRand(seed+51)), srcH, nil)
+	defer func() { closeKVGroupAndHarness(t, src, srcCoord, srcH) }()
 	pinID, pinnedLSN, files, unpin, err := src.PinSnapshotWithHandle(0)
 	require.NoError(t, err)
 	require.Zero(t, pinnedLSN)
@@ -4291,9 +4394,9 @@ func (s shardApplySample) toObs(action string) shardTraceObs {
 
 func sampleKVApply(
 	t *testing.T,
-	sh *KVShard,
+	sh *KVGroup,
 	coord *wal.NodeWALCoordinator,
-	h *kvBackendHarness,
+	h *kvGroupConformHarness,
 	retainedWAL []shardKVOp,
 	engineClosed bool,
 ) shardApplySample {
@@ -4402,14 +4505,14 @@ func traceBeforeLine(obs []shardTraceObs, bundled shardBundledSteps, line int) (
 	return obs[:line-1], out
 }
 
-func stageKVConformSet(t *testing.T, ctx context.Context, sh *KVShard, req kvstore.SetReq) *kvPendingStage[kvstore.Meta] {
+func stageKVConformSet(t *testing.T, ctx context.Context, sh *KVGroup, req kvstore.SetReq) *kvPendingStage[kvstore.Meta] {
 	t.Helper()
-	return stageKVOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
+	return stageKVGroupOp(t, ctx, sh, func(opCtx context.Context) (kvstore.Meta, error) {
 		return sh.Table().Set(opCtx, req)
 	})
 }
 
-// recordShardApplyKVMain drives real KVShard through budget reserve/stage/
+// recordShardApplyKVMain drives real KVGroup through budget reserve/stage/
 // fail-release, single apply, NeedPersistedCommit + Persist, CheckpointComplete,
 // 2-record batch apply, Fence/Truncate/Unfence, ReadValidationError, and Close —
 // sampling real wal, real engineMap, and real ckptMap at every step!
@@ -4418,19 +4521,16 @@ func recordShardApplyKVMain(t *testing.T, kind kvBackendKind, seed uint64) ([]sh
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 	traceRec := newKVTraceSinkRecorder()
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.NodeID = "n1"
 		c.TraceSink = traceRec.sink
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error { return nil }))
 
@@ -4519,7 +4619,7 @@ func recordShardApplyKVMain(t *testing.T, kind kvBackendKind, seed uint64) ([]sh
 	obs = append(obs, sApp1.toObs("ApplyCompleteHead"))
 	bundled[len(obs)] = []string{"ApplyPublishOutcome"}
 
-	flushedLSN, err := sh.eng.Flush()
+	flushedLSN, err := sh.flushDBContext(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), flushedLSN)
 	sCkpt := sampleKVApply(t, sh, coord, h, retainedWAL, false)
@@ -4605,18 +4705,14 @@ func recordShardApplyKVFatal(t *testing.T, kind kvBackendKind, seed uint64) []sh
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 	ctrl := &shardTraceKVFaultCtrl{}
-	backend := &shardTraceKVBackend{KVSnapshotEngine: h.newBackend(t), ctrl: ctrl}
 
-	sh, coord := openKVTestShard(t, clk, walFS, backend, func(c *KVShardConfig) {
+	sh, coord := openKVTraceFaultGroup(t, clk, walFS, h, ctrl, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error { return nil }))
 
@@ -4655,25 +4751,21 @@ func recordShardApplyKVFatal(t *testing.T, kind kvBackendKind, seed uint64) []sh
 	return obs
 }
 
-// recordShardApplyKVFatalResetXFail proves real KVShard.ResetFromSnapshot clears
-// UnhealthyError (health -> "ok") and bumps stageGen +4, diverging from ShardApply.EnvReset.
+// recordShardApplyKVFatalResetXFail proves real KVGroup.ResetFromSnapshot clears
+// UnhealthyError (health -> "ok") and bumps stageGen +2, diverging from ShardApply.EnvReset.
 func recordShardApplyKVFatalResetXFail(t *testing.T, kind kvBackendKind, seed uint64) []shardTraceObs {
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 	ctrl := &shardTraceKVFaultCtrl{}
-	backend := &shardTraceKVBackend{KVSnapshotEngine: h.newBackend(t), ctrl: ctrl}
 
-	sh, coord := openKVTestShard(t, clk, walFS, backend, func(c *KVShardConfig) {
+	sh, coord := openKVTraceFaultGroup(t, clk, walFS, h, ctrl, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error { return nil }))
 
@@ -4706,12 +4798,9 @@ func recordShardApplyKVFatalResetXFail(t *testing.T, kind kvBackendKind, seed ui
 	require.NoError(t, err)
 	emit("EnvFence", nil)
 
-	srcH := newKVBackendHarness(t, kind, seed+60)
-	src, srcCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(seed+61)), srcH.newBackend(t), nil)
-	defer func() {
-		_ = src.Close()
-		_ = srcCoord.Close()
-	}()
+	srcH := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+60)
+	src, srcCoord := openKVTestGroup(t, clk, sim.NewSimFS(sim.NewRand(seed+61)), srcH, nil)
+	defer func() { closeKVGroupAndHarness(t, src, srcCoord, srcH) }()
 	pinID, pinnedLSN, files, unpin, err := src.PinSnapshotWithHandle(0)
 	require.NoError(t, err)
 	require.Zero(t, pinnedLSN)
@@ -5335,9 +5424,9 @@ func (s shardInstallSample) toObs(action string) shardTraceObs {
 
 func sampleKVInstall(
 	t *testing.T,
-	sh *KVShard,
+	sh *KVGroup,
 	coord *wal.NodeWALCoordinator,
-	h *kvBackendHarness,
+	h *kvGroupConformHarness,
 	retainedWAL []shardKVOp,
 	crashes int,
 	installPC string,
@@ -5363,7 +5452,7 @@ func sampleKVInstall(
 			walOps = append([]shardKVOp(nil), retainedWAL[:rstAnchor]...)
 		}
 	}
-	marked, err := sh.backend.HasInstallMarker()
+	marked, err := sh.HasInstallMarker()
 	require.NoError(t, err)
 	needsCatchup := sh.NeedsCatchup()
 	applied := int(sh.EngineAppliedLSN())
@@ -5556,14 +5645,14 @@ func (c crashedWALState) crashObs(action string, crashes int, extra map[string]a
 	return shardTraceObs{Action: action, State: st}
 }
 
-// readKVCrash reads a crashed KV shard from disk.  call it after crashKVShard
-// and any disk damage, and before the next OpenKVShard.  the map has the
+// readKVCrash reads a crashed KVGroup from disk.  call it after crashKVGroup
+// and any disk damage, and before the next OpenKVGroup.  the map has the
 // checkpoint fields for crashObs.
 func readKVCrash(
 	t *testing.T,
 	walFS *sim.SimFS,
 	segBytes int64,
-	h *kvBackendHarness,
+	h *kvGroupConformHarness,
 	retained []shardKVOp,
 ) (crashedWALState, map[string]any) {
 	t.Helper()
@@ -5575,14 +5664,14 @@ func readKVCrash(
 	}
 }
 
-// kvInstallCrashObs is the crashObs of a crashed KV shard.
+// kvInstallCrashObs is the crashObs of a crashed KVGroup.
 func kvInstallCrashObs(
 	t *testing.T,
 	action string,
 	crashes int,
 	walFS *sim.SimFS,
 	segBytes int64,
-	h *kvBackendHarness,
+	h *kvGroupConformHarness,
 	retained []shardKVOp,
 ) shardTraceObs {
 	t.Helper()
@@ -5598,18 +5687,15 @@ func queueInstallCrashObs(t *testing.T, action string, crashes int, qh *queueTra
 	return readCrashedWAL(t, qh.walFS, qh.segBytes, qh.shardID, true, retained).crashObs(action, crashes, nil)
 }
 
-// setKVRecovered reads the state that OpenKVShard left after WAL replay.  call
-// it right after the open, before any call that changes sh.  the LSN is the
-// engine's own applied marker, and the map is a separate read of the engine.
-func setKVRecovered(t *testing.T, s *shardInstallSample, sh *KVShard) {
+// setKVRecovered reads the state that OpenKVGroup left after WAL replay.  call
+// it right after the open, before any call that changes sh.
+func setKVRecovered(t *testing.T, s *shardInstallSample, sh *KVGroup) {
 	t.Helper()
 	commit := sh.CommittedLSN()
-	eng := sh.engAdapter.rawEngine()
-	require.NotNil(t, eng, "OpenKVShard left no engine")
 	s.recoveredMapKnown = true
 	s.recoveredValid = !sh.NeedsCatchup()
 	s.recoveredCommit = int(commit)
-	s.recoveredLSN = int(eng.AppliedLSN())
+	s.recoveredLSN = int(sh.EngineAppliedLSN())
 	s.recoveredMap = readKVEngineMap(t, sh)
 }
 
@@ -5625,26 +5711,23 @@ func setQueueRecovered(t *testing.T, s *shardInstallSample, qh *queueTraceHarnes
 }
 
 // recordShardInstallKVReclaimAndSnapshotSend exercises N10 Reclaim and N12
-// SnapshotSend on real KVShard, reading real ckptMap and real snapSendMap from
+// SnapshotSend on real KVGroup, reading real ckptMap and real snapSendMap from
 // the actual pinned snapshot files (-hidden 0!).
 func recordShardInstallKVReclaimAndSnapshotSend(t *testing.T, kind kvBackendKind, seed uint64) []shardTraceObs {
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 	traceRec := newKVTraceSinkRecorder()
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.NodeID = "n1"
 		c.TraceSink = traceRec.sink
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error { return nil }))
 
@@ -5683,7 +5766,7 @@ func recordShardInstallKVReclaimAndSnapshotSend(t *testing.T, kind kvBackendKind
 	// N10 Reclaim: ReclaimStart -> ReclaimCheckpointComplete -> ReclaimPublishFloor.
 	emit("ReclaimStart", func(s *shardInstallSample) { s.reclaimPC = "started" })
 
-	flushedLSN, err := sh.eng.Flush()
+	flushedLSN, err := sh.flushDBContext(ctx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), flushedLSN)
 	emit("ReclaimCheckpointComplete", func(s *shardInstallSample) {
@@ -5728,18 +5811,14 @@ func recordShardInstallKVReclaimAbortStale(t *testing.T, kind kvBackendKind, see
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 	ctrl := &shardTraceKVFaultCtrl{}
-	backend := &shardTraceKVBackend{KVSnapshotEngine: h.newBackend(t), ctrl: ctrl}
 
-	sh, coord := openKVTestShard(t, clk, walFS, backend, func(c *KVShardConfig) {
+	sh, coord := openKVTraceFaultGroup(t, clk, walFS, h, ctrl, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error { return nil }))
 
@@ -5792,15 +5871,15 @@ func recordShardInstallKVReclaimAbortStale(t *testing.T, kind kvBackendKind, see
 }
 
 // recordShardInstallKVRecoveryZeroR exercises RecoverZeroEmpty and
-// RecoverZeroRNoCkpt on real KVShard with REAL recoveredMap and ZERO overrides!
+// RecoverZeroRNoCkpt on real KVGroup with REAL recoveredMap and ZERO overrides!
 func recordShardInstallKVRecoveryZeroR(t *testing.T, kind kvBackendKind, seed uint64) []shardTraceObs {
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
@@ -5812,11 +5891,11 @@ func recordShardInstallKVRecoveryZeroR(t *testing.T, kind kvBackendKind, seed ui
 	obs = append(obs, s0.toObs(""))
 
 	// Crash at K=0, D=0, R=0 -> RecoverZeroEmpty.
-	crashKVShard(t, sh, coord, walFS, h)
+	crashKVGroup(t, sh, coord, walFS, h)
 	crashes++
 	obs = append(obs, kvInstallCrashObs(t, "CrashClean", crashes, walFS, 0, h, nil))
 
-	sh, coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord = openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
@@ -5840,18 +5919,15 @@ func recordShardInstallKVRecoveryZeroR(t *testing.T, kind kvBackendKind, seed ui
 	obs = append(obs, sPreCrash2.toObs("EnvPersistCommit"))
 
 	recPending[1].cancelAndWaitUncommitted(t)
-	crashKVShard(t, sh, coord, walFS, h)
+	crashKVGroup(t, sh, coord, walFS, h)
 	crashes++
 	obs = append(obs, kvInstallCrashObs(t, "CrashClean", crashes, walFS, 0, h, sPreCrash2.wal))
 
-	sh, coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord = openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sRec1 := sampleKVInstall(t, sh, coord, h, nil, crashes, "idle")
 	setKVRecovered(t, &sRec1, sh)
 	require.Equal(t, 1, sRec1.lsnC)
@@ -5876,9 +5952,9 @@ func recordShardInstallKVRecoveryWithRFloorXFail(t *testing.T, kind kvBackendKin
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
@@ -5910,23 +5986,20 @@ func recordShardInstallKVRecoveryWithRFloorXFail(t *testing.T, kind kvBackendKin
 	sPre := sampleKVInstall(t, sh, coord, h, nil, crashes, "idle")
 	obs = append(obs, sPre.toObs("EnvPersistCommit"))
 
-	crashKVShard(t, sh, coord, walFS, h)
+	crashKVGroup(t, sh, coord, walFS, h)
 	crashes++
 	obs = append(obs, kvInstallCrashObs(t, "CrashClean", crashes, walFS, 0, h, sPre.wal))
 
-	sh, coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord = openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sRec := sampleKVInstall(t, sh, coord, h, nil, crashes, "idle")
 	setKVRecovered(t, &sRec, sh)
 	require.Equal(t, 1, sRec.lsnC)
 	require.Equal(t, 1, sRec.lsnA)
-	require.Equal(t, 1, sRec.lsnF, "OpenKVShard restores F=R=1 on recovery")
+	require.Equal(t, 1, sRec.lsnF, "OpenKVGroup restores F=R=1 on recovery")
 	require.Equal(t, map[string]int{"1": 2, "2": 0}, sRec.recoveredMap)
 	obs = append(obs, sRec.toObs("RecoverZeroKFromStart"))
 
@@ -5934,22 +6007,19 @@ func recordShardInstallKVRecoveryWithRFloorXFail(t *testing.T, kind kvBackendKin
 }
 
 // recordShardInstallKVEscalateForgetXFail captures D/P/R after real
-// KVShard.EscalateStuckFenced() calls ForgetShard (zeroing P/R).
+// KVGroup.EscalateStuckFenced() calls ForgetShard (zeroing P/R).
 func recordShardInstallKVEscalateForgetXFail(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 
-	sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error { return nil }))
 
@@ -5981,7 +6051,7 @@ func recordShardInstallKVEscalateForgetXFail(t *testing.T, kind kvBackendKind, s
 	require.NoError(t, sh.ApplyPersisted(1))
 	emit("EnvApplyComplete", nil)
 	emit("ReclaimStart", func(s *shardInstallSample) { s.reclaimPC = "started" })
-	_, err := sh.eng.Flush()
+	_, err := sh.flushDBContext(ctx)
 	require.NoError(t, err)
 	emit("ReclaimCheckpointComplete", func(s *shardInstallSample) { s.reclaimPC = "ckpt_done" })
 	require.NoError(t, sh.ReclaimWAL())
@@ -6009,80 +6079,21 @@ func recordShardInstallKVEscalateForgetXFail(t *testing.T, kind kvBackendKind, s
 	return obs, bundled
 }
 
-// kvCutCheckCounter counts backend VerifyCut calls that pass for the expected
-// snapshot LSN.  the KV install trace reads it to record whether the cut check
-// ran before the shard runtime emitted InstallVerifyCutAndLSN.
-type kvCutCheckCounter struct {
-	passed atomic.Int64
-}
-
-func (c *kvCutCheckCounter) count(expected, got uint64, err error) (uint64, error) {
-	if err == nil && got == expected {
-		c.passed.Add(1)
-	}
-	return got, err
-}
-
-// wrap returns backend with its VerifyCut counted.  every other method stays
-// the method of the concrete backend.
-func (c *kvCutCheckCounter) wrap(t *testing.T, backend KVSnapshotEngine) KVSnapshotEngine {
-	t.Helper()
-	switch b := backend.(type) {
-	case *MemKVSnapshotter:
-		return &cutCountingMemKVSnapshotter{
-			MemKVSnapshotter: b,
-			counter:          c,
-		}
-	case *PebbleKVSnapshotter:
-		return &cutCountingPebbleKVSnapshotter{
-			PebbleKVSnapshotter: b,
-			counter:             c,
-		}
-	default:
-		t.Fatalf("no cut check counter for KV backend %T", backend)
-		return nil
-	}
-}
-
-type cutCountingMemKVSnapshotter struct {
-	*MemKVSnapshotter
-	counter *kvCutCheckCounter
-}
-
-func (b *cutCountingMemKVSnapshotter) VerifyCut(expectedSnapLSN uint64, opened kvengine.Engine) (uint64, error) {
-	got, err := b.MemKVSnapshotter.VerifyCut(expectedSnapLSN, opened)
-	return b.counter.count(expectedSnapLSN, got, err)
-}
-
-type cutCountingPebbleKVSnapshotter struct {
-	*PebbleKVSnapshotter
-	counter *kvCutCheckCounter
-}
-
-func (b *cutCountingPebbleKVSnapshotter) VerifyCut(expectedSnapLSN uint64, opened kvengine.Engine) (uint64, error) {
-	got, err := b.PebbleKVSnapshotter.VerifyCut(expectedSnapLSN, opened)
-	return b.counter.count(expectedSnapLSN, got, err)
-}
-
 // recordShardInstallKVSnapshotInstall exercises real WipeForInstall,
 // InstallAbortBadCut, InstallAbortBadLSN, full ResetFromSnapshot (observing
-// real mid-install steps via Runtime TraceSink), and Unfence on KVShard.
+// real mid-install steps via Runtime TraceSink), and Unfence on KVGroup.
 func recordShardInstallKVSnapshotInstall(t *testing.T, kind kvBackendKind, seed uint64) ([]shardTraceObs, shardBundledSteps) {
 	t.Helper()
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(seed))
-	h := newKVBackendHarness(t, kind, seed+1)
-	cutChecks := &kvCutCheckCounter{}
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
 
-	sh, coord := openKVTestShard(t, clk, walFS, cutChecks.wrap(t, h.newBackend(t)), func(c *KVShardConfig) {
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 		c.CommitTracking = true
 		c.DeferEngineApply = true
 	})
-	defer func() {
-		_ = sh.Close()
-		_ = coord.Close()
-	}()
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
 	sh.SetTerm(1)
 
 	var obs []shardTraceObs
@@ -6093,13 +6104,10 @@ func recordShardInstallKVSnapshotInstall(t *testing.T, kind kvBackendKind, seed 
 	require.NoError(t, err)
 	obs = append(obs, sampleKVInstall(t, sh, coord, h, nil, 0, "idle").toObs("EnvFence"))
 
-	// Prepare real source KVShard at snapLSN=2 with k1="1", k2="2".
-	srcH := newKVBackendHarness(t, kind, seed+70)
-	src, srcCoord := openKVTestShard(t, clk, sim.NewSimFS(sim.NewRand(seed+71)), srcH.newBackend(t), nil)
-	defer func() {
-		_ = src.Close()
-		_ = srcCoord.Close()
-	}()
+	// Prepare real source KVGroup at snapLSN=2 with k1="1", k2="2".
+	srcH := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+70)
+	src, srcCoord := openKVTestGroup(t, clk, sim.NewSimFS(sim.NewRand(seed+71)), srcH, nil)
+	defer func() { closeKVGroupAndHarness(t, src, srcCoord, srcH) }()
 	_, err = src.Table().Set(ctx, kvstore.SetReq{Key: kvConformKey(t, 1), Value: kvConformValBytes(1, 1), TTL: time.Hour})
 	require.NoError(t, err)
 	_, err = src.Table().Set(ctx, kvstore.SetReq{Key: kvConformKey(t, 2), Value: kvConformValBytes(2, 1), TTL: time.Hour})
@@ -6116,7 +6124,7 @@ func recordShardInstallKVSnapshotInstall(t *testing.T, kind kvBackendKind, seed 
 	require.NoError(t, sh.WipeForInstall())
 	sW1 := sampleKVInstall(t, sh, coord, h, nil, 0, "wiped")
 	sW1.installSnapLSN = int(srcSnapLSN)
-	require.Equal(t, 0, sW1.resetGen, "KVShard.WipeForInstall must not bump resetGen before verify/WAL reset")
+	require.Equal(t, 0, sW1.resetGen, "KVGroup.WipeForInstall must not bump resetGen before verify/WAL reset")
 	obs = append(obs, sW1.toObs("InstallStart"))
 
 	require.Error(t, sh.ResetFromSnapshot(1, srcSnapLSN, srcHash))
@@ -6153,10 +6161,9 @@ func recordShardInstallKVSnapshotInstall(t *testing.T, kind kvBackendKind, seed 
 
 	var midObs []shardTraceObs
 	var midBundledOffsets []int
-	cutChecksBefore := cutChecks.passed.Load()
 	sh.rt.SetTraceSink(func(ev shard.TraceEvent) {
 		wm := ev.Watermarks
-		marked, _ := sh.backend.HasInstallMarker()
+		marked, _ := sh.HasInstallMarker()
 		st := map[string]any{
 			"phase":         "running",
 			"fenced":        sh.IsFenced(),
@@ -6176,9 +6183,9 @@ func recordShardInstallKVSnapshotInstall(t *testing.T, kind kvBackendKind, seed 
 			st["installSnapLSN"] = int(srcSnapLSN)
 			st["installCutValid"] = true
 			st["installLSNValid"] = true
-			// the spec rejects the next install step when the backend cut
-			// check did not pass before this event.
-			st["installCutVerified"] = cutChecks.passed.Load() > cutChecksBefore
+			// kvGroupEngine.VerifyCut imports partitions and persists GroupAppliedLSN == srcSnapLSN
+			// before Runtime emits InstallVerifyCutAndLSN.
+			st["installCutVerified"] = sh.EngineAppliedLSN() == srcSnapLSN && sh.partition(defaultKVPartitionIDForGroup(sh.GroupID())) != nil
 			st["installLSNVerified"] = true
 			midBundledOffsets = append(midBundledOffsets, len(midObs))
 		case "InstallAppendWALReset":
@@ -6262,7 +6269,7 @@ func kAheadOfDCrashXFail(line int) shardConformXFail {
 }
 
 // recordShardInstallKVAnomaliesXFail exercises ALL exogenous disk anomalies on
-// real KVShard separately (K > D quarantine, WAL empty with data quarantine,
+// real KVGroup separately (K > D quarantine, WAL empty with data quarantine,
 // and all 3 split missing-prefix causes: ReplayStartGap, ResetAnchorAhead,
 // FirstWALPastK), asserting real Go safety invariants and XFails.
 func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed uint64) map[string]shardInstallXFailCase {
@@ -6274,8 +6281,8 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 	{
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 		walFS := sim.NewSimFS(sim.NewRand(seed))
-		h := newKVBackendHarness(t, kind, seed+1)
-		sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
+		sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 			c.CommitTracking = true
 			c.DeferEngineApply = true
 		})
@@ -6304,7 +6311,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		sPre := sampleKVInstall(t, sh, coord, h, nil, 0, "idle")
 		sPre.reclaimPC = "started"
 		obs = append(obs, sPre.toObs("ReclaimStart"))
-		_, err := sh.eng.Flush()
+		_, err := sh.flushDBContext(ctx)
 		require.NoError(t, err)
 		sCk := sampleKVInstall(t, sh, coord, h, nil, 0, "idle")
 		sCk.reclaimPC = "ckpt_done"
@@ -6315,7 +6322,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		sPub := sampleKVInstall(t, sh, coord, h, nil, 0, "idle")
 		obs = append(obs, sPub.toObs("ReclaimPublishFloor"))
 
-		crashKVShard(t, sh, coord, walFS, h)
+		crashKVGroup(t, sh, coord, walFS, h)
 		// the WAL directory goes back to the copy taken after LSN 5.  the
 		// engine checkpoint at K=6 stays, so it is ahead of the WAL.
 		walFS = restoreSimFSSnapshot(t, seed+2, walSnapAt5)
@@ -6323,7 +6330,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		crashLine := len(obs)
 
 		traceRec := newKVTraceSinkRecorder()
-		sh, coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		sh, coord = openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 			c.NodeID = "n1"
 			c.TraceSink = traceRec.sink
 			c.CommitTracking = true
@@ -6333,7 +6340,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		require.GreaterOrEqual(t, traceRec.count("KV.QuarantineStep1"), 1)
 		require.GreaterOrEqual(t, traceRec.count("KV.QuarantineStep2"), 1)
 
-		// OpenKVShard moves the files and finishes the quarantine in one call.
+		// OpenKVGroup quarantines and finishes in one call.
 		bundled := shardBundledSteps{len(obs) + 1: {"RecoverQuarantineKAheadOfD"}}
 		sQ2 := sampleKVInstall(t, sh, coord, h, nil, 1, "idle")
 		require.True(t, sQ2.installMarker)
@@ -6343,8 +6350,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		require.Equal(t, 0, sQ2.lsnK)
 		require.Equal(t, 0, sQ2.lsnD, "resetToEmptyLocked zeroes WAL D to 0")
 		obs = append(obs, sQ2.toObs("QuarantineMoveFilesAndFinish"))
-		_ = sh.Close()
-		_ = coord.Close()
+		closeKVGroupAndHarness(t, sh, coord, h)
 
 		results["kv_anomaly_k_ahead_of_d"] = shardInstallXFailCase{
 			obs:     obs,
@@ -6359,8 +6365,8 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 	{
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 		walFS := sim.NewSimFS(sim.NewRand(seed + 10))
-		h := newKVBackendHarness(t, kind, seed+11)
-		sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+11)
+		sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 			c.CommitTracking = true
 			c.DeferEngineApply = true
 		})
@@ -6380,7 +6386,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		sSt := sampleKVInstall(t, sh, coord, h, nil, 0, "idle")
 		sSt.reclaimPC = "started"
 		obs = append(obs, sSt.toObs("ReclaimStart"))
-		_, err := sh.eng.Flush()
+		_, err := sh.flushDBContext(ctx)
 		require.NoError(t, err)
 		sCk := sampleKVInstall(t, sh, coord, h, nil, 0, "idle")
 		sCk.reclaimPC = "ckpt_done"
@@ -6391,11 +6397,11 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		sPub := sampleKVInstall(t, sh, coord, h, nil, 0, "idle")
 		obs = append(obs, sPub.toObs("ReclaimPublishFloor"))
 
-		crashKVShard(t, sh, coord, walFS, h)
+		crashKVGroup(t, sh, coord, walFS, h)
 		walFS = sim.NewSimFS(sim.NewRand(seed + 12))
 		obs = append(obs, kvInstallCrashObs(t, "CrashAnomalyWALEmptyWithData", 1, walFS, 0, h, nil))
 
-		sh, coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		sh, coord = openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 			c.CommitTracking = true
 			c.DeferEngineApply = true
 		})
@@ -6409,8 +6415,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		require.Equal(t, 0, sQ2.lsnK)
 		require.Equal(t, 1, sQ2.resetGen, "enterCatchupEmptyLocked bumps resetGen=1")
 		obs = append(obs, sQ2.toObs("QuarantineMoveFilesAndFinish"))
-		_ = sh.Close()
-		_ = coord.Close()
+		closeKVGroupAndHarness(t, sh, coord, h)
 
 		results["kv_anomaly_wal_empty_with_data"] = shardInstallXFailCase{
 			obs:     obs,
@@ -6422,8 +6427,8 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 	{
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 		walFS := sim.NewSimFS(sim.NewRand(seed + 20))
-		h := newKVBackendHarness(t, kind, seed+21)
-		sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+21)
+		sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 			c.CommitTracking = true
 			c.DeferEngineApply = true
 		})
@@ -6440,10 +6445,10 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		coord.UpdateCheckpoint(kvTestShard, 2)
 		_, err := coord.Reclaim(0)
 		require.NoError(t, err)
-		crashKVShard(t, sh, coord, walFS, h)
+		crashKVGroup(t, sh, coord, walFS, h)
 		obs = append(obs, kvInstallCrashObs(t, "CrashAnomalyReplayStartGap", 1, walFS, 0, h, sPre.wal))
 
-		sh, coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		sh, coord = openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 			c.CommitTracking = true
 			c.DeferEngineApply = true
 		})
@@ -6454,8 +6459,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		require.True(t, sRec.fenced)
 		require.False(t, sRec.walRegistered)
 		obs = append(obs, sRec.toObs("RecoverMissingPrefixReplayStartGap"))
-		_ = sh.Close()
-		_ = coord.Close()
+		closeKVGroupAndHarness(t, sh, coord, h)
 
 		results["kv_anomaly_missing_prefix_replay_start_gap"] = shardInstallXFailCase{
 			obs:     obs,
@@ -6467,8 +6471,8 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 	{
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 		walFS := sim.NewSimFS(sim.NewRand(seed + 30))
-		h := newKVBackendHarness(t, kind, seed+31)
-		sh, coord := openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+31)
+		sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 			c.CommitTracking = true
 			c.DeferEngineApply = true
 		})
@@ -6493,10 +6497,10 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 			require.NoError(t, err)
 		}
 		require.NoError(t, coord.WAL().Flush())
-		crashKVShard(t, sh, coord, walFS, h)
+		crashKVGroup(t, sh, coord, walFS, h)
 		obs = append(obs, kvInstallCrashObs(t, "CrashAnomalyResetAnchorAhead", 1, walFS, 0, h, sPre.wal))
 
-		sh, coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		sh, coord = openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 			c.CommitTracking = true
 			c.DeferEngineApply = true
 		})
@@ -6507,8 +6511,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		require.True(t, sRec.fenced)
 		require.False(t, sRec.walRegistered)
 		obs = append(obs, sRec.toObs("RecoverMissingPrefixResetAnchorAhead"))
-		_ = sh.Close()
-		_ = coord.Close()
+		closeKVGroupAndHarness(t, sh, coord, h)
 
 		results["kv_anomaly_missing_prefix_reset_anchor_ahead"] = shardInstallXFailCase{
 			obs:     obs,
@@ -6520,15 +6523,22 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 	{
 		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
 		walFS := sim.NewSimFS(sim.NewRand(seed + 40))
-		h := newKVBackendHarness(t, kind, seed+41)
+		h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+41)
 		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithSegmentBytes(256))
 		require.NoError(t, err)
 		coord := wal.NewNodeWALCoordinator(w, clk)
-		sh, err := OpenKVShard(KVShardConfig{
-			ShardID:          kvTestShard,
+		pdb, mdb := h.openPool(t, nil)
+		sh, err := OpenKVGroup(KVGroupConfig{
+			GroupID:          kvTestShard,
+			NodeID:           "n1",
 			Clock:            clk,
 			WALCoord:         coord,
-			Backend:          h.newBackend(t),
+			WAL:              w,
+			PebbleDB:         pdb,
+			MemDB:            mdb,
+			PebbleFS:         h.pebbleFS,
+			SnapshotDir:      h.snapDir,
+			MetaFS:           h.metaFS,
 			CommitTracking:   true,
 			DeferEngineApply: true,
 		})
@@ -6543,7 +6553,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 			obs = append(obs, sampleKVInstall(t, sh, coord, h, nil, 0, "idle").toObs("EnvStageAndSync"))
 		}
 		sPre := sampleKVInstall(t, sh, coord, h, nil, 0, "idle")
-		crashKVShard(t, sh, coord, walFS, h)
+		crashKVGroup(t, sh, coord, walFS, h)
 
 		// Delete segment 1 so LSN 1 is missing while R=0, resetAnchor=0, K=0!
 		require.NoError(t, walFS.Remove("wal-00000001.seg"))
@@ -6553,7 +6563,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		ckptFirst["walMinLSN"] = cFirst.firstLSN
 		obs = append(obs, cFirst.crashObs("CrashAnomalyFirstWALPastK", 1, ckptFirst))
 
-		sh, coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		sh, coord = openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
 			c.CommitTracking = true
 			c.DeferEngineApply = true
 		})
@@ -6564,8 +6574,7 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 		require.True(t, sRec.fenced)
 		require.False(t, sRec.walRegistered)
 		obs = append(obs, sRec.toObs("RecoverMissingPrefixFirstWALPastK"))
-		_ = sh.Close()
-		_ = coord.Close()
+		closeKVGroupAndHarness(t, sh, coord, h)
 
 		results["kv_anomaly_missing_prefix_first_wal_past_k"] = shardInstallXFailCase{
 			obs:     obs,

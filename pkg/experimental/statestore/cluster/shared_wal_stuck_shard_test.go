@@ -21,7 +21,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -3893,27 +3893,33 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 			disks := newStuckNodeDisks(rng, []uint32{shardID})
 			pebFS := disks.pebbleFS(disks.kvPebble)
 
-			openKV := func() (*wal.NodeWALCoordinator, *PebbleKVSnapshotter, *KVShard) {
+			openKV := func() (*wal.NodeWALCoordinator, *pebblepool.Pool, *KVGroup) {
 				w, err := wal.Open(disks.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true), wal.WithLZ4(false))
 				require.NoError(t, err)
 				walCoord := wal.NewNodeWALCoordinator(w, clk)
-				snap, err := NewPebbleKVSnapshotter(kvpebble.Options{
-					Dir: "kv/shard-22",
-					FS:  pebFS,
+				pool, err := pebblepool.Open(pebblepool.PoolConfig{
+					Dir:           "kv/pool-22",
+					FS:            pebFS,
+					Class:         pebblepool.ClassKV,
+					NumDBs:        1,
+					MemTableBytes: 256 << 10,
+					Clock:         clk,
 				})
 				require.NoError(t, err)
-				kv, err := OpenKVShard(KVShardConfig{
-					ShardID:  shardID,
-					Clock:    clk,
-					WALCoord: walCoord,
-					WAL:      w,
-					Backend:  snap,
+				kv, err := OpenKVGroup(KVGroupConfig{
+					GroupID:     shardID,
+					Clock:       clk,
+					WALCoord:    walCoord,
+					WAL:         w,
+					PebbleDB:    pool.DBForGroup(shardID),
+					PebbleFS:    pebFS,
+					SnapshotDir: "kv/shard-22",
 				})
 				require.NoError(t, err)
-				return walCoord, snap, kv
+				return walCoord, pool, kv
 			}
 
-			walCoord, snap, kv := openKV()
+			walCoord, pool, kv := openKV()
 			var tenant [32]byte
 			tenant[0] = 7
 			k1, err := kvstore.NewKey(tenant, kvstore.KindValue, "ns", "k1")
@@ -3921,13 +3927,13 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 			k2, err := kvstore.NewKey(tenant, kvstore.KindValue, "ns", "k2")
 			require.NoError(t, err)
 
-			setKV := func(sh *KVShard, k kvstore.Key, v []byte) {
+			setKV := func(sh *KVGroup, k kvstore.Key, v []byte) {
 				require.NoError(t, sh.WithTable(func(tbl *kvengine.Table) error {
 					_, setErr := tbl.Set(ctx, kvstore.SetReq{Key: k, Value: v, TTL: time.Hour})
 					return setErr
 				}))
 			}
-			getKV := func(sh *KVShard, k kvstore.Key) []byte {
+			getKV := func(sh *KVGroup, k kvstore.Key) []byte {
 				var got []byte
 				require.NoError(t, sh.WithTable(func(tbl *kvengine.Table) error {
 					_, v, getErr := tbl.Get(ctx, k, nil)
@@ -3945,7 +3951,7 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 			escalated, escErr := kv.EscalateStuckFenced()
 			require.False(t, escalated)
 			require.Error(t, escErr)
-			hasMarker, err := snap.HasInstallMarker()
+			hasMarker, err := kv.HasInstallMarker()
 			require.NoError(t, err)
 			require.False(t, hasMarker, "failed kv marker write must not leave install.inprogress behind")
 			require.False(t, kv.NeedsCatchup())
@@ -3955,14 +3961,16 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 			require.False(t, kv.IsFenced())
 			setKV(kv, k2, []byte("val-2"))
 			require.NoError(t, kv.Close())
+			require.NoError(t, pool.Close())
 			require.NoError(t, walCoord.Close())
 
-			walCoord2, snap2, kv2 := openKV()
+			walCoord2, pool2, kv2 := openKV()
 			defer func() {
 				_ = kv2.Close()
+				_ = pool2.Close()
 				_ = walCoord2.Close()
 			}()
-			hasMarker, err = snap2.HasInstallMarker()
+			hasMarker, err = kv2.HasInstallMarker()
 			require.NoError(t, err)
 			require.False(t, hasMarker)
 			require.False(t, kv2.NeedsCatchup(), "reopened kv shard must not enter NeedsCatchup")
@@ -3970,36 +3978,47 @@ func TestNodeSharedWALFailedMarkerWriteCleansUpAndPreservesData(t *testing.T) {
 			require.Equal(t, []byte("val-2"), getKV(kv2, k2))
 
 			// Pre-existing valid marker must survive a failed rewrite.
-			require.NoError(t, snap2.WriteInstallMarker())
+			require.NoError(t, kv2.writeInstallMarker())
 			disks.markerFault.Store(fault.kind)
-			require.Error(t, snap2.WriteInstallMarker())
+			require.Error(t, kv2.writeInstallMarker())
 			disks.markerFault.Store(stuckMarkerNoFault)
-			hasMarker, err = snap2.HasInstallMarker()
+			hasMarker, err = kv2.HasInstallMarker()
 			require.NoError(t, err)
 			require.True(t, hasMarker, "failed rewrite must preserve pre-existing kv install marker")
 		})
 	}
 
 	t.Run("kv_mem_snapshotter_cleanup", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 12, 13, 10, 20, 0, 0, time.UTC))
 		rng := sim.NewRand(9413)
 		disks := newStuckNodeDisks(rng, []uint32{23})
 		metaFS := stuckMarkerFileStore{FileStore: disks.shardFS[23][0], d: disks}
-		snap := NewMemKVSnapshotterWithFS(nil, metaFS)
+		memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = memPool.Close() })
+		kv, err := OpenKVGroup(KVGroupConfig{
+			GroupID: 23,
+			Clock:   clk,
+			MemDB:   memPool.DBForGroup(23),
+			MetaFS:  metaFS,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = kv.Close() })
 
 		disks.markerFault.Store(stuckMarkerWriteFault)
-		require.Error(t, snap.WriteInstallMarker())
-		hasMarker, err := snap.HasInstallMarker()
+		require.Error(t, kv.writeInstallMarker())
+		hasMarker, err := kv.HasInstallMarker()
 		require.NoError(t, err)
-		require.False(t, hasMarker, "MemKVSnapshotter must clean up marker on failed write")
+		require.False(t, hasMarker, "KVGroup MetaFS must clean up marker on failed write")
 
 		disks.markerFault.Store(stuckMarkerNoFault)
-		require.NoError(t, snap.WriteInstallMarker())
+		require.NoError(t, kv.writeInstallMarker())
 		disks.markerFault.Store(stuckMarkerSyncFault)
-		require.Error(t, snap.WriteInstallMarker())
+		require.Error(t, kv.writeInstallMarker())
 		disks.markerFault.Store(stuckMarkerNoFault)
-		hasMarker, err = snap.HasInstallMarker()
+		hasMarker, err = kv.HasInstallMarker()
 		require.NoError(t, err)
-		require.True(t, hasMarker, "MemKVSnapshotter must preserve pre-existing marker on failed rewrite")
+		require.True(t, hasMarker, "KVGroup MetaFS must preserve pre-existing marker on failed rewrite")
 	})
 }
 
@@ -4158,17 +4177,25 @@ func testIndeterminateInstallMarker(t *testing.T, install bool) {
 			walCoord := wal.NewNodeWALCoordinator(w, clk)
 			t.Cleanup(func() { _ = walCoord.Close() })
 
-			snap, err := NewPebbleKVSnapshotter(kvpebble.Options{
-				Dir: "kv/shard-42",
-				FS:  pebFS,
+			pool, err := pebblepool.Open(pebblepool.PoolConfig{
+				Dir:           "kv/pool-42",
+				FS:            pebFS,
+				Class:         pebblepool.ClassKV,
+				NumDBs:        1,
+				MemTableBytes: 256 << 10,
+				Clock:         clk,
 			})
 			require.NoError(t, err)
-			kv, err := OpenKVShard(KVShardConfig{
-				ShardID:  shardID,
-				Clock:    clk,
-				WALCoord: walCoord,
-				WAL:      w,
-				Backend:  snap,
+			t.Cleanup(func() { _ = pool.Close() })
+
+			kv, err := OpenKVGroup(KVGroupConfig{
+				GroupID:     shardID,
+				Clock:       clk,
+				WALCoord:    walCoord,
+				WAL:         w,
+				PebbleDB:    pool.DBForGroup(shardID),
+				PebbleFS:    pebFS,
+				SnapshotDir: "kv/shard-42",
 			})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = kv.Close() })
@@ -4193,7 +4220,7 @@ func testIndeterminateInstallMarker(t *testing.T, install bool) {
 
 			disks.markerFault.Store(stuckMarkerNoFault)
 			if fc.fault == stuckMarkerDirAndRemoveFault {
-				hasMarker, err := snap.HasInstallMarker()
+				hasMarker, err := kv.HasInstallMarker()
 				require.NoError(t, err)
 				require.True(t, hasMarker, "failed remove must leave KV install.inprogress on disk")
 			}
@@ -4583,17 +4610,25 @@ func TestNodeSharedWALKVWipeForInstallResistsConcurrentUnfence(t *testing.T) {
 			walCoord := wal.NewNodeWALCoordinator(w, clk)
 			t.Cleanup(func() { _ = walCoord.Close() })
 
-			snap, err := NewPebbleKVSnapshotter(kvpebble.Options{
-				Dir: "kv/shard-51",
-				FS:  blockFS,
+			pool, err := pebblepool.Open(pebblepool.PoolConfig{
+				Dir:           "kv/pool-51",
+				FS:            blockFS,
+				Class:         pebblepool.ClassKV,
+				NumDBs:        1,
+				MemTableBytes: 256 << 10,
+				Clock:         clk,
 			})
 			require.NoError(t, err)
-			kv, err := OpenKVShard(KVShardConfig{
-				ShardID:  shardID,
-				Clock:    clk,
-				WALCoord: walCoord,
-				WAL:      w,
-				Backend:  snap,
+			t.Cleanup(func() { _ = pool.Close() })
+
+			kv, err := OpenKVGroup(KVGroupConfig{
+				GroupID:     shardID,
+				Clock:       clk,
+				WALCoord:    walCoord,
+				WAL:         w,
+				PebbleDB:    pool.DBForGroup(shardID),
+				PebbleFS:    blockFS,
+				SnapshotDir: "kv/shard-51",
 			})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = kv.Close() })
@@ -4751,17 +4786,25 @@ func TestNodeSharedWALPebbleMkdirSyncEIOWithExistingMarker(t *testing.T) {
 		walCoord := wal.NewNodeWALCoordinator(w, clk)
 		t.Cleanup(func() { _ = walCoord.Close() })
 
-		snap, err := NewPebbleKVSnapshotter(kvpebble.Options{
-			Dir: "kv/shard-52",
-			FS:  eioFS,
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           "kv/pool-52",
+			FS:            eioFS,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        1,
+			MemTableBytes: 256 << 10,
+			Clock:         clk,
 		})
 		require.NoError(t, err)
-		kv, err := OpenKVShard(KVShardConfig{
-			ShardID:  shardID,
-			Clock:    clk,
-			WALCoord: walCoord,
-			WAL:      w,
-			Backend:  snap,
+		t.Cleanup(func() { _ = pool.Close() })
+
+		kv, err := OpenKVGroup(KVGroupConfig{
+			GroupID:     shardID,
+			Clock:       clk,
+			WALCoord:    walCoord,
+			WAL:         w,
+			PebbleDB:    pool.DBForGroup(shardID),
+			PebbleFS:    eioFS,
+			SnapshotDir: "kv/shard-52",
 		})
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = kv.Close() })
@@ -4777,9 +4820,9 @@ func TestNodeSharedWALPebbleMkdirSyncEIOWithExistingMarker(t *testing.T) {
 		_, _, _, err = kv.Fence()
 		require.NoError(t, err)
 
-		// Pre-create install.inprogress on disk without latching NeedsCatchup on KVShard.
-		require.NoError(t, snap.WriteInstallMarker())
-		hasMarker, err := snap.HasInstallMarker()
+		// Pre-create install.inprogress on disk without latching NeedsCatchup on KVGroup.
+		require.NoError(t, kv.writeInstallMarker())
+		hasMarker, err := kv.HasInstallMarker()
 		require.NoError(t, err)
 		require.True(t, hasMarker)
 		require.False(t, kv.NeedsCatchup())
@@ -4795,11 +4838,11 @@ func TestNodeSharedWALPebbleMkdirSyncEIOWithExistingMarker(t *testing.T) {
 		require.ErrorIs(t, escErr, syscall.EIO)
 		require.ErrorIs(t, escErr, engine.ErrInstallMarkerIndeterminate)
 		require.Zero(t, eioFS.openCalls.Load(), "EIO must occur in MkdirAllSynced before opening marker file")
-		require.True(t, kv.IsFenced(), "KVShard must remain fenced after indeterminate MkdirAllSynced EIO")
-		require.True(t, kv.NeedsCatchup(), "KVShard must latch NeedsCatchup when existing marker hits MkdirAllSynced EIO")
+		require.True(t, kv.IsFenced(), "KVGroup must remain fenced after indeterminate MkdirAllSynced EIO")
+		require.True(t, kv.NeedsCatchup(), "KVGroup must latch NeedsCatchup when existing marker hits MkdirAllSynced EIO")
 		require.False(t, w.IsShardForgotten(shardID), "indeterminate MkdirAllSynced EIO must keep shared WAL pinned")
 
-		hasMarker, err = snap.HasInstallMarker()
+		hasMarker, err = kv.HasInstallMarker()
 		require.NoError(t, err)
 		require.True(t, hasMarker, "existing install.inprogress must remain on disk")
 

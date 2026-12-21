@@ -14,6 +14,8 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -86,7 +88,7 @@ func assertAdversarialLSNOrder(t testing.TB, label string, w adversarialWatermar
 	}
 }
 
-func kvShardWatermarks(sh *KVShard, w *wal.WAL, shardID uint32) adversarialWatermarks {
+func kvShardWatermarks(sh *KVGroup, w *wal.WAL, shardID uint32) adversarialWatermarks {
 	_, durable, staged, _ := sh.WALState()
 	var persisted uint64
 	if w != nil {
@@ -856,12 +858,40 @@ func (e *adversarialKVEngine) Flush() (uint64, error) {
 func (e *adversarialKVEngine) Get(k kvstore.Key) (kvstore.Meta, kvengine.Pinned, bool, error) {
 	e.yield(kvAdvPointGetBefore)
 	if err := e.takeNextError(); err != nil {
+		// KVGroup applies wrapEngine outside kvGroupReadObservingEngine, so
+		// route injected read errors through the real observer to exercise
+		// KVGroup's RecordReadError + ClassifyError health latching path.
+		if obs, ok := e.Engine.(*kvGroupReadObservingEngine); ok {
+			obs.observeReadErr(err)
+		}
 		return kvstore.Meta{}, kvengine.Pinned{}, false, err
 	}
 	return e.Engine.Get(k)
 }
 
 func (e *adversarialKVEngine) Apply(muts []kvengine.Mutation, lsn uint64) error {
+	if err := e.beforeApply(lsn); err != nil {
+		return err
+	}
+	err := e.Engine.Apply(muts, lsn)
+	e.yield(kvAdvPointApplyAfter)
+	return err
+}
+
+func (e *adversarialKVEngine) ApplyWithPartitionSeq(muts []kvengine.Mutation, groupLSN uint64, partSeq partition.PartitionSeq) error {
+	if err := e.beforeApply(groupLSN); err != nil {
+		return err
+	}
+	err := e.Engine.(kvengine.PartitionSeqEngine).ApplyWithPartitionSeq(muts, groupLSN, partSeq)
+	e.yield(kvAdvPointApplyAfter)
+	return err
+}
+
+func (e *adversarialKVEngine) AppliedPartitionSeq() partition.PartitionSeq {
+	return e.Engine.(kvengine.PartitionSeqEngine).AppliedPartitionSeq()
+}
+
+func (e *adversarialKVEngine) beforeApply(lsn uint64) error {
 	if e.yieldPoint != "" {
 		sim.BuggifyYield(e.yieldPoint)
 	}
@@ -886,14 +916,10 @@ func (e *adversarialKVEngine) Apply(muts []kvengine.Mutation, lsn uint64) error 
 		}
 	}
 	e.mu.Unlock()
-
-	err := e.Engine.Apply(muts, lsn)
-	e.yield(kvAdvPointApplyAfter)
-	return err
+	return nil
 }
 
-type adversarialKVSnapshotter struct {
-	KVSnapshotEngine
+type adversarialKVEngineHolder struct {
 	yieldPoint string
 	failPerLSN int
 
@@ -901,34 +927,29 @@ type adversarialKVSnapshotter struct {
 	eng *adversarialKVEngine
 }
 
-func newAdversarialKVSnapshotter(inner KVSnapshotEngine, yieldPoint string, failPerLSN int) *adversarialKVSnapshotter {
-	return &adversarialKVSnapshotter{
-		KVSnapshotEngine: inner,
-		yieldPoint:       yieldPoint,
-		failPerLSN:       failPerLSN,
+func newAdversarialKVEngineHolder(yieldPoint string, failPerLSN int) *adversarialKVEngineHolder {
+	return &adversarialKVEngineHolder{
+		yieldPoint: yieldPoint,
+		failPerLSN: failPerLSN,
 	}
 }
 
-func (s *adversarialKVSnapshotter) Open() (kvengine.Engine, error) {
-	inner, err := s.KVSnapshotEngine.Open()
-	if err != nil {
-		return nil, err
-	}
+func (h *adversarialKVEngineHolder) Wrap(inner kvengine.Engine) kvengine.Engine {
 	wrapped := &adversarialKVEngine{
 		Engine:     inner,
-		yieldPoint: s.yieldPoint,
-		failPerLSN: s.failPerLSN,
+		yieldPoint: h.yieldPoint,
+		failPerLSN: h.failPerLSN,
 	}
-	s.mu.Lock()
-	s.eng = wrapped
-	s.mu.Unlock()
-	return wrapped, nil
+	h.mu.Lock()
+	h.eng = wrapped
+	h.mu.Unlock()
+	return wrapped
 }
 
-func (s *adversarialKVSnapshotter) CurrentEngine() *adversarialKVEngine {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.eng
+func (h *adversarialKVEngineHolder) CurrentEngine() *adversarialKVEngine {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.eng
 }
 
 func openAdversarialKVShard(
@@ -941,7 +962,7 @@ func openAdversarialKVShard(
 	commitTracking bool,
 	yieldPoint string,
 	failPerLSN int,
-) (*KVShard, *wal.WAL, *adversarialKVSnapshotter) {
+) (*KVGroup, *wal.WAL, *adversarialKVEngineHolder) {
 	t.Helper()
 	wfs := sim.NewSimFS(sim.NewRand(seed))
 	w, err := wal.Open(wfs,
@@ -950,24 +971,28 @@ func openAdversarialKVShard(
 		wal.WithSegmentBytes(32<<20),
 	)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
 	coord := wal.NewNodeWALCoordinator(w, clk)
-	snap := newAdversarialKVSnapshotter(NewMemKVSnapshotter(nil), yieldPoint, failPerLSN)
-	sh, err := OpenKVShard(KVShardConfig{
-		ShardID:          shardID,
+	t.Cleanup(func() { _ = coord.Close() })
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mp.Close() })
+	holder := newAdversarialKVEngineHolder(yieldPoint, failPerLSN)
+	sh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          shardID,
 		Clock:            clk,
 		WALCoord:         coord,
 		WAL:              w,
-		Backend:          snap,
+		MemDB:            mp.DBForGroup(shardID),
 		OverlayBytes:     overlayBytes,
 		CommitTracking:   commitTracking,
 		DeferEngineApply: deferApply,
+		wrapEngine:       holder.Wrap,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = sh.Close()
-		_ = w.Close()
-	})
-	return sh, w, snap
+	t.Cleanup(func() { _ = sh.Close() })
+	require.NotNil(t, sh.Table())
+	return sh, w, holder
 }
 
 // ============================================================================
@@ -992,7 +1017,7 @@ type kvLogicalSnapshot struct {
 
 func captureKVLogicalSnapshot(
 	ctx context.Context,
-	sh *KVShard,
+	sh *KVGroup,
 	valKeys map[string]kvstore.Key,
 	listKeys map[string]kvstore.Key,
 ) (kvLogicalSnapshot, error) {
@@ -1539,18 +1564,26 @@ func TestAdversarialPointHookDriverKV(t *testing.T) {
 
 		k := makeKVTestKey("adv-kv", "k1")
 		wantVal := makeDeterministicVal(1024, 11)
-		payload := kvengine.AppendMutation(nil, kvengine.Mutation{
+		kvPayload := kvengine.AppendMutation(nil, kvengine.Mutation{
 			Op:    kvengine.OpPut,
 			Key:   k,
 			Meta:  kvstore.Meta{Version: 1},
 			Value: wantVal,
 		})
+		payload, err := partition.EncodeEnvelope(partition.MutationEnvelope{
+			PartitionID:    defaultKVPartitionIDForGroup(shardID),
+			OwnershipEpoch: 1,
+			FirstSeq:       1,
+			BatchCount:     1,
+			Payload:        kvPayload,
+		})
+		require.NoError(t, err)
 		rec := wal.Record{
-			Type:       wal.RecKVOp,
+			Type:       wal.RecPartitionBatch,
 			ShardID:    shardID,
 			Term:       1,
 			LSN:        1,
-			PrefixHash: wal.NextPrefixHash(0, 1, 1, wal.RecKVOp, payload),
+			PrefixHash: wal.NextPrefixHash(0, 1, 1, wal.RecPartitionBatch, payload),
 			Payload:    payload,
 		}
 		require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{rec}, 1))
@@ -1597,18 +1630,26 @@ func TestAdversarialPointHookDriverKV(t *testing.T) {
 
 		k := makeKVTestKey("adv-kv", "k-transient")
 		wantVal := makeDeterministicVal(512, 23)
-		payload := kvengine.AppendMutation(nil, kvengine.Mutation{
+		kvPayload := kvengine.AppendMutation(nil, kvengine.Mutation{
 			Op:    kvengine.OpPut,
 			Key:   k,
 			Meta:  kvstore.Meta{Version: 1},
 			Value: wantVal,
 		})
+		payload, err := partition.EncodeEnvelope(partition.MutationEnvelope{
+			PartitionID:    defaultKVPartitionIDForGroup(shardID),
+			OwnershipEpoch: 1,
+			FirstSeq:       1,
+			BatchCount:     1,
+			Payload:        kvPayload,
+		})
+		require.NoError(t, err)
 		rec := wal.Record{
-			Type:       wal.RecKVOp,
+			Type:       wal.RecPartitionBatch,
 			ShardID:    shardID,
 			Term:       1,
 			LSN:        1,
-			PrefixHash: wal.NextPrefixHash(0, 1, 1, wal.RecKVOp, payload),
+			PrefixHash: wal.NextPrefixHash(0, 1, 1, wal.RecPartitionBatch, payload),
 			Payload:    payload,
 		}
 		require.NoError(t, sh.ApplyReplicatedWithCommit([]wal.Record{rec}, 1))
@@ -1660,10 +1701,10 @@ func TestAdversarialPointHookDriverKV(t *testing.T) {
 // kvAdvFixture tests reads of key k after replication, apply, and WAL reclaim.
 // after reclaim, Get must read the value from the engine.
 type kvAdvFixture struct {
-	sh   *KVShard
+	sh   *KVGroup
 	w    *wal.WAL
 	sid  uint32
-	snap *adversarialKVSnapshotter
+	snap *adversarialKVEngineHolder
 	k    kvstore.Key
 	want []byte
 	lsn  uint64
@@ -1693,16 +1734,26 @@ func newKVAdvFixture(t *testing.T, sid uint32, seed uint64, stage int) *kvAdvFix
 
 // replicate appends one put of k at the next LSN and commits it.
 func (f *kvAdvFixture) replicate(k kvstore.Key, val []byte) error {
-	payload := kvengine.AppendMutation(nil, kvengine.Mutation{
+	kvPayload := kvengine.AppendMutation(nil, kvengine.Mutation{
 		Op:    kvengine.OpPut,
 		Key:   k,
 		Meta:  kvstore.Meta{Version: 1},
 		Value: val,
 	})
 	lsn := f.lsn + 1
-	hash := wal.NextPrefixHash(f.hash, lsn, 1, wal.RecKVOp, payload)
+	payload, err := partition.EncodeEnvelope(partition.MutationEnvelope{
+		PartitionID:    defaultKVPartitionIDForGroup(f.sid),
+		OwnershipEpoch: 1,
+		FirstSeq:       partition.PartitionSeq(lsn),
+		BatchCount:     1,
+		Payload:        kvPayload,
+	})
+	if err != nil {
+		return err
+	}
+	hash := wal.NextPrefixHash(f.hash, lsn, 1, wal.RecPartitionBatch, payload)
 	rec := wal.Record{
-		Type:       wal.RecKVOp,
+		Type:       wal.RecPartitionBatch,
 		ShardID:    f.sid,
 		Term:       1,
 		LSN:        lsn,

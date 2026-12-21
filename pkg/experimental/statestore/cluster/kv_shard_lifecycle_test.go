@@ -20,8 +20,10 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
 )
@@ -133,7 +135,9 @@ type kvLifecycleRun struct {
 	largePad      string
 	ctx           context.Context
 	clk           *sim.SimClock
-	sh            *KVShard
+	sh            *KVGroup
+	pool          *pebblepool.Pool
+	memPool       *pebblepool.MemPool
 	coord         *wal.NodeWALCoordinator
 
 	// stopLifecycle ends the lifecycle goroutine and stop ends the clients
@@ -229,6 +233,58 @@ func (r *kvLifecycleRun) clientErr(op string, err error) {
 	}
 }
 
+func openKVLifecycleGroup(
+	t *testing.T,
+	kind kvBackendKind,
+	clk *sim.SimClock,
+	walFS sys.FileStore,
+	pebFS vfs.FS,
+	metaFS sys.FileStore,
+	modify func(*KVGroupConfig),
+) (*KVGroup, *pebblepool.Pool, *pebblepool.MemPool, *wal.NodeWALCoordinator) {
+	t.Helper()
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+
+	cfg := KVGroupConfig{
+		GroupID:  kvTestShard,
+		Clock:    clk,
+		WALCoord: coord,
+		WAL:      w,
+	}
+	var (
+		pool    *pebblepool.Pool
+		memPool *pebblepool.MemPool
+	)
+	switch kind {
+	case kvBackendPebble:
+		pool, err = pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           "kvpool",
+			FS:            pebFS,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        1,
+			MemTableBytes: 256 << 10,
+			Clock:         clk,
+		})
+		require.NoError(t, err)
+		cfg.PebbleDB = pool.DBForGroup(kvTestShard)
+		cfg.PebbleFS = pebFS
+		cfg.SnapshotDir = "kvsnap"
+	default:
+		memPool, err = pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(t, err)
+		cfg.MemDB = memPool.DBForGroup(kvTestShard)
+		cfg.MetaFS = metaFS
+	}
+	if modify != nil {
+		modify(&cfg)
+	}
+	sh, err := OpenKVGroup(cfg)
+	require.NoError(t, err)
+	return sh, pool, memPool, coord
+}
+
 func runKVLifecycle(t *testing.T, kind kvBackendKind, mode kvLifecycleMode, seed uint64, load time.Duration) {
 	rng := sim.NewRand(seed).Derive(string(kind) + "/" + mode.name)
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -239,8 +295,16 @@ func runKVLifecycle(t *testing.T, kind kvBackendKind, mode kvLifecycleMode, seed
 		clk:      clk,
 		nodeWake: make(chan struct{}, 1),
 	}
-	h := newKVBackendHarness(t, kind, rng.Uint64())
-	r.sh, r.coord = openKVTestShard(t, clk, sim.NewSimFS(rng.Derive("wal-fs")), h.newBackend(t), func(c *KVShardConfig) {
+	var (
+		pebFS  vfs.FS
+		metaFS sys.FileStore
+	)
+	if kind == kvBackendPebble {
+		pebFS = vfs.NewCrashableMem()
+	} else {
+		metaFS = sim.NewSimFS(rng.Derive("meta-fs"))
+	}
+	r.sh, r.pool, r.memPool, r.coord = openKVLifecycleGroup(t, kind, clk, sim.NewSimFS(rng.Derive("wal-fs")), pebFS, metaFS, func(c *KVGroupConfig) {
 		c.CommitTracking = mode.commitTracking
 		c.DeferEngineApply = mode.deferApply
 		c.OverlayBytes = kvLifecycleOverlayBytes
@@ -427,7 +491,20 @@ func (r *kvLifecycleRun) close(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		done <- errors.Join(r.sh.Close(), r.coord.Close())
+		var errs []error
+		if r.sh != nil {
+			errs = append(errs, r.sh.Close())
+		}
+		if r.pool != nil {
+			errs = append(errs, r.pool.Close())
+		}
+		if r.memPool != nil {
+			errs = append(errs, r.memPool.Close())
+		}
+		if r.coord != nil {
+			errs = append(errs, r.coord.Close())
+		}
+		done <- errors.Join(errs...)
 	}()
 	select {
 	case err := <-done:
@@ -1801,7 +1878,9 @@ func (r *kvLifecycleRun) settle(t *testing.T) {
 func (r *kvLifecycleRun) verify(t *testing.T, writers []*kvLifecycleWriter) (checked, open int) {
 	t.Helper()
 	tbl := r.sh.Table()
-	eng := r.sh.engAdapter.rawEngine()
+	part := r.sh.partition(defaultKVPartitionIDForGroup(kvTestShard))
+	require.NotNil(t, part)
+	eng := part.rawEng
 
 	for _, w := range writers {
 		for i := range w.values {
@@ -1896,7 +1975,7 @@ func TestKVShardLifecyclePebbleCompoundBoundary(t *testing.T) {
 	rng := sim.NewRand(seed).Derive("pebble-compound-boundary")
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	walFS := sim.NewSimFS(rng.Derive("wal-fs"))
-	h := newKVBackendHarness(t, kvBackendPebble, rng.Uint64())
+	pebFS := vfs.NewCrashableMem()
 
 	mode := kvLifecycleModes[0] // commit_tracking_deferred_apply
 	r := &kvLifecycleRun{
@@ -1912,7 +1991,7 @@ func TestKVShardLifecyclePebbleCompoundBoundary(t *testing.T) {
 
 	openShard := func() {
 		t.Helper()
-		r.sh, r.coord = openKVTestShard(t, clk, walFS, h.newBackend(t), func(c *KVShardConfig) {
+		r.sh, r.pool, r.memPool, r.coord = openKVLifecycleGroup(t, kvBackendPebble, clk, walFS, pebFS, nil, func(c *KVGroupConfig) {
 			c.CommitTracking = mode.commitTracking
 			c.DeferEngineApply = mode.deferApply
 			c.OverlayBytes = r.overlayBytes
@@ -1924,7 +2003,7 @@ func TestKVShardLifecyclePebbleCompoundBoundary(t *testing.T) {
 				}
 			}
 		})
-		require.Equal(t, KVPebbleSnapshotEngineTag, r.sh.SnapshotEngineTag())
+		require.Equal(t, KVGroupPebbleSnapshotEngineTag, r.sh.SnapshotEngineTag())
 	}
 
 	openShard()
@@ -2020,8 +2099,9 @@ func TestKVShardLifecyclePebbleCompoundBoundary(t *testing.T) {
 		t.Helper()
 		// Crash-clone Pebble BEFORE closing so unflushed memtable state is
 		// genuinely discarded on the power-loss filesystem image.
-		h.crashWithConfig(cfg)
+		pebFS = pebFS.CrashClone(cfg)
 		require.NoError(t, r.sh.Close())
+		require.NoError(t, r.pool.Close())
 		require.NoError(t, r.coord.Close())
 		walFS.Crash(sim.PowerLossDropAll)
 
@@ -2066,6 +2146,7 @@ func TestKVShardLifecyclePebbleCompoundBoundary(t *testing.T) {
 	// SSTs/blobs with zero WAL replay required.
 	require.NoError(t, r.sh.ReclaimWAL())
 	require.NoError(t, r.sh.Close())
+	require.NoError(t, r.pool.Close())
 	require.NoError(t, r.coord.Close())
 	openShard()
 	r.sh.Unfence(r.term)

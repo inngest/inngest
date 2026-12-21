@@ -20,7 +20,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -359,15 +359,17 @@ type snapMatrixNode struct {
 	snap     FileSnapshotStore
 
 	// Concrete typed handles (at most one non-nil).
-	runEng   *engine.Engine
-	idemSt   *IdemStore
-	kvSh     *KVShard
-	queueSh  *QueueShard
-	coldQ    *coldqueue.ODirectFIFOWheelStore
-	qPebIdx  *queueengine.PebbleColdIndex
-	qMemIdx  *queueengine.MemColdIndex
-	kvSnap   KVSnapshotEngine
-	reopened int
+	runEng    *engine.Engine
+	idemSt    *IdemStore
+	kvSh      *KVGroup
+	kvPool    *pebblepool.Pool
+	kvMemPool *pebblepool.MemPool
+	queueSh   *QueueShard
+	coldQ     *coldqueue.ODirectFIFOWheelStore
+	qPebIdx   *queueengine.PebbleColdIndex
+	qMemIdx   *queueengine.MemColdIndex
+	kvSnap    interface{ HasInstallMarker() (bool, error) }
+	reopened  int
 }
 
 func newSnapMatrixNode(t *testing.T, f snapMatrixFactory, clk sys.Clock, opts snapMatrixNodeOpts) *snapMatrixNode {
@@ -488,51 +490,64 @@ func (n *snapMatrixNode) openWithHooksAfterWAL(postWALHooks matrixSimFSHooks) er
 		return nil
 
 	case snapFactoryKVMem:
-		backend := NewMemKVSnapshotterWithFS(nil, n.engHook)
-		sh, err := OpenKVShard(KVShardConfig{
-			ShardID:        n.opts.shardID,
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, n.clk)
+		if err != nil {
+			cleanupWAL()
+			return err
+		}
+		sh, err := OpenKVGroup(KVGroupConfig{
+			GroupID:        n.opts.shardID,
 			Clock:          n.clk,
 			WALCoord:       wc,
-			Backend:        backend,
+			MemDB:          mp.DBForGroup(n.opts.shardID),
+			MetaFS:         n.engHook,
 			OverlayBytes:   2 << 20,
 			CommitTracking: n.opts.commitTracking,
 			StartFenced:    n.opts.startFenced,
 		})
 		if err != nil {
+			_ = mp.Close()
 			cleanupWAL()
 			return err
 		}
-		n.kvSnap = backend
+		n.kvMemPool = mp
+		n.kvSnap = sh
 		n.kvSh = sh
 		n.store = sh
 		n.snap = sh
 		return nil
 
 	case snapFactoryKVPebble:
-		backend, err := NewPebbleKVSnapshotter(kvpebble.Options{
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
 			Dir:           n.pebbleDir,
 			FS:            n.pebbleHook,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        1,
 			MemTableBytes: 256 << 10,
+			Clock:         n.clk,
 		})
 		if err != nil {
 			cleanupWAL()
 			return err
 		}
-		sh, err := OpenKVShard(KVShardConfig{
-			ShardID:        n.opts.shardID,
+		sh, err := OpenKVGroup(KVGroupConfig{
+			GroupID:        n.opts.shardID,
 			Clock:          n.clk,
 			WALCoord:       wc,
-			Backend:        backend,
+			PebbleDB:       pool.DBForGroup(n.opts.shardID),
+			PebbleFS:       n.pebbleHook,
+			SnapshotDir:    n.pebbleDir + "-snap",
 			OverlayBytes:   2 << 20,
 			CommitTracking: n.opts.commitTracking,
 			StartFenced:    n.opts.startFenced,
 		})
 		if err != nil {
-			_ = backend.Close()
+			_ = pool.Close()
 			cleanupWAL()
 			return err
 		}
-		n.kvSnap = backend
+		n.kvPool = pool
+		n.kvSnap = sh
 		n.kvSh = sh
 		n.store = sh
 		n.snap = sh
@@ -630,6 +645,14 @@ func (n *snapMatrixNode) closeHandles() {
 		if n.kvSh != nil {
 			_ = n.kvSh.Close()
 			n.kvSh = nil
+		}
+		if n.kvPool != nil {
+			_ = n.kvPool.Close()
+			n.kvPool = nil
+		}
+		if n.kvMemPool != nil {
+			_ = n.kvMemPool.Close()
+			n.kvMemPool = nil
 		}
 		n.kvSnap = nil
 	case snapFactoryQueueMem, snapFactoryQueuePeb:
@@ -1392,7 +1415,7 @@ func newMatrixPrimaryClusterStopped(t *testing.T, f snapMatrixFactory, clk sys.C
 // takes several chunks.
 func matrixCatchupChunkBytes(f snapMatrixFactory) int {
 	switch f.id {
-	case snapFactoryKVMem:
+	case snapFactoryKVMem, snapFactoryKVPebble:
 		return 512
 	case snapFactoryIdemMem:
 		return 128
@@ -1747,7 +1770,7 @@ func injectFileSnapN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSna
 		// before wipe removes old files.
 		var sawMarker atomic.Bool
 		switch recv.factory.id {
-		case snapFactoryIdemPebble, snapFactoryKVPebble:
+		case snapFactoryIdemPebble:
 			recv.pebbleHook.setHooks(matrixVFSHooks{
 				onCreate: func(name string) error {
 					if isInstallMarkerName(name) {
@@ -1756,6 +1779,20 @@ func injectFileSnapN13Crash(t *testing.T, recv *snapMatrixNode, snap capturedSna
 					return nil
 				},
 				onRemoveAll: func(name string) error {
+					if sawMarker.Load() {
+						recv.freezeDiskForAbruptCrash()
+						return errMatrixSimulatedCrash
+					}
+					return nil
+				},
+			})
+		case snapFactoryKVPebble:
+			recv.pebbleHook.setHooks(matrixVFSHooks{
+				onCreate: func(name string) error {
+					if isInstallMarkerName(name) {
+						sawMarker.Store(true)
+						return nil
+					}
 					if sawMarker.Load() {
 						recv.freezeDiskForAbruptCrash()
 						return errMatrixSimulatedCrash
@@ -2073,9 +2110,35 @@ func runMatrixScenario2DoubleCrash(t *testing.T, f snapMatrixFactory, seed uint6
 				}
 				return nil
 			}
-		case snapFactoryIdemPebble, snapFactoryKVPebble:
+		case snapFactoryIdemPebble:
 			pebHooks.onRename = func(_, newName string) error {
 				if strings.Contains(newName, "quarantine") {
+					return quarantineErr
+				}
+				return nil
+			}
+		case snapFactoryKVPebble:
+			var sawQuarMarker atomic.Bool
+			pebHooks.onCreate = func(name string) error {
+				if isInstallMarkerName(name) {
+					sawQuarMarker.Store(true)
+					return nil
+				}
+				if sawQuarMarker.Load() {
+					return quarantineErr
+				}
+				return nil
+			}
+		case snapFactoryKVMem:
+			var sawQuarMarker atomic.Bool
+			engHooks.onOpen = func(name string) error {
+				if isInstallMarkerName(name) {
+					sawQuarMarker.Store(true)
+				}
+				return nil
+			}
+			engHooks.onRemove = func(name string) error {
+				if sawQuarMarker.Load() && name == kvGroupMemSnapName {
 					return quarantineErr
 				}
 				return nil
@@ -3020,7 +3083,7 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 	{
 		var sawMarker atomic.Bool
 		switch f.id {
-		case snapFactoryIdemPebble, snapFactoryKVPebble:
+		case snapFactoryIdemPebble:
 			node.pebbleHook.setHooks(matrixVFSHooks{
 				onCreate: func(name string) error {
 					if isInstallMarkerName(name) {
@@ -3029,6 +3092,19 @@ func runMatrixScenario10ConcurrentReadsDuringWipe(t *testing.T, f snapMatrixFact
 					return nil
 				},
 				onRemoveAll: func(_ string) error {
+					if sawMarker.Load() {
+						signalAndWait()
+					}
+					return nil
+				},
+			})
+		case snapFactoryKVPebble:
+			node.pebbleHook.setHooks(matrixVFSHooks{
+				onCreate: func(name string) error {
+					if isInstallMarkerName(name) {
+						sawMarker.Store(true)
+						return nil
+					}
 					if sawMarker.Load() {
 						signalAndWait()
 					}

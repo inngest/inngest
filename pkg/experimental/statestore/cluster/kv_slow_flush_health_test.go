@@ -319,7 +319,18 @@ func TestKVPromotionSlowDrainRecoversWithoutRestart(t *testing.T) {
 		require.True(t, ok)
 		require.True(t, srElect.WaitLeaseBeforeOpen)
 
-		h := newKVBackendHarness(t, kvBackendPebble, 9301)
+		pfs := vfs.NewMem()
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           "kvpool",
+			FS:            pfs,
+			Class:         pebblepool.ClassKV,
+			NumDBs:        1,
+			MemTableBytes: 256 << 10,
+			Clock:         clk,
+		})
+		require.NoError(t, err)
+		defer func() { _ = pool.Close() }()
+
 		stalledEng := &stalledHealthEngine{
 			applyBlockCh: make(chan struct{}),
 			applyEntered: make(chan struct{}, 4),
@@ -334,15 +345,21 @@ func TestKVPromotionSlowDrainRecoversWithoutRestart(t *testing.T) {
 		walCoord := wal.NewNodeWALCoordinator(w, clk)
 		defer func() { _ = walCoord.Close() }()
 
-		sh, err := OpenKVShard(KVShardConfig{
-			ShardID:          shardID,
+		sh, err := OpenKVGroup(KVGroupConfig{
+			GroupID:          shardID,
 			Clock:            clk,
 			WALCoord:         walCoord,
 			WAL:              w,
-			Backend:          &stalledHealthBackend{KVSnapshotEngine: h.newBackend(t), eng: stalledEng},
+			PebbleDB:         pool.DBForGroup(shardID),
+			PebbleFS:         pfs,
+			SnapshotDir:      "kvsnap",
 			CommitTracking:   false,
 			StartFenced:      false,
 			DeferEngineApply: true,
+			wrapEngine: func(eng kvengine.Engine) kvengine.Engine {
+				stalledEng.Engine = eng
+				return stalledEng
+			},
 		})
 		require.NoError(t, err)
 		defer func() {

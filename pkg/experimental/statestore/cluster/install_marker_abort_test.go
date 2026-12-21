@@ -14,7 +14,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
-	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine/kvpebble"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -318,11 +318,15 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 				defer func() { _ = pWAL.Close() }()
 				pCoord := wal.NewNodeWALCoordinator(pWAL, clk)
 				defer func() { _ = pCoord.Close() }()
-				prim, err := OpenKVShard(KVShardConfig{
-					ShardID:  shardID,
+				pPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+				require.NoError(t, err)
+				defer func() { _ = pPool.Close() }()
+				prim, err := OpenKVGroup(KVGroupConfig{
+					GroupID:  shardID,
 					Clock:    clk,
 					WALCoord: pCoord,
-					Backend:  NewMemKVSnapshotterWithFS(nil, sim.NewSimFS(sim.NewRand(1012))),
+					MemDB:    pPool.DBForGroup(shardID),
+					MetaFS:   sim.NewSimFS(sim.NewRand(1012)),
 				})
 				require.NoError(t, err)
 				defer func() { _ = prim.Close() }()
@@ -343,22 +347,25 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 				fMetaRaw := sim.NewSimFS(sim.NewRand(1014))
 				fMetaFault := &markerFaultFileStore{SimFS: fMetaRaw}
 
-				openFollower := func(meta sys.FileStore) (*wal.WAL, *wal.NodeWALCoordinator, *KVShard) {
+				openFollower := func(meta sys.FileStore) (*wal.WAL, *wal.NodeWALCoordinator, *pebblepool.MemPool, *KVGroup) {
 					w, wErr := wal.Open(fWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 					require.NoError(t, wErr)
 					c := wal.NewNodeWALCoordinator(w, clk)
-					sh, sErr := OpenKVShard(KVShardConfig{
-						ShardID:     shardID,
+					mp, mpErr := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+					require.NoError(t, mpErr)
+					sh, sErr := OpenKVGroup(KVGroupConfig{
+						GroupID:     shardID,
 						Clock:       clk,
 						WALCoord:    c,
-						Backend:     NewMemKVSnapshotterWithFS(nil, meta),
+						MemDB:       mp.DBForGroup(shardID),
+						MetaFS:      meta,
 						StartFenced: true,
 					})
 					require.NoError(t, sErr)
-					return w, c, sh
+					return w, c, mp, sh
 				}
 
-				fWAL, fCoord, foll := openFollower(fMetaFault)
+				fWAL, fCoord, fPool, foll := openFollower(fMetaFault)
 				actualLSN := transferAllSnapshotFiles(t, prim, foll, snapLSN)
 				require.Equal(t, snapLSN, actualLSN)
 
@@ -374,14 +381,16 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 					require.True(t, hasMarker, "KV_MemFS AbortSnapshotInstall must restore install.inprogress before wiping")
 				}
 				require.NoError(t, foll.Close())
+				require.NoError(t, fPool.Close())
 				require.NoError(t, fCoord.Close())
 				require.NoError(t, fWAL.Close())
 
 				// Clear faults and reopen.
 				fMetaFault.clear()
-				fWAL2, fCoord2, foll2 := openFollower(fMetaRaw)
+				fWAL2, fCoord2, fPool2, foll2 := openFollower(fMetaRaw)
 				defer func() {
 					_ = foll2.Close()
+					_ = fPool2.Close()
 					_ = fCoord2.Close()
 					_ = fWAL2.Close()
 				}()
@@ -418,13 +427,24 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 				defer func() { _ = pWAL.Close() }()
 				pCoord := wal.NewNodeWALCoordinator(pWAL, clk)
 				defer func() { _ = pCoord.Close() }()
-				pSnap, err := NewPebbleKVSnapshotter(kvpebble.Options{Dir: "/p/kv", FS: vfs.NewMem()})
+				pFS := vfs.NewMem()
+				pPool, err := pebblepool.Open(pebblepool.PoolConfig{
+					Dir:           "/p/kvpool",
+					FS:            pFS,
+					Class:         pebblepool.ClassKV,
+					NumDBs:        1,
+					MemTableBytes: 256 << 10,
+					Clock:         clk,
+				})
 				require.NoError(t, err)
-				prim, err := OpenKVShard(KVShardConfig{
-					ShardID:  shardID,
-					Clock:    clk,
-					WALCoord: pCoord,
-					Backend:  pSnap,
+				defer func() { _ = pPool.Close() }()
+				prim, err := OpenKVGroup(KVGroupConfig{
+					GroupID:     shardID,
+					Clock:       clk,
+					WALCoord:    pCoord,
+					PebbleDB:    pPool.DBForGroup(shardID),
+					PebbleFS:    pFS,
+					SnapshotDir: "/p/kv",
 				})
 				require.NoError(t, err)
 				defer func() { _ = prim.Close() }()
@@ -443,24 +463,33 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 				fRawVFS := vfs.NewMem()
 				fFaultVFS := &markerFaultVFS{FS: fRawVFS}
 
-				openFollower := func(fs vfs.FS) (*wal.WAL, *wal.NodeWALCoordinator, *KVShard) {
+				openFollower := func(fs vfs.FS) (*wal.WAL, *wal.NodeWALCoordinator, *pebblepool.Pool, *KVGroup) {
 					w, wErr := wal.Open(fWALFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 					require.NoError(t, wErr)
 					c := wal.NewNodeWALCoordinator(w, clk)
-					snap, sErr := NewPebbleKVSnapshotter(kvpebble.Options{Dir: "/f/kv", FS: fs})
-					require.NoError(t, sErr)
-					sh, oErr := OpenKVShard(KVShardConfig{
-						ShardID:     shardID,
+					pool, pErr := pebblepool.Open(pebblepool.PoolConfig{
+						Dir:           "/f/kvpool",
+						FS:            fs,
+						Class:         pebblepool.ClassKV,
+						NumDBs:        1,
+						MemTableBytes: 256 << 10,
+						Clock:         clk,
+					})
+					require.NoError(t, pErr)
+					sh, oErr := OpenKVGroup(KVGroupConfig{
+						GroupID:     shardID,
 						Clock:       clk,
 						WALCoord:    c,
-						Backend:     snap,
+						PebbleDB:    pool.DBForGroup(shardID),
+						PebbleFS:    fs,
+						SnapshotDir: "/f/kv",
 						StartFenced: true,
 					})
 					require.NoError(t, oErr)
-					return w, c, sh
+					return w, c, pool, sh
 				}
 
-				fWAL, fCoord, foll := openFollower(fFaultVFS)
+				fWAL, fCoord, fPool, foll := openFollower(fFaultVFS)
 				actualLSN := transferAllSnapshotFiles(t, prim, foll, snapLSN)
 				require.Equal(t, snapLSN, actualLSN)
 
@@ -476,13 +505,15 @@ func TestInstallMarkerAbortAllEngines(t *testing.T) {
 					require.True(t, hasMarker, "KV_Pebble AbortSnapshotInstall must restore install.inprogress before wiping")
 				}
 				require.NoError(t, foll.Close())
+				require.NoError(t, fPool.Close())
 				require.NoError(t, fCoord.Close())
 				require.NoError(t, fWAL.Close())
 
 				fFaultVFS.clear()
-				fWAL2, fCoord2, foll2 := openFollower(fRawVFS)
+				fWAL2, fCoord2, fPool2, foll2 := openFollower(fRawVFS)
 				defer func() {
 					_ = foll2.Close()
+					_ = fPool2.Close()
 					_ = fCoord2.Close()
 					_ = fWAL2.Close()
 				}()

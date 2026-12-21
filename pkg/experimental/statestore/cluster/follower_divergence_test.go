@@ -3,11 +3,16 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -56,37 +61,94 @@ func TestFollowerCountsOneGapUntilRecovery(t *testing.T) {
 }
 
 func TestFollowerOverlapBeforeKVReset(t *testing.T) {
-	fx := openFollowerBudgetFixture(t, "kv", 16<<20)
-	r1 := fx.makeRec(1, 1, 0, "one")
-	r2 := fx.makeRec(1, 2, r1.PrefixHash, "two")
-	r3 := fx.makeRec(1, 3, r2.PrefixHash, "three")
-	require.NoError(t, fx.store.(*KVShard).AppendShardReset(1, 2, r2.PrefixHash))
-	fx.follower.SyncFromStore()
+	const sid uint32 = 131
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	w, err := wal.Open(sim.NewSimFS(sim.NewRand(13101)), wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	t.Cleanup(func() { _ = coord.Close() })
+
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = memPool.Close() })
+
+	sh, err := OpenKVGroup(KVGroupConfig{
+		GroupID:          sid,
+		Clock:            clk,
+		WALCoord:         coord,
+		WAL:              w,
+		MemDB:            memPool.DBForGroup(sid),
+		OverlayBytes:     16 << 20,
+		CommitTracking:   true,
+		DeferEngineApply: true,
+		StartFenced:      true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sh.Close() })
+	sh.UnfenceFollower(1)
+
+	follower := NewFollower(sid, sh, clk)
+	follower.SetWAL(w)
+
+	makeRec := func(term, lsn, prevHash uint64, tag string) wal.Record {
+		k := makeKVTestKey("budget", fmt.Sprintf("%s-%d-%d", tag, term, lsn))
+		val := makeDeterministicVal(64<<10, byte(lsn+term))
+		mutPayload := kvengine.AppendMutation(nil, kvengine.Mutation{
+			Op:    kvengine.OpPut,
+			Key:   k,
+			Meta:  kvstore.Meta{Version: lsn},
+			Value: val,
+		})
+		// Each record targets its own partition starting at FirstSeq=1 so r3
+		// validates contiguously on an empty post-reset KVGroup.
+		payload, encErr := partition.EncodeEnvelope(partition.MutationEnvelope{
+			PartitionID:    partition.PartitionID(lsn),
+			OwnershipEpoch: 1,
+			FirstSeq:       1,
+			BatchCount:     1,
+			Payload:        mutPayload,
+		})
+		require.NoError(t, encErr)
+		return wal.Record{
+			Type:       wal.RecPartitionBatch,
+			ShardID:    sid,
+			Term:       term,
+			LSN:        lsn,
+			PrefixHash: wal.NextPrefixHash(prevHash, term, lsn, wal.RecPartitionBatch, payload),
+			Payload:    payload,
+		}
+	}
+
+	r1 := makeRec(1, 1, 0, "one")
+	r2 := makeRec(1, 2, r1.PrefixHash, "two")
+	r3 := makeRec(1, 3, r2.PrefixHash, "three")
+	require.NoError(t, sh.AppendShardReset(1, 2, r2.PrefixHash))
+	follower.SyncFromStore()
 
 	// a batch sent before the snapshot can arrive after the WAL reset.
 	// the follower has the hash at LSN 2 but cannot check LSN 1 alone.
 	mismatches := followerDivergences(t, "prefix_mismatch")
 	unverified := followerDivergences(t, "overlap_unverified")
-	batch := ReplBatchMsg{ShardID: fx.shardID, Term: 1, LeaderCommittedLSN: 2, Records: []wal.Record{r1}}
-	ack := fx.follower.HandleBatch(batch)
+	batch := ReplBatchMsg{ShardID: sid, Term: 1, LeaderCommittedLSN: 2, Records: []wal.Record{r1}}
+	ack := follower.HandleBatch(batch)
 	require.False(t, ack.OK)
 	require.True(t, ack.NeedTruncate)
 	require.Contains(t, ack.ErrMsg, "unable to verify overlapping record at lsn 1")
 	require.Equal(t, r2.PrefixHash, ack.PrefixHash)
-	require.Equal(t, r2.LSN, fx.committedLSN())
+	require.Equal(t, r2.LSN, sh.CommittedLSN())
 	require.Equal(t, unverified+1, followerDivergences(t, "overlap_unverified"))
 	require.Equal(t, mismatches, followerDivergences(t, "prefix_mismatch"))
 
 	bad := r2
 	bad.PrefixHash ^= 1
 	batch.Records = []wal.Record{bad}
-	ack = fx.follower.HandleBatch(batch)
+	ack = follower.HandleBatch(batch)
 	require.True(t, ack.NeedTruncate)
 	require.Contains(t, ack.ErrMsg, "prefix hash mismatch")
 	require.Equal(t, mismatches+1, followerDivergences(t, "prefix_mismatch"))
 
 	batch.Records = []wal.Record{r1, r2, r3}
-	ack = fx.follower.HandleBatch(batch)
+	ack = follower.HandleBatch(batch)
 	require.True(t, ack.OK, ack.ErrMsg)
 	require.Equal(t, r3.PrefixHash, ack.PrefixHash)
 	require.Equal(t, r3.LSN, ack.DurableLSN)
