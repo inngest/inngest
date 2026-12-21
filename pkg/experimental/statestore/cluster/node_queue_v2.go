@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
@@ -708,9 +709,16 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 	}
 }
 
+func isRecoverableSpacePressureErr(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+}
+
 func (n *Node) runQueueGroupMaintTick(ctx context.Context, ms *mountedShard) {
 	qg := ms.queueGroup
-	if qg == nil || qg.NeedsCatchup() || qg.UnhealthyError() != nil {
+	if qg == nil || qg.NeedsCatchup() {
+		return
+	}
+	if uerr := qg.UnhealthyError(); uerr != nil && !isRecoverableSpacePressureErr(uerr) {
 		return
 	}
 	n.queueMaintVisitedShards.Add(1)
@@ -739,7 +747,9 @@ func (n *Node) runQueueGroupMaintTick(ctx context.Context, ms *mountedShard) {
 		)
 	}
 	gcProgress := gcSt.SealedByAge > 0 || gcSt.RecycledSegments > 0 || gcSt.RelocatedSegments > 0
-	if qg.UnhealthyError() == nil && (hadErr || flushedSST || gcProgress || qg.HasMaintenanceWork()) {
+	uerr := qg.UnhealthyError()
+	spacePressure := isRecoverableSpacePressureErr(uerr)
+	if (uerr == nil && (hadErr || flushedSST || gcProgress || qg.HasMaintenanceWork())) || spacePressure {
 		n.queueMaintDirty.MarkDirty(ms.shardID)
 	}
 }
@@ -812,16 +822,129 @@ func encodeClaimedItemsWireTokens(shardID uint32, items []stqueue.ClaimedItem) {
 
 // --- QueueGroup Validation, Partition Resolution & ClaimWorkNode Adapter ---
 
-// validateQueueV2ShardByGroup mirrors validateKVShardAccess for Queue v2:
-// when a partition moved to another group or advanced to a newer ownership
-// epoch, it returns *PartitionMovedError so clients refresh their Table and
-// redirect cleanly rather than failing with ErrPartNotFound.
+// validateQueueV2LocalPartition checks authoritative local QueueGroup state
+// for partID before trusting cached node table ownership, so a stale node table
+// never mis-rejects a locally owned partition or hides a local freeze/reclaim.
+// Returns (handled=true, ms, tbl, termBefore, err) when local state decides the
+// outcome, or handled=false to fall back to table routing.
+func (n *Node) validateQueueV2LocalPartition(
+	hdr ClientHeader,
+	partID partition.PartitionID,
+	tbl *Table,
+	isWrite bool,
+) (handled bool, ms *mountedShard, outTbl *Table, termBefore uint64, err error) {
+	if !partID.Valid() {
+		return false, nil, tbl, 0, nil
+	}
+	mounted := n.mountedShardFast(hdr.ShardID)
+	if mounted == nil || mounted.queueGroup == nil {
+		return false, nil, tbl, 0, nil
+	}
+	info := mounted.queueGroup.localPartitionInfo(partID)
+	var (
+		tblRow    PartitionRow
+		hasTblRow bool
+	)
+	if tbl != nil {
+		tblRow, hasTblRow = tbl.Partition(partID)
+	}
+	// If the cached table already recorded a strictly newer OwnershipEpoch than
+	// local state, the table has progressed past this group's local view.
+	if hasTblRow && info.localEpoch.Valid() && tblRow.OwnershipEpoch > info.localEpoch {
+		if tblRow.OwnerGroupID != hdr.ShardID || (hdr.OwnershipEpoch != 0 && hdr.OwnershipEpoch < tblRow.OwnershipEpoch) {
+			return true, nil, tbl, 0, &PartitionMovedError{
+				PartitionID:    tblRow.PartitionID,
+				OwnerGroupID:   tblRow.OwnerGroupID,
+				OwnershipEpoch: tblRow.OwnershipEpoch,
+				PrimaryAddr:    n.primaryAddrForGroup(tbl, tblRow.OwnerGroupID),
+			}
+		}
+	}
+	switch info.state {
+	case queueLocalPartActive:
+		if hdr.OwnershipEpoch != 0 && hdr.OwnershipEpoch < info.localEpoch {
+			return true, nil, tbl, 0, &PartitionMovedError{
+				PartitionID:    partID,
+				OwnerGroupID:   hdr.ShardID,
+				OwnershipEpoch: info.localEpoch,
+				PrimaryAddr:    n.primaryAddrForGroup(tbl, hdr.ShardID),
+			}
+		}
+		ms, outTbl, termBefore, err = n.validateQueueShardDirect(hdr, isWrite)
+		return true, ms, outTbl, termBefore, err
+	case queueLocalPartFrozen:
+		ms, outTbl, termBefore, err = n.validateQueueShardDirect(hdr, isWrite)
+		if err != nil {
+			return true, ms, outTbl, termBefore, err
+		}
+		return true, ms, outTbl, termBefore, ErrPartFrozen
+	case queueLocalPartReclaimed:
+		if hasTblRow &&
+			(!info.reclaimedBelow.Valid() || tblRow.OwnershipEpoch >= info.reclaimedBelow) &&
+			(hdr.OwnershipEpoch == 0 || tblRow.OwnershipEpoch >= hdr.OwnershipEpoch) &&
+			(tblRow.OwnerGroupID != hdr.ShardID || (hdr.OwnershipEpoch != 0 && tblRow.OwnershipEpoch > hdr.OwnershipEpoch)) {
+			return true, nil, tbl, 0, &PartitionMovedError{
+				PartitionID:    tblRow.PartitionID,
+				OwnerGroupID:   tblRow.OwnerGroupID,
+				OwnershipEpoch: tblRow.OwnershipEpoch,
+				PrimaryAddr:    n.primaryAddrForGroup(tbl, tblRow.OwnerGroupID),
+			}
+		}
+		ms, outTbl, termBefore, err = n.validateQueueShardDirect(hdr, isWrite)
+		if err != nil {
+			return true, ms, outTbl, termBefore, err
+		}
+		return true, ms, outTbl, termBefore, ErrPartReclaimed
+	case queueLocalPartInactive:
+		if hasTblRow && tblRow.OwnerGroupID != hdr.ShardID && (!info.localEpoch.Valid() || tblRow.OwnershipEpoch > info.localEpoch) {
+			return true, nil, tbl, 0, &PartitionMovedError{
+				PartitionID:    tblRow.PartitionID,
+				OwnerGroupID:   tblRow.OwnerGroupID,
+				OwnershipEpoch: tblRow.OwnershipEpoch,
+				PrimaryAddr:    n.primaryAddrForGroup(tbl, tblRow.OwnerGroupID),
+			}
+		}
+		if (hasTblRow && tblRow.OwnerGroupID == hdr.ShardID) ||
+			(info.localEpoch.Valid() && (!hasTblRow || tblRow.OwnershipEpoch < info.localEpoch)) {
+			ms, outTbl, termBefore, err = n.validateQueueShardDirect(hdr, isWrite)
+			return true, ms, outTbl, termBefore, err
+		}
+	}
+	return false, nil, tbl, 0, nil
+}
+
+// validateQueueV2ShardByGroup checks authoritative local QueueGroup partition
+// state before falling back to cached table routing so a stale node table never
+// mis-rejects requests for locally owned or moved partitions.
 func (n *Node) validateQueueV2ShardByGroup(
 	hdr ClientHeader,
 	groupScope [16]byte,
 	isWrite bool,
 ) (*mountedShard, *Table, uint64, error) {
-	if tbl := n.currentTable(); tbl != nil {
+	tbl := n.currentTable()
+	partID := hdr.PartitionID
+	if tbl != nil {
+		if pidRaw, ok := tbl.QueueSlotPartitions.Route(QueueSlot(groupScope)); ok {
+			slotPartID := partition.PartitionID(pidRaw)
+			if partID != 0 && partID != slotPartID {
+				expectedShard := uint32(0)
+				if row, rok := tbl.Partition(slotPartID); rok {
+					expectedShard = row.OwnerGroupID
+				}
+				return nil, tbl, 0, &WrongShardError{
+					ShardID:         hdr.ShardID,
+					ExpectedShardID: expectedShard,
+					TableVersion:    tbl.Version,
+					Reason:          "queue scope routes to a different partition",
+				}
+			}
+			partID = slotPartID
+		}
+	}
+	if handled, ms, outTbl, termBefore, err := n.validateQueueV2LocalPartition(hdr, partID, tbl, isWrite); handled {
+		return ms, outTbl, termBefore, err
+	}
+	if tbl != nil {
 		if row, sr, ok := tbl.RouteQueueGroupPartition(groupScope); ok {
 			if sr.ShardID != hdr.ShardID {
 				if hdr.PartitionID == 0 || hdr.PartitionID == row.PartitionID {
@@ -837,14 +960,6 @@ func (n *Node) validateQueueV2ShardByGroup(
 					ExpectedShardID: sr.ShardID,
 					TableVersion:    tbl.Version,
 					Reason:          "queue scope routes to a different shard",
-				}
-			}
-			if hdr.PartitionID != 0 && hdr.PartitionID != row.PartitionID {
-				return nil, tbl, 0, &WrongShardError{
-					ShardID:         hdr.ShardID,
-					ExpectedShardID: sr.ShardID,
-					TableVersion:    tbl.Version,
-					Reason:          "queue scope routes to a different partition",
 				}
 			}
 			if hdr.OwnershipEpoch != 0 && hdr.OwnershipEpoch < row.OwnershipEpoch {
@@ -871,14 +986,18 @@ func (n *Node) validateQueueV2ShardByGroup(
 	return n.validateQueueShardByGroup(hdr, groupScope, isWrite)
 }
 
-// validateQueueV2ShardDirect checks explicit PartitionID / OwnershipEpoch
-// headers against the current Table before delegating to validateQueueShardDirect.
+// validateQueueV2ShardDirect checks authoritative local QueueGroup partition
+// state for hdr.PartitionID before falling back to the cached Table.
 func (n *Node) validateQueueV2ShardDirect(
 	hdr ClientHeader,
 	isWrite bool,
 ) (*mountedShard, *Table, uint64, error) {
 	if hdr.PartitionID != 0 {
-		if tbl := n.currentTable(); tbl != nil {
+		tbl := n.currentTable()
+		if handled, ms, outTbl, termBefore, err := n.validateQueueV2LocalPartition(hdr, hdr.PartitionID, tbl, isWrite); handled {
+			return ms, outTbl, termBefore, err
+		}
+		if tbl != nil {
 			if row, ok := tbl.Partition(hdr.PartitionID); ok {
 				if row.OwnerGroupID != hdr.ShardID || (hdr.OwnershipEpoch != 0 && hdr.OwnershipEpoch < row.OwnershipEpoch) {
 					return nil, tbl, 0, &PartitionMovedError{
@@ -892,6 +1011,31 @@ func (n *Node) validateQueueV2ShardDirect(
 		}
 	}
 	return n.validateQueueShardDirect(hdr, isWrite)
+}
+
+// validateQueueV2ShardByLease validates a lease RPC using LogicalLeaseToken
+// when present (never rejecting moved partitions via ShardIDFromLeaseToken),
+// falling back to legacy shard-prefixed lease validation when LogicalToken is zero.
+func (n *Node) validateQueueV2ShardByLease(
+	hdr ClientHeader,
+	leaseToken uint64,
+	logicalToken stqueue.LogicalLeaseToken,
+	isWrite bool,
+) (*mountedShard, *Table, uint64, error) {
+	if hasLogicalLeaseToken(logicalToken) {
+		if !logicalToken.IsValid() {
+			return nil, n.currentTable(), 0, stqueue.ErrInvalidLeaseToken
+		}
+		if hdr.PartitionID != 0 && hdr.PartitionID != logicalToken.PartitionID {
+			return nil, n.currentTable(), 0, stqueue.ErrInvalidLease
+		}
+		effHdr := hdr
+		if effHdr.PartitionID == 0 {
+			effHdr.PartitionID = logicalToken.PartitionID
+		}
+		return n.validateQueueV2ShardDirect(effHdr, isWrite)
+	}
+	return n.validateQueueShardByLease(hdr, leaseToken, isWrite)
 }
 
 func (n *Node) resolveQueueGroupPartition(hdr ClientHeader, qg *QueueGroup) (partition.PartitionID, partition.OwnershipEpoch, error) {
@@ -918,17 +1062,15 @@ func (n *Node) resolveQueueGroupPartition(hdr ClientHeader, qg *QueueGroup) (par
 		return partID, reqEpoch, nil
 	}
 	if reqEpoch == 0 {
-		if tbl := n.currentTable(); tbl != nil {
+		if ep, ok := qg.PartitionEpoch(partID); ok && ep.Valid() {
+			reqEpoch = ep
+		} else if tbl := n.currentTable(); tbl != nil {
 			if row, ok := tbl.Partition(partID); ok && row.OwnershipEpoch.Valid() {
 				reqEpoch = row.OwnershipEpoch
 			}
 		}
 		if reqEpoch == 0 {
-			if ep, ok := qg.PartitionEpoch(partID); ok {
-				reqEpoch = ep
-			} else {
-				reqEpoch = 1
-			}
+			reqEpoch = 1
 		}
 	}
 	return partID, reqEpoch, nil
@@ -938,6 +1080,11 @@ func (n *Node) resolveQueueGroupPartitionEpoch(hdr ClientHeader, qg *QueueGroup,
 	if hdr.OwnershipEpoch != 0 {
 		return hdr.OwnershipEpoch
 	}
+	if qg != nil {
+		if ep, ok := qg.PartitionEpoch(pid); ok && ep.Valid() {
+			return ep
+		}
+	}
 	if tbl := n.currentTable(); tbl != nil {
 		if row, ok := tbl.Partition(pid); ok && row.OwnershipEpoch.Valid() {
 			return row.OwnershipEpoch
@@ -946,12 +1093,80 @@ func (n *Node) resolveQueueGroupPartitionEpoch(hdr ClientHeader, qg *QueueGroup,
 	if fallbackEpoch.Valid() {
 		return fallbackEpoch
 	}
-	if qg != nil {
-		if ep, ok := qg.PartitionEpoch(pid); ok && ep.Valid() {
-			return ep
+	return 1
+}
+
+// resolveQueueGroupLocalScopePartition resolves a static QueueSlotPartitions
+// mapping for groupScope against authoritative local QueueGroup state before
+// trusting cached table ownership. When allowZeroScope is true, a zero
+// groupScope is routed through QueueSlot(zero16) rather than treated as an
+// unscoped broadcast.
+func (n *Node) resolveQueueGroupLocalScopePartition(
+	hdr ClientHeader,
+	qg *QueueGroup,
+	groupScope [16]byte,
+	allowZeroScope bool,
+) (partID partition.PartitionID, epoch partition.OwnershipEpoch, handled bool, err error) {
+	var zero16 [16]byte
+	if !allowZeroScope && groupScope == zero16 {
+		return 0, 0, false, nil
+	}
+	tbl := n.currentTable()
+	if tbl == nil {
+		return 0, 0, false, nil
+	}
+	pidRaw, ok := tbl.QueueSlotPartitions.Route(QueueSlot(groupScope))
+	if !ok {
+		return 0, 0, false, nil
+	}
+	partID = partition.PartitionID(pidRaw)
+	row, hasRow := tbl.Partition(partID)
+	info := qg.localPartitionInfo(partID)
+
+	if hasRow && info.localEpoch.Valid() && row.OwnershipEpoch > info.localEpoch && row.OwnerGroupID != hdr.ShardID {
+		return 0, 0, true, &PartitionMovedError{
+			PartitionID:    row.PartitionID,
+			OwnerGroupID:   row.OwnerGroupID,
+			OwnershipEpoch: row.OwnershipEpoch,
+			PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
 		}
 	}
-	return 1
+	switch info.state {
+	case queueLocalPartActive:
+		ep := hdr.OwnershipEpoch
+		if ep == 0 {
+			ep = info.localEpoch
+		}
+		return partID, ep, true, nil
+	case queueLocalPartFrozen:
+		return 0, 0, true, ErrPartFrozen
+	case queueLocalPartReclaimed:
+		if hasRow &&
+			(!info.reclaimedBelow.Valid() || row.OwnershipEpoch >= info.reclaimedBelow) &&
+			(hdr.OwnershipEpoch == 0 || row.OwnershipEpoch >= hdr.OwnershipEpoch) &&
+			(row.OwnerGroupID != hdr.ShardID || (hdr.OwnershipEpoch != 0 && row.OwnershipEpoch > hdr.OwnershipEpoch)) {
+			return 0, 0, true, &PartitionMovedError{
+				PartitionID:    row.PartitionID,
+				OwnerGroupID:   row.OwnerGroupID,
+				OwnershipEpoch: row.OwnershipEpoch,
+				PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+			}
+		}
+		return 0, 0, true, ErrPartReclaimed
+	}
+	if hasRow {
+		if row.OwnerGroupID != hdr.ShardID {
+			return 0, 0, true, &PartitionMovedError{
+				PartitionID:    row.PartitionID,
+				OwnerGroupID:   row.OwnerGroupID,
+				OwnershipEpoch: row.OwnershipEpoch,
+				PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+			}
+		}
+		ep := n.resolveQueueGroupPartitionEpoch(hdr, qg, row.PartitionID, row.OwnershipEpoch)
+		return row.PartitionID, ep, true, nil
+	}
+	return 0, 0, false, nil
 }
 
 func (n *Node) resolveQueueGroupPartitionForScope(
@@ -959,37 +1174,33 @@ func (n *Node) resolveQueueGroupPartitionForScope(
 	qg *QueueGroup,
 	groupScope [16]byte,
 ) (partition.PartitionID, partition.OwnershipEpoch, error) {
-	var zero16 [16]byte
-	if hdr.PartitionID == 0 && groupScope != zero16 {
-		if tbl := n.currentTable(); tbl != nil {
-			if row, sr, ok := tbl.RouteQueueGroupPartition(groupScope); ok {
-				if sr.ShardID != hdr.ShardID {
-					return 0, 0, &PartitionMovedError{
-						PartitionID:    row.PartitionID,
-						OwnerGroupID:   row.OwnerGroupID,
-						OwnershipEpoch: row.OwnershipEpoch,
-						PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
-					}
-				}
-				ep := n.resolveQueueGroupPartitionEpoch(hdr, qg, row.PartitionID, row.OwnershipEpoch)
-				return row.PartitionID, ep, nil
-			}
+	if hdr.PartitionID == 0 {
+		if pid, ep, handled, err := n.resolveQueueGroupLocalScopePartition(hdr, qg, groupScope, true); handled {
+			return pid, ep, err
 		}
 	}
 	return n.resolveQueueGroupPartition(hdr, qg)
 }
 
 // resolveQueueGroupTargetsForScope returns either the exact partition matching
-// hdr.PartitionID / groupScope (returning PartitionMovedError if groupScope
-// moved to another group), or all active primary partitions hosted on qg when
-// both hdr.PartitionID and groupScope are zero. A drained primary QueueGroup
-// with 0 active partitions cleanly returns (nil, nil).
+// hdr.PartitionID / groupScope (checking authoritative local QueueGroup state
+// before cached table ownership), or all active primary partitions hosted on qg
+// when both hdr.PartitionID and groupScope are zero. A drained primary
+// QueueGroup with 0 active partitions cleanly returns (nil, nil).
 func (n *Node) resolveQueueGroupTargetsForScope(
 	hdr ClientHeader,
 	qg *QueueGroup,
 	groupScope [16]byte,
 ) ([]queueGroupPartitionTarget, error) {
-	var zero16 [16]byte
+	return n.resolveQueueGroupTargetsForScopeMode(hdr, qg, groupScope, false)
+}
+
+func (n *Node) resolveQueueGroupTargetsForScopeMode(
+	hdr ClientHeader,
+	qg *QueueGroup,
+	groupScope [16]byte,
+	allowZeroScope bool,
+) ([]queueGroupPartitionTarget, error) {
 	if hdr.PartitionID != 0 {
 		pid, ep, err := n.resolveQueueGroupPartition(hdr, qg)
 		if err != nil {
@@ -997,21 +1208,11 @@ func (n *Node) resolveQueueGroupTargetsForScope(
 		}
 		return []queueGroupPartitionTarget{{partID: pid, epoch: ep}}, nil
 	}
-	if groupScope != zero16 {
-		if tbl := n.currentTable(); tbl != nil {
-			if row, sr, ok := tbl.RouteQueueGroupPartition(groupScope); ok {
-				if sr.ShardID != hdr.ShardID {
-					return nil, &PartitionMovedError{
-						PartitionID:    row.PartitionID,
-						OwnerGroupID:   row.OwnerGroupID,
-						OwnershipEpoch: row.OwnershipEpoch,
-						PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
-					}
-				}
-				ep := n.resolveQueueGroupPartitionEpoch(hdr, qg, row.PartitionID, row.OwnershipEpoch)
-				return []queueGroupPartitionTarget{{partID: row.PartitionID, epoch: ep}}, nil
-			}
+	if pid, ep, handled, err := n.resolveQueueGroupLocalScopePartition(hdr, qg, groupScope, allowZeroScope); handled {
+		if err != nil {
+			return nil, err
 		}
+		return []queueGroupPartitionTarget{{partID: pid, epoch: ep}}, nil
 	}
 	return n.resolveQueueGroupTargetPartitions(hdr, qg)
 }
@@ -1261,6 +1462,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 		}
 		if tbl != nil {
 			firstRow, _, hasFirstPart := tbl.RouteQueueGroupPartition(first.Pointer.Scope.L4)
+			firstLocalActive := hasFirstPart && ms.queueGroup.localPartitionInfo(firstRow.PartitionID).state == queueLocalPartActive
 			for i := 1; i < len(req.Items); i++ {
 				scopeL4 := req.Items[i].Pointer.Scope.L4
 				if scopeL4 == first.Pointer.Scope.L4 {
@@ -1268,7 +1470,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				}
 				if hasFirstPart {
 					itemRow, itemSR, ok := tbl.RouteQueueGroupPartition(scopeL4)
-					if !ok || itemSR.ShardID != req.Header.ShardID || itemRow.PartitionID != firstRow.PartitionID {
+					if !ok || itemRow.PartitionID != firstRow.PartitionID || (!firstLocalActive && itemSR.ShardID != req.Header.ShardID) {
 						reason := "queue enqueue batch item routes to a different shard"
 						if ok && itemSR.ShardID == req.Header.ShardID {
 							reason = "queue enqueue batch item routes to a different partition"
@@ -1496,7 +1698,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			return msgID, b, decOut, encErr
 		}
 		out := newQueueOutcome(zero16, [16]byte(req.Req.ItemIDHash), int64(len(payload)))
-		ms, _, termBefore, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, false)
+		ms, _, termBefore, err := n.validateQueueV2ShardByLease(req.Header, req.Req.LeaseToken, req.Req.LogicalToken, false)
 		if err == nil {
 			err = ms.replica.CheckPrimaryWrite()
 		}
@@ -1507,14 +1709,25 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			out.respBP = bp
 			return msgID, b, out, encErr
 		}
-		rawTok := queueV2TokenFromWire(req.Req.LeaseToken)
-		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		var (
+			partID partition.PartitionID
+			epoch  partition.OwnershipEpoch
+			rawTok uint64
+		)
+		if hasLogicalLeaseToken(req.Req.LogicalToken) {
+			partID = req.Req.LogicalToken.PartitionID
+			epoch = n.resolveQueueGroupPartitionEpoch(req.Header, ms.queueGroup, partID, 0)
+			rawTok = req.Req.LogicalToken.Token
+		} else {
+			rawTok = queueV2TokenFromWire(req.Req.LeaseToken)
+			partID, epoch, err = n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		}
 		var expMS int64
 		if err == nil {
 			var scope stqueue.ScopePath
-			expMS, scope, err = ms.queueGroup.ConfirmLeaseWire(
+			expMS, scope, err = ms.queueGroup.ConfirmLeaseLogicalWire(
 				ctx, partID, epoch, req.Req.ItemIDHash,
-				rawTok,
+				rawTok, req.Req.LogicalToken,
 				req.Req.LeaseTTLMS, req.Req.ClientID,
 			)
 			out.attributeQueue(scope)
@@ -1548,12 +1761,12 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			termBefore uint64
 		)
 		if req.Req.Confirm {
-			ms, _, termBefore, err = n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, false)
+			ms, _, termBefore, err = n.validateQueueV2ShardByLease(req.Header, req.Req.LeaseToken, req.Req.LogicalToken, false)
 			if err == nil {
 				err = ms.replica.CheckPrimaryWrite()
 			}
 		} else {
-			ms, _, _, err = n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+			ms, _, _, err = n.validateQueueV2ShardByLease(req.Header, req.Req.LeaseToken, req.Req.LogicalToken, true)
 		}
 		out.ms = ms
 		if err != nil {
@@ -1562,14 +1775,25 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			out.respBP = bp
 			return msgID, b, out, encErr
 		}
-		rawTok := queueV2TokenFromWire(req.Req.LeaseToken)
-		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		var (
+			partID partition.PartitionID
+			epoch  partition.OwnershipEpoch
+			rawTok uint64
+		)
+		if hasLogicalLeaseToken(req.Req.LogicalToken) {
+			partID = req.Req.LogicalToken.PartitionID
+			epoch = n.resolveQueueGroupPartitionEpoch(req.Header, ms.queueGroup, partID, 0)
+			rawTok = req.Req.LogicalToken.Token
+		} else {
+			rawTok = queueV2TokenFromWire(req.Req.LeaseToken)
+			partID, epoch, err = n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		}
 		var expMS int64
 		if err == nil {
 			var scope stqueue.ScopePath
-			expMS, scope, err = ms.queueGroup.ExtendLeaseWire(
+			expMS, scope, err = ms.queueGroup.ExtendLeaseLogicalWire(
 				ctx, partID, epoch, req.Req.ItemIDHash,
-				rawTok,
+				rawTok, req.Req.LogicalToken,
 				req.Req.NewLeaseTTLMS, req.Req.ClientID, req.Req.Confirm,
 			)
 			out.attributeQueue(scope)
@@ -1598,7 +1822,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			return msgID, b, decOut, encErr
 		}
 		out := newQueueOutcome(zero16, [16]byte(req.Req.ItemIDHash), int64(len(payload)))
-		ms, _, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		ms, _, _, err := n.validateQueueV2ShardByLease(req.Header, req.Req.LeaseToken, req.Req.LogicalToken, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1606,13 +1830,24 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			out.respBP = bp
 			return msgID, b, out, encErr
 		}
-		rawTok := queueV2TokenFromWire(req.Req.LeaseToken)
-		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		var (
+			partID partition.PartitionID
+			epoch  partition.OwnershipEpoch
+			rawTok uint64
+		)
+		if hasLogicalLeaseToken(req.Req.LogicalToken) {
+			partID = req.Req.LogicalToken.PartitionID
+			epoch = n.resolveQueueGroupPartitionEpoch(req.Header, ms.queueGroup, partID, 0)
+			rawTok = req.Req.LogicalToken.Token
+		} else {
+			rawTok = queueV2TokenFromWire(req.Req.LeaseToken)
+			partID, epoch, err = n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		}
 		if err == nil {
 			var scope stqueue.ScopePath
-			scope, err = ms.queueGroup.AckLeaseWire(
+			scope, err = ms.queueGroup.AckLeaseLogicalWire(
 				ctx, partID, epoch, req.Req.ItemIDHash,
-				rawTok,
+				rawTok, req.Req.LogicalToken,
 				req.Req.ClientID, req.Req.IdempotencyTTLMS,
 			)
 			out.attributeQueue(scope)
@@ -1638,7 +1873,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			[16]byte(req.Req.ItemIDHash),
 			int64(len(payload)),
 		)
-		ms, tbl, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		ms, tbl, _, err := n.validateQueueV2ShardByLease(req.Header, req.Req.LeaseToken, req.Req.LogicalToken, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1646,16 +1881,29 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			out.respBP = bp
 			return msgID, b, out, encErr
 		}
-		rawTok := queueV2TokenFromWire(req.Req.LeaseToken)
-		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		var (
+			partID partition.PartitionID
+			epoch  partition.OwnershipEpoch
+			rawTok uint64
+		)
+		if hasLogicalLeaseToken(req.Req.LogicalToken) {
+			partID = req.Req.LogicalToken.PartitionID
+			epoch = n.resolveQueueGroupPartitionEpoch(req.Header, ms.queueGroup, partID, 0)
+			rawTok = req.Req.LogicalToken.Token
+		} else {
+			rawTok = queueV2TokenFromWire(req.Req.LeaseToken)
+			partID, epoch, err = n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		}
 		if err == nil && req.Req.NewPointer != nil && tbl != nil {
 			if pr, sr, ok := tbl.RouteQueueGroupPartition(req.Req.NewPointer.Scope.L4); ok {
-				if sr.ShardID != req.Header.ShardID {
+				if pr.PartitionID != 0 && partID != 0 {
+					if pr.PartitionID != partID {
+						err = fmt.Errorf("cluster: requeue NewPointer routes to partition %d, expected %d: %w",
+							pr.PartitionID, partID, stqueue.ErrInvalidArg)
+					}
+				} else if sr.ShardID != req.Header.ShardID {
 					err = fmt.Errorf("cluster: requeue NewPointer routes to shard %d, expected %d: %w",
 						sr.ShardID, req.Header.ShardID, stqueue.ErrInvalidArg)
-				} else if pr.PartitionID != 0 && partID != 0 && pr.PartitionID != partID {
-					err = fmt.Errorf("cluster: requeue NewPointer routes to partition %d, expected %d: %w",
-						pr.PartitionID, partID, stqueue.ErrInvalidArg)
 				}
 			} else if target, ok := tbl.RouteQueueGroup(req.Req.NewPointer.Scope.L4); ok && target.ShardID != req.Header.ShardID {
 				err = fmt.Errorf("cluster: requeue NewPointer routes to shard %d, expected %d: %w",
@@ -1664,7 +1912,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 		}
 		if err == nil {
 			var scope stqueue.ScopePath
-			scope, err = ms.queueGroup.RequeueWire(ctx, partID, epoch, req.Req, rawTok)
+			scope, err = ms.queueGroup.RequeueLogicalWire(ctx, partID, epoch, req.Req, rawTok, req.Req.LogicalToken)
 			out.attributeQueue(scope)
 		}
 		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
@@ -1687,7 +1935,49 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			int64(len(payload)),
 		)
 		out.attributeQueue(req.Req.Pointer.Scope)
-		ms, tbl, termBefore, err := n.validateQueueV2ShardByGroup(req.Header, req.Req.Pointer.Scope.L4, false)
+		effHdr := req.Header
+		var logicalPartID partition.PartitionID
+		for i := range req.Req.Items {
+			lt := req.Req.Items[i].LogicalToken
+			if !hasLogicalLeaseToken(lt) {
+				continue
+			}
+			if !lt.IsValid() {
+				out.wireErr = stqueue.ErrInvalidLeaseToken
+				b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(stqueue.ErrInvalidLeaseToken)})
+				return msgID, b, out, encErr
+			}
+			if logicalPartID == 0 {
+				logicalPartID = lt.PartitionID
+			} else if logicalPartID != lt.PartitionID {
+				out.wireErr = stqueue.ErrInvalidArg
+				b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(stqueue.ErrInvalidArg)})
+				return msgID, b, out, encErr
+			}
+		}
+		if logicalPartID.Valid() {
+			if effHdr.PartitionID != 0 && effHdr.PartitionID != logicalPartID {
+				out.wireErr = stqueue.ErrInvalidLease
+				b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(stqueue.ErrInvalidLease)})
+				return msgID, b, out, encErr
+			}
+			effHdr.PartitionID = logicalPartID
+		}
+		var (
+			ms         *mountedShard
+			tbl        *Table
+			termBefore uint64
+		)
+		if logicalPartID.Valid() {
+			ms, tbl, termBefore, err = n.validateQueueV2ShardDirect(effHdr, false)
+			if err == nil && tbl != nil {
+				if pidRaw, ok := tbl.QueueSlotPartitions.Route(QueueSlot(req.Req.Pointer.Scope.L4)); ok && partition.PartitionID(pidRaw) != logicalPartID {
+					err = stqueue.ErrInvalidArg
+				}
+			}
+		} else {
+			ms, tbl, termBefore, err = n.validateQueueV2ShardByGroup(effHdr, req.Req.Pointer.Scope.L4, false)
+		}
 		if err == nil {
 			err = ms.replica.CheckPrimaryWrite()
 		}
@@ -1703,26 +1993,30 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 		if len(v2Req.Items) > 0 {
 			itemsCopy := make([]stqueue.AckLeaseReq, len(v2Req.Items))
 			for i := range v2Req.Items {
-				tok := v2Req.Items[i].LeaseToken
-				if tok != 0 {
-					if tokenShard := stqueue.ShardIDFromLeaseToken(tok); tokenShard != req.Header.ShardID {
-						var tableVer uint64
-						if tbl != nil {
-							tableVer = tbl.Version
-						}
-						err = &WrongShardError{
-							ShardID:         req.Header.ShardID,
-							ExpectedShardID: tokenShard,
-							TableVersion:    tableVer,
-							Reason:          "queue lease token shard prefix mismatches header shard",
-						}
-						out.wireErr = err
-						b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
-						return msgID, b, out, encErr
-					}
-				}
 				itemsCopy[i] = v2Req.Items[i]
-				itemsCopy[i].LeaseToken = queueV2TokenFromWire(tok)
+				if hasLogicalLeaseToken(v2Req.Items[i].LogicalToken) {
+					itemsCopy[i].LeaseToken = v2Req.Items[i].LogicalToken.Token
+				} else {
+					tok := v2Req.Items[i].LeaseToken
+					if tok != 0 {
+						if tokenShard := stqueue.ShardIDFromLeaseToken(tok); tokenShard != req.Header.ShardID {
+							var tableVer uint64
+							if tbl != nil {
+								tableVer = tbl.Version
+							}
+							err = &WrongShardError{
+								ShardID:         req.Header.ShardID,
+								ExpectedShardID: tokenShard,
+								TableVersion:    tableVer,
+								Reason:          "queue lease token shard prefix mismatches header shard",
+							}
+							out.wireErr = err
+							b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
+							return msgID, b, out, encErr
+						}
+					}
+					itemsCopy[i].LeaseToken = queueV2TokenFromWire(tok)
+				}
 				if firstRawTok == 0 && itemsCopy[i].LeaseToken != 0 {
 					firstKey = itemsCopy[i].ItemIDHash
 					firstRawTok = itemsCopy[i].LeaseToken
@@ -1734,10 +2028,13 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			partID partition.PartitionID
 			epoch  partition.OwnershipEpoch
 		)
-		if firstRawTok != 0 {
-			partID, epoch, err = n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, firstKey, firstRawTok)
+		if logicalPartID.Valid() {
+			partID = logicalPartID
+			epoch = n.resolveQueueGroupPartitionEpoch(effHdr, ms.queueGroup, partID, 0)
+		} else if firstRawTok != 0 {
+			partID, epoch, err = n.resolveQueueGroupPartitionForLease(ctx, effHdr, ms.queueGroup, firstKey, firstRawTok)
 		} else {
-			partID, epoch, err = n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Req.Pointer.Scope.L4)
+			partID, epoch, err = n.resolveQueueGroupPartitionForScope(effHdr, ms.queueGroup, req.Req.Pointer.Scope.L4)
 		}
 		if err == nil {
 			err = ms.queueGroup.UnclaimAndPark(ctx, partID, epoch, v2Req)
@@ -1884,7 +2181,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			commitScope = queueScopeFromPath(req.Req.Next[0].Pointer.Scope)
 		}
 		out := newQueueOutcome(commitScope, [16]byte(req.Req.Ack.ItemIDHash), int64(len(payload)))
-		ms, tbl, _, err := n.validateQueueShardByLease(req.Header, req.Req.Ack.LeaseToken, true)
+		ms, tbl, _, err := n.validateQueueV2ShardByLease(req.Header, req.Req.Ack.LeaseToken, req.Req.Ack.LogicalToken, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -1892,19 +2189,31 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			out.respBP = bp
 			return msgID, b, out, encErr
 		}
-		rawTok := queueV2TokenFromWire(req.Req.Ack.LeaseToken)
-		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.Ack.ItemIDHash, rawTok)
+		var (
+			partID partition.PartitionID
+			epoch  partition.OwnershipEpoch
+			rawTok uint64
+		)
+		if hasLogicalLeaseToken(req.Req.Ack.LogicalToken) {
+			partID = req.Req.Ack.LogicalToken.PartitionID
+			epoch = n.resolveQueueGroupPartitionEpoch(req.Header, ms.queueGroup, partID, 0)
+			rawTok = req.Req.Ack.LogicalToken.Token
+		} else {
+			rawTok = queueV2TokenFromWire(req.Req.Ack.LeaseToken)
+			partID, epoch, err = n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.Ack.ItemIDHash, rawTok)
+		}
 		if err == nil && tbl != nil {
 			for i := range req.Req.Next {
 				if pr, sr, ok := tbl.RouteQueueGroupPartition(req.Req.Next[i].Pointer.Scope.L4); ok {
-					if sr.ShardID != req.Header.ShardID {
+					if pr.PartitionID != 0 && partID != 0 {
+						if pr.PartitionID != partID {
+							err = fmt.Errorf("cluster: commit lease next[%d] routes to partition %d, expected %d: %w",
+								i, pr.PartitionID, partID, stqueue.ErrInvalidArg)
+							break
+						}
+					} else if sr.ShardID != req.Header.ShardID {
 						err = fmt.Errorf("cluster: commit lease next[%d] routes to shard %d, expected %d: %w",
 							i, sr.ShardID, req.Header.ShardID, stqueue.ErrInvalidArg)
-						break
-					}
-					if pr.PartitionID != 0 && partID != 0 && pr.PartitionID != partID {
-						err = fmt.Errorf("cluster: commit lease next[%d] routes to partition %d, expected %d: %w",
-							i, pr.PartitionID, partID, stqueue.ErrInvalidArg)
 						break
 					}
 				} else if target, ok := tbl.RouteQueueGroup(req.Req.Next[i].Pointer.Scope.L4); ok && target.ShardID != req.Header.ShardID {
@@ -1917,7 +2226,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 		var results []stqueue.EnqueueResp
 		if err == nil {
 			var scope stqueue.ScopePath
-			results, scope, err = ms.queueGroup.CommitLeaseWire(ctx, partID, epoch, req.Req, rawTok)
+			results, scope, err = ms.queueGroup.CommitLeaseLogicalWire(ctx, partID, epoch, req.Req, rawTok, req.Req.Ack.LogicalToken)
 			out.attributeQueue(scope)
 		}
 		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
@@ -1994,11 +2303,21 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Pointer.Scope.L4)
+		targets, err := n.resolveQueueGroupTargetsForScopeMode(req.Header, ms.queueGroup, req.Pointer.Scope.L4, true)
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
 		if err == nil {
-			err = ms.queueGroup.CancelPointer(ctx, partID, epoch, req.Pointer)
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				if cerr := ms.queueGroup.CancelPointer(ctx, tgt.partID, tgt.epoch, req.Pointer); cerr != nil {
+					err = cerr
+					break
+				}
+			}
 		}
-		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
 		out.wireErr = err
 		b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
 		return msgID, b, out, encErr
@@ -2098,11 +2417,21 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Req.Pointer.Scope.L4)
+		targets, err := n.resolveQueueGroupTargetsForScopeMode(req.Header, ms.queueGroup, req.Req.Pointer.Scope.L4, true)
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
 		if err == nil {
-			err = ms.queueGroup.ParkBucket(ctx, partID, epoch, req.Req)
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				if perr := ms.queueGroup.ParkBucket(ctx, tgt.partID, tgt.epoch, req.Req); perr != nil {
+					err = perr
+					break
+				}
+			}
 		}
-		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
 		out.wireErr = err
 		b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
 		return msgID, b, out, encErr
@@ -2133,14 +2462,24 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
 			return msgID, b, out, encErr
 		}
-		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, wakeGroupScope(req.Req))
+		targets, err := n.resolveQueueGroupTargetsForScopeMode(req.Header, ms.queueGroup, wakeGroupScope(req.Req), req.Req.Pointer != nil)
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
 		if err == nil {
-			err = ms.queueGroup.WakeGroup(ctx, partID, epoch, req.Req)
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				if werr := ms.queueGroup.WakeGroup(ctx, tgt.partID, tgt.epoch, req.Req); werr != nil {
+					err = werr
+					break
+				}
+			}
 		}
 		if err == nil {
 			err = recheckRead(ms, termBefore, err)
 		}
-		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
 		out.wireErr = err
 		b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
 		return msgID, b, out, encErr
@@ -3275,6 +3614,27 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			firstItem = [16]byte(req.Req.Items[0].ItemIDHash)
 		}
 		out := newQueueOutcome(zero16, firstItem, int64(len(payload)))
+		effHdr := req.Header
+		if effHdr.PartitionID == 0 {
+			var singlePID partition.PartitionID
+			samePID := true
+			for i := range req.Req.Items {
+				lt := req.Req.Items[i].LogicalToken
+				if !hasLogicalLeaseToken(lt) || !lt.PartitionID.Valid() {
+					samePID = false
+					break
+				}
+				if singlePID == 0 {
+					singlePID = lt.PartitionID
+				} else if singlePID != lt.PartitionID {
+					samePID = false
+					break
+				}
+			}
+			if samePID && singlePID.Valid() && req.Req.Park == nil {
+				effHdr.PartitionID = singlePID
+			}
+		}
 		var (
 			ms         *mountedShard
 			tbl        *Table
@@ -3282,9 +3642,9 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 		)
 		if req.Req.Park != nil {
 			out.attributeQueue(req.Req.Park.Pointer.Scope)
-			ms, tbl, termBefore, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.Park.Pointer.Scope.L4, false)
+			ms, tbl, termBefore, err = n.validateQueueV2ShardByGroup(effHdr, req.Req.Park.Pointer.Scope.L4, false)
 		} else {
-			ms, tbl, termBefore, err = n.validateQueueV2ShardDirect(req.Header, false)
+			ms, tbl, termBefore, err = n.validateQueueV2ShardDirect(effHdr, false)
 		}
 		if err == nil {
 			err = ms.replica.CheckPrimaryWrite()
@@ -3303,6 +3663,11 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 		}
 		v2Items := make([]stqueue.ConfirmLeaseReq, len(req.Req.Items))
 		for i := range req.Req.Items {
+			v2Items[i] = req.Req.Items[i]
+			if hasLogicalLeaseToken(req.Req.Items[i].LogicalToken) {
+				v2Items[i].LeaseToken = req.Req.Items[i].LogicalToken.Token
+				continue
+			}
 			tok := req.Req.Items[i].LeaseToken
 			if tok != 0 {
 				if tokenShard := stqueue.ShardIDFromLeaseToken(tok); tokenShard != req.Header.ShardID {
@@ -3321,7 +3686,6 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 					return msgID, b, out, encErr
 				}
 			}
-			v2Items[i] = req.Req.Items[i]
 			v2Items[i].LeaseToken = queueV2TokenFromWire(tok)
 		}
 		var firstKey stqueue.ItemKey
@@ -3333,10 +3697,10 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				break
 			}
 		}
-		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, firstKey, firstRawTok)
+		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, effHdr, ms.queueGroup, firstKey, firstRawTok)
 		var res stqueue.ConfirmLeaseBatchResp
 		if err == nil {
-			if req.Header.PartitionID == 0 && (len(v2Items) > 1 || req.Req.Park != nil) {
+			if effHdr.PartitionID == 0 && (len(v2Items) > 1 || req.Req.Park != nil) {
 				// Group items by their owning partition so batches spanning
 				// multiple partitions hosted by this QueueGroup confirm cleanly.
 				type partBatch struct {
@@ -3349,11 +3713,18 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				byPart := make(map[partition.PartitionID]*partBatch, 2)
 				var order []partition.PartitionID
 				for i := range v2Items {
-					pid, ep, ok := ms.queueGroup.ResolvePartitionForLease(ctx, v2Items[i].ItemIDHash, v2Items[i].LeaseToken)
-					if !ok {
-						pid, ep = partID, epoch
+					var (
+						pid partition.PartitionID
+						ep  partition.OwnershipEpoch
+					)
+					if hasLogicalLeaseToken(v2Items[i].LogicalToken) && v2Items[i].LogicalToken.PartitionID.Valid() {
+						pid = v2Items[i].LogicalToken.PartitionID
+						ep = n.resolveQueueGroupPartitionEpoch(effHdr, ms.queueGroup, pid, 0)
+					} else if rpid, rep, ok := ms.queueGroup.ResolvePartitionForLease(ctx, v2Items[i].ItemIDHash, v2Items[i].LeaseToken); ok {
+						pid = rpid
+						ep = n.resolveQueueGroupPartitionEpoch(effHdr, ms.queueGroup, pid, rep)
 					} else {
-						ep = n.resolveQueueGroupPartitionEpoch(req.Header, ms.queueGroup, pid, ep)
+						pid, ep = partID, epoch
 					}
 					pb := byPart[pid]
 					if pb == nil {
@@ -3479,7 +3850,28 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			firstItem = [16]byte(req.Req.Items[0].ItemIDHash)
 		}
 		out := newQueueOutcome(zero16, firstItem, int64(len(payload)))
-		ms, tbl, _, err := n.validateQueueV2ShardDirect(req.Header, true)
+		effHdr := req.Header
+		if effHdr.PartitionID == 0 {
+			var singlePID partition.PartitionID
+			samePID := true
+			for i := range req.Req.Items {
+				lt := req.Req.Items[i].LogicalToken
+				if !hasLogicalLeaseToken(lt) || !lt.PartitionID.Valid() {
+					samePID = false
+					break
+				}
+				if singlePID == 0 {
+					singlePID = lt.PartitionID
+				} else if singlePID != lt.PartitionID {
+					samePID = false
+					break
+				}
+			}
+			if samePID && singlePID.Valid() {
+				effHdr.PartitionID = singlePID
+			}
+		}
+		ms, tbl, _, err := n.validateQueueV2ShardDirect(effHdr, true)
 		out.ms = ms
 		if err != nil {
 			out.wireErr = err
@@ -3494,6 +3886,11 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 		}
 		v2Items := make([]stqueue.AckLeaseReq, len(req.Req.Items))
 		for i := range req.Req.Items {
+			v2Items[i] = req.Req.Items[i]
+			if hasLogicalLeaseToken(req.Req.Items[i].LogicalToken) {
+				v2Items[i].LeaseToken = req.Req.Items[i].LogicalToken.Token
+				continue
+			}
 			tok := req.Req.Items[i].LeaseToken
 			if tok != 0 {
 				if tokenShard := stqueue.ShardIDFromLeaseToken(tok); tokenShard != req.Header.ShardID {
@@ -3512,7 +3909,6 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 					return msgID, b, out, encErr
 				}
 			}
-			v2Items[i] = req.Req.Items[i]
 			v2Items[i].LeaseToken = queueV2TokenFromWire(tok)
 		}
 		var firstKey stqueue.ItemKey
@@ -3524,10 +3920,10 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				break
 			}
 		}
-		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, firstKey, firstRawTok)
+		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, effHdr, ms.queueGroup, firstKey, firstRawTok)
 		var res stqueue.AckLeaseBatchResp
 		if err == nil {
-			if req.Header.PartitionID == 0 && len(v2Items) > 1 {
+			if effHdr.PartitionID == 0 && len(v2Items) > 1 {
 				type partBatch struct {
 					partID  partition.PartitionID
 					epoch   partition.OwnershipEpoch
@@ -3537,11 +3933,18 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				byPart := make(map[partition.PartitionID]*partBatch, 2)
 				var order []partition.PartitionID
 				for i := range v2Items {
-					pid, ep, ok := ms.queueGroup.ResolvePartitionForLease(ctx, v2Items[i].ItemIDHash, v2Items[i].LeaseToken)
-					if !ok {
-						pid, ep = partID, epoch
+					var (
+						pid partition.PartitionID
+						ep  partition.OwnershipEpoch
+					)
+					if hasLogicalLeaseToken(v2Items[i].LogicalToken) && v2Items[i].LogicalToken.PartitionID.Valid() {
+						pid = v2Items[i].LogicalToken.PartitionID
+						ep = n.resolveQueueGroupPartitionEpoch(effHdr, ms.queueGroup, pid, 0)
+					} else if rpid, rep, ok := ms.queueGroup.ResolvePartitionForLease(ctx, v2Items[i].ItemIDHash, v2Items[i].LeaseToken); ok {
+						pid = rpid
+						ep = n.resolveQueueGroupPartitionEpoch(effHdr, ms.queueGroup, pid, rep)
 					} else {
-						ep = n.resolveQueueGroupPartitionEpoch(req.Header, ms.queueGroup, pid, ep)
+						pid, ep = partID, epoch
 					}
 					pb := byPart[pid]
 					if pb == nil {

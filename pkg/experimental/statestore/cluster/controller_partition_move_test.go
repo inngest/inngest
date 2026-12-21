@@ -293,6 +293,20 @@ func (c *fakePartitionMoveCluster) ReadSnapshotChunk(_ context.Context, groupID 
 		return PartSnapReadResp{}, ErrPeerUnavailable
 	}
 	ps := c.parts[groupID][req.PartitionID]
+	if req.CloseOnly {
+		if ps != nil {
+			if req.SnapID != 0 {
+				delete(ps.snapshots, req.SnapID)
+			} else {
+				clear(ps.snapshots)
+			}
+		}
+		return roundTripCodec(c.t, PartSnapReadResp{
+			SnapID:         req.SnapID,
+			OwnershipEpoch: req.OwnershipEpoch,
+			Done:           true,
+		}, EncodePartSnapReadResp, DecodePartSnapReadResp), nil
+	}
 	if ps == nil {
 		return roundTripCodec(c.t, PartSnapReadResp{Err: EncodePartError(ErrPartNotFound)}, EncodePartSnapReadResp, DecodePartSnapReadResp), nil
 	}
@@ -2312,9 +2326,11 @@ func (s *snapResumeSpyTransport) orderSnapshot() []partition.PartitionID {
 
 func (s *snapResumeSpyTransport) ReadSnapshotChunk(ctx context.Context, groupID uint32, req PartSnapReadReq) (PartSnapReadResp, error) {
 	s.mu.Lock()
-	s.snapReadCalls++
-	if req.SnapID == 0 {
-		s.snapReadZeroCalls++
+	if !req.CloseOnly {
+		s.snapReadCalls++
+		if req.SnapID == 0 {
+			s.snapReadZeroCalls++
+		}
 	}
 	s.stepOrder = append(s.stepOrder, req.PartitionID)
 	hook := s.onReadSnapshot

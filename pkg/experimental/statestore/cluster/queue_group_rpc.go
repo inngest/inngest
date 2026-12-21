@@ -790,6 +790,67 @@ func (g *QueueGroup) evictPausedPointersFromHub(part *queueGroupPartition) {
 // Epoch-Fenced Primary Mutating RPCs
 // -----------------------------------------------------------------------------
 
+type queueLocalPartitionState uint8
+
+const (
+	queueLocalPartUnknown queueLocalPartitionState = iota
+	queueLocalPartActive
+	queueLocalPartFrozen
+	queueLocalPartReclaimed
+	queueLocalPartInactive
+)
+
+type queueLocalPartitionInfo struct {
+	state          queueLocalPartitionState
+	localEpoch     partition.OwnershipEpoch
+	reclaimedBelow partition.OwnershipEpoch
+}
+
+func (g *QueueGroup) localPartitionInfo(partID partition.PartitionID) queueLocalPartitionInfo {
+	if g == nil || !partID.Valid() {
+		return queueLocalPartitionInfo{state: queueLocalPartUnknown}
+	}
+	reclaimedBelow := g.reclaimedBelowFor(partID)
+	part := g.partition(partID)
+	if part == nil {
+		if reclaimedBelow.Valid() {
+			return queueLocalPartitionInfo{
+				state:          queueLocalPartReclaimed,
+				reclaimedBelow: reclaimedBelow,
+			}
+		}
+		return queueLocalPartitionInfo{state: queueLocalPartUnknown}
+	}
+	part.mu.RLock()
+	defer part.mu.RUnlock()
+	if part.retired.Load() || part.reclaimed || part.reclaimFencing {
+		return queueLocalPartitionInfo{
+			state:          queueLocalPartReclaimed,
+			localEpoch:     part.localEpoch,
+			reclaimedBelow: reclaimedBelow,
+		}
+	}
+	if part.freezeFencing || part.frozen {
+		return queueLocalPartitionInfo{
+			state:          queueLocalPartFrozen,
+			localEpoch:     part.localEpoch,
+			reclaimedBelow: reclaimedBelow,
+		}
+	}
+	if part.active && part.localEpoch.Valid() && part.cpActivatedEpoch >= part.localEpoch {
+		return queueLocalPartitionInfo{
+			state:          queueLocalPartActive,
+			localEpoch:     part.localEpoch,
+			reclaimedBelow: reclaimedBelow,
+		}
+	}
+	return queueLocalPartitionInfo{
+		state:          queueLocalPartInactive,
+		localEpoch:     part.localEpoch,
+		reclaimedBelow: reclaimedBelow,
+	}
+}
+
 // ConfirmLeaseBatch confirms multiple primary-local provisional reservations
 // (and optionally parks one pointer) in a single replicated WAL batch.
 func (g *QueueGroup) ConfirmLeaseBatch(
@@ -804,9 +865,26 @@ func (g *QueueGroup) ConfirmLeaseBatch(
 	}
 	defer part.endWrite()
 
+	curEpoch := part.qv2.OwnershipEpoch()
+	hasLogical := false
+	for i := range req.Items {
+		if hasLogicalLeaseToken(req.Items[i].LogicalToken) {
+			hasLogical = true
+			if verr := req.Items[i].LogicalToken.ValidateForPartition(partID, curEpoch); verr != nil {
+				if errors.Is(verr, partition.ErrFutureOwnershipEpoch) {
+					return stqueue.ConfirmLeaseBatchResp{}, mapPartEpochErr(verr)
+				}
+			}
+		}
+	}
+
 	if g.deferEngineApply && g.needsFlushForPartition(part.partID) {
 		for i := range req.Items {
-			if _, _, _, _, ok := part.qv2.ResolveLeaseToken(req.Items[i].ItemIDHash, req.Items[i].LeaseToken); !ok {
+			rawTok := req.Items[i].LeaseToken
+			if hasLogicalLeaseToken(req.Items[i].LogicalToken) {
+				rawTok = req.Items[i].LogicalToken.Token
+			}
+			if _, _, _, _, ok := part.qv2.ResolveLeaseToken(req.Items[i].ItemIDHash, rawTok); !ok {
 				if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
 					return stqueue.ConfirmLeaseBatchResp{}, ferr
 				}
@@ -814,7 +892,51 @@ func (g *QueueGroup) ConfirmLeaseBatch(
 			}
 		}
 	}
-	return part.qv2.ConfirmLeaseBatch(ctx, req)
+
+	if !hasLogical {
+		return part.qv2.ConfirmLeaseBatch(ctx, req)
+	}
+
+	results := make([]stqueue.ConfirmLeaseItemResult, len(req.Items))
+	validItems := make([]stqueue.ConfirmLeaseReq, 0, len(req.Items))
+	validIdx := make([]int, 0, len(req.Items))
+	for i := range req.Items {
+		it := req.Items[i]
+		if hasLogicalLeaseToken(it.LogicalToken) {
+			if verr := it.LogicalToken.ValidateForPartition(partID, curEpoch); verr != nil {
+				if errors.Is(verr, partition.ErrFutureOwnershipEpoch) {
+					return stqueue.ConfirmLeaseBatchResp{}, mapPartEpochErr(verr)
+				}
+				results[i].Err = verr
+				continue
+			}
+			if resolved, _, _, _, ok := part.qv2.ResolveLeaseToken(it.ItemIDHash, it.LogicalToken.Token); ok {
+				if resolved.PartitionID != it.LogicalToken.PartitionID || resolved.OwnershipEpoch != it.LogicalToken.OwnershipEpoch {
+					results[i].Err = stqueue.ErrInvalidLease
+					continue
+				}
+			}
+			it.LeaseToken = it.LogicalToken.Token
+		}
+		validIdx = append(validIdx, i)
+		validItems = append(validItems, it)
+	}
+	if len(validItems) == 0 && req.Park == nil {
+		return stqueue.ConfirmLeaseBatchResp{Results: results}, nil
+	}
+	subResp, err := part.qv2.ConfirmLeaseBatch(ctx, stqueue.ConfirmLeaseBatchReq{
+		Items: validItems,
+		Park:  req.Park,
+	})
+	if err != nil {
+		return stqueue.ConfirmLeaseBatchResp{}, err
+	}
+	for j, origIdx := range validIdx {
+		if j < len(subResp.Results) {
+			results[origIdx] = subResp.Results[j]
+		}
+	}
+	return stqueue.ConfirmLeaseBatchResp{Results: results}, nil
 }
 
 // AckLeaseBatch permanently acknowledges and removes multiple active confirmed
@@ -831,9 +953,26 @@ func (g *QueueGroup) AckLeaseBatch(
 	}
 	defer part.endWrite()
 
+	curEpoch := part.qv2.OwnershipEpoch()
+	hasLogical := false
+	for i := range req.Items {
+		if hasLogicalLeaseToken(req.Items[i].LogicalToken) {
+			hasLogical = true
+			if verr := req.Items[i].LogicalToken.ValidateForPartition(partID, curEpoch); verr != nil {
+				if errors.Is(verr, partition.ErrFutureOwnershipEpoch) {
+					return stqueue.AckLeaseBatchResp{}, mapPartEpochErr(verr)
+				}
+			}
+		}
+	}
+
 	if g.deferEngineApply && g.needsFlushForPartition(part.partID) {
 		for i := range req.Items {
-			if _, _, _, _, ok := part.qv2.ResolveLeaseToken(req.Items[i].ItemIDHash, req.Items[i].LeaseToken); !ok {
+			rawTok := req.Items[i].LeaseToken
+			if hasLogicalLeaseToken(req.Items[i].LogicalToken) {
+				rawTok = req.Items[i].LogicalToken.Token
+			}
+			if _, _, _, _, ok := part.qv2.ResolveLeaseToken(req.Items[i].ItemIDHash, rawTok); !ok {
 				if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
 					return stqueue.AckLeaseBatchResp{}, ferr
 				}
@@ -841,7 +980,48 @@ func (g *QueueGroup) AckLeaseBatch(
 			}
 		}
 	}
-	return part.qv2.AckLeaseBatch(ctx, req)
+
+	if !hasLogical {
+		return part.qv2.AckLeaseBatch(ctx, req)
+	}
+
+	results := make([]stqueue.AckLeaseItemResult, len(req.Items))
+	validItems := make([]stqueue.AckLeaseReq, 0, len(req.Items))
+	validIdx := make([]int, 0, len(req.Items))
+	for i := range req.Items {
+		it := req.Items[i]
+		if hasLogicalLeaseToken(it.LogicalToken) {
+			if verr := it.LogicalToken.ValidateForPartition(partID, curEpoch); verr != nil {
+				if errors.Is(verr, partition.ErrFutureOwnershipEpoch) {
+					return stqueue.AckLeaseBatchResp{}, mapPartEpochErr(verr)
+				}
+				results[i].Err = verr
+				continue
+			}
+			if resolved, _, _, _, ok := part.qv2.ResolveLeaseToken(it.ItemIDHash, it.LogicalToken.Token); ok {
+				if resolved.PartitionID != it.LogicalToken.PartitionID || resolved.OwnershipEpoch != it.LogicalToken.OwnershipEpoch {
+					results[i].Err = stqueue.ErrInvalidLease
+					continue
+				}
+			}
+			it.LeaseToken = it.LogicalToken.Token
+		}
+		validIdx = append(validIdx, i)
+		validItems = append(validItems, it)
+	}
+	if len(validItems) == 0 {
+		return stqueue.AckLeaseBatchResp{Results: results}, nil
+	}
+	subResp, err := part.qv2.AckLeaseBatch(ctx, stqueue.AckLeaseBatchReq{Items: validItems})
+	if err != nil {
+		return stqueue.AckLeaseBatchResp{}, err
+	}
+	for j, origIdx := range validIdx {
+		if j < len(subResp.Results) {
+			results[origIdx] = subResp.Results[j]
+		}
+	}
+	return stqueue.AckLeaseBatchResp{Results: results}, nil
 }
 
 // UnclaimAndPark atomically releases provisional reservations and/or unclaims
@@ -860,6 +1040,33 @@ func (g *QueueGroup) UnclaimAndPark(
 
 	if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
 		return err
+	}
+	curEpoch := part.qv2.OwnershipEpoch()
+	hasLogical := false
+	for i := range req.Items {
+		if hasLogicalLeaseToken(req.Items[i].LogicalToken) {
+			hasLogical = true
+			break
+		}
+	}
+	if hasLogical {
+		itemsCopy := make([]stqueue.AckLeaseReq, len(req.Items))
+		for i := range req.Items {
+			it := req.Items[i]
+			if hasLogicalLeaseToken(it.LogicalToken) {
+				if verr := it.LogicalToken.ValidateForPartition(partID, curEpoch); verr != nil {
+					return mapPartEpochErr(verr)
+				}
+				if resolved, _, _, _, ok := part.qv2.ResolveLeaseToken(it.ItemIDHash, it.LogicalToken.Token); ok {
+					if resolved.PartitionID != it.LogicalToken.PartitionID || resolved.OwnershipEpoch != it.LogicalToken.OwnershipEpoch {
+						return stqueue.ErrInvalidLease
+					}
+				}
+				it.LeaseToken = it.LogicalToken.Token
+			}
+			itemsCopy[i] = it
+		}
+		req.Items = itemsCopy
 	}
 	return part.qv2.UnclaimAndPark(ctx, req)
 }
@@ -1254,11 +1461,21 @@ func (g *QueueGroup) IsScopePaused(
 // recovery and LoadQueueItem) retain the ClaimBatch-issued token after
 // ConfirmLease and match StoredItem.LeaseToken against it.
 func normalizeStoredItemClientLeaseToken(qv2 *queuev2.Partition, item *stqueue.StoredItem) {
-	if qv2 == nil || item == nil || !item.InProgress || item.Provisional {
+	if qv2 == nil || item == nil || !item.InProgress {
 		return
 	}
-	if entry, ok := qv2.GetInProg(item.ItemIDHash); ok && entry.ProvToken != 0 && entry.Token.Token == item.LeaseToken {
-		item.LeaseToken = entry.ProvToken
+	if item.Provisional {
+		if tok, _, _, _, ok := qv2.ResolveLeaseToken(item.ItemIDHash, item.LeaseToken); ok {
+			item.LogicalToken = tok
+		}
+		return
+	}
+	if entry, ok := qv2.GetInProg(item.ItemIDHash); ok {
+		item.LogicalToken = entry.Token
+		if entry.ProvToken != 0 && entry.Token.Token == item.LeaseToken {
+			item.LeaseToken = entry.ProvToken
+			item.LogicalToken.Token = entry.ProvToken
+		}
 	}
 }
 
@@ -2664,6 +2881,7 @@ func convertClaimedItems(src []queuev2.ClaimedItem, nowMS int64) []stqueue.Claim
 			ConstraintKeys:      it.ConstraintKeys,
 			Payload:             it.Payload,
 			LeaseToken:          it.Token.Token,
+			LogicalToken:        it.Token,
 			LeaseExpiresAtMS:    it.LeaseExpiresAtMS,
 			ClientID:            it.ClientID,
 			Provisional:         it.Provisional,
@@ -2719,6 +2937,42 @@ func (g *QueueGroup) resolveLeaseTokenMaybeFlush(
 	return tok, scope, expiresAtMS, isProvisional, ok, nil
 }
 
+func (g *QueueGroup) resolveAndValidateWireLeaseToken(
+	ctx context.Context,
+	part *queueGroupPartition,
+	partID partition.PartitionID,
+	reqEpoch partition.OwnershipEpoch,
+	itemKey stqueue.ItemKey,
+	rawTok uint64,
+	logicalTok stqueue.LogicalLeaseToken,
+) (tok stqueue.LogicalLeaseToken, scope stqueue.ScopePath, expiresAtMS int64, isProvisional bool, err error) {
+	hasLogical := hasLogicalLeaseToken(logicalTok)
+	if hasLogical {
+		if verr := logicalTok.ValidateForPartition(partID, part.qv2.OwnershipEpoch()); verr != nil {
+			return stqueue.LogicalLeaseToken{}, stqueue.ScopePath{}, 0, false, mapPartEpochErr(verr)
+		}
+		rawTok = logicalTok.Token
+	}
+	resolved, scope, expiresAtMS, isProvisional, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, itemKey, rawTok)
+	if err != nil {
+		return stqueue.LogicalLeaseToken{}, scope, 0, false, err
+	}
+	if !ok {
+		if hasLogical {
+			return logicalTok, scope, 0, false, nil
+		}
+		return stqueue.LogicalLeaseToken{
+			PartitionID:    partID,
+			OwnershipEpoch: reqEpoch,
+			Token:          rawTok,
+		}, scope, 0, false, nil
+	}
+	if hasLogical && (resolved.PartitionID != logicalTok.PartitionID || resolved.OwnershipEpoch != logicalTok.OwnershipEpoch) {
+		return stqueue.LogicalLeaseToken{}, scope, 0, false, stqueue.ErrInvalidLease
+	}
+	return resolved, scope, expiresAtMS, isProvisional, nil
+}
+
 // ConfirmLeaseWire resolves rawTok (a v2 local volatile or confirmed token) on
 // partID, promotes the provisional lease to a replicated confirmed lease, and
 // returns its lease expiry and pointer scope.
@@ -2731,22 +2985,30 @@ func (g *QueueGroup) ConfirmLeaseWire(
 	leaseTTLMS int64,
 	clientID string,
 ) (int64, stqueue.ScopePath, error) {
+	return g.ConfirmLeaseLogicalWire(ctx, partID, reqEpoch, itemKey, rawTok, stqueue.LogicalLeaseToken{}, leaseTTLMS, clientID)
+}
+
+// ConfirmLeaseLogicalWire validates an optional LogicalLeaseToken, promotes the
+// provisional lease to a replicated confirmed lease, and returns its expiry and scope.
+func (g *QueueGroup) ConfirmLeaseLogicalWire(
+	ctx context.Context,
+	partID partition.PartitionID,
+	reqEpoch partition.OwnershipEpoch,
+	itemKey stqueue.ItemKey,
+	rawTok uint64,
+	logicalTok stqueue.LogicalLeaseToken,
+	leaseTTLMS int64,
+	clientID string,
+) (int64, stqueue.ScopePath, error) {
 	part, err := g.preparePrimaryWrite(ctx, partID, reqEpoch)
 	if err != nil {
 		return 0, stqueue.ScopePath{}, err
 	}
 	defer part.endWrite()
 
-	tok, scope, _, _, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, itemKey, rawTok)
+	tok, scope, _, _, err := g.resolveAndValidateWireLeaseToken(ctx, part, partID, reqEpoch, itemKey, rawTok, logicalTok)
 	if err != nil {
 		return 0, scope, err
-	}
-	if !ok {
-		tok = stqueue.LogicalLeaseToken{
-			PartitionID:    partID,
-			OwnershipEpoch: reqEpoch,
-			Token:          rawTok,
-		}
 	}
 	resp, err := part.qv2.ConfirmLease(ctx, queuev2.ConfirmLeaseReq{
 		ItemKey:    itemKey,
@@ -2773,22 +3035,31 @@ func (g *QueueGroup) ExtendLeaseWire(
 	clientID string,
 	confirm bool,
 ) (int64, stqueue.ScopePath, error) {
+	return g.ExtendLeaseLogicalWire(ctx, partID, reqEpoch, itemKey, rawTok, stqueue.LogicalLeaseToken{}, newTTLMS, clientID, confirm)
+}
+
+// ExtendLeaseLogicalWire validates an optional LogicalLeaseToken, confirms or
+// extends the lease on partID, and returns the updated expiry and pointer scope.
+func (g *QueueGroup) ExtendLeaseLogicalWire(
+	ctx context.Context,
+	partID partition.PartitionID,
+	reqEpoch partition.OwnershipEpoch,
+	itemKey stqueue.ItemKey,
+	rawTok uint64,
+	logicalTok stqueue.LogicalLeaseToken,
+	newTTLMS int64,
+	clientID string,
+	confirm bool,
+) (int64, stqueue.ScopePath, error) {
 	part, err := g.preparePrimaryWrite(ctx, partID, reqEpoch)
 	if err != nil {
 		return 0, stqueue.ScopePath{}, err
 	}
 	defer part.endWrite()
 
-	tok, scope, _, isProv, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, itemKey, rawTok)
+	tok, scope, _, isProv, err := g.resolveAndValidateWireLeaseToken(ctx, part, partID, reqEpoch, itemKey, rawTok, logicalTok)
 	if err != nil {
 		return 0, scope, err
-	}
-	if !ok {
-		tok = stqueue.LogicalLeaseToken{
-			PartitionID:    partID,
-			OwnershipEpoch: reqEpoch,
-			Token:          rawTok,
-		}
 	}
 	if confirm && isProv {
 		resp, err := part.qv2.ConfirmLease(ctx, queuev2.ConfirmLeaseReq{
@@ -2825,22 +3096,30 @@ func (g *QueueGroup) AckLeaseWire(
 	clientID string,
 	idemTTLMS int64,
 ) (stqueue.ScopePath, error) {
+	return g.AckLeaseLogicalWire(ctx, partID, reqEpoch, itemKey, rawTok, stqueue.LogicalLeaseToken{}, clientID, idemTTLMS)
+}
+
+// AckLeaseLogicalWire validates an optional LogicalLeaseToken and acknowledges
+// the lease on partID.
+func (g *QueueGroup) AckLeaseLogicalWire(
+	ctx context.Context,
+	partID partition.PartitionID,
+	reqEpoch partition.OwnershipEpoch,
+	itemKey stqueue.ItemKey,
+	rawTok uint64,
+	logicalTok stqueue.LogicalLeaseToken,
+	clientID string,
+	idemTTLMS int64,
+) (stqueue.ScopePath, error) {
 	part, err := g.preparePrimaryWrite(ctx, partID, reqEpoch)
 	if err != nil {
 		return stqueue.ScopePath{}, err
 	}
 	defer part.endWrite()
 
-	tok, scope, _, _, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, itemKey, rawTok)
+	tok, scope, _, _, err := g.resolveAndValidateWireLeaseToken(ctx, part, partID, reqEpoch, itemKey, rawTok, logicalTok)
 	if err != nil {
 		return scope, err
-	}
-	if !ok {
-		tok = stqueue.LogicalLeaseToken{
-			PartitionID:    partID,
-			OwnershipEpoch: reqEpoch,
-			Token:          rawTok,
-		}
 	}
 	err = part.qv2.AckLease(ctx, queuev2.AckLeaseReq{
 		ItemKey:          itemKey,
@@ -2860,22 +3139,28 @@ func (g *QueueGroup) RequeueWire(
 	req stqueue.RequeueReq,
 	rawTok uint64,
 ) (stqueue.ScopePath, error) {
+	return g.RequeueLogicalWire(ctx, partID, reqEpoch, req, rawTok, stqueue.LogicalLeaseToken{})
+}
+
+// RequeueLogicalWire validates an optional LogicalLeaseToken and requeues the
+// leased item on partID.
+func (g *QueueGroup) RequeueLogicalWire(
+	ctx context.Context,
+	partID partition.PartitionID,
+	reqEpoch partition.OwnershipEpoch,
+	req stqueue.RequeueReq,
+	rawTok uint64,
+	logicalTok stqueue.LogicalLeaseToken,
+) (stqueue.ScopePath, error) {
 	part, err := g.preparePrimaryWrite(ctx, partID, reqEpoch)
 	if err != nil {
 		return stqueue.ScopePath{}, err
 	}
 	defer part.endWrite()
 
-	tok, scope, _, _, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, req.ItemIDHash, rawTok)
+	tok, scope, _, _, err := g.resolveAndValidateWireLeaseToken(ctx, part, partID, reqEpoch, req.ItemIDHash, rawTok, logicalTok)
 	if err != nil {
 		return scope, err
-	}
-	if !ok {
-		tok = stqueue.LogicalLeaseToken{
-			PartitionID:    partID,
-			OwnershipEpoch: reqEpoch,
-			Token:          rawTok,
-		}
 	}
 	err = part.qv2.Requeue(ctx, queuev2.RequeueReq{
 		ItemKey:        req.ItemIDHash,
@@ -2901,22 +3186,28 @@ func (g *QueueGroup) CommitLeaseWire(
 	req stqueue.CommitLeaseReq,
 	rawTok uint64,
 ) ([]stqueue.EnqueueResp, stqueue.ScopePath, error) {
+	return g.CommitLeaseLogicalWire(ctx, partID, reqEpoch, req, rawTok, stqueue.LogicalLeaseToken{})
+}
+
+// CommitLeaseLogicalWire validates an optional LogicalLeaseToken and atomically
+// acknowledges req.Ack and enqueues req.Next on partID.
+func (g *QueueGroup) CommitLeaseLogicalWire(
+	ctx context.Context,
+	partID partition.PartitionID,
+	reqEpoch partition.OwnershipEpoch,
+	req stqueue.CommitLeaseReq,
+	rawTok uint64,
+	logicalTok stqueue.LogicalLeaseToken,
+) ([]stqueue.EnqueueResp, stqueue.ScopePath, error) {
 	part, err := g.preparePrimaryWrite(ctx, partID, reqEpoch)
 	if err != nil {
 		return nil, stqueue.ScopePath{}, err
 	}
 	defer part.endWrite()
 
-	tok, scope, _, _, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, req.Ack.ItemIDHash, rawTok)
+	tok, scope, _, _, err := g.resolveAndValidateWireLeaseToken(ctx, part, partID, reqEpoch, req.Ack.ItemIDHash, rawTok, logicalTok)
 	if err != nil {
 		return nil, scope, err
-	}
-	if !ok {
-		tok = stqueue.LogicalLeaseToken{
-			PartitionID:    partID,
-			OwnershipEpoch: reqEpoch,
-			Token:          rawTok,
-		}
 	}
 	v2Resps, err := part.qv2.CommitLease(ctx, queuev2.CommitLeaseReq{
 		Ack: queuev2.AckLeaseReq{

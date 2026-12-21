@@ -201,11 +201,12 @@ func assertPrimaryFollowerStateParity(
 	priTotal := sp.HotItems + sp.ColdItems
 	folTotal := sf.HotItems + sf.ColdItems
 	if priTotal != folTotal {
-		t.Logf("%s Stats diff (upper-bound coldCount check): pri=%+v fol=%+v", label, sp, sf)
-	}
-	if priTotal != folTotal && expectExactTierSplit {
-		t.Fatalf("%s total queued mismatch: primary=%d (hot=%d cold=%d) follower=%d (hot=%d cold=%d)",
-			label, priTotal, sp.HotItems, sp.ColdItems, folTotal, sf.HotItems, sf.ColdItems)
+		cg, ci, cp, bc := pri.part.tracker.counts()
+		hasLazyCancels := cg > 0 || ci > 0 || cp > 0 || bc > 0
+		if expectExactTierSplit || !hasLazyCancels || folTotal < priTotal {
+			t.Fatalf("%s total queued mismatch: primary=%d (hot=%d cold=%d) follower=%d (hot=%d cold=%d)",
+				label, priTotal, sp.HotItems, sp.ColdItems, folTotal, sf.HotItems, sf.ColdItems)
+		}
 	}
 	if expectExactTierSplit && (sp.HotItems != sf.HotItems || sp.ColdItems != sf.ColdItems) {
 		t.Fatalf("%s tier split mismatch: primary=(hot=%d cold=%d) follower=(hot=%d cold=%d)",
@@ -341,16 +342,16 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 					t.Fatalf("follower ApplyEnvelope(seq=%d): %v", env.FirstSeq, err)
 				}
 				if fol.part.FollowerColdPayloadReads() != 0 || fol.part.FollowerExactIndexProbes() != 0 ||
-					fol.fsSpy.segPreads.Load() != 0 || fol.idxSpy.leaseOrderProbes.Load() != 0 {
+					fol.fsSpy.segPreads.Load() != 0 || fol.idxSpy.exactProbes.Load() != 0 || fol.idxSpy.leaseOrderProbes.Load() != 0 {
 					ops, _ := DecodeEnvelopeOps(env)
 					var kinds []OpKind
 					for _, o := range ops {
 						kinds = append(kinds, o.Kind)
 					}
-					t.Fatalf("follower violated zero-hydration at seq=%d kinds=%v: partReads=%d partProbes=%d fsReads=%d leaseIdxProbes=%d",
+					t.Fatalf("follower violated zero-hydration at seq=%d kinds=%v: partReads=%d partProbes=%d fsReads=%d exactIdxProbes=%d leaseIdxProbes=%d",
 						env.FirstSeq, kinds,
 						fol.part.FollowerColdPayloadReads(), fol.part.FollowerExactIndexProbes(),
-						fol.fsSpy.segPreads.Load(), fol.idxSpy.leaseOrderProbes.Load())
+						fol.fsSpy.segPreads.Load(), fol.idxSpy.exactProbes.Load(), fol.idxSpy.leaseOrderProbes.Load())
 				}
 			}
 
@@ -464,29 +465,15 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 
 				case op < 42 && len(enqReqs) > 0: // Commit-timeout duplicate Enqueue retry
 					orig := enqReqs[rng.Intn(len(enqReqs))]
-					// Both primary retry and duplicate WAL OpEnqueue replay must keep replicas identical.
+					// Both primary retry and idempotent replay of an already-committed
+					// envelope must keep replicas identical with zero follower cold probes.
 					_, _ = curPri.part.Enqueue(ctx, orig)
-					dupSeq := curPri.part.AppliedSeq() + 1
-					dupOp := WALOp{
-						Kind:             OpEnqueue,
-						NowMS:            now,
-						Pointer:          orig.Pointer,
-						ItemID:           orig.ItemID,
-						ItemKey:          queue.HashItemID(orig.ItemID),
-						GroupID:          orig.GroupID,
-						AtMS:             orig.AtMS,
-						Payload:          orig.Payload,
-						SingletonKeyHash: orig.SingletonKeyHash,
-						HasSingletonKey:  orig.HasSingletonKey,
-						TrackSingleton:   orig.TrackSingleton,
-						FinalizeOnEmpty:  orig.FinalizeOnEmpty,
-					}
-					if env, err := EncodeEnvelope(partID, epoch, dupSeq, []WALOp{dupOp}); err == nil {
-						if err := curPri.part.ApplyEnvelope(ctx, env); err != nil {
-							t.Fatalf("step %d primary dup OpEnqueue replay: %v", step, err)
+					if len(walLog) > 0 {
+						replayEnv := walLog[rng.Intn(len(walLog))]
+						if err := curPri.part.ApplyEnvelope(ctx, replayEnv); err != nil {
+							t.Fatalf("step %d primary idempotent replay(seq=%d): %v", step, replayEnv.FirstSeq, err)
 						}
-						walLog = append(walLog, env)
-						applyToFollower(curFol, env)
+						applyToFollower(curFol, replayEnv)
 					}
 
 				case op < 54: // ClaimBatch (mix of provisional and confirmed)
@@ -691,8 +678,10 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 					t.Fatalf("follower recovery replay seq=%d: %v", env.FirstSeq, err)
 				}
 				if fol.part.FollowerColdPayloadReads() != 0 || fol.part.FollowerExactIndexProbes() != 0 ||
-					fol.fsSpy.segPreads.Load() != 0 || fol.idxSpy.leaseOrderProbes.Load() != 0 {
-					t.Fatalf("follower hydrated during recovery replay seq=%d", env.FirstSeq)
+					fol.fsSpy.segPreads.Load() != 0 || fol.idxSpy.exactProbes.Load() != 0 || fol.idxSpy.leaseOrderProbes.Load() != 0 {
+					t.Fatalf("follower hydrated during recovery replay seq=%d: partReads=%d partProbes=%d fsReads=%d exactIdxProbes=%d leaseIdxProbes=%d",
+						env.FirstSeq, fol.part.FollowerColdPayloadReads(), fol.part.FollowerExactIndexProbes(),
+						fol.fsSpy.segPreads.Load(), fol.idxSpy.exactProbes.Load(), fol.idxSpy.leaseOrderProbes.Load())
 				}
 			}
 			// Drop volatile provisional leases from our tracker after crash.

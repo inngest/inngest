@@ -18,4 +18,7 @@ var (
 
 	// ErrCorruptCheckpoint is returned when decoding or verifying a corrupt checkpoint.
 	ErrCorruptCheckpoint = errors.New("queue/v2: corrupt checkpoint")
+
+	// ErrColdSegmentMissing is returned when a live cold item references a missing coldlog segment.
+	ErrColdSegmentMissing = errors.New("queue/v2: cold segment missing")
 )

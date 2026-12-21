@@ -12,6 +12,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
@@ -2352,9 +2353,9 @@ func TestHardeningH1_CachedGroupLSNAndZeroAllocs(t *testing.T) {
 		require.True(t, ok)
 	}
 
-	// Skip strict alloc count assertions under -race or -tags=invariants
-	// (both add runtime instrumentation allocations inside Go/Pebble).
-	if !raceEnabled && !invariantsEnabled {
+	// Skip strict alloc count assertions under -race, -tags=invariants, or
+	// -tags=lockrank (each adds runtime instrumentation allocations).
+	if !raceEnabled && !invariantsEnabled && !lockrank.Enabled {
 		getAllocs := testing.AllocsPerRun(200, func() {
 			_, pin, ok, gerr := eng.Get(k)
 			if gerr != nil || !ok {

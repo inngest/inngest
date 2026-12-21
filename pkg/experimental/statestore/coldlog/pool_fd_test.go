@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
 // 6. ReadBufferPool stress, tenant isolation, context cancel, panic safety, Close, and floor tiering.
@@ -305,5 +306,245 @@ func TestFDLRUCacheEvictionUnderConcurrentReads(t *testing.T) {
 				t.Fatalf("expected 0 leaked read pool bytes, got %d", pool.InUseBytes())
 			}
 		})
+	}
+}
+
+type blockingPreadFS struct {
+	sys.FileStore
+	mu           sync.Mutex
+	targetName   string
+	preadStarted chan struct{}
+	releasePread chan struct{}
+	closedEarly  bool
+}
+
+func (b *blockingPreadFS) armPreadBlock(name string) (started <-chan struct{}, release chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st := make(chan struct{}, 1)
+	rel := make(chan struct{})
+	b.targetName = name
+	b.preadStarted = st
+	b.releasePread = rel
+	return st, rel
+}
+
+func (b *blockingPreadFS) Open(name string) (sys.File, error) {
+	f, err := b.FileStore.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &blockingPreadFile{File: f, parent: b, name: name}, nil
+}
+
+type blockingPreadFile struct {
+	sys.File
+	parent  *blockingPreadFS
+	name    string
+	inPread bool
+}
+
+func (f *blockingPreadFile) Pread(p []byte, off int64) (int, error) {
+	f.parent.mu.Lock()
+	var started chan struct{}
+	var release chan struct{}
+	if f.parent.targetName == f.name {
+		f.parent.targetName = ""
+		started = f.parent.preadStarted
+		release = f.parent.releasePread
+		f.inPread = true
+	}
+	f.parent.mu.Unlock()
+
+	if started != nil {
+		started <- struct{}{}
+		<-release
+		f.parent.mu.Lock()
+		f.inPread = false
+		f.parent.mu.Unlock()
+	}
+	return f.File.Pread(p, off)
+}
+
+func (f *blockingPreadFile) Close() error {
+	f.parent.mu.Lock()
+	if f.inPread {
+		f.parent.closedEarly = true
+	}
+	f.parent.mu.Unlock()
+	return f.File.Close()
+}
+
+func TestSharedFDCacheMultiStoreBoundedAndPinSafe(t *testing.T) {
+	const (
+		numStores = 4
+		segsEach  = 5
+		globalCap = 4
+	)
+
+	shared := NewSharedFDCache(globalCap)
+	if shared.MaxOpenFDs() != globalCap {
+		t.Fatalf("MaxOpenFDs = %d, want %d", shared.MaxOpenFDs(), globalCap)
+	}
+
+	simFSs := make([]*sim.SimFS, numStores)
+	stores := make([]*Store, numStores)
+	refs := make([][]PayloadRef, numStores)
+	wants := make([][][]byte, numStores)
+
+	var blockFS *blockingPreadFS
+
+	for sIdx := 0; sIdx < numStores; sIdx++ {
+		sfs := sim.NewSimFS(sim.NewRand(uint64(5000 + sIdx)))
+		sfs.SetRequireAlignedIO(PageSize)
+		simFSs[sIdx] = sfs
+
+		var fs sys.FileStore = sfs
+		if sIdx == 0 {
+			blockFS = &blockingPreadFS{FileStore: sfs}
+			fs = blockFS
+		}
+
+		st, err := Open(Config{
+			FS:                 fs,
+			IOPoolSyncMode:     true,
+			SharedFDCache:      shared,
+			SegmentTargetBytes: 16 * PageSize,
+		})
+		if err != nil {
+			t.Fatalf("Open store %d: %v", sIdx, err)
+		}
+		stores[sIdx] = st
+		refs[sIdx] = make([]PayloadRef, segsEach)
+		wants[sIdx] = make([][]byte, segsEach)
+
+		for j := 0; j < segsEach; j++ {
+			payload := bytes.Repeat([]byte(fmt.Sprintf("store-%d-seg-%d-", sIdx, j)), 60)
+			r, err := st.Append(1, uint64(j+1), 0, []byte("m"), payload)
+			if err != nil {
+				t.Fatalf("store %d Append %d: %v", sIdx, j, err)
+			}
+			if _, _, err := st.Seal(1); err != nil {
+				t.Fatalf("store %d Seal %d: %v", sIdx, j, err)
+			}
+			refs[sIdx][j] = r
+			wants[sIdx][j] = payload
+		}
+	}
+
+	// 1. Concurrent reads across all 4 stores (20 distinct segment files sharing
+	// identical seg-000001..000005 names) must never collide or use-after-close.
+	var wg sync.WaitGroup
+	const workers = 16
+	const iters = 80
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(8000 + id)))
+			for i := 0; i < iters; i++ {
+				sIdx := rng.Intn(numStores)
+				j := rng.Intn(segsEach)
+				got, err := stores[sIdx].ReadPayload(context.Background(), 0, refs[sIdx][j])
+				if err != nil {
+					t.Errorf("worker %d store %d seg %d read error: %v", id, sIdx, j, err)
+					return
+				}
+				if !bytes.Equal(got, wants[sIdx][j]) {
+					t.Errorf("worker %d store %d seg %d payload mismatch (cross-store collision)", id, sIdx, j)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// At quiescence, global open FDs must strictly obey globalCap.
+	if open := shared.OpenCount(); open > globalCap {
+		t.Fatalf("SharedFDCache.OpenCount() = %d, exceeds global cap %d", open, globalCap)
+	}
+	totalHandles := 0
+	for sIdx := 0; sIdx < numStores; sIdx++ {
+		totalHandles += simFSs[sIdx].Stats().OpenHandles
+	}
+	if totalHandles > globalCap {
+		t.Fatalf("total SimFS OpenHandles across all stores = %d, exceeds global cap %d", totalHandles, globalCap)
+	}
+
+	// 2. Pin safety: block an active pread on store 0 seg 1 while hammering
+	// other stores/segments to force LRU eviction. The pinned FD must not close
+	// until the pread completes.
+	seg1Name := segmentFileName(refs[0][0].SegmentID)
+	stores[0].fdCache.evictAndWait(seg1Name)
+	preadStarted, releasePread := blockFS.armPreadBlock(seg1Name)
+
+	pinnedReadDone := make(chan error, 1)
+	go func() {
+		got, err := stores[0].ReadPayload(context.Background(), 0, refs[0][0])
+		if err == nil && !bytes.Equal(got, wants[0][0]) {
+			err = fmt.Errorf("pinned read payload mismatch")
+		}
+		pinnedReadDone <- err
+	}()
+
+	select {
+	case <-preadStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for pinned pread to enter Pread")
+	}
+
+	// Force heavy eviction across stores 1..3 while store 0's FD is pinned.
+	for sIdx := 1; sIdx < numStores; sIdx++ {
+		for j := 0; j < segsEach; j++ {
+			got, err := stores[sIdx].ReadPayload(context.Background(), 0, refs[sIdx][j])
+			if err != nil || !bytes.Equal(got, wants[sIdx][j]) {
+				close(releasePread)
+				t.Fatalf("eviction read store %d seg %d: err=%v", sIdx, j, err)
+			}
+		}
+	}
+
+	close(releasePread)
+	if err := <-pinnedReadDone; err != nil {
+		t.Fatalf("pinned pread failed under eviction: %v", err)
+	}
+	blockFS.mu.Lock()
+	closedEarly := blockFS.closedEarly
+	blockFS.mu.Unlock()
+	if closedEarly {
+		t.Fatal("pinned FD was closed while Pread was active")
+	}
+	if open := shared.OpenCount(); open > globalCap {
+		t.Fatalf("OpenCount after pinned pread release = %d, exceeds cap %d", open, globalCap)
+	}
+
+	// 3. Closing store 0 releases only store 0's FDs while stores 1..3 keep working.
+	if err := stores[0].Close(); err != nil {
+		t.Fatalf("Close store 0: %v", err)
+	}
+	if h := simFSs[0].Stats().OpenHandles; h != 0 {
+		t.Fatalf("store 0 leaked %d open handles after Close", h)
+	}
+	for sIdx := 1; sIdx < numStores; sIdx++ {
+		got, err := stores[sIdx].ReadPayload(context.Background(), 0, refs[sIdx][0])
+		if err != nil || !bytes.Equal(got, wants[sIdx][0]) {
+			t.Fatalf("store %d read after store 0 close failed: err=%v", sIdx, err)
+		}
+	}
+
+	// 4. Closing remaining stores and shared cache leaves zero open handles.
+	for sIdx := 1; sIdx < numStores; sIdx++ {
+		if err := stores[sIdx].Close(); err != nil {
+			t.Fatalf("Close store %d: %v", sIdx, err)
+		}
+	}
+	shared.Close()
+	if open := shared.OpenCount(); open != 0 {
+		t.Fatalf("SharedFDCache.OpenCount() after Close = %d, want 0", open)
+	}
+	for sIdx := 0; sIdx < numStores; sIdx++ {
+		if h := simFSs[sIdx].Stats().OpenHandles; h != 0 {
+			t.Fatalf("store %d leaked %d open handles", sIdx, h)
+		}
 	}
 }

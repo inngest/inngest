@@ -3,8 +3,10 @@ package coldstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
@@ -49,8 +51,11 @@ func (s *Store) insertPendingItemsWithGen(kind coldlog.StreamKind, items []ColdI
 	nowMono := s.clock.MonoNow()
 
 	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
+	s.insertPendingItemsMetaLocked(kind, items, bufferedGens, nowMono)
+	s.metaMu.Unlock()
+}
 
+func (s *Store) insertPendingItemsMetaLocked(kind coldlog.StreamKind, items []ColdItem, bufferedGens []uint64, nowMono time.Duration) {
 	for i := range items {
 		it := items[i]
 		// Do not re-expose an item already canceled by a lazy tombstone or deleted
@@ -59,17 +64,27 @@ func (s *Store) insertPendingItemsWithGen(kind coldlog.StreamKind, items []ColdI
 			continue
 		}
 		ek := exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq}
-		if _, del := s.inFlightDeleted[ek]; del {
-			continue
-		}
 		if len(bufferedGens) > i && bufferedGens[i] != 0 {
-			if s.bufferedLiveGen[ek] != bufferedGens[i] {
+			entryGen := bufferedGens[i]
+			if s.bufferedLiveGen[ek] != entryGen {
 				continue
 			}
-		} else if prevBuf, wasBuf := s.bufferedItems[ek]; wasBuf {
-			// A direct (non-buffered) write superseded an older buffered version of ek.
-			s.removeBufferedItemMetaLocked(ek, prevBuf.AtMS)
-			s.bufferedSpillCount = len(s.bufferedItems)
+			if del, ok := s.inFlightDeleted[ek]; ok && del.count > 0 && del.maxGen > entryGen {
+				continue
+			}
+		} else {
+			s.metaMutationGen++
+			putGen := s.metaMutationGen
+			if _, deleting := s.inFlightDeleted[ek]; deleting {
+				if putGen > s.inFlightReputGen[ek] {
+					s.inFlightReputGen[ek] = putGen
+				}
+			}
+			if prevBuf, wasBuf := s.bufferedItems[ek]; wasBuf {
+				// A direct (non-buffered) write superseded an older buffered version of ek.
+				s.removeBufferedItemMetaLocked(ek, prevBuf.AtMS)
+				s.bufferedSpillCount = len(s.bufferedItems)
+			}
 		}
 
 		// Record bloom bit and rewind ephemeral scan head floor before exposing in pendingDelta.
@@ -103,6 +118,7 @@ func (s *Store) insertPendingItemsWithGen(kind coldlog.StreamKind, items []ColdI
 		cp := it
 		sameRefReplay := false
 		if prev, hadPrev := s.pendingExact[ek]; hadPrev {
+			delByGroup(s.pendingByGroup, prev.GroupIDHash, prev.Flags, ek)
 			if prev.Ref.SegmentID != 0 {
 				s.decPendingSegCountMetaLocked(prev.Ref.SegmentID)
 			}
@@ -115,10 +131,14 @@ func (s *Store) insertPendingItemsWithGen(kind coldlog.StreamKind, items []ColdI
 			} else if prev.Ref.SegmentID != 0 {
 				s.decManifestLiveMetaLocked(prev.Ref.SegmentID, prev.EncodedLen)
 			}
-		} else if prevF, hadFlush := s.flushingExact[ek]; hadFlush && prevF.Ref == it.Ref {
-			sameRefReplay = true
+		} else {
+			s.pendingCountByQueue[it.QueueID]++
+			if prevF, hadFlush := s.flushingExact[ek]; hadFlush && prevF.Ref == it.Ref {
+				sameRefReplay = true
+			}
 		}
 		s.pendingExact[ek] = &cp
+		addByGroup(s.pendingByGroup, cp.GroupIDHash, cp.Flags, ek)
 		s.pendingBytes += int64(cp.EncodedLen)
 		qMap := s.pendingByQueue[it.QueueID]
 		if qMap == nil {
@@ -153,6 +173,7 @@ func (s *Store) insertPendingItemsWithGen(kind coldlog.StreamKind, items []ColdI
 
 		if !sameRefReplay {
 			s.recordManifestAddMetaLocked(kind, it)
+			s.addSegFiltersMetaLocked(it.Ref.SegmentID, it.QueueID, it.GroupIDHash, it.Flags)
 		}
 	}
 }
@@ -370,15 +391,33 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	candMeta := s.storeMeta
 	candMeta.DurableDeltaSeq++
 
+	// Snapshot re-put generations for any pending items that overlap an active
+	// in-flight DeleteItem so PostBuildExcludeKeys can record exact Pebble ingestion.
+	var flushingPutGen map[exactKey]uint64
+	if len(s.inFlightReputGen) > 0 {
+		for ek, pg := range s.inFlightReputGen {
+			if _, inPend := s.pendingExact[ek]; inPend {
+				if flushingPutGen == nil {
+					flushingPutGen = make(map[exactKey]uint64)
+				}
+				flushingPutGen[ek] = pg
+			}
+		}
+	}
+
 	// Move pending maps into flushing maps so readers keep observing them until
 	// IngestSortedSST succeeds, while new spills write cleanly into fresh pending maps.
 	s.flushingExact = s.pendingExact
 	s.flushingByQueue = s.pendingByQueue
+	s.flushingByGroup = s.pendingByGroup
+	s.flushingCountByQueue = s.pendingCountByQueue
 	s.flushingSegCounts = s.pendingSegCounts
 	s.flushingItems = snapItems
 	s.flushingMinWALSeq = s.pendingMinWALSeq
 	s.pendingExact = make(map[exactKey]*ColdItem)
 	s.pendingByQueue = make(map[uint64]map[orderKey]*ColdItem)
+	s.pendingByGroup = make(map[uint64]map[exactKey]struct{})
+	s.pendingCountByQueue = make(map[uint64]int)
 	s.pendingSegCounts = make(map[uint64]int)
 	s.pendingBytes = 0
 	s.pendingMinAtMS = 0
@@ -404,20 +443,54 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	s.buildExcludeStoreMeta = false
 	s.metaMu.Unlock()
 
-	ingestedOK := false
+	var (
+		ingestedOK          bool
+		appliedDBCounts     bool
+		ingestedQueueDeltas map[uint64]int64
+		ingestedGroupDeltas map[uint64]int64
+		prevIngestedGens    map[exactKey]uint64
+		appliedIngestedGens map[exactKey]uint64
+	)
 	defer func() {
 		if ingestedOK {
 			return
 		}
-		// Roll back surviving flushing items and dirty manifests back into pendingDelta
-		// on error or panic so no live entry is lost and no deleted entry resurrects.
+		// Roll back surviving flushing items, DB counts, and dirty manifests back
+		// into pendingDelta on error or panic so no live entry is lost and no deleted entry resurrects.
 		s.metaMu.Lock()
+		if appliedDBCounts {
+			for qID, delta := range ingestedQueueDeltas {
+				if n := s.dbQueueCount[qID] - delta; n <= 0 {
+					delete(s.dbQueueCount, qID)
+				} else {
+					s.dbQueueCount[qID] = n
+				}
+			}
+			for gHash, delta := range ingestedGroupDeltas {
+				if n := s.dbGroupCount[gHash] - delta; n <= 0 {
+					delete(s.dbGroupCount, gHash)
+				} else {
+					s.dbGroupCount[gHash] = n
+				}
+			}
+			for ek, applied := range appliedIngestedGens {
+				if s.inFlightIngestedGen[ek] == applied {
+					if prev, had := prevIngestedGens[ek]; had && prev > 0 {
+						s.inFlightIngestedGen[ek] = prev
+					} else {
+						delete(s.inFlightIngestedGen, ek)
+					}
+				}
+			}
+		}
 		for ek, it := range s.flushingExact {
 			if s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
 				continue
 			}
 			if _, exists := s.pendingExact[ek]; !exists {
 				s.pendingExact[ek] = it
+				addByGroup(s.pendingByGroup, it.GroupIDHash, it.Flags, ek)
+				s.pendingCountByQueue[it.QueueID]++
 				s.pendingBytes += int64(it.EncodedLen)
 				qMap := s.pendingByQueue[it.QueueID]
 				if qMap == nil {
@@ -455,6 +528,8 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 		}
 		s.flushingExact = nil
 		s.flushingByQueue = nil
+		s.flushingByGroup = nil
+		s.flushingCountByQueue = nil
 		s.flushingSegCounts = nil
 		s.flushingItems = nil
 		s.flushingMinWALSeq = 0
@@ -476,7 +551,7 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	// 0x79 (Order) < 0x7A (Eligibility) < 0x7B (ExactItem). Family 0x7C metadata
 	// is written via IndexBackend.Apply to avoid forcing L0 range overlap across
 	// every bulk SST ingest.
-	kvEntries, origEligCounts, schedBytes, exactBytes, err := s.buildSortedSSTEntries(snapItems)
+	kvEntries, dedupExact, existingExact, origEligCounts, schedBytes, exactBytes, err := s.buildSortedSSTEntries(snapItems)
 	if err != nil {
 		return pebblepool.IngestStats{}, err
 	}
@@ -496,16 +571,31 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	)
 
 	// Step 3: Ingest with zero-resurrection callbacks.
-	// Callbacks execute under PartitionHandle.applyMu and acquire only s.metaMu
-	// (strictly respecting the acyclic lock DAG: applyMu -> ColdStoreMeta).
+	// Callbacks execute under PartitionHandle.applyMu and acquire s.metaMu once
+	// atomically so post-build deletes, excludes, exclude ranges, DB counts, and
+	// segment filters are computed against one consistent snapshot.
 	if len(kvEntries) > 0 {
+		var computedExcludeRanges []pebblepool.KeyRange
 		opts := pebblepool.IngestOptions{
-			PostBuildDeletes: func() [][]byte {
-				s.metaMu.Lock()
-				defer s.metaMu.Unlock()
-				return s.collectPostBuildDeletesMetaLocked(snapItems)
-			},
 			PostBuildExcludeKeys: func() [][]byte {
+				// Re-verify any pre-existing exact keys under applyMu (before metaMu)
+				// so a concurrent DeleteItem that ran after buildSortedSSTEntries
+				// cannot cause us to skip incrementing dbQueueCount/dbGroupCount.
+				var verifiedExisting map[exactKey]ExactItemValue
+				if len(existingExact) > 0 {
+					var xBuf [ExactItemKeyLen]byte
+					for ek := range existingExact {
+						if raw, ok, gerr := s.index.Get(EncodeExactItemKey(&xBuf, ek.queueID, ek.itemKey, ek.enqueueSeq)); gerr == nil && ok {
+							if ev, derr := DecodeExactItemVal(raw); derr == nil {
+								if verifiedExisting == nil {
+									verifiedExisting = make(map[exactKey]ExactItemValue, len(existingExact))
+								}
+								verifiedExisting[ek] = ev
+							}
+						}
+					}
+				}
+
 				s.metaMu.Lock()
 				defer s.metaMu.Unlock()
 				// Mark ingest in progress under applyMu so ScanDueEligibility never
@@ -520,14 +610,73 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 						}
 					}
 				}
+				// Compute all deletes, excludes, and range excludes in one metaMu
+				// critical section so no concurrent DeleteItem can slip between them.
+				deletes := s.collectPostBuildDeletesMetaLocked(snapItems)
 				excludes, conflicts := s.collectPostBuildExcludesMetaLocked(snapItems, origEligCounts)
 				conflictedEligs = conflicts
-				return excludes
+				computedExcludeRanges = s.collectPostBuildExcludeRangesMetaLocked(snapItems)
+
+				// Track exact DB counts, segment filters, and Pebble ingestion
+				// generations under applyMu -> metaMu before Pebble ingests the SST.
+				ingestedQueueDeltas = make(map[uint64]int64)
+				ingestedGroupDeltas = make(map[uint64]int64)
+				for _, it := range dedupExact {
+					ek := exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq}
+					if _, live := s.flushingExact[ek]; !live {
+						continue
+					}
+					if s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
+						continue
+					}
+					prevEV, existed := verifiedExisting[ek]
+					if !existed {
+						s.dbQueueCount[it.QueueID]++
+						ingestedQueueDeltas[it.QueueID]++
+						if it.GroupIDHash != 0 && it.Flags&queue.ItemFlagFinalize == 0 {
+							s.dbGroupCount[it.GroupIDHash]++
+							ingestedGroupDeltas[it.GroupIDHash]++
+						}
+					} else {
+						prevCounted := prevEV.GroupIDHash != 0 && prevEV.Flags&queue.ItemFlagFinalize == 0
+						newCounted := it.GroupIDHash != 0 && it.Flags&queue.ItemFlagFinalize == 0
+						if prevCounted && (!newCounted || prevEV.GroupIDHash != it.GroupIDHash) {
+							if n := s.dbGroupCount[prevEV.GroupIDHash] - 1; n <= 0 {
+								delete(s.dbGroupCount, prevEV.GroupIDHash)
+							} else {
+								s.dbGroupCount[prevEV.GroupIDHash] = n
+							}
+							ingestedGroupDeltas[prevEV.GroupIDHash]--
+						}
+						if newCounted && (!prevCounted || prevEV.GroupIDHash != it.GroupIDHash) {
+							s.dbGroupCount[it.GroupIDHash]++
+							ingestedGroupDeltas[it.GroupIDHash]++
+						}
+					}
+					s.addSegFiltersMetaLocked(it.Ref.SegmentID, it.QueueID, it.GroupIDHash, it.Flags)
+					if pg := flushingPutGen[ek]; pg > 0 {
+						if _, deleting := s.inFlightDeleted[ek]; deleting && pg > s.inFlightIngestedGen[ek] {
+							if prevIngestedGens == nil {
+								prevIngestedGens = make(map[exactKey]uint64)
+								appliedIngestedGens = make(map[exactKey]uint64)
+							}
+							prevIngestedGens[ek] = s.inFlightIngestedGen[ek]
+							s.inFlightIngestedGen[ek] = pg
+							appliedIngestedGens[ek] = pg
+						}
+					}
+				}
+				appliedDBCounts = true
+				if len(deletes) == 0 {
+					return excludes
+				}
+				if len(excludes) == 0 {
+					return deletes
+				}
+				return append(deletes, excludes...)
 			},
 			PostBuildExcludeRanges: func() []pebblepool.KeyRange {
-				s.metaMu.Lock()
-				defer s.metaMu.Unlock()
-				return s.collectPostBuildExcludeRangesMetaLocked(snapItems)
+				return computedExcludeRanges
 			},
 			ApplyPostBuildDeletesToDB: false,
 		}
@@ -540,8 +689,9 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	}
 
 	// Step 4: Retire flushingDelta immediately once IngestSortedSST commits
-	// durably, pinning dirtyApplyMinWALSeq before clearing flushingMinWALSeq so
+	// durably, pinning pendingSSTMetaWALPins before clearing flushingMinWALSeq so
 	// WALReclaimFloor does not advance before metadata Apply + Flush finishes.
+	var metaPinID uint64
 	s.metaMu.Lock()
 	s.scanHeadGen++
 	if len(s.scanHeadFloor) > 0 {
@@ -555,10 +705,14 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 		s.storeMeta.DurableDeltaSeq = candMeta.DurableDeltaSeq
 	}
 	if pinWAL := minNonZeroU64(s.flushingMinWALSeq, s.storeMeta.AppliedWALSeq); pinWAL > 0 {
-		s.recordDirtyApplyMetaLocked(pinWAL)
+		s.nextSSTMetaPinID++
+		metaPinID = s.nextSSTMetaPinID
+		s.pendingSSTMetaWALPins[metaPinID] = pinWAL
 	}
 	s.flushingExact = nil
 	s.flushingByQueue = nil
+	s.flushingByGroup = nil
+	s.flushingCountByQueue = nil
 	s.flushingSegCounts = nil
 	s.flushingItems = nil
 	s.flushingMinWALSeq = 0
@@ -600,6 +754,16 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 			s.statsWriteStalls.Add(stats.WriteStallsDelta)
 		}
 		if repairErr != nil {
+			// Re-mark snapManifests dirty so a subsequent SST flush persists them.
+			if len(snapManifests) > 0 {
+				s.metaMu.Lock()
+				for _, m := range snapManifests {
+					if _, exists := s.manifests[m.SegmentID]; exists {
+						s.dirtyManifests[m.SegmentID] = struct{}{}
+					}
+				}
+				s.metaMu.Unlock()
+			}
 			return stats, repairErr
 		}
 	} else {
@@ -617,7 +781,7 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	// L0 SSTs do not overlap on metadata keys, then flush all pending Apply mutations.
 	// Use WithoutCancel after IngestSortedSST commits so a late caller timeout
 	// cannot silently drop dirty manifests or monotonic StoreMeta updates.
-	if err := s.persistSSTMetadata(context.WithoutCancel(ctx), snapManifests, candMeta); err != nil {
+	if err := s.persistSSTMetadata(context.WithoutCancel(ctx), snapManifests, candMeta, metaPinID); err != nil {
 		return stats, err
 	}
 	if err := s.flushDirtyApplies(ctx); err != nil {
@@ -627,7 +791,7 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	return stats, nil
 }
 
-func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentManifest, candMeta StoreMeta) error {
+func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentManifest, candMeta StoreMeta, metaPinID uint64) error {
 	remarkDirty := func() {
 		if len(snapManifests) == 0 {
 			return
@@ -645,7 +809,15 @@ func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentM
 		return err
 	}
 	curNextSegID := s.coldlog.NextSegID()
-	var metaBytes uint64
+	type drainedPin struct {
+		id  uint64
+		seq uint64
+	}
+	var (
+		metaBytes       uint64
+		consumedMetaPin uint64
+		drainedPins     []drainedPin
+	)
 
 	if err := s.applyIndex(func(w IndexWriter) error {
 		s.metaMu.Lock()
@@ -676,7 +848,25 @@ func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentM
 			s.storeMeta.NextSegID = curNextSegID
 		}
 		metaSnap := s.storeMeta
-		s.recordDirtyApplyMetaLocked(metaSnap.AppliedWALSeq)
+		drainedPins = nil
+		consumedMetaPin = 0
+		if metaPinID != 0 {
+			if seq, ok := s.pendingSSTMetaWALPins[metaPinID]; ok {
+				consumedMetaPin = seq
+				drainedPins = append(drainedPins, drainedPin{id: metaPinID, seq: seq})
+				delete(s.pendingSSTMetaWALPins, metaPinID)
+			}
+		}
+		if len(s.dirtyManifests) == 0 {
+			for id, seq := range s.pendingSSTMetaWALPins {
+				if metaPinID == 0 || id < metaPinID {
+					consumedMetaPin = minNonZeroU64(consumedMetaPin, seq)
+					drainedPins = append(drainedPins, drainedPin{id: id, seq: seq})
+					delete(s.pendingSSTMetaWALPins, id)
+				}
+			}
+		}
+		s.recordDirtyApplyMetaLocked(minNonZeroU64(metaSnap.AppliedWALSeq, consumedMetaPin))
 		s.metaMu.Unlock()
 
 		var (
@@ -701,6 +891,15 @@ func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentM
 		metaBytes += uint64(len(kMeta) + len(vMeta))
 		return nil
 	}); err != nil {
+		if len(drainedPins) > 0 {
+			s.metaMu.Lock()
+			for _, p := range drainedPins {
+				if p.seq > 0 {
+					s.pendingSSTMetaWALPins[p.id] = p.seq
+				}
+			}
+			s.metaMu.Unlock()
+		}
 		remarkDirty()
 		return err
 	}
@@ -801,52 +1000,137 @@ func (s *Store) FlushIndex(ctx context.Context) error {
 	return s.flushDirtyApplies(ctx)
 }
 
-func (s *Store) flushDirtyApplies(ctx context.Context) error {
-	// Read inFlightApplies before applySeq so a completing Apply whose
-	// applySeq.Add(1) precedes inFlightApplies.Add(-1) cannot be missed.
-	if s.inFlightApplies.Load() == 0 && s.applySeq.Load() <= s.flushedApplySeq.Load() {
-		return nil
+// ExternalFlushToken represents an in-progress double-buffered Pebble flush cut
+// started by BeginExternalFlush and finished by EndExternalFlush.
+type ExternalFlushToken struct {
+	seq    uint64
+	gen    uint64
+	active bool
+}
+
+var errExternalFlushAborted = errors.New("coldstore: external flush aborted")
+
+// BeginExternalFlush snapshots the current dirty-apply WAL floor epoch inside
+// an Apply barrier so a caller sharing one Pebble DB across many partitions can
+// flush the shared DB once and then call EndExternalFlush on every partition.
+func (s *Store) BeginExternalFlush(ctx context.Context) (ExternalFlushToken, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	// Sample applySeq inside an Apply barrier (holding applyMu) so every
-	// applySeq up to cur has committed its batch to Pebble's memtable before
-	// s.index.Flush runs.
-	var cur uint64
-	if err := s.index.Apply(func(w IndexWriter) error {
-		cur = s.applySeq.Load()
-		return nil
-	}, 0); err != nil {
-		return err
+	if err := ctx.Err(); err != nil {
+		return ExternalFlushToken{}, err
 	}
-	if cur <= s.flushedApplySeq.Load() {
-		s.metaMu.Lock()
-		if s.inFlightApplies.Load() == 0 && s.applySeq.Load() <= s.flushedApplySeq.Load() {
-			s.dirtyApplyMinWALSeq = 0
+
+	s.metaMu.Lock()
+	for s.dirtyFlushActive {
+		done := s.dirtyFlushDone
+		s.metaMu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ExternalFlushToken{}, ctx.Err()
 		}
+		s.metaMu.Lock()
+	}
+	if s.inFlightApplies.Load() == 0 &&
+		s.dirtyApplyMinWALSeq == 0 &&
+		s.flushingDirtyApplyMinWALSeq == 0 &&
+		s.applySeq.Load() <= s.flushedApplySeq.Load() {
+		s.metaMu.Unlock()
+		return ExternalFlushToken{}, nil
+	}
+	s.dirtyFlushGen++
+	gen := s.dirtyFlushGen
+	s.dirtyFlushActive = true
+	s.dirtyFlushDone = make(chan struct{})
+	s.metaMu.Unlock()
+
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.EndExternalFlush(ExternalFlushToken{gen: gen, active: true}, errExternalFlushAborted)
+		}
+	}()
+
+	var (
+		cur         uint64
+		hadFlushing bool
+	)
+	if err := s.index.Apply(func(w IndexWriter) error {
+		s.metaMu.Lock()
+		cur = s.applySeq.Load()
+		s.flushingDirtyApplyMinWALSeq = minNonZeroU64(s.flushingDirtyApplyMinWALSeq, s.dirtyApplyMinWALSeq)
+		s.dirtyApplyMinWALSeq = 0
+		hadFlushing = s.flushingDirtyApplyMinWALSeq > 0
 		s.metaMu.Unlock()
 		return nil
+	}, 0); err != nil {
+		return ExternalFlushToken{}, err
 	}
-	if err := s.index.Flush(ctx); err != nil {
-		return err
+
+	if cur <= s.flushedApplySeq.Load() && !hadFlushing {
+		s.EndExternalFlush(ExternalFlushToken{seq: cur, gen: gen, active: true}, nil)
+		handedOff = true
+		return ExternalFlushToken{}, nil
 	}
-	for {
-		prev := s.flushedApplySeq.Load()
-		if prev >= cur || s.flushedApplySeq.CompareAndSwap(prev, cur) {
-			break
-		}
+
+	handedOff = true
+	return ExternalFlushToken{seq: cur, gen: gen, active: true}, nil
+}
+
+// EndExternalFlush completes a flush cut started by BeginExternalFlush.
+// Duplicate calls with the same token are safe no-ops.
+// On flushErr == nil, it advances flushedApplySeq and clears the flushing WAL
+// floor epoch while preserving any newer dirtyApplyMinWALSeq recorded concurrently.
+// On error, it restores the flushing WAL floor back into dirtyApplyMinWALSeq.
+func (s *Store) EndExternalFlush(tok ExternalFlushToken, flushErr error) {
+	if !tok.active {
+		return
 	}
 	s.metaMu.Lock()
-	if s.inFlightApplies.Load() == 0 && s.applySeq.Load() <= s.flushedApplySeq.Load() {
-		s.dirtyApplyMinWALSeq = 0
+	if !s.dirtyFlushActive || s.dirtyFlushGen != tok.gen {
+		s.metaMu.Unlock()
+		return
 	}
+	if flushErr == nil {
+		for {
+			prev := s.flushedApplySeq.Load()
+			if prev >= tok.seq || s.flushedApplySeq.CompareAndSwap(prev, tok.seq) {
+				break
+			}
+		}
+		s.flushingDirtyApplyMinWALSeq = 0
+	} else if s.flushingDirtyApplyMinWALSeq > 0 {
+		s.dirtyApplyMinWALSeq = minNonZeroU64(s.dirtyApplyMinWALSeq, s.flushingDirtyApplyMinWALSeq)
+		s.flushingDirtyApplyMinWALSeq = 0
+	}
+	s.dirtyFlushActive = false
+	close(s.dirtyFlushDone)
 	s.metaMu.Unlock()
-	return nil
+}
+
+func (s *Store) flushDirtyApplies(ctx context.Context) error {
+	tok, err := s.BeginExternalFlush(ctx)
+	if err != nil || !tok.active {
+		return err
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			s.EndExternalFlush(tok, errExternalFlushAborted)
+		}
+	}()
+	flushErr := s.index.Flush(ctx)
+	finished = true
+	s.EndExternalFlush(tok, flushErr)
+	return flushErr
 }
 
 func (s *Store) buildSortedSSTEntries(
 	snapItems []ColdItem,
-) (entries []pebblepool.Entry, origEligCounts map[eligKey]int, schedBytes, exactBytes uint64, err error) {
+) (entries []pebblepool.Entry, dedupExact []ColdItem, existingExact map[exactKey]ExactItemValue, origEligCounts map[eligKey]int, schedBytes, exactBytes uint64, err error) {
 	if len(snapItems) == 0 {
-		return nil, nil, 0, 0, nil
+		return nil, nil, nil, nil, 0, 0, nil
 	}
 	// 1. Order (0x79): deduplicate by (QueueID, AtMS, ItemKey), keeping highest EnqueueSeq.
 	orderItems := make([]ColdItem, len(snapItems))
@@ -889,11 +1173,11 @@ func (s *Store) buildSortedSSTEntries(
 
 	// 2. Eligibility (0x7A): aggregate (Count, MinEnqueueSeq, MaxEnqueueSeq) per
 	// (AtMS, QueueID), only incrementing Count for order keys not already in Pebble.
-	// both lists are in index order.  keep the next existing key
-	// across misses so an empty range costs one seek for the whole gap.
+	// Both lists are in index order so keeping the next existing key across misses
+	// costs one seek per empty gap.
 	it, err := s.index.NewIter([]byte{FamilyOrder}, []byte{FamilyEligibility + 1})
 	if err != nil {
-		return nil, nil, 0, 0, err
+		return nil, nil, nil, nil, 0, 0, err
 	}
 	defer func() { _ = it.Close() }()
 	started := false
@@ -919,7 +1203,7 @@ func (s *Store) buildSortedSSTEntries(
 		origEligCounts[k]++
 		existsInDB, gerr := lookup(EncodeOrderKey(&oCheckBuf, it.QueueID, it.AtMS, it.ItemKey))
 		if gerr != nil {
-			return nil, nil, 0, 0, gerr
+			return nil, nil, nil, nil, 0, 0, gerr
 		}
 		agg := eligMap[k]
 		if !existsInDB {
@@ -974,7 +1258,7 @@ func (s *Store) buildSortedSSTEntries(
 		}
 		return 0
 	})
-	dedupExact := exactItems[:0]
+	dedupExact = exactItems[:0]
 	for _, it := range exactItems {
 		if n := len(dedupExact); n > 0 {
 			prev := dedupExact[n-1]
@@ -1013,12 +1297,12 @@ func (s *Store) buildSortedSSTEntries(
 		agg := eligMap[ek]
 		ok, gerr := lookup(k)
 		if gerr != nil {
-			return nil, nil, 0, 0, gerr
+			return nil, nil, nil, nil, 0, 0, gerr
 		}
 		if ok {
 			exCount, exMinSeq, exMaxSeq, derr := DecodeEligibilityVal(it.Value())
 			if derr != nil {
-				return nil, nil, 0, 0, derr
+				return nil, nil, nil, nil, 0, 0, derr
 			}
 			agg.count += exCount
 			if exMinSeq > 0 && (agg.minSeq == 0 || exMinSeq < agg.minSeq) {
@@ -1037,24 +1321,53 @@ func (s *Store) buildSortedSSTEntries(
 		schedBytes += uint64(len(k) + len(v))
 	}
 
-	// Emit 0x7B ExactItem entries.
-	for _, it := range dedupExact {
+	// Emit 0x7B ExactItem entries and record any keys already in Pebble (replay/overwrite).
+	exactIt, err := s.index.NewIter([]byte{FamilyExactItem}, []byte{FamilyExactItem + 1})
+	if err != nil {
+		return nil, nil, nil, nil, 0, 0, err
+	}
+	defer func() { _ = exactIt.Close() }()
+	exactStarted := false
+	lookupExact := func(key []byte) (bool, error) {
+		if !exactStarted || (exactIt.Valid() && bytes.Compare(exactIt.LogicalKey(), key) < 0) {
+			exactStarted = true
+			if !exactIt.SeekGE(key) {
+				return false, exactIt.Error()
+			}
+		}
+		return exactIt.Valid() && bytes.Equal(exactIt.LogicalKey(), key), nil
+	}
+	for _, item := range dedupExact {
 		var kBuf [ExactItemKeyLen]byte
 		var vBuf [ExactItemValLen]byte
-		k := slices.Clone(EncodeExactItemKey(&kBuf, it.QueueID, it.ItemKey, it.EnqueueSeq))
+		k := slices.Clone(EncodeExactItemKey(&kBuf, item.QueueID, item.ItemKey, item.EnqueueSeq))
+		ok, gerr := lookupExact(k)
+		if gerr != nil {
+			return nil, nil, nil, nil, 0, 0, gerr
+		}
+		if ok {
+			prevEV, derr := DecodeExactItemVal(exactIt.Value())
+			if derr != nil {
+				return nil, nil, nil, nil, 0, 0, derr
+			}
+			if existingExact == nil {
+				existingExact = make(map[exactKey]ExactItemValue)
+			}
+			existingExact[exactKey{queueID: item.QueueID, itemKey: item.ItemKey, enqueueSeq: item.EnqueueSeq}] = prevEV
+		}
 		v := slices.Clone(EncodeExactItemVal(&vBuf, ExactItemValue{
-			AtMS:        it.AtMS,
-			Attempt:     it.Attempt,
-			Flags:       it.Flags,
-			EncodedLen:  it.EncodedLen,
-			GroupIDHash: it.GroupIDHash,
-			Ref:         it.Ref,
+			AtMS:        item.AtMS,
+			Attempt:     item.Attempt,
+			Flags:       item.Flags,
+			EncodedLen:  item.EncodedLen,
+			GroupIDHash: item.GroupIDHash,
+			Ref:         item.Ref,
 		}))
 		entries = append(entries, pebblepool.Entry{Key: k, Value: v})
 		exactBytes += uint64(len(k) + len(v))
 	}
 
-	return entries, origEligCounts, schedBytes, exactBytes, nil
+	return entries, dedupExact, existingExact, origEligCounts, schedBytes, exactBytes, nil
 }
 
 // collectPostBuildDeletesMetaLocked returns every logical key in the SST build

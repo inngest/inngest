@@ -15,6 +15,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
@@ -98,7 +99,7 @@ type Pool struct {
 	cfg PoolConfig
 	dbs []*DB
 
-	closeMu sync.Mutex
+	closeMu lockrank.Mutex[lockrank.PebblePoolClose]
 	closed  bool
 }
 
@@ -381,13 +382,14 @@ func (p *Pool) Close() error {
 
 // DB represents one Pebble instance inside a Pool.
 //
-// Lock hierarchy (strict DAG, never invert):
+// Lock hierarchy (strict DAG enforced by internal/lockrank, never invert):
 //
-//	PartitionHandle.applyMu -> DB.incMu -> PartitionHandle.stateMu
-//	PartitionHandle.applyMu -> DB.incMu -> groupLSNState.mu
-//	DB.reclaimMu -> DB.incMu, DB.flushMu
-//	DB.groupLSNMu (strict leaf, held only for map lookup / one-time seed)
-//	DB.bgJobMu (strict leaf)
+//	PartitionImporter.mu (PebblePoolImport) -> DB.incMu (PebblePoolInc), DB.flushMu (PebblePoolFlush)
+//	DB.reclaimMu (PebblePoolReclaim) -> DB.incMu (PebblePoolInc), DB.flushMu (PebblePoolFlush)
+//	PartitionHandle.applyMu (PebblePoolApply) -> DB.incMu (PebblePoolInc) -> groupLSNState.mu (PebblePoolGroupLSN) -> PartitionHandle.stateMu (PebblePoolState)
+//	PartitionHandle.applyMu (PebblePoolApply) -> DB.flushMu (PebblePoolFlush)
+//	DB.groupLSNMu (PebblePoolGroupLSN, released before acquiring groupLSNState.mu)
+//	DB.bgJobMu (PebblePoolBGJob, strict leaf)
 type DB struct {
 	pebble *pebble.DB
 	opts   *pebble.Options // normalized clone used for MakeWriterOptions
@@ -414,7 +416,7 @@ type DB struct {
 	opsDrained chan struct{}
 
 	// flushMu guards isClosed, activeFlush, and flushWG.Add(1) synchronization with Close.
-	flushMu          sync.Mutex
+	flushMu          lockrank.Mutex[lockrank.PebblePoolFlush]
 	activeFlush      *inFlightFlush
 	isClosed         bool
 	closed           chan struct{}
@@ -447,7 +449,7 @@ type DB struct {
 	lastFlushErr           atomic.Pointer[bgError]
 	lastCompactionErr      atomic.Pointer[bgError]
 	lastOtherBgErr         atomic.Pointer[bgError]
-	bgJobMu                sync.Mutex
+	bgJobMu                lockrank.Mutex[lockrank.PebblePoolBGJob]
 	bgErrSeq               uint64
 	compactSeq             map[int]uint64
 	flushSeq               map[int]uint64
@@ -459,7 +461,7 @@ type DB struct {
 	// lock), while allowing concurrent sibling PartitionHandle.Apply /
 	// ApplyGroupBatch calls (read lock). Hot-path reads take ZERO DB-wide locks
 	// because each PartitionHandle caches a direct *atomic.Int64 pin pointer.
-	incMu           sync.RWMutex
+	incMu           lockrank.RWMutex[lockrank.PebblePoolInc]
 	nextIncarnation uint64
 	handles         map[incKey]map[*PartitionHandle]struct{}
 	incPinCounters  map[incKey]*atomic.Int64
@@ -468,11 +470,11 @@ type DB struct {
 	// own per-group mu serializing [0x00][groupID] Pebble writes with its atomic
 	// lsn cache so concurrent Apply / ApplyGroupBatch / SetGroupAppliedLSN can
 	// never regress Pebble or desync the cache.
-	groupLSNMu    sync.RWMutex
+	groupLSNMu    lockrank.RWMutex[lockrank.PebblePoolGroupLSN]
 	groupLSNCache map[uint32]*groupLSNState
 
 	// Background and explicit reclamation state + metrics.
-	reclaimMu             sync.Mutex
+	reclaimMu             lockrank.Mutex[lockrank.PebblePoolReclaim]
 	reclaimCancel         context.CancelFunc
 	reclaimWG             sync.WaitGroup
 	logicalHides          atomic.Uint64
@@ -489,7 +491,7 @@ type DB struct {
 }
 
 type groupLSNState struct {
-	mu  sync.Mutex
+	mu  lockrank.Mutex[lockrank.PebblePoolGroupLSN]
 	lsn atomic.Uint64
 }
 

@@ -382,7 +382,7 @@ func TestSSTStormNoL0PileupAndNoMetaInBulkSST(t *testing.T) {
 		snapItems = append(snapItems, *it)
 	}
 	h.store.metaMu.Unlock()
-	kvEntries, _, _, _, err := h.store.buildSortedSSTEntries(snapItems)
+	kvEntries, _, _, _, _, _, err := h.store.buildSortedSSTEntries(snapItems)
 	if err != nil {
 		t.Fatalf("buildSortedSSTEntries: %v", err)
 	}
@@ -541,6 +541,12 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 	if gc1.RelocatedSegments == 0 {
 		t.Fatalf("expected RunMaintenanceGC to relocate cancel-covered segment")
 	}
+	if gc1.PrunedGroupCancels != 1 {
+		t.Fatalf("gc1.PrunedGroupCancels = %d, want 1 once all canceled group 777 items are swept", gc1.PrunedGroupCancels)
+	}
+	if h.store.groupCancelCount.Load() != 0 {
+		t.Fatalf("groupCancelCount = %d after gc1 prune, want 0", h.store.groupCancelCount.Load())
+	}
 
 	// 0x7A eligibility counts must now reflect exact surviving 25 items per queue!
 	eligs, err := h.store.ScanDueEligibility(ctx, math.MaxInt64, 10)
@@ -578,10 +584,10 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 
 	gc2, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{})
 	if err != nil {
-		t.Fatalf("RunMaintenanceGC prune tombstones: %v", err)
+		t.Fatalf("RunMaintenanceGC post-drain: %v", err)
 	}
-	if gc2.PrunedGroupCancels != 1 {
-		t.Fatalf("PrunedGroupCancels = %d, want 1", gc2.PrunedGroupCancels)
+	if gc2.PrunedGroupCancels != 0 {
+		t.Fatalf("gc2.PrunedGroupCancels = %d, want 0 (already pruned in gc1)", gc2.PrunedGroupCancels)
 	}
 	if h.store.groupCancelCount.Load() != 0 {
 		t.Fatalf("groupCancelCount = %d after prune, want 0", h.store.groupCancelCount.Load())

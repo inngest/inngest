@@ -258,8 +258,8 @@ type Table struct {
 	// same as a table written before queue shards existed.
 	QueueSlots SlotTable `json:"queue_slots,omitzero"`
 	// QueueSlotPartitions maps each Queue routing slot to its stable logical
-	// PartitionID when QueuePartitionCount > 0. Left omitted on tables without
-	// logical Queue slot partitions so legacy tables encode identically.
+	// PartitionID whenever queue shards are initialized. Left omitted on tables
+	// without queue shards.
 	QueueSlotPartitions SlotTable        `json:"queue_slot_partitions,omitzero"`
 	Epochs              []PlacementEpoch `json:"epochs"`
 	// TargetVoters is the Raft voter count that each Raft leader restores.
@@ -1229,7 +1229,6 @@ func (t *Table) applyInit(cmd Command) error {
 		}
 		t.QueueShardIDs = append(t.QueueShardIDs, id)
 	}
-	t.QueueSlots = NewEvenSlotTable(t.QueueShardIDs)
 	if err := t.initQueuePartitions(cmd.QueuePartitionCount); err != nil {
 		return err
 	}
@@ -1659,8 +1658,7 @@ func (t *Table) applyAddShards(cmd Command) error {
 			return err
 		}
 	}
-	if kind == ShardKindQueue && len(t.QueueSlots.shards) == 0 {
-		t.QueueSlots = NewEvenSlotTable(t.QueueShardIDs)
+	if kind == ShardKindQueue && len(t.QueueSlots.shards) == 0 && len(t.QueueSlotPartitions.shards) == 0 {
 		if err := t.initQueuePartitions(cmd.QueuePartitionCount); err != nil {
 			return err
 		}
@@ -2571,17 +2569,26 @@ func (t *Table) initKVPartitions(requestedCount int) error {
 }
 
 func (t *Table) initQueuePartitions(requestedCount int) error {
-	if len(t.QueueShardIDs) == 0 || requestedCount == 0 {
+	if len(t.QueueShardIDs) == 0 {
+		t.QueueSlots = SlotTable{}
+		t.QueueSlotPartitions = SlotTable{}
 		return nil
 	}
 	if requestedCount < 0 {
 		return fmt.Errorf("%w: QueuePartitionCount must be >= 0, got %d", ErrInvalidCommand, requestedCount)
 	}
-	if requestedCount > SlotCount {
-		return fmt.Errorf("%w: QueuePartitionCount %d exceeds maximum %d", ErrInvalidCommand, requestedCount, SlotCount)
+	count := requestedCount
+	if count == 0 {
+		// Default to one movable logical partition per queue shard so every
+		// initialized queue shard is movable without exploding per-shard
+		// partition count on single-shard clusters.
+		count = len(t.QueueShardIDs)
 	}
-	if requestedCount < len(t.QueueShardIDs) {
-		return fmt.Errorf("%w: QueuePartitionCount (%d) must be >= NumQueueShards (%d)", ErrInvalidCommand, requestedCount, len(t.QueueShardIDs))
+	if count > SlotCount {
+		return fmt.Errorf("%w: QueuePartitionCount %d exceeds maximum %d", ErrInvalidCommand, count, SlotCount)
+	}
+	if count < len(t.QueueShardIDs) {
+		return fmt.Errorf("%w: QueuePartitionCount (%d) must be >= NumQueueShards (%d)", ErrInvalidCommand, count, len(t.QueueShardIDs))
 	}
 	groups := slices.Clone(t.QueueShardIDs)
 	slices.Sort(groups)
@@ -2592,20 +2599,20 @@ func (t *Table) initQueuePartitions(requestedCount int) error {
 			maxExisting = id
 		}
 	}
-	if uint64(maxExisting) > math.MaxUint32-uint64(requestedCount) {
-		return fmt.Errorf("%w: queue partition ID range (%d+%d) exceeds uint32 bound", ErrInvalidCommand, maxExisting, requestedCount)
+	if uint64(maxExisting) > math.MaxUint32-uint64(count) {
+		return fmt.Errorf("%w: queue partition ID range (%d+%d) exceeds uint32 bound", ErrInvalidCommand, maxExisting, count)
 	}
 	if t.Partitions == nil {
-		t.Partitions = make(map[partition.PartitionID]PartitionRow, requestedCount)
+		t.Partitions = make(map[partition.PartitionID]PartitionRow, count)
 	}
-	partIDs := make([]uint32, requestedCount)
-	for i := range requestedCount {
+	partIDs := make([]uint32, count)
+	for i := range count {
 		pid := partition.PartitionID(uint64(maxExisting) + uint64(i) + 1)
 		if _, exists := t.Partitions[pid]; exists {
 			return fmt.Errorf("%w: partition ID %d already exists", ErrAlreadyExists, pid)
 		}
 		partIDs[i] = uint32(pid)
-		ownerGroup := groups[i*len(groups)/requestedCount]
+		ownerGroup := groups[i*len(groups)/count]
 		t.Partitions[pid] = PartitionRow{
 			PartitionID:    pid,
 			Kind:           ShardKindQueue,

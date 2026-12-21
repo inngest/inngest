@@ -41,9 +41,9 @@ type LocalBackend struct {
 
 // LocalOptions sets up the clock, scheduler, and storage for OpenLocal.
 type LocalOptions struct {
-	Clock                 sys.Clock
-	LeaseTTL              time.Duration
-	ProvisionalLeaseTTL   time.Duration
+	Clock                            sys.Clock
+	LeaseTTL                         time.Duration
+	ProvisionalLeaseTTL              time.Duration
 	ReadySelectorTopN                int
 	ReadySelectorScopeCap            int
 	ReadyHubMaxEntries               int
@@ -52,16 +52,16 @@ type LocalOptions struct {
 	ReadyHubOverflowProbeInterval    uint64
 	ReadyHubRotationDispatchInterval uint64
 	MaintenanceInterval              time.Duration
-	ShardID               uint32
-	VShard                coldqueue.VShardID
-	WALDelay              time.Duration
+	ShardID                          uint32
+	VShard                           coldqueue.VShardID
+	WALDelay                         time.Duration
 	// FinalizePoolMaxBytes caps the dedicated 64-byte off-heap finalize slab
 	// pool (0 = DefaultFinalizePoolMaxBytes (16 MiB), < 0 = unlimited).
 	// Overridden by TableOptions.FinalizePoolMaxBytes when non-zero.
-	FinalizePoolMaxBytes       int64
-	DisableColdRunEviction     bool
-	ColdRunEvictBatchSize      int
-	TableOptions               *queueengine.TableOptions
+	FinalizePoolMaxBytes   int64
+	DisableColdRunEviction bool
+	ColdRunEvictBatchSize  int
+	TableOptions           *queueengine.TableOptions
 }
 
 // OpenLocal opens an in-memory queue when dir is empty.  with a directory, it

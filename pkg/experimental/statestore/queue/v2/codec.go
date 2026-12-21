@@ -888,6 +888,18 @@ func encodeItemBody(b itemBody) []byte {
 	return buf
 }
 
+func decodeItemBodyHeader(raw []byte) (flags uint16, groupID [16]byte, err error) {
+	if len(raw) < itemBodyHdrLen {
+		return 0, [16]byte{}, fmt.Errorf("%w: short item body len=%d", ErrCorruptOp, len(raw))
+	}
+	if raw[0] != itemBodyVersion {
+		return 0, [16]byte{}, fmt.Errorf("%w: unknown item body version %d", ErrCorruptOp, raw[0])
+	}
+	flags = binary.BigEndian.Uint16(raw[1:3])
+	copy(groupID[:], raw[15:31])
+	return flags, groupID, nil
+}
+
 func decodeItemBody(raw []byte) (itemBody, error) {
 	if len(raw) < itemBodyHdrLen {
 		return itemBody{}, fmt.Errorf("%w: short item body len=%d", ErrCorruptOp, len(raw))
@@ -908,21 +920,23 @@ func decodeItemBody(raw []byte) (itemBody, error) {
 		return itemBody{}, fmt.Errorf("%w: item body length mismatch", ErrCorruptOp)
 	}
 	payLen := int(payLenU)
-	off := itemBodyHdrLen
+	total := idLen + ckLen + payLen
 	var itemID, ck, payload []byte
-	if idLen > 0 {
-		itemID = make([]byte, idLen)
-		copy(itemID, raw[off:off+idLen])
-		off += idLen
-	}
-	if ckLen > 0 {
-		ck = make([]byte, ckLen)
-		copy(ck, raw[off:off+ckLen])
-		off += ckLen
-	}
-	if payLen > 0 {
-		payload = make([]byte, payLen)
-		copy(payload, raw[off:off+payLen])
+	if total > 0 {
+		buf := make([]byte, total)
+		copy(buf, raw[itemBodyHdrLen:])
+		off := 0
+		if idLen > 0 {
+			itemID = buf[off : off+idLen : off+idLen]
+			off += idLen
+		}
+		if ckLen > 0 {
+			ck = buf[off : off+ckLen : off+ckLen]
+			off += ckLen
+		}
+		if payLen > 0 {
+			payload = buf[off : off+payLen : off+payLen]
+		}
 	}
 	return itemBody{
 		Flags:               flags,

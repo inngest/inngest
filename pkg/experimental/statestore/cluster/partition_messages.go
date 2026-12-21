@@ -192,6 +192,9 @@ type PartSnapEntry struct {
 
 // PartSnapReadReq pulls a logical snapshot chunk at a consistent committed
 // SnapSeq from the source group primary (Step 1b / Retarget snapshot).
+// When CloseOnly is true, the source closes the matching snapshot read session
+// (or all sessions for PartitionID/OwnershipEpoch if SnapID == 0) without
+// returning chunk entries, releasing pinned snapshots and coldlog movePins.
 type PartSnapReadReq struct {
 	GroupID        uint32
 	PartitionID    partition.PartitionID
@@ -199,6 +202,7 @@ type PartSnapReadReq struct {
 	SnapID         uint64
 	Cursor         []byte
 	MaxBytes       uint32
+	CloseOnly      bool
 }
 
 // PartSnapReadResp returns one logical snapshot chunk from the source group.

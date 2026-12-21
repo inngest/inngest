@@ -252,17 +252,126 @@ func (c *Client) callQueueRoute(
 	)
 }
 
-// callQueueLease routes a queue shard RPC by the top 20-bit shard ID embedded
-// in leaseToken via Table.RouteQueueLease.
-func (c *Client) callQueueLease(
+func hasLogicalLeaseToken(tok stqueue.LogicalLeaseToken) bool {
+	return tok.PartitionID != 0 || tok.OwnershipEpoch != 0 || tok.Token != 0
+}
+
+func routeQueuePartitionByID(tbl *Table, partID partition.PartitionID) (PartitionRow, ShardRow, bool) {
+	if tbl == nil || !partID.Valid() {
+		return PartitionRow{}, ShardRow{}, false
+	}
+	if part, ok := tbl.Partition(partID); ok && part.Kind == ShardKindQueue {
+		sr, sok := tbl.Shard(part.OwnerGroupID)
+		if !sok || sr.Kind != ShardKindQueue {
+			return PartitionRow{}, ShardRow{}, false
+		}
+		return part, sr, true
+	}
+	if uint64(partID) > DefaultQueuePartitionIDBase && uint64(partID) <= uint64(stqueue.MaxLogicalLeasePartitionID) {
+		shardID := uint32(uint64(partID) & 0x7fffffff)
+		if sr, ok := tbl.Shard(shardID); ok && sr.Kind == ShardKindQueue {
+			return PartitionRow{
+				PartitionID:    partID,
+				Kind:           ShardKindQueue,
+				OwnerGroupID:   shardID,
+				OwnershipEpoch: 1,
+			}, sr, true
+		}
+	}
+	return PartitionRow{}, ShardRow{}, false
+}
+
+// callQueuePartition routes a queue RPC directly by logical PartitionID,
+// stamping Header.PartitionID and Header.OwnershipEpoch on every retry so
+// redirects across live partition moves route transparently to the new owner.
+func (c *Client) callQueuePartition(
 	ctx context.Context,
-	leaseToken uint64,
+	partID partition.PartitionID,
 	msgID uint8,
 	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
 	forceBulk bool,
 	idempotent bool,
 	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
 ) error {
+	if !partID.Valid() {
+		return stqueue.ErrInvalidArg
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tbl := c.table.Load()
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		refreshed, err := c.RefreshTable(ctx)
+		if err != nil {
+			return err
+		}
+		tbl = refreshed
+	}
+	if tbl == nil {
+		return ErrShardNotFound
+	}
+	if _, _, ok := routeQueuePartitionByID(tbl, partID); !ok {
+		refreshed, err := c.RefreshTable(ctx)
+		if err != nil {
+			return err
+		}
+		tbl = refreshed
+		if _, _, ok = routeQueuePartitionByID(tbl, partID); !ok {
+			return ErrShardNotFound
+		}
+	}
+	var (
+		routedPartID partition.PartitionID
+		routedEpoch  partition.OwnershipEpoch
+	)
+	return c.callQueue(
+		ctx,
+		func(curTbl *Table) (ShardRow, bool) {
+			part, sr, ok := routeQueuePartitionByID(curTbl, partID)
+			if !ok {
+				routedPartID = 0
+				routedEpoch = 0
+				return ShardRow{}, false
+			}
+			routedPartID = part.PartitionID
+			routedEpoch = part.OwnershipEpoch
+			return sr, true
+		},
+		msgID,
+		func(dst []byte, hdr ClientHeader) ([]byte, error) {
+			hdr.PartitionID = routedPartID
+			hdr.OwnershipEpoch = routedEpoch
+			return buildPayload(dst, hdr)
+		},
+		forceBulk,
+		idempotent,
+		decodeErr,
+	)
+}
+
+// callQueueLease routes a queue lease RPC by LogicalToken.PartitionID when a
+// LogicalLeaseToken is present (surviving live partition moves), falling back
+// to the legacy 20-bit shard prefix embedded in leaseToken when LogicalToken is
+// zero.
+func (c *Client) callQueueLease(
+	ctx context.Context,
+	leaseToken uint64,
+	logicalToken stqueue.LogicalLeaseToken,
+	msgID uint8,
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
+	forceBulk bool,
+	idempotent bool,
+	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
+) error {
+	if hasLogicalLeaseToken(logicalToken) {
+		if !logicalToken.IsValid() {
+			return stqueue.ErrInvalidLeaseToken
+		}
+		return c.callQueuePartition(ctx, logicalToken.PartitionID, msgID, buildPayload, forceBulk, idempotent, decodeErr)
+	}
 	if leaseToken == 0 {
 		return stqueue.ErrInvalidArg
 	}
@@ -1346,6 +1455,7 @@ func (c *Client) QueueConfirmLease(ctx context.Context, req stqueue.ConfirmLease
 	err := c.callQueueLease(
 		ctx,
 		req.LeaseToken,
+		req.LogicalToken,
 		MsgQueueConfirmLease,
 		func(dst []byte, hdr ClientHeader) ([]byte, error) {
 			return appendQueueConfirmLeaseReq(dst, QueueConfirmLeaseReq{
@@ -1405,8 +1515,13 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 		return stqueue.ConfirmLeaseBatchResp{}, ErrShardNotFound
 	}
 
+	type groupKey struct {
+		shardID uint32
+		partID  partition.PartitionID
+	}
 	type shardGroup struct {
 		shardID uint32
+		partID  partition.PartitionID
 		indices []int
 		items   []stqueue.ConfirmLeaseReq
 		park    *stqueue.ConfirmLeasePark
@@ -1415,32 +1530,34 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 	results := make([]stqueue.ConfirmLeaseItemResult, n)
 	seen := make(map[stqueue.ItemKey]struct{}, n)
 	refreshedOnce := false
+	hasLogicalItems := false
 	var (
 		groups   []shardGroup
-		groupIdx map[uint32]int
+		groupIdx map[groupKey]int
 	)
-	findOrCreateGroup := func(shardID uint32) int {
-		if len(groups) == 1 && groups[0].shardID == shardID {
+	findOrCreateGroup := func(gk groupKey) int {
+		if len(groups) == 1 && groups[0].shardID == gk.shardID && groups[0].partID == gk.partID {
 			return 0
 		}
 		if groupIdx != nil {
-			if existing, found := groupIdx[shardID]; found {
+			if existing, found := groupIdx[gk]; found {
 				return existing
 			}
 		}
 		gi := len(groups)
 		if len(groups) == 1 && groupIdx == nil {
-			groupIdx = map[uint32]int{groups[0].shardID: 0}
+			groupIdx = map[groupKey]int{{shardID: groups[0].shardID, partID: groups[0].partID}: 0}
 		}
 		if groupIdx != nil {
-			groupIdx[shardID] = gi
+			groupIdx[gk] = gi
 		}
 		capHint := 1
 		if gi == 0 && n > 0 {
 			capHint = n
 		}
 		groups = append(groups, shardGroup{
-			shardID: shardID,
+			shardID: gk.shardID,
+			partID:  gk.partID,
 			indices: make([]int, 0, capHint),
 			items:   make([]stqueue.ConfirmLeaseReq, 0, capHint),
 		})
@@ -1453,6 +1570,29 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 			continue
 		}
 		seen[it.ItemIDHash] = struct{}{}
+		if hasLogicalLeaseToken(it.LogicalToken) {
+			if !it.LogicalToken.IsValid() {
+				results[i].Err = stqueue.ErrInvalidLeaseToken
+				continue
+			}
+			hasLogicalItems = true
+			part, sr, ok := routeQueuePartitionByID(tbl, it.LogicalToken.PartitionID)
+			if !ok && !refreshedOnce {
+				refreshedOnce = true
+				if refreshed, err := c.RefreshTable(ctx); err == nil && refreshed != nil {
+					tbl = refreshed
+					part, sr, ok = routeQueuePartitionByID(tbl, it.LogicalToken.PartitionID)
+				}
+			}
+			if !ok {
+				results[i].Err = ErrShardNotFound
+				continue
+			}
+			gi := findOrCreateGroup(groupKey{shardID: sr.ShardID, partID: part.PartitionID})
+			groups[gi].indices = append(groups[gi].indices, i)
+			groups[gi].items = append(groups[gi].items, it)
+			continue
+		}
 		if it.LeaseToken == 0 {
 			results[i].Err = stqueue.ErrInvalidArg
 			continue
@@ -1469,24 +1609,38 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 			results[i].Err = ErrShardNotFound
 			continue
 		}
-		gi := findOrCreateGroup(sr.ShardID)
+		gi := findOrCreateGroup(groupKey{shardID: sr.ShardID})
 		groups[gi].indices = append(groups[gi].indices, i)
 		groups[gi].items = append(groups[gi].items, it)
 	}
 
 	if hasPark {
-		sr, ok := tbl.RouteQueueGroup(req.Park.Pointer.Scope.L4)
+		var (
+			parkSR   ShardRow
+			parkPart partition.PartitionID
+			ok       bool
+		)
+		resolvePark := func(curTbl *Table) (ShardRow, partition.PartitionID, bool) {
+			if hasLogicalItems || len(req.Items) == 0 {
+				if pr, sr, pok := curTbl.RouteQueueGroupPartition(req.Park.Pointer.Scope.L4); pok {
+					return sr, pr.PartitionID, true
+				}
+			}
+			sr, rok := curTbl.RouteQueueGroup(req.Park.Pointer.Scope.L4)
+			return sr, 0, rok
+		}
+		parkSR, parkPart, ok = resolvePark(tbl)
 		if !ok && !refreshedOnce {
 			refreshedOnce = true
 			if refreshed, err := c.RefreshTable(ctx); err == nil && refreshed != nil {
 				tbl = refreshed
-				sr, ok = tbl.RouteQueueGroup(req.Park.Pointer.Scope.L4)
+				parkSR, parkPart, ok = resolvePark(tbl)
 			}
 		}
 		if !ok {
 			return stqueue.ConfirmLeaseBatchResp{Results: results}, ErrShardNotFound
 		}
-		gi := findOrCreateGroup(sr.ShardID)
+		gi := findOrCreateGroup(groupKey{shardID: parkSR.ShardID, partID: parkPart})
 		parkCopy := *req.Park
 		groups[gi].park = &parkCopy
 	}
@@ -1496,11 +1650,26 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 	}
 
 	callGroup := func(g shardGroup) error {
-		var wireResp QueueConfirmLeaseBatchResp
+		var (
+			wireResp     QueueConfirmLeaseBatchResp
+			routedPartID partition.PartitionID
+			routedEpoch  partition.OwnershipEpoch
+		)
 		err := c.callQueue(
 			ctx,
-			func(tbl *Table) (ShardRow, bool) {
-				sr, ok := tbl.Shard(g.shardID)
+			func(curTbl *Table) (ShardRow, bool) {
+				if g.partID != 0 {
+					part, sr, ok := routeQueuePartitionByID(curTbl, g.partID)
+					if !ok {
+						routedPartID = 0
+						routedEpoch = 0
+						return ShardRow{}, false
+					}
+					routedPartID = part.PartitionID
+					routedEpoch = part.OwnershipEpoch
+					return sr, true
+				}
+				sr, ok := curTbl.Shard(g.shardID)
 				if !ok || sr.Kind != ShardKindQueue {
 					return ShardRow{}, false
 				}
@@ -1508,6 +1677,10 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 			},
 			MsgQueueConfirmLeaseBatch,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				if g.partID != 0 {
+					hdr.PartitionID = routedPartID
+					hdr.OwnershipEpoch = routedEpoch
+				}
 				return appendQueueConfirmLeaseBatchReq(dst, QueueConfirmLeaseBatchReq{
 					Header: hdr,
 					Req:    stqueue.ConfirmLeaseBatchReq{Items: g.items, Park: g.park},
@@ -1590,6 +1763,7 @@ func (c *Client) QueueExtendLease(ctx context.Context, req stqueue.ExtendLeaseRe
 	err := c.callQueueLease(
 		ctx,
 		req.LeaseToken,
+		req.LogicalToken,
 		MsgQueueExtendLease,
 		func(dst []byte, hdr ClientHeader) ([]byte, error) {
 			return appendQueueExtendLeaseReq(dst, QueueExtendLeaseReq{
@@ -1624,6 +1798,7 @@ func (c *Client) QueueAckLease(ctx context.Context, req stqueue.AckLeaseReq) err
 	err := c.callQueueLease(
 		ctx,
 		req.LeaseToken,
+		req.LogicalToken,
 		MsgQueueAckLease,
 		func(dst []byte, hdr ClientHeader) ([]byte, error) {
 			return appendQueueAckLeaseReq(dst, QueueAckLeaseReq{
@@ -1678,8 +1853,13 @@ func (c *Client) QueueAckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBat
 		return stqueue.AckLeaseBatchResp{}, ErrShardNotFound
 	}
 
+	type groupKey struct {
+		shardID uint32
+		partID  partition.PartitionID
+	}
 	type shardGroup struct {
 		shardID uint32
+		partID  partition.PartitionID
 		indices []int
 		items   []stqueue.AckLeaseReq
 	}
@@ -1689,15 +1869,69 @@ func (c *Client) QueueAckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBat
 	refreshedOnce := false
 	var (
 		groups   []shardGroup
-		groupIdx map[uint32]int
+		groupIdx map[groupKey]int
 	)
+	findOrCreateGroup := func(gk groupKey) int {
+		if len(groups) == 1 && groups[0].shardID == gk.shardID && groups[0].partID == gk.partID {
+			return 0
+		}
+		if groupIdx != nil {
+			if existing, found := groupIdx[gk]; found {
+				return existing
+			}
+		}
+		gi := len(groups)
+		if len(groups) == 1 && groupIdx == nil {
+			groupIdx = map[groupKey]int{{shardID: groups[0].shardID, partID: groups[0].partID}: 0}
+		}
+		if groupIdx != nil {
+			groupIdx[gk] = gi
+		}
+		capHint := 1
+		if gi == 0 {
+			capHint = n
+		}
+		groups = append(groups, shardGroup{
+			shardID: gk.shardID,
+			partID:  gk.partID,
+			indices: make([]int, 0, capHint),
+			items:   make([]stqueue.AckLeaseReq, 0, capHint),
+		})
+		return gi
+	}
 	for i, it := range req.Items {
 		if _, dup := seen[it.ItemIDHash]; dup {
 			results[i].Err = stqueue.ErrInvalidArg
 			continue
 		}
 		seen[it.ItemIDHash] = struct{}{}
-		if it.LeaseToken == 0 || it.IdempotencyTTLMS < 0 {
+		if it.IdempotencyTTLMS < 0 {
+			results[i].Err = stqueue.ErrInvalidArg
+			continue
+		}
+		if hasLogicalLeaseToken(it.LogicalToken) {
+			if !it.LogicalToken.IsValid() {
+				results[i].Err = stqueue.ErrInvalidLeaseToken
+				continue
+			}
+			part, sr, ok := routeQueuePartitionByID(tbl, it.LogicalToken.PartitionID)
+			if !ok && !refreshedOnce {
+				refreshedOnce = true
+				if refreshed, err := c.RefreshTable(ctx); err == nil && refreshed != nil {
+					tbl = refreshed
+					part, sr, ok = routeQueuePartitionByID(tbl, it.LogicalToken.PartitionID)
+				}
+			}
+			if !ok {
+				results[i].Err = ErrShardNotFound
+				continue
+			}
+			gi := findOrCreateGroup(groupKey{shardID: sr.ShardID, partID: part.PartitionID})
+			groups[gi].indices = append(groups[gi].indices, i)
+			groups[gi].items = append(groups[gi].items, it)
+			continue
+		}
+		if it.LeaseToken == 0 {
 			results[i].Err = stqueue.ErrInvalidArg
 			continue
 		}
@@ -1713,32 +1947,7 @@ func (c *Client) QueueAckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBat
 			results[i].Err = ErrShardNotFound
 			continue
 		}
-		gi := -1
-		if len(groups) == 1 && groups[0].shardID == sr.ShardID {
-			gi = 0
-		} else if groupIdx != nil {
-			if existing, found := groupIdx[sr.ShardID]; found {
-				gi = existing
-			}
-		}
-		if gi < 0 {
-			gi = len(groups)
-			if len(groups) == 1 && groupIdx == nil {
-				groupIdx = map[uint32]int{groups[0].shardID: 0}
-			}
-			if groupIdx != nil {
-				groupIdx[sr.ShardID] = gi
-			}
-			capHint := 1
-			if gi == 0 {
-				capHint = n
-			}
-			groups = append(groups, shardGroup{
-				shardID: sr.ShardID,
-				indices: make([]int, 0, capHint),
-				items:   make([]stqueue.AckLeaseReq, 0, capHint),
-			})
-		}
+		gi := findOrCreateGroup(groupKey{shardID: sr.ShardID})
 		groups[gi].indices = append(groups[gi].indices, i)
 		groups[gi].items = append(groups[gi].items, it)
 	}
@@ -1748,11 +1957,26 @@ func (c *Client) QueueAckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBat
 	}
 
 	callGroup := func(g shardGroup) error {
-		var wireResp QueueAckLeaseBatchResp
+		var (
+			wireResp     QueueAckLeaseBatchResp
+			routedPartID partition.PartitionID
+			routedEpoch  partition.OwnershipEpoch
+		)
 		err := c.callQueue(
 			ctx,
-			func(tbl *Table) (ShardRow, bool) {
-				sr, ok := tbl.Shard(g.shardID)
+			func(curTbl *Table) (ShardRow, bool) {
+				if g.partID != 0 {
+					part, sr, ok := routeQueuePartitionByID(curTbl, g.partID)
+					if !ok {
+						routedPartID = 0
+						routedEpoch = 0
+						return ShardRow{}, false
+					}
+					routedPartID = part.PartitionID
+					routedEpoch = part.OwnershipEpoch
+					return sr, true
+				}
+				sr, ok := curTbl.Shard(g.shardID)
 				if !ok || sr.Kind != ShardKindQueue {
 					return ShardRow{}, false
 				}
@@ -1760,6 +1984,10 @@ func (c *Client) QueueAckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBat
 			},
 			MsgQueueAckLeaseBatch,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				if g.partID != 0 {
+					hdr.PartitionID = routedPartID
+					hdr.OwnershipEpoch = routedEpoch
+				}
 				return appendQueueAckLeaseBatchReq(dst, QueueAckLeaseBatchReq{
 					Header: hdr,
 					Req:    stqueue.AckLeaseBatchReq{Items: g.items},
@@ -1837,6 +2065,7 @@ func (c *Client) QueueRequeue(ctx context.Context, req stqueue.RequeueReq) error
 	err := c.callQueueLease(
 		ctx,
 		req.LeaseToken,
+		req.LogicalToken,
 		MsgQueueRequeue,
 		func(dst []byte, hdr ClientHeader) ([]byte, error) {
 			return appendQueueRequeueReq(dst, QueueRequeueReq{
@@ -1864,28 +2093,47 @@ func (c *Client) QueueRequeue(ctx context.Context, req stqueue.RequeueReq) error
 // QueueUnclaimAndPark returns leased items back to the queue and optionally
 // parks req.Pointer on the queue shard owning req.Pointer.Scope.L4.
 func (c *Client) QueueUnclaimAndPark(ctx context.Context, req stqueue.UnclaimAndParkReq) error {
+	var logicalPartID partition.PartitionID
+	for i := range req.Items {
+		lt := req.Items[i].LogicalToken
+		if !hasLogicalLeaseToken(lt) {
+			continue
+		}
+		if !lt.IsValid() {
+			return stqueue.ErrInvalidLeaseToken
+		}
+		if logicalPartID == 0 {
+			logicalPartID = lt.PartitionID
+		} else if logicalPartID != lt.PartitionID {
+			return stqueue.ErrInvalidArg
+		}
+	}
 	var resp QueueUnclaimAndParkResp
-	err := c.callQueueRoute(
-		ctx,
-		req.Pointer.Scope.L4,
-		MsgQueueUnclaimAndPark,
-		func(dst []byte, hdr ClientHeader) ([]byte, error) {
-			return appendQueueUnclaimAndParkReq(dst, QueueUnclaimAndParkReq{
-				Header: hdr,
-				Req:    req,
-			})
-		},
-		false,
-		false,
-		func(b []byte) (error, error) {
-			var decErr error
-			resp, decErr = DecodeQueueUnclaimAndParkResp(b)
-			if decErr != nil {
-				return nil, decErr
+	buildPayload := func(dst []byte, hdr ClientHeader) ([]byte, error) {
+		return appendQueueUnclaimAndParkReq(dst, QueueUnclaimAndParkReq{
+			Header: hdr,
+			Req:    req,
+		})
+	}
+	decodeErr := func(b []byte) (error, error) {
+		var decErr error
+		resp, decErr = DecodeQueueUnclaimAndParkResp(b)
+		if decErr != nil {
+			return nil, decErr
+		}
+		return DecodeWireError(resp.Err), nil
+	}
+	var err error
+	if logicalPartID.Valid() {
+		if tbl := c.table.Load(); tbl != nil {
+			if pidRaw, ok := tbl.QueueSlotPartitions.Route(QueueSlot(req.Pointer.Scope.L4)); ok && partition.PartitionID(pidRaw) != logicalPartID {
+				return stqueue.ErrInvalidArg
 			}
-			return DecodeWireError(resp.Err), nil
-		},
-	)
+		}
+		err = c.callQueuePartition(ctx, logicalPartID, MsgQueueUnclaimAndPark, buildPayload, false, false, decodeErr)
+	} else {
+		err = c.callQueueRoute(ctx, req.Pointer.Scope.L4, MsgQueueUnclaimAndPark, buildPayload, false, false, decodeErr)
+	}
 	if err != nil {
 		return err
 	}
@@ -2185,6 +2433,7 @@ func (c *Client) QueueCommitLease(ctx context.Context, req stqueue.CommitLeaseRe
 	err := c.callQueueLease(
 		ctx,
 		req.Ack.LeaseToken,
+		req.Ack.LogicalToken,
 		MsgQueueCommitLease,
 		func(dst []byte, hdr ClientHeader) ([]byte, error) {
 			return appendQueueCommitLeaseReq(dst, QueueCommitLeaseReq{

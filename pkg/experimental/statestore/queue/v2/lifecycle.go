@@ -322,13 +322,14 @@ type trackedRunEntry struct {
 // runLifecycleStore maintains deterministic, WAL-replicated Singleton lock
 // ownership and FinalizeOnEmpty run tracking under strict leaf lockrank.QueueTombLeaf.
 type runLifecycleStore struct {
-	mu           lockrank.RWMutex[lockrank.QueueTombLeaf]
-	runs         map[[16]byte]*trackedRunEntry
-	items        map[queue.ItemKey][16]byte
-	byPtr        map[queue.PointerHash]map[queue.ItemKey]struct{}
-	byScopeL4    map[[16]byte]map[[16]byte]struct{}
-	locks        map[singletonLockKey][16]byte
-	finalizeKeys map[queue.ItemKey][16]byte
+	mu              lockrank.RWMutex[lockrank.QueueTombLeaf]
+	runs            map[[16]byte]*trackedRunEntry
+	items           map[queue.ItemKey][16]byte
+	byPtr           map[queue.PointerHash]map[queue.ItemKey]struct{}
+	byScopeL4       map[[16]byte]map[[16]byte]struct{}
+	locks           map[singletonLockKey][16]byte
+	finalizeKeys    map[queue.ItemKey][16]byte
+	finalizingCount atomic.Int64
 }
 
 func newRunLifecycleStore() *runLifecycleStore {
@@ -340,6 +341,10 @@ func newRunLifecycleStore() *runLifecycleStore {
 		locks:        make(map[singletonLockKey][16]byte),
 		finalizeKeys: make(map[queue.ItemKey][16]byte),
 	}
+}
+
+func (r *runLifecycleStore) PendingFinalizeCount() int64 {
+	return r.finalizingCount.Load()
 }
 
 func (r *runLifecycleStore) HasItem(itemKey queue.ItemKey) bool {
@@ -581,6 +586,10 @@ func (r *runLifecycleStore) releaseLockOnlyLocked(run *trackedRunEntry) {
 }
 
 func (r *runLifecycleStore) freeRunLocked(run *trackedRunEntry) {
+	if run.Finalizing {
+		run.Finalizing = false
+		r.finalizingCount.Add(-1)
+	}
 	r.releaseLockOnlyLocked(run)
 	delete(r.runs, run.GroupID)
 	delete(r.finalizeKeys, queue.FinalizeItemKey(run.GroupID))
@@ -674,6 +683,7 @@ func (r *runLifecycleStore) onRunReachedZeroLocked(run *trackedRunEntry, toFinal
 	if run.FinalizeOnEmpty {
 		if !run.Finalizing {
 			run.Finalizing = true
+			r.finalizingCount.Add(1)
 			run.SawEnqueueWhileFinalizing = false
 			*toFinalize = append(*toFinalize, finalizeSpec{
 				GroupID: run.GroupID,
@@ -859,10 +869,12 @@ func (r *runLifecycleStore) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reE
 			return false, &spec
 		}
 		run.Finalizing = false
+		r.finalizingCount.Add(-1)
 		r.freeRunLocked(run)
 		return false, nil
 	}
 	run.Finalizing = false
+	r.finalizingCount.Add(-1)
 	if run.FinalizeOnEmpty {
 		return true, nil
 	}
@@ -994,6 +1006,38 @@ func (r *runLifecycleStore) RollbackEnqueue(undo enqueueRunUndo) {
 	}
 }
 
+func (r *runLifecycleStore) TrackedRunCount() int {
+	r.mu.RLock()
+	n := len(r.runs)
+	r.mu.RUnlock()
+	return n
+}
+
+// ReconcileDrainedRuns removes stale non-finalizing tracked runs once the
+// partition is completely drained (or empty orphan runs with no items/locks),
+// without mutating logical queue state off-WAL.
+func (r *runLifecycleStore) ReconcileDrainedRuns(partitionEmpty bool) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.runs) == 0 {
+		return 0
+	}
+	removed := 0
+	for _, run := range r.runs {
+		if partitionEmpty && !run.Finalizing && !run.FinalizeOnEmpty && !run.HasSingleton {
+			r.clearRunItemsLocked(run)
+			r.freeRunLocked(run)
+			removed++
+			continue
+		}
+		if len(run.Items) == 0 && !run.Finalizing && !run.FinalizeOnEmpty && !run.HasSingleton {
+			r.freeRunLocked(run)
+			removed++
+		}
+	}
+	return removed
+}
+
 func (r *runLifecycleStore) Clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1003,6 +1047,7 @@ func (r *runLifecycleStore) Clear() {
 	clear(r.byScopeL4)
 	clear(r.locks)
 	clear(r.finalizeKeys)
+	r.finalizingCount.Store(0)
 }
 
 func (r *runLifecycleStore) Snapshot() []trackedRunSnapshot {
@@ -1048,9 +1093,13 @@ func (r *runLifecycleStore) Restore(snaps []trackedRunSnapshot) {
 	clear(r.locks)
 	clear(r.finalizeKeys)
 
+	var finCount int64
 	for _, s := range snaps {
 		run := r.allocRunLocked(s.GroupID, s.Scope, s.FinalizeOnEmpty)
 		run.Finalizing = s.Finalizing
+		if s.Finalizing {
+			finCount++
+		}
 		run.SawEnqueueWhileFinalizing = s.SawEnqueueWhileFinalizing
 		if s.HasSingleton {
 			run.HasSingleton = true
@@ -1061,6 +1110,7 @@ func (r *runLifecycleStore) Restore(snaps []trackedRunSnapshot) {
 			r.addItemLocked(run, it.ItemKey, it.PointerHash)
 		}
 	}
+	r.finalizingCount.Store(finCount)
 }
 
 // Public Partition APIs for Singleton locks & FinalizeOnEmpty run inspection.
@@ -1214,7 +1264,7 @@ func (p *Partition) insertFinalizeItemLocked(
 			GroupID:    spec.GroupID,
 			Flags:      uint8(queue.ItemFlagFinalize & 0xFF),
 		}
-		if err := st.store.PushHot(h, hi); err != nil {
+		if err := p.pushHotLocked(st, h, hi); err != nil {
 			p.arena.Free(hotHandle)
 			st.mu.Unlock()
 			return err
@@ -1247,11 +1297,8 @@ func (p *Partition) insertFinalizeItemLocked(
 	if h2, d2, ok := st.store.LookupByID(qid); ok {
 		coldCnt := d2.ColdCount() + 1
 		coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h2)
-		if !hasCold || atMS < coldMin {
-			coldMin = atMS
-			coldHeadSeq = uint64(opSeq)
-		}
-		_ = st.store.SetColdState(h2, coldCnt, coldMin, coldHeadSeq)
+		coldMin, coldHeadSeq = updateColdMin(coldMin, coldHeadSeq, hasCold, atMS, uint64(opSeq))
+		_ = p.setColdStateLocked(st, h2, d2, coldCnt, coldMin, coldHeadSeq)
 		p.recordPointerReadyNotificationLocked(st, h2, d2, ptr, notifications)
 	}
 	st.mu.Unlock()

@@ -2810,11 +2810,12 @@ func (h *directColdConformHarness) finishSSTIngest() {
 
 func (h *directColdConformHarness) advanceWALFloor() {
 	h.t.Helper()
-	// Verify real Partition.WALReclaimFloor() permits advancing past h.walFloor!
+	// Verify coldstore's WALReclaimFloor permits advancing past h.walFloor
+	// (Partition.WALReclaimFloor stays pinned until Checkpoint persists descriptor counts).
 	physTarget := uint64(h.baseSeq) + uint64(h.walFloor)
-	realFloor := h.part.WALReclaimFloor()
+	realFloor := h.cstore.WALReclaimFloor()
 	if realFloor != 0 && realFloor <= physTarget {
-		h.t.Fatalf("real Partition.WALReclaimFloor()=%d still pins walFloor=%d (phys=%d)", realFloor, h.walFloor, physTarget)
+		h.t.Fatalf("real coldstore.WALReclaimFloor()=%d still pins walFloor=%d (phys=%d)", realFloor, h.walFloor, physTarget)
 	}
 	h.walFloor++
 	h.emit("AdvanceWALFloor")
@@ -2896,8 +2897,8 @@ func (h *directColdConformHarness) crashAndRecover() {
 
 func (h *directColdConformHarness) verifyQuiescentDone() {
 	h.t.Helper()
-	if floor := h.part.WALReclaimFloor(); floor != 0 {
-		h.t.Fatalf("expected WALReclaimFloor=0 at Done, got %d", floor)
+	if floor := h.cstore.WALReclaimFloor(); floor != 0 {
+		h.t.Fatalf("expected coldstore.WALReclaimFloor=0 at Done, got %d", floor)
 	}
 	items, err := h.cstore.ScanDueOrder(h.ctx, h.qid, math.MaxInt64, 16)
 	if err != nil {

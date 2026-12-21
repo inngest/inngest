@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/v2/sstable"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
@@ -251,7 +251,7 @@ func ImportPartition(
 // so the staging incarnation pin, DB op refcount, and temp SST files are always
 // released.
 type PartitionImporter struct {
-	mu      sync.Mutex
+	mu      lockrank.Mutex[lockrank.PebblePoolImport]
 	db      *DB
 	groupID uint32
 	partID  partition.PartitionID

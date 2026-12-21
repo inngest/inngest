@@ -1,6 +1,7 @@
 package coldstore
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -30,11 +31,14 @@ type relocatedEntry struct {
 }
 
 type staleCanceledEntry struct {
-	queueID    uint64
-	atMS       int64
-	itemKey    queue.ItemKey
-	enqueueSeq uint64
-	ownsOrder  bool
+	queueID     uint64
+	atMS        int64
+	itemKey     queue.ItemKey
+	enqueueSeq  uint64
+	groupIDHash uint64
+	flags       uint16
+	oldRef      coldlog.PayloadRef
+	ownsOrder   bool
 }
 
 type relocWatcher struct {
@@ -116,6 +120,10 @@ func applyManifestDelta(base SegmentManifest, exists bool, segID uint64, d manif
 //     s.metaMu, updating manifests and WALReclaimFloor pins atomically).
 //  5. Flushes Pebble, then calls CommitRelocate and RecycleEligible.
 func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResult, error) {
+	return s.relocateSegment(ctx, segID, false)
+}
+
+func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bool) (RelocateResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -138,7 +146,12 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 	if err != nil {
 		return RelocateResult{}, err
 	}
-	defer h.Abort()
+	handedOffHandle := false
+	defer func() {
+		if !handedOffHandle {
+			h.Abort()
+		}
+	}()
 
 	// Reject relocating a segment that is currently an uncommitted relocation target.
 	s.metaMu.Lock()
@@ -184,6 +197,7 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		return RelocateResult{}, ErrClosed
 	}
 	relocStartMaxCancel := s.maxCancelSeq
+	curAppliedWAL := s.storeMeta.AppliedWALSeq
 	watcher := &relocWatcher{
 		deleted:         make(map[exactKey]struct{}),
 		orderOverwrites: make(map[orderKey]uint64),
@@ -286,7 +300,7 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		canceled := s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq, ev.Flags)
 		ek := exactKey{queueID: qID, itemKey: itemKey, enqueueSeq: enqSeq}
 		_, deletedDuringReloc := watcher.deleted[ek]
-		_, inFlightDel := s.inFlightDeleted[ek]
+		inFlightDel := s.isInFlightDeletedMetaLocked(ek)
 		s.metaMu.Unlock()
 
 		if deletedDuringReloc || inFlightDel {
@@ -296,10 +310,13 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		if canceled {
 			skipped++
 			staleCanceled = append(staleCanceled, staleCanceledEntry{
-				queueID:    qID,
-				atMS:       ev.AtMS,
-				itemKey:    itemKey,
-				enqueueSeq: enqSeq,
+				queueID:     qID,
+				atMS:        ev.AtMS,
+				itemKey:     itemKey,
+				enqueueSeq:  enqSeq,
+				groupIDHash: ev.GroupIDHash,
+				flags:       ev.Flags,
+				oldRef:      ref,
 			})
 			return nil
 		}
@@ -307,6 +324,7 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		// Acquire writeMu around coldlog.Append + registering relocDestSegs +
 		// acquiring a ReadPin on the destination segment so no concurrent
 		// relocation or GC can reclaim dstSeg even if Append auto-seals it.
+		appendWAL := max(curAppliedWAL, walSeq)
 		s.writeMu.Lock()
 		// start with a fresh destination only when a live record needs
 		// a copy.  an empty sweep can leave the active stream open.
@@ -316,7 +334,7 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 				return err
 			}
 		}
-		newRef, aerr := s.coldlog.Append(destKind, walSeq, 0, meta, payload)
+		newRef, aerr := s.coldlog.Append(destKind, appendWAL, 0, meta, payload)
 		if aerr != nil {
 			s.writeMu.Unlock()
 			return aerr
@@ -380,10 +398,37 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		}
 	}
 
+	// Sort moved and staleCanceled in strict 0x7B ExactItem key order off-lock
+	// so Phase 4a can verify them with one forward iterator merge under applyMu.
+	cmpExact := func(qA uint64, kA queue.ItemKey, sA uint64, qB uint64, kB queue.ItemKey, sB uint64) int {
+		if qA < qB {
+			return -1
+		}
+		if qA > qB {
+			return 1
+		}
+		if c := bytes.Compare(kA[:], kB[:]); c != 0 {
+			return c
+		}
+		if sA < sB {
+			return -1
+		}
+		if sA > sB {
+			return 1
+		}
+		return 0
+	}
+	slices.SortFunc(moved, func(a, b relocatedEntry) int {
+		return cmpExact(a.queueID, a.itemKey, a.enqueueSeq, b.queueID, b.itemKey, b.enqueueSeq)
+	})
+	slices.SortFunc(staleCanceled, func(a, b staleCanceledEntry) int {
+		return cmpExact(a.queueID, a.itemKey, a.enqueueSeq, b.queueID, b.itemKey, b.enqueueSeq)
+	})
+
 	// Step 4: Atomically update 0x79, 0x7A, 0x7B, and 0x7C manifests in Pebble.
-	// Inside Apply (under applyMu), re-verify each entry against Pebble via
-	// index.Get BEFORE acquiring s.metaMu so concurrent DeleteItem, Cancel, or
-	// newer 0x79 overwrites can never resurrect or be clobbered.
+	// Inside Apply (under applyMu), re-verify each entry against Pebble via a
+	// single sorted iterator merge BEFORE acquiring s.metaMu so concurrent
+	// DeleteItem, Cancel, or newer 0x79 overwrites can never resurrect or be clobbered.
 	type prevManState struct {
 		man     SegmentManifest
 		existed bool
@@ -395,16 +440,21 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		dirty   bool
 	}
 	var (
-		survivingCount uint64
-		extraSkipped   uint64
-		schedBytes     uint64
-		exactBytes     uint64
-		metaBytes      uint64
-		prevOldMan     prevManState
-		prevOldAcks    map[*indexedAck]ackSegment
-		prevDstMans    map[uint64]dstRollbackState
-		mutatedMeta    bool
-		recordedRemap  bool
+		survivingCount     uint64
+		extraSkipped       uint64
+		deletedCanceledCnt uint64
+		schedBytes         uint64
+		exactBytes         uint64
+		metaBytes          uint64
+		prevOldMan         prevManState
+		prevOldAcks        map[*indexedAck]ackSegment
+		prevDstMans        map[uint64]dstRollbackState
+		prevSrcGroupFilter *segIDFilter
+		prevSrcQueueFilter *segIDFilter
+		decCanceled        []staleCanceledEntry
+		relocApplySeq      uint64
+		mutatedMeta        bool
+		recordedRemap      bool
 	)
 	curNextSegID := s.coldlog.NextSegID()
 	if err := s.applyIndex(func(w IndexWriter) error {
@@ -415,52 +465,13 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		)
 
 		// Phase 4a (under applyMu, no metaMu held): re-verify every moved and
-		// staleCanceled item against Pebble's live state.
+		// staleCanceled item against Pebble's live state via a single sorted merge.
 		verifiedMoved := make([]relocatedEntry, 0, len(moved))
-		extraSkipped = 0
-		for _, m := range moved {
-			rawX, okX, gerr := s.index.Get(EncodeExactItemKey(&xKey, m.queueID, m.itemKey, m.enqueueSeq))
-			if gerr != nil {
-				return gerr
-			}
-			if !okX {
-				extraSkipped++
-				continue
-			}
-			ev, derr := DecodeExactItemVal(rawX)
-			if derr != nil {
-				return derr
-			}
-			if ev.Ref != m.oldRef {
-				extraSkipped++
-				continue
-			}
-			m.exactVal = ev
-			m.ownsOrder = false
-			if rawO, okO, oerr := s.index.Get(EncodeOrderKey(&oKey, m.queueID, ev.AtMS, m.itemKey)); oerr != nil {
-				return oerr
-			} else if okO {
-				if ov, oderr := DecodeOrderVal(rawO); oderr == nil && ov.EnqueueSeq == m.enqueueSeq {
-					m.ownsOrder = true
-				}
-			}
-			verifiedMoved = append(verifiedMoved, m)
-		}
-
 		verifiedCanceled := make([]staleCanceledEntry, 0, len(staleCanceled))
-		for _, sc := range staleCanceled {
-			sc.ownsOrder = false
-			if rawO, okO, oerr := s.index.Get(EncodeOrderKey(&oKey, sc.queueID, sc.atMS, sc.itemKey)); oerr != nil {
-				return oerr
-			} else if okO {
-				if ov, oderr := DecodeOrderVal(rawO); oderr == nil && ov.EnqueueSeq == sc.enqueueSeq {
-					sc.ownsOrder = true
-				}
-			}
-			verifiedCanceled = append(verifiedCanceled, sc)
-		}
+		extraSkipped = 0
+		deletedCanceledCnt = 0
+		decCanceled = nil
 
-		// Read existing 0x7A values for any potentially decremented eligKeys before metaMu.
 		type eligSnapshot struct {
 			exists bool
 			count  uint32
@@ -468,36 +479,190 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 			maxSeq uint64
 		}
 		eligSnaps := make(map[eligKey]eligSnapshot)
-		loadElig := func(el eligKey) error {
-			if _, loaded := eligSnaps[el]; loaded {
-				return nil
+
+		if len(moved) > 0 || len(staleCanceled) > 0 {
+			it, ierr := s.index.NewIter([]byte{FamilyOrder}, []byte{FamilyExactItem + 1})
+			if ierr != nil {
+				return ierr
 			}
-			rawE, okE, gerr := s.index.Get(EncodeEligibilityKey(&eKey, el.atMS, el.queueID))
-			if gerr != nil {
-				return gerr
+			defer func() { _ = it.Close() }()
+
+			started := false
+			seekForward := func(key []byte) ([]byte, bool, error) {
+				if !started || (it.Valid() && bytes.Compare(it.LogicalKey(), key) < 0) {
+					started = true
+					if !it.SeekGE(key) {
+						return nil, false, it.Error()
+					}
+				}
+				if it.Valid() && bytes.Equal(it.LogicalKey(), key) {
+					return it.Value(), true, it.Error()
+				}
+				return nil, false, it.Error()
 			}
-			if !okE {
-				eligSnaps[el] = eligSnapshot{}
-				return nil
-			}
-			cnt, minS, maxS, derr := DecodeEligibilityVal(rawE)
-			if derr != nil {
-				return derr
-			}
-			eligSnaps[el] = eligSnapshot{exists: true, count: cnt, minSeq: minS, maxSeq: maxS}
-			return nil
-		}
-		for _, sc := range verifiedCanceled {
-			if sc.ownsOrder {
-				if err := loadElig(eligKey{atMS: sc.atMS, queueID: sc.queueID}); err != nil {
-					return err
+
+			// Pass 1: Merge-scan 0x7B ExactItem keys in ascending order.
+			mi, si := 0, 0
+			for mi < len(moved) || si < len(staleCanceled) {
+				takeMoved := false
+				if mi < len(moved) && si < len(staleCanceled) {
+					takeMoved = cmpExact(
+						moved[mi].queueID, moved[mi].itemKey, moved[mi].enqueueSeq,
+						staleCanceled[si].queueID, staleCanceled[si].itemKey, staleCanceled[si].enqueueSeq,
+					) <= 0
+				} else if mi < len(moved) {
+					takeMoved = true
+				}
+				if takeMoved {
+					m := moved[mi]
+					mi++
+					rawX, okX, gerr := seekForward(EncodeExactItemKey(&xKey, m.queueID, m.itemKey, m.enqueueSeq))
+					if gerr != nil {
+						return gerr
+					}
+					if !okX {
+						extraSkipped++
+						continue
+					}
+					ev, derr := DecodeExactItemVal(rawX)
+					if derr != nil {
+						return derr
+					}
+					if ev.Ref != m.oldRef {
+						extraSkipped++
+						continue
+					}
+					m.exactVal = ev
+					m.ownsOrder = false
+					verifiedMoved = append(verifiedMoved, m)
+				} else {
+					sc := staleCanceled[si]
+					si++
+					rawX, okX, gerr := seekForward(EncodeExactItemKey(&xKey, sc.queueID, sc.itemKey, sc.enqueueSeq))
+					if gerr != nil {
+						return gerr
+					}
+					if !okX {
+						continue
+					}
+					ev, derr := DecodeExactItemVal(rawX)
+					if derr != nil {
+						return derr
+					}
+					if ev.Ref != sc.oldRef {
+						continue
+					}
+					sc.atMS = ev.AtMS
+					sc.groupIDHash = ev.GroupIDHash
+					sc.flags = ev.Flags
+					sc.ownsOrder = false
+					verifiedCanceled = append(verifiedCanceled, sc)
 				}
 			}
-		}
-		for _, m := range verifiedMoved {
-			if m.ownsOrder {
-				if err := loadElig(eligKey{atMS: m.exactVal.AtMS, queueID: m.queueID}); err != nil {
-					return err
+
+			// Pass 2: Verify 0x79 Order ownership in ascending (QueueID, AtMS, ItemKey) order.
+			type orderRef struct {
+				queueID    uint64
+				atMS       int64
+				itemKey    queue.ItemKey
+				enqueueSeq uint64
+				isCanceled bool
+				idx        int
+			}
+			orderRefs := make([]orderRef, 0, len(verifiedMoved)+len(verifiedCanceled))
+			for i := range verifiedMoved {
+				m := &verifiedMoved[i]
+				orderRefs = append(orderRefs, orderRef{
+					queueID:    m.queueID,
+					atMS:       m.exactVal.AtMS,
+					itemKey:    m.itemKey,
+					enqueueSeq: m.enqueueSeq,
+					isCanceled: false,
+					idx:        i,
+				})
+			}
+			for i := range verifiedCanceled {
+				sc := &verifiedCanceled[i]
+				orderRefs = append(orderRefs, orderRef{
+					queueID:    sc.queueID,
+					atMS:       sc.atMS,
+					itemKey:    sc.itemKey,
+					enqueueSeq: sc.enqueueSeq,
+					isCanceled: true,
+					idx:        i,
+				})
+			}
+			slices.SortFunc(orderRefs, func(a, b orderRef) int {
+				if a.queueID != b.queueID {
+					if a.queueID < b.queueID {
+						return -1
+					}
+					return 1
+				}
+				if a.atMS != b.atMS {
+					if a.atMS < b.atMS {
+						return -1
+					}
+					return 1
+				}
+				return bytes.Compare(a.itemKey[:], b.itemKey[:])
+			})
+
+			started = false
+			eligSet := make(map[eligKey]struct{})
+			for _, ref := range orderRefs {
+				rawO, okO, oerr := seekForward(EncodeOrderKey(&oKey, ref.queueID, ref.atMS, ref.itemKey))
+				if oerr != nil {
+					return oerr
+				}
+				if okO {
+					if ov, oderr := DecodeOrderVal(rawO); oderr == nil && ov.EnqueueSeq == ref.enqueueSeq {
+						if ref.isCanceled {
+							verifiedCanceled[ref.idx].ownsOrder = true
+						} else {
+							verifiedMoved[ref.idx].ownsOrder = true
+						}
+						eligSet[eligKey{atMS: ref.atMS, queueID: ref.queueID}] = struct{}{}
+					}
+				}
+			}
+
+			// Pass 3: Read existing 0x7A values in ascending (AtMS, QueueID) order
+			// continuing forward on the same iterator (0x79 < 0x7A).
+			if len(eligSet) > 0 {
+				eligKeys := make([]eligKey, 0, len(eligSet))
+				for el := range eligSet {
+					eligKeys = append(eligKeys, el)
+				}
+				slices.SortFunc(eligKeys, func(a, b eligKey) int {
+					if a.atMS != b.atMS {
+						if a.atMS < b.atMS {
+							return -1
+						}
+						return 1
+					}
+					if a.queueID < b.queueID {
+						return -1
+					}
+					if a.queueID > b.queueID {
+						return 1
+					}
+					return 0
+				})
+				for _, el := range eligKeys {
+					rawE, okE, gerr := seekForward(EncodeEligibilityKey(&eKey, el.atMS, el.queueID))
+					if gerr != nil {
+						return gerr
+					}
+					if !okE {
+						eligSnaps[el] = eligSnapshot{}
+						continue
+					}
+					cnt, minS, maxS, derr := DecodeEligibilityVal(rawE)
+					if derr != nil {
+						return derr
+					}
+					eligSnaps[el] = eligSnapshot{exists: true, count: cnt, minSeq: minS, maxSeq: maxS}
 				}
 			}
 		}
@@ -527,14 +692,13 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		}
 
 		deltas := make(map[uint64]manifestDelta, len(newSegSet))
-		var minRelocWAL uint64
 		for _, m := range verifiedMoved {
 			ek := exactKey{queueID: m.queueID, itemKey: m.itemKey, enqueueSeq: m.enqueueSeq}
 			if _, del := watcher.deleted[ek]; del {
 				extraSkipped++
 				continue
 			}
-			if _, del := s.inFlightDeleted[ek]; del {
+			if s.isInFlightDeletedMetaLocked(ek) {
 				extraSkipped++
 				continue
 			}
@@ -548,19 +712,19 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 					eligDecs[eligKey{atMS: m.exactVal.AtMS, queueID: m.queueID}]++
 				}
 				toDeleteCanceled = append(toDeleteCanceled, staleCanceledEntry{
-					queueID:    m.queueID,
-					atMS:       m.exactVal.AtMS,
-					itemKey:    m.itemKey,
-					enqueueSeq: m.enqueueSeq,
-					ownsOrder:  m.ownsOrder,
+					queueID:     m.queueID,
+					atMS:        m.exactVal.AtMS,
+					itemKey:     m.itemKey,
+					enqueueSeq:  m.enqueueSeq,
+					groupIDHash: m.exactVal.GroupIDHash,
+					flags:       m.exactVal.Flags,
+					oldRef:      m.oldRef,
+					ownsOrder:   m.ownsOrder,
 				})
 				continue
 			}
 
 			surviving = append(surviving, m)
-			if m.walSeq > 0 && (minRelocWAL == 0 || m.walSeq < minRelocWAL) {
-				minRelocWAL = m.walSeq
-			}
 
 			dstSeg := m.newRef.SegmentID
 			d := deltas[dstSeg]
@@ -598,8 +762,8 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 			deltas[dstSeg] = d
 		}
 
-		// Record rollback state, then update s.manifests and
-		// s.buildExcludedManifests atomically inside Apply.
+		// Record rollback state, then update s.manifests, DB counts, segment filters,
+		// and s.buildExcludedManifests atomically inside Apply.
 		if oldMan, ok := s.manifests[segID]; ok {
 			_, wasDirty := s.dirtyManifests[segID]
 			prevOldMan = prevManState{man: oldMan, existed: true, dirty: wasDirty}
@@ -613,9 +777,23 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 				}
 			}
 		}
+		prevSrcGroupFilter = s.segGroupFilter[segID]
+		prevSrcQueueFilter = s.segQueueFilter[segID]
 		delete(s.manifests, segID)
 		delete(s.dirtyManifests, segID)
 		delete(s.sweptCancelSeq, segID)
+		delete(s.segGroupFilter, segID)
+		delete(s.segQueueFilter, segID)
+
+		for _, sc := range toDeleteCanceled {
+			s.decDBCountsMetaLocked(sc.queueID, sc.groupIDHash, sc.flags)
+		}
+		decCanceled = toDeleteCanceled
+		deletedCanceledCnt = uint64(len(toDeleteCanceled))
+
+		for _, m := range surviving {
+			s.addSegFiltersMetaLocked(m.newRef.SegmentID, m.queueID, m.exactVal.GroupIDHash, m.exactVal.Flags)
+		}
 
 		prevDstMans = make(map[uint64]dstRollbackState, len(deltas))
 		mergedManifests := make(map[uint64]SegmentManifest, len(deltas))
@@ -677,8 +855,14 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 				s.buildModifiedElig[el] = struct{}{}
 			}
 		}
-		pinWAL := minNonZeroU64(minRelocWAL, preWAL)
+		// Pin WAL floor at the monotonic current AppliedWALSeq rather than the
+		// historical relocated item WALSeq so compaction never pulls WALReclaimFloor backwards.
+		pinWAL := s.storeMeta.AppliedWALSeq
+		if pinWAL == 0 {
+			pinWAL = preWAL
+		}
 		s.recordDirtyApplyMetaLocked(pinWAL)
+		relocApplySeq = s.applySeq.Load()
 		s.scanHeadGen++
 		mutatedMeta = true
 		s.metaMu.Unlock()
@@ -790,6 +974,15 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 					s.dirtyManifests[segID] = struct{}{}
 				}
 			}
+			if prevSrcGroupFilter != nil {
+				s.segGroupFilter[segID] = prevSrcGroupFilter
+			}
+			if prevSrcQueueFilter != nil {
+				s.segQueueFilter[segID] = prevSrcQueueFilter
+			}
+			for _, sc := range decCanceled {
+				s.incDBCountsMetaLocked(sc.queueID, sc.groupIDHash, sc.flags)
+			}
 			for dstSeg, prev := range prevDstMans {
 				if cur, ok := s.manifests[dstSeg]; ok {
 					cur.LiveCount -= min(cur.LiveCount, prev.delta.liveCount)
@@ -811,29 +1004,50 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 	}
 	applyCommitted = true
 
-	if err := s.flushDirtyApplies(ctx); err != nil {
-		return RelocateResult{}, err
+	if deletedCanceledCnt > 0 {
+		s.bloomDeletes.Add(deletedCanceledCnt)
 	}
-
 	s.statsSchedIndexBytes.Add(schedBytes)
 	s.statsExactIndexBytes.Add(exactBytes)
 	s.statsMetaIndexBytes.Add(metaBytes)
 
-	// Step 5: Commit relocation and physically recycle eligible unpinned segments.
-	if err := s.coldlog.CommitRelocate(h); err != nil {
-		return RelocateResult{}, err
-	}
-	var deletedInReloc uint64
-	if _, exists := s.coldlog.SegmentInfo(segID); !exists {
-		deletedInReloc++
-	}
-	recycled, err := s.coldlog.RecycleEligible()
-	if err != nil {
-		return RelocateResult{}, err
-	}
-	deletedInReloc += uint64(recycled)
-	if deletedInReloc > 0 {
-		s.statsRecycledSegments.Add(deletedInReloc)
+	var recycled int
+	if deferFlush {
+		// Defer physical unlink until the caller flushes Pebble and invokes
+		// FinalizeRecycledSegments; keep h pinned so segID stays protected.
+		s.metaMu.Lock()
+		if !s.closed {
+			s.pendingDeferredRecycles[segID] = deferredRecycle{
+				segID:       segID,
+				fileSize:    h.Info().FileSize,
+				relocHandle: h,
+				minApplySeq: relocApplySeq,
+			}
+			handedOffHandle = true
+		}
+		s.metaMu.Unlock()
+	} else {
+		if err := s.flushDirtyApplies(ctx); err != nil {
+			return RelocateResult{}, err
+		}
+
+		// Step 5: Commit relocation and physically recycle eligible unpinned segments.
+		if err := s.coldlog.CommitRelocate(h); err != nil {
+			return RelocateResult{}, err
+		}
+		var deletedInReloc uint64
+		if _, exists := s.coldlog.SegmentInfo(segID); !exists {
+			deletedInReloc++
+		}
+		var rerr error
+		recycled, rerr = s.coldlog.RecycleEligible()
+		if rerr != nil {
+			return RelocateResult{}, rerr
+		}
+		deletedInReloc += uint64(recycled)
+		if deletedInReloc > 0 {
+			s.statsRecycledSegments.Add(deletedInReloc)
+		}
 	}
 
 	newIDs := make([]uint64, 0, len(newSegSet))

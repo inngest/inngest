@@ -1,6 +1,8 @@
 package cluster
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"time"
@@ -17,9 +19,10 @@ const (
 	queueScopePathWireSize           = 64 // 4*16
 	queuePointerKeyWireSize          = 84 // 4*16 (ScopePath) + BucketVer(4) + BucketID(8) + KeyHash(8)
 	queueItemKeyWireSize             = 16
-	queueClaimedItemMinWireSize      = queuePointerKeyWireSize + 4 + queueItemKeyWireSize + 16 + 8 + 8 + 2 + 4 + 4 + 8 + 8 + 4 + 1 + 4 + 4 + 4 + 8 + 8
-	queueAckLeaseMinWireSize         = queueItemKeyWireSize + 8 + 4 + 8
-	queueConfirmLeaseMinWireSize     = queueItemKeyWireSize + 8 + 8 + 4
+	queueLogicalLeaseTokenWireSize   = stqueue.LogicalLeaseTokenWireSize
+	queueClaimedItemMinWireSize      = queuePointerKeyWireSize + 4 + queueItemKeyWireSize + 16 + 8 + 8 + 2 + 4 + 4 + 8 + queueLogicalLeaseTokenWireSize + 8 + 4 + 1 + 4 + 4 + 4 + 8 + 8
+	queueAckLeaseMinWireSize         = queueItemKeyWireSize + 8 + queueLogicalLeaseTokenWireSize + 4 + 8
+	queueConfirmLeaseMinWireSize     = queueItemKeyWireSize + 8 + queueLogicalLeaseTokenWireSize + 8 + 4
 	queueConfirmBatchItemMinWireSize = 2 + 8     // WireErrNone(2) + LeaseExpiresAtMS(8); error case is >= 2+4+4=10
 	queueAckBatchItemMinWireSize     = 2         // WireErrNone(2)
 	queueEnqueueBatchItemMinWireSize = 2 + 4 + 4 // smallest WireError entry (code+empty msg+empty data); WireErrNone is 2+8+16=26
@@ -28,7 +31,7 @@ const (
 	queueColdLocHintWireSize         = 4 + 8 + 2 + 1 + 1
 	queueGroupJobSummaryWireSize     = queueItemKeyWireSize + 16 + queuePointerKeyWireSize + 8 + 8 + 1 + 1 + 1 + queueColdLocHintWireSize
 	queueTopKeyEntryMinWireSize      = 8 + 4 + 8 + 8
-	queueStoredItemMinWireSize       = queuePointerKeyWireSize + 4 + queueItemKeyWireSize + 16 + 8 + 8 + 2 + 4 + 4 + 4 + 4 + 4 + 1 + 8 + 8 + 4 + 1 + 1
+	queueStoredItemMinWireSize       = queuePointerKeyWireSize + 4 + queueItemKeyWireSize + 16 + 8 + 8 + 2 + 4 + 4 + 4 + 4 + 4 + 1 + 8 + queueLogicalLeaseTokenWireSize + 8 + 4 + 1 + 1
 	queuePointerSummaryWireSize      = queuePointerKeyWireSize + 8*7 + 1 + 8 + 1 + 8 + 1 + 1
 	queueReadyEventWireSize          = 1 + queuePointerKeyWireSize + 8*3 + 2 + 8 + 1 + 8
 	queueBucketRankingMinWireSize    = queuePointerKeyWireSize + 8*5 + 1 + 8 + 8 + 8 + 4 + 8 + 8*3 + 1 + 4
@@ -219,9 +222,47 @@ func (r *binReader) getOptUint32() (*uint32, error) {
 	return &v, nil
 }
 
+func validateLogicalLeaseTokenWire(tok stqueue.LogicalLeaseToken) error {
+	if tok.PartitionID > stqueue.MaxLogicalLeasePartitionID {
+		return fmt.Errorf("%w: logical lease token PartitionID %d exceeds uint32", ErrInvalidMessage, tok.PartitionID)
+	}
+	if tok.OwnershipEpoch > stqueue.MaxLogicalLeaseOwnershipEpoch {
+		return fmt.Errorf("%w: logical lease token OwnershipEpoch %d exceeds uint32", ErrInvalidMessage, tok.OwnershipEpoch)
+	}
+	return nil
+}
+
+func (w *binWriter) putLogicalLeaseToken(tok stqueue.LogicalLeaseToken) {
+	var raw [queueLogicalLeaseTokenWireSize]byte
+	if tok != (stqueue.LogicalLeaseToken{}) {
+		binary.BigEndian.PutUint32(raw[0:4], uint32(tok.PartitionID))
+		binary.BigEndian.PutUint32(raw[4:8], uint32(tok.OwnershipEpoch))
+		binary.BigEndian.PutUint64(raw[8:16], tok.Token)
+	}
+	w.buf = append(w.buf, raw[:]...)
+}
+
+func (r *binReader) getLogicalLeaseToken() (stqueue.LogicalLeaseToken, error) {
+	if r.remaining() < queueLogicalLeaseTokenWireSize {
+		return stqueue.LogicalLeaseToken{}, fmt.Errorf("%w: truncated logical lease token", ErrInvalidMessage)
+	}
+	b := r.b[r.off : r.off+queueLogicalLeaseTokenWireSize]
+	r.off += queueLogicalLeaseTokenWireSize
+	var zero [queueLogicalLeaseTokenWireSize]byte
+	if bytes.Equal(b, zero[:]) {
+		return stqueue.LogicalLeaseToken{}, nil
+	}
+	return stqueue.LogicalLeaseToken{
+		PartitionID:    partition.PartitionID(binary.BigEndian.Uint32(b[0:4])),
+		OwnershipEpoch: partition.OwnershipEpoch(binary.BigEndian.Uint32(b[4:8])),
+		Token:          binary.BigEndian.Uint64(b[8:16]),
+	}, nil
+}
+
 func (w *binWriter) putAckLeaseReq(a stqueue.AckLeaseReq) {
 	w.putItemKey(a.ItemIDHash)
 	w.putUint64(a.LeaseToken)
+	w.putLogicalLeaseToken(a.LogicalToken)
 	w.putString(a.ClientID)
 	w.putInt64(a.IdempotencyTTLMS)
 }
@@ -233,6 +274,9 @@ func (r *binReader) getAckLeaseReq() (stqueue.AckLeaseReq, error) {
 		return a, err
 	}
 	if a.LeaseToken, err = r.getUint64(); err != nil {
+		return a, err
+	}
+	if a.LogicalToken, err = r.getLogicalLeaseToken(); err != nil {
 		return a, err
 	}
 	if a.ClientID, err = r.getString(); err != nil {
@@ -255,6 +299,7 @@ func (w *binWriter) putClaimedItem(it stqueue.ClaimedItem) {
 	w.putBytes(it.ConstraintKeys)
 	w.putBytes(it.Payload)
 	w.putUint64(it.LeaseToken)
+	w.putLogicalLeaseToken(it.LogicalToken)
 	w.putInt64(it.LeaseExpiresAtMS)
 	w.putString(it.ClientID)
 	w.putBool(it.Provisional)
@@ -296,6 +341,9 @@ func (r *binReader) getClaimedItem() (stqueue.ClaimedItem, error) {
 		return it, err
 	}
 	if it.LeaseToken, err = r.getUint64(); err != nil {
+		return it, err
+	}
+	if it.LogicalToken, err = r.getLogicalLeaseToken(); err != nil {
 		return it, err
 	}
 	if it.LeaseExpiresAtMS, err = r.getInt64(); err != nil {
@@ -542,6 +590,9 @@ func queueClaimBatchRespHint(resp *QueueClaimBatchResp) (int, error) {
 			uint64(len(it.ClientID)) > math.MaxUint32 {
 			return 0, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
 		}
+		if err := validateLogicalLeaseTokenWire(it.LogicalToken); err != nil {
+			return 0, err
+		}
 		hint += queueClaimedItemMinWireSize + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload) + len(it.ClientID)
 	}
 	return hint, nil
@@ -726,6 +777,9 @@ func queueClaimWorkRespHint(resp *QueueClaimWorkResp) (int, error) {
 			uint64(len(it.ClientID)) > math.MaxUint32 {
 			return 0, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
 		}
+		if err := validateLogicalLeaseTokenWire(it.LogicalToken); err != nil {
+			return 0, err
+		}
 		hint += queueClaimedItemMinWireSize + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload) + len(it.ClientID)
 	}
 	return hint, nil
@@ -824,11 +878,15 @@ func appendQueueConfirmLeaseReq(dst []byte, req QueueConfirmLeaseReq) ([]byte, e
 	if uint64(len(req.Req.ClientID)) > math.MaxUint32 {
 		return nil, fmt.Errorf("%w: queue confirm lease ClientID exceeds uint32", ErrInvalidMessage)
 	}
-	hint := queueClientHeaderSize + queueItemKeyWireSize + 8 + 8 + 4 + len(req.Req.ClientID)
+	if err := validateLogicalLeaseTokenWire(req.Req.LogicalToken); err != nil {
+		return nil, err
+	}
+	hint := queueClientHeaderSize + queueConfirmLeaseMinWireSize + len(req.Req.ClientID)
 	w := newBinWriterInto(dst, hint)
 	w.putQueueClientHeader(req.Header)
 	w.putItemKey(req.Req.ItemIDHash)
 	w.putUint64(req.Req.LeaseToken)
+	w.putLogicalLeaseToken(req.Req.LogicalToken)
 	w.putInt64(req.Req.LeaseTTLMS)
 	w.putString(req.Req.ClientID)
 	return w.buf, nil
@@ -846,6 +904,9 @@ func DecodeQueueConfirmLeaseReq(b []byte) (QueueConfirmLeaseReq, error) {
 		return req, err
 	}
 	if req.Req.LeaseToken, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.Req.LogicalToken, err = r.getLogicalLeaseToken(); err != nil {
 		return req, err
 	}
 	if req.Req.LeaseTTLMS, err = r.getInt64(); err != nil {
@@ -927,11 +988,15 @@ func appendQueueExtendLeaseReq(dst []byte, req QueueExtendLeaseReq) ([]byte, err
 	if uint64(len(req.Req.ClientID)) > math.MaxUint32 {
 		return nil, fmt.Errorf("%w: queue extend lease ClientID exceeds uint32", ErrInvalidMessage)
 	}
-	hint := queueClientHeaderSize + queueItemKeyWireSize + 8 + 8 + 1 + 4 + len(req.Req.ClientID)
+	if err := validateLogicalLeaseTokenWire(req.Req.LogicalToken); err != nil {
+		return nil, err
+	}
+	hint := queueClientHeaderSize + queueItemKeyWireSize + 8 + queueLogicalLeaseTokenWireSize + 8 + 1 + 4 + len(req.Req.ClientID)
 	w := newBinWriterInto(dst, hint)
 	w.putQueueClientHeader(req.Header)
 	w.putItemKey(req.Req.ItemIDHash)
 	w.putUint64(req.Req.LeaseToken)
+	w.putLogicalLeaseToken(req.Req.LogicalToken)
 	w.putInt64(req.Req.NewLeaseTTLMS)
 	w.putBool(req.Req.Confirm)
 	w.putString(req.Req.ClientID)
@@ -950,6 +1015,9 @@ func DecodeQueueExtendLeaseReq(b []byte) (QueueExtendLeaseReq, error) {
 		return req, err
 	}
 	if req.Req.LeaseToken, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.Req.LogicalToken, err = r.getLogicalLeaseToken(); err != nil {
 		return req, err
 	}
 	if req.Req.NewLeaseTTLMS, err = r.getInt64(); err != nil {
@@ -1034,6 +1102,9 @@ func appendQueueAckLeaseReq(dst []byte, req QueueAckLeaseReq) ([]byte, error) {
 	if uint64(len(req.Req.ClientID)) > math.MaxUint32 {
 		return nil, fmt.Errorf("%w: queue ack lease ClientID exceeds uint32", ErrInvalidMessage)
 	}
+	if err := validateLogicalLeaseTokenWire(req.Req.LogicalToken); err != nil {
+		return nil, err
+	}
 	hint := queueClientHeaderSize + queueAckLeaseMinWireSize + len(req.Req.ClientID)
 	w := newBinWriterInto(dst, hint)
 	w.putQueueClientHeader(req.Header)
@@ -1109,7 +1180,10 @@ func appendQueueRequeueReq(dst []byte, req QueueRequeueReq) ([]byte, error) {
 	if uint64(len(req.Req.Payload)) > math.MaxUint32 || uint64(len(req.Req.ClientID)) > math.MaxUint32 {
 		return nil, fmt.Errorf("%w: queue requeue field exceeds uint32", ErrInvalidMessage)
 	}
-	hint := queueClientHeaderSize + queueItemKeyWireSize + 8 + 8 + 1 + 1 + 1 + 1 + 4 + len(req.Req.Payload) + 4 + len(req.Req.ClientID)
+	if err := validateLogicalLeaseTokenWire(req.Req.LogicalToken); err != nil {
+		return nil, err
+	}
+	hint := queueClientHeaderSize + queueItemKeyWireSize + 8 + queueLogicalLeaseTokenWireSize + 8 + 1 + 1 + 1 + 1 + 4 + len(req.Req.Payload) + 4 + len(req.Req.ClientID)
 	if req.Req.NewPointer != nil {
 		hint += queuePointerKeyWireSize
 	}
@@ -1123,6 +1197,7 @@ func appendQueueRequeueReq(dst []byte, req QueueRequeueReq) ([]byte, error) {
 	w.putQueueClientHeader(req.Header)
 	w.putItemKey(req.Req.ItemIDHash)
 	w.putUint64(req.Req.LeaseToken)
+	w.putLogicalLeaseToken(req.Req.LogicalToken)
 	w.putInt64(req.Req.NewAtMS)
 	w.putOptPointerKey(req.Req.NewPointer)
 	w.putOptUint16(req.Req.Flags)
@@ -1156,6 +1231,9 @@ func decodeQueueRequeueReq(b []byte, borrow bool) (QueueRequeueReq, error) {
 		return req, err
 	}
 	if req.Req.LeaseToken, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.Req.LogicalToken, err = r.getLogicalLeaseToken(); err != nil {
 		return req, err
 	}
 	if req.Req.NewAtMS, err = r.getInt64(); err != nil {
@@ -1246,6 +1324,9 @@ func appendQueueUnclaimAndParkReq(dst []byte, req QueueUnclaimAndParkReq) ([]byt
 	for i := range req.Req.Items {
 		if uint64(len(req.Req.Items[i].ClientID)) > math.MaxUint32 {
 			return nil, fmt.Errorf("%w: queue unclaim item ClientID exceeds uint32", ErrInvalidMessage)
+		}
+		if err := validateLogicalLeaseTokenWire(req.Req.Items[i].LogicalToken); err != nil {
+			return nil, err
 		}
 		hint += queueAckLeaseMinWireSize + len(req.Req.Items[i].ClientID)
 	}
@@ -1716,7 +1797,7 @@ func validateStoredItemFields(it *stqueue.StoredItem) error {
 		uint64(len(it.ClientID)) > math.MaxUint32 {
 		return fmt.Errorf("%w: stored item field exceeds uint32", ErrInvalidMessage)
 	}
-	return nil
+	return validateLogicalLeaseTokenWire(it.LogicalToken)
 }
 
 func queueStoredItemWireSize(it *stqueue.StoredItem) int {
@@ -1738,6 +1819,7 @@ func (w *binWriter) putStoredItem(it stqueue.StoredItem) {
 	w.putUint32(it.ProvisionalExpiries)
 	w.putBool(it.InProgress)
 	w.putUint64(it.LeaseToken)
+	w.putLogicalLeaseToken(it.LogicalToken)
 	w.putInt64(it.LeaseExpiresAtMS)
 	w.putString(it.ClientID)
 	w.putBool(it.Provisional)
@@ -1787,6 +1869,9 @@ func (r *binReader) getStoredItem() (stqueue.StoredItem, error) {
 		return it, err
 	}
 	if it.LeaseToken, err = r.getUint64(); err != nil {
+		return it, err
+	}
+	if it.LogicalToken, err = r.getLogicalLeaseToken(); err != nil {
 		return it, err
 	}
 	if it.LeaseExpiresAtMS, err = r.getInt64(); err != nil {
@@ -2203,6 +2288,9 @@ func EncodeQueueCommitLeaseReq(req QueueCommitLeaseReq) ([]byte, error) {
 func appendQueueCommitLeaseReq(dst []byte, req QueueCommitLeaseReq) ([]byte, error) {
 	if uint64(len(req.Req.Ack.ClientID)) > math.MaxUint32 || uint64(len(req.Req.Next)) > math.MaxUint32 {
 		return nil, fmt.Errorf("%w: queue commit lease field exceeds uint32", ErrInvalidMessage)
+	}
+	if err := validateLogicalLeaseTokenWire(req.Req.Ack.LogicalToken); err != nil {
+		return nil, err
 	}
 	hint := queueClientHeaderSize + queueAckLeaseMinWireSize + len(req.Req.Ack.ClientID) + 4
 	for i := range req.Req.Next {
@@ -5114,6 +5202,7 @@ func DecodeQueueInspectRunResp(b []byte) (QueueInspectRunResp, error) {
 func (w *binWriter) putConfirmLeaseReq(req stqueue.ConfirmLeaseReq) {
 	w.putItemKey(req.ItemIDHash)
 	w.putUint64(req.LeaseToken)
+	w.putLogicalLeaseToken(req.LogicalToken)
 	w.putInt64(req.LeaseTTLMS)
 	w.putString(req.ClientID)
 }
@@ -5125,6 +5214,9 @@ func (r *binReader) getConfirmLeaseReq() (stqueue.ConfirmLeaseReq, error) {
 		return req, err
 	}
 	if req.LeaseToken, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.LogicalToken, err = r.getLogicalLeaseToken(); err != nil {
 		return req, err
 	}
 	if req.LeaseTTLMS, err = r.getInt64(); err != nil {
@@ -5149,6 +5241,9 @@ func appendQueueConfirmLeaseBatchReq(dst []byte, req QueueConfirmLeaseBatchReq) 
 	for i := range req.Req.Items {
 		if uint64(len(req.Req.Items[i].ClientID)) > math.MaxUint32 {
 			return nil, fmt.Errorf("%w: queue confirm lease batch item ClientID exceeds uint32", ErrInvalidMessage)
+		}
+		if err := validateLogicalLeaseTokenWire(req.Req.Items[i].LogicalToken); err != nil {
+			return nil, err
 		}
 		hint += queueConfirmLeaseMinWireSize + len(req.Req.Items[i].ClientID)
 	}
@@ -5328,6 +5423,9 @@ func appendQueueAckLeaseBatchReq(dst []byte, req QueueAckLeaseBatchReq) ([]byte,
 	for i := range req.Req.Items {
 		if uint64(len(req.Req.Items[i].ClientID)) > math.MaxUint32 {
 			return nil, fmt.Errorf("%w: queue ack lease batch item ClientID exceeds uint32", ErrInvalidMessage)
+		}
+		if err := validateLogicalLeaseTokenWire(req.Req.Items[i].LogicalToken); err != nil {
+			return nil, err
 		}
 		hint += queueAckLeaseMinWireSize + len(req.Req.Items[i].ClientID)
 	}
@@ -5567,6 +5665,9 @@ func queueClaimWorkNodeRespHint(resp *QueueClaimWorkNodeResp) (int, error) {
 			uint64(len(it.Payload)) > math.MaxUint32 ||
 			uint64(len(it.ClientID)) > math.MaxUint32 {
 			return 0, fmt.Errorf("%w: queue claimed item field exceeds uint32", ErrInvalidMessage)
+		}
+		if err := validateLogicalLeaseTokenWire(it.LogicalToken); err != nil {
+			return 0, err
 		}
 		hint += queueClaimedItemMinWireSize + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload) + len(it.ClientID)
 	}

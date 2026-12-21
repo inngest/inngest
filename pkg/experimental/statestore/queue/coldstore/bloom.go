@@ -11,9 +11,17 @@ import (
 const (
 	// DefaultBloomBits is the default size of the lock-free coldItemBloom (1 Mbit = 128 KiB).
 	DefaultBloomBits uint64 = 1 << 20
-	bloomBlockWords         = 8 // 512-bit cache-line-aligned block
-	bloomBlockBits          = bloomBlockWords * 64
-	bloomProbes             = 5
+	// MaxAutoBloomBits caps automatic Bloom filter growth at 16 MiB (128 Mbit).
+	MaxAutoBloomBits  uint64 = 16 << 23
+	bloomBitsPerItem  uint64 = 10
+	minAutoBloomItems uint64 = 100_000
+	bloomBlockWords          = 8 // 512-bit cache-line-aligned block
+	bloomBlockBits           = bloomBlockWords * 64
+	bloomProbes              = 5
+
+	segFilterExactCap   = 32
+	segFilterBloomWords = 32 // 2048 bits (256 bytes)
+	segFilterBloomMask  = segFilterBloomWords*64 - 1
 )
 
 // coldItemBloom is a lock-free cache-line-blocked Bloom filter over
@@ -88,8 +96,113 @@ func hashQueueItem(queueID uint64, itemKey queue.ItemKey) (uint64, uint64) {
 	return seed, mix64(seed ^ 0x94d049bb133111eb)
 }
 
+func (b *coldItemBloom) numBits() uint64 {
+	if b == nil {
+		return 0
+	}
+	return uint64(len(b.words)) * 64
+}
+
+func (b *coldItemBloom) capacityItems() uint64 {
+	return b.numBits() / bloomBitsPerItem
+}
+
+func nextPow2U64(n uint64) uint64 {
+	if n <= 1 {
+		return 1
+	}
+	if n&(n-1) == 0 {
+		return n
+	}
+	if bits.Len64(n) >= 64 {
+		return 1 << 63
+	}
+	return 1 << bits.Len64(n)
+}
+
+func bloomBitsForCount(liveCount uint64) uint64 {
+	n := liveCount
+	if n < minAutoBloomItems {
+		n = minAutoBloomItems
+	}
+	if n > MaxAutoBloomBits/bloomBitsPerItem {
+		return MaxAutoBloomBits
+	}
+	b := nextPow2U64(n * bloomBitsPerItem)
+	if b > MaxAutoBloomBits {
+		b = MaxAutoBloomBits
+	}
+	return b
+}
+
 func mix64(z uint64) uint64 {
 	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
 	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
 	return z ^ (z >> 31)
+}
+
+// segIDFilter tracks group hashes or queue IDs present in one coldlog segment.
+// Up to segFilterExactCap distinct IDs are stored exactly with zero false
+// positives before promoting in place to a compact 256-byte Bloom filter.
+type segIDFilter struct {
+	exact []uint64
+	bloom *[segFilterBloomWords]uint64
+}
+
+func (f *segIDFilter) Add(id uint64) {
+	if id == 0 {
+		return
+	}
+	if f.bloom != nil {
+		f.addBloom(id)
+		return
+	}
+	for _, existing := range f.exact {
+		if existing == id {
+			return
+		}
+	}
+	if len(f.exact) < segFilterExactCap {
+		f.exact = append(f.exact, id)
+		return
+	}
+	var b [segFilterBloomWords]uint64
+	f.bloom = &b
+	for _, existing := range f.exact {
+		f.addBloom(existing)
+	}
+	f.exact = nil
+	f.addBloom(id)
+}
+
+func (f *segIDFilter) MayContain(id uint64) bool {
+	if id == 0 {
+		return false
+	}
+	if f.bloom != nil {
+		h1 := mix64(id)
+		h2 := mix64(id ^ 0x9e3779b97f4a7c15)
+		for i := uint64(0); i < 4; i++ {
+			pos := (h1 + i*h2) & segFilterBloomMask
+			if f.bloom[pos>>6]&(uint64(1)<<(pos&63)) == 0 {
+				return false
+			}
+		}
+		return true
+	}
+	for _, existing := range f.exact {
+		if existing == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *segIDFilter) addBloom(id uint64) {
+	h1 := mix64(id)
+	h2 := mix64(id ^ 0x9e3779b97f4a7c15)
+	for i := uint64(0); i < 4; i++ {
+		pos := (h1 + i*h2) & segFilterBloomMask
+		f.bloom[pos>>6] |= uint64(1) << (pos & 63)
+	}
 }

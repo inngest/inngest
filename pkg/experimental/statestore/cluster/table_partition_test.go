@@ -1735,3 +1735,131 @@ func TestPartitionCommandErrorsDecodeValidationAndInvariants(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidCommand)
 	})
 }
+
+func TestTablePartitionQueueDefaultInit(t *testing.T) {
+	t.Run("default_queue_partition_count_zero_creates_movable_partitions", func(t *testing.T) {
+		tbl, err := NewTable().Apply(Command{
+			Type:                CmdInit,
+			Nodes:               partitionTestNodes(),
+			RF:                  2,
+			NumQueueShards:      4,
+			QueuePartitionCount: 0,
+		})
+		require.NoError(t, err)
+		require.NoError(t, tbl.ValidateInvariants())
+		require.Len(t, tbl.QueueShardIDs, 4)
+		require.Len(t, tbl.Partitions, 4)
+		require.False(t, tbl.QueueSlotPartitions.IsZero())
+
+		// Every queue shard owns exactly 1 movable logical partition.
+		for _, gid := range tbl.QueueShardIDs {
+			parts := tbl.PartitionsForGroup(gid)
+			require.Len(t, parts, 1)
+			require.Equal(t, ShardKindQueue, parts[0].Kind)
+			require.Equal(t, gid, parts[0].OwnerGroupID)
+			require.Equal(t, partition.OwnershipEpoch(1), parts[0].OwnershipEpoch)
+			require.True(t, parts[0].OwnerActivated)
+		}
+
+		// Every slot routes identically through RouteQueue and RouteQueuePartition.
+		for slot := range uint16(SlotCount) {
+			sr, ok := tbl.RouteQueue(slot)
+			require.True(t, ok)
+			pr, sr2, ok := tbl.RouteQueuePartition(slot)
+			require.True(t, ok)
+			require.Equal(t, sr.ShardID, sr2.ShardID)
+			require.Equal(t, pr.OwnerGroupID, sr.ShardID)
+			require.Equal(t, ShardKindQueue, pr.Kind)
+		}
+
+		// Verify a default-initialized queue partition can start a live migration.
+		g1, g2 := tbl.QueueShardIDs[0], tbl.QueueShardIDs[1]
+		pid := tbl.PartitionsForGroup(g1)[0].PartitionID
+		migrating, err := tbl.Apply(Command{
+			Type:                   CmdPartitionStartMigration,
+			PartitionID:            pid,
+			ExpectedOwnershipEpoch: 1,
+			TargetGroupID:          g2,
+		})
+		require.NoError(t, err)
+		require.NoError(t, migrating.ValidateInvariants())
+		row, ok := migrating.Partition(pid)
+		require.True(t, ok)
+		require.NotNil(t, row.Migration)
+		require.Equal(t, g1, row.Migration.SrcGroupID)
+		require.Equal(t, g2, row.Migration.TargetGroupID)
+	})
+
+	t.Run("coexists_with_kv_partitions_with_disjoint_ids", func(t *testing.T) {
+		tbl, err := NewTable().Apply(Command{
+			Type:                CmdInit,
+			Nodes:               partitionTestNodes(),
+			RF:                  2,
+			NumKVShards:         2,
+			KVPartitionCount:    8,
+			NumQueueShards:      3,
+			QueuePartitionCount: 0,
+		})
+		require.NoError(t, err)
+		require.NoError(t, tbl.ValidateInvariants())
+		require.Len(t, tbl.Partitions, 11)
+
+		var kvCount, qCount int
+		for _, p := range tbl.Partitions {
+			switch p.Kind {
+			case ShardKindKV:
+				kvCount++
+			case ShardKindQueue:
+				qCount++
+			}
+		}
+		require.Equal(t, 8, kvCount)
+		require.Equal(t, 3, qCount)
+	})
+
+	t.Run("add_shards_queue_with_zero_partition_count_initializes_partitions", func(t *testing.T) {
+		base, err := NewTable().Apply(Command{
+			Type:         CmdInit,
+			Nodes:        partitionTestNodes(),
+			RF:           2,
+			NumRunShards: 1,
+		})
+		require.NoError(t, err)
+		require.Empty(t, base.Partitions)
+		require.True(t, base.QueueSlotPartitions.IsZero())
+
+		withQueue, err := base.Apply(Command{
+			Type:                CmdAddShards,
+			Count:               2,
+			ShardKind:           ShardKindQueue,
+			QueuePartitionCount: 0,
+		})
+		require.NoError(t, err)
+		require.NoError(t, withQueue.ValidateInvariants())
+		require.Len(t, withQueue.QueueShardIDs, 2)
+		require.Len(t, withQueue.Partitions, 2)
+		require.False(t, withQueue.QueueSlotPartitions.IsZero())
+	})
+
+	t.Run("invalid_queue_partition_counts_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			req  int
+		}{
+			{name: "negative", req: -1},
+			{name: "below_shard_count", req: 2},
+			{name: "above_slot_count", req: SlotCount + 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := NewTable().Apply(Command{
+					Type:                CmdInit,
+					Nodes:               partitionTestNodes(),
+					RF:                  2,
+					NumQueueShards:      4,
+					QueuePartitionCount: tc.req,
+				})
+				require.ErrorIs(t, err, ErrInvalidCommand)
+			})
+		}
+	})
+}

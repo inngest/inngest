@@ -870,3 +870,606 @@ func TestIndexedAckConcurrentDeleteRollbackAndRelocate(t *testing.T) {
 		}
 	})
 }
+
+type countingIterBackend struct {
+	IndexBackend
+	mu     sync.Mutex
+	seeks  int
+	nexts  int
+	last   []byte
+	nonAsc bool
+}
+
+func (b *countingIterBackend) NewIter(lo, hi []byte) (IndexIter, error) {
+	it, err := b.IndexBackend.NewIter(lo, hi)
+	if err != nil {
+		return nil, err
+	}
+	return &countingIter{IndexIter: it, parent: b}, nil
+}
+
+func (b *countingIterBackend) counts() (seeks, nexts int, nonAsc bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.seeks, b.nexts, b.nonAsc
+}
+
+func (b *countingIterBackend) reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.seeks = 0
+	b.nexts = 0
+	b.last = nil
+	b.nonAsc = false
+}
+
+type countingIter struct {
+	IndexIter
+	parent *countingIterBackend
+}
+
+func (it *countingIter) SeekGE(key []byte) bool {
+	it.parent.mu.Lock()
+	it.parent.seeks++
+	if it.parent.last != nil && bytes.Compare(key, it.parent.last) <= 0 {
+		it.parent.nonAsc = true
+	}
+	it.parent.last = append(it.parent.last[:0], key...)
+	it.parent.mu.Unlock()
+	return it.IndexIter.SeekGE(key)
+}
+
+func (it *countingIter) Next() bool {
+	it.parent.mu.Lock()
+	it.parent.nexts++
+	it.parent.mu.Unlock()
+	ok := it.IndexIter.Next()
+	if ok {
+		k := it.IndexIter.LogicalKey()
+		it.parent.mu.Lock()
+		it.parent.last = append(it.parent.last[:0], k...)
+		it.parent.mu.Unlock()
+	}
+	return ok
+}
+
+func TestTryDeleteIndexedBatchOrderedPass(t *testing.T) {
+	t.Run("unsorted_multi_queue_multi_atms", func(t *testing.T) {
+		for _, usePebble := range []bool{true, false} {
+			name := "mem"
+			if usePebble {
+				name = "pebble"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				h := newTestHarness(t, usePebble, 1<<20, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
+					c.DisableAutoSSTFlush = true
+				})
+				defer h.close()
+
+				// Seed items across 3 queues and negative/positive AtMS values,
+				// keeping extra survivor items so both decrement and delete
+				// eligibility transitions are exercised.
+				type seedSpec struct {
+					q     uint64
+					atMS  int64
+					seq   uint64
+					group uint64
+					ack   bool
+				}
+				specs := []seedSpec{
+					{q: 3, atMS: 500, seq: 1, group: 11, ack: true},
+					{q: 1, atMS: -100, seq: 2, group: 12, ack: true},
+					{q: 2, atMS: 200, seq: 3, group: 13, ack: true},
+					{q: 1, atMS: 200, seq: 4, group: 12, ack: true},
+					{q: 3, atMS: -100, seq: 5, group: 11, ack: true},
+					{q: 2, atMS: 500, seq: 6, group: 13, ack: true},
+					{q: 1, atMS: -100, seq: 7, group: 12, ack: true},
+					// Survivors sharing eligibility buckets with acked items.
+					{q: 1, atMS: -100, seq: 8, group: 12, ack: false},
+					{q: 2, atMS: 500, seq: 9, group: 13, ack: false},
+				}
+				var ackBatch []ColdItem
+				for _, sp := range specs {
+					key := makeTestItemKey(sp.seq)
+					if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+						QueueID: sp.q, AtMS: sp.atMS, ItemKey: key,
+						EnqueueSeq: sp.seq, WALSeq: sp.seq, GroupIDHash: sp.group,
+						EncodedLen: 128, Payload: makePayload(sp.seq, 128),
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if sp.ack {
+						ackBatch = append(ackBatch, ColdItem{
+							QueueID: sp.q, AtMS: sp.atMS, ItemKey: key, EnqueueSeq: sp.seq,
+						})
+					}
+				}
+				if err := h.store.FlushAndSeal(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.store.FlushPendingSST(ctx); err != nil {
+					t.Fatal(err)
+				}
+
+				var counter *countingIterBackend
+				if usePebble {
+					counter = &countingIterBackend{IndexBackend: h.store.index}
+					h.store.index = counter
+				}
+
+				tombstoneCalled := false
+				ok, err := h.store.TryDeleteIndexedBatch(ctx, ackBatch, 100, func(IndexWriter) error {
+					tombstoneCalled = true
+					return nil
+				})
+				if err != nil || !ok || !tombstoneCalled {
+					t.Fatalf("TryDeleteIndexedBatch = (%v, %v), tombstoneCalled=%v", ok, err, tombstoneCalled)
+				}
+				if counter != nil {
+					seeks, _, nonAsc := counter.counts()
+					if nonAsc {
+						t.Fatal("iterator SeekGE keys were not strictly ascending")
+					}
+					if seeks == 0 {
+						t.Fatal("expected iterator to be used on Pebble backend")
+					}
+				}
+
+				// Acked items are gone; survivors remain intact.
+				for _, sp := range specs {
+					_, found, err := h.store.LookupExactItem(ctx, sp.q, makeTestItemKey(sp.seq), sp.seq)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if sp.ack && found {
+						t.Fatalf("acked item seq=%d still present", sp.seq)
+					}
+					if !sp.ack && !found {
+						t.Fatalf("survivor item seq=%d missing", sp.seq)
+					}
+				}
+
+				// Eligibility should contain only the two survivor buckets with count=1.
+				eligs, err := h.store.ScanDueEligibility(ctx, 1000, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(eligs) != 2 {
+					t.Fatalf("expected 2 remaining eligibility entries, got %+v", eligs)
+				}
+				if eligs[0].AtMS != -100 || eligs[0].QueueID != 1 || eligs[0].Count != 1 {
+					t.Fatalf("unexpected eligibility[0]: %+v", eligs[0])
+				}
+				if eligs[1].AtMS != 500 || eligs[1].QueueID != 2 || eligs[1].Count != 1 {
+					t.Fatalf("unexpected eligibility[1]: %+v", eligs[1])
+				}
+
+				// Verify manifest and DB counts reflect 2 remaining survivors.
+				segID := h.clog.ListSegments()[0].SegmentID
+				man, hasMan := h.store.SegmentManifest(segID)
+				if !hasMan || man.LiveCount != 2 || man.DeadCount != 7 || man.LiveBytes != 256 {
+					t.Fatalf("manifest = %+v (ok=%v), want LiveCount=2 DeadCount=7 LiveBytes=256", man, hasMan)
+				}
+				h.store.metaMu.Lock()
+				q1, q2, q3 := h.store.dbQueueCount[1], h.store.dbQueueCount[2], h.store.dbQueueCount[3]
+				g11, g12, g13 := h.store.dbGroupCount[11], h.store.dbGroupCount[12], h.store.dbGroupCount[13]
+				b1, b2, b3 := h.store.queueBacklogBytes[1], h.store.queueBacklogBytes[2], h.store.queueBacklogBytes[3]
+				h.store.metaMu.Unlock()
+				if q1 != 1 || q2 != 1 || q3 != 0 || g11 != 0 || g12 != 1 || g13 != 1 || b1 != 128 || b2 != 128 || b3 != 0 {
+					t.Fatalf("counts mismatch: q=(%d,%d,%d) g=(%d,%d,%d) backlog=(%d,%d,%d)", q1, q2, q3, g11, g12, g13, b1, b2, b3)
+				}
+			})
+		}
+	})
+
+	t.Run("intervening_keys_exceeding_maxNextSteps_falls_back_to_SeekGE", func(t *testing.T) {
+		ctx := context.Background()
+		h := newTestHarness(t, true, 1<<20, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
+			c.DisableAutoSSTFlush = true
+		})
+		defer h.close()
+
+		// Insert 30 ordered items in one queue/AtMS so item 1 and item 25 have
+		// 23 (> maxNextSteps=8) intervening keys between them in both 0x79 and 0x7B.
+		const total = 30
+		for seq := uint64(1); seq <= total; seq++ {
+			key := makeOrderedItemKey(0, seq)
+			if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+				QueueID: 1, AtMS: 1000, ItemKey: key,
+				EnqueueSeq: seq, WALSeq: seq, EncodedLen: 128, Payload: makePayload(seq, 128),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := h.store.FlushAndSeal(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.store.FlushPendingSST(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		counter := &countingIterBackend{IndexBackend: h.store.index}
+		h.store.index = counter
+
+		ackBatch := []ColdItem{
+			{QueueID: 1, AtMS: 1000, ItemKey: makeOrderedItemKey(0, 1), EnqueueSeq: 1},
+			{QueueID: 1, AtMS: 1000, ItemKey: makeOrderedItemKey(0, 25), EnqueueSeq: 25},
+		}
+		ok, err := h.store.TryDeleteIndexedBatch(ctx, ackBatch, 200, nil)
+		if err != nil || !ok {
+			t.Fatalf("TryDeleteIndexedBatch = (%v, %v), want (true, nil)", ok, err)
+		}
+		seeks, nexts, nonAsc := counter.counts()
+		if nonAsc {
+			t.Fatal("SeekGE keys were not strictly ascending")
+		}
+		// Pass 1: initial SeekGE(order 1), 8 Nexts + SeekGE(order 25).
+		// Pass 2: 5 remaining order keys + 1 Next lands on 0x7A (0 seeks).
+		// Pass 3: 1 Next lands on exact 1, then 8 Nexts + SeekGE(exact 25).
+		// Total: 3 seeks (initial + 2 fallbacks) and 23 Nexts.
+		if seeks != 3 || nexts != 23 {
+			t.Fatalf("expected 3 seeks and 23 nexts (2 SeekGE fallbacks), got seeks=%d nexts=%d", seeks, nexts)
+		}
+
+		// Intervening keys 2..24 and 26..30 must remain intact.
+		for seq := uint64(1); seq <= total; seq++ {
+			_, found, err := h.store.LookupExactItem(ctx, 1, makeOrderedItemKey(0, seq), seq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := seq != 1 && seq != 25
+			if found != want {
+				t.Fatalf("seq=%d found=%v want=%v", seq, found, want)
+			}
+		}
+		eligs, err := h.store.ScanDueEligibility(ctx, 1000, 10)
+		if err != nil || len(eligs) != 1 || eligs[0].Count != total-2 {
+			t.Fatalf("eligibility = %+v err=%v, want count=%d", eligs, err, total-2)
+		}
+	})
+
+	t.Run("missing_key_overshoot_returns_false_with_zero_partial_writes", func(t *testing.T) {
+		ctx := context.Background()
+		h := newTestHarness(t, true, 1<<20, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
+			c.DisableAutoSSTFlush = true
+		})
+		defer h.close()
+
+		// Seed keys 1, 2, 4, 5 (key 3 is absent so Next() from key 2 lands on key 4 > key 3).
+		present := []uint64{1, 2, 4, 5}
+		for _, seq := range present {
+			if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+				QueueID: 1, AtMS: 1000, ItemKey: makeOrderedItemKey(0, seq),
+				EnqueueSeq: seq, WALSeq: seq, GroupIDHash: 77,
+				EncodedLen: 128, Payload: makePayload(seq, 128),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := h.store.FlushAndSeal(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.store.FlushPendingSST(ctx); err != nil {
+			t.Fatal(err)
+		}
+		segID := h.clog.ListSegments()[0].SegmentID
+		manBefore, _ := h.store.SegmentManifest(segID)
+
+		counter := &countingIterBackend{IndexBackend: h.store.index}
+		h.store.index = counter
+
+		batch := []ColdItem{
+			{QueueID: 1, AtMS: 1000, ItemKey: makeOrderedItemKey(0, 1), EnqueueSeq: 1},
+			{QueueID: 1, AtMS: 1000, ItemKey: makeOrderedItemKey(0, 2), EnqueueSeq: 2},
+			{QueueID: 1, AtMS: 1000, ItemKey: makeOrderedItemKey(0, 3), EnqueueSeq: 3}, // missing
+			{QueueID: 1, AtMS: 1000, ItemKey: makeOrderedItemKey(0, 4), EnqueueSeq: 4},
+		}
+		ok, err := h.store.TryDeleteIndexedBatch(ctx, batch, 300, func(IndexWriter) error {
+			t.Fatal("tombstones callback must not run when a key is missing")
+			return nil
+		})
+		if err != nil || ok {
+			t.Fatalf("TryDeleteIndexedBatch = (%v, %v), want (false, nil)", ok, err)
+		}
+		seeks, nexts, nonAsc := counter.counts()
+		if nonAsc {
+			t.Fatal("SeekGE keys were not strictly ascending")
+		}
+		// Only 1 initial SeekGE for key 1, then Next() to key 2, then Next() overshoots to key 4 (> key 3) with zero extra SeekGE.
+		if seeks != 1 || nexts != 2 {
+			t.Fatalf("expected 1 SeekGE and 2 Nexts on overshoot, got seeks=%d nexts=%d", seeks, nexts)
+		}
+
+		// Verify zero partial writes across 0x79, 0x7A, 0x7B, manifest, and counters.
+		orderItems, err := h.store.ScanDueOrder(ctx, 1, 1000, 10)
+		if err != nil || len(orderItems) != len(present) {
+			t.Fatalf("order items after rejected batch = %d err=%v, want %d", len(orderItems), err, len(present))
+		}
+		for _, seq := range present {
+			if _, found, err := h.store.LookupExactItem(ctx, 1, makeOrderedItemKey(0, seq), seq); err != nil || !found {
+				t.Fatalf("present item seq=%d lost after rejected batch: found=%v err=%v", seq, found, err)
+			}
+		}
+		eligs, err := h.store.ScanDueEligibility(ctx, 1000, 10)
+		if err != nil || len(eligs) != 1 || eligs[0].Count != uint32(len(present)) {
+			t.Fatalf("eligibility changed after rejected batch: %+v err=%v", eligs, err)
+		}
+		manAfter, _ := h.store.SegmentManifest(segID)
+		if manAfter != manBefore {
+			t.Fatalf("manifest changed after rejected batch: got %+v want %+v", manAfter, manBefore)
+		}
+	})
+
+	t.Run("cross_queue_duplicate_item_key_rejected", func(t *testing.T) {
+		ctx := context.Background()
+		h := newTestHarness(t, true, 1<<20, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
+			c.DisableAutoSSTFlush = true
+		})
+		defer h.close()
+
+		dupKey := makeTestItemKey(42)
+		otherKey := makeTestItemKey(99)
+		entries := []SpillEntry{
+			{QueueID: 1, AtMS: 100, ItemKey: dupKey, EnqueueSeq: 1, WALSeq: 1, EncodedLen: 128, Payload: makePayload(1, 128)},
+			{QueueID: 2, AtMS: 200, ItemKey: dupKey, EnqueueSeq: 2, WALSeq: 2, EncodedLen: 128, Payload: makePayload(2, 128)},
+			{QueueID: 3, AtMS: 300, ItemKey: otherKey, EnqueueSeq: 3, WALSeq: 3, EncodedLen: 128, Payload: makePayload(3, 128)},
+		}
+		for _, e := range entries {
+			if _, err := h.store.PutDirectCold(ctx, e); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := h.store.FlushAndSeal(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.store.FlushPendingSST(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Test both non-adjacent and adjacent cross-queue duplicate ItemKeys.
+		batches := [][]ColdItem{
+			{
+				{QueueID: 1, AtMS: 100, ItemKey: dupKey, EnqueueSeq: 1},
+				{QueueID: 3, AtMS: 300, ItemKey: otherKey, EnqueueSeq: 3},
+				{QueueID: 2, AtMS: 200, ItemKey: dupKey, EnqueueSeq: 2},
+			},
+			{
+				{QueueID: 1, AtMS: 100, ItemKey: dupKey, EnqueueSeq: 1},
+				{QueueID: 2, AtMS: 200, ItemKey: dupKey, EnqueueSeq: 2},
+			},
+		}
+		for i, batch := range batches {
+			ok, err := h.store.TryDeleteIndexedBatch(ctx, batch, 400+uint64(i), func(IndexWriter) error {
+				t.Fatal("tombstones callback must not run on duplicate ItemKey")
+				return nil
+			})
+			if err != nil || ok {
+				t.Fatalf("case %d: TryDeleteIndexedBatch = (%v, %v), want (false, nil)", i, ok, err)
+			}
+		}
+
+		// All 3 items must remain indexed.
+		for _, e := range entries {
+			if _, found, err := h.store.LookupExactItem(ctx, e.QueueID, e.ItemKey, e.EnqueueSeq); err != nil || !found {
+				t.Fatalf("item q=%d seq=%d lost: found=%v err=%v", e.QueueID, e.EnqueueSeq, found, err)
+			}
+		}
+	})
+
+	t.Run("batch_exceeding_stack_cap_heap_fallback", func(t *testing.T) {
+		ctx := context.Background()
+		h := newTestHarness(t, true, 1<<20, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
+			c.DisableAutoSSTFlush = true
+		})
+		defer h.close()
+
+		const total = ackStackCap + 12
+		batch := make([]ColdItem, 0, total)
+		for seq := uint64(1); seq <= total; seq++ {
+			q := 1 + (seq % 3)
+			at := int64(1000 + (seq%4)*10)
+			key := makeTestItemKey(seq)
+			if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+				QueueID: q, AtMS: at, ItemKey: key,
+				EnqueueSeq: seq, WALSeq: seq, EncodedLen: 128, Payload: makePayload(seq, 128),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			batch = append(batch, ColdItem{QueueID: q, AtMS: at, ItemKey: key, EnqueueSeq: seq})
+		}
+		if err := h.store.FlushAndSeal(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.store.FlushPendingSST(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		ok, err := h.store.TryDeleteIndexedBatch(ctx, batch, 500, nil)
+		if err != nil || !ok {
+			t.Fatalf("TryDeleteIndexedBatch(%d items) = (%v, %v), want (true, nil)", total, ok, err)
+		}
+		eligs, err := h.store.ScanDueEligibility(ctx, 2000, 100)
+		if err != nil || len(eligs) != 0 {
+			t.Fatalf("expected all eligibility entries drained, got %+v err=%v", eligs, err)
+		}
+	})
+}
+
+func TestSeekForwardEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, true, 1<<20, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
+		c.DisableAutoSSTFlush = true
+	})
+	defer h.close()
+
+	for _, seq := range []uint64{1, 3, 20} {
+		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+			QueueID: 1, AtMS: 100, ItemKey: makeOrderedItemKey(0, seq),
+			EnqueueSeq: seq, WALSeq: seq, EncodedLen: 64, Payload: makePayload(seq, 64),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	counter := &countingIterBackend{IndexBackend: h.store.index}
+	it, err := counter.NewIter([]byte{FamilyOrder}, []byte{FamilyExactItem + 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = it.Close() }()
+
+	positioned := false
+	var kbuf [OrderKeyLen]byte
+
+	// Initial SeekGE hits seq=1.
+	if _, err := seekForward(it, &positioned, EncodeOrderKey(&kbuf, 1, 100, makeOrderedItemKey(0, 1))); err != nil {
+		t.Fatalf("seekForward(1): %v", err)
+	}
+	// Exact hit when already positioned on target (cmp == 0): zero SeekGE, zero Next.
+	counter.reset()
+	if _, err := seekForward(it, &positioned, EncodeOrderKey(&kbuf, 1, 100, makeOrderedItemKey(0, 1))); err != nil {
+		t.Fatalf("seekForward(1 repeat): %v", err)
+	}
+	if seeks, nexts, _ := counter.counts(); seeks != 0 || nexts != 0 {
+		t.Fatalf("cmp==0 expected 0 seeks, 0 nexts; got seeks=%d nexts=%d", seeks, nexts)
+	}
+
+	// Next() steps to seq=3, overshooting missing seq=2 (returns errNotIndexed, positioned stays on seq=3).
+	counter.reset()
+	if _, err := seekForward(it, &positioned, EncodeOrderKey(&kbuf, 1, 100, makeOrderedItemKey(0, 2))); !errors.Is(err, errNotIndexed) {
+		t.Fatalf("seekForward(2) = %v, want errNotIndexed", err)
+	}
+	if seeks, nexts, _ := counter.counts(); seeks != 0 || nexts != 1 {
+		t.Fatalf("overshoot expected 0 seeks, 1 next; got seeks=%d nexts=%d", seeks, nexts)
+	}
+
+	// Asking for seq=2 again while already at seq=3 hits cmp > 0 immediately (0 seeks, 0 nexts).
+	counter.reset()
+	if _, err := seekForward(it, &positioned, EncodeOrderKey(&kbuf, 1, 100, makeOrderedItemKey(0, 2))); !errors.Is(err, errNotIndexed) {
+		t.Fatalf("seekForward(2 cmp>0) = %v, want errNotIndexed", err)
+	}
+	if seeks, nexts, _ := counter.counts(); seeks != 0 || nexts != 0 {
+		t.Fatalf("cmp>0 expected 0 seeks, 0 nexts; got seeks=%d nexts=%d", seeks, nexts)
+	}
+
+	// Asking for seq=3 hits cmp == 0 directly with 0 seeks, 0 nexts.
+	counter.reset()
+	if _, err := seekForward(it, &positioned, EncodeOrderKey(&kbuf, 1, 100, makeOrderedItemKey(0, 3))); err != nil {
+		t.Fatalf("seekForward(3): %v", err)
+	}
+	if seeks, nexts, _ := counter.counts(); seeks != 0 || nexts != 0 {
+		t.Fatalf("seq=3 hit expected 0 seeks, 0 nexts; got seeks=%d nexts=%d", seeks, nexts)
+	}
+}
+
+func BenchmarkTryDeleteIndexedBatch32(b *testing.B) {
+	const (
+		batchSize   = 32
+		poolBatches = 64
+		poolItems   = batchSize * poolBatches
+	)
+	for _, tc := range []struct {
+		name       string
+		multiQueue bool
+	}{
+		{name: "same_queue_same_atms", multiQueue: false},
+		{name: "multi_queue_unsorted", multiQueue: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := context.Background()
+			h := newBenchHarness(b)
+			defer h.close()
+
+			var nextSeq uint64 = 1
+			var walSeq uint64 = 100_000_000
+			var batches [][]ColdItem
+
+			refill := func() {
+				batches = batches[:0]
+				if !tc.multiQueue {
+					const qID uint64 = 1
+					atMS := int64(1000 + nextSeq)
+					for range poolItems {
+						seq := nextSeq
+						nextSeq++
+						key := makeOrderedItemKey(0, seq)
+						if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+							QueueID: qID, AtMS: atMS, ItemKey: key,
+							EnqueueSeq: seq, WALSeq: seq, EncodedLen: 128, Payload: makePayload(seq, 128),
+						}); err != nil {
+							b.Fatalf("PutDirectCold: %v", err)
+						}
+					}
+					if err := h.store.FlushAndSync(ctx); err != nil {
+						b.Fatalf("FlushAndSync: %v", err)
+					}
+					if _, err := h.store.FlushPendingSST(ctx); err != nil {
+						b.Fatalf("FlushPendingSST: %v", err)
+					}
+					scanned, err := h.store.ScanDueOrder(ctx, qID, atMS, poolItems)
+					if err != nil || len(scanned) != poolItems {
+						b.Fatalf("ScanDueOrder got %d err=%v", len(scanned), err)
+					}
+					for start := 0; start < len(scanned); start += batchSize {
+						batches = append(batches, scanned[start:start+batchSize])
+					}
+					return
+				}
+
+				// Multi-queue, multi-AtMS unsorted batches.
+				const queues = 4
+				baseAt := int64(1000 + nextSeq)
+				all := make([]ColdItem, 0, poolItems)
+				for i := range poolItems {
+					seq := nextSeq
+					nextSeq++
+					q := 1 + uint64(i%queues)
+					atMS := baseAt + int64((i/queues)%4)*10
+					key := makeTestItemKey(seq)
+					if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+						QueueID: q, AtMS: atMS, ItemKey: key,
+						EnqueueSeq: seq, WALSeq: seq, EncodedLen: 128, Payload: makePayload(seq, 128),
+					}); err != nil {
+						b.Fatalf("PutDirectCold: %v", err)
+					}
+					all = append(all, ColdItem{QueueID: q, AtMS: atMS, ItemKey: key, EnqueueSeq: seq})
+				}
+				if err := h.store.FlushAndSync(ctx); err != nil {
+					b.Fatalf("FlushAndSync: %v", err)
+				}
+				if _, err := h.store.FlushPendingSST(ctx); err != nil {
+					b.Fatalf("FlushPendingSST: %v", err)
+				}
+				for start := 0; start < len(all); start += batchSize {
+					batches = append(batches, all[start:start+batchSize])
+				}
+			}
+
+			refill()
+			idx := 0
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if idx >= len(batches) {
+					b.StopTimer()
+					refill()
+					idx = 0
+					b.StartTimer()
+				}
+				walSeq++
+				ok, err := h.store.TryDeleteIndexedBatch(ctx, batches[idx], walSeq, nil)
+				if err != nil || !ok {
+					b.Fatalf("TryDeleteIndexedBatch = (%v, %v)", ok, err)
+				}
+				idx++
+			}
+		})
+	}
+}

@@ -300,9 +300,25 @@ func TestDuplicateColdEnqueueRetryParityPrimaryAndFollowers(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC))
 
-	pri := newTestReplica(t, 711, clk, 71, 1, RolePrimary, nil)
+	var walEnvs []partition.MutationEnvelope
 	f1 := newTestReplica(t, 712, clk, 71, 1, RoleFollower, nil)
 	f2 := newTestReplica(t, 713, clk, 71, 1, RoleFollower, nil)
+	pri := newTestReplica(t, 711, clk, 71, 1, RolePrimary, func(c *Config) {
+		c.OnEnvelope = func(env partition.MutationEnvelope) error {
+			walEnvs = append(walEnvs, env)
+			for _, flw := range []*testReplica{f1, f2} {
+				flw.fsSpy.trackFollower.Store(true)
+				flw.idxSpy.trackFollower.Store(true)
+				err := flw.part.ApplyEnvelope(ctx, env)
+				flw.idxSpy.trackFollower.Store(false)
+				flw.fsSpy.trackFollower.Store(false)
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	})
 
 	ptr := makePtr(2, 20, 200)
 	now := clk.NowMS()
@@ -314,32 +330,38 @@ func TestDuplicateColdEnqueueRetryParityPrimaryAndFollowers(t *testing.T) {
 		AtMS:    now + 120_000,
 		Payload: bytes.Repeat([]byte("COLD-RETRY"), 16),
 	}
-	ik := queue.HashItemID(req.ItemID)
-	op1 := makeEnqueueWALOp(req, ik, now)
-	op2 := makeEnqueueWALOp(req, ik, now)
 
-	// Apply identical direct-to-cold OpEnqueue twice at consecutive WAL seqs,
-	// simulating a commit-timeout client retry that committed twice in WAL.
-	env1, err := EncodeEnvelope(71, 1, 1, []WALOp{op1})
-	if err != nil {
-		t.Fatalf("EncodeEnvelope 1: %v", err)
+	// Enqueue direct-to-cold via Primary, then submit a commit-timeout client
+	// retry (rejected by Primary prevalidation before WAL append) and replay
+	// the committed envelope idempotently across Primary and Followers.
+	if _, err := pri.part.Enqueue(ctx, req); err != nil {
+		t.Fatalf("initial Enqueue: %v", err)
 	}
-	env1.GroupLSN = 10
-	env2, err := EncodeEnvelope(71, 1, 2, []WALOp{op2})
-	if err != nil {
-		t.Fatalf("EncodeEnvelope 2: %v", err)
+	if _, err := pri.part.Enqueue(ctx, req); !errors.Is(err, queue.ErrDuplicateItem) {
+		t.Fatalf("duplicate retry Enqueue err = %v, want ErrDuplicateItem", err)
 	}
-	env2.GroupLSN = 11
-
-	for _, env := range []partition.MutationEnvelope{env1, env2} {
+	for _, env := range walEnvs {
 		if err := pri.part.ApplyEnvelope(ctx, env); err != nil {
-			t.Fatalf("pri ApplyEnvelope(%d): %v", env.FirstSeq, err)
+			t.Fatalf("pri idempotent ApplyEnvelope(%d): %v", env.FirstSeq, err)
 		}
-		if err := f1.part.ApplyEnvelope(ctx, env); err != nil {
-			t.Fatalf("f1 ApplyEnvelope(%d): %v", env.FirstSeq, err)
+		for _, flw := range []*testReplica{f1, f2} {
+			flw.fsSpy.trackFollower.Store(true)
+			flw.idxSpy.trackFollower.Store(true)
+			err := flw.part.ApplyEnvelope(ctx, env)
+			flw.idxSpy.trackFollower.Store(false)
+			flw.fsSpy.trackFollower.Store(false)
+			if err != nil {
+				t.Fatalf("follower idempotent ApplyEnvelope(%d): %v", env.FirstSeq, err)
+			}
 		}
-		if err := f2.part.ApplyEnvelope(ctx, env); err != nil {
-			t.Fatalf("f2 ApplyEnvelope(%d): %v", env.FirstSeq, err)
+	}
+
+	for name, flw := range map[string]*testReplica{"f1": f1, "f2": f2} {
+		if flw.part.FollowerColdPayloadReads() != 0 || flw.part.FollowerExactIndexProbes() != 0 ||
+			flw.fsSpy.segPreads.Load() != 0 || flw.idxSpy.exactProbes.Load() != 0 {
+			t.Fatalf("%s violated zero-hydration on duplicate retry: reads=%d probes=%d fs=%d idx=%d",
+				name, flw.part.FollowerColdPayloadReads(), flw.part.FollowerExactIndexProbes(),
+				flw.fsSpy.segPreads.Load(), flw.idxSpy.exactProbes.Load())
 		}
 	}
 
@@ -1567,11 +1589,19 @@ func TestBulkCancelCrossGroupDuplicateParityInsideAndOutsideWindow(t *testing.T)
 			if insideWindow {
 				partID = 88
 			}
-			pri := newTestReplica(t, int64(800+partID), clk, partID, 1, RolePrimary, nil)
 			flw := newTestReplica(t, int64(900+partID), clk, partID, 1, RoleFollower, nil)
+			pri := newTestReplica(t, int64(800+partID), clk, partID, 1, RolePrimary, func(c *Config) {
+				c.OnEnvelope = func(env partition.MutationEnvelope) error {
+					flw.fsSpy.trackFollower.Store(true)
+					flw.idxSpy.trackFollower.Store(true)
+					err := flw.part.ApplyEnvelope(ctx, env)
+					flw.idxSpy.trackFollower.Store(false)
+					flw.fsSpy.trackFollower.Store(false)
+					return err
+				}
+			})
 			ptr := makePtr(9, 90, uint64(partID))
 			itemID := []byte("cross-group-bulk-item")
-			key := queue.HashItemID(itemID)
 
 			// G1 ULID timestamp is either inside or outside the BulkCancel window.
 			g1TS := now - 3_600_000 // 1h before window [now, now+1_200_000]
@@ -1581,33 +1611,24 @@ func TestBulkCancelCrossGroupDuplicateParityInsideAndOutsideWindow(t *testing.T)
 			g1 := makeGroupID(g1TS, 1)
 			g2 := makeGroupID(now+2_000_000, 2)
 
-			e1, err := EncodeEnvelope(partID, 1, 1, []WALOp{makeEnqueueWALOp(queue.EnqueueReq{
+			if _, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
 				Pointer: ptr, ItemID: itemID, GroupID: g1, AtMS: now + 600_000, Payload: []byte("v1"),
-			}, key, now)})
-			if err != nil {
-				t.Fatalf("EncodeEnvelope 1: %v", err)
+			}); err != nil {
+				t.Fatalf("Enqueue g1: %v", err)
 			}
-			e2, err := EncodeEnvelope(partID, 1, 2, []WALOp{{
-				Kind: OpBulkCancel, ScopeID: ptr.Scope.L4,
-				StartMS: now, EndMS: now + 1_200_000, NowMS: now,
-			}})
-			if err != nil {
-				t.Fatalf("EncodeEnvelope 2: %v", err)
+			if err := pri.part.BulkCancel(ctx, queue.BulkCancelReq{
+				GroupScope: ptr.Scope.L4, StartMS: now, EndMS: now + 1_200_000,
+			}); err != nil {
+				t.Fatalf("BulkCancel: %v", err)
 			}
-			e3, err := EncodeEnvelope(partID, 1, 3, []WALOp{makeEnqueueWALOp(queue.EnqueueReq{
+			_, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
 				Pointer: ptr, ItemID: itemID, GroupID: g2, AtMS: now + 900_000, Payload: []byte("v2"),
-			}, key, now)})
-			if err != nil {
-				t.Fatalf("EncodeEnvelope 3: %v", err)
+			})
+			if insideWindow && err != nil {
+				t.Fatalf("Enqueue g2 (insideWindow=true) err = %v, want nil", err)
 			}
-
-			for i, env := range []partition.MutationEnvelope{e1, e2, e3} {
-				if err := pri.part.ApplyEnvelope(ctx, env); err != nil {
-					t.Fatalf("primary apply %d: %v", i+1, err)
-				}
-				if err := flw.part.ApplyEnvelope(ctx, env); err != nil {
-					t.Fatalf("follower apply %d: %v", i+1, err)
-				}
+			if !insideWindow && !errors.Is(err, queue.ErrDuplicateItem) {
+				t.Fatalf("Enqueue g2 (insideWindow=false) err = %v, want ErrDuplicateItem", err)
 			}
 
 			wantCold := int64(1)
@@ -1619,11 +1640,13 @@ func TestBulkCancelCrossGroupDuplicateParityInsideAndOutsideWindow(t *testing.T)
 				t.Fatalf("Primary/Follower ColdItems mismatch (insideWindow=%v): primary=%d follower=%d want=%d",
 					insideWindow, stP.ColdItems, stF.ColdItems, wantCold)
 			}
-			if flw.part.FollowerExactIndexProbes() != 0 {
-				t.Fatalf("FollowerExactIndexProbes = %d, want 0", flw.part.FollowerExactIndexProbes())
+			if flw.part.FollowerExactIndexProbes() != 0 || flw.idxSpy.exactProbes.Load() != 0 {
+				t.Fatalf("FollowerExactIndexProbes=%d idxSpy=%d, want 0",
+					flw.part.FollowerExactIndexProbes(), flw.idxSpy.exactProbes.Load())
 			}
-			if flw.part.FollowerColdPayloadReads() != 0 {
-				t.Fatalf("FollowerColdPayloadReads = %d, want 0", flw.part.FollowerColdPayloadReads())
+			if flw.part.FollowerColdPayloadReads() != 0 || flw.fsSpy.segPreads.Load() != 0 {
+				t.Fatalf("FollowerColdPayloadReads=%d fsSpy=%d, want 0",
+					flw.part.FollowerColdPayloadReads(), flw.fsSpy.segPreads.Load())
 			}
 		})
 	}

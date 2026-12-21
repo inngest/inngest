@@ -248,14 +248,23 @@ func getPartTailBatches(r *binReader) ([]PartTailBatch, error) {
 // --- 192 / 193: PartSnapReadReq / PartSnapReadResp ---
 
 // EncodePartSnapReadReq encodes m into compact binary wire form.
+// CloseOnly is encoded as a single trailing 0x01 byte only when true so
+// CloseOnly == false remains byte-for-byte compatible with legacy frames.
 func EncodePartSnapReadReq(m PartSnapReadReq) []byte {
-	w := newBinWriter(36 + len(m.Cursor))
+	size := 36 + len(m.Cursor)
+	if m.CloseOnly {
+		size++
+	}
+	w := newBinWriter(size)
 	w.putUint32(m.GroupID)
 	w.putUint64(uint64(m.PartitionID))
 	w.putUint64(uint64(m.OwnershipEpoch))
 	w.putUint64(m.SnapID)
 	putBoundedBytes(&w, m.Cursor, MaxPartCursorBytes, "snap_read.cursor")
 	w.putUint32(m.MaxBytes)
+	if m.CloseOnly {
+		w.putUint8(1)
+	}
 	return w.buf
 }
 
@@ -285,6 +294,16 @@ func DecodePartSnapReadReq(b []byte) (PartSnapReadReq, error) {
 	}
 	if m.MaxBytes, err = r.getUint32(); err != nil {
 		return m, err
+	}
+	if r.remaining() > 0 {
+		flag, err := r.getUint8()
+		if err != nil {
+			return m, err
+		}
+		if flag != 1 {
+			return m, fmt.Errorf("%w: invalid snap_read close_only flag %d", ErrInvalidMessage, flag)
+		}
+		m.CloseOnly = true
 	}
 	if err := r.checkExact(); err != nil {
 		return m, err

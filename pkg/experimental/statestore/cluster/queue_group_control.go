@@ -913,6 +913,16 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 				p.retired.Store(true)
 				p.signalWake()
 
+				// Re-detach read sessions strictly after removing p from
+				// g.partitions and setting p.retired so any concurrent Phase 3
+				// registration racing ahead of retired is closed cleanly.
+				g.partMigMu.Lock()
+				lateReads := g.detachPartSnapReadsForPartitionLocked(ent.partID)
+				g.partMigMu.Unlock()
+				for _, rs := range lateReads {
+					rs.closeLocked()
+				}
+
 				p.outboxMu.Lock()
 				p.outboxStaging = nil
 				p.outboxMu.Unlock()
@@ -1837,6 +1847,21 @@ func (g *QueueGroup) UnfreezePartition(ctx context.Context, req PartUnfreezeReq)
 		newEpoch:      req.NewEpoch,
 	}); err != nil {
 		return PartUnfreezeResp{}, err
+	}
+	// Re-detach read sessions strictly after localEpoch advanced to NewEpoch so
+	// any concurrent Phase 3 registration that raced before the epoch bump is
+	// closed cleanly and never leaks movePins.
+	g.partMigMu.Lock()
+	var lateReads []*qPartSnapReadSession
+	for id, s := range g.partSnapReads {
+		if s.partID == req.PartitionID && s.epoch < req.NewEpoch {
+			delete(g.partSnapReads, id)
+			lateReads = append(lateReads, s)
+		}
+	}
+	g.partMigMu.Unlock()
+	for _, rs := range lateReads {
+		rs.closeLocked()
 	}
 	part.clearClaimReplay()
 	part.signalWake()

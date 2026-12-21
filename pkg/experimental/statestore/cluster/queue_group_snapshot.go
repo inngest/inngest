@@ -22,6 +22,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
 	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -553,10 +554,187 @@ func (g *QueueGroup) ClosePartitionSnapshotSession(snapID uint64) {
 	}
 }
 
+func isExactItemCanceled(
+	queueID, groupIDHash, enqueueSeq uint64,
+	flags uint16,
+	bulkCancels, groupCancels map[uint64]uint64,
+) bool {
+	if bulkSeq, ok := bulkCancels[queueID]; ok && enqueueSeq <= bulkSeq {
+		return true
+	}
+	if flags&stqueue.ItemFlagFinalize != 0 {
+		return false
+	}
+	if groupIDHash != 0 {
+		if grpSeq, ok := groupCancels[groupIDHash]; ok && enqueueSeq <= grpSeq {
+			return true
+		}
+	}
+	return false
+}
+
+// scanPartSnapForMove scans an immutable partition snapshot strictly off
+// WithEngine and PauseAndDrainApply, decoding 0x7C|0x02 and 0x7C|0x03 cancel
+// tombstones first so live 0x7B items can be distinguished from canceled ones.
+func (g *QueueGroup) scanPartSnapForMove(
+	ctx context.Context,
+	pebbleSnap *pebblepool.PartitionSnapshot,
+	memSnap *pebblepool.MemPartitionSnapshot,
+) (
+	pebbleBytes uint64,
+	pebbleCount uint64,
+	liveSegSet map[uint64]struct{},
+	canceledSegSet map[uint64]struct{},
+	err error,
+) {
+	bulkCancels := make(map[uint64]uint64)
+	groupCancels := make(map[uint64]uint64)
+	liveSegSet = make(map[uint64]struct{})
+	canceledSegSet = make(map[uint64]struct{})
+
+	cancelLow := []byte{coldstore.FamilyMeta, coldstore.MetaSubtypeGroupCancel}
+	cancelUp := []byte{coldstore.FamilyMeta, coldstore.MetaSubtypeStoreMeta}
+
+	recordCancel := func(lk, v []byte) error {
+		if len(lk) < 2 || lk[0] != coldstore.FamilyMeta {
+			return nil
+		}
+		switch lk[1] {
+		case coldstore.MetaSubtypeGroupCancel:
+			gHash, kerr := coldstore.DecodeGroupCancelKey(lk)
+			if kerr != nil {
+				return kerr
+			}
+			seq, verr := coldstore.DecodeCancelVal(v)
+			if verr != nil {
+				return verr
+			}
+			if seq > groupCancels[gHash] {
+				groupCancels[gHash] = seq
+			}
+		case coldstore.MetaSubtypeBulkCancel:
+			qID, kerr := coldstore.DecodeBulkCancelKey(lk)
+			if kerr != nil {
+				return kerr
+			}
+			seq, verr := coldstore.DecodeCancelVal(v)
+			if verr != nil {
+				return verr
+			}
+			if seq > bulkCancels[qID] {
+				bulkCancels[qID] = seq
+			}
+		}
+		return nil
+	}
+
+	recordEntry := func(lk, v []byte) error {
+		pebbleBytes += uint64(len(lk) + len(v))
+		pebbleCount++
+		if len(lk) > 0 && lk[0] == coldstore.FamilyExactItem {
+			qID, _, enqSeq, kerr := coldstore.DecodeExactItemKey(lk)
+			if kerr != nil {
+				return kerr
+			}
+			ev, verr := coldstore.DecodeExactItemVal(v)
+			if verr != nil {
+				return verr
+			}
+			if ev.Ref.SegmentID != 0 {
+				if isExactItemCanceled(qID, ev.GroupIDHash, enqSeq, ev.Flags, bulkCancels, groupCancels) {
+					canceledSegSet[ev.Ref.SegmentID] = struct{}{}
+				} else {
+					liveSegSet[ev.Ref.SegmentID] = struct{}{}
+				}
+			}
+		}
+		return nil
+	}
+
+	scanRange := func(lower, upper []byte, visit func(lk, v []byte) error) error {
+		var seen uint64
+		if pebbleSnap != nil {
+			it, ierr := pebbleSnap.NewIter(lower, upper)
+			if ierr != nil {
+				return ierr
+			}
+			defer func() {
+				if it != nil {
+					_ = it.Close()
+				}
+			}()
+			for ok := it.First(); ok; ok = it.Next() {
+				if seen&0x3FF == 0 {
+					if cerr := ctx.Err(); cerr != nil {
+						return contextCauseOrErr(ctx)
+					}
+					if g.rt.Closed() {
+						return engine.ErrEngineClosed
+					}
+				}
+				seen++
+				v, verr := it.ValueAndErr()
+				if verr != nil {
+					return verr
+				}
+				if uerr := visit(it.LogicalKey(), v); uerr != nil {
+					return uerr
+				}
+			}
+			ierr = it.Error()
+			cerr := it.Close()
+			it = nil
+			if ierr != nil {
+				return ierr
+			}
+			return cerr
+		}
+		if memSnap != nil {
+			it, ierr := memSnap.NewIter(lower, upper)
+			if ierr != nil {
+				return ierr
+			}
+			defer func() {
+				if it != nil {
+					_ = it.Close()
+				}
+			}()
+			for ok := it.First(); ok; ok = it.Next() {
+				if seen&0x3FF == 0 {
+					if cerr := ctx.Err(); cerr != nil {
+						return contextCauseOrErr(ctx)
+					}
+					if g.rt.Closed() {
+						return engine.ErrEngineClosed
+					}
+				}
+				seen++
+				if uerr := visit(it.LogicalKey(), it.Value()); uerr != nil {
+					return uerr
+				}
+			}
+			cerr := it.Close()
+			it = nil
+			return cerr
+		}
+		return ErrPartNotFound
+	}
+
+	if err = scanRange(cancelLow, cancelUp, recordCancel); err != nil {
+		return 0, 0, nil, nil, err
+	}
+	if err = scanRange(nil, nil, recordEntry); err != nil {
+		return 0, 0, nil, nil, err
+	}
+	return pebbleBytes, pebbleCount, liveSegSet, canceledSegSet, nil
+}
+
 // ReadPartitionSnapshotChunk pulls one framed, resumable snapshot chunk
 // containing the manifest, queuev2 checkpoint, pebblepool KV export (including
 // outbox 0x50..0x55 and coldstore 0x79..0x7C keys), and byte-for-byte sealed
-// coldlog segment files pinned via PinAllDurableForMove.
+// coldlog segment files pinned via BeginMovePin. When req.CloseOnly is true,
+// the matching read session (or all sessions for PartitionID/OwnershipEpoch
+// when SnapID == 0) is closed and its movePin released without reading entries.
 func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSnapReadReq) (PartSnapReadResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -566,9 +744,6 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 	}
 	if !req.PartitionID.Valid() {
 		return PartSnapReadResp{}, partition.ErrInvalidPartitionID
-	}
-	if !req.OwnershipEpoch.Valid() {
-		return PartSnapReadResp{}, partition.ErrInvalidOwnershipEpoch
 	}
 	if g.rt.Closed() {
 		return PartSnapReadResp{}, engine.ErrEngineClosed
@@ -580,12 +755,45 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 		return PartSnapReadResp{}, err
 	}
 
+	if req.CloseOnly {
+		g.partMigMu.Lock()
+		var closed []*qPartSnapReadSession
+		if req.SnapID != 0 {
+			if s := g.partSnapReads[req.SnapID]; s != nil && s.partID == req.PartitionID &&
+				(!req.OwnershipEpoch.Valid() || s.epoch == req.OwnershipEpoch) {
+				delete(g.partSnapReads, req.SnapID)
+				closed = append(closed, s)
+			}
+		} else {
+			for id, s := range g.partSnapReads {
+				if s.partID == req.PartitionID &&
+					(!req.OwnershipEpoch.Valid() || s.epoch == req.OwnershipEpoch) {
+					delete(g.partSnapReads, id)
+					closed = append(closed, s)
+				}
+			}
+		}
+		g.partMigMu.Unlock()
+		for _, s := range closed {
+			s.closeLocked()
+		}
+		return PartSnapReadResp{
+			SnapID:         req.SnapID,
+			OwnershipEpoch: req.OwnershipEpoch,
+			Done:           true,
+		}, nil
+	}
+
+	if !req.OwnershipEpoch.Valid() {
+		return PartSnapReadResp{}, partition.ErrInvalidOwnershipEpoch
+	}
+
 	part := g.partition(req.PartitionID)
 	if part == nil {
 		return PartSnapReadResp{}, ErrPartNotFound
 	}
 	part.mu.RLock()
-	if part.reclaimed {
+	if part.reclaimed || part.reclaimFencing {
 		part.mu.RUnlock()
 		return PartSnapReadResp{}, ErrPartReclaimed
 	}
@@ -623,6 +831,52 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 			return PartSnapReadResp{}, fmt.Errorf("%w: too many active partition snapshot sessions", ErrCatchupAborted)
 		}
 
+		// Pre-flush checkpoint, pending coldstore SSTs, and active coldlog
+		// segments off PauseAndDrainApply so the paused cut only flushes any
+		// incremental writes that arrived since pre-flush.
+		if err := g.rt.WithEngine(func(shard.Engine) error {
+			if g.rt.Closed() {
+				return engine.ErrEngineClosed
+			}
+			if g.rt.Wiping() || g.rt.Installing() {
+				return ErrNeedCatchup
+			}
+			p := g.partition(req.PartitionID)
+			if p == nil || p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
+				return ErrPartNotFound
+			}
+			p.mu.RLock()
+			if p.reclaimed || p.reclaimFencing {
+				p.mu.RUnlock()
+				return ErrPartReclaimed
+			}
+			if err := mapPartEpochErr(partition.ValidateOwner(req.OwnershipEpoch, p.localEpoch)); err != nil {
+				p.mu.RUnlock()
+				return err
+			}
+			p.mu.RUnlock()
+
+			p.gcMu.Lock()
+			defer p.gcMu.Unlock()
+			if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
+				return ErrPartNotFound
+			}
+			if _, err := p.qv2.Checkpoint(ctx); err != nil {
+				return g.observeColdErr(err)
+			}
+			if p.coldStore != nil {
+				if _, err := p.coldStore.FlushPendingSST(ctx); err != nil {
+					return g.observeColdErr(err)
+				}
+			}
+			if _, err := p.coldLog.SealAll(); err != nil {
+				return g.observeColdErr(err)
+			}
+			return nil
+		}); err != nil {
+			return PartSnapReadResp{}, mapQueueGroupErr(err)
+		}
+
 		s := &qPartSnapReadSession{
 			partID:     req.PartitionID,
 			epoch:      localEpoch,
@@ -634,11 +888,25 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 				s.closeLocked()
 			}
 		}()
-		var replaced []*qPartSnapReadSession
-		err := g.rt.WithEngine(func(shard.Engine) error {
-			// Hold snapImportMu.RLock + PauseAndDrainApply across Checkpoint ->
-			// SealAll -> flushDBContext -> NewSnapshot -> BeginMovePin so all
-			// three storage layers capture the exact same atomic PartitionSeq cut.
+
+		var (
+			ckptData []byte
+			snapSeq  partition.PartitionSeq
+			coldPin  *coldlog.SnapshotPin
+			coldLog  *coldlog.Store
+			partRef  *queueGroupPartition
+		)
+		defer func() {
+			if coldPin != nil {
+				coldPin.Release()
+			}
+		}()
+
+		// Phase 1: O(1) atomic cut under snapImportMu.RLock + PauseAndDrainApply
+		// + p.gcMu so queuev2, Pebble, and coldlog capture the exact same
+		// PartitionSeq cut, then release apply pause and WithEngine before
+		// scanning Pebble.
+		if err := g.rt.WithEngine(func(shard.Engine) error {
 			g.snapImportMu.RLock()
 			defer g.snapImportMu.RUnlock()
 
@@ -656,7 +924,7 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 				return ErrPartNotFound
 			}
 			p.mu.RLock()
-			if p.reclaimed {
+			if p.reclaimed || p.reclaimFencing {
 				p.mu.RUnlock()
 				return ErrPartReclaimed
 			}
@@ -666,209 +934,199 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 			}
 			p.mu.RUnlock()
 
-			var (
-				ckptData    []byte
-				pebbleBytes uint64
-				pebbleCount uint64
-				snapSeq     partition.PartitionSeq
-				movePin     *coldlog.MovePin
-			)
-			keepMovePin := false
-			defer func() {
-				if !keepMovePin && movePin != nil {
-					movePin.Release()
-				}
-			}()
+			p.gcMu.Lock()
+			defer p.gcMu.Unlock()
 
-			// Serialize the snapshot cut against per-partition RunColdGC and
-			// FlushColdPendingSST, and hold a temporary coldlog SnapshotPin from
-			// SealAll through BeginMovePin so no sealed segment can be relocated
-			// or recycled between NewSnapshot and BeginMovePin.
-			if err := func() error {
-				p.gcMu.Lock()
-				defer p.gcMu.Unlock()
+			if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
+				return ErrPartNotFound
+			}
+			ckptInfo, err := p.qv2.Checkpoint(ctx)
+			if err != nil {
+				return g.observeColdErr(err)
+			}
+			// Always read the current checkpoint payload inside the paused cut
+			// rather than reusing pre-flush bytes so non-WAL checkpoint updates
+			// (such as arena spills at the same CheckpointSeq) stay consistent
+			// with the Pebble snapshot cut.
+			ckptData, err = readQueuePartCheckpointData(p, ckptInfo)
+			if err != nil {
+				return g.observeColdErr(err)
+			}
+			if p.coldStore != nil {
+				if _, err := p.coldStore.FlushPendingSST(ctx); err != nil {
+					return g.observeColdErr(err)
+				}
+			}
+			if _, err := p.coldLog.SealAll(); err != nil {
+				return g.observeColdErr(err)
+			}
+			pin, err := p.coldLog.BeginPinSnapshot()
+			if err != nil {
+				return g.observeColdErr(err)
+			}
+			coldPin = pin
+			coldLog = p.coldLog
+			partRef = p
+			snapSeq = ckptInfo.CheckpointSeq
 
-				if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
-					return ErrPartNotFound
-				}
-				ckptInfo, err := p.qv2.Checkpoint(ctx)
+			if p.pebbleHandle != nil {
+				snap, err := p.pebbleHandle.NewSnapshot()
 				if err != nil {
-					return g.observeColdErr(err)
-				}
-				ckptData, err = readQueuePartCheckpointData(p, ckptInfo)
-				if err != nil {
-					return g.observeColdErr(err)
-				}
-				if p.coldStore != nil {
-					if _, err := p.coldStore.FlushPendingSST(ctx); err != nil {
-						return g.observeColdErr(err)
-					}
-				}
-				if _, err := p.coldLog.SealAll(); err != nil {
-					return g.observeColdErr(err)
-				}
-				coldPin, err := p.coldLog.BeginPinSnapshot()
-				if err != nil {
-					return g.observeColdErr(err)
-				}
-				defer func() {
-					if coldPin != nil {
-						coldPin.Release()
-					}
-				}()
-				if _, err := g.flushDBContext(ctx); err != nil {
 					return err
 				}
-
-				snapSeq = ckptInfo.CheckpointSeq
-				liveSegSet := make(map[uint64]struct{})
-				recordLiveSeg := func(k, v []byte) {
-					if len(k) > 0 && k[0] == coldstore.FamilyExactItem {
-						if ev, derr := coldstore.DecodeExactItemVal(v); derr == nil && ev.Ref.SegmentID != 0 {
-							liveSegSet[ev.Ref.SegmentID] = struct{}{}
-						}
-					}
-				}
-
-				if p.pebbleHandle != nil {
-					snap, err := p.pebbleHandle.NewSnapshot()
-					if err != nil {
-						return err
-					}
-					meta, err := snap.ReadMeta()
-					if err != nil {
-						_ = snap.Close()
-						return err
-					}
-					if partition.PartitionSeq(meta.AppliedPartitionSeq) > snapSeq {
-						snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
-					}
-					it, err := snap.NewIter(nil, nil)
-					if err != nil {
-						_ = snap.Close()
-						return err
-					}
-					for ok := it.First(); ok; ok = it.Next() {
-						v, verr := it.ValueAndErr()
-						if verr != nil {
-							_ = it.Close()
-							_ = snap.Close()
-							return verr
-						}
-						lk := it.LogicalKey()
-						recordLiveSeg(lk, v)
-						pebbleBytes += uint64(len(lk) + len(v))
-						pebbleCount++
-					}
-					ierr := it.Error()
-					cerr := it.Close()
-					if ierr != nil {
-						_ = snap.Close()
-						return ierr
-					}
-					if cerr != nil {
-						_ = snap.Close()
-						return cerr
-					}
-					s.pebbleSnap = snap
-				} else if p.memHandle != nil {
-					snap, err := p.memHandle.NewSnapshot()
-					if err != nil {
-						return err
-					}
-					meta, err := snap.ReadMeta()
-					if err != nil {
-						_ = snap.Close()
-						return err
-					}
-					if partition.PartitionSeq(meta.AppliedPartitionSeq) > snapSeq {
-						snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
-					}
-					it, err := snap.NewIter(nil, nil)
-					if err != nil {
-						_ = snap.Close()
-						return err
-					}
-					for ok := it.First(); ok; ok = it.Next() {
-						lk := it.LogicalKey()
-						v := it.Value()
-						recordLiveSeg(lk, v)
-						pebbleBytes += uint64(len(lk) + len(v))
-						pebbleCount++
-					}
-					if cerr := it.Close(); cerr != nil {
-						_ = snap.Close()
-						return cerr
-					}
-					s.memSnap = snap
-				} else {
-					return ErrPartNotFound
-				}
-
-				// Pin only live-referenced sealed segments that are currently present
-				// in coldlog so dead orphan segments and stale canceled 0x7B/0x79
-				// references to already-recycled segments never fail BeginMovePin.
-				liveSegIDs := make([]uint64, 0, len(liveSegSet))
-				for sid := range liveSegSet {
-					if info, ok := p.coldLog.SegmentInfo(sid); ok && info.Sealed {
-						liveSegIDs = append(liveSegIDs, sid)
-					}
-				}
-				slices.Sort(liveSegIDs)
-
-				movePin, err = p.coldLog.BeginMovePin(liveSegIDs)
+				meta, err := snap.ReadMeta()
 				if err != nil {
-					return g.observeColdErr(err)
+					_ = snap.Close()
+					return err
 				}
-				return nil
-			}(); err != nil {
-				return err
-			}
-
-			pinManifest := movePin.Manifest()
-			segs := make([]qPartSnapSegMeta, len(pinManifest))
-			for i, pm := range pinManifest {
-				segs[i] = qPartSnapSegMeta{
-					SegmentID:      pm.SegmentID,
-					FileSize:       pm.FileSize,
-					FullFileCRC32C: pm.FullFileCRC32C,
-					StreamKind:     uint16(pm.StreamKind),
-					MinWALSeq:      pm.MinWALSeq,
-					MaxWALSeq:      pm.MaxWALSeq,
-					RecordCount:    pm.RecordCount,
+				if partition.PartitionSeq(meta.AppliedPartitionSeq) > snapSeq {
+					snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
 				}
+				s.pebbleSnap = snap
+			} else if p.memHandle != nil {
+				snap, err := p.memHandle.NewSnapshot()
+				if err != nil {
+					return err
+				}
+				meta, err := snap.ReadMeta()
+				if err != nil {
+					_ = snap.Close()
+					return err
+				}
+				if partition.PartitionSeq(meta.AppliedPartitionSeq) > snapSeq {
+					snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
+				}
+				s.memSnap = snap
+			} else {
+				return ErrPartNotFound
 			}
+			return nil
+		}); err != nil {
+			return PartSnapReadResp{}, mapQueueGroupErr(err)
+		}
 
-			s.snapSeq = snapSeq
-			s.coldLog = p.coldLog
-			s.movePin = movePin
-			s.ckptData = ckptData
-			s.manifest = qPartSnapManifest{
-				PartitionID:      req.PartitionID,
-				Epoch:            localEpoch,
-				SnapSeq:          snapSeq,
-				CheckpointLen:    uint64(len(ckptData)),
-				CheckpointCRC32C: crc32.Checksum(ckptData, kvSnapCRC32Table),
-				PebbleEntryCount: pebbleCount,
-				PebbleExportLen:  pebbleBytes,
-				Segments:         segs,
+		// Phase 2: Scan the immutable Pebble snapshot, verify live 0x7B segment
+		// references, acquire movePins, and encode the manifest strictly off
+		// WithEngine and PauseAndDrainApply. coldPin keeps cut segments alive
+		// until movePin is acquired.
+		pebbleBytes, pebbleCount, liveSegSet, canceledSegSet, scanErr := g.scanPartSnapForMove(ctx, s.pebbleSnap, s.memSnap)
+		if scanErr != nil {
+			return PartSnapReadResp{}, mapQueueGroupErr(scanErr)
+		}
+
+		liveSegIDs := make([]uint64, 0, len(liveSegSet)+len(canceledSegSet))
+		for sid := range liveSegSet {
+			liveSegIDs = append(liveSegIDs, sid)
+		}
+		slices.Sort(liveSegIDs)
+		for _, sid := range liveSegIDs {
+			info, ok := coldLog.SegmentInfo(sid)
+			if !ok {
+				return PartSnapReadResp{}, fmt.Errorf("queue partition snapshot: live item references missing coldlog segment %d", sid)
 			}
-			s.manifestRaw = encodeQPartSnapManifest(s.manifest)
+			if !info.Sealed {
+				return PartSnapReadResp{}, fmt.Errorf("queue partition snapshot: live item references unsealed coldlog segment %d", sid)
+			}
+		}
+		for sid := range canceledSegSet {
+			if _, already := liveSegSet[sid]; already {
+				continue
+			}
+			if info, ok := coldLog.SegmentInfo(sid); ok && info.Sealed {
+				liveSegIDs = append(liveSegIDs, sid)
+			}
+		}
+		slices.Sort(liveSegIDs)
 
+		movePin, err := coldLog.BeginMovePin(liveSegIDs)
+		if err != nil {
+			if errors.Is(err, coldlog.ErrClosed) {
+				if g.rt.Closed() {
+					return PartSnapReadResp{}, engine.ErrEngineClosed
+				}
+				if g.rt.Wiping() || g.rt.Installing() {
+					return PartSnapReadResp{}, ErrNeedCatchup
+				}
+				return PartSnapReadResp{}, ErrPartNotFound
+			}
+			return PartSnapReadResp{}, mapQueueGroupErr(g.observeColdErr(err))
+		}
+		s.movePin = movePin
+		coldPin.Release()
+		coldPin = nil
+
+		pinManifest := movePin.Manifest()
+		segs := make([]qPartSnapSegMeta, len(pinManifest))
+		for i, pm := range pinManifest {
+			segs[i] = qPartSnapSegMeta{
+				SegmentID:      pm.SegmentID,
+				FileSize:       pm.FileSize,
+				FullFileCRC32C: pm.FullFileCRC32C,
+				StreamKind:     uint16(pm.StreamKind),
+				MinWALSeq:      pm.MinWALSeq,
+				MaxWALSeq:      pm.MaxWALSeq,
+				RecordCount:    pm.RecordCount,
+			}
+		}
+
+		s.snapSeq = snapSeq
+		s.coldLog = coldLog
+		s.ckptData = ckptData
+		s.manifest = qPartSnapManifest{
+			PartitionID:      req.PartitionID,
+			Epoch:            localEpoch,
+			SnapSeq:          snapSeq,
+			CheckpointLen:    uint64(len(ckptData)),
+			CheckpointCRC32C: crc32.Checksum(ckptData, kvSnapCRC32Table),
+			PebbleEntryCount: pebbleCount,
+			PebbleExportLen:  pebbleBytes,
+			Segments:         segs,
+		}
+		s.manifestRaw = encodeQPartSnapManifest(s.manifest)
+
+		// Phase 3: O(1) session registration inside WithEngine + partMigMu so
+		// Close, Fence, WipeForInstall, ReclaimPartition, and UnfreezePartition
+		// cannot race past session detach and leave orphaned movePins.
+		var replaced []*qPartSnapReadSession
+		regErr := g.rt.WithEngine(func(shard.Engine) error {
 			g.partMigMu.Lock()
-			if g.rt.Closed() || g.rt.Wiping() || g.rt.Installing() || p.retired.Load() {
-				closed := g.rt.Closed()
+			if g.rt.Closed() {
 				g.partMigMu.Unlock()
-				s.closeLocked()
-				if closed {
-					return engine.ErrEngineClosed
-				}
+				return engine.ErrEngineClosed
+			}
+			if g.rt.Fenced() {
+				g.partMigMu.Unlock()
+				return engine.ErrFenced
+			}
+			if g.Role() != queuev2.RolePrimary {
+				g.partMigMu.Unlock()
+				return ErrNotPrimary
+			}
+			if g.rt.Wiping() || g.rt.Installing() {
+				g.partMigMu.Unlock()
 				return ErrNeedCatchup
 			}
+			curPart := g.partition(req.PartitionID)
+			if curPart == nil || curPart != partRef || curPart.retired.Load() {
+				g.partMigMu.Unlock()
+				return ErrPartNotFound
+			}
+			curPart.mu.RLock()
+			if curPart.reclaimed || curPart.reclaimFencing {
+				curPart.mu.RUnlock()
+				g.partMigMu.Unlock()
+				return ErrPartReclaimed
+			}
+			if err := mapPartEpochErr(partition.ValidateOwner(req.OwnershipEpoch, curPart.localEpoch)); err != nil {
+				curPart.mu.RUnlock()
+				g.partMigMu.Unlock()
+				return err
+			}
+			curPart.mu.RUnlock()
+
 			replaced = g.detachPartSnapReadsForPartitionLocked(req.PartitionID)
 			if len(g.partSnapReads) >= maxPartSnapReadSessions {
 				g.partMigMu.Unlock()
-				s.closeLocked()
 				return fmt.Errorf("%w: too many active partition snapshot sessions", ErrCatchupAborted)
 			}
 			g.nextPartSnapID++
@@ -883,11 +1141,11 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 			if s.id == 0 {
 				s.id = 1
 			}
+			s.lastAccess = g.clock.MonoNow()
 			if g.partSnapReads == nil {
 				g.partSnapReads = make(map[uint64]*qPartSnapReadSession)
 			}
 			g.partSnapReads[s.id] = s
-			keepMovePin = true
 			sessionRegistered = true
 			g.partMigMu.Unlock()
 			return nil
@@ -895,9 +1153,8 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 		for _, rs := range replaced {
 			rs.closeLocked()
 		}
-		if err != nil {
-			s.closeLocked()
-			return PartSnapReadResp{}, mapQueueGroupErr(err)
+		if regErr != nil {
+			return PartSnapReadResp{}, mapQueueGroupErr(regErr)
 		}
 		sess = s
 		isNewSession = true
@@ -1187,19 +1444,21 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 		}
 
 		done = true
-		sess.closed = true
-		sess.closeUnlocked()
 		return nil
 	})
 	if readErr != nil {
 		return PartSnapReadResp{}, mapQueueGroupErr(readErr)
 	}
 
-	if done {
-		g.partMigMu.Lock()
-		delete(g.partSnapReads, sess.id)
-		g.partMigMu.Unlock()
+	// Keep the read session and its movePin alive after Done == true until
+	// the caller sends an explicit CloseOnly release (after target install or
+	// activation, or on abort), ReclaimPartition removes the partition, or
+	// idle TTL eviction reaps an abandoned session.
+	g.partMigMu.Lock()
+	if g.partSnapReads[sess.id] == sess {
+		sess.lastAccess = g.clock.MonoNow()
 	}
+	g.partMigMu.Unlock()
 
 	returnOK = true
 	return PartSnapReadResp{

@@ -27,6 +27,9 @@ const (
 	defaultClientMaxRetries         = 12
 	defaultClientRetryBackoff       = 20 * time.Millisecond
 	maxClientRetryBackoff           = 250 * time.Millisecond
+	defaultClientFrozenRetryBudget  = 15 * time.Second
+	defaultClientFrozenRetryBackoff = 25 * time.Millisecond
+	maxClientFrozenRetryBackoff     = 100 * time.Millisecond
 	defaultIdempotentAttemptTimeout = 5 * time.Second
 	defaultRefreshCandidateTimeout  = 2 * time.Second
 	defaultClientWatchTimeout       = 5 * time.Second
@@ -59,6 +62,7 @@ type ClientConfig struct {
 	Clock             sys.Clock
 	MaxRetries        int
 	RetryBackoff      time.Duration
+	FrozenRetryBudget time.Duration
 }
 
 func (c ClientConfig) withDefaults() ClientConfig {
@@ -70,6 +74,9 @@ func (c ClientConfig) withDefaults() ClientConfig {
 	}
 	if c.RetryBackoff <= 0 {
 		c.RetryBackoff = defaultClientRetryBackoff
+	}
+	if c.FrozenRetryBudget <= 0 {
+		c.FrozenRetryBudget = defaultClientFrozenRetryBudget
 	}
 	if c.SeedResolveTTL <= 0 {
 		c.SeedResolveTTL = defaultSeedResolveTTL
@@ -95,6 +102,7 @@ type Client struct {
 	clock             sys.Clock
 	maxRetries        int
 	retryBackoff      time.Duration
+	frozenRetryBudget time.Duration
 	watchTimeout      time.Duration
 	watchRetryBackoff time.Duration
 
@@ -141,6 +149,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		clock:             cfg.Clock,
 		maxRetries:        cfg.MaxRetries,
 		retryBackoff:      cfg.RetryBackoff,
+		frozenRetryBudget: cfg.FrozenRetryBudget,
 		watchTimeout:      cfg.WatchTimeout,
 		watchRetryBackoff: cfg.WatchRetryBackoff,
 		defaultOwnerID:    defaultOwnerID,
@@ -819,10 +828,17 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 ) ([]byte, error) {
 	attribution := attributionFromContext(ctx)
 	backoff := c.retryBackoff
+	frozenBackoff := min(c.retryBackoff, maxClientFrozenRetryBackoff)
+	if frozenBackoff <= 0 {
+		frozenBackoff = defaultClientFrozenRetryBackoff
+	}
 	var (
-		hintAddr string
-		lastAddr string
-		lastErr  error
+		hintAddr          string
+		lastAddr          string
+		lastErr           error
+		frozenStarted     bool
+		frozenDeadline    time.Duration
+		lastFrozenSkipVer uint64
 	)
 
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
@@ -996,7 +1012,43 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 
 		lastErr = wireErr
 		hintAddr = hint
-		_, _ = c.refreshAfter(ctx, tbl.Version)
+		refreshedTbl, _ := c.refreshAfter(ctx, tbl.Version)
+
+		// ErrPartFrozen indicates a live partition migration freeze window;
+		// wait within the dedicated frozen budget without consuming maxRetries
+		// and redirect immediately once a newer table moves the partition.
+		if errors.Is(wireErr, ErrPartFrozen) {
+			nowMono := c.clock.MonoNow()
+			if !frozenStarted {
+				frozenStarted = true
+				frozenDeadline = nowMono + c.frozenRetryBudget
+			}
+			rem := frozenDeadline - nowMono
+			if rem <= 0 {
+				return nil, lastErr
+			}
+			recordClientRetry(ctx, msgID, "partition_frozen")
+			if refreshedTbl != nil && refreshedTbl.Version > tbl.Version && refreshedTbl.Version > lastFrozenSkipVer {
+				if nextShard, ok := route(refreshedTbl); ok {
+					nextAddr := ""
+					if nextShard.Primary != "" {
+						nextAddr = c.resolveNodeAddr(refreshedTbl, nextShard.Primary)
+					}
+					if nextShard.ShardID != shard.ShardID || (nextAddr != "" && nextAddr != lastAddr) {
+						lastFrozenSkipVer = refreshedTbl.Version
+						attempt--
+						continue
+					}
+				}
+			}
+			sleepDur := min(frozenBackoff, rem)
+			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
+				return nil, sleepErr
+			}
+			frozenBackoff = min(frozenBackoff*2, maxClientFrozenRetryBackoff)
+			attempt--
+			continue
+		}
 
 		if attempt < c.maxRetries {
 			reason := "transport"
@@ -1007,8 +1059,6 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 				errors.Is(wireErr, ErrPartReclaimed),
 				errors.Is(wireErr, ErrPartNotFound):
 				reason = "partition_moved"
-			case errors.Is(wireErr, ErrPartFrozen):
-				reason = "partition_frozen"
 			case errors.Is(wireErr, ErrPartStaleEpoch),
 				errors.Is(wireErr, ErrPartFutureEpoch):
 				reason = "partition_epoch"

@@ -27,6 +27,7 @@ var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
 type ckptHotItemSpan struct {
 	item   desc.HotItem
+	handle ArenaHandle
 	rawOff int
 	rawLen int
 }
@@ -45,6 +46,7 @@ type ckptDescSnap struct {
 
 type ckptInProgSnap struct {
 	entry  InProgEntry
+	handle ArenaHandle
 	rawOff int
 	rawLen int
 }
@@ -162,6 +164,9 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 			p.dirtyCheckpoint = true
 		}
 	}
+	if p.reconcileCanceledRunsLocked() {
+		p.dirtyCheckpoint = true
+	}
 	if p.cfg.FS != nil && p.hasCheckpointed &&
 		p.appliedSeq == p.checkpointSeq &&
 		p.minUncheckpointedWALSeq == 0 &&
@@ -190,6 +195,14 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	p.ckptInFlightMinWALSeq = 0
 	p.ckptInFlightDirty = false
 
+	p.arena.BeginSnapshotPin()
+	arenaPinned := true
+	defer func() {
+		if arenaPinned {
+			p.arena.EndSnapshotPin()
+		}
+	}()
+
 	snap := p.captureCheckpointSnapshotLocked(appliedPartSeq, appliedWALSeq, nextQID, epoch)
 	p.commitMu.Unlock()
 	p.dispatchReadyNotifications(reconcileNotifs)
@@ -204,18 +217,24 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		}
 	}()
 
-	// Phase 2: Flush coldstore, persist StoreMeta, flush Pebble index, filter
-	// prunable tombstones, encode snapshot, and persist checkpoint file strictly
-	// off commitMu and coldGateMu.
+	// Phase 2: Copy pinned Arena payloads off commitMu, release the snapshot
+	// pin immediately, flush coldstore, persist monotonic StoreMeta, flush
+	// Pebble index, filter prunable tombstones, encode snapshot, and persist
+	// checkpoint file strictly off commitMu and coldGateMu.
+	materializeCheckpointArenaPayloads(p.arena, &snap)
+	p.arena.EndSnapshotPin()
+	arenaPinned = false
+
 	if err := p.cold.FlushAndSync(ctx); err != nil {
 		return CheckpointInfo{}, err
 	}
 	if _, err := p.cold.FlushPendingSST(ctx); err != nil {
 		return CheckpointInfo{}, err
 	}
+	curMeta := p.cold.StoreMeta()
 	if err := p.cold.SetStoreMeta(ctx, coldstore.StoreMeta{
-		AppliedWALSeq: appliedWALSeq,
-		NextQueueID:   nextQID,
+		AppliedWALSeq: max(curMeta.AppliedWALSeq, appliedWALSeq),
+		NextQueueID:   max(curMeta.NextQueueID, nextQID),
 	}); err != nil {
 		return CheckpointInfo{}, err
 	}
@@ -260,11 +279,13 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	if p.cfg.FS != nil {
 		reconciledDirty := p.reconcileDirtyColdCancelQIDsLocked(ctx, &phase3ReconcileNotifs)
 		reconciledEmptyCold := p.reconcileEmptyColdStoreLocked(&phase3ReconcileNotifs)
+		reconciledRuns := p.reconcileCanceledRunsLocked()
 		liveNoLiveCold := p.hasNoLiveColdLocked()
 		liveMinInProg := p.inProg.MinEnqueueSeq()
 		prunedAckKeys := p.tracker.collectPrunableColdAcksUpTo(uint64(appliedPartSeq))
 		prunedCancelKeys, prunedShadow := p.tracker.collectPrunableItemCancelsUpTo(uint64(appliedPartSeq), liveNoLiveCold)
-		if p.index != nil && (len(prunedAckKeys) > 0 || len(prunedCancelKeys) > 0) {
+		prunedRewriteKeys := p.tracker.collectPrunableColdRewritesUpTo(uint64(appliedPartSeq))
+		if p.index != nil && (len(prunedAckKeys) > 0 || len(prunedCancelKeys) > 0 || len(prunedRewriteKeys) > 0) {
 			if err := p.cold.ApplyMetaBatch(ctx, appliedWALSeq, func(w coldstore.IndexWriter) error {
 				var kBuf [itemDeleteKeyLen]byte
 				for _, k := range prunedAckKeys {
@@ -274,6 +295,11 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 				}
 				for _, k := range prunedCancelKeys {
 					if err := w.Delete(encodeItemDeleteKey(&kBuf, k)); err != nil {
+						return err
+					}
+				}
+				for _, k := range prunedRewriteKeys {
+					if err := w.Delete(encodeColdRewriteKey(&kBuf, k)); err != nil {
 						return err
 					}
 				}
@@ -287,11 +313,12 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		}
 		p.tracker.deletePrunedColdAcks(prunedAckKeys, uint64(appliedPartSeq))
 		p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(appliedPartSeq), liveNoLiveCold)
+		p.tracker.deletePrunedColdRewrites(prunedRewriteKeys, uint64(appliedPartSeq))
 		prunedScope := p.tracker.pruneScopeCancelsUpTo(uint64(appliedPartSeq), liveMinInProg, liveNoLiveCold)
 		// Only mark the checkpoint dirty if Phase 3 reconciled descriptors,
 		// left remaining dirty cold-cancel QIDs, or pruned shadow/scope cancels
 		// still encoded into the Phase 2 snapshot.
-		snapshotChangedInPhase3 = reconciledDirty || reconciledEmptyCold || p.tracker.hasDirtyColdCancelQIDs() ||
+		snapshotChangedInPhase3 = reconciledDirty || reconciledEmptyCold || reconciledRuns || p.tracker.hasDirtyColdCancelQIDs() ||
 			(liveNoLiveCold && !noLiveCold && (prunedScope || prunedShadow))
 
 		if !needPostMetaFlush {
@@ -306,11 +333,15 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 			p.dirtyCheckpoint = p.ckptInFlightDirty || snapshotChangedInPhase3
 			clear(p.reconciledColdQIDs)
 			clear(p.unreconciledColdQIDs)
+			p.pendingRewriteDeletes = nil
+			p.pruneRecoveredColdPostCkptLocked(uint64(appliedPartSeq))
 			clearInFlight = false
 			p.ckptInFlight = false
 		}
 	} else {
-		if p.reconcileDirtyColdCancelQIDsLocked(ctx, &phase3ReconcileNotifs) || p.tracker.hasDirtyColdCancelQIDs() {
+		if p.reconcileDirtyColdCancelQIDsLocked(ctx, &phase3ReconcileNotifs) ||
+			p.reconcileCanceledRunsLocked() ||
+			p.tracker.hasDirtyColdCancelQIDs() {
 			p.dirtyCheckpoint = true
 		}
 		clearInFlight = false
@@ -343,6 +374,8 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		p.dirtyCheckpoint = p.ckptInFlightDirty || snapshotChangedInPhase3
 		clear(p.reconciledColdQIDs)
 		clear(p.unreconciledColdQIDs)
+		p.pendingRewriteDeletes = nil
+		p.pruneRecoveredColdPostCkptLocked(uint64(appliedPartSeq))
 		p.commitMu.Unlock()
 	}
 
@@ -517,7 +550,7 @@ func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, noti
 				newHeadSeq = exactMinSeq
 			}
 			if exactLiveCount != curCold || (exactLiveCount > 0 && (!hasCurCold || newMinAt != curMinAt || newHeadSeq != curHeadSeq)) {
-				_ = st.store.SetColdState(h2, exactLiveCount, newMinAt, newHeadSeq)
+				_ = p.setColdStateLocked(st, h2, d2, exactLiveCount, newMinAt, newHeadSeq)
 				p.recordPointerReadyNotificationLocked(st, h2, d2, ptr, notifications)
 				p.maybeReleaseEmptyPointerLocked(st, h2, d2)
 				reconciledAny = true
@@ -568,7 +601,7 @@ func (p *Partition) reconcileEmptyColdStoreLocked(notifications *[]readyNotifica
 		for _, qid := range toRelease {
 			if h, d, ok := st.store.LookupByID(qid); ok && d.ColdCount() > 0 {
 				ptr, hasPtr := st.store.PointerKeyFor(d)
-				_ = st.store.SetColdState(h, 0, desc.EmptyWatermarkMS, 0)
+				_ = p.setColdStateLocked(st, h, d, 0, desc.EmptyWatermarkMS, 0)
 				if hasPtr {
 					p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
 				}
@@ -579,6 +612,29 @@ func (p *Partition) reconcileEmptyColdStoreLocked(notifications *[]readyNotifica
 		st.mu.Unlock()
 	}
 	return reconciledAny
+}
+
+func (p *Partition) pruneRecoveredColdPostCkptLocked(maxSeq uint64) {
+	for k := range p.recoveredColdPostCkpt {
+		if k.enqueueSeq <= maxSeq {
+			delete(p.recoveredColdPostCkpt, k)
+		}
+	}
+	p.tracker.pruneRecoveryMetaUpTo(maxSeq)
+}
+
+// reconcileCanceledRunsLocked removes stale non-finalizing tracked runs once
+// the partition is drained without mutating logical queue state off-WAL.
+// Caller holds commitMu.
+func (p *Partition) reconcileCanceledRunsLocked() bool {
+	if p.runs.TrackedRunCount() == 0 {
+		return false
+	}
+	partitionEmpty := p.liveHotItems.Load() == 0 &&
+		p.liveColdItems.Load() == 0 &&
+		p.inProg.Len() == 0 &&
+		p.hasNoLiveColdLocked()
+	return p.runs.ReconcileDrainedRuns(partitionEmpty) > 0
 }
 
 func (p *Partition) hasNoLiveColdLocked() bool {
@@ -698,8 +754,9 @@ func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptW
 	liveMinInProg := p.inProg.MinEnqueueSeq()
 	prunedAckKeys := p.tracker.collectPrunableColdAcksUpTo(uint64(ckptSeq))
 	prunedCancelKeys, _ := p.tracker.collectPrunableItemCancelsUpTo(uint64(ckptSeq), liveNoLiveCold)
+	prunedRewriteKeys := p.tracker.collectPrunableColdRewritesUpTo(uint64(ckptSeq))
 	metaDeleted := true
-	if p.index != nil && (len(prunedAckKeys) > 0 || len(prunedCancelKeys) > 0) {
+	if p.index != nil && (len(prunedAckKeys) > 0 || len(prunedCancelKeys) > 0 || len(prunedRewriteKeys) > 0) {
 		if err := p.cold.ApplyMetaBatch(context.Background(), ckptWALSeq, func(w coldstore.IndexWriter) error {
 			var kBuf [itemDeleteKeyLen]byte
 			for _, k := range prunedAckKeys {
@@ -712,6 +769,11 @@ func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptW
 					return err
 				}
 			}
+			for _, k := range prunedRewriteKeys {
+				if err := w.Delete(encodeColdRewriteKey(&kBuf, k)); err != nil {
+					return err
+				}
+			}
 			return nil
 		}); err != nil {
 			metaDeleted = false
@@ -720,10 +782,13 @@ func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptW
 	if metaDeleted {
 		p.tracker.deletePrunedColdAcks(prunedAckKeys, uint64(ckptSeq))
 		p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(ckptSeq), liveNoLiveCold)
+		p.tracker.deletePrunedColdRewrites(prunedRewriteKeys, uint64(ckptSeq))
 	}
 	p.tracker.pruneScopeCancelsUpTo(uint64(ckptSeq), liveMinInProg, liveNoLiveCold)
 	clear(p.reconciledColdQIDs)
 	clear(p.unreconciledColdQIDs)
+	p.pendingRewriteDeletes = nil
+	p.pruneRecoveredColdPostCkptLocked(uint64(ckptSeq))
 }
 
 // RestoreFromCheckpoint verifies CRC32C and loads a serialized v3 checkpoint
@@ -1441,6 +1506,9 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		st.liveQIDs = make(map[uint64]struct{})
 		st.mu.Unlock()
 	}
+	p.liveHotItems.Store(0)
+	p.liveColdItems.Store(0)
+	p.liveParkedPtrs.Store(0)
 
 	var allocHandles []ArenaHandle
 	restoreOK := false
@@ -1455,6 +1523,9 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 				st.liveQIDs = make(map[uint64]struct{})
 				st.mu.Unlock()
 			}
+			p.liveHotItems.Store(0)
+			p.liveColdItems.Store(0)
+			p.liveParkedPtrs.Store(0)
 			for _, h := range allocHandles {
 				p.arena.Free(h)
 			}
@@ -1473,6 +1544,10 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	p.tracker.mu.Lock()
 	p.tracker.itemCancels = itemCancels
 	clear(p.tracker.coldAckTombstones)
+	clear(p.tracker.coldRewriteMarkers)
+	clear(p.tracker.recoveryMaterializedCold)
+	clear(p.tracker.futureGroupHashCancels)
+	clear(p.tracker.futureQIDCancels)
 	p.tracker.groupCancels = groupCancels
 	p.tracker.bulkCancels = bulkCancels
 	p.tracker.pointerCancels = pointerCancels
@@ -1497,9 +1572,13 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 
 	ptrToQID := make(map[queue.PointerKey]uint64, len(descs))
 	spilledAny := false
+	var maxRestoredQIDSeq uint64
 	for _, cd := range descs {
 		if cd.qid == 0 || desc.QueueIDSeqNum(cd.qid) == 0 || desc.QueueIDStripe(cd.qid) != cd.ptr.StripeIndex() {
 			return fmt.Errorf("%w: invalid descriptor queue id %d for stripe %d", ErrCorruptCheckpoint, cd.qid, cd.ptr.StripeIndex())
+		}
+		if seqNum := desc.QueueIDSeqNum(cd.qid); seqNum > maxRestoredQIDSeq {
+			maxRestoredQIDSeq = seqNum
 		}
 		packedQID := packQID(int(cd.ptr.StripeIndex()), cd.qid)
 		ptrToQID[cd.ptr] = packedQID
@@ -1511,15 +1590,14 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			return err
 		}
 		st.liveQIDs[cd.qid] = struct{}{}
-		if cd.flags != 0 {
-			_ = st.store.SetFlag(h, cd.flags)
+		if flags := cd.flags &^ desc.FlagParked; flags != 0 {
+			_ = st.store.SetFlag(h, flags)
 		}
-		if cd.parked {
-			_ = st.store.SetFlag(h, desc.FlagParked)
-			_ = st.store.SetParkSide(h, desc.ParkSide{WakeAtMS: cd.parkWakeAt})
+		if cd.parked || cd.flags&desc.FlagParked != 0 {
+			p.setParkedLocked(st, h, d, cd.parkWakeAt)
 		}
 		if cd.coldCount > 0 {
-			_ = st.store.SetColdState(h, cd.coldCount, cd.coldMinAtMS, cd.coldHeadSeq)
+			_ = p.setColdStateLocked(st, h, d, cd.coldCount, cd.coldMinAtMS, cd.coldHeadSeq)
 		}
 
 		type spillOnRestore struct {
@@ -1538,7 +1616,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			allocHandles = append(allocHandles, ah)
 			item := hi.item
 			item.PayloadRef = uint64(ah)
-			if perr := st.store.PushHot(h, item); perr != nil {
+			if perr := p.pushHotLocked(st, h, item); perr != nil {
 				st.mu.Unlock()
 				return perr
 			}
@@ -1571,11 +1649,8 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			if h2, d2, ok := st.store.LookupByID(cd.qid); ok {
 				coldCnt := d2.ColdCount() + 1
 				coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h2)
-				if !hasCold || sp.item.AtMS < coldMin {
-					coldMin = sp.item.AtMS
-					coldHeadSeq = sp.item.EnqueueSeq
-				}
-				_ = st.store.SetColdState(h2, coldCnt, coldMin, coldHeadSeq)
+				coldMin, coldHeadSeq = updateColdMin(coldMin, coldHeadSeq, hasCold, sp.item.AtMS, sp.item.EnqueueSeq)
+				_ = p.setColdStateLocked(st, h2, d2, coldCnt, coldMin, coldHeadSeq)
 			}
 			st.mu.Unlock()
 		}
@@ -1634,6 +1709,9 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			if desc.QueueIDSeqNum(e.QueueID) == 0 || desc.QueueIDStripe(e.QueueID) != e.Pointer.StripeIndex() {
 				return fmt.Errorf("%w: invalid inprog queue id %d for stripe %d", ErrCorruptCheckpoint, e.QueueID, e.Pointer.StripeIndex())
 			}
+			if seqNum := desc.QueueIDSeqNum(e.QueueID); seqNum > maxRestoredQIDSeq {
+				maxRestoredQIDSeq = seqNum
+			}
 			p.tracker.noteScopePointer(packQID(int(e.Pointer.StripeIndex()), e.QueueID), e.Pointer.Scope.L4)
 		}
 
@@ -1661,29 +1739,34 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	p.committedSeq = ckptSeq
 	p.setStagedSeqLocked(ckptSeq)
 	p.seq.Reset(ckptSeq)
-	p.qidSeq.Restore(nextQID)
+	restoreNextQID := nextQID
+	if sm := p.cold.StoreMeta(); sm.NextQueueID > restoreNextQID {
+		restoreNextQID = sm.NextQueueID
+	}
+	if maxRestoredQIDSeq > restoreNextQID {
+		restoreNextQID = maxRestoredQIDSeq
+	}
+	p.qidSeq.Restore(restoreNextQID)
 	p.minUncheckpointedWALSeq = 0
 	p.hasCheckpointed = true
 	p.dirtyCheckpoint = spilledAny
 	clear(p.reconciledColdQIDs)
 	clear(p.unreconciledColdQIDs)
+	clear(p.recoveredColdPostCkpt)
+	p.pendingRewriteDeletes = nil
 	restoreOK = true
 	return nil
 }
 
-// captureCheckpointSnapshotLocked copies all in-memory descriptor, hot Arena,
-// inProg, tracker, seenRing, and runLifecycle state into a self-contained
-// snapshot under commitMu so encoding and disk I/O run strictly off-lock.
+// captureCheckpointSnapshotLocked captures descriptor metadata, Arena handles,
+// inProg entries, tracker, seenRing, and runLifecycle state under commitMu.
+// Arena payload bytes are copied off commitMu while the snapshot pin is active.
 func (p *Partition) captureCheckpointSnapshotLocked(
 	appliedPartSeq partition.PartitionSeq,
 	appliedWALSeq uint64,
 	nextQID uint64,
 	epoch partition.OwnershipEpoch,
 ) checkpointSnapshot {
-	arenaLiveBytes := p.arena.Stats().LiveBytes
-	if arenaLiveBytes < 0 {
-		arenaLiveBytes = 0
-	}
 	snap := checkpointSnapshot{
 		partID:           p.partID,
 		epoch:            epoch,
@@ -1691,12 +1774,7 @@ func (p *Partition) captureCheckpointSnapshotLocked(
 		appliedWALSeq:    appliedWALSeq,
 		nextQID:          nextQID,
 		lastAppliedNowMS: p.lastAppliedNowMS,
-		rawBuf:           make([]byte, 0, int(arenaLiveBytes)),
 	}
-
-	var stripeHandles []ArenaHandle
-	var stripeLens []int
-	var stripeItems []desc.HotItem
 
 	for i := range p.stripes {
 		st := &p.stripes[i]
@@ -1741,30 +1819,14 @@ func (p *Partition) captureCheckpointSnapshotLocked(
 
 			hotLen := int(d.HotLen())
 			if hotLen > 0 {
-				stripeItems = stripeItems[:0]
-				stripeHandles = stripeHandles[:0]
+				ds.hotItems = make([]ckptHotItemSpan, 0, hotLen)
 				_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
-					stripeItems = append(stripeItems, it)
-					stripeHandles = append(stripeHandles, ArenaHandle(it.PayloadRef))
-					return true
-				})
-				baseOff := len(snap.rawBuf)
-				stripeLens = stripeLens[:0]
-				snap.rawBuf, stripeLens = p.arena.AppendBytesBatch(stripeHandles, snap.rawBuf, stripeLens)
-				ds.hotItems = make([]ckptHotItemSpan, 0, len(stripeItems))
-				off := baseOff
-				for idx, it := range stripeItems {
-					n := stripeLens[idx]
-					if n < 0 {
-						continue
-					}
 					ds.hotItems = append(ds.hotItems, ckptHotItemSpan{
 						item:   it,
-						rawOff: off,
-						rawLen: n,
+						handle: ArenaHandle(it.PayloadRef),
 					})
-					off += n
-				}
+					return true
+				})
 			}
 			snap.descs = append(snap.descs, ds)
 		}
@@ -1774,8 +1836,6 @@ func (p *Partition) captureCheckpointSnapshotLocked(
 	ips := p.inProg.SnapshotAll()
 	if len(ips) > 0 {
 		snap.ips = make([]ckptInProgSnap, len(ips))
-		ipHandles := make([]ArenaHandle, 0, len(ips))
-		ipIdx := make([]int, 0, len(ips))
 		for i, e := range ips {
 			snap.ips[i].entry = e
 			if e.EnqueueSeq > 0 && (snap.minInProgEnqSeq == 0 || e.EnqueueSeq < snap.minInProgEnqSeq) {
@@ -1784,23 +1844,7 @@ func (p *Partition) captureCheckpointSnapshotLocked(
 			if e.IsCold {
 				snap.totalColdInProg++
 			} else if e.HotHandle != 0 {
-				ipHandles = append(ipHandles, e.HotHandle)
-				ipIdx = append(ipIdx, i)
-			}
-		}
-		if len(ipHandles) > 0 {
-			baseOff := len(snap.rawBuf)
-			stripeLens = stripeLens[:0]
-			snap.rawBuf, stripeLens = p.arena.AppendBytesBatch(ipHandles, snap.rawBuf, stripeLens)
-			off := baseOff
-			for j, idx := range ipIdx {
-				n := stripeLens[j]
-				if n < 0 {
-					continue
-				}
-				snap.ips[idx].rawOff = off
-				snap.ips[idx].rawLen = n
-				off += n
+				snap.ips[i].handle = e.HotHandle
 			}
 		}
 	}
@@ -1878,6 +1922,71 @@ func (p *Partition) captureCheckpointSnapshotLocked(
 	snap.seenEntries, snap.seenMaxSec = p.seen.Snapshot()
 	snap.runSnaps = p.runs.Snapshot()
 	return snap
+}
+
+// materializeCheckpointArenaPayloads copies all pinned hot descriptor and
+// inProg Arena payloads into snap.rawBuf off commitMu and stripe locks.
+func materializeCheckpointArenaPayloads(arena *Arena, snap *checkpointSnapshot) {
+	arenaLiveBytes := arena.Stats().LiveBytes
+	if arenaLiveBytes < 0 {
+		arenaLiveBytes = 0
+	}
+	if arenaLiveBytes > 0 {
+		snap.rawBuf = make([]byte, 0, int(arenaLiveBytes))
+	}
+	var handles []ArenaHandle
+	var lens []int
+	for di := range snap.descs {
+		ds := &snap.descs[di]
+		if len(ds.hotItems) == 0 {
+			continue
+		}
+		handles = handles[:0]
+		for _, hi := range ds.hotItems {
+			handles = append(handles, hi.handle)
+		}
+		baseOff := len(snap.rawBuf)
+		lens = lens[:0]
+		snap.rawBuf, lens = arena.AppendSnapshotBytesBatch(handles, snap.rawBuf, lens)
+		kept := ds.hotItems[:0]
+		off := baseOff
+		for idx, hi := range ds.hotItems {
+			n := lens[idx]
+			if n < 0 {
+				continue
+			}
+			hi.rawOff = off
+			hi.rawLen = n
+			kept = append(kept, hi)
+			off += n
+		}
+		ds.hotItems = kept
+	}
+	if len(snap.ips) > 0 {
+		handles = handles[:0]
+		ipIdx := make([]int, 0, len(snap.ips))
+		for i := range snap.ips {
+			if snap.ips[i].handle != 0 {
+				handles = append(handles, snap.ips[i].handle)
+				ipIdx = append(ipIdx, i)
+			}
+		}
+		if len(handles) > 0 {
+			baseOff := len(snap.rawBuf)
+			lens = lens[:0]
+			snap.rawBuf, lens = arena.AppendSnapshotBytesBatch(handles, snap.rawBuf, lens)
+			off := baseOff
+			for j, idx := range ipIdx {
+				n := lens[j]
+				if n < 0 {
+					continue
+				}
+				snap.ips[idx].rawOff = off
+				snap.ips[idx].rawLen = n
+				off += n
+			}
+		}
+	}
 }
 
 func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
@@ -2102,6 +2211,7 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 	}
 	byQID := make(map[uint64]agg)
 	var maxColdSeq uint64
+	var maxColdQIDSeq uint64
 
 	const pageSize = 4096
 	var afterAtMS int64
@@ -2119,6 +2229,9 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 			if el.MaxEnqueueSeq > maxColdSeq {
 				maxColdSeq = el.MaxEnqueueSeq
 			}
+			if qSeq := desc.QueueIDSeqNum(el.QueueID); qSeq > maxColdQIDSeq {
+				maxColdQIDSeq = qSeq
+			}
 			cur, exists := byQID[el.QueueID]
 			if !exists {
 				cur = agg{
@@ -2129,7 +2242,8 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 				}
 			} else {
 				cur.count += el.Count
-				if el.AtMS < cur.minAtMS {
+				if el.AtMS < cur.minAtMS ||
+					(el.AtMS == cur.minAtMS && el.MinEnqueueSeq > 0 && (cur.headSeq == 0 || el.MinEnqueueSeq < cur.headSeq)) {
 					cur.minAtMS = el.AtMS
 					cur.headSeq = el.MinEnqueueSeq
 				}
@@ -2151,18 +2265,25 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 	if maxColdSeq > 0 {
 		p.seq.AdvanceFloor(partition.PartitionSeq(maxColdSeq))
 	}
+	if maxColdQIDSeq > p.qidSeq.HighWater() {
+		p.qidSeq.Restore(maxColdQIDSeq)
+	}
 
 	clear(p.reconciledColdQIDs)
 	clear(p.unreconciledColdQIDs)
+	clear(p.recoveredColdPostCkpt)
 
 	// Subtract actively leased cold items per QueueID since leased cold items
 	// stay in coldstore until Ack/Cancel.
 	leasedColdByQID := make(map[uint64]uint32)
 	for _, ip := range p.inProg.SnapshotAll() {
 		if ip.IsCold {
-			// the index can contain an ACK newer than the checkpoint.
-			// subtracting its missing item hides a live sibling after replay.
-			if p.tracker.isFutureRecoveryTombstoned(ip.ItemKey, ip.EnqueueSeq, uint64(p.checkpointSeq)) {
+			// The index can contain an ACK, rewrite, or scope cancel newer than
+			// the checkpoint. Subtracting an already-deleted leased item would
+			// under-count a live sibling after replay.
+			if p.tracker.isFutureRecoveryTombstoned(ip.ItemKey, ip.EnqueueSeq, uint64(p.checkpointSeq)) ||
+				p.tracker.isFutureColdRewritten(ip.ItemKey, ip.EnqueueSeq, uint64(p.checkpointSeq)) ||
+				p.tracker.isFutureScopeCanceled(ip.QueueID, ip.GroupID, ip.EnqueueSeq, uint64(p.checkpointSeq)) {
 				_, present, err := p.cold.LookupExactItem(ctx, ip.QueueID, ip.ItemKey, ip.EnqueueSeq)
 				if err != nil {
 					return err
@@ -2174,6 +2295,8 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 			leasedColdByQID[ip.QueueID]++
 		}
 	}
+
+	var postCkptReconciledQIDs []uint64
 
 	// Walk all restored live descriptors: deduplicate any hot+cold overlap left
 	// by a crash mid-spill, update live ColdCount/ColdMinAtMS, and zero stale
@@ -2197,12 +2320,15 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 			a, hasCold := byQID[qid]
 			if !hasCold {
 				if d.ColdCount() > 0 {
-					_ = st.store.SetColdState(h, 0, desc.EmptyWatermarkMS, 0)
+					_ = p.setColdStateLocked(st, h, d, 0, desc.EmptyWatermarkMS, 0)
 				}
 				continue
 			}
 
 			p.reconciledColdQIDs[qid] = a.maxEnqueueSeq
+			if a.maxEnqueueSeq > uint64(p.checkpointSeq) {
+				postCkptReconciledQIDs = append(postCkptReconciledQIDs, qid)
+			}
 
 			if d.HotLen() > 0 {
 				_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
@@ -2230,7 +2356,7 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 				minAt = desc.EmptyWatermarkMS
 				headSeq = 0
 			}
-			_ = st.store.SetColdState(h, netCold, minAt, headSeq)
+			_ = p.setColdStateLocked(st, h, d, netCold, minAt, headSeq)
 		}
 		st.mu.Unlock()
 
@@ -2248,21 +2374,90 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 						cm = desc.EmptyWatermarkMS
 						chs = 0
 					}
-					_ = st.store.SetColdState(h, nc, cm, chs)
+					_ = p.setColdStateLocked(st, h, d, nc, cm, chs)
 				}
 				st.mu.Unlock()
 			}
 		}
 	}
 
-	// Track cold QueueIDs whose descriptors did not yet exist in the restored
-	// checkpoint so crash-recovery WAL replay detects already-persisted cold
-	// items and restores ColdCount without re-writing them to coldstore.
-	for qid, a := range byQID {
-		if _, reconciled := p.reconciledColdQIDs[qid]; !reconciled {
-			p.unreconciledColdQIDs[qid] = a.maxEnqueueSeq
+	// Cache post-checkpoint cold items on reconciled descriptors in RAM so
+	// recovery WAL replay deduplicates them with zero follower Pebble probes.
+	for _, qid := range postCkptReconciledQIDs {
+		a := byQID[qid]
+		limit := int(a.count) + 64
+		for {
+			items, err := p.cold.ScanDueOrder(ctx, qid, math.MaxInt64, limit)
+			if err != nil {
+				return err
+			}
+			if len(items) < limit || limit >= 1<<20 {
+				for _, ci := range items {
+					if ci.EnqueueSeq > uint64(p.checkpointSeq) {
+						p.recoveredColdPostCkpt[recoveredColdKey{
+							qid:        qid,
+							itemKey:    ci.ItemKey,
+							enqueueSeq: ci.EnqueueSeq,
+						}] = ci.AtMS
+					}
+				}
+				break
+			}
+			limit *= 2
 		}
 	}
+
+	// When a checkpoint was restored, purge cold entries for QueueIDs whose
+	// descriptors did not yet exist in the checkpoint: p.qidSeq never rewinds
+	// past existing cold QueueIDs, so WAL replay recreates those pointers with
+	// fresh QueueIDs without leaving orphaned 0x79/0x7B entries in Pebble.
+	// When no checkpoint exists yet (e.g., fresh partition move target opening
+	// imported SSTs before RestoreFromCheckpoint), retain the QIDs in
+	// p.unreconciledColdQIDs and purge them only if WAL recovery replays from
+	// seq 1 without a prior RestoreFromCheckpoint.
+	for qid, a := range byQID {
+		if _, reconciled := p.reconciledColdQIDs[qid]; reconciled {
+			continue
+		}
+		if !p.hasCheckpointed {
+			p.unreconciledColdQIDs[qid] = a.maxEnqueueSeq
+			continue
+		}
+		if err := p.purgeColdQIDLocked(ctx, qid, int(a.count)+64); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Partition) purgeColdQIDLocked(ctx context.Context, qid uint64, initLimit int) error {
+	limit := max(initLimit, 64)
+	for {
+		items, err := p.cold.ScanDueOrder(ctx, qid, math.MaxInt64, limit)
+		if err != nil {
+			return err
+		}
+		for _, ci := range items {
+			if derr := p.cold.DeleteItemWithWALSeq(ctx, qid, ci.AtMS, ci.ItemKey, ci.EnqueueSeq, 0); derr != nil {
+				return derr
+			}
+		}
+		if len(items) < limit {
+			return nil
+		}
+	}
+}
+
+func (p *Partition) purgeUnreconciledColdQIDsLocked(ctx context.Context) error {
+	if len(p.unreconciledColdQIDs) == 0 {
+		return nil
+	}
+	for qid := range p.unreconciledColdQIDs {
+		if err := p.purgeColdQIDLocked(ctx, qid, 256); err != nil {
+			return err
+		}
+	}
+	clear(p.unreconciledColdQIDs)
 	return nil
 }
 

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
@@ -28,7 +29,7 @@ type PartitionHandle struct {
 
 	// applyMu serializes Apply, HideAndScheduleReclaim, and Close on this handle
 	// and guards batch, hideApplied, and hideFlushed.
-	applyMu     sync.Mutex
+	applyMu     applyMutex
 	batch       *pebble.Batch
 	hideApplied bool
 	hideFlushed bool
@@ -36,7 +37,7 @@ type PartitionHandle struct {
 	// stateMu guards meta, incarnation, prefix, upper, hidden, and closed so
 	// concurrent readers do not block on Apply and hide/replace invalidation
 	// serializes cleanly against reader incarnation pinning.
-	stateMu     sync.RWMutex
+	stateMu     lockrank.RWMutex[lockrank.PebblePoolState]
 	incarnation uint64
 	prefix      [DataPrefixLen]byte
 	upper       [DataPrefixLen]byte
@@ -1579,14 +1580,24 @@ func (d *DB) ApplyGroupBatch(
 	}
 	defer d.releaseOp()
 
-	for _, h := range sorted {
-		h.applyMu.Lock()
-	}
+	locked := 0
 	defer func() {
-		for i := len(sorted) - 1; i >= 0; i-- {
-			sorted[i].applyMu.Unlock()
+		for i := locked - 1; i >= 0; i-- {
+			if i == 0 {
+				sorted[i].applyMu.Unlock()
+			} else {
+				sorted[i].applyMu.unlockOrdered()
+			}
 		}
 	}()
+	for i, h := range sorted {
+		if i == 0 {
+			h.applyMu.Lock()
+		} else {
+			h.applyMu.lockOrdered(sorted[i-1].partID, h.partID)
+		}
+		locked++
+	}
 
 	d.incMu.RLock()
 	defer d.incMu.RUnlock()
@@ -1863,11 +1874,19 @@ func (d *DB) ApplyGroupOps(groupID uint32, groupAppliedLSN uint64, ops []GroupPa
 	locked := 0
 	defer func() {
 		for i := locked - 1; i >= 0; i-- {
-			ops[order[i]].Handle.applyMu.Unlock()
+			if i == 0 {
+				ops[order[i]].Handle.applyMu.Unlock()
+			} else {
+				ops[order[i]].Handle.applyMu.unlockOrdered()
+			}
 		}
 	}()
-	for _, idx := range order {
-		ops[idx].Handle.applyMu.Lock()
+	for i, idx := range order {
+		if i == 0 {
+			ops[idx].Handle.applyMu.Lock()
+		} else {
+			ops[idx].Handle.applyMu.lockOrdered(ops[order[i-1]].Handle.partID, ops[idx].Handle.partID)
+		}
 		locked++
 	}
 

@@ -133,6 +133,7 @@ type ClaimedItem struct {
 	ConstraintKeys      []byte
 	Payload             []byte
 	LeaseToken          uint64
+	LogicalToken        LogicalLeaseToken
 	LeaseExpiresAtMS    int64
 	ClientID            string
 	Provisional         bool
@@ -156,6 +157,7 @@ type ClaimBatchResp struct {
 type ExtendLeaseReq struct {
 	ItemIDHash    ItemKey
 	LeaseToken    uint64
+	LogicalToken  LogicalLeaseToken
 	NewLeaseTTLMS int64
 	Confirm       bool
 	ClientID      string
@@ -164,17 +166,19 @@ type ExtendLeaseReq struct {
 // ConfirmLeaseReq confirms a provisional lease (Provisional: true -> false)
 // and extends its deadline by LeaseTTLMS (defaults to DefaultLeaseTTLMS).
 type ConfirmLeaseReq struct {
-	ItemIDHash ItemKey
-	LeaseToken uint64
-	LeaseTTLMS int64
-	ClientID   string
+	ItemIDHash   ItemKey
+	LeaseToken   uint64
+	LogicalToken LogicalLeaseToken
+	LeaseTTLMS   int64
+	ClientID     string
 }
 
 // AckLeaseReq permanently completes and removes an active lease.
 type AckLeaseReq struct {
-	ItemIDHash ItemKey
-	LeaseToken uint64
-	ClientID   string
+	ItemIDHash   ItemKey
+	LeaseToken   uint64
+	LogicalToken LogicalLeaseToken
+	ClientID     string
 	// IdempotencyTTLMS optionally records ItemIDHash in the replicated seenRing
 	// atomically with the ack (capped at MaxSeenRingTTLMS) so post-ack retries
 	// fail deterministically with ErrIdempotentDuplicate.
@@ -259,6 +263,7 @@ type UnclaimAndParkReq struct {
 type RequeueReq struct {
 	ItemIDHash     ItemKey
 	LeaseToken     uint64
+	LogicalToken   LogicalLeaseToken
 	NewAtMS        int64
 	NewPointer     *PointerKey
 	Flags          *uint16
@@ -477,6 +482,7 @@ type StoredItem struct {
 	ProvisionalExpiries uint32
 	InProgress          bool
 	LeaseToken          uint64
+	LogicalToken        LogicalLeaseToken
 	LeaseExpiresAtMS    int64
 	ClientID            string
 	Provisional         bool

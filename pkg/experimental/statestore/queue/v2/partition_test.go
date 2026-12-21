@@ -79,7 +79,10 @@ func (s *followerIdxSpy) Get(k []byte) ([]byte, bool, error) {
 
 func (s *followerIdxSpy) NewIter(lo, hi []byte) (coldstore.IndexIter, error) {
 	if s.trackFollower.Load() && len(lo) > 0 {
-		if lo[0] == coldstore.FamilyExactItem && s.inApply.Load() == 0 {
+		// Point/prefix probes on FamilyExactItem (len > 1) come from
+		// LookupByItemKey / ResolveExactItem; full-family [0x7B, 0x7C) scans
+		// (len == 1) are internal SST-ingest builders in coldstore.
+		if lo[0] == coldstore.FamilyExactItem && len(lo) > 1 && s.inApply.Load() == 0 {
 			s.exactProbes.Add(1)
 		}
 		if s.trackLeaseOp.Load() && (lo[0] == coldstore.FamilyExactItem || lo[0] == coldstore.FamilyOrder) {
@@ -97,6 +100,8 @@ func (s *followerIdxSpy) Apply(fn func(w coldstore.IndexWriter) error, lsn uint6
 
 func (s *followerIdxSpy) Flush(ctx context.Context) error { return s.inner.Flush(ctx) }
 func (s *followerIdxSpy) IngestSortedSST(ctx context.Context, it pebblepool.EntryIterator, opts pebblepool.IngestOptions) (pebblepool.IngestStats, error) {
+	s.inApply.Add(1)
+	defer s.inApply.Add(-1)
 	return s.inner.IngestSortedSST(ctx, it, opts)
 }
 

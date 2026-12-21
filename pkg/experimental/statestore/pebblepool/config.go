@@ -96,7 +96,10 @@ const (
 	queueCompactionDebtConcurrency = 128 << 20
 
 	// QueueComparerName is the Pebble comparer name persisted in ClassQueue DBs.
-	QueueComparerName = "statestore.pebblepool.queue/v1"
+	// Bump the version suffix whenever QueueComparer.Split or ImmediateSuccessor
+	// prefix rules change so Pebble rejects incompatible on-disk prefix Bloom
+	// filters at open time instead of silently returning false negatives.
+	QueueComparerName = "statestore.pebblepool.queue/v2"
 
 	// Queue v2 logical key family bytes (disjoint from KV 0x00..0x0F,
 	// Run 0x30..0x3F, Idem 0x40..0x41, Outbox 0x50..0x55, and legacy queue 'f'..'x'):

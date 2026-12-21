@@ -2,6 +2,7 @@ package queuev2
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -39,10 +40,13 @@ const (
 	// metaSubtypeItemDelete stores durable single-item cancel tombstones under
 	// FamilyMeta (0x7C|0x05|ItemKey -> maxDeleteSeq) when Index is provided;
 	// metaSubtypeColdAck stores transient cold-ack replay tombstones (0x7C|0x06)
-	// pruned automatically on Checkpoint.
-	metaSubtypeItemDelete byte = 0x05
-	metaSubtypeColdAck    byte = 0x06
-	itemDeleteKeyLen           = 1 + 1 + 16
+	// and metaSubtypeColdRewrite stores transient cold-rewrite markers (0x7C|0x07),
+	// both pruned automatically on Checkpoint.
+	metaSubtypeItemDelete  byte = 0x05
+	metaSubtypeColdAck     byte = 0x06
+	metaSubtypeColdRewrite byte = 0x07
+	itemDeleteKeyLen            = 1 + 1 + 16
+	coldRewriteValLen           = 32
 )
 
 // Config configures a single-partition Queue v2 engine core.
@@ -149,6 +153,7 @@ type EnqueueResp struct {
 type ClaimBatchReq struct {
 	Pointer     queue.PointerKey
 	MaxItems    int
+	MaxBytes    int64
 	LookaheadMS int64
 	LeaseTTLMS  int64
 	Provisional bool
@@ -254,6 +259,8 @@ type Stats struct {
 	OwnershipEpoch           partition.OwnershipEpoch
 	FollowerColdPayloadReads uint64
 	FollowerExactIndexProbes uint64
+	PendingFinalizeCount     int64
+	ColdSegmentMissing       uint64
 }
 
 // CheckpointInfo summarizes a completed Checkpoint call.
@@ -274,15 +281,33 @@ type partitionStripe struct {
 type queuedEnvelope struct {
 	sequentialPointers        []queue.PointerKey
 	sequentialPointersChecked bool
+	enqItemKeys               []queue.ItemKey
+	enqItemKeysChecked        bool
 	env                       partition.MutationEnvelope
 	lastSeq                   partition.PartitionSeq
+	stagedInWAL               bool
+	externallyApplied         bool
 	committed                 bool
 	applied                   bool
 	aborted                   bool
+	uncertainCommit           bool
 	closedDone                bool
 	done                      chan struct{}
 	outcome                   *applyOutcome
 	err                       error
+}
+
+type recoveredColdKey struct {
+	qid        uint64
+	itemKey    queue.ItemKey
+	enqueueSeq uint64
+}
+
+type pendingColdRewriteDelete struct {
+	key        queue.ItemKey
+	enqueueSeq uint64
+	srcQID     uint64
+	dstQID     uint64
 }
 
 // closeDoneLocked closes q.done at most once. Caller holds p.commitMu.
@@ -347,8 +372,8 @@ type Partition struct {
 	commitMu    lockrank.Mutex[lockrank.QueueCommit]
 
 	// stageOrderMu serializes primary staging and OnEnvelope delivery in strict
-	// FirstSeq order without holding any lockrank mutex across OnEnvelope.
-	stageOrderMu sync.Mutex
+	// FirstSeq order without holding any lower lockrank mutex across OnEnvelope.
+	stageOrderMu lockrank.Mutex[lockrank.QueueGroupPartStage]
 
 	// checkpointMu serializes Checkpoint, RestoreFromCheckpoint, and Close
 	// outside coldGateMu and commitMu so checkpoint disk I/O runs off-lock.
@@ -375,18 +400,27 @@ type Partition struct {
 	minUncheckpointedWALSeq uint64
 	hasCheckpointed         bool
 	dirtyCheckpoint         bool
+	hasExternalSeqGaps      bool
 	ckptInFlight            bool
 	ckptInFlightMinWALSeq   uint64
 	ckptInFlightDirty       bool
 	reconciledColdQIDs      map[uint64]uint64
 	unreconciledColdQIDs    map[uint64]uint64
+	recoveredColdPostCkpt   map[recoveredColdKey]int64
+	pendingRewriteDeletes   []pendingColdRewriteDelete
 	pendingQueue            []*queuedEnvelope
 	termCounter             uint64
 	lastAppliedNowMS        int64
 
+	// Lock-free O(1) live state counters for HasLeaderWork.
+	liveHotItems   atomic.Int64
+	liveColdItems  atomic.Int64
+	liveParkedPtrs atomic.Int64
+
 	// Observability & invariant counters.
 	followerColdPayloadReads atomic.Uint64
 	followerExactIndexProbes atomic.Uint64
+	coldSegmentMissing       atomic.Uint64
 	scavengeDropped          atomic.Int64
 
 	// coldMutateGen is incremented whenever a cold item is rewritten in place
@@ -417,28 +451,29 @@ func Open(ctx context.Context, cfg Config) (*Partition, error) {
 	}
 
 	p := &Partition{
-		cfg:                  cfg,
-		partID:               cfg.PartitionID,
-		clock:                cfg.Clock,
-		cold:                 cfg.ColdStore,
-		index:                cfg.Index,
-		sink:                 cfg.ReadySink,
-		arena:                arena,
-		ownsArena:            ownsArena,
-		budget:               cfg.Budget,
-		inProg:               newInProgStore(),
-		prov:                 newProvStore(1),
-		tracker:              newTrackerStore(),
-		itemPtrHint:          newItemPtrIndex(),
-		runs:                 newRunLifecycleStore(),
-		seen:                 newSeenRing(),
-		telemetry:            newTelemetryStore(),
-		reconciledColdQIDs:   make(map[uint64]uint64),
-		unreconciledColdQIDs: make(map[uint64]uint64),
-		ownershipEpoch:       cfg.OwnershipEpoch,
-		seq:                  partition.NewSequencer(0),
-		qidSeq:               desc.NewQueueIDSeq(0),
-		termCounter:          1,
+		cfg:                   cfg,
+		partID:                cfg.PartitionID,
+		clock:                 cfg.Clock,
+		cold:                  cfg.ColdStore,
+		index:                 cfg.Index,
+		sink:                  cfg.ReadySink,
+		arena:                 arena,
+		ownsArena:             ownsArena,
+		budget:                cfg.Budget,
+		inProg:                newInProgStore(),
+		prov:                  newProvStore(1),
+		tracker:               newTrackerStore(),
+		itemPtrHint:           newItemPtrIndex(),
+		runs:                  newRunLifecycleStore(),
+		seen:                  newSeenRing(),
+		telemetry:             newTelemetryStore(),
+		reconciledColdQIDs:    make(map[uint64]uint64),
+		unreconciledColdQIDs:  make(map[uint64]uint64),
+		recoveredColdPostCkpt: make(map[recoveredColdKey]int64),
+		ownershipEpoch:        cfg.OwnershipEpoch,
+		seq:                   partition.NewSequencer(0),
+		qidSeq:                desc.NewQueueIDSeq(0),
+		termCounter:           1,
 	}
 	p.role.Store(uint32(cfg.Role))
 	p.epochAtomic.Store(uint64(cfg.OwnershipEpoch))
@@ -472,7 +507,7 @@ func Open(ctx context.Context, cfg Config) (*Partition, error) {
 	}
 
 	if cfg.Index != nil {
-		maxDelSeq, err := p.loadDurableItemDeletes()
+		maxDelSeq, err := p.loadDurableItemDeletes(ctx)
 		if err != nil {
 			if ownsArena {
 				arena.Close()
@@ -523,6 +558,11 @@ func (p *Partition) Close() error {
 	p.pendingQueue = nil
 	clear(p.reconciledColdQIDs)
 	clear(p.unreconciledColdQIDs)
+	clear(p.recoveredColdPostCkpt)
+	p.pendingRewriteDeletes = nil
+	p.liveHotItems.Store(0)
+	p.liveColdItems.Store(0)
+	p.liveParkedPtrs.Store(0)
 	p.commitMu.Unlock()
 
 	p.prov.ClearAll()
@@ -570,6 +610,96 @@ func (p *Partition) FollowerColdPayloadReads() uint64 {
 
 func (p *Partition) FollowerExactIndexProbes() uint64 {
 	return p.followerExactIndexProbes.Load()
+}
+
+// ColdSegmentMissingCount returns the number of primary cold reads that failed
+// with ErrColdSegmentMissing after retries exhausted.
+func (p *Partition) ColdSegmentMissingCount() uint64 {
+	return p.coldSegmentMissing.Load()
+}
+
+// HasLeaderWork reports in lock-free O(1) time whether this partition holds any
+// queued hot or cold items, parked pointers, active confirmed leases, or
+// volatile provisional reservations.
+func (p *Partition) HasLeaderWork() bool {
+	if p.closedAtomic.Load() {
+		return false
+	}
+	return p.liveHotItems.Load() > 0 ||
+		p.liveColdItems.Load() > 0 ||
+		p.liveParkedPtrs.Load() > 0 ||
+		p.inProg.Len() > 0 ||
+		p.prov.Len() > 0
+}
+
+func updateColdMin(curMin int64, curHeadSeq uint64, hasCold bool, atMS int64, enqSeq uint64) (int64, uint64) {
+	if !hasCold || atMS < curMin ||
+		(atMS == curMin && enqSeq > 0 && (curHeadSeq == 0 || enqSeq < curHeadSeq)) {
+		return atMS, enqSeq
+	}
+	return curMin, curHeadSeq
+}
+
+func (p *Partition) pushHotLocked(st *partitionStripe, h desc.QueueHandle, hi desc.HotItem) error {
+	if err := st.store.PushHot(h, hi); err != nil {
+		return err
+	}
+	p.liveHotItems.Add(1)
+	return nil
+}
+
+func (p *Partition) deleteHotByIDLocked(st *partitionStripe, h desc.QueueHandle, k queue.ItemKey) (desc.HotItem, bool, error) {
+	hi, ok, err := st.store.DeleteByID(h, k)
+	if ok {
+		p.liveHotItems.Add(-1)
+	}
+	return hi, ok, err
+}
+
+func (p *Partition) popEvictableTailLocked(
+	st *partitionStripe,
+	h desc.QueueHandle,
+	maxItems int,
+	maxSeq uint64,
+	minAtMS int64,
+	afterKey queue.ItemKey,
+	hasAfter bool,
+	dst []desc.HotItem,
+) ([]desc.HotItem, error) {
+	popped, err := st.store.PopEvictableTail(h, maxItems, maxSeq, minAtMS, afterKey, hasAfter, dst)
+	if len(popped) > 0 {
+		p.liveHotItems.Add(-int64(len(popped)))
+	}
+	return popped, err
+}
+
+func (p *Partition) setColdStateLocked(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor, newCount uint32, minAtMS int64, headSeq uint64) error {
+	oldCount := d.ColdCount()
+	if err := st.store.SetColdState(h, newCount, minAtMS, headSeq); err != nil {
+		return err
+	}
+	if delta := int64(newCount) - int64(oldCount); delta != 0 {
+		p.liveColdItems.Add(delta)
+	}
+	return nil
+}
+
+func (p *Partition) setParkedLocked(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor, wakeAtMS int64) {
+	wasParked := d.HasFlag(desc.FlagParked)
+	_ = st.store.SetFlag(h, desc.FlagParked)
+	_ = st.store.SetParkSide(h, desc.ParkSide{WakeAtMS: wakeAtMS})
+	if !wasParked {
+		p.liveParkedPtrs.Add(1)
+	}
+}
+
+func (p *Partition) clearParkedLocked(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor) {
+	if !d.HasFlag(desc.FlagParked) {
+		return
+	}
+	_ = st.store.ClearFlag(h, desc.FlagParked)
+	_ = st.store.ClearParkSide(h)
+	p.liveParkedPtrs.Add(-1)
 }
 
 func (p *Partition) OwnershipEpoch() partition.OwnershipEpoch {
@@ -749,6 +879,8 @@ func (p *Partition) Stats() Stats {
 		ProvisionalItems:         p.prov.Len(),
 		FollowerColdPayloadReads: p.followerColdPayloadReads.Load(),
 		FollowerExactIndexProbes: p.followerExactIndexProbes.Load(),
+		PendingFinalizeCount:     p.runs.PendingFinalizeCount(),
+		ColdSegmentMissing:       p.coldSegmentMissing.Load(),
 	}
 	p.commitMu.Unlock()
 
@@ -952,7 +1084,8 @@ func (p *Partition) GetItemPayload(ctx context.Context, ptr queue.PointerKey, it
 				if attempt == 0 {
 					continue
 				}
-				return nil, false, nil
+				p.coldSegmentMissing.Add(1)
+				return nil, false, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
 			}
 			return nil, false, err
 		}
@@ -1009,7 +1142,8 @@ func (p *Partition) readEntryBodyPrimary(ctx context.Context, entry InProgEntry)
 				if attempt == 0 {
 					continue
 				}
-				return itemBody{}, queue.ErrNotFound
+				p.coldSegmentMissing.Add(1)
+				return itemBody{}, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
 			}
 			return itemBody{}, err
 		}
@@ -1171,14 +1305,11 @@ func (p *Partition) EnqueueBatch(ctx context.Context, reqs []queue.EnqueueReq) (
 }
 
 // checkColdDuplicateCommitLocked checks coldstore for an existing live copy of
-// (ptr, itemKey) using the lock-free in-RAM Bloom filter on both Primary and
-// Follower. On a Bloom positive it checks coldstore.LookupByItemKey without
-// tripping followerExactIndexProbes (which tracks lease replay probes) and
-// never reads cold payloads on RoleFollower.
-//
-// When replayEnqSeq > 0 and an existing cold record has matching EnqueueSeq,
-// alreadyInCold is returned true (with dup=false) so crash recovery replay
-// avoids double-counting ColdCount while still running lifecycle side effects.
+// (ptr, itemKey). During crash-recovery replay (replayEnqSeq > 0), it first
+// checks the startup-populated in-RAM recoveredColdPostCkpt table with zero
+// Pebble I/O on both Primary and Follower. On RoleFollower, it performs zero
+// coldstore exact-index probes and zero coldlog payload reads (Primary
+// prevalidates cold duplicates before WAL append).
 func (p *Partition) checkColdDuplicateCommitLocked(
 	ctx context.Context,
 	ptr queue.PointerKey,
@@ -1197,9 +1328,24 @@ func (p *Partition) checkColdDuplicateCommitLocked(
 	coldCnt := d.ColdCount()
 	st.mu.Unlock()
 
-	unrecMax, hasUnrec := p.unreconciledColdQIDs[qid]
-	checkUnrec := hasUnrec && replayEnqSeq > 0 && replayEnqSeq <= unrecMax
-	if coldCnt == 0 && !checkUnrec {
+	if replayEnqSeq > 0 {
+		if len(p.recoveredColdPostCkpt) > 0 {
+			rk := recoveredColdKey{qid: qid, itemKey: itemKey, enqueueSeq: replayEnqSeq}
+			if _, foundRec := p.recoveredColdPostCkpt[rk]; foundRec {
+				return false, true, [16]byte{}, nil
+			}
+		}
+		// WAL apply executes identically on Primary and Follower with zero
+		// coldstore exact-index probes and zero coldlog payload reads; Primary
+		// prevalidates cold duplicates before WAL append (replayEnqSeq == 0).
+		return false, false, [16]byte{}, nil
+	}
+
+	if p.Role() == RoleFollower {
+		return false, false, [16]byte{}, nil
+	}
+
+	if coldCnt == 0 {
 		return false, false, [16]byte{}, nil
 	}
 
@@ -1207,73 +1353,46 @@ func (p *Partition) checkColdDuplicateCommitLocked(
 		return false, false, [16]byte{}, nil
 	}
 
-	var ci coldstore.ColdItem
-	var found bool
-	if p.Role() == RolePrimary {
-		ci, found, err = p.lookupColdByItemKey(ctx, qid, itemKey)
-	} else {
-		ci, found, err = p.cold.LookupByItemKey(ctx, qid, itemKey)
-	}
-	if err != nil || !found {
-		return false, false, [16]byte{}, err
-	}
-	if replayEnqSeq > 0 && ci.EnqueueSeq == replayEnqSeq {
-		return false, true, [16]byte{}, nil
-	}
-	if p.tracker.isItemTombstoned(ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq) {
-		return false, false, [16]byte{}, nil
-	}
-	isFin := ci.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(ptr)
-	if !isFin && p.tracker.isGroupHashCanceledAt(ci.GroupIDHash, ci.EnqueueSeq) {
-		return false, false, [16]byte{}, nil
-	}
-	if p.Role() != RolePrimary {
-		if !isFin && p.tracker.hasBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq) {
-			// Fast path: when opGroupID matches ci.GroupIDHash, evaluate
-			// isBulkCanceled directly in memory with zero disk reads.
-			if opGroupID != ([16]byte{}) && groupIDHash64(opGroupID) == ci.GroupIDHash {
-				if p.tracker.isBulkCanceled(ptr.Scope.L4, opGroupID, ci.EnqueueSeq) {
-					return false, false, [16]byte{}, nil
-				}
-				return true, false, [16]byte{}, nil
-			}
-			// Cross-group duplicate under an active time-windowed BulkCancel:
-			// read ci.Ref directly (without inflating lease-replay metrics) so
-			// Primary and Follower evaluate the exact GroupID identically.
-			body, derr := func() (itemBody, error) {
-				lease, rerr := p.cold.ReadPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
-				if rerr != nil {
-					return itemBody{}, rerr
-				}
-				defer lease.Release()
-				return decodeItemBody(lease.Payload(0))
-			}()
-			if derr != nil {
-				return false, false, [16]byte{}, derr
-			}
-			if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
-				p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
-				return false, false, [16]byte{}, nil
-			}
+	for attempt := 0; attempt < 4; attempt++ {
+		ci, found, err := p.lookupColdByItemKey(ctx, qid, itemKey)
+		if err != nil || !found {
+			return false, false, [16]byte{}, err
 		}
-		return true, false, [16]byte{}, nil
-	}
-	body, derr := func() (itemBody, error) {
-		lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
-		if rerr != nil {
-			return itemBody{}, rerr
+		if replayEnqSeq > 0 && ci.EnqueueSeq == replayEnqSeq {
+			return false, true, [16]byte{}, nil
 		}
-		defer lease.Release()
-		return decodeItemBody(lease.Payload(0))
-	}()
-	if derr != nil {
-		return false, false, [16]byte{}, derr
+		if p.tracker.isItemTombstoned(ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq) {
+			return false, false, [16]byte{}, nil
+		}
+		isFin := ci.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(ptr)
+		if !isFin && p.tracker.isGroupHashCanceledAt(ci.GroupIDHash, ci.EnqueueSeq) {
+			return false, false, [16]byte{}, nil
+		}
+		body, derr := func() (itemBody, error) {
+			lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
+			if rerr != nil {
+				return itemBody{}, rerr
+			}
+			defer lease.Release()
+			return decodeItemBody(lease.Payload(0))
+		}()
+		if derr != nil {
+			if isTransientSegmentNotFound(derr) {
+				if attempt < 3 {
+					continue
+				}
+				p.coldSegmentMissing.Add(1)
+				return false, false, [16]byte{}, fmt.Errorf("%w: %w", ErrColdSegmentMissing, derr)
+			}
+			return false, false, [16]byte{}, derr
+		}
+		if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
+			p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
+			return false, false, [16]byte{}, nil
+		}
+		return true, false, body.GroupID, nil
 	}
-	if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
-		p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
-		return false, false, [16]byte{}, nil
-	}
-	return true, false, body.GroupID, nil
+	return false, false, [16]byte{}, nil
 }
 
 // only cold index fields go into this pool.  keeping decoded payloads
@@ -1301,7 +1420,10 @@ func compareDueCandidate(a, b dueCandidate) int {
 	if a.atMS > b.atMS {
 		return 1
 	}
-	return bytes.Compare(a.itemKey[:], b.itemKey[:])
+	if c := bytes.Compare(a.itemKey[:], b.itemKey[:]); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.enqueueSeq, b.enqueueSeq)
 }
 
 // ClaimBatch leases up to req.MaxItems due items from req.Pointer in exact
@@ -1565,19 +1687,40 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			slices.SortFunc(merged, compareDueCandidate)
 		}
 
-		// Resolve payloads lazily in batches of up to maxItems so we never read
-		// cold payloads beyond the needed items.
+		// Resolve payloads lazily in batches of up to maxItems (and respecting
+		// req.MaxBytes when set) so unneeded cold payloads are never read.
 		live = slices.Grow(live[:0], min(maxItems, len(merged)))
+		var liveBytes int64
+		byteBudgetFull := false
 		var liveKeys map[queue.ItemKey]struct{}
 		if maxItems > 1 && len(reading) == 0 {
 			liveKeys = make(map[queue.ItemKey]struct{}, min(maxItems, len(merged)))
 		}
 		var batchColdRefs []coldlog.PayloadRef
 		var batchColdPos []int
+		var batchColdCanceled []bool
 		retrySegNotFound := false
-		for offset := 0; offset < len(merged) && len(live) < maxItems; {
+		for offset := 0; offset < len(merged) && len(live) < maxItems && !byteBudgetFull; {
 			need := maxItems - len(live)
 			chunkEnd := min(offset+need, len(merged))
+			if req.MaxBytes > 0 {
+				var projBytes int64
+				limitEnd := offset
+				for idx := offset; idx < chunkEnd; idx++ {
+					est := int64(merged[idx].encodedLen)
+					if est > itemBodyHdrLen {
+						est -= itemBodyHdrLen
+					}
+					if limitEnd > offset && liveBytes+projBytes+est > req.MaxBytes {
+						break
+					}
+					projBytes += est
+					limitEnd = idx + 1
+				}
+				if limitEnd > offset {
+					chunkEnd = limitEnd
+				}
+			}
 			batchColdRefs = batchColdRefs[:0]
 			batchColdPos = batchColdPos[:0]
 			for idx := offset; idx < chunkEnd; idx++ {
@@ -1585,6 +1728,12 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					batchColdRefs = append(batchColdRefs, merged[idx].coldItem.Ref)
 					batchColdPos = append(batchColdPos, idx)
 				}
+			}
+			if cap(batchColdCanceled) < len(batchColdPos) {
+				batchColdCanceled = make([]bool, len(batchColdPos))
+			} else {
+				batchColdCanceled = batchColdCanceled[:len(batchColdPos)]
+				clear(batchColdCanceled)
 			}
 			if len(batchColdRefs) > 0 {
 				if err := func() error {
@@ -1594,7 +1743,20 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					}
 					defer lease.Release()
 					for i, pos := range batchColdPos {
-						body, derr := decodeItemBody(lease.Payload(i))
+						rawPay := lease.Payload(i)
+						if needPayloadCancelCheck {
+							flags, gid, herr := decodeItemBodyHeader(rawPay)
+							if herr != nil {
+								return herr
+							}
+							if !isFinalizeItem(flags, req.Pointer, gid, merged[pos].itemKey) &&
+								p.tracker.isCanceled(merged[pos].itemKey, gid, req.Pointer.Scope.L4, merged[pos].enqueueSeq) {
+								batchColdCanceled[i] = true
+								merged[pos].bodyDecoded = true
+								continue
+							}
+						}
+						body, derr := decodeItemBody(rawPay)
 						if derr != nil {
 							return derr
 						}
@@ -1605,27 +1767,37 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					}
 					return nil
 				}(); err != nil {
-					if isTransientSegmentNotFound(err) && segNotFoundRetries < 3 {
-						segNotFoundRetries++
-						if coldMemo != nil {
-							clear(coldMemo)
+					if isTransientSegmentNotFound(err) {
+						if segNotFoundRetries < 3 {
+							segNotFoundRetries++
+							if coldMemo != nil {
+								clear(coldMemo)
+							}
+							retrySegNotFound = true
+							break
 						}
-						retrySegNotFound = true
-						break
+						p.coldSegmentMissing.Add(1)
+						return ClaimBatchResp{}, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
 					}
 					return ClaimBatchResp{}, err
 				}
 			}
+			coldBatchIdx := 0
 			for idx := offset; idx < chunkEnd && len(live) < maxItems; idx++ {
 				c := merged[idx]
+				preCanceled := false
+				if coldBatchIdx < len(batchColdPos) && batchColdPos[coldBatchIdx] == idx {
+					preCanceled = batchColdCanceled[coldBatchIdx]
+					coldBatchIdx++
+				}
 				if liveKeys != nil {
 					if _, dup := liveKeys[c.itemKey]; dup {
 						continue
 					}
 				}
 				if c.isCold {
-					canceled := false
-					if needPayloadCancelCheck &&
+					canceled := preCanceled
+					if !canceled && needPayloadCancelCheck &&
 						!isFinalizeItem(c.body.Flags, req.Pointer, c.body.GroupID, c.itemKey) &&
 						p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) {
 						canceled = true
@@ -1648,10 +1820,16 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					if canceled {
 						continue
 					}
+					itemBytes := int64(len(c.body.Payload))
+					if req.MaxBytes > 0 && len(live) > 0 && liveBytes+itemBytes > req.MaxBytes {
+						byteBudgetFull = true
+						break
+					}
 					if liveKeys != nil {
 						liveKeys[c.itemKey] = struct{}{}
 					}
 					live = append(live, c)
+					liveBytes += itemBytes
 				} else {
 					var ok bool
 					hotRawBuf, ok = p.arena.ReadInto(ArenaHandle(c.hotItem.PayloadRef), hotRawBuf[:0])
@@ -1661,6 +1839,11 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					body, derr := decodeItemBody(hotRawBuf)
 					if derr != nil {
 						return ClaimBatchResp{}, derr
+					}
+					itemBytes := int64(len(body.Payload))
+					if req.MaxBytes > 0 && len(live) > 0 && liveBytes+itemBytes > req.MaxBytes {
+						byteBudgetFull = true
+						break
 					}
 					c.body = body
 					c.encodedLen = uint32(len(hotRawBuf))
@@ -1674,6 +1857,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 						liveKeys[c.itemKey] = struct{}{}
 					}
 					live = append(live, c)
+					liveBytes += itemBytes
 				}
 			}
 			offset = chunkEnd
@@ -1690,7 +1874,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		// while a later hot item filled live).
 		needMoreCold := false
 		if len(reading) == 0 && coldCount > 0 && coldLen == scanLimit && scanLimit < maxScanLimit {
-			if len(live) < maxItems {
+			if len(live) < maxItems && !byteBudgetFull {
 				needMoreCold = true
 			} else if len(live) > 0 {
 				lastLive := live[len(live)-1]
@@ -2763,7 +2947,7 @@ func (p *Partition) TryReclaimBytes(targetBytes int64) int64 {
 			if !ok || d.HotLen() == 0 || d.ProvisionalCount() > 0 {
 				continue
 			}
-			popped, _ := st.store.PopEvictableTail(h, 8, appliedSeq, 0, queue.ItemKey{}, false, nil)
+			popped, _ := p.popEvictableTailLocked(st, h, 8, appliedSeq, 0, queue.ItemKey{}, false, nil)
 			if len(popped) == 0 {
 				continue
 			}
@@ -2783,10 +2967,21 @@ func (p *Partition) TryReclaimBytes(targetBytes int64) int64 {
 			if derr != nil {
 				st.mu.Lock()
 				if h, _, ok := st.store.LookupByID(c.qid); ok {
-					_ = st.store.PushHot(h, c.item)
+					_ = p.pushHotLocked(st, h, c.item)
 				}
 				st.mu.Unlock()
 				continue
+			}
+			if c.item.LastMutSeq > uint64(p.checkpointSeq) && c.item.EnqueueSeq <= uint64(p.checkpointSeq) {
+				if merr := p.persistColdRewriteMarker(ctx, c.item.ItemKey, c.item.EnqueueSeq, c.item.LastMutSeq, 0, c.qid, walSeq); merr != nil {
+					st.mu.Lock()
+					if h, _, ok := st.store.LookupByID(c.qid); ok {
+						_ = p.pushHotLocked(st, h, c.item)
+					}
+					st.mu.Unlock()
+					continue
+				}
+				p.tracker.recordColdRewriteMarker(c.item.ItemKey, c.item.EnqueueSeq, c.item.LastMutSeq, 0, c.qid, false)
 			}
 			if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
 				QueueID:     c.qid,
@@ -2803,7 +2998,7 @@ func (p *Partition) TryReclaimBytes(targetBytes int64) int64 {
 				// Restore item back to hot on storage error without leaking ArenaHandle.
 				st.mu.Lock()
 				if h, _, ok := st.store.LookupByID(c.qid); ok {
-					_ = st.store.PushHot(h, c.item)
+					_ = p.pushHotLocked(st, h, c.item)
 				}
 				st.mu.Unlock()
 				continue
@@ -2813,11 +3008,8 @@ func (p *Partition) TryReclaimBytes(targetBytes int64) int64 {
 			if h, d, ok := st.store.LookupByID(c.qid); ok {
 				coldCount := d.ColdCount() + 1
 				coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
-				if !hasCold || c.item.AtMS < coldMin {
-					coldMin = c.item.AtMS
-					coldHeadSeq = c.item.EnqueueSeq
-				}
-				_ = st.store.SetColdState(h, coldCount, coldMin, coldHeadSeq)
+				coldMin, coldHeadSeq = updateColdMin(coldMin, coldHeadSeq, hasCold, c.item.AtMS, c.item.EnqueueSeq)
+				_ = p.setColdStateLocked(st, h, d, coldCount, coldMin, coldHeadSeq)
 			}
 			st.mu.Unlock()
 

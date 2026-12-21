@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1727,4 +1728,568 @@ func TestReadCountersByCaller(t *testing.T) {
 			t.Fatalf("%s got %d reads, %d bytes", name, counter.Calls.Load(), counter.Bytes.Load())
 		}
 	}
+}
+
+type gatingSyncFS struct {
+	sys.FileStore
+	mu          sync.Mutex
+	gateNext    bool
+	syncStarted chan struct{}
+	releaseSync chan struct{}
+}
+
+func (g *gatingSyncFS) armNextSyncGate() (started <-chan struct{}, release chan struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := make(chan struct{}, 1)
+	rel := make(chan struct{})
+	g.gateNext = true
+	g.syncStarted = st
+	g.releaseSync = rel
+	return st, rel
+}
+
+func (g *gatingSyncFS) Open(name string) (sys.File, error) {
+	f, err := g.FileStore.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &gatingSyncFile{File: f, parent: g}, nil
+}
+
+type gatingSyncFile struct {
+	sys.File
+	parent *gatingSyncFS
+}
+
+func (f *gatingSyncFile) Fdatasync() error {
+	f.parent.mu.Lock()
+	var started chan struct{}
+	var release chan struct{}
+	if f.parent.gateNext {
+		f.parent.gateNext = false
+		started = f.parent.syncStarted
+		release = f.parent.releaseSync
+	}
+	f.parent.mu.Unlock()
+
+	if started != nil {
+		started <- struct{}{}
+		<-release
+	}
+	return f.File.Fdatasync()
+}
+
+func TestSyncAllOffWriteMuConcurrentAppendAndWALFloor(t *testing.T) {
+	t.Run("ConcurrentAppendsProceedAndKeepWALFloorPinned", func(t *testing.T) {
+		simFS := newAlignedSimFS(9101)
+		gfs := &gatingSyncFS{FileStore: simFS}
+		st := openTestStore(t, gfs, nil, 32*PageSize, nil)
+		defer st.Close()
+
+		ref1, err := st.Append(1, 10, 0, []byte("m1"), bytes.Repeat([]byte("A"), 1200))
+		if err != nil {
+			t.Fatalf("Append 1: %v", err)
+		}
+		if floor := st.WALReclaimFloor(); floor != 10 {
+			t.Fatalf("WALReclaimFloor before SyncAll = %d, want 10", floor)
+		}
+
+		// Gate the Fdatasync inside SyncAll #1.
+		syncStarted, releaseSync := gfs.armNextSyncGate()
+		sync1Done := make(chan error, 1)
+		go func() {
+			sync1Done <- st.SyncAll()
+		}()
+
+		select {
+		case <-syncStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for SyncAll Fdatasync to start")
+		}
+
+		// While SyncAll #1 is blocked in Fdatasync, concurrent Appends must NOT block on writeMu.
+		appendDone := make(chan struct{})
+		var ref2, ref3 PayloadRef
+		var appendErr error
+		go func() {
+			defer close(appendDone)
+			ref2, appendErr = st.Append(1, 20, 0, []byte("m2"), bytes.Repeat([]byte("B"), 1400))
+			if appendErr != nil {
+				return
+			}
+			ref3, appendErr = st.Append(2, 25, 0, []byte("m3"), bytes.Repeat([]byte("C"), 900))
+		}()
+
+		select {
+		case <-appendDone:
+		case <-time.After(5 * time.Second):
+			close(releaseSync)
+			t.Fatal("Append blocked while SyncAll was executing Fdatasync")
+		}
+		if appendErr != nil {
+			close(releaseSync)
+			t.Fatalf("concurrent Append failed: %v", appendErr)
+		}
+
+		// Verify concurrent appends are immediately readable and WAL floor is still 10.
+		if got, err := st.ReadPayload(context.Background(), 0, ref2); err != nil || !bytes.Equal(got, bytes.Repeat([]byte("B"), 1400)) {
+			close(releaseSync)
+			t.Fatalf("ReadPayload ref2 while sync in-flight: err=%v len=%d", err, len(got))
+		}
+		if floor := st.WALReclaimFloor(); floor != 10 {
+			close(releaseSync)
+			t.Fatalf("WALReclaimFloor while SyncAll #1 in-flight = %d, want 10", floor)
+		}
+
+		// Start concurrent SyncAll #2 that will sync ref2/ref3, gated separately.
+		sync2Started, releaseSync2 := gfs.armNextSyncGate()
+		sync2Done := make(chan error, 1)
+		go func() {
+			sync2Done <- st.SyncAll()
+		}()
+		select {
+		case <-sync2Started:
+		case <-time.After(5 * time.Second):
+			close(releaseSync)
+			t.Fatal("timed out waiting for SyncAll #2 Fdatasync to start")
+		}
+
+		// Release SyncAll #1 first. WALReclaimFloor MUST advance from 10 to 20 (never 0!).
+		close(releaseSync)
+		if err := <-sync1Done; err != nil {
+			close(releaseSync2)
+			t.Fatalf("SyncAll #1 failed: %v", err)
+		}
+		if floor := st.WALReclaimFloor(); floor != 20 {
+			close(releaseSync2)
+			t.Fatalf("WALReclaimFloor after SyncAll #1 with unsynced concurrent appends = %d, want 20", floor)
+		}
+
+		// Release SyncAll #2; now all spans are synced and WALReclaimFloor drops to 0.
+		close(releaseSync2)
+		if err := <-sync2Done; err != nil {
+			t.Fatalf("SyncAll #2 failed: %v", err)
+		}
+		if floor := st.WALReclaimFloor(); floor != 0 {
+			t.Fatalf("WALReclaimFloor after SyncAll #2 = %d, want 0", floor)
+		}
+
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Reopen and verify all three records survived cleanly.
+		st2 := openTestStore(t, simFS, nil, 32*PageSize, nil)
+		defer st2.Close()
+		for i, tc := range []struct {
+			ref  PayloadRef
+			want []byte
+		}{
+			{ref1, bytes.Repeat([]byte("A"), 1200)},
+			{ref2, bytes.Repeat([]byte("B"), 1400)},
+			{ref3, bytes.Repeat([]byte("C"), 900)},
+		} {
+			got, err := st2.ReadPayload(context.Background(), 0, tc.ref)
+			if err != nil || !bytes.Equal(got, tc.want) {
+				t.Fatalf("reopened record %d mismatch: err=%v len=%d", i, err, len(got))
+			}
+		}
+	})
+
+	t.Run("CrashAfterSync1WhileConcurrentAppendUnsynced", func(t *testing.T) {
+		simFS := newAlignedSimFS(9102)
+		gfs := &gatingSyncFS{FileStore: simFS}
+		st := openTestStore(t, gfs, nil, 32*PageSize, nil)
+
+		ref1, err := st.Append(1, 100, 0, []byte("m1"), bytes.Repeat([]byte("X"), 1500))
+		if err != nil {
+			t.Fatalf("Append 1: %v", err)
+		}
+		syncStarted, releaseSync := gfs.armNextSyncGate()
+		syncDone := make(chan error, 1)
+		go func() {
+			syncDone <- st.SyncAll()
+		}()
+		<-syncStarted
+
+		// Concurrent append during off-lock Fdatasync.
+		ref2, err := st.Append(1, 200, 0, []byte("m2"), bytes.Repeat([]byte("Y"), 1600))
+		if err != nil {
+			close(releaseSync)
+			t.Fatalf("concurrent Append 2: %v", err)
+		}
+		close(releaseSync)
+		if err := <-syncDone; err != nil {
+			t.Fatalf("SyncAll: %v", err)
+		}
+
+		// WALReclaimFloor must remain pinned at 200 before crash.
+		if floor := st.WALReclaimFloor(); floor != 200 {
+			t.Fatalf("WALReclaimFloor = %d, want 200", floor)
+		}
+
+		// Simulate abrupt power loss dropping unsynced writes.
+		simFS.Crash(sim.PowerLossDropAll)
+
+		st2 := openTestStore(t, simFS, nil, 32*PageSize, nil)
+		defer st2.Close()
+
+		// Synced record 1 must survive 100% intact.
+		got1, err := st2.ReadPayload(context.Background(), 0, ref1)
+		if err != nil || !bytes.Equal(got1, bytes.Repeat([]byte("X"), 1500)) {
+			t.Fatalf("synced record 1 lost after crash: err=%v", err)
+		}
+		// Unsynced record 2 was dropped cleanly (not torn/corrupt).
+		if _, err := st2.ReadPayload(context.Background(), 0, ref2); !errors.Is(err, ErrOffsetOutOfRange) {
+			t.Fatalf("expected ErrOffsetOutOfRange for dropped unsynced ref2, got %v", err)
+		}
+	})
+}
+
+type partialWriteENOSPCFS struct {
+	sys.FileStore
+	mu          sync.Mutex
+	failCount   int
+	failErr     error
+	partialOnce bool
+	truncErr    error
+}
+
+func (p *partialWriteENOSPCFS) Open(name string) (sys.File, error) {
+	f, err := p.FileStore.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return &partialWriteENOSPCFile{File: f, parent: p}, nil
+}
+
+type partialWriteENOSPCFile struct {
+	sys.File
+	parent *partialWriteENOSPCFS
+}
+
+func (f *partialWriteENOSPCFile) Pwrite(b []byte, off int64) (int, error) {
+	f.parent.mu.Lock()
+	fail := f.parent.failCount > 0
+	ferr := f.parent.failErr
+	partial := f.parent.partialOnce
+	if fail {
+		f.parent.failCount--
+		f.parent.partialOnce = false
+	}
+	f.parent.mu.Unlock()
+
+	if fail {
+		if partial && len(b) > PageSize {
+			n, err := f.File.Pwrite(b[:PageSize], off)
+			if err != nil {
+				return n, err
+			}
+			return n, ferr
+		}
+		return 0, ferr
+	}
+	return f.File.Pwrite(b, off)
+}
+
+func (f *partialWriteENOSPCFile) Truncate(size int64) error {
+	f.parent.mu.Lock()
+	terr := f.parent.truncErr
+	f.parent.mu.Unlock()
+	if terr != nil {
+		return terr
+	}
+	return f.File.Truncate(size)
+}
+
+func TestENOSPCRecoverableWithoutHaltAndRecycleResume(t *testing.T) {
+	t.Run("CapLimitFlushENOSPCAndRecycleRecovery", func(t *testing.T) {
+		fs := newAlignedSimFS(9201)
+		st := openTestStore(t, fs, nil, 8*PageSize, nil)
+
+		// Write and seal 2 full segments (each 32 KiB -> 64 KiB total).
+		var seg1Refs, seg2Refs []PayloadRef
+		for i := 0; i < 6; i++ {
+			r, err := st.Append(1, uint64(i+1), 0, []byte("m"), bytes.Repeat([]byte{byte('a' + i)}, 3500))
+			if err != nil {
+				t.Fatalf("Append seg1 %d: %v", i, err)
+			}
+			seg1Refs = append(seg1Refs, r)
+		}
+		seg1Info, sealed1, err := st.Seal(1)
+		if err != nil || !sealed1 {
+			t.Fatalf("Seal seg1: sealed=%v err=%v", sealed1, err)
+		}
+		for i := 0; i < 6; i++ {
+			r, err := st.Append(1, uint64(10+i), 0, []byte("m"), bytes.Repeat([]byte{byte('A' + i)}, 3500))
+			if err != nil {
+				t.Fatalf("Append seg2 %d: %v", i, err)
+			}
+			seg2Refs = append(seg2Refs, r)
+		}
+		seg2Info, sealed2, err := st.Seal(1)
+		if err != nil || !sealed2 {
+			t.Fatalf("Seal seg2: sealed=%v err=%v", sealed2, err)
+		}
+
+		// Cap disk so active seg3 header (4 KiB) + 1 small buffered record fits,
+		// but the flush triggered by the 2nd record hits ENOSPC.
+		usedBytes := int64(seg1Info.FileSize + seg2Info.FileSize)
+		fs.SetCapacityLimit(usedBytes + 2*PageSize)
+
+		pKeep := bytes.Repeat([]byte("K"), 1500)
+		refKeep, err := st.Append(1, 30, 0, []byte("keep"), pKeep)
+		if err != nil {
+			t.Fatalf("Append small buffered record: %v", err)
+		}
+
+		// Large record pushes buffer over FlushThreshold (2*PageSize) -> hits ENOSPC.
+		pBig := bytes.Repeat([]byte("Z"), 3*PageSize)
+		_, err = st.Append(1, 31, 0, []byte("big"), pBig)
+		if !errors.Is(err, ErrNoSpace) {
+			t.Fatalf("expected ErrNoSpace on Append flush, got %v", err)
+		}
+		if halt := st.HaltedErr(); halt != nil {
+			t.Fatalf("ENOSPC must not latch HaltedErr, got %v", halt)
+		}
+
+		// Reads of both sealed and buffered active records must still work.
+		if got, err := st.ReadPayload(context.Background(), 0, seg2Refs[0]); err != nil || len(got) != 3500 {
+			t.Fatalf("ReadPayload sealed seg2 during ENOSPC: err=%v len=%d", err, len(got))
+		}
+		if got, err := st.ReadPayload(context.Background(), 0, refKeep); err != nil || !bytes.Equal(got, pKeep) {
+			t.Fatalf("ReadPayload buffered active record during ENOSPC: err=%v", err)
+		}
+
+		// Hold a read pin on seg1, mark eligible, then drop pin and RecycleEligible.
+		rpin, err := st.AcquireReadPin(seg1Info.SegmentID)
+		if err != nil {
+			t.Fatalf("AcquireReadPin seg1: %v", err)
+		}
+		deletedNow, err := st.MarkEligibleForRecycle(seg1Info.SegmentID)
+		if err != nil || deletedNow {
+			t.Fatalf("MarkEligibleForRecycle while pinned: deletedNow=%v err=%v", deletedNow, err)
+		}
+		rpin.Release()
+		recycled, err := st.RecycleEligible()
+		if err != nil || recycled != 1 {
+			t.Fatalf("RecycleEligible during ENOSPC: recycled=%d err=%v", recycled, err)
+		}
+
+		// Space is now free: retry the large Append, SyncAll, and Seal.
+		refBig, err := st.Append(1, 31, 0, []byte("big"), pBig)
+		if err != nil {
+			t.Fatalf("Append after RecycleEligible failed: %v", err)
+		}
+		if err := st.SyncAll(); err != nil {
+			t.Fatalf("SyncAll after recovery: %v", err)
+		}
+		seg3Info, sealed3, err := st.Seal(1)
+		if err != nil || !sealed3 {
+			t.Fatalf("Seal seg3 after recovery: sealed=%v err=%v", sealed3, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Reopen and verify all surviving segments and records cleanly.
+		st2 := openTestStore(t, fs, nil, 8*PageSize, nil)
+		defer st2.Close()
+
+		if err := st2.VerifySegment(seg2Info.SegmentID); err != nil {
+			t.Fatalf("VerifySegment seg2: %v", err)
+		}
+		if err := st2.VerifySegment(seg3Info.SegmentID); err != nil {
+			t.Fatalf("VerifySegment seg3: %v", err)
+		}
+		if got, err := st2.ReadPayload(context.Background(), 0, refKeep); err != nil || !bytes.Equal(got, pKeep) {
+			t.Fatalf("reopened refKeep mismatch: err=%v", err)
+		}
+		if got, err := st2.ReadPayload(context.Background(), 0, refBig); err != nil || !bytes.Equal(got, pBig) {
+			t.Fatalf("reopened refBig mismatch: err=%v", err)
+		}
+		_ = seg1Refs
+	})
+
+	t.Run("CreateSegmentENOSPCAndPartialWriteSyscallENOSPC", func(t *testing.T) {
+		simFS := newAlignedSimFS(9202)
+		pfs := &partialWriteENOSPCFS{FileStore: simFS}
+		st := openTestStore(t, pfs, nil, 8*PageSize, nil)
+
+		// Create and seal seg1 first.
+		ref1, err := st.Append(1, 1, 0, nil, bytes.Repeat([]byte("1"), 2000))
+		if err != nil {
+			t.Fatalf("Append 1: %v", err)
+		}
+		seg1Info, _, err := st.Seal(1)
+		if err != nil {
+			t.Fatalf("Seal 1: %v", err)
+		}
+
+		// Inject syscall.ENOSPC during new segment header creation.
+		pfs.mu.Lock()
+		pfs.failCount = 1
+		pfs.failErr = syscall.ENOSPC
+		pfs.mu.Unlock()
+
+		_, err = st.Append(1, 2, 0, nil, []byte("new-seg-fail"))
+		if !errors.Is(err, ErrNoSpace) || !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("expected wrapped ErrNoSpace+syscall.ENOSPC, got %v", err)
+		}
+		if st.HaltedErr() != nil {
+			t.Fatalf("create ENOSPC must not halt store, got %v", st.HaltedErr())
+		}
+
+		// Next Append succeeds cleanly and starts a fresh segment.
+		pFirst := bytes.Repeat([]byte("F"), 1000)
+		refFirst, err := st.Append(1, 2, 0, nil, pFirst)
+		if err != nil {
+			t.Fatalf("Append after create ENOSPC: %v", err)
+		}
+		if err := st.Flush(1); err != nil {
+			t.Fatalf("Flush partial page: %v", err)
+		}
+
+		// Inject partial-write + syscall.ENOSPC on multi-page flush in Append,
+		// AND fail the immediate restore pwrite (simulating persistent/CoW ENOSPC).
+		pfs.mu.Lock()
+		pfs.failCount = 2
+		pfs.partialOnce = true
+		pfs.failErr = syscall.ENOSPC
+		pfs.mu.Unlock()
+
+		pSecond := bytes.Repeat([]byte("S"), 3*PageSize)
+		_, err = st.Append(1, 3, 0, nil, pSecond)
+		if !errors.Is(err, ErrNoSpace) || !errors.Is(err, syscall.ENOSPC) {
+			t.Fatalf("expected partial-write ENOSPC, got %v", err)
+		}
+		if st.HaltedErr() != nil {
+			t.Fatalf("partial-write ENOSPC must not halt store, got %v", st.HaltedErr())
+		}
+
+		// Seal IMMEDIATELY without another Append: dirtyTailPage must force a
+		// clean rewrite of the tail page so FullFileCRC32C and tail padding match.
+		seg2Info, sealed2, err := st.Seal(1)
+		if err != nil || !sealed2 {
+			t.Fatalf("Seal seg2 after partial-write ENOSPC with failed restore: sealed=%v err=%v", sealed2, err)
+		}
+		if err := st.VerifySegment(seg2Info.SegmentID); err != nil {
+			t.Fatalf("VerifySegment seg2 after dirtyTailPage seal: %v", err)
+		}
+		scrubRes, err := st.ScrubNextSegment(context.Background(), 1<<20)
+		if err != nil || scrubRes.Corrupt {
+			t.Fatalf("ScrubNextSegment seg1: res=%+v err=%v", scrubRes, err)
+		}
+		scrubRes, err = st.ScrubNextSegment(context.Background(), 1<<20)
+		if err != nil || scrubRes.Corrupt || !scrubRes.SegmentCompleted || scrubRes.SegmentID != seg2Info.SegmentID {
+			t.Fatalf("ScrubNextSegment seg2 after dirtyTailPage seal: res=%+v err=%v", scrubRes, err)
+		}
+
+		// Retry Append on a new segment, Seal, Close, Reopen -> zero torn bytes.
+		refSecond, err := st.Append(1, 3, 0, nil, pSecond)
+		if err != nil {
+			t.Fatalf("retry Append after partial-write ENOSPC: %v", err)
+		}
+		seg3Info, _, err := st.Seal(1)
+		if err != nil {
+			t.Fatalf("Seal seg3: %v", err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		st2 := openTestStore(t, simFS, nil, 8*PageSize, nil)
+		defer st2.Close()
+		if err := st2.VerifySegment(seg1Info.SegmentID); err != nil {
+			t.Fatalf("VerifySegment seg1: %v", err)
+		}
+		if err := st2.VerifySegment(seg2Info.SegmentID); err != nil {
+			t.Fatalf("VerifySegment seg2: %v", err)
+		}
+		if err := st2.VerifySegment(seg3Info.SegmentID); err != nil {
+			t.Fatalf("VerifySegment seg3: %v", err)
+		}
+		for _, tc := range []struct {
+			ref  PayloadRef
+			want []byte
+		}{
+			{ref1, bytes.Repeat([]byte("1"), 2000)},
+			{refFirst, pFirst},
+			{refSecond, pSecond},
+		} {
+			got, err := st2.ReadPayload(context.Background(), 0, tc.ref)
+			if err != nil || !bytes.Equal(got, tc.want) {
+				t.Fatalf("reopened record mismatch: err=%v", err)
+			}
+		}
+	})
+
+	t.Run("SyncAllENOSPCKeepsWALFloorPinnedWhileEIOLatchesHalt", func(t *testing.T) {
+		fs := newAlignedSimFS(9203)
+		st := openTestStore(t, fs, nil, 16*PageSize, nil)
+		defer st.Close()
+
+		if _, err := st.Append(1, 50, 0, nil, []byte("sync-enospc")); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+		fs.InjectWriteError(syscall.ENOSPC, 1)
+		if err := st.SyncAll(); !errors.Is(err, ErrNoSpace) {
+			t.Fatalf("expected ErrNoSpace on SyncAll, got %v", err)
+		}
+		if st.HaltedErr() != nil {
+			t.Fatalf("SyncAll ENOSPC must not halt store, got %v", st.HaltedErr())
+		}
+		if floor := st.WALReclaimFloor(); floor != 50 {
+			t.Fatalf("WALReclaimFloor after failed SyncAll = %d, want 50", floor)
+		}
+
+		// Retry SyncAll after space returns -> succeeds and clears WAL floor.
+		if err := st.SyncAll(); err != nil {
+			t.Fatalf("SyncAll retry: %v", err)
+		}
+		if floor := st.WALReclaimFloor(); floor != 0 {
+			t.Fatalf("WALReclaimFloor after SyncAll retry = %d, want 0", floor)
+		}
+
+		// Contrast: fatal EIO still latches ErrColdHalted permanently.
+		if _, err := st.Append(1, 51, 0, nil, []byte("sync-eio")); err != nil {
+			t.Fatalf("Append 2: %v", err)
+		}
+		fs.InjectWriteError(syscall.EIO, 1)
+		if err := st.SyncAll(); !errors.Is(err, ErrColdHalted) {
+			t.Fatalf("expected ErrColdHalted on EIO, got %v", err)
+		}
+		if !errors.Is(st.HaltedErr(), ErrColdHalted) {
+			t.Fatalf("expected HaltedErr latched on EIO, got %v", st.HaltedErr())
+		}
+	})
+
+	t.Run("FailedRollbackTruncateOnENOSPCLatchesHalt", func(t *testing.T) {
+		simFS := newAlignedSimFS(9204)
+		pfs := &partialWriteENOSPCFS{FileStore: simFS}
+		st := openTestStore(t, pfs, nil, 8*PageSize, nil)
+		defer st.Close()
+
+		if _, err := st.Append(1, 60, 0, nil, bytes.Repeat([]byte("T"), 1000)); err != nil {
+			t.Fatalf("Append 1: %v", err)
+		}
+
+		// Inject ENOSPC on flush Pwrite AND EIO on the rollback Truncate:
+		// a failed rollback Truncate must latch ErrColdHalted.
+		pfs.mu.Lock()
+		pfs.failCount = 1
+		pfs.partialOnce = true
+		pfs.failErr = syscall.ENOSPC
+		pfs.truncErr = syscall.EIO
+		pfs.mu.Unlock()
+
+		_, err := st.Append(1, 61, 0, nil, bytes.Repeat([]byte("U"), 3*PageSize))
+		if !errors.Is(err, ErrColdHalted) || !errors.Is(err, syscall.EIO) {
+			t.Fatalf("expected ErrColdHalted wrapping EIO on failed rollback Truncate, got %v", err)
+		}
+		if !errors.Is(st.HaltedErr(), ErrColdHalted) {
+			t.Fatalf("expected HaltedErr latched on failed rollback Truncate, got %v", st.HaltedErr())
+		}
+	})
 }

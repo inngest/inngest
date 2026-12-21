@@ -684,6 +684,9 @@ func (o *PartitionMoveOrchestrator) stepPublished(
 		}); err != nil {
 			return false, err
 		}
+		if o.isGroupAlive(tbl, m.SrcGroupID) {
+			o.closeSnapshotSessionBestEffort(ctx, m.SrcGroupID, row.PartitionID, prevEpoch, 0)
+		}
 		return false, nil
 	}
 
@@ -723,6 +726,9 @@ func (o *PartitionMoveOrchestrator) stepPublished(
 		latestRow.OwnershipEpoch == row.OwnershipEpoch &&
 		latestRow.OwnerGroupID == m.TargetGroupID &&
 		latestRow.OwnerActivated {
+		if o.isGroupAlive(tbl, m.SrcGroupID) {
+			o.closeSnapshotSessionBestEffort(ctx, m.SrcGroupID, row.PartitionID, prevEpoch, 0)
+		}
 		return false, nil
 	}
 	if _, err := o.propose(ctx, raftTerm, Command{
@@ -732,6 +738,9 @@ func (o *PartitionMoveOrchestrator) stepPublished(
 		GroupID:                m.TargetGroupID,
 	}); err != nil {
 		return false, err
+	}
+	if o.isGroupAlive(tbl, m.SrcGroupID) {
+		o.closeSnapshotSessionBestEffort(ctx, m.SrcGroupID, row.PartitionID, prevEpoch, 0)
 	}
 	return false, nil
 }
@@ -823,6 +832,9 @@ func (o *PartitionMoveOrchestrator) stepPreFreeze(
 ) (bool, error) {
 	m := row.Migration
 	if !o.isGroupAlive(tbl, m.TargetGroupID) {
+		if o.isGroupAlive(tbl, m.SrcGroupID) {
+			o.closeSnapshotSessionBestEffort(ctx, m.SrcGroupID, row.PartitionID, row.OwnershipEpoch, 0)
+		}
 		if _, err := o.propose(ctx, raftTerm, Command{
 			Type:                   CmdPartitionCancelPreFreeze,
 			PartitionID:            row.PartitionID,
@@ -1329,6 +1341,25 @@ func (o *PartitionMoveOrchestrator) transferSnapshot(
 	return o.transferSnapshotWithTable(ctx, nil, srcGroupID, targetGroupID, partID, epoch, targetGen)
 }
 
+func (o *PartitionMoveOrchestrator) closeSnapshotSessionBestEffort(
+	ctx context.Context,
+	srcGroupID uint32,
+	partID partition.PartitionID,
+	epoch partition.OwnershipEpoch,
+	snapID uint64,
+) {
+	if ctx.Err() != nil {
+		return
+	}
+	_, _ = o.transport.ReadSnapshotChunk(ctx, srcGroupID, PartSnapReadReq{
+		GroupID:        srcGroupID,
+		PartitionID:    partID,
+		OwnershipEpoch: epoch,
+		SnapID:         snapID,
+		CloseOnly:      true,
+	})
+}
+
 func (o *PartitionMoveOrchestrator) transferSnapshotWithTable(
 	ctx context.Context,
 	tbl *Table,
@@ -1353,9 +1384,15 @@ func (o *PartitionMoveOrchestrator) transferSnapshotWithTable(
 		chunkIdx     uint64
 		started      bool
 		retriedFresh bool
+		yielded      bool
 		chunksInStep int
 		sliceStart   = time.Now()
 	)
+	defer func() {
+		if !yielded && snapID != 0 {
+			o.closeSnapshotSessionBestEffort(ctx, srcGroupID, partID, epoch, snapID)
+		}
+	}()
 	if cache != nil {
 		if ent, ok := cache.get(resumeKey, srcGroupID, targetGroupID, srcTopo, targetTopo); ok {
 			snapID = ent.snapID
@@ -1455,8 +1492,11 @@ func (o *PartitionMoveOrchestrator) transferSnapshotWithTable(
 		if rerr := instResp.Err.Err(); rerr != nil {
 			if cache != nil && chunkIdx > 0 && !retriedFresh && errors.Is(rerr, ErrCatchupAborted) {
 				// Target (or a follower) evicted its volatile staging buffer while
-				// we were resuming a cached cursor: evict cache and restart cleanly
-				// from SnapID == 0, ChunkIndex == 0.
+				// we were resuming a cached cursor: release the source session,
+				// evict cache, and restart cleanly from SnapID == 0, ChunkIndex == 0.
+				if snapID != 0 {
+					o.closeSnapshotSessionBestEffort(ctx, srcGroupID, partID, epoch, snapID)
+				}
 				cache.delete(resumeKey)
 				snapID = 0
 				snapSeq = 0
@@ -1484,6 +1524,10 @@ func (o *PartitionMoveOrchestrator) transferSnapshotWithTable(
 			if cache != nil {
 				cache.delete(resumeKey)
 			}
+			if snapID != 0 {
+				o.closeSnapshotSessionBestEffort(ctx, srcGroupID, partID, epoch, snapID)
+				snapID = 0
+			}
 			return nil
 		}
 		cursor = readResp.NextCursor
@@ -1501,6 +1545,7 @@ func (o *PartitionMoveOrchestrator) transferSnapshotWithTable(
 			})
 			if (o.cfg.MaxSnapChunksPerStep > 0 && chunksInStep >= o.cfg.MaxSnapChunksPerStep) ||
 				(o.cfg.SnapSliceDuration > 0 && time.Since(sliceStart) >= o.cfg.SnapSliceDuration) {
+				yielded = true
 				return errSnapSliceYield
 			}
 		}

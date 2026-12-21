@@ -212,6 +212,37 @@ func TestPartitionCodecRoundTripAndMalformed(t *testing.T) {
 				require.Equal(t, in.Cursor, out.Cursor)
 			}
 		}
+
+		// CloseOnly == true encodes a trailing 0x01 byte; legacy frames without
+		// the trailing byte decode cleanly with CloseOnly == false.
+		closeReq := PartSnapReadReq{
+			GroupID:        2,
+			PartitionID:    42,
+			OwnershipEpoch: 7,
+			SnapID:         99,
+			CloseOnly:      true,
+		}
+		encClose := EncodePartSnapReadReq(closeReq)
+		decClose, err := DecodePartSnapReadReq(encClose)
+		require.NoError(t, err)
+		require.Equal(t, closeReq, decClose)
+
+		// Stripping the trailing 0x01 yields the legacy CloseOnly == false frame.
+		legacyRaw := encClose[:len(encClose)-1]
+		decLegacy, err := DecodePartSnapReadReq(legacyRaw)
+		require.NoError(t, err)
+		require.False(t, decLegacy.CloseOnly)
+		require.Equal(t, closeReq.SnapID, decLegacy.SnapID)
+
+		// Invalid close_only flag values (0x00, 0x02) and trailing bytes must fail.
+		for _, badFlag := range []byte{0x00, 0x02, 0xff} {
+			bad := append(append([]byte(nil), legacyRaw...), badFlag)
+			_, err := DecodePartSnapReadReq(bad)
+			require.ErrorIs(t, err, ErrInvalidMessage)
+		}
+		withExtra := append(append([]byte(nil), encClose...), 0x01)
+		_, err = DecodePartSnapReadReq(withExtra)
+		require.ErrorIs(t, err, ErrInvalidMessage)
 	})
 
 	t.Run("PartSnapReadResp", func(t *testing.T) {

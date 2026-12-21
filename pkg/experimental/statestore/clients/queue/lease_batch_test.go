@@ -213,6 +213,8 @@ func TestClusterClient_SingleAndMultiShardLeaseBatch(t *testing.T) {
 			ClaimTTL:             time.Hour,
 			KVCacheBytes:         64 << 20,
 			KVMinBlockCacheBytes: 8 << 20,
+			KVMemTableBytes:      4 << 20,
+			KVPebblePoolDBs:      2,
 			QueueUseMemColdIndex: true,
 		})
 		require.NoError(t, err)

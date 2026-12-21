@@ -2501,7 +2501,7 @@ func (t *partSnapAuditRPCTransport) Call(ctx context.Context, addr string, msgID
 
 func (t *partSnapAuditRPCTransport) CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
 	if msgID == MsgPartSnapReadReq {
-		if req, err := DecodePartSnapReadReq(payload); err == nil && req.SnapID == 0 {
+		if req, err := DecodePartSnapReadReq(payload); err == nil && req.SnapID == 0 && !req.CloseOnly {
 			t.snapReadZeroCalls.Add(1)
 		}
 	}

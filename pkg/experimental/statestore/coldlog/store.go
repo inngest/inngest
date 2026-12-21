@@ -9,13 +9,44 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
+
+// ErrNoSpace is returned when a write, flush, sync, or segment creation fails
+// due to insufficient disk space. Unlike fatal I/O or corruption errors,
+// ErrNoSpace does not latch ErrColdHalted, allowing reads and segment recycling
+// to reclaim space before retrying writes.
+var ErrNoSpace = errors.New("coldlog: no space left on device")
+
+func isNoSpaceErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrNoSpace) || errors.Is(err, syscall.ENOSPC) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no space") ||
+		strings.Contains(msg, "disk full") ||
+		strings.Contains(msg, "not enough space")
+}
+
+func wrapNoSpace(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrNoSpace) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrNoSpace, err)
+}
 
 // Config configures a ColdLog Store instance.
 type Config struct {
@@ -25,6 +56,7 @@ type Config struct {
 	IOPoolWorkers      int
 	IOPoolSyncMode     bool
 	ReadPool           *ReadBufferPool
+	SharedFDCache      *SharedFDCache
 	PartitionID        uint32
 	Epoch              uint64
 	MinNextSegID       uint64
@@ -67,23 +99,31 @@ func (c *Config) normalize() error {
 	return nil
 }
 
+type unsyncedSpan struct {
+	endOff    uint64
+	minWALSeq uint64
+}
+
 type segmentEntry struct {
-	segID             uint64
-	name              string
-	partitionID       uint32
-	streamKind        StreamKind
-	flags             uint16
-	createdMS         int64
-	epoch             uint64
-	recordCount       uint64
-	validEndOff       uint64
-	flushedOff        uint64
-	fileSize          uint64
-	minWALSeq         uint64
-	maxWALSeq         uint64
-	unsyncedMinWALSeq uint64
-	fullFileCRC32C    uint32
-	sealed            bool
+	segID          uint64
+	name           string
+	partitionID    uint32
+	streamKind     StreamKind
+	flags          uint16
+	createdMS      int64
+	epoch          uint64
+	recordCount    uint64
+	validEndOff    uint64
+	flushedOff     uint64
+	syncedOff      uint64
+	dirSynced      bool
+	fileSize       uint64
+	minWALSeq      uint64
+	maxWALSeq      uint64
+	openMinWALSeq  uint64
+	unsyncedSpans  []unsyncedSpan
+	fullFileCRC32C uint32
+	sealed         bool
 
 	liveRefEligible bool
 	deleting        bool
@@ -130,24 +170,22 @@ func (e *segmentEntry) toInfo() SegmentInfo {
 }
 
 type activeSegment struct {
-	segID             uint64
-	name              string
-	streamKind        StreamKind
-	flags             uint16
-	createdMS         int64
-	epoch             uint64
-	openedAt          time.Duration
-	dirSynced         bool
-	bufBaseOff        uint64
-	buf               []byte
-	writeOff          uint64
-	flushedOff        uint64
-	syncedOff         uint64
-	recordCount       uint64
-	minWALSeq         uint64
-	maxWALSeq         uint64
-	unsyncedMinWALSeq uint64
-	runningCRC        uint32
+	segID         uint64
+	name          string
+	streamKind    StreamKind
+	flags         uint16
+	createdMS     int64
+	epoch         uint64
+	openedAt      time.Duration
+	bufBaseOff    uint64
+	buf           []byte
+	writeOff      uint64
+	flushedOff    uint64
+	dirtyTailPage bool
+	recordCount   uint64
+	minWALSeq     uint64
+	maxWALSeq     uint64
+	runningCRC    uint32
 }
 
 // Store is the shared 4 KiB-aligned write-once physical segment log substrate.
@@ -174,6 +212,7 @@ type Store struct {
 	installing       bool
 	needsInstallWipe bool
 	haltedErr        error
+	scrub            scrubCursor
 
 	deleteWG sync.WaitGroup
 	ioWG     sync.WaitGroup
@@ -247,7 +286,7 @@ func openStore(cfg Config, allowInstallMarker bool) (*Store, error) {
 		ioPool:           ioPool,
 		ownPool:          ownPool,
 		readPool:         cfg.ReadPool,
-		fdCache:          newFDCache(cfg.FS, cfg.MaxOpenFDs),
+		fdCache:          newFDCache(cfg.FS, cfg.MaxOpenFDs, cfg.SharedFDCache),
 		dirLock:          dirLock,
 		active:           make(map[StreamKind]*activeSegment),
 		writeInstallGen:  1,
@@ -450,6 +489,8 @@ func (s *Store) recoverOneSegment(segID uint64, name string) (recoveredSegment, 
 					recordCount:    ftr.RecordCount,
 					validEndOff:    ftr.ValidEndOff,
 					flushedOff:     ftr.ValidEndOff,
+					syncedOff:      ftr.ValidEndOff,
+					dirSynced:      true,
 					fileSize:       uint64(size),
 					minWALSeq:      ftr.MinWALSeq,
 					maxWALSeq:      ftr.MaxWALSeq,
@@ -730,6 +771,8 @@ func (s *Store) recoverUnsealedSegment(f sys.File, segID uint64, name string, fi
 		recordCount: recordCount,
 		validEndOff: validEndOff,
 		flushedOff:  validEndOff,
+		syncedOff:   validEndOff,
+		dirSynced:   false,
 		fileSize:    alignedEnd,
 		minWALSeq:   minWALSeq,
 		maxWALSeq:   maxWALSeq,
@@ -743,12 +786,10 @@ func (s *Store) recoverUnsealedSegment(f sys.File, segID uint64, name string, fi
 		createdMS:   hdr.CreatedMS,
 		epoch:       hdr.Epoch,
 		openedAt:    s.clock.MonoNow(),
-		dirSynced:   false,
 		bufBaseOff:  sectorBase,
 		buf:         nil,
 		writeOff:    validEndOff,
 		flushedOff:  validEndOff,
-		syncedOff:   validEndOff,
 		recordCount: recordCount,
 		minWALSeq:   minWALSeq,
 		maxWALSeq:   maxWALSeq,
@@ -804,6 +845,22 @@ func (s *Store) latchHalt(err error) error {
 	return s.haltedErr
 }
 
+// classifyWriteErr returns a wrapped ErrNoSpace without halting the store on
+// recoverable disk-full errors, preserves ErrClosed, and latches ErrColdHalted
+// on all other fatal storage errors.
+func (s *Store) classifyWriteErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isNoSpaceErr(err) {
+		return wrapNoSpace(err)
+	}
+	if errors.Is(err, ErrClosed) {
+		return ErrClosed
+	}
+	return s.latchHalt(err)
+}
+
 func (s *Store) checkMutateMetaLocked(allowDuringInstall bool) error {
 	if s.closed {
 		return ErrClosed
@@ -856,6 +913,10 @@ func (s *Store) Append(kind StreamKind, walSeq uint64, flags uint32, meta, paylo
 
 	offset := uint32(as.writeOff)
 	oldLen := len(as.buf)
+	oldWriteOff := as.writeOff
+	oldRecordCount := as.recordCount
+	oldMinWALSeq := as.minWALSeq
+	oldMaxWALSeq := as.maxWALSeq
 	needLen := oldLen + int(recLen)
 	if cap(as.buf) < alignUpInt(needLen, PageSize) {
 		newCap := alignUpInt(max(needLen, cap(as.buf)*2), PageSize)
@@ -876,13 +937,20 @@ func (s *Store) Append(kind StreamKind, walSeq uint64, flags uint32, meta, paylo
 		if walSeq > as.maxWALSeq {
 			as.maxWALSeq = walSeq
 		}
-		if as.unsyncedMinWALSeq == 0 || walSeq < as.unsyncedMinWALSeq {
-			as.unsyncedMinWALSeq = walSeq
-		}
 	}
 
 	if len(as.buf) >= s.cfg.FlushThreshold {
 		if err := s.flushActiveWriteLocked(as); err != nil {
+			as.buf = as.buf[:oldLen]
+			as.writeOff = oldWriteOff
+			as.recordCount = oldRecordCount
+			as.minWALSeq = oldMinWALSeq
+			as.maxWALSeq = oldMaxWALSeq
+			if isNoSpaceErr(err) && as.flushedOff > as.bufBaseOff && oldLen > 0 {
+				if rerr := s.restorePartialFlushedPage(as); rerr != nil {
+					as.dirtyTailPage = true
+				}
+			}
 			return PayloadRef{}, err
 		}
 	}
@@ -894,7 +962,9 @@ func (s *Store) Append(kind StreamKind, walSeq uint64, flags uint32, meta, paylo
 		seg.recordCount = as.recordCount
 		seg.minWALSeq = as.minWALSeq
 		seg.maxWALSeq = as.maxWALSeq
-		seg.unsyncedMinWALSeq = as.unsyncedMinWALSeq
+		if walSeq > 0 && (seg.openMinWALSeq == 0 || walSeq < seg.openMinWALSeq) {
+			seg.openMinWALSeq = walSeq
+		}
 		if as.flushedOff > 0 {
 			aligned := alignUpU64(as.flushedOff, PageSize)
 			if aligned > seg.fileSize {
@@ -910,6 +980,20 @@ func (s *Store) Append(kind StreamKind, walSeq uint64, flags uint32, meta, paylo
 		Length:    recLen,
 		CRC32C:    payloadCRC,
 	}, nil
+}
+
+func (s *Store) restorePartialFlushedPage(as *activeSegment) error {
+	if len(as.buf) == 0 || len(as.buf) >= PageSize {
+		return nil
+	}
+	fd, err := s.fdCache.acquire(as.name)
+	if err != nil {
+		return err
+	}
+	defer s.fdCache.release(fd)
+	var page [PageSize]byte
+	copy(page[:len(as.buf)], as.buf)
+	return s.pwriteAligned(fd.file, page[:], int64(as.bufBaseOff))
 }
 
 func (s *Store) createActiveWriteLocked(kind StreamKind) (*activeSegment, error) {
@@ -937,19 +1021,40 @@ func (s *Store) createActiveWriteLocked(kind StreamKind) (*activeSegment, error)
 
 	fd, err := s.fdCache.acquire(name)
 	if err != nil {
-		return nil, s.latchHalt(err)
+		return nil, s.classifyWriteErr(err)
 	}
-	defer s.fdCache.release(fd)
+	fdReleased := false
+	releaseFD := func() {
+		if !fdReleased {
+			fdReleased = true
+			s.fdCache.release(fd)
+		}
+	}
+	defer releaseFD()
+
+	cleanupOnNoSpace := func(writeErr error) error {
+		releaseFD()
+		s.fdCache.evictAndWait(name)
+		_ = s.fs.Remove(name)
+		return wrapNoSpace(writeErr)
+	}
 
 	if err := s.pwriteAligned(fd.file, hdrPage[:], 0); err != nil {
+		if isNoSpaceErr(err) {
+			return nil, cleanupOnNoSpace(err)
+		}
 		return nil, s.latchHalt(err)
 	}
 	// Make the header sector durable before writing any data sectors so a
 	// concurrent SyncDir from another stream cannot expose an uninitialized
 	// zero header with trailing data pages after a reordered/torn crash.
 	if err := s.ioPool.Fdatasync(fd.file); err != nil {
+		if isNoSpaceErr(err) {
+			return nil, cleanupOnNoSpace(err)
+		}
 		return nil, s.latchHalt(err)
 	}
+	releaseFD()
 
 	as := &activeSegment{
 		segID:      segID,
@@ -962,7 +1067,6 @@ func (s *Store) createActiveWriteLocked(kind StreamKind) (*activeSegment, error)
 		buf:        make([]byte, 0, PageSize),
 		writeOff:   HeaderSize,
 		flushedOff: HeaderSize,
-		syncedOff:  HeaderSize,
 		runningCRC: crc32.Checksum(hdrPage[:], crc32cTable),
 	}
 	entry := &segmentEntry{
@@ -974,6 +1078,8 @@ func (s *Store) createActiveWriteLocked(kind StreamKind) (*activeSegment, error)
 		epoch:       s.cfg.Epoch,
 		validEndOff: HeaderSize,
 		flushedOff:  HeaderSize,
+		syncedOff:   HeaderSize,
+		dirSynced:   false,
 		fileSize:    HeaderSize,
 	}
 
@@ -985,11 +1091,12 @@ func (s *Store) createActiveWriteLocked(kind StreamKind) (*activeSegment, error)
 }
 
 func (s *Store) flushActiveWriteLocked(as *activeSegment) error {
-	if as == nil || as.writeOff == as.flushedOff {
+	if as == nil || (as.writeOff == as.flushedOff && !as.dirtyTailPage) {
 		return nil
 	}
 	n := len(as.buf)
 	if n == 0 {
+		as.dirtyTailPage = false
 		return nil
 	}
 	alignedLen := alignUpInt(n, PageSize)
@@ -1003,11 +1110,18 @@ func (s *Store) flushActiveWriteLocked(as *activeSegment) error {
 
 	fd, err := s.fdCache.acquire(as.name)
 	if err != nil {
-		return s.latchHalt(err)
+		return s.classifyWriteErr(err)
 	}
 	defer s.fdCache.release(fd)
 
 	if err := s.pwriteAligned(fd.file, padded, int64(as.bufBaseOff)); err != nil {
+		if isNoSpaceErr(err) {
+			prevAligned := alignUpU64(as.flushedOff, PageSize)
+			if trErr := s.ioPool.Truncate(fd.file, int64(prevAligned)); trErr != nil {
+				return s.latchHalt(trErr)
+			}
+			return wrapNoSpace(err)
+		}
 		return s.latchHalt(err)
 	}
 
@@ -1020,6 +1134,7 @@ func (s *Store) flushActiveWriteLocked(as *activeSegment) error {
 		as.bufBaseOff += uint64(fullBytes)
 	}
 	as.flushedOff = as.writeOff
+	as.dirtyTailPage = false
 
 	s.metaMu.Lock()
 	if seg, ok := s.segments[as.segID]; ok {
@@ -1033,75 +1148,209 @@ func (s *Store) flushActiveWriteLocked(as *activeSegment) error {
 	return nil
 }
 
-func (s *Store) syncActiveWriteLocked(as *activeSegment) error {
-	if as == nil {
-		return nil
-	}
-	if len(as.buf) == 0 && as.syncedOff == as.writeOff && as.dirSynced && as.unsyncedMinWALSeq == 0 {
-		return nil
-	}
+type syncTarget struct {
+	seg          *segmentEntry
+	segName      string
+	targetOff    uint64
+	needDataSync bool
+	needDirSync  bool
+	installGen   uint64
+}
 
-	fd, err := s.fdCache.acquire(as.name)
-	if err != nil {
-		return s.latchHalt(err)
-	}
-	defer s.fdCache.release(fd)
+func (s *Store) syncActiveStreams(kind StreamKind, all bool) error {
+	var targets []syncTarget
 
-	if len(as.buf) > 0 {
-		n := len(as.buf)
-		alignedLen := alignUpInt(n, PageSize)
-		if cap(as.buf) < alignedLen {
-			next := make([]byte, n, alignedLen)
-			copy(next, as.buf)
-			as.buf = next
+	defer func() {
+		for _, t := range targets {
+			s.releaseReadPinEntry(t.seg)
+			s.ioWG.Done()
 		}
-		padded := as.buf[:alignedLen]
-		padBytes := alignedLen - n
-		if padBytes >= 4 {
-			binary.LittleEndian.PutUint32(padded[n:n+4], PadMagic)
-			clear(padded[n+4 : alignedLen])
-		} else if padBytes > 0 {
-			clear(padded[n:alignedLen])
-		}
+	}()
 
-		if err := s.pwriteAligned(fd.file, padded, int64(as.bufBaseOff)); err != nil {
-			return s.latchHalt(err)
-		}
-
-		// Advancing writeOff to the next 4 KiB page boundary ensures subsequent
-		// Appends start on a fresh page and never RMW an already-fsynced page.
-		as.runningCRC = crc32.Update(as.runningCRC, crc32cTable, padded)
-		as.bufBaseOff += uint64(alignedLen)
-		as.buf = as.buf[:0]
-		as.writeOff = as.bufBaseOff
-		as.flushedOff = as.bufBaseOff
+	// Phase 1 (under writeMu): page-pad and write any buffered tail pages, then
+	// snapshot pinned sync targets so Fdatasync and SyncDir execute off writeMu.
+	err := func() error {
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
 
 		s.metaMu.Lock()
-		if seg, ok := s.segments[as.segID]; ok {
-			seg.validEndOff = as.writeOff
-			seg.flushedOff = as.flushedOff
-			if as.flushedOff > seg.fileSize {
-				seg.fileSize = as.flushedOff
+		if err := s.checkMutateMetaLocked(false); err != nil {
+			s.metaMu.Unlock()
+			return err
+		}
+		gen := s.installGen
+		s.metaMu.Unlock()
+
+		var activeList []*activeSegment
+		if all {
+			activeList = make([]*activeSegment, 0, len(s.active))
+			for _, as := range s.active {
+				if as != nil {
+					activeList = append(activeList, as)
+				}
+			}
+			sort.Slice(activeList, func(i, j int) bool { return activeList[i].segID < activeList[j].segID })
+		} else if as := s.active[kind]; as != nil {
+			activeList = []*activeSegment{as}
+		}
+
+		for _, as := range activeList {
+			if len(as.buf) > 0 {
+				n := len(as.buf)
+				alignedLen := alignUpInt(n, PageSize)
+				if cap(as.buf) < alignedLen {
+					next := make([]byte, n, alignedLen)
+					copy(next, as.buf)
+					as.buf = next
+				}
+				padded := as.buf[:alignedLen]
+				padBytes := alignedLen - n
+				if padBytes >= 4 {
+					binary.LittleEndian.PutUint32(padded[n:n+4], PadMagic)
+					clear(padded[n+4 : alignedLen])
+				} else if padBytes > 0 {
+					clear(padded[n:alignedLen])
+				}
+
+				writeErr := func() error {
+					fd, err := s.fdCache.acquire(as.name)
+					if err != nil {
+						return s.classifyWriteErr(err)
+					}
+					defer s.fdCache.release(fd)
+
+					pwriteErr := s.pwriteAligned(fd.file, padded, int64(as.bufBaseOff))
+					if pwriteErr != nil {
+						if isNoSpaceErr(pwriteErr) {
+							prevAligned := alignUpU64(as.flushedOff, PageSize)
+							if trErr := s.ioPool.Truncate(fd.file, int64(prevAligned)); trErr != nil {
+								return s.latchHalt(trErr)
+							}
+							if as.flushedOff > as.bufBaseOff && n < PageSize {
+								var restored [PageSize]byte
+								copy(restored[:n], as.buf[:n])
+								if rerr := s.pwriteAligned(fd.file, restored[:], int64(as.bufBaseOff)); rerr != nil {
+									as.dirtyTailPage = true
+								}
+							}
+							return wrapNoSpace(pwriteErr)
+						}
+						return s.latchHalt(pwriteErr)
+					}
+					return nil
+				}()
+				if writeErr != nil {
+					return writeErr
+				}
+
+				// Advancing writeOff to the next 4 KiB page boundary ensures subsequent
+				// Appends start on a fresh page and never RMW an already-fsynced page.
+				as.runningCRC = crc32.Update(as.runningCRC, crc32cTable, padded)
+				as.bufBaseOff += uint64(alignedLen)
+				as.buf = as.buf[:0]
+				as.writeOff = as.bufBaseOff
+				as.flushedOff = as.bufBaseOff
+				as.dirtyTailPage = false
+			}
+
+			s.metaMu.Lock()
+			seg := s.segments[as.segID]
+			if seg != nil && !seg.deleting && !seg.deleted {
+				seg.validEndOff = as.writeOff
+				seg.flushedOff = as.flushedOff
+				if as.flushedOff > seg.fileSize {
+					seg.fileSize = as.flushedOff
+				}
+				if seg.openMinWALSeq > 0 {
+					seg.unsyncedSpans = append(seg.unsyncedSpans, unsyncedSpan{
+						endOff:    as.writeOff,
+						minWALSeq: seg.openMinWALSeq,
+					})
+					seg.openMinWALSeq = 0
+				}
+				needDataSync := as.writeOff > seg.syncedOff
+				needDirSync := !seg.dirSynced
+				if needDataSync || needDirSync {
+					seg.readPins++
+					s.ioWG.Add(1)
+					targets = append(targets, syncTarget{
+						seg:          seg,
+						segName:      as.name,
+						targetOff:    as.writeOff,
+						needDataSync: needDataSync,
+						needDirSync:  needDirSync,
+						installGen:   gen,
+					})
+				}
+			}
+			s.metaMu.Unlock()
+		}
+		return nil
+	}()
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	// Phase 2 (off writeMu): execute Fdatasync per target and SyncDir once if needed.
+	needDirSync := false
+	for _, t := range targets {
+		if t.needDirSync {
+			needDirSync = true
+		}
+		if !t.needDataSync {
+			continue
+		}
+		syncErr := func() error {
+			fd, err := s.fdCache.acquire(t.segName)
+			if err != nil {
+				return s.classifyWriteErr(err)
+			}
+			defer s.fdCache.release(fd)
+			if err := s.ioPool.Fdatasync(fd.file); err != nil {
+				return s.classifyWriteErr(err)
+			}
+			return nil
+		}()
+		if syncErr != nil {
+			return syncErr
+		}
+	}
+	if needDirSync {
+		if err := s.ioPool.SyncDir(s.fs); err != nil {
+			return s.classifyWriteErr(err)
+		}
+	}
+
+	// Phase 3 (under metaMu): monotonically advance durable watermarks and retire
+	// only the unsynced WAL spans covered by syncedOff.
+	s.metaMu.Lock()
+	for _, t := range targets {
+		if s.installGen != t.installGen || t.seg.deleted {
+			continue
+		}
+		if t.needDataSync && t.targetOff > t.seg.syncedOff {
+			t.seg.syncedOff = t.targetOff
+		}
+		if t.needDirSync {
+			t.seg.dirSynced = true
+		}
+		if t.seg.dirSynced && len(t.seg.unsyncedSpans) > 0 {
+			keep := 0
+			for _, sp := range t.seg.unsyncedSpans {
+				if sp.endOff > t.seg.syncedOff {
+					t.seg.unsyncedSpans[keep] = sp
+					keep++
+				}
+			}
+			if keep == 0 {
+				t.seg.unsyncedSpans = nil
+			} else {
+				t.seg.unsyncedSpans = t.seg.unsyncedSpans[:keep]
 			}
 		}
-		s.metaMu.Unlock()
-	}
-
-	if err := s.ioPool.Fdatasync(fd.file); err != nil {
-		return s.latchHalt(err)
-	}
-	if !as.dirSynced {
-		if err := s.ioPool.SyncDir(s.fs); err != nil {
-			return s.latchHalt(err)
-		}
-		as.dirSynced = true
-	}
-
-	as.syncedOff = as.writeOff
-	as.unsyncedMinWALSeq = 0
-	s.metaMu.Lock()
-	if seg, ok := s.segments[as.segID]; ok {
-		seg.unsyncedMinWALSeq = 0
 	}
 	s.metaMu.Unlock()
 	return nil
@@ -1117,7 +1366,7 @@ func (s *Store) sealActiveWriteLocked(as *activeSegment) (SegmentInfo, error) {
 
 	fd, err := s.fdCache.acquire(as.name)
 	if err != nil {
-		return SegmentInfo{}, s.latchHalt(err)
+		return SegmentInfo{}, s.classifyWriteErr(err)
 	}
 	defer s.fdCache.release(fd)
 
@@ -1127,7 +1376,24 @@ func (s *Store) sealActiveWriteLocked(as *activeSegment) (SegmentInfo, error) {
 	// within a single 512-byte atomic disk sector so torn 4 KiB writes leave
 	// either a complete footer or an all-zero sector.
 	if err := s.ioPool.Fdatasync(fd.file); err != nil {
-		return SegmentInfo{}, s.latchHalt(err)
+		return SegmentInfo{}, s.classifyWriteErr(err)
+	}
+
+	s.metaMu.Lock()
+	needDirSync := true
+	if seg, ok := s.segments[as.segID]; ok && seg.dirSynced {
+		needDirSync = false
+	}
+	s.metaMu.Unlock()
+	if needDirSync {
+		if err := s.ioPool.SyncDir(s.fs); err != nil {
+			return SegmentInfo{}, s.classifyWriteErr(err)
+		}
+		s.metaMu.Lock()
+		if seg, ok := s.segments[as.segID]; ok {
+			seg.dirSynced = true
+		}
+		s.metaMu.Unlock()
 	}
 
 	footerOff := alignUpU64(as.writeOff, PageSize)
@@ -1156,16 +1422,22 @@ func (s *Store) sealActiveWriteLocked(as *activeSegment) (SegmentInfo, error) {
 	}
 	ftrPage := encodeFooterPage(ftr)
 	if err := s.pwriteAligned(fd.file, ftrPage[:], int64(footerOff)); err != nil {
+		if isNoSpaceErr(err) {
+			if trErr := s.ioPool.Truncate(fd.file, int64(footerOff)); trErr != nil {
+				return SegmentInfo{}, s.latchHalt(trErr)
+			}
+			return SegmentInfo{}, wrapNoSpace(err)
+		}
 		return SegmentInfo{}, s.latchHalt(err)
 	}
 	if err := s.ioPool.Fdatasync(fd.file); err != nil {
-		return SegmentInfo{}, s.latchHalt(err)
-	}
-	if !as.dirSynced {
-		if err := s.ioPool.SyncDir(s.fs); err != nil {
-			return SegmentInfo{}, s.latchHalt(err)
+		if isNoSpaceErr(err) {
+			if trErr := s.ioPool.Truncate(fd.file, int64(footerOff)); trErr != nil {
+				return SegmentInfo{}, s.latchHalt(trErr)
+			}
+			return SegmentInfo{}, wrapNoSpace(err)
 		}
-		as.dirSynced = true
+		return SegmentInfo{}, s.latchHalt(err)
 	}
 
 	finalSize := footerOff + FooterSize
@@ -1176,19 +1448,20 @@ func (s *Store) sealActiveWriteLocked(as *activeSegment) (SegmentInfo, error) {
 	}
 
 	delete(s.active, as.streamKind)
-	as.syncedOff = footerOff
-	as.unsyncedMinWALSeq = 0
 
 	s.metaMu.Lock()
 	var info SegmentInfo
 	if seg, ok := s.segments[as.segID]; ok {
 		seg.validEndOff = as.writeOff
 		seg.flushedOff = as.writeOff
+		seg.syncedOff = footerOff
+		seg.dirSynced = true
 		seg.fileSize = finalSize
 		seg.recordCount = as.recordCount
 		seg.minWALSeq = as.minWALSeq
 		seg.maxWALSeq = as.maxWALSeq
-		seg.unsyncedMinWALSeq = 0
+		seg.openMinWALSeq = 0
+		seg.unsyncedSpans = nil
 		seg.fullFileCRC32C = fullCRC
 		seg.sealed = true
 		info = seg.toInfo()
@@ -1232,40 +1505,17 @@ func (s *Store) FlushAll() error {
 }
 
 // Sync page-pads any partial tail page, flushes, and Fdatasyncs the active
-// segment for kind (plus SyncDir on first sync), releasing WALReclaimFloor for
-// that stream without sealing the segment.
+// segment for kind (plus SyncDir on first sync) off writeMu, releasing
+// WALReclaimFloor for the synced range without sealing the segment.
 func (s *Store) Sync(kind StreamKind) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	s.metaMu.Lock()
-	if err := s.checkMutateMetaLocked(false); err != nil {
-		s.metaMu.Unlock()
-		return err
-	}
-	s.metaMu.Unlock()
-	return s.syncActiveWriteLocked(s.active[kind])
+	return s.syncActiveStreams(kind, false)
 }
 
 // SyncAll page-pads any partial tail pages, flushes, and Fdatasyncs all active
-// segments without sealing them, releasing WALReclaimFloor to 0 once durable.
+// segments off writeMu without sealing them, advancing WALReclaimFloor only
+// for spans covered by the completed sync.
 func (s *Store) SyncAll() error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-
-	s.metaMu.Lock()
-	if err := s.checkMutateMetaLocked(false); err != nil {
-		s.metaMu.Unlock()
-		return err
-	}
-	s.metaMu.Unlock()
-
-	for _, as := range s.active {
-		if err := s.syncActiveWriteLocked(as); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.syncActiveStreams(0, true)
 }
 
 // Seal seals the active segment for kind if it is non-empty.
@@ -1365,8 +1615,13 @@ func (s *Store) WALReclaimFloor() uint64 {
 		if seg.sealed || seg.deleting || seg.deleted {
 			continue
 		}
-		if seg.unsyncedMinWALSeq > 0 && (floor == 0 || seg.unsyncedMinWALSeq < floor) {
-			floor = seg.unsyncedMinWALSeq
+		if seg.openMinWALSeq > 0 && (floor == 0 || seg.openMinWALSeq < floor) {
+			floor = seg.openMinWALSeq
+		}
+		for _, sp := range seg.unsyncedSpans {
+			if sp.minWALSeq > 0 && (floor == 0 || sp.minWALSeq < floor) {
+				floor = sp.minWALSeq
+			}
 		}
 	}
 	return floor

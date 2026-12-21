@@ -166,6 +166,12 @@ type Arena struct {
 	classes   [numSlabClasses]slabClassState
 	jumbos    []jumboSlot
 	freeJumbo []uint32
+
+	// Snapshot pinning defers slab/jumbo reuse while Checkpoint copies payload
+	// bytes off commitMu so handles snapshotted under commitMu remain immutable.
+	snapPins        int
+	deferredFrees   []ArenaHandle
+	deferredFreeSet map[ArenaHandle]struct{}
 }
 
 // NewArena constructs an Arena and attaches it to cfg.Budget (if non-nil)
@@ -551,6 +557,15 @@ func (cs *slabClassState) pushIdleLocked(slabIdx uint32) {
 }
 
 func (a *Arena) lookupLocked(h ArenaHandle) ([]byte, bool) {
+	if a.snapPins > 0 && a.deferredFreeSet != nil {
+		if _, freed := a.deferredFreeSet[h]; freed {
+			return nil, false
+		}
+	}
+	return a.lookupRawLocked(h)
+}
+
+func (a *Arena) lookupRawLocked(h ArenaHandle) ([]byte, bool) {
 	if h == 0 || a.closed.Load() {
 		return nil, false
 	}
@@ -654,6 +669,58 @@ func (a *Arena) Len(h ArenaHandle) int {
 	return n
 }
 
+// BeginSnapshotPin pins all currently live handles against physical reuse until
+// the matching EndSnapshotPin call so Checkpoint can copy Arena bytes off commitMu.
+func (a *Arena) BeginSnapshotPin() {
+	a.mu.Lock()
+	a.snapPins++
+	a.mu.Unlock()
+}
+
+// EndSnapshotPin releases a snapshot pin and physically frees any handles whose
+// Free calls were deferred while pinned.
+func (a *Arena) EndSnapshotPin() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.snapPins <= 0 {
+		return
+	}
+	a.snapPins--
+	if a.snapPins > 0 || len(a.deferredFrees) == 0 {
+		return
+	}
+	pending := a.deferredFrees
+	a.deferredFrees = nil
+	a.deferredFreeSet = nil
+	if a.closed.Load() {
+		return
+	}
+	for _, h := range pending {
+		a.freeLocked(h)
+	}
+}
+
+// AppendSnapshotBytesBatch appends the payload bytes for each handle in handles
+// into dst while a snapshot pin is active, reading even handles whose Free was
+// deferred after the snapshot was taken.
+func (a *Arena) AppendSnapshotBytesBatch(handles []ArenaHandle, dst []byte, lens []int) ([]byte, []int) {
+	if len(handles) == 0 {
+		return dst, lens
+	}
+	a.mu.Lock()
+	for _, h := range handles {
+		src, ok := a.lookupRawLocked(h)
+		if !ok {
+			lens = append(lens, -1)
+			continue
+		}
+		dst = append(dst, src...)
+		lens = append(lens, len(src))
+	}
+	a.mu.Unlock()
+	return dst, lens
+}
+
 // Free releases the slot referenced by h, poisons freed bytes under
 // -tags=invariants, drops empty slabs beyond idle hysteresis, and returns
 // credits to the attached ElasticArenaBudget.
@@ -671,7 +738,28 @@ func (a *Arena) Free(h ArenaHandle) bool {
 	if a.closed.Load() {
 		return false
 	}
+	if a.snapPins > 0 {
+		if a.deferredFreeSet != nil {
+			if _, dup := a.deferredFreeSet[h]; dup {
+				assertInvariant(false, "arena: double-free while snapshot pinned")
+				return false
+			}
+		}
+		if _, ok := a.lookupRawLocked(h); !ok {
+			assertInvariant(false, "arena: double-free or stale handle while snapshot pinned")
+			return false
+		}
+		if a.deferredFreeSet == nil {
+			a.deferredFreeSet = make(map[ArenaHandle]struct{})
+		}
+		a.deferredFreeSet[h] = struct{}{}
+		a.deferredFrees = append(a.deferredFrees, h)
+		return true
+	}
+	return a.freeLocked(h)
+}
 
+func (a *Arena) freeLocked(h ArenaHandle) bool {
 	var (
 		l1           [16]byte
 		chargeBytes  int64
@@ -973,6 +1061,9 @@ func (a *Arena) Close() {
 		a.jumbos[i].occupied = false
 	}
 	a.freeJumbo = nil
+	a.deferredFrees = nil
+	a.deferredFreeSet = nil
+	a.snapPins = 0
 	a.liveItems = 0
 	a.liveBytes = 0
 	a.allocatedBytes = 0

@@ -8,9 +8,9 @@ import (
 	"math"
 	"slices"
 	"sort"
-	"sync"
 	"sync/atomic"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
@@ -24,7 +24,7 @@ type MemPool struct {
 	class WorkloadClass
 	dbs   []*MemDB
 
-	closeMu sync.Mutex
+	closeMu lockrank.Mutex[lockrank.PebblePoolClose]
 	closed  bool
 }
 
@@ -113,9 +113,10 @@ func (p *MemPool) Close() error {
 
 // MemDB is the in-memory equivalent of DB with explicit Flush/Crash semantics.
 //
-// Lock hierarchy (strict DAG, never invert):
+// Lock hierarchy (strict DAG enforced by internal/lockrank, never invert):
 //
-//	MemPartitionHandle.applyMu -> MemDB.incMu -> MemPartitionHandle.stateMu -> MemDB.mu
+//	MemPartitionImporter.mu (PebblePoolImport) -> MemDB.incMu (PebblePoolInc) -> MemPartitionHandle.stateMu (PebblePoolState) -> MemDB.mu (PebblePoolMem)
+//	MemPartitionHandle.applyMu (PebblePoolApply) -> MemDB.incMu (PebblePoolInc) -> MemPartitionHandle.stateMu (PebblePoolState) -> MemDB.mu (PebblePoolMem)
 type MemDB struct {
 	class              WorkloadClass
 	index              int
@@ -124,10 +125,10 @@ type MemDB struct {
 
 	// incMu guards handles, nextIncarnation allocation, create/open/hide/replace
 	// transitions (write lock), and serializes against concurrent Apply (read lock).
-	incMu   sync.RWMutex
+	incMu   lockrank.RWMutex[lockrank.PebblePoolInc]
 	handles map[incKey]map[*MemPartitionHandle]struct{}
 
-	mu              sync.RWMutex
+	mu              lockrank.RWMutex[lockrank.PebblePoolMem]
 	closed          bool
 	live            map[string][]byte
 	durable         map[string][]byte
@@ -743,11 +744,11 @@ type MemPartitionHandle struct {
 	groupID uint32
 	partID  partition.PartitionID
 
-	applyMu     sync.Mutex
+	applyMu     applyMutex
 	hideApplied bool
 	hideFlushed bool
 
-	stateMu     sync.RWMutex
+	stateMu     lockrank.RWMutex[lockrank.PebblePoolState]
 	incarnation uint64
 	prefix      [DataPrefixLen]byte
 	upper       [DataPrefixLen]byte
@@ -1012,11 +1013,19 @@ func (d *MemDB) ApplyGroupOps(groupID uint32, groupAppliedLSN uint64, ops []MemG
 	locked := 0
 	defer func() {
 		for i := locked - 1; i >= 0; i-- {
-			ops[order[i]].Handle.applyMu.Unlock()
+			if i == 0 {
+				ops[order[i]].Handle.applyMu.Unlock()
+			} else {
+				ops[order[i]].Handle.applyMu.unlockOrdered()
+			}
 		}
 	}()
-	for _, idx := range order {
-		ops[idx].Handle.applyMu.Lock()
+	for i, idx := range order {
+		if i == 0 {
+			ops[idx].Handle.applyMu.Lock()
+		} else {
+			ops[idx].Handle.applyMu.lockOrdered(ops[order[i-1]].Handle.partID, ops[idx].Handle.partID)
+		}
 		locked++
 	}
 
@@ -2070,7 +2079,7 @@ func ImportMemPartition(
 
 // MemPartitionImporter mirrors PartitionImporter on MemDB.
 type MemPartitionImporter struct {
-	mu      sync.Mutex
+	mu      lockrank.Mutex[lockrank.PebblePoolImport]
 	db      *MemDB
 	groupID uint32
 	partID  partition.PartitionID

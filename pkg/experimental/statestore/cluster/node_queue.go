@@ -702,7 +702,10 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 			continue
 		}
 		if ms.queueGroup != nil {
-			if ms.queueGroup.NeedsCatchup() || ms.queueGroup.UnhealthyError() != nil {
+			if ms.queueGroup.NeedsCatchup() {
+				continue
+			}
+			if uerr := ms.queueGroup.UnhealthyError(); uerr != nil && !isRecoverableSpacePressureErr(uerr) {
 				continue
 			}
 		} else if ms.queue == nil || ms.queue.NeedsCatchup() || ms.queue.UnhealthyError() != nil {

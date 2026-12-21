@@ -51,6 +51,10 @@ type InProgEntry struct {
 	// earlier OpEnqueue was skipped via a future tombstone and therefore never
 	// incremented tracker.groupPtrs.
 	SkipGroupRemove bool
+	// RecoveryPreDeleted is true when applyClaimLocked reconstructed this cold
+	// lease without decrementing ColdCount because Pebble already deleted or
+	// rewrote the item ahead of checkpoint.bin.
+	RecoveryPreDeleted bool
 }
 
 type inProgNode struct {

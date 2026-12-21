@@ -3,14 +3,15 @@ package queuev2
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"math/bits"
 	"slices"
 	"sort"
-	"sync"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/desc"
@@ -23,6 +24,7 @@ const (
 	maxTelemetryTopN                = 100
 	defaultBucketTopN               = 16
 	bucketRankingTopKeysCap         = 5
+	telemetryHalfWindowMS   int64   = 30_000
 	telemetryWindowSec              = 60.0
 	hllAlphaM4096                   = 0.7213 / (1.0 + 1.079/float64(queue.HLLRegisters))
 	maxTrackedClients               = 4096
@@ -269,7 +271,7 @@ func computeBurndown(depth, inProgCount int64, bucketRate, bucketExecMS, funcMea
 	return 0, false, "unknown"
 }
 
-// Pure-DRAM observability store (strict leaf sync.Mutex, zero NVMe/WAL writes).
+// Pure-DRAM observability store (strict leaf lockrank.QueueTombLeaf, zero NVMe/WAL writes).
 
 type groupSketchState struct {
 	groupScope    [16]byte
@@ -291,9 +293,28 @@ type trafficCounters struct {
 	sumExecTimeMS    int64
 }
 
+func (c *trafficCounters) add(other trafficCounters) {
+	c.enqueues += other.enqueues
+	c.claims += other.claims
+	c.acks += other.acks
+	c.scavenges += other.scavenges
+	c.parks += other.parks
+	c.sumSystemWaitMS += other.sumSystemWaitMS
+	c.sumSojournWaitMS += other.sumSojournWaitMS
+	c.sumExecTimeMS += other.sumExecTimeMS
+}
+
 type funcTrafficState struct {
 	scope queue.ScopePath
 	trafficCounters
+	latency *queue.ScopeLatency
+}
+
+func (f *funcTrafficState) ensureLatency() *queue.ScopeLatency {
+	if f.latency == nil {
+		f.latency = &queue.ScopeLatency{Scope: f.scope, Level: queue.ScopeLevelL4}
+	}
+	return f.latency
 }
 
 type envTrafficKey struct {
@@ -305,29 +326,25 @@ type clientDeathState struct {
 	confirmedDeaths   uint64
 	provisionalDeaths uint64
 	staleTokenRejects uint64
-	activeLeases      int64
 	lastDeathAtMS     int64
 }
 
-type telemetryStore struct {
-	mu sync.Mutex
-
+type telemetryHalfWindow struct {
+	startMS        int64
 	globalHLL      [queue.HLLRegisters]uint8
 	sysLatBinsMS   [16]int64
 	sojLatBinsMS   [16]int64
 	execDurBinsMS  [16]int64
-	groups         map[[16]byte]*groupSketchState
 	accounts       map[[16]byte]*trafficCounters
 	envs           map[envTrafficKey]*trafficCounters
 	functions      map[[16]byte]*funcTrafficState
 	hotKeys        map[queue.PointerKey]*trafficCounters
 	clients        map[string]*clientDeathState
-	lastObservedMS int64
+	latencyEvicted bool
 }
 
-func newTelemetryStore() *telemetryStore {
-	return &telemetryStore{
-		groups:    make(map[[16]byte]*groupSketchState),
+func newTelemetryHalfWindow() *telemetryHalfWindow {
+	return &telemetryHalfWindow{
 		accounts:  make(map[[16]byte]*trafficCounters),
 		envs:      make(map[envTrafficKey]*trafficCounters),
 		functions: make(map[[16]byte]*funcTrafficState),
@@ -336,14 +353,133 @@ func newTelemetryStore() *telemetryStore {
 	}
 }
 
-func (t *telemetryStore) recordEnqueue(nowMS int64, ptr queue.PointerKey, rawKeyHash uint64, keySample []byte, newDepth int64) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+func (w *telemetryHalfWindow) reset(startMS int64) {
+	w.startMS = startMS
+	w.globalHLL = [queue.HLLRegisters]uint8{}
+	w.sysLatBinsMS = [16]int64{}
+	w.sojLatBinsMS = [16]int64{}
+	w.execDurBinsMS = [16]int64{}
+	w.accounts = make(map[[16]byte]*trafficCounters)
+	w.envs = make(map[envTrafficKey]*trafficCounters)
+	w.functions = make(map[[16]byte]*funcTrafficState)
+	w.hotKeys = make(map[queue.PointerKey]*trafficCounters)
+	w.clients = make(map[string]*clientDeathState)
+	w.latencyEvicted = false
+}
+
+func msToUS(ms int64) uint64 {
+	if ms <= 0 {
+		return 0
+	}
+	if uint64(ms) > math.MaxUint64/1000 {
+		return math.MaxUint64
+	}
+	return uint64(ms) * 1000
+}
+
+func hllMergeInto(dst *[queue.HLLRegisters]uint8, src *[queue.HLLRegisters]uint8) {
+	for i := 0; i < queue.HLLRegisters; i++ {
+		if src[i] > dst[i] {
+			dst[i] = src[i]
+		}
+	}
+}
+
+func hllIsZero(regs *[queue.HLLRegisters]uint8) bool {
+	for i := 0; i < queue.HLLRegisters; i++ {
+		if regs[i] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+type telemetryStore struct {
+	mu lockrank.Mutex[lockrank.QueueTombLeaf]
+
+	cur            *telemetryHalfWindow
+	prev           *telemetryHalfWindow
+	hasPrev        bool
+	groups         map[[16]byte]*groupSketchState
+	activeLeases   map[string]int64
+	lastObservedMS int64
+}
+
+func newTelemetryStore() *telemetryStore {
+	return &telemetryStore{
+		cur:          newTelemetryHalfWindow(),
+		prev:         newTelemetryHalfWindow(),
+		groups:       make(map[[16]byte]*groupSketchState),
+		activeLeases: make(map[string]int64),
+	}
+}
+
+func (t *telemetryStore) advanceLocked(nowMS int64) {
+	if nowMS <= 0 {
+		return
+	}
 	if nowMS > t.lastObservedMS {
 		t.lastObservedMS = nowMS
 	}
+	if t.cur.startMS == 0 {
+		t.cur.startMS = nowMS
+		return
+	}
+	if nowMS < t.cur.startMS {
+		return
+	}
+	elapsed := nowMS - t.cur.startMS
+	if elapsed < telemetryHalfWindowMS {
+		return
+	}
+	if elapsed < 2*telemetryHalfWindowMS {
+		nextStart := t.cur.startMS + telemetryHalfWindowMS
+		t.prev, t.cur = t.cur, t.prev
+		t.cur.reset(nextStart)
+		t.hasPrev = true
+		for gid, gs := range t.groups {
+			gs.hllPrev = gs.hllCur
+			gs.hllCur = [queue.HLLRegisters]uint8{}
+			if hllIsZero(&gs.hllPrev) {
+				delete(t.groups, gid)
+			}
+		}
+		return
+	}
+	t.cur.reset(nowMS)
+	t.prev.reset(0)
+	t.hasPrev = false
+	clear(t.groups)
+}
+
+func (t *telemetryStore) windowSecondsLocked(nowMS int64) float64 {
+	if t.cur.startMS == 0 {
+		return 1.0
+	}
+	startMS := t.cur.startMS
+	if t.hasPrev && t.prev.startMS > 0 {
+		startMS = t.prev.startMS
+	}
+	if nowMS < t.lastObservedMS {
+		nowMS = t.lastObservedMS
+	}
+	spanMS := nowMS - startMS
+	if spanMS < 1000 {
+		return 1.0
+	}
+	maxMS := 2 * telemetryHalfWindowMS
+	if spanMS > maxMS {
+		spanMS = maxMS
+	}
+	return float64(spanMS) / 1000.0
+}
+
+func (t *telemetryStore) recordEnqueue(nowMS int64, ptr queue.PointerKey, rawKeyHash uint64, keySample []byte, newDepth int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.advanceLocked(nowMS)
 	if rawKeyHash != 0 {
-		hllAddHash(&t.globalHLL, rawKeyHash)
+		hllAddHash(&t.cur.globalHLL, rawKeyHash)
 	}
 	if ptr.Scope.L4 != ([16]byte{}) {
 		gs := t.groups[ptr.Scope.L4]
@@ -371,12 +507,11 @@ func (t *telemetryStore) recordEnqueue(nowMS int64, ptr queue.PointerKey, rawKey
 func (t *telemetryStore) recordClaim(nowMS int64, ptr queue.PointerKey, atMS int64, clientID string, isProv bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if nowMS > t.lastObservedMS {
-		t.lastObservedMS = nowMS
-	}
+	t.advanceLocked(nowMS)
 	waitMS := maxInt64(0, nowMS-atMS)
-	t.sysLatBinsMS[log2HistBin(waitMS)]++
-	t.sojLatBinsMS[log2HistBin(waitMS)]++
+	waitUS := msToUS(waitMS)
+	t.cur.sysLatBinsMS[log2HistBin(waitMS)]++
+	t.cur.sojLatBinsMS[log2HistBin(waitMS)]++
 
 	ac := t.bumpAccountLocked(ptr.Scope.L1)
 	ac.claims++
@@ -388,17 +523,24 @@ func (t *telemetryStore) recordClaim(nowMS int64, ptr queue.PointerKey, atMS int
 	ev.sumSystemWaitMS += waitMS
 	ev.sumSojournWaitMS += waitMS
 
-	fn := t.bumpFuncLocked(ptr.Scope)
+	fn, tracked := t.bumpFuncTrackedLocked(ptr.Scope)
 	fn.claims++
 	fn.sumSystemWaitMS += waitMS
 	fn.sumSojournWaitMS += waitMS
+	if tracked {
+		lat := fn.ensureLatency()
+		lat.SystemWait.Observe(waitUS)
+		lat.SojournWait.Observe(waitUS)
+		lat.QueueWait.Observe(waitUS)
+	} else {
+		t.cur.latencyEvicted = true
+	}
 
 	t.bumpHotKeyLocked(ptr).claims++
 
 	if !isProv && clientID != "" {
-		cs := t.bumpClientLocked(clientID)
-		if cs != nil {
-			cs.activeLeases++
+		if _, exists := t.activeLeases[clientID]; exists || len(t.activeLeases) < maxTrackedClients {
+			t.activeLeases[clientID]++
 		}
 	}
 }
@@ -409,12 +551,18 @@ func (t *telemetryStore) recordInProgDelta(clientID string, delta int64) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	cs := t.bumpClientLocked(clientID)
-	if cs != nil {
-		cs.activeLeases += delta
-		if cs.activeLeases < 0 {
-			cs.activeLeases = 0
-		}
+	cur, exists := t.activeLeases[clientID]
+	if !exists && delta < 0 {
+		return
+	}
+	if !exists && len(t.activeLeases) >= maxTrackedClients {
+		return
+	}
+	next := cur + delta
+	if next <= 0 {
+		delete(t.activeLeases, clientID)
+	} else {
+		t.activeLeases[clientID] = next
 	}
 }
 
@@ -424,10 +572,8 @@ func (t *telemetryStore) recordAck(nowMS int64, ptr queue.PointerKey, execMS int
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if nowMS > t.lastObservedMS {
-		t.lastObservedMS = nowMS
-	}
-	t.execDurBinsMS[log2HistBin(execMS)]++
+	t.advanceLocked(nowMS)
+	t.cur.execDurBinsMS[log2HistBin(execMS)]++
 
 	ac := t.bumpAccountLocked(ptr.Scope.L1)
 	ac.acks++
@@ -437,9 +583,14 @@ func (t *telemetryStore) recordAck(nowMS int64, ptr queue.PointerKey, execMS int
 	ev.acks++
 	ev.sumExecTimeMS += execMS
 
-	fn := t.bumpFuncLocked(ptr.Scope)
+	fn, tracked := t.bumpFuncTrackedLocked(ptr.Scope)
 	fn.acks++
 	fn.sumExecTimeMS += execMS
+	if tracked {
+		fn.ensureLatency().Execution.Observe(msToUS(execMS))
+	} else {
+		t.cur.latencyEvicted = true
+	}
 
 	t.bumpHotKeyLocked(ptr).acks++
 }
@@ -447,9 +598,7 @@ func (t *telemetryStore) recordAck(nowMS int64, ptr queue.PointerKey, execMS int
 func (t *telemetryStore) recordPark(nowMS int64, ptr queue.PointerKey) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if nowMS > t.lastObservedMS {
-		t.lastObservedMS = nowMS
-	}
+	t.advanceLocked(nowMS)
 	t.bumpAccountLocked(ptr.Scope.L1).parks++
 	t.bumpEnvLocked(ptr.Scope.L1, ptr.Scope.L2).parks++
 	t.bumpFuncLocked(ptr.Scope).parks++
@@ -459,9 +608,7 @@ func (t *telemetryStore) recordPark(nowMS int64, ptr queue.PointerKey) {
 func (t *telemetryStore) recordScavengeDeath(nowMS int64, ptr queue.PointerKey, clientID string, provisional bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if nowMS > t.lastObservedMS {
-		t.lastObservedMS = nowMS
-	}
+	t.advanceLocked(nowMS)
 	t.bumpAccountLocked(ptr.Scope.L1).scavenges++
 	t.bumpEnvLocked(ptr.Scope.L1, ptr.Scope.L2).scavenges++
 	t.bumpFuncLocked(ptr.Scope).scavenges++
@@ -488,84 +635,98 @@ func (t *telemetryStore) recordStaleTokenReject(nowMS int64, clientID string) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if nowMS > t.lastObservedMS {
-		t.lastObservedMS = nowMS
-	}
+	t.advanceLocked(nowMS)
 	cs := t.bumpClientLocked(clientID)
 	if cs != nil {
 		cs.staleTokenRejects++
 	}
 }
 
-func (t *telemetryStore) functionRates(scope queue.ScopePath) (meanExecMS, completionRate float64) {
+func (t *telemetryStore) functionRates(nowMS int64, scope queue.ScopePath) (meanExecMS, completionRate float64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	fn, ok := t.functions[scope.L4]
-	if !ok || fn.acks == 0 {
+	t.advanceLocked(nowMS)
+	var acks, sumExec int64
+	if fn, ok := t.cur.functions[scope.L4]; ok {
+		acks += fn.acks
+		sumExec += fn.sumExecTimeMS
+	}
+	if t.hasPrev {
+		if fn, ok := t.prev.functions[scope.L4]; ok {
+			acks += fn.acks
+			sumExec += fn.sumExecTimeMS
+		}
+	}
+	if acks == 0 {
 		return 0, 0
 	}
-	meanExecMS = float64(fn.sumExecTimeMS) / float64(fn.acks)
-	completionRate = float64(fn.acks) / telemetryWindowSec
+	meanExecMS = float64(sumExec) / float64(acks)
+	completionRate = float64(acks) / t.windowSecondsLocked(nowMS)
 	return meanExecMS, completionRate
 }
 
 func (t *telemetryStore) bumpAccountLocked(l1 [16]byte) *trafficCounters {
-	c := t.accounts[l1]
+	c := t.cur.accounts[l1]
 	if c == nil {
-		if len(t.accounts) >= maxTrackedTrafficKeys {
+		if len(t.cur.accounts) >= maxTrackedTrafficKeys {
 			return &trafficCounters{}
 		}
 		c = &trafficCounters{}
-		t.accounts[l1] = c
+		t.cur.accounts[l1] = c
 	}
 	return c
 }
 
 func (t *telemetryStore) bumpEnvLocked(l1, l2 [16]byte) *trafficCounters {
 	k := envTrafficKey{l1: l1, l2: l2}
-	c := t.envs[k]
+	c := t.cur.envs[k]
 	if c == nil {
-		if len(t.envs) >= maxTrackedTrafficKeys {
+		if len(t.cur.envs) >= maxTrackedTrafficKeys {
 			return &trafficCounters{}
 		}
 		c = &trafficCounters{}
-		t.envs[k] = c
+		t.cur.envs[k] = c
 	}
 	return c
 }
 
 func (t *telemetryStore) bumpFuncLocked(scope queue.ScopePath) *funcTrafficState {
-	c := t.functions[scope.L4]
-	if c == nil {
-		if len(t.functions) >= maxTrackedTrafficKeys {
-			return &funcTrafficState{scope: scope}
-		}
-		c = &funcTrafficState{scope: scope}
-		t.functions[scope.L4] = c
-	}
+	c, _ := t.bumpFuncTrackedLocked(scope)
 	return c
 }
 
-func (t *telemetryStore) bumpHotKeyLocked(ptr queue.PointerKey) *trafficCounters {
-	c := t.hotKeys[ptr]
+func (t *telemetryStore) bumpFuncTrackedLocked(scope queue.ScopePath) (*funcTrafficState, bool) {
+	c := t.cur.functions[scope.L4]
 	if c == nil {
-		if len(t.hotKeys) >= maxTrackedTrafficKeys {
+		if len(t.cur.functions) >= maxTrackedTrafficKeys {
+			return &funcTrafficState{scope: scope}, false
+		}
+		c = &funcTrafficState{scope: scope}
+		t.cur.functions[scope.L4] = c
+	}
+	return c, true
+}
+
+func (t *telemetryStore) bumpHotKeyLocked(ptr queue.PointerKey) *trafficCounters {
+	c := t.cur.hotKeys[ptr]
+	if c == nil {
+		if len(t.cur.hotKeys) >= maxTrackedTrafficKeys {
 			return &trafficCounters{}
 		}
 		c = &trafficCounters{}
-		t.hotKeys[ptr] = c
+		t.cur.hotKeys[ptr] = c
 	}
 	return c
 }
 
 func (t *telemetryStore) bumpClientLocked(clientID string) *clientDeathState {
-	c := t.clients[clientID]
+	c := t.cur.clients[clientID]
 	if c == nil {
-		if len(t.clients) >= maxTrackedClients {
+		if len(t.cur.clients) >= maxTrackedClients {
 			return nil
 		}
 		c = &clientDeathState{}
-		t.clients[clientID] = c
+		t.cur.clients[clientID] = c
 	}
 	return c
 }
@@ -693,7 +854,7 @@ func (p *Partition) QueueStats() queue.QueueStats {
 		HotItemCount:         hotNet,
 		L0ItemCount:          0,
 		ColdItemCount:        coldNet,
-		PendingFinalizeCount: 0,
+		PendingFinalizeCount: p.runs.PendingFinalizeCount(),
 		AllocatedHotChunks:   arenaSt.AllocatedChunks,
 		AllocatedHotBytes:    arenaSt.AllocatedBytes,
 		AdaptiveKHot:         p.cfg.HotHeadMaxItems,
@@ -960,7 +1121,16 @@ func (p *Partition) PeekPointer(ctx context.Context, req queue.PeekPointerReq) (
 			if a.atMS > b.atMS {
 				return 1
 			}
-			return bytes.Compare(a.itemKey[:], b.itemKey[:])
+			if c := bytes.Compare(a.itemKey[:], b.itemKey[:]); c != 0 {
+				return c
+			}
+			if a.enqueueSeq < b.enqueueSeq {
+				return -1
+			}
+			if a.enqueueSeq > b.enqueueSeq {
+				return 1
+			}
+			return 0
 		})
 
 		// Lazily decode/read payloads in bounded chunks so we never read more cold payloads than needed.
@@ -996,10 +1166,14 @@ func (p *Partition) PeekPointer(ctx context.Context, req queue.PeekPointerReq) (
 					}
 					return nil
 				}(); err != nil {
-					if isTransientSegmentNotFound(err) && segNotFoundRetries < 3 {
-						segNotFoundRetries++
-						retrySegNotFound = true
-						break
+					if isTransientSegmentNotFound(err) {
+						if segNotFoundRetries < 3 {
+							segNotFoundRetries++
+							retrySegNotFound = true
+							break
+						}
+						p.coldSegmentMissing.Add(1)
+						return nil, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
 					}
 					return nil, err
 				}
@@ -1452,7 +1626,8 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 							if attempt < 3 {
 								continue
 							}
-							break
+							p.coldSegmentMissing.Add(1)
+							return queue.ItemsByGroupResp{}, fmt.Errorf("%w: %w", ErrColdSegmentMissing, rerr)
 						}
 						return queue.ItemsByGroupResp{}, rerr
 					}
@@ -1476,7 +1651,7 @@ func (p *Partition) InspectBucket(ptr queue.PointerKey) (queue.BucketInspection,
 		return queue.BucketInspection{}, false
 	}
 	nowMS := p.clock.NowMS()
-	funcMeanExecMS, funcCompRate := p.telemetry.functionRates(ptr.Scope)
+	funcMeanExecMS, funcCompRate := p.telemetry.functionRates(nowMS, ptr.Scope)
 	prio := p.tracker.resolvePriority(ptr)
 	paused := p.tracker.isPointerPaused(ptr)
 
@@ -1571,7 +1746,7 @@ func (p *Partition) InspectItem(ctx context.Context, itemIDHash queue.ItemKey) (
 	if !bucketOK {
 		bucket.Pointer = item.Pointer
 	}
-	funcMeanExecMS, funcCompRate := p.telemetry.functionRates(item.Pointer.Scope)
+	funcMeanExecMS, funcCompRate := p.telemetry.functionRates(nowMS, item.Pointer.Scope)
 	scheduledWaitMS := maxInt64(0, item.AtMS-nowMS)
 
 	resp := queue.ItemInspection{
@@ -1728,7 +1903,9 @@ func (p *Partition) InspectItem(ctx context.Context, itemIDHash queue.ItemKey) (
 // GroupSketches returns a mergeable snapshot of the DRAM observability sketches
 // (HLL, Space-Saving Top-K, and depth histogram) for groupScope.
 func (p *Partition) GroupSketches(groupScope [16]byte) (queue.GroupSketchesSnapshot, bool) {
+	nowMS := p.clock.NowMS()
 	p.telemetry.mu.Lock()
+	p.telemetry.advanceLocked(nowMS)
 	gs, ok := p.telemetry.groups[groupScope]
 	if !ok {
 		p.telemetry.mu.Unlock()
@@ -1743,11 +1920,13 @@ func (p *Partition) GroupSketches(groupScope [16]byte) (queue.GroupSketchesSnaps
 			Error:     e.Error,
 		}
 	}
+	mergedHLL := gs.hllCur
+	hllMergeInto(&mergedHLL, &gs.hllPrev)
 	snap := queue.GroupSketchesSnapshot{
 		GroupScope:          gs.groupScope,
 		HLLCur:              gs.hllCur,
 		HLLPrev:             gs.hllPrev,
-		EstimatedUniqueKeys: hllEstimate(&gs.hllCur),
+		EstimatedUniqueKeys: hllEstimate(&mergedHLL),
 		TopKeys:             topCopy,
 		TotalObserved:       gs.totalObserved,
 		DepthHistogram:      gs.depthHist,
@@ -1769,18 +1948,44 @@ func (p *Partition) GroupSketches(groupScope [16]byte) (queue.GroupSketchesSnaps
 // ClientDeathStats returns a mergeable snapshot of per-client lease-expiry and
 // zombie-rejection telemetry (pure DRAM, zero NVMe/WAL).
 func (p *Partition) ClientDeathStats() queue.ClientDeathSnapshot {
+	nowMS := p.clock.NowMS()
 	p.telemetry.mu.Lock()
-	clients := make([]queue.ClientDeathEntry, 0, len(p.telemetry.clients))
-	topDead := make([]queue.TopKeyEntry, 0, len(p.telemetry.clients))
-	topProv := make([]queue.TopKeyEntry, 0, len(p.telemetry.clients))
-	topZombie := make([]queue.TopKeyEntry, 0, len(p.telemetry.clients))
-	for cid, st := range p.telemetry.clients {
+	p.telemetry.advanceLocked(nowMS)
+	merged := make(map[string]clientDeathState, len(p.telemetry.cur.clients)+len(p.telemetry.activeLeases))
+	addClients := func(w *telemetryHalfWindow) {
+		for cid, st := range w.clients {
+			cur := merged[cid]
+			cur.confirmedDeaths += st.confirmedDeaths
+			cur.provisionalDeaths += st.provisionalDeaths
+			cur.staleTokenRejects += st.staleTokenRejects
+			if st.lastDeathAtMS > cur.lastDeathAtMS {
+				cur.lastDeathAtMS = st.lastDeathAtMS
+			}
+			merged[cid] = cur
+		}
+	}
+	addClients(p.telemetry.cur)
+	if p.telemetry.hasPrev {
+		addClients(p.telemetry.prev)
+	}
+	for cid, active := range p.telemetry.activeLeases {
+		if active > 0 {
+			if _, ok := merged[cid]; !ok {
+				merged[cid] = clientDeathState{}
+			}
+		}
+	}
+	clients := make([]queue.ClientDeathEntry, 0, len(merged))
+	topDead := make([]queue.TopKeyEntry, 0, len(merged))
+	topProv := make([]queue.TopKeyEntry, 0, len(merged))
+	topZombie := make([]queue.TopKeyEntry, 0, len(merged))
+	for cid, st := range merged {
 		clients = append(clients, queue.ClientDeathEntry{
 			ClientID:          cid,
 			ConfirmedDeaths:   st.confirmedDeaths,
 			ProvisionalDeaths: st.provisionalDeaths,
 			StaleTokenRejects: st.staleTokenRejects,
-			ActiveLeases:      st.activeLeases,
+			ActiveLeases:      p.telemetry.activeLeases[cid],
 			LastDeathAtMS:     st.lastDeathAtMS,
 		})
 		h := xxhash.Sum64String(cid)
@@ -1817,6 +2022,225 @@ func (p *Partition) ClientDeathStats() queue.ClientDeathSnapshot {
 	}
 }
 
+func (p *Partition) eligibleAgeLocked(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor, ptr queue.PointerKey, nowMS int64) int64 {
+	if d.HasFlag(desc.FlagParked) || p.tracker.isPointerPaused(ptr) {
+		return 0
+	}
+	if d.HasFlag(desc.FlagSequential) && d.InProgCount() > 0 {
+		return 0
+	}
+	total := int64(d.HotLen()) + int64(d.ColdCount())
+	if total <= int64(d.ProvisionalCount()) {
+		return 0
+	}
+	minAt := p.pointerMinAtLocked(st, h, d)
+	if minAt == desc.EmptyWatermarkMS || nowMS <= minAt {
+		return 0
+	}
+	return nowMS - minAt
+}
+
+// LatencySnapshotForScope returns the rolling per-scope latency histograms,
+// active window duration in seconds, and whether observations may be partial.
+func (p *Partition) LatencySnapshotForScope(scope queue.ScopePath, level uint8) (queue.ScopeLatency, float64, bool) {
+	return p.ScopeLatencySnapshot(p.clock.NowMS(), scope, level)
+}
+
+// ScopeLatencySnapshot returns the rolling latency histograms and oldest
+// eligible item age for all active scopes matching scope at level.
+func (p *Partition) ScopeLatencySnapshot(nowMS int64, scope queue.ScopePath, level uint8) (queue.ScopeLatency, float64, bool) {
+	return p.latencySnapshot(nowMS, scope, level, false)
+}
+
+// QueueLatencySnapshot returns rolling latency histograms and oldest eligible
+// item age across the entire partition.
+func (p *Partition) QueueLatencySnapshot(nowMS int64) (queue.ScopeLatency, float64, bool) {
+	return p.latencySnapshot(nowMS, queue.ScopePath{}, 0, true)
+}
+
+func (p *Partition) latencySnapshot(nowMS int64, scope queue.ScopePath, level uint8, all bool) (queue.ScopeLatency, float64, bool) {
+	if nowMS <= 0 {
+		nowMS = p.clock.NowMS()
+	}
+	row := queue.ScopeLatency{Scope: scope, Level: level}
+	if !all && !isValidScopeLevel(level) {
+		return row, 1.0, false
+	}
+
+	partial := false
+	p.telemetry.mu.Lock()
+	p.telemetry.advanceLocked(nowMS)
+	windowSec := p.telemetry.windowSecondsLocked(nowMS)
+	addWin := func(w *telemetryHalfWindow) {
+		partial = partial || w.latencyEvicted
+		for _, fn := range w.functions {
+			if fn.latency == nil {
+				continue
+			}
+			if all || pointerMatchesScopePath(queue.PointerKey{Scope: fn.scope}, scope, level) {
+				row.Merge(fn.latency)
+			}
+		}
+	}
+	addWin(p.telemetry.cur)
+	if p.telemetry.hasPrev {
+		addWin(p.telemetry.prev)
+	}
+	p.telemetry.mu.Unlock()
+
+	for i := range p.stripes {
+		st := &p.stripes[i]
+		st.mu.Lock()
+		for qid := range st.liveQIDs {
+			h, d, ok := st.store.LookupByID(qid)
+			if !ok {
+				continue
+			}
+			ptr, okPtr := st.store.PointerKeyFor(d)
+			if !okPtr {
+				continue
+			}
+			if all || pointerMatchesScopePath(ptr, scope, level) {
+				if age := p.eligibleAgeLocked(st, h, d, ptr, nowMS); age > row.OldestEligibleAgeMS {
+					row.OldestEligibleAgeMS = age
+				}
+			}
+		}
+		st.mu.Unlock()
+	}
+	return row, windowSec, partial
+}
+
+type scopeLatencyRollup map[uint8]map[queue.ScopePath]*scopeLatencyEntry
+
+type scopeLatencyEntry struct {
+	scope    queue.ScopePath
+	oldestMS int64
+	samples  *queue.ScopeLatency
+}
+
+func scopeIDAtLevel(sc queue.ScopePath, level uint8) [16]byte {
+	switch level {
+	case queue.ScopeLevelL1:
+		return sc.L1
+	case queue.ScopeLevelL2:
+		return sc.L2
+	case queue.ScopeLevelL3:
+		return sc.L3
+	case queue.ScopeLevelL4:
+		return sc.L4
+	default:
+		return [16]byte{}
+	}
+}
+
+func (rows scopeLatencyRollup) add(scope queue.ScopePath, level uint8, sample *queue.ScopeLatency, age int64) {
+	m := rows[level]
+	if m == nil {
+		m = make(map[queue.ScopePath]*scopeLatencyEntry)
+		rows[level] = m
+	}
+	e := m[scope]
+	if e == nil {
+		e = &scopeLatencyEntry{scope: scope}
+		m[scope] = e
+	}
+	if age > e.oldestMS {
+		e.oldestMS = age
+	}
+	if sample == nil {
+		return
+	}
+	if e.samples == nil {
+		cp := *sample
+		e.samples = &cp
+		return
+	}
+	e.samples.Merge(sample)
+}
+
+func (rows scopeLatencyRollup) rollup(sc queue.ScopePath, samples *queue.ScopeLatency, age int64, opts queue.TopKOptions) {
+	first := queue.ScopeLevelL1
+	if opts.FilterScope != nil && isValidScopeLevel(opts.FilterLevel) {
+		first = opts.FilterLevel
+	}
+	for level := queue.ScopeLevelL4; level >= first; level-- {
+		if scopeIDAtLevel(sc, level) != ([16]byte{}) {
+			rows.add(sc, level, samples, age)
+		}
+		switch level {
+		case queue.ScopeLevelL4:
+			sc.L4 = [16]byte{}
+		case queue.ScopeLevelL3:
+			sc.L3 = [16]byte{}
+		case queue.ScopeLevelL2:
+			sc.L2 = [16]byte{}
+		}
+	}
+}
+
+func (e *scopeLatencyEntry) slowestUS() uint64 {
+	if e.samples == nil {
+		return 0
+	}
+	return max(e.samples.QueueWait.MaxUS, e.samples.Execution.MaxUS)
+}
+
+func (rows scopeLatencyRollup) finish(out *queue.TopKSnapshot, limit int) {
+	var count int
+	for _, m := range rows {
+		count += min(len(m), limit)
+	}
+	if count == 0 {
+		return
+	}
+	out.Latency = make([]queue.ScopeLatency, 0, count)
+	for level := queue.ScopeLevelL1; level <= queue.ScopeLevelL4; level++ {
+		m := rows[level]
+		if len(m) == 0 {
+			continue
+		}
+		entries := make([]*scopeLatencyEntry, 0, len(m))
+		for _, e := range m {
+			entries = append(entries, e)
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			a, b := entries[i], entries[j]
+			if a.oldestMS != b.oldestMS {
+				return a.oldestMS > b.oldestMS
+			}
+			if a.slowestUS() != b.slowestUS() {
+				return a.slowestUS() > b.slowestUS()
+			}
+			x, y := a.scope, b.scope
+			if x.L1 != y.L1 {
+				return bytes.Compare(x.L1[:], y.L1[:]) < 0
+			}
+			if x.L2 != y.L2 {
+				return bytes.Compare(x.L2[:], y.L2[:]) < 0
+			}
+			if x.L3 != y.L3 {
+				return bytes.Compare(x.L3[:], y.L3[:]) < 0
+			}
+			return bytes.Compare(x.L4[:], y.L4[:]) < 0
+		})
+		if len(entries) > limit {
+			out.LatencyPartial = true
+			entries = entries[:limit]
+		}
+		for _, e := range entries {
+			var entry queue.ScopeLatency
+			if e.samples != nil {
+				entry = *e.samples
+			}
+			entry.Scope = e.scope
+			entry.Level = level
+			entry.OldestEligibleAgeMS = e.oldestMS
+			out.Latency = append(out.Latency, entry)
+		}
+	}
+}
+
 // TelemetrySnapshot returns a mergeable pure-DRAM Top-K, bucket ranking, and
 // Little's Law telemetry snapshot across all active pointers on this partition.
 func (p *Partition) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue.TopKSnapshot {
@@ -1838,19 +2262,81 @@ func (p *Partition) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue
 		bucketTopN = maxTelemetryTopN
 	}
 
-	snap := queue.TopKSnapshot{
-		WindowSeconds: telemetryWindowSec,
-	}
+	var snap queue.TopKSnapshot
 
-	// Copy rolling telemetry counters under telemetry.mu.
+	// Merge rolling cur+prev telemetry half-windows under telemetry.mu.
 	p.telemetry.mu.Lock()
-	snap.HLLRegs = p.telemetry.globalHLL
-	snap.RollingUniqueKeys = uint64(math.Round(hllEstimate(&snap.HLLRegs)))
-	snap.SystemLatencyBinsMS = p.telemetry.sysLatBinsMS
-	snap.SojournLatencyBinsMS = p.telemetry.sojLatBinsMS
-	snap.ExecDurationBinsMS = p.telemetry.execDurBinsMS
+	p.telemetry.advanceLocked(nowMS)
+	windowSec := p.telemetry.windowSecondsLocked(nowMS)
+	snap.WindowSeconds = windowSec
 
-	for accID, c := range p.telemetry.accounts {
+	accMerged := make(map[[16]byte]trafficCounters, len(p.telemetry.cur.accounts))
+	envCounters := make(map[envTrafficKey]trafficCounters, len(p.telemetry.cur.envs))
+	funcCounters := make(map[[16]byte]funcTrafficState, len(p.telemetry.cur.functions))
+	hotKeyMerged := make(map[queue.PointerKey]trafficCounters, len(p.telemetry.cur.hotKeys))
+	clientMerged := make(map[string]clientDeathState, len(p.telemetry.cur.clients))
+
+	mergeWin := func(w *telemetryHalfWindow) {
+		hllMergeInto(&snap.HLLRegs, &w.globalHLL)
+		for i := range snap.SystemLatencyBinsMS {
+			snap.SystemLatencyBinsMS[i] += w.sysLatBinsMS[i]
+			snap.SojournLatencyBinsMS[i] += w.sojLatBinsMS[i]
+			snap.ExecDurationBinsMS[i] += w.execDurBinsMS[i]
+		}
+		if opts.IncludeLatency && w.latencyEvicted {
+			snap.LatencyPartial = true
+		}
+		for accID, c := range w.accounts {
+			cur := accMerged[accID]
+			cur.add(*c)
+			accMerged[accID] = cur
+		}
+		for ek, c := range w.envs {
+			cur := envCounters[ek]
+			cur.add(*c)
+			envCounters[ek] = cur
+		}
+		for l4, f := range w.functions {
+			cur, ok := funcCounters[l4]
+			if !ok {
+				cur.scope = f.scope
+			}
+			cur.add(f.trafficCounters)
+			if opts.IncludeLatency && f.latency != nil {
+				if cur.latency == nil {
+					cp := *f.latency
+					cur.latency = &cp
+				} else {
+					cur.latency.Merge(f.latency)
+				}
+			}
+			funcCounters[l4] = cur
+		}
+		for ptr, c := range w.hotKeys {
+			cur := hotKeyMerged[ptr]
+			cur.add(*c)
+			hotKeyMerged[ptr] = cur
+		}
+		for cid, cs := range w.clients {
+			cur := clientMerged[cid]
+			cur.confirmedDeaths += cs.confirmedDeaths
+			cur.provisionalDeaths += cs.provisionalDeaths
+			cur.staleTokenRejects += cs.staleTokenRejects
+			if cs.lastDeathAtMS > cur.lastDeathAtMS {
+				cur.lastDeathAtMS = cs.lastDeathAtMS
+			}
+			clientMerged[cid] = cur
+		}
+	}
+	mergeWin(p.telemetry.cur)
+	if p.telemetry.hasPrev {
+		mergeWin(p.telemetry.prev)
+	}
+	p.telemetry.mu.Unlock()
+
+	snap.RollingUniqueKeys = uint64(math.Round(hllEstimate(&snap.HLLRegs)))
+
+	for accID, c := range accMerged {
 		if opts.FilterAccount != nil && accID != *opts.FilterAccount {
 			continue
 		}
@@ -1864,14 +2350,14 @@ func (p *Partition) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue
 			Parks:          c.parks,
 			EstOps:         ops,
 			Samples:        ops,
-			EstEnqueueRPS:  float64(c.enqueues) / telemetryWindowSec,
-			EstClaimRPS:    float64(c.claims) / telemetryWindowSec,
-			EstAckRPS:      float64(c.acks) / telemetryWindowSec,
-			EstScavengeRPS: float64(c.scavenges) / telemetryWindowSec,
-			EstParkRPS:     float64(c.parks) / telemetryWindowSec,
+			EstEnqueueRPS:  float64(c.enqueues) / windowSec,
+			EstClaimRPS:    float64(c.claims) / windowSec,
+			EstAckRPS:      float64(c.acks) / windowSec,
+			EstScavengeRPS: float64(c.scavenges) / windowSec,
+			EstParkRPS:     float64(c.parks) / windowSec,
 		})
 	}
-	for ek, c := range p.telemetry.envs {
+	for ek, c := range envCounters {
 		if opts.FilterAccount != nil && ek.l1 != *opts.FilterAccount {
 			continue
 		}
@@ -1886,22 +2372,29 @@ func (p *Partition) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue
 			Parks:          c.parks,
 			EstOps:         ops,
 			Samples:        ops,
-			EstEnqueueRPS:  float64(c.enqueues) / telemetryWindowSec,
-			EstClaimRPS:    float64(c.claims) / telemetryWindowSec,
-			EstAckRPS:      float64(c.acks) / telemetryWindowSec,
-			EstScavengeRPS: float64(c.scavenges) / telemetryWindowSec,
-			EstParkRPS:     float64(c.parks) / telemetryWindowSec,
+			EstEnqueueRPS:  float64(c.enqueues) / windowSec,
+			EstClaimRPS:    float64(c.claims) / windowSec,
+			EstAckRPS:      float64(c.acks) / windowSec,
+			EstScavengeRPS: float64(c.scavenges) / windowSec,
+			EstParkRPS:     float64(c.parks) / windowSec,
 		})
 	}
-	funcRates := make(map[[16]byte][2]float64, len(p.telemetry.functions))
-	funcCounters := make(map[[16]byte]funcTrafficState, len(p.telemetry.functions))
-	for l4, f := range p.telemetry.functions {
+	funcRates := make(map[[16]byte][2]float64, len(funcCounters))
+	var latRollup scopeLatencyRollup
+	if opts.IncludeLatency {
+		latRollup = make(scopeLatencyRollup)
+	}
+	for l4, f := range funcCounters {
 		if f.acks > 0 {
-			funcRates[l4] = [2]float64{float64(f.sumExecTimeMS) / float64(f.acks), float64(f.acks) / telemetryWindowSec}
+			funcRates[l4] = [2]float64{float64(f.sumExecTimeMS) / float64(f.acks), float64(f.acks) / windowSec}
 		}
-		funcCounters[l4] = *f
 		if opts.FilterAccount != nil && f.scope.L1 != *opts.FilterAccount {
 			continue
+		}
+		if opts.IncludeLatency && f.latency != nil && (f.claims > 0 || f.acks > 0) {
+			if opts.FilterScope == nil || opts.FilterLevel == 0 || pointerMatchesScopePath(queue.PointerKey{Scope: f.scope}, *opts.FilterScope, opts.FilterLevel) {
+				latRollup.rollup(f.scope, f.latency, 0, opts)
+			}
 		}
 		ops := f.enqueues + f.claims + f.acks + f.scavenges + f.parks
 		snap.TopFunctions = append(snap.TopFunctions, queue.FunctionTrafficEntry{
@@ -1913,14 +2406,14 @@ func (p *Partition) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue
 			Parks:          f.parks,
 			EstOps:         ops,
 			Samples:        ops,
-			EstEnqueueRPS:  float64(f.enqueues) / telemetryWindowSec,
-			EstClaimRPS:    float64(f.claims) / telemetryWindowSec,
-			EstAckRPS:      float64(f.acks) / telemetryWindowSec,
-			EstScavengeRPS: float64(f.scavenges) / telemetryWindowSec,
-			EstParkRPS:     float64(f.parks) / telemetryWindowSec,
+			EstEnqueueRPS:  float64(f.enqueues) / windowSec,
+			EstClaimRPS:    float64(f.claims) / windowSec,
+			EstAckRPS:      float64(f.acks) / windowSec,
+			EstScavengeRPS: float64(f.scavenges) / windowSec,
+			EstParkRPS:     float64(f.parks) / windowSec,
 		})
 	}
-	for ptr, c := range p.telemetry.hotKeys {
+	for ptr, c := range hotKeyMerged {
 		if opts.FilterAccount != nil && ptr.Scope.L1 != *opts.FilterAccount {
 			continue
 		}
@@ -1934,14 +2427,14 @@ func (p *Partition) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue
 			Parks:          c.parks,
 			EstOps:         ops,
 			Samples:        ops,
-			EstEnqueueRPS:  float64(c.enqueues) / telemetryWindowSec,
-			EstClaimRPS:    float64(c.claims) / telemetryWindowSec,
-			EstAckRPS:      float64(c.acks) / telemetryWindowSec,
-			EstScavengeRPS: float64(c.scavenges) / telemetryWindowSec,
-			EstParkRPS:     float64(c.parks) / telemetryWindowSec,
+			EstEnqueueRPS:  float64(c.enqueues) / windowSec,
+			EstClaimRPS:    float64(c.claims) / windowSec,
+			EstAckRPS:      float64(c.acks) / windowSec,
+			EstScavengeRPS: float64(c.scavenges) / windowSec,
+			EstParkRPS:     float64(c.parks) / windowSec,
 		})
 	}
-	for cid, cs := range p.telemetry.clients {
+	for cid, cs := range clientMerged {
 		deaths := int64(cs.confirmedDeaths + cs.provisionalDeaths)
 		zombies := int64(cs.staleTokenRejects)
 		if deaths == 0 && zombies == 0 {
@@ -1954,15 +2447,10 @@ func (p *Partition) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue
 			StaleTokenRejects: zombies,
 			EstOps:            deaths + zombies,
 			Samples:           deaths + zombies,
-			EstDeathRPS:       float64(deaths) / telemetryWindowSec,
-			EstZombieRPS:      float64(zombies) / telemetryWindowSec,
+			EstDeathRPS:       float64(deaths) / windowSec,
+			EstZombieRPS:      float64(zombies) / windowSec,
 		})
 	}
-	envCounters := make(map[envTrafficKey]trafficCounters, len(p.telemetry.envs))
-	for k, v := range p.telemetry.envs {
-		envCounters[k] = *v
-	}
-	p.telemetry.mu.Unlock()
 
 	// Walk live descriptors for live backlog, bucket rankings, histograms, and Little's Law.
 	type liveL struct {
@@ -1992,6 +2480,11 @@ func (p *Partition) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue
 			}
 			if opts.FilterScope != nil && opts.FilterLevel != 0 && !pointerMatchesScopePath(ptr, *opts.FilterScope, opts.FilterLevel) {
 				continue
+			}
+			if opts.IncludeLatency {
+				if age := p.eligibleAgeLocked(st, h, d, ptr, nowMS); age > 0 {
+					latRollup.rollup(ptr.Scope, nil, age, opts)
+				}
 			}
 			fr := funcRates[ptr.Scope.L4]
 			be := p.bucketRankingEntryLocked(st, h, d, ptr, nowMS, fr[0], fr[1], bucketRankingTopKeysCap)
@@ -2026,6 +2519,9 @@ func (p *Partition) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue
 		st.mu.Unlock()
 	}
 	snap.TotalWIP = snap.BacklogSize + snap.InProgCount
+	if opts.IncludeLatency {
+		latRollup.finish(&snap, topN)
+	}
 
 	for _, cnt := range keysPerFunc {
 		if cnt > 0 {
@@ -2101,10 +2597,10 @@ func (p *Partition) TelemetrySnapshot(nowMS int64, opts queue.TopKOptions) queue
 			SumSojournWaitMS: c.sumSojournWaitMS,
 			SumQueueWaitMS:   c.sumSojournWaitMS,
 			SumExecTimeMS:    c.sumExecTimeMS,
-			ArrivalRate:      float64(c.enqueues) / telemetryWindowSec,
-			DispatchRate:     float64(c.claims) / telemetryWindowSec,
-			CompletionRate:   float64(c.acks) / telemetryWindowSec,
-			ScavengeRate:     float64(c.scavenges) / telemetryWindowSec,
+			ArrivalRate:      float64(c.enqueues) / windowSec,
+			DispatchRate:     float64(c.claims) / windowSec,
+			CompletionRate:   float64(c.acks) / windowSec,
+			ScavengeRate:     float64(c.scavenges) / windowSec,
 		}
 		if c.claims > 0 {
 			m.MeanSystemWaitMS = float64(c.sumSystemWaitMS) / float64(c.claims)

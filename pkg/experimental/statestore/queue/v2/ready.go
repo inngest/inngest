@@ -89,6 +89,14 @@ type coldAckTombstone struct {
 	ackOpSeq   uint64
 }
 
+type coldRewriteMarker struct {
+	enqueueSeq   uint64
+	rewriteOpSeq uint64
+	srcQID       uint64
+	dstQID       uint64
+	pending      bool
+}
+
 // itemPtrIndex maps live hot ItemKeys to their packed QueueID under a leaf
 // ranked RWMutex so pointerless lookups jump directly to the owning stripe in O(1).
 type itemPtrIndex struct {
@@ -175,34 +183,43 @@ type trackerStore struct {
 	hasAnyPointerCancelAtomic atomic.Bool
 	hasAnyGroupOrBulkAtomic   atomic.Bool
 	hasAnyPauseAtomic         atomic.Bool
+	hasAnyRecoveryMetaAtomic  atomic.Bool
 
-	itemCancels         map[queue.ItemKey]itemCancelEntry
-	coldAckTombstones   map[queue.ItemKey]coldAckTombstone
-	groupCancels        map[[16]byte]scopeCancelEntry
-	pointerCancels      map[queue.PointerKey]scopeCancelEntry
-	bulkCancels         []bulkCancelRule
-	groupPtrs           map[[16]byte]groupPtrEntry
-	ptrGroups           map[uint64]ptrGroupEntry
-	scopePtrs           map[[16]byte]scopePtrEntry
-	dirtyColdCancelQIDs map[uint64]struct{}
-	scopePriorities     map[scopeKey]scopePriorityEntry
-	pointerPriorities   map[queue.PointerKey]scopePriorityEntry
-	scopePauses         map[scopeKey]scopePauseEntry
+	itemCancels              map[queue.ItemKey]itemCancelEntry
+	coldAckTombstones        map[queue.ItemKey]coldAckTombstone
+	coldRewriteMarkers       map[queue.ItemKey]coldRewriteMarker
+	recoveryMaterializedCold map[queue.ItemKey]uint64
+	futureGroupHashCancels   map[uint64]uint64
+	futureQIDCancels         map[uint64]uint64
+	groupCancels             map[[16]byte]scopeCancelEntry
+	pointerCancels           map[queue.PointerKey]scopeCancelEntry
+	bulkCancels              []bulkCancelRule
+	groupPtrs                map[[16]byte]groupPtrEntry
+	ptrGroups                map[uint64]ptrGroupEntry
+	scopePtrs                map[[16]byte]scopePtrEntry
+	dirtyColdCancelQIDs      map[uint64]struct{}
+	scopePriorities          map[scopeKey]scopePriorityEntry
+	pointerPriorities        map[queue.PointerKey]scopePriorityEntry
+	scopePauses              map[scopeKey]scopePauseEntry
 }
 
 func newTrackerStore() *trackerStore {
 	return &trackerStore{
-		itemCancels:         make(map[queue.ItemKey]itemCancelEntry),
-		coldAckTombstones:   make(map[queue.ItemKey]coldAckTombstone),
-		groupCancels:        make(map[[16]byte]scopeCancelEntry),
-		pointerCancels:      make(map[queue.PointerKey]scopeCancelEntry),
-		groupPtrs:           make(map[[16]byte]groupPtrEntry),
-		ptrGroups:           make(map[uint64]ptrGroupEntry),
-		scopePtrs:           make(map[[16]byte]scopePtrEntry),
-		dirtyColdCancelQIDs: make(map[uint64]struct{}),
-		scopePriorities:     make(map[scopeKey]scopePriorityEntry),
-		pointerPriorities:   make(map[queue.PointerKey]scopePriorityEntry),
-		scopePauses:         make(map[scopeKey]scopePauseEntry),
+		itemCancels:              make(map[queue.ItemKey]itemCancelEntry),
+		coldAckTombstones:        make(map[queue.ItemKey]coldAckTombstone),
+		coldRewriteMarkers:       make(map[queue.ItemKey]coldRewriteMarker),
+		recoveryMaterializedCold: make(map[queue.ItemKey]uint64),
+		futureGroupHashCancels:   make(map[uint64]uint64),
+		futureQIDCancels:         make(map[uint64]uint64),
+		groupCancels:             make(map[[16]byte]scopeCancelEntry),
+		pointerCancels:           make(map[queue.PointerKey]scopeCancelEntry),
+		groupPtrs:                make(map[[16]byte]groupPtrEntry),
+		ptrGroups:                make(map[uint64]ptrGroupEntry),
+		scopePtrs:                make(map[[16]byte]scopePtrEntry),
+		dirtyColdCancelQIDs:      make(map[uint64]struct{}),
+		scopePriorities:          make(map[scopeKey]scopePriorityEntry),
+		pointerPriorities:        make(map[queue.PointerKey]scopePriorityEntry),
+		scopePauses:              make(map[scopeKey]scopePauseEntry),
 	}
 }
 
@@ -215,6 +232,10 @@ func (t *trackerStore) refreshAtomicFlagsLocked() {
 	t.hasAnyGroupOrBulkAtomic.Store(hasGrpOrBulk)
 	t.hasAnyCancelsAtomic.Store(hasItemOrAck || hasPtr || hasGrpOrBulk)
 	t.hasAnyPauseAtomic.Store(len(t.scopePauses) > 0)
+	t.hasAnyRecoveryMetaAtomic.Store(len(t.coldRewriteMarkers) > 0 ||
+		len(t.recoveryMaterializedCold) > 0 ||
+		len(t.futureGroupHashCancels) > 0 ||
+		len(t.futureQIDCancels) > 0)
 }
 
 func (t *trackerStore) hasAnyCancels() bool {
@@ -809,6 +830,16 @@ func (t *trackerStore) isPointerCanceledAt(ptr queue.PointerKey, enqueueSeq uint
 	return ok && enqueueSeq <= ent.seq
 }
 
+func (t *trackerStore) isPointerCanceledAtOp(ptr queue.PointerKey, enqueueSeq, opSeq uint64) bool {
+	if queue.IsFinalizePointer(ptr) || !t.hasAnyPointerCancelAtomic.Load() {
+		return false
+	}
+	t.mu.Lock()
+	ent, ok := t.pointerCancels[ptr]
+	t.mu.Unlock()
+	return ok && enqueueSeq <= ent.seq && ent.seq <= opSeq
+}
+
 func (t *trackerStore) isGroupHashCanceledAt(gHash, enqueueSeq uint64) bool {
 	if gHash == 0 || !t.hasAnyGroupOrBulkAtomic.Load() {
 		return false
@@ -991,14 +1022,14 @@ func (t *trackerStore) isCanceledAtOp(itemKey queue.ItemKey, groupID [16]byte, s
 		return true
 	}
 	if groupID != ([16]byte{}) {
-		if ent, ok := t.groupCancels[groupID]; ok && enqueueSeq <= ent.seq {
+		if ent, ok := t.groupCancels[groupID]; ok && enqueueSeq <= ent.seq && ent.seq <= opSeq {
 			return true
 		}
 	}
 	if len(t.bulkCancels) > 0 {
 		ts := groupTimestampMS(groupID)
 		for _, r := range t.bulkCancels {
-			if r.ScopeL4 != scopeL4 || enqueueSeq > r.MaxSeq {
+			if r.ScopeL4 != scopeL4 || enqueueSeq > r.MaxSeq || r.MaxSeq > opSeq {
 				continue
 			}
 			fullRange := r.StartMS <= 0 && r.EndMS == math.MaxInt64
@@ -1308,6 +1339,16 @@ func (t *trackerStore) isGroupCanceled(groupID [16]byte) bool {
 	return ok
 }
 
+func (t *trackerStore) isGroupCanceledAt(groupID [16]byte, enqueueSeq uint64) bool {
+	if groupID == ([16]byte{}) || !t.hasAnyGroupOrBulkAtomic.Load() {
+		return false
+	}
+	t.mu.Lock()
+	ent, ok := t.groupCancels[groupID]
+	t.mu.Unlock()
+	return ok && enqueueSeq <= ent.seq
+}
+
 func (t *trackerStore) hasItemCancel(itemKey queue.ItemKey) bool {
 	if !t.hasAnyItemOrAckAtomic.Load() {
 		return false
@@ -1316,6 +1357,219 @@ func (t *trackerStore) hasItemCancel(itemKey queue.ItemKey) bool {
 	_, ok := t.itemCancels[itemKey]
 	t.mu.Unlock()
 	return ok
+}
+
+func (t *trackerStore) isItemCanceledAt(itemKey queue.ItemKey, enqueueSeq uint64) bool {
+	if !t.hasAnyItemOrAckAtomic.Load() {
+		return false
+	}
+	t.mu.Lock()
+	ent, ok := t.itemCancels[itemKey]
+	t.mu.Unlock()
+	return ok && enqueueSeq <= ent.seq
+}
+
+func (t *trackerStore) mergeColdRewriteQIDs(itemKey queue.ItemKey, enqueueSeq, srcQID, dstQID uint64) (uint64, uint64) {
+	if !t.hasAnyRecoveryMetaAtomic.Load() {
+		return srcQID, dstQID
+	}
+	t.mu.Lock()
+	if cur, exists := t.coldRewriteMarkers[itemKey]; exists && cur.enqueueSeq == enqueueSeq {
+		if srcQID == 0 && cur.srcQID != 0 {
+			srcQID = cur.srcQID
+		}
+		if dstQID == 0 && cur.dstQID != 0 {
+			dstQID = cur.dstQID
+		}
+	}
+	t.mu.Unlock()
+	return srcQID, dstQID
+}
+
+func (t *trackerStore) recordColdRewriteMarker(itemKey queue.ItemKey, enqueueSeq, rewriteOpSeq, srcQID, dstQID uint64, pending bool) {
+	if rewriteOpSeq < enqueueSeq {
+		rewriteOpSeq = enqueueSeq
+	}
+	t.mu.Lock()
+	cur, exists := t.coldRewriteMarkers[itemKey]
+	if !exists || rewriteOpSeq >= cur.rewriteOpSeq {
+		if srcQID == 0 && exists {
+			srcQID = cur.srcQID
+		}
+		if dstQID == 0 && exists && rewriteOpSeq == cur.rewriteOpSeq {
+			dstQID = cur.dstQID
+		}
+		t.coldRewriteMarkers[itemKey] = coldRewriteMarker{
+			enqueueSeq:   max(cur.enqueueSeq, enqueueSeq),
+			rewriteOpSeq: rewriteOpSeq,
+			srcQID:       srcQID,
+			dstQID:       dstQID,
+			pending:      pending,
+		}
+	}
+	t.refreshAtomicFlagsLocked()
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) isColdRewritePending(itemKey queue.ItemKey, enqueueSeq, opSeq uint64) bool {
+	if !t.hasAnyRecoveryMetaAtomic.Load() {
+		return false
+	}
+	t.mu.Lock()
+	m, ok := t.coldRewriteMarkers[itemKey]
+	t.mu.Unlock()
+	return ok && m.pending && enqueueSeq <= m.enqueueSeq && m.rewriteOpSeq >= opSeq
+}
+
+func (t *trackerStore) isFutureColdRewritten(itemKey queue.ItemKey, enqueueSeq, ckptSeq uint64) bool {
+	if !t.hasAnyRecoveryMetaAtomic.Load() {
+		return false
+	}
+	t.mu.Lock()
+	m, ok := t.coldRewriteMarkers[itemKey]
+	t.mu.Unlock()
+	return ok && m.pending && enqueueSeq <= m.enqueueSeq && m.rewriteOpSeq > ckptSeq
+}
+
+func (t *trackerStore) clearColdRewritePending(itemKey queue.ItemKey, enqueueSeq uint64) {
+	if !t.hasAnyRecoveryMetaAtomic.Load() {
+		return
+	}
+	t.mu.Lock()
+	if m, ok := t.coldRewriteMarkers[itemKey]; ok && m.pending && enqueueSeq <= m.enqueueSeq {
+		m.pending = false
+		t.coldRewriteMarkers[itemKey] = m
+	}
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) collectPrunableColdRewritesUpTo(maxSeq uint64) []queue.ItemKey {
+	if maxSeq == 0 || !t.hasAnyRecoveryMetaAtomic.Load() {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var pruned []queue.ItemKey
+	for k, m := range t.coldRewriteMarkers {
+		if m.rewriteOpSeq <= maxSeq {
+			pruned = append(pruned, k)
+		}
+	}
+	return pruned
+}
+
+func (t *trackerStore) deletePrunedColdRewrites(keys []queue.ItemKey, maxSeq uint64) {
+	if len(keys) == 0 {
+		return
+	}
+	t.mu.Lock()
+	for _, k := range keys {
+		if m, ok := t.coldRewriteMarkers[k]; ok && m.rewriteOpSeq <= maxSeq {
+			delete(t.coldRewriteMarkers, k)
+		}
+	}
+	t.refreshAtomicFlagsLocked()
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) markRecoveryMaterializedCold(itemKey queue.ItemKey, enqueueSeq uint64) {
+	t.mu.Lock()
+	if enqueueSeq > t.recoveryMaterializedCold[itemKey] {
+		t.recoveryMaterializedCold[itemKey] = enqueueSeq
+	}
+	t.refreshAtomicFlagsLocked()
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) consumeRecoveryMaterializedCold(itemKey queue.ItemKey, enqueueSeq uint64) bool {
+	if !t.hasAnyRecoveryMetaAtomic.Load() {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if seq, ok := t.recoveryMaterializedCold[itemKey]; ok && seq == enqueueSeq {
+		delete(t.recoveryMaterializedCold, itemKey)
+		t.refreshAtomicFlagsLocked()
+		return true
+	}
+	return false
+}
+
+func (t *trackerStore) addFutureGroupHashCancel(gHash, seq uint64) {
+	if gHash == 0 || seq == 0 {
+		return
+	}
+	t.mu.Lock()
+	if seq > t.futureGroupHashCancels[gHash] {
+		t.futureGroupHashCancels[gHash] = seq
+	}
+	t.refreshAtomicFlagsLocked()
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) addFutureQIDCancel(qid, seq uint64) {
+	if qid == 0 || seq == 0 {
+		return
+	}
+	t.mu.Lock()
+	if seq > t.futureQIDCancels[qid] {
+		t.futureQIDCancels[qid] = seq
+	}
+	t.refreshAtomicFlagsLocked()
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) isFutureScopeCanceled(qid uint64, groupID [16]byte, enqueueSeq, opSeq uint64) bool {
+	if !t.hasAnyRecoveryMetaAtomic.Load() {
+		return false
+	}
+	gHash := groupIDHash64(groupID)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if qid != 0 {
+		if seq, ok := t.futureQIDCancels[qid]; ok && enqueueSeq <= seq && seq > opSeq {
+			return true
+		}
+	}
+	if gHash != 0 {
+		if seq, ok := t.futureGroupHashCancels[gHash]; ok && enqueueSeq <= seq && seq > opSeq {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *trackerStore) clearRecoveryMeta() {
+	t.mu.Lock()
+	clear(t.recoveryMaterializedCold)
+	clear(t.futureGroupHashCancels)
+	clear(t.futureQIDCancels)
+	t.refreshAtomicFlagsLocked()
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) pruneRecoveryMetaUpTo(maxSeq uint64) {
+	if !t.hasAnyRecoveryMetaAtomic.Load() {
+		return
+	}
+	t.mu.Lock()
+	for k, seq := range t.recoveryMaterializedCold {
+		if seq <= maxSeq {
+			delete(t.recoveryMaterializedCold, k)
+		}
+	}
+	for k, seq := range t.futureGroupHashCancels {
+		if seq <= maxSeq {
+			delete(t.futureGroupHashCancels, k)
+		}
+	}
+	for k, seq := range t.futureQIDCancels {
+		if seq <= maxSeq {
+			delete(t.futureQIDCancels, k)
+		}
+	}
+	t.refreshAtomicFlagsLocked()
+	t.mu.Unlock()
 }
 
 func (t *trackerStore) setScopePriority(level uint8, scopeID [16]byte, ptr queue.PointerKey, priority uint16, version uint64, explicit bool) {
