@@ -68,6 +68,18 @@ export const aiOverviewItem: NavItemConfig = {
   Icon: AIOverviewIcon,
 };
 
+export const agentsItem: NavItemConfig = {
+  label: 'Agents',
+  route: 'agents',
+  Icon: FunctionsIcon,
+};
+
+export const threadsItem: NavItemConfig = {
+  label: 'Threads',
+  route: 'threads',
+  Icon: SessionsIcon,
+};
+
 export const sandboxesItem: NavItemConfig = {
   label: 'Sandboxes',
   route: 'sandboxes',

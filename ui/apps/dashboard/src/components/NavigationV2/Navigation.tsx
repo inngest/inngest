@@ -3,12 +3,14 @@ import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
 import KeysNavItem from './KeysNavItem';
 import NavSection from './NavSection';
 import {
+  agentsItem,
   aiOverviewItem,
   experimentsItem,
   manage,
   monitor,
   sandboxesItem,
   scoresItem,
+  threadsItem,
   workflow,
   type NavGroupConfig,
   type NavItemConfig,
@@ -33,6 +35,8 @@ export default function Navigation({ collapsed, activeEnv }: NavProps) {
 
   const aiItems: NavItemConfig[] = [
     ...(isAIOverviewEnabled.value ? [aiOverviewItem] : []),
+    agentsItem,
+    threadsItem,
     experimentsItem,
     ...(isLegacyScoresPageEnabled.value ? [scoresItem] : []),
     sandboxesItem,
