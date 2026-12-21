@@ -2,6 +2,7 @@ package coldstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -79,6 +80,9 @@ func alignUpU64(n, align uint64) uint64 {
 // segment range reads backed by a single atomic coldlog.ReadBufferPool credit
 // reservation, preserving exact input order without copying payload bytes into
 // any hot arena and preventing hold-and-wait deadlocks on ReadBufferPool.
+// If a referenced segment was concurrently relocated and unlinked after the
+// caller obtained its PayloadRef, ReadPayloadBatch transparently resolves the
+// relocated refs and retries after releasing any held read-buffer credit.
 func (s *Store) ReadPayloadBatch(ctx context.Context, tenantID uint64, refs []coldlog.PayloadRef) (*PayloadBatchLease, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -94,6 +98,152 @@ func (s *Store) ReadPayloadBatch(ctx context.Context, tenantID uint64, refs []co
 	}
 	if len(refs) == 0 {
 		return &PayloadBatchLease{}, nil
+	}
+
+	curRefs := refs
+	for attempt := 0; attempt <= maxRelocReadRetries; attempt++ {
+		lease, err := s.readPayloadBatchOnce(ctx, tenantID, curRefs)
+		if err == nil {
+			return lease, nil
+		}
+		if !errors.Is(err, coldlog.ErrSegmentNotFound) || attempt == maxRelocReadRetries {
+			return nil, err
+		}
+		nextRefs, changed := s.resolveRelocatedRefs(curRefs)
+		if !changed {
+			return nil, err
+		}
+		curRefs = nextRefs
+	}
+	return nil, coldlog.ErrSegmentNotFound
+}
+
+func (s *Store) recordRelocRemapMetaLocked(srcSeg uint64, byOffset map[uint32]relocRemapEntry, dstSegs []uint64) {
+	if len(byOffset) == 0 || s.closed {
+		return
+	}
+	if prev, ok := s.relocRemap[srcSeg]; ok {
+		s.relocRemapEntries -= len(prev.byOffset)
+		if s.relocRemapEntries < 0 {
+			s.relocRemapEntries = 0
+		}
+	}
+	s.relocRemapSeq++
+	s.relocRemap[srcSeg] = &relocSegRemap{
+		byOffset: byOffset,
+		dstSegs:  dstSegs,
+		orderSeq: s.relocRemapSeq,
+	}
+	s.relocRemapEntries += len(byOffset)
+	for s.relocRemapEntries > maxRelocRemapEntries && len(s.relocRemap) > 1 {
+		var oldestSeg uint64
+		var oldestSeq uint64
+		for id, rm := range s.relocRemap {
+			if id == srcSeg {
+				continue
+			}
+			if oldestSeg == 0 || rm.orderSeq < oldestSeq {
+				oldestSeg = id
+				oldestSeq = rm.orderSeq
+			}
+		}
+		if oldestSeg == 0 {
+			break
+		}
+		s.relocRemapEntries -= len(s.relocRemap[oldestSeg].byOffset)
+		if s.relocRemapEntries < 0 {
+			s.relocRemapEntries = 0
+		}
+		delete(s.relocRemap, oldestSeg)
+	}
+}
+
+func (s *Store) deleteRelocRemapMetaLocked(srcSeg uint64) {
+	if prev, ok := s.relocRemap[srcSeg]; ok {
+		s.relocRemapEntries -= len(prev.byOffset)
+		if s.relocRemapEntries < 0 {
+			s.relocRemapEntries = 0
+		}
+		delete(s.relocRemap, srcSeg)
+	}
+}
+
+func (s *Store) pruneDeadRelocRemaps() {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.closed || len(s.relocRemap) == 0 {
+		return
+	}
+	for {
+		removedAny := false
+		for srcSeg, rm := range s.relocRemap {
+			anyLive := false
+			for _, dst := range rm.dstSegs {
+				if _, ok := s.manifests[dst]; ok {
+					anyLive = true
+					break
+				}
+				if _, ok := s.relocRemap[dst]; ok {
+					anyLive = true
+					break
+				}
+			}
+			if !anyLive {
+				s.relocRemapEntries -= len(rm.byOffset)
+				if s.relocRemapEntries < 0 {
+					s.relocRemapEntries = 0
+				}
+				delete(s.relocRemap, srcSeg)
+				removedAny = true
+			}
+		}
+		if !removedAny {
+			break
+		}
+	}
+}
+
+func (s *Store) resolveRelocatedRefs(refs []coldlog.PayloadRef) ([]coldlog.PayloadRef, bool) {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.closed || len(s.relocRemap) == 0 {
+		return refs, false
+	}
+	var out []coldlog.PayloadRef
+	changed := false
+	for i, ref := range refs {
+		cur := ref
+		remapped := false
+		for hops := 0; hops < maxRelocRemapHops; hops++ {
+			rm := s.relocRemap[cur.SegmentID]
+			if rm == nil {
+				break
+			}
+			entry, ok := rm.byOffset[cur.Offset]
+			if !ok || entry.oldLen != cur.Length || entry.oldCRC != cur.CRC32C {
+				break
+			}
+			cur = entry.newRef
+			remapped = true
+		}
+		if remapped {
+			if out == nil {
+				out = make([]coldlog.PayloadRef, len(refs))
+				copy(out, refs)
+			}
+			out[i] = cur
+			changed = true
+		}
+	}
+	if !changed {
+		return refs, false
+	}
+	return out, true
+}
+
+func (s *Store) readPayloadBatchOnce(ctx context.Context, tenantID uint64, refs []coldlog.PayloadRef) (*PayloadBatchLease, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	items := make([]batchReadItem, len(refs))

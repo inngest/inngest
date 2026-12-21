@@ -33,6 +33,9 @@ const (
 	DefaultHardPendingDeltaEntries    int           = 65_536
 	DefaultMaxCoalesceGapBytes        uint32        = 16 << 10  // 16 KiB
 	DefaultMaxCoalesceReadBytes       uint32        = 256 << 10 // 256 KiB
+	maxRelocRemapEntries              int           = 131_072
+	maxRelocReadRetries               int           = 8
+	maxRelocRemapHops                 int           = 16
 )
 
 // Config configures a Queue v2 coldstore.Store instance.
@@ -235,6 +238,9 @@ type Store struct {
 	inFlightDeleted        map[exactKey]int
 	relocWatchers          map[*relocWatcher]struct{}
 	relocDestSegs          map[uint64]int
+	relocRemap             map[uint64]*relocSegRemap
+	relocRemapEntries      int
+	relocRemapSeq          uint64
 	bulkCancels            map[uint64]uint64
 	groupCancels           map[uint64]uint64
 	maxCancelSeq           uint64
@@ -303,6 +309,7 @@ func Open(cfg Config) (*Store, error) {
 		inFlightDeleted:      make(map[exactKey]int),
 		relocWatchers:        make(map[*relocWatcher]struct{}),
 		relocDestSegs:        make(map[uint64]int),
+		relocRemap:           make(map[uint64]*relocSegRemap),
 		bulkCancels:          make(map[uint64]uint64),
 		groupCancels:         make(map[uint64]uint64),
 		sweptCancelSeq:       make(map[uint64]uint64),
@@ -733,6 +740,8 @@ func (s *Store) Close() error {
 	clear(s.bufferedByQueue)
 	clear(s.bufferedCountByQueue)
 	clear(s.bufferedOrderDups)
+	clear(s.relocRemap)
+	s.relocRemapEntries = 0
 	s.metaMu.Unlock()
 	s.writeMu.Unlock()
 	return nil

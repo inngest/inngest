@@ -1316,3 +1316,306 @@ func TestBufferedMutateSameExactKeyAcrossFutureBuckets(t *testing.T) {
 		})
 	}
 }
+
+// TestReadPayloadBatchSurvivesConcurrentRelocateAndMultiHop reproduces the exact
+// ScanDueOrder -> ReadPayloadBatch TOCTOU against RelocateSegment physical unlink,
+// verifies single-hop and multi-hop remap resolution, rejects bad-CRC forged refs,
+// and asserts relocRemap returns to 0 entries after full drain + GC.
+func TestReadPayloadBatchSurvivesConcurrentRelocateAndMultiHop(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, false, 64<<10, coldlog.ReadBufferPoolConfig{
+		MaxNodeBytes:   256 << 10,
+		MaxTenantBytes: 128 << 10,
+	}, func(cfg *Config) {
+		cfg.DisableAutoSSTFlush = true
+	})
+	defer h.close()
+
+	const qID uint64 = 120
+	const total = 12
+	for i := uint64(1); i <= total; i++ {
+		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+			QueueID: qID, AtMS: 1000 + int64(i), ItemKey: makeTestItemKey(i),
+			EnqueueSeq: i, WALSeq: i, EncodedLen: 512, Payload: makePayload(i, 512),
+		}); err != nil {
+			t.Fatalf("PutDirectCold %d: %v", i, err)
+		}
+	}
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal: %v", err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST: %v", err)
+	}
+
+	// Capture pre-relocation ColdItems from ScanDueOrder (without holding a ReadPin).
+	scanned, err := h.store.ScanDueOrder(ctx, qID, 5000, total)
+	if err != nil || len(scanned) != total {
+		t.Fatalf("ScanDueOrder = %d items (err=%v), want %d", len(scanned), err, total)
+	}
+	seg1 := scanned[0].Ref.SegmentID
+
+	// Delete the first 4 items so seg1 is sparse, then relocate seg1 -> seg2 (unlinking seg1).
+	for i := uint64(1); i <= 4; i++ {
+		if err := h.store.DeleteItem(ctx, qID, 1000+int64(i), makeTestItemKey(i), i); err != nil {
+			t.Fatalf("DeleteItem %d: %v", i, err)
+		}
+	}
+	rel1, err := h.store.RelocateSegment(ctx, seg1)
+	if err != nil {
+		t.Fatalf("RelocateSegment(seg1=%d): %v", seg1, err)
+	}
+	if _, exists := h.clog.SegmentInfo(seg1); exists {
+		t.Fatalf("expected seg1=%d to be physically unlinked after RelocateSegment", seg1)
+	}
+	if len(rel1.NewSegmentIDs) == 0 {
+		t.Fatalf("expected destination segment from RelocateSegment(seg1)")
+	}
+	seg2 := rel1.NewSegmentIDs[0]
+
+	// ReadPayloadBatch using stale seg1 refs for surviving items 5..12 must succeed.
+	staleRefs := make([]coldlog.PayloadRef, 0, total-4)
+	for _, it := range scanned[4:] {
+		staleRefs = append(staleRefs, it.Ref)
+	}
+	batch1, err := h.store.ReadPayloadBatch(ctx, 1, staleRefs)
+	if err != nil {
+		t.Fatalf("ReadPayloadBatch with stale 1-hop refs failed: %v", err)
+	}
+	for i, it := range scanned[4:] {
+		if !bytes.Equal(batch1.Payload(i), makePayload(it.EnqueueSeq, 512)) {
+			t.Fatalf("1-hop payload mismatch for seq=%d", it.EnqueueSeq)
+		}
+	}
+	batch1.Release()
+
+	// Delete items 5..8 and relocate seg2 -> seg3 (2-hop: seg1 -> seg2 -> seg3).
+	for i := uint64(5); i <= 8; i++ {
+		if err := h.store.DeleteItem(ctx, qID, 1000+int64(i), makeTestItemKey(i), i); err != nil {
+			t.Fatalf("DeleteItem %d: %v", i, err)
+		}
+	}
+	if _, err := h.store.RelocateSegment(ctx, seg2); err != nil {
+		t.Fatalf("RelocateSegment(seg2=%d): %v", seg2, err)
+	}
+	if _, exists := h.clog.SegmentInfo(seg2); exists {
+		t.Fatalf("expected seg2=%d to be physically unlinked after second relocation", seg2)
+	}
+
+	// Original seg1 refs for items 9..12 must still resolve across 2 hops (seg1 -> seg2 -> seg3).
+	staleRefs2 := make([]coldlog.PayloadRef, 0, 4)
+	for _, it := range scanned[8:] {
+		staleRefs2 = append(staleRefs2, it.Ref)
+	}
+	batch2, err := h.store.ReadPayloadBatch(ctx, 1, staleRefs2)
+	if err != nil {
+		t.Fatalf("ReadPayloadBatch with stale 2-hop refs failed: %v", err)
+	}
+	for i, it := range scanned[8:] {
+		if !bytes.Equal(batch2.Payload(i), makePayload(it.EnqueueSeq, 512)) {
+			t.Fatalf("2-hop payload mismatch for seq=%d", it.EnqueueSeq)
+		}
+	}
+	batch2.Release()
+
+	// Forged refs with a mismatched CRC32C or Length must not silently remap.
+	forgedCRC := scanned[8].Ref
+	forgedCRC.CRC32C ^= 0xffffffff
+	if _, err := h.store.ReadPayloadBatch(ctx, 1, []coldlog.PayloadRef{forgedCRC}); !errors.Is(err, coldlog.ErrSegmentNotFound) {
+		t.Fatalf("expected ErrSegmentNotFound for forged bad-CRC ref, got %v", err)
+	}
+	forgedLen := scanned[8].Ref
+	forgedLen.Length += 1
+	if _, err := h.store.ReadPayloadBatch(ctx, 1, []coldlog.PayloadRef{forgedLen}); !errors.Is(err, coldlog.ErrSegmentNotFound) {
+		t.Fatalf("expected ErrSegmentNotFound for forged bad-Length ref, got %v", err)
+	}
+
+	// Drain remaining items 9..12 and run GC: relocRemap must return to 0 entries.
+	for i := uint64(9); i <= total; i++ {
+		if err := h.store.DeleteItem(ctx, qID, 1000+int64(i), makeTestItemKey(i), i); err != nil {
+			t.Fatalf("DeleteItem %d: %v", i, err)
+		}
+	}
+	if _, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{SealIdleAge: time.Nanosecond}); err != nil {
+		t.Fatalf("RunMaintenanceGC post-drain: %v", err)
+	}
+	h.store.metaMu.Lock()
+	remapSegs := len(h.store.relocRemap)
+	remapEntries := h.store.relocRemapEntries
+	h.store.metaMu.Unlock()
+	if remapSegs != 0 || remapEntries != 0 {
+		t.Fatalf("relocRemap leaked after drain: segs=%d entries=%d, want 0/0", remapSegs, remapEntries)
+	}
+}
+
+// TestConcurrentDrainAndAggressiveRelocateStress reproduces the concurrent
+// ClaimBatch (ScanDueOrder -> ReadPayloadBatch -> DeleteItem) vs background
+// RunMaintenanceGC (RelocateSegment + unlink) race from the 5M cron storm.
+func TestConcurrentDrainAndAggressiveRelocateStress(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, false, 64<<10, coldlog.ReadBufferPoolConfig{
+		MaxNodeBytes:   512 << 10,
+		MaxTenantBytes: 256 << 10,
+	}, func(cfg *Config) {
+		cfg.DisableAutoSSTFlush = true
+		cfg.SpillChunkBytes = 32 << 10
+		cfg.SpillPoolMaxBytes = 256 << 10
+	})
+	defer h.close()
+
+	const (
+		numQueues     = 16
+		itemsPerQueue = 64
+		payloadSize   = 1536
+	)
+	var seq uint64
+	for round := 0; round < itemsPerQueue; round++ {
+		for q := uint64(1); q <= numQueues; q++ {
+			seq++
+			if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+				QueueID:    q,
+				AtMS:       10_000 + int64(round),
+				ItemKey:    makeTestItemKey(seq),
+				EnqueueSeq: seq,
+				WALSeq:     seq,
+				EncodedLen: payloadSize,
+				Payload:    makePayload(seq, payloadSize),
+			}); err != nil {
+				t.Fatalf("PutDirectCold seq=%d: %v", seq, err)
+			}
+		}
+	}
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal: %v", err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST: %v", err)
+	}
+
+	// Simulate QueueGroup locking: ClaimBatch/Ack hold partMu, while background
+	// RunMaintenanceGC runs concurrently without holding partMu.
+	var (
+		partMu         sync.Mutex
+		gcDone         = make(chan struct{})
+		gcErrCh        = make(chan error, 1)
+		totalRelocated atomic.Int64
+	)
+
+	go func() {
+		defer close(gcDone)
+		for {
+			select {
+			case <-gcErrCh:
+				return
+			default:
+			}
+			st, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{
+				RelocateLiveRatio:   0.95,
+				MaxRelocateSegments: 4,
+				MaxRelocateBytes:    4 << 20,
+			})
+			if err != nil {
+				select {
+				case gcErrCh <- err:
+				default:
+				}
+				return
+			}
+			totalRelocated.Add(int64(st.RelocatedSegments))
+			if h.store.DiskStats().SealedSegments == 0 {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	// Drain all queues in small batches (16 items), yielding briefly between
+	// ScanDueOrder and ReadPayloadBatch to maximize overlap with RelocateSegment.
+	var claimedTotal int
+	for {
+		batchClaimed := 0
+		for q := uint64(1); q <= numQueues; q++ {
+			partMu.Lock()
+			items, err := h.store.ScanDueOrder(ctx, q, 100_000, 16)
+			if err != nil {
+				partMu.Unlock()
+				t.Fatalf("ScanDueOrder q=%d: %v", q, err)
+			}
+			if len(items) == 0 {
+				partMu.Unlock()
+				continue
+			}
+
+			// Deliberate yield between ScanDueOrder and ReadPayloadBatch to widen
+			// the TOCTOU window against concurrent RelocateSegment unlinks.
+			time.Sleep(500 * time.Microsecond)
+
+			refs := make([]coldlog.PayloadRef, len(items))
+			for i, it := range items {
+				refs[i] = it.Ref
+			}
+			lease, rerr := h.store.ReadPayloadBatch(ctx, q, refs)
+			if rerr != nil {
+				partMu.Unlock()
+				t.Fatalf("ReadPayloadBatch q=%d after %d claimed: %v", q, claimedTotal, rerr)
+			}
+			for i, it := range items {
+				want := makePayload(it.EnqueueSeq, payloadSize)
+				if !bytes.Equal(lease.Payload(i), want) {
+					lease.Release()
+					partMu.Unlock()
+					t.Fatalf("payload mismatch q=%d seq=%d", q, it.EnqueueSeq)
+				}
+			}
+			lease.Release()
+
+			for _, it := range items {
+				seq++
+				if derr := h.store.DeleteItemWithWALSeq(ctx, q, it.AtMS, it.ItemKey, it.EnqueueSeq, seq); derr != nil {
+					partMu.Unlock()
+					t.Fatalf("DeleteItem q=%d seq=%d: %v", q, it.EnqueueSeq, derr)
+				}
+			}
+			partMu.Unlock()
+
+			batchClaimed += len(items)
+			claimedTotal += len(items)
+		}
+		if batchClaimed == 0 {
+			break
+		}
+	}
+
+	if claimedTotal != numQueues*itemsPerQueue {
+		t.Fatalf("claimedTotal = %d, want %d", claimedTotal, numQueues*itemsPerQueue)
+	}
+
+	// Run final GC sweep and stop background GC goroutine.
+	if _, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{
+		SealIdleAge:         time.Nanosecond,
+		MaxRelocateSegments: 8,
+	}); err != nil {
+		t.Fatalf("final RunMaintenanceGC: %v", err)
+	}
+	<-gcDone
+	select {
+	case gerr := <-gcErrCh:
+		t.Fatalf("background RunMaintenanceGC error: %v", gerr)
+	default:
+	}
+
+	if totalRelocated.Load() == 0 {
+		t.Fatalf("expected concurrent background GC to relocate at least 1 segment during drain")
+	}
+	ds := h.store.DiskStats()
+	if ds.SealedSegments != 0 || ds.GarbageBytes != 0 {
+		t.Fatalf("DiskStats not drained to baseline: %+v", ds)
+	}
+	h.store.metaMu.Lock()
+	remapSegs := len(h.store.relocRemap)
+	remapEntries := h.store.relocRemapEntries
+	h.store.metaMu.Unlock()
+	if remapSegs != 0 || remapEntries != 0 {
+		t.Fatalf("relocRemap not empty after drain: segs=%d entries=%d", remapSegs, remapEntries)
+	}
+}

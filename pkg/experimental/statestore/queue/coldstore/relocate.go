@@ -43,6 +43,18 @@ type relocWatcher struct {
 	sharedDstSegs   map[uint64]struct{}
 }
 
+type relocRemapEntry struct {
+	oldLen uint32
+	oldCRC uint32
+	newRef coldlog.PayloadRef
+}
+
+type relocSegRemap struct {
+	byOffset map[uint32]relocRemapEntry
+	dstSegs  []uint64
+	orderSeq uint64
+}
+
 type manifestDelta struct {
 	streamKind    coldlog.StreamKind
 	minWALSeq     uint64
@@ -181,9 +193,10 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 	s.metaMu.Unlock()
 
 	var (
-		pinnedDestSegs []uint64
-		dstPins        []*coldlog.ReadPin
-		applyCommitted bool
+		pinnedDestSegs   []uint64
+		dstPins          []*coldlog.ReadPin
+		applyCommitted   bool
+		committedDstSegs map[uint64]struct{}
 	)
 	defer func() {
 		s.metaMu.Lock()
@@ -201,11 +214,18 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 			pin.Release()
 		}
 
-		// If relocation aborted before committing, recycle any already-sealed
-		// destination segment only after verifying under writeMu -> metaMu that
-		// no concurrent append, pendingDelta entry, or other relocation references it.
-		if !applyCommitted && len(pinnedDestSegs) > 0 {
+		// Recycle any already-sealed destination segment that either aborted before
+		// commit OR committed with zero surviving items (all moved entries were
+		// concurrently deleted/canceled before Step 4), after verifying under
+		// writeMu -> metaMu that no concurrent append, pendingDelta, or relocation
+		// references it.
+		if len(pinnedDestSegs) > 0 {
 			for _, dstID := range pinnedDestSegs {
+				if applyCommitted {
+					if _, used := committedDstSegs[dstID]; used {
+						continue
+					}
+				}
 				s.writeMu.Lock()
 				if info, ok := s.coldlog.SegmentInfo(dstID); ok && info.Sealed {
 					s.metaMu.Lock()
@@ -213,7 +233,7 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 						s.relocDestSegs[dstID] == 0 &&
 						s.pendingSegCounts[dstID] == 0 &&
 						s.flushingSegCounts[dstID] == 0
-					if m, has := s.manifests[dstID]; has && m.LiveCount > 0 {
+					if _, has := s.manifests[dstID]; has {
 						canRecycle = false
 					}
 					s.metaMu.Unlock()
@@ -380,6 +400,7 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		prevOldMan     prevManState
 		prevDstMans    map[uint64]prevManState
 		mutatedMeta    bool
+		recordedRemap  bool
 	)
 	curNextSegID := s.coldlog.NextSegID()
 	if err := s.applyIndex(func(w IndexWriter) error {
@@ -608,6 +629,25 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		if curNextSegID > s.storeMeta.NextSegID {
 			s.storeMeta.NextSegID = curNextSegID
 		}
+		// Record oldRef -> newRef remap atomically in the same metaMu critical
+		// section as delete(s.manifests, segID) so concurrent pruneDeadRelocRemaps
+		// never sees a transient gap where segID is absent from both maps.
+		if len(surviving) > 0 {
+			byOffset := make(map[uint32]relocRemapEntry, len(surviving))
+			for _, m := range surviving {
+				byOffset[m.oldRef.Offset] = relocRemapEntry{
+					oldLen: m.oldRef.Length,
+					oldCRC: m.oldRef.CRC32C,
+					newRef: m.newRef,
+				}
+			}
+			dstSegs := make([]uint64, 0, len(deltas))
+			for dstSeg := range deltas {
+				dstSegs = append(dstSegs, dstSeg)
+			}
+			s.recordRelocRemapMetaLocked(segID, byOffset, dstSegs)
+			recordedRemap = true
+		}
 		metaSnap := s.storeMeta
 		if s.buildActive {
 			s.buildExcludedManifests[segID] = struct{}{}
@@ -705,10 +745,19 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 			return err
 		}
 		metaBytes += uint64(len(kMeta) + len(vMeta))
+		if len(mergedManifests) > 0 {
+			committedDstSegs = make(map[uint64]struct{}, len(mergedManifests))
+			for dstSeg := range mergedManifests {
+				committedDstSegs[dstSeg] = struct{}{}
+			}
+		}
 		return nil
 	}); err != nil {
 		if mutatedMeta {
 			s.metaMu.Lock()
+			if recordedRemap {
+				s.deleteRelocRemapMetaLocked(segID)
+			}
 			if prevOldMan.existed {
 				s.manifests[segID] = prevOldMan.man
 				if prevOldMan.dirty {

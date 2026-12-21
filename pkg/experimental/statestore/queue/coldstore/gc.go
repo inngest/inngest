@@ -160,6 +160,15 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 			zeroLive = append(zeroLive, segID)
 		}
 	}
+	for segID := range sealedSizes {
+		if _, hasMan := s.manifests[segID]; hasMan {
+			continue
+		}
+		if s.pendingSegCounts[segID] > 0 || s.flushingSegCounts[segID] > 0 || s.relocDestSegs[segID] > 0 {
+			continue
+		}
+		zeroLive = append(zeroLive, segID)
+	}
 	s.metaMu.Unlock()
 
 	if len(zeroLive) > 0 || len(orphanManifests) > 0 {
@@ -183,16 +192,18 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 			hasCancelsVerify := len(s.groupCancels) > 0 || len(s.bulkCancels) > 0
 			verifiedZero = make([]uint64, 0, len(zeroLive))
 			for _, segID := range zeroLive {
-				m, ok := s.manifests[segID]
-				if !ok || m.LiveCount != 0 {
-					continue
-				}
 				if s.pendingSegCounts[segID] > 0 || s.flushingSegCounts[segID] > 0 || s.relocDestSegs[segID] > 0 {
 					continue
 				}
-				if hasCancelsVerify && m.DeadCount > 0 && m.MinEnqueueSeq > 0 &&
-					s.maxCancelSeq >= m.MinEnqueueSeq && s.sweptCancelSeq[segID] < s.maxCancelSeq {
-					continue
+				m, ok := s.manifests[segID]
+				if ok {
+					if m.LiveCount != 0 {
+						continue
+					}
+					if hasCancelsVerify && m.DeadCount > 0 && m.MinEnqueueSeq > 0 &&
+						s.maxCancelSeq >= m.MinEnqueueSeq && s.sweptCancelSeq[segID] < s.maxCancelSeq {
+						continue
+					}
 				}
 				verifiedZero = append(verifiedZero, segID)
 			}
@@ -415,6 +426,10 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		}
 		stats.BloomRebuilt = true
 	}
+
+	// Step 6: Prune relocation remap entries whose destination segments have all
+	// been recycled so memory returns to zero once a partition drains.
+	s.pruneDeadRelocRemaps()
 
 	return stats, nil
 }
