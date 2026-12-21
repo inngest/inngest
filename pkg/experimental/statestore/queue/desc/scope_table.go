@@ -8,32 +8,32 @@ import (
 )
 
 const (
-	// scopePageSize is chosen so sizeof(scopePage) = 1024 * 72B = 73,728B,
-	// an exact multiple of Go's 8 KiB span size (9 * 8 KiB) with zero waste.
-	scopePageSize  = 1024
-	scopeMaskWords = scopePageSize / 64
+	// scopePageSize is 64 interned ScopePath slots per page (64 * 72B = 4608B).
+	scopePageSize        = 64
+	scopeSparseThreshold = scopePageSize / 4
 )
 
-// scopeEntry is a 72-byte pointer-free interned ScopePath slot.
-type scopeEntry struct {
+// scopeSlot is a 72-byte pointer-free interned ScopePath slot.
+type scopeSlot struct {
 	scope    queue.ScopePath
 	refCount uint32
 	hash     uint32
 }
 
-// scopePage is a fixed-size, non-relocating, pointer-free page of scopeEntry.
-type scopePage [scopePageSize]scopeEntry
+// scopePage is a fixed-size, pointer-free page of 64 scopeSlots.
+type scopePage [scopePageSize]scopeSlot
 
 type pageListState uint8
 
 const (
 	pageStateNil pageListState = iota
+	pageStateIdle
 	pageStatePartial
 	pageStateFull
 )
 
 type scopePageMeta struct {
-	freeMask [scopeMaskWords]uint64
+	freeMask uint64
 	prev     int32
 	next     int32
 	used     uint16
@@ -41,22 +41,27 @@ type scopePageMeta struct {
 }
 
 // scopeTable interns 64-byte queue.ScopePath values into refcounted 32-bit
-// ScopeHandles stored in non-relocating pointer-free pages. Entries are
-// evicted as soon as refCount reaches 0 and empty pages are released.
+// scope handles stored in 64-slot pointer-free pages. Up to idleReserve empty
+// pages are kept warm to avoid allocations across empty/active churn.
 type scopeTable struct {
 	pages       []*scopePage
 	meta        []scopePageMeta
 	index       slotIndex
 	partialHead int32
+	idleHead    int32
 	nilHead     int32
 	liveCount   uint32
 	livePages   uint32
+	idlePages   uint32
+	idleReserve uint32
 }
 
-func newScopeTable() scopeTable {
+func newScopeTable(idleReserve uint32) scopeTable {
 	return scopeTable{
 		partialHead: -1,
+		idleHead:    -1,
 		nilHead:     -1,
+		idleReserve: idleReserve,
 	}
 }
 
@@ -87,7 +92,7 @@ func (st *scopeTable) lookup(scope queue.ScopePath) (uint32, bool) {
 }
 
 // intern increments the refcount of scope (inserting it if absent) and returns
-// its 1-based ScopeHandle.
+// its 1-based scope handle.
 func (st *scopeTable) intern(scope queue.ScopePath) uint32 {
 	h := hashScopePath(scope)
 	if slot, ok := st.index.lookup(h, func(slot uint32) bool {
@@ -109,7 +114,7 @@ func (st *scopeTable) intern(scope queue.ScopePath) uint32 {
 }
 
 // release decrements the refcount for handle and evicts the entry when it
-// reaches zero, releasing the backing page if empty.
+// reaches zero, parking or releasing the backing page when empty.
 func (st *scopeTable) release(handle uint32) {
 	if handle == 0 {
 		return
@@ -124,8 +129,8 @@ func (st *scopeTable) release(handle uint32) {
 		return
 	}
 	h := e.hash
-	*e = scopeEntry{}
-	st.index.delete(h, slot)
+	*e = scopeSlot{}
+	st.index.delete(h, slot, st.idleReserve > 0)
 	st.liveCount--
 	st.freeSlot(slot)
 }
@@ -141,7 +146,7 @@ func (st *scopeTable) get(handle uint32) (queue.ScopePath, bool) {
 	return e.scope, true
 }
 
-func (st *scopeTable) entryPtr(slot uint32) *scopeEntry {
+func (st *scopeTable) entryPtr(slot uint32) *scopeSlot {
 	pageIdx := int(slot / scopePageSize)
 	if pageIdx >= len(st.pages) {
 		return nil
@@ -157,65 +162,192 @@ func (st *scopeTable) allocSlot() uint32 {
 	var pageIdx int32
 	if st.partialHead != -1 {
 		pageIdx = st.partialHead
+	} else if st.idleHead != -1 {
+		pageIdx = st.idleHead
+		st.unlinkIdle(pageIdx)
+		st.idlePages--
+		st.linkPartial(pageIdx)
 	} else if st.nilHead != -1 {
 		pageIdx = st.nilHead
 		st.unlinkNil(pageIdx)
 		st.pages[pageIdx] = new(scopePage)
 		st.livePages++
 		m := &st.meta[pageIdx]
-		for i := range m.freeMask {
-			m.freeMask[i] = ^uint64(0)
-		}
+		m.freeMask = ^uint64(0)
 		m.used = 0
 		st.linkPartial(pageIdx)
 	} else {
 		pageIdx = int32(len(st.pages))
 		st.pages = append(st.pages, new(scopePage))
 		st.livePages++
-		var m scopePageMeta
-		for i := range m.freeMask {
-			m.freeMask[i] = ^uint64(0)
-		}
-		m.prev = -1
-		m.next = -1
-		st.meta = append(st.meta, m)
+		st.meta = append(st.meta, scopePageMeta{
+			freeMask: ^uint64(0),
+			prev:     -1,
+			next:     -1,
+		})
 		st.linkPartial(pageIdx)
 	}
+	return st.allocOnPage(pageIdx)
+}
 
+func (st *scopeTable) allocOnPage(pageIdx int32) uint32 {
 	m := &st.meta[pageIdx]
-	var off uint32
-	for w := range m.freeMask {
-		if m.freeMask[w] != 0 {
-			bit := uint32(bits.TrailingZeros64(m.freeMask[w]))
-			m.freeMask[w] &^= uint64(1) << bit
-			off = uint32(w)*64 + bit
-			break
-		}
-	}
+	bit := uint32(bits.TrailingZeros64(m.freeMask))
+	m.freeMask &^= uint64(1) << bit
 	m.used++
 	if m.used == scopePageSize {
 		st.unlinkPartial(pageIdx)
 		m.state = pageStateFull
 	}
-	return uint32(pageIdx)*scopePageSize + off
+	return uint32(pageIdx)*scopePageSize + bit
 }
 
 func (st *scopeTable) freeSlot(slot uint32) {
 	pageIdx := int32(slot / scopePageSize)
 	off := slot % scopePageSize
 	m := &st.meta[pageIdx]
-	m.freeMask[off/64] |= uint64(1) << (off % 64)
+	m.freeMask |= uint64(1) << off
 	m.used--
 	if m.state == pageStateFull {
 		st.linkPartial(pageIdx)
 	}
 	if m.used == 0 {
 		st.unlinkPartial(pageIdx)
-		st.pages[pageIdx] = nil
-		st.livePages--
-		st.linkNil(pageIdx)
-		st.trimTrailingNil()
+		if st.idlePages < st.idleReserve {
+			st.linkIdle(pageIdx)
+			st.idlePages++
+		} else {
+			st.pages[pageIdx] = nil
+			st.livePages--
+			st.linkNil(pageIdx)
+			st.trimTrailingNil()
+		}
 	}
+}
+
+func (st *scopeTable) reclaimIdle() {
+	for st.idleHead != -1 {
+		idx := st.idleHead
+		st.unlinkIdle(idx)
+		st.idlePages--
+		st.pages[idx] = nil
+		st.livePages--
+		st.linkNil(idx)
+	}
+	st.trimTrailingNil()
+	st.index.reclaim()
+}
+
+// activatePage promotes an idle or nil scope page slot into partial state so
+// compaction can relocate sparse high-index scopes into empty low-index pages.
+func (st *scopeTable) activatePage(pg int32) {
+	m := &st.meta[pg]
+	switch m.state {
+	case pageStateIdle:
+		st.unlinkIdle(pg)
+		st.idlePages--
+		st.linkPartial(pg)
+	case pageStateNil:
+		st.unlinkNil(pg)
+		st.pages[pg] = new(scopePage)
+		st.livePages++
+		m.freeMask = ^uint64(0)
+		m.used = 0
+		st.linkPartial(pg)
+	}
+}
+
+// findCompactionTarget returns the lowest partial page index < limit, or falls
+// back to promoting the lowest idle/nil page index < limit when no partial
+// page exists below limit.
+func (st *scopeTable) findCompactionTarget(start, limit int) (int, bool) {
+	for i := start; i < limit; i++ {
+		if st.meta[i].state == pageStatePartial && st.meta[i].used > 0 && st.meta[i].used < scopePageSize {
+			return i, true
+		}
+	}
+	for i := 0; i < limit; i++ {
+		if st.meta[i].state == pageStateIdle || st.meta[i].state == pageStateNil {
+			st.activatePage(int32(i))
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+// compactSparse relocates up to maxMoves scope entries from high-index sparse
+// pages (used <= scopeSparseThreshold) onto lower-index partial pages (or onto
+// the lowest empty low-index page if no lower partial page exists), writing
+// oldHandle -> newHandle mappings into remap.
+func (st *scopeTable) compactSparse(maxMoves int, remap map[uint32]uint32) int {
+	if maxMoves <= 0 || len(st.pages) < 2 {
+		return 0
+	}
+	moved := 0
+	lo := 0
+	hi := len(st.pages) - 1
+	for moved < maxMoves && hi > 0 {
+		for hi > 0 && !(st.meta[hi].state == pageStatePartial && st.meta[hi].used > 0 && st.meta[hi].used <= scopeSparseThreshold) {
+			hi--
+		}
+		if hi == 0 {
+			break
+		}
+		target, ok := st.findCompactionTarget(lo, hi)
+		if !ok {
+			break
+		}
+		lo = target
+		srcPg := st.pages[hi]
+		for off := uint32(0); off < scopePageSize && moved < maxMoves; off++ {
+			if srcPg[off].refCount == 0 {
+				continue
+			}
+			if lo >= hi || !(st.meta[lo].state == pageStatePartial && st.meta[lo].used < scopePageSize) {
+				target, ok = st.findCompactionTarget(lo, hi)
+				if !ok {
+					return moved
+				}
+				lo = target
+			}
+			oldSlot := uint32(hi)*scopePageSize + off
+			newSlot := st.allocOnPage(int32(lo))
+			entry := srcPg[off]
+			st.pages[lo][newSlot%scopePageSize] = entry
+			st.index.updateSlot(entry.hash, oldSlot, newSlot)
+			srcPg[off] = scopeSlot{}
+			st.freeSlot(oldSlot)
+			remap[oldSlot+1] = newSlot + 1
+			moved++
+			if hi >= len(st.pages) || st.pages[hi] == nil || st.meta[hi].used == 0 {
+				break
+			}
+		}
+		if hi >= len(st.pages) {
+			hi = len(st.pages) - 1
+		} else if st.meta[hi].used == 0 || st.meta[hi].state != pageStatePartial {
+			hi--
+		}
+	}
+	return moved
+}
+
+func (st *scopeTable) hasSparseCompactionWork() bool {
+	hi := len(st.pages) - 1
+	for hi > 0 && !(st.meta[hi].state == pageStatePartial && st.meta[hi].used > 0 && st.meta[hi].used <= scopeSparseThreshold) {
+		hi--
+	}
+	if hi <= 0 {
+		return false
+	}
+	for i := 0; i < hi; i++ {
+		stState := st.meta[i].state
+		if (stState == pageStatePartial && st.meta[i].used > 0 && st.meta[i].used < scopePageSize) ||
+			stState == pageStateIdle || stState == pageStateNil {
+			return true
+		}
+	}
+	return false
 }
 
 func (st *scopeTable) trimTrailingNil() {
@@ -258,6 +390,31 @@ func (st *scopeTable) unlinkPartial(idx int32) {
 		st.meta[m.prev].next = m.next
 	} else {
 		st.partialHead = m.next
+	}
+	if m.next != -1 {
+		st.meta[m.next].prev = m.prev
+	}
+	m.prev = -1
+	m.next = -1
+}
+
+func (st *scopeTable) linkIdle(idx int32) {
+	m := &st.meta[idx]
+	m.prev = -1
+	m.next = st.idleHead
+	m.state = pageStateIdle
+	if st.idleHead != -1 {
+		st.meta[st.idleHead].prev = idx
+	}
+	st.idleHead = idx
+}
+
+func (st *scopeTable) unlinkIdle(idx int32) {
+	m := &st.meta[idx]
+	if m.prev != -1 {
+		st.meta[m.prev].next = m.next
+	} else {
+		st.idleHead = m.next
 	}
 	if m.next != -1 {
 		st.meta[m.next].prev = m.prev
