@@ -5283,6 +5283,12 @@ func (e *executor) handleGeneratorWaitForSignal(ctx context.Context, runCtx exec
 		ParallelCoalesceKey: group.ParallelCoalesceKey,
 		CreatedAt:           now,
 	}
+	if gen.Userland != nil {
+		pause.StepUserland = &state.PauseStepUserland{
+			ID:    gen.Userland.ID,
+			Index: gen.Userland.Index,
+		}
+	}
 
 	// Enqueue a job that will timeout the pause.
 	jobID := fmt.Sprintf("%s-%s", runCtx.Metadata().IdempotencyKey(), gen.ID)
@@ -5516,6 +5522,12 @@ func (e *executor) handleGeneratorInvokeFunction(ctx context.Context, runCtx exe
 		ParallelMode:        gen.ParallelMode(),
 		ParallelCoalesceKey: group.ParallelCoalesceKey,
 		CreatedAt:           now,
+	}
+	if gen.Userland != nil {
+		pause.StepUserland = &state.PauseStepUserland{
+			ID:    gen.Userland.ID,
+			Index: gen.Userland.Index,
+		}
 	}
 
 	// Enqueue a job that will timeout the pause.
@@ -5759,6 +5771,12 @@ func (e *executor) handleGeneratorWaitForEvent(ctx context.Context, runCtx execu
 		ParallelMode:        gen.ParallelMode(),
 		ParallelCoalesceKey: group.ParallelCoalesceKey,
 		CreatedAt:           now,
+	}
+	if gen.Userland != nil {
+		pause.StepUserland = &state.PauseStepUserland{
+			ID:    gen.Userland.ID,
+			Index: gen.Userland.Index,
+		}
 	}
 
 	// SDK-based event coordination is called both when an event is received
