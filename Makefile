@@ -258,6 +258,18 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		echo "==> Checking $$cfg ($$spec)"; \
 		$(EVERYSTATE) -workers $(TLA_WORKERS) -deadlock $$flags -config "$$cfg" "$$spec"; \
 	done
+	@# QueueDirectToCold and ColdlogRelocationGC run with deadlock checking ON so any wedged state fails CI.
+	@set -e; cd $(STATESTORE_QUEUE_SPEC_DIR); \
+	for pair in \
+		"QueueDirectToCold.cfg:QueueDirectToCold.tla" \
+		"QueueDirectToCold_Liveness.cfg:QueueDirectToCold.tla:-lncheck final" \
+		"ColdlogRelocationGC.cfg:ColdlogRelocationGC.tla" \
+		"ColdlogRelocationGC_Liveness.cfg:ColdlogRelocationGC.tla:-lncheck final"; do \
+		cfg="$${pair%%:*}"; rest="$${pair#*:}"; spec="$${rest%%:*}"; \
+		flags=""; [ "$$rest" = "$$spec" ] || flags="$${rest#*:}"; \
+		echo "==> Checking $$cfg ($$spec) [deadlock check ON]"; \
+		$(EVERYSTATE) -workers $(TLA_WORKERS) $$flags -config "$$cfg" "$$spec"; \
+	done
 
 .PHONY: statestore-tla-slow
 statestore-tla-slow: ## Model-check the statestore TLA+ specs that take more than a minute
