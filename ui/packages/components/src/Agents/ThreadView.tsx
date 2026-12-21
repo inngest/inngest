@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { StatusDot } from '@inngest/components/Status/StatusDot';
 import { getStatusTextClass } from '@inngest/components/Status/statusClasses';
 import { Time } from '@inngest/components/Time';
@@ -6,7 +6,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@inngest/components/Too
 import { cn } from '@inngest/components/utils/classNames';
 import { RiArrowDownSLine, RiArrowRightSLine, RiTeamLine } from '@remixicon/react';
 
-import { layoutTimeline, messageText, type TimelineBlock } from './buildThread';
+import { messageText, type TimelineBlock } from './buildThread';
 import {
   Field,
   FilterBar,
@@ -26,6 +26,7 @@ import type {
   ThreadToolCall,
   ThreadTurn,
 } from './threadTypes';
+import { useLiveTimeline } from './useLiveTimeline';
 
 const statusLabel: Record<ItemStatus, string> = {
   COMPLETED: 'Completed',
@@ -101,12 +102,29 @@ function blockClass(block: TimelineBlock): string {
 
 const ticks = [0, 0.25, 0.5, 0.75, 1];
 
+// Blocks grow in a row at a time when the timeline first draws. Where they
+// sit after that is eased frame by frame in useLiveTimeline; only the move
+// between rows is left to CSS.
+const timelineMotion = `
+@keyframes agents-block-in { from { opacity: 0; transform: scaleX(0.5); } }
+.agents-block { transform-origin: left center; transition: top 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.agents-block-in { animation: agents-block-in 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.agents-rows { transition: height 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+@media (prefers-reduced-motion: reduce) { .agents-block, .agents-block-in, .agents-rows { transition: none; animation: none; } }
+`;
+
 function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection) {
-  const timeline = useMemo(() => layoutTimeline(thread), [thread]);
+  const timeline = useLiveTimeline(thread);
+  const [entering, setEntering] = useState(true);
+  useEffect(() => {
+    const timer = setTimeout(() => setEntering(false), 1400);
+    return () => clearTimeout(timer);
+  }, []);
 
   return (
     <Panel title="Timeline" action="Working time only - waits between steps are not drawn">
       <div className="px-4 pb-4 pt-3">
+        <style>{timelineMotion}</style>
         <div className="text-muted relative mb-1 h-4 font-mono text-[11px]">
           {ticks.map((tick) => (
             <span
@@ -121,7 +139,7 @@ function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection
             </span>
           ))}
         </div>
-        <div className="relative" style={{ height: Math.max(timeline.rows, 2) * ROW }}>
+        <div className="agents-rows relative" style={{ height: Math.max(timeline.rows, 2) * ROW }}>
           {ticks.map((tick) => (
             <span
               key={tick}
@@ -135,15 +153,18 @@ function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection
                 <button
                   type="button"
                   aria-label={block.label}
+                  data-block={block.id}
                   onClick={() => onSelect(block.key)}
                   style={{
+                    animationDelay: entering ? `${80 + block.depth * 110}ms` : undefined,
                     left: `${block.left * 100}%`,
                     width: `calc(${block.width * 100}% - 2px)`,
                     top: block.depth * ROW,
                     height: ROW - 3,
                   }}
                   className={cn(
-                    'absolute flex min-w-[3px] items-center justify-between gap-2 overflow-hidden rounded-sm font-mono text-[11px]',
+                    entering && 'agents-block-in',
+                    'agents-block absolute flex min-w-[3px] items-center justify-between gap-2 overflow-hidden rounded-sm font-mono text-[11px]',
                     blockClass(block),
                     selected === block.key && 'ring-contrast ring-1'
                   )}
@@ -161,6 +182,7 @@ function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection
               </TooltipTrigger>
               <TooltipContent className="text-xs">
                 <span className="font-mono">{block.label}</span> · {duration(block.durationMs)}
+                {block.live && ' · in progress'}
                 {block.tone === 'retried' && ' · failed, retried'}
                 {block.tone === 'failed' && ' · failed'}
               </TooltipContent>
