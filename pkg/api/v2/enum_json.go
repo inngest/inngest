@@ -162,6 +162,10 @@ func shortenResponseEnumValue(value any) {
 			if key == "input" || key == "output" {
 				continue
 			}
+			if _, ok := child.(map[string]any); ok && key == "metadata" {
+				// function metadata is user data, and response metadata holds no enums
+				continue
+			}
 			if str, ok := child.(string); ok {
 				typed[key] = shortenResponseEnumString(str)
 				continue

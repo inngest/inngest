@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/api/v2/apiv2base"
@@ -28,6 +29,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -328,6 +330,55 @@ func (s *Service) GetFunctions(ctx context.Context, req *apiv2.GetFunctionsReque
 	}, nil
 }
 
+// ListFunctions lists functions across every app in the environment.
+func (s *Service) ListFunctions(ctx context.Context, req *apiv2.ListFunctionsRequest) (*apiv2.ListFunctionsResponse, error) {
+	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_ListFunctions_FullMethodName); result.Limited {
+		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited,
+			"API rate limit exceeded. The request was rejected and no functions were fetched.")
+	}
+
+	if s.functionLister == nil {
+		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "List functions is not yet implemented")
+	}
+
+	cursor, limit, err := functionsPageOpts(req.GetCursor(), req.GetLimit())
+	if err != nil {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, err.Error())
+	}
+
+	metadataType := req.GetMetadataType()
+	if len(metadataType) > 256 {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, "Metadata type must be at most 256 bytes")
+	}
+	if strings.ContainsFunc(metadataType, unicode.IsControl) {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, "Metadata type must not contain control characters")
+	}
+
+	result, err := s.functionLister.ListFunctions(ctx, ListFunctionsOpts{
+		Cursor:       cursor,
+		Limit:        limit,
+		MetadataType: metadataType,
+	})
+	if err != nil {
+		logger.From(ctx).Error("unable to list functions", "error", err)
+		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to list functions")
+	}
+	if result == nil {
+		result = &ListFunctionsResult{}
+	}
+
+	data := make([]*apiv2.Function, 0, len(result.Functions))
+	for _, fn := range result.Functions {
+		data = append(data, toFunction(fn, s.planConcurrencyLimit(ctx, fn)))
+	}
+
+	return &apiv2.ListFunctionsResponse{
+		Data:     data,
+		Metadata: &apiv2.ResponseMetadata{FetchedAt: timestamppb.Now()},
+		Page:     functionsPage(result.Functions, limit, result.HasMore),
+	}, nil
+}
+
 func (s *Service) getFunctionError(err error) error {
 	failure := functionLookupFailure(err)
 	return s.base.NewError(failure.status, failure.code, failure.message)
@@ -594,7 +645,22 @@ func toFunction(fn inngest.DeployedFunction, planConcurrencyLimit int) *apiv2.Fu
 			fn.Function,
 			planConcurrencyLimit,
 		),
+		Metadata: toFunctionMetadata(fn.Function.Metadata),
 	}
+}
+
+// toFunctionMetadata returns nil for empty metadata so the field is omitted.
+// Values that cannot be represented as a protobuf Struct are dropped rather
+// than failing the whole response.
+func toFunctionMetadata(metadata map[string]any) *structpb.Struct {
+	if len(metadata) == 0 {
+		return nil
+	}
+	result, err := structpb.NewStruct(metadata)
+	if err != nil {
+		return nil
+	}
+	return result
 }
 
 func toFunctionApp(fn inngest.DeployedFunction) *apiv2.FunctionApp {

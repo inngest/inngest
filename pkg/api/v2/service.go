@@ -30,6 +30,7 @@ type Service struct {
 	functions        FunctionProvider
 	functionPauser   FunctionPauser
 	functionArchiver FunctionArchiver
+	functionLister   FunctionLister
 	cancellations    CancellationCreator
 	functionConfig   FunctionConfigProvider
 	runs             RunProvider
@@ -67,6 +68,7 @@ type ServiceOptions struct {
 	Functions           FunctionProvider
 	FunctionPauser      FunctionPauser
 	FunctionArchiver    FunctionArchiver
+	FunctionLister      FunctionLister
 	Cancellations       CancellationCreator
 	FunctionConfig      FunctionConfigProvider
 	Runs                RunProvider
@@ -106,6 +108,7 @@ func NewService(opts ServiceOptions) *Service {
 		functions:        opts.Functions,
 		functionPauser:   opts.FunctionPauser,
 		functionArchiver: opts.FunctionArchiver,
+		functionLister:   opts.FunctionLister,
 		cancellations:    opts.Cancellations,
 		functionConfig:   opts.FunctionConfig,
 		runs:             opts.Runs,
