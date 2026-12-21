@@ -48,30 +48,55 @@ func (f TraceSinkFunc) RecordOutboxEvent(ev TraceEvent) {
 	}
 }
 
-type tracedBatchWriter struct {
-	inner BatchWriter
+type tracedTxn struct {
+	inner Txn
 	sink  TraceSink
 }
 
-func (t *tracedBatchWriter) Set(logicalKey, value []byte) error {
+func (t *tracedTxn) Get(logicalKey []byte) ([]byte, bool, error) {
+	return t.inner.Get(logicalKey)
+}
+
+func (t *tracedTxn) ScanPrefix(prefix []byte, fn func(key, val []byte) error) error {
+	return t.inner.ScanPrefix(prefix, fn)
+}
+
+func (t *tracedTxn) ScanRange(start, end []byte, fn func(key, val []byte) error) error {
+	return t.inner.ScanRange(start, end, fn)
+}
+
+func (t *tracedTxn) ScanKeys(start, end []byte, fn func(key []byte) error) error {
+	return t.inner.ScanKeys(start, end, fn)
+}
+
+func (t *tracedTxn) Set(logicalKey, value []byte) error {
 	return t.inner.Set(logicalKey, value)
 }
 
-func (t *tracedBatchWriter) Delete(logicalKey []byte) error {
+func (t *tracedTxn) Delete(logicalKey []byte) error {
 	return t.inner.Delete(logicalKey)
 }
 
-func (t *tracedBatchWriter) DeleteRange(startLogical, endLogical []byte) error {
+func (t *tracedTxn) DeleteRange(startLogical, endLogical []byte) error {
 	return t.inner.DeleteRange(startLogical, endLogical)
 }
 
-// WithTraceSink wraps w so outbox Apply helpers emit TraceEvents to sink after
-// recording their storage mutations. Passing a nil sink returns w unchanged.
-func WithTraceSink(w BatchWriter, sink TraceSink) BatchWriter {
-	if w == nil || sink == nil {
-		return w
+func (t *tracedTxn) UnwrapBatchWriter() BatchWriter {
+	return t.inner
+}
+
+func (t *tracedTxn) UnwrapTxn() Txn {
+	return t.inner
+}
+
+// WithTraceSink wraps tx so outbox Apply helpers emit TraceEvents to sink
+// after recording their storage mutations. Passing a nil sink returns tx
+// unchanged. Composes cleanly with idem.WithTraceSink in any nesting order.
+func WithTraceSink(tx Txn, sink TraceSink) Txn {
+	if tx == nil || sink == nil {
+		return tx
 	}
-	return &tracedBatchWriter{inner: w, sink: sink}
+	return &tracedTxn{inner: tx, sink: sink}
 }
 
 func cloneTraceEvent(ev TraceEvent) TraceEvent {
@@ -92,27 +117,62 @@ type batchWriterUnwrapper interface {
 	UnwrapBatchWriter() BatchWriter
 }
 
-func (t *tracedBatchWriter) UnwrapBatchWriter() BatchWriter {
-	return t.inner
-}
-
 func emitTrace(w BatchWriter, ev TraceEvent) {
-	for w != nil {
-		switch tw := w.(type) {
+	evCopy := cloneTraceEvent(ev)
+	var above []TraceSink
+	for cur := w; cur != nil; {
+		switch tw := cur.(type) {
 		case *Overlay:
-			tw.bufferTrace(cloneTraceEvent(ev))
+			ov := tw
+			aboveCopy := above
+			ov.DeferOnFlush(func() {
+				for _, s := range aboveCopy {
+					s.RecordOutboxEvent(cloneTraceEvent(evCopy))
+				}
+				emitTrace(ov.dst, evCopy)
+			})
 			return
-		case *tracedBatchWriter:
+		case *tracedTxn:
 			if tw.sink != nil {
-				tw.sink.RecordOutboxEvent(cloneTraceEvent(ev))
+				above = append(above, tw.sink)
 			}
-			w = tw.inner
-		case batchWriterUnwrapper:
-			w = tw.UnwrapBatchWriter()
-		default:
+			cur = tw.inner
+		case *multiBatchWriter:
+			for _, s := range above {
+				s.RecordOutboxEvent(cloneTraceEvent(evCopy))
+			}
+			for _, child := range tw.writers {
+				emitTrace(child, evCopy)
+			}
 			return
+		case batchWriterUnwrapper:
+			cur = tw.UnwrapBatchWriter()
+		default:
+			cur = nil
 		}
 	}
+	for _, s := range above {
+		s.RecordOutboxEvent(cloneTraceEvent(evCopy))
+	}
+}
+
+// MultiBatchChildren returns the child BatchWriters of w if w is a
+// MultiBatchWriter, or nil otherwise. Used by sibling trace wrappers (such as
+// package idem) to forward deferred traces across MultiBatchWriter fan-out.
+func MultiBatchChildren(w BatchWriter) []BatchWriter {
+	if mw, ok := w.(*multiBatchWriter); ok {
+		return mw.writers
+	}
+	return nil
+}
+
+// OverlayDst returns the underlying flush destination BatchWriter of ov, or
+// nil if ov is nil.
+func OverlayDst(ov *Overlay) BatchWriter {
+	if ov == nil {
+		return nil
+	}
+	return ov.dst
 }
 
 func unwrapBatchWriter(w BatchWriter) BatchWriter {
@@ -120,7 +180,7 @@ func unwrapBatchWriter(w BatchWriter) BatchWriter {
 		switch tw := w.(type) {
 		case *Overlay:
 			return tw
-		case *tracedBatchWriter:
+		case *tracedTxn:
 			w = tw.inner
 		case batchWriterUnwrapper:
 			w = tw.UnwrapBatchWriter()

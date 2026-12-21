@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -15,20 +16,20 @@ import (
 // partition's atomic Apply batch.
 //
 // Rules for handlers:
-//   - Write all domain mutations (including any chained ApplyStageIntent using
-//     destPartSeq as SourceOpID) through w. ApplyDelivery wraps r and w in an
-//     RYOW Overlay so handlers see their own staged writes via r, and staged
-//     writes plus buffered chained trace events commit only on OutcomeAccepted.
+//   - Read and write all domain mutations (including any chained
+//     ApplyStageIntent using destPartSeq as SourceOpID) through tx.
+//     ApplyDelivery wraps the caller's Txn in a child RYOW Overlay so handlers
+//     observe their own staged writes, and staged writes plus buffered chained
+//     trace events commit only on OutcomeAccepted.
 //   - Return Accepted(...) when domain mutations should commit atomically with
 //     the Accepted sparse outcome.
 //   - Return Rejected(reason, ...) on permanent domain rejection; any writes
-//     staged to w are discarded and only the Rejected sparse outcome commits.
+//     staged to tx are discarded and only the Rejected sparse outcome commits.
 //   - Return a non-nil error only for transient/retryable failures; nothing is
 //     written to the destination batch and the delivery may be retried.
 type DestHandler func(
 	ctx context.Context,
-	r PartitionReader,
-	w BatchWriter,
+	tx Txn,
 	destPartSeq partition.PartitionSeq,
 	intent Intent,
 ) (Outcome, error)
@@ -149,33 +150,46 @@ func (reg *DestRegistry) lookupWithOpts(kind OpKind) (
 	return h, ok, timeout, slowWarn, logger, onSlow
 }
 
+func invokeDestHandler(
+	ctx context.Context,
+	h DestHandler,
+	tx Txn,
+	destPartSeq partition.PartitionSeq,
+	intent Intent,
+) (outcome Outcome, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			outcome = Outcome{}
+			err = fmt.Errorf("%w: kind=%d op=(%d,%d): %v", ErrHandlerPanic, intent.Kind, intent.Key.SourcePartID, intent.Key.SourceOpID, r)
+		}
+	}()
+	return h(ctx, tx, destPartSeq, intent)
+}
+
 // ApplyDelivery executes intent with exactly-once semantics inside the
-// destination partition's atomic batch:
+// destination partition's atomic Txn:
 //
 //  1. Verifies intent.DestPartID == localPartID (failing with ErrWrongPartition
 //     on misrouted deliveries).
-//  2. Checks RetiredThrough(r, intent.Key.SourcePartID): if
+//  2. Checks RetiredThrough(tx, intent.Key.SourcePartID): if
 //     intent.Key.SourceOpID <= retired, returns DeliveryAlreadyRetired with
 //     zero handler invocation and zero writes.
 //  3. Checks sparse outcome (0x55|srcPartID|opID): if present, returns
 //     DeliveryCachedOutcome with the exact persisted Outcome and zero handler
 //     invocation.
-//  4. Invokes reg's DestHandler against an RYOW Overlay backed by (r, w):
-//     - On transient error or panic: discards overlay writes and trace events.
+//  4. Invokes reg's DestHandler against a child RYOW Overlay backed by tx:
+//     - On transient error, handler timeout, or panic: recovers panics as
+//     ErrHandlerPanic, discards overlay writes and trace events, and leaves
+//     tx untouched.
 //     - On OutcomeRejected: discards overlay writes and trace events, and
-//     persists only the sparse Rejected outcome into w.
+//     persists only the sparse Rejected outcome into tx.
 //     - On OutcomeAccepted: flushes overlay writes and chained trace events
-//     into w and persists the sparse Accepted outcome atomically.
-//
-// With non-RYOW readers (NewPebbleReader / NewMemReader), callers must commit
-// at most one ApplyDelivery per OpKey per Apply batch unless wrapping (r, w)
-// in NewOverlay.
+//     into tx and persists the sparse Accepted outcome atomically.
 func ApplyDelivery(
 	ctx context.Context,
 	localPartID partition.PartitionID,
 	destPartSeq partition.PartitionSeq,
-	r PartitionReader,
-	w BatchWriter,
+	tx Txn,
 	intent Intent,
 	reg *DestRegistry,
 ) (DeliveryResult, error) {
@@ -185,8 +199,8 @@ func ApplyDelivery(
 	if !destPartSeq.Valid() {
 		return DeliveryResult{}, partition.ErrInvalidPartitionSeq
 	}
-	if r == nil || w == nil {
-		return DeliveryResult{}, fmt.Errorf("%w: nil reader or writer", ErrInvalidIntent)
+	if tx == nil {
+		return DeliveryResult{}, fmt.Errorf("%w: nil txn", ErrInvalidIntent)
 	}
 	if err := intent.Validate(); err != nil {
 		return DeliveryResult{}, err
@@ -198,12 +212,12 @@ func ApplyDelivery(
 		ctx = context.Background()
 	}
 
-	retired, err := RetiredThrough(r, intent.Key.SourcePartID)
+	retired, err := RetiredThrough(tx, intent.Key.SourcePartID)
 	if err != nil {
 		return DeliveryResult{}, err
 	}
 	if intent.Key.SourceOpID <= retired {
-		emitTrace(w, TraceEvent{
+		emitTrace(tx, TraceEvent{
 			Kind:           TraceDeliveryAlreadyRetired,
 			Key:            intent.Key,
 			OpID:           intent.Key.SourceOpID,
@@ -214,12 +228,12 @@ func ApplyDelivery(
 		return DeliveryResult{Status: DeliveryAlreadyRetired}, nil
 	}
 
-	saved, found, err := SparseOutcome(r, intent.Key)
+	saved, found, err := SparseOutcome(tx, intent.Key)
 	if err != nil {
 		return DeliveryResult{}, err
 	}
 	if found {
-		emitTrace(w, TraceEvent{
+		emitTrace(tx, TraceEvent{
 			Kind:       TraceDeliveryCached,
 			Key:        intent.Key,
 			OpID:       intent.Key.SourceOpID,
@@ -238,12 +252,12 @@ func ApplyDelivery(
 		return DeliveryResult{}, fmt.Errorf("%w: kind=%d", ErrUnknownOpKind, intent.Kind)
 	}
 
-	ov := NewOverlay(r, w)
+	ov := NewOverlay(tx, tx)
 	defer ov.Discard()
 
 	handlerCtx, cancel := context.WithTimeout(ctx, timeout)
 	start := time.Now()
-	outcome, err := h(handlerCtx, ov, ov, destPartSeq, intent)
+	outcome, err := invokeDestHandler(handlerCtx, h, ov, destPartSeq, intent)
 	elapsed := time.Since(start)
 	// Capture handler-timeout status and release the timer before slow-handler
 	// callbacks or logging run so slow observability hooks cannot falsely flip
@@ -285,12 +299,12 @@ func ApplyDelivery(
 	}
 
 	var okBuf [dstOutcomeKeyLen]byte
-	if err := unwrapBatchWriter(w).Set(encodeDstOutcomeKey(&okBuf, intent.Key.SourcePartID, intent.Key.SourceOpID), encodedOutcome); err != nil {
+	if err := unwrapBatchWriter(tx).Set(encodeDstOutcomeKey(&okBuf, intent.Key.SourcePartID, intent.Key.SourceOpID), encodedOutcome); err != nil {
 		return DeliveryResult{}, err
 	}
 
 	ownedOutcome := cloneOutcome(outcome)
-	emitTrace(w, TraceEvent{
+	emitTrace(tx, TraceEvent{
 		Kind:       TraceDeliveryFresh,
 		Key:        intent.Key,
 		OpID:       intent.Key.SourceOpID,
@@ -307,44 +321,59 @@ func ApplyDelivery(
 // ApplyRetire verifies targetPartID == localPartID, monotonically advances
 // RetiredThroughOpID(srcPartID) to max(current, retiredThrough), and atomically
 // prunes all sparse outcomes for srcPartID with SourceOpID <= retiredThrough
-// using a single O(1) DeleteRange.
+// using key-only scans and point deletes (zero Pebble range tombstones).
 //
 // Stale or duplicate retire proofs (retiredThrough <= current) are no-ops.
+// For bounded batch sizes after a prolonged outage, use ApplyRetireBounded.
 func ApplyRetire(
-	r PartitionReader,
-	w BatchWriter,
+	tx Txn,
 	localPartID partition.PartitionID,
 	targetPartID partition.PartitionID,
 	srcPartID partition.PartitionID,
 	retiredThrough partition.PartitionSeq,
 ) error {
-	if r == nil || w == nil {
-		return fmt.Errorf("%w: nil reader or writer", ErrInvalidIntent)
+	_, _, err := ApplyRetireBounded(tx, localPartID, targetPartID, srcPartID, retiredThrough, 0)
+	return err
+}
+
+// ApplyRetireBounded prunes at most maxPrune sparse outcomes (unlimited when
+// maxPrune <= 0) for srcPartID with SourceOpID <= retiredThrough using point
+// deletes (zero Pebble range tombstones), advancing RetiredThroughOpID
+// monotonically through the chunk boundary so no sparse outcome <=
+// RetiredThroughOpID ever remains.
+//
+// Returns the durable appliedThrough watermark and hasMore == true when
+// additional sparse outcomes <= retiredThrough remain to be pruned in a
+// subsequent batch.
+func ApplyRetireBounded(
+	tx Txn,
+	localPartID partition.PartitionID,
+	targetPartID partition.PartitionID,
+	srcPartID partition.PartitionID,
+	retiredThrough partition.PartitionSeq,
+	maxPrune int,
+) (appliedThrough partition.PartitionSeq, hasMore bool, err error) {
+	if tx == nil {
+		return 0, false, fmt.Errorf("%w: nil txn", ErrInvalidIntent)
 	}
 	if !localPartID.Valid() || !targetPartID.Valid() || !srcPartID.Valid() {
-		return partition.ErrInvalidPartitionID
+		return 0, false, partition.ErrInvalidPartitionID
 	}
 	if targetPartID != localPartID {
-		return fmt.Errorf("%w: retire target %d != local partition %d", ErrWrongPartition, targetPartID, localPartID)
-	}
-	if retiredThrough == 0 {
-		return nil
+		return 0, false, fmt.Errorf("%w: retire target %d != local partition %d", ErrWrongPartition, targetPartID, localPartID)
 	}
 
-	curRetired, err := RetiredThrough(r, srcPartID)
+	curRetired, err := RetiredThrough(tx, srcPartID)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	if retiredThrough <= curRetired {
-		return nil
+		return curRetired, false, nil
 	}
 
-	var rkBuf [dstRetiredThroughKeyLen]byte
-	var rvBuf [seqValueLen]byte
 	var sBuf [dstOutcomeKeyLen]byte
 	var eBuf [dstOutcomeKeyLen]byte
 	var pBuf [dstOutcomePrefixLen]byte
-
 	start := encodeDstOutcomeKey(&sBuf, srcPartID, 0)
 	var end []byte
 	if retiredThrough < math.MaxUint64 {
@@ -353,21 +382,62 @@ func ApplyRetire(
 		end = prefixUpperBound(encodeDstOutcomePrefix(&pBuf, srcPartID))
 	}
 
-	dst := unwrapBatchWriter(w)
-	if err := dst.Set(encodeDstRetiredThroughKey(&rkBuf, srcPartID), encodeSeqValue(&rvBuf, retiredThrough)); err != nil {
-		return err
-	}
-	if err := dst.DeleteRange(start, end); err != nil {
-		return err
+	var toDelete [][]byte
+	var lastPrunedOp partition.PartitionSeq
+	scanErr := tx.ScanKeys(start, end, func(k []byte) error {
+		sPart, opID, kErr := decodeDstOutcomeKey(k)
+		if kErr != nil {
+			return kErr
+		}
+		if sPart != srcPartID {
+			return fmt.Errorf("%w: sparse outcome srcPart %d != %d", ErrCorruptRecord, sPart, srcPartID)
+		}
+		if maxPrune > 0 && len(toDelete) >= maxPrune {
+			hasMore = true
+			return ErrStopScan
+		}
+		kc := make([]byte, len(k))
+		copy(kc, k)
+		toDelete = append(toDelete, kc)
+		lastPrunedOp = opID
+		return nil
+	})
+	if scanErr != nil && !errors.Is(scanErr, ErrStopScan) {
+		return 0, false, scanErr
 	}
 
-	emitTrace(w, TraceEvent{
-		Kind:           TraceRetire,
-		Key:            OpKey{SourcePartID: srcPartID},
-		DestPartID:     localPartID,
-		RetiredThrough: retiredThrough,
-	})
-	return nil
+	appliedThrough = retiredThrough
+	if hasMore {
+		if lastPrunedOp > curRetired {
+			appliedThrough = lastPrunedOp
+		} else {
+			appliedThrough = curRetired
+		}
+	}
+
+	dst := unwrapBatchWriter(tx)
+	if appliedThrough > curRetired {
+		var rkBuf [dstRetiredThroughKeyLen]byte
+		var rvBuf [seqValueLen]byte
+		if err := dst.Set(encodeDstRetiredThroughKey(&rkBuf, srcPartID), encodeSeqValue(&rvBuf, appliedThrough)); err != nil {
+			return 0, false, err
+		}
+	}
+	for _, k := range toDelete {
+		if err := dst.Delete(k); err != nil {
+			return 0, false, err
+		}
+	}
+
+	if appliedThrough > curRetired {
+		emitTrace(tx, TraceEvent{
+			Kind:           TraceRetire,
+			Key:            OpKey{SourcePartID: srcPartID},
+			DestPartID:     localPartID,
+			RetiredThrough: appliedThrough,
+		})
+	}
+	return appliedThrough, hasMore, nil
 }
 
 // RetiredThrough returns the durable monotonic RetiredThroughOpID watermark for

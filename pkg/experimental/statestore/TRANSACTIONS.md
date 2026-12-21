@@ -202,10 +202,17 @@ Under `R1`'s record lock, `AbortPendingRun`:
 - If `PendingEnqueue` is already cleared (or `R1` has mutations), treats the
   abort as a no-op.
 
-**Implicit commit on execution:** Any first write to `R1` (`SaveStep`,
-`UpdateMeta`, or normal `DeleteRecord` when a zero-step run completes)
-automatically clears `PendingEnqueue` and drops the attached outbox entry in
-the same WAL record.
+**Implicit commit vs. guard-only clear:**
+- **Delivery-proving writes** (a worker `SaveStep`, or a zero-step completion
+  `DeleteRecord` triggered by executing the enqueued start job) prove that the
+  destination accepted `Enqueue` and may call `outbox.ApplyImplicitCommitResolve`
+  to clear `PendingEnqueue` and resolve the attached outbox intent as `Accepted`
+  in the same WAL record.
+- **Non-delivery-proving writes** (such as `UpdateMeta` or any user-initiated
+  write that does not prove the start job arrived at the queue) must call
+  guard-only `outbox.ApplyImplicitCommit` to clear `PendingEnqueue` without
+  resolving the outbox intent, leaving resolution to the destination's actual
+  reply so the watermark can never retire an `Enqueue` that never arrived.
 
 **Why this closes the 30-minute `seenRing` TTL edge case:**
 - While a worker is still executing step 0 (even past 30 minutes), the start

@@ -35,14 +35,13 @@ func DecodeNoopPayload(b []byte) (NoopPayload, error) {
 // StageNoopIntent stages a reference OpKindNoop intent inside the source
 // partition's atomic batch using partSeq as SourceOpID.
 func StageNoopIntent(
-	r PartitionReader,
-	w BatchWriter,
+	tx Txn,
 	srcPartID partition.PartitionID,
 	partSeq partition.PartitionSeq,
 	destPartID partition.PartitionID,
 	tag uint64,
 ) error {
-	return ApplyStageIntent(r, w, Intent{
+	return ApplyStageIntent(tx, srcPartID, Intent{
 		Key: OpKey{
 			SourcePartID: srcPartID,
 			SourceOpID:   partSeq,
@@ -59,8 +58,7 @@ func StageNoopIntent(
 func RegisterNoopHandler(reg *DestRegistry) error {
 	return reg.Register(OpKindNoop, func(
 		_ context.Context,
-		_ PartitionReader,
-		_ BatchWriter,
+		_ Txn,
 		_ partition.PartitionSeq,
 		intent Intent,
 	) (Outcome, error) {

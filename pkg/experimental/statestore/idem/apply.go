@@ -48,24 +48,23 @@ func Lookup(r outbox.PartitionReader, k Key, nowMS int64) (Entry, bool, error) {
 // ApplyClaimIfAbsent atomically claims k for runID if no unexpired claim or
 // tombstone exists at nowMS:
 //   - If an unexpired entry exists (nowMS < existing.ExpiresAtMS), returns it
-//     with Created=false and performs ZERO writes to w.
+//     with Created=false and performs no writes to tx.
 //   - If an expired entry exists (nowMS >= existing.ExpiresAtMS), deletes its
 //     stale 0x41 expiry index key before writing the new active claim and new
 //     0x41 expiry index key so the expiry index never leaks orphan keys.
 func ApplyClaimIfAbsent(
-	r outbox.PartitionReader,
-	w outbox.BatchWriter,
+	tx outbox.Txn,
 	k Key,
 	runID ulid.ULID,
 	nowMS, ttlMS int64,
 	partSeq partition.PartitionSeq,
 ) (ClaimResult, error) {
-	res, entry, err := applyClaimIfAbsentStaged(r, w, k, runID, nowMS, ttlMS, partSeq)
+	res, entry, err := applyClaimIfAbsentStaged(tx, k, runID, nowMS, ttlMS, partSeq)
 	if err != nil {
 		return ClaimResult{}, err
 	}
 	if res.Created {
-		emitTrace(w, TraceEvent{
+		emitTrace(tx, TraceEvent{
 			Kind:            TraceClaimCreated,
 			Key:             k,
 			RunID:           runID,
@@ -76,7 +75,7 @@ func ApplyClaimIfAbsent(
 			Created:         true,
 		})
 	} else {
-		emitTrace(w, TraceEvent{
+		emitTrace(tx, TraceEvent{
 			Kind:        TraceClaimHit,
 			Key:         k,
 			RunID:       res.OwnerRunID,
@@ -89,15 +88,14 @@ func ApplyClaimIfAbsent(
 }
 
 func applyClaimIfAbsentStaged(
-	r outbox.PartitionReader,
-	w outbox.BatchWriter,
+	tx outbox.Txn,
 	k Key,
 	runID ulid.ULID,
 	nowMS, ttlMS int64,
 	partSeq partition.PartitionSeq,
 ) (ClaimResult, Entry, error) {
-	if r == nil || w == nil {
-		return ClaimResult{}, Entry{}, fmt.Errorf("%w: nil reader or writer", ErrInvalidKey)
+	if tx == nil {
+		return ClaimResult{}, Entry{}, fmt.Errorf("%w: nil txn", ErrInvalidKey)
 	}
 	pk, err := EncodePrimaryKey(k)
 	if err != nil {
@@ -117,7 +115,7 @@ func applyClaimIfAbsentStaged(
 	}
 	expMS := nowMS + ttlMS
 
-	raw, found, err := r.Get(pk)
+	raw, found, err := tx.Get(pk)
 	if err != nil {
 		return ClaimResult{}, Entry{}, err
 	}
@@ -157,7 +155,7 @@ func applyClaimIfAbsentStaged(
 		return ClaimResult{}, Entry{}, err
 	}
 
-	dst := unwrapBatchWriter(w)
+	dst := unwrapBatchWriter(tx)
 	if len(staleExpKey) > 0 {
 		if err := dst.Delete(staleExpKey); err != nil {
 			return ClaimResult{}, Entry{}, err
@@ -181,7 +179,7 @@ func applyClaimIfAbsentStaged(
 // ApplyTombstoneIfOwner marks k as tombstoned while enforcing strict owner CAS
 // and TombstoneNeverExtendsExpiry:
 //   - If an unexpired entry exists and existing.RunID != runID, returns
-//     ErrOwnerMismatch with ZERO writes to w.
+//     ErrOwnerMismatch with no writes to tx.
 //   - If an unexpired entry exists and existing.RunID == runID, computes
 //     newExp = existing.ExpiresAtMS (shortened to origExpiresAtMS if
 //     0 < origExpiresAtMS < newExp; NEVER extended). If nowMS >= newExp, deletes
@@ -192,15 +190,14 @@ func applyClaimIfAbsentStaged(
 //   - If absent or expired, cleans up any expired 0x41 index entry and writes a
 //     tombstone strictly iff origExpiresAtMS > nowMS.
 func ApplyTombstoneIfOwner(
-	r outbox.PartitionReader,
-	w outbox.BatchWriter,
+	tx outbox.Txn,
 	k Key,
 	runID ulid.ULID,
 	nowMS, origExpiresAtMS int64,
 	partSeq partition.PartitionSeq,
 ) (TombstoneResult, error) {
-	if r == nil || w == nil {
-		return TombstoneResult{}, fmt.Errorf("%w: nil reader or writer", ErrInvalidKey)
+	if tx == nil {
+		return TombstoneResult{}, fmt.Errorf("%w: nil txn", ErrInvalidKey)
 	}
 	pk, err := EncodePrimaryKey(k)
 	if err != nil {
@@ -213,12 +210,12 @@ func ApplyTombstoneIfOwner(
 		return TombstoneResult{}, fmt.Errorf("%w: invalid partition seq %d", ErrCorruptRecord, partSeq)
 	}
 
-	raw, found, err := r.Get(pk)
+	raw, found, err := tx.Get(pk)
 	if err != nil {
 		return TombstoneResult{}, err
 	}
 
-	ov := outbox.NewOverlay(r, unwrapBatchWriter(w))
+	ov := outbox.NewOverlay(tx, tx)
 	defer ov.Discard()
 
 	if found {
@@ -283,7 +280,7 @@ func ApplyTombstoneIfOwner(
 			if err := ov.Flush(); err != nil {
 				return TombstoneResult{}, err
 			}
-			emitTrace(w, TraceEvent{
+			emitTrace(tx, TraceEvent{
 				Kind:            TraceTombstone,
 				Key:             k,
 				RunID:           runID,
@@ -343,7 +340,7 @@ func ApplyTombstoneIfOwner(
 	if err := ov.Flush(); err != nil {
 		return TombstoneResult{}, err
 	}
-	emitTrace(w, TraceEvent{
+	emitTrace(tx, TraceEvent{
 		Kind:            TraceTombstone,
 		Key:             k,
 		RunID:           runID,
@@ -365,17 +362,16 @@ func ApplyTombstoneIfOwner(
 // performs ZERO mutations and returns Released=false with the current status
 // and owner.
 func ApplyReleaseClaim(
-	r outbox.PartitionReader,
-	w outbox.BatchWriter,
+	tx outbox.Txn,
 	k Key,
 	expectedRunID ulid.ULID,
 	nowMS int64,
 ) (ReleaseResult, error) {
-	res, err := applyReleaseClaimStaged(r, w, k, expectedRunID, nowMS)
+	res, err := applyReleaseClaimStaged(tx, k, expectedRunID, nowMS)
 	if err != nil {
 		return ReleaseResult{}, err
 	}
-	emitTrace(w, TraceEvent{
+	emitTrace(tx, TraceEvent{
 		Kind:     TraceReleaseClaim,
 		Key:      k,
 		RunID:    expectedRunID,
@@ -386,14 +382,13 @@ func ApplyReleaseClaim(
 }
 
 func applyReleaseClaimStaged(
-	r outbox.PartitionReader,
-	w outbox.BatchWriter,
+	tx outbox.Txn,
 	k Key,
 	expectedRunID ulid.ULID,
 	nowMS int64,
 ) (ReleaseResult, error) {
-	if r == nil || w == nil {
-		return ReleaseResult{}, fmt.Errorf("%w: nil reader or writer", ErrInvalidKey)
+	if tx == nil {
+		return ReleaseResult{}, fmt.Errorf("%w: nil txn", ErrInvalidKey)
 	}
 	pk, err := EncodePrimaryKey(k)
 	if err != nil {
@@ -403,7 +398,7 @@ func applyReleaseClaimStaged(
 		return ReleaseResult{}, ErrInvalidRunID
 	}
 
-	raw, found, err := r.Get(pk)
+	raw, found, err := tx.Get(pk)
 	if err != nil {
 		return ReleaseResult{}, err
 	}
@@ -429,7 +424,7 @@ func applyReleaseClaimStaged(
 	if err != nil {
 		return ReleaseResult{}, err
 	}
-	dst := unwrapBatchWriter(w)
+	dst := unwrapBatchWriter(tx)
 	if err := dst.Delete(pk); err != nil {
 		return ReleaseResult{}, err
 	}
@@ -454,13 +449,12 @@ func applyReleaseClaimStaged(
 // Scanned counts expired index keys processed; Deleted counts primary entries
 // deleted. WAL-logged by the caller (advancing PartitionSeq per IdemColocation.tla).
 func ApplySweepExpired(
-	r outbox.PartitionReader,
-	w outbox.BatchWriter,
+	tx outbox.Txn,
 	cutoffMS int64,
 	limit int,
 ) (SweepResult, error) {
-	if r == nil || w == nil {
-		return SweepResult{}, fmt.Errorf("%w: nil reader or writer", ErrInvalidKey)
+	if tx == nil {
+		return SweepResult{}, fmt.Errorf("%w: nil txn", ErrInvalidKey)
 	}
 
 	var (
@@ -469,7 +463,7 @@ func ApplySweepExpired(
 		sweptKeys []Key
 	)
 
-	scanErr := r.ScanKeys([]byte{prefixExpiry}, EncodeExpiryUpperBound(cutoffMS), func(rawKey []byte) error {
+	scanErr := tx.ScanKeys([]byte{prefixExpiry}, EncodeExpiryUpperBound(cutoffMS), func(rawKey []byte) error {
 		expMS, k, err := DecodeExpiryKey(rawKey)
 		if err != nil {
 			return err
@@ -491,7 +485,7 @@ func ApplySweepExpired(
 		if err != nil {
 			return err
 		}
-		rawPrimary, found, err := r.Get(pk)
+		rawPrimary, found, err := tx.Get(pk)
 		if err != nil {
 			return err
 		}
@@ -512,14 +506,14 @@ func ApplySweepExpired(
 		return SweepResult{}, scanErr
 	}
 
-	dst := unwrapBatchWriter(w)
+	dst := unwrapBatchWriter(tx)
 	for _, k := range toDelete {
 		if err := dst.Delete(k); err != nil {
 			return SweepResult{}, err
 		}
 	}
 	for _, sk := range sweptKeys {
-		emitTrace(w, TraceEvent{
+		emitTrace(tx, TraceEvent{
 			Kind: TraceSweepExpired,
 			Key:  sk,
 		})

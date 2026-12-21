@@ -172,11 +172,26 @@ func (h *WaiterHub) Resolve(key OpKey, outcome Outcome) {
 	h.mu.Unlock()
 }
 
-// CancelAll wakes every active waiter across all keys with err (defaulting to
-// context.Canceled if err == nil) and latches the closed state so subsequent
-// Subscribe and Wait calls return err immediately instead of blocking.
+// CancelAll wakes every active waiter currently registered across all keys
+// with err (defaulting to context.Canceled if err == nil) and removes them
+// from the hub without permanently closing the hub, allowing reuse across
+// primary step-down and re-election. Use Close for permanent shutdown.
 func (h *WaiterHub) CancelAll(err error) {
-	h.Close(err)
+	if err == nil {
+		err = context.Canceled
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	old := h.entries
+	h.entries = make(map[OpKey]*waiterEntry)
+	for _, entry := range old {
+		entry.err = err
+		close(entry.done)
+	}
+	h.mu.Unlock()
 }
 
 // Close cancels all active waiters with err (defaulting to context.Canceled if

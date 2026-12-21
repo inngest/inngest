@@ -1,12 +1,22 @@
 // Package outbox implements the embedded durable cross-partition outbox
 // library for statestore partitions.
 //
-// Source and destination helpers operate on a PartitionReader and BatchWriter
-// inside the owning partition's atomic Apply batch. They own no standalone WAL,
-// replication group, or network transport: all outbox state lives under
-// disjoint logical key prefixes (0x50..0x55) inside pebblepool's nsData
-// keyspace so ExportPartition and ImportPartition migrate outbox state
-// atomically across live partition moves.
+// Primary-only staging contract:
+//   - Invoke outbox mutation helpers once, on the partition primary, at stage
+//     time while holding the partition staging lock.
+//   - Pass a Txn whose PartitionReader reflects committed Pebble state plus
+//     all earlier unapplied staged records (under DeferEngineApply) and all
+//     earlier writes in the current atomic batch (for example via a layered
+//     Overlay). Never pair a committed-only Pebble reader with a deferred
+//     staging writer across multiple unapplied records.
+//   - Replicate only the resulting low-level Set/Delete mutations in the WAL
+//     record; followers and WAL recovery apply those raw mutations without
+//     re-running outbox helpers.
+//
+// Source and destination helpers own no standalone WAL, replication group, or
+// network transport: all outbox state lives under disjoint logical key prefixes
+// (0x50..0x55) inside pebblepool's nsData keyspace so ExportPartition and
+// ImportPartition migrate outbox state atomically across live partition moves.
 //
 // PartitionID values are assumed never to be reused for unrelated logical
 // partitions. If any Apply helper returns an error, the caller must discard
@@ -212,6 +222,17 @@ type PartitionReader interface {
 	ScanKeys(start, end []byte, fn func(key []byte) error) error
 }
 
+// Txn combines a PartitionReader reflecting committed state plus all earlier
+// unapplied staged mutations (under DeferEngineApply) and earlier writes in
+// the current atomic batch, together with a BatchWriter for the current WAL
+// record. All outbox and idem mutation helpers accept a Txn so callers cannot
+// accidentally pair a committed-only Pebble reader with a deferred staging
+// writer. *Overlay implements Txn directly.
+type Txn interface {
+	PartitionReader
+	BatchWriter
+}
+
 // DeliveryStatus describes how ApplyDelivery handled an incoming Intent.
 type DeliveryStatus uint8
 
@@ -267,6 +288,7 @@ var (
 	ErrAnchorAlreadyCommitted = errors.New("statestore/outbox: anchor already committed")
 	ErrPendingIntentNotFound  = errors.New("statestore/outbox: pending intent not found")
 	ErrHandlerTimeout         = errors.New("statestore/outbox: destination handler timed out")
+	ErrHandlerPanic           = errors.New("statestore/outbox: destination handler panicked")
 	ErrStopScan               = errors.New("statestore/outbox: stop scan")
 	ErrWrongPartition         = partition.ErrWrongPartition
 )

@@ -1,9 +1,14 @@
 // Package idem implements the embedded, partition-colocated idempotency state
 // library for statestore partitions (Layer 2).
 //
-// All helpers are pure functions operating on outbox.PartitionReader and
-// outbox.BatchWriter inside the owning Run partition's single atomic Apply
-// batch. Package idem owns no standalone WAL, replication runtime, or network
+// Primary-only staging contract:
+//   - All mutation helpers accept an outbox.Txn whose PartitionReader reflects
+//     committed Pebble state plus all earlier unapplied staged mutations (under
+//     DeferEngineApply) and earlier writes within the current atomic WAL batch.
+//   - Invoke idem helpers once, on the partition primary, at stage time;
+//     followers and WAL recovery apply only the resulting raw Set/Delete writes.
+//
+// Package idem owns no standalone WAL, replication runtime, or network
 // transport: all durable idempotency state lives under disjoint logical key
 // prefixes (0x40..0x41) inside pebblepool's nsData keyspace so ExportPartition
 // and ImportPartition migrate Idem, Run, and Outbox state atomically together.

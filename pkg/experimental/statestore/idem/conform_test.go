@@ -267,20 +267,19 @@ func newIdemConformHarness(t *testing.T) *idemConformHarness {
 
 	require.NoError(t, idem.RegisterExternalCreateHandler(h.reg, func(
 		_ context.Context,
-		_ outbox.PartitionReader,
-		w outbox.BatchWriter,
+		tx outbox.Txn,
 		_ partition.PartitionSeq,
 		p idem.ExternalCreatePayload,
 	) (outbox.Outcome, error) {
 		runName := conformULIDName(p.RunID)
 		if h.rejectRun[runName] {
 			// Verify outbox atomicity guard discards accidental writes on rejection.
-			if err := w.Set(encodeConformRunKey(runName, p.IdemKey), []byte("must-discard")); err != nil {
+			if err := tx.Set(encodeConformRunKey(runName, p.IdemKey), []byte("must-discard")); err != nil {
 				return outbox.Outcome{}, err
 			}
 			return outbox.Rejected(1), nil
 		}
-		if err := w.Set(encodeConformRunKey(runName, p.IdemKey), []byte("ext-run")); err != nil {
+		if err := tx.Set(encodeConformRunKey(runName, p.IdemKey), []byte("ext-run")); err != nil {
 			return outbox.Outcome{}, err
 		}
 		return outbox.Accepted(), nil
@@ -520,29 +519,30 @@ func (h *idemConformHarness) emitStateOnly() {
 func (h *idemConformHarness) claimGenerated(keyName, runName string) {
 	g := h.owner["P1"]
 	handle := h.handles["P1"][g]
-	h.partSeq["P1"][g]++
-	seq := partition.PartitionSeq(h.partSeq["P1"][g])
+	nextSeq := partition.PartitionSeq(h.partSeq["P1"][g] + 1)
 	k := idem.Key{AccountID: conformAcct, Key: keyName}
 	runID := conformRunULID(runName)
 
 	var res idem.ClaimResult
-	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
+	require.NoError(h.t, applyPebbleTxn(handle, uint64(nextSeq), func(tx outbox.Txn) error {
 		var err error
 		res, err = idem.ApplyColocatedClaimAndCreate(
-			outbox.NewPebbleReader(handle),
-			idem.WithTraceSink(outbox.NewPebbleWriter(w), h),
-			k, runID, h.now, conformClaimTTL, seq,
-			func(_ outbox.PartitionReader, bw outbox.BatchWriter) error {
-				return bw.Set(encodeConformRunKey(runName, keyName), []byte("gen-run"))
+			idem.WithTraceSink(tx, h),
+			k, runID, h.now, conformClaimTTL, nextSeq,
+			func(subTx outbox.Txn) error {
+				return subTx.Set(encodeConformRunKey(runName, keyName), []byte("gen-run"))
 			},
 		)
 		return err
-	}, pebblepool.PartitionMeta{AppliedPartitionSeq: uint64(seq)}, uint64(seq)))
+	}))
 
 	require.True(h.t, res.Created)
 	ev := h.popIdemEvent()
 	require.Equal(h.t, idem.TraceColocatedClaimAndCreate, ev.Kind)
 	require.Equal(h.t, runID, ev.RunID)
+	require.Equal(h.t, nextSeq, ev.PartitionSeq)
+	require.True(h.t, ev.Created)
+	h.partSeq["P1"][g] = uint64(ev.PartitionSeq)
 	h.emitStep("ClaimGenerated", keyName, runName)
 }
 
@@ -553,23 +553,24 @@ func (h *idemConformHarness) retryClaimAfterLostReply(keyName string) idem.Claim
 	k := idem.Key{AccountID: conformAcct, Key: keyName}
 
 	var res idem.ClaimResult
-	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
+	require.NoError(h.t, applyPebbleTxn(handle, seq, func(tx outbox.Txn) error {
 		var err error
 		res, err = idem.ApplyColocatedClaimAndCreate(
-			outbox.NewPebbleReader(handle),
-			idem.WithTraceSink(outbox.NewPebbleWriter(w), h),
+			idem.WithTraceSink(tx, h),
 			k, conformRunULID("ER1"), h.now, conformClaimTTL, partition.PartitionSeq(seq+1),
-			func(_ outbox.PartitionReader, _ outbox.BatchWriter) error {
-				h.t.Fatal("retry on existing active claim must NOT invoke createRun")
+			func(_ outbox.Txn) error {
+				h.t.Fatal("retry on existing active claim must not invoke createRun")
 				return nil
 			},
 		)
 		return err
-	}, pebblepool.PartitionMeta{AppliedPartitionSeq: seq}, seq))
+	}))
 
 	require.False(h.t, res.Created)
 	ev := h.popIdemEvent()
 	require.Equal(h.t, idem.TraceClaimHit, ev.Kind)
+	require.Equal(h.t, partition.PartitionSeq(0), ev.PartitionSeq)
+	require.False(h.t, ev.Created)
 	h.emitStep("RetryClaimAfterLostReply", keyName)
 	return res
 }
@@ -577,31 +578,42 @@ func (h *idemConformHarness) retryClaimAfterLostReply(keyName string) idem.Claim
 func (h *idemConformHarness) claimExternal(keyName, runName string) outbox.Intent {
 	g := h.owner["P1"]
 	handle := h.handles["P1"][g]
-	h.partSeq["P1"][g]++
-	seq := partition.PartitionSeq(h.partSeq["P1"][g])
+	nextSeq := partition.PartitionSeq(h.partSeq["P1"][g] + 1)
 	k := idem.Key{AccountID: conformAcct, Key: keyName}
 	runID := conformRunULID(runName)
 	exp := h.now + conformClaimTTL
 
 	var res idem.ClaimResult
 	var intent outbox.Intent
-	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
+	require.NoError(h.t, applyPebbleTxn(handle, uint64(nextSeq), func(tx outbox.Txn) error {
+		traced := idem.WithTraceSink(outbox.WithTraceSink(tx, h), h)
 		var err error
 		res, intent, err = idem.ApplyExternalClaimWithOutbox(
-			outbox.NewPebbleReader(handle),
-			idem.WithTraceSink(outbox.NewPebbleWriter(w), h),
+			traced,
 			conformPartP1, conformPartP2,
-			k, runID, h.now, conformClaimTTL, seq,
+			k, runID, h.now, conformClaimTTL, nextSeq,
 			encodeClaimMeta(h.now, exp),
 		)
 		return err
-	}, pebblepool.PartitionMeta{AppliedPartitionSeq: uint64(seq)}, uint64(seq)))
+	}))
 
 	require.True(h.t, res.Created)
 	ev := h.popIdemEvent()
 	require.Equal(h.t, idem.TraceExternalClaimWithOutbox, ev.Kind)
-	require.Equal(h.t, seq, ev.OpID)
-	h.stagedIntents[seq] = intent
+	require.Equal(h.t, nextSeq, ev.PartitionSeq)
+	require.Equal(h.t, nextSeq, ev.OpID)
+	require.Equal(h.t, conformPartP2, ev.DestPartID)
+	require.Equal(h.t, runID, ev.RunID)
+
+	obEv := h.popOutboxEvent()
+	require.Equal(h.t, outbox.TraceStageIntent, obEv.Kind)
+	require.Equal(h.t, nextSeq, obEv.OpID)
+	require.Equal(h.t, nextSeq, obEv.PartSeq)
+	require.Equal(h.t, intent.Key, obEv.Key)
+	require.Equal(h.t, conformPartP2, obEv.DestPartID)
+
+	h.partSeq["P1"][g] = uint64(ev.PartitionSeq)
+	h.stagedIntents[ev.OpID] = intent
 	h.emitStep("ClaimExternal", keyName, runName)
 	return intent
 }
@@ -609,7 +621,7 @@ func (h *idemConformHarness) claimExternal(keyName, runName string) outbox.Inten
 func (h *idemConformHarness) sendOutboxMsg(opID partition.PartitionSeq) {
 	// SendOutboxMsg(o) in IdemColocation.tla is quantified over a TLA+ record
 	// variable partOutbox["P1"][g]; omit action name so everystate matches it
-	// directly via Next with -hidden 0 and zero -stutter while pinning state!
+	// directly via Next with -hidden 0 and zero -stutter while pinning state.
 	_ = opID
 	h.emitStateOnly()
 }
@@ -628,38 +640,42 @@ func (h *idemConformHarness) deliverOutboxCreate(opID partition.PartitionSeq) ou
 	isFresh := opID > retired && !hasCached
 
 	applySeq := h.partSeq["P2"][g]
-	nextSeq := h.partSeq["P2"][g] + 1
+	nextSeq := partition.PartitionSeq(h.partSeq["P2"][g] + 1)
 	if isFresh {
-		applySeq = nextSeq
+		applySeq = uint64(nextSeq)
 	}
 
 	var res outbox.DeliveryResult
-	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
+	require.NoError(h.t, applyPebbleTxn(handle, applySeq, func(tx outbox.Txn) error {
 		var dErr error
 		res, dErr = outbox.ApplyDelivery(
 			h.ctx,
 			conformPartP2,
-			partition.PartitionSeq(nextSeq),
-			dstR,
-			outbox.WithTraceSink(outbox.NewPebbleWriter(w), h),
+			nextSeq,
+			outbox.WithTraceSink(tx, h),
 			intent,
 			h.reg,
 		)
 		return dErr
-	}, pebblepool.PartitionMeta{AppliedPartitionSeq: applySeq}, applySeq))
+	}))
 
 	ev := h.popOutboxEvent()
+	require.Equal(h.t, opID, ev.OpID)
+	require.Equal(h.t, nextSeq, ev.PartSeq)
+	require.Equal(h.t, intent.Key, ev.Key)
+	require.Equal(h.t, conformPartP2, ev.DestPartID)
 	switch ev.Kind {
 	case outbox.TraceDeliveryFresh:
 		require.True(h.t, isFresh)
-		h.partSeq["P2"][g] = applySeq
-		h.appliedCount[opID]++
+		h.partSeq["P2"][g] = uint64(ev.PartSeq)
+		h.appliedCount[ev.OpID]++
 		h.emitStateOnly() // matches DeliverOutboxCreate(o, outcome)
 	case outbox.TraceDeliveryCached:
 		require.False(h.t, isFresh)
 		h.emitStateOnly() // matches RetryLostOutboxReply(o)
 	case outbox.TraceDeliveryAlreadyRetired:
 		require.False(h.t, isFresh)
+		require.Equal(h.t, retired, ev.RetiredThrough)
 		h.emitStateOnly() // matches DropPostRetireDuplicate(o)
 	default:
 		h.t.Fatalf("unexpected outbox delivery trace event %v", ev.Kind)
@@ -670,30 +686,40 @@ func (h *idemConformHarness) deliverOutboxCreate(opID partition.PartitionSeq) ou
 func (h *idemConformHarness) resolveOutboxReply(opID partition.PartitionSeq, keyName, runName string, outcome outbox.Outcome) (bool, partition.PartitionSeq) {
 	g := h.owner["P1"]
 	handle := h.handles["P1"][g]
-	srcR := outbox.NewPebbleReader(handle)
 	h.partSeq["P1"][g]++
 	seq := h.partSeq["P1"][g]
 
 	var released bool
 	var retThrough partition.PartitionSeq
-	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
+	require.NoError(h.t, applyPebbleTxn(handle, seq, func(tx outbox.Txn) error {
+		traced := idem.WithTraceSink(outbox.WithTraceSink(tx, h), h)
 		var err error
 		released, retThrough, err = idem.ApplyExternalCreateResolution(
-			srcR,
-			idem.WithTraceSink(outbox.NewPebbleWriter(w), h),
-			conformPartP2, opID,
+			traced,
+			conformPartP1, conformPartP2, outbox.OpKey{SourcePartID: conformPartP1, SourceOpID: opID},
 			idem.Key{AccountID: conformAcct, Key: keyName},
 			conformRunULID(runName),
 			h.now,
 			outcome,
 		)
 		return err
-	}, pebblepool.PartitionMeta{AppliedPartitionSeq: seq}, seq))
+	}))
 
 	ev := h.popIdemEvent()
 	require.Equal(h.t, idem.TraceExternalResolve, ev.Kind)
+	require.Equal(h.t, opID, ev.OpID)
+	require.Equal(h.t, conformPartP2, ev.DestPartID)
 	require.Equal(h.t, released, ev.Released)
 	require.Equal(h.t, retThrough, ev.RetiredThrough)
+
+	obEv := h.popOutboxEvent()
+	require.Equal(h.t, outbox.TraceResolution, obEv.Kind)
+	require.Equal(h.t, opID, obEv.OpID)
+	require.Equal(h.t, conformPartP1, obEv.Key.SourcePartID)
+	require.Equal(h.t, opID, obEv.Key.SourceOpID)
+	require.Equal(h.t, conformPartP2, obEv.DestPartID)
+	require.Equal(h.t, retThrough, obEv.RetiredThrough)
+
 	h.emitStateOnly() // matches ResolveOutboxReply(o, outcome)
 	return released, retThrough
 }
@@ -705,16 +731,17 @@ func (h *idemConformHarness) srcSendRetire() {
 func (h *idemConformHarness) dstApplyRetire(w partition.PartitionSeq) {
 	g := h.owner["P2"]
 	handle := h.handles["P2"][g]
-	dstR := outbox.NewPebbleReader(handle)
 	h.partSeq["P2"][g]++
 	seq := h.partSeq["P2"][g]
 
-	require.NoError(h.t, handle.Apply(func(pw *pebblepool.PartitionWriter) error {
-		return outbox.ApplyRetire(dstR, outbox.WithTraceSink(outbox.NewPebbleWriter(pw), h), conformPartP2, conformPartP2, conformPartP1, w)
-	}, pebblepool.PartitionMeta{AppliedPartitionSeq: seq}, seq))
+	require.NoError(h.t, applyPebbleTxn(handle, seq, func(tx outbox.Txn) error {
+		return outbox.ApplyRetire(outbox.WithTraceSink(tx, h), conformPartP2, conformPartP2, conformPartP1, w)
+	}))
 
 	ev := h.popOutboxEvent()
 	require.Equal(h.t, outbox.TraceRetire, ev.Kind)
+	require.Equal(h.t, conformPartP1, ev.Key.SourcePartID)
+	require.Equal(h.t, conformPartP2, ev.DestPartID)
 	require.Equal(h.t, w, ev.RetiredThrough)
 	// DstApplyRetire(w) in IdemColocation.tla is quantified over state variable
 	// retireMsgs, so omit action name to match via Next with -hidden 0.
@@ -724,26 +751,26 @@ func (h *idemConformHarness) dstApplyRetire(w partition.PartitionSeq) {
 func (h *idemConformHarness) tombstoneIfOwner(keyName, runName string, origExp int64) idem.TombstoneResult {
 	g := h.owner["P1"]
 	handle := h.handles["P1"][g]
-	h.partSeq["P1"][g]++
-	seq := partition.PartitionSeq(h.partSeq["P1"][g])
+	nextSeq := partition.PartitionSeq(h.partSeq["P1"][g] + 1)
 
 	var res idem.TombstoneResult
-	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
+	require.NoError(h.t, applyPebbleTxn(handle, uint64(nextSeq), func(tx outbox.Txn) error {
 		var err error
 		res, err = idem.ApplyTombstoneIfOwner(
-			outbox.NewPebbleReader(handle),
-			idem.WithTraceSink(outbox.NewPebbleWriter(w), h),
+			idem.WithTraceSink(tx, h),
 			idem.Key{AccountID: conformAcct, Key: keyName},
 			conformRunULID(runName),
-			h.now, origExp, seq,
+			h.now, origExp, nextSeq,
 		)
 		return err
-	}, pebblepool.PartitionMeta{AppliedPartitionSeq: uint64(seq)}, uint64(seq)))
+	}))
 
 	require.True(h.t, res.Tombstoned)
 	ev := h.popIdemEvent()
 	require.Equal(h.t, idem.TraceTombstone, ev.Kind)
+	require.Equal(h.t, nextSeq, ev.PartitionSeq)
 	require.Equal(h.t, res.ExpiresAtMS, ev.ExpiresAtMS)
+	h.partSeq["P1"][g] = uint64(ev.PartitionSeq)
 	h.emitStep("TombstoneIfOwner", keyName, runName, int(origExp))
 	return res
 }
@@ -758,9 +785,9 @@ func (h *idemConformHarness) deleteRun(runName, keyName string) {
 	h.partSeq[p][g]++
 	seq := h.partSeq[p][g]
 
-	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
-		return w.Delete(encodeConformRunKey(runName, keyName))
-	}, pebblepool.PartitionMeta{AppliedPartitionSeq: seq}, seq))
+	require.NoError(h.t, applyPebbleTxn(handle, seq, func(tx outbox.Txn) error {
+		return tx.Delete(encodeConformRunKey(runName, keyName))
+	}))
 
 	h.emitStep("DeleteRun", runName, keyName)
 }
@@ -777,15 +804,14 @@ func (h *idemConformHarness) sweepExpired(p, keyName string) {
 	seq := h.partSeq[p][g]
 
 	var res idem.SweepResult
-	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
+	require.NoError(h.t, applyPebbleTxn(handle, seq, func(tx outbox.Txn) error {
 		var err error
 		res, err = idem.ApplySweepExpired(
-			outbox.NewPebbleReader(handle),
-			idem.WithTraceSink(outbox.NewPebbleWriter(w), h),
+			idem.WithTraceSink(tx, h),
 			h.now, 10,
 		)
 		return err
-	}, pebblepool.PartitionMeta{AppliedPartitionSeq: seq}, seq))
+	}))
 
 	require.Equal(h.t, 1, res.Deleted)
 	ev := h.popIdemEvent()
@@ -804,7 +830,7 @@ func (h *idemConformHarness) migratePartition(p, toGroup string) {
 	h.migPhase = "preparing"
 	h.emitStep("StartMigration", p, toGroup)
 
-	// Step 1b: REAL pebblepool ExportPartition -> ImportPartition!
+	// Step 1b: Real pebblepool ExportPartition -> ImportPartition.
 	var entries []pebblepool.Entry
 	meta, err := pebblepool.ExportPartition(h.ctx, fromHandle, func(lk, val []byte) error {
 		entries = append(entries, pebblepool.Entry{
@@ -858,7 +884,7 @@ func (h *idemConformHarness) migratePartition(p, toGroup string) {
 	h.emitStep("AckActivated", p, toGroup, nextEpoch)
 
 	// Step 7: ReclaimSource (real pebblepool HideAndScheduleReclaim; note
-	// IdemColocation.tla leaves partSeq[p][fromGroup] unchanged!)
+	// IdemColocation.tla leaves partSeq[p][fromGroup] unchanged).
 	require.NoError(h.t, fromHandle.HideAndScheduleReclaim(h.ctx))
 	require.NoError(h.t, fromHandle.Close())
 	delete(h.handles[p], fromGroup)
@@ -867,6 +893,8 @@ func (h *idemConformHarness) migratePartition(p, toGroup string) {
 }
 
 func (h *idemConformHarness) done() {
+	require.Empty(h.t, h.idemEvents, "unexpected unconsumed idem trace events")
+	require.Empty(h.t, h.outboxEvents, "unexpected unconsumed outbox trace events")
 	h.emitStep("Done")
 }
 
@@ -886,7 +914,7 @@ func TestIdemConform(t *testing.T) {
 		retryRes := h.retryClaimAfterLostReply("K1")
 		require.Equal(t, conformRunULID("GR1"), retryRes.OwnerRunID)
 
-		// Genuine tombstone expiry shortening: exp 3 -> Min(3, 2) = 2!
+		// Genuine tombstone expiry shortening: exp 3 -> Min(3, 2) = 2.
 		tombRes := h.tombstoneIfOwner("K1", "GR1", 2)
 		require.Equal(t, int64(2), tombRes.ExpiresAtMS)
 
@@ -921,7 +949,7 @@ func TestIdemConform(t *testing.T) {
 		h.srcSendRetire()
 		h.dstApplyRetire(retThrough)
 
-		// Delayed post-retire duplicate -> DeliveryAlreadyRetired (zero re-execution!).
+		// Delayed post-retire duplicate -> DeliveryAlreadyRetired (zero re-execution).
 		dupRes := h.deliverOutboxCreate(intent.Key.SourceOpID)
 		require.Equal(t, outbox.DeliveryAlreadyRetired, dupRes.Status)
 		require.Equal(t, 1, h.appliedCount[intent.Key.SourceOpID])
@@ -948,7 +976,7 @@ func TestIdemConform(t *testing.T) {
 		h.srcSendRetire()
 		h.dstApplyRetire(retThrough)
 
-		// Now K1 is released and can be claimed by colocated generated run GR1!
+		// Now K1 is released and can be claimed by colocated generated run GR1.
 		h.claimGenerated("K1", "GR1")
 
 		h.done()
@@ -965,13 +993,13 @@ func TestIdemConform(t *testing.T) {
 		require.Equal(t, outbox.DeliveryApplied, delRes.Status)
 		require.Equal(t, outbox.OutcomeRejected, delRes.Outcome.Code)
 
-		// Tombstone K1 BEFORE rejected outbox reply resolves on P1.
+		// Tombstone K1 before rejected outbox reply resolves on P1.
 		tombRes := h.tombstoneIfOwner("K1", "ER1", 3)
 		require.Equal(t, int64(3), tombRes.ExpiresAtMS)
 
-		// ResolveOutboxReply(rejected) sees tombstone -> strict owner CAS leaves tombstone intact!
+		// ResolveOutboxReply(rejected) sees tombstone -> strict owner CAS leaves tombstone intact.
 		released, retThrough := h.resolveOutboxReply(intent.Key.SourceOpID, "K1", "ER1", delRes.Outcome)
-		require.False(t, released, "owner-CAS release MUST NOT erase an unexpired tombstone")
+		require.False(t, released, "owner-CAS release must not erase an unexpired tombstone")
 		require.Equal(t, intent.Key.SourceOpID, retThrough)
 
 		h.srcSendRetire()
@@ -984,11 +1012,11 @@ func TestIdemConform(t *testing.T) {
 	t.Run("live_migration_p_idem_and_p_run_pebblepool", func(t *testing.T) {
 		h := newIdemConformHarness(t)
 
-		// Claim external run ER1 on P1@G1 -> migrate P1 G1 -> G2 mid-flight!
+		// Claim external run ER1 on P1@G1 -> migrate P1 G1 -> G2 mid-flight.
 		intent := h.claimExternal("K1", "ER1")
 		h.migratePartition("P1", "G2")
 
-		// Migrated P1@G2 sends outbox intent -> P2@G2 applies -> migrate P2 G2 -> G1 mid-flight!
+		// Migrated P1@G2 sends outbox intent -> P2@G2 applies -> migrate P2 G2 -> G1 mid-flight.
 		h.sendOutboxMsg(intent.Key.SourceOpID)
 		delRes := h.deliverOutboxCreate(intent.Key.SourceOpID)
 		require.Equal(t, outbox.DeliveryApplied, delRes.Status)
@@ -996,14 +1024,14 @@ func TestIdemConform(t *testing.T) {
 
 		h.migratePartition("P2", "G1")
 
-		// Migrated P1@G2 resolves Accepted and retires migrated P2@G1!
+		// Migrated P1@G2 resolves Accepted and retires migrated P2@G1.
 		released, retThrough := h.resolveOutboxReply(intent.Key.SourceOpID, "K1", "ER1", delRes.Outcome)
 		require.False(t, released)
 		require.Equal(t, intent.Key.SourceOpID, retThrough)
 		h.srcSendRetire()
 		h.dstApplyRetire(retThrough)
 
-		// Post-retire duplicate on migrated P2@G1 is cleanly suppressed!
+		// Post-retire duplicate on migrated P2@G1 is cleanly suppressed.
 		dupRes := h.deliverOutboxCreate(intent.Key.SourceOpID)
 		require.Equal(t, outbox.DeliveryAlreadyRetired, dupRes.Status)
 		require.Equal(t, 1, h.appliedCount[intent.Key.SourceOpID])
@@ -1013,7 +1041,7 @@ func TestIdemConform(t *testing.T) {
 	})
 
 	t.Run("negative_controls", func(t *testing.T) {
-		// 1. Split-brain external claim on P_run (P2) while GR1 owns K1 on P_idem (P1) MUST be rejected!
+		// 1. Split-brain external claim on P_run (P2) while GR1 owns K1 on P_idem (P1) must be rejected.
 		t.Run("split_brain_external_claim_on_p_run_rejected", func(t *testing.T) {
 			h := newIdemConformHarness(t)
 			h.claimGenerated("K1", "GR1")
@@ -1044,7 +1072,7 @@ func TestIdemConform(t *testing.T) {
 			require.Error(t, err, "expected everystate conform -hidden 0 to reject split-brain external claim on P_run, got:\n%s", out)
 		})
 
-		// 2. Tombstone extending expiry (exp=4 > origExp=3) MUST be rejected!
+		// 2. Tombstone extending expiry (exp=4 > origExp=3) must be rejected.
 		t.Run("tombstone_extending_expiry_rejected", func(t *testing.T) {
 			h := newIdemConformHarness(t)
 			h.claimGenerated("K1", "GR1")
@@ -1058,7 +1086,7 @@ func TestIdemConform(t *testing.T) {
 				"K1": map[string]any{
 					"present": true,
 					"owner":   "GR1",
-					"exp":     4, // illegal extension past origExp=3!
+					"exp":     4, // illegal extension past origExp=3
 					"origExp": 3,
 					"tomb":    true,
 				},
@@ -1073,7 +1101,7 @@ func TestIdemConform(t *testing.T) {
 			require.Error(t, err, "expected everystate conform -hidden 0 to reject tombstone extending expiry, got:\n%s", out)
 		})
 
-		// 3. Unchecked ReleaseClaim erasing a tombstone during ResolveOutboxReply(rejected) MUST be rejected!
+		// 3. Unchecked ReleaseClaim erasing a tombstone during ResolveOutboxReply(rejected) must be rejected.
 		t.Run("unchecked_release_claim_erasing_tombstone_rejected", func(t *testing.T) {
 			h := newIdemConformHarness(t)
 			h.rejectRun["ER1"] = true
@@ -1088,7 +1116,7 @@ func TestIdemConform(t *testing.T) {
 			partSeq := badState["partSeq"].(map[string]any)
 			partSeq["P1"].(map[string]any)["G1"] = 3
 			partIdem := badState["partIdem"].(map[string]any)
-			// Illegal: unchecked ReleaseClaim wiped the unexpired tombstone!
+			// Illegal: unchecked ReleaseClaim wiped the unexpired tombstone.
 			partIdem["P1"].(map[string]any)["G1"] = map[string]any{
 				"K1": map[string]any{
 					"present": false,
@@ -1109,7 +1137,7 @@ func TestIdemConform(t *testing.T) {
 			require.Error(t, err, "expected everystate conform -hidden 0 to reject unchecked ReleaseClaim erasing tombstone, got:\n%s", out)
 		})
 
-		// 4. DeleteRun dropping an unexpired tombstone on P_idem MUST be rejected!
+		// 4. DeleteRun dropping an unexpired tombstone on P_idem must be rejected.
 		t.Run("delete_run_dropping_tombstone_rejected", func(t *testing.T) {
 			h := newIdemConformHarness(t)
 			h.claimGenerated("K1", "GR1")
@@ -1122,7 +1150,7 @@ func TestIdemConform(t *testing.T) {
 			partRuns := badState["partRuns"].(map[string]any)
 			partRuns["P1"].(map[string]any)["G1"] = []any{}
 			partIdem := badState["partIdem"].(map[string]any)
-			// Illegal: DeleteRun wiped the unexpired tombstone!
+			// Illegal: DeleteRun wiped the unexpired tombstone.
 			partIdem["P1"].(map[string]any)["G1"] = map[string]any{
 				"K1": map[string]any{
 					"present": false,

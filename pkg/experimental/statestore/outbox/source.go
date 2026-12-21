@@ -9,24 +9,31 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
-// ApplyStageIntent validates intent and writes it atomically into the source
-// mutation's batch.
+// ApplyStageIntent validates intent against localPartID and writes it
+// atomically into the source mutation's Txn.
 //
-// Rejects duplicate pending intents at (DestPartID, SourceOpID) with
-// ErrDuplicateIntent and rejects staging over an active pending-anchor guard
+// Rejects foreign intents (intent.Key.SourcePartID != localPartID) with
+// ErrWrongPartition, duplicate pending intents at (DestPartID, SourceOpID)
+// with ErrDuplicateIntent, and staging over an active pending-anchor guard
 // with ErrAnchorAlreadyPending.
-func ApplyStageIntent(r PartitionReader, w BatchWriter, intent Intent) error {
-	if r == nil || w == nil {
-		return fmt.Errorf("%w: nil reader or writer", ErrInvalidIntent)
+func ApplyStageIntent(tx Txn, localPartID partition.PartitionID, intent Intent) error {
+	if tx == nil {
+		return fmt.Errorf("%w: nil txn", ErrInvalidIntent)
+	}
+	if !localPartID.Valid() {
+		return partition.ErrInvalidPartitionID
 	}
 	encoded, err := EncodeIntent(intent)
 	if err != nil {
 		return err
 	}
+	if intent.Key.SourcePartID != localPartID {
+		return fmt.Errorf("%w: intent source %d != local partition %d", ErrWrongPartition, intent.Key.SourcePartID, localPartID)
+	}
 
 	var pkBuf [pendingIntentKeyLen]byte
 	pk := encodePendingKey(&pkBuf, intent.DestPartID, intent.Key.SourceOpID)
-	_, exists, err := r.Get(pk)
+	_, exists, err := tx.Get(pk)
 	if err != nil {
 		return err
 	}
@@ -38,7 +45,7 @@ func ApplyStageIntent(r PartitionReader, w BatchWriter, intent Intent) error {
 	var ak []byte
 	if len(intent.AnchorKey) > 0 {
 		ak = encodeAnchorKey(&akBuf, intent.AnchorKey)
-		_, hasGuard, gErr := HasPendingAnchor(r, intent.AnchorKey)
+		_, hasGuard, gErr := HasPendingAnchor(tx, intent.AnchorKey)
 		if gErr != nil {
 			return gErr
 		}
@@ -47,7 +54,7 @@ func ApplyStageIntent(r PartitionReader, w BatchWriter, intent Intent) error {
 		}
 	}
 
-	dst := unwrapBatchWriter(w)
+	dst := unwrapBatchWriter(tx)
 	if err := dst.Set(pk, encoded); err != nil {
 		return err
 	}
@@ -57,7 +64,7 @@ func ApplyStageIntent(r PartitionReader, w BatchWriter, intent Intent) error {
 			return err
 		}
 	}
-	emitTrace(w, TraceEvent{
+	emitTrace(tx, TraceEvent{
 		Kind:       TraceStageIntent,
 		Key:        intent.Key,
 		OpID:       intent.Key.SourceOpID,
@@ -68,12 +75,14 @@ func ApplyStageIntent(r PartitionReader, w BatchWriter, intent Intent) error {
 	return nil
 }
 
-// ApplyImplicitCommit clears any pending-anchor guard for anchorKey when the
-// first normal domain mutation commits on that anchor so a late
-// ApplyAbortPending cannot delete a live record.
-func ApplyImplicitCommit(w BatchWriter, anchorKey []byte) error {
-	if w == nil {
-		return fmt.Errorf("%w: nil batch writer", ErrInvalidIntent)
+// ApplyImplicitCommit clears any pending-anchor guard for anchorKey without
+// resolving the attached outbox intent. Use this for anchor mutations that do
+// not themselves prove destination delivery (for example UpdateMeta) so a late
+// ApplyAbortPending cannot delete the record while the destination outcome is
+// still in flight.
+func ApplyImplicitCommit(tx Txn, anchorKey []byte) error {
+	if tx == nil {
+		return fmt.Errorf("%w: nil txn", ErrInvalidIntent)
 	}
 	if len(anchorKey) == 0 {
 		return nil
@@ -82,10 +91,10 @@ func ApplyImplicitCommit(w BatchWriter, anchorKey []byte) error {
 		return fmt.Errorf("%w: anchor key length %d exceeds max %d", ErrInvalidIntent, len(anchorKey), MaxAnchorKeyBytes)
 	}
 	var akBuf [1 + MaxAnchorKeyBytes]byte
-	if err := unwrapBatchWriter(w).Delete(encodeAnchorKey(&akBuf, anchorKey)); err != nil {
+	if err := unwrapBatchWriter(tx).Delete(encodeAnchorKey(&akBuf, anchorKey)); err != nil {
 		return err
 	}
-	emitTrace(w, TraceEvent{
+	emitTrace(tx, TraceEvent{
 		Kind:      TraceImplicitCommit,
 		AnchorKey: anchorKey,
 	})
@@ -96,27 +105,38 @@ func ApplyImplicitCommit(w BatchWriter, anchorKey []byte) error {
 // anchorKey and resolves its attached pending outbox intent in a single batch,
 // matching FirstAnchorMutation in OutboxOutcome.tla.
 //
+// Callers may invoke ApplyImplicitCommitResolve only on mutations that prove
+// the destination accepted the intent (for example a worker SaveStep that
+// could only execute after the start job was enqueued). Non-delivery-proving
+// mutations must use guard-only ApplyImplicitCommit instead.
+//
 // Requires outcome.Code == OutcomeAccepted (returning ErrInvalidOutcome
-// otherwise). If no pending-anchor guard exists for anchorKey or the guard
-// belongs to a different opID, returns (false, curAcked, nil) with no
-// mutations.
+// otherwise) and verifies intent.Key.SourcePartID == localPartID (else
+// ErrWrongPartition). If no pending-anchor guard exists for anchorKey or the
+// guard belongs to a different (destPartID, opID), returns (false, curAcked,
+// nil) with no mutations. If a matching guard exists but the pending intent
+// was already resolved (an orphaned guard), fails closed with ErrCorruptRecord.
 func ApplyImplicitCommitResolve(
-	r PartitionReader,
-	w BatchWriter,
+	tx Txn,
+	localPartID partition.PartitionID,
 	destPartID partition.PartitionID,
-	opID partition.PartitionSeq,
+	key OpKey,
 	anchorKey []byte,
 	outcome Outcome,
 ) (committed bool, retiredThrough partition.PartitionSeq, err error) {
-	if r == nil || w == nil {
-		return false, 0, fmt.Errorf("%w: nil reader or writer", ErrInvalidIntent)
+	if tx == nil {
+		return false, 0, fmt.Errorf("%w: nil txn", ErrInvalidIntent)
 	}
-	if !destPartID.Valid() {
+	if !localPartID.Valid() || !destPartID.Valid() {
 		return false, 0, partition.ErrInvalidPartitionID
 	}
-	if !opID.Valid() {
+	if !key.Valid() {
 		return false, 0, ErrInvalidOpKey
 	}
+	if key.SourcePartID != localPartID {
+		return false, 0, fmt.Errorf("%w: op source %d != local partition %d", ErrWrongPartition, key.SourcePartID, localPartID)
+	}
+	opID := key.SourceOpID
 	if err := outcome.Validate(); err != nil {
 		return false, 0, err
 	}
@@ -126,14 +146,14 @@ func ApplyImplicitCommitResolve(
 	if len(anchorKey) > MaxAnchorKeyBytes {
 		return false, 0, fmt.Errorf("%w: anchor key length %d exceeds max %d", ErrInvalidIntent, len(anchorKey), MaxAnchorKeyBytes)
 	}
-	curAcked, err := SourceAckedThrough(r, destPartID)
+	curAcked, err := SourceAckedThrough(tx, destPartID)
 	if err != nil {
 		return false, 0, err
 	}
 	if len(anchorKey) == 0 {
 		return false, curAcked, nil
 	}
-	guardDest, guardOpID, hasGuard, err := pendingAnchor(r, anchorKey)
+	guardDest, guardOpID, hasGuard, err := pendingAnchor(tx, anchorKey)
 	if err != nil {
 		return false, 0, err
 	}
@@ -141,33 +161,27 @@ func ApplyImplicitCommitResolve(
 		return false, curAcked, nil
 	}
 
-	ov := NewOverlay(r, w)
+	ov := NewOverlay(tx, tx)
 	defer ov.Discard()
 
-	intent, newAcked, newlyResolved, err := resolveOpStaged(r, ov, destPartID, opID, outcome, true, false, anchorKey)
+	intent, newAcked, newlyResolved, err := resolveOpStaged(tx, ov, localPartID, destPartID, opID, outcome, true, false, anchorKey)
 	if err != nil {
 		return false, 0, err
 	}
-	// When newlyResolved is true, resolveOpStaged already deleted the matching
-	// pending-anchor guard; only delete here if an orphaned guard existed after
-	// prior resolution.
 	if !newlyResolved {
-		var akBuf [1 + MaxAnchorKeyBytes]byte
-		if err := ov.Delete(encodeAnchorKey(&akBuf, anchorKey)); err != nil {
-			return false, 0, err
-		}
+		return false, 0, fmt.Errorf("%w: orphan anchor guard for already-resolved opID %d dest %d", ErrCorruptRecord, opID, destPartID)
 	}
 	if err := ov.Flush(); err != nil {
 		return false, 0, err
 	}
 
-	key := intent.Key
-	if !key.SourceOpID.Valid() {
-		key.SourceOpID = opID
+	evKey := intent.Key
+	if !evKey.Valid() {
+		evKey = key
 	}
-	emitTrace(w, TraceEvent{
+	emitTrace(tx, TraceEvent{
 		Kind:           TraceImplicitCommit,
-		Key:            key,
+		Key:            evKey,
 		OpID:           opID,
 		DestPartID:     destPartID,
 		AnchorKey:      anchorKey,
@@ -181,31 +195,36 @@ func ApplyImplicitCommitResolve(
 // SrcAbortPending in OutboxOutcome.tla:
 //
 //   - Requires outcome.Code == OutcomeRejected (returning ErrInvalidOutcome
-//     otherwise).
+//     otherwise) and verifies intent.Key.SourcePartID == localPartID (else
+//     ErrWrongPartition).
 //   - Reads the authoritative anchor key directly from the stored pending
 //     intent (0x50|dest|op) and invokes onAbort only if the pending-anchor
-//     guard currently exists and still matches opID (setting aborted = true).
-//     If the guard was already cleared or reused by a newer opID, onAbort is
-//     not invoked and the newer guard is preserved.
+//     guard currently exists and still matches (destPartID, opID) (setting
+//     aborted = true). If the guard was already cleared or reused by a newer
+//     opID, onAbort is not invoked and the newer guard is preserved.
 //   - Resolves the pending intent (deleting 0x50|dest|op and advancing durable
 //     AckedThroughOpID) atomically in the same batch.
 func ApplyAbortPending(
-	r PartitionReader,
-	w BatchWriter,
+	tx Txn,
+	localPartID partition.PartitionID,
 	destPartID partition.PartitionID,
-	opID partition.PartitionSeq,
+	key OpKey,
 	outcome Outcome,
-	onAbort func(BatchWriter) error,
+	onAbort func(Txn) error,
 ) (aborted bool, retiredThrough partition.PartitionSeq, err error) {
-	if r == nil || w == nil {
-		return false, 0, fmt.Errorf("%w: nil reader or writer", ErrInvalidIntent)
+	if tx == nil {
+		return false, 0, fmt.Errorf("%w: nil txn", ErrInvalidIntent)
 	}
-	if !destPartID.Valid() {
+	if !localPartID.Valid() || !destPartID.Valid() {
 		return false, 0, partition.ErrInvalidPartitionID
 	}
-	if !opID.Valid() {
+	if !key.Valid() {
 		return false, 0, ErrInvalidOpKey
 	}
+	if key.SourcePartID != localPartID {
+		return false, 0, fmt.Errorf("%w: op source %d != local partition %d", ErrWrongPartition, key.SourcePartID, localPartID)
+	}
+	opID := key.SourceOpID
 	if err := outcome.Validate(); err != nil {
 		return false, 0, err
 	}
@@ -213,27 +232,27 @@ func ApplyAbortPending(
 		return false, 0, fmt.Errorf("%w: ApplyAbortPending requires OutcomeRejected", ErrInvalidOutcome)
 	}
 
-	resOv := NewOverlay(r, w)
+	resOv := NewOverlay(tx, tx)
 	defer resOv.Discard()
 
 	// Validate and stage pending-intent resolution first so validation failures
 	// never invoke onAbort, and read the authoritative anchorKey from the
 	// stored pending intent.
-	intent, newAcked, newlyResolved, err := resolveOpStaged(r, resOv, destPartID, opID, outcome, false, true, nil)
+	intent, newAcked, newlyResolved, err := resolveOpStaged(tx, resOv, localPartID, destPartID, opID, outcome, false, true, nil)
 	if err != nil {
 		return false, 0, err
 	}
 
 	var canAbort bool
 	if newlyResolved && len(intent.AnchorKey) > 0 {
-		guardDest, guardOpID, hasGuard, gErr := pendingAnchor(r, intent.AnchorKey)
+		guardDest, guardOpID, hasGuard, gErr := pendingAnchor(tx, intent.AnchorKey)
 		if gErr != nil {
 			return false, 0, gErr
 		}
 		canAbort = hasGuard && guardDest == destPartID && guardOpID == opID
 	}
 
-	abortOv := NewOverlay(r, w)
+	abortOv := NewOverlay(tx, tx)
 	defer abortOv.Discard()
 	if canAbort {
 		if onAbort != nil {
@@ -251,13 +270,13 @@ func ApplyAbortPending(
 		return false, 0, err
 	}
 
-	key := intent.Key
-	if !key.SourceOpID.Valid() {
-		key.SourceOpID = opID
+	evKey := intent.Key
+	if !evKey.Valid() {
+		evKey = key
 	}
-	emitTrace(w, TraceEvent{
+	emitTrace(tx, TraceEvent{
 		Kind:           TraceAbortPending,
-		Key:            key,
+		Key:            evKey,
 		OpID:           opID,
 		DestPartID:     destPartID,
 		AnchorKey:      intent.AnchorKey,
@@ -270,42 +289,46 @@ func ApplyAbortPending(
 
 // ApplyResolution records terminal resolution of (destPartID, opID) on the
 // source partition:
+//   - Verifies intent.Key.SourcePartID == localPartID (else ErrWrongPartition).
 //   - Deletes the pending intent (0x50|dest|op) and any matching pending-anchor
 //     guard (0x51|intent.AnchorKey).
 //   - Advances durable per-destination AckedThroughOpID (0x52) across
 //     non-outbox PartitionSeq gaps strictly below the smallest remaining pending
-//     intent for destPartID in O(1), coalescing and deleting covered sparse
-//     resolved IDs (0x53) in the same batch.
+//     intent for destPartID in O(log N + k), coalescing and point-deleting
+//     covered sparse resolved IDs (0x53) in the same batch with zero Pebble
+//     range tombstones.
 //   - Rejects OutcomeRejected on anchored intents with ErrAnchorRequiresAbort;
 //     callers must use ApplyAbortPending for rejected anchored intents.
 //
 // Applying resolution for an already-resolved opID is an idempotent no-op.
-// With non-RYOW readers (NewPebbleReader / NewMemReader), callers must commit
-// at most one resolution per destPartID per Apply batch unless using Overlay.
 func ApplyResolution(
-	r PartitionReader,
-	w BatchWriter,
+	tx Txn,
+	localPartID partition.PartitionID,
 	destPartID partition.PartitionID,
-	opID partition.PartitionSeq,
+	key OpKey,
 	outcome Outcome,
 ) (retiredThrough partition.PartitionSeq, err error) {
-	if r == nil || w == nil {
-		return 0, fmt.Errorf("%w: nil reader or writer", ErrInvalidIntent)
+	if tx == nil {
+		return 0, fmt.Errorf("%w: nil txn", ErrInvalidIntent)
 	}
-	if !destPartID.Valid() {
+	if !localPartID.Valid() || !destPartID.Valid() {
 		return 0, partition.ErrInvalidPartitionID
 	}
-	if !opID.Valid() {
+	if !key.Valid() {
 		return 0, ErrInvalidOpKey
 	}
+	if key.SourcePartID != localPartID {
+		return 0, fmt.Errorf("%w: op source %d != local partition %d", ErrWrongPartition, key.SourcePartID, localPartID)
+	}
+	opID := key.SourceOpID
 	if err := outcome.Validate(); err != nil {
 		return 0, err
 	}
 
-	ov := NewOverlay(r, w)
+	ov := NewOverlay(tx, tx)
 	defer ov.Discard()
 
-	intent, newAcked, newlyResolved, err := resolveOpStaged(r, ov, destPartID, opID, outcome, false, false, nil)
+	intent, newAcked, newlyResolved, err := resolveOpStaged(tx, ov, localPartID, destPartID, opID, outcome, false, false, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -313,7 +336,7 @@ func ApplyResolution(
 		if err := ov.Flush(); err != nil {
 			return 0, err
 		}
-		emitTrace(w, TraceEvent{
+		emitTrace(tx, TraceEvent{
 			Kind:           TraceResolution,
 			Key:            intent.Key,
 			OpID:           opID,
@@ -327,10 +350,12 @@ func ApplyResolution(
 }
 
 // resolveOpStaged validates and stages source resolution mutations for
-// (destPartID, opID) in O(1) pending-key lookup time.
+// (destPartID, opID) using key-only scans and point deletes (zero Pebble range
+// tombstones).
 func resolveOpStaged(
 	r PartitionReader,
 	dst BatchWriter,
+	localPartID partition.PartitionID,
 	destPartID partition.PartitionID,
 	opID partition.PartitionSeq,
 	outcome Outcome,
@@ -371,6 +396,9 @@ func resolveOpStaged(
 	if err != nil {
 		return Intent{}, 0, false, err
 	}
+	if intent.Key.SourcePartID != localPartID {
+		return Intent{}, 0, false, fmt.Errorf("%w: pending intent source %d != local partition %d", ErrWrongPartition, intent.Key.SourcePartID, localPartID)
+	}
 	if intent.Key.SourceOpID != opID {
 		return Intent{}, 0, false, fmt.Errorf("%w: pending intent opID %d != key opID %d", ErrCorruptRecord, intent.Key.SourceOpID, opID)
 	}
@@ -384,7 +412,7 @@ func resolveOpStaged(
 		return Intent{}, 0, false, fmt.Errorf("%w: opID=%d", ErrAnchorRequiresAbort, opID)
 	}
 
-	// Delete the pending intent and any pending-anchor guard still owned by opID.
+	// Delete the pending intent and any pending-anchor guard still owned by (destPartID, opID).
 	if err := dst.Delete(pendingKey); err != nil {
 		return Intent{}, 0, false, err
 	}
@@ -401,8 +429,8 @@ func resolveOpStaged(
 		}
 	}
 
-	// O(1) lookup for minPending targeting destPartID via key-only scan starting
-	// at 0x50 | destPartID | (curAcked+1). Visits at most 2 keys (opID itself
+	// Find minPending targeting destPartID via key-only scan starting at
+	// 0x50 | destPartID | (curAcked+1). Visits at most 2 keys (opID itself
 	// and the smallest remaining pending opID for destPartID) without touching
 	// any other destination or reading values.
 	var minPending partition.PartitionSeq
@@ -434,20 +462,19 @@ func resolveOpStaged(
 
 	// Compute the new contiguous watermark using only sparse resolved keys
 	// strictly inside [curAcked+1, minPending) (or [curAcked+1, +inf) when no
-	// pending intents remain for destPartID).
+	// pending intents remain for destPartID) and collect them for point deletion.
 	newAcked = curAcked
 	if (!hasPending || opID < minPending) && opID > newAcked {
 		newAcked = opID
 	}
 
-	var sparseStart []byte
-	var sparseEnd []byte
-	var sStartBuf [srcResolvedSparseKeyLen]byte
-	var sEndBuf [srcResolvedSparseKeyLen]byte
-	var sPfxBuf [srcResolvedPrefixLen]byte
-	foundSparse := false
+	var sparseToDelete [][]byte
 	if curAcked < math.MaxUint64 && (!hasPending || curAcked+1 < minPending) {
-		sparseStart = encodeSrcResolvedSparseKey(&sStartBuf, destPartID, curAcked+1)
+		var sStartBuf [srcResolvedSparseKeyLen]byte
+		var sEndBuf [srcResolvedSparseKeyLen]byte
+		var sPfxBuf [srcResolvedPrefixLen]byte
+		sparseStart := encodeSrcResolvedSparseKey(&sStartBuf, destPartID, curAcked+1)
+		var sparseEnd []byte
 		if hasPending {
 			sparseEnd = encodeSrcResolvedSparseKey(&sEndBuf, destPartID, minPending)
 		} else {
@@ -461,7 +488,9 @@ func resolveOpStaged(
 			if dPart != destPartID {
 				return fmt.Errorf("%w: sparse resolved dest %d != %d", ErrCorruptRecord, dPart, destPartID)
 			}
-			foundSparse = true
+			kc := make([]byte, len(k))
+			copy(kc, k)
+			sparseToDelete = append(sparseToDelete, kc)
 			if rOpID > newAcked {
 				newAcked = rOpID
 			}
@@ -479,8 +508,8 @@ func resolveOpStaged(
 			return Intent{}, 0, false, err
 		}
 	}
-	if foundSparse {
-		if err := dst.DeleteRange(sparseStart, sparseEnd); err != nil {
+	for _, k := range sparseToDelete {
+		if err := dst.Delete(k); err != nil {
 			return Intent{}, 0, false, err
 		}
 	}

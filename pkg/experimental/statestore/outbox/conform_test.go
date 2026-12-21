@@ -170,6 +170,16 @@ func dstEffectKey(opID partition.PartitionSeq) []byte {
 	return []byte{conformDstEffPrefix, byte(opID)}
 }
 
+type rawPairTxn struct {
+	outbox.PartitionReader
+	outbox.BatchWriter
+}
+
+func newTracedOverlay(r outbox.PartitionReader, w *pebblepool.PartitionWriter, sink outbox.TraceSink) *outbox.Overlay {
+	base := outbox.WithTraceSink(rawPairTxn{PartitionReader: r, BatchWriter: outbox.NewPebbleWriter(w)}, sink)
+	return outbox.NewOverlay(base, base)
+}
+
 func newOutboxConformHarness(t *testing.T, maxOps int) *outboxConformHarness {
 	t.Helper()
 	ctx := context.Background()
@@ -216,21 +226,20 @@ func newOutboxConformHarness(t *testing.T, maxOps int) *outboxConformHarness {
 
 	require.NoError(t, h.reg.Register(conformKindAction, func(
 		_ context.Context,
-		_ outbox.PartitionReader,
-		w outbox.BatchWriter,
+		tx outbox.Txn,
 		_ partition.PartitionSeq,
 		intent outbox.Intent,
 	) (outbox.Outcome, error) {
 		if h.rejectOps[intent.Key.SourceOpID] {
 			// Exercise atomicity guard: write a scratch key that must be discarded on Rejected.
-			if err := w.Set(dstEffectKey(intent.Key.SourceOpID), []byte("must-discard")); err != nil {
+			if err := tx.Set(dstEffectKey(intent.Key.SourceOpID), []byte("must-discard")); err != nil {
 				return outbox.Outcome{}, err
 			}
 			return outbox.Rejected(conformReasonReject), nil
 		}
 		h.appliedCount[intent.Key.SourceOpID]++
 		h.dstAppliedOps[int(intent.Key.SourceOpID)] = true
-		if err := w.Set(dstEffectKey(intent.Key.SourceOpID), []byte("applied")); err != nil {
+		if err := tx.Set(dstEffectKey(intent.Key.SourceOpID), []byte("applied")); err != nil {
 			return outbox.Outcome{}, err
 		}
 		return outbox.Accepted(), nil
@@ -452,10 +461,15 @@ func (h *outboxConformHarness) srcCommitIntent() (partition.PartitionSeq, int) {
 		AnchorKey:  anchorTag(a),
 	}
 	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
-		if err := w.Set(anchorLogicalKey(a), []byte("PendingEnqueue")); err != nil {
+		ov := newTracedOverlay(srcR, w, h)
+		defer ov.Discard()
+		if err := ov.Set(anchorLogicalKey(a), []byte("PendingEnqueue")); err != nil {
 			return err
 		}
-		return outbox.ApplyStageIntent(srcR, outbox.WithTraceSink(outbox.NewPebbleWriter(w), h), intent)
+		if err := outbox.ApplyStageIntent(ov, h.srcPart, intent); err != nil {
+			return err
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: uint64(opID)}, uint64(opID)))
 
 	ev := h.popEvent()
@@ -495,12 +509,18 @@ func (h *outboxConformHarness) dstDeliver(opID partition.PartitionSeq) outbox.De
 		applySeq = nextSeq
 	}
 	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
+		ov := newTracedOverlay(dstR, w, h)
+		defer ov.Discard()
 		var dErr error
-		res, dErr = outbox.ApplyDelivery(h.ctx, h.dstPart, partition.PartitionSeq(nextSeq), dstR, outbox.WithTraceSink(outbox.NewPebbleWriter(w), h), intent, h.reg)
-		return dErr
+		res, dErr = outbox.ApplyDelivery(h.ctx, h.dstPart, partition.PartitionSeq(nextSeq), ov, intent, h.reg)
+		if dErr != nil {
+			return dErr
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: applySeq}, applySeq))
 
 	ev := h.popEvent()
+	require.Equal(h.t, opID, ev.Key.SourceOpID)
 	require.Equal(h.t, opID, ev.OpID)
 	require.Equal(h.t, partition.PartitionSeq(nextSeq), ev.PartSeq)
 	switch ev.Kind {
@@ -530,17 +550,24 @@ func (h *outboxConformHarness) srcResolveAccepted(opID partition.PartitionSeq) p
 
 	var retThrough partition.PartitionSeq
 	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
-		if err := w.Set(anchorLogicalKey(a), []byte("Committed")); err != nil {
+		ov := newTracedOverlay(srcR, w, h)
+		defer ov.Discard()
+		if err := ov.Set(anchorLogicalKey(a), []byte("Committed")); err != nil {
 			return err
 		}
 		var rErr error
-		retThrough, rErr = outbox.ApplyResolution(srcR, outbox.WithTraceSink(outbox.NewPebbleWriter(w), h), h.dstPart, opID, outbox.Accepted())
-		return rErr
+		retThrough, rErr = outbox.ApplyResolution(ov, h.srcPart, h.dstPart, outbox.OpKey{SourcePartID: h.srcPart, SourceOpID: opID}, outbox.Accepted())
+		if rErr != nil {
+			return rErr
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: seq}, seq))
 
 	ev := h.popEvent()
 	require.Equal(h.t, outbox.TraceResolution, ev.Kind)
+	require.Equal(h.t, opID, ev.Key.SourceOpID)
 	require.Equal(h.t, opID, ev.OpID)
+	require.Equal(h.t, partition.PartitionSeq(0), ev.PartSeq)
 	require.Equal(h.t, retThrough, ev.RetiredThrough)
 	h.emitStep("SrcResolveAccepted", conformSrcPartLabel, g, int(opID))
 	return retThrough
@@ -557,21 +584,27 @@ func (h *outboxConformHarness) firstAnchorMutation(a int) partition.PartitionSeq
 	var committed bool
 	var retThrough partition.PartitionSeq
 	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
+		ov := newTracedOverlay(srcR, w, h)
+		defer ov.Discard()
 		var err error
-		committed, retThrough, err = outbox.ApplyImplicitCommitResolve(srcR, outbox.WithTraceSink(outbox.NewPebbleWriter(w), h), h.dstPart, opID, anchorTag(a), outbox.Accepted())
+		committed, retThrough, err = outbox.ApplyImplicitCommitResolve(ov, h.srcPart, h.dstPart, outbox.OpKey{SourcePartID: h.srcPart, SourceOpID: opID}, anchorTag(a), outbox.Accepted())
 		if err != nil {
 			return err
 		}
 		if committed {
-			return w.Set(anchorLogicalKey(a), []byte("Committed"))
+			if err := ov.Set(anchorLogicalKey(a), []byte("Committed")); err != nil {
+				return err
+			}
 		}
-		return nil
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: seq}, seq))
 
 	require.True(h.t, committed)
 	ev := h.popEvent()
 	require.Equal(h.t, outbox.TraceImplicitCommit, ev.Kind)
+	require.Equal(h.t, opID, ev.Key.SourceOpID)
 	require.Equal(h.t, opID, ev.OpID)
+	require.Equal(h.t, partition.PartitionSeq(0), ev.PartSeq)
 	require.Equal(h.t, retThrough, ev.RetiredThrough)
 	h.emitStep("FirstAnchorMutation", conformSrcPartLabel, g, a)
 	return retThrough
@@ -605,18 +638,23 @@ func (h *outboxConformHarness) srcAbortPending(opID partition.PartitionSeq) (boo
 	var aborted bool
 	var retThrough partition.PartitionSeq
 	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
+		ov := newTracedOverlay(srcR, w, h)
+		defer ov.Discard()
 		var aErr error
 		aborted, retThrough, aErr = outbox.ApplyAbortPending(
-			srcR,
-			outbox.WithTraceSink(outbox.NewPebbleWriter(w), h),
+			ov,
+			h.srcPart,
 			h.dstPart,
-			opID,
+			outbox.OpKey{SourcePartID: h.srcPart, SourceOpID: opID},
 			outbox.Rejected(conformReasonReject),
-			func(bw outbox.BatchWriter) error {
-				return bw.Set(anchorLogicalKey(a), []byte("Aborted"))
+			func(tx outbox.Txn) error {
+				return tx.Set(anchorLogicalKey(a), []byte("Aborted"))
 			},
 		)
-		return aErr
+		if aErr != nil {
+			return aErr
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: applySeq}, applySeq))
 
 	if stillPending {
@@ -624,8 +662,11 @@ func (h *outboxConformHarness) srcAbortPending(opID partition.PartitionSeq) (boo
 	}
 	ev := h.popEvent()
 	require.Equal(h.t, outbox.TraceAbortPending, ev.Kind)
+	require.Equal(h.t, opID, ev.Key.SourceOpID)
 	require.Equal(h.t, opID, ev.OpID)
+	require.Equal(h.t, partition.PartitionSeq(0), ev.PartSeq)
 	require.Equal(h.t, aborted, ev.Aborted)
+	require.Equal(h.t, retThrough, ev.RetiredThrough)
 	h.emitStep("SrcAbortPending", conformSrcPartLabel, g, int(opID))
 	return aborted, retThrough
 }
@@ -642,7 +683,12 @@ func (h *outboxConformHarness) dstApplyRetire(k partition.PartitionSeq) {
 	seq := h.dstSeq[g]
 
 	require.NoError(h.t, handle.Apply(func(w *pebblepool.PartitionWriter) error {
-		return outbox.ApplyRetire(dstR, outbox.WithTraceSink(outbox.NewPebbleWriter(w), h), h.dstPart, h.dstPart, h.srcPart, k)
+		ov := newTracedOverlay(dstR, w, h)
+		defer ov.Discard()
+		if err := outbox.ApplyRetire(ov, h.dstPart, h.dstPart, h.srcPart, k); err != nil {
+			return err
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: seq}, seq))
 
 	ev := h.popEvent()

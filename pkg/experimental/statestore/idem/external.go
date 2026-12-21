@@ -18,27 +18,26 @@ import (
 // chained outbox intents (such as OpKindEnqueue) with zero write or trace
 // leakage on error or panic.
 func ApplyColocatedClaimAndCreate(
-	r outbox.PartitionReader,
-	w outbox.BatchWriter,
+	tx outbox.Txn,
 	k Key,
 	runID ulid.ULID,
 	nowMS, ttlMS int64,
 	partSeq partition.PartitionSeq,
-	createRun func(r outbox.PartitionReader, w outbox.BatchWriter) error,
+	createRun func(tx outbox.Txn) error,
 ) (ClaimResult, error) {
-	if r == nil || w == nil {
-		return ClaimResult{}, fmt.Errorf("%w: nil reader or writer", ErrInvalidKey)
+	if tx == nil {
+		return ClaimResult{}, fmt.Errorf("%w: nil txn", ErrInvalidKey)
 	}
 
-	ov := outbox.NewOverlay(r, w)
+	ov := outbox.NewOverlay(tx, tx)
 	defer ov.Discard()
 
-	res, entry, err := applyClaimIfAbsentStaged(ov, ov, k, runID, nowMS, ttlMS, partSeq)
+	res, entry, err := applyClaimIfAbsentStaged(ov, k, runID, nowMS, ttlMS, partSeq)
 	if err != nil {
 		return ClaimResult{}, err
 	}
 	if !res.Created {
-		emitTrace(w, TraceEvent{
+		emitTrace(tx, TraceEvent{
 			Kind:        TraceClaimHit,
 			Key:         k,
 			RunID:       res.OwnerRunID,
@@ -49,14 +48,14 @@ func ApplyColocatedClaimAndCreate(
 		return res, nil
 	}
 	if createRun != nil {
-		if err := createRun(ov, ov); err != nil {
+		if err := createRun(ov); err != nil {
 			return ClaimResult{}, err
 		}
 	}
 	if err := ov.Flush(); err != nil {
 		return ClaimResult{}, err
 	}
-	emitTrace(w, TraceEvent{
+	emitTrace(tx, TraceEvent{
 		Kind:            TraceColocatedClaimAndCreate,
 		Key:             k,
 		RunID:           runID,
@@ -77,8 +76,7 @@ func ApplyColocatedClaimAndCreate(
 // OpKey = {SourcePartID: srcPartID, SourceOpID: partSeq} and encoded
 // ExternalCreatePayload.
 func ApplyExternalClaimWithOutbox(
-	r outbox.PartitionReader,
-	w outbox.BatchWriter,
+	tx outbox.Txn,
 	srcPartID, destRunPartID partition.PartitionID,
 	k Key,
 	runID ulid.ULID,
@@ -86,8 +84,8 @@ func ApplyExternalClaimWithOutbox(
 	partSeq partition.PartitionSeq,
 	runPayload []byte,
 ) (ClaimResult, outbox.Intent, error) {
-	if r == nil || w == nil {
-		return ClaimResult{}, outbox.Intent{}, fmt.Errorf("%w: nil reader or writer", ErrInvalidKey)
+	if tx == nil {
+		return ClaimResult{}, outbox.Intent{}, fmt.Errorf("%w: nil txn", ErrInvalidKey)
 	}
 	if !srcPartID.Valid() || !destRunPartID.Valid() {
 		return ClaimResult{}, outbox.Intent{}, partition.ErrInvalidPartitionID
@@ -102,15 +100,15 @@ func ApplyExternalClaimWithOutbox(
 		return ClaimResult{}, outbox.Intent{}, err
 	}
 
-	ov := outbox.NewOverlay(r, w)
+	ov := outbox.NewOverlay(tx, tx)
 	defer ov.Discard()
 
-	res, entry, err := applyClaimIfAbsentStaged(ov, ov, k, runID, nowMS, ttlMS, partSeq)
+	res, entry, err := applyClaimIfAbsentStaged(ov, k, runID, nowMS, ttlMS, partSeq)
 	if err != nil {
 		return ClaimResult{}, outbox.Intent{}, err
 	}
 	if !res.Created {
-		emitTrace(w, TraceEvent{
+		emitTrace(tx, TraceEvent{
 			Kind:        TraceClaimHit,
 			Key:         k,
 			RunID:       res.OwnerRunID,
@@ -130,13 +128,13 @@ func ApplyExternalClaimWithOutbox(
 		Kind:       outbox.OpKindCreateRun,
 		Payload:    encodedPayload,
 	}
-	if err := outbox.ApplyStageIntent(ov, ov, intent); err != nil {
+	if err := outbox.ApplyStageIntent(ov, srcPartID, intent); err != nil {
 		return ClaimResult{}, outbox.Intent{}, err
 	}
 	if err := ov.Flush(); err != nil {
 		return ClaimResult{}, outbox.Intent{}, err
 	}
-	emitTrace(w, TraceEvent{
+	emitTrace(tx, TraceEvent{
 		Kind:            TraceExternalClaimWithOutbox,
 		Key:             k,
 		RunID:           runID,
@@ -153,6 +151,9 @@ func ApplyExternalClaimWithOutbox(
 
 // ApplyExternalCreateResolution atomically resolves an external CreateRun
 // outbox intent on P_idem (matching ResolveOutboxReply in IdemColocation.tla):
+//   - Verifies localPartID against the stored pending intent's SourcePartID
+//     (else outbox.ErrWrongPartition), and verifies OpKindCreateRun and
+//     (k, runID) match the stored payload before mutating state.
 //   - On OutcomeRejected: executes strict owner-CAS ApplyReleaseClaim (safe
 //     no-op if already tombstoned, expired, or re-claimed by another owner) AND
 //     outbox.ApplyResolution in the exact same atomic batch.
@@ -161,18 +162,28 @@ func ApplyExternalClaimWithOutbox(
 // Duplicate resolution calls for an already-resolved opID are idempotent no-ops
 // returning (false, currentRetiredThrough, nil).
 func ApplyExternalCreateResolution(
-	r outbox.PartitionReader,
-	w outbox.BatchWriter,
+	tx outbox.Txn,
+	localPartID partition.PartitionID,
 	destRunPartID partition.PartitionID,
-	opID partition.PartitionSeq,
+	key outbox.OpKey,
 	k Key,
 	runID ulid.ULID,
 	nowMS int64,
 	outcome outbox.Outcome,
 ) (released bool, retiredThrough partition.PartitionSeq, err error) {
-	if r == nil || w == nil {
-		return false, 0, fmt.Errorf("%w: nil reader or writer", ErrInvalidKey)
+	if tx == nil {
+		return false, 0, fmt.Errorf("%w: nil txn", ErrInvalidKey)
 	}
+	if !localPartID.Valid() || !destRunPartID.Valid() {
+		return false, 0, partition.ErrInvalidPartitionID
+	}
+	if !key.Valid() {
+		return false, 0, outbox.ErrInvalidOpKey
+	}
+	if key.SourcePartID != localPartID {
+		return false, 0, fmt.Errorf("%w: op source %d != local partition %d", outbox.ErrWrongPartition, key.SourcePartID, localPartID)
+	}
+	opID := key.SourceOpID
 	if err := k.Validate(); err != nil {
 		return false, 0, err
 	}
@@ -183,16 +194,20 @@ func ApplyExternalCreateResolution(
 		return false, 0, err
 	}
 
-	ov := outbox.NewOverlay(r, w)
+	ov := outbox.NewOverlay(tx, tx)
 	defer ov.Discard()
 
-	// Verify the stored pending intent (when still pending) matches OpKindCreateRun
-	// and (k, runID) before mutating either outbox or idempotency state.
+	// Verify the stored pending intent (when still pending) matches localPartID,
+	// OpKindCreateRun, and (k, runID) before mutating either outbox or
+	// idempotency state.
 	intent, foundPending, err := outbox.PendingIntent(ov, destRunPartID, opID)
 	if err != nil {
 		return false, 0, err
 	}
 	if foundPending {
+		if intent.Key.SourcePartID != localPartID {
+			return false, 0, fmt.Errorf("%w: pending intent source %d != local partition %d", outbox.ErrWrongPartition, intent.Key.SourcePartID, localPartID)
+		}
 		if intent.Kind != outbox.OpKindCreateRun {
 			return false, 0, fmt.Errorf("%w: pending intent op=%d has kind %d, want OpKindCreateRun", outbox.ErrInvalidIntent, opID, intent.Kind)
 		}
@@ -207,7 +222,7 @@ func ApplyExternalCreateResolution(
 
 	// Stage outbox resolution first so validation failures (e.g. unknown opID or
 	// destRunPartID mismatch) never mutate idempotency state.
-	retiredThrough, err = outbox.ApplyResolution(ov, ov, destRunPartID, opID, outcome)
+	retiredThrough, err = outbox.ApplyResolution(ov, localPartID, destRunPartID, key, outcome)
 	if err != nil {
 		return false, 0, err
 	}
@@ -216,7 +231,7 @@ func ApplyExternalCreateResolution(
 	}
 
 	if outcome.Code == outbox.OutcomeRejected {
-		relRes, rErr := applyReleaseClaimStaged(ov, ov, k, runID, nowMS)
+		relRes, rErr := applyReleaseClaimStaged(ov, k, runID, nowMS)
 		if rErr != nil {
 			return false, 0, rErr
 		}
@@ -226,7 +241,7 @@ func ApplyExternalCreateResolution(
 	if err := ov.Flush(); err != nil {
 		return false, 0, err
 	}
-	emitTrace(w, TraceEvent{
+	emitTrace(tx, TraceEvent{
 		Kind:           TraceExternalResolve,
 		Key:            k,
 		RunID:          runID,
@@ -246,7 +261,7 @@ func ApplyExternalCreateResolution(
 // OpKindEnqueue) using destPartSeq as SourceOpID.
 func RegisterExternalCreateHandler(
 	reg *outbox.DestRegistry,
-	onCreate func(ctx context.Context, r outbox.PartitionReader, w outbox.BatchWriter, destPartSeq partition.PartitionSeq, p ExternalCreatePayload) (outbox.Outcome, error),
+	onCreate func(ctx context.Context, tx outbox.Txn, destPartSeq partition.PartitionSeq, p ExternalCreatePayload) (outbox.Outcome, error),
 ) error {
 	if reg == nil {
 		return fmt.Errorf("%w: nil destination registry", outbox.ErrInvalidIntent)
@@ -256,8 +271,7 @@ func RegisterExternalCreateHandler(
 	}
 	return reg.Register(outbox.OpKindCreateRun, func(
 		ctx context.Context,
-		r outbox.PartitionReader,
-		w outbox.BatchWriter,
+		tx outbox.Txn,
 		destPartSeq partition.PartitionSeq,
 		intent outbox.Intent,
 	) (outbox.Outcome, error) {
@@ -265,6 +279,6 @@ func RegisterExternalCreateHandler(
 		if err != nil {
 			return outbox.Rejected(ReasonBadExternalCreatePayload), nil
 		}
-		return onCreate(ctx, r, w, destPartSeq, p)
+		return onCreate(ctx, tx, destPartSeq, p)
 	})
 }

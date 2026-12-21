@@ -45,21 +45,31 @@ func TestNoopEndToEndOnRealPebblePool(t *testing.T) {
 
 	// 1. Source commits OpKindNoop at PartitionSeq = 1 alongside a domain key.
 	require.NoError(t, srcHandle.Apply(func(w *pebblepool.PartitionWriter) error {
-		if err := w.Set([]byte{0x01, 'k'}, []byte("domain-val")); err != nil {
+		ov := outbox.NewOverlay(srcR, outbox.NewPebbleWriter(w))
+		defer ov.Discard()
+		if err := ov.Set([]byte{0x01, 'k'}, []byte("domain-val")); err != nil {
 			return err
 		}
-		return outbox.StageNoopIntent(srcR, outbox.NewPebbleWriter(w), srcPartID, 1, dstPartID, 0xCAFEBABE)
+		if err := outbox.StageNoopIntent(ov, srcPartID, 1, dstPartID, 0xCAFEBABE); err != nil {
+			return err
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: 1}, 1))
 
 	// 2. Source commits a malformed OpKindNoop payload at PartitionSeq = 2 to
 	// verify permanent rejection.
 	require.NoError(t, srcHandle.Apply(func(w *pebblepool.PartitionWriter) error {
-		return outbox.ApplyStageIntent(srcR, outbox.NewPebbleWriter(w), outbox.Intent{
+		ov := outbox.NewOverlay(srcR, outbox.NewPebbleWriter(w))
+		defer ov.Discard()
+		if err := outbox.ApplyStageIntent(ov, srcPartID, outbox.Intent{
 			Key:        outbox.OpKey{SourcePartID: srcPartID, SourceOpID: 2},
 			DestPartID: dstPartID,
 			Kind:       outbox.OpKindNoop,
 			Payload:    []byte("bad"),
-		})
+		}); err != nil {
+			return err
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: 2}, 2))
 
 	pending, err := outbox.PendingIntents(srcR, 10)
@@ -71,9 +81,14 @@ func TestNoopEndToEndOnRealPebblePool(t *testing.T) {
 	// 3. Deliver both intents to destination.
 	var res1, res2 outbox.DeliveryResult
 	require.NoError(t, dstHandle.Apply(func(w *pebblepool.PartitionWriter) error {
+		ov := outbox.NewOverlay(dstR, outbox.NewPebbleWriter(w))
+		defer ov.Discard()
 		var dErr error
-		res1, dErr = outbox.ApplyDelivery(ctx, dstPartID, 1, dstR, outbox.NewPebbleWriter(w), pending[0], reg)
-		return dErr
+		res1, dErr = outbox.ApplyDelivery(ctx, dstPartID, 1, ov, pending[0], reg)
+		if dErr != nil {
+			return dErr
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: 1}, 1))
 	require.Equal(t, outbox.DeliveryApplied, res1.Status)
 	require.Equal(t, outbox.OutcomeAccepted, res1.Outcome.Code)
@@ -82,9 +97,14 @@ func TestNoopEndToEndOnRealPebblePool(t *testing.T) {
 	require.Equal(t, uint64(0xCAFEBABE), gotPayload.Tag)
 
 	require.NoError(t, dstHandle.Apply(func(w *pebblepool.PartitionWriter) error {
+		ov := outbox.NewOverlay(dstR, outbox.NewPebbleWriter(w))
+		defer ov.Discard()
 		var dErr error
-		res2, dErr = outbox.ApplyDelivery(ctx, dstPartID, 2, dstR, outbox.NewPebbleWriter(w), pending[1], reg)
-		return dErr
+		res2, dErr = outbox.ApplyDelivery(ctx, dstPartID, 2, ov, pending[1], reg)
+		if dErr != nil {
+			return dErr
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: 2}, 2))
 	require.Equal(t, outbox.DeliveryApplied, res2.Status)
 	require.Equal(t, outbox.OutcomeRejected, res2.Outcome.Code)
@@ -93,9 +113,14 @@ func TestNoopEndToEndOnRealPebblePool(t *testing.T) {
 	// Duplicate delivery before retirement returns cached outcome.
 	var dupRes outbox.DeliveryResult
 	require.NoError(t, dstHandle.Apply(func(w *pebblepool.PartitionWriter) error {
+		ov := outbox.NewOverlay(dstR, outbox.NewPebbleWriter(w))
+		defer ov.Discard()
 		var dErr error
-		dupRes, dErr = outbox.ApplyDelivery(ctx, dstPartID, 3, dstR, outbox.NewPebbleWriter(w), pending[0], reg)
-		return dErr
+		dupRes, dErr = outbox.ApplyDelivery(ctx, dstPartID, 3, ov, pending[0], reg)
+		if dErr != nil {
+			return dErr
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: 2}, 2))
 	require.Equal(t, outbox.DeliveryCachedOutcome, dupRes.Status)
 	require.Equal(t, res1.Outcome, dupRes.Outcome)
@@ -103,16 +128,26 @@ func TestNoopEndToEndOnRealPebblePool(t *testing.T) {
 	// 4. Resolve both intents on source.
 	var retiredThrough partition.PartitionSeq
 	require.NoError(t, srcHandle.Apply(func(w *pebblepool.PartitionWriter) error {
+		ov := outbox.NewOverlay(srcR, outbox.NewPebbleWriter(w))
+		defer ov.Discard()
 		var rErr error
-		retiredThrough, rErr = outbox.ApplyResolution(srcR, outbox.NewPebbleWriter(w), dstPartID, 1, res1.Outcome)
-		return rErr
+		retiredThrough, rErr = outbox.ApplyResolution(ov, srcPartID, dstPartID, outbox.OpKey{SourcePartID: srcPartID, SourceOpID: 1}, res1.Outcome)
+		if rErr != nil {
+			return rErr
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: 3}, 3))
 	require.Equal(t, partition.PartitionSeq(1), retiredThrough)
 
 	require.NoError(t, srcHandle.Apply(func(w *pebblepool.PartitionWriter) error {
+		ov := outbox.NewOverlay(srcR, outbox.NewPebbleWriter(w))
+		defer ov.Discard()
 		var rErr error
-		retiredThrough, rErr = outbox.ApplyResolution(srcR, outbox.NewPebbleWriter(w), dstPartID, 2, res2.Outcome)
-		return rErr
+		retiredThrough, rErr = outbox.ApplyResolution(ov, srcPartID, dstPartID, outbox.OpKey{SourcePartID: srcPartID, SourceOpID: 2}, res2.Outcome)
+		if rErr != nil {
+			return rErr
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: 4}, 4))
 	require.Equal(t, partition.PartitionSeq(2), retiredThrough)
 
@@ -122,7 +157,12 @@ func TestNoopEndToEndOnRealPebblePool(t *testing.T) {
 
 	// 5. Retire on destination and verify sparse outcomes are pruned to 0.
 	require.NoError(t, dstHandle.Apply(func(w *pebblepool.PartitionWriter) error {
-		return outbox.ApplyRetire(dstR, outbox.NewPebbleWriter(w), dstPartID, dstPartID, srcPartID, retiredThrough)
+		ov := outbox.NewOverlay(dstR, outbox.NewPebbleWriter(w))
+		defer ov.Discard()
+		if err := outbox.ApplyRetire(ov, dstPartID, dstPartID, srcPartID, retiredThrough); err != nil {
+			return err
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: 3}, 3))
 
 	cnt, err := outbox.SparseOutcomeCount(dstR, srcPartID)
@@ -136,9 +176,14 @@ func TestNoopEndToEndOnRealPebblePool(t *testing.T) {
 	// 6. Delayed post-retire duplicate is suppressed in O(1) with DeliveryAlreadyRetired.
 	var lateRes outbox.DeliveryResult
 	require.NoError(t, dstHandle.Apply(func(w *pebblepool.PartitionWriter) error {
+		ov := outbox.NewOverlay(dstR, outbox.NewPebbleWriter(w))
+		defer ov.Discard()
 		var dErr error
-		lateRes, dErr = outbox.ApplyDelivery(ctx, dstPartID, 4, dstR, outbox.NewPebbleWriter(w), pending[0], reg)
-		return dErr
+		lateRes, dErr = outbox.ApplyDelivery(ctx, dstPartID, 4, ov, pending[0], reg)
+		if dErr != nil {
+			return dErr
+		}
+		return ov.Flush()
 	}, pebblepool.PartitionMeta{AppliedPartitionSeq: 3}, 3))
 	require.Equal(t, outbox.DeliveryAlreadyRetired, lateRes.Status)
 }
