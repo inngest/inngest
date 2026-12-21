@@ -1887,6 +1887,8 @@ func TestQueueCodecEnqueueBatchGoldenBytes(t *testing.T) {
 	wantReq = binary.LittleEndian.AppendUint32(wantReq, 0x01020304)
 	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0x1112131415161718)
 	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0x2122232425262728)
+	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0) // PartitionID
+	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0) // OwnershipEpoch
 	wantReq = binary.LittleEndian.AppendUint32(wantReq, 1) // Count
 	wantReq = append(wantReq, l1[:]...)
 	wantReq = append(wantReq, l2[:]...)
@@ -2050,6 +2052,8 @@ func TestQueueCodecEnqueueBatchCapsAndMalformed(t *testing.T) {
 		raw = binary.LittleEndian.AppendUint32(raw, hdr.ShardID)
 		raw = binary.LittleEndian.AppendUint64(raw, hdr.Epoch)
 		raw = binary.LittleEndian.AppendUint64(raw, hdr.TableVersion)
+		raw = binary.LittleEndian.AppendUint64(raw, uint64(hdr.PartitionID))
+		raw = binary.LittleEndian.AppendUint64(raw, uint64(hdr.OwnershipEpoch))
 		raw = binary.LittleEndian.AppendUint32(raw, count)
 		if _, err := DecodeQueueEnqueueBatchReq(raw); !errors.Is(err, ErrInvalidMessage) {
 			t.Fatalf("DecodeQueueEnqueueBatchReq(count=%d): got %v, want ErrInvalidMessage", count, err)
@@ -2081,6 +2085,8 @@ func TestQueueCodecEnqueueBatchCapsAndMalformed(t *testing.T) {
 		b = binary.LittleEndian.AppendUint32(b, hdr.ShardID)
 		b = binary.LittleEndian.AppendUint64(b, hdr.Epoch)
 		b = binary.LittleEndian.AppendUint64(b, hdr.TableVersion)
+		b = binary.LittleEndian.AppendUint64(b, uint64(hdr.PartitionID))
+		b = binary.LittleEndian.AppendUint64(b, uint64(hdr.OwnershipEpoch))
 		b = binary.LittleEndian.AppendUint32(b, 1) // count = 1
 		// PointerKey (84 bytes)
 		b = append(b, make([]byte, queuePointerKeyWireSize)...)

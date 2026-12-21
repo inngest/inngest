@@ -532,7 +532,7 @@ func (n *Node) appendLocalPrimaryQueueShards(dst []*mountedShard, filter map[uin
 	snap := *snapPtr
 	start := len(dst)
 	for sid, ms := range snap {
-		if ms == nil || ms.queue == nil || ms.replica == nil {
+		if ms == nil || (ms.queue == nil && ms.queueGroup == nil) || ms.replica == nil {
 			continue
 		}
 		if len(filter) > 0 {
@@ -540,7 +540,13 @@ func (n *Node) appendLocalPrimaryQueueShards(dst []*mountedShard, filter map[uin
 				continue
 			}
 		}
-		if ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.queue.IsFenced() {
+		if ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() {
+			continue
+		}
+		if ms.queue != nil && ms.queue.IsFenced() {
+			continue
+		}
+		if ms.queueGroup != nil && ms.queueGroup.IsFenced() {
 			continue
 		}
 		if ms.replica.CheckPrimaryWrite() != nil {
@@ -789,6 +795,30 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 			nowMS := n.clock.NowMS()
 			allCheckedCleanly := true
 			for _, ms := range primaries {
+				if ms.queueGroup != nil {
+					termBefore, termErr := ms.replica.CheckPrimaryReadTerm()
+					if termErr != nil {
+						allCheckedCleanly = false
+						continue
+					}
+					if _, cached, hit := ms.queueGroup.lookupClaimReplayAcrossActivePartitions(nonceKey, nowMS); hit {
+						if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+							allCheckedCleanly = false
+							continue
+						}
+						wireClaimed := cached
+						wireClaimed.Items = slices.Clone(cached.Items)
+						for i := range wireClaimed.Items {
+							wireClaimed.Items[i].LeaseToken = wireLeaseTokenFromQueueV2(ms.shardID, wireClaimed.Items[i].LeaseToken)
+						}
+						return encodeResp(stqueue.ClaimWorkNodeResp{
+							ShardID:           ms.shardID,
+							Resp:              wireClaimed,
+							PrimaryShardCount: primaryCount,
+						}, ms, nil)
+					}
+					continue
+				}
 				if replay := ms.queue.ClaimWorkReplay(); replay != nil {
 					termBefore, termErr := ms.replica.CheckPrimaryReadTerm()
 					if termErr != nil {
@@ -965,6 +995,9 @@ func (n *Node) tryClaimWorkNodeShard(
 	hasNonce bool,
 	nonceKey queueengine.ClaimWorkNonceKey,
 ) (claimed stqueue.ClaimWorkResp, ok bool, nextWakeMS int64, immediateRetry bool, overloadErr error, fatalErr error) {
+	if ms.queueGroup != nil {
+		return n.tryClaimWorkNodeQueueGroup(ctx, ms, cwReq, hasNonce, nonceKey)
+	}
 	// a parked caller can miss recovery if the only ready pointer
 	// was already due when another caller took the probe.
 	if rep := ms.replica.Replicator(); rep.claimBackpressured() {

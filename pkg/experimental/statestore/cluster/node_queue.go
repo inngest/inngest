@@ -17,6 +17,7 @@ import (
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -133,7 +134,7 @@ func (c NodeConfig) validateQueueConfig() error {
 		return fmt.Errorf("cluster: NodeConfig.QueueColdRunEvictBatchSize must be >= 0 (got %d): %w",
 			c.QueueColdRunEvictBatchSize, statestore.ErrInvalidArg)
 	}
-	return nil
+	return c.validateQueueV2Config()
 }
 
 func (c NodeConfig) withQueueDefaults() NodeConfig {
@@ -155,7 +156,7 @@ func (c NodeConfig) withQueueDefaults() NodeConfig {
 	if c.ClaimWorkLimit == 0 {
 		c.ClaimWorkLimit = DefaultClaimWorkLimit
 	}
-	return c
+	return c.withQueueV2Defaults()
 }
 
 // QueueShard returns the mounted *QueueShard for a queue shard, or nil if not
@@ -186,12 +187,13 @@ func (n *Node) usesPebbleQueue() bool {
 
 func (n *Node) validatePebbleQueueShardMount(sr ShardRow, targetKVCount, targetQueueCount int) error {
 	kvDBs := n.effectiveKVPoolDBCount(targetKVCount)
+	queueDBs := n.effectiveQueuePoolDBCount(targetQueueCount)
 	if err := ValidateSharedPebbleCacheBudget(
 		n.cfg.KVCacheBytes,
 		n.cfg.KVMinBlockCacheBytes,
 		kvDBs,
 		int64(n.cfg.KVMemTableBytes),
-		targetQueueCount,
+		queueDBs,
 		int64(n.cfg.QueueColdIndexMemTableBytes),
 	); err != nil {
 		return fmt.Errorf("cluster: mount queue shard %d: %w", sr.ShardID, err)
@@ -200,6 +202,9 @@ func (n *Node) validatePebbleQueueShardMount(sr ShardRow, targetKVCount, targetQ
 }
 
 func (n *Node) mountQueueShard(sr ShardRow, coldFS sys.FileStore, ms *mountedShard, repCfg *ReplicaConfig, skipBudgetCheck bool) error {
+	if n.cfg.QueueV2 {
+		return n.mountQueueGroup(sr, coldFS, ms, repCfg, skipBudgetCheck)
+	}
 	useMemColdIdx := !n.usesPebbleQueue()
 	if !useMemColdIdx && !skipBudgetCheck {
 		kvCount, queueCount := n.mountedPebbleCounts()
@@ -425,6 +430,7 @@ func isIgnorableQueueLoopErr(err error) bool {
 	return errors.Is(err, engine.ErrFenced) ||
 		errors.Is(err, stqueue.ErrFenced) ||
 		errors.Is(err, ErrNotPrimary) ||
+		errors.Is(err, queuev2.ErrNotPrimary) ||
 		errors.Is(err, engine.ErrEngineClosed) ||
 		errors.Is(err, stqueue.ErrClosed) ||
 		errors.Is(err, coldqueue.ErrStoreClosed) ||
@@ -490,7 +496,7 @@ func (n *Node) takeDirtyQueueShards(ds *shard.DirtySet) []*mountedShard {
 		}
 		shards := make([]*mountedShard, 0, len(n.replicas))
 		for _, ms := range n.replicas {
-			if ms.queue != nil {
+			if ms.queue != nil || ms.queueGroup != nil {
 				shards = append(shards, ms)
 			}
 		}
@@ -509,7 +515,7 @@ func (n *Node) takeDirtyQueueShards(ds *shard.DirtySet) []*mountedShard {
 	}
 	shards := make([]*mountedShard, 0, len(ids))
 	for _, id := range ids {
-		if ms := n.replicas[id]; ms != nil && ms.queue != nil {
+		if ms := n.replicas[id]; ms != nil && (ms.queue != nil || ms.queueGroup != nil) {
 			shards = append(shards, ms)
 		}
 	}
@@ -537,6 +543,10 @@ func (n *Node) runQueueLeaderPass(ctx context.Context) {
 				defer func() { <-sem }()
 			case <-ctx.Done():
 				n.queueLeaderDirty.MarkDirty(ms.shardID)
+				return
+			}
+			if ms.queueGroup != nil {
+				n.runQueueGroupLeaderTick(ctx, ms)
 				return
 			}
 			if ms.queue == nil || ms.queue.UnhealthyError() != nil {
@@ -691,7 +701,11 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 			n.queueMaintDirty.MarkDirty(ms.shardID)
 			continue
 		}
-		if ms.queue == nil || ms.queue.NeedsCatchup() || ms.queue.UnhealthyError() != nil {
+		if ms.queueGroup != nil {
+			if ms.queueGroup.NeedsCatchup() || ms.queueGroup.UnhealthyError() != nil {
+				continue
+			}
+		} else if ms.queue == nil || ms.queue.NeedsCatchup() || ms.queue.UnhealthyError() != nil {
 			continue
 		}
 		wg.Add(1)
@@ -702,6 +716,10 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 				defer func() { <-sem }()
 			case <-ctx.Done():
 				n.queueMaintDirty.MarkDirty(ms.shardID)
+				return
+			}
+			if ms.queueGroup != nil {
+				n.runQueueGroupMaintTick(ctx, ms)
 				return
 			}
 			if ms.queue == nil || ms.queue.NeedsCatchup() || ms.queue.UnhealthyError() != nil {
@@ -856,6 +874,9 @@ func (s *QueueShard) withMutation(ctx context.Context, fn func(context.Context, 
 }
 
 func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload []byte, poolResp bool) (uint8, []byte, clientRPCOutcome, error) {
+	if n.cfg.QueueV2 && msgID != MsgQueueClaimWorkNode {
+		return n.dispatchQueueGroupClientRPC(ctx, msgID, payload, poolResp)
+	}
 	var zero16 [16]byte
 	switch msgID {
 	case MsgQueueEnqueue:

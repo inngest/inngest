@@ -64,11 +64,13 @@ const (
 	DefaultReclaimInterval = 5 * time.Second
 
 	// MinNumDBs and MaxNumDBs bound the number of Pebble DBs per Pool.
-	// DefaultKVNumDBs is the recommended multi-DB fan-out for ClassKV pools to
-	// avoid single-DB commitPipeline and L0 stalls under high concurrency.
-	MinNumDBs       = 1
-	MaxNumDBs       = 8
-	DefaultKVNumDBs = 4
+	// DefaultKVNumDBs and DefaultQueueNumDBs are the recommended multi-DB
+	// fan-outs for ClassKV and ClassQueue pools to avoid single-DB
+	// commitPipeline and L0 stalls under high concurrency.
+	MinNumDBs          = 1
+	MaxNumDBs          = 8
+	DefaultKVNumDBs    = 4
+	DefaultQueueNumDBs = 4
 
 	dataBlockBytes  = 32 << 10
 	indexBlockBytes = 256 << 10

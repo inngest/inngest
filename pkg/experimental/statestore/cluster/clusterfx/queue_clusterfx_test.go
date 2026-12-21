@@ -661,3 +661,218 @@ func TestClusterFXQueueBootstrapAndBulkHandlers(t *testing.T) {
 		require.Zero(t, val, "gauge %s should be 0 after stop", gaugeName)
 	}
 }
+
+func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
+	t.Run("validates QueuePartitionCount and all 9 Queue v2 config fields", func(t *testing.T) {
+		base := func() Config {
+			return Config{
+				NodeID:              "qv2-cfg",
+				BindAddr:            "127.0.0.1:0",
+				RaftAddr:            "127.0.0.1:0",
+				DataDir:             t.TempDir(),
+				QueueShardCount:     2,
+				QueuePartitionCount: 4,
+				ReplicationFactor:   1,
+				BootstrapExpect:     1,
+				KeyTTL:              time.Hour,
+				Tuning: TuningConfig{
+					QueueV2:                     true,
+					QueuePebblePoolDBs:          2,
+					QueueDirectColdLeadMS:       60_000,
+					QueueMaxSegmentsPerSST:      64,
+					QueueMaxSSTDueSpanMS:        30_000,
+					QueueColdLogSegmentBytes:    64 << 10,
+					QueueColdLogSealIdleAge:     10 * time.Second,
+					QueueReadPoolMaxBytes:       8 << 20,
+					QueueReadPoolMaxTenantBytes: 2 << 20,
+				},
+			}
+		}
+		require.NoError(t, base().Validate())
+
+		c := base()
+		c.QueuePartitionCount = 1 // < QueueShardCount (2)
+		require.ErrorContains(t, c.Validate(), "QueuePartitionCount")
+
+		c = base()
+		c.Tuning.QueueMaxSSTDueSpanMS = -1
+		require.ErrorContains(t, c.Validate(), "QueueMaxSSTDueSpanMS")
+
+		c = base()
+		c.Tuning.QueueColdLogSegmentBytes = 123 // not page-aligned
+		require.ErrorContains(t, c.Validate(), "QueueColdLogSegmentBytes")
+
+		c = base()
+		c.Tuning.QueueColdLogSealIdleAge = -time.Second
+		require.ErrorContains(t, c.Validate(), "QueueColdLogSealIdleAge")
+
+		c = base()
+		c.Tuning.QueueReadPoolMaxTenantBytes = c.Tuning.QueueReadPoolMaxBytes + (4 << 10)
+		require.ErrorContains(t, c.Validate(), "QueueReadPoolMaxTenantBytes")
+	})
+
+	t.Run("3NodeQueueV2ClusterE2EAndPrometheusMetrics", func(t *testing.T) {
+		nodeIDs := []string{"qv2-1", "qv2-2", "qv2-3"}
+		azs := []string{"az-a", "az-b", "az-c"}
+		rpcAddrs := make([]string, len(nodeIDs))
+		raftAddrs := make([]string, len(nodeIDs))
+		peers := make([]PeerConfig, len(nodeIDs))
+		for i, id := range nodeIDs {
+			rpcAddrs[i] = reserveTCPAddr(t)
+			raftAddrs[i] = reserveTCPAddr(t)
+			peers[i] = PeerConfig{
+				ID:       id,
+				RaftAddr: raftAddrs[i],
+				Addr:     rpcAddrs[i],
+				AZ:       azs[i],
+				Voter:    true,
+			}
+		}
+
+		stores := make([]*Store, len(nodeIDs))
+		for i, id := range nodeIDs {
+			cfg := Config{
+				NodeID:              id,
+				AZ:                  azs[i],
+				ShardKinds:          cluster.NewShardKindSet(cluster.ShardKindQueue),
+				BindAddr:            rpcAddrs[i],
+				AdvertiseAddr:       rpcAddrs[i],
+				RaftAddr:            raftAddrs[i],
+				HTTPAddr:            "127.0.0.1:0",
+				DataDir:             t.TempDir(),
+				Peers:               peers,
+				QueueShardCount:     2,
+				QueuePartitionCount: 4,
+				ReplicationFactor:   3,
+				BootstrapExpect:     3,
+				KeyTTL:              24 * time.Hour,
+				Security: SecurityConfig{
+					LoopbackOnly: true,
+				},
+				Observability: ObservabilityConfig{
+					Metrics:         MetricsPrometheus,
+					MetricsInterval: time.Hour,
+				},
+				Admission: AdmissionConfig{
+					DisableDiskAdmission: true,
+				},
+				Tuning: TuningConfig{
+					QueueV2:                     true,
+					QueueUseMemColdIndex:        true,
+					QueueUseMemCold:             true,
+					QueuePebblePoolDBs:          2,
+					QueueDirectColdLeadMS:       60_000,
+					QueueMaxSegmentsPerSST:      64,
+					QueueMaxSSTDueSpanMS:        30_000,
+					QueueColdLogSegmentBytes:    64 << 10,
+					QueueColdLogSealIdleAge:     5 * time.Second,
+					QueueReadPoolMaxBytes:       8 << 20,
+					QueueReadPoolMaxTenantBytes: 2 << 20,
+					ReportInterval:              50 * time.Millisecond,
+					StepInterval:                100 * time.Millisecond,
+					DrainTimeout:                5 * time.Second,
+					TuneRaft:                    fastTestRaft,
+				},
+				Logger: logger.VoidLogger(),
+			}
+			s, err := New(cfg)
+			require.NoError(t, err)
+			stores[i] = s
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		t.Cleanup(func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stopCancel()
+			for _, s := range stores {
+				s.CutDrain()
+				_ = s.Stop(stopCtx)
+			}
+		})
+
+		for _, s := range stores {
+			require.NoError(t, s.Start(ctx))
+		}
+		for _, s := range stores {
+			require.NoError(t, s.WaitReady(ctx), "node %s not ready", s.NodeID())
+		}
+
+		clTr := stores[0].ClientTransport()
+		defer func() { _ = clTr.Close() }()
+		client, err := cluster.NewClient(cluster.ClientConfig{
+			Transport: clTr,
+			Seeds:     rpcAddrs,
+		})
+		require.NoError(t, err)
+
+		tbl, err := client.RefreshTable(ctx)
+		require.NoError(t, err)
+		require.Len(t, tbl.QueueShardIDs, 2)
+		require.Len(t, tbl.Partitions, 4, "QueuePartitionCount=4 must initialize 4 logical Queue partitions")
+
+		var scope1, acct1, grp1 [16]byte
+		scope1[15] = 0x11
+		acct1[15] = 0x22
+		grp1[15] = 0x33
+		ptr := stqueue.PointerKey{
+			Scope:     stqueue.ScopePath{L1: acct1, L4: scope1},
+			BucketVer: 1,
+			BucketID:  1,
+		}
+		nowMS := time.Now().UnixMilli()
+		enq, err := client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("cfx-qv2-hot-1"),
+			GroupID: grp1,
+			AtMS:    nowMS - 10,
+			Payload: []byte("cfx-qv2-payload"),
+		})
+		require.NoError(t, err)
+
+		cb, err := client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
+			Pointer:     ptr,
+			MaxItems:    4,
+			LeaseTTLMS:  10_000,
+			Provisional: true,
+			ClientID:    "cfx-qv2-worker",
+		})
+		require.NoError(t, err)
+		require.Len(t, cb.Items, 1)
+		require.Equal(t, enq.ItemIDHash, cb.Items[0].ItemIDHash)
+
+		_, err = client.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+			ItemIDHash: cb.Items[0].ItemIDHash,
+			LeaseToken: cb.Items[0].LeaseToken,
+			LeaseTTLMS: 10_000,
+			ClientID:   "cfx-qv2-worker",
+		})
+		require.NoError(t, err)
+		require.NoError(t, client.QueueAckLease(ctx, stqueue.AckLeaseReq{
+			ItemIDHash: cb.Items[0].ItemIDHash,
+			LeaseToken: cb.Items[0].LeaseToken,
+			ClientID:   "cfx-qv2-worker",
+		}))
+
+		// Flush metrics and verify Queue v2 Prometheus families are exported.
+		stores[0].FlushMetrics(ctx)
+		for _, gaugeName := range []string{
+			"inngest_statestore_queue_v2_arena_live_bytes",
+			"inngest_statestore_queue_v2_arena_granted_bytes",
+			"inngest_statestore_queue_v2_arena_headroom_bytes",
+			"inngest_statestore_queue_coldlog_disk_bytes",
+			"inngest_statestore_queue_coldlog_live_bytes",
+			"inngest_statestore_queue_coldlog_garbage_bytes",
+			"inngest_statestore_queue_coldlog_halted",
+			"inngest_statestore_queue_read_pool_in_use_bytes",
+			"inngest_statestore_queue_pending_delta_entries",
+		} {
+			_, ok := gaugeValue(t, gaugeName, nil)
+			require.True(t, ok, "expected Queue v2 metric %s", gaugeName)
+		}
+		_, okActive := gaugeValue(t, "inngest_statestore_queue_coldlog_segments", map[string]string{"state": "active"})
+		require.True(t, okActive, "expected active coldlog segment gauge")
+		_, okSealed := gaugeValue(t, "inngest_statestore_queue_coldlog_segments", map[string]string{"state": "sealed"})
+		require.True(t, okSealed, "expected sealed coldlog segment gauge")
+	})
+}

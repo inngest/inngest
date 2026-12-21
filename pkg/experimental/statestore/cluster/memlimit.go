@@ -585,6 +585,13 @@ type NodeMemoryBudgetConfig struct {
 	KVUsesMemEngine       bool
 	QueueUsesMemColdIndex bool
 
+	// QueueV2 indicates that Queue shards run the Queue v2 Go-heap Arena +
+	// coldlog/coldstore stack (no off-heap mmap queue arena or finalize slab
+	// pool). When true, NodeQueueArenaBudgetBytes is accounted inside Go heap
+	// (so GOMEMLIMIT is not double-penalized by subtracting a Go-heap arena as
+	// off-heap memory) while still sizing ElasticArenaBudget.TotalBytes.
+	QueueV2 bool
+
 	// UnknownReplicaCounts indicates that this node is joining an existing
 	// cluster without known shard/replica counts. When true, node-level Run
 	// arena, Queue arena, and Queue finalize budgets reserve their full default
@@ -602,6 +609,7 @@ type NodeMemoryPlan struct {
 	GoHeapReservedBytes   int64
 	RecommendedGoMemLimit int64
 	stackReserveBytes     int64
+	QueueV2               bool
 
 	// Effective node-wide budgets after deriving defaults. All five budgets
 	// govern dynamic per-shard cap rebalancing when shards mount or unmount.
@@ -879,13 +887,14 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 		}
 	}
 
-	// Derive Queue finalize pool budget (5% of node RAM when QueueReplicas > 0;
-	// capped at QueueReplicas * DefaultQueueFinalizePoolPerShardBytes when
-	// replica counts are known so the reservation matches actual allocation,
-	// and kept at full 5% when UnknownReplicaCounts is set).
-	autoQueueFinalize := cfg.QueueFinalizePoolMaxBytes == 0 && cfg.QueueReplicas > 0
+	// Derive Queue finalize pool budget (5% of node RAM when QueueReplicas > 0
+	// in legacy Queue v1; Queue v2 stores finalize jobs in its Go-heap arena and
+	// does not allocate an off-heap finalize mmap pool).
+	autoQueueFinalize := !cfg.QueueV2 && cfg.QueueFinalizePoolMaxBytes == 0 && cfg.QueueReplicas > 0
 	queueFinalizePool := cfg.QueueFinalizePoolMaxBytes
-	if autoQueueFinalize {
+	if cfg.QueueV2 {
+		queueFinalizePool = 0
+	} else if autoQueueFinalize {
 		if cfg.UnknownReplicaCounts {
 			if nodeTotal > 0 {
 				queueFinalizePool = percentOf(nodeTotal, ratios.QueueFinalizePercent)
@@ -1001,15 +1010,17 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 				return NodeMemoryPlan{}, fmt.Errorf("cluster: off-heap memory budget overflow: %w", statestore.ErrInvalidArg)
 			}
 		}
-		if autoQueueArena {
-			autoTotal, ok = addCheckedInt64(autoTotal, nodeQueueArena)
-			if !ok {
-				return NodeMemoryPlan{}, fmt.Errorf("cluster: auto off-heap budget overflow: %w", statestore.ErrInvalidArg)
-			}
-		} else {
-			fixedOffHeap, ok = addCheckedInt64(fixedOffHeap, nodeQueueArena)
-			if !ok {
-				return NodeMemoryPlan{}, fmt.Errorf("cluster: off-heap memory budget overflow: %w", statestore.ErrInvalidArg)
+		if !cfg.QueueV2 {
+			if autoQueueArena {
+				autoTotal, ok = addCheckedInt64(autoTotal, nodeQueueArena)
+				if !ok {
+					return NodeMemoryPlan{}, fmt.Errorf("cluster: auto off-heap budget overflow: %w", statestore.ErrInvalidArg)
+				}
+			} else {
+				fixedOffHeap, ok = addCheckedInt64(fixedOffHeap, nodeQueueArena)
+				if !ok {
+					return NodeMemoryPlan{}, fmt.Errorf("cluster: off-heap memory budget overflow: %w", statestore.ErrInvalidArg)
+				}
 			}
 		}
 		if autoQueueFinalize {
@@ -1037,22 +1048,59 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 		if autoTotal > 0 {
 			maxOffHeap := percentOf(nodeTotal, maxOffHeapReservePercent)
 			maxTotal := percentOf(nodeTotal, maxTotalReservePercent)
-			minAvailForGo := max(MinGoMemLimitBytes, ceilPercentInverse(goHeap, goMemLimitHeadroomPercent))
+			goHeapForScale := goHeap
+			if cfg.QueueV2 && !autoQueueArena {
+				goHeapForScale, ok = addCheckedInt64(goHeapForScale, nodeQueueArena)
+				if !ok {
+					return NodeMemoryPlan{}, fmt.Errorf("cluster: go-heap memory budget overflow: %w", statestore.ErrInvalidArg)
+				}
+			}
+			minAvailForGo := max(MinGoMemLimitBytes, ceilPercentInverse(goHeapForScale, goMemLimitHeadroomPercent))
 			availForAuto := min(
 				maxOffHeap-fixedOffHeap,
-				min(maxTotal-fixedOffHeap-goHeap, nodeTotal-fixedOffHeap-minAvailForGo),
+				min(maxTotal-fixedOffHeap-goHeapForScale, nodeTotal-fixedOffHeap-minAvailForGo),
 			)
 			if availForAuto > 0 && autoTotal > availForAuto {
 				if autoRunArena {
 					nodeRunArena = scaleRatioInt64(nodeRunArena, availForAuto, autoTotal)
 				}
-				if autoQueueArena {
+				if !cfg.QueueV2 && autoQueueArena {
 					nodeQueueArena = scaleRatioInt64(nodeQueueArena, availForAuto, autoTotal)
 				}
 				if autoQueueFinalize {
 					queueFinalizePool = scaleRatioInt64(queueFinalizePool, availForAuto, autoTotal)
 				}
 			}
+		}
+
+		// In Queue v2, the elastic arena allocates Go-heap slabs, so scale an
+		// auto-derived Queue v2 arena budget only against remaining Go-heap
+		// headroom rather than penalizing off-heap limits.
+		if cfg.QueueV2 && autoQueueArena {
+			offHeapSoFar, ok := sumCheckedInt64(nodeRunArena, cfg.RunIndexBudgetBytes, queueFinalizePool)
+			if !ok {
+				return NodeMemoryPlan{}, fmt.Errorf("cluster: off-heap memory budget overflow: %w", statestore.ErrInvalidArg)
+			}
+			if pebbleOffHeap {
+				offHeapSoFar, ok = addCheckedInt64(offHeapSoFar, pebbleCaches)
+				if !ok {
+					return NodeMemoryPlan{}, fmt.Errorf("cluster: off-heap memory budget overflow with pebble caches: %w", statestore.ErrInvalidArg)
+				}
+			}
+			maxTotal := percentOf(nodeTotal, maxTotalReservePercent)
+			availForGo := nodeTotal - offHeapSoFar
+			recGoLimit := min(availForGo, max(MinGoMemLimitBytes, percentOf(availForGo, goMemLimitHeadroomPercent)))
+			maxGoForArena := min(maxTotal-offHeapSoFar, recGoLimit) - goHeap
+			if maxGoForArena > 0 && nodeQueueArena > maxGoForArena {
+				nodeQueueArena = maxGoForArena
+			}
+		}
+	}
+
+	if cfg.QueueV2 {
+		goHeap, ok = addCheckedInt64(goHeap, nodeQueueArena)
+		if !ok {
+			return NodeMemoryPlan{}, fmt.Errorf("cluster: go-heap memory budget overflow with queue v2 arena: %w", statestore.ErrInvalidArg)
 		}
 	}
 
@@ -1076,12 +1124,14 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 					perShardQueue, nodeQueueArena, perShardMaxQueueArena, cfg.QueueReplicas, MinPerShardQueueArenaBytes, statestore.ErrInvalidArg,
 				)
 			}
-			perShardFin := min(DefaultQueueFinalizePoolPerShardBytes, queueFinalizePool/int64(cfg.QueueReplicas))
-			if perShardFin < MinPerShardQueueFinalizePoolBytes {
-				return NodeMemoryPlan{}, fmt.Errorf(
-					"cluster: per-shard queue finalize pool budget %d bytes (queueFinalizePool=%d, queueReplicas=%d) is below minimum %d bytes: %w",
-					perShardFin, queueFinalizePool, cfg.QueueReplicas, MinPerShardQueueFinalizePoolBytes, statestore.ErrInvalidArg,
-				)
+			if !cfg.QueueV2 {
+				perShardFin := min(DefaultQueueFinalizePoolPerShardBytes, queueFinalizePool/int64(cfg.QueueReplicas))
+				if perShardFin < MinPerShardQueueFinalizePoolBytes {
+					return NodeMemoryPlan{}, fmt.Errorf(
+						"cluster: per-shard queue finalize pool budget %d bytes (queueFinalizePool=%d, queueReplicas=%d) is below minimum %d bytes: %w",
+						perShardFin, queueFinalizePool, cfg.QueueReplicas, MinPerShardQueueFinalizePoolBytes, statestore.ErrInvalidArg,
+					)
+				}
 			}
 		}
 		if totalShards > 0 {
@@ -1100,7 +1150,11 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 		}
 	}
 
-	offHeap, ok := sumCheckedInt64(nodeRunArena, cfg.RunIndexBudgetBytes, nodeQueueArena, queueFinalizePool)
+	offHeapQueueArena := nodeQueueArena
+	if cfg.QueueV2 {
+		offHeapQueueArena = 0
+	}
+	offHeap, ok := sumCheckedInt64(nodeRunArena, cfg.RunIndexBudgetBytes, offHeapQueueArena, queueFinalizePool)
 	if !ok {
 		return NodeMemoryPlan{}, fmt.Errorf("cluster: off-heap memory budget overflow: %w", statestore.ErrInvalidArg)
 	}
@@ -1163,6 +1217,7 @@ func planNodeMemoryBudget(cfg NodeMemoryBudgetConfig, pebbleOffHeap bool) (NodeM
 		GoHeapReservedBytes:            goHeap,
 		RecommendedGoMemLimit:          recommendedGoMemLimit,
 		stackReserveBytes:              goroutineReserve,
+		QueueV2:                        cfg.QueueV2,
 		NodeRunArenaBudgetBytes:        nodeRunArena,
 		NodeQueueArenaBudgetBytes:      nodeQueueArena,
 		NodeQueueFinalizeBudgetBytes:   queueFinalizePool,

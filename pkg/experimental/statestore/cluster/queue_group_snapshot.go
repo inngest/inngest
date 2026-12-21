@@ -642,125 +642,164 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 			}
 			p.mu.RUnlock()
 
-			ckptInfo, err := p.qv2.Checkpoint(ctx)
-			if err != nil {
-				return err
-			}
-			if _, err := p.coldLog.SealAll(); err != nil {
-				return err
-			}
-			if _, err := g.flushDBContext(ctx); err != nil {
-				return err
-			}
-
 			var (
+				ckptData    []byte
 				pebbleBytes uint64
 				pebbleCount uint64
-				snapSeq     = ckptInfo.CheckpointSeq
-				liveSegSet  = make(map[uint64]struct{})
+				snapSeq     partition.PartitionSeq
+				movePin     *coldlog.MovePin
 			)
-			recordLiveSeg := func(k, v []byte) {
-				if len(k) > 0 && k[0] == coldstore.FamilyExactItem {
-					if ev, derr := coldstore.DecodeExactItemVal(v); derr == nil && ev.Ref.SegmentID != 0 {
-						liveSegSet[ev.Ref.SegmentID] = struct{}{}
-					}
-				}
-			}
-
-			if p.pebbleHandle != nil {
-				snap, err := p.pebbleHandle.NewSnapshot()
-				if err != nil {
-					return err
-				}
-				meta, err := snap.ReadMeta()
-				if err != nil {
-					_ = snap.Close()
-					return err
-				}
-				if partition.PartitionSeq(meta.AppliedPartitionSeq) > snapSeq {
-					snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
-				}
-				it, err := snap.NewIter(nil, nil)
-				if err != nil {
-					_ = snap.Close()
-					return err
-				}
-				for ok := it.First(); ok; ok = it.Next() {
-					v, verr := it.ValueAndErr()
-					if verr != nil {
-						_ = it.Close()
-						_ = snap.Close()
-						return verr
-					}
-					lk := it.LogicalKey()
-					recordLiveSeg(lk, v)
-					pebbleBytes += uint64(len(lk) + len(v))
-					pebbleCount++
-				}
-				ierr := it.Error()
-				cerr := it.Close()
-				if ierr != nil {
-					_ = snap.Close()
-					return ierr
-				}
-				if cerr != nil {
-					_ = snap.Close()
-					return cerr
-				}
-				s.pebbleSnap = snap
-			} else if p.memHandle != nil {
-				snap, err := p.memHandle.NewSnapshot()
-				if err != nil {
-					return err
-				}
-				meta, err := snap.ReadMeta()
-				if err != nil {
-					_ = snap.Close()
-					return err
-				}
-				if partition.PartitionSeq(meta.AppliedPartitionSeq) > snapSeq {
-					snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
-				}
-				it, err := snap.NewIter(nil, nil)
-				if err != nil {
-					_ = snap.Close()
-					return err
-				}
-				for ok := it.First(); ok; ok = it.Next() {
-					lk := it.LogicalKey()
-					v := it.Value()
-					recordLiveSeg(lk, v)
-					pebbleBytes += uint64(len(lk) + len(v))
-					pebbleCount++
-				}
-				if cerr := it.Close(); cerr != nil {
-					_ = snap.Close()
-					return cerr
-				}
-				s.memSnap = snap
-			} else {
-				return ErrPartNotFound
-			}
-
-			// Pin only live-referenced sealed segments via BeginMovePin so dead
-			// orphan segments are not transferred and coldstore.Open on the
-			// destination never spuriously recycles transferred segments.
-			liveSegIDs := make([]uint64, 0, len(liveSegSet))
-			for sid := range liveSegSet {
-				liveSegIDs = append(liveSegIDs, sid)
-			}
-			slices.Sort(liveSegIDs)
-
-			movePin, err := p.coldLog.BeginMovePin(liveSegIDs)
-			if err != nil {
-				return err
-			}
 			keepMovePin := false
 			defer func() {
 				if !keepMovePin && movePin != nil {
 					movePin.Release()
 				}
 			}()
+
+			// Serialize the snapshot cut against per-partition RunColdGC and
+			// FlushColdPendingSST, and hold a temporary coldlog SnapshotPin from
+			// SealAll through BeginMovePin so no sealed segment can be relocated
+			// or recycled between NewSnapshot and BeginMovePin.
+			if err := func() error {
+				p.gcMu.Lock()
+				defer p.gcMu.Unlock()
+
+				if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
+					return ErrPartNotFound
+				}
+				ckptInfo, err := p.qv2.Checkpoint(ctx)
+				if err != nil {
+					return g.observeColdErr(err)
+				}
+				ckptData, err = readQueuePartCheckpointData(p, ckptInfo)
+				if err != nil {
+					return g.observeColdErr(err)
+				}
+				if p.coldStore != nil {
+					if _, err := p.coldStore.FlushPendingSST(ctx); err != nil {
+						return g.observeColdErr(err)
+					}
+				}
+				if _, err := p.coldLog.SealAll(); err != nil {
+					return g.observeColdErr(err)
+				}
+				coldPin, err := p.coldLog.BeginPinSnapshot()
+				if err != nil {
+					return g.observeColdErr(err)
+				}
+				defer func() {
+					if coldPin != nil {
+						coldPin.Release()
+					}
+				}()
+				if _, err := g.flushDBContext(ctx); err != nil {
+					return err
+				}
+
+				snapSeq = ckptInfo.CheckpointSeq
+				liveSegSet := make(map[uint64]struct{})
+				recordLiveSeg := func(k, v []byte) {
+					if len(k) > 0 && k[0] == coldstore.FamilyExactItem {
+						if ev, derr := coldstore.DecodeExactItemVal(v); derr == nil && ev.Ref.SegmentID != 0 {
+							liveSegSet[ev.Ref.SegmentID] = struct{}{}
+						}
+					}
+				}
+
+				if p.pebbleHandle != nil {
+					snap, err := p.pebbleHandle.NewSnapshot()
+					if err != nil {
+						return err
+					}
+					meta, err := snap.ReadMeta()
+					if err != nil {
+						_ = snap.Close()
+						return err
+					}
+					if partition.PartitionSeq(meta.AppliedPartitionSeq) > snapSeq {
+						snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
+					}
+					it, err := snap.NewIter(nil, nil)
+					if err != nil {
+						_ = snap.Close()
+						return err
+					}
+					for ok := it.First(); ok; ok = it.Next() {
+						v, verr := it.ValueAndErr()
+						if verr != nil {
+							_ = it.Close()
+							_ = snap.Close()
+							return verr
+						}
+						lk := it.LogicalKey()
+						recordLiveSeg(lk, v)
+						pebbleBytes += uint64(len(lk) + len(v))
+						pebbleCount++
+					}
+					ierr := it.Error()
+					cerr := it.Close()
+					if ierr != nil {
+						_ = snap.Close()
+						return ierr
+					}
+					if cerr != nil {
+						_ = snap.Close()
+						return cerr
+					}
+					s.pebbleSnap = snap
+				} else if p.memHandle != nil {
+					snap, err := p.memHandle.NewSnapshot()
+					if err != nil {
+						return err
+					}
+					meta, err := snap.ReadMeta()
+					if err != nil {
+						_ = snap.Close()
+						return err
+					}
+					if partition.PartitionSeq(meta.AppliedPartitionSeq) > snapSeq {
+						snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
+					}
+					it, err := snap.NewIter(nil, nil)
+					if err != nil {
+						_ = snap.Close()
+						return err
+					}
+					for ok := it.First(); ok; ok = it.Next() {
+						lk := it.LogicalKey()
+						v := it.Value()
+						recordLiveSeg(lk, v)
+						pebbleBytes += uint64(len(lk) + len(v))
+						pebbleCount++
+					}
+					if cerr := it.Close(); cerr != nil {
+						_ = snap.Close()
+						return cerr
+					}
+					s.memSnap = snap
+				} else {
+					return ErrPartNotFound
+				}
+
+				// Pin only live-referenced sealed segments that are currently present
+				// in coldlog so dead orphan segments and stale canceled 0x7B/0x79
+				// references to already-recycled segments never fail BeginMovePin.
+				liveSegIDs := make([]uint64, 0, len(liveSegSet))
+				for sid := range liveSegSet {
+					if info, ok := p.coldLog.SegmentInfo(sid); ok && info.Sealed {
+						liveSegIDs = append(liveSegIDs, sid)
+					}
+				}
+				slices.Sort(liveSegIDs)
+
+				movePin, err = p.coldLog.BeginMovePin(liveSegIDs)
+				if err != nil {
+					return g.observeColdErr(err)
+				}
+				return nil
+			}(); err != nil {
+				return err
+			}
 
 			pinManifest := movePin.Manifest()
 			segs := make([]qPartSnapSegMeta, len(pinManifest))
@@ -779,13 +818,13 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 			s.snapSeq = snapSeq
 			s.coldLog = p.coldLog
 			s.movePin = movePin
-			s.ckptData = ckptInfo.Data
+			s.ckptData = ckptData
 			s.manifest = qPartSnapManifest{
 				PartitionID:      req.PartitionID,
 				Epoch:            localEpoch,
 				SnapSeq:          snapSeq,
-				CheckpointLen:    uint64(len(ckptInfo.Data)),
-				CheckpointCRC32C: crc32.Checksum(ckptInfo.Data, kvSnapCRC32Table),
+				CheckpointLen:    uint64(len(ckptData)),
+				CheckpointCRC32C: crc32.Checksum(ckptData, kvSnapCRC32Table),
 				PebbleEntryCount: pebbleCount,
 				PebbleExportLen:  pebbleBytes,
 				Segments:         segs,
@@ -2047,9 +2086,17 @@ func (g *QueueGroup) swapStagedPartColdLogFS(partID partition.PartitionID, snapI
 			}
 			return err
 		}
-		if dirFD, derr := os.Open(g.cfg.ColdLogDir); derr == nil {
-			_ = dirFD.Sync()
-			_ = dirFD.Close()
+		dirFD, derr := os.Open(g.cfg.ColdLogDir)
+		if derr != nil {
+			return derr
+		}
+		syncErr := dirFD.Sync()
+		closeErr := dirFD.Close()
+		if syncErr != nil {
+			return syncErr
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 		if hadOld {
 			_ = os.RemoveAll(oldDir)
@@ -2705,46 +2752,78 @@ func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, [
 			if p.qv2 == nil || p.coldLog == nil {
 				continue
 			}
-			ckptInfo, err := p.qv2.Checkpoint(ctx)
-			if err != nil {
-				return err
-			}
-			if _, err := p.coldLog.SealAll(); err != nil {
-				return err
-			}
-			// Acquire coldlog SnapshotPin before ExportPartition so no sealed
-			// segment referenced by the exported Pebble snapshot can be recycled
-			// between ExportPartition and BeginPinSnapshot.
-			coldPin, err := p.coldLog.BeginPinSnapshot()
-			if err != nil {
-				return err
-			}
-			coldPins = append(coldPins, coldPin)
-			pinnedColdLogs = append(pinnedColdLogs, p.coldLog)
+			var (
+				ckptData  []byte
+				coldPin   *coldlog.SnapshotPin
+				streamBuf []byte
+				meta      pebblepool.PartitionMeta
+				skipPart  bool
+			)
+			if err := func() error {
+				p.gcMu.Lock()
+				defer p.gcMu.Unlock()
 
-			var streamBuf []byte
-			var meta pebblepool.PartitionMeta
-			if p.pebbleHandle != nil {
-				meta, err = pebblepool.ExportPartition(ctx, p.pebbleHandle, func(k, v []byte) error {
-					streamBuf = appendKVStreamEntry(streamBuf, k, v)
+				if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
+					skipPart = true
 					return nil
-				})
-			} else if p.memHandle != nil {
-				meta, err = pebblepool.ExportMemPartition(ctx, p.memHandle, func(k, v []byte) error {
-					streamBuf = appendKVStreamEntry(streamBuf, k, v)
+				}
+				ckptInfo, err := p.qv2.Checkpoint(ctx)
+				if err != nil {
+					return g.observeColdErr(err)
+				}
+				ckptData, err = readQueuePartCheckpointData(p, ckptInfo)
+				if err != nil {
+					return g.observeColdErr(err)
+				}
+				if p.coldStore != nil {
+					if _, err := p.coldStore.FlushPendingSST(ctx); err != nil {
+						return g.observeColdErr(err)
+					}
+				}
+				if _, err := p.coldLog.SealAll(); err != nil {
+					return g.observeColdErr(err)
+				}
+				// Acquire coldlog SnapshotPin before ExportPartition under gcMu so no
+				// sealed segment referenced by the exported Pebble snapshot can be
+				// relocated or recycled between SealAll and ExportPartition.
+				coldPin, err = p.coldLog.BeginPinSnapshot()
+				if err != nil {
+					return g.observeColdErr(err)
+				}
+				coldPins = append(coldPins, coldPin)
+				pinnedColdLogs = append(pinnedColdLogs, p.coldLog)
+
+				if p.pebbleHandle != nil {
+					meta, err = pebblepool.ExportPartition(ctx, p.pebbleHandle, func(k, v []byte) error {
+						streamBuf = appendKVStreamEntry(streamBuf, k, v)
+						return nil
+					})
+				} else if p.memHandle != nil {
+					meta, err = pebblepool.ExportMemPartition(ctx, p.memHandle, func(k, v []byte) error {
+						streamBuf = appendKVStreamEntry(streamBuf, k, v)
+						return nil
+					})
+				} else {
+					skipPart = true
 					return nil
-				})
-			} else {
-				continue
-			}
-			if errors.Is(err, pebblepool.ErrPartitionDeleted) {
-				continue
-			}
-			if err != nil {
-				g.rt.RecordReadError(err)
+				}
+				if errors.Is(err, pebblepool.ErrPartitionDeleted) {
+					skipPart = true
+					return nil
+				}
+				if err != nil {
+					g.rt.RecordReadError(err)
+					return err
+				}
+				if meta.State == pebblepool.StateDeleted {
+					skipPart = true
+					return nil
+				}
+				return nil
+			}(); err != nil {
 				return err
 			}
-			if meta.State == pebblepool.StateDeleted {
+			if skipPart {
 				continue
 			}
 
@@ -2796,7 +2875,7 @@ func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, [
 				streamBuf = []byte{}
 			}
 			fileBlobs[kvName] = streamBuf
-			fileBlobs[ckptName] = ckptInfo.Data
+			fileBlobs[ckptName] = ckptData
 
 			manifest.Parts = append(manifest.Parts, qGroupSnapPartRecord{
 				PartID:        p.partID,
@@ -3637,4 +3716,52 @@ func (g *QueueGroup) removeMemGroupSnap() error {
 		}
 	}
 	return g.metaFS.SyncDir()
+}
+
+// readQueuePartCheckpointData returns the serialized v2 checkpoint payload for
+// snapshot transfer. When qv2.Checkpoint took its clean-skip path because the
+// on-disk checkpoint file is already current, ckptInfo.Data is empty and the
+// durable length-prefixed checkpoint bytes are read back from p.partFS.
+func readQueuePartCheckpointData(p *queueGroupPartition, ckptInfo queuev2.CheckpointInfo) ([]byte, error) {
+	if len(ckptInfo.Data) > 0 || p.partFS == nil {
+		return ckptInfo.Data, nil
+	}
+	f, err := p.partFS.Open(queuev2.DefaultCheckpointFile)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	sz, err := f.Size()
+	if err != nil {
+		return nil, err
+	}
+	if sz < 4 {
+		return nil, fmt.Errorf("%w: truncated checkpoint file size=%d", queuev2.ErrCorruptCheckpoint, sz)
+	}
+	readLen := ((int(sz) + coldlog.PageSize - 1) / coldlog.PageSize) * coldlog.PageSize
+	buf := make([]byte, readLen)
+	var off int64
+	for off < sz {
+		n, rerr := f.Pread(buf[off:], off)
+		off += int64(n)
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return nil, rerr
+		}
+		if n == 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+	}
+	if off < sz {
+		return nil, io.ErrUnexpectedEOF
+	}
+	dataLen := int(binary.BigEndian.Uint32(buf[0:4]))
+	if dataLen < 0 || 4+dataLen > int(sz) {
+		return nil, fmt.Errorf("%w: invalid checkpoint length %d (file size %d)", queuev2.ErrCorruptCheckpoint, dataLen, sz)
+	}
+	out := make([]byte, dataLen)
+	copy(out, buf[4:4+dataLen])
+	return out, nil
 }

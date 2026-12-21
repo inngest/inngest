@@ -207,6 +207,29 @@ type ShardDebug struct {
 	QueueColdReads     *coldqueue.InspectionStats   `json:"queue_cold_reads,omitempty"`
 	QueueDefrag        *queueengine.ColdDefragStats `json:"queue_defrag,omitempty"`
 	QueueColdGate      *QueueColdGateDebug          `json:"queue_cold_gate,omitempty"`
+	QueueV2            *QueueV2Debug                `json:"queue_v2,omitempty"`
+}
+
+// QueueV2Debug reports live Queue v2 storage, GC, read, and apply health stats
+// for one mounted QueueGroup replica.
+type QueueV2Debug struct {
+	ArenaLiveBytes           int64  `json:"arena_live_bytes"`
+	ColdLogDiskBytes         uint64 `json:"coldlog_disk_bytes"`
+	ColdLogLiveBytes         uint64 `json:"coldlog_live_bytes"`
+	ColdLogGarbageBytes      uint64 `json:"coldlog_garbage_bytes"`
+	ColdLogActiveSegments    int64  `json:"coldlog_active_segments"`
+	ColdLogSealedSegments    int64  `json:"coldlog_sealed_segments"`
+	ColdLogRecycledTotal     uint64 `json:"coldlog_recycled_total"`
+	ColdLogRelocatedTotal    uint64 `json:"coldlog_relocated_total"`
+	ColdLogHalted            bool   `json:"coldlog_halted,omitempty"`
+	ColdLogHaltErr           string `json:"coldlog_halt_err,omitempty"`
+	ColdReadsTotal           uint64 `json:"cold_reads_total"`
+	ColdReadBytesTotal       uint64 `json:"cold_read_bytes_total"`
+	SSTIngestsTotal          uint64 `json:"sst_ingests_total"`
+	SSTWriteStallsTotal      uint64 `json:"sst_write_stalls_total"`
+	FollowerColdPayloadReads uint64 `json:"follower_cold_payload_reads"`
+	FollowerExactIndexProbes uint64 `json:"follower_exact_index_probes"`
+	ApplyErrorsTotal         uint64 `json:"apply_errors_total"`
 }
 
 // QueueColdGateDebug reports the use of coldGateMu in one queue shard and the
@@ -263,8 +286,10 @@ func (n *Node) Status() NodeStatus {
 	n.mu.RLock()
 	closed := n.closed
 	var kvPool *pebblepool.Pool
+	var queuePool *pebblepool.Pool
 	if !closed {
 		kvPool = n.kvPool
+		queuePool = n.queuePool
 	}
 	replicas := make([]*mountedShard, 0, len(n.replicas))
 	for _, ms := range n.replicas {
@@ -334,6 +359,20 @@ func (n *Node) Status() NodeStatus {
 			}
 		}
 	}
+	var seenQueueDBs map[*pebblepool.DB]struct{}
+	if !closed && queuePool != nil {
+		dbs := queuePool.DBs()
+		seenQueueDBs = make(map[*pebblepool.DB]struct{}, len(dbs))
+		for _, db := range dbs {
+			if db == nil {
+				continue
+			}
+			if _, ok := seenQueueDBs[db]; !ok {
+				seenQueueDBs[db] = struct{}{}
+				pebbleCompact.add(pebblePoolDBCompactionStats(db))
+			}
+		}
+	}
 	for _, ms := range replicas {
 		kind := ms.kind.String()
 		isPrimary := false
@@ -372,6 +411,17 @@ func (n *Node) Status() NodeStatus {
 			if ms.queue != nil {
 				if cs, ok := queuePebbleCompactionStats(ms.queue); ok {
 					pebbleCompact.add(cs)
+				}
+			}
+			if ms.queueGroup != nil {
+				if db := ms.queueGroup.PebbleDB(); db != nil {
+					if seenQueueDBs == nil {
+						seenQueueDBs = make(map[*pebblepool.DB]struct{})
+					}
+					if _, ok := seenQueueDBs[db]; !ok {
+						seenQueueDBs[db] = struct{}{}
+						pebbleCompact.add(pebblePoolDBCompactionStats(db))
+					}
 				}
 			}
 			runOver, queueOver := mountedShardArenaOverLimitBytes(ms)
@@ -655,6 +705,39 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 			sd.QueueColdReads = &reads
 			sd.QueueDefrag = &defrag
 			sd.QueueColdGate = newQueueColdGateDebug(tbl.ColdGateStats())
+		}
+	}
+	if ms.queueGroup != nil {
+		sd.QueueOverlayBytes = ms.queueGroup.OverlayBytes()
+		sd.QueueOverlayBudget = ms.queueGroup.OverlayBudget()
+		vm := ms.queueGroup.V2MetricsSnapshot()
+		sd.HotSlabBytes = vm.ArenaLiveBytes
+		sd.ColdBlocks = vm.ColdLogActiveSegments + vm.ColdLogSealedSegments
+		sd.ColdLiveBytes = int64(vm.ColdLogLiveBytes)
+		sd.ColdNonliveBytes = int64(vm.ColdLogGarbageBytes)
+		sd.ColdHalted = vm.ColdLogHalted
+		sd.ColdHaltErr = vm.ColdLogHaltErr
+		sd.QueueV2 = &QueueV2Debug{
+			ArenaLiveBytes:           vm.ArenaLiveBytes,
+			ColdLogDiskBytes:         vm.ColdLogDiskBytes,
+			ColdLogLiveBytes:         vm.ColdLogLiveBytes,
+			ColdLogGarbageBytes:      vm.ColdLogGarbageBytes,
+			ColdLogActiveSegments:    vm.ColdLogActiveSegments,
+			ColdLogSealedSegments:    vm.ColdLogSealedSegments,
+			ColdLogRecycledTotal:     vm.ColdLogRecycledTotal,
+			ColdLogRelocatedTotal:    vm.ColdLogRelocatedTotal,
+			ColdLogHalted:            vm.ColdLogHalted,
+			ColdLogHaltErr:           vm.ColdLogHaltErr,
+			ColdReadsTotal:           vm.ColdReadsTotal,
+			ColdReadBytesTotal:       vm.ColdReadBytesTotal,
+			SSTIngestsTotal:          vm.SSTIngestsTotal,
+			SSTWriteStallsTotal:      vm.SSTWriteStallsTotal,
+			FollowerColdPayloadReads: vm.FollowerColdPayloadReads,
+			FollowerExactIndexProbes: vm.FollowerExactIndexProbes,
+			ApplyErrorsTotal:         vm.ApplyErrorsTotal,
+		}
+		if w := n.shardWAL(ms.shardID); w != nil {
+			sd.CommittedLSN = max(sd.CommittedLSN, w.CommittedLSN(ms.shardID))
 		}
 	}
 

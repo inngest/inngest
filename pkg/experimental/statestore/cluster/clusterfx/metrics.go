@@ -92,6 +92,7 @@ func (s *Store) flushMetrics(ctx context.Context, open bool) {
 		node.FlushMetrics(ctx, open)
 	}
 	s.flushQueueMetrics(ctx, open)
+	s.flushQueueV2Metrics(ctx, open)
 	s.flushQueueRunTrackerMetrics(ctx, open)
 	s.flushQueueColdGateMetrics(ctx, open)
 	if rc := s.raftCoordPtr.Load(); rc != nil {
@@ -101,14 +102,15 @@ func (s *Store) flushMetrics(ctx context.Context, open bool) {
 
 func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 	var (
-		claimWorkActive        int64
-		claimWorkRejectedDelta int64
-		overlayBytes           int64
-		overlayBudgetBytes     int64
-		maxApplyLagLSN         uint64
-		maxPersistLagLSN       uint64
-		maxCheckpointLagLSN    uint64
-		unhealthyShards        int64
+		claimWorkActive            int64
+		claimWorkRejectedDelta     int64
+		overlayBytes               int64
+		overlayBudgetBytes         int64
+		maxApplyLagLSN             uint64
+		maxPersistLagLSN           uint64
+		maxCheckpointLagLSN        uint64
+		maxWALReclaimLagLSN        uint64
+		unhealthyShards            int64
 		finalizeRearmsDelta        int64
 		finalizeReservedBytes      int64
 		finalizePoolAllocatedBytes int64
@@ -133,6 +135,38 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 				for _, sid := range tbl.QueueShardIDs {
 					qs := node.QueueShard(sid)
 					if qs == nil {
+						qg := node.QueueGroup(sid)
+						if qg == nil || !open {
+							continue
+						}
+						overlayBytes += qg.OverlayBytes()
+						overlayBudgetBytes += qg.OverlayBudget()
+						committed := qg.CommittedLSN()
+						applied := qg.AppliedLSN()
+						if committed > applied {
+							if lag := committed - applied; lag > maxApplyLagLSN {
+								maxApplyLagLSN = lag
+							}
+						}
+						persisted := qg.PersistedCommitLSN()
+						if committed > persisted {
+							if lag := committed - persisted; lag > maxPersistLagLSN {
+								maxPersistLagLSN = lag
+							}
+						}
+						durable := qg.DurableLSN()
+						ckpt := qg.LastCheckpointLSN()
+						if durable > ckpt {
+							if lag := durable - ckpt; lag > maxCheckpointLagLSN {
+								maxCheckpointLagLSN = lag
+							}
+						}
+						if lag := qg.WALReclaimLag(max(durable, committed, applied)); lag > maxWALReclaimLagLSN {
+							maxWALReclaimLagLSN = lag
+						}
+						if qg.UnhealthyError() != nil {
+							unhealthyShards++
+						}
 						continue
 					}
 					// every replica applies the same finalize records.  only the
@@ -240,6 +274,11 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_queue_checkpoint_lag_lsn",
 		Description: "Maximum durable-minus-checkpoint LSN lag across mounted queue shards",
+	})
+	metrics.RecordGaugeMetric(ctx, int64(maxWALReclaimLagLSN), metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_wal_reclaim_lag_lsn",
+		Description: "Maximum WAL reclaim lag in GroupLSNs across mounted Queue v2 groups",
 	})
 	metrics.RecordGaugeMetric(ctx, unhealthyShards, metrics.GaugeOpt{
 		PkgName:     metricsPkgName,
@@ -671,4 +710,258 @@ func queueColdGateGauges(samples map[uint32]queueColdGateSample) (queueengine.Co
 		}
 	}
 	return out, epochLag
+}
+
+type queueV2GroupCounterSample struct {
+	qg                       *cluster.QueueGroup
+	recycledTotal            uint64
+	relocatedTotal           uint64
+	coldReadsTotal           uint64
+	coldReadBytesTotal       uint64
+	sstIngestsTotal          uint64
+	sstWriteStallsTotal      uint64
+	followerColdPayloadReads uint64
+	followerExactIndexProbes uint64
+	applyErrorsTotal         uint64
+}
+
+type queueV2MetricsState struct {
+	arenaRejectsTotal uint64
+	readPoolWaits     int64
+	byGroup           map[uint32]queueV2GroupCounterSample
+}
+
+func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
+	var (
+		arenaLiveBytes     int64
+		arenaGrantedBytes  int64
+		arenaHeadroomBytes int64
+		arenaRejectsDelta  int64
+
+		coldDiskBytes      int64
+		coldLiveBytes      int64
+		coldGarbageBytes   int64
+		coldActiveSegments int64
+		coldSealedSegments int64
+		coldHaltedGroups   int64
+		pendingDelta       int64
+
+		readPoolInUseBytes int64
+		readPoolWaitsDelta int64
+
+		recycledDelta            int64
+		relocatedDelta           int64
+		coldReadsDelta           int64
+		coldReadBytesDelta       int64
+		sstIngestsDelta          int64
+		sstWriteStallsDelta      int64
+		followerColdReadsDelta   int64
+		followerExactProbesDelta int64
+		applyErrorsDelta         int64
+	)
+
+	if node := s.nodePtr.Load(); node != nil {
+		if ab := node.QueueArenaBudget(); ab != nil {
+			st := ab.Stats()
+			if open {
+				arenaLiveBytes = st.UsedGeneralBytes + st.UsedHeadroomBytes
+				arenaGrantedBytes = st.GrantedGeneralBytes
+				arenaHeadroomBytes = st.FreeHeadroomBytes
+			}
+			rejects := st.BorrowMisses + st.HeadroomMisses
+			s.metricsMu.Lock()
+			if rejects >= s.lastQueueV2.arenaRejectsTotal {
+				arenaRejectsDelta = int64(rejects - s.lastQueueV2.arenaRejectsTotal)
+			}
+			s.lastQueueV2.arenaRejectsTotal = rejects
+			s.metricsMu.Unlock()
+		}
+		if rp := node.QueueReadBufferPool(); rp != nil {
+			if open {
+				readPoolInUseBytes = rp.InUseBytes()
+			}
+			waits := rp.Waits()
+			s.metricsMu.Lock()
+			if waits >= s.lastQueueV2.readPoolWaits {
+				readPoolWaitsDelta = waits - s.lastQueueV2.readPoolWaits
+			}
+			s.lastQueueV2.readPoolWaits = waits
+			s.metricsMu.Unlock()
+		}
+
+		if s.coord != nil {
+			if tbl := s.coord.Table(); tbl != nil {
+				samples := make(map[uint32]queueV2GroupCounterSample, len(tbl.QueueShardIDs))
+				for _, sid := range tbl.QueueShardIDs {
+					qg := node.QueueGroup(sid)
+					if qg == nil {
+						continue
+					}
+					vm := qg.V2MetricsSnapshot()
+					samples[sid] = queueV2GroupCounterSample{
+						qg:                       qg,
+						recycledTotal:            vm.ColdLogRecycledTotal,
+						relocatedTotal:           vm.ColdLogRelocatedTotal,
+						coldReadsTotal:           vm.ColdReadsTotal,
+						coldReadBytesTotal:       vm.ColdReadBytesTotal,
+						sstIngestsTotal:          vm.SSTIngestsTotal,
+						sstWriteStallsTotal:      vm.SSTWriteStallsTotal,
+						followerColdPayloadReads: vm.FollowerColdPayloadReads,
+						followerExactIndexProbes: vm.FollowerExactIndexProbes,
+						applyErrorsTotal:         vm.ApplyErrorsTotal,
+					}
+					if !open {
+						continue
+					}
+					coldDiskBytes += int64(vm.ColdLogDiskBytes)
+					coldLiveBytes += int64(vm.ColdLogLiveBytes)
+					coldGarbageBytes += int64(vm.ColdLogGarbageBytes)
+					coldActiveSegments += vm.ColdLogActiveSegments
+					coldSealedSegments += vm.ColdLogSealedSegments
+					if vm.ColdLogHalted {
+						coldHaltedGroups++
+					}
+					pendingDelta += vm.PendingDeltaEntries
+				}
+
+				deltaU64 := func(cur, prev uint64) int64 {
+					if cur >= prev {
+						return int64(cur - prev)
+					}
+					return int64(cur)
+				}
+				s.metricsMu.Lock()
+				for sid, cur := range samples {
+					var base queueV2GroupCounterSample
+					if prev, ok := s.lastQueueV2.byGroup[sid]; ok && prev.qg == cur.qg {
+						base = prev
+					}
+					recycledDelta += deltaU64(cur.recycledTotal, base.recycledTotal)
+					relocatedDelta += deltaU64(cur.relocatedTotal, base.relocatedTotal)
+					coldReadsDelta += deltaU64(cur.coldReadsTotal, base.coldReadsTotal)
+					coldReadBytesDelta += deltaU64(cur.coldReadBytesTotal, base.coldReadBytesTotal)
+					sstIngestsDelta += deltaU64(cur.sstIngestsTotal, base.sstIngestsTotal)
+					sstWriteStallsDelta += deltaU64(cur.sstWriteStallsTotal, base.sstWriteStallsTotal)
+					followerColdReadsDelta += deltaU64(cur.followerColdPayloadReads, base.followerColdPayloadReads)
+					followerExactProbesDelta += deltaU64(cur.followerExactIndexProbes, base.followerExactIndexProbes)
+					applyErrorsDelta += deltaU64(cur.applyErrorsTotal, base.applyErrorsTotal)
+				}
+				s.lastQueueV2.byGroup = samples
+				s.metricsMu.Unlock()
+			}
+		}
+	}
+
+	metrics.RecordGaugeMetric(ctx, arenaLiveBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_v2_arena_live_bytes",
+		Description: "Live bytes currently allocated across Queue v2 hot arenas on this node",
+	})
+	metrics.RecordGaugeMetric(ctx, arenaGrantedBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_v2_arena_granted_bytes",
+		Description: "Total general-pool bytes granted to Queue v2 arenas on this node",
+	})
+	metrics.RecordGaugeMetric(ctx, arenaHeadroomBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_v2_arena_headroom_bytes",
+		Description: "Available reserved headroom bytes in the Queue v2 ElasticArenaBudget",
+	})
+	metrics.RecordCounterMetric(ctx, arenaRejectsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_v2_arena_rejects_total",
+		Description: "Total Queue v2 ElasticArenaBudget borrow and headroom rejections on this node",
+	})
+	metrics.RecordGaugeMetric(ctx, coldDiskBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_coldlog_disk_bytes",
+		Description: "Total on-disk coldlog segment bytes across mounted Queue v2 groups",
+	})
+	metrics.RecordGaugeMetric(ctx, coldLiveBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_coldlog_live_bytes",
+		Description: "Total live payload bytes across mounted Queue v2 coldlog segments",
+	})
+	metrics.RecordGaugeMetric(ctx, coldGarbageBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_coldlog_garbage_bytes",
+		Description: "Total dead/reclaimable bytes across mounted Queue v2 coldlog segments",
+	})
+	metrics.RecordGaugeMetric(ctx, coldActiveSegments, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_coldlog_segments",
+		Description: "Current Queue v2 coldlog segment count by state",
+		Tags:        map[string]any{"state": "active"},
+	})
+	metrics.RecordGaugeMetric(ctx, coldSealedSegments, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_coldlog_segments",
+		Description: "Current Queue v2 coldlog segment count by state",
+		Tags:        map[string]any{"state": "sealed"},
+	})
+	metrics.RecordCounterMetric(ctx, recycledDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_coldlog_recycled_total",
+		Description: "Total Queue v2 coldlog segments physically recycled by online GC",
+	})
+	metrics.RecordCounterMetric(ctx, relocatedDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_coldlog_relocated_total",
+		Description: "Total Queue v2 coldlog segments relocated by online compaction",
+	})
+	metrics.RecordGaugeMetric(ctx, coldHaltedGroups, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_coldlog_halted",
+		Description: "Number of mounted Queue v2 groups with a halted coldlog store",
+	})
+	metrics.RecordCounterMetric(ctx, coldReadsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_cold_reads_total",
+		Description: "Total coldlog segment read operations across mounted Queue v2 groups",
+	})
+	metrics.RecordCounterMetric(ctx, coldReadBytesDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_cold_read_bytes_total",
+		Description: "Total coldlog segment bytes read across mounted Queue v2 groups",
+	})
+	metrics.RecordGaugeMetric(ctx, readPoolInUseBytes, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_read_pool_in_use_bytes",
+		Description: "Current bytes leased from the node-wide Queue v2 coldlog ReadBufferPool",
+	})
+	metrics.RecordCounterMetric(ctx, readPoolWaitsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_read_pool_waits_total",
+		Description: "Total credit wait events in the node-wide Queue v2 coldlog ReadBufferPool",
+	})
+	metrics.RecordCounterMetric(ctx, sstIngestsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_sst_ingests_total",
+		Description: "Total bulk SST ingests completed by Queue v2 coldstores",
+	})
+	metrics.RecordCounterMetric(ctx, sstWriteStallsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_sst_write_stalls_total",
+		Description: "Total write stalls encountered during Queue v2 coldstore SST flushes",
+	})
+	metrics.RecordGaugeMetric(ctx, pendingDelta, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_pending_delta_entries",
+		Description: "Current pending delta entries buffered ahead of bulk SST ingest across Queue v2 groups",
+	})
+	metrics.RecordCounterMetric(ctx, followerColdReadsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_follower_cold_payload_reads_total",
+		Description: "Total follower cold payload reads across Queue v2 groups (invariant: must remain 0)",
+	})
+	metrics.RecordCounterMetric(ctx, followerExactProbesDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_follower_exact_index_probes_total",
+		Description: "Total follower exact-index probes across Queue v2 groups (invariant: must remain 0)",
+	})
+	metrics.RecordCounterMetric(ctx, applyErrorsDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_apply_errors_total",
+		Description: "Total fatal WAL apply errors across mounted Queue v2 groups",
+	})
 }

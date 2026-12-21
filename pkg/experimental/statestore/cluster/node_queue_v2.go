@@ -1,0 +1,3616 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+)
+
+const (
+	// DefaultQueueDirectColdLeadMS is the default far-future scheduling lead
+	// time (60s) above which Queue v2 routes newly enqueued items directly into
+	// cold storage with zero hot arena bytes allocated.
+	DefaultQueueDirectColdLeadMS int64 = 60_000
+	// DefaultQueueMaxSegmentsPerSST is the default sealed coldlog segment fan-in
+	// threshold triggering a coldstore SST flush.
+	DefaultQueueMaxSegmentsPerSST int = 64
+	// DefaultQueueMaxSSTDueSpanMS is the default due-timestamp span (30s)
+	// triggering a coldstore SST flush.
+	DefaultQueueMaxSSTDueSpanMS int64 = 30_000
+	// DefaultQueueColdLogSegmentBytes is the default target size for sealed
+	// Queue v2 coldlog segments (4 MiB).
+	DefaultQueueColdLogSegmentBytes int64 = 4 << 20
+	// DefaultQueueColdLogSealIdleAge is the default idle age before periodic
+	// maintenance seals an active non-empty coldlog segment (30s).
+	DefaultQueueColdLogSealIdleAge = 30 * time.Second
+	// DefaultQueueReadPoolMaxBytes is the default node-wide read-buffer credit
+	// cap shared across all mounted Queue v2 partitions (64 MiB).
+	DefaultQueueReadPoolMaxBytes int64 = 64 << 20
+	// DefaultQueueReadPoolMaxTenantBytes is the default per-tenant read-buffer
+	// credit cap inside the shared Queue v2 ReadBufferPool (16 MiB).
+	DefaultQueueReadPoolMaxTenantBytes int64 = 16 << 20
+	// DefaultQueueV2NodeArenaBudgetBytes is the bounded default node-wide Queue
+	// v2 ElasticArenaBudget (256 MiB) used when a Node is opened directly with
+	// QueueV2: true without clusterfx memory planning or explicit arena sizing.
+	DefaultQueueV2NodeArenaBudgetBytes int64 = 256 << 20
+)
+
+// ValidateQueueV2Config validates all Queue v2 configuration fields on NodeConfig.
+func (c NodeConfig) ValidateQueueV2Config() error {
+	return c.validateQueueV2Config()
+}
+
+func (c NodeConfig) validateQueueV2Config() error {
+	if c.QueuePebblePoolDBs < 0 || c.QueuePebblePoolDBs > pebblepool.MaxNumDBs {
+		return fmt.Errorf("cluster: NodeConfig.QueuePebblePoolDBs must be in [0, %d] (got %d): %w",
+			pebblepool.MaxNumDBs, c.QueuePebblePoolDBs, statestore.ErrInvalidArg)
+	}
+	if c.QueueDirectColdLeadMS < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueDirectColdLeadMS must be >= 0 (got %d): %w",
+			c.QueueDirectColdLeadMS, statestore.ErrInvalidArg)
+	}
+	if c.QueueMaxSegmentsPerSST < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueMaxSegmentsPerSST must be >= 0 (got %d): %w",
+			c.QueueMaxSegmentsPerSST, statestore.ErrInvalidArg)
+	}
+	if c.QueueMaxSSTDueSpanMS < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueMaxSSTDueSpanMS must be >= 0 (got %d): %w",
+			c.QueueMaxSSTDueSpanMS, statestore.ErrInvalidArg)
+	}
+	if c.QueueColdLogSegmentBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueColdLogSegmentBytes must be >= 0 (got %d): %w",
+			c.QueueColdLogSegmentBytes, statestore.ErrInvalidArg)
+	}
+	if c.QueueColdLogSegmentBytes > 0 {
+		minSeg := int64(coldlog.HeaderSize + coldlog.FooterSize)
+		if c.QueueColdLogSegmentBytes < minSeg || c.QueueColdLogSegmentBytes%coldlog.PageSize != 0 {
+			return fmt.Errorf("cluster: NodeConfig.QueueColdLogSegmentBytes (%d) must be a multiple of %d and at least %d: %w",
+				c.QueueColdLogSegmentBytes, coldlog.PageSize, minSeg, statestore.ErrInvalidArg)
+		}
+	}
+	if c.QueueColdLogSealIdleAge < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueColdLogSealIdleAge must be >= 0 (got %v): %w",
+			c.QueueColdLogSealIdleAge, statestore.ErrInvalidArg)
+	}
+	if c.QueueReadPoolMaxBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueReadPoolMaxBytes must be >= 0 (got %d): %w",
+			c.QueueReadPoolMaxBytes, statestore.ErrInvalidArg)
+	}
+	if c.QueueReadPoolMaxBytes > 0 && (c.QueueReadPoolMaxBytes < coldlog.PageSize || c.QueueReadPoolMaxBytes%coldlog.PageSize != 0) {
+		return fmt.Errorf("cluster: NodeConfig.QueueReadPoolMaxBytes (%d) must be a positive multiple of %d: %w",
+			c.QueueReadPoolMaxBytes, coldlog.PageSize, statestore.ErrInvalidArg)
+	}
+	if c.QueueReadPoolMaxTenantBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueReadPoolMaxTenantBytes must be >= 0 (got %d): %w",
+			c.QueueReadPoolMaxTenantBytes, statestore.ErrInvalidArg)
+	}
+	if c.QueueReadPoolMaxTenantBytes > 0 && (c.QueueReadPoolMaxTenantBytes < coldlog.PageSize || c.QueueReadPoolMaxTenantBytes%coldlog.PageSize != 0) {
+		return fmt.Errorf("cluster: NodeConfig.QueueReadPoolMaxTenantBytes (%d) must be 0 or a positive multiple of %d: %w",
+			c.QueueReadPoolMaxTenantBytes, coldlog.PageSize, statestore.ErrInvalidArg)
+	}
+	effMaxNode := c.QueueReadPoolMaxBytes
+	if effMaxNode == 0 {
+		effMaxNode = DefaultQueueReadPoolMaxBytes
+	}
+	if c.QueueReadPoolMaxTenantBytes > effMaxNode {
+		return fmt.Errorf("cluster: NodeConfig.QueueReadPoolMaxTenantBytes (%d) exceeds QueueReadPoolMaxBytes (%d): %w",
+			c.QueueReadPoolMaxTenantBytes, effMaxNode, statestore.ErrInvalidArg)
+	}
+	return nil
+}
+
+func (c NodeConfig) withQueueV2Defaults() NodeConfig {
+	if c.QueuePebblePoolDBs == 0 {
+		c.QueuePebblePoolDBs = pebblepool.DefaultQueueNumDBs
+	}
+	if c.QueueDirectColdLeadMS == 0 {
+		c.QueueDirectColdLeadMS = DefaultQueueDirectColdLeadMS
+	}
+	if c.QueueMaxSegmentsPerSST == 0 {
+		c.QueueMaxSegmentsPerSST = DefaultQueueMaxSegmentsPerSST
+	}
+	if c.QueueMaxSSTDueSpanMS == 0 {
+		c.QueueMaxSSTDueSpanMS = DefaultQueueMaxSSTDueSpanMS
+	}
+	if c.QueueColdLogSegmentBytes == 0 {
+		c.QueueColdLogSegmentBytes = DefaultQueueColdLogSegmentBytes
+	}
+	if c.QueueColdLogSealIdleAge == 0 {
+		c.QueueColdLogSealIdleAge = DefaultQueueColdLogSealIdleAge
+	}
+	if c.QueueReadPoolMaxBytes == 0 {
+		c.QueueReadPoolMaxBytes = DefaultQueueReadPoolMaxBytes
+	}
+	if c.QueueReadPoolMaxTenantBytes == 0 {
+		c.QueueReadPoolMaxTenantBytes = min(DefaultQueueReadPoolMaxTenantBytes, c.QueueReadPoolMaxBytes)
+	}
+	return c
+}
+
+// QueueGroup returns the mounted *QueueGroup for a Queue v2 replication group
+// (shardID), or nil if not hosted here or if QueueV2 is disabled.
+func (n *Node) QueueGroup(shardID uint32) *QueueGroup {
+	ms := n.mountedShardFast(shardID)
+	if ms == nil {
+		return nil
+	}
+	return ms.queueGroup
+}
+
+// QueueArenaBudget returns the node-wide Queue v2 ElasticArenaBudget, or nil
+// if no QueueGroup has mounted on this node yet.
+func (n *Node) QueueArenaBudget() *queuev2.ElasticArenaBudget {
+	n.mu.RLock()
+	b := n.queueArenaBudget
+	n.mu.RUnlock()
+	return b
+}
+
+// QueueReadBufferPool returns the node-wide Queue v2 coldlog.ReadBufferPool,
+// or nil if no QueueGroup has mounted on this node yet.
+func (n *Node) QueueReadBufferPool() *coldlog.ReadBufferPool {
+	n.mu.RLock()
+	rp := n.queueReadBufPool
+	n.mu.RUnlock()
+	return rp
+}
+
+// QueueColdIOPool returns the node-wide shared Queue v2 coldlog IOPool, or nil
+// if no QueueGroup has mounted on this node yet.
+func (n *Node) QueueColdIOPool() *sys.IOPool {
+	n.mu.RLock()
+	p := n.queueColdIOPool
+	n.mu.RUnlock()
+	return p
+}
+
+func (n *Node) getQueuePoolResources() (*pebblepool.Pool, *pebblepool.MemPool, *queuev2.ElasticArenaBudget, *coldlog.ReadBufferPool, *sys.IOPool) {
+	n.mu.RLock()
+	p, mp, ab, rp, iop := n.queuePool, n.queueMemPool, n.queueArenaBudget, n.queueReadBufPool, n.queueColdIOPool
+	n.mu.RUnlock()
+	return p, mp, ab, rp, iop
+}
+
+// effectiveQueuePoolDBCount returns the number of Queue Pebble DBs sharing the
+// node's Pebble cache. In legacy mode (QueueV2 == false), each mounted Pebble
+// QueueShard opens its own DB (1:1). In QueueV2 mode, once n.queuePool is open
+// all NumDBs() DBs are live regardless of how many QueueGroups are mounted, and
+// before ensureQueuePool() runs, mounting any QueueGroup opens the configured
+// pool (QueuePebblePoolDBs, or pebblepool.DefaultQueueNumDBs when unset).
+func (n *Node) effectiveQueuePoolDBCount(queueShardCount int) int {
+	if !n.cfg.QueueV2 {
+		return queueShardCount
+	}
+	n.mu.RLock()
+	pool := n.queuePool
+	n.mu.RUnlock()
+	if pool != nil {
+		return pool.NumDBs()
+	}
+	if queueShardCount <= 0 {
+		return 0
+	}
+	poolDBs := n.cfg.QueuePebblePoolDBs
+	if poolDBs <= 0 {
+		poolDBs = pebblepool.DefaultQueueNumDBs
+	}
+	return poolDBs
+}
+
+func (n *Node) resolvedQueueV2ArenaBudgetBytes() int64 {
+	if n.cfg.QueueArenaMaxBytes < 0 {
+		return 0
+	}
+	if n.cfg.NodeQueueArenaBudgetBytes > 0 {
+		return n.cfg.NodeQueueArenaBudgetBytes
+	}
+	if n.cfg.QueueArenaMaxBytes > 0 {
+		return n.cfg.QueueArenaMaxBytes
+	}
+	if n.cfg.NodeMemoryTotalBytes > 0 {
+		derived := percentOf(n.cfg.NodeMemoryTotalBytes, defaultNodeQueueArenaBudgetPercent)
+		if derived >= MinPerShardQueueArenaBytes {
+			return min(derived, DefaultPerShardMaxQueueArenaBytes)
+		}
+	}
+	return DefaultQueueV2NodeArenaBudgetBytes
+}
+
+// ensureQueuePool lazily opens the node-wide Queue v2 pebblepool (ClassQueue)
+// or MemPool, ElasticArenaBudget, shared coldlog.ReadBufferPool, and shared
+// coldlog sys.IOPool on the first QueueGroup mount. KV-only and Run-only nodes
+// never call this and open zero Queue Pebble DBs.
+func (n *Node) ensureQueuePool() error {
+	n.queuePoolInitMu.Lock()
+	defer n.queuePoolInitMu.Unlock()
+
+	n.mu.RLock()
+	closed := n.closed
+	n.mu.RUnlock()
+	if closed {
+		return engine.ErrEngineClosed
+	}
+
+	pool, mp, ab, rp, iop := n.getQueuePoolResources()
+
+	var (
+		createdBudget   *queuev2.ElasticArenaBudget
+		createdReadPool *coldlog.ReadBufferPool
+		createdIOPool   *sys.IOPool
+	)
+	cleanupCreated := func() {
+		if createdBudget != nil {
+			createdBudget.Close()
+		}
+		if createdReadPool != nil {
+			createdReadPool.Close()
+		}
+		if createdIOPool != nil {
+			createdIOPool.Close()
+		}
+	}
+
+	if ab == nil {
+		createdBudget = queuev2.NewElasticArenaBudget(queuev2.ArenaBudgetConfig{
+			TotalBytes: n.resolvedQueueV2ArenaBudgetBytes(),
+		})
+		ab = createdBudget
+	}
+	if rp == nil {
+		maxNode := n.cfg.QueueReadPoolMaxBytes
+		if maxNode <= 0 {
+			maxNode = DefaultQueueReadPoolMaxBytes
+		}
+		maxTenant := n.cfg.QueueReadPoolMaxTenantBytes
+		if maxTenant <= 0 {
+			maxTenant = min(DefaultQueueReadPoolMaxTenantBytes, maxNode)
+		}
+		var err error
+		createdReadPool, err = coldlog.NewReadBufferPool(coldlog.ReadBufferPoolConfig{
+			MaxNodeBytes:   maxNode,
+			MaxTenantBytes: maxTenant,
+		})
+		if err != nil {
+			cleanupCreated()
+			return fmt.Errorf("cluster: create queue read buffer pool: %w", err)
+		}
+		rp = createdReadPool
+	}
+	if iop == nil {
+		workers := max(2, min(16, runtime.GOMAXPROCS(0)))
+		createdIOPool = sys.NewIOPool(workers, n.cfg.QueueUseMemCold)
+		iop = createdIOPool
+	}
+
+	if n.usesPebbleQueue() {
+		if pool != nil {
+			if createdBudget != nil || createdReadPool != nil || createdIOPool != nil {
+				n.mu.Lock()
+				if n.closed {
+					n.mu.Unlock()
+					cleanupCreated()
+					return engine.ErrEngineClosed
+				}
+				if n.queueArenaBudget == nil {
+					n.queueArenaBudget = ab
+				}
+				if n.queueReadBufPool == nil {
+					n.queueReadBufPool = rp
+				}
+				if n.queueColdIOPool == nil {
+					n.queueColdIOPool = iop
+				}
+				n.mu.Unlock()
+			}
+			return nil
+		}
+		pfs := n.cfg.QueuePebbleFS
+		if pfs == nil {
+			pfs = vfs.Default
+		}
+		poolDir := "queuepool"
+		if n.cfg.DataDir != "" {
+			poolDir = filepath.Join(n.cfg.DataDir, "queuepool")
+		}
+		numDBs := n.cfg.QueuePebblePoolDBs
+		if numDBs <= 0 {
+			numDBs = pebblepool.DefaultQueueNumDBs
+		}
+		sharedCache := n.getOrCreateKVCache()
+		openedPool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           poolDir,
+			FS:            pfs,
+			Class:         pebblepool.ClassQueue,
+			NumDBs:        numDBs,
+			Cache:         sharedCache,
+			Compactions:   n.pebbleCompactions,
+			MemTableBytes: uint64(n.cfg.QueueColdIndexMemTableBytes),
+			Logger:        n.logger,
+			Clock:         n.clock,
+		})
+		if err != nil {
+			cleanupCreated()
+			return fmt.Errorf("cluster: open node queue pebblepool: %w", err)
+		}
+		n.mu.Lock()
+		if n.closed {
+			n.mu.Unlock()
+			_ = openedPool.Close()
+			cleanupCreated()
+			return engine.ErrEngineClosed
+		}
+		n.queuePool = openedPool
+		if n.queueArenaBudget == nil {
+			n.queueArenaBudget = ab
+		}
+		if n.queueReadBufPool == nil {
+			n.queueReadBufPool = rp
+		}
+		if n.queueColdIOPool == nil {
+			n.queueColdIOPool = iop
+		}
+		n.mu.Unlock()
+		return nil
+	}
+
+	if mp != nil {
+		if createdBudget != nil || createdReadPool != nil || createdIOPool != nil {
+			n.mu.Lock()
+			if n.closed {
+				n.mu.Unlock()
+				cleanupCreated()
+				return engine.ErrEngineClosed
+			}
+			if n.queueArenaBudget == nil {
+				n.queueArenaBudget = ab
+			}
+			if n.queueReadBufPool == nil {
+				n.queueReadBufPool = rp
+			}
+			if n.queueColdIOPool == nil {
+				n.queueColdIOPool = iop
+			}
+			n.mu.Unlock()
+		}
+		return nil
+	}
+	openedMP, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, n.clock)
+	if err != nil {
+		cleanupCreated()
+		return fmt.Errorf("cluster: open node queue mempool: %w", err)
+	}
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		_ = openedMP.Close()
+		cleanupCreated()
+		return engine.ErrEngineClosed
+	}
+	n.queueMemPool = openedMP
+	if n.queueArenaBudget == nil {
+		n.queueArenaBudget = ab
+	}
+	if n.queueReadBufPool == nil {
+		n.queueReadBufPool = rp
+	}
+	if n.queueColdIOPool == nil {
+		n.queueColdIOPool = iop
+	}
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *Node) closeQueuePool() error {
+	n.queuePoolInitMu.Lock()
+	defer n.queuePoolInitMu.Unlock()
+
+	n.mu.Lock()
+	pool := n.queuePool
+	n.queuePool = nil
+	mp := n.queueMemPool
+	n.queueMemPool = nil
+	ab := n.queueArenaBudget
+	n.queueArenaBudget = nil
+	rp := n.queueReadBufPool
+	n.queueReadBufPool = nil
+	iop := n.queueColdIOPool
+	n.queueColdIOPool = nil
+	n.mu.Unlock()
+
+	if ab != nil {
+		ab.Close()
+	}
+	if rp != nil {
+		rp.Close()
+	}
+	if iop != nil {
+		iop.Close()
+	}
+	var firstErr error
+	if pool != nil {
+		if err := pool.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if mp != nil {
+		if err := mp.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func newSimColdLogFSFactory(seed uint64) (func(partition.PartitionID) (sys.FileStore, error), func(partition.PartitionID) error) {
+	var (
+		mu   sync.Mutex
+		byID = make(map[partition.PartitionID]*sim.SimFS)
+	)
+	openFn := func(partID partition.PartitionID) (sys.FileStore, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if fs, ok := byID[partID]; ok {
+			return fs, nil
+		}
+		fs := sim.NewSimFS(sim.NewRand(seed + uint64(partID)*17 + 1))
+		byID[partID] = fs
+		return fs, nil
+	}
+	removeFn := func(partID partition.PartitionID) error {
+		mu.Lock()
+		delete(byID, partID)
+		mu.Unlock()
+		return nil
+	}
+	return openFn, removeFn
+}
+
+func (n *Node) mountQueueGroup(sr ShardRow, coldFS sys.FileStore, ms *mountedShard, repCfg *ReplicaConfig, skipBudgetCheck bool) error {
+	var (
+		pebbleDB *pebblepool.DB
+		memDB    *pebblepool.MemDB
+		pfs      vfs.FS
+		snapDir  string
+		isPebble bool
+	)
+	if n.usesPebbleQueue() {
+		if !skipBudgetCheck {
+			kvCount, queueCount := n.mountedPebbleCounts()
+			if err := n.validatePebbleQueueShardMount(sr, kvCount, queueCount+1); err != nil {
+				return err
+			}
+		}
+	}
+	if err := n.ensureQueuePool(); err != nil {
+		return err
+	}
+	pool, mp, arenaBudget, readPool, coldIOPool := n.getQueuePoolResources()
+	if n.usesPebbleQueue() {
+		if pool == nil {
+			return engine.ErrEngineClosed
+		}
+		pfs = n.cfg.QueuePebbleFS
+		if pfs == nil {
+			pfs = vfs.Default
+		}
+		if n.cfg.DataDir != "" {
+			snapDir = filepath.Join(n.cfg.DataDir, fmt.Sprintf("queue_group_%d", sr.ShardID), "snap")
+		} else {
+			snapDir = fmt.Sprintf("queue_group_%d/snap", sr.ShardID)
+		}
+		parentDir := pfs.PathDir(snapDir)
+		if err := pfs.MkdirAll(parentDir, 0o755); err != nil {
+			return fmt.Errorf("cluster: mkdir queue group parent dir for shard %d: %w", sr.ShardID, err)
+		}
+		if err := pebblesnap.SyncDir(pfs, parentDir); err != nil {
+			return fmt.Errorf("cluster: sync queue group parent dir for shard %d: %w", sr.ShardID, err)
+		}
+		grandparentDir := pfs.PathDir(parentDir)
+		if grandparentDir != "" && grandparentDir != parentDir {
+			if err := pebblesnap.SyncParentDir(pfs, grandparentDir); err != nil {
+				return fmt.Errorf("cluster: sync queue group grandparent dir for shard %d: %w", sr.ShardID, err)
+			}
+		}
+		pebbleDB = pool.DBForGroup(sr.ShardID)
+		isPebble = true
+	} else {
+		if mp == nil {
+			return engine.ErrEngineClosed
+		}
+		memDB = mp.DBForGroup(sr.ShardID)
+	}
+
+	var (
+		coldLogDir       string
+		coldLogFSFactory func(partition.PartitionID) (sys.FileStore, error)
+		coldLogRemoveFS  func(partition.PartitionID) error
+	)
+	if !n.cfg.QueueUseMemCold && n.cfg.DataDir != "" {
+		coldLogDir = filepath.Join(n.cfg.DataDir, fmt.Sprintf("queue_group_%d", sr.ShardID), "coldlog")
+		if err := os.MkdirAll(coldLogDir, 0o755); err != nil {
+			return fmt.Errorf("cluster: mkdir queue group coldlog dir for shard %d: %w", sr.ShardID, err)
+		}
+	} else {
+		coldLogFSFactory, coldLogRemoveFS = newSimColdLogFSFactory(uint64(sr.ShardID)*1000 + uint64(len(n.cfg.NodeID))*31 + 7)
+	}
+
+	sid := sr.ShardID
+	readyOpts := &queueengine.ReadyHubOptions{
+		Clock:                    n.clock,
+		MaxEntries:               n.cfg.QueueReadyHubMaxEntries,
+		MaxEntriesPerScope:       n.cfg.QueueReadyHubMaxEntriesPerScope,
+		MaxEntriesPerL1:          n.cfg.QueueReadyHubMaxEntriesPerL1,
+		OverflowProbeInterval:    n.cfg.QueueReadyHubOverflowProbeInterval,
+		RotationDispatchInterval: n.cfg.QueueReadyHubRotationDispatchInterval,
+		Budget:                   n.readyHubBudget,
+	}
+
+	qgCfg := QueueGroupConfig{
+		GroupID:                    sr.ShardID,
+		NodeID:                     n.cfg.NodeID,
+		Clock:                      n.clock,
+		WALCoord:                   n.WALCoordinatorForShard(sr.ShardID),
+		WAL:                        n.shardWAL(sr.ShardID),
+		DirtySet:                   &n.runtimeDirty,
+		PebbleDB:                   pebbleDB,
+		MemDB:                      memDB,
+		PebbleFS:                   pfs,
+		SnapshotDir:                snapDir,
+		MetaFS:                     coldFS,
+		Logger:                     n.logger,
+		StartFenced:                true,
+		InitialRole:                queuev2.RoleFollower,
+		CommitTracking:             true,
+		DeferEngineApply:           true,
+		ColdLogDir:                 coldLogDir,
+		ColdLogFSFactory:           coldLogFSFactory,
+		ColdLogRemoveFS:            coldLogRemoveFS,
+		ArenaBudget:                arenaBudget,
+		ReadBufferPool:             readPool,
+		ColdLogIOPool:              coldIOPool,
+		ColdLogSegmentSize:         uint64(n.cfg.QueueColdLogSegmentBytes),
+		ColdStoreDirectColdLeadMS:  n.cfg.QueueDirectColdLeadMS,
+		ColdStoreMaxSegmentsPerSST: n.cfg.QueueMaxSegmentsPerSST,
+		ColdStoreMaxSSTDueSpanMS:   n.cfg.QueueMaxSSTDueSpanMS,
+		DirectColdLeadMS:           n.cfg.QueueDirectColdLeadMS,
+		ReadyHubOpts:               readyOpts,
+		OverlayBytes:               n.cfg.QueueOverlayBytes,
+		OverlayPressureBytes:       n.cfg.QueueOverlayPressureBytes,
+		OnOverlayPressure:          n.signalCommitPersist,
+		OnLifecycleChange: func() {
+			if n.queueWakeHub != nil {
+				n.queueWakeHub.NotifyTopologyChange(sid)
+			}
+		},
+	}
+
+	qg, err := OpenQueueGroup(qgCfg)
+	if err != nil {
+		return fmt.Errorf("cluster: open queue group %d: %w", sr.ShardID, err)
+	}
+
+	if curTbl := n.currentTable(); curTbl != nil {
+		if err := qg.SyncPartitionsFromTable(curTbl); err != nil {
+			_ = qg.Close()
+			return fmt.Errorf("cluster: sync queue group %d partitions: %w", sr.ShardID, err)
+		}
+	} else {
+		defaultID := defaultQueuePartitionIDForGroup(sr.ShardID)
+		initEpoch := partition.OwnershipEpoch(1)
+		if qg.reclaimedBelowFor(defaultID) <= initEpoch {
+			qg.recordCPKnownEpoch(defaultID, initEpoch)
+			qg.recordCPActivatedEpoch(defaultID, initEpoch)
+			if _, err := qg.ensurePartition(context.Background(), defaultID, initEpoch, true, initEpoch); err != nil && !errors.Is(err, ErrPartReclaimed) {
+				_ = qg.Close()
+				return fmt.Errorf("cluster: ensure default queue partition %d: %w", defaultID, err)
+			}
+		}
+	}
+
+	ms.queueGroup = qg
+	ms.queuePebble = isPebble
+	ms.store = qg
+	ms.snap = qg
+	repCfg.Store = qg
+
+	if hub := qg.ReadyHub(); hub != nil && n.queueWakeHub != nil {
+		hub.SetWakeSink(func(wake int) {
+			n.queueWakeHub.SignalShard(sid, wake)
+		})
+		hub.SetExternalWaiterCheck(n.queueWakeHub.HasWaiters)
+	}
+	repCfg.OnPrimaryOpen = func() {
+		n.queueLeaderDirty.MarkDirty(sid)
+		n.queueMaintDirty.MarkDirty(sid)
+		n.reclaimDirty.MarkDirty(sid)
+		n.commitDirty.MarkDirty(sid)
+		if n.queueWakeHub != nil {
+			n.queueWakeHub.NotifyTopologyChange(sid)
+		}
+	}
+	return nil
+}
+
+// --- Queue v2 Leader & Maintenance Ticks ---
+
+func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
+	qg := ms.queueGroup
+	if qg == nil || qg.UnhealthyError() != nil {
+		return
+	}
+	if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || qg.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
+		if ms.replica != nil && ms.replica.Mode() == ModePrimary && qg.HasLeaderWork() {
+			n.queueLeaderDirty.MarkDirty(ms.shardID)
+		}
+		return
+	}
+	n.queueLeaderVisitedShards.Add(1)
+	shardCtx, cancel := context.WithTimeout(ctx, queueLeaderShardTimeout)
+	defer cancel()
+
+	if qg.Role() != queuev2.RolePrimary {
+		qg.OnBecamePrimary()
+	}
+
+	hadErr := false
+	for _, p := range qg.sortedPartitionsSnapshot() {
+		if shardCtx.Err() != nil || qg.IsFenced() {
+			break
+		}
+		ep, active := p.activePrimaryEpoch()
+		if !active {
+			continue
+		}
+		if _, err := qg.Scavenge(shardCtx, p.partID, ep, stqueue.ScavengeReq{}); err != nil && !isIgnorableQueueLoopErr(err) && !isPartitionUnavailableErr(err) {
+			hadErr = true
+			n.log().Warn("cluster: queue v2 Scavenge failed",
+				"node_id", n.cfg.NodeID,
+				"shard_id", ms.shardID,
+				"partition_id", p.partID,
+				"err", err,
+			)
+		}
+	}
+	nowMS := n.clock.NowMS()
+	if shardCtx.Err() == nil && !qg.IsFenced() {
+		if _, err := qg.PromoteDueColdPointers(shardCtx, nowMS); err != nil && !isIgnorableQueueLoopErr(err) {
+			hadErr = true
+			n.log().Warn("cluster: queue v2 PromoteDueColdPointers failed",
+				"node_id", n.cfg.NodeID,
+				"shard_id", ms.shardID,
+				"err", err,
+			)
+		}
+	}
+	if hub := qg.ReadyHub(); hub != nil {
+		hub.ReleaseExpiredDeferralsContext(shardCtx, nowMS)
+	}
+	qg.PruneClaimReplays(nowMS)
+	if qg.UnhealthyError() == nil && (hadErr || shardCtx.Err() != nil || qg.HasLeaderWork()) {
+		n.queueLeaderDirty.MarkDirty(ms.shardID)
+	}
+}
+
+func (n *Node) runQueueGroupMaintTick(ctx context.Context, ms *mountedShard) {
+	qg := ms.queueGroup
+	if qg == nil || qg.NeedsCatchup() || qg.UnhealthyError() != nil {
+		return
+	}
+	n.queueMaintVisitedShards.Add(1)
+	shardCtx, cancel := context.WithTimeout(ctx, queueMaintShardTimeout)
+	defer cancel()
+
+	hadErr := false
+	qg.EvictExpiredMigrationSessions()
+
+	flushedSST, err := qg.FlushColdPendingSST(shardCtx)
+	if err != nil && !isIgnorableQueueLoopErr(err) {
+		hadErr = true
+		n.log().Warn("cluster: queue v2 FlushColdPendingSST failed",
+			"node_id", n.cfg.NodeID,
+			"shard_id", ms.shardID,
+			"err", err,
+		)
+	}
+	gcSt, err := qg.RunColdGC(shardCtx, n.cfg.QueueColdLogSealIdleAge)
+	if err != nil && !isIgnorableQueueLoopErr(err) {
+		hadErr = true
+		n.log().Warn("cluster: queue v2 RunColdGC failed",
+			"node_id", n.cfg.NodeID,
+			"shard_id", ms.shardID,
+			"err", err,
+		)
+	}
+	gcProgress := gcSt.SealedByAge > 0 || gcSt.RecycledSegments > 0 || gcSt.RelocatedSegments > 0
+	if _, err := qg.Checkpoint(shardCtx); err != nil && !isIgnorableQueueLoopErr(err) {
+		hadErr = true
+		n.log().Warn("cluster: queue v2 Checkpoint failed",
+			"node_id", n.cfg.NodeID,
+			"shard_id", ms.shardID,
+			"err", err,
+		)
+	}
+	if err := qg.ReclaimWALContext(shardCtx); err != nil && !isIgnorableQueueLoopErr(err) {
+		hadErr = true
+		n.log().Warn("cluster: queue v2 ReclaimWAL failed",
+			"node_id", n.cfg.NodeID,
+			"shard_id", ms.shardID,
+			"err", err,
+		)
+	}
+	if qg.UnhealthyError() == nil && (hadErr || flushedSST || gcProgress || qg.HasMaintenanceWork()) {
+		n.queueMaintDirty.MarkDirty(ms.shardID)
+	}
+}
+
+// --- Wire LeaseToken Conversion Helpers ---
+
+// wireLeaseTokenFromQueueV2 converts a v2 partition-local token (tag 0x1
+// replicated or tag 0x2 volatile) into the shard-prefixed uint64 wire format
+// expected by legacy Client.Queue* lease routing.
+//
+// Preconditions enforced by Table.Apply(CmdInit/CmdAddShards) and queuev2:
+//   - shardID <= stqueue.MaxLegacyLeaseShardID (top 20 bits carry shardID).
+//   - Replicated PartitionSeq <= stqueue.LeaseTokenReplicatedSeqMask (43 bits);
+//     bit 43 is reserved for the volatile flag, so an out-of-range seq passes
+//     through unmasked rather than silently aliasing a lower sequence.
+//   - Volatile sequence <= stqueue.LeaseTokenVolatileSeqMask (35 bits).
+func wireLeaseTokenFromQueueV2(shardID uint32, v2Tok uint64) uint64 {
+	if v2Tok == 0 {
+		return 0
+	}
+	if uint64(shardID) > stqueue.MaxLegacyLeaseShardID {
+		return v2Tok
+	}
+	prefix := stqueue.LeaseTokenPrefixForShard(shardID)
+	if seq, ok := stqueue.ParseLocalReplicatedToken(v2Tok); ok {
+		if uint64(seq) > stqueue.LeaseTokenReplicatedSeqMask {
+			return v2Tok
+		}
+		return prefix | uint64(seq)
+	}
+	if termTag, seq, ok := stqueue.ParseLocalVolatileToken(v2Tok); ok {
+		return stqueue.FormatVolatileLeaseToken(prefix, termTag, seq)
+	}
+	return v2Tok
+}
+
+// queueV2TokenFromWire decodes a shard-prefixed uint64 wire lease token back
+// into a versioned v2 local lease token. Already-versioned v2 tokens pass
+// through unchanged.
+func queueV2TokenFromWire(wireTok uint64) uint64 {
+	if wireTok == 0 {
+		return 0
+	}
+	if stqueue.IsValidLocalToken(wireTok) {
+		return wireTok
+	}
+	if stqueue.IsVolatileLeaseToken(wireTok) {
+		termTag := stqueue.TermTagFromVolatileLeaseToken(wireTok)
+		seq := wireTok & stqueue.LeaseTokenVolatileSeqMask
+		if tok, err := stqueue.FormatLocalVolatileToken(termTag, seq); err == nil {
+			return tok
+		}
+		return wireTok
+	}
+	seq := wireTok & stqueue.LeaseTokenReplicatedSeqMask
+	if seq == 0 {
+		return wireTok
+	}
+	if tok, err := stqueue.FormatLocalReplicatedToken(partition.PartitionSeq(seq)); err == nil {
+		return tok
+	}
+	return wireTok
+}
+
+func encodeClaimedItemsWireTokens(shardID uint32, items []stqueue.ClaimedItem) {
+	for i := range items {
+		items[i].LeaseToken = wireLeaseTokenFromQueueV2(shardID, items[i].LeaseToken)
+	}
+}
+
+// --- QueueGroup Validation, Partition Resolution & ClaimWorkNode Adapter ---
+
+// validateQueueV2ShardByGroup mirrors validateKVShardAccess for Queue v2:
+// when a partition moved to another group or advanced to a newer ownership
+// epoch, it returns *PartitionMovedError so clients refresh their Table and
+// redirect cleanly rather than failing with ErrPartNotFound.
+func (n *Node) validateQueueV2ShardByGroup(
+	hdr ClientHeader,
+	groupScope [16]byte,
+	isWrite bool,
+) (*mountedShard, *Table, uint64, error) {
+	if tbl := n.currentTable(); tbl != nil {
+		if row, sr, ok := tbl.RouteQueueGroupPartition(groupScope); ok {
+			if sr.ShardID != hdr.ShardID {
+				if hdr.PartitionID == 0 || hdr.PartitionID == row.PartitionID {
+					return nil, tbl, 0, &PartitionMovedError{
+						PartitionID:    row.PartitionID,
+						OwnerGroupID:   row.OwnerGroupID,
+						OwnershipEpoch: row.OwnershipEpoch,
+						PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+					}
+				}
+				return nil, tbl, 0, &WrongShardError{
+					ShardID:         hdr.ShardID,
+					ExpectedShardID: sr.ShardID,
+					TableVersion:    tbl.Version,
+					Reason:          "queue scope routes to a different shard",
+				}
+			}
+			if hdr.PartitionID != 0 && hdr.PartitionID != row.PartitionID {
+				return nil, tbl, 0, &WrongShardError{
+					ShardID:         hdr.ShardID,
+					ExpectedShardID: sr.ShardID,
+					TableVersion:    tbl.Version,
+					Reason:          "queue scope routes to a different partition",
+				}
+			}
+			if hdr.OwnershipEpoch != 0 && hdr.OwnershipEpoch < row.OwnershipEpoch {
+				return nil, tbl, 0, &PartitionMovedError{
+					PartitionID:    row.PartitionID,
+					OwnerGroupID:   row.OwnerGroupID,
+					OwnershipEpoch: row.OwnershipEpoch,
+					PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+				}
+			}
+		} else if hdr.PartitionID != 0 {
+			if row, ok := tbl.Partition(hdr.PartitionID); ok {
+				if row.OwnerGroupID != hdr.ShardID || (hdr.OwnershipEpoch != 0 && hdr.OwnershipEpoch < row.OwnershipEpoch) {
+					return nil, tbl, 0, &PartitionMovedError{
+						PartitionID:    row.PartitionID,
+						OwnerGroupID:   row.OwnerGroupID,
+						OwnershipEpoch: row.OwnershipEpoch,
+						PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+					}
+				}
+			}
+		}
+	}
+	return n.validateQueueShardByGroup(hdr, groupScope, isWrite)
+}
+
+// validateQueueV2ShardDirect checks explicit PartitionID / OwnershipEpoch
+// headers against the current Table before delegating to validateQueueShardDirect.
+func (n *Node) validateQueueV2ShardDirect(
+	hdr ClientHeader,
+	isWrite bool,
+) (*mountedShard, *Table, uint64, error) {
+	if hdr.PartitionID != 0 {
+		if tbl := n.currentTable(); tbl != nil {
+			if row, ok := tbl.Partition(hdr.PartitionID); ok {
+				if row.OwnerGroupID != hdr.ShardID || (hdr.OwnershipEpoch != 0 && hdr.OwnershipEpoch < row.OwnershipEpoch) {
+					return nil, tbl, 0, &PartitionMovedError{
+						PartitionID:    row.PartitionID,
+						OwnerGroupID:   row.OwnerGroupID,
+						OwnershipEpoch: row.OwnershipEpoch,
+						PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+					}
+				}
+			}
+		}
+	}
+	return n.validateQueueShardDirect(hdr, isWrite)
+}
+
+func (n *Node) resolveQueueGroupPartition(hdr ClientHeader, qg *QueueGroup) (partition.PartitionID, partition.OwnershipEpoch, error) {
+	if qg == nil {
+		return 0, 0, ErrNotPrimary
+	}
+	partID := hdr.PartitionID
+	reqEpoch := hdr.OwnershipEpoch
+	if partID == 0 {
+		var ok bool
+		partID, reqEpoch, ok = qg.PrimaryPartitionIDForGroup()
+		if !ok {
+			if qg.IsFenced() {
+				return 0, 0, engine.ErrFenced
+			}
+			if qg.Role() != queuev2.RolePrimary {
+				return 0, 0, ErrNotPrimary
+			}
+			return 0, 0, ErrPartNotFound
+		}
+		if hdr.OwnershipEpoch != 0 {
+			reqEpoch = hdr.OwnershipEpoch
+		}
+		return partID, reqEpoch, nil
+	}
+	if reqEpoch == 0 {
+		if tbl := n.currentTable(); tbl != nil {
+			if row, ok := tbl.Partition(partID); ok && row.OwnershipEpoch.Valid() {
+				reqEpoch = row.OwnershipEpoch
+			}
+		}
+		if reqEpoch == 0 {
+			if ep, ok := qg.PartitionEpoch(partID); ok {
+				reqEpoch = ep
+			} else {
+				reqEpoch = 1
+			}
+		}
+	}
+	return partID, reqEpoch, nil
+}
+
+func (n *Node) resolveQueueGroupPartitionEpoch(hdr ClientHeader, qg *QueueGroup, pid partition.PartitionID, fallbackEpoch partition.OwnershipEpoch) partition.OwnershipEpoch {
+	if hdr.OwnershipEpoch != 0 {
+		return hdr.OwnershipEpoch
+	}
+	if tbl := n.currentTable(); tbl != nil {
+		if row, ok := tbl.Partition(pid); ok && row.OwnershipEpoch.Valid() {
+			return row.OwnershipEpoch
+		}
+	}
+	if fallbackEpoch.Valid() {
+		return fallbackEpoch
+	}
+	if qg != nil {
+		if ep, ok := qg.PartitionEpoch(pid); ok && ep.Valid() {
+			return ep
+		}
+	}
+	return 1
+}
+
+func (n *Node) resolveQueueGroupPartitionForScope(
+	hdr ClientHeader,
+	qg *QueueGroup,
+	groupScope [16]byte,
+) (partition.PartitionID, partition.OwnershipEpoch, error) {
+	var zero16 [16]byte
+	if hdr.PartitionID == 0 && groupScope != zero16 {
+		if tbl := n.currentTable(); tbl != nil {
+			if row, sr, ok := tbl.RouteQueueGroupPartition(groupScope); ok {
+				if sr.ShardID != hdr.ShardID {
+					return 0, 0, &PartitionMovedError{
+						PartitionID:    row.PartitionID,
+						OwnerGroupID:   row.OwnerGroupID,
+						OwnershipEpoch: row.OwnershipEpoch,
+						PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+					}
+				}
+				ep := n.resolveQueueGroupPartitionEpoch(hdr, qg, row.PartitionID, row.OwnershipEpoch)
+				return row.PartitionID, ep, nil
+			}
+		}
+	}
+	return n.resolveQueueGroupPartition(hdr, qg)
+}
+
+// resolveQueueGroupTargetsForScope returns either the exact partition matching
+// hdr.PartitionID / groupScope (returning PartitionMovedError if groupScope
+// moved to another group), or all active primary partitions hosted on qg when
+// both hdr.PartitionID and groupScope are zero. A drained primary QueueGroup
+// with 0 active partitions cleanly returns (nil, nil).
+func (n *Node) resolveQueueGroupTargetsForScope(
+	hdr ClientHeader,
+	qg *QueueGroup,
+	groupScope [16]byte,
+) ([]queueGroupPartitionTarget, error) {
+	var zero16 [16]byte
+	if hdr.PartitionID != 0 {
+		pid, ep, err := n.resolveQueueGroupPartition(hdr, qg)
+		if err != nil {
+			return nil, err
+		}
+		return []queueGroupPartitionTarget{{partID: pid, epoch: ep}}, nil
+	}
+	if groupScope != zero16 {
+		if tbl := n.currentTable(); tbl != nil {
+			if row, sr, ok := tbl.RouteQueueGroupPartition(groupScope); ok {
+				if sr.ShardID != hdr.ShardID {
+					return nil, &PartitionMovedError{
+						PartitionID:    row.PartitionID,
+						OwnerGroupID:   row.OwnerGroupID,
+						OwnershipEpoch: row.OwnershipEpoch,
+						PrimaryAddr:    n.primaryAddrForGroup(tbl, row.OwnerGroupID),
+					}
+				}
+				ep := n.resolveQueueGroupPartitionEpoch(hdr, qg, row.PartitionID, row.OwnershipEpoch)
+				return []queueGroupPartitionTarget{{partID: row.PartitionID, epoch: ep}}, nil
+			}
+		}
+	}
+	return n.resolveQueueGroupTargetPartitions(hdr, qg)
+}
+
+// resolveQueueGroupTargetsForItemLookup resolves target partitions for
+// scatter-gather item lookups/mutations (GetItem, InspectItem, MutateItemByID).
+// When hdr.PartitionID != 0, it targets only that exact partition. When
+// hdr.PartitionID == 0 (scatter-gather), it returns all active primary
+// partitions on qg, ordering any local hint-matched partition first so fallback
+// scans across sibling shards never bounce on stale hint scopes.
+func (n *Node) resolveQueueGroupTargetsForItemLookup(
+	hdr ClientHeader,
+	qg *QueueGroup,
+	hintScope [16]byte,
+) ([]queueGroupPartitionTarget, error) {
+	if hdr.PartitionID != 0 {
+		pid, ep, err := n.resolveQueueGroupPartition(hdr, qg)
+		if err != nil {
+			return nil, err
+		}
+		return []queueGroupPartitionTarget{{partID: pid, epoch: ep}}, nil
+	}
+	targets, err := n.resolveQueueGroupTargetPartitions(hdr, qg)
+	if err != nil || len(targets) <= 1 {
+		return targets, err
+	}
+	var zero16 [16]byte
+	if hintScope != zero16 {
+		if tbl := n.currentTable(); tbl != nil {
+			if row, sr, ok := tbl.RouteQueueGroupPartition(hintScope); ok && sr.ShardID == hdr.ShardID {
+				for i := range targets {
+					if targets[i].partID == row.PartitionID {
+						if i > 0 {
+							targets[0], targets[i] = targets[i], targets[0]
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	return targets, nil
+}
+
+type queueGroupPartitionTarget struct {
+	partID partition.PartitionID
+	epoch  partition.OwnershipEpoch
+}
+
+func (n *Node) resolveQueueGroupTargetPartitions(
+	hdr ClientHeader,
+	qg *QueueGroup,
+) ([]queueGroupPartitionTarget, error) {
+	if hdr.PartitionID != 0 {
+		pid, ep, err := n.resolveQueueGroupPartition(hdr, qg)
+		if err != nil {
+			return nil, err
+		}
+		return []queueGroupPartitionTarget{{partID: pid, epoch: ep}}, nil
+	}
+	if qg == nil {
+		return nil, ErrNotPrimary
+	}
+	if qg.IsFenced() {
+		return nil, engine.ErrFenced
+	}
+	if qg.Role() != queuev2.RolePrimary {
+		return nil, ErrNotPrimary
+	}
+	pids := qg.PrimaryPartitionIDs()
+	if len(pids) == 0 {
+		// An open primary QueueGroup whose partitions have all migrated away
+		// legitimately hosts zero active partitions; shard-wide queries return
+		// empty results rather than ErrPartNotFound.
+		return nil, nil
+	}
+	out := make([]queueGroupPartitionTarget, 0, len(pids))
+	for _, pid := range pids {
+		ep := n.resolveQueueGroupPartitionEpoch(hdr, qg, pid, 0)
+		out = append(out, queueGroupPartitionTarget{partID: pid, epoch: ep})
+	}
+	return out, nil
+}
+
+func (n *Node) resolveQueueGroupPartitionForLease(
+	ctx context.Context,
+	hdr ClientHeader,
+	qg *QueueGroup,
+	itemKey stqueue.ItemKey,
+	rawTok uint64,
+) (partition.PartitionID, partition.OwnershipEpoch, error) {
+	if hdr.PartitionID == 0 && qg != nil && rawTok != 0 {
+		if pid, ep, ok := qg.ResolvePartitionForLease(ctx, itemKey, rawTok); ok {
+			ep = n.resolveQueueGroupPartitionEpoch(hdr, qg, pid, ep)
+			return pid, ep, nil
+		}
+	}
+	return n.resolveQueueGroupPartition(hdr, qg)
+}
+
+func (n *Node) mapQueueGroupRPCErr(shardID uint32, partID partition.PartitionID, reqEpoch partition.OwnershipEpoch, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, coldlog.ErrColdHalted) {
+		if qg := n.QueueGroup(shardID); qg != nil {
+			qg.observeColdErr(err)
+		}
+		return err
+	}
+	if errors.Is(err, queuev2.ErrNotPrimary) && !errors.Is(err, ErrNotPrimary) {
+		err = fmt.Errorf("%w: %w", ErrNotPrimary, err)
+	}
+	if partID.Valid() && isPartitionUnavailableErr(err) {
+		err = n.maybePartitionMovedError(shardID, partID, reqEpoch, err)
+	}
+	return n.mapFencedError(shardID, err)
+}
+
+func (n *Node) tryClaimWorkNodeQueueGroup(
+	ctx context.Context,
+	ms *mountedShard,
+	cwReq *stqueue.ClaimWorkNodeReq,
+	hasNonce bool,
+	nonceKey queueengine.ClaimWorkNonceKey,
+) (claimed stqueue.ClaimWorkResp, ok bool, nextWakeMS int64, immediateRetry bool, overloadErr error, fatalErr error) {
+	qg := ms.queueGroup
+	if qg == nil {
+		return stqueue.ClaimWorkResp{}, false, 0, false, nil, nil
+	}
+	if rep := ms.replica.Replicator(); rep.claimBackpressured() {
+		if !rep.claimProbe.CompareAndSwap(false, true) {
+			retryMS := n.clock.NowMS() + claimWorkLimitBaseBackoff.Milliseconds()
+			return stqueue.ClaimWorkResp{}, false, retryMS, false, statestore.ErrLimitExceeded, nil
+		}
+		defer rep.claimProbe.Store(false)
+	}
+	termBefore, termErr := ms.replica.CheckPrimaryReadTerm()
+	if termErr != nil {
+		return stqueue.ClaimWorkResp{}, false, 0, false, nil, nil
+	}
+	singleReq := stqueue.ClaimWorkReq{
+		OwnerID:     cwReq.OwnerID,
+		Seq:         cwReq.Seq,
+		ClientID:    cwReq.ClientID,
+		MaxItems:    cwReq.MaxItems,
+		LeaseTTLMS:  cwReq.LeaseTTLMS,
+		Provisional: true,
+		LookaheadMS: cwReq.LookaheadMS,
+		MaxWait:     0,
+		ShardID:     ms.shardID,
+	}
+	_, resp, tryErr := qg.ClaimWorkAnyPartitionVerified(ctx, singleReq, func() error {
+		return recheckRead(ms, termBefore, nil)
+	})
+	if tryErr != nil {
+		if errors.Is(tryErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(tryErr, engine.ErrMutationOutcomeUnknown) {
+			if hasNonce {
+				n.queueWakeHub.markUnknown(nonceKey, cwReq.LeaseTTLMS)
+			}
+			return stqueue.ClaimWorkResp{}, false, 0, false, nil, tryErr
+		}
+		if ctx.Err() != nil {
+			return stqueue.ClaimWorkResp{}, false, 0, false, nil, ctx.Err()
+		}
+		if isSkippableClaimWorkNodeShardErr(tryErr) || errors.Is(tryErr, queuev2.ErrNotPrimary) || isPartitionUnavailableErr(tryErr) {
+			return stqueue.ClaimWorkResp{}, false, 0, false, nil, nil
+		}
+		if errors.Is(tryErr, stqueue.ErrOverlayFull) || errors.Is(tryErr, stqueue.ErrArenaFull) {
+			return stqueue.ClaimWorkResp{}, false, 0, false, tryErr, nil
+		}
+		return stqueue.ClaimWorkResp{}, false, 0, false, nil, tryErr
+	}
+	if len(resp.Items) > 0 {
+		encodeClaimedItemsWireTokens(ms.shardID, resp.Items)
+		return resp, true, 0, false, nil, nil
+	}
+	wakeMS := qg.NextReadyWakeMS(n.clock.NowMS(), cwReq.LookaheadMS)
+	return stqueue.ClaimWorkResp{}, false, wakeMS, false, nil, nil
+}
+
+// --- Queue v2 Client RPC Dispatch (All 40 MsgQueue* RPCs) ---
+
+func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, payload []byte, poolResp bool) (uint8, []byte, clientRPCOutcome, error) {
+	var zero16 [16]byte
+	switch msgID {
+	case MsgQueueEnqueue:
+		req, err := decodeQueueEnqueueReqBorrowed(payload)
+		if err != nil {
+			b, bp, encErr := encodeQueueEnqueueRespMaybePooled(poolResp, QueueEnqueueResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromPath(req.Req.Pointer.Scope),
+			queueNonZero16(req.Req.GroupID, req.Req.Pointer.Scope.L4),
+			int64(len(payload)),
+		)
+		out.attributeQueue(req.Req.Pointer.Scope)
+		ms, _, _, err := n.validateQueueV2ShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, bp, encErr := encodeQueueEnqueueRespMaybePooled(poolResp, QueueEnqueueResp{Err: EncodeWireError(err)})
+			out.respBP = bp
+			return msgID, b, out, encErr
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Req.Pointer.Scope.L4)
+		var res queuev2.EnqueueResp
+		if err == nil {
+			res, err = ms.queueGroup.Enqueue(ctx, partID, epoch, req.Req)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, bp, encErr := encodeQueueEnqueueRespMaybePooled(poolResp, QueueEnqueueResp{
+			Err:             EncodeWireError(err),
+			LSN:             uint64(res.Seq),
+			ItemIDHash:      res.ItemKey,
+			ExistingGroupID: res.ExistingGroupID,
+		})
+		out.respBP = bp
+		return msgID, b, out, encErr
+
+	case MsgQueueEnqueueBatch:
+		req, err := decodeQueueEnqueueBatchReqBorrowed(payload)
+		if err != nil {
+			b, bp, encErr := encodeQueueEnqueueBatchRespMaybePooled(poolResp, QueueEnqueueBatchResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
+		}
+		first := &req.Items[0]
+		out := newQueueOutcome(
+			queueScopeFromPath(first.Pointer.Scope),
+			queueNonZero16(first.GroupID, first.Pointer.Scope.L4),
+			int64(len(payload)),
+		)
+		out.attributeQueue(first.Pointer.Scope)
+		ms, tbl, _, err := n.validateQueueV2ShardByGroup(req.Header, first.Pointer.Scope.L4, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, bp, encErr := encodeQueueEnqueueBatchRespMaybePooled(poolResp, QueueEnqueueBatchResp{Err: EncodeWireError(err)})
+			out.respBP = bp
+			return msgID, b, out, encErr
+		}
+		if tbl != nil {
+			firstRow, _, hasFirstPart := tbl.RouteQueueGroupPartition(first.Pointer.Scope.L4)
+			for i := 1; i < len(req.Items); i++ {
+				scopeL4 := req.Items[i].Pointer.Scope.L4
+				if scopeL4 == first.Pointer.Scope.L4 {
+					continue
+				}
+				if hasFirstPart {
+					itemRow, itemSR, ok := tbl.RouteQueueGroupPartition(scopeL4)
+					if !ok || itemSR.ShardID != req.Header.ShardID || itemRow.PartitionID != firstRow.PartitionID {
+						reason := "queue enqueue batch item routes to a different shard"
+						if ok && itemSR.ShardID == req.Header.ShardID {
+							reason = "queue enqueue batch item routes to a different partition"
+						}
+						routeErr := &WrongShardError{
+							ShardID:         req.Header.ShardID,
+							ExpectedShardID: itemSR.ShardID,
+							TableVersion:    tbl.Version,
+							Reason:          reason,
+						}
+						out.wireErr = routeErr
+						b, bp, encErr := encodeQueueEnqueueBatchRespMaybePooled(poolResp, QueueEnqueueBatchResp{Err: EncodeWireError(routeErr)})
+						out.respBP = bp
+						return msgID, b, out, encErr
+					}
+					continue
+				}
+				expected, ok := tbl.RouteQueueGroup(scopeL4)
+				if !ok || expected.ShardID != req.Header.ShardID {
+					routeErr := &WrongShardError{
+						ShardID:         req.Header.ShardID,
+						ExpectedShardID: expected.ShardID,
+						TableVersion:    tbl.Version,
+						Reason:          "queue enqueue batch item routes to a different shard",
+					}
+					out.wireErr = routeErr
+					b, bp, encErr := encodeQueueEnqueueBatchRespMaybePooled(poolResp, QueueEnqueueBatchResp{Err: EncodeWireError(routeErr)})
+					out.respBP = bp
+					return msgID, b, out, encErr
+				}
+			}
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, first.Pointer.Scope.L4)
+		var (
+			results       []QueueEnqueueBatchItemResp
+			midBatchAbort error
+		)
+		if err == nil {
+			// Fast path: single WAL envelope via QueueGroup.EnqueueBatch with
+			// direct-to-cold routing for AtMS > now + DirectColdLeadMS.
+			batchResps, batchErr := ms.queueGroup.EnqueueBatch(ctx, partID, epoch, req.Items)
+			if batchErr == nil {
+				results = make([]QueueEnqueueBatchItemResp, len(req.Items))
+				for i := range batchResps {
+					results[i] = QueueEnqueueBatchItemResp{
+						LSN:        uint64(batchResps[i].Seq),
+						ItemIDHash: batchResps[i].ItemKey,
+					}
+				}
+			} else if !isEnqueueBatchShardErr(batchErr) {
+				// Prevalidation rejected at least one item before WAL staging;
+				// fall back to per-item enqueue to preserve exact per-item
+				// QueueEnqueueBatchItemResp semantics (duplicates, cancels, etc.).
+				results = make([]QueueEnqueueBatchItemResp, len(req.Items))
+				anyAttemptedWAL := false
+				for i := range req.Items {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						if !anyAttemptedWAL {
+							err = ctxErr
+							break
+						}
+						midBatchAbort = ctxErr
+						mapped := EncodeWireError(ctxErr)
+						for j := i; j < len(req.Items); j++ {
+							results[j] = QueueEnqueueBatchItemResp{Err: mapped}
+						}
+						break
+					}
+					res, opErr := ms.queueGroup.Enqueue(ctx, partID, epoch, req.Items[i])
+					if opErr != nil {
+						if isEnqueueBatchShardErr(opErr) {
+							isUnknown := errors.Is(opErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(opErr, engine.ErrMutationOutcomeUnknown)
+							if !anyAttemptedWAL && !isUnknown {
+								err = opErr
+								break
+							}
+							mappedErr := n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, opErr)
+							midBatchAbort = mappedErr
+							results[i] = QueueEnqueueBatchItemResp{Err: EncodeWireError(mappedErr)}
+							if i+1 < len(req.Items) {
+								tailErr := mappedErr
+								if isUnknown {
+									tailErr = n.enqueueBatchUnattemptedTailErr(ctx, ms, req.Header.ShardID)
+								}
+								tailWire := EncodeWireError(tailErr)
+								for j := i + 1; j < len(req.Items); j++ {
+									results[j] = QueueEnqueueBatchItemResp{Err: tailWire}
+								}
+							}
+							break
+						}
+						results[i] = QueueEnqueueBatchItemResp{
+							Err:             EncodeWireError(opErr),
+							ItemIDHash:      res.ItemKey,
+							ExistingGroupID: res.ExistingGroupID,
+						}
+						continue
+					}
+					anyAttemptedWAL = true
+					results[i] = QueueEnqueueBatchItemResp{
+						LSN:        uint64(res.Seq),
+						ItemIDHash: res.ItemKey,
+					}
+				}
+			} else {
+				err = batchErr
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		if err != nil {
+			out.wireErr = err
+		} else if midBatchAbort != nil {
+			out.wireErr = midBatchAbort
+		}
+		wireResp := QueueEnqueueBatchResp{Err: EncodeWireError(err)}
+		if err == nil {
+			wireResp.Results = results
+		}
+		b, bp, encErr := encodeQueueEnqueueBatchRespMaybePooled(poolResp, wireResp)
+		out.respBP = bp
+		return msgID, b, out, encErr
+
+	case MsgQueueClaimBatch:
+		req, err := DecodeQueueClaimBatchReq(payload)
+		if err != nil {
+			b, bp, encErr := encodeQueueClaimBatchRespMaybePooled(poolResp, QueueClaimBatchResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromPath(req.Req.Pointer.Scope),
+			req.Req.Pointer.Scope.L4,
+			int64(len(payload)),
+		)
+		out.attributeQueue(req.Req.Pointer.Scope)
+		var (
+			ms         *mountedShard
+			termBefore uint64
+		)
+		if req.Req.Provisional {
+			ms, _, termBefore, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.Pointer.Scope.L4, false)
+			if err == nil {
+				err = ms.replica.CheckPrimaryWrite()
+			}
+		} else {
+			ms, _, _, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, bp, encErr := encodeQueueClaimBatchRespMaybePooled(poolResp, QueueClaimBatchResp{Err: EncodeWireError(err)})
+			out.respBP = bp
+			return msgID, b, out, encErr
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Req.Pointer.Scope.L4)
+		var res stqueue.ClaimBatchResp
+		if err == nil {
+			v2Resp, cerr := ms.queueGroup.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+				Pointer:     req.Req.Pointer,
+				MaxItems:    req.Req.MaxItems,
+				LookaheadMS: req.Req.LookaheadMS,
+				LeaseTTLMS:  req.Req.LeaseTTLMS,
+				Provisional: req.Req.Provisional,
+				Sequential:  req.Req.Sequential,
+				ClientID:    req.Req.ClientID,
+			})
+			err = cerr
+			if err == nil {
+				items := convertClaimedItems(v2Resp.Items, n.clock.NowMS())
+				res = stqueue.ClaimBatchResp{
+					Items:          items,
+					RemainingCount: v2Resp.RemainingCount,
+					NextAtMS:       v2Resp.NextAtMS,
+					Parked:         v2Resp.Parked,
+					WakeAtMS:       v2Resp.WakeAtMS,
+				}
+			}
+		}
+		if req.Req.Provisional && err == nil {
+			if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+				if len(res.Items) > 0 {
+					ms.queueGroup.ReleaseVolatileTokens(partID, res.Items)
+					res = stqueue.ClaimBatchResp{}
+				}
+				err = rErr
+			}
+		}
+		if err == nil && len(res.Items) > 0 {
+			encodeClaimedItemsWireTokens(req.Header.ShardID, res.Items)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		b, bp, encErr := encodeQueueClaimBatchRespMaybePooled(poolResp, QueueClaimBatchResp{
+			Err:  EncodeWireError(err),
+			Resp: res,
+		})
+		if encErr == nil && err == nil && len(b) > queueBulkResponseMaxBytes() {
+			releaseBinBuf(bp)
+			bp = nil
+			n.log().Warn("cluster: QueueClaimBatch response exceeded MaxQueueBulkResponseBytes",
+				"node_id", n.cfg.NodeID,
+				"shard_id", req.Header.ShardID,
+				"encoded_bytes", len(b),
+				"max_bytes", queueBulkResponseMaxBytes(),
+			)
+			err = fmt.Errorf("cluster: QueueClaimBatch response size %d exceeds max bulk response size %d: %w",
+				len(b), queueBulkResponseMaxBytes(), stqueue.ErrMutationOutcomeUnknown)
+			b, bp, encErr = encodeQueueClaimBatchRespMaybePooled(poolResp, QueueClaimBatchResp{
+				Err: EncodeWireError(err),
+			})
+		}
+		out.respBP = bp
+		out.wireErr = err
+		if err == nil && len(res.Items) > 0 {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueConfirmLease:
+		req, err := DecodeQueueConfirmLeaseReq(payload)
+		if err != nil {
+			b, bp, encErr := encodeQueueConfirmLeaseRespMaybePooled(poolResp, QueueConfirmLeaseResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
+		}
+		out := newQueueOutcome(zero16, [16]byte(req.Req.ItemIDHash), int64(len(payload)))
+		ms, _, termBefore, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, false)
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, bp, encErr := encodeQueueConfirmLeaseRespMaybePooled(poolResp, QueueConfirmLeaseResp{Err: EncodeWireError(err)})
+			out.respBP = bp
+			return msgID, b, out, encErr
+		}
+		rawTok := queueV2TokenFromWire(req.Req.LeaseToken)
+		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		var expMS int64
+		if err == nil {
+			var scope stqueue.ScopePath
+			expMS, scope, err = ms.queueGroup.ConfirmLeaseWire(
+				ctx, partID, epoch, req.Req.ItemIDHash,
+				rawTok,
+				req.Req.LeaseTTLMS, req.Req.ClientID,
+			)
+			out.attributeQueue(scope)
+		}
+		if err == nil || errors.Is(err, stqueue.ErrInvalidLease) {
+			if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+				err = rErr
+				expMS = 0
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, bp, encErr := encodeQueueConfirmLeaseRespMaybePooled(poolResp, QueueConfirmLeaseResp{
+			Err:              EncodeWireError(err),
+			LeaseExpiresAtMS: expMS,
+		})
+		out.respBP = bp
+		return msgID, b, out, encErr
+
+	case MsgQueueExtendLease:
+		req, err := DecodeQueueExtendLeaseReq(payload)
+		if err != nil {
+			b, bp, encErr := encodeQueueExtendLeaseRespMaybePooled(poolResp, QueueExtendLeaseResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
+		}
+		out := newQueueOutcome(zero16, [16]byte(req.Req.ItemIDHash), int64(len(payload)))
+		var (
+			ms         *mountedShard
+			termBefore uint64
+		)
+		if req.Req.Confirm {
+			ms, _, termBefore, err = n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, false)
+			if err == nil {
+				err = ms.replica.CheckPrimaryWrite()
+			}
+		} else {
+			ms, _, _, err = n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, bp, encErr := encodeQueueExtendLeaseRespMaybePooled(poolResp, QueueExtendLeaseResp{Err: EncodeWireError(err)})
+			out.respBP = bp
+			return msgID, b, out, encErr
+		}
+		rawTok := queueV2TokenFromWire(req.Req.LeaseToken)
+		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		var expMS int64
+		if err == nil {
+			var scope stqueue.ScopePath
+			expMS, scope, err = ms.queueGroup.ExtendLeaseWire(
+				ctx, partID, epoch, req.Req.ItemIDHash,
+				rawTok,
+				req.Req.NewLeaseTTLMS, req.Req.ClientID, req.Req.Confirm,
+			)
+			out.attributeQueue(scope)
+		}
+		if req.Req.Confirm && (err == nil || errors.Is(err, stqueue.ErrInvalidLease)) {
+			if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+				err = rErr
+				expMS = 0
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, bp, encErr := encodeQueueExtendLeaseRespMaybePooled(poolResp, QueueExtendLeaseResp{
+			Err:              EncodeWireError(err),
+			LeaseExpiresAtMS: expMS,
+		})
+		out.respBP = bp
+		return msgID, b, out, encErr
+
+	case MsgQueueAckLease:
+		req, err := DecodeQueueAckLeaseReq(payload)
+		if err != nil {
+			b, bp, encErr := encodeQueueAckLeaseRespMaybePooled(poolResp, QueueAckLeaseResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
+		}
+		out := newQueueOutcome(zero16, [16]byte(req.Req.ItemIDHash), int64(len(payload)))
+		ms, _, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, bp, encErr := encodeQueueAckLeaseRespMaybePooled(poolResp, QueueAckLeaseResp{Err: EncodeWireError(err)})
+			out.respBP = bp
+			return msgID, b, out, encErr
+		}
+		rawTok := queueV2TokenFromWire(req.Req.LeaseToken)
+		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		if err == nil {
+			var scope stqueue.ScopePath
+			scope, err = ms.queueGroup.AckLeaseWire(
+				ctx, partID, epoch, req.Req.ItemIDHash,
+				rawTok,
+				req.Req.ClientID, req.Req.IdempotencyTTLMS,
+			)
+			out.attributeQueue(scope)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, bp, encErr := encodeQueueAckLeaseRespMaybePooled(poolResp, QueueAckLeaseResp{
+			Err: EncodeWireError(err),
+		})
+		out.respBP = bp
+		return msgID, b, out, encErr
+
+	case MsgQueueRequeue:
+		req, err := decodeQueueRequeueReqBorrowed(payload)
+		if err != nil {
+			b, bp, encErr := encodeQueueRequeueRespMaybePooled(poolResp, QueueRequeueResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromOptPointer(req.Req.NewPointer, zero16),
+			[16]byte(req.Req.ItemIDHash),
+			int64(len(payload)),
+		)
+		ms, tbl, _, err := n.validateQueueShardByLease(req.Header, req.Req.LeaseToken, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, bp, encErr := encodeQueueRequeueRespMaybePooled(poolResp, QueueRequeueResp{Err: EncodeWireError(err)})
+			out.respBP = bp
+			return msgID, b, out, encErr
+		}
+		rawTok := queueV2TokenFromWire(req.Req.LeaseToken)
+		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.ItemIDHash, rawTok)
+		if err == nil && req.Req.NewPointer != nil && tbl != nil {
+			if pr, sr, ok := tbl.RouteQueueGroupPartition(req.Req.NewPointer.Scope.L4); ok {
+				if sr.ShardID != req.Header.ShardID {
+					err = fmt.Errorf("cluster: requeue NewPointer routes to shard %d, expected %d: %w",
+						sr.ShardID, req.Header.ShardID, stqueue.ErrInvalidArg)
+				} else if pr.PartitionID != 0 && partID != 0 && pr.PartitionID != partID {
+					err = fmt.Errorf("cluster: requeue NewPointer routes to partition %d, expected %d: %w",
+						pr.PartitionID, partID, stqueue.ErrInvalidArg)
+				}
+			} else if target, ok := tbl.RouteQueueGroup(req.Req.NewPointer.Scope.L4); ok && target.ShardID != req.Header.ShardID {
+				err = fmt.Errorf("cluster: requeue NewPointer routes to shard %d, expected %d: %w",
+					target.ShardID, req.Header.ShardID, stqueue.ErrInvalidArg)
+			}
+		}
+		if err == nil {
+			var scope stqueue.ScopePath
+			scope, err = ms.queueGroup.RequeueWire(ctx, partID, epoch, req.Req, rawTok)
+			out.attributeQueue(scope)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, bp, encErr := encodeQueueRequeueRespMaybePooled(poolResp, QueueRequeueResp{
+			Err: EncodeWireError(err),
+		})
+		out.respBP = bp
+		return msgID, b, out, encErr
+
+	case MsgQueueUnclaimAndPark:
+		req, err := DecodeQueueUnclaimAndParkReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromPath(req.Req.Pointer.Scope),
+			req.Req.Pointer.Scope.L4,
+			int64(len(payload)),
+		)
+		out.attributeQueue(req.Req.Pointer.Scope)
+		ms, tbl, termBefore, err := n.validateQueueV2ShardByGroup(req.Header, req.Req.Pointer.Scope.L4, false)
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		v2Req := req.Req
+		var firstKey stqueue.ItemKey
+		var firstRawTok uint64
+		if len(v2Req.Items) > 0 {
+			itemsCopy := make([]stqueue.AckLeaseReq, len(v2Req.Items))
+			for i := range v2Req.Items {
+				tok := v2Req.Items[i].LeaseToken
+				if tok != 0 {
+					if tokenShard := stqueue.ShardIDFromLeaseToken(tok); tokenShard != req.Header.ShardID {
+						var tableVer uint64
+						if tbl != nil {
+							tableVer = tbl.Version
+						}
+						err = &WrongShardError{
+							ShardID:         req.Header.ShardID,
+							ExpectedShardID: tokenShard,
+							TableVersion:    tableVer,
+							Reason:          "queue lease token shard prefix mismatches header shard",
+						}
+						out.wireErr = err
+						b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{Err: EncodeWireError(err)})
+						return msgID, b, out, encErr
+					}
+				}
+				itemsCopy[i] = v2Req.Items[i]
+				itemsCopy[i].LeaseToken = queueV2TokenFromWire(tok)
+				if firstRawTok == 0 && itemsCopy[i].LeaseToken != 0 {
+					firstKey = itemsCopy[i].ItemIDHash
+					firstRawTok = itemsCopy[i].LeaseToken
+				}
+			}
+			v2Req.Items = itemsCopy
+		}
+		var (
+			partID partition.PartitionID
+			epoch  partition.OwnershipEpoch
+		)
+		if firstRawTok != 0 {
+			partID, epoch, err = n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, firstKey, firstRawTok)
+		} else {
+			partID, epoch, err = n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Req.Pointer.Scope.L4)
+		}
+		if err == nil {
+			err = ms.queueGroup.UnclaimAndPark(ctx, partID, epoch, v2Req)
+		}
+		if err == nil {
+			err = recheckRead(ms, termBefore, err)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueUnclaimAndParkResp(QueueUnclaimAndParkResp{
+			Err: EncodeWireError(err),
+		})
+		return msgID, b, out, encErr
+
+	case MsgQueueClaimWork:
+		req, err := DecodeQueueClaimWorkReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(zero16, req.Req.OwnerID, int64(len(payload)))
+		limit := n.cfg.ClaimWorkLimit
+		if limit <= 0 {
+			limit = DefaultClaimWorkLimit
+		}
+		if cur := n.claimWorkActive.Add(1); cur > int64(limit) {
+			n.claimWorkActive.Add(-1)
+			n.claimWorkRejected.Add(1)
+			limitErr := fmt.Errorf("cluster: node ClaimWork limit %d exceeded: %w", limit, statestore.ErrLimitExceeded)
+			out.wireErr = limitErr
+			b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{
+				Err: EncodeWireError(limitErr),
+			})
+			return msgID, b, out, encErr
+		}
+		defer n.claimWorkActive.Add(-1)
+
+		ms, _, termBefore, err := n.validateQueueV2ShardDirect(req.Header, false)
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+
+		cwReq := req.Req
+		cwReq.Provisional = true
+		if cwReq.LeaseTTLMS <= 0 {
+			cwReq.LeaseTTLMS = stqueue.DefaultProvisionalLeaseTTL.Milliseconds()
+		}
+		if cwReq.ShardID == 0 {
+			cwReq.ShardID = req.Header.ShardID
+		}
+
+		if cwReq.Seq != 0 && cwReq.OwnerID != zero16 && n.queueWakeHub != nil {
+			nonceKey := queueengine.ClaimWorkNonceKey{OwnerID: cwReq.OwnerID, Seq: cwReq.Seq}
+			if err := n.queueWakeHub.AcquireNonce(ctx, nonceKey); err != nil {
+				err = n.mapFencedError(req.Header.ShardID, err)
+				out.wireErr = err
+				b, encErr := EncodeQueueClaimWorkResp(QueueClaimWorkResp{Err: EncodeWireError(err)})
+				return msgID, b, out, encErr
+			}
+			defer n.queueWakeHub.ReleaseNonce(nonceKey)
+		}
+
+		var (
+			winPartID partition.PartitionID
+			epoch     partition.OwnershipEpoch
+			res       stqueue.ClaimWorkResp
+		)
+		verifyRead := func() error {
+			return recheckRead(ms, termBefore, nil)
+		}
+		if req.Header.PartitionID != 0 {
+			winPartID, epoch, err = n.resolveQueueGroupPartition(req.Header, ms.queueGroup)
+			if err == nil {
+				res, err = ms.queueGroup.ClaimWorkVerified(ctx, winPartID, epoch, cwReq, verifyRead)
+			}
+		} else {
+			winPartID, res, err = ms.queueGroup.ClaimWorkAnyPartitionVerified(ctx, cwReq, verifyRead)
+		}
+		if err == nil && len(res.Items) == 0 {
+			if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+				err = rErr
+			}
+		}
+		if err == nil && len(res.Items) > 0 {
+			encodeClaimedItemsWireTokens(req.Header.ShardID, res.Items)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, winPartID, epoch, err)
+		b, bp, encErr := encodeQueueClaimWorkRespMaybePooled(poolResp, QueueClaimWorkResp{
+			Err:  EncodeWireError(err),
+			Resp: res,
+		})
+		if encErr == nil && err == nil && len(b) > queueBulkResponseMaxBytes() {
+			releaseBinBuf(bp)
+			bp = nil
+			n.log().Warn("cluster: QueueClaimWork response exceeded MaxQueueBulkResponseBytes",
+				"node_id", n.cfg.NodeID,
+				"shard_id", req.Header.ShardID,
+				"encoded_bytes", len(b),
+				"max_bytes", queueBulkResponseMaxBytes(),
+			)
+			err = fmt.Errorf("cluster: QueueClaimWork response size %d exceeds max bulk response size %d: %w",
+				len(b), queueBulkResponseMaxBytes(), stqueue.ErrMutationOutcomeUnknown)
+			b, bp, encErr = encodeQueueClaimWorkRespMaybePooled(poolResp, QueueClaimWorkResp{
+				Err: EncodeWireError(err),
+			})
+		}
+		out.respBP = bp
+		out.wireErr = err
+		if err == nil && len(res.Items) > 0 {
+			out.readBytes = int64(len(b))
+			out.attributeQueue(res.Pointer.Scope)
+			if sc := queueScopeFromPath(res.Pointer.Scope); sc != zero16 {
+				out.queueScope = sc
+				out.hasQueueScope = true
+			}
+			if grp := queueNonZero16(res.Items[0].GroupID, res.Pointer.Scope.L4); grp != zero16 {
+				out.queueGroup = grp
+				out.hasQueueGroup = true
+			}
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueClaimWorkNode:
+		ctx, finish := engine.WithDeferredPostCommitWait(ctx)
+		defer finish()
+		return n.handleQueueClaimWorkNode(ctx, msgID, payload, poolResp)
+
+	case MsgQueueCommitLease:
+		req, err := decodeQueueCommitLeaseReqBorrowed(payload)
+		if err != nil {
+			b, bp, encErr := encodeQueueCommitLeaseRespMaybePooled(poolResp, QueueCommitLeaseResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
+		}
+		var commitScope [16]byte
+		if len(req.Req.Next) > 0 {
+			commitScope = queueScopeFromPath(req.Req.Next[0].Pointer.Scope)
+		}
+		out := newQueueOutcome(commitScope, [16]byte(req.Req.Ack.ItemIDHash), int64(len(payload)))
+		ms, tbl, _, err := n.validateQueueShardByLease(req.Header, req.Req.Ack.LeaseToken, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, bp, encErr := encodeQueueCommitLeaseRespMaybePooled(poolResp, QueueCommitLeaseResp{Err: EncodeWireError(err)})
+			out.respBP = bp
+			return msgID, b, out, encErr
+		}
+		rawTok := queueV2TokenFromWire(req.Req.Ack.LeaseToken)
+		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, req.Req.Ack.ItemIDHash, rawTok)
+		if err == nil && tbl != nil {
+			for i := range req.Req.Next {
+				if pr, sr, ok := tbl.RouteQueueGroupPartition(req.Req.Next[i].Pointer.Scope.L4); ok {
+					if sr.ShardID != req.Header.ShardID {
+						err = fmt.Errorf("cluster: commit lease next[%d] routes to shard %d, expected %d: %w",
+							i, sr.ShardID, req.Header.ShardID, stqueue.ErrInvalidArg)
+						break
+					}
+					if pr.PartitionID != 0 && partID != 0 && pr.PartitionID != partID {
+						err = fmt.Errorf("cluster: commit lease next[%d] routes to partition %d, expected %d: %w",
+							i, pr.PartitionID, partID, stqueue.ErrInvalidArg)
+						break
+					}
+				} else if target, ok := tbl.RouteQueueGroup(req.Req.Next[i].Pointer.Scope.L4); ok && target.ShardID != req.Header.ShardID {
+					err = fmt.Errorf("cluster: commit lease next[%d] routes to shard %d, expected %d: %w",
+						i, target.ShardID, req.Header.ShardID, stqueue.ErrInvalidArg)
+					break
+				}
+			}
+		}
+		var results []stqueue.EnqueueResp
+		if err == nil {
+			var scope stqueue.ScopePath
+			results, scope, err = ms.queueGroup.CommitLeaseWire(ctx, partID, epoch, req.Req, rawTok)
+			out.attributeQueue(scope)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		if err != nil {
+			results = nil
+		}
+		b, bp, encErr := encodeQueueCommitLeaseRespMaybePooled(poolResp, QueueCommitLeaseResp{
+			Err:     EncodeWireError(err),
+			Results: results,
+		})
+		out.respBP = bp
+		return msgID, b, out, encErr
+
+	case MsgQueueCancelItem:
+		req, err := DecodeQueueCancelItemReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueCancelItemResp(QueueCancelItemResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromPath(req.Req.Pointer.Scope),
+			queueNonZero16(req.Req.GroupID, [16]byte(req.Req.ItemIDHash)),
+			int64(len(payload)),
+		)
+		out.attributeQueue(req.Req.Pointer.Scope)
+		var ms *mountedShard
+		if req.Req.Pointer.Scope.L4 != zero16 {
+			ms, _, _, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		} else {
+			ms, _, _, err = n.validateQueueV2ShardDirect(req.Header, true)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueCancelItemResp(QueueCancelItemResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, req.Req.Pointer.Scope.L4)
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				if cerr := ms.queueGroup.CancelItem(ctx, tgt.partID, tgt.epoch, req.Req); cerr != nil {
+					err = cerr
+					break
+				}
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueCancelItemResp(QueueCancelItemResp{Err: EncodeWireError(err)})
+		return msgID, b, out, encErr
+
+	case MsgQueueCancelPointer:
+		req, err := DecodeQueueCancelPointerReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromPath(req.Pointer.Scope),
+			req.Pointer.Scope.L4,
+			int64(len(payload)),
+		)
+		out.attributeQueue(req.Pointer.Scope)
+		ms, _, _, err := n.validateQueueV2ShardByGroup(req.Header, req.Pointer.Scope.L4, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Pointer.Scope.L4)
+		if err == nil {
+			err = ms.queueGroup.CancelPointer(ctx, partID, epoch, req.Pointer)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueCancelPointerResp(QueueCancelPointerResp{Err: EncodeWireError(err)})
+		return msgID, b, out, encErr
+
+	case MsgQueueCancelGroup:
+		req, err := DecodeQueueCancelGroupReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueCancelGroupResp(QueueCancelGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(req.Req.GroupScope, req.Req.GroupID, int64(len(payload)))
+		var ms *mountedShard
+		if req.Req.GroupScope != zero16 {
+			ms, _, _, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.GroupScope, true)
+		} else {
+			ms, _, _, err = n.validateQueueV2ShardDirect(req.Header, true)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueCancelGroupResp(QueueCancelGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, req.Req.GroupScope)
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				if cerr := ms.queueGroup.CancelGroup(ctx, tgt.partID, tgt.epoch, req.Req); cerr != nil {
+					err = cerr
+					break
+				}
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueCancelGroupResp(QueueCancelGroupResp{Err: EncodeWireError(err)})
+		return msgID, b, out, encErr
+
+	case MsgQueueBulkCancel:
+		req, err := DecodeQueueBulkCancelReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueBulkCancelResp(QueueBulkCancelResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(req.Req.GroupScope, req.Req.GroupScope, int64(len(payload)))
+		var ms *mountedShard
+		if req.Req.GroupScope != zero16 {
+			ms, _, _, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.GroupScope, true)
+		} else {
+			ms, _, _, err = n.validateQueueV2ShardDirect(req.Header, true)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueBulkCancelResp(QueueBulkCancelResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, req.Req.GroupScope)
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				if cerr := ms.queueGroup.BulkCancel(ctx, tgt.partID, tgt.epoch, req.Req); cerr != nil {
+					err = cerr
+					break
+				}
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueBulkCancelResp(QueueBulkCancelResp{Err: EncodeWireError(err)})
+		return msgID, b, out, encErr
+
+	case MsgQueueParkBucket:
+		req, err := DecodeQueueParkBucketReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromPath(req.Req.Pointer.Scope),
+			req.Req.Pointer.Scope.L4,
+			int64(len(payload)),
+		)
+		out.attributeQueue(req.Req.Pointer.Scope)
+		ms, _, _, err := n.validateQueueV2ShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Req.Pointer.Scope.L4)
+		if err == nil {
+			err = ms.queueGroup.ParkBucket(ctx, partID, epoch, req.Req)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueParkBucketResp(QueueParkBucketResp{Err: EncodeWireError(err)})
+		return msgID, b, out, encErr
+
+	case MsgQueueWakeGroup:
+		req, err := DecodeQueueWakeGroupReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromOptPointer(req.Req.Pointer, req.Req.GroupScope),
+			wakeGroupScope(req.Req),
+			int64(len(payload)),
+		)
+		if req.Req.Pointer == nil && req.Req.GroupScope == zero16 {
+			out.wireErr = stqueue.ErrInvalidArg
+			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(stqueue.ErrInvalidArg)})
+			return msgID, b, out, encErr
+		}
+		ms, _, termBefore, err := n.validateQueueV2ShardByGroup(req.Header, wakeGroupScope(req.Req), false)
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, wakeGroupScope(req.Req))
+		if err == nil {
+			err = ms.queueGroup.WakeGroup(ctx, partID, epoch, req.Req)
+		}
+		if err == nil {
+			err = recheckRead(ms, termBefore, err)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueWakeGroupResp(QueueWakeGroupResp{Err: EncodeWireError(err)})
+		return msgID, b, out, encErr
+
+	case MsgQueueScavenge:
+		req, err := DecodeQueueScavengeReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueScavengeResp(QueueScavengeResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(zero16, zero16, int64(len(payload)))
+		ms, _, termBefore, err := n.validateQueueV2ShardDirect(req.Header, false)
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueScavengeResp(QueueScavengeResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetPartitions(req.Header, ms.queueGroup)
+		var (
+			res        stqueue.ScavengeResp
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				partRes, serr := ms.queueGroup.Scavenge(ctx, tgt.partID, tgt.epoch, req.Req)
+				if serr != nil {
+					err = serr
+					break
+				}
+				res.Requeued += partRes.Requeued
+				res.ProvisionalRequeued += partRes.ProvisionalRequeued
+				res.ConfirmedRequeued += partRes.ConfirmedRequeued
+				res.DroppedCanceled += partRes.DroppedCanceled
+				res.ScavengeDropped += partRes.ScavengeDropped
+			}
+		}
+		if err == nil {
+			err = recheckRead(ms, termBefore, err)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		if err != nil {
+			res = stqueue.ScavengeResp{}
+		}
+		b, encErr := EncodeQueueScavengeResp(QueueScavengeResp{
+			Err:  EncodeWireError(err),
+			Resp: res,
+		})
+		return msgID, b, out, encErr
+
+	case MsgQueueItemsByGroup:
+		req, err := DecodeQueueItemsByGroupReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueItemsByGroupResp(QueueItemsByGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(req.Req.GroupScope, req.Req.GroupID, 0)
+		var (
+			ms         *mountedShard
+			termBefore uint64
+		)
+		if req.Req.GroupScope != zero16 {
+			ms, _, termBefore, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.GroupScope, false)
+		} else {
+			ms, _, termBefore, err = n.validateQueueV2ShardDirect(req.Header, false)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueItemsByGroupResp(QueueItemsByGroupResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, req.Req.GroupScope)
+		res := stqueue.ItemsByGroupResp{GroupID: req.Req.GroupID}
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				partRes, serr := ms.queueGroup.ItemsByGroup(ctx, tgt.partID, tgt.epoch, req.Req.GroupID)
+				if serr != nil {
+					err = serr
+					break
+				}
+				res.Items = append(res.Items, partRes.Items...)
+			}
+		}
+		var truncated bool
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			res = stqueue.ItemsByGroupResp{}
+		} else {
+			res.Items = filterItemsByGroupCursor(res.Items, req.HasAfterCursor, req.AfterItemIDHash)
+			res.Items, truncated = truncateItemsByGroup(res.Items, queueBulkResponseMaxBytes())
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueItemsByGroupResp(QueueItemsByGroupResp{
+			Err:       EncodeWireError(err),
+			GroupID:   res.GroupID,
+			Items:     res.Items,
+			Truncated: truncated,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueStats:
+		req, err := DecodeQueueStatsReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueStatsResp(QueueStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(zero16, zero16, 0)
+		ms, _, termBefore, err := n.validateQueueV2ShardDirect(req.Header, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueStatsResp(QueueStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetPartitions(req.Header, ms.queueGroup)
+		var (
+			stats      stqueue.QueueStats
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				ps, serr := ms.queueGroup.Stats(ctx, tgt.partID, tgt.epoch)
+				if serr != nil {
+					err = serr
+					break
+				}
+				stats.BacklogSize += ps.BacklogSize
+				stats.InProgCount += ps.InProgCount
+				stats.ReadyPointerCount += ps.ReadyPointerCount
+				stats.ParkedPointerCount += ps.ParkedPointerCount
+				stats.HotItemCount += ps.HotItemCount
+				stats.L0ItemCount += ps.L0ItemCount
+				stats.ColdItemCount += ps.ColdItemCount
+				stats.PendingFinalizeCount += ps.PendingFinalizeCount
+				stats.AllocatedHotChunks += ps.AllocatedHotChunks
+				stats.AllocatedHotBytes += ps.AllocatedHotBytes
+				stats.OverlayBytes += ps.OverlayBytes
+				stats.CanceledGroups += ps.CanceledGroups
+				stats.CanceledItems += ps.CanceledItems
+				stats.CanceledPointers += ps.CanceledPointers
+				stats.BulkCancelRules += ps.BulkCancelRules
+				stats.ScavengeDropped += ps.ScavengeDropped
+				if ps.CommittedLSN > stats.CommittedLSN {
+					stats.CommittedLSN = ps.CommittedLSN
+				}
+				if ps.PersistedCommitLSN > stats.PersistedCommitLSN {
+					stats.PersistedCommitLSN = ps.PersistedCommitLSN
+				}
+				if ps.AppliedLSN > stats.AppliedLSN {
+					stats.AppliedLSN = ps.AppliedLSN
+				}
+				if ps.CheckpointLSN > stats.CheckpointLSN {
+					stats.CheckpointLSN = ps.CheckpointLSN
+				}
+			}
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			stats = stqueue.QueueStats{}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueStatsResp(QueueStatsResp{
+			Err:   EncodeWireError(err),
+			Stats: stats,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueGroupSketches:
+		req, err := DecodeQueueGroupSketchesReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueGroupSketchesResp(QueueGroupSketchesResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(req.GroupScope, req.GroupScope, 0)
+		ms, _, termBefore, err := n.validateQueueV2ShardByGroup(req.Header, req.GroupScope, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueGroupSketchesResp(QueueGroupSketchesResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.GroupScope)
+		var (
+			snap  stqueue.GroupSketchesSnapshot
+			found bool
+		)
+		if err == nil {
+			snap, found, err = ms.queueGroup.GroupSketches(ctx, partID, epoch, req.GroupScope)
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			snap = stqueue.GroupSketchesSnapshot{}
+			found = false
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueGroupSketchesResp(QueueGroupSketchesResp{
+			Err:      EncodeWireError(err),
+			Found:    found,
+			Snapshot: snap,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueTelemetrySnapshot:
+		req, err := DecodeQueueTelemetrySnapshotReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(zero16, zero16, 0)
+		ms, _, termBefore, err := n.validateQueueV2ShardDirect(req.Header, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetPartitions(req.Header, ms.queueGroup)
+		var (
+			snap       stqueue.TopKSnapshot
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil && len(targets) > 0 {
+			if len(targets) == 1 {
+				lastPartID, lastEpoch = targets[0].partID, targets[0].epoch
+				snap, err = ms.queueGroup.TelemetrySnapshot(ctx, targets[0].partID, targets[0].epoch, req.NowMS, req.Opts)
+			} else {
+				snaps := make([]stqueue.TopKSnapshot, 0, len(targets))
+				for _, tgt := range targets {
+					lastPartID, lastEpoch = tgt.partID, tgt.epoch
+					ps, serr := ms.queueGroup.TelemetrySnapshot(ctx, tgt.partID, tgt.epoch, req.NowMS, req.Opts)
+					if serr != nil {
+						err = serr
+						break
+					}
+					snaps = append(snaps, ps)
+				}
+				if err == nil {
+					snap = queueengine.MergeTopKSnapshots(snaps...)
+				}
+			}
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			snap = stqueue.TopKSnapshot{}
+		} else {
+			boundTelemetrySnapshot(&snap, queueBulkResponseMaxBytes(), req.Opts.IncludeLatency)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := encodeQueueTelemetrySnapshotResp(QueueTelemetrySnapshotResp{
+			Err:      EncodeWireError(err),
+			Snapshot: snap,
+		}, req.Opts.IncludeLatency)
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueClientDeathStats:
+		req, err := DecodeQueueClientDeathStatsReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueClientDeathStatsResp(QueueClientDeathStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(zero16, zero16, 0)
+		ms, _, termBefore, err := n.validateQueueV2ShardDirect(req.Header, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueClientDeathStatsResp(QueueClientDeathStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetPartitions(req.Header, ms.queueGroup)
+		var (
+			snap       stqueue.ClientDeathSnapshot
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil && len(targets) > 0 {
+			if len(targets) == 1 {
+				lastPartID, lastEpoch = targets[0].partID, targets[0].epoch
+				snap, err = ms.queueGroup.ClientDeathStats(ctx, targets[0].partID, targets[0].epoch)
+			} else {
+				snaps := make([]stqueue.ClientDeathSnapshot, 0, len(targets))
+				for _, tgt := range targets {
+					lastPartID, lastEpoch = tgt.partID, tgt.epoch
+					ps, serr := ms.queueGroup.ClientDeathStats(ctx, tgt.partID, tgt.epoch)
+					if serr != nil {
+						err = serr
+						break
+					}
+					snaps = append(snaps, ps)
+				}
+				if err == nil {
+					snap = queueengine.MergeClientDeathSnapshots(snaps...)
+				}
+			}
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			snap = stqueue.ClientDeathSnapshot{}
+		} else {
+			boundClientDeathSnapshot(&snap, queueBulkResponseMaxBytes())
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueClientDeathStatsResp(QueueClientDeathStatsResp{
+			Err:      EncodeWireError(err),
+			Snapshot: snap,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueInspectBucket:
+		req, err := DecodeQueueInspectBucketReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueInspectBucketResp(QueueInspectBucketResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(queueScopeFromPath(req.Pointer.Scope), req.Pointer.Scope.L4, 0)
+		out.attributeQueue(req.Pointer.Scope)
+		ms, _, termBefore, err := n.validateQueueV2ShardByGroup(req.Header, req.Pointer.Scope.L4, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueInspectBucketResp(QueueInspectBucketResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Pointer.Scope.L4)
+		var (
+			ins   stqueue.BucketInspection
+			found bool
+		)
+		if err == nil {
+			ins, found, err = ms.queueGroup.InspectBucket(ctx, partID, epoch, req.Pointer)
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			ins = stqueue.BucketInspection{}
+			found = false
+		} else if found {
+			boundBucketInspection(&ins, queueBulkResponseMaxBytes())
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueInspectBucketResp(QueueInspectBucketResp{
+			Err:        EncodeWireError(err),
+			Found:      found,
+			Inspection: ins,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueInspectItem:
+		req, err := DecodeQueueInspectItemReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueInspectItemResp(QueueInspectItemResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromOptPointer(req.Req.Pointer, req.Req.GroupScope),
+			[16]byte(req.Req.ItemIDHash),
+			0,
+		)
+		ms, _, termBefore, err := n.validateQueueV2ShardDirect(req.Header, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueInspectItemResp(QueueInspectItemResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		inspScope := req.Req.GroupScope
+		if inspScope == zero16 && req.Req.Pointer != nil {
+			inspScope = req.Req.Pointer.Scope.L4
+		}
+		targets, err := n.resolveQueueGroupTargetsForItemLookup(req.Header, ms.queueGroup, inspScope)
+		var (
+			ins        stqueue.ItemInspection
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			if len(targets) == 0 {
+				err = stqueue.ErrNotFound
+			} else {
+				found := false
+				for _, tgt := range targets {
+					lastPartID, lastEpoch = tgt.partID, tgt.epoch
+					pi, serr := ms.queueGroup.InspectItem(ctx, tgt.partID, tgt.epoch, req.Req.ItemIDHash)
+					if serr == nil {
+						ins = pi
+						found = true
+						break
+					}
+					if errors.Is(serr, stqueue.ErrNotFound) {
+						continue
+					}
+					err = serr
+					break
+				}
+				if err == nil && !found {
+					err = stqueue.ErrNotFound
+				}
+			}
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			ins = stqueue.ItemInspection{}
+		} else if ins.Item.LeaseToken != 0 {
+			ins.Item.LeaseToken = wireLeaseTokenFromQueueV2(req.Header.ShardID, ins.Item.LeaseToken)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueInspectItemResp(QueueInspectItemResp{
+			Err:        EncodeWireError(err),
+			Inspection: ins,
+		})
+		if err == nil {
+			out.attributeQueue(ins.Item.Pointer.Scope)
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueSetScopePriority:
+		req, err := DecodeQueueSetScopePriorityReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueSetScopePriorityResp(QueueSetScopePriorityResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		prioScope := req.Req.ScopeID
+		prioGroup := req.Req.ScopeID
+		var routeScope [16]byte
+		if req.Req.Level == stqueue.ScopeLevelPointer {
+			prioScope = queueScopeFromPath(req.Req.Pointer.Scope)
+			prioGroup = req.Req.Pointer.Scope.L4
+			routeScope = req.Req.Pointer.Scope.L4
+		} else if req.Req.Level == stqueue.ScopeLevelL4 {
+			routeScope = req.Req.ScopeID
+		}
+		out := newQueueOutcome(prioScope, prioGroup, int64(len(payload)))
+		var ms *mountedShard
+		switch {
+		case req.Req.Level == stqueue.ScopeLevelPointer:
+			ms, _, _, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.Pointer.Scope.L4, true)
+		case req.Req.Level == stqueue.ScopeLevelL4 && req.Req.ScopeID != zero16:
+			ms, _, _, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.ScopeID, true)
+		default:
+			ms, _, _, err = n.validateQueueV2ShardDirect(req.Header, true)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueSetScopePriorityResp(QueueSetScopePriorityResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, routeScope)
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				if serr := ms.queueGroup.SetScopePriority(ctx, tgt.partID, tgt.epoch, req.Req); serr != nil {
+					err = serr
+					break
+				}
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueSetScopePriorityResp(QueueSetScopePriorityResp{Err: EncodeWireError(err)})
+		return msgID, b, out, encErr
+
+	case MsgQueuePauseScope:
+		req, err := DecodeQueuePauseScopeReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueuePauseScopeResp(QueuePauseScopeResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(req.Req.ScopeID, req.Req.ScopeID, int64(len(payload)))
+		var (
+			ms         *mountedShard
+			routeScope [16]byte
+		)
+		if req.Req.Level == stqueue.ScopeLevelL4 && req.Req.ScopeID != zero16 {
+			routeScope = req.Req.ScopeID
+			ms, _, _, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.ScopeID, true)
+		} else {
+			ms, _, _, err = n.validateQueueV2ShardDirect(req.Header, true)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueuePauseScopeResp(QueuePauseScopeResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, routeScope)
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				if serr := ms.queueGroup.PauseScope(ctx, tgt.partID, tgt.epoch, req.Req); serr != nil {
+					err = serr
+					break
+				}
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueuePauseScopeResp(QueuePauseScopeResp{Err: EncodeWireError(err)})
+		return msgID, b, out, encErr
+
+	case MsgQueueUnpauseScope:
+		req, err := DecodeQueueUnpauseScopeReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueUnpauseScopeResp(QueueUnpauseScopeResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(req.Req.ScopeID, req.Req.ScopeID, int64(len(payload)))
+		var (
+			ms         *mountedShard
+			routeScope [16]byte
+		)
+		if req.Req.Level == stqueue.ScopeLevelL4 && req.Req.ScopeID != zero16 {
+			routeScope = req.Req.ScopeID
+			ms, _, _, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.ScopeID, true)
+		} else {
+			ms, _, _, err = n.validateQueueV2ShardDirect(req.Header, true)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueUnpauseScopeResp(QueueUnpauseScopeResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, routeScope)
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				if serr := ms.queueGroup.UnpauseScope(ctx, tgt.partID, tgt.epoch, req.Req); serr != nil {
+					err = serr
+					break
+				}
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueUnpauseScopeResp(QueueUnpauseScopeResp{Err: EncodeWireError(err)})
+		return msgID, b, out, encErr
+
+	case MsgQueueIsScopePaused:
+		req, err := DecodeQueueIsScopePausedReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueIsScopePausedResp(QueueIsScopePausedResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(req.ScopeID, req.ScopeID, 0)
+		var (
+			ms         *mountedShard
+			termBefore uint64
+			routeScope [16]byte
+		)
+		if req.Level == stqueue.ScopeLevelL4 && req.ScopeID != zero16 {
+			routeScope = req.ScopeID
+			ms, _, termBefore, err = n.validateQueueV2ShardByGroup(req.Header, req.ScopeID, false)
+		} else {
+			ms, _, termBefore, err = n.validateQueueV2ShardDirect(req.Header, false)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueIsScopePausedResp(QueueIsScopePausedResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, routeScope)
+		var (
+			paused     bool
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				pp, serr := ms.queueGroup.IsScopePaused(ctx, tgt.partID, tgt.epoch, req.Level, req.ScopeID)
+				if serr != nil {
+					err = serr
+					break
+				}
+				if pp {
+					paused = true
+					break
+				}
+			}
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			paused = false
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueIsScopePausedResp(QueueIsScopePausedResp{
+			Err:    EncodeWireError(err),
+			Paused: paused,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueGetItem:
+		req, err := DecodeQueueGetItemReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueGetItemResp(QueueGetItemResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromOptPointer(req.Req.Pointer, req.Req.GroupScope),
+			[16]byte(req.Req.ItemIDHash),
+			0,
+		)
+		ms, _, termBefore, err := n.validateQueueV2ShardDirect(req.Header, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueGetItemResp(QueueGetItemResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		getScope := req.Req.GroupScope
+		if getScope == zero16 && req.Req.Pointer != nil {
+			getScope = req.Req.Pointer.Scope.L4
+		}
+		targets, err := n.resolveQueueGroupTargetsForItemLookup(req.Header, ms.queueGroup, getScope)
+		var (
+			item       stqueue.StoredItem
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			if len(targets) == 0 {
+				err = stqueue.ErrNotFound
+			} else {
+				found := false
+				for _, tgt := range targets {
+					lastPartID, lastEpoch = tgt.partID, tgt.epoch
+					it, serr := ms.queueGroup.GetItem(ctx, tgt.partID, tgt.epoch, req.Req.ItemIDHash)
+					if serr == nil {
+						item = it
+						found = true
+						break
+					}
+					if errors.Is(serr, stqueue.ErrNotFound) {
+						continue
+					}
+					err = serr
+					break
+				}
+				if err == nil && !found {
+					err = stqueue.ErrNotFound
+				}
+			}
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			item = stqueue.StoredItem{}
+		} else if item.LeaseToken != 0 {
+			item.LeaseToken = wireLeaseTokenFromQueueV2(req.Header.ShardID, item.LeaseToken)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueGetItemResp(QueueGetItemResp{
+			Err:  EncodeWireError(err),
+			Item: item,
+		})
+		if err == nil {
+			out.attributeQueue(item.Pointer.Scope)
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueuePeekPointer:
+		req, err := DecodeQueuePeekPointerReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueuePeekPointerResp(QueuePeekPointerResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromPath(req.Req.Pointer.Scope),
+			req.Req.Pointer.Scope.L4,
+			0,
+		)
+		out.attributeQueue(req.Req.Pointer.Scope)
+		ms, _, termBefore, err := n.validateQueueV2ShardByGroup(req.Header, req.Req.Pointer.Scope.L4, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueuePeekPointerResp(QueuePeekPointerResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Req.Pointer.Scope.L4)
+		var items []stqueue.StoredItem
+		if err == nil {
+			items, err = ms.queueGroup.PeekPointer(ctx, partID, epoch, req.Req)
+		}
+		var truncated bool
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			items = nil
+		} else {
+			for i := range items {
+				if items[i].LeaseToken != 0 {
+					items[i].LeaseToken = wireLeaseTokenFromQueueV2(req.Header.ShardID, items[i].LeaseToken)
+				}
+			}
+			items, truncated = truncatePeekPointerItems(items, queueBulkResponseMaxBytes())
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueuePeekPointerResp(QueuePeekPointerResp{
+			Err:       EncodeWireError(err),
+			Items:     items,
+			Truncated: truncated,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueScopeStats:
+		req, err := DecodeQueueScopeStatsReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueScopeStatsResp(QueueScopeStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(queueScopeFromPath(req.Scope), req.Scope.L4, 0)
+		out.attributeQueue(req.Scope)
+		var (
+			ms         *mountedShard
+			termBefore uint64
+			routeScope [16]byte
+		)
+		if req.Level == stqueue.ScopeLevelL4 && req.Scope.L4 != zero16 {
+			routeScope = req.Scope.L4
+			ms, _, termBefore, err = n.validateQueueV2ShardByGroup(req.Header, req.Scope.L4, false)
+		} else {
+			ms, _, termBefore, err = n.validateQueueV2ShardDirect(req.Header, false)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueScopeStatsResp(QueueScopeStatsResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, routeScope)
+		var (
+			stats      stqueue.ScopeStatsResp
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				ps, serr := ms.queueGroup.ScopeStats(ctx, tgt.partID, tgt.epoch, req.Scope, req.Level)
+				if serr != nil {
+					err = serr
+					break
+				}
+				stats.ReadyCount += ps.ReadyCount
+				stats.FutureCount += ps.FutureCount
+				stats.InProgCount += ps.InProgCount
+				stats.ParkedCount += ps.ParkedCount
+				stats.ColdCount += ps.ColdCount
+				stats.PointerCount += ps.PointerCount
+			}
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			stats = stqueue.ScopeStatsResp{}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueScopeStatsResp(QueueScopeStatsResp{
+			Err:   EncodeWireError(err),
+			Stats: stats,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueListPointers:
+		req, err := DecodeQueueListPointersReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueListPointersResp(QueueListPointersResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(queueScopeFromPath(req.Scope), req.Scope.L4, 0)
+		out.attributeQueue(req.Scope)
+		var (
+			ms         *mountedShard
+			termBefore uint64
+			routeScope [16]byte
+		)
+		if req.Level == stqueue.ScopeLevelL4 && req.Scope.L4 != zero16 {
+			routeScope = req.Scope.L4
+			ms, _, termBefore, err = n.validateQueueV2ShardByGroup(req.Header, req.Scope.L4, false)
+		} else {
+			ms, _, termBefore, err = n.validateQueueV2ShardDirect(req.Header, false)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueListPointersResp(QueueListPointersResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, routeScope)
+		var (
+			ptrs       []stqueue.PointerSummary
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				pp, serr := ms.queueGroup.ListPointers(ctx, tgt.partID, tgt.epoch, req.Scope, req.Level)
+				if serr != nil {
+					err = serr
+					break
+				}
+				ptrs = append(ptrs, pp...)
+			}
+		}
+		var truncated bool
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			ptrs = nil
+		} else {
+			ptrs = filterListPointersCursor(ptrs, req.HasAfterCursor, req.AfterPointerHash)
+			ptrs, truncated = truncateListPointers(ptrs, queueBulkResponseMaxBytes())
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueListPointersResp(QueueListPointersResp{
+			Err:       EncodeWireError(err),
+			Pointers:  ptrs,
+			Truncated: truncated,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueReadyPointers:
+		req, err := DecodeQueueReadyPointersReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueReadyPointersResp(QueueReadyPointersResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(zero16, zero16, 0)
+		ms, _, termBefore, err := n.validateQueueV2ShardDirect(req.Header, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueReadyPointersResp(QueueReadyPointersResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		targets, err := n.resolveQueueGroupTargetPartitions(req.Header, ms.queueGroup)
+		var (
+			events     []stqueue.ReadyEvent
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				pe, serr := ms.queueGroup.ReadyPointers(ctx, tgt.partID, tgt.epoch)
+				if serr != nil {
+					err = serr
+					break
+				}
+				events = append(events, pe...)
+			}
+		}
+		var truncated bool
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			events = nil
+		} else {
+			events = filterReadyPointersCursor(events, req.HasAfterCursor, req.AfterPointerHash)
+			events, truncated = truncateReadyPointers(events, queueBulkResponseMaxBytes())
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueReadyPointersResp(QueueReadyPointersResp{
+			Err:       EncodeWireError(err),
+			Events:    events,
+			Truncated: truncated,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueMutateItemByID:
+		req, err := DecodeQueueMutateItemByIDReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(
+			queueScopeFromOptPointer(req.Req.Pointer, req.Req.GroupScope),
+			[16]byte(req.Req.ItemIDHash),
+			int64(len(payload)),
+		)
+		ms, _, _, err := n.validateQueueV2ShardDirect(req.Header, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		mutScope := req.Req.GroupScope
+		if mutScope == zero16 && req.Req.Pointer != nil {
+			mutScope = req.Req.Pointer.Scope.L4
+		}
+		targets, err := n.resolveQueueGroupTargetsForItemLookup(req.Header, ms.queueGroup, mutScope)
+		var (
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+		)
+		if err == nil {
+			if len(targets) == 0 {
+				err = stqueue.ErrNotFound
+			} else {
+				found := false
+				for _, tgt := range targets {
+					lastPartID, lastEpoch = tgt.partID, tgt.epoch
+					merr := ms.queueGroup.MutateItemByID(ctx, tgt.partID, tgt.epoch, req.Req)
+					if merr == nil {
+						found = true
+						break
+					}
+					if errors.Is(merr, stqueue.ErrNotFound) {
+						continue
+					}
+					err = merr
+					break
+				}
+				if err == nil && !found {
+					err = stqueue.ErrNotFound
+				}
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueMutateItemByIDResp(QueueMutateItemByIDResp{Err: EncodeWireError(err)})
+		return msgID, b, out, encErr
+
+	case MsgQueueGetSingleton:
+		req, err := DecodeQueueGetSingletonReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueGetSingletonResp(QueueGetSingletonResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(req.ScopeL4, req.KeyHash, 0)
+		ms, _, termBefore, err := n.validateQueueV2ShardByGroup(req.Header, req.ScopeL4, false)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueGetSingletonResp(QueueGetSingletonResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.ScopeL4)
+		var (
+			gid   [16]byte
+			found bool
+		)
+		if err == nil {
+			gid, found, err = ms.queueGroup.GetSingletonRunID(ctx, partID, epoch, req.ScopeL4, req.KeyHash)
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			gid = [16]byte{}
+			found = false
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueGetSingletonResp(QueueGetSingletonResp{
+			Err:     EncodeWireError(err),
+			Found:   found,
+			GroupID: gid,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueReleaseSingleton:
+		req, err := DecodeQueueReleaseSingletonReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueReleaseSingletonResp(QueueReleaseSingletonResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(
+			req.Req.ScopeL4,
+			queueNonZero16(req.Req.ExpectedGroupID, req.Req.KeyHash),
+			int64(len(payload)),
+		)
+		ms, _, _, err := n.validateQueueV2ShardByGroup(req.Header, req.Req.ScopeL4, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueReleaseSingletonResp(QueueReleaseSingletonResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Req.ScopeL4)
+		var (
+			prevGID  [16]byte
+			released bool
+		)
+		if err == nil {
+			prevGID, released, err = ms.queueGroup.ReleaseSingleton(ctx, partID, epoch, req.Req)
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		if err != nil {
+			prevGID = [16]byte{}
+			released = false
+		}
+		b, encErr := EncodeQueueReleaseSingletonResp(QueueReleaseSingletonResp{
+			Err:         EncodeWireError(err),
+			Released:    released,
+			PrevGroupID: prevGID,
+		})
+		return msgID, b, out, encErr
+
+	case MsgQueueInspectRun:
+		req, err := DecodeQueueInspectRunReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueInspectRunResp(QueueInspectRunResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		out := newQueueOutcome(req.ScopeL4, req.GroupID, 0)
+		var (
+			ms         *mountedShard
+			termBefore uint64
+		)
+		if req.ScopeL4 != zero16 {
+			ms, _, termBefore, err = n.validateQueueV2ShardByGroup(req.Header, req.ScopeL4, false)
+		} else {
+			ms, _, termBefore, err = n.validateQueueV2ShardDirect(req.Header, false)
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueInspectRunResp(QueueInspectRunResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		var (
+			targets    []queueGroupPartitionTarget
+			lastPartID partition.PartitionID
+			lastEpoch  partition.OwnershipEpoch
+			res        stqueue.InspectRunResp
+		)
+		err = recheckRead(ms, termBefore, nil)
+		if err == nil {
+			targets, err = n.resolveQueueGroupTargetsForScope(req.Header, ms.queueGroup, req.ScopeL4)
+		}
+		if err == nil {
+			for _, tgt := range targets {
+				lastPartID, lastEpoch = tgt.partID, tgt.epoch
+				pr, serr := ms.queueGroup.InspectRun(ctx, tgt.partID, tgt.epoch, req.ScopeL4, req.GroupID)
+				if serr != nil {
+					if errors.Is(serr, stqueue.ErrRunNotTracked) {
+						continue
+					}
+					err = serr
+					break
+				}
+				res.NormalJobs += pr.NormalJobs
+				res.Finalizing = res.Finalizing || pr.Finalizing
+				res.Tracked = res.Tracked || pr.Tracked
+				res.HasSingleton = res.HasSingleton || pr.HasSingleton
+			}
+		}
+		if err = recheckRead(ms, termBefore, err); err != nil {
+			res = stqueue.InspectRunResp{}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, lastPartID, lastEpoch, err)
+		out.wireErr = err
+		b, encErr := EncodeQueueInspectRunResp(QueueInspectRunResp{
+			Err:  EncodeWireError(err),
+			Resp: res,
+		})
+		if err == nil {
+			out.readBytes = int64(len(b))
+		}
+		return msgID, b, out, encErr
+
+	case MsgQueueConfirmLeaseBatch:
+		req, err := DecodeQueueConfirmLeaseBatchReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueConfirmLeaseBatchResp(QueueConfirmLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		var firstItem [16]byte
+		if len(req.Req.Items) > 0 {
+			firstItem = [16]byte(req.Req.Items[0].ItemIDHash)
+		}
+		out := newQueueOutcome(zero16, firstItem, int64(len(payload)))
+		var (
+			ms         *mountedShard
+			tbl        *Table
+			termBefore uint64
+		)
+		if req.Req.Park != nil {
+			out.attributeQueue(req.Req.Park.Pointer.Scope)
+			ms, tbl, termBefore, err = n.validateQueueV2ShardByGroup(req.Header, req.Req.Park.Pointer.Scope.L4, false)
+		} else {
+			ms, tbl, termBefore, err = n.validateQueueV2ShardDirect(req.Header, false)
+		}
+		if err == nil {
+			err = ms.replica.CheckPrimaryWrite()
+		}
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueConfirmLeaseBatchResp(QueueConfirmLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		if len(req.Req.Items) > stqueue.MaxLeaseBatchItems {
+			err = stqueue.ErrInvalidArg
+			out.wireErr = err
+			b, encErr := EncodeQueueConfirmLeaseBatchResp(QueueConfirmLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		v2Items := make([]stqueue.ConfirmLeaseReq, len(req.Req.Items))
+		for i := range req.Req.Items {
+			tok := req.Req.Items[i].LeaseToken
+			if tok != 0 {
+				if tokenShard := stqueue.ShardIDFromLeaseToken(tok); tokenShard != req.Header.ShardID {
+					var tableVer uint64
+					if tbl != nil {
+						tableVer = tbl.Version
+					}
+					err = &WrongShardError{
+						ShardID:         req.Header.ShardID,
+						ExpectedShardID: tokenShard,
+						TableVersion:    tableVer,
+						Reason:          "queue lease token shard prefix mismatches header shard",
+					}
+					out.wireErr = err
+					b, encErr := EncodeQueueConfirmLeaseBatchResp(QueueConfirmLeaseBatchResp{Err: EncodeWireError(err)})
+					return msgID, b, out, encErr
+				}
+			}
+			v2Items[i] = req.Req.Items[i]
+			v2Items[i].LeaseToken = queueV2TokenFromWire(tok)
+		}
+		var firstKey stqueue.ItemKey
+		var firstRawTok uint64
+		for i := range v2Items {
+			if v2Items[i].LeaseToken != 0 {
+				firstKey = v2Items[i].ItemIDHash
+				firstRawTok = v2Items[i].LeaseToken
+				break
+			}
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, firstKey, firstRawTok)
+		var res stqueue.ConfirmLeaseBatchResp
+		if err == nil {
+			if req.Header.PartitionID == 0 && (len(v2Items) > 1 || req.Req.Park != nil) {
+				// Group items by their owning partition so batches spanning
+				// multiple partitions hosted by this QueueGroup confirm cleanly.
+				type partBatch struct {
+					partID  partition.PartitionID
+					epoch   partition.OwnershipEpoch
+					indices []int
+					items   []stqueue.ConfirmLeaseReq
+					park    *stqueue.ConfirmLeasePark
+				}
+				byPart := make(map[partition.PartitionID]*partBatch, 2)
+				var order []partition.PartitionID
+				for i := range v2Items {
+					pid, ep, ok := ms.queueGroup.ResolvePartitionForLease(ctx, v2Items[i].ItemIDHash, v2Items[i].LeaseToken)
+					if !ok {
+						pid, ep = partID, epoch
+					} else {
+						ep = n.resolveQueueGroupPartitionEpoch(req.Header, ms.queueGroup, pid, ep)
+					}
+					pb := byPart[pid]
+					if pb == nil {
+						pb = &partBatch{partID: pid, epoch: ep}
+						byPart[pid] = pb
+						order = append(order, pid)
+					}
+					pb.indices = append(pb.indices, i)
+					pb.items = append(pb.items, v2Items[i])
+				}
+				if req.Req.Park != nil {
+					parkPID, parkEp, parkErr := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Req.Park.Pointer.Scope.L4)
+					if parkErr != nil {
+						err = parkErr
+					} else {
+						pb := byPart[parkPID]
+						if pb == nil {
+							pb = &partBatch{partID: parkPID, epoch: parkEp}
+							byPart[parkPID] = pb
+							order = append(order, parkPID)
+						}
+						pb.park = req.Req.Park
+					}
+				}
+				if err == nil && len(order) == 1 {
+					pb := byPart[order[0]]
+					partID, epoch = pb.partID, pb.epoch
+					v2Req := req.Req
+					v2Req.Items = pb.items
+					v2Req.Park = pb.park
+					res, err = ms.queueGroup.ConfirmLeaseBatch(ctx, partID, epoch, v2Req)
+				} else if err == nil {
+					res.Results = make([]stqueue.ConfirmLeaseItemResult, len(v2Items))
+					anyCommitted := false
+					for bi, pid := range order {
+						pb := byPart[pid]
+						subRes, subErr := ms.queueGroup.ConfirmLeaseBatch(ctx, pb.partID, pb.epoch, stqueue.ConfirmLeaseBatchReq{
+							Items: pb.items,
+							Park:  pb.park,
+						})
+						if subErr != nil {
+							mappedSubErr := n.mapQueueGroupRPCErr(req.Header.ShardID, pb.partID, pb.epoch, subErr)
+							if !anyCommitted {
+								partID, epoch = pb.partID, pb.epoch
+								err = subErr
+								res = stqueue.ConfirmLeaseBatchResp{}
+								break
+							}
+							// Preserve already-committed results from earlier partitions
+							// and mark remaining partitions' items with mappedSubErr.
+							for _, remPID := range order[bi:] {
+								for _, origIdx := range byPart[remPID].indices {
+									res.Results[origIdx] = stqueue.ConfirmLeaseItemResult{Err: mappedSubErr}
+								}
+							}
+							break
+						}
+						anyCommitted = true
+						for j, origIdx := range pb.indices {
+							if j < len(subRes.Results) {
+								res.Results[origIdx] = subRes.Results[j]
+							}
+						}
+					}
+				}
+			} else {
+				v2Req := req.Req
+				v2Req.Items = v2Items
+				res, err = ms.queueGroup.ConfirmLeaseBatch(ctx, partID, epoch, v2Req)
+			}
+		}
+		if err == nil {
+			if rErr := recheckRead(ms, termBefore, nil); rErr != nil {
+				err = rErr
+				res = stqueue.ConfirmLeaseBatchResp{}
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		wireResp := QueueConfirmLeaseBatchResp{
+			Err: EncodeWireError(err),
+		}
+		if err == nil && len(res.Results) > 0 {
+			wireResp.Results = make([]QueueConfirmLeaseBatchItemResp, len(res.Results))
+			for i := range res.Results {
+				wireResp.Results[i] = QueueConfirmLeaseBatchItemResp{
+					Err:              EncodeWireError(res.Results[i].Err),
+					LeaseExpiresAtMS: res.Results[i].LeaseExpiresAtMS,
+				}
+			}
+		}
+		b, bp, encErr := encodeQueueConfirmLeaseBatchRespMaybePooled(poolResp, wireResp)
+		out.respBP = bp
+		return msgID, b, out, encErr
+
+	case MsgQueueAckLeaseBatch:
+		req, err := DecodeQueueAckLeaseBatchReq(payload)
+		if err != nil {
+			b, encErr := EncodeQueueAckLeaseBatchResp(QueueAckLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, queueDecodeErrOutcome(err), encErr
+		}
+		var firstItem [16]byte
+		if len(req.Req.Items) > 0 {
+			firstItem = [16]byte(req.Req.Items[0].ItemIDHash)
+		}
+		out := newQueueOutcome(zero16, firstItem, int64(len(payload)))
+		ms, tbl, _, err := n.validateQueueV2ShardDirect(req.Header, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, encErr := EncodeQueueAckLeaseBatchResp(QueueAckLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		if len(req.Req.Items) > stqueue.MaxLeaseBatchItems {
+			err = stqueue.ErrInvalidArg
+			out.wireErr = err
+			b, encErr := EncodeQueueAckLeaseBatchResp(QueueAckLeaseBatchResp{Err: EncodeWireError(err)})
+			return msgID, b, out, encErr
+		}
+		v2Items := make([]stqueue.AckLeaseReq, len(req.Req.Items))
+		for i := range req.Req.Items {
+			tok := req.Req.Items[i].LeaseToken
+			if tok != 0 {
+				if tokenShard := stqueue.ShardIDFromLeaseToken(tok); tokenShard != req.Header.ShardID {
+					var tableVer uint64
+					if tbl != nil {
+						tableVer = tbl.Version
+					}
+					err = &WrongShardError{
+						ShardID:         req.Header.ShardID,
+						ExpectedShardID: tokenShard,
+						TableVersion:    tableVer,
+						Reason:          "queue lease token shard prefix mismatches header shard",
+					}
+					out.wireErr = err
+					b, encErr := EncodeQueueAckLeaseBatchResp(QueueAckLeaseBatchResp{Err: EncodeWireError(err)})
+					return msgID, b, out, encErr
+				}
+			}
+			v2Items[i] = req.Req.Items[i]
+			v2Items[i].LeaseToken = queueV2TokenFromWire(tok)
+		}
+		var firstKey stqueue.ItemKey
+		var firstRawTok uint64
+		for i := range v2Items {
+			if v2Items[i].LeaseToken != 0 {
+				firstKey = v2Items[i].ItemIDHash
+				firstRawTok = v2Items[i].LeaseToken
+				break
+			}
+		}
+		partID, epoch, err := n.resolveQueueGroupPartitionForLease(ctx, req.Header, ms.queueGroup, firstKey, firstRawTok)
+		var res stqueue.AckLeaseBatchResp
+		if err == nil {
+			if req.Header.PartitionID == 0 && len(v2Items) > 1 {
+				type partBatch struct {
+					partID  partition.PartitionID
+					epoch   partition.OwnershipEpoch
+					indices []int
+					items   []stqueue.AckLeaseReq
+				}
+				byPart := make(map[partition.PartitionID]*partBatch, 2)
+				var order []partition.PartitionID
+				for i := range v2Items {
+					pid, ep, ok := ms.queueGroup.ResolvePartitionForLease(ctx, v2Items[i].ItemIDHash, v2Items[i].LeaseToken)
+					if !ok {
+						pid, ep = partID, epoch
+					} else {
+						ep = n.resolveQueueGroupPartitionEpoch(req.Header, ms.queueGroup, pid, ep)
+					}
+					pb := byPart[pid]
+					if pb == nil {
+						pb = &partBatch{partID: pid, epoch: ep}
+						byPart[pid] = pb
+						order = append(order, pid)
+					}
+					pb.indices = append(pb.indices, i)
+					pb.items = append(pb.items, v2Items[i])
+				}
+				if len(order) == 1 {
+					pb := byPart[order[0]]
+					partID, epoch = pb.partID, pb.epoch
+					v2Req := req.Req
+					v2Req.Items = pb.items
+					res, err = ms.queueGroup.AckLeaseBatch(ctx, partID, epoch, v2Req)
+				} else {
+					res.Results = make([]stqueue.AckLeaseItemResult, len(v2Items))
+					anyCommitted := false
+					for bi, pid := range order {
+						pb := byPart[pid]
+						subRes, subErr := ms.queueGroup.AckLeaseBatch(ctx, pb.partID, pb.epoch, stqueue.AckLeaseBatchReq{Items: pb.items})
+						if subErr != nil {
+							mappedSubErr := n.mapQueueGroupRPCErr(req.Header.ShardID, pb.partID, pb.epoch, subErr)
+							if !anyCommitted {
+								partID, epoch = pb.partID, pb.epoch
+								err = subErr
+								res = stqueue.AckLeaseBatchResp{}
+								break
+							}
+							// Preserve already-committed results from earlier partitions
+							// and mark remaining partitions' items with mappedSubErr.
+							for _, remPID := range order[bi:] {
+								for _, origIdx := range byPart[remPID].indices {
+									res.Results[origIdx] = stqueue.AckLeaseItemResult{Err: mappedSubErr}
+								}
+							}
+							break
+						}
+						anyCommitted = true
+						for j, origIdx := range pb.indices {
+							if j < len(subRes.Results) {
+								res.Results[origIdx] = subRes.Results[j]
+							}
+						}
+					}
+				}
+			} else {
+				v2Req := req.Req
+				v2Req.Items = v2Items
+				res, err = ms.queueGroup.AckLeaseBatch(ctx, partID, epoch, v2Req)
+			}
+		}
+		err = n.mapQueueGroupRPCErr(req.Header.ShardID, partID, epoch, err)
+		out.wireErr = err
+		wireResp := QueueAckLeaseBatchResp{
+			Err: EncodeWireError(err),
+		}
+		if err == nil && len(res.Results) > 0 {
+			wireResp.Results = make([]QueueAckLeaseBatchItemResp, len(res.Results))
+			for i := range res.Results {
+				wireResp.Results[i] = QueueAckLeaseBatchItemResp{
+					Err: EncodeWireError(res.Results[i].Err),
+				}
+			}
+		}
+		b, bp, encErr := encodeQueueAckLeaseBatchRespMaybePooled(poolResp, wireResp)
+		out.respBP = bp
+		return msgID, b, out, encErr
+
+	default:
+		err := fmt.Errorf("%w: unsupported queue client msgID %d", ErrInvalidMessage, msgID)
+		return msgID, EncodeErrorResp(err), queueDecodeErrOutcome(err), nil
+	}
+}

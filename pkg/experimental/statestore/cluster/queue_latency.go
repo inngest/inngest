@@ -73,10 +73,22 @@ func (n *Node) queueLatency(scope queue.ScopePath, level uint8, shardID int) *Qu
 	}
 	var out *QueueLatency
 	for _, ms := range n.localPrimaryQueueShards(filter) {
+		if ms.queue == nil && ms.queueGroup == nil {
+			continue
+		}
 		if out == nil {
 			out = &QueueLatency{}
 		}
 		term := ms.replica.CurrentTerm()
+		if ms.queueGroup != nil {
+			shardLat, err := ms.queueGroup.QueueLatencySnapshot(n.clock.NowMS(), scope, level)
+			if recheckRead(ms, term, err) != nil {
+				out.Partial = true
+				continue
+			}
+			out.Merge(shardLat)
+			continue
+		}
 		var row queue.ScopeLatency
 		var shard QueueLatency
 		err := ms.queue.WithTable(func(t *queueengine.Table) error {

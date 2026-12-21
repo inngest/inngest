@@ -256,8 +256,12 @@ type Table struct {
 	// QueueSlots maps each slot to the queue shard that owns its group scopes.
 	// a table with no queue shards leaves the field out, so its bytes are the
 	// same as a table written before queue shards existed.
-	QueueSlots SlotTable        `json:"queue_slots,omitzero"`
-	Epochs     []PlacementEpoch `json:"epochs"`
+	QueueSlots SlotTable `json:"queue_slots,omitzero"`
+	// QueueSlotPartitions maps each Queue routing slot to its stable logical
+	// PartitionID when QueuePartitionCount > 0. Left omitted on tables without
+	// logical Queue slot partitions so legacy tables encode identically.
+	QueueSlotPartitions SlotTable        `json:"queue_slot_partitions,omitzero"`
+	Epochs              []PlacementEpoch `json:"epochs"`
 	// TargetVoters is the Raft voter count that each Raft leader restores.
 	// CmdInit sets it, so every leader uses the same count.
 	TargetVoters int `json:"target_voters,omitempty"`
@@ -343,6 +347,7 @@ type Command struct {
 	NumKVShards         int       `json:"num_kv_shards,omitempty"`
 	KVPartitionCount    int       `json:"kv_partition_count,omitempty"`
 	NumQueueShards      int       `json:"num_queue_shards,omitempty"`
+	QueuePartitionCount int       `json:"queue_partition_count,omitempty"`
 	InitialEpochStartMS int64     `json:"initial_epoch_start_ms,omitempty"`
 	LeaseTTLMS          int64     `json:"lease_ttl_ms,omitempty"`
 	MaxDriftMS          int64     `json:"max_drift_ms,omitempty"`
@@ -490,28 +495,29 @@ func (t *Table) Clone() *Table {
 		return NewTable()
 	}
 	c := &Table{
-		Version:          t.Version,
-		RF:               t.RF,
-		LeaseTTLMS:       t.LeaseTTLMS,
-		MaxDriftMS:       t.MaxDriftMS,
-		NextNonce:        t.NextNonce,
-		NextShardID:      t.NextShardID,
-		MaxLeaderNowMS:   t.MaxLeaderNowMS,
-		TargetVoters:     t.TargetVoters,
-		MinFormatVersion: t.MinFormatVersion,
-		RunSlotSalt:      t.RunSlotSalt,
-		Nodes:            make(map[string]NodeRow, len(t.Nodes)),
-		Shards:           make(map[uint32]ShardRow, len(t.Shards)),
-		RunShardIDs:      slices.Clone(t.RunShardIDs),
-		IdemShardIDs:     slices.Clone(t.IdemShardIDs),
-		IdemSlots:        t.IdemSlots.Clone(),
-		KVShardIDs:       slices.Clone(t.KVShardIDs),
-		KVSlots:          t.KVSlots.Clone(),
-		KVSlotPartitions: t.KVSlotPartitions.Clone(),
-		NextTargetGen:    t.NextTargetGen,
-		QueueShardIDs:    slices.Clone(t.QueueShardIDs),
-		QueueSlots:       t.QueueSlots.Clone(),
-		Epochs:           make([]PlacementEpoch, len(t.Epochs)),
+		Version:             t.Version,
+		RF:                  t.RF,
+		LeaseTTLMS:          t.LeaseTTLMS,
+		MaxDriftMS:          t.MaxDriftMS,
+		NextNonce:           t.NextNonce,
+		NextShardID:         t.NextShardID,
+		MaxLeaderNowMS:      t.MaxLeaderNowMS,
+		TargetVoters:        t.TargetVoters,
+		MinFormatVersion:    t.MinFormatVersion,
+		RunSlotSalt:         t.RunSlotSalt,
+		Nodes:               make(map[string]NodeRow, len(t.Nodes)),
+		Shards:              make(map[uint32]ShardRow, len(t.Shards)),
+		RunShardIDs:         slices.Clone(t.RunShardIDs),
+		IdemShardIDs:        slices.Clone(t.IdemShardIDs),
+		IdemSlots:           t.IdemSlots.Clone(),
+		KVShardIDs:          slices.Clone(t.KVShardIDs),
+		KVSlots:             t.KVSlots.Clone(),
+		KVSlotPartitions:    t.KVSlotPartitions.Clone(),
+		NextTargetGen:       t.NextTargetGen,
+		QueueShardIDs:       slices.Clone(t.QueueShardIDs),
+		QueueSlots:          t.QueueSlots.Clone(),
+		QueueSlotPartitions: t.QueueSlotPartitions.Clone(),
+		Epochs:              make([]PlacementEpoch, len(t.Epochs)),
 	}
 	if len(t.Partitions) > 0 {
 		c.Partitions = make(map[partition.PartitionID]PartitionRow, len(t.Partitions))
@@ -751,6 +757,35 @@ func (t *Table) RouteQueue(slot uint16) (ShardRow, bool) {
 		return ShardRow{}, false
 	}
 	return row, true
+}
+
+// RouteQueuePartition resolves a queue routing slot deterministically to its
+// logical PartitionRow and current owning Queue ShardRow when
+// QueueSlotPartitions is populated.
+func (t *Table) RouteQueuePartition(slot uint16) (PartitionRow, ShardRow, bool) {
+	if t == nil {
+		return PartitionRow{}, ShardRow{}, false
+	}
+	pidRaw, ok := t.QueueSlotPartitions.Route(slot)
+	if !ok {
+		return PartitionRow{}, ShardRow{}, false
+	}
+	part, ok := t.Partitions[partition.PartitionID(pidRaw)]
+	if !ok || part.Kind != ShardKindQueue {
+		return PartitionRow{}, ShardRow{}, false
+	}
+	row, ok := t.Shards[part.OwnerGroupID]
+	if !ok || row.Kind != ShardKindQueue {
+		return PartitionRow{}, ShardRow{}, false
+	}
+	return part.clone(), row, true
+}
+
+// RouteQueueGroupPartition resolves a queue group scope (Scope.L4) to its
+// logical PartitionRow and current owning Queue ShardRow when
+// QueueSlotPartitions is populated.
+func (t *Table) RouteQueueGroupPartition(groupScope [16]byte) (PartitionRow, ShardRow, bool) {
+	return t.RouteQueuePartition(QueueSlot(groupScope))
 }
 
 // RouteQueueGroup resolves a queue group scope (ScopePath.L4) deterministically
@@ -1195,6 +1230,9 @@ func (t *Table) applyInit(cmd Command) error {
 		t.QueueShardIDs = append(t.QueueShardIDs, id)
 	}
 	t.QueueSlots = NewEvenSlotTable(t.QueueShardIDs)
+	if err := t.initQueuePartitions(cmd.QueuePartitionCount); err != nil {
+		return err
+	}
 
 	if len(epochShards) > 0 {
 		t.Epochs = []PlacementEpoch{
@@ -1623,6 +1661,9 @@ func (t *Table) applyAddShards(cmd Command) error {
 	}
 	if kind == ShardKindQueue && len(t.QueueSlots.shards) == 0 {
 		t.QueueSlots = NewEvenSlotTable(t.QueueShardIDs)
+		if err := t.initQueuePartitions(cmd.QueuePartitionCount); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -2351,6 +2392,15 @@ func (t *Table) validatePartitionInvariants() error {
 			return fmt.Errorf("kv slot partitions table has %d slots, expected %d", len(t.KVSlotPartitions.shards), SlotCount)
 		}
 	}
+	hasQueueSlotPartitions := len(t.QueueSlotPartitions.shards) > 0
+	if hasQueueSlotPartitions {
+		if len(t.QueueShardIDs) == 0 {
+			return fmt.Errorf("queue slot partitions table has %d slots but there are no queue shards", len(t.QueueSlotPartitions.shards))
+		}
+		if len(t.QueueSlotPartitions.shards) != SlotCount {
+			return fmt.Errorf("queue slot partitions table has %d slots, expected %d", len(t.QueueSlotPartitions.shards), SlotCount)
+		}
+	}
 	hasKVPartitions := false
 	for id, p := range t.Partitions {
 		if id != p.PartitionID {
@@ -2447,6 +2497,21 @@ func (t *Table) validatePartitionInvariants() error {
 			}
 		}
 	}
+	if hasQueueSlotPartitions {
+		if len(t.QueueSlots.shards) != SlotCount {
+			return fmt.Errorf("queue slot table has %d slots, expected %d", len(t.QueueSlots.shards), SlotCount)
+		}
+		for slot, pidRaw := range t.QueueSlotPartitions.shards {
+			pid := partition.PartitionID(pidRaw)
+			p, ok := t.Partitions[pid]
+			if !ok || p.Kind != ShardKindQueue {
+				return fmt.Errorf("queue slot %d points at partition %d, which is missing or not a queue partition", slot, pid)
+			}
+			if t.QueueSlots.shards[slot] != p.OwnerGroupID {
+				return fmt.Errorf("queue slot %d points at shard %d, expected partition %d owner %d", slot, t.QueueSlots.shards[slot], pid, p.OwnerGroupID)
+			}
+		}
+	}
 	return nil
 }
 
@@ -2505,11 +2570,69 @@ func (t *Table) initKVPartitions(requestedCount int) error {
 	return nil
 }
 
+func (t *Table) initQueuePartitions(requestedCount int) error {
+	if len(t.QueueShardIDs) == 0 || requestedCount == 0 {
+		return nil
+	}
+	if requestedCount < 0 {
+		return fmt.Errorf("%w: QueuePartitionCount must be >= 0, got %d", ErrInvalidCommand, requestedCount)
+	}
+	if requestedCount > SlotCount {
+		return fmt.Errorf("%w: QueuePartitionCount %d exceeds maximum %d", ErrInvalidCommand, requestedCount, SlotCount)
+	}
+	if requestedCount < len(t.QueueShardIDs) {
+		return fmt.Errorf("%w: QueuePartitionCount (%d) must be >= NumQueueShards (%d)", ErrInvalidCommand, requestedCount, len(t.QueueShardIDs))
+	}
+	groups := slices.Clone(t.QueueShardIDs)
+	slices.Sort(groups)
+
+	var maxExisting partition.PartitionID
+	for id := range t.Partitions {
+		if id > maxExisting {
+			maxExisting = id
+		}
+	}
+	if uint64(maxExisting) > math.MaxUint32-uint64(requestedCount) {
+		return fmt.Errorf("%w: queue partition ID range (%d+%d) exceeds uint32 bound", ErrInvalidCommand, maxExisting, requestedCount)
+	}
+	if t.Partitions == nil {
+		t.Partitions = make(map[partition.PartitionID]PartitionRow, requestedCount)
+	}
+	partIDs := make([]uint32, requestedCount)
+	for i := range requestedCount {
+		pid := partition.PartitionID(uint64(maxExisting) + uint64(i) + 1)
+		if _, exists := t.Partitions[pid]; exists {
+			return fmt.Errorf("%w: partition ID %d already exists", ErrAlreadyExists, pid)
+		}
+		partIDs[i] = uint32(pid)
+		ownerGroup := groups[i*len(groups)/requestedCount]
+		t.Partitions[pid] = PartitionRow{
+			PartitionID:    pid,
+			Kind:           ShardKindQueue,
+			OwnerGroupID:   ownerGroup,
+			OwnershipEpoch: 1,
+			OwnerActivated: true,
+		}
+	}
+	t.QueueSlotPartitions = NewEvenSlotTable(partIDs)
+	t.QueueSlots = t.QueueSlotPartitions.mapSlots(func(pid uint32) uint32 {
+		return t.Partitions[partition.PartitionID(pid)].OwnerGroupID
+	})
+	return nil
+}
+
 func (t *Table) syncKVSlotsForPartition(pid partition.PartitionID, ownerGroupID uint32) {
 	if uint64(pid) > math.MaxUint32 {
 		return
 	}
 	t.KVSlots.setSlotsMatching(t.KVSlotPartitions, uint32(pid), ownerGroupID)
+}
+
+func (t *Table) syncQueueSlotsForPartition(pid partition.PartitionID, ownerGroupID uint32) {
+	if uint64(pid) > math.MaxUint32 || len(t.QueueSlotPartitions.shards) == 0 {
+		return
+	}
+	t.QueueSlots.setSlotsMatching(t.QueueSlotPartitions, uint32(pid), ownerGroupID)
 }
 
 func (t *Table) partitionAtEpoch(pid partition.PartitionID, expectedEpoch partition.OwnershipEpoch) (PartitionRow, error) {
@@ -2666,6 +2789,8 @@ func (t *Table) applyPartitionPublishOwner(cmd Command) error {
 	t.Partitions[cmd.PartitionID] = row
 	if row.Kind == ShardKindKV {
 		t.syncKVSlotsForPartition(cmd.PartitionID, row.OwnerGroupID)
+	} else if row.Kind == ShardKindQueue {
+		t.syncQueueSlotsForPartition(cmd.PartitionID, row.OwnerGroupID)
 	}
 	return nil
 }
@@ -2857,6 +2982,8 @@ func (t *Table) applyPartitionRecoverDeadDest(cmd Command) error {
 	t.Partitions[cmd.PartitionID] = row
 	if row.Kind == ShardKindKV {
 		t.syncKVSlotsForPartition(cmd.PartitionID, row.OwnerGroupID)
+	} else if row.Kind == ShardKindQueue {
+		t.syncQueueSlotsForPartition(cmd.PartitionID, row.OwnerGroupID)
 	}
 	return nil
 }

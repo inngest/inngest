@@ -6,16 +6,20 @@ import "testing"
 
 func TestRuntimeBandsValidOrder(t *testing.T) {
 	var (
+		qPoolInit    Mutex[QueuePoolInit]
 		kvSweep      Mutex[KVSweep]
+		qgPartStage  Mutex[QueueGroupPartStage]
 		rtReclaim    Mutex[RuntimeReclaim]
 		rtApply      Mutex[RuntimeApply]
 		qgSnapImport RWMutex[QueueGroupSnapImport]
+		qgPartGC     Mutex[QueueGroupPartGC]
 		kvQueue      Mutex[KVQueue]
 		qColdGate    Mutex[QueueColdGate]
 		qOrder       Mutex[QueueOrder]
 		qgStageOrder Mutex[QueueGroupStageOrder]
 		rtStage      RWMutex[RuntimeStage]
 		qgCtrlApply  Mutex[QueueGroupControlApply]
+		qgOutbox     Mutex[QueueGroupOutbox]
 		qCold        Mutex[QueueCold]
 		qTombLeaf    RWMutex[QueueTombLeaf]
 		qReadyBudget Mutex[QueueReadyBudget]
@@ -38,11 +42,14 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 		rtSnapPins   Mutex[RuntimeSnapPins]
 	)
 
-	// Band 1 sits below KVSweep and above both KV and Queue engine locks.
+	// Band 1 sits below QueuePoolInit/KVSweep/QueueGroupPartStage and above both KV and Queue engine locks.
+	qPoolInit.Lock()
 	kvSweep.Lock()
+	qgPartStage.Lock()
 	rtReclaim.Lock()
 	rtApply.Lock()
 	qgSnapImport.RLock()
+	qgPartGC.Lock()
 	kvQueue.Lock()
 	qColdGate.Lock()
 	qOrder.Lock()
@@ -50,6 +57,7 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	// Band 2 sits inside both engines (below KVQueue and QueueOrder) and above QueueCold.
 	rtStage.RLock()
 	qgCtrlApply.Lock()
+	qgOutbox.Lock()
 	qCold.Lock()
 	qTombLeaf.RLock()
 	qReadyBudget.Lock()
@@ -92,16 +100,20 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	qReadyBudget.Unlock()
 	qTombLeaf.RUnlock()
 	qCold.Unlock()
+	qgOutbox.Unlock()
 	qgCtrlApply.Unlock()
 	rtStage.RUnlock()
 	qgStageOrder.Unlock()
 	qOrder.Unlock()
 	qColdGate.Unlock()
 	kvQueue.Unlock()
+	qgPartGC.Unlock()
 	qgSnapImport.RUnlock()
 	rtApply.Unlock()
 	rtReclaim.Unlock()
+	qgPartStage.Unlock()
 	kvSweep.Unlock()
+	qPoolInit.Unlock()
 }
 
 func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
@@ -255,5 +267,37 @@ func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
 		qArena.Lock()
 		defer qArena.Unlock()
 		mustPanic(t, qArenaBudget.Lock, "lock order", "QueueArenaBudget", "QueueArena")
+	})
+
+	t.Run("RuntimeApply_before_QueueGroupPartStage", func(t *testing.T) {
+		var qgPartStage Mutex[QueueGroupPartStage]
+		var rtApply Mutex[RuntimeApply]
+		rtApply.Lock()
+		defer rtApply.Unlock()
+		mustPanic(t, qgPartStage.Lock, "lock order", "QueueGroupPartStage", "RuntimeApply")
+	})
+
+	t.Run("QueueGroupOutbox_before_RuntimeStage", func(t *testing.T) {
+		var rtStage RWMutex[RuntimeStage]
+		var qgOutbox Mutex[QueueGroupOutbox]
+		qgOutbox.Lock()
+		defer qgOutbox.Unlock()
+		mustPanic(t, rtStage.Lock, "lock order", "RuntimeStage", "QueueGroupOutbox")
+	})
+
+	t.Run("QueueGroupPartGC_before_QueueGroupSnapImport", func(t *testing.T) {
+		var qgSnapImport RWMutex[QueueGroupSnapImport]
+		var qgPartGC Mutex[QueueGroupPartGC]
+		qgPartGC.Lock()
+		defer qgPartGC.Unlock()
+		mustPanic(t, qgSnapImport.RLock, "lock order", "QueueGroupSnapImport", "QueueGroupPartGC")
+	})
+
+	t.Run("ColdStoreWrite_before_QueueGroupPartGC", func(t *testing.T) {
+		var qgPartGC Mutex[QueueGroupPartGC]
+		var csWrite Mutex[ColdStoreWrite]
+		csWrite.Lock()
+		defer csWrite.Unlock()
+		mustPanic(t, qgPartGC.Lock, "lock order", "QueueGroupPartGC", "ColdStoreWrite")
 	})
 }

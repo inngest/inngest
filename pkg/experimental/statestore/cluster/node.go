@@ -24,12 +24,15 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
@@ -339,6 +342,18 @@ type NodeConfig struct {
 	QueueUseMemColdIndex        bool
 	QueueColdIndexMemTableBytes int
 	QueuePebbleFS               vfs.FS
+	// QueueV2 enables the Queue v2 storage engine (QueueGroup, shared
+	// pebblepool-queue, node-wide ElasticArenaBudget, and shared coldlog
+	// ReadBufferPool). Default false preserves legacy QueueShard behavior.
+	QueueV2                     bool
+	QueuePebblePoolDBs          int
+	QueueDirectColdLeadMS       int64
+	QueueMaxSegmentsPerSST      int
+	QueueMaxSSTDueSpanMS        int64
+	QueueColdLogSegmentBytes    int64
+	QueueColdLogSealIdleAge     time.Duration
+	QueueReadPoolMaxBytes       int64
+	QueueReadPoolMaxTenantBytes int64
 	QueueOverlayBytes           int64
 	QueueOverlayPressureBytes   int64
 	// QueueArenaMaxBytes caps each mounted queue shard's off-heap user-data
@@ -622,6 +637,7 @@ type contextReclaimableStore interface {
 var (
 	_ contextReclaimableStore  = (*KVShard)(nil)
 	_ contextReclaimableStore  = (*KVGroup)(nil)
+	_ contextReclaimableStore  = (*QueueGroup)(nil)
 	_ contextReclaimableStore  = (*IdemStore)(nil)
 	_ contextReclaimableStore  = (*engine.Engine)(nil)
 	_ healthCheckStore         = (*engine.Engine)(nil)
@@ -647,6 +663,7 @@ var (
 	_ stuckFencedEscalatableStore = (*IdemStore)(nil)
 	_ stuckFencedEscalatableStore = (*KVShard)(nil)
 	_ stuckFencedEscalatableStore = (*KVGroup)(nil)
+	_ stuckFencedEscalatableStore = (*QueueGroup)(nil)
 )
 
 type mountedShard struct {
@@ -659,6 +676,7 @@ type mountedShard struct {
 	kvPebble            bool
 	kvBulkReadSem       chan struct{}
 	queue               *QueueShard
+	queueGroup          *QueueGroup
 	queuePebble         bool
 	queueRotateTrigger  func(nowMS, lookaheadMS int64)
 	queueHasMatPending  func() bool
@@ -729,6 +747,9 @@ func (ms *mountedShard) mountedStore() shardStore {
 	}
 	if ms.queue != nil {
 		return ms.queue
+	}
+	if ms.queueGroup != nil {
+		return ms.queueGroup
 	}
 	return nil
 }
@@ -885,6 +906,12 @@ type Node struct {
 	queueWakeHub      *nodeQueueWakeHub
 	queueRotateProbe  atomic.Pointer[queueRotateProbePool]
 	readyHubBudget    *queueengine.ElasticReadyHubBudget
+	queuePoolInitMu   lockrank.Mutex[lockrank.QueuePoolInit]
+	queuePool         *pebblepool.Pool
+	queueMemPool      *pebblepool.MemPool
+	queueArenaBudget  *queuev2.ElasticArenaBudget
+	queueReadBufPool  *coldlog.ReadBufferPool
+	queueColdIOPool   *sys.IOPool
 
 	idemCacheMu sync.Mutex
 	idemCache   *pebble.Cache
@@ -2850,7 +2877,7 @@ func (n *Node) ReclaimSharedWAL() (int, error) {
 		}
 		replicas = make([]*mountedShard, 0, len(dirtyIDs)+len(n.nonRuntimeShards))
 		for _, id := range dirtyIDs {
-			if ms := n.replicas[id]; ms != nil && (ms.kvGroup != nil || ms.queue != nil || ms.idem != nil || ms.eng != nil) {
+			if ms := n.replicas[id]; ms != nil && (ms.kvGroup != nil || ms.queue != nil || ms.queueGroup != nil || ms.idem != nil || ms.eng != nil) {
 				replicas = append(replicas, ms)
 			}
 		}
@@ -2984,6 +3011,8 @@ func (n *Node) reclaimStripe(parentCtx context.Context, coord *wal.NodeWALCoordi
 		} else if ms.kvGroup != nil && (shardErr != nil || ms.kvGroup.HasPendingReclaim() || ms.kvGroup.HasPendingApply()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
 		} else if ms.queue != nil && (shardErr != nil || ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply()) {
+			n.reclaimDirty.MarkDirty(ms.shardID)
+		} else if ms.queueGroup != nil && (shardErr != nil || ms.queueGroup.HasPendingReclaim() || ms.queueGroup.HasPendingApply()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
 		} else if ms.idem != nil && (shardErr != nil || ms.idem.HasPendingReclaim() || ms.idem.HasSweepableData()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
@@ -3493,6 +3522,11 @@ func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool
 				firstErr = syncErr
 			}
 		}
+		if ms.queueGroup != nil {
+			if syncErr := ms.queueGroup.SyncPartitionsFromTable(tbl); syncErr != nil && firstErr == nil {
+				firstErr = syncErr
+			}
+		}
 		if st := ms.mountedStore(); st != nil {
 			if st.IsFenced() {
 				ms.unfenceReclaimNotified.Store(false)
@@ -3693,6 +3727,7 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 		runCount, queueCount, kvCount, idemCount int
 		runEngines                               []*engine.Engine
 		queueShards                              []*QueueShard
+		queueGroups                              []*QueueGroup
 		kvGroups                                 []*KVGroup
 		idemStores                               []*IdemStore
 		replicas                                 []*Replica
@@ -3711,6 +3746,9 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 			if ms.queue != nil {
 				queueCount++
 				queueShards = append(queueShards, ms.queue)
+			} else if ms.queueGroup != nil {
+				queueCount++
+				queueGroups = append(queueGroups, ms.queueGroup)
 			}
 		case ShardKindKV:
 			if ms.kvGroup != nil {
@@ -3805,10 +3843,25 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 					)
 				}
 			}
+			for _, qg := range queueGroups {
+				if hub := qg.ReadyHub(); hub != nil {
+					n.readyHubBudget.Register(hub)
+					hub.SetAllLimits(
+						n.cfg.QueueReadyHubMaxEntries,
+						n.cfg.QueueReadyHubMaxEntriesPerScope,
+						n.cfg.QueueReadyHubMaxEntriesPerL1,
+					)
+				}
+			}
 		} else if n.cfg.QueueReadyHubMaxEntriesPerL1 > 0 {
 			perL1Entries := max(1, n.cfg.QueueReadyHubMaxEntriesPerL1/queueCount)
 			for _, qs := range queueShards {
 				if hub := qs.ReadyHub(); hub != nil {
+					hub.SetL1Limit(perL1Entries)
+				}
+			}
+			for _, qg := range queueGroups {
+				if hub := qg.ReadyHub(); hub != nil {
 					hub.SetL1Limit(perL1Entries)
 				}
 			}
@@ -3825,6 +3878,9 @@ func (n *Node) rebalancePerShardMemoryCaps() {
 		}
 		for _, qs := range queueShards {
 			qs.SetMaxOverlayBytes(perShardStaging)
+		}
+		for _, qg := range queueGroups {
+			qg.SetMaxOverlayBytes(perShardStaging)
 		}
 		for _, kv := range kvGroups {
 			kv.SetMaxOverlayBytes(perShardStaging)
@@ -4351,10 +4407,16 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	n.sweepDirty.Remove(ms.shardID)
 	n.queueLeaderDirty.Remove(ms.shardID)
 	n.queueMaintDirty.Remove(ms.shardID)
-	if ms.queue != nil {
+	if ms.queue != nil || ms.queueGroup != nil {
 		if n.readyHubBudget != nil {
-			if hub := ms.queue.ReadyHub(); hub != nil {
-				n.readyHubBudget.Unregister(hub)
+			if ms.queue != nil {
+				if hub := ms.queue.ReadyHub(); hub != nil {
+					n.readyHubBudget.Unregister(hub)
+				}
+			} else if ms.queueGroup != nil {
+				if hub := ms.queueGroup.ReadyHub(); hub != nil {
+					n.readyHubBudget.Unregister(hub)
+				}
 			}
 		}
 		if n.queueWakeHub != nil {
@@ -4488,6 +4550,9 @@ func (n *Node) openShardFS(shardID uint32, kind ShardKind) (coldFS, auxFS, catch
 			return nil, nil, nil, nil
 		}
 		if kind == ShardKindKV && n.cfg.KVPebbleFS != nil {
+			return nil, nil, nil, nil
+		}
+		if kind == ShardKindQueue && n.cfg.QueueV2 && n.cfg.QueuePebbleFS != nil {
 			return nil, nil, nil, nil
 		}
 		return nil, nil, nil, fmt.Errorf("cluster: NodeConfig requires ShardFSFactory or DataDir for shard %d", shardID)
@@ -4908,6 +4973,9 @@ func (n *Node) Close() error {
 	if err := n.closeKVPool(); err != nil && firstErr == nil {
 		firstErr = err
 	}
+	if err := n.closeQueuePool(); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	n.closeKVCache()
 	n.closeIdemCache()
 	if n.walLayout != nil {
@@ -5150,7 +5218,7 @@ func mountedShardMatchesKind(ms *mountedShard, kind ShardKind) bool {
 	case ShardKindKV:
 		return ms.kvGroup != nil
 	case ShardKindQueue:
-		return ms.queue != nil
+		return ms.queue != nil || ms.queueGroup != nil
 	default:
 		return false
 	}
@@ -5256,6 +5324,9 @@ func (ms *mountedShard) VerifyClaimReadTerm(termBefore uint64) error {
 func (ms *mountedShard) hasMaterializablePendingFinalizesFn() func() bool {
 	if ms.queueHasMatPending != nil {
 		return ms.queueHasMatPending
+	}
+	if ms.queue == nil {
+		return func() bool { return false }
 	}
 	return ms.queue.HasMaterializablePendingFinalizes
 }

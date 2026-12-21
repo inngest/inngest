@@ -215,6 +215,15 @@ type TuningConfig struct {
 	QueueColdIndexMemTableBytes     int
 	QueueUseMemColdIndex            bool
 	QueueUseMemCold                 bool
+	QueueV2                         bool
+	QueuePebblePoolDBs              int
+	QueueDirectColdLeadMS           int64
+	QueueMaxSegmentsPerSST          int
+	QueueMaxSSTDueSpanMS            int64
+	QueueColdLogSegmentBytes        int64
+	QueueColdLogSealIdleAge         time.Duration
+	QueueReadPoolMaxBytes           int64
+	QueueReadPoolMaxTenantBytes     int64
 	QueueArenaMaxBytes              int64
 	QueueReadyHubMaxEntries         int
 	QueueReadyHubMaxEntriesPerScope int
@@ -341,6 +350,11 @@ type Config struct {
 	// QueueShardCount is the number of queue shards to initialize on cluster
 	// bootstrap. Zero disables queue shards.
 	QueueShardCount int
+	// QueuePartitionCount is the number of logical Queue partitions to
+	// initialize on cluster bootstrap. Zero uses the table default (one
+	// fallback partition per group); when > 0, must be >= QueueShardCount and
+	// <= cluster.SlotCount.
+	QueuePartitionCount int
 
 	// KeyTTL is the retention TTL for idempotency keys and tombstones across
 	// all mounted shards. Required (> 0).
@@ -492,7 +506,30 @@ func (c Config) Validate() error {
 	if c.QueueShardCount < 0 {
 		return fmt.Errorf("clusterfx: QueueShardCount must be >= 0, got %d", c.QueueShardCount)
 	}
+	if c.QueuePartitionCount < 0 {
+		return fmt.Errorf("clusterfx: QueuePartitionCount must be >= 0 (got %d): %w", c.QueuePartitionCount, statestore.ErrInvalidArg)
+	}
+	if c.QueuePartitionCount > cluster.SlotCount {
+		return fmt.Errorf("clusterfx: QueuePartitionCount %d exceeds maximum %d: %w", c.QueuePartitionCount, cluster.SlotCount, statestore.ErrInvalidArg)
+	}
+	if c.QueuePartitionCount > 0 && c.QueuePartitionCount < c.QueueShardCount {
+		return fmt.Errorf("clusterfx: QueuePartitionCount (%d) must be >= QueueShardCount (%d): %w",
+			c.QueuePartitionCount, c.QueueShardCount, statestore.ErrInvalidArg)
+	}
 	if err := cluster.ValidateQueueColdIndexMemTableBytes(c.Tuning.QueueColdIndexMemTableBytes); err != nil {
+		return fmt.Errorf("clusterfx: %w", err)
+	}
+	if err := (cluster.NodeConfig{
+		QueueV2:                     c.Tuning.QueueV2,
+		QueuePebblePoolDBs:          c.Tuning.QueuePebblePoolDBs,
+		QueueDirectColdLeadMS:       c.Tuning.QueueDirectColdLeadMS,
+		QueueMaxSegmentsPerSST:      c.Tuning.QueueMaxSegmentsPerSST,
+		QueueMaxSSTDueSpanMS:        c.Tuning.QueueMaxSSTDueSpanMS,
+		QueueColdLogSegmentBytes:    c.Tuning.QueueColdLogSegmentBytes,
+		QueueColdLogSealIdleAge:     c.Tuning.QueueColdLogSealIdleAge,
+		QueueReadPoolMaxBytes:       c.Tuning.QueueReadPoolMaxBytes,
+		QueueReadPoolMaxTenantBytes: c.Tuning.QueueReadPoolMaxTenantBytes,
+	}).ValidateQueueV2Config(); err != nil {
 		return fmt.Errorf("clusterfx: %w", err)
 	}
 	if c.Tuning.ClaimWorkLimit < 0 {
@@ -593,7 +630,11 @@ func (c Config) Validate() error {
 	if (c.KVShardCount > 0 || !c.hasBootstrapShards()) && !c.Tuning.KVUseMemEngine && c.ShardKinds.Accepts(cluster.ShardKindKV) {
 		kvDBs = c.effectiveKVPebblePoolDBs()
 	}
-	if c.QueueShardCount > 0 && !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+	if c.Tuning.QueueV2 {
+		if (c.QueueShardCount > 0 || !c.hasBootstrapShards()) && !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
+			queueReplicas = c.effectiveQueuePebblePoolDBs()
+		}
+	} else if c.QueueShardCount > 0 && !c.Tuning.QueueUseMemColdIndex && c.ShardKinds.Accepts(cluster.ShardKindQueue) {
 		queueReplicas = c.estimateQueueReplicasPerNode()
 	}
 	if kvDBs > 0 || queueReplicas > 0 {
@@ -817,6 +858,13 @@ func (c Config) effectiveKVPebblePoolDBs() int {
 	return pebblepool.DefaultKVNumDBs
 }
 
+func (c Config) effectiveQueuePebblePoolDBs() int {
+	if c.Tuning.QueuePebblePoolDBs > 0 {
+		return c.Tuning.QueuePebblePoolDBs
+	}
+	return pebblepool.DefaultQueueNumDBs
+}
+
 func (c Config) estimateKVReplicasPerNode() int {
 	return c.estimateReplicasPerNode(c.KVShardCount)
 }
@@ -965,7 +1013,11 @@ func (c Config) resolvedKVCacheBytes() (int64, error) {
 	if (c.KVShardCount > 0 || !c.hasBootstrapShards()) && kvPebbleEnabled {
 		kvDBs = c.effectiveKVPebblePoolDBs()
 	}
-	if c.QueueShardCount > 0 && queuePebbleEnabled {
+	if c.Tuning.QueueV2 {
+		if (c.QueueShardCount > 0 || !c.hasBootstrapShards()) && queuePebbleEnabled {
+			queueReplicas = c.effectiveQueuePebblePoolDBs()
+		}
+	} else if c.QueueShardCount > 0 && queuePebbleEnabled {
 		queueReplicas = c.estimateQueueReplicasPerNode()
 	}
 	if kvDBs == 0 && queueReplicas == 0 {
@@ -1080,6 +1132,7 @@ func (c Config) planNodeMemoryBudget() (cluster.NodeMemoryPlan, int64, error) {
 		PerShardMaxQueueArenaBytes: perShardMaxQueue,
 		KVUsesMemEngine:            c.Tuning.KVUseMemEngine,
 		QueueUsesMemColdIndex:      c.Tuning.QueueUseMemColdIndex,
+		QueueV2:                    c.Tuning.QueueV2,
 		UnknownReplicaCounts:       unknownReplicas,
 	}
 
@@ -1366,6 +1419,7 @@ type Store struct {
 	lastQueueFinalizeRearms    map[uint32]queueRearmSample
 	lastQueueRunTracker        map[uint32]queueRunTrackerSample
 	lastQueueColdGate          map[uint32]queueColdGateSample
+	lastQueueV2                queueV2MetricsState
 }
 
 // Module provides a *Store in an Fx application and registers its servicefx
@@ -1815,6 +1869,15 @@ func (s *Store) startLocked(ctx context.Context) error {
 		QueueUseMemCold:                 cfg.Tuning.QueueUseMemCold,
 		QueueUseMemColdIndex:            cfg.Tuning.QueueUseMemColdIndex,
 		QueueColdIndexMemTableBytes:     cfg.Tuning.QueueColdIndexMemTableBytes,
+		QueueV2:                         cfg.Tuning.QueueV2,
+		QueuePebblePoolDBs:              cfg.Tuning.QueuePebblePoolDBs,
+		QueueDirectColdLeadMS:           cfg.Tuning.QueueDirectColdLeadMS,
+		QueueMaxSegmentsPerSST:          cfg.Tuning.QueueMaxSegmentsPerSST,
+		QueueMaxSSTDueSpanMS:            cfg.Tuning.QueueMaxSSTDueSpanMS,
+		QueueColdLogSegmentBytes:        cfg.Tuning.QueueColdLogSegmentBytes,
+		QueueColdLogSealIdleAge:         cfg.Tuning.QueueColdLogSealIdleAge,
+		QueueReadPoolMaxBytes:           cfg.Tuning.QueueReadPoolMaxBytes,
+		QueueReadPoolMaxTenantBytes:     cfg.Tuning.QueueReadPoolMaxTenantBytes,
 		QueueArenaMaxBytes:              cfg.Tuning.QueueArenaMaxBytes,
 		QueueReadyHubMaxEntries:         cfg.Tuning.QueueReadyHubMaxEntries,
 		QueueReadyHubMaxEntriesPerScope: cfg.Tuning.QueueReadyHubMaxEntriesPerScope,
@@ -1961,13 +2024,14 @@ func (s *Store) bootstrapLoop(ctx context.Context) {
 			}
 			if tbl != nil && countEligibleNodes(tbl) >= expect && initHasNodesForCounts(tbl, rf, s.cfg.ShardCount, s.cfg.IdemShardCount, s.cfg.KVShardCount, s.cfg.QueueShardCount) {
 				cmd := cluster.Command{
-					Type:             cluster.CmdInit,
-					RF:               rf,
-					NumRunShards:     s.cfg.ShardCount,
-					NumIdemShards:    s.cfg.IdemShardCount,
-					NumKVShards:      s.cfg.KVShardCount,
-					NumQueueShards:   s.cfg.QueueShardCount,
-					MinFormatVersion: cluster.MinSupportedFormatVersion,
+					Type:                cluster.CmdInit,
+					RF:                  rf,
+					NumRunShards:        s.cfg.ShardCount,
+					NumIdemShards:       s.cfg.IdemShardCount,
+					NumKVShards:         s.cfg.KVShardCount,
+					NumQueueShards:      s.cfg.QueueShardCount,
+					QueuePartitionCount: s.cfg.QueuePartitionCount,
+					MinFormatVersion:    cluster.MinSupportedFormatVersion,
 				}
 				if s.cfg.Tuning.LeaseTTL > 0 {
 					cmd.LeaseTTLMS = s.cfg.Tuning.LeaseTTL.Milliseconds()

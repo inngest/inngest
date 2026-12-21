@@ -47,7 +47,13 @@ func (n *Node) memoryPools(plan NodeMemoryPlan) memoryPools {
 	n.mu.RUnlock()
 
 	// the shared caches and run index keep their startup caps across mounts.
-	fixed := plan.OffHeapReservedBytes - plan.NodeRunArenaBudgetBytes - plan.NodeQueueArenaBudgetBytes - plan.NodeQueueFinalizeBudgetBytes
+	// In Queue v2, the elastic arena is allocated on the Go heap rather than
+	// off-heap, so OffHeapReservedBytes excludes NodeQueueArenaBudgetBytes and
+	// NodeQueueFinalizeBudgetBytes.
+	fixed := plan.OffHeapReservedBytes - plan.NodeRunArenaBudgetBytes
+	if !plan.QueueV2 {
+		fixed -= plan.NodeQueueArenaBudgetBytes + plan.NodeQueueFinalizeBudgetBytes
+	}
 	index := n.RunIndexBudget()
 	p := memoryPools{mounted: true}
 	p.add(index.LimitBytes(), index.UsedBytes())
@@ -76,6 +82,12 @@ func (n *Node) memoryPools(plan NodeMemoryPlan) memoryPools {
 			stacks += GoroutineReservePerPebbleShardBytes
 		}
 		if ms.kind == ShardKindQueue {
+			if ms.queueGroup != nil {
+				// Queue v2 Arena slabs are allocated on the Go heap, so the Go
+				// runtime already accounts for them inside GOMEMLIMIT; do not
+				// double-count them as off-heap pool capacity.
+				continue
+			}
 			if ms.queue == nil {
 				return fallback
 			}

@@ -38,33 +38,73 @@ func (n *Node) handlePartitionMigrationMessage(ctx context.Context, msgID uint8,
 	}
 }
 
-// lookupPrimaryKVGroup resolves groupID to a mounted ShardKindKV group on this
-// node and enforces primary ownership (CheckPrimaryWrite for mutations,
-// CheckPrimaryReadTerm for read-only migration queries).
-func (n *Node) lookupPrimaryKVGroup(groupID uint32, isWrite bool) (*mountedShard, uint64, error) {
+// partitionMoveGroup is the common migration surface implemented by both
+// *KVGroup and *QueueGroup so all 9 MsgPartMove* RPCs dispatch uniformly over
+// TCP regardless of ShardKind.
+type partitionMoveGroup interface {
+	ReadPartitionSnapshotChunk(ctx context.Context, req PartSnapReadReq) (PartSnapReadResp, error)
+	InstallPartitionSnapshotChunkWithFollowers(ctx context.Context, req PartSnapInstallReq, fanoutFn func(context.Context, PartSnapInstallReq) error) (PartSnapInstallResp, error)
+	StagePartitionSnapshotChunkWithVerify(ctx context.Context, req PartSnapInstallReq, verifyFollower func() error) (PartSnapInstallResp, error)
+	FetchPartitionTail(ctx context.Context, req PartTailFetchReq) (PartTailFetchResp, error)
+	InstallPartitionTail(ctx context.Context, req PartTailInstallReq) (PartTailInstallResp, error)
+	FreezePartition(ctx context.Context, req PartFreezeReq) (PartFreezeResp, error)
+	PartitionStatus(ctx context.Context, req PartStatusReq) (PartStatusResp, error)
+	ActivatePartition(ctx context.Context, req PartActivateReq, cpVerify func() error) (PartActivateResp, error)
+	UnfreezePartition(ctx context.Context, req PartUnfreezeReq) (PartUnfreezeResp, error)
+	ReclaimPartition(ctx context.Context, req PartReclaimReq) (PartReclaimResp, error)
+}
+
+var (
+	_ partitionMoveGroup = (*KVGroup)(nil)
+	_ partitionMoveGroup = (*QueueGroup)(nil)
+)
+
+func mountedPartitionMoveGroup(ms *mountedShard) partitionMoveGroup {
+	if ms == nil {
+		return nil
+	}
+	if ms.kvGroup != nil {
+		return ms.kvGroup
+	}
+	if ms.queueGroup != nil {
+		return ms.queueGroup
+	}
+	return nil
+}
+
+func isPartitionMoveShardKind(kind ShardKind) bool {
+	return kind == ShardKindKV || kind == ShardKindQueue
+}
+
+// lookupPrimaryPartitionMoveGroup resolves groupID to a mounted partition-move
+// group (*KVGroup or *QueueGroup) on this node and enforces primary ownership
+// (CheckPrimaryWrite for mutations, CheckPrimaryReadTerm for read-only
+// migration queries).
+func (n *Node) lookupPrimaryPartitionMoveGroup(groupID uint32, isWrite bool) (*mountedShard, partitionMoveGroup, uint64, error) {
 	ms := n.mountedShardFast(groupID)
-	if !mountedShardMatchesKind(ms, ShardKindKV) || ms.kvGroup == nil || ms.replica == nil {
+	grp := mountedPartitionMoveGroup(ms)
+	if grp == nil || ms.replica == nil {
 		var tableVer uint64
 		if tbl := n.currentTable(); tbl != nil {
 			tableVer = tbl.Version
 		}
-		return nil, 0, &WrongShardError{
+		return nil, nil, 0, &WrongShardError{
 			ShardID:      groupID,
 			TableVersion: tableVer,
-			Reason:       "kv group not mounted on node",
+			Reason:       "partition group not mounted on node",
 		}
 	}
 	if isWrite {
 		if err := ms.replica.CheckPrimaryWrite(); err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
-		return ms, 0, nil
+		return ms, grp, 0, nil
 	}
 	termBefore, err := ms.replica.CheckPrimaryReadTerm()
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
-	return ms, termBefore, nil
+	return ms, grp, termBefore, nil
 }
 
 func (n *Node) handlePartSnapRead(ctx context.Context, payload []byte) (uint8, []byte, error) {
@@ -72,11 +112,11 @@ func (n *Node) handlePartSnapRead(ctx context.Context, payload []byte) (uint8, [
 	if err != nil {
 		return MsgPartSnapReadResp, EncodePartSnapReadResp(PartSnapReadResp{Err: EncodePartError(err)}), nil
 	}
-	ms, termBefore, err := n.lookupPrimaryKVGroup(req.GroupID, false)
+	ms, grp, termBefore, err := n.lookupPrimaryPartitionMoveGroup(req.GroupID, false)
 	if err != nil {
 		return MsgPartSnapReadResp, EncodePartSnapReadResp(PartSnapReadResp{Err: EncodePartError(err)}), nil
 	}
-	resp, err := ms.kvGroup.ReadPartitionSnapshotChunk(ctx, req)
+	resp, err := grp.ReadPartitionSnapshotChunk(ctx, req)
 	if err = recheckRead(ms, termBefore, err); err != nil {
 		err = n.mapFencedError(req.GroupID, err)
 		return MsgPartSnapReadResp, EncodePartSnapReadResp(PartSnapReadResp{Err: EncodePartError(err)}), nil
@@ -89,20 +129,20 @@ func (n *Node) handlePartSnapInstall(ctx context.Context, payload []byte) (uint8
 	if err != nil {
 		return MsgPartSnapInstallResp, EncodePartSnapInstallResp(PartSnapInstallResp{Err: EncodePartError(err)}), nil
 	}
-	ms, _, err := n.lookupPrimaryKVGroup(req.GroupID, true)
+	ms, grp, _, err := n.lookupPrimaryPartitionMoveGroup(req.GroupID, true)
 	if err != nil {
 		return MsgPartSnapInstallResp, EncodePartSnapInstallResp(PartSnapInstallResp{Err: EncodePartError(err)}), nil
 	}
-	// Defense-in-depth (P1-3): reject stale epochs against the node's known
+	// Defense-in-depth: reject stale epochs against the node's known
 	// table before acquiring migMu or fanning out to followers.
 	if tbl := n.currentTable(); tbl != nil {
 		if row, ok := tbl.Partition(req.PartitionID); ok && req.ExpectedEpoch < row.OwnershipEpoch {
 			return MsgPartSnapInstallResp, EncodePartSnapInstallResp(PartSnapInstallResp{Err: EncodePartError(ErrPartStaleEpoch)}), nil
 		}
 	}
-	// P0-1: Validate all primary guards inside migMu BEFORE fanning out
-	// MsgPartSnapStageReq to RF3 followers, then commit kvPartOpSnapInstall.
-	resp, err := ms.kvGroup.InstallPartitionSnapshotChunkWithFollowers(ctx, req, func(fctx context.Context, freq PartSnapInstallReq) error {
+	// Validate all primary guards inside migMu before fanning out
+	// MsgPartSnapStageReq to RF3 followers, then commit the snap-install op.
+	resp, err := grp.InstallPartitionSnapshotChunkWithFollowers(ctx, req, func(fctx context.Context, freq PartSnapInstallReq) error {
 		return n.fanOutPartSnapStageToFollowers(fctx, ms, freq)
 	})
 	if err != nil {
@@ -240,7 +280,8 @@ func (n *Node) handlePartSnapStageFollower(ctx context.Context, payload []byte) 
 		return MsgPartSnapStageResp, EncodePartSnapInstallResp(PartSnapInstallResp{Err: EncodePartError(err)}), nil
 	}
 	ms := n.mountedShardFast(req.GroupID)
-	if !mountedShardMatchesKind(ms, ShardKindKV) || ms.kvGroup == nil || ms.replica == nil {
+	grp := mountedPartitionMoveGroup(ms)
+	if grp == nil || ms.replica == nil {
 		var tableVer uint64
 		if tbl := n.currentTable(); tbl != nil {
 			tableVer = tbl.Version
@@ -248,7 +289,7 @@ func (n *Node) handlePartSnapStageFollower(ctx context.Context, payload []byte) 
 		err = &WrongShardError{
 			ShardID:      req.GroupID,
 			TableVersion: tableVer,
-			Reason:       "kv group not mounted on follower",
+			Reason:       "partition group not mounted on follower",
 		}
 		return MsgPartSnapStageResp, EncodePartSnapInstallResp(PartSnapInstallResp{Err: EncodePartError(err)}), nil
 	}
@@ -261,7 +302,7 @@ func (n *Node) handlePartSnapStageFollower(ctx context.Context, payload []byte) 
 		}
 		return nil
 	}
-	resp, err := ms.kvGroup.StagePartitionSnapshotChunkWithVerify(ctx, req, verifyFollower)
+	resp, err := grp.StagePartitionSnapshotChunkWithVerify(ctx, req, verifyFollower)
 	if err != nil {
 		return MsgPartSnapStageResp, EncodePartSnapInstallResp(PartSnapInstallResp{Err: EncodePartError(err)}), nil
 	}
@@ -273,11 +314,11 @@ func (n *Node) handlePartTailFetch(ctx context.Context, payload []byte) (uint8, 
 	if err != nil {
 		return MsgPartTailFetchResp, EncodePartTailFetchResp(PartTailFetchResp{Err: EncodePartError(err)}), nil
 	}
-	ms, termBefore, err := n.lookupPrimaryKVGroup(req.GroupID, false)
+	ms, grp, termBefore, err := n.lookupPrimaryPartitionMoveGroup(req.GroupID, false)
 	if err != nil {
 		return MsgPartTailFetchResp, EncodePartTailFetchResp(PartTailFetchResp{Err: EncodePartError(err)}), nil
 	}
-	resp, err := ms.kvGroup.FetchPartitionTail(ctx, req)
+	resp, err := grp.FetchPartitionTail(ctx, req)
 	if err = recheckRead(ms, termBefore, err); err != nil {
 		err = n.mapFencedError(req.GroupID, err)
 		return MsgPartTailFetchResp, EncodePartTailFetchResp(PartTailFetchResp{Err: EncodePartError(err)}), nil
@@ -290,7 +331,7 @@ func (n *Node) handlePartTailInstall(ctx context.Context, payload []byte) (uint8
 	if err != nil {
 		return MsgPartTailInstallResp, EncodePartTailInstallResp(PartTailInstallResp{Err: EncodePartError(err)}), nil
 	}
-	ms, _, err := n.lookupPrimaryKVGroup(req.GroupID, true)
+	_, grp, _, err := n.lookupPrimaryPartitionMoveGroup(req.GroupID, true)
 	if err != nil {
 		return MsgPartTailInstallResp, EncodePartTailInstallResp(PartTailInstallResp{Err: EncodePartError(err)}), nil
 	}
@@ -300,7 +341,7 @@ func (n *Node) handlePartTailInstall(ctx context.Context, payload []byte) (uint8
 			return MsgPartTailInstallResp, EncodePartTailInstallResp(PartTailInstallResp{Err: EncodePartError(ErrPartStaleEpoch)}), nil
 		}
 	}
-	resp, err := ms.kvGroup.InstallPartitionTail(ctx, req)
+	resp, err := grp.InstallPartitionTail(ctx, req)
 	if err != nil {
 		err = n.mapFencedError(req.GroupID, err)
 		return MsgPartTailInstallResp, EncodePartTailInstallResp(PartTailInstallResp{Err: EncodePartError(err)}), nil
@@ -313,11 +354,11 @@ func (n *Node) handlePartFreeze(ctx context.Context, payload []byte) (uint8, []b
 	if err != nil {
 		return MsgPartFreezeResp, EncodePartFreezeResp(PartFreezeResp{Err: EncodePartError(err)}), nil
 	}
-	ms, _, err := n.lookupPrimaryKVGroup(req.GroupID, true)
+	_, grp, _, err := n.lookupPrimaryPartitionMoveGroup(req.GroupID, true)
 	if err != nil {
 		return MsgPartFreezeResp, EncodePartFreezeResp(PartFreezeResp{Err: EncodePartError(err)}), nil
 	}
-	resp, err := ms.kvGroup.FreezePartition(ctx, req)
+	resp, err := grp.FreezePartition(ctx, req)
 	if err != nil {
 		err = n.mapFencedError(req.GroupID, err)
 		return MsgPartFreezeResp, EncodePartFreezeResp(PartFreezeResp{Err: EncodePartError(err)}), nil
@@ -330,11 +371,11 @@ func (n *Node) handlePartStatus(ctx context.Context, payload []byte) (uint8, []b
 	if err != nil {
 		return MsgPartStatusResp, EncodePartStatusResp(PartStatusResp{Err: EncodePartError(err)}), nil
 	}
-	ms, termBefore, err := n.lookupPrimaryKVGroup(req.GroupID, false)
+	ms, grp, termBefore, err := n.lookupPrimaryPartitionMoveGroup(req.GroupID, false)
 	if err != nil {
 		return MsgPartStatusResp, EncodePartStatusResp(PartStatusResp{Err: EncodePartError(err)}), nil
 	}
-	resp, err := ms.kvGroup.PartitionStatus(ctx, req)
+	resp, err := grp.PartitionStatus(ctx, req)
 	if err = recheckRead(ms, termBefore, err); err != nil {
 		err = n.mapFencedError(req.GroupID, err)
 		return MsgPartStatusResp, EncodePartStatusResp(PartStatusResp{Err: EncodePartError(err)}), nil
@@ -347,14 +388,14 @@ func (n *Node) handlePartActivate(ctx context.Context, payload []byte) (uint8, [
 	if err != nil {
 		return MsgPartActivateResp, EncodePartActivateResp(PartActivateResp{Err: EncodePartError(err)}), nil
 	}
-	ms, _, err := n.lookupPrimaryKVGroup(req.GroupID, true)
+	_, grp, _, err := n.lookupPrimaryPartitionMoveGroup(req.GroupID, true)
 	if err != nil {
 		return MsgPartActivateResp, EncodePartActivateResp(PartActivateResp{Err: EncodePartError(err)}), nil
 	}
 	cpVerify := func() error {
 		return n.verifyPartitionActivateAgainstCP(ctx, req)
 	}
-	resp, err := ms.kvGroup.ActivatePartition(ctx, req, cpVerify)
+	resp, err := grp.ActivatePartition(ctx, req, cpVerify)
 	if err != nil {
 		err = n.mapFencedError(req.GroupID, err)
 		return MsgPartActivateResp, EncodePartActivateResp(PartActivateResp{Err: EncodePartError(err)}), nil
@@ -510,11 +551,11 @@ func (n *Node) handlePartUnfreeze(ctx context.Context, payload []byte) (uint8, [
 	if err != nil {
 		return MsgPartUnfreezeResp, EncodePartUnfreezeResp(PartUnfreezeResp{Err: EncodePartError(err)}), nil
 	}
-	ms, _, err := n.lookupPrimaryKVGroup(req.GroupID, true)
+	_, grp, _, err := n.lookupPrimaryPartitionMoveGroup(req.GroupID, true)
 	if err != nil {
 		return MsgPartUnfreezeResp, EncodePartUnfreezeResp(PartUnfreezeResp{Err: EncodePartError(err)}), nil
 	}
-	resp, err := ms.kvGroup.UnfreezePartition(ctx, req)
+	resp, err := grp.UnfreezePartition(ctx, req)
 	if err != nil {
 		err = n.mapFencedError(req.GroupID, err)
 		return MsgPartUnfreezeResp, EncodePartUnfreezeResp(PartUnfreezeResp{Err: EncodePartError(err)}), nil
@@ -527,11 +568,11 @@ func (n *Node) handlePartReclaim(ctx context.Context, payload []byte) (uint8, []
 	if err != nil {
 		return MsgPartReclaimResp, EncodePartReclaimResp(PartReclaimResp{Err: EncodePartError(err)}), nil
 	}
-	ms, _, err := n.lookupPrimaryKVGroup(req.GroupID, true)
+	_, grp, _, err := n.lookupPrimaryPartitionMoveGroup(req.GroupID, true)
 	if err != nil {
 		return MsgPartReclaimResp, EncodePartReclaimResp(PartReclaimResp{Err: EncodePartError(err)}), nil
 	}
-	resp, err := ms.kvGroup.ReclaimPartition(ctx, req)
+	resp, err := grp.ReclaimPartition(ctx, req)
 	if err != nil {
 		err = n.mapFencedError(req.GroupID, err)
 		return MsgPartReclaimResp, EncodePartReclaimResp(PartReclaimResp{Err: EncodePartError(err)}), nil
@@ -629,15 +670,15 @@ func (c *TransportPartitionMoveClient) resolvePrimaryAddr(groupID uint32) (strin
 		return "", fmt.Errorf("%w: routing table unavailable", ErrPeerUnavailable)
 	}
 	sr, ok := tbl.Shard(groupID)
-	if !ok || sr.Kind != ShardKindKV {
-		return "", fmt.Errorf("%w: kv group %d", ErrShardNotFound, groupID)
+	if !ok || !isPartitionMoveShardKind(sr.Kind) {
+		return "", fmt.Errorf("%w: group %d", ErrShardNotFound, groupID)
 	}
 	if sr.Primary == "" {
-		return "", fmt.Errorf("%w: kv group %d has no primary", ErrPeerUnavailable, groupID)
+		return "", fmt.Errorf("%w: group %d has no primary", ErrPeerUnavailable, groupID)
 	}
 	node, ok := tbl.Nodes[sr.Primary]
 	if !ok || node.Addr == "" {
-		return "", fmt.Errorf("%w: primary node %s for kv group %d has no address", ErrPeerUnavailable, sr.Primary, groupID)
+		return "", fmt.Errorf("%w: primary node %s for group %d has no address", ErrPeerUnavailable, sr.Primary, groupID)
 	}
 	return node.Addr, nil
 }
@@ -821,7 +862,7 @@ func (h *ControllerPartitionHealth) IsGroupAlive(tbl *Table, groupID uint32) boo
 		return false
 	}
 	sr, ok := tbl.Shard(groupID)
-	if !ok || sr.Kind != ShardKindKV {
+	if !ok || !isPartitionMoveShardKind(sr.Kind) {
 		return false
 	}
 	reports, nowMono := h.reportsAndNow()
@@ -879,7 +920,7 @@ func (h *ControllerPartitionHealth) IsGroupHealthyTarget(tbl *Table, groupID uin
 		return false
 	}
 	sr, ok := tbl.Shard(groupID)
-	if !ok || sr.Kind != ShardKindKV || sr.Primary == "" || len(sr.InSync) == 0 {
+	if !ok || !isPartitionMoveShardKind(sr.Kind) || sr.Primary == "" || len(sr.InSync) == 0 {
 		return false
 	}
 	if !slices.Contains(sr.InSync, sr.Primary) {
@@ -919,20 +960,29 @@ func (h *ControllerPartitionHealth) IsGroupHealthyTarget(tbl *Table, groupID uin
 	return liveInSync >= quorum
 }
 
-// PickRetargetGroup selects a healthy alternate ShardKindKV group for row
+// PickRetargetGroup selects a healthy alternate group matching row.Kind
 // (excluding SrcGroupID and TargetGroupID), preferring the candidate hosting
-// the fewest KV partitions (breaking ties by smallest GroupID).
+// the fewest partitions of that kind (breaking ties by smallest GroupID).
 func (h *ControllerPartitionHealth) PickRetargetGroup(tbl *Table, row PartitionRow) (uint32, bool) {
 	if h == nil || h.ctrl == nil || tbl == nil || row.Migration == nil {
 		return 0, false
 	}
-	partCounts := make(map[uint32]int, len(tbl.KVShardIDs))
+	var baseGIDs []uint32
+	switch row.Kind {
+	case ShardKindKV:
+		baseGIDs = tbl.KVShardIDs
+	case ShardKindQueue:
+		baseGIDs = tbl.QueueShardIDs
+	default:
+		return 0, false
+	}
+	partCounts := make(map[uint32]int, len(baseGIDs))
 	for _, pr := range tbl.Partitions {
-		if pr.Kind == ShardKindKV {
+		if pr.Kind == row.Kind {
 			partCounts[pr.OwnerGroupID]++
 		}
 	}
-	gids := slices.Clone(tbl.KVShardIDs)
+	gids := slices.Clone(baseGIDs)
 	slices.Sort(gids)
 
 	var (

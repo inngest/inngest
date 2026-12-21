@@ -430,6 +430,10 @@ func (n *Node) mountedPebbleCounts() (kvCount, queueCount int) {
 	if n.kvPool != nil {
 		kvCount = n.kvPool.NumDBs()
 	}
+	if n.queuePool != nil {
+		queueCount = n.queuePool.NumDBs()
+		return kvCount, queueCount
+	}
 	for _, ms := range n.replicas {
 		if ms.queue != nil && ms.queuePebble {
 			queueCount++
@@ -466,12 +470,13 @@ func (n *Node) effectiveKVPoolDBCount(kvShardCount int) int {
 
 func (n *Node) validatePebbleKVShardMount(sr ShardRow, targetKVCount, targetQueueCount int) error {
 	kvDBs := n.effectiveKVPoolDBCount(targetKVCount)
+	queueDBs := n.effectiveQueuePoolDBCount(targetQueueCount)
 	if err := ValidateSharedPebbleCacheBudget(
 		n.cfg.KVCacheBytes,
 		n.cfg.KVMinBlockCacheBytes,
 		kvDBs,
 		int64(n.cfg.KVMemTableBytes),
-		targetQueueCount,
+		queueDBs,
 		int64(n.cfg.QueueColdIndexMemTableBytes),
 	); err != nil {
 		return fmt.Errorf("cluster: mount kv shard %d: %w", sr.ShardID, err)
@@ -689,6 +694,21 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 		if ms.queue.HasMaintenanceWork() {
 			n.queueMaintDirty.MarkDirty(sid)
 		}
+		return
+	}
+	if ms.queueGroup != nil {
+		if ms.queueGroup.HasPendingReclaim() || ms.queueGroup.HasPendingApply() {
+			n.reclaimDirty.MarkDirty(sid)
+		}
+		if ms.queueGroup.HasPendingApply() || ms.queueGroup.HasUnpersistedCommit() || walC > walP || ms.queueGroup.NeedsPersistedNotify(walP) {
+			n.commitDirty.MarkDirty(sid)
+		}
+		if ms.queueGroup.HasLeaderWork() {
+			n.queueLeaderDirty.MarkDirty(sid)
+		}
+		if ms.queueGroup.HasMaintenanceWork() {
+			n.queueMaintDirty.MarkDirty(sid)
+		}
 	}
 }
 
@@ -705,6 +725,8 @@ func (n *Node) takeDirtyDeferredApplyShards() []deferredApplyShard {
 				shards = append(shards, ms.kvGroup)
 			} else if ms.queue != nil {
 				shards = append(shards, ms.queue)
+			} else if ms.queueGroup != nil {
+				shards = append(shards, ms.queueGroup)
 			}
 		}
 		n.mu.RUnlock()
@@ -730,6 +752,8 @@ func (n *Node) takeDirtyDeferredApplyShards() []deferredApplyShard {
 			shards = append(shards, ms.kvGroup)
 		} else if ms.queue != nil {
 			shards = append(shards, ms.queue)
+		} else if ms.queueGroup != nil {
+			shards = append(shards, ms.queueGroup)
 		}
 	}
 	n.mu.RUnlock()

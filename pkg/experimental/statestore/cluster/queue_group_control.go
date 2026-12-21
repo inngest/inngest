@@ -601,6 +601,7 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 		p.mu.Unlock()
 
 	case qPartOpReclaim:
+		var didReclaim bool
 		p.mu.Lock()
 		if p.localEpoch < c.reclaimBelowEpoch {
 			p.reclaimed = true
@@ -614,8 +615,12 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 			p.cpActivatedEpoch = 0
 			p.freezeFencing = true
 			p.stateGen.Add(1)
+			didReclaim = true
 		}
 		p.mu.Unlock()
+		if didReclaim {
+			p.resetQueueIDPointerCache()
+		}
 	}
 }
 
@@ -661,7 +666,7 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 		initColdDigest := p.coldLogDigest
 		p.mu.RUnlock()
 		if needInitCkpt {
-			if err := writeQGroupCkptMeta(p.partFS, ent.lsn, partition.PartitionSeq(meta.AppliedPartitionSeq), initColdDigest); err != nil {
+			if _, err := p.writeCkptMeta(ent.lsn, partition.PartitionSeq(meta.AppliedPartitionSeq), initColdDigest, false, false); err != nil {
 				return err
 			}
 			p.mu.Lock()
@@ -737,7 +742,7 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 		clDigest := p.coldLogDigest
 		p.mu.Unlock()
 		if p.partFS != nil {
-			if err := writeQGroupCkptMeta(p.partFS, ent.lsn, c.snapSeq, clDigest); err != nil {
+			if _, err := p.writeCkptMeta(ent.lsn, c.snapSeq, clDigest, false, true); err != nil {
 				return err
 			}
 		}
@@ -854,7 +859,7 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 			actColdDigest := p.coldLogDigest
 			p.mu.RUnlock()
 			if needActCkpt {
-				if err := writeQGroupCkptMeta(p.partFS, ent.lsn, 0, actColdDigest); err != nil {
+				if _, err := p.writeCkptMeta(ent.lsn, 0, actColdDigest, false, false); err != nil {
 					return err
 				}
 				p.mu.Lock()

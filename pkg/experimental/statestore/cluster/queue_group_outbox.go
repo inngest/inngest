@@ -599,10 +599,10 @@ func (g *QueueGroup) DeliverOutbox(
 
 		for _, qop := range queueOps {
 			if qop.Kind == queuev2.OpEnqueue {
-				part.recordStagedItemKey(qop.ItemKey, st.ID.LSN, st.ResetGen)
+				part.recordStagedItemKey(qop.ItemKey, qop.GroupID, st.ID.LSN, st.ResetGen)
 			} else if qop.Kind == queuev2.OpEnqueueBatch {
 				for _, ch := range qop.Items {
-					part.recordStagedItemKey(ch.ItemKey, st.ID.LSN, st.ResetGen)
+					part.recordStagedItemKey(ch.ItemKey, ch.GroupID, st.ID.LSN, st.ResetGen)
 				}
 			}
 		}
@@ -957,10 +957,11 @@ func (g *QueueGroup) applyOutboxEntryToEngine(ctx context.Context, ent queueGrou
 	part.mu.Unlock()
 	if needBaseCkpt {
 		baseLSN := ent.lsn - 1
-		if _, _, _, hasMeta, _ := readQGroupCkptMeta(part.partFS); !hasMeta {
-			if err := writeQGroupCkptMeta(part.partFS, baseLSN, 0, 0); err != nil {
-				return err
-			}
+		written, err := part.writeCkptMeta(baseLSN, 0, 0, true, false)
+		if err != nil {
+			return err
+		}
+		if written {
 			part.mu.Lock()
 			if part.ckptGroupLSN == 0 {
 				part.ckptGroupLSN = baseLSN
