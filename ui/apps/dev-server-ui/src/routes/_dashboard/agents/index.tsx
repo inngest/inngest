@@ -1,4 +1,8 @@
 import { AgentsTable } from '@inngest/components/Agents/AgentsTable';
+import {
+  timeFromSearch,
+  timeToSearch,
+} from '@inngest/components/Agents/threadsQuery';
 import { ErrorCard } from '@inngest/components/Error/ErrorCard';
 import { Header } from '@inngest/components/Header/Header';
 import {
@@ -7,16 +11,20 @@ import {
   useNavigate,
 } from '@tanstack/react-router';
 
-import { useAgents, useThreadCount } from '@/components/Agents/useAgents';
+import { useAgents, useThreadTotals } from '@/components/Agents/useAgents';
 import { pathCreator } from '@/utils/pathCreator';
 
 export const Route = createFileRoute('/_dashboard/agents/')({
   component: AgentsPage,
+  validateSearch: (search: Record<string, unknown>): { time?: string } => ({
+    time: typeof search.time === 'string' ? search.time : undefined,
+  }),
 });
 
 function AgentsPage() {
-  const { data, error, isPending, refetch } = useAgents();
-  const { data: threadCount } = useThreadCount();
+  const time = timeFromSearch(Route.useSearch().time);
+  const { data, error, isPending, refetch } = useAgents(time);
+  const { data: threadTotals } = useThreadTotals(time);
   const navigate = useNavigate();
 
   return (
@@ -30,7 +38,21 @@ function AgentsPage() {
             <AgentsTable
               agents={data ?? []}
               isLoading={isPending}
-              threadCount={threadCount}
+              threadTotals={threadTotals}
+              onViewFailed={() =>
+                navigate({
+                  to: '/threads',
+                  search: { time: timeToSearch(time), status: 'Failed' },
+                })
+              }
+              time={time}
+              onTimeChange={(next) =>
+                navigate({
+                  to: '/agents',
+                  search: { time: timeToSearch(next) },
+                  replace: true,
+                })
+              }
               getAgentHref={({ slug }) =>
                 pathCreator.agent({ functionSlug: slug })
               }

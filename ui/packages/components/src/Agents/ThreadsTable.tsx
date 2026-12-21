@@ -14,7 +14,9 @@ import {
   type FilterOption,
 } from './primitives';
 import {
-  noThreadFilters,
+  defaultThreadFilters,
+  defaultTime,
+  timeOptions,
   type ThreadFilters,
   type ThreadSort,
   type ThreadTotals,
@@ -85,13 +87,6 @@ const columns: ListColumn<ThreadSummary>[] = [
   },
 ];
 
-const timeOptions = [
-  { value: '', label: 'All' },
-  { value: '1h', label: 'Last hour' },
-  { value: '24h', label: 'Last 24 hours' },
-  { value: '7d', label: 'Last 7 days' },
-];
-
 const statusOptions = [
   { value: '', label: 'All' },
   { value: 'Running', label: 'Running' },
@@ -141,9 +136,10 @@ export function ThreadsTable({
   const set = (patch: Partial<ThreadFilters>) => onFiltersChange({ ...filters, ...patch });
   const clear = () => {
     setSearch('');
-    onFiltersChange(noThreadFilters);
+    onFiltersChange(defaultThreadFilters);
   };
-  const filtered = Boolean(filters.time || filters.status || filters.agent || filters.search);
+  const narrowed = Boolean(filters.status || filters.agent || filters.search);
+  const filtered = narrowed || filters.time !== defaultTime;
   const agentOptions = [{ value: '', label: 'All' }, ...agents];
   const hidden = totals ? totals.matching - threads.length : 0;
 
@@ -206,8 +202,19 @@ export function ThreadsTable({
             : undefined
         }
         empty={
-          !filtered ? (
+          !narrowed && !filters.time ? (
             'No threads yet. A thread appears here when one of your agents takes its first message.'
+          ) : !narrowed ? (
+            <>
+              No threads in this time range.
+              <button
+                type="button"
+                className="text-link ml-2 hover:underline"
+                onClick={() => set({ time: '' })}
+              >
+                Show all time
+              </button>
+            </>
           ) : (
             <>
               No threads match these filters.

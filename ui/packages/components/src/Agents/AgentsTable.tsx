@@ -3,7 +3,16 @@ import { Time } from '@inngest/components/Time';
 
 import { ListTable, type ListColumn } from './ListTable';
 import type { AgentSummary } from './agentTypes';
-import { FilterBar, FilterSearch, IconBox, StatCard, StatCards, duration } from './primitives';
+import {
+  FilterBar,
+  FilterSearch,
+  FilterSelect,
+  IconBox,
+  StatCard,
+  StatCards,
+  duration,
+} from './primitives';
+import { defaultTime, timeOptions, type ThreadTotals } from './threadsQuery';
 
 const num = 'tabular-nums';
 
@@ -73,14 +82,28 @@ const columns: ListColumn<AgentSummary>[] = [
 type Props = {
   agents: AgentSummary[];
   isLoading: boolean;
-  // Top-level threads. An agent's own count includes threads it joined as a
-  // helper, so the per-agent counts do not add up to this.
-  threadCount?: number;
+  // Counts over top-level threads. An agent's own count includes threads it
+  // joined as a helper, so the per-agent counts do not add up to these.
+  threadTotals?: ThreadTotals;
+  // Opens the threads list on the failed threads of the same window.
+  onViewFailed: () => void;
+  // The window the counts cover; every agent is listed whatever it is.
+  time: string;
+  onTimeChange: (time: string) => void;
   getAgentHref: (agent: AgentSummary) => string;
   onOpen: (agent: AgentSummary) => void;
 };
 
-export function AgentsTable({ agents, isLoading, threadCount, getAgentHref, onOpen }: Props) {
+export function AgentsTable({
+  agents,
+  isLoading,
+  threadTotals,
+  onViewFailed,
+  time,
+  onTimeChange,
+  getAgentHref,
+  onOpen,
+}: Props) {
   const [search, setSearch] = useState('');
 
   const rows = useMemo(() => {
@@ -88,22 +111,37 @@ export function AgentsTable({ agents, isLoading, threadCount, getAgentHref, onOp
     return agents.filter((a) => !needle || a.name.toLowerCase().includes(needle));
   }, [agents, search]);
 
-  const runs = agents.reduce((sum, a) => sum + a.runs, 0);
-  const failed = agents.reduce((sum, a) => sum + a.failedRuns, 0);
+  const clear = () => {
+    setSearch('');
+    if (time !== defaultTime) onTimeChange(defaultTime);
+  };
 
   return (
     <div className="flex flex-col gap-4 p-6">
       <StatCards>
         <StatCard label="Agents" value={agents.length} />
-        <StatCard label="Threads" value={threadCount ?? '-'} />
         <StatCard
-          label="Failed runs"
-          value={failed}
-          tone={failed > 0 ? 'error' : 'default'}
-          detail={runs > 0 ? `/ ${Math.round((failed / runs) * 100)}%` : undefined}
+          label="Threads"
+          value={threadTotals ? threadTotals.threads.toLocaleString() : '-'}
+        />
+        <StatCard
+          label="Failed"
+          value={threadTotals ? threadTotals.failed.toLocaleString() : '-'}
+          tone={threadTotals && threadTotals.failed > 0 ? 'error' : 'default'}
+          detail={
+            threadTotals && threadTotals.threads > 0
+              ? `/ ${Math.round((threadTotals.failed / threadTotals.threads) * 100)}%`
+              : undefined
+          }
+          action={
+            threadTotals && threadTotals.failed > 0
+              ? { label: 'View', onClick: onViewFailed }
+              : undefined
+          }
         />
       </StatCards>
-      <FilterBar onClear={search ? () => setSearch('') : undefined}>
+      <FilterBar onClear={search || time !== defaultTime ? clear : undefined}>
+        <FilterSelect label="Time" value={time} options={timeOptions} onChange={onTimeChange} />
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by agent name" />
       </FilterBar>
       <ListTable
@@ -125,7 +163,7 @@ export function AgentsTable({ agents, isLoading, threadCount, getAgentHref, onOp
                 className="text-link ml-2 hover:underline"
                 onClick={() => setSearch('')}
               >
-                Clear filters
+                Clear search
               </button>
             </>
           )

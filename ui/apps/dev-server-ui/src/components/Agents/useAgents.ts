@@ -3,7 +3,16 @@ import type {
   AgentStats,
   AgentSummary,
 } from '@inngest/components/Agents/agentTypes';
-import { useQuery } from '@tanstack/react-query';
+import {
+  defaultThreadFilters,
+  devServerThreadsScope,
+  sinceSql,
+  threadTotalsSql,
+  toThreadTotals,
+  type ThreadTotals,
+  type ThreadTotalsRow,
+} from '@inngest/components/Agents/threadsQuery';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 
 import { client } from '@/store/baseApi';
 import { queryInsights } from './insights';
@@ -33,8 +42,13 @@ type FunctionsResult = {
   }>;
 };
 
+function since(column: string, time: string, now: number): string {
+  const start = sinceSql(time, now);
+  return start ? ` AND ${column} >= ${start}` : '';
+}
+
 // Aliases must not shadow a column another aggregate reads.
-const statsSql = `
+const statsSql = (time: string, now: number) => `
 SELECT
   function_slug,
   uniqExact(sessions.id[indexOf(sessions.key, 'agent_session')]) AS threads,
@@ -42,23 +56,17 @@ SELECT
   countIf(status = 'Failed') AS failed_runs,
   max(coalesce(ended_at, started_at, queued_at)) AS last_activity_at
 FROM runs
-WHERE has(sessions.key, 'agent_session')
+WHERE has(sessions.key, 'agent_session')${since('queued_at', time, now)}
 GROUP BY function_slug
 `;
 
-const threadCountSql = `
-SELECT uniqExact(sessions.id[indexOf(sessions.key, 'agent_session')]) AS threads
-FROM runs
-WHERE has(sessions.key, 'agent_session')
-`;
-
-const stepsSql = `
+const stepsSql = (time: string, now: number) => `
 SELECT
   r.function_slug AS fn,
   avgIf(dateDiff('millisecond', s.started_at, s.ended_at), s.id LIKE 'agent:model:%') AS model_ms,
   uniqExactIf(concat(s.run_id, extract(s.id, '^agent:([0-9]+\\.[0-9]+):')), s.id NOT LIKE 'agent:model:%') AS tool_calls
 FROM step_attempts s JOIN runs r ON r.id = s.run_id
-WHERE s.id LIKE 'agent:%'
+WHERE s.id LIKE 'agent:%'${since('s.started_at', time, now)}
 GROUP BY fn
 `;
 
@@ -156,26 +164,36 @@ const emptyStats: AgentStats = {
   lastActivityAt: null,
 };
 
-export function useThreadCount() {
+// Counts over the top-level threads active in the window, as the threads
+// list counts them.
+export function useThreadTotals(time: string) {
   return useQuery({
-    queryKey: ['agents', 'thread-count'],
-    queryFn: async (): Promise<number> => {
-      const rows = await queryInsights<{ threads: number }>(threadCountSql);
-      return Number(rows[0]?.threads ?? 0);
+    queryKey: ['agents', 'thread-totals', time],
+    queryFn: async (): Promise<ThreadTotals> => {
+      const rows = await queryInsights<ThreadTotalsRow>(
+        threadTotalsSql(devServerThreadsScope, {
+          ...defaultThreadFilters,
+          time,
+        }),
+      );
+      return toThreadTotals(rows[0]);
     },
+    placeholderData: keepPreviousData,
     refetchInterval: 5000,
     retry: false,
   });
 }
 
-export function useAgents() {
+// `time` bounds the run counts only: every agent is listed whatever it is.
+export function useAgents(time = '') {
   return useQuery({
-    queryKey: ['agents', 'list'],
+    queryKey: ['agents', 'list', time],
     queryFn: async (): Promise<AgentSummary[]> => {
+      const now = Date.now();
       const [{ functions }, stats, steps] = await Promise.all([
         client.request<FunctionsResult>(functionsQuery),
-        queryInsights<StatsRow>(statsSql),
-        queryInsights<StepsRow>(stepsSql),
+        queryInsights<StatsRow>(statsSql(time, now)),
+        queryInsights<StepsRow>(stepsSql(time, now)),
       ]);
       const stepsBySlug = new Map(steps.map((row) => [row.fn, row]));
       const bySlug = new Map<string, AgentStats>(
@@ -201,6 +219,7 @@ export function useAgents() {
         ...(bySlug.get(agent.slug) ?? emptyStats),
       }));
     },
+    placeholderData: keepPreviousData,
     refetchInterval: 5000,
     retry: false,
   });
