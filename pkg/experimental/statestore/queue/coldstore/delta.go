@@ -39,6 +39,10 @@ func (s *Store) addBloomMetaLocked(queueID uint64, itemKey queue.ItemKey) {
 }
 
 func (s *Store) insertPendingItems(kind coldlog.StreamKind, items []ColdItem) {
+	s.insertPendingItemsWithGen(kind, items, nil)
+}
+
+func (s *Store) insertPendingItemsWithGen(kind coldlog.StreamKind, items []ColdItem, bufferedGens []uint64) {
 	if len(items) == 0 {
 		return
 	}
@@ -58,8 +62,14 @@ func (s *Store) insertPendingItems(kind coldlog.StreamKind, items []ColdItem) {
 		if _, del := s.inFlightDeleted[ek]; del {
 			continue
 		}
-		if _, del := s.bufferedDeletes[ek]; del {
-			continue
+		if len(bufferedGens) > i && bufferedGens[i] != 0 {
+			if s.bufferedLiveGen[ek] != bufferedGens[i] {
+				continue
+			}
+		} else if prevBuf, wasBuf := s.bufferedItems[ek]; wasBuf {
+			// A direct (non-buffered) write superseded an older buffered version of ek.
+			s.removeBufferedItemMetaLocked(ek, prevBuf.AtMS)
+			s.bufferedSpillCount = len(s.bufferedItems)
 		}
 
 		// Record bloom bit before exposing in pendingDelta.
@@ -299,7 +309,7 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 		s.metaMu.Unlock()
 		return pebblepool.IngestStats{}, ErrClosed
 	}
-	hasBuffered := s.bufferedSpillCount > 0
+	hasBuffered := s.bufferedSpillCount > 0 || s.minSpillWALSeq.Load() > 0
 	s.metaMu.Unlock()
 
 	// Drain SpillPool buffers into pendingDelta before snapshotting so items

@@ -181,11 +181,12 @@ type Store struct {
 	bloom   atomic.Pointer[coldItemBloom]
 
 	// Guarded by writeMu (ColdStoreWrite [47]).
-	writeMu    lockrank.Mutex[lockrank.ColdStoreWrite]
-	pool       *spillPool
-	immBuf     *streamBuffer
-	futureBufs map[coldlog.StreamKind]*streamBuffer
-	heavyBufs  map[uint64]*streamBuffer
+	writeMu           lockrank.Mutex[lockrank.ColdStoreWrite]
+	pool              *spillPool
+	immBuf            *streamBuffer
+	futureBufs        map[coldlog.StreamKind]*streamBuffer
+	heavyBufs         map[uint64]*streamBuffer
+	nextSpillEntryGen uint64
 
 	// Minimum non-zero WALSeq across all active spill buffers (written under writeMu).
 	minSpillWALSeq atomic.Uint64
@@ -214,10 +215,10 @@ type Store struct {
 	pendingMinWALSeq       uint64
 	bufferedSpillCount     int
 	bufferedItems          map[exactKey]*ColdItem
+	bufferedLiveGen        map[exactKey]uint64
 	bufferedByQueue        map[uint64]map[orderKey]*ColdItem
 	bufferedCountByQueue   map[uint64]int
 	bufferedOrderDups      map[orderKey]int
-	bufferedDeletes        map[exactKey]struct{}
 	flushingExact          map[exactKey]*ColdItem
 	flushingByQueue        map[uint64]map[orderKey]*ColdItem
 	flushingSegCounts      map[uint64]int
@@ -294,10 +295,10 @@ func Open(cfg Config) (*Store, error) {
 		pendingByQueue:       make(map[uint64]map[orderKey]*ColdItem),
 		pendingSegCounts:     make(map[uint64]int),
 		bufferedItems:        make(map[exactKey]*ColdItem),
+		bufferedLiveGen:      make(map[exactKey]uint64),
 		bufferedByQueue:      make(map[uint64]map[orderKey]*ColdItem),
 		bufferedCountByQueue: make(map[uint64]int),
 		bufferedOrderDups:    make(map[orderKey]int),
-		bufferedDeletes:      make(map[exactKey]struct{}),
 		inFlightDeleted:      make(map[exactKey]int),
 		relocWatchers:        make(map[*relocWatcher]struct{}),
 		relocDestSegs:        make(map[uint64]int),
@@ -727,10 +728,10 @@ func (s *Store) Close() error {
 	s.metaMu.Lock()
 	s.bufferedSpillCount = 0
 	clear(s.bufferedItems)
+	clear(s.bufferedLiveGen)
 	clear(s.bufferedByQueue)
 	clear(s.bufferedCountByQueue)
 	clear(s.bufferedOrderDups)
-	clear(s.bufferedDeletes)
 	s.metaMu.Unlock()
 	s.writeMu.Unlock()
 	return nil
@@ -948,10 +949,8 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 	}
 	preAppliedWAL = s.storeMeta.AppliedWALSeq
 	if bufItem, isBuffered := s.bufferedItems[ek]; isBuffered {
-		s.bufferedDeletes[ek] = struct{}{}
-		if s.removeBufferedItemMetaLocked(ek, bufItem.AtMS) && s.bufferedSpillCount > 0 {
-			s.bufferedSpillCount--
-		}
+		s.removeBufferedItemMetaLocked(ek, bufItem.AtMS)
+		s.bufferedSpillCount = len(s.bufferedItems)
 		if removedEncLen == 0 {
 			removedEncLen = bufItem.EncodedLen
 		}
@@ -1462,9 +1461,8 @@ func (s *Store) pruneCanceledMetaLocked(queueID, groupIDHash, maxCancelSeq uint6
 			match = it.Flags&queue.ItemFlagFinalize == 0 && it.GroupIDHash == groupIDHash && it.EnqueueSeq <= maxCancelSeq
 		}
 		if match {
-			if s.removeBufferedItemMetaLocked(ek, it.AtMS) && s.bufferedSpillCount > 0 {
-				s.bufferedSpillCount--
-			}
+			s.removeBufferedItemMetaLocked(ek, it.AtMS)
+			s.bufferedSpillCount = len(s.bufferedItems)
 			decBacklog(it.QueueID, it.EncodedLen)
 		}
 	}

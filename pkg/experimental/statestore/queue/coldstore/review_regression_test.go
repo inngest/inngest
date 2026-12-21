@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
@@ -1115,5 +1116,203 @@ func TestGroupCancelPrunesWithoutStaleEligPinning(t *testing.T) {
 	got, ok, err := h.store.LookupExactItem(ctx, qID, liveKey, 500)
 	if err != nil || !ok || got.EnqueueSeq != 500 {
 		t.Fatalf("liveKey missing after cancel sweep: got=%+v ok=%v err=%v", got, ok, err)
+	}
+}
+
+// TestBufferedMutateSameExactKeySameStreamBuffer verifies that deleting and
+// re-inserting the same exactKey with a new AtMS while still in the same
+// unflushed streamBuffer never resurrects the old deleted entry on flush.
+func TestBufferedMutateSameExactKeySameStreamBuffer(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, false, 256<<10, coldlog.ReadBufferPoolConfig{}, func(cfg *Config) {
+		cfg.DisableAutoSSTFlush = true
+	})
+	defer h.close()
+
+	const (
+		qID uint64 = 101
+		seq uint64 = 10
+	)
+	baseMS := h.clk.Now().UnixMilli()
+	oldAt := baseMS + 1000
+	newAt := baseMS + 6000
+	key := makeTestItemKey(101)
+	oldPayload := makePayload(1, 256)
+	newPayload := makePayload(2, 256)
+
+	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+		QueueID: qID, AtMS: oldAt, ItemKey: key, EnqueueSeq: seq, WALSeq: 10,
+		EncodedLen: 256, Payload: oldPayload,
+	}); err != nil {
+		t.Fatalf("PutDirectCold old: %v", err)
+	}
+	if err := h.store.DeleteItemWithWALSeq(ctx, qID, oldAt, key, seq, 11); err != nil {
+		t.Fatalf("DeleteItemWithWALSeq: %v", err)
+	}
+	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+		QueueID: qID, AtMS: newAt, ItemKey: key, EnqueueSeq: seq, WALSeq: 12,
+		EncodedLen: 256, Payload: newPayload,
+	}); err != nil {
+		t.Fatalf("PutDirectCold new: %v", err)
+	}
+
+	if err := h.store.FlushAndSync(ctx); err != nil {
+		t.Fatalf("FlushAndSync: %v", err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST: %v", err)
+	}
+
+	got, ok, err := h.store.LookupExactItem(ctx, qID, key, seq)
+	if err != nil || !ok {
+		t.Fatalf("LookupExactItem after flush: ok=%v err=%v", ok, err)
+	}
+	if got.AtMS != newAt {
+		t.Fatalf("LookupExactItem AtMS = %d, want %d (old deleted entry resurrected)", got.AtMS, newAt)
+	}
+
+	items, err := h.store.ScanDueOrder(ctx, qID, newAt+1000, 10)
+	if err != nil {
+		t.Fatalf("ScanDueOrder: %v", err)
+	}
+	if len(items) != 1 || items[0].AtMS != newAt {
+		t.Fatalf("ScanDueOrder = %+v, want 1 item at AtMS=%d", items, newAt)
+	}
+
+	batch, err := h.store.ReadPayloadBatch(ctx, 1, []coldlog.PayloadRef{got.Ref})
+	if err != nil {
+		t.Fatalf("ReadPayloadBatch: %v", err)
+	}
+	defer batch.Release()
+	if !bytes.Equal(batch.Payload(0), newPayload) {
+		t.Fatalf("ReadPayloadBatch returned old payload instead of new payload")
+	}
+}
+
+// TestBufferedMutateSameExactKeyAcrossFutureBuckets verifies that deleting and
+// re-inserting the same exactKey into a different future-bucket streamBuffer
+// never resurrects the old bucket entry or clobbers the new bucket's RYOW maps
+// regardless of which future buffer flushes first.
+func TestBufferedMutateSameExactKeyAcrossFutureBuckets(t *testing.T) {
+	for _, flushOrder := range []string{"flush_A_then_B", "flush_B_then_A"} {
+		t.Run(flushOrder, func(t *testing.T) {
+			ctx := context.Background()
+			h := newTestHarness(t, false, 256<<10, coldlog.ReadBufferPoolConfig{}, func(cfg *Config) {
+				cfg.DisableAutoSSTFlush = true
+				cfg.DirectColdLeadMS = 10_000
+				cfg.FutureBucketMS = 10_000
+			})
+			defer h.close()
+
+			baseMS := h.clk.Now().UnixMilli()
+			atA := baseMS + int64(30*time.Second/time.Millisecond)
+			atB := baseMS + int64(90*time.Second/time.Millisecond)
+
+			const (
+				qID uint64 = 102
+				seq uint64 = 20
+			)
+			key := makeTestItemKey(102)
+			payloadA := makePayload(10, 256)
+			payloadB := makePayload(20, 256)
+
+			if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+				QueueID: qID, AtMS: atA, ItemKey: key, EnqueueSeq: seq, WALSeq: 20,
+				EncodedLen: 256, Payload: payloadA,
+			}); err != nil {
+				t.Fatalf("PutDirectCold bucket A: %v", err)
+			}
+			if err := h.store.DeleteItemWithWALSeq(ctx, qID, atA, key, seq, 21); err != nil {
+				t.Fatalf("DeleteItemWithWALSeq: %v", err)
+			}
+			if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+				QueueID: qID, AtMS: atB, ItemKey: key, EnqueueSeq: seq, WALSeq: 22,
+				EncodedLen: 256, Payload: payloadB,
+			}); err != nil {
+				t.Fatalf("PutDirectCold bucket B: %v", err)
+			}
+
+			// Locate both distinct future streamBuffers under writeMu.
+			h.store.writeMu.Lock()
+			var sbA, sbB *streamBuffer
+			for _, sb := range h.store.futureBufs {
+				if len(sb.entries) == 1 {
+					if sb.entries[0].atMS == atA {
+						sbA = sb
+					} else if sb.entries[0].atMS == atB {
+						sbB = sb
+					}
+				}
+			}
+			if sbA == nil || sbB == nil || sbA == sbB {
+				h.store.writeMu.Unlock()
+				t.Fatalf("expected two distinct future streamBuffers, got sbA=%v sbB=%v", sbA, sbB)
+			}
+
+			if flushOrder == "flush_A_then_B" {
+				if err := h.store.flushStreamBufferWriteLocked(ctx, sbA); err != nil {
+					h.store.writeMu.Unlock()
+					t.Fatalf("flush sbA: %v", err)
+				}
+				// After flushing stale bucket A, bucket B's live buffered entry must remain intact.
+				h.store.metaMu.Lock()
+				ek := exactKey{queueID: qID, itemKey: key, enqueueSeq: seq}
+				curBuf, okBuf := h.store.bufferedItems[ek]
+				curGen := h.store.bufferedLiveGen[ek]
+				_, inPend := h.store.pendingExact[ek]
+				h.store.metaMu.Unlock()
+				if !okBuf || curBuf.AtMS != atB || curGen == 0 {
+					h.store.writeMu.Unlock()
+					t.Fatalf("flushing stale bucket A clobbered bucket B RYOW state: ok=%v cur=%+v gen=%d", okBuf, curBuf, curGen)
+				}
+				if inPend {
+					h.store.writeMu.Unlock()
+					t.Fatalf("flushing stale bucket A published deleted entry into pendingExact")
+				}
+				if err := h.store.flushStreamBufferWriteLocked(ctx, sbB); err != nil {
+					h.store.writeMu.Unlock()
+					t.Fatalf("flush sbB: %v", err)
+				}
+			} else {
+				if err := h.store.flushStreamBufferWriteLocked(ctx, sbB); err != nil {
+					h.store.writeMu.Unlock()
+					t.Fatalf("flush sbB: %v", err)
+				}
+				if err := h.store.flushStreamBufferWriteLocked(ctx, sbA); err != nil {
+					h.store.writeMu.Unlock()
+					t.Fatalf("flush sbA: %v", err)
+				}
+			}
+			h.store.writeMu.Unlock()
+
+			if _, err := h.store.FlushPendingSST(ctx); err != nil {
+				t.Fatalf("FlushPendingSST: %v", err)
+			}
+
+			got, ok, err := h.store.LookupExactItem(ctx, qID, key, seq)
+			if err != nil || !ok {
+				t.Fatalf("LookupExactItem after flush: ok=%v err=%v", ok, err)
+			}
+			if got.AtMS != atB {
+				t.Fatalf("LookupExactItem AtMS = %d, want %d", got.AtMS, atB)
+			}
+
+			items, err := h.store.ScanDueOrder(ctx, qID, atB+1000, 10)
+			if err != nil {
+				t.Fatalf("ScanDueOrder: %v", err)
+			}
+			if len(items) != 1 || items[0].AtMS != atB {
+				t.Fatalf("ScanDueOrder = %+v, want 1 item at AtMS=%d", items, atB)
+			}
+
+			batch, err := h.store.ReadPayloadBatch(ctx, 1, []coldlog.PayloadRef{got.Ref})
+			if err != nil {
+				t.Fatalf("ReadPayloadBatch: %v", err)
+			}
+			defer batch.Release()
+			if !bytes.Equal(batch.Payload(0), payloadB) {
+				t.Fatalf("ReadPayloadBatch returned wrong payload")
+			}
+		})
 	}
 }

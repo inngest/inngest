@@ -72,6 +72,7 @@ type bufferedSpillEntry struct {
 	itemKey     queue.ItemKey
 	enqueueSeq  uint64
 	walSeq      uint64
+	gen         uint64
 	attempt     uint16
 	flags       uint16
 	encodedLen  uint32
@@ -456,9 +457,9 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 		return nil
 	}
 
-	// Filter out any entries deleted or canceled while buffered in SpillPool,
-	// then sort the live copy without mutating sb.entries in place so callers
-	// can roll back a failed append cleanly by slicing sb.entries.
+	// Filter out any entries deleted, canceled, or superseded by a newer
+	// buffered generation (in this or another streamBuffer), then sort the live
+	// copy without mutating sb.entries in place so callers can roll back cleanly.
 	s.metaMu.Lock()
 	live := make([]bufferedSpillEntry, 0, len(sb.entries))
 	for _, e := range sb.entries {
@@ -466,7 +467,7 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 			continue
 		}
 		ek := exactKey{queueID: e.queueID, itemKey: e.itemKey, enqueueSeq: e.enqueueSeq}
-		if _, del := s.bufferedDeletes[ek]; del {
+		if s.bufferedLiveGen[ek] != e.gen {
 			continue
 		}
 		live = append(live, e)
@@ -479,11 +480,13 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 
 	var (
 		writtenItems []ColdItem
+		writtenGens  []uint64
 		writtenBytes uint64
 		metaBuf      [RecordMetaLen]byte
 	)
 	if len(live) > 0 {
 		writtenItems = make([]ColdItem, 0, len(live))
+		writtenGens = make([]uint64, 0, len(live))
 		for _, e := range live {
 			payload := sb.chunk[e.payloadOff : e.payloadOff+e.payloadLen]
 			recMeta := EncodeRecordMeta(&metaBuf, e.queueID, e.itemKey, e.enqueueSeq)
@@ -507,14 +510,16 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 				GroupIDHash: e.groupIDHash,
 				Ref:         ref,
 			})
+			writtenGens = append(writtenGens, e.gen)
 			writtenBytes += uint64(len(payload))
 		}
 	}
 
 	// Publish to pendingDelta and coldItemBloom before releasing the spill buffer
-	// so WALReclaimFloor never has a transient gap.
+	// so WALReclaimFloor never has a transient gap, validating each entry's live
+	// generation under metaMu so concurrent deletes during coldlog.Append cannot resurrect.
 	if len(writtenItems) > 0 {
-		s.insertPendingItems(sb.kind, writtenItems)
+		s.insertPendingItemsWithGen(sb.kind, writtenItems, writtenGens)
 	}
 
 	flushedEntries := sb.entries
@@ -532,18 +537,19 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 	s.metaMu.Lock()
 	if remaining == 0 {
 		clear(s.bufferedItems)
+		clear(s.bufferedLiveGen)
 		clear(s.bufferedByQueue)
 		clear(s.bufferedCountByQueue)
 		clear(s.bufferedOrderDups)
-		clear(s.bufferedDeletes)
 		s.bufferedSpillCount = 0
 	} else {
 		for _, e := range flushedEntries {
 			ek := exactKey{queueID: e.queueID, itemKey: e.itemKey, enqueueSeq: e.enqueueSeq}
-			s.removeBufferedItemMetaLocked(ek, e.atMS)
-			delete(s.bufferedDeletes, ek)
+			if s.bufferedLiveGen[ek] == e.gen {
+				s.removeBufferedItemMetaLocked(ek, e.atMS)
+			}
 		}
-		s.bufferedSpillCount = remaining
+		s.bufferedSpillCount = len(s.bufferedItems)
 	}
 	// Evict zero-backlog heavy queue mapping once its buffer is flushed and idle.
 	if sb.class == streamClassHeavy && s.queueBacklogBytes[sb.queueID] <= 0 {
@@ -564,13 +570,35 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 	return nil
 }
 
+func (s *Store) insertBufferedItemMetaLocked(ek exactKey, okKey orderKey, cp *ColdItem, gen uint64) {
+	qMap := s.bufferedByQueue[ek.queueID]
+	if qMap == nil {
+		qMap = make(map[orderKey]*ColdItem)
+		s.bufferedByQueue[ek.queueID] = qMap
+	}
+	if _, existed := s.bufferedItems[ek]; !existed {
+		s.bufferedCountByQueue[ek.queueID]++
+		if _, dup := qMap[okKey]; dup {
+			s.bufferedOrderDups[okKey]++
+		}
+	}
+	s.bufferedItems[ek] = cp
+	s.bufferedLiveGen[ek] = gen
+	s.bufferedSpillCount = len(s.bufferedItems)
+	if prev, exists := qMap[okKey]; !exists || cp.EnqueueSeq >= prev.EnqueueSeq {
+		qMap[okKey] = cp
+	}
+}
+
 func (s *Store) removeBufferedItemMetaLocked(ek exactKey, atMS int64) bool {
 	prev, existed := s.bufferedItems[ek]
 	if !existed {
+		delete(s.bufferedLiveGen, ek)
 		return false
 	}
 	itemAtMS := prev.AtMS
 	delete(s.bufferedItems, ek)
+	delete(s.bufferedLiveGen, ek)
 	if n := s.bufferedCountByQueue[ek.queueID] - 1; n <= 0 {
 		delete(s.bufferedCountByQueue, ek.queueID)
 	} else {
@@ -715,12 +743,16 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 	if encLen == 0 {
 		encLen = uint32(len(e.Payload))
 	}
+	s.nextSpillEntryGen++
+	entryGen := s.nextSpillEntryGen
+
 	sb.entries = append(sb.entries, bufferedSpillEntry{
 		queueID:     e.QueueID,
 		atMS:        e.AtMS,
 		itemKey:     e.ItemKey,
 		enqueueSeq:  e.EnqueueSeq,
 		walSeq:      e.WALSeq,
+		gen:         entryGen,
 		attempt:     e.Attempt,
 		flags:       e.Flags,
 		encodedLen:  encLen,
@@ -748,31 +780,22 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 	ek := exactKey{queueID: e.QueueID, itemKey: e.ItemKey, enqueueSeq: e.EnqueueSeq}
 	okKey := orderKey{queueID: e.QueueID, atMS: e.AtMS, itemKey: e.ItemKey}
 
+	var (
+		prevBuffered ColdItem
+		prevGen      uint64
+		hadPrevBuf   bool
+	)
 	s.metaMu.Lock()
 	cp := item
-	if prev, existed := s.bufferedItems[ek]; existed && prev.AtMS != cp.AtMS {
-		s.removeBufferedItemMetaLocked(ek, prev.AtMS)
-		if s.bufferedSpillCount > 0 {
-			s.bufferedSpillCount--
+	if prev, existed := s.bufferedItems[ek]; existed {
+		prevBuffered = *prev
+		prevGen = s.bufferedLiveGen[ek]
+		hadPrevBuf = true
+		if prev.AtMS != cp.AtMS {
+			s.removeBufferedItemMetaLocked(ek, prev.AtMS)
 		}
 	}
-	qMap := s.bufferedByQueue[e.QueueID]
-	if qMap == nil {
-		qMap = make(map[orderKey]*ColdItem)
-		s.bufferedByQueue[e.QueueID] = qMap
-	}
-	if _, existed := s.bufferedItems[ek]; !existed {
-		s.bufferedCountByQueue[e.QueueID]++
-		s.bufferedSpillCount++
-		if _, dup := qMap[okKey]; dup {
-			s.bufferedOrderDups[okKey]++
-		}
-	}
-	s.bufferedItems[ek] = &cp
-	delete(s.bufferedDeletes, ek)
-	if prev, exists := qMap[okKey]; !exists || cp.EnqueueSeq >= prev.EnqueueSeq {
-		qMap[okKey] = &cp
-	}
+	s.insertBufferedItemMetaLocked(ek, okKey, &cp, entryGen)
 	s.addBloomMetaLocked(e.QueueID, e.ItemKey)
 	s.metaMu.Unlock()
 
@@ -789,8 +812,14 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 			}
 			s.recomputeMinSpillWALSeqWriteLocked()
 			s.metaMu.Lock()
-			if s.removeBufferedItemMetaLocked(ek, e.AtMS) && s.bufferedSpillCount > 0 {
-				s.bufferedSpillCount--
+			if s.bufferedLiveGen[ek] == entryGen {
+				s.removeBufferedItemMetaLocked(ek, e.AtMS)
+				if hadPrevBuf && prevGen != 0 {
+					restored := prevBuffered
+					prevOK := orderKey{queueID: restored.QueueID, atMS: restored.AtMS, itemKey: restored.ItemKey}
+					s.insertBufferedItemMetaLocked(ek, prevOK, &restored, prevGen)
+				}
+				s.bufferedSpillCount = len(s.bufferedItems)
 			}
 			if logicalBytes > 0 {
 				if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
