@@ -7,7 +7,7 @@ import { cn } from '@inngest/components/utils/classNames';
 import { RiArrowDownSLine, RiArrowRightSLine, RiTeamLine } from '@remixicon/react';
 
 import { ThreadChat } from './ThreadChat';
-import { layoutTimeline, type TimelineBlock } from './buildThread';
+import { type TimelineBlock } from './buildThread';
 import {
   Field,
   FilterBar,
@@ -39,6 +39,7 @@ import type {
   ThreadToolCall,
   ThreadTurn,
 } from './threadTypes';
+import { useLiveTimeline } from './useLiveTimeline';
 
 type Selection = { selected: string | undefined; onSelect: (key: string) => void };
 
@@ -68,13 +69,15 @@ function blockClass(block: TimelineBlock): string {
 
 const ticks = [0, 0.25, 0.5, 0.75, 1];
 
-// Blocks grow in a row at a time when the timeline first draws. After that
-// they glide to where a new read, or a narrower scope, puts them.
+// Blocks grow in a row at a time when the timeline first draws. Where they
+// sit after that is eased frame by frame in useLiveTimeline; only the move
+// between rows is left to CSS.
 const timelineMotion = `
 @keyframes agents-block-in { from { opacity: 0; transform: scaleX(0.5); } }
-.agents-block { transform-origin: left center; transition: left 520ms cubic-bezier(0.2, 0.8, 0.2, 1), width 520ms cubic-bezier(0.2, 0.8, 0.2, 1), top 520ms cubic-bezier(0.2, 0.8, 0.2, 1); animation: agents-block-in 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
-.agents-rows { transition: height 520ms cubic-bezier(0.2, 0.8, 0.2, 1); }
-@media (prefers-reduced-motion: reduce) { .agents-block, .agents-rows { transition: none; animation: none; } }
+.agents-block { transform-origin: left center; transition: top 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.agents-block-in { animation: agents-block-in 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.agents-rows { transition: height 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+@media (prefers-reduced-motion: reduce) { .agents-block, .agents-block-in, .agents-rows { transition: none; animation: none; } }
 `;
 
 function Timeline({
@@ -83,7 +86,7 @@ function Timeline({
   onSelect,
   onBlock,
 }: { thread: Thread; onBlock?: (block: TimelineBlock) => void } & Selection) {
-  const timeline = useMemo(() => layoutTimeline(thread), [thread]);
+  const timeline = useLiveTimeline(thread);
   const [entering, setEntering] = useState(true);
   useEffect(() => {
     const timer = setTimeout(() => setEntering(false), 1400);
@@ -122,6 +125,7 @@ function Timeline({
                 <button
                   type="button"
                   aria-label={block.label}
+                  data-block={block.id}
                   onClick={() => (onBlock ? onBlock(block) : onSelect(block.key))}
                   style={{
                     animationDelay: entering ? `${80 + block.depth * 110}ms` : undefined,
@@ -131,6 +135,7 @@ function Timeline({
                     height: ROW - 3,
                   }}
                   className={cn(
+                    entering && 'agents-block-in',
                     'agents-block absolute flex min-w-[3px] items-center justify-between gap-2 overflow-hidden rounded-sm font-mono text-[11px]',
                     blockClass(block),
                     selected === block.key && 'ring-contrast ring-1'
@@ -149,6 +154,7 @@ function Timeline({
               </TooltipTrigger>
               <TooltipContent className="text-xs">
                 <span className="font-mono">{block.label}</span> · {duration(block.durationMs)}
+                {block.live && ' · in progress'}
                 {block.tone === 'retried' && ' · failed, retried'}
                 {block.tone === 'failed' && ' · failed'}
               </TooltipContent>

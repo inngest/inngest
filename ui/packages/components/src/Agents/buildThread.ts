@@ -256,6 +256,28 @@ export function buildThread(
   );
   const toolCalls = turns.flatMap((turn) => turn.toolCalls);
 
+  // A run woken by a reply carries the key of the thread that replied, which
+  // can be several agents down. That key names the run that started the
+  // replying thread; following starters upwards reaches the earlier run of
+  // this same agent, and the woken run belongs wherever that one does.
+  const byId = new Map(runs.map((run) => [run.id, run]));
+  const starter = new Map(
+    runs.map((run) => [run.id, /:([0-9A-Z]{26})\./.exec(run.threadKey)?.[1]])
+  );
+  for (const run of runs) {
+    if (run.nested || run.threadKey === key) continue;
+    let earlier = byId.get(starter.get(run.id) ?? '');
+    for (let hops = 0; earlier && hops < 50; hops++) {
+      if (earlier.functionSlug === run.functionSlug) {
+        run.threadKey = earlier.threadKey;
+        run.nested = earlier.nested;
+        run.parentRunId = earlier.parentRunId;
+        break;
+      }
+      earlier = byId.get(starter.get(earlier.id) ?? '');
+    }
+  }
+
   for (const run of runs) {
     if (!run.parentRunId) continue;
     const address = run.threadKey.split(':')[0];
@@ -288,6 +310,8 @@ export type TimelineBlock = {
   left: number;
   width: number;
   durationMs: number;
+  // Work in flight that has not been recorded yet.
+  live?: boolean;
 };
 
 export type Timeline = {
@@ -304,6 +328,7 @@ type Piece = {
   tone: TimelineBlock['tone'];
   startedAt: number;
   endedAt: number;
+  live?: boolean;
 };
 
 function tone(status: ItemStatus): TimelineBlock['tone'] {
@@ -312,7 +337,7 @@ function tone(status: ItemStatus): TimelineBlock['tone'] {
   return 'default';
 }
 
-function runPieces(run: ThreadRun): Piece[] {
+function recordedPieces(run: ThreadRun): Piece[] {
   return run.items.flatMap((item) => {
     if (item.kind !== 'turn') return [];
     const model: Piece = {
@@ -353,12 +378,38 @@ function runPieces(run: ThreadRun): Piece[] {
   });
 }
 
+// A step is only recorded once it finishes, so a run that is still going has
+// nothing to show for what it is doing now. That work is drawn as a tail from
+// the last thing recorded up to the present.
+function runPieces(run: ThreadRun, now: number): Piece[] {
+  const recorded = recordedPieces(run);
+  if (run.status !== 'RUNNING') return recorded;
+  const from = Math.max(run.startedAt, ...recorded.map((piece) => piece.endedAt));
+  return [
+    ...recorded,
+    {
+      key: run.key,
+      label: 'Working',
+      kind: 'model',
+      tone: 'running',
+      live: true,
+      startedAt: from,
+      endedAt: Math.max(now, from + 1),
+    },
+  ];
+}
+
 // Lays a thread out as an icicle: each run is a block, with its model calls
 // and tool calls beneath it and the runs of agents it started beneath those.
 // Time when nothing was working is squeezed to a sliver, so a thread that
 // waited an hour for a reply still reads as its few seconds of work.
-export function layoutTimeline(thread: Thread, gap = 0.01, minShare = 0.06): Timeline {
-  const pieces = new Map(thread.runs.map((run) => [run.id, runPieces(run)]));
+export function layoutTimeline(
+  thread: Thread,
+  now: number = Date.now(),
+  gap = 0.01,
+  minShare = 0.06
+): Timeline {
+  const pieces = new Map(thread.runs.map((run) => [run.id, runPieces(run, now)]));
   const all = [...pieces.values()].flat().sort((a, b) => a.startedAt - b.startedAt);
   if (all.length === 0) return { blocks: [], rows: 0, workMs: 0 };
 
@@ -445,7 +496,7 @@ export function layoutTimeline(thread: Thread, gap = 0.01, minShare = 0.06): Tim
       const l = position(piece.startedAt);
       const r = Math.max(position(Math.max(piece.endedAt, piece.startedAt + 1)), l + 0.004);
       blocks.push({
-        id: `${piece.key}:${index}`,
+        id: piece.live ? `${piece.key}:live` : `${piece.key}:${index}`,
         key: piece.key,
         label: piece.label,
         kind: piece.kind,
@@ -454,6 +505,7 @@ export function layoutTimeline(thread: Thread, gap = 0.01, minShare = 0.06): Tim
         left: l,
         width: r - l,
         durationMs: piece.endedAt - piece.startedAt,
+        live: piece.live,
       });
     });
   }
