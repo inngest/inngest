@@ -13,7 +13,7 @@ const (
 	// per size class to avoid heap allocation churn on hot alloc/free cycles.
 	DefaultArenaIdleSlabHysteresis = 2
 
-	numSlabClasses   = 10
+	numSlabClasses   = 12
 	minSlabSlotBytes = 64
 	maxSlabSlotBytes = 32 << 10 // 32 KiB; larger payloads use direct jumbo slices
 
@@ -45,6 +45,8 @@ var slabClasses = [numSlabClasses]slabClassSpec{
 	{slotBytes: 256, slotsPerSlab: 64, slabBytes: 16 << 10},
 	{slotBytes: 512, slotsPerSlab: 64, slabBytes: 32 << 10},
 	{slotBytes: 1 << 10, slotsPerSlab: 64, slabBytes: 64 << 10},
+	{slotBytes: 1280, slotsPerSlab: 48, slabBytes: 60 << 10},
+	{slotBytes: 1792, slotsPerSlab: 32, slabBytes: 56 << 10},
 	{slotBytes: 2 << 10, slotsPerSlab: 32, slabBytes: 64 << 10},
 	{slotBytes: 4 << 10, slotsPerSlab: 16, slabBytes: 64 << 10},
 	{slotBytes: 8 << 10, slotsPerSlab: 8, slabBytes: 64 << 10},
@@ -223,7 +225,19 @@ func sizeClassFor(n int) (int, bool) {
 	if n > maxSlabSlotBytes {
 		return -1, false
 	}
-	return bits.Len(uint(n-1)) - 6, true
+	if n <= 1024 {
+		return bits.Len(uint(n-1)) - 6, true
+	}
+	if n <= 1280 {
+		return 5, true
+	}
+	if n <= 1792 {
+		return 6, true
+	}
+	if n <= 2048 {
+		return 7, true
+	}
+	return bits.Len(uint(n-1)) - 4, true
 }
 
 func fullSlotMask(n uint16) uint64 {
@@ -604,6 +618,27 @@ func (a *Arena) ReadInto(h ArenaHandle, dst []byte) ([]byte, bool) {
 // BytesCopy returns a freshly allocated copy of the payload referenced by h.
 func (a *Arena) BytesCopy(h ArenaHandle) ([]byte, bool) {
 	return a.ReadInto(h, nil)
+}
+
+// AppendBytesBatch appends the payload bytes for each handle in handles into
+// dst under a single Arena.mu hold, appending each payload's byte length (or -1
+// if invalid/freed) to lens.
+func (a *Arena) AppendBytesBatch(handles []ArenaHandle, dst []byte, lens []int) ([]byte, []int) {
+	if len(handles) == 0 {
+		return dst, lens
+	}
+	a.mu.Lock()
+	for _, h := range handles {
+		src, ok := a.lookupLocked(h)
+		if !ok {
+			lens = append(lens, -1)
+			continue
+		}
+		dst = append(dst, src...)
+		lens = append(lens, len(src))
+	}
+	a.mu.Unlock()
+	return dst, lens
 }
 
 // Len returns the payload byte length referenced by h, or 0 if h is invalid or

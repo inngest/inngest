@@ -3,6 +3,7 @@ package queuev2
 import (
 	"container/heap"
 	"math"
+	"slices"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -40,6 +41,15 @@ type InProgEntry struct {
 	// rewriting the backing Arena/coldlog body, so subsequent UnclaimAndPark
 	// or Requeue must carry the full body into the WAL.
 	BodyDirty bool
+	// Primary-local cached ItemID and ConstraintKeys populated at Claim/Confirm
+	// time so Requeue(ReplacePayload: true) skips reading old cold payloads.
+	CachedItemID         []byte
+	CachedConstraintKeys []byte
+	HasCachedMeta        bool
+	// SkipGroupRemove is set for transient recovery-only inProg leases whose
+	// earlier OpEnqueue was skipped via a future tombstone and therefore never
+	// incremented tracker.groupPtrs.
+	SkipGroupRemove bool
 }
 
 type inProgNode struct {
@@ -236,6 +246,38 @@ func (s *inProgStore) Put(e InProgEntry) (prev InProgEntry, replaced bool) {
 	}
 	heap.Push(&s.expHeap, n)
 	return prev, replaced
+}
+
+func (s *inProgStore) SetCachedMeta(key queue.ItemKey, tok queue.LogicalLeaseToken, itemID, constraintKeys []byte) {
+	s.mu.Lock()
+	if n, ok := s.byID[key]; ok && n.entry.Token == tok {
+		n.entry.CachedItemID = slices.Clone(itemID)
+		n.entry.CachedConstraintKeys = slices.Clone(constraintKeys)
+		n.entry.HasCachedMeta = true
+	}
+	s.mu.Unlock()
+}
+
+func (s *inProgStore) MinEnqueueSeq() uint64 {
+	s.mu.Lock()
+	var minSeq uint64
+	for _, n := range s.byID {
+		if n.entry.EnqueueSeq > 0 && (minSeq == 0 || n.entry.EnqueueSeq < minSeq) {
+			minSeq = n.entry.EnqueueSeq
+		}
+	}
+	s.mu.Unlock()
+	return minSeq
+}
+
+func (s *inProgStore) ClearCachedMetaAll() {
+	s.mu.Lock()
+	for _, n := range s.byID {
+		n.entry.CachedItemID = nil
+		n.entry.CachedConstraintKeys = nil
+		n.entry.HasCachedMeta = false
+	}
+	s.mu.Unlock()
 }
 
 func (s *inProgStore) Extend(key queue.ItemKey, tok queue.LogicalLeaseToken, newExpiresAtMS int64, lastMutSeq uint64) (InProgEntry, bool) {

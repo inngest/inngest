@@ -23,11 +23,111 @@ const (
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
-// Checkpoint flushes and syncs coldstore, prunes superseded single-item delete
-// tombstones, persists StoreMeta (AppliedWALSeq, NextQueueID), encodes all hot
-// descriptors, hot Arena payloads, active logical InProg leases, cancel
-// tombstones, groupPtrs, and scope/pointer settings into a CRC32C-verified
-// snapshot, and atomically writes it to cfg.FS when configured.
+type ckptHotItemSpan struct {
+	item   desc.HotItem
+	rawOff int
+	rawLen int
+}
+
+type ckptDescSnap struct {
+	ptr         queue.PointerKey
+	qid         uint64
+	flags       uint16
+	coldCount   uint32
+	coldMinAtMS int64
+	coldHeadSeq uint64
+	parked      bool
+	parkWakeAt  int64
+	hotItems    []ckptHotItemSpan
+}
+
+type ckptInProgSnap struct {
+	entry  InProgEntry
+	rawOff int
+	rawLen int
+}
+
+type ckptItemCancel struct {
+	key        queue.ItemKey
+	seq        uint64
+	shadowOnly bool
+}
+
+type ckptGroupCancel struct {
+	gid [16]byte
+	ent scopeCancelEntry
+}
+
+type ckptPtrCancel struct {
+	ptr queue.PointerKey
+	ent scopeCancelEntry
+}
+
+type ckptScopePrio struct {
+	k scopeKey
+	v scopePriorityEntry
+}
+
+type ckptPtrPrio struct {
+	ptr queue.PointerKey
+	v   scopePriorityEntry
+}
+
+type ckptScopePause struct {
+	k scopeKey
+	v scopePauseEntry
+}
+
+type ckptGroupPtrCount struct {
+	ptr   queue.PointerKey
+	count uint32
+}
+
+type ckptGroupPtrEntry struct {
+	gid  [16]byte
+	ptrs []ckptGroupPtrCount
+}
+
+type checkpointSnapshot struct {
+	partID           partition.PartitionID
+	epoch            partition.OwnershipEpoch
+	appliedPartSeq   partition.PartitionSeq
+	appliedWALSeq    uint64
+	nextQID          uint64
+	lastAppliedNowMS int64
+
+	totalColdDescs  uint64
+	totalColdInProg uint64
+	minInProgEnqSeq uint64
+
+	rawBuf []byte
+	descs  []ckptDescSnap
+	ips    []ckptInProgSnap
+
+	itemCancels       []ckptItemCancel
+	groupCancels      []ckptGroupCancel
+	bulkCancels       []bulkCancelRule
+	pointerCancels    []ckptPtrCancel
+	scopePriorities   []ckptScopePrio
+	pointerPriorities []ckptPtrPrio
+	scopePauses       []ckptScopePause
+	groupPtrs         []ckptGroupPtrEntry
+
+	seenEntries []seenRingEntry
+	seenMaxSec  uint32
+	runSnaps    []trackedRunSnapshot
+}
+
+// Checkpoint flushes and syncs coldstore, prunes superseded tombstones,
+// persists StoreMeta (AppliedWALSeq in GroupLSN space, NextQueueID), encodes
+// hot descriptors, Arena payloads, active logical InProg leases, tombstones,
+// groupPtrs, and scope/pointer settings into a CRC32C-verified v3 snapshot,
+// and atomically writes it to cfg.FS when configured.
+//
+// When nothing changed since the previous durable checkpoint and coldstore has
+// no uncheckpointed WAL floor, Checkpoint skips all I/O and returns immediately.
+// All coldstore flushes, binary encoding, CRC32C, and file fsyncs execute
+// strictly off commitMu and coldGateMu.
 //
 // When cfg.FS is nil, callers managing external persistence should call
 // AckCheckpointPersisted(info.CheckpointSeq, info.CheckpointWALSeq) after
@@ -40,90 +140,188 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		return CheckpointInfo{}, err
 	}
 
-	p.coldGateMu.Lock()
-	defer p.coldGateMu.Unlock()
+	p.checkpointMu.Lock()
+	defer p.checkpointMu.Unlock()
 
+	// Phase 1: Clean-skip check and fast in-memory snapshot under commitMu.
 	p.commitMu.Lock()
 	if p.closed {
 		p.commitMu.Unlock()
 		return CheckpointInfo{}, queue.ErrClosed
 	}
+	if p.cfg.FS != nil && p.hasCheckpointed &&
+		p.appliedSeq == p.checkpointSeq &&
+		p.minUncheckpointedWALSeq == 0 &&
+		!p.dirtyCheckpoint &&
+		p.cold.WALReclaimFloor() == 0 {
+		info := CheckpointInfo{
+			CheckpointSeq:    p.checkpointSeq,
+			CheckpointWALSeq: p.checkpointWALSeq,
+			NextQueueID:      p.qidSeq.HighWater(),
+			OwnershipEpoch:   p.ownershipEpoch,
+		}
+		p.commitMu.Unlock()
+		return info, nil
+	}
 
-	appliedSeq := p.appliedSeq
+	appliedPartSeq := p.appliedSeq
 	appliedWALSeq := p.lastAppliedWALSeq
 	if appliedWALSeq == 0 {
-		appliedWALSeq = uint64(appliedSeq)
+		appliedWALSeq = uint64(appliedPartSeq)
 	}
 	nextQID := p.qidSeq.HighWater()
 	epoch := p.ownershipEpoch
 
-	// Step 1: Flush & sync coldstore segments and pending SSTs first so all
-	// cold deletes up to appliedSeq are durable before pruning 0x7C|0x05 tombstones.
+	p.ckptInFlight = true
+	p.ckptInFlightMinWALSeq = 0
+	p.ckptInFlightDirty = false
+
+	snap := p.captureCheckpointSnapshotLocked(appliedPartSeq, appliedWALSeq, nextQID, epoch)
+	p.commitMu.Unlock()
+
+	clearInFlight := true
+	defer func() {
+		if clearInFlight {
+			p.commitMu.Lock()
+			p.ckptInFlight = false
+			p.dirtyCheckpoint = true
+			p.commitMu.Unlock()
+		}
+	}()
+
+	// Phase 2: Flush coldstore, persist StoreMeta, flush Pebble index, filter
+	// prunable tombstones, encode snapshot, and persist checkpoint file strictly
+	// off commitMu and coldGateMu.
 	if err := p.cold.FlushAndSync(ctx); err != nil {
-		p.commitMu.Unlock()
 		return CheckpointInfo{}, err
 	}
 	if _, err := p.cold.FlushPendingSST(ctx); err != nil {
-		p.commitMu.Unlock()
 		return CheckpointInfo{}, err
 	}
-
-	// Prune transient cold-ack replay tombstones already reflected in durable Pebble state.
-	// Explicit CancelItem tombstones (0x7C|0x05) remain intact to fence post-cancel re-enqueues.
-	prunedKeys := p.tracker.pruneColdAckTombstonesUpTo(uint64(appliedSeq))
-	if p.index != nil && len(prunedKeys) > 0 {
-		if err := p.cold.ApplyMetaBatch(ctx, appliedWALSeq, func(w coldstore.IndexWriter) error {
-			var kBuf [itemDeleteKeyLen]byte
-			for _, k := range prunedKeys {
-				if err := w.Delete(encodeColdAckKey(&kBuf, k)); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
-			p.commitMu.Unlock()
-			return CheckpointInfo{}, err
-		}
-	}
-
 	if err := p.cold.SetStoreMeta(ctx, coldstore.StoreMeta{
-		AppliedWALSeq: uint64(appliedSeq),
+		AppliedWALSeq: appliedWALSeq,
 		NextQueueID:   nextQID,
 	}); err != nil {
-		p.commitMu.Unlock()
 		return CheckpointInfo{}, err
 	}
 	if err := p.cold.FlushIndex(ctx); err != nil {
-		p.commitMu.Unlock()
 		return CheckpointInfo{}, err
 	}
 
-	// Step 2: Encode full hot descriptor, Arena payload, inProg, and tracker state.
-	data, err := p.encodeCheckpointLocked(appliedSeq, appliedWALSeq, nextQID, epoch)
+	// Only treat noLiveCold as true when no live cold items/segments exist AND
+	// Pebble has no unflushed cold deletes (WALReclaimFloor == 0) so concurrent
+	// Apply deletes cannot cause premature cancel tombstone pruning ahead of
+	// Pebble durability.
+	_, anyLiveManifest := p.minLiveColdSegmentWALSeq()
+	noLiveCold := snap.totalColdDescs == 0 && snap.totalColdInProg == 0 && !anyLiveManifest && p.cold.WALReclaimFloor() == 0
+	filterSnapshotCancels(&snap, uint64(appliedPartSeq), snap.minInProgEnqSeq, noLiveCold)
+
+	data, err := encodeCheckpointSnapshot(&snap)
 	if err != nil {
-		p.commitMu.Unlock()
 		return CheckpointInfo{}, err
 	}
 
-	// Step 3: Persist atomically to FS when configured. Only advance durable
-	// checkpointSeq / clear minUncheckpointedWALSeq once durable on disk.
 	if p.cfg.FS != nil {
 		if err := writeCheckpointFileAtomic(p.cfg.FS, p.cfg.CheckpointPath, data); err != nil {
-			p.commitMu.Unlock()
 			return CheckpointInfo{}, err
 		}
-		if appliedSeq > p.checkpointSeq {
-			p.checkpointSeq = appliedSeq
+	}
+
+	// Phase 3: Under commitMu, atomically prune superseded tombstones (and
+	// delete their Pebble keys before unlocking so concurrent re-cancels/acks
+	// at newer seqs can never be clobbered). Watermarks only advance after all
+	// Pebble flushes succeed.
+	needPostMetaFlush := false
+	snapshotChangedInPhase3 := false
+	p.commitMu.Lock()
+	if p.closed {
+		clearInFlight = false
+		p.ckptInFlight = false
+		p.commitMu.Unlock()
+		return CheckpointInfo{}, queue.ErrClosed
+	}
+	if p.cfg.FS != nil {
+		liveNoLiveCold := p.hasNoLiveColdLocked()
+		liveMinInProg := p.inProg.MinEnqueueSeq()
+		prunedAckKeys := p.tracker.collectPrunableColdAcksUpTo(uint64(appliedPartSeq))
+		prunedCancelKeys, prunedShadow := p.tracker.collectPrunableItemCancelsUpTo(uint64(appliedPartSeq), liveNoLiveCold)
+		if p.index != nil && (len(prunedAckKeys) > 0 || len(prunedCancelKeys) > 0) {
+			if err := p.cold.ApplyMetaBatch(ctx, appliedWALSeq, func(w coldstore.IndexWriter) error {
+				var kBuf [itemDeleteKeyLen]byte
+				for _, k := range prunedAckKeys {
+					if err := w.Delete(encodeColdAckKey(&kBuf, k)); err != nil {
+						return err
+					}
+				}
+				for _, k := range prunedCancelKeys {
+					if err := w.Delete(encodeItemDeleteKey(&kBuf, k)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				p.commitMu.Unlock()
+				return CheckpointInfo{}, err
+			}
+			needPostMetaFlush = true
+		}
+		p.tracker.deletePrunedColdAcks(prunedAckKeys, uint64(appliedPartSeq))
+		p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(appliedPartSeq), liveNoLiveCold)
+		prunedScope := p.tracker.pruneScopeCancelsUpTo(uint64(appliedPartSeq), liveMinInProg, liveNoLiveCold)
+		// Only mark the checkpoint dirty if Phase 3 pruned shadow/scope cancels
+		// that were still encoded into the Phase 2 snapshot.
+		snapshotChangedInPhase3 = liveNoLiveCold && !noLiveCold && (prunedScope || prunedShadow)
+
+		if !needPostMetaFlush {
+			if appliedPartSeq > p.checkpointSeq {
+				p.checkpointSeq = appliedPartSeq
+			}
+			if appliedWALSeq > p.checkpointWALSeq {
+				p.checkpointWALSeq = appliedWALSeq
+			}
+			p.hasCheckpointed = true
+			p.minUncheckpointedWALSeq = p.ckptInFlightMinWALSeq
+			p.dirtyCheckpoint = p.ckptInFlightDirty || snapshotChangedInPhase3
+			clear(p.reconciledColdQIDs)
+			clear(p.unreconciledColdQIDs)
+			clearInFlight = false
+			p.ckptInFlight = false
+		}
+	} else {
+		clearInFlight = false
+		p.ckptInFlight = false
+	}
+	p.commitMu.Unlock()
+
+	// Phase 4: When Phase 3 deleted Pebble tombstone keys, flush Pebble off
+	// commitMu before advancing checkpoint watermarks and clearing dirty flags.
+	if needPostMetaFlush {
+		if err := p.cold.FlushIndex(ctx); err != nil {
+			return CheckpointInfo{}, err
+		}
+		p.commitMu.Lock()
+		clearInFlight = false
+		p.ckptInFlight = false
+		if p.closed {
+			p.commitMu.Unlock()
+			return CheckpointInfo{}, queue.ErrClosed
+		}
+		if appliedPartSeq > p.checkpointSeq {
+			p.checkpointSeq = appliedPartSeq
 		}
 		if appliedWALSeq > p.checkpointWALSeq {
 			p.checkpointWALSeq = appliedWALSeq
 		}
-		p.minUncheckpointedWALSeq = 0
+		p.hasCheckpointed = true
+		p.minUncheckpointedWALSeq = p.ckptInFlightMinWALSeq
+		p.dirtyCheckpoint = p.ckptInFlightDirty || snapshotChangedInPhase3
+		clear(p.reconciledColdQIDs)
+		clear(p.unreconciledColdQIDs)
+		p.commitMu.Unlock()
 	}
-	p.commitMu.Unlock()
 
 	return CheckpointInfo{
-		CheckpointSeq:    appliedSeq,
+		CheckpointSeq:    appliedPartSeq,
 		CheckpointWALSeq: appliedWALSeq,
 		NextQueueID:      nextQID,
 		OwnershipEpoch:   epoch,
@@ -131,17 +329,112 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	}, nil
 }
 
+func (p *Partition) hasNoLiveColdLocked() bool {
+	if p.cold.WALReclaimFloor() != 0 {
+		return false
+	}
+	if _, anyLiveManifest := p.minLiveColdSegmentWALSeq(); anyLiveManifest {
+		return false
+	}
+	for _, ip := range p.inProg.SnapshotAll() {
+		if ip.IsCold {
+			return false
+		}
+	}
+	for i := range p.stripes {
+		st := &p.stripes[i]
+		st.mu.Lock()
+		for qid := range st.liveQIDs {
+			if _, d, ok := st.store.LookupByID(qid); ok && d.ColdCount() > 0 {
+				st.mu.Unlock()
+				return false
+			}
+		}
+		st.mu.Unlock()
+	}
+	return true
+}
+
+func (p *Partition) minLiveColdSegmentWALSeq() (minWALSeq uint64, anyLive bool) {
+	for _, m := range p.cold.ListSegmentManifests() {
+		if m.LiveCount == 0 {
+			continue
+		}
+		anyLive = true
+		if m.MinWALSeq > 0 && (minWALSeq == 0 || m.MinWALSeq < minWALSeq) {
+			minWALSeq = m.MinWALSeq
+		}
+	}
+	return minWALSeq, anyLive
+}
+
+func filterSnapshotCancels(snap *checkpointSnapshot, maxPartSeq, minInProgEnqSeq uint64, noLiveCold bool) {
+	if maxPartSeq == 0 {
+		return
+	}
+	if len(snap.itemCancels) > 0 {
+		keep := snap.itemCancels[:0]
+		for _, ic := range snap.itemCancels {
+			if ic.seq > maxPartSeq || (ic.shadowOnly && !noLiveCold) {
+				keep = append(keep, ic)
+			}
+		}
+		snap.itemCancels = keep
+	}
+	if !noLiveCold {
+		return
+	}
+	canPrune := func(cancelSeq uint64) bool {
+		if cancelSeq > maxPartSeq {
+			return false
+		}
+		return minInProgEnqSeq == 0 || cancelSeq < minInProgEnqSeq
+	}
+	if len(snap.groupCancels) > 0 {
+		keep := snap.groupCancels[:0]
+		for _, gc := range snap.groupCancels {
+			if !canPrune(gc.ent.seq) {
+				keep = append(keep, gc)
+			}
+		}
+		snap.groupCancels = keep
+	}
+	if len(snap.pointerCancels) > 0 {
+		keep := snap.pointerCancels[:0]
+		for _, pc := range snap.pointerCancels {
+			if !canPrune(pc.ent.seq) {
+				keep = append(keep, pc)
+			}
+		}
+		snap.pointerCancels = keep
+	}
+	if len(snap.bulkCancels) > 0 {
+		keep := snap.bulkCancels[:0]
+		for _, r := range snap.bulkCancels {
+			if !canPrune(r.MaxSeq) {
+				keep = append(keep, r)
+			}
+		}
+		snap.bulkCancels = keep
+	}
+}
+
 // AckCheckpointPersisted marks an externally persisted checkpoint (when cfg.FS
-// is nil) as durable so CheckpointSeq and WALReclaimFloor can advance safely.
+// is nil) as durable so CheckpointSeq and WALReclaimFloor can advance safely
+// and superseded tombstones can be pruned atomically.
 func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptWALSeq uint64) {
 	p.commitMu.Lock()
 	defer p.commitMu.Unlock()
+	if p.closed {
+		return
+	}
 	if ckptSeq > p.checkpointSeq {
 		p.checkpointSeq = ckptSeq
 	}
 	if ckptWALSeq > p.checkpointWALSeq {
 		p.checkpointWALSeq = ckptWALSeq
 	}
+	p.hasCheckpointed = true
 	if p.minUncheckpointedWALSeq != 0 && p.minUncheckpointedWALSeq <= ckptWALSeq {
 		if p.lastAppliedWALSeq <= ckptWALSeq {
 			p.minUncheckpointedWALSeq = 0
@@ -149,11 +442,42 @@ func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptW
 			p.minUncheckpointedWALSeq = ckptWALSeq + 1
 		}
 	}
+	liveNoLiveCold := p.hasNoLiveColdLocked()
+	liveMinInProg := p.inProg.MinEnqueueSeq()
+	prunedAckKeys := p.tracker.collectPrunableColdAcksUpTo(uint64(ckptSeq))
+	prunedCancelKeys, _ := p.tracker.collectPrunableItemCancelsUpTo(uint64(ckptSeq), liveNoLiveCold)
+	metaDeleted := true
+	if p.index != nil && (len(prunedAckKeys) > 0 || len(prunedCancelKeys) > 0) {
+		if err := p.cold.ApplyMetaBatch(context.Background(), ckptWALSeq, func(w coldstore.IndexWriter) error {
+			var kBuf [itemDeleteKeyLen]byte
+			for _, k := range prunedAckKeys {
+				if err := w.Delete(encodeColdAckKey(&kBuf, k)); err != nil {
+					return err
+				}
+			}
+			for _, k := range prunedCancelKeys {
+				if err := w.Delete(encodeItemDeleteKey(&kBuf, k)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			metaDeleted = false
+		}
+	}
+	if metaDeleted {
+		p.tracker.deletePrunedColdAcks(prunedAckKeys, uint64(ckptSeq))
+		p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(ckptSeq), liveNoLiveCold)
+	}
+	p.tracker.pruneScopeCancelsUpTo(uint64(ckptSeq), liveMinInProg, liveNoLiveCold)
+	clear(p.reconciledColdQIDs)
+	clear(p.unreconciledColdQIDs)
 }
 
-// RestoreFromCheckpoint verifies CRC32C and loads a serialized checkpoint into
-// p, replacing all in-memory hot descriptors, Arena payloads, active leases,
-// and tracker state so subsequent WAL replay resumes strictly from CheckpointSeq+1.
+// RestoreFromCheckpoint verifies CRC32C and loads a serialized v3 checkpoint
+// into p, replacing all in-memory hot descriptors, Arena payloads, active
+// leases, and tracker state so subsequent WAL replay resumes strictly from
+// CheckpointSeq+1.
 func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -224,7 +548,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		return fmt.Errorf("%w: bad magic", ErrCorruptCheckpoint)
 	}
 	ver, err := readU16()
-	if err != nil || (ver != 2 && ver != checkpointVersion) {
+	if err != nil || ver != checkpointVersion {
 		return fmt.Errorf("%w: unsupported version %d", ErrCorruptCheckpoint, ver)
 	}
 	partID, err := readU64()
@@ -238,7 +562,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	if err != nil {
 		return err
 	}
-	ckptSeqU, err := readU64()
+	ckptPartSeqU, err := readU64()
 	if err != nil {
 		return err
 	}
@@ -446,12 +770,9 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			return fmt.Errorf("%w: %w", ErrCorruptCheckpoint, err)
 		}
 		pos += queue.LogicalLeaseTokenWireSize
-		var provTok uint64
-		if ver >= 3 {
-			provTok, err = readU64()
-			if err != nil {
-				return err
-			}
+		provTok, err := readU64()
+		if err != nil {
+			return err
 		}
 		claimedU, err := readU64()
 		if err != nil {
@@ -469,7 +790,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		if err != nil {
 			return err
 		}
-		if ver >= 3 && isColdB&^0x03 != 0 {
+		if isColdB&^0x03 != 0 {
 			return fmt.Errorf("%w: unknown inprog flags 0x%x", ErrCorruptCheckpoint, isColdB)
 		}
 		raw, err := readBytes()
@@ -496,7 +817,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 				LeaseExpiresAtMS:    int64(expU),
 				ClientID:            string(cidBytes),
 				IsCold:              isColdB&0x01 != 0,
-				BodyDirty:           ver >= 3 && isColdB&0x02 != 0,
+				BodyDirty:           isColdB&0x02 != 0,
 			},
 			raw: raw,
 		})
@@ -506,7 +827,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	if err != nil {
 		return err
 	}
-	itemCancels := make(map[queue.ItemKey]uint64, min(int(itemCancelCnt), maxPreallocCap))
+	itemCancels := make(map[queue.ItemKey]itemCancelEntry, min(int(itemCancelCnt), maxPreallocCap))
 	for i := uint32(0); i < itemCancelCnt; i++ {
 		if pos+16 > len(b) {
 			return fmt.Errorf("%w: short item cancel", ErrCorruptCheckpoint)
@@ -518,14 +839,18 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		if err != nil {
 			return err
 		}
-		itemCancels[ik] = seq
+		shB, err := readU8()
+		if err != nil {
+			return err
+		}
+		itemCancels[ik] = itemCancelEntry{seq: seq, shadowOnly: shB != 0}
 	}
 
 	groupCancelCnt, err := readU32()
 	if err != nil {
 		return err
 	}
-	groupCancels := make(map[[16]byte]uint64, min(int(groupCancelCnt), maxPreallocCap))
+	groupCancels := make(map[[16]byte]scopeCancelEntry, min(int(groupCancelCnt), maxPreallocCap))
 	for i := uint32(0); i < groupCancelCnt; i++ {
 		if pos+16 > len(b) {
 			return fmt.Errorf("%w: short group cancel", ErrCorruptCheckpoint)
@@ -537,7 +862,11 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		if err != nil {
 			return err
 		}
-		groupCancels[gid] = seq
+		walSeq, err := readU64()
+		if err != nil {
+			return err
+		}
+		groupCancels[gid] = scopeCancelEntry{seq: seq, walSeq: walSeq}
 	}
 
 	bulkCancelCnt, err := readU32()
@@ -564,21 +893,22 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		if err != nil {
 			return err
 		}
+		walSeq, err := readU64()
+		if err != nil {
+			return err
+		}
 		bulkCancels = append(bulkCancels, bulkCancelRule{
 			ScopeL4: sid,
 			StartMS: int64(stU),
 			EndMS:   int64(enU),
 			MaxSeq:  mseq,
+			WALSeq:  walSeq,
 		})
 	}
 
 	prioCnt, err := readU32()
 	if err != nil {
 		return err
-	}
-	type ckptScopePrio struct {
-		k scopeKey
-		v scopePriorityEntry
 	}
 	scopePrios := make([]ckptScopePrio, 0, min(int(prioCnt), maxPreallocCap))
 	for i := uint32(0); i < prioCnt; i++ {
@@ -614,10 +944,6 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	if err != nil {
 		return err
 	}
-	type ckptPtrPrio struct {
-		ptr queue.PointerKey
-		v   scopePriorityEntry
-	}
 	ptrPrios := make([]ckptPtrPrio, 0, min(int(ptrPrioCnt), maxPreallocCap))
 	for i := uint32(0); i < ptrPrioCnt; i++ {
 		if pos+queue.PointerKeyWireLen > len(b) {
@@ -646,10 +972,6 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	pauseCnt, err := readU32()
 	if err != nil {
 		return err
-	}
-	type ckptScopePause struct {
-		k scopeKey
-		v scopePauseEntry
 	}
 	scopePauses := make([]ckptScopePause, 0, min(int(pauseCnt), maxPreallocCap))
 	for i := uint32(0); i < pauseCnt; i++ {
@@ -681,7 +1003,8 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	if err != nil {
 		return err
 	}
-	groupPtrs := make(map[[16]byte]map[queue.PointerKey]struct{}, min(int(groupPtrsCnt), maxPreallocCap))
+	groupPtrs := make(map[[16]byte]map[queue.PointerKey]uint32, min(int(groupPtrsCnt), maxPreallocCap))
+	ptrGroups := make(map[queue.PointerKey]map[[16]byte]struct{})
 	for i := uint32(0); i < groupPtrsCnt; i++ {
 		if pos+16 > len(b) {
 			return fmt.Errorf("%w: short groupPtrs key", ErrCorruptCheckpoint)
@@ -693,141 +1016,153 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		if err != nil {
 			return err
 		}
-		pm := make(map[queue.PointerKey]struct{}, min(int(pCnt), maxPreallocCap))
+		pm := make(map[queue.PointerKey]uint32, min(int(pCnt), maxPreallocCap))
 		for j := uint32(0); j < pCnt; j++ {
 			if pos+queue.PointerKeyWireLen > len(b) {
 				return fmt.Errorf("%w: short groupPtrs ptr", ErrCorruptCheckpoint)
 			}
 			ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
 			pos += queue.PointerKeyWireLen
-			pm[ptr] = struct{}{}
-		}
-		groupPtrs[gid] = pm
-	}
-
-	pointerCancels := make(map[queue.PointerKey]uint64)
-	var seenEntries []seenRingEntry
-	var seenMaxSec uint32
-	var runSnaps []trackedRunSnapshot
-	var lastAppliedNowMS int64
-
-	if ver >= 3 {
-		ptrCancelCnt, err := readU32()
-		if err != nil {
-			return err
-		}
-		pointerCancels = make(map[queue.PointerKey]uint64, min(int(ptrCancelCnt), maxPreallocCap))
-		for i := uint32(0); i < ptrCancelCnt; i++ {
-			if pos+queue.PointerKeyWireLen > len(b) {
-				return fmt.Errorf("%w: short pointer cancel", ErrCorruptCheckpoint)
-			}
-			ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
-			pos += queue.PointerKeyWireLen
-			seq, err := readU64()
+			cnt, err := readU32()
 			if err != nil {
 				return err
 			}
-			pointerCancels[ptr] = seq
+			if cnt == 0 {
+				continue
+			}
+			pm[ptr] = cnt
+			pg := ptrGroups[ptr]
+			if pg == nil {
+				pg = make(map[[16]byte]struct{})
+				ptrGroups[ptr] = pg
+			}
+			pg[gid] = struct{}{}
 		}
+		if len(pm) > 0 {
+			groupPtrs[gid] = pm
+		}
+	}
 
-		seenMaxSec, err = readU32()
+	ptrCancelCnt, err := readU32()
+	if err != nil {
+		return err
+	}
+	pointerCancels := make(map[queue.PointerKey]scopeCancelEntry, min(int(ptrCancelCnt), maxPreallocCap))
+	for i := uint32(0); i < ptrCancelCnt; i++ {
+		if pos+queue.PointerKeyWireLen > len(b) {
+			return fmt.Errorf("%w: short pointer cancel", ErrCorruptCheckpoint)
+		}
+		ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
+		pos += queue.PointerKeyWireLen
+		seq, err := readU64()
 		if err != nil {
 			return err
 		}
-		seenCnt, err := readU32()
+		walSeq, err := readU64()
 		if err != nil {
 			return err
 		}
-		seenEntries = make([]seenRingEntry, 0, min(int(seenCnt), maxPreallocCap))
-		for i := uint32(0); i < seenCnt; i++ {
+		pointerCancels[ptr] = scopeCancelEntry{seq: seq, walSeq: walSeq}
+	}
+
+	seenMaxSec, err := readU32()
+	if err != nil {
+		return err
+	}
+	seenCnt, err := readU32()
+	if err != nil {
+		return err
+	}
+	seenEntries := make([]seenRingEntry, 0, min(int(seenCnt), maxPreallocCap))
+	for i := uint32(0); i < seenCnt; i++ {
+		if pos+16 > len(b) {
+			return fmt.Errorf("%w: short seen ring entry", ErrCorruptCheckpoint)
+		}
+		var ik queue.ItemKey
+		copy(ik[:], b[pos:pos+16])
+		pos += 16
+		expSec, err := readU32()
+		if err != nil {
+			return err
+		}
+		seenEntries = append(seenEntries, seenRingEntry{ItemKey: ik, ExpSec: expSec})
+	}
+
+	runCnt, err := readU32()
+	if err != nil {
+		return err
+	}
+	runSnaps := make([]trackedRunSnapshot, 0, min(int(runCnt), maxPreallocCap))
+	for i := uint32(0); i < runCnt; i++ {
+		if pos+16+64 > len(b) {
+			return fmt.Errorf("%w: short tracked run header", ErrCorruptCheckpoint)
+		}
+		var rs trackedRunSnapshot
+		copy(rs.GroupID[:], b[pos:pos+16])
+		pos += 16
+		copy(rs.Scope.L1[:], b[pos:pos+16])
+		pos += 16
+		copy(rs.Scope.L2[:], b[pos:pos+16])
+		pos += 16
+		copy(rs.Scope.L3[:], b[pos:pos+16])
+		pos += 16
+		copy(rs.Scope.L4[:], b[pos:pos+16])
+		pos += 16
+		rFlags, err := readU8()
+		if err != nil {
+			return err
+		}
+		if rFlags&^0x0F != 0 {
+			return fmt.Errorf("%w: unknown run flags 0x%x", ErrCorruptCheckpoint, rFlags)
+		}
+		rs.FinalizeOnEmpty = rFlags&1 != 0
+		rs.Finalizing = rFlags&2 != 0
+		rs.SawEnqueueWhileFinalizing = rFlags&4 != 0
+		rs.HasSingleton = rFlags&8 != 0
+		if rs.HasSingleton {
 			if pos+16 > len(b) {
-				return fmt.Errorf("%w: short seen ring entry", ErrCorruptCheckpoint)
+				return fmt.Errorf("%w: short tracked run singleton key", ErrCorruptCheckpoint)
 			}
-			var ik queue.ItemKey
-			copy(ik[:], b[pos:pos+16])
+			copy(rs.SingletonKey[:], b[pos:pos+16])
 			pos += 16
-			expSec, err := readU32()
-			if err != nil {
-				return err
-			}
-			seenEntries = append(seenEntries, seenRingEntry{ItemKey: ik, ExpSec: expSec})
 		}
-
-		runCnt, err := readU32()
+		itemCnt, err := readU32()
 		if err != nil {
 			return err
 		}
-		runSnaps = make([]trackedRunSnapshot, 0, min(int(runCnt), maxPreallocCap))
-		for i := uint32(0); i < runCnt; i++ {
-			if pos+16+64 > len(b) {
-				return fmt.Errorf("%w: short tracked run header", ErrCorruptCheckpoint)
+		rs.Items = make([]trackedRunSnapshotItem, 0, min(int(itemCnt), maxPreallocCap))
+		for j := uint32(0); j < itemCnt; j++ {
+			if pos+32 > len(b) {
+				return fmt.Errorf("%w: short tracked run item", ErrCorruptCheckpoint)
 			}
-			var rs trackedRunSnapshot
-			copy(rs.GroupID[:], b[pos:pos+16])
+			var it trackedRunSnapshotItem
+			copy(it.ItemKey[:], b[pos:pos+16])
 			pos += 16
-			copy(rs.Scope.L1[:], b[pos:pos+16])
+			copy(it.PointerHash[:], b[pos:pos+16])
 			pos += 16
-			copy(rs.Scope.L2[:], b[pos:pos+16])
-			pos += 16
-			copy(rs.Scope.L3[:], b[pos:pos+16])
-			pos += 16
-			copy(rs.Scope.L4[:], b[pos:pos+16])
-			pos += 16
-			rFlags, err := readU8()
-			if err != nil {
-				return err
-			}
-			if rFlags&^0x0F != 0 {
-				return fmt.Errorf("%w: unknown run flags 0x%x", ErrCorruptCheckpoint, rFlags)
-			}
-			rs.FinalizeOnEmpty = rFlags&1 != 0
-			rs.Finalizing = rFlags&2 != 0
-			rs.SawEnqueueWhileFinalizing = rFlags&4 != 0
-			rs.HasSingleton = rFlags&8 != 0
-			if rs.HasSingleton {
-				if pos+16 > len(b) {
-					return fmt.Errorf("%w: short tracked run singleton key", ErrCorruptCheckpoint)
-				}
-				copy(rs.SingletonKey[:], b[pos:pos+16])
-				pos += 16
-			}
-			itemCnt, err := readU32()
-			if err != nil {
-				return err
-			}
-			rs.Items = make([]trackedRunSnapshotItem, 0, min(int(itemCnt), maxPreallocCap))
-			for j := uint32(0); j < itemCnt; j++ {
-				if pos+32 > len(b) {
-					return fmt.Errorf("%w: short tracked run item", ErrCorruptCheckpoint)
-				}
-				var it trackedRunSnapshotItem
-				copy(it.ItemKey[:], b[pos:pos+16])
-				pos += 16
-				copy(it.PointerHash[:], b[pos:pos+16])
-				pos += 16
-				rs.Items = append(rs.Items, it)
-			}
-			runSnaps = append(runSnaps, rs)
+			rs.Items = append(rs.Items, it)
 		}
-
-		lastNowU, err := readU64()
-		if err != nil {
-			return err
-		}
-		lastAppliedNowMS = int64(lastNowU)
+		runSnaps = append(runSnaps, rs)
 	}
+
+	lastNowU, err := readU64()
+	if err != nil {
+		return err
+	}
+	lastAppliedNowMS := int64(lastNowU)
 
 	if pos != len(b) {
 		return fmt.Errorf("%w: trailing %d bytes in checkpoint", ErrCorruptCheckpoint, len(b)-pos)
 	}
 
-	// Apply decoded state under coldGateMu -> commitMu.
+	// Apply decoded state under checkpointMu -> coldGateMu -> commitMu.
+	p.checkpointMu.Lock()
+	defer p.checkpointMu.Unlock()
 	p.coldGateMu.Lock()
 	defer p.coldGateMu.Unlock()
 	p.commitMu.Lock()
 	defer p.commitMu.Unlock()
 
-	// Abort any stale deferred-apply queue entries cleanly.
 	for _, q := range p.pendingQueue {
 		if !q.aborted {
 			q.aborted = true
@@ -838,6 +1173,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	p.pendingQueue = nil
 
 	p.clearAllProvisionalsLocked()
+	p.itemPtrHint.Clear()
 	for _, oldIP := range p.inProg.Clear() {
 		if oldIP.HotHandle != 0 {
 			p.arena.Free(oldIP.HotHandle)
@@ -861,13 +1197,12 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		st.mu.Unlock()
 	}
 
-	// Track newly allocated handles so any fatal error frees them without leaks
-	// or double-frees on subsequent Close().
 	var allocHandles []ArenaHandle
 	restoreOK := false
 	defer func() {
 		if !restoreOK {
 			p.inProg.Clear()
+			p.itemPtrHint.Clear()
 			for i := range p.stripes {
 				st := &p.stripes[i]
 				st.mu.Lock()
@@ -883,10 +1218,12 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 
 	p.tracker.mu.Lock()
 	p.tracker.itemCancels = itemCancels
+	clear(p.tracker.coldAckTombstones)
 	p.tracker.groupCancels = groupCancels
 	p.tracker.bulkCancels = bulkCancels
 	p.tracker.pointerCancels = pointerCancels
 	p.tracker.groupPtrs = groupPtrs
+	p.tracker.ptrGroups = ptrGroups
 	clear(p.tracker.scopePtrs)
 	clear(p.tracker.scopePriorities)
 	clear(p.tracker.pointerPriorities)
@@ -902,6 +1239,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	}
 	p.tracker.mu.Unlock()
 
+	spilledAny := false
 	for _, cd := range descs {
 		st := &p.stripes[cd.ptr.StripeIndex()]
 		st.mu.Lock()
@@ -942,12 +1280,13 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 				st.mu.Unlock()
 				return perr
 			}
-			p.tracker.notePointer(cd.ptr, item.GroupID)
+			p.itemPtrHint.Set(item.ItemKey, cd.ptr)
 		}
 		st.store.TouchLRU(h)
 		st.mu.Unlock()
 
 		for _, sp := range spilled {
+			spilledAny = true
 			body, derr := decodeItemBody(sp.raw)
 			if derr != nil {
 				return derr
@@ -977,10 +1316,9 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 				_ = st.store.SetColdState(h2, coldCnt, coldMin, coldHeadSeq)
 			}
 			st.mu.Unlock()
-			p.tracker.notePointer(cd.ptr, sp.item.GroupID)
 		}
 		_ = d
-		p.tracker.notePointer(cd.ptr, [16]byte{})
+		p.tracker.noteScopePointer(cd.ptr)
 	}
 
 	for _, ip := range inProgs {
@@ -988,7 +1326,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		if !e.IsCold && len(ip.raw) > 0 {
 			ah, aerr := p.arena.Alloc(e.Pointer.Scope.L1, ip.raw)
 			if aerr != nil {
-				// Spill hot leased item to coldstore if Arena cap shrank across restart.
+				spilledAny = true
 				body, derr := decodeItemBody(ip.raw)
 				if derr != nil {
 					return derr
@@ -1015,7 +1353,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			}
 		}
 		p.inProg.Put(e)
-		p.tracker.notePointer(e.Pointer, e.GroupID)
+		p.tracker.noteScopePointer(e.Pointer)
 
 		st := &p.stripes[e.Pointer.StripeIndex()]
 		st.mu.Lock()
@@ -1033,7 +1371,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		p.ownershipEpoch = partition.OwnershipEpoch(epochU)
 		p.epochAtomic.Store(epochU)
 	}
-	ckptSeq := partition.PartitionSeq(ckptSeqU)
+	ckptSeq := partition.PartitionSeq(ckptPartSeqU)
 	p.checkpointSeq = ckptSeq
 	p.checkpointWALSeq = ckptWALSeqU
 	p.lastAppliedWALSeq = ckptWALSeqU
@@ -1043,43 +1381,48 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	p.seq.Reset(ckptSeq)
 	p.qidSeq.Restore(nextQID)
 	p.minUncheckpointedWALSeq = 0
+	p.hasCheckpointed = true
+	p.dirtyCheckpoint = spilledAny
+	clear(p.reconciledColdQIDs)
+	clear(p.unreconciledColdQIDs)
 	restoreOK = true
 	return nil
 }
 
-func (p *Partition) encodeCheckpointLocked(
-	appliedSeq partition.PartitionSeq,
+// captureCheckpointSnapshotLocked copies all in-memory descriptor, hot Arena,
+// inProg, tracker, seenRing, and runLifecycle state into a self-contained
+// snapshot under commitMu so encoding and disk I/O run strictly off-lock.
+func (p *Partition) captureCheckpointSnapshotLocked(
+	appliedPartSeq partition.PartitionSeq,
 	appliedWALSeq uint64,
 	nextQID uint64,
 	epoch partition.OwnershipEpoch,
-) ([]byte, error) {
-	var out []byte
-	out = binary.BigEndian.AppendUint32(out, checkpointMagic)
-	out = binary.BigEndian.AppendUint16(out, checkpointVersion)
-	out = binary.BigEndian.AppendUint64(out, uint64(p.partID))
-	out = binary.BigEndian.AppendUint64(out, uint64(epoch))
-	out = binary.BigEndian.AppendUint64(out, uint64(appliedSeq))
-	out = binary.BigEndian.AppendUint64(out, appliedWALSeq)
-	out = binary.BigEndian.AppendUint64(out, nextQID)
-
-	type descSnap struct {
-		ptr         queue.PointerKey
-		qid         uint64
-		flags       uint16
-		coldCount   uint32
-		coldMinAtMS int64
-		coldHeadSeq uint64
-		parked      bool
-		parkWakeAt  int64
-		hotItems    []struct {
-			item desc.HotItem
-			raw  []byte
-		}
+) checkpointSnapshot {
+	arenaLiveBytes := p.arena.Stats().LiveBytes
+	if arenaLiveBytes < 0 {
+		arenaLiveBytes = 0
 	}
-	var descs []descSnap
+	snap := checkpointSnapshot{
+		partID:           p.partID,
+		epoch:            epoch,
+		appliedPartSeq:   appliedPartSeq,
+		appliedWALSeq:    appliedWALSeq,
+		nextQID:          nextQID,
+		lastAppliedNowMS: p.lastAppliedNowMS,
+		rawBuf:           make([]byte, 0, int(arenaLiveBytes)),
+	}
+
+	var stripeHandles []ArenaHandle
+	var stripeLens []int
+	var stripeItems []desc.HotItem
+
 	for i := range p.stripes {
 		st := &p.stripes[i]
 		st.mu.Lock()
+		if len(st.liveQIDs) == 0 {
+			st.mu.Unlock()
+			continue
+		}
 		for qid := range st.liveQIDs {
 			h, d, ok := st.store.LookupByID(qid)
 			if !ok {
@@ -1100,34 +1443,164 @@ func (p *Partition) encodeCheckpointLocked(
 					wakeAt = ps.WakeAtMS
 				}
 			}
-			ds := descSnap{
+			cc := d.ColdCount()
+			snap.totalColdDescs += uint64(cc)
+
+			ds := ckptDescSnap{
 				ptr:         ptr,
 				qid:         qid,
 				flags:       d.Flags(),
-				coldCount:   d.ColdCount(),
+				coldCount:   cc,
 				coldMinAtMS: coldMin,
 				coldHeadSeq: coldHeadSeq,
 				parked:      parked,
 				parkWakeAt:  wakeAt,
 			}
-			_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
-				raw, ok := p.arena.BytesCopy(ArenaHandle(it.PayloadRef))
-				if ok {
-					ds.hotItems = append(ds.hotItems, struct {
-						item desc.HotItem
-						raw  []byte
-					}{item: it, raw: raw})
+
+			hotLen := int(d.HotLen())
+			if hotLen > 0 {
+				stripeItems = stripeItems[:0]
+				stripeHandles = stripeHandles[:0]
+				_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
+					stripeItems = append(stripeItems, it)
+					stripeHandles = append(stripeHandles, ArenaHandle(it.PayloadRef))
+					return true
+				})
+				baseOff := len(snap.rawBuf)
+				stripeLens = stripeLens[:0]
+				snap.rawBuf, stripeLens = p.arena.AppendBytesBatch(stripeHandles, snap.rawBuf, stripeLens)
+				ds.hotItems = make([]ckptHotItemSpan, 0, len(stripeItems))
+				off := baseOff
+				for idx, it := range stripeItems {
+					n := stripeLens[idx]
+					if n < 0 {
+						continue
+					}
+					ds.hotItems = append(ds.hotItems, ckptHotItemSpan{
+						item:   it,
+						rawOff: off,
+						rawLen: n,
+					})
+					off += n
 				}
-				return true
-			})
-			descs = append(descs, ds)
+			}
+			snap.descs = append(snap.descs, ds)
 		}
 		st.mu.Unlock()
 	}
 
-	out = binary.BigEndian.AppendUint32(out, uint32(len(descs)))
+	ips := p.inProg.SnapshotAll()
+	if len(ips) > 0 {
+		snap.ips = make([]ckptInProgSnap, len(ips))
+		ipHandles := make([]ArenaHandle, 0, len(ips))
+		ipIdx := make([]int, 0, len(ips))
+		for i, e := range ips {
+			snap.ips[i].entry = e
+			if e.EnqueueSeq > 0 && (snap.minInProgEnqSeq == 0 || e.EnqueueSeq < snap.minInProgEnqSeq) {
+				snap.minInProgEnqSeq = e.EnqueueSeq
+			}
+			if e.IsCold {
+				snap.totalColdInProg++
+			} else if e.HotHandle != 0 {
+				ipHandles = append(ipHandles, e.HotHandle)
+				ipIdx = append(ipIdx, i)
+			}
+		}
+		if len(ipHandles) > 0 {
+			baseOff := len(snap.rawBuf)
+			stripeLens = stripeLens[:0]
+			snap.rawBuf, stripeLens = p.arena.AppendBytesBatch(ipHandles, snap.rawBuf, stripeLens)
+			off := baseOff
+			for j, idx := range ipIdx {
+				n := stripeLens[j]
+				if n < 0 {
+					continue
+				}
+				snap.ips[idx].rawOff = off
+				snap.ips[idx].rawLen = n
+				off += n
+			}
+		}
+	}
+
+	partSeqU := uint64(appliedPartSeq)
+	p.tracker.mu.Lock()
+	for k, ent := range p.tracker.itemCancels {
+		if ent.seq > partSeqU || ent.shadowOnly {
+			snap.itemCancels = append(snap.itemCancels, ckptItemCancel{key: k, seq: ent.seq, shadowOnly: ent.shadowOnly})
+		}
+	}
+	if len(p.tracker.groupCancels) > 0 {
+		snap.groupCancels = make([]ckptGroupCancel, 0, len(p.tracker.groupCancels))
+		for gid, ent := range p.tracker.groupCancels {
+			snap.groupCancels = append(snap.groupCancels, ckptGroupCancel{gid: gid, ent: ent})
+		}
+	}
+	if len(p.tracker.bulkCancels) > 0 {
+		snap.bulkCancels = append([]bulkCancelRule(nil), p.tracker.bulkCancels...)
+	}
+	if len(p.tracker.scopePriorities) > 0 {
+		snap.scopePriorities = make([]ckptScopePrio, 0, len(p.tracker.scopePriorities))
+		for k, v := range p.tracker.scopePriorities {
+			snap.scopePriorities = append(snap.scopePriorities, ckptScopePrio{k: k, v: v})
+		}
+	}
+	if len(p.tracker.pointerPriorities) > 0 {
+		snap.pointerPriorities = make([]ckptPtrPrio, 0, len(p.tracker.pointerPriorities))
+		for ptr, v := range p.tracker.pointerPriorities {
+			snap.pointerPriorities = append(snap.pointerPriorities, ckptPtrPrio{ptr: ptr, v: v})
+		}
+	}
+	if len(p.tracker.scopePauses) > 0 {
+		snap.scopePauses = make([]ckptScopePause, 0, len(p.tracker.scopePauses))
+		for k, v := range p.tracker.scopePauses {
+			snap.scopePauses = append(snap.scopePauses, ckptScopePause{k: k, v: v})
+		}
+	}
+	if len(p.tracker.groupPtrs) > 0 {
+		snap.groupPtrs = make([]ckptGroupPtrEntry, 0, len(p.tracker.groupPtrs))
+		for gid, pm := range p.tracker.groupPtrs {
+			if len(pm) == 0 {
+				continue
+			}
+			ptrs := make([]ckptGroupPtrCount, 0, len(pm))
+			for ptr, cnt := range pm {
+				if cnt > 0 {
+					ptrs = append(ptrs, ckptGroupPtrCount{ptr: ptr, count: cnt})
+				}
+			}
+			if len(ptrs) > 0 {
+				snap.groupPtrs = append(snap.groupPtrs, ckptGroupPtrEntry{gid: gid, ptrs: ptrs})
+			}
+		}
+	}
+	if len(p.tracker.pointerCancels) > 0 {
+		snap.pointerCancels = make([]ckptPtrCancel, 0, len(p.tracker.pointerCancels))
+		for ptr, ent := range p.tracker.pointerCancels {
+			snap.pointerCancels = append(snap.pointerCancels, ckptPtrCancel{ptr: ptr, ent: ent})
+		}
+	}
+	p.tracker.mu.Unlock()
+
+	snap.seenEntries, snap.seenMaxSec = p.seen.Snapshot()
+	snap.runSnaps = p.runs.Snapshot()
+	return snap
+}
+
+func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
+	est := 128 + len(snap.rawBuf) + len(snap.descs)*128 + len(snap.ips)*192
+	out := make([]byte, 0, est)
+	out = binary.BigEndian.AppendUint32(out, checkpointMagic)
+	out = binary.BigEndian.AppendUint16(out, checkpointVersion)
+	out = binary.BigEndian.AppendUint64(out, uint64(snap.partID))
+	out = binary.BigEndian.AppendUint64(out, uint64(snap.epoch))
+	out = binary.BigEndian.AppendUint64(out, uint64(snap.appliedPartSeq))
+	out = binary.BigEndian.AppendUint64(out, snap.appliedWALSeq)
+	out = binary.BigEndian.AppendUint64(out, snap.nextQID)
+
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.descs)))
 	var ptrBuf [queue.PointerKeyWireLen]byte
-	for _, ds := range descs {
+	for _, ds := range snap.descs {
 		ds.ptr.EncodeCanonical(&ptrBuf)
 		out = append(out, ptrBuf[:]...)
 		out = binary.BigEndian.AppendUint64(out, ds.qid)
@@ -1149,13 +1622,13 @@ func (p *Partition) encodeCheckpointLocked(
 			out = append(out, hi.item.ItemKey[:]...)
 			out = append(out, hi.item.GroupID[:]...)
 			out = append(out, hi.item.Flags, hi.item.Attempt, hi.item.ScavengeCount, hi.item.ProvisionalExpiries)
-			out = appendBytes32(out, hi.raw)
+			out = appendBytes32(out, snap.rawBuf[hi.rawOff:hi.rawOff+hi.rawLen])
 		}
 	}
 
-	ips := p.inProg.SnapshotAll()
-	out = binary.BigEndian.AppendUint32(out, uint32(len(ips)))
-	for _, e := range ips {
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.ips)))
+	for _, ip := range snap.ips {
+		e := ip.entry
 		out = binary.BigEndian.AppendUint64(out, e.QueueID)
 		e.Pointer.EncodeCanonical(&ptrBuf)
 		out = append(out, ptrBuf[:]...)
@@ -1186,95 +1659,99 @@ func (p *Partition) encodeCheckpointLocked(
 			ipFlags |= 0x02
 		}
 		out = append(out, ipFlags)
-		if e.IsCold {
+		if e.IsCold || ip.rawLen == 0 {
 			out = appendBytes32(out, nil)
 		} else {
-			raw, _ := p.arena.BytesCopy(e.HotHandle)
-			out = appendBytes32(out, raw)
+			out = appendBytes32(out, snap.rawBuf[ip.rawOff:ip.rawOff+ip.rawLen])
 		}
 	}
 
-	p.tracker.mu.Lock()
-	out = binary.BigEndian.AppendUint32(out, uint32(len(p.tracker.itemCancels)))
-	for k, seq := range p.tracker.itemCancels {
-		out = append(out, k[:]...)
-		out = binary.BigEndian.AppendUint64(out, seq)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.itemCancels)))
+	for _, ic := range snap.itemCancels {
+		out = append(out, ic.key[:]...)
+		out = binary.BigEndian.AppendUint64(out, ic.seq)
+		if ic.shadowOnly {
+			out = append(out, 1)
+		} else {
+			out = append(out, 0)
+		}
 	}
-	out = binary.BigEndian.AppendUint32(out, uint32(len(p.tracker.groupCancels)))
-	for gid, seq := range p.tracker.groupCancels {
-		out = append(out, gid[:]...)
-		out = binary.BigEndian.AppendUint64(out, seq)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.groupCancels)))
+	for _, gc := range snap.groupCancels {
+		out = append(out, gc.gid[:]...)
+		out = binary.BigEndian.AppendUint64(out, gc.ent.seq)
+		out = binary.BigEndian.AppendUint64(out, gc.ent.walSeq)
 	}
-	out = binary.BigEndian.AppendUint32(out, uint32(len(p.tracker.bulkCancels)))
-	for _, r := range p.tracker.bulkCancels {
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.bulkCancels)))
+	for _, r := range snap.bulkCancels {
 		out = append(out, r.ScopeL4[:]...)
 		out = binary.BigEndian.AppendUint64(out, uint64(r.StartMS))
 		out = binary.BigEndian.AppendUint64(out, uint64(r.EndMS))
 		out = binary.BigEndian.AppendUint64(out, r.MaxSeq)
+		out = binary.BigEndian.AppendUint64(out, r.WALSeq)
 	}
-	out = binary.BigEndian.AppendUint32(out, uint32(len(p.tracker.scopePriorities)))
-	for k, v := range p.tracker.scopePriorities {
-		out = append(out, k.level)
-		out = append(out, k.scopeID[:]...)
-		out = binary.BigEndian.AppendUint16(out, v.priority)
-		out = binary.BigEndian.AppendUint64(out, v.version)
-		if v.explicit {
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.scopePriorities)))
+	for _, sp := range snap.scopePriorities {
+		out = append(out, sp.k.level)
+		out = append(out, sp.k.scopeID[:]...)
+		out = binary.BigEndian.AppendUint16(out, sp.v.priority)
+		out = binary.BigEndian.AppendUint64(out, sp.v.version)
+		if sp.v.explicit {
 			out = append(out, 1)
 		} else {
 			out = append(out, 0)
 		}
 	}
-	out = binary.BigEndian.AppendUint32(out, uint32(len(p.tracker.pointerPriorities)))
-	for ptr, v := range p.tracker.pointerPriorities {
-		ptr.EncodeCanonical(&ptrBuf)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.pointerPriorities)))
+	for _, pp := range snap.pointerPriorities {
+		pp.ptr.EncodeCanonical(&ptrBuf)
 		out = append(out, ptrBuf[:]...)
-		out = binary.BigEndian.AppendUint16(out, v.priority)
-		out = binary.BigEndian.AppendUint64(out, v.version)
-		if v.explicit {
+		out = binary.BigEndian.AppendUint16(out, pp.v.priority)
+		out = binary.BigEndian.AppendUint64(out, pp.v.version)
+		if pp.v.explicit {
 			out = append(out, 1)
 		} else {
 			out = append(out, 0)
 		}
 	}
-	out = binary.BigEndian.AppendUint32(out, uint32(len(p.tracker.scopePauses)))
-	for k, v := range p.tracker.scopePauses {
-		out = append(out, k.level)
-		out = append(out, k.scopeID[:]...)
-		if v.paused {
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.scopePauses)))
+	for _, sp := range snap.scopePauses {
+		out = append(out, sp.k.level)
+		out = append(out, sp.k.scopeID[:]...)
+		if sp.v.paused {
 			out = append(out, 1)
 		} else {
 			out = append(out, 0)
 		}
-		out = binary.BigEndian.AppendUint64(out, v.version)
+		out = binary.BigEndian.AppendUint64(out, sp.v.version)
 	}
-	out = binary.BigEndian.AppendUint32(out, uint32(len(p.tracker.groupPtrs)))
-	for gid, pm := range p.tracker.groupPtrs {
-		out = append(out, gid[:]...)
-		out = binary.BigEndian.AppendUint32(out, uint32(len(pm)))
-		for ptr := range pm {
-			ptr.EncodeCanonical(&ptrBuf)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.groupPtrs)))
+	for _, gp := range snap.groupPtrs {
+		out = append(out, gp.gid[:]...)
+		out = binary.BigEndian.AppendUint32(out, uint32(len(gp.ptrs)))
+		for _, pc := range gp.ptrs {
+			pc.ptr.EncodeCanonical(&ptrBuf)
 			out = append(out, ptrBuf[:]...)
+			out = binary.BigEndian.AppendUint32(out, pc.count)
 		}
 	}
-	out = binary.BigEndian.AppendUint32(out, uint32(len(p.tracker.pointerCancels)))
-	for ptr, seq := range p.tracker.pointerCancels {
-		ptr.EncodeCanonical(&ptrBuf)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.pointerCancels)))
+	for _, pc := range snap.pointerCancels {
+		pc.ptr.EncodeCanonical(&ptrBuf)
 		out = append(out, ptrBuf[:]...)
-		out = binary.BigEndian.AppendUint64(out, seq)
+		out = binary.BigEndian.AppendUint64(out, pc.ent.seq)
+		out = binary.BigEndian.AppendUint64(out, pc.ent.walSeq)
 	}
-	p.tracker.mu.Unlock()
 
-	seenEntries, seenMaxSec := p.seen.Snapshot()
-	out = binary.BigEndian.AppendUint32(out, seenMaxSec)
-	out = binary.BigEndian.AppendUint32(out, uint32(len(seenEntries)))
-	for _, ent := range seenEntries {
+	out = binary.BigEndian.AppendUint32(out, snap.seenMaxSec)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.seenEntries)))
+	for _, ent := range snap.seenEntries {
 		out = append(out, ent.ItemKey[:]...)
 		out = binary.BigEndian.AppendUint32(out, ent.ExpSec)
 	}
 
-	runSnaps := p.runs.Snapshot()
-	out = binary.BigEndian.AppendUint32(out, uint32(len(runSnaps)))
-	for _, rs := range runSnaps {
+	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.runSnaps)))
+	for _, rs := range snap.runSnaps {
 		out = append(out, rs.GroupID[:]...)
 		out = append(out, rs.Scope.L1[:]...)
 		out = append(out, rs.Scope.L2[:]...)
@@ -1303,7 +1780,7 @@ func (p *Partition) encodeCheckpointLocked(
 			out = append(out, it.PointerHash[:]...)
 		}
 	}
-	out = binary.BigEndian.AppendUint64(out, uint64(p.lastAppliedNowMS))
+	out = binary.BigEndian.AppendUint64(out, uint64(snap.lastAppliedNowMS))
 
 	crc := crc32.Checksum(out, crc32cTable)
 	out = binary.BigEndian.AppendUint32(out, crc)
@@ -1312,8 +1789,9 @@ func (p *Partition) encodeCheckpointLocked(
 
 // reconcileColdCounts refreshes ColdCount and ColdMinAtMS on restored pointers
 // from durable coldstore eligibility records (paginated with no hard limit),
-// zeroes stale ColdCount on pointers absent from coldstore, deduplicates any
-// hot+cold overlap left by a crash during arena spill, and advances p.seq's
+// zeroes stale ColdCount on pointers absent from coldstore, records reconciled
+// and unreconciled cold QueueIDs for crash-recovery WAL replay, deduplicates
+// any hot+cold overlap left by a crash during arena spill, and advances p.seq's
 // floor past maxColdEnqueueSeq so PartitionSeq never rewinds across restart.
 func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 	p.coldGateMu.Lock()
@@ -1322,9 +1800,10 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 	defer p.commitMu.Unlock()
 
 	type agg struct {
-		count   uint32
-		minAtMS int64
-		headSeq uint64
+		count         uint32
+		minAtMS       int64
+		headSeq       uint64
+		maxEnqueueSeq uint64
 	}
 	byQID := make(map[uint64]agg)
 	var maxColdSeq uint64
@@ -1347,12 +1826,20 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 			}
 			cur, exists := byQID[el.QueueID]
 			if !exists {
-				cur = agg{count: el.Count, minAtMS: el.AtMS, headSeq: el.MinEnqueueSeq}
+				cur = agg{
+					count:         el.Count,
+					minAtMS:       el.AtMS,
+					headSeq:       el.MinEnqueueSeq,
+					maxEnqueueSeq: el.MaxEnqueueSeq,
+				}
 			} else {
 				cur.count += el.Count
 				if el.AtMS < cur.minAtMS {
 					cur.minAtMS = el.AtMS
 					cur.headSeq = el.MinEnqueueSeq
+				}
+				if el.MaxEnqueueSeq > cur.maxEnqueueSeq {
+					cur.maxEnqueueSeq = el.MaxEnqueueSeq
 				}
 			}
 			byQID[el.QueueID] = cur
@@ -1369,6 +1856,9 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 	if maxColdSeq > 0 {
 		p.seq.AdvanceFloor(partition.PartitionSeq(maxColdSeq))
 	}
+
+	clear(p.reconciledColdQIDs)
+	clear(p.unreconciledColdQIDs)
 
 	// Subtract actively leased cold items per QueueID since leased cold items
 	// stay in coldstore until Ack/Cancel.
@@ -1406,8 +1896,8 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 				continue
 			}
 
-			// Check for any restored hot items duplicated in coldstore (e.g., crash mid-TryReclaimBytes)
-			// on both Primary and Follower during Open/RestoreFromCheckpoint recovery.
+			p.reconciledColdQIDs[qid] = a.maxEnqueueSeq
+
 			if d.HotLen() > 0 {
 				_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
 					if p.cold.HasItem(qid, it.ItemKey) {
@@ -1456,6 +1946,15 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 				}
 				st.mu.Unlock()
 			}
+		}
+	}
+
+	// Track cold QueueIDs whose descriptors did not yet exist in the restored
+	// checkpoint so crash-recovery WAL replay detects already-persisted cold
+	// items and restores ColdCount without re-writing them to coldstore.
+	for qid, a := range byQID {
+		if _, reconciled := p.reconciledColdQIDs[qid]; !reconciled {
+			p.unreconciledColdQIDs[qid] = a.maxEnqueueSeq
 		}
 	}
 	return nil

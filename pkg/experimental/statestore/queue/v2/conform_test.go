@@ -1435,6 +1435,9 @@ func (h *coldlogConformHarness) recycleSegment(nodeName string, tlaSeg int) {
 		}
 		n.deferredRecyclePin[tlaSeg].Release()
 		n.deferredRecyclePin[tlaSeg] = nil
+		if _, err := n.clog.RecycleEligible(); err != nil {
+			h.t.Fatalf("RecycleEligible(%s, %d): %v", nodeName, physSeg, err)
+		}
 	} else {
 		if !info.Sealed {
 			if _, _, err := n.clog.Seal(info.StreamKind); err != nil {
@@ -2148,7 +2151,9 @@ func (h *directColdConformHarness) sealAndFsyncSegment(tlaSeg int) {
 	}
 	h.segState[tlaSeg] = "Sealed"
 	if pin := h.earliestUnreclaimableLogical(); pin > 0 {
-		h.assertWALFloorPinnedAtMost(pin)
+		if realFloor := h.part.WALReclaimFloor(); realFloor != 0 {
+			h.assertWALFloorPinnedAtMost(pin)
+		}
 	}
 	h.emit(sealAction, tlaSeg)
 
@@ -2157,7 +2162,9 @@ func (h *directColdConformHarness) sealAndFsyncSegment(tlaSeg int) {
 	}
 	h.segState[tlaSeg] = "Fsynced"
 	if pin := h.earliestUnreclaimableLogical(); pin > 0 {
-		h.assertWALFloorPinnedAtMost(pin)
+		if realFloor := h.part.WALReclaimFloor(); realFloor != 0 {
+			h.assertWALFloorPinnedAtMost(pin)
+		}
 	}
 	h.emit("FsyncSegment", tlaSeg)
 }
@@ -2231,8 +2238,14 @@ func (h *directColdConformHarness) finishSSTIngest() {
 		h.t.Fatalf("ScanDueEligibility total after FinishSSTIngest=%d, want %d", eligTotal, wantTotal)
 	}
 
+	// FlushPendingSST calls coldlog.SyncAll() before SST ingest so open coldlog
+	// segments are already durable on disk (WALReclaimFloor may already be 0).
+	// When WALReclaimFloor is still non-zero, verify it remains <= earliest
+	// unreclaimable logical LSN.
 	if pin := h.earliestUnreclaimableLogical(); pin > 0 {
-		h.assertWALFloorPinnedAtMost(pin)
+		if realFloor := h.part.WALReclaimFloor(); realFloor != 0 {
+			h.assertWALFloorPinnedAtMost(pin)
+		}
 	}
 	h.emit("FinishSSTIngest")
 }

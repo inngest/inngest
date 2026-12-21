@@ -30,6 +30,8 @@ type provEntry struct {
 	ClaimedAtMS         int64
 	LeaseExpiresAtMS    int64
 	ClientID            string
+	ItemID              []byte
+	ConstraintKeys      []byte
 	HotHandle           ArenaHandle // 0 for cold items
 	IsCold              bool
 }
@@ -99,7 +101,10 @@ func newProvStore(initTerm uint64) *provStore {
 func randomLocalVolatileSeq() uint64 {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
-	seq := binary.LittleEndian.Uint64(b[:]) & queue.LocalLeaseTokenVolatileSeqMask
+	// Keep generated sequences within the 35-bit legacy wire mask so v2
+	// volatile tokens also round-trip losslessly through legacy uint64
+	// shard-prefixed wire RPCs until the wire protocol carries LogicalLeaseToken.
+	seq := binary.LittleEndian.Uint64(b[:]) & queue.LeaseTokenVolatileSeqMask
 	if seq == 0 {
 		seq = 1
 	}
@@ -128,7 +133,7 @@ func (s *provStore) allocVolatileTokenLocked(partID partition.PartitionID, epoch
 	if s.nextSeq == 0 {
 		s.nextSeq = randomLocalVolatileSeq()
 	} else {
-		s.nextSeq = (s.nextSeq + 1) & queue.LocalLeaseTokenVolatileSeqMask
+		s.nextSeq = (s.nextSeq + 1) & queue.LeaseTokenVolatileSeqMask
 		if s.nextSeq == 0 {
 			s.nextSeq = 1
 		}

@@ -1247,10 +1247,12 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 
 	var items []queue.GroupJobSummary
 	seen := make(map[queue.ItemKey]struct{})
+	foundOnPtr := make(map[queue.PointerKey]uint32)
 
 	// 1. Confirmed inProg items for groupID.
 	for _, ip := range p.inProg.ByGroup(groupID) {
 		seen[ip.ItemKey] = struct{}{}
+		foundOnPtr[ip.Pointer]++
 		items = append(items, queue.GroupJobSummary{
 			ItemIDHash:  ip.ItemKey,
 			PointerHash: ip.Pointer.PointerHash(),
@@ -1262,21 +1264,18 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 		})
 	}
 
-	// 2. Walk known pointers for groupID (plus scan live stripes for hot/cold fallback).
-	ptrs := p.tracker.pointersForGroup(groupID)
+	// 2. Walk only pointers with live items for groupID.
+	ptrCounts := p.tracker.pointersAndCountsForGroup(groupID)
 	type coldScanPtr struct {
 		ptr       queue.PointerKey
 		qid       uint64
 		coldCount uint32
 	}
 	var coldPtrs []coldScanPtr
-	visitedPtr := make(map[queue.PointerKey]struct{}, len(ptrs))
-
-	inspectPtr := func(ptr queue.PointerKey) {
-		if _, done := visitedPtr[ptr]; done {
-			return
-		}
-		visitedPtr[ptr] = struct{}{}
+	var totalExpected uint32
+	for _, pc := range ptrCounts {
+		totalExpected += pc.count
+		ptr := pc.ptr
 		st := &p.stripes[ptr.StripeIndex()]
 		st.mu.Lock()
 		h, d, found := st.store.LookupByPointer(ptr)
@@ -1294,6 +1293,7 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 					return true
 				}
 				seen[hi.ItemKey] = struct{}{}
+				foundOnPtr[ptr]++
 				items = append(items, queue.GroupJobSummary{
 					ItemIDHash:  hi.ItemKey,
 					PointerHash: ptr.PointerHash(),
@@ -1305,60 +1305,63 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 				})
 				return true
 			})
-			if d.ColdCount() > 0 {
+			// Skip scanning coldstore on this pointer when all live items of
+			// groupID on ptr were already accounted for in inProg and hot.
+			if d.ColdCount() > 0 && foundOnPtr[ptr] < pc.count {
 				coldPtrs = append(coldPtrs, coldScanPtr{ptr: ptr, qid: d.QueueID(), coldCount: d.ColdCount()})
 			}
 		}
 		st.mu.Unlock()
 	}
 
-	for _, ptr := range ptrs {
-		inspectPtr(ptr)
-	}
-
-	// 3. On Primary, scan cold items on pointers known to hold groupID.
+	// 3. On Primary, resolve remaining cold items for groupID. For tracked
+	// FinalizeOnEmpty runs whose item set matches totalExpected, resolve each
+	// missing ItemKey in O(1) via LookupByItemKey instead of scanning coldstore.
 	if p.Role() == RolePrimary && len(coldPtrs) > 0 {
-		gHash := groupIDHash64(groupID)
-		for _, cp := range coldPtrs {
-			limit := int(cp.coldCount) + p.inProg.CountByPointer(cp.ptr) + 64
-			cItems, err := p.cold.ScanDueOrder(ctx, cp.qid, math.MaxInt64, limit)
-			if err != nil {
-				return queue.ItemsByGroupResp{}, err
+		trackedKeys, trackedScope, trackedFin, trackedFOE := p.runs.TrackedRunItemKeys(groupID)
+		trackedTotal := uint32(len(trackedKeys))
+		if trackedFin {
+			trackedTotal++
+		}
+		if trackedFOE && trackedTotal == totalExpected {
+			missing := make([]queue.ItemKey, 0, len(trackedKeys)+1)
+			for _, k := range trackedKeys {
+				if _, already := seen[k]; !already {
+					missing = append(missing, k)
+				}
 			}
-			var matching []coldstore.ColdItem
-			var refs []coldlog.PayloadRef
-			for _, ci := range cItems {
-				if _, dup := seen[ci.ItemKey]; dup {
-					continue
+			if trackedFin {
+				finKey := queue.FinalizeItemKey(groupID)
+				if _, already := seen[finKey]; !already {
+					missing = append(missing, finKey)
 				}
-				if gHash != 0 && ci.GroupIDHash != 0 && ci.GroupIDHash != gHash {
-					continue
-				}
-				if p.tracker.isItemTombstonedForPointer(cp.ptr, ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(cp.ptr, ci.EnqueueSeq) {
-					continue
-				}
-				matching = append(matching, ci)
-				refs = append(refs, ci.Ref)
 			}
-			if len(refs) == 0 {
-				continue
-			}
-			if err := func() error {
-				lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(cp.ptr.Scope.L1), refs)
-				if rerr != nil {
-					return rerr
-				}
-				defer lease.Release()
-				for i, ci := range matching {
-					body, derr := decodeItemBody(lease.Payload(i))
-					if derr != nil {
-						return derr
-					}
-					if body.GroupID != groupID {
+			finPtr := queue.FinalizePointer(trackedScope)
+			for _, cp := range coldPtrs {
+				isFinPtr := cp.ptr == finPtr
+				for _, k := range missing {
+					if _, already := seen[k]; already {
 						continue
 					}
-					if !isFinalizeItem(body.Flags, cp.ptr, body.GroupID, ci.ItemKey) &&
-						p.tracker.isCanceled(ci.ItemKey, body.GroupID, cp.ptr.Scope.L4, ci.EnqueueSeq) {
+					if isFinPtr && !queue.IsFinalizeItemKey(groupID, k) {
+						continue
+					}
+					if !isFinPtr && queue.IsFinalizeItemKey(groupID, k) {
+						continue
+					}
+					if !p.cold.HasItem(cp.qid, k) {
+						continue
+					}
+					ci, ok, err := p.lookupColdByItemKey(ctx, cp.qid, k)
+					if err != nil {
+						return queue.ItemsByGroupResp{}, err
+					}
+					if !ok {
+						continue
+					}
+					if p.tracker.isItemTombstonedForPointer(cp.ptr, ci.ItemKey, ci.EnqueueSeq) ||
+						p.tracker.isPointerCanceledAt(cp.ptr, ci.EnqueueSeq) ||
+						(!isFinPtr && p.tracker.isCanceled(ci.ItemKey, groupID, cp.ptr.Scope.L4, ci.EnqueueSeq)) {
 						continue
 					}
 					seen[ci.ItemKey] = struct{}{}
@@ -1372,9 +1375,66 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 						InCold:      true,
 					})
 				}
-				return nil
-			}(); err != nil {
-				return queue.ItemsByGroupResp{}, err
+			}
+		} else {
+			gHash := groupIDHash64(groupID)
+			for _, cp := range coldPtrs {
+				limit := int(cp.coldCount) + p.inProg.CountByPointer(cp.ptr) + 64
+				cItems, err := p.cold.ScanDueOrder(ctx, cp.qid, math.MaxInt64, limit)
+				if err != nil {
+					return queue.ItemsByGroupResp{}, err
+				}
+				var matching []coldstore.ColdItem
+				var refs []coldlog.PayloadRef
+				for _, ci := range cItems {
+					if _, dup := seen[ci.ItemKey]; dup {
+						continue
+					}
+					if gHash != 0 && ci.GroupIDHash != 0 && ci.GroupIDHash != gHash {
+						continue
+					}
+					if p.tracker.isItemTombstonedForPointer(cp.ptr, ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(cp.ptr, ci.EnqueueSeq) {
+						continue
+					}
+					matching = append(matching, ci)
+					refs = append(refs, ci.Ref)
+				}
+				if len(refs) == 0 {
+					continue
+				}
+				if err := func() error {
+					lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(cp.ptr.Scope.L1), refs)
+					if rerr != nil {
+						return rerr
+					}
+					defer lease.Release()
+					for i, ci := range matching {
+						body, derr := decodeItemBody(lease.Payload(i))
+						if derr != nil {
+							return derr
+						}
+						if body.GroupID != groupID {
+							continue
+						}
+						if !isFinalizeItem(body.Flags, cp.ptr, body.GroupID, ci.ItemKey) &&
+							p.tracker.isCanceled(ci.ItemKey, body.GroupID, cp.ptr.Scope.L4, ci.EnqueueSeq) {
+							continue
+						}
+						seen[ci.ItemKey] = struct{}{}
+						items = append(items, queue.GroupJobSummary{
+							ItemIDHash:  ci.ItemKey,
+							PointerHash: cp.ptr.PointerHash(),
+							Pointer:     cp.ptr,
+							AtMS:        ci.AtMS,
+							EnqueueLSN:  ci.EnqueueSeq,
+							InProg:      p.prov.IsReserved(ci.ItemKey),
+							InCold:      true,
+						})
+					}
+					return nil
+				}(); err != nil {
+					return queue.ItemsByGroupResp{}, err
+				}
 			}
 		}
 	}

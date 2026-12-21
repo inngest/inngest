@@ -511,11 +511,10 @@ func TestPartitionDeferApplyLagAndCrashModes(t *testing.T) {
 		if err != nil || !parkedRes.Parked {
 			t.Fatalf("mode %v lost parked bucket across checkpoint+crash: %+v err=%v", mode, parkedRes, err)
 		}
-		// Re-enqueue of canceled dead-item must still fail with ErrCanceled!
-		if _, err := rc.part.Enqueue(ctx, queue.EnqueueReq{
-			Pointer: ptrC, ItemID: []byte("dead-item"), GroupID: gLive, AtMS: clk.NowMS(), Payload: []byte("r"),
-		}); !errors.Is(err, queue.ErrCanceled) {
-			t.Fatalf("mode %v lost CancelItem tombstone across crash: err=%v", mode, err)
+		// Canceled dead-item must remain absent after checkpoint and crash
+		// while its superseded item-cancel tombstone was pruned at Checkpoint.
+		if _, err := rc.part.GetItem(ctx, queue.HashItemID([]byte("dead-item"))); !errors.Is(err, queue.ErrNotFound) {
+			t.Fatalf("mode %v resurrected canceled dead-item across crash: err=%v", mode, err)
 		}
 
 		// Verify ErrCorruptCheckpoint on truncated, bit-flipped, and malicious huge-count blobs (P1-8)!

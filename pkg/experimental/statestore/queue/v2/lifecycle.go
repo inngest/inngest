@@ -330,21 +330,23 @@ type trackedRunEntry struct {
 // runLifecycleStore maintains deterministic, WAL-replicated Singleton lock
 // ownership and FinalizeOnEmpty run tracking under strict leaf lockrank.QueueTombLeaf.
 type runLifecycleStore struct {
-	mu        lockrank.RWMutex[lockrank.QueueTombLeaf]
-	runs      map[[16]byte]*trackedRunEntry
-	items     map[queue.ItemKey][16]byte
-	byPtr     map[queue.PointerHash]map[queue.ItemKey]struct{}
-	byScopeL4 map[[16]byte]map[[16]byte]struct{}
-	locks     map[singletonLockKey][16]byte
+	mu           lockrank.RWMutex[lockrank.QueueTombLeaf]
+	runs         map[[16]byte]*trackedRunEntry
+	items        map[queue.ItemKey][16]byte
+	byPtr        map[queue.PointerHash]map[queue.ItemKey]struct{}
+	byScopeL4    map[[16]byte]map[[16]byte]struct{}
+	locks        map[singletonLockKey][16]byte
+	finalizeKeys map[queue.ItemKey][16]byte
 }
 
 func newRunLifecycleStore() *runLifecycleStore {
 	return &runLifecycleStore{
-		runs:      make(map[[16]byte]*trackedRunEntry),
-		items:     make(map[queue.ItemKey][16]byte),
-		byPtr:     make(map[queue.PointerHash]map[queue.ItemKey]struct{}),
-		byScopeL4: make(map[[16]byte]map[[16]byte]struct{}),
-		locks:     make(map[singletonLockKey][16]byte),
+		runs:         make(map[[16]byte]*trackedRunEntry),
+		items:        make(map[queue.ItemKey][16]byte),
+		byPtr:        make(map[queue.PointerHash]map[queue.ItemKey]struct{}),
+		byScopeL4:    make(map[[16]byte]map[[16]byte]struct{}),
+		locks:        make(map[singletonLockKey][16]byte),
+		finalizeKeys: make(map[queue.ItemKey][16]byte),
 	}
 }
 
@@ -357,13 +359,26 @@ func (r *runLifecycleStore) HasItem(itemKey queue.ItemKey) bool {
 
 func (r *runLifecycleStore) IsFinalizeKey(itemKey queue.ItemKey) bool {
 	r.mu.RLock()
+	_, ok := r.finalizeKeys[itemKey]
+	r.mu.RUnlock()
+	return ok
+}
+
+// TrackedRunItemKeys returns the tracked normal item keys for a FinalizeOnEmpty
+// run along with its scope and finalizing status so ItemsByGroup can resolve
+// cold items in O(k) without scanning unrelated cold entries.
+func (r *runLifecycleStore) TrackedRunItemKeys(groupID [16]byte) (keys []queue.ItemKey, scope queue.ScopePath, finalizing bool, trackedFOE bool) {
+	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for gid := range r.runs {
-		if queue.IsFinalizeItemKey(gid, itemKey) {
-			return true
-		}
+	run, ok := r.runs[groupID]
+	if !ok || !run.FinalizeOnEmpty {
+		return nil, queue.ScopePath{}, false, false
 	}
-	return false
+	keys = make([]queue.ItemKey, 0, len(run.Items))
+	for k := range run.Items {
+		keys = append(keys, k)
+	}
+	return keys, run.Scope, run.Finalizing, true
 }
 
 func (r *runLifecycleStore) InspectRun(scopeL4, groupID [16]byte) queue.InspectRunResp {
@@ -535,6 +550,7 @@ func (r *runLifecycleStore) allocRunLocked(groupID [16]byte, scope queue.ScopePa
 		Items:           make(map[queue.ItemKey]queue.PointerHash),
 	}
 	r.runs[groupID] = run
+	r.finalizeKeys[queue.FinalizeItemKey(groupID)] = groupID
 	sm := r.byScopeL4[scope.L4]
 	if sm == nil {
 		sm = make(map[[16]byte]struct{})
@@ -575,6 +591,7 @@ func (r *runLifecycleStore) releaseLockOnlyLocked(run *trackedRunEntry) {
 func (r *runLifecycleStore) freeRunLocked(run *trackedRunEntry) {
 	r.releaseLockOnlyLocked(run)
 	delete(r.runs, run.GroupID)
+	delete(r.finalizeKeys, queue.FinalizeItemKey(run.GroupID))
 	if sm := r.byScopeL4[run.Scope.L4]; sm != nil {
 		delete(sm, run.GroupID)
 		if len(sm) == 0 {
@@ -710,6 +727,19 @@ func (r *runLifecycleStore) OnConfirmFinalizeOnEmpty(
 	r.addItemLocked(run, startItemKey, ptrHash)
 }
 
+// enqueueRunUndo captures the minimal state delta applied by
+// runLifecycleStore.OnEnqueue so OpEnqueueBatch mid-batch I/O errors can
+// roll back singleton lock acquisition, item tracking, and finalizing flags
+// on both newly created and pre-existing tracked runs.
+type enqueueRunUndo struct {
+	itemKey         queue.ItemKey
+	groupID         [16]byte
+	addedItem       bool
+	acquiredLock    bool
+	createdRun      bool
+	prevSawWhileFin bool
+}
+
 // OnEnqueue records a newly admitted live normal item (never called for F).
 func (r *runLifecycleStore) OnEnqueue(
 	lk singletonLockKey,
@@ -718,62 +748,74 @@ func (r *runLifecycleStore) OnEnqueue(
 	itemKey queue.ItemKey,
 	scope queue.ScopePath,
 	ptrHash queue.PointerHash,
-) {
+) enqueueRunUndo {
 	if groupID == ([16]byte{}) {
-		return
+		return enqueueRunUndo{}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	if !hasKey && len(r.runs) == 0 {
-		return
+		return enqueueRunUndo{}
 	}
+
+	var undo enqueueRunUndo
+	undo.itemKey = itemKey
+	undo.groupID = groupID
 
 	if hasKey {
 		if lk.ScopeL4 != scope.L4 {
-			return
+			return enqueueRunUndo{}
 		}
 		if owner, ok := r.locks[lk]; ok {
 			if owner != groupID {
-				return
+				return enqueueRunUndo{}
 			}
 		} else {
 			if run, exists := r.runs[groupID]; exists {
 				if scope.L4 != run.Scope.L4 {
-					return
+					return enqueueRunUndo{}
 				}
 				if run.HasSingleton {
 					if run.SingletonKey != lk.KeyHash {
-						return
+						return enqueueRunUndo{}
 					}
 				} else {
 					run.HasSingleton = true
 					run.SingletonKey = lk.KeyHash
 					r.locks[lk] = groupID
+					undo.acquiredLock = true
 				}
 			} else {
 				run := r.allocRunLocked(groupID, scope, false)
 				run.HasSingleton = true
 				run.SingletonKey = lk.KeyHash
 				r.locks[lk] = groupID
+				undo.createdRun = true
+				undo.acquiredLock = true
 			}
 		}
 	}
 
 	run, tracked := r.runs[groupID]
 	if !tracked {
-		return
+		return undo
 	}
 	if scope.L4 != run.Scope.L4 {
-		return
+		return undo
 	}
 	if !run.FinalizeOnEmpty && !hasKey && !trackSingleton {
-		return
+		return undo
 	}
 	r.enrichRunScopeLocked(run, scope)
-	if r.addItemLocked(run, itemKey, ptrHash) && run.Finalizing {
-		run.SawEnqueueWhileFinalizing = true
+	undo.prevSawWhileFin = run.SawEnqueueWhileFinalizing
+	if r.addItemLocked(run, itemKey, ptrHash) {
+		undo.addedItem = true
+		if run.Finalizing {
+			run.SawEnqueueWhileFinalizing = true
+		}
 	}
+	return undo
 }
 
 func (r *runLifecycleStore) OnItemMoved(itemKey queue.ItemKey, newPtrHash queue.PointerHash) {
@@ -938,6 +980,28 @@ func (r *runLifecycleStore) ReleaseSingleton(lk singletonLockKey, expectedGroupI
 	return owner, true
 }
 
+func (r *runLifecycleStore) RollbackEnqueue(undo enqueueRunUndo) {
+	if !undo.addedItem && !undo.acquiredLock && !undo.createdRun {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	run, ok := r.runs[undo.groupID]
+	if !ok {
+		return
+	}
+	if undo.addedItem {
+		r.removeItemFromRunLocked(run, undo.itemKey, true)
+		run.SawEnqueueWhileFinalizing = undo.prevSawWhileFin
+	}
+	if undo.acquiredLock {
+		r.releaseLockOnlyLocked(run)
+	}
+	if undo.createdRun || (len(run.Items) == 0 && !run.Finalizing && !run.FinalizeOnEmpty && !run.HasSingleton) {
+		r.freeRunLocked(run)
+	}
+}
+
 func (r *runLifecycleStore) Clear() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -946,6 +1010,7 @@ func (r *runLifecycleStore) Clear() {
 	clear(r.byPtr)
 	clear(r.byScopeL4)
 	clear(r.locks)
+	clear(r.finalizeKeys)
 }
 
 func (r *runLifecycleStore) Snapshot() []trackedRunSnapshot {
@@ -989,6 +1054,7 @@ func (r *runLifecycleStore) Restore(snaps []trackedRunSnapshot) {
 	clear(r.byPtr)
 	clear(r.byScopeL4)
 	clear(r.locks)
+	clear(r.finalizeKeys)
 
 	for _, s := range snaps {
 		run := r.allocRunLocked(s.GroupID, s.Scope, s.FinalizeOnEmpty)
@@ -1161,9 +1227,10 @@ func (p *Partition) insertFinalizeItemLocked(
 			return err
 		}
 		st.store.TouchLRU(h)
+		p.itemPtrHint.Set(itemKey, ptr)
 		p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
 		st.mu.Unlock()
-		p.tracker.notePointer(ptr, spec.GroupID)
+		p.tracker.addGroupItem(ptr, spec.GroupID)
 		p.noteHotUncheckpointedLocked(walSeq)
 		return nil
 	}
@@ -1177,7 +1244,7 @@ func (p *Partition) insertFinalizeItemLocked(
 		WALSeq:      walSeq,
 		Flags:       queue.ItemFlagFinalize,
 		EncodedLen:  uint32(len(encoded)),
-		GroupIDHash: groupIDHash64(spec.GroupID),
+		GroupIDHash: 0,
 		Payload:     encoded,
 	}); serr != nil {
 		return serr
@@ -1195,7 +1262,7 @@ func (p *Partition) insertFinalizeItemLocked(
 		p.recordPointerReadyNotificationLocked(st, h2, d2, ptr, notifications)
 	}
 	st.mu.Unlock()
-	p.tracker.notePointer(ptr, spec.GroupID)
+	p.tracker.addGroupItem(ptr, spec.GroupID)
 	p.noteHotUncheckpointedLocked(walSeq)
 	return nil
 }
