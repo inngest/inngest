@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react';
+import { Pill } from '@inngest/components/Pill';
 import { Time } from '@inngest/components/Time';
+import { RiPauseCircleLine } from '@remixicon/react';
 
 import { ListTable, type ListColumn } from './ListTable';
 import type { AgentSummary } from './agentTypes';
@@ -20,6 +22,11 @@ const columns: ListColumn<AgentSummary>[] = [
       <div className="flex items-center gap-3">
         <IconBox kind="agent" />
         <span className="font-mono">{a.name}</span>
+        {a.paused && (
+          <Pill kind="warning" icon={<RiPauseCircleLine className="h-4 w-4" />} iconSide="left">
+            Paused
+          </Pill>
+        )}
       </div>
     ),
   },

@@ -18,6 +18,7 @@ export type AgentConfig = {
   share?: string;
   owner?: string;
   speed?: string;
+  paused?: boolean;
 };
 
 export type AgentStats = {
