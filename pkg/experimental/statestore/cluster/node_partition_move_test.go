@@ -173,6 +173,7 @@ func TestNodePartitionMoveAll9RPCsRoundTripAndRouting(t *testing.T) {
 			Entries:       rResp.Entries,
 			Final:         rResp.Done,
 			TargetGen:     1,
+			ChunkIndex:    uint64(chunks - 1),
 		})
 		require.NoError(t, err)
 		require.NoError(t, iResp.Err.Err())
@@ -1340,6 +1341,7 @@ func TestNodePartitionMoveP0_1_PartialFanOutRetryAndIdempotency(t *testing.T) {
 			Entries:       ch.Entries,
 			Final:         ch.Done,
 			TargetGen:     2,
+			ChunkIndex:    uint64(i),
 		}
 		if i == 1 {
 			failNonFinal.Store(true)
@@ -1965,4 +1967,366 @@ func TestNodePartitionMoveP1_SameEpochResnapshotWALReplay(t *testing.T) {
 	}
 	require.False(t, g.isStaleControlRecord(partID, corruptCtrl))
 	require.ErrorIs(t, g.validateSnapInstallLocalData(partID, corruptCtrl), shard.ErrNeedsCatchup)
+}
+
+type adminMovePartitionRedirectTransport struct {
+	inner      RPCTransport
+	nodesByAdr map[string]*Node
+}
+
+func (t *adminMovePartitionRedirectTransport) Call(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	if msgID == MsgAdminMovePartition {
+		if n := t.nodesByAdr[addr]; n != nil {
+			return n.handleAdminMovePartition(ctx, payload)
+		}
+	}
+	return t.inner.Call(ctx, addr, msgID, payload)
+}
+
+func (t *adminMovePartitionRedirectTransport) CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	if msgID == MsgAdminMovePartition {
+		if n := t.nodesByAdr[addr]; n != nil {
+			return n.handleAdminMovePartition(ctx, payload)
+		}
+	}
+	return t.inner.CallBulk(ctx, addr, msgID, payload)
+}
+
+// TestNodePartitionMoveAdminCodecAndHandler verifies MsgAdminMovePartition
+// binary codec round-trip, validation errors, non-leader redirect, leader
+// Controller.StartPartitionMove execution, and Client.AdminMovePartition
+// leader-redirect flow.
+func TestNodePartitionMoveAdminCodecAndHandler(t *testing.T) {
+	// 1. Binary codec round-trip for AdminMovePartitionReq (including 64-bit PartitionID > math.MaxUint32)
+	// and AdminMovePartitionResp.
+	for _, reqIn := range []AdminMovePartitionReq{
+		{PartitionID: partition.PartitionID(42), TargetGroupID: 7},
+		{PartitionID: partition.PartitionID(0x1_0000_0007), TargetGroupID: 19},
+	} {
+		rawReq := EncodeAdminMovePartitionReq(reqIn)
+		require.Len(t, rawReq, 12, "AdminMovePartitionReq must encode 8B PartitionID + 4B TargetGroupID")
+		reqOut, err := DecodeAdminMovePartitionReq(rawReq)
+		require.NoError(t, err)
+		require.Equal(t, reqIn, reqOut)
+
+		// Truncated payloads fail cleanly; trailing bytes are ignored for forward-compatible extensions.
+		_, err = DecodeAdminMovePartitionReq(rawReq[:7])
+		require.ErrorIs(t, err, ErrInvalidMessage)
+		_, err = DecodeAdminMovePartitionReq(rawReq[:11])
+		require.ErrorIs(t, err, ErrInvalidMessage)
+		extOut, err := DecodeAdminMovePartitionReq(append(append([]byte(nil), rawReq...), 0xFF))
+		require.NoError(t, err)
+		require.Equal(t, reqIn, extOut)
+	}
+
+	for _, tcErr := range []struct {
+		name string
+		err  error
+	}{
+		{"ok", nil},
+		{"invalid_command", fmt.Errorf("%w: bad arg", ErrInvalidCommand)},
+		{"not_found", fmt.Errorf("%w: partition 99", ErrPartNotFound)},
+		{"not_leader", &NotLeaderError{LeaderAddr: "127.0.0.1:9100"}},
+	} {
+		t.Run("resp_codec_"+tcErr.name, func(t *testing.T) {
+			rawResp := EncodeAdminMovePartitionResp(AdminMovePartitionResp{Err: EncodeWireError(tcErr.err)})
+			gotResp, decErr := DecodeAdminMovePartitionResp(rawResp)
+			require.NoError(t, decErr)
+			gotErr := DecodeWireError(gotResp.Err)
+			if tcErr.err == nil {
+				require.NoError(t, gotErr)
+				return
+			}
+			var wantNLE *NotLeaderError
+			if errors.As(tcErr.err, &wantNLE) {
+				var gotNLE *NotLeaderError
+				require.ErrorAs(t, gotErr, &gotNLE)
+				require.Equal(t, wantNLE.LeaderAddr, gotNLE.LeaderAddr)
+			} else {
+				require.ErrorIs(t, gotErr, errors.Unwrap(tcErr.err))
+			}
+		})
+	}
+
+	// 2. Handler validation + leader redirect + Controller.StartPartitionMove execution.
+	ctx := context.Background()
+	tc := newKVTestCluster(t, kvClusterOpts{
+		numNodes:        3,
+		numKVShards:     2,
+		rf:              3,
+		useMemEngine:    true,
+		useMemTransport: true,
+	})
+	defer tc.close()
+
+	tbl := tc.coord.Table()
+	g1, g2 := tbl.KVShardIDs[0], tbl.KVShardIDs[1]
+	g1Parts := tbl.PartitionsForGroup(g1)
+	require.GreaterOrEqual(t, len(g1Parts), 2)
+	part1 := g1Parts[0].PartitionID
+	part2 := g1Parts[1].PartitionID
+
+	leaderNode := tc.nodes[tc.nodeOrder[0]]
+	ctrl := NewController(tc.coord, leaderNode.ControllerConfig(ControllerConfig{
+		Clock: tc.clk,
+	}))
+	waitForKVGroupsAlive(t, tc, ctrl, g1, g2)
+
+	// Point MemCoordinator leaderAddr to leaderNode's address for redirect verification.
+	tc.coord.mu.Lock()
+	tc.coord.leaderAddr = tc.addrs[tc.nodeOrder[0]]
+	tc.coord.mu.Unlock()
+
+	// Dedicated lightweight handler nodes avoid mutating live running Node fields under -race.
+	adminLeaderNode := &Node{
+		cfg:   NodeConfig{NodeID: tc.nodeOrder[0], Addr: tc.addrs[tc.nodeOrder[0]], Controller: ctrl},
+		coord: tc.coord,
+	}
+	nonLeaderCoord := NewMemCoordinator(nil)
+	defer func() { _ = nonLeaderCoord.Close() }()
+	nonLeaderCoord.SetLeader(false)
+	nonLeaderCoord.mu.Lock()
+	nonLeaderCoord.leaderAddr = tc.addrs[tc.nodeOrder[0]]
+	nonLeaderCoord.mu.Unlock()
+	adminFollowerNode := &Node{
+		cfg:   NodeConfig{NodeID: tc.nodeOrder[1], Addr: tc.addrs[tc.nodeOrder[1]]},
+		coord: nonLeaderCoord,
+	}
+
+	// Invalid partition ID (0) -> ErrInvalidCommand.
+	respID, respBytes, err := adminLeaderNode.handleAdminMovePartition(ctx, EncodeAdminMovePartitionReq(AdminMovePartitionReq{
+		PartitionID:   0,
+		TargetGroupID: g2,
+	}))
+	require.NoError(t, err)
+	require.Equal(t, MsgAdminMovePartition, respID)
+	resp, err := DecodeAdminMovePartitionResp(respBytes)
+	require.NoError(t, err)
+	require.ErrorIs(t, DecodeWireError(resp.Err), ErrInvalidCommand)
+
+	// Invalid target group ID (0) -> ErrInvalidCommand.
+	respID, respBytes, err = adminLeaderNode.handleAdminMovePartition(ctx, EncodeAdminMovePartitionReq(AdminMovePartitionReq{
+		PartitionID:   part1,
+		TargetGroupID: 0,
+	}))
+	require.NoError(t, err)
+	require.Equal(t, MsgAdminMovePartition, respID)
+	resp, err = DecodeAdminMovePartitionResp(respBytes)
+	require.NoError(t, err)
+	require.ErrorIs(t, DecodeWireError(resp.Err), ErrInvalidCommand)
+
+	// Non-leader node returns *NotLeaderError pointing at leaderNode.
+	respID, respBytes, err = adminFollowerNode.handleAdminMovePartition(ctx, EncodeAdminMovePartitionReq(AdminMovePartitionReq{
+		PartitionID:   part1,
+		TargetGroupID: g2,
+	}))
+	require.NoError(t, err)
+	require.Equal(t, MsgAdminMovePartition, respID)
+	resp, err = DecodeAdminMovePartitionResp(respBytes)
+	require.NoError(t, err)
+	var nle *NotLeaderError
+	require.ErrorAs(t, DecodeWireError(resp.Err), &nle)
+	require.Equal(t, tc.addrs[tc.nodeOrder[0]], nle.LeaderAddr)
+
+	// Leader node initiates migration via Controller.StartPartitionMove.
+	respID, respBytes, err = adminLeaderNode.handleAdminMovePartition(ctx, EncodeAdminMovePartitionReq(AdminMovePartitionReq{
+		PartitionID:   part1,
+		TargetGroupID: g2,
+	}))
+	require.NoError(t, err)
+	require.Equal(t, MsgAdminMovePartition, respID)
+	resp, err = DecodeAdminMovePartitionResp(respBytes)
+	require.NoError(t, err)
+	require.NoError(t, DecodeWireError(resp.Err))
+
+	row1, ok := tc.coord.Table().Partition(part1)
+	require.True(t, ok)
+	require.NotNil(t, row1.Migration)
+	require.Equal(t, g1, row1.Migration.SrcGroupID)
+	require.Equal(t, g2, row1.Migration.TargetGroupID)
+
+	// Duplicate move on already-migrating partition fails with ErrInvalidCommand.
+	_, respBytes, err = adminLeaderNode.handleAdminMovePartition(ctx, EncodeAdminMovePartitionReq(AdminMovePartitionReq{
+		PartitionID:   part1,
+		TargetGroupID: g2,
+	}))
+	require.NoError(t, err)
+	resp, err = DecodeAdminMovePartitionResp(respBytes)
+	require.NoError(t, err)
+	require.ErrorIs(t, DecodeWireError(resp.Err), ErrInvalidCommand)
+
+	// 3. Client.AdminMovePartition follows *NotLeaderError redirect from follower to leader.
+	nodesByAddr := map[string]*Node{
+		tc.addrs[tc.nodeOrder[0]]: adminLeaderNode,
+		tc.addrs[tc.nodeOrder[1]]: adminFollowerNode,
+	}
+	adminClient, err := NewClient(ClientConfig{
+		Transport: &adminMovePartitionRedirectTransport{
+			inner:      tc.mt.Client("admin-move-part-client:9000"),
+			nodesByAdr: nodesByAddr,
+		},
+		Seeds: []string{tc.addrs[tc.nodeOrder[1]]}, // seed with non-leader first!
+		Clock: tc.clk,
+	})
+	require.NoError(t, err)
+	defer adminClient.Close()
+
+	require.NoError(t, adminClient.AdminMovePartition(ctx, part2, g2))
+	row2, ok := tc.coord.Table().Partition(part2)
+	require.True(t, ok)
+	require.NotNil(t, row2.Migration)
+	require.Equal(t, g2, row2.Migration.TargetGroupID)
+}
+
+// TestPartSnapChunkIndexFailClosedWithoutBufferAndOutOfOrder verifies the P0
+// ChunkIndex guard on both primary InstallPartitionSnapshotChunk and follower
+// StagePartitionSnapshotChunk:
+//   - Non-zero ChunkIndex when buf == nil (fresh group or after buffer eviction)
+//     MUST fail closed with ErrCatchupAborted without creating an importer or
+//     committing a truncated snapshot.
+//   - Out-of-order ChunkIndex (skipping a chunk or regressing after ChunkIndex > 0)
+//     MUST abort the staging buffer and fail closed with ErrCatchupAborted.
+//   - Idempotent duplicate retries of the immediately preceding chunk succeed.
+func TestPartSnapChunkIndexFailClosedWithoutBufferAndOutOfOrder(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	pri, _, _ := openTestKVGroupPair(t, 207, true, false, clk)
+	fol, _, _ := openTestKVGroupPair(t, 208, false, false, clk)
+	const partID = partition.PartitionID(88)
+
+	// 1. Fresh primary and follower with buf == nil MUST reject ChunkIndex == 1.
+	resp, err := pri.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+		GroupID:       207,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        10,
+		SnapSeq:       5,
+		Entries:       []PartSnapEntry{{Key: []byte("k2"), Value: []byte("v2")}},
+		Final:         true,
+		TargetGen:     1,
+		ChunkIndex:    1,
+	})
+	require.ErrorIs(t, err, ErrCatchupAborted)
+	require.False(t, resp.SnapInstalled)
+	require.Nil(t, pri.partition(partID), "must not create partition on rejected non-zero chunk")
+
+	fResp, err := fol.StagePartitionSnapshotChunk(ctx, PartSnapInstallReq{
+		GroupID:       208,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        10,
+		SnapSeq:       5,
+		Entries:       []PartSnapEntry{{Key: []byte("k2"), Value: []byte("v2")}},
+		Final:         true,
+		TargetGen:     1,
+		ChunkIndex:    1,
+	})
+	require.ErrorIs(t, err, ErrCatchupAborted)
+	require.False(t, fResp.SnapInstalled)
+
+	// 2. Chunk 0 succeeds, then staging buffer eviction causes Chunk 1 to fail closed!
+	chunk0 := PartSnapInstallReq{
+		GroupID:       207,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        11,
+		SnapSeq:       5,
+		Entries:       []PartSnapEntry{{Key: []byte("k1"), Value: []byte("v1")}},
+		Final:         false,
+		TargetGen:     1,
+		ChunkIndex:    0,
+	}
+	resp, err = pri.InstallPartitionSnapshotChunk(ctx, chunk0)
+	require.NoError(t, err)
+	require.False(t, resp.SnapInstalled)
+
+	// Evict volatile staging buffer (simulating TTL expiry or WipeForInstall).
+	pri.closeAllMigrationSessions()
+
+	resp, err = pri.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+		GroupID:       207,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        11,
+		SnapSeq:       5,
+		Entries:       []PartSnapEntry{{Key: []byte("k2"), Value: []byte("v2")}},
+		Final:         true,
+		TargetGen:     1,
+		ChunkIndex:    1,
+	})
+	require.ErrorIs(t, err, ErrCatchupAborted)
+	require.False(t, resp.SnapInstalled)
+
+	// 3. Out-of-order ChunkIndex == 2 immediately after ChunkIndex == 0 aborts buffer.
+	chunk0New := chunk0
+	chunk0New.SnapID = 12
+	_, err = pri.InstallPartitionSnapshotChunk(ctx, chunk0New)
+	require.NoError(t, err)
+
+	_, err = pri.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+		GroupID:       207,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        12,
+		SnapSeq:       5,
+		Entries:       []PartSnapEntry{{Key: []byte("k3"), Value: []byte("v3")}},
+		Final:         false,
+		TargetGen:     1,
+		ChunkIndex:    2, // skipped chunk 1!
+	})
+	require.ErrorIs(t, err, ErrCatchupAborted)
+	pri.partMigMu.Lock()
+	require.Empty(t, pri.partSnapInstalls, "out-of-order chunk must detach and abort staging buffer")
+	pri.partMigMu.Unlock()
+
+	// 4. Valid contiguous stream (0 -> dup 0 -> 1 -> dup 1 -> out-of-order 0 fails; then fresh 0 -> 1(Final) succeeds).
+	c0 := PartSnapInstallReq{
+		GroupID:       207,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        13,
+		SnapSeq:       5,
+		Entries:       []PartSnapEntry{{Key: []byte("a"), Value: []byte("1")}},
+		Final:         false,
+		TargetGen:     1,
+		ChunkIndex:    0,
+	}
+	_, err = pri.InstallPartitionSnapshotChunk(ctx, c0)
+	require.NoError(t, err)
+	// Duplicate retry of chunk 0 succeeds idempotently.
+	_, err = pri.InstallPartitionSnapshotChunk(ctx, c0)
+	require.NoError(t, err)
+
+	c1 := PartSnapInstallReq{
+		GroupID:       207,
+		PartitionID:   partID,
+		ExpectedEpoch: 1,
+		SnapID:        13,
+		SnapSeq:       5,
+		Entries:       []PartSnapEntry{{Key: []byte("b"), Value: []byte("2")}},
+		Final:         false,
+		TargetGen:     1,
+		ChunkIndex:    1,
+	}
+	_, err = pri.InstallPartitionSnapshotChunk(ctx, c1)
+	require.NoError(t, err)
+	// Duplicate retry of chunk 1 succeeds idempotently.
+	_, err = pri.InstallPartitionSnapshotChunk(ctx, c1)
+	require.NoError(t, err)
+	// Regressing back to ChunkIndex == 0 after ChunkIndex == 1 fails closed!
+	_, err = pri.InstallPartitionSnapshotChunk(ctx, c0)
+	require.ErrorIs(t, err, ErrCatchupAborted)
+
+	// Fresh SnapID=14 starting at ChunkIndex 0 -> 1(Final) installs cleanly.
+	c0Fresh := c0
+	c0Fresh.SnapID = 14
+	c1Fresh := c1
+	c1Fresh.SnapID = 14
+	c1Fresh.Final = true
+	_, err = pri.InstallPartitionSnapshotChunk(ctx, c0Fresh)
+	require.NoError(t, err)
+	finalResp, err := pri.InstallPartitionSnapshotChunk(ctx, c1Fresh)
+	require.NoError(t, err)
+	require.True(t, finalResp.SnapInstalled)
+	require.Equal(t, partition.PartitionSeq(5), finalResp.DurableSeq)
 }

@@ -539,6 +539,60 @@ func (n *Node) handlePartReclaim(ctx context.Context, payload []byte) (uint8, []
 	return MsgPartReclaimResp, EncodePartReclaimResp(resp), nil
 }
 
+// handleAdminMovePartition processes MsgAdminMovePartition on the coordinator
+// leader, initiating a live partition migration via Controller.StartPartitionMove
+// (or direct CmdPartitionStartMigration fallback if no Controller is attached)
+// and returning *NotLeaderError redirects on non-leader nodes.
+func (n *Node) handleAdminMovePartition(ctx context.Context, payload []byte) (uint8, []byte, error) {
+	req, err := DecodeAdminMovePartitionReq(payload)
+	if err != nil {
+		return MsgAdminMovePartition, EncodeAdminMovePartitionResp(AdminMovePartitionResp{Err: EncodeWireError(err)}), nil
+	}
+	if !req.PartitionID.Valid() {
+		return MsgAdminMovePartition, EncodeAdminMovePartitionResp(AdminMovePartitionResp{
+			Err: EncodeWireError(fmt.Errorf("%w: invalid partition id %d", ErrInvalidCommand, req.PartitionID)),
+		}), nil
+	}
+	if req.TargetGroupID == 0 {
+		return MsgAdminMovePartition, EncodeAdminMovePartitionResp(AdminMovePartitionResp{
+			Err: EncodeWireError(fmt.Errorf("%w: target group id must be > 0", ErrInvalidCommand)),
+		}), nil
+	}
+	if err := n.requireCoordinatorLeader(); err != nil {
+		return MsgAdminMovePartition, EncodeAdminMovePartitionResp(AdminMovePartitionResp{Err: EncodeWireError(err)}), nil
+	}
+	encodeAdminPartResp := func(e error) (uint8, []byte, error) {
+		if errors.Is(e, ErrNotLeader) {
+			e = &NotLeaderError{LeaderAddr: n.coord.LeaderAddr()}
+		} else if errors.Is(e, ErrPartitionNotFound) && !errors.Is(e, ErrPartNotFound) {
+			e = fmt.Errorf("%w: %s", ErrPartNotFound, e.Error())
+		}
+		return MsgAdminMovePartition, EncodeAdminMovePartitionResp(AdminMovePartitionResp{Err: EncodeWireError(e)}), nil
+	}
+	if n.cfg.Controller != nil {
+		err = n.cfg.Controller.StartPartitionMove(ctx, req.PartitionID, req.TargetGroupID)
+		return encodeAdminPartResp(err)
+	}
+	tbl := n.coord.Table()
+	if tbl == nil {
+		return encodeAdminPartResp(fmt.Errorf("%w: routing table unavailable", ErrInvalidCommand))
+	}
+	row, ok := tbl.Partition(req.PartitionID)
+	if !ok {
+		return encodeAdminPartResp(fmt.Errorf("%w: partition %d", ErrPartNotFound, req.PartitionID))
+	}
+	if row.Migration != nil {
+		return encodeAdminPartResp(fmt.Errorf("%w: partition %d already has an active migration", ErrInvalidCommand, req.PartitionID))
+	}
+	_, err = n.coord.Propose(ctx, Command{
+		Type:                   CmdPartitionStartMigration,
+		PartitionID:            req.PartitionID,
+		ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		TargetGroupID:          req.TargetGroupID,
+	})
+	return encodeAdminPartResp(err)
+}
+
 // -----------------------------------------------------------------------------
 // TransportPartitionMoveClient (implements PartitionMoveTransport)
 // -----------------------------------------------------------------------------

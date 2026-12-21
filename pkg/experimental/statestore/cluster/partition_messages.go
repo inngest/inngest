@@ -216,7 +216,9 @@ type PartSnapReadResp struct {
 // primary. When Final is true, the destination atomically commits the snapshot
 // at SnapSeq and marks SnapInstalled = true. TargetGen carries the monotonic
 // control-plane migration generation to fence stale chunks from canceled or
-// retargeted attempts at the same OwnershipEpoch.
+// retargeted attempts at the same OwnershipEpoch. ChunkIndex carries the
+// zero-based contiguous chunk sequence number so a destination whose staging
+// buffer was evicted fails closed instead of committing a truncated snapshot.
 type PartSnapInstallReq struct {
 	GroupID       uint32
 	PartitionID   partition.PartitionID
@@ -226,6 +228,7 @@ type PartSnapInstallReq struct {
 	Entries       []PartSnapEntry
 	Final         bool
 	TargetGen     uint64
+	ChunkIndex    uint64
 }
 
 // PartSnapInstallResp acknowledges a PartSnapInstallReq.

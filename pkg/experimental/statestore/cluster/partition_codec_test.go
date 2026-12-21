@@ -251,8 +251,9 @@ func TestPartitionCodecRoundTripAndMalformed(t *testing.T) {
 					{Key: []byte("a"), Value: []byte("1")},
 					{Key: []byte("b"), Value: []byte("2")},
 				},
-				Final:     true,
-				TargetGen: 9,
+				Final:      true,
+				TargetGen:  9,
+				ChunkIndex: 13,
 			},
 		} {
 			enc := EncodePartSnapInstallReq(in)

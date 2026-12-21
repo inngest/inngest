@@ -12,6 +12,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/admin"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/urfave/cli/v3"
 )
 
@@ -29,6 +30,7 @@ func adminCommand() *cli.Command {
 			adminDrainCommand(),
 			adminTransferPrimaryCommand(),
 			adminMoveShardCommand(),
+			adminMovePartitionCommand(),
 			adminForceRemoveMemberCommand(),
 			adminForceElectCommand(),
 			adminAddEpochCommand(),
@@ -210,6 +212,49 @@ func adminMoveShardCommand() *cli.Command {
 			},
 			func(w io.Writer, tbl *cluster.Table, req moveReq) error {
 				return renderAdminShardResult(w, tbl, req.shardID, false)
+			},
+		),
+	}
+}
+
+func adminMovePartitionCommand() *cli.Command {
+	type movePartReq struct {
+		partitionID   partition.PartitionID
+		targetGroupID uint32
+	}
+	return &cli.Command{
+		Name:  "move-partition",
+		Usage: "Initiate a live migration of a KV partition to another KV replication group.",
+		Flags: []cli.Flag{
+			&cli.Uint64Flag{
+				Name:  "partition",
+				Usage: "Partition ID to migrate (required).",
+			},
+			&cli.UintFlag{
+				Name:  "to-group",
+				Usage: "Target KV replication group (shard) ID (required).",
+			},
+		},
+		Action: adminControlAction(
+			func(cmd *cli.Command) (movePartReq, error) {
+				partID, err := requirePositiveUint64Flag(cmd, "partition")
+				if err != nil {
+					return movePartReq{}, err
+				}
+				targetGroupID, err := requirePositiveUint32Flag(cmd, "to-group")
+				if err != nil {
+					return movePartReq{}, err
+				}
+				return movePartReq{
+					partitionID:   partition.PartitionID(partID),
+					targetGroupID: targetGroupID,
+				}, nil
+			},
+			func(ctx context.Context, cl *admin.Client, req movePartReq) (*cluster.Table, error) {
+				return cl.MovePartition(ctx, req.partitionID, req.targetGroupID)
+			},
+			func(w io.Writer, tbl *cluster.Table, req movePartReq) error {
+				return renderAdminPartitionResult(w, tbl, req.partitionID, req.targetGroupID)
 			},
 		),
 	}
@@ -528,17 +573,32 @@ func requireStringFlag(cmd *cli.Command, name string) (string, error) {
 }
 
 func requireShardFlag(cmd *cli.Command) (uint32, error) {
-	if !cmd.IsSet("shard") {
-		return 0, cli.Exit("--shard is required", 2)
+	return requirePositiveUint32Flag(cmd, "shard")
+}
+
+func requirePositiveUint32Flag(cmd *cli.Command, name string) (uint32, error) {
+	if !cmd.IsSet(name) {
+		return 0, cli.Exit(fmt.Sprintf("--%s is required", name), 2)
 	}
-	v := cmd.Uint("shard")
+	v := cmd.Uint(name)
 	if v == 0 {
-		return 0, cli.Exit("--shard must be >= 1", 2)
+		return 0, cli.Exit(fmt.Sprintf("--%s must be >= 1", name), 2)
 	}
 	if v > math.MaxUint32 {
-		return 0, cli.Exit(fmt.Sprintf("--shard %d exceeds uint32 range", v), 2)
+		return 0, cli.Exit(fmt.Sprintf("--%s %d exceeds uint32 range", name, v), 2)
 	}
 	return uint32(v), nil
+}
+
+func requirePositiveUint64Flag(cmd *cli.Command, name string) (uint64, error) {
+	if !cmd.IsSet(name) {
+		return 0, cli.Exit(fmt.Sprintf("--%s is required", name), 2)
+	}
+	v := cmd.Uint64(name)
+	if v == 0 {
+		return 0, cli.Exit(fmt.Sprintf("--%s must be >= 1", name), 2)
+	}
+	return v, nil
 }
 
 // parseWeightedShards parses a comma-separated list of shard IDs or
@@ -624,6 +684,35 @@ func renderAdminShardResult(w io.Writer, tbl *cluster.Table, shardID uint32, all
 	}
 	if allowDataLoss {
 		fmt.Fprintln(&b, "allow data loss: yes")
+	}
+	fmt.Fprintf(&b, "table version:  %d\n", version)
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+func renderAdminPartitionResult(w io.Writer, tbl *cluster.Table, partID partition.PartitionID, targetGroupID uint32) error {
+	var version uint64
+	if tbl != nil {
+		version = tbl.Version
+	}
+	if tbl == nil {
+		_, err := fmt.Fprintf(w, "partition:      %d\ntarget group:   %d\ntable version:  %d\n", partID, targetGroupID, version)
+		return err
+	}
+	row, ok := tbl.Partition(partID)
+	if !ok {
+		_, err := fmt.Fprintf(w, "partition:      %d\ntarget group:   %d\ntable version:  %d\n", partID, targetGroupID, version)
+		return err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "partition:      %d\n", row.PartitionID)
+	fmt.Fprintf(&b, "owner group:    %d (epoch %d, activated=%s)\n", row.OwnerGroupID, row.OwnershipEpoch, boolYesNo(row.OwnerActivated))
+	if row.Migration != nil {
+		fmt.Fprintf(&b, "migration:      %d -> %d (gen %d, freeze_sent=%s, aborting=%s)\n",
+			row.Migration.SrcGroupID, row.Migration.TargetGroupID, row.Migration.TargetGen,
+			boolYesNo(row.Migration.FreezeSent), boolYesNo(row.Migration.Aborting))
+	} else {
+		fmt.Fprintln(&b, "migration:      none")
 	}
 	fmt.Fprintf(&b, "table version:  %d\n", version)
 	_, err := io.WriteString(w, b.String())

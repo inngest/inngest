@@ -615,8 +615,10 @@ func TestLiveKVPartitionMoveActiveWorkloadZeroViolations(t *testing.T) {
 
 	require.False(t, freezeStartedAt.IsZero(), "expected FreezeSent observation")
 	require.False(t, activatedAt.IsZero(), "expected OwnerActivated observation")
+	freezePause := activatedAt.Sub(freezeStartedAt)
 	t.Logf("live RF3 migration G1->G2 completed: freeze-to-activate pause=%v, totalOps=%d, siblingOps=%d",
-		activatedAt.Sub(freezeStartedAt), totalOps.Load(), sibOps.Load())
+		freezePause, totalOps.Load(), sibOps.Load())
+	require.Less(t, freezePause, 5*time.Second, "freeze-to-activate pause must stay bounded (< 5s)")
 
 	// Check CAS uniqueness across contending goroutines.
 	seenExp := make(map[uint64]bool, len(casSuccesses))
@@ -1736,17 +1738,44 @@ func TestLivePartitionMoveHotWritersDefaultConfig(t *testing.T) {
 		return totalWrites.Load() >= 150
 	})
 
-	waitMoveIdle := func(wantOwner uint32, wantEpoch partition.OwnershipEpoch) {
+	waitMoveIdle := func(hopName string, wantOwner uint32, wantEpoch partition.OwnershipEpoch) time.Duration {
 		t.Helper()
-		kvClusterWaitUntil(t, 30*time.Second, fmt.Sprintf("partition %d reaches owner=%d epoch=%d", partP, wantOwner, wantEpoch), func() bool {
+		var (
+			freezeStartedAt time.Time
+			activatedAt     time.Time
+		)
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
 			row, ok := tc.coord.Table().Partition(partP)
-			return ok && row.Migration == nil && row.OwnerGroupID == wantOwner && row.OwnerActivated && row.OwnershipEpoch == wantEpoch
-		})
+			if ok {
+				if freezeStartedAt.IsZero() && row.Migration != nil && row.Migration.FreezeSent {
+					freezeStartedAt = time.Now()
+				}
+				if activatedAt.IsZero() && row.OwnerGroupID == wantOwner && row.OwnerActivated && row.OwnershipEpoch == wantEpoch {
+					activatedAt = time.Now()
+				}
+				if row.Migration == nil && row.OwnerGroupID == wantOwner && row.OwnerActivated && row.OwnershipEpoch == wantEpoch {
+					if !freezeStartedAt.IsZero() && !activatedAt.IsZero() {
+						pause := activatedAt.Sub(freezeStartedAt)
+						t.Logf("%s freeze-to-activate pause=%v", hopName, pause)
+						require.Less(t, pause, 5*time.Second, "%s freeze-to-activate pause must stay bounded (< 5s)", hopName)
+						return pause
+					}
+					t.Logf("%s freeze-to-activate completed within single 5ms poll tick", hopName)
+					return 0
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		row, _ := tc.coord.Table().Partition(partP)
+		t.Fatalf("timed out waiting for %s partition %d to reach owner=%d epoch=%d (got owner=%d epoch=%d activated=%v mig=%+v)",
+			hopName, partP, wantOwner, wantEpoch, row.OwnerGroupID, row.OwnershipEpoch, row.OwnerActivated, row.Migration)
+		return 0
 	}
 
 	// Hop 1: G1 -> G2 (Epoch 1 -> 2) under sustained concurrent writes.
 	require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
-	waitMoveIdle(g2, 2)
+	hop1Pause := waitMoveIdle("hop1(G1->G2)", g2, 2)
 
 	writesAfterHop1 := totalWrites.Load()
 	kvClusterWaitUntil(t, 10*time.Second, "sustained hot writes on G2 before bounce-back", func() bool {
@@ -1755,7 +1784,7 @@ func TestLivePartitionMoveHotWritersDefaultConfig(t *testing.T) {
 
 	// Hop 2 (bounce-back): G2 -> G1 (Epoch 2 -> 3) under sustained concurrent writes.
 	require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g1))
-	waitMoveIdle(g1, 3)
+	hop2Pause := waitMoveIdle("hop2(G2->G1)", g1, 3)
 
 	writesAfterHop2 := totalWrites.Load()
 	kvClusterWaitUntil(t, 10*time.Second, "post-bounce-back hot writes on G1", func() bool {
@@ -1768,7 +1797,8 @@ func TestLivePartitionMoveHotWritersDefaultConfig(t *testing.T) {
 	require.Empty(t, workerErrs, "expected 0 client errors across both live hops: %v", workerErrs)
 	require.Zero(t, verRegressions.Load(), "expected 0 version regressions across both live hops")
 	require.GreaterOrEqual(t, totalWrites.Load(), int64(300))
-	t.Logf("live RF3 default-config G1->G2->G1 completed under hot writers: totalWrites=%d", totalWrites.Load())
+	t.Logf("live RF3 default-config G1->G2->G1 completed under hot writers: totalWrites=%d hop1Pause=%v hop2Pause=%v",
+		totalWrites.Load(), hop1Pause, hop2Pause)
 
 	finalTbl := tc.coord.Table()
 	finalRow, ok := finalTbl.Partition(partP)
@@ -1789,5 +1819,841 @@ func TestLivePartitionMoveHotWritersDefaultConfig(t *testing.T) {
 		require.NoError(t, gErr)
 		require.Equal(t, fw.ver, gotMeta.Version, "writer %d version mismatch", i)
 		require.Equal(t, fw.val, gotVal, "writer %d value mismatch", i)
+	}
+}
+
+// TestLiveKVPartitionMoveServeAfterAckReadsAndWrites verifies the hard Step 6
+// serve-after-ack fence (cluster/kv_group.go:951-953) over real wire RPCs on a
+// 3-node RF3 disk-backed pebblepool-kv TCP cluster:
+//   - Pauses strictly between Step 6a ActivatePartition on G2 and Step 6b
+//     CmdPartitionAckActivated in CP (OwnerActivated == false).
+//   - Issues BOTH real wire KVGet (MsgKVGet) AND real wire KVSet (MsgKVSet) to
+//     G2's primary via TCP and Node.HandleRPC while CP OwnerActivated == false.
+//   - Asserts BOTH read and write are rejected with ErrPartFutureEpoch (proving
+//     removing cluster/kv_group.go:951-953 would immediately fail this test for
+//     BOTH reads and writes).
+//   - Commits CmdPartitionAckActivated, reconciles G2, and asserts BOTH wire
+//     KVGet and wire KVSet succeed with exact pre-migration data and monotonic
+//     versions.
+func TestLiveKVPartitionMoveServeAfterAckReadsAndWrites(t *testing.T) {
+	ctx := context.Background()
+	tc := newKVTestCluster(t, kvClusterOpts{
+		numNodes:           3,
+		numKVShards:        2,
+		rf:                 3,
+		useMemEngine:       false, // real disk-backed pebblepool-kv
+		useMemTransport:    false, // real loopback TCP
+		clientMaxRetries:   30,
+		clientRetryBackoff: 15 * time.Millisecond,
+	})
+	defer tc.close()
+
+	tbl := tc.coord.Table()
+	require.Len(t, tbl.KVShardIDs, 2)
+	g1, g2 := tbl.KVShardIDs[0], tbl.KVShardIDs[1]
+	partP := tbl.PartitionsForGroup(g1)[0].PartitionID
+
+	keys := findKVKeysForPartition(t, tbl, partP, "serveack", 2)
+	k1, k2 := keys[0], keys[1]
+	m1, err := tc.client.KVSet(ctx, kvstore.SetReq{
+		Key:   k1,
+		Value: []byte("pre-migration-exact-value"),
+		TTL:   time.Hour,
+	})
+	require.NoError(t, err)
+
+	ctrlNode := tc.nodes[tc.nodeOrder[0]]
+	ctrl := NewController(tc.coord, ctrlNode.ControllerConfig(ControllerConfig{
+		Clock: tc.clk,
+		PartitionMoveConfig: PartitionMoveConfig{
+			FreezeOnlyWhenZeroLag: true,
+		},
+	}))
+	waitForKVGroupsAlive(t, tc, ctrl, g1, g2)
+	moveClient := NewTransportPartitionMoveClient(tc.coord.Table, ctrlNode.transport)
+
+	// Drive migration strictly to Step 5 CmdPartitionPublishOwner (before Step 6).
+	require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		require.NoError(t, ctrl.Step(ctx))
+		row, ok := tc.coord.Table().Partition(partP)
+		require.True(t, ok)
+		if row.OwnerGroupID == g2 && !row.OwnerActivated {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	pubTbl := tc.coord.Table()
+	pubRow, ok := pubTbl.Partition(partP)
+	require.True(t, ok)
+	require.Equal(t, g2, pubRow.OwnerGroupID)
+	require.Equal(t, partition.OwnershipEpoch(2), pubRow.OwnershipEpoch)
+	require.False(t, pubRow.OwnerActivated)
+	require.NotNil(t, pubRow.Migration)
+	waitForNodesReconciledVersion(t, tc, pubTbl.Version)
+
+	// Execute Step 6a ActivatePartition on G2 directly — pausing strictly BEFORE
+	// Step 6b CmdPartitionAckActivated!
+	actResp, err := moveClient.ActivatePartition(ctx, g2, PartActivateReq{
+		GroupID:     g2,
+		PartitionID: partP,
+		Epoch:       2,
+		ExpectedSeq: pubRow.Migration.FrozenAtSeq,
+		TargetGen:   pubRow.Migration.TargetGen,
+	})
+	require.NoError(t, err)
+	require.NoError(t, actResp.Err.Err())
+	require.True(t, actResp.Activated)
+
+	// Confirm CP still has OwnerActivated == false while G2 is locally active at Epoch 2.
+	pausedRow, ok := tc.coord.Table().Partition(partP)
+	require.True(t, ok)
+	require.False(t, pausedRow.OwnerActivated)
+	g2PrimaryID := pubTbl.Shards[g2].Primary
+	g2Primary := tc.nodes[g2PrimaryID]
+	require.NotNil(t, g2Primary)
+
+	directHdr := ClientHeader{
+		ShardID:        g2,
+		Epoch:          pubTbl.Shards[g2].Epoch,
+		TableVersion:   pubTbl.Version,
+		PartitionID:    partP,
+		OwnershipEpoch: 2,
+	}
+	getPayload, err := appendKVGetReq(nil, KVGetReq{Header: directHdr, Key: k1})
+	require.NoError(t, err)
+	setPayload, err := appendKVSetReq(nil, KVSetReq{
+		Header: directHdr,
+		Key:    k2,
+		Value:  []byte("must-be-rejected-before-ack"),
+		TTL:    time.Hour,
+	})
+	require.NoError(t, err)
+
+	// BOTH real wire KVGet (TCP + HandleRPC) AND real wire KVSet (TCP + HandleRPC)
+	// MUST be rejected with ErrPartFutureEpoch while CP OwnerActivated == false!
+	respID, respBytes, err := tc.clientTr.Call(ctx, tc.addrs[g2PrimaryID], MsgKVGet, getPayload)
+	require.NoError(t, err)
+	require.Equal(t, MsgKVGet, respID)
+	getResp, err := DecodeKVGetResp(respBytes)
+	require.NoError(t, err)
+	require.ErrorIs(t, DecodeWireError(getResp.Err), ErrPartFutureEpoch,
+		"wire KVGet on activated G2 MUST be rejected before CmdPartitionAckActivated")
+
+	respID, respBytes, err = g2Primary.HandleRPC(ctx, MsgKVGet, getPayload)
+	require.NoError(t, err)
+	require.Equal(t, MsgKVGet, respID)
+	getRespDirect, err := DecodeKVGetResp(respBytes)
+	require.NoError(t, err)
+	require.ErrorIs(t, DecodeWireError(getRespDirect.Err), ErrPartFutureEpoch,
+		"HandleRPC KVGet on activated G2 MUST be rejected before CmdPartitionAckActivated")
+
+	respID, respBytes, err = tc.clientTr.Call(ctx, tc.addrs[g2PrimaryID], MsgKVSet, setPayload)
+	require.NoError(t, err)
+	require.Equal(t, MsgKVSet, respID)
+	setResp, err := DecodeKVSetResp(respBytes)
+	require.NoError(t, err)
+	require.ErrorIs(t, DecodeWireError(setResp.Err), ErrPartFutureEpoch,
+		"wire KVSet on activated G2 MUST be rejected before CmdPartitionAckActivated")
+
+	respID, respBytes, err = g2Primary.HandleRPC(ctx, MsgKVSet, setPayload)
+	require.NoError(t, err)
+	require.Equal(t, MsgKVSet, respID)
+	setRespDirect, err := DecodeKVSetResp(respBytes)
+	require.NoError(t, err)
+	require.ErrorIs(t, DecodeWireError(setRespDirect.Err), ErrPartFutureEpoch,
+		"HandleRPC KVSet on activated G2 MUST be rejected before CmdPartitionAckActivated")
+
+	// Now commit Step 6b CmdPartitionAckActivated in CP and wait for G2's
+	// reconciliation loop to sync OwnerActivated == true into KVGroup!
+	ackTbl, err := tc.coord.Propose(ctx, Command{
+		Type:                   CmdPartitionAckActivated,
+		PartitionID:            partP,
+		ExpectedOwnershipEpoch: 2,
+		GroupID:                g2,
+	})
+	require.NoError(t, err)
+	waitForNodesReconciledVersion(t, tc, ackTbl.Version)
+	kvClusterWaitUntil(t, 5*time.Second, "G2 primary SyncPartitionsFromTable observes OwnerActivated=true at epoch 2", func() bool {
+		p := g2Primary.KVGroup(g2).partition(partP)
+		if p == nil {
+			return false
+		}
+		p.mu.RLock()
+		synced := p.cpActivatedEpoch >= 2
+		p.mu.RUnlock()
+		return synced
+	})
+
+	// Immediately after AckActivated sync, BOTH real wire KVGet AND real wire KVSet
+	// to G2 primary succeed with exact pre-migration data and monotonic versions!
+	ackedHdr := ClientHeader{
+		ShardID:        g2,
+		Epoch:          ackTbl.Shards[g2].Epoch,
+		TableVersion:   ackTbl.Version,
+		PartitionID:    partP,
+		OwnershipEpoch: 2,
+	}
+	getPayloadAfter, err := appendKVGetReq(nil, KVGetReq{Header: ackedHdr, Key: k1})
+	require.NoError(t, err)
+	respID, respBytes, err = tc.clientTr.Call(ctx, tc.addrs[g2PrimaryID], MsgKVGet, getPayloadAfter)
+	require.NoError(t, err)
+	require.Equal(t, MsgKVGet, respID)
+	getRespAfter, err := DecodeKVGetResp(respBytes)
+	require.NoError(t, err)
+	require.NoError(t, DecodeWireError(getRespAfter.Err))
+	require.Equal(t, m1.Version, getRespAfter.Meta.Version)
+	require.Equal(t, []byte("pre-migration-exact-value"), getRespAfter.Value)
+
+	setPayloadAfter, err := appendKVSetReq(nil, KVSetReq{
+		Header: ackedHdr,
+		Key:    k2,
+		Value:  []byte("post-ack-write-ok"),
+		TTL:    time.Hour,
+	})
+	require.NoError(t, err)
+	respID, respBytes, err = tc.clientTr.Call(ctx, tc.addrs[g2PrimaryID], MsgKVSet, setPayloadAfter)
+	require.NoError(t, err)
+	require.Equal(t, MsgKVSet, respID)
+	setRespAfter, err := DecodeKVSetResp(respBytes)
+	require.NoError(t, err)
+	require.NoError(t, DecodeWireError(setRespAfter.Err))
+	require.Greater(t, setRespAfter.Meta.Version, m1.Version)
+
+	// Finish Step 7 cleanly and confirm via full Client read-back.
+	drivePartitionMoveToIdle(t, ctx, tc, ctrl, partP, g2, 2)
+	_, err = tc.client.RefreshTable(ctx)
+	require.NoError(t, err)
+	gotM2, gotV2, err := tc.client.KVGet(ctx, k2)
+	require.NoError(t, err)
+	require.Equal(t, setRespAfter.Meta.Version, gotM2.Version)
+	require.Equal(t, []byte("post-ack-write-ok"), gotV2)
+}
+
+// TestLiveKVPartitionMoveCrashBetweenStepsMatrix runs real RF3 disk-backed
+// pebblepool-kv TCP migrations and injects node restarts (primary failovers +
+// WAL replay) and controller failovers (fresh stateless Controller with empty
+// volatile resume cache) at EVERY key step boundary from Step 1b through Step 7.
+// Every subtest must converge to OwnerGroupID == G2, OwnerActivated == true,
+// Migration == nil, zero data loss, and strictly monotonic versions.
+func TestLiveKVPartitionMoveCrashBetweenStepsMatrix(t *testing.T) {
+	type seedRecord struct {
+		key kvstore.Key
+		val []byte
+		ver uint64
+	}
+
+	setupCluster := func(t *testing.T, pmCfg PartitionMoveConfig) (
+		*kvTestCluster, *Controller, *Controller, *TransportPartitionMoveClient,
+		uint32, uint32, partition.PartitionID,
+	) {
+		t.Helper()
+		tc := newKVTestCluster(t, kvClusterOpts{
+			numNodes:           3,
+			numKVShards:        2,
+			rf:                 3,
+			useMemEngine:       false, // real disk-backed pebblepool-kv
+			useMemTransport:    false, // real loopback TCP
+			reportInterval:     50 * time.Millisecond,
+			clientMaxRetries:   40,
+			clientRetryBackoff: 15 * time.Millisecond,
+		})
+		t.Cleanup(tc.close)
+
+		// Clear unroutable "mem-leader" LeaderAddr so standalone MemCoordinator
+		// timeout_shrink commits directly during restarts.
+		tc.coord.mu.Lock()
+		tc.coord.leaderAddr = ""
+		tc.coord.mu.Unlock()
+
+		tbl := tc.coord.Table()
+		require.Len(t, tbl.KVShardIDs, 2)
+		g1, g2 := tbl.KVShardIDs[0], tbl.KVShardIDs[1]
+		partP := tbl.PartitionsForGroup(g1)[0].PartitionID
+
+		ctrlNode := tc.nodes[tc.nodeOrder[0]]
+		ctrl := NewController(tc.coord, ctrlNode.ControllerConfig(ControllerConfig{
+			Clock:               tc.clk,
+			NodeDeadAfter:       400 * time.Millisecond,
+			PartitionMoveConfig: pmCfg,
+		}))
+		electCfg := ctrlNode.ControllerConfig(ControllerConfig{
+			Clock:         tc.clk,
+			NodeDeadAfter: 400 * time.Millisecond,
+		})
+		electCfg.Transport = nil // drives failover/rejoin WITHOUT stepping partition moves!
+		electCtrl := NewController(tc.coord, electCfg)
+
+		waitForKVGroupsAlive(t, tc, ctrl, g1, g2)
+		moveClient := NewTransportPartitionMoveClient(tc.coord.Table, ctrlNode.transport)
+		return tc, ctrl, electCtrl, moveClient, g1, g2, partP
+	}
+
+	newFailoverController := func(t *testing.T, tc *kvTestCluster, preferNode string, pmCfg PartitionMoveConfig, g1, g2 uint32) *Controller {
+		t.Helper()
+		hostID := preferNode
+		if hostID == "" || tc.nodes[hostID] == nil {
+			for _, id := range tc.nodeOrder {
+				if tc.nodes[id] != nil {
+					hostID = id
+					break
+				}
+			}
+		}
+		require.NotEmpty(t, hostID)
+		ctrlNode := tc.nodes[hostID]
+		// Explicitly clear SnapResumeCache so controller failover starts with
+		// zero volatile state (pure CoordinatorRecover from durable CP Table).
+		pmCfg.SnapResumeCache = nil
+		ctrl2 := NewController(tc.coord, ctrlNode.ControllerConfig(ControllerConfig{
+			Clock:               tc.clk,
+			NodeDeadAfter:       400 * time.Millisecond,
+			PartitionMoveConfig: pmCfg,
+		}))
+		waitForKVGroupsAlive(t, tc, ctrl2, g1, g2)
+		return ctrl2
+	}
+
+	restartPrimaryAndWaitHealthy := func(
+		t *testing.T,
+		ctx context.Context,
+		tc *kvTestCluster,
+		electCtrl *Controller,
+		targetGroup uint32,
+		g1, g2 uint32,
+	) string {
+		t.Helper()
+		victim := tc.coord.Table().Shards[targetGroup].Primary
+		require.NotEmpty(t, victim)
+		tc.shutdownNodeForRestart(victim)
+		tc.startRestartedNode(victim)
+
+		kvClusterWaitUntil(t, 20*time.Second, fmt.Sprintf("restarted primary %s and groups %d/%d healthy", victim, g1, g2), func() bool {
+			for _, nid := range tc.nodeOrder {
+				if n := tc.nodes[nid]; n != nil {
+					_, _ = n.SendReport(ctx)
+				}
+			}
+			_ = electCtrl.Step(ctx)
+			cur := tc.coord.Table()
+			for _, gid := range []uint32{g1, g2} {
+				sr := cur.Shards[gid]
+				if sr.Primary == "" || sr.MinCommittedTerm < sr.Term || len(sr.InSync) != 3 || !slices.Contains(sr.InSync, victim) {
+					return false
+				}
+				pNode := tc.nodes[sr.Primary]
+				if pNode == nil || pNode.Replica(gid) == nil || !pNode.Replica(gid).IsOpen() {
+					return false
+				}
+				vNode := tc.nodes[victim]
+				if vNode == nil || vNode.KVGroup(gid) == nil || vNode.KVGroup(gid).NeedsCatchup() {
+					return false
+				}
+			}
+			return true
+		})
+		return victim
+	}
+
+	verifyConvergedAndIntact := func(
+		t *testing.T,
+		ctx context.Context,
+		tc *kvTestCluster,
+		partP partition.PartitionID,
+		g2 uint32,
+		seeded []seedRecord,
+		postKey kvstore.Key,
+	) {
+		t.Helper()
+		finalRow, ok := tc.coord.Table().Partition(partP)
+		require.True(t, ok)
+		require.Nil(t, finalRow.Migration)
+		require.Equal(t, g2, finalRow.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(2), finalRow.OwnershipEpoch)
+		require.True(t, finalRow.OwnerActivated)
+
+		_, err := tc.client.RefreshTable(ctx)
+		require.NoError(t, err)
+		var maxVer uint64
+		for i, s := range seeded {
+			gotMeta, gotVal, gErr := tc.client.KVGet(ctx, s.key)
+			require.NoError(t, gErr, "seeded key %d missing after crash recovery", i)
+			require.Equal(t, s.ver, gotMeta.Version, "seeded key %d version mismatch", i)
+			require.Equal(t, s.val, gotVal, "seeded key %d value mismatch", i)
+			if s.ver > maxVer {
+				maxVer = s.ver
+			}
+		}
+		mPost, err := tc.client.KVSet(ctx, kvstore.SetReq{
+			Key:   postKey,
+			Value: []byte("post-recovery-write"),
+			TTL:   time.Hour,
+		})
+		require.NoError(t, err)
+		require.Greater(t, mPost.Version, maxVer, "post-migration write version must strictly exceed pre-migration max version")
+	}
+
+	t.Run("PreFreeze_MidSnapshot_TargetPrimaryRestartAndControllerFailover", func(t *testing.T) {
+		ctx := context.Background()
+		pmCfg := PartitionMoveConfig{
+			SnapChunkBytes:        4 << 10, // force multiple chunks across 12 x 2 KiB keys
+			MaxSnapChunksPerStep:  1,       // yield cleanly after 1 chunk!
+			SnapSliceDuration:     5 * time.Second,
+			FreezeOnlyWhenZeroLag: true,
+		}
+		tc, ctrl, electCtrl, moveClient, g1, g2, partP := setupCluster(t, pmCfg)
+
+		keys := findKVKeysForPartition(t, tc.coord.Table(), partP, "midsnap", 13)
+		seeded := make([]seedRecord, 0, 12)
+		for i := range 12 {
+			val := bytes.Repeat([]byte{byte('a' + i)}, 2048)
+			m, err := tc.client.KVSet(ctx, kvstore.SetReq{Key: keys[i], Value: val, TTL: time.Hour})
+			require.NoError(t, err)
+			seeded = append(seeded, seedRecord{key: keys[i], val: val, ver: m.Version})
+		}
+
+		require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
+		// One step transfers exactly 1 chunk and yields mid-snapshot!
+		require.NoError(t, ctrl.Step(ctx))
+		row, _ := tc.coord.Table().Partition(partP)
+		require.NotNil(t, row.Migration)
+		require.False(t, row.Migration.FreezeSent)
+		st2, err := moveClient.PartitionStatus(ctx, g2, PartStatusReq{PartitionID: partP})
+		require.NoError(t, err)
+		require.False(t, st2.SnapInstalled, "must pause mid-snapshot before final chunk")
+
+		// Restart target G2 primary mid-snapshot AND fail over to a fresh Controller!
+		restartPrimaryAndWaitHealthy(t, ctx, tc, electCtrl, g2, g1, g2)
+		pmCfg.MaxSnapChunksPerStep = 32
+		ctrl2 := newFailoverController(t, tc, tc.nodeOrder[1], pmCfg, g1, g2)
+		drivePartitionMoveToIdle(t, ctx, tc, ctrl2, partP, g2, 2)
+		verifyConvergedAndIntact(t, ctx, tc, partP, g2, seeded, keys[12])
+	})
+
+	t.Run("PreFreeze_TailCatchup_ControllerFailover", func(t *testing.T) {
+		ctx := context.Background()
+		pmCfg := PartitionMoveConfig{
+			TailFetchBytes:        128, // small batch so Step 2 takes multiple rounds
+			FreezeOnlyWhenZeroLag: true,
+		}
+		tc, ctrl, _, moveClient, g1, g2, partP := setupCluster(t, pmCfg)
+
+		keys := findKVKeysForPartition(t, tc.coord.Table(), partP, "tailfo", 9)
+		seeded := make([]seedRecord, 0, 8)
+		for i := range 2 {
+			val := []byte(fmt.Sprintf("snap-val-%d", i))
+			m, err := tc.client.KVSet(ctx, kvstore.SetReq{Key: keys[i], Value: val, TTL: time.Hour})
+			require.NoError(t, err)
+			seeded = append(seeded, seedRecord{key: keys[i], val: val, ver: m.Version})
+		}
+
+		require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
+		// Step 1b: install snapshot at seq 2.
+		require.NoError(t, ctrl.Step(ctx))
+		st2, err := moveClient.PartitionStatus(ctx, g2, PartStatusReq{PartitionID: partP})
+		require.NoError(t, err)
+		require.True(t, st2.SnapInstalled)
+		snapSeq := st2.DurableSeq
+
+		// Append 6 tail writes on G1, then run one partial Step 2 tail catchup round.
+		for i := 2; i < 8; i++ {
+			val := bytes.Repeat([]byte{byte('k' + i)}, 96)
+			m, err := tc.client.KVSet(ctx, kvstore.SetReq{Key: keys[i], Value: val, TTL: time.Hour})
+			require.NoError(t, err)
+			seeded = append(seeded, seedRecord{key: keys[i], val: val, ver: m.Version})
+		}
+		require.NoError(t, ctrl.Step(ctx))
+		row, _ := tc.coord.Table().Partition(partP)
+		require.NotNil(t, row.Migration)
+		require.False(t, row.Migration.FreezeSent, "must pause mid-Step-2 tail catchup before FreezeSent")
+		st2Mid, err := moveClient.PartitionStatus(ctx, g2, PartStatusReq{PartitionID: partP})
+		require.NoError(t, err)
+		require.Greater(t, st2Mid.DurableSeq, snapSeq, "expected partial tail progress before controller failover")
+
+		// Fail over to a fresh Controller on another node and complete migration.
+		ctrl2 := newFailoverController(t, tc, tc.nodeOrder[1], PartitionMoveConfig{FreezeOnlyWhenZeroLag: true}, g1, g2)
+		drivePartitionMoveToIdle(t, ctx, tc, ctrl2, partP, g2, 2)
+		verifyConvergedAndIntact(t, ctx, tc, partP, g2, seeded, keys[8])
+	})
+
+	t.Run("PostFreeze_AfterMarkFreezeSent_ControllerFailover", func(t *testing.T) {
+		ctx := context.Background()
+		pmCfg := PartitionMoveConfig{FreezeOnlyWhenZeroLag: true}
+		tc, ctrl, _, moveClient, g1, g2, partP := setupCluster(t, pmCfg)
+
+		keys := findKVKeysForPartition(t, tc.coord.Table(), partP, "markfreeze", 3)
+		seeded := make([]seedRecord, 0, 2)
+		for i := range 2 {
+			val := []byte(fmt.Sprintf("mf-val-%d", i))
+			m, err := tc.client.KVSet(ctx, kvstore.SetReq{Key: keys[i], Value: val, TTL: time.Hour})
+			require.NoError(t, err)
+			seeded = append(seeded, seedRecord{key: keys[i], val: val, ver: m.Version})
+		}
+
+		require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
+		// Drive strictly until Step 3a MarkFreezeSent commits (BEFORE Step 3b FreezePartition).
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			require.NoError(t, ctrl.Step(ctx))
+			row, _ := tc.coord.Table().Partition(partP)
+			if row.Migration != nil && row.Migration.FreezeSent {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		row, _ := tc.coord.Table().Partition(partP)
+		require.NotNil(t, row.Migration)
+		require.True(t, row.Migration.FreezeSent)
+		st1, err := moveClient.PartitionStatus(ctx, g1, PartStatusReq{PartitionID: partP})
+		require.NoError(t, err)
+		require.False(t, st1.Frozen, "must pause strictly between Step 3a MarkFreezeSent and Step 3b FreezePartition")
+
+		ctrl2 := newFailoverController(t, tc, tc.nodeOrder[1], pmCfg, g1, g2)
+		drivePartitionMoveToIdle(t, ctx, tc, ctrl2, partP, g2, 2)
+		verifyConvergedAndIntact(t, ctx, tc, partP, g2, seeded, keys[2])
+	})
+
+	t.Run("PostFreeze_AfterFreezePartition_SourceAndTargetPrimaryRestart", func(t *testing.T) {
+		ctx := context.Background()
+		pmCfg := PartitionMoveConfig{FreezeOnlyWhenZeroLag: true}
+		tc, ctrl, electCtrl, moveClient, g1, g2, partP := setupCluster(t, pmCfg)
+
+		keys := findKVKeysForPartition(t, tc.coord.Table(), partP, "afterfreeze", 3)
+		seeded := make([]seedRecord, 0, 2)
+		for i := range 2 {
+			val := []byte(fmt.Sprintf("af-val-%d", i))
+			m, err := tc.client.KVSet(ctx, kvstore.SetReq{Key: keys[i], Value: val, TTL: time.Hour})
+			require.NoError(t, err)
+			seeded = append(seeded, seedRecord{key: keys[i], val: val, ver: m.Version})
+		}
+
+		require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
+		// Drive until Step 3b durable FreezePartition commits on G1 (before Step 5 PublishOwner).
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			require.NoError(t, ctrl.Step(ctx))
+			row, _ := tc.coord.Table().Partition(partP)
+			require.Equal(t, g1, row.OwnerGroupID)
+			if row.Migration != nil && row.Migration.FreezeSent {
+				st1, stErr := moveClient.PartitionStatus(ctx, g1, PartStatusReq{PartitionID: partP})
+				if stErr == nil && st1.Err.OK() && st1.Frozen {
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		st1Before, err := moveClient.PartitionStatus(ctx, g1, PartStatusReq{PartitionID: partP})
+		require.NoError(t, err)
+		require.True(t, st1Before.Frozen)
+
+		// Restart BOTH source G1 primary AND target G2 primary sequentially, plus fail over Controller!
+		restartPrimaryAndWaitHealthy(t, ctx, tc, electCtrl, g1, g1, g2)
+		restartPrimaryAndWaitHealthy(t, ctx, tc, electCtrl, g2, g1, g2)
+
+		// Verify durable freeze survived G1 primary restart.
+		freshMoveClient := NewTransportPartitionMoveClient(tc.coord.Table, tc.nodes[tc.nodeOrder[1]].transport)
+		st1After, err := freshMoveClient.PartitionStatus(ctx, g1, PartStatusReq{PartitionID: partP})
+		require.NoError(t, err)
+		require.True(t, st1After.Frozen, "durable freeze must survive source primary restart")
+		require.Equal(t, st1Before.FrozenAtSeq, st1After.FrozenAtSeq)
+
+		ctrl2 := newFailoverController(t, tc, tc.nodeOrder[1], pmCfg, g1, g2)
+		drivePartitionMoveToIdle(t, ctx, tc, ctrl2, partP, g2, 2)
+		verifyConvergedAndIntact(t, ctx, tc, partP, g2, seeded, keys[2])
+	})
+
+	t.Run("PostFreeze_AfterPublishOwner_ControllerFailover", func(t *testing.T) {
+		ctx := context.Background()
+		pmCfg := PartitionMoveConfig{FreezeOnlyWhenZeroLag: true}
+		tc, ctrl, _, _, g1, g2, partP := setupCluster(t, pmCfg)
+
+		keys := findKVKeysForPartition(t, tc.coord.Table(), partP, "afterpub", 3)
+		seeded := make([]seedRecord, 0, 2)
+		for i := range 2 {
+			val := []byte(fmt.Sprintf("pub-val-%d", i))
+			m, err := tc.client.KVSet(ctx, kvstore.SetReq{Key: keys[i], Value: val, TTL: time.Hour})
+			require.NoError(t, err)
+			seeded = append(seeded, seedRecord{key: keys[i], val: val, ver: m.Version})
+		}
+
+		require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			require.NoError(t, ctrl.Step(ctx))
+			row, _ := tc.coord.Table().Partition(partP)
+			if row.OwnerGroupID == g2 && !row.OwnerActivated {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		row, _ := tc.coord.Table().Partition(partP)
+		require.Equal(t, g2, row.OwnerGroupID)
+		require.False(t, row.OwnerActivated)
+
+		ctrl2 := newFailoverController(t, tc, tc.nodeOrder[1], pmCfg, g1, g2)
+		drivePartitionMoveToIdle(t, ctx, tc, ctrl2, partP, g2, 2)
+		verifyConvergedAndIntact(t, ctx, tc, partP, g2, seeded, keys[2])
+	})
+
+	t.Run("PostFreeze_AfterActivateBeforeAckActivated_ControllerFailoverAndTargetPrimaryRestart", func(t *testing.T) {
+		ctx := context.Background()
+		pmCfg := PartitionMoveConfig{FreezeOnlyWhenZeroLag: true}
+		tc, ctrl, electCtrl, moveClient, g1, g2, partP := setupCluster(t, pmCfg)
+
+		keys := findKVKeysForPartition(t, tc.coord.Table(), partP, "afteract", 3)
+		seeded := make([]seedRecord, 0, 2)
+		for i := range 2 {
+			val := []byte(fmt.Sprintf("act-val-%d", i))
+			m, err := tc.client.KVSet(ctx, kvstore.SetReq{Key: keys[i], Value: val, TTL: time.Hour})
+			require.NoError(t, err)
+			seeded = append(seeded, seedRecord{key: keys[i], val: val, ver: m.Version})
+		}
+
+		require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			require.NoError(t, ctrl.Step(ctx))
+			row, _ := tc.coord.Table().Partition(partP)
+			if row.OwnerGroupID == g2 && !row.OwnerActivated {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		pubTbl := tc.coord.Table()
+		pubRow, _ := pubTbl.Partition(partP)
+		require.Equal(t, g2, pubRow.OwnerGroupID)
+		require.False(t, pubRow.OwnerActivated)
+		waitForNodesReconciledVersion(t, tc, pubTbl.Version)
+
+		// Run Step 6a ActivatePartition directly, stopping strictly BEFORE Step 6b AckActivated!
+		actResp, err := moveClient.ActivatePartition(ctx, g2, PartActivateReq{
+			GroupID:     g2,
+			PartitionID: partP,
+			Epoch:       2,
+			ExpectedSeq: pubRow.Migration.FrozenAtSeq,
+			TargetGen:   pubRow.Migration.TargetGen,
+		})
+		require.NoError(t, err)
+		require.NoError(t, actResp.Err.Err())
+		require.True(t, actResp.Activated)
+
+		// Restart target G2 primary AND fail over Controller before AckActivated!
+		restartPrimaryAndWaitHealthy(t, ctx, tc, electCtrl, g2, g1, g2)
+		pausedRow, _ := tc.coord.Table().Partition(partP)
+		require.Equal(t, g2, pausedRow.OwnerGroupID)
+		require.False(t, pausedRow.OwnerActivated)
+
+		ctrl2 := newFailoverController(t, tc, tc.nodeOrder[1], pmCfg, g1, g2)
+		drivePartitionMoveToIdle(t, ctx, tc, ctrl2, partP, g2, 2)
+		verifyConvergedAndIntact(t, ctx, tc, partP, g2, seeded, keys[2])
+	})
+
+	t.Run("PostFreeze_AfterAckActivatedBeforeCompleteMigration_SourcePrimaryRestartAndControllerFailover", func(t *testing.T) {
+		ctx := context.Background()
+		pmCfg := PartitionMoveConfig{FreezeOnlyWhenZeroLag: true}
+		tc, ctrl, electCtrl, _, g1, g2, partP := setupCluster(t, pmCfg)
+
+		keys := findKVKeysForPartition(t, tc.coord.Table(), partP, "afterack", 3)
+		seeded := make([]seedRecord, 0, 2)
+		for i := range 2 {
+			val := []byte(fmt.Sprintf("ack-val-%d", i))
+			m, err := tc.client.KVSet(ctx, kvstore.SetReq{Key: keys[i], Value: val, TTL: time.Hour})
+			require.NoError(t, err)
+			seeded = append(seeded, seedRecord{key: keys[i], val: val, ver: m.Version})
+		}
+
+		require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
+		// Drive strictly until Step 6b OwnerActivated == true (BEFORE Step 7 CompleteMigration).
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			require.NoError(t, ctrl.Step(ctx))
+			row, _ := tc.coord.Table().Partition(partP)
+			if row.OwnerGroupID == g2 && row.OwnerActivated && row.Migration != nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		row, _ := tc.coord.Table().Partition(partP)
+		require.Equal(t, g2, row.OwnerGroupID)
+		require.True(t, row.OwnerActivated)
+		require.NotNil(t, row.Migration, "must pause between Step 6b AckActivated and Step 7 CompleteMigration")
+
+		// Restart former source G1 primary AND fail over Controller before Step 7 reclaim!
+		restartPrimaryAndWaitHealthy(t, ctx, tc, electCtrl, g1, g1, g2)
+		ctrl2 := newFailoverController(t, tc, tc.nodeOrder[1], pmCfg, g1, g2)
+		drivePartitionMoveToIdle(t, ctx, tc, ctrl2, partP, g2, 2)
+		verifyConvergedAndIntact(t, ctx, tc, partP, g2, seeded, keys[2])
+	})
+}
+
+type partSnapAuditRPCTransport struct {
+	inner RPCTransport
+
+	snapReadZeroCalls   atomic.Int32
+	installAbortedCalls atomic.Int32
+	installNonZeroCalls atomic.Int32
+}
+
+func (t *partSnapAuditRPCTransport) Call(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	return t.inner.Call(ctx, addr, msgID, payload)
+}
+
+func (t *partSnapAuditRPCTransport) CallBulk(ctx context.Context, addr string, msgID uint8, payload []byte) (uint8, []byte, error) {
+	if msgID == MsgPartSnapReadReq {
+		if req, err := DecodePartSnapReadReq(payload); err == nil && req.SnapID == 0 {
+			t.snapReadZeroCalls.Add(1)
+		}
+	}
+	var isNonZeroInstall bool
+	if msgID == MsgPartSnapInstallReq {
+		if req, err := DecodePartSnapInstallReq(payload); err == nil && req.ChunkIndex > 0 {
+			isNonZeroInstall = true
+			t.installNonZeroCalls.Add(1)
+		}
+	}
+	respID, respBytes, err := t.inner.CallBulk(ctx, addr, msgID, payload)
+	if err == nil && isNonZeroInstall && respID == MsgPartSnapInstallResp {
+		if resp, decErr := DecodePartSnapInstallResp(respBytes); decErr == nil && errors.Is(resp.Err.Err(), ErrCatchupAborted) {
+			t.installAbortedCalls.Add(1)
+		}
+	}
+	return respID, respBytes, err
+}
+
+// TestLiveKVPartitionMoveResumableSnapshotStagingEvictionRecovery is the P0 E2E
+// regression test for PartSnapInstallReq.ChunkIndex fail-closed protection:
+//   - Starts a multi-chunk migration on a real RF3 disk-backed pebblepool-kv TCP
+//     cluster with SnapResumeCache enabled and MaxSnapChunksPerStep=1.
+//   - Lets chunk 0 install on G2 primary + RF3 followers and yield with a cached
+//     resume cursor (nextChunkIndex == 1).
+//   - Evicts G2 primary's OR an RF3 follower's volatile staging buffer WITHOUT
+//     changing group topology so the SAME Controller resumes at ChunkIndex == 1.
+//   - Asserts target fails closed with ErrCatchupAborted (NEVER committing a
+//     truncated snapshot missing chunk 0!), the controller evicts its cache entry
+//     and restarts cleanly from SnapID == 0 / ChunkIndex == 0, completes all 7
+//     steps, and 100% of pre-migration keys (including chunk 0 keys!) survive.
+func TestLiveKVPartitionMoveResumableSnapshotStagingEvictionRecovery(t *testing.T) {
+	for _, evictRole := range []string{"target_primary_buffer_evicted", "target_follower_buffer_evicted"} {
+		t.Run(evictRole, func(t *testing.T) {
+			ctx := context.Background()
+			tc := newKVTestCluster(t, kvClusterOpts{
+				numNodes:           3,
+				numKVShards:        2,
+				rf:                 3,
+				useMemEngine:       false, // real disk-backed pebblepool-kv
+				useMemTransport:    false, // real loopback TCP
+				clientMaxRetries:   40,
+				clientRetryBackoff: 15 * time.Millisecond,
+			})
+			defer tc.close()
+
+			tbl := tc.coord.Table()
+			require.Len(t, tbl.KVShardIDs, 2)
+			g1, g2 := tbl.KVShardIDs[0], tbl.KVShardIDs[1]
+			partP := tbl.PartitionsForGroup(g1)[0].PartitionID
+
+			// Seed 12 x 2 KiB keys so snapshot spans >= 6 chunks at SnapChunkBytes=4 KiB.
+			type seededKV struct {
+				key kvstore.Key
+				val []byte
+				ver uint64
+			}
+			keys := findKVKeysForPartition(t, tbl, partP, "evict", 13)
+			seeded := make([]seededKV, 0, 12)
+			for i := range 12 {
+				val := bytes.Repeat([]byte{byte('A' + i)}, 2048)
+				m, err := tc.client.KVSet(ctx, kvstore.SetReq{Key: keys[i], Value: val, TTL: time.Hour})
+				require.NoError(t, err)
+				seeded = append(seeded, seededKV{key: keys[i], val: val, ver: m.Version})
+			}
+
+			ctrlNode := tc.nodes[tc.nodeOrder[0]]
+			spyTr := &partSnapAuditRPCTransport{inner: ctrlNode.transport}
+			ctrlCfg := ctrlNode.ControllerConfig(ControllerConfig{
+				Clock: tc.clk,
+				PartitionMoveConfig: PartitionMoveConfig{
+					SnapChunkBytes:        4 << 10,
+					MaxSnapChunksPerStep:  1, // yield after every single chunk!
+					SnapSliceDuration:     5 * time.Second,
+					FreezeOnlyWhenZeroLag: true,
+				},
+			})
+			ctrlCfg.Transport = spyTr
+			ctrl := NewController(tc.coord, ctrlCfg)
+			waitForKVGroupsAlive(t, tc, ctrl, g1, g2)
+
+			require.NoError(t, ctrl.StartPartitionMove(ctx, partP, g2))
+
+			// Tick 1: installs chunk 0 on G2 primary + followers, saves resume cursor
+			// (nextChunkIndex == 1), and yields cleanly.
+			require.NoError(t, ctrl.Step(ctx))
+			require.Equal(t, int32(1), spyTr.snapReadZeroCalls.Load(), "tick 1 must open SnapID == 0 once")
+			require.Equal(t, 1, ctrl.partMover.cfg.SnapResumeCache.Len(), "tick 1 must cache resume cursor")
+
+			// Evict volatile staging buffer on either G2 primary or an RF3 G2 follower
+			// while keeping group topology unchanged so SAME Controller sends ChunkIndex == 1!
+			sr2 := tc.coord.Table().Shards[g2]
+			var victimNodeID string
+			if evictRole == "target_primary_buffer_evicted" {
+				victimNodeID = sr2.Primary
+			} else {
+				for _, nid := range sr2.InSync {
+					if nid != sr2.Primary {
+						victimNodeID = nid
+						break
+					}
+				}
+			}
+			require.NotEmpty(t, victimNodeID)
+			tc.nodes[victimNodeID].KVGroup(g2).closeAllMigrationSessions()
+
+			// Tick 2 on the SAME controller: resumes at ChunkIndex == 1 -> target/follower
+			// fails closed with ErrCatchupAborted -> controller evicts cache and restarts
+			// cleanly from SnapID == 0 / ChunkIndex == 0!
+			require.NoError(t, ctrl.Step(ctx))
+			require.GreaterOrEqual(t, spyTr.installNonZeroCalls.Load(), int32(1),
+				"controller must have attempted resuming with ChunkIndex == 1")
+			require.Equal(t, int32(1), spyTr.installAbortedCalls.Load(),
+				"evicted target/follower MUST fail closed with ErrCatchupAborted on ChunkIndex == 1")
+			require.Equal(t, int32(2), spyTr.snapReadZeroCalls.Load(),
+				"controller MUST evict resume cache and restart from SnapID == 0 after ErrCatchupAborted")
+
+			// Drive remaining chunks and Steps 2..7 to idle on the SAME controller.
+			drivePartitionMoveToIdle(t, ctx, tc, ctrl, partP, g2, 2)
+			require.Equal(t, 0, ctrl.partMover.cfg.SnapResumeCache.Len())
+
+			finalTbl := tc.coord.Table()
+			finalRow, ok := finalTbl.Partition(partP)
+			require.True(t, ok)
+			require.Nil(t, finalRow.Migration)
+			require.Equal(t, g2, finalRow.OwnerGroupID)
+			require.Equal(t, partition.OwnershipEpoch(2), finalRow.OwnershipEpoch)
+			require.True(t, finalRow.OwnerActivated)
+			require.Len(t, finalTbl.Shards[g2].InSync, 3)
+
+			// 100% of ALL 12 pre-migration keys (including chunk 0 keys!) MUST survive!
+			_, err := tc.client.RefreshTable(ctx)
+			require.NoError(t, err)
+			var maxVer uint64
+			for i, s := range seeded {
+				gotMeta, gotVal, gErr := tc.client.KVGet(ctx, s.key)
+				require.NoError(t, gErr, "key %d lost after staging buffer eviction recovery", i)
+				require.Equal(t, s.ver, gotMeta.Version, "key %d version mismatch", i)
+				require.Equal(t, s.val, gotVal, "key %d value mismatch", i)
+				if s.ver > maxVer {
+					maxVer = s.ver
+				}
+			}
+
+			// Verify post-migration writes continue monotonically.
+			mPost, err := tc.client.KVSet(ctx, kvstore.SetReq{
+				Key:   keys[12],
+				Value: []byte("post-eviction-recovery"),
+				TTL:   time.Hour,
+			})
+			require.NoError(t, err)
+			require.Greater(t, mPost.Version, maxVer)
+		})
 	}
 }

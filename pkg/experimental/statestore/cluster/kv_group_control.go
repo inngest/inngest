@@ -527,8 +527,9 @@ type partSnapCompletedRecord struct {
 	targetGen   uint64
 	incarnation uint64
 	digest      uint64
-	lastChunk   partSnapChunkMeta
-	lastAccess  time.Duration
+	lastChunk       partSnapChunkMeta
+	finalChunkIndex uint64
+	lastAccess      time.Duration
 }
 
 // partSnapInstallBuffer streams incoming snapshot chunks directly into an
@@ -536,14 +537,16 @@ type partSnapCompletedRecord struct {
 // importer/memImporter are immutable after construction so Abort() is always
 // thread-safe and race-free without mutating pointer fields.
 type partSnapInstallBuffer struct {
-	epoch       partition.OwnershipEpoch
-	targetGen   uint64
-	lastAccess  time.Duration
-	inUse       bool
-	importer    *pebblepool.PartitionImporter
-	memImporter *pebblepool.MemPartitionImporter
-	digest      partSnapDigestState
-	lastKey     []byte
+	epoch          partition.OwnershipEpoch
+	targetGen      uint64
+	nextChunkIndex uint64
+	chunkIndexed   bool
+	lastAccess     time.Duration
+	inUse          bool
+	importer       *pebblepool.PartitionImporter
+	memImporter    *pebblepool.MemPartitionImporter
+	digest         partSnapDigestState
+	lastKey        []byte
 
 	// O(1) RAM idempotent retry tracking for the most recent non-empty chunk.
 	hasLastChunk      bool
@@ -583,6 +586,35 @@ func (buf *partSnapInstallBuffer) matchesLastChunk(entries []PartSnapEntry) bool
 		return false
 	}
 	return buf.lastChunkHash == computePartSnapChunkDigest(entries)
+}
+
+func (buf *partSnapInstallBuffer) matchesLastChunkStrict(entries []PartSnapEntry) bool {
+	if len(entries) == 0 {
+		return !buf.hasLastChunk
+	}
+	return buf.matchesLastChunk(entries)
+}
+
+// checkChunkIndex enforces contiguous zero-based chunk ordering on an active
+// staging buffer, rejecting gaps or out-of-order chunks with ErrCatchupAborted
+// while allowing idempotent duplicate retries of the immediately preceding chunk.
+func (buf *partSnapInstallBuffer) checkChunkIndex(req PartSnapInstallReq) (isDuplicate bool, err error) {
+	if !buf.chunkIndexed && req.ChunkIndex == 0 {
+		if buf.nextChunkIndex == 1 && buf.matchesLastChunkStrict(req.Entries) {
+			return true, nil
+		}
+		return false, nil
+	}
+	if req.ChunkIndex == buf.nextChunkIndex {
+		return false, nil
+	}
+	if buf.nextChunkIndex > 0 && req.ChunkIndex == buf.nextChunkIndex-1 {
+		if buf.matchesLastChunkStrict(req.Entries) {
+			return true, nil
+		}
+		return false, fmt.Errorf("%w: snapshot chunk %d retry payload mismatch", ErrCatchupAborted, req.ChunkIndex)
+	}
+	return false, fmt.Errorf("%w: out-of-order snapshot chunk %d (want %d)", ErrCatchupAborted, req.ChunkIndex, buf.nextChunkIndex)
 }
 
 func (g *KVGroup) clearPartSnapInstallsForPartitionLocked(partID partition.PartitionID) []*partSnapInstallBuffer {
@@ -1210,25 +1242,37 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 			if comp.epoch == req.ExpectedEpoch &&
 				comp.snapSeq == req.SnapSeq &&
 				(req.TargetGen == 0 || comp.targetGen == 0 || comp.targetGen == req.TargetGen) &&
+				(comp.finalChunkIndex == 0 || req.ChunkIndex == comp.finalChunkIndex) &&
 				comp.lastChunk.matches(req.Entries) {
 				preCompleted = comp
 				hasPreCompleted = true
 			}
 		}
 	}
-	if preErr == nil && !hasPreCompleted && (req.TargetGen == 0 || req.TargetGen <= curGen) {
-		if buf := g.partSnapInstalls[key]; buf != nil {
+	if preErr == nil && !hasPreCompleted {
+		if req.TargetGen > curGen {
+			// Higher TargetGen resets staging state so the new stream must begin at ChunkIndex == 0.
+			if req.ChunkIndex > 0 {
+				preErr = fmt.Errorf("%w: non-zero snapshot chunk %d without staging buffer", ErrCatchupAborted, req.ChunkIndex)
+			}
+		} else if buf := g.partSnapInstalls[key]; buf != nil {
 			if buf.epoch != req.ExpectedEpoch || (req.TargetGen > 0 && buf.targetGen != 0 && buf.targetGen != req.TargetGen) {
 				delete(g.partSnapInstalls, key)
 				preAborted = append(preAborted, buf)
 				preErr = ErrPartStaleEpoch
-			} else if len(req.Entries) > 0 && len(buf.lastKey) > 0 && bytes.Compare(buf.lastKey, req.Entries[0].Key) >= 0 {
+			} else if isDup, idxErr := buf.checkChunkIndex(req); idxErr != nil {
+				delete(g.partSnapInstalls, key)
+				preAborted = append(preAborted, buf)
+				preErr = idxErr
+			} else if !isDup && len(req.Entries) > 0 && len(buf.lastKey) > 0 && bytes.Compare(buf.lastKey, req.Entries[0].Key) >= 0 {
 				if !buf.matchesLastChunk(req.Entries) {
 					delete(g.partSnapInstalls, key)
 					preAborted = append(preAborted, buf)
 					preErr = pebblepool.ErrUnsortedKeys
 				}
 			}
+		} else if req.ChunkIndex > 0 {
+			preErr = fmt.Errorf("%w: non-zero snapshot chunk %d without staging buffer", ErrCatchupAborted, req.ChunkIndex)
 		}
 	}
 	g.partMigMu.Unlock()
@@ -1295,6 +1339,7 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 		buf               *partSnapInstallBuffer
 		toAbort           []*partSnapInstallBuffer
 		lookupErr         error
+		isDuplicateChunk  bool
 		lastChunkMeta     = makePartSnapChunkMeta(req.Entries)
 	)
 	g.partMigMu.Lock()
@@ -1310,10 +1355,14 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 		if req.TargetGen < curGen {
 			lookupErr = ErrPartStaleEpoch
 		} else if req.TargetGen > curGen {
-			toAbort = append(toAbort, g.clearPartSnapInstallsForPartitionLocked(req.PartitionID)...)
-			g.partStagingGen[req.PartitionID] = req.TargetGen
-			curGen = req.TargetGen
-			updateExistingGen = true
+			if req.ChunkIndex > 0 {
+				lookupErr = fmt.Errorf("%w: non-zero snapshot chunk %d without staging buffer", ErrCatchupAborted, req.ChunkIndex)
+			} else {
+				toAbort = append(toAbort, g.clearPartSnapInstallsForPartitionLocked(req.PartitionID)...)
+				g.partStagingGen[req.PartitionID] = req.TargetGen
+				curGen = req.TargetGen
+				updateExistingGen = true
+			}
 		}
 	}
 	if lookupErr == nil {
@@ -1324,7 +1373,13 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 				toAbort = append(toAbort, buf)
 				buf = nil
 				lookupErr = ErrPartStaleEpoch
+			} else if isDup, idxErr := buf.checkChunkIndex(req); idxErr != nil {
+				delete(g.partSnapInstalls, key)
+				toAbort = append(toAbort, buf)
+				buf = nil
+				lookupErr = idxErr
 			} else {
+				isDuplicateChunk = isDup
 				if req.TargetGen > buf.targetGen {
 					buf.targetGen = req.TargetGen
 				}
@@ -1332,8 +1387,12 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 				buf.inUse = true
 				effGen = max(curGen, max(req.TargetGen, buf.targetGen))
 			}
+		} else if req.ChunkIndex > 0 {
+			// Fail closed: staging buffer was evicted or never opened at ChunkIndex == 0.
+			// Never silently open a fresh empty importer for a non-zero chunk.
+			lookupErr = fmt.Errorf("%w: non-zero snapshot chunk %d without staging buffer", ErrCatchupAborted, req.ChunkIndex)
 		} else {
-			// Starting a fresh SnapID for this partition supersedes any older
+			// Starting a fresh SnapID at ChunkIndex == 0 supersedes any older
 			// abandoned incomplete install buffer for the same partition.
 			toAbort = append(toAbort, g.detachOtherPartSnapInstallsForPartitionLocked(req.PartitionID, req.SnapID)...)
 			effGen = max(curGen, req.TargetGen)
@@ -1431,8 +1490,7 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 		g.partMigMu.Unlock()
 	}()
 
-	isDuplicateChunk := false
-	if len(req.Entries) > 0 && len(buf.lastKey) > 0 && bytes.Compare(buf.lastKey, req.Entries[0].Key) >= 0 {
+	if !isDuplicateChunk && len(req.Entries) > 0 && len(buf.lastKey) > 0 && bytes.Compare(buf.lastKey, req.Entries[0].Key) >= 0 {
 		if buf.matchesLastChunk(req.Entries) {
 			isDuplicateChunk = true
 		} else {
@@ -1443,31 +1501,43 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 
 	// Stream entries directly into the on-disk SST importer outside partMigMu
 	// while still serialized per-partition by migMu.
-	if !isDuplicateChunk && len(req.Entries) > 0 {
-		mutatingBuf = true
-		for _, ent := range req.Entries {
-			var addErr error
-			if buf.importer != nil {
-				addErr = buf.importer.Add(ent.Key, ent.Value)
-			} else if buf.memImporter != nil {
-				addErr = buf.memImporter.Add(ent.Key, ent.Value)
-			} else {
-				addErr = engine.ErrEngineClosed
+	if !isDuplicateChunk {
+		if len(req.Entries) > 0 {
+			mutatingBuf = true
+			for _, ent := range req.Entries {
+				var addErr error
+				if buf.importer != nil {
+					addErr = buf.importer.Add(ent.Key, ent.Value)
+				} else if buf.memImporter != nil {
+					addErr = buf.memImporter.Add(ent.Key, ent.Value)
+				} else {
+					addErr = engine.ErrEngineClosed
+				}
+				if addErr != nil {
+					mutatingBuf = false
+					detachAndAbortBuf()
+					return PartSnapInstallResp{}, mapKVShardErr(addErr)
+				}
+				buf.digest.add(ent.Key, ent.Value)
 			}
-			if addErr != nil {
-				mutatingBuf = false
-				detachAndAbortBuf()
-				return PartSnapInstallResp{}, mapKVShardErr(addErr)
-			}
-			buf.digest.add(ent.Key, ent.Value)
+			buf.lastKey = bytes.Clone(req.Entries[len(req.Entries)-1].Key)
+			buf.hasLastChunk = true
+			buf.lastChunkFirstKey = bytes.Clone(req.Entries[0].Key)
+			buf.lastChunkLastKey = buf.lastKey
+			buf.lastChunkCount = uint64(len(req.Entries))
+			buf.lastChunkHash = lastChunkMeta.digest
+			mutatingBuf = false
+		} else {
+			buf.hasLastChunk = false
+			buf.lastChunkFirstKey = nil
+			buf.lastChunkLastKey = nil
+			buf.lastChunkCount = 0
+			buf.lastChunkHash = 0
 		}
-		buf.lastKey = bytes.Clone(req.Entries[len(req.Entries)-1].Key)
-		buf.hasLastChunk = true
-		buf.lastChunkFirstKey = bytes.Clone(req.Entries[0].Key)
-		buf.lastChunkLastKey = buf.lastKey
-		buf.lastChunkCount = uint64(len(req.Entries))
-		buf.lastChunkHash = lastChunkMeta.digest
-		mutatingBuf = false
+		if req.ChunkIndex > 0 {
+			buf.chunkIndexed = true
+		}
+		buf.nextChunkIndex++
 	}
 
 	if !req.Final {
@@ -1596,13 +1666,14 @@ func (g *KVGroup) installOrStagePartitionSnapshotChunk(
 		g.partSnapCompleted = make(map[partSnapInstallKey]partSnapCompletedRecord)
 	}
 	g.partSnapCompleted[key] = partSnapCompletedRecord{
-		epoch:       req.ExpectedEpoch,
-		snapSeq:     req.SnapSeq,
-		targetGen:   effGen,
-		incarnation: stats.Incarnation,
-		digest:      snapDigest,
-		lastChunk:   lastChunkMeta,
-		lastAccess:  g.clock.MonoNow(),
+		epoch:           req.ExpectedEpoch,
+		snapSeq:         req.SnapSeq,
+		targetGen:       effGen,
+		incarnation:     stats.Incarnation,
+		digest:          snapDigest,
+		lastChunk:       lastChunkMeta,
+		finalChunkIndex: req.ChunkIndex,
+		lastAccess:      g.clock.MonoNow(),
 	}
 	g.partMigMu.Unlock()
 	mutatingBuf = false

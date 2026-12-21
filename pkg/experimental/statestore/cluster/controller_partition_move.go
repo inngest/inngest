@@ -2,11 +2,15 @@ package cluster
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
@@ -38,7 +42,168 @@ const (
 	// catchup rounds before breaking out to FreezeSent when within
 	// defaultMaxPreFreezeForceFreezeLag.
 	preFreezeStallThreshold = 3
+
+	// DefaultPartSnapSliceDuration is the default per-tick wall-clock slice
+	// budget for streaming snapshot chunks of one partition when
+	// SnapResumeCache is enabled.
+	DefaultPartSnapSliceDuration = 500 * time.Millisecond
+	// DefaultPartMaxSnapChunksPerStep is the default maximum number of snapshot
+	// chunks transferred for one partition in a single step when
+	// SnapResumeCache is enabled.
+	DefaultPartMaxSnapChunksPerStep = 32
 )
+
+var errSnapSliceYield = errors.New("cluster: snapshot transfer yielded per-tick slice budget")
+
+type partSnapResumeKey struct {
+	partID    partition.PartitionID
+	epoch     partition.OwnershipEpoch
+	targetGen uint64
+}
+
+type partSnapResumeEntry struct {
+	srcGroupID     uint32
+	targetGroupID  uint32
+	srcTopo        string
+	targetTopo     string
+	snapID         uint64
+	snapSeq        partition.PartitionSeq
+	cursor         []byte
+	nextChunkIndex uint64
+}
+
+// PartSnapResumeCache holds volatile per-migration snapshot transfer cursors
+// across controller ticks so large multi-chunk snapshots advance monotonically
+// without restarting from chunk 0 on every tick. Because this cache is strictly
+// an optimization (never authoritative), controller failover, source/target
+// topology changes, or source session expiry cleanly fall back to SnapID == 0.
+type PartSnapResumeCache struct {
+	mu      sync.Mutex
+	entries map[partSnapResumeKey]partSnapResumeEntry
+}
+
+// NewPartSnapResumeCache constructs an empty volatile snapshot resume cache.
+func NewPartSnapResumeCache() *PartSnapResumeCache {
+	return &PartSnapResumeCache{
+		entries: make(map[partSnapResumeKey]partSnapResumeEntry),
+	}
+}
+
+func (c *PartSnapResumeCache) get(
+	key partSnapResumeKey,
+	srcGroupID, targetGroupID uint32,
+	srcTopo, targetTopo string,
+) (partSnapResumeEntry, bool) {
+	if c == nil {
+		return partSnapResumeEntry{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries[key]
+	if !ok {
+		return partSnapResumeEntry{}, false
+	}
+	if ent.snapID == 0 ||
+		ent.srcGroupID != srcGroupID ||
+		ent.targetGroupID != targetGroupID ||
+		ent.srcTopo != srcTopo ||
+		ent.targetTopo != targetTopo {
+		delete(c.entries, key)
+		return partSnapResumeEntry{}, false
+	}
+	ent.cursor = bytes.Clone(ent.cursor)
+	return ent, true
+}
+
+func (c *PartSnapResumeCache) put(key partSnapResumeKey, ent partSnapResumeEntry) {
+	if c == nil {
+		return
+	}
+	ent.cursor = bytes.Clone(ent.cursor)
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[partSnapResumeKey]partSnapResumeEntry)
+	}
+	c.entries[key] = ent
+	c.mu.Unlock()
+}
+
+func (c *PartSnapResumeCache) delete(key partSnapResumeKey) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.entries, key)
+	c.mu.Unlock()
+}
+
+func (c *PartSnapResumeCache) prune(tbl *Table) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) == 0 {
+		return
+	}
+	if tbl == nil || len(tbl.Partitions) == 0 {
+		clear(c.entries)
+		return
+	}
+	for k, ent := range c.entries {
+		row, ok := tbl.Partition(k.partID)
+		if !ok ||
+			row.Migration == nil ||
+			row.Migration.Aborting ||
+			row.OwnerGroupID != row.Migration.SrcGroupID ||
+			row.OwnershipEpoch != k.epoch ||
+			row.Migration.TargetGen != k.targetGen ||
+			row.Migration.SrcGroupID != ent.srcGroupID ||
+			row.Migration.TargetGroupID != ent.targetGroupID {
+			delete(c.entries, k)
+		}
+	}
+}
+
+// Len returns the number of cached snapshot resume entries.
+func (c *PartSnapResumeCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
+// groupTopologyFingerprint captures a group's current term, epoch, primary boot
+// identity, and InSync member boot identities so a primary failover or member
+// restart automatically invalidates any volatile snapshot resume cursor (whose
+// in-memory staging buffer on target or read session on source may have been
+// dropped across restart).
+func groupTopologyFingerprint(tbl *Table, groupID uint32) string {
+	if tbl == nil {
+		return ""
+	}
+	sr, ok := tbl.Shard(groupID)
+	if !ok {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d:%d:%s:%s", sr.Term, sr.Epoch, sr.Primary, sr.PrimaryBootID)
+	if len(sr.InSync) > 0 {
+		peers := slices.Clone(sr.InSync)
+		slices.Sort(peers)
+		for _, pid := range peers {
+			bootID := ""
+			if nr, exists := tbl.Nodes[pid]; exists {
+				bootID = nr.BootID
+			}
+			fmt.Fprintf(&b, "|%s=%s", pid, bootID)
+		}
+	}
+	return b.String()
+}
 
 // PartitionMoveTransport abstracts inter-group partition migration RPCs so the
 // 7-step controller orchestrator is decoupled from raw TCP framing and testable
@@ -81,7 +246,18 @@ type PartitionMoveConfig struct {
 	// CmdPartitionAbortMigration (abort + unfreeze + fresh restart) unless a
 	// replacement group already holds a warm snapshot at OwnershipEpoch.
 	AllowFrozenRetarget bool
-	Logger              *slog.Logger
+	// SnapResumeCache, when non-nil, enables volatile resumable chunked
+	// snapshot transfers across controller ticks and bounds per-tick snapshot
+	// work by SnapSliceDuration / MaxSnapChunksPerStep. When nil, snapshot
+	// transfer runs synchronously to completion in a single step.
+	SnapResumeCache *PartSnapResumeCache
+	// SnapSliceDuration bounds wall-clock time spent streaming snapshot chunks
+	// for one partition in a single step when SnapResumeCache != nil.
+	SnapSliceDuration time.Duration
+	// MaxSnapChunksPerStep bounds the number of snapshot chunks transferred for
+	// one partition in a single step when SnapResumeCache != nil.
+	MaxSnapChunksPerStep int
+	Logger               *slog.Logger
 }
 
 func (cfg PartitionMoveConfig) withDefaults() PartitionMoveConfig {
@@ -93,6 +269,14 @@ func (cfg PartitionMoveConfig) withDefaults() PartitionMoveConfig {
 	}
 	if cfg.MaxFreezeTailGap == 0 && !cfg.FreezeOnlyWhenZeroLag {
 		cfg.MaxFreezeTailGap = DefaultPartMaxFreezeTailGap
+	}
+	if cfg.SnapResumeCache != nil {
+		if cfg.SnapSliceDuration <= 0 {
+			cfg.SnapSliceDuration = DefaultPartSnapSliceDuration
+		}
+		if cfg.MaxSnapChunksPerStep <= 0 {
+			cfg.MaxSnapChunksPerStep = DefaultPartMaxSnapChunksPerStep
+		}
 	}
 	return cfg
 }
@@ -213,8 +397,37 @@ func (o *PartitionMoveOrchestrator) StartMoveWithTable(
 	})
 }
 
+// partitionMovePriorityTier assigns an urgency tier to an active partition
+// migration so unwritable partitions always make progress before bulk
+// pre-freeze snapshot transfers:
+//   - Tier 0 (unwritable/critical): Aborting, published-unactivated (Step 6),
+//     or post-freeze (FreezeSent, Steps 3b-5).
+//   - Tier 1 (fast control cleanup): OwnerActivated on Target (Step 7 reclaim).
+//   - Tier 2 (pre-freeze bulk work): !FreezeSent (Step 1b snapshot / Step 2 tail).
+func partitionMovePriorityTier(row PartitionRow) int {
+	m := row.Migration
+	if m == nil {
+		return 3
+	}
+	if m.Aborting {
+		return 0
+	}
+	if row.OwnerGroupID == m.TargetGroupID {
+		if !row.OwnerActivated {
+			return 0
+		}
+		return 1
+	}
+	if m.FreezeSent {
+		return 0
+	}
+	return 2
+}
+
 // StepAllPartitions advances every partition in tbl that has an active
-// migration by one idempotent step, in deterministic PartitionID order.
+// migration by one idempotent step, prioritized by urgency tier (Tier 0
+// unwritable/frozen/aborting -> Tier 1 post-activation reclaim -> Tier 2
+// pre-freeze bulk work) and deterministic ascending PartitionID within each tier.
 func (o *PartitionMoveOrchestrator) StepAllPartitions(ctx context.Context, raftTerm uint64, tbl *Table) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -224,6 +437,9 @@ func (o *PartitionMoveOrchestrator) StepAllPartitions(ctx context.Context, raftT
 	}
 	if tbl == nil {
 		tbl = o.coord.Table()
+	}
+	if o.cfg.SnapResumeCache != nil {
+		o.cfg.SnapResumeCache.prune(tbl)
 	}
 	if tbl == nil || len(tbl.Partitions) == 0 {
 		return nil
@@ -237,13 +453,26 @@ func (o *PartitionMoveOrchestrator) StepAllPartitions(ctx context.Context, raftT
 	if len(ids) == 0 {
 		return nil
 	}
-	slices.Sort(ids)
+	slices.SortFunc(ids, func(a, b partition.PartitionID) int {
+		ta := partitionMovePriorityTier(tbl.Partitions[a])
+		tb := partitionMovePriorityTier(tbl.Partitions[b])
+		if ta != tb {
+			return cmp.Compare(ta, tb)
+		}
+		return cmp.Compare(a, b)
+	})
+	curTbl := tbl
 	var firstErr error
-	for _, id := range ids {
+	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		_, err := o.StepPartitionMove(ctx, raftTerm, tbl, id)
+		if i > 0 {
+			if latest := o.coord.Table(); latest != nil && latest.Version >= curTbl.Version {
+				curTbl = latest
+			}
+		}
+		_, err := o.StepPartitionMove(ctx, raftTerm, curTbl, id)
 		if err != nil {
 			if errors.Is(err, ErrNotLeader) || ctx.Err() != nil {
 				return err
@@ -620,7 +849,10 @@ func (o *PartitionMoveOrchestrator) stepPreFreeze(
 		return false, nil
 	}
 	if targetNeedsSnapshot(destStatus, notHosted, row.OwnershipEpoch) {
-		if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+		if err := o.transferSnapshotWithTable(ctx, tbl, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+			if errors.Is(err, errSnapSliceYield) {
+				return false, nil
+			}
 			return false, err
 		}
 		return false, nil
@@ -646,7 +878,10 @@ func (o *PartitionMoveOrchestrator) stepPreFreeze(
 			// same-epoch CancelPreFreeze retry), fall back to a fresh snapshot
 			// instead of wedging the migration.
 			if errors.Is(rerr, ErrNeedCatchup) {
-				if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+				if err := o.transferSnapshotWithTable(ctx, tbl, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+					if errors.Is(err, errSnapSliceYield) {
+						return false, nil
+					}
 					return false, err
 				}
 				return false, nil
@@ -722,7 +957,10 @@ func (o *PartitionMoveOrchestrator) stepPreFreeze(
 				// same-epoch CancelPreFreeze retry), fall back to a fresh snapshot
 				// instead of wedging the migration.
 				if errors.Is(rerr, ErrNeedCatchup) {
-					if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+					if err := o.transferSnapshotWithTable(ctx, tbl, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+						if errors.Is(err, errSnapSliceYield) {
+							return false, nil
+						}
 						return false, err
 					}
 					return false, nil
@@ -904,7 +1142,10 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 		return false, nil
 	}
 	if targetNeedsSnapshot(destStatus, notHosted, row.OwnershipEpoch) {
-		if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+		if err := o.transferSnapshotWithTable(ctx, tbl, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+			if errors.Is(err, errSnapSliceYield) {
+				return false, nil
+			}
 			return false, err
 		}
 		return false, nil
@@ -926,7 +1167,10 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 		}
 		if rerr := fetchResp.Err.Err(); rerr != nil {
 			if errors.Is(rerr, ErrNeedCatchup) {
-				if err := o.transferSnapshot(ctx, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+				if err := o.transferSnapshotWithTable(ctx, tbl, m.SrcGroupID, m.TargetGroupID, row.PartitionID, row.OwnershipEpoch, m.TargetGen); err != nil {
+					if errors.Is(err, errSnapSliceYield) {
+						return false, nil
+					}
 					return false, err
 				}
 				return false, nil
@@ -1065,6 +1309,14 @@ func targetNeedsSnapshot(destStatus PartStatusResp, notHosted bool, epoch partit
 	return destStatus.SnapEpoch != epoch
 }
 
+func isStaleSnapResumeErr(err error) bool {
+	return errors.Is(err, ErrCatchupAborted) ||
+		errors.Is(err, ErrPartStaleEpoch) ||
+		errors.Is(err, ErrInvalidMessage) ||
+		errors.Is(err, ErrPartNotFound) ||
+		errors.Is(err, ErrPartitionNotFound)
+}
+
 // transferSnapshot streams logical snapshot chunks from srcGroupID and installs
 // them onto targetGroupID until Final is durably committed at SnapSeq.
 func (o *PartitionMoveOrchestrator) transferSnapshot(
@@ -1074,12 +1326,46 @@ func (o *PartitionMoveOrchestrator) transferSnapshot(
 	epoch partition.OwnershipEpoch,
 	targetGen uint64,
 ) error {
+	return o.transferSnapshotWithTable(ctx, nil, srcGroupID, targetGroupID, partID, epoch, targetGen)
+}
+
+func (o *PartitionMoveOrchestrator) transferSnapshotWithTable(
+	ctx context.Context,
+	tbl *Table,
+	srcGroupID, targetGroupID uint32,
+	partID partition.PartitionID,
+	epoch partition.OwnershipEpoch,
+	targetGen uint64,
+) error {
+	cache := o.cfg.SnapResumeCache
+	resumeKey := partSnapResumeKey{
+		partID:    partID,
+		epoch:     epoch,
+		targetGen: targetGen,
+	}
+	srcTopo := groupTopologyFingerprint(tbl, srcGroupID)
+	targetTopo := groupTopologyFingerprint(tbl, targetGroupID)
+
 	var (
-		snapID  uint64
-		snapSeq partition.PartitionSeq
-		cursor  []byte
-		started bool
+		snapID       uint64
+		snapSeq      partition.PartitionSeq
+		cursor       []byte
+		chunkIdx     uint64
+		started      bool
+		retriedFresh bool
+		chunksInStep int
+		sliceStart   = time.Now()
 	)
+	if cache != nil {
+		if ent, ok := cache.get(resumeKey, srcGroupID, targetGroupID, srcTopo, targetTopo); ok {
+			snapID = ent.snapID
+			snapSeq = ent.snapSeq
+			cursor = ent.cursor
+			chunkIdx = ent.nextChunkIndex
+			started = true
+		}
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1093,12 +1379,31 @@ func (o *PartitionMoveOrchestrator) transferSnapshot(
 			MaxBytes:       o.cfg.SnapChunkBytes,
 		})
 		if err != nil {
+			if ctx.Err() == nil && cache != nil {
+				cache.delete(resumeKey)
+			}
 			return err
 		}
 		if rerr := readResp.Err.Err(); rerr != nil {
+			if cache != nil && snapID != 0 && !retriedFresh && isStaleSnapResumeErr(rerr) {
+				cache.delete(resumeKey)
+				snapID = 0
+				snapSeq = 0
+				cursor = nil
+				chunkIdx = 0
+				started = false
+				retriedFresh = true
+				continue
+			}
+			if cache != nil {
+				cache.delete(resumeKey)
+			}
 			return rerr
 		}
 		if readResp.OwnershipEpoch != epoch {
+			if cache != nil {
+				cache.delete(resumeKey)
+			}
 			if readResp.OwnershipEpoch < epoch {
 				return fmt.Errorf("%w: snapshot read epoch %d < expected %d", ErrPartStaleEpoch, readResp.OwnershipEpoch, epoch)
 			}
@@ -1106,9 +1411,15 @@ func (o *PartitionMoveOrchestrator) transferSnapshot(
 		}
 		if !readResp.Done {
 			if readResp.SnapID == 0 {
+				if cache != nil {
+					cache.delete(resumeKey)
+				}
 				return fmt.Errorf("%w: multi-chunk snapshot read returned zero snap_id", ErrInvalidMessage)
 			}
 			if len(readResp.NextCursor) == 0 || bytes.Equal(cursor, readResp.NextCursor) {
+				if cache != nil {
+					cache.delete(resumeKey)
+				}
 				return fmt.Errorf("%w: snapshot read made no progress (cursor empty or unchanged)", ErrCatchupStalled)
 			}
 		}
@@ -1117,6 +1428,9 @@ func (o *PartitionMoveOrchestrator) transferSnapshot(
 			snapSeq = readResp.SnapSeq
 			started = true
 		} else if readResp.SnapID != snapID || readResp.SnapSeq != snapSeq {
+			if cache != nil {
+				cache.delete(resumeKey)
+			}
 			return fmt.Errorf("%w: snapshot stream changed mid-transfer (snap_id %d->%d, snap_seq %d->%d)",
 				ErrPartSeqGap, snapID, readResp.SnapID, snapSeq, readResp.SnapSeq)
 		}
@@ -1130,22 +1444,66 @@ func (o *PartitionMoveOrchestrator) transferSnapshot(
 			Entries:       readResp.Entries,
 			Final:         readResp.Done,
 			TargetGen:     targetGen,
+			ChunkIndex:    chunkIdx,
 		})
 		if err != nil {
+			if cache != nil {
+				cache.delete(resumeKey)
+			}
 			return err
 		}
 		if rerr := instResp.Err.Err(); rerr != nil {
+			if cache != nil && chunkIdx > 0 && !retriedFresh && errors.Is(rerr, ErrCatchupAborted) {
+				// Target (or a follower) evicted its volatile staging buffer while
+				// we were resuming a cached cursor: evict cache and restart cleanly
+				// from SnapID == 0, ChunkIndex == 0.
+				cache.delete(resumeKey)
+				snapID = 0
+				snapSeq = 0
+				cursor = nil
+				chunkIdx = 0
+				started = false
+				retriedFresh = true
+				continue
+			}
+			if cache != nil {
+				cache.delete(resumeKey)
+			}
 			return rerr
 		}
 
+		chunkIdx++
 		if readResp.Done {
 			if !instResp.SnapInstalled || instResp.DurableSeq != snapSeq {
+				if cache != nil {
+					cache.delete(resumeKey)
+				}
 				return fmt.Errorf("%w: final snapshot chunk acked SnapInstalled=%v DurableSeq=%d (expected true, %d)",
 					ErrPartSeqGap, instResp.SnapInstalled, instResp.DurableSeq, snapSeq)
+			}
+			if cache != nil {
+				cache.delete(resumeKey)
 			}
 			return nil
 		}
 		cursor = readResp.NextCursor
+		chunksInStep++
+		if cache != nil {
+			cache.put(resumeKey, partSnapResumeEntry{
+				srcGroupID:     srcGroupID,
+				targetGroupID:  targetGroupID,
+				srcTopo:        srcTopo,
+				targetTopo:     targetTopo,
+				snapID:         snapID,
+				snapSeq:        snapSeq,
+				cursor:         cursor,
+				nextChunkIndex: chunkIdx,
+			})
+			if (o.cfg.MaxSnapChunksPerStep > 0 && chunksInStep >= o.cfg.MaxSnapChunksPerStep) ||
+				(o.cfg.SnapSliceDuration > 0 && time.Since(sliceStart) >= o.cfg.SnapSliceDuration) {
+				return errSnapSliceYield
+			}
+		}
 	}
 }
 

@@ -105,6 +105,7 @@ const (
 	MsgAdminClearNodeDegraded uint8 = 112
 	MsgAdminWatchLatency      uint8 = 113
 	MsgAdminPrepareRestart    uint8 = 114
+	MsgAdminMovePartition     uint8 = 115
 
 	// Extended State Store Client RPCs (128..191) — Queue shard RPCs and
 	// extended KV RPCs (KV Range).
@@ -613,4 +614,63 @@ type AdminRemoveNodeReq struct {
 // in the routing table (idempotent; preserves Drain and DrainBootID).
 type AdminClearNodeDegradedReq struct {
 	NodeID string
+}
+
+// AdminMovePartitionReq requests initiating a live migration of PartitionID to
+// TargetGroupID via Controller.StartPartitionMove.
+type AdminMovePartitionReq struct {
+	PartitionID   partition.PartitionID
+	TargetGroupID uint32
+}
+
+// AdminMovePartitionResp reports the outcome of MsgAdminMovePartition.
+type AdminMovePartitionResp struct {
+	Err WireError
+}
+
+// EncodeAdminMovePartitionReq encodes AdminMovePartitionReq.
+func EncodeAdminMovePartitionReq(req AdminMovePartitionReq) []byte {
+	w := newBinWriter(12)
+	w.putUint64(uint64(req.PartitionID))
+	w.putUint32(req.TargetGroupID)
+	return w.buf
+}
+
+// DecodeAdminMovePartitionReq decodes AdminMovePartitionReq.
+func DecodeAdminMovePartitionReq(b []byte) (AdminMovePartitionReq, error) {
+	r := newBinReader(b)
+	var req AdminMovePartitionReq
+	partID, err := r.getUint64()
+	if err != nil {
+		return req, err
+	}
+	req.PartitionID = partition.PartitionID(partID)
+	if req.TargetGroupID, err = r.getUint32(); err != nil {
+		return req, err
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+// EncodeAdminMovePartitionResp encodes AdminMovePartitionResp.
+func EncodeAdminMovePartitionResp(resp AdminMovePartitionResp) []byte {
+	w := newBinWriter(32)
+	w.putWireError(resp.Err)
+	return w.buf
+}
+
+// DecodeAdminMovePartitionResp decodes AdminMovePartitionResp.
+func DecodeAdminMovePartitionResp(b []byte) (AdminMovePartitionResp, error) {
+	r := newBinReader(b)
+	var resp AdminMovePartitionResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/clusternet"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -1842,6 +1843,35 @@ func (c *Client) MoveShard(ctx context.Context, shardID uint32, fromNodeID, toNo
 	}
 	if err := DecodeErrorResp(respBytes); err != nil {
 		return err
+	}
+	_, _ = c.RefreshTable(ctx)
+	return nil
+}
+
+// AdminMovePartition initiates a live migration of partID onto targetGroupID
+// via MsgAdminMovePartition (following coordinator leader redirects) and
+// refreshes the client's routing table.
+func (c *Client) AdminMovePartition(ctx context.Context, partID partition.PartitionID, targetGroupID uint32) error {
+	payload := EncodeAdminMovePartitionReq(AdminMovePartitionReq{
+		PartitionID:   partID,
+		TargetGroupID: targetGroupID,
+	})
+	respBytes, err := c.callCoordinatorAdminWithPolicy(ctx, MsgAdminMovePartition, payload, false, func(b []byte) (error, error) {
+		resp, decErr := DecodeAdminMovePartitionResp(b)
+		if decErr != nil {
+			return nil, decErr
+		}
+		return DecodeWireError(resp.Err), nil
+	})
+	if err != nil {
+		return err
+	}
+	resp, err := DecodeAdminMovePartitionResp(respBytes)
+	if err != nil {
+		return err
+	}
+	if wErr := DecodeWireError(resp.Err); wErr != nil {
+		return wErr
 	}
 	_, _ = c.RefreshTable(ctx)
 	return nil

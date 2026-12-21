@@ -436,6 +436,9 @@ func NewController(coord Coordinator, cfg ControllerConfig) *Controller {
 		if pmCfg.Logger == nil {
 			pmCfg.Logger = cfg.Logger
 		}
+		if pmCfg.SnapResumeCache == nil {
+			pmCfg.SnapResumeCache = NewPartSnapResumeCache()
+		}
 		c.partMover = NewPartitionMoveOrchestrator(
 			coord,
 			NewTransportPartitionMoveClient(coord.Table, cfg.Transport),

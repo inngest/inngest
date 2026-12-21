@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/stretchr/testify/require"
@@ -2279,4 +2280,341 @@ func TestPartitionMovePreFreezeHotTailConvergence(t *testing.T) {
 		require.True(t, row.OwnerActivated)
 		cl.assertOwnerMatchesOracle(partID)
 	})
+}
+
+type snapResumeSpyTransport struct {
+	PartitionMoveTransport
+
+	mu                sync.Mutex
+	snapReadCalls     int
+	snapReadZeroCalls int
+	stepOrder         []partition.PartitionID
+	onReadSnapshot    func(req PartSnapReadReq) (override *PartSnapReadResp)
+}
+
+func (s *snapResumeSpyTransport) recordPart(partID partition.PartitionID) {
+	s.mu.Lock()
+	s.stepOrder = append(s.stepOrder, partID)
+	s.mu.Unlock()
+}
+
+func (s *snapResumeSpyTransport) resetOrder() {
+	s.mu.Lock()
+	s.stepOrder = nil
+	s.mu.Unlock()
+}
+
+func (s *snapResumeSpyTransport) orderSnapshot() []partition.PartitionID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.stepOrder)
+}
+
+func (s *snapResumeSpyTransport) ReadSnapshotChunk(ctx context.Context, groupID uint32, req PartSnapReadReq) (PartSnapReadResp, error) {
+	s.mu.Lock()
+	s.snapReadCalls++
+	if req.SnapID == 0 {
+		s.snapReadZeroCalls++
+	}
+	s.stepOrder = append(s.stepOrder, req.PartitionID)
+	hook := s.onReadSnapshot
+	s.mu.Unlock()
+	if hook != nil {
+		if resp := hook(req); resp != nil {
+			return *resp, nil
+		}
+	}
+	return s.PartitionMoveTransport.ReadSnapshotChunk(ctx, groupID, req)
+}
+
+func (s *snapResumeSpyTransport) PartitionStatus(ctx context.Context, groupID uint32, req PartStatusReq) (PartStatusResp, error) {
+	s.recordPart(req.PartitionID)
+	return s.PartitionMoveTransport.PartitionStatus(ctx, groupID, req)
+}
+
+// TestPartitionMoveResumableSnapshotAcrossTicks verifies Item 2b volatile
+// resumable snapshot cursors:
+//   - Multi-chunk snapshot with MaxSnapChunksPerStep=2 resumes cleanly across
+//     multiple StepAllPartitions ticks WITHOUT restarting from chunk 0
+//     (SnapID == 0 is called ONLY once).
+//   - When the source drops an active snapshot session mid-transfer (returning
+//     ErrPartNotFound or ErrCatchupAborted), the stale resume entry is evicted
+//     and transferSnapshot falls back cleanly to SnapID == 0.
+func TestPartitionMoveResumableSnapshotAcrossTicks(t *testing.T) {
+	t.Run("resumes_across_ticks_without_restarting_from_chunk_0", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+		// Write 10 keys (each key+val = 20 bytes); with SnapChunkBytes=20 every
+		// entry produces its own chunk (10 chunks total -> 5 ticks at 2/tick).
+		for i := 1; i <= 10; i++ {
+			_, err := cl.Write(g1, partID, fmt.Sprintf("key-%06d", i), fmt.Sprintf("val-%06d", i))
+			require.NoError(t, err)
+		}
+
+		spy := &snapResumeSpyTransport{PartitionMoveTransport: cl}
+		cache := NewPartSnapResumeCache()
+		orch := NewPartitionMoveOrchestrator(cl.coord, spy, cl, PartitionMoveConfig{
+			SnapChunkBytes:        20,
+			SnapResumeCache:       cache,
+			MaxSnapChunksPerStep:  2,
+			SnapSliceDuration:     5 * time.Second,
+			FreezeOnlyWhenZeroLag: true,
+		})
+		ctx := context.Background()
+		_, err := orch.StartMove(ctx, 1, partID, g2)
+		require.NoError(t, err)
+
+		// Tick 1: transfers 2 chunks and yields cleanly (no error, resume cursor cached).
+		require.NoError(t, orch.StepAllPartitions(ctx, 1, cl.coord.Table()))
+		require.Equal(t, 1, spy.snapReadZeroCalls, "first tick must open SnapID == 0 once")
+		require.Equal(t, 2, spy.snapReadCalls, "first tick must transfer exactly MaxSnapChunksPerStep=2 chunks")
+		require.Equal(t, 1, cache.Len(), "resume cursor must be cached after slice yield")
+
+		st2, err := cl.PartitionStatus(ctx, g2, PartStatusReq{GroupID: g2, PartitionID: partID})
+		require.NoError(t, err)
+		require.False(t, st2.SnapInstalled, "snapshot must not be installed yet after 2/10 chunks")
+
+		// Continue ticking StepAllPartitions until snapshot is durably installed.
+		ticks := 1
+		for !st2.SnapInstalled && ticks < 20 {
+			require.NoError(t, orch.StepAllPartitions(ctx, 1, cl.coord.Table()))
+			ticks++
+			st2, err = cl.PartitionStatus(ctx, g2, PartStatusReq{GroupID: g2, PartitionID: partID})
+			require.NoError(t, err)
+		}
+		require.True(t, st2.SnapInstalled, "snapshot must complete across ticks")
+		require.Equal(t, 1, spy.snapReadZeroCalls, "resumable snapshot MUST call SnapID == 0 ONLY once across all ticks")
+		require.Equal(t, 10, spy.snapReadCalls, "expected exactly 10 chunk reads with zero restarts")
+		require.Equal(t, 5, ticks, "expected 10 chunks at 2 chunks/tick to complete in 5 ticks")
+		require.Equal(t, 0, cache.Len(), "resume entry must be removed once snapshot finishes")
+
+		// Complete Steps 2..7 cleanly and verify full oracle match.
+		for range 15 {
+			require.NoError(t, orch.StepAllPartitions(ctx, 1, cl.coord.Table()))
+			row, _ := cl.coord.Table().Partition(partID)
+			if row.Migration == nil {
+				break
+			}
+		}
+		row, _ := cl.coord.Table().Partition(partID)
+		require.Nil(t, row.Migration)
+		require.Equal(t, g2, row.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(2), row.OwnershipEpoch)
+		require.True(t, row.OwnerActivated)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("stale_session_eviction_fallback_on_dropped_source_session", func(t *testing.T) {
+		for _, dropMode := range []string{"source_not_found", "catchup_aborted"} {
+			t.Run(dropMode, func(t *testing.T) {
+				cl := newFakePartitionMoveCluster(t, 3, 3)
+				groups := cl.kvGroupIDs()
+				g1, g2 := groups[0], groups[1]
+				partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+				for i := 1; i <= 6; i++ {
+					_, err := cl.Write(g1, partID, fmt.Sprintf("key-%06d", i), fmt.Sprintf("val-%06d", i))
+					require.NoError(t, err)
+				}
+
+				spy := &snapResumeSpyTransport{PartitionMoveTransport: cl}
+				cache := NewPartSnapResumeCache()
+				orch := NewPartitionMoveOrchestrator(cl.coord, spy, cl, PartitionMoveConfig{
+					SnapChunkBytes:        20,
+					SnapResumeCache:       cache,
+					MaxSnapChunksPerStep:  2,
+					SnapSliceDuration:     5 * time.Second,
+					FreezeOnlyWhenZeroLag: true,
+				})
+				ctx := context.Background()
+				_, err := orch.StartMove(ctx, 1, partID, g2)
+				require.NoError(t, err)
+
+				// Tick 1: transfers 2 chunks and caches snapID=1.
+				require.NoError(t, orch.StepAllPartitions(ctx, 1, cl.coord.Table()))
+				require.Equal(t, 1, spy.snapReadZeroCalls)
+				require.Equal(t, 1, cache.Len())
+
+				// Simulate source dropping the active snapshot session mid-transfer.
+				if dropMode == "source_not_found" {
+					cl.mu.Lock()
+					clear(cl.parts[g1][partID].snapshots)
+					cl.mu.Unlock()
+				} else {
+					injected := false
+					spy.onReadSnapshot = func(req PartSnapReadReq) *PartSnapReadResp {
+						if !injected && req.SnapID != 0 {
+							injected = true
+							return &PartSnapReadResp{Err: EncodePartError(ErrCatchupAborted)}
+						}
+						return nil
+					}
+				}
+
+				// Tick 2: hits stale-session error on cached snapID != 0, evicts cache,
+				// falls back cleanly to SnapID == 0, and transfers 2 chunks of the fresh session.
+				require.NoError(t, orch.StepAllPartitions(ctx, 1, cl.coord.Table()))
+				require.Equal(t, 2, spy.snapReadZeroCalls, "stale session must evict cache and fall back to SnapID == 0")
+
+				// Remaining ticks complete without any further SnapID == 0 restart.
+				for range 20 {
+					require.NoError(t, orch.StepAllPartitions(ctx, 1, cl.coord.Table()))
+					row, _ := cl.coord.Table().Partition(partID)
+					if row.Migration == nil {
+						break
+					}
+				}
+				require.Equal(t, 2, spy.snapReadZeroCalls, "fresh session must resume without restarting again")
+				require.Equal(t, 0, cache.Len())
+				row, _ := cl.coord.Table().Partition(partID)
+				require.Nil(t, row.Migration)
+				require.Equal(t, g2, row.OwnerGroupID)
+				cl.assertOwnerMatchesOracle(partID)
+			})
+		}
+	})
+}
+
+// TestPartitionMovePriorityPreventsFrozenStarvation verifies Item 2b priority
+// tiering in StepAllPartitions:
+//   - Partition 1 (lower PartitionID) is in Tier 2 (Step 1b streaming a large
+//     multi-chunk snapshot).
+//   - Partition 2 (higher PartitionID) is in Tier 0 (FreezeSent == true).
+//   - On the VERY FIRST StepAllPartitions tick, Partition 2 MUST execute BEFORE
+//     Partition 1 and advance through Steps 4/5/6 without starvation.
+func TestPartitionMovePriorityPreventsFrozenStarvation(t *testing.T) {
+	// Unit-check priority tier classification across all 5 active migration states.
+	require.Equal(t, 0, partitionMovePriorityTier(PartitionRow{
+		OwnerGroupID: 1, OwnerActivated: true,
+		Migration: &PartitionMigration{SrcGroupID: 1, TargetGroupID: 2, FreezeSent: true, Aborting: true},
+	}), "Aborting must be Tier 0")
+	require.Equal(t, 0, partitionMovePriorityTier(PartitionRow{
+		OwnerGroupID: 2, OwnerActivated: false,
+		Migration: &PartitionMigration{SrcGroupID: 1, TargetGroupID: 2, FreezeSent: true},
+	}), "Published unactivated must be Tier 0")
+	require.Equal(t, 0, partitionMovePriorityTier(PartitionRow{
+		OwnerGroupID: 1, OwnerActivated: true,
+		Migration: &PartitionMigration{SrcGroupID: 1, TargetGroupID: 2, FreezeSent: true},
+	}), "Post-freeze FreezeSent must be Tier 0")
+	require.Equal(t, 1, partitionMovePriorityTier(PartitionRow{
+		OwnerGroupID: 2, OwnerActivated: true,
+		Migration: &PartitionMigration{SrcGroupID: 1, TargetGroupID: 2, FreezeSent: true},
+	}), "OwnerActivated Step 7 reclaim must be Tier 1")
+	require.Equal(t, 2, partitionMovePriorityTier(PartitionRow{
+		OwnerGroupID: 1, OwnerActivated: true,
+		Migration: &PartitionMigration{SrcGroupID: 1, TargetGroupID: 2, FreezeSent: false},
+	}), "Pre-freeze bulk work must be Tier 2")
+
+	cl := newFakePartitionMoveCluster(t, 3, 6)
+	groups := cl.kvGroupIDs()
+	g1, g2, g3 := groups[0], groups[1], groups[2]
+
+	g1Parts := cl.coord.Table().PartitionsForGroup(g1)
+	require.GreaterOrEqual(t, len(g1Parts), 2)
+	part1 := g1Parts[0].PartitionID
+	part2 := g1Parts[1].PartitionID
+	require.Less(t, part1, part2, "part1 must have lower PartitionID than part2")
+
+	// Seed part1 with 10 keys (multi-chunk snapshot) and part2 with 2 keys.
+	for i := 1; i <= 10; i++ {
+		_, err := cl.Write(g1, part1, fmt.Sprintf("p1-k%04d", i), fmt.Sprintf("p1-v%04d", i))
+		require.NoError(t, err)
+	}
+	for i := 1; i <= 2; i++ {
+		_, err := cl.Write(g1, part2, fmt.Sprintf("p2-k%04d", i), fmt.Sprintf("p2-v%04d", i))
+		require.NoError(t, err)
+	}
+
+	spy := &snapResumeSpyTransport{PartitionMoveTransport: cl}
+	cache := NewPartSnapResumeCache()
+	orch := NewPartitionMoveOrchestrator(cl.coord, spy, cl, PartitionMoveConfig{
+		SnapChunkBytes:        16,
+		SnapResumeCache:       cache,
+		MaxSnapChunksPerStep:  2,
+		SnapSliceDuration:     5 * time.Second,
+		FreezeOnlyWhenZeroLag: true,
+	})
+	ctx := context.Background()
+
+	// Drive part2 (higher PartitionID) until FreezeSent=true and G1 is durably frozen.
+	_, err := orch.StartMove(ctx, 1, part2, g3)
+	require.NoError(t, err)
+	for range 10 {
+		_, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), part2)
+		require.NoError(t, err)
+		row2, _ := cl.coord.Table().Partition(part2)
+		if row2.Migration != nil && row2.Migration.FreezeSent {
+			st, stErr := cl.PartitionStatus(ctx, g1, PartStatusReq{GroupID: g1, PartitionID: part2})
+			require.NoError(t, stErr)
+			if st.Frozen {
+				break
+			}
+		}
+	}
+	row2Before, _ := cl.coord.Table().Partition(part2)
+	require.NotNil(t, row2Before.Migration)
+	require.True(t, row2Before.Migration.FreezeSent)
+	require.Equal(t, g1, row2Before.OwnerGroupID, "part2 must be frozen on g1 ready for Step 5 PublishOwner")
+
+	// Now start part1 (lower PartitionID) in Step 1b pre-freeze snapshot streaming.
+	_, err = orch.StartMove(ctx, 1, part1, g2)
+	require.NoError(t, err)
+
+	// VERY FIRST StepAllPartitions tick: part2 (Tier 0, higher PartitionID) MUST
+	// run BEFORE part1 (Tier 2, lower PartitionID) and publish immediately!
+	spy.resetOrder()
+	require.NoError(t, orch.StepAllPartitions(ctx, 1, cl.coord.Table()))
+	order := spy.orderSnapshot()
+	require.NotEmpty(t, order)
+	firstPart1Idx := slices.Index(order, part1)
+	firstPart2Idx := slices.Index(order, part2)
+	require.NotEqual(t, -1, firstPart2Idx, "part2 must be stepped on tick 1")
+	require.NotEqual(t, -1, firstPart1Idx, "part1 must also make sliced progress on tick 1")
+	require.Less(t, firstPart2Idx, firstPart1Idx, "Tier-0 frozen part2 must execute BEFORE Tier-2 pre-freeze part1")
+
+	// Assert part2 advanced to Step 5 Published (Owner=g3) on the VERY FIRST tick!
+	row2AfterTick1, _ := cl.coord.Table().Partition(part2)
+	require.Equal(t, g3, row2AfterTick1.OwnerGroupID, "frozen part2 must publish on tick 1")
+	require.False(t, row2AfterTick1.OwnerActivated)
+
+	// Tick 2: part2 (still Tier 0: published-unactivated) again executes BEFORE
+	// part1 and activates immediately!
+	spy.resetOrder()
+	require.NoError(t, orch.StepAllPartitions(ctx, 1, cl.coord.Table()))
+	order2 := spy.orderSnapshot()
+	require.Less(t, slices.Index(order2, part2), slices.Index(order2, part1),
+		"Tier-0 published-unactivated part2 must execute BEFORE Tier-2 part1")
+	row2AfterTick2, _ := cl.coord.Table().Partition(part2)
+	require.Equal(t, g3, row2AfterTick2.OwnerGroupID)
+	require.True(t, row2AfterTick2.OwnerActivated, "part2 must activate on tick 2 without waiting for part1 snapshot")
+
+	// Tick 3: part2 (Tier 1: OwnerActivated Step 7 reclaim) executes BEFORE
+	// Tier-2 part1 snapshot!
+	spy.resetOrder()
+	require.NoError(t, orch.StepAllPartitions(ctx, 1, cl.coord.Table()))
+	order3 := spy.orderSnapshot()
+	require.Less(t, slices.Index(order3, part2), slices.Index(order3, part1),
+		"Tier-1 Step-7 reclaim part2 must execute BEFORE Tier-2 part1")
+
+	// Drive remaining ticks until both part1 and part2 finish cleanly.
+	for range 25 {
+		require.NoError(t, orch.StepAllPartitions(ctx, 1, cl.coord.Table()))
+		r1, _ := cl.coord.Table().Partition(part1)
+		r2, _ := cl.coord.Table().Partition(part2)
+		if r1.Migration == nil && r2.Migration == nil {
+			break
+		}
+	}
+	r1, _ := cl.coord.Table().Partition(part1)
+	r2, _ := cl.coord.Table().Partition(part2)
+	require.Nil(t, r1.Migration)
+	require.Nil(t, r2.Migration)
+	require.Equal(t, g2, r1.OwnerGroupID)
+	require.Equal(t, g3, r2.OwnerGroupID)
+	require.Equal(t, 0, cache.Len())
+	cl.assertOwnerMatchesOracle(part1)
+	cl.assertOwnerMatchesOracle(part2)
 }

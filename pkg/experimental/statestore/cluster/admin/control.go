@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
 func (c *Client) controlClient() (*cluster.Client, error) {
@@ -81,6 +82,22 @@ func (c *Client) MoveShard(ctx context.Context, shardID uint32, fromNodeID, toNo
 	callCtx, cancel := withTimeout(ctx, c.timeout())
 	defer cancel()
 	if err := cc.MoveShard(callCtx, shardID, fromNodeID, toNodeID); err != nil {
+		return nil, err
+	}
+	return c.latestTable(callCtx, cc), nil
+}
+
+// MovePartition initiates a live migration of partID onto targetGroupID via
+// MsgAdminMovePartition (following coordinator leader redirects over CallBulk)
+// and returns the refreshed routing table.
+func (c *Client) MovePartition(ctx context.Context, partID partition.PartitionID, targetGroupID uint32) (*cluster.Table, error) {
+	cc, err := c.controlClient()
+	if err != nil {
+		return nil, err
+	}
+	callCtx, cancel := withTimeout(ctx, c.timeout())
+	defer cancel()
+	if err := cc.AdminMovePartition(callCtx, partID, targetGroupID); err != nil {
 		return nil, err
 	}
 	return c.latestTable(callCtx, cc), nil

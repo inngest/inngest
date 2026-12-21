@@ -349,7 +349,7 @@ func DecodePartSnapReadResp(b []byte) (PartSnapReadResp, error) {
 
 // EncodePartSnapInstallReq encodes m into compact binary wire form.
 func EncodePartSnapInstallReq(m PartSnapInstallReq) []byte {
-	hint := 49
+	hint := 57
 	for i := range m.Entries {
 		hint += 8 + len(m.Entries[i].Key) + len(m.Entries[i].Value)
 	}
@@ -362,6 +362,7 @@ func EncodePartSnapInstallReq(m PartSnapInstallReq) []byte {
 	putPartSnapEntries(&w, m.Entries)
 	w.putBool(m.Final)
 	w.putUint64(m.TargetGen)
+	w.putUint64(m.ChunkIndex)
 	return w.buf
 }
 
@@ -398,6 +399,9 @@ func DecodePartSnapInstallReq(b []byte) (PartSnapInstallReq, error) {
 		return m, err
 	}
 	if m.TargetGen, err = r.getUint64(); err != nil {
+		return m, err
+	}
+	if m.ChunkIndex, err = r.getUint64(); err != nil {
 		return m, err
 	}
 	if err := r.checkExact(); err != nil {
