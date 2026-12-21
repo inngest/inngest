@@ -253,6 +253,7 @@ func (p apiParams) v2ServiceOptions() apiv2.ServiceOptions {
 		Apps:                NewAppProvider(p.CQRS),
 		Functions:           p.Functions,
 		FunctionPauser:      p.Functions,
+		FunctionLister:      p.Functions,
 		Cancellations:       NewCancellationProvider(cancellation.NewRedisWriter(p.Clients.unsharded, p.Queue, "")),
 		Runs:                NewRunProvider(p.DualWrite.data, p.Executor),
 		Events:              NewEventProvider(p.DualWrite.data),
