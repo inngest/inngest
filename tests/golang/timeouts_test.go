@@ -11,6 +11,7 @@ import (
 	"github.com/inngest/inngest/tests/client"
 	"github.com/inngest/inngestgo"
 	"github.com/inngest/inngestgo/step"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,12 +71,8 @@ func TestTimeoutStart(t *testing.T) {
 	// XXX: Hit API to ensure runs have been cancelled here alongside testing counts.
 }
 
-// TestTimeoutStartEagerCancellation ensures that eager cancellation for Timeouts.Start config works correctly.
-//
-// In this test, the function has a throttle config of 1 function run every 2 seconds.
-// The function has a start timeout of 5 seconds.
-// We create 10 function runs. This means that last 7 function runs should all be cancelled IMMEDIATELY after the timeout.
-// Without eager cancellation, we would cancel each of the last 7 runs in a just-in-time manner when throttle config allows the run to be scheduled.
+// Queued runs must be cancelled at the start timeout without waiting for
+// their turn to acquire a throttle token.
 func TestStartTimeoutEagerCancellation(t *testing.T) {
 	inngestClient, server, registerFuncs := NewSDKHandler(t, "eager-cancellation-start")
 	defer server.Close()
@@ -117,26 +114,30 @@ func TestStartTimeoutEagerCancellation(t *testing.T) {
 		}()
 	}
 
-	<-time.After(6 * time.Second)
-
-	runIDs := getRunIDs(t, trigger, numEvents)
-
-	cancelledRuns := 0
-	ctx := context.Background()
 	c := client.New(t)
-	t.Run("trace run should have appropriate data", func(t *testing.T) {
-		for _, runID := range runIDs {
-			run := c.WaitForRunTraces(ctx, t, &runID, client.WaitForRunTracesOptions{
-				Timeout:  50 * time.Millisecond,
-				Interval: 10 * time.Millisecond,
-			})
-			require.NotNil(t, run.Trace)
-			if run.Trace.Status == models.RunTraceSpanStatusCancelled.String() {
-				cancelledRuns++
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		events, err := c.GetEvents(t.Context(), client.GetEventsOpts{
+			PageSize: numEvents,
+			Filter:   models.EventsFilter{EventNames: []string{trigger}},
+		})
+		require.NoError(ct, err)
+		require.Len(ct, events.Edges, numEvents)
+
+		completed := 0
+		for _, edge := range events.Edges {
+			require.Len(ct, edge.Node.Runs, 1)
+			run := edge.Node.Runs[0]
+			if run.Status == models.FunctionRunStatusCompleted {
+				completed++
+			} else {
+				require.Equal(ct, models.FunctionRunStatusCancelled, run.Status, "run %s", run.ID)
 			}
 		}
-		require.Equal(t, cancelledRuns, 7)
-	})
+		// At most three starts fit in five seconds (0s, 2s, 4s). A scan may
+		// miss the last refill, but we should still see progress after the first.
+		require.GreaterOrEqual(ct, completed, 2)
+		require.LessOrEqual(ct, completed, 3)
+	}, timeoutStart+time.Second, 100*time.Millisecond)
 }
 
 // TODO: tests changing the timeout config for queued/ongoing runs

@@ -43,7 +43,7 @@ const (
 	//       worst case.
 	PartitionConcurrencyLimitRequeueExtension = 5 * time.Second
 	PartitionSemaphoreLimitRequeueExtension   = 3 * time.Second
-	PartitionThrottleLimitRequeueExtension    = 1 * time.Second
+	PartitionThrottleLimitRequeueExtension    = 2 * time.Second // Must exceed PartitionLookahead or the next scan can retry immediately.
 	PartitionPausedRequeueExtension           = 5 * time.Minute
 	PartitionDeletedAccountRequeueExtension   = 7 * 24 * time.Hour
 	PartitionLookahead                        = time.Second
