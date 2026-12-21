@@ -5,6 +5,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/latency"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -18,8 +19,9 @@ const (
 	queueClaimedItemMinWireSize      = queuePointerKeyWireSize + 4 + queueItemKeyWireSize + 16 + 8 + 8 + 2 + 4 + 4 + 8 + 8 + 4 + 1 + 4 + 4 + 4 + 8 + 8
 	queueAckLeaseMinWireSize         = queueItemKeyWireSize + 8 + 4 + 8
 	queueConfirmLeaseMinWireSize     = queueItemKeyWireSize + 8 + 8 + 4
-	queueConfirmBatchItemMinWireSize = 2 + 8 // WireErrNone(2) + LeaseExpiresAtMS(8); error case is >= 2+4+4=10
-	queueAckBatchItemMinWireSize     = 2     // WireErrNone(2)
+	queueConfirmBatchItemMinWireSize = 2 + 8     // WireErrNone(2) + LeaseExpiresAtMS(8); error case is >= 2+4+4=10
+	queueAckBatchItemMinWireSize     = 2         // WireErrNone(2)
+	queueEnqueueBatchItemMinWireSize = 2 + 4 + 4 // smallest WireError entry (code+empty msg+empty data); WireErrNone is 2+8+16=26
 	queueEnqueueReqMinWireSize       = queuePointerKeyWireSize + 4 + 16 + 8 + 2 + 4 + 2 + 1 + 4 + 4 + 8 + 4 + 2 + 8 + 1 + 16 + 1 + 1
 	queueEnqueueRespWireSize         = 8 + queueItemKeyWireSize + 16
 	queueColdLocHintWireSize         = 4 + 8 + 2 + 1 + 1
@@ -5621,6 +5623,369 @@ func DecodeQueueClaimWorkNodeResp(b []byte) (QueueClaimWorkNodeResp, error) {
 			for i := range n {
 				if resp.Resp.Resp.Items[i], err = r.getClaimedItem(); err != nil {
 					return resp, err
+				}
+			}
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// --- QueueEnqueueBatch ---
+
+func validateEnqueueBatchItemFields(r *stqueue.EnqueueReq) error {
+	if len(r.ItemID) == 0 || len(r.ItemID) > stqueue.MaxItemIDBytes {
+		return fmt.Errorf("%w: queue enqueue batch ItemID length %d must be in [1, %d]: %w",
+			ErrInvalidMessage, len(r.ItemID), stqueue.MaxItemIDBytes, stqueue.ErrInvalidArg)
+	}
+	if len(r.ConstraintKeys) > stqueue.MaxConstraintKeysBytes {
+		return fmt.Errorf("%w: queue enqueue batch ConstraintKeys length %d exceeds max %d: %w",
+			ErrInvalidMessage, len(r.ConstraintKeys), stqueue.MaxConstraintKeysBytes, stqueue.ErrInvalidArg)
+	}
+	if len(r.Payload) > stqueue.MaxItemPayloadBytes {
+		return fmt.Errorf("%w: queue enqueue batch Payload length %d exceeds max %d: %w",
+			ErrInvalidMessage, len(r.Payload), stqueue.MaxItemPayloadBytes, stqueue.ErrInvalidArg)
+	}
+	if uint64(len(r.KeySample)) > uint64(tcp.MaxBulkFrameBytes) {
+		return fmt.Errorf("%w: queue enqueue batch KeySample length %d exceeds max %d: %w",
+			ErrInvalidMessage, len(r.KeySample), tcp.MaxBulkFrameBytes, stqueue.ErrInvalidArg)
+	}
+	return nil
+}
+
+func (r *binReader) getBoundedBytesWithBorrow(maxLen int, borrow bool, label string) ([]byte, error) {
+	n, err := r.getUint32()
+	if err != nil {
+		return nil, err
+	}
+	if uint64(n) > uint64(maxLen) {
+		return nil, fmt.Errorf("%w: %s length %d exceeds max %d", ErrInvalidMessage, label, n, maxLen)
+	}
+	if uint64(n) > uint64(r.remaining()) {
+		return nil, fmt.Errorf("%w: truncated %s len=%d rem=%d", ErrInvalidMessage, label, n, r.remaining())
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	if borrow {
+		out := r.b[r.off : r.off+int(n) : r.off+int(n)]
+		r.off += int(n)
+		return out, nil
+	}
+	out := make([]byte, int(n))
+	copy(out, r.b[r.off:r.off+int(n)])
+	r.off += int(n)
+	return out, nil
+}
+
+func (r *binReader) getEnqueueBatchItemWithBorrow(borrow bool) (stqueue.EnqueueReq, error) {
+	var req stqueue.EnqueueReq
+	var err error
+	if req.Pointer, err = r.getPointerKey(); err != nil {
+		return req, err
+	}
+	if req.ItemID, err = r.getBoundedBytesWithBorrow(stqueue.MaxItemIDBytes, borrow, "queue enqueue batch ItemID"); err != nil {
+		return req, err
+	}
+	if len(req.ItemID) == 0 {
+		return req, fmt.Errorf("%w: queue enqueue batch ItemID must not be empty", ErrInvalidMessage)
+	}
+	if req.GroupID, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.AtMS, err = r.getInt64(); err != nil {
+		return req, err
+	}
+	if req.Flags, err = r.getUint16(); err != nil {
+		return req, err
+	}
+	if req.Attempt, err = r.getUint32(); err != nil {
+		return req, err
+	}
+	if req.PointerFlags, err = r.getUint16(); err != nil {
+		return req, err
+	}
+	if req.Sequential, err = r.getBool(); err != nil {
+		return req, err
+	}
+	if req.ConstraintKeys, err = r.getBoundedBytesWithBorrow(stqueue.MaxConstraintKeysBytes, borrow, "queue enqueue batch ConstraintKeys"); err != nil {
+		return req, err
+	}
+	if req.Payload, err = r.getBoundedBytesWithBorrow(stqueue.MaxItemPayloadBytes, borrow, "queue enqueue batch Payload"); err != nil {
+		return req, err
+	}
+	if req.RawKeyHash, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.KeySample, err = r.getBoundedBytesWithBorrow(tcp.MaxBulkFrameBytes, borrow, "queue enqueue batch KeySample"); err != nil {
+		return req, err
+	}
+	if req.PriorityHint, err = r.getUint16(); err != nil {
+		return req, err
+	}
+	if req.PriorityVersion, err = r.getUint64(); err != nil {
+		return req, err
+	}
+	if req.PriorityScopeLevel, err = r.getUint8(); err != nil {
+		return req, err
+	}
+	if req.SingletonKeyHash, err = r.getBytes16(); err != nil {
+		return req, err
+	}
+	if req.HasSingletonKey, err = r.getBool(); err != nil {
+		return req, err
+	}
+	flags, err := r.getUint8()
+	if err != nil {
+		return req, err
+	}
+	req.TrackSingleton = flags&queueEnqueueFlagTrackSingleton != 0
+	req.FinalizeOnEmpty = flags&queueEnqueueFlagFinalizeOnEmpty != 0
+	return req, nil
+}
+
+// EncodeQueueEnqueueBatchReq encodes QueueEnqueueBatchReq to compact binary form.
+func EncodeQueueEnqueueBatchReq(req QueueEnqueueBatchReq) ([]byte, error) {
+	return appendQueueEnqueueBatchReq(nil, req)
+}
+
+func appendQueueEnqueueBatchReq(dst []byte, req QueueEnqueueBatchReq) ([]byte, error) {
+	if len(req.Items) == 0 || len(req.Items) > MaxEnqueueBatchItems {
+		return nil, fmt.Errorf("%w: queue enqueue batch item count %d must be in [1, %d]: %w",
+			ErrInvalidMessage, len(req.Items), MaxEnqueueBatchItems, stqueue.ErrInvalidArg)
+	}
+	total := uint64(queueClientHeaderSize) + 4
+	for i := range req.Items {
+		it := &req.Items[i]
+		if err := validateEnqueueBatchItemFields(it); err != nil {
+			return nil, err
+		}
+		itemBytes := uint64(queueEnqueueReqMinWireSize) +
+			uint64(len(it.ItemID)) +
+			uint64(len(it.ConstraintKeys)) +
+			uint64(len(it.Payload)) +
+			uint64(len(it.KeySample))
+		if itemBytes > uint64(tcp.MaxBulkFrameBytes) || total > uint64(tcp.MaxBulkFrameBytes)-itemBytes {
+			return nil, fmt.Errorf("%w: queue enqueue batch request exceeds max bulk frame size %d: %w: %w",
+				ErrInvalidMessage, tcp.MaxBulkFrameBytes, tcp.ErrFrameTooLarge, stqueue.ErrInvalidArg)
+		}
+		total += itemBytes
+	}
+	w := newBinWriterInto(dst, int(total))
+	w.putClientHeader(req.Header)
+	w.putUint32(uint32(len(req.Items)))
+	for i := range req.Items {
+		w.putEnqueueReq(req.Items[i])
+	}
+	return w.buf, nil
+}
+
+// DecodeQueueEnqueueBatchReq decodes QueueEnqueueBatchReq from binary bytes.
+func DecodeQueueEnqueueBatchReq(b []byte) (QueueEnqueueBatchReq, error) {
+	return decodeQueueEnqueueBatchReq(b, false)
+}
+
+// decodeQueueEnqueueBatchReqBorrowed decodes QueueEnqueueBatchReq while
+// borrowing ItemID, ConstraintKeys, Payload, and KeySample directly from b.
+// Callers must not retain those slices after b is reused or released.
+func decodeQueueEnqueueBatchReqBorrowed(b []byte) (QueueEnqueueBatchReq, error) {
+	return decodeQueueEnqueueBatchReq(b, true)
+}
+
+func decodeQueueEnqueueBatchReq(b []byte, borrow bool) (QueueEnqueueBatchReq, error) {
+	if len(b) > tcp.MaxBulkFrameBytes {
+		return QueueEnqueueBatchReq{}, fmt.Errorf("%w: queue enqueue batch request size %d exceeds max bulk frame size %d: %w",
+			ErrInvalidMessage, len(b), tcp.MaxBulkFrameBytes, tcp.ErrFrameTooLarge)
+	}
+	r := newBinReader(b)
+	var req QueueEnqueueBatchReq
+	var err error
+	if req.Header, err = r.getClientHeader(); err != nil {
+		return req, err
+	}
+	n, err := r.getUint32()
+	if err != nil {
+		return req, err
+	}
+	if n == 0 || n > MaxEnqueueBatchItems {
+		return req, fmt.Errorf("%w: queue enqueue batch item count %d must be in [1, %d]", ErrInvalidMessage, n, MaxEnqueueBatchItems)
+	}
+	if uint64(n) > uint64(r.remaining()/queueEnqueueReqMinWireSize) {
+		return req, fmt.Errorf("%w: queue enqueue batch item count %d exceeds remaining %d", ErrInvalidMessage, n, r.remaining())
+	}
+	req.Items = make([]stqueue.EnqueueReq, int(n))
+	for i := range req.Items {
+		if req.Items[i], err = r.getEnqueueBatchItemWithBorrow(borrow); err != nil {
+			return req, err
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return req, err
+	}
+	return req, nil
+}
+
+func wireErrWireSizeSafe(we WireError) (uint64, error) {
+	if we.Code == WireErrNone {
+		return 2, nil
+	}
+	msgLen := uint64(len(we.Msg))
+	dataLen := uint64(len(we.Data))
+	if msgLen > uint64(tcp.MaxBulkFrameBytes) || dataLen > uint64(tcp.MaxBulkFrameBytes) {
+		return 0, fmt.Errorf("%w: wire error payload exceeds max bulk frame size %d: %w",
+			ErrInvalidMessage, tcp.MaxBulkFrameBytes, tcp.ErrFrameTooLarge)
+	}
+	sz := uint64(2+4+4) + msgLen + dataLen
+	if sz > uint64(tcp.MaxBulkFrameBytes) {
+		return 0, fmt.Errorf("%w: wire error exceeds max bulk frame size %d: %w",
+			ErrInvalidMessage, tcp.MaxBulkFrameBytes, tcp.ErrFrameTooLarge)
+	}
+	return sz, nil
+}
+
+func queueEnqueueBatchRespHint(resp *QueueEnqueueBatchResp) (int, error) {
+	total, err := wireErrWireSizeSafe(resp.Err)
+	if err != nil {
+		return 0, err
+	}
+	if resp.Err.Code != WireErrNone {
+		return int(total), nil
+	}
+	if len(resp.Results) > MaxEnqueueBatchItems {
+		return 0, fmt.Errorf("%w: queue enqueue batch result count %d exceeds max %d: %w",
+			ErrInvalidMessage, len(resp.Results), MaxEnqueueBatchItems, stqueue.ErrInvalidArg)
+	}
+	if total > uint64(tcp.MaxBulkFrameBytes)-4 {
+		return 0, fmt.Errorf("%w: queue enqueue batch response exceeds max bulk frame size %d: %w",
+			ErrInvalidMessage, tcp.MaxBulkFrameBytes, tcp.ErrFrameTooLarge)
+	}
+	total += 4
+	for i := range resp.Results {
+		it := &resp.Results[i]
+		errSz, err := wireErrWireSizeSafe(it.Err)
+		if err != nil {
+			return 0, err
+		}
+		itemBytes := errSz
+		switch it.Err.Code {
+		case WireErrNone:
+			itemBytes += 8 + queueItemKeyWireSize
+		case WireErrQueueDuplicateItem:
+			itemBytes += queueItemKeyWireSize + 16
+		case WireErrQueueIdempotentDuplicate:
+			itemBytes += queueItemKeyWireSize
+		}
+		if itemBytes > uint64(tcp.MaxBulkFrameBytes) || total > uint64(tcp.MaxBulkFrameBytes)-itemBytes {
+			return 0, fmt.Errorf("%w: queue enqueue batch response exceeds max bulk frame size %d: %w",
+				ErrInvalidMessage, tcp.MaxBulkFrameBytes, tcp.ErrFrameTooLarge)
+		}
+		total += itemBytes
+	}
+	return int(total), nil
+}
+
+// EncodeQueueEnqueueBatchResp encodes QueueEnqueueBatchResp to compact binary form.
+func EncodeQueueEnqueueBatchResp(resp QueueEnqueueBatchResp) ([]byte, error) {
+	return appendQueueEnqueueBatchResp(nil, resp)
+}
+
+func appendQueueEnqueueBatchResp(dst []byte, resp QueueEnqueueBatchResp) ([]byte, error) {
+	hint, err := queueEnqueueBatchRespHint(&resp)
+	if err != nil {
+		return nil, err
+	}
+	return appendQueueEnqueueBatchRespWithHint(dst, resp, hint), nil
+}
+
+func appendQueueEnqueueBatchRespWithHint(dst []byte, resp QueueEnqueueBatchResp, hint int) []byte {
+	w := newBinWriterInto(dst, hint)
+	w.putWireError(resp.Err)
+	if resp.Err.Code != WireErrNone {
+		return w.buf
+	}
+	w.putUint32(uint32(len(resp.Results)))
+	for i := range resp.Results {
+		it := &resp.Results[i]
+		w.putWireError(it.Err)
+		switch it.Err.Code {
+		case WireErrNone:
+			w.putUint64(it.LSN)
+			w.putItemKey(it.ItemIDHash)
+		case WireErrQueueDuplicateItem:
+			w.putItemKey(it.ItemIDHash)
+			w.putBytes16(it.ExistingGroupID)
+		case WireErrQueueIdempotentDuplicate:
+			w.putItemKey(it.ItemIDHash)
+		}
+	}
+	return w.buf
+}
+
+func encodeQueueEnqueueBatchRespMaybePooled(poolResp bool, resp QueueEnqueueBatchResp) ([]byte, *[]byte, error) {
+	hint, err := queueEnqueueBatchRespHint(&resp)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !poolResp {
+		return appendQueueEnqueueBatchRespWithHint(nil, resp, hint), nil, nil
+	}
+	bp := acquireBinBuf(hint)
+	b := appendQueueEnqueueBatchRespWithHint((*bp)[:0], resp, hint)
+	*bp = b
+	return b, bp, nil
+}
+
+// DecodeQueueEnqueueBatchResp decodes QueueEnqueueBatchResp from binary bytes.
+func DecodeQueueEnqueueBatchResp(b []byte) (QueueEnqueueBatchResp, error) {
+	if len(b) > tcp.MaxBulkFrameBytes {
+		return QueueEnqueueBatchResp{}, fmt.Errorf("%w: queue enqueue batch response size %d exceeds max bulk frame size %d: %w",
+			ErrInvalidMessage, len(b), tcp.MaxBulkFrameBytes, tcp.ErrFrameTooLarge)
+	}
+	r := newBinReader(b)
+	var resp QueueEnqueueBatchResp
+	var err error
+	if resp.Err, err = r.getWireError(); err != nil {
+		return resp, err
+	}
+	if resp.Err.Code == WireErrNone {
+		n, err := r.getUint32()
+		if err != nil {
+			return resp, err
+		}
+		if n > MaxEnqueueBatchItems {
+			return resp, fmt.Errorf("%w: queue enqueue batch result count %d exceeds max %d", ErrInvalidMessage, n, MaxEnqueueBatchItems)
+		}
+		if uint64(n) > uint64(r.remaining()/queueEnqueueBatchItemMinWireSize) {
+			return resp, fmt.Errorf("%w: queue enqueue batch result count %d exceeds remaining %d", ErrInvalidMessage, n, r.remaining())
+		}
+		if n > 0 {
+			resp.Results = make([]QueueEnqueueBatchItemResp, int(n))
+			for i := range resp.Results {
+				it := &resp.Results[i]
+				if it.Err, err = r.getWireError(); err != nil {
+					return resp, err
+				}
+				switch it.Err.Code {
+				case WireErrNone:
+					if it.LSN, err = r.getUint64(); err != nil {
+						return resp, err
+					}
+					if it.ItemIDHash, err = r.getItemKey(); err != nil {
+						return resp, err
+					}
+				case WireErrQueueDuplicateItem:
+					if it.ItemIDHash, err = r.getItemKey(); err != nil {
+						return resp, err
+					}
+					if it.ExistingGroupID, err = r.getBytes16(); err != nil {
+						return resp, err
+					}
+				case WireErrQueueIdempotentDuplicate:
+					if it.ItemIDHash, err = r.getItemKey(); err != nil {
+						return resp, err
+					}
 				}
 			}
 		}

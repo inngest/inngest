@@ -153,6 +153,7 @@ const (
 	opQueueConfirmLeaseBatch
 	opQueueAckLeaseBatch
 	opQueueClaimWorkNode
+	opQueueEnqueueBatch
 	opUnknown
 	opCount
 )
@@ -230,6 +231,7 @@ var opNames = [opCount]string{
 	opQueueConfirmLeaseBatch: "queue_confirm_lease_batch",
 	opQueueAckLeaseBatch:     "queue_ack_lease_batch",
 	opQueueClaimWorkNode:     "queue_claim_work_node",
+	opQueueEnqueueBatch:      "queue_enqueue_batch",
 	opUnknown:                "unknown",
 }
 
@@ -306,6 +308,7 @@ var opShardKindIdx = [opCount]int{
 	opQueueConfirmLeaseBatch: shardKindIdxQueue,
 	opQueueAckLeaseBatch:     shardKindIdxQueue,
 	opQueueClaimWorkNode:     shardKindIdxQueue,
+	opQueueEnqueueBatch:      shardKindIdxQueue,
 	opUnknown:                shardKindIdxRun,
 }
 
@@ -352,6 +355,7 @@ var opIsWrite = [opCount]bool{
 	opQueueConfirmLeaseBatch: true,
 	opQueueAckLeaseBatch:     true,
 	opQueueClaimWorkNode:     true,
+	opQueueEnqueueBatch:      true,
 }
 
 func rpcOpForMsgID(msgID uint8) rpcOp {
@@ -500,6 +504,8 @@ func rpcOpForMsgID(msgID uint8) rpcOp {
 		return opQueueAckLeaseBatch
 	case MsgQueueClaimWorkNode:
 		return opQueueClaimWorkNode
+	case MsgQueueEnqueueBatch:
+		return opQueueEnqueueBatch
 	default:
 		return opUnknown
 	}

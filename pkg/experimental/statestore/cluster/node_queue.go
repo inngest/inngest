@@ -897,6 +897,119 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		out.respBP = bp
 		return msgID, b, out, encErr
 
+	case MsgQueueEnqueueBatch:
+		req, err := decodeQueueEnqueueBatchReqBorrowed(payload)
+		if err != nil {
+			b, bp, encErr := encodeQueueEnqueueBatchRespMaybePooled(poolResp, QueueEnqueueBatchResp{Err: EncodeWireError(err)})
+			decOut := queueDecodeErrOutcome(err)
+			decOut.respBP = bp
+			return msgID, b, decOut, encErr
+		}
+		first := &req.Items[0]
+		out := newQueueOutcome(
+			queueScopeFromPath(first.Pointer.Scope),
+			queueNonZero16(first.GroupID, first.Pointer.Scope.L4),
+			int64(len(payload)),
+		)
+		out.attributeQueue(first.Pointer.Scope)
+		ms, tbl, _, err := n.validateQueueShardByGroup(req.Header, first.Pointer.Scope.L4, true)
+		out.ms = ms
+		if err != nil {
+			out.wireErr = err
+			b, bp, encErr := encodeQueueEnqueueBatchRespMaybePooled(poolResp, QueueEnqueueBatchResp{Err: EncodeWireError(err)})
+			out.respBP = bp
+			return msgID, b, out, encErr
+		}
+		if tbl != nil {
+			for i := 1; i < len(req.Items); i++ {
+				scopeL4 := req.Items[i].Pointer.Scope.L4
+				if scopeL4 == first.Pointer.Scope.L4 {
+					continue
+				}
+				expected, ok := tbl.RouteQueueGroup(scopeL4)
+				if !ok || expected.ShardID != req.Header.ShardID {
+					routeErr := &WrongShardError{
+						ShardID:         req.Header.ShardID,
+						ExpectedShardID: expected.ShardID,
+						TableVersion:    tbl.Version,
+						Reason:          "queue enqueue batch item routes to a different shard",
+					}
+					out.wireErr = routeErr
+					b, bp, encErr := encodeQueueEnqueueBatchRespMaybePooled(poolResp, QueueEnqueueBatchResp{Err: EncodeWireError(routeErr)})
+					out.respBP = bp
+					return msgID, b, out, encErr
+				}
+			}
+		}
+		results := make([]QueueEnqueueBatchItemResp, len(req.Items))
+		var (
+			anyAttemptedWAL bool
+			midBatchAbort   error
+		)
+		err = ms.queue.withMutation(ctx, func(ctx context.Context, qTbl *queueengine.Table) error {
+			for i := range req.Items {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					if !anyAttemptedWAL {
+						return ctxErr
+					}
+					midBatchAbort = ctxErr
+					mapped := EncodeWireError(ctxErr)
+					for j := i; j < len(req.Items); j++ {
+						results[j] = QueueEnqueueBatchItemResp{Err: mapped}
+					}
+					return nil
+				}
+				res, opErr := qTbl.Enqueue(ctx, req.Items[i])
+				if opErr != nil {
+					if isEnqueueBatchShardErr(opErr) {
+						isUnknown := errors.Is(opErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(opErr, engine.ErrMutationOutcomeUnknown)
+						if !anyAttemptedWAL && !isUnknown {
+							return opErr
+						}
+						mappedErr := n.mapFencedError(req.Header.ShardID, opErr)
+						midBatchAbort = mappedErr
+						results[i] = QueueEnqueueBatchItemResp{Err: EncodeWireError(mappedErr)}
+						if i+1 < len(req.Items) {
+							tailErr := mappedErr
+							if isUnknown {
+								tailErr = n.enqueueBatchUnattemptedTailErr(ctx, ms, req.Header.ShardID)
+							}
+							tailWire := EncodeWireError(tailErr)
+							for j := i + 1; j < len(req.Items); j++ {
+								results[j] = QueueEnqueueBatchItemResp{Err: tailWire}
+							}
+						}
+						return nil
+					}
+					results[i] = QueueEnqueueBatchItemResp{
+						Err:             EncodeWireError(opErr),
+						ItemIDHash:      res.ItemIDHash,
+						ExistingGroupID: res.ExistingGroupID,
+					}
+					continue
+				}
+				anyAttemptedWAL = true
+				results[i] = QueueEnqueueBatchItemResp{
+					LSN:        res.LSN,
+					ItemIDHash: res.ItemIDHash,
+				}
+			}
+			return nil
+		})
+		err = n.mapFencedError(req.Header.ShardID, err)
+		if err != nil {
+			out.wireErr = err
+		} else if midBatchAbort != nil {
+			out.wireErr = midBatchAbort
+		}
+		wireResp := QueueEnqueueBatchResp{Err: EncodeWireError(err)}
+		if err == nil {
+			wireResp.Results = results
+		}
+		b, bp, encErr := encodeQueueEnqueueBatchRespMaybePooled(poolResp, wireResp)
+		out.respBP = bp
+		return msgID, b, out, encErr
+
 	case MsgQueueClaimBatch:
 		req, err := DecodeQueueClaimBatchReq(payload)
 		if err != nil {
@@ -2515,6 +2628,38 @@ func (n *Node) dispatchQueueClientRPC(ctx context.Context, msgID uint8, payload 
 		err := fmt.Errorf("%w: unsupported queue client msgID %d", ErrInvalidMessage, msgID)
 		return msgID, EncodeErrorResp(err), queueDecodeErrOutcome(err), nil
 	}
+}
+
+// isEnqueueBatchShardErr reports whether an enqueue error represents a shard,
+// replication, overload, or context failure rather than a per-item logical
+// rejection (such as duplicate, singleton conflict, canceled, or invalid arg).
+func isEnqueueBatchShardErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, stqueue.ErrDuplicateItem) ||
+		errors.Is(err, stqueue.ErrIdempotentDuplicate) ||
+		errors.Is(err, stqueue.ErrSingletonExists) ||
+		errors.Is(err, stqueue.ErrCanceled) ||
+		errors.Is(err, stqueue.ErrInvalidArg) {
+		return false
+	}
+	return true
+}
+
+// enqueueBatchUnattemptedTailErr returns a retryable non-unknown error for
+// unattempted tail items after an earlier item failed with
+// ErrMutationOutcomeUnknown, so callers can safely retry the unattempted tail.
+func (n *Node) enqueueBatchUnattemptedTailErr(ctx context.Context, ms *mountedShard, shardID uint32) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if ms != nil && ms.replica != nil {
+		if pwErr := ms.replica.CheckPrimaryWrite(); pwErr != nil {
+			return pwErr
+		}
+	}
+	return n.mapFencedError(shardID, stqueue.ErrFenced)
 }
 
 func wakeGroupScope(req stqueue.WakeGroupReq) [16]byte {

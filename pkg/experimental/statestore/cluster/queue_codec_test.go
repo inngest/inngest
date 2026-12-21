@@ -1,13 +1,17 @@
 package cluster
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -1208,27 +1212,27 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 		assertCodecRoundTrip(t, "StatsReq", QueueStatsReq{Header: hdr}, EncodeQueueStatsReq, DecodeQueueStatsReq)
 		assertCodecRoundTrip(t, "StatsResp/ok", QueueStatsResp{
 			Stats: stqueue.QueueStats{
-				BacklogSize:        100,
-				InProgCount:        5,
-				ReadyPointerCount:  12,
-				ParkedPointerCount: 3,
+				BacklogSize:          100,
+				InProgCount:          5,
+				ReadyPointerCount:    12,
+				ParkedPointerCount:   3,
 				HotItemCount:         60,
 				L0ItemCount:          20,
 				ColdItemCount:        20,
 				PendingFinalizeCount: 2,
 				AllocatedHotChunks:   10,
-				AllocatedHotBytes:  40960,
-				AdaptiveKHot:       64,
-				OverlayBytes:       8192,
-				CommittedLSN:       900,
-				PersistedCommitLSN: 880,
-				AppliedLSN:         900,
-				CheckpointLSN:      850,
-				CanceledGroups:     4,
-				CanceledItems:      11,
-				CanceledPointers:   2,
-				BulkCancelRules:    1,
-				ScavengeDropped:    7,
+				AllocatedHotBytes:    40960,
+				AdaptiveKHot:         64,
+				OverlayBytes:         8192,
+				CommittedLSN:         900,
+				PersistedCommitLSN:   880,
+				AppliedLSN:           900,
+				CheckpointLSN:        850,
+				CanceledGroups:       4,
+				CanceledItems:        11,
+				CanceledPointers:     2,
+				BulkCancelRules:      1,
+				ScavengeDropped:      7,
 			},
 		}, EncodeQueueStatsResp, DecodeQueueStatsResp)
 		assertCodecRoundTrip(t, "StatsResp/err", QueueStatsResp{Err: sampleWireErr}, EncodeQueueStatsResp, DecodeQueueStatsResp)
@@ -1638,5 +1642,576 @@ func TestQueueCodecExtendedOpsRoundTripAndFraming(t *testing.T) {
 		assertCodecRoundTrip(t, "InspectRunResp/err", QueueInspectRunResp{
 			Err: sampleWireErr,
 		}, EncodeQueueInspectRunResp, DecodeQueueInspectRunResp)
+	})
+}
+
+func TestQueueCodecEnqueueBatchRoundTrip(t *testing.T) {
+	hdr := ClientHeader{ShardID: 19, Epoch: 7, TableVersion: 41}
+	ptr1 := testQueuePointer(3)
+	ptr2 := testQueuePointer(11)
+	gid1 := testBytes16(0x11)
+	gid2 := testBytes16(0x22)
+	itemHash1 := stqueue.HashItemID([]byte("batch-item-1"))
+	itemHash2 := stqueue.HashItemID([]byte("batch-item-2"))
+	itemHash3 := stqueue.HashItemID([]byte("batch-item-3"))
+
+	reqIn := QueueEnqueueBatchReq{
+		Header: hdr,
+		Items: []stqueue.EnqueueReq{
+			{
+				Pointer:            ptr1,
+				ItemID:             []byte("batch-item-1"),
+				GroupID:            gid1,
+				AtMS:               1766000001234,
+				Flags:              0x0305,
+				Attempt:            4,
+				PointerFlags:       stqueue.PointerFlagSequential,
+				Sequential:         true,
+				ConstraintKeys:     []byte("ck-tenant-1"),
+				Payload:            []byte(`{"step":1}`),
+				RawKeyHash:         0xdeadbeefcafebabe,
+				KeySample:          []byte("user-42"),
+				PriorityHint:       250,
+				PriorityVersion:    98765,
+				PriorityScopeLevel: stqueue.ScopeLevelL3,
+				SingletonKeyHash:   stqueue.HashSingletonKey("batch-sgl-1"),
+				HasSingletonKey:    true,
+				TrackSingleton:     true,
+				FinalizeOnEmpty:    true,
+			},
+			{
+				Pointer: ptr2,
+				ItemID:  []byte("batch-item-2"),
+				GroupID: gid2,
+				AtMS:    1766000005678,
+			},
+		},
+	}
+
+	wireReq, err := EncodeQueueEnqueueBatchReq(reqIn)
+	if err != nil {
+		t.Fatalf("EncodeQueueEnqueueBatchReq: %v", err)
+	}
+	gotReq, err := DecodeQueueEnqueueBatchReq(wireReq)
+	if err != nil {
+		t.Fatalf("DecodeQueueEnqueueBatchReq: %v", err)
+	}
+	if !reflect.DeepEqual(gotReq, reqIn) {
+		t.Fatalf("QueueEnqueueBatchReq mismatch:\ngot:  %+v\nwant: %+v", gotReq, reqIn)
+	}
+	assertTruncatedAndTrailing(t, "QueueEnqueueBatchReq", wireReq, DecodeQueueEnqueueBatchReq)
+
+	// Verify appendQueueEnqueueBatchReq reuses caller-provided capacity without reallocating.
+	reused := make([]byte, 0, len(wireReq)+16)
+	appended, err := appendQueueEnqueueBatchReq(reused, reqIn)
+	if err != nil {
+		t.Fatalf("appendQueueEnqueueBatchReq: %v", err)
+	}
+	if !bytes.Equal(appended, wireReq) || &appended[0] != &reused[:1][0] {
+		t.Fatalf("appendQueueEnqueueBatchReq did not reuse backing buffer or match EncodeQueueEnqueueBatchReq")
+	}
+
+	// Verify borrowed decode aliases wireReq with cap == len (3-index slices)
+	// while copied decode does not alias wireReq.
+	borrowed, err := decodeQueueEnqueueBatchReqBorrowed(wireReq)
+	if err != nil {
+		t.Fatalf("decodeQueueEnqueueBatchReqBorrowed: %v", err)
+	}
+	if !reflect.DeepEqual(borrowed, reqIn) {
+		t.Fatalf("borrowed decode mismatch:\ngot:  %+v\nwant: %+v", borrowed, reqIn)
+	}
+	if cap(borrowed.Items[0].ItemID) != len(borrowed.Items[0].ItemID) ||
+		cap(borrowed.Items[0].ConstraintKeys) != len(borrowed.Items[0].ConstraintKeys) ||
+		cap(borrowed.Items[0].Payload) != len(borrowed.Items[0].Payload) ||
+		cap(borrowed.Items[0].KeySample) != len(borrowed.Items[0].KeySample) {
+		t.Fatalf("borrowed slices must be 3-index sliced (cap == len)")
+	}
+	wireCopy := append([]byte(nil), wireReq...)
+	borrowedCopy, err := decodeQueueEnqueueBatchReqBorrowed(wireCopy)
+	if err != nil {
+		t.Fatalf("decodeQueueEnqueueBatchReqBorrowed(copy): %v", err)
+	}
+	if &borrowedCopy.Items[0].Payload[0] != &wireCopy[bytes.Index(wireCopy, reqIn.Items[0].Payload)] {
+		t.Fatalf("borrowed Payload must alias input wire slice")
+	}
+	if &gotReq.Items[0].Payload[0] == &wireReq[bytes.Index(wireReq, reqIn.Items[0].Payload)] {
+		t.Fatalf("DecodeQueueEnqueueBatchReq must copy Payload bytes")
+	}
+
+	respCases := []struct {
+		name string
+		in   QueueEnqueueBatchResp
+		want QueueEnqueueBatchResp
+	}{
+		{
+			name: "mixed_item_results",
+			in: QueueEnqueueBatchResp{
+				Results: []QueueEnqueueBatchItemResp{
+					{
+						LSN:        1001,
+						ItemIDHash: itemHash1,
+					},
+					{
+						Err:             EncodeWireError(stqueue.ErrDuplicateItem),
+						ItemIDHash:      itemHash2,
+						ExistingGroupID: gid2,
+					},
+					{
+						Err:        EncodeWireError(stqueue.ErrIdempotentDuplicate),
+						ItemIDHash: itemHash3,
+					},
+					{
+						Err:             EncodeWireError(stqueue.ErrCanceled),
+						LSN:             999,
+						ItemIDHash:      itemHash1,
+						ExistingGroupID: gid1,
+					},
+				},
+			},
+			want: QueueEnqueueBatchResp{
+				Results: []QueueEnqueueBatchItemResp{
+					{
+						LSN:        1001,
+						ItemIDHash: itemHash1,
+					},
+					{
+						Err:             EncodeWireError(stqueue.ErrDuplicateItem),
+						ItemIDHash:      itemHash2,
+						ExistingGroupID: gid2,
+					},
+					{
+						Err:        EncodeWireError(stqueue.ErrIdempotentDuplicate),
+						ItemIDHash: itemHash3,
+					},
+					{
+						Err: EncodeWireError(stqueue.ErrCanceled),
+					},
+				},
+			},
+		},
+		{
+			name: "empty_results",
+			in:   QueueEnqueueBatchResp{},
+			want: QueueEnqueueBatchResp{},
+		},
+		{
+			name: "top_level_err_omits_results",
+			in: QueueEnqueueBatchResp{
+				Err: EncodeWireError(&NotPrimaryError{ShardID: 19, PrimaryNode: "n2", PrimaryAddr: "127.0.0.1:9002", Term: 4}),
+				Results: []QueueEnqueueBatchItemResp{
+					{LSN: 1, ItemIDHash: itemHash1},
+				},
+			},
+			want: QueueEnqueueBatchResp{
+				Err: EncodeWireError(&NotPrimaryError{ShardID: 19, PrimaryNode: "n2", PrimaryAddr: "127.0.0.1:9002", Term: 4}),
+			},
+		},
+	}
+	for _, tc := range respCases {
+		t.Run("resp/"+tc.name, func(t *testing.T) {
+			b, err := EncodeQueueEnqueueBatchResp(tc.in)
+			if err != nil {
+				t.Fatalf("EncodeQueueEnqueueBatchResp: %v", err)
+			}
+			got, err := DecodeQueueEnqueueBatchResp(b)
+			if err != nil {
+				t.Fatalf("DecodeQueueEnqueueBatchResp: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("mismatch:\ngot:  %+v\nwant: %+v", got, tc.want)
+			}
+			assertTruncatedAndTrailing(t, "QueueEnqueueBatchResp/"+tc.name, b, DecodeQueueEnqueueBatchResp)
+
+			// Verify pooled encoder produces identical bytes.
+			pb, bp, err := encodeQueueEnqueueBatchRespMaybePooled(true, tc.in)
+			if err != nil {
+				t.Fatalf("encodeQueueEnqueueBatchRespMaybePooled: %v", err)
+			}
+			if !bytes.Equal(pb, b) {
+				t.Fatalf("pooled bytes mismatch")
+			}
+			releaseBinBuf(bp)
+		})
+	}
+}
+
+func TestQueueCodecEnqueueBatchGoldenBytes(t *testing.T) {
+	// Pin exact wire layout with non-zero values for every field of
+	// QueueEnqueueBatchReq and QueueEnqueueBatchResp.
+	var l1, l2, l3, l4, gid, sgl [16]byte
+	for i := range 16 {
+		l1[i] = byte(0x10 + i)
+		l2[i] = byte(0x20 + i)
+		l3[i] = byte(0x30 + i)
+		l4[i] = byte(0x40 + i)
+		gid[i] = byte(0x50 + i)
+		sgl[i] = byte(0x60 + i)
+	}
+	req := QueueEnqueueBatchReq{
+		Header: ClientHeader{
+			ShardID:      0x01020304,
+			Epoch:        0x1112131415161718,
+			TableVersion: 0x2122232425262728,
+		},
+		Items: []stqueue.EnqueueReq{
+			{
+				Pointer: stqueue.PointerKey{
+					Scope:     stqueue.ScopePath{L1: l1, L2: l2, L3: l3, L4: l4},
+					BucketVer: 0x05060708,
+					BucketID:  0x3132333435363738,
+					KeyHash:   0x4142434445464748,
+				},
+				ItemID:             []byte{0xaa, 0xbb},
+				GroupID:            gid,
+				AtMS:               0x0102030405060708,
+				Flags:              0x090a,
+				Attempt:            0x0b0c0d0e,
+				PointerFlags:       0x0f10,
+				Sequential:         true,
+				ConstraintKeys:     []byte{0xcc, 0xdd, 0xee},
+				Payload:            []byte{0xde, 0xad, 0xbe, 0xef},
+				RawKeyHash:         0x5152535455565758,
+				KeySample:          []byte{0x77},
+				PriorityHint:       0x1234,
+				PriorityVersion:    0x6162636465666768,
+				PriorityScopeLevel: 0x04,
+				SingletonKeyHash:   sgl,
+				HasSingletonKey:    true,
+				TrackSingleton:     true,
+				FinalizeOnEmpty:    true,
+			},
+		},
+	}
+
+	var wantReq []byte
+	wantReq = binary.LittleEndian.AppendUint32(wantReq, 0x01020304)
+	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0x1112131415161718)
+	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0x2122232425262728)
+	wantReq = binary.LittleEndian.AppendUint32(wantReq, 1) // Count
+	wantReq = append(wantReq, l1[:]...)
+	wantReq = append(wantReq, l2[:]...)
+	wantReq = append(wantReq, l3[:]...)
+	wantReq = append(wantReq, l4[:]...)
+	wantReq = binary.LittleEndian.AppendUint32(wantReq, 0x05060708)
+	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0x3132333435363738)
+	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0x4142434445464748)
+	wantReq = binary.LittleEndian.AppendUint32(wantReq, 2)
+	wantReq = append(wantReq, 0xaa, 0xbb)
+	wantReq = append(wantReq, gid[:]...)
+	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0x0102030405060708)
+	wantReq = binary.LittleEndian.AppendUint16(wantReq, 0x090a)
+	wantReq = binary.LittleEndian.AppendUint32(wantReq, 0x0b0c0d0e)
+	wantReq = binary.LittleEndian.AppendUint16(wantReq, 0x0f10)
+	wantReq = append(wantReq, 1) // Sequential
+	wantReq = binary.LittleEndian.AppendUint32(wantReq, 3)
+	wantReq = append(wantReq, 0xcc, 0xdd, 0xee)
+	wantReq = binary.LittleEndian.AppendUint32(wantReq, 4)
+	wantReq = append(wantReq, 0xde, 0xad, 0xbe, 0xef)
+	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0x5152535455565758)
+	wantReq = binary.LittleEndian.AppendUint32(wantReq, 1)
+	wantReq = append(wantReq, 0x77)
+	wantReq = binary.LittleEndian.AppendUint16(wantReq, 0x1234)
+	wantReq = binary.LittleEndian.AppendUint64(wantReq, 0x6162636465666768)
+	wantReq = append(wantReq, 0x04) // PriorityScopeLevel
+	wantReq = append(wantReq, sgl[:]...)
+	wantReq = append(wantReq, 1)                                                              // HasSingletonKey
+	wantReq = append(wantReq, queueEnqueueFlagTrackSingleton|queueEnqueueFlagFinalizeOnEmpty) // flags = 0x03
+
+	gotReqBytes, err := EncodeQueueEnqueueBatchReq(req)
+	if err != nil {
+		t.Fatalf("EncodeQueueEnqueueBatchReq: %v", err)
+	}
+	if !bytes.Equal(gotReqBytes, wantReq) {
+		t.Fatalf("QueueEnqueueBatchReq golden bytes mismatch:\ngot:  %x\nwant: %x", gotReqBytes, wantReq)
+	}
+
+	var hash1, hash2 stqueue.ItemKey
+	for i := range 16 {
+		hash1[i] = byte(0x80 + i)
+		hash2[i] = byte(0x90 + i)
+	}
+	resp := QueueEnqueueBatchResp{
+		Results: []QueueEnqueueBatchItemResp{
+			{
+				LSN:        0x7172737475767778,
+				ItemIDHash: hash1,
+			},
+			{
+				Err:             WireError{Code: WireErrQueueDuplicateItem, Msg: "dup"},
+				ItemIDHash:      hash2,
+				ExistingGroupID: gid,
+			},
+		},
+	}
+
+	var wantResp []byte
+	wantResp = binary.LittleEndian.AppendUint16(wantResp, uint16(WireErrNone))
+	wantResp = binary.LittleEndian.AppendUint32(wantResp, 2)
+	// Item 0: ok
+	wantResp = binary.LittleEndian.AppendUint16(wantResp, uint16(WireErrNone))
+	wantResp = binary.LittleEndian.AppendUint64(wantResp, 0x7172737475767778)
+	wantResp = append(wantResp, hash1[:]...)
+	// Item 1: duplicate
+	wantResp = binary.LittleEndian.AppendUint16(wantResp, uint16(WireErrQueueDuplicateItem))
+	wantResp = binary.LittleEndian.AppendUint32(wantResp, 3)
+	wantResp = append(wantResp, "dup"...)
+	wantResp = binary.LittleEndian.AppendUint32(wantResp, 0) // empty Data
+	wantResp = append(wantResp, hash2[:]...)
+	wantResp = append(wantResp, gid[:]...)
+
+	gotRespBytes, err := EncodeQueueEnqueueBatchResp(resp)
+	if err != nil {
+		t.Fatalf("EncodeQueueEnqueueBatchResp: %v", err)
+	}
+	if !bytes.Equal(gotRespBytes, wantResp) {
+		t.Fatalf("QueueEnqueueBatchResp golden bytes mismatch:\ngot:  %x\nwant: %x", gotRespBytes, wantResp)
+	}
+}
+
+func TestQueueCodecEnqueueBatchCapsAndMalformed(t *testing.T) {
+	hdr := ClientHeader{ShardID: 7, Epoch: 2, TableVersion: 9}
+	ptr := testQueuePointer(5)
+
+	validItem := func(id string) stqueue.EnqueueReq {
+		return stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(id),
+			AtMS:    1000,
+		}
+	}
+
+	// 1. Empty batch rejected on encode.
+	if _, err := EncodeQueueEnqueueBatchReq(QueueEnqueueBatchReq{Header: hdr}); !errors.Is(err, ErrInvalidMessage) || !errors.Is(err, stqueue.ErrInvalidArg) {
+		t.Fatalf("EncodeQueueEnqueueBatchReq(empty): got %v, want ErrInvalidMessage & ErrInvalidArg", err)
+	}
+
+	// 2. Exact MaxEnqueueBatchItems encodes and decodes cleanly; +1 fails.
+	exactItems := make([]stqueue.EnqueueReq, MaxEnqueueBatchItems)
+	for i := range exactItems {
+		exactItems[i] = validItem(fmt.Sprintf("it-%d", i))
+	}
+	exactWire, err := EncodeQueueEnqueueBatchReq(QueueEnqueueBatchReq{Header: hdr, Items: exactItems})
+	if err != nil {
+		t.Fatalf("EncodeQueueEnqueueBatchReq(MaxEnqueueBatchItems): %v", err)
+	}
+	gotExact, err := DecodeQueueEnqueueBatchReq(exactWire)
+	if err != nil || len(gotExact.Items) != MaxEnqueueBatchItems {
+		t.Fatalf("DecodeQueueEnqueueBatchReq(MaxEnqueueBatchItems): len=%d err=%v", len(gotExact.Items), err)
+	}
+	tooMany := append(exactItems, validItem("extra"))
+	if _, err := EncodeQueueEnqueueBatchReq(QueueEnqueueBatchReq{Header: hdr, Items: tooMany}); !errors.Is(err, ErrInvalidMessage) || !errors.Is(err, stqueue.ErrInvalidArg) {
+		t.Fatalf("EncodeQueueEnqueueBatchReq(Max+1): got %v, want ErrInvalidMessage & ErrInvalidArg", err)
+	}
+
+	// 3. Per-item field caps on encode.
+	badItemCases := []struct {
+		name string
+		item stqueue.EnqueueReq
+	}{
+		{"empty_item_id", stqueue.EnqueueReq{Pointer: ptr, ItemID: nil}},
+		{"oversized_item_id", stqueue.EnqueueReq{Pointer: ptr, ItemID: bytes.Repeat([]byte("a"), stqueue.MaxItemIDBytes+1)}},
+		{"oversized_constraint_keys", stqueue.EnqueueReq{Pointer: ptr, ItemID: []byte("ok"), ConstraintKeys: bytes.Repeat([]byte("c"), stqueue.MaxConstraintKeysBytes+1)}},
+		{"oversized_payload", stqueue.EnqueueReq{Pointer: ptr, ItemID: []byte("ok"), Payload: make([]byte, stqueue.MaxItemPayloadBytes+1)}},
+	}
+	for _, tc := range badItemCases {
+		t.Run("encode/"+tc.name, func(t *testing.T) {
+			if _, err := EncodeQueueEnqueueBatchReq(QueueEnqueueBatchReq{Header: hdr, Items: []stqueue.EnqueueReq{tc.item}}); !errors.Is(err, ErrInvalidMessage) || !errors.Is(err, stqueue.ErrInvalidArg) {
+				t.Fatalf("got %v, want ErrInvalidMessage & ErrInvalidArg", err)
+			}
+		})
+	}
+
+	// 4. Total batch wire size > tcp.MaxBulkFrameBytes rejected on encode before allocating.
+	sharedThreeMiB := make([]byte, stqueue.MaxItemPayloadBytes) // 3 MiB each
+	oversizedBatch := make([]stqueue.EnqueueReq, 14)            // 14 * 3 MiB = 42 MiB > 40 MiB
+	for i := range oversizedBatch {
+		oversizedBatch[i] = stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte(fmt.Sprintf("big-%d", i)),
+			Payload: sharedThreeMiB,
+		}
+	}
+	if _, err := EncodeQueueEnqueueBatchReq(QueueEnqueueBatchReq{Header: hdr, Items: oversizedBatch}); !errors.Is(err, ErrInvalidMessage) || !errors.Is(err, tcp.ErrFrameTooLarge) || !errors.Is(err, stqueue.ErrInvalidArg) {
+		t.Fatalf("EncodeQueueEnqueueBatchReq(42 MiB): got %v, want ErrInvalidMessage & ErrFrameTooLarge & ErrInvalidArg", err)
+	}
+
+	// 5. Decode rejects > tcp.MaxBulkFrameBytes frame immediately.
+	oversizedRaw := make([]byte, tcp.MaxBulkFrameBytes+1)
+	if _, err := DecodeQueueEnqueueBatchReq(oversizedRaw); !errors.Is(err, ErrInvalidMessage) || !errors.Is(err, tcp.ErrFrameTooLarge) {
+		t.Fatalf("DecodeQueueEnqueueBatchReq(>MaxBulkFrameBytes): got %v, want ErrInvalidMessage & ErrFrameTooLarge", err)
+	}
+	if _, err := DecodeQueueEnqueueBatchResp(oversizedRaw); !errors.Is(err, ErrInvalidMessage) || !errors.Is(err, tcp.ErrFrameTooLarge) {
+		t.Fatalf("DecodeQueueEnqueueBatchResp(>MaxBulkFrameBytes): got %v, want ErrInvalidMessage & ErrFrameTooLarge", err)
+	}
+
+	// 6. Decode rejects count == 0, count == MaxEnqueueBatchItems+1, and huge count without OOM.
+	for _, count := range []uint32{0, MaxEnqueueBatchItems + 1, 1_000_000, 0x7fffffff} {
+		var raw []byte
+		raw = binary.LittleEndian.AppendUint32(raw, hdr.ShardID)
+		raw = binary.LittleEndian.AppendUint64(raw, hdr.Epoch)
+		raw = binary.LittleEndian.AppendUint64(raw, hdr.TableVersion)
+		raw = binary.LittleEndian.AppendUint32(raw, count)
+		if _, err := DecodeQueueEnqueueBatchReq(raw); !errors.Is(err, ErrInvalidMessage) {
+			t.Fatalf("DecodeQueueEnqueueBatchReq(count=%d): got %v, want ErrInvalidMessage", count, err)
+		}
+	}
+
+	// 7. Decode rejects count == MaxEnqueueBatchItems+1 even with enough bytes, before slice alloc.
+	rawHeader := exactWire[:queueClientHeaderSize]
+	oneItemWire := exactWire[queueClientHeaderSize+4 : queueClientHeaderSize+4+enqueueReqWireSize(&exactItems[0])]
+	var tooManyWire []byte
+	tooManyWire = append(tooManyWire, rawHeader...)
+	tooManyWire = binary.LittleEndian.AppendUint32(tooManyWire, MaxEnqueueBatchItems+1)
+	for range MaxEnqueueBatchItems + 1 {
+		tooManyWire = append(tooManyWire, oneItemWire...)
+	}
+	if _, err := DecodeQueueEnqueueBatchReq(tooManyWire); !errors.Is(err, ErrInvalidMessage) {
+		t.Fatalf("DecodeQueueEnqueueBatchReq(Max+1 full wire): got %v, want ErrInvalidMessage", err)
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		_, _ = DecodeQueueEnqueueBatchReq(tooManyWire)
+	})
+	if allocs > 10 {
+		t.Fatalf("DecodeQueueEnqueueBatchReq(Max+1) allocated too much (%v allocs)", allocs)
+	}
+
+	// 8. Decode rejects forged per-item field lengths exceeding caps before allocation.
+	buildForgedItemWire := func(itemIDLen, ckLen, plLen uint32) []byte {
+		var b []byte
+		b = binary.LittleEndian.AppendUint32(b, hdr.ShardID)
+		b = binary.LittleEndian.AppendUint64(b, hdr.Epoch)
+		b = binary.LittleEndian.AppendUint64(b, hdr.TableVersion)
+		b = binary.LittleEndian.AppendUint32(b, 1) // count = 1
+		// PointerKey (84 bytes)
+		b = append(b, make([]byte, queuePointerKeyWireSize)...)
+		// ItemID
+		b = binary.LittleEndian.AppendUint32(b, itemIDLen)
+		if itemIDLen <= stqueue.MaxItemIDBytes {
+			b = append(b, make([]byte, itemIDLen)...)
+		} else {
+			b = append(b, make([]byte, queueEnqueueReqMinWireSize)...)
+			return b
+		}
+		// GroupID(16) + AtMS(8) + Flags(2) + Attempt(4) + PointerFlags(2) + Sequential(1) = 33
+		b = append(b, make([]byte, 33)...)
+		// ConstraintKeys
+		b = binary.LittleEndian.AppendUint32(b, ckLen)
+		if ckLen <= stqueue.MaxConstraintKeysBytes {
+			b = append(b, make([]byte, ckLen)...)
+		} else {
+			b = append(b, make([]byte, queueEnqueueReqMinWireSize)...)
+			return b
+		}
+		// Payload
+		b = binary.LittleEndian.AppendUint32(b, plLen)
+		b = append(b, make([]byte, queueEnqueueReqMinWireSize)...)
+		return b
+	}
+
+	if _, err := DecodeQueueEnqueueBatchReq(buildForgedItemWire(0, 0, 0)); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("DecodeQueueEnqueueBatchReq(empty ItemID): got %v, want ErrInvalidMessage", err)
+	}
+	if _, err := DecodeQueueEnqueueBatchReq(buildForgedItemWire(stqueue.MaxItemIDBytes+1, 0, 0)); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("DecodeQueueEnqueueBatchReq(ItemID>max): got %v, want ErrInvalidMessage exceeding max", err)
+	}
+	if _, err := DecodeQueueEnqueueBatchReq(buildForgedItemWire(4, stqueue.MaxConstraintKeysBytes+1, 0)); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("DecodeQueueEnqueueBatchReq(ConstraintKeys>max): got %v, want ErrInvalidMessage exceeding max", err)
+	}
+	if _, err := DecodeQueueEnqueueBatchReq(buildForgedItemWire(4, 0, stqueue.MaxItemPayloadBytes+1)); !errors.Is(err, ErrInvalidMessage) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("DecodeQueueEnqueueBatchReq(Payload>max): got %v, want ErrInvalidMessage exceeding max", err)
+	}
+
+	// 9. Response caps on encode and decode.
+	tooManyResps := make([]QueueEnqueueBatchItemResp, MaxEnqueueBatchItems+1)
+	if _, err := EncodeQueueEnqueueBatchResp(QueueEnqueueBatchResp{Results: tooManyResps}); !errors.Is(err, ErrInvalidMessage) || !errors.Is(err, stqueue.ErrInvalidArg) {
+		t.Fatalf("EncodeQueueEnqueueBatchResp(Max+1): got %v, want ErrInvalidMessage & ErrInvalidArg", err)
+	}
+	for _, count := range []uint32{MaxEnqueueBatchItems + 1, 1_000_000, 0x7fffffff} {
+		var rawResp []byte
+		rawResp = binary.LittleEndian.AppendUint16(rawResp, uint16(WireErrNone))
+		rawResp = binary.LittleEndian.AppendUint32(rawResp, count)
+		if _, err := DecodeQueueEnqueueBatchResp(rawResp); !errors.Is(err, ErrInvalidMessage) {
+			t.Fatalf("DecodeQueueEnqueueBatchResp(count=%d): got %v, want ErrInvalidMessage", count, err)
+		}
+	}
+}
+
+func FuzzDecodeQueueEnqueueBatchReq(f *testing.F) {
+	seedReq := QueueEnqueueBatchReq{
+		Header: ClientHeader{ShardID: 3, Epoch: 1, TableVersion: 2},
+		Items: []stqueue.EnqueueReq{
+			{
+				Pointer:        testQueuePointer(1),
+				ItemID:         []byte("fuzz-1"),
+				GroupID:        testBytes16(0x10),
+				AtMS:           123456,
+				ConstraintKeys: []byte("ck"),
+				Payload:        []byte("payload"),
+				KeySample:      []byte("ks"),
+				TrackSingleton: true,
+			},
+		},
+	}
+	if wire, err := EncodeQueueEnqueueBatchReq(seedReq); err == nil {
+		f.Add(wire)
+		f.Add(wire[:len(wire)/2])
+	}
+	f.Add([]byte{})
+	f.Add([]byte{1, 2, 3, 4})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		req, err := DecodeQueueEnqueueBatchReq(data)
+		if err != nil {
+			return
+		}
+		reenc, err := EncodeQueueEnqueueBatchReq(req)
+		if err != nil {
+			t.Fatalf("re-encode failed for decoded QueueEnqueueBatchReq: %v", err)
+		}
+		req2, err := DecodeQueueEnqueueBatchReq(reenc)
+		if err != nil {
+			t.Fatalf("re-decode failed: %v", err)
+		}
+		if !reflect.DeepEqual(req, req2) {
+			t.Fatalf("fuzz round-trip mismatch")
+		}
+	})
+}
+
+func FuzzDecodeQueueEnqueueBatchResp(f *testing.F) {
+	seedOK := QueueEnqueueBatchResp{
+		Results: []QueueEnqueueBatchItemResp{
+			{LSN: 42, ItemIDHash: stqueue.HashItemID([]byte("a"))},
+			{Err: EncodeWireError(stqueue.ErrDuplicateItem), ItemIDHash: stqueue.HashItemID([]byte("b")), ExistingGroupID: testBytes16(0x20)},
+			{Err: EncodeWireError(stqueue.ErrIdempotentDuplicate), ItemIDHash: stqueue.HashItemID([]byte("c"))},
+			{Err: EncodeWireError(stqueue.ErrCanceled)},
+		},
+	}
+	if wire, err := EncodeQueueEnqueueBatchResp(seedOK); err == nil {
+		f.Add(wire)
+		f.Add(wire[:len(wire)/2])
+	}
+	if wire, err := EncodeQueueEnqueueBatchResp(QueueEnqueueBatchResp{Err: EncodeWireError(ErrNotPrimary)}); err == nil {
+		f.Add(wire)
+	}
+	f.Add([]byte{})
+	f.Add([]byte{0, 0, 1, 0, 0, 0})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		resp, err := DecodeQueueEnqueueBatchResp(data)
+		if err != nil {
+			return
+		}
+		reenc, err := EncodeQueueEnqueueBatchResp(resp)
+		if err != nil {
+			t.Fatalf("re-encode failed for decoded QueueEnqueueBatchResp: %v", err)
+		}
+		resp2, err := DecodeQueueEnqueueBatchResp(reenc)
+		if err != nil {
+			t.Fatalf("re-decode failed: %v", err)
+		}
+		if !reflect.DeepEqual(resp, resp2) {
+			t.Fatalf("fuzz round-trip mismatch")
+		}
 	})
 }

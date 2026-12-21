@@ -335,6 +335,345 @@ func (c *Client) QueueEnqueue(ctx context.Context, req stqueue.EnqueueReq) (stqu
 	}, nil
 }
 
+// maxControlLaneEnqueueBatchItems caps the item count that QueueEnqueueBatch
+// sends over the 256 KiB control lane. Larger batches always use CallBulk so
+// error responses with per-item wire error details never overflow the control
+// lane and surface as ErrMutationOutcomeUnknown.
+const maxControlLaneEnqueueBatchItems = 16
+
+// QueueEnqueueBatch enqueues a batch of items, grouping items by their target
+// queue shard (from Pointer.Scope.L4) and preserving exact input index order
+// in the returned slice. Batches exceeding MaxSmallFrameBytes or
+// maxControlLaneEnqueueBatchItems route over the bulk transport lane
+// automatically. When any item or shard RPC fails, the returned error is
+// non-nil while the returned slice preserves per-item outcomes at every input
+// index.
+func (c *Client) QueueEnqueueBatch(ctx context.Context, reqs []stqueue.EnqueueReq) ([]QueueEnqueueBatchItemResult, error) {
+	n := len(reqs)
+	if n == 0 {
+		return nil, nil
+	}
+	if n > MaxEnqueueBatchItems {
+		return nil, fmt.Errorf("cluster: enqueue batch count %d exceeds max %d: %w", n, MaxEnqueueBatchItems, stqueue.ErrInvalidArg)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for i := range reqs {
+		if err := validateEnqueueBatchItemFields(&reqs[i]); err != nil {
+			return nil, err
+		}
+	}
+
+	tbl := c.table.Load()
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		refreshed, err := c.RefreshTable(ctx)
+		if err != nil {
+			return nil, mapQueueClientErr(err)
+		}
+		tbl = refreshed
+	}
+	if tbl == nil || len(tbl.QueueShardIDs) == 0 {
+		return nil, ErrShardNotFound
+	}
+
+	type shardGroup struct {
+		shardID   uint32
+		firstSlot uint16
+		sameSlot  bool
+		estBytes  uint64
+		indices   []int
+		items     []stqueue.EnqueueReq
+	}
+
+	// groupItems groups pendingIndices against a single consistent Table
+	// snapshot. If any slot misses in tbl, it refreshes the table once and
+	// restarts grouping from index 0 so no mixed-version table grouping occurs.
+	groupItems := func(curTbl *Table, pendingIndices []int) ([]shardGroup, *Table, error) {
+		refreshedOnce := false
+		for {
+			var (
+				groups   []shardGroup
+				groupIdx map[uint32]int
+				missed   bool
+			)
+			for _, idx := range pendingIndices {
+				slot := QueueSlot(reqs[idx].Pointer.Scope.L4)
+				sr, ok := curTbl.RouteQueue(slot)
+				if !ok {
+					if !refreshedOnce {
+						refreshedOnce = true
+						if refreshed, err := c.RefreshTable(ctx); err == nil && refreshed != nil {
+							curTbl = refreshed
+							missed = true
+							break
+						}
+					}
+					return nil, curTbl, ErrShardNotFound
+				}
+				gi := -1
+				if len(groups) == 1 && groups[0].shardID == sr.ShardID {
+					gi = 0
+				} else if groupIdx != nil {
+					if existing, found := groupIdx[sr.ShardID]; found {
+						gi = existing
+					}
+				}
+				if gi < 0 {
+					gi = len(groups)
+					if len(groups) == 1 && groupIdx == nil {
+						groupIdx = map[uint32]int{groups[0].shardID: 0}
+					}
+					if groupIdx != nil {
+						groupIdx[sr.ShardID] = gi
+					}
+					capHint := 1
+					if gi == 0 {
+						capHint = len(pendingIndices)
+					}
+					groups = append(groups, shardGroup{
+						shardID:   sr.ShardID,
+						firstSlot: slot,
+						sameSlot:  true,
+						estBytes:  uint64(queueClientHeaderSize) + 4,
+						indices:   make([]int, 0, capHint),
+						items:     make([]stqueue.EnqueueReq, 0, capHint),
+					})
+				} else if groups[gi].sameSlot && groups[gi].firstSlot != slot {
+					groups[gi].sameSlot = false
+				}
+				groups[gi].indices = append(groups[gi].indices, idx)
+				groups[gi].items = append(groups[gi].items, reqs[idx])
+				groups[gi].estBytes += uint64(enqueueReqWireSize(&reqs[idx]))
+			}
+			if missed {
+				continue
+			}
+			// Validate encoded frame size across ALL shard groups before
+			// sending any RPC so local validation never leaves partial commits
+			// on sibling shards.
+			for _, g := range groups {
+				if g.estBytes > uint64(tcp.MaxBulkFrameBytes) {
+					return nil, curTbl, fmt.Errorf("cluster: encoded queue enqueue batch for shard %d size %d exceeds max bulk frame size %d: %w: %w",
+						g.shardID, g.estBytes, tcp.MaxBulkFrameBytes, tcp.ErrFrameTooLarge, stqueue.ErrInvalidArg)
+				}
+			}
+			return groups, curTbl, nil
+		}
+	}
+
+	pending := make([]int, n)
+	for i := range pending {
+		pending[i] = i
+	}
+	groups, tbl, err := groupItems(tbl, pending)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]QueueEnqueueBatchItemResult, n)
+
+	type groupOutcome struct {
+		err          error
+		needsRegroup bool
+	}
+
+	callGroup := func(g shardGroup) groupOutcome {
+		var (
+			wireResp     QueueEnqueueBatchResp
+			splitInRoute bool
+		)
+		forceBulk := g.estBytes > uint64(MaxSmallFrameBytes) || len(g.items) > maxControlLaneEnqueueBatchItems
+		routeFn := func(curTbl *Table) (ShardRow, bool) {
+			if curTbl == nil {
+				return ShardRow{}, false
+			}
+			firstRow, ok := curTbl.RouteQueue(g.firstSlot)
+			if !ok {
+				return ShardRow{}, false
+			}
+			if !g.sameSlot {
+				for _, it := range g.items[1:] {
+					sr, ok := curTbl.RouteQueue(QueueSlot(it.Pointer.Scope.L4))
+					if !ok {
+						return ShardRow{}, false
+					}
+					if sr.ShardID != firstRow.ShardID {
+						// Slots in this group now span multiple shards; stop
+						// inner retries so the outer loop regroups cleanly.
+						splitInRoute = true
+						return ShardRow{}, false
+					}
+				}
+			}
+			return firstRow, true
+		}
+		err := c.callQueue(
+			ctx,
+			routeFn,
+			MsgQueueEnqueueBatch,
+			func(dst []byte, hdr ClientHeader) ([]byte, error) {
+				return appendQueueEnqueueBatchReq(dst, QueueEnqueueBatchReq{
+					Header: hdr,
+					Items:  g.items,
+				})
+			},
+			forceBulk,
+			false,
+			func(b []byte) (error, error) {
+				var decErr error
+				wireResp, decErr = DecodeQueueEnqueueBatchResp(b)
+				if decErr != nil {
+					return nil, decErr
+				}
+				return DecodeWireError(wireResp.Err), nil
+			},
+		)
+		if splitInRoute {
+			return groupOutcome{err: ErrWrongShard, needsRegroup: true}
+		}
+		if err == nil {
+			if wErr := DecodeWireError(wireResp.Err); wErr != nil {
+				err = mapQueueClientErr(wErr)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, ErrWrongShard) || errors.Is(err, ErrPartitionMoved) {
+				return groupOutcome{err: err, needsRegroup: true}
+			}
+			for _, idx := range g.indices {
+				results[idx].Err = err
+			}
+			return groupOutcome{err: err}
+		}
+		if len(wireResp.Results) != len(g.indices) {
+			mismatchErr := fmt.Errorf("%w: enqueue batch response length %d != request %d", ErrInvalidMessage, len(wireResp.Results), len(g.indices))
+			for _, idx := range g.indices {
+				results[idx].Err = mismatchErr
+			}
+			return groupOutcome{err: mismatchErr}
+		}
+		var itemErrs []error
+		for k, idx := range g.indices {
+			r := wireResp.Results[k]
+			itemErr := mapQueueClientErr(DecodeWireError(r.Err))
+			results[idx] = QueueEnqueueBatchItemResult{
+				Resp: stqueue.EnqueueResp{
+					LSN:             r.LSN,
+					ItemIDHash:      r.ItemIDHash,
+					ExistingGroupID: r.ExistingGroupID,
+				},
+				Err: itemErr,
+			}
+			if itemErr != nil {
+				itemErrs = append(itemErrs, itemErr)
+			}
+		}
+		if len(itemErrs) == 1 {
+			return groupOutcome{err: itemErrs[0]}
+		}
+		if len(itemErrs) > 1 {
+			return groupOutcome{err: errors.Join(itemErrs...)}
+		}
+		return groupOutcome{}
+	}
+
+	var finalErrs []error
+	maxRegroupAttempts := max(1, c.maxRetries)
+	regroupBackoff := c.retryBackoff
+
+	for regroupAttempt := 0; ; regroupAttempt++ {
+		outcomes := make([]groupOutcome, len(groups))
+		if len(groups) == 1 {
+			outcomes[0] = callGroup(groups[0])
+		} else {
+			sem := make(chan struct{}, min(len(groups), queueFanoutConcurrency))
+			var wg sync.WaitGroup
+			for gi := range groups {
+				wg.Add(1)
+				go func(gi int) {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					outcomes[gi] = callGroup(groups[gi])
+				}(gi)
+			}
+			wg.Wait()
+		}
+
+		var nextPending []int
+		var regroupErrs []error
+		for gi, out := range outcomes {
+			if out.needsRegroup {
+				if regroupAttempt < maxRegroupAttempts {
+					nextPending = append(nextPending, groups[gi].indices...)
+				} else {
+					for _, idx := range groups[gi].indices {
+						results[idx].Err = out.err
+					}
+					finalErrs = append(finalErrs, out.err)
+				}
+				regroupErrs = append(regroupErrs, out.err)
+				continue
+			}
+			if out.err != nil {
+				finalErrs = append(finalErrs, out.err)
+			}
+		}
+
+		if len(nextPending) == 0 {
+			break
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			for _, idx := range nextPending {
+				results[idx].Err = ctxErr
+			}
+			finalErrs = append(finalErrs, ctxErr)
+			break
+		}
+		refreshed, refErr := c.RefreshTable(ctx)
+		if refErr == nil && refreshed != nil {
+			tbl = refreshed
+		} else if cached := c.table.Load(); cached != nil {
+			tbl = cached
+		}
+		nextGroups, nextTbl, gErr := groupItems(tbl, nextPending)
+		if gErr != nil {
+			for _, idx := range nextPending {
+				results[idx].Err = gErr
+			}
+			finalErrs = append(finalErrs, gErr)
+			break
+		}
+		tbl = nextTbl
+		// Sleep only when regrouping did not split the group (i.e. stale server
+		// or unpropagated routing table); when slots split into new groups,
+		// retry immediately against the fresh routes.
+		if len(nextGroups) <= len(regroupErrs) {
+			if sleepErr := sleepClock(ctx, c.clock, regroupBackoff); sleepErr != nil {
+				for _, idx := range nextPending {
+					results[idx].Err = sleepErr
+				}
+				finalErrs = append(finalErrs, sleepErr)
+				break
+			}
+			regroupBackoff = min(regroupBackoff*2, maxClientRetryBackoff)
+		}
+		groups = nextGroups
+	}
+
+	if len(finalErrs) == 1 {
+		return results, finalErrs[0]
+	}
+	if len(finalErrs) > 1 {
+		return results, errors.Join(finalErrs...)
+	}
+	return results, nil
+}
+
 // QueueClaimBatch leases up to req.MaxItems due items from req.Pointer on the
 // queue shard owning req.Pointer.Scope.L4. It uses the bulk transport lane
 // because claimed batches may exceed MaxSmallFrameBytes.

@@ -584,6 +584,60 @@ func TestWireCodecForwardCompatibility(t *testing.T) {
 		}
 		assertWireForwardCompat(t, "QueueClaimWorkNodeResp", wire, in, DecodeQueueClaimWorkNodeResp, true)
 	})
+
+	t.Run("queue_codec/QueueEnqueueBatchReq", func(t *testing.T) {
+		var scopeL4, groupID [16]byte
+		scopeL4[0] = 0xEF
+		groupID[0] = 0x12
+		ptr := stqueue.PointerKey{
+			Scope:    stqueue.ScopePath{L4: scopeL4},
+			BucketID: 5,
+			KeyHash:  123,
+		}
+		in := QueueEnqueueBatchReq{
+			Header: hdr,
+			Items: []stqueue.EnqueueReq{
+				{
+					Pointer:        ptr,
+					ItemID:         []byte("fc-enq-1"),
+					GroupID:        groupID,
+					AtMS:           1_766_000_000_000,
+					ConstraintKeys: []byte("ck-fc"),
+					Payload:        []byte("payload-fc"),
+					KeySample:      []byte("ks-fc"),
+					TrackSingleton: true,
+				},
+			},
+		}
+		wire, err := EncodeQueueEnqueueBatchReq(in)
+		if err != nil {
+			t.Fatalf("EncodeQueueEnqueueBatchReq: %v", err)
+		}
+		assertWireForwardCompat(t, "QueueEnqueueBatchReq", wire, in, DecodeQueueEnqueueBatchReq, true)
+	})
+
+	t.Run("queue_codec/QueueEnqueueBatchResp", func(t *testing.T) {
+		var existingGID [16]byte
+		existingGID[0] = 0x34
+		in := QueueEnqueueBatchResp{
+			Results: []QueueEnqueueBatchItemResp{
+				{
+					LSN:        777,
+					ItemIDHash: stqueue.HashItemID([]byte("fc-enq-1")),
+				},
+				{
+					Err:             EncodeWireError(stqueue.ErrDuplicateItem),
+					ItemIDHash:      stqueue.HashItemID([]byte("fc-enq-2")),
+					ExistingGroupID: existingGID,
+				},
+			},
+		}
+		wire, err := EncodeQueueEnqueueBatchResp(in)
+		if err != nil {
+			t.Fatalf("EncodeQueueEnqueueBatchResp: %v", err)
+		}
+		assertWireForwardCompat(t, "QueueEnqueueBatchResp", wire, in, DecodeQueueEnqueueBatchResp, true)
+	})
 }
 
 func TestBinCodecExtensionHelpers(t *testing.T) {

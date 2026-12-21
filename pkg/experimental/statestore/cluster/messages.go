@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
@@ -149,6 +150,7 @@ const (
 	MsgQueueAckLeaseBatch     uint8 = 165
 	MsgQueueClaimWorkNode     uint8 = 166
 	MsgKVRange                uint8 = 167
+	MsgQueueEnqueueBatch      uint8 = 168
 )
 
 const (
@@ -179,6 +181,10 @@ const (
 	// DefaultCatchupChunkBytes is the default raw file chunk size (1 MiB) used
 	// when copying cold blocks and aux spill segments during catchup.
 	DefaultCatchupChunkBytes = 1 << 20
+
+	// MaxEnqueueBatchItems bounds the number of items in a single
+	// MsgQueueEnqueueBatch request, matching stqueue.MaxLeaseBatchItems.
+	MaxEnqueueBatchItems = 512
 )
 
 var (
@@ -673,4 +679,37 @@ func DecodeAdminMovePartitionResp(b []byte) (AdminMovePartitionResp, error) {
 		return resp, err
 	}
 	return resp, nil
+}
+
+// QueueEnqueueBatchReq is the wire request payload for MsgQueueEnqueueBatch.
+type QueueEnqueueBatchReq struct {
+	Header ClientHeader
+	Items  []stqueue.EnqueueReq
+}
+
+// QueueEnqueueBatchItemResp reports the per-item outcome for one entry in a
+// MsgQueueEnqueueBatch response, preserving ItemIDHash and ExistingGroupID on
+// duplicate rejections to match QueueEnqueueResp.
+type QueueEnqueueBatchItemResp struct {
+	Err             WireError
+	LSN             uint64
+	ItemIDHash      stqueue.ItemKey
+	ExistingGroupID [16]byte
+}
+
+// QueueEnqueueBatchResp is the wire response payload for MsgQueueEnqueueBatch.
+// When Err.Code == WireErrNone, Results carries one per-item response for each
+// request item in input order.
+type QueueEnqueueBatchResp struct {
+	Err     WireError
+	Results []QueueEnqueueBatchItemResp
+}
+
+// QueueEnqueueBatchItemResult reports the per-item outcome returned by
+// Client.QueueEnqueueBatch. When Err is nil, Resp carries the committed LSN and
+// ItemIDHash. On duplicate rejections, Resp still carries ItemIDHash (and
+// ExistingGroupID on stqueue.ErrDuplicateItem).
+type QueueEnqueueBatchItemResult struct {
+	Resp stqueue.EnqueueResp
+	Err  error
 }
