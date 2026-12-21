@@ -168,7 +168,8 @@ export const pathCreator = {
     return `/env/${envSlug}/agents/${encodeURIComponent(functionSlug)}`;
   },
   threads({ envSlug, agent }: { envSlug: string; agent?: string }) {
-    const query = agent ? `?agent=${encodeURIComponent(agent)}` : '';
+    // An agent's threads, whenever they ran.
+    const query = agent ? `?agent=${encodeURIComponent(agent)}&time=all` : '';
     return `/env/${envSlug}/threads${query}`;
   },
   thread({ envSlug, thread }: { envSlug: string; thread: string }) {

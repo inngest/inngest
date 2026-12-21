@@ -2,7 +2,12 @@
 // and the Cloud dashboard read the same shapes; each app supplies only the
 // transport that runs the SQL.
 import type { ThreadRunRow, ThreadStepRow } from './threadTypes';
-import { cloudThreadsScope, devServerThreadsScope, type ThreadsScope } from './threadsQuery';
+import {
+  cloudThreadsScope,
+  devServerThreadsScope,
+  sinceSql,
+  type ThreadsScope,
+} from './threadsQuery';
 
 export type { ThreadRunRow, ThreadStepRow };
 
@@ -27,9 +32,15 @@ function notThreadFn(scope: SqlScope): string {
   return `${scope.functionColumn} NOT LIKE '%-thread'`;
 }
 
+// Limits a query to runs queued inside the time window; all time adds nothing.
+function since(column: string, time: string, now: number): string {
+  const cutoff = sinceSql(time, now);
+  return cutoff ? ` AND ${column} >= ${cutoff}` : '';
+}
+
 // Threads are counted by `agent_session`, the top-level thread a run belongs
 // to, so an agent's count is the number of threads it took part in.
-export const agentStatsSql = (scope: SqlScope = devServerScope) => `
+export const agentStatsSql = (scope: SqlScope = devServerScope, time = '', now = Date.now()) => `
 SELECT
   ${aliased(scope.functionColumn, 'function_slug')},
   argMax(${scope.appColumn}, queued_at) AS app,
@@ -42,19 +53,8 @@ SELECT
 FROM runs${scope.cloud ? ' ARRAY JOIN sessions AS s' : ''}
 WHERE ${
   scope.cloud ? "s.key = 'agent_session'" : "has(sessions.key, 'agent_session')"
-} AND ${notThreadFn(scope)}
+} AND ${notThreadFn(scope)}${since('queued_at', time, now)}
 GROUP BY function_slug
-`;
-
-// Every top-level thread, however many agents took part in it.
-export const threadCountSql = (scope: SqlScope = devServerScope) => `
-SELECT uniqExact(${
-  scope.cloud ? 's.id' : "sessions.id[indexOf(sessions.key, 'agent_session')]"
-}) AS threads
-FROM runs${scope.cloud ? ' ARRAY JOIN sessions AS s' : ''}
-WHERE ${
-  scope.cloud ? "s.key = 'agent_session'" : "has(sessions.key, 'agent_session')"
-} AND ${notThreadFn(scope)}
 `;
 
 export type AgentStatsRow = {
@@ -66,13 +66,13 @@ export type AgentStatsRow = {
   last_activity_at: string | null;
 };
 
-export const agentStepsSql = (scope: SqlScope = devServerScope) => `
+export const agentStepsSql = (scope: SqlScope = devServerScope, time = '', now = Date.now()) => `
 SELECT
   r.${scope.functionColumn} AS fn,
   avgIf(dateDiff('millisecond', s.started_at, s.ended_at), s.id LIKE 'agent:model:%') AS model_ms,
   uniqExactIf(concat(s.run_id, extract(s.id, '^agent:([0-9]+\\.[0-9]+):')), s.id NOT LIKE 'agent:model:%') AS tool_calls
 FROM step_attempts s JOIN runs r ON r.id = s.run_id
-WHERE s.id LIKE 'agent:%'
+WHERE s.id LIKE 'agent:%'${since('r.queued_at', time, now)}
 GROUP BY fn
 `;
 

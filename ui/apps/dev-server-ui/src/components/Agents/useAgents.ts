@@ -3,16 +3,24 @@ import type {
   AgentStats,
   AgentSummary,
 } from '@inngest/components/Agents/agentTypes';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 
 import { client } from '@/store/baseApi';
 import {
   agentStatsSql,
   agentStepsSql,
-  threadCountSql,
   type AgentStatsRow,
   type AgentStepsRow,
 } from '@inngest/components/Agents/sql';
+
+import {
+  defaultThreadFilters,
+  devServerThreadsScope,
+  threadTotalsSql,
+  toThreadTotals,
+  type ThreadTotals,
+  type ThreadTotalsRow,
+} from '@inngest/components/Agents/threadsQuery';
 
 import { queryInsights } from './insights';
 
@@ -126,26 +134,35 @@ const emptyStats: AgentStats = {
   lastActivityAt: null,
 };
 
-export function useThreadCount() {
+// Counts over the top-level threads active in the window, as the threads
+// list counts them.
+export function useThreadTotals(time: string) {
   return useQuery({
-    queryKey: ['agents', 'thread-count'],
-    queryFn: async (): Promise<number> => {
-      const rows = await queryInsights<{ threads: number }>(threadCountSql());
-      return Number(rows[0]?.threads ?? 0);
+    queryKey: ['agents', 'thread-totals', time],
+    queryFn: async (): Promise<ThreadTotals> => {
+      const rows = await queryInsights<ThreadTotalsRow>(
+        threadTotalsSql(devServerThreadsScope, {
+          ...defaultThreadFilters,
+          time,
+        }),
+      );
+      return toThreadTotals(rows[0]);
     },
+    placeholderData: keepPreviousData,
     refetchInterval: 5000,
     retry: false,
   });
 }
 
-export function useAgents() {
+// `time` bounds the run stats; the agents themselves always list.
+export function useAgents(time = '') {
   return useQuery({
-    queryKey: ['agents', 'list'],
+    queryKey: ['agents', 'list', time],
     queryFn: async (): Promise<AgentSummary[]> => {
       const [{ functions }, stats, steps] = await Promise.all([
         client.request<FunctionsResult>(functionsQuery),
-        queryInsights<AgentStatsRow>(agentStatsSql()),
-        queryInsights<AgentStepsRow>(agentStepsSql()),
+        queryInsights<AgentStatsRow>(agentStatsSql(undefined, time)),
+        queryInsights<AgentStepsRow>(agentStepsSql(undefined, time)),
       ]);
       const stepsBySlug = new Map(steps.map((row) => [row.fn, row]));
       const bySlug = new Map<string, AgentStats>(
@@ -171,6 +188,7 @@ export function useAgents() {
         ...(bySlug.get(agent.slug) ?? emptyStats),
       }));
     },
+    placeholderData: keepPreviousData,
     refetchInterval: 5000,
     retry: false,
   });

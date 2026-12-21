@@ -1,4 +1,5 @@
 import type { ComponentType } from 'react';
+import { RiNodeTree, RiUserLine } from '@remixicon/react';
 import { AIOverviewIcon } from '@inngest/components/icons/sections/AIOverview';
 import { AppsIcon } from '@inngest/components/icons/sections/Apps';
 import { EventLogsIcon } from '@inngest/components/icons/sections/EventLogs';
@@ -71,13 +72,13 @@ export const aiOverviewItem: NavItemConfig = {
 export const agentsItem: NavItemConfig = {
   label: 'Agents',
   route: 'agents',
-  Icon: FunctionsIcon,
+  Icon: RiUserLine,
 };
 
 export const threadsItem: NavItemConfig = {
   label: 'Threads',
   route: 'threads',
-  Icon: SessionsIcon,
+  Icon: RiNodeTree,
 };
 
 export const sandboxesItem: NavItemConfig = {

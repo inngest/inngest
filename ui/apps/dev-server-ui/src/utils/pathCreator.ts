@@ -20,7 +20,10 @@ export const pathCreator = {
     return `/agents/${encodeURIComponent(functionSlug)}`;
   },
   threads({ agent }: { agent?: string } = {}): string {
-    return agent ? `/threads?agent=${encodeURIComponent(agent)}` : '/threads';
+    // An agent's threads, whenever they ran.
+    return agent
+      ? `/threads?agent=${encodeURIComponent(agent)}&time=all`
+      : '/threads';
   },
   thread({ thread }: { thread: string }): string {
     return `/threads/${encodeURIComponent(thread)}`;

@@ -8,6 +8,7 @@ import { RunsIcon } from '@inngest/components/icons/sections/Runs';
 import { SandboxesIcon } from '@inngest/components/icons/sections/Sandboxes';
 import { ScoresIcon } from '@inngest/components/icons/sections/Scores';
 import { SessionsIcon } from '@inngest/components/icons/sections/Sessions';
+import { RiNodeTree, RiUserLine } from '@remixicon/react';
 
 export type NavItemConfig = {
   label: string;
@@ -57,13 +58,13 @@ export const sessionsNavItem: NavItemConfig = {
 export const agentsNavItem: NavItemConfig = {
   label: 'Agents',
   href: '/agents',
-  Icon: FunctionsIcon,
+  Icon: RiUserLine,
 };
 
 export const threadsNavItem: NavItemConfig = {
   label: 'Threads',
   href: '/threads',
-  Icon: SessionsIcon,
+  Icon: RiNodeTree,
 };
 
 // Item order matches the cloud dashboard's AI section.

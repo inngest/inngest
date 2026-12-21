@@ -32,7 +32,21 @@ export type ThreadFilters = {
   search: string;
 };
 
-export const noThreadFilters: ThreadFilters = { time: '', status: '', agent: '', search: '' };
+// What the list opens with, and what "Clear filters" returns to.
+export const defaultTime = '24h';
+export const defaultThreadFilters: ThreadFilters = {
+  time: defaultTime,
+  status: '',
+  agent: '',
+  search: '',
+};
+
+export const timeOptions = [
+  { value: '1h', label: 'Last hour' },
+  { value: '24h', label: 'Last 24 hours' },
+  { value: '7d', label: 'Last 7 days' },
+  { value: '', label: 'All time' },
+];
 
 export type ThreadSort = { id: 'runs' | 'runMs' | 'lastActivity'; desc: boolean };
 
@@ -58,6 +72,24 @@ const statusConditions: Record<string, string> = {
   Completed: "open_runs = 0 AND last_status != 'Failed'",
 };
 
+// The start of a time window as SQL, or nothing for all time.
+export function sinceSql(time: string, now: number = Date.now()): string | undefined {
+  const window = windowMs[time];
+  if (!window) return undefined;
+  const cutoff = new Date(now - window).toISOString().replace('T', ' ').replace('Z', '');
+  return `toDateTime64('${cutoff}', 3, 'UTC')`;
+}
+
+// The `time` search param: absent is the default window, `all` is all time.
+export function timeFromSearch(value: string | undefined): string {
+  if (value === 'all') return '';
+  return value && value in windowMs ? value : defaultTime;
+}
+
+export function timeToSearch(time: string): string | undefined {
+  return time === defaultTime ? undefined : time || 'all';
+}
+
 function quote(value: string): string {
   return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
 }
@@ -68,11 +100,8 @@ function quote(value: string): string {
 // Aliases must not shadow a column another aggregate reads.
 function grouped(scope: ThreadsScope, filters: ThreadFilters, withStatus: boolean, now: number) {
   const having: string[] = [];
-  const window = windowMs[filters.time];
-  if (window) {
-    const cutoff = new Date(now - window).toISOString().replace('T', ' ').replace('Z', '');
-    having.push(`last_activity_at >= toDateTime64('${cutoff}', 3, 'UTC')`);
-  }
+  const since = sinceSql(filters.time, now);
+  if (since) having.push(`last_activity_at >= ${since}`);
   if (filters.agent) having.push(`lead_agent = ${quote(filters.agent)}`);
   const needle = filters.search.trim();
   if (needle) having.push(`positionCaseInsensitive(thread, ${quote(needle)}) > 0`);
@@ -230,7 +259,7 @@ export function fromThreadSearch(search: ThreadSearch): {
   const id = search.sort && search.sort in sortColumns ? (search.sort as ThreadSort['id']) : null;
   return {
     filters: {
-      time: search.time && search.time in windowMs ? search.time : '',
+      time: timeFromSearch(search.time),
       status: search.status && search.status in statusConditions ? search.status : '',
       agent: search.agent ?? '',
       search: search.q ?? '',
@@ -242,7 +271,7 @@ export function fromThreadSearch(search: ThreadSearch): {
 export function toThreadSearch(filters: ThreadFilters, sort: ThreadSort): ThreadSearch {
   const isDefault = sort.id === defaultThreadSort.id && sort.desc === defaultThreadSort.desc;
   return {
-    time: filters.time || undefined,
+    time: timeToSearch(filters.time),
     status: filters.status || undefined,
     agent: filters.agent || undefined,
     q: filters.search || undefined,

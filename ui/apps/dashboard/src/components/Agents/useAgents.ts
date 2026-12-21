@@ -2,7 +2,6 @@ import {
   agentStatsSql,
   agentStepsSql,
   cloudScope,
-  threadCountSql,
   type AgentStatsRow,
   type AgentStepsRow,
 } from '@inngest/components/Agents/sql';
@@ -10,7 +9,15 @@ import type {
   AgentStats,
   AgentSummary,
 } from '@inngest/components/Agents/agentTypes';
-import { useQuery } from '@tanstack/react-query';
+import {
+  cloudThreadsScope,
+  defaultThreadFilters,
+  threadTotalsSql,
+  toThreadTotals,
+  type ThreadTotals,
+  type ThreadTotalsRow,
+} from '@inngest/components/Agents/threadsQuery';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { useInngestAPIFetch } from '@/queries/useInngestAPIFetch';
@@ -28,18 +35,18 @@ const emptyStats: AgentStats = {
 
 // Agents come from function metadata (`GET /v2/functions?metadataType=agent`)
 // so one with no runs still appears. Insights only adds the run stats.
-export function useAgents() {
+export function useAgents(time = '') {
   const env = useEnvironment();
   const apiFetch = useInngestAPIFetch(env.slug);
   const queryInsights = useQueryInsights();
 
   return useQuery({
-    queryKey: ['agents', 'list', env.id],
+    queryKey: ['agents', 'list', env.id, time],
     queryFn: async ({ signal }): Promise<AgentSummary[]> => {
       const [agents, stats, steps] = await Promise.all([
         fetchRestAgents(apiFetch, signal),
-        queryInsights<AgentStatsRow>(agentStatsSql(cloudScope)),
-        queryInsights<AgentStepsRow>(agentStepsSql(cloudScope)),
+        queryInsights<AgentStatsRow>(agentStatsSql(cloudScope, time)),
+        queryInsights<AgentStepsRow>(agentStepsSql(cloudScope, time)),
       ]);
       const stepsBySlug = new Map(steps.map((row) => [row.fn, row]));
       const statsBySlug = new Map<string, AgentStats>(
@@ -63,25 +70,27 @@ export function useAgents() {
         ...(statsBySlug.get(agent.slug) ?? emptyStats),
       }));
     },
+    placeholderData: keepPreviousData,
     refetchInterval: 10000,
     retry: false,
   });
 }
 
-// Top-level threads in the environment. An agent's own count includes threads
-// it only helped on, so the per-agent counts do not add up to this.
-export function useThreadCount() {
+// Counts over the top-level threads active in the window, as the threads
+// list counts them.
+export function useThreadTotals(time: string) {
   const envID = useEnvironment().id;
   const queryInsights = useQueryInsights();
 
   return useQuery({
-    queryKey: ['agents', 'thread-count', envID],
-    queryFn: async (): Promise<number> => {
-      const rows = await queryInsights<{ threads: number }>(
-        threadCountSql(cloudScope),
+    queryKey: ['agents', 'thread-totals', envID, time],
+    queryFn: async (): Promise<ThreadTotals> => {
+      const rows = await queryInsights<ThreadTotalsRow>(
+        threadTotalsSql(cloudThreadsScope, { ...defaultThreadFilters, time }),
       );
-      return Number(rows[0]?.threads ?? 0);
+      return toThreadTotals(rows[0]);
     },
+    placeholderData: keepPreviousData,
     refetchInterval: 10000,
     retry: false,
   });
