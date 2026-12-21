@@ -9,9 +9,9 @@ allocation, `RetiredThroughOpID` watermarks, sparse-outcome pruning, retry
 loops, failover, or live partition migration.
 
 See also:
-- [TRANSACTIONS.md](TRANSACTIONS.md) — cross-partition transaction semantics (`CreateRun + Enqueue`, `PendingEnqueue`, compensation)
-- [cluster/spec/OutboxOutcome.tla](cluster/spec/OutboxOutcome.tla) — formal TLA+ safety/liveness specification and negative `*_Bug*.cfg` controls
-- [cluster/spec/IdemColocation.tla](cluster/spec/IdemColocation.tla) — unified Run+Idem slot routing and external-RunID outbox integration
+- [TRANSACTIONS.md](TRANSACTIONS.md): cross-partition transaction semantics (`CreateRun + Enqueue`, `PendingEnqueue`, compensation)
+- [cluster/spec/OutboxOutcome.tla](cluster/spec/OutboxOutcome.tla): formal TLA+ safety/liveness specification and negative `*_Bug*.cfg` controls
+- [cluster/spec/IdemColocation.tla](cluster/spec/IdemColocation.tla): unified Run+Idem slot routing and external-RunID outbox integration
 
 ---
 
@@ -28,7 +28,7 @@ See also:
      live partition moves.
 2. **Replicated `SourceOperationID == PartitionSeq`:**
    - Every outbox intent derives its `SourceOpID` strictly from the committed
-     `PartitionSeq` of the source WAL record — never from a primary-local
+     `PartitionSeq` of the source WAL record, never from a primary-local
      counter that could reset on failover and retire the wrong operation.
 3. **Exactly-once destination side effects independent of volatile `seenRing`:**
    - Every destination partition persists a monotonic per-source
@@ -74,7 +74,7 @@ const (
 )
 
 // OpKey uniquely identifies one cross-partition intent across failovers and
-// live partition moves. SourceOpID MUST be the committed PartitionSeq of the
+// live partition moves. SourceOpID must be the committed PartitionSeq of the
 // source WAL record that emitted the intent.
 type OpKey struct {
 	SourcePartID partition.PartitionID
@@ -126,34 +126,59 @@ func Rejected(reason uint16, meta ...[]byte) Outcome {
 
 ```go
 // BatchWriter abstracts the owning partition's atomic storage batch
-// (implemented by *pebblepool.PartitionWriter, MemPartitionWriter, or a
-// partition-local applier in Queue v2 / Run v2).
+// (implemented by *pebblepool.PartitionWriter, MemPartitionWriter, or
+// outbox.Overlay for read-your-own-writes batching). On any error returned by
+// an outbox helper, callers must discard the batch without committing it.
 type BatchWriter interface {
 	Set(logicalKey, value []byte) error
 	Delete(logicalKey []byte) error
+	DeleteRange(startLogical, endLogical []byte) error
 }
 
 // PartitionReader abstracts read-only lookups against the owning partition.
+// Slices passed to ScanPrefix/ScanRange/ScanKeys callbacks may be borrowed from
+// the underlying iterator and must be copied if retained past callback return.
+// Readers built directly on Pebble handles see committed state only (non-RYOW);
+// wrap with outbox.NewOverlay(r, w) when composing multiple outbox operations
+// in a single atomic batch.
 type PartitionReader interface {
 	Get(logicalKey []byte) ([]byte, bool, error)
 	ScanPrefix(prefix []byte, fn func(key, val []byte) error) error
+	ScanRange(startLogical, endLogical []byte, fn func(key, val []byte) error) error
+	ScanKeys(startLogical, endLogical []byte, fn func(key []byte) error) error
 }
 
 // ApplyStageIntent writes intent atomically into the source mutation's batch.
-// If intent.AnchorKey is non-empty, also records the pending-anchor guard
-// keyed by (AnchorKey -> SourceOpID) so AbortPending is fenced against
-// concurrent implicit commits.
-func ApplyStageIntent(w BatchWriter, intent Intent) error
+// Fails closed with ErrDuplicateIntent if (DestPartID, SourceOpID) already
+// exists, ErrAnchorAlreadyPending if AnchorKey already holds a pending guard,
+// or ErrInvalidIntent if len(AnchorKey) > MaxAnchorKeyBytes (256).
+func ApplyStageIntent(r PartitionReader, w BatchWriter, intent Intent) error
 
 // ApplyImplicitCommit clears any pending-anchor guard for anchorKey when the
 // first normal domain mutation (e.g. SaveStep) commits on that anchor.
 func ApplyImplicitCommit(w BatchWriter, anchorKey []byte) error
 
+// ApplyAbortPending atomically resolves a rejected/aborted intent in one WAL
+// record: requires outcome.Code == OutcomeRejected, reads the authoritative
+// AnchorKey from the stored pending intent, invokes onAbort(w) only if the
+// pending-anchor guard still matches opID (safe no-op if already implicitly
+// committed or reused by a newer op), deletes the intent and matching guard,
+// and advances AckedThroughOpID.
+func ApplyAbortPending(
+	r PartitionReader,
+	w BatchWriter,
+	destPartID partition.PartitionID,
+	opID partition.PartitionSeq,
+	outcome Outcome,
+	onAbort func(BatchWriter) error,
+) (aborted bool, retiredThrough partition.PartitionSeq, err error)
+
 // ApplyResolution records terminal resolution of (destPartID, opID) on the
 // source partition: deletes the pending intent, advances the durable
-// per-destination AckedThroughOpID watermark (coalescing any contiguous sparse
-// resolved IDs), and returns the new contiguous retiredThrough proof to send
-// to the destination partition.
+// per-destination AckedThroughOpID watermark in O(1) (bridging non-outbox
+// PartitionSeq gaps via a bounded [curAcked+1, minPending) key scan), and
+// returns the new contiguous retiredThrough proof to send to the destination.
+// Rejects OutcomeRejected on anchored intents with ErrAnchorRequiresAbort.
 func ApplyResolution(
 	r PartitionReader,
 	w BatchWriter,
@@ -162,9 +187,14 @@ func ApplyResolution(
 	outcome Outcome,
 ) (retiredThrough partition.PartitionSeq, err error)
 
-// PendingIntents returns up to limit unresolved intents in ascending
-// SourceOpID order for the shared background dispatcher.
-func PendingIntents(r PartitionReader, limit int) ([]Intent, error)
+// PendingIntentsFair scans unresolved intents round-robin across destinations
+// starting from startDestPartID so one unavailable destination never starves
+// sibling destinations.
+func PendingIntentsFair(
+	r PartitionReader,
+	startDestPartID partition.PartitionID,
+	perDestLimit, totalLimit int,
+) ([]Intent, partition.PartitionID, error)
 ```
 
 ### Destination Embedded Helpers & Handler Registry
@@ -174,28 +204,38 @@ func PendingIntents(r PartitionReader, limit int) ([]Intent, error)
 // partition's atomic Apply batch.
 //
 // Rules for handlers:
-//   - Write all domain mutations exclusively through w (the same atomic batch
-//     that persists the sparse outbox outcome).
-//   - Return Accepted(...) when domain mutations should commit atomically with
-//     the Accepted outcome.
-//   - Return Rejected(reason, ...) on permanent domain rejection; write NO
-//     domain mutations (only the Rejected sparse outcome commits).
-//   - Return a non-nil error ONLY for transient/retryable failures (e.g.
-//     ErrOverlayFull, ErrFenced); the entire batch is aborted and retried.
-type DestHandler func(ctx context.Context, r PartitionReader, w BatchWriter, intent Intent) (Outcome, error)
+//   - Write all domain mutations exclusively through w (backed by a read-through
+//     outbox.Overlay so handlers observe their own writes and may stage chained
+//     outbox intents using destPartSeq, e.g. CreateRun -> Enqueue).
+//   - Return Accepted(...) to commit domain writes + chained intents + sparse
+//     Accepted outcome atomically.
+//   - Return Rejected(reason, ...) on permanent domain rejection; any buffered
+//     handler writes and trace events are discarded and only the Rejected
+//     sparse outcome commits.
+//   - Return a non-nil error only for transient/retryable failures (e.g.
+//     ErrOverlayFull, ErrFenced); buffered writes are discarded and retried.
+type DestHandler func(
+	ctx context.Context,
+	r PartitionReader,
+	w BatchWriter,
+	destPartSeq partition.PartitionSeq,
+	intent Intent,
+) (Outcome, error)
 
 // DestRegistry maps OpKind -> DestHandler on a destination partition.
 type DestRegistry struct { /* ... */ }
 
 func NewDestRegistry() *DestRegistry
 func (reg *DestRegistry) Register(kind OpKind, h DestHandler) error
+func (reg *DestRegistry) SetHandlerTimeout(d time.Duration) // defaults to DefaultHandlerTimeout (2s)
+func (reg *DestRegistry) SetSlowHandlerWarn(d time.Duration, logger *slog.Logger, onSlow func(OpKind, OpKey, time.Duration)) // defaults to DefaultSlowHandlerWarn (50ms)
 
 type DeliveryStatus uint8
 
 const (
 	DeliveryApplied        DeliveryStatus = 1 // Fresh execution committed
 	DeliveryCachedOutcome  DeliveryStatus = 2 // Dedup hit in sparse outcomes (> RetiredThroughOpID)
-	DeliveryAlreadyRetired DeliveryStatus = 3 // Dedup hit via opID <= RetiredThroughOpID
+	DeliveryAlreadyRetired DeliveryStatus = 3 // Dedup hit via opID <= RetiredThroughOpID (zero Outcome)
 )
 
 type DeliveryResult struct {
@@ -204,27 +244,36 @@ type DeliveryResult struct {
 }
 
 // ApplyDelivery executes intent with exactly-once semantics inside the
-// destination partition's atomic batch:
+// destination partition's atomic batch (relying on the cluster invariant that
+// PartitionIDs are never reused across distinct logical partitions):
+//  0. Rejects misrouted intents where intent.DestPartID != localPartID with
+//     ErrWrongPartition.
 //  1. If intent.Key.SourceOpID <= RetiredThroughOpID(SourcePartID): returns
 //     DeliveryAlreadyRetired without calling the handler.
 //  2. If a sparse outcome exists for intent.Key: returns DeliveryCachedOutcome
 //     with the exact persisted Outcome without calling the handler.
-//  3. Otherwise invokes reg's DestHandler on w and atomically persists the
-//     resulting Outcome alongside the handler's writes.
+//  3. Otherwise invokes reg's DestHandler on an RYOW Overlay and atomically
+//     flushes handler writes + sparse Outcome on Accepted (or only sparse
+//     Outcome on Rejected).
 func ApplyDelivery(
 	ctx context.Context,
+	localPartID partition.PartitionID,
+	destPartSeq partition.PartitionSeq,
 	r PartitionReader,
 	w BatchWriter,
 	intent Intent,
 	reg *DestRegistry,
 ) (DeliveryResult, error)
 
-// ApplyRetire monotonically advances RetiredThroughOpID(srcPartID) to
-// max(current, retiredThrough) and atomically prunes all sparse outcomes for
-// srcPartID with SourceOpID <= retiredThrough.
+// ApplyRetire validates targetPartID == localPartID (else ErrWrongPartition),
+// monotonically advances RetiredThroughOpID(srcPartID) to
+// max(current, retiredThrough), and atomically prunes all sparse outcomes for
+// srcPartID with SourceOpID <= retiredThrough via a single DeleteRange.
 func ApplyRetire(
 	r PartitionReader,
 	w BatchWriter,
+	localPartID partition.PartitionID,
+	targetPartID partition.PartitionID,
 	srcPartID partition.PartitionID,
 	retiredThrough partition.PartitionSeq,
 ) error
@@ -294,6 +343,7 @@ func DecodeNoopPayload(b []byte) (NoopPayload, error) {
 // 1. Source side: called inside the source partition's single atomic Apply
 //    alongside the source domain write (using the WAL record's PartitionSeq).
 func ApplySourceWithNoopOutbox(
+	r outbox.PartitionReader,
 	w outbox.BatchWriter,
 	srcPartID partition.PartitionID,
 	partSeq partition.PartitionSeq,
@@ -302,10 +352,10 @@ func ApplySourceWithNoopOutbox(
 ) error {
 	// ... apply source domain mutation to w here (e.g. SaveStep) ...
 
-	return outbox.ApplyStageIntent(w, outbox.Intent{
+	return outbox.ApplyStageIntent(r, w, outbox.Intent{
 		Key: outbox.OpKey{
 			SourcePartID: srcPartID,
-			SourceOpID:   partSeq, // MUST be the committed PartitionSeq
+			SourceOpID:   partSeq, // must be the committed PartitionSeq
 		},
 		DestPartID: destPartID,
 		Kind:       outbox.OpKindNoop,
@@ -319,17 +369,18 @@ func RegisterNoopHandler(reg *outbox.DestRegistry) error {
 		_ context.Context,
 		_ outbox.PartitionReader,
 		_ outbox.BatchWriter,
+		_ partition.PartitionSeq,
 		intent outbox.Intent,
 	) (outbox.Outcome, error) {
 		p, err := DecodeNoopPayload(intent.Payload)
 		if err != nil {
-			// Permanent validation error: write no domain mutations;
+			// Permanent validation error: buffered writes are discarded;
 			// outbox.ApplyDelivery persists OutcomeRejected atomically.
 			return outbox.Rejected(ReasonBadNoopPayload), nil
 		}
 		// Domain handlers write their destination mutations into w here
-		// (e.g. pauseStore.ApplyPut(w, pause)).
-		// Returning Accepted commits domain mutations + sparse outcome together.
+		// (e.g. pauseStore.ApplyPut(w, pause), or chained outbox.ApplyStageIntent
+		// using destPartSeq). Returning Accepted commits everything atomically.
 		return outbox.Accepted(EncodeNoopPayload(p)), nil
 	})
 }
