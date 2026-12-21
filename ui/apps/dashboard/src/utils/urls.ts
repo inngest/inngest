@@ -161,6 +161,18 @@ export const pathCreator = {
       eventName,
     )}/events`;
   },
+  agents({ envSlug }: { envSlug: string }) {
+    return `/env/${envSlug}/agents`;
+  },
+  agent({ envSlug, functionSlug }: { envSlug: string; functionSlug: string }) {
+    return `/env/${envSlug}/agents/${encodeURIComponent(functionSlug)}`;
+  },
+  threads({ envSlug }: { envSlug: string }) {
+    return `/env/${envSlug}/threads`;
+  },
+  thread({ envSlug, thread }: { envSlug: string; thread: string }) {
+    return `/env/${envSlug}/threads/${encodeURIComponent(thread)}`;
+  },
   envs() {
     return '/env';
   },

@@ -1,4 +1,5 @@
 import { MenuItem } from '@inngest/components/Menu/MenuItem';
+import { FunctionsIcon } from '@inngest/components/icons/sections/Functions';
 import { EventLogsIcon } from '@inngest/components/icons/sections/EventLogs';
 import { ExperimentsIcon } from '@inngest/components/icons/sections/Experiments';
 import { InsightsIcon } from '@inngest/components/icons/sections/Insights';
@@ -56,6 +57,20 @@ export default function Monitor({
         collapsed={collapsed}
         text="Experiments"
         icon={<ExperimentsIcon className="h-[18px] w-[18px]" />}
+      />
+      <MenuItem
+        to={getNavRoute(activeEnv, 'agents')}
+        beta
+        collapsed={collapsed}
+        text="Agents"
+        icon={<FunctionsIcon className="h-[18px] w-[18px]" />}
+      />
+      <MenuItem
+        to={getNavRoute(activeEnv, 'threads')}
+        beta
+        collapsed={collapsed}
+        text="Threads"
+        icon={<SessionsIcon className="h-[18px] w-[18px]" />}
       />
       <MenuItem
         to={getNavRoute(activeEnv, 'sessions')}
