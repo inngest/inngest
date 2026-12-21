@@ -47,18 +47,24 @@ function since(column: string, time: string, now: number): string {
   return start ? ` AND ${column} >= ${start}` : '';
 }
 
-// Aliases must not shadow a column another aggregate reads.
-const statsSql = (time: string, now: number) => `
+// Aliases must not shadow a column another aggregate reads. The window bounds
+// the counts; last activity is the agent's latest ever.
+const statsSql = (time: string, now: number) => {
+  const inWindow = `queued_at >= ${
+    sinceSql(time, now) ?? 'toDateTime64(0, 3)'
+  }`;
+  return `
 SELECT
   function_slug,
-  uniqExact(sessions.id[indexOf(sessions.key, 'agent_session')]) AS threads,
-  count() AS runs,
-  countIf(status = 'Failed') AS failed_runs,
+  uniqExactIf(sessions.id[indexOf(sessions.key, 'agent_session')], ${inWindow}) AS threads,
+  countIf(${inWindow}) AS runs,
+  countIf(status = 'Failed' AND ${inWindow}) AS failed_runs,
   max(coalesce(ended_at, started_at, queued_at)) AS last_activity_at
 FROM runs
-WHERE has(sessions.key, 'agent_session')${since('queued_at', time, now)}
+WHERE has(sessions.key, 'agent_session')
 GROUP BY function_slug
 `;
+};
 
 const stepsSql = (time: string, now: number) => `
 SELECT
@@ -184,7 +190,8 @@ export function useThreadTotals(time: string) {
   });
 }
 
-// `time` bounds the run counts only: every agent is listed whatever it is.
+// `time` bounds the counts only: every agent is listed, with its latest
+// activity, whatever it is.
 export function useAgents(time = '') {
   return useQuery({
     queryKey: ['agents', 'list', time],
