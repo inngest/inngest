@@ -148,15 +148,13 @@ function OverviewContent({
         <section
           ref={section}
           aria-labelledby="compute-heading"
-          className="text-basis mx-auto flex w-full max-w-[800px] flex-col gap-10"
+          className={`text-basis mx-auto flex w-full flex-col gap-10 ${
+            hosted.length ? 'max-w-[1080px]' : 'max-w-[800px]'
+          }`}
         >
           {hosted.length ? (
             <>
-              <HostedApps
-                apps={hosted}
-                envSlug={envSlug}
-                onAppClick={() => track('hosted_app_clicked')}
-              />
+              <HostedApps apps={hosted} envSlug={envSlug} track={track} />
               <details ref={details}>
                 <summary
                   onClick={() => {

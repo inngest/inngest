@@ -140,7 +140,7 @@ it('shows only hosted apps and keeps deployment available', () => {
   expect(screen.getByRole('link', { name: 'Agent' }).getAttribute('href')).toBe(
     '/env/staging/apps/my%20agent',
   );
-  expect(screen.getByText('Success')).toBeTruthy();
+  expect(within(screen.getByRole('table')).getByText('Success')).toBeTruthy();
   expect(screen.queryByText('External')).toBeNull();
   expect(screen.queryByText('Free to start')).toBeNull();
   const target = screen
@@ -152,6 +152,53 @@ it('shows only hosted apps and keeps deployment available', () => {
   expect(target.closest('details')?.open).toBe(true);
   expect(document.activeElement).toBe(target);
   expect(track).toHaveBeenCalledWith('deploy_clicked');
+});
+
+it('combines hosted app search and sync status and clears both filters', () => {
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe = vi.fn();
+      disconnect = vi.fn();
+    },
+  );
+  const app = { isDeployedOnInngest: true, functionCount: 2 };
+  apps.mockReturnValueOnce({
+    data: [
+      {
+        ...app,
+        id: 'a',
+        name: 'Agent',
+        externalID: 'research',
+        status: 'success',
+      },
+      {
+        ...app,
+        id: 'b',
+        name: 'Billing',
+        externalID: 'billing',
+        status: 'error',
+      },
+    ],
+  });
+  render(
+    <ComputeOverview
+      tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+      envSlug="production"
+    />,
+  );
+  fireEvent.change(screen.getByRole('searchbox'), {
+    target: { value: ' RESEARCH ' },
+  });
+  expect(screen.getByText('Agent')).toBeTruthy();
+  expect(screen.queryByText('Billing')).toBeNull();
+  fireEvent.change(screen.getByRole('combobox'), {
+    target: { value: 'error' },
+  });
+  expect(screen.getByText('No matching apps.')).toBeTruthy();
+  fireEvent.click(screen.getByText('Clear filters'));
+  expect(screen.getByText('Billing')).toBeTruthy();
+  expect(screen.getByText('Agent')).toBeTruthy();
 });
 
 it('does not show onboarding while loading or on a failed request', () => {
