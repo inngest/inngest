@@ -31,8 +31,8 @@ export default function KeysNavItem({
   const location = useLocation();
   const keysPath = pathCreator.keys({ envSlug: activeEnv.slug });
   const signingPath = pathCreator.signingKeys({ envSlug: activeEnv.slug });
-  const onKeysPage = location.href.startsWith(keysPath);
   const secretsPath = pathCreator.secrets({ envSlug: activeEnv.slug });
+  const onKeysPage = location.href.startsWith(keysPath);
   const onSigningPage = location.href.startsWith(signingPath);
   const onSecretsPage = location.href.startsWith(secretsPath);
   const active = onKeysPage || onSigningPage || onSecretsPage;

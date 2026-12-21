@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Alert } from '@inngest/components/Alert';
 import { AlertModal } from '@inngest/components/Modal';
 import { useOrganization } from '@clerk/tanstack-react-start';
-import { createFileRoute } from '@tanstack/react-router';
+import { createFileRoute, useBlocker } from '@tanstack/react-router';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import LoadingIcon from '@/components/Icons/LoadingIcon';
@@ -21,17 +21,6 @@ export const Route = createFileRoute('/_authed/env/$envSlug/manage/secrets/')({
 function SecretsPage() {
   const environment = useEnvironment();
   const { membership, isLoaded } = useOrganization();
-  const [view, setView] = useState<SecretsView>({ kind: 'list' });
-  const [dirty, setDirty] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [discarding, setDiscarding] = useState(false);
-
-  function showList() {
-    setDiscarding(false);
-    setDirty(false);
-    setSaving(false);
-    setView({ kind: 'list' });
-  }
 
   return (
     <div className="bg-canvasBase flex min-h-0 flex-1 justify-center overflow-y-auto">
@@ -47,41 +36,84 @@ function SecretsPage() {
             </Alert>
           </div>
         ) : (
-          <SandboxSecretsPanel
+          // The environment switcher keeps this route and changes only the
+          // slug, so the key resets the editor's state for the new
+          // environment.
+          <SecretsEditor
             key={environment.id}
             environmentID={environment.id}
-            description={
-              <p className="text-subtle text-sm">
-                Store credentials such as database URLs and API keys for the
-                apps and sandboxes in {environment.name}. Each one is set as an
-                environment variable with the same name when an app or sandbox
-                that selects it starts, so it never has to be in your image.
-              </p>
-            }
-            view={view}
-            onViewChange={setView}
-            onBack={() => {
-              if (saving) return;
-              if (dirty) setDiscarding(true);
-              else showList();
-            }}
-            onSaved={showList}
-            onDirtyChange={setDirty}
-            onSavingChange={setSaving}
+            environmentName={environment.name}
           />
         )}
       </div>
+    </div>
+  );
+}
+
+function SecretsEditor({
+  environmentID,
+  environmentName,
+}: {
+  environmentID: string;
+  environmentName: string;
+}) {
+  const [view, setView] = useState<SecretsView>({ kind: 'list' });
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
+  const leaving = useBlocker({
+    shouldBlockFn: () => true,
+    disabled: !dirty,
+    withResolver: true,
+  });
+
+  function showList() {
+    setDiscarding(false);
+    setDirty(false);
+    setSaving(false);
+    setView({ kind: 'list' });
+  }
+
+  return (
+    <>
+      <SandboxSecretsPanel
+        environmentID={environmentID}
+        description={
+          <p className="text-subtle text-sm">
+            Store credentials such as database URLs and API keys for the apps
+            and sandboxes in {environmentName}. Each one is set as an
+            environment variable with the same name when an app or sandbox that
+            selects it starts, so it never has to be in your image.
+          </p>
+        }
+        view={view}
+        onViewChange={setView}
+        onBack={() => {
+          if (saving) return;
+          if (dirty) setDiscarding(true);
+          else showList();
+        }}
+        onSaved={showList}
+        onDirtyChange={setDirty}
+        onSavingChange={setSaving}
+      />
       <AlertModal
-        isOpen={discarding}
+        isOpen={discarding || leaving.status === 'blocked'}
         title="Discard Unsaved Changes?"
         description="Your unsaved secret names and values will be cleared."
         confirmButtonLabel="Discard Changes"
         cancelButtonLabel="Keep Editing"
         confirmButtonKind="danger"
-        onClose={() => setDiscarding(false)}
-        onSubmit={showList}
+        onClose={() => {
+          setDiscarding(false);
+          leaving.reset?.();
+        }}
+        onSubmit={() => {
+          if (leaving.status === 'blocked') leaving.proceed();
+          else showList();
+        }}
         className="w-full max-w-md"
       />
-    </div>
+    </>
   );
 }

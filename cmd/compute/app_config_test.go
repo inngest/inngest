@@ -140,6 +140,13 @@ secrets = ["DATABASE_URL", "DATABASE_URL"]`,
 			err: `secrets: "DATABASE_URL" is named more than once`,
 		},
 		{
+			name: "too many secrets",
+			toml: `[apps.worker]
+connect = {}
+secrets = [` + strings.TrimSuffix(strings.Repeat(`"S",`, 65), ",") + `]`,
+			err: `secrets can name at most 64 secrets`,
+		},
+		{
 			name: "secrets is a list",
 			toml: `[apps.worker]
 connect = {}
