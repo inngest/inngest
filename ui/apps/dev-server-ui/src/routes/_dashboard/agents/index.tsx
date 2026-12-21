@@ -7,7 +7,7 @@ import {
   useNavigate,
 } from '@tanstack/react-router';
 
-import { useAgents } from '@/components/Agents/useAgents';
+import { useAgents, useThreadCount } from '@/components/Agents/useAgents';
 import { pathCreator } from '@/utils/pathCreator';
 
 export const Route = createFileRoute('/_dashboard/agents/')({
@@ -16,6 +16,7 @@ export const Route = createFileRoute('/_dashboard/agents/')({
 
 function AgentsPage() {
   const { data, error, isPending, refetch } = useAgents();
+  const { data: threadCount } = useThreadCount();
   const navigate = useNavigate();
 
   return (
@@ -29,6 +30,7 @@ function AgentsPage() {
             <AgentsTable
               agents={data ?? []}
               isLoading={isPending}
+              threadCount={threadCount}
               getAgentHref={({ slug }) =>
                 pathCreator.agent({ functionSlug: slug })
               }

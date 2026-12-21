@@ -15,6 +15,9 @@ function threadRuns(key: string): string {
   )} AND function_slug NOT LIKE '%-thread'`;
 }
 
+const runLimit = 500;
+const stepLimit = 5000;
+
 export function useThread(key: string) {
   return useQuery({
     queryKey: ['agents', 'thread', key],
@@ -27,7 +30,7 @@ export function useThread(key: string) {
           FROM runs
           WHERE ${threadRuns(key)}
           ORDER BY queued_at
-          LIMIT 500
+          LIMIT ${runLimit}
         `),
         queryInsights<ThreadStepRow>(`
           SELECT run_id, id, name, type, attempt, status, started_at, ended_at,
@@ -35,10 +38,14 @@ export function useThread(key: string) {
           FROM step_attempts
           WHERE run_id IN (SELECT id FROM runs WHERE ${threadRuns(key)})
           ORDER BY started_at, attempt
-          LIMIT 5000
+          LIMIT ${stepLimit}
         `),
       ]);
-      return runs.length > 0 ? buildThread(key, runs, steps) : null;
+      if (runs.length === 0) return null;
+      return {
+        ...buildThread(key, runs, steps),
+        truncated: runs.length >= runLimit || steps.length >= stepLimit,
+      };
     },
     refetchInterval: (query) =>
       query.state.data?.status === 'RUNNING' ? 1500 : 5000,

@@ -57,7 +57,8 @@ function attemptStatus(status: string, runOpen: boolean): ItemStatus {
   return 'RUNNING';
 }
 
-const textFields = ['text', 'message', 'content', 'prompt', 'input'];
+// `output` is what an agent this thread started sends back when it finishes.
+const textFields = ['text', 'message', 'content', 'prompt', 'input', 'output'];
 
 export function messageText(data: unknown): string {
   if (typeof data === 'string') return data;
@@ -185,7 +186,8 @@ function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, no
         runId: row.id,
         turn: turn.n,
         name,
-        status: last ? attemptStatus(last.status, runOpen) : runOpen ? 'RUNNING' : 'FAILED',
+        // Tools the agent loop answers itself leave no step behind.
+        status: last ? attemptStatus(last.status, runOpen) : runOpen ? 'RUNNING' : turn.status,
         startedAt: callStart,
         endedAt: callEnd,
         workMs:
@@ -208,6 +210,11 @@ function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, no
     return at(a) - at(b);
   });
 
+  // A run belongs to a thread started by another agent when its thread key
+  // names its own function. A run woken by such a thread's reply can carry
+  // that thread's key too, but it is still a run of the agent that asked.
+  const keyAddress = row.thread_key.split(':')[0] ?? '';
+  const nested = row.thread_key !== rootKey && keyAddress.replace('/', '-') === row.function_slug;
   const parent = /:([0-9A-Z]{26})\./.exec(row.thread_key);
   const run: ThreadRun = {
     kind: 'run',
@@ -216,8 +223,8 @@ function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, no
     agent,
     functionSlug: row.function_slug,
     threadKey: row.thread_key,
-    nested: row.thread_key !== rootKey,
-    parentRunId: row.thread_key !== rootKey ? parent?.[1] : undefined,
+    nested,
+    parentRunId: nested ? parent?.[1] : undefined,
     status,
     queuedAt: ms(row.queued_at) ?? startedAt,
     startedAt,
