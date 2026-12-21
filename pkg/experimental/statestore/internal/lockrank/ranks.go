@@ -122,57 +122,62 @@ type (
 	// provisional reservations; acquired under QueueStripe and never acquires
 	// any other lock).
 	QueueProv [33]struct{}
+	// QueueArenaBudget is ElasticArenaBudget.mu, strictly above QueueArena.
+	QueueArenaBudget [34]struct{}
+	// QueueArena is queue/v2.Arena.mu (strict leaf slab allocator lock; never
+	// held while acquiring QueueArenaBudget or any higher queue lock).
+	QueueArena [35]struct{}
 
 	// Run engine inner/cold/leaf locks (strictly below Band 2 RuntimeStage and
 	// strictly above Band 3 runtime strict leaves).
 	// RunSlab protects off-heap slab allocator state.
-	RunSlab [34]struct{}
+	RunSlab [36]struct{}
 	// RunColdWrite serializes cold block writes for the Runs engine.
-	RunColdWrite [35]struct{}
+	RunColdWrite [37]struct{}
 	// RunColdMeta protects Runs cold block index/metadata state.
-	RunColdMeta [36]struct{}
+	RunColdMeta [38]struct{}
 	// RunColdIO protects Runs cold block file handle I/O cache.
-	RunColdIO [37]struct{}
+	RunColdIO [39]struct{}
 	// RunTombLeaf is a strict leaf lock for Runs tombstones.
-	RunTombLeaf [38]struct{}
+	RunTombLeaf [40]struct{}
 
 	// Shared ColdStore and ColdLog locks (used by both Queue v2 and Runs v2,
 	// strictly below Queue/Run engine locks and strictly above Runtime Band 3).
 	// ColdStoreWrite serializes queue coldstore spill-buffer writes, flushes,
 	// and heavy-pointer promotions.
-	ColdStoreWrite [39]struct{}
+	ColdStoreWrite [41]struct{}
 	// ColdStoreMeta guards queue coldstore stream metadata, pending-delta index,
 	// and bloom/manifest state.
-	ColdStoreMeta [40]struct{}
+	ColdStoreMeta [42]struct{}
 	// ColdLogWrite serializes coldlog active segment appends, flushes, and seals.
-	ColdLogWrite [41]struct{}
+	ColdLogWrite [43]struct{}
 	// ColdLogMeta guards coldlog segment registry, refcounted read/snap/move/reloc
 	// pins, relocation commits, and physical recycle state.
-	ColdLogMeta [42]struct{}
+	ColdLogMeta [44]struct{}
 	// ColdLogIO protects coldlog open file-descriptor LRU cache.
-	ColdLogIO [43]struct{}
+	ColdLogIO [45]struct{}
 	// ColdLogReadPool guards coldlog bounded read-buffer credit pool waiters.
-	ColdLogReadPool [44]struct{}
+	ColdLogReadPool [46]struct{}
 
 	// Runtime Band 3: strict leaf locks for shard.Runtime, strictly below ALL
 	// engine and cold locks (including QueueTombLeaf, QueueReady, QueueProv,
-	// RunTombLeaf, and ColdLogReadPool).
+	// QueueArena, RunTombLeaf, and ColdLogReadPool).
 	// RuntimeApplyState guards apply/op pause counters, in-flight counts, and health errors.
-	RuntimeApplyState [45]struct{}
+	RuntimeApplyState [47]struct{}
 	// RuntimeCommitWait guards the commit-waiter broadcast channel.
-	RuntimeCommitWait [46]struct{}
+	RuntimeCommitWait [48]struct{}
 	// RuntimeUnfence guards fence/unfence transitions and escalation state.
-	RuntimeUnfence [47]struct{}
+	RuntimeUnfence [49]struct{}
 	// RuntimeHook guards the installed ReplicationHook.
-	RuntimeHook [48]struct{}
+	RuntimeHook [50]struct{}
 	// RuntimeWaiter guards the installed ReadCommitWaiter.
-	RuntimeWaiter [49]struct{}
+	RuntimeWaiter [51]struct{}
 	// RuntimeTail guards the attached replication Tail.
-	RuntimeTail [50]struct{}
+	RuntimeTail [52]struct{}
 	// RuntimeSnapPins guards active snapshot pins.
-	RuntimeSnapPins [51]struct{}
+	RuntimeSnapPins [53]struct{}
 	// RuntimeHealth guards the health-change broadcast channel.
-	RuntimeHealth [52]struct{}
+	RuntimeHealth [54]struct{}
 	// RuntimeApplyWait guards the LSN-targeted apply-waiter heap.
-	RuntimeApplyWait [53]struct{}
+	RuntimeApplyWait [55]struct{}
 )

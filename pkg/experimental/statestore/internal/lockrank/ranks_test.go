@@ -18,6 +18,8 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 		qReadyBudget Mutex[QueueReadyBudget]
 		qReady       Mutex[QueueReady]
 		qProv        Mutex[QueueProv]
+		qArenaBudget Mutex[QueueArenaBudget]
+		qArena       Mutex[QueueArena]
 		csWrite      Mutex[ColdStoreWrite]
 		csMeta       Mutex[ColdStoreMeta]
 		clWrite      Mutex[ColdLogWrite]
@@ -47,6 +49,8 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	qReadyBudget.Lock()
 	qReady.Lock()
 	qProv.Lock()
+	qArenaBudget.Lock()
+	qArena.Lock()
 	csWrite.Lock()
 	csMeta.Lock()
 	clWrite.Lock()
@@ -75,6 +79,8 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	clWrite.Unlock()
 	csMeta.Unlock()
 	csWrite.Unlock()
+	qArena.Unlock()
+	qArenaBudget.Unlock()
 	qProv.Unlock()
 	qReady.Unlock()
 	qReadyBudget.Unlock()
@@ -232,5 +238,13 @@ func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
 		rtAppState.Lock()
 		defer rtAppState.Unlock()
 		mustPanic(t, clReadPool.Lock, "lock order", "ColdLogReadPool", "RuntimeApplyState")
+	})
+
+	t.Run("QueueArena_before_QueueArenaBudget", func(t *testing.T) {
+		var qArenaBudget Mutex[QueueArenaBudget]
+		var qArena Mutex[QueueArena]
+		qArena.Lock()
+		defer qArena.Unlock()
+		mustPanic(t, qArenaBudget.Lock, "lock order", "QueueArenaBudget", "QueueArena")
 	})
 }
