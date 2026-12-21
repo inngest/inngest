@@ -128,18 +128,20 @@ function OverviewContent({
         breadcrumb={[{ text: 'Compute' }]}
         tabs={computeTabs(envSlug)}
         action={
-          <Button
-            kind="primary"
-            size="small"
-            icon={<RiAddLine />}
-            label="Deploy app"
-            onClick={() => {
-              track('deploy_clicked');
-              if (details.current) details.current.open = true;
-              setup.current?.focus();
-              setup.current?.scrollIntoView({ block: 'center' });
-            }}
-          />
+          hosted.length > 0 && (
+            <Button
+              kind="primary"
+              size="small"
+              icon={<RiAddLine />}
+              label="Deploy app"
+              onClick={() => {
+                track('deploy_clicked');
+                if (details.current) details.current.open = true;
+                setup.current?.focus();
+                setup.current?.scrollIntoView({ block: 'center' });
+              }}
+            />
+          )
         }
       />
       <div className="bg-canvasBase flex flex-1 flex-col items-center overflow-auto px-6 py-12">

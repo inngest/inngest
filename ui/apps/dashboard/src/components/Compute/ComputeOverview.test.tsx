@@ -71,7 +71,7 @@ it('limits discovery to enrolled accounts outside branch environments and waits 
   expect(result.current.compute).toBeNull();
 });
 
-it('shows the benefits and moves focus to the deploy instructions', () => {
+it('shows setup instructions without a Deploy app button in the empty state', () => {
   render(
     <ComputeOverview
       tracking={{ accountID: 'acct', status: 'VERIFIED' }}
@@ -89,14 +89,8 @@ it('shows the benefits and moves focus to the deploy instructions', () => {
   fireEvent.click(docs);
   expect(track).toHaveBeenCalledWith('deployment_guide_clicked');
   expect(screen.queryByText('Verify account')).toBeNull();
-  const command = screen.getByText('npx inngest-cli@latest deploy');
-  const target = screen
-    .getByText('Start manually')
-    .closest('[tabindex]') as HTMLElement;
-  target.scrollIntoView = vi.fn();
-  fireEvent.click(screen.getByRole('button', { name: 'Deploy app' }));
-  expect(document.activeElement?.contains(command)).toBe(true);
-  expect(track).toHaveBeenCalledWith('deploy_clicked');
+  expect(screen.getByText('npx inngest-cli@latest deploy')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Deploy app' })).toBeNull();
 });
 
 it('keeps verification available before the first deployment', () => {
@@ -156,6 +150,8 @@ it('shows only hosted apps and keeps deployment available', () => {
   expect(target.closest('details')?.open).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: 'Deploy app' }));
   expect(target.closest('details')?.open).toBe(true);
+  expect(document.activeElement).toBe(target);
+  expect(track).toHaveBeenCalledWith('deploy_clicked');
 });
 
 it('does not show onboarding while loading or on a failed request', () => {
