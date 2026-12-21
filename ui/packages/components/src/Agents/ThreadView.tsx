@@ -652,7 +652,13 @@ function Details({
     if (item.error) tabs.push({ id: 'Error', value: item.error });
     tabs.push({ id: 'Input', value: item.input });
   } else if (item.kind === 'turn') {
-    tabs.push({ id: item.error ? 'Error' : 'Output', value: item.raw });
+    if (item.error) {
+      // The error's own JSON body, laid out; the stored record is under Raw.
+      tabs.push({ id: 'Error', value: splitError(item.error).json ?? item.error });
+      tabs.push({ id: 'Raw', value: item.raw });
+    } else {
+      tabs.push({ id: 'Output', value: item.raw });
+    }
   } else if (item.kind === 'message') {
     tabs.push({ id: 'Event', value: item.raw });
   } else if (item.error) {
