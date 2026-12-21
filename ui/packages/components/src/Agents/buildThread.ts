@@ -305,11 +305,7 @@ export type TimelineBlock = {
   label: string;
   kind: 'agent' | 'model' | 'tool';
   tone: 'default' | 'retried' | 'failed' | 'running';
-  // Row the block sits on. A row can be shared by tool calls that ran at the
-  // same time, each taking one of `lanes` slices of its height.
   depth: number;
-  lane?: number;
-  lanes?: number;
   // Fractions of the packed width.
   left: number;
   width: number;
@@ -332,8 +328,6 @@ type Piece = {
   tone: TimelineBlock['tone'];
   startedAt: number;
   endedAt: number;
-  // Number of the turn the piece belongs to.
-  turn?: number;
   live?: boolean;
 };
 
@@ -353,7 +347,6 @@ function recordedPieces(run: ThreadRun): Piece[] {
       tone: tone(item.status),
       startedAt: item.startedAt,
       endedAt: item.endedAt,
-      turn: item.n,
     };
     const tools = item.toolCalls.flatMap((call): Piece[] => {
       if (call.attempts.length === 0) {
@@ -365,7 +358,6 @@ function recordedPieces(run: ThreadRun): Piece[] {
             tone: tone(call.status),
             startedAt: call.startedAt,
             endedAt: call.endedAt,
-            turn: item.n,
           },
         ];
       }
@@ -379,7 +371,6 @@ function recordedPieces(run: ThreadRun): Piece[] {
           tone: !failed ? 'default' : last && call.status === 'FAILED' ? 'failed' : 'retried',
           startedAt: attempt.startedAt,
           endedAt: attempt.endedAt,
-          turn: item.n,
         };
       });
     });
@@ -466,85 +457,58 @@ export function layoutTimeline(
     return x;
   };
 
-  // Each agent gets a band of three rows: itself, its turns, and the tool
-  // calls of those turns. The chart only grows taller when an agent starts
-  // another, whose band goes beneath; tool calls that ran side by side share
-  // the one tool row.
-  const BAND = 3;
-  const bands: Array<Array<[number, number]>> = [];
+  const lanes: Array<Array<[number, number]>> = [];
   const place = (left: number, right: number, from: number): number => {
-    for (let band = from; ; band++) {
-      const taken = (bands[band] ??= []);
-      if (taken.every(([l, r]) => right <= l + 1e-6 || left >= r - 1e-6)) {
-        taken.push([left, right]);
-        return band;
+    for (let depth = from; ; depth++) {
+      const lane = (lanes[depth] ??= []);
+      if (lane.every(([l, r]) => right <= l + 1e-6 || left >= r - 1e-6)) {
+        lane.push([left, right]);
+        return depth;
       }
     }
   };
-  const end = (piece: Piece) => Math.max(piece.endedAt, piece.startedAt + 1);
 
   const blocks: TimelineBlock[] = [];
-  const placed = new Map<string, number>();
+  const depths = new Map<string, number>();
   for (const run of thread.runs) {
     const own = pieces.get(run.id) ?? [];
     if (own.length === 0) continue;
     const left = position(Math.min(...own.map((p) => p.startedAt)));
-    const right = Math.max(position(Math.max(...own.map(end))), left + 0.004);
-    const parent = run.parentRunId ? placed.get(run.parentRunId) : undefined;
-    const band = place(left, right, parent === undefined ? 0 : parent + 1);
-    placed.set(run.id, band);
+    const right = Math.max(
+      position(Math.max(...own.map((p) => Math.max(p.endedAt, p.startedAt + 1)))),
+      left + 0.004
+    );
+    const parent = run.parentRunId ? depths.get(run.parentRunId) : undefined;
+    const depth = place(left, right, parent === undefined ? 0 : parent + 1);
+    depths.set(run.id, depth);
     blocks.push({
       id: run.key,
       key: run.key,
       label: run.agent,
       kind: 'agent',
       tone: tone(run.status),
-      depth: band * BAND,
+      depth,
       left,
       width: right - left,
       durationMs: own.reduce((total, p) => total + (p.endedAt - p.startedAt), 0),
     });
-
-    // Tool calls of one turn that overlap are sliced into the row's height.
-    const slices = new Map<number, Array<[number, number]>>();
-    const sliceOf = new Map<Piece, number>();
-    for (const piece of own) {
-      if (piece.kind !== 'tool' || piece.turn === undefined) continue;
-      const taken = slices.get(piece.turn) ?? [];
-      const l = position(piece.startedAt);
-      const r = Math.max(position(end(piece)), l + 0.004);
-      const free = taken.findIndex(([, until]) => l >= until - 1e-6);
-      const slice = free === -1 ? taken.length : free;
-      taken[slice] = [l, r];
-      slices.set(piece.turn, taken);
-      sliceOf.set(piece, slice);
-    }
-
     own.forEach((piece, index) => {
       const l = position(piece.startedAt);
-      // A turn runs from its model call to the end of the tools it called.
-      const until =
-        piece.kind === 'model' && piece.turn !== undefined
-          ? Math.max(...own.filter((p) => p.turn === piece.turn).map(end))
-          : end(piece);
-      const r = Math.max(position(until), l + 0.004);
-      const tool = piece.kind === 'tool';
+      const r = Math.max(position(Math.max(piece.endedAt, piece.startedAt + 1)), l + 0.004);
       blocks.push({
         id: piece.live ? `${piece.key}:live` : `${piece.key}:${index}`,
         key: piece.key,
         label: piece.label,
         kind: piece.kind,
         tone: piece.tone,
-        depth: band * BAND + (tool ? 2 : 1),
-        lane: tool ? sliceOf.get(piece) : undefined,
-        lanes: tool && piece.turn !== undefined ? slices.get(piece.turn)?.length : undefined,
+        depth: place(l, r, depth + 1),
         left: l,
         width: r - l,
-        durationMs: until - piece.startedAt,
+        durationMs: piece.endedAt - piece.startedAt,
         live: piece.live,
       });
     });
   }
 
-  return { blocks, rows: bands.length * BAND, workMs };
+  return { blocks, rows: lanes.length, workMs };
 }

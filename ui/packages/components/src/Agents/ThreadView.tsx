@@ -74,7 +74,7 @@ const ticks = [0, 0.25, 0.5, 0.75, 1];
 // between rows is left to CSS.
 const timelineMotion = `
 @keyframes agents-block-in { from { opacity: 0; transform: scaleX(0.5); } }
-.agents-block { transform-origin: left center; transition: top 320ms cubic-bezier(0.2, 0.8, 0.2, 1), height 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.agents-block { transform-origin: left center; transition: top 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 .agents-block-in { animation: agents-block-in 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
 .agents-rows { transition: height 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 @media (prefers-reduced-motion: reduce) { .agents-block, .agents-block-in, .agents-rows { transition: none; animation: none; } }
@@ -131,11 +131,8 @@ function Timeline({
                     animationDelay: entering ? `${80 + block.depth * 110}ms` : undefined,
                     left: `${block.left * 100}%`,
                     width: `calc(${block.width * 100}% - 2px)`,
-                    top: block.depth * ROW + ((block.lane ?? 0) * (ROW - 3)) / (block.lanes ?? 1),
-                    height: Math.max(
-                      (ROW - 3) / (block.lanes ?? 1) - ((block.lanes ?? 1) > 1 ? 1 : 0),
-                      2
-                    ),
+                    top: block.depth * ROW,
+                    height: ROW - 3,
                   }}
                   className={cn(
                     entering && 'agents-block-in',
@@ -144,13 +141,13 @@ function Timeline({
                     selected === block.key && 'ring-contrast ring-1'
                   )}
                 >
-                  {block.width > 0.02 && (block.lanes ?? 1) <= 1 && (
+                  {block.width > 0.02 && (
                     <span className="flex min-w-0 items-center gap-1 pl-1.5">
                       {block.kind === 'agent' && <RiTeamLine className="h-3 w-3 shrink-0" />}
                       <span className="truncate">{block.label}</span>
                     </span>
                   )}
-                  {block.width > 0.12 && (block.lanes ?? 1) <= 1 && (
+                  {block.width > 0.12 && (
                     <span className="shrink-0 pr-1.5 opacity-80">{duration(block.durationMs)}</span>
                   )}
                 </button>
