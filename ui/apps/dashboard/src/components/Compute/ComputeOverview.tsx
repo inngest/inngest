@@ -106,7 +106,7 @@ function OverviewContent({
     <div
       ref={setup}
       tabIndex={-1}
-      className="flex flex-col gap-6 rounded-md focus-visible:outline-offset-4"
+      className="flex flex-col gap-6 rounded-md focus-visible:outline-offset-4 [&_h3]:text-sm [&_h3]:font-medium"
     >
       <ComputeSetupInstructions
         track={track}
