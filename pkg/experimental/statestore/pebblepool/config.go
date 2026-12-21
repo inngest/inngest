@@ -96,16 +96,35 @@ const (
 	// QueueComparerName is the Pebble comparer name persisted in ClassQueue DBs.
 	QueueComparerName = "statestore.pebblepool.queue/v1"
 
-	queueInnerPrefixLen          = 1 + 16      // 17 B: prefix byte + 16-byte hash/scope
+	// Queue v2 logical key family bytes (disjoint from KV 0x00..0x0F,
+	// Run 0x30..0x3F, Idem 0x40..0x41, Outbox 0x50..0x55, and legacy queue 'f'..'x'):
+	//   0x79 ('y'): Order index       [0x79][QueueID:8B BE][orderInt64(dueAt):8B][ItemKey:16B]
+	//               Prefix split: DataPrefixLen + 1 + 8 = 26 B (family + QueueID Bloom).
+	//   0x7A ('z'): Eligibility index [0x7A][orderInt64(dueAt):8B][QueueID:8B BE]
+	//               Full-key split (range scan by dueAt).
+	//   0x7B ('{'): Exact item index  [0x7B][ItemKey:16B]
+	//               Prefix split: DataPrefixLen + 1 + 16 = 34 B (family + ItemKey Bloom).
+	//   0x7C ('|'): Meta / segment manifest / tombstones
+	//               Full-key split.
+	QueueV2OrderFamily       byte = 0x79
+	QueueV2EligibilityFamily byte = 0x7A
+	QueueV2ItemFamily        byte = 0x7B
+	QueueV2MetaFamily        byte = 0x7C
+
+	queueInnerPrefixLen          = 1 + 16      // 17 B: prefix byte + 16-byte hash/scope (or Queue v2 ItemKey)
 	queueInnerSingletonPrefixLen = 1 + 16 + 16 // 33 B: 'l' + ScopeL4 + KeyHash
+	queueV2OrderInnerPrefixLen   = 1 + 8       // 9 B: 0x79 + QueueID(8B BE)
 	queueFullPrefixLen           = DataPrefixLen + queueInnerPrefixLen
 	queueFullSingletonPrefixLen  = DataPrefixLen + queueInnerSingletonPrefixLen
+	queueV2OrderFullPrefixLen    = DataPrefixLen + queueV2OrderInnerPrefixLen
 )
 
 // Sentinel errors returned by pebblepool.
 var (
 	ErrInvalidConfig       = errors.New("statestore/pebblepool: invalid config")
+	ErrInvalidArg          = errors.New("statestore/pebblepool: invalid argument")
 	ErrClosed              = errors.New("statestore/pebblepool: closed")
+	ErrPartitionClosed     = ErrClosed
 	ErrInvalidKey          = errors.New("statestore/pebblepool: invalid key")
 	ErrInvalidIncarnation  = errors.New("statestore/pebblepool: invalid incarnation")
 	ErrIncarnationExhaust  = errors.New("statestore/pebblepool: incarnation space exhausted")
@@ -117,6 +136,7 @@ var (
 	ErrStaleEpoch          = errors.New("statestore/pebblepool: stale ownership epoch")
 	ErrCorruptMeta         = errors.New("statestore/pebblepool: corrupt metadata")
 	ErrUnsortedKeys        = errors.New("statestore/pebblepool: import keys must be strictly ascending")
+	ErrOutOfOrderKey       = errors.New("statestore/pebblepool: out-of-order key")
 	ErrInvalidMeta         = errors.New("statestore/pebblepool: invalid metadata")
 	ErrInvalidGroupBatch   = errors.New("statestore/pebblepool: invalid group batch")
 	ErrPoolConfigMismatch  = errors.New("statestore/pebblepool: pool config mismatch with existing directory")
@@ -199,7 +219,7 @@ func (cfg PoolConfig) validateAndNormalize() (PoolConfig, error) {
 
 func isQueuePrefixedKey(prefix byte) bool {
 	switch prefix {
-	case 'i', 'g', 'h', 'p', 'q', 's', 't', 'u', 'v', 'w', 'k', 'x':
+	case 'i', 'g', 'h', 'p', 'q', 's', 't', 'u', 'v', 'w', 'k', 'x', QueueV2ItemFamily:
 		return true
 	default:
 		return false
@@ -209,10 +229,14 @@ func isQueuePrefixedKey(prefix byte) bool {
 // QueueComparer is the Pebble comparer used by ClassQueue pools.
 //
 // For partition data keys ([0x03][partID:8][incarnation:8][logicalKey...]), it
-// mirrors queue/engine's coldIndexComparer offset by DataPrefixLen (17 bytes):
-//   - 17 + 33 = 50 byte prefix Split for logical prefix 'l'
-//   - 17 + 17 = 34 byte prefix Split for logical prefixes 'i','g','h','p','q','s','t','u','v','w','k','x'
-//   - full-key Split (len(key)) for all other data keys and metadata namespaces
+// supports both legacy queue/engine coldIndexComparer prefixes and Queue v2
+// QueueID-keyed prefixes, all offset by DataPrefixLen (17 bytes):
+//   - 17 + 33 = 50 byte prefix Split for logical prefix 'l' (singleton lock)
+//   - 17 + 17 = 34 byte prefix Split for legacy prefixes 'i','g','h','p','q','s','t','u','v','w','k','x'
+//     and Queue v2 Exact Item family 0x7B ('{', family + ItemKey(16B))
+//   - 17 + 9 = 26 byte prefix Split for Queue v2 Order family 0x79 ('y', family + QueueID(8B BE))
+//   - full-key Split (len(key)) for Queue v2 Eligibility (0x7A), Meta (0x7C),
+//     all other data keys, and metadata namespaces
 var QueueComparer = &pebble.Comparer{
 	Name:                 QueueComparerName,
 	Compare:              bytes.Compare,
@@ -232,6 +256,9 @@ var QueueComparer = &pebble.Comparer{
 			if len(key) >= queueFullPrefixLen && isQueuePrefixedKey(logicalPrefix) {
 				return queueFullPrefixLen
 			}
+			if len(key) >= queueV2OrderFullPrefixLen && logicalPrefix == QueueV2OrderFamily {
+				return queueV2OrderFullPrefixLen
+			}
 		}
 		return len(key)
 	},
@@ -246,6 +273,14 @@ var QueueComparer = &pebble.Comparer{
 		}
 		if len(a) == queueFullPrefixLen && a[0] == nsData && isQueuePrefixedKey(a[DataPrefixLen]) {
 			for i := queueFullPrefixLen - 1; i >= 0; i-- {
+				if a[i] != 0xff {
+					dst = append(dst, a[:i]...)
+					return append(dst, a[i]+1)
+				}
+			}
+		}
+		if len(a) == queueV2OrderFullPrefixLen && a[0] == nsData && a[DataPrefixLen] == QueueV2OrderFamily {
+			for i := queueV2OrderFullPrefixLen - 1; i >= 0; i-- {
 				if a[i] != 0xff {
 					dst = append(dst, a[:i]...)
 					return append(dst, a[i]+1)

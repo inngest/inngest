@@ -481,6 +481,9 @@ type DB struct {
 	lastLogicalHideNS     atomic.Int64
 	lastPhysicalReclaimNS atomic.Int64
 
+	// Monotonic sequence for unique active-partition ingest temp SST filenames.
+	ingestSeq atomic.Uint64
+
 	// Optional test-only hook invoked after DB.Ingest and before the activation batch.
 	onAfterIngestBeforeActivate func() error
 }

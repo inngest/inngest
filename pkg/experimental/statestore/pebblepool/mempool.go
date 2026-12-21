@@ -1173,6 +1173,263 @@ func (h *MemPartitionHandle) Unfreeze(newEpoch uint64, groupAppliedLSN uint64) e
 	}, groupAppliedLSN)
 }
 
+// IngestSortedSST mirrors PartitionHandle.IngestSortedSST on MemPartitionHandle.
+func (h *MemPartitionHandle) IngestSortedSST(
+	ctx context.Context,
+	iter EntryIterator,
+	opts IngestOptions,
+) (IngestStats, error) {
+	if h == nil {
+		return IngestStats{}, fmt.Errorf("%w: nil partition handle", ErrInvalidArg)
+	}
+	if iter == nil {
+		return IngestStats{}, fmt.Errorf("%w: nil entry iterator", ErrInvalidArg)
+	}
+	if opts.MaxSSTBytes < 0 {
+		return IngestStats{}, fmt.Errorf("%w: MaxSSTBytes must be >= 0", ErrInvalidArg)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return IngestStats{}, err
+	}
+
+	maxSSTBytes := opts.MaxSSTBytes
+	if maxSSTBytes == 0 {
+		maxSSTBytes = DefaultMaxIngestSSTBytes
+	}
+
+	// Initial liveness check (DAG: stateMu -> db.mu).
+	h.stateMu.RLock()
+	if h.closed {
+		h.stateMu.RUnlock()
+		return IngestStats{}, ErrPartitionClosed
+	}
+	if h.hidden || h.meta.State == StateDeleted {
+		h.stateMu.RUnlock()
+		return IngestStats{}, ErrPartitionDeleted
+	}
+	if h.meta.State == StateFrozen {
+		h.stateMu.RUnlock()
+		return IngestStats{}, ErrPartitionFrozen
+	}
+	capturedInc := h.incarnation
+	prefix := h.prefix
+	h.db.mu.RLock()
+	dbClosed := h.db.closed
+	h.db.mu.RUnlock()
+	h.stateMu.RUnlock()
+	if dbClosed {
+		return IngestStats{}, ErrClosed
+	}
+
+	// Consume and validate sorted iterator off-lock.
+	var (
+		entries   []Entry
+		hasPrev   bool
+		lastKey   []byte
+		iterSteps uint64
+	)
+	for iter.Next() {
+		if iterSteps&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return IngestStats{}, err
+			}
+		}
+		iterSteps++
+
+		lk := iter.Key()
+		if len(lk) == 0 {
+			return IngestStats{}, fmt.Errorf("%w: empty logical key", ErrInvalidArg)
+		}
+		if hasPrev && bytes.Compare(lastKey, lk) >= 0 {
+			return IngestStats{}, fmt.Errorf("%w (%w): prev=%x cur=%x", ErrOutOfOrderKey, ErrInvalidArg, lastKey, lk)
+		}
+		kCopy := slices.Clone(lk)
+		vCopy := slices.Clone(iter.Value())
+		entries = append(entries, Entry{Key: kCopy, Value: vCopy})
+		lastKey = kCopy
+		hasPrev = true
+	}
+	if err := iter.Err(); err != nil {
+		return IngestStats{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return IngestStats{}, err
+	}
+	if len(entries) == 0 {
+		return IngestStats{}, nil
+	}
+
+	// Serialize against Apply / Hide / Close / replacement following DAG:
+	// applyMu -> incMu -> stateMu -> db.mu.
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
+
+	h.db.incMu.RLock()
+	defer h.db.incMu.RUnlock()
+
+	h.stateMu.RLock()
+	if h.closed {
+		h.stateMu.RUnlock()
+		return IngestStats{}, ErrPartitionClosed
+	}
+	if h.hidden || h.meta.State == StateDeleted {
+		h.stateMu.RUnlock()
+		return IngestStats{}, ErrPartitionDeleted
+	}
+	if h.meta.State == StateFrozen {
+		h.stateMu.RUnlock()
+		return IngestStats{}, ErrPartitionFrozen
+	}
+	if h.incarnation != capturedInc {
+		gotInc := h.incarnation
+		h.stateMu.RUnlock()
+		return IngestStats{}, fmt.Errorf("%w: captured inc=%d current inc=%d", ErrIncarnationMismatch, capturedInc, gotInc)
+	}
+	h.stateMu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return IngestStats{}, err
+	}
+
+	var (
+		sortedDBDeletes [][]byte
+		sortedExcludes  [][]byte
+		mergedRanges    []KeyRange
+	)
+	if opts.PostBuildDeletes != nil {
+		sortedDBDeletes = sortAndDedupKeys(opts.PostBuildDeletes())
+	}
+	if opts.PostBuildExcludeKeys != nil {
+		sortedExcludes = mergeSortedUniqueKeys(sortAndDedupKeys(opts.PostBuildExcludeKeys()), sortedDBDeletes)
+	} else {
+		sortedExcludes = sortedDBDeletes
+	}
+	if opts.PostBuildExcludeRanges != nil {
+		mergedRanges = normalizeKeyRanges(opts.PostBuildExcludeRanges())
+	}
+
+	var (
+		kept            []Entry
+		filteredDeletes uint64
+		keptBytes       uint64
+		sstCount        int
+		sstFileSize     int64
+	)
+	if len(sortedExcludes) == 0 && len(mergedRanges) == 0 {
+		kept = entries
+	} else {
+		kept = make([]Entry, 0, len(entries))
+		delIdx := 0
+		rngIdx := 0
+		for _, e := range entries {
+			for delIdx < len(sortedExcludes) && bytes.Compare(sortedExcludes[delIdx], e.Key) < 0 {
+				delIdx++
+			}
+			for rngIdx < len(mergedRanges) && mergedRanges[rngIdx].End != nil && bytes.Compare(mergedRanges[rngIdx].End, e.Key) <= 0 {
+				rngIdx++
+			}
+			excludedByPoint := delIdx < len(sortedExcludes) && bytes.Equal(sortedExcludes[delIdx], e.Key)
+			excludedByRange := rngIdx < len(mergedRanges) && bytes.Compare(mergedRanges[rngIdx].Start, e.Key) <= 0
+			if excludedByPoint || excludedByRange {
+				filteredDeletes++
+				continue
+			}
+			kept = append(kept, e)
+		}
+	}
+	for _, e := range kept {
+		entrySize := int64(DataPrefixLen + len(e.Key) + len(e.Value))
+		if sstCount == 0 || sstFileSize >= maxSSTBytes {
+			sstCount++
+			sstFileSize = 0
+		}
+		sstFileSize += entrySize
+		keptBytes += uint64(entrySize)
+	}
+
+	// Check ctx.Err() before mutating MemDB so canceled calls leave state untouched.
+	if err := ctx.Err(); err != nil {
+		return IngestStats{}, err
+	}
+
+	h.db.mu.Lock()
+	if h.db.closed {
+		h.db.mu.Unlock()
+		return IngestStats{}, ErrClosed
+	}
+
+	var (
+		memOverlaps        int
+		memFlushes         uint64
+		hasOverlap         bool
+		appliedDeleteBatch bool
+	)
+
+	if len(kept) > 0 {
+		minPhys := EncodeDataKey(nil, prefix, kept[0].Key)
+		maxPhys := EncodeDataKey(nil, prefix, kept[len(kept)-1].Key)
+		for k, lv := range h.db.live {
+			kb := []byte(k)
+			if bytes.Compare(kb, minPhys) >= 0 && bytes.Compare(kb, maxPhys) <= 0 {
+				dv, ok := h.db.durable[k]
+				if !ok || !bytes.Equal(lv, dv) {
+					hasOverlap = true
+					break
+				}
+			}
+		}
+		if !hasOverlap {
+			for k := range h.db.durable {
+				kb := []byte(k)
+				if bytes.Compare(kb, minPhys) >= 0 && bytes.Compare(kb, maxPhys) <= 0 {
+					if _, ok := h.db.live[k]; !ok {
+						hasOverlap = true
+						break
+					}
+				}
+			}
+		}
+
+		var pkBuf []byte
+		for _, e := range kept {
+			pkBuf = EncodeDataKey(pkBuf[:0], prefix, e.Key)
+			ks := string(pkBuf)
+			h.db.live[ks] = slices.Clone(e.Value)
+			h.db.durable[ks] = slices.Clone(e.Value)
+		}
+	}
+
+	if opts.ApplyPostBuildDeletesToDB && len(sortedDBDeletes) > 0 {
+		var pkBuf []byte
+		for _, lk := range sortedDBDeletes {
+			pkBuf = EncodeDataKey(pkBuf[:0], prefix, lk)
+			delete(h.db.live, string(pkBuf))
+			appliedDeleteBatch = true
+		}
+	}
+
+	if hasOverlap || appliedDeleteBatch {
+		h.db.durable = cloneKVMap(h.db.live)
+		memFlushes = 1
+		if hasOverlap {
+			memOverlaps = 1
+		}
+	}
+	h.db.mu.Unlock()
+
+	return IngestStats{
+		SSTCount:         sstCount,
+		KeyCount:         uint64(len(kept)),
+		BytesWritten:     keptBytes,
+		FilteredDeletes:  filteredDeletes,
+		MemtableOverlaps: memOverlaps,
+		MemtableFlushes:  memFlushes,
+	}, nil
+}
+
 func (h *MemPartitionHandle) GetInto(dst, logicalKey []byte) ([]byte, bool, error) {
 	v, ok, err := h.Get(logicalKey)
 	if err != nil || !ok {
