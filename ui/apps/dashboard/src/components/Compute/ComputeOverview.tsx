@@ -100,6 +100,7 @@ function OverviewContent({
     tracking,
     hosted.length ? hostedContext : emptyContext,
   );
+  const environment = useEnvironment();
   const setup = useRef<HTMLDivElement>(null);
   const details = useRef<HTMLDetailsElement>(null);
   const instructions = (
@@ -111,6 +112,7 @@ function OverviewContent({
       <ComputeSetupInstructions
         track={track}
         tracking={tracking}
+        environment={environment}
         beforeManualSetup={
           <ComputeAgentPrompt
             onCopy={() => track('agent_prompt_copy_clicked')}

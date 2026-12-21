@@ -18,8 +18,11 @@ const apps = vi.hoisted(() =>
   vi.fn((): { data?: unknown[]; error?: Error } => ({ data: [] })),
 );
 vi.mock('@/components/Apps/useApps', () => ({ useApps: apps }));
+const env = vi.hoisted(() => ({
+  current: { id: 'env', name: 'Production', slug: 'production' },
+}));
 vi.mock('@/components/Environments/environment-context', () => ({
-  useEnvironment: () => ({ id: 'env' }),
+  useEnvironment: () => env.current,
 }));
 vi.mock('urql', () => ({ useQuery: query }));
 vi.mock('@clerk/tanstack-react-start', () => ({
@@ -91,6 +94,25 @@ it('shows setup instructions without a Deploy app button in the empty state', ()
   expect(screen.queryByText('Verify account')).toBeNull();
   expect(screen.getByText('npx inngest-cli@latest deploy')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Deploy app' })).toBeNull();
+});
+
+it('shows how to deploy to an environment other than Production', () => {
+  env.current = { id: 'staging-id', name: 'Staging', slug: 'staging' };
+  try {
+    render(
+      <ComputeOverview
+        tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+        envSlug="staging"
+      />,
+    );
+    expect(screen.getByText(/which is Production by default/)).toBeTruthy();
+    expect(
+      screen.getByText('INNGEST_ENV=staging npx inngest-cli@latest deploy'),
+    ).toBeTruthy();
+    expect(screen.queryByText('npx inngest-cli@latest deploy')).toBeNull();
+  } finally {
+    env.current = { id: 'env', name: 'Production', slug: 'production' };
+  }
 });
 
 it('keeps verification available before the first deployment', () => {

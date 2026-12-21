@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { CodeLine } from '@inngest/components/CodeLine';
 import { Link } from '@inngest/components/Link';
 
+import { staticSlugs, type Environment } from '@/utils/environments';
 import { computeVerifyHref } from './useComputeAccess';
 import type { ComputeTracking } from './useComputeDiscovery';
 
@@ -11,13 +12,22 @@ export function ComputeSetupInstructions({
   title = 'Deploy your app',
   guideHref = 'https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=cloud-apps-empty-state#1-create-an-app',
   tracking,
+  environment,
 }: {
   track: (action: string) => void;
   beforeManualSetup?: ReactNode;
   title?: string;
   guideHref?: string;
   tracking?: ComputeTracking;
+  // environment is the one the page is for. A login approved with the
+  // default settings deploys to Production, so any other environment shows
+  // how to deploy to it.
+  environment?: Pick<Environment, 'name' | 'slug'>;
 }) {
+  const other =
+    environment && environment.slug !== staticSlugs.production
+      ? environment
+      : undefined;
   return (
     <div>
       {tracking?.status === 'REQUIRED' && (
@@ -50,9 +60,21 @@ export function ComputeSetupInstructions({
           Set up your Dockerfile and inngest.toml
         </Link>
       </p>
+      {other && (
+        <p className="text-subtle mb-3 text-sm leading-[21px]">
+          Deploys go to the environment your CLI login is approved for, which is
+          Production by default. To deploy to {other.name}, run{' '}
+          <code>npx inngest-cli@latest login --force</code>, select Customize
+          permissions, and choose {other.name} or all environments. Then run:
+        </p>
+      )}
       <CodeLine
         variant="outlined"
-        code="npx inngest-cli@latest deploy"
+        code={
+          other
+            ? `INNGEST_ENV=${other.slug} npx inngest-cli@latest deploy`
+            : 'npx inngest-cli@latest deploy'
+        }
         onCopyClick={() => track('deploy_copy_clicked')}
       />
     </div>
