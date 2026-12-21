@@ -4,7 +4,7 @@ import { getStatusTextClass } from '@inngest/components/Status/statusClasses';
 import { Time } from '@inngest/components/Time';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@inngest/components/Tooltip';
 import { cn } from '@inngest/components/utils/classNames';
-import { RiArrowDownSLine, RiArrowRightSLine, RiTeamLine } from '@remixicon/react';
+import { RiArrowDownSLine, RiArrowRightSLine, RiCloseLine, RiTeamLine } from '@remixicon/react';
 
 import { messageText, type TimelineBlock } from './buildThread';
 import {
@@ -661,10 +661,12 @@ function Details({
   item,
   thread,
   getRunHref,
+  onClose,
 }: {
   item: ThreadItem;
   thread: Thread;
   getRunHref: (runId: string) => string;
+  onClose: () => void;
 }) {
   const run = item.kind === 'run' ? item : thread.runs.find((r) => r.id === item.runId);
   const tabs: Array<{ id: string; value: unknown }> = [];
@@ -703,7 +705,22 @@ function Details({
   return (
     <aside className="border-subtle flex w-[380px] shrink-0 flex-col border-l">
       <div className="flex flex-col gap-4 p-5">
-        <h2 className="text-basis text-base">Details</h2>
+        <div className="flex items-center justify-between">
+          <h2 className="text-basis text-base">Details</h2>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label="Close details"
+                onClick={onClose}
+                className="text-muted hover:text-basis hover:bg-canvasSubtle -mr-1.5 rounded p-1.5"
+              >
+                <RiCloseLine className="h-4 w-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent className="text-xs">Close · Esc</TooltipContent>
+          </Tooltip>
+        </div>
         <Field label={item.kind === 'tool' && item.agentAddress ? 'Agent' : kindLabel[item.kind]}>
           <span className="font-mono">{title}</span>
         </Field>
@@ -842,6 +859,15 @@ export function ThreadView({ thread, getRunHref }: Props) {
   const [collapsed, setCollapsed] = useState<string[]>([]);
   const item = findItem(thread, selected);
   const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }));
+
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSelected(undefined);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected]);
 
   const onSelect = (key: string) => setSelected((current) => (current === key ? undefined : key));
   const onSelectFromTimeline = (key: string) => {
@@ -1014,7 +1040,14 @@ export function ThreadView({ thread, getRunHref }: Props) {
           ))}
         </Panel>
       </div>
-      {item && <Details item={item} thread={thread} getRunHref={getRunHref} />}
+      {item && (
+        <Details
+          item={item}
+          thread={thread}
+          getRunHref={getRunHref}
+          onClose={() => setSelected(undefined)}
+        />
+      )}
     </div>
   );
 }
