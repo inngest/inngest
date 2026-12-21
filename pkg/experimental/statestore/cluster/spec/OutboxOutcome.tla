@@ -2,61 +2,66 @@
 EXTENDS Integers, Sequences, FiniteSets
 
 (*
- * Formal specification of the reusable cross-partition durable outbox protocol
- * for (SourcePartitionID, SourceOperationID, DestinationPartitionID)
- * (Plan 015 Phase 3.2), hardened for Wave 2 Go conformance (`everystate conform`):
+ * Formal specification of the cross-partition durable outbox protocol for
+ * (SourcePartitionID, SourceOperationID, DestinationPartitionID):
  *
  *   1. Replicated SourceOperationID == PartitionSeq:
- *      Every committed outbox intent on Src derives its opID directly from
- *      Src's monotonic committed PartitionSeq (srcSeq[g]), never a primary-
- *      local counter that could reset on failover or migration.
- *   2. Source durable outbox & anchor lifecycle (TRANSACTIONS.md):
- *      - srcPending[g]: opID -> [dest, anchor, state \in {"Pending"}]
- *      - srcAnchorState[g]: anchor -> "Absent" | "PendingEnqueue" | "Committed" | "Aborted"
- *        (paired with srcAnchorOp[g][a] recording the attached PendingEnqueue opID)
- *      - Implicit commit via FirstAnchorMutation (strictly after Dst accepted op!)
- *        atomically clearing PendingEnqueue and resolving the intent
- *      - Single-WAL-record guarded SrcAbortPending(g, op) handling BOTH
- *        rejection replies (from "Pending" in 1 Src WAL record) AND concurrent
- *        racing abort commands (abortCmds) via the same PendingEnqueue guard
- *      - Durable contiguous source resolution watermark srcAckedThrough[g] +
- *        sparse out-of-order resolved set srcResolvedSparse[g].
- *   3. Destination durable dedup state (independent of volatile seenRing):
- *      - dstSeq[g]: monotonic destination PartitionSeq
- *      - dstRetiredThrough[g]: monotonic durable RetiredThroughOpID watermark
- *      - dstOutcomes[g]: sparse durable outcome table ONLY for opID > dstRetiredThrough[g]
- *      - dstAppliedOps: abstract logical side-effect oracle detecting any
- *        double-application across failover, lost replies, delayed post-retire
- *        duplicates, or live migration.
- *   4. Real 7-step ClusterPartitionMove.tla migration actions for BOTH Src and Dst
- *      (1:1 phase alignment with ClusterPartitionMove.tla and load-bearing failover):
+ *      Every committed outbox intent on source partition sp derives its opID
+ *      directly from sp's monotonic committed PartitionSeq (srcSeq[sp][g]),
+ *      never from a primary-local counter that could reset on failover or move.
+ *   2. Source durable outbox & anchor lifecycle:
+ *      - srcPending[sp][g]: opID -> [src, dest, anchor, state \in {"Pending"}]
+ *      - srcAnchorState[sp][g][a]: "Absent" | "PendingEnqueue" | "Committed" | "Aborted"
+ *        paired with guard opID srcAnchorOp[sp][g][a] and committed flag
+ *        srcAnchorWasCommitted[sp][g][a].
+ *      - Anchor reuse: a Committed anchor may stage a fresh intent op2 with a
+ *        new guard srcAnchorOp = op2; guarded SrcAbortPending checks both
+ *        PendingEnqueue and srcAnchorOp = op so a late abort for op1 cannot
+ *        abort a or clear op2's guard.
+ *      - Implicit commit via FirstAnchorMutation (strictly after Dst accepted op)
+ *        atomically clears PendingEnqueue and resolves the attached intent.
+ *      - Single-WAL-record guarded SrcAbortPending handles both rejection
+ *        replies and racing abort commands via the same PendingEnqueue + opID guard.
+ *      - Durable contiguous source resolution watermark srcAckedThrough[sp][g]
+ *        plus sparse out-of-order resolved set srcResolvedSparse[sp][g].
+ *   3. Multi-source destination durable dedup state (independent of seenRing):
+ *      - dstSeq[g]: monotonic destination PartitionSeq.
+ *      - dstRetiredThrough[g][sp]: monotonic durable RetiredThroughOpID per
+ *        source partition sp \in SrcParts.
+ *      - dstOutcomes[g][sp]: sparse durable outcome table per source partition
+ *        strictly for opID > dstRetiredThrough[g][sp].
+ *      - dstAppliedOps: logical side-effect oracle keyed by <<sp, op>>.
+ *   4. Real 7-step live partition migration for both Src and Dst:
  *      StartMigration ("preparing") -> InstallSnap ("snapshotted") ->
  *      StreamTail ("streaming") -> SendFreezeCmd ("freezing") ->
  *      DeliverFreezeCmd (appended at FrozenTerm = term) ->
- *      CommitFreeze (requires FrozenTerm = term; failover fences uncommitted freeze!) ->
+ *      CommitFreeze (requires FrozenTerm = term; failover fences uncommitted freeze) ->
  *      ObserveFreeze ("frozen") -> VerifyDestDurable ("dest_ready") ->
- *      PublishOwner ("published", no live dst peek!) -> ActivateDest ->
- *      AckActivated ("active"; refuses serving before ack!) -> ReclaimSource ("idle").
+ *      PublishOwner ("published") -> ActivateDest ->
+ *      AckActivated ("active"; refuses serving before ack) -> ReclaimSource ("idle").
  *   5. Unreliable network channels (deliverMsgs, everDelivered, replyMsgs,
- *      retireMsgs, abortCmds) with reordering, retries, duplication, message loss,
- *      delayed post-retirement duplicates, out-of-order delivery, singleton/
- *      validation rejection, and load-bearing primary failover between any steps.
+ *      retireMsgs, abortCmds) with reordering, retries, duplication, drops,
+ *      delayed post-retirement duplicates, out-of-order delivery, rejection,
+ *      and primary failover between any steps.
  *)
 
 CONSTANTS
+    SrcParts,
     MaxOps,
     MaxSrcMoves,
     MaxDstMoves,
     MaxTotalMoves,
     MaxFailovers,
     MaxDrops,
-    \* Negative control bug switches (all FALSE in clean configs; zero synthetic bug-only actions!)
+    \* Negative control bug switches (all FALSE in clean configs)
     BugPrematureRetire,
     BugDoubleDeliverPostRetire,
     BugUncheckedAbortAfterCommit,
     BugLostOutcomeOnDestMove,
-    BugLostIntentOnSrcMove
+    BugLostIntentOnSrcMove,
+    BugSparseBypass
 
+ASSUME SrcParts # {}
 ASSUME MaxOps >= 1
 ASSUME MaxSrcMoves >= 0
 ASSUME MaxDstMoves >= 0
@@ -68,11 +73,10 @@ SrcGroups == {"S1", "S2"}
 DstGroups == {"D1", "D2"}
 Anchors == 1..MaxOps
 
-\* Per-op Src commits: CommitIntent (1) + 1-WAL-record resolution
-\* (ResolveAccepted / FirstAnchorMutation / AbortPending) (1).
+\* Per-op Src commits: CommitIntent (1) + 1-WAL-record resolution (1).
 MaxSrcSeq == 2 * MaxOps
-\* Per-op Dst commits: Outcome (1) + Retire (1), +1 headroom for BugDoubleDeliverPostRetire.
-MaxDstSeq == 2 * MaxOps + 1
+\* Per-op Dst commits across all SrcParts: Outcome (1) + Retire (1), +1 headroom.
+MaxDstSeq == Cardinality(SrcParts) * (2 * MaxOps) + 1
 
 MaxSrcEpoch == 1 + MaxSrcMoves
 MaxDstEpoch == 1 + MaxDstMoves
@@ -109,10 +113,12 @@ MinSet(S) == CHOOSE x \in S : \A y \in S : x <= y
 OtherSrcGroup(g) == IF g = "S1" THEN "S2" ELSE "S1"
 OtherDstGroup(g) == IF g = "D1" THEN "D2" ELSE "D1"
 
-\* Advance durable contiguous source-side resolution watermark without ever
-\* passing a still-pending intent, while bridging non-outbox PartitionSeq gaps.
+\* Advance durable contiguous source-side resolution watermark without passing
+\* a still-pending intent, while bridging non-outbox PartitionSeq gaps.
+\* BugSparseBypass drops the r < MinSet(pendingOps) bound so sparse resolved
+\* ops above a pending op jump srcAckedThrough past the unresolved op.
 NewAckedThrough(oldAcked, resolvedSet, pendingOps) ==
-    LET eligible == IF pendingOps = {}
+    LET eligible == IF pendingOps = {} \/ BugSparseBypass
                     THEN resolvedSet
                     ELSE { r \in resolvedSet : r < MinSet(pendingOps) }
     IN MaxSet({oldAcked} \cup eligible)
@@ -121,98 +127,99 @@ NewResolvedSparse(newAcked, resolvedSet) ==
     { r \in resolvedSet : r > newAcked }
 
 PendingEntryDomain ==
-    [dest : {"Dst"}, anchor : Anchors, state : PendingStates]
+    [src : SrcParts, dest : {"Dst"}, anchor : Anchors, state : PendingStates]
 
 SrcHistoryEntry ==
     [kind : {"CommitIntent", "ResolveAccepted", "FirstAnchorMutation", "AbortPending"},
      op : 1..MaxSrcSeq, anchor : Anchors]
 
 DstHistoryEntry ==
-    [kind : {"Outcome"}, op : 1..MaxSrcSeq, outcome : Outcomes]
-    \cup [kind : {"Retire"}, through : 1..MaxSrcSeq]
+    [kind : {"Outcome"}, sp : SrcParts, op : 1..MaxSrcSeq, outcome : Outcomes]
+    \cup [kind : {"Retire"}, sp : SrcParts, through : 1..MaxSrcSeq]
 
 -----------------------------------------------------------------------------
 (* Variables *)
 
 VARIABLES
-    \* Source partition control-plane & 7-step migration state
-    srcOwner,               \* Current authoritative Src group
-    srcCpEpoch,             \* Src OwnershipEpoch in CP (starts at 1)
-    srcCpOwnerActivated,    \* Whether srcOwner has acked Step 6 activation
-    srcMigPhase,            \* Src migration phase (1:1 with ClusterPartitionMove.tla)
-    srcMigFrom,             \* Source group of active Src migration ("None" when idle)
-    srcMigTo,               \* Target group of active Src migration ("None" when idle)
-    srcMovesStarted,        \* Bounded count of started Src migrations
+    \* Source partitions control-plane & 7-step migration state (indexed by sp \in SrcParts)
+    srcOwner,               \* [SrcParts -> SrcGroups]
+    srcCpEpoch,             \* [SrcParts -> 1..MaxSrcEpoch]
+    srcCpOwnerActivated,    \* [SrcParts -> BOOLEAN]
+    srcMigPhase,            \* [SrcParts -> MigPhases]
+    srcMigFrom,             \* [SrcParts -> {"None"} \cup SrcGroups]
+    srcMigTo,               \* [SrcParts -> {"None"} \cup SrcGroups]
+    srcMovesStarted,        \* Bounded total count of started Src migrations
 
-    \* Source per-group durable & replication state
-    srcActive,              \* [SrcGroups -> BOOLEAN]
-    srcReclaimed,           \* [SrcGroups -> BOOLEAN]
-    srcTerm,                \* [SrcGroups -> 1..MaxTerm]
-    srcEpoch,               \* [SrcGroups -> 0..MaxSrcEpoch]
-    srcAckedEpoch,          \* [SrcGroups -> 0..MaxSrcEpoch]
-    srcFreezeState,         \* [SrcGroups -> FreezeStates] uncommitted vs quorum-committed
-    srcFrozenAt,            \* [SrcGroups -> 0..MaxSrcSeq] freeze cut F
-    srcFrozenTerm,          \* [SrcGroups -> 0..MaxTerm] term of appended/committed freeze
-    srcSeq,                 \* [SrcGroups -> 0..MaxSrcSeq] monotonic PartitionSeq
-    srcSnapSeq,             \* Snapshot cut S for active Src migration (0 when idle)
-    srcDestDurableSeq,      \* [SrcGroups -> 0..MaxSrcSeq] target replay cursor
-    srcPending,             \* [SrcGroups -> [opID -> PendingEntryDomain]]
-    srcAnchorState,         \* [SrcGroups -> [Anchors -> AnchorStates]]
-    srcAnchorOp,            \* [SrcGroups -> [Anchors -> 0..MaxSrcSeq]]
-    srcAckedThrough,        \* [SrcGroups -> 0..MaxSrcSeq] durable contiguous watermark
-    srcResolvedSparse,      \* [SrcGroups -> SUBSET (1..MaxSrcSeq)] resolved > ackedThrough
-    srcTailLog,             \* Committed Src WAL tail (S, F] for active Src migration
+    \* Source per-partition, per-group durable & replication state
+    srcActive,              \* [SrcParts -> [SrcGroups -> BOOLEAN]]
+    srcReclaimed,           \* [SrcParts -> [SrcGroups -> BOOLEAN]]
+    srcTerm,                \* [SrcParts -> [SrcGroups -> 1..MaxTerm]]
+    srcEpoch,               \* [SrcParts -> [SrcGroups -> 0..MaxSrcEpoch]]
+    srcAckedEpoch,          \* [SrcParts -> [SrcGroups -> 0..MaxSrcEpoch]]
+    srcFreezeState,         \* [SrcParts -> [SrcGroups -> FreezeStates]]
+    srcFrozenAt,            \* [SrcParts -> [SrcGroups -> 0..MaxSrcSeq]]
+    srcFrozenTerm,          \* [SrcParts -> [SrcGroups -> 0..MaxTerm]]
+    srcSeq,                 \* [SrcParts -> [SrcGroups -> 0..MaxSrcSeq]]
+    srcSnapSeq,             \* [SrcParts -> 0..MaxSrcSeq]
+    srcDestDurableSeq,      \* [SrcParts -> [SrcGroups -> 0..MaxSrcSeq]]
+    srcPending,             \* [SrcParts -> [SrcGroups -> [opID -> PendingEntryDomain]]]
+    srcAnchorState,         \* [SrcParts -> [SrcGroups -> [Anchors -> AnchorStates]]]
+    srcAnchorOp,            \* [SrcParts -> [SrcGroups -> [Anchors -> 0..MaxSrcSeq]]]
+    srcAnchorWasCommitted,  \* [SrcParts -> [SrcGroups -> [Anchors -> BOOLEAN]]]
+    srcAckedThrough,        \* [SrcParts -> [SrcGroups -> 0..MaxSrcSeq]]
+    srcResolvedSparse,      \* [SrcParts -> [SrcGroups -> SUBSET (1..MaxSrcSeq)]]
+    srcTailLog,             \* [SrcParts -> Seq(SrcHistoryEntry)]
 
     \* Destination partition control-plane & 7-step migration state
     dstOwner,               \* Current authoritative Dst group
     dstCpEpoch,             \* Dst OwnershipEpoch in CP (starts at 1)
     dstCpOwnerActivated,    \* Whether dstOwner has acked Step 6 activation
-    dstMigPhase,            \* Dst migration phase (1:1 with ClusterPartitionMove.tla)
+    dstMigPhase,            \* Dst migration phase
     dstMigFrom,             \* Source group of active Dst migration ("None" when idle)
     dstMigTo,               \* Target group of active Dst migration ("None" when idle)
     dstMovesStarted,        \* Bounded count of started Dst migrations
 
-    \* Destination per-group durable & replication state (independent of volatile seenRing)
+    \* Destination per-group durable & replication state (indexed per sp \in SrcParts)
     dstActive,              \* [DstGroups -> BOOLEAN]
     dstReclaimed,           \* [DstGroups -> BOOLEAN]
     dstTerm,                \* [DstGroups -> 1..MaxTerm]
     dstEpoch,               \* [DstGroups -> 0..MaxDstEpoch]
     dstAckedEpoch,          \* [DstGroups -> 0..MaxDstEpoch]
-    dstFreezeState,         \* [DstGroups -> FreezeStates] uncommitted vs quorum-committed
-    dstFrozenAt,            \* [DstGroups -> 0..MaxDstSeq] freeze cut F
-    dstFrozenTerm,          \* [DstGroups -> 0..MaxTerm] term of appended/committed freeze
-    dstSeq,                 \* [DstGroups -> 0..MaxDstSeq] monotonic PartitionSeq
+    dstFreezeState,         \* [DstGroups -> FreezeStates]
+    dstFrozenAt,            \* [DstGroups -> 0..MaxDstSeq]
+    dstFrozenTerm,          \* [DstGroups -> 0..MaxTerm]
+    dstSeq,                 \* [DstGroups -> 0..MaxDstSeq]
     dstSnapSeq,             \* Snapshot cut S for active Dst migration (0 when idle)
-    dstDestDurableSeq,      \* [DstGroups -> 0..MaxDstSeq] target replay cursor
-    dstRetiredThrough,      \* [DstGroups -> 0..MaxSrcSeq] durable RetiredThroughOpID
-    dstOutcomes,            \* [DstGroups -> [opID -> Outcomes]] sparse (> dstRetiredThrough)
+    dstDestDurableSeq,      \* [DstGroups -> 0..MaxDstSeq]
+    dstRetiredThrough,      \* [DstGroups -> [SrcParts -> 0..MaxSrcSeq]]
+    dstOutcomes,            \* [DstGroups -> [SrcParts -> [opID -> Outcomes]]]
     dstTailLog,             \* Committed Dst WAL tail (S, F] for active Dst migration
 
     \* Unreliable network channels
-    deliverMsgs,            \* SUBSET (1..MaxSrcSeq) in-flight deliveries (enables retries)
-    everDelivered,          \* SUBSET (1..MaxSrcSeq) ever-sent deliveries (delayed post-retire dups)
-    replyMsgs,              \* SUBSET ((1..MaxSrcSeq) \X Outcomes)
-    retireMsgs,             \* SUBSET (1..MaxSrcSeq)
-    abortCmds,              \* SUBSET (1..MaxSrcSeq) racing/speculative abort commands
+    deliverMsgs,            \* SUBSET (SrcParts \X (1..MaxSrcSeq))
+    everDelivered,          \* SUBSET (SrcParts \X (1..MaxSrcSeq))
+    replyMsgs,              \* SUBSET (SrcParts \X (1..MaxSrcSeq) \X Outcomes)
+    retireMsgs,             \* SUBSET (SrcParts \X (1..MaxSrcSeq))
+    abortCmds,              \* SUBSET (SrcParts \X (1..MaxSrcSeq))
 
     \* Fault counters & oracles
-    nextAnchor,             \* Next anchor to create (1..MaxOps+1, symmetry breaking)
+    opsStarted,             \* [SrcParts -> 0..MaxOps] committed intents per source
+    nextAnchor,             \* [SrcParts -> 1..(MaxOps + 1)] next unused anchor per source
     failoversSoFar,         \* Bounded count of primary failovers across Src & Dst
     dropsSoFar,             \* Bounded count of network message drops
-    opAnchor,               \* [opID -> Anchors] immutable anchor attached to each opID
-    anchorOp,               \* [Anchors -> 0..MaxSrcSeq] immutable opID attached to each anchor
-    allCommittedIntents,    \* SUBSET (1..MaxSrcSeq) all opIDs ever committed on Src
-    globalSrcSeq,           \* Monotonic global Src PartitionSeq high-water mark
-    globalDstSeq,           \* Monotonic global Dst PartitionSeq high-water mark
-    globalSrcResolved,      \* SUBSET (1..MaxSrcSeq) all opIDs durably resolved on Src
-    globalSrcAckedThrough,  \* Monotonic high-water mark of Src contiguous resolution
-    everImplicitlyCommitted,\* SUBSET Anchors committed via FirstAnchorMutation
-    racingAbortIssued,      \* BOOLEAN: at most one racing abortCmd per behavior
+    opAnchor,               \* [SrcParts -> [opID -> Anchors]] immutable anchor per opID
+    allCommittedIntents,    \* [SrcParts -> SUBSET (1..MaxSrcSeq)]
+    globalSrcSeq,           \* [SrcParts -> 0..MaxSrcSeq]
+    globalDstSeq,           \* 0..MaxDstSeq
+    globalSrcResolved,      \* [SrcParts -> SUBSET (1..MaxSrcSeq)]
+    globalSrcAckedThrough,  \* [SrcParts -> 0..MaxSrcSeq]
+    everImplicitlyCommitted,\* [SrcParts -> SUBSET (1..MaxSrcSeq)] opIDs implicitly committed
+    racingAbortIssued,      \* [SrcParts -> BOOLEAN] at most one racing abortCmd per source
     abortedAfterCommit,     \* TRUE if AbortPending ever overwrote Committed -> Aborted
-    dstAppliedOps,          \* SUBSET (1..MaxSrcSeq) logical side effects applied on Dst
-    doubleApplied,          \* TRUE if any opID was ever applied more than once on Dst
-    globalDstOutcomes,      \* [opID -> Outcomes] all outcomes ever committed on Dst
-    globalDstRetiredThrough,\* Monotonic high-water mark of Dst RetiredThroughOpID
+    dstAppliedOps,          \* SUBSET (SrcParts \X (1..MaxSrcSeq)) logical side effects
+    doubleApplied,          \* TRUE if any <<sp, opID>> was ever applied more than once
+    globalDstOutcomes,      \* [SrcParts -> [opID -> Outcomes]]
+    globalDstRetiredThrough,\* [SrcParts -> 0..MaxSrcSeq]
     servedBeforeAck         \* TRUE if any group ever served before OwnerActivated
 
 srcCpVars == <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMigPhase,
@@ -220,7 +227,7 @@ srcCpVars == <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMigPhase,
 srcGroupVars == <<srcActive, srcReclaimed, srcTerm, srcEpoch, srcAckedEpoch,
                   srcFreezeState, srcFrozenAt, srcFrozenTerm,
                   srcSeq, srcSnapSeq, srcDestDurableSeq,
-                  srcPending, srcAnchorState, srcAnchorOp,
+                  srcPending, srcAnchorState, srcAnchorOp, srcAnchorWasCommitted,
                   srcAckedThrough, srcResolvedSparse, srcTailLog>>
 dstCpVars == <<dstOwner, dstCpEpoch, dstCpOwnerActivated, dstMigPhase,
                dstMigFrom, dstMigTo, dstMovesStarted>>
@@ -229,7 +236,7 @@ dstGroupVars == <<dstActive, dstReclaimed, dstTerm, dstEpoch, dstAckedEpoch,
                   dstSeq, dstSnapSeq, dstDestDurableSeq,
                   dstRetiredThrough, dstOutcomes, dstTailLog>>
 netVars == <<deliverMsgs, everDelivered, replyMsgs, retireMsgs, abortCmds>>
-oracleVars == <<nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+oracleVars == <<opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                 allCommittedIntents, globalSrcSeq, globalDstSeq,
                 globalSrcResolved, globalSrcAckedThrough,
                 everImplicitlyCommitted, racingAbortIssued,
@@ -241,7 +248,7 @@ vars == <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMigPhase,
           srcActive, srcReclaimed, srcTerm, srcEpoch, srcAckedEpoch,
           srcFreezeState, srcFrozenAt, srcFrozenTerm,
           srcSeq, srcSnapSeq, srcDestDurableSeq,
-          srcPending, srcAnchorState, srcAnchorOp,
+          srcPending, srcAnchorState, srcAnchorOp, srcAnchorWasCommitted,
           srcAckedThrough, srcResolvedSparse, srcTailLog,
           dstOwner, dstCpEpoch, dstCpOwnerActivated, dstMigPhase,
           dstMigFrom, dstMigTo, dstMovesStarted,
@@ -250,7 +257,7 @@ vars == <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMigPhase,
           dstSeq, dstSnapSeq, dstDestDurableSeq,
           dstRetiredThrough, dstOutcomes, dstTailLog,
           deliverMsgs, everDelivered, replyMsgs, retireMsgs, abortCmds,
-          nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+          opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
           allCommittedIntents, globalSrcSeq, globalDstSeq,
           globalSrcResolved, globalSrcAckedThrough,
           everImplicitlyCommitted, racingAbortIssued,
@@ -258,26 +265,26 @@ vars == <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMigPhase,
           globalDstRetiredThrough, servedBeforeAck>>
 
 -----------------------------------------------------------------------------
-(* Freeze & Writability Predicates (1:1 with ClusterPartitionMove.tla) *)
+(* Freeze & Writability Predicates *)
 
 \* A deposed primary's uncommitted freeze (FrozenTerm < term) is fenced by term
-\* on primary failover and does NOT freeze the new primary!
-SrcEffectivelyFrozen(g) ==
-    \/ srcFreezeState[g] = "committed"
-    \/ (srcFreezeState[g] = "appended" /\ srcFrozenTerm[g] = srcTerm[g])
+\* on primary failover and does NOT freeze the new primary.
+SrcEffectivelyFrozen(sp, g) ==
+    \/ srcFreezeState[sp][g] = "committed"
+    \/ (srcFreezeState[sp][g] = "appended" /\ srcFrozenTerm[sp][g] = srcTerm[sp][g])
 
 DstEffectivelyFrozen(g) ==
     \/ dstFreezeState[g] = "committed"
     \/ (dstFreezeState[g] = "appended" /\ dstFrozenTerm[g] = dstTerm[g])
 
 \* Strictly group-local serving check: refuses serving when frozen, reclaimed,
-\* inactive, or before OwnerActivated (epoch > ackedEpoch)!
-SrcLocallyWritable(g) ==
-    /\ srcActive[g]
-    /\ ~srcReclaimed[g]
-    /\ srcEpoch[g] > 0
-    /\ srcEpoch[g] <= srcAckedEpoch[g]
-    /\ ~SrcEffectivelyFrozen(g)
+\* inactive, or before OwnerActivated (epoch > ackedEpoch).
+SrcLocallyWritable(sp, g) ==
+    /\ srcActive[sp][g]
+    /\ ~srcReclaimed[sp][g]
+    /\ srcEpoch[sp][g] > 0
+    /\ srcEpoch[sp][g] <= srcAckedEpoch[sp][g]
+    /\ ~SrcEffectivelyFrozen(sp, g)
 
 DstLocallyWritable(g) ==
     /\ dstActive[g]
@@ -286,13 +293,13 @@ DstLocallyWritable(g) ==
     /\ dstEpoch[g] <= dstAckedEpoch[g]
     /\ ~DstEffectivelyFrozen(g)
 
-SrcPartitionWritable ==
-    /\ srcActive[srcOwner]
-    /\ ~srcReclaimed[srcOwner]
-    /\ srcCpOwnerActivated
-    /\ srcEpoch[srcOwner] = srcCpEpoch
-    /\ srcEpoch[srcOwner] <= srcAckedEpoch[srcOwner]
-    /\ ~SrcEffectivelyFrozen(srcOwner)
+SrcPartitionWritable(sp) ==
+    /\ srcActive[sp][srcOwner[sp]]
+    /\ ~srcReclaimed[sp][srcOwner[sp]]
+    /\ srcCpOwnerActivated[sp]
+    /\ srcEpoch[sp][srcOwner[sp]] = srcCpEpoch[sp]
+    /\ srcEpoch[sp][srcOwner[sp]] <= srcAckedEpoch[sp][srcOwner[sp]]
+    /\ ~SrcEffectivelyFrozen(sp, srcOwner[sp])
 
 DstPartitionWritable ==
     /\ dstActive[dstOwner]
@@ -302,10 +309,9 @@ DstPartitionWritable ==
     /\ dstEpoch[dstOwner] <= dstAckedEpoch[dstOwner]
     /\ ~DstEffectivelyFrozen(dstOwner)
 
-\* Migration phases during which committed source mutations must append to the
-\* active tail log (S, F] for Step 2 / Step 4 streaming.
-SrcTailCaptureActive ==
-    srcMigPhase \in {"snapshotted", "streaming", "freezing"}
+\* Migration phases during which committed mutations append to the active tail log (S, F].
+SrcTailCaptureActive(sp) ==
+    srcMigPhase[sp] \in {"snapshotted", "streaming", "freezing"}
 
 DstTailCaptureActive ==
     dstMigPhase \in {"snapshotted", "streaming", "freezing"}
@@ -314,33 +320,35 @@ DstTailCaptureActive ==
 (* Type Invariant & Initial State *)
 
 TypeOK ==
-    /\ srcOwner \in SrcGroups
-    /\ srcCpEpoch \in 1..MaxSrcEpoch
-    /\ srcCpOwnerActivated \in BOOLEAN
-    /\ srcMigPhase \in MigPhases
-    /\ srcMigFrom \in {"None"} \cup SrcGroups
-    /\ srcMigTo \in {"None"} \cup SrcGroups
+    /\ srcOwner \in [SrcParts -> SrcGroups]
+    /\ srcCpEpoch \in [SrcParts -> 1..MaxSrcEpoch]
+    /\ srcCpOwnerActivated \in [SrcParts -> BOOLEAN]
+    /\ srcMigPhase \in [SrcParts -> MigPhases]
+    /\ srcMigFrom \in [SrcParts -> {"None"} \cup SrcGroups]
+    /\ srcMigTo \in [SrcParts -> {"None"} \cup SrcGroups]
     /\ srcMovesStarted \in 0..MaxSrcMoves
-    /\ srcActive \in [SrcGroups -> BOOLEAN]
-    /\ srcReclaimed \in [SrcGroups -> BOOLEAN]
-    /\ srcTerm \in [SrcGroups -> 1..MaxTerm]
-    /\ srcEpoch \in [SrcGroups -> 0..MaxSrcEpoch]
-    /\ srcAckedEpoch \in [SrcGroups -> 0..MaxSrcEpoch]
-    /\ srcFreezeState \in [SrcGroups -> FreezeStates]
-    /\ srcFrozenAt \in [SrcGroups -> 0..MaxSrcSeq]
-    /\ srcFrozenTerm \in [SrcGroups -> 0..MaxTerm]
-    /\ srcSeq \in [SrcGroups -> 0..MaxSrcSeq]
-    /\ srcSnapSeq \in 0..MaxSrcSeq
-    /\ srcDestDurableSeq \in [SrcGroups -> 0..MaxSrcSeq]
-    /\ \A g \in SrcGroups :
-        /\ DOMAIN srcPending[g] \subseteq 1..MaxSrcSeq
-        /\ \A op \in DOMAIN srcPending[g] : srcPending[g][op] \in PendingEntryDomain
-    /\ srcAnchorState \in [SrcGroups -> [Anchors -> AnchorStates]]
-    /\ srcAnchorOp \in [SrcGroups -> [Anchors -> 0..MaxSrcSeq]]
-    /\ srcAckedThrough \in [SrcGroups -> 0..MaxSrcSeq]
-    /\ srcResolvedSparse \in [SrcGroups -> SUBSET (1..MaxSrcSeq)]
-    /\ Len(srcTailLog) <= MaxSrcSeq
-    /\ \A i \in 1..Len(srcTailLog) : srcTailLog[i] \in SrcHistoryEntry
+    /\ srcActive \in [SrcParts -> [SrcGroups -> BOOLEAN]]
+    /\ srcReclaimed \in [SrcParts -> [SrcGroups -> BOOLEAN]]
+    /\ srcTerm \in [SrcParts -> [SrcGroups -> 1..MaxTerm]]
+    /\ srcEpoch \in [SrcParts -> [SrcGroups -> 0..MaxSrcEpoch]]
+    /\ srcAckedEpoch \in [SrcParts -> [SrcGroups -> 0..MaxSrcEpoch]]
+    /\ srcFreezeState \in [SrcParts -> [SrcGroups -> FreezeStates]]
+    /\ srcFrozenAt \in [SrcParts -> [SrcGroups -> 0..MaxSrcSeq]]
+    /\ srcFrozenTerm \in [SrcParts -> [SrcGroups -> 0..MaxTerm]]
+    /\ srcSeq \in [SrcParts -> [SrcGroups -> 0..MaxSrcSeq]]
+    /\ srcSnapSeq \in [SrcParts -> 0..MaxSrcSeq]
+    /\ srcDestDurableSeq \in [SrcParts -> [SrcGroups -> 0..MaxSrcSeq]]
+    /\ \A sp \in SrcParts, g \in SrcGroups :
+        /\ DOMAIN srcPending[sp][g] \subseteq 1..MaxSrcSeq
+        /\ \A op \in DOMAIN srcPending[sp][g] : srcPending[sp][g][op] \in PendingEntryDomain
+    /\ srcAnchorState \in [SrcParts -> [SrcGroups -> [Anchors -> AnchorStates]]]
+    /\ srcAnchorOp \in [SrcParts -> [SrcGroups -> [Anchors -> 0..MaxSrcSeq]]]
+    /\ srcAnchorWasCommitted \in [SrcParts -> [SrcGroups -> [Anchors -> BOOLEAN]]]
+    /\ srcAckedThrough \in [SrcParts -> [SrcGroups -> 0..MaxSrcSeq]]
+    /\ srcResolvedSparse \in [SrcParts -> [SrcGroups -> SUBSET (1..MaxSrcSeq)]]
+    /\ \A sp \in SrcParts :
+        /\ Len(srcTailLog[sp]) <= MaxSrcSeq
+        /\ \A i \in 1..Len(srcTailLog[sp]) : srcTailLog[sp][i] \in SrcHistoryEntry
     /\ dstOwner \in DstGroups
     /\ dstCpEpoch \in 1..MaxDstEpoch
     /\ dstCpOwnerActivated \in BOOLEAN
@@ -359,63 +367,66 @@ TypeOK ==
     /\ dstSeq \in [DstGroups -> 0..MaxDstSeq]
     /\ dstSnapSeq \in 0..MaxDstSeq
     /\ dstDestDurableSeq \in [DstGroups -> 0..MaxDstSeq]
-    /\ dstRetiredThrough \in [DstGroups -> 0..MaxSrcSeq]
-    /\ \A g \in DstGroups :
-        /\ DOMAIN dstOutcomes[g] \subseteq 1..MaxSrcSeq
-        /\ \A op \in DOMAIN dstOutcomes[g] : dstOutcomes[g][op] \in Outcomes
+    /\ dstRetiredThrough \in [DstGroups -> [SrcParts -> 0..MaxSrcSeq]]
+    /\ \A g \in DstGroups, sp \in SrcParts :
+        /\ DOMAIN dstOutcomes[g][sp] \subseteq 1..MaxSrcSeq
+        /\ \A op \in DOMAIN dstOutcomes[g][sp] : dstOutcomes[g][sp][op] \in Outcomes
     /\ Len(dstTailLog) <= MaxDstSeq
     /\ \A i \in 1..Len(dstTailLog) : dstTailLog[i] \in DstHistoryEntry
-    /\ deliverMsgs \subseteq 1..MaxSrcSeq
-    /\ everDelivered \subseteq 1..MaxSrcSeq
-    /\ replyMsgs \subseteq ((1..MaxSrcSeq) \X Outcomes)
-    /\ retireMsgs \subseteq 1..MaxSrcSeq
-    /\ abortCmds \subseteq 1..MaxSrcSeq
-    /\ nextAnchor \in 1..(MaxOps + 1)
+    /\ deliverMsgs \subseteq (SrcParts \X (1..MaxSrcSeq))
+    /\ everDelivered \subseteq (SrcParts \X (1..MaxSrcSeq))
+    /\ replyMsgs \subseteq (SrcParts \X (1..MaxSrcSeq) \X Outcomes)
+    /\ retireMsgs \subseteq (SrcParts \X (1..MaxSrcSeq))
+    /\ abortCmds \subseteq (SrcParts \X (1..MaxSrcSeq))
+    /\ opsStarted \in [SrcParts -> 0..MaxOps]
+    /\ nextAnchor \in [SrcParts -> 1..(MaxOps + 1)]
     /\ failoversSoFar \in 0..MaxFailovers
     /\ dropsSoFar \in 0..MaxDrops
-    /\ DOMAIN opAnchor \subseteq 1..MaxSrcSeq
-    /\ \A op \in DOMAIN opAnchor : opAnchor[op] \in Anchors
-    /\ anchorOp \in [Anchors -> 0..MaxSrcSeq]
-    /\ allCommittedIntents \subseteq 1..MaxSrcSeq
-    /\ globalSrcSeq \in 0..MaxSrcSeq
+    /\ \A sp \in SrcParts :
+        /\ DOMAIN opAnchor[sp] \subseteq 1..MaxSrcSeq
+        /\ \A op \in DOMAIN opAnchor[sp] : opAnchor[sp][op] \in Anchors
+    /\ allCommittedIntents \in [SrcParts -> SUBSET (1..MaxSrcSeq)]
+    /\ globalSrcSeq \in [SrcParts -> 0..MaxSrcSeq]
     /\ globalDstSeq \in 0..MaxDstSeq
-    /\ globalSrcResolved \subseteq allCommittedIntents
-    /\ globalSrcAckedThrough \in 0..MaxSrcSeq
-    /\ everImplicitlyCommitted \subseteq Anchors
-    /\ racingAbortIssued \in BOOLEAN
+    /\ \A sp \in SrcParts : globalSrcResolved[sp] \subseteq allCommittedIntents[sp]
+    /\ globalSrcAckedThrough \in [SrcParts -> 0..MaxSrcSeq]
+    /\ everImplicitlyCommitted \in [SrcParts -> SUBSET (1..MaxSrcSeq)]
+    /\ racingAbortIssued \in [SrcParts -> BOOLEAN]
     /\ abortedAfterCommit \in BOOLEAN
-    /\ dstAppliedOps \subseteq 1..MaxSrcSeq
+    /\ dstAppliedOps \subseteq (SrcParts \X (1..MaxSrcSeq))
     /\ doubleApplied \in BOOLEAN
-    /\ DOMAIN globalDstOutcomes \subseteq 1..MaxSrcSeq
-    /\ \A op \in DOMAIN globalDstOutcomes : globalDstOutcomes[op] \in Outcomes
-    /\ globalDstRetiredThrough \in 0..MaxSrcSeq
+    /\ \A sp \in SrcParts :
+        /\ DOMAIN globalDstOutcomes[sp] \subseteq 1..MaxSrcSeq
+        /\ \A op \in DOMAIN globalDstOutcomes[sp] : globalDstOutcomes[sp][op] \in Outcomes
+    /\ globalDstRetiredThrough \in [SrcParts -> 0..MaxSrcSeq]
     /\ servedBeforeAck \in BOOLEAN
 
 Init ==
-    /\ srcOwner = "S1"
-    /\ srcCpEpoch = 1
-    /\ srcCpOwnerActivated = TRUE
-    /\ srcMigPhase = "idle"
-    /\ srcMigFrom = "None"
-    /\ srcMigTo = "None"
+    /\ srcOwner = [sp \in SrcParts |-> "S1"]
+    /\ srcCpEpoch = [sp \in SrcParts |-> 1]
+    /\ srcCpOwnerActivated = [sp \in SrcParts |-> TRUE]
+    /\ srcMigPhase = [sp \in SrcParts |-> "idle"]
+    /\ srcMigFrom = [sp \in SrcParts |-> "None"]
+    /\ srcMigTo = [sp \in SrcParts |-> "None"]
     /\ srcMovesStarted = 0
-    /\ srcActive = [g \in SrcGroups |-> g = "S1"]
-    /\ srcReclaimed = [g \in SrcGroups |-> FALSE]
-    /\ srcTerm = [g \in SrcGroups |-> 1]
-    /\ srcEpoch = [g \in SrcGroups |-> IF g = "S1" THEN 1 ELSE 0]
-    /\ srcAckedEpoch = [g \in SrcGroups |-> IF g = "S1" THEN 1 ELSE 0]
-    /\ srcFreezeState = [g \in SrcGroups |-> "none"]
-    /\ srcFrozenAt = [g \in SrcGroups |-> 0]
-    /\ srcFrozenTerm = [g \in SrcGroups |-> 0]
-    /\ srcSeq = [g \in SrcGroups |-> 0]
-    /\ srcSnapSeq = 0
-    /\ srcDestDurableSeq = [g \in SrcGroups |-> 0]
-    /\ srcPending = [g \in SrcGroups |-> EmptyFn]
-    /\ srcAnchorState = [g \in SrcGroups |-> [a \in Anchors |-> "Absent"]]
-    /\ srcAnchorOp = [g \in SrcGroups |-> [a \in Anchors |-> 0]]
-    /\ srcAckedThrough = [g \in SrcGroups |-> 0]
-    /\ srcResolvedSparse = [g \in SrcGroups |-> {}]
-    /\ srcTailLog = <<>>
+    /\ srcActive = [sp \in SrcParts |-> [g \in SrcGroups |-> g = "S1"]]
+    /\ srcReclaimed = [sp \in SrcParts |-> [g \in SrcGroups |-> FALSE]]
+    /\ srcTerm = [sp \in SrcParts |-> [g \in SrcGroups |-> 1]]
+    /\ srcEpoch = [sp \in SrcParts |-> [g \in SrcGroups |-> IF g = "S1" THEN 1 ELSE 0]]
+    /\ srcAckedEpoch = [sp \in SrcParts |-> [g \in SrcGroups |-> IF g = "S1" THEN 1 ELSE 0]]
+    /\ srcFreezeState = [sp \in SrcParts |-> [g \in SrcGroups |-> "none"]]
+    /\ srcFrozenAt = [sp \in SrcParts |-> [g \in SrcGroups |-> 0]]
+    /\ srcFrozenTerm = [sp \in SrcParts |-> [g \in SrcGroups |-> 0]]
+    /\ srcSeq = [sp \in SrcParts |-> [g \in SrcGroups |-> 0]]
+    /\ srcSnapSeq = [sp \in SrcParts |-> 0]
+    /\ srcDestDurableSeq = [sp \in SrcParts |-> [g \in SrcGroups |-> 0]]
+    /\ srcPending = [sp \in SrcParts |-> [g \in SrcGroups |-> EmptyFn]]
+    /\ srcAnchorState = [sp \in SrcParts |-> [g \in SrcGroups |-> [a \in Anchors |-> "Absent"]]]
+    /\ srcAnchorOp = [sp \in SrcParts |-> [g \in SrcGroups |-> [a \in Anchors |-> 0]]]
+    /\ srcAnchorWasCommitted = [sp \in SrcParts |-> [g \in SrcGroups |-> [a \in Anchors |-> FALSE]]]
+    /\ srcAckedThrough = [sp \in SrcParts |-> [g \in SrcGroups |-> 0]]
+    /\ srcResolvedSparse = [sp \in SrcParts |-> [g \in SrcGroups |-> {}]]
+    /\ srcTailLog = [sp \in SrcParts |-> <<>>]
     /\ dstOwner = "D1"
     /\ dstCpEpoch = 1
     /\ dstCpOwnerActivated = TRUE
@@ -434,62 +445,69 @@ Init ==
     /\ dstSeq = [g \in DstGroups |-> 0]
     /\ dstSnapSeq = 0
     /\ dstDestDurableSeq = [g \in DstGroups |-> 0]
-    /\ dstRetiredThrough = [g \in DstGroups |-> 0]
-    /\ dstOutcomes = [g \in DstGroups |-> EmptyFn]
+    /\ dstRetiredThrough = [g \in DstGroups |-> [sp \in SrcParts |-> 0]]
+    /\ dstOutcomes = [g \in DstGroups |-> [sp \in SrcParts |-> EmptyFn]]
     /\ dstTailLog = <<>>
     /\ deliverMsgs = {}
     /\ everDelivered = {}
     /\ replyMsgs = {}
     /\ retireMsgs = {}
     /\ abortCmds = {}
-    /\ nextAnchor = 1
+    /\ opsStarted = [sp \in SrcParts |-> 0]
+    /\ nextAnchor = [sp \in SrcParts |-> 1]
     /\ failoversSoFar = 0
     /\ dropsSoFar = 0
-    /\ opAnchor = EmptyFn
-    /\ anchorOp = [a \in Anchors |-> 0]
-    /\ allCommittedIntents = {}
-    /\ globalSrcSeq = 0
+    /\ opAnchor = [sp \in SrcParts |-> EmptyFn]
+    /\ allCommittedIntents = [sp \in SrcParts |-> {}]
+    /\ globalSrcSeq = [sp \in SrcParts |-> 0]
     /\ globalDstSeq = 0
-    /\ globalSrcResolved = {}
-    /\ globalSrcAckedThrough = 0
-    /\ everImplicitlyCommitted = {}
-    /\ racingAbortIssued = FALSE
+    /\ globalSrcResolved = [sp \in SrcParts |-> {}]
+    /\ globalSrcAckedThrough = [sp \in SrcParts |-> 0]
+    /\ everImplicitlyCommitted = [sp \in SrcParts |-> {}]
+    /\ racingAbortIssued = [sp \in SrcParts |-> FALSE]
     /\ abortedAfterCommit = FALSE
     /\ dstAppliedOps = {}
     /\ doubleApplied = FALSE
-    /\ globalDstOutcomes = EmptyFn
-    /\ globalDstRetiredThrough = 0
+    /\ globalDstOutcomes = [sp \in SrcParts |-> EmptyFn]
+    /\ globalDstRetiredThrough = [sp \in SrcParts |-> 0]
     /\ servedBeforeAck = FALSE
 
 -----------------------------------------------------------------------------
 (* Source Outbox Protocol Actions *)
 
-\* Commit an anchor record in PendingEnqueue state together with a durable
-\* outbox intent whose SourceOperationID == srcSeq[g] + 1 (replicated PartitionSeq).
-SrcCommitIntent(g) ==
+\* Commit a durable outbox intent whose SourceOperationID == srcSeq[sp][g] + 1.
+\* Targets either the next unused "Absent" anchor (symmetry breaking) or reuses
+\* an already-"Committed" anchor with a fresh guard srcAnchorOp = op so that
+\* guardOpID == opID in SrcAbortPending is genuinely exercised.
+SrcCommitIntent(sp, g, a) ==
+    /\ sp \in SrcParts
     /\ g \in SrcGroups
-    /\ SrcLocallyWritable(g)
-    /\ nextAnchor <= MaxOps
-    /\ srcSeq[g] < MaxSrcSeq
-    /\ LET a == nextAnchor
-           op == srcSeq[g] + 1
-           entry == [dest |-> "Dst", anchor |-> a, state |-> "Pending"]
+    /\ a \in Anchors
+    /\ SrcLocallyWritable(sp, g)
+    /\ opsStarted[sp] < MaxOps
+    /\ srcSeq[sp][g] < MaxSrcSeq
+    /\ \/ (a = nextAnchor[sp] /\ srcAnchorState[sp][g][a] = "Absent")
+       \/ (a < nextAnchor[sp] /\ srcAnchorState[sp][g][a] = "Committed")
+    /\ LET op == srcSeq[sp][g] + 1
+           entry == [src |-> sp, dest |-> "Dst", anchor |-> a, state |-> "Pending"]
            histRec == [kind |-> "CommitIntent", op |-> op, anchor |-> a]
-       IN /\ srcAnchorState[g][a] = "Absent"
-          /\ srcSeq' = [srcSeq EXCEPT ![g] = op]
-          /\ srcPending' = [srcPending EXCEPT ![g] = FnPut(@, op, entry)]
-          /\ srcAnchorState' = [srcAnchorState EXCEPT ![g][a] = "PendingEnqueue"]
-          /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![g][a] = op]
-          /\ srcTailLog' = IF SrcTailCaptureActive THEN Append(srcTailLog, histRec) ELSE srcTailLog
-          /\ nextAnchor' = nextAnchor + 1
-          /\ opAnchor' = FnPut(opAnchor, op, a)
-          /\ anchorOp' = [anchorOp EXCEPT ![a] = op]
-          /\ allCommittedIntents' = allCommittedIntents \cup {op}
-          /\ globalSrcSeq' = op
-          /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated \/ g # srcOwner)
+       IN /\ srcSeq' = [srcSeq EXCEPT ![sp][g] = op]
+          /\ srcPending' = [srcPending EXCEPT ![sp][g] = FnPut(@, op, entry)]
+          /\ srcAnchorState' = [srcAnchorState EXCEPT ![sp][g][a] = "PendingEnqueue"]
+          /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![sp][g][a] = op]
+          /\ srcTailLog' = [srcTailLog EXCEPT ![sp] =
+                IF SrcTailCaptureActive(sp) THEN Append(@, histRec) ELSE @]
+          /\ opsStarted' = [opsStarted EXCEPT ![sp] = @ + 1]
+          /\ nextAnchor' = [nextAnchor EXCEPT ![sp] =
+                IF a = @ THEN @ + 1 ELSE @]
+          /\ opAnchor' = [opAnchor EXCEPT ![sp] = FnPut(@, op, a)]
+          /\ allCommittedIntents' = [allCommittedIntents EXCEPT ![sp] = @ \cup {op}]
+          /\ globalSrcSeq' = [globalSrcSeq EXCEPT ![sp] = op]
+          /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated[sp] \/ g # srcOwner[sp])
     /\ UNCHANGED <<srcCpVars, srcActive, srcReclaimed, srcTerm, srcEpoch, srcAckedEpoch,
                    srcFreezeState, srcFrozenAt, srcFrozenTerm,
-                   srcSnapSeq, srcDestDurableSeq, srcAckedThrough, srcResolvedSparse,
+                   srcSnapSeq, srcDestDurableSeq, srcAnchorWasCommitted,
+                   srcAckedThrough, srcResolvedSparse,
                    dstCpVars, dstGroupVars, netVars,
                    failoversSoFar, dropsSoFar, globalDstSeq,
                    globalSrcResolved, globalSrcAckedThrough,
@@ -497,21 +515,21 @@ SrcCommitIntent(g) ==
                    abortedAfterCommit, dstAppliedOps, doubleApplied, globalDstOutcomes,
                    globalDstRetiredThrough>>
 
-\* Dispatch OR retry a pending outbox intent to Dst:
-\*   - Always enabled for initial send (op \notin everDelivered) and for real
-\*     retries after a lost reply (no reply for op in replyMsgs).
-SrcSendDeliver(g, op) ==
+\* Dispatch or retry a pending outbox intent to Dst:
+\* enabled for initial send and for retries after a lost reply.
+SrcSendDeliver(sp, g, op) ==
+    /\ sp \in SrcParts
     /\ g \in SrcGroups
-    /\ SrcLocallyWritable(g)
-    /\ op \in DOMAIN srcPending[g]
-    /\ op \notin deliverMsgs
-    /\ (op \notin everDelivered \/ ~\E out \in Outcomes : <<op, out>> \in replyMsgs)
-    /\ deliverMsgs' = deliverMsgs \cup {op}
-    /\ everDelivered' = everDelivered \cup {op}
-    /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated \/ g # srcOwner)
+    /\ SrcLocallyWritable(sp, g)
+    /\ op \in DOMAIN srcPending[sp][g]
+    /\ <<sp, op>> \notin deliverMsgs
+    /\ (<<sp, op>> \notin everDelivered \/ ~\E out \in Outcomes : <<sp, op, out>> \in replyMsgs)
+    /\ deliverMsgs' = deliverMsgs \cup {<<sp, op>>}
+    /\ everDelivered' = everDelivered \cup {<<sp, op>>}
+    /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated[sp] \/ g # srcOwner[sp])
     /\ UNCHANGED <<srcCpVars, srcGroupVars, dstCpVars, dstGroupVars,
                    replyMsgs, retireMsgs, abortCmds,
-                   nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalDstSeq,
                    globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, racingAbortIssued, abortedAfterCommit,
@@ -519,168 +537,185 @@ SrcSendDeliver(g, op) ==
                    globalDstRetiredThrough>>
 
 \* Source receives Accepted outcome from Dst: atomically commits the anchor
-\* (if still PendingEnqueue), deletes the pending intent, and advances
-\* durable contiguous srcAckedThrough[g] / sparse srcResolvedSparse[g].
-SrcResolveAccepted(g, op) ==
+\* (if still PendingEnqueue for op), deletes the pending intent, and advances
+\* durable contiguous srcAckedThrough[sp][g] / sparse srcResolvedSparse[sp][g].
+SrcResolveAccepted(sp, g, op) ==
+    /\ sp \in SrcParts
     /\ g \in SrcGroups
-    /\ SrcLocallyWritable(g)
-    /\ op \in DOMAIN srcPending[g]
-    /\ <<op, "Accepted">> \in replyMsgs
-    /\ srcSeq[g] < MaxSrcSeq
-    /\ LET a == srcPending[g][op].anchor
-           newPending == FnDel(srcPending[g], op)
-           resSet == srcResolvedSparse[g] \cup {op}
-           newAcked == NewAckedThrough(srcAckedThrough[g], resSet, DOMAIN newPending)
+    /\ SrcLocallyWritable(sp, g)
+    /\ op \in DOMAIN srcPending[sp][g]
+    /\ <<sp, op, "Accepted">> \in replyMsgs
+    /\ srcSeq[sp][g] < MaxSrcSeq
+    /\ LET a == srcPending[sp][g][op].anchor
+           newPending == FnDel(srcPending[sp][g], op)
+           resSet == srcResolvedSparse[sp][g] \cup {op}
+           newAcked == NewAckedThrough(srcAckedThrough[sp][g], resSet, DOMAIN newPending)
            newSparse == NewResolvedSparse(newAcked, resSet)
-           newSeq == srcSeq[g] + 1
+           newSeq == srcSeq[sp][g] + 1
            histRec == [kind |-> "ResolveAccepted", op |-> op, anchor |-> a]
-       IN /\ srcSeq' = [srcSeq EXCEPT ![g] = newSeq]
-          /\ srcPending' = [srcPending EXCEPT ![g] = newPending]
-          /\ srcAnchorState' = [srcAnchorState EXCEPT ![g][a] =
-                IF @ = "PendingEnqueue" THEN "Committed" ELSE @]
-          /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![g][a] =
-                IF srcAnchorState[g][a] = "PendingEnqueue" THEN 0 ELSE @]
-          /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![g] = newAcked]
-          /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![g] = newSparse]
-          /\ srcTailLog' = IF SrcTailCaptureActive THEN Append(srcTailLog, histRec) ELSE srcTailLog
-          /\ globalSrcSeq' = newSeq
-          /\ globalSrcResolved' = globalSrcResolved \cup {op}
-          /\ globalSrcAckedThrough' = MaxVal(globalSrcAckedThrough, newAcked)
-          /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated \/ g # srcOwner)
+       IN /\ srcSeq' = [srcSeq EXCEPT ![sp][g] = newSeq]
+          /\ srcPending' = [srcPending EXCEPT ![sp][g] = newPending]
+          /\ srcAnchorState' = [srcAnchorState EXCEPT ![sp][g][a] =
+                IF @ = "PendingEnqueue" /\ srcAnchorOp[sp][g][a] = op THEN "Committed" ELSE @]
+          /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![sp][g][a] =
+                IF srcAnchorState[sp][g][a] = "PendingEnqueue" /\ @ = op THEN 0 ELSE @]
+          /\ srcAnchorWasCommitted' = [srcAnchorWasCommitted EXCEPT ![sp][g][a] = TRUE]
+          /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![sp][g] = newAcked]
+          /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![sp][g] = newSparse]
+          /\ srcTailLog' = [srcTailLog EXCEPT ![sp] =
+                IF SrcTailCaptureActive(sp) THEN Append(@, histRec) ELSE @]
+          /\ globalSrcSeq' = [globalSrcSeq EXCEPT ![sp] = newSeq]
+          /\ globalSrcResolved' = [globalSrcResolved EXCEPT ![sp] = @ \cup {op}]
+          /\ globalSrcAckedThrough' = [globalSrcAckedThrough EXCEPT ![sp] = MaxVal(@, newAcked)]
+          /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated[sp] \/ g # srcOwner[sp])
     /\ UNCHANGED <<srcCpVars, srcActive, srcReclaimed, srcTerm, srcEpoch, srcAckedEpoch,
                    srcFreezeState, srcFrozenAt, srcFrozenTerm,
                    srcSnapSeq, srcDestDurableSeq,
                    dstCpVars, dstGroupVars, netVars,
-                   nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                    allCommittedIntents, globalDstSeq,
                    everImplicitlyCommitted, racingAbortIssued,
                    abortedAfterCommit, dstAppliedOps, doubleApplied, globalDstOutcomes,
                    globalDstRetiredThrough>>
 
-\* Implicit commit on first anchor mutation (e.g., worker SaveStep once Dst has
-\* ACCEPTED op and dispatched the start job!): atomically clears PendingEnqueue
-\* -> Committed and resolves the attached outbox intent in 1 Src WAL record.
-FirstAnchorMutation(g, a) ==
+\* Implicit commit on first anchor mutation (strictly after Dst accepted op):
+\* atomically clears PendingEnqueue -> Committed and resolves the attached
+\* outbox intent in 1 Src WAL record.
+FirstAnchorMutation(sp, g, a) ==
+    /\ sp \in SrcParts
     /\ g \in SrcGroups
     /\ a \in Anchors
-    /\ SrcLocallyWritable(g)
-    /\ srcAnchorState[g][a] = "PendingEnqueue"
-    /\ srcSeq[g] < MaxSrcSeq
-    /\ LET op == srcAnchorOp[g][a]
-       IN /\ op \in DOMAIN srcPending[g]
-          /\ op \in DOMAIN globalDstOutcomes
-          /\ globalDstOutcomes[op] = "Accepted"
-          /\ LET newPending == FnDel(srcPending[g], op)
-                 resSet == srcResolvedSparse[g] \cup {op}
-                 newAcked == NewAckedThrough(srcAckedThrough[g], resSet, DOMAIN newPending)
+    /\ SrcLocallyWritable(sp, g)
+    /\ srcAnchorState[sp][g][a] = "PendingEnqueue"
+    /\ srcSeq[sp][g] < MaxSrcSeq
+    /\ LET op == srcAnchorOp[sp][g][a]
+       IN /\ op \in DOMAIN srcPending[sp][g]
+          /\ op \in DOMAIN globalDstOutcomes[sp]
+          /\ globalDstOutcomes[sp][op] = "Accepted"
+          /\ LET newPending == FnDel(srcPending[sp][g], op)
+                 resSet == srcResolvedSparse[sp][g] \cup {op}
+                 newAcked == NewAckedThrough(srcAckedThrough[sp][g], resSet, DOMAIN newPending)
                  newSparse == NewResolvedSparse(newAcked, resSet)
-                 newSeq == srcSeq[g] + 1
+                 newSeq == srcSeq[sp][g] + 1
                  histRec == [kind |-> "FirstAnchorMutation", op |-> op, anchor |-> a]
-             IN /\ srcSeq' = [srcSeq EXCEPT ![g] = newSeq]
-                /\ srcAnchorState' = [srcAnchorState EXCEPT ![g][a] = "Committed"]
-                /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![g][a] = 0]
-                /\ srcPending' = [srcPending EXCEPT ![g] = newPending]
-                /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![g] = newAcked]
-                /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![g] = newSparse]
-                /\ srcTailLog' = IF SrcTailCaptureActive THEN Append(srcTailLog, histRec) ELSE srcTailLog
-                /\ globalSrcSeq' = newSeq
-                /\ everImplicitlyCommitted' = everImplicitlyCommitted \cup {a}
-                /\ globalSrcResolved' = globalSrcResolved \cup {op}
-                /\ globalSrcAckedThrough' = MaxVal(globalSrcAckedThrough, newAcked)
-                /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated \/ g # srcOwner)
+             IN /\ srcSeq' = [srcSeq EXCEPT ![sp][g] = newSeq]
+                /\ srcAnchorState' = [srcAnchorState EXCEPT ![sp][g][a] = "Committed"]
+                /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![sp][g][a] = 0]
+                /\ srcAnchorWasCommitted' = [srcAnchorWasCommitted EXCEPT ![sp][g][a] = TRUE]
+                /\ srcPending' = [srcPending EXCEPT ![sp][g] = newPending]
+                /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![sp][g] = newAcked]
+                /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![sp][g] = newSparse]
+                /\ srcTailLog' = [srcTailLog EXCEPT ![sp] =
+                      IF SrcTailCaptureActive(sp) THEN Append(@, histRec) ELSE @]
+                /\ globalSrcSeq' = [globalSrcSeq EXCEPT ![sp] = newSeq]
+                /\ everImplicitlyCommitted' = [everImplicitlyCommitted EXCEPT ![sp] = @ \cup {op}]
+                /\ globalSrcResolved' = [globalSrcResolved EXCEPT ![sp] = @ \cup {op}]
+                /\ globalSrcAckedThrough' = [globalSrcAckedThrough EXCEPT ![sp] = MaxVal(@, newAcked)]
+                /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated[sp] \/ g # srcOwner[sp])
     /\ UNCHANGED <<srcCpVars, srcActive, srcReclaimed, srcTerm, srcEpoch, srcAckedEpoch,
                    srcFreezeState, srcFrozenAt, srcFrozenTerm,
                    srcSnapSeq, srcDestDurableSeq,
                    dstCpVars, dstGroupVars, netVars,
-                   nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                    allCommittedIntents, globalDstSeq,
                    racingAbortIssued, abortedAfterCommit,
                    dstAppliedOps, doubleApplied, globalDstOutcomes,
                    globalDstRetiredThrough>>
 
-\* A racing/delayed abort command (e.g., stale outbox worker after seenRing TTL
-\* or speculative timeout/abort RPC) arrives for an anchor that was already
-\* implicitly committed by FirstAnchorMutation (TRANSACTIONS.md:210-218).
-IssueRacingAbort(a) ==
-    /\ a \in everImplicitlyCommitted
-    /\ ~racingAbortIssued
-    /\ anchorOp[a] > 0
-    /\ abortCmds' = abortCmds \cup {anchorOp[a]}
-    /\ racingAbortIssued' = TRUE
+\* Delayed/stale abort command targeting an op whose anchor was already
+\* implicitly committed by FirstAnchorMutation (for example, a stale outbox
+\* worker retrying after cache/TTL expiry and issuing a guarded AbortPending
+\* RPC). SrcAbortPending must enforce PendingEnqueue /\ srcAnchorOp[a] = op
+\* so this stale command is safely fenced both when the anchor stays Committed
+\* and when the anchor is reused for a newer intent op2 # op.
+IssueRacingAbort(sp, op) ==
+    /\ sp \in SrcParts
+    /\ op \in everImplicitlyCommitted[sp]
+    /\ ~racingAbortIssued[sp]
+    /\ abortCmds' = abortCmds \cup {<<sp, op>>}
+    /\ racingAbortIssued' = [racingAbortIssued EXCEPT ![sp] = TRUE]
     /\ UNCHANGED <<srcCpVars, srcGroupVars, dstCpVars, dstGroupVars,
                    deliverMsgs, everDelivered, replyMsgs, retireMsgs,
-                   nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalDstSeq,
                    globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, abortedAfterCommit,
                    dstAppliedOps, doubleApplied, globalDstOutcomes, globalDstRetiredThrough,
                    servedBeforeAck>>
 
-\* Unified 1-WAL-record guarded AbortPending(anchor, opID) (TRANSACTIONS.md:194-203):
-\*   - Handles BOTH direct rejection replies (<<op, "Rejected">> \in replyMsgs
-\*     from "Pending" in 1 Src WAL record!) AND concurrent racing abortCmds.
-\*   - Clean protocol checks canAbort == (PendingEnqueue /\ matching opID); if
-\*     already Committed, safely treats the abort as a no-op!
-\*   - BugUncheckedAbortAfterCommit drops the canAbort guard inside this exact
-\*     action, overwriting Committed -> Aborted!
-SrcAbortPending(g, op) ==
+\* Unified 1-WAL-record guarded AbortPending(anchor, opID):
+\*   - Handles both direct rejection replies (<<sp, op, "Rejected">> \in replyMsgs
+\*     from "Pending" in 1 Src WAL record) and delayed racing abortCmds.
+\*   - Clean protocol enforces canAbort == (PendingEnqueue /\ srcAnchorOp[a] = op).
+\*     If already Committed or reused with a newer op2 # op, treats the abort as
+\*     a no-op. If a reused previously-committed anchor's fresh op2 is rejected,
+\*     clears PendingEnqueue(op2) back to Committed rather than Aborted.
+\*   - BugUncheckedAbortAfterCommit drops the canAbort guard inside this action.
+SrcAbortPending(sp, g, op) ==
+    /\ sp \in SrcParts
     /\ g \in SrcGroups
-    /\ SrcLocallyWritable(g)
-    /\ op \in DOMAIN opAnchor
-    /\ \/ (<<op, "Rejected">> \in replyMsgs /\ op \in DOMAIN srcPending[g])
-       \/ (op \in abortCmds)
-    /\ LET a == opAnchor[op]
-           inPending == op \in DOMAIN srcPending[g]
-           canAbort == (srcAnchorState[g][a] = "PendingEnqueue" /\ srcAnchorOp[g][a] = op)
+    /\ SrcLocallyWritable(sp, g)
+    /\ op \in DOMAIN opAnchor[sp]
+    /\ \/ (<<sp, op, "Rejected">> \in replyMsgs /\ op \in DOMAIN srcPending[sp][g])
+       \/ (<<sp, op>> \in abortCmds)
+    /\ LET a == opAnchor[sp][op]
+           inPending == op \in DOMAIN srcPending[sp][g]
+           canAbort == (srcAnchorState[sp][g][a] = "PendingEnqueue" /\ srcAnchorOp[sp][g][a] = op)
            doAbort == canAbort \/ BugUncheckedAbortAfterCommit
-       IN /\ (inPending => srcSeq[g] < MaxSrcSeq)
-          /\ abortCmds' = abortCmds \ {op}
+           wasComm == srcAnchorWasCommitted[sp][g][a]
+           nextState == IF BugUncheckedAbortAfterCommit /\ ~canAbort
+                        THEN "Aborted"
+                        ELSE IF wasComm THEN "Committed" ELSE "Aborted"
+       IN /\ (inPending => srcSeq[sp][g] < MaxSrcSeq)
+          /\ abortCmds' = abortCmds \ {<<sp, op>>}
           /\ IF doAbort
-             THEN /\ srcAnchorState' = [srcAnchorState EXCEPT ![g][a] = "Aborted"]
-                  /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![g][a] = 0]
-                  /\ abortedAfterCommit' = (abortedAfterCommit \/ srcAnchorState[g][a] = "Committed")
+             THEN /\ srcAnchorState' = [srcAnchorState EXCEPT ![sp][g][a] = nextState]
+                  /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![sp][g][a] = 0]
+                  /\ abortedAfterCommit' = (abortedAfterCommit \/ (nextState = "Aborted" /\ wasComm))
              ELSE UNCHANGED <<srcAnchorState, srcAnchorOp, abortedAfterCommit>>
           /\ IF inPending
-             THEN LET newPending == FnDel(srcPending[g], op)
-                      resSet == srcResolvedSparse[g] \cup {op}
-                      newAcked == NewAckedThrough(srcAckedThrough[g], resSet, DOMAIN newPending)
+             THEN LET newPending == FnDel(srcPending[sp][g], op)
+                      resSet == srcResolvedSparse[sp][g] \cup {op}
+                      newAcked == NewAckedThrough(srcAckedThrough[sp][g], resSet, DOMAIN newPending)
                       newSparse == NewResolvedSparse(newAcked, resSet)
-                      newSeq == srcSeq[g] + 1
+                      newSeq == srcSeq[sp][g] + 1
                       histRec == [kind |-> "AbortPending", op |-> op, anchor |-> a]
-                  IN /\ srcSeq' = [srcSeq EXCEPT ![g] = newSeq]
-                     /\ srcPending' = [srcPending EXCEPT ![g] = newPending]
-                     /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![g] = newAcked]
-                     /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![g] = newSparse]
-                     /\ srcTailLog' = IF SrcTailCaptureActive THEN Append(srcTailLog, histRec) ELSE srcTailLog
-                     /\ globalSrcSeq' = newSeq
-                     /\ globalSrcResolved' = globalSrcResolved \cup {op}
-                     /\ globalSrcAckedThrough' = MaxVal(globalSrcAckedThrough, newAcked)
+                  IN /\ srcSeq' = [srcSeq EXCEPT ![sp][g] = newSeq]
+                     /\ srcPending' = [srcPending EXCEPT ![sp][g] = newPending]
+                     /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![sp][g] = newAcked]
+                     /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![sp][g] = newSparse]
+                     /\ srcTailLog' = [srcTailLog EXCEPT ![sp] =
+                           IF SrcTailCaptureActive(sp) THEN Append(@, histRec) ELSE @]
+                     /\ globalSrcSeq' = [globalSrcSeq EXCEPT ![sp] = newSeq]
+                     /\ globalSrcResolved' = [globalSrcResolved EXCEPT ![sp] = @ \cup {op}]
+                     /\ globalSrcAckedThrough' = [globalSrcAckedThrough EXCEPT ![sp] = MaxVal(@, newAcked)]
              ELSE UNCHANGED <<srcSeq, srcPending, srcAckedThrough, srcResolvedSparse,
                               srcTailLog, globalSrcSeq, globalSrcResolved, globalSrcAckedThrough>>
-          /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated \/ g # srcOwner)
+          /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated[sp] \/ g # srcOwner[sp])
     /\ UNCHANGED <<srcCpVars, srcActive, srcReclaimed, srcTerm, srcEpoch, srcAckedEpoch,
                    srcFreezeState, srcFrozenAt, srcFrozenTerm,
-                   srcSnapSeq, srcDestDurableSeq,
+                   srcSnapSeq, srcDestDurableSeq, srcAnchorWasCommitted,
                    dstCpVars, dstGroupVars,
                    deliverMsgs, everDelivered, replyMsgs, retireMsgs,
-                   nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                    allCommittedIntents, globalDstSeq,
                    everImplicitlyCommitted, racingAbortIssued,
                    dstAppliedOps, doubleApplied, globalDstOutcomes,
                    globalDstRetiredThrough>>
 
-\* Source emits durable retirement proof RetireMsg(srcAckedThrough[g]) to Dst,
-\* proving Src has durably resolved every outbox operation <= srcAckedThrough[g].
-SrcSendRetire(g) ==
+\* Source emits durable retirement proof RetireMsg(sp, srcAckedThrough[sp][g])
+\* proving sp has durably resolved every outbox operation <= srcAckedThrough[sp][g].
+SrcSendRetire(sp, g) ==
+    /\ sp \in SrcParts
     /\ g \in SrcGroups
-    /\ SrcLocallyWritable(g)
-    /\ srcAckedThrough[g] > 0
-    /\ srcAckedThrough[g] \notin retireMsgs
-    /\ retireMsgs' = retireMsgs \cup {srcAckedThrough[g]}
-    /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated \/ g # srcOwner)
+    /\ SrcLocallyWritable(sp, g)
+    /\ srcAckedThrough[sp][g] > 0
+    /\ <<sp, srcAckedThrough[sp][g]>> \notin retireMsgs
+    /\ retireMsgs' = retireMsgs \cup {<<sp, srcAckedThrough[sp][g]>>}
+    /\ servedBeforeAck' = (servedBeforeAck \/ ~srcCpOwnerActivated[sp] \/ g # srcOwner[sp])
     /\ UNCHANGED <<srcCpVars, srcGroupVars, dstCpVars, dstGroupVars,
                    deliverMsgs, everDelivered, replyMsgs, abortCmds,
-                   nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalDstSeq,
                    globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, racingAbortIssued,
@@ -690,109 +725,111 @@ SrcSendRetire(g) ==
 -----------------------------------------------------------------------------
 (* Destination Durable Dedup & Retirement Actions *)
 
-\* First-time processing of an unretired, unseen delivery on Dst.
-\* Clean protocol requires op > dstRetiredThrough[g].
-\* BugDoubleDeliverPostRetire drops the dstRetiredThrough[g] check right here on
-\* the real fresh-delivery path (simulating volatile seenRing eviction!), causing
-\* a delayed post-retire duplicate to re-execute and break ExactlyOnceEffect!
-DstProcessFresh(g, op, outcome) ==
+\* First-time processing of an unretired, unseen delivery for source sp on Dst.
+\* Clean protocol requires op > dstRetiredThrough[g][sp].
+\* BugDoubleDeliverPostRetire drops the dstRetiredThrough[g][sp] check right here
+\* on the fresh-delivery path, causing a delayed post-retire duplicate to re-apply.
+DstProcessFresh(g, sp, op, outcome) ==
     /\ g \in DstGroups
+    /\ sp \in SrcParts
     /\ DstLocallyWritable(g)
     /\ outcome \in Outcomes
-    /\ \/ (op \in deliverMsgs /\ op > dstRetiredThrough[g])
-       \/ (BugDoubleDeliverPostRetire /\ op \in everDelivered /\ op <= dstRetiredThrough[g])
-    /\ op \notin DOMAIN dstOutcomes[g]
+    /\ \/ (<<sp, op>> \in deliverMsgs /\ op > dstRetiredThrough[g][sp])
+       \/ (BugDoubleDeliverPostRetire /\ <<sp, op>> \in everDelivered /\ op <= dstRetiredThrough[g][sp])
+    /\ op \notin DOMAIN dstOutcomes[g][sp]
     /\ dstSeq[g] < MaxDstSeq
     /\ LET newSeq == dstSeq[g] + 1
-           histRec == [kind |-> "Outcome", op |-> op, outcome |-> outcome]
+           histRec == [kind |-> "Outcome", sp |-> sp, op |-> op, outcome |-> outcome]
        IN /\ dstSeq' = [dstSeq EXCEPT ![g] = newSeq]
-          /\ dstOutcomes' = [dstOutcomes EXCEPT ![g] = FnPut(@, op, outcome)]
+          /\ dstOutcomes' = [dstOutcomes EXCEPT ![g][sp] = FnPut(@, op, outcome)]
           /\ dstTailLog' = IF DstTailCaptureActive THEN Append(dstTailLog, histRec) ELSE dstTailLog
-          /\ deliverMsgs' = deliverMsgs \ {op}
-          /\ replyMsgs' = replyMsgs \cup {<<op, outcome>>}
+          /\ deliverMsgs' = deliverMsgs \ {<<sp, op>>}
+          /\ replyMsgs' = replyMsgs \cup {<<sp, op, outcome>>}
           /\ globalDstSeq' = newSeq
-          /\ globalDstOutcomes' = FnPut(globalDstOutcomes, op, outcome)
+          /\ globalDstOutcomes' = [globalDstOutcomes EXCEPT ![sp] = FnPut(@, op, outcome)]
           /\ IF outcome = "Accepted"
-             THEN /\ doubleApplied' = (doubleApplied \/ (op \in dstAppliedOps))
-                  /\ dstAppliedOps' = dstAppliedOps \cup {op}
+             THEN /\ doubleApplied' = (doubleApplied \/ (<<sp, op>> \in dstAppliedOps))
+                  /\ dstAppliedOps' = dstAppliedOps \cup {<<sp, op>>}
              ELSE UNCHANGED <<dstAppliedOps, doubleApplied>>
           /\ servedBeforeAck' = (servedBeforeAck \/ ~dstCpOwnerActivated \/ g # dstOwner)
     /\ UNCHANGED <<srcCpVars, srcGroupVars, dstCpVars, dstActive, dstReclaimed, dstTerm,
                    dstEpoch, dstAckedEpoch, dstFreezeState, dstFrozenAt, dstFrozenTerm,
                    dstSnapSeq, dstDestDurableSeq, dstRetiredThrough,
                    everDelivered, retireMsgs, abortCmds,
-                   nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, racingAbortIssued,
                    abortedAfterCommit, globalDstRetiredThrough>>
 
-\* Idempotent duplicate delivery for an op still in durable dstOutcomes[g]
-\* (e.g., retry after lost reply, failover, or migration): consumes the retried
-\* delivery and returns the exact durable outcome with ZERO re-application!
-DstReplayCachedOutcome(g, op) ==
+\* Idempotent duplicate delivery for an op still in durable dstOutcomes[g][sp]:
+\* consumes the retried delivery and returns the exact durable outcome with zero
+\* re-application.
+DstReplayCachedOutcome(g, sp, op) ==
     /\ g \in DstGroups
+    /\ sp \in SrcParts
     /\ DstLocallyWritable(g)
-    /\ op \in deliverMsgs
-    /\ op > dstRetiredThrough[g]
-    /\ op \in DOMAIN dstOutcomes[g]
-    /\ LET out == dstOutcomes[g][op]
-       IN /\ deliverMsgs' = deliverMsgs \ {op}
-          /\ replyMsgs' = replyMsgs \cup {<<op, out>>}
+    /\ <<sp, op>> \in deliverMsgs
+    /\ op > dstRetiredThrough[g][sp]
+    /\ op \in DOMAIN dstOutcomes[g][sp]
+    /\ LET out == dstOutcomes[g][sp][op]
+       IN /\ deliverMsgs' = deliverMsgs \ {<<sp, op>>}
+          /\ replyMsgs' = replyMsgs \cup {<<sp, op, out>>}
           /\ servedBeforeAck' = (servedBeforeAck \/ ~dstCpOwnerActivated \/ g # dstOwner)
     /\ UNCHANGED <<srcCpVars, srcGroupVars, dstCpVars, dstGroupVars,
                    everDelivered, retireMsgs, abortCmds,
-                   nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalDstSeq,
                    globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, racingAbortIssued,
                    abortedAfterCommit, dstAppliedOps, doubleApplied, globalDstOutcomes,
                    globalDstRetiredThrough>>
 
-\* Clean O(1) rejection of a delayed duplicate delivery arriving AFTER retirement
-\* (op <= dstRetiredThrough[g]): consumes the delayed duplicate with ZERO re-application!
-DstIgnorePostRetireDup(g, op) ==
+\* Clean O(1) rejection of a delayed duplicate delivery arriving after retirement
+\* (op <= dstRetiredThrough[g][sp]): consumes the duplicate with zero re-application.
+DstIgnorePostRetireDup(g, sp, op) ==
     /\ ~BugDoubleDeliverPostRetire
     /\ g \in DstGroups
+    /\ sp \in SrcParts
     /\ DstLocallyWritable(g)
-    /\ op <= dstRetiredThrough[g]
-    /\ (op \in deliverMsgs \/ op \in everDelivered)
-    /\ deliverMsgs' = deliverMsgs \ {op}
-    /\ everDelivered' = everDelivered \ {op}
+    /\ op <= dstRetiredThrough[g][sp]
+    /\ (<<sp, op>> \in deliverMsgs \/ <<sp, op>> \in everDelivered)
+    /\ deliverMsgs' = deliverMsgs \ {<<sp, op>>}
+    /\ everDelivered' = everDelivered \ {<<sp, op>>}
     /\ servedBeforeAck' = (servedBeforeAck \/ ~dstCpOwnerActivated \/ g # dstOwner)
     /\ UNCHANGED <<srcCpVars, srcGroupVars, dstCpVars, dstGroupVars,
                    replyMsgs, retireMsgs, abortCmds,
-                   nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalDstSeq,
                    globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, racingAbortIssued,
                    abortedAfterCommit, dstAppliedOps, doubleApplied, globalDstOutcomes,
                    globalDstRetiredThrough>>
 
-\* Destination applies a durable retirement proof RetireMsg(k) from Src:
-\* monotonically advances dstRetiredThrough[g] and atomically prunes all sparse
-\* outcomes <= k. Stale/reordered k <= dstRetiredThrough[g] is ignored.
-\* BugPrematureRetire drops the k \in retireMsgs proof check right here, allowing
-\* Dst to retire an op locally from dstOutcomes without Src's durable proof!
-DstApplyRetire(g, k) ==
+\* Destination applies a durable retirement proof RetireMsg(sp, k) from source sp:
+\* monotonically advances dstRetiredThrough[g][sp] and atomically prunes all sparse
+\* outcomes <= k for sp only (leaving every other source partition untouched).
+\* BugPrematureRetire drops the <<sp, k>> \in retireMsgs proof check.
+DstApplyRetire(g, sp, k) ==
     /\ g \in DstGroups
+    /\ sp \in SrcParts
     /\ DstLocallyWritable(g)
-    /\ \/ k \in retireMsgs
-       \/ (BugPrematureRetire /\ k \in DOMAIN dstOutcomes[g])
-    /\ k > dstRetiredThrough[g]
+    /\ \/ <<sp, k>> \in retireMsgs
+       \/ (BugPrematureRetire /\ k \in DOMAIN dstOutcomes[g][sp])
+    /\ k > dstRetiredThrough[g][sp]
     /\ dstSeq[g] < MaxDstSeq
     /\ LET newSeq == dstSeq[g] + 1
-           histRec == [kind |-> "Retire", through |-> k]
+           histRec == [kind |-> "Retire", sp |-> sp, through |-> k]
        IN /\ dstSeq' = [dstSeq EXCEPT ![g] = newSeq]
-          /\ dstRetiredThrough' = [dstRetiredThrough EXCEPT ![g] = k]
-          /\ dstOutcomes' = [dstOutcomes EXCEPT ![g] = FnPruneLeq(@, k)]
+          /\ dstRetiredThrough' = [dstRetiredThrough EXCEPT ![g][sp] = k]
+          /\ dstOutcomes' = [dstOutcomes EXCEPT ![g][sp] = FnPruneLeq(@, k)]
           /\ dstTailLog' = IF DstTailCaptureActive THEN Append(dstTailLog, histRec) ELSE dstTailLog
           /\ globalDstSeq' = newSeq
-          /\ globalDstRetiredThrough' = MaxVal(globalDstRetiredThrough, k)
+          /\ globalDstRetiredThrough' = [globalDstRetiredThrough EXCEPT ![sp] = MaxVal(@, k)]
           /\ servedBeforeAck' = (servedBeforeAck \/ ~dstCpOwnerActivated \/ g # dstOwner)
     /\ UNCHANGED <<srcCpVars, srcGroupVars, dstCpVars, dstActive, dstReclaimed, dstTerm,
                    dstEpoch, dstAckedEpoch, dstFreezeState, dstFrozenAt, dstFrozenTerm,
                    dstSnapSeq, dstDestDurableSeq,
-                   netVars, nextAnchor, failoversSoFar, dropsSoFar, opAnchor, anchorOp,
+                   netVars, opsStarted, nextAnchor, failoversSoFar, dropsSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, racingAbortIssued,
                    abortedAfterCommit, dstAppliedOps, doubleApplied, globalDstOutcomes>>
@@ -804,12 +841,12 @@ DstApplyRetire(g, k) ==
 DropReply(m) ==
     /\ dropsSoFar < MaxDrops
     /\ m \in replyMsgs
-    /\ m[1] \in DOMAIN srcPending[srcOwner]
+    /\ m[2] \in DOMAIN srcPending[m[1]][srcOwner[m[1]]]
     /\ replyMsgs' = replyMsgs \ {m}
     /\ dropsSoFar' = dropsSoFar + 1
     /\ UNCHANGED <<srcCpVars, srcGroupVars, dstCpVars, dstGroupVars,
                    deliverMsgs, everDelivered, retireMsgs, abortCmds,
-                   nextAnchor, failoversSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalDstSeq,
                    globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, racingAbortIssued,
@@ -817,40 +854,39 @@ DropReply(m) ==
                    globalDstRetiredThrough, servedBeforeAck>>
 
 \* Drop an in-flight retirement proof (forcing Src to re-emit RetireMsg).
-DropRetire(k) ==
+DropRetire(m) ==
     /\ dropsSoFar < MaxDrops
-    /\ k \in retireMsgs
-    /\ k > dstRetiredThrough[dstOwner]
-    /\ retireMsgs' = retireMsgs \ {k}
+    /\ m \in retireMsgs
+    /\ m[2] > dstRetiredThrough[dstOwner][m[1]]
+    /\ retireMsgs' = retireMsgs \ {m}
     /\ dropsSoFar' = dropsSoFar + 1
     /\ UNCHANGED <<srcCpVars, srcGroupVars, dstCpVars, dstGroupVars,
                    deliverMsgs, everDelivered, replyMsgs, abortCmds,
-                   nextAnchor, failoversSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, failoversSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalDstSeq,
                    globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, racingAbortIssued,
                    abortedAfterCommit, dstAppliedOps, doubleApplied, globalDstOutcomes,
                    globalDstRetiredThrough, servedBeforeAck>>
 
-\* Load-bearing primary failover on current Src owner:
-\*   - Increments srcTerm[g], which genuinely FENCES any uncommitted freeze
-\*     (srcFreezeState[g] = "appended" with srcFrozenTerm[g] < srcTerm'[g]) so
-\*     SrcCommitFreeze rejects it and the new primary resumes accepting writes!
-\*   - Preserves quorum-committed freeze and all replicated PartitionSeq / outbox state.
-SrcFailover(g) ==
-    /\ g = srcOwner
-    /\ ~srcReclaimed[g]
-    /\ srcTerm[g] < MaxTerm
+\* Load-bearing primary failover on current owner of source partition sp:
+\* increments srcTerm[sp][g], fencing any uncommitted freeze while preserving
+\* committed freezes and replicated PartitionSeq / outbox state.
+SrcFailover(sp, g) ==
+    /\ sp \in SrcParts
+    /\ g = srcOwner[sp]
+    /\ ~srcReclaimed[sp][g]
+    /\ srcTerm[sp][g] < MaxTerm
     /\ failoversSoFar < MaxFailovers
-    /\ srcTerm' = [srcTerm EXCEPT ![g] = @ + 1]
+    /\ srcTerm' = [srcTerm EXCEPT ![sp][g] = @ + 1]
     /\ failoversSoFar' = failoversSoFar + 1
     /\ UNCHANGED <<srcCpVars, srcActive, srcReclaimed, srcEpoch, srcAckedEpoch,
                    srcFreezeState, srcFrozenAt, srcFrozenTerm,
                    srcSeq, srcSnapSeq, srcDestDurableSeq,
-                   srcPending, srcAnchorState, srcAnchorOp,
+                   srcPending, srcAnchorState, srcAnchorOp, srcAnchorWasCommitted,
                    srcAckedThrough, srcResolvedSparse, srcTailLog,
                    dstCpVars, dstGroupVars, netVars,
-                   nextAnchor, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, dropsSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalDstSeq,
                    globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, racingAbortIssued,
@@ -858,9 +894,8 @@ SrcFailover(g) ==
                    globalDstRetiredThrough, servedBeforeAck>>
 
 \* Load-bearing primary failover on current Dst owner:
-\*   - Increments dstTerm[g], fencing any uncommitted freeze (wiping any volatile
-\*     seenRing in real nodes!) while preserving committed freeze and durable
-\*     dstSeq, dstRetiredThrough, and dstOutcomes.
+\* increments dstTerm[g], fencing any uncommitted freeze while preserving
+\* committed freezes and durable dstSeq, dstRetiredThrough, and dstOutcomes.
 DstFailover(g) ==
     /\ g = dstOwner
     /\ ~dstReclaimed[g]
@@ -873,7 +908,7 @@ DstFailover(g) ==
                    dstFreezeState, dstFrozenAt, dstFrozenTerm,
                    dstSeq, dstSnapSeq, dstDestDurableSeq,
                    dstRetiredThrough, dstOutcomes, dstTailLog, netVars,
-                   nextAnchor, dropsSoFar, opAnchor, anchorOp,
+                   opsStarted, nextAnchor, dropsSoFar, opAnchor,
                    allCommittedIntents, globalSrcSeq, globalDstSeq,
                    globalSrcResolved, globalSrcAckedThrough,
                    everImplicitlyCommitted, racingAbortIssued,
@@ -881,265 +916,293 @@ DstFailover(g) ==
                    globalDstRetiredThrough, servedBeforeAck>>
 
 -----------------------------------------------------------------------------
-(* Real 7-Step ClusterPartitionMove.tla Migration — Source Partition *)
+(* Real 7-Step Live Partition Migration - Source Partition *)
 
-\* Step 1a — SrcStartMigration: register migration intent in CP ("preparing").
-SrcStartMigration ==
-    /\ srcMigPhase = "idle"
-    /\ srcMigFrom = "None"
-    /\ srcMigTo = "None"
+\* Step 1a - SrcStartMigration: register migration intent in CP ("preparing").
+SrcStartMigration(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] = "idle"
+    /\ srcMigFrom[sp] = "None"
+    /\ srcMigTo[sp] = "None"
     /\ srcMovesStarted < MaxSrcMoves
     /\ srcMovesStarted + dstMovesStarted < MaxTotalMoves
-    /\ srcCpEpoch < MaxSrcEpoch
-    /\ SrcPartitionWritable
-    /\ LET s == srcOwner
+    /\ srcCpEpoch[sp] < MaxSrcEpoch
+    /\ SrcPartitionWritable(sp)
+    /\ LET s == srcOwner[sp]
            t == OtherSrcGroup(s)
-       IN /\ srcMigFrom' = s
-          /\ srcMigTo' = t
-          /\ srcMigPhase' = "preparing"
+       IN /\ srcMigFrom' = [srcMigFrom EXCEPT ![sp] = s]
+          /\ srcMigTo' = [srcMigTo EXCEPT ![sp] = t]
+          /\ srcMigPhase' = [srcMigPhase EXCEPT ![sp] = "preparing"]
           /\ srcMovesStarted' = srcMovesStarted + 1
     /\ UNCHANGED <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcGroupVars,
                    dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 1b — SrcInstallSnap: capture consistent snapshot at committed seq S
-\* (including durable outbox pending intents, anchor states, watermarks) and
-\* install on target group t. Source stays unfrozen & writable until Step 3!
-SrcInstallSnap ==
-    /\ srcMigPhase = "preparing"
-    /\ srcMigFrom \in SrcGroups /\ srcMigTo \in SrcGroups
-    /\ srcOwner = srcMigFrom
-    /\ ~SrcEffectivelyFrozen(srcMigFrom)
-    /\ LET s == srcMigFrom
-           t == srcMigTo
-           cut == srcSeq[s]
-       IN /\ srcMigPhase' = "snapshotted"
-          /\ srcSnapSeq' = cut
-          /\ srcTailLog' = <<>>
-          /\ srcActive' = [srcActive EXCEPT ![t] = FALSE]
-          /\ srcReclaimed' = [srcReclaimed EXCEPT ![t] = FALSE]
-          /\ srcAckedEpoch' = [srcAckedEpoch EXCEPT ![t] = 0]
-          /\ srcFreezeState' = [srcFreezeState EXCEPT ![t] = "none"]
-          /\ srcFrozenAt' = [srcFrozenAt EXCEPT ![t] = 0]
-          /\ srcFrozenTerm' = [srcFrozenTerm EXCEPT ![t] = 0]
-          /\ srcDestDurableSeq' = [srcDestDurableSeq EXCEPT ![t] = cut]
-          /\ srcPending' = [srcPending EXCEPT ![t] =
-                IF BugLostIntentOnSrcMove THEN EmptyFn ELSE srcPending[s]]
-          /\ srcAnchorState' = [srcAnchorState EXCEPT ![t] = srcAnchorState[s]]
-          /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![t] = srcAnchorOp[s]]
-          /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![t] = srcAckedThrough[s]]
-          /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![t] = srcResolvedSparse[s]]
+\* Step 1b - SrcInstallSnap: capture consistent snapshot at committed seq S
+\* and install on target group t. Source stays unfrozen & writable until Step 3.
+SrcInstallSnap(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] = "preparing"
+    /\ srcMigFrom[sp] \in SrcGroups /\ srcMigTo[sp] \in SrcGroups
+    /\ srcOwner[sp] = srcMigFrom[sp]
+    /\ ~SrcEffectivelyFrozen(sp, srcMigFrom[sp])
+    /\ LET s == srcMigFrom[sp]
+           t == srcMigTo[sp]
+           cut == srcSeq[sp][s]
+       IN /\ srcMigPhase' = [srcMigPhase EXCEPT ![sp] = "snapshotted"]
+          /\ srcSnapSeq' = [srcSnapSeq EXCEPT ![sp] = cut]
+          /\ srcTailLog' = [srcTailLog EXCEPT ![sp] = <<>>]
+          /\ srcActive' = [srcActive EXCEPT ![sp][t] = FALSE]
+          /\ srcReclaimed' = [srcReclaimed EXCEPT ![sp][t] = FALSE]
+          /\ srcAckedEpoch' = [srcAckedEpoch EXCEPT ![sp][t] = 0]
+          /\ srcFreezeState' = [srcFreezeState EXCEPT ![sp][t] = "none"]
+          /\ srcFrozenAt' = [srcFrozenAt EXCEPT ![sp][t] = 0]
+          /\ srcFrozenTerm' = [srcFrozenTerm EXCEPT ![sp][t] = 0]
+          /\ srcDestDurableSeq' = [srcDestDurableSeq EXCEPT ![sp][t] = cut]
+          /\ srcPending' = [srcPending EXCEPT ![sp][t] =
+                IF BugLostIntentOnSrcMove THEN EmptyFn ELSE srcPending[sp][s]]
+          /\ srcAnchorState' = [srcAnchorState EXCEPT ![sp][t] = srcAnchorState[sp][s]]
+          /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![sp][t] = srcAnchorOp[sp][s]]
+          /\ srcAnchorWasCommitted' = [srcAnchorWasCommitted EXCEPT ![sp][t] = srcAnchorWasCommitted[sp][s]]
+          /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![sp][t] = srcAckedThrough[sp][s]]
+          /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![sp][t] = srcResolvedSparse[sp][s]]
     /\ UNCHANGED <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMigFrom, srcMigTo, srcMovesStarted,
                    srcTerm, srcEpoch, srcSeq, dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 2 / Step 4a — SrcStreamTail: replay next contiguous committed WAL entry
-\* (S, F] from srcTailLog onto target t.
-SrcStreamTail ==
-    /\ srcMigPhase \in {"snapshotted", "streaming", "freezing", "frozen"}
-    /\ srcMigFrom \in SrcGroups /\ srcMigTo \in SrcGroups
-    /\ srcOwner = srcMigFrom
-    /\ LET s == srcMigFrom
-           t == srcMigTo
-           limit == IF srcMigPhase = "frozen" THEN srcFrozenAt[s] ELSE srcSeq[s]
-       IN /\ srcDestDurableSeq[t] < limit
-          /\ LET nextSeq == srcDestDurableSeq[t] + 1
-                 idx == nextSeq - srcSnapSeq
-                 e == srcTailLog[idx]
-             IN /\ srcDestDurableSeq' = [srcDestDurableSeq EXCEPT ![t] = nextSeq]
-                /\ srcMigPhase' = IF srcMigPhase = "snapshotted" THEN "streaming" ELSE srcMigPhase
+\* Step 2 / Step 4a - SrcStreamTail: replay next contiguous committed WAL entry
+\* (S, F] from srcTailLog[sp] onto target t.
+SrcStreamTail(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] \in {"snapshotted", "streaming", "freezing", "frozen"}
+    /\ srcMigFrom[sp] \in SrcGroups /\ srcMigTo[sp] \in SrcGroups
+    /\ srcOwner[sp] = srcMigFrom[sp]
+    /\ LET s == srcMigFrom[sp]
+           t == srcMigTo[sp]
+           limit == IF srcMigPhase[sp] = "frozen" THEN srcFrozenAt[sp][s] ELSE srcSeq[sp][s]
+       IN /\ srcDestDurableSeq[sp][t] < limit
+          /\ LET nextSeq == srcDestDurableSeq[sp][t] + 1
+                 idx == nextSeq - srcSnapSeq[sp]
+                 e == srcTailLog[sp][idx]
+             IN /\ srcDestDurableSeq' = [srcDestDurableSeq EXCEPT ![sp][t] = nextSeq]
+                /\ srcMigPhase' = [srcMigPhase EXCEPT ![sp] =
+                      IF @ = "snapshotted" THEN "streaming" ELSE @]
                 /\ IF e.kind = "CommitIntent"
-                   THEN /\ srcPending' = [srcPending EXCEPT ![t] =
+                   THEN /\ srcPending' = [srcPending EXCEPT ![sp][t] =
                               IF BugLostIntentOnSrcMove THEN @
-                              ELSE FnPut(@, e.op, [dest |-> "Dst", anchor |-> e.anchor, state |-> "Pending"])]
-                        /\ srcAnchorState' = [srcAnchorState EXCEPT ![t][e.anchor] = "PendingEnqueue"]
-                        /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![t][e.anchor] = e.op]
-                        /\ UNCHANGED <<srcAckedThrough, srcResolvedSparse>>
+                              ELSE FnPut(@, e.op, [src |-> sp, dest |-> "Dst", anchor |-> e.anchor, state |-> "Pending"])]
+                        /\ srcAnchorState' = [srcAnchorState EXCEPT ![sp][t][e.anchor] = "PendingEnqueue"]
+                        /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![sp][t][e.anchor] = e.op]
+                        /\ UNCHANGED <<srcAnchorWasCommitted, srcAckedThrough, srcResolvedSparse>>
                    ELSE IF e.kind = "ResolveAccepted"
-                   THEN LET newPending == FnDel(srcPending[t], e.op)
-                            resSet == srcResolvedSparse[t] \cup {e.op}
-                            newAcked == NewAckedThrough(srcAckedThrough[t], resSet, DOMAIN newPending)
+                   THEN LET newPending == FnDel(srcPending[sp][t], e.op)
+                            resSet == srcResolvedSparse[sp][t] \cup {e.op}
+                            newAcked == NewAckedThrough(srcAckedThrough[sp][t], resSet, DOMAIN newPending)
                             newSparse == NewResolvedSparse(newAcked, resSet)
-                        IN /\ srcPending' = [srcPending EXCEPT ![t] = newPending]
-                           /\ srcAnchorState' = [srcAnchorState EXCEPT ![t][e.anchor] =
-                                 IF @ = "PendingEnqueue" THEN "Committed" ELSE @]
-                           /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![t][e.anchor] =
-                                 IF srcAnchorState[t][e.anchor] = "PendingEnqueue" THEN 0 ELSE @]
-                           /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![t] = newAcked]
-                           /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![t] = newSparse]
+                        IN /\ srcPending' = [srcPending EXCEPT ![sp][t] = newPending]
+                           /\ srcAnchorState' = [srcAnchorState EXCEPT ![sp][t][e.anchor] =
+                                 IF @ = "PendingEnqueue" /\ srcAnchorOp[sp][t][e.anchor] = e.op THEN "Committed" ELSE @]
+                           /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![sp][t][e.anchor] =
+                                 IF srcAnchorState[sp][t][e.anchor] = "PendingEnqueue" /\ @ = e.op THEN 0 ELSE @]
+                           /\ srcAnchorWasCommitted' = [srcAnchorWasCommitted EXCEPT ![sp][t][e.anchor] = TRUE]
+                           /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![sp][t] = newAcked]
+                           /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![sp][t] = newSparse]
                    ELSE IF e.kind = "FirstAnchorMutation"
-                   THEN LET newPending == FnDel(srcPending[t], e.op)
-                            resSet == srcResolvedSparse[t] \cup {e.op}
-                            newAcked == NewAckedThrough(srcAckedThrough[t], resSet, DOMAIN newPending)
+                   THEN LET newPending == FnDel(srcPending[sp][t], e.op)
+                            resSet == srcResolvedSparse[sp][t] \cup {e.op}
+                            newAcked == NewAckedThrough(srcAckedThrough[sp][t], resSet, DOMAIN newPending)
                             newSparse == NewResolvedSparse(newAcked, resSet)
-                        IN /\ srcPending' = [srcPending EXCEPT ![t] = newPending]
-                           /\ srcAnchorState' = [srcAnchorState EXCEPT ![t][e.anchor] = "Committed"]
-                           /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![t][e.anchor] = 0]
-                           /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![t] = newAcked]
-                           /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![t] = newSparse]
+                        IN /\ srcPending' = [srcPending EXCEPT ![sp][t] = newPending]
+                           /\ srcAnchorState' = [srcAnchorState EXCEPT ![sp][t][e.anchor] = "Committed"]
+                           /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![sp][t][e.anchor] = 0]
+                           /\ srcAnchorWasCommitted' = [srcAnchorWasCommitted EXCEPT ![sp][t][e.anchor] = TRUE]
+                           /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![sp][t] = newAcked]
+                           /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![sp][t] = newSparse]
                    ELSE \* e.kind = "AbortPending"
-                        LET canAbort == (srcAnchorState[t][e.anchor] = "PendingEnqueue" /\ srcAnchorOp[t][e.anchor] = e.op)
+                        LET canAbort == (srcAnchorState[sp][t][e.anchor] = "PendingEnqueue"
+                                         /\ srcAnchorOp[sp][t][e.anchor] = e.op)
                             doAbort == canAbort \/ BugUncheckedAbortAfterCommit
-                            newPending == FnDel(srcPending[t], e.op)
-                            resSet == srcResolvedSparse[t] \cup {e.op}
-                            newAcked == NewAckedThrough(srcAckedThrough[t], resSet, DOMAIN newPending)
+                            wasComm == srcAnchorWasCommitted[sp][t][e.anchor]
+                            nextState == IF BugUncheckedAbortAfterCommit /\ ~canAbort
+                                         THEN "Aborted"
+                                         ELSE IF wasComm THEN "Committed" ELSE "Aborted"
+                            newPending == FnDel(srcPending[sp][t], e.op)
+                            resSet == srcResolvedSparse[sp][t] \cup {e.op}
+                            newAcked == NewAckedThrough(srcAckedThrough[sp][t], resSet, DOMAIN newPending)
                             newSparse == NewResolvedSparse(newAcked, resSet)
-                        IN /\ srcPending' = [srcPending EXCEPT ![t] = newPending]
-                           /\ srcAnchorState' = [srcAnchorState EXCEPT ![t][e.anchor] =
-                                 IF doAbort THEN "Aborted" ELSE @]
-                           /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![t][e.anchor] =
+                        IN /\ srcPending' = [srcPending EXCEPT ![sp][t] = newPending]
+                           /\ srcAnchorState' = [srcAnchorState EXCEPT ![sp][t][e.anchor] =
+                                 IF doAbort THEN nextState ELSE @]
+                           /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![sp][t][e.anchor] =
                                  IF doAbort THEN 0 ELSE @]
-                           /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![t] = newAcked]
-                           /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![t] = newSparse]
+                           /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![sp][t] = newAcked]
+                           /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![sp][t] = newSparse]
+                           /\ UNCHANGED srcAnchorWasCommitted
     /\ UNCHANGED <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMigFrom, srcMigTo, srcMovesStarted,
                    srcActive, srcReclaimed, srcTerm, srcEpoch, srcAckedEpoch,
                    srcFreezeState, srcFrozenAt, srcFrozenTerm, srcSeq, srcSnapSeq, srcTailLog,
                    dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 3a — SrcSendFreezeCmd: CP enters "freezing" and issues FreezeCmd.
-SrcSendFreezeCmd ==
-    /\ srcMigPhase \in {"snapshotted", "streaming"}
-    /\ srcMigFrom \in SrcGroups /\ srcMigTo \in SrcGroups
-    /\ srcOwner = srcMigFrom
-    /\ srcMigPhase' = "freezing"
+\* Step 3a - SrcSendFreezeCmd: CP enters "freezing" and issues FreezeCmd.
+SrcSendFreezeCmd(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] \in {"snapshotted", "streaming"}
+    /\ srcMigFrom[sp] \in SrcGroups /\ srcMigTo[sp] \in SrcGroups
+    /\ srcOwner[sp] = srcMigFrom[sp]
+    /\ srcMigPhase' = [srcMigPhase EXCEPT ![sp] = "freezing"]
     /\ UNCHANGED <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMigFrom, srcMigTo, srcMovesStarted,
                    srcGroupVars, dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 3b — SrcDeliverFreezeCmd: appends an UNCOMMITTED freeze entry carrying
-\* current srcTerm[s] (fenced if SrcFailover bumps srcTerm[s] before commit!).
-SrcDeliverFreezeCmd ==
-    /\ srcMigPhase = "freezing"
-    /\ srcMigFrom \in SrcGroups
-    /\ srcOwner = srcMigFrom
-    /\ ~SrcEffectivelyFrozen(srcMigFrom)
-    /\ LET s == srcMigFrom
-       IN /\ srcFreezeState' = [srcFreezeState EXCEPT ![s] = "appended"]
-          /\ srcFrozenAt' = [srcFrozenAt EXCEPT ![s] = srcSeq[s]]
-          /\ srcFrozenTerm' = [srcFrozenTerm EXCEPT ![s] = srcTerm[s]]
+\* Step 3b - SrcDeliverFreezeCmd: appends an uncommitted freeze carrying current
+\* srcTerm[sp][s] (fenced if SrcFailover bumps srcTerm[sp][s] before commit).
+SrcDeliverFreezeCmd(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] = "freezing"
+    /\ srcMigFrom[sp] \in SrcGroups
+    /\ srcOwner[sp] = srcMigFrom[sp]
+    /\ ~SrcEffectivelyFrozen(sp, srcMigFrom[sp])
+    /\ LET s == srcMigFrom[sp]
+       IN /\ srcFreezeState' = [srcFreezeState EXCEPT ![sp][s] = "appended"]
+          /\ srcFrozenAt' = [srcFrozenAt EXCEPT ![sp][s] = srcSeq[sp][s]]
+          /\ srcFrozenTerm' = [srcFrozenTerm EXCEPT ![sp][s] = srcTerm[sp][s]]
     /\ UNCHANGED <<srcCpVars, srcActive, srcReclaimed, srcTerm, srcEpoch, srcAckedEpoch,
-                   srcSeq, srcSnapSeq, srcDestDurableSeq, srcPending, srcAnchorState, srcAnchorOp,
+                   srcSeq, srcSnapSeq, srcDestDurableSeq,
+                   srcPending, srcAnchorState, srcAnchorOp, srcAnchorWasCommitted,
                    srcAckedThrough, srcResolvedSparse, srcTailLog,
                    dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 3c — SrcCommitFreeze: quorum-commits appended freeze iff srcFrozenTerm[s] = srcTerm[s].
-SrcCommitFreeze ==
-    /\ srcMigPhase = "freezing"
-    /\ srcMigFrom \in SrcGroups
-    /\ srcOwner = srcMigFrom
-    /\ srcFreezeState[srcMigFrom] = "appended"
-    /\ srcFrozenTerm[srcMigFrom] = srcTerm[srcMigFrom]
-    /\ srcFreezeState' = [srcFreezeState EXCEPT ![srcMigFrom] = "committed"]
+\* Step 3c - SrcCommitFreeze: quorum-commits appended freeze iff FrozenTerm = term.
+SrcCommitFreeze(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] = "freezing"
+    /\ srcMigFrom[sp] \in SrcGroups
+    /\ srcOwner[sp] = srcMigFrom[sp]
+    /\ LET s == srcMigFrom[sp]
+       IN /\ srcFreezeState[sp][s] = "appended"
+          /\ srcFrozenTerm[sp][s] = srcTerm[sp][s]
+          /\ srcFreezeState' = [srcFreezeState EXCEPT ![sp][s] = "committed"]
     /\ UNCHANGED <<srcCpVars, srcActive, srcReclaimed, srcTerm, srcEpoch, srcAckedEpoch,
                    srcFrozenAt, srcFrozenTerm, srcSeq, srcSnapSeq, srcDestDurableSeq,
-                   srcPending, srcAnchorState, srcAnchorOp,
+                   srcPending, srcAnchorState, srcAnchorOp, srcAnchorWasCommitted,
                    srcAckedThrough, srcResolvedSparse, srcTailLog,
                    dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 3d — SrcObserveFreeze: coordinator observes quorum-committed freeze at F.
-SrcObserveFreeze ==
-    /\ srcMigPhase = "freezing"
-    /\ srcMigFrom \in SrcGroups
-    /\ srcOwner = srcMigFrom
-    /\ srcFreezeState[srcMigFrom] = "committed"
-    /\ srcMigPhase' = "frozen"
+\* Step 3d - SrcObserveFreeze: coordinator observes quorum-committed freeze at F.
+SrcObserveFreeze(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] = "freezing"
+    /\ srcMigFrom[sp] \in SrcGroups
+    /\ srcOwner[sp] = srcMigFrom[sp]
+    /\ srcFreezeState[sp][srcMigFrom[sp]] = "committed"
+    /\ srcMigPhase' = [srcMigPhase EXCEPT ![sp] = "frozen"]
     /\ UNCHANGED <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMigFrom, srcMigTo, srcMovesStarted,
                    srcGroupVars, dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 4b — SrcVerifyDestDurable: coordinator verifies target t is durable
+\* Step 4b - SrcVerifyDestDurable: coordinator verifies target t is durable
 \* through frozen cut F and transitions to "dest_ready".
-SrcVerifyDestDurable ==
-    /\ srcMigPhase = "frozen"
-    /\ srcMigFrom \in SrcGroups /\ srcMigTo \in SrcGroups
-    /\ srcOwner = srcMigFrom
-    /\ srcFreezeState[srcMigFrom] = "committed"
-    /\ srcDestDurableSeq[srcMigTo] = srcFrozenAt[srcMigFrom]
-    /\ srcMigPhase' = "dest_ready"
+SrcVerifyDestDurable(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] = "frozen"
+    /\ srcMigFrom[sp] \in SrcGroups /\ srcMigTo[sp] \in SrcGroups
+    /\ srcOwner[sp] = srcMigFrom[sp]
+    /\ srcFreezeState[sp][srcMigFrom[sp]] = "committed"
+    /\ srcDestDurableSeq[sp][srcMigTo[sp]] = srcFrozenAt[sp][srcMigFrom[sp]]
+    /\ srcMigPhase' = [srcMigPhase EXCEPT ![sp] = "dest_ready"]
     /\ UNCHANGED <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMigFrom, srcMigTo, srcMovesStarted,
                    srcGroupVars, dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 5 — SrcPublishOwner: CP atomically publishes new owner strictly from
-\* CP "dest_ready" state (never peeking at live src/dst state!).
-SrcPublishOwner ==
-    /\ srcMigPhase = "dest_ready"
-    /\ srcMigFrom \in SrcGroups /\ srcMigTo \in SrcGroups
-    /\ srcOwner = srcMigFrom
-    /\ srcCpEpoch < MaxSrcEpoch
-    /\ srcOwner' = srcMigTo
-    /\ srcCpEpoch' = srcCpEpoch + 1
-    /\ srcCpOwnerActivated' = FALSE
-    /\ srcMigPhase' = "published"
+\* Step 5 - SrcPublishOwner: CP atomically publishes new owner strictly from
+\* CP "dest_ready" state (without peeking at live group state).
+SrcPublishOwner(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] = "dest_ready"
+    /\ srcMigFrom[sp] \in SrcGroups /\ srcMigTo[sp] \in SrcGroups
+    /\ srcOwner[sp] = srcMigFrom[sp]
+    /\ srcCpEpoch[sp] < MaxSrcEpoch
+    /\ srcOwner' = [srcOwner EXCEPT ![sp] = srcMigTo[sp]]
+    /\ srcCpEpoch' = [srcCpEpoch EXCEPT ![sp] = @ + 1]
+    /\ srcCpOwnerActivated' = [srcCpOwnerActivated EXCEPT ![sp] = FALSE]
+    /\ srcMigPhase' = [srcMigPhase EXCEPT ![sp] = "published"]
     /\ UNCHANGED <<srcMigFrom, srcMigTo, srcMovesStarted, srcGroupVars,
                    dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 6a — SrcActivateDest: target activates locally preserving monotonic
-\* PartitionSeq (srcSeq'[t] = srcDestDurableSeq[t]), while refusing to serve!
-SrcActivateDest ==
-    /\ srcMigPhase = "published"
-    /\ srcMigTo \in SrcGroups
-    /\ srcOwner = srcMigTo
-    /\ ~srcCpOwnerActivated
-    /\ ~srcActive[srcMigTo]
-    /\ srcActive' = [srcActive EXCEPT ![srcMigTo] = TRUE]
-    /\ srcEpoch' = [srcEpoch EXCEPT ![srcMigTo] = srcCpEpoch]
-    /\ srcSeq' = [srcSeq EXCEPT ![srcMigTo] = srcDestDurableSeq[srcMigTo]]
+\* Step 6a - SrcActivateDest: target activates locally preserving monotonic
+\* PartitionSeq (srcSeq'[sp][t] = srcDestDurableSeq[sp][t]), while refusing to serve.
+SrcActivateDest(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] = "published"
+    /\ srcMigTo[sp] \in SrcGroups
+    /\ srcOwner[sp] = srcMigTo[sp]
+    /\ ~srcCpOwnerActivated[sp]
+    /\ LET t == srcMigTo[sp]
+       IN /\ ~srcActive[sp][t]
+          /\ srcActive' = [srcActive EXCEPT ![sp][t] = TRUE]
+          /\ srcEpoch' = [srcEpoch EXCEPT ![sp][t] = srcCpEpoch[sp]]
+          /\ srcSeq' = [srcSeq EXCEPT ![sp][t] = srcDestDurableSeq[sp][t]]
     /\ UNCHANGED <<srcCpVars, srcReclaimed, srcTerm, srcAckedEpoch,
                    srcFreezeState, srcFrozenAt, srcFrozenTerm,
-                   srcSnapSeq, srcDestDurableSeq, srcPending, srcAnchorState, srcAnchorOp,
+                   srcSnapSeq, srcDestDurableSeq,
+                   srcPending, srcAnchorState, srcAnchorOp, srcAnchorWasCommitted,
                    srcAckedThrough, srcResolvedSparse, srcTailLog,
                    dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 6b — SrcAckActivated: CP commits OwnerActivated = TRUE and propagates
-\* srcAckedEpoch'[t] = srcCpEpoch so t may now serve!
-SrcAckActivated ==
-    /\ srcMigPhase = "published"
-    /\ srcMigTo \in SrcGroups
-    /\ srcOwner = srcMigTo
-    /\ ~srcCpOwnerActivated
-    /\ srcActive[srcMigTo]
-    /\ srcEpoch[srcMigTo] = srcCpEpoch
-    /\ srcCpOwnerActivated' = TRUE
-    /\ srcAckedEpoch' = [srcAckedEpoch EXCEPT ![srcMigTo] = srcCpEpoch]
-    /\ srcMigPhase' = "active"
+\* Step 6b - SrcAckActivated: CP commits OwnerActivated = TRUE and propagates
+\* srcAckedEpoch'[sp][t] = srcCpEpoch[sp] so t may now serve.
+SrcAckActivated(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] = "published"
+    /\ srcMigTo[sp] \in SrcGroups
+    /\ srcOwner[sp] = srcMigTo[sp]
+    /\ ~srcCpOwnerActivated[sp]
+    /\ LET t == srcMigTo[sp]
+       IN /\ srcActive[sp][t]
+          /\ srcEpoch[sp][t] = srcCpEpoch[sp]
+          /\ srcCpOwnerActivated' = [srcCpOwnerActivated EXCEPT ![sp] = TRUE]
+          /\ srcAckedEpoch' = [srcAckedEpoch EXCEPT ![sp][t] = srcCpEpoch[sp]]
+          /\ srcMigPhase' = [srcMigPhase EXCEPT ![sp] = "active"]
     /\ UNCHANGED <<srcOwner, srcCpEpoch, srcMigFrom, srcMigTo, srcMovesStarted,
                    srcActive, srcReclaimed, srcTerm, srcEpoch,
                    srcFreezeState, srcFrozenAt, srcFrozenTerm,
-                   srcSeq, srcSnapSeq, srcDestDurableSeq, srcPending, srcAnchorState, srcAnchorOp,
+                   srcSeq, srcSnapSeq, srcDestDurableSeq,
+                   srcPending, srcAnchorState, srcAnchorOp, srcAnchorWasCommitted,
                    srcAckedThrough, srcResolvedSparse, srcTailLog,
                    dstCpVars, dstGroupVars, netVars, oracleVars>>
 
-\* Step 7 — SrcReclaimSource: reclaim old source ONLY after Step 6b ack.
-SrcReclaimSource ==
-    /\ srcMigPhase = "active"
-    /\ srcMigFrom \in SrcGroups /\ srcMigTo \in SrcGroups
-    /\ srcOwner # srcMigFrom
-    /\ srcCpOwnerActivated
-    /\ ~srcReclaimed[srcMigFrom]
-    /\ LET s == srcMigFrom
-           t == srcMigTo
-       IN /\ srcReclaimed' = [srcReclaimed EXCEPT ![s] = TRUE]
-          /\ srcActive' = [srcActive EXCEPT ![s] = FALSE]
-          /\ srcAckedEpoch' = [srcAckedEpoch EXCEPT ![s] = 0]
-          /\ srcFreezeState' = [srcFreezeState EXCEPT ![s] = "none"]
-          /\ srcFrozenAt' = [srcFrozenAt EXCEPT ![s] = 0]
-          /\ srcFrozenTerm' = [srcFrozenTerm EXCEPT ![s] = 0]
-          /\ srcSeq' = [srcSeq EXCEPT ![s] = 0]
-          /\ srcDestDurableSeq' = [srcDestDurableSeq EXCEPT ![t] = 0]
-          /\ srcPending' = [srcPending EXCEPT ![s] = EmptyFn]
-          /\ srcAnchorState' = [srcAnchorState EXCEPT ![s] = [a \in Anchors |-> "Absent"]]
-          /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![s] = [a \in Anchors |-> 0]]
-          /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![s] = 0]
-          /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![s] = {}]
-          /\ srcSnapSeq' = 0
-          /\ srcTailLog' = <<>>
-          /\ srcMigFrom' = "None"
-          /\ srcMigTo' = "None"
-          /\ srcMigPhase' = "idle"
+\* Step 7 - SrcReclaimSource: reclaim old source only after Step 6b ack.
+SrcReclaimSource(sp) ==
+    /\ sp \in SrcParts
+    /\ srcMigPhase[sp] = "active"
+    /\ srcMigFrom[sp] \in SrcGroups /\ srcMigTo[sp] \in SrcGroups
+    /\ srcOwner[sp] # srcMigFrom[sp]
+    /\ srcCpOwnerActivated[sp]
+    /\ ~srcReclaimed[sp][srcMigFrom[sp]]
+    /\ LET s == srcMigFrom[sp]
+           t == srcMigTo[sp]
+       IN /\ srcReclaimed' = [srcReclaimed EXCEPT ![sp][s] = TRUE]
+          /\ srcActive' = [srcActive EXCEPT ![sp][s] = FALSE]
+          /\ srcAckedEpoch' = [srcAckedEpoch EXCEPT ![sp][s] = 0]
+          /\ srcFreezeState' = [srcFreezeState EXCEPT ![sp][s] = "none"]
+          /\ srcFrozenAt' = [srcFrozenAt EXCEPT ![sp][s] = 0]
+          /\ srcFrozenTerm' = [srcFrozenTerm EXCEPT ![sp][s] = 0]
+          /\ srcSeq' = [srcSeq EXCEPT ![sp][s] = 0]
+          /\ srcDestDurableSeq' = [srcDestDurableSeq EXCEPT ![sp][t] = 0]
+          /\ srcPending' = [srcPending EXCEPT ![sp][s] = EmptyFn]
+          /\ srcAnchorState' = [srcAnchorState EXCEPT ![sp][s] = [a \in Anchors |-> "Absent"]]
+          /\ srcAnchorOp' = [srcAnchorOp EXCEPT ![sp][s] = [a \in Anchors |-> 0]]
+          /\ srcAnchorWasCommitted' = [srcAnchorWasCommitted EXCEPT ![sp][s] = [a \in Anchors |-> FALSE]]
+          /\ srcAckedThrough' = [srcAckedThrough EXCEPT ![sp][s] = 0]
+          /\ srcResolvedSparse' = [srcResolvedSparse EXCEPT ![sp][s] = {}]
+          /\ srcSnapSeq' = [srcSnapSeq EXCEPT ![sp] = 0]
+          /\ srcTailLog' = [srcTailLog EXCEPT ![sp] = <<>>]
+          /\ srcMigFrom' = [srcMigFrom EXCEPT ![sp] = "None"]
+          /\ srcMigTo' = [srcMigTo EXCEPT ![sp] = "None"]
+          /\ srcMigPhase' = [srcMigPhase EXCEPT ![sp] = "idle"]
     /\ UNCHANGED <<srcOwner, srcCpEpoch, srcCpOwnerActivated, srcMovesStarted,
                    srcTerm, srcEpoch,
                    dstCpVars, dstGroupVars, netVars, oracleVars>>
 
 -----------------------------------------------------------------------------
-(* Real 7-Step ClusterPartitionMove.tla Migration — Destination Partition *)
+(* Real 7-Step Live Partition Migration - Destination Partition *)
 
-\* Step 1a — DstStartMigration: register migration intent in CP ("preparing").
+\* Step 1a - DstStartMigration: register migration intent in CP ("preparing").
 DstStartMigration ==
     /\ dstMigPhase = "idle"
     /\ dstMigFrom = "None"
@@ -1158,8 +1221,8 @@ DstStartMigration ==
                    dstOwner, dstCpEpoch, dstCpOwnerActivated, dstGroupVars,
                    netVars, oracleVars>>
 
-\* Step 1b — DstInstallSnap: capture consistent snapshot at committed seq S
-\* (copying durable dstRetiredThrough and sparse dstOutcomes) onto target t.
+\* Step 1b - DstInstallSnap: capture consistent snapshot at committed seq S
+\* (copying per-source dstRetiredThrough and sparse dstOutcomes) onto target t.
 DstInstallSnap ==
     /\ dstMigPhase = "preparing"
     /\ dstMigFrom \in DstGroups /\ dstMigTo \in DstGroups
@@ -1180,12 +1243,14 @@ DstInstallSnap ==
           /\ dstDestDurableSeq' = [dstDestDurableSeq EXCEPT ![t] = cut]
           /\ dstRetiredThrough' = [dstRetiredThrough EXCEPT ![t] = dstRetiredThrough[s]]
           /\ dstOutcomes' = [dstOutcomes EXCEPT ![t] =
-                IF BugLostOutcomeOnDestMove THEN EmptyFn ELSE dstOutcomes[s]]
+                IF BugLostOutcomeOnDestMove
+                THEN [sp \in SrcParts |-> EmptyFn]
+                ELSE dstOutcomes[s]]
     /\ UNCHANGED <<srcCpVars, srcGroupVars,
                    dstOwner, dstCpEpoch, dstCpOwnerActivated, dstMigFrom, dstMigTo, dstMovesStarted,
                    dstTerm, dstEpoch, dstSeq, netVars, oracleVars>>
 
-\* Step 2 / Step 4a — DstStreamTail: replay next contiguous committed WAL entry
+\* Step 2 / Step 4a - DstStreamTail: replay next contiguous committed WAL entry
 \* (S, F] from dstTailLog onto target t.
 DstStreamTail ==
     /\ dstMigPhase \in {"snapshotted", "streaming", "freezing", "frozen"}
@@ -1201,22 +1266,22 @@ DstStreamTail ==
              IN /\ dstDestDurableSeq' = [dstDestDurableSeq EXCEPT ![t] = nextSeq]
                 /\ dstMigPhase' = IF dstMigPhase = "snapshotted" THEN "streaming" ELSE dstMigPhase
                 /\ IF e.kind = "Outcome"
-                   THEN /\ dstOutcomes' = [dstOutcomes EXCEPT ![t] =
-                              IF BugLostOutcomeOnDestMove \/ e.op <= dstRetiredThrough[t]
+                   THEN /\ dstOutcomes' = [dstOutcomes EXCEPT ![t][e.sp] =
+                              IF BugLostOutcomeOnDestMove \/ e.op <= dstRetiredThrough[t][e.sp]
                               THEN @
                               ELSE FnPut(@, e.op, e.outcome)]
                         /\ UNCHANGED dstRetiredThrough
                    ELSE \* e.kind = "Retire"
-                        LET newRet == MaxVal(dstRetiredThrough[t], e.through)
-                        IN /\ dstRetiredThrough' = [dstRetiredThrough EXCEPT ![t] = newRet]
-                           /\ dstOutcomes' = [dstOutcomes EXCEPT ![t] = FnPruneLeq(@, newRet)]
+                        LET newRet == MaxVal(dstRetiredThrough[t][e.sp], e.through)
+                        IN /\ dstRetiredThrough' = [dstRetiredThrough EXCEPT ![t][e.sp] = newRet]
+                           /\ dstOutcomes' = [dstOutcomes EXCEPT ![t][e.sp] = FnPruneLeq(@, newRet)]
     /\ UNCHANGED <<srcCpVars, srcGroupVars,
                    dstOwner, dstCpEpoch, dstCpOwnerActivated, dstMigFrom, dstMigTo, dstMovesStarted,
                    dstActive, dstReclaimed, dstTerm, dstEpoch, dstAckedEpoch,
                    dstFreezeState, dstFrozenAt, dstFrozenTerm, dstSeq, dstSnapSeq, dstTailLog,
                    netVars, oracleVars>>
 
-\* Step 3a — DstSendFreezeCmd: CP enters "freezing" and issues FreezeCmd.
+\* Step 3a - DstSendFreezeCmd: CP enters "freezing" and issues FreezeCmd.
 DstSendFreezeCmd ==
     /\ dstMigPhase \in {"snapshotted", "streaming"}
     /\ dstMigFrom \in DstGroups /\ dstMigTo \in DstGroups
@@ -1226,8 +1291,8 @@ DstSendFreezeCmd ==
                    dstOwner, dstCpEpoch, dstCpOwnerActivated, dstMigFrom, dstMigTo, dstMovesStarted,
                    dstGroupVars, netVars, oracleVars>>
 
-\* Step 3b — DstDeliverFreezeCmd: appends an UNCOMMITTED freeze entry carrying
-\* current dstTerm[s] (fenced if DstFailover bumps dstTerm[s] before commit!).
+\* Step 3b - DstDeliverFreezeCmd: appends an uncommitted freeze carrying current
+\* dstTerm[s] (fenced if DstFailover bumps dstTerm[s] before commit).
 DstDeliverFreezeCmd ==
     /\ dstMigPhase = "freezing"
     /\ dstMigFrom \in DstGroups
@@ -1242,7 +1307,7 @@ DstDeliverFreezeCmd ==
                    dstSeq, dstSnapSeq, dstDestDurableSeq, dstRetiredThrough, dstOutcomes, dstTailLog,
                    netVars, oracleVars>>
 
-\* Step 3c — DstCommitFreeze: quorum-commits appended freeze iff dstFrozenTerm[s] = dstTerm[s].
+\* Step 3c - DstCommitFreeze: quorum-commits appended freeze iff FrozenTerm = term.
 DstCommitFreeze ==
     /\ dstMigPhase = "freezing"
     /\ dstMigFrom \in DstGroups
@@ -1256,7 +1321,7 @@ DstCommitFreeze ==
                    dstRetiredThrough, dstOutcomes, dstTailLog,
                    netVars, oracleVars>>
 
-\* Step 3d — DstObserveFreeze: coordinator observes quorum-committed freeze at F.
+\* Step 3d - DstObserveFreeze: coordinator observes quorum-committed freeze at F.
 DstObserveFreeze ==
     /\ dstMigPhase = "freezing"
     /\ dstMigFrom \in DstGroups
@@ -1267,7 +1332,7 @@ DstObserveFreeze ==
                    dstOwner, dstCpEpoch, dstCpOwnerActivated, dstMigFrom, dstMigTo, dstMovesStarted,
                    dstGroupVars, netVars, oracleVars>>
 
-\* Step 4b — DstVerifyDestDurable: coordinator verifies target t is durable
+\* Step 4b - DstVerifyDestDurable: coordinator verifies target t is durable
 \* through frozen cut F and transitions to "dest_ready".
 DstVerifyDestDurable ==
     /\ dstMigPhase = "frozen"
@@ -1280,8 +1345,8 @@ DstVerifyDestDurable ==
                    dstOwner, dstCpEpoch, dstCpOwnerActivated, dstMigFrom, dstMigTo, dstMovesStarted,
                    dstGroupVars, netVars, oracleVars>>
 
-\* Step 5 — DstPublishOwner: CP atomically publishes new owner strictly from
-\* CP "dest_ready" state (never peeking at live src/dst state!).
+\* Step 5 - DstPublishOwner: CP atomically publishes new owner strictly from
+\* CP "dest_ready" state (without peeking at live group state).
 DstPublishOwner ==
     /\ dstMigPhase = "dest_ready"
     /\ dstMigFrom \in DstGroups /\ dstMigTo \in DstGroups
@@ -1295,8 +1360,8 @@ DstPublishOwner ==
                    dstMigFrom, dstMigTo, dstMovesStarted, dstGroupVars,
                    netVars, oracleVars>>
 
-\* Step 6a — DstActivateDest: target activates locally preserving monotonic
-\* PartitionSeq (dstSeq'[t] = dstDestDurableSeq[t]), while refusing to serve!
+\* Step 6a - DstActivateDest: target activates locally preserving monotonic
+\* PartitionSeq (dstSeq'[t] = dstDestDurableSeq[t]), while refusing to serve.
 DstActivateDest ==
     /\ dstMigPhase = "published"
     /\ dstMigTo \in DstGroups
@@ -1312,8 +1377,8 @@ DstActivateDest ==
                    dstSnapSeq, dstDestDurableSeq, dstRetiredThrough, dstOutcomes, dstTailLog,
                    netVars, oracleVars>>
 
-\* Step 6b — DstAckActivated: CP commits OwnerActivated = TRUE and propagates
-\* dstAckedEpoch'[t] = dstCpEpoch so t may now serve!
+\* Step 6b - DstAckActivated: CP commits OwnerActivated = TRUE and propagates
+\* dstAckedEpoch'[t] = dstCpEpoch so t may now serve.
 DstAckActivated ==
     /\ dstMigPhase = "published"
     /\ dstMigTo \in DstGroups
@@ -1331,7 +1396,7 @@ DstAckActivated ==
                    dstSeq, dstSnapSeq, dstDestDurableSeq, dstRetiredThrough, dstOutcomes, dstTailLog,
                    netVars, oracleVars>>
 
-\* Step 7 — DstReclaimSource: reclaim old source ONLY after Step 6b ack.
+\* Step 7 - DstReclaimSource: reclaim old source only after Step 6b ack.
 DstReclaimSource ==
     /\ dstMigPhase = "active"
     /\ dstMigFrom \in DstGroups /\ dstMigTo \in DstGroups
@@ -1348,8 +1413,8 @@ DstReclaimSource ==
           /\ dstFrozenTerm' = [dstFrozenTerm EXCEPT ![s] = 0]
           /\ dstSeq' = [dstSeq EXCEPT ![s] = 0]
           /\ dstDestDurableSeq' = [dstDestDurableSeq EXCEPT ![t] = 0]
-          /\ dstRetiredThrough' = [dstRetiredThrough EXCEPT ![s] = 0]
-          /\ dstOutcomes' = [dstOutcomes EXCEPT ![s] = EmptyFn]
+          /\ dstRetiredThrough' = [dstRetiredThrough EXCEPT ![s] = [sp \in SrcParts |-> 0]]
+          /\ dstOutcomes' = [dstOutcomes EXCEPT ![s] = [sp \in SrcParts |-> EmptyFn]]
           /\ dstSnapSeq' = 0
           /\ dstTailLog' = <<>>
           /\ dstMigFrom' = "None"
@@ -1363,55 +1428,55 @@ DstReclaimSource ==
 -----------------------------------------------------------------------------
 (* Quiescent Terminal Step & Next-State Relation *)
 
-\* Enabled only when both partitions are idle & writable, all pending intents
-\* are resolved, abortCmds drained, Dst retired through Src's watermark, and
-\* sparse outcomes are empty. Running TLC with deadlock check ON proves no
-\* wedged protocol state exists!
+\* Enabled only when all partitions are idle and writable, all pending intents
+\* are resolved, abortCmds and deliverMsgs drained, Dst retired through every
+\* source's watermark, and all sparse outcomes are empty.
 Done ==
-    /\ srcMigPhase = "idle"
+    /\ \A sp \in SrcParts :
+        /\ srcMigPhase[sp] = "idle"
+        /\ SrcPartitionWritable(sp)
+        /\ srcPending[sp][srcOwner[sp]] = EmptyFn
+        /\ dstOutcomes[dstOwner][sp] = EmptyFn
+        /\ dstRetiredThrough[dstOwner][sp] = srcAckedThrough[sp][srcOwner[sp]]
     /\ dstMigPhase = "idle"
-    /\ SrcPartitionWritable
     /\ DstPartitionWritable
-    /\ srcPending[srcOwner] = EmptyFn
-    /\ dstOutcomes[dstOwner] = EmptyFn
-    /\ dstRetiredThrough[dstOwner] = srcAckedThrough[srcOwner]
     /\ abortCmds = {}
     /\ deliverMsgs = {}
     /\ UNCHANGED vars
 
 Next ==
     \* Source outbox protocol
-    \/ \E g \in SrcGroups : SrcCommitIntent(g)
-    \/ \E g \in SrcGroups, op \in 1..MaxSrcSeq : SrcSendDeliver(g, op)
-    \/ \E g \in SrcGroups, op \in 1..MaxSrcSeq : SrcResolveAccepted(g, op)
-    \/ \E g \in SrcGroups, a \in Anchors : FirstAnchorMutation(g, a)
-    \/ \E a \in Anchors : IssueRacingAbort(a)
-    \/ \E g \in SrcGroups, op \in 1..MaxSrcSeq : SrcAbortPending(g, op)
-    \/ \E g \in SrcGroups : SrcSendRetire(g)
+    \/ \E sp \in SrcParts, g \in SrcGroups, a \in Anchors : SrcCommitIntent(sp, g, a)
+    \/ \E sp \in SrcParts, g \in SrcGroups, op \in 1..MaxSrcSeq : SrcSendDeliver(sp, g, op)
+    \/ \E sp \in SrcParts, g \in SrcGroups, op \in 1..MaxSrcSeq : SrcResolveAccepted(sp, g, op)
+    \/ \E sp \in SrcParts, g \in SrcGroups, a \in Anchors : FirstAnchorMutation(sp, g, a)
+    \/ \E sp \in SrcParts, op \in 1..MaxSrcSeq : IssueRacingAbort(sp, op)
+    \/ \E sp \in SrcParts, g \in SrcGroups, op \in 1..MaxSrcSeq : SrcAbortPending(sp, g, op)
+    \/ \E sp \in SrcParts, g \in SrcGroups : SrcSendRetire(sp, g)
     \* Destination durable dedup & retirement
-    \/ \E g \in DstGroups, op \in 1..MaxSrcSeq, out \in Outcomes : DstProcessFresh(g, op, out)
-    \/ \E g \in DstGroups, op \in 1..MaxSrcSeq : DstReplayCachedOutcome(g, op)
-    \/ \E g \in DstGroups, op \in 1..MaxSrcSeq : DstIgnorePostRetireDup(g, op)
-    \/ \E g \in DstGroups, k \in 1..MaxSrcSeq : DstApplyRetire(g, k)
+    \/ \E g \in DstGroups, sp \in SrcParts, op \in 1..MaxSrcSeq, out \in Outcomes : DstProcessFresh(g, sp, op, out)
+    \/ \E g \in DstGroups, sp \in SrcParts, op \in 1..MaxSrcSeq : DstReplayCachedOutcome(g, sp, op)
+    \/ \E g \in DstGroups, sp \in SrcParts, op \in 1..MaxSrcSeq : DstIgnorePostRetireDup(g, sp, op)
+    \/ \E g \in DstGroups, sp \in SrcParts, k \in 1..MaxSrcSeq : DstApplyRetire(g, sp, k)
     \* Network drops & load-bearing primary failovers
     \/ \E m \in replyMsgs : DropReply(m)
-    \/ \E k \in retireMsgs : DropRetire(k)
-    \/ \E g \in SrcGroups : SrcFailover(g)
+    \/ \E m \in retireMsgs : DropRetire(m)
+    \/ \E sp \in SrcParts, g \in SrcGroups : SrcFailover(sp, g)
     \/ \E g \in DstGroups : DstFailover(g)
-    \* 7-step Source partition migration (1:1 with ClusterPartitionMove.tla)
-    \/ SrcStartMigration
-    \/ SrcInstallSnap
-    \/ SrcStreamTail
-    \/ SrcSendFreezeCmd
-    \/ SrcDeliverFreezeCmd
-    \/ SrcCommitFreeze
-    \/ SrcObserveFreeze
-    \/ SrcVerifyDestDurable
-    \/ SrcPublishOwner
-    \/ SrcActivateDest
-    \/ SrcAckActivated
-    \/ SrcReclaimSource
-    \* 7-step Destination partition migration (1:1 with ClusterPartitionMove.tla)
+    \* 7-step Source partition migration
+    \/ \E sp \in SrcParts : SrcStartMigration(sp)
+    \/ \E sp \in SrcParts : SrcInstallSnap(sp)
+    \/ \E sp \in SrcParts : SrcStreamTail(sp)
+    \/ \E sp \in SrcParts : SrcSendFreezeCmd(sp)
+    \/ \E sp \in SrcParts : SrcDeliverFreezeCmd(sp)
+    \/ \E sp \in SrcParts : SrcCommitFreeze(sp)
+    \/ \E sp \in SrcParts : SrcObserveFreeze(sp)
+    \/ \E sp \in SrcParts : SrcVerifyDestDurable(sp)
+    \/ \E sp \in SrcParts : SrcPublishOwner(sp)
+    \/ \E sp \in SrcParts : SrcActivateDest(sp)
+    \/ \E sp \in SrcParts : SrcAckActivated(sp)
+    \/ \E sp \in SrcParts : SrcReclaimSource(sp)
+    \* 7-step Destination partition migration
     \/ DstStartMigration
     \/ DstInstallSnap
     \/ DstStreamTail
@@ -1431,25 +1496,25 @@ Spec == Init /\ [][Next]_vars
 
 \* Per-action weak fairness: every protocol progress step has independent WF_vars.
 Fairness ==
-    /\ \A g \in SrcGroups, op \in 1..MaxSrcSeq : WF_vars(SrcSendDeliver(g, op))
-    /\ \A g \in SrcGroups, op \in 1..MaxSrcSeq : WF_vars(SrcResolveAccepted(g, op))
-    /\ \A g \in SrcGroups, op \in 1..MaxSrcSeq : WF_vars(SrcAbortPending(g, op))
-    /\ \A g \in SrcGroups : WF_vars(SrcSendRetire(g))
-    /\ \A g \in DstGroups, op \in 1..MaxSrcSeq : WF_vars(\E out \in Outcomes : DstProcessFresh(g, op, out))
-    /\ \A g \in DstGroups, op \in 1..MaxSrcSeq : WF_vars(DstReplayCachedOutcome(g, op))
-    /\ \A g \in DstGroups, op \in 1..MaxSrcSeq : WF_vars(DstIgnorePostRetireDup(g, op))
-    /\ \A g \in DstGroups, k \in 1..MaxSrcSeq : WF_vars(DstApplyRetire(g, k))
-    /\ WF_vars(SrcInstallSnap)
-    /\ WF_vars(SrcStreamTail)
-    /\ WF_vars(SrcSendFreezeCmd)
-    /\ WF_vars(SrcDeliverFreezeCmd)
-    /\ WF_vars(SrcCommitFreeze)
-    /\ WF_vars(SrcObserveFreeze)
-    /\ WF_vars(SrcVerifyDestDurable)
-    /\ WF_vars(SrcPublishOwner)
-    /\ WF_vars(SrcActivateDest)
-    /\ WF_vars(SrcAckActivated)
-    /\ WF_vars(SrcReclaimSource)
+    /\ \A sp \in SrcParts, g \in SrcGroups, op \in 1..MaxSrcSeq : WF_vars(SrcSendDeliver(sp, g, op))
+    /\ \A sp \in SrcParts, g \in SrcGroups, op \in 1..MaxSrcSeq : WF_vars(SrcResolveAccepted(sp, g, op))
+    /\ \A sp \in SrcParts, g \in SrcGroups, op \in 1..MaxSrcSeq : WF_vars(SrcAbortPending(sp, g, op))
+    /\ \A sp \in SrcParts, g \in SrcGroups : WF_vars(SrcSendRetire(sp, g))
+    /\ \A g \in DstGroups, sp \in SrcParts, op \in 1..MaxSrcSeq : WF_vars(\E out \in Outcomes : DstProcessFresh(g, sp, op, out))
+    /\ \A g \in DstGroups, sp \in SrcParts, op \in 1..MaxSrcSeq : WF_vars(DstReplayCachedOutcome(g, sp, op))
+    /\ \A g \in DstGroups, sp \in SrcParts, op \in 1..MaxSrcSeq : WF_vars(DstIgnorePostRetireDup(g, sp, op))
+    /\ \A g \in DstGroups, sp \in SrcParts, k \in 1..MaxSrcSeq : WF_vars(DstApplyRetire(g, sp, k))
+    /\ \A sp \in SrcParts : WF_vars(SrcInstallSnap(sp))
+    /\ \A sp \in SrcParts : WF_vars(SrcStreamTail(sp))
+    /\ \A sp \in SrcParts : WF_vars(SrcSendFreezeCmd(sp))
+    /\ \A sp \in SrcParts : WF_vars(SrcDeliverFreezeCmd(sp))
+    /\ \A sp \in SrcParts : WF_vars(SrcCommitFreeze(sp))
+    /\ \A sp \in SrcParts : WF_vars(SrcObserveFreeze(sp))
+    /\ \A sp \in SrcParts : WF_vars(SrcVerifyDestDurable(sp))
+    /\ \A sp \in SrcParts : WF_vars(SrcPublishOwner(sp))
+    /\ \A sp \in SrcParts : WF_vars(SrcActivateDest(sp))
+    /\ \A sp \in SrcParts : WF_vars(SrcAckActivated(sp))
+    /\ \A sp \in SrcParts : WF_vars(SrcReclaimSource(sp))
     /\ WF_vars(DstInstallSnap)
     /\ WF_vars(DstStreamTail)
     /\ WF_vars(DstSendFreezeCmd)
@@ -1470,74 +1535,100 @@ LivenessSpec ==
 -----------------------------------------------------------------------------
 (* Safety Invariants *)
 
-\* No opID is ever applied twice on Dst, even across failover, lost replies,
-\* delayed post-retire duplicates, or live migration of Src or Dst.
+\* No <<sp, opID>> is ever applied twice on Dst, even across failover, lost
+\* replies, delayed post-retire duplicates, or live migration of Src or Dst.
 ExactlyOnceEffect ==
     ~doubleApplied
 
-\* Durable dstRetiredThrough watermark never decreases across failover or migration
-\* (and Src's contiguous acked watermark likewise never regresses).
+\* Durable dstRetiredThrough watermark per source partition never decreases
+\* across failover or migration (and Src's contiguous acked watermark likewise
+\* never regresses).
 MonotonicRetiredWatermark ==
-    /\ dstRetiredThrough[dstOwner] = globalDstRetiredThrough
-    /\ srcAckedThrough[srcOwner] = globalSrcAckedThrough
+    \A sp \in SrcParts :
+        /\ dstRetiredThrough[dstOwner][sp] = globalDstRetiredThrough[sp]
+        /\ srcAckedThrough[sp][srcOwner[sp]] = globalSrcAckedThrough[sp]
 
-\* dstRetiredThrough never exceeds Src's durable contiguous resolved watermark —
-\* never prematurely retires an unresolved op whose outcome Src hasn't durably recorded!
+\* Neither srcAckedThrough nor dstRetiredThrough ever exceeds Src's durable
+\* contiguous resolved watermark or passes an unresolved pending intent.
 RetireOnlyAfterSourceDurable ==
-    /\ globalDstRetiredThrough <= globalSrcAckedThrough
-    /\ \A g \in DstGroups : ~dstReclaimed[g] => dstRetiredThrough[g] <= globalSrcAckedThrough
-    /\ \A op \in (allCommittedIntents \ globalSrcResolved) : op > globalDstRetiredThrough
+    \A sp \in SrcParts :
+        /\ globalDstRetiredThrough[sp] <= globalSrcAckedThrough[sp]
+        /\ \A g \in DstGroups : ~dstReclaimed[g] => dstRetiredThrough[g][sp] <= globalSrcAckedThrough[sp]
+        /\ \A op \in (allCommittedIntents[sp] \ globalSrcResolved[sp]) :
+            /\ op > globalSrcAckedThrough[sp]
+            /\ op > globalDstRetiredThrough[sp]
 
-\* AbortPending never deletes/aborts an anchor after FirstAnchorMutation implicitly committed it.
+\* AbortPending never aborts an anchor after FirstAnchorMutation implicitly
+\* committed it (whether the anchor stays Committed or is reused for a newer op).
 NoAbortAfterImplicitCommit ==
     /\ ~abortedAfterCommit
-    /\ \A a \in everImplicitlyCommitted : srcAnchorState[srcOwner][a] = "Committed"
+    /\ \A sp \in SrcParts :
+        \A op \in everImplicitlyCommitted[sp] :
+            srcAnchorState[sp][srcOwner[sp]][opAnchor[sp][op]] # "Aborted"
 
 \* Anchor finality strictly matches Dst execution outcome:
-\*   - Committed anchors MUST have an Accepted outcome applied on Dst.
-\*   - Aborted anchors MUST NEVER have been applied on Dst.
+\*   - Committed anchors have at least one Accepted op applied on Dst.
+\*   - Aborted anchors have never had any op applied on Dst.
 AnchorOutcomeConsistency ==
-    \A a \in Anchors :
-        LET op == anchorOp[a]
-        IN /\ (srcAnchorState[srcOwner][a] = "Committed" =>
-                  /\ op > 0
-                  /\ op \in DOMAIN globalDstOutcomes
-                  /\ globalDstOutcomes[op] = "Accepted"
-                  /\ op \in dstAppliedOps)
-           /\ (srcAnchorState[srcOwner][a] = "Aborted" =>
-                  op \notin dstAppliedOps)
+    \A sp \in SrcParts :
+        LET s == srcOwner[sp]
+        IN \A a \in Anchors :
+            /\ (srcAnchorState[sp][s][a] = "Committed" =>
+                  \E op \in allCommittedIntents[sp] :
+                      /\ opAnchor[sp][op] = a
+                      /\ op \in DOMAIN globalDstOutcomes[sp]
+                      /\ globalDstOutcomes[sp][op] = "Accepted"
+                      /\ <<sp, op>> \in dstAppliedOps)
+            /\ (srcAnchorState[sp][s][a] = "Aborted" =>
+                  \A op \in allCommittedIntents[sp] :
+                      opAnchor[sp][op] = a => <<sp, op>> \notin dstAppliedOps)
 
-\* Monotonic PartitionSeq on both Src and Dst across failovers and live moves
-\* (never resets, never regresses, never skips).
+\* Monotonic PartitionSeq on both Src and Dst across failovers and live moves.
 MonotonicPartitionSeq ==
-    /\ (IF srcActive[srcOwner] THEN srcSeq[srcOwner] ELSE srcDestDurableSeq[srcOwner]) = globalSrcSeq
+    /\ \A sp \in SrcParts :
+        LET s == srcOwner[sp]
+        IN /\ (IF srcActive[sp][s] THEN srcSeq[sp][s] ELSE srcDestDurableSeq[sp][s]) = globalSrcSeq[sp]
+           /\ \A op \in allCommittedIntents[sp] : op <= globalSrcSeq[sp]
     /\ (IF dstActive[dstOwner] THEN dstSeq[dstOwner] ELSE dstDestDurableSeq[dstOwner]) = globalDstSeq
-    /\ \A op \in allCommittedIntents : op <= globalSrcSeq
 
-\* Every unresolved pending intent survives failover and Src migration.
+\* Every unresolved pending intent survives failover and Src migration, and
+\* keeps its matching PendingEnqueue guard intact on its anchor.
 NoLostPendingIntent ==
-    (allCommittedIntents \ globalSrcResolved) \subseteq DOMAIN srcPending[srcOwner]
+    \A sp \in SrcParts :
+        LET s == srcOwner[sp]
+            unresolved == allCommittedIntents[sp] \ globalSrcResolved[sp]
+        IN /\ unresolved \subseteq DOMAIN srcPending[sp][s]
+           /\ \A op \in unresolved :
+                LET a == srcPending[sp][s][op].anchor
+                IN /\ srcAnchorState[sp][s][a] = "PendingEnqueue"
+                   /\ srcAnchorOp[sp][s][a] = op
 
-\* Every durable Dst outcome > dstRetiredThrough survives failover and Dst migration.
+\* Every durable Dst outcome > dstRetiredThrough[dstOwner][sp] survives failover,
+\* Dst migration, and retirements from other source partitions.
 NoLostOutcomeBeforeRetire ==
-    \A op \in DOMAIN globalDstOutcomes :
-        op > globalDstRetiredThrough =>
-            /\ op \in DOMAIN dstOutcomes[dstOwner]
-            /\ dstOutcomes[dstOwner][op] = globalDstOutcomes[op]
+    \A sp \in SrcParts :
+        \A op \in DOMAIN globalDstOutcomes[sp] :
+            op > globalDstRetiredThrough[sp] =>
+                /\ op \in DOMAIN dstOutcomes[dstOwner][sp]
+                /\ dstOutcomes[dstOwner][sp][op] = globalDstOutcomes[sp][op]
 
-\* Sparse outcome table contains ONLY ops strictly > dstRetiredThrough
-\* (and Src sparse resolved set contains ONLY ops strictly > srcAckedThrough).
+\* Sparse outcome table contains only ops strictly > dstRetiredThrough[g][sp]
+\* (and Src sparse resolved set contains only ops strictly > srcAckedThrough[sp][g]).
 BoundedSparseOutcomes ==
-    /\ \A g \in DstGroups : \A op \in DOMAIN dstOutcomes[g] : op > dstRetiredThrough[g]
-    /\ \A g \in SrcGroups : \A op \in srcResolvedSparse[g] : op > srcAckedThrough[g]
+    /\ \A g \in DstGroups, sp \in SrcParts :
+        \A op \in DOMAIN dstOutcomes[g][sp] : op > dstRetiredThrough[g][sp]
+    /\ \A sp \in SrcParts, g \in SrcGroups :
+        \A op \in srcResolvedSparse[sp][g] : op > srcAckedThrough[sp][g]
 
 \* Migrating group serves nothing before OwnerActivated at its epoch.
 ServeAfterAckOnly ==
     /\ ~servedBeforeAck
-    /\ \A g \in SrcGroups :
-        SrcLocallyWritable(g) => (g = srcOwner /\ srcCpOwnerActivated /\ srcEpoch[g] = srcCpEpoch)
+    /\ \A sp \in SrcParts, g \in SrcGroups :
+        SrcLocallyWritable(sp, g) =>
+            (g = srcOwner[sp] /\ srcCpOwnerActivated[sp] /\ srcEpoch[sp][g] = srcCpEpoch[sp])
     /\ \A g \in DstGroups :
-        DstLocallyWritable(g) => (g = dstOwner /\ dstCpOwnerActivated /\ dstEpoch[g] = dstCpEpoch)
+        DstLocallyWritable(g) =>
+            (g = dstOwner /\ dstCpOwnerActivated /\ dstEpoch[g] = dstCpEpoch)
 
 -----------------------------------------------------------------------------
 (* Liveness Properties *)
@@ -1545,13 +1636,14 @@ ServeAfterAckOnly ==
 \* Every committed pending intent eventually resolves durably on Src and
 \* retires durably on Dst (pruning sparse outcomes).
 AllIntentsEventuallyResolveAndRetire ==
-    \A op \in 1..MaxSrcSeq :
-        [](op \in allCommittedIntents =>
-            <>(op \in globalSrcResolved /\ dstRetiredThrough[dstOwner] >= op))
+    \A sp \in SrcParts, op \in 1..MaxSrcSeq :
+        [](op \in allCommittedIntents[sp] =>
+            <>(op \in globalSrcResolved[sp] /\ dstRetiredThrough[dstOwner][sp] >= op))
 
 \* Every started Src or Dst migration eventually completes back to idle & writable.
 AllMigrationsEventuallyComplete ==
-    /\ [](srcMigPhase # "idle" => <>(srcMigPhase = "idle" /\ SrcPartitionWritable))
+    /\ \A sp \in SrcParts :
+        [](srcMigPhase[sp] # "idle" => <>(srcMigPhase[sp] = "idle" /\ SrcPartitionWritable(sp)))
     /\ [](dstMigPhase # "idle" => <>(dstMigPhase = "idle" /\ DstPartitionWritable))
 
 =============================================================================

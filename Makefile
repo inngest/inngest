@@ -191,6 +191,8 @@ statestore-tla: ## Model-check all positive statestore TLA+ specs with everystat
 		"ClusterPartitionMove.cfg:ClusterPartitionMove.tla" \
 		"ClusterPartitionMove_Liveness.cfg:ClusterPartitionMove.tla:-lncheck final" \
 		"OutboxOutcome.cfg:OutboxOutcome.tla" \
+		"OutboxOutcome_Ops3.cfg:OutboxOutcome.tla" \
+		"OutboxOutcome_MultiSource.cfg:OutboxOutcome.tla" \
 		"OutboxOutcome_ConcurrentMoves.cfg:OutboxOutcome.tla:-lncheck final" \
 		"OutboxOutcome_Liveness.cfg:OutboxOutcome.tla:-lncheck final" \
 		"IdemColocation.cfg:IdemColocation.tla" \
