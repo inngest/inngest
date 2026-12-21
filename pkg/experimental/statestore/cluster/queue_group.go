@@ -40,6 +40,7 @@ import (
 const (
 	defaultQueueGroupReclaimTimeout = 10 * time.Second
 	defaultQueueGroupOverlayBytes   = 64 << 20
+	defaultQueueColdScrubInterval   = 30 * time.Second
 	qGroupCkptMetaFileName          = "qgroup_ckpt.bin"
 	qGroupCkptMetaMagic             = uint32(0x5147434B) // "QGCK"
 	qGroupCkptMetaHeaderSize        = 4 + 8 + 8 + 8 + 4
@@ -106,19 +107,24 @@ type QueueGroupConfig struct {
 	ColdLogRemoveFS  func(partID partition.PartitionID) error
 
 	// Shared per-node/per-group resource pools and tuning knobs.
-	ArenaBudget          *queuev2.ElasticArenaBudget
-	ArenaMaxBytes        int64
-	ReadBufferPool       *coldlog.ReadBufferPool
-	ColdLogIOPool        *sys.IOPool
-	ColdLogSegmentSize   uint64
-	ColdLogFlushBytes    int
-	ColdLogDisableAdvise bool
+	ArenaBudget             *queuev2.ElasticArenaBudget
+	ArenaMaxBytes           int64
+	ReadBufferPool          *coldlog.ReadBufferPool
+	ColdLogIOPool           *sys.IOPool
+	ColdLogSharedFDCache    *coldlog.SharedFDCache
+	ColdLogSegmentSize      uint64
+	ColdLogFlushBytes       int
+	ColdLogDisableAdvise    bool
+	ColdLogScrubInterval    time.Duration
+	ColdLogScrubBudgetBytes int64
 
-	ColdStoreSpillPoolMaxBytes int64
-	ColdStoreSpillChunkBytes   int
-	ColdStoreDirectColdLeadMS  int64
-	ColdStoreMaxSegmentsPerSST int
-	ColdStoreMaxSSTDueSpanMS   int64
+	ColdStoreSpillPoolMaxBytes     int64
+	ColdStoreSpillPoolBudget       *atomic.Int64
+	ColdStoreSpillPoolNodeMaxBytes int64
+	ColdStoreSpillChunkBytes       int
+	ColdStoreDirectColdLeadMS      int64
+	ColdStoreMaxSegmentsPerSST     int
+	ColdStoreMaxSSTDueSpanMS       int64
 
 	HotHeadMaxItems         int
 	DirectColdLeadMS        int64
@@ -227,17 +233,26 @@ type queueGroupPartition struct {
 	coldPromoteHasCursor bool
 	coldPromoteCursorAt  int64
 	coldPromoteCursorQID uint64
+	rotateColdHasCursor  bool
+	rotateColdCursorAt   int64
+	rotateColdCursorQID  uint64
+	rotateHotNextStripe  uint32
 
 	// stagedKeysMu tracks ItemKeys and PointerKeys staged in deferred-apply
 	// envelopes (Enqueue, EnqueueBatch, and outbox OpKindEnqueue) so duplicate
 	// retries and provisional ClaimBatch on the same pointer see committed
 	// deferred enqueues without forcing flushes for unrelated pointers.
-	stagedKeysMu     sync.Mutex
-	stagedItemsByLSN stagedKeys[stagedItem]
-	stagedPtrsByLSN  stagedKeys[stagedPointer]
-	stagedItemKeys   map[stqueue.ItemKey]stagedItemKeyEntry
-	stagedPtrLSN     map[stqueue.PointerKey]pointerLSNs
-	maxStagedPtrLSN  atomic.Uint64
+	stagedKeysMu          sync.Mutex
+	stagedItemsByLSN      stagedKeys[stagedItem]
+	stagedPtrsByLSN       stagedKeys[stagedPointer]
+	stagedItemKeys        map[stqueue.ItemKey]stagedItemKeyEntry
+	stagedPtrLSN          map[stqueue.PointerKey]pointerLSNs
+	poppedAppliedLSN      uint64
+	stagedTruncGen        uint64
+	stagedClearGen        uint64
+	activeStagedTruncGens []uint64
+	stagedTruncHistory    []stagedTruncRecord
+	maxStagedPtrLSN       atomic.Uint64
 
 	// ckptFileMu is a pure leaf I/O mutex serializing writes to qgroup_ckpt.bin
 	// for this partition so concurrent Checkpoint() and ApplyPersisted() calls
@@ -258,11 +273,12 @@ type queueGroupPartition struct {
 	partWakeCh chan struct{}
 
 	// mu guards partition lifecycle, fencing, epoch, watermarks, and migration state.
-	// Lock hierarchy: QueueGroup.mu -> queueGroupPartition.mu.
+	// Lock hierarchy: QueueGroupMu -> QueueGroupPartMu.
 	// Never held across WAL I/O, Pebble I/O, or queuev2 calls.
-	mu sync.RWMutex
+	mu lockrank.RWMutex[lockrank.QueueGroupPartMu]
 
 	localEpoch       partition.OwnershipEpoch
+	epochControlLSN  uint64
 	active           bool
 	cpActivatedEpoch partition.OwnershipEpoch
 	reclaimFencing   bool
@@ -361,8 +377,7 @@ func (p *queueGroupPartition) lookupStagedItemKey(itemKey stqueue.ItemKey) (stag
 	return ent, ok
 }
 
-func (p *queueGroupPartition) recordStagedItemKey(itemKey stqueue.ItemKey, groupID [16]byte, lsn, resetGen uint64, mustWaitApply bool) {
-	p.stagedKeysMu.Lock()
+func (p *queueGroupPartition) recordStagedItemKeyLocked(itemKey stqueue.ItemKey, groupID [16]byte, lsn, resetGen uint64, mustWaitApply bool) {
 	if p.stagedItemKeys == nil {
 		p.stagedItemKeys = make(map[stqueue.ItemKey]stagedItemKeyEntry)
 	}
@@ -376,6 +391,11 @@ func (p *queueGroupPartition) recordStagedItemKey(itemKey stqueue.ItemKey, group
 	if p.stagedItemKeys[itemKey].lsn <= lsn {
 		p.stagedItemKeys[itemKey] = entry
 	}
+}
+
+func (p *queueGroupPartition) recordStagedItemKey(itemKey stqueue.ItemKey, groupID [16]byte, lsn, resetGen uint64, mustWaitApply bool) {
+	p.stagedKeysMu.Lock()
+	p.recordStagedItemKeyLocked(itemKey, groupID, lsn, resetGen, mustWaitApply)
 	p.stagedKeysMu.Unlock()
 }
 
@@ -388,8 +408,7 @@ type pointerLSNs struct {
 	latest, sequential uint64
 }
 
-func (p *queueGroupPartition) recordStagedPointerLSN(ptr stqueue.PointerKey, lsn uint64, sequential bool) {
-	p.stagedKeysMu.Lock()
+func (p *queueGroupPartition) recordStagedPointerLSNLocked(ptr stqueue.PointerKey, lsn uint64, sequential bool) {
 	if p.stagedPtrLSN == nil {
 		p.stagedPtrLSN = make(map[stqueue.PointerKey]pointerLSNs)
 	}
@@ -405,7 +424,160 @@ func (p *queueGroupPartition) recordStagedPointerLSN(ptr stqueue.PointerKey, lsn
 	if lsn > p.maxStagedPtrLSN.Load() {
 		p.maxStagedPtrLSN.Store(lsn)
 	}
+}
+
+func (p *queueGroupPartition) recordStagedPointerLSN(ptr stqueue.PointerKey, lsn uint64, sequential bool) {
+	p.stagedKeysMu.Lock()
+	p.recordStagedPointerLSNLocked(ptr, lsn, sequential)
 	p.stagedKeysMu.Unlock()
+}
+
+type stagedTruncRecord struct {
+	gen     uint64
+	keepLSN uint64
+}
+
+// beginStagedRecord captures stagedTruncGen while the caller is inside
+// onStaged (under shard.Runtime stageMu.RLock) and registers an active
+// publisher so truncations occurring before recordStaged* completes are
+// retained exactly without lossy overflow folding.
+func (p *queueGroupPartition) beginStagedRecord() uint64 {
+	p.stagedKeysMu.Lock()
+	gen := p.stagedTruncGen
+	p.activeStagedTruncGens = append(p.activeStagedTruncGens, gen)
+	p.stagedKeysMu.Unlock()
+	return gen
+}
+
+func (p *queueGroupPartition) endStagedRecordLocked(truncGen uint64) {
+	for i := len(p.activeStagedTruncGens) - 1; i >= 0; i-- {
+		if p.activeStagedTruncGens[i] == truncGen {
+			last := len(p.activeStagedTruncGens) - 1
+			p.activeStagedTruncGens[i] = p.activeStagedTruncGens[last]
+			p.activeStagedTruncGens = p.activeStagedTruncGens[:last]
+			break
+		}
+	}
+	p.pruneStagedTruncHistoryLocked()
+}
+
+func (p *queueGroupPartition) endStagedRecord(truncGen uint64) {
+	p.stagedKeysMu.Lock()
+	p.endStagedRecordLocked(truncGen)
+	p.stagedKeysMu.Unlock()
+}
+
+func (p *queueGroupPartition) pruneStagedTruncHistoryLocked() {
+	if len(p.activeStagedTruncGens) == 0 {
+		if len(p.stagedTruncHistory) > 0 {
+			p.stagedTruncHistory = p.stagedTruncHistory[:0]
+		}
+		return
+	}
+	minActive := p.activeStagedTruncGens[0]
+	for _, g := range p.activeStagedTruncGens[1:] {
+		if g < minActive {
+			minActive = g
+		}
+	}
+	drop := 0
+	for drop < len(p.stagedTruncHistory) && p.stagedTruncHistory[drop].gen <= minActive {
+		drop++
+	}
+	if drop > 0 {
+		n := copy(p.stagedTruncHistory, p.stagedTruncHistory[drop:])
+		p.stagedTruncHistory = p.stagedTruncHistory[:n]
+	}
+}
+
+func (p *queueGroupPartition) appendStagedTruncLocked(keepLSN uint64) {
+	if len(p.activeStagedTruncGens) == 0 {
+		if len(p.stagedTruncHistory) > 0 {
+			p.stagedTruncHistory = p.stagedTruncHistory[:0]
+		}
+		return
+	}
+	p.stagedTruncHistory = append(p.stagedTruncHistory, stagedTruncRecord{
+		gen:     p.stagedTruncGen,
+		keepLSN: keepLSN,
+	})
+	p.pruneStagedTruncHistoryLocked()
+}
+
+func (p *queueGroupPartition) lsnTruncatedSinceLocked(truncGen, lsn uint64) bool {
+	if truncGen < p.stagedClearGen {
+		return true
+	}
+	if p.stagedTruncGen == truncGen {
+		return false
+	}
+	for _, rec := range p.stagedTruncHistory {
+		if rec.gen > truncGen && rec.keepLSN < lsn {
+			return true
+		}
+	}
+	return false
+}
+
+// recordStagedEnqueueOps records all item keys and pointers for one deferred
+// enqueue envelope under a single stagedKeysMu hold outside g.stageOrderMu,
+// unregistering the publisher token obtained from beginStagedRecord.
+// If apply or truncate already passed lsn before stagedKeysMu was acquired,
+// the batch is skipped so stale entries never leak, while LSNs that survived a
+// partial Truncate(keepLSN >= lsn) are still recorded.
+func (p *queueGroupPartition) recordStagedEnqueueOps(ops []queuev2.WALOp, lsn, resetGen, truncGen uint64) {
+	p.stagedKeysMu.Lock()
+	defer func() {
+		p.endStagedRecordLocked(truncGen)
+		p.stagedKeysMu.Unlock()
+	}()
+	if p.lsnTruncatedSinceLocked(truncGen, lsn) || lsn <= p.poppedAppliedLSN {
+		return
+	}
+	for i := range ops {
+		op := &ops[i]
+		if op.Kind == queuev2.OpEnqueue {
+			p.recordStagedItemKeyLocked(op.ItemKey, op.GroupID, lsn, resetGen, false)
+			p.recordStagedPointerLSNLocked(op.Pointer, lsn, op.Sequential)
+		} else if op.Kind == queuev2.OpEnqueueBatch {
+			for j := range op.Items {
+				ch := &op.Items[j]
+				p.recordStagedItemKeyLocked(ch.ItemKey, ch.GroupID, lsn, resetGen, false)
+				p.recordStagedPointerLSNLocked(ch.Pointer, lsn, ch.Sequential)
+			}
+		}
+	}
+}
+
+func (p *queueGroupPartition) recordStagedPrimaryEnvelope(env partition.MutationEnvelope, lsn, resetGen, truncGen uint64) {
+	var items []queuev2.WALOp
+	queuev2.ForEachStagedEnqueue(env, func(op *queuev2.WALOp) {
+		items = append(items, queuev2.WALOp{
+			ItemKey:    op.ItemKey,
+			GroupID:    op.GroupID,
+			Pointer:    op.Pointer,
+			Sequential: op.Sequential,
+		})
+	})
+	if len(items) == 0 {
+		p.endStagedRecord(truncGen)
+		return
+	}
+	p.stagedKeysMu.Lock()
+	defer func() {
+		p.endStagedRecordLocked(truncGen)
+		p.stagedKeysMu.Unlock()
+	}()
+	if p.lsnTruncatedSinceLocked(truncGen, lsn) || lsn <= p.poppedAppliedLSN {
+		return
+	}
+	for i := range items {
+		op := &items[i]
+		p.recordStagedItemKeyLocked(op.ItemKey, op.GroupID, lsn, resetGen, true)
+		if op.Sequential {
+			p.recordStagedPointerLSNLocked(op.Pointer, lsn, true)
+		}
+	}
 }
 
 func (p *queueGroupPartition) pendingPointer(ptr stqueue.PointerKey, appliedLSN uint64) pointerLSNs {
@@ -454,6 +626,9 @@ func (q *stagedKeys[K]) compact() {
 
 func (p *queueGroupPartition) popStagedItemKeysThrough(appliedLSN uint64) {
 	p.stagedKeysMu.Lock()
+	if appliedLSN > p.poppedAppliedLSN {
+		p.poppedAppliedLSN = appliedLSN
+	}
 	// a later record can reuse the same key.  applying the older record
 	// must leave the later duplicate and claim checks in place.
 	for len(p.stagedItemsByLSN) > 0 && p.stagedItemsByLSN[0].lsn <= appliedLSN {
@@ -490,6 +665,11 @@ func (p *queueGroupPartition) popStagedItemKeysThrough(appliedLSN uint64) {
 
 func (p *queueGroupPartition) truncateStagedItemKeysAfter(keepLSN uint64) {
 	p.stagedKeysMu.Lock()
+	p.stagedTruncGen++
+	p.appendStagedTruncLocked(keepLSN)
+	if p.poppedAppliedLSN > keepLSN {
+		p.poppedAppliedLSN = keepLSN
+	}
 	p.stagedItemsByLSN.truncateAfter(keepLSN)
 	p.stagedPtrsByLSN.truncateAfter(keepLSN)
 	// the truncated record can shadow an older unapplied record.
@@ -533,6 +713,10 @@ func (p *queueGroupPartition) truncateStagedItemKeysAfter(keepLSN uint64) {
 
 func (p *queueGroupPartition) clearStagedItemKeys() {
 	p.stagedKeysMu.Lock()
+	p.stagedTruncGen++
+	p.stagedClearGen = p.stagedTruncGen
+	p.stagedTruncHistory = p.stagedTruncHistory[:0]
+	p.poppedAppliedLSN = 0
 	p.stagedItemsByLSN = nil
 	p.stagedPtrsByLSN = nil
 	p.stagedItemKeys = nil
@@ -639,7 +823,11 @@ func (p *queueGroupPartition) syncQv2SeqLocked() error {
 	}
 	p.mu.RLock()
 	target := p.lastStagedPartSeq
+	floor := p.qv2SeqFloor
 	p.mu.RUnlock()
+	if target <= floor {
+		return nil
+	}
 	p.qv2.AdvanceSeqFloor(target)
 	p.mu.Lock()
 	if target > p.qv2SeqFloor {
@@ -732,6 +920,12 @@ type QueueGroup struct {
 	nonceFlightMu sync.Mutex
 	nonceFlight   map[queueengine.ClaimWorkNonceKey]chan struct{}
 
+	// rotateProbeTrigger dispatches async rotating overflow probes when ReadyHub
+	// is saturated; rotateProbeCursor rotates partition scan order across ticks.
+	rotateProbeTrigger atomic.Pointer[func(nowMS, lookaheadMS int64)]
+	rotateProbeCursor  atomic.Uint64
+	rotateProbesTotal  atomic.Uint64
+
 	// syncHubMu serializes SyncReadyHub passes; readyNotifyGen bumps on live
 	// OnPointerReady notifications so SyncReadyHub never drops concurrent enqueues.
 	syncHubMu         sync.Mutex
@@ -752,7 +946,7 @@ type QueueGroup struct {
 
 	// mu guards partitions, reclaimedBelow, cpActivatedEpochs, cpKnownEpochs, and partOpLocks.
 	// Never held across QueueCommit, Pebble, coldlog, or WAL I/O.
-	mu                sync.RWMutex
+	mu                lockrank.RWMutex[lockrank.QueueGroupMu]
 	partitions        map[partition.PartitionID]*queueGroupPartition
 	reclaimedBelow    map[partition.PartitionID]partition.OwnershipEpoch
 	cpActivatedEpochs map[partition.PartitionID]partition.OwnershipEpoch
@@ -762,17 +956,17 @@ type QueueGroup struct {
 
 	// stageOrderMu serializes primary rt.Stage + enqueueApplyEntry across
 	// sibling partitions so applyQueue stays in strict ascending GroupLSN order.
-	// Lock order: QueueGroupStageOrder (19) -> RuntimeStage (24).
+	// Lock order: QueueGroupStageOrder -> RuntimeStage.
 	stageOrderMu lockrank.Mutex[lockrank.QueueGroupStageOrder]
 
 	// controlApplyMu serializes applyCommittedControlUpTo so concurrent
 	// AdvanceCommit (under RuntimeStage) and Apply (under RuntimeApply) callers
 	// execute in-memory control transitions in strict ascending GroupLSN order.
-	// Lock order: RuntimeApply (3) / RuntimeStage (24) -> QueueGroupControlApply (26) -> applyQMu -> mu -> p.mu.
+	// Lock order: RuntimeApply / RuntimeStage -> QueueGroupControlApply -> QueueGroupApplyQ -> QueueGroupMu -> QueueGroupPartMu.
 	controlApplyMu lockrank.Mutex[lockrank.QueueGroupControlApply]
 
 	// applyQMu guards applyQueue, applyQueueBytes, pendingApplyByPart, and lastStagedLSN.
-	applyQMu           sync.Mutex
+	applyQMu           lockrank.Mutex[lockrank.QueueGroupApplyQ]
 	applyQueue         []queueGroupApplyEntry
 	applyQueueBytes    int64
 	pendingApplyByPart map[partition.PartitionID]int
@@ -781,12 +975,19 @@ type QueueGroup struct {
 	appliedGroupLSN    atomic.Uint64
 	committedLSN       atomic.Uint64
 	persistedCommitLSN atomic.Uint64
+	stagingInFlightLSN atomic.Uint64
+
+	// applyNotifyMu guards applyNotifyCh, closed and replaced whenever
+	// appliedGroupLSN advances or apply state changes so waitApplied and
+	// FlushPendingUpToContext wake immediately without blocking on Runtime.applyCond.
+	applyNotifyMu sync.Mutex
+	applyNotifyCh chan struct{}
 
 	// Group-level catchup snapshot state.
 	snap qGroupSnapState
 
 	// Per-partition live migration session state.
-	partMigMu         sync.Mutex
+	partMigMu         lockrank.Mutex[lockrank.QueueGroupPartMig]
 	snapIDSalt        uint64
 	nextPartSnapID    uint64
 	partSnapReads     map[uint64]*qPartSnapReadSession
@@ -815,6 +1016,59 @@ type QueueGroup struct {
 	transferReads      coldlog.ReadCounter
 	coldHalted         atomic.Bool
 	coldHaltErr        atomic.Pointer[string]
+
+	// Slow-tick budgeted coldlog segment scrubbing state.
+	scrubPartCursor  atomic.Uint64
+	lastScrubMono    atomic.Int64
+	scrubInterval    time.Duration
+	scrubBudgetBytes int64
+
+	// Lightweight atomic stage-timing diagnostics for primary staging paths.
+	stageMuWaitNS      atomic.Uint64
+	stageMuHoldNS      atomic.Uint64
+	prevalidateNS      atomic.Uint64
+	stageOrderMuWaitNS atomic.Uint64
+	stageWALNS         atomic.Uint64
+	stageOpsCount      atomic.Uint64
+}
+
+// QueueGroupStageTiming summarizes cumulative stage-path timing counters in
+// nanoseconds for diagnosing staging lock contention.
+type QueueGroupStageTiming struct {
+	StageMuWaitNS      uint64
+	StageMuHoldNS      uint64
+	PrevalidateNS      uint64
+	StageOrderMuWaitNS uint64
+	StageWALNS         uint64
+	StageOpsCount      uint64
+}
+
+// StageTimingSnapshot returns the cumulative stage-timing counters on this group.
+func (g *QueueGroup) StageTimingSnapshot() QueueGroupStageTiming {
+	if g == nil {
+		return QueueGroupStageTiming{}
+	}
+	return QueueGroupStageTiming{
+		StageMuWaitNS:      g.stageMuWaitNS.Load(),
+		StageMuHoldNS:      g.stageMuHoldNS.Load(),
+		PrevalidateNS:      g.prevalidateNS.Load(),
+		StageOrderMuWaitNS: g.stageOrderMuWaitNS.Load(),
+		StageWALNS:         g.stageWALNS.Load(),
+		StageOpsCount:      g.stageOpsCount.Load(),
+	}
+}
+
+// ResetStageTiming zeros the stage-timing diagnostic counters.
+func (g *QueueGroup) ResetStageTiming() {
+	if g == nil {
+		return
+	}
+	g.stageMuWaitNS.Store(0)
+	g.stageMuHoldNS.Store(0)
+	g.prevalidateNS.Store(0)
+	g.stageOrderMuWaitNS.Store(0)
+	g.stageWALNS.Store(0)
+	g.stageOpsCount.Store(0)
 }
 
 var (
@@ -909,6 +1163,15 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		close(primaryCh)
 	}
 
+	scrubInterval := cfg.ColdLogScrubInterval
+	if scrubInterval == 0 {
+		scrubInterval = defaultQueueColdScrubInterval
+	}
+	scrubBudget := cfg.ColdLogScrubBudgetBytes
+	if scrubBudget <= 0 {
+		scrubBudget = coldlog.DefaultScrubBudgetBytes
+	}
+
 	g := &QueueGroup{
 		cfg:                cfg,
 		groupID:            cfg.GroupID,
@@ -940,7 +1203,10 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		knownColdLogParts:  make(map[partition.PartitionID]struct{}),
 		pendingApplyByPart: make(map[partition.PartitionID]int),
 		snapIDSalt:         nextKVGroupSnapIDSalt(),
+		scrubInterval:      scrubInterval,
+		scrubBudgetBytes:   scrubBudget,
 	}
+	g.lastScrubMono.Store(int64(clk.MonoNow()))
 	g.role.Store(uint32(initRole))
 	if cfg.DeferEngineApply {
 		g.maxOverlayBytes.Store(overlayLimit)
@@ -1258,18 +1524,20 @@ func (g *QueueGroup) HasLeaderWork() bool {
 	if g.HasPendingApply() {
 		return true
 	}
-	for _, p := range g.sortedPartitionsSnapshot() {
+	g.mu.RLock()
+	for _, p := range g.partitions {
 		if p.retired.Load() || p.qv2 == nil {
 			continue
 		}
 		if _, active := p.activePrimaryEpoch(); !active {
 			continue
 		}
-		st := p.qv2.QueueStats()
-		if st.BacklogSize > 0 || st.InProgCount > 0 || st.ParkedPointerCount > 0 || st.ColdItemCount > 0 {
+		if p.qv2.HasLeaderWork() {
+			g.mu.RUnlock()
 			return true
 		}
 	}
+	g.mu.RUnlock()
 	return false
 }
 
@@ -1278,7 +1546,10 @@ func (g *QueueGroup) HasLeaderWork() bool {
 // expired migration sessions awaiting the 1s queue maintenance pass.
 // Checkpoint and WAL reclaim readiness are tracked separately via reclaimDirty.
 func (g *QueueGroup) HasMaintenanceWork() bool {
-	if g == nil || g.rt == nil || g.rt.Closed() || g.rt.UnhealthyError() != nil {
+	if g == nil || g.rt == nil || g.rt.Closed() {
+		return false
+	}
+	if uerr := g.rt.UnhealthyError(); uerr != nil && !isRecoverableSpacePressureErr(uerr) {
 		return false
 	}
 	if g.hasExpiredMigrationSessions() {
@@ -1417,12 +1688,58 @@ type QueueGroupV2Metrics struct {
 	ColdTransferReadsTotal       uint64
 	ColdTransferReadBytesTotal   uint64
 	ArenaLiveBytes               int64
+	ColdSegmentMissingTotal      uint64
+	ReadyHubOverflowed           bool
+	ReadyHubRotateProbesTotal    uint64
+}
+
+// QueueGroupV2PartitionCounters holds monotonic per-partition counters so
+// metrics scrapers can compute deltas per PartitionID without spiking when a
+// partition moves out of a QueueGroup.
+type QueueGroupV2PartitionCounters struct {
+	ColdLogRecycledTotal     uint64
+	ColdLogRelocatedTotal    uint64
+	SSTIngestsTotal          uint64
+	SSTWriteStallsTotal      uint64
+	FollowerColdPayloadReads uint64
+	FollowerExactIndexProbes uint64
+	ColdSegmentMissingTotal  uint64
+}
+
+// SetRotateProbeTrigger installs an async callback invoked when ReadyHub is
+// saturated and a claim triggers a rotating overflow probe.
+func (g *QueueGroup) SetRotateProbeTrigger(fn func(nowMS, lookaheadMS int64)) {
+	if g == nil {
+		return
+	}
+	if fn == nil {
+		g.rotateProbeTrigger.Store(nil)
+		return
+	}
+	g.rotateProbeTrigger.Store(&fn)
+}
+
+func (g *QueueGroup) triggerRotateProbe(nowMS, lookaheadMS int64) bool {
+	if g == nil {
+		return false
+	}
+	p := g.rotateProbeTrigger.Load()
+	if p == nil || *p == nil {
+		return false
+	}
+	(*p)(nowMS, lookaheadMS)
+	return true
 }
 
 // observeColdErr latches coldlog.ErrColdHalted onto this QueueGroup and marks
 // the shard.Runtime unhealthy so the controller can fail over the replica.
+// Recoverable disk-space pressure errors (coldlog.ErrNoSpace, ENOSPC, EDQUOT)
+// never latch coldHalted or fatal unhealthy state so GC can keep recycling.
 func (g *QueueGroup) observeColdErr(err error) error {
 	if err == nil || g == nil {
+		return err
+	}
+	if errors.Is(err, coldlog.ErrNoSpace) || isRecoverableSpacePressureErr(err) {
 		return err
 	}
 	if errors.Is(err, coldlog.ErrColdHalted) {
@@ -1506,6 +1823,10 @@ func (g *QueueGroup) V2MetricsSnapshot() QueueGroupV2Metrics {
 		ColdRelocationReadBytesTotal: g.relocationReads.Bytes.Load(),
 		ColdTransferReadsTotal:       g.transferReads.Calls.Load(),
 		ColdTransferReadBytesTotal:   g.transferReads.Bytes.Load(),
+		ReadyHubRotateProbesTotal:    g.rotateProbesTotal.Load(),
+	}
+	if g.readyHub != nil {
+		out.ReadyHubOverflowed = g.readyHub.IsOverflowed()
 	}
 	if msg := g.coldHaltErr.Load(); msg != nil {
 		out.ColdLogHaltErr = *msg
@@ -1540,6 +1861,7 @@ func (g *QueueGroup) V2MetricsSnapshot() QueueGroupV2Metrics {
 		if p.qv2 != nil {
 			out.FollowerColdPayloadReads += p.qv2.FollowerColdPayloadReads()
 			out.FollowerExactIndexProbes += p.qv2.FollowerExactIndexProbes()
+			out.ColdSegmentMissingTotal += p.qv2.ColdSegmentMissingCount()
 			if ar := p.qv2.Arena(); ar != nil {
 				out.ArenaLiveBytes += ar.Stats().LiveBytes
 			}
@@ -1548,9 +1870,41 @@ func (g *QueueGroup) V2MetricsSnapshot() QueueGroupV2Metrics {
 	return out
 }
 
+// V2PartitionCountersSnapshot returns monotonic per-partition counters keyed by
+// PartitionID across all live (non-retired) partitions in this QueueGroup.
+func (g *QueueGroup) V2PartitionCountersSnapshot() map[partition.PartitionID]QueueGroupV2PartitionCounters {
+	if g == nil {
+		return nil
+	}
+	parts := g.sortedPartitionsSnapshot()
+	out := make(map[partition.PartitionID]QueueGroupV2PartitionCounters, len(parts))
+	for _, p := range parts {
+		if p.retired.Load() {
+			continue
+		}
+		var c QueueGroupV2PartitionCounters
+		if p.coldStore != nil {
+			ds := p.coldStore.DiskStats()
+			c.ColdLogRecycledTotal = ds.RecycledTotal
+			c.ColdLogRelocatedTotal = ds.RelocatedTotal
+			cs := p.coldStore.Stats()
+			c.SSTIngestsTotal = cs.SSTIngests
+			c.SSTWriteStallsTotal = cs.WriteStalls
+		}
+		if p.qv2 != nil {
+			c.FollowerColdPayloadReads = p.qv2.FollowerColdPayloadReads()
+			c.FollowerExactIndexProbes = p.qv2.FollowerExactIndexProbes()
+			c.ColdSegmentMissingTotal = p.qv2.ColdSegmentMissingCount()
+		}
+		out[p.partID] = c
+	}
+	return out
+}
+
 // RunColdGC runs one online coldlog garbage-collection and compaction tick
 // across all non-frozen, non-reclaimed partitions on this replica (both
-// primaries and followers).
+// primaries and followers). Pebble flushes required before physical segment
+// recycling are coalesced into a single shared DB flush per group tick.
 func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (coldstore.MaintenanceGCStats, error) {
 	if g == nil || g.rt == nil || g.rt.Closed() {
 		return coldstore.MaintenanceGCStats{}, engine.ErrEngineClosed
@@ -1562,7 +1916,17 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 		total    coldstore.MaintenanceGCStats
 		firstErr error
 	)
+	recordErr := func(e error) {
+		if e == nil || errors.Is(e, coldstore.ErrClosed) || errors.Is(e, coldlog.ErrClosed) || errors.Is(e, pebblepool.ErrPartitionFrozen) {
+			return
+		}
+		g.observeColdErr(e)
+		if firstErr == nil {
+			firstErr = e
+		}
+	}
 	err := g.rt.WithEngine(func(shard.Engine) error {
+		var needFinalize []*queueGroupPartition
 		for _, p := range g.sortedPartitionsSnapshot() {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -1596,8 +1960,9 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 				st, gerr = p.coldStore.RunMaintenanceGC(ctx, coldstore.MaintenanceGCConfig{
 					SealIdleAge:     sealIdleAge,
 					RelocateIdleAge: 10 * time.Second,
+					DeferFlush:      true,
 				})
-				if gerr != nil || st.SealedByAge > 0 || st.RecycledSegments > 0 || st.RelocatedSegments > 0 {
+				if gerr != nil || st.SealedByAge > 0 || st.RecycledSegments > 0 || st.RelocatedSegments > 0 || st.NeedsFlush {
 					p.coldGCDirty.Store(true)
 				}
 			}()
@@ -1606,10 +1971,219 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 			total.RelocatedSegments += st.RelocatedSegments
 			total.RelocatedLiveBytes += st.RelocatedLiveBytes
 			total.FreedBytes += st.FreedBytes
-			if gerr != nil && !errors.Is(gerr, coldstore.ErrClosed) && !errors.Is(gerr, coldlog.ErrClosed) {
-				g.observeColdErr(gerr)
+			if st.NeedsFlush && !p.retired.Load() {
+				needFinalize = append(needFinalize, p)
+			}
+			recordErr(gerr)
+		}
+
+		if len(needFinalize) == 0 || ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		// Phase 2: coalesce dirty-apply flush cuts across all partitions that
+		// queued deferred recycles into a single shared DB flush.
+		type flushCut struct {
+			p   *queueGroupPartition
+			tok coldstore.ExternalFlushToken
+		}
+		cuts := make([]flushCut, 0, len(needFinalize))
+		readyParts := make([]*queueGroupPartition, 0, len(needFinalize))
+		cutsEnded := false
+		defer func() {
+			if !cutsEnded {
+				abortErr := errors.New("cluster: coalesced cold GC flush aborted")
+				for _, c := range cuts {
+					c.p.coldStore.EndExternalFlush(c.tok, abortErr)
+				}
+			}
+		}()
+
+		for _, p := range needFinalize {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if p.retired.Load() || p.coldStore == nil {
+				continue
+			}
+			p.mu.RLock()
+			skip := p.reclaimed || p.frozen || p.freezeFencing
+			p.mu.RUnlock()
+			if skip {
+				continue
+			}
+			tok, berr := p.coldStore.BeginExternalFlush(ctx)
+			if berr != nil {
+				recordErr(berr)
+				continue
+			}
+			cuts = append(cuts, flushCut{p: p, tok: tok})
+			readyParts = append(readyParts, p)
+		}
+
+		var flushErr error
+		if len(cuts) > 0 {
+			if g.pebbleDB != nil {
+				flushErr = g.pebbleDB.FlushContext(ctx)
+			} else if g.memDB != nil {
+				flushErr = g.memDB.FlushContext(ctx)
+			}
+		}
+		cutsEnded = true
+		for _, c := range cuts {
+			c.p.coldStore.EndExternalFlush(c.tok, flushErr)
+		}
+		if flushErr != nil {
+			recordErr(flushErr)
+			return nil
+		}
+
+		// Phase 3: physically unlink deferred recycled segments now that the
+		// single coalesced DB flush has made all index deletes durable.
+		for _, p := range readyParts {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if p.retired.Load() || p.coldStore == nil {
+				continue
+			}
+			var (
+				finSt coldstore.MaintenanceGCStats
+				ferr  error
+			)
+			func() {
+				p.gcMu.Lock()
+				defer p.gcMu.Unlock()
+				if p.retired.Load() || p.coldStore == nil {
+					return
+				}
+				p.mu.RLock()
+				skipLocked := p.reclaimed || p.frozen || p.freezeFencing
+				p.mu.RUnlock()
+				if skipLocked {
+					return
+				}
+				finSt, ferr = p.coldStore.FinalizeRecycledSegments(ctx)
+				if ferr != nil || finSt.RecycledSegments > 0 || finSt.NeedsFlush {
+					p.coldGCDirty.Store(true)
+				}
+			}()
+			total.RecycledSegments += finSt.RecycledSegments
+			total.FreedBytes += finSt.FreedBytes
+			if finSt.NeedsFlush {
+				total.NeedsFlush = true
+			}
+			recordErr(ferr)
+		}
+		return nil
+	})
+	if err != nil {
+		return total, mapQueueGroupErr(g.observeColdErr(err))
+	}
+	return total, firstErr
+}
+
+// HasSealedColdSegments reports whether any live partition in this QueueGroup
+// currently has at least one sealed coldlog segment eligible for scrubbing.
+func (g *QueueGroup) HasSealedColdSegments() bool {
+	if g == nil || g.rt == nil || g.rt.Closed() || g.scrubInterval < 0 {
+		return false
+	}
+	for _, p := range g.sortedPartitionsSnapshot() {
+		if p.retired.Load() || p.coldLog == nil {
+			continue
+		}
+		p.mu.RLock()
+		skip := p.reclaimed || p.frozen || p.freezeFencing
+		p.mu.RUnlock()
+		if skip {
+			continue
+		}
+		for _, seg := range p.coldLog.ListSegments() {
+			if seg.Sealed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// MaybeScrubColdSegments runs one budgeted background coldlog segment scrub
+// pass when the configured scrub interval has elapsed since the previous pass.
+func (g *QueueGroup) MaybeScrubColdSegments(ctx context.Context) (coldlog.ScrubResult, error) {
+	if g == nil || g.rt == nil || g.rt.Closed() || g.scrubInterval < 0 {
+		return coldlog.ScrubResult{}, nil
+	}
+	now := int64(g.clock.MonoNow())
+	last := g.lastScrubMono.Load()
+	if now-last < int64(g.scrubInterval) {
+		return coldlog.ScrubResult{}, nil
+	}
+	if !g.lastScrubMono.CompareAndSwap(last, now) {
+		return coldlog.ScrubResult{}, nil
+	}
+	return g.ScrubColdSegments(ctx, g.scrubBudgetBytes)
+}
+
+// ScrubColdSegments incrementally CRC-verifies sealed coldlog segments across
+// mounted partitions within budgetBytes, advancing round-robin across ticks and
+// observing any corruption error through observeColdErr.
+func (g *QueueGroup) ScrubColdSegments(ctx context.Context, budgetBytes int64) (coldlog.ScrubResult, error) {
+	if g == nil || g.rt == nil || g.rt.Closed() {
+		return coldlog.ScrubResult{}, engine.ErrEngineClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if budgetBytes <= 0 {
+		budgetBytes = coldlog.DefaultScrubBudgetBytes
+	}
+	var (
+		total    coldlog.ScrubResult
+		firstErr error
+	)
+	err := g.rt.WithEngine(func(shard.Engine) error {
+		parts := g.sortedPartitionsSnapshot()
+		if len(parts) == 0 {
+			return nil
+		}
+		start := int(g.scrubPartCursor.Add(1)-1) % len(parts)
+		remaining := budgetBytes
+		for i := range len(parts) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if remaining <= 0 {
+				break
+			}
+			p := parts[(start+i)%len(parts)]
+			if p.retired.Load() || p.coldLog == nil {
+				continue
+			}
+			p.mu.RLock()
+			skip := p.reclaimed || p.frozen || p.freezeFencing
+			p.mu.RUnlock()
+			if skip {
+				continue
+			}
+			res, serr := p.coldLog.ScrubNextSegment(ctx, remaining)
+			if res.BytesRead > 0 || res.RecordsVerified > 0 || res.SegmentCompleted || res.Corrupt {
+				total.SegmentID = res.SegmentID
+				total.BytesRead += res.BytesRead
+				total.RecordsVerified += res.RecordsVerified
+				total.Offset = res.Offset
+				total.SegmentCompleted = total.SegmentCompleted || res.SegmentCompleted
+				total.Corrupt = total.Corrupt || res.Corrupt
+				remaining -= res.BytesRead
+			}
+			if serr != nil && !errors.Is(serr, coldlog.ErrClosed) {
+				g.observeColdErr(serr)
 				if firstErr == nil {
-					firstErr = gerr
+					firstErr = serr
+					total.Err = serr
+				}
+				if errors.Is(serr, coldlog.ErrColdHalted) || errors.Is(serr, coldlog.ErrCorruptSegment) {
+					break
 				}
 			}
 		}
@@ -1895,14 +2469,19 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 		}
 		if frozen || p.poolMeta().State == pebblepool.StateFrozen {
 			// FreezePartition already durably checkpointed p.qv2 before entering
-			// StateFrozen. When p.qv2 pins no WAL records, still record the sidecar
-			// and clear minUncheckpointedGroupLSN after flushDBContext so frozen
-			// partitions never wedge WALReclaimFloor().
+			// StateFrozen. When p.qv2 pins no WAL records, record the durable
+			// CheckpointSeq (never ahead of queue_v2_checkpoint.bin) and clear
+			// minUncheckpointedGroupLSN after flushDBContext.
 			if p.qv2.WALReclaimFloor() == 0 {
-				ckptSeq := max(p.qv2.CheckpointSeq(), partAppliedSeq)
+				ckptSeq := p.qv2.CheckpointSeq()
 				ckptLSN := partAppliedLSN
 				if ckptLSN == 0 && lsn > 0 {
 					ckptLSN = lsn
+				}
+				if ckptSeq < partAppliedSeq {
+					if qv2WAL := p.qv2.Stats().CheckpointSeq; qv2WAL == 0 && partAppliedSeq > 0 {
+						ckptLSN = 0
+					}
 				}
 				recs = append(recs, ckptRecord{
 					p:             p,
@@ -1921,7 +2500,7 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 			}
 			if errors.Is(err, pebblepool.ErrPartitionFrozen) {
 				if p.qv2.WALReclaimFloor() == 0 {
-					ckptSeq := max(p.qv2.CheckpointSeq(), partAppliedSeq)
+					ckptSeq := p.qv2.CheckpointSeq()
 					ckptLSN := partAppliedLSN
 					if ckptLSN == 0 && lsn > 0 {
 						ckptLSN = lsn
@@ -1938,10 +2517,13 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 			}
 			return 0, g.observeColdErr(err)
 		}
-		ckptSeq := max(info.CheckpointSeq, partAppliedSeq)
+		ckptSeq := info.CheckpointSeq
 		ckptLSN := partAppliedLSN
 		if ckptLSN == 0 && lsn > 0 {
 			ckptLSN = lsn
+		}
+		if ckptSeq < partAppliedSeq {
+			ckptLSN = min(ckptLSN, info.CheckpointWALSeq)
 		}
 		recs = append(recs, ckptRecord{
 			p:             p,
@@ -2142,6 +2724,21 @@ func (g *QueueGroup) PartitionForAccess(
 	reqEpoch partition.OwnershipEpoch,
 	isWrite bool,
 ) (*queueGroupPartition, qPartReadToken, error) {
+	return g.partitionForAccessContext(context.Background(), partID, reqEpoch, isWrite)
+}
+
+func (g *QueueGroup) partitionForAccessContext(
+	ctx context.Context,
+	partID partition.PartitionID,
+	reqEpoch partition.OwnershipEpoch,
+	isWrite bool,
+) (*queueGroupPartition, qPartReadToken, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, qPartReadToken{}, contextCauseOrErr(ctx)
+	}
 	if !partID.Valid() {
 		return nil, qPartReadToken{}, ErrPartNotFound
 	}
@@ -2152,30 +2749,46 @@ func (g *QueueGroup) PartitionForAccess(
 		}
 		return nil, qPartReadToken{}, ErrPartNotFound
 	}
-	part.mu.RLock()
-	defer part.mu.RUnlock()
-
-	if part.reclaimed || part.reclaimFencing {
-		return nil, qPartReadToken{}, ErrPartReclaimed
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, qPartReadToken{}, contextCauseOrErr(ctx)
+		}
+		part.mu.RLock()
+		if part.reclaimed || part.reclaimFencing {
+			part.mu.RUnlock()
+			return nil, qPartReadToken{}, ErrPartReclaimed
+		}
+		if part.freezeFencing || part.frozen {
+			part.mu.RUnlock()
+			return nil, qPartReadToken{}, ErrPartFrozen
+		}
+		if !part.active || !part.localEpoch.Valid() {
+			part.mu.RUnlock()
+			return nil, qPartReadToken{}, ErrPartFutureEpoch
+		}
+		if err := mapPartEpochErr(partition.ValidateOwner(reqEpoch, part.localEpoch)); err != nil {
+			part.mu.RUnlock()
+			return nil, qPartReadToken{}, err
+		}
+		if part.cpActivatedEpoch < part.localEpoch {
+			part.mu.RUnlock()
+			return nil, qPartReadToken{}, ErrPartFutureEpoch
+		}
+		engineBehind := part.qv2 != nil && part.qv2.OwnershipEpoch() < part.localEpoch
+		tok := qPartReadToken{
+			epoch:    part.localEpoch,
+			stateGen: part.stateGen.Load(),
+		}
+		part.mu.RUnlock()
+		if engineBehind && g.Role() == queuev2.RolePrimary && !g.rt.Fenced() && !g.rt.Wiping() {
+			if err := g.ensureEngineEpochReady(ctx, part); err != nil {
+				return nil, qPartReadToken{}, err
+			}
+			continue
+		}
+		_ = isWrite
+		return part, tok, nil
 	}
-	if part.freezeFencing || part.frozen {
-		return nil, qPartReadToken{}, ErrPartFrozen
-	}
-	if !part.active || !part.localEpoch.Valid() {
-		return nil, qPartReadToken{}, ErrPartFutureEpoch
-	}
-	if err := mapPartEpochErr(partition.ValidateOwner(reqEpoch, part.localEpoch)); err != nil {
-		return nil, qPartReadToken{}, err
-	}
-	if part.cpActivatedEpoch < part.localEpoch {
-		return nil, qPartReadToken{}, ErrPartFutureEpoch
-	}
-	tok := qPartReadToken{
-		epoch:    part.localEpoch,
-		stateGen: part.stateGen.Load(),
-	}
-	_ = isWrite
-	return part, tok, nil
 }
 
 // SyncPartitionsFromTable synchronizes hosted queue partitions and monotonic
@@ -2385,6 +2998,7 @@ func (g *QueueGroup) coldLogConfigFor(partID partition.PartitionID, epoch partit
 		Clock:              g.clock,
 		IOPool:             g.cfg.ColdLogIOPool,
 		ReadPool:           g.readPool,
+		SharedFDCache:      g.cfg.ColdLogSharedFDCache,
 		PartitionID:        uint32(partID),
 		Epoch:              uint64(epoch),
 		SegmentTargetBytes: g.cfg.ColdLogSegmentSize,
@@ -2455,17 +3069,19 @@ func (g *QueueGroup) buildPartitionEngines(
 	csCfg := coldstore.Config{
 		// maintenance flushes each replica outside the queue commit lock.
 		// the hard entry limit still forces a flush if maintenance falls behind.
-		DeferAutoSSTFlush: true,
-		ColdLog:           cl,
-		Index:             coldIdx,
-		Pebble:            ph,
-		Mem:               mh,
-		Clock:             g.clock,
-		SpillPoolMaxBytes: g.cfg.ColdStoreSpillPoolMaxBytes,
-		SpillChunkBytes:   g.cfg.ColdStoreSpillChunkBytes,
-		DirectColdLeadMS:  g.cfg.ColdStoreDirectColdLeadMS,
-		MaxSegmentsPerSST: g.cfg.ColdStoreMaxSegmentsPerSST,
-		MaxSSTDueSpanMS:   g.cfg.ColdStoreMaxSSTDueSpanMS,
+		DeferAutoSSTFlush:     true,
+		ColdLog:               cl,
+		Index:                 coldIdx,
+		Pebble:                ph,
+		Mem:                   mh,
+		Clock:                 g.clock,
+		SpillPoolMaxBytes:     g.cfg.ColdStoreSpillPoolMaxBytes,
+		SpillPoolBudget:       g.cfg.ColdStoreSpillPoolBudget,
+		SpillPoolNodeMaxBytes: g.cfg.ColdStoreSpillPoolNodeMaxBytes,
+		SpillChunkBytes:       g.cfg.ColdStoreSpillChunkBytes,
+		DirectColdLeadMS:      g.cfg.ColdStoreDirectColdLeadMS,
+		MaxSegmentsPerSST:     g.cfg.ColdStoreMaxSegmentsPerSST,
+		MaxSSTDueSpanMS:       g.cfg.ColdStoreMaxSSTDueSpanMS,
 	}
 	cs, err := coldstore.Open(csCfg)
 	if err != nil {
@@ -2855,7 +3471,7 @@ func (g *QueueGroup) reopenAllPartitionsFromDB(
 				part.ckptGroupLSN = ent.Meta.AppliedGroupLSN
 			}
 		}
-		if ent.Meta.AppliedGroupLSN > groupLSN && durCkptSeq >= metaSeq {
+		if len(entries) == 1 && ent.Meta.AppliedGroupLSN > groupLSN && durCkptSeq >= metaSeq {
 			if ent.Meta.AppliedGroupLSN > effectiveGroupLSN && effectiveGroupLSN == groupLSN {
 				effectiveGroupLSN = ent.Meta.AppliedGroupLSN
 			}
@@ -3068,13 +3684,89 @@ func (g *QueueGroup) flushDBContext(ctx context.Context) (uint64, error) {
 	return 0, engine.ErrEngineClosed
 }
 
+func (g *QueueGroup) notifyApplied() {
+	g.applyNotifyMu.Lock()
+	if g.applyNotifyCh != nil {
+		close(g.applyNotifyCh)
+		g.applyNotifyCh = nil
+	}
+	g.applyNotifyMu.Unlock()
+}
+
+func (g *QueueGroup) appliedWaitChan() <-chan struct{} {
+	g.applyNotifyMu.Lock()
+	ch := g.applyNotifyCh
+	if ch == nil {
+		ch = make(chan struct{})
+		g.applyNotifyCh = ch
+	}
+	g.applyNotifyMu.Unlock()
+	return ch
+}
+
+func (g *QueueGroup) nonTransientApplyErr() error {
+	g.statsMu.Lock()
+	err := g.lastApplyErr
+	g.statsMu.Unlock()
+	if err == nil {
+		return nil
+	}
+	if shard.Classify(err) == shard.ClassTransient {
+		return nil
+	}
+	return err
+}
+
 func (g *QueueGroup) advanceAppliedGroupLSN(lsn uint64) {
 	for {
 		cur := g.appliedGroupLSN.Load()
-		if lsn <= cur || g.appliedGroupLSN.CompareAndSwap(cur, lsn) {
+		if lsn <= cur {
+			return
+		}
+		if g.appliedGroupLSN.CompareAndSwap(cur, lsn) {
+			g.notifyApplied()
 			return
 		}
 	}
+}
+
+// stageWithApplyHook stages payload into shard.Runtime while keeping
+// stagingInFlightLSN pinned from under the WAL lock until onStaged has
+// registered the entry in applyQueue under RuntimeStage. This closes the
+// window where a concurrent commit + applyUpTo could observe an empty
+// applyQueue and advance appliedGroupLSN past an un-enqueued LSN.
+// Caller must hold g.stageOrderMu.
+func (g *QueueGroup) stageWithApplyHook(
+	payload []byte,
+	bypassAdmission bool,
+	onStaged func(id shard.RecordID, resetGen uint64) error,
+) (shard.Staged, error) {
+	inflightSet := false
+	defer func() {
+		if inflightSet {
+			g.stagingInFlightLSN.Store(0)
+		}
+	}()
+	st, err := g.rt.StageWithLSNHook(
+		payload,
+		bypassAdmission,
+		func(lsn uint64) {
+			if lsn > 0 {
+				g.stagingInFlightLSN.Store(lsn)
+				inflightSet = true
+			}
+		},
+		func(id shard.RecordID) error {
+			hookErr := onStaged(id, g.rt.ResetGen())
+			g.stagingInFlightLSN.Store(0)
+			inflightSet = false
+			return hookErr
+		},
+	)
+	if err == nil && g.rt.CommittedLSN() >= st.ID.LSN {
+		g.rt.WakeApplier()
+	}
+	return st, err
 }
 
 func (g *QueueGroup) enqueueApplyEntry(ent queueGroupApplyEntry) {
@@ -3135,33 +3827,53 @@ func (g *QueueGroup) waitApplied(ctx context.Context, st shard.Staged) error {
 			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, contextCauseOrErr(ctx))
 		}
 
-		appliedBefore := g.appliedGroupLSN.Load()
 		persistedBefore := g.rt.PersistedCommittedLSN()
-		if persistedBefore >= st.ID.LSN {
-			if _, _, err := g.rt.StepApplyUpToWithGen(ctx, st.ID.LSN, st.ResetGen); err != nil {
-				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapQueueGroupErr(err))
-			}
-		} else {
-			done, getErr, _, ok := g.rt.StartOrJoinSharedFlush(g.FlushPendingReplicated)
-			if !ok {
-				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrEngineClosed)
-			}
-			select {
-			case <-done:
-				if err := getErr(); err != nil {
-					return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
+		if persistedBefore < st.ID.LSN {
+			if g.wal != nil && g.rt.DurableLSN() < st.ID.LSN {
+				if err := g.rt.FlushWAL(); err != nil {
+					return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapQueueGroupErr(err))
 				}
-			case <-ctx.Done():
-				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, contextCauseOrErr(ctx))
+			}
+			if err := g.rt.PersistCommit(st.ID.LSN); err != nil {
+				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapQueueGroupErr(err))
 			}
 		}
 
-		appliedAfter := g.appliedGroupLSN.Load()
-		if appliedAfter >= st.ID.LSN {
-			break
-		}
-		if appliedAfter > appliedBefore || g.rt.PersistedCommittedLSN() > persistedBefore {
+		if !g.deferEngineApply {
+			// ApplyModeManual has no background runApplier goroutine; step apply directly.
+			if g.rt.PersistedCommittedLSN() >= st.ID.LSN {
+				if _, _, err := g.rt.StepApplyUpToWithGen(ctx, st.ID.LSN, st.ResetGen); err != nil {
+					return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapQueueGroupErr(err))
+				}
+			}
+			if g.appliedGroupLSN.Load() >= st.ID.LSN {
+				break
+			}
+			if g.rt.ResetGen() != st.ResetGen || g.rt.Fenced() || g.rt.Wiping() {
+				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrFenced)
+			}
+			if g.rt.Closed() {
+				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrEngineClosed)
+			}
+			if err := g.rt.UnhealthyError(); err != nil {
+				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
+			}
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, contextCauseOrErr(ctx))
+			}
+			tm := time.NewTimer(time.Millisecond)
+			select {
+			case <-tm.C:
+			case <-ctx.Done():
+				tm.Stop()
+				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, contextCauseOrErr(ctx))
+			}
 			continue
+		}
+
+		waitCh := g.appliedWaitChan()
+		if g.appliedGroupLSN.Load() >= st.ID.LSN {
+			break
 		}
 		if g.rt.ResetGen() != st.ResetGen || g.rt.Fenced() || g.rt.Wiping() {
 			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrFenced)
@@ -3169,14 +3881,18 @@ func (g *QueueGroup) waitApplied(ctx context.Context, st shard.Staged) error {
 		if g.rt.Closed() {
 			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, engine.ErrEngineClosed)
 		}
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, contextCauseOrErr(ctx))
+		if err := g.rt.UnhealthyError(); err != nil {
+			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
 		}
-		// PauseAndDrainApply is released by another goroutine in real time
-		// (even under SimClock), so wait on a real wall-clock timer rather than
-		// g.clock while still honoring ctx cancellation.
-		tm := time.NewTimer(time.Millisecond)
+		if err := g.nonTransientApplyErr(); err != nil && g.appliedGroupLSN.Load() < st.ID.LSN {
+			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapQueueGroupErr(err))
+		}
+		g.rt.WakeApplier()
+
+		tm := time.NewTimer(5 * time.Millisecond)
 		select {
+		case <-waitCh:
+			tm.Stop()
 		case <-tm.C:
 		case <-ctx.Done():
 			tm.Stop()
@@ -3226,46 +3942,60 @@ func (g *QueueGroup) stagePrimaryQueueEnvelope(
 		return preAbort(err)
 	}
 
-	var st shard.Staged
+	var (
+		st                 shard.Staged
+		envCopy            partition.MutationEnvelope
+		truncGen           uint64
+		stagedRecordActive bool
+	)
 	err = g.rt.WithEngine(func(shard.Engine) error {
+		defer func() {
+			if stagedRecordActive {
+				part.endStagedRecord(truncGen)
+			}
+		}()
 		if part.retired.Load() {
 			return engine.ErrFenced
 		}
+		orderWaitStart := time.Now()
 		g.stageOrderMu.Lock()
-		defer g.stageOrderMu.Unlock()
+		g.stageOrderMuWaitNS.Add(uint64(time.Since(orderWaitStart)))
 
+		walStageStart := time.Now()
 		var stageErr error
-		st, stageErr = g.rt.Stage(raw)
+		st, stageErr = g.stageWithApplyHook(raw, false, func(id shard.RecordID, _ uint64) error {
+			envCopy = env
+			envCopy.GroupLSN = partition.GroupLSN(id.LSN)
+			truncGen = part.beginStagedRecord()
+			stagedRecordActive = true
+			part.mu.Lock()
+			if lastSeq > part.lastStagedPartSeq {
+				part.lastStagedPartSeq = lastSeq
+			}
+			if lastSeq > part.qv2SeqFloor {
+				part.qv2SeqFloor = lastSeq
+			}
+			part.mu.Unlock()
+
+			g.enqueueApplyEntry(queueGroupApplyEntry{
+				lsn:              id.LSN,
+				partID:           part.partID,
+				kind:             qApplyKindQueue,
+				env:              envCopy,
+				lastPartSeq:      lastSeq,
+				payloadBytes:     int32(min(len(raw), math.MaxInt32)),
+				fromPrimaryQueue: true,
+			})
+			return nil
+		})
+		g.stageWALNS.Add(uint64(time.Since(walStageStart)))
+		g.stageOrderMu.Unlock()
 		if stageErr != nil {
 			return stageErr
 		}
-		envCopy := env
-		envCopy.GroupLSN = partition.GroupLSN(st.ID.LSN)
-		part.mu.Lock()
-		if lastSeq > part.lastStagedPartSeq {
-			part.lastStagedPartSeq = lastSeq
-		}
-		if lastSeq > part.qv2SeqFloor {
-			part.qv2SeqFloor = lastSeq
-		}
-		part.mu.Unlock()
 
-		queuev2.ForEachStagedEnqueue(envCopy, func(op *queuev2.WALOp) {
-			part.recordStagedItemKey(op.ItemKey, op.GroupID, st.ID.LSN, st.ResetGen, true)
-			if op.Sequential {
-				part.recordStagedPointerLSN(op.Pointer, st.ID.LSN, true)
-			}
-		})
-
-		g.enqueueApplyEntry(queueGroupApplyEntry{
-			lsn:              st.ID.LSN,
-			partID:           part.partID,
-			kind:             qApplyKindQueue,
-			env:              envCopy,
-			lastPartSeq:      lastSeq,
-			payloadBytes:     int32(min(len(raw), math.MaxInt32)),
-			fromPrimaryQueue: true,
-		})
+		stagedRecordActive = false
+		part.recordStagedPrimaryEnvelope(envCopy, st.ID.LSN, st.ResetGen, truncGen)
 		return nil
 	})
 	if err != nil {
@@ -3287,6 +4017,78 @@ func (g *QueueGroup) stagePrimaryQueueEnvelope(
 	return finish, true, nil
 }
 
+// ensureEngineEpochReady waits for deferred apply to propagate part.localEpoch
+// into part.qv2 before primary writes or reads are admitted so committed
+// ActivatePartition / UnfreezePartition epoch bumps never race with stale
+// engine envelopes. Caller must not hold part.mu or part.inFlightWrites.
+func (g *QueueGroup) ensureEngineEpochReady(ctx context.Context, part *queueGroupPartition) error {
+	if part == nil {
+		return ErrPartNotFound
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return contextCauseOrErr(ctx)
+		}
+		part.mu.RLock()
+		localEpoch := part.localEpoch
+		ctrlLSN := part.epochControlLSN
+		qv2 := part.qv2
+		reclaimed := part.reclaimed || part.reclaimFencing
+		frozen := part.frozen || part.freezeFencing
+		part.mu.RUnlock()
+
+		if qv2 == nil || qv2.OwnershipEpoch() >= localEpoch {
+			return nil
+		}
+		if reclaimed {
+			return ErrPartReclaimed
+		}
+		if frozen {
+			return ErrPartFrozen
+		}
+		if part.retired.Load() || g.rt.Fenced() || g.rt.Wiping() {
+			return engine.ErrFenced
+		}
+		if g.rt.Closed() {
+			return engine.ErrEngineClosed
+		}
+		if g.Role() != queuev2.RolePrimary {
+			return queuev2.ErrNotPrimary
+		}
+		committed := g.rt.CommittedLSN()
+		targetLSN := ctrlLSN
+		if targetLSN == 0 {
+			targetLSN = committed
+		}
+		if targetLSN == 0 || committed == 0 {
+			// Engine epoch lags localEpoch with no committed WAL record to apply;
+			// fail closed instead of returning nil so callers never busy-loop.
+			return ErrPartFutureEpoch
+		}
+		if err := g.FlushPendingUpToContext(ctx, targetLSN); err != nil {
+			return err
+		}
+		if qv2.OwnershipEpoch() >= localEpoch {
+			return nil
+		}
+		committedNow := g.rt.CommittedLSN()
+		if committedNow > targetLSN {
+			if err := g.FlushPendingUpToContext(ctx, committedNow); err != nil {
+				return err
+			}
+			if qv2.OwnershipEpoch() >= localEpoch {
+				return nil
+			}
+		}
+		if g.appliedGroupLSN.Load() >= g.rt.CommittedLSN() {
+			return ErrPartFutureEpoch
+		}
+	}
+}
+
 func (g *QueueGroup) preparePrimaryWrite(
 	ctx context.Context,
 	partID partition.PartitionID,
@@ -3295,38 +4097,50 @@ func (g *QueueGroup) preparePrimaryWrite(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, contextCauseOrErr(ctx)
-	}
-	if g.rt.Closed() {
-		return nil, engine.ErrEngineClosed
-	}
-	if g.rt.Fenced() || g.rt.Wiping() {
-		return nil, engine.ErrFenced
-	}
-	if g.Role() != queuev2.RolePrimary {
-		return nil, queuev2.ErrNotPrimary
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return nil, err
-	}
-	part := g.partition(partID)
-	if part == nil {
-		if epoch.Valid() && epoch < g.reclaimedBelowFor(partID) {
-			return nil, ErrPartReclaimed
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, contextCauseOrErr(ctx)
 		}
-		return nil, ErrPartNotFound
-	}
-	if err := part.beginWrite(epoch); err != nil {
-		return nil, err
-	}
-	if part.coldLog != nil {
-		if herr := part.coldLog.HaltedErr(); herr != nil {
+		if g.rt.Closed() {
+			return nil, engine.ErrEngineClosed
+		}
+		if g.rt.Fenced() || g.rt.Wiping() {
+			return nil, engine.ErrFenced
+		}
+		if g.Role() != queuev2.RolePrimary {
+			return nil, queuev2.ErrNotPrimary
+		}
+		if err := g.rt.UnhealthyError(); err != nil {
+			return nil, err
+		}
+		part := g.partition(partID)
+		if part == nil {
+			if epoch.Valid() && epoch < g.reclaimedBelowFor(partID) {
+				return nil, ErrPartReclaimed
+			}
+			return nil, ErrPartNotFound
+		}
+		if err := g.ensureEngineEpochReady(ctx, part); err != nil {
+			return nil, err
+		}
+		if err := part.beginWrite(epoch); err != nil {
+			return nil, err
+		}
+		part.mu.RLock()
+		engineBehind := part.qv2 != nil && part.qv2.OwnershipEpoch() < part.localEpoch
+		part.mu.RUnlock()
+		if engineBehind {
 			part.endWrite()
-			return nil, g.observeColdErr(herr)
+			continue
 		}
+		if part.coldLog != nil {
+			if herr := part.coldLog.HaltedErr(); herr != nil {
+				part.endWrite()
+				return nil, g.observeColdErr(herr)
+			}
+		}
+		return part, nil
 	}
-	return part, nil
 }
 
 func (g *QueueGroup) preparePrimaryRead(
@@ -3337,31 +4151,41 @@ func (g *QueueGroup) preparePrimaryRead(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, qPartReadToken{}, contextCauseOrErr(ctx)
-	}
-	if g.rt.Closed() {
-		return nil, qPartReadToken{}, engine.ErrEngineClosed
-	}
-	if g.rt.Fenced() || g.rt.Wiping() {
-		return nil, qPartReadToken{}, engine.ErrFenced
-	}
-	if g.Role() != queuev2.RolePrimary {
-		return nil, qPartReadToken{}, queuev2.ErrNotPrimary
-	}
-	if err := g.rt.UnhealthyError(); err != nil {
-		return nil, qPartReadToken{}, err
-	}
-	part, tok, err := g.PartitionForAccess(partID, epoch, false)
-	if err != nil {
-		return nil, qPartReadToken{}, err
-	}
-	if part != nil && part.coldLog != nil {
-		if herr := part.coldLog.HaltedErr(); herr != nil {
-			return nil, qPartReadToken{}, g.observeColdErr(herr)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, qPartReadToken{}, contextCauseOrErr(ctx)
 		}
+		if g.rt.Closed() {
+			return nil, qPartReadToken{}, engine.ErrEngineClosed
+		}
+		if g.rt.Fenced() || g.rt.Wiping() {
+			return nil, qPartReadToken{}, engine.ErrFenced
+		}
+		if g.Role() != queuev2.RolePrimary {
+			return nil, qPartReadToken{}, queuev2.ErrNotPrimary
+		}
+		if err := g.rt.UnhealthyError(); err != nil {
+			return nil, qPartReadToken{}, err
+		}
+		if part := g.partition(partID); part != nil {
+			if err := g.ensureEngineEpochReady(ctx, part); err != nil {
+				return nil, qPartReadToken{}, err
+			}
+		}
+		part, tok, err := g.partitionForAccessContext(ctx, partID, epoch, false)
+		if err != nil {
+			return nil, qPartReadToken{}, err
+		}
+		if part != nil && part.qv2 != nil && part.qv2.OwnershipEpoch() < tok.epoch {
+			continue
+		}
+		if part != nil && part.coldLog != nil {
+			if herr := part.coldLog.HaltedErr(); herr != nil {
+				return nil, qPartReadToken{}, g.observeColdErr(herr)
+			}
+		}
+		return part, tok, nil
 	}
-	return part, tok, nil
 }
 
 // flushPartitionIfNeeded drains deferred applies for part when DeferEngineApply
@@ -3387,18 +4211,26 @@ func (g *QueueGroup) stageDeferredQueueOps(
 	if err != nil {
 		return 0, queuev2.EnqueueResp{}, err
 	}
+	if part.qv2 == nil {
+		return 0, queuev2.EnqueueResp{}, engine.ErrEngineClosed
+	}
+
+	g.stageOpsCount.Add(1)
+	stageWaitStart := time.Now()
 	part.stageMu.Lock()
+	stageHoldStart := time.Now()
+	g.stageMuWaitNS.Add(uint64(stageHoldStart.Sub(stageWaitStart)))
 	stageHeld := true
-	defer func() {
+	releaseStage := func() {
 		if stageHeld {
+			stageHeld = false
+			g.stageMuHoldNS.Add(uint64(time.Since(stageHoldStart)))
 			part.stageMu.Unlock()
 		}
-	}()
+	}
+	defer releaseStage()
 
 	for {
-		if err := part.syncQv2SeqLocked(); err != nil {
-			return 0, queuev2.EnqueueResp{}, err
-		}
 		var waitEnt stagedItemKeyEntry
 		needWait := false
 		for _, ik := range itemKeys {
@@ -3412,17 +4244,19 @@ func (g *QueueGroup) stageDeferredQueueOps(
 			// Wait for the conflicting staged record to quorum-commit before
 			// reporting ErrDuplicateItem so an uncommitted/truncated record never
 			// causes a false duplicate rejection.
-			stageHeld = false
-			part.stageMu.Unlock()
+			releaseStage()
 			if werr := g.rt.WaitCommittedSinceReset(ctx, waitEnt.lsn, waitEnt.resetGen); werr != nil {
 				return 0, queuev2.EnqueueResp{}, mapQueueGroupErr(werr)
 			}
 			if waitEnt.mustWaitApply {
-				if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
+				if ferr := g.FlushPendingUpToContext(ctx, waitEnt.lsn); ferr != nil {
 					return 0, queuev2.EnqueueResp{}, ferr
 				}
 			}
+			stageWaitStart = time.Now()
 			part.stageMu.Lock()
+			stageHoldStart = time.Now()
+			g.stageMuWaitNS.Add(uint64(stageHoldStart.Sub(stageWaitStart)))
 			stageHeld = true
 			if waitEnt.mustWaitApply {
 				// Applied state is now authoritative for waitEnt.lsn (which may
@@ -3450,11 +4284,14 @@ func (g *QueueGroup) stageDeferredQueueOps(
 		}
 		break
 	}
+	prevalStart := time.Now()
 	for _, req := range prevalidateReqs {
 		if rejectResp, err := part.qv2.PrevalidateEnqueue(ctx, req); err != nil {
+			g.prevalidateNS.Add(uint64(time.Since(prevalStart)))
 			return 0, rejectResp, err
 		}
 	}
+	g.prevalidateNS.Add(uint64(time.Since(prevalStart)))
 
 	part.mu.RLock()
 	firstSeq := part.lastStagedPartSeq + 1
@@ -3476,51 +4313,59 @@ func (g *QueueGroup) stageDeferredQueueOps(
 		return 0, queuev2.EnqueueResp{}, err
 	}
 
-	var st shard.Staged
+	var (
+		st                 shard.Staged
+		truncGen           uint64
+		stagedRecordActive bool
+	)
 	err = g.rt.WithEngine(func(shard.Engine) error {
+		defer func() {
+			if stagedRecordActive {
+				part.endStagedRecord(truncGen)
+			}
+		}()
 		if part.retired.Load() {
 			return engine.ErrFenced
 		}
+		orderWaitStart := time.Now()
 		g.stageOrderMu.Lock()
-		defer g.stageOrderMu.Unlock()
+		g.stageOrderMuWaitNS.Add(uint64(time.Since(orderWaitStart)))
 
+		walStageStart := time.Now()
 		var stageErr error
-		st, stageErr = g.rt.Stage(raw)
+		st, stageErr = g.stageWithApplyHook(raw, false, func(id shard.RecordID, _ uint64) error {
+			envCopy := env
+			envCopy.GroupLSN = partition.GroupLSN(id.LSN)
+			truncGen = part.beginStagedRecord()
+			stagedRecordActive = true
+			part.mu.Lock()
+			if lastSeq > part.lastStagedPartSeq {
+				part.lastStagedPartSeq = lastSeq
+			}
+			part.mu.Unlock()
+
+			g.enqueueApplyEntry(queueGroupApplyEntry{
+				lsn:              id.LSN,
+				partID:           part.partID,
+				kind:             qApplyKindQueue,
+				env:              envCopy,
+				lastPartSeq:      lastSeq,
+				payloadBytes:     int32(min(len(raw), math.MaxInt32)),
+				fromPrimaryQueue: false,
+			})
+			return nil
+		})
+		g.stageWALNS.Add(uint64(time.Since(walStageStart)))
+		g.stageOrderMu.Unlock()
 		if stageErr != nil {
 			return stageErr
 		}
-		envCopy := env
-		envCopy.GroupLSN = partition.GroupLSN(st.ID.LSN)
-		part.mu.Lock()
-		if lastSeq > part.lastStagedPartSeq {
-			part.lastStagedPartSeq = lastSeq
-		}
-		part.mu.Unlock()
-		for _, op := range ops {
-			if op.Kind == queuev2.OpEnqueue {
-				part.recordStagedItemKey(op.ItemKey, op.GroupID, st.ID.LSN, st.ResetGen, false)
-				part.recordStagedPointerLSN(op.Pointer, st.ID.LSN, op.Sequential)
-			} else if op.Kind == queuev2.OpEnqueueBatch {
-				for _, ch := range op.Items {
-					part.recordStagedItemKey(ch.ItemKey, ch.GroupID, st.ID.LSN, st.ResetGen, false)
-					part.recordStagedPointerLSN(ch.Pointer, st.ID.LSN, ch.Sequential)
-				}
-			}
-		}
 
-		g.enqueueApplyEntry(queueGroupApplyEntry{
-			lsn:              st.ID.LSN,
-			partID:           part.partID,
-			kind:             qApplyKindQueue,
-			env:              envCopy,
-			lastPartSeq:      lastSeq,
-			payloadBytes:     int32(min(len(raw), math.MaxInt32)),
-			fromPrimaryQueue: false,
-		})
+		stagedRecordActive = false
+		part.recordStagedEnqueueOps(ops, st.ID.LSN, st.ResetGen, truncGen)
 		return nil
 	})
-	stageHeld = false
-	part.stageMu.Unlock()
+	releaseStage()
 	if err != nil {
 		return 0, queuev2.EnqueueResp{}, mapQueueGroupErr(err)
 	}
@@ -3706,8 +4551,20 @@ func (g *QueueGroup) ClaimBatch(ctx context.Context, partID partition.PartitionI
 
 	ctx = coldlog.WithRangeReadCounter(ctx, &g.claimReads)
 	if !req.Provisional {
-		if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
-			return queuev2.ClaimBatchResp{}, err
+		if g.deferEngineApply {
+			applied := g.appliedGroupLSN.Load()
+			committed := g.rt.CommittedLSN()
+			if applied < committed {
+				needLSN := min(part.pendingPointer(req.Pointer, applied).latest, committed)
+				if g.hasCommittedBeyondLastStaged(committed) {
+					needLSN = committed
+				}
+				if needLSN > applied {
+					if ferr := g.FlushPendingUpToContext(ctx, needLSN); ferr != nil {
+						return queuev2.ClaimBatchResp{}, ferr
+					}
+				}
+			}
 		}
 		resp, err := part.qv2.ClaimBatch(ctx, req)
 		if err != nil {
@@ -3719,10 +4576,15 @@ func (g *QueueGroup) ClaimBatch(ctx context.Context, partID partition.PartitionI
 	if g.deferEngineApply {
 		applied := g.appliedGroupLSN.Load()
 		committed := g.rt.CommittedLSN()
-		if applied < committed && (part.hasPendingStagedPointer(req.Pointer, applied) ||
-			(g.readyHub == nil && g.hasCommittedBeyondLastStaged(committed) && g.needsFlushForPartition(part.partID))) {
-			if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
-				return queuev2.ClaimBatchResp{}, ferr
+		if applied < committed {
+			needLSN := min(part.pendingPointer(req.Pointer, applied).latest, committed)
+			if g.readyHub == nil && g.hasCommittedBeyondLastStaged(committed) && g.needsFlushForPartition(part.partID) {
+				needLSN = committed
+			}
+			if needLSN > applied {
+				if ferr := g.FlushPendingUpToContext(ctx, needLSN); ferr != nil {
+					return queuev2.ClaimBatchResp{}, ferr
+				}
 			}
 		}
 	}
@@ -3730,13 +4592,23 @@ func (g *QueueGroup) ClaimBatch(ctx context.Context, partID partition.PartitionI
 	if err != nil {
 		return queuev2.ClaimBatchResp{}, g.observeColdErr(err)
 	}
-	if len(resp.Items) == 0 && !resp.Parked && !resp.RetrySelection && g.deferEngineApply && g.needsFlushForPartition(part.partID) {
-		if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
-			return queuev2.ClaimBatchResp{}, ferr
-		}
-		resp, err = part.qv2.ClaimBatch(ctx, req)
-		if err != nil {
-			return queuev2.ClaimBatchResp{}, g.observeColdErr(err)
+	if len(resp.Items) == 0 && !resp.Parked && !resp.RetrySelection && g.deferEngineApply {
+		applied := g.appliedGroupLSN.Load()
+		committed := g.rt.CommittedLSN()
+		if applied < committed {
+			needLSN := min(part.pendingPointer(req.Pointer, applied).latest, committed)
+			if g.hasCommittedBeyondLastStaged(committed) && g.needsFlushForPartition(part.partID) {
+				needLSN = committed
+			}
+			if needLSN > applied {
+				if ferr := g.FlushPendingUpToContext(ctx, needLSN); ferr != nil {
+					return queuev2.ClaimBatchResp{}, ferr
+				}
+				resp, err = part.qv2.ClaimBatch(ctx, req)
+				if err != nil {
+					return queuev2.ClaimBatchResp{}, g.observeColdErr(err)
+				}
+			}
 		}
 	}
 	return resp, nil
@@ -4309,6 +5181,117 @@ func (g *QueueGroup) FlushPendingReplicated() error {
 	return g.PersistAndApplyCommitted()
 }
 
+// FlushPendingUpToContext persists and applies committed records strictly up to
+// min(targetLSN, CommittedLSN()) rather than chasing a moving CommittedLSN().
+func (g *QueueGroup) FlushPendingUpToContext(ctx context.Context, targetLSN uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return contextCauseOrErr(ctx)
+	}
+	if g.rt.Closed() {
+		return engine.ErrEngineClosed
+	}
+	if g.rt.Wiping() {
+		return engine.ErrFenced
+	}
+	if err := g.rt.UnhealthyError(); err != nil {
+		return err
+	}
+	if g.rt.Installing() || g.rt.NeedsCatchup() {
+		return ErrNeedCatchup
+	}
+	if targetLSN == 0 {
+		return nil
+	}
+	startResetGen := g.rt.ResetGen()
+	for {
+		if err := ctx.Err(); err != nil {
+			return contextCauseOrErr(ctx)
+		}
+		if g.rt.Closed() {
+			return engine.ErrEngineClosed
+		}
+		if g.rt.Wiping() || g.rt.ResetGen() != startResetGen {
+			return engine.ErrFenced
+		}
+		if err := g.rt.UnhealthyError(); err != nil {
+			return err
+		}
+		if g.rt.Installing() || g.rt.NeedsCatchup() {
+			return ErrNeedCatchup
+		}
+		needTarget := min(targetLSN, g.rt.CommittedLSN())
+		if needTarget == 0 || g.appliedGroupLSN.Load() >= needTarget {
+			return nil
+		}
+
+		if g.rt.PersistedCommittedLSN() < needTarget {
+			if g.wal != nil && g.rt.DurableLSN() < needTarget {
+				if err := g.rt.FlushWAL(); err != nil {
+					return mapQueueGroupErr(err)
+				}
+			}
+			if err := g.rt.PersistCommit(needTarget); err != nil {
+				return mapQueueGroupErr(err)
+			}
+		}
+
+		if !g.deferEngineApply {
+			// ApplyModeManual has no background runApplier goroutine; step apply directly.
+			if g.rt.PersistedCommittedLSN() >= needTarget {
+				progressed, needRetry, err := g.rt.StepApplyUpTo(ctx, needTarget)
+				if err != nil {
+					return mapQueueGroupErr(err)
+				}
+				if g.appliedGroupLSN.Load() >= needTarget {
+					return nil
+				}
+				if progressed && !needRetry {
+					continue
+				}
+			}
+			timer := time.NewTimer(time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return contextCauseOrErr(ctx)
+			}
+			continue
+		}
+
+		waitCh := g.appliedWaitChan()
+		if g.appliedGroupLSN.Load() >= needTarget {
+			return nil
+		}
+		if g.rt.Closed() {
+			return engine.ErrEngineClosed
+		}
+		if g.rt.Wiping() || g.rt.ResetGen() != startResetGen {
+			return engine.ErrFenced
+		}
+		if err := g.rt.UnhealthyError(); err != nil {
+			return err
+		}
+		if err := g.nonTransientApplyErr(); err != nil && g.appliedGroupLSN.Load() < needTarget {
+			return mapQueueGroupErr(err)
+		}
+		g.rt.WakeApplier()
+
+		timer := time.NewTimer(5 * time.Millisecond)
+		select {
+		case <-waitCh:
+			timer.Stop()
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return contextCauseOrErr(ctx)
+		}
+	}
+}
+
 func (g *QueueGroup) FlushPendingReplicatedContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -4535,12 +5518,14 @@ func (g *QueueGroup) ReclaimWALContext(ctx context.Context) error {
 
 func (g *QueueGroup) Close() error {
 	g.closePrimaryAbortCh()
+	g.notifyApplied()
 	for _, p := range g.sortedPartitionsSnapshot() {
 		p.clearClaimReplay()
 		p.signalWake()
 	}
 	g.clearPtrToPart()
 	err := g.rt.Close()
+	g.notifyApplied()
 	if g.readyHub != nil {
 		g.readyHub.WakeAll()
 		if g.ownsReadyHub {
@@ -5134,59 +6119,139 @@ func (s *queueGroupStaging) AdvanceCommit(lsn uint64) {
 
 func (s *queueGroupStaging) Apply(upTo uint64) shard.ApplyResult {
 	g := s.group
-	err := g.applyUpTo(upTo)
+	waitingOnStage, err := g.applyUpToTracked(upTo)
 	if err == nil {
 		g.statsMu.Lock()
 		g.lastApplyErr = nil
 		g.statsMu.Unlock()
 		g.applyErrWarn.Succeed()
-	} else if !errors.Is(err, engine.ErrEngineClosed) &&
-		!errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded) {
-		g.statsMu.Lock()
-		g.lastApplyErr = err
-		g.statsMu.Unlock()
-		g.applyErrors.Add(1)
-		msg := err.Error()
-		g.lastApplyMsg.Store(&msg)
-		if shouldLog, consecutive, suppressed := g.applyErrWarn.Fail(g.clock.MonoNow(), g.clock.Now(), err); shouldLog {
-			g.log().Warn("cluster: queuegroup apply persisted failed",
-				"group_id", g.groupID,
-				"target_lsn", upTo,
-				"err", err,
-				"consecutive", consecutive,
-				"suppressed", suppressed,
-			)
+	} else {
+		if !errors.Is(err, engine.ErrEngineClosed) &&
+			!errors.Is(err, context.Canceled) &&
+			!errors.Is(err, context.DeadlineExceeded) {
+			g.statsMu.Lock()
+			g.lastApplyErr = err
+			g.statsMu.Unlock()
+			g.applyErrors.Add(1)
+			msg := err.Error()
+			g.lastApplyMsg.Store(&msg)
+			if shouldLog, consecutive, suppressed := g.applyErrWarn.Fail(g.clock.MonoNow(), g.clock.Now(), err); shouldLog {
+				g.log().Warn("cluster: queuegroup apply persisted failed",
+					"group_id", g.groupID,
+					"target_lsn", upTo,
+					"err", err,
+					"consecutive", consecutive,
+					"suppressed", suppressed,
+				)
+			}
 		}
+		g.notifyApplied()
 	}
 	return shard.ApplyResult{
 		AppliedThrough: g.appliedGroupLSN.Load(),
+		WaitingOnStage: waitingOnStage,
 		Err:            err,
 	}
 }
 
 func (g *QueueGroup) applyUpTo(upTo uint64) error {
+	for {
+		prev := g.appliedGroupLSN.Load()
+		waiting, err := g.applyUpToTracked(upTo)
+		if err != nil || waiting || g.appliedGroupLSN.Load() >= upTo || g.appliedGroupLSN.Load() <= prev {
+			return err
+		}
+	}
+}
+
+func (g *QueueGroup) applyUpToTracked(upTo uint64) (waitingOnStage bool, err error) {
 	if upTo == 0 {
-		return nil
+		return false, nil
+	}
+	reqUpTo := upTo
+	if inflight := g.stagingInFlightLSN.Load(); inflight > 0 && inflight <= upTo {
+		upTo = inflight - 1
+		waitingOnStage = true
+	}
+	if upTo <= g.appliedGroupLSN.Load() {
+		return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, nil
 	}
 	g.applyCommittedControlUpTo(upTo)
 
+	const (
+		maxParallelWindowEntries = 256
+		maxParallelWindowBytes   = 4 << 20
+		maxApplyStepEntries      = 256
+		maxApplyStepBytes        = 4 << 20
+	)
+	var (
+		stepEntries       int
+		stepBytes         int64
+		stepBudgetYielded bool
+	)
 	ctx := context.Background()
 	for {
+		if stepEntries >= maxApplyStepEntries || stepBytes >= maxApplyStepBytes {
+			stepBudgetYielded = true
+			break
+		}
+		var (
+			head     queueGroupApplyEntry
+			window   []queueGroupApplyEntry
+			winBytes int64
+		)
 		g.applyQMu.Lock()
+		if inflight := g.stagingInFlightLSN.Load(); inflight > 0 && inflight <= upTo {
+			upTo = inflight - 1
+			waitingOnStage = true
+		}
 		if len(g.applyQueue) == 0 || g.applyQueue[0].lsn > upTo {
 			g.applyQMu.Unlock()
 			break
 		}
-		head := g.applyQueue[0]
+		head = g.applyQueue[0]
+		if !head.skip && head.kind == qApplyKindQueue && len(g.applyQueue) > 1 {
+			winLen := 1
+			winBytes = int64(head.payloadBytes)
+			multiPart := false
+			for winLen < len(g.applyQueue) && winLen < maxParallelWindowEntries {
+				e := &g.applyQueue[winLen]
+				if e.lsn > upTo || e.skip || e.kind != qApplyKindQueue {
+					break
+				}
+				if winBytes+int64(e.payloadBytes) > maxParallelWindowBytes {
+					break
+				}
+				if e.partID != head.partID {
+					multiPart = true
+				}
+				winBytes += int64(e.payloadBytes)
+				winLen++
+			}
+			if multiPart {
+				window = make([]queueGroupApplyEntry, winLen)
+				copy(window, g.applyQueue[:winLen])
+			}
+		}
 		g.applyQMu.Unlock()
+
+		if len(window) > 0 {
+			if err := g.applyParallelQueueWindow(ctx, window); err != nil {
+				return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
+			}
+			stepEntries += len(window)
+			stepBytes += winBytes
+			continue
+		}
 
 		if head.skip {
 			if err := g.setDBGroupAppliedLSN(head.lsn); err != nil {
-				return err
+				return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 			}
 			g.advanceAppliedGroupLSN(head.lsn)
 			g.popApplyHeads(1)
+			stepEntries++
+			stepBytes += int64(head.payloadBytes)
 			continue
 		}
 
@@ -5195,32 +6260,317 @@ func (g *QueueGroup) applyUpTo(upTo uint64) error {
 		switch head.kind {
 		case qApplyKindControl:
 			if err := g.applyControlEntryToEngine(head); err != nil {
-				return err
+				return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 			}
 		case qApplyKindQueue:
 			last, applyErr = g.applyQueueEntriesToEngine(ctx, head, upTo)
 		case qApplyKindOutbox:
 			if err := g.applyOutboxEntryToEngine(ctx, head); err != nil {
-				return err
+				return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 			}
 		}
 
 		if last != 0 {
+			appliedCnt := int(last - head.lsn + 1)
 			g.advanceAppliedGroupLSN(last)
-			g.popApplyHeads(last - head.lsn + 1)
+			g.popApplyHeads(uint64(appliedCnt))
+			stepEntries += appliedCnt
+			stepBytes += int64(head.payloadBytes) * int64(appliedCnt)
 		}
 		if applyErr != nil {
-			return applyErr
+			return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, applyErr
 		}
 	}
 
+	if stepBudgetYielded {
+		return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, nil
+	}
+	if inflight := g.stagingInFlightLSN.Load(); inflight > 0 && inflight <= upTo {
+		upTo = inflight - 1
+		waitingOnStage = true
+	}
 	if g.appliedGroupLSN.Load() < upTo {
 		if err := g.setDBGroupAppliedLSN(upTo); err != nil {
-			return err
+			return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, err
 		}
 		g.advanceAppliedGroupLSN(upTo)
 	}
-	return nil
+	return waitingOnStage && g.appliedGroupLSN.Load() < reqUpTo, nil
+}
+
+// applyParallelQueueWindow executes a contiguous multi-partition window of
+// qApplyKindQueue records concurrently across distinct partitions while keeping
+// per-partition order strict and advancing GroupMeta.AppliedGroupLSN contiguously
+// only after all sibling partitions finish.
+func (g *QueueGroup) applyParallelQueueWindow(ctx context.Context, window []queueGroupApplyEntry) error {
+	type partSlice struct {
+		partID         partition.PartitionID
+		entries        []queueGroupApplyEntry
+		appliedThrough uint64
+		failLSN        uint64
+		err            error
+	}
+
+	idxByPart := make(map[partition.PartitionID]int, 4)
+	slicesByPart := make([]*partSlice, 0, 4)
+	for i := range window {
+		pid := window[i].partID
+		idx, ok := idxByPart[pid]
+		if !ok {
+			idx = len(slicesByPart)
+			idxByPart[pid] = idx
+			slicesByPart = append(slicesByPart, &partSlice{partID: pid})
+		}
+		slicesByPart[idx].entries = append(slicesByPart[idx].entries, window[i])
+	}
+
+	const maxApplyWorkers = 8
+	var sem chan struct{}
+	if len(slicesByPart) > maxApplyWorkers {
+		sem = make(chan struct{}, maxApplyWorkers)
+	}
+	var wg sync.WaitGroup
+	wg.Add(len(slicesByPart))
+	for _, ps := range slicesByPart {
+		go func(ps *partSlice) {
+			defer wg.Done()
+			if sem != nil {
+				sem <- struct{}{}
+				defer func() { <-sem }()
+			}
+			ps.appliedThrough, ps.failLSN, ps.err = g.applyPartitionQueueSlice(ctx, ps.entries)
+		}(ps)
+	}
+	wg.Wait()
+
+	var (
+		firstFailLSN uint64
+		firstFailErr error
+	)
+	for _, ps := range slicesByPart {
+		if ps.err != nil {
+			if firstFailLSN == 0 || ps.failLSN < firstFailLSN {
+				firstFailLSN = ps.failLSN
+				firstFailErr = ps.err
+			}
+		}
+	}
+
+	if firstFailErr == nil {
+		lastLSN := window[len(window)-1].lsn
+		if err := g.setDBGroupAppliedLSN(lastLSN); err != nil {
+			g.applyQMu.Lock()
+			for i := 0; i < len(window) && i < len(g.applyQueue); i++ {
+				if g.applyQueue[i].lsn == window[i].lsn {
+					g.applyQueue[i].skip = true
+				}
+			}
+			g.applyQMu.Unlock()
+			return err
+		}
+		g.advanceAppliedGroupLSN(lastLSN)
+		g.popApplyHeads(uint64(len(window)))
+		return nil
+	}
+
+	appliedByPart := make(map[partition.PartitionID]uint64, len(slicesByPart))
+	for _, ps := range slicesByPart {
+		appliedByPart[ps.partID] = ps.appliedThrough
+	}
+
+	okPrefix := 0
+	for okPrefix < len(window) && window[okPrefix].lsn < firstFailLSN {
+		okPrefix++
+	}
+	g.applyQMu.Lock()
+	for i := okPrefix; i < len(window) && i < len(g.applyQueue); i++ {
+		if g.applyQueue[i].lsn == window[i].lsn && window[i].lsn <= appliedByPart[window[i].partID] {
+			g.applyQueue[i].skip = true
+		}
+	}
+	g.applyQMu.Unlock()
+
+	if okPrefix > 0 {
+		lastOK := window[okPrefix-1].lsn
+		if derr := g.setDBGroupAppliedLSN(lastOK); derr == nil {
+			g.advanceAppliedGroupLSN(lastOK)
+			g.popApplyHeads(uint64(okPrefix))
+		} else {
+			g.applyQMu.Lock()
+			for i := 0; i < okPrefix && i < len(g.applyQueue); i++ {
+				if g.applyQueue[i].lsn == window[i].lsn {
+					g.applyQueue[i].skip = true
+				}
+			}
+			g.applyQMu.Unlock()
+		}
+	}
+	return firstFailErr
+}
+
+// applyPartitionQueueSlice applies one partition's ordered entries inside a
+// parallel multi-partition window, coalescing consecutive single-enqueue records
+// for the same partition and deferring GroupMeta.AppliedGroupLSN updates until
+// the parent window finishes contiguously.
+func (g *QueueGroup) applyPartitionQueueSlice(ctx context.Context, entries []queueGroupApplyEntry) (appliedThrough uint64, failLSN uint64, err error) {
+	const (
+		maxCoalesceEntries = 64
+		maxCoalesceBytes   = 1 << 20
+	)
+	for i := 0; i < len(entries); {
+		ent := entries[i]
+		if g.isStaleDataRecord(ent.partID, ent.env.OwnershipEpoch, ent.lastPartSeq) {
+			if p := g.partition(ent.partID); p != nil {
+				p.popStagedItemKeysThrough(ent.lsn)
+			}
+			appliedThrough = ent.lsn
+			i++
+			continue
+		}
+		part := g.partition(ent.partID)
+		if part == nil || part.qv2 == nil {
+			appliedThrough = ent.lsn
+			i++
+			continue
+		}
+
+		curMeta := part.poolMeta()
+		part.mu.RLock()
+		recovering := part.recovering
+		hasBase := part.partFS == nil || part.ckptGroupLSN != 0
+		part.mu.RUnlock()
+
+		if curMeta.State == pebblepool.StateDeleted {
+			part.popStagedItemKeysThrough(ent.lsn)
+			appliedThrough = ent.lsn
+			i++
+			continue
+		}
+		if curMeta.State == pebblepool.StateFrozen && uint64(ent.lastPartSeq) > curMeta.FrozenAtSeq {
+			return appliedThrough, ent.lsn, ErrPartFrozen
+		}
+
+		pebbleAlreadyApplied := recovering && uint64(ent.lastPartSeq) <= curMeta.AppliedPartitionSeq
+
+		if ent.env.OwnershipEpoch > part.qv2.OwnershipEpoch() {
+			if serr := part.qv2.SetOwnershipEpoch(ent.env.OwnershipEpoch); serr != nil {
+				return appliedThrough, ent.lsn, serr
+			}
+		}
+
+		env := ent.env
+		env.GroupLSN = partition.GroupLSN(ent.lsn)
+
+		var applyErr error
+		if ent.fromPrimaryQueue {
+			applied, aerr := part.qv2.ApplyCommittedBySeq(ctx, ent.lastPartSeq, partition.GroupLSN(ent.lsn))
+			if aerr != nil {
+				applyErr = aerr
+			} else if !applied {
+				applyErr = part.qv2.ApplyEnvelope(ctx, env)
+			}
+		} else if pebbleAlreadyApplied && ent.env.OwnershipEpoch < part.qv2.OwnershipEpoch() {
+			applyErr = part.qv2.ApplyEnvelopeForRecovery(ctx, env)
+		} else {
+			applyErr = part.qv2.ApplyEnvelope(ctx, env)
+		}
+		if applyErr != nil && !isDeterministicQueueLogicalErr(applyErr) {
+			return appliedThrough, ent.lsn, g.observeColdErr(applyErr)
+		}
+
+		firstLSN := ent.lsn
+		lastEnt := ent
+		step := 1
+		var (
+			tailErr     error
+			tailFailLSN uint64
+		)
+		if !ent.fromPrimaryQueue && !recovering && hasBase &&
+			curMeta.State == pebblepool.StateActive && curMeta.OwnershipEpoch == uint64(env.OwnershipEpoch) &&
+			curMeta.AppliedPartitionSeq+1 == uint64(env.FirstSeq) && queuev2.IsSingleEnqueueEnvelope(env) {
+			size := len(lastEnt.env.Payload)
+			for step < maxCoalesceEntries && i+step < len(entries) && size < maxCoalesceBytes {
+				next := entries[i+step]
+				size += len(next.env.Payload)
+				if size > maxCoalesceBytes || next.fromPrimaryQueue ||
+					next.env.OwnershipEpoch != lastEnt.env.OwnershipEpoch ||
+					next.env.FirstSeq != lastEnt.lastPartSeq+1 ||
+					next.lastPartSeq != next.env.FirstSeq ||
+					!queuev2.IsSingleEnqueueEnvelope(next.env) ||
+					g.isStaleDataRecord(next.partID, next.env.OwnershipEpoch, next.lastPartSeq) {
+					break
+				}
+				next.env.GroupLSN = partition.GroupLSN(next.lsn)
+				if nerr := part.qv2.ApplyEnvelope(ctx, next.env); nerr != nil && !isDeterministicQueueLogicalErr(nerr) {
+					tailErr = g.observeColdErr(nerr)
+					tailFailLSN = next.lsn
+					break
+				}
+				lastEnt = next
+				step++
+			}
+		}
+		part.coldGCDirty.Store(true)
+
+		if !pebbleAlreadyApplied && curMeta.OwnershipEpoch <= uint64(lastEnt.env.OwnershipEpoch) {
+			nextMeta := curMeta
+			if uint64(lastEnt.env.OwnershipEpoch) > nextMeta.OwnershipEpoch {
+				nextMeta.OwnershipEpoch = uint64(lastEnt.env.OwnershipEpoch)
+			}
+			if uint64(lastEnt.lastPartSeq) > nextMeta.AppliedPartitionSeq {
+				nextMeta.AppliedPartitionSeq = uint64(lastEnt.lastPartSeq)
+			}
+			if lastEnt.lsn > nextMeta.AppliedGroupLSN {
+				nextMeta.AppliedGroupLSN = lastEnt.lsn
+			}
+			// Pass groupLSN=0 so GroupMeta.AppliedGroupLSN stays monotonic behind
+			// any sibling partition still running in this parallel window.
+			if merr := part.applyPoolDataMeta(nextMeta, 0); merr != nil {
+				return appliedThrough, firstLSN, merr
+			}
+		}
+
+		part.mu.Lock()
+		if lastEnt.lastPartSeq > part.appliedPartSeq {
+			part.appliedPartSeq = lastEnt.lastPartSeq
+		}
+		if lastEnt.lastPartSeq > part.committedSeq {
+			part.committedSeq = lastEnt.lastPartSeq
+		}
+		if lastEnt.lastPartSeq > part.qv2SeqFloor {
+			part.qv2SeqFloor = lastEnt.lastPartSeq
+		}
+		if part.recovering && uint64(part.appliedPartSeq) >= curMeta.AppliedPartitionSeq {
+			part.recovering = false
+		}
+		part.lastAppliedGroupLSN = max(part.lastAppliedGroupLSN, lastEnt.lsn)
+		if part.minUncheckpointedGroupLSN == 0 || firstLSN < part.minUncheckpointedGroupLSN {
+			part.minUncheckpointedGroupLSN = firstLSN
+		}
+		needBaseCkpt := part.partFS != nil && part.ckptGroupLSN == 0 && firstLSN > 1
+		part.mu.Unlock()
+		if needBaseCkpt {
+			baseLSN := firstLSN - 1
+			written, werr := part.writeCkptMeta(baseLSN, 0, 0, true, false)
+			if werr != nil {
+				return appliedThrough, firstLSN, werr
+			}
+			if written {
+				part.mu.Lock()
+				if part.ckptGroupLSN == 0 {
+					part.ckptGroupLSN = baseLSN
+				}
+				part.mu.Unlock()
+			}
+		}
+		part.popStagedItemKeysThrough(lastEnt.lsn)
+		appliedThrough = lastEnt.lsn
+		if tailErr != nil {
+			return appliedThrough, tailFailLSN, tailErr
+		}
+		i += step
+	}
+	return appliedThrough, 0, nil
 }
 
 func (g *QueueGroup) popApplyHeads(n uint64) {
@@ -5492,15 +6842,14 @@ func (s *queueGroupStaging) Truncate(lsn uint64) {
 		if p.committedSeq > seqAtLSN {
 			p.committedSeq = seqAtLSN
 		}
-		if qv2Floor > 0 {
-			p.qv2SeqFloor = qv2Floor
-		}
+		p.qv2SeqFloor = qv2Floor
 		if p.freezeFencing && !p.frozen && !p.freezeInProgress && !p.reclaimed && !pendingFreeze[p.partID] {
 			p.freezeFencing = false
 			p.stateGen.Add(1)
 		}
 		p.mu.Unlock()
 	}
+	g.notifyApplied()
 }
 
 // Reset implements shard.StagingResetter, clearing all staged overlay state
@@ -5539,13 +6888,14 @@ func (s *queueGroupStaging) Reset(baseLSN uint64) {
 		if p.committedSeq > p.lastStagedPartSeq {
 			p.committedSeq = p.lastStagedPartSeq
 		}
-		p.qv2SeqFloor = p.lastStagedPartSeq
+		p.qv2SeqFloor = qv2Floor
 		if p.freezeFencing && !p.frozen && !p.freezeInProgress && !p.reclaimed {
 			p.freezeFencing = false
 			p.stateGen.Add(1)
 		}
 		p.mu.Unlock()
 	}
+	g.notifyApplied()
 }
 
 var _ shard.StagingResetter = (*queueGroupStaging)(nil)

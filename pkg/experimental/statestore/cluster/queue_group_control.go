@@ -502,6 +502,9 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 		if p.localEpoch < c.epoch {
 			p.localEpoch = c.epoch
 		}
+		if ent.lsn > p.epochControlLSN {
+			p.epochControlLSN = ent.lsn
+		}
 		p.active = true
 		if p.cpActivatedEpoch < c.epoch {
 			p.cpActivatedEpoch = c.epoch
@@ -514,6 +517,9 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 		p.mu.Lock()
 		if c.snapEpoch > p.localEpoch {
 			p.localEpoch = c.snapEpoch
+			if ent.lsn > p.epochControlLSN {
+				p.epochControlLSN = ent.lsn
+			}
 			p.active = false
 			p.reclaimed = false
 			p.frozen = false
@@ -570,6 +576,9 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 			p.frozenEpoch = 0
 			p.frozenAtSeq = 0
 			p.localEpoch = c.newEpoch
+			if ent.lsn > p.epochControlLSN {
+				p.epochControlLSN = ent.lsn
+			}
 			p.active = true
 			if (wasCPActivated || p.cpActivatedEpoch >= c.expectedEpoch) && p.cpActivatedEpoch < c.newEpoch {
 				p.cpActivatedEpoch = c.newEpoch
@@ -583,6 +592,9 @@ func (g *QueueGroup) applyControlToMemory(ent queueGroupApplyEntry) {
 		p.mu.Lock()
 		if p.localEpoch <= c.epoch {
 			p.localEpoch = c.epoch
+			if ent.lsn > p.epochControlLSN {
+				p.epochControlLSN = ent.lsn
+			}
 			p.active = true
 			p.frozen = false
 			p.freezeFencing = false
@@ -1006,17 +1018,16 @@ func (g *QueueGroup) stageAndCommitControlOp(
 		defer g.stageOrderMu.Unlock()
 
 		var stageErr error
-		st, stageErr = g.rt.StageBypassAdmission(raw)
-		if stageErr != nil {
-			return stageErr
-		}
-		g.enqueueApplyEntry(queueGroupApplyEntry{
-			lsn:    st.ID.LSN,
-			partID: partID,
-			kind:   qApplyKindControl,
-			ctrl:   op,
+		st, stageErr = g.stageWithApplyHook(raw, true, func(id shard.RecordID, _ uint64) error {
+			g.enqueueApplyEntry(queueGroupApplyEntry{
+				lsn:    id.LSN,
+				partID: partID,
+				kind:   qApplyKindControl,
+				ctrl:   op,
+			})
+			return nil
 		})
-		return nil
+		return stageErr
 	})
 	if err != nil {
 		return 0, mapQueueGroupErr(err)
@@ -1589,59 +1600,56 @@ func (g *QueueGroup) InstallPartitionTail(ctx context.Context, req PartTailInsta
 			g.stageOrderMu.Lock()
 			defer g.stageOrderMu.Unlock()
 
-			var stageErr error
-			st, stageErr = g.rt.Stage(encoded)
+			var (
+				stageErr error
+				flushErr error
+			)
+			st, stageErr = g.stageWithApplyHook(encoded, false, func(id shard.RecordID, resetGen uint64) error {
+				envCopy := env
+				envCopy.GroupLSN = partition.GroupLSN(id.LSN)
+
+				if kind == qApplyKindOutbox && len(obBatch.pebbleOps) > 0 {
+					part.outboxMu.Lock()
+					if part.outboxStaging != nil {
+						ov := part.outboxStaging.BeginRecord(id.LSN, nil)
+						if rerr := applyOutboxPebbleOpsToWriter(ov, obBatch.pebbleOps); rerr == nil {
+							flushErr = ov.Flush()
+						} else {
+							ov.Discard()
+							flushErr = rerr
+						}
+						if flushErr == nil {
+							part.outboxStagedResetGen = resetGen
+						}
+					}
+					part.outboxMu.Unlock()
+				}
+				if flushErr == nil {
+					part.mu.Lock()
+					if lastSeq > part.lastStagedPartSeq {
+						part.lastStagedPartSeq = lastSeq
+					}
+					part.mu.Unlock()
+				}
+
+				// Always enqueue into applyQueue once WAL Stage has succeeded so
+				// applyQueue stays contiguous with WAL LSNs.
+				g.enqueueApplyEntry(queueGroupApplyEntry{
+					lsn:          id.LSN,
+					partID:       req.PartitionID,
+					kind:         kind,
+					env:          envCopy,
+					lastPartSeq:  lastSeq,
+					payloadBytes: int32(min(len(encoded), math.MaxInt32)),
+				})
+				return nil
+			})
 			if stageErr != nil {
 				return stageErr
 			}
-			envCopy := env
-			envCopy.GroupLSN = partition.GroupLSN(st.ID.LSN)
-
-			if kind == qApplyKindOutbox && len(obBatch.pebbleOps) > 0 {
-				part.outboxMu.Lock()
-				var flushErr error
-				if part.outboxStaging != nil {
-					ov := part.outboxStaging.BeginRecord(st.ID.LSN, nil)
-					if rerr := applyOutboxPebbleOpsToWriter(ov, obBatch.pebbleOps); rerr == nil {
-						flushErr = ov.Flush()
-					} else {
-						ov.Discard()
-						flushErr = rerr
-					}
-					if flushErr == nil {
-						part.outboxStagedResetGen = st.ResetGen
-					}
-				}
-				part.outboxMu.Unlock()
-				if flushErr != nil {
-					// Record is already staged in WAL; still enqueue into applyQueue
-					// so applyQueue stays contiguous with WAL LSNs.
-					g.enqueueApplyEntry(queueGroupApplyEntry{
-						lsn:          st.ID.LSN,
-						partID:       req.PartitionID,
-						kind:         kind,
-						env:          envCopy,
-						lastPartSeq:  lastSeq,
-						payloadBytes: int32(min(len(encoded), math.MaxInt32)),
-					})
-					return fmt.Errorf("%w: %w", ErrNeedCatchup, flushErr)
-				}
+			if flushErr != nil {
+				return fmt.Errorf("%w: %w", ErrNeedCatchup, flushErr)
 			}
-
-			part.mu.Lock()
-			if lastSeq > part.lastStagedPartSeq {
-				part.lastStagedPartSeq = lastSeq
-			}
-			part.mu.Unlock()
-
-			g.enqueueApplyEntry(queueGroupApplyEntry{
-				lsn:          st.ID.LSN,
-				partID:       req.PartitionID,
-				kind:         kind,
-				env:          envCopy,
-				lastPartSeq:  lastSeq,
-				payloadBytes: int32(min(len(encoded), math.MaxInt32)),
-			})
 			return nil
 		})
 		if err != nil {
@@ -1755,6 +1763,9 @@ func (g *QueueGroup) ActivatePartition(ctx context.Context, req PartActivateReq,
 		}
 	}
 	if active && !frozen && localEpoch == req.Epoch {
+		if err := g.ensureEngineEpochReady(ctx, part); err != nil {
+			return PartActivateResp{}, err
+		}
 		return PartActivateResp{Activated: true}, nil
 	}
 	curSeq := part.currentLastSeq()
@@ -1767,6 +1778,9 @@ func (g *QueueGroup) ActivatePartition(ctx context.Context, req PartActivateReq,
 		epoch:       req.Epoch,
 		expectedSeq: req.ExpectedSeq,
 	}); err != nil {
+		return PartActivateResp{}, err
+	}
+	if err := g.ensureEngineEpochReady(ctx, part); err != nil {
 		return PartActivateResp{}, err
 	}
 	part.signalWake()
@@ -1817,6 +1831,9 @@ func (g *QueueGroup) UnfreezePartition(ctx context.Context, req PartUnfreezeReq)
 	}
 	if !part.frozen && !part.freezeFencing && part.active && part.localEpoch == req.NewEpoch {
 		part.mu.RUnlock()
+		if err := g.ensureEngineEpochReady(ctx, part); err != nil {
+			return PartUnfreezeResp{}, err
+		}
 		return PartUnfreezeResp{Unfrozen: true}, nil
 	}
 	isFrozen := part.frozen || part.freezeFencing
@@ -1864,6 +1881,9 @@ func (g *QueueGroup) UnfreezePartition(ctx context.Context, req PartUnfreezeReq)
 		rs.closeLocked()
 	}
 	part.clearClaimReplay()
+	if err := g.ensureEngineEpochReady(ctx, part); err != nil {
+		return PartUnfreezeResp{}, err
+	}
 	part.signalWake()
 	if part.isActiveForReady() && g.Role() == queuev2.RolePrimary && !g.rt.Fenced() {
 		g.syncPartitionReadyIntoHub(part)

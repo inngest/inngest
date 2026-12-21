@@ -777,15 +777,34 @@ func cloneCappedBytes(src []byte, maxLen int) []byte {
 }
 
 func pointerMatchesScopePath(ptr queue.PointerKey, scope queue.ScopePath, level uint8) bool {
+	var zero [16]byte
 	switch level {
 	case queue.ScopeLevelL1:
 		return ptr.Scope.L1 == scope.L1
 	case queue.ScopeLevelL2:
-		return ptr.Scope.L1 == scope.L1 && ptr.Scope.L2 == scope.L2
+		if ptr.Scope.L2 != scope.L2 {
+			return false
+		}
+		return scope.L1 == zero || ptr.Scope.L1 == scope.L1
 	case queue.ScopeLevelL3:
-		return ptr.Scope.L1 == scope.L1 && ptr.Scope.L2 == scope.L2 && ptr.Scope.L3 == scope.L3
+		if ptr.Scope.L3 != scope.L3 {
+			return false
+		}
+		if scope.L1 != zero && ptr.Scope.L1 != scope.L1 {
+			return false
+		}
+		return scope.L2 == zero || ptr.Scope.L2 == scope.L2
 	case queue.ScopeLevelL4:
-		return ptr.Scope.L4 == scope.L4
+		if ptr.Scope.L4 != scope.L4 {
+			return false
+		}
+		if scope.L1 != zero && ptr.Scope.L1 != scope.L1 {
+			return false
+		}
+		if scope.L2 != zero && ptr.Scope.L2 != scope.L2 {
+			return false
+		}
+		return scope.L3 == zero || ptr.Scope.L3 == scope.L3
 	default:
 		return false
 	}
@@ -1365,6 +1384,91 @@ func (p *Partition) ListPointers(scope queue.ScopePath, level uint8) []queue.Poi
 		st.mu.Unlock()
 	}
 	return out
+}
+
+// LookupPointerByQueueID resolves a live QueueID to its PointerKey in O(1) by
+// jumping directly to the stripe tagged in qid, including paused, parked, and
+// sequential pointers.
+func (p *Partition) LookupPointerByQueueID(qid uint64) (queue.PointerKey, bool) {
+	if p == nil || qid == 0 {
+		return queue.PointerKey{}, false
+	}
+	stripeIdx := int(desc.QueueIDStripe(qid))
+	if stripeIdx < 0 || stripeIdx >= len(p.stripes) {
+		return queue.PointerKey{}, false
+	}
+	st := &p.stripes[stripeIdx]
+	st.mu.Lock()
+	_, d, ok := st.store.LookupByID(qid)
+	if !ok {
+		st.mu.Unlock()
+		return queue.PointerKey{}, false
+	}
+	ptr, okPtr := st.store.PointerKeyFor(d)
+	st.mu.Unlock()
+	return ptr, okPtr
+}
+
+// ProbeReadyPointers performs a bounded, cursor-resumable scan across stripes
+// starting from startStripe % len(p.stripes), locking one stripe at a time,
+// examining at most maxExamined descriptors total, and returning at most maxOut
+// ready events along with the next stripe index and exact descriptors examined.
+func (p *Partition) ProbeReadyPointers(startStripe uint32, maxExamined, maxOut int) (events []queue.ReadyEvent, nextStripe uint32, examined int) {
+	if p == nil || len(p.stripes) == 0 {
+		return nil, 0, 0
+	}
+	numStripes := uint32(len(p.stripes))
+	start := startStripe % numStripes
+	if maxExamined <= 0 || maxOut <= 0 {
+		return nil, start, 0
+	}
+	out := make([]queue.ReadyEvent, 0, min(maxOut, 64))
+	nextStripe = start
+	for step := range numStripes {
+		stripeIdx := (start + step) % numStripes
+		nextStripe = (stripeIdx + 1) % numStripes
+		st := &p.stripes[stripeIdx]
+		st.mu.Lock()
+		for qid := range st.liveQIDs {
+			examined++
+			h, d, ok := st.store.LookupByID(qid)
+			if ok {
+				if ptr, okPtr := st.store.PointerKeyFor(d); okPtr &&
+					!d.HasFlag(desc.FlagParked) &&
+					!p.tracker.isPointerPaused(ptr) &&
+					(!d.HasFlag(desc.FlagSequential) || d.InProgCount() == 0) {
+					total := int64(d.HotLen()) + int64(d.ColdCount())
+					if total > 0 {
+						provCnt := int64(d.ProvisionalCount())
+						unreserved := maxInt64(0, total-provCnt)
+						awaiting := unreserved == 0 && provCnt > 0
+						var leaseUntil int64
+						if awaiting {
+							leaseUntil = p.prov.MaxExpiryForPointer(ptr)
+						}
+						out = append(out, queue.ReadyEvent{
+							Kind:                    queue.ReadyEventReady,
+							Pointer:                 ptr,
+							MinAtMS:                 p.pointerMinAtLocked(st, h, d),
+							Count:                   unreserved,
+							Priority:                p.tracker.resolvePriority(ptr),
+							ProvisionalCount:        provCnt,
+							AwaitingConfirm:         awaiting,
+							ProvisionalLeaseUntilMS: leaseUntil,
+						})
+					}
+				}
+			}
+			if len(out) >= maxOut || examined >= maxExamined {
+				break
+			}
+		}
+		st.mu.Unlock()
+		if len(out) >= maxOut || examined >= maxExamined {
+			break
+		}
+	}
+	return out, nextStripe, examined
 }
 
 // ReadyPointers returns a snapshot of all currently ready, non-parked,

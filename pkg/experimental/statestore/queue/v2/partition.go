@@ -409,6 +409,7 @@ type Partition struct {
 	recoveredColdPostCkpt   map[recoveredColdKey]int64
 	pendingRewriteDeletes   []pendingColdRewriteDelete
 	pendingQueue            []*queuedEnvelope
+	pendingEnqueueCount     atomic.Int32
 	termCounter             uint64
 	lastAppliedNowMS        int64
 
@@ -427,6 +428,63 @@ type Partition struct {
 	// (Requeue/Unclaim/MutateItemByID) so concurrent provisional ClaimBatch scans
 	// that started before the rewrite skip stale cold candidates in Step 3a.
 	coldMutateGen atomic.Uint64
+
+	// tierTransitionGen is an atomic seqlock counter (odd during in-memory
+	// tier handoffs under commitMu, even at rest) paired with transitioningKeys
+	// for items mid-spill/rewrite across cold I/O so lock-free PrevalidateEnqueue
+	// never misses an item moving between tiers without stalling unrelated keys.
+	tierTransitionGen  atomic.Uint64
+	transitioningCount atomic.Int32
+	transitioningMu    sync.Mutex
+	transitioningKeys  []queue.ItemKey
+}
+
+func (p *Partition) beginTierTransitionLocked() {
+	v := p.tierTransitionGen.Add(1)
+	assertInvariant(v&1 == 1, "queuev2: beginTierTransitionLocked expected odd generation")
+}
+
+func (p *Partition) endTierTransitionLocked() {
+	v := p.tierTransitionGen.Add(1)
+	assertInvariant(v&1 == 0, "queuev2: endTierTransitionLocked expected even generation")
+}
+
+func (p *Partition) addTransitioningKey(key queue.ItemKey) {
+	p.transitioningMu.Lock()
+	p.transitioningKeys = append(p.transitioningKeys, key)
+	p.transitioningCount.Add(1)
+	p.transitioningMu.Unlock()
+}
+
+func (p *Partition) clearTransitioningKey(key queue.ItemKey) {
+	p.transitioningMu.Lock()
+	for i := len(p.transitioningKeys) - 1; i >= 0; i-- {
+		if p.transitioningKeys[i] == key {
+			last := len(p.transitioningKeys) - 1
+			p.transitioningKeys[i] = p.transitioningKeys[last]
+			p.transitioningKeys[last] = queue.ItemKey{}
+			p.transitioningKeys = p.transitioningKeys[:last]
+			p.transitioningCount.Add(-1)
+			break
+		}
+	}
+	p.transitioningMu.Unlock()
+}
+
+func (p *Partition) hasTransitioningKey(key queue.ItemKey) bool {
+	if p.transitioningCount.Load() == 0 {
+		return false
+	}
+	p.transitioningMu.Lock()
+	found := false
+	for _, k := range p.transitioningKeys {
+		if k == key {
+			found = true
+			break
+		}
+	}
+	p.transitioningMu.Unlock()
+	return found
 }
 
 // Open initializes a Queue v2 Partition, restoring any persisted checkpoint
@@ -556,6 +614,7 @@ func (p *Partition) Close() error {
 		}
 	}
 	p.pendingQueue = nil
+	p.pendingEnqueueCount.Store(0)
 	clear(p.reconciledColdQIDs)
 	clear(p.unreconciledColdQIDs)
 	clear(p.recoveredColdPostCkpt)
@@ -2947,78 +3006,94 @@ func (p *Partition) TryReclaimBytes(targetBytes int64) int64 {
 			if !ok || d.HotLen() == 0 || d.ProvisionalCount() > 0 {
 				continue
 			}
+			p.beginTierTransitionLocked()
 			popped, _ := p.popEvictableTailLocked(st, h, 8, appliedSeq, 0, queue.ItemKey{}, false, nil)
-			if len(popped) == 0 {
-				continue
-			}
 			for _, hi := range popped {
 				raw, exists := p.arena.BytesCopy(ArenaHandle(hi.PayloadRef))
 				if !exists {
 					continue
 				}
+				p.addTransitioningKey(hi.ItemKey)
 				batch = append(batch, spillCandidate{qid: qid, item: hi, raw: raw})
 				projected += int64(len(raw))
 			}
+			p.endTierTransitionLocked()
 		}
 		st.mu.Unlock()
 
-		for _, c := range batch {
-			body, derr := decodeItemBody(c.raw)
-			if derr != nil {
-				st.mu.Lock()
-				if h, _, ok := st.store.LookupByID(c.qid); ok {
-					_ = p.pushHotLocked(st, h, c.item)
+		func() {
+			nextClear := 0
+			defer func() {
+				for idx := nextClear; idx < len(batch); idx++ {
+					p.clearTransitioningKey(batch[idx].item.ItemKey)
 				}
-				st.mu.Unlock()
-				continue
-			}
-			if c.item.LastMutSeq > uint64(p.checkpointSeq) && c.item.EnqueueSeq <= uint64(p.checkpointSeq) {
-				if merr := p.persistColdRewriteMarker(ctx, c.item.ItemKey, c.item.EnqueueSeq, c.item.LastMutSeq, 0, c.qid, walSeq); merr != nil {
+			}()
+			for idx, c := range batch {
+				body, derr := decodeItemBody(c.raw)
+				if derr != nil {
 					st.mu.Lock()
 					if h, _, ok := st.store.LookupByID(c.qid); ok {
 						_ = p.pushHotLocked(st, h, c.item)
 					}
 					st.mu.Unlock()
+					p.clearTransitioningKey(c.item.ItemKey)
+					nextClear = idx + 1
 					continue
 				}
-				p.tracker.recordColdRewriteMarker(c.item.ItemKey, c.item.EnqueueSeq, c.item.LastMutSeq, 0, c.qid, false)
-			}
-			if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-				QueueID:     c.qid,
-				AtMS:        c.item.AtMS,
-				ItemKey:     c.item.ItemKey,
-				EnqueueSeq:  c.item.EnqueueSeq,
-				WALSeq:      walSeq,
-				Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
-				Flags:       body.Flags,
-				EncodedLen:  uint32(len(c.raw)),
-				GroupIDHash: groupIDHash64(body.GroupID),
-				Payload:     c.raw,
-			}); serr != nil {
-				// Restore item back to hot on storage error without leaking ArenaHandle.
+				if c.item.LastMutSeq > uint64(p.checkpointSeq) && c.item.EnqueueSeq <= uint64(p.checkpointSeq) {
+					if merr := p.persistColdRewriteMarker(ctx, c.item.ItemKey, c.item.EnqueueSeq, c.item.LastMutSeq, 0, c.qid, walSeq); merr != nil {
+						st.mu.Lock()
+						if h, _, ok := st.store.LookupByID(c.qid); ok {
+							_ = p.pushHotLocked(st, h, c.item)
+						}
+						st.mu.Unlock()
+						p.clearTransitioningKey(c.item.ItemKey)
+						nextClear = idx + 1
+						continue
+					}
+					p.tracker.recordColdRewriteMarker(c.item.ItemKey, c.item.EnqueueSeq, c.item.LastMutSeq, 0, c.qid, false)
+				}
+				if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
+					QueueID:     c.qid,
+					AtMS:        c.item.AtMS,
+					ItemKey:     c.item.ItemKey,
+					EnqueueSeq:  c.item.EnqueueSeq,
+					WALSeq:      walSeq,
+					Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
+					Flags:       body.Flags,
+					EncodedLen:  uint32(len(c.raw)),
+					GroupIDHash: groupIDHash64(body.GroupID),
+					Payload:     c.raw,
+				}); serr != nil {
+					// Restore item back to hot on storage error without leaking ArenaHandle.
+					st.mu.Lock()
+					if h, _, ok := st.store.LookupByID(c.qid); ok {
+						_ = p.pushHotLocked(st, h, c.item)
+					}
+					st.mu.Unlock()
+					p.clearTransitioningKey(c.item.ItemKey)
+					nextClear = idx + 1
+					continue
+				}
+
 				st.mu.Lock()
-				if h, _, ok := st.store.LookupByID(c.qid); ok {
-					_ = p.pushHotLocked(st, h, c.item)
+				if h, d, ok := st.store.LookupByID(c.qid); ok {
+					coldCount := d.ColdCount() + 1
+					coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
+					coldMin, coldHeadSeq = updateColdMin(coldMin, coldHeadSeq, hasCold, c.item.AtMS, c.item.EnqueueSeq)
+					_ = p.setColdStateLocked(st, h, d, coldCount, coldMin, coldHeadSeq)
 				}
 				st.mu.Unlock()
-				continue
-			}
+				p.clearTransitioningKey(c.item.ItemKey)
+				nextClear = idx + 1
 
-			st.mu.Lock()
-			if h, d, ok := st.store.LookupByID(c.qid); ok {
-				coldCount := d.ColdCount() + 1
-				coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
-				coldMin, coldHeadSeq = updateColdMin(coldMin, coldHeadSeq, hasCold, c.item.AtMS, c.item.EnqueueSeq)
-				_ = p.setColdStateLocked(st, h, d, coldCount, coldMin, coldHeadSeq)
+				if p.arena.Free(ArenaHandle(c.item.PayloadRef)) {
+					freed += int64(len(c.raw))
+				}
+				p.itemPtrHint.Delete(c.item.ItemKey)
+				p.markDirtyCheckpointLocked()
 			}
-			st.mu.Unlock()
-
-			if p.arena.Free(ArenaHandle(c.item.PayloadRef)) {
-				freed += int64(len(c.raw))
-			}
-			p.itemPtrHint.Delete(c.item.ItemKey)
-			p.markDirtyCheckpointLocked()
-		}
+		}()
 	}
 	return freed
 }

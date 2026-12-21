@@ -11,6 +11,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
@@ -866,6 +867,9 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 			"inngest_statestore_queue_coldlog_halted",
 			"inngest_statestore_queue_read_pool_in_use_bytes",
 			"inngest_statestore_queue_pending_delta_entries",
+			"inngest_statestore_queue_cold_segment_missing_total",
+			"inngest_statestore_queue_ready_hub_overflowed",
+			"inngest_statestore_queue_ready_hub_rotate_probes_total",
 		} {
 			_, ok := gaugeValue(t, gaugeName, nil)
 			require.True(t, ok, "expected Queue v2 metric %s", gaugeName)
@@ -881,4 +885,166 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 		_, okSealed := gaugeValue(t, "inngest_statestore_queue_coldlog_segments", map[string]string{"state": "sealed"})
 		require.True(t, okSealed, "expected sealed coldlog segment gauge")
 	})
+}
+
+func TestQueueV2MetricsPartitionMoveOutNoDeltaSpike(t *testing.T) {
+	ensureTestMeterProvider()
+
+	rpcAddr := reserveTCPAddr(t)
+	raftAddr := reserveTCPAddr(t)
+	cfg := Config{
+		NodeID:              "qv2-moveout-1",
+		AZ:                  "az-a",
+		ShardKinds:          cluster.NewShardKindSet(cluster.ShardKindQueue),
+		BindAddr:            rpcAddr,
+		AdvertiseAddr:       rpcAddr,
+		RaftAddr:            raftAddr,
+		HTTPAddr:            "127.0.0.1:0",
+		DataDir:             t.TempDir(),
+		QueueShardCount:     1,
+		QueuePartitionCount: 2,
+		ReplicationFactor:   1,
+		BootstrapExpect:     1,
+		KeyTTL:              24 * time.Hour,
+		Security: SecurityConfig{
+			LoopbackOnly: true,
+		},
+		Observability: ObservabilityConfig{
+			Metrics:         MetricsPrometheus,
+			MetricsInterval: time.Hour,
+		},
+		Admission: AdmissionConfig{
+			DisableDiskAdmission: true,
+		},
+		Tuning: TuningConfig{
+			QueueV2:                     true,
+			QueueUseMemColdIndex:        true,
+			QueueUseMemCold:             true,
+			QueuePebblePoolDBs:          1,
+			QueueDirectColdLeadMS:       60_000,
+			QueueMaxSegmentsPerSST:      64,
+			QueueMaxSSTDueSpanMS:        30_000,
+			QueueColdLogSegmentBytes:    64 << 10,
+			QueueColdLogSealIdleAge:     5 * time.Second,
+			QueueReadPoolMaxBytes:       8 << 20,
+			QueueReadPoolMaxTenantBytes: 2 << 20,
+			ReportInterval:              50 * time.Millisecond,
+			StepInterval:                100 * time.Millisecond,
+			DrainTimeout:                5 * time.Second,
+			TuneRaft:                    fastTestRaft,
+		},
+		Logger: logger.VoidLogger(),
+	}
+
+	s, err := New(cfg)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		s.CutDrain()
+		_ = s.Stop(stopCtx)
+	})
+
+	require.NoError(t, s.Start(ctx))
+	require.NoError(t, s.WaitReady(ctx))
+
+	tbl := s.Coordinator().Table()
+	require.NotNil(t, tbl)
+	require.Len(t, tbl.QueueShardIDs, 1)
+	sid := tbl.QueueShardIDs[0]
+
+	qg := s.Node().QueueGroup(sid)
+	require.NotNil(t, qg)
+	partIDs := qg.PrimaryPartitionIDs()
+	require.Len(t, partIDs, 2, "expected 2 active partitions mounted in QueueGroup")
+	partA, partB := partIDs[0], partIDs[1]
+	epochA, okA := qg.PartitionEpoch(partA)
+	require.True(t, okA)
+	epochB, okB := qg.PartitionEpoch(partB)
+	require.True(t, okB)
+
+	// Accumulate non-zero SSTIngestsTotal on both partitions (2 ingests on partA, 3 on partB).
+	nowMS := time.Now().UnixMilli()
+	enqueueColdAndIngest := func(pid partition.PartitionID, ep partition.OwnershipEpoch, tag string, count int) {
+		var l1, l4, grp [16]byte
+		copy(l1[:], tag)
+		copy(l4[:], tag)
+		copy(grp[:], tag)
+		ptr := stqueue.PointerKey{
+			Scope:     stqueue.ScopePath{L1: l1, L4: l4},
+			BucketVer: 1,
+			BucketID:  1,
+			KeyHash:   uint64(pid),
+		}
+		for i := range count {
+			_, eerr := qg.Enqueue(ctx, pid, ep, stqueue.EnqueueReq{
+				Pointer: ptr,
+				ItemID:  []byte(tag + "-" + string(rune('a'+i))),
+				GroupID: grp,
+				AtMS:    nowMS + 120_000 + int64(i*100),
+				Payload: []byte("moveout-cold-payload"),
+			})
+			require.NoError(t, eerr)
+			require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+			_, ferr := qg.FlushColdPendingSST(ctx)
+			require.NoError(t, ferr)
+		}
+	}
+	enqueueColdAndIngest(partA, epochA, "partA", 2)
+	enqueueColdAndIngest(partB, epochB, "partB", 3)
+
+	snapBefore := qg.V2PartitionCountersSnapshot()
+	require.Len(t, snapBefore, 2)
+	require.GreaterOrEqual(t, snapBefore[partA].SSTIngestsTotal, uint64(2))
+	require.GreaterOrEqual(t, snapBefore[partB].SSTIngestsTotal, uint64(3))
+
+	// Baseline flush establishes per-partition counter baselines.
+	s.FlushMetrics(ctx)
+	ingestsAfterBaseline, ok := gaugeValue(t, "inngest_statestore_queue_sst_ingests_total", nil)
+	require.True(t, ok)
+	recycledAfterBaseline, ok := gaugeValue(t, "inngest_statestore_queue_coldlog_recycled_total", nil)
+	require.True(t, ok)
+
+	// Move out (freeze + reclaim) partA from the QueueGroup so the group-wide
+	// sum drops while partB survives with its lifetime SSTIngestsTotal >= 3.
+	_, err = qg.FreezePartition(ctx, cluster.PartFreezeReq{
+		GroupID:       sid,
+		PartitionID:   partA,
+		ExpectedEpoch: epochA,
+	})
+	require.NoError(t, err)
+	_, err = qg.ReclaimPartition(ctx, cluster.PartReclaimReq{
+		GroupID:            sid,
+		PartitionID:        partA,
+		ReclaimBelowEpoch:  epochA + 1,
+		ExpectedLocalEpoch: epochA,
+	})
+	require.NoError(t, err)
+	require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+
+	snapAfterMove := qg.V2PartitionCountersSnapshot()
+	require.Len(t, snapAfterMove, 1)
+	require.Contains(t, snapAfterMove, partB)
+	require.NotContains(t, snapAfterMove, partA)
+
+	// Flush metrics again: delta MUST be 0 (not a spike equal to partB's lifetime count).
+	s.FlushMetrics(ctx)
+	ingestsAfterMoveOut, ok := gaugeValue(t, "inngest_statestore_queue_sst_ingests_total", nil)
+	require.True(t, ok)
+	require.Equal(t, ingestsAfterBaseline, ingestsAfterMoveOut,
+		"partition move-out must emit 0 delta, not a false reset spike")
+	recycledAfterMoveOut, ok := gaugeValue(t, "inngest_statestore_queue_coldlog_recycled_total", nil)
+	require.True(t, ok)
+	require.Equal(t, recycledAfterBaseline, recycledAfterMoveOut)
+
+	// Subsequent activity on surviving partB must still emit exact positive deltas.
+	enqueueColdAndIngest(partB, epochB, "partB-post", 1)
+	s.FlushMetrics(ctx)
+	ingestsAfterPost, ok := gaugeValue(t, "inngest_statestore_queue_sst_ingests_total", nil)
+	require.True(t, ok)
+	require.Equal(t, ingestsAfterMoveOut+1, ingestsAfterPost,
+		"surviving partition must continue emitting exact +1 deltas after sibling move-out")
 }

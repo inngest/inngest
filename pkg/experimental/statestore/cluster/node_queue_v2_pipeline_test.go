@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -298,8 +299,10 @@ func TestNodeQueueV2PipelinedConfirmAckAndVolatileClaim(t *testing.T) {
 
 	require.Zero(t, doubleLease.Load(), "zero cold double-leases allowed during concurrent ConfirmLeaseBatch + ClaimBatch")
 	require.GreaterOrEqual(t, hook.maxInFlight.Load(), int32(4), "ConfirmLeaseBatch must pipeline concurrently across WAL commit RTT")
-	require.Less(t, confirmElapsed, 80*time.Millisecond,
-		"20 pipelined confirms with 5ms delay must complete well below serialized 100ms (got %v)", confirmElapsed)
+	if !lockrank.Enabled {
+		require.Less(t, confirmElapsed, 80*time.Millisecond,
+			"20 pipelined confirms with 5ms delay must complete well below serialized 100ms (got %v)", confirmElapsed)
+	}
 
 	// Confirm the second batch of cold items as well.
 	var confirm2WG sync.WaitGroup
@@ -405,8 +408,10 @@ func TestNodeQueueV2PipelinedConfirmAckAndVolatileClaim(t *testing.T) {
 
 	require.Zero(t, resurrection.Load(), "zero cold ack-resurrections allowed")
 	require.GreaterOrEqual(t, hook.maxInFlight.Load(), int32(4), "Ack/Commit/Enqueue must pipeline concurrently")
-	require.Less(t, ackElapsed, 100*time.Millisecond,
-		"pipelined ack+commit+enqueue batch must complete well below serialized 200ms (got %v)", ackElapsed)
+	if !lockrank.Enabled {
+		require.Less(t, ackElapsed, 100*time.Millisecond,
+			"pipelined ack+commit+enqueue batch must complete well below serialized 200ms (got %v)", ackElapsed)
+	}
 
 	// 4. Replay exact WAL log to follower and assert exact state parity with zero
 	// follower cold reads or exact-index probes.
@@ -1220,5 +1225,569 @@ func TestNodeQueueV2MaintKeepsYoungPendingDeltaScheduledUntilAgeFlush(t *testing
 		rc.node.runQueueMaintPass(ctx)
 		require.False(t, rc.qg.HasMaintenanceWork(), "%s must return to idle after SST flush", rc.name)
 		require.Zero(t, rc.node.queueMaintDirty.Len(), "%s must drop from queueMaintDirty when idle", rc.name)
+	}
+}
+
+// TestNodeQueueV2DeferEngineApplyStepDownMixedPipeline verifies that under
+// production DeferEngineApply=true, when mixed pipelined mutations (Enqueue,
+// ConfirmLeaseBatch, AckLeaseBatch, CommitLease) run concurrently and the leader
+// steps down mid-pipeline, every acknowledged mutation survives intact on the
+// newly promoted leader with exact state parity.
+func TestNodeQueueV2DeferEngineApplyStepDownMixedPipeline(t *testing.T) {
+	ctx := context.Background()
+	clk := newOffsetWallClock()
+
+	pri, partIDs := openTestPipelinedQueueGroup(t, 4601, clk, queuev2.RolePrimary, false, 1)
+	fol, _ := openTestPipelinedQueueGroup(t, 4602, clk, queuev2.RoleFollower, true, 1)
+	partID := partIDs[0]
+	epoch := partition.OwnershipEpoch(1)
+
+	// Replicate synchronously to follower inside the hook so every ACKed write
+	// is genuinely durable on the follower before SetCommittedLSN fires.
+	var (
+		replMu      sync.Mutex
+		stoppedRepl bool
+		pendingRecs []wal.Record
+		nextCommit  uint64
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+	)
+	pri.SetReplicationHook(repHookFunc(func(rctx context.Context, rec wal.Record) error {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		tm := time.NewTimer(3 * time.Millisecond)
+		select {
+		case <-tm.C:
+		case <-rctx.Done():
+			tm.Stop()
+			return rctx.Err()
+		}
+
+		replMu.Lock()
+		if stoppedRepl {
+			replMu.Unlock()
+			return engine.ErrFenced
+		}
+		pendingRecs = append(pendingRecs, rec)
+		// Sort pending records and ship contiguous prefix to follower.
+		for i := 1; i < len(pendingRecs); i++ {
+			for j := i; j > 0 && pendingRecs[j].LSN < pendingRecs[j-1].LSN; j-- {
+				pendingRecs[j], pendingRecs[j-1] = pendingRecs[j-1], pendingRecs[j]
+			}
+		}
+		var ship []wal.Record
+		for len(pendingRecs) > 0 && pendingRecs[0].LSN == nextCommit+1 {
+			ship = append(ship, pendingRecs[0])
+			nextCommit = pendingRecs[0].LSN
+			pendingRecs = pendingRecs[1:]
+		}
+		commitTo := nextCommit
+		if len(ship) > 0 {
+			if err := fol.ApplyReplicatedWithCommit(ship, commitTo); err != nil {
+				replMu.Unlock()
+				return err
+			}
+		}
+		replMu.Unlock()
+
+		if commitTo > 0 {
+			pri.SetCommittedLSN(commitTo)
+		}
+		return nil
+	}))
+
+	scope := makeQueueV2Scope16(0xE101, 1)
+	nowMS := clk.NowMS()
+	const numPtrs = 12
+	ptrs := make([]stqueue.PointerKey, numPtrs)
+	seeded := make([]queuev2.ClaimedItem, numPtrs)
+
+	// Seed 12 items and claim half provisionally (for ConfirmLeaseBatch) and
+	// half as confirmed leases (for AckLeaseBatch / CommitLease).
+	for i := range numPtrs {
+		ptrs[i] = makeQueuePointerForGroup(scope, uint64(i+1), 1)
+		_, err := pri.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+			Pointer: ptrs[i],
+			ItemID:  fmt.Appendf(nil, "sd-seed-%02d", i),
+			GroupID: makeQueueV2Scope16(0xE102, uint64(i+1)),
+			AtMS:    nowMS,
+			Payload: bytes.Repeat([]byte{'s'}, 256),
+		})
+		require.NoError(t, err)
+	}
+	require.NoError(t, pri.FlushPendingReplicatedContext(ctx))
+
+	for i := range numPtrs {
+		cb, err := pri.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+			Pointer:     ptrs[i],
+			MaxItems:    1,
+			LeaseTTLMS:  30_000,
+			Provisional: i < 4,
+			ClientID:    fmt.Sprintf("sd-w-%d", i),
+		})
+		require.NoError(t, err)
+		require.Len(t, cb.Items, 1)
+		seeded[i] = cb.Items[0]
+	}
+
+	var (
+		ackMu         sync.Mutex
+		ackedEnqueues = make(map[stqueue.ItemKey]stqueue.PointerKey)
+		ackedConfirms = make(map[stqueue.ItemKey]bool)
+		ackedRemovals = make(map[stqueue.ItemKey]bool)
+		ackedCommitCh = make(map[stqueue.ItemKey]stqueue.PointerKey)
+		anySucceeded  atomic.Int32
+		wg            sync.WaitGroup
+	)
+	recordAck := func(fn func()) {
+		ackMu.Lock()
+		fn()
+		ackMu.Unlock()
+		anySucceeded.Add(1)
+	}
+
+	// Launch mixed concurrent pipelined operations.
+	for i := range numPtrs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			switch {
+			case idx < 4:
+				res, err := pri.ConfirmLeaseBatch(ctx, partID, epoch, stqueue.ConfirmLeaseBatchReq{
+					Items: []stqueue.ConfirmLeaseReq{{
+						ItemIDHash: seeded[idx].ItemKey,
+						LeaseToken: seeded[idx].Token.Token,
+						LeaseTTLMS: 30_000,
+						ClientID:   fmt.Sprintf("sd-w-%d", idx),
+					}},
+				})
+				if err == nil && len(res.Results) == 1 && res.Results[0].Err == nil {
+					recordAck(func() { ackedConfirms[seeded[idx].ItemKey] = true })
+				}
+			case idx < 8:
+				res, err := pri.AckLeaseBatch(ctx, partID, epoch, stqueue.AckLeaseBatchReq{
+					Items: []stqueue.AckLeaseReq{{
+						ItemIDHash: seeded[idx].ItemKey,
+						LeaseToken: seeded[idx].Token.Token,
+						ClientID:   fmt.Sprintf("sd-w-%d", idx),
+					}},
+				})
+				if err == nil && len(res.Results) == 1 && res.Results[0].Err == nil {
+					recordAck(func() { ackedRemovals[seeded[idx].ItemKey] = true })
+				}
+			default:
+				childID := fmt.Appendf(nil, "sd-commit-child-%02d", idx)
+				childKey := stqueue.HashItemID(childID)
+				_, _, err := pri.CommitLeaseWire(ctx, partID, epoch, stqueue.CommitLeaseReq{
+					Ack: stqueue.AckLeaseReq{
+						ItemIDHash: seeded[idx].ItemKey,
+						ClientID:   fmt.Sprintf("sd-w-%d", idx),
+					},
+					Next: []stqueue.EnqueueReq{{
+						Pointer: ptrs[idx],
+						ItemID:  childID,
+						GroupID: makeQueueV2Scope16(0xE103, uint64(idx+1)),
+						AtMS:    nowMS,
+						Payload: []byte("commit-child"),
+					}},
+				}, seeded[idx].Token.Token)
+				if err == nil {
+					recordAck(func() {
+						ackedRemovals[seeded[idx].ItemKey] = true
+						ackedCommitCh[childKey] = ptrs[idx]
+					})
+				}
+			}
+		}(i)
+
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := fmt.Appendf(nil, "sd-enq-%02d", idx)
+			resp, err := pri.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+				Pointer: ptrs[idx],
+				ItemID:  id,
+				GroupID: makeQueueV2Scope16(0xE104, uint64(idx+1)),
+				AtMS:    nowMS,
+				Payload: []byte("enq-val"),
+			})
+			if err == nil {
+				recordAck(func() { ackedEnqueues[resp.ItemKey] = ptrs[idx] })
+			}
+		}(i)
+	}
+
+	// Wait until pipelined traffic is actively executing, then step down leader mid-pipeline.
+	require.Eventually(t, func() bool {
+		return anySucceeded.Load() >= 4
+	}, 5*time.Second, time.Millisecond)
+
+	_, _, _, err := pri.Fence()
+	require.NoError(t, err)
+	pri.OnSteppedDown()
+	replMu.Lock()
+	stoppedRepl = true
+	replMu.Unlock()
+
+	wg.Wait()
+	require.GreaterOrEqual(t, maxInFlight.Load(), int32(2), "mixed ops must pipeline concurrently")
+
+	// Promote follower to new primary and verify every acknowledged mutation survived.
+	require.NoError(t, fol.FlushPendingReplicatedContext(ctx))
+	fol.Unfence(pri.Term() + 1)
+	fol.OnBecamePrimary()
+	fol.SetReplicationHook(rf1CommitHook{g: fol})
+
+	for k, ptr := range ackedEnqueues {
+		payload, found, gerr := fol.GetItemPayload(ctx, partID, epoch, ptr, k)
+		require.NoError(t, gerr)
+		require.True(t, found, "acknowledged Enqueue %x must survive on new leader", k)
+		require.Equal(t, []byte("enq-val"), payload)
+	}
+	for k, ptr := range ackedCommitCh {
+		payload, found, gerr := fol.GetItemPayload(ctx, partID, epoch, ptr, k)
+		require.NoError(t, gerr)
+		require.True(t, found, "acknowledged CommitLease child %x must survive on new leader", k)
+		require.Equal(t, []byte("commit-child"), payload)
+	}
+	for k := range ackedConfirms {
+		payload, gerr := fol.ReadLeasedPayload(ctx, partID, epoch, k)
+		require.NoError(t, gerr, "acknowledged ConfirmLease %x must remain leased on new leader", k)
+		require.Len(t, payload, 256)
+	}
+	for k := range ackedRemovals {
+		_, gerr := fol.ReadLeasedPayload(ctx, partID, epoch, k)
+		require.ErrorIs(t, gerr, stqueue.ErrNotFound, "acknowledged Ack/CommitLease removal %x must stay deleted on new leader", k)
+	}
+}
+
+// TestNodeQueueV2DeferEngineApplyCommitTimeoutRetry verifies that under
+// production DeferEngineApply=true, when an initial Enqueue times out waiting
+// for quorum commit (returning ErrMutationOutcomeUnknown) and the WAL record
+// subsequently commits asynchronously, a retry with the same ItemID cleanly
+// observes ErrDuplicateItem without corrupting stagedItemKeys or diverging
+// primary vs follower state.
+func TestNodeQueueV2DeferEngineApplyCommitTimeoutRetry(t *testing.T) {
+	ctx := context.Background()
+	clk := newOffsetWallClock()
+
+	pri, partIDs := openTestPipelinedQueueGroup(t, 4611, clk, queuev2.RolePrimary, false, 1)
+	fol, _ := openTestPipelinedQueueGroup(t, 4612, clk, queuev2.RoleFollower, true, 1)
+	partID := partIDs[0]
+	epoch := partition.OwnershipEpoch(1)
+
+	releaseCh := make(chan struct{})
+	firstEntered := make(chan struct{}, 1)
+	var firstDone atomic.Bool
+	var committedRecs []wal.Record
+	var mu sync.Mutex
+
+	pri.SetReplicationHook(repHookFunc(func(rctx context.Context, rec wal.Record) error {
+		if firstDone.CompareAndSwap(false, true) {
+			select {
+			case firstEntered <- struct{}{}:
+			default:
+			}
+			// Simulate caller timeout while the replicated write commits asynchronously
+			// after releaseCh is closed.
+			go func(r wal.Record) {
+				<-releaseCh
+				mu.Lock()
+				committedRecs = append(committedRecs, r)
+				mu.Unlock()
+				pri.SetCommittedLSN(r.LSN)
+			}(rec)
+			<-rctx.Done()
+			return rctx.Err()
+		}
+		mu.Lock()
+		committedRecs = append(committedRecs, rec)
+		mu.Unlock()
+		pri.SetCommittedLSN(rec.LSN)
+		return nil
+	}))
+
+	scope := makeQueueV2Scope16(0xE201, 1)
+	ptr := makeQueuePointerForGroup(scope, 1, 1)
+	req := stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("timeout-retry-item-1"),
+		GroupID: makeQueueV2Scope16(0xE202, 1),
+		AtMS:    clk.NowMS(),
+		Payload: []byte("timeout-payload"),
+	}
+
+	shortCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	_, err := pri.Enqueue(shortCtx, partID, epoch, req)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, engine.ErrMutationOutcomeUnknown) || errors.Is(err, context.DeadlineExceeded),
+		"expected timeout or ErrMutationOutcomeUnknown, got %v", err)
+
+	// Start a retry while the first record is still uncommitted in stagedItemKeys,
+	// then release the first commit. The retry must wait for commit and reject
+	// cleanly with ErrDuplicateItem rather than double-enqueuing.
+	retryDone := make(chan error, 1)
+	go func() {
+		_, rerr := pri.Enqueue(ctx, partID, epoch, req)
+		retryDone <- rerr
+	}()
+	time.Sleep(10 * time.Millisecond)
+	close(releaseCh)
+
+	select {
+	case rerr := <-retryDone:
+		require.ErrorIs(t, rerr, stqueue.ErrDuplicateItem)
+	case <-time.After(5 * time.Second):
+		t.Fatal("retry Enqueue deadlocked after delayed commit")
+	}
+
+	require.NoError(t, pri.FlushPendingReplicatedContext(ctx))
+	mu.Lock()
+	recs := append([]wal.Record(nil), committedRecs...)
+	mu.Unlock()
+	require.NotEmpty(t, recs)
+	require.NoError(t, fol.ApplyReplicatedWithCommit(recs, recs[len(recs)-1].LSN))
+	require.NoError(t, fol.FlushPendingReplicatedContext(ctx))
+
+	priStats := pri.Partition(partID).Stats()
+	folStats := fol.Partition(partID).Stats()
+	require.Equal(t, int64(1), priStats.HotItems)
+	require.Equal(t, priStats.HotItems, folStats.HotItems)
+	require.Equal(t, priStats.AppliedSeq, folStats.AppliedSeq)
+}
+
+// TestNodeQueueV2DeferEngineApplyDeleteWALPinNotClearedEarly verifies that
+// under production DeferEngineApply=true, acknowledging a cold item keeps
+// WALReclaimFloor pinned until Checkpoint flushes Pebble, so a crash before
+// Checkpoint replays the delete cleanly with zero cold ack resurrection, and
+// Checkpoint clears WALReclaimFloor back to 0.
+func TestNodeQueueV2DeferEngineApplyDeleteWALPinNotClearedEarly(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_500_000, 0))
+
+	walFS := sim.NewSimFS(sim.NewRand(4621))
+	metaFS := sim.NewSimFS(sim.NewRand(4622))
+	openColdFS, removeColdFS := newSimColdLogFSFactory(4623)
+
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+	require.NoError(t, err)
+	defer func() { _ = mp.Close() }()
+
+	openQG := func() (*QueueGroup, *wal.WAL) {
+		w, werr := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, werr)
+		qg, qerr := OpenQueueGroup(QueueGroupConfig{
+			GroupID:              1,
+			NodeID:               "pin-node",
+			WAL:                  w,
+			MemDB:                mp.DBForGroup(1),
+			MetaFS:               metaFS,
+			Clock:                clk,
+			StartFenced:          false,
+			InitialRole:          queuev2.RolePrimary,
+			CommitTracking:       true,
+			DeferEngineApply:     true,
+			ColdLogFSFactory:     openColdFS,
+			ColdLogRemoveFS:      removeColdFS,
+			ColdLogSegmentSize:   64 << 10,
+			DirectColdLeadMS:     60_000,
+			ColdLogDisableAdvise: true,
+		})
+		require.NoError(t, qerr)
+		qg.SetReplicationHook(rf1CommitHook{g: qg})
+		return qg, w
+	}
+
+	qg, w := openQG()
+	partID := partition.PartitionID(uint64(DefaultQueuePartitionIDBase) + 1)
+	epoch := partition.OwnershipEpoch(1)
+	qg.recordCPKnownEpoch(partID, epoch)
+	qg.recordCPActivatedEpoch(partID, epoch)
+	_, err = qg.ensurePartition(ctx, partID, epoch, true, epoch)
+	require.NoError(t, err)
+
+	scope := makeQueueV2Scope16(0xE301, 1)
+	ptr := makeQueuePointerForGroup(scope, 1, 1)
+	itemID := []byte("cold-delete-pin-item")
+	_, err = qg.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  itemID,
+		GroupID: makeQueueV2Scope16(0xE302, 1),
+		AtMS:    clk.NowMS() + 120_000,
+		Payload: bytes.Repeat([]byte{'p'}, 1024),
+	})
+	require.NoError(t, err)
+	require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+	_, err = qg.Checkpoint(ctx)
+	require.NoError(t, err)
+	require.Zero(t, qg.WALReclaimFloor(), "Checkpoint must clear initial WALReclaimFloor")
+
+	// Advance clock so cold item is due, claim, confirm, and ack it.
+	clk.Advance(130 * time.Second)
+	cb, err := qg.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+		Pointer:    ptr,
+		MaxItems:   1,
+		LeaseTTLMS: 30_000,
+		ClientID:   "pin-worker",
+	})
+	require.NoError(t, err)
+	require.Len(t, cb.Items, 1)
+	require.True(t, cb.Items[0].IsCold)
+
+	require.NoError(t, qg.AckLease(ctx, partID, epoch, queuev2.AckLeaseReq{
+		ItemKey:  cb.Items[0].ItemKey,
+		Token:    cb.Items[0].Token,
+		ClientID: "pin-worker",
+	}))
+	ackLSN := qg.AppliedLSN()
+	require.Positive(t, ackLSN)
+
+	// Before Checkpoint, both group WALReclaimFloor and coldStore WALReclaimFloor
+	// MUST remain pinned at <= ackLSN so WAL reclaim cannot discard the cold delete.
+	groupFloor := qg.WALReclaimFloor()
+	require.NotZero(t, groupFloor, "group WALReclaimFloor must stay pinned after cold AckLease before Checkpoint")
+	require.LessOrEqual(t, groupFloor, ackLSN)
+
+	part := qg.partition(partID)
+	require.NotNil(t, part)
+	coldFloor := part.coldStore.WALReclaimFloor()
+	require.NotZero(t, coldFloor, "coldStore delete WAL pin must stay pinned before flush/Checkpoint")
+	require.LessOrEqual(t, coldFloor, ackLSN)
+
+	// Simulate abrupt crash without calling Checkpoint and reopen from WAL.
+	require.NoError(t, qg.Close())
+	require.NoError(t, w.Close())
+
+	qg2, w2 := openQG()
+	defer func() {
+		_ = qg2.Close()
+		_ = w2.Close()
+	}()
+	qg2.recordCPKnownEpoch(partID, epoch)
+	qg2.recordCPActivatedEpoch(partID, epoch)
+	qg2.MarkCPActivated(partID, epoch)
+	require.NoError(t, qg2.FlushPendingReplicatedContext(ctx))
+
+	// Replayed delete must hold: zero cold ack resurrection on ClaimBatch.
+	cbAfter, err := qg2.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    4,
+		LeaseTTLMS:  30_000,
+		Provisional: true,
+		ClientID:    "post-crash",
+	})
+	require.NoError(t, err)
+	require.Empty(t, cbAfter.Items, "acked cold item must not resurrect after crash replay")
+
+	// Checkpoint on the recovered group clears WALReclaimFloor cleanly back to 0.
+	_, err = qg2.Checkpoint(ctx)
+	require.NoError(t, err)
+	require.Zero(t, qg2.WALReclaimFloor(), "Checkpoint after recovery must clear WALReclaimFloor to 0")
+}
+
+// TestNodeQueueV2PipelinedStageApplyNoSkippedLSN verifies that atomic
+// StageWithLSNHook applyQueue registration prevents concurrent Commit/Apply
+// from advancing appliedGroupLSN past an in-flight staged LSN under heavy
+// concurrent Enqueue + ClaimBatch + AckLease pipelining.
+func TestNodeQueueV2PipelinedStageApplyNoSkippedLSN(t *testing.T) {
+	ctx := context.Background()
+	clk := newOffsetWallClock()
+	qg, partIDs := openTestPipelinedQueueGroup(t, 4631, clk, queuev2.RolePrimary, false, 2)
+	epoch := partition.OwnershipEpoch(1)
+
+	qg.SetReplicationHook(rf1CommitHook{g: qg})
+
+	stopApplier := make(chan struct{})
+	var applierWG sync.WaitGroup
+	applierWG.Add(1)
+	go func() {
+		defer applierWG.Done()
+		for {
+			select {
+			case <-stopApplier:
+				return
+			default:
+				_ = qg.PersistAndApplyCommitted()
+			}
+		}
+	}()
+
+	const workers = 8
+	const iters = 30
+	var (
+		wg     sync.WaitGroup
+		errMu  sync.Mutex
+		opErrs []error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		opErrs = append(opErrs, err)
+		errMu.Unlock()
+	}
+
+	wg.Add(workers)
+	for w := range workers {
+		partID := partIDs[w%len(partIDs)]
+		ptr := makeQueuePointerForGroup(makeQueueV2Scope16(0xE400+uint64(w), 1), uint64(w+1), 1)
+		go func(workerID int, pid partition.PartitionID, p stqueue.PointerKey) {
+			defer wg.Done()
+			for i := range iters {
+				_, err := qg.Enqueue(ctx, pid, epoch, stqueue.EnqueueReq{
+					Pointer: p,
+					ItemID:  fmt.Appendf(nil, "no-skip-w%d-i%d", workerID, i),
+					GroupID: makeQueueV2Scope16(0xE450+uint64(workerID), uint64(i+1)),
+					AtMS:    clk.NowMS(),
+					Payload: []byte("stage-hook-payload"),
+				})
+				if err != nil {
+					recordErr(fmt.Errorf("enqueue w=%d i=%d: %w", workerID, i, err))
+					return
+				}
+				cb, err := qg.ClaimBatch(ctx, pid, epoch, queuev2.ClaimBatchReq{
+					Pointer:    p,
+					MaxItems:   1,
+					LeaseTTLMS: 30_000,
+					ClientID:   fmt.Sprintf("w-%d", workerID),
+				})
+				if err != nil {
+					recordErr(fmt.Errorf("claim w=%d i=%d: %w", workerID, i, err))
+					return
+				}
+				if len(cb.Items) != 1 {
+					recordErr(fmt.Errorf("claim w=%d i=%d: got %d items, want 1", workerID, i, len(cb.Items)))
+					return
+				}
+				if err := qg.AckLease(ctx, pid, epoch, queuev2.AckLeaseReq{
+					ItemKey:  cb.Items[0].ItemKey,
+					Token:    cb.Items[0].Token,
+					ClientID: fmt.Sprintf("w-%d", workerID),
+				}); err != nil {
+					recordErr(fmt.Errorf("ack w=%d i=%d: %w", workerID, i, err))
+					return
+				}
+			}
+		}(w, partID, ptr)
+	}
+	wg.Wait()
+	close(stopApplier)
+	applierWG.Wait()
+
+	require.Empty(t, opErrs, "concurrent Enqueue+ClaimBatch+AckLease must suffer zero ErrMutationOutcomeUnknown or skipped LSNs")
+	require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+	for _, pid := range partIDs {
+		st := qg.Partition(pid).Stats()
+		require.Zero(t, st.HotItems, "partition %d must drain cleanly", pid)
+		require.Zero(t, st.InProgItems, "partition %d must have 0 leaked leases", pid)
 	}
 }

@@ -1219,3 +1219,216 @@ func TestPartitionP0EnqueueSeqInvariantHotPrimaryColdFollowerRequeueAck(t *testi
 		t.Fatalf("follower coldstore still holds acked item: found=%v err=%v", found, err)
 	}
 }
+
+func TestPrevalidateEnqueueConcurrentTierTransitions(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC))
+	h := newTestReplica(t, 701, clk, 91, 1, RolePrimary, func(cfg *Config) {
+		cfg.HotHeadMaxItems = 2
+		cfg.DirectColdLeadMS = 60_000
+	})
+
+	ptr := makePtr(9, 91, 901)
+	now := clk.NowMS()
+	targetID := []byte("tier-transition-target")
+	targetReq := queue.EnqueueReq{
+		Pointer: ptr,
+		GroupID: makeGroupID(now, 901),
+		ItemID:  targetID,
+		AtMS:    now,
+		Payload: []byte("payload-target"),
+	}
+	if _, err := h.part.Enqueue(ctx, targetReq); err != nil {
+		t.Fatalf("Enqueue target: %v", err)
+	}
+
+	stop := make(chan struct{})
+	stopOnce := sync.Once{}
+	var wg sync.WaitGroup
+	stopWorkers := func() {
+		stopOnce.Do(func() { close(stop) })
+		wg.Wait()
+	}
+	var missed atomic.Int64
+	var unrelatedErr atomic.Int64
+	defer stopWorkers()
+	for worker := range 4 {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			otherReq := queue.EnqueueReq{
+				Pointer: ptr,
+				GroupID: makeGroupID(now, 902+uint64(w)),
+				ItemID:  []byte(fmt.Sprintf("unrelated-%d", w)),
+				AtMS:    now,
+				Payload: []byte("x"),
+			}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := h.part.PrevalidateEnqueue(ctx, targetReq); !errors.Is(err, queue.ErrDuplicateItem) && !errors.Is(err, queue.ErrIdempotentDuplicate) {
+					missed.Add(1)
+				}
+				if _, err := h.part.PrevalidateEnqueue(ctx, otherReq); err != nil {
+					unrelatedErr.Add(1)
+				}
+			}
+		}(worker)
+	}
+
+	// Drive target through Hot -> InProg -> Hot -> InProg -> Cold -> InProg -> Hot -> InProg -> Seen.
+	for iter := range 12 {
+		// Hot -> InProg
+		cl, err := h.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 10_000})
+		if err != nil || len(cl.Items) != 1 {
+			t.Fatalf("iter %d hot ClaimBatch: len=%d err=%v", iter, len(cl.Items), err)
+		}
+		tok := cl.Items[0].Token
+		ik := cl.Items[0].ItemKey
+
+		// InProg -> Hot (Requeue near-term)
+		if err := h.part.Requeue(ctx, RequeueReq{
+			ItemKey: ik, Token: tok, NewAtMS: clk.NowMS(),
+		}); err != nil {
+			t.Fatalf("iter %d Requeue hot: %v", iter, err)
+		}
+
+		// Hot -> InProg -> Cold (Requeue far-future)
+		cl, err = h.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 10_000})
+		if err != nil || len(cl.Items) != 1 {
+			t.Fatalf("iter %d hot->cold ClaimBatch: len=%d err=%v", iter, len(cl.Items), err)
+		}
+		farAt := clk.NowMS() + 180_000
+		if err := h.part.Requeue(ctx, RequeueReq{
+			ItemKey: cl.Items[0].ItemKey, Token: cl.Items[0].Token, NewAtMS: farAt,
+		}); err != nil {
+			t.Fatalf("iter %d Requeue cold: %v", iter, err)
+		}
+
+		// Cold -> InProg -> Hot (UnclaimAndPark)
+		clk.Advance(200 * time.Second)
+		cl, err = h.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 10_000})
+		if err != nil || len(cl.Items) != 1 {
+			t.Fatalf("iter %d cold ClaimBatch: len=%d err=%v", iter, len(cl.Items), err)
+		}
+		if err := h.part.UnclaimAndPark(ctx, queue.UnclaimAndParkReq{
+			Pointer: ptr,
+			Items: []queue.AckLeaseReq{{
+				ItemIDHash:   cl.Items[0].ItemKey,
+				LeaseToken:   cl.Items[0].Token.Token,
+				LogicalToken: cl.Items[0].Token,
+			}},
+			RequeueAtMS: clk.NowMS(),
+		}); err != nil {
+			t.Fatalf("iter %d UnclaimAndPark: %v", iter, err)
+		}
+	}
+
+	// Final InProg -> Seen transition with IdempotencyTTLMS.
+	cl, err := h.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 10_000})
+	if err != nil || len(cl.Items) != 1 {
+		t.Fatalf("final ClaimBatch: len=%d err=%v", len(cl.Items), err)
+	}
+	if err := h.part.AckLease(ctx, AckLeaseReq{
+		ItemKey: cl.Items[0].ItemKey, Token: cl.Items[0].Token, IdempotencyTTLMS: 120_000,
+	}); err != nil {
+		t.Fatalf("final AckLease: %v", err)
+	}
+
+	stopWorkers()
+
+	if missed.Load() != 0 {
+		t.Fatalf("PrevalidateEnqueue missed live/seen item %d times during concurrent tier transitions", missed.Load())
+	}
+	if unrelatedErr.Load() != 0 {
+		t.Fatalf("PrevalidateEnqueue failed for unrelated key %d times", unrelatedErr.Load())
+	}
+	if gen := h.part.tierTransitionGen.Load(); gen&1 != 0 {
+		t.Fatalf("tierTransitionGen left odd: %d", gen)
+	}
+	if cnt := h.part.transitioningCount.Load(); cnt != 0 {
+		t.Fatalf("transitioningCount leaked: %d", cnt)
+	}
+}
+
+func TestPendingEnqueueCountOrderingAndRestoreReset(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 10, 11, 0, 0, 0, 0, time.UTC))
+
+	var stageMu sync.Mutex
+	var staged []partition.MutationEnvelope
+	h := newTestReplica(t, 702, clk, 92, 1, RolePrimary, func(cfg *Config) {
+		cfg.DeferEngineApply = true
+		cfg.OnStageEnvelope = func(_ context.Context, env partition.MutationEnvelope) (func(context.Context) error, bool, error) {
+			stageMu.Lock()
+			staged = append(staged, env)
+			stageMu.Unlock()
+			return func(context.Context) error { return nil }, true, nil
+		}
+	})
+
+	ptr := makePtr(9, 92, 902)
+	now := clk.NowMS()
+	req1 := queue.EnqueueReq{
+		Pointer: ptr, GroupID: makeGroupID(now, 911), ItemID: []byte("pend-1"), AtMS: now, Payload: []byte("p1"),
+	}
+	if _, err := h.part.Enqueue(ctx, req1); err != nil {
+		t.Fatalf("Enqueue 1: %v", err)
+	}
+	if got := h.part.pendingEnqueueCount.Load(); got != 1 {
+		t.Fatalf("expected pendingEnqueueCount=1 after deferred Enqueue, got %d", got)
+	}
+	if _, err := h.part.PrevalidateEnqueue(ctx, req1); !errors.Is(err, queue.ErrDuplicateItem) {
+		t.Fatalf("expected ErrDuplicateItem while pending, got %v", err)
+	}
+
+	last1, _ := staged[0].LastSeq()
+	applied, err := h.part.ApplyCommittedBySeq(ctx, last1, partition.GroupLSN(last1))
+	if err != nil || !applied {
+		t.Fatalf("ApplyCommittedBySeq: applied=%v err=%v", applied, err)
+	}
+	if got := h.part.pendingEnqueueCount.Load(); got != 0 {
+		t.Fatalf("expected pendingEnqueueCount=0 after ApplyCommittedBySeq, got %d", got)
+	}
+	if _, err := h.part.PrevalidateEnqueue(ctx, req1); !errors.Is(err, queue.ErrDuplicateItem) {
+		t.Fatalf("expected ErrDuplicateItem after apply, got %v", err)
+	}
+
+	// Checkpoint hot-only partition twice to verify O(1) idle checkpoint skip.
+	info1, err := h.part.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("Checkpoint 1: %v", err)
+	}
+	info2, err := h.part.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("Checkpoint 2: %v", err)
+	}
+	if info2.CheckpointSeq != info1.CheckpointSeq {
+		t.Fatalf("clean-skip checkpoint seq mismatch: %d vs %d", info2.CheckpointSeq, info1.CheckpointSeq)
+	}
+
+	// Stage another deferred enqueue without applying, then RestoreFromCheckpoint
+	// and verify pendingEnqueueCount resets cleanly to 0.
+	req2 := queue.EnqueueReq{
+		Pointer: ptr, GroupID: makeGroupID(now, 912), ItemID: []byte("pend-2"), AtMS: now + 1, Payload: []byte("p2"),
+	}
+	if _, err := h.part.Enqueue(ctx, req2); err != nil {
+		t.Fatalf("Enqueue 2: %v", err)
+	}
+	if got := h.part.pendingEnqueueCount.Load(); got != 1 {
+		t.Fatalf("expected pendingEnqueueCount=1 before RestoreFromCheckpoint, got %d", got)
+	}
+
+	if err := h.part.RestoreFromCheckpoint(ctx, info1.Data); err != nil {
+		t.Fatalf("RestoreFromCheckpoint: %v", err)
+	}
+	if got := h.part.pendingEnqueueCount.Load(); got != 0 {
+		t.Fatalf("expected pendingEnqueueCount=0 after RestoreFromCheckpoint, got %d", got)
+	}
+	if gen := h.part.tierTransitionGen.Load(); gen&1 != 0 {
+		t.Fatalf("tierTransitionGen left odd after RestoreFromCheckpoint: %d", gen)
+	}
+}

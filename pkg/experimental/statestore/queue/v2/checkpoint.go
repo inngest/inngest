@@ -159,10 +159,11 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	if p.reconcileDirtyColdCancelQIDsLocked(ctx, &reconcileNotifs) || p.tracker.hasDirtyColdCancelQIDs() {
 		p.dirtyCheckpoint = true
 	}
-	if cg, ci, cp, bc := p.tracker.counts(); cg > 0 || ci > 0 || cp > 0 || bc > 0 {
-		if p.reconcileEmptyColdStoreLocked(&reconcileNotifs) {
-			p.dirtyCheckpoint = true
-		}
+	if (p.liveColdItems.Load() > 0 || p.dirtyCheckpoint) && p.reconcileEmptyColdStoreLocked(&reconcileNotifs) {
+		p.dirtyCheckpoint = true
+	}
+	if p.dirtyCheckpoint && p.releaseStrandedEmptyPointersLocked(&reconcileNotifs) {
+		p.dirtyCheckpoint = true
 	}
 	if p.reconcileCanceledRunsLocked() {
 		p.dirtyCheckpoint = true
@@ -279,6 +280,7 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	if p.cfg.FS != nil {
 		reconciledDirty := p.reconcileDirtyColdCancelQIDsLocked(ctx, &phase3ReconcileNotifs)
 		reconciledEmptyCold := p.reconcileEmptyColdStoreLocked(&phase3ReconcileNotifs)
+		reconciledStranded := p.releaseStrandedEmptyPointersLocked(&phase3ReconcileNotifs)
 		reconciledRuns := p.reconcileCanceledRunsLocked()
 		liveNoLiveCold := p.hasNoLiveColdLocked()
 		liveMinInProg := p.inProg.MinEnqueueSeq()
@@ -318,7 +320,7 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		// Only mark the checkpoint dirty if Phase 3 reconciled descriptors,
 		// left remaining dirty cold-cancel QIDs, or pruned shadow/scope cancels
 		// still encoded into the Phase 2 snapshot.
-		snapshotChangedInPhase3 = reconciledDirty || reconciledEmptyCold || reconciledRuns || p.tracker.hasDirtyColdCancelQIDs() ||
+		snapshotChangedInPhase3 = reconciledDirty || reconciledEmptyCold || reconciledStranded || reconciledRuns || p.tracker.hasDirtyColdCancelQIDs() ||
 			(liveNoLiveCold && !noLiveCold && (prunedScope || prunedShadow))
 
 		if !needPostMetaFlush {
@@ -340,6 +342,8 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		}
 	} else {
 		if p.reconcileDirtyColdCancelQIDsLocked(ctx, &phase3ReconcileNotifs) ||
+			p.reconcileEmptyColdStoreLocked(&phase3ReconcileNotifs) ||
+			p.releaseStrandedEmptyPointersLocked(&phase3ReconcileNotifs) ||
 			p.reconcileCanceledRunsLocked() ||
 			p.tracker.hasDirtyColdCancelQIDs() {
 			p.dirtyCheckpoint = true
@@ -422,6 +426,17 @@ func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, noti
 		ptr, hasPtr := st.store.PointerKeyFor(d)
 		curCold := d.ColdCount()
 		curMinAt, curHeadSeq, hasCurCold := st.store.ColdMeta(h)
+		if curCold == 0 && d.CanRelease() && !d.HasFlag(desc.FlagParked) {
+			if p.maybeReleaseEmptyPointerLocked(st, h, d) {
+				if hasPtr {
+					p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
+				}
+				reconciledAny = true
+			}
+			st.mu.Unlock()
+			p.tracker.clearDirtyColdCancelQID(packed)
+			continue
+		}
 		st.mu.Unlock()
 
 		if !hasPtr || curCold == 0 || queue.IsFinalizePointer(ptr) {
@@ -485,10 +500,32 @@ func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, noti
 				exactLiveCount++
 			}
 		} else if p.Role() == RoleFollower {
-			// Followers must never read coldlog payloads; keep upper-bound ColdCount
-			// when time-windowed BulkCancel rules require payload GroupID inspection.
-			p.tracker.clearDirtyColdCancelQID(packed)
-			continue
+			// Followers never read coldlog payloads. Resolve windowed BulkCancel
+			// candidates in RAM using ptrGroups[packed], which tracks the exact
+			// 16-byte GroupIDs still live on this pointer (with bulk-canceled
+			// groups already removed by removeGroupsMatchingBulkCancel).
+			liveGroups := p.liveGroupIDsForPointer(packed)
+			for _, ci := range filtered {
+				isFin := ci.Flags&queue.ItemFlagFinalize != 0
+				if !isFin && ci.GroupIDHash != 0 && p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq) {
+					alive := false
+					for _, gid := range liveGroups {
+						if groupIDHash64(gid) == ci.GroupIDHash &&
+							!p.tracker.isCanceled(ci.ItemKey, gid, ptr.Scope.L4, ci.EnqueueSeq) {
+							alive = true
+							break
+						}
+					}
+					if !alive {
+						continue
+					}
+				}
+				if exactLiveCount == 0 {
+					exactMinAtMS = ci.AtMS
+					exactMinSeq = ci.EnqueueSeq
+				}
+				exactLiveCount++
+			}
 		} else {
 			var needRefs []coldlog.PayloadRef
 			var needPos []int
@@ -563,6 +600,25 @@ func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, noti
 	return reconciledAny
 }
 
+func (p *Partition) liveGroupIDsForPointer(packed uint64) [][16]byte {
+	if packed == 0 {
+		return nil
+	}
+	p.tracker.mu.Lock()
+	e, ok := p.tracker.ptrGroups[packed]
+	if !ok || !e.hasFirst {
+		p.tracker.mu.Unlock()
+		return nil
+	}
+	out := make([][16]byte, 0, 1+len(e.overflow))
+	out = append(out, e.firstGroup)
+	for gid := range e.overflow {
+		out = append(out, gid)
+	}
+	p.tracker.mu.Unlock()
+	return out
+}
+
 // reconcileEmptyColdStoreLocked zeroes stale ColdCount on descriptors and
 // releases now-empty pointers when coldstore has zero live items across all
 // segments, pending delta, and spill buffers (for example after CancelGroup or
@@ -594,24 +650,62 @@ func (p *Partition) reconcileEmptyColdStoreLocked(notifications *[]readyNotifica
 		st.mu.Lock()
 		var toRelease []uint64
 		for qid := range st.liveQIDs {
-			if _, d, ok := st.store.LookupByID(qid); ok && d.ColdCount() > 0 {
+			if _, d, ok := st.store.LookupByID(qid); ok && (d.ColdCount() > 0 || (d.CanRelease() && !d.HasFlag(desc.FlagParked))) {
 				toRelease = append(toRelease, qid)
 			}
 		}
 		for _, qid := range toRelease {
-			if h, d, ok := st.store.LookupByID(qid); ok && d.ColdCount() > 0 {
-				ptr, hasPtr := st.store.PointerKeyFor(d)
-				_ = p.setColdStateLocked(st, h, d, 0, desc.EmptyWatermarkMS, 0)
-				if hasPtr {
-					p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
+			if h, d, ok := st.store.LookupByID(qid); ok {
+				changed := false
+				if d.ColdCount() > 0 {
+					ptr, hasPtr := st.store.PointerKeyFor(d)
+					_ = p.setColdStateLocked(st, h, d, 0, desc.EmptyWatermarkMS, 0)
+					if hasPtr {
+						p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
+					}
+					changed = true
 				}
-				p.maybeReleaseEmptyPointerLocked(st, h, d)
-				reconciledAny = true
+				if p.maybeReleaseEmptyPointerLocked(st, h, d) {
+					changed = true
+				}
+				if changed {
+					reconciledAny = true
+				}
 			}
 		}
 		st.mu.Unlock()
 	}
 	return reconciledAny
+}
+
+// releaseStrandedEmptyPointersLocked releases any unparked descriptors left
+// empty (for example after reconcileColdCounts zeroed ColdCount during crash
+// recovery ahead of checkpoint.bin). Caller holds p.commitMu.
+func (p *Partition) releaseStrandedEmptyPointersLocked(notifications *[]readyNotification) bool {
+	releasedAny := false
+	for i := range p.stripes {
+		st := &p.stripes[i]
+		st.mu.Lock()
+		var toRelease []uint64
+		for qid := range st.liveQIDs {
+			if _, d, ok := st.store.LookupByID(qid); ok && d.CanRelease() && !d.HasFlag(desc.FlagParked) {
+				toRelease = append(toRelease, qid)
+			}
+		}
+		for _, qid := range toRelease {
+			if h, d, ok := st.store.LookupByID(qid); ok && d.CanRelease() && !d.HasFlag(desc.FlagParked) {
+				ptr, hasPtr := st.store.PointerKeyFor(d)
+				if p.maybeReleaseEmptyPointerLocked(st, h, d) {
+					if hasPtr {
+						*notifications = append(*notifications, readyNotification{kind: notifyEmpty, ptr: ptr})
+					}
+					releasedAny = true
+				}
+			}
+		}
+		st.mu.Unlock()
+	}
+	return releasedAny
 }
 
 func (p *Partition) pruneRecoveredColdPostCkptLocked(maxSeq uint64) {
@@ -1472,6 +1566,8 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	defer p.coldGateMu.Unlock()
 	p.commitMu.Lock()
 	defer p.commitMu.Unlock()
+	p.beginTierTransitionLocked()
+	defer p.endTierTransitionLocked()
 
 	for _, q := range p.pendingQueue {
 		if !q.aborted {
@@ -1481,6 +1577,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		}
 	}
 	p.pendingQueue = nil
+	p.pendingEnqueueCount.Store(0)
 
 	p.clearAllProvisionalsLocked()
 	p.itemPtrHint.Clear()
@@ -2321,6 +2418,9 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 			if !hasCold {
 				if d.ColdCount() > 0 {
 					_ = p.setColdStateLocked(st, h, d, 0, desc.EmptyWatermarkMS, 0)
+					if d.CanRelease() && !d.HasFlag(desc.FlagParked) {
+						p.dirtyCheckpoint = true
+					}
 				}
 				continue
 			}
@@ -2357,6 +2457,9 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 				headSeq = 0
 			}
 			_ = p.setColdStateLocked(st, h, d, netCold, minAt, headSeq)
+			if netCold == 0 && d.CanRelease() && !d.HasFlag(desc.FlagParked) {
+				p.dirtyCheckpoint = true
+			}
 		}
 		st.mu.Unlock()
 
@@ -2375,6 +2478,9 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 						chs = 0
 					}
 					_ = p.setColdStateLocked(st, h, d, nc, cm, chs)
+					if nc == 0 && d.CanRelease() && !d.HasFlag(desc.FlagParked) {
+						p.dirtyCheckpoint = true
+					}
 				}
 				st.mu.Unlock()
 			}

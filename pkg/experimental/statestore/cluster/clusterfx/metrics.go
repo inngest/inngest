@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/prometheus/client_golang/prometheus"
@@ -716,24 +717,30 @@ type coldReadSample struct {
 	calls, bytes uint64
 }
 
+type queueV2PartKey struct {
+	shardID uint32
+	partID  partition.PartitionID
+}
+
+type queueV2PartCounterSample struct {
+	qg       *cluster.QueueGroup
+	counters cluster.QueueGroupV2PartitionCounters
+}
+
 type queueV2GroupCounterSample struct {
-	reads                    [3]coldReadSample
-	qg                       *cluster.QueueGroup
-	recycledTotal            uint64
-	relocatedTotal           uint64
-	coldReadsTotal           uint64
-	coldReadBytesTotal       uint64
-	sstIngestsTotal          uint64
-	sstWriteStallsTotal      uint64
-	followerColdPayloadReads uint64
-	followerExactIndexProbes uint64
-	applyErrorsTotal         uint64
+	reads                     [3]coldReadSample
+	qg                        *cluster.QueueGroup
+	coldReadsTotal            uint64
+	coldReadBytesTotal        uint64
+	applyErrorsTotal          uint64
+	readyHubRotateProbesTotal uint64
 }
 
 type queueV2MetricsState struct {
 	arenaRejectsTotal uint64
 	readPoolWaits     int64
 	byGroup           map[uint32]queueV2GroupCounterSample
+	byPart            map[queueV2PartKey]queueV2PartCounterSample
 }
 
 func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
@@ -743,13 +750,14 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 		arenaHeadroomBytes int64
 		arenaRejectsDelta  int64
 
-		coldDiskBytes      int64
-		coldLiveBytes      int64
-		coldGarbageBytes   int64
-		coldActiveSegments int64
-		coldSealedSegments int64
-		coldHaltedGroups   int64
-		pendingDelta       int64
+		coldDiskBytes            int64
+		coldLiveBytes            int64
+		coldGarbageBytes         int64
+		coldActiveSegments       int64
+		coldSealedSegments       int64
+		coldHaltedGroups         int64
+		pendingDelta             int64
+		readyHubOverflowedGroups int64
 
 		readPoolInUseBytes int64
 		readPoolWaitsDelta int64
@@ -763,7 +771,9 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 		sstWriteStallsDelta      int64
 		followerColdReadsDelta   int64
 		followerExactProbesDelta int64
+		coldSegmentMissingDelta  int64
 		applyErrorsDelta         int64
+		rotateProbesDelta        int64
 	)
 
 	if node := s.nodePtr.Load(); node != nil {
@@ -798,6 +808,7 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 		if s.coord != nil {
 			if tbl := s.coord.Table(); tbl != nil {
 				samples := make(map[uint32]queueV2GroupCounterSample, len(tbl.QueueShardIDs))
+				partSamples := make(map[queueV2PartKey]queueV2PartCounterSample, len(tbl.QueueShardIDs))
 				for _, sid := range tbl.QueueShardIDs {
 					qg := node.QueueGroup(sid)
 					if qg == nil {
@@ -806,8 +817,6 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 					vm := qg.V2MetricsSnapshot()
 					samples[sid] = queueV2GroupCounterSample{
 						qg:                 qg,
-						recycledTotal:      vm.ColdLogRecycledTotal,
-						relocatedTotal:     vm.ColdLogRelocatedTotal,
 						coldReadsTotal:     vm.ColdReadsTotal,
 						coldReadBytesTotal: vm.ColdReadBytesTotal,
 						reads: [3]coldReadSample{
@@ -815,11 +824,14 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 							{vm.ColdRelocationReadsTotal, vm.ColdRelocationReadBytesTotal},
 							{vm.ColdTransferReadsTotal, vm.ColdTransferReadBytesTotal},
 						},
-						sstIngestsTotal:          vm.SSTIngestsTotal,
-						sstWriteStallsTotal:      vm.SSTWriteStallsTotal,
-						followerColdPayloadReads: vm.FollowerColdPayloadReads,
-						followerExactIndexProbes: vm.FollowerExactIndexProbes,
-						applyErrorsTotal:         vm.ApplyErrorsTotal,
+						applyErrorsTotal:          vm.ApplyErrorsTotal,
+						readyHubRotateProbesTotal: vm.ReadyHubRotateProbesTotal,
+					}
+					for pid, pc := range qg.V2PartitionCountersSnapshot() {
+						partSamples[queueV2PartKey{shardID: sid, partID: pid}] = queueV2PartCounterSample{
+							qg:       qg,
+							counters: pc,
+						}
 					}
 					if !open {
 						continue
@@ -831,6 +843,9 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 					coldSealedSegments += vm.ColdLogSealedSegments
 					if vm.ColdLogHalted {
 						coldHaltedGroups++
+					}
+					if vm.ReadyHubOverflowed {
+						readyHubOverflowedGroups++
 					}
 					pendingDelta += vm.PendingDeltaEntries
 				}
@@ -847,21 +862,33 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 					if prev, ok := s.lastQueueV2.byGroup[sid]; ok && prev.qg == cur.qg {
 						base = prev
 					}
-					recycledDelta += deltaU64(cur.recycledTotal, base.recycledTotal)
-					relocatedDelta += deltaU64(cur.relocatedTotal, base.relocatedTotal)
 					coldReadsDelta += deltaU64(cur.coldReadsTotal, base.coldReadsTotal)
 					coldReadBytesDelta += deltaU64(cur.coldReadBytesTotal, base.coldReadBytesTotal)
 					for i, r := range cur.reads {
 						readCalls[i] += deltaU64(r.calls, base.reads[i].calls)
 						readBytes[i] += deltaU64(r.bytes, base.reads[i].bytes)
 					}
-					sstIngestsDelta += deltaU64(cur.sstIngestsTotal, base.sstIngestsTotal)
-					sstWriteStallsDelta += deltaU64(cur.sstWriteStallsTotal, base.sstWriteStallsTotal)
-					followerColdReadsDelta += deltaU64(cur.followerColdPayloadReads, base.followerColdPayloadReads)
-					followerExactProbesDelta += deltaU64(cur.followerExactIndexProbes, base.followerExactIndexProbes)
 					applyErrorsDelta += deltaU64(cur.applyErrorsTotal, base.applyErrorsTotal)
+					rotateProbesDelta += deltaU64(cur.readyHubRotateProbesTotal, base.readyHubRotateProbesTotal)
+				}
+				// Track partition-owned counters per (shardID, partID) so moving a
+				// partition out of a QueueGroup simply drops its baseline entry
+				// instead of triggering a false counter reset spike.
+				for key, cur := range partSamples {
+					var base cluster.QueueGroupV2PartitionCounters
+					if prev, ok := s.lastQueueV2.byPart[key]; ok && prev.qg == cur.qg {
+						base = prev.counters
+					}
+					recycledDelta += deltaU64(cur.counters.ColdLogRecycledTotal, base.ColdLogRecycledTotal)
+					relocatedDelta += deltaU64(cur.counters.ColdLogRelocatedTotal, base.ColdLogRelocatedTotal)
+					sstIngestsDelta += deltaU64(cur.counters.SSTIngestsTotal, base.SSTIngestsTotal)
+					sstWriteStallsDelta += deltaU64(cur.counters.SSTWriteStallsTotal, base.SSTWriteStallsTotal)
+					followerColdReadsDelta += deltaU64(cur.counters.FollowerColdPayloadReads, base.FollowerColdPayloadReads)
+					followerExactProbesDelta += deltaU64(cur.counters.FollowerExactIndexProbes, base.FollowerExactIndexProbes)
+					coldSegmentMissingDelta += deltaU64(cur.counters.ColdSegmentMissingTotal, base.ColdSegmentMissingTotal)
 				}
 				s.lastQueueV2.byGroup = samples
+				s.lastQueueV2.byPart = partSamples
 				s.metricsMu.Unlock()
 			}
 		}
@@ -993,5 +1020,20 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_queue_apply_errors_total",
 		Description: "Total fatal WAL apply errors across mounted Queue v2 groups",
+	})
+	metrics.RecordCounterMetric(ctx, coldSegmentMissingDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_cold_segment_missing_total",
+		Description: "Total Queue v2 coldlog segment-missing errors across mounted Queue v2 groups",
+	})
+	metrics.RecordGaugeMetric(ctx, readyHubOverflowedGroups, metrics.GaugeOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_ready_hub_overflowed",
+		Description: "Number of mounted Queue v2 groups with an overflowed ReadyHub",
+	})
+	metrics.RecordCounterMetric(ctx, rotateProbesDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_ready_hub_rotate_probes_total",
+		Description: "Total rotating overflow probes executed across mounted Queue v2 groups",
 	})
 }

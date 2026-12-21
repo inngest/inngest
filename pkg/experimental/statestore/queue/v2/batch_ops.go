@@ -939,7 +939,13 @@ func (p *Partition) applyUnclaimLocked(
 		p.coldMutateGen.Add(1)
 	}
 
+	if !droppedByCancel && !isRecoveryPhantom {
+		p.addTransitioningKey(cur.ItemKey)
+		defer p.clearTransitioningKey(cur.ItemKey)
+	}
+	p.beginTierTransitionLocked()
 	entry, ok := p.inProg.RemoveIfToken(op.ItemKey, op.Token)
+	p.endTierTransitionLocked()
 	if !ok {
 		return queue.ErrInvalidLease
 	}
@@ -1276,19 +1282,32 @@ func (p *Partition) applyMutateItemByIDLocked(
 			}
 			if entry.IsCold {
 				p.tracker.addColdAckTombstone(entry.ItemKey, entry.EnqueueSeq, uint64(opSeq))
+				if err := p.persistColdAckTombstone(ctx, entry.ItemKey, entry.EnqueueSeq, uint64(opSeq), walSeq); err != nil {
+					return err
+				}
+				if entry.QueueID != 0 {
+					if err := p.cold.DeleteItemWithWALSeq(ctx, entry.QueueID, entry.AtMS, entry.ItemKey, entry.EnqueueSeq, walSeq); err != nil {
+						return err
+					}
+				}
 			}
-			removed, ok := p.inProg.Remove(op.ItemKey)
-			if !ok {
+			if !func() bool {
+				p.beginTierTransitionLocked()
+				defer p.endTierTransitionLocked()
+				removed, ok := p.inProg.Remove(op.ItemKey)
+				if !ok {
+					return false
+				}
+				p.telemetry.recordInProgDelta(removed.ClientID, -1)
+				p.finishRemovedLeaseMemoryLocked(opSeq, removed, false, 0, notifications)
+				if expSec, ok := seenExpirySec(op.NowMS, op.IdempotencyTTLMS); ok {
+					p.seen.Add(op.ItemKey, expSec, nowSec)
+				} else {
+					p.seen.Prune(nowSec)
+				}
+				return true
+			}() {
 				return queue.ErrNotFound
-			}
-			p.telemetry.recordInProgDelta(removed.ClientID, -1)
-			if err := p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, removed, notifications); err != nil {
-				return err
-			}
-			if expSec, ok := seenExpirySec(op.NowMS, op.IdempotencyTTLMS); ok {
-				p.seen.Add(op.ItemKey, expSec, nowSec)
-			} else {
-				p.seen.Prune(nowSec)
 			}
 			toFin := p.runs.OnItemRemoved(op.ItemKey)
 			return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
@@ -1313,9 +1332,12 @@ func (p *Partition) applyMutateItemByIDLocked(
 			if found {
 				qid := d.QueueID()
 				packedQID := packQID(int(op.Pointer.StripeIndex()), qid)
-				if hi, removedHot, _ := p.deleteHotByIDLocked(st, h, op.ItemKey); removedHot {
+				p.beginTierTransitionLocked()
+				hi, removedHot, _ := p.deleteHotByIDLocked(st, h, op.ItemKey)
+				if removedHot {
 					if isFinalizeHotItem(op.Pointer, hi) {
 						_ = p.pushHotLocked(st, h, hi)
+						p.endTierTransitionLocked()
 						st.mu.Unlock()
 						return queue.ErrNotFound
 					}
@@ -1335,13 +1357,18 @@ func (p *Partition) applyMutateItemByIDLocked(
 					} else {
 						p.seen.Prune(nowSec)
 					}
+					p.endTierTransitionLocked()
 					toFin := p.runs.OnItemRemoved(op.ItemKey)
 					return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 				}
+				p.endTierTransitionLocked()
 				if d.ColdCount() > 0 && op.EnqueueSeq > 0 &&
 					!p.tracker.isItemTombstonedForPointer(op.Pointer, op.ItemKey, op.EnqueueSeq) &&
 					!p.tracker.isPointerCanceledAtOp(op.Pointer, op.EnqueueSeq, uint64(opSeq)) &&
 					!p.tracker.isCanceledAtOp(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq, uint64(opSeq)) {
+					p.addTransitioningKey(op.ItemKey)
+					defer p.clearTransitioningKey(op.ItemKey)
+					p.beginTierTransitionLocked()
 					coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
 					if !hasCold {
 						coldMin = desc.EmptyWatermarkMS
@@ -1352,6 +1379,7 @@ func (p *Partition) applyMutateItemByIDLocked(
 						coldHeadSeq = 0
 					}
 					_ = p.setColdStateLocked(st, h, d, newCold, coldMin, coldHeadSeq)
+					p.endTierTransitionLocked()
 					p.tracker.addColdAckTombstone(op.ItemKey, op.EnqueueSeq, uint64(opSeq))
 					if _, removedProv := p.prov.Delete(op.ItemKey); removedProv && d.ProvisionalCount() > 0 {
 						_, _ = st.store.SubProvisional(h, 1)
@@ -1439,7 +1467,13 @@ func (p *Partition) applyMutateItemByIDLocked(
 			}
 			p.coldMutateGen.Add(1)
 		}
+		if !isRecoveryPhantom {
+			p.addTransitioningKey(entry.ItemKey)
+			defer p.clearTransitioningKey(entry.ItemKey)
+		}
+		p.beginTierTransitionLocked()
 		removed, ok := p.inProg.Remove(op.ItemKey)
+		p.endTierTransitionLocked()
 		if !ok {
 			return queue.ErrNotFound
 		}
@@ -1535,7 +1569,14 @@ func (p *Partition) applyMutateItemByIDLocked(
 	qid := d.QueueID()
 
 	// 2. Check hot tier.
-	if hi, removedHot, _ := p.deleteHotByIDLocked(st, h, op.ItemKey); removedHot {
+	p.beginTierTransitionLocked()
+	hi, removedHot, _ := p.deleteHotByIDLocked(st, h, op.ItemKey)
+	if removedHot {
+		p.addTransitioningKey(op.ItemKey)
+		defer p.clearTransitioningKey(op.ItemKey)
+	}
+	p.endTierTransitionLocked()
+	if removedHot {
 		p.itemPtrHint.Delete(op.ItemKey)
 		raw, hasRaw := p.arena.BytesCopy(ArenaHandle(hi.PayloadRef))
 		st.mu.Unlock()
@@ -1580,6 +1621,10 @@ func (p *Partition) applyMutateItemByIDLocked(
 		!p.tracker.isPointerCanceledAtOp(op.Pointer, op.EnqueueSeq, uint64(opSeq)) &&
 		!p.tracker.isCanceledAtOp(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq, uint64(opSeq)) {
 		st.mu.Unlock()
+		p.addTransitioningKey(op.ItemKey)
+		defer p.clearTransitioningKey(op.ItemKey)
+		p.beginTierTransitionLocked()
+		p.endTierTransitionLocked()
 
 		if err := p.persistColdRewriteMarker(ctx, op.ItemKey, op.EnqueueSeq, uint64(opSeq), qid, 0, walSeq); err != nil {
 			return err

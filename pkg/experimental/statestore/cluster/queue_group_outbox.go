@@ -572,66 +572,75 @@ func (g *QueueGroup) DeliverOutbox(
 		return outbox.DeliveryResult{}, err
 	}
 
-	var st shard.Staged
+	var (
+		st                 shard.Staged
+		truncGen           uint64
+		stagedRecordActive bool
+	)
 	stageErr := g.rt.WithEngine(func(shard.Engine) error {
+		defer func() {
+			if stagedRecordActive {
+				part.endStagedRecord(truncGen)
+			}
+		}()
 		if part.retired.Load() {
 			return engine.ErrFenced
 		}
 		g.stageOrderMu.Lock()
-		defer g.stageOrderMu.Unlock()
 
-		var sErr error
-		st, sErr = g.rt.Stage(raw)
+		var (
+			sErr     error
+			flushErr error
+		)
+		st, sErr = g.stageWithApplyHook(raw, false, func(id shard.RecordID, resetGen uint64) error {
+			envCopy := env
+			envCopy.GroupLSN = partition.GroupLSN(id.LSN)
+			if len(queueOps) > 0 {
+				truncGen = part.beginStagedRecord()
+				stagedRecordActive = true
+			}
+
+			part.outboxMu.Lock()
+			if part.outboxStaging != nil && len(recorder.ops) > 0 {
+				ov := part.outboxStaging.BeginRecord(id.LSN, nil)
+				if rerr := applyOutboxPebbleOpsToWriter(ov, recorder.ops); rerr == nil {
+					flushErr = ov.Flush()
+				} else {
+					ov.Discard()
+					flushErr = rerr
+				}
+				if flushErr == nil {
+					part.outboxStagedResetGen = resetGen
+				}
+			}
+			part.outboxMu.Unlock()
+
+			part.mu.Lock()
+			if lastSeq > part.lastStagedPartSeq {
+				part.lastStagedPartSeq = lastSeq
+			}
+			part.mu.Unlock()
+
+			// Always enqueue into applyQueue once WAL Stage has succeeded so
+			// applyQueue stays contiguous with WAL LSNs.
+			g.enqueueApplyEntry(queueGroupApplyEntry{
+				lsn:          id.LSN,
+				partID:       partID,
+				kind:         qApplyKindOutbox,
+				env:          envCopy,
+				lastPartSeq:  lastSeq,
+				payloadBytes: int32(min(len(raw), math.MaxInt32)),
+			})
+			return nil
+		})
+		g.stageOrderMu.Unlock()
 		if sErr != nil {
 			return sErr
 		}
-		envCopy := env
-		envCopy.GroupLSN = partition.GroupLSN(st.ID.LSN)
-
-		part.outboxMu.Lock()
-		var flushErr error
-		if part.outboxStaging != nil && len(recorder.ops) > 0 {
-			ov := part.outboxStaging.BeginRecord(st.ID.LSN, nil)
-			if rerr := applyOutboxPebbleOpsToWriter(ov, recorder.ops); rerr == nil {
-				flushErr = ov.Flush()
-			} else {
-				ov.Discard()
-				flushErr = rerr
-			}
-			if flushErr == nil {
-				part.outboxStagedResetGen = st.ResetGen
-			}
+		if len(queueOps) > 0 {
+			stagedRecordActive = false
+			part.recordStagedEnqueueOps(queueOps, st.ID.LSN, st.ResetGen, truncGen)
 		}
-		part.outboxMu.Unlock()
-
-		for _, qop := range queueOps {
-			if qop.Kind == queuev2.OpEnqueue {
-				part.recordStagedItemKey(qop.ItemKey, qop.GroupID, st.ID.LSN, st.ResetGen, false)
-				part.recordStagedPointerLSN(qop.Pointer, st.ID.LSN, qop.Sequential)
-			} else if qop.Kind == queuev2.OpEnqueueBatch {
-				for _, ch := range qop.Items {
-					part.recordStagedItemKey(ch.ItemKey, ch.GroupID, st.ID.LSN, st.ResetGen, false)
-					part.recordStagedPointerLSN(ch.Pointer, st.ID.LSN, ch.Sequential)
-				}
-			}
-		}
-
-		part.mu.Lock()
-		if lastSeq > part.lastStagedPartSeq {
-			part.lastStagedPartSeq = lastSeq
-		}
-		part.mu.Unlock()
-
-		// Always enqueue into applyQueue once WAL Stage has succeeded so
-		// applyQueue stays contiguous with WAL LSNs.
-		g.enqueueApplyEntry(queueGroupApplyEntry{
-			lsn:          st.ID.LSN,
-			partID:       partID,
-			kind:         qApplyKindOutbox,
-			env:          envCopy,
-			lastPartSeq:  lastSeq,
-			payloadBytes: int32(min(len(raw), math.MaxInt32)),
-		})
 		if flushErr != nil {
 			return fmt.Errorf("%w: %w", ErrNeedCatchup, flushErr)
 		}
@@ -745,44 +754,48 @@ func (g *QueueGroup) RetireOutbox(
 		g.stageOrderMu.Lock()
 		defer g.stageOrderMu.Unlock()
 
-		var sErr error
-		st, sErr = g.rt.Stage(raw)
+		var (
+			sErr     error
+			flushErr error
+		)
+		st, sErr = g.stageWithApplyHook(raw, false, func(id shard.RecordID, resetGen uint64) error {
+			envCopy := env
+			envCopy.GroupLSN = partition.GroupLSN(id.LSN)
+
+			part.outboxMu.Lock()
+			if part.outboxStaging != nil {
+				ov := part.outboxStaging.BeginRecord(id.LSN, nil)
+				if rerr := applyOutboxPebbleOpsToWriter(ov, recorder.ops); rerr == nil {
+					flushErr = ov.Flush()
+				} else {
+					ov.Discard()
+					flushErr = rerr
+				}
+				if flushErr == nil {
+					part.outboxStagedResetGen = resetGen
+				}
+			}
+			part.outboxMu.Unlock()
+
+			part.mu.Lock()
+			if lastSeq > part.lastStagedPartSeq {
+				part.lastStagedPartSeq = lastSeq
+			}
+			part.mu.Unlock()
+
+			g.enqueueApplyEntry(queueGroupApplyEntry{
+				lsn:          id.LSN,
+				partID:       partID,
+				kind:         qApplyKindOutbox,
+				env:          envCopy,
+				lastPartSeq:  lastSeq,
+				payloadBytes: int32(min(len(raw), math.MaxInt32)),
+			})
+			return nil
+		})
 		if sErr != nil {
 			return sErr
 		}
-		envCopy := env
-		envCopy.GroupLSN = partition.GroupLSN(st.ID.LSN)
-
-		part.outboxMu.Lock()
-		var flushErr error
-		if part.outboxStaging != nil {
-			ov := part.outboxStaging.BeginRecord(st.ID.LSN, nil)
-			if rerr := applyOutboxPebbleOpsToWriter(ov, recorder.ops); rerr == nil {
-				flushErr = ov.Flush()
-			} else {
-				ov.Discard()
-				flushErr = rerr
-			}
-			if flushErr == nil {
-				part.outboxStagedResetGen = st.ResetGen
-			}
-		}
-		part.outboxMu.Unlock()
-
-		part.mu.Lock()
-		if lastSeq > part.lastStagedPartSeq {
-			part.lastStagedPartSeq = lastSeq
-		}
-		part.mu.Unlock()
-
-		g.enqueueApplyEntry(queueGroupApplyEntry{
-			lsn:          st.ID.LSN,
-			partID:       partID,
-			kind:         qApplyKindOutbox,
-			env:          envCopy,
-			lastPartSeq:  lastSeq,
-			payloadBytes: int32(min(len(raw), math.MaxInt32)),
-		})
 		if flushErr != nil {
 			return fmt.Errorf("%w: %w", ErrNeedCatchup, flushErr)
 		}

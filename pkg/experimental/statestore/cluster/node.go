@@ -354,6 +354,8 @@ type NodeConfig struct {
 	QueueColdLogSealIdleAge     time.Duration
 	QueueReadPoolMaxBytes       int64
 	QueueReadPoolMaxTenantBytes int64
+	QueueColdLogMaxOpenFDs      int
+	QueueSpillPoolNodeMaxBytes  int64
 	QueueOverlayBytes           int64
 	QueueOverlayPressureBytes   int64
 	// QueueArenaMaxBytes caps each mounted queue shard's off-heap user-data
@@ -900,18 +902,22 @@ type Node struct {
 	kvMemPool     *pebblepool.MemPool
 	kvMetrics     kvNodeMetricsState
 
-	claimWorkActive   atomic.Int64
-	claimWorkRejected atomic.Uint64
-	claimWorkNodeRR   atomic.Uint64
-	queueWakeHub      *nodeQueueWakeHub
-	queueRotateProbe  atomic.Pointer[queueRotateProbePool]
-	readyHubBudget    *queueengine.ElasticReadyHubBudget
-	queuePoolInitMu   lockrank.Mutex[lockrank.QueuePoolInit]
-	queuePool         *pebblepool.Pool
-	queueMemPool      *pebblepool.MemPool
-	queueArenaBudget  *queuev2.ElasticArenaBudget
-	queueReadBufPool  *coldlog.ReadBufferPool
-	queueColdIOPool   *sys.IOPool
+	claimWorkActive         atomic.Int64
+	claimWorkRejected       atomic.Uint64
+	claimWorkNodeRR         atomic.Uint64
+	queueWakeHub            *nodeQueueWakeHub
+	queueRotateProbe        atomic.Pointer[queueRotateProbePool]
+	readyHubBudget          *queueengine.ElasticReadyHubBudget
+	queuePoolInitMu         lockrank.Mutex[lockrank.QueuePoolInit]
+	queuePool               *pebblepool.Pool
+	queueMemPool            *pebblepool.MemPool
+	queueArenaBudget        *queuev2.ElasticArenaBudget
+	queueReadBufPool        *coldlog.ReadBufferPool
+	queueColdIOPool         *sys.IOPool
+	queueColdFDCache        *coldlog.SharedFDCache
+	queueSpillPoolBudget    *atomic.Int64
+	queueSpillPoolMaxBytes  int64
+	lastQueueScrubCheckMono atomic.Int64
 
 	idemCacheMu sync.Mutex
 	idemCache   *pebble.Cache
@@ -1107,6 +1113,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		readyHubBudget:       readyHubBudget,
 	}
 	n.publishReplicasSnapshotLocked()
+	n.lastQueueScrubCheckMono.Store(int64(cfg.Clock.MonoNow()))
 
 	if shouldEnableAsyncQueueRotateProbe(cfg.Clock) {
 		n.queueRotateProbe.Store(newQueueRotateProbePool(nodeCtx, queueRotateProbeConcurrency, n.startBGGoroutine, n.runQueueRotateProbe))

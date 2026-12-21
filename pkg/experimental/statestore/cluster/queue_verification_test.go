@@ -2964,7 +2964,7 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 			ReportInterval:              reportInterval,
 			KeyTTL:                      24 * time.Hour,
 			ClaimTTL:                    24 * time.Hour,
-			KVUseMemEngine:              false, // Real Pebble KV engine
+			KVUseMemEngine:              false,    // Real Pebble KV engine
 			KVCacheBytes:                96 << 20, // 4 KV pool DBs * 4 * 4 MiB + 2 queue DBs * 2 * 4 MiB + 8 MiB min block cache = 88 MiB
 			KVMemTableBytes:             4 << 20,
 			KVMinBlockCacheBytes:        8 << 20,

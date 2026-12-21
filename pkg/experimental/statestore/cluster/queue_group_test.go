@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2951,4 +2952,840 @@ func TestQueueGroupRegression_PinReclaimBounceBackPreservesLiveColdlog(t *testin
 	for k, want := range expectedPayloads {
 		require.Equal(t, want, drained[k], "payload mismatch for %x", k)
 	}
+}
+
+// TestQueueGroupCheckpointSidecarNeverAheadOfQv2 verifies that qgroup_ckpt.bin
+// records info.CheckpointSeq (never max(info.CheckpointSeq, partAppliedSeq)
+// ahead of queue_v2_checkpoint.bin) and WALReclaimFloor never truncates past
+// an uncheckpointed partition sequence.
+func TestQueueGroupCheckpointSidecarNeverAheadOfQv2(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_000_000, 0))
+	backing := newTestQGroupBacking(9101)
+	node := openTestQGroupNode(t, 910, "ckpt-seq-n1", clk, backing, testQGroupOpts{
+		usePebble:          true,
+		coldLogSegmentSize: 16 << 10,
+		directColdLeadMS:   60_000,
+	})
+	defer node.close()
+
+	const partID partition.PartitionID = 101
+	const ep1 partition.OwnershipEpoch = 1
+	require.NoError(t, node.group.InitPartition(ctx, partID, ep1))
+	node.group.MarkCPActivated(partID, ep1)
+
+	ptr := makeTestPtr(101, 1)
+	_, err := node.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, "ckpt-item-1", clk.NowMS(), []byte("v1")))
+	require.NoError(t, err)
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+
+	part := node.group.partition(partID)
+	require.NotNil(t, part)
+
+	// Simulate an outbox-only or lagging sequence where part.appliedPartSeq is
+	// ahead of qv2's CheckpointSeq. Checkpoint must write qv2's durable
+	// CheckpointSeq into qgroup_ckpt.bin and keep WALReclaimFloor pinned.
+	qv2Applied := part.qv2.AppliedSeq()
+	part.mu.Lock()
+	part.appliedPartSeq = qv2Applied + 5
+	part.lastAppliedGroupLSN = node.group.AppliedLSN() + 5
+	part.minUncheckpointedGroupLSN = node.group.AppliedLSN() + 1
+	part.mu.Unlock()
+
+	_, err = node.group.Checkpoint(ctx)
+	require.NoError(t, err)
+
+	_, sidecarSeq, _, ok, rerr := readQGroupCkptMeta(part.partFS)
+	require.NoError(t, rerr)
+	require.True(t, ok)
+	require.Equal(t, part.qv2.CheckpointSeq(), sidecarSeq,
+		"qgroup_ckpt.bin must record info.CheckpointSeq and never exceed queue_v2_checkpoint.bin")
+	require.NotZero(t, node.group.WALReclaimFloor(),
+		"WALReclaimFloor must remain pinned when appliedPartSeq exceeds CheckpointSeq")
+}
+
+// TestQueueGroupHasLeaderWorkO1 verifies that QueueGroup.HasLeaderWork uses
+// the O(1) lock-free partition counters across hot, inProg, cold, parked, and
+// drained states.
+func TestQueueGroupHasLeaderWorkO1(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_100_000, 0))
+	backing := newTestQGroupBacking(9111)
+	node := openTestQGroupNode(t, 911, "hlw-n1", clk, backing, testQGroupOpts{
+		usePebble:        false,
+		directColdLeadMS: 60_000,
+	})
+	defer node.close()
+
+	const partID partition.PartitionID = 201
+	const ep1 partition.OwnershipEpoch = 1
+	require.NoError(t, node.group.InitPartition(ctx, partID, ep1))
+	node.group.MarkCPActivated(partID, ep1)
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+
+	require.False(t, node.group.HasLeaderWork(), "empty group must report HasLeaderWork=false")
+
+	ptr := makeTestPtr(201, 1)
+	_, err := node.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, "hlw-hot-1", clk.NowMS(), []byte("hot")))
+	require.NoError(t, err)
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	require.True(t, node.group.HasLeaderWork(), "hot item must report HasLeaderWork=true")
+
+	cb, err := node.group.ClaimBatch(ctx, partID, ep1, queuev2.ClaimBatchReq{
+		Pointer:    ptr,
+		MaxItems:   1,
+		LeaseTTLMS: 30_000,
+		ClientID:   "hlw-w",
+	})
+	require.NoError(t, err)
+	require.Len(t, cb.Items, 1)
+	require.True(t, node.group.HasLeaderWork(), "inProg lease must report HasLeaderWork=true")
+
+	require.NoError(t, node.group.AckLease(ctx, partID, ep1, queuev2.AckLeaseReq{
+		ItemKey:  cb.Items[0].ItemKey,
+		Token:    cb.Items[0].Token,
+		ClientID: "hlw-w",
+	}))
+	require.False(t, node.group.HasLeaderWork(), "drained group must return to HasLeaderWork=false")
+
+	_, err = node.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, "hlw-cold-1", clk.NowMS()+180_000, bytes.Repeat([]byte{'c'}, 512)))
+	require.NoError(t, err)
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	require.True(t, node.group.HasLeaderWork(), "cold item must report HasLeaderWork=true")
+}
+
+// TestQueueGroupRunColdGCCoalescesSingleDBFlush verifies that RunColdGC across
+// multiple partitions with dead sealed segments coalesces Pebble flushing and
+// recycles dead segments across every partition cleanly.
+func TestQueueGroupRunColdGCCoalescesSingleDBFlush(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_200_000, 0))
+	backing := newTestQGroupBacking(9121)
+	node := openTestQGroupNode(t, 912, "gc-coalesce-n1", clk, backing, testQGroupOpts{
+		usePebble:          true,
+		coldLogSegmentSize: 8 << 10,
+		directColdLeadMS:   60_000,
+	})
+	defer node.close()
+
+	partIDs := []partition.PartitionID{301, 302, 303}
+	const ep1 partition.OwnershipEpoch = 1
+	for _, pid := range partIDs {
+		require.NoError(t, node.group.InitPartition(ctx, pid, ep1))
+		node.group.MarkCPActivated(pid, ep1)
+	}
+
+	// Enqueue enough far-future cold items per partition to seal segments on all 3 partitions.
+	ptrs := make(map[partition.PartitionID]stqueue.PointerKey, len(partIDs))
+	payload := bytes.Repeat([]byte{'g'}, 1024)
+	for _, pid := range partIDs {
+		ptr := makeTestPtr(byte(pid), 1)
+		ptrs[pid] = ptr
+		for i := range 12 {
+			_, err := node.group.Enqueue(ctx, pid, ep1, makeTestEnqueueReq(
+				ptr,
+				fmt.Sprintf("gc-p%d-i%02d", pid, i),
+				clk.NowMS()+120_000+int64(i),
+				payload,
+			))
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	_, err := node.group.Checkpoint(ctx)
+	require.NoError(t, err)
+
+	// Advance clock so all cold items become due, claim & ack all of them so
+	// every partition has dead sealed segments awaiting recycle.
+	clk.Advance(130 * time.Second)
+	for _, pid := range partIDs {
+		for {
+			cb, cerr := node.group.ClaimBatch(ctx, pid, ep1, queuev2.ClaimBatchReq{
+				Pointer:    ptrs[pid],
+				MaxItems:   16,
+				LeaseTTLMS: 30_000,
+				ClientID:   "gc-drain",
+			})
+			require.NoError(t, cerr)
+			if len(cb.Items) == 0 {
+				break
+			}
+			for _, it := range cb.Items {
+				require.NoError(t, node.group.AckLease(ctx, pid, ep1, queuev2.AckLeaseReq{
+					ItemKey:  it.ItemKey,
+					Token:    it.Token,
+					ClientID: "gc-drain",
+				}))
+			}
+		}
+	}
+
+	// Advance past sealIdleAge so active segments seal, then run coalesced RunColdGC.
+	clk.Advance(time.Minute)
+	var totalRecycled int
+	for range 3 {
+		st, gerr := node.group.RunColdGC(ctx, time.Second)
+		require.NoError(t, gerr)
+		totalRecycled += st.RecycledSegments
+	}
+	require.GreaterOrEqual(t, totalRecycled, len(partIDs),
+		"coalesced RunColdGC must recycle dead segments across all 3 partitions")
+
+	for _, pid := range partIDs {
+		p := node.group.partition(pid)
+		require.NotNil(t, p)
+		ds := p.coldStore.DiskStats()
+		require.Zero(t, ds.LiveBytes, "partition %d must have 0 live cold bytes after drain+GC", pid)
+		require.Zero(t, ds.GarbageBytes, "partition %d must have 0 garbage cold bytes after coalesced GC", pid)
+	}
+}
+
+// TestQueueGroupRecoverableNoSpaceKeepsMaintenanceWorkAlive verifies that
+// coldlog.ErrNoSpace and syscall.ENOSPC do not latch coldHalted and that
+// HasMaintenanceWork stays true under recoverable space-pressure errors so GC
+// ticks keep recycling dead segments.
+func TestQueueGroupRecoverableNoSpaceKeepsMaintenanceWorkAlive(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_300_000, 0))
+	backing := newTestQGroupBacking(9131)
+	node := openTestQGroupNode(t, 913, "enospc-n1", clk, backing, testQGroupOpts{
+		usePebble:        false,
+		directColdLeadMS: 60_000,
+	})
+	defer node.close()
+
+	const partID partition.PartitionID = 401
+	const ep1 partition.OwnershipEpoch = 1
+	require.NoError(t, node.group.InitPartition(ctx, partID, ep1))
+	node.group.MarkCPActivated(partID, ep1)
+
+	ptr := makeTestPtr(141, 1)
+	_, err := node.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, "enospc-cold-1", clk.NowMS()+120_000, bytes.Repeat([]byte{'e'}, 1024)))
+	require.NoError(t, err)
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	p := node.group.partition(partID)
+	require.NoError(t, p.coldStore.FlushSpillBuffers(ctx))
+
+	// observeColdErr must NOT latch coldHalted or unhealthy on ErrNoSpace or ENOSPC.
+	_ = node.group.observeColdErr(fmt.Errorf("wrapped: %w", coldlog.ErrNoSpace))
+	require.False(t, node.group.ColdHalted(), "coldlog.ErrNoSpace must not latch coldHalted")
+	require.NoError(t, node.group.UnhealthyError(), "coldlog.ErrNoSpace must not mark runtime unhealthy")
+
+	_ = node.group.observeColdErr(fmt.Errorf("wrapped: %w", syscall.ENOSPC))
+	require.False(t, node.group.ColdHalted(), "ENOSPC must not latch coldHalted")
+	require.NoError(t, node.group.UnhealthyError(), "ENOSPC must not mark runtime unhealthy")
+
+	// Even if Runtime has a recoverable ENOSPC error recorded, HasMaintenanceWork
+	// must allow maintenance ticks through to recycle dead segments.
+	node.group.rt.RecordReadError(fmt.Errorf("disk full: %w", coldlog.ErrNoSpace))
+	require.True(t, node.group.HasMaintenanceWork(),
+		"HasMaintenanceWork must remain true under recoverable ErrNoSpace so GC can reclaim space")
+}
+
+// TestQueueGroupScrubColdSegmentsDetectsCorruptionAndNodeSharedResources verifies:
+//   - Node lazily initializes and shares bounded SharedFDCache and SpillPoolBudget
+//     across mounted QueueGroups and closes SharedFDCache on Node.Close().
+//   - mountQueueGroup wires rotateProbeTrigger onto QueueGroup when using real clock.
+//   - ScrubColdSegments verifies clean sealed segments and latches coldHalted
+//     via observeColdErr when a sealed coldlog segment is corrupted on disk.
+func TestQueueGroupScrubColdSegmentsDetectsCorruptionAndNodeSharedResources(t *testing.T) {
+	ctx := context.Background()
+
+	// Part 1: Verify Node-wide SharedFDCache, SpillPoolBudget, and rotateProbeTrigger wiring.
+	t.Run("NodeSharedPoolsAndRotateProbeWiring", func(t *testing.T) {
+		clk := newOffsetWallClock()
+		coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+			Clock:      clk,
+			LeaderID:   "coord-1",
+			LeaderAddr: "coord-1:9000",
+			LeaseTTL:   time.Hour,
+			MaxDrift:   50 * time.Millisecond,
+		})
+		mt := NewMemTransport(clk)
+		_, err := coord.Propose(ctx, Command{
+			Type:           CmdInit,
+			Nodes:          []NodeRow{{ID: "shared-n1", Addr: "shared-n1:9000", AZ: "az-a", BootID: "b1", Voter: true}},
+			RF:             1,
+			NumQueueShards: 2,
+			LeaseTTLMS:     time.Hour.Milliseconds(),
+			MaxDriftMS:     (50 * time.Millisecond).Milliseconds(),
+		})
+		require.NoError(t, err)
+
+		node, err := NewNode(NodeConfig{
+			NodeID:      "shared-n1",
+			Addr:        "shared-n1:9000",
+			AZ:          "az-a",
+			BootID:      "b1",
+			Clock:       clk,
+			Coordinator: coord,
+			Transport:   mt.Client("shared-n1:9000"),
+			WALFS:       sim.NewSimFS(sim.NewRand(9141)),
+			ShardFSFactory: func(shardID uint32, _ ShardKind) (sys.FileStore, sys.FileStore, sys.FileStore, error) {
+				s := uint64(9141) + uint64(shardID)*19
+				return sim.NewSimFS(sim.NewRand(s + 1)), sim.NewSimFS(sim.NewRand(s + 2)), sim.NewSimFS(sim.NewRand(s + 3)), nil
+			},
+			ReportInterval:              24 * time.Hour,
+			KVCommitPersistInterval:     24 * time.Hour,
+			KVSweepInterval:             24 * time.Hour,
+			QueueLeaderInterval:         24 * time.Hour,
+			QueueMaintInterval:          24 * time.Hour,
+			RunMaintInterval:            -1,
+			KeyTTL:                      24 * time.Hour,
+			KVCacheBytes:                32 << 20,
+			KVMinBlockCacheBytes:        4 << 20,
+			KVMemTableBytes:             2 << 20,
+			QueueV2:                     true,
+			QueueUseMemCold:             true,
+			QueueUseMemColdIndex:        true,
+			QueueColdIndexMemTableBytes: 2 << 20,
+			QueueColdLogMaxOpenFDs:      64,
+			QueueSpillPoolNodeMaxBytes:  48 << 20,
+		})
+		require.NoError(t, err)
+
+		tbl := coord.Table()
+		require.Len(t, tbl.QueueShardIDs, 2)
+
+		fc := node.QueueColdFDCache()
+		require.NotNil(t, fc, "Node must lazily initialize QueueColdFDCache on QueueGroup mount")
+		require.Equal(t, 64, fc.MaxOpenFDs())
+
+		sb, capBytes := node.QueueSpillPoolBudget()
+		require.NotNil(t, sb, "Node must lazily initialize QueueSpillPoolBudget on QueueGroup mount")
+		require.Equal(t, int64(48<<20), capBytes)
+
+		for _, sid := range tbl.QueueShardIDs {
+			qg := node.QueueGroup(sid)
+			require.NotNil(t, qg)
+			require.Same(t, fc, qg.cfg.ColdLogSharedFDCache, "shard %d must share node SharedFDCache", sid)
+			require.Same(t, sb, qg.cfg.ColdStoreSpillPoolBudget, "shard %d must share node SpillPoolBudget", sid)
+			require.Equal(t, int64(48<<20), qg.cfg.ColdStoreSpillPoolNodeMaxBytes)
+			require.NotNil(t, qg.rotateProbeTrigger.Load(), "real-clock QueueGroup must have rotateProbeTrigger wired")
+		}
+
+		require.NoError(t, node.Close())
+		require.Nil(t, node.QueueColdFDCache(), "Close must clear QueueColdFDCache")
+		require.Zero(t, fc.OpenCount(), "Close must close all FDs in SharedFDCache")
+	})
+
+	// Part 2: Verify ScrubColdSegments & MaybeScrubColdSegments detect on-disk corruption.
+	t.Run("ScrubColdSegmentsDetectsCorruption", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_767_400_000, 0))
+		backing := newTestQGroupBacking(9151)
+		node := openTestQGroupNode(t, 915, "scrub-n1", clk, backing, testQGroupOpts{
+			usePebble:          false,
+			coldLogSegmentSize: 8 << 10,
+			directColdLeadMS:   60_000,
+		})
+		defer node.close()
+
+		const partID partition.PartitionID = 501
+		const ep1 partition.OwnershipEpoch = 1
+		require.NoError(t, node.group.InitPartition(ctx, partID, ep1))
+		node.group.MarkCPActivated(partID, ep1)
+
+		ptr := makeTestPtr(151, 1)
+		payload := bytes.Repeat([]byte{'k'}, 1024)
+		for i := range 10 {
+			_, err := node.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(
+				ptr,
+				fmt.Sprintf("scrub-item-%02d", i),
+				clk.NowMS()+120_000+int64(i),
+				payload,
+			))
+			require.NoError(t, err)
+		}
+		require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+		_, err := node.group.Checkpoint(ctx)
+		require.NoError(t, err)
+
+		// Seal active segment so ScrubColdSegments has a sealed segment to verify.
+		clk.Advance(time.Minute)
+		_, err = node.group.SealIdleOlderThan(time.Second)
+		require.NoError(t, err)
+
+		// First clean scrub via MaybeScrubColdSegments (interval elapsed) must pass.
+		res, err := node.group.MaybeScrubColdSegments(ctx)
+		require.NoError(t, err)
+		require.Positive(t, res.BytesRead, "scrub must read sealed segment bytes")
+		require.False(t, node.group.ColdHalted())
+
+		// Corrupt a byte inside the sealed segment file on disk.
+		partFS, err := backing.coldFSFor(partID)
+		require.NoError(t, err)
+		names, err := partFS.List()
+		require.NoError(t, err)
+		var segName string
+		for _, name := range names {
+			if strings.HasPrefix(name, "seg-") && strings.HasSuffix(name, ".dat") {
+				segName = name
+				break
+			}
+		}
+		require.NotEmpty(t, segName, "expected sealed segment file")
+		f, err := partFS.Open(segName)
+		require.NoError(t, err)
+		var b [1]byte
+		_, err = f.Pread(b[:], int64(coldlog.HeaderSize+32))
+		require.NoError(t, err)
+		b[0] ^= 0xFF
+		_, err = f.Pwrite(b[:], int64(coldlog.HeaderSize+32))
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		// Scrubbing across all sealed segments (plus wrap-around) must reach the
+		// corrupted segment, return an error, and latch coldHalted + UnhealthyError.
+		var scrubErr error
+		for range len(names) + 2 {
+			_, scrubErr = node.group.ScrubColdSegments(ctx, coldlog.DefaultScrubBudgetBytes)
+			if scrubErr != nil {
+				break
+			}
+		}
+		require.Error(t, scrubErr)
+		require.True(t, node.group.ColdHalted(), "corrupt segment detected by scrub must latch coldHalted")
+		require.Error(t, node.group.UnhealthyError(), "corrupt segment detected by scrub must mark runtime unhealthy")
+	})
+}
+
+func TestQueueGroupStagedKeysPartialTruncatePreservesSurvivingLSN(t *testing.T) {
+	p := &queueGroupPartition{partID: 701}
+	ptr := makeTestPtr(201, 1)
+	ikSurvive := stqueue.HashItemID([]byte("survive-lsn-5"))
+	ikTrunc := stqueue.HashItemID([]byte("trunc-lsn-9"))
+	opsSurvive := []queuev2.WALOp{{
+		Kind:       queuev2.OpEnqueue,
+		ItemKey:    ikSurvive,
+		GroupID:    [16]byte{1},
+		Pointer:    ptr,
+		Sequential: true,
+	}}
+	opsTrunc := []queuev2.WALOp{{
+		Kind:       queuev2.OpEnqueue,
+		ItemKey:    ikTrunc,
+		GroupID:    [16]byte{2},
+		Pointer:    ptr,
+		Sequential: false,
+	}}
+
+	// Capture truncGen at stage time for LSN 5, then run a partial truncate
+	// keeping LSN <= 7 before recordStagedEnqueueOps runs. LSN 5 survived and
+	// must still be recorded.
+	genAtStage := p.beginStagedRecord()
+	p.truncateStagedItemKeysAfter(7)
+	p.recordStagedEnqueueOps(opsSurvive, 5, 1, genAtStage)
+
+	ent, ok := p.lookupStagedItemKey(ikSurvive)
+	require.True(t, ok, "surviving LSN 5 must be recorded after partial Truncate(7)")
+	require.Equal(t, uint64(5), ent.lsn)
+	require.Equal(t, uint64(5), p.pendingPointer(ptr, 0).latest)
+	require.Equal(t, uint64(5), p.pendingPointer(ptr, 0).sequential)
+
+	// Recording LSN 9 with a publisher registered before Truncate(7) must be
+	// dropped because Truncate(7) truncated 9.
+	genBeforeTrunc7 := p.beginStagedRecord()
+	p.truncateStagedItemKeysAfter(7)
+	p.recordStagedEnqueueOps(opsTrunc, 9, 1, genBeforeTrunc7)
+	_, ok = p.lookupStagedItemKey(ikTrunc)
+	require.False(t, ok, "truncated LSN 9 must be dropped after Truncate(7)")
+
+	// Partial truncate below LSN 5 drops future late recordings for genAtStage2.
+	genAtStage2 := p.beginStagedRecord()
+	p.truncateStagedItemKeysAfter(4)
+	ikLate := stqueue.HashItemID([]byte("late-lsn-5"))
+	p.recordStagedEnqueueOps([]queuev2.WALOp{{
+		Kind:    queuev2.OpEnqueue,
+		ItemKey: ikLate,
+		GroupID: [16]byte{3},
+		Pointer: ptr,
+	}}, 5, 1, genAtStage2)
+	_, ok = p.lookupStagedItemKey(ikLate)
+	require.False(t, ok, "LSN 5 must be dropped once Truncate(4) ran after genAtStage2")
+
+	// Clear resets all history; any older truncGen must drop.
+	genBeforeClear := p.beginStagedRecord()
+	p.clearStagedItemKeys()
+	ikCleared := stqueue.HashItemID([]byte("after-clear"))
+	p.recordStagedEnqueueOps([]queuev2.WALOp{{
+		Kind:    queuev2.OpEnqueue,
+		ItemKey: ikCleared,
+		GroupID: [16]byte{4},
+		Pointer: ptr,
+	}}, 1, 1, genBeforeClear)
+	_, ok = p.lookupStagedItemKey(ikCleared)
+	require.False(t, ok, "clearStagedItemKeys must invalidate all prior truncGens")
+
+	// Exact active-publisher tracking across >64 truncations drops LSN 12
+	// truncated by keepLSN=10 while preserving LSN 8 <= 10 and freeing history
+	// once publishers complete.
+	genOld1 := p.beginStagedRecord()
+	genOld2 := p.beginStagedRecord()
+	p.truncateStagedItemKeysAfter(10)
+	for i := 0; i < 100; i++ {
+		p.truncateStagedItemKeysAfter(100)
+	}
+	ikFoldDrop := stqueue.HashItemID([]byte("fold-drop-12"))
+	p.recordStagedEnqueueOps([]queuev2.WALOp{{
+		Kind:    queuev2.OpEnqueue,
+		ItemKey: ikFoldDrop,
+		GroupID: [16]byte{5},
+		Pointer: ptr,
+	}}, 12, 1, genOld1)
+	_, ok = p.lookupStagedItemKey(ikFoldDrop)
+	require.False(t, ok, "exact history must retain keepLSN=10 and drop LSN 12")
+
+	ikFoldKeep := stqueue.HashItemID([]byte("fold-keep-8"))
+	p.recordStagedEnqueueOps([]queuev2.WALOp{{
+		Kind:    queuev2.OpEnqueue,
+		ItemKey: ikFoldKeep,
+		GroupID: [16]byte{6},
+		Pointer: ptr,
+	}}, 8, 1, genOld2)
+	_, ok = p.lookupStagedItemKey(ikFoldKeep)
+	require.True(t, ok, "exact history must still preserve LSN 8 <= keepLSN=10")
+
+	p.stagedKeysMu.Lock()
+	require.Empty(t, p.activeStagedTruncGens)
+	require.Empty(t, p.stagedTruncHistory)
+	p.stagedKeysMu.Unlock()
+}
+
+func TestReviewTruncationAfterReusedLSN(t *testing.T) {
+	p := &queueGroupPartition{partID: 701}
+	ptr := makeTestPtr(201, 1)
+	key := stqueue.HashItemID([]byte("surviving"))
+	p.truncateStagedItemKeysAfter(10)
+	gen := p.beginStagedRecord()
+	for range 120 {
+		p.truncateStagedItemKeysAfter(12)
+	}
+	p.recordStagedEnqueueOps([]queuev2.WALOp{{Kind: queuev2.OpEnqueue, ItemKey: key, Pointer: ptr, Sequential: true}}, 12, 1, gen)
+	_, ok := p.lookupStagedItemKey(key)
+	require.True(t, ok, "prior truncate must not hide surviving staged record after 120 truncations")
+	require.Equal(t, uint64(12), p.pendingPointer(ptr, 0).sequential)
+
+	p.stagedKeysMu.Lock()
+	require.Empty(t, p.activeStagedTruncGens, "activeStagedTruncGens must drain after recordStagedEnqueueOps")
+	require.Empty(t, p.stagedTruncHistory, "stagedTruncHistory must prune to empty when no active publishers remain")
+	p.stagedKeysMu.Unlock()
+}
+
+func TestQueueGroupManualApplyWaitAndFlush(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	clk := sim.NewSimClock(time.Unix(1_767_530_000, 0))
+	backing := newTestQGroupBacking(9261)
+	node := openTestQGroupNode(t, 926, "manual-n1", clk, backing, testQGroupOpts{
+		usePebble:        false,
+		deferEngineApply: false,
+	})
+	defer node.close()
+
+	const partID partition.PartitionID = 621
+	const ep1 partition.OwnershipEpoch = 1
+	require.NoError(t, node.group.InitPartition(ctx, partID, ep1))
+	node.group.MarkCPActivated(partID, ep1)
+
+	ptr := makeTestPtr(221, 1)
+	_, err := node.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, "manual-1", clk.NowMS(), []byte("v1")))
+	require.NoError(t, err)
+	require.NoError(t, node.group.FlushPendingUpToContext(ctx, node.group.rt.CommittedLSN()))
+
+	cl, err := node.group.ClaimBatch(ctx, partID, ep1, queuev2.ClaimBatchReq{
+		Pointer:    ptr,
+		MaxItems:   1,
+		LeaseTTLMS: 10_000,
+	})
+	require.NoError(t, err)
+	require.Len(t, cl.Items, 1)
+	require.NoError(t, node.group.AckLease(ctx, partID, ep1, queuev2.AckLeaseReq{
+		ItemKey: cl.Items[0].ItemKey,
+		Token:   cl.Items[0].Token,
+	}))
+	require.NoError(t, node.group.FlushPendingUpToContext(ctx, node.group.rt.CommittedLSN()))
+}
+
+func TestQueueGroupEnsureEngineEpochReadyFailsClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	clk := sim.NewSimClock(time.Unix(1_767_540_000, 0))
+	backing := newTestQGroupBacking(9262)
+	node := openTestQGroupNode(t, 927, "epoch-fc-n1", clk, backing, testQGroupOpts{
+		usePebble:        false,
+		deferEngineApply: true,
+	})
+	defer node.close()
+
+	const partID partition.PartitionID = 622
+	const ep1 partition.OwnershipEpoch = 1
+	require.NoError(t, node.group.InitPartition(ctx, partID, ep1))
+	node.group.MarkCPActivated(partID, ep1)
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+
+	part := node.group.partition(partID)
+	require.NotNil(t, part)
+
+	// Simulate localEpoch ahead of qv2.OwnershipEpoch() with no pending
+	// committed WAL records (appliedGroupLSN == CommittedLSN).
+	part.mu.Lock()
+	part.localEpoch = 2
+	part.cpActivatedEpoch = 2
+	part.epochControlLSN = 0
+	part.mu.Unlock()
+
+	err := node.group.ensureEngineEpochReady(ctx, part)
+	require.ErrorIs(t, err, ErrPartFutureEpoch)
+
+	_, err = node.group.preparePrimaryWrite(ctx, partID, 2)
+	require.ErrorIs(t, err, ErrPartFutureEpoch)
+
+	_, _, err = node.group.preparePrimaryRead(ctx, partID, 2)
+	require.ErrorIs(t, err, ErrPartFutureEpoch)
+
+	_, _, err = node.group.partitionForAccessContext(ctx, partID, 2, false)
+	require.ErrorIs(t, err, ErrPartFutureEpoch)
+}
+
+func TestQueueGroupApplyUpToWaitingOnStageAndParallelDBMetaErr(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("WaitingOnStageWhenClampedByStagingInFlight", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_767_500_000, 0))
+		backing := newTestQGroupBacking(9201)
+		node := openTestQGroupNode(t, 920, "waitstage-n1", clk, backing, testQGroupOpts{
+			usePebble:        false,
+			deferEngineApply: true,
+		})
+		defer node.close()
+
+		const partID partition.PartitionID = 601
+		const ep1 partition.OwnershipEpoch = 1
+		require.NoError(t, node.group.InitPartition(ctx, partID, ep1))
+		node.group.MarkCPActivated(partID, ep1)
+		require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+
+		baseLSN := node.group.appliedGroupLSN.Load()
+		targetLSN := baseLSN + 3
+		node.group.stagingInFlightLSN.Store(baseLSN + 2)
+
+		res := node.group.staging.Apply(targetLSN)
+		require.NoError(t, res.Err)
+		require.True(t, res.WaitingOnStage, "clamped applyUpTo must report WaitingOnStage=true")
+		require.Equal(t, baseLSN+1, res.AppliedThrough)
+
+		node.group.stagingInFlightLSN.Store(0)
+		res = node.group.staging.Apply(targetLSN)
+		require.NoError(t, res.Err)
+		require.False(t, res.WaitingOnStage, "unclamped applyUpTo must report WaitingOnStage=false")
+		require.Equal(t, targetLSN, res.AppliedThrough)
+	})
+
+	t.Run("ParallelWindowMarksSkipOnDBMetaErr", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_767_510_000, 0))
+		backing := newTestQGroupBacking(9202)
+		node := openTestQGroupNode(t, 921, "parerr-n1", clk, backing, testQGroupOpts{
+			usePebble:        false,
+			deferEngineApply: true,
+		})
+		defer node.close()
+
+		const p1 partition.PartitionID = 611
+		const p2 partition.PartitionID = 612
+		const ep1 partition.OwnershipEpoch = 1
+		require.NoError(t, node.group.InitPartition(ctx, p1, ep1))
+		require.NoError(t, node.group.InitPartition(ctx, p2, ep1))
+		node.group.MarkCPActivated(p1, ep1)
+		node.group.MarkCPActivated(p2, ep1)
+		require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+
+		// Pause background applier so P1 and P2 enqueues queue into a single
+		// multi-partition window in g.applyQueue.
+		node.group.rt.PauseAndDrainApply()
+		defer node.group.rt.ResumeApply()
+
+		_, err := node.group.Enqueue(ctx, p1, ep1, makeTestEnqueueReq(makeTestPtr(211, 1), "par-p1", clk.NowMS(), []byte("v1")))
+		require.NoError(t, err)
+		_, err = node.group.Enqueue(ctx, p2, ep1, makeTestEnqueueReq(makeTestPtr(212, 1), "par-p2", clk.NowMS(), []byte("v2")))
+		require.NoError(t, err)
+
+		beforeApplied := node.group.appliedGroupLSN.Load()
+		node.group.applyQMu.Lock()
+		require.Len(t, node.group.applyQueue, 2)
+		window := append([]queueGroupApplyEntry(nil), node.group.applyQueue...)
+		node.group.applyQMu.Unlock()
+
+		// Swap g.memDB to a closed MemDB while keeping partition handles on the
+		// live DB so per-partition parallel applies succeed while the final
+		// setDBGroupAppliedLSN fails with pebblepool.ErrClosed.
+		closedPool, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+		require.NoError(t, err)
+		closedDB := closedPool.DBForGroup(9999)
+		require.NoError(t, closedDB.Close())
+
+		origDB := node.group.memDB
+		node.group.memDB = closedDB
+		err = node.group.applyParallelQueueWindow(ctx, window)
+		node.group.memDB = origDB
+
+		require.ErrorIs(t, err, pebblepool.ErrClosed)
+		require.Equal(t, beforeApplied, node.group.appliedGroupLSN.Load(), "appliedGroupLSN must not advance on setDBGroupAppliedLSN error")
+
+		node.group.applyQMu.Lock()
+		require.Len(t, node.group.applyQueue, 2, "applyQueue heads must not be popped on setDBGroupAppliedLSN error")
+		require.True(t, node.group.applyQueue[0].skip, "already-applied entry 0 must be marked skip=true")
+		require.True(t, node.group.applyQueue[1].skip, "already-applied entry 1 must be marked skip=true")
+		node.group.applyQMu.Unlock()
+
+		// Subsequent applyUpTo retry on the healthy DB drains the skip=true entries
+		// cleanly without re-applying them.
+		require.NoError(t, node.group.applyUpTo(window[len(window)-1].lsn))
+		require.Equal(t, window[len(window)-1].lsn, node.group.appliedGroupLSN.Load())
+	})
+}
+
+func TestNodeDormantQueueGroupScrubWakeup(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_520_000, 0))
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "coord-1",
+		LeaderAddr: "coord-1:9000",
+		LeaseTTL:   time.Hour,
+		MaxDrift:   50 * time.Millisecond,
+	})
+	mt := NewMemTransport(clk)
+	_, err := coord.Propose(ctx, Command{
+		Type:           CmdInit,
+		Nodes:          []NodeRow{{ID: "dormant-scrub-n1", Addr: "dormant-scrub-n1:9000", AZ: "az-a", BootID: "b1", Voter: true}},
+		RF:             1,
+		NumQueueShards: 1,
+		LeaseTTLMS:     time.Hour.Milliseconds(),
+		MaxDriftMS:     (50 * time.Millisecond).Milliseconds(),
+	})
+	require.NoError(t, err)
+
+	node, err := NewNode(NodeConfig{
+		NodeID:      "dormant-scrub-n1",
+		Addr:        "dormant-scrub-n1:9000",
+		AZ:          "az-a",
+		BootID:      "b1",
+		Clock:       clk,
+		Coordinator: coord,
+		Transport:   mt.Client("dormant-scrub-n1:9000"),
+		WALFS:       sim.NewSimFS(sim.NewRand(9251)),
+		ShardFSFactory: func(shardID uint32, _ ShardKind) (sys.FileStore, sys.FileStore, sys.FileStore, error) {
+			s := uint64(9251) + uint64(shardID)*19
+			return sim.NewSimFS(sim.NewRand(s + 1)), sim.NewSimFS(sim.NewRand(s + 2)), sim.NewSimFS(sim.NewRand(s + 3)), nil
+		},
+		ReportInterval:              24 * time.Hour,
+		KVCommitPersistInterval:     24 * time.Hour,
+		KVSweepInterval:             24 * time.Hour,
+		QueueLeaderInterval:         24 * time.Hour,
+		QueueMaintInterval:          24 * time.Hour,
+		RunMaintInterval:            -1,
+		KeyTTL:                      24 * time.Hour,
+		KVCacheBytes:                32 << 20,
+		KVMinBlockCacheBytes:        4 << 20,
+		KVMemTableBytes:             2 << 20,
+		QueueV2:                     true,
+		QueueUseMemCold:             true,
+		QueueUseMemColdIndex:        true,
+		QueueColdIndexMemTableBytes: 2 << 20,
+		QueueDirectColdLeadMS:       60_000,
+		QueueColdLogSegmentBytes:    8 << 10,
+	})
+	require.NoError(t, err)
+	defer func() { _ = node.Close() }()
+	mt.Register(node.Addr(), node.HandleRPC)
+	require.NoError(t, node.Start(ctx))
+
+	tbl := coord.Table()
+	require.Len(t, tbl.QueueShardIDs, 1)
+	sid := tbl.QueueShardIDs[0]
+
+	require.Eventually(t, func() bool {
+		ms := node.mountedShardFast(sid)
+		return ms != nil && ms.replica != nil && ms.replica.Mode() == ModePrimary && ms.replica.IsOpen()
+	}, 5*time.Second, 5*time.Millisecond)
+
+	qg := node.QueueGroup(sid)
+	require.NotNil(t, qg)
+	qg.OnBecamePrimary()
+	parts := qg.sortedPartitionsSnapshot()
+	require.NotEmpty(t, parts)
+	partID := parts[0].partID
+	ep, ok := parts[0].activePrimaryEpoch()
+	require.True(t, ok)
+
+	// Enqueue direct-to-cold items and seal the segment so the shard becomes
+	// dormant with a sealed coldlog segment on disk.
+	ptr := makeTestPtr(251, 1)
+	payload := bytes.Repeat([]byte{'s'}, 1024)
+	for i := range 8 {
+		_, err := qg.Enqueue(ctx, partID, ep, makeTestEnqueueReq(
+			ptr, fmt.Sprintf("dormant-item-%02d", i), clk.NowMS()+120_000+int64(i), payload,
+		))
+		require.NoError(t, err)
+	}
+	require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+	_, err = qg.Checkpoint(ctx)
+	require.NoError(t, err)
+	clk.Advance(time.Minute)
+	_, err = qg.SealIdleOlderThan(time.Second)
+	require.NoError(t, err)
+	require.True(t, qg.HasSealedColdSegments())
+
+	// Wait for background apply to finish marking runtimeDirty, then drain
+	// runtimeDirty and queueMaintDirty so the shard is genuinely dormant.
+	require.Eventually(t, func() bool {
+		return qg.rt.AppliedLSN() >= qg.rt.CommittedLSN()
+	}, 5*time.Second, time.Millisecond)
+	node.fanoutRuntimeDirty()
+	node.queueMaintDirty.Remove(sid)
+	node.queueMaintVisitedShards.Store(0)
+	nowMono := int64(clk.MonoNow())
+	node.lastQueueScrubCheckMono.Store(nowMono)
+	qg.lastScrubMono.Store(nowMono)
+
+	// Corrupt a byte inside the sealed segment file on disk.
+	partFS := parts[0].partFS
+	names, err := partFS.List()
+	require.NoError(t, err)
+	var segName string
+	for _, name := range names {
+		if strings.HasPrefix(name, "seg-") && strings.HasSuffix(name, ".dat") {
+			segName = name
+			break
+		}
+	}
+	require.NotEmpty(t, segName)
+	f, err := partFS.Open(segName)
+	require.NoError(t, err)
+	var b [1]byte
+	_, err = f.Pread(b[:], int64(coldlog.HeaderSize+32))
+	require.NoError(t, err)
+	b[0] ^= 0xFF
+	_, err = f.Pwrite(b[:], int64(coldlog.HeaderSize+32))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	// Short advance (< 30s): idle runQueueMaintPass stays O(1), visits 0 shards,
+	// and does not trigger dormant scrubbing yet.
+	clk.Advance(5 * time.Second)
+	node.runQueueMaintPass(ctx)
+	require.Zero(t, node.queueMaintVisitedShards.Load())
+	require.False(t, qg.ColdHalted())
+
+	// Coarse advance (> 30s per pass across all sealed segments): dormant shard
+	// wakes up via runQueueMaintPass and catches the corrupt segment.
+	for range len(names) + 2 {
+		clk.Advance(defaultQueueColdScrubInterval + time.Second)
+		node.runQueueMaintPass(ctx)
+		if qg.ColdHalted() {
+			break
+		}
+	}
+	require.True(t, qg.ColdHalted(), "coarse dormant scrub wakeup must detect corruption on idle shard")
+	require.Zero(t, node.queueMaintVisitedShards.Load(), "dormant scrub must not inflate dirty maint visited counter")
 }

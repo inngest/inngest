@@ -690,6 +690,7 @@ func (n *Node) queueMaintLoop(ctx context.Context) {
 }
 
 func (n *Node) runQueueMaintPass(ctx context.Context) {
+	defer n.maybeRunDormantQueueScrubPass(ctx)
 	shards := n.takeDirtyQueueShards(&n.queueMaintDirty)
 	if len(shards) == 0 {
 		return
@@ -750,6 +751,72 @@ func (n *Node) runQueueMaintPass(ctx context.Context) {
 				stats.ColdIdxScrubbedKeys > 0
 			if ms.queue.UnhealthyError() == nil && (hadErr || didWork || ms.queue.HasMaintenanceWork()) {
 				n.queueMaintDirty.MarkDirty(ms.shardID)
+			}
+		}(ms)
+	}
+	wg.Wait()
+}
+
+// maybeRunDormantQueueScrubPass periodically wakes mounted Queue v2 shards with
+// sealed coldlog segments on a coarse interval so dormant primaries and
+// followers still get CRC-scrubbed while keeping idle 2s maintenance ticks O(1).
+func (n *Node) maybeRunDormantQueueScrubPass(ctx context.Context) {
+	if !n.cfg.QueueV2 || ctx.Err() != nil {
+		return
+	}
+	now := int64(n.clock.MonoNow())
+	last := n.lastQueueScrubCheckMono.Load()
+	if now-last < int64(defaultQueueColdScrubInterval) {
+		return
+	}
+	if !n.lastQueueScrubCheckMono.CompareAndSwap(last, now) {
+		return
+	}
+	snap := n.replicasSnap.Load()
+	if snap == nil || len(*snap) == 0 {
+		return
+	}
+	var dormant []*mountedShard
+	for _, ms := range *snap {
+		if ms == nil || ms.queueGroup == nil {
+			continue
+		}
+		if ms.queueGroup.NeedsCatchup() {
+			continue
+		}
+		if uerr := ms.queueGroup.UnhealthyError(); uerr != nil && !isRecoverableSpacePressureErr(uerr) {
+			continue
+		}
+		if ms.queueGroup.HasSealedColdSegments() {
+			dormant = append(dormant, ms)
+		}
+	}
+	if len(dormant) == 0 {
+		return
+	}
+	sem := make(chan struct{}, min(queueLoopConcurrency, len(dormant)))
+	var wg sync.WaitGroup
+	for _, ms := range dormant {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(ms *mountedShard) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			shardCtx, cancel := context.WithTimeout(ctx, queueMaintShardTimeout)
+			defer cancel()
+			if _, serr := ms.queueGroup.MaybeScrubColdSegments(shardCtx); serr != nil && !isIgnorableQueueLoopErr(serr) {
+				n.log().Warn("cluster: queue v2 dormant ScrubColdSegments failed",
+					"node_id", n.cfg.NodeID,
+					"shard_id", ms.shardID,
+					"err", serr,
+				)
 			}
 		}(ms)
 	}

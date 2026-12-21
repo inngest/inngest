@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
@@ -52,6 +54,13 @@ const (
 	// v2 ElasticArenaBudget (256 MiB) used when a Node is opened directly with
 	// QueueV2: true without clusterfx memory planning or explicit arena sizing.
 	DefaultQueueV2NodeArenaBudgetBytes int64 = 256 << 20
+	// DefaultQueueColdLogMaxOpenFDs is the default node-wide open file descriptor
+	// limit shared across all mounted Queue v2 coldlog stores.
+	DefaultQueueColdLogMaxOpenFDs = 256
+	// DefaultQueueSpillPoolNodeMaxBytes is the default node-wide coldstore spill
+	// pool byte cap shared across all mounted Queue v2 partitions (64 MiB).
+	DefaultQueueSpillPoolNodeMaxBytes int64 = 64 << 20
+	maxAutoQueueSpillPoolNodeBytes    int64 = 256 << 20
 )
 
 // ValidateQueueV2Config validates all Queue v2 configuration fields on NodeConfig.
@@ -115,6 +124,14 @@ func (c NodeConfig) validateQueueV2Config() error {
 		return fmt.Errorf("cluster: NodeConfig.QueueReadPoolMaxTenantBytes (%d) exceeds QueueReadPoolMaxBytes (%d): %w",
 			c.QueueReadPoolMaxTenantBytes, effMaxNode, statestore.ErrInvalidArg)
 	}
+	if c.QueueColdLogMaxOpenFDs < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueColdLogMaxOpenFDs must be >= 0 (got %d): %w",
+			c.QueueColdLogMaxOpenFDs, statestore.ErrInvalidArg)
+	}
+	if c.QueueSpillPoolNodeMaxBytes < 0 {
+		return fmt.Errorf("cluster: NodeConfig.QueueSpillPoolNodeMaxBytes must be >= 0 (got %d): %w",
+			c.QueueSpillPoolNodeMaxBytes, statestore.ErrInvalidArg)
+	}
 	return nil
 }
 
@@ -142,6 +159,9 @@ func (c NodeConfig) withQueueV2Defaults() NodeConfig {
 	}
 	if c.QueueReadPoolMaxTenantBytes == 0 {
 		c.QueueReadPoolMaxTenantBytes = min(DefaultQueueReadPoolMaxTenantBytes, c.QueueReadPoolMaxBytes)
+	}
+	if c.QueueColdLogMaxOpenFDs == 0 {
+		c.QueueColdLogMaxOpenFDs = DefaultQueueColdLogMaxOpenFDs
 	}
 	return c
 }
@@ -183,11 +203,49 @@ func (n *Node) QueueColdIOPool() *sys.IOPool {
 	return p
 }
 
-func (n *Node) getQueuePoolResources() (*pebblepool.Pool, *pebblepool.MemPool, *queuev2.ElasticArenaBudget, *coldlog.ReadBufferPool, *sys.IOPool) {
+// QueueColdFDCache returns the node-wide bounded coldlog.SharedFDCache shared
+// across all mounted Queue v2 partitions, or nil before the first QueueGroup mount.
+func (n *Node) QueueColdFDCache() *coldlog.SharedFDCache {
 	n.mu.RLock()
-	p, mp, ab, rp, iop := n.queuePool, n.queueMemPool, n.queueArenaBudget, n.queueReadBufPool, n.queueColdIOPool
+	fc := n.queueColdFDCache
 	n.mu.RUnlock()
-	return p, mp, ab, rp, iop
+	return fc
+}
+
+// QueueSpillPoolBudget returns the shared node-wide coldstore spill-pool usage
+// counter and byte cap, or (nil, 0) before the first QueueGroup mount.
+func (n *Node) QueueSpillPoolBudget() (*atomic.Int64, int64) {
+	n.mu.RLock()
+	b, capBytes := n.queueSpillPoolBudget, n.queueSpillPoolMaxBytes
+	n.mu.RUnlock()
+	return b, capBytes
+}
+
+type queuePoolResources struct {
+	pool          *pebblepool.Pool
+	memPool       *pebblepool.MemPool
+	arenaBudget   *queuev2.ElasticArenaBudget
+	readPool      *coldlog.ReadBufferPool
+	coldIOPool    *sys.IOPool
+	coldFDCache   *coldlog.SharedFDCache
+	spillBudget   *atomic.Int64
+	spillMaxBytes int64
+}
+
+func (n *Node) getQueuePoolResources() queuePoolResources {
+	n.mu.RLock()
+	res := queuePoolResources{
+		pool:          n.queuePool,
+		memPool:       n.queueMemPool,
+		arenaBudget:   n.queueArenaBudget,
+		readPool:      n.queueReadBufPool,
+		coldIOPool:    n.queueColdIOPool,
+		coldFDCache:   n.queueColdFDCache,
+		spillBudget:   n.queueSpillPoolBudget,
+		spillMaxBytes: n.queueSpillPoolMaxBytes,
+	}
+	n.mu.RUnlock()
+	return res
 }
 
 // effectiveQueuePoolDBCount returns the number of Queue Pebble DBs sharing the
@@ -235,9 +293,24 @@ func (n *Node) resolvedQueueV2ArenaBudgetBytes() int64 {
 	return DefaultQueueV2NodeArenaBudgetBytes
 }
 
+func (n *Node) resolvedQueueV2SpillPoolBudgetBytes() int64 {
+	if n.cfg.QueueSpillPoolNodeMaxBytes > 0 {
+		return n.cfg.QueueSpillPoolNodeMaxBytes
+	}
+	if n.cfg.NodeMemoryTotalBytes > 0 {
+		derived := percentOf(n.cfg.NodeMemoryTotalBytes, 2)
+		if derived < coldstore.DefaultSpillPoolMaxBytes {
+			derived = coldstore.DefaultSpillPoolMaxBytes
+		}
+		return min(derived, maxAutoQueueSpillPoolNodeBytes)
+	}
+	return DefaultQueueSpillPoolNodeMaxBytes
+}
+
 // ensureQueuePool lazily opens the node-wide Queue v2 pebblepool (ClassQueue)
-// or MemPool, ElasticArenaBudget, shared coldlog.ReadBufferPool, and shared
-// coldlog sys.IOPool on the first QueueGroup mount. KV-only and Run-only nodes
+// or MemPool, ElasticArenaBudget, shared coldlog.ReadBufferPool, shared
+// coldlog sys.IOPool, bounded coldlog.SharedFDCache, and node-wide coldstore
+// spill-pool budget on the first QueueGroup mount. KV-only and Run-only nodes
 // never call this and open zero Queue Pebble DBs.
 func (n *Node) ensureQueuePool() error {
 	n.queuePoolInitMu.Lock()
@@ -250,12 +323,17 @@ func (n *Node) ensureQueuePool() error {
 		return engine.ErrEngineClosed
 	}
 
-	pool, mp, ab, rp, iop := n.getQueuePoolResources()
+	res := n.getQueuePoolResources()
+	pool, mp := res.pool, res.memPool
+	ab, rp, iop, fc := res.arenaBudget, res.readPool, res.coldIOPool, res.coldFDCache
+	spillBudget, spillMax := res.spillBudget, res.spillMaxBytes
 
 	var (
-		createdBudget   *queuev2.ElasticArenaBudget
-		createdReadPool *coldlog.ReadBufferPool
-		createdIOPool   *sys.IOPool
+		createdBudget      *queuev2.ElasticArenaBudget
+		createdReadPool    *coldlog.ReadBufferPool
+		createdIOPool      *sys.IOPool
+		createdFDCache     *coldlog.SharedFDCache
+		createdSpillBudget *atomic.Int64
 	)
 	cleanupCreated := func() {
 		if createdBudget != nil {
@@ -266,6 +344,9 @@ func (n *Node) ensureQueuePool() error {
 		}
 		if createdIOPool != nil {
 			createdIOPool.Close()
+		}
+		if createdFDCache != nil {
+			createdFDCache.Close()
 		}
 	}
 
@@ -300,25 +381,51 @@ func (n *Node) ensureQueuePool() error {
 		createdIOPool = sys.NewIOPool(workers, n.cfg.QueueUseMemCold)
 		iop = createdIOPool
 	}
+	if fc == nil {
+		maxFDs := n.cfg.QueueColdLogMaxOpenFDs
+		if maxFDs <= 0 {
+			maxFDs = DefaultQueueColdLogMaxOpenFDs
+		}
+		createdFDCache = coldlog.NewSharedFDCache(maxFDs)
+		fc = createdFDCache
+	}
+	if spillBudget == nil {
+		createdSpillBudget = new(atomic.Int64)
+		spillBudget = createdSpillBudget
+		spillMax = n.resolvedQueueV2SpillPoolBudgetBytes()
+	}
+
+	installSharedLocked := func() {
+		if n.queueArenaBudget == nil {
+			n.queueArenaBudget = ab
+		}
+		if n.queueReadBufPool == nil {
+			n.queueReadBufPool = rp
+		}
+		if n.queueColdIOPool == nil {
+			n.queueColdIOPool = iop
+		}
+		if n.queueColdFDCache == nil {
+			n.queueColdFDCache = fc
+		}
+		if n.queueSpillPoolBudget == nil {
+			n.queueSpillPoolBudget = spillBudget
+			n.queueSpillPoolMaxBytes = spillMax
+		}
+	}
+	anySharedCreated := createdBudget != nil || createdReadPool != nil || createdIOPool != nil ||
+		createdFDCache != nil || createdSpillBudget != nil
 
 	if n.usesPebbleQueue() {
 		if pool != nil {
-			if createdBudget != nil || createdReadPool != nil || createdIOPool != nil {
+			if anySharedCreated {
 				n.mu.Lock()
 				if n.closed {
 					n.mu.Unlock()
 					cleanupCreated()
 					return engine.ErrEngineClosed
 				}
-				if n.queueArenaBudget == nil {
-					n.queueArenaBudget = ab
-				}
-				if n.queueReadBufPool == nil {
-					n.queueReadBufPool = rp
-				}
-				if n.queueColdIOPool == nil {
-					n.queueColdIOPool = iop
-				}
+				installSharedLocked()
 				n.mu.Unlock()
 			}
 			return nil
@@ -359,36 +466,20 @@ func (n *Node) ensureQueuePool() error {
 			return engine.ErrEngineClosed
 		}
 		n.queuePool = openedPool
-		if n.queueArenaBudget == nil {
-			n.queueArenaBudget = ab
-		}
-		if n.queueReadBufPool == nil {
-			n.queueReadBufPool = rp
-		}
-		if n.queueColdIOPool == nil {
-			n.queueColdIOPool = iop
-		}
+		installSharedLocked()
 		n.mu.Unlock()
 		return nil
 	}
 
 	if mp != nil {
-		if createdBudget != nil || createdReadPool != nil || createdIOPool != nil {
+		if anySharedCreated {
 			n.mu.Lock()
 			if n.closed {
 				n.mu.Unlock()
 				cleanupCreated()
 				return engine.ErrEngineClosed
 			}
-			if n.queueArenaBudget == nil {
-				n.queueArenaBudget = ab
-			}
-			if n.queueReadBufPool == nil {
-				n.queueReadBufPool = rp
-			}
-			if n.queueColdIOPool == nil {
-				n.queueColdIOPool = iop
-			}
+			installSharedLocked()
 			n.mu.Unlock()
 		}
 		return nil
@@ -406,15 +497,7 @@ func (n *Node) ensureQueuePool() error {
 		return engine.ErrEngineClosed
 	}
 	n.queueMemPool = openedMP
-	if n.queueArenaBudget == nil {
-		n.queueArenaBudget = ab
-	}
-	if n.queueReadBufPool == nil {
-		n.queueReadBufPool = rp
-	}
-	if n.queueColdIOPool == nil {
-		n.queueColdIOPool = iop
-	}
+	installSharedLocked()
 	n.mu.Unlock()
 	return nil
 }
@@ -434,6 +517,10 @@ func (n *Node) closeQueuePool() error {
 	n.queueReadBufPool = nil
 	iop := n.queueColdIOPool
 	n.queueColdIOPool = nil
+	fc := n.queueColdFDCache
+	n.queueColdFDCache = nil
+	n.queueSpillPoolBudget = nil
+	n.queueSpillPoolMaxBytes = 0
 	n.mu.Unlock()
 
 	if ab != nil {
@@ -444,6 +531,9 @@ func (n *Node) closeQueuePool() error {
 	}
 	if iop != nil {
 		iop.Close()
+	}
+	if fc != nil {
+		fc.Close()
 	}
 	var firstErr error
 	if pool != nil {
@@ -502,7 +592,10 @@ func (n *Node) mountQueueGroup(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	if err := n.ensureQueuePool(); err != nil {
 		return err
 	}
-	pool, mp, arenaBudget, readPool, coldIOPool := n.getQueuePoolResources()
+	qres := n.getQueuePoolResources()
+	pool, mp := qres.pool, qres.memPool
+	arenaBudget, readPool, coldIOPool := qres.arenaBudget, qres.readPool, qres.coldIOPool
+	coldFDCache, spillBudget, spillMaxBytes := qres.coldFDCache, qres.spillBudget, qres.spillMaxBytes
 	if n.usesPebbleQueue() {
 		if pool == nil {
 			return engine.ErrEngineClosed
@@ -564,37 +657,40 @@ func (n *Node) mountQueueGroup(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 	}
 
 	qgCfg := QueueGroupConfig{
-		GroupID:                    sr.ShardID,
-		NodeID:                     n.cfg.NodeID,
-		Clock:                      n.clock,
-		WALCoord:                   n.WALCoordinatorForShard(sr.ShardID),
-		WAL:                        n.shardWAL(sr.ShardID),
-		DirtySet:                   &n.runtimeDirty,
-		PebbleDB:                   pebbleDB,
-		MemDB:                      memDB,
-		PebbleFS:                   pfs,
-		SnapshotDir:                snapDir,
-		MetaFS:                     coldFS,
-		Logger:                     n.logger,
-		StartFenced:                true,
-		InitialRole:                queuev2.RoleFollower,
-		CommitTracking:             true,
-		DeferEngineApply:           true,
-		ColdLogDir:                 coldLogDir,
-		ColdLogFSFactory:           coldLogFSFactory,
-		ColdLogRemoveFS:            coldLogRemoveFS,
-		ArenaBudget:                arenaBudget,
-		ReadBufferPool:             readPool,
-		ColdLogIOPool:              coldIOPool,
-		ColdLogSegmentSize:         uint64(n.cfg.QueueColdLogSegmentBytes),
-		ColdStoreDirectColdLeadMS:  n.cfg.QueueDirectColdLeadMS,
-		ColdStoreMaxSegmentsPerSST: n.cfg.QueueMaxSegmentsPerSST,
-		ColdStoreMaxSSTDueSpanMS:   n.cfg.QueueMaxSSTDueSpanMS,
-		DirectColdLeadMS:           n.cfg.QueueDirectColdLeadMS,
-		ReadyHubOpts:               readyOpts,
-		OverlayBytes:               n.cfg.QueueOverlayBytes,
-		OverlayPressureBytes:       n.cfg.QueueOverlayPressureBytes,
-		OnOverlayPressure:          n.signalCommitPersist,
+		GroupID:                        sr.ShardID,
+		NodeID:                         n.cfg.NodeID,
+		Clock:                          n.clock,
+		WALCoord:                       n.WALCoordinatorForShard(sr.ShardID),
+		WAL:                            n.shardWAL(sr.ShardID),
+		DirtySet:                       &n.runtimeDirty,
+		PebbleDB:                       pebbleDB,
+		MemDB:                          memDB,
+		PebbleFS:                       pfs,
+		SnapshotDir:                    snapDir,
+		MetaFS:                         coldFS,
+		Logger:                         n.logger,
+		StartFenced:                    true,
+		InitialRole:                    queuev2.RoleFollower,
+		CommitTracking:                 true,
+		DeferEngineApply:               true,
+		ColdLogDir:                     coldLogDir,
+		ColdLogFSFactory:               coldLogFSFactory,
+		ColdLogRemoveFS:                coldLogRemoveFS,
+		ArenaBudget:                    arenaBudget,
+		ReadBufferPool:                 readPool,
+		ColdLogIOPool:                  coldIOPool,
+		ColdLogSharedFDCache:           coldFDCache,
+		ColdLogSegmentSize:             uint64(n.cfg.QueueColdLogSegmentBytes),
+		ColdStoreSpillPoolBudget:       spillBudget,
+		ColdStoreSpillPoolNodeMaxBytes: spillMaxBytes,
+		ColdStoreDirectColdLeadMS:      n.cfg.QueueDirectColdLeadMS,
+		ColdStoreMaxSegmentsPerSST:     n.cfg.QueueMaxSegmentsPerSST,
+		ColdStoreMaxSSTDueSpanMS:       n.cfg.QueueMaxSSTDueSpanMS,
+		DirectColdLeadMS:               n.cfg.QueueDirectColdLeadMS,
+		ReadyHubOpts:                   readyOpts,
+		OverlayBytes:                   n.cfg.QueueOverlayBytes,
+		OverlayPressureBytes:           n.cfg.QueueOverlayPressureBytes,
+		OnOverlayPressure:              n.signalCommitPersist,
 		OnLifecycleChange: func() {
 			if n.queueWakeHub != nil {
 				n.queueWakeHub.NotifyTopologyChange(sid)
@@ -637,6 +733,7 @@ func (n *Node) mountQueueGroup(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		})
 		hub.SetExternalWaiterCheck(n.queueWakeHub.HasWaiters)
 	}
+	qg.SetRotateProbeTrigger(n.triggerRotateProbeFn(sid))
 	repCfg.OnPrimaryOpen = func() {
 		n.queueLeaderDirty.MarkDirty(sid)
 		n.queueMaintDirty.MarkDirty(sid)
@@ -710,7 +807,7 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 }
 
 func isRecoverableSpacePressureErr(err error) bool {
-	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+	return errors.Is(err, coldlog.ErrNoSpace) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
 }
 
 func (n *Node) runQueueGroupMaintTick(ctx context.Context, ms *mountedShard) {
@@ -745,6 +842,16 @@ func (n *Node) runQueueGroupMaintTick(ctx context.Context, ms *mountedShard) {
 			"shard_id", ms.shardID,
 			"err", err,
 		)
+	}
+	if shardCtx.Err() == nil {
+		if _, serr := qg.MaybeScrubColdSegments(shardCtx); serr != nil && !isIgnorableQueueLoopErr(serr) {
+			hadErr = true
+			n.log().Warn("cluster: queue v2 MaybeScrubColdSegments failed",
+				"node_id", n.cfg.NodeID,
+				"shard_id", ms.shardID,
+				"err", serr,
+			)
+		}
 	}
 	gcProgress := gcSt.SealedByAge > 0 || gcSt.RecycledSegments > 0 || gcSt.RelocatedSegments > 0
 	uerr := qg.UnhealthyError()
@@ -2633,7 +2740,6 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				stats.PendingFinalizeCount += ps.PendingFinalizeCount
 				stats.AllocatedHotChunks += ps.AllocatedHotChunks
 				stats.AllocatedHotBytes += ps.AllocatedHotBytes
-				stats.OverlayBytes += ps.OverlayBytes
 				stats.CanceledGroups += ps.CanceledGroups
 				stats.CanceledItems += ps.CanceledItems
 				stats.CanceledPointers += ps.CanceledPointers
@@ -2651,6 +2757,9 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				if ps.CheckpointLSN > stats.CheckpointLSN {
 					stats.CheckpointLSN = ps.CheckpointLSN
 				}
+			}
+			if err == nil {
+				stats.OverlayBytes = ms.queueGroup.OverlayBytes()
 			}
 		}
 		if err = recheckRead(ms, termBefore, err); err != nil {

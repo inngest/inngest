@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
-	"github.com/inngest/inngest/pkg/experimental/statestore/latency"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
@@ -20,11 +19,52 @@ import (
 )
 
 const (
-	queueGroupClaimTransientDeferMS = 10
-	queueGroupClaimBusyBackoff      = 5 * time.Millisecond
-	queueGroupClaimMaxPruneSpins    = 16
-	promoteDueColdBatchLimit        = 256
+	queueGroupClaimTransientDeferMS     = 10
+	queueGroupClaimBusyBackoff          = 5 * time.Millisecond
+	queueGroupClaimMaxPruneSpins        = 16
+	promoteDueColdBatchLimit            = 256
+	promoteDueColdMaxRawScan            = promoteDueColdBatchLimit * 4
+	queueGroupRotateProbeMaxCandidates  = 128
+	queueGroupRotateProbeColdLimit      = 64
+	queueGroupRotateProbeHotLimit       = 64
+	queueGroupRotateProbeHotMaxExamined = 512
+	queueGroupRotateProbeHotMaxOut      = 256
+	queueGroupRotateProbePerL4Cap       = 4
 )
+
+type rotateProbePartCursor struct {
+	coldHasCursor bool
+	coldAt        int64
+	coldQID       uint64
+	hotNextStripe uint32
+}
+
+func (p *queueGroupPartition) loadRotateProbeCursor() rotateProbePartCursor {
+	if p == nil {
+		return rotateProbePartCursor{}
+	}
+	p.qidPtrMu.RLock()
+	cur := rotateProbePartCursor{
+		coldHasCursor: p.rotateColdHasCursor,
+		coldAt:        p.rotateColdCursorAt,
+		coldQID:       p.rotateColdCursorQID,
+		hotNextStripe: p.rotateHotNextStripe,
+	}
+	p.qidPtrMu.RUnlock()
+	return cur
+}
+
+func (p *queueGroupPartition) storeRotateProbeCursor(cur rotateProbePartCursor) {
+	if p == nil {
+		return
+	}
+	p.qidPtrMu.Lock()
+	p.rotateColdHasCursor = cur.coldHasCursor
+	p.rotateColdCursorAt = cur.coldAt
+	p.rotateColdCursorQID = cur.coldQID
+	p.rotateHotNextStripe = cur.hotNextStripe
+	p.qidPtrMu.Unlock()
+}
 
 // queueGroupReadySink bridges a mounted queuev2.Partition's readiness
 // notifications to the QueueGroup's ReadyHub strictly outside ReadyHub.mu so
@@ -98,6 +138,59 @@ func (p *queueGroupPartition) noteQueueIDPointer(qid uint64, ptr stqueue.Pointer
 	p.qidPtrMu.Unlock()
 }
 
+func (p *queueGroupPartition) noteMissingQueueIDPointers(events []stqueue.ReadyEvent) {
+	if p == nil || p.qv2 == nil || len(events) == 0 {
+		return
+	}
+	var missing []stqueue.PointerKey
+	p.qidPtrMu.RLock()
+	for i := range events {
+		ptr := events[i].Pointer
+		if _, ok := p.ptrToQID[ptr]; !ok {
+			missing = append(missing, ptr)
+		}
+	}
+	p.qidPtrMu.RUnlock()
+	if len(missing) == 0 {
+		return
+	}
+	type qidPair struct {
+		qid uint64
+		ptr stqueue.PointerKey
+	}
+	resolved := make([]qidPair, 0, len(missing))
+	for _, ptr := range missing {
+		if qid, ok := p.qv2.LookupQueueID(ptr); ok && qid != 0 {
+			resolved = append(resolved, qidPair{qid: qid, ptr: ptr})
+		}
+	}
+	if len(resolved) == 0 {
+		return
+	}
+	p.qidPtrMu.Lock()
+	if p.qidToPtr == nil {
+		p.qidToPtr = make(map[uint64]stqueue.PointerKey, len(resolved))
+	}
+	if p.ptrToQID == nil {
+		p.ptrToQID = make(map[stqueue.PointerKey]uint64, len(resolved))
+	}
+	for _, pair := range resolved {
+		if prevPtr, existed := p.qidToPtr[pair.qid]; existed && prevPtr != pair.ptr {
+			if cur, ok := p.ptrToQID[prevPtr]; ok && cur == pair.qid {
+				delete(p.ptrToQID, prevPtr)
+			}
+		}
+		if prevQID, existed := p.ptrToQID[pair.ptr]; existed && prevQID != pair.qid {
+			if cur, ok := p.qidToPtr[prevQID]; ok && cur == pair.ptr {
+				delete(p.qidToPtr, prevQID)
+			}
+		}
+		p.qidToPtr[pair.qid] = pair.ptr
+		p.ptrToQID[pair.ptr] = pair.qid
+	}
+	p.qidPtrMu.Unlock()
+}
+
 func (p *queueGroupPartition) deleteQueueIDPointer(ptr stqueue.PointerKey) {
 	if p == nil {
 		return
@@ -122,6 +215,10 @@ func (p *queueGroupPartition) resetQueueIDPointerCache() {
 	p.coldPromoteHasCursor = false
 	p.coldPromoteCursorAt = 0
 	p.coldPromoteCursorQID = 0
+	p.rotateColdHasCursor = false
+	p.rotateColdCursorAt = 0
+	p.rotateColdCursorQID = 0
+	p.rotateHotNextStripe = 0
 	p.qidPtrMu.Unlock()
 }
 
@@ -375,6 +472,34 @@ func (g *QueueGroup) notePointerPartition(ptr stqueue.PointerKey, partID partiti
 		g.ptrToPart = make(map[stqueue.PointerKey]partition.PartitionID)
 	}
 	g.ptrToPart[ptr] = partID
+	g.ptrPartMu.Unlock()
+}
+
+func (g *QueueGroup) notePointerPartitionsBatch(partID partition.PartitionID, events []stqueue.ReadyEvent) {
+	if !partID.Valid() || len(events) == 0 {
+		return
+	}
+	g.ptrPartMu.RLock()
+	allMatch := len(g.ptrToPart) >= len(events)
+	if allMatch {
+		for i := range events {
+			if cur, ok := g.ptrToPart[events[i].Pointer]; !ok || cur != partID {
+				allMatch = false
+				break
+			}
+		}
+	}
+	g.ptrPartMu.RUnlock()
+	if allMatch {
+		return
+	}
+	g.ptrPartMu.Lock()
+	if g.ptrToPart == nil {
+		g.ptrToPart = make(map[stqueue.PointerKey]partition.PartitionID, len(events))
+	}
+	for i := range events {
+		g.ptrToPart[events[i].Pointer] = partID
+	}
 	g.ptrPartMu.Unlock()
 }
 
@@ -636,41 +761,58 @@ func (g *QueueGroup) SyncReadyHub(ctx context.Context) error {
 		return nil
 	}
 
-	type ptrOwner struct {
-		ptr    stqueue.PointerKey
+	type partReadyBatch struct {
 		partID partition.PartitionID
+		events []stqueue.ReadyEvent
 	}
-	collectActive := func() ([]stqueue.ReadyEvent, []ptrOwner, bool, error) {
+	collectActive := func(noteQIDs bool) ([]partReadyBatch, int, bool, error) {
 		var (
-			events []stqueue.ReadyEvent
-			owners []ptrOwner
-			still  bool
+			batches []partReadyBatch
+			total   int
+			still   bool
 		)
 		err := g.rt.WithEngine(func(shard.Engine) error {
 			if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary {
 				return nil
 			}
 			still = true
-			for _, p := range g.sortedPartitionsSnapshot() {
+			parts := g.sortedPartitionsSnapshot()
+			batches = make([]partReadyBatch, 0, len(parts))
+			for _, p := range parts {
 				if !p.isActiveForReady() || p.qv2 == nil {
 					continue
 				}
 				evs := p.qv2.ReadyPointers()
-				for _, ev := range evs {
-					if qid, ok := p.qv2.LookupQueueID(ev.Pointer); ok {
-						p.noteQueueIDPointer(qid, ev.Pointer)
-					}
-					events = append(events, ev)
-					owners = append(owners, ptrOwner{ptr: ev.Pointer, partID: p.partID})
+				if len(evs) == 0 {
+					continue
 				}
+				if noteQIDs {
+					p.noteMissingQueueIDPointers(evs)
+				}
+				batches = append(batches, partReadyBatch{partID: p.partID, events: evs})
+				total += len(evs)
 			}
 			return nil
 		})
-		return events, owners, still, err
+		return batches, total, still, err
+	}
+
+	flattenBatches := func(batches []partReadyBatch, total int) []stqueue.ReadyEvent {
+		if len(batches) == 0 || total == 0 {
+			return nil
+		}
+		if len(batches) == 1 {
+			return batches[0].events
+		}
+		all := make([]stqueue.ReadyEvent, 0, total)
+		for _, b := range batches {
+			all = append(all, b.events...)
+		}
+		return all
 	}
 
 	genBefore := g.readyNotifyGen.Load()
-	allEvents, owners, stillPrimary, err := collectActive()
+	batches, totalEvents, stillPrimary, err := collectActive(true)
 	if err != nil {
 		return mapQueueGroupErr(err)
 	}
@@ -678,12 +820,14 @@ func (g *QueueGroup) SyncReadyHub(ctx context.Context) error {
 		return nil
 	}
 
+	for _, b := range batches {
+		g.notePointerPartitionsBatch(b.partID, b.events)
+	}
+	allEvents := flattenBatches(batches, totalEvents)
+
 	if !g.ownsReadyHub {
 		// Shared ReadyHub: merge non-destructively so sibling groups sharing
 		// the hub never have their ready pointers wiped.
-		for _, o := range owners {
-			g.notePointerPartition(o.ptr, o.partID)
-		}
 		for _, ev := range allEvents {
 			if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary {
 				return nil
@@ -693,9 +837,6 @@ func (g *QueueGroup) SyncReadyHub(ctx context.Context) error {
 		return nil
 	}
 
-	for _, o := range owners {
-		g.notePointerPartition(o.ptr, o.partID)
-	}
 	g.readyHub.SetResyncing(true)
 	resyncEnded := false
 	defer func() {
@@ -711,21 +852,36 @@ func (g *QueueGroup) SyncReadyHub(ctx context.Context) error {
 	resyncEnded = true
 
 	// Re-merge if any live OnPointerReady raced with the snapshot pass so
-	// concurrent enqueues are never dropped by SyncReady.
+	// concurrent enqueues are never dropped by SyncReady. When the hub is
+	// already saturated, avoid a second full O(N) replay and notify external
+	// overflow probes instead.
 	if g.readyNotifyGen.Load() != genBefore {
-		deltaEvents, deltaOwners, stillDelta, derr := collectActive()
+		if g.readyHub.IsOverflowed() {
+			g.readyHub.NotifyExternalReady()
+			if g.readyHub.NeedsRotateProbe() {
+				g.ProbeOverflowIntoHub(ctx, g.clock.NowMS(), 0, true)
+			}
+			return nil
+		}
+		deltaBatches, _, stillDelta, derr := collectActive(false)
 		if derr != nil {
 			return mapQueueGroupErr(derr)
 		}
 		if stillDelta && !g.rt.Closed() && !g.rt.Fenced() && !g.rt.Wiping() && g.Role() == queuev2.RolePrimary {
-			for _, o := range deltaOwners {
-				g.notePointerPartition(o.ptr, o.partID)
+			for _, b := range deltaBatches {
+				g.notePointerPartitionsBatch(b.partID, b.events)
 			}
-			for _, ev := range deltaEvents {
-				if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary {
-					return nil
+			for _, b := range deltaBatches {
+				for _, ev := range b.events {
+					if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary {
+						return nil
+					}
+					if g.readyHub.IsOverflowed() {
+						g.readyHub.NotifyExternalReady()
+						return nil
+					}
+					g.readyHub.OnReadyEvent(ev)
 				}
-				g.readyHub.OnReadyEvent(ev)
 			}
 		}
 	}
@@ -753,13 +909,18 @@ func (g *QueueGroup) syncPartitionReadyIntoHub(part *queueGroupPartition) {
 	if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary || !part.isActiveForReady() {
 		return
 	}
+	if len(events) == 0 {
+		return
+	}
+	g.notePointerPartitionsBatch(part.partID, events)
+	g.readyNotifyGen.Add(1)
 	for _, ev := range events {
 		if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary || !part.isActiveForReady() {
 			return
 		}
-		g.notePointerPartition(ev.Pointer, part.partID)
 		g.readyHub.OnReadyEvent(ev)
 	}
+	part.signalWake()
 }
 
 func (g *QueueGroup) evictPausedPointersFromHub(part *queueGroupPartition) {
@@ -1229,81 +1390,112 @@ func (g *QueueGroup) PromoteDueColdPointers(ctx context.Context, nowMS int64) (i
 			curQID := p.coldPromoteCursorQID
 			p.qidPtrMu.RUnlock()
 
-			eligs, serr := p.coldStore.ScanDueEligibilityAfter(ctx, curAt, curQID, hasCursor, nowMS, promoteDueColdBatchLimit)
-			if serr == nil && hasCursor && len(eligs) == 0 {
-				// Reached the end of the due range on the previous tick; wrap around
-				// immediately so earlier due pointers are not delayed an extra tick.
-				hasCursor = false
-				curAt = 0
-				curQID = 0
-				eligs, serr = p.coldStore.ScanDueEligibilityAfter(ctx, 0, 0, false, nowMS, promoteDueColdBatchLimit)
-			}
-			if serr != nil {
-				if errors.Is(serr, coldlog.ErrClosed) {
-					continue
+			seenQID := make(map[uint64]struct{})
+			rawScanned := 0
+			partUnique := 0
+			wrapped := false
+			cursorDirty := false
+
+			for rawScanned < promoteDueColdMaxRawScan && partUnique < promoteDueColdBatchLimit {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				g.observeColdErr(serr)
-				if firstErr == nil {
-					firstErr = serr
+				remRaw := min(promoteDueColdBatchLimit, promoteDueColdMaxRawScan-rawScanned)
+				eligs, serr := p.coldStore.ScanDueEligibilityAfter(ctx, curAt, curQID, hasCursor, nowMS, remRaw)
+				if serr == nil && hasCursor && len(eligs) == 0 && !wrapped {
+					// Reached the end of the due range on the previous tick; wrap around
+					// immediately so earlier due pointers are not delayed an extra tick.
+					wrapped = true
+					hasCursor = false
+					curAt = 0
+					curQID = 0
+					cursorDirty = true
+					eligs, serr = p.coldStore.ScanDueEligibilityAfter(ctx, 0, 0, false, nowMS, remRaw)
 				}
-				continue
-			}
-			p.qidPtrMu.Lock()
-			if len(eligs) == promoteDueColdBatchLimit {
-				last := eligs[len(eligs)-1]
-				p.coldPromoteHasCursor = true
-				p.coldPromoteCursorAt = last.AtMS
-				p.coldPromoteCursorQID = last.QueueID
-			} else {
-				p.coldPromoteHasCursor = false
-				p.coldPromoteCursorAt = 0
-				p.coldPromoteCursorQID = 0
-			}
-			p.qidPtrMu.Unlock()
-			if len(eligs) == 0 {
-				continue
-			}
-			// Lazily backfill qidToPtr at most once per tick if a recovered or
-			// imported partition had a cold QueueID not yet seen by ReadySink.
-			backfilled := false
-			for _, e := range eligs {
-				ptr, ok := p.lookupPointerByQueueID(e.QueueID)
-				if !ok && !backfilled {
-					backfilled = true
-					for _, ps := range p.qv2.ListPointers(stqueue.ScopePath{}, 0) {
-						if qid, qok := p.qv2.LookupQueueID(ps.Pointer); qok {
-							p.noteQueueIDPointer(qid, ps.Pointer)
+				if serr != nil {
+					if !errors.Is(serr, coldlog.ErrClosed) {
+						g.observeColdErr(serr)
+						if firstErr == nil {
+							firstErr = serr
 						}
 					}
-					ptr, ok = p.lookupPointerByQueueID(e.QueueID)
+					break
 				}
-				if !ok {
-					continue
+				if len(eligs) == 0 {
+					hasCursor = false
+					curAt = 0
+					curQID = 0
+					cursorDirty = true
+					break
 				}
-				hotLen, coldCount, _, provCnt, parked, exists := p.qv2.PointerCounts(ptr)
-				if !exists || parked || isQueueV2PointerPaused(p.qv2, ptr) {
-					continue
+				rawScanned += len(eligs)
+				cursorDirty = true
+				hitUniqueCap := false
+				for _, e := range eligs {
+					curAt = e.AtMS
+					curQID = e.QueueID
+					hasCursor = true
+					if _, dup := seenQID[e.QueueID]; dup {
+						continue
+					}
+					seenQID[e.QueueID] = struct{}{}
+
+					ptr, ok := p.lookupPointerByQueueID(e.QueueID)
+					if !ok {
+						if lookedUp, lok := p.qv2.LookupPointerByQueueID(e.QueueID); lok {
+							p.noteQueueIDPointer(e.QueueID, lookedUp)
+							ptr, ok = lookedUp, true
+						}
+					}
+					if !ok {
+						continue
+					}
+					hotLen, coldCount, _, provCnt, parked, exists := p.qv2.PointerCounts(ptr)
+					if !exists || parked || isQueueV2PointerPaused(p.qv2, ptr) {
+						continue
+					}
+					total := int64(hotLen) + int64(coldCount)
+					if total <= 0 {
+						continue
+					}
+					unreserved := max(int64(0), total-int64(provCnt))
+					if unreserved <= 0 {
+						continue
+					}
+					pushes = append(pushes, duePush{
+						partID: p.partID,
+						part:   p,
+						ev: stqueue.ReadyEvent{
+							Kind:             stqueue.ReadyEventReady,
+							Pointer:          ptr,
+							MinAtMS:          e.AtMS,
+							Count:            unreserved,
+							Priority:         p.qv2.ResolvePriority(ptr),
+							ProvisionalCount: int64(provCnt),
+						},
+					})
+					partUnique++
+					if partUnique >= promoteDueColdBatchLimit {
+						hitUniqueCap = true
+						break
+					}
 				}
-				total := int64(hotLen) + int64(coldCount)
-				if total <= 0 {
-					continue
+				if hitUniqueCap {
+					break
 				}
-				unreserved := max(int64(0), total-int64(provCnt))
-				if unreserved <= 0 {
-					continue
+				if len(eligs) < remRaw {
+					hasCursor = false
+					curAt = 0
+					curQID = 0
+					break
 				}
-				pushes = append(pushes, duePush{
-					partID: p.partID,
-					part:   p,
-					ev: stqueue.ReadyEvent{
-						Kind:             stqueue.ReadyEventReady,
-						Pointer:          ptr,
-						MinAtMS:          e.AtMS,
-						Count:            unreserved,
-						Priority:         p.qv2.ResolvePriority(ptr),
-						ProvisionalCount: int64(provCnt),
-					},
-				})
+			}
+			if cursorDirty {
+				p.qidPtrMu.Lock()
+				p.coldPromoteHasCursor = hasCursor
+				p.coldPromoteCursorAt = curAt
+				p.coldPromoteCursorQID = curQID
+				p.qidPtrMu.Unlock()
 			}
 		}
 		return nil
@@ -1317,12 +1509,41 @@ func (g *QueueGroup) PromoteDueColdPointers(ctx context.Context, nowMS int64) (i
 	if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary {
 		return 0, firstErr
 	}
+	wokenParts := make(map[partition.PartitionID]struct{}, 4)
+	wakePart := func(p *queueGroupPartition) {
+		if _, woken := wokenParts[p.partID]; !woken {
+			wokenParts[p.partID] = struct{}{}
+			p.signalWake()
+		}
+	}
+	if g.readyHub.IsOverflowed() {
+		events := make([]stqueue.ReadyEvent, len(pushes))
+		for i, push := range pushes {
+			g.notePointerPartition(push.ev.Pointer, push.partID)
+			events[i] = push.ev
+			wakePart(push.part)
+		}
+		g.readyNotifyGen.Add(1)
+		seeded := g.readyHub.SeedOverflowReady(events, true, nowMS)
+		return seeded, firstErr
+	}
 	promoted := 0
-	for _, push := range pushes {
+	for i, push := range pushes {
+		if g.readyHub.IsOverflowed() {
+			rem := make([]stqueue.ReadyEvent, len(pushes)-i)
+			for j, rp := range pushes[i:] {
+				g.notePointerPartition(rp.ev.Pointer, rp.partID)
+				rem[j] = rp.ev
+				wakePart(rp.part)
+			}
+			g.readyNotifyGen.Add(1)
+			promoted += g.readyHub.SeedOverflowReady(rem, true, nowMS)
+			break
+		}
 		g.notePointerPartition(push.ev.Pointer, push.partID)
 		g.readyNotifyGen.Add(1)
 		g.readyHub.OnReadyEvent(push.ev)
-		push.part.signalWake()
+		wakePart(push.part)
 		promoted++
 	}
 	return promoted, firstErr
@@ -1340,11 +1561,23 @@ func (g *QueueGroup) QueueLatencySnapshot(nowMS int64, scope stqueue.ScopePath, 
 	if nowMS <= 0 {
 		nowMS = g.clock.NowMS()
 	}
-	opts := stqueue.TopKOptions{IncludeLatency: true}
-	var zero16 [16]byte
-	if level >= stqueue.ScopeLevelL1 && scope.L1 != zero16 {
-		acc := scope.L1
-		opts.FilterAccount = &acc
+	useScoped := level != 0
+	if !useScoped && scope != (stqueue.ScopePath{}) {
+		var zero16 [16]byte
+		switch {
+		case scope.L4 != zero16:
+			level = stqueue.ScopeLevelL4
+			useScoped = true
+		case scope.L3 != zero16:
+			level = stqueue.ScopeLevelL3
+			useScoped = true
+		case scope.L2 != zero16:
+			level = stqueue.ScopeLevelL2
+			useScoped = true
+		case scope.L1 != zero16:
+			level = stqueue.ScopeLevelL1
+			useScoped = true
+		}
 	}
 	var out QueueLatency
 	err := g.rt.WithEngine(func(shard.Engine) error {
@@ -1352,24 +1585,25 @@ func (g *QueueGroup) QueueLatencySnapshot(nowMS int64, scope stqueue.ScopePath, 
 			if !p.isActiveForReady() || p.qv2 == nil {
 				continue
 			}
-			snap := p.qv2.TelemetrySnapshot(nowMS, opts)
-			if snap.WindowSeconds > out.WindowSeconds {
-				out.WindowSeconds = snap.WindowSeconds
+			var (
+				row     stqueue.ScopeLatency
+				winSec  float64
+				partial bool
+			)
+			if useScoped {
+				row, winSec, partial = p.qv2.ScopeLatencySnapshot(nowMS, scope, level)
+			} else {
+				row, winSec, partial = p.qv2.QueueLatencySnapshot(nowMS)
 			}
-			addLog2MSBinsToHistogram(&out.SystemWait, snap.SystemLatencyBinsMS)
-			addLog2MSBinsToHistogram(&out.SojournWait, snap.SojournLatencyBinsMS)
-			addLog2MSBinsToHistogram(&out.QueueWait, snap.SojournLatencyBinsMS)
-			addLog2MSBinsToHistogram(&out.Execution, snap.ExecDurationBinsMS)
-			for _, b := range snap.TopBucketsByDepth {
-				if level != 0 && !queuePointerMatchesScope(b.Pointer, scope, level) {
-					continue
-				}
-				if b.NextAtMS > 0 && nowMS > b.NextAtMS {
-					if age := nowMS - b.NextAtMS; age > out.OldestEligibleAgeMS {
-						out.OldestEligibleAgeMS = age
-					}
-				}
-			}
+			out.Merge(QueueLatency{
+				WindowSeconds:       winSec,
+				Partial:             partial,
+				SystemWait:          row.SystemWait,
+				SojournWait:         row.SojournWait,
+				QueueWait:           row.QueueWait,
+				Execution:           row.Execution,
+				OldestEligibleAgeMS: row.OldestEligibleAgeMS,
+			})
 		}
 		return nil
 	})
@@ -1380,43 +1614,6 @@ func (g *QueueGroup) QueueLatencySnapshot(nowMS int64, scope stqueue.ScopePath, 
 		out.WindowSeconds = 60.0
 	}
 	return out, nil
-}
-
-func queuePointerMatchesScope(ptr stqueue.PointerKey, scope stqueue.ScopePath, level uint8) bool {
-	switch level {
-	case stqueue.ScopeLevelL1:
-		return ptr.Scope.L1 == scope.L1
-	case stqueue.ScopeLevelL2:
-		return ptr.Scope.L1 == scope.L1 && ptr.Scope.L2 == scope.L2
-	case stqueue.ScopeLevelL3:
-		return ptr.Scope.L1 == scope.L1 && ptr.Scope.L3 == scope.L3
-	case stqueue.ScopeLevelL4:
-		return ptr.Scope.L4 == scope.L4
-	default:
-		return true
-	}
-}
-
-func addLog2MSBinsToHistogram(dst *latency.Histogram, bins [16]int64) {
-	for i, cnt := range bins {
-		if cnt <= 0 {
-			continue
-		}
-		var sampleUS uint64
-		if i == 0 {
-			sampleUS = 500
-		} else {
-			sampleUS = (uint64(1) << uint(i)) * 1000
-		}
-		var tmp latency.Histogram
-		tmp.Observe(sampleUS)
-		for bi, v := range tmp.Bins {
-			if v > 0 {
-				dst.Bins[bi] = uint32(min(math.MaxUint32, uint64(dst.Bins[bi])+uint64(cnt)))
-				break
-			}
-		}
-	}
 }
 
 // Stats returns exact queue accounting and resource metrics for partID.
@@ -1433,6 +1630,7 @@ func (g *QueueGroup) Stats(
 	if err != nil {
 		return stqueue.QueueStats{}, err
 	}
+	resp.OverlayBytes = g.OverlayBytes()
 	return resp, nil
 }
 
@@ -1918,7 +2116,7 @@ func (g *QueueGroup) checkClaimWorkPrimary(
 		return nil, qPartReadToken{}, err
 	}
 	if targetPartID.Valid() {
-		return g.PartitionForAccess(targetPartID, reqEpoch, true)
+		return g.partitionForAccessContext(ctx, targetPartID, reqEpoch, true)
 	}
 	return nil, qPartReadToken{}, nil
 }
@@ -2269,7 +2467,7 @@ func (g *QueueGroup) claimWorkLoop(
 				winTok = targetTok
 			} else {
 				var perr error
-				winPart, winTok, perr = g.PartitionForAccess(winPartID, winEpoch, true)
+				winPart, winTok, perr = g.partitionForAccessContext(ctx, winPartID, winEpoch, true)
 				if perr != nil {
 					if isPartitionUnavailableErr(perr) {
 						if !directPick {
@@ -2358,6 +2556,7 @@ func (g *QueueGroup) claimWorkLoop(
 							winPart.deleteClaimReplayEpochIfMatch(nonceKey, winEpoch, replayGen)
 						}
 					}
+					g.maybeTriggerRotateProbe(ctx, claimNow, req.LookaheadMS)
 					return winPartID, out, nil
 				} else if batchResp.RetrySelection {
 					// Briefly defer the read-busy pointer in ReadyHub without evicting
@@ -2572,6 +2771,333 @@ type readyProbeResult struct {
 	directEv     stqueue.ReadyEvent
 	directPartID partition.PartitionID
 	directEpoch  partition.OwnershipEpoch
+}
+
+type diverseProbeCandidate struct {
+	partID partition.PartitionID
+	ev     stqueue.ReadyEvent
+}
+
+// diverseProbeBucket collects bounded due ready candidates stratified by scope
+// diversity so noisy L1 tenants or noisy L4 functions cannot monopolize a
+// rotating overflow probe pass, while single-tenant or single-L4 workloads
+// still receive full candidate rotation via lower tiers.
+type diverseProbeBucket struct {
+	budget   int
+	l1Counts map[[16]byte]int
+	l4Counts map[[16]byte]int
+	tier1    []diverseProbeCandidate // first pointer seen per L1 tenant
+	tier2    []diverseProbeCandidate // first pointer seen per L4 function
+	tier3    []diverseProbeCandidate // additional pointers up to per-L4 cap
+	tier4    []diverseProbeCandidate // fallback rotated pointers
+}
+
+func newDiverseProbeBucket(budget int) diverseProbeBucket {
+	return diverseProbeBucket{
+		budget:   budget,
+		l1Counts: make(map[[16]byte]int),
+		l4Counts: make(map[[16]byte]int),
+		tier1:    make([]diverseProbeCandidate, 0, budget),
+		tier2:    make([]diverseProbeCandidate, 0, budget),
+	}
+}
+
+func (b *diverseProbeBucket) add(partID partition.PartitionID, ev stqueue.ReadyEvent) {
+	l1 := ev.Pointer.Scope.L1
+	l4 := ev.Pointer.Scope.L4
+	c1 := b.l1Counts[l1]
+	c4 := b.l4Counts[l4]
+	cand := diverseProbeCandidate{partID: partID, ev: ev}
+	if c1 == 0 {
+		if len(b.tier1) < b.budget {
+			b.tier1 = append(b.tier1, cand)
+		}
+		b.l1Counts[l1] = 1
+		b.l4Counts[l4] = c4 + 1
+		return
+	}
+	if c4 == 0 {
+		if len(b.tier2) < b.budget {
+			b.tier2 = append(b.tier2, cand)
+		}
+		b.l1Counts[l1] = c1 + 1
+		b.l4Counts[l4] = 1
+		return
+	}
+	if c4 < queueGroupRotateProbePerL4Cap {
+		if len(b.tier3) < b.budget {
+			b.tier3 = append(b.tier3, cand)
+		}
+		b.l1Counts[l1] = c1 + 1
+		b.l4Counts[l4] = c4 + 1
+		return
+	}
+	if len(b.tier4) < b.budget {
+		b.tier4 = append(b.tier4, cand)
+	}
+}
+
+func (b *diverseProbeBucket) full() bool {
+	return len(b.tier1) >= b.budget
+}
+
+func (b *diverseProbeBucket) collect(limit int) []diverseProbeCandidate {
+	if limit <= 0 {
+		return nil
+	}
+	total := min(limit, len(b.tier1)+len(b.tier2)+len(b.tier3)+len(b.tier4))
+	out := make([]diverseProbeCandidate, 0, total)
+	for _, tier := range [][]diverseProbeCandidate{b.tier1, b.tier2, b.tier3, b.tier4} {
+		if len(out) >= limit {
+			break
+		}
+		need := limit - len(out)
+		if len(tier) > need {
+			tier = tier[:need]
+		}
+		out = append(out, tier...)
+	}
+	return out
+}
+
+func (g *QueueGroup) maybeTriggerRotateProbe(ctx context.Context, nowMS, lookaheadMS int64) {
+	if g == nil || g.readyHub == nil || g.rt == nil {
+		return
+	}
+	if !g.readyHub.IsOverflowed() ||
+		!g.readyHub.NeedsRotateProbe() ||
+		!g.readyHub.ShouldActiveClaimProbe() {
+		return
+	}
+	if g.triggerRotateProbe(nowMS, lookaheadMS) {
+		return
+	}
+	if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary || g.NeedsCatchup() {
+		return
+	}
+	if g.readyHub.IsClosed() || g.readyHub.IsResyncing() {
+		return
+	}
+	if !g.readyHub.TryBeginInlineRotateProbe() {
+		return
+	}
+	defer g.readyHub.EndInlineRotateProbe()
+	if g.readyHub.IsClosed() || g.readyHub.IsResyncing() || !g.readyHub.NeedsRotateProbe() || !g.readyHub.IsOverflowed() {
+		return
+	}
+	g.ProbeOverflowIntoHub(ctx, nowMS, lookaheadMS, true)
+}
+
+// ProbeOverflowIntoHub executes a bounded, cursor-resumable scan across active
+// primary partitions (rotating the start partition via rotateProbeCursor),
+// sampling both due cold eligibility pointers and ready hot pointers with
+// L1/L4 tenant diversity, and seeds them into ReadyHub via SeedOverflowReady.
+func (g *QueueGroup) ProbeOverflowIntoHub(ctx context.Context, nowMS, lookaheadMS int64, rotate bool) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil || g == nil || g.rt == nil || g.readyHub == nil {
+		return 0
+	}
+	if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary || g.NeedsCatchup() {
+		return 0
+	}
+	if g.readyHub.IsClosed() || g.readyHub.IsResyncing() {
+		return 0
+	}
+	if nowMS <= 0 {
+		nowMS = g.clock.NowMS()
+	}
+	cutoffMS := claimWorkCutoffMS(nowMS, lookaheadMS)
+
+	step := g.rotateProbeCursor.Add(1) - 1
+	g.rotateProbesTotal.Add(1)
+
+	coldBucket := newDiverseProbeBucket(queueGroupRotateProbeColdLimit)
+	hotBucket := newDiverseProbeBucket(queueGroupRotateProbeHotLimit)
+	seenPtrs := make(map[stqueue.PointerKey]struct{}, queueGroupRotateProbeMaxCandidates)
+
+	err := g.rt.WithEngine(func(shard.Engine) error {
+		if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary {
+			return nil
+		}
+		allParts := g.sortedPartitionsSnapshot()
+		activeParts := make([]*queueGroupPartition, 0, len(allParts))
+		for _, p := range allParts {
+			if p.isActiveForReady() && p.qv2 != nil {
+				activeParts = append(activeParts, p)
+			}
+		}
+		if len(activeParts) == 0 {
+			return nil
+		}
+
+		startIdx := int(step % uint64(len(activeParts)))
+		hotExaminedLeft := queueGroupRotateProbeHotMaxExamined
+		for i := range activeParts {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if coldBucket.full() && (hotBucket.full() || hotExaminedLeft <= 0) {
+				break
+			}
+			p := activeParts[(startIdx+i)%len(activeParts)]
+			partCur := p.loadRotateProbeCursor()
+			partCurDirty := false
+
+			// 1. Bounded cursor-resumable cold eligibility scan using a dedicated
+			// rotate-probe cursor (independent of PromoteDueColdPointers).
+			if p.coldStore != nil && !coldBucket.full() {
+				hasCursor := partCur.coldHasCursor
+				curAt := partCur.coldAt
+				curQID := partCur.coldQID
+
+				eligs, serr := p.coldStore.ScanDueEligibilityAfter(ctx, curAt, curQID, hasCursor, cutoffMS, queueGroupRotateProbeColdLimit)
+				if serr == nil && hasCursor && len(eligs) == 0 {
+					hasCursor = false
+					curAt = 0
+					curQID = 0
+					eligs, serr = p.coldStore.ScanDueEligibilityAfter(ctx, 0, 0, false, cutoffMS, queueGroupRotateProbeColdLimit)
+				}
+				if serr != nil {
+					if !errors.Is(serr, coldlog.ErrClosed) {
+						g.observeColdErr(serr)
+					}
+				} else {
+					seenQID := make(map[uint64]struct{}, len(eligs))
+					hitColdCap := false
+					processedAny := false
+					var lastAt int64
+					var lastQID uint64
+					for _, e := range eligs {
+						if coldBucket.full() {
+							hitColdCap = true
+							break
+						}
+						lastAt = e.AtMS
+						lastQID = e.QueueID
+						processedAny = true
+						if _, dup := seenQID[e.QueueID]; dup {
+							continue
+						}
+						seenQID[e.QueueID] = struct{}{}
+
+						ptr, ok := p.lookupPointerByQueueID(e.QueueID)
+						if !ok {
+							if lookedUp, lok := p.qv2.LookupPointerByQueueID(e.QueueID); lok {
+								p.noteQueueIDPointer(e.QueueID, lookedUp)
+								ptr, ok = lookedUp, true
+							}
+						}
+						if !ok {
+							continue
+						}
+						if _, dupPtr := seenPtrs[ptr]; dupPtr {
+							continue
+						}
+						hotLen, coldCount, _, provCnt, parked, exists := p.qv2.PointerCounts(ptr)
+						if !exists || parked || isQueueV2PointerPaused(p.qv2, ptr) {
+							continue
+						}
+						total := int64(hotLen) + int64(coldCount)
+						if total <= 0 {
+							continue
+						}
+						unreserved := max(int64(0), total-int64(provCnt))
+						if unreserved <= 0 {
+							continue
+						}
+						seenPtrs[ptr] = struct{}{}
+						coldBucket.add(p.partID, stqueue.ReadyEvent{
+							Kind:             stqueue.ReadyEventReady,
+							Pointer:          ptr,
+							MinAtMS:          e.AtMS,
+							Count:            unreserved,
+							Priority:         p.qv2.ResolvePriority(ptr),
+							ProvisionalCount: int64(provCnt),
+						})
+					}
+					if (hitColdCap || len(eligs) == queueGroupRotateProbeColdLimit) && processedAny {
+						partCur.coldHasCursor = true
+						partCur.coldAt = lastAt
+						partCur.coldQID = lastQID
+					} else if !hitColdCap {
+						partCur.coldHasCursor = false
+						partCur.coldAt = 0
+						partCur.coldQID = 0
+					}
+					partCurDirty = true
+				}
+			}
+
+			// 2. Bounded stripe-cursor hot/ready pointer probe with L1/L4 diversity.
+			if !hotBucket.full() && hotExaminedLeft > 0 {
+				remParts := len(activeParts) - i
+				partBudget := hotExaminedLeft
+				if remParts > 1 {
+					partBudget = max(64, hotExaminedLeft/remParts)
+					partBudget = min(partBudget, hotExaminedLeft)
+				}
+				maxOut := min(partBudget, queueGroupRotateProbeHotMaxOut)
+				evs, nextStripe, examined := p.qv2.ProbeReadyPointers(partCur.hotNextStripe, partBudget, maxOut)
+				partCur.hotNextStripe = nextStripe
+				partCurDirty = true
+				hotExaminedLeft -= examined
+				for _, ev := range evs {
+					if hotBucket.full() {
+						break
+					}
+					if rotate && (ev.AwaitingConfirm || ev.Count <= 0 || ev.MinAtMS > cutoffMS) {
+						continue
+					}
+					if _, dupPtr := seenPtrs[ev.Pointer]; dupPtr {
+						continue
+					}
+					seenPtrs[ev.Pointer] = struct{}{}
+					hotBucket.add(p.partID, ev)
+				}
+			}
+			if partCurDirty {
+				p.storeRotateProbeCursor(partCur)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		g.observeColdErr(err)
+		return 0
+	}
+	if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary {
+		return 0
+	}
+
+	coldCands := coldBucket.collect(queueGroupRotateProbeColdLimit)
+	hotBudget := queueGroupRotateProbeMaxCandidates - len(coldCands)
+	hotCands := hotBucket.collect(hotBudget)
+	total := len(coldCands) + len(hotCands)
+	if total == 0 {
+		return 0
+	}
+
+	// Interleave cold and hot candidates so both newly-due cold pointers and
+	// overflowed hot pointers share ReadyHub's bounded rotation queue.
+	seedEvents := make([]stqueue.ReadyEvent, 0, total)
+	ci, hi := 0, 0
+	for ci < len(coldCands) || hi < len(hotCands) {
+		if ci < len(coldCands) {
+			c := coldCands[ci]
+			ci++
+			g.notePointerPartition(c.ev.Pointer, c.partID)
+			seedEvents = append(seedEvents, c.ev)
+		}
+		if hi < len(hotCands) {
+			h := hotCands[hi]
+			hi++
+			g.notePointerPartition(h.ev.Pointer, h.partID)
+			seedEvents = append(seedEvents, h.ev)
+		}
+	}
+	return g.readyHub.SeedOverflowReady(seedEvents, rotate, cutoffMS)
 }
 
 func (g *QueueGroup) probeReadyIntoHub(

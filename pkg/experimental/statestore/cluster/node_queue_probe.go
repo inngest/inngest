@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
@@ -291,7 +292,31 @@ func (n *Node) runQueueRotateProbe(ctx context.Context, req queueRotateProbeReq)
 		return
 	}
 	ms := n.mountedShardFast(req.shardID)
-	if ms == nil || ms.queue == nil || ms.replica == nil {
+	if ms == nil || ms.replica == nil {
+		return
+	}
+	if ms.queueGroup != nil {
+		if ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.queueGroup.IsFenced() {
+			return
+		}
+		if ms.replica.CheckPrimaryWrite() != nil {
+			return
+		}
+		if ms.queueGroup.Role() != queuev2.RolePrimary || ms.queueGroup.NeedsCatchup() {
+			return
+		}
+		hub := ms.queueGroup.ReadyHub()
+		if hub == nil || hub.IsClosed() || hub.IsResyncing() || !hub.NeedsRotateProbe() || !hub.IsOverflowed() {
+			return
+		}
+		nowMS := req.nowMS
+		if cur := n.clock.NowMS(); cur > nowMS {
+			nowMS = cur
+		}
+		ms.queueGroup.ProbeOverflowIntoHub(ctx, nowMS, req.lookaheadMS, true)
+		return
+	}
+	if ms.queue == nil {
 		return
 	}
 	if ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || ms.queue.IsFenced() {

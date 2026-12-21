@@ -2026,4 +2026,92 @@ func TestStreamA3_ReviewRegressionCases(t *testing.T) {
 			t.Fatalf("pre-first-checkpoint recovery mismatch: got %+v", drained)
 		}
 	})
+
+	t.Run("PebbleAheadCancelGCReleasesStrandedEmptyPointerOnCheckpoint", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 11, 14, 5, 0, 0, 0, time.UTC))
+		var walLog []partition.MutationEnvelope
+		var fol *testReplica
+		pri := newTestReplica(t, 9406, clk, 94, 1, RolePrimary, func(c *Config) {
+			c.DirectColdLeadMS = 1_000
+			c.OnEnvelope = func(env partition.MutationEnvelope) error {
+				walLog = append(walLog, env)
+				if fol != nil {
+					return fol.part.ApplyEnvelope(ctx, env)
+				}
+				return nil
+			}
+		})
+		fol = newTestReplica(t, 9407, clk, 94, 1, RoleFollower, func(c *Config) {
+			c.DirectColdLeadMS = 1_000
+		})
+		defer func() {
+			pri.close()
+			fol.close()
+		}()
+
+		ptr := streamA3Ptr(94, 6)
+		var gid [16]byte
+		gid[15] = 0xAA
+		if _, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  []byte("stranded-empty-cold-1"),
+			GroupID: gid,
+			AtMS:    clk.NowMS() + 30_000,
+			Payload: []byte("body"),
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		if err := pri.part.CancelGroup(ctx, queue.CancelGroupReq{GroupID: gid}); err != nil {
+			t.Fatalf("CancelGroup: %v", err)
+		}
+		// Checkpoint both replicas while ptr still has lazy ColdCount=1 (segment not GC'd yet).
+		if _, err := pri.part.Checkpoint(ctx); err != nil {
+			t.Fatalf("pri Checkpoint: %v", err)
+		}
+		if _, err := fol.part.Checkpoint(ctx); err != nil {
+			t.Fatalf("fol Checkpoint: %v", err)
+		}
+
+		// Primary runs GC and flushes Pebble WITHOUT calling Checkpoint (Pebble ahead of checkpoint.bin),
+		// while Follower does NOT run GC before crash.
+		if _, err := pri.cstore.RunMaintenanceGC(ctx, coldstore.MaintenanceGCConfig{SealIdleAge: 0}); err != nil {
+			t.Fatalf("pri RunMaintenanceGC: %v", err)
+		}
+		_ = pri.cstore.FlushIndex(ctx)
+
+		// Crash and reopen both replicas: Primary's reconcileColdCounts zeroes ptr.ColdCount to 0,
+		// while Follower's ptr still has ColdCount=1 until GC + Checkpoint.
+		pri.part.cfg.OnEnvelope = nil
+		crashAndReopenWithSpies(t, pri, 94, 1, RolePrimary, func(c *Config) { c.DirectColdLeadMS = 1_000 })
+		crashAndReopenWithSpies(t, fol, 94, 1, RoleFollower, func(c *Config) { c.DirectColdLeadMS = 1_000 })
+
+		for _, env := range walLog {
+			if err := pri.part.ApplyEnvelopeForRecovery(ctx, env); err != nil {
+				t.Fatalf("pri replay seq=%d: %v", env.FirstSeq, err)
+			}
+			if err := fol.part.ApplyEnvelopeForRecovery(ctx, env); err != nil {
+				t.Fatalf("fol replay seq=%d: %v", env.FirstSeq, err)
+			}
+		}
+
+		// Run maintenance GC + Checkpoint on both replicas and verify LivePointers == 0 on BOTH!
+		for range 2 {
+			for _, rep := range []*testReplica{pri, fol} {
+				if _, err := rep.part.Checkpoint(ctx); err != nil {
+					t.Fatalf("Checkpoint: %v", err)
+				}
+				if _, err := rep.cstore.RunMaintenanceGC(ctx, coldstore.MaintenanceGCConfig{SealIdleAge: 0}); err != nil {
+					t.Fatalf("RunMaintenanceGC: %v", err)
+				}
+				if _, err := rep.part.Checkpoint(ctx); err != nil {
+					t.Fatalf("Checkpoint 2: %v", err)
+				}
+			}
+		}
+		sp, sf := pri.part.Stats(), fol.part.Stats()
+		if sp.LivePointers != 0 || sf.LivePointers != 0 {
+			t.Fatalf("stranded LivePointers mismatch after Pebble-ahead cancel+GC recovery: pri=%d fol=%d (want 0)",
+				sp.LivePointers, sf.LivePointers)
+		}
+	})
 }
