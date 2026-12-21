@@ -346,7 +346,7 @@ func (l *listener) OnFunctionFinished(ctx context.Context, md sv2.Metadata, item
 // emitOnFunctionFinishedNonStepSpan creates the span for the function's own
 // output event, a child of the root "executor.run" span (see
 // OnFunctionFinished above), using the same Seed
-// (tracing.NonStepDynamicSeed(item)) the real system's nonstep span uses, so
+// (tracing.NonStepDynamicSeed) the real system's nonstep span uses, so
 // a reader can correlate the two by identity. tracingv3.SpanNameError/
 // SpanNameFinal split by outcome, rather than the real system's single
 // meta.SpanNameNonStep name for both.
@@ -367,7 +367,7 @@ func (l *listener) emitOnFunctionFinishedNonStepSpan(ctx context.Context, mdPtr 
 	}
 
 	_, _ = l.createSpan(ctx, spanName, &tracing.CreateSpanOptions{
-		Seed:       tracing.NonStepDynamicSeed(item),
+		Seed:       tracing.NonStepDynamicSeed(item, queue.GenerationIDFromContext(ctx)),
 		Metadata:   mdPtr,
 		QueueItem:  &item,
 		Parent:     tracing.RunSpanRefFromMetadata(mdPtr),
