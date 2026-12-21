@@ -264,6 +264,12 @@ type Table struct {
 	// MinFormatVersion is the oldest node storage format version permitted to
 	// register in this cluster. Zero disables the floor check.
 	MinFormatVersion uint32 `json:"min_format_version,omitempty"`
+	// RunSlotSalt is the immutable per-cluster 64-bit salt mixed into RunSlot
+	// and NewColocatedRunID so external/monotonic ULIDs distribute uniformly
+	// across all 4096 routing slots and cannot be aimed at a hot slot without
+	// knowing the salt. Zero is valid for backwards compatibility with older
+	// serialized tables that predate RunSlotSalt.
+	RunSlotSalt uint64 `json:"run_slot_salt,omitempty"`
 }
 
 // LeaseTTL returns the cluster-authoritative monotonic lease duration, falling
@@ -345,6 +351,10 @@ type Command struct {
 	TargetVoters int `json:"target_voters,omitempty"`
 	// MinFormatVersion sets Table.MinFormatVersion on CmdInit.
 	MinFormatVersion uint32 `json:"min_format_version,omitempty"`
+	// RunSlotSalt sets Table.RunSlotSalt on CmdInit. Callers proposing CmdInit
+	// should generate a non-zero random salt (e.g. via NewRunSlotSalt) before
+	// proposing so every Raft replica applies the exact same deterministic salt.
+	RunSlotSalt uint64 `json:"run_slot_salt,omitempty"`
 
 	// CmdRegisterNode fields.
 	Node NodeRow `json:"node,omitempty"`
@@ -489,6 +499,7 @@ func (t *Table) Clone() *Table {
 		MaxLeaderNowMS:   t.MaxLeaderNowMS,
 		TargetVoters:     t.TargetVoters,
 		MinFormatVersion: t.MinFormatVersion,
+		RunSlotSalt:      t.RunSlotSalt,
 		Nodes:            make(map[string]NodeRow, len(t.Nodes)),
 		Shards:           make(map[uint32]ShardRow, len(t.Shards)),
 		RunShardIDs:      slices.Clone(t.RunShardIDs),
@@ -1076,6 +1087,7 @@ func (t *Table) applyInit(cmd Command) error {
 	t.RF = rf
 	t.TargetVoters = cmd.TargetVoters
 	t.MinFormatVersion = cmd.MinFormatVersion
+	t.RunSlotSalt = cmd.RunSlotSalt
 	if cmd.LeaseTTLMS > 0 {
 		t.LeaseTTLMS = cmd.LeaseTTLMS
 	} else {
