@@ -2,6 +2,7 @@ import { Button } from '@inngest/components/Button';
 import { RiCloseLine, RiExternalLinkLine } from '@remixicon/react';
 import useLocalStorage from 'react-use/esm/useLocalStorage';
 
+import { computeVerifyHref } from './useComputeAccess';
 import {
   useComputeDiscovery,
   type ComputeTracking,
@@ -26,6 +27,7 @@ export function ComputeHostingCard({
     tracking,
   );
   if (dismissed) return null;
+  const verify = tracking?.status === 'REQUIRED';
 
   return (
     <aside
@@ -45,10 +47,20 @@ export function ComputeHostingCard({
           Host your next app on Inngest
         </h2>
         <p className="text-muted text-sm">
-          Deploy a new app to Inngest Compute from your terminal.
+          {verify
+            ? 'Verify your account once, then deploy a new app to Inngest Compute from your terminal.'
+            : 'Deploy a new app to Inngest Compute from your terminal.'}
         </p>
       </div>
       <div className="flex items-center gap-3">
+        {verify && (
+          <Button
+            kind="primary"
+            label="Verify account"
+            onClick={() => track('verify_clicked')}
+            href={computeVerifyHref(tracking.accountID)}
+          />
+        )}
         <Button
           kind="secondary"
           appearance="outlined"

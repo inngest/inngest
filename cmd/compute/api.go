@@ -91,6 +91,10 @@ func (c *client) getDeploy(ctx context.Context, deployID string) (*apiv2.Deploy,
 	return resp.GetData(), nil
 }
 
+func (c *client) listDeploys(ctx context.Context) error {
+	return c.do(ctx, http.MethodGet, "/deploys", nil, &apiv2.ListDeploysResponse{})
+}
+
 func (c *client) do(ctx context.Context, method, path string, in, out proto.Message) error {
 	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
 	defer cancel()
@@ -138,9 +142,11 @@ func (c *client) do(ctx context.Context, method, path string, in, out proto.Mess
 	return protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(respBody, out)
 }
 
-// apiError is an error response from the API.
+// apiError is an error response from the API.  code is the code of its first
+// error, or empty for a body that is not a v2 error response.
 type apiError struct {
-	msg string
+	msg  string
+	code string
 }
 
 func (e *apiError) Error() string { return e.msg }
@@ -157,6 +163,7 @@ func newAPIError(method, path, status string, body []byte) *apiError {
 		e.msg = fmt.Sprintf("%s %s: %s: %s", method, path, status, strings.TrimSpace(string(body)))
 		return e
 	}
+	e.code = resp.GetErrors()[0].GetCode()
 	messages := make([]string, 0, len(resp.GetErrors()))
 	for _, item := range resp.GetErrors() {
 		msg := item.GetMessage()
