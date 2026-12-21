@@ -268,11 +268,7 @@ function ToolRow({
                       {turn.text}
                     </p>
                   )}
-                  {turn.error && (
-                    <p className="text-error whitespace-pre-wrap px-2 py-1.5 text-sm">
-                      {turn.error}
-                    </p>
-                  )}
+                  {turn.error && <ErrorText error={turn.error} className="px-2 py-1.5" />}
                   {turn.toolCalls.map((nested) => (
                     <ToolRow
                       key={nested.key}
@@ -485,11 +481,7 @@ function RunCard({
                       {item.text}
                     </span>
                   )}
-                  {item.error && (
-                    <span className="text-error block whitespace-pre-wrap pb-1 pt-0.5 text-sm">
-                      {item.error}
-                    </span>
-                  )}
+                  {item.error && <ErrorText error={item.error} className="pb-1 pt-0.5" />}
                 </button>
                 {item.toolCalls.length > 0 && (
                   <div className="-mx-2 mt-1">
@@ -514,7 +506,7 @@ function RunCard({
             </div>
           )}
           {run.error && !turnsOf(run).some((turn) => turn.error === run.error) && (
-            <p className="text-error whitespace-pre-wrap pb-5 text-sm">{run.error}</p>
+            <ErrorText error={run.error} className="pb-5" />
           )}
         </div>
       )}
@@ -565,6 +557,55 @@ function JsonLine({ line }: { line: string }) {
   }
   if (at < line.length) parts.push(line.slice(at));
   return <>{parts}</>;
+}
+
+// Errors often arrive as text with a JSON body jammed on the end, e.g.
+// `401 {"type":"error",...}`. Splits the two so the JSON can be laid out.
+function splitError(error: string): { text: string; json?: unknown } {
+  const start = error.search(/[{[]/);
+  if (start === -1) return { text: error };
+  const end = Math.max(error.lastIndexOf('}'), error.lastIndexOf(']'));
+  if (end <= start) return { text: error };
+  try {
+    const json: unknown = JSON.parse(error.slice(start, end + 1));
+    return { text: `${error.slice(0, start)}${error.slice(end + 1)}`.trim(), json };
+  } catch {
+    return { text: error };
+  }
+}
+
+// One line for the failure banner: the text plus the JSON's own message.
+function errorSummary(error: string): string {
+  const { text, json } = splitError(error);
+  if (json === undefined) return error;
+  const find = (value: unknown): string | undefined => {
+    if (!value || typeof value !== 'object') return undefined;
+    const record = value as Record<string, unknown>;
+    if (typeof record.message === 'string') return record.message;
+    return find(record.error);
+  };
+  const message = find(json);
+  return message ? [text, message].filter(Boolean).join(' ') : error;
+}
+
+function ErrorText({ error, className }: { error: string; className?: string }) {
+  const { text, json } = splitError(error);
+  return (
+    <span className={cn('flex flex-col gap-1.5 text-left text-sm', className)}>
+      {text && <span className="text-error whitespace-pre-wrap">{text}</span>}
+      {json !== undefined && (
+        <span className="bg-codeEditor border-subtle text-basis block overflow-x-auto rounded border px-3 py-2 font-mono text-xs leading-5">
+          {JSON.stringify(json, null, 2)
+            .split('\n')
+            .map((line, index) => (
+              <span key={index} className="block whitespace-pre">
+                <JsonLine line={line} />
+              </span>
+            ))}
+        </span>
+      )}
+    </span>
+  );
 }
 
 function Code({ value, wrap }: { value: unknown; wrap: boolean }) {
@@ -836,7 +877,9 @@ export function ThreadView({ thread, getRunHref }: Props) {
           <div className="border-error bg-error/20 flex items-start justify-between gap-4 rounded-md border px-4 py-3">
             <div className="flex min-w-0 flex-col gap-1">
               <span className="text-error text-sm">This thread failed</span>
-              <span className="text-basis line-clamp-3 break-words text-sm">{failure.error}</span>
+              <span className="text-basis line-clamp-3 break-words text-sm">
+                {errorSummary(failure.error)}
+              </span>
             </div>
             <button
               type="button"
