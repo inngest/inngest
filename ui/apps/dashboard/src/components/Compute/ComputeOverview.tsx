@@ -1,5 +1,7 @@
 import { useRef } from 'react';
 import { Button } from '@inngest/components/Button';
+import { ValuePropItem } from '@inngest/components/FeatureEmptyState/ValuePropItem';
+import { Link } from '@inngest/components/Link';
 import { Header } from '@inngest/components/Header/Header';
 import {
   RiAddLine,
@@ -16,28 +18,28 @@ import {
 
 const benefits = [
   {
-    Icon: RiCpuLine,
+    icon: RiCpuLine,
     title: 'Free to start',
     description:
-      'The Free plan includes 100 vCPU-hours per month. There’s no charge to verify your card.',
+      'Get 100 vCPU-hours per month on the Free plan. Card verification is free.',
   },
   {
-    Icon: RiLockLine,
+    icon: RiLockLine,
     title: 'Secure',
     description:
-      'Your app has no public URL. Requests from the internet can’t reach it directly.',
+      'Your app has no public URL, so internet traffic can’t reach it directly.',
   },
   {
-    Icon: RiFlashlightLine,
+    icon: RiFlashlightLine,
     title: 'Fast',
     description:
-      'When a function needs to run, a new instance can launch in under a second.',
+      'New instances can launch in under a second when your functions need them.',
   },
   {
-    Icon: RiTerminalBoxLine,
+    icon: RiTerminalBoxLine,
     title: 'Simple',
     description:
-      'Deploy with one command. There are no signing keys or endpoints to configure.',
+      'Deploy with one command. No signing keys or endpoints to configure.',
   },
 ];
 
@@ -74,47 +76,47 @@ export function ComputeOverview({
           />
         }
       />
-      <div className="bg-canvasBase h-full w-full overflow-y-auto">
+      <div className="bg-canvasBase flex flex-1 flex-col items-center overflow-auto px-6 py-12">
         <section
           ref={section}
           aria-labelledby="compute-heading"
-          className="text-basis mx-auto w-full max-w-[816px] px-6 py-16"
+          className="text-basis mx-auto flex w-full max-w-[800px] flex-col gap-10"
         >
-          <h1 id="compute-heading" className="text-2xl">
-            Deploy your first app to Inngest Compute
-          </h1>
-          <p className="text-subtle mt-2 text-sm leading-relaxed">
-            Host your functions on Inngest without setting up a server or a
-            separate cloud account.
-          </p>
-          <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {benefits.map(({ Icon, title, description }) => (
-              <div
-                key={title}
-                className="border-subtle bg-canvasBase rounded-md border p-3"
-              >
-                <div className="text-muted flex h-9 w-9 items-center justify-center">
-                  <Icon className="h-6 w-6" aria-hidden="true" />
-                </div>
-                <h2 className="mt-3 text-base">{title}</h2>
-                <p className="text-muted mt-1 text-xs leading-relaxed">
-                  {description}
-                </p>
-              </div>
+          <div className="flex flex-col gap-2">
+            <h1 id="compute-heading" className="text-2xl">
+              Inngest Compute
+            </h1>
+            <p className="text-subtle text-sm leading-relaxed">
+              Host your functions on Inngest without setting up a server or a
+              separate cloud account.
+            </p>
+            <Link
+              href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute?ref=cloud-compute-overview"
+              target="_blank"
+              onClick={() => track('deployment_guide_clicked')}
+            >
+              Learn more about Inngest Compute
+            </Link>
+          </div>
+          <div className="grid grid-cols-1 gap-x-8 gap-y-6 sm:grid-cols-2">
+            {benefits.map((benefit) => (
+              <ValuePropItem key={benefit.title} {...benefit} />
             ))}
           </div>
+          <hr className="border-subtle" />
           <div
             ref={setup}
             tabIndex={-1}
-            className="mt-10 rounded-md focus-visible:outline-offset-4"
+            className="flex flex-col gap-6 rounded-md focus-visible:outline-offset-4"
           >
+            <h2 className="text-lg">Get started</h2>
             <ComputeSetupInstructions
               track={track}
               tracking={tracking}
               title="Deploy from your terminal"
               guideHref="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=cloud-compute-overview#1-create-an-app"
             />
-            <p className="text-subtle mt-5 text-sm">
+            <p className="text-subtle text-sm">
               After you deploy, you’ll find your app in Apps.
             </p>
           </div>

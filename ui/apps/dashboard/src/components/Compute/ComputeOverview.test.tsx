@@ -63,8 +63,15 @@ it('shows the benefits and moves focus to the deploy instructions', () => {
     />,
   );
   for (const name of ['Free to start', 'Secure', 'Fast', 'Simple']) {
-    expect(screen.getByRole('heading', { name })).toBeTruthy();
+    expect(screen.getByText(name)).toBeTruthy();
   }
+  expect(screen.getByRole('heading', { name: 'Get started' })).toBeTruthy();
+  const docs = screen.getByRole('link', {
+    name: 'Learn more about Inngest Compute',
+  });
+  expect(docs.getAttribute('target')).toBe('_blank');
+  fireEvent.click(docs);
+  expect(track).toHaveBeenCalledWith('deployment_guide_clicked');
   expect(screen.queryByText('Verify account')).toBeNull();
   const command = screen.getByText('npx inngest-cli@latest deploy');
   const target = screen
