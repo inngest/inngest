@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Search } from '@inngest/components/Forms/Search';
 import { Link } from '@inngest/components/Link';
+import { Select } from '@inngest/components/Select/Select';
 import { Time } from '@inngest/components/Time';
 import { RiArrowRightSLine } from '@remixicon/react';
 import {
@@ -14,6 +15,12 @@ const labels: Record<string, string> = {
   ...syncStatusText,
   unknown: 'Unknown',
 };
+
+const allStatuses = { id: 'all', name: 'All statuses' };
+const statusOptions = [
+  allStatuses,
+  ...Object.entries(labels).map(([id, name]) => ({ id, name })),
+];
 
 function statusOf(app: FlattenedApp) {
   return app.status && Object.hasOwn(labels, app.status)
@@ -31,12 +38,12 @@ export function HostedApps({
   track: (action: string, details?: Record<string, string>) => void;
 }) {
   const [search, setSearch] = useState('');
-  const [status, setStatus] = useState('');
+  const [status, setStatus] = useState(allStatuses);
   const query = search.trim().toLowerCase();
   const filtered = apps
     .filter(
       (app) =>
-        (!status || statusOf(app) === status) &&
+        (status.id === allStatuses.id || statusOf(app) === status.id) &&
         [app.name, app.externalID].some((value) =>
           value?.toLowerCase().includes(query),
         ),
@@ -47,7 +54,7 @@ export function HostedApps({
     );
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-col gap-4">
         <h1 id="compute-heading" className="text-base font-medium">
           Hosted apps
         </h1>
@@ -62,24 +69,26 @@ export function HostedApps({
               setSearch(value);
             }}
           />
-          <select
-            aria-label="Sync status"
-            className="border-muted bg-canvasBase h-8 rounded-md border px-2 text-sm"
+          <Select
+            label="Sync status"
+            isLabelVisible={false}
             value={status}
-            onChange={(event) => {
-              setStatus(event.target.value);
-              track('hosted_apps_filtered', {
-                sync_status: event.target.value || 'all',
-              });
+            onChange={(option) => {
+              setStatus(option);
+              track('hosted_apps_filtered', { sync_status: option.id });
             }}
           >
-            <option value="">All statuses</option>
-            {Object.entries(labels).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
+            <Select.Button className="h-[30px] w-32">
+              {status.name}
+            </Select.Button>
+            <Select.Options>
+              {statusOptions.map((option) => (
+                <Select.Option key={option.id} option={option}>
+                  {option.name}
+                </Select.Option>
+              ))}
+            </Select.Options>
+          </Select>
         </div>
       </div>
       <div className="bg-canvasSubtle overflow-x-auto rounded-lg p-0.5">
@@ -140,7 +149,7 @@ export function HostedApps({
                     className="text-link"
                     onClick={() => {
                       setSearch('');
-                      setStatus('');
+                      setStatus(allStatuses);
                       track('hosted_apps_filters_cleared');
                     }}
                   >

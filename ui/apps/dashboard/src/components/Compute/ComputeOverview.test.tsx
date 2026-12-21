@@ -192,9 +192,8 @@ it('combines hosted app search and sync status and clears both filters', () => {
   });
   expect(screen.getByText('Agent')).toBeTruthy();
   expect(screen.queryByText('Billing')).toBeNull();
-  fireEvent.change(screen.getByRole('combobox'), {
-    target: { value: 'error' },
-  });
+  fireEvent.click(screen.getByRole('button', { name: /All statuses/ }));
+  fireEvent.click(screen.getByRole('option', { name: 'Error' }));
   expect(screen.getByText('No matching apps.')).toBeTruthy();
   fireEvent.click(screen.getByText('Clear filters'));
   expect(screen.getByText('Billing')).toBeTruthy();
