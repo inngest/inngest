@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/logger"
@@ -21,6 +22,23 @@ type SemaphoreOwner struct {
 }
 
 const SemaphoreOwnerTypeRun = "run"
+
+// RunSemaphoreOwnerAdmissionWindow bounds how long an unclaimed run may start.
+// Live claims outlive the window; closed run IDs cannot be reopened after it.
+const RunSemaphoreOwnerAdmissionWindow = 30 * 24 * time.Hour
+
+func (o SemaphoreOwner) admissionDeadlineMS() (int64, error) {
+	if o.Type != SemaphoreOwnerTypeRun {
+		// Other lifecycle types need their own age policy before a bounded
+		// fence can be used. Their fences have no expiry.
+		return 0, nil
+	}
+	id, err := ulid.ParseStrict(o.ID)
+	if err != nil || id.String() != o.ID {
+		return 0, errors.New("invalid run semaphore owner ID")
+	}
+	return id.Timestamp().Add(RunSemaphoreOwnerAdmissionWindow).UnixMilli(), nil
+}
 
 func RunSemaphoreOwner(id ulid.ULID) SemaphoreOwner {
 	return SemaphoreOwner{Type: SemaphoreOwnerTypeRun, ID: id.String()}
@@ -44,6 +62,11 @@ type SemaphoreOwnerPage struct {
 
 type SemaphoreOwnerLister interface {
 	ListSemaphoreOwners(context.Context, SemaphoreOwnerCursor) (SemaphoreOwnerPage, error)
+}
+
+// SemaphoreOwnerPageClaimer coordinates periodic reconciliation across callers.
+type SemaphoreOwnerPageClaimer interface {
+	ClaimSemaphoreOwnerPage(context.Context) (SemaphoreOwnerPage, error)
 }
 
 // OwnedSemaphoreCapacityManager is an optional capacity store capability.
@@ -85,6 +108,9 @@ func (o SemaphoreOwner) key(accountID uuid.UUID) (string, error) {
 	if accountID == uuid.Nil || o.Type == "" || o.ID == "" || len(o.Type) > 64 || len(o.ID) > 256 {
 		return "", errors.New("account and a valid semaphore owner are required")
 	}
+	if _, err := o.admissionDeadlineMS(); err != nil {
+		return "", err
+	}
 	// Length-prefix the type to avoid aliases between arbitrary owner types and IDs.
 	identity := fmt.Sprintf("%d:%s%s", len(o.Type), o.Type, o.ID)
 	return fmt.Sprintf("{cs}:%s:sem:owner:%x", accountScope(accountID), sha256.Sum256([]byte(identity))), nil
@@ -117,7 +143,11 @@ func (r *redisCapacityManager) CloseSemaphoreOwner(ctx context.Context, accountI
 	if err != nil {
 		return err
 	}
-	return scripts["semaphore_owner_close"].Exec(ctx, r.client, []string{key, semaphoreOwnerIndex}, nil).Error()
+	deadline, err := owner.admissionDeadlineMS()
+	if err != nil {
+		return err
+	}
+	return scripts["semaphore_owner_close"].Exec(ctx, r.client, []string{key, semaphoreOwnerIndex}, []string{fmt.Sprint(deadline)}).Error()
 }
 
 func (r *redisCapacityManager) AddLeaseConstraintsForOwner(ctx context.Context, req *CapacityExtendLeaseRequest, constraints []ConstraintItem, owner SemaphoreOwner) (*CapacityExtendLeaseResponse, []ConstraintItem, errs.InternalError) {
@@ -129,20 +159,36 @@ func (r *redisCapacityManager) ListSemaphoreOwners(ctx context.Context, cursor S
 	if err != nil {
 		return SemaphoreOwnerPage{}, err
 	}
-	result := SemaphoreOwnerPage{Next: SemaphoreOwnerCursor{Position: page.Cursor}}
-	for i := 1; i < len(page.Elements); i += 2 {
+	return decodeSemaphoreOwnerPage(ctx, page.Cursor, page.Elements), nil
+}
+
+// ClaimSemaphoreOwnerPage advances a shared cursor at most once per interval.
+// If the consumer dies before processing a page, the next full scan revisits it.
+func (r *redisCapacityManager) ClaimSemaphoreOwnerPage(ctx context.Context) (SemaphoreOwnerPage, error) {
+	page, err := scripts["semaphore_owner_scan"].Exec(ctx, r.client, []string{
+		semaphoreOwnerIndex, semaphoreOwnerIndex + ":scan-lock", semaphoreOwnerIndex + ":scan-cursor",
+	}, nil).AsScanEntry()
+	if err != nil {
+		return SemaphoreOwnerPage{}, err
+	}
+	return decodeSemaphoreOwnerPage(ctx, page.Cursor, page.Elements), nil
+}
+
+func decodeSemaphoreOwnerPage(ctx context.Context, cursor uint64, elements []string) SemaphoreOwnerPage {
+	result := SemaphoreOwnerPage{Next: SemaphoreOwnerCursor{Position: cursor}}
+	for i := 1; i < len(elements); i += 2 {
 		var record SemaphoreOwnerRecord
-		if err := json.Unmarshal([]byte(page.Elements[i]), &record); err != nil {
+		if err := json.Unmarshal([]byte(elements[i]), &record); err != nil {
 			logger.StdlibLogger(ctx).Error("invalid semaphore owner record", "error", err)
 			continue
 		}
 		result.Records = append(result.Records, record)
 	}
-	return result, nil
+	return result
 }
 
 func (r *redisCapacityManager) ReconcileSemaphoreOwners(ctx context.Context, cursor SemaphoreOwnerCursor, terminal func(context.Context, SemaphoreOwnerRecord) (bool, error)) (SemaphoreOwnerCursor, error) {
-	page, err := r.ListSemaphoreOwners(ctx, cursor)
+	page, err := r.ClaimSemaphoreOwnerPage(ctx)
 	if err != nil {
 		return cursor, err
 	}
@@ -192,6 +238,13 @@ func (f SemaphoreOwnershipForwarder) CloseSemaphoreOwner(ctx context.Context, ac
 		return manager.CloseSemaphoreOwner(ctx, accountID, owner)
 	}
 	return ErrSemaphoreOwnershipUnsupported
+}
+
+func (f SemaphoreOwnershipForwarder) ClaimSemaphoreOwnerPage(ctx context.Context) (SemaphoreOwnerPage, error) {
+	if manager, ok := f.OwnerManager.(SemaphoreOwnerPageClaimer); ok {
+		return manager.ClaimSemaphoreOwnerPage(ctx)
+	}
+	return SemaphoreOwnerPage{}, ErrSemaphoreOwnershipUnsupported
 }
 
 func (f SemaphoreOwnershipForwarder) ListSemaphoreOwners(ctx context.Context, cursor SemaphoreOwnerCursor) (SemaphoreOwnerPage, error) {

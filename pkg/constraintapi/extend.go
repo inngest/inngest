@@ -103,7 +103,14 @@ func (r *redisCapacityManager) updateLease(ctx context.Context, req *CapacityExt
 		if err != nil {
 			return nil, errs.Wrap(0, false, "invalid semaphore owner: %w", err)
 		}
-		args = append(args, string(additionData), ownerKey, string(ownerData))
+		var deadline int64
+		if owner != nil {
+			deadline, err = owner.admissionDeadlineMS()
+			if err != nil {
+				return nil, errs.Wrap(0, false, "%w", err)
+			}
+		}
+		args = append(args, string(additionData), ownerKey, string(ownerData), fmt.Sprint(deadline))
 	}
 
 	l.Trace(

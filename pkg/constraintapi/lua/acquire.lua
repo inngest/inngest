@@ -108,7 +108,7 @@ if not constraints then
 end
 
 local owner = requestDetails.ow
-if isSemaphoreOwnerClosed(owner) then
+if isSemaphoreOwnerClosed(owner, requestDetails.od) then
 	return { 0, cjson.encode({ s = 5 }) }
 end
 
@@ -496,6 +496,7 @@ if owner ~= nil then
 	requestDetails.s = leaseConstraints
 	requestDetails.ow = nil
 	requestDetails.oi = nil
+	requestDetails.od = nil
 end
 call("SET", keyRequestState, cjson.encode(requestDetails))
 

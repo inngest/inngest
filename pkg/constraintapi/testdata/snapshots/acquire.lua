@@ -189,8 +189,18 @@ end
 local function isOwnedSemaphore(owner, semaphore)
 	return owner ~= nil and semaphore.rel == 1
 end
-local function isSemaphoreOwnerClosed(owner)
-	return owner ~= nil and redis.call("HEXISTS", owner, "closed") == 1
+local function isSemaphoreOwnerClosed(owner, deadline)
+	if owner == nil then
+		return false
+	end
+	if redis.call("HEXISTS", owner, "closed") == 1 then
+		return true
+	end
+	if deadline and deadline > 0 and redis.call("EXISTS", owner) == 0 then
+		local now = redis.call("TIME")
+		return tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) >= deadline
+	end
+	return false
 end
 local function ownedSemaphoreWeight(owner, semaphore)
 	if not isOwnedSemaphore(owner, semaphore) then
@@ -214,7 +224,7 @@ if not constraints then
 	return redis.error_reply("ERR constraints array is nil")
 end
 local owner = requestDetails.ow
-if isSemaphoreOwnerClosed(owner) then
+if isSemaphoreOwnerClosed(owner, requestDetails.od) then
 	return { 0, cjson.encode({ s = 5 }) }
 end
 local results = call("MGET", keyOperationIdempotency, keyRequestState)
@@ -473,6 +483,7 @@ if owner ~= nil then
 	requestDetails.s = leaseConstraints
 	requestDetails.ow = nil
 	requestDetails.oi = nil
+	requestDetails.od = nil
 end
 call("SET", keyRequestState, cjson.encode(requestDetails))
 local accountScore = call("ZSCORE", keyScavengerShard, accountID)

@@ -66,6 +66,11 @@ state and closes terminal claims on the shard that listed them. It continues
 when new owned admission is disabled.
 
 Keep the legacy handoff and finalization path until queued legacy starts,
-retries, and active legacy runs have drained. Closed-owner records persist.
-Before broad rollout, define how to remove them once stale admissions are
-impossible.
+retries, and active legacy runs have drained.
+
+Run owners can first claim a semaphore for 30 days after their run ID timestamp.
+An outstanding claim can be reused after that window. A closed run is fenced
+until the end of the window, after which an absent owner cannot be admitted.
+Other owner types need their own admission deadline before expiring fences.
+Each Redis capacity store shares a reconciliation cursor and a short scan lease
+across callers. If a caller dies, the next complete scan revisits its page.

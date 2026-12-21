@@ -114,7 +114,7 @@ local owner = ARGV[10]
 if owner == "" then
 	owner = nil
 end
-if isSemaphoreOwnerClosed(owner) then
+if isSemaphoreOwnerClosed(owner, tonumber(ARGV[12])) then
 	return { 0, cjson.encode({ s = 5 }) }
 end
 

@@ -15,5 +15,9 @@ end
 
 redis.call("HDEL", KEYS[2], owner)
 redis.call("DEL", owner)
+local deadline = tonumber(ARGV[1]) or 0
 redis.call("HSET", owner, "closed", "1")
+if deadline > 0 then
+	redis.call("PEXPIREAT", owner, deadline)
+end
 return #claims / 2

@@ -30,12 +30,13 @@ type stateMetadata struct {
 // NOTE: This does not represent one individual lease but is used by
 // all leases generated in the Acquire call.
 type redisRequestState struct {
-	OwnerClaimKey           string          `json:"ow,omitempty"`
-	Owner                   *SemaphoreOwner `json:"oi,omitempty"`
-	OperationIdempotencyKey string          `json:"k,omitempty"`
-	EnvID                   uuid.UUID       `json:"e,omitempty"`
-	FunctionID              uuid.UUID       `json:"f,omitempty"`
-	AppID                   uuid.UUID       `json:"ai,omitempty"`
+	OwnerClaimKey            string          `json:"ow,omitempty"`
+	OwnerAdmissionDeadlineMS int64           `json:"od,omitempty"`
+	Owner                    *SemaphoreOwner `json:"oi,omitempty"`
+	OperationIdempotencyKey  string          `json:"k,omitempty"`
+	EnvID                    uuid.UUID       `json:"e,omitempty"`
+	FunctionID               uuid.UUID       `json:"f,omitempty"`
+	AppID                    uuid.UUID       `json:"ai,omitempty"`
 
 	// SortedConstraints represents the list of constraints
 	// included in the request sorted to execute in the expected
@@ -99,6 +100,14 @@ func buildRequestStateForOwner(req *CapacityAcquireRequest, ownerKey string, own
 			SourceLocation:          req.Source.Location,
 			SourceRunProcessingMode: req.Source.RunProcessingMode,
 		},
+	}
+
+	if owner != nil {
+		deadline, err := owner.admissionDeadlineMS()
+		if err != nil {
+			return nil, nil, nil, "", err
+		}
+		state.OwnerAdmissionDeadlineMS = deadline
 	}
 
 	// We hash all idempotency keys provided by users internally.

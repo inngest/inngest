@@ -119,6 +119,11 @@ func TestOwnedSemaphoreSurvivesItemScavenging(t *testing.T) {
 			require.Equal(t, 1, seen)
 			checkUsage(1, 1)
 
+			// Another executor cannot scan the same page during the lease.
+			duplicate, scanErr := cm.ClaimSemaphoreOwnerPage(ctx)
+			require.NoError(t, scanErr)
+			require.Empty(t, duplicate.Records)
+			redis.FastForward(15 * time.Second)
 			_, scanErr = cm.ReconcileSemaphoreOwners(ctx, SemaphoreOwnerCursor{}, func(_ context.Context, record SemaphoreOwnerRecord) (bool, error) {
 				return record.Owner == owner, nil
 			})
@@ -193,6 +198,49 @@ func TestOwnerOnlyLeaseCanRenewAndRelease(t *testing.T) {
 	require.EqualValues(t, 1, used, "the owner keeps its slot after item cleanup")
 	require.NoError(t, cm.CloseSemaphoreOwner(ctx, accountID, owner))
 	_, used, err = sm.GetCapacity(ctx, accountID, sem.ID, "")
+	require.NoError(t, err)
+	require.Zero(t, used)
+}
+
+func TestRunSemaphoreOwnerFenceExpiresWithoutReopening(t *testing.T) {
+	cm, redis, rc, clock := newSemaphoreTestEnv(t)
+	ctx := t.Context()
+	now := clock.Now()
+	redis.SetTime(now)
+	account, fn := uuid.New(), uuid.New()
+	owner := RunSemaphoreOwner(ulid.MustNew(ulid.Timestamp(now), nil))
+	sem := SemaphoreConstraint{ID: SemaphoreIDFn(fn), Weight: 1, Release: SemaphoreReleaseManual}
+	sm := NewRedisSemaphoreManager(rc)
+	_, err := sm.SetCapacity(ctx, account, sem.ID, "limit", 1)
+	require.NoError(t, err)
+	req := &CapacityAcquireRequest{
+		AccountID: account, EnvID: uuid.New(), FunctionID: fn,
+		IdempotencyKey: "first", LeaseIdempotencyKeys: []string{"first"},
+		Source:      LeaseSource{Service: ServiceExecutor, Location: CallerLocationItemLease},
+		CurrentTime: now, Amount: 1, Duration: time.Minute, MaximumLifetime: time.Hour,
+		Constraints:   []ConstraintItem{{Kind: ConstraintKindSemaphore, Semaphore: &sem}},
+		Configuration: ConstraintConfig{FunctionVersion: 1, Semaphores: []Semaphore{{ID: sem.ID, Weight: sem.Weight, Release: sem.Release}}},
+	}
+	_, ierr := cm.AcquireForOwner(ctx, req, owner)
+	require.NoError(t, ierr)
+	require.NoError(t, cm.CloseSemaphoreOwner(ctx, account, owner))
+	key, err := owner.key(account)
+	require.NoError(t, err)
+	require.Positive(t, redis.TTL(key))
+	_, ierr = cm.AcquireForOwner(ctx, req, owner)
+	require.ErrorIs(t, ierr, ErrSemaphoreOwnerClosed)
+
+	advance := RunSemaphoreOwnerAdmissionWindow + time.Second
+	clock.Advance(advance)
+	redis.FastForward(advance)
+	redis.SetTime(clock.Now())
+	require.False(t, redis.Exists(key))
+	req.CurrentTime = clock.Now()
+	req.IdempotencyKey = "late"
+	req.LeaseIdempotencyKeys = []string{"late"}
+	_, ierr = cm.AcquireForOwner(ctx, req, owner)
+	require.ErrorIs(t, ierr, ErrSemaphoreOwnerClosed)
+	_, used, err := sm.GetCapacity(ctx, account, sem.ID, "")
 	require.NoError(t, err)
 	require.Zero(t, used)
 }
