@@ -306,14 +306,11 @@ export type TimelineBlock = {
   kind: 'agent' | 'model' | 'tool';
   tone: 'default' | 'retried' | 'failed' | 'running';
   // Row the block sits on: one per agent thread. A thread's block is the line
-  // its turns hang on. Tool calls are drawn inside their turn, and those that
-  // ran at the same time each take one of `lanes` slices of its height.
+  // its turns hang on.
   depth: number;
-  lane?: number;
-  lanes?: number;
-  // For a turn, the share of the packed width its model call took: the part
-  // of the bar that has no tool calls drawn over it.
-  head?: number;
+  // For a turn: how many tool calls it made, and how the worst of them went.
+  tools?: number;
+  toolTone?: 'retried' | 'failed';
   // Fractions of the packed width.
   left: number;
   width: number;
@@ -519,42 +516,33 @@ export function layoutTimeline(
 
     for (const run of runs) {
       const own = pieces.get(run.id) ?? [];
-      // Tool calls of one turn that overlap are sliced into the bar's height.
-      const slices = new Map<number, Array<[number, number]>>();
-      const sliceOf = new Map<Piece, number>();
-      for (const piece of own) {
-        if (piece.kind !== 'tool' || piece.turn === undefined) continue;
-        const taken = slices.get(piece.turn) ?? [];
-        const l = position(piece.startedAt);
-        const r = Math.max(position(end(piece)), l + 0.004);
-        const free = taken.findIndex(([, until]) => l >= until - 1e-6);
-        const slice = free === -1 ? taken.length : free;
-        taken[slice] = [l, r];
-        slices.set(piece.turn, taken);
-        sliceOf.set(piece, slice);
-      }
-
-      const firstTurn = Math.min(...own.flatMap((p) => (p.turn === undefined ? [] : [p.turn])));
+      const turns = run.items.filter((item): item is ThreadTurn => item.kind === 'turn');
       own.forEach((piece, index) => {
+        if (piece.kind === 'tool') return;
         const l = position(piece.startedAt);
-        const turn = piece.kind === 'model' && piece.turn !== undefined;
         // A turn runs from its model call to the end of the tools it called.
-        const until = turn
-          ? Math.max(...own.filter((p) => p.turn === piece.turn).map(end))
-          : end(piece);
+        const until = Math.max(
+          ...own
+            .filter((p) => p === piece || (p.turn !== undefined && p.turn === piece.turn))
+            .map(end)
+        );
         const r = Math.max(position(until), l + 0.004);
-        const tool = piece.kind === 'tool';
+        const calls = turns.find((turn) => turn.n === piece.turn)?.toolCalls ?? [];
+        // Only the thread's very first turn carries the agent's name.
+        const named = run === first && piece === own[0];
         blocks.push({
           id: piece.live ? `${piece.key}:live` : `${piece.key}:${index}`,
           key: piece.key,
-          // The first turn of a run carries the agent's name; the rest count on.
-          label: !turn ? piece.label : piece.turn === firstTurn ? run.agent : `${piece.turn}`,
+          label: piece.live ? piece.label : named ? `${run.agent} ${piece.turn}` : `${piece.turn}`,
           kind: piece.kind,
           tone: piece.tone,
           depth: row,
-          lane: tool ? sliceOf.get(piece) ?? 0 : undefined,
-          lanes: tool ? slices.get(piece.turn ?? -1)?.length ?? 1 : undefined,
-          head: turn ? Math.max(position(end(piece)) - l, 0.004) : undefined,
+          tools: calls.length || undefined,
+          toolTone: calls.some((call) => call.status === 'FAILED')
+            ? 'failed'
+            : calls.some((call) => call.attempts.length > 1)
+            ? 'retried'
+            : undefined,
           left: l,
           width: r - l,
           durationMs: until - piece.startedAt,

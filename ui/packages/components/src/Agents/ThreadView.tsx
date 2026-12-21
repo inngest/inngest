@@ -4,7 +4,7 @@ import { getStatusTextClass } from '@inngest/components/Status/statusClasses';
 import { Time } from '@inngest/components/Time';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@inngest/components/Tooltip';
 import { cn } from '@inngest/components/utils/classNames';
-import { RiArrowDownSLine, RiArrowRightSLine } from '@remixicon/react';
+import { RiArrowDownSLine, RiArrowRightSLine, RiHammerLine } from '@remixicon/react';
 
 import { ThreadChat } from './ThreadChat';
 import { type TimelineBlock } from './buildThread';
@@ -48,39 +48,17 @@ const noFilters: Filters = { run: '', status: '', agent: '', tool: '', search: '
 
 /* Timeline */
 
-const ROW = 34;
+const ROW = 28;
 const BAR = ROW - 6;
-// The strip along the bottom of a turn's bar that its tool calls are drawn in.
-const STRIP = 10;
-const INSET = 3;
 
 function blockClass(block: TimelineBlock): string {
-  const tool = block.kind === 'tool';
-  if (block.tone === 'failed') {
-    return tool
-      ? 'bg-status-failed text-onContrast'
-      : 'border-error text-error bg-canvasBase border';
-  }
-  if (block.tone === 'retried') return 'bg-accent-xSubtle border-warning text-warning border';
+  if (block.tone === 'failed') return 'border-error text-error bg-canvasBase border';
   if (block.tone === 'running') {
     return block.live
       ? 'bg-status-running text-onContrast animate-pulse'
       : 'border-status-running text-status-running bg-canvasBase border';
   }
-  if (tool) return 'bg-canvasMuted text-basis border border-muted';
   return 'border-muted bg-canvasSubtle text-basis border';
-}
-
-// Where a block sits in its row: a turn fills the bar, a tool call sits inside
-// it, sharing the height with any that ran alongside.
-function blockBox(block: TimelineBlock): { top: number; height: number } {
-  const top = block.depth * ROW;
-  if (block.kind !== 'tool') return { top, height: BAR };
-  const lanes = block.lanes ?? 1;
-  return {
-    top: top + BAR - INSET - STRIP + ((block.lane ?? 0) * STRIP) / lanes,
-    height: Math.max(STRIP / lanes - (lanes > 1 ? 1 : 0), 2),
-  };
 }
 
 const ticks = [0, 0.25, 0.5, 0.75, 1];
@@ -137,8 +115,6 @@ function Timeline({
           ))}
           {timeline.blocks.map((block) => {
             const thread = block.kind === 'agent';
-            const hasTools = block.head !== undefined && block.width - block.head > 0.002;
-            const box = blockBox(block);
             return (
               <Tooltip key={block.id}>
                 <TooltipTrigger asChild>
@@ -151,9 +127,9 @@ function Timeline({
                       animationDelay: entering ? `${80 + block.depth * 110}ms` : undefined,
                       left: `${block.left * 100}%`,
                       width: `calc(${block.width * 100}% - 2px)`,
-                      top: box.top,
-                      height: box.height,
-                      zIndex: thread ? 0 : block.kind === 'tool' ? 2 : 1,
+                      top: block.depth * ROW,
+                      height: BAR,
+                      zIndex: thread ? 0 : 1,
                     }}
                     className={cn(
                       entering && 'agents-block-in',
@@ -174,18 +150,35 @@ function Timeline({
                           block.tone === 'running' ? 'border-status-running' : 'border-muted'
                         )}
                       />
-                    ) : block.kind === 'tool' ? null : (
-                      block.width > 0.02 && (
-                        <span
-                          className={cn(
-                            'truncate pl-1.5',
-                            // Lifted clear of the tool calls drawn beneath it.
-                            hasTools && 'self-start pt-0.5 leading-[14px]'
-                          )}
-                        >
-                          {block.label}
+                    ) : (
+                      <span className="flex min-w-0 items-center gap-1 pl-1.5">
+                        {/* The agent's name gives way before the turn number does. */}
+                        {block.label.includes(' ') && !block.live && (
+                          <span className="truncate">
+                            {block.label.slice(0, block.label.lastIndexOf(' '))}
+                          </span>
+                        )}
+                        <span className={cn(block.live ? 'truncate' : 'shrink-0')}>
+                          {block.live
+                            ? block.label
+                            : block.label.slice(block.label.lastIndexOf(' ') + 1)}
                         </span>
-                      )
+                        {block.tools && (
+                          <span
+                            className={cn(
+                              'flex shrink-0 items-center gap-0.5',
+                              block.toolTone === 'failed'
+                                ? 'text-error'
+                                : block.toolTone === 'retried'
+                                ? 'text-warning'
+                                : 'text-muted'
+                            )}
+                          >
+                            <RiHammerLine className="h-3 w-3" />
+                            {block.tools > 1 && block.tools}
+                          </span>
+                        )}
+                      </span>
                     )}
                   </button>
                 </TooltipTrigger>
@@ -196,8 +189,10 @@ function Timeline({
                     : block.kind === 'model' && !block.live
                     ? ' · turn'
                     : ''} · {duration(block.durationMs)}
+                  {block.tools && ` · ${block.tools} tool ${block.tools === 1 ? 'call' : 'calls'}`}
+                  {block.toolTone === 'retried' && ', retried'}
+                  {block.toolTone === 'failed' && ', failed'}
                   {block.live && ' · in progress'}
-                  {block.tone === 'retried' && ' · failed, retried'}
                   {block.tone === 'failed' && ' · failed'}
                 </TooltipContent>
               </Tooltip>
