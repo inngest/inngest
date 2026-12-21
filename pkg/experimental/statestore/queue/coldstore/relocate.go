@@ -660,6 +660,7 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		}
 		pinWAL := minNonZeroU64(minRelocWAL, preWAL)
 		s.recordDirtyApplyMetaLocked(pinWAL)
+		s.scanHeadGen++
 		mutatedMeta = true
 		s.metaMu.Unlock()
 

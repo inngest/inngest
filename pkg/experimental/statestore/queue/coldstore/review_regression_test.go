@@ -1619,3 +1619,330 @@ func TestConcurrentDrainAndAggressiveRelocateStress(t *testing.T) {
 		t.Fatalf("relocRemap not empty after drain: segs=%d entries=%d", remapSegs, remapEntries)
 	}
 }
+
+// TestScanHeadFloorSkipsDeletedAndCanceledPrefixAndRewindsOnEarlierInsert verifies
+// that ephemeral scanHeadFloor advances past canceled prefixes and deleted heads,
+// rewinds on earlier-AtMS inserts (both buffered/pending and post-SST ingest),
+// respects maxAtMS boundaries without skipping future items, and returns to 0
+// entries after drain + GC.
+func TestScanHeadFloorSkipsDeletedAndCanceledPrefixAndRewindsOnEarlierInsert(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, true, 128<<10, coldlog.ReadBufferPoolConfig{}, func(cfg *Config) {
+		cfg.DisableAutoSSTFlush = true
+	})
+	defer h.close()
+
+	const (
+		qID  uint64 = 130
+		gBad uint64 = 0xbad001
+		gOK  uint64 = 0x000002
+	)
+
+	// Seed 200 items into Pebble: 1..180 in gBad (90% canceled prefix), 181..200 in gOK.
+	for i := uint64(1); i <= 200; i++ {
+		gh := gBad
+		if i > 180 {
+			gh = gOK
+		}
+		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+			QueueID: qID, AtMS: 2000 + int64(i), ItemKey: makeTestItemKey(i),
+			EnqueueSeq: i, WALSeq: i, GroupIDHash: gh,
+			EncodedLen: 128, Payload: makePayload(i, 128),
+		}); err != nil {
+			t.Fatalf("PutDirectCold %d: %v", i, err)
+		}
+	}
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal: %v", err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST: %v", err)
+	}
+	if err := h.store.CancelGroup(ctx, 0, gBad, 180); err != nil {
+		t.Fatalf("CancelGroup: %v", err)
+	}
+
+	// First scan skips the 180 canceled items and returns item 181 (AtMS=2181).
+	got, err := h.store.ScanDueOrder(ctx, qID, 3000, 1)
+	if err != nil || len(got) != 1 || got[0].EnqueueSeq != 181 {
+		t.Fatalf("first ScanDueOrder = %+v (err=%v), want seq=181", got, err)
+	}
+	h.store.metaMu.Lock()
+	floor1, has1 := h.store.scanHeadFloor[qID]
+	h.store.metaMu.Unlock()
+	if !has1 || floor1.atMS != 2181 || floor1.itemKey != makeTestItemKey(181) {
+		t.Fatalf("scanHeadFloor after first scan = (%+v, %v), want AtMS=2181 key(181)", floor1, has1)
+	}
+
+	// Deleting head item 181 advances scanHeadFloor past 181's tombstone immediately.
+	if err := h.store.DeleteItemWithWALSeq(ctx, qID, 2181, makeTestItemKey(181), 181, 300); err != nil {
+		t.Fatalf("DeleteItem 181: %v", err)
+	}
+	h.store.metaMu.Lock()
+	floorAfterDel := h.store.scanHeadFloor[qID]
+	h.store.metaMu.Unlock()
+	if compareScanOrderFloor(2181, makeTestItemKey(181), floorAfterDel) >= 0 {
+		t.Fatalf("scanHeadFloor did not advance past deleted head 181: %+v", floorAfterDel)
+	}
+
+	// Next scan lands directly on 182.
+	got2, err := h.store.ScanDueOrder(ctx, qID, 3000, 1)
+	if err != nil || len(got2) != 1 || got2[0].EnqueueSeq != 182 {
+		t.Fatalf("second ScanDueOrder = %+v (err=%v), want seq=182", got2, err)
+	}
+
+	// Insert an earlier item (AtMS=1500 < floor 2182): floor must rewind and
+	// item must be returned both before and after FlushPendingSST.
+	earlyKey := makeTestItemKey(500)
+	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+		QueueID: qID, AtMS: 1500, ItemKey: earlyKey,
+		EnqueueSeq: 500, WALSeq: 500, GroupIDHash: gOK,
+		EncodedLen: 128, Payload: makePayload(500, 128),
+	}); err != nil {
+		t.Fatalf("PutDirectCold earlier item: %v", err)
+	}
+	gotEarlyMem, err := h.store.ScanDueOrder(ctx, qID, 3000, 1)
+	if err != nil || len(gotEarlyMem) != 1 || gotEarlyMem[0].EnqueueSeq != 500 {
+		t.Fatalf("ScanDueOrder before SST flush = %+v (err=%v), want seq=500", gotEarlyMem, err)
+	}
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal early: %v", err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST early: %v", err)
+	}
+	gotEarlyDB, err := h.store.ScanDueOrder(ctx, qID, 3000, 1)
+	if err != nil || len(gotEarlyDB) != 1 || gotEarlyDB[0].EnqueueSeq != 500 {
+		t.Fatalf("ScanDueOrder after SST flush = %+v (err=%v), want seq=500", gotEarlyDB, err)
+	}
+
+	// Delete seq=500 and items 182..190, scan with maxAtMS=2190 (0 live <= 2190),
+	// then verify items 191..200 are still returned when maxAtMS=3000.
+	if err := h.store.DeleteItemWithWALSeq(ctx, qID, 1500, earlyKey, 500, 501); err != nil {
+		t.Fatalf("DeleteItem 500: %v", err)
+	}
+	for i := uint64(182); i <= 190; i++ {
+		if err := h.store.DeleteItemWithWALSeq(ctx, qID, 2000+int64(i), makeTestItemKey(i), i, 600+i); err != nil {
+			t.Fatalf("DeleteItem %d: %v", i, err)
+		}
+	}
+	emptyWin, err := h.store.ScanDueOrder(ctx, qID, 2190, 10)
+	if err != nil || len(emptyWin) != 0 {
+		t.Fatalf("ScanDueOrder(maxAtMS=2190) = %d (err=%v), want 0", len(emptyWin), err)
+	}
+	tail, err := h.store.ScanDueOrder(ctx, qID, 3000, 20)
+	if err != nil || len(tail) != 10 || tail[0].EnqueueSeq != 191 || tail[9].EnqueueSeq != 200 {
+		t.Fatalf("ScanDueOrder(maxAtMS=3000) len=%d (err=%v), want 10 items 191..200", len(tail), err)
+	}
+
+	// Drain remaining items 191..200 and run GC: scanHeadFloor must return to 0 entries.
+	for i := uint64(191); i <= 200; i++ {
+		if err := h.store.DeleteItemWithWALSeq(ctx, qID, 2000+int64(i), makeTestItemKey(i), i, 700+i); err != nil {
+			t.Fatalf("DeleteItem %d: %v", i, err)
+		}
+	}
+	if _, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{
+		SealIdleAge:         time.Nanosecond,
+		MaxRelocateSegments: 8,
+	}); err != nil {
+		t.Fatalf("RunMaintenanceGC post-drain: %v", err)
+	}
+	h.store.metaMu.Lock()
+	floorEntries := len(h.store.scanHeadFloor)
+	h.store.metaMu.Unlock()
+	if floorEntries != 0 {
+		t.Fatalf("scanHeadFloor leaked after drain: len=%d, want 0", floorEntries)
+	}
+}
+
+// TestScanHeadFloorConcurrentInsertIngestDeleteRace exercises concurrent
+// PutDirectCold (including out-of-order earlier AtMS), FlushPendingSST,
+// DeleteItemWithWALSeq, ScanDueOrder, and RunMaintenanceGC under -race to verify
+// zero races and zero missed live items.
+func TestScanHeadFloorConcurrentInsertIngestDeleteRace(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, true, 64<<10, coldlog.ReadBufferPoolConfig{}, func(cfg *Config) {
+		cfg.DisableAutoSSTFlush = true
+	})
+	defer h.close()
+
+	const (
+		qID    uint64 = 131
+		nItems        = 200
+	)
+	// Insert initial batch with later AtMS (5000..5099).
+	for i := uint64(1); i <= 100; i++ {
+		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+			QueueID: qID, AtMS: 5000 + int64(i), ItemKey: makeTestItemKey(i),
+			EnqueueSeq: i, WALSeq: i, EncodedLen: 128, Payload: makePayload(i, 128),
+		}); err != nil {
+			t.Fatalf("PutDirectCold init %d: %v", i, err)
+		}
+	}
+	if err := h.store.FlushAndSync(ctx); err != nil {
+		t.Fatalf("FlushAndSync init: %v", err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST init: %v", err)
+	}
+
+	var (
+		wg     sync.WaitGroup
+		errCh  = make(chan error, 8)
+		stopCh = make(chan struct{})
+		walSeq atomic.Uint64
+	)
+	walSeq.Store(1000)
+
+	// Writer goroutine inserts 100 earlier-AtMS items (1000..1099) while flushing SSTs.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := uint64(101); i <= nItems; i++ {
+			ws := walSeq.Add(1)
+			if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+				QueueID: qID, AtMS: 1000 + int64(nItems-i), ItemKey: makeTestItemKey(i),
+				EnqueueSeq: i, WALSeq: ws, EncodedLen: 128, Payload: makePayload(i, 128),
+			}); err != nil {
+				errCh <- err
+				return
+			}
+			if i%10 == 0 {
+				if _, err := h.store.FlushPendingSST(ctx); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}
+		if _, err := h.store.FlushPendingSST(ctx); err != nil {
+			errCh <- err
+		}
+	}()
+
+	// Concurrent reader goroutine scans continuously while writer & deleter mutate.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+			if _, err := h.store.ScanDueOrder(ctx, qID, 10_000, 16); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	// Deleter deletes only items 1..50 (leaving 51..200 = 150 items live).
+	for i := uint64(1); i <= 50; i++ {
+		ws := walSeq.Add(1)
+		if err := h.store.DeleteItemWithWALSeq(ctx, qID, 5000+int64(i), makeTestItemKey(i), i, ws); err != nil {
+			t.Fatalf("DeleteItem %d: %v", i, err)
+		}
+	}
+
+	close(stopCh)
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatalf("concurrent goroutine error: %v", err)
+	default:
+	}
+
+	// After quiescence, ScanDueOrder must see all 150 surviving items (51..200)
+	// in strict ascending AtMS order with zero missed earlier-AtMS entries.
+	got, err := h.store.ScanDueOrder(ctx, qID, 10_000, 300)
+	if err != nil {
+		t.Fatalf("final ScanDueOrder: %v", err)
+	}
+	if len(got) != 150 {
+		t.Fatalf("final ScanDueOrder len=%d, want 150 surviving items", len(got))
+	}
+	for i := 1; i < len(got); i++ {
+		if compareColdItemOrder(got[i-1], got[i]) >= 0 {
+			t.Fatalf("out-of-order ScanDueOrder at %d: prev=%+v cur=%+v", i, got[i-1], got[i])
+		}
+	}
+	if got[0].AtMS != 1000 {
+		t.Fatalf("earliest inserted item AtMS=1000 was missed (got[0].AtMS=%d)", got[0].AtMS)
+	}
+}
+
+func BenchmarkScanDueOrderContinuousDrain(b *testing.B) {
+	for _, tc := range []struct {
+		name       string
+		clearFloor bool
+	}{
+		{"without_floor", true},
+		{"with_floor", false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := context.Background()
+			const (
+				qID    uint64 = 1
+				nItems        = 2000
+			)
+			h := newBenchHarness(b)
+			defer h.close()
+
+			seed := func(baseSeq uint64) {
+				for i := uint64(0); i < nItems; i++ {
+					s := baseSeq + i
+					if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+						QueueID: qID, AtMS: int64(s), ItemKey: makeTestItemKey(s),
+						EnqueueSeq: s, WALSeq: s, EncodedLen: 128, Payload: makePayload(s, 128),
+					}); err != nil {
+						b.Fatalf("PutDirectCold: %v", err)
+					}
+				}
+				if err := h.store.FlushAndSync(ctx); err != nil {
+					b.Fatalf("FlushAndSync: %v", err)
+				}
+				if _, err := h.store.FlushPendingSST(ctx); err != nil {
+					b.Fatalf("FlushPendingSST: %v", err)
+				}
+			}
+
+			var seq uint64 = 1
+			seed(seq)
+			seq += nItems
+			var walSeq uint64 = 100_000_000
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if tc.clearFloor {
+					h.store.metaMu.Lock()
+					clear(h.store.scanHeadFloor)
+					h.store.metaMu.Unlock()
+				}
+				items, err := h.store.ScanDueOrder(ctx, qID, 1<<60, 1)
+				if err != nil {
+					b.Fatalf("ScanDueOrder: %v", err)
+				}
+				if len(items) == 0 {
+					b.StopTimer()
+					seed(seq)
+					seq += nItems
+					b.StartTimer()
+					continue
+				}
+				walSeq++
+				it := items[0]
+				if err := h.store.DeleteItemWithWALSeq(ctx, qID, it.AtMS, it.ItemKey, it.EnqueueSeq, walSeq); err != nil {
+					b.Fatalf("DeleteItemWithWALSeq: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func newBenchHarness(b *testing.B) *testHarness {
+	b.Helper()
+	t := &testing.T{}
+	return newTestHarness(t, true, 1<<20, coldlog.ReadBufferPoolConfig{}, func(cfg *Config) {
+		cfg.DisableAutoSSTFlush = true
+	})
+}

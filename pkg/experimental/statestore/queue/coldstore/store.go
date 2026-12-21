@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -36,7 +37,42 @@ const (
 	maxRelocRemapEntries              int           = 131_072
 	maxRelocReadRetries               int           = 8
 	maxRelocRemapHops                 int           = 16
+	maxScanHeadFloorEntries           int           = 65_536
 )
+
+type scanOrderFloor struct {
+	atMS    int64
+	itemKey queue.ItemKey
+}
+
+var maxItemKey = queue.ItemKey{
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+}
+
+func compareScanOrderFloor(aAtMS int64, aKey queue.ItemKey, b scanOrderFloor) int {
+	if aAtMS < b.atMS {
+		return -1
+	}
+	if aAtMS > b.atMS {
+		return 1
+	}
+	return bytes.Compare(aKey[:], b.itemKey[:])
+}
+
+func nextOrderFloor(atMS int64, itemKey queue.ItemKey) (scanOrderFloor, bool) {
+	k := itemKey
+	for i := len(k) - 1; i >= 0; i-- {
+		k[i]++
+		if k[i] != 0 {
+			return scanOrderFloor{atMS: atMS, itemKey: k}, true
+		}
+	}
+	if atMS == math.MaxInt64 {
+		return scanOrderFloor{}, false
+	}
+	return scanOrderFloor{atMS: atMS + 1}, true
+}
 
 // Config configures a Queue v2 coldstore.Store instance.
 type Config struct {
@@ -241,6 +277,8 @@ type Store struct {
 	relocRemap             map[uint64]*relocSegRemap
 	relocRemapEntries      int
 	relocRemapSeq          uint64
+	scanHeadFloor          map[uint64]scanOrderFloor
+	scanHeadGen            uint64
 	bulkCancels            map[uint64]uint64
 	groupCancels           map[uint64]uint64
 	maxCancelSeq           uint64
@@ -310,6 +348,7 @@ func Open(cfg Config) (*Store, error) {
 		relocWatchers:        make(map[*relocWatcher]struct{}),
 		relocDestSegs:        make(map[uint64]int),
 		relocRemap:           make(map[uint64]*relocSegRemap),
+		scanHeadFloor:        make(map[uint64]scanOrderFloor),
 		bulkCancels:          make(map[uint64]uint64),
 		groupCancels:         make(map[uint64]uint64),
 		sweptCancelSeq:       make(map[uint64]uint64),
@@ -742,6 +781,8 @@ func (s *Store) Close() error {
 	clear(s.bufferedOrderDups)
 	clear(s.relocRemap)
 	s.relocRemapEntries = 0
+	clear(s.scanHeadFloor)
+	s.scanHeadGen++
 	s.metaMu.Unlock()
 	s.writeMu.Unlock()
 	return nil
@@ -949,6 +990,7 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 	deleteOrderInBuild := true
 	var (
 		preAppliedWAL uint64
+		preScanGen    uint64
 		removedSegID  uint64
 		removedEncLen uint32
 	)
@@ -958,6 +1000,7 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 		return ErrClosed
 	}
 	preAppliedWAL = s.storeMeta.AppliedWALSeq
+	preScanGen = s.scanHeadGen
 	if bufItem, isBuffered := s.bufferedItems[ek]; isBuffered {
 		s.removeBufferedItemMetaLocked(ek, bufItem.AtMS)
 		s.bufferedSpillCount = len(s.bufferedItems)
@@ -1059,14 +1102,15 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 	// 0x79 EnqueueSeq ownership, read 0x7A eligibility count, update manifest +
 	// queue backlog + WAL floor pin under metaMu, and stage all mutations atomically.
 	var (
-		prevMan    SegmentManifest
-		hadPrevMan bool
-		prevDirty  bool
-		updatedSeg uint64
-		mutatedMan bool
-		metaBytes  uint64
-		schedBytes uint64
-		decBacklog int64
+		prevMan          SegmentManifest
+		hadPrevMan       bool
+		prevDirty        bool
+		updatedSeg       uint64
+		mutatedMan       bool
+		deletedOrderInDB bool
+		metaBytes        uint64
+		schedBytes       uint64
+		decBacklog       int64
 	)
 	if err := s.applyIndex(func(w IndexWriter) error {
 		// Phase 2a: Read live Pebble state under applyMu BEFORE acquiring metaMu.
@@ -1186,6 +1230,7 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 			if err := w.Delete(orderBytes); err != nil {
 				return err
 			}
+			deletedOrderInDB = true
 		}
 		if err := w.Delete(exactBytes); err != nil {
 			return err
@@ -1228,6 +1273,17 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 			s.metaMu.Unlock()
 		}
 		return err
+	}
+	if deletedOrderInDB {
+		s.metaMu.Lock()
+		if !s.closed && !s.buildActive && s.scanHeadGen == preScanGen {
+			if floor, ok := s.scanHeadFloor[queueID]; ok && floor.atMS == atMS && floor.itemKey == itemKey {
+				if next, okNext := nextOrderFloor(atMS, itemKey); okNext {
+					s.scanHeadFloor[queueID] = next
+				}
+			}
+		}
+		s.metaMu.Unlock()
 	}
 	if schedBytes > 0 {
 		s.statsSchedIndexBytes.Add(schedBytes)
@@ -1307,6 +1363,8 @@ func (s *Store) CancelGroup(ctx context.Context, _ uint64, groupIDHash, maxCance
 				}
 				s.groupCancelCount.Store(int64(len(s.groupCancels)))
 			}
+			clear(s.scanHeadFloor)
+			s.scanHeadGen++
 			s.metaMu.Unlock()
 		}
 		return err
@@ -1387,6 +1445,8 @@ func (s *Store) BulkCancel(ctx context.Context, queueID, maxCancelSeq uint64) er
 					s.bulkCancels[queueID] = prevSeq
 				}
 			}
+			delete(s.scanHeadFloor, queueID)
+			s.scanHeadGen++
 			s.metaMu.Unlock()
 		}
 		return err
@@ -1871,6 +1931,9 @@ func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 		return nil, ErrClosed
 	}
 	bulkSeq := s.bulkCancels[queueID]
+	floor, hasFloor := s.scanHeadFloor[queueID]
+	floorGen := s.scanHeadGen
+	wasBuildActive := s.buildActive
 	var delSet map[exactKey]struct{}
 	if len(s.inFlightDeleted) > 0 {
 		for ek := range s.inFlightDeleted {
@@ -1883,8 +1946,9 @@ func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 		}
 	}
 
-	memByOrder := make(map[orderKey]ColdItem)
+	var memByOrder map[orderKey]ColdItem
 	if qMap := s.flushingByQueue[queueID]; len(qMap) > 0 {
+		memByOrder = make(map[orderKey]ColdItem, len(qMap))
 		for okKey, it := range qMap {
 			if it.AtMS <= maxAtMS {
 				memByOrder[okKey] = *it
@@ -1892,6 +1956,9 @@ func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 		}
 	}
 	if qMap := s.pendingByQueue[queueID]; len(qMap) > 0 {
+		if memByOrder == nil {
+			memByOrder = make(map[orderKey]ColdItem, len(qMap))
+		}
 		for okKey, it := range qMap {
 			if it.AtMS <= maxAtMS {
 				if prev, exists := memByOrder[okKey]; !exists || it.EnqueueSeq >= prev.EnqueueSeq {
@@ -1902,30 +1969,49 @@ func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 	}
 	s.metaMu.Unlock()
 
-	isSkipped := func(it ColdItem) bool {
+	isCanceled := func(it ColdItem) bool {
 		if bulkSeq > 0 && it.EnqueueSeq <= bulkSeq {
 			return true
 		}
-		if s.isGroupCanceled(it.GroupIDHash, it.EnqueueSeq, it.Flags) {
-			return true
+		return s.isGroupCanceled(it.GroupIDHash, it.EnqueueSeq, it.Flags)
+	}
+	isInFlightDeleted := func(it ColdItem) bool {
+		if delSet == nil {
+			return false
 		}
-		if delSet != nil {
-			if _, del := delSet[exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq}]; del {
-				return true
+		_, del := delSet[exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq}]
+		return del
+	}
+
+	var memItems []ColdItem
+	if len(memByOrder) > 0 {
+		memItems = make([]ColdItem, 0, len(memByOrder))
+		for _, it := range memByOrder {
+			if !isCanceled(it) && !isInFlightDeleted(it) {
+				memItems = append(memItems, it)
 			}
 		}
-		return false
+		slices.SortFunc(memItems, compareColdItemOrder)
 	}
 
-	memItems := make([]ColdItem, 0, len(memByOrder))
-	for _, it := range memByOrder {
-		if !isSkipped(it) {
-			memItems = append(memItems, it)
+	// Fast path: when the ephemeral scanHeadFloor is already strictly above maxAtMS,
+	// Pebble has no live non-canceled items <= maxAtMS for this queue.
+	if hasFloor && floor.atMS > maxAtMS {
+		if len(memItems) > limit {
+			return memItems[:limit], nil
 		}
+		return memItems, nil
 	}
-	slices.SortFunc(memItems, compareColdItemOrder)
 
-	low, up := orderQueueBounds(queueID, maxAtMS)
+	var (
+		lowBuf   [OrderKeyLen]byte
+		upBuf    [17]byte
+		floorPtr *scanOrderFloor
+	)
+	if hasFloor {
+		floorPtr = &floor
+	}
+	low, up := orderQueueBoundsInto(&lowBuf, &upBuf, queueID, maxAtMS, floorPtr)
 	it, err := s.index.NewIter(low, up)
 	if err != nil {
 		return nil, err
@@ -1933,11 +2019,14 @@ func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 	defer func() { _ = it.Close() }()
 
 	var (
-		out     = make([]ColdItem, 0, min(limit, 64))
-		memIdx  int
-		dbValid = it.First()
-		dbItem  ColdItem
-		haveDB  bool
+		out             = make([]ColdItem, 0, min(limit, 64))
+		memIdx          int
+		dbValid         = it.First()
+		dbItem          ColdItem
+		haveDB          bool
+		firstStopFloor  scanOrderFloor
+		hasFirstStop    bool
+		skippedCanceled int
 	)
 
 	loadNextDB := func() error {
@@ -1963,7 +2052,17 @@ func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 				GroupIDHash: ov.GroupIDHash,
 				Ref:         ov.Ref,
 			}
-			if isSkipped(cand) {
+			if isCanceled(cand) {
+				skippedCanceled++
+				continue
+			}
+			// Never advance scanHeadFloor past an item skipped only because of an
+			// uncommitted in-flight DeleteItem that could still fail and roll back.
+			if !hasFirstStop {
+				firstStopFloor = scanOrderFloor{atMS: atMS, itemKey: itemKey}
+				hasFirstStop = true
+			}
+			if isInFlightDeleted(cand) {
 				continue
 			}
 			dbItem = cand
@@ -2015,7 +2114,90 @@ func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 	if err := it.Error(); err != nil {
 		return nil, err
 	}
+
+	// Update ephemeral scanHeadFloor if no SST ingest was active and no
+	// concurrent insert/ingest bumped scanHeadGen while we were scanning Pebble.
+	if !wasBuildActive {
+		if hasFirstStop {
+			if !hasFloor || compareScanOrderFloor(firstStopFloor.atMS, firstStopFloor.itemKey, floor) > 0 {
+				s.metaMu.Lock()
+				if !s.closed && !s.buildActive && s.scanHeadGen == floorGen {
+					s.setScanHeadFloorMetaLocked(queueID, firstStopFloor)
+				}
+				s.metaMu.Unlock()
+			}
+		} else if maxAtMS == math.MaxInt64 {
+			if skippedCanceled == 0 {
+				if hasFloor {
+					s.metaMu.Lock()
+					if !s.closed && !s.buildActive && s.scanHeadGen == floorGen {
+						delete(s.scanHeadFloor, queueID)
+					}
+					s.metaMu.Unlock()
+				}
+			} else {
+				endFloor := scanOrderFloor{atMS: math.MaxInt64, itemKey: maxItemKey}
+				if !hasFloor || compareScanOrderFloor(endFloor.atMS, endFloor.itemKey, floor) > 0 {
+					s.metaMu.Lock()
+					if !s.closed && !s.buildActive && s.scanHeadGen == floorGen {
+						s.setScanHeadFloorMetaLocked(queueID, endFloor)
+					}
+					s.metaMu.Unlock()
+				}
+			}
+		} else if skippedCanceled > 0 || hasFloor {
+			nextFloor := scanOrderFloor{atMS: maxAtMS + 1}
+			if !hasFloor || compareScanOrderFloor(nextFloor.atMS, nextFloor.itemKey, floor) > 0 {
+				s.metaMu.Lock()
+				if !s.closed && !s.buildActive && s.scanHeadGen == floorGen {
+					s.setScanHeadFloorMetaLocked(queueID, nextFloor)
+				}
+				s.metaMu.Unlock()
+			}
+		}
+	}
+
 	return out, nil
+}
+
+func (s *Store) rewindScanHeadFloorMetaLocked(queueID uint64, atMS int64, itemKey queue.ItemKey) {
+	s.scanHeadGen++
+	if floor, ok := s.scanHeadFloor[queueID]; ok {
+		if compareScanOrderFloor(atMS, itemKey, floor) < 0 {
+			s.scanHeadFloor[queueID] = scanOrderFloor{atMS: atMS, itemKey: itemKey}
+		}
+	}
+}
+
+func (s *Store) setScanHeadFloorMetaLocked(queueID uint64, floor scanOrderFloor) {
+	if cur, exists := s.scanHeadFloor[queueID]; exists {
+		if compareScanOrderFloor(floor.atMS, floor.itemKey, cur) <= 0 {
+			return
+		}
+	} else if len(s.scanHeadFloor) >= maxScanHeadFloorEntries {
+		return
+	}
+	s.scanHeadFloor[queueID] = floor
+}
+
+func (s *Store) pruneScanHeadFloor() {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.closed || len(s.scanHeadFloor) == 0 {
+		return
+	}
+	if len(s.manifests) == 0 && len(s.pendingExact) == 0 && len(s.flushingExact) == 0 && s.bufferedSpillCount == 0 {
+		clear(s.scanHeadFloor)
+		return
+	}
+	for qid := range s.scanHeadFloor {
+		if s.queueBacklogBytes[qid] <= 0 &&
+			len(s.pendingByQueue[qid]) == 0 &&
+			len(s.flushingByQueue[qid]) == 0 &&
+			s.bufferedCountByQueue[qid] == 0 {
+			delete(s.scanHeadFloor, qid)
+		}
+	}
 }
 
 func compareColdItemOrder(a, b ColdItem) int {

@@ -427,9 +427,10 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		stats.BloomRebuilt = true
 	}
 
-	// Step 6: Prune relocation remap entries whose destination segments have all
-	// been recycled so memory returns to zero once a partition drains.
+	// Step 6: Prune relocation remap entries and ephemeral scan-head floor hints
+	// whose queues/segments have drained so memory returns to zero post-drain.
 	s.pruneDeadRelocRemaps()
+	s.pruneScanHeadFloor()
 
 	return stats, nil
 }

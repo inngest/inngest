@@ -585,6 +585,7 @@ func (s *Store) insertBufferedItemMetaLocked(ek exactKey, okKey orderKey, cp *Co
 	s.bufferedItems[ek] = cp
 	s.bufferedLiveGen[ek] = gen
 	s.bufferedSpillCount = len(s.bufferedItems)
+	s.rewindScanHeadFloorMetaLocked(ek.queueID, cp.AtMS, ek.itemKey)
 	if prev, exists := qMap[okKey]; !exists || cp.EnqueueSeq >= prev.EnqueueSeq {
 		qMap[okKey] = cp
 	}

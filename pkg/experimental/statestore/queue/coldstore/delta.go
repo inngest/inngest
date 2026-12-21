@@ -72,8 +72,9 @@ func (s *Store) insertPendingItemsWithGen(kind coldlog.StreamKind, items []ColdI
 			s.bufferedSpillCount = len(s.bufferedItems)
 		}
 
-		// Record bloom bit before exposing in pendingDelta.
+		// Record bloom bit and rewind ephemeral scan head floor before exposing in pendingDelta.
 		s.addBloomMetaLocked(it.QueueID, it.ItemKey)
+		s.rewindScanHeadFloorMetaLocked(it.QueueID, it.AtMS, it.ItemKey)
 
 		ok := orderKey{queueID: it.QueueID, atMS: it.AtMS, itemKey: it.ItemKey}
 		// Notify any active relocation watcher so it does not clobber a newer
@@ -387,6 +388,7 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	clear(s.dirtyManifests)
 
 	s.buildActive = true
+	s.scanHeadGen++
 	s.buildDone = make(chan struct{})
 	s.buildPostDeletes = nil
 	s.buildPostExcludes = nil
@@ -500,8 +502,17 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 				s.metaMu.Lock()
 				defer s.metaMu.Unlock()
 				// Mark ingest in progress under applyMu so ScanDueEligibility never
-				// observes both the ingested SST and flushingExact simultaneously.
+				// observes both the ingested SST and flushingExact simultaneously,
+				// and rewind any scanHeadFloor below items entering Pebble.
 				s.ingestEpoch.Add(1)
+				s.scanHeadGen++
+				if len(s.scanHeadFloor) > 0 {
+					for _, it := range snapItems {
+						if floor, ok := s.scanHeadFloor[it.QueueID]; ok && compareScanOrderFloor(it.AtMS, it.ItemKey, floor) < 0 {
+							s.scanHeadFloor[it.QueueID] = scanOrderFloor{atMS: it.AtMS, itemKey: it.ItemKey}
+						}
+					}
+				}
 				excludes, conflicts := s.collectPostBuildExcludesMetaLocked(snapItems, origEligCounts)
 				conflictedEligs = conflicts
 				return excludes
@@ -525,6 +536,14 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	// durably, pinning dirtyApplyMinWALSeq before clearing flushingMinWALSeq so
 	// WALReclaimFloor does not advance before metadata Apply + Flush finishes.
 	s.metaMu.Lock()
+	s.scanHeadGen++
+	if len(s.scanHeadFloor) > 0 {
+		for _, it := range snapItems {
+			if floor, ok := s.scanHeadFloor[it.QueueID]; ok && compareScanOrderFloor(it.AtMS, it.ItemKey, floor) < 0 {
+				s.scanHeadFloor[it.QueueID] = scanOrderFloor{atMS: it.AtMS, itemKey: it.ItemKey}
+			}
+		}
+	}
 	if !s.buildExcludeStoreMeta && candMeta.DurableDeltaSeq > s.storeMeta.DurableDeltaSeq {
 		s.storeMeta.DurableDeltaSeq = candMeta.DurableDeltaSeq
 	}

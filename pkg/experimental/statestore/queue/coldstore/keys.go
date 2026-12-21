@@ -411,6 +411,30 @@ func orderQueueBounds(queueID uint64, maxAtMS int64) (lower, upper []byte) {
 	return low, up
 }
 
+func orderQueueBoundsInto(lowBuf *[OrderKeyLen]byte, upBuf *[17]byte, queueID uint64, maxAtMS int64, floor *scanOrderFloor) (lower, upper []byte) {
+	if floor != nil {
+		lower = EncodeOrderKey(lowBuf, queueID, floor.atMS, floor.itemKey)
+	} else {
+		lowBuf[0] = FamilyOrder
+		binary.BigEndian.PutUint64(lowBuf[1:9], queueID)
+		lower = lowBuf[:9]
+	}
+
+	if maxAtMS == math.MaxInt64 {
+		if queueID == math.MaxUint64 {
+			upBuf[0] = FamilyOrder + 1
+			return lower, upBuf[:1]
+		}
+		upBuf[0] = FamilyOrder
+		binary.BigEndian.PutUint64(upBuf[1:9], queueID+1)
+		return lower, upBuf[:9]
+	}
+	upBuf[0] = FamilyOrder
+	binary.BigEndian.PutUint64(upBuf[1:9], queueID)
+	binary.BigEndian.PutUint64(upBuf[9:17], EncodeBiasedAtMS(maxAtMS)+1)
+	return lower, upBuf[:17]
+}
+
 func orderQueueAtMSBounds(queueID uint64, atMS int64) (lower, upper []byte) {
 	low := make([]byte, 1+8+8)
 	low[0] = FamilyOrder
