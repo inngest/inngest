@@ -248,9 +248,9 @@ func TestKVClientRedirectOnNotPrimaryAndWrongShard(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			coord, tbl := newTestKVCoord(t, 2)
 			k := testKVKey(t, kvstore.KindValue, 7, "ns", "redirect_np")
-			sr, ok := tbl.RouteKVKey(k)
+			row1, sr, ok := tbl.RouteKVKeyPartition(k)
 			if !ok {
-				t.Fatalf("RouteKVKey failed")
+				t.Fatalf("RouteKVKeyPartition failed")
 			}
 			oldPrimary, _ := tbl.Node(sr.Primary)
 			// Confirm term barrier so CmdTransferPrimary is valid.
@@ -283,9 +283,18 @@ func TestKVClientRedirectOnNotPrimaryAndWrongShard(t *testing.T) {
 			tr := &mockKVTransport{
 				handler: func(_ context.Context, addr string, msgID uint8, payload []byte, _ bool) (uint8, []byte, error) {
 					attempts++
+					req, decErr := DecodeKVSetReq(payload)
+					if decErr != nil {
+						t.Fatalf("attempt %d DecodeKVSetReq: %v", attempts, decErr)
+					}
 					if attempts == 1 {
 						if addr != oldPrimary.Addr {
 							t.Fatalf("attempt 1 addr=%q, want %q", addr, oldPrimary.Addr)
+						}
+						if req.Header.ShardID != sr.ShardID || req.Header.PartitionID != row1.PartitionID || req.Header.OwnershipEpoch != row1.OwnershipEpoch {
+							t.Fatalf("attempt 1 hdr=(shard=%d part=%d epoch=%d), want (shard=%d part=%d epoch=%d)",
+								req.Header.ShardID, req.Header.PartitionID, req.Header.OwnershipEpoch,
+								sr.ShardID, row1.PartitionID, row1.OwnershipEpoch)
 						}
 						// Simulate primary transfer on coordinator too.
 						if _, err := coord.Propose(context.Background(), Command{
@@ -316,6 +325,16 @@ func TestKVClientRedirectOnNotPrimaryAndWrongShard(t *testing.T) {
 					if addr != newPrimary.Addr {
 						t.Fatalf("attempt 2 addr=%q, want %q", addr, newPrimary.Addr)
 					}
+					curTbl := coord.Table()
+					row2, sr2, ok := curTbl.RouteKVKeyPartition(k)
+					if !ok {
+						t.Fatalf("refreshed RouteKVKeyPartition failed")
+					}
+					if req.Header.ShardID != sr2.ShardID || req.Header.PartitionID != row2.PartitionID || req.Header.OwnershipEpoch != row2.OwnershipEpoch {
+						t.Fatalf("attempt 2 hdr=(shard=%d part=%d epoch=%d), want (shard=%d part=%d epoch=%d)",
+							req.Header.ShardID, req.Header.PartitionID, req.Header.OwnershipEpoch,
+							sr2.ShardID, row2.PartitionID, row2.OwnershipEpoch)
+					}
 					b, err := EncodeKVSetResp(KVSetResp{Meta: kvstore.Meta{Version: 11}})
 					return MsgKVSet, b, err
 				},
@@ -340,9 +359,9 @@ func TestKVClientRedirectOnNotPrimaryAndWrongShard(t *testing.T) {
 		// refreshes to v2 with updated KVSlots, and succeeds on the new shard.
 		_, tblV1 := newTestKVCoord(t, 2)
 		k := testKVKey(t, kvstore.KindValue, 9, "ns", "redirect_ws")
-		sr1, ok := tblV1.RouteKVKey(k)
+		row1, sr1, ok := tblV1.RouteKVKeyPartition(k)
 		if !ok {
-			t.Fatalf("RouteKVKey failed")
+			t.Fatalf("RouteKVKeyPartition failed")
 		}
 
 		// Build v2 where the slot for k is owned by the other KV shard.
@@ -355,14 +374,11 @@ func TestKVClientRedirectOnNotPrimaryAndWrongShard(t *testing.T) {
 				break
 			}
 		}
-		if row, _, ok := tblV2.RouteKVKeyPartition(k); ok {
-			row.OwnerGroupID = otherShardID
-			row.OwnershipEpoch++
-			tblV2.Partitions[row.PartitionID] = row
-			tblV2.KVSlots.setSlotsMatching(tblV2.KVSlotPartitions, uint32(row.PartitionID), otherShardID)
-		} else {
-			tblV2.KVSlots.shards[KVSlot(k)] = otherShardID
-		}
+		row2 := row1
+		row2.OwnerGroupID = otherShardID
+		row2.OwnershipEpoch = row1.OwnershipEpoch + 1
+		tblV2.Partitions[row2.PartitionID] = row2
+		tblV2.KVSlots.setSlotsMatching(tblV2.KVSlotPartitions, uint32(row2.PartitionID), otherShardID)
 		sr2 := tblV2.Shards[otherShardID]
 		node2, _ := tblV2.Node(sr2.Primary)
 
@@ -379,8 +395,10 @@ func TestKVClientRedirectOnNotPrimaryAndWrongShard(t *testing.T) {
 					return 0, nil, err
 				}
 				if kvCalls == 1 {
-					if req.Header.ShardID != sr1.ShardID {
-						t.Fatalf("attempt 1 shard=%d, want %d", req.Header.ShardID, sr1.ShardID)
+					if req.Header.ShardID != sr1.ShardID || req.Header.PartitionID != row1.PartitionID || req.Header.OwnershipEpoch != row1.OwnershipEpoch {
+						t.Fatalf("attempt 1 hdr=(shard=%d part=%d epoch=%d), want (shard=%d part=%d epoch=%d)",
+							req.Header.ShardID, req.Header.PartitionID, req.Header.OwnershipEpoch,
+							sr1.ShardID, row1.PartitionID, row1.OwnershipEpoch)
 					}
 					wse := &WrongShardError{
 						ShardID:         sr1.ShardID,
@@ -391,8 +409,10 @@ func TestKVClientRedirectOnNotPrimaryAndWrongShard(t *testing.T) {
 					b, err := EncodeKVDeleteResp(KVDeleteResp{Err: EncodeWireError(wse)})
 					return MsgKVDelete, b, err
 				}
-				if req.Header.ShardID != otherShardID || addr != node2.Addr {
-					t.Fatalf("attempt 2 shard=%d addr=%q, want shard=%d addr=%q", req.Header.ShardID, addr, otherShardID, node2.Addr)
+				if req.Header.ShardID != otherShardID || req.Header.PartitionID != row2.PartitionID || req.Header.OwnershipEpoch != row2.OwnershipEpoch || addr != node2.Addr {
+					t.Fatalf("attempt 2 hdr=(shard=%d part=%d epoch=%d) addr=%q, want (shard=%d part=%d epoch=%d) addr=%q",
+						req.Header.ShardID, req.Header.PartitionID, req.Header.OwnershipEpoch, addr,
+						otherShardID, row2.PartitionID, row2.OwnershipEpoch, node2.Addr)
 				}
 				b, err := EncodeKVDeleteResp(KVDeleteResp{})
 				return MsgKVDelete, b, err
@@ -415,6 +435,139 @@ func TestKVClientRedirectOnNotPrimaryAndWrongShard(t *testing.T) {
 		}
 		if kvCalls != 2 {
 			t.Fatalf("expected 2 KVDelete attempts, got %d", kvCalls)
+		}
+	})
+
+	t.Run("PartitionMovedError_PrimaryAddr_hint_on_stale_table", func(t *testing.T) {
+		// Exercises client.go:869-871 when MsgGetTableReq returns a stale table
+		// after PartitionMovedError: attempt 2 MUST follow PartitionMovedError.PrimaryAddr
+		// away from the stale primary, and once MsgGetTableReq returns the newer table,
+		// attempt 3 MUST send the updated ShardID/PartitionID/OwnershipEpoch.
+		_, tblV1 := newTestKVCoord(t, 2)
+		k := testKVKey(t, kvstore.KindValue, 13, "ns", "redirect_pme_hint")
+		row1, sr1, ok := tblV1.RouteKVKeyPartition(k)
+		if !ok {
+			t.Fatalf("RouteKVKeyPartition failed")
+		}
+		node1, _ := tblV1.Node(sr1.Primary)
+
+		var otherShardID uint32
+		for _, id := range tblV1.KVShardIDs {
+			if id != sr1.ShardID {
+				otherShardID = id
+				break
+			}
+		}
+		tblV2 := tblV1.Clone()
+		tblV2.Version = tblV1.Version + 1
+		row2 := row1
+		row2.OwnerGroupID = otherShardID
+		row2.OwnershipEpoch = row1.OwnershipEpoch + 1
+		tblV2.Partitions[row2.PartitionID] = row2
+		tblV2.KVSlots.setSlotsMatching(tblV2.KVSlotPartitions, uint32(row2.PartitionID), otherShardID)
+		sr2 := tblV2.Shards[otherShardID]
+		if sr2.Primary == sr1.Primary {
+			for _, nid := range sr2.Replicas {
+				if nid != sr1.Primary {
+					sr2.Primary = nid
+					tblV2.Shards[otherShardID] = sr2
+					break
+				}
+			}
+		}
+		node2, _ := tblV2.Node(sr2.Primary)
+		if node2.Addr == node1.Addr {
+			t.Fatalf("expected distinct primary addresses for redirect test (both %q)", node1.Addr)
+		}
+
+		var getTableCalls, kvCalls int
+		tr := &mockKVTransport{
+			handler: func(_ context.Context, addr string, msgID uint8, payload []byte, _ bool) (uint8, []byte, error) {
+				if msgID == MsgGetTableReq {
+					getTableCalls++
+					if getTableCalls == 1 {
+						// Return stale tblV1 so client MUST use PrimaryAddr hint on attempt 2.
+						b, err := EncodeGetTableResp(tblV1, "addr-n1", nil)
+						return MsgGetTableResp, b, err
+					}
+					b, err := EncodeGetTableResp(tblV2, "addr-n1", nil)
+					return MsgGetTableResp, b, err
+				}
+				kvCalls++
+				req, err := DecodeKVGetReq(payload)
+				if err != nil {
+					return 0, nil, err
+				}
+				switch kvCalls {
+				case 1:
+					if addr != node1.Addr || req.Header.ShardID != sr1.ShardID || req.Header.PartitionID != row1.PartitionID || req.Header.OwnershipEpoch != row1.OwnershipEpoch {
+						t.Fatalf("attempt 1 addr=%q hdr=(shard=%d part=%d epoch=%d), want addr=%q (shard=%d part=%d epoch=%d)",
+							addr, req.Header.ShardID, req.Header.PartitionID, req.Header.OwnershipEpoch,
+							node1.Addr, sr1.ShardID, row1.PartitionID, row1.OwnershipEpoch)
+					}
+					pme := &PartitionMovedError{
+						PartitionID:    row2.PartitionID,
+						OwnerGroupID:   row2.OwnerGroupID,
+						OwnershipEpoch: row2.OwnershipEpoch,
+						PrimaryAddr:    node2.Addr,
+					}
+					b, err := EncodeKVGetResp(KVGetResp{Err: EncodeWireError(pme)})
+					return MsgKVGet, b, err
+				case 2:
+					// Stale table refresh kept tblV1, so client MUST still route to node2.Addr via PrimaryAddr hint.
+					if addr != node2.Addr {
+						t.Fatalf("attempt 2 addr=%q, want hint PrimaryAddr=%q despite stale table", addr, node2.Addr)
+					}
+					if req.Header.PartitionID != row1.PartitionID || req.Header.OwnershipEpoch != row1.OwnershipEpoch {
+						t.Fatalf("attempt 2 hdr=(part=%d epoch=%d), want stale (part=%d epoch=%d)",
+							req.Header.PartitionID, req.Header.OwnershipEpoch, row1.PartitionID, row1.OwnershipEpoch)
+					}
+					pme := &PartitionMovedError{
+						PartitionID:    row2.PartitionID,
+						OwnerGroupID:   row2.OwnerGroupID,
+						OwnershipEpoch: row2.OwnershipEpoch,
+						PrimaryAddr:    node2.Addr,
+					}
+					b, err := EncodeKVGetResp(KVGetResp{Err: EncodeWireError(pme)})
+					return MsgKVGet, b, err
+				case 3:
+					if addr != node2.Addr || req.Header.ShardID != otherShardID || req.Header.PartitionID != row2.PartitionID || req.Header.OwnershipEpoch != row2.OwnershipEpoch {
+						t.Fatalf("attempt 3 addr=%q hdr=(shard=%d part=%d epoch=%d), want addr=%q (shard=%d part=%d epoch=%d)",
+							addr, req.Header.ShardID, req.Header.PartitionID, req.Header.OwnershipEpoch,
+							node2.Addr, otherShardID, row2.PartitionID, row2.OwnershipEpoch)
+					}
+					b, err := EncodeKVGetResp(KVGetResp{
+						Meta:  kvstore.Meta{Version: 23, ValueLen: 7},
+						Value: []byte("hint-ok"),
+					})
+					return MsgKVGet, b, err
+				default:
+					t.Fatalf("unexpected KVGet attempt %d", kvCalls)
+					return 0, nil, nil
+				}
+			},
+		}
+
+		client, err := NewClient(ClientConfig{
+			Transport:    tr,
+			Seeds:        []string{"addr-n1"},
+			MaxRetries:   4,
+			RetryBackoff: time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		client.storeTableIfNewer(tblV1)
+
+		meta, val, err := client.KVGet(context.Background(), k)
+		if err != nil {
+			t.Fatalf("KVGet with PartitionMovedError PrimaryAddr hint: %v", err)
+		}
+		if kvCalls != 3 || getTableCalls < 2 {
+			t.Fatalf("expected 3 KVGet attempts and >=2 GetTable calls, got kvCalls=%d getTableCalls=%d", kvCalls, getTableCalls)
+		}
+		if meta.Version != 23 || string(val) != "hint-ok" {
+			t.Fatalf("unexpected result meta=%+v val=%q", meta, val)
 		}
 	})
 }

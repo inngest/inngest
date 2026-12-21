@@ -276,7 +276,7 @@ func (r *kvClusterTraceRecorder) readDurableEngLocked(nodeID string) (kvSpecEng,
 		for _, pr := range man.Parts {
 			h, err := db.OpenPartition(r.shardID, pr.PartID)
 			if err != nil {
-				continue
+				return kvEmptyEng(), false
 			}
 			eng, err := kvpool.NewMem(h)
 			if err != nil {
@@ -338,7 +338,7 @@ func (r *kvClusterTraceRecorder) readDurableEngLocked(nodeID string) (kvSpecEng,
 	for _, ent := range entries {
 		h, err := db.OpenPartition(r.shardID, ent.PartitionID)
 		if err != nil {
-			continue
+			return kvEmptyEng(), false
 		}
 		eng, err := kvpool.New(h)
 		if err != nil {

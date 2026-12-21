@@ -26,6 +26,19 @@ func abaAdvanceReports(ctx context.Context, tc *kvTestCluster, step time.Duratio
 	}
 }
 
+func abaWithKVKeyTable(g *KVGroup, tbl *Table, k kvstore.Key, fn func(kvTbl *kvengine.Table) error) error {
+	if tbl != nil {
+		if pr, _, ok := tbl.RouteKVKeyPartition(k); ok {
+			part := g.partition(pr.PartitionID)
+			if part == nil {
+				return fmt.Errorf("missing partition %d on kv group %d", pr.PartitionID, g.groupID)
+			}
+			return g.WithPartitionTable(part, fn)
+		}
+	}
+	return g.WithTable(fn)
+}
+
 func abaTransferAndWaitOpen(t *testing.T, ctx context.Context, tc *kvTestCluster, sid uint32, target string, wantTerm uint64) ShardRow {
 	t.Helper()
 	errCh := make(chan error, 1)
@@ -692,7 +705,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 		stageValErr := make(chan error, 1)
 		stageListErr := make(chan error, 1)
 		go func() {
-			stageValErr <- kv1.WithTable(func(kvTbl *kvengine.Table) error {
+			stageValErr <- abaWithKVKeyTable(kv1, tbl1, valKey, func(kvTbl *kvengine.Table) error {
 				_, err := kvTbl.Set(ctx, kvstore.SetReq{
 					Key:   valKey,
 					Value: []byte("term1-secret-kv-value"),
@@ -702,7 +715,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 			})
 		}()
 		go func() {
-			stageListErr <- kv1.WithTable(func(kvTbl *kvengine.Table) error {
+			stageListErr <- abaWithKVKeyTable(kv1, tbl1, listKey, func(kvTbl *kvengine.Table) error {
 				_, err := kvTbl.Push(ctx, kvstore.PushReq{
 					Key:  listKey,
 					Item: kvstore.Item{ID: "t1-item", Value: []byte("term1-secret-list-item")},
@@ -764,7 +777,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 		_ = abaTransferAndWaitOpen(t, ctx, tc, sid, p2, 2)
 		kv2 := tc.nodes[p2].KVShard(sid)
 		abaRunOp(t, ctx, tc, "commit term 2 KV value overwrite on p2", func() error {
-			return kv2.WithTable(func(kvTbl *kvengine.Table) error {
+			return abaWithKVKeyTable(kv2, tc.coord.Table(), valKey, func(kvTbl *kvengine.Table) error {
 				_, err := kvTbl.Set(ctx, kvstore.SetReq{
 					Key:   valKey,
 					Value: []byte("term2-committed-kv-value"),
@@ -774,7 +787,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 			})
 		})
 		abaRunOp(t, ctx, tc, "commit term 2 KV list push on p2", func() error {
-			return kv2.WithTable(func(kvTbl *kvengine.Table) error {
+			return abaWithKVKeyTable(kv2, tc.coord.Table(), listKey, func(kvTbl *kvengine.Table) error {
 				_, err := kvTbl.Push(ctx, kvstore.PushReq{
 					Key:  listKey,
 					Item: kvstore.Item{ID: "t2-item", Value: []byte("term2-committed-list-item")},
@@ -908,7 +921,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 
 		stageErrCh := make(chan error, 1)
 		go func() {
-			stageErrCh <- kv1.WithTable(func(kvTbl *kvengine.Table) error {
+			stageErrCh <- abaWithKVKeyTable(kv1, tbl1, dirKey, func(kvTbl *kvengine.Table) error {
 				_, err := kvTbl.Set(ctx, kvstore.SetReq{
 					Key:   dirKey,
 					Value: []byte("term1-secret-range-value"),
@@ -965,7 +978,7 @@ func TestReadTermABA_EndToEndAllReadPaths(t *testing.T) {
 		_ = abaTransferAndWaitOpen(t, ctx, tc, sid, p2, 2)
 		kv2 := tc.nodes[p2].KVShard(sid)
 		abaRunOp(t, ctx, tc, "commit term 2 KV range overwrite on p2", func() error {
-			return kv2.WithTable(func(kvTbl *kvengine.Table) error {
+			return abaWithKVKeyTable(kv2, tc.coord.Table(), dirKey, func(kvTbl *kvengine.Table) error {
 				_, err := kvTbl.Set(ctx, kvstore.SetReq{
 					Key:   dirKey,
 					Value: []byte("term2-committed-range-value"),
@@ -1085,7 +1098,7 @@ func TestReadTermABA_UnplannedFailoverPartition(t *testing.T) {
 
 	stageErrCh := make(chan error, 1)
 	go func() {
-		stageErrCh <- kv1.WithTable(func(kvTbl *kvengine.Table) error {
+		stageErrCh <- abaWithKVKeyTable(kv1, tbl1, valKey, func(kvTbl *kvengine.Table) error {
 			_, err := kvTbl.Set(ctx, kvstore.SetReq{
 				Key:   valKey,
 				Value: []byte("term1-partition-secret"),
@@ -1169,7 +1182,7 @@ func TestReadTermABA_UnplannedFailoverPartition(t *testing.T) {
 	kv2 := tc.nodes[p2].KVShard(kvSID)
 	writeDone := make(chan error, 1)
 	go func() {
-		writeDone <- kv2.WithTable(func(kvTbl *kvengine.Table) error {
+		writeDone <- abaWithKVKeyTable(kv2, tc.coord.Table(), valKey, func(kvTbl *kvengine.Table) error {
 			_, err := kvTbl.Set(ctx, kvstore.SetReq{
 				Key:   valKey,
 				Value: []byte("term2-failover-committed"),

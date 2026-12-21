@@ -17,6 +17,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -2964,7 +2965,7 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 			KeyTTL:                      24 * time.Hour,
 			ClaimTTL:                    24 * time.Hour,
 			KVUseMemEngine:              false, // Real Pebble KV engine
-			KVCacheBytes:                64 << 20,
+			KVCacheBytes:                96 << 20, // 4 KV pool DBs * 4 * 4 MiB + 2 queue DBs * 2 * 4 MiB + 8 MiB min block cache = 88 MiB
 			KVMemTableBytes:             4 << 20,
 			KVMinBlockCacheBytes:        8 << 20,
 			QueueUseMemCold:             false, // Real ODirectFIFOWheelStore on DataDir
@@ -3120,7 +3121,9 @@ func TestQueueCluster3NodeProductionMountOptionsTCP(t *testing.T) {
 			require.True(t, hasSharedCache, "node %s must allocate shared bounded *pebble.Cache", id)
 		}
 	}
-	require.Equal(t, numKVShards*rf, totalKVPebble, "all KV replicas must mount real Pebble engine")
+	// Each node hosting a KV replica lazily opens the full KV Pebble pool (DefaultKVNumDBs DBs);
+	// with numKVShards=1 and rf=2, exactly rf nodes host a KV replica.
+	require.Equal(t, numKVShards*rf*pebblepool.DefaultKVNumDBs, totalKVPebble, "each node hosting a KV replica must open the full KV Pebble pool")
 	require.Equal(t, numQueueShards*rf, totalQueuePebble, "all Queue replicas must mount real PebbleColdIndex")
 
 	seeds := make([]string, len(nodeIDs))

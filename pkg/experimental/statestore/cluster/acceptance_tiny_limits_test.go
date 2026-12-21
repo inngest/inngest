@@ -106,14 +106,14 @@ const (
 	// acceptKVKeys is the number of kv keys that the writer sets in turn.
 	acceptKVKeys  = 32
 	acceptKVLists = 8
-	// tiny KV production-shape limits: real Pebble with 1 MiB memtables,
-	// 16 MiB shared cache, 64 KiB overlay budget, and 8 KiB early persist
-	// wake threshold so KV overlay pressure and Pebble flushes/checkpoints
-	// are crossed on every seed.
+	// tiny KV production-shape limits: real Pebble pool (DefaultKVNumDBs=4) with
+	// 1 MiB memtables, 20 MiB shared cache (4*4*1 MiB memtables + 4 MiB min block
+	// cache), 64 KiB overlay budget, and 8 KiB early persist wake threshold so KV
+	// overlay pressure and Pebble flushes/checkpoints are crossed on every seed.
 	acceptKVOverlayBytes         = 64 << 10
 	acceptKVOverlayPressureBytes = 8 << 10
 	acceptKVMemTableBytes        = 1 << 20
-	acceptKVCacheBytes           = 16 << 20
+	acceptKVCacheBytes           = 20 << 20
 	acceptKVMinBlockCacheBytes   = 4 << 20
 	// acceptReplaySyncDelay is the wait of each node WAL Fdatasync of the
 	// slow replay follower while it replays its catchup WAL.
@@ -1151,7 +1151,12 @@ func (ac *acceptCluster) checkReplicas(label string, pause bool) {
 				if kvs == nil {
 					continue
 				}
-				_, got, err := kvs.Table().Get(ctx, kv.key, nil)
+				kvTbl := kvs.TableForKey(tbl, kv.key)
+				if kvTbl == nil {
+					problems = append(problems, fmt.Sprintf("node %s shard %d kv key %d: missing partition table", id, row.ShardID, i))
+					continue
+				}
+				_, got, err := kvTbl.Get(ctx, kv.key, nil)
 				found := err == nil
 				if err != nil && !errors.Is(err, kvstore.ErrNotFound) {
 					problems = append(problems, fmt.Sprintf("node %s shard %d kv key %d: %v", id, row.ShardID, i, err))
@@ -1183,12 +1188,17 @@ func (ac *acceptCluster) checkReplicas(label string, pause bool) {
 				if kvs == nil {
 					continue
 				}
-				items, err := kvs.Table().Peek(ctx, kl.key, 0, kvstore.NoMaxSeq)
+				kvTbl := kvs.TableForKey(tbl, kl.key)
+				if kvTbl == nil {
+					problems = append(problems, fmt.Sprintf("node %s shard %d kv list %d: missing partition table", id, row.ShardID, i))
+					continue
+				}
+				items, err := kvTbl.Peek(ctx, kl.key, 0, kvstore.NoMaxSeq)
 				if err != nil {
 					problems = append(problems, fmt.Sprintf("node %s shard %d kv list %d peek: %v", id, row.ShardID, i, err))
 					continue
 				}
-				st, err := kvs.Table().Stat(ctx, kl.key)
+				st, err := kvTbl.Stat(ctx, kl.key)
 				if err != nil {
 					problems = append(problems, fmt.Sprintf("node %s shard %d kv list %d stat: %v", id, row.ShardID, i, err))
 					continue
@@ -3022,8 +3032,8 @@ func runAcceptanceTinyLimits(t *testing.T, seed uint64) {
 			if kvs == nil {
 				t.Fatalf("seed %d: node %s missing mounted KVShard %d", seed, id, sid)
 			}
-			if tag := kvs.SnapshotEngineTag(); tag != "pebble/v1" {
-				t.Fatalf("seed %d: node %s KVShard %d engine tag = %q, want %q", seed, id, sid, tag, "pebble/v1")
+			if tag := kvs.SnapshotEngineTag(); tag != cluster.KVGroupPebbleSnapshotEngineTag {
+				t.Fatalf("seed %d: node %s KVShard %d engine tag = %q, want %q", seed, id, sid, tag, cluster.KVGroupPebbleSnapshotEngineTag)
 			}
 		}
 	}

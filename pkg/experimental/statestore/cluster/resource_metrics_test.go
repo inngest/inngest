@@ -13,6 +13,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
@@ -426,7 +427,8 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 		}
 	}
 	n.FlushMetrics(ctx, true)
-	checkScheduler(2, 3)
+	// 1 Idem DB + DefaultKVNumDBs (4) KV pool DBs + 1 Queue ColdIndex DB = 6.
+	checkScheduler(2, 2+int64(pebblepool.DefaultKVNumDBs))
 
 	// Grant primary leases to all mounted RF=1 replicas so writes commit immediately.
 	n.mu.RLock()
@@ -556,7 +558,7 @@ func TestMetricsPebbleCompactionAcrossKVIdemQueue(t *testing.T) {
 	require.Greater(t, st.PebbleL0Files, int64(0), "expected Node.Status().PebbleL0Files > 0")
 
 	require.Equal(t, 2, st.PebbleCompactionLimit)
-	require.Equal(t, 3, st.PebbleCompactionRegisteredDBs)
+	require.Equal(t, 2+pebblepool.DefaultKVNumDBs, st.PebbleCompactionRegisteredDBs)
 	n.FlushMetrics(ctx, false)
 	checkScheduler(0, 0)
 	for _, kind := range []string{"kv", "idem", "queue"} {

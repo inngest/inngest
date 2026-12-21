@@ -12,6 +12,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
@@ -55,8 +56,13 @@ func TestNodePebbleCompactionOptions(t *testing.T) {
 	for _, row := range rows {
 		require.NoError(t, errs[row.ShardID])
 	}
-	require.Equal(t, len(rows), n.pebbleCompactions.Stats().RegisteredDBs)
-	for _, path := range []string{"shard-1/idem", "shard-2/kv", "shard-3/queue-idx"} {
+	// 1 Idem DB + DefaultKVNumDBs (4) KV pool DBs + 1 Queue ColdIndex DB = 6.
+	require.Equal(t, 2+pebblepool.DefaultKVNumDBs, n.pebbleCompactions.Stats().RegisteredDBs)
+	paths := []string{"shard-1/idem", "shard-3/queue-idx"}
+	for i := range pebblepool.DefaultKVNumDBs {
+		paths = append(paths, fmt.Sprintf("kvpool/db-%d", i))
+	}
+	for _, path := range paths {
 		files, err := filepath.Glob(filepath.Join(dir, path, "OPTIONS-*"))
 		require.NoError(t, err)
 		require.NotEmpty(t, files, path)

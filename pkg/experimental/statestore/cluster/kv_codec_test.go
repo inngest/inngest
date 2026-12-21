@@ -1359,9 +1359,11 @@ func (codecStubKVLog) WaitCommitted(context.Context, uint64) error   { return ni
 // field so swapping any two fields in encoder and decoder fails immediately.
 func TestKVCodecGoldenWireLayout(t *testing.T) {
 	hdr := ClientHeader{
-		ShardID:      0x11223344,
-		Epoch:        0x0102030405060708,
-		TableVersion: 0x1112131415161718,
+		ShardID:        0x11223344,
+		Epoch:          0x0102030405060708,
+		TableVersion:   0x1112131415161718,
+		PartitionID:    0x1122334455667788,
+		OwnershipEpoch: 0x99aabbccddeeff01,
 	}
 	valKey := testKVKey(t, kvstore.KindValue, 0x20, "ns_v", "name_v")
 	listKey := testKVKey(t, kvstore.KindList, 0x40, "ns_l", "name_l")

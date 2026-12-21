@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
@@ -193,7 +194,9 @@ func TestReplicatorRF1DurabilityUnderWALDelay(t *testing.T) {
 		require.NotNil(t, kvs)
 
 		k := kvTestKey(t, kvstore.KindValue, "rf1-kv", "durable-key")
-		_, err = kvs.Table().Set(ctx, kvstore.SetReq{Key: k, Value: []byte("durable-val")})
+		kvTbl := kvs.TableForKey(tbl, k)
+		require.NotNil(t, kvTbl)
+		_, err = kvTbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("durable-val")})
 		require.NoError(t, err)
 
 		committed := kvs.CommittedLSN()
@@ -203,25 +206,30 @@ func TestReplicatorRF1DurabilityUnderWALDelay(t *testing.T) {
 		walFS.Crash(sim.PowerLossDropAll)
 		_ = node.Close()
 
-		// Reopen WAL + KVShard from crashed disk and verify the write survived.
+		// Reopen WAL + KVGroup from crashed disk and verify the write survived.
 		w2, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
 		require.NoError(t, err)
 		wc2 := wal.NewNodeWALCoordinator(w2, clk)
 		defer func() { _ = wc2.Close() }()
 
-		h := newKVBackendHarness(t, kvBackendMem, 8803)
-		recovered, err := OpenKVShard(KVShardConfig{
-			ShardID:        sid,
+		mp, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, nil)
+		require.NoError(t, err)
+		defer func() { _ = mp.Close() }()
+
+		recovered, err := OpenKVGroup(KVGroupConfig{
+			GroupID:        sid,
 			Clock:          clk,
 			WALCoord:       wc2,
-			Backend:        h.newBackend(t),
+			MemDB:          mp.DBForGroup(sid),
 			CommitTracking: false,
 			StartFenced:    false,
 		})
 		require.NoError(t, err)
 		defer func() { _ = recovered.Close() }()
 
-		_, gotVal, err := recovered.Table().Get(ctx, k, nil)
+		recTbl := recovered.TableForKey(tbl, k)
+		require.NotNil(t, recTbl)
+		_, gotVal, err := recTbl.Get(ctx, k, nil)
 		require.NoError(t, err)
 		require.Equal(t, []byte("durable-val"), gotVal, "RF=1 acknowledged KV write must survive power-loss crash")
 	})

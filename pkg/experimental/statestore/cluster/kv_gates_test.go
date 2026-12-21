@@ -1932,7 +1932,7 @@ func runGateKVChaosFailoverCatchupLinearizability(t *testing.T, cfg kvChaosGateC
 					require.True(t, ok)
 					pKV := sc.node(sr.Primary).KVShard(sid)
 					require.NotNil(t, pKV)
-					require.Equal(t, KVPebbleSnapshotEngineTag, pKV.SnapshotEngineTag(), "expected real Pebble backend on shard %d", sid)
+					require.Equal(t, KVGroupPebbleSnapshotEngineTag, pKV.SnapshotEngineTag(), "expected real Pebble backend on shard %d", sid)
 				}
 			}
 
@@ -3114,9 +3114,7 @@ func readKVGroupDurableMemSpecEng(t *testing.T, kvFS *sim.SimFS, groupID uint32,
 	res := kvSpecEng{Marker: int(man.SnapLSN)}
 	for _, pr := range man.Parts {
 		h, err := db.OpenPartition(groupID, pr.PartID)
-		if err != nil {
-			continue
-		}
+		require.NoError(t, err)
 		eng, err := kvpool.NewMem(h)
 		require.NoError(t, err)
 		st := readKVSpecEng(t, eng, trackedKey, baseMS)
@@ -3287,7 +3285,7 @@ func TestGateKVClusterEverystateConform(t *testing.T) {
 		kvClusterWaitUntil(t, 5*time.Second, fmt.Sprintf("node %s engine applied == %d", nodeID, wantLSN), func() bool {
 			simClk.Advance(2 * time.Millisecond)
 			kv := n.KVShard(sid)
-			return kv != nil && kv.EngineAppliedLSN() == wantLSN && !kv.HasPendingApply() && kv.Table().OverlayBytes() == 0
+			return kv != nil && kv.EngineAppliedLSN() == wantLSN && !kv.HasPendingApply() && kv.OverlayBytes() == 0
 		})
 	}
 
@@ -3305,14 +3303,16 @@ func TestGateKVClusterEverystateConform(t *testing.T) {
 	persistAndDrain(origFollower, 1)
 	observeBoth(1)
 
-	// LSN 2: Client.KVSet(trackedKey) -> Put(ver=2, val=2, exp=2).
+	// LSN 2: Client.KVSet(trackedKey) -> Put(ver=1, val=2, exp=2).
+	// Per-partition PartitionSeq starts at 1 in KVGroup (term barrier at LSN 1
+	// does not advance PartitionSeq).
 	m2, err := sc.client.KVSet(ctx, kvstore.SetReq{
 		Key:         trackedKey,
 		Value:       kvEncodeVal(2, ""),
 		ExpiresAtMS: baseMS + kvEncodeTTL(2).Milliseconds(),
 	})
 	require.NoError(t, err)
-	require.Equal(t, uint64(2), m2.Version)
+	require.Equal(t, uint64(1), m2.Version)
 	waitReplicaSynced(origFollower, 2)
 	observeBoth(2)
 
@@ -3354,14 +3354,22 @@ func TestGateKVClusterEverystateConform(t *testing.T) {
 	waitReplicaSynced(origFollower, 5)
 	observeBoth(5)
 
-	// LSN 6: Client.KVSet(trackedKey) recreate -> Put(ver=6, val=6, exp=6).
+	// LSN 6: Client.KVSet(trackedKey) recreate -> Put(val=6, exp=6).
+	// Version equals the partition's next PartitionSeq (4 if listKey is in a
+	// sibling partition, 5 if listKey shares trackedKey's partition).
 	m6, err := sc.client.KVSet(ctx, kvstore.SetReq{
 		Key:         trackedKey,
 		Value:       kvEncodeVal(6, ""),
 		ExpiresAtMS: baseMS + kvEncodeTTL(6).Milliseconds(),
 	})
 	require.NoError(t, err)
-	require.Equal(t, uint64(6), m6.Version)
+	wantM6Ver := uint64(4)
+	if prTracked, _, okT := tbl.RouteKVKeyPartition(trackedKey); okT {
+		if prList, _, okL := tbl.RouteKVKeyPartition(listKey); okL && prTracked.PartitionID == prList.PartitionID {
+			wantM6Ver = 5
+		}
+	}
+	require.Equal(t, wantM6Ver, m6.Version)
 	waitReplicaSynced(origFollower, 6)
 	observeBoth(6)
 

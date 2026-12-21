@@ -1617,7 +1617,11 @@ func (w *kvGateWorkload) WriteDirectPrimary(ctx context.Context, primaryNode *cl
 	name := fmt.Sprintf("k-direct-%d-%d", w.seed, seq)
 	k := w.makeKVKey(name)
 	val := gateDeterministicPayload(w.seed, seq, 128)
-	_, err := primaryNode.KVShard(shardID).Table().Set(ctx, kvstore.SetReq{
+	kvTbl := primaryNode.KVGroup(shardID).TableForKey(w.gc.coord.Table(), k)
+	if kvTbl == nil {
+		return name, fmt.Errorf("kv shard %d missing partition table for key %s", shardID, name)
+	}
+	_, err := kvTbl.Set(ctx, kvstore.SetReq{
 		Key:   k,
 		Value: val,
 		TTL:   24 * time.Hour,
@@ -1660,8 +1664,12 @@ func (w *kvGateWorkload) ReadReplica(ctx context.Context, n *cluster.Node, shard
 	// timeout (e.g. from a leaked uncommitted overlay) as successful absence.
 	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	kvTbl := n.KVGroup(shardID).TableForKey(w.gc.coord.Table(), k)
+	if kvTbl == nil {
+		return gateReadResult{}, fmt.Errorf("kv shard %d missing partition table for key %s", shardID, key)
+	}
 	if kind == kvstore.KindList {
-		items, err := n.KVShard(shardID).Table().Peek(readCtx, k, 256, kvstore.NoMaxSeq)
+		items, err := kvTbl.Peek(readCtx, k, 256, kvstore.NoMaxSeq)
 		if err != nil {
 			return gateReadResult{}, err
 		}
@@ -1670,7 +1678,7 @@ func (w *kvGateWorkload) ReadReplica(ctx context.Context, n *cluster.Node, shard
 		}
 		return gateReadResult{Present: true, Payload: items[0].Value}, nil
 	}
-	_, val, err := n.KVShard(shardID).Table().Get(readCtx, k, nil)
+	_, val, err := kvTbl.Get(readCtx, k, nil)
 	if errors.Is(err, kvstore.ErrNotFound) {
 		return gateReadResult{Present: false}, nil
 	}
@@ -1854,25 +1862,31 @@ func (w *kvGateWorkload) VerifyReplicaParity(t *testing.T, ctx context.Context, 
 		w.mu.Unlock()
 		sr, ok := tbl.RouteKVKey(ent.key)
 		require.True(t, ok, "%s: RouteKV(%s)", stage, name)
+		pTbl := w.gc.nodes[sr.Primary].KVGroup(sr.ShardID).TableForKey(tbl, ent.key)
+		require.NotNil(t, pTbl, "%s: primary partition table missing(%s)", stage, name)
 		if ent.kind == kvstore.KindList {
-			pItems, pErr := w.gc.nodes[sr.Primary].KVShard(sr.ShardID).Table().Peek(ctx, ent.key, 0, kvstore.NoMaxSeq)
+			pItems, pErr := pTbl.Peek(ctx, ent.key, 0, kvstore.NoMaxSeq)
 			require.NoError(t, pErr, "%s: parity KVListPeek primary(%s)", stage, name)
 			for _, peer := range sr.InSync {
 				if peer == sr.Primary {
 					continue
 				}
-				fItems, fErr := w.gc.nodes[peer].KVShard(sr.ShardID).Table().Peek(ctx, ent.key, 0, kvstore.NoMaxSeq)
+				fTbl := w.gc.nodes[peer].KVGroup(sr.ShardID).TableForKey(tbl, ent.key)
+				require.NotNil(t, fTbl, "%s: peer %s partition table missing(%s)", stage, peer, name)
+				fItems, fErr := fTbl.Peek(ctx, ent.key, 0, kvstore.NoMaxSeq)
 				require.NoError(t, fErr, "%s: parity KVListPeek(%s) peer=%s", stage, name, peer)
 				require.Equal(t, pItems, fItems, "%s: parity KV list items(%s) peer=%s", stage, name, peer)
 			}
 			continue
 		}
-		pMeta, pVal, pErr := w.gc.nodes[sr.Primary].KVShard(sr.ShardID).Table().Get(ctx, ent.key, nil)
+		pMeta, pVal, pErr := pTbl.Get(ctx, ent.key, nil)
 		for _, peer := range sr.InSync {
 			if peer == sr.Primary {
 				continue
 			}
-			fMeta, fVal, fErr := w.gc.nodes[peer].KVShard(sr.ShardID).Table().Get(ctx, ent.key, nil)
+			fTbl := w.gc.nodes[peer].KVGroup(sr.ShardID).TableForKey(tbl, ent.key)
+			require.NotNil(t, fTbl, "%s: peer %s partition table missing(%s)", stage, peer, name)
+			fMeta, fVal, fErr := fTbl.Get(ctx, ent.key, nil)
 			if errors.Is(pErr, kvstore.ErrNotFound) {
 				require.ErrorIs(t, fErr, kvstore.ErrNotFound, "%s: parity KVGet(%s) peer=%s", stage, name, peer)
 				continue
@@ -1978,7 +1992,7 @@ func (w *kvGateWorkload) ExerciseTinyLimits(t *testing.T, ctx context.Context, r
 	// Verify overlay dropped to 0 and subsequent write succeeds cleanly.
 	sid := w.gc.coord.Table().KVShardIDs[0]
 	sr, _ := w.gc.coord.Table().Shard(sid)
-	require.Zero(t, w.gc.nodes[sr.Primary].KVShard(sid).Table().OverlayBytes(), "kv overlay must drain to 0 after persist+apply")
+	require.Zero(t, w.gc.nodes[sr.Primary].KVGroup(sid).OverlayBytes(), "kv overlay must drain to 0 after persist+apply")
 
 	seq++
 	var afterKey string
@@ -2129,8 +2143,10 @@ func (w *kvGateWorkload) VerifyLinearizabilityQuiescence(t *testing.T, ctx conte
 		sr, ok := tbl.RouteKVKey(o.key)
 		require.True(t, ok)
 		for _, nid := range sr.InSync {
+			kvTbl := w.gc.nodes[nid].KVGroup(sr.ShardID).TableForKey(tbl, o.key)
+			require.NotNil(t, kvTbl, "kv %s node %s partition table missing", name, nid)
 			if o.kind == kvstore.KindList {
-				items, err := w.gc.nodes[nid].KVShard(sr.ShardID).Table().Peek(ctx, o.key, 0, kvstore.NoMaxSeq)
+				items, err := kvTbl.Peek(ctx, o.key, 0, kvstore.NoMaxSeq)
 				require.NoError(t, err, "kv list %s node %s Peek", name, nid)
 				require.Len(t, items, len(o.listOrder), "kv list %s node %s count", name, nid)
 				for i, it := range items {
@@ -2140,7 +2156,7 @@ func (w *kvGateWorkload) VerifyLinearizabilityQuiescence(t *testing.T, ctx conte
 				}
 				continue
 			}
-			meta, val, err := w.gc.nodes[nid].KVShard(sr.ShardID).Table().Get(ctx, o.key, nil)
+			meta, val, err := kvTbl.Get(ctx, o.key, nil)
 			if !o.present {
 				require.ErrorIs(t, err, kvstore.ErrNotFound, "kv %s node %s expected absent", name, nid)
 			} else {
