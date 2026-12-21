@@ -1,0 +1,2954 @@
+package cluster
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/outbox"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
+	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
+	"github.com/stretchr/testify/require"
+)
+
+// -----------------------------------------------------------------------------
+// Test harnesses
+// -----------------------------------------------------------------------------
+
+// spyColdLogFile wraps a sys.File and counts Pread calls on sealed segment files.
+type spyColdLogFile struct {
+	sys.File
+	isSeg   bool
+	counter *atomic.Uint64
+}
+
+func (f *spyColdLogFile) Pread(p []byte, off int64) (int, error) {
+	if f.isSeg && f.counter != nil {
+		f.counter.Add(1)
+	}
+	return f.File.Pread(p, off)
+}
+
+// spyColdLogFS wraps *sim.SimFS to count Pread calls on seg-*.dat files
+// independently of QueueGroup internal metrics.
+type spyColdLogFS struct {
+	inner     *sim.SimFS
+	segPreads *atomic.Uint64
+}
+
+func (s *spyColdLogFS) Open(name string) (sys.File, error) {
+	f, err := s.inner.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	isSeg := strings.HasPrefix(name, "seg-") && strings.HasSuffix(name, ".dat")
+	return &spyColdLogFile{File: f, isSeg: isSeg, counter: s.segPreads}, nil
+}
+
+func (s *spyColdLogFS) Remove(name string) error     { return s.inner.Remove(name) }
+func (s *spyColdLogFS) Rename(old, new string) error { return s.inner.Rename(old, new) }
+func (s *spyColdLogFS) List() ([]string, error)      { return s.inner.List() }
+func (s *spyColdLogFS) SyncDir() error               { return s.inner.SyncDir() }
+
+type testQGroupBacking struct {
+	walFS            sys.FileStore
+	metaFS           sys.FileStore
+	pebbleFS         vfs.FS
+	coldFSMap        map[partition.PartitionID]sys.FileStore
+	coldFSMu         sync.Mutex
+	seed             uint64
+	requireAlignedIO bool
+	segPreads        atomic.Uint64
+}
+
+func newTestQGroupBacking(seed uint64) *testQGroupBacking {
+	return &testQGroupBacking{
+		walFS:     sim.NewSimFS(sim.NewRand(seed + 1)),
+		metaFS:    sim.NewSimFS(sim.NewRand(seed + 2)),
+		pebbleFS:  vfs.NewMem(),
+		coldFSMap: make(map[partition.PartitionID]sys.FileStore),
+		seed:      seed,
+	}
+}
+
+func (b *testQGroupBacking) coldFSFor(partID partition.PartitionID) (sys.FileStore, error) {
+	b.coldFSMu.Lock()
+	defer b.coldFSMu.Unlock()
+	if fs, ok := b.coldFSMap[partID]; ok {
+		return fs, nil
+	}
+	inner := sim.NewSimFS(sim.NewRand(b.seed + 100 + uint64(partID)*17))
+	if b.requireAlignedIO {
+		inner.SetRequireAlignedIO(coldlog.PageSize)
+	}
+	fs := &spyColdLogFS{inner: inner, segPreads: &b.segPreads}
+	b.coldFSMap[partID] = fs
+	return fs, nil
+}
+
+type testQGroupNode struct {
+	nodeID  string
+	groupID uint32
+	backing *testQGroupBacking
+	wal     *wal.WAL
+	wc      *wal.NodeWALCoordinator
+	pool    *pebblepool.Pool
+	memPool *pebblepool.MemPool
+	group   *QueueGroup
+	fol     *Follower
+}
+
+type testQGroupOpts struct {
+	usePebble          bool
+	deferEngineApply   bool
+	commitTracking     bool
+	startFenced        bool
+	requireAlignedIO   bool
+	initialRole        queuev2.Role
+	coldLogSegmentSize uint64
+	directColdLeadMS   int64
+	hotHeadMaxItems    int
+	readyHub           *queueengine.ReadyHub
+}
+
+func openTestQGroupNode(
+	t *testing.T,
+	groupID uint32,
+	nodeID string,
+	clk sys.Clock,
+	backing *testQGroupBacking,
+	opts testQGroupOpts,
+) *testQGroupNode {
+	t.Helper()
+	if backing == nil {
+		backing = newTestQGroupBacking(uint64(groupID)*1000 + uint64(len(nodeID))*37 + 7)
+	}
+	w, err := wal.Open(backing.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	wc := wal.NewNodeWALCoordinator(w, clk)
+
+	readPool, err := coldlog.NewReadBufferPool(coldlog.ReadBufferPoolConfig{MaxNodeBytes: 4 << 20})
+	require.NoError(t, err)
+	cfg := QueueGroupConfig{
+		GroupID:            groupID,
+		NodeID:             nodeID,
+		Clock:              clk,
+		WALCoord:           wc,
+		WAL:                w,
+		MetaFS:             backing.metaFS,
+		ColdLogFSFactory:   backing.coldFSFor,
+		ColdLogSegmentSize: opts.coldLogSegmentSize,
+		DirectColdLeadMS:   opts.directColdLeadMS,
+		HotHeadMaxItems:    opts.hotHeadMaxItems,
+		DeferEngineApply:   opts.deferEngineApply,
+		CommitTracking:     opts.commitTracking,
+		StartFenced:        opts.startFenced,
+		InitialRole:        opts.initialRole,
+		ReadyHub:           opts.readyHub,
+		ArenaBudget:        queuev2.NewElasticArenaBudget(queuev2.ArenaBudgetConfig{TotalBytes: 64 << 20}),
+		ReadBufferPool:     readPool,
+	}
+
+	var (
+		pool    *pebblepool.Pool
+		memPool *pebblepool.MemPool
+	)
+	if opts.usePebble {
+		pool, err = pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           fmt.Sprintf("qpool-%s-%d", nodeID, groupID),
+			FS:            backing.pebbleFS,
+			Class:         pebblepool.ClassQueue,
+			NumDBs:        1,
+			MemTableBytes: 1 << 20,
+			Clock:         clk,
+		})
+		require.NoError(t, err)
+		cfg.PebbleDB = pool.DBForGroup(groupID)
+		cfg.PebbleFS = backing.pebbleFS
+		cfg.SnapshotDir = fmt.Sprintf("shard-%d/queue", groupID)
+	} else {
+		memPool, err = pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+		require.NoError(t, err)
+		cfg.MemDB = memPool.DBForGroup(groupID)
+	}
+
+	g, err := OpenQueueGroup(cfg)
+	require.NoError(t, err)
+
+	return &testQGroupNode{
+		nodeID:  nodeID,
+		groupID: groupID,
+		backing: backing,
+		wal:     w,
+		wc:      wc,
+		pool:    pool,
+		memPool: memPool,
+		group:   g,
+	}
+}
+
+func (n *testQGroupNode) close() {
+	if n == nil {
+		return
+	}
+	if n.group != nil {
+		_ = n.group.Close()
+		n.group = nil
+	}
+	if n.wc != nil {
+		_ = n.wc.Close()
+		n.wc = nil
+	}
+	if n.wal != nil {
+		_ = n.wal.Close()
+		n.wal = nil
+	}
+	if n.pool != nil {
+		_ = n.pool.Close()
+		n.pool = nil
+	}
+	if n.memPool != nil {
+		_ = n.memPool.Close()
+		n.memPool = nil
+	}
+}
+
+type testRF3QueueGroup struct {
+	t       *testing.T
+	groupID uint32
+	clk     sys.Clock
+	mt      *MemTransport
+	nodes   []*testQGroupNode
+	primary int
+	term    uint64
+	rep     *Replicator
+	tail    *Tail
+
+	gateMu sync.Mutex
+	gateCh chan struct{}
+}
+
+func newTestRF3QueueGroup(
+	t *testing.T,
+	groupID uint32,
+	clk sys.Clock,
+	opts testQGroupOpts,
+	seedBase uint64,
+) *testRF3QueueGroup {
+	t.Helper()
+	mt := NewMemTransport(clk)
+	nodes := make([]*testQGroupNode, 3)
+	for i := range 3 {
+		nid := fmt.Sprintf("g%d-n%d", groupID, i+1)
+		nOpts := opts
+		nOpts.commitTracking = true
+		nOpts.startFenced = true
+		if i == 0 {
+			nOpts.initialRole = queuev2.RolePrimary
+		} else {
+			nOpts.initialRole = queuev2.RoleFollower
+		}
+		backing := newTestQGroupBacking(seedBase + uint64(i)*100)
+		backing.requireAlignedIO = opts.requireAlignedIO
+		nodes[i] = openTestQGroupNode(t, groupID, nid, clk, backing, nOpts)
+	}
+
+	gate := make(chan struct{})
+	close(gate)
+	rf3 := &testRF3QueueGroup{
+		t:       t,
+		groupID: groupID,
+		clk:     clk,
+		mt:      mt,
+		nodes:   nodes,
+		primary: 0,
+		term:    1,
+		gateCh:  gate,
+	}
+	rf3.startTerm(0, 1)
+	t.Cleanup(rf3.close)
+	return rf3
+}
+
+func (r *testRF3QueueGroup) pauseRepl() {
+	r.gateMu.Lock()
+	select {
+	case <-r.gateCh:
+		r.gateCh = make(chan struct{})
+	default:
+	}
+	r.gateMu.Unlock()
+}
+
+func (r *testRF3QueueGroup) resumeRepl() {
+	r.gateMu.Lock()
+	select {
+	case <-r.gateCh:
+	default:
+		close(r.gateCh)
+	}
+	r.gateMu.Unlock()
+}
+
+func (r *testRF3QueueGroup) startTerm(primaryIdx int, term uint64) {
+	r.t.Helper()
+	if r.rep != nil {
+		r.rep.Stop()
+		r.rep = nil
+	}
+	r.primary = primaryIdx
+	r.term = term
+
+	replicas := make([]string, len(r.nodes))
+	for i, n := range r.nodes {
+		replicas[i] = n.nodeID
+	}
+
+	pri := r.nodes[primaryIdx]
+	for i, n := range r.nodes {
+		if i == primaryIdx {
+			n.group.SetReplicationHook(nil)
+			n.group.SetReadCommitWaiter(nil)
+			continue
+		}
+		n.group.SetReplicationHook(nil)
+		n.group.SetReadCommitWaiter(nil)
+		n.group.OnSteppedDown()
+		// Mirror Replica: unfence follower with its own durable walTerm so WALState
+		// preserves the term of already-durable records, and inform Follower of the
+		// new membership (epoch, term).
+		walTerm, _, _, _ := n.group.WALState()
+		if n.group.IsFenced() {
+			n.group.UnfenceFollower(walTerm)
+		}
+		if n.fol == nil {
+			fol := NewFollower(n.group.ShardID(), n.group, r.clk)
+			fol.SetWAL(n.wal)
+			n.fol = fol
+		} else {
+			n.fol.SyncFromStore()
+		}
+		n.fol.UpdateMembership(term, term)
+		node := n
+		r.mt.Register(node.nodeID+":9000", func(reqCtx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+			r.gateMu.Lock()
+			ch := r.gateCh
+			r.gateMu.Unlock()
+			select {
+			case <-ch:
+			case <-reqCtx.Done():
+				return 0, nil, reqCtx.Err()
+			}
+			if msgID != MsgReplBatch {
+				return 0, nil, fmt.Errorf("unexpected msg %d", msgID)
+			}
+			batch, err := DecodeReplBatch(payload)
+			if err != nil {
+				return 0, nil, err
+			}
+			ack := node.fol.HandleBatch(batch)
+			return MsgReplAck, EncodeReplAck(ack), nil
+		})
+	}
+
+	// Promote primary and append term barrier.
+	_, preBarrierLSN, _, _ := pri.group.WALState()
+	pri.group.Unfence(term)
+	pri.group.OnBecamePrimary()
+	bLSN, err := pri.group.AppendTermBarrier(term)
+	require.NoError(r.t, err)
+
+	tail := NewTail(4<<20, 4096)
+	_, _, stagedLSN, _ := pri.group.WALState()
+	if stagedLSN > 0 {
+		err = pri.wal.ReplayShardRange(pri.group.ShardID(), 1, stagedLSN, func(rec wal.Record) error {
+			tail.Append(rec)
+			return nil
+		})
+		require.NoError(r.t, err)
+	}
+	r.tail = tail
+
+	rep := NewReplicator(ReplicatorConfig{
+		ShardID:     pri.group.ShardID(),
+		NodeID:      pri.nodeID,
+		Epoch:       term,
+		Term:        term,
+		BaseLSN:     preBarrierLSN,
+		BarrierLSN:  bLSN,
+		Replicas:    replicas,
+		InSync:      replicas,
+		Clock:       r.clk,
+		Transport:   r.mt.Client(pri.nodeID + ":9000"),
+		Tail:        tail,
+		WAL:         pri.wal,
+		ResolveAddr: func(id string) string { return id + ":9000" },
+		AckTimeout:  5 * time.Second,
+		OnCommitted: func(lsn uint64) {
+			pri.group.SetCommittedLSN(lsn)
+		},
+	})
+	rep.SetHeadLSN(bLSN)
+	pri.group.SetReplicationHook(rep)
+	pri.group.SetReadCommitWaiter(rep.WaitCommitted)
+	r.rep = rep
+
+	// Wait for term barrier to quorum-commit and replicate to all followers.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(r.t, rep.WaitCommitted(ctx, bLSN))
+	r.waitFollowersCaughtUp(ctx, bLSN)
+}
+
+func (r *testRF3QueueGroup) primaryNode() *testQGroupNode {
+	return r.nodes[r.primary]
+}
+
+func (r *testRF3QueueGroup) followerNodes() []*testQGroupNode {
+	out := make([]*testQGroupNode, 0, len(r.nodes)-1)
+	for i, n := range r.nodes {
+		if i != r.primary {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (r *testRF3QueueGroup) waitFollowersCaughtUp(ctx context.Context, targetLSN uint64) {
+	r.t.Helper()
+	require.Eventually(r.t, func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		for _, f := range r.followerNodes() {
+			if f.group.DurableLSN() < targetLSN || f.group.CommittedLSN() < targetLSN {
+				return false
+			}
+			_ = f.group.FlushPendingReplicatedContext(ctx)
+			if f.group.EngineAppliedLSN() < targetLSN {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 10*time.Millisecond, "followers did not catch up to LSN %d", targetLSN)
+}
+
+func (r *testRF3QueueGroup) flushAll(ctx context.Context) {
+	r.t.Helper()
+	pri := r.primaryNode()
+	commitLSN := pri.group.CommittedLSN()
+	if commitLSN > 0 {
+		require.NoError(r.t, pri.wal.PersistCommittedLSN(pri.group.ShardID(), commitLSN))
+		pri.group.OnCommitPersisted(commitLSN)
+		require.NoError(r.t, pri.group.FlushPendingReplicatedContext(ctx))
+		r.waitFollowersCaughtUp(ctx, commitLSN)
+	}
+}
+
+func (r *testRF3QueueGroup) failoverTo(newPrimaryIdx int) {
+	r.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r.flushAll(ctx)
+
+	oldPri := r.primaryNode()
+	if r.rep != nil {
+		r.rep.Stop()
+		r.rep = nil
+	}
+	oldPri.group.SetReplicationHook(nil)
+	oldPri.group.SetReadCommitWaiter(nil)
+	_, _, _, err := oldPri.group.Fence()
+	require.NoError(r.t, err)
+	oldPri.group.OnSteppedDown()
+
+	newPri := r.nodes[newPrimaryIdx]
+	_, _, _, err = newPri.group.Fence()
+	require.NoError(r.t, err)
+	r.startTerm(newPrimaryIdx, r.term+1)
+}
+
+func (r *testRF3QueueGroup) syncTable(tbl *Table) {
+	r.t.Helper()
+	for _, n := range r.nodes {
+		require.NoError(r.t, n.group.SyncPartitionsFromTable(tbl))
+	}
+}
+
+func (r *testRF3QueueGroup) markCPActivated(partID partition.PartitionID, epoch partition.OwnershipEpoch) {
+	for _, n := range r.nodes {
+		n.group.MarkCPActivated(partID, epoch)
+	}
+}
+
+func (r *testRF3QueueGroup) close() {
+	r.resumeRepl()
+	if r.rep != nil {
+		r.rep.Stop()
+		r.rep = nil
+	}
+	for _, n := range r.nodes {
+		n.close()
+	}
+}
+
+func makeQueueGroupTestTable(groupID uint32, primaryID string, replicas []string, parts map[partition.PartitionID]partition.OwnershipEpoch, activated bool) *Table {
+	tbl := NewTable()
+	tbl.Version = 1
+	tbl.RF = len(replicas)
+	tbl.Shards[groupID] = ShardRow{
+		ShardID:          groupID,
+		Kind:             ShardKindQueue,
+		Primary:          primaryID,
+		Replicas:         replicas,
+		InSync:           replicas,
+		Term:             1,
+		MinCommittedTerm: 1,
+		Epoch:            1,
+	}
+	tbl.QueueShardIDs = []uint32{groupID}
+	tbl.Partitions = make(map[partition.PartitionID]PartitionRow, len(parts))
+	for pid, ep := range parts {
+		tbl.Partitions[pid] = PartitionRow{
+			PartitionID:    pid,
+			Kind:           ShardKindQueue,
+			OwnerGroupID:   groupID,
+			OwnershipEpoch: ep,
+			OwnerActivated: activated,
+		}
+	}
+	return tbl
+}
+
+func makeTestPtr(tenantByte byte, scopeByte byte) stqueue.PointerKey {
+	var p stqueue.PointerKey
+	p.Scope.L1[0] = tenantByte
+	p.Scope.L2[0] = scopeByte
+	p.BucketVer = 1
+	p.BucketID = uint64(tenantByte)<<8 | uint64(scopeByte)
+	p.KeyHash = uint64(tenantByte)*31 + uint64(scopeByte)
+	return p
+}
+
+func makeTestGroup(b byte) [16]byte {
+	var g [16]byte
+	g[0] = b
+	g[15] = 0xAA
+	return g
+}
+
+func makeTestEnqueueReq(ptr stqueue.PointerKey, id string, atMS int64, payload []byte) stqueue.EnqueueReq {
+	return stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte(id),
+		GroupID: makeTestGroup(ptr.Scope.L1[0]),
+		AtMS:    atMS,
+		Payload: payload,
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Test 1: Multi-partition RF3 Replication & Zero Follower Cold Hydration
+// -----------------------------------------------------------------------------
+
+func TestQueueGroupRF3ReplicationAndZeroFollowerHydration(t *testing.T) {
+	for _, usePebble := range []bool{false, true} {
+		name := "mem"
+		if usePebble {
+			name = "pebble"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+			hub := queueengine.NewReadyHub(clk, 16, 1024)
+
+			rf3 := newTestRF3QueueGroup(t, 100, clk, testQGroupOpts{
+				usePebble:        usePebble,
+				directColdLeadMS: 60_000,
+				hotHeadMaxItems:  4,
+				readyHub:         hub,
+			}, 1000)
+
+			const (
+				part1 partition.PartitionID    = 1
+				part2 partition.PartitionID    = 2
+				ep1   partition.OwnershipEpoch = 1
+			)
+
+			// Initialize both partitions via replicated control ops and activate in CP table.
+			pri := rf3.primaryNode().group
+			for _, pid := range []partition.PartitionID{part1, part2} {
+				require.NoError(t, pri.InitPartition(ctx, pid, ep1))
+			}
+			rf3.markCPActivated(part1, ep1)
+			rf3.markCPActivated(part2, ep1)
+			rf3.flushAll(ctx)
+
+			ptr1 := makeTestPtr(1, 1)
+			ptr2 := makeTestPtr(2, 1)
+			nowMS := clk.NowMS()
+			farFutureMS := nowMS + 5*60_000 // > 60s direct-to-cold threshold
+
+			// Enqueue hot items + far-future direct-to-cold items on both partitions.
+			hotPayload1 := []byte("part1-hot-payload-1")
+			hotPayload2 := []byte("part1-hot-payload-2")
+			hotPayload3 := []byte("part1-hot-payload-3")
+			coldPayload1 := bytes.Repeat([]byte("COLD-P1-A-"), 64)
+			coldPayload2 := bytes.Repeat([]byte("COLD-P1-B-"), 64)
+			p2ColdPayload := bytes.Repeat([]byte("COLD-P2-X-"), 64)
+
+			r1, err := pri.Enqueue(ctx, part1, ep1, makeTestEnqueueReq(ptr1, "p1-hot-1", nowMS-3, hotPayload1))
+			require.NoError(t, err)
+			r2, err := pri.Enqueue(ctx, part1, ep1, makeTestEnqueueReq(ptr1, "p1-hot-2", nowMS-2, hotPayload2))
+			require.NoError(t, err)
+			r3, err := pri.Enqueue(ctx, part1, ep1, makeTestEnqueueReq(ptr1, "p1-hot-3", nowMS-1, hotPayload3))
+			require.NoError(t, err)
+			require.NotEqual(t, r1.ItemKey, r2.ItemKey)
+
+			batchResps, err := pri.EnqueueBatch(ctx, part1, ep1, []stqueue.EnqueueReq{
+				makeTestEnqueueReq(ptr1, "p1-cold-1", farFutureMS, coldPayload1),
+				makeTestEnqueueReq(ptr1, "p1-cold-2", farFutureMS+10, coldPayload2),
+			})
+			require.NoError(t, err)
+			require.Len(t, batchResps, 2)
+
+			p2Hot, err := pri.Enqueue(ctx, part2, ep1, makeTestEnqueueReq(ptr2, "p2-hot-1", nowMS, []byte("part2-hot-1")))
+			require.NoError(t, err)
+			p2Cold, err := pri.Enqueue(ctx, part2, ep1, makeTestEnqueueReq(ptr2, "p2-cold-1", farFutureMS, p2ColdPayload))
+			require.NoError(t, err)
+			require.NotZero(t, p2Hot.Seq)
+			require.NotZero(t, p2Cold.Seq)
+
+			// Exercise provisional claim -> confirm -> extend -> requeue -> ack -> commit-lease -> cancel.
+			provClaim, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+				Pointer:     ptr1,
+				MaxItems:    1,
+				LeaseTTLMS:  30_000,
+				Provisional: true,
+				ClientID:    "worker-1",
+			})
+			require.NoError(t, err)
+			require.Len(t, provClaim.Items, 1)
+			require.True(t, provClaim.Items[0].Provisional)
+			require.Equal(t, hotPayload1, provClaim.Items[0].Payload)
+
+			confResp, err := pri.ConfirmLease(ctx, part1, ep1, queuev2.ConfirmLeaseReq{
+				ItemKey:    provClaim.Items[0].ItemKey,
+				Token:      provClaim.Items[0].Token,
+				LeaseTTLMS: 30_000,
+				ClientID:   "worker-1",
+			})
+			require.NoError(t, err)
+
+			require.NoError(t, pri.ExtendLease(ctx, part1, ep1, queuev2.ExtendLeaseReq{
+				ItemKey:       provClaim.Items[0].ItemKey,
+				Token:         confResp.Token,
+				NewLeaseTTLMS: 60_000,
+				ClientID:      "worker-1",
+			}))
+
+			require.NoError(t, pri.Requeue(ctx, part1, ep1, queuev2.RequeueReq{
+				ItemKey:  provClaim.Items[0].ItemKey,
+				Token:    confResp.Token,
+				NewAtMS:  nowMS + 100,
+				ClientID: "worker-1",
+			}))
+
+			// Claim p1-hot-2 with confirmed lease and CommitLease (ack + enqueue follow-up).
+			claim2, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+				Pointer:    ptr1,
+				MaxItems:   1,
+				LeaseTTLMS: 30_000,
+				ClientID:   "worker-2",
+			})
+			require.NoError(t, err)
+			require.Len(t, claim2.Items, 1)
+			require.Equal(t, r2.ItemKey, claim2.Items[0].ItemKey)
+
+			followUpPayload := []byte("commit-lease-followup")
+			followResps, err := pri.CommitLease(ctx, part1, ep1, queuev2.CommitLeaseReq{
+				Ack: queuev2.AckLeaseReq{
+					ItemKey:  claim2.Items[0].ItemKey,
+					Token:    claim2.Items[0].Token,
+					ClientID: "worker-2",
+				},
+				Next: []stqueue.EnqueueReq{
+					makeTestEnqueueReq(ptr1, "p1-followup", nowMS+200, followUpPayload),
+				},
+			})
+			require.NoError(t, err)
+			require.Len(t, followResps, 1)
+
+			// Cancel p1-hot-3.
+			require.NoError(t, pri.CancelItem(ctx, part1, ep1, stqueue.CancelItemReq{
+				Pointer:    ptr1,
+				ItemIDHash: r3.ItemKey,
+			}))
+
+			// Seal cold segments on disk and exercise ConfirmLease, ExtendLease,
+			// Requeue, CommitLease, and CancelItem on sealed cold items on part2.
+			ptrColdOps := makeTestPtr(2, 9)
+			coldOpsBatch, err := pri.EnqueueBatch(ctx, part2, ep1, []stqueue.EnqueueReq{
+				makeTestEnqueueReq(ptrColdOps, "cold-op-1", farFutureMS+50, bytes.Repeat([]byte("CO1-"), 128)),
+				makeTestEnqueueReq(ptrColdOps, "cold-op-2", farFutureMS+51, bytes.Repeat([]byte("CO2-"), 128)),
+				makeTestEnqueueReq(ptrColdOps, "cold-op-cancel", farFutureMS+52, bytes.Repeat([]byte("COC-"), 128)),
+			})
+			require.NoError(t, err)
+			require.Len(t, coldOpsBatch, 3)
+			rf3.flushAll(ctx)
+			_, err = pri.Checkpoint(ctx)
+			require.NoError(t, err)
+			for _, f := range rf3.followerNodes() {
+				_, ferr := f.group.Checkpoint(ctx)
+				require.NoError(t, ferr)
+			}
+
+			// Cancel sealed cold item cold-op-cancel.
+			require.NoError(t, pri.CancelItem(ctx, part2, ep1, stqueue.CancelItemReq{
+				Pointer:    ptrColdOps,
+				ItemIDHash: coldOpsBatch[2].ItemKey,
+			}))
+
+			// Advance clock to farFutureMS so cold items become due, claim p1-cold-1 mid-lease before failover.
+			clk.Advance(6 * time.Minute)
+
+			// Exercise provisional claim -> ConfirmLease -> ExtendLease -> Requeue -> CommitLease on sealed cold items.
+			coldProv, err := pri.ClaimBatch(ctx, part2, ep1, queuev2.ClaimBatchReq{
+				Pointer:     ptrColdOps,
+				MaxItems:    1,
+				LeaseTTLMS:  30_000,
+				Provisional: true,
+				ClientID:    "worker-cold-ops",
+			})
+			require.NoError(t, err)
+			require.Len(t, coldProv.Items, 1)
+			require.Equal(t, coldOpsBatch[0].ItemKey, coldProv.Items[0].ItemKey)
+			coldConf, err := pri.ConfirmLease(ctx, part2, ep1, queuev2.ConfirmLeaseReq{
+				ItemKey:    coldProv.Items[0].ItemKey,
+				Token:      coldProv.Items[0].Token,
+				LeaseTTLMS: 30_000,
+				ClientID:   "worker-cold-ops",
+			})
+			require.NoError(t, err)
+			require.NoError(t, pri.ExtendLease(ctx, part2, ep1, queuev2.ExtendLeaseReq{
+				ItemKey:       coldProv.Items[0].ItemKey,
+				Token:         coldConf.Token,
+				NewLeaseTTLMS: 60_000,
+				ClientID:      "worker-cold-ops",
+			}))
+			require.NoError(t, pri.Requeue(ctx, part2, ep1, queuev2.RequeueReq{
+				ItemKey:  coldProv.Items[0].ItemKey,
+				Token:    coldConf.Token,
+				NewAtMS:  clk.NowMS() - 1,
+				ClientID: "worker-cold-ops",
+			}))
+			coldReclaim, err := pri.ClaimBatch(ctx, part2, ep1, queuev2.ClaimBatchReq{
+				Pointer:    ptrColdOps,
+				MaxItems:   2,
+				LeaseTTLMS: 30_000,
+				ClientID:   "worker-cold-ops",
+			})
+			require.NoError(t, err)
+			require.Len(t, coldReclaim.Items, 2)
+			for _, cit := range coldReclaim.Items {
+				_, cerr := pri.CommitLease(ctx, part2, ep1, queuev2.CommitLeaseReq{
+					Ack: queuev2.AckLeaseReq{
+						ItemKey:  cit.ItemKey,
+						Token:    cit.Token,
+						ClientID: "worker-cold-ops",
+					},
+				})
+				require.NoError(t, cerr)
+			}
+
+			coldClaim, err := pri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+				Pointer:    ptr1,
+				MaxItems:   3, // drains requeued hot-1 + followup + cold-1
+				LeaseTTLMS: 60_000,
+				ClientID:   "worker-cold",
+			})
+			require.NoError(t, err)
+			require.Len(t, coldClaim.Items, 3)
+
+			var leasedColdItem queuev2.ClaimedItem
+			foundCold := false
+			for _, it := range coldClaim.Items {
+				if it.ItemKey == batchResps[0].ItemKey {
+					leasedColdItem = it
+					foundCold = true
+				} else {
+					require.NoError(t, pri.AckLease(ctx, part1, ep1, queuev2.AckLeaseReq{
+						ItemKey:  it.ItemKey,
+						Token:    it.Token,
+						ClientID: "worker-cold",
+					}))
+				}
+			}
+			require.True(t, foundCold, "expected p1-cold-1 to be claimed before failover")
+			require.Equal(t, coldPayload1, leasedColdItem.Payload)
+
+			// Flush all followers and verify zero follower cold hydration, zero
+			// exact-index probes, and zero seg-*.dat disk Preads on followers.
+			rf3.flushAll(ctx)
+			for _, f := range rf3.followerNodes() {
+				require.Equal(t, queuev2.RoleFollower, f.group.Role())
+				require.Zero(t, f.group.FollowerColdPayloadReads(), "follower %s must have 0 cold payload reads", f.nodeID)
+				require.Zero(t, f.group.FollowerExactIndexProbes(), "follower %s must have 0 exact-index probes", f.nodeID)
+				require.Zero(t, f.backing.segPreads.Load(), "follower %s must have 0 seg-*.dat Preads", f.nodeID)
+			}
+
+			// Fail over Primary -> Follower 1 mid-lease!
+			rf3.failoverTo(1)
+			newPri := rf3.primaryNode().group
+			require.Equal(t, queuev2.RolePrimary, newPri.Role())
+
+			// Lazy resolution of actively leased cold item on the newly promoted primary.
+			gotLeasedPayload, err := newPri.ReadLeasedPayload(ctx, part1, ep1, leasedColdItem.ItemKey)
+			require.NoError(t, err)
+			require.Equal(t, coldPayload1, gotLeasedPayload)
+
+			// Ack the carried-over lease on new primary.
+			require.NoError(t, newPri.AckLease(ctx, part1, ep1, queuev2.AckLeaseReq{
+				ItemKey:  leasedColdItem.ItemKey,
+				Token:    leasedColdItem.Token,
+				ClientID: "worker-cold",
+			}))
+
+			// Drain remaining cold item on part1 (p1-cold-2).
+			remP1, err := newPri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{
+				Pointer:    ptr1,
+				MaxItems:   10,
+				LeaseTTLMS: 30_000,
+				ClientID:   "worker-post-failover",
+			})
+			require.NoError(t, err)
+			require.Len(t, remP1.Items, 1)
+			require.Equal(t, batchResps[1].ItemKey, remP1.Items[0].ItemKey)
+			require.Equal(t, coldPayload2, remP1.Items[0].Payload)
+			require.NoError(t, newPri.AckLease(ctx, part1, ep1, queuev2.AckLeaseReq{
+				ItemKey:  remP1.Items[0].ItemKey,
+				Token:    remP1.Items[0].Token,
+				ClientID: "worker-post-failover",
+			}))
+
+			// Drain part2 (p2-hot-1 + p2-cold-1).
+			remP2, err := newPri.ClaimBatch(ctx, part2, ep1, queuev2.ClaimBatchReq{
+				Pointer:    ptr2,
+				MaxItems:   10,
+				LeaseTTLMS: 30_000,
+				ClientID:   "worker-p2",
+			})
+			require.NoError(t, err)
+			require.Len(t, remP2.Items, 2)
+			payloadsP2 := map[stqueue.ItemKey][]byte{}
+			for _, it := range remP2.Items {
+				payloadsP2[it.ItemKey] = it.Payload
+				require.NoError(t, newPri.AckLease(ctx, part2, ep1, queuev2.AckLeaseReq{
+					ItemKey:  it.ItemKey,
+					Token:    it.Token,
+					ClientID: "worker-p2",
+				}))
+			}
+			require.Equal(t, []byte("part2-hot-1"), payloadsP2[p2Hot.ItemKey])
+			require.Equal(t, p2ColdPayload, payloadsP2[p2Cold.ItemKey])
+
+			// Verify both partitions are now empty and followers still have zero cold hydration.
+			emptyP1, err := newPri.ClaimBatch(ctx, part1, ep1, queuev2.ClaimBatchReq{Pointer: ptr1, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "check"})
+			require.NoError(t, err)
+			require.Empty(t, emptyP1.Items)
+			emptyP2, err := newPri.ClaimBatch(ctx, part2, ep1, queuev2.ClaimBatchReq{Pointer: ptr2, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "check"})
+			require.NoError(t, err)
+			require.Empty(t, emptyP2.Items)
+
+			rf3.flushAll(ctx)
+			for _, f := range rf3.followerNodes() {
+				require.Zero(t, f.group.FollowerColdPayloadReads(), "follower %s must have 0 cold payload reads after failover", f.nodeID)
+				require.Zero(t, f.group.FollowerExactIndexProbes(), "follower %s must have 0 exact-index probes after failover", f.nodeID)
+			}
+		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Test 2: Live 7-Step PartitionMove with Multi-Segment coldlog/ Transfer & Resume
+// -----------------------------------------------------------------------------
+
+func TestQueueGroupLivePartitionMoveWithColdlogSegments(t *testing.T) {
+	for _, usePebble := range []bool{true, false} {
+		name := "mem"
+		if usePebble {
+			name = "pebble"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_100_000, 0))
+
+			opts := testQGroupOpts{
+				usePebble:          usePebble,
+				requireAlignedIO:   true,
+				coldLogSegmentSize: 8 << 10, // small 8 KiB segments so 24 cold items seal multiple segments
+				directColdLeadMS:   60_000,
+				hotHeadMaxItems:    8,
+			}
+			srcRF3 := newTestRF3QueueGroup(t, 200, clk, opts, 2000)
+			dstRF3 := newTestRF3QueueGroup(t, 201, clk, opts, 3000)
+
+			const (
+				partID    partition.PartitionID    = 10
+				srcEpoch  partition.OwnershipEpoch = 1
+				dstEpoch  partition.OwnershipEpoch = 2
+				targetGen uint64                   = 42
+			)
+
+			srcPri := srcRF3.primaryNode().group
+			dstPri := dstRF3.primaryNode().group
+
+			require.NoError(t, srcPri.InitPartition(ctx, partID, srcEpoch))
+			srcRF3.markCPActivated(partID, srcEpoch)
+			srcRF3.flushAll(ctx)
+
+			ptr := makeTestPtr(10, 1)
+			nowMS := clk.NowMS()
+			farFutureMS := nowMS + 10*60_000
+
+			expectedPayloads := make(map[string][]byte)
+
+			// Seed hot items.
+			for i := range 5 {
+				id := fmt.Sprintf("hot-%02d", i)
+				payload := []byte(fmt.Sprintf("hot-payload-%02d", i))
+				_, err := srcPri.Enqueue(ctx, partID, srcEpoch, makeTestEnqueueReq(ptr, id, nowMS+int64(i), payload))
+				require.NoError(t, err)
+				expectedPayloads[id] = payload
+			}
+
+			// Seed 24 far-future cold items (~2 KiB each = ~48 KiB -> >= 5 sealed coldlog segments).
+			for i := range 24 {
+				id := fmt.Sprintf("cold-%02d", i)
+				payload := bytes.Repeat([]byte(fmt.Sprintf("C%02d-", i)), 512)
+				_, err := srcPri.Enqueue(ctx, partID, srcEpoch, makeTestEnqueueReq(ptr, id, farFutureMS+int64(i), payload))
+				require.NoError(t, err)
+				expectedPayloads[id] = payload
+			}
+
+			// Flush & checkpoint source so coldlog seals active segments cleanly.
+			srcRF3.flushAll(ctx)
+			_, err := srcPri.Checkpoint(ctx)
+			require.NoError(t, err)
+
+			srcPart := srcPri.partition(partID)
+			require.NotNil(t, srcPart)
+			srcSegsBefore := srcPart.coldLog.ListSegments()
+			require.GreaterOrEqual(t, len(srcSegsBefore), 3, "expected at least 3 sealed coldlog segments")
+
+			// Step 1: Begin streaming snapshot chunks from source with small MaxBytes so we span many chunks.
+			readReq := PartSnapReadReq{
+				PartitionID:    partID,
+				OwnershipEpoch: srcEpoch,
+				MaxBytes:       4 << 10,
+			}
+			firstChunk, err := srcPri.ReadPartitionSnapshotChunk(ctx, readReq)
+			require.NoError(t, err)
+			require.NotZero(t, firstChunk.SnapID)
+			require.NotEmpty(t, firstChunk.Entries)
+
+			// Verify movePins pin source segments while read session is open!
+			firstSegID := srcSegsBefore[0].SegmentID
+			_, err = srcPart.coldLog.MarkEligibleForRecycle(firstSegID)
+			require.NoError(t, err)
+			recycled, err := srcPart.coldLog.RecycleEligible()
+			require.NoError(t, err)
+			require.Zero(t, recycled, "pinned segment must not be recycled while move read session is active")
+
+			// Install helper replicating chunks to dst followers before primary commits final chunk.
+			replicateChunkToDstFollowers := func(fctx context.Context, freq PartSnapInstallReq) error {
+				for _, f := range dstRF3.followerNodes() {
+					if _, serr := f.group.StagePartitionSnapshotChunk(fctx, freq); serr != nil {
+						return serr
+					}
+				}
+				return nil
+			}
+
+			// Install chunk 0 onto dstRF3.
+			inst0, err := dstPri.InstallPartitionSnapshotChunkWithFollowers(ctx, PartSnapInstallReq{
+				PartitionID:   partID,
+				ExpectedEpoch: dstEpoch,
+				TargetGen:     targetGen,
+				SnapID:        firstChunk.SnapID,
+				SnapSeq:       firstChunk.SnapSeq,
+				ChunkIndex:    0,
+				Entries:       firstChunk.Entries,
+				Final:         firstChunk.Done,
+			}, replicateChunkToDstFollowers)
+			require.NoError(t, err)
+			require.False(t, inst0.SnapInstalled)
+
+			// Verify idempotent retry of chunk 0 succeeds cleanly (simulating mid-transfer disconnect/retry).
+			inst0Retry, err := dstPri.InstallPartitionSnapshotChunkWithFollowers(ctx, PartSnapInstallReq{
+				PartitionID:   partID,
+				ExpectedEpoch: dstEpoch,
+				TargetGen:     targetGen,
+				SnapID:        firstChunk.SnapID,
+				SnapSeq:       firstChunk.SnapSeq,
+				ChunkIndex:    0,
+				Entries:       firstChunk.Entries,
+				Final:         firstChunk.Done,
+			}, replicateChunkToDstFollowers)
+			require.NoError(t, err)
+			require.Equal(t, inst0.DurableSeq, inst0Retry.DurableSeq)
+
+			// Stream remaining chunks, injecting one corrupt CRC chunk mid-stream and resuming cleanly!
+			cursor := firstChunk.NextCursor
+			done := firstChunk.Done
+			chunkIdx := uint64(1)
+			testedCorruptChunk := false
+			var snapSeq partition.PartitionSeq = firstChunk.SnapSeq
+
+			for !done {
+				chunkResp, err := srcPri.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+					PartitionID:    partID,
+					OwnershipEpoch: srcEpoch,
+					SnapID:         firstChunk.SnapID,
+					Cursor:         cursor,
+					MaxBytes:       4 << 10,
+				})
+				require.NoError(t, err)
+
+				// Inject corruption into the first coldlog chunk we see and verify CRC rejection + resumability.
+				if !testedCorruptChunk && len(chunkResp.Entries) > 0 && len(chunkResp.Entries[0].Key) > 0 && chunkResp.Entries[0].Key[0] == qSnapSecColdLogSeg {
+					testedCorruptChunk = true
+					badEntries := make([]PartSnapEntry, len(chunkResp.Entries))
+					for i, e := range chunkResp.Entries {
+						badVal := append([]byte(nil), e.Value...)
+						if len(badVal) > 0 {
+							badVal[len(badVal)-1] ^= 0xFF
+						}
+						badEntries[i] = PartSnapEntry{Key: append([]byte(nil), e.Key...), Value: badVal}
+					}
+					_, badErr := dstPri.InstallPartitionSnapshotChunkWithFollowers(ctx, PartSnapInstallReq{
+						PartitionID:   partID,
+						ExpectedEpoch: dstEpoch,
+						TargetGen:     targetGen,
+						SnapID:        firstChunk.SnapID,
+						SnapSeq:       snapSeq,
+						ChunkIndex:    chunkIdx,
+						Entries:       badEntries,
+						Final:         chunkResp.Done,
+					}, replicateChunkToDstFollowers)
+					require.ErrorIs(t, badErr, ErrInvalidMessage, "corrupt coldlog chunk must be rejected")
+				}
+
+				// Now send the valid chunk (simulating reconnect + resume from exact cursor & chunkIdx).
+				instResp, err := dstPri.InstallPartitionSnapshotChunkWithFollowers(ctx, PartSnapInstallReq{
+					PartitionID:   partID,
+					ExpectedEpoch: dstEpoch,
+					TargetGen:     targetGen,
+					SnapID:        firstChunk.SnapID,
+					SnapSeq:       snapSeq,
+					ChunkIndex:    chunkIdx,
+					Entries:       chunkResp.Entries,
+					Final:         chunkResp.Done,
+				}, replicateChunkToDstFollowers)
+				require.NoError(t, err)
+
+				// Simulate mid-transfer duplicate retry of a coldlog chunk before advancing.
+				if !chunkResp.Done && chunkIdx == 3 {
+					_, retryErr := dstPri.InstallPartitionSnapshotChunkWithFollowers(ctx, PartSnapInstallReq{
+						PartitionID:   partID,
+						ExpectedEpoch: dstEpoch,
+						TargetGen:     targetGen,
+						SnapID:        firstChunk.SnapID,
+						SnapSeq:       snapSeq,
+						ChunkIndex:    chunkIdx,
+						Entries:       chunkResp.Entries,
+						Final:         chunkResp.Done,
+					}, replicateChunkToDstFollowers)
+					require.NoError(t, retryErr)
+				}
+
+				if chunkResp.Done {
+					require.True(t, instResp.SnapInstalled)
+					require.Equal(t, snapSeq, instResp.DurableSeq)
+				}
+				cursor = chunkResp.NextCursor
+				done = chunkResp.Done
+				chunkIdx++
+			}
+			require.True(t, testedCorruptChunk, "must have observed and verified corrupt coldlog chunk rejection")
+			srcPri.ClosePartitionSnapshotSession(firstChunk.SnapID)
+			// Verify movePins released and firstSegID was physically recycled
+			// (either immediately upon movePin.Release() or on RecycleEligible).
+			_, err = srcPart.coldLog.RecycleEligible()
+			require.NoError(t, err)
+			_, segStillExists := srcPart.coldLog.SegmentInfo(firstSegID)
+			require.False(t, segStillExists, "eligible segment must be physically deleted once move session closes")
+			dstRF3.flushAll(ctx)
+
+			// Verify stale (Epoch, TargetGen) install is rejected.
+			_, staleGenErr := dstPri.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+				PartitionID:   partID,
+				ExpectedEpoch: dstEpoch,
+				TargetGen:     targetGen - 1,
+				SnapID:        99999,
+				SnapSeq:       snapSeq,
+				Final:         true,
+			})
+			require.ErrorIs(t, staleGenErr, ErrPartStaleEpoch)
+
+			// Verify destination serves zero reads or writes in StateStaging.
+			_, stagingWriteErr := dstPri.Enqueue(ctx, partID, dstEpoch, makeTestEnqueueReq(ptr, "blocked-staging", nowMS, []byte("no")))
+			require.ErrorIs(t, stagingWriteErr, ErrPartFutureEpoch)
+			_, _, stagingReadErr := dstPri.GetItemPayload(ctx, partID, dstEpoch, ptr, stqueue.HashItemID([]byte("hot-00")))
+			require.ErrorIs(t, stagingReadErr, ErrPartFutureEpoch)
+
+			// Step 2: Live writes on source after snapshot cut, then FreezePartition.
+			for i := range 3 {
+				id := fmt.Sprintf("tail-%02d", i)
+				payload := []byte(fmt.Sprintf("tail-payload-%02d", i))
+				_, err := srcPri.Enqueue(ctx, partID, srcEpoch, makeTestEnqueueReq(ptr, id, nowMS+100+int64(i), payload))
+				require.NoError(t, err)
+				expectedPayloads[id] = payload
+			}
+			// Also enqueue a far-future tail item to exercise cold tail replay.
+			tailColdPayload := bytes.Repeat([]byte("TAIL-COLD-"), 128)
+			_, err = srcPri.Enqueue(ctx, partID, srcEpoch, makeTestEnqueueReq(ptr, "tail-cold-00", farFutureMS+500, tailColdPayload))
+			require.NoError(t, err)
+			expectedPayloads["tail-cold-00"] = tailColdPayload
+			srcRF3.flushAll(ctx)
+
+			freezeResp, err := srcPri.FreezePartition(ctx, PartFreezeReq{
+				PartitionID:   partID,
+				ExpectedEpoch: srcEpoch,
+			})
+			require.NoError(t, err)
+			require.True(t, freezeResp.Committed)
+			require.Greater(t, freezeResp.FrozenAtSeq, snapSeq)
+
+			// Verify frozen source rejects both writes and reads with ErrPartFrozen.
+			_, frozenWErr := srcPri.Enqueue(ctx, partID, srcEpoch, makeTestEnqueueReq(ptr, "after-freeze", nowMS, []byte("x")))
+			require.ErrorIs(t, frozenWErr, ErrPartFrozen)
+			_, _, frozenRErr := srcPri.GetItemPayload(ctx, partID, srcEpoch, ptr, stqueue.HashItemID([]byte("hot-00")))
+			require.ErrorIs(t, frozenRErr, ErrPartFrozen)
+
+			// Step 3: FetchPartitionTail -> InstallPartitionTail.
+			afterSeq := snapSeq
+			for {
+				tailResp, err := srcPri.FetchPartitionTail(ctx, PartTailFetchReq{
+					PartitionID:    partID,
+					OwnershipEpoch: srcEpoch,
+					AfterSeq:       afterSeq,
+					MaxBytes:       1 << 20,
+				})
+				require.NoError(t, err)
+				if len(tailResp.Batches) > 0 {
+					instTailResp, err := dstPri.InstallPartitionTail(ctx, PartTailInstallReq{
+						PartitionID:   partID,
+						ExpectedEpoch: dstEpoch,
+						TargetGen:     targetGen,
+						Batches:       tailResp.Batches,
+					})
+					require.NoError(t, err)
+					afterSeq = instTailResp.DurableSeq
+				}
+				if afterSeq >= freezeResp.FrozenAtSeq || len(tailResp.Batches) == 0 {
+					break
+				}
+			}
+			dstRF3.flushAll(ctx)
+
+			// Step 4: ActivatePartition on destination, verify still gated until CP activation.
+			actResp, err := dstPri.ActivatePartition(ctx, PartActivateReq{
+				PartitionID: partID,
+				Epoch:       dstEpoch,
+				TargetGen:   targetGen,
+				ExpectedSeq: freezeResp.FrozenAtSeq,
+			}, nil)
+			require.NoError(t, err)
+			require.True(t, actResp.Activated)
+			dstRF3.flushAll(ctx)
+
+			// Serve-only-after-OwnerActivated rule: before CP activation, reads and writes must still fail.
+			_, preCPWErr := dstPri.Enqueue(ctx, partID, dstEpoch, makeTestEnqueueReq(ptr, "pre-cp", nowMS, []byte("no")))
+			require.ErrorIs(t, preCPWErr, ErrPartFutureEpoch)
+			_, _, preCPRErr := dstPri.GetItemPayload(ctx, partID, dstEpoch, ptr, stqueue.HashItemID([]byte("hot-00")))
+			require.ErrorIs(t, preCPRErr, ErrPartFutureEpoch)
+
+			// Post-activate snapshot install must be rejected.
+			_, postActInstallErr := dstPri.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+				PartitionID:   partID,
+				ExpectedEpoch: dstEpoch,
+				TargetGen:     targetGen + 1,
+				SnapID:        77777,
+				SnapSeq:       snapSeq,
+				Final:         true,
+			})
+			require.ErrorIs(t, postActInstallErr, ErrPartStaleEpoch)
+
+			// Publish CP activation -> destination now serves reads and writes!
+			dstRF3.markCPActivated(partID, dstEpoch)
+			dstRF3.flushAll(ctx)
+
+			// Step 5: ReclaimPartition on source; verify fencing rejects wrong ExpectedLocalEpoch first.
+			_, badReclaimErr := srcPri.ReclaimPartition(ctx, PartReclaimReq{
+				PartitionID:        partID,
+				ReclaimBelowEpoch:  dstEpoch,
+				ExpectedLocalEpoch: srcEpoch + 99,
+			})
+			require.ErrorIs(t, badReclaimErr, ErrPartStaleEpoch)
+
+			recResp, err := srcPri.ReclaimPartition(ctx, PartReclaimReq{
+				PartitionID:        partID,
+				ReclaimBelowEpoch:  dstEpoch,
+				ExpectedLocalEpoch: srcEpoch,
+			})
+			require.NoError(t, err)
+			require.True(t, recResp.Reclaimed)
+			srcRF3.flushAll(ctx)
+
+			// Verify source coldlog directory is empty / removed and partition status shows reclaimed.
+			srcStatus, err := srcPri.PartitionStatus(ctx, PartStatusReq{PartitionID: partID})
+			require.NoError(t, err)
+			require.True(t, srcStatus.Reclaimed)
+			srcColdFS, err := srcRF3.primaryNode().backing.coldFSFor(partID)
+			require.NoError(t, err)
+			leftoverFiles, err := srcColdFS.List()
+			require.NoError(t, err)
+			require.Empty(t, leftoverFiles, "reclaimed source coldlog directory must have no leftover files")
+
+			// Verify follower fail-closed check: a fresh group without local snapshot must reject qPartOpSnapInstall with ErrNeedsCatchup.
+			missingFolNode := openTestQGroupNode(t, 201, "missing-fol", clk, nil, testQGroupOpts{
+				usePebble:      usePebble,
+				commitTracking: true,
+				initialRole:    queuev2.RoleFollower,
+			})
+			defer missingFolNode.close()
+			_, _, dstStagedLSN, _ := dstPri.WALState()
+			var dstWALRecs []wal.Record
+			require.NoError(t, dstRF3.primaryNode().wal.ReplayShardRange(dstPri.ShardID(), 1, dstStagedLSN, func(rec wal.Record) error {
+				dstWALRecs = append(dstWALRecs, rec)
+				return nil
+			}))
+			err = missingFolNode.group.ApplyReplicatedWithCommit(dstWALRecs, dstPri.CommittedLSN())
+			if err == nil {
+				err = missingFolNode.group.FlushPendingReplicatedContext(ctx)
+			}
+			require.ErrorIs(t, err, shard.ErrNeedsCatchup, "follower without local snapshot must fail closed to ErrNeedsCatchup")
+
+			// Exercise group-level FileSnapshotStore catchup onto missingFolNode!
+			snapLSN := dstPri.CommittedLSN()
+			require.NoError(t, dstPri.FlushForSnapshot(ctx, snapLSN, 0))
+			pinID, pinnedLSN, snapFiles, releasePin, err := dstPri.PinSnapshotWithHandle(snapLSN)
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, pinnedLSN, snapLSN)
+			require.NoError(t, missingFolNode.group.WipeForInstall())
+			for _, sf := range snapFiles {
+				buf := make([]byte, 8<<10)
+				var off int64
+				for {
+					n, rerr := dstPri.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, buf)
+					if n > 0 {
+						require.NoError(t, missingFolNode.group.WriteSnapshotChunk(sf.Family, sf.Name, off, buf[:n]))
+						off += int64(n)
+					}
+					if rerr != nil {
+						break
+					}
+					if n == 0 {
+						break
+					}
+				}
+				require.NoError(t, missingFolNode.group.FinalizeSnapshotFile(sf.Family, sf.Name, sf.Checksum))
+			}
+			releasePin()
+			term, _, _, prefixHash := dstPri.WALState()
+			require.NoError(t, missingFolNode.group.ResetFromSnapshot(term, pinnedLSN, prefixHash))
+			catchedPart := missingFolNode.group.Partition(partID)
+			require.NotNil(t, catchedPart, "catchup follower must mount partition after group snapshot install")
+
+			// Verify Group 2 (and after failing over to Group 2 Follower 1!) drains 100% of hot + cold + tail items!
+			dstRF3.failoverTo(1)
+			dstNewPri := dstRF3.primaryNode().group
+			dstNewPri.MarkCPActivated(partID, dstEpoch)
+
+			// Advance clock so all far-future cold items become due.
+			clk.Advance(15 * time.Minute)
+
+			gotPayloads := make(map[string][]byte)
+			for {
+				claim, err := dstNewPri.ClaimBatch(ctx, partID, dstEpoch, queuev2.ClaimBatchReq{
+					Pointer:    ptr,
+					MaxItems:   10,
+					LeaseTTLMS: 30_000,
+					ClientID:   "dst-drainer",
+				})
+				require.NoError(t, err)
+				if len(claim.Items) == 0 {
+					break
+				}
+				for _, it := range claim.Items {
+					id := string(it.ItemID)
+					_, dup := gotPayloads[id]
+					require.False(t, dup, "duplicate item %s drained on destination", id)
+					gotPayloads[id] = append([]byte(nil), it.Payload...)
+					require.NoError(t, dstNewPri.AckLease(ctx, partID, dstEpoch, queuev2.AckLeaseReq{
+						ItemKey:  it.ItemKey,
+						Token:    it.Token,
+						ClientID: "dst-drainer",
+					}))
+				}
+			}
+			require.Equal(t, len(expectedPayloads), len(gotPayloads), "all hot, cold, and tail items must arrive with zero loss")
+			for id, want := range expectedPayloads {
+				require.Equal(t, want, gotPayloads[id], "payload mismatch for item %s", id)
+			}
+		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Test 3: Paused Applier (DeferEngineApply=true) + Crash + G1 -> G2 -> G1 Bounce-Back
+// -----------------------------------------------------------------------------
+
+func TestQueueGroupDeferApplyCrashAndBounceBack(t *testing.T) {
+	for _, usePebble := range []bool{true, false} {
+		name := "mem"
+		if usePebble {
+			name = "pebble"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_200_000, 0))
+			const partID partition.PartitionID = 7
+			const srcOutboxPart partition.PartitionID = 99
+			ptr := makeTestPtr(7, 1)
+
+			g1Backing := newTestQGroupBacking(4000)
+			g2Backing := newTestQGroupBacking(5000)
+
+			openG := func(groupID uint32, backing *testQGroupBacking, deferApply bool) *testQGroupNode {
+				return openTestQGroupNode(t, groupID, fmt.Sprintf("node-%d", groupID), clk, backing, testQGroupOpts{
+					usePebble:        usePebble,
+					deferEngineApply: deferApply,
+					directColdLeadMS: 60_000,
+					hotHeadMaxItems:  4,
+				})
+			}
+
+			// Step 1: Open G1 with DeferEngineApply=true, init partition at epoch 1.
+			g1 := openG(301, g1Backing, true)
+			require.NoError(t, g1.group.InitPartition(ctx, partID, 1))
+			g1.group.MarkCPActivated(partID, 1)
+			require.NoError(t, g1.group.FlushPendingReplicatedContext(ctx))
+
+			nowMS := clk.NowMS()
+			expected := make(map[string][]byte)
+
+			// Interleave multiple Enqueue writes + DeliverOutbox while DeferEngineApply=true lags behind!
+			for i := range 3 {
+				id := fmt.Sprintf("e1-direct-%d", i)
+				payload := []byte(fmt.Sprintf("direct-payload-%d", i))
+				_, err := g1.group.Enqueue(ctx, partID, 1, makeTestEnqueueReq(ptr, id, nowMS+int64(i), payload))
+				require.NoError(t, err)
+				expected[id] = payload
+			}
+
+			obReq1 := makeTestEnqueueReq(ptr, "e1-outbox-1", nowMS+10, []byte("outbox-payload-1"))
+			obPayload1, err := EncodeEnqueueOutboxPayload(obReq1)
+			require.NoError(t, err)
+			obKey1 := outbox.OpKey{SourcePartID: srcOutboxPart, SourceOpID: 1}
+			res1, err := g1.group.DeliverOutbox(ctx, partID, 1, outbox.Intent{
+				Key:        obKey1,
+				DestPartID: partID,
+				Kind:       outbox.OpKindEnqueue,
+				Payload:    obPayload1,
+			})
+			require.NoError(t, err)
+			require.Equal(t, outbox.DeliveryApplied, res1.Status)
+			require.Equal(t, outbox.OutcomeAccepted, res1.Outcome.Code)
+			expected["e1-outbox-1"] = []byte("outbox-payload-1")
+
+			// Verify applier genuinely lagged behind CommittedLSN!
+			require.Less(t, g1.group.EngineAppliedLSN(), g1.group.CommittedLSN(), "DeferEngineApply must leave EngineAppliedLSN < CommittedLSN")
+
+			// Step 2: Crash G1 (close without flushing apply or checkpointing) and reopen on same WAL/Pebble/ColdLog.
+			g1.close()
+			g1 = openG(301, g1Backing, true)
+			g1.group.MarkCPActivated(partID, 1)
+
+			// Verify WAL replay recovered all items and outbox sparse outcome!
+			gotOut, foundOut, err := g1.group.OutboxSparseOutcome(partID, obKey1)
+			require.NoError(t, err)
+			require.True(t, foundOut)
+			require.Equal(t, outbox.OutcomeAccepted, gotOut.Code)
+
+			// Checkpoint G1 and verify WALReclaimFloor is 0 (everything checkpointed).
+			_, err = g1.group.Checkpoint(ctx)
+			require.NoError(t, err)
+			require.Zero(t, g1.group.WALReclaimFloor())
+
+			// Step 3: Move partID G1 (epoch 1) -> G2 (epoch 2).
+			g2 := openG(302, g2Backing, true)
+			defer g2.close()
+
+			movePartition := func(src, dst *QueueGroup, srcEp, dstEp partition.OwnershipEpoch, tgen uint64) {
+				readResp, rerr := src.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+					PartitionID:    partID,
+					OwnershipEpoch: srcEp,
+					MaxBytes:       64 << 10,
+				})
+				require.NoError(t, rerr)
+				snapID := readResp.SnapID
+				snapSeq := readResp.SnapSeq
+				chunkIdx := uint64(0)
+				for {
+					_, ierr := dst.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+						PartitionID:   partID,
+						ExpectedEpoch: dstEp,
+						TargetGen:     tgen,
+						SnapID:        snapID,
+						SnapSeq:       snapSeq,
+						ChunkIndex:    chunkIdx,
+						Entries:       readResp.Entries,
+						Final:         readResp.Done,
+					})
+					require.NoError(t, ierr)
+					if readResp.Done {
+						break
+					}
+					chunkIdx++
+					readResp, rerr = src.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+						PartitionID:    partID,
+						OwnershipEpoch: srcEp,
+						SnapID:         snapID,
+						Cursor:         readResp.NextCursor,
+						MaxBytes:       64 << 10,
+					})
+					require.NoError(t, rerr)
+				}
+				src.ClosePartitionSnapshotSession(snapID)
+
+				fResp, ferr := src.FreezePartition(ctx, PartFreezeReq{PartitionID: partID, ExpectedEpoch: srcEp})
+				require.NoError(t, ferr)
+				require.True(t, fResp.Committed)
+
+				if fResp.FrozenAtSeq > snapSeq {
+					afterSeq := snapSeq
+					for {
+						tResp, terr := src.FetchPartitionTail(ctx, PartTailFetchReq{
+							PartitionID:    partID,
+							OwnershipEpoch: srcEp,
+							AfterSeq:       afterSeq,
+							MaxBytes:       1 << 20,
+						})
+						require.NoError(t, terr)
+						if len(tResp.Batches) > 0 {
+							itResp, iterr := dst.InstallPartitionTail(ctx, PartTailInstallReq{
+								PartitionID:   partID,
+								ExpectedEpoch: dstEp,
+								TargetGen:     tgen,
+								Batches:       tResp.Batches,
+							})
+							require.NoError(t, iterr)
+							afterSeq = itResp.DurableSeq
+						}
+						if afterSeq >= fResp.FrozenAtSeq || len(tResp.Batches) == 0 {
+							break
+						}
+					}
+				}
+
+				_, aerr := dst.ActivatePartition(ctx, PartActivateReq{
+					PartitionID: partID,
+					Epoch:       dstEp,
+					TargetGen:   tgen,
+					ExpectedSeq: fResp.FrozenAtSeq,
+				}, nil)
+				require.NoError(t, aerr)
+				dst.MarkCPActivated(partID, dstEp)
+				require.NoError(t, dst.FlushPendingReplicatedContext(ctx))
+
+				_, rcErr := src.ReclaimPartition(ctx, PartReclaimReq{
+					PartitionID:        partID,
+					ReclaimBelowEpoch:  dstEp,
+					ExpectedLocalEpoch: srcEp,
+				})
+				require.NoError(t, rcErr)
+				require.NoError(t, src.FlushPendingReplicatedContext(ctx))
+			}
+
+			movePartition(g1.group, g2.group, 1, 2, 10)
+
+			// Write epoch 2 items on G2 (with DeferEngineApply=true!).
+			_, err = g2.group.Enqueue(ctx, partID, 2, makeTestEnqueueReq(ptr, "e2-item-1", nowMS+20, []byte("epoch2-payload")))
+			require.NoError(t, err)
+			expected["e2-item-1"] = []byte("epoch2-payload")
+
+			// Step 4: Bounce-back G2 (epoch 2) -> G1 (epoch 3)!
+			movePartition(g2.group, g1.group, 2, 3, 20)
+
+			// Write epoch 3 item on G1 while DeferEngineApply=true lags behind!
+			_, err = g1.group.Enqueue(ctx, partID, 3, makeTestEnqueueReq(ptr, "e3-item-1", nowMS+30, []byte("epoch3-payload")))
+			require.NoError(t, err)
+			expected["e3-item-1"] = []byte("epoch3-payload")
+
+			// Record watermarks before crash.
+			stBeforeCrash, err := g1.group.PartitionStatus(ctx, PartStatusReq{PartitionID: partID})
+			require.NoError(t, err)
+			require.Equal(t, partition.OwnershipEpoch(3), stBeforeCrash.LocalEpoch)
+			appliedBeforeCrash := stBeforeCrash.DurableSeq
+
+			// Crash G1 & reopen: shared WAL still has old epoch-1 records!
+			// Reopening must skip stale epoch-1 records, replay epoch-3 records, and never roll back watermarks.
+			g1.close()
+			g1 = openG(301, g1Backing, true)
+			defer g1.close()
+			g1.group.MarkCPActivated(partID, 3)
+
+			stAfterCrash, err := g1.group.PartitionStatus(ctx, PartStatusReq{PartitionID: partID})
+			require.NoError(t, err)
+			require.Equal(t, partition.OwnershipEpoch(3), stAfterCrash.LocalEpoch)
+			require.GreaterOrEqual(t, stAfterCrash.DurableSeq, appliedBeforeCrash, "watermarks must never roll back on bounce-back crash replay")
+
+			// Drain all items from G1 at epoch 3 and verify exact parity!
+			clk.Advance(time.Second)
+			got := make(map[string][]byte)
+			for {
+				claim, err := g1.group.ClaimBatch(ctx, partID, 3, queuev2.ClaimBatchReq{
+					Pointer:    ptr,
+					MaxItems:   10,
+					LeaseTTLMS: 30_000,
+					ClientID:   "bounce-drainer",
+				})
+				require.NoError(t, err)
+				if len(claim.Items) == 0 {
+					break
+				}
+				for _, it := range claim.Items {
+					id := string(it.ItemID)
+					_, dup := got[id]
+					require.False(t, dup, "duplicate item %s after bounce-back crash", id)
+					got[id] = append([]byte(nil), it.Payload...)
+					require.NoError(t, g1.group.AckLease(ctx, partID, 3, queuev2.AckLeaseReq{
+						ItemKey:  it.ItemKey,
+						Token:    it.Token,
+						ClientID: "bounce-drainer",
+					}))
+				}
+			}
+			require.Equal(t, expected, got)
+		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Test 4: End-to-End outbox.Dest (OpKindEnqueue) + Dedup + Retire + Live Move
+// -----------------------------------------------------------------------------
+
+func TestQueueGroupOutboxDestAndMove(t *testing.T) {
+	for _, usePebble := range []bool{true, false} {
+		name := "mem"
+		if usePebble {
+			name = "pebble"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_300_000, 0))
+
+			const (
+				destPartID partition.PartitionID    = 21
+				srcPartID  partition.PartitionID    = 55
+				ep1        partition.OwnershipEpoch = 1
+				ep2        partition.OwnershipEpoch = 2
+				customKind outbox.OpKind            = 77
+			)
+
+			g1 := openTestQGroupNode(t, 401, "g1-n1", clk, nil, testQGroupOpts{
+				usePebble:        usePebble,
+				deferEngineApply: true,
+			})
+			defer g1.close()
+
+			g2 := openTestQGroupNode(t, 402, "g2-n1", clk, nil, testQGroupOpts{
+				usePebble:        usePebble,
+				deferEngineApply: true,
+			})
+			defer g2.close()
+
+			// Register a custom handler counter to verify custom registration + single-execution semantics.
+			var customRuns atomic.Int64
+			require.NoError(t, g1.group.RegisterOutboxHandler(customKind, func(hctx context.Context, _ outbox.Txn, _ partition.PartitionSeq, intent outbox.Intent) (outbox.Outcome, error) {
+				customRuns.Add(1)
+				req, err := DecodeEnqueueOutboxPayload(intent.Payload)
+				if err != nil {
+					return outbox.Rejected(OutboxReasonInvalidEnqueueReq, nil), nil
+				}
+				ik := stqueue.HashItemID(req.ItemID)
+				AppendOutboxQueueOp(hctx, buildQueueWALEnqueueOp(req, ik, clk.NowMS()))
+				return outbox.Accepted(nil), nil
+			}))
+
+			require.NoError(t, g1.group.InitPartition(ctx, destPartID, ep1))
+			g1.group.MarkCPActivated(destPartID, ep1)
+			require.NoError(t, g1.group.FlushPendingReplicatedContext(ctx))
+
+			ptr := makeTestPtr(21, 1)
+			nowMS := clk.NowMS()
+
+			// Intent 1: OpKindEnqueue delivered twice inside the DeferEngineApply=true window!
+			req1 := makeTestEnqueueReq(ptr, "ob-item-1", nowMS, []byte("outbox-enqueue-1"))
+			raw1, err := EncodeEnqueueOutboxPayload(req1)
+			require.NoError(t, err)
+			key1 := outbox.OpKey{SourcePartID: srcPartID, SourceOpID: 10}
+			intent1 := outbox.Intent{
+				Key:        key1,
+				DestPartID: destPartID,
+				Kind:       outbox.OpKindEnqueue,
+				Payload:    raw1,
+			}
+
+			res1a, err := g1.group.DeliverOutbox(ctx, destPartID, ep1, intent1)
+			require.NoError(t, err)
+			require.Equal(t, outbox.DeliveryApplied, res1a.Status)
+			require.Equal(t, outbox.OutcomeAccepted, res1a.Outcome.Code)
+
+			// Verify apply has NOT flushed yet, then deliver identical duplicate inside deferred window!
+			require.Less(t, g1.group.EngineAppliedLSN(), g1.group.CommittedLSN())
+
+			res1b, err := g1.group.DeliverOutbox(ctx, destPartID, ep1, intent1)
+			require.NoError(t, err)
+			require.Equal(t, outbox.DeliveryCachedOutcome, res1b.Status, "duplicate inside deferred window must hit StagingQueue RYOW cache")
+			require.Equal(t, outbox.OutcomeAccepted, res1b.Outcome.Code)
+
+			// Intent 2: customKind delivered twice inside deferred window; handler runs once.
+			req2 := makeTestEnqueueReq(ptr, "ob-item-2", nowMS+1, []byte("outbox-custom-2"))
+			raw2, err := EncodeEnqueueOutboxPayload(req2)
+			require.NoError(t, err)
+			key2 := outbox.OpKey{SourcePartID: srcPartID, SourceOpID: 20}
+			intent2 := outbox.Intent{
+				Key:        key2,
+				DestPartID: destPartID,
+				Kind:       customKind,
+				Payload:    raw2,
+			}
+			res2a, err := g1.group.DeliverOutbox(ctx, destPartID, ep1, intent2)
+			require.NoError(t, err)
+			require.Equal(t, outbox.DeliveryApplied, res2a.Status)
+			res2b, err := g1.group.DeliverOutbox(ctx, destPartID, ep1, intent2)
+			require.NoError(t, err)
+			require.Equal(t, outbox.DeliveryCachedOutcome, res2b.Status)
+			require.Equal(t, int64(1), customRuns.Load(), "handler must run strictly ONCE even across deferred retries")
+
+			// Intent 3: malformed payload -> OutcomeRejected, no item enqueued.
+			key3 := outbox.OpKey{SourcePartID: srcPartID, SourceOpID: 30}
+			res3, err := g1.group.DeliverOutbox(ctx, destPartID, ep1, outbox.Intent{
+				Key:        key3,
+				DestPartID: destPartID,
+				Kind:       outbox.OpKindEnqueue,
+				Payload:    []byte("corrupt-payload"),
+			})
+			require.NoError(t, err)
+			require.Equal(t, outbox.DeliveryApplied, res3.Status)
+			require.Equal(t, outbox.OutcomeRejected, res3.Outcome.Code)
+			require.Equal(t, OutboxReasonInvalidEnqueueReq, res3.Outcome.Reason)
+
+			// Move destPartID from G1 -> G2 mid-flight!
+			readResp, err := g1.group.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+				PartitionID:    destPartID,
+				OwnershipEpoch: ep1,
+				MaxBytes:       64 << 10,
+			})
+			require.NoError(t, err)
+			snapID := readResp.SnapID
+			snapSeq := readResp.SnapSeq
+			chunkIdx := uint64(0)
+			for {
+				_, ierr := g2.group.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+					PartitionID:   destPartID,
+					ExpectedEpoch: ep2,
+					TargetGen:     5,
+					SnapID:        snapID,
+					SnapSeq:       snapSeq,
+					ChunkIndex:    chunkIdx,
+					Entries:       readResp.Entries,
+					Final:         readResp.Done,
+				})
+				require.NoError(t, ierr)
+				if readResp.Done {
+					break
+				}
+				chunkIdx++
+				readResp, err = g1.group.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+					PartitionID:    destPartID,
+					OwnershipEpoch: ep1,
+					SnapID:         snapID,
+					Cursor:         readResp.NextCursor,
+					MaxBytes:       64 << 10,
+				})
+				require.NoError(t, err)
+			}
+			g1.group.ClosePartitionSnapshotSession(snapID)
+
+			fResp, err := g1.group.FreezePartition(ctx, PartFreezeReq{PartitionID: destPartID, ExpectedEpoch: ep1})
+			require.NoError(t, err)
+			require.True(t, fResp.Committed)
+
+			_, err = g2.group.ActivatePartition(ctx, PartActivateReq{
+				PartitionID: destPartID,
+				Epoch:       ep2,
+				TargetGen:   5,
+				ExpectedSeq: fResp.FrozenAtSeq,
+			}, nil)
+			require.NoError(t, err)
+			g2.group.MarkCPActivated(destPartID, ep2)
+			require.NoError(t, g2.group.FlushPendingReplicatedContext(ctx))
+
+			// Retry already-delivered key1 on G2 -> returns cached OutcomeAccepted without duplicating item!
+			res1AfterMove, err := g2.group.DeliverOutbox(ctx, destPartID, ep2, intent1)
+			require.NoError(t, err)
+			require.Equal(t, outbox.DeliveryCachedOutcome, res1AfterMove.Status, "outbox sparse outcome must travel with snapshot across live move")
+			require.Equal(t, outbox.OutcomeAccepted, res1AfterMove.Outcome.Code)
+
+			// Call RetireOutbox on G2 through SourceOpID=30 -> prunes sparse outcomes and advances RetiredThrough!
+			retireRes, err := g2.group.RetireOutbox(ctx, destPartID, ep2, srcPartID, 30, 100)
+			require.NoError(t, err)
+			require.Equal(t, partition.PartitionSeq(30), retireRes.AppliedThrough)
+			require.False(t, retireRes.HasMore)
+
+			require.NoError(t, g2.group.FlushPendingReplicatedContext(ctx))
+			rt, err := g2.group.OutboxRetiredThrough(destPartID, srcPartID)
+			require.NoError(t, err)
+			require.Equal(t, partition.PartitionSeq(30), rt)
+
+			// Sparse outcome for key1 was pruned by RetireOutbox.
+			_, stillThere, err := g2.group.OutboxSparseOutcome(destPartID, key1)
+			require.NoError(t, err)
+			require.False(t, stillThere, "retired sparse outcome should be pruned")
+
+			// Delayed duplicate of key1 on G2 now returns DeliveryAlreadyRetired!
+			res1Retired, err := g2.group.DeliverOutbox(ctx, destPartID, ep2, intent1)
+			require.NoError(t, err)
+			require.Equal(t, outbox.DeliveryAlreadyRetired, res1Retired.Status)
+
+			// Claim all items on G2: expect ob-item-1 and ob-item-2 (zero duplicates, zero rejected items).
+			clk.Advance(time.Second)
+			claim, err := g2.group.ClaimBatch(ctx, destPartID, ep2, queuev2.ClaimBatchReq{
+				Pointer:    ptr,
+				MaxItems:   10,
+				LeaseTTLMS: 30_000,
+				ClientID:   "outbox-drainer",
+			})
+			require.NoError(t, err)
+			require.Len(t, claim.Items, 2)
+			got := map[string][]byte{}
+			for _, it := range claim.Items {
+				got[string(it.ItemID)] = it.Payload
+			}
+			require.Equal(t, []byte("outbox-enqueue-1"), got["ob-item-1"])
+			require.Equal(t, []byte("outbox-custom-2"), got["ob-item-2"])
+
+			// Sanity check: unknown OpKind returns error cleanly.
+			_, unkErr := g2.group.DeliverOutbox(ctx, destPartID, ep2, outbox.Intent{
+				Key:        outbox.OpKey{SourcePartID: srcPartID, SourceOpID: 40},
+				DestPartID: destPartID,
+				Kind:       outbox.OpKind(999),
+				Payload:    raw1,
+			})
+			require.True(t, errors.Is(unkErr, outbox.ErrUnknownOpKind))
+		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Part C Adversarial Regression Tests
+// -----------------------------------------------------------------------------
+
+type rf1CommitHook struct{ g *QueueGroup }
+
+func (h rf1CommitHook) OnMutation(_ context.Context, rec wal.Record) error {
+	h.g.SetCommittedLSN(rec.LSN)
+	return nil
+}
+
+// TestQueueGroupRegression_LiveMoveColdTailLeasesCancelAndCatchup exercises:
+//   - Snap P0-1: concurrent writes during ReadPartitionSnapshotChunk(SnapID: 0) atomic cut
+//   - Snap P0-2: active leases in tail + TokenEpoch preserved for post-cutover AckLease
+//   - Snap P0-3: lazy-canceled sealed cold segment moved without ErrNeedsCatchup
+//   - Snap P0-4: Chunk-0 retarget / abort leaves previous staging copy intact
+//   - Snap P0-5: group catchup streams SnapshotFamilyAux, recovers from corrupt
+//     FinalizeSnapshotFile(Aux), and recovers after crash mid-catchup
+func TestQueueGroupRegression_LiveMoveColdTailLeasesCancelAndCatchup(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_400_000, 0))
+
+	opts := testQGroupOpts{
+		usePebble:          true,
+		requireAlignedIO:   true,
+		coldLogSegmentSize: 8 << 10,
+		directColdLeadMS:   60_000,
+		hotHeadMaxItems:    4,
+	}
+	srcRF3 := newTestRF3QueueGroup(t, 500, clk, opts, 6000)
+	dstRF3 := newTestRF3QueueGroup(t, 501, clk, opts, 7000)
+
+	const (
+		partID   partition.PartitionID    = 31
+		srcEpoch partition.OwnershipEpoch = 1
+		dstEpoch partition.OwnershipEpoch = 2
+	)
+	srcPri := srcRF3.primaryNode().group
+	dstPri := dstRF3.primaryNode().group
+	require.NoError(t, srcPri.InitPartition(ctx, partID, srcEpoch))
+	srcRF3.markCPActivated(partID, srcEpoch)
+	srcRF3.flushAll(ctx)
+
+	ptr := makeTestPtr(31, 1)
+	nowMS := clk.NowMS()
+	farFutureMS := nowMS + 10*60_000
+
+	expected := make(map[string][]byte)
+
+	// Seed a lazy-canceled group in its own sealed cold segment (Snap P0-3).
+	cancelGroup := makeTestGroup(0xCC)
+	for i := range 6 {
+		req := makeTestEnqueueReq(ptr, fmt.Sprintf("cancel-cold-%d", i), farFutureMS+int64(i), bytes.Repeat([]byte("X"), 2048))
+		req.GroupID = cancelGroup
+		_, err := srcPri.Enqueue(ctx, partID, srcEpoch, req)
+		require.NoError(t, err)
+	}
+	_, err := srcPri.Checkpoint(ctx)
+	require.NoError(t, err)
+	require.NoError(t, srcPri.CancelGroup(ctx, partID, srcEpoch, stqueue.CancelGroupReq{GroupID: cancelGroup}))
+
+	// Seed live cold items across multiple sealed segments.
+	for i := range 12 {
+		id := fmt.Sprintf("live-cold-%02d", i)
+		payload := bytes.Repeat([]byte(fmt.Sprintf("LC%02d", i)), 512)
+		_, err := srcPri.Enqueue(ctx, partID, srcEpoch, makeTestEnqueueReq(ptr, id, farFutureMS+100+int64(i), payload))
+		require.NoError(t, err)
+		expected[id] = payload
+	}
+	// Seed hot items so we can lease them in the tail window.
+	for i := range 4 {
+		id := fmt.Sprintf("hot-tail-lease-%d", i)
+		payload := []byte(fmt.Sprintf("hot-lease-payload-%d", i))
+		_, err := srcPri.Enqueue(ctx, partID, srcEpoch, makeTestEnqueueReq(ptr, id, nowMS-10+int64(i), payload))
+		require.NoError(t, err)
+		expected[id] = payload
+	}
+	srcRF3.flushAll(ctx)
+
+	// Concurrent writer during ReadPartitionSnapshotChunk(SnapID: 0) (Snap P0-1).
+	var writerWG sync.WaitGroup
+	var writerMu sync.Mutex
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for i := range 8 {
+			id := fmt.Sprintf("conc-%02d", i)
+			payload := []byte(fmt.Sprintf("conc-payload-%02d", i))
+			if _, werr := srcPri.Enqueue(ctx, partID, srcEpoch, makeTestEnqueueReq(ptr, id, nowMS-5+int64(i), payload)); werr == nil {
+				writerMu.Lock()
+				expected[id] = payload
+				writerMu.Unlock()
+			}
+		}
+	}()
+
+	// Stream initial snapshot at targetGen = 10 to dstRF3.
+	streamSnap := func(tgen uint64) partition.PartitionSeq {
+		readResp, rerr := srcPri.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+			PartitionID:    partID,
+			OwnershipEpoch: srcEpoch,
+			MaxBytes:       4 << 10,
+		})
+		require.NoError(t, rerr)
+		snapID := readResp.SnapID
+		snapSeq := readResp.SnapSeq
+		chunkIdx := uint64(0)
+		replicateChunk := func(fctx context.Context, freq PartSnapInstallReq) error {
+			for _, f := range dstRF3.followerNodes() {
+				if _, serr := f.group.StagePartitionSnapshotChunk(fctx, freq); serr != nil {
+					return serr
+				}
+			}
+			return nil
+		}
+		for {
+			_, ierr := dstPri.InstallPartitionSnapshotChunkWithFollowers(ctx, PartSnapInstallReq{
+				PartitionID:   partID,
+				ExpectedEpoch: dstEpoch,
+				TargetGen:     tgen,
+				SnapID:        snapID,
+				SnapSeq:       snapSeq,
+				ChunkIndex:    chunkIdx,
+				Entries:       readResp.Entries,
+				Final:         readResp.Done,
+			}, replicateChunk)
+			require.NoError(t, ierr)
+			if readResp.Done {
+				break
+			}
+			chunkIdx++
+			readResp, rerr = srcPri.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+				PartitionID:    partID,
+				OwnershipEpoch: srcEpoch,
+				SnapID:         snapID,
+				Cursor:         readResp.NextCursor,
+				MaxBytes:       4 << 10,
+			})
+			require.NoError(t, rerr)
+		}
+		srcPri.ClosePartitionSnapshotSession(snapID)
+		dstRF3.flushAll(ctx)
+		return snapSeq
+	}
+
+	snapSeq := streamSnap(10)
+	writerWG.Wait()
+	srcRF3.flushAll(ctx)
+
+	// Snap P0-4: Start a retarget attempt at targetGen = 11 with chunk 0 only,
+	// then abort it by sending a corrupt chunk 1; verify previously installed
+	// staging copy at targetGen 10 on dstPri is completely intact!
+	readAborted, err := srcPri.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+		PartitionID:    partID,
+		OwnershipEpoch: srcEpoch,
+		MaxBytes:       4 << 10,
+	})
+	require.NoError(t, err)
+	if !readAborted.Done {
+		_, err = dstPri.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+			PartitionID:   partID,
+			ExpectedEpoch: dstEpoch,
+			TargetGen:     11,
+			SnapID:        readAborted.SnapID,
+			SnapSeq:       readAborted.SnapSeq,
+			ChunkIndex:    0,
+			Entries:       readAborted.Entries,
+			Final:         false,
+		})
+		require.NoError(t, err)
+		// Abort by passing mismatched chunk index -> detaches buffer cleanly.
+		_, abortErr := dstPri.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+			PartitionID:   partID,
+			ExpectedEpoch: dstEpoch,
+			TargetGen:     11,
+			SnapID:        readAborted.SnapID,
+			SnapSeq:       readAborted.SnapSeq,
+			ChunkIndex:    99,
+			Entries:       nil,
+			Final:         false,
+		})
+		require.Error(t, abortErr)
+	}
+	srcPri.ClosePartitionSnapshotSession(readAborted.SnapID)
+	// Previous staging copy must still be mounted and readable by PartitionStatus.
+	dstStAfterAbort, err := dstPri.PartitionStatus(ctx, PartStatusReq{PartitionID: partID})
+	require.NoError(t, err)
+	require.True(t, dstStAfterAbort.SnapInstalled)
+	require.Equal(t, snapSeq, dstStAfterAbort.DurableSeq)
+
+	// Re-stream cleanly at targetGen = 12 so tail continues from a fresh cut.
+	snapSeq = streamSnap(12)
+
+	// Snap P0-2: Take live confirmed leases in the tail window (after snapSeq),
+	// extend one, commit-lease one, and leave one actively leased across cutover!
+	claimTail, err := srcPri.ClaimBatch(ctx, partID, srcEpoch, queuev2.ClaimBatchReq{
+		Pointer:    ptr,
+		MaxItems:   2,
+		LeaseTTLMS: 60_000,
+		ClientID:   "tail-worker",
+	})
+	require.NoError(t, err)
+	require.Len(t, claimTail.Items, 2)
+
+	// CommitLease item 0 in the tail (acks item 0 and enqueues follow-up).
+	delete(expected, string(claimTail.Items[0].ItemID))
+	followPayload := []byte("tail-commit-lease-next")
+	_, err = srcPri.CommitLease(ctx, partID, srcEpoch, queuev2.CommitLeaseReq{
+		Ack: queuev2.AckLeaseReq{
+			ItemKey:  claimTail.Items[0].ItemKey,
+			Token:    claimTail.Items[0].Token,
+			ClientID: "tail-worker",
+		},
+		Next: []stqueue.EnqueueReq{
+			makeTestEnqueueReq(ptr, "tail-followup", nowMS, followPayload),
+		},
+	})
+	require.NoError(t, err)
+	expected["tail-followup"] = followPayload
+
+	// Extend item 1 in the tail and keep its epoch-1 LogicalLeaseToken active!
+	carriedLease := claimTail.Items[1]
+	require.Equal(t, srcEpoch, carriedLease.Token.OwnershipEpoch)
+	require.NoError(t, srcPri.ExtendLease(ctx, partID, srcEpoch, queuev2.ExtendLeaseReq{
+		ItemKey:       carriedLease.ItemKey,
+		Token:         carriedLease.Token,
+		NewLeaseTTLMS: 120_000,
+		ClientID:      "tail-worker",
+	}))
+	srcRF3.flushAll(ctx)
+
+	// Freeze source, transfer tail, activate destination, publish CP activation.
+	fResp, err := srcPri.FreezePartition(ctx, PartFreezeReq{PartitionID: partID, ExpectedEpoch: srcEpoch})
+	require.NoError(t, err)
+	require.True(t, fResp.Committed)
+
+	afterSeq := snapSeq
+	for afterSeq < fResp.FrozenAtSeq {
+		tResp, terr := srcPri.FetchPartitionTail(ctx, PartTailFetchReq{
+			PartitionID:    partID,
+			OwnershipEpoch: srcEpoch,
+			AfterSeq:       afterSeq,
+			MaxBytes:       1 << 20,
+		})
+		require.NoError(t, terr)
+		if len(tResp.Batches) == 0 {
+			break
+		}
+		itResp, iterr := dstPri.InstallPartitionTail(ctx, PartTailInstallReq{
+			PartitionID:   partID,
+			ExpectedEpoch: dstEpoch,
+			TargetGen:     12,
+			Batches:       tResp.Batches,
+		})
+		require.NoError(t, iterr)
+		afterSeq = itResp.DurableSeq
+	}
+	dstRF3.flushAll(ctx)
+
+	_, err = dstPri.ActivatePartition(ctx, PartActivateReq{
+		PartitionID: partID,
+		Epoch:       dstEpoch,
+		TargetGen:   12,
+		ExpectedSeq: fResp.FrozenAtSeq,
+	}, nil)
+	require.NoError(t, err)
+	dstRF3.markCPActivated(partID, dstEpoch)
+	dstRF3.flushAll(ctx)
+
+	// Snap P0-2 verification: Ack the tail-leased item on destination using its
+	// epoch-1 LogicalLeaseToken (must succeed because TokenEpoch was preserved)!
+	gotCarriedPayload, err := dstPri.ReadLeasedPayload(ctx, partID, dstEpoch, carriedLease.ItemKey)
+	require.NoError(t, err)
+	require.Equal(t, expected[string(carriedLease.ItemID)], gotCarriedPayload)
+	require.NoError(t, dstPri.AckLease(ctx, partID, dstEpoch, queuev2.AckLeaseReq{
+		ItemKey:  carriedLease.ItemKey,
+		Token:    carriedLease.Token,
+		ClientID: "tail-worker",
+	}))
+	delete(expected, string(carriedLease.ItemID))
+
+	// Snap P0-5: Strengthened group-level FileSnapshotStore catchup:
+	// 1. Assert SnapshotFamilyAux files are present in PinSnapshotWithHandle.
+	// 2. Inject corrupt FinalizeSnapshotFile(Aux) and verify clean retry.
+	// 3. Simulate crash mid-catchup -> reopen reports NeedsCatchup() == true.
+	// 4. Complete clean catchup on reopened node -> promote & drain 100% of items!
+	dstRF3.flushAll(ctx)
+	snapLSN := dstPri.CommittedLSN()
+	require.NoError(t, dstPri.FlushForSnapshot(ctx, snapLSN, 0))
+	pinID, pinnedLSN, snapFiles, releasePin, err := dstPri.PinSnapshotWithHandle(snapLSN)
+	require.NoError(t, err)
+	defer releasePin()
+
+	var auxCount int
+	for _, sf := range snapFiles {
+		if sf.Family == SnapshotFamilyAux {
+			auxCount++
+		}
+	}
+	require.GreaterOrEqual(t, auxCount, 1, "group snapshot must include SnapshotFamilyAux coldlog files")
+
+	catchupBacking := newTestQGroupBacking(8888)
+	catchupBacking.requireAlignedIO = true
+	catchupNode := openTestQGroupNode(t, 501, "catchup-fol", clk, catchupBacking, testQGroupOpts{
+		usePebble:        true,
+		requireAlignedIO: true,
+		commitTracking:   true,
+		initialRole:      queuev2.RoleFollower,
+	})
+
+	// Test crash mid-catchup: WipeForInstall + write 1 file + close without ResetFromSnapshot.
+	require.NoError(t, catchupNode.group.WipeForInstall())
+	require.NoError(t, catchupNode.group.WriteSnapshotChunk(snapFiles[0].Family, snapFiles[0].Name, 0, []byte("partial")))
+	catchupNode.close()
+
+	// Reopen after crash mid-catchup -> install marker must force NeedsCatchup() == true!
+	catchupNode = openTestQGroupNode(t, 501, "catchup-fol", clk, catchupBacking, testQGroupOpts{
+		usePebble:        true,
+		requireAlignedIO: true,
+		commitTracking:   true,
+		initialRole:      queuev2.RoleFollower,
+	})
+	defer catchupNode.close()
+	require.True(t, catchupNode.group.NeedsCatchup(), "crash mid-catchup must latch NeedsCatchup on reopen")
+
+	// Retry full catchup, injecting one corrupt Aux Finalize checksum first!
+	require.NoError(t, catchupNode.group.WipeForInstall())
+	testedCorruptAux := false
+	for _, sf := range snapFiles {
+		streamOne := func(corruptChecksum bool) error {
+			buf := make([]byte, 8<<10)
+			var off int64
+			for {
+				n, rerr := dstPri.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, off, buf)
+				if n > 0 {
+					if werr := catchupNode.group.WriteSnapshotChunk(sf.Family, sf.Name, off, buf[:n]); werr != nil {
+						return werr
+					}
+					off += int64(n)
+				}
+				if rerr != nil || n == 0 {
+					break
+				}
+			}
+			wantCRC := sf.Checksum
+			if corruptChecksum {
+				wantCRC ^= 0xDEADBEEF
+			}
+			return catchupNode.group.FinalizeSnapshotFile(sf.Family, sf.Name, wantCRC)
+		}
+		if sf.Family == SnapshotFamilyAux && !testedCorruptAux {
+			testedCorruptAux = true
+			require.ErrorIs(t, streamOne(true), ErrInvalidMessage, "corrupt aux checksum must fail FinalizeSnapshotFile")
+		}
+		require.NoError(t, streamOne(false), "clean retry of %s must succeed", sf.Name)
+	}
+	require.True(t, testedCorruptAux)
+
+	term, _, _, prefixHash := dstPri.WALState()
+	require.NoError(t, catchupNode.group.ResetFromSnapshot(term, pinnedLSN, prefixHash))
+	require.False(t, catchupNode.group.NeedsCatchup())
+
+	// Promote catchupNode to standalone RF1 primary and drain 100% of remaining expected items!
+	catchupNode.group.SetReplicationHook(rf1CommitHook{g: catchupNode.group})
+	catchupNode.group.Unfence(term + 1)
+	catchupNode.group.OnBecamePrimary()
+	catchupNode.group.MarkCPActivated(partID, dstEpoch)
+	clk.Advance(15 * time.Minute)
+
+	got := make(map[string][]byte)
+	for {
+		claim, err := catchupNode.group.ClaimBatch(ctx, partID, dstEpoch, queuev2.ClaimBatchReq{
+			Pointer:    ptr,
+			MaxItems:   10,
+			LeaseTTLMS: 30_000,
+			ClientID:   "catchup-drainer",
+		})
+		require.NoError(t, err)
+		if len(claim.Items) == 0 {
+			break
+		}
+		for _, it := range claim.Items {
+			got[string(it.ItemID)] = append([]byte(nil), it.Payload...)
+			require.NoError(t, catchupNode.group.AckLease(ctx, partID, dstEpoch, queuev2.AckLeaseReq{
+				ItemKey:  it.ItemKey,
+				Token:    it.Token,
+				ClientID: "catchup-drainer",
+			}))
+		}
+	}
+	require.Equal(t, expected, got)
+}
+
+// TestQueueGroupRegression_PostWALReclaimNewPartCrash verifies Core P0-4:
+// creating a brand-new partition after WAL reclamation and crashing before
+// checkpointing never wipes the healthy group on reopen.
+func TestQueueGroupRegression_PostWALReclaimNewPartCrash(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_500_000, 0))
+	backing := newTestQGroupBacking(9100)
+	backing.requireAlignedIO = true
+
+	openNode := func() *testQGroupNode {
+		return openTestQGroupNode(t, 601, "n1", clk, backing, testQGroupOpts{
+			usePebble:        true,
+			requireAlignedIO: true,
+			deferEngineApply: true,
+		})
+	}
+
+	n := openNode()
+	const (
+		p1  partition.PartitionID    = 1
+		p2  partition.PartitionID    = 2
+		ep1 partition.OwnershipEpoch = 1
+	)
+	ptr1 := makeTestPtr(1, 1)
+	ptr2 := makeTestPtr(2, 1)
+	nowMS := clk.NowMS()
+
+	require.NoError(t, n.group.InitPartition(ctx, p1, ep1))
+	n.group.MarkCPActivated(p1, ep1)
+	_, err := n.group.Enqueue(ctx, p1, ep1, makeTestEnqueueReq(ptr1, "p1-before-reclaim", nowMS-5, []byte("p1-data")))
+	require.NoError(t, err)
+	require.NoError(t, n.group.FlushPendingReplicatedContext(ctx))
+	_, err = n.group.Checkpoint(ctx)
+	require.NoError(t, err)
+	require.NoError(t, n.group.ReclaimWALContext(ctx))
+
+	// Now create p2 after WAL reclamation, enqueue an item, flush apply (without
+	// checkpointing p2), and crash!
+	require.NoError(t, n.group.InitPartition(ctx, p2, ep1))
+	n.group.MarkCPActivated(p2, ep1)
+	_, err = n.group.Enqueue(ctx, p2, ep1, makeTestEnqueueReq(ptr2, "p2-after-reclaim", nowMS-5, []byte("p2-data")))
+	require.NoError(t, err)
+	require.NoError(t, n.group.FlushPendingReplicatedContext(ctx))
+	n.close()
+
+	// Reopen: must not fail or latch NeedsCatchup, and both p1 and p2 must survive.
+	n = openNode()
+	defer n.close()
+	require.False(t, n.group.NeedsCatchup())
+	n.group.MarkCPActivated(p1, ep1)
+	n.group.MarkCPActivated(p2, ep1)
+
+	c1, err := n.group.ClaimBatch(ctx, p1, ep1, queuev2.ClaimBatchReq{Pointer: ptr1, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "c"})
+	require.NoError(t, err)
+	require.Len(t, c1.Items, 1)
+	require.Equal(t, []byte("p1-data"), c1.Items[0].Payload)
+
+	c2, err := n.group.ClaimBatch(ctx, p2, ep1, queuev2.ClaimBatchReq{Pointer: ptr2, MaxItems: 5, LeaseTTLMS: 10_000, ClientID: "c"})
+	require.NoError(t, err)
+	require.Len(t, c2.Items, 1)
+	require.Equal(t, []byte("p2-data"), c2.Items[0].Payload)
+}
+
+// TestQueueGroupRegression_PebbleFlushedFreezeUnfreezeAndCkptOrderCrash verifies
+// Core P0-5 and Core P0-6:
+// - Pebble-flushed Freeze + Unfreeze ahead of qv2.Checkpoint recovers cleanly
+// - Crash before flushDBContext preserves Pebble outbox outcomes via WAL replay
+func TestQueueGroupRegression_PebbleFlushedFreezeUnfreezeAndCkptOrderCrash(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_600_000, 0))
+	backing := newTestQGroupBacking(9200)
+	backing.requireAlignedIO = true
+
+	openNode := func() *testQGroupNode {
+		return openTestQGroupNode(t, 602, "n1", clk, backing, testQGroupOpts{
+			usePebble:        true,
+			requireAlignedIO: true,
+			deferEngineApply: true,
+		})
+	}
+
+	n := openNode()
+	const (
+		partID    partition.PartitionID    = 5
+		srcPartID partition.PartitionID    = 88
+		ep1       partition.OwnershipEpoch = 1
+		ep2       partition.OwnershipEpoch = 2
+	)
+	ptr := makeTestPtr(5, 1)
+	nowMS := clk.NowMS()
+
+	require.NoError(t, n.group.InitPartition(ctx, partID, ep1))
+	n.group.MarkCPActivated(partID, ep1)
+	require.NoError(t, n.group.FlushPendingReplicatedContext(ctx))
+
+	// Enqueue an item + deliver an outbox item at ep1, then Freeze + Unfreeze -> ep2.
+	_, err := n.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, "pre-freeze-item", nowMS-5, []byte("pre-freeze")))
+	require.NoError(t, err)
+	obRaw, err := EncodeEnqueueOutboxPayload(makeTestEnqueueReq(ptr, "pre-freeze-ob", nowMS-4, []byte("pre-freeze-ob-val")))
+	require.NoError(t, err)
+	obKey := outbox.OpKey{SourcePartID: srcPartID, SourceOpID: 1}
+	_, err = n.group.DeliverOutbox(ctx, partID, ep1, outbox.Intent{
+		Key:        obKey,
+		DestPartID: partID,
+		Kind:       outbox.OpKindEnqueue,
+		Payload:    obRaw,
+	})
+	require.NoError(t, err)
+
+	fResp, err := n.group.FreezePartition(ctx, PartFreezeReq{PartitionID: partID, ExpectedEpoch: ep1})
+	require.NoError(t, err)
+	require.True(t, fResp.Committed)
+	_, err = n.group.UnfreezePartition(ctx, PartUnfreezeReq{PartitionID: partID, ExpectedEpoch: ep1, NewEpoch: ep2})
+	require.NoError(t, err)
+	require.NoError(t, n.group.FlushPendingReplicatedContext(ctx))
+
+	// Write one more item at ep2 without calling Checkpoint (so Pebble may flush
+	// ahead of qgroup_ckpt.bin) and crash!
+	_, err = n.group.Enqueue(ctx, partID, ep2, makeTestEnqueueReq(ptr, "post-unfreeze-item", nowMS-3, []byte("post-unfreeze")))
+	require.NoError(t, err)
+	require.NoError(t, n.group.FlushPendingReplicatedContext(ctx))
+	_, err = n.group.flushDBContext(ctx)
+	require.NoError(t, err)
+	n.close()
+
+	// Reopen: must recover cleanly with zero ErrStaleEpoch / ErrPartitionFrozen.
+	n = openNode()
+	defer n.close()
+	require.False(t, n.group.NeedsCatchup())
+	n.group.MarkCPActivated(partID, ep2)
+
+	out, found, err := n.group.OutboxSparseOutcome(partID, obKey)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, outbox.OutcomeAccepted, out.Code)
+
+	claim, err := n.group.ClaimBatch(ctx, partID, ep2, queuev2.ClaimBatchReq{
+		Pointer:    ptr,
+		MaxItems:   10,
+		LeaseTTLMS: 30_000,
+		ClientID:   "recover-check",
+	})
+	require.NoError(t, err)
+	require.Len(t, claim.Items, 3)
+}
+
+// TestQueueGroupRegression_ReclaimUnderActiveSnapPinAndPreStageRewind verifies:
+//   - Core P0-7 / Snap P1-2 & P1-3: ReclaimPartition while PinSnapshotWithHandle
+//     holds a coldlog.SnapshotPin completes with zero race and cleans up coldlog
+//     once releasePin() runs.
+//   - Core P0-2: pre-stage abort rewinds queuev2 PartitionSeq without leaving a gap.
+func TestQueueGroupRegression_ReclaimUnderActiveSnapPinAndPreStageRewind(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_700_000, 0))
+	backing := newTestQGroupBacking(9300)
+	n := openTestQGroupNode(t, 603, "n1", clk, backing, testQGroupOpts{
+		usePebble:          true,
+		coldLogSegmentSize: 8 << 10,
+		directColdLeadMS:   60_000,
+	})
+	defer n.close()
+
+	const (
+		partID partition.PartitionID    = 12
+		ep1    partition.OwnershipEpoch = 1
+	)
+	ptr := makeTestPtr(12, 1)
+	nowMS := clk.NowMS()
+	farFutureMS := nowMS + 10*60_000
+
+	require.NoError(t, n.group.InitPartition(ctx, partID, ep1))
+	n.group.MarkCPActivated(partID, ep1)
+
+	for i := range 6 {
+		_, err := n.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, fmt.Sprintf("cold-%d", i), farFutureMS+int64(i), bytes.Repeat([]byte("P"), 2048)))
+		require.NoError(t, err)
+	}
+	seqBeforeAbort := n.group.Partition(partID).AppliedSeq()
+
+	// P0-2: Trigger pre-stage abort via canceled context on Enqueue -> must NOT
+	// advance PartitionSeq!
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err := n.group.Enqueue(canceledCtx, partID, ep1, makeTestEnqueueReq(ptr, "aborted-item", nowMS, []byte("x")))
+	require.Error(t, err)
+	respNext, err := n.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, "after-abort", nowMS, []byte("ok")))
+	require.NoError(t, err)
+	require.Equal(t, seqBeforeAbort+1, respNext.Seq, "pre-stage abort must not leave a PartitionSeq gap")
+
+	// Pin a group snapshot holding a coldlog.SnapshotPin on partID.
+	snapLSN := n.group.CommittedLSN()
+	require.NoError(t, n.group.FlushForSnapshot(ctx, snapLSN, 0))
+	pinID, _, snapFiles, releasePin, err := n.group.PinSnapshotWithHandle(snapLSN)
+	require.NoError(t, err)
+
+	// Reclaim partID while the group snapshot pin is still active!
+	recResp, err := n.group.ReclaimPartition(ctx, PartReclaimReq{
+		PartitionID:        partID,
+		ReclaimBelowEpoch:  ep1 + 1,
+		ExpectedLocalEpoch: ep1,
+	})
+	require.NoError(t, err)
+	require.True(t, recResp.Reclaimed)
+
+	// Reading pinned aux coldlog files must still succeed cleanly while pinned.
+	auxReads := 0
+	for _, sf := range snapFiles {
+		if sf.Family != SnapshotFamilyAux {
+			continue
+		}
+		buf := make([]byte, 4096)
+		rn, rerr := n.group.ReadSnapshotChunkForPin(pinID, sf.Family, sf.Name, 0, buf)
+		require.NoError(t, rerr)
+		require.Greater(t, rn, 0)
+		auxReads++
+	}
+	require.GreaterOrEqual(t, auxReads, 1)
+
+	// Releasing the pin must close the deferred coldLog and remove part-<id> files!
+	releasePin()
+	partFS, err := backing.coldFSFor(partID)
+	require.NoError(t, err)
+	leftover, err := partFS.List()
+	require.NoError(t, err)
+	require.Empty(t, leftover, "deferred reclaimed coldlog files must be removed once snapshot pin releases")
+}
+
+// TestQueueGroupRegression_RF3OutboxUncommittedRetryAndTailPagination exercises:
+//   - Outbox P0-1: uncommitted outboxStaging retry blocks on WaitCommittedSinceReset
+//   - Outbox P0-3: cold duplicate delivered via OpKindEnqueue persists OutboxReasonDuplicateItem
+//     without emitting a diverging OpEnqueue WALOp
+//   - RF3 follower replay of 0xF1 outbox records + failover inside DeferEngineApply window
+//   - Outbox delivery & paginated RetireOutbox (HasMore == true) in snapshot and tail (S, F]
+//   - Crash & reopen preserving durable RetiredThroughOpID
+func TestQueueGroupRegression_RF3OutboxUncommittedRetryAndTailPagination(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_800_000, 0))
+
+	opts := testQGroupOpts{
+		usePebble:        true,
+		deferEngineApply: true,
+		directColdLeadMS: 60_000,
+		hotHeadMaxItems:  4,
+	}
+	srcRF3 := newTestRF3QueueGroup(t, 700, clk, opts, 9400)
+	dstRF3 := newTestRF3QueueGroup(t, 701, clk, opts, 9500)
+
+	const (
+		destPart partition.PartitionID    = 41
+		srcPart  partition.PartitionID    = 77
+		ep1      partition.OwnershipEpoch = 1
+		ep2      partition.OwnershipEpoch = 2
+	)
+	pri := srcRF3.primaryNode().group
+	require.NoError(t, pri.InitPartition(ctx, destPart, ep1))
+	srcRF3.markCPActivated(destPart, ep1)
+	srcRF3.flushAll(ctx)
+
+	ptr := makeTestPtr(41, 1)
+	nowMS := clk.NowMS()
+	farFutureMS := nowMS + 10*60_000
+
+	// Seed a cold item via direct Enqueue, flush, then deliver an outbox OpKindEnqueue
+	// with the same ItemID -> must persist OutboxReasonDuplicateItem without diverging!
+	coldDupReq := makeTestEnqueueReq(ptr, "cold-dup-item", farFutureMS, bytes.Repeat([]byte("D"), 512))
+	_, err := pri.Enqueue(ctx, destPart, ep1, coldDupReq)
+	require.NoError(t, err)
+	srcRF3.flushAll(ctx)
+
+	coldDupRaw, err := EncodeEnqueueOutboxPayload(coldDupReq)
+	require.NoError(t, err)
+	dupKey := outbox.OpKey{SourcePartID: srcPart, SourceOpID: 1}
+	dupRes, err := pri.DeliverOutbox(ctx, destPart, ep1, outbox.Intent{
+		Key:        dupKey,
+		DestPartID: destPart,
+		Kind:       outbox.OpKindEnqueue,
+		Payload:    coldDupRaw,
+	})
+	require.NoError(t, err)
+	require.Equal(t, outbox.DeliveryApplied, dupRes.Status)
+	require.Equal(t, outbox.OutcomeRejected, dupRes.Outcome.Code)
+	require.Equal(t, OutboxReasonDuplicateItem, dupRes.Outcome.Reason)
+
+	// Outbox P0-1: Pause replication so a new DeliverOutbox stages into WAL and
+	// outboxStaging but CANNOT quorum-commit yet; verify a concurrent retry does
+	// NOT return an uncommitted DeliveryCachedOutcome before commit!
+	item1Req := makeTestEnqueueReq(ptr, "uncommitted-ob-1", nowMS-5, []byte("uncommitted-val"))
+	item1Raw, err := EncodeEnqueueOutboxPayload(item1Req)
+	require.NoError(t, err)
+	key1 := outbox.OpKey{SourcePartID: srcPart, SourceOpID: 2}
+	intent1 := outbox.Intent{Key: key1, DestPartID: destPart, Kind: outbox.OpKindEnqueue, Payload: item1Raw}
+
+	srcRF3.pauseRepl()
+	firstDone := make(chan error, 1)
+	go func() {
+		_, derr := pri.DeliverOutbox(ctx, destPart, ep1, intent1)
+		firstDone <- derr
+	}()
+	// Wait until intent1 is staged in outboxStaging (still uncommitted!).
+	require.Eventually(t, func() bool {
+		_, ok, _ := pri.OutboxSparseOutcome(destPart, key1)
+		return ok
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Retry with short timeout while replication is paused: must time out waiting
+	// for commit, never returning uncommitted DeliveryCachedOutcome.
+	shortCtx, shortCancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	_, retryBlockedErr := pri.DeliverOutbox(shortCtx, destPart, ep1, intent1)
+	shortCancel()
+	require.Error(t, retryBlockedErr, "uncommitted staged outcome must not be returned before quorum commit")
+
+	// Resume replication -> original delivery AND retry both succeed cleanly!
+	srcRF3.resumeRepl()
+	require.NoError(t, <-firstDone)
+
+	retryOK, err := pri.DeliverOutbox(ctx, destPart, ep1, intent1)
+	require.NoError(t, err)
+	require.Equal(t, outbox.DeliveryCachedOutcome, retryOK.Status)
+	require.Equal(t, outbox.OutcomeAccepted, retryOK.Outcome.Code)
+
+	// Deliver 3 more outbox items inside the DeferEngineApply window and fail over!
+	for i := 3; i <= 5; i++ {
+		raw, rerr := EncodeEnqueueOutboxPayload(makeTestEnqueueReq(ptr, fmt.Sprintf("ob-batch-%d", i), nowMS-4+int64(i), []byte(fmt.Sprintf("val-%d", i))))
+		require.NoError(t, rerr)
+		res, derr := pri.DeliverOutbox(ctx, destPart, ep1, outbox.Intent{
+			Key:        outbox.OpKey{SourcePartID: srcPart, SourceOpID: partition.PartitionSeq(i)},
+			DestPartID: destPart,
+			Kind:       outbox.OpKindEnqueue,
+			Payload:    raw,
+		})
+		require.NoError(t, derr)
+		require.Equal(t, outbox.DeliveryApplied, res.Status)
+	}
+
+	// Fail over to Follower 1 and verify RF3 followers replayed 0xF1 outbox records!
+	srcRF3.failoverTo(1)
+	pri2 := srcRF3.primaryNode().group
+	pri2.MarkCPActivated(destPart, ep1)
+	srcRF3.flushAll(ctx)
+
+	// Snapshot destPart -> dstRF3, then deliver 1 more outbox item AND paginated
+	// RetireOutbox (maxPrune=2 -> HasMore == true!) in the tail window (S, F]!
+	dstPri := dstRF3.primaryNode().group
+	readResp, err := pri2.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+		PartitionID:    destPart,
+		OwnershipEpoch: ep1,
+		MaxBytes:       64 << 10,
+	})
+	require.NoError(t, err)
+	snapID := readResp.SnapID
+	snapSeq := readResp.SnapSeq
+	chunkIdx := uint64(0)
+	for {
+		_, ierr := dstPri.InstallPartitionSnapshotChunkWithFollowers(ctx, PartSnapInstallReq{
+			PartitionID:   destPart,
+			ExpectedEpoch: ep2,
+			TargetGen:     3,
+			SnapID:        snapID,
+			SnapSeq:       snapSeq,
+			ChunkIndex:    chunkIdx,
+			Entries:       readResp.Entries,
+			Final:         readResp.Done,
+		}, func(fctx context.Context, freq PartSnapInstallReq) error {
+			for _, f := range dstRF3.followerNodes() {
+				if _, serr := f.group.StagePartitionSnapshotChunk(fctx, freq); serr != nil {
+					return serr
+				}
+			}
+			return nil
+		})
+		require.NoError(t, ierr)
+		if readResp.Done {
+			break
+		}
+		chunkIdx++
+		readResp, err = pri2.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+			PartitionID:    destPart,
+			OwnershipEpoch: ep1,
+			SnapID:         snapID,
+			Cursor:         readResp.NextCursor,
+			MaxBytes:       64 << 10,
+		})
+		require.NoError(t, err)
+	}
+	pri2.ClosePartitionSnapshotSession(snapID)
+
+	// Tail outbox delivery + paginated RetireOutbox (maxPrune=2 -> HasMore==true).
+	tailRaw, err := EncodeEnqueueOutboxPayload(makeTestEnqueueReq(ptr, "ob-tail-6", nowMS, []byte("val-tail-6")))
+	require.NoError(t, err)
+	tailRes, err := pri2.DeliverOutbox(ctx, destPart, ep1, outbox.Intent{
+		Key:        outbox.OpKey{SourcePartID: srcPart, SourceOpID: 6},
+		DestPartID: destPart,
+		Kind:       outbox.OpKindEnqueue,
+		Payload:    tailRaw,
+	})
+	require.NoError(t, err)
+	require.Equal(t, outbox.DeliveryApplied, tailRes.Status)
+
+	retPage1, err := pri2.RetireOutbox(ctx, destPart, ep1, srcPart, 6, 2)
+	require.NoError(t, err)
+	require.True(t, retPage1.HasMore, "maxPrune=2 over 6 sparse outcomes must paginate with HasMore=true")
+	retPage2, err := pri2.RetireOutbox(ctx, destPart, ep1, srcPart, 6, 10)
+	require.NoError(t, err)
+	require.False(t, retPage2.HasMore)
+	require.Equal(t, partition.PartitionSeq(6), retPage2.AppliedThrough)
+
+	fResp, err := pri2.FreezePartition(ctx, PartFreezeReq{PartitionID: destPart, ExpectedEpoch: ep1})
+	require.NoError(t, err)
+	afterSeq := snapSeq
+	for afterSeq < fResp.FrozenAtSeq {
+		tResp, terr := pri2.FetchPartitionTail(ctx, PartTailFetchReq{
+			PartitionID:    destPart,
+			OwnershipEpoch: ep1,
+			AfterSeq:       afterSeq,
+			MaxBytes:       1 << 20,
+		})
+		require.NoError(t, terr)
+		if len(tResp.Batches) == 0 {
+			break
+		}
+		itResp, iterr := dstPri.InstallPartitionTail(ctx, PartTailInstallReq{
+			PartitionID:   destPart,
+			ExpectedEpoch: ep2,
+			TargetGen:     3,
+			Batches:       tResp.Batches,
+		})
+		require.NoError(t, iterr)
+		afterSeq = itResp.DurableSeq
+	}
+	_, err = dstPri.ActivatePartition(ctx, PartActivateReq{
+		PartitionID: destPart,
+		Epoch:       ep2,
+		TargetGen:   3,
+		ExpectedSeq: fResp.FrozenAtSeq,
+	}, nil)
+	require.NoError(t, err)
+	dstRF3.markCPActivated(destPart, ep2)
+	dstRF3.flushAll(ctx)
+
+	// Verify dstRF3 primary AND follower 1 (after failover!) hold RetiredThrough=6
+	// and reject delayed duplicates with DeliveryAlreadyRetired!
+	dstRF3.failoverTo(1)
+	dstNewPri := dstRF3.primaryNode().group
+	dstNewPri.MarkCPActivated(destPart, ep2)
+
+	rt, err := dstNewPri.OutboxRetiredThrough(destPart, srcPart)
+	require.NoError(t, err)
+	require.Equal(t, partition.PartitionSeq(6), rt)
+	delayed, err := dstNewPri.DeliverOutbox(ctx, destPart, ep2, intent1)
+	require.NoError(t, err)
+	require.Equal(t, outbox.DeliveryAlreadyRetired, delayed.Status)
+
+	// Crash & reopen dstNewPri on same backing and nodeID and verify RetiredThrough=6 survives!
+	dstNode := dstRF3.primaryNode()
+	dstNodeID := dstNode.nodeID
+	dstBacking := dstNode.backing
+	dstRF3.rep.Stop()
+	dstRF3.rep = nil
+	dstNode.close()
+	reopened := openTestQGroupNode(t, 701, dstNodeID, clk, dstBacking, testQGroupOpts{
+		usePebble:        true,
+		deferEngineApply: true,
+	})
+	defer reopened.close()
+	rtAfterCrash, err := reopened.group.OutboxRetiredThrough(destPart, srcPart)
+	require.NoError(t, err)
+	require.Equal(t, partition.PartitionSeq(6), rtAfterCrash)
+}
+
+// TestQueueGroupRegression_ConcurrentWriterReclaimNoDeadlock verifies Pass-2 P0-1:
+// ReclaimPartition drains in-flight primary writers BEFORE staging qPartOpReclaim
+// (rejecting new entrants via reclaimFencing), so applyUpTo never deadlocks
+// waiting on inFlightWrites while applying qPartOpReclaim.
+func TestQueueGroupRegression_ConcurrentWriterReclaimNoDeadlock(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_800_000, 0))
+	rf3 := newTestRF3QueueGroup(t, 800, clk, testQGroupOpts{
+		usePebble:          true,
+		coldLogSegmentSize: 8 << 10,
+		directColdLeadMS:   60_000,
+	}, 9500)
+	defer rf3.close()
+
+	const (
+		partID partition.PartitionID    = 15
+		ep1    partition.OwnershipEpoch = 1
+	)
+	ptr := makeTestPtr(15, 1)
+	nowMS := clk.NowMS()
+
+	pri := rf3.primaryNode().group
+	require.NoError(t, pri.InitPartition(ctx, partID, ep1))
+	rf3.markCPActivated(partID, ep1)
+	rf3.flushAll(ctx)
+
+	// Pause RF3 replication so an in-flight Enqueue holds inFlightWrites while
+	// blocked waiting for quorum commit.
+	rf3.pauseRepl()
+
+	writerErrCh := make(chan error, 1)
+	go func() {
+		_, err := pri.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, "in-flight-item", nowMS, []byte("payload")))
+		writerErrCh <- err
+	}()
+
+	// Wait until the concurrent writer enters beginWrite (inFlightWrites > 0).
+	part := pri.partition(partID)
+	require.NotNil(t, part)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		part.mu.RLock()
+		inFlight := part.inFlightWrites
+		part.mu.RUnlock()
+		if inFlight > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			rf3.resumeRepl()
+			t.Fatal("timed out waiting for concurrent writer to enter inFlightWrites")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Launch ReclaimPartition concurrently while the writer is still in flight.
+	type reclaimRes struct {
+		resp PartReclaimResp
+		err  error
+	}
+	reclaimCh := make(chan reclaimRes, 1)
+	go func() {
+		resp, err := pri.ReclaimPartition(ctx, PartReclaimReq{
+			PartitionID:        partID,
+			ReclaimBelowEpoch:  ep1 + 1,
+			ExpectedLocalEpoch: ep1,
+		})
+		reclaimCh <- reclaimRes{resp: resp, err: err}
+	}()
+
+	// Wait until ReclaimPartition engages reclaimFencing, then verify new writers
+	// are rejected immediately with ErrPartReclaimed rather than starving drain.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		part.mu.RLock()
+		fencing := part.reclaimFencing
+		part.mu.RUnlock()
+		if fencing {
+			break
+		}
+		if time.Now().After(deadline) {
+			rf3.resumeRepl()
+			t.Fatal("timed out waiting for ReclaimPartition to engage reclaimFencing")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	_, fencedErr := pri.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, "rejected-during-reclaim", nowMS, []byte("no")))
+	require.ErrorIs(t, fencedErr, ErrPartReclaimed)
+
+	// Resume replication: the in-flight writer commits and exits beginWrite,
+	// unblocking ReclaimPartition cleanly with zero deadlock.
+	rf3.resumeRepl()
+
+	select {
+	case werr := <-writerErrCh:
+		require.NoError(t, werr)
+	case <-time.After(10 * time.Second):
+		t.Fatal("in-flight writer deadlocked after resuming replication")
+	}
+
+	select {
+	case r := <-reclaimCh:
+		require.NoError(t, r.err)
+		require.True(t, r.resp.Reclaimed)
+	case <-time.After(10 * time.Second):
+		t.Fatal("ReclaimPartition deadlocked waiting on inFlightWrites")
+	}
+
+	rf3.flushAll(ctx)
+	for _, n := range rf3.nodes {
+		st, err := n.group.PartitionStatus(ctx, PartStatusReq{PartitionID: partID})
+		require.NoError(t, err)
+		require.True(t, st.Reclaimed, "node %s must have reclaimed partition", n.nodeID)
+	}
+}
+
+// TestQueueGroupRegression_PinReclaimBounceBackPreservesLiveColdlog verifies
+// Pass-2 P0-2: releasing an old catchup snapshot pin after a partition was
+// reclaimed and then bounced back to the same group must close the old coldlog
+// handle WITHOUT removing the live bounced-back partition's coldlog directory.
+func TestQueueGroupRegression_PinReclaimBounceBackPreservesLiveColdlog(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_900_000, 0))
+	g1Backing := newTestQGroupBacking(9600)
+	g2Backing := newTestQGroupBacking(9650)
+
+	g1Node := openTestQGroupNode(t, 810, "g1-n1", clk, g1Backing, testQGroupOpts{
+		usePebble:          true,
+		coldLogSegmentSize: 8 << 10,
+		directColdLeadMS:   60_000,
+	})
+	defer func() {
+		if g1Node != nil {
+			g1Node.close()
+		}
+	}()
+	g2Node := openTestQGroupNode(t, 811, "g2-n1", clk, g2Backing, testQGroupOpts{
+		usePebble:          true,
+		coldLogSegmentSize: 8 << 10,
+		directColdLeadMS:   60_000,
+	})
+	defer g2Node.close()
+
+	const (
+		partID partition.PartitionID    = 16
+		ep1    partition.OwnershipEpoch = 1
+		ep2    partition.OwnershipEpoch = 2
+		ep3    partition.OwnershipEpoch = 3
+	)
+	ptr := makeTestPtr(16, 1)
+	nowMS := clk.NowMS()
+	farFutureMS := nowMS + 10*60_000
+
+	require.NoError(t, g1Node.group.InitPartition(ctx, partID, ep1))
+	g1Node.group.MarkCPActivated(partID, ep1)
+
+	expectedPayloads := make(map[stqueue.ItemKey][]byte)
+	for i := range 6 {
+		key := fmt.Sprintf("ep1-cold-%d", i)
+		val := bytes.Repeat([]byte{byte('A' + i)}, 2048)
+		expectedPayloads[stqueue.HashItemID([]byte(key))] = val
+		_, err := g1Node.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, key, farFutureMS+int64(i), val))
+		require.NoError(t, err)
+	}
+
+	// Pin a group catchup snapshot on g1 while partID is at ep1.
+	snapLSN := g1Node.group.CommittedLSN()
+	require.NoError(t, g1Node.group.FlushForSnapshot(ctx, snapLSN, 0))
+	_, _, _, releasePin, err := g1Node.group.PinSnapshotWithHandle(snapLSN)
+	require.NoError(t, err)
+
+	// Helper to move partID from src to dst at targetEpoch/targetGen.
+	movePart := func(src, dst *QueueGroup, srcEp, dstEp partition.OwnershipEpoch, targetGen uint64) {
+		readResp, rerr := src.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+			PartitionID:    partID,
+			OwnershipEpoch: srcEp,
+			MaxBytes:       32 << 10,
+		})
+		require.NoError(t, rerr)
+		snapID := readResp.SnapID
+		snapSeq := readResp.SnapSeq
+		chunkIdx := uint64(0)
+		for {
+			_, ierr := dst.InstallPartitionSnapshotChunk(ctx, PartSnapInstallReq{
+				PartitionID:   partID,
+				ExpectedEpoch: dstEp,
+				TargetGen:     targetGen,
+				SnapID:        snapID,
+				SnapSeq:       snapSeq,
+				ChunkIndex:    chunkIdx,
+				Entries:       readResp.Entries,
+				Final:         readResp.Done,
+			})
+			require.NoError(t, ierr)
+			if readResp.Done {
+				break
+			}
+			chunkIdx++
+			readResp, rerr = src.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+				PartitionID:    partID,
+				OwnershipEpoch: srcEp,
+				SnapID:         snapID,
+				Cursor:         readResp.NextCursor,
+				MaxBytes:       32 << 10,
+			})
+			require.NoError(t, rerr)
+		}
+		src.ClosePartitionSnapshotSession(snapID)
+
+		fResp, ferr := src.FreezePartition(ctx, PartFreezeReq{
+			PartitionID:   partID,
+			ExpectedEpoch: srcEp,
+		})
+		require.NoError(t, ferr)
+		afterSeq := snapSeq
+		for afterSeq < fResp.FrozenAtSeq {
+			tResp, terr := src.FetchPartitionTail(ctx, PartTailFetchReq{
+				PartitionID:    partID,
+				OwnershipEpoch: srcEp,
+				AfterSeq:       afterSeq,
+				MaxBytes:       1 << 20,
+			})
+			require.NoError(t, terr)
+			if len(tResp.Batches) == 0 {
+				break
+			}
+			itResp, iterr := dst.InstallPartitionTail(ctx, PartTailInstallReq{
+				PartitionID:   partID,
+				ExpectedEpoch: dstEp,
+				TargetGen:     targetGen,
+				Batches:       tResp.Batches,
+			})
+			require.NoError(t, iterr)
+			afterSeq = itResp.DurableSeq
+		}
+		_, aerr := dst.ActivatePartition(ctx, PartActivateReq{
+			PartitionID: partID,
+			Epoch:       dstEp,
+			TargetGen:   targetGen,
+			ExpectedSeq: fResp.FrozenAtSeq,
+		}, nil)
+		require.NoError(t, aerr)
+		dst.MarkCPActivated(partID, dstEp)
+	}
+
+	// Move G1 (ep1) -> G2 (ep2) and enqueue more cold items on G2.
+	movePart(g1Node.group, g2Node.group, ep1, ep2, 1)
+	for i := range 6 {
+		key := fmt.Sprintf("ep2-cold-%d", i)
+		val := bytes.Repeat([]byte{byte('a' + i)}, 2048)
+		expectedPayloads[stqueue.HashItemID([]byte(key))] = val
+		_, err := g2Node.group.Enqueue(ctx, partID, ep2, makeTestEnqueueReq(ptr, key, farFutureMS+100+int64(i), val))
+		require.NoError(t, err)
+	}
+
+	// Reclaim partID on G1 while the ep1 group snapshot pin is still active!
+	recResp, err := g1Node.group.ReclaimPartition(ctx, PartReclaimReq{
+		PartitionID:        partID,
+		ReclaimBelowEpoch:  ep2,
+		ExpectedLocalEpoch: ep1,
+	})
+	require.NoError(t, err)
+	require.True(t, recResp.Reclaimed)
+
+	// Bounce partID BACK from G2 (ep2) -> G1 (ep3) BEFORE releasing the old pin!
+	movePart(g2Node.group, g1Node.group, ep2, ep3, 2)
+
+	// Release the old ep1 catchup pin: must NOT delete G1's live ep3 coldlog dir!
+	releasePin()
+
+	partFS, err := g1Backing.coldFSFor(partID)
+	require.NoError(t, err)
+	liveFiles, err := partFS.List()
+	require.NoError(t, err)
+	require.NotEmpty(t, liveFiles, "releasing old pin after bounce-back must preserve live coldlog files")
+
+	// Crash & reopen G1 and verify all 12 cold items drain with exact payloads!
+	g1Node.close()
+	g1Node = nil
+	reopened := openTestQGroupNode(t, 810, "g1-n1", clk, g1Backing, testQGroupOpts{
+		usePebble:          true,
+		coldLogSegmentSize: 8 << 10,
+		directColdLeadMS:   60_000,
+	})
+	defer reopened.close()
+	reopened.group.MarkCPActivated(partID, ep3)
+
+	clk.Advance(15 * time.Minute)
+	drained := make(map[stqueue.ItemKey][]byte)
+	for len(drained) < len(expectedPayloads) {
+		clResp, cerr := reopened.group.ClaimBatch(ctx, partID, ep3, queuev2.ClaimBatchReq{
+			Pointer:    ptr,
+			MaxItems:   16,
+			LeaseTTLMS: 30_000,
+			ClientID:   "bounce-verify",
+		})
+		require.NoError(t, cerr)
+		if len(clResp.Items) == 0 {
+			break
+		}
+		for _, item := range clResp.Items {
+			payload, perr := reopened.group.ReadLeasedPayload(ctx, partID, ep3, item.ItemKey)
+			require.NoError(t, perr)
+			drained[item.ItemKey] = payload
+			aerr := reopened.group.AckLease(ctx, partID, ep3, queuev2.AckLeaseReq{
+				ItemKey:  item.ItemKey,
+				Token:    item.Token,
+				ClientID: "bounce-verify",
+			})
+			require.NoError(t, aerr)
+		}
+	}
+	require.Equal(t, len(expectedPayloads), len(drained), "all bounced-back cold items must survive pin release and crash/reopen")
+	for k, want := range expectedPayloads {
+		require.Equal(t, want, drained[k], "payload mismatch for %x", k)
+	}
+}

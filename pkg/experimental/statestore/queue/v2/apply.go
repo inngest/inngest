@@ -140,9 +140,85 @@ func (p *Partition) TruncateUncommitted() {
 	p.seq.Reset(floor)
 }
 
+// ErrPreStageAbort wraps an OnEnvelope error returned before any WAL record was
+// staged, allowing submitPrimaryOps to rewind uncommitted tail PartitionSeqs
+// without leaving a permanent sequence gap.
+var ErrPreStageAbort = errors.New("queue/v2: pre-stage abort")
+
+// PreStageAbortError wraps an error with ErrPreStageAbort semantics while
+// unwrapping to the underlying caller-visible error.
+type PreStageAbortError struct {
+	Err error
+}
+
+func (e PreStageAbortError) Error() string {
+	if e.Err == nil {
+		return ErrPreStageAbort.Error()
+	}
+	return e.Err.Error()
+}
+
+func (e PreStageAbortError) Unwrap() error { return e.Err }
+
+func (e PreStageAbortError) Is(target error) bool { return target == ErrPreStageAbort }
+
+// AdvanceSeqFloor monotonically advances the partition sequencer and stagedSeq
+// to at least seq in O(1) time.
+func (p *Partition) AdvanceSeqFloor(seq partition.PartitionSeq) {
+	p.commitMu.Lock()
+	p.seq.AdvanceFloor(seq)
+	if seq > p.stagedSeq {
+		p.stagedSeq = seq
+	}
+	p.commitMu.Unlock()
+}
+
+// PrevalidateEnqueue checks whether req would be rejected as a live duplicate
+// (inProg, hot, or cold) or canceled item without mutating partition state.
+func (p *Partition) PrevalidateEnqueue(ctx context.Context, req queue.EnqueueReq) (EnqueueResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(req.ItemID) == 0 || len(req.ItemID) > queue.MaxItemIDBytes {
+		return EnqueueResp{}, queue.ErrInvalidArg
+	}
+	itemKey := queue.HashItemID(req.ItemID)
+	op := WALOp{
+		Kind:    OpEnqueue,
+		Pointer: req.Pointer,
+		ItemKey: itemKey,
+		GroupID: req.GroupID,
+	}
+	p.commitMu.Lock()
+	defer p.commitMu.Unlock()
+	if p.closed {
+		return EnqueueResp{}, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return EnqueueResp{}, ErrNotPrimary
+	}
+	rejectOut, err := p.prevalidatePrimaryOpsLocked(ctx, []WALOp{op})
+	if err != nil {
+		return EnqueueResp{}, err
+	}
+	if rejectOut != nil {
+		if len(rejectOut.enqueueResps) > 0 {
+			return rejectOut.enqueueResps[0], rejectOut.err
+		}
+		return EnqueueResp{ItemKey: itemKey}, rejectOut.err
+	}
+	return EnqueueResp{ItemKey: itemKey}, nil
+}
+
 // ApplyNextCommitted applies the single earliest committed envelope from the
 // deferred-apply queue. Returns (false, 0, nil) when no committed envelope is pending.
 func (p *Partition) ApplyNextCommitted(ctx context.Context) (bool, partition.PartitionSeq, error) {
+	return p.ApplyNextCommittedWithGroupLSN(ctx, 0)
+}
+
+// ApplyNextCommittedWithGroupLSN applies the earliest committed envelope from
+// the deferred-apply queue, stamping groupLSN onto the envelope when valid.
+func (p *Partition) ApplyNextCommittedWithGroupLSN(ctx context.Context, groupLSN partition.GroupLSN) (bool, partition.PartitionSeq, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -162,6 +238,10 @@ func (p *Partition) ApplyNextCommitted(ctx context.Context) (bool, partition.Par
 	}
 	q := p.pendingQueue[0]
 	p.pendingQueue = p.pendingQueue[1:]
+	if groupLSN.Valid() {
+		q.env.GroupLSN = groupLSN
+	}
+	q.applied = true
 
 	out, err := p.applyEnvelopeLocked(ctx, q.env, &notifications)
 	q.outcome = out
@@ -172,6 +252,63 @@ func (p *Partition) ApplyNextCommitted(ctx context.Context) (bool, partition.Par
 
 	p.dispatchReadyNotifications(notifications)
 	return true, appliedSeq, err
+}
+
+// ApplyCommittedBySeq applies the head pending primary envelope if its LastSeq
+// equals lastSeq, stamping the real GroupLSN before executing applyEnvelopeLocked.
+// Returns (false, nil) when no matching pending primary envelope exists (for
+// example after a timeout aborted q while the WAL record still committed).
+func (p *Partition) ApplyCommittedBySeq(ctx context.Context, lastSeq partition.PartitionSeq, groupLSN partition.GroupLSN) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var notifications []readyNotification
+
+	p.commitMu.Lock()
+	if p.closed {
+		p.commitMu.Unlock()
+		return false, queue.ErrClosed
+	}
+	for len(p.pendingQueue) > 0 && p.pendingQueue[0].aborted {
+		p.pendingQueue = p.pendingQueue[1:]
+	}
+	if len(p.pendingQueue) == 0 || p.pendingQueue[0].lastSeq != lastSeq {
+		p.commitMu.Unlock()
+		return false, nil
+	}
+	q := p.pendingQueue[0]
+	p.pendingQueue = p.pendingQueue[1:]
+	q.committed = true
+	q.applied = true
+	if groupLSN.Valid() {
+		q.env.GroupLSN = groupLSN
+	}
+
+	out, err := p.applyEnvelopeLocked(ctx, q.env, &notifications)
+	q.outcome = out
+	q.err = err
+	q.closeDoneLocked()
+	p.commitMu.Unlock()
+
+	p.dispatchReadyNotifications(notifications)
+	return true, err
+}
+
+// ApplyEnvelopeForRecovery replays a committed historical WAL envelope whose
+// OwnershipEpoch may be less than p.ownershipEpoch (for example when Pebble
+// persisted a later freeze/unfreeze epoch bump ahead of queue_v2_checkpoint.bin).
+func (p *Partition) ApplyEnvelopeForRecovery(ctx context.Context, env partition.MutationEnvelope) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var notifications []readyNotification
+
+	p.commitMu.Lock()
+	_, err := p.applyEnvelopeWithOptionsLocked(ctx, env, true, &notifications)
+	p.commitMu.Unlock()
+
+	p.dispatchReadyNotifications(notifications)
+	return err
 }
 
 // ApplyAllCommitted drains all committed envelopes currently queued in order.
@@ -234,6 +371,11 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 			p.commitMu.Unlock()
 			return rejectOut, nil
 		}
+		for i := range ops {
+			if (ops[i].Kind == OpClaim || ops[i].Kind == OpConfirmLease) && !ops[i].TokenEpoch.Valid() {
+				ops[i].TokenEpoch = p.ownershipEpoch
+			}
+		}
 		firstSeq, err := p.seq.NextRange(uint32(len(ops)))
 		if err != nil {
 			p.commitMu.Unlock()
@@ -282,6 +424,11 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 		p.commitMu.Unlock()
 		return rejectOut, nil
 	}
+	for i := range ops {
+		if (ops[i].Kind == OpClaim || ops[i].Kind == OpConfirmLease) && !ops[i].TokenEpoch.Valid() {
+			ops[i].TokenEpoch = p.ownershipEpoch
+		}
+	}
 	firstSeq, err := p.seq.NextRange(uint32(len(ops)))
 	if err != nil {
 		p.commitMu.Unlock()
@@ -309,10 +456,28 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 	if onEnv != nil {
 		if rerr := onEnv(env); rerr != nil {
 			var notifications []readyNotification
+			preStage := errors.Is(rerr, ErrPreStageAbort)
+			var preErr PreStageAbortError
+			if errors.As(rerr, &preErr) && preErr.Err != nil {
+				rerr = preErr.Err
+			}
 			p.commitMu.Lock()
-			q.aborted = true
-			q.err = rerr
-			q.closeDoneLocked()
+			if !q.applied {
+				q.aborted = true
+				q.err = rerr
+				q.closeDoneLocked()
+				if preStage && len(p.pendingQueue) > 0 && p.pendingQueue[len(p.pendingQueue)-1] == q {
+					p.pendingQueue = p.pendingQueue[:len(p.pendingQueue)-1]
+					floor := max(p.appliedSeq, p.committedSeq)
+					for _, rem := range p.pendingQueue {
+						if !rem.aborted && rem.lastSeq > floor {
+							floor = rem.lastSeq
+						}
+					}
+					p.stagedSeq = floor
+					p.seq.Reset(floor)
+				}
+			}
 			p.drainCommittedHeadsLocked(context.WithoutCancel(ctx), &notifications)
 			p.commitMu.Unlock()
 			stageLocked = false
@@ -328,12 +493,14 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 
 	var notifications []readyNotification
 	p.commitMu.Lock()
-	if p.closed {
+	if p.closed && !q.applied {
 		p.commitMu.Unlock()
 		return nil, queue.ErrClosed
 	}
-	q.committed = true
-	p.drainCommittedHeadsLocked(context.WithoutCancel(ctx), &notifications)
+	if !q.applied {
+		q.committed = true
+		p.drainCommittedHeadsLocked(context.WithoutCancel(ctx), &notifications)
+	}
 	p.commitMu.Unlock()
 	stageLocked = false
 	p.stageOrderMu.Unlock()
@@ -463,6 +630,15 @@ func (p *Partition) applyEnvelopeLocked(
 	env partition.MutationEnvelope,
 	notifications *[]readyNotification,
 ) (*applyOutcome, error) {
+	return p.applyEnvelopeWithOptionsLocked(ctx, env, false, notifications)
+}
+
+func (p *Partition) applyEnvelopeWithOptionsLocked(
+	ctx context.Context,
+	env partition.MutationEnvelope,
+	allowOlderEpoch bool,
+	notifications *[]readyNotification,
+) (*applyOutcome, error) {
 	if p.closed {
 		return nil, queue.ErrClosed
 	}
@@ -472,7 +648,7 @@ func (p *Partition) applyEnvelopeLocked(
 	if env.PartitionID != p.partID {
 		return nil, partition.ErrWrongPartition
 	}
-	if env.OwnershipEpoch < p.ownershipEpoch {
+	if env.OwnershipEpoch < p.ownershipEpoch && !allowOlderEpoch {
 		return nil, partition.ErrStaleOwnershipEpoch
 	}
 	if env.OwnershipEpoch > p.ownershipEpoch {
@@ -1006,9 +1182,13 @@ func (p *Partition) applyClaimLocked(
 	if err != nil {
 		return queue.LogicalLeaseToken{}, err
 	}
+	tokEpoch := epoch
+	if op.TokenEpoch.Valid() {
+		tokEpoch = op.TokenEpoch
+	}
 	tok := queue.LogicalLeaseToken{
 		PartitionID:    p.partID,
-		OwnershipEpoch: epoch,
+		OwnershipEpoch: tokEpoch,
 		Token:          localTok,
 	}
 

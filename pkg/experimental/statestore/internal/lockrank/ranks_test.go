@@ -9,10 +9,13 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 		kvSweep      Mutex[KVSweep]
 		rtReclaim    Mutex[RuntimeReclaim]
 		rtApply      Mutex[RuntimeApply]
+		qgSnapImport RWMutex[QueueGroupSnapImport]
 		kvQueue      Mutex[KVQueue]
 		qColdGate    Mutex[QueueColdGate]
 		qOrder       Mutex[QueueOrder]
+		qgStageOrder Mutex[QueueGroupStageOrder]
 		rtStage      RWMutex[RuntimeStage]
+		qgCtrlApply  Mutex[QueueGroupControlApply]
 		qCold        Mutex[QueueCold]
 		qTombLeaf    RWMutex[QueueTombLeaf]
 		qReadyBudget Mutex[QueueReadyBudget]
@@ -39,11 +42,14 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	kvSweep.Lock()
 	rtReclaim.Lock()
 	rtApply.Lock()
+	qgSnapImport.RLock()
 	kvQueue.Lock()
 	qColdGate.Lock()
 	qOrder.Lock()
+	qgStageOrder.Lock()
 	// Band 2 sits inside both engines (below KVQueue and QueueOrder) and above QueueCold.
 	rtStage.RLock()
+	qgCtrlApply.Lock()
 	qCold.Lock()
 	qTombLeaf.RLock()
 	qReadyBudget.Lock()
@@ -86,10 +92,13 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	qReadyBudget.Unlock()
 	qTombLeaf.RUnlock()
 	qCold.Unlock()
+	qgCtrlApply.Unlock()
 	rtStage.RUnlock()
+	qgStageOrder.Unlock()
 	qOrder.Unlock()
 	qColdGate.Unlock()
 	kvQueue.Unlock()
+	qgSnapImport.RUnlock()
 	rtApply.Unlock()
 	rtReclaim.Unlock()
 	kvSweep.Unlock()

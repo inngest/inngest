@@ -70,6 +70,7 @@ type WALOp struct {
 
 	HasToken         bool
 	Token            queue.LogicalLeaseToken
+	TokenEpoch       partition.OwnershipEpoch
 	LeaseExpiresAtMS int64
 	ClientID         string
 
@@ -199,6 +200,7 @@ const (
 	opBitIsScavenge
 	opBitDropItem
 	opBitExplicit
+	opBitHasTokenEpoch
 
 	opKnownBitsMask = opBitHasNewPointer |
 		opBitHasFlags |
@@ -209,7 +211,8 @@ const (
 		opBitHasToken |
 		opBitIsScavenge |
 		opBitDropItem |
-		opBitExplicit
+		opBitExplicit |
+		opBitHasTokenEpoch
 )
 
 func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
@@ -248,6 +251,9 @@ func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
 	if op.Explicit {
 		bits |= opBitExplicit
 	}
+	if op.TokenEpoch.Valid() {
+		bits |= opBitHasTokenEpoch
+	}
 
 	body = binary.BigEndian.AppendUint16(body, bits)
 	body = binary.BigEndian.AppendUint64(body, uint64(op.NowMS))
@@ -277,6 +283,9 @@ func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid token: %w", ErrCorruptOp, err)
 		}
+	}
+	if op.TokenEpoch.Valid() {
+		body = binary.BigEndian.AppendUint64(body, uint64(op.TokenEpoch))
 	}
 
 	body = binary.BigEndian.AppendUint64(body, uint64(op.LeaseExpiresAtMS))
@@ -453,6 +462,14 @@ func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
 		}
 		pos += queue.LogicalLeaseTokenWireSize
 	}
+	var tokenEpoch partition.OwnershipEpoch
+	if bits&opBitHasTokenEpoch != 0 {
+		epU, epErr := readU64()
+		if epErr != nil {
+			return WALOp{}, 0, epErr
+		}
+		tokenEpoch = partition.OwnershipEpoch(epU)
+	}
 
 	expU, err := readU64()
 	if err != nil {
@@ -549,6 +566,7 @@ func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
 		HasCarriedPayload:   bits&opBitHasCarriedPayload != 0,
 		HasToken:            hasTok,
 		Token:               tok,
+		TokenEpoch:          tokenEpoch,
 		LeaseExpiresAtMS:    int64(expU),
 		ClientID:            string(clientBytes),
 		ScavengeCount:       scavCnt,

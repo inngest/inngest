@@ -1,0 +1,973 @@
+package cluster
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/outbox"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
+)
+
+const (
+	// queuePartOutboxTag distinguishes replicated atomic outbox delivery/retire
+	// batches from queuev2 WALOp batches (0x01) and partition control ops (0xF0)
+	// inside wal.RecPartitionBatch envelopes.
+	queuePartOutboxTag     byte  = 0xF1
+	queueOutboxBatchVer    uint8 = 1
+	enqueueOutboxPayloadV1 uint8 = 1
+
+	outboxPebbleOpSet      byte = 1
+	outboxPebbleOpDelete   byte = 2
+	outboxPebbleOpDelRange byte = 3
+
+	// OutboxReasonInvalidEnqueueReq is the permanent rejection reason persisted
+	// when an OpKindEnqueue intent carries a malformed or invalid EnqueueReq.
+	OutboxReasonInvalidEnqueueReq uint16 = 1
+	// OutboxReasonDuplicateItem is the permanent rejection reason persisted when
+	// an OpKindEnqueue intent targets an ItemKey already live in the partition.
+	OutboxReasonDuplicateItem uint16 = 2
+	// OutboxReasonCanceledItem is the permanent rejection reason persisted when
+	// an OpKindEnqueue intent targets a canceled item or group.
+	OutboxReasonCanceledItem uint16 = 3
+)
+
+// OutboxRetireResult reports the durable result of RetireOutbox.
+type OutboxRetireResult struct {
+	AppliedThrough partition.PartitionSeq
+	HasMore        bool
+}
+
+// EnqueueOutboxPayload carries a queue.EnqueueReq inside an outbox.Intent of
+// kind outbox.OpKindEnqueue.
+type EnqueueOutboxPayload struct {
+	Req stqueue.EnqueueReq
+}
+
+// EncodeEnqueueOutboxPayload deterministically encodes req for delivery inside
+// an outbox.Intent of kind outbox.OpKindEnqueue.
+func EncodeEnqueueOutboxPayload(req stqueue.EnqueueReq) ([]byte, error) {
+	if _, err := validateGroupEnqueueReq(&req); err != nil {
+		return nil, err
+	}
+	w := newBinWriter(1 + stqueue.PointerKeyWireLen + 64 + len(req.ItemID) + len(req.ConstraintKeys) + len(req.Payload))
+	w.putUint8(enqueueOutboxPayloadV1)
+	var ptrBuf [stqueue.PointerKeyWireLen]byte
+	req.Pointer.EncodeCanonical(&ptrBuf)
+	w.buf = append(w.buf, ptrBuf[:]...)
+	w.putBytes(req.ItemID)
+	w.buf = append(w.buf, req.GroupID[:]...)
+	w.putUint64(uint64(req.AtMS))
+	w.putUint16(req.Flags)
+	w.putUint32(req.Attempt)
+	w.putUint16(req.PointerFlags)
+	var seqByte uint8
+	if req.Sequential {
+		seqByte = 1
+	}
+	w.putUint8(seqByte)
+	w.putBytes(req.ConstraintKeys)
+	w.putBytes(req.Payload)
+	return w.buf, nil
+}
+
+// DecodeEnqueueOutboxPayload decodes a binary EnqueueOutboxPayload into a
+// queue.EnqueueReq.
+func DecodeEnqueueOutboxPayload(raw []byte) (stqueue.EnqueueReq, error) {
+	if len(raw) < 1+stqueue.PointerKeyWireLen {
+		return stqueue.EnqueueReq{}, fmt.Errorf("%w: truncated enqueue outbox payload", ErrInvalidMessage)
+	}
+	r := newBinReader(raw)
+	ver, err := r.getUint8()
+	if err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	if ver != enqueueOutboxPayloadV1 {
+		return stqueue.EnqueueReq{}, fmt.Errorf("%w: unsupported enqueue outbox payload version %d", ErrInvalidMessage, ver)
+	}
+	if r.remaining() < stqueue.PointerKeyWireLen {
+		return stqueue.EnqueueReq{}, fmt.Errorf("%w: truncated pointer in enqueue outbox payload", ErrInvalidMessage)
+	}
+	ptr := stqueue.DecodePointerKey(r.b[r.off : r.off+stqueue.PointerKeyWireLen])
+	r.off += stqueue.PointerKeyWireLen
+
+	itemID, err := r.getBytes()
+	if err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	if r.remaining() < 16 {
+		return stqueue.EnqueueReq{}, fmt.Errorf("%w: truncated group id in enqueue outbox payload", ErrInvalidMessage)
+	}
+	var groupID [16]byte
+	copy(groupID[:], r.b[r.off:r.off+16])
+	r.off += 16
+
+	atU, err := r.getUint64()
+	if err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	flags, err := r.getUint16()
+	if err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	attempt, err := r.getUint32()
+	if err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	ptrFlags, err := r.getUint16()
+	if err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	seqB, err := r.getUint8()
+	if err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	ck, err := r.getBytes()
+	if err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	payload, err := r.getBytes()
+	if err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	if err := r.checkDone(); err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	req := stqueue.EnqueueReq{
+		Pointer:        ptr,
+		ItemID:         itemID,
+		GroupID:        groupID,
+		AtMS:           int64(atU),
+		Flags:          flags,
+		Attempt:        attempt,
+		PointerFlags:   ptrFlags,
+		Sequential:     seqB != 0,
+		ConstraintKeys: ck,
+		Payload:        payload,
+	}
+	if _, err := validateGroupEnqueueReq(&req); err != nil {
+		return stqueue.EnqueueReq{}, err
+	}
+	return req, nil
+}
+
+type outboxPebbleOp struct {
+	kind   byte
+	key    []byte
+	val    []byte
+	end    []byte
+	hasEnd bool
+}
+
+type outboxBatchPayload struct {
+	pebbleOps  []outboxPebbleOp
+	queueBytes []byte
+}
+
+func isQueuePartOutboxPayload(payload []byte) bool {
+	return len(payload) > 0 && payload[0] == queuePartOutboxTag
+}
+
+func encodeOutboxBatchPayload(pebbleOps []outboxPebbleOp, queueOps []queuev2.WALOp) ([]byte, error) {
+	var queueBytes []byte
+	if len(queueOps) > 0 {
+		var err error
+		queueBytes, err = queuev2.EncodeBatchOps(queueOps)
+		if err != nil {
+			return nil, err
+		}
+	}
+	est := 16 + len(queueBytes)
+	for _, op := range pebbleOps {
+		est += 10 + len(op.key) + len(op.val) + len(op.end)
+	}
+	w := newBinWriter(est)
+	w.putUint8(queuePartOutboxTag)
+	w.putUint8(queueOutboxBatchVer)
+	w.putUint32(uint32(len(pebbleOps)))
+	for _, op := range pebbleOps {
+		w.putUint8(op.kind)
+		w.putBytes(op.key)
+		switch op.kind {
+		case outboxPebbleOpSet:
+			w.putBytes(op.val)
+		case outboxPebbleOpDelete:
+			// key only
+		case outboxPebbleOpDelRange:
+			if op.hasEnd {
+				w.putUint8(1)
+				w.putBytes(op.end)
+			} else {
+				w.putUint8(0)
+			}
+		default:
+			return nil, fmt.Errorf("%w: unknown outbox pebble op %d", ErrInvalidMessage, op.kind)
+		}
+	}
+	if len(queueBytes) > 0 {
+		w.putUint8(1)
+		w.putBytes(queueBytes)
+	} else {
+		w.putUint8(0)
+	}
+	return w.buf, nil
+}
+
+func decodeOutboxBatchPayload(raw []byte) (outboxBatchPayload, error) {
+	if len(raw) < 7 || raw[0] != queuePartOutboxTag {
+		return outboxBatchPayload{}, fmt.Errorf("%w: invalid outbox batch tag", ErrInvalidMessage)
+	}
+	r := newBinReader(raw[1:])
+	ver, err := r.getUint8()
+	if err != nil {
+		return outboxBatchPayload{}, err
+	}
+	if ver != queueOutboxBatchVer {
+		return outboxBatchPayload{}, fmt.Errorf("%w: unsupported outbox batch version %d", ErrInvalidMessage, ver)
+	}
+	n, err := r.getUint32()
+	if err != nil {
+		return outboxBatchPayload{}, err
+	}
+	if uint64(n) > uint64(r.remaining()/5+1) || n > math.MaxInt32 {
+		return outboxBatchPayload{}, fmt.Errorf("%w: implausible outbox pebble op count %d", ErrInvalidMessage, n)
+	}
+	ops := make([]outboxPebbleOp, 0, n)
+	for range n {
+		k, err := r.getUint8()
+		if err != nil {
+			return outboxBatchPayload{}, err
+		}
+		key, err := r.getBytes()
+		if err != nil {
+			return outboxBatchPayload{}, err
+		}
+		op := outboxPebbleOp{kind: k, key: key}
+		switch k {
+		case outboxPebbleOpSet:
+			op.val, err = r.getBytes()
+			if err != nil {
+				return outboxBatchPayload{}, err
+			}
+		case outboxPebbleOpDelete:
+			// no value
+		case outboxPebbleOpDelRange:
+			hasEnd, err := r.getUint8()
+			if err != nil {
+				return outboxBatchPayload{}, err
+			}
+			if hasEnd != 0 {
+				op.hasEnd = true
+				op.end, err = r.getBytes()
+				if err != nil {
+					return outboxBatchPayload{}, err
+				}
+			}
+		default:
+			return outboxBatchPayload{}, fmt.Errorf("%w: unknown outbox pebble op %d", ErrInvalidMessage, k)
+		}
+		ops = append(ops, op)
+	}
+	hasQ, err := r.getUint8()
+	if err != nil {
+		return outboxBatchPayload{}, err
+	}
+	var qBytes []byte
+	if hasQ != 0 {
+		qBytes, err = r.getBytes()
+		if err != nil {
+			return outboxBatchPayload{}, err
+		}
+		if _, err := queuev2.DecodeBatchOps(qBytes); err != nil {
+			return outboxBatchPayload{}, err
+		}
+	}
+	if err := r.checkDone(); err != nil {
+		return outboxBatchPayload{}, err
+	}
+	return outboxBatchPayload{pebbleOps: ops, queueBytes: qBytes}, nil
+}
+
+type outboxPebbleOpRecorder struct {
+	ops []outboxPebbleOp
+}
+
+func (r *outboxPebbleOpRecorder) Set(logicalKey, value []byte) error {
+	r.ops = append(r.ops, outboxPebbleOp{
+		kind: outboxPebbleOpSet,
+		key:  slices.Clone(logicalKey),
+		val:  slices.Clone(value),
+	})
+	return nil
+}
+
+func (r *outboxPebbleOpRecorder) Delete(logicalKey []byte) error {
+	r.ops = append(r.ops, outboxPebbleOp{
+		kind: outboxPebbleOpDelete,
+		key:  slices.Clone(logicalKey),
+	})
+	return nil
+}
+
+func (r *outboxPebbleOpRecorder) DeleteRange(startLogical, endLogical []byte) error {
+	r.ops = append(r.ops, outboxPebbleOp{
+		kind:   outboxPebbleOpDelRange,
+		key:    slices.Clone(startLogical),
+		end:    slices.Clone(endLogical),
+		hasEnd: endLogical != nil,
+	})
+	return nil
+}
+
+func applyOutboxPebbleOpsToWriter(w outbox.BatchWriter, ops []outboxPebbleOp) error {
+	for _, op := range ops {
+		switch op.kind {
+		case outboxPebbleOpSet:
+			if err := w.Set(op.key, op.val); err != nil {
+				return err
+			}
+		case outboxPebbleOpDelete:
+			if err := w.Delete(op.key); err != nil {
+				return err
+			}
+		case outboxPebbleOpDelRange:
+			var end []byte
+			if op.hasEnd {
+				end = op.end
+			}
+			if err := w.DeleteRange(op.key, end); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("%w: unknown outbox pebble op %d", ErrInvalidMessage, op.kind)
+		}
+	}
+	return nil
+}
+
+type outboxQueueCollectorKey struct{}
+
+type outboxQueueCollector struct {
+	ops []queuev2.WALOp
+}
+
+// AppendOutboxQueueOp allows a custom outbox.DestHandler running inside
+// QueueGroup.DeliverOutbox to emit deterministic queuev2.WALOps that commit
+// atomically with the outbox sparse outcome on OutcomeAccepted.
+func AppendOutboxQueueOp(ctx context.Context, op queuev2.WALOp) {
+	if ctx == nil {
+		return
+	}
+	if col, ok := ctx.Value(outboxQueueCollectorKey{}).(*outboxQueueCollector); ok && col != nil {
+		col.ops = append(col.ops, op)
+	}
+}
+
+type outboxPartitionCtxKey struct{}
+
+// errWaitStagedItemKey is an internal transient error returned by
+// handleOutboxEnqueue when an ItemKey is present in part.stagedItemKeys so
+// DeliverOutbox releases stageMu and calls WaitCommittedSinceReset before
+// committing a permanent OutboxReasonDuplicateItem rejection.
+type errWaitStagedItemKey struct {
+	lsn      uint64
+	resetGen uint64
+}
+
+func (e errWaitStagedItemKey) Error() string {
+	return fmt.Sprintf("wait staged item key lsn=%d resetGen=%d", e.lsn, e.resetGen)
+}
+
+func (g *QueueGroup) handleOutboxEnqueue(
+	ctx context.Context,
+	_ outbox.Txn,
+	destPartSeq partition.PartitionSeq,
+	intent outbox.Intent,
+) (outbox.Outcome, error) {
+	req, err := DecodeEnqueueOutboxPayload(intent.Payload)
+	if err != nil {
+		return outbox.Rejected(OutboxReasonInvalidEnqueueReq), nil
+	}
+	itemKey, err := validateGroupEnqueueReq(&req)
+	if err != nil {
+		return outbox.Rejected(OutboxReasonInvalidEnqueueReq), nil
+	}
+	// Pre-validate against both staged-but-unapplied item keys and queuev2
+	// (inProg + hot + cold + cancel tombstones) so duplicates and canceled items
+	// persist a deterministic Outcome without emitting a diverging OpEnqueue op.
+	if part, ok := ctx.Value(outboxPartitionCtxKey{}).(*queueGroupPartition); ok && part != nil {
+		if ent, dup := part.lookupStagedItemKey(itemKey); dup {
+			if g.rt != nil && ent.lsn > g.rt.CommittedLSN() {
+				return outbox.Outcome{}, errWaitStagedItemKey{lsn: ent.lsn, resetGen: ent.resetGen}
+			}
+			if g.rt != nil && ent.resetGen != g.rt.ResetGen() {
+				return outbox.Outcome{}, errWaitStagedItemKey{lsn: ent.lsn, resetGen: ent.resetGen}
+			}
+			return outbox.Rejected(OutboxReasonDuplicateItem), nil
+		}
+		if part.qv2 != nil {
+			if _, perr := part.qv2.PrevalidateEnqueue(ctx, req); perr != nil {
+				if errors.Is(perr, stqueue.ErrDuplicateItem) {
+					return outbox.Rejected(OutboxReasonDuplicateItem), nil
+				}
+				if errors.Is(perr, stqueue.ErrCanceled) {
+					return outbox.Rejected(OutboxReasonCanceledItem), nil
+				}
+				return outbox.Outcome{}, perr
+			}
+		}
+	}
+	op := buildQueueWALEnqueueOp(req, itemKey, g.clock.NowMS())
+	AppendOutboxQueueOp(ctx, op)
+
+	var meta [8 + 16]byte
+	binary.BigEndian.PutUint64(meta[0:8], uint64(destPartSeq))
+	copy(meta[8:24], itemKey[:])
+	return outbox.Accepted(meta[:]), nil
+}
+
+// RegisterOutboxHandler registers an additional outbox.DestHandler on this
+// QueueGroup's outbox.DestRegistry.
+func (g *QueueGroup) RegisterOutboxHandler(kind outbox.OpKind, h outbox.DestHandler) error {
+	return g.outboxReg.Register(kind, h)
+}
+
+// OutboxRegistry returns the group's outbox.DestRegistry.
+func (g *QueueGroup) OutboxRegistry() *outbox.DestRegistry {
+	return g.outboxReg
+}
+
+// DeliverOutbox executes intent with exactly-once semantics on partID fenced by
+// epoch, obeying the single-outbox.Txn primary-staging contract. Under
+// DeferEngineApply, duplicate retries inside the unapplied window observe the
+// staged sparse outcome in outbox.StagingQueue without re-invoking the handler,
+// and wait for quorum commit before returning any uncommitted staged hit.
+func (g *QueueGroup) DeliverOutbox(
+	ctx context.Context,
+	partID partition.PartitionID,
+	epoch partition.OwnershipEpoch,
+	intent outbox.Intent,
+) (outbox.DeliveryResult, error) {
+	part, err := g.preparePrimaryWrite(ctx, partID, epoch)
+	if err != nil {
+		return outbox.DeliveryResult{}, err
+	}
+	defer part.endWrite()
+
+	part.stageMu.Lock()
+	stageHeld := true
+	defer func() {
+		if stageHeld {
+			part.stageMu.Unlock()
+		}
+	}()
+
+	var (
+		destPartSeq partition.PartitionSeq
+		recorder    *outboxPebbleOpRecorder
+		collector   *outboxQueueCollector
+		res         outbox.DeliveryResult
+	)
+	for {
+		part.mu.RLock()
+		destPartSeq = part.lastStagedPartSeq + 1
+		part.mu.RUnlock()
+
+		// Snapshot outboxStaging via O(1) COW copy and release outboxMu before any
+		// Pebble I/O or DestHandler execution.
+		part.outboxMu.Lock()
+		if part.outboxStaging == nil {
+			part.outboxMu.Unlock()
+			return outbox.DeliveryResult{}, engine.ErrEngineClosed
+		}
+		snapReader, lastStagedOutboxLSN := part.outboxStaging.Snapshot()
+		stagedResetGen := part.outboxStagedResetGen
+		part.outboxMu.Unlock()
+
+		recorder = &outboxPebbleOpRecorder{}
+		collector = &outboxQueueCollector{}
+		handlerCtx := context.WithValue(ctx, outboxQueueCollectorKey{}, collector)
+		handlerCtx = context.WithValue(handlerCtx, outboxPartitionCtxKey{}, part)
+
+		recOv := outbox.NewOverlay(snapReader, recorder)
+		var derr error
+		res, derr = outbox.ApplyDelivery(handlerCtx, partID, destPartSeq, recOv, intent, g.outboxReg)
+		if derr != nil {
+			recOv.Discard()
+			var waitKey errWaitStagedItemKey
+			if errors.As(derr, &waitKey) {
+				stageHeld = false
+				part.stageMu.Unlock()
+				if werr := g.rt.WaitCommittedSinceReset(ctx, waitKey.lsn, waitKey.resetGen); werr != nil {
+					return outbox.DeliveryResult{}, mapQueueGroupErr(werr)
+				}
+				part.stageMu.Lock()
+				stageHeld = true
+				continue
+			}
+			return outbox.DeliveryResult{}, derr
+		}
+		if res.Status == outbox.DeliveryCachedOutcome || res.Status == outbox.DeliveryAlreadyRetired {
+			recOv.Discard()
+			stageHeld = false
+			part.stageMu.Unlock()
+			if lastStagedOutboxLSN > 0 {
+				if werr := g.rt.WaitCommittedSinceReset(ctx, lastStagedOutboxLSN, stagedResetGen); werr != nil {
+					return outbox.DeliveryResult{}, mapQueueGroupErr(werr)
+				}
+			}
+			return res, nil
+		}
+		if ferr := recOv.Flush(); ferr != nil {
+			recOv.Discard()
+			return outbox.DeliveryResult{}, ferr
+		}
+		break
+	}
+
+	var queueOps []queuev2.WALOp
+	if res.Outcome.Code == outbox.OutcomeAccepted && len(collector.ops) > 0 {
+		queueOps = collector.ops
+	}
+
+	batchCount := uint32(1)
+	if len(queueOps) > 1 {
+		batchCount = uint32(len(queueOps))
+	}
+	payload, err := encodeOutboxBatchPayload(recorder.ops, queueOps)
+	if err != nil {
+		return outbox.DeliveryResult{}, err
+	}
+	env := partition.MutationEnvelope{
+		PartitionID:    partID,
+		OwnershipEpoch: epoch,
+		FirstSeq:       destPartSeq,
+		BatchCount:     batchCount,
+		Payload:        payload,
+	}
+	raw, err := partition.EncodeEnvelope(env)
+	if err != nil {
+		return outbox.DeliveryResult{}, err
+	}
+	if err := g.checkOverlayBudget(int64(len(raw))); err != nil {
+		return outbox.DeliveryResult{}, err
+	}
+	lastSeq, err := env.LastSeq()
+	if err != nil {
+		return outbox.DeliveryResult{}, err
+	}
+
+	var st shard.Staged
+	stageErr := g.rt.WithEngine(func(shard.Engine) error {
+		if part.retired.Load() {
+			return engine.ErrFenced
+		}
+		g.stageOrderMu.Lock()
+		defer g.stageOrderMu.Unlock()
+
+		var sErr error
+		st, sErr = g.rt.Stage(raw)
+		if sErr != nil {
+			return sErr
+		}
+		envCopy := env
+		envCopy.GroupLSN = partition.GroupLSN(st.ID.LSN)
+
+		part.outboxMu.Lock()
+		var flushErr error
+		if part.outboxStaging != nil && len(recorder.ops) > 0 {
+			ov := part.outboxStaging.BeginRecord(st.ID.LSN, nil)
+			if rerr := applyOutboxPebbleOpsToWriter(ov, recorder.ops); rerr == nil {
+				flushErr = ov.Flush()
+			} else {
+				ov.Discard()
+				flushErr = rerr
+			}
+			if flushErr == nil {
+				part.outboxStagedResetGen = st.ResetGen
+			}
+		}
+		part.outboxMu.Unlock()
+
+		for _, qop := range queueOps {
+			if qop.Kind == queuev2.OpEnqueue {
+				part.recordStagedItemKey(qop.ItemKey, st.ID.LSN, st.ResetGen)
+			} else if qop.Kind == queuev2.OpEnqueueBatch {
+				for _, ch := range qop.Items {
+					part.recordStagedItemKey(ch.ItemKey, st.ID.LSN, st.ResetGen)
+				}
+			}
+		}
+
+		part.mu.Lock()
+		if lastSeq > part.lastStagedPartSeq {
+			part.lastStagedPartSeq = lastSeq
+		}
+		part.mu.Unlock()
+
+		// Always enqueue into applyQueue once WAL Stage has succeeded so
+		// applyQueue stays contiguous with WAL LSNs.
+		g.enqueueApplyEntry(queueGroupApplyEntry{
+			lsn:          st.ID.LSN,
+			partID:       partID,
+			kind:         qApplyKindOutbox,
+			env:          envCopy,
+			lastPartSeq:  lastSeq,
+			payloadBytes: int32(min(len(raw), math.MaxInt32)),
+		})
+		if flushErr != nil {
+			return fmt.Errorf("%w: %w", ErrNeedCatchup, flushErr)
+		}
+		return nil
+	})
+	stageHeld = false
+	part.stageMu.Unlock()
+	if stageErr != nil {
+		return outbox.DeliveryResult{}, mapQueueGroupErr(stageErr)
+	}
+
+	if err := g.rt.Finish(ctx, st); err != nil {
+		return outbox.DeliveryResult{}, mapQueueGroupErr(err)
+	}
+	if !g.deferEngineApply {
+		if err := g.PersistAndApplyCommitted(); err != nil {
+			return outbox.DeliveryResult{}, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
+		}
+	}
+	return res, nil
+}
+
+// RetireOutbox advances RetiredThroughOpID(srcPartID) on destination partition
+// partID and prunes up to maxPrune sparse outcomes atomically via PacificA WAL.
+func (g *QueueGroup) RetireOutbox(
+	ctx context.Context,
+	partID partition.PartitionID,
+	epoch partition.OwnershipEpoch,
+	srcPartID partition.PartitionID,
+	retiredThrough partition.PartitionSeq,
+	maxPrune int,
+) (OutboxRetireResult, error) {
+	part, err := g.preparePrimaryWrite(ctx, partID, epoch)
+	if err != nil {
+		return OutboxRetireResult{}, err
+	}
+	defer part.endWrite()
+
+	part.stageMu.Lock()
+	stageHeld := true
+	defer func() {
+		if stageHeld {
+			part.stageMu.Unlock()
+		}
+	}()
+
+	part.mu.RLock()
+	destPartSeq := part.lastStagedPartSeq + 1
+	part.mu.RUnlock()
+
+	part.outboxMu.Lock()
+	if part.outboxStaging == nil {
+		part.outboxMu.Unlock()
+		return OutboxRetireResult{}, engine.ErrEngineClosed
+	}
+	snapReader, lastStagedOutboxLSN := part.outboxStaging.Snapshot()
+	stagedResetGen := part.outboxStagedResetGen
+	part.outboxMu.Unlock()
+
+	recorder := &outboxPebbleOpRecorder{}
+	recOv := outbox.NewOverlay(snapReader, recorder)
+	appliedThrough, hasMore, err := outbox.ApplyRetireBounded(recOv, partID, partID, srcPartID, retiredThrough, maxPrune)
+	if err != nil {
+		recOv.Discard()
+		return OutboxRetireResult{}, err
+	}
+	if ferr := recOv.Flush(); ferr != nil {
+		recOv.Discard()
+		return OutboxRetireResult{}, ferr
+	}
+
+	if len(recorder.ops) == 0 {
+		stageHeld = false
+		part.stageMu.Unlock()
+		if lastStagedOutboxLSN > 0 {
+			if werr := g.rt.WaitCommittedSinceReset(ctx, lastStagedOutboxLSN, stagedResetGen); werr != nil {
+				return OutboxRetireResult{}, mapQueueGroupErr(werr)
+			}
+		}
+		return OutboxRetireResult{AppliedThrough: appliedThrough, HasMore: hasMore}, nil
+	}
+
+	payload, err := encodeOutboxBatchPayload(recorder.ops, nil)
+	if err != nil {
+		return OutboxRetireResult{}, err
+	}
+	env := partition.MutationEnvelope{
+		PartitionID:    partID,
+		OwnershipEpoch: epoch,
+		FirstSeq:       destPartSeq,
+		BatchCount:     1,
+		Payload:        payload,
+	}
+	raw, err := partition.EncodeEnvelope(env)
+	if err != nil {
+		return OutboxRetireResult{}, err
+	}
+	if err := g.checkOverlayBudget(int64(len(raw))); err != nil {
+		return OutboxRetireResult{}, err
+	}
+	lastSeq, err := env.LastSeq()
+	if err != nil {
+		return OutboxRetireResult{}, err
+	}
+
+	var st shard.Staged
+	stageErr := g.rt.WithEngine(func(shard.Engine) error {
+		if part.retired.Load() {
+			return engine.ErrFenced
+		}
+		g.stageOrderMu.Lock()
+		defer g.stageOrderMu.Unlock()
+
+		var sErr error
+		st, sErr = g.rt.Stage(raw)
+		if sErr != nil {
+			return sErr
+		}
+		envCopy := env
+		envCopy.GroupLSN = partition.GroupLSN(st.ID.LSN)
+
+		part.outboxMu.Lock()
+		var flushErr error
+		if part.outboxStaging != nil {
+			ov := part.outboxStaging.BeginRecord(st.ID.LSN, nil)
+			if rerr := applyOutboxPebbleOpsToWriter(ov, recorder.ops); rerr == nil {
+				flushErr = ov.Flush()
+			} else {
+				ov.Discard()
+				flushErr = rerr
+			}
+			if flushErr == nil {
+				part.outboxStagedResetGen = st.ResetGen
+			}
+		}
+		part.outboxMu.Unlock()
+
+		part.mu.Lock()
+		if lastSeq > part.lastStagedPartSeq {
+			part.lastStagedPartSeq = lastSeq
+		}
+		part.mu.Unlock()
+
+		g.enqueueApplyEntry(queueGroupApplyEntry{
+			lsn:          st.ID.LSN,
+			partID:       partID,
+			kind:         qApplyKindOutbox,
+			env:          envCopy,
+			lastPartSeq:  lastSeq,
+			payloadBytes: int32(min(len(raw), math.MaxInt32)),
+		})
+		if flushErr != nil {
+			return fmt.Errorf("%w: %w", ErrNeedCatchup, flushErr)
+		}
+		return nil
+	})
+	stageHeld = false
+	part.stageMu.Unlock()
+	if stageErr != nil {
+		return OutboxRetireResult{}, mapQueueGroupErr(stageErr)
+	}
+
+	if err := g.rt.Finish(ctx, st); err != nil {
+		return OutboxRetireResult{}, mapQueueGroupErr(err)
+	}
+	if !g.deferEngineApply {
+		if err := g.PersistAndApplyCommitted(); err != nil {
+			return OutboxRetireResult{}, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, err)
+		}
+	}
+	return OutboxRetireResult{AppliedThrough: appliedThrough, HasMore: hasMore}, nil
+}
+
+// OutboxRetiredThrough reads the current RetiredThroughOpID watermark for
+// srcPartID on partID (reflecting both committed Pebble state and staged
+// unapplied records).
+func (g *QueueGroup) OutboxRetiredThrough(partID, srcPartID partition.PartitionID) (partition.PartitionSeq, error) {
+	part := g.partition(partID)
+	if part == nil {
+		return 0, ErrPartNotFound
+	}
+	part.outboxMu.Lock()
+	if part.outboxStaging == nil {
+		part.outboxMu.Unlock()
+		return 0, engine.ErrEngineClosed
+	}
+	snapReader, _ := part.outboxStaging.Snapshot()
+	part.outboxMu.Unlock()
+	return outbox.RetiredThrough(snapReader, srcPartID)
+}
+
+// OutboxSparseOutcome reads the sparse outcome for key on partID (reflecting
+// both committed Pebble state and staged unapplied records).
+func (g *QueueGroup) OutboxSparseOutcome(partID partition.PartitionID, key outbox.OpKey) (outbox.Outcome, bool, error) {
+	part := g.partition(partID)
+	if part == nil {
+		return outbox.Outcome{}, false, ErrPartNotFound
+	}
+	part.outboxMu.Lock()
+	if part.outboxStaging == nil {
+		part.outboxMu.Unlock()
+		return outbox.Outcome{}, false, engine.ErrEngineClosed
+	}
+	snapReader, _ := part.outboxStaging.Snapshot()
+	part.outboxMu.Unlock()
+	return outbox.SparseOutcome(snapReader, key)
+}
+
+// applyOutboxEntryToEngine applies an atomic 0xF1 outbox WAL record on both
+// Primary and Followers without ever re-running DestHandler.
+func (g *QueueGroup) applyOutboxEntryToEngine(ctx context.Context, ent queueGroupApplyEntry) error {
+	if g.isStaleDataRecord(ent.partID, ent.env.OwnershipEpoch, ent.lastPartSeq) {
+		if p := g.partition(ent.partID); p != nil {
+			p.outboxMu.Lock()
+			if p.outboxStaging != nil {
+				p.outboxStaging.PopAppliedThrough(ent.lsn)
+			}
+			p.outboxMu.Unlock()
+			p.popStagedItemKeysThrough(ent.lsn)
+		}
+		return g.setDBGroupAppliedLSN(ent.lsn)
+	}
+	part := g.partition(ent.partID)
+	if part == nil {
+		return g.setDBGroupAppliedLSN(ent.lsn)
+	}
+	defer part.popStagedItemKeysThrough(ent.lsn)
+
+	batch, err := decodeOutboxBatchPayload(ent.env.Payload)
+	if err != nil {
+		return err
+	}
+
+	curMeta := part.poolMeta()
+	part.mu.RLock()
+	recovering := part.recovering
+	part.mu.RUnlock()
+
+	if curMeta.State == pebblepool.StateDeleted ||
+		(curMeta.OwnershipEpoch > uint64(ent.env.OwnershipEpoch) && !(recovering && uint64(ent.lastPartSeq) <= curMeta.AppliedPartitionSeq)) {
+		part.outboxMu.Lock()
+		if part.outboxStaging != nil {
+			part.outboxStaging.PopAppliedThrough(ent.lsn)
+		}
+		part.outboxMu.Unlock()
+		return g.setDBGroupAppliedLSN(ent.lsn)
+	}
+	if curMeta.State == pebblepool.StateFrozen && uint64(ent.lastPartSeq) > curMeta.FrozenAtSeq {
+		return ErrPartFrozen
+	}
+
+	pebbleAlreadyApplied := recovering && uint64(ent.lastPartSeq) <= curMeta.AppliedPartitionSeq
+
+	// 1. Apply raw Pebble outbox mutations atomically with partition metadata.
+	if !pebbleAlreadyApplied {
+		nextMeta := curMeta
+		if uint64(ent.env.OwnershipEpoch) > nextMeta.OwnershipEpoch {
+			nextMeta.OwnershipEpoch = uint64(ent.env.OwnershipEpoch)
+		}
+		if uint64(ent.lastPartSeq) > nextMeta.AppliedPartitionSeq {
+			nextMeta.AppliedPartitionSeq = uint64(ent.lastPartSeq)
+		}
+		if ent.lsn > nextMeta.AppliedGroupLSN {
+			nextMeta.AppliedGroupLSN = ent.lsn
+		}
+
+		if part.pebbleHandle != nil {
+			err = part.pebbleHandle.Apply(func(w *pebblepool.PartitionWriter) error {
+				return applyOutboxPebbleOpsToWriter(w, batch.pebbleOps)
+			}, nextMeta, ent.lsn)
+		} else if part.memHandle != nil {
+			err = part.memHandle.Apply(func(w *pebblepool.MemPartitionWriter) error {
+				return applyOutboxPebbleOpsToWriter(w, batch.pebbleOps)
+			}, nextMeta, ent.lsn)
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		if err := g.setDBGroupAppliedLSN(ent.lsn); err != nil {
+			return err
+		}
+	}
+
+	// 2. Apply any deterministic queuev2 ops produced by the handler on Primary.
+	if len(batch.queueBytes) > 0 && part.qv2 != nil {
+		if ent.env.OwnershipEpoch > part.qv2.OwnershipEpoch() {
+			if err := part.qv2.SetOwnershipEpoch(ent.env.OwnershipEpoch); err != nil {
+				return err
+			}
+		}
+		qEnv := partition.MutationEnvelope{
+			PartitionID:    ent.env.PartitionID,
+			OwnershipEpoch: ent.env.OwnershipEpoch,
+			FirstSeq:       ent.env.FirstSeq,
+			BatchCount:     ent.env.BatchCount,
+			GroupLSN:       partition.GroupLSN(ent.lsn),
+			Payload:        batch.queueBytes,
+		}
+		if pebbleAlreadyApplied && ent.env.OwnershipEpoch < part.qv2.OwnershipEpoch() {
+			if err := part.qv2.ApplyEnvelopeForRecovery(ctx, qEnv); err != nil {
+				return err
+			}
+		} else {
+			if err := part.qv2.ApplyEnvelope(ctx, qEnv); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 3. Pop the applied record from outboxStaging now that Pebble reflects it.
+	part.outboxMu.Lock()
+	if part.outboxStaging != nil {
+		part.outboxStaging.PopAppliedThrough(ent.lsn)
+	}
+	part.outboxMu.Unlock()
+
+	part.mu.Lock()
+	if ent.lastPartSeq > part.appliedPartSeq {
+		part.appliedPartSeq = ent.lastPartSeq
+	}
+	if ent.lastPartSeq > part.committedSeq {
+		part.committedSeq = ent.lastPartSeq
+	}
+	if len(batch.queueBytes) > 0 && ent.lastPartSeq > part.qv2SeqFloor {
+		part.qv2SeqFloor = ent.lastPartSeq
+	}
+	if part.recovering && uint64(part.appliedPartSeq) >= curMeta.AppliedPartitionSeq {
+		part.recovering = false
+	}
+	needBaseCkpt := part.partFS != nil && part.ckptGroupLSN == 0 && ent.lsn > 1
+	part.mu.Unlock()
+	if needBaseCkpt {
+		baseLSN := ent.lsn - 1
+		if _, _, _, hasMeta, _ := readQGroupCkptMeta(part.partFS); !hasMeta {
+			if err := writeQGroupCkptMeta(part.partFS, baseLSN, 0, 0); err != nil {
+				return err
+			}
+			part.mu.Lock()
+			if part.ckptGroupLSN == 0 {
+				part.ckptGroupLSN = baseLSN
+			}
+			part.mu.Unlock()
+		}
+	}
+	part.noteUncheckpointedGroupLSN(ent.lsn)
+	return nil
+}

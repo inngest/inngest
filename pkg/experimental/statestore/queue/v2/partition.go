@@ -250,6 +250,7 @@ type queuedEnvelope struct {
 	env        partition.MutationEnvelope
 	lastSeq    partition.PartitionSeq
 	committed  bool
+	applied    bool
 	aborted    bool
 	closedDone bool
 	done       chan struct{}

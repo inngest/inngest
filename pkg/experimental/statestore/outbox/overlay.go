@@ -701,6 +701,33 @@ func (q *StagingQueue) Len() int {
 	return len(q.records)
 }
 
+// Snapshot returns an O(1) copy-on-write read-only PartitionReader view of q's
+// current staged state layered over q.base, together with the highest staged
+// record sequence currently buffered in q (0 if empty). The returned reader is
+// isolated from subsequent StagingQueue mutations so callers can release
+// StagingQueue locks before performing base-store I/O or running handlers.
+func (q *StagingQueue) Snapshot() (PartitionReader, uint64) {
+	if q == nil {
+		return nil, 0
+	}
+	v := q.ensureView()
+	var lastSeq uint64
+	if n := len(q.records); n > 0 {
+		lastSeq = q.records[n-1].seq
+	}
+	var rangesCopy []overlayRange
+	if len(v.ranges) > 0 {
+		rangesCopy = make([]overlayRange, len(v.ranges))
+		copy(rangesCopy, v.ranges)
+	}
+	snap := &Overlay{
+		base:   v.base,
+		point:  v.point.Copy(),
+		ranges: rangesCopy,
+	}
+	return snap, lastSeq
+}
+
 // Get reads logicalKey through the aggregated staging view on top of base.
 func (q *StagingQueue) Get(logicalKey []byte) ([]byte, bool, error) {
 	if q == nil {
