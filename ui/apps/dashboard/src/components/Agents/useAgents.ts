@@ -21,6 +21,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { useInngestAPIFetch } from '@/queries/useInngestAPIFetch';
+import { useAccountFeatures } from '@/utils/useAccountFeatures';
 import { useQueryInsights } from './insights';
 import { fetchRestAgents, fetchRouteTriggers } from './restAgents';
 
@@ -39,13 +40,18 @@ export function useAgents(time = '') {
   const env = useEnvironment();
   const apiFetch = useInngestAPIFetch(env.slug);
   const queryInsights = useQueryInsights();
+  // Last activity looks back as far as the account keeps runs, like the runs
+  // view, and no further.
+  const historyDays = useAccountFeatures().data?.history ?? 7;
 
   return useQuery({
-    queryKey: ['agents', 'list', env.id, time],
+    queryKey: ['agents', 'list', env.id, time, historyDays],
     queryFn: async ({ signal }): Promise<AgentSummary[]> => {
       const [agents, stats, steps] = await Promise.all([
         fetchRestAgents(apiFetch, signal),
-        queryInsights<AgentStatsRow>(agentStatsSql(cloudScope, time)),
+        queryInsights<AgentStatsRow>(
+          agentStatsSql(cloudScope, time, Date.now(), historyDays),
+        ),
         queryInsights<AgentStepsRow>(agentStepsSql(cloudScope, time)),
       ]);
       const stepsBySlug = new Map(steps.map((row) => [row.fn, row]));

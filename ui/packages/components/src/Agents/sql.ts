@@ -40,8 +40,20 @@ function since(column: string, time: string, now: number): string {
 
 // Threads are counted by `agent_session`, the top-level thread a run belongs
 // to, so an agent's count is the number of threads it took part in. The time
-// window bounds the counts; last activity is the agent's latest ever.
-export const agentStatsSql = (scope: SqlScope = devServerScope, time = '', now = Date.now()) => {
+// window bounds the counts; last activity is the agent's latest ever, or the
+// latest within `historyDays` where the account only keeps that much.
+export const agentStatsSql = (
+  scope: SqlScope = devServerScope,
+  time = '',
+  now = Date.now(),
+  historyDays?: number
+) => {
+  const kept = historyDays
+    ? ` AND queued_at >= toDateTime64('${new Date(now - historyDays * 86_400_000)
+        .toISOString()
+        .replace('T', ' ')
+        .replace('Z', '')}', 3, 'UTC')`
+    : '';
   const inWindow = `queued_at >= ${sinceSql(time, now) ?? 'toDateTime64(0, 3)'}`;
   return `
 SELECT
@@ -56,7 +68,7 @@ SELECT
 FROM runs${scope.cloud ? ' ARRAY JOIN sessions AS s' : ''}
 WHERE ${
     scope.cloud ? "s.key = 'agent_session'" : "has(sessions.key, 'agent_session')"
-  } AND ${notThreadFn(scope)}
+  } AND ${notThreadFn(scope)}${kept}
 GROUP BY function_slug
 `;
 };
