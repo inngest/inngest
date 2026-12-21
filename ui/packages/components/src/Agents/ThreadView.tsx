@@ -6,7 +6,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@inngest/components/Too
 import { cn } from '@inngest/components/utils/classNames';
 import { RiArrowDownSLine, RiArrowRightSLine, RiTeamLine } from '@remixicon/react';
 
-import { layoutTimeline, messageText, type TimelineBlock } from './buildThread';
+import { ThreadChat } from './ThreadChat';
+import { layoutTimeline, type TimelineBlock } from './buildThread';
 import {
   Field,
   FilterBar,
@@ -17,6 +18,18 @@ import {
   PanelCard,
   duration,
 } from './primitives';
+import {
+  ErrorText,
+  JsonLine,
+  StatusLabel,
+  Working,
+  errorSummary,
+  runWorkMs,
+  splitError,
+  statusLabel,
+  summary,
+  turnsOf,
+} from './threadParts';
 import type {
   ItemStatus,
   Thread,
@@ -27,56 +40,10 @@ import type {
   ThreadTurn,
 } from './threadTypes';
 
-const statusLabel: Record<ItemStatus, string> = {
-  COMPLETED: 'Completed',
-  FAILED: 'Failed',
-  RUNNING: 'Running',
-};
-
-function StatusLabel({ status }: { status: ItemStatus }) {
-  return (
-    <span className="flex items-center gap-1.5">
-      <StatusDot status={status} size="small" />
-      <span className={cn('text-sm', getStatusTextClass(status))}>{statusLabel[status]}</span>
-    </span>
-  );
-}
-
 type Selection = { selected: string | undefined; onSelect: (key: string) => void };
 
 type Filters = { run: string; status: string; agent: string; tool: string; search: string };
 const noFilters: Filters = { run: '', status: '', agent: '', tool: '', search: '' };
-
-function turnsOf(run: ThreadRun): ThreadTurn[] {
-  return run.items.filter((item): item is ThreadTurn => item.kind === 'turn');
-}
-
-// One line saying what a tool call did, from its real input and output.
-function summary(call: ThreadToolCall): string {
-  if (call.error) return call.error;
-  if (call.agentAddress) {
-    const input = call.input as { input?: unknown } | undefined;
-    return messageText(input?.input ?? call.input);
-  }
-  if (call.output === undefined || call.output === null) return '';
-  return compact(call.output);
-}
-
-// `existing: 12, query: "bakery"` from the real output; nothing is added.
-function compact(value: unknown, depth = 0): string {
-  if (typeof value === 'string') return depth === 0 ? value : JSON.stringify(value);
-  if (value === null || typeof value !== 'object') return String(value);
-  if (Array.isArray(value)) {
-    if (depth > 0) return `${value.length} items`;
-    return value.length <= 3 && value.every((v) => typeof v !== 'object')
-      ? value.map((v) => compact(v, 1)).join(', ')
-      : `${value.length} items`;
-  }
-  if (depth > 0) return '{...}';
-  return Object.entries(value)
-    .map(([key, v]) => `${key}: ${compact(v, 1)}`)
-    .join(', ');
-}
 
 /* Timeline */
 
@@ -101,12 +68,32 @@ function blockClass(block: TimelineBlock): string {
 
 const ticks = [0, 0.25, 0.5, 0.75, 1];
 
-function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection) {
+// Blocks grow in a row at a time when the timeline first draws. After that
+// they glide to where a new read, or a narrower scope, puts them.
+const timelineMotion = `
+@keyframes agents-block-in { from { opacity: 0; transform: scaleX(0.5); } }
+.agents-block { transform-origin: left center; transition: left 520ms cubic-bezier(0.2, 0.8, 0.2, 1), width 520ms cubic-bezier(0.2, 0.8, 0.2, 1), top 520ms cubic-bezier(0.2, 0.8, 0.2, 1); animation: agents-block-in 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.agents-rows { transition: height 520ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+@media (prefers-reduced-motion: reduce) { .agents-block, .agents-rows { transition: none; animation: none; } }
+`;
+
+function Timeline({
+  thread,
+  selected,
+  onSelect,
+  onBlock,
+}: { thread: Thread; onBlock?: (block: TimelineBlock) => void } & Selection) {
   const timeline = useMemo(() => layoutTimeline(thread), [thread]);
+  const [entering, setEntering] = useState(true);
+  useEffect(() => {
+    const timer = setTimeout(() => setEntering(false), 1400);
+    return () => clearTimeout(timer);
+  }, []);
 
   return (
     <Panel title="Timeline" action="Working time only - waits between steps are not drawn">
       <div className="px-4 pb-4 pt-3">
+        <style>{timelineMotion}</style>
         <div className="text-muted relative mb-1 h-4 font-mono text-[11px]">
           {ticks.map((tick) => (
             <span
@@ -121,7 +108,7 @@ function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection
             </span>
           ))}
         </div>
-        <div className="relative" style={{ height: Math.max(timeline.rows, 2) * ROW }}>
+        <div className="agents-rows relative" style={{ height: Math.max(timeline.rows, 2) * ROW }}>
           {ticks.map((tick) => (
             <span
               key={tick}
@@ -135,15 +122,16 @@ function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection
                 <button
                   type="button"
                   aria-label={block.label}
-                  onClick={() => onSelect(block.key)}
+                  onClick={() => (onBlock ? onBlock(block) : onSelect(block.key))}
                   style={{
+                    animationDelay: entering ? `${80 + block.depth * 110}ms` : undefined,
                     left: `${block.left * 100}%`,
                     width: `calc(${block.width * 100}% - 2px)`,
                     top: block.depth * ROW,
                     height: ROW - 3,
                   }}
                   className={cn(
-                    'absolute flex min-w-[3px] items-center justify-between gap-2 overflow-hidden rounded-sm font-mono text-[11px]',
+                    'agents-block absolute flex min-w-[3px] items-center justify-between gap-2 overflow-hidden rounded-sm font-mono text-[11px]',
                     blockClass(block),
                     selected === block.key && 'ring-contrast ring-1'
                   )}
@@ -173,14 +161,6 @@ function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection
 }
 
 /* Conversation */
-
-function runWorkMs(run: ThreadRun): number {
-  return run.items.reduce((total, item) => {
-    if (item.kind !== 'turn') return total;
-    const tools = item.toolCalls.reduce((sum, call) => sum + call.workMs, 0);
-    return total + (item.endedAt - item.startedAt) + tools;
-  }, 0);
-}
 
 function ToolRow({
   call,
@@ -297,15 +277,6 @@ function EmptyMatches({ onClear }: { onClear: () => void }) {
       <button type="button" onClick={onClear} className="text-link hover:underline">
         Clear filters
       </button>
-    </div>
-  );
-}
-
-function Working() {
-  return (
-    <div className="flex items-center gap-3 px-2 py-1.5">
-      <StatusDot status="RUNNING" size="small" />
-      <span className={cn('text-sm', getStatusTextClass('RUNNING'))}>Running</span>
     </div>
   );
 }
@@ -516,98 +487,6 @@ function RunCard({
 
 /* Details */
 
-// One line of pretty-printed JSON, coloured with the editor theme's tokens.
-const jsonToken =
-  /("(?:[^"\\]|\\.)*")(\s*:)?|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|(true|false|null)|([{}[\],])/g;
-
-function JsonLine({ line }: { line: string }) {
-  const parts: React.ReactNode[] = [];
-  let at = 0;
-  for (const match of line.matchAll(jsonToken)) {
-    const start = match.index ?? 0;
-    if (start > at) parts.push(line.slice(at, start));
-    const [, text, colon, number, keyword, bracket] = match;
-    if (text !== undefined) {
-      parts.push(
-        <span key={start} className={colon ? 'text-codeStringKeyJson' : 'text-codeStringValueJson'}>
-          {text}
-        </span>
-      );
-      if (colon) parts.push(colon);
-    } else if (number !== undefined) {
-      parts.push(
-        <span key={start} className="text-codeNumberJson">
-          {number}
-        </span>
-      );
-    } else if (keyword !== undefined) {
-      parts.push(
-        <span key={start} className="text-codeKeywordJson">
-          {keyword}
-        </span>
-      );
-    } else {
-      parts.push(
-        <span key={start} className="text-codeDelimiterBracketJson">
-          {bracket}
-        </span>
-      );
-    }
-    at = start + match[0].length;
-  }
-  if (at < line.length) parts.push(line.slice(at));
-  return <>{parts}</>;
-}
-
-// Errors often arrive as text with a JSON body jammed on the end, e.g.
-// `401 {"type":"error",...}`. Splits the two so the JSON can be laid out.
-function splitError(error: string): { text: string; json?: unknown } {
-  const start = error.search(/[{[]/);
-  if (start === -1) return { text: error };
-  const end = Math.max(error.lastIndexOf('}'), error.lastIndexOf(']'));
-  if (end <= start) return { text: error };
-  try {
-    const json: unknown = JSON.parse(error.slice(start, end + 1));
-    return { text: `${error.slice(0, start)}${error.slice(end + 1)}`.trim(), json };
-  } catch {
-    return { text: error };
-  }
-}
-
-// One line for the failure banner: the text plus the JSON's own message.
-function errorSummary(error: string): string {
-  const { text, json } = splitError(error);
-  if (json === undefined) return error;
-  const find = (value: unknown): string | undefined => {
-    if (!value || typeof value !== 'object') return undefined;
-    const record = value as Record<string, unknown>;
-    if (typeof record.message === 'string') return record.message;
-    return find(record.error);
-  };
-  const message = find(json);
-  return message ? [text, message].filter(Boolean).join(' ') : error;
-}
-
-function ErrorText({ error, className }: { error: string; className?: string }) {
-  const { text, json } = splitError(error);
-  return (
-    <span className={cn('flex flex-col gap-1.5 text-left text-sm', className)}>
-      {text && <span className="text-error whitespace-pre-wrap">{text}</span>}
-      {json !== undefined && (
-        <span className="bg-codeEditor border-subtle text-basis block overflow-x-auto rounded border px-3 py-2 font-mono text-xs leading-5">
-          {JSON.stringify(json, null, 2)
-            .split('\n')
-            .map((line, index) => (
-              <span key={index} className="block whitespace-pre">
-                <JsonLine line={line} />
-              </span>
-            ))}
-        </span>
-      )}
-    </span>
-  );
-}
-
 function Code({ value, wrap }: { value: unknown; wrap: boolean }) {
   const json = typeof value !== 'string';
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '';
@@ -812,9 +691,63 @@ function options(label: string, values: string[]) {
 type Props = {
   thread: Thread;
   getRunHref: (runId: string) => string;
+  // Thread key of the agent thread the page is narrowed to, when it is.
+  scope?: string;
+  onScopeChange?: (scope: string | undefined) => void;
 };
 
-export function ThreadView({ thread, getRunHref }: Props) {
+export type ScopeStep = { scope: string | undefined; label: string };
+
+// The way in to a scope, outermost first: the thread itself, then each agent
+// thread opened on the way down.
+export function scopePath(thread: Thread, scope: string | undefined): ScopeStep[] {
+  const steps: ScopeStep[] = [];
+  let run = scope ? thread.runs.find((r) => r.nested && r.threadKey === scope) : undefined;
+  while (run) {
+    steps.unshift({ scope: run.threadKey, label: run.agent });
+    const parent = thread.runs.find((r) => r.id === run?.parentRunId);
+    run = parent?.nested ? parent : undefined;
+  }
+  return [{ scope: undefined, label: thread.key }, ...steps];
+}
+
+type View = 'chat' | 'steps';
+const viewKey = 'inngest.agents.threadView';
+const readView = (): View =>
+  typeof window !== 'undefined' && window.localStorage.getItem(viewKey) === 'steps'
+    ? 'steps'
+    : 'chat';
+
+export function ThreadView({ thread: whole, getRunHref, scope, onScopeChange }: Props) {
+  const [view, setView] = useState<View>(readView);
+  const pickView = (next: View) => {
+    window.localStorage.setItem(viewKey, next);
+    setView(next);
+  };
+
+  // Narrowed to an agent thread, the page is that thread's runs and whatever
+  // they started. The counts in the header stay the whole thread's.
+  const scopeRuns = scope ? whole.runs.filter((r) => r.nested && r.threadKey === scope) : [];
+  const scoped = scopeRuns.length > 0;
+  const thread = useMemo(() => {
+    if (!scoped) return whole;
+    const ids = new Set(
+      whole.runs.filter((r) => r.nested && r.threadKey === scope).map((r) => r.id)
+    );
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const run of whole.runs) {
+        if (run.parentRunId && ids.has(run.parentRunId) && !ids.has(run.id)) {
+          ids.add(run.id);
+          grew = true;
+        }
+      }
+    }
+    return { ...whole, runs: whole.runs.filter((r) => ids.has(r.id)) };
+  }, [whole, scope, scoped]);
+  const roots = scoped ? scopeRuns : whole.runs.filter((r) => !r.parentRunId);
+  const isRoot = (run: ThreadRun) => roots.some((r) => r.id === run.id);
+
   const [selected, setSelected] = useState<string>();
   const [filters, setFilters] = useState<Filters>(noFilters);
   const [collapsed, setCollapsed] = useState<string[]>([]);
@@ -839,9 +772,16 @@ export function ThreadView({ thread, getRunHref }: Props) {
     ? { key: failedRun.key, error: failedRun.error }
     : undefined;
 
+  // An agent's block opens its thread; any other block shows where it is.
+  const onBlock = (block: TimelineBlock) => {
+    const run = block.kind === 'agent' ? thread.runs.find((r) => r.key === block.key) : undefined;
+    if (run?.nested && !isRoot(run) && onScopeChange) onScopeChange(run.threadKey);
+    else onSelectFromTimeline(block.key);
+  };
+
   const topRuns = thread.runs.filter(
     (run) =>
-      !run.parentRunId &&
+      isRoot(run) &&
       (!filters.run || run.id === filters.run) &&
       (!filters.agent || run.agent === filters.agent) &&
       (!(filters.tool || filters.status || filters.search) || visibleItems(run, filters).length > 0)
@@ -855,27 +795,27 @@ export function ThreadView({ thread, getRunHref }: Props) {
       <div className="flex min-w-0 flex-1 flex-col gap-5 overflow-y-auto px-8 py-6">
         <div className="flex flex-wrap items-end justify-between gap-x-10 gap-y-4">
           <div className="flex flex-col gap-1.5">
-            <StatusLabel status={thread.status} />
-            <h1 className="text-basis font-mono text-lg">{thread.key}</h1>
+            <StatusLabel status={whole.status} />
+            <h1 className="text-basis font-mono text-lg">{whole.key}</h1>
           </div>
           <div className="flex items-start gap-8">
-            <Field label="Runs">{thread.runs.length}</Field>
-            <Field label="Turns">{thread.turns}</Field>
-            <Field label="Tool calls">{thread.toolCalls}</Field>
+            <Field label="Runs">{whole.runs.length}</Field>
+            <Field label="Turns">{whole.turns}</Field>
+            <Field label="Tool calls">{whole.toolCalls}</Field>
             <Field label="Run time">
-              <span className="font-mono">{duration(thread.runMs)}</span>
+              <span className="font-mono">{duration(whole.runMs)}</span>
             </Field>
             <Field label="Working time">
               <span className="font-mono">
                 {duration(
-                  thread.runs
+                  whole.runs
                     .filter((run) => !run.parentRunId)
                     .reduce((total, run) => total + runWorkMs(run), 0)
                 )}
               </span>
             </Field>
             <Field label="Started">
-              <Time value={new Date(thread.startedAt)} format="relative" />
+              <Time value={new Date(whole.startedAt)} format="relative" />
             </Field>
           </div>
         </div>
@@ -902,94 +842,136 @@ export function ThreadView({ thread, getRunHref }: Props) {
             The counts above and the filters below cover what is shown.
           </p>
         )}
-        <FilterBar onClear={filtered ? () => setFilters(noFilters) : undefined}>
-          <FilterSelect
-            label="Run"
-            value={filters.run}
-            onChange={(run) => set({ run })}
-            options={[
-              { value: '', label: 'All' },
-              ...thread.runs
-                .filter((r) => !r.parentRunId)
-                .map((r) => ({
-                  value: r.id,
-                  label: `${r.agent} ${new Date(r.startedAt).toLocaleTimeString([], {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    second: '2-digit',
-                  })}`,
+        {view === 'steps' && (
+          <FilterBar onClear={filtered ? () => setFilters(noFilters) : undefined}>
+            <FilterSelect
+              label="Run"
+              value={filters.run}
+              onChange={(run) => set({ run })}
+              options={[
+                { value: '', label: 'All' },
+                ...thread.runs
+                  .filter((r) => !r.parentRunId)
+                  .map((r) => ({
+                    value: r.id,
+                    label: `${r.agent} ${new Date(r.startedAt).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })}`,
+                  })),
+              ]}
+            />
+            <FilterSelect
+              label="Status"
+              value={filters.status}
+              onChange={(status) => set({ status })}
+              options={[
+                { value: '', label: 'All' },
+                ...(['COMPLETED', 'FAILED', 'RUNNING'] as const).map((value) => ({
+                  value,
+                  label: statusLabel[value],
                 })),
-            ]}
-          />
-          <FilterSelect
-            label="Status"
-            value={filters.status}
-            onChange={(status) => set({ status })}
-            options={[
-              { value: '', label: 'All' },
-              ...(['COMPLETED', 'FAILED', 'RUNNING'] as const).map((value) => ({
-                value,
-                label: statusLabel[value],
-              })),
-            ]}
-          />
-          <FilterSelect
-            label="Agent"
-            value={filters.agent}
-            onChange={(agent) => set({ agent })}
-            options={options(
-              'All',
-              thread.runs.filter((r) => !r.parentRunId).map((r) => r.agent)
-            )}
-          />
-          <FilterSelect
-            label="Tool"
-            value={filters.tool}
-            onChange={(tool) => set({ tool })}
-            options={options(
-              'All',
-              calls.map((c) => c.name)
-            )}
-          />
-          <FilterSearch
-            value={filters.search}
-            onChange={(search) => set({ search })}
-            placeholder="Search steps and messages"
-          />
-        </FilterBar>
-        <Timeline thread={thread} selected={selected} onSelect={onSelectFromTimeline} />
+              ]}
+            />
+            <FilterSelect
+              label="Agent"
+              value={filters.agent}
+              onChange={(agent) => set({ agent })}
+              options={options(
+                'All',
+                thread.runs.filter((r) => !r.parentRunId).map((r) => r.agent)
+              )}
+            />
+            <FilterSelect
+              label="Tool"
+              value={filters.tool}
+              onChange={(tool) => set({ tool })}
+              options={options(
+                'All',
+                calls.map((c) => c.name)
+              )}
+            />
+            <FilterSearch
+              value={filters.search}
+              onChange={(search) => set({ search })}
+              placeholder="Search steps and messages"
+            />
+          </FilterBar>
+        )}
+        <Timeline
+          thread={thread}
+          selected={selected}
+          onSelect={onSelectFromTimeline}
+          onBlock={onBlock}
+        />
         <Panel
           title="Conversation"
           flush
           action={
-            <button
-              type="button"
-              className="text-basis hover:underline"
-              onClick={() => setCollapsed(allCollapsed ? [] : topRuns.map((run) => run.id))}
-            >
-              {allCollapsed ? 'Expand all runs' : 'Collapse all runs'}
-            </button>
+            <span className="flex items-center gap-4">
+              {view === 'steps' && (
+                <button
+                  type="button"
+                  className="text-basis hover:underline"
+                  onClick={() => setCollapsed(allCollapsed ? [] : topRuns.map((run) => run.id))}
+                >
+                  {allCollapsed ? 'Expand all runs' : 'Collapse all runs'}
+                </button>
+              )}
+              <span className="border-muted flex overflow-hidden rounded border">
+                {(['chat', 'steps'] as const).map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    aria-pressed={view === option}
+                    onClick={() => pickView(option)}
+                    className={cn(
+                      'px-2.5 py-0.5 text-xs capitalize',
+                      view === option ? 'bg-canvasMuted text-basis' : 'text-muted hover:text-basis'
+                    )}
+                  >
+                    {option}
+                  </button>
+                ))}
+              </span>
+            </span>
           }
         >
-          {topRuns.length === 0 && <EmptyMatches onClear={() => setFilters(noFilters)} />}
-          {topRuns.map((run) => (
-            <RunCard
-              key={run.key}
-              run={run}
-              thread={thread}
-              filters={filters}
-              collapsed={collapsed.includes(run.id)}
-              onToggle={() =>
-                setCollapsed((current) =>
-                  current.includes(run.id)
-                    ? current.filter((id) => id !== run.id)
-                    : [...current, run.id]
-                )
-              }
-              selected={selected}
-              onSelect={onSelect}
-            />
-          ))}
+          {view === 'chat' && (
+            <div className="bg-canvasBase rounded-md">
+              <ThreadChat
+                key={scope ?? ''}
+                thread={thread}
+                runs={roots}
+                selected={selected}
+                onSelect={onSelect}
+                onOpenThread={onScopeChange}
+              />
+            </div>
+          )}
+          {view === 'steps' && topRuns.length === 0 && (
+            <EmptyMatches onClear={() => setFilters(noFilters)} />
+          )}
+          {view === 'steps' &&
+            topRuns.map((run) => (
+              <RunCard
+                key={run.key}
+                run={run}
+                thread={thread}
+                filters={filters}
+                collapsed={collapsed.includes(run.id)}
+                onToggle={() =>
+                  setCollapsed((current) =>
+                    current.includes(run.id)
+                      ? current.filter((id) => id !== run.id)
+                      : [...current, run.id]
+                  )
+                }
+                selected={selected}
+                onSelect={onSelect}
+              />
+            ))}
         </Panel>
       </div>
       {item && <Details item={item} thread={thread} getRunHref={getRunHref} />}
