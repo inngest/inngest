@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.59.0] - 2026-12-21
+
+### 🚀 Features
+
+- *(cli)* Let hosted apps use environment secrets (#5505)
+
 ## [v1.58.1] - 2026-12-21
 
 ### 🐛 Bug Fixes
@@ -12,6 +18,10 @@ All notable changes to this project will be documented in this file.
 ### 💼 Other
 
 - *(npm)* Support tar v8 in CLI postinstall (#5386)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* V1.58.1 (#5501)
 
 ## [v1.58.0] - 2026-12-18
 
