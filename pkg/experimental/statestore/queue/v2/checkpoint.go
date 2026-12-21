@@ -17,7 +17,7 @@ import (
 
 const (
 	checkpointMagic   uint32 = 0x51563243 // "QV2C"
-	checkpointVersion uint16 = 2
+	checkpointVersion uint16 = 3
 	maxPreallocCap           = 256
 )
 
@@ -224,7 +224,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		return fmt.Errorf("%w: bad magic", ErrCorruptCheckpoint)
 	}
 	ver, err := readU16()
-	if err != nil || ver != checkpointVersion {
+	if err != nil || (ver != 2 && ver != checkpointVersion) {
 		return fmt.Errorf("%w: unsupported version %d", ErrCorruptCheckpoint, ver)
 	}
 	partID, err := readU64()
@@ -446,6 +446,13 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			return fmt.Errorf("%w: %w", ErrCorruptCheckpoint, err)
 		}
 		pos += queue.LogicalLeaseTokenWireSize
+		var provTok uint64
+		if ver >= 3 {
+			provTok, err = readU64()
+			if err != nil {
+				return err
+			}
+		}
 		claimedU, err := readU64()
 		if err != nil {
 			return err
@@ -461,6 +468,9 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		isColdB, err := readU8()
 		if err != nil {
 			return err
+		}
+		if ver >= 3 && isColdB&^0x03 != 0 {
+			return fmt.Errorf("%w: unknown inprog flags 0x%x", ErrCorruptCheckpoint, isColdB)
 		}
 		raw, err := readBytes()
 		if err != nil {
@@ -481,10 +491,12 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 				ProvisionalExpiries: pexp,
 				EncodedLen:          encLen,
 				Token:               tok,
+				ProvToken:           provTok,
 				ClaimedAtMS:         int64(claimedU),
 				LeaseExpiresAtMS:    int64(expU),
 				ClientID:            string(cidBytes),
-				IsCold:              isColdB != 0,
+				IsCold:              isColdB&0x01 != 0,
+				BodyDirty:           ver >= 3 && isColdB&0x02 != 0,
 			},
 			raw: raw,
 		})
@@ -693,6 +705,118 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		groupPtrs[gid] = pm
 	}
 
+	pointerCancels := make(map[queue.PointerKey]uint64)
+	var seenEntries []seenRingEntry
+	var seenMaxSec uint32
+	var runSnaps []trackedRunSnapshot
+	var lastAppliedNowMS int64
+
+	if ver >= 3 {
+		ptrCancelCnt, err := readU32()
+		if err != nil {
+			return err
+		}
+		pointerCancels = make(map[queue.PointerKey]uint64, min(int(ptrCancelCnt), maxPreallocCap))
+		for i := uint32(0); i < ptrCancelCnt; i++ {
+			if pos+queue.PointerKeyWireLen > len(b) {
+				return fmt.Errorf("%w: short pointer cancel", ErrCorruptCheckpoint)
+			}
+			ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
+			pos += queue.PointerKeyWireLen
+			seq, err := readU64()
+			if err != nil {
+				return err
+			}
+			pointerCancels[ptr] = seq
+		}
+
+		seenMaxSec, err = readU32()
+		if err != nil {
+			return err
+		}
+		seenCnt, err := readU32()
+		if err != nil {
+			return err
+		}
+		seenEntries = make([]seenRingEntry, 0, min(int(seenCnt), maxPreallocCap))
+		for i := uint32(0); i < seenCnt; i++ {
+			if pos+16 > len(b) {
+				return fmt.Errorf("%w: short seen ring entry", ErrCorruptCheckpoint)
+			}
+			var ik queue.ItemKey
+			copy(ik[:], b[pos:pos+16])
+			pos += 16
+			expSec, err := readU32()
+			if err != nil {
+				return err
+			}
+			seenEntries = append(seenEntries, seenRingEntry{ItemKey: ik, ExpSec: expSec})
+		}
+
+		runCnt, err := readU32()
+		if err != nil {
+			return err
+		}
+		runSnaps = make([]trackedRunSnapshot, 0, min(int(runCnt), maxPreallocCap))
+		for i := uint32(0); i < runCnt; i++ {
+			if pos+16+64 > len(b) {
+				return fmt.Errorf("%w: short tracked run header", ErrCorruptCheckpoint)
+			}
+			var rs trackedRunSnapshot
+			copy(rs.GroupID[:], b[pos:pos+16])
+			pos += 16
+			copy(rs.Scope.L1[:], b[pos:pos+16])
+			pos += 16
+			copy(rs.Scope.L2[:], b[pos:pos+16])
+			pos += 16
+			copy(rs.Scope.L3[:], b[pos:pos+16])
+			pos += 16
+			copy(rs.Scope.L4[:], b[pos:pos+16])
+			pos += 16
+			rFlags, err := readU8()
+			if err != nil {
+				return err
+			}
+			if rFlags&^0x0F != 0 {
+				return fmt.Errorf("%w: unknown run flags 0x%x", ErrCorruptCheckpoint, rFlags)
+			}
+			rs.FinalizeOnEmpty = rFlags&1 != 0
+			rs.Finalizing = rFlags&2 != 0
+			rs.SawEnqueueWhileFinalizing = rFlags&4 != 0
+			rs.HasSingleton = rFlags&8 != 0
+			if rs.HasSingleton {
+				if pos+16 > len(b) {
+					return fmt.Errorf("%w: short tracked run singleton key", ErrCorruptCheckpoint)
+				}
+				copy(rs.SingletonKey[:], b[pos:pos+16])
+				pos += 16
+			}
+			itemCnt, err := readU32()
+			if err != nil {
+				return err
+			}
+			rs.Items = make([]trackedRunSnapshotItem, 0, min(int(itemCnt), maxPreallocCap))
+			for j := uint32(0); j < itemCnt; j++ {
+				if pos+32 > len(b) {
+					return fmt.Errorf("%w: short tracked run item", ErrCorruptCheckpoint)
+				}
+				var it trackedRunSnapshotItem
+				copy(it.ItemKey[:], b[pos:pos+16])
+				pos += 16
+				copy(it.PointerHash[:], b[pos:pos+16])
+				pos += 16
+				rs.Items = append(rs.Items, it)
+			}
+			runSnaps = append(runSnaps, rs)
+		}
+
+		lastNowU, err := readU64()
+		if err != nil {
+			return err
+		}
+		lastAppliedNowMS = int64(lastNowU)
+	}
+
 	if pos != len(b) {
 		return fmt.Errorf("%w: trailing %d bytes in checkpoint", ErrCorruptCheckpoint, len(b)-pos)
 	}
@@ -737,11 +861,20 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		st.mu.Unlock()
 	}
 
-	// Track newly allocated handles so any fatal error frees them without leaks.
+	// Track newly allocated handles so any fatal error frees them without leaks
+	// or double-frees on subsequent Close().
 	var allocHandles []ArenaHandle
 	restoreOK := false
 	defer func() {
 		if !restoreOK {
+			p.inProg.Clear()
+			for i := range p.stripes {
+				st := &p.stripes[i]
+				st.mu.Lock()
+				st.store = desc.NewStore()
+				st.liveQIDs = make(map[uint64]struct{})
+				st.mu.Unlock()
+			}
 			for _, h := range allocHandles {
 				p.arena.Free(h)
 			}
@@ -752,6 +885,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	p.tracker.itemCancels = itemCancels
 	p.tracker.groupCancels = groupCancels
 	p.tracker.bulkCancels = bulkCancels
+	p.tracker.pointerCancels = pointerCancels
 	p.tracker.groupPtrs = groupPtrs
 	clear(p.tracker.scopePtrs)
 	clear(p.tracker.scopePriorities)
@@ -890,6 +1024,10 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		}
 		st.mu.Unlock()
 	}
+
+	p.seen.Restore(seenEntries, seenMaxSec)
+	p.runs.Restore(runSnaps)
+	p.lastAppliedNowMS = lastAppliedNowMS
 
 	if partition.OwnershipEpoch(epochU) > p.ownershipEpoch {
 		p.ownershipEpoch = partition.OwnershipEpoch(epochU)
@@ -1036,14 +1174,21 @@ func (p *Partition) encodeCheckpointLocked(
 		if err != nil {
 			return nil, err
 		}
+		out = binary.BigEndian.AppendUint64(out, e.ProvToken)
 		out = binary.BigEndian.AppendUint64(out, uint64(e.ClaimedAtMS))
 		out = binary.BigEndian.AppendUint64(out, uint64(e.LeaseExpiresAtMS))
 		out = appendBytes32(out, []byte(e.ClientID))
+		var ipFlags uint8
 		if e.IsCold {
-			out = append(out, 1)
+			ipFlags |= 0x01
+		}
+		if e.BodyDirty {
+			ipFlags |= 0x02
+		}
+		out = append(out, ipFlags)
+		if e.IsCold {
 			out = appendBytes32(out, nil)
 		} else {
-			out = append(out, 0)
 			raw, _ := p.arena.BytesCopy(e.HotHandle)
 			out = appendBytes32(out, raw)
 		}
@@ -1111,7 +1256,54 @@ func (p *Partition) encodeCheckpointLocked(
 			out = append(out, ptrBuf[:]...)
 		}
 	}
+	out = binary.BigEndian.AppendUint32(out, uint32(len(p.tracker.pointerCancels)))
+	for ptr, seq := range p.tracker.pointerCancels {
+		ptr.EncodeCanonical(&ptrBuf)
+		out = append(out, ptrBuf[:]...)
+		out = binary.BigEndian.AppendUint64(out, seq)
+	}
 	p.tracker.mu.Unlock()
+
+	seenEntries, seenMaxSec := p.seen.Snapshot()
+	out = binary.BigEndian.AppendUint32(out, seenMaxSec)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(seenEntries)))
+	for _, ent := range seenEntries {
+		out = append(out, ent.ItemKey[:]...)
+		out = binary.BigEndian.AppendUint32(out, ent.ExpSec)
+	}
+
+	runSnaps := p.runs.Snapshot()
+	out = binary.BigEndian.AppendUint32(out, uint32(len(runSnaps)))
+	for _, rs := range runSnaps {
+		out = append(out, rs.GroupID[:]...)
+		out = append(out, rs.Scope.L1[:]...)
+		out = append(out, rs.Scope.L2[:]...)
+		out = append(out, rs.Scope.L3[:]...)
+		out = append(out, rs.Scope.L4[:]...)
+		var rFlags uint8
+		if rs.FinalizeOnEmpty {
+			rFlags |= 1
+		}
+		if rs.Finalizing {
+			rFlags |= 2
+		}
+		if rs.SawEnqueueWhileFinalizing {
+			rFlags |= 4
+		}
+		if rs.HasSingleton {
+			rFlags |= 8
+		}
+		out = append(out, rFlags)
+		if rs.HasSingleton {
+			out = append(out, rs.SingletonKey[:]...)
+		}
+		out = binary.BigEndian.AppendUint32(out, uint32(len(rs.Items)))
+		for _, it := range rs.Items {
+			out = append(out, it.ItemKey[:]...)
+			out = append(out, it.PointerHash[:]...)
+		}
+	}
+	out = binary.BigEndian.AppendUint64(out, uint64(p.lastAppliedNowMS))
 
 	crc := crc32.Checksum(out, crc32cTable)
 	out = binary.BigEndian.AppendUint32(out, crc)

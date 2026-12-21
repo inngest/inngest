@@ -158,6 +158,78 @@ func (s *provStore) CountByPointer(ptr queue.PointerKey) int {
 	return n
 }
 
+func (s *provStore) CountsByPointer(ptr queue.PointerKey) (hotProv, coldProv int64) {
+	s.mu.Lock()
+	for _, n := range s.byPtr[ptr] {
+		if n.entry.IsCold {
+			coldProv++
+		} else {
+			hotProv++
+		}
+	}
+	s.mu.Unlock()
+	return hotProv, coldProv
+}
+
+func (s *provStore) TotalHotColdCounts() (hotProv, coldProv int64) {
+	s.mu.Lock()
+	for _, n := range s.byID {
+		if n.entry.IsCold {
+			coldProv++
+		} else {
+			hotProv++
+		}
+	}
+	s.mu.Unlock()
+	return hotProv, coldProv
+}
+
+func (s *provStore) MaxExpiryForPointer(ptr queue.PointerKey) int64 {
+	s.mu.Lock()
+	var maxExp int64
+	for _, n := range s.byPtr[ptr] {
+		if n.entry.LeaseExpiresAtMS > maxExp {
+			maxExp = n.entry.LeaseExpiresAtMS
+		}
+	}
+	s.mu.Unlock()
+	return maxExp
+}
+
+func (s *provStore) DeleteIfRawToken(key queue.ItemKey, rawTok uint64) (provEntry, bool) {
+	if rawTok == 0 {
+		return provEntry{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.byID[key]
+	if !ok || n.entry.Token.Token != rawTok {
+		return provEntry{}, false
+	}
+	e := n.entry
+	s.deleteNodeLocked(n)
+	return e, true
+}
+
+func (s *provStore) DeleteByPointer(ptr queue.PointerKey) []provEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pm := s.byPtr[ptr]
+	if len(pm) == 0 {
+		return nil
+	}
+	removed := make([]provEntry, 0, len(pm))
+	for _, n := range pm {
+		removed = append(removed, n.entry)
+	}
+	for i := range removed {
+		if n, ok := s.byID[removed[i].ItemKey]; ok {
+			s.deleteNodeLocked(n)
+		}
+	}
+	return removed
+}
+
 func (s *provStore) Lookup(key queue.ItemKey) (provEntry, bool) {
 	s.mu.Lock()
 	n, ok := s.byID[key]
@@ -230,6 +302,9 @@ func (s *provStore) DeleteByGroup(groupID [16]byte) []provEntry {
 
 	var removed []provEntry
 	for _, n := range s.byID {
+		if n.entry.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(n.entry.Pointer) {
+			continue
+		}
 		if n.entry.GroupID == groupID {
 			removed = append(removed, n.entry)
 		}
@@ -277,6 +352,9 @@ func (s *provStore) DeleteByBulkCancel(scopeL4 [16]byte, startMS, endMS int64, m
 	fullRange := startMS <= 0 && endMS == math.MaxInt64
 	var removed []provEntry
 	for _, n := range s.byID {
+		if n.entry.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(n.entry.Pointer) {
+			continue
+		}
 		if n.entry.Pointer.Scope.L4 != scopeL4 {
 			continue
 		}

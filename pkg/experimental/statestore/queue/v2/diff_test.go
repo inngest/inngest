@@ -713,3 +713,395 @@ func runDifferentialSeed(t *testing.T, seed int64, steps int) {
 		}
 	}
 }
+
+// TestLegacyVsV2ParityBatchMutateSingletonFinalize compares legacy
+// queue/engine.Table and queue/v2.Partition side-by-side on ConfirmLeaseBatch,
+// AckLeaseBatch, UnclaimAndPark, CancelPointer, MutateItemByID, Singleton, and
+// FinalizeOnEmpty.
+func TestLegacyVsV2ParityBatchMutateSingletonFinalize(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC))
+
+	localLog := queueengine.NewLocalLog()
+	legacy, err := queueengine.NewTable(queueengine.TableOptions{
+		Log:   localLog,
+		Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("NewTable: %v", err)
+	}
+	localLog.BindTable(legacy)
+	defer func() { _ = legacy.Close() }()
+
+	fs := sim.NewSimFS(sim.NewRand(777))
+	fs.SetRequireAlignedIO(coldlog.PageSize)
+	ioPool := sys.NewIOPool(0, true)
+	defer ioPool.Close()
+	rp, err := coldlog.NewReadBufferPool(coldlog.ReadBufferPoolConfig{
+		MaxNodeBytes:   8 << 20,
+		MaxTenantBytes: 4 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewReadBufferPool: %v", err)
+	}
+	defer rp.Close()
+	clog, err := coldlog.Open(coldlog.Config{
+		FS:                 fs,
+		Clock:              clk,
+		IOPool:             ioPool,
+		ReadPool:           rp,
+		PartitionID:        1,
+		Epoch:              1,
+		SegmentTargetBytes: 128 << 10,
+		FlushThreshold:     32 << 10,
+	})
+	if err != nil {
+		t.Fatalf("coldlog.Open: %v", err)
+	}
+	defer func() { _ = clog.Close() }()
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+	if err != nil {
+		t.Fatalf("NewMemPool: %v", err)
+	}
+	defer func() { _ = mp.Close() }()
+	mh, err := mp.CreatePartition(ctx, 1, partition.PartitionID(1), 1)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	defer func() { _ = mh.Close() }()
+	idx := coldstore.NewMemBackend(mh)
+	cstore, err := coldstore.Open(coldstore.Config{
+		ColdLog:          clog,
+		Index:            idx,
+		Clock:            clk,
+		DirectColdLeadMS: 10_000,
+	})
+	if err != nil {
+		t.Fatalf("coldstore.Open: %v", err)
+	}
+	defer func() { _ = cstore.Close() }()
+	v2, err := queuev2.Open(ctx, queuev2.Config{
+		PartitionID:      1,
+		OwnershipEpoch:   1,
+		Role:             queuev2.RolePrimary,
+		ColdStore:        cstore,
+		Index:            idx,
+		Clock:            clk,
+		HotHeadMaxItems:  3,
+		DirectColdLeadMS: 10_000,
+	})
+	if err != nil {
+		t.Fatalf("queuev2.Open: %v", err)
+	}
+	defer func() { _ = v2.Close() }()
+
+	mkPtr := func(l4, kh uint64) queue.PointerKey {
+		var p queue.PointerKey
+		binary.BigEndian.PutUint64(p.Scope.L1[0:8], 1)
+		binary.BigEndian.PutUint64(p.Scope.L4[0:8], l4)
+		p.BucketVer = 1
+		p.BucketID = 1
+		p.KeyHash = kh
+		return p
+	}
+	mkGrp := func(tsMS int64, seq uint64) [16]byte {
+		var g [16]byte
+		u := uint64(tsMS)
+		g[0] = byte(u >> 40)
+		g[1] = byte(u >> 32)
+		g[2] = byte(u >> 24)
+		g[3] = byte(u >> 16)
+		g[4] = byte(u >> 8)
+		g[5] = byte(u)
+		binary.BigEndian.PutUint64(g[8:16], seq)
+		return g
+	}
+	assertErrParity := func(label string, errL, errV error) {
+		t.Helper()
+		if (errL != nil) != (errV != nil) {
+			t.Fatalf("%s error presence mismatch: legacy=%v v2=%v", label, errL, errV)
+		}
+		for _, c := range []error{
+			queue.ErrDuplicateItem,
+			queue.ErrIdempotentDuplicate,
+			queue.ErrSingletonExists,
+			queue.ErrCanceled,
+			queue.ErrInvalidLease,
+			queue.ErrItemLeased,
+			queue.ErrNotFound,
+			queue.ErrInvalidArg,
+			queue.ErrRunNotTracked,
+		} {
+			if errors.Is(errL, c) != errors.Is(errV, c) {
+				t.Fatalf("%s error class %v mismatch: legacy=%v v2=%v", label, c, errL, errV)
+			}
+		}
+	}
+
+	now := clk.NowMS()
+	ptr1 := mkPtr(10, 100)
+	ptr2 := mkPtr(10, 200)
+	ptr3 := mkPtr(10, 300)
+
+	// 1. ConfirmLeaseBatch + AckLeaseBatch + IdempotencyTTLMS parity.
+	for _, spec := range []struct {
+		id   string
+		atMS int64
+	}{
+		{"b-hot", now},
+		{"b-cold", now + 20_000},
+	} {
+		req := queue.EnqueueReq{
+			Pointer: ptr1,
+			ItemID:  []byte(spec.id),
+			GroupID: mkGrp(now, 1),
+			AtMS:    spec.atMS,
+			Payload: []byte("p-" + spec.id),
+		}
+		_, eL := legacy.Enqueue(ctx, req)
+		_, eV := v2.Enqueue(ctx, req)
+		assertErrParity("enqueue "+spec.id, eL, eV)
+	}
+	clk.Advance(25 * time.Second)
+	cL, eL := legacy.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr1, MaxItems: 4, LeaseTTLMS: 5_000, Provisional: true})
+	cV, eV := v2.ClaimBatch(ctx, queuev2.ClaimBatchReq{Pointer: ptr1, MaxItems: 4, LeaseTTLMS: 5_000, Provisional: true})
+	assertErrParity("claim prov batch", eL, eV)
+	if len(cL.Items) != 2 || len(cV.Items) != 2 {
+		t.Fatalf("claim prov count mismatch: L=%d V=%d", len(cL.Items), len(cV.Items))
+	}
+	confL, eL := legacy.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{
+		Items: []queue.ConfirmLeaseReq{
+			{ItemIDHash: cL.Items[0].ItemIDHash, LeaseToken: cL.Items[0].LeaseToken, LeaseTTLMS: 8_000},
+			{ItemIDHash: cL.Items[1].ItemIDHash, LeaseToken: cL.Items[1].LeaseToken, LeaseTTLMS: 8_000},
+			{ItemIDHash: queue.HashItemID([]byte("none")), LeaseToken: 123, LeaseTTLMS: 8_000},
+		},
+	})
+	confV, eV := v2.ConfirmLeaseBatch(ctx, queue.ConfirmLeaseBatchReq{
+		Items: []queue.ConfirmLeaseReq{
+			{ItemIDHash: cV.Items[0].ItemKey, LeaseToken: cV.Items[0].Token.Token, LeaseTTLMS: 8_000},
+			{ItemIDHash: cV.Items[1].ItemKey, LeaseToken: cV.Items[1].Token.Token, LeaseTTLMS: 8_000},
+			{ItemIDHash: queue.HashItemID([]byte("none")), LeaseToken: 123, LeaseTTLMS: 8_000},
+		},
+	})
+	assertErrParity("ConfirmLeaseBatch", eL, eV)
+	for i := range confL.Results {
+		assertErrParity(fmt.Sprintf("ConfirmLeaseBatch[%d]", i), confL.Results[i].Err, confV.Results[i].Err)
+		if confL.Results[i].LeaseExpiresAtMS != confV.Results[i].LeaseExpiresAtMS {
+			t.Fatalf("ConfirmLeaseBatch[%d] expires mismatch: L=%d V=%d", i, confL.Results[i].LeaseExpiresAtMS, confV.Results[i].LeaseExpiresAtMS)
+		}
+	}
+
+	ackL, eL := legacy.AckLeaseBatch(ctx, queue.AckLeaseBatchReq{
+		Items: []queue.AckLeaseReq{
+			{ItemIDHash: cL.Items[0].ItemIDHash, LeaseToken: cL.Items[0].LeaseToken, IdempotencyTTLMS: 60_000},
+			{ItemIDHash: cL.Items[1].ItemIDHash, LeaseToken: cL.Items[1].LeaseToken, IdempotencyTTLMS: 60_000},
+			{ItemIDHash: queue.HashItemID([]byte("none")), LeaseToken: 456},
+		},
+	})
+	ackV, eV := v2.AckLeaseBatch(ctx, queue.AckLeaseBatchReq{
+		Items: []queue.AckLeaseReq{
+			{ItemIDHash: cV.Items[0].ItemKey, LeaseToken: cV.Items[0].Token.Token, IdempotencyTTLMS: 60_000},
+			{ItemIDHash: cV.Items[1].ItemKey, LeaseToken: cV.Items[1].Token.Token, IdempotencyTTLMS: 60_000},
+			{ItemIDHash: queue.HashItemID([]byte("none")), LeaseToken: 456},
+		},
+	})
+	assertErrParity("AckLeaseBatch", eL, eV)
+	for i := range ackL.Results {
+		assertErrParity(fmt.Sprintf("AckLeaseBatch[%d]", i), ackL.Results[i].Err, ackV.Results[i].Err)
+	}
+	dupReq := queue.EnqueueReq{Pointer: ptr1, ItemID: []byte("b-hot"), GroupID: mkGrp(clk.NowMS(), 2), AtMS: clk.NowMS()}
+	_, eL = legacy.Enqueue(ctx, dupReq)
+	_, eV = v2.Enqueue(ctx, dupReq)
+	assertErrParity("re-enqueue within IdempotencyTTLMS", eL, eV)
+	if !errors.Is(eV, queue.ErrIdempotentDuplicate) {
+		t.Fatalf("expected ErrIdempotentDuplicate, got %v", eV)
+	}
+
+	// 2. UnclaimAndPark + MutateItemByID + CancelPointer parity.
+	now = clk.NowMS()
+	for _, spec := range []struct {
+		id      string
+		atMS    int64
+		attempt uint32
+	}{
+		{"u-1", now, 2},
+		{"u-2", now + 20_000, 3},
+	} {
+		req := queue.EnqueueReq{
+			Pointer: ptr2,
+			ItemID:  []byte(spec.id),
+			GroupID: mkGrp(now, 3),
+			AtMS:    spec.atMS,
+			Attempt: spec.attempt,
+			Payload: []byte("body-" + spec.id),
+		}
+		_, _ = legacy.Enqueue(ctx, req)
+		_, _ = v2.Enqueue(ctx, req)
+	}
+	clk.Advance(25 * time.Second)
+	uL, _ := legacy.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr2, MaxItems: 4, LeaseTTLMS: 5_000})
+	uV, _ := v2.ClaimBatch(ctx, queuev2.ClaimBatchReq{Pointer: ptr2, MaxItems: 4, LeaseTTLMS: 5_000})
+	requeueAt := clk.NowMS() + 2_000
+	eL = legacy.UnclaimAndPark(ctx, queue.UnclaimAndParkReq{
+		Pointer: ptr2,
+		Items: []queue.AckLeaseReq{
+			{ItemIDHash: uL.Items[0].ItemIDHash, LeaseToken: uL.Items[0].LeaseToken},
+			{ItemIDHash: uL.Items[1].ItemIDHash, LeaseToken: uL.Items[1].LeaseToken},
+		},
+		ParkTTLMS:   4_000,
+		RequeueAtMS: requeueAt,
+	})
+	eV = v2.UnclaimAndPark(ctx, queue.UnclaimAndParkReq{
+		Pointer: ptr2,
+		Items: []queue.AckLeaseReq{
+			{ItemIDHash: uV.Items[0].ItemKey, LeaseToken: uV.Items[0].Token.Token},
+			{ItemIDHash: uV.Items[1].ItemKey, LeaseToken: uV.Items[1].Token.Token},
+		},
+		ParkTTLMS:   4_000,
+		RequeueAtMS: requeueAt,
+	})
+	assertErrParity("UnclaimAndPark", eL, eV)
+
+	// MutateItemByID: reschedule + ResetAttempt on u-2, delete on u-1.
+	u2Key := queue.HashItemID([]byte("u-2"))
+	u1Key := queue.HashItemID([]byte("u-1"))
+	mutReq := queue.MutateItemByIDReq{
+		ItemIDHash:   u2Key,
+		Pointer:      &ptr2,
+		HasAtMS:      true,
+		NewAtMS:      clk.NowMS() + 5_000,
+		ResetAttempt: true,
+		UnleasedOnly: true,
+	}
+	assertErrParity("MutateItemByID reschedule", legacy.MutateItemByID(ctx, mutReq), v2.MutateItemByID(ctx, mutReq))
+	delReq := queue.MutateItemByIDReq{
+		ItemIDHash:       u1Key,
+		Pointer:          &ptr2,
+		Delete:           true,
+		IdempotencyTTLMS: 30_000,
+	}
+	assertErrParity("MutateItemByID delete", legacy.MutateItemByID(ctx, delReq), v2.MutateItemByID(ctx, delReq))
+
+	gL, eL := legacy.GetItem(ctx, u2Key)
+	gV, eV := v2.GetItem(ctx, u2Key)
+	assertErrParity("GetItem after mutate", eL, eV)
+	if gL.AtMS != gV.AtMS || gL.Attempt != gV.Attempt || !bytes.Equal(gL.Payload, gV.Payload) {
+		t.Fatalf("GetItem after mutate mismatch:\n  L=%+v\n  V=%+v", gL, gV)
+	}
+
+	// CancelPointer parity.
+	assertErrParity("CancelPointer", legacy.CancelPointer(ctx, ptr2), v2.CancelPointer(ctx, ptr2))
+	postCancelReq := queue.EnqueueReq{Pointer: ptr2, ItemID: []byte("after-ptr-cancel"), GroupID: mkGrp(clk.NowMS(), 4), AtMS: clk.NowMS()}
+	_, eL = legacy.Enqueue(ctx, postCancelReq)
+	_, eV = v2.Enqueue(ctx, postCancelReq)
+	assertErrParity("enqueue after CancelPointer", eL, eV)
+	if !errors.Is(eV, queue.ErrCanceled) {
+		t.Fatalf("expected ErrCanceled after CancelPointer, got %v", eV)
+	}
+
+	// 3. Singleton + FinalizeOnEmpty differential parity.
+	now = clk.NowMS()
+	var singKey [16]byte
+	binary.BigEndian.PutUint64(singKey[0:8], 8888)
+	g1 := mkGrp(now, 10)
+	g2 := mkGrp(now, 11)
+
+	reqStart := queue.EnqueueReq{
+		Pointer:          ptr3,
+		ItemID:           []byte("diff-foe-start"),
+		GroupID:          g1,
+		AtMS:             now,
+		FinalizeOnEmpty:  true,
+		SingletonKeyHash: singKey,
+		HasSingletonKey:  true,
+		Payload:          []byte("start"),
+	}
+	_, eL = legacy.Enqueue(ctx, reqStart)
+	_, eV = v2.Enqueue(ctx, reqStart)
+	assertErrParity("singleton start enqueue", eL, eV)
+
+	// Conflicting singleton.
+	reqConflict := queue.EnqueueReq{
+		Pointer:          ptr3,
+		ItemID:           []byte("diff-sing-conflict"),
+		GroupID:          g2,
+		AtMS:             now,
+		SingletonKeyHash: singKey,
+		HasSingletonKey:  true,
+	}
+	_, eL = legacy.Enqueue(ctx, reqConflict)
+	_, eV = v2.Enqueue(ctx, reqConflict)
+	assertErrParity("singleton conflict", eL, eV)
+	if !errors.Is(eV, queue.ErrSingletonExists) {
+		t.Fatalf("expected ErrSingletonExists, got %v", eV)
+	}
+
+	oL, okL, eL := legacy.GetSingletonRunID(ptr3.Scope.L4, singKey)
+	oV, okV, eV := v2.GetSingletonRunID(ptr3.Scope.L4, singKey)
+	assertErrParity("GetSingletonRunID", eL, eV)
+	if okL != okV || oL != oV {
+		t.Fatalf("GetSingletonRunID mismatch: L=(%x,%v) V=(%x,%v)", oL, okL, oV, okV)
+	}
+
+	// Claim & Confirm Start job -> activates FinalizeOnEmpty.
+	scL, _ := legacy.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr3, MaxItems: 1})
+	scV, _ := v2.ClaimBatch(ctx, queuev2.ClaimBatchReq{Pointer: ptr3, MaxItems: 1})
+	if len(scL.Items) != 1 || len(scV.Items) != 1 {
+		t.Fatalf("claim foe start mismatch: L=%d V=%d", len(scL.Items), len(scV.Items))
+	}
+
+	// Enqueue child step.
+	reqChild := queue.EnqueueReq{
+		Pointer: ptr3,
+		ItemID:  []byte("diff-foe-child"),
+		GroupID: g1,
+		AtMS:    now + 10,
+	}
+	_, eL = legacy.Enqueue(ctx, reqChild)
+	_, eV = v2.Enqueue(ctx, reqChild)
+	assertErrParity("foe child enqueue", eL, eV)
+
+	if irL, irV := legacy.InspectRun(ptr3.Scope.L4, g1), v2.InspectRun(ptr3.Scope.L4, g1); irL != irV {
+		t.Fatalf("InspectRun mid-run mismatch: L=%+v V=%+v", irL, irV)
+	}
+
+	// Ack start, then claim & ack child -> both engines must atomically enqueue F!
+	_ = legacy.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: scL.Items[0].ItemIDHash, LeaseToken: scL.Items[0].LeaseToken})
+	_ = v2.AckLease(ctx, queuev2.AckLeaseReq{ItemKey: scV.Items[0].ItemKey, Token: scV.Items[0].Token})
+
+	clk.Advance(20 * time.Millisecond)
+	ccL, _ := legacy.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: ptr3, MaxItems: 1})
+	ccV, _ := v2.ClaimBatch(ctx, queuev2.ClaimBatchReq{Pointer: ptr3, MaxItems: 1})
+	_ = legacy.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: ccL.Items[0].ItemIDHash, LeaseToken: ccL.Items[0].LeaseToken})
+	_ = v2.AckLease(ctx, queuev2.AckLeaseReq{ItemKey: ccV.Items[0].ItemKey, Token: ccV.Items[0].Token})
+
+	if irL, irV := legacy.InspectRun(ptr3.Scope.L4, g1), v2.InspectRun(ptr3.Scope.L4, g1); irL != irV {
+		t.Fatalf("InspectRun finalizing mismatch: L=%+v V=%+v", irL, irV)
+	}
+	oL, okL, _ = legacy.GetSingletonRunID(ptr3.Scope.L4, singKey)
+	oV, okV, _ = v2.GetSingletonRunID(ptr3.Scope.L4, singKey)
+	if okL != okV || oL != oV || okV {
+		t.Fatalf("singleton should be released on both engines: L=(%x,%v) V=(%x,%v)", oL, okL, oV, okV)
+	}
+
+	// Claim and ack finalize job F on both engines.
+	finPtr := queue.FinalizePointer(ptr3.Scope)
+	fcL, eL := legacy.ClaimBatch(ctx, queue.ClaimBatchReq{Pointer: finPtr, MaxItems: 1})
+	fcV, eV := v2.ClaimBatch(ctx, queuev2.ClaimBatchReq{Pointer: finPtr, MaxItems: 1})
+	assertErrParity("claim finalize job F", eL, eV)
+	if len(fcL.Items) != 1 || len(fcV.Items) != 1 {
+		t.Fatalf("claim finalize job F count mismatch: L=%d V=%d", len(fcL.Items), len(fcV.Items))
+	}
+	if fcL.Items[0].ItemIDHash != fcV.Items[0].ItemKey || !bytes.Equal(fcL.Items[0].ItemID, fcV.Items[0].ItemID) || fcL.Items[0].Flags != fcV.Items[0].Flags {
+		t.Fatalf("finalize job F mismatch:\n  L=%+v\n  V=%+v", fcL.Items[0], fcV.Items[0])
+	}
+	_ = legacy.AckLease(ctx, queue.AckLeaseReq{ItemIDHash: fcL.Items[0].ItemIDHash, LeaseToken: fcL.Items[0].LeaseToken})
+	_ = v2.AckLease(ctx, queuev2.AckLeaseReq{ItemKey: fcV.Items[0].ItemKey, Token: fcV.Items[0].Token})
+
+	if irL, irV := legacy.InspectRun(ptr3.Scope.L4, g1), v2.InspectRun(ptr3.Scope.L4, g1); irL != irV || irV.Tracked {
+		t.Fatalf("InspectRun post-F mismatch: L=%+v V=%+v", irL, irV)
+	}
+	if live := v2.Arena().Stats().LiveBytes; live != 0 {
+		t.Fatalf("v2 leaked Arena bytes: %d", live)
+	}
+}

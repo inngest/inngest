@@ -31,6 +31,10 @@ const (
 	OpSetScopePriority
 	OpPauseScope
 	OpUnpauseScope
+	OpUnclaim
+	OpCancelPointer
+	OpMutateItemByID
+	OpReleaseSingleton
 )
 
 const (
@@ -89,6 +93,22 @@ type WALOp struct {
 
 	StartMS int64
 	EndMS   int64
+
+	// Extension fields encoded conditionally via opBitHasExt.
+	SingletonKeyHash   [16]byte
+	HasSingletonKey    bool
+	TrackSingleton     bool
+	FinalizeOnEmpty    bool
+	IdempotencyTTLMS   int64
+	MutateDelete       bool
+	MutateHasAtMS      bool
+	MutateResetAttempt bool
+	MutateUnleasedOnly bool
+	OldAtMS            int64
+	HasOldAtMS         bool
+	PriorityHint       uint16
+	PriorityVersion    uint64
+	PriorityScopeLevel uint8
 
 	// Items holds child OpEnqueue records for OpEnqueueBatch and OpCommitLease.
 	Items []WALOp
@@ -201,6 +221,7 @@ const (
 	opBitDropItem
 	opBitExplicit
 	opBitHasTokenEpoch
+	opBitHasExt
 
 	opKnownBitsMask = opBitHasNewPointer |
 		opBitHasFlags |
@@ -212,11 +233,36 @@ const (
 		opBitIsScavenge |
 		opBitDropItem |
 		opBitExplicit |
-		opBitHasTokenEpoch
+		opBitHasTokenEpoch |
+		opBitHasExt
+)
+
+const (
+	extBitHasSingletonKey uint16 = 1 << iota
+	extBitTrackSingleton
+	extBitFinalizeOnEmpty
+	extBitHasIdempotencyTTL
+	extBitMutateDelete
+	extBitMutateHasAtMS
+	extBitMutateResetAttempt
+	extBitMutateUnleasedOnly
+	extBitHasOldAtMS
+	extBitHasPriorityHint
+
+	extKnownBitsMask = extBitHasSingletonKey |
+		extBitTrackSingleton |
+		extBitFinalizeOnEmpty |
+		extBitHasIdempotencyTTL |
+		extBitMutateDelete |
+		extBitMutateHasAtMS |
+		extBitMutateResetAttempt |
+		extBitMutateUnleasedOnly |
+		extBitHasOldAtMS |
+		extBitHasPriorityHint
 )
 
 func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
-	if op.Kind < OpEnqueue || op.Kind > OpUnpauseScope {
+	if op.Kind < OpEnqueue || op.Kind > OpReleaseSingleton {
 		return nil, fmt.Errorf("%w: unknown op kind %d", ErrCorruptOp, op.Kind)
 	}
 	var body []byte
@@ -253,6 +299,41 @@ func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
 	}
 	if op.TokenEpoch.Valid() {
 		bits |= opBitHasTokenEpoch
+	}
+
+	var extBits uint16
+	if op.HasSingletonKey || op.Kind == OpReleaseSingleton {
+		extBits |= extBitHasSingletonKey
+	}
+	if op.TrackSingleton {
+		extBits |= extBitTrackSingleton
+	}
+	if op.FinalizeOnEmpty {
+		extBits |= extBitFinalizeOnEmpty
+	}
+	if op.IdempotencyTTLMS > 0 {
+		extBits |= extBitHasIdempotencyTTL
+	}
+	if op.MutateDelete {
+		extBits |= extBitMutateDelete
+	}
+	if op.MutateHasAtMS {
+		extBits |= extBitMutateHasAtMS
+	}
+	if op.MutateResetAttempt {
+		extBits |= extBitMutateResetAttempt
+	}
+	if op.MutateUnleasedOnly {
+		extBits |= extBitMutateUnleasedOnly
+	}
+	if op.HasOldAtMS {
+		extBits |= extBitHasOldAtMS
+	}
+	if op.PriorityHint > 0 {
+		extBits |= extBitHasPriorityHint
+	}
+	if extBits != 0 {
+		bits |= opBitHasExt
 	}
 
 	body = binary.BigEndian.AppendUint16(body, bits)
@@ -300,6 +381,24 @@ func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
 	body = binary.BigEndian.AppendUint64(body, uint64(op.StartMS))
 	body = binary.BigEndian.AppendUint64(body, uint64(op.EndMS))
 
+	if extBits != 0 {
+		body = binary.BigEndian.AppendUint16(body, extBits)
+		if extBits&extBitHasSingletonKey != 0 {
+			body = append(body, op.SingletonKeyHash[:]...)
+		}
+		if extBits&extBitHasIdempotencyTTL != 0 {
+			body = binary.BigEndian.AppendUint64(body, uint64(op.IdempotencyTTLMS))
+		}
+		if extBits&extBitHasOldAtMS != 0 {
+			body = binary.BigEndian.AppendUint64(body, uint64(op.OldAtMS))
+		}
+		if extBits&extBitHasPriorityHint != 0 {
+			body = binary.BigEndian.AppendUint16(body, op.PriorityHint)
+			body = binary.BigEndian.AppendUint64(body, op.PriorityVersion)
+			body = append(body, op.PriorityScopeLevel)
+		}
+	}
+
 	body = binary.BigEndian.AppendUint32(body, uint32(len(op.Items)))
 	for i := range op.Items {
 		var err error
@@ -323,7 +422,7 @@ func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
 		return WALOp{}, 0, fmt.Errorf("%w: truncated op header", ErrCorruptOp)
 	}
 	kind := OpKind(raw[off])
-	if kind < OpEnqueue || kind > OpUnpauseScope {
+	if kind < OpEnqueue || kind > OpReleaseSingleton {
 		return WALOp{}, 0, fmt.Errorf("%w: unknown op kind %d", ErrCorruptOp, kind)
 	}
 	bodyLenU := binary.BigEndian.Uint32(raw[off+1 : off+5])
@@ -517,6 +616,61 @@ func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
 		return WALOp{}, 0, err
 	}
 
+	var (
+		extBits            uint16
+		singletonKeyHash   [16]byte
+		idempotencyTTLMS   int64
+		oldAtMS            int64
+		priorityHint       uint16
+		priorityVersion    uint64
+		priorityScopeLevel uint8
+	)
+	if bits&opBitHasExt != 0 {
+		extBits, err = readU16()
+		if err != nil {
+			return WALOp{}, 0, err
+		}
+		if extBits&^extKnownBitsMask != 0 {
+			return WALOp{}, 0, fmt.Errorf("%w: unknown ext op bits 0x%x", ErrCorruptOp, extBits)
+		}
+		if extBits&extBitHasSingletonKey != 0 {
+			if pos+16 > len(b) {
+				return WALOp{}, 0, fmt.Errorf("%w: short singleton key", ErrCorruptOp)
+			}
+			copy(singletonKeyHash[:], b[pos:pos+16])
+			pos += 16
+		}
+		if extBits&extBitHasIdempotencyTTL != 0 {
+			ttlU, tErr := readU64()
+			if tErr != nil {
+				return WALOp{}, 0, tErr
+			}
+			idempotencyTTLMS = int64(ttlU)
+		}
+		if extBits&extBitHasOldAtMS != 0 {
+			oldU, oErr := readU64()
+			if oErr != nil {
+				return WALOp{}, 0, oErr
+			}
+			oldAtMS = int64(oldU)
+		}
+		if extBits&extBitHasPriorityHint != 0 {
+			priorityHint, err = readU16()
+			if err != nil {
+				return WALOp{}, 0, err
+			}
+			priorityVersion, err = readU64()
+			if err != nil {
+				return WALOp{}, 0, err
+			}
+			if pos+1 > len(b) {
+				return WALOp{}, 0, fmt.Errorf("%w: short priority scope level", ErrCorruptOp)
+			}
+			priorityScopeLevel = b[pos]
+			pos++
+		}
+	}
+
 	childCount, err := readU32()
 	if err != nil {
 		return WALOp{}, 0, err
@@ -581,6 +735,20 @@ func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
 		Explicit:            bits&opBitExplicit != 0,
 		StartMS:             int64(startU),
 		EndMS:               int64(endU),
+		SingletonKeyHash:    singletonKeyHash,
+		HasSingletonKey:     extBits&extBitHasSingletonKey != 0 && kind != OpReleaseSingleton,
+		TrackSingleton:      extBits&extBitTrackSingleton != 0,
+		FinalizeOnEmpty:     extBits&extBitFinalizeOnEmpty != 0,
+		IdempotencyTTLMS:    idempotencyTTLMS,
+		MutateDelete:        extBits&extBitMutateDelete != 0,
+		MutateHasAtMS:       extBits&extBitMutateHasAtMS != 0,
+		MutateResetAttempt:  extBits&extBitMutateResetAttempt != 0,
+		MutateUnleasedOnly:  extBits&extBitMutateUnleasedOnly != 0,
+		OldAtMS:             oldAtMS,
+		HasOldAtMS:          extBits&extBitHasOldAtMS != 0,
+		PriorityHint:        priorityHint,
+		PriorityVersion:     priorityVersion,
+		PriorityScopeLevel:  priorityScopeLevel,
 		Items:               children,
 	}
 	return op, end, nil

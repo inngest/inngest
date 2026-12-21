@@ -25,11 +25,21 @@ type InProgEntry struct {
 	ProvisionalExpiries uint32
 	EncodedLen          uint32
 	Token               queue.LogicalLeaseToken
-	ClaimedAtMS         int64
-	LeaseExpiresAtMS    int64
-	ClientID            string
-	HotHandle           ArenaHandle // 0 for cold items
-	IsCold              bool
+	// ProvToken optionally records the original uint64 volatile provisional token
+	// when this confirmed lease originated from OpConfirmLease so batch RPCs
+	// (ConfirmLeaseBatch retry, AckLeaseBatch, UnclaimAndPark) carrying the
+	// caller's uint64 token validate identically across replicas and failovers.
+	ProvToken        uint64
+	ClaimedAtMS      int64
+	LeaseExpiresAtMS int64
+	ClientID         string
+	HotHandle        ArenaHandle // 0 for cold items
+	IsCold           bool
+	// BodyDirty is true when an in-place metadata mutation (such as
+	// MutateItemByID with ResetAttempt) updated InProgEntry fields without
+	// rewriting the backing Arena/coldlog body, so subsequent UnclaimAndPark
+	// or Requeue must carry the full body into the WAL.
+	BodyDirty bool
 }
 
 type inProgNode struct {
@@ -124,6 +134,74 @@ func (s *inProgStore) Validate(key queue.ItemKey, tok queue.LogicalLeaseToken) (
 	return e, true
 }
 
+func (s *inProgStore) ValidateRawToken(key queue.ItemKey, rawTok uint64) (InProgEntry, bool) {
+	if rawTok == 0 {
+		return InProgEntry{}, false
+	}
+	s.mu.Lock()
+	n, ok := s.byID[key]
+	if !ok || (n.entry.Token.Token != rawTok && (n.entry.ProvToken == 0 || n.entry.ProvToken != rawTok)) {
+		s.mu.Unlock()
+		return InProgEntry{}, false
+	}
+	e := n.entry
+	s.mu.Unlock()
+	return e, true
+}
+
+func (s *inProgStore) Mutate(key queue.ItemKey, fn func(*InProgEntry)) (InProgEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.byID[key]
+	if !ok {
+		return InProgEntry{}, false
+	}
+	if fn != nil {
+		oldExp := n.entry.LeaseExpiresAtMS
+		fn(&n.entry)
+		if n.entry.LeaseExpiresAtMS != oldExp && n.heapIdx >= 0 && n.heapIdx < len(s.expHeap) {
+			heap.Fix(&s.expHeap, n.heapIdx)
+		}
+	}
+	return n.entry, true
+}
+
+func (s *inProgStore) ByGroup(groupID [16]byte) []InProgEntry {
+	if groupID == ([16]byte{}) {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gm := s.byGroup[groupID]
+	if len(gm) == 0 {
+		return nil
+	}
+	out := make([]InProgEntry, 0, len(gm))
+	for _, n := range gm {
+		out = append(out, n.entry)
+	}
+	return out
+}
+
+func (s *inProgStore) RemoveByPointer(ptr queue.PointerKey) []InProgEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pm := s.byPtr[ptr]
+	if len(pm) == 0 {
+		return nil
+	}
+	removed := make([]InProgEntry, 0, len(pm))
+	for _, n := range pm {
+		removed = append(removed, n.entry)
+	}
+	for i := range removed {
+		if n, ok := s.byID[removed[i].ItemKey]; ok {
+			s.deleteNodeLocked(n)
+		}
+	}
+	return removed
+}
+
 func (s *inProgStore) CountByPointer(ptr queue.PointerKey) int {
 	s.mu.Lock()
 	n := len(s.byPtr[ptr])
@@ -215,6 +293,9 @@ func (s *inProgStore) RemoveByGroup(groupID [16]byte, maxSeq uint64) []InProgEnt
 	}
 	var removed []InProgEntry
 	for _, n := range gm {
+		if n.entry.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(n.entry.Pointer) {
+			continue
+		}
 		if maxSeq == 0 || n.entry.EnqueueSeq <= maxSeq {
 			removed = append(removed, n.entry)
 		}
@@ -234,6 +315,9 @@ func (s *inProgStore) RemoveByBulkCancel(scopeL4 [16]byte, startMS, endMS int64,
 	fullRange := startMS <= 0 && endMS == math.MaxInt64
 	var removed []InProgEntry
 	for _, n := range s.byID {
+		if n.entry.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(n.entry.Pointer) {
+			continue
+		}
 		if n.entry.Pointer.Scope.L4 != scopeL4 {
 			continue
 		}

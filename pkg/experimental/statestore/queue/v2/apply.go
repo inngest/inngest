@@ -19,6 +19,7 @@ func isLogicalRejectErr(err error) bool {
 	}
 	return errors.Is(err, queue.ErrDuplicateItem) ||
 		errors.Is(err, queue.ErrIdempotentDuplicate) ||
+		errors.Is(err, queue.ErrSingletonExists) ||
 		errors.Is(err, queue.ErrCanceled) ||
 		errors.Is(err, queue.ErrInvalidLease) ||
 		errors.Is(err, queue.ErrItemLeased) ||
@@ -184,10 +185,15 @@ func (p *Partition) PrevalidateEnqueue(ctx context.Context, req queue.EnqueueReq
 	}
 	itemKey := queue.HashItemID(req.ItemID)
 	op := WALOp{
-		Kind:    OpEnqueue,
-		Pointer: req.Pointer,
-		ItemKey: itemKey,
-		GroupID: req.GroupID,
+		Kind:             OpEnqueue,
+		NowMS:            p.clock.NowMS(),
+		Pointer:          req.Pointer,
+		ItemID:           req.ItemID,
+		ItemKey:          itemKey,
+		GroupID:          req.GroupID,
+		SingletonKeyHash: req.SingletonKeyHash,
+		HasSingletonKey:  req.HasSingletonKey,
+		TrackSingleton:   req.TrackSingleton,
 	}
 	p.commitMu.Lock()
 	defer p.commitMu.Unlock()
@@ -520,7 +526,10 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 // commitMu BEFORE allocating PartitionSeq or calling OnEnvelope so rejected
 // cold/hot duplicates never enter the WAL or diverge Primary vs Follower state.
 func (p *Partition) prevalidatePrimaryOpsLocked(ctx context.Context, ops []WALOp) (*applyOutcome, error) {
-	checkOneEnqueue := func(op *WALOp) (EnqueueResp, error) {
+	checkOneEnqueue := func(op *WALOp, checkSingleton bool) (EnqueueResp, error) {
+		if queue.IsFinalizeItemID(op.ItemID) || queue.IsFinalizePointer(op.Pointer) {
+			return EnqueueResp{ItemKey: op.ItemKey}, queue.ErrInvalidArg
+		}
 		if existing, inIP := p.inProg.Get(op.ItemKey); inIP {
 			return EnqueueResp{ItemKey: op.ItemKey, ExistingGroupID: existing.GroupID}, queue.ErrDuplicateItem
 		}
@@ -538,71 +547,240 @@ func (p *Partition) prevalidatePrimaryOpsLocked(ctx context.Context, ops []WALOp
 			}
 		}
 		st.mu.Unlock()
-		if p.tracker.hasItemCancel(op.ItemKey) || p.tracker.isGroupCanceled(op.GroupID) {
+		if p.seen.Contains(op.ItemKey, msToSec(op.NowMS)) {
+			return EnqueueResp{ItemKey: op.ItemKey}, queue.ErrIdempotentDuplicate
+		}
+		if p.tracker.hasItemCancel(op.ItemKey) || p.tracker.isGroupCanceled(op.GroupID) || p.tracker.isPointerCanceled(op.Pointer) {
 			return EnqueueResp{ItemKey: op.ItemKey}, queue.ErrCanceled
+		}
+		if checkSingleton && op.HasSingletonKey {
+			lk := singletonLockKey{ScopeL4: op.Pointer.Scope.L4, KeyHash: op.SingletonKeyHash}
+			if err := p.runs.CheckCanAcquire(lk, op.GroupID); err != nil {
+				return EnqueueResp{ItemKey: op.ItemKey}, err
+			}
 		}
 		return EnqueueResp{}, nil
 	}
+
+	var confirmRejectErrs []error
+	hasConfirmReject := false
 
 	for i := range ops {
 		op := &ops[i]
 		switch op.Kind {
 		case OpEnqueue:
-			resp, err := checkOneEnqueue(op)
+			resp, err := checkOneEnqueue(op, true)
 			if err != nil {
 				if isLogicalRejectErr(err) {
-					return &applyOutcome{enqueueResps: []EnqueueResp{resp}, err: err}, nil
+					return &applyOutcome{enqueueResps: []EnqueueResp{resp}, err: err, prevalidatedReject: true}, nil
 				}
 				return nil, err
 			}
 		case OpEnqueueBatch:
 			seen := make(map[queue.ItemKey]struct{}, len(op.Items))
+			batchLocks := make(map[singletonLockKey][16]byte)
+			batchRunToLock := make(map[[16]byte]singletonLockKey)
 			for j := range op.Items {
 				ch := &op.Items[j]
 				if _, dup := seen[ch.ItemKey]; dup {
-					return &applyOutcome{err: queue.ErrDuplicateItem}, nil
+					return &applyOutcome{err: queue.ErrDuplicateItem, prevalidatedReject: true}, nil
 				}
 				seen[ch.ItemKey] = struct{}{}
-				resp, err := checkOneEnqueue(ch)
+				resp, err := checkOneEnqueue(ch, true)
 				if err != nil {
 					if isLogicalRejectErr(err) {
-						return &applyOutcome{enqueueResps: []EnqueueResp{resp}, err: err}, nil
+						return &applyOutcome{enqueueResps: []EnqueueResp{resp}, err: err, prevalidatedReject: true}, nil
 					}
 					return nil, err
 				}
+				if ch.HasSingletonKey {
+					lk := singletonLockKey{ScopeL4: ch.Pointer.Scope.L4, KeyHash: ch.SingletonKeyHash}
+					if prevOwner, ok := batchLocks[lk]; ok && prevOwner != ch.GroupID {
+						return &applyOutcome{err: queue.ErrSingletonExists, prevalidatedReject: true}, nil
+					}
+					if prevLK, ok := batchRunToLock[ch.GroupID]; ok {
+						if prevLK.ScopeL4 != lk.ScopeL4 {
+							return &applyOutcome{err: queue.ErrInvalidArg, prevalidatedReject: true}, nil
+						}
+						if prevLK != lk {
+							return &applyOutcome{err: queue.ErrSingletonExists, prevalidatedReject: true}, nil
+						}
+					}
+					batchLocks[lk] = ch.GroupID
+					batchRunToLock[ch.GroupID] = lk
+				}
+			}
+		case OpConfirmLease:
+			setConfirmReject := func(rerr error) {
+				if confirmRejectErrs == nil {
+					confirmRejectErrs = make([]error, len(ops))
+				}
+				confirmRejectErrs[i] = rerr
+				hasConfirmReject = true
+			}
+			if op.HasToken {
+				if err := op.Token.ValidateForPartition(p.partID, p.ownershipEpoch); err != nil {
+					if isLogicalRejectErr(err) {
+						setConfirmReject(err)
+						continue
+					}
+					return nil, err
+				}
+				if cur, inIP := p.inProg.Get(op.ItemKey); inIP {
+					if cur.Token.Token == op.Token.Token || (cur.ProvToken != 0 && cur.ProvToken == op.Token.Token) {
+						if !isFinalizeItem(cur.Flags, cur.Pointer, cur.GroupID, cur.ItemKey) &&
+							(p.tracker.isCanceled(cur.ItemKey, cur.GroupID, cur.Pointer.Scope.L4, cur.EnqueueSeq) ||
+								p.tracker.isPointerCanceledAt(cur.Pointer, cur.EnqueueSeq)) {
+							setConfirmReject(queue.ErrCanceled)
+						}
+						continue
+					}
+					setConfirmReject(queue.ErrInvalidLease)
+					continue
+				}
+				pe, ok := p.prov.Lookup(op.ItemKey)
+				if !ok || pe.Token.Token != op.Token.Token {
+					if !ok && p.tracker.hasItemCancel(op.ItemKey) {
+						setConfirmReject(queue.ErrCanceled)
+					} else {
+						setConfirmReject(queue.ErrInvalidLease)
+					}
+					continue
+				}
+			}
+			if !isFinalizeItem(op.Flags, op.Pointer, op.GroupID, op.ItemKey) &&
+				(p.tracker.isCanceled(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq) ||
+					p.tracker.isPointerCanceledAt(op.Pointer, op.EnqueueSeq)) {
+				setConfirmReject(queue.ErrCanceled)
+				continue
+			}
+			if p.tracker.isColdAckTombstoned(op.ItemKey, op.EnqueueSeq) {
+				setConfirmReject(queue.ErrNotFound)
+				continue
+			}
+			st := &p.stripes[op.Pointer.StripeIndex()]
+			st.mu.Lock()
+			h, d, found := st.store.LookupByPointer(op.Pointer)
+			liveExist := false
+			if found {
+				if hasHot, _ := st.store.HasID(h, op.ItemKey); hasHot {
+					liveExist = true
+				} else if d.ColdCount() > 0 {
+					liveExist = true
+				}
+			}
+			st.mu.Unlock()
+			if !liveExist {
+				setConfirmReject(queue.ErrNotFound)
 			}
 		case OpCommitLease:
 			if !op.HasToken {
-				return &applyOutcome{err: queue.ErrInvalidLease}, nil
+				return &applyOutcome{err: queue.ErrInvalidLease, prevalidatedReject: true}, nil
 			}
 			if err := op.Token.ValidateForPartition(p.partID, p.ownershipEpoch); err != nil {
 				if isLogicalRejectErr(err) {
-					return &applyOutcome{err: err}, nil
+					return &applyOutcome{err: err, prevalidatedReject: true}, nil
 				}
 				return nil, err
 			}
-			if _, ok := p.inProg.Validate(op.ItemKey, op.Token); !ok {
-				return &applyOutcome{err: queue.ErrInvalidLease}, nil
+			entry, ok := p.inProg.Validate(op.ItemKey, op.Token)
+			if !ok {
+				return &applyOutcome{err: queue.ErrInvalidLease, prevalidatedReject: true}, nil
 			}
 			seen := make(map[queue.ItemKey]struct{}, len(op.Items))
 			for j := range op.Items {
 				ch := &op.Items[j]
 				if ch.ItemKey == op.ItemKey {
-					return &applyOutcome{err: queue.ErrDuplicateItem}, nil
+					return &applyOutcome{err: queue.ErrDuplicateItem, prevalidatedReject: true}, nil
 				}
 				if _, dup := seen[ch.ItemKey]; dup {
-					return &applyOutcome{err: queue.ErrDuplicateItem}, nil
+					return &applyOutcome{err: queue.ErrDuplicateItem, prevalidatedReject: true}, nil
 				}
 				seen[ch.ItemKey] = struct{}{}
-				resp, err := checkOneEnqueue(ch)
+				resp, err := checkOneEnqueue(ch, false)
 				if err != nil {
 					if isLogicalRejectErr(err) {
-						return &applyOutcome{enqueueResps: []EnqueueResp{resp}, err: err}, nil
+						return &applyOutcome{enqueueResps: []EnqueueResp{resp}, err: err, prevalidatedReject: true}, nil
 					}
 					return nil, err
 				}
 			}
+			if err := p.runs.ValidateCommitLease(op.ItemKey, entry.GroupID, op.Items); err != nil {
+				if isLogicalRejectErr(err) {
+					return &applyOutcome{err: err, prevalidatedReject: true}, nil
+				}
+				return nil, err
+			}
+		case OpUnclaim:
+			if !op.HasToken {
+				return &applyOutcome{err: queue.ErrInvalidLease, prevalidatedReject: true}, nil
+			}
+			if err := op.Token.ValidateForPartition(p.partID, p.ownershipEpoch); err != nil {
+				if isLogicalRejectErr(err) {
+					return &applyOutcome{err: err, prevalidatedReject: true}, nil
+				}
+				return nil, err
+			}
+			if _, ok := p.inProg.Validate(op.ItemKey, op.Token); !ok {
+				return &applyOutcome{err: queue.ErrInvalidLease, prevalidatedReject: true}, nil
+			}
+		case OpMutateItemByID:
+			// Re-verify live coordinates under commitMu before WAL allocation so
+			// raced deletes/moves/provisional claims never diverge or corrupt ColdCount.
+			var hintPtr *queue.PointerKey
+			if op.Pointer != (queue.PointerKey{}) {
+				ptrCopy := op.Pointer
+				hintPtr = &ptrCopy
+			}
+			loc, found, lerr := p.locateItemPrimary(ctx, op.ItemKey, hintPtr, !op.MutateDelete)
+			if lerr != nil {
+				return nil, lerr
+			}
+			if !found {
+				return &applyOutcome{err: queue.ErrNotFound, prevalidatedReject: true}, nil
+			}
+			if op.MutateDelete && isFinalizeItem(loc.flags, loc.pointer, loc.groupID, loc.itemKey) {
+				return &applyOutcome{err: queue.ErrNotFound, prevalidatedReject: true}, nil
+			}
+			if op.MutateUnleasedOnly && (loc.inProg || loc.provisional) {
+				return &applyOutcome{err: queue.ErrItemLeased, prevalidatedReject: true}, nil
+			}
+			op.Pointer = loc.pointer
+			op.GroupID = loc.groupID
+			op.OldAtMS = loc.atMS
+			op.HasOldAtMS = true
+			op.EnqueueSeq = loc.enqueueSeq
+			op.Flags = loc.flags
+			op.ScavengeCount = loc.scavengeCount
+			op.ProvisionalExpiries = loc.provisionalExpiries
+			if !op.MutateDelete {
+				finalAttempt := loc.attempt
+				if op.MutateResetAttempt {
+					finalAttempt = 0
+				}
+				op.Attempt = finalAttempt
+				op.ItemID = loc.body.ItemID
+				op.ConstraintKeys = loc.body.ConstraintKeys
+				op.Payload = loc.body.Payload
+				op.HasCarriedPayload = true
+			} else {
+				op.Attempt = loc.attempt
+			}
 		}
+	}
+	if hasConfirmReject {
+		var firstErr error
+		for _, e := range confirmRejectErrs {
+			if e != nil {
+				firstErr = e
+				break
+			}
+		}
+		return &applyOutcome{
+			err:                firstErr,
+			opErrs:             confirmRejectErrs,
+			prevalidatedReject: true,
+		}, nil
 	}
 	return nil, nil
 }
@@ -669,7 +847,12 @@ func (p *Partition) applyEnvelopeWithOptionsLocked(
 		return nil, err
 	}
 
-	out := &applyOutcome{firstSeq: env.FirstSeq}
+	out := &applyOutcome{
+		firstSeq:           env.FirstSeq,
+		opErrs:             make([]error, len(ops)),
+		confirmTokens:      make([]queue.LogicalLeaseToken, len(ops)),
+		confirmExpiresList: make([]int64, len(ops)),
+	}
 	walSeq := uint64(env.GroupLSN)
 	if walSeq == 0 {
 		walSeq = uint64(env.FirstSeq)
@@ -680,12 +863,15 @@ func (p *Partition) applyEnvelopeWithOptionsLocked(
 		if opSeq <= p.appliedSeq {
 			continue
 		}
+		if ops[i].NowMS > p.lastAppliedNowMS {
+			p.lastAppliedNowMS = ops[i].NowMS
+		}
 		opWALSeq := walSeq
 		if env.GroupLSN == 0 {
 			opWALSeq = uint64(opSeq)
 		}
 
-		if err := p.applyOneOpLocked(ctx, env.OwnershipEpoch, opSeq, opWALSeq, &ops[i], out, notifications); err != nil {
+		if err := p.applyOneOpLocked(ctx, env.OwnershipEpoch, opSeq, opWALSeq, i, &ops[i], out, notifications); err != nil {
 			return out, err
 		}
 
@@ -724,6 +910,7 @@ func (p *Partition) applyOneOpLocked(
 	epoch partition.OwnershipEpoch,
 	opSeq partition.PartitionSeq,
 	walSeq uint64,
+	opIdx int,
 	op *WALOp,
 	out *applyOutcome,
 	notifications *[]readyNotification,
@@ -734,6 +921,9 @@ func (p *Partition) applyOneOpLocked(
 		if err != nil {
 			if isLogicalRejectErr(err) {
 				out.err = err
+				if opIdx < len(out.opErrs) {
+					out.opErrs[opIdx] = err
+				}
 				out.enqueueResps = append(out.enqueueResps, resp)
 				return nil
 			}
@@ -743,20 +933,25 @@ func (p *Partition) applyOneOpLocked(
 		return nil
 
 	case OpEnqueueBatch:
-		// Pre-validate intra-batch duplicates, group cancellations, and live
-		// hot/inProg/cold duplicates before mutating any state.
+		// Pre-validate intra-batch duplicates, group/pointer cancellations,
+		// seenRing, singleton locks, and live hot/inProg/cold duplicates before
+		// mutating any state.
 		seen := make(map[queue.ItemKey]struct{}, len(op.Items))
+		batchLocks := make(map[singletonLockKey][16]byte)
+		batchRunToLock := make(map[[16]byte]singletonLockKey)
+		nowSec := msToSec(op.NowMS)
+		p.seen.Prune(nowSec)
 		for i := range op.Items {
 			ch := &op.Items[i]
+			if queue.IsFinalizeItemID(ch.ItemID) || queue.IsFinalizePointer(ch.Pointer) {
+				out.err = queue.ErrInvalidArg
+				return nil
+			}
 			if _, dup := seen[ch.ItemKey]; dup {
 				out.err = queue.ErrDuplicateItem
 				return nil
 			}
 			seen[ch.ItemKey] = struct{}{}
-			if p.tracker.isGroupCanceled(ch.GroupID) {
-				out.err = queue.ErrCanceled
-				return nil
-			}
 			if existing, inIP := p.inProg.Get(ch.ItemKey); inIP {
 				out.err = queue.ErrDuplicateItem
 				out.enqueueResps = append(out.enqueueResps, EnqueueResp{ItemKey: ch.ItemKey, ExistingGroupID: existing.GroupID})
@@ -779,6 +974,44 @@ func (p *Partition) applyOneOpLocked(
 				out.err = queue.ErrDuplicateItem
 				out.enqueueResps = append(out.enqueueResps, EnqueueResp{ItemKey: ch.ItemKey, ExistingGroupID: existingGID})
 				return nil
+			}
+			if p.seen.Contains(ch.ItemKey, nowSec) {
+				out.err = queue.ErrIdempotentDuplicate
+				return nil
+			}
+			// Reject only on pre-existing item cancels (cSeq < opSeq); a
+			// pre-loaded future cancel (cSeq >= opSeq) during crash replay must
+			// not abort sibling batch items.
+			if cSeq, ok := p.tracker.itemCancelSeq(ch.ItemKey); ok && cSeq < uint64(opSeq) {
+				out.err = queue.ErrCanceled
+				return nil
+			}
+			if p.tracker.isGroupCanceled(ch.GroupID) || p.tracker.isPointerCanceled(ch.Pointer) {
+				out.err = queue.ErrCanceled
+				return nil
+			}
+			if ch.HasSingletonKey {
+				lk := singletonLockKey{ScopeL4: ch.Pointer.Scope.L4, KeyHash: ch.SingletonKeyHash}
+				if err := p.runs.CheckCanAcquire(lk, ch.GroupID); err != nil {
+					out.err = err
+					return nil
+				}
+				if prevOwner, ok := batchLocks[lk]; ok && prevOwner != ch.GroupID {
+					out.err = queue.ErrSingletonExists
+					return nil
+				}
+				if prevLK, ok := batchRunToLock[ch.GroupID]; ok {
+					if prevLK.ScopeL4 != lk.ScopeL4 {
+						out.err = queue.ErrInvalidArg
+						return nil
+					}
+					if prevLK != lk {
+						out.err = queue.ErrSingletonExists
+						return nil
+					}
+				}
+				batchLocks[lk] = ch.GroupID
+				batchRunToLock[ch.GroupID] = lk
 			}
 		}
 		for i := range op.Items {
@@ -812,12 +1045,21 @@ func (p *Partition) applyOneOpLocked(
 		if err != nil {
 			if isLogicalRejectErr(err) {
 				out.err = err
+				if opIdx < len(out.opErrs) {
+					out.opErrs[opIdx] = err
+				}
 				return nil
 			}
 			return err
 		}
 		out.confirmToken = tok
 		out.confirmExpires = exp
+		if opIdx < len(out.confirmTokens) {
+			out.confirmTokens[opIdx] = tok
+		}
+		if opIdx < len(out.confirmExpiresList) {
+			out.confirmExpiresList[opIdx] = exp
+		}
 		p.noteHotUncheckpointedLocked(walSeq)
 		return nil
 
@@ -825,6 +1067,9 @@ func (p *Partition) applyOneOpLocked(
 		if err := p.applyExtendLeaseLocked(opSeq, op); err != nil {
 			if isLogicalRejectErr(err) {
 				out.err = err
+				if opIdx < len(out.opErrs) {
+					out.opErrs[opIdx] = err
+				}
 				return nil
 			}
 			return err
@@ -836,6 +1081,9 @@ func (p *Partition) applyOneOpLocked(
 		if err := p.applyRequeueLocked(ctx, opSeq, walSeq, op, notifications); err != nil {
 			if isLogicalRejectErr(err) {
 				out.err = err
+				if opIdx < len(out.opErrs) {
+					out.opErrs[opIdx] = err
+				}
 				return nil
 			}
 			return err
@@ -847,6 +1095,9 @@ func (p *Partition) applyOneOpLocked(
 		if err := p.applyAckLeaseLocked(ctx, opSeq, walSeq, op, notifications); err != nil {
 			if isLogicalRejectErr(err) {
 				out.err = err
+				if opIdx < len(out.opErrs) {
+					out.opErrs[opIdx] = err
+				}
 				return nil
 			}
 			return err
@@ -859,6 +1110,9 @@ func (p *Partition) applyOneOpLocked(
 		if err != nil {
 			if isLogicalRejectErr(err) {
 				out.err = err
+				if opIdx < len(out.opErrs) {
+					out.opErrs[opIdx] = err
+				}
 				return nil
 			}
 			return err
@@ -916,6 +1170,46 @@ func (p *Partition) applyOneOpLocked(
 		p.noteHotUncheckpointedLocked(walSeq)
 		return nil
 
+	case OpUnclaim:
+		if err := p.applyUnclaimLocked(ctx, opSeq, walSeq, op, notifications); err != nil {
+			if isLogicalRejectErr(err) {
+				out.err = err
+				if opIdx < len(out.opErrs) {
+					out.opErrs[opIdx] = err
+				}
+				return nil
+			}
+			return err
+		}
+		p.noteHotUncheckpointedLocked(walSeq)
+		return nil
+
+	case OpCancelPointer:
+		if err := p.applyCancelPointerLocked(ctx, opSeq, walSeq, op, notifications); err != nil {
+			return err
+		}
+		p.noteHotUncheckpointedLocked(walSeq)
+		return nil
+
+	case OpMutateItemByID:
+		if err := p.applyMutateItemByIDLocked(ctx, opSeq, walSeq, op, notifications); err != nil {
+			if isLogicalRejectErr(err) {
+				out.err = err
+				if opIdx < len(out.opErrs) {
+					out.opErrs[opIdx] = err
+				}
+				return nil
+			}
+			return err
+		}
+		p.noteHotUncheckpointedLocked(walSeq)
+		return nil
+
+	case OpReleaseSingleton:
+		p.applyReleaseSingletonLocked(op, out)
+		p.noteHotUncheckpointedLocked(walSeq)
+		return nil
+
 	default:
 		return fmt.Errorf("%w: unsupported op kind %d", ErrCorruptOp, op.Kind)
 	}
@@ -950,10 +1244,50 @@ func (p *Partition) applyEnqueueOneLocked(
 	op *WALOp,
 	notifications *[]readyNotification,
 ) (EnqueueResp, error) {
-	// Skip cleanly if replaying an enqueue already superseded by a durable delete tombstone.
-	// Idempotent skip on crash replay when an older enqueue is already covered
-	// by a durable item-cancel or cold-ack tombstone at seq >= opSeq.
+	if queue.IsFinalizeItemID(op.ItemID) || queue.IsFinalizePointer(op.Pointer) {
+		return EnqueueResp{ItemKey: op.ItemKey}, queue.ErrInvalidArg
+	}
+	// Skip hot/cold materialization if replaying an enqueue already covered by
+	// a durable item-cancel or cold-ack tombstone at seq >= opSeq, while still
+	// driving replicated run/singleton and priority-hint side effects so
+	// subsequent WAL ops (sibling TrackSingleton, OpCancelItem, OpAckLease)
+	// observe exact pre-crash lifecycle state.
 	if p.tracker.isItemTombstoned(op.ItemKey, uint64(opSeq)) {
+		if op.PriorityHint > 0 {
+			lvl := op.PriorityScopeLevel
+			if lvl == 0 {
+				lvl = 4
+			}
+			if lvl == 5 {
+				p.tracker.setScopePriority(5, [16]byte{}, op.Pointer, op.PriorityHint, op.PriorityVersion, false)
+			} else {
+				var sid [16]byte
+				switch lvl {
+				case 1:
+					sid = op.Pointer.Scope.L1
+				case 2:
+					sid = op.Pointer.Scope.L2
+				case 3:
+					sid = op.Pointer.Scope.L3
+				default:
+					lvl = 4
+					sid = op.Pointer.Scope.L4
+				}
+				p.tracker.setScopePriority(lvl, sid, queue.PointerKey{}, op.PriorityHint, op.PriorityVersion, false)
+			}
+		}
+		p.runs.OnEnqueue(
+			singletonLockKey{ScopeL4: op.Pointer.Scope.L4, KeyHash: op.SingletonKeyHash},
+			op.HasSingletonKey,
+			op.TrackSingleton,
+			op.GroupID,
+			op.ItemKey,
+			op.Pointer.Scope,
+			op.Pointer.PointerHash(),
+		)
+		if op.HasSingletonKey || op.TrackSingleton || op.PriorityHint > 0 || p.runs.HasItem(op.ItemKey) {
+			p.noteHotUncheckpointedLocked(walSeq)
+		}
 		return EnqueueResp{Seq: opSeq, ItemKey: op.ItemKey}, nil
 	}
 	// Preserve hot/cold tier transparency: live duplicate checks take precedence
@@ -969,8 +1303,13 @@ func (p *Partition) applyEnqueueOneLocked(
 		return EnqueueResp{ItemKey: op.ItemKey, ExistingGroupID: existingGID}, queue.ErrDuplicateItem
 	}
 
+	flags := op.Flags
+	if op.FinalizeOnEmpty {
+		flags |= queue.ItemFlagFinalizeOnEmpty
+	}
+
 	encoded := encodeItemBody(itemBody{
-		Flags:               op.Flags,
+		Flags:               flags,
 		Attempt:             op.Attempt,
 		ScavengeCount:       op.ScavengeCount,
 		ProvisionalExpiries: op.ProvisionalExpiries,
@@ -982,6 +1321,8 @@ func (p *Partition) applyEnqueueOneLocked(
 
 	isFarFuture := op.AtMS > op.NowMS && uint64(op.AtMS)-uint64(op.NowMS) > uint64(p.cfg.DirectColdLeadMS)
 	oversizedForArena := len(encoded) > queue.MaxItemPayloadBytes
+	nowSec := msToSec(op.NowMS)
+	p.seen.Prune(nowSec)
 
 	st := &p.stripes[op.Pointer.StripeIndex()]
 	st.mu.Lock()
@@ -991,9 +1332,20 @@ func (p *Partition) applyEnqueueOneLocked(
 			return EnqueueResp{ItemKey: op.ItemKey, ExistingGroupID: hi.GroupID}, queue.ErrDuplicateItem
 		}
 	}
-	if p.tracker.hasItemCancel(op.ItemKey) || p.tracker.isGroupCanceled(op.GroupID) {
+	if p.seen.Contains(op.ItemKey, nowSec) {
+		st.mu.Unlock()
+		return EnqueueResp{ItemKey: op.ItemKey}, queue.ErrIdempotentDuplicate
+	}
+	if p.tracker.hasItemCancel(op.ItemKey) || p.tracker.isGroupCanceled(op.GroupID) || p.tracker.isPointerCanceled(op.Pointer) {
 		st.mu.Unlock()
 		return EnqueueResp{ItemKey: op.ItemKey}, queue.ErrCanceled
+	}
+	if op.HasSingletonKey {
+		lk := singletonLockKey{ScopeL4: op.Pointer.Scope.L4, KeyHash: op.SingletonKeyHash}
+		if err := p.runs.CheckCanAcquire(lk, op.GroupID); err != nil {
+			st.mu.Unlock()
+			return EnqueueResp{ItemKey: op.ItemKey}, err
+		}
 	}
 	h, d, created, newlySeq, err := p.getOrCreatePointerLocked(st, op.Pointer, op.Sequential)
 	if err != nil {
@@ -1053,7 +1405,7 @@ func (p *Partition) applyEnqueueOneLocked(
 			PayloadRef:          uint64(hotHandle),
 			ItemKey:             op.ItemKey,
 			GroupID:             op.GroupID,
-			Flags:               uint8(op.Flags & 0xFF),
+			Flags:               uint8(flags & 0xFF),
 			Attempt:             uint8(min(op.Attempt, math.MaxUint8)),
 			ScavengeCount:       uint8(min(op.ScavengeCount, math.MaxUint8)),
 			ProvisionalExpiries: uint8(min(op.ProvisionalExpiries, math.MaxUint8)),
@@ -1121,7 +1473,7 @@ func (p *Partition) applyEnqueueOneLocked(
 			EnqueueSeq:  enqSeq,
 			WALSeq:      walSeq,
 			Attempt:     uint16(min(op.Attempt, math.MaxUint16)),
-			Flags:       op.Flags,
+			Flags:       flags,
 			EncodedLen:  uint32(len(encoded)),
 			GroupIDHash: groupIDHash64(op.GroupID),
 			Payload:     encoded,
@@ -1141,6 +1493,40 @@ func (p *Partition) applyEnqueueOneLocked(
 		st.mu.Unlock()
 	}
 
+	if op.PriorityHint > 0 {
+		lvl := op.PriorityScopeLevel
+		if lvl == 0 {
+			lvl = 4
+		}
+		if lvl == 5 {
+			p.tracker.setScopePriority(5, [16]byte{}, op.Pointer, op.PriorityHint, op.PriorityVersion, false)
+		} else {
+			var sid [16]byte
+			switch lvl {
+			case 1:
+				sid = op.Pointer.Scope.L1
+			case 2:
+				sid = op.Pointer.Scope.L2
+			case 3:
+				sid = op.Pointer.Scope.L3
+			default:
+				lvl = 4
+				sid = op.Pointer.Scope.L4
+			}
+			p.tracker.setScopePriority(lvl, sid, queue.PointerKey{}, op.PriorityHint, op.PriorityVersion, false)
+		}
+	}
+
+	p.runs.OnEnqueue(
+		singletonLockKey{ScopeL4: op.Pointer.Scope.L4, KeyHash: op.SingletonKeyHash},
+		op.HasSingletonKey,
+		op.TrackSingleton,
+		op.GroupID,
+		op.ItemKey,
+		op.Pointer.Scope,
+		op.Pointer.PointerHash(),
+	)
+
 	st.mu.Lock()
 	if h2, d2, ok := st.store.LookupByID(qid); ok {
 		p.recordPointerReadyNotificationLocked(st, h2, d2, op.Pointer, notifications)
@@ -1150,10 +1536,10 @@ func (p *Partition) applyEnqueueOneLocked(
 	addedPtrMeta := p.tracker.notePointer(op.Pointer, op.GroupID)
 
 	// Pin hot WAL reclaim floor whenever pointer metadata, flags, group
-	// mappings, or hot Arena items were mutated. Direct-to-cold appends onto an
-	// already-checkpointed pointer without new group/flag metadata are covered
-	// by coldstore.WALReclaimFloor().
-	if created || newlySeq || addedPtrMeta || !routeCold {
+	// mappings, run/singleton state, or hot Arena items were mutated.
+	// Direct-to-cold appends onto an already-checkpointed pointer without new
+	// metadata are covered by coldstore.WALReclaimFloor().
+	if created || newlySeq || addedPtrMeta || !routeCold || op.HasSingletonKey || op.TrackSingleton || op.PriorityHint > 0 || p.runs.HasItem(op.ItemKey) {
 		p.noteHotUncheckpointedLocked(walSeq)
 	}
 
@@ -1174,9 +1560,15 @@ func (p *Partition) applyClaimLocked(
 	if p.inProg.Contains(op.ItemKey) {
 		return queue.LogicalLeaseToken{}, queue.ErrItemLeased
 	}
-	if p.tracker.isCanceled(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq) {
+	isFin := isFinalizeItem(op.Flags, op.Pointer, op.GroupID, op.ItemKey)
+	if !isFin && (p.tracker.isCanceledAtOp(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq, uint64(opSeq)) ||
+		p.tracker.isPointerCanceledAt(op.Pointer, op.EnqueueSeq)) {
 		return queue.LogicalLeaseToken{}, queue.ErrCanceled
 	}
+	if p.tracker.isColdAckTombstonedBeforeOrAt(op.ItemKey, op.EnqueueSeq, uint64(opSeq)) {
+		return queue.LogicalLeaseToken{}, queue.ErrNotFound
+	}
+	futureTombstoned := p.tracker.isFutureRecoveryTombstoned(op.ItemKey, op.EnqueueSeq, uint64(opSeq))
 
 	localTok, err := queue.FormatLocalReplicatedToken(opSeq)
 	if err != nil {
@@ -1192,50 +1584,64 @@ func (p *Partition) applyClaimLocked(
 		Token:          localTok,
 	}
 
-	st := &p.stripes[op.Pointer.StripeIndex()]
-	st.mu.Lock()
-	h, d, found := st.store.LookupByPointer(op.Pointer)
-	if !found {
-		st.mu.Unlock()
-		return queue.LogicalLeaseToken{}, queue.ErrNotFound
-	}
-
-	// Deterministic park-expiry clearance across all replicas for new claims.
-	// ConfirmLease confirms an already-reserved provisional claim and must not
-	// fail on or unpark a subsequently parked pointer.
-	if op.Kind != OpConfirmLease && d.HasFlag(desc.FlagParked) {
-		if ps, hasPark := st.store.GetParkSide(h); hasPark && op.NowMS < ps.WakeAtMS {
-			st.mu.Unlock()
-			return queue.LogicalLeaseToken{}, queue.ErrNotFound
-		}
-		_ = st.store.ClearFlag(h, desc.FlagParked)
-		_ = st.store.ClearParkSide(h)
-	}
-	// Deterministic sequential invariant enforcement across all replicas.
-	if d.HasFlag(desc.FlagSequential) && d.InProgCount() > 0 {
-		st.mu.Unlock()
-		return queue.LogicalLeaseToken{}, queue.ErrItemLeased
-	}
-
-	qid := d.QueueID()
-
-	// Clear any primary-local provisional reservation on this item.
-	if _, removedProv := p.prov.Delete(op.ItemKey); removedProv && d.ProvisionalCount() > 0 {
-		_, _ = st.store.SubProvisional(h, 1)
-	}
-
+	var qid uint64
 	var hotHandle ArenaHandle
 	isCold := false
 	encodedLen := uint32(0)
 
-	if hi, inHot, _ := st.store.DeleteByID(h, op.ItemKey); inHot {
-		hotHandle = ArenaHandle(hi.PayloadRef)
-		encodedLen = uint32(p.arena.Len(hotHandle))
-	} else {
-		// Cold item: metadata-only claim on both Primary and Follower.
-		// Zero coldlog reads and zero coldstore exact-index probes.
+	st := &p.stripes[op.Pointer.StripeIndex()]
+	st.mu.Lock()
+	h, d, found := st.store.LookupByPointer(op.Pointer)
+	if !found {
+		if !futureTombstoned {
+			st.mu.Unlock()
+			return queue.LogicalLeaseToken{}, queue.ErrNotFound
+		}
 		isCold = true
-		if d.ColdCount() > 0 {
+		st.mu.Unlock()
+	} else {
+		// Deterministic park-expiry clearance across all replicas for new claims.
+		// ConfirmLease confirms an already-reserved provisional claim and must not
+		// fail on or unpark a subsequently parked pointer.
+		if op.Kind != OpConfirmLease && d.HasFlag(desc.FlagParked) {
+			if ps, hasPark := st.store.GetParkSide(h); hasPark && op.NowMS < ps.WakeAtMS {
+				st.mu.Unlock()
+				return queue.LogicalLeaseToken{}, queue.ErrNotFound
+			}
+			_ = st.store.ClearFlag(h, desc.FlagParked)
+			_ = st.store.ClearParkSide(h)
+		}
+		// Deterministic sequential invariant enforcement across all replicas.
+		if d.HasFlag(desc.FlagSequential) && d.InProgCount() > 0 {
+			st.mu.Unlock()
+			return queue.LogicalLeaseToken{}, queue.ErrItemLeased
+		}
+
+		qid = d.QueueID()
+
+		// Clear any primary-local provisional reservation on this item.
+		if _, removedProv := p.prov.Delete(op.ItemKey); removedProv && d.ProvisionalCount() > 0 {
+			_, _ = st.store.SubProvisional(h, 1)
+		}
+
+		if hi, inHot, _ := st.store.DeleteByID(h, op.ItemKey); inHot {
+			hotHandle = ArenaHandle(hi.PayloadRef)
+			encodedLen = uint32(p.arena.Len(hotHandle))
+		} else if futureTombstoned {
+			// Crash-recovery replay of a future-deleted/acked item whose
+			// earlier enqueue skipped materialization: keep sibling ColdCount
+			// untouched while tracking transient inProg/FOE state until its
+			// future ack/cancel replays.
+			isCold = true
+		} else {
+			// Cold item: metadata-only claim on both Primary and Follower.
+			// Fail closed if ColdCount == 0 so a raced ConfirmLease/Claim for a
+			// missing item never creates a phantom lease.
+			if d.ColdCount() == 0 {
+				st.mu.Unlock()
+				return queue.LogicalLeaseToken{}, queue.ErrNotFound
+			}
+			isCold = true
 			coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
 			if !hasCold {
 				coldMin = desc.EmptyWatermarkMS
@@ -1247,11 +1653,16 @@ func (p *Partition) applyClaimLocked(
 			}
 			_ = st.store.SetColdState(h, newCold, coldMin, coldHeadSeq)
 		}
+
+		_, _ = st.store.AddInProg(h, 1)
+		p.recordPointerReadyNotificationLocked(st, h, d, op.Pointer, notifications)
+		st.mu.Unlock()
 	}
 
-	_, _ = st.store.AddInProg(h, 1)
-	p.recordPointerReadyNotificationLocked(st, h, d, op.Pointer, notifications)
-	st.mu.Unlock()
+	var provTok uint64
+	if op.Kind == OpConfirmLease && op.HasToken {
+		provTok = op.Token.Token
+	}
 
 	p.inProg.Put(InProgEntry{
 		QueueID:             qid,
@@ -1267,12 +1678,23 @@ func (p *Partition) applyClaimLocked(
 		ProvisionalExpiries: op.ProvisionalExpiries,
 		EncodedLen:          encodedLen,
 		Token:               tok,
+		ProvToken:           provTok,
 		ClaimedAtMS:         op.NowMS,
 		LeaseExpiresAtMS:    op.LeaseExpiresAtMS,
 		ClientID:            op.ClientID,
 		HotHandle:           hotHandle,
 		IsCold:              isCold,
 	})
+
+	if op.Kind == OpConfirmLease {
+		p.telemetry.recordInProgDelta(op.ClientID, +1)
+	} else {
+		p.telemetry.recordClaim(op.NowMS, op.Pointer, op.AtMS, op.ClientID, false)
+	}
+
+	if !isFin && op.Flags&queue.ItemFlagFinalizeOnEmpty != 0 {
+		p.runs.OnConfirmFinalizeOnEmpty(op.GroupID, op.Pointer.Scope, op.Pointer.PointerHash(), op.ItemKey)
+	}
 	return tok, nil
 }
 
@@ -1288,6 +1710,18 @@ func (p *Partition) applyConfirmLeaseLocked(
 	if op.HasToken {
 		if err := op.Token.ValidateForPartition(p.partID, epoch); err != nil {
 			return queue.LogicalLeaseToken{}, 0, err
+		}
+		// Idempotent confirm retry when already transitioned to replicated inProg.
+		if cur, inIP := p.inProg.Get(op.ItemKey); inIP {
+			if cur.Token.Token == op.Token.Token || (cur.ProvToken != 0 && cur.ProvToken == op.Token.Token) {
+				if !isFinalizeItem(cur.Flags, cur.Pointer, cur.GroupID, cur.ItemKey) &&
+					(p.tracker.isCanceled(cur.ItemKey, cur.GroupID, cur.Pointer.Scope.L4, cur.EnqueueSeq) ||
+						p.tracker.isPointerCanceledAt(cur.Pointer, cur.EnqueueSeq)) {
+					return queue.LogicalLeaseToken{}, 0, queue.ErrCanceled
+				}
+				return cur.Token, cur.LeaseExpiresAtMS, nil
+			}
+			return queue.LogicalLeaseToken{}, 0, queue.ErrInvalidLease
 		}
 	}
 	tok, err := p.applyClaimLocked(ctx, epoch, opSeq, op, notifications)
@@ -1323,15 +1757,28 @@ func (p *Partition) applyRequeueLocked(
 	if err := op.Token.ValidateForPartition(p.partID, p.ownershipEpoch); err != nil {
 		return err
 	}
-	entry, ok := p.inProg.RemoveIfToken(op.ItemKey, op.Token)
+	cur, ok := p.inProg.Validate(op.ItemKey, op.Token)
 	if !ok {
 		return queue.ErrInvalidLease
 	}
 
-	targetPtr := entry.Pointer
+	targetPtr := cur.Pointer
 	if op.HasNewPointer {
 		targetPtr = op.NewPointer
 	}
+	isFin := isFinalizeItem(cur.Flags, cur.Pointer, cur.GroupID, cur.ItemKey)
+	if isFin && targetPtr != cur.Pointer {
+		return queue.ErrInvalidArg
+	}
+	if !isFin && targetPtr.Scope.L4 != cur.Pointer.Scope.L4 && p.runs.HasItem(cur.ItemKey) {
+		return queue.ErrInvalidArg
+	}
+
+	entry, ok := p.inProg.RemoveIfToken(op.ItemKey, op.Token)
+	if !ok {
+		return queue.ErrInvalidLease
+	}
+	p.telemetry.recordInProgDelta(entry.ClientID, -1)
 
 	// Decrement source pointer's InProgCount.
 	srcStripe := &p.stripes[entry.Pointer.StripeIndex()]
@@ -1350,7 +1797,8 @@ func (p *Partition) applyRequeueLocked(
 	// If the item is canceled under its target scope (e.g., cross-scope Requeue
 	// into a bulk-canceled Scope.L4), drop it cleanly instead of pushing a
 	// zombie hot item and leaking its Arena handle (matches legacy blocksMove).
-	if p.tracker.isCanceled(entry.ItemKey, entry.GroupID, targetPtr.Scope.L4, entry.EnqueueSeq) {
+	if !isFin && (p.tracker.isCanceled(entry.ItemKey, entry.GroupID, targetPtr.Scope.L4, entry.EnqueueSeq) ||
+		p.tracker.isPointerCanceledAt(targetPtr, entry.EnqueueSeq)) {
 		if entry.HotHandle != 0 {
 			p.arena.Free(entry.HotHandle)
 		}
@@ -1359,12 +1807,21 @@ func (p *Partition) applyRequeueLocked(
 				return err
 			}
 		}
-		return nil
+		srcStripe.mu.Lock()
+		if h, d, found := srcStripe.store.LookupByPointer(entry.Pointer); found {
+			p.recordPointerReadyNotificationLocked(srcStripe, h, d, entry.Pointer, notifications)
+			p.maybeReleaseEmptyPointerLocked(srcStripe, h, d)
+		}
+		srcStripe.mu.Unlock()
+		toFin := p.runs.OnItemRemoved(entry.ItemKey)
+		return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 	}
 
 	newFlags := entry.Flags
 	if op.HasFlags {
-		newFlags = op.Flags
+		// Preserve system finalize bits so caller-provided flags cannot strip them.
+		sysBits := entry.Flags & (queue.ItemFlagFinalize | queue.ItemFlagFinalizeOnEmpty)
+		newFlags = (op.Flags &^ (queue.ItemFlagFinalize | queue.ItemFlagFinalizeOnEmpty)) | sysBits
 	}
 	newAttempt := entry.Attempt
 	if op.HasAttempt {
@@ -1405,24 +1862,25 @@ func (p *Partition) applyRequeueLocked(
 		if err := p.cold.DeleteItemWithWALSeq(ctx, entry.QueueID, entry.AtMS, entry.ItemKey, entry.EnqueueSeq, walSeq); err != nil {
 			return err
 		}
-		reEnq := WALOp{
-			Kind:                OpEnqueue,
-			NowMS:               op.NowMS,
-			Pointer:             targetPtr,
-			ItemID:              op.ItemID,
-			ItemKey:             entry.ItemKey,
-			GroupID:             entry.GroupID,
-			AtMS:                op.AtMS,
-			EnqueueSeq:          entry.EnqueueSeq,
-			Flags:               newFlags,
-			Attempt:             newAttempt,
-			ScavengeCount:       newScav,
-			ProvisionalExpiries: entry.ProvisionalExpiries,
-			ConstraintKeys:      op.ConstraintKeys,
-			Payload:             op.Payload,
+		err := p.insertExistingItemLocked(ctx, opSeq, walSeq, targetPtr, entry.ItemKey, entry.GroupID,
+			op.AtMS, entry.EnqueueSeq, newFlags, newAttempt, newScav, entry.ProvisionalExpiries,
+			itemBody{
+				Flags:               newFlags,
+				Attempt:             newAttempt,
+				ScavengeCount:       newScav,
+				ProvisionalExpiries: entry.ProvisionalExpiries,
+				GroupID:             entry.GroupID,
+				ItemID:              op.ItemID,
+				ConstraintKeys:      op.ConstraintKeys,
+				Payload:             op.Payload,
+			}, op.NowMS, notifications)
+		if err != nil {
+			return err
 		}
-		_, err := p.applyEnqueueOneLocked(ctx, opSeq, walSeq, &reEnq, notifications)
-		return err
+		if targetPtr != entry.Pointer {
+			p.runs.OnItemMoved(entry.ItemKey, targetPtr.PointerHash())
+		}
+		return nil
 	}
 
 	// Case 3: Hot item requeue.
@@ -1494,6 +1952,9 @@ func (p *Partition) applyRequeueLocked(
 		p.recordPointerReadyNotificationLocked(dstStripe, h, d, targetPtr, notifications)
 		dstStripe.mu.Unlock()
 		p.tracker.notePointer(targetPtr, entry.GroupID)
+		if targetPtr != entry.Pointer {
+			p.runs.OnItemMoved(entry.ItemKey, targetPtr.PointerHash())
+		}
 		return nil
 	}
 	dstStripe.mu.Unlock()
@@ -1528,6 +1989,9 @@ func (p *Partition) applyRequeueLocked(
 	}
 	dstStripe.mu.Unlock()
 	p.tracker.notePointer(targetPtr, entry.GroupID)
+	if targetPtr != entry.Pointer {
+		p.runs.OnItemMoved(entry.ItemKey, targetPtr.PointerHash())
+	}
 	return nil
 }
 
@@ -1548,7 +2012,27 @@ func (p *Partition) applyAckLeaseLocked(
 	if !ok {
 		return queue.ErrInvalidLease
 	}
-	return p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, entry, notifications)
+	p.telemetry.recordInProgDelta(entry.ClientID, -1)
+	if err := p.finishRemovedLeaseWithOptsLocked(ctx, opSeq, walSeq, entry, true, op.NowMS, notifications); err != nil {
+		return err
+	}
+
+	if isFinalizeItem(entry.Flags, entry.Pointer, entry.GroupID, entry.ItemKey) {
+		_, reEnq := p.runs.OnFinalizeAcked(entry.GroupID)
+		if reEnq != nil {
+			return p.insertFinalizeItemLocked(ctx, opSeq, walSeq, op.NowMS, *reEnq, notifications)
+		}
+		return nil
+	}
+
+	nowSec := msToSec(op.NowMS)
+	if expSec, ok := seenExpirySec(op.NowMS, op.IdempotencyTTLMS); ok {
+		p.seen.Add(entry.ItemKey, expSec, nowSec)
+	} else {
+		p.seen.Prune(nowSec)
+	}
+	toFin := p.runs.OnItemRemoved(entry.ItemKey)
+	return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 }
 
 func (p *Partition) finishRemovedLeaseLocked(
@@ -1556,6 +2040,18 @@ func (p *Partition) finishRemovedLeaseLocked(
 	opSeq partition.PartitionSeq,
 	walSeq uint64,
 	entry InProgEntry,
+	notifications *[]readyNotification,
+) error {
+	return p.finishRemovedLeaseWithOptsLocked(ctx, opSeq, walSeq, entry, false, 0, notifications)
+}
+
+func (p *Partition) finishRemovedLeaseWithOptsLocked(
+	ctx context.Context,
+	opSeq partition.PartitionSeq,
+	walSeq uint64,
+	entry InProgEntry,
+	isAck bool,
+	nowMS int64,
 	notifications *[]readyNotification,
 ) error {
 	if entry.HotHandle != 0 {
@@ -1567,17 +2063,42 @@ func (p *Partition) finishRemovedLeaseLocked(
 		if d.InProgCount() > 0 {
 			_, _ = st.store.SubInProg(h, 1)
 		}
+		if isAck {
+			recordPointerAckTelemetryLocked(st, h, nowMS, maxInt64(0, nowMS-entry.ClaimedAtMS))
+			if d.HasFlag(desc.FlagParked) {
+				_ = st.store.ClearFlag(h, desc.FlagParked)
+				_ = st.store.ClearParkSide(h)
+				if p.sink != nil && notifications != nil {
+					cnt := int64(d.HotLen()) + int64(d.ColdCount())
+					*notifications = append(*notifications, readyNotification{
+						kind:    notifyUnparked,
+						ptr:     entry.Pointer,
+						minAtMS: p.pointerMinAtLocked(st, h, d),
+						count:   cnt,
+					})
+				}
+			}
+		}
 		p.recordPointerReadyNotificationLocked(st, h, d, entry.Pointer, notifications)
 		p.maybeReleaseEmptyPointerLocked(st, h, d)
 	}
 	st.mu.Unlock()
 
+	// Record entry.EnqueueSeq (not opSeq) as the item watermark and opSeq as
+	// the ackOpSeq for BOTH hot and cold items so:
+	// 1. A same-opSeq re-enqueued finalize job F2 is never shadowed.
+	// 2. Raced OpConfirmLease/OpMutateItemByID/OpCancelItem for an already-acked
+	//    hot item never falls through into cold branches and corrupts sibling ColdCount.
+	if entry.EnqueueSeq > 0 {
+		p.tracker.addColdAckTombstone(entry.ItemKey, entry.EnqueueSeq, uint64(opSeq))
+	}
 	if entry.IsCold {
-		p.tracker.addColdAckTombstone(entry.ItemKey, uint64(opSeq))
-		if err := p.persistColdAckTombstone(ctx, entry.ItemKey, uint64(opSeq), walSeq); err != nil {
+		if err := p.persistColdAckTombstone(ctx, entry.ItemKey, entry.EnqueueSeq, uint64(opSeq), walSeq); err != nil {
 			return err
 		}
-		return p.cold.DeleteItemWithWALSeq(ctx, entry.QueueID, entry.AtMS, entry.ItemKey, entry.EnqueueSeq, walSeq)
+		if entry.QueueID != 0 {
+			return p.cold.DeleteItemWithWALSeq(ctx, entry.QueueID, entry.AtMS, entry.ItemKey, entry.EnqueueSeq, walSeq)
+		}
 	}
 	return nil
 }
@@ -1595,15 +2116,21 @@ func (p *Partition) applyCommitLeaseLocked(
 	if err := op.Token.ValidateForPartition(p.partID, p.ownershipEpoch); err != nil {
 		return nil, err
 	}
-	if _, ok := p.inProg.Validate(op.ItemKey, op.Token); !ok {
+	cur, ok := p.inProg.Validate(op.ItemKey, op.Token)
+	if !ok {
 		return nil, queue.ErrInvalidLease
 	}
 
 	// Validate all follow-up items before mutating any state (duplicates take
 	// precedence over ErrCanceled, matching legacy queue/engine).
+	nowSec := msToSec(op.NowMS)
+	p.seen.Prune(nowSec)
 	seen := make(map[queue.ItemKey]struct{}, len(op.Items))
 	for i := range op.Items {
 		ch := &op.Items[i]
+		if queue.IsFinalizeItemID(ch.ItemID) || queue.IsFinalizePointer(ch.Pointer) {
+			return nil, queue.ErrInvalidArg
+		}
 		if ch.ItemKey == op.ItemKey {
 			return nil, queue.ErrDuplicateItem
 		}
@@ -1628,17 +2155,43 @@ func (p *Partition) applyCommitLeaseLocked(
 		} else if dup {
 			return nil, queue.ErrDuplicateItem
 		}
-		if p.tracker.hasItemCancel(ch.ItemKey) || p.tracker.isGroupCanceled(ch.GroupID) {
+		if p.seen.Contains(ch.ItemKey, nowSec) {
+			return nil, queue.ErrIdempotentDuplicate
+		}
+		if cSeq, ok := p.tracker.itemCancelSeq(ch.ItemKey); ok && cSeq < uint64(opSeq) {
 			return nil, queue.ErrCanceled
 		}
+		if p.tracker.isGroupCanceled(ch.GroupID) || p.tracker.isPointerCanceled(ch.Pointer) {
+			return nil, queue.ErrCanceled
+		}
+	}
+	if err := p.runs.ValidateCommitLease(op.ItemKey, cur.GroupID, op.Items); err != nil {
+		return nil, err
 	}
 
 	entry, ok := p.inProg.RemoveIfToken(op.ItemKey, op.Token)
 	if !ok {
 		return nil, queue.ErrInvalidLease
 	}
-	if err := p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, entry, notifications); err != nil {
+	p.telemetry.recordInProgDelta(entry.ClientID, -1)
+	if err := p.finishRemovedLeaseWithOptsLocked(ctx, opSeq, walSeq, entry, true, op.NowMS, notifications); err != nil {
 		return nil, err
+	}
+
+	isFin := isFinalizeItem(entry.Flags, entry.Pointer, entry.GroupID, entry.ItemKey)
+	if !isFin {
+		if expSec, ok := seenExpirySec(op.NowMS, op.IdempotencyTTLMS); ok {
+			p.seen.Add(entry.ItemKey, expSec, nowSec)
+		}
+	}
+
+	keepsAlive := !isFin && p.runs.CommitLeaseKeepsRunAlive(entry.ItemKey, op.Items)
+	var toFin []finalizeSpec
+	if !isFin && !keepsAlive {
+		// Release acked item (and its singleton lock if it was the last item)
+		// before enqueueing successors so a successor with a new GroupID can
+		// atomically acquire the lock.
+		toFin = p.runs.OnItemRemoved(entry.ItemKey)
 	}
 
 	resps := make([]EnqueueResp, 0, len(op.Items))
@@ -1648,6 +2201,23 @@ func (p *Partition) applyCommitLeaseLocked(
 			return nil, err
 		}
 		resps = append(resps, resp)
+	}
+
+	if isFin {
+		_, reEnq := p.runs.OnFinalizeAcked(entry.GroupID)
+		if reEnq != nil {
+			if err := p.insertFinalizeItemLocked(ctx, opSeq, walSeq, op.NowMS, *reEnq, notifications); err != nil {
+				return nil, err
+			}
+		}
+		return resps, nil
+	}
+
+	if keepsAlive {
+		toFin = p.runs.OnItemRemoved(entry.ItemKey)
+	}
+	if err := p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications); err != nil {
+		return nil, err
 	}
 	return resps, nil
 }
@@ -1659,6 +2229,20 @@ func (p *Partition) applyCancelItemLocked(
 	op *WALOp,
 	notifications *[]readyNotification,
 ) error {
+	if isFinalizeItem(op.Flags, op.Pointer, op.GroupID, op.ItemKey) {
+		return nil
+	}
+	if entry, inIP := p.inProg.Get(op.ItemKey); inIP && isFinalizeItem(entry.Flags, entry.Pointer, entry.GroupID, entry.ItemKey) {
+		return nil
+	}
+	if p.runs.IsFinalizeKey(op.ItemKey) {
+		return nil
+	}
+
+	alreadyTombstoned := op.EnqueueSeq > 0 && (p.tracker.isItemTombstonedForPointer(op.Pointer, op.ItemKey, op.EnqueueSeq) ||
+		p.tracker.isPointerCanceledAt(op.Pointer, op.EnqueueSeq) ||
+		p.tracker.isCanceled(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq))
+
 	p.tracker.addItemCancel(op.ItemKey, uint64(opSeq))
 	if err := p.persistItemDeleteTombstone(ctx, op.ItemKey, uint64(opSeq), walSeq); err != nil {
 		return err
@@ -1674,33 +2258,44 @@ func (p *Partition) applyCancelItemLocked(
 	}
 
 	if entry, removed := p.inProg.Remove(op.ItemKey); removed {
+		p.telemetry.recordInProgDelta(entry.ClientID, -1)
 		p.noteHotUncheckpointedLocked(walSeq)
-		return p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, entry, notifications)
+		if err := p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, entry, notifications); err != nil {
+			return err
+		}
+		toFin := p.runs.OnItemRemoved(op.ItemKey)
+		return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 	}
 
 	// Pointerless CancelItem: scan stripes for any matching hot item (and free
 	// its Arena handle) so items are never orphaned when Pointer is omitted.
+	// Never probe replica-local cold Bloom filters during replay so ColdCount
+	// stays strictly deterministic across replicas.
 	if op.Pointer == (queue.PointerKey{}) {
 		for i := range p.stripes {
 			st := &p.stripes[i]
 			var freed ArenaHandle
-			var delQID uint64
 			st.mu.Lock()
 			for qid := range st.liveQIDs {
 				h, d, ok := st.store.LookupByID(qid)
 				if !ok {
 					continue
 				}
+				ptr, okPtr := st.store.PointerKeyFor(d)
+				if okPtr && queue.IsFinalizePointer(ptr) {
+					continue
+				}
 				if hi, removedHot, _ := st.store.DeleteByID(h, op.ItemKey); removedHot {
+					if okPtr && isFinalizeHotItem(ptr, hi) {
+						_ = st.store.PushHot(h, hi)
+						continue
+					}
 					freed = ArenaHandle(hi.PayloadRef)
-					if ptr, okPtr := st.store.PointerKeyFor(d); okPtr {
+					if okPtr {
 						p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
 					}
 					p.maybeReleaseEmptyPointerLocked(st, h, d)
 					break
-				}
-				if op.EnqueueSeq > 0 && d.ColdCount() > 0 && p.cold.HasItem(qid, op.ItemKey) {
-					delQID = qid
 				}
 			}
 			st.mu.Unlock()
@@ -1708,34 +2303,10 @@ func (p *Partition) applyCancelItemLocked(
 				p.arena.Free(freed)
 				break
 			}
-			if delQID != 0 {
-				if err := p.cold.DeleteItemWithWALSeq(ctx, delQID, op.AtMS, op.ItemKey, op.EnqueueSeq, walSeq); err != nil {
-					return err
-				}
-				st.mu.Lock()
-				if h, d, ok := st.store.LookupByID(delQID); ok {
-					if d.ColdCount() > 0 {
-						coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
-						if !hasCold {
-							coldMin = desc.EmptyWatermarkMS
-						}
-						newCold := d.ColdCount() - 1
-						if newCold == 0 {
-							coldMin = desc.EmptyWatermarkMS
-							coldHeadSeq = 0
-						}
-						_ = st.store.SetColdState(h, newCold, coldMin, coldHeadSeq)
-					}
-					if ptr, okPtr := st.store.PointerKeyFor(d); okPtr {
-						p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
-					}
-					p.maybeReleaseEmptyPointerLocked(st, h, d)
-				}
-				st.mu.Unlock()
-			}
 		}
 		p.noteHotUncheckpointedLocked(walSeq)
-		return nil
+		toFin := p.runs.OnItemRemoved(op.ItemKey)
+		return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 	}
 
 	st := &p.stripes[op.Pointer.StripeIndex()]
@@ -1746,16 +2317,26 @@ func (p *Partition) applyCancelItemLocked(
 		if p.index == nil {
 			p.noteHotUncheckpointedLocked(walSeq)
 		}
-		return nil
+		wasTracked := p.runs.HasItem(op.ItemKey)
+		toFin := p.runs.OnItemRemoved(op.ItemKey)
+		if wasTracked || len(toFin) > 0 {
+			p.noteHotUncheckpointedLocked(walSeq)
+		}
+		return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 	}
 	qid := d.QueueID()
 	removedHot := false
 	var freedHandle ArenaHandle
 	if hi, ok, _ := st.store.DeleteByID(h, op.ItemKey); ok {
+		if isFinalizeHotItem(op.Pointer, hi) {
+			_ = st.store.PushHot(h, hi)
+			st.mu.Unlock()
+			return nil
+		}
 		removedHot = true
 		freedHandle = ArenaHandle(hi.PayloadRef)
 	}
-	if !removedHot && d.ColdCount() > 0 && op.EnqueueSeq > 0 {
+	if !removedHot && !alreadyTombstoned && d.ColdCount() > 0 && op.EnqueueSeq > 0 {
 		coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
 		if !hasCold {
 			coldMin = desc.EmptyWatermarkMS
@@ -1780,7 +2361,7 @@ func (p *Partition) applyCancelItemLocked(
 	if releasedPtr {
 		p.noteHotUncheckpointedLocked(walSeq)
 	}
-	if !removedHot && op.EnqueueSeq > 0 {
+	if !removedHot && !alreadyTombstoned && op.EnqueueSeq > 0 {
 		if err := p.cold.DeleteItemWithWALSeq(ctx, qid, op.AtMS, op.ItemKey, op.EnqueueSeq, walSeq); err != nil {
 			return err
 		}
@@ -1790,7 +2371,12 @@ func (p *Partition) applyCancelItemLocked(
 	} else if !removedHot && p.index == nil {
 		p.noteHotUncheckpointedLocked(walSeq)
 	}
-	return nil
+	wasTracked := p.runs.HasItem(op.ItemKey)
+	toFin := p.runs.OnItemRemoved(op.ItemKey)
+	if wasTracked || len(toFin) > 0 {
+		p.noteHotUncheckpointedLocked(walSeq)
+	}
+	return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 }
 
 func (p *Partition) applyCancelGroupLocked(
@@ -1812,6 +2398,7 @@ func (p *Partition) applyCancelGroupLocked(
 	}
 
 	for _, entry := range p.inProg.RemoveByGroup(op.GroupID, uint64(opSeq)) {
+		p.telemetry.recordInProgDelta(entry.ClientID, -1)
 		if err := p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, entry, notifications); err != nil {
 			return err
 		}
@@ -1821,6 +2408,9 @@ func (p *Partition) applyCancelGroupLocked(
 	gHash := groupIDHash64(op.GroupID)
 	visitedQIDs := make(map[uint64]struct{}, len(ptrs))
 	for _, ptr := range ptrs {
+		if queue.IsFinalizePointer(ptr) {
+			continue
+		}
 		var toFree []ArenaHandle
 		var coldQID uint64
 
@@ -1831,7 +2421,7 @@ func (p *Partition) applyCancelGroupLocked(
 			visitedQIDs[d.QueueID()] = struct{}{}
 			var keys []queue.ItemKey
 			_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
-				if it.GroupID == op.GroupID && it.EnqueueSeq <= uint64(opSeq) {
+				if it.GroupID == op.GroupID && it.EnqueueSeq <= uint64(opSeq) && !isFinalizeHotItem(ptr, it) {
 					keys = append(keys, it.ItemKey)
 				}
 				return true
@@ -1870,6 +2460,9 @@ func (p *Partition) applyCancelGroupLocked(
 					continue
 				}
 				if _, d, ok := st.store.LookupByID(qid); ok && d.ColdCount() > 0 {
+					if ptr, okPtr := st.store.PointerKeyFor(d); okPtr && queue.IsFinalizePointer(ptr) {
+						continue
+					}
 					extraColdQIDs = append(extraColdQIDs, qid)
 				}
 			}
@@ -1881,7 +2474,8 @@ func (p *Partition) applyCancelGroupLocked(
 			}
 		}
 	}
-	return nil
+	toFin := p.runs.OnCancelGroup(op.GroupID)
+	return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 }
 
 func (p *Partition) applyBulkCancelLocked(
@@ -1908,6 +2502,7 @@ func (p *Partition) applyBulkCancelLocked(
 	}
 
 	for _, entry := range p.inProg.RemoveByBulkCancel(op.ScopeID, op.StartMS, op.EndMS, uint64(opSeq)) {
+		p.telemetry.recordInProgDelta(entry.ClientID, -1)
 		if err := p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, entry, notifications); err != nil {
 			return err
 		}
@@ -1916,6 +2511,9 @@ func (p *Partition) applyBulkCancelLocked(
 	fullRange := op.StartMS <= 0 && op.EndMS == math.MaxInt64
 	ptrs := p.tracker.pointersForScope(op.ScopeID)
 	for _, ptr := range ptrs {
+		if queue.IsFinalizePointer(ptr) {
+			continue
+		}
 		var toFree []ArenaHandle
 		var coldQID uint64
 
@@ -1925,6 +2523,9 @@ func (p *Partition) applyBulkCancelLocked(
 		if found {
 			var keys []queue.ItemKey
 			_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
+				if isFinalizeHotItem(ptr, it) {
+					return true
+				}
 				if !fullRange && it.GroupID == ([16]byte{}) {
 					return true
 				}
@@ -1957,10 +2558,14 @@ func (p *Partition) applyBulkCancelLocked(
 			}
 		}
 	}
-	return nil
+	toFin := p.runs.OnBulkCancel(op.ScopeID, op.StartMS, op.EndMS)
+	return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 }
 
 func (p *Partition) applyParkBucketLocked(op *WALOp, notifications *[]readyNotification) {
+	if queue.IsFinalizePointer(op.Pointer) {
+		return
+	}
 	st := &p.stripes[op.Pointer.StripeIndex()]
 	st.mu.Lock()
 	h, _, _, _, err := p.getOrCreatePointerLocked(st, op.Pointer, false)
@@ -2033,26 +2638,42 @@ func (p *Partition) applyScavengeLocked(
 	if entry.LeaseExpiresAtMS > op.NowMS {
 		return nil
 	}
-	if op.DropItem {
-		canceled := p.tracker.isCanceled(entry.ItemKey, entry.GroupID, entry.Pointer.Scope.L4, entry.EnqueueSeq)
+	p.telemetry.recordScavengeDeath(op.NowMS, entry.Pointer, entry.ClientID, false)
+	isFin := isFinalizeItem(entry.Flags, entry.Pointer, entry.GroupID, entry.ItemKey)
+	if op.DropItem && !isFin {
+		canceled := p.tracker.isCanceled(entry.ItemKey, entry.GroupID, entry.Pointer.Scope.L4, entry.EnqueueSeq) ||
+			p.tracker.isPointerCanceledAt(entry.Pointer, entry.EnqueueSeq)
 		if _, removed := p.inProg.RemoveIfToken(op.ItemKey, op.Token); removed {
+			p.telemetry.recordInProgDelta(entry.ClientID, -1)
 			if err := p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, entry, notifications); err != nil {
 				return err
 			}
 			if canceled {
 				resp.DroppedCanceled++
 			} else {
+				if expSec, ok := seenExpirySec(op.NowMS, maxSeenRingTTLMS); ok {
+					p.seen.Add(entry.ItemKey, expSec, msToSec(op.NowMS))
+				}
+				p.scavengeDropped.Add(1)
 				resp.ScavengeDropped++
 			}
+			toFin := p.runs.OnItemRemoved(entry.ItemKey)
+			return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 		}
 		return nil
 	}
 
+	racedCanceled := !isFin && (p.tracker.isCanceled(entry.ItemKey, entry.GroupID, entry.Pointer.Scope.L4, entry.EnqueueSeq) ||
+		p.tracker.isPointerCanceledAt(entry.Pointer, entry.EnqueueSeq))
 	if err := p.applyRequeueLocked(ctx, opSeq, walSeq, op, notifications); err != nil {
 		if isLogicalRejectErr(err) {
 			return nil
 		}
 		return err
+	}
+	if racedCanceled {
+		resp.DroppedCanceled++
+		return nil
 	}
 	resp.ConfirmedRequeued++
 	resp.Requeued++
@@ -2162,14 +2783,18 @@ func (p *Partition) persistItemDeleteTombstone(ctx context.Context, key queue.It
 	})
 }
 
-func (p *Partition) persistColdAckTombstone(ctx context.Context, key queue.ItemKey, ackSeq uint64, walSeq uint64) error {
-	if p.index == nil || ackSeq == 0 {
+func (p *Partition) persistColdAckTombstone(ctx context.Context, key queue.ItemKey, enqueueSeq, ackOpSeq, walSeq uint64) error {
+	if p.index == nil || enqueueSeq == 0 {
 		return nil
 	}
+	if ackOpSeq < enqueueSeq {
+		ackOpSeq = enqueueSeq
+	}
 	var kBuf [itemDeleteKeyLen]byte
-	var vBuf [8]byte
+	var vBuf [16]byte
 	k := encodeColdAckKey(&kBuf, key)
-	binary.BigEndian.PutUint64(vBuf[:], ackSeq)
+	binary.BigEndian.PutUint64(vBuf[0:8], enqueueSeq)
+	binary.BigEndian.PutUint64(vBuf[8:16], ackOpSeq)
 	return p.cold.ApplyMetaBatch(ctx, walSeq, func(w coldstore.IndexWriter) error {
 		return w.Set(k, vBuf[:])
 	})
@@ -2180,9 +2805,9 @@ func (p *Partition) loadDurableItemDeletes() (uint64, error) {
 		return 0, nil
 	}
 	var maxSeq uint64
-	loadSubtype := func(subtype byte, addFn func(queue.ItemKey, uint64)) error {
-		low := []byte{coldstore.FamilyMeta, subtype}
-		up := []byte{coldstore.FamilyMeta, subtype + 1}
+	loadItemCancels := func() error {
+		low := []byte{coldstore.FamilyMeta, metaSubtypeItemDelete}
+		up := []byte{coldstore.FamilyMeta, metaSubtypeItemDelete + 1}
 		it, err := p.index.NewIter(low, up)
 		if err != nil {
 			return err
@@ -2197,17 +2822,48 @@ func (p *Partition) loadDurableItemDeletes() (uint64, error) {
 			var itemKey queue.ItemKey
 			copy(itemKey[:], lk[2:18])
 			seq := binary.BigEndian.Uint64(val)
-			addFn(itemKey, seq)
+			p.tracker.addItemCancel(itemKey, seq)
 			if seq > maxSeq {
 				maxSeq = seq
 			}
 		}
 		return it.Error()
 	}
-	if err := loadSubtype(metaSubtypeItemDelete, p.tracker.addItemCancel); err != nil {
+	loadColdAcks := func() error {
+		low := []byte{coldstore.FamilyMeta, metaSubtypeColdAck}
+		up := []byte{coldstore.FamilyMeta, metaSubtypeColdAck + 1}
+		it, err := p.index.NewIter(low, up)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = it.Close() }()
+		for ok := it.First(); ok; ok = it.Next() {
+			lk := it.LogicalKey()
+			val := it.Value()
+			if len(lk) != itemDeleteKeyLen || (len(val) != 8 && len(val) != 16) {
+				continue
+			}
+			var itemKey queue.ItemKey
+			copy(itemKey[:], lk[2:18])
+			enqSeq := binary.BigEndian.Uint64(val[0:8])
+			ackOpSeq := enqSeq
+			if len(val) == 16 {
+				ackOpSeq = binary.BigEndian.Uint64(val[8:16])
+			}
+			p.tracker.addColdAckTombstone(itemKey, enqSeq, ackOpSeq)
+			if enqSeq > maxSeq {
+				maxSeq = enqSeq
+			}
+			if ackOpSeq > maxSeq {
+				maxSeq = ackOpSeq
+			}
+		}
+		return it.Error()
+	}
+	if err := loadItemCancels(); err != nil {
 		return 0, err
 	}
-	if err := loadSubtype(metaSubtypeColdAck, p.tracker.addColdAckTombstone); err != nil {
+	if err := loadColdAcks(); err != nil {
 		return 0, err
 	}
 	return maxSeq, nil

@@ -58,14 +58,20 @@ type bulkCancelRule struct {
 	MaxSeq  uint64
 }
 
+type coldAckTombstone struct {
+	enqueueSeq uint64
+	ackOpSeq   uint64
+}
+
 // trackerStore holds cancel tombstones, group-to-pointer routing hints, scope
 // priorities, and scope pause flags under lockrank.QueueTracker.
 type trackerStore struct {
 	mu lockrank.Mutex[lockrank.QueueTracker]
 
 	itemCancels       map[queue.ItemKey]uint64
-	coldAckTombstones map[queue.ItemKey]uint64
+	coldAckTombstones map[queue.ItemKey]coldAckTombstone
 	groupCancels      map[[16]byte]uint64
+	pointerCancels    map[queue.PointerKey]uint64
 	bulkCancels       []bulkCancelRule
 	groupPtrs         map[[16]byte]map[queue.PointerKey]struct{}
 	scopePtrs         map[[16]byte]map[queue.PointerKey]struct{}
@@ -77,8 +83,9 @@ type trackerStore struct {
 func newTrackerStore() *trackerStore {
 	return &trackerStore{
 		itemCancels:       make(map[queue.ItemKey]uint64),
-		coldAckTombstones: make(map[queue.ItemKey]uint64),
+		coldAckTombstones: make(map[queue.ItemKey]coldAckTombstone),
 		groupCancels:      make(map[[16]byte]uint64),
+		pointerCancels:    make(map[queue.PointerKey]uint64),
 		groupPtrs:         make(map[[16]byte]map[queue.PointerKey]struct{}),
 		scopePtrs:         make(map[[16]byte]map[queue.PointerKey]struct{}),
 		scopePriorities:   make(map[scopeKey]scopePriorityEntry),
@@ -190,7 +197,51 @@ func (t *trackerStore) addBulkCancel(rule bulkCancelRule) {
 	t.mu.Unlock()
 }
 
+func (t *trackerStore) addPointerCancel(ptr queue.PointerKey, seq uint64) {
+	if queue.IsFinalizePointer(ptr) {
+		return
+	}
+	t.mu.Lock()
+	if seq > t.pointerCancels[ptr] {
+		t.pointerCancels[ptr] = seq
+	}
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) isPointerCanceled(ptr queue.PointerKey) bool {
+	if queue.IsFinalizePointer(ptr) {
+		return false
+	}
+	t.mu.Lock()
+	_, ok := t.pointerCancels[ptr]
+	t.mu.Unlock()
+	return ok
+}
+
+func (t *trackerStore) isPointerCanceledAt(ptr queue.PointerKey, enqueueSeq uint64) bool {
+	if queue.IsFinalizePointer(ptr) {
+		return false
+	}
+	t.mu.Lock()
+	seq, ok := t.pointerCancels[ptr]
+	t.mu.Unlock()
+	return ok && enqueueSeq <= seq
+}
+
+func (t *trackerStore) counts() (canceledGroups, canceledItems, canceledPointers, bulkCancelRules int64) {
+	t.mu.Lock()
+	canceledGroups = int64(len(t.groupCancels))
+	canceledItems = int64(len(t.itemCancels))
+	canceledPointers = int64(len(t.pointerCancels))
+	bulkCancelRules = int64(len(t.bulkCancels))
+	t.mu.Unlock()
+	return
+}
+
 func (t *trackerStore) isCanceled(itemKey queue.ItemKey, groupID [16]byte, scopeL4 [16]byte, enqueueSeq uint64) bool {
+	if groupID != ([16]byte{}) && queue.IsFinalizeItemKey(groupID, itemKey) {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -220,11 +271,66 @@ func (t *trackerStore) isCanceled(itemKey queue.ItemKey, groupID [16]byte, scope
 	return false
 }
 
-func (t *trackerStore) addColdAckTombstone(itemKey queue.ItemKey, seq uint64) {
-	t.mu.Lock()
-	if seq > t.coldAckTombstones[itemKey] {
-		t.coldAckTombstones[itemKey] = seq
+func (t *trackerStore) isCanceledAtOp(itemKey queue.ItemKey, groupID [16]byte, scopeL4 [16]byte, enqueueSeq, opSeq uint64) bool {
+	if groupID != ([16]byte{}) && queue.IsFinalizeItemKey(groupID, itemKey) {
+		return false
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if seq, ok := t.itemCancels[itemKey]; ok && enqueueSeq <= seq && seq <= opSeq {
+		return true
+	}
+	if groupID != ([16]byte{}) {
+		if seq, ok := t.groupCancels[groupID]; ok && enqueueSeq <= seq {
+			return true
+		}
+	}
+	if len(t.bulkCancels) > 0 {
+		ts := groupTimestampMS(groupID)
+		for _, r := range t.bulkCancels {
+			if r.ScopeL4 != scopeL4 || enqueueSeq > r.MaxSeq {
+				continue
+			}
+			fullRange := r.StartMS <= 0 && r.EndMS == math.MaxInt64
+			if !fullRange && groupID == ([16]byte{}) {
+				continue
+			}
+			if ts >= r.StartMS && ts <= r.EndMS {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (t *trackerStore) hasGroupOrBulkCancelsForScope(scopeL4 [16]byte) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.groupCancels) > 0 {
+		return true
+	}
+	for _, r := range t.bulkCancels {
+		if r.ScopeL4 == scopeL4 {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *trackerStore) addColdAckTombstone(itemKey queue.ItemKey, enqueueSeq, ackOpSeq uint64) {
+	if ackOpSeq < enqueueSeq {
+		ackOpSeq = enqueueSeq
+	}
+	t.mu.Lock()
+	cur := t.coldAckTombstones[itemKey]
+	if enqueueSeq > cur.enqueueSeq {
+		cur.enqueueSeq = enqueueSeq
+	}
+	if ackOpSeq > cur.ackOpSeq {
+		cur.ackOpSeq = ackOpSeq
+	}
+	t.coldAckTombstones[itemKey] = cur
 	t.mu.Unlock()
 }
 
@@ -235,8 +341,8 @@ func (t *trackerStore) pruneColdAckTombstonesUpTo(maxSeq uint64) []queue.ItemKey
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var pruned []queue.ItemKey
-	for k, seq := range t.coldAckTombstones {
-		if seq <= maxSeq {
+	for k, ent := range t.coldAckTombstones {
+		if ent.enqueueSeq <= maxSeq && ent.ackOpSeq <= maxSeq {
 			delete(t.coldAckTombstones, k)
 			pruned = append(pruned, k)
 		}
@@ -244,12 +350,49 @@ func (t *trackerStore) pruneColdAckTombstonesUpTo(maxSeq uint64) []queue.ItemKey
 	return pruned
 }
 
+func (t *trackerStore) itemCancelSeq(itemKey queue.ItemKey) (uint64, bool) {
+	t.mu.Lock()
+	seq, ok := t.itemCancels[itemKey]
+	t.mu.Unlock()
+	return seq, ok
+}
+
 func (t *trackerStore) isItemTombstoned(itemKey queue.ItemKey, enqueueSeq uint64) bool {
 	t.mu.Lock()
 	cSeq, cOK := t.itemCancels[itemKey]
-	aSeq, aOK := t.coldAckTombstones[itemKey]
+	aEnt, aOK := t.coldAckTombstones[itemKey]
 	t.mu.Unlock()
-	return (cOK && enqueueSeq <= cSeq) || (aOK && enqueueSeq <= aSeq)
+	return (cOK && enqueueSeq <= cSeq) || (aOK && enqueueSeq <= aEnt.enqueueSeq)
+}
+
+func (t *trackerStore) isColdAckTombstoned(itemKey queue.ItemKey, enqueueSeq uint64) bool {
+	t.mu.Lock()
+	aEnt, aOK := t.coldAckTombstones[itemKey]
+	t.mu.Unlock()
+	return aOK && enqueueSeq <= aEnt.enqueueSeq
+}
+
+func (t *trackerStore) isColdAckTombstonedBeforeOrAt(itemKey queue.ItemKey, enqueueSeq, opSeq uint64) bool {
+	t.mu.Lock()
+	aEnt, aOK := t.coldAckTombstones[itemKey]
+	t.mu.Unlock()
+	return aOK && enqueueSeq <= aEnt.enqueueSeq && aEnt.ackOpSeq <= opSeq
+}
+
+func (t *trackerStore) isFutureRecoveryTombstoned(itemKey queue.ItemKey, enqueueSeq, opSeq uint64) bool {
+	t.mu.Lock()
+	cSeq, cOK := t.itemCancels[itemKey]
+	aEnt, aOK := t.coldAckTombstones[itemKey]
+	t.mu.Unlock()
+	return (cOK && enqueueSeq <= cSeq && cSeq > opSeq) ||
+		(aOK && enqueueSeq <= aEnt.enqueueSeq && aEnt.ackOpSeq > opSeq)
+}
+
+func (t *trackerStore) isItemTombstonedForPointer(ptr queue.PointerKey, itemKey queue.ItemKey, enqueueSeq uint64) bool {
+	if queue.IsFinalizePointer(ptr) {
+		return t.isColdAckTombstoned(itemKey, enqueueSeq)
+	}
+	return t.isItemTombstoned(itemKey, enqueueSeq)
 }
 
 func (t *trackerStore) isGroupCanceled(groupID [16]byte) bool {
@@ -352,6 +495,9 @@ func (t *trackerStore) isScopePaused(level uint8, scopeID [16]byte) bool {
 }
 
 func (t *trackerStore) isPointerPaused(ptr queue.PointerKey) bool {
+	if queue.IsFinalizePointer(ptr) {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
