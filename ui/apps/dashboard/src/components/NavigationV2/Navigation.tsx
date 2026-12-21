@@ -1,9 +1,11 @@
 import type { Environment as EnvType } from '@/utils/environments';
 import { useBooleanFlag } from '@/components/FeatureFlags/hooks';
+import { useComputeOverviewAccess } from '@/components/Compute/useComputeOverviewAccess';
 import KeysNavItem from './KeysNavItem';
 import NavSection from './NavSection';
 import {
   aiOverviewItem,
+  deploy,
   experimentsItem,
   manage,
   monitor,
@@ -25,6 +27,7 @@ export const getNavRoute = (activeEnv: EnvType, link: string) =>
   `/env/${activeEnv.slug}/${link}` as FileRouteTypes['to'];
 
 export default function Navigation({ collapsed, activeEnv }: NavProps) {
+  const { compute } = useComputeOverviewAccess(activeEnv?.slug);
   const isAIOverviewEnabled = useBooleanFlag('ai-overview-dashboard', false);
   const isLegacyScoresPageEnabled = useBooleanFlag(
     'legacy-scores-page-enabled',
@@ -60,6 +63,13 @@ export default function Navigation({ collapsed, activeEnv }: NavProps) {
         collapsed={collapsed}
         first
       />
+      {compute && (
+        <NavSection
+          group={deploy}
+          activeEnv={activeEnv}
+          collapsed={collapsed}
+        />
+      )}
       <NavSection group={monitor} activeEnv={activeEnv} collapsed={collapsed} />
       <NavSection group={ai} activeEnv={activeEnv} collapsed={collapsed} />
       <NavSection
