@@ -4,7 +4,12 @@ import type {
   ThreadRunRow,
   ThreadStepRow,
 } from '@inngest/components/Agents/threadTypes';
-import { threadRunsSql, threadStepsSql } from '@inngest/components/Agents/sql';
+import {
+  threadRunLimit,
+  threadRunsSql,
+  threadStepLimit,
+  threadStepsSql,
+} from '@inngest/components/Agents/sql';
 import { useQuery } from '@tanstack/react-query';
 
 import { queryInsights } from './insights';
@@ -17,7 +22,12 @@ export function useThread(key: string) {
         queryInsights<ThreadRunRow>(threadRunsSql(key)),
         queryInsights<ThreadStepRow>(threadStepsSql(key)),
       ]);
-      return runs.length > 0 ? buildThread(key, runs, steps) : null;
+      if (runs.length === 0) return null;
+      return {
+        ...buildThread(key, runs, steps),
+        truncated:
+          runs.length >= threadRunLimit || steps.length >= threadStepLimit(),
+      };
     },
     refetchInterval: (query) =>
       query.state.data?.status === 'RUNNING' ? 1500 : 5000,

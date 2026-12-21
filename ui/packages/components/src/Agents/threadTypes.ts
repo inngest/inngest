@@ -110,4 +110,6 @@ export type Thread = {
   runMs: number;
   startedAt: number;
   lastActivityAt: number;
+  // Set when the thread has more runs or steps than were loaded.
+  truncated?: boolean;
 };

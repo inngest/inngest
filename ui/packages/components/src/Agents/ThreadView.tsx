@@ -174,6 +174,14 @@ function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection
 
 /* Conversation */
 
+function runWorkMs(run: ThreadRun): number {
+  return run.items.reduce((total, item) => {
+    if (item.kind !== 'turn') return total;
+    const tools = item.toolCalls.reduce((sum, call) => sum + call.workMs, 0);
+    return total + (item.endedAt - item.startedAt) + tools;
+  }, 0);
+}
+
 function ToolRow({
   call,
   thread,
@@ -185,6 +193,9 @@ function ToolRow({
   const expandable = children.length > 0 || call.attempts.length > 1;
   const [open, setOpen] = useState(true);
   const failed = call.status === 'FAILED';
+  // For a started agent, the time its runs spent working, as the timeline shows.
+  const workMs =
+    children.length > 0 ? children.reduce((total, run) => total + runWorkMs(run), 0) : call.workMs;
   const name = call.agentAddress ? call.agentAddress.split('/').pop() ?? call.name : call.name;
 
   return (
@@ -211,7 +222,7 @@ function ToolRow({
             {name}
           </span>
           <span className="text-subtle min-w-0 flex-1 truncate text-sm">{summary(call)}</span>
-          <span className="text-muted shrink-0 font-mono text-xs">{duration(call.workMs)}</span>
+          <span className="text-muted shrink-0 font-mono text-xs">{duration(workMs)}</span>
         </button>
         {expandable ? (
           <button
@@ -390,7 +401,7 @@ function RunCard({
       <div
         id={run.key}
         className={cn(
-          'flex items-center gap-3 px-4 py-3',
+          'flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3',
           selected === run.key && 'bg-canvasSubtle'
         )}
       >
@@ -409,7 +420,7 @@ function RunCard({
         <button
           type="button"
           onClick={() => onSelect(run.key)}
-          className="flex min-w-0 flex-1 items-center gap-3 text-left"
+          className="flex min-w-[12rem] flex-1 items-center gap-3 text-left"
         >
           <StatusLabel status={run.status} />
           <span className="text-basis truncate font-mono text-sm">{run.id}</span>
@@ -749,6 +760,12 @@ export function ThreadView({ thread, getRunHref }: Props) {
             </Field>
           </div>
         </div>
+        {thread.truncated && (
+          <p className="border-subtle text-muted rounded-md border px-4 py-2.5 text-sm">
+            This thread is too long to load in full, so only its earliest runs and steps are shown.
+            The counts above and the filters below cover what is shown.
+          </p>
+        )}
         <FilterBar onClear={filtered ? () => setFilters(noFilters) : undefined}>
           <FilterSelect
             label="Run"

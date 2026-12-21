@@ -167,8 +167,9 @@ export const pathCreator = {
   agent({ envSlug, functionSlug }: { envSlug: string; functionSlug: string }) {
     return `/env/${envSlug}/agents/${encodeURIComponent(functionSlug)}`;
   },
-  threads({ envSlug }: { envSlug: string }) {
-    return `/env/${envSlug}/threads`;
+  threads({ envSlug, agent }: { envSlug: string; agent?: string }) {
+    const query = agent ? `?agent=${encodeURIComponent(agent)}` : '';
+    return `/env/${envSlug}/threads${query}`;
   },
   thread({ envSlug, thread }: { envSlug: string; thread: string }) {
     return `/env/${envSlug}/threads/${encodeURIComponent(thread)}`;

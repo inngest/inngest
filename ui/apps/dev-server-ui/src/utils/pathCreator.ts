@@ -19,8 +19,8 @@ export const pathCreator = {
   agent({ functionSlug }: { functionSlug: string }): string {
     return `/agents/${encodeURIComponent(functionSlug)}`;
   },
-  threads(): string {
-    return '/threads';
+  threads({ agent }: { agent?: string } = {}): string {
+    return agent ? `/threads?agent=${encodeURIComponent(agent)}` : '/threads';
   },
   thread({ thread }: { thread: string }): string {
     return `/threads/${encodeURIComponent(thread)}`;

@@ -80,11 +80,14 @@ const columns: ListColumn<AgentSummary>[] = [
 type Props = {
   agents: AgentSummary[];
   isLoading: boolean;
+  // Top-level threads. An agent's own count includes threads it joined as a
+  // helper, so the per-agent counts do not add up to this.
+  threadCount?: number;
   getAgentHref: (agent: AgentSummary) => string;
   onOpen: (agent: AgentSummary) => void;
 };
 
-export function AgentsTable({ agents, isLoading, getAgentHref, onOpen }: Props) {
+export function AgentsTable({ agents, isLoading, threadCount, getAgentHref, onOpen }: Props) {
   const [search, setSearch] = useState('');
 
   const rows = useMemo(() => {
@@ -92,7 +95,6 @@ export function AgentsTable({ agents, isLoading, getAgentHref, onOpen }: Props) 
     return agents.filter((a) => !needle || a.name.toLowerCase().includes(needle));
   }, [agents, search]);
 
-  const threads = agents.reduce((sum, a) => sum + a.threads, 0);
   const runs = agents.reduce((sum, a) => sum + a.runs, 0);
   const failed = agents.reduce((sum, a) => sum + a.failedRuns, 0);
 
@@ -100,9 +102,9 @@ export function AgentsTable({ agents, isLoading, getAgentHref, onOpen }: Props) 
     <div className="flex flex-col gap-4 p-6">
       <StatCards>
         <StatCard label="Agents" value={agents.length} />
-        <StatCard label="Threads" value={threads} />
+        <StatCard label="Threads" value={threadCount ?? '-'} />
         <StatCard
-          label="Failed"
+          label="Failed runs"
           value={failed}
           tone={failed > 0 ? 'error' : 'default'}
           detail={runs > 0 ? `/ ${Math.round((failed / runs) * 100)}%` : undefined}

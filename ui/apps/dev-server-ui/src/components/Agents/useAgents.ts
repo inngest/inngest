@@ -9,6 +9,7 @@ import { client } from '@/store/baseApi';
 import {
   agentStatsSql,
   agentStepsSql,
+  threadCountSql,
   type AgentStatsRow,
   type AgentStepsRow,
 } from '@inngest/components/Agents/sql';
@@ -40,6 +41,7 @@ type FunctionsResult = {
   }>;
 };
 
+// Aliases must not shadow a column another aggregate reads.
 type Metadata = {
   type?: string;
   system?: string;
@@ -64,15 +66,29 @@ type FnConfig = {
   triggers?: Array<{ event?: string; cron?: string }>;
 };
 
+function parseConfig(config: string): FnConfig | undefined {
+  try {
+    return JSON.parse(config) as FnConfig;
+  } catch {
+    return undefined;
+  }
+}
+
+function triggerNames(config: FnConfig | undefined): string[] {
+  return (config?.triggers ?? []).flatMap((t) =>
+    t.event ? [t.event] : t.cron ? [`cron: ${t.cron}`] : [],
+  );
+}
+
 function parseAgents(fns: FunctionsResult['functions']): AgentConfig[] {
+  const bySlug = new Map(fns.map((fn) => [fn.slug, fn]));
   const agents: AgentConfig[] = [];
   for (const fn of fns) {
-    let config: FnConfig;
-    try {
-      config = JSON.parse(fn.config) as FnConfig;
-    } catch {
-      continue;
-    }
+    const config = parseConfig(fn.config);
+    if (!config) continue;
+    // The agent function itself is only poked by its thread. What starts the
+    // agent is on its route function, when it has one.
+    const route = bySlug.get(`${fn.slug}-route`);
     const meta = config.metadata;
     if (meta?.type !== 'agent') continue;
     const card = meta.card ?? {};
@@ -88,9 +104,7 @@ function parseAgents(fns: FunctionsResult['functions']): AgentConfig[] {
       description: card.description,
       limits: meta.limits,
       sandboxes: meta.sandboxes ?? [],
-      triggers: (config.triggers ?? []).flatMap((t) =>
-        t.event ? [t.event] : t.cron ? [`cron: ${t.cron}`] : [],
-      ),
+      triggers: route ? triggerNames(parseConfig(route.config)) : [],
       tools: card.tools ?? [],
       skills: card.skills ?? [],
       tags: card.tags ?? [],
@@ -111,6 +125,18 @@ const emptyStats: AgentStats = {
   avgModelMs: null,
   lastActivityAt: null,
 };
+
+export function useThreadCount() {
+  return useQuery({
+    queryKey: ['agents', 'thread-count'],
+    queryFn: async (): Promise<number> => {
+      const rows = await queryInsights<{ threads: number }>(threadCountSql());
+      return Number(rows[0]?.threads ?? 0);
+    },
+    refetchInterval: 5000,
+    retry: false,
+  });
+}
 
 export function useAgents() {
   return useQuery({

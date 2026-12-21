@@ -61,7 +61,8 @@ export function restFunctionToAgent(fn: RestAgentFunction): AgentConfig | null {
     description: card.description,
     limits: meta.limits,
     sandboxes: meta.sandboxes ?? [],
-    triggers: parseTriggers(fn),
+    // The agent function is only poked by its thread; see fetchRouteTriggers.
+    triggers: [],
     tools: card.tools ?? [],
     skills: card.skills ?? [],
     tags: card.tags ?? [],
@@ -106,6 +107,34 @@ export async function fetchRestAgents(
       if (agent) agents.push(agent);
     }
     if (!body.page?.hasMore || !body.page.cursor) return agents;
+    cursor = body.page.cursor;
+  }
+}
+
+// The triggers of `<agent>-route`, the function that starts the agent, or none
+// when the agent has no route.
+export async function fetchRouteTriggers(
+  apiFetch: InngestAPIFetch,
+  agent: Pick<AgentConfig, 'app' | 'slug'>,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  if (!agent.app) return [];
+  const routeSlug = `${agent.slug.slice(agent.app.length + 1)}-route`;
+  let cursor: string | undefined;
+  for (;;) {
+    const params = new URLSearchParams({ limit: String(PAGE_LIMIT) });
+    if (cursor) params.set('cursor', cursor);
+    const response = await apiFetch(
+      `/v2/apps/${encodeURIComponent(
+        agent.app,
+      )}/functions?${params.toString()}`,
+      { signal },
+    );
+    const body: RestAgentsPage | null = await response.json().catch(() => null);
+    if (!response.ok || !body) return [];
+    const route = (body.data ?? []).find((fn) => fn.slug === routeSlug);
+    if (route) return parseTriggers(route);
+    if (!body.page?.hasMore || !body.page.cursor) return [];
     cursor = body.page.cursor;
   }
 }

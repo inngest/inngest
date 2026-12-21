@@ -3,7 +3,7 @@ import { ErrorCard } from '@inngest/components/Error/ErrorCard';
 import { Header } from '@inngest/components/Header/Header';
 import { ClientOnly, createFileRoute } from '@tanstack/react-router';
 
-import { useAgents } from '@/components/Agents/useAgents';
+import { useAgents, useThreadCount } from '@/components/Agents/useAgents';
 import { pathCreator } from '@/utils/urls';
 
 export const Route = createFileRoute('/_authed/env/$envSlug/agents/')({
@@ -14,6 +14,7 @@ function AgentsPage() {
   const { envSlug } = Route.useParams();
   const navigate = Route.useNavigate();
   const { data, error, isPending, refetch } = useAgents();
+  const { data: threadCount } = useThreadCount();
 
   return (
     <>
@@ -25,6 +26,7 @@ function AgentsPage() {
           ) : (
             <AgentsTable
               agents={data ?? []}
+              threadCount={threadCount}
               isLoading={isPending}
               getAgentHref={({ slug }) =>
                 pathCreator.agent({ envSlug, functionSlug: slug })

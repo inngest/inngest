@@ -1,44 +1,50 @@
-import type { ThreadSummary } from '@inngest/components/Agents/types';
-import { useQuery } from '@tanstack/react-query';
-
 import {
-  threadsSql,
+  devServerThreadsScope,
   threadToolCallsSql,
-  type ThreadsRow,
+  threadTotalsSql,
+  threadsSql,
+  toThreadSummaries,
+  toThreadTotals,
+  type ThreadFilters,
+  type ThreadSort,
   type ThreadToolsRow,
-} from '@inngest/components/Agents/sql';
+  type ThreadTotals,
+  type ThreadTotalsRow,
+  type ThreadsRow,
+} from '@inngest/components/Agents/threadsQuery';
+import type { ThreadSummary } from '@inngest/components/Agents/types';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 
 import { queryInsights } from './insights';
 
-export function useThreads() {
+export function useThreads(filters: ThreadFilters, sort: ThreadSort) {
   return useQuery({
-    queryKey: ['agents', 'threads'],
-    queryFn: async (): Promise<ThreadSummary[]> => {
-      const [rows, tools] = await Promise.all([
-        queryInsights<ThreadsRow>(threadsSql()),
-        queryInsights<ThreadToolsRow>(threadToolCallsSql()),
+    queryKey: ['agents', 'threads', filters, sort],
+    queryFn: async (): Promise<{
+      threads: ThreadSummary[];
+      totals: ThreadTotals;
+    }> => {
+      const now = Date.now();
+      const scope = devServerThreadsScope;
+      const [rows, totals] = await Promise.all([
+        queryInsights<ThreadsRow>(threadsSql(scope, filters, sort, now)),
+        queryInsights<ThreadTotalsRow>(threadTotalsSql(scope, filters, now)),
       ]);
-      const toolCalls = new Map(
-        tools.map((t) => [t.thread, Number(t.tool_calls)]),
-      );
-      return rows.map((row) => ({
-        thread: row.thread,
-        status:
-          Number(row.open_runs) > 0
-            ? 'Running'
-            : row.last_status === 'Failed'
-            ? 'Failed'
-            : 'Completed',
-        app: row.app,
-        leadAgent: row.lead_agent,
-        runs: Number(row.runs),
-        failedRuns: Number(row.failed_runs),
-        toolCalls: toolCalls.get(row.thread) ?? 0,
-        runMs: Number(row.run_ms ?? 0),
-        startedAt: row.first_queued_at,
-        lastActivityAt: row.last_activity_at,
-      }));
+      const tools =
+        rows.length > 0
+          ? await queryInsights<ThreadToolsRow>(
+              threadToolCallsSql(
+                scope,
+                rows.map((row) => row.thread),
+              ),
+            )
+          : [];
+      return {
+        threads: toThreadSummaries(rows, tools),
+        totals: toThreadTotals(totals[0]),
+      };
     },
+    placeholderData: keepPreviousData,
     refetchInterval: 2000,
     retry: false,
   });

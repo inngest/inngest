@@ -1,7 +1,9 @@
 import { buildThread } from '@inngest/components/Agents/buildThread';
 import {
   cloudScope,
+  threadRunLimit,
   threadRunsSql,
+  threadStepLimit,
   threadStepsSql,
 } from '@inngest/components/Agents/sql';
 import type {
@@ -25,7 +27,13 @@ export function useThread(key: string) {
         queryInsights<ThreadRunRow>(threadRunsSql(key, cloudScope)),
         queryInsights<ThreadStepRow>(threadStepsSql(key, cloudScope)),
       ]);
-      return runs.length > 0 ? buildThread(key, runs, steps) : null;
+      if (runs.length === 0) return null;
+      return {
+        ...buildThread(key, runs, steps),
+        truncated:
+          runs.length >= threadRunLimit ||
+          steps.length >= threadStepLimit(cloudScope),
+      };
     },
     refetchInterval: (query) =>
       query.state.data?.status === 'RUNNING' ? 2000 : 5000,

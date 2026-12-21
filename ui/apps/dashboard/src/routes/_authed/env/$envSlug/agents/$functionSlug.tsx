@@ -3,7 +3,7 @@ import { ErrorCard } from '@inngest/components/Error/ErrorCard';
 import { Header } from '@inngest/components/Header/Header';
 import { ClientOnly, createFileRoute } from '@tanstack/react-router';
 
-import { useAgents } from '@/components/Agents/useAgents';
+import { useAgentTriggers, useAgents } from '@/components/Agents/useAgents';
 import { pathCreator } from '@/utils/urls';
 
 export const Route = createFileRoute(
@@ -14,6 +14,7 @@ function AgentPage() {
   const { envSlug, functionSlug } = Route.useParams();
   const { data, error, isPending, refetch } = useAgents();
   const agent = data?.find((a) => a.slug === functionSlug);
+  const { data: triggers } = useAgentTriggers(agent);
 
   return (
     <>
@@ -29,8 +30,12 @@ function AgentPage() {
             <ErrorCard error={error} reset={() => refetch()} />
           ) : isPending ? null : agent ? (
             <AgentConfiguration
-              agent={agent}
+              agent={{ ...agent, triggers: triggers ?? [] }}
               functionHref={pathCreator.function({ envSlug, functionSlug })}
+              threadsHref={pathCreator.threads({
+                envSlug,
+                agent: functionSlug,
+              })}
             />
           ) : (
             <div className="text-muted p-6 text-sm">Agent not found.</div>

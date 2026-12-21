@@ -2,6 +2,7 @@ import {
   agentStatsSql,
   agentStepsSql,
   cloudScope,
+  threadCountSql,
   type AgentStatsRow,
   type AgentStepsRow,
 } from '@inngest/components/Agents/sql';
@@ -14,7 +15,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { useInngestAPIFetch } from '@/queries/useInngestAPIFetch';
 import { useQueryInsights } from './insights';
-import { fetchRestAgents } from './restAgents';
+import { fetchRestAgents, fetchRouteTriggers } from './restAgents';
 
 const emptyStats: AgentStats = {
   threads: 0,
@@ -63,6 +64,41 @@ export function useAgents() {
       }));
     },
     refetchInterval: 10000,
+    retry: false,
+  });
+}
+
+// Top-level threads in the environment. An agent's own count includes threads
+// it only helped on, so the per-agent counts do not add up to this.
+export function useThreadCount() {
+  const envID = useEnvironment().id;
+  const queryInsights = useQueryInsights();
+
+  return useQuery({
+    queryKey: ['agents', 'thread-count', envID],
+    queryFn: async (): Promise<number> => {
+      const rows = await queryInsights<{ threads: number }>(
+        threadCountSql(cloudScope),
+      );
+      return Number(rows[0]?.threads ?? 0);
+    },
+    refetchInterval: 10000,
+    retry: false,
+  });
+}
+
+// What starts an agent is on its route function, which the agents list does
+// not return, so the agent page looks it up in the agent's app.
+export function useAgentTriggers(agent: AgentSummary | undefined) {
+  const env = useEnvironment();
+  const apiFetch = useInngestAPIFetch(env.slug);
+
+  return useQuery({
+    queryKey: ['agents', 'triggers', env.id, agent?.slug],
+    queryFn: ({ signal }) =>
+      agent ? fetchRouteTriggers(apiFetch, agent, signal) : [],
+    enabled: Boolean(agent),
+    staleTime: 60_000,
     retry: false,
   });
 }

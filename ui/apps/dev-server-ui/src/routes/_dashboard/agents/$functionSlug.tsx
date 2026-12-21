@@ -31,6 +31,7 @@ function AgentPage() {
             <AgentConfiguration
               agent={agent}
               functionHref={pathCreator.function({ functionSlug })}
+              threadsHref={pathCreator.threads({ agent: functionSlug })}
             />
           ) : (
             <div className="text-muted p-6 text-sm">Agent not found.</div>

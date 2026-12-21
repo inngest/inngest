@@ -64,16 +64,27 @@ export function StatCard({
   label,
   value,
   detail,
+  action,
   tone = 'default',
 }: {
   label: string;
   value: React.ReactNode;
   detail?: React.ReactNode;
+  action?: { label: string; onClick: () => void };
   tone?: 'default' | 'error';
 }) {
   return (
-    <div className="bg-canvasBase border-subtle flex flex-col gap-1 rounded-md border px-5 py-4">
+    <div className="bg-canvasBase border-subtle relative flex flex-col gap-1 rounded-md border px-5 py-4">
       <span className="text-basis text-sm">{label}</span>
+      {action && (
+        <button
+          type="button"
+          onClick={action.onClick}
+          className="text-link absolute right-5 top-1/2 -translate-y-1/2 text-sm hover:underline"
+        >
+          {action.label}
+        </button>
+      )}
       <span className="flex items-baseline gap-2">
         <span className={cn('text-2xl', tone === 'error' ? 'text-error' : 'text-basis')}>
           {value}
