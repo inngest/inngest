@@ -983,6 +983,11 @@ type QueueGroup struct {
 	applyNotifyMu sync.Mutex
 	applyNotifyCh chan struct{}
 
+	// persistCommitMu coalesces concurrent FlushWAL + PersistCommit calls across
+	// waitApplied and FlushPendingUpToContext waiters onto one single-flight sync.
+	persistCommitMu     sync.Mutex
+	persistCommitFlight *qGroupPersistFlight
+
 	// Group-level catchup snapshot state.
 	snap qGroupSnapState
 
@@ -3806,6 +3811,75 @@ func (g *QueueGroup) hasCommittedBeyondLastStaged(committed uint64) bool {
 	return beyond
 }
 
+type qGroupPersistFlight struct {
+	done chan struct{}
+	err  error
+}
+
+// persistCommitCoalesced runs FlushWAL (when needed) and PersistCommit for at
+// least minLSN (advancing through the latest CommittedLSN) under a single-flight
+// leader per QueueGroup so concurrent waitApplied and FlushPendingUpToContext
+// callers share one wal.ckpt fsync instead of serializing on wal.PersistCommittedLSN.
+func (g *QueueGroup) persistCommitCoalesced(ctx context.Context, minLSN uint64) error {
+	for {
+		if g.rt.PersistedCommittedLSN() >= minLSN {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return contextCauseOrErr(ctx)
+		}
+
+		g.persistCommitMu.Lock()
+		if g.rt.PersistedCommittedLSN() >= minLSN {
+			g.persistCommitMu.Unlock()
+			return nil
+		}
+		flight := g.persistCommitFlight
+		if flight != nil {
+			g.persistCommitMu.Unlock()
+			select {
+			case <-flight.done:
+				if flight.err != nil && g.rt.PersistedCommittedLSN() < minLSN {
+					return flight.err
+				}
+				continue
+			case <-ctx.Done():
+				return contextCauseOrErr(ctx)
+			}
+		}
+		flight = &qGroupPersistFlight{done: make(chan struct{})}
+		g.persistCommitFlight = flight
+		g.persistCommitMu.Unlock()
+
+		var err error
+		func() {
+			defer func() {
+				g.persistCommitMu.Lock()
+				if g.persistCommitFlight == flight {
+					g.persistCommitFlight = nil
+				}
+				g.persistCommitMu.Unlock()
+				flight.err = err
+				close(flight.done)
+			}()
+
+			target := max(minLSN, g.rt.CommittedLSN())
+			if g.wal != nil && g.rt.DurableLSN() < target {
+				if ferr := g.rt.FlushWAL(); ferr != nil {
+					err = ferr
+					return
+				}
+			}
+			// Re-read CommittedLSN after FlushWAL so commits that arrived during
+			// WAL flush are persisted in the same wal.ckpt sync.
+			target = max(target, g.rt.CommittedLSN())
+			err = g.rt.PersistCommit(target)
+		}()
+
+		return err
+	}
+}
+
 func (g *QueueGroup) waitApplied(ctx context.Context, st shard.Staged) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -3827,14 +3901,8 @@ func (g *QueueGroup) waitApplied(ctx context.Context, st shard.Staged) error {
 			return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, contextCauseOrErr(ctx))
 		}
 
-		persistedBefore := g.rt.PersistedCommittedLSN()
-		if persistedBefore < st.ID.LSN {
-			if g.wal != nil && g.rt.DurableLSN() < st.ID.LSN {
-				if err := g.rt.FlushWAL(); err != nil {
-					return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapQueueGroupErr(err))
-				}
-			}
-			if err := g.rt.PersistCommit(st.ID.LSN); err != nil {
+		if g.rt.PersistedCommittedLSN() < st.ID.LSN {
+			if err := g.persistCommitCoalesced(ctx, st.ID.LSN); err != nil {
 				return fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, mapQueueGroupErr(err))
 			}
 		}
@@ -5228,12 +5296,7 @@ func (g *QueueGroup) FlushPendingUpToContext(ctx context.Context, targetLSN uint
 		}
 
 		if g.rt.PersistedCommittedLSN() < needTarget {
-			if g.wal != nil && g.rt.DurableLSN() < needTarget {
-				if err := g.rt.FlushWAL(); err != nil {
-					return mapQueueGroupErr(err)
-				}
-			}
-			if err := g.rt.PersistCommit(needTarget); err != nil {
+			if err := g.persistCommitCoalesced(ctx, needTarget); err != nil {
 				return mapQueueGroupErr(err)
 			}
 		}

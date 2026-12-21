@@ -3789,3 +3789,78 @@ func TestNodeDormantQueueGroupScrubWakeup(t *testing.T) {
 	require.True(t, qg.ColdHalted(), "coarse dormant scrub wakeup must detect corruption on idle shard")
 	require.Zero(t, node.queueMaintVisitedShards.Load(), "dormant scrub must not inflate dirty maint visited counter")
 }
+
+func TestQueueGroupPersistCommitCoalescesConcurrentWaiters(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	clk := newOffsetWallClock()
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 2, 0, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = mp.Close() })
+
+	g, ps := openIsolationGroup(t, 7821, 1, clk, mp, 1)
+	partID := ps[0]
+	ptr := makeTestPtr(252, 1)
+	payload := bytes.Repeat([]byte{'p'}, 128)
+
+	// Stage and commit 32 deferred enqueues without forcing per-item PersistCommit yet.
+	const n = 32
+	for i := range n {
+		_, err := g.Enqueue(ctx, partID, 1, makeTestEnqueueReq(
+			ptr, fmt.Sprintf("coalesce-item-%02d", i), clk.NowMS()+int64(i), payload,
+		))
+		require.NoError(t, err)
+	}
+	committed := g.rt.CommittedLSN()
+	require.GreaterOrEqual(t, committed, uint64(n))
+
+	// Fan out 32 concurrent persistCommitCoalesced callers targeting ascending
+	// LSNs up to committed and verify all complete cleanly and reach committed.
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	start := make(chan struct{})
+	for i := range n {
+		target := committed - uint64(n-1-i)
+		wg.Add(1)
+		go func(lsn uint64) {
+			defer wg.Done()
+			<-start
+			errs <- g.persistCommitCoalesced(ctx, lsn)
+		}(target)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.GreaterOrEqual(t, g.rt.PersistedCommittedLSN(), committed)
+
+	// Verify context cancellation unblocks a waiter waiting on an in-flight leader
+	// without disturbing the leader's flight.
+	g.persistCommitMu.Lock()
+	blocker := &qGroupPersistFlight{done: make(chan struct{})}
+	g.persistCommitFlight = blocker
+	g.persistCommitMu.Unlock()
+
+	waitCtx, waitCancel := context.WithCancel(ctx)
+	waitErr := make(chan error, 1)
+	go func() {
+		waitErr <- g.persistCommitCoalesced(waitCtx, committed+1)
+	}()
+	waitCancel()
+	select {
+	case err := <-waitErr:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled waiter did not unblock from persistCommitCoalesced")
+	}
+
+	g.persistCommitMu.Lock()
+	if g.persistCommitFlight == blocker {
+		g.persistCommitFlight = nil
+	}
+	g.persistCommitMu.Unlock()
+	close(blocker.done)
+}
