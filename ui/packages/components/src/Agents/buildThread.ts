@@ -305,11 +305,15 @@ export type TimelineBlock = {
   label: string;
   kind: 'agent' | 'model' | 'tool';
   tone: 'default' | 'retried' | 'failed' | 'running';
-  // Row the block sits on. A row can be shared by tool calls that ran at the
-  // same time, each taking one of `lanes` slices of its height.
+  // Row the block sits on: one per agent thread. A thread's block is the line
+  // its turns hang on. Tool calls are drawn inside their turn, and those that
+  // ran at the same time each take one of `lanes` slices of its height.
   depth: number;
   lane?: number;
   lanes?: number;
+  // For a turn, the share of the packed width its model call took: the part
+  // of the bar that has no tool calls drawn over it.
+  head?: number;
   // Fractions of the packed width.
   left: number;
   width: number;
@@ -466,85 +470,99 @@ export function layoutTimeline(
     return x;
   };
 
-  // Each agent gets a band of three rows: itself, its turns, and the tool
-  // calls of those turns. The chart only grows taller when an agent starts
-  // another, whose band goes beneath; tool calls that ran side by side share
-  // the one tool row.
-  const BAND = 3;
-  const bands: Array<Array<[number, number]>> = [];
+  // One row per agent thread, however many times it was woken: its turns are
+  // bars along the row with their tool calls inside them. A thread started by
+  // another goes on the first row beneath its starter that is free for the
+  // whole time it was alive, so rows are reused wherever threads do not overlap.
+  const end = (piece: Piece) => Math.max(piece.endedAt, piece.startedAt + 1);
+  const groups = new Map<string, ThreadRun[]>();
+  for (const run of thread.runs) {
+    if ((pieces.get(run.id) ?? []).length === 0) continue;
+    const id = run.nested ? run.threadKey : '';
+    groups.set(id, [...(groups.get(id) ?? []), run]);
+  }
+
+  const rows: Array<Array<[number, number]>> = [];
   const place = (left: number, right: number, from: number): number => {
-    for (let band = from; ; band++) {
-      const taken = (bands[band] ??= []);
+    for (let row = from; ; row++) {
+      const taken = (rows[row] ??= []);
       if (taken.every(([l, r]) => right <= l + 1e-6 || left >= r - 1e-6)) {
         taken.push([left, right]);
-        return band;
+        return row;
       }
     }
   };
-  const end = (piece: Piece) => Math.max(piece.endedAt, piece.startedAt + 1);
 
   const blocks: TimelineBlock[] = [];
-  const placed = new Map<string, number>();
-  for (const run of thread.runs) {
-    const own = pieces.get(run.id) ?? [];
-    if (own.length === 0) continue;
-    const left = position(Math.min(...own.map((p) => p.startedAt)));
-    const right = Math.max(position(Math.max(...own.map(end))), left + 0.004);
-    const parent = run.parentRunId ? placed.get(run.parentRunId) : undefined;
-    const band = place(left, right, parent === undefined ? 0 : parent + 1);
-    placed.set(run.id, band);
+  const rowOf = new Map<string, number>();
+  for (const [id, runs] of groups) {
+    const all = runs.flatMap((run) => pieces.get(run.id) ?? []);
+    const first = runs[0] as ThreadRun;
+    const left = position(Math.min(...all.map((p) => p.startedAt)));
+    const right = Math.max(position(Math.max(...all.map(end))), left + 0.004);
+    const parent = first.parentRunId ? rowOf.get(first.parentRunId) : undefined;
+    const row = place(left, right, parent === undefined ? 0 : parent + 1);
+    for (const run of runs) rowOf.set(run.id, row);
     blocks.push({
-      id: run.key,
-      key: run.key,
-      label: run.agent,
+      id: `thread:${id}`,
+      key: first.key,
+      label: first.agent,
       kind: 'agent',
-      tone: tone(run.status),
-      depth: band * BAND,
+      tone: runs.some((run) => run.status === 'RUNNING')
+        ? 'running'
+        : tone((runs[runs.length - 1] as ThreadRun).status),
+      depth: row,
       left,
       width: right - left,
-      durationMs: own.reduce((total, p) => total + (p.endedAt - p.startedAt), 0),
+      durationMs: all.reduce((total, p) => total + (p.endedAt - p.startedAt), 0),
     });
 
-    // Tool calls of one turn that overlap are sliced into the row's height.
-    const slices = new Map<number, Array<[number, number]>>();
-    const sliceOf = new Map<Piece, number>();
-    for (const piece of own) {
-      if (piece.kind !== 'tool' || piece.turn === undefined) continue;
-      const taken = slices.get(piece.turn) ?? [];
-      const l = position(piece.startedAt);
-      const r = Math.max(position(end(piece)), l + 0.004);
-      const free = taken.findIndex(([, until]) => l >= until - 1e-6);
-      const slice = free === -1 ? taken.length : free;
-      taken[slice] = [l, r];
-      slices.set(piece.turn, taken);
-      sliceOf.set(piece, slice);
-    }
+    for (const run of runs) {
+      const own = pieces.get(run.id) ?? [];
+      // Tool calls of one turn that overlap are sliced into the bar's height.
+      const slices = new Map<number, Array<[number, number]>>();
+      const sliceOf = new Map<Piece, number>();
+      for (const piece of own) {
+        if (piece.kind !== 'tool' || piece.turn === undefined) continue;
+        const taken = slices.get(piece.turn) ?? [];
+        const l = position(piece.startedAt);
+        const r = Math.max(position(end(piece)), l + 0.004);
+        const free = taken.findIndex(([, until]) => l >= until - 1e-6);
+        const slice = free === -1 ? taken.length : free;
+        taken[slice] = [l, r];
+        slices.set(piece.turn, taken);
+        sliceOf.set(piece, slice);
+      }
 
-    own.forEach((piece, index) => {
-      const l = position(piece.startedAt);
-      // A turn runs from its model call to the end of the tools it called.
-      const until =
-        piece.kind === 'model' && piece.turn !== undefined
+      const firstTurn = Math.min(...own.flatMap((p) => (p.turn === undefined ? [] : [p.turn])));
+      own.forEach((piece, index) => {
+        const l = position(piece.startedAt);
+        const turn = piece.kind === 'model' && piece.turn !== undefined;
+        // A turn runs from its model call to the end of the tools it called.
+        const until = turn
           ? Math.max(...own.filter((p) => p.turn === piece.turn).map(end))
           : end(piece);
-      const r = Math.max(position(until), l + 0.004);
-      const tool = piece.kind === 'tool';
-      blocks.push({
-        id: piece.live ? `${piece.key}:live` : `${piece.key}:${index}`,
-        key: piece.key,
-        label: piece.label,
-        kind: piece.kind,
-        tone: piece.tone,
-        depth: band * BAND + (tool ? 2 : 1),
-        lane: tool ? sliceOf.get(piece) : undefined,
-        lanes: tool && piece.turn !== undefined ? slices.get(piece.turn)?.length : undefined,
-        left: l,
-        width: r - l,
-        durationMs: until - piece.startedAt,
-        live: piece.live,
+        const r = Math.max(position(until), l + 0.004);
+        const tool = piece.kind === 'tool';
+        blocks.push({
+          id: piece.live ? `${piece.key}:live` : `${piece.key}:${index}`,
+          key: piece.key,
+          // The first turn of a run carries the agent's name; the rest count on.
+          label: !turn ? piece.label : piece.turn === firstTurn ? run.agent : `${piece.turn}`,
+          kind: piece.kind,
+          tone: piece.tone,
+          depth: row,
+          lane: tool ? sliceOf.get(piece) ?? 0 : undefined,
+          lanes: tool ? slices.get(piece.turn ?? -1)?.length ?? 1 : undefined,
+          head: turn ? Math.max(position(end(piece)) - l, 0.004) : undefined,
+          left: l,
+          width: r - l,
+          durationMs: until - piece.startedAt,
+          live: piece.live,
+        });
       });
-    });
+    }
   }
 
-  return { blocks, rows: bands.length * BAND, workMs };
+  return { blocks, rows: rows.length, workMs };
 }
