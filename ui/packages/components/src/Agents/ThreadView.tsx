@@ -836,6 +836,40 @@ export function ThreadView({ thread: whole, getRunHref, scope, onScopeChange }: 
             </button>
           </div>
         )}
+        {scoped && onScopeChange && (
+          <nav
+            aria-label="Thread scope"
+            className="border-subtle bg-canvasSubtle flex items-center gap-1 rounded-md border px-3 py-2 text-sm"
+          >
+            <span className="text-muted mr-2 text-xs">Viewing</span>
+            {scopePath(whole, scope).map((step, index, steps) => {
+              const last = index === steps.length - 1;
+              return (
+                <span key={step.scope ?? ''} className="flex min-w-0 items-center gap-1">
+                  {index > 0 && <RiArrowRightSLine className="text-muted h-4 w-4 shrink-0" />}
+                  {last ? (
+                    <span className="text-basis truncate font-mono">{step.label}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onScopeChange(step.scope)}
+                      className="text-link truncate font-mono hover:underline"
+                    >
+                      {step.label}
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => onScopeChange(undefined)}
+              className="border-muted bg-canvasBase text-basis hover:bg-canvasMuted ml-auto shrink-0 rounded border px-2.5 py-0.5 text-xs"
+            >
+              Back to whole thread
+            </button>
+          </nav>
+        )}
         {thread.truncated && (
           <p className="border-subtle text-muted rounded-md border px-4 py-2.5 text-sm">
             This thread is too long to load in full, so only its earliest runs and steps are shown.
