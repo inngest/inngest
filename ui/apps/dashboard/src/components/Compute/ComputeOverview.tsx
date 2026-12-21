@@ -119,11 +119,6 @@ function OverviewContent({
         title="Start manually"
         guideHref="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=cloud-compute-overview#1-create-an-app"
       />
-      {!hosted.length && (
-        <p className="text-subtle text-sm">
-          After you deploy, you’ll find your app in Apps.
-        </p>
-      )}
     </div>
   );
 
