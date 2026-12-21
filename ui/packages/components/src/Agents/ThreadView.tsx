@@ -364,6 +364,24 @@ function visibleTurns(run: ThreadRun, filters: Filters): ThreadTurn[] {
   });
 }
 
+// The messages and turns of a run that the filters leave in, in order.
+function visibleItems(run: ThreadRun, filters: Filters): Array<ThreadMessage | ThreadTurn> {
+  const narrowed = Boolean(filters.tool || filters.status || filters.search);
+  const turns = visibleTurns(run, filters);
+  const messages = run.items.filter(
+    (item): item is ThreadMessage =>
+      item.kind === 'message' &&
+      (!narrowed ||
+        Boolean(
+          filters.search && !filters.tool && !filters.status && matches(item.text, filters.search)
+        ))
+  );
+  return [...messages, ...turns].sort(
+    (a, b) =>
+      (a.kind === 'message' ? a.at : a.startedAt) - (b.kind === 'message' ? b.at : b.startedAt)
+  );
+}
+
 function RunCard({
   run,
   thread,
@@ -379,21 +397,7 @@ function RunCard({
   collapsed: boolean;
   onToggle: () => void;
 } & Selection) {
-  const narrowed = Boolean(filters.tool || filters.status || filters.search);
-  const turns = visibleTurns(run, filters);
-  const messages = run.items.filter(
-    (item): item is ThreadMessage =>
-      item.kind === 'message' &&
-      (!narrowed ||
-        Boolean(
-          filters.search && !filters.tool && !filters.status && matches(item.text, filters.search)
-        ))
-  );
-  const items = [...messages, ...turns].sort(
-    (a, b) =>
-      (a.kind === 'message' ? a.at : a.startedAt) - (b.kind === 'message' ? b.at : b.startedAt)
-  );
-  if (narrowed && items.length === 0) return null;
+  const items = visibleItems(run, filters);
   const first = run.items.find((item): item is ThreadMessage => item.kind === 'message');
 
   return (
@@ -509,7 +513,9 @@ function RunCard({
               <Working />
             </div>
           )}
-          {run.error && <p className="text-error whitespace-pre-wrap pb-5 text-sm">{run.error}</p>}
+          {run.error && !turnsOf(run).some((turn) => turn.error === run.error) && (
+            <p className="text-error whitespace-pre-wrap pb-5 text-sm">{run.error}</p>
+          )}
         </div>
       )}
     </PanelCard>
@@ -518,7 +524,51 @@ function RunCard({
 
 /* Details */
 
+// One line of pretty-printed JSON, coloured with the editor theme's tokens.
+const jsonToken =
+  /("(?:[^"\\]|\\.)*")(\s*:)?|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|(true|false|null)|([{}[\],])/g;
+
+function JsonLine({ line }: { line: string }) {
+  const parts: React.ReactNode[] = [];
+  let at = 0;
+  for (const match of line.matchAll(jsonToken)) {
+    const start = match.index ?? 0;
+    if (start > at) parts.push(line.slice(at, start));
+    const [, text, colon, number, keyword, bracket] = match;
+    if (text !== undefined) {
+      parts.push(
+        <span key={start} className={colon ? 'text-codeStringKeyJson' : 'text-codeStringValueJson'}>
+          {text}
+        </span>
+      );
+      if (colon) parts.push(colon);
+    } else if (number !== undefined) {
+      parts.push(
+        <span key={start} className="text-codeNumberJson">
+          {number}
+        </span>
+      );
+    } else if (keyword !== undefined) {
+      parts.push(
+        <span key={start} className="text-codeKeywordJson">
+          {keyword}
+        </span>
+      );
+    } else {
+      parts.push(
+        <span key={start} className="text-codeDelimiterBracketJson">
+          {bracket}
+        </span>
+      );
+    }
+    at = start + match[0].length;
+  }
+  if (at < line.length) parts.push(line.slice(at));
+  return <>{parts}</>;
+}
+
 function Code({ value, wrap }: { value: unknown; wrap: boolean }) {
+  const json = typeof value !== 'string';
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '';
   const lines = text.split('\n');
   return (
@@ -534,7 +584,7 @@ function Code({ value, wrap }: { value: unknown; wrap: boolean }) {
               wrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'
             )}
           >
-            {line}
+            {json ? <JsonLine line={line} /> : line}
           </span>
         </div>
       ))}
@@ -561,7 +611,7 @@ function Details({
     if (item.error) tabs.push({ id: 'Error', value: item.error });
     tabs.push({ id: 'Input', value: item.input });
   } else if (item.kind === 'turn') {
-    tabs.push({ id: 'Output', value: item.raw });
+    tabs.push({ id: item.error ? 'Error' : 'Output', value: item.raw });
   } else if (item.kind === 'message') {
     tabs.push({ id: 'Event', value: item.raw });
   } else if (item.error) {
@@ -730,11 +780,24 @@ export function ThreadView({ thread, getRunHref }: Props) {
     document.getElementById(key)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   };
 
+  // What the failure banner points at: the failed turn, else the failed run.
+  const failedRun =
+    thread.status === 'FAILED'
+      ? [...thread.runs].reverse().find((run) => run.status === 'FAILED')
+      : undefined;
+  const failedTurn = failedRun && turnsOf(failedRun).find((turn) => turn.error);
+  const failure = failedTurn?.error
+    ? { key: failedTurn.key, error: failedTurn.error }
+    : failedRun?.error
+    ? { key: failedRun.key, error: failedRun.error }
+    : undefined;
+
   const topRuns = thread.runs.filter(
     (run) =>
       !run.parentRunId &&
       (!filters.run || run.id === filters.run) &&
-      (!filters.agent || run.agent === filters.agent)
+      (!filters.agent || run.agent === filters.agent) &&
+      (!(filters.tool || filters.status || filters.search) || visibleItems(run, filters).length > 0)
   );
   const calls = thread.runs.flatMap((run) => turnsOf(run).flatMap((turn) => turn.toolCalls));
   const filtered = Object.values(filters).some(Boolean);
@@ -755,11 +818,35 @@ export function ThreadView({ thread, getRunHref }: Props) {
             <Field label="Run time">
               <span className="font-mono">{duration(thread.runMs)}</span>
             </Field>
+            <Field label="Working time">
+              <span className="font-mono">
+                {duration(
+                  thread.runs
+                    .filter((run) => !run.parentRunId)
+                    .reduce((total, run) => total + runWorkMs(run), 0)
+                )}
+              </span>
+            </Field>
             <Field label="Started">
               <Time value={new Date(thread.startedAt)} format="relative" />
             </Field>
           </div>
         </div>
+        {failure && (
+          <div className="border-error bg-error/20 flex items-start justify-between gap-4 rounded-md border px-4 py-3">
+            <div className="flex min-w-0 flex-col gap-1">
+              <span className="text-error text-sm">This thread failed</span>
+              <span className="text-basis line-clamp-3 break-words text-sm">{failure.error}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onSelectFromTimeline(failure.key)}
+              className="border-muted bg-canvasBase text-basis hover:bg-canvasSubtle shrink-0 rounded border px-2.5 py-1 text-sm"
+            >
+              View error
+            </button>
+          </div>
+        )}
         {thread.truncated && (
           <p className="border-subtle text-muted rounded-md border px-4 py-2.5 text-sm">
             This thread is too long to load in full, so only its earliest runs and steps are shown.
