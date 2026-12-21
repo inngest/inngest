@@ -1,13 +1,19 @@
 import { useOrganization } from '@clerk/tanstack-react-start';
 import { useComputeAccessState } from '@/components/Apps/useComputeAccess';
-import { staticSlugs } from '@/utils/environments';
+import { EnvironmentType, type Environment } from '@/utils/environments';
 
-export function useComputeOverviewAccess(envSlug?: string) {
+// Compute shows in every environment but branches: an app deployed to a
+// branch environment cannot use secrets, because branches do not get their
+// parent environment's secrets.
+export function useComputeOverviewAccess(
+  env?: Pick<Environment, 'type' | 'hasParent'>,
+) {
   const { organization, isLoaded } = useOrganization();
-  const production = envSlug === staticSlugs.production;
+  const enabled =
+    !!env && !env.hasParent && env.type !== EnvironmentType.BranchParent;
   const { compute, isPending } = useComputeAccessState(
-    production,
+    enabled,
     organization?.publicMetadata.accountID,
   );
-  return { compute, isPending: production && (!isLoaded || isPending) };
+  return { compute, isPending: enabled && (!isLoaded || isPending) };
 }

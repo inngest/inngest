@@ -9,6 +9,7 @@ import {
 import { afterEach, expect, it, vi } from 'vitest';
 import type { PropsWithChildren } from 'react';
 import { ComputeOverview } from './ComputeOverview';
+import { EnvironmentType } from '@/utils/environments';
 import { useComputeOverviewAccess } from './useComputeOverviewAccess';
 
 const { track, query } = vi.hoisted(() => ({ track: vi.fn(), query: vi.fn() }));
@@ -34,24 +35,29 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-it('limits discovery to enrolled Production accounts and waits for verification status', () => {
+it('limits discovery to enrolled accounts outside branch environments and waits for verification status', () => {
+  const production = { type: EnvironmentType.Production, hasParent: false };
+  const staging = { type: EnvironmentType.Test, hasParent: false };
+  const branch = { type: EnvironmentType.BranchChild, hasParent: true };
   const account = { id: 'acct', computeVerification: { status: 'VERIFIED' } };
   query.mockReturnValue([{ fetching: true, data: { account } }]);
   const { result, rerender } = renderHook(
-    (slug) => useComputeOverviewAccess(slug),
-    { initialProps: 'production' },
+    (env) => useComputeOverviewAccess(env),
+    { initialProps: production },
   );
   expect(result.current).toEqual({ compute: null, isPending: true });
   query.mockReturnValue([{ data: { account } }]);
-  rerender('production');
+  rerender(production);
   expect(result.current.compute?.status).toBe('VERIFIED');
-  rerender('staging');
+  rerender(staging);
+  expect(result.current.compute?.status).toBe('VERIFIED');
+  rerender(branch);
   expect(result.current.compute).toBeNull();
   expect(query).toHaveBeenLastCalledWith(
     expect.objectContaining({ pause: true }),
   );
   account.computeVerification.status = 'DISABLED';
-  rerender('production');
+  rerender(production);
   expect(result.current.compute).toBeNull();
 });
 

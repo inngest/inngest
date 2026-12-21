@@ -27,7 +27,7 @@ export const getNavRoute = (activeEnv: EnvType, link: string) =>
   `/env/${activeEnv.slug}/${link}` as FileRouteTypes['to'];
 
 export default function Navigation({ collapsed, activeEnv }: NavProps) {
-  const { compute } = useComputeOverviewAccess(activeEnv?.slug);
+  const { compute } = useComputeOverviewAccess(activeEnv);
   const isAIOverviewEnabled = useBooleanFlag('ai-overview-dashboard', false);
   const isLegacyScoresPageEnabled = useBooleanFlag(
     'legacy-scores-page-enabled',
