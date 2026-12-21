@@ -188,6 +188,34 @@ func EncodeEnvelope(
 	return env, nil
 }
 
+// ForEachStagedEnqueueItem invokes fn for every newly enqueued ItemKey/GroupID
+// contained in an encoded MutationEnvelope (OpEnqueue, OpEnqueueBatch, or
+// OpCommitLease child items), returning immediately with zero decode overhead
+// for all other op kinds.
+func ForEachStagedEnqueueItem(env partition.MutationEnvelope, fn func(itemKey queue.ItemKey, groupID [16]byte)) {
+	if len(env.Payload) < 6 || env.Payload[0] != walBatchVersion {
+		return
+	}
+	firstKind := OpKind(env.Payload[5])
+	if firstKind != OpEnqueue && firstKind != OpEnqueueBatch && firstKind != OpCommitLease {
+		return
+	}
+	ops, err := DecodeEnvelopeOps(env)
+	if err != nil {
+		return
+	}
+	for i := range ops {
+		switch ops[i].Kind {
+		case OpEnqueue:
+			fn(ops[i].ItemKey, ops[i].GroupID)
+		case OpEnqueueBatch, OpCommitLease:
+			for j := range ops[i].Items {
+				fn(ops[i].Items[j].ItemKey, ops[i].Items[j].GroupID)
+			}
+		}
+	}
+}
+
 // EncodeWALRecord wraps env into a wal.Record of type wal.RecPartitionBatch.
 func EncodeWALRecord(shardID uint32, term uint64, env partition.MutationEnvelope) (wal.Record, error) {
 	return wal.NewPartitionBatchRecord(shardID, term, env)

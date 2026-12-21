@@ -644,42 +644,51 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 		if coldCnt == 0 || !p.cold.HasItem(qid, itemKey) {
 			return locatedItem{}, false, nil
 		}
-		ci, ok, err := p.lookupColdByItemKey(ctx, qid, itemKey)
-		if err != nil || !ok {
-			return locatedItem{}, false, err
-		}
-		if p.tracker.isItemTombstonedForPointer(ptr, ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq) {
-			return locatedItem{}, false, nil
-		}
-		body, err := func() (itemBody, error) {
-			lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
-			if rerr != nil {
-				return itemBody{}, rerr
+		for attempt := 0; attempt < 2; attempt++ {
+			ci, ok, err := p.lookupColdByItemKey(ctx, qid, itemKey)
+			if err != nil || !ok {
+				return locatedItem{}, false, err
 			}
-			defer lease.Release()
-			return decodeItemBody(lease.Payload(0))
-		}()
-		if err != nil {
-			return locatedItem{}, false, err
+			if p.tracker.isItemTombstonedForPointer(ptr, ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq) {
+				return locatedItem{}, false, nil
+			}
+			body, err := func() (itemBody, error) {
+				lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
+				if rerr != nil {
+					return itemBody{}, rerr
+				}
+				defer lease.Release()
+				return decodeItemBody(lease.Payload(0))
+			}()
+			if err != nil {
+				if isTransientSegmentNotFound(err) {
+					if attempt == 0 {
+						continue
+					}
+					return locatedItem{}, false, nil
+				}
+				return locatedItem{}, false, err
+			}
+			if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
+				p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
+				return locatedItem{}, false, nil
+			}
+			return locatedItem{
+				pointer:             ptr,
+				itemKey:             ci.ItemKey,
+				groupID:             body.GroupID,
+				atMS:                ci.AtMS,
+				enqueueSeq:          ci.EnqueueSeq,
+				flags:               body.Flags,
+				attempt:             body.Attempt,
+				scavengeCount:       body.ScavengeCount,
+				provisionalExpiries: body.ProvisionalExpiries,
+				body:                body,
+				provisional:         p.prov.IsReserved(ci.ItemKey),
+				isCold:              true,
+			}, true, nil
 		}
-		if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
-			p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
-			return locatedItem{}, false, nil
-		}
-		return locatedItem{
-			pointer:             ptr,
-			itemKey:             ci.ItemKey,
-			groupID:             body.GroupID,
-			atMS:                ci.AtMS,
-			enqueueSeq:          ci.EnqueueSeq,
-			flags:               body.Flags,
-			attempt:             body.Attempt,
-			scavengeCount:       body.ScavengeCount,
-			provisionalExpiries: body.ProvisionalExpiries,
-			body:                body,
-			provisional:         p.prov.IsReserved(ci.ItemKey),
-			isCold:              true,
-		}, true, nil
+		return locatedItem{}, false, nil
 	}
 
 	if hintPtr != nil && *hintPtr != (queue.PointerKey{}) {
@@ -755,45 +764,53 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 	}
 
 	for _, cand := range coldCands {
-		ci, ok, err := p.lookupColdByItemKey(ctx, cand.qid, itemKey)
-		if err != nil {
-			return locatedItem{}, false, err
-		}
-		if !ok {
-			continue
-		}
-		if p.tracker.isItemTombstonedForPointer(cand.ptr, ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(cand.ptr, ci.EnqueueSeq) {
-			continue
-		}
-		body, err := func() (itemBody, error) {
-			lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(cand.ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
-			if rerr != nil {
-				return itemBody{}, rerr
+		for attempt := 0; attempt < 2; attempt++ {
+			ci, ok, err := p.lookupColdByItemKey(ctx, cand.qid, itemKey)
+			if err != nil {
+				return locatedItem{}, false, err
 			}
-			defer lease.Release()
-			return decodeItemBody(lease.Payload(0))
-		}()
-		if err != nil {
-			return locatedItem{}, false, err
+			if !ok {
+				break
+			}
+			if p.tracker.isItemTombstonedForPointer(cand.ptr, ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(cand.ptr, ci.EnqueueSeq) {
+				break
+			}
+			body, err := func() (itemBody, error) {
+				lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(cand.ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
+				if rerr != nil {
+					return itemBody{}, rerr
+				}
+				defer lease.Release()
+				return decodeItemBody(lease.Payload(0))
+			}()
+			if err != nil {
+				if isTransientSegmentNotFound(err) {
+					if attempt == 0 {
+						continue
+					}
+					break
+				}
+				return locatedItem{}, false, err
+			}
+			if !isFinalizeItem(body.Flags, cand.ptr, body.GroupID, ci.ItemKey) &&
+				p.tracker.isCanceled(ci.ItemKey, body.GroupID, cand.ptr.Scope.L4, ci.EnqueueSeq) {
+				break
+			}
+			return locatedItem{
+				pointer:             cand.ptr,
+				itemKey:             ci.ItemKey,
+				groupID:             body.GroupID,
+				atMS:                ci.AtMS,
+				enqueueSeq:          ci.EnqueueSeq,
+				flags:               body.Flags,
+				attempt:             body.Attempt,
+				scavengeCount:       body.ScavengeCount,
+				provisionalExpiries: body.ProvisionalExpiries,
+				body:                body,
+				provisional:         p.prov.IsReserved(ci.ItemKey),
+				isCold:              true,
+			}, true, nil
 		}
-		if !isFinalizeItem(body.Flags, cand.ptr, body.GroupID, ci.ItemKey) &&
-			p.tracker.isCanceled(ci.ItemKey, body.GroupID, cand.ptr.Scope.L4, ci.EnqueueSeq) {
-			continue
-		}
-		return locatedItem{
-			pointer:             cand.ptr,
-			itemKey:             ci.ItemKey,
-			groupID:             body.GroupID,
-			atMS:                ci.AtMS,
-			enqueueSeq:          ci.EnqueueSeq,
-			flags:               body.Flags,
-			attempt:             body.Attempt,
-			scavengeCount:       body.ScavengeCount,
-			provisionalExpiries: body.ProvisionalExpiries,
-			body:                body,
-			provisional:         p.prov.IsReserved(ci.ItemKey),
-			isCold:              true,
-		}, true, nil
 	}
 
 	return locatedItem{}, false, nil
@@ -887,6 +904,32 @@ func (p *Partition) applyUnclaimLocked(
 	if err := op.Token.ValidateForPartition(p.partID, p.ownershipEpoch); err != nil {
 		return err
 	}
+	cur, ok := p.inProg.Validate(op.ItemKey, op.Token)
+	if !ok {
+		return queue.ErrInvalidLease
+	}
+
+	droppedByCancel := !isFinalizeItem(cur.Flags, cur.Pointer, cur.GroupID, cur.ItemKey) &&
+		(p.tracker.isCanceled(cur.ItemKey, cur.GroupID, cur.Pointer.Scope.L4, cur.EnqueueSeq) ||
+			p.tracker.isPointerCanceledAt(cur.Pointer, cur.EnqueueSeq))
+	targetAtMS := cur.AtMS
+	if op.AtMS > 0 {
+		targetAtMS = op.AtMS
+	}
+	isRecoveryPhantom := cur.SkipGroupRemove && p.tracker.isFutureRecoveryTombstoned(cur.ItemKey, cur.EnqueueSeq, uint64(opSeq))
+	inPlaceCold := cur.IsCold && !op.HasCarriedPayload && !cur.BodyDirty && targetAtMS == cur.AtMS
+	coldRewrite := !droppedByCancel && cur.IsCold && !isRecoveryPhantom && !inPlaceCold
+
+	if droppedByCancel && cur.IsCold {
+		p.tracker.addColdAckTombstone(cur.ItemKey, cur.EnqueueSeq, uint64(opSeq))
+	}
+	if coldRewrite {
+		if err := p.cold.DeleteItemWithWALSeq(ctx, cur.QueueID, cur.AtMS, cur.ItemKey, cur.EnqueueSeq, walSeq); err != nil {
+			return err
+		}
+		p.coldMutateGen.Add(1)
+	}
+
 	entry, ok := p.inProg.RemoveIfToken(op.ItemKey, op.Token)
 	if !ok {
 		return queue.ErrInvalidLease
@@ -903,9 +946,7 @@ func (p *Partition) applyUnclaimLocked(
 	srcStripe.mu.Unlock()
 
 	// Drop if canceled while leased (finalize jobs F are immune).
-	if !isFinalizeItem(entry.Flags, entry.Pointer, entry.GroupID, entry.ItemKey) &&
-		(p.tracker.isCanceled(entry.ItemKey, entry.GroupID, entry.Pointer.Scope.L4, entry.EnqueueSeq) ||
-			p.tracker.isPointerCanceledAt(entry.Pointer, entry.EnqueueSeq)) {
+	if droppedByCancel {
 		if entry.HotHandle != 0 {
 			p.arena.Free(entry.HotHandle)
 		}
@@ -927,12 +968,7 @@ func (p *Partition) applyUnclaimLocked(
 		return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 	}
 
-	targetAtMS := entry.AtMS
-	if op.AtMS > 0 {
-		targetAtMS = op.AtMS
-	}
-
-	if entry.SkipGroupRemove && p.tracker.isFutureRecoveryTombstoned(entry.ItemKey, entry.EnqueueSeq, uint64(opSeq)) {
+	if isRecoveryPhantom {
 		if entry.HotHandle != 0 {
 			p.arena.Free(entry.HotHandle)
 		}
@@ -940,7 +976,7 @@ func (p *Partition) applyUnclaimLocked(
 	}
 
 	// Case 1: Cold item unclaimed in-place (same AtMS, no carried rewrite, clean body).
-	if entry.IsCold && !op.HasCarriedPayload && !entry.BodyDirty && targetAtMS == entry.AtMS {
+	if inPlaceCold {
 		dstStripe := &p.stripes[entry.Pointer.StripeIndex()]
 		dstStripe.mu.Lock()
 		h, d, _, _, err := p.getOrCreatePointerLocked(dstStripe, entry.Pointer, false)
@@ -965,10 +1001,8 @@ func (p *Partition) applyUnclaimLocked(
 	}
 
 	// Case 2: Cold item unclaimed with AtMS override using carried WAL body.
+	// The old cold copy was already deleted before releasing inProg above.
 	if entry.IsCold {
-		if err := p.cold.DeleteItemWithWALSeq(ctx, entry.QueueID, entry.AtMS, entry.ItemKey, entry.EnqueueSeq, walSeq); err != nil {
-			return err
-		}
 		dstQID, err := p.insertExistingItemLocked(ctx, opSeq, walSeq, entry.Pointer, entry.ItemKey, entry.GroupID,
 			targetAtMS, entry.EnqueueSeq, entry.Flags, entry.Attempt, entry.ScavengeCount, entry.ProvisionalExpiries,
 			itemBody{
@@ -1212,6 +1246,9 @@ func (p *Partition) applyMutateItemByIDLocked(
 			if op.MutateUnleasedOnly {
 				return queue.ErrItemLeased
 			}
+			if entry.IsCold {
+				p.tracker.addColdAckTombstone(entry.ItemKey, entry.EnqueueSeq, uint64(opSeq))
+			}
 			removed, ok := p.inProg.Remove(op.ItemKey)
 			if !ok {
 				return queue.ErrNotFound
@@ -1287,12 +1324,15 @@ func (p *Partition) applyMutateItemByIDLocked(
 						coldHeadSeq = 0
 					}
 					_ = st.store.SetColdState(h, newCold, coldMin, coldHeadSeq)
+					p.tracker.addColdAckTombstone(op.ItemKey, op.EnqueueSeq, uint64(opSeq))
+					if _, removedProv := p.prov.Delete(op.ItemKey); removedProv && d.ProvisionalCount() > 0 {
+						_, _ = st.store.SubProvisional(h, 1)
+					}
 					p.tracker.removeGroupItem(packedQID, op.GroupID)
 					p.recordPointerReadyNotificationLocked(st, h, d, op.Pointer, notifications)
 					p.maybeReleaseEmptyPointerLocked(st, h, d)
 					st.mu.Unlock()
 
-					p.tracker.addColdAckTombstone(op.ItemKey, op.EnqueueSeq, uint64(opSeq))
 					if err := p.persistColdAckTombstone(ctx, op.ItemKey, op.EnqueueSeq, uint64(opSeq), walSeq); err != nil {
 						return err
 					}
@@ -1358,6 +1398,13 @@ func (p *Partition) applyMutateItemByIDLocked(
 		}
 
 		// Reschedule InProg item out of lease back into queued state at op.AtMS.
+		isRecoveryPhantom := entry.SkipGroupRemove && p.tracker.isFutureRecoveryTombstoned(entry.ItemKey, entry.EnqueueSeq, uint64(opSeq))
+		if entry.IsCold && !isRecoveryPhantom {
+			if err := p.cold.DeleteItemWithWALSeq(ctx, entry.QueueID, entry.AtMS, entry.ItemKey, entry.EnqueueSeq, walSeq); err != nil {
+				return err
+			}
+			p.coldMutateGen.Add(1)
+		}
 		removed, ok := p.inProg.Remove(op.ItemKey)
 		if !ok {
 			return queue.ErrNotFound
@@ -1394,7 +1441,7 @@ func (p *Partition) applyMutateItemByIDLocked(
 				return derr
 			}
 		}
-		if removed.SkipGroupRemove && p.tracker.isFutureRecoveryTombstoned(removed.ItemKey, removed.EnqueueSeq, uint64(opSeq)) {
+		if isRecoveryPhantom {
 			if removed.HotHandle != 0 {
 				p.arena.Free(removed.HotHandle)
 			}
@@ -1402,11 +1449,6 @@ func (p *Partition) applyMutateItemByIDLocked(
 		}
 		if removed.HotHandle != 0 {
 			p.arena.Free(removed.HotHandle)
-		}
-		if removed.IsCold {
-			if err := p.cold.DeleteItemWithWALSeq(ctx, removed.QueueID, removed.AtMS, removed.ItemKey, removed.EnqueueSeq, walSeq); err != nil {
-				return err
-			}
 		}
 		newAttempt := removed.Attempt
 		if op.MutateResetAttempt {
@@ -1489,21 +1531,33 @@ func (p *Partition) applyMutateItemByIDLocked(
 		!p.tracker.isItemTombstonedForPointer(op.Pointer, op.ItemKey, op.EnqueueSeq) &&
 		!p.tracker.isPointerCanceledAt(op.Pointer, op.EnqueueSeq) &&
 		!p.tracker.isCanceled(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq) {
-		coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
-		if !hasCold {
-			coldMin = desc.EmptyWatermarkMS
-		}
-		newCold := d.ColdCount() - 1
-		if newCold == 0 {
-			coldMin = desc.EmptyWatermarkMS
-			coldHeadSeq = 0
-		}
-		_ = st.store.SetColdState(h, newCold, coldMin, coldHeadSeq)
 		st.mu.Unlock()
 
 		if err := p.cold.DeleteItemWithWALSeq(ctx, qid, op.OldAtMS, op.ItemKey, op.EnqueueSeq, walSeq); err != nil {
 			return err
 		}
+
+		st.mu.Lock()
+		p.coldMutateGen.Add(1)
+		if _, removedProv := p.prov.Delete(op.ItemKey); removedProv {
+			if h2, d2, ok := st.store.LookupByPointer(op.Pointer); ok && d2.ProvisionalCount() > 0 {
+				_, _ = st.store.SubProvisional(h2, 1)
+			}
+		}
+		if h2, d2, ok := st.store.LookupByPointer(op.Pointer); ok && d2.ColdCount() > 0 {
+			coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h2)
+			if !hasCold {
+				coldMin = desc.EmptyWatermarkMS
+			}
+			newCold := d2.ColdCount() - 1
+			if newCold == 0 {
+				coldMin = desc.EmptyWatermarkMS
+				coldHeadSeq = 0
+			}
+			_ = st.store.SetColdState(h2, newCold, coldMin, coldHeadSeq)
+		}
+		st.mu.Unlock()
+
 		newAtMS := op.OldAtMS
 		if op.MutateHasAtMS {
 			newAtMS = op.AtMS

@@ -720,10 +720,10 @@ func (n *Node) runQueueGroupMaintTick(ctx context.Context, ms *mountedShard) {
 	hadErr := false
 	qg.EvictExpiredMigrationSessions()
 
-	flushedSST, err := qg.FlushColdPendingSST(shardCtx)
+	flushedSST, err := qg.FlushColdPendingSSTIfNeeded(shardCtx)
 	if err != nil && !isIgnorableQueueLoopErr(err) {
 		hadErr = true
-		n.log().Warn("cluster: queue v2 FlushColdPendingSST failed",
+		n.log().Warn("cluster: queue v2 FlushColdPendingSSTIfNeeded failed",
 			"node_id", n.cfg.NodeID,
 			"shard_id", ms.shardID,
 			"err", err,
@@ -739,22 +739,6 @@ func (n *Node) runQueueGroupMaintTick(ctx context.Context, ms *mountedShard) {
 		)
 	}
 	gcProgress := gcSt.SealedByAge > 0 || gcSt.RecycledSegments > 0 || gcSt.RelocatedSegments > 0
-	if _, err := qg.Checkpoint(shardCtx); err != nil && !isIgnorableQueueLoopErr(err) {
-		hadErr = true
-		n.log().Warn("cluster: queue v2 Checkpoint failed",
-			"node_id", n.cfg.NodeID,
-			"shard_id", ms.shardID,
-			"err", err,
-		)
-	}
-	if err := qg.ReclaimWALContext(shardCtx); err != nil && !isIgnorableQueueLoopErr(err) {
-		hadErr = true
-		n.log().Warn("cluster: queue v2 ReclaimWAL failed",
-			"node_id", n.cfg.NodeID,
-			"shard_id", ms.shardID,
-			"err", err,
-		)
-	}
 	if qg.UnhealthyError() == nil && (hadErr || flushedSST || gcProgress || qg.HasMaintenanceWork()) {
 		n.queueMaintDirty.MarkDirty(ms.shardID)
 	}
@@ -3402,35 +3386,54 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 					v2Req.Park = pb.park
 					res, err = ms.queueGroup.ConfirmLeaseBatch(ctx, partID, epoch, v2Req)
 				} else if err == nil {
-					res.Results = make([]stqueue.ConfirmLeaseItemResult, len(v2Items))
-					anyCommitted := false
+					type partOutcome struct {
+						res stqueue.ConfirmLeaseBatchResp
+						err error
+					}
+					outcomes := make([]partOutcome, len(order))
+					var wg sync.WaitGroup
+					wg.Add(len(order))
 					for bi, pid := range order {
 						pb := byPart[pid]
-						subRes, subErr := ms.queueGroup.ConfirmLeaseBatch(ctx, pb.partID, pb.epoch, stqueue.ConfirmLeaseBatchReq{
-							Items: pb.items,
-							Park:  pb.park,
-						})
-						if subErr != nil {
-							mappedSubErr := n.mapQueueGroupRPCErr(req.Header.ShardID, pb.partID, pb.epoch, subErr)
-							if !anyCommitted {
-								partID, epoch = pb.partID, pb.epoch
-								err = subErr
-								res = stqueue.ConfirmLeaseBatchResp{}
-								break
-							}
-							// Preserve already-committed results from earlier partitions
-							// and mark remaining partitions' items with mappedSubErr.
-							for _, remPID := range order[bi:] {
-								for _, origIdx := range byPart[remPID].indices {
-									res.Results[origIdx] = stqueue.ConfirmLeaseItemResult{Err: mappedSubErr}
-								}
-							}
+						go func(idx int, b *partBatch) {
+							defer wg.Done()
+							subRes, subErr := ms.queueGroup.ConfirmLeaseBatch(ctx, b.partID, b.epoch, stqueue.ConfirmLeaseBatchReq{
+								Items: b.items,
+								Park:  b.park,
+							})
+							outcomes[idx] = partOutcome{res: subRes, err: subErr}
+						}(bi, pb)
+					}
+					wg.Wait()
+
+					anyCommitted := false
+					for bi := range outcomes {
+						if outcomes[bi].err == nil {
+							anyCommitted = true
 							break
 						}
-						anyCommitted = true
-						for j, origIdx := range pb.indices {
-							if j < len(subRes.Results) {
-								res.Results[origIdx] = subRes.Results[j]
+					}
+					if !anyCommitted {
+						pb0 := byPart[order[0]]
+						partID, epoch = pb0.partID, pb0.epoch
+						err = outcomes[0].err
+						res = stqueue.ConfirmLeaseBatchResp{}
+					} else {
+						res.Results = make([]stqueue.ConfirmLeaseItemResult, len(v2Items))
+						for bi, pid := range order {
+							pb := byPart[pid]
+							if outcomes[bi].err != nil {
+								mappedSubErr := n.mapQueueGroupRPCErr(req.Header.ShardID, pb.partID, pb.epoch, outcomes[bi].err)
+								for _, origIdx := range pb.indices {
+									res.Results[origIdx] = stqueue.ConfirmLeaseItemResult{Err: mappedSubErr}
+								}
+								continue
+							}
+							subRes := outcomes[bi].res
+							for j, origIdx := range pb.indices {
+								if j < len(subRes.Results) {
+									res.Results[origIdx] = subRes.Results[j]
+								}
 							}
 						}
 					}
@@ -3556,32 +3559,51 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 					v2Req.Items = pb.items
 					res, err = ms.queueGroup.AckLeaseBatch(ctx, partID, epoch, v2Req)
 				} else {
-					res.Results = make([]stqueue.AckLeaseItemResult, len(v2Items))
-					anyCommitted := false
+					type partOutcome struct {
+						res stqueue.AckLeaseBatchResp
+						err error
+					}
+					outcomes := make([]partOutcome, len(order))
+					var wg sync.WaitGroup
+					wg.Add(len(order))
 					for bi, pid := range order {
 						pb := byPart[pid]
-						subRes, subErr := ms.queueGroup.AckLeaseBatch(ctx, pb.partID, pb.epoch, stqueue.AckLeaseBatchReq{Items: pb.items})
-						if subErr != nil {
-							mappedSubErr := n.mapQueueGroupRPCErr(req.Header.ShardID, pb.partID, pb.epoch, subErr)
-							if !anyCommitted {
-								partID, epoch = pb.partID, pb.epoch
-								err = subErr
-								res = stqueue.AckLeaseBatchResp{}
-								break
-							}
-							// Preserve already-committed results from earlier partitions
-							// and mark remaining partitions' items with mappedSubErr.
-							for _, remPID := range order[bi:] {
-								for _, origIdx := range byPart[remPID].indices {
-									res.Results[origIdx] = stqueue.AckLeaseItemResult{Err: mappedSubErr}
-								}
-							}
+						go func(idx int, b *partBatch) {
+							defer wg.Done()
+							subRes, subErr := ms.queueGroup.AckLeaseBatch(ctx, b.partID, b.epoch, stqueue.AckLeaseBatchReq{Items: b.items})
+							outcomes[idx] = partOutcome{res: subRes, err: subErr}
+						}(bi, pb)
+					}
+					wg.Wait()
+
+					anyCommitted := false
+					for bi := range outcomes {
+						if outcomes[bi].err == nil {
+							anyCommitted = true
 							break
 						}
-						anyCommitted = true
-						for j, origIdx := range pb.indices {
-							if j < len(subRes.Results) {
-								res.Results[origIdx] = subRes.Results[j]
+					}
+					if !anyCommitted {
+						pb0 := byPart[order[0]]
+						partID, epoch = pb0.partID, pb0.epoch
+						err = outcomes[0].err
+						res = stqueue.AckLeaseBatchResp{}
+					} else {
+						res.Results = make([]stqueue.AckLeaseItemResult, len(v2Items))
+						for bi, pid := range order {
+							pb := byPart[pid]
+							if outcomes[bi].err != nil {
+								mappedSubErr := n.mapQueueGroupRPCErr(req.Header.ShardID, pb.partID, pb.epoch, outcomes[bi].err)
+								for _, origIdx := range pb.indices {
+									res.Results[origIdx] = stqueue.AckLeaseItemResult{Err: mappedSubErr}
+								}
+								continue
+							}
+							subRes := outcomes[bi].res
+							for j, origIdx := range pb.indices {
+								if j < len(subRes.Results) {
+									res.Results[origIdx] = subRes.Results[j]
+								}
 							}
 						}
 					}

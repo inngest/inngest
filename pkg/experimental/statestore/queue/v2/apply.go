@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -349,6 +350,15 @@ func (p *Partition) ApplyEnvelope(ctx context.Context, env partition.MutationEnv
 	return err
 }
 
+func hasMutateItemByID(ops []WALOp) bool {
+	for i := range ops {
+		if ops[i].Kind == OpMutateItemByID {
+			return true
+		}
+	}
+	return false
+}
+
 // submitPrimaryOps allocates PartitionSeqs, encodes a MutationEnvelope, invokes
 // OnEnvelope strictly off all lockrank mutexes in strict FirstSeq order (when
 // configured), and applies committed envelopes contiguously.
@@ -359,7 +369,7 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 
 	// Fast path when no external replication hook and no deferred apply:
 	// sequence and apply under a single commitMu hold.
-	if p.cfg.OnEnvelope == nil && !p.cfg.DeferEngineApply {
+	if p.cfg.OnEnvelope == nil && p.cfg.OnStageEnvelope == nil && !p.cfg.DeferEngineApply {
 		var notifications []readyNotification
 		p.commitMu.Lock()
 		if p.closed {
@@ -401,18 +411,63 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 		return out, err
 	}
 
-	// Ordered staging path: stageOrderMu guarantees strict FirstSeq delivery
-	// order to OnEnvelope while keeping all lockrank mutexes released during
-	// OnEnvelope so synchronous follower replication cannot trigger same-rank
-	// lockrank violations. Guard unlock with defer so a panic in OnEnvelope
-	// never leaves stageOrderMu permanently held.
-	p.stageOrderMu.Lock()
+	// Ordered staging path: stageLocker guarantees strict FirstSeq delivery
+	// order to OnStageEnvelope/OnEnvelope while keeping all lower lockrank
+	// mutexes released during WAL staging and replication. Guard unlock with
+	// defer so a panic never leaves stageLocker permanently held.
+	var stageLocker sync.Locker = &p.stageOrderMu
+	if p.cfg.StageLocker != nil {
+		stageLocker = p.cfg.StageLocker
+	}
+	stageLocker.Lock()
 	stageLocked := true
 	defer func() {
 		if stageLocked {
-			p.stageOrderMu.Unlock()
+			stageLocker.Unlock()
 		}
 	}()
+
+	if p.cfg.BeforeStage != nil {
+		if err := p.cfg.BeforeStage(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	// OpMutateItemByID captures live coordinates (OldAtMS, EnqueueSeq, Pointer)
+	// during prevalidation, so it acts as a non-pipelined barrier: drain any
+	// earlier in-flight pendingQueue entries before prevalidation and hold
+	// stageLocker across Phase 2 finish(ctx) so no concurrent write can mutate
+	// or claim the target while this envelope is in flight.
+	nonPipelined := !p.cfg.DeferEngineApply && hasMutateItemByID(ops)
+	if nonPipelined {
+		for {
+			p.commitMu.Lock()
+			if p.closed {
+				p.commitMu.Unlock()
+				return nil, queue.ErrClosed
+			}
+			if p.Role() != RolePrimary {
+				p.commitMu.Unlock()
+				return nil, ErrNotPrimary
+			}
+			var waitCh chan struct{}
+			for _, prev := range p.pendingQueue {
+				if !prev.aborted && !prev.applied {
+					waitCh = prev.done
+					break
+				}
+			}
+			p.commitMu.Unlock()
+			if waitCh == nil {
+				break
+			}
+			select {
+			case <-waitCh:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
 
 	p.commitMu.Lock()
 	if p.closed {
@@ -455,9 +510,133 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 		done:    make(chan struct{}),
 	}
 	p.pendingQueue = append(p.pendingQueue, q)
+	onStage := p.cfg.OnStageEnvelope
 	onEnv := p.cfg.OnEnvelope
 	deferApply := p.cfg.DeferEngineApply
 	p.commitMu.Unlock()
+
+	if onStage != nil {
+		finish, externallyApplied, stageErr := onStage(ctx, env)
+		if stageErr != nil {
+			var notifications []readyNotification
+			preStage := errors.Is(stageErr, ErrPreStageAbort)
+			var preErr PreStageAbortError
+			if errors.As(stageErr, &preErr) && preErr.Err != nil {
+				stageErr = preErr.Err
+			}
+			p.commitMu.Lock()
+			if !q.applied {
+				q.aborted = true
+				q.err = stageErr
+				q.closeDoneLocked()
+				if preStage && len(p.pendingQueue) > 0 && p.pendingQueue[len(p.pendingQueue)-1] == q {
+					p.pendingQueue = p.pendingQueue[:len(p.pendingQueue)-1]
+					floor := max(p.appliedSeq, p.committedSeq, firstSeq-1)
+					for _, rem := range p.pendingQueue {
+						if !rem.aborted && rem.lastSeq > floor {
+							floor = rem.lastSeq
+						}
+					}
+					p.stagedSeq = floor
+					p.seq.Reset(floor)
+				}
+			}
+			if !externallyApplied {
+				p.drainCommittedHeadsLocked(context.WithoutCancel(ctx), &notifications)
+			}
+			p.commitMu.Unlock()
+			stageLocked = false
+			stageLocker.Unlock()
+			p.dispatchReadyNotifications(notifications)
+			return nil, stageErr
+		}
+
+		// Phase 1 succeeded: release stageLocker before Phase 2 (WAL flush,
+		// replication RTT, and coalesced apply wait) so concurrent writes pipeline,
+		// unless this envelope requires a non-pipelined barrier (OpMutateItemByID).
+		if !nonPipelined {
+			stageLocked = false
+			stageLocker.Unlock()
+		}
+
+		if finish != nil {
+			finishReturned := false
+			defer func() {
+				if !finishReturned {
+					var notifications []readyNotification
+					p.commitMu.Lock()
+					if !q.applied {
+						q.aborted = true
+						if q.err == nil {
+							q.err = queue.ErrMutationOutcomeUnknown
+						}
+						q.closeDoneLocked()
+					}
+					if !externallyApplied {
+						p.drainCommittedHeadsLocked(context.WithoutCancel(ctx), &notifications)
+					}
+					p.commitMu.Unlock()
+					p.dispatchReadyNotifications(notifications)
+				}
+			}()
+			rerr := finish(ctx)
+			finishReturned = true
+			if rerr != nil {
+				var notifications []readyNotification
+				p.commitMu.Lock()
+				if !q.applied {
+					q.aborted = true
+					q.err = rerr
+					q.closeDoneLocked()
+				}
+				if !externallyApplied {
+					p.drainCommittedHeadsLocked(context.WithoutCancel(ctx), &notifications)
+				}
+				p.commitMu.Unlock()
+				p.dispatchReadyNotifications(notifications)
+				return nil, rerr
+			}
+		}
+
+		if deferApply {
+			return &applyOutcome{firstSeq: firstSeq}, nil
+		}
+
+		if externallyApplied {
+			p.commitMu.Lock()
+			applied := q.applied
+			outcome := q.outcome
+			qerr := q.err
+			p.commitMu.Unlock()
+			if !applied {
+				if qerr != nil {
+					return nil, qerr
+				}
+				return nil, fmt.Errorf("%w: primary envelope outcome not applied", queue.ErrMutationOutcomeUnknown)
+			}
+			return outcome, qerr
+		}
+
+		var notifications []readyNotification
+		p.commitMu.Lock()
+		if p.closed && !q.applied {
+			p.commitMu.Unlock()
+			return nil, queue.ErrClosed
+		}
+		if !q.applied {
+			q.committed = true
+			p.drainCommittedHeadsLocked(context.WithoutCancel(ctx), &notifications)
+		}
+		p.commitMu.Unlock()
+		p.dispatchReadyNotifications(notifications)
+
+		select {
+		case <-q.done:
+			return q.outcome, q.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 
 	if onEnv != nil {
 		if rerr := onEnv(env); rerr != nil {
@@ -474,7 +653,7 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 				q.closeDoneLocked()
 				if preStage && len(p.pendingQueue) > 0 && p.pendingQueue[len(p.pendingQueue)-1] == q {
 					p.pendingQueue = p.pendingQueue[:len(p.pendingQueue)-1]
-					floor := max(p.appliedSeq, p.committedSeq)
+					floor := max(p.appliedSeq, p.committedSeq, firstSeq-1)
 					for _, rem := range p.pendingQueue {
 						if !rem.aborted && rem.lastSeq > floor {
 							floor = rem.lastSeq
@@ -487,7 +666,7 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 			p.drainCommittedHeadsLocked(context.WithoutCancel(ctx), &notifications)
 			p.commitMu.Unlock()
 			stageLocked = false
-			p.stageOrderMu.Unlock()
+			stageLocker.Unlock()
 			p.dispatchReadyNotifications(notifications)
 			return nil, rerr
 		}
@@ -509,7 +688,7 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 	}
 	p.commitMu.Unlock()
 	stageLocked = false
-	p.stageOrderMu.Unlock()
+	stageLocker.Unlock()
 
 	p.dispatchReadyNotifications(notifications)
 
@@ -1914,6 +2093,11 @@ func (p *Partition) applyClaimLocked(
 		Token:          localTok,
 	}
 
+	var provTok uint64
+	if op.Kind == OpConfirmLease && op.HasToken {
+		provTok = op.Token.Token
+	}
+
 	var qid uint64
 	var hotHandle ArenaHandle
 	isCold := false
@@ -1929,6 +2113,29 @@ func (p *Partition) applyClaimLocked(
 			return queue.LogicalLeaseToken{}, queue.ErrNotFound
 		}
 		isCold = true
+		skipGroupRemove := futureTombstoned && !inHotRemoved && op.EnqueueSeq > uint64(p.checkpointSeq)
+		p.inProg.Put(InProgEntry{
+			QueueID:             qid,
+			Pointer:             op.Pointer,
+			ItemKey:             op.ItemKey,
+			EnqueueSeq:          op.EnqueueSeq,
+			LastMutSeq:          uint64(opSeq),
+			GroupID:             op.GroupID,
+			AtMS:                op.AtMS,
+			Flags:               op.Flags,
+			Attempt:             op.Attempt,
+			ScavengeCount:       op.ScavengeCount,
+			ProvisionalExpiries: op.ProvisionalExpiries,
+			EncodedLen:          encodedLen,
+			Token:               tok,
+			ProvToken:           provTok,
+			ClaimedAtMS:         op.NowMS,
+			LeaseExpiresAtMS:    op.LeaseExpiresAtMS,
+			ClientID:            op.ClientID,
+			HotHandle:           hotHandle,
+			IsCold:              isCold,
+			SkipGroupRemove:     skipGroupRemove,
+		})
 		st.mu.Unlock()
 	} else {
 		// Deterministic park-expiry clearance across all replicas for new claims.
@@ -1950,11 +2157,6 @@ func (p *Partition) applyClaimLocked(
 
 		qid = d.QueueID()
 
-		// Clear any primary-local provisional reservation on this item.
-		if _, removedProv := p.prov.Delete(op.ItemKey); removedProv && d.ProvisionalCount() > 0 {
-			_, _ = st.store.SubProvisional(h, 1)
-		}
-
 		if hi, inHot, _ := st.store.DeleteByID(h, op.ItemKey); inHot {
 			inHotRemoved = true
 			hotHandle = ArenaHandle(hi.PayloadRef)
@@ -1971,6 +2173,9 @@ func (p *Partition) applyClaimLocked(
 			// Fail closed if ColdCount == 0 so a raced ConfirmLease/Claim for a
 			// missing item never creates a phantom lease.
 			if d.ColdCount() == 0 {
+				if _, removedProv := p.prov.Delete(op.ItemKey); removedProv && d.ProvisionalCount() > 0 {
+					_, _ = st.store.SubProvisional(h, 1)
+				}
 				st.mu.Unlock()
 				return queue.LogicalLeaseToken{}, queue.ErrNotFound
 			}
@@ -1988,39 +2193,42 @@ func (p *Partition) applyClaimLocked(
 		}
 
 		_, _ = st.store.AddInProg(h, 1)
+
+		skipGroupRemove := futureTombstoned && !inHotRemoved && op.EnqueueSeq > uint64(p.checkpointSeq)
+
+		// Publish into inProg BEFORE deleting any primary-local provisional
+		// reservation while holding st.mu (QueueStripe -> QueueInProg -> QueueProv)
+		// so a concurrent volatile ClaimBatch never observes a cold item absent
+		// from both prov and inProg.
+		p.inProg.Put(InProgEntry{
+			QueueID:             qid,
+			Pointer:             op.Pointer,
+			ItemKey:             op.ItemKey,
+			EnqueueSeq:          op.EnqueueSeq,
+			LastMutSeq:          uint64(opSeq),
+			GroupID:             op.GroupID,
+			AtMS:                op.AtMS,
+			Flags:               op.Flags,
+			Attempt:             op.Attempt,
+			ScavengeCount:       op.ScavengeCount,
+			ProvisionalExpiries: op.ProvisionalExpiries,
+			EncodedLen:          encodedLen,
+			Token:               tok,
+			ProvToken:           provTok,
+			ClaimedAtMS:         op.NowMS,
+			LeaseExpiresAtMS:    op.LeaseExpiresAtMS,
+			ClientID:            op.ClientID,
+			HotHandle:           hotHandle,
+			IsCold:              isCold,
+			SkipGroupRemove:     skipGroupRemove,
+		})
+		if _, removedProv := p.prov.Delete(op.ItemKey); removedProv && d.ProvisionalCount() > 0 {
+			_, _ = st.store.SubProvisional(h, 1)
+		}
+
 		p.recordPointerReadyNotificationLocked(st, h, d, op.Pointer, notifications)
 		st.mu.Unlock()
 	}
-
-	var provTok uint64
-	if op.Kind == OpConfirmLease && op.HasToken {
-		provTok = op.Token.Token
-	}
-
-	skipGroupRemove := futureTombstoned && !inHotRemoved && op.EnqueueSeq > uint64(p.checkpointSeq)
-
-	p.inProg.Put(InProgEntry{
-		QueueID:             qid,
-		Pointer:             op.Pointer,
-		ItemKey:             op.ItemKey,
-		EnqueueSeq:          op.EnqueueSeq,
-		LastMutSeq:          uint64(opSeq),
-		GroupID:             op.GroupID,
-		AtMS:                op.AtMS,
-		Flags:               op.Flags,
-		Attempt:             op.Attempt,
-		ScavengeCount:       op.ScavengeCount,
-		ProvisionalExpiries: op.ProvisionalExpiries,
-		EncodedLen:          encodedLen,
-		Token:               tok,
-		ProvToken:           provTok,
-		ClaimedAtMS:         op.NowMS,
-		LeaseExpiresAtMS:    op.LeaseExpiresAtMS,
-		ClientID:            op.ClientID,
-		HotHandle:           hotHandle,
-		IsCold:              isCold,
-		SkipGroupRemove:     skipGroupRemove,
-	})
 
 	if op.Kind == OpConfirmLease {
 		p.telemetry.recordInProgDelta(op.ClientID, +1)
@@ -2110,6 +2318,27 @@ func (p *Partition) applyRequeueLocked(
 		return queue.ErrInvalidArg
 	}
 
+	droppedByCancel := !isFin && (p.tracker.isCanceled(cur.ItemKey, cur.GroupID, targetPtr.Scope.L4, cur.EnqueueSeq) ||
+		p.tracker.isPointerCanceledAt(targetPtr, cur.EnqueueSeq))
+	isRecoveryPhantom := cur.SkipGroupRemove && p.tracker.isFutureRecoveryTombstoned(cur.ItemKey, cur.EnqueueSeq, uint64(opSeq))
+	inPlaceCold := cur.IsCold && !op.HasCarriedPayload && !op.ReplacePayload && !op.IsScavenge &&
+		targetPtr == cur.Pointer && op.AtMS == cur.AtMS
+	coldRewrite := !droppedByCancel && cur.IsCold && !isRecoveryPhantom && !inPlaceCold
+
+	if droppedByCancel && cur.IsCold {
+		// Record the in-memory cold tombstone before releasing inProg so a
+		// concurrent volatile ClaimBatch cannot resurrect this cold item.
+		p.tracker.addColdAckTombstone(cur.ItemKey, cur.EnqueueSeq, uint64(opSeq))
+	}
+	if coldRewrite {
+		// Delete the old cold copy while inProg still shields it from concurrent
+		// volatile ClaimBatch scans, then bump coldMutateGen.
+		if err := p.cold.DeleteItemWithWALSeq(ctx, cur.QueueID, cur.AtMS, cur.ItemKey, cur.EnqueueSeq, walSeq); err != nil {
+			return err
+		}
+		p.coldMutateGen.Add(1)
+	}
+
 	entry, ok := p.inProg.RemoveIfToken(op.ItemKey, op.Token)
 	if !ok {
 		return queue.ErrInvalidLease
@@ -2133,8 +2362,7 @@ func (p *Partition) applyRequeueLocked(
 	// If the item is canceled under its target scope (for example cross-scope
 	// Requeue into a bulk-canceled Scope.L4), drop it cleanly without leaking
 	// its Arena handle.
-	if !isFin && (p.tracker.isCanceled(entry.ItemKey, entry.GroupID, targetPtr.Scope.L4, entry.EnqueueSeq) ||
-		p.tracker.isPointerCanceledAt(targetPtr, entry.EnqueueSeq)) {
+	if droppedByCancel {
 		if entry.HotHandle != 0 {
 			p.arena.Free(entry.HotHandle)
 		}
@@ -2177,7 +2405,7 @@ func (p *Partition) applyRequeueLocked(
 	// tombstone is already durable in Pebble, skip re-materializing it into hot
 	// or cold storage so ColdCount, coldstore, and groupPtrs remain exact until
 	// the future tombstone replays.
-	if entry.SkipGroupRemove && p.tracker.isFutureRecoveryTombstoned(entry.ItemKey, entry.EnqueueSeq, uint64(opSeq)) {
+	if isRecoveryPhantom {
 		if entry.HotHandle != 0 {
 			p.arena.Free(entry.HotHandle)
 		}
@@ -2189,8 +2417,7 @@ func (p *Partition) applyRequeueLocked(
 
 	// Case 1: Cold item requeued in-place (same pointer, same AtMS, no rewrite).
 	// Zero coldstore writes, zero coldlog reads, zero exact-index probes.
-	if entry.IsCold && !op.HasCarriedPayload && !op.ReplacePayload && !op.IsScavenge &&
-		targetPtr == entry.Pointer && op.AtMS == entry.AtMS {
+	if inPlaceCold {
 		dstStripe := &p.stripes[targetPtr.StripeIndex()]
 		dstStripe.mu.Lock()
 		h, d, _, _, err := p.getOrCreatePointerLocked(dstStripe, targetPtr, false)
@@ -2215,10 +2442,8 @@ func (p *Partition) applyRequeueLocked(
 	}
 
 	// Case 2: Cold item rewritten using carried payload from WALOp.
+	// The old cold copy was already deleted before releasing inProg above.
 	if entry.IsCold {
-		if err := p.cold.DeleteItemWithWALSeq(ctx, entry.QueueID, entry.AtMS, entry.ItemKey, entry.EnqueueSeq, walSeq); err != nil {
-			return err
-		}
 		dstQID, err := p.insertExistingItemLocked(ctx, opSeq, walSeq, targetPtr, entry.ItemKey, entry.GroupID,
 			op.AtMS, entry.EnqueueSeq, newFlags, newAttempt, newScav, entry.ProvisionalExpiries,
 			itemBody{
@@ -2410,6 +2635,16 @@ func (p *Partition) applyAckLeaseLocked(
 	if err := op.Token.ValidateForPartition(p.partID, p.ownershipEpoch); err != nil {
 		return err
 	}
+	cur, ok := p.inProg.Validate(op.ItemKey, op.Token)
+	if !ok {
+		return queue.ErrInvalidLease
+	}
+	// Record cold-ack tombstone BEFORE removing from inProg so a concurrent
+	// volatile ClaimBatch checking inProg.Contains then isColdAckTombstoned
+	// never resurrects an acked cold item before coldstore deletion completes.
+	if cur.EnqueueSeq > 0 {
+		p.tracker.addColdAckTombstone(cur.ItemKey, cur.EnqueueSeq, uint64(opSeq))
+	}
 	entry, ok := p.inProg.RemoveIfToken(op.ItemKey, op.Token)
 	if !ok {
 		return queue.ErrInvalidLease
@@ -2578,6 +2813,12 @@ func (p *Partition) applyCommitLeaseLocked(
 		return nil, err
 	}
 
+	// Record cold-ack tombstone BEFORE removing from inProg so a concurrent
+	// volatile ClaimBatch checking inProg.Contains then isColdAckTombstoned
+	// never resurrects an acked cold item before coldstore deletion completes.
+	if cur.EnqueueSeq > 0 {
+		p.tracker.addColdAckTombstone(cur.ItemKey, cur.EnqueueSeq, uint64(opSeq))
+	}
 	entry, ok := p.inProg.RemoveIfToken(op.ItemKey, op.Token)
 	if !ok {
 		return nil, queue.ErrInvalidLease
@@ -3212,6 +3453,9 @@ func (p *Partition) applyScavengeLocked(
 	if op.DropItem && !isFin {
 		canceled := p.tracker.isCanceled(entry.ItemKey, entry.GroupID, entry.Pointer.Scope.L4, entry.EnqueueSeq) ||
 			p.tracker.isPointerCanceledAt(entry.Pointer, entry.EnqueueSeq)
+		if entry.EnqueueSeq > 0 {
+			p.tracker.addColdAckTombstone(entry.ItemKey, entry.EnqueueSeq, uint64(opSeq))
+		}
 		if _, removed := p.inProg.RemoveIfToken(op.ItemKey, op.Token); removed {
 			p.telemetry.recordInProgDelta(entry.ClientID, -1)
 			if err := p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, entry, notifications); err != nil {

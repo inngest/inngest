@@ -804,11 +804,16 @@ func (g *QueueGroup) ConfirmLeaseBatch(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
-	if err != nil {
-		return stqueue.ConfirmLeaseBatchResp{}, err
+	if g.deferEngineApply && g.needsFlushForPartition(part.partID) {
+		for i := range req.Items {
+			if _, _, _, _, ok := part.qv2.ResolveLeaseToken(req.Items[i].ItemIDHash, req.Items[i].LeaseToken); !ok {
+				if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
+					return stqueue.ConfirmLeaseBatchResp{}, ferr
+				}
+				break
+			}
+		}
 	}
-	defer unlock()
 	return part.qv2.ConfirmLeaseBatch(ctx, req)
 }
 
@@ -826,11 +831,16 @@ func (g *QueueGroup) AckLeaseBatch(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
-	if err != nil {
-		return stqueue.AckLeaseBatchResp{}, err
+	if g.deferEngineApply && g.needsFlushForPartition(part.partID) {
+		for i := range req.Items {
+			if _, _, _, _, ok := part.qv2.ResolveLeaseToken(req.Items[i].ItemIDHash, req.Items[i].LeaseToken); !ok {
+				if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
+					return stqueue.AckLeaseBatchResp{}, ferr
+				}
+				break
+			}
+		}
 	}
-	defer unlock()
 	return part.qv2.AckLeaseBatch(ctx, req)
 }
 
@@ -848,11 +858,9 @@ func (g *QueueGroup) UnclaimAndPark(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
-	if err != nil {
+	if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
 		return err
 	}
-	defer unlock()
 	return part.qv2.UnclaimAndPark(ctx, req)
 }
 
@@ -870,11 +878,9 @@ func (g *QueueGroup) CancelPointer(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
-	if err != nil {
+	if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
 		return err
 	}
-	defer unlock()
 	return part.qv2.CancelPointer(ctx, ptr)
 }
 
@@ -892,11 +898,9 @@ func (g *QueueGroup) MutateItemByID(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
-	if err != nil {
+	if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
 		return err
 	}
-	defer unlock()
 	return part.qv2.MutateItemByID(ctx, req)
 }
 
@@ -913,11 +917,9 @@ func (g *QueueGroup) ReleaseSingleton(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
-	if err != nil {
+	if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
 		return [16]byte{}, false, err
 	}
-	defer unlock()
 	return part.qv2.ReleaseSingleton(ctx, req)
 }
 
@@ -1909,7 +1911,7 @@ func (g *QueueGroup) claimWorkLoop(
 			return 0, stqueue.ClaimWorkResp{}, stqueue.ErrClosed
 		}
 
-		if g.deferEngineApply && g.rt.AppliedLSN() < g.rt.CommittedLSN() {
+		if targetPartID.Valid() && g.deferEngineApply && g.needsFlushForPartition(targetPartID) {
 			if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
 				return 0, stqueue.ClaimWorkResp{}, ferr
 			}
@@ -1920,6 +1922,15 @@ func (g *QueueGroup) claimWorkLoop(
 		extGen := g.readyHub.ExternalGen()
 
 		ptr, prio, nextWakeMS, snapVer, ok := g.selectNextFromHub(filter, nowMS, req.LookaheadMS)
+		if !ok && !targetPartID.Valid() && g.deferEngineApply && g.rt.AppliedLSN() < g.rt.CommittedLSN() {
+			if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
+				return 0, stqueue.ClaimWorkResp{}, ferr
+			}
+			nowMS = clk.NowMS()
+			cutoffMS = claimWorkCutoffMS(nowMS, req.LookaheadMS)
+			extGen = g.readyHub.ExternalGen()
+			ptr, prio, nextWakeMS, snapVer, ok = g.selectNextFromHub(filter, nowMS, req.LookaheadMS)
+		}
 
 		var (
 			winPartID      partition.PartitionID
@@ -2676,6 +2687,22 @@ func claimWorkMinLeaseExpiry(items []stqueue.ClaimedItem, req stqueue.ClaimWorkR
 // Wire-Protocol Lease Resolution & ClaimWorkNode Helpers
 // -----------------------------------------------------------------------------
 
+func (g *QueueGroup) resolveLeaseTokenMaybeFlush(
+	ctx context.Context,
+	part *queueGroupPartition,
+	itemKey stqueue.ItemKey,
+	rawTok uint64,
+) (tok stqueue.LogicalLeaseToken, scope stqueue.ScopePath, expiresAtMS int64, isProvisional bool, ok bool, err error) {
+	tok, scope, expiresAtMS, isProvisional, ok = part.qv2.ResolveLeaseToken(itemKey, rawTok)
+	if !ok && g.deferEngineApply && g.needsFlushForPartition(part.partID) {
+		if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
+			return tok, scope, expiresAtMS, isProvisional, false, ferr
+		}
+		tok, scope, expiresAtMS, isProvisional, ok = part.qv2.ResolveLeaseToken(itemKey, rawTok)
+	}
+	return tok, scope, expiresAtMS, isProvisional, ok, nil
+}
+
 // ConfirmLeaseWire resolves rawTok (a v2 local volatile or confirmed token) on
 // partID, promotes the provisional lease to a replicated confirmed lease, and
 // returns its lease expiry and pointer scope.
@@ -2694,13 +2721,10 @@ func (g *QueueGroup) ConfirmLeaseWire(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
+	tok, scope, _, _, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, itemKey, rawTok)
 	if err != nil {
-		return 0, stqueue.ScopePath{}, err
+		return 0, scope, err
 	}
-	defer unlock()
-
-	tok, scope, _, _, ok := part.qv2.ResolveLeaseToken(itemKey, rawTok)
 	if !ok {
 		tok = stqueue.LogicalLeaseToken{
 			PartitionID:    partID,
@@ -2739,13 +2763,10 @@ func (g *QueueGroup) ExtendLeaseWire(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
+	tok, scope, _, isProv, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, itemKey, rawTok)
 	if err != nil {
-		return 0, stqueue.ScopePath{}, err
+		return 0, scope, err
 	}
-	defer unlock()
-
-	tok, scope, _, isProv, ok := part.qv2.ResolveLeaseToken(itemKey, rawTok)
 	if !ok {
 		tok = stqueue.LogicalLeaseToken{
 			PartitionID:    partID,
@@ -2794,13 +2815,10 @@ func (g *QueueGroup) AckLeaseWire(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
+	tok, scope, _, _, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, itemKey, rawTok)
 	if err != nil {
-		return stqueue.ScopePath{}, err
+		return scope, err
 	}
-	defer unlock()
-
-	tok, scope, _, _, ok := part.qv2.ResolveLeaseToken(itemKey, rawTok)
 	if !ok {
 		tok = stqueue.LogicalLeaseToken{
 			PartitionID:    partID,
@@ -2832,13 +2850,10 @@ func (g *QueueGroup) RequeueWire(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
+	tok, scope, _, _, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, req.ItemIDHash, rawTok)
 	if err != nil {
-		return stqueue.ScopePath{}, err
+		return scope, err
 	}
-	defer unlock()
-
-	tok, scope, _, _, ok := part.qv2.ResolveLeaseToken(req.ItemIDHash, rawTok)
 	if !ok {
 		tok = stqueue.LogicalLeaseToken{
 			PartitionID:    partID,
@@ -2876,13 +2891,10 @@ func (g *QueueGroup) CommitLeaseWire(
 	}
 	defer part.endWrite()
 
-	unlock, err := g.preparePrimaryQueueLocked(ctx, part)
+	tok, scope, _, _, ok, err := g.resolveLeaseTokenMaybeFlush(ctx, part, req.Ack.ItemIDHash, rawTok)
 	if err != nil {
-		return nil, stqueue.ScopePath{}, err
+		return nil, scope, err
 	}
-	defer unlock()
-
-	tok, scope, _, _, ok := part.qv2.ResolveLeaseToken(req.Ack.ItemIDHash, rawTok)
 	if !ok {
 		tok = stqueue.LogicalLeaseToken{
 			PartitionID:    partID,

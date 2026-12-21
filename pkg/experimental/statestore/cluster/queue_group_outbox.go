@@ -378,8 +378,9 @@ type outboxPartitionCtxKey struct{}
 // DeliverOutbox releases stageMu and calls WaitCommittedSinceReset before
 // committing a permanent OutboxReasonDuplicateItem rejection.
 type errWaitStagedItemKey struct {
-	lsn      uint64
-	resetGen uint64
+	lsn           uint64
+	resetGen      uint64
+	mustWaitApply bool
 }
 
 func (e errWaitStagedItemKey) Error() string {
@@ -405,11 +406,12 @@ func (g *QueueGroup) handleOutboxEnqueue(
 	// persist a deterministic Outcome without emitting a diverging OpEnqueue op.
 	if part, ok := ctx.Value(outboxPartitionCtxKey{}).(*queueGroupPartition); ok && part != nil {
 		if ent, dup := part.lookupStagedItemKey(itemKey); dup {
-			if g.rt != nil && ent.lsn > g.rt.CommittedLSN() {
-				return outbox.Outcome{}, errWaitStagedItemKey{lsn: ent.lsn, resetGen: ent.resetGen}
-			}
-			if g.rt != nil && ent.resetGen != g.rt.ResetGen() {
-				return outbox.Outcome{}, errWaitStagedItemKey{lsn: ent.lsn, resetGen: ent.resetGen}
+			if ent.mustWaitApply || (g.rt != nil && (ent.lsn > g.rt.CommittedLSN() || ent.resetGen != g.rt.ResetGen())) {
+				return outbox.Outcome{}, errWaitStagedItemKey{
+					lsn:           ent.lsn,
+					resetGen:      ent.resetGen,
+					mustWaitApply: ent.mustWaitApply,
+				}
 			}
 			return outbox.Rejected(OutboxReasonDuplicateItem), nil
 		}
@@ -509,6 +511,11 @@ func (g *QueueGroup) DeliverOutbox(
 				if werr := g.rt.WaitCommittedSinceReset(ctx, waitKey.lsn, waitKey.resetGen); werr != nil {
 					return outbox.DeliveryResult{}, mapQueueGroupErr(werr)
 				}
+				if waitKey.mustWaitApply {
+					if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
+						return outbox.DeliveryResult{}, mapQueueGroupErr(ferr)
+					}
+				}
 				part.stageMu.Lock()
 				stageHeld = true
 				continue
@@ -599,10 +606,12 @@ func (g *QueueGroup) DeliverOutbox(
 
 		for _, qop := range queueOps {
 			if qop.Kind == queuev2.OpEnqueue {
-				part.recordStagedItemKey(qop.ItemKey, qop.GroupID, st.ID.LSN, st.ResetGen)
+				part.recordStagedItemKey(qop.ItemKey, qop.GroupID, st.ID.LSN, st.ResetGen, false)
+				part.recordStagedPointerLSN(qop.Pointer, st.ID.LSN)
 			} else if qop.Kind == queuev2.OpEnqueueBatch {
 				for _, ch := range qop.Items {
-					part.recordStagedItemKey(ch.ItemKey, ch.GroupID, st.ID.LSN, st.ResetGen)
+					part.recordStagedItemKey(ch.ItemKey, ch.GroupID, st.ID.LSN, st.ResetGen, false)
+					part.recordStagedPointerLSN(ch.Pointer, st.ID.LSN)
 				}
 			}
 		}

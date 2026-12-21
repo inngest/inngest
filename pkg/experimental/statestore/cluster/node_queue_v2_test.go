@@ -3817,6 +3817,7 @@ func TestNodeQueueV2RF3PostDrainAllReplicasAndLeaderTickScaling(t *testing.T) {
 			nd := tc.nodes[nid]
 			ms := nd.mountedShardFast(sid)
 			require.NotNil(t, ms)
+			require.NoError(t, nd.reclaimShardWAL(ctx, ms.queueGroup))
 			nd.runQueueGroupMaintTick(ctx, ms)
 			vmPre := nd.QueueGroup(sid).V2MetricsSnapshot()
 			require.Greater(t, vmPre.ColdLogDiskBytes, uint64(0),
@@ -3938,7 +3939,7 @@ func TestNodeQueueV2RF3PostDrainAllReplicasAndLeaderTickScaling(t *testing.T) {
 			return true
 		})
 
-		// 5. Run normal production runQueueGroupMaintTick cycles on ALL 3 nodes
+		// 5. Run normal production reclaim + maint tick cycles on ALL 3 nodes
 		// (Primary + both Followers) after letting SealIdleAge elapse.
 		time.Sleep(30 * time.Millisecond)
 		for round := range 4 {
@@ -3949,6 +3950,7 @@ func TestNodeQueueV2RF3PostDrainAllReplicasAndLeaderTickScaling(t *testing.T) {
 				nd := tc.nodes[nid]
 				ms := nd.mountedShardFast(sid)
 				require.NotNil(t, ms)
+				require.NoError(t, nd.reclaimShardWAL(ctx, ms.queueGroup))
 				nd.runQueueGroupMaintTick(ctx, ms)
 			}
 		}
@@ -3965,7 +3967,10 @@ func TestNodeQueueV2RF3PostDrainAllReplicasAndLeaderTickScaling(t *testing.T) {
 			require.Equal(t, int64(0), vm.ArenaLiveBytes, "replica %s ArenaLiveBytes must return to 0", nid)
 			require.Equal(t, 0, qg.QueueIDPointerCacheLen(), "replica %s QueueIDPointerCacheLen must return to 0", nid)
 			require.Greater(t, vm.ColdLogRecycledTotal, uint64(0), "replica %s must have recycled coldlog segments", nid)
-			if nid != priID {
+			if nid == priID {
+				require.Greater(t, vm.ColdReadsTotal, uint64(0), "primary %s must record coldlog segment reads", nid)
+				require.Greater(t, vm.ColdReadBytesTotal, uint64(0), "primary %s must record coldlog read bytes", nid)
+			} else {
 				require.Equal(t, uint64(0), vm.FollowerColdPayloadReads, "follower %s must have 0 cold payload reads", nid)
 				require.Equal(t, uint64(0), vm.FollowerExactIndexProbes, "follower %s must have 0 exact-index probes", nid)
 			}

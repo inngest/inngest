@@ -497,6 +497,30 @@ func (g *QueueGroup) advanceStagingGen(partID partition.PartitionID, part *queue
 	}
 }
 
+// hasExpiredMigrationSessions reports whether any live-move snapshot read
+// session or staging install buffer has exceeded its idle TTL.
+func (g *QueueGroup) hasExpiredMigrationSessions() bool {
+	now := g.clock.MonoNow()
+	g.partMigMu.Lock()
+	defer g.partMigMu.Unlock()
+	for _, s := range g.partSnapReads {
+		if now-s.lastAccess >= partSnapSessionIdleTTL {
+			return true
+		}
+	}
+	for _, b := range g.partSnapInstalls {
+		if !b.inUse && now-b.lastAccess >= partSnapSessionIdleTTL {
+			return true
+		}
+	}
+	for _, c := range g.partSnapCompleted {
+		if now-c.lastAccess >= partSnapSessionIdleTTL {
+			return true
+		}
+	}
+	return false
+}
+
 // EvictExpiredMigrationSessions closes any idle live-move snapshot read
 // sessions and aborts any expired staging install buffers to release movePins
 // and staging resources promptly.

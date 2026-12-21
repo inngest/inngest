@@ -1,11 +1,13 @@
 package queuev2
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
 	"math"
+	"slices"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
@@ -2033,6 +2035,13 @@ func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
 		out = binary.BigEndian.AppendUint64(out, pc.ent.seq)
 		out = binary.BigEndian.AppendUint64(out, pc.ent.walSeq)
 	}
+
+	slices.SortFunc(snap.seenEntries, func(a, b seenRingEntry) int {
+		if c := cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[:8]), binary.BigEndian.Uint64(b.ItemKey[:8])); c != 0 {
+			return c
+		}
+		return cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[8:]), binary.BigEndian.Uint64(b.ItemKey[8:]))
+	})
 
 	out = binary.BigEndian.AppendUint32(out, snap.seenMaxSec)
 	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.seenEntries)))

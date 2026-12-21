@@ -2,9 +2,7 @@ package queuev2
 
 import (
 	"bytes"
-	"cmp"
 	"context"
-	"encoding/binary"
 	"math"
 	"slices"
 	"sort"
@@ -233,12 +231,6 @@ func (r *seenRing) Snapshot() ([]seenRingEntry, uint32) {
 		out = append(out, seenRingEntry{ItemKey: id, ExpSec: exp})
 	}
 	r.mu.RUnlock()
-	slices.SortFunc(out, func(a, b seenRingEntry) int {
-		if c := cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[:8]), binary.BigEndian.Uint64(b.ItemKey[:8])); c != 0 {
-			return c
-		}
-		return cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[8:]), binary.BigEndian.Uint64(b.ItemKey[8:]))
-	})
 	return out, cutoff
 }
 

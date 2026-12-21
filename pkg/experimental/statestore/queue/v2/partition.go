@@ -74,6 +74,23 @@ type Config struct {
 	// OnEnvelope is invoked strictly off all lockrank mutexes in strict
 	// FirstSeq order when a primary command produces a MutationEnvelope.
 	OnEnvelope func(env partition.MutationEnvelope) error
+
+	// StageLocker optionally replaces the internal stageOrderMu with a
+	// caller-provided ranked mutex so sibling staging paths share one strict
+	// PartitionSeq ordering lock without nested locks.
+	StageLocker sync.Locker
+
+	// BeforeStage is optionally invoked under StageLocker before commitMu is
+	// acquired in submitPrimaryOps (for example to sync PartitionSeq floors).
+	BeforeStage func(ctx context.Context) error
+
+	// OnStageEnvelope splits primary replication into two phases:
+	// Phase 1 runs under StageLocker (off commitMu) to stage into the WAL and
+	// enqueue into the ordered apply queue, returning a finish callback.
+	// Phase 2 runs finish(ctx) after releasing StageLocker so concurrent writes
+	// pipeline across WAL flush and replication RTTs. When externallyApplied is
+	// true, the caller's ordered apply loop drives ApplyCommittedBySeq.
+	OnStageEnvelope func(ctx context.Context, env partition.MutationEnvelope) (finish func(context.Context) error, externallyApplied bool, err error)
 }
 
 func (c *Config) normalize() error {
@@ -360,6 +377,11 @@ type Partition struct {
 	followerColdPayloadReads atomic.Uint64
 	followerExactIndexProbes atomic.Uint64
 	scavengeDropped          atomic.Int64
+
+	// coldMutateGen is incremented whenever a cold item is rewritten in place
+	// (Requeue/Unclaim/MutateItemByID) so concurrent provisional ClaimBatch scans
+	// that started before the rewrite skip stale cold candidates in Step 3a.
+	coldMutateGen atomic.Uint64
 }
 
 // Open initializes a Queue v2 Partition, restoring any persisted checkpoint
@@ -804,6 +826,10 @@ func (p *Partition) lookupColdByItemKey(ctx context.Context, queueID uint64, ite
 	return p.cold.LookupByItemKey(ctx, queueID, itemKey)
 }
 
+func isTransientSegmentNotFound(err error) bool {
+	return err != nil && errors.Is(err, coldlog.ErrSegmentNotFound) && !errors.Is(err, coldlog.ErrColdHalted)
+}
+
 func (p *Partition) readColdPayloadBatch(ctx context.Context, tenantID uint64, refs []coldlog.PayloadRef) (*coldstore.PayloadBatchLease, error) {
 	if p.Role() == RoleFollower {
 		p.followerColdPayloadReads.Add(1)
@@ -878,29 +904,38 @@ func (p *Partition) GetItemPayload(ctx context.Context, ptr queue.PointerKey, it
 	if coldCount == 0 {
 		return nil, false, nil
 	}
-	ci, ok, err := p.lookupColdByItemKey(ctx, qid, itemKey)
-	if err != nil || !ok {
-		return nil, false, err
-	}
-	if p.tracker.isItemTombstonedForPointer(ptr, ci.ItemKey, ci.EnqueueSeq) {
-		return nil, false, nil
-	}
-	body, err := func() (itemBody, error) {
-		lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
-		if rerr != nil {
-			return itemBody{}, rerr
+	for attempt := 0; attempt < 2; attempt++ {
+		ci, ok, err := p.lookupColdByItemKey(ctx, qid, itemKey)
+		if err != nil || !ok {
+			return nil, false, err
 		}
-		defer lease.Release()
-		return decodeItemBody(lease.Payload(0))
-	}()
-	if err != nil {
-		return nil, false, err
+		if p.tracker.isItemTombstonedForPointer(ptr, ci.ItemKey, ci.EnqueueSeq) {
+			return nil, false, nil
+		}
+		body, err := func() (itemBody, error) {
+			lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
+			if rerr != nil {
+				return itemBody{}, rerr
+			}
+			defer lease.Release()
+			return decodeItemBody(lease.Payload(0))
+		}()
+		if err != nil {
+			if isTransientSegmentNotFound(err) {
+				if attempt == 0 {
+					continue
+				}
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
+			p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
+			return nil, false, nil
+		}
+		return body.Payload, true, nil
 	}
-	if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
-		p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
-		return nil, false, nil
-	}
-	return body.Payload, true, nil
+	return nil, false, nil
 }
 
 func tenantIDFromL1(l1 [16]byte) uint64 {
@@ -926,23 +961,34 @@ func (p *Partition) readEntryBodyPrimary(ctx context.Context, entry InProgEntry)
 		}
 		return overlayMeta(body), nil
 	}
-	ref, ok, err := p.resolveExactItem(ctx, entry.QueueID, entry.ItemKey, entry.EnqueueSeq)
-	if err != nil {
-		return itemBody{}, err
+	for attempt := 0; attempt < 2; attempt++ {
+		ref, ok, err := p.resolveExactItem(ctx, entry.QueueID, entry.ItemKey, entry.EnqueueSeq)
+		if err != nil {
+			return itemBody{}, err
+		}
+		if !ok {
+			return itemBody{}, queue.ErrNotFound
+		}
+		body, err := func() (itemBody, error) {
+			lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(entry.Pointer.Scope.L1), []coldlog.PayloadRef{ref})
+			if rerr != nil {
+				return itemBody{}, rerr
+			}
+			defer lease.Release()
+			return decodeItemBody(lease.Payload(0))
+		}()
+		if err != nil {
+			if isTransientSegmentNotFound(err) {
+				if attempt == 0 {
+					continue
+				}
+				return itemBody{}, queue.ErrNotFound
+			}
+			return itemBody{}, err
+		}
+		return overlayMeta(body), nil
 	}
-	if !ok {
-		return itemBody{}, queue.ErrNotFound
-	}
-	lease, err := p.readColdPayloadBatch(ctx, tenantIDFromL1(entry.Pointer.Scope.L1), []coldlog.PayloadRef{ref})
-	if err != nil {
-		return itemBody{}, err
-	}
-	defer lease.Release()
-	body, err := decodeItemBody(lease.Payload(0))
-	if err != nil {
-		return itemBody{}, err
-	}
-	return overlayMeta(body), nil
+	return itemBody{}, queue.ErrNotFound
 }
 
 // Primary mutation commands.
@@ -1363,19 +1409,22 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 	}
 
 	var (
-		filteredCold []coldstore.ColdItem
-		merged       []dueCandidate
-		inProgKeys   map[queue.ItemKey]struct{}
-		provKeys     map[queue.ItemKey]struct{}
-		coldMemo     map[coldMemoKey]coldMemoVal
-		expandedOnce bool
-		hotRawBuf    []byte
+		filteredCold       []coldstore.ColdItem
+		merged             []dueCandidate
+		inProgKeys         map[queue.ItemKey]struct{}
+		provKeys           map[queue.ItemKey]struct{}
+		coldMemo           map[coldMemoKey]coldMemoVal
+		expandedOnce       bool
+		hotRawBuf          []byte
+		segNotFoundRetries int
+		coldMutGen         uint64
 	)
 
 	for {
 		var coldItems []coldstore.ColdItem
 		var needPayloadCancelCheck bool
 		if coldCount > 0 {
+			coldMutGen = p.coldMutateGen.Load()
 			var err error
 			coldItems, err = p.cold.ScanDueOrder(ctx, qid, cutoffMS, scanLimit)
 			if err != nil {
@@ -1462,6 +1511,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		}
 		var batchColdRefs []coldlog.PayloadRef
 		var batchColdPos []int
+		retrySegNotFound := false
 		for offset := 0; offset < len(merged) && len(live) < maxItems; {
 			need := maxItems - len(live)
 			chunkEnd := min(offset+need, len(merged))
@@ -1492,6 +1542,14 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					}
 					return nil
 				}(); err != nil {
+					if isTransientSegmentNotFound(err) && segNotFoundRetries < 3 {
+						segNotFoundRetries++
+						if coldMemo != nil {
+							clear(coldMemo)
+						}
+						retrySegNotFound = true
+						break
+					}
 					return ClaimBatchResp{}, err
 				}
 			}
@@ -1556,6 +1614,9 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 				}
 			}
 			offset = chunkEnd
+		}
+		if retrySegNotFound {
+			continue
 		}
 
 		// Expand cold scan whenever scanLimit saturated and either we still need
@@ -1644,6 +1705,9 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					if p.inProg.Contains(c.itemKey) {
 						continue
 					}
+					if c.isCold && (p.coldMutateGen.Load() != coldMutGen || p.tracker.isColdAckTombstoned(c.itemKey, c.enqueueSeq)) {
+						continue
+					}
 					if !isFinalizeItem(c.body.Flags, req.Pointer, c.body.GroupID, c.itemKey) &&
 						(p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) ||
 							p.tracker.isPointerCanceledAt(req.Pointer, c.enqueueSeq)) {
@@ -1652,7 +1716,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					var hotHandle ArenaHandle
 					if !c.isCold {
 						hi, exists, _ := st.store.GetByID(h, c.itemKey)
-						if !exists {
+						if !exists || hi.EnqueueSeq != c.enqueueSeq || ArenaHandle(hi.PayloadRef) != ArenaHandle(c.hotItem.PayloadRef) {
 							continue
 						}
 						hotHandle = ArenaHandle(hi.PayloadRef)
