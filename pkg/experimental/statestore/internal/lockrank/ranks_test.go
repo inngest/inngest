@@ -18,6 +18,12 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 		qReadyBudget Mutex[QueueReadyBudget]
 		qReady       Mutex[QueueReady]
 		qProv        Mutex[QueueProv]
+		csWrite      Mutex[ColdStoreWrite]
+		csMeta       Mutex[ColdStoreMeta]
+		clWrite      Mutex[ColdLogWrite]
+		clMeta       Mutex[ColdLogMeta]
+		clIO         Mutex[ColdLogIO]
+		clReadPool   Mutex[ColdLogReadPool]
 		rtAppState   Mutex[RuntimeApplyState]
 		rtComWait    Mutex[RuntimeCommitWait]
 		rtUnfence    Mutex[RuntimeUnfence]
@@ -41,7 +47,13 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	qReadyBudget.Lock()
 	qReady.Lock()
 	qProv.Lock()
-	// Band 3 sits strictly below all engine and cold locks (including QueueTombLeaf, QueueReady, and QueueProv).
+	csWrite.Lock()
+	csMeta.Lock()
+	clWrite.Lock()
+	clMeta.Lock()
+	clIO.Lock()
+	clReadPool.Lock()
+	// Band 3 sits strictly below all engine and cold locks (including QueueTombLeaf, QueueReady, QueueProv, and ColdLogReadPool).
 	rtAppState.Lock()
 	rtComWait.Lock()
 	rtUnfence.Lock()
@@ -57,6 +69,12 @@ func TestRuntimeBandsValidOrder(t *testing.T) {
 	rtUnfence.Unlock()
 	rtComWait.Unlock()
 	rtAppState.Unlock()
+	clReadPool.Unlock()
+	clIO.Unlock()
+	clMeta.Unlock()
+	clWrite.Unlock()
+	csMeta.Unlock()
+	csWrite.Unlock()
 	qProv.Unlock()
 	qReady.Unlock()
 	qReadyBudget.Unlock()
@@ -182,5 +200,37 @@ func TestRuntimeBandsInvertedOrderPanics(t *testing.T) {
 		rtSnapPins.Lock()
 		defer rtSnapPins.Unlock()
 		mustPanic(t, rtTail.RLock, "lock order", "RuntimeTail", "RuntimeSnapPins")
+	})
+
+	t.Run("ColdLogIO_before_ColdLogMeta", func(t *testing.T) {
+		var clMeta Mutex[ColdLogMeta]
+		var clIO Mutex[ColdLogIO]
+		clIO.Lock()
+		defer clIO.Unlock()
+		mustPanic(t, clMeta.Lock, "lock order", "ColdLogMeta", "ColdLogIO")
+	})
+
+	t.Run("ColdLogMeta_before_ColdLogWrite", func(t *testing.T) {
+		var clWrite Mutex[ColdLogWrite]
+		var clMeta Mutex[ColdLogMeta]
+		clMeta.Lock()
+		defer clMeta.Unlock()
+		mustPanic(t, clWrite.Lock, "lock order", "ColdLogWrite", "ColdLogMeta")
+	})
+
+	t.Run("ColdLogWrite_before_ColdStoreMeta", func(t *testing.T) {
+		var csMeta Mutex[ColdStoreMeta]
+		var clWrite Mutex[ColdLogWrite]
+		clWrite.Lock()
+		defer clWrite.Unlock()
+		mustPanic(t, csMeta.Lock, "lock order", "ColdStoreMeta", "ColdLogWrite")
+	})
+
+	t.Run("RuntimeApplyState_before_ColdLogReadPool", func(t *testing.T) {
+		var clReadPool Mutex[ColdLogReadPool]
+		var rtAppState Mutex[RuntimeApplyState]
+		rtAppState.Lock()
+		defer rtAppState.Unlock()
+		mustPanic(t, clReadPool.Lock, "lock order", "ColdLogReadPool", "RuntimeApplyState")
 	})
 }
