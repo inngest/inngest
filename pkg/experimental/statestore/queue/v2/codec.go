@@ -1,0 +1,656 @@
+package queuev2
+
+import (
+	"encoding/binary"
+	"fmt"
+	"math"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
+)
+
+// OpKind identifies one deterministic partition-scoped Queue v2 WAL mutation.
+type OpKind uint8
+
+const (
+	OpEnqueue OpKind = iota + 1
+	OpEnqueueBatch
+	OpClaim
+	OpConfirmLease
+	OpExtendLease
+	OpRequeue
+	OpAckLease
+	OpCommitLease
+	OpCancelItem
+	OpCancelGroup
+	OpBulkCancel
+	OpParkBucket
+	OpWakeGroup
+	OpScavenge
+	OpSetScopePriority
+	OpPauseScope
+	OpUnpauseScope
+)
+
+const (
+	walBatchVersion uint8 = 1
+	itemBodyVersion uint8 = 2
+	itemBodyHdrLen        = 1 + 2 + 4 + 4 + 4 + 16 + 2 + 2 + 4 // 39 bytes
+)
+
+// WALOp represents one logical partition-scoped queue mutation replicated inside
+// a partition.MutationEnvelope (wal.RecPartitionBatch). It carries strictly
+// logical identity and never embeds physical coldlog PayloadRefs.
+type WALOp struct {
+	Kind OpKind
+
+	NowMS int64
+
+	Pointer       queue.PointerKey
+	HasNewPointer bool
+	NewPointer    queue.PointerKey
+
+	ItemID         []byte
+	ItemKey        queue.ItemKey
+	GroupID        [16]byte
+	AtMS           int64
+	EnqueueSeq     uint64
+	Flags          uint16
+	HasFlags       bool
+	Attempt        uint32
+	HasAttempt     bool
+	PointerFlags   uint16
+	Sequential     bool
+	ConstraintKeys []byte
+	Payload        []byte
+
+	ReplacePayload    bool
+	HasCarriedPayload bool
+
+	HasToken         bool
+	Token            queue.LogicalLeaseToken
+	LeaseExpiresAtMS int64
+	ClientID         string
+
+	ScavengeCount       uint32
+	ProvisionalExpiries uint32
+	IsScavenge          bool
+	DropItem            bool
+
+	ParkWakeAtMS int64
+
+	ScopeLevel uint8
+	ScopeID    [16]byte
+	Priority   uint16
+	Version    uint64
+	Explicit   bool
+
+	StartMS int64
+	EndMS   int64
+
+	// Items holds child OpEnqueue records for OpEnqueueBatch and OpCommitLease.
+	Items []WALOp
+}
+
+// EncodeBatchOps encodes a non-empty slice of WALOp values into deterministic
+// binary format.
+func EncodeBatchOps(ops []WALOp) ([]byte, error) {
+	if len(ops) == 0 {
+		return nil, fmt.Errorf("%w: empty op batch", ErrCorruptOp)
+	}
+	if len(ops) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: too many ops", ErrCorruptOp)
+	}
+	var out []byte
+	out = append(out, walBatchVersion)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(ops)))
+	for i := range ops {
+		var err error
+		out, err = appendWALOp(out, &ops[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// DecodeBatchOps decodes a binary WALOp batch produced by EncodeBatchOps.
+func DecodeBatchOps(raw []byte) ([]WALOp, error) {
+	if len(raw) < 5 {
+		return nil, fmt.Errorf("%w: truncated batch header", ErrCorruptOp)
+	}
+	if raw[0] != walBatchVersion {
+		return nil, fmt.Errorf("%w: unsupported batch version %d", ErrCorruptOp, raw[0])
+	}
+	count := binary.BigEndian.Uint32(raw[1:5])
+	if count == 0 {
+		return nil, fmt.Errorf("%w: zero op count", ErrCorruptOp)
+	}
+	off := 5
+	ops := make([]WALOp, 0, min(int(count), 64))
+	for i := uint32(0); i < count; i++ {
+		op, nextOff, err := decodeWALOp(raw, off, 0)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, op)
+		off = nextOff
+	}
+	if off != len(raw) {
+		return nil, fmt.Errorf("%w: trailing %d bytes in batch", ErrCorruptOp, len(raw)-off)
+	}
+	return ops, nil
+}
+
+// EncodeEnvelope validates and wraps ops into a partition.MutationEnvelope.
+func EncodeEnvelope(
+	partID partition.PartitionID,
+	epoch partition.OwnershipEpoch,
+	firstSeq partition.PartitionSeq,
+	ops []WALOp,
+) (partition.MutationEnvelope, error) {
+	payload, err := EncodeBatchOps(ops)
+	if err != nil {
+		return partition.MutationEnvelope{}, err
+	}
+	env := partition.MutationEnvelope{
+		PartitionID:    partID,
+		OwnershipEpoch: epoch,
+		FirstSeq:       firstSeq,
+		BatchCount:     uint32(len(ops)),
+		Payload:        payload,
+	}
+	if err := env.Validate(); err != nil {
+		return partition.MutationEnvelope{}, err
+	}
+	return env, nil
+}
+
+// EncodeWALRecord wraps env into a wal.Record of type wal.RecPartitionBatch.
+func EncodeWALRecord(shardID uint32, term uint64, env partition.MutationEnvelope) (wal.Record, error) {
+	return wal.NewPartitionBatchRecord(shardID, term, env)
+}
+
+// DecodeEnvelopeOps decodes the WALOp slice inside env.Payload and verifies
+// that len(ops) matches env.BatchCount.
+func DecodeEnvelopeOps(env partition.MutationEnvelope) ([]WALOp, error) {
+	if err := env.Validate(); err != nil {
+		return nil, err
+	}
+	ops, err := DecodeBatchOps(env.Payload)
+	if err != nil {
+		return nil, err
+	}
+	if uint32(len(ops)) != env.BatchCount {
+		return nil, fmt.Errorf("%w: batch count %d != decoded ops %d", ErrCorruptOp, env.BatchCount, len(ops))
+	}
+	return ops, nil
+}
+
+const (
+	opBitHasNewPointer uint16 = 1 << iota
+	opBitHasFlags
+	opBitHasAttempt
+	opBitSequential
+	opBitReplacePayload
+	opBitHasCarriedPayload
+	opBitHasToken
+	opBitIsScavenge
+	opBitDropItem
+	opBitExplicit
+
+	opKnownBitsMask = opBitHasNewPointer |
+		opBitHasFlags |
+		opBitHasAttempt |
+		opBitSequential |
+		opBitReplacePayload |
+		opBitHasCarriedPayload |
+		opBitHasToken |
+		opBitIsScavenge |
+		opBitDropItem |
+		opBitExplicit
+)
+
+func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
+	if op.Kind < OpEnqueue || op.Kind > OpUnpauseScope {
+		return nil, fmt.Errorf("%w: unknown op kind %d", ErrCorruptOp, op.Kind)
+	}
+	var body []byte
+	var bits uint16
+	if op.HasNewPointer {
+		bits |= opBitHasNewPointer
+	}
+	if op.HasFlags {
+		bits |= opBitHasFlags
+	}
+	if op.HasAttempt {
+		bits |= opBitHasAttempt
+	}
+	if op.Sequential {
+		bits |= opBitSequential
+	}
+	if op.ReplacePayload {
+		bits |= opBitReplacePayload
+	}
+	if op.HasCarriedPayload {
+		bits |= opBitHasCarriedPayload
+	}
+	if op.HasToken {
+		bits |= opBitHasToken
+	}
+	if op.IsScavenge {
+		bits |= opBitIsScavenge
+	}
+	if op.DropItem {
+		bits |= opBitDropItem
+	}
+	if op.Explicit {
+		bits |= opBitExplicit
+	}
+
+	body = binary.BigEndian.AppendUint16(body, bits)
+	body = binary.BigEndian.AppendUint64(body, uint64(op.NowMS))
+
+	var ptrBuf [queue.PointerKeyWireLen]byte
+	op.Pointer.EncodeCanonical(&ptrBuf)
+	body = append(body, ptrBuf[:]...)
+	if op.HasNewPointer {
+		op.NewPointer.EncodeCanonical(&ptrBuf)
+		body = append(body, ptrBuf[:]...)
+	}
+
+	body = appendBytes32(body, op.ItemID)
+	body = append(body, op.ItemKey[:]...)
+	body = append(body, op.GroupID[:]...)
+	body = binary.BigEndian.AppendUint64(body, uint64(op.AtMS))
+	body = binary.BigEndian.AppendUint64(body, op.EnqueueSeq)
+	body = binary.BigEndian.AppendUint16(body, op.Flags)
+	body = binary.BigEndian.AppendUint32(body, op.Attempt)
+	body = binary.BigEndian.AppendUint16(body, op.PointerFlags)
+	body = appendBytes32(body, op.ConstraintKeys)
+	body = appendBytes32(body, op.Payload)
+
+	if op.HasToken {
+		var err error
+		body, err = queue.AppendLogicalLeaseToken(body, op.Token)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid token: %w", ErrCorruptOp, err)
+		}
+	}
+
+	body = binary.BigEndian.AppendUint64(body, uint64(op.LeaseExpiresAtMS))
+	body = appendBytes32(body, []byte(op.ClientID))
+	body = binary.BigEndian.AppendUint32(body, op.ScavengeCount)
+	body = binary.BigEndian.AppendUint32(body, op.ProvisionalExpiries)
+	body = binary.BigEndian.AppendUint64(body, uint64(op.ParkWakeAtMS))
+	body = append(body, op.ScopeLevel)
+	body = append(body, op.ScopeID[:]...)
+	body = binary.BigEndian.AppendUint16(body, op.Priority)
+	body = binary.BigEndian.AppendUint64(body, op.Version)
+	body = binary.BigEndian.AppendUint64(body, uint64(op.StartMS))
+	body = binary.BigEndian.AppendUint64(body, uint64(op.EndMS))
+
+	body = binary.BigEndian.AppendUint32(body, uint32(len(op.Items)))
+	for i := range op.Items {
+		var err error
+		body, err = appendWALOp(body, &op.Items[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	dst = append(dst, byte(op.Kind))
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(body)))
+	dst = append(dst, body...)
+	return dst, nil
+}
+
+func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
+	if depth > 1 {
+		return WALOp{}, 0, fmt.Errorf("%w: nested op depth exceeded", ErrCorruptOp)
+	}
+	if off+5 > len(raw) {
+		return WALOp{}, 0, fmt.Errorf("%w: truncated op header", ErrCorruptOp)
+	}
+	kind := OpKind(raw[off])
+	if kind < OpEnqueue || kind > OpUnpauseScope {
+		return WALOp{}, 0, fmt.Errorf("%w: unknown op kind %d", ErrCorruptOp, kind)
+	}
+	bodyLenU := binary.BigEndian.Uint32(raw[off+1 : off+5])
+	start := off + 5
+	if uint64(bodyLenU) > uint64(len(raw)-start) {
+		return WALOp{}, 0, fmt.Errorf("%w: truncated op body", ErrCorruptOp)
+	}
+	end := start + int(bodyLenU)
+
+	b := raw[start:end]
+	pos := 0
+	readU16 := func() (uint16, error) {
+		if pos+2 > len(b) {
+			return 0, fmt.Errorf("%w: short u16", ErrCorruptOp)
+		}
+		v := binary.BigEndian.Uint16(b[pos : pos+2])
+		pos += 2
+		return v, nil
+	}
+	readU32 := func() (uint32, error) {
+		if pos+4 > len(b) {
+			return 0, fmt.Errorf("%w: short u32", ErrCorruptOp)
+		}
+		v := binary.BigEndian.Uint32(b[pos : pos+4])
+		pos += 4
+		return v, nil
+	}
+	readU64 := func() (uint64, error) {
+		if pos+8 > len(b) {
+			return 0, fmt.Errorf("%w: short u64", ErrCorruptOp)
+		}
+		v := binary.BigEndian.Uint64(b[pos : pos+8])
+		pos += 8
+		return v, nil
+	}
+	readBytes := func(maxLen int) ([]byte, error) {
+		n, err := readU32()
+		if err != nil {
+			return nil, err
+		}
+		if int64(n) > int64(len(b)-pos) {
+			return nil, fmt.Errorf("%w: short bytes len=%d", ErrCorruptOp, n)
+		}
+		if maxLen > 0 && int64(n) > int64(maxLen) {
+			return nil, fmt.Errorf("%w: bytes len=%d exceeds max %d", ErrCorruptOp, n, maxLen)
+		}
+		if n == 0 {
+			return nil, nil
+		}
+		cp := make([]byte, n)
+		copy(cp, b[pos:pos+int(n)])
+		pos += int(n)
+		return cp, nil
+	}
+
+	bits, err := readU16()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	if bits&^opKnownBitsMask != 0 {
+		return WALOp{}, 0, fmt.Errorf("%w: unknown op bits 0x%x", ErrCorruptOp, bits)
+	}
+	nowU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+
+	if pos+queue.PointerKeyWireLen > len(b) {
+		return WALOp{}, 0, fmt.Errorf("%w: short pointer", ErrCorruptOp)
+	}
+	ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
+	pos += queue.PointerKeyWireLen
+
+	var newPtr queue.PointerKey
+	hasNewPtr := bits&opBitHasNewPointer != 0
+	if hasNewPtr {
+		if pos+queue.PointerKeyWireLen > len(b) {
+			return WALOp{}, 0, fmt.Errorf("%w: short new pointer", ErrCorruptOp)
+		}
+		newPtr = queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
+		pos += queue.PointerKeyWireLen
+	}
+
+	itemID, err := readBytes(queue.MaxItemIDBytes)
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	if pos+32 > len(b) {
+		return WALOp{}, 0, fmt.Errorf("%w: short keys", ErrCorruptOp)
+	}
+	var itemKey queue.ItemKey
+	var groupID [16]byte
+	copy(itemKey[:], b[pos:pos+16])
+	pos += 16
+	copy(groupID[:], b[pos:pos+16])
+	pos += 16
+
+	atU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	enqSeq, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	flags, err := readU16()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	attempt, err := readU32()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	ptrFlags, err := readU16()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	ck, err := readBytes(queue.MaxConstraintKeysBytes)
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	payload, err := readBytes(queue.MaxItemPayloadBytes)
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+
+	var tok queue.LogicalLeaseToken
+	hasTok := bits&opBitHasToken != 0
+	if hasTok {
+		if pos+queue.LogicalLeaseTokenWireSize > len(b) {
+			return WALOp{}, 0, fmt.Errorf("%w: short lease token", ErrCorruptOp)
+		}
+		tok, err = queue.DecodeLogicalLeaseToken(b[pos : pos+queue.LogicalLeaseTokenWireSize])
+		if err != nil {
+			return WALOp{}, 0, fmt.Errorf("%w: %w", ErrCorruptOp, err)
+		}
+		pos += queue.LogicalLeaseTokenWireSize
+	}
+
+	expU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	clientBytes, err := readBytes(queue.MaxClientIDBytes)
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	scavCnt, err := readU32()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	provExp, err := readU32()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	parkWakeU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	if pos+1+16 > len(b) {
+		return WALOp{}, 0, fmt.Errorf("%w: short scope", ErrCorruptOp)
+	}
+	scopeLevel := b[pos]
+	pos++
+	var scopeID [16]byte
+	copy(scopeID[:], b[pos:pos+16])
+	pos += 16
+
+	prio, err := readU16()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	ver, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	startU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	endU, err := readU64()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+
+	childCount, err := readU32()
+	if err != nil {
+		return WALOp{}, 0, err
+	}
+	if childCount > 0 && kind != OpEnqueueBatch && kind != OpCommitLease {
+		return WALOp{}, 0, fmt.Errorf("%w: unexpected child ops on kind %d", ErrCorruptOp, kind)
+	}
+	var children []WALOp
+	if childCount > 0 {
+		children = make([]WALOp, 0, min(int(childCount), 64))
+		for i := uint32(0); i < childCount; i++ {
+			ch, nextPos, cerr := decodeWALOp(b, pos, depth+1)
+			if cerr != nil {
+				return WALOp{}, 0, cerr
+			}
+			if ch.Kind != OpEnqueue {
+				return WALOp{}, 0, fmt.Errorf("%w: invalid child op kind %d", ErrCorruptOp, ch.Kind)
+			}
+			children = append(children, ch)
+			pos = nextPos
+		}
+	}
+	if pos != len(b) {
+		return WALOp{}, 0, fmt.Errorf("%w: trailing %d bytes in op", ErrCorruptOp, len(b)-pos)
+	}
+
+	op := WALOp{
+		Kind:                kind,
+		NowMS:               int64(nowU),
+		Pointer:             ptr,
+		HasNewPointer:       hasNewPtr,
+		NewPointer:          newPtr,
+		ItemID:              itemID,
+		ItemKey:             itemKey,
+		GroupID:             groupID,
+		AtMS:                int64(atU),
+		EnqueueSeq:          enqSeq,
+		Flags:               flags,
+		HasFlags:            bits&opBitHasFlags != 0,
+		Attempt:             attempt,
+		HasAttempt:          bits&opBitHasAttempt != 0,
+		PointerFlags:        ptrFlags,
+		Sequential:          bits&opBitSequential != 0,
+		ConstraintKeys:      ck,
+		Payload:             payload,
+		ReplacePayload:      bits&opBitReplacePayload != 0,
+		HasCarriedPayload:   bits&opBitHasCarriedPayload != 0,
+		HasToken:            hasTok,
+		Token:               tok,
+		LeaseExpiresAtMS:    int64(expU),
+		ClientID:            string(clientBytes),
+		ScavengeCount:       scavCnt,
+		ProvisionalExpiries: provExp,
+		IsScavenge:          bits&opBitIsScavenge != 0,
+		DropItem:            bits&opBitDropItem != 0,
+		ParkWakeAtMS:        int64(parkWakeU),
+		ScopeLevel:          scopeLevel,
+		ScopeID:             scopeID,
+		Priority:            prio,
+		Version:             ver,
+		Explicit:            bits&opBitExplicit != 0,
+		StartMS:             int64(startU),
+		EndMS:               int64(endU),
+		Items:               children,
+	}
+	return op, end, nil
+}
+
+func appendBytes32(dst, b []byte) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(b)))
+	return append(dst, b...)
+}
+
+// itemBody is the self-describing payload envelope stored identically in hot
+// Arena slots and coldlog records so spills and cold reads share one codec.
+type itemBody struct {
+	Flags               uint16
+	Attempt             uint32
+	ScavengeCount       uint32
+	ProvisionalExpiries uint32
+	GroupID             [16]byte
+	ItemID              []byte
+	ConstraintKeys      []byte
+	Payload             []byte
+}
+
+func encodeItemBody(b itemBody) []byte {
+	idLen := min(len(b.ItemID), math.MaxUint16)
+	ckLen := min(len(b.ConstraintKeys), math.MaxUint16)
+	total := itemBodyHdrLen + idLen + ckLen + len(b.Payload)
+	buf := make([]byte, total)
+	buf[0] = itemBodyVersion
+	binary.BigEndian.PutUint16(buf[1:3], b.Flags)
+	binary.BigEndian.PutUint32(buf[3:7], b.Attempt)
+	binary.BigEndian.PutUint32(buf[7:11], b.ScavengeCount)
+	binary.BigEndian.PutUint32(buf[11:15], b.ProvisionalExpiries)
+	copy(buf[15:31], b.GroupID[:])
+	binary.BigEndian.PutUint16(buf[31:33], uint16(idLen))
+	binary.BigEndian.PutUint16(buf[33:35], uint16(ckLen))
+	binary.BigEndian.PutUint32(buf[35:39], uint32(len(b.Payload)))
+	off := itemBodyHdrLen
+	off += copy(buf[off:], b.ItemID[:idLen])
+	off += copy(buf[off:], b.ConstraintKeys[:ckLen])
+	copy(buf[off:], b.Payload)
+	return buf
+}
+
+func decodeItemBody(raw []byte) (itemBody, error) {
+	if len(raw) < itemBodyHdrLen {
+		return itemBody{}, fmt.Errorf("%w: short item body len=%d", ErrCorruptOp, len(raw))
+	}
+	if raw[0] != itemBodyVersion {
+		return itemBody{}, fmt.Errorf("%w: unknown item body version %d", ErrCorruptOp, raw[0])
+	}
+	flags := binary.BigEndian.Uint16(raw[1:3])
+	attempt := binary.BigEndian.Uint32(raw[3:7])
+	scavCnt := binary.BigEndian.Uint32(raw[7:11])
+	provExp := binary.BigEndian.Uint32(raw[11:15])
+	var groupID [16]byte
+	copy(groupID[:], raw[15:31])
+	idLen := int(binary.BigEndian.Uint16(raw[31:33]))
+	ckLen := int(binary.BigEndian.Uint16(raw[33:35]))
+	payLenU := binary.BigEndian.Uint32(raw[35:39])
+	if int64(itemBodyHdrLen)+int64(idLen)+int64(ckLen)+int64(payLenU) != int64(len(raw)) {
+		return itemBody{}, fmt.Errorf("%w: item body length mismatch", ErrCorruptOp)
+	}
+	payLen := int(payLenU)
+	off := itemBodyHdrLen
+	var itemID, ck, payload []byte
+	if idLen > 0 {
+		itemID = make([]byte, idLen)
+		copy(itemID, raw[off:off+idLen])
+		off += idLen
+	}
+	if ckLen > 0 {
+		ck = make([]byte, ckLen)
+		copy(ck, raw[off:off+ckLen])
+		off += ckLen
+	}
+	if payLen > 0 {
+		payload = make([]byte, payLen)
+		copy(payload, raw[off:off+payLen])
+	}
+	return itemBody{
+		Flags:               flags,
+		Attempt:             attempt,
+		ScavengeCount:       scavCnt,
+		ProvisionalExpiries: provExp,
+		GroupID:             groupID,
+		ItemID:              itemID,
+		ConstraintKeys:      ck,
+		Payload:             payload,
+	}, nil
+}

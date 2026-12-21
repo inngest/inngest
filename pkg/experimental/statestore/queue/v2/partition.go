@@ -1,0 +1,2182 @@
+package queuev2
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue/desc"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
+)
+
+// Role selects whether a Partition serves primary reads/claims/writes or
+// performs metadata-only follower WAL replay.
+type Role uint8
+
+const (
+	RolePrimary Role = iota + 1
+	RoleFollower
+)
+
+const (
+	DefaultHotHeadMaxItems        = 64
+	DefaultDirectColdLeadMS int64 = 60_000
+	DefaultMaxParkTTLMS     int64 = 60_000
+	DefaultCheckpointFile         = "queue_v2_checkpoint.bin"
+
+	// metaSubtypeItemDelete stores durable single-item cancel tombstones under
+	// FamilyMeta (0x7C|0x05|ItemKey -> maxDeleteSeq) when Index is provided;
+	// metaSubtypeColdAck stores transient cold-ack replay tombstones (0x7C|0x06)
+	// pruned automatically on Checkpoint.
+	metaSubtypeItemDelete byte = 0x05
+	metaSubtypeColdAck    byte = 0x06
+	itemDeleteKeyLen           = 1 + 1 + 16
+)
+
+// Config configures a single-partition Queue v2 engine core.
+type Config struct {
+	PartitionID    partition.PartitionID
+	OwnershipEpoch partition.OwnershipEpoch
+	Role           Role
+
+	ColdStore      *coldstore.Store
+	Index          coldstore.IndexBackend
+	FS             sys.FileStore
+	CheckpointPath string
+	Clock          sys.Clock
+	Logger         *slog.Logger
+	ReadySink      ReadySink
+
+	Budget        *ElasticArenaBudget
+	Arena         *Arena
+	ArenaMaxBytes int64
+
+	HotHeadMaxItems         int
+	DirectColdLeadMS        int64
+	MaxParkTTLMS            int64
+	DefaultProvisionalTTLMS int64
+	DefaultLeaseTTLMS       int64
+	ScavengeDropLimit       uint32
+	DeferEngineApply        bool
+
+	// OnEnvelope is invoked strictly off all lockrank mutexes in strict
+	// FirstSeq order when a primary command produces a MutationEnvelope.
+	OnEnvelope func(env partition.MutationEnvelope) error
+}
+
+func (c *Config) normalize() error {
+	if !c.PartitionID.Valid() {
+		return partition.ErrInvalidPartitionID
+	}
+	if !c.OwnershipEpoch.Valid() {
+		return partition.ErrInvalidOwnershipEpoch
+	}
+	if c.Role == 0 {
+		c.Role = RolePrimary
+	}
+	if c.Role != RolePrimary && c.Role != RoleFollower {
+		return queue.ErrInvalidArg
+	}
+	if c.ColdStore == nil {
+		return fmt.Errorf("%w: ColdStore is required", queue.ErrInvalidArg)
+	}
+	if c.Clock == nil {
+		c.Clock = sys.NewRealClock()
+	}
+	if c.CheckpointPath == "" {
+		c.CheckpointPath = DefaultCheckpointFile
+	}
+	if c.HotHeadMaxItems <= 0 {
+		c.HotHeadMaxItems = DefaultHotHeadMaxItems
+	}
+	if c.DirectColdLeadMS <= 0 {
+		c.DirectColdLeadMS = DefaultDirectColdLeadMS
+	}
+	if c.MaxParkTTLMS <= 0 {
+		c.MaxParkTTLMS = DefaultMaxParkTTLMS
+	}
+	if c.DefaultProvisionalTTLMS <= 0 {
+		c.DefaultProvisionalTTLMS = queue.DefaultProvisionalTTLMS
+	}
+	if c.DefaultLeaseTTLMS <= 0 {
+		c.DefaultLeaseTTLMS = queue.DefaultLeaseTTLMS
+	}
+	return nil
+}
+
+// EnqueueResp summarizes one enqueued item.
+type EnqueueResp struct {
+	Seq             partition.PartitionSeq
+	ItemKey         queue.ItemKey
+	ExistingGroupID [16]byte
+	DirectCold      bool
+}
+
+// ClaimBatchReq requests up to MaxItems due items from Pointer.
+type ClaimBatchReq struct {
+	Pointer     queue.PointerKey
+	MaxItems    int
+	LookaheadMS int64
+	LeaseTTLMS  int64
+	Provisional bool
+	Sequential  bool
+	ClientID    string
+}
+
+// ClaimedItem is one item leased or provisionally reserved by ClaimBatch.
+type ClaimedItem struct {
+	Pointer             queue.PointerKey
+	ItemID              []byte
+	ItemKey             queue.ItemKey
+	GroupID             [16]byte
+	AtMS                int64
+	EnqueueSeq          uint64
+	Flags               uint16
+	ConstraintKeys      []byte
+	Payload             []byte
+	Token               queue.LogicalLeaseToken
+	LeaseExpiresAtMS    int64
+	ClientID            string
+	Provisional         bool
+	Attempt             uint32
+	ScavengeCount       uint32
+	ProvisionalExpiries uint32
+	IsCold              bool
+}
+
+// ClaimBatchResp is returned by ClaimBatch.
+type ClaimBatchResp struct {
+	Items          []ClaimedItem
+	RemainingCount int64
+	NextAtMS       int64
+	Parked         bool
+	WakeAtMS       int64
+}
+
+// ConfirmLeaseReq confirms a volatile provisional reservation into a replicated lease.
+type ConfirmLeaseReq struct {
+	ItemKey    queue.ItemKey
+	Token      queue.LogicalLeaseToken
+	LeaseTTLMS int64
+	ClientID   string
+}
+
+// ConfirmLeaseResp returns the replicated LogicalLeaseToken and deadline.
+type ConfirmLeaseResp struct {
+	Token            queue.LogicalLeaseToken
+	LeaseExpiresAtMS int64
+}
+
+// ExtendLeaseReq extends an active confirmed lease fenced by LogicalLeaseToken.
+type ExtendLeaseReq struct {
+	ItemKey       queue.ItemKey
+	Token         queue.LogicalLeaseToken
+	NewLeaseTTLMS int64
+	ClientID      string
+}
+
+// RequeueReq returns an active confirmed lease back to the queue.
+type RequeueReq struct {
+	ItemKey        queue.ItemKey
+	Token          queue.LogicalLeaseToken
+	NewAtMS        int64
+	NewPointer     *queue.PointerKey
+	Flags          *uint16
+	Attempt        *uint32
+	Payload        []byte
+	ReplacePayload bool
+	ClientID       string
+}
+
+// AckLeaseReq permanently completes and deletes an active confirmed lease.
+type AckLeaseReq struct {
+	ItemKey  queue.ItemKey
+	Token    queue.LogicalLeaseToken
+	ClientID string
+}
+
+// CommitLeaseReq atomically acknowledges Ack and enqueues Next follow-up items
+// in one WAL mutation envelope.
+type CommitLeaseReq struct {
+	Ack  AckLeaseReq
+	Next []queue.EnqueueReq
+}
+
+// Stats reports point-in-time Queue v2 partition counts and watermarks.
+type Stats struct {
+	HotItems                 int64
+	ColdItems                int64
+	InProgItems              int64
+	ProvisionalItems         int64
+	LivePointers             int64
+	AppliedSeq               partition.PartitionSeq
+	CommittedSeq             partition.PartitionSeq
+	StagedSeq                partition.PartitionSeq
+	CheckpointSeq            partition.PartitionSeq
+	NextQueueID              uint64
+	OwnershipEpoch           partition.OwnershipEpoch
+	FollowerColdPayloadReads uint64
+	FollowerExactIndexProbes uint64
+}
+
+// CheckpointInfo summarizes a completed Checkpoint call.
+type CheckpointInfo struct {
+	CheckpointSeq    partition.PartitionSeq
+	CheckpointWALSeq uint64
+	NextQueueID      uint64
+	OwnershipEpoch   partition.OwnershipEpoch
+	Data             []byte
+}
+
+type partitionStripe struct {
+	mu       lockrank.Mutex[lockrank.QueueStripe]
+	store    *desc.Store
+	liveQIDs map[uint64]struct{}
+}
+
+type queuedEnvelope struct {
+	env        partition.MutationEnvelope
+	lastSeq    partition.PartitionSeq
+	committed  bool
+	aborted    bool
+	closedDone bool
+	done       chan struct{}
+	outcome    *applyOutcome
+	err        error
+}
+
+// closeDoneLocked closes q.done at most once. Caller holds p.commitMu.
+func (q *queuedEnvelope) closeDoneLocked() {
+	if q.done != nil && !q.closedDone {
+		q.closedDone = true
+		close(q.done)
+	}
+}
+
+type applyOutcome struct {
+	err            error
+	firstSeq       partition.PartitionSeq
+	enqueueResps   []EnqueueResp
+	claimTokens    []queue.LogicalLeaseToken
+	confirmToken   queue.LogicalLeaseToken
+	confirmExpires int64
+	scavengeResp   queue.ScavengeResp
+}
+
+// Partition implements the single-partition Queue v2 engine core combining
+// queue/desc descriptors, hot Arena slabs, coldstore/coldlog cold tiering,
+// logical-only InProgEntry leases, volatile provisional reservations, and
+// deterministic WAL apply and checkpointing.
+//
+// Lock hierarchy (strict ascending lockrank order):
+//
+//	QueueColdGate [11] -> QueueCommit [12] -> QueueStripe [13] ->
+//	QueueInProg [14] -> QueueTracker [15] -> QueueProv [33] ->
+//	QueueArenaBudget [34] -> QueueArena [35] ->
+//	ColdStoreWrite [41] -> ColdStoreMeta [42] ->
+//	ColdLogWrite [43] -> ColdLogMeta [44] -> ColdLogIO [45] -> ColdLogReadPool [46]
+//
+// A goroutine never holds two QueueStripe locks simultaneously and never holds
+// any lockrank mutex across OnEnvelope or ReadySink callbacks.
+type Partition struct {
+	cfg    Config
+	partID partition.PartitionID
+	clock  sys.Clock
+	cold   *coldstore.Store
+	index  coldstore.IndexBackend
+	sink   ReadySink
+
+	arena      *Arena
+	ownsArena  bool
+	budget     *ElasticArenaBudget
+	inProg     *inProgStore
+	prov       *provStore
+	tracker    *trackerStore
+	stripes    [queue.StripeCount]partitionStripe
+	coldGateMu lockrank.Mutex[lockrank.QueueColdGate]
+	commitMu   lockrank.Mutex[lockrank.QueueCommit]
+
+	// stageOrderMu serializes primary staging and OnEnvelope delivery in strict
+	// FirstSeq order without holding any lockrank mutex across OnEnvelope.
+	stageOrderMu sync.Mutex
+
+	// Atomic mirrors for lock-free / provStore-synchronized lifecycle checks.
+	closedAtomic atomic.Bool
+	epochAtomic  atomic.Uint64
+	role         atomic.Uint32
+
+	// Guarded by commitMu.
+	closed                  bool
+	ownershipEpoch          partition.OwnershipEpoch
+	seq                     *partition.Sequencer
+	qidSeq                  *desc.QueueIDSeq
+	stagedSeq               partition.PartitionSeq
+	committedSeq            partition.PartitionSeq
+	appliedSeq              partition.PartitionSeq
+	checkpointSeq           partition.PartitionSeq
+	checkpointWALSeq        uint64
+	lastAppliedWALSeq       uint64
+	minUncheckpointedWALSeq uint64
+	pendingQueue            []*queuedEnvelope
+	termCounter             uint64
+
+	// Observability & invariant counters.
+	followerColdPayloadReads atomic.Uint64
+	followerExactIndexProbes atomic.Uint64
+}
+
+// Open initializes a Queue v2 Partition, restoring any persisted checkpoint
+// from cfg.FS, loading durable item-delete tombstones from cfg.Index, and
+// reconciling cold counts/watermarks against cfg.ColdStore.
+func Open(ctx context.Context, cfg Config) (*Partition, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := cfg.normalize(); err != nil {
+		return nil, err
+	}
+
+	arena := cfg.Arena
+	ownsArena := false
+	if arena == nil {
+		arena = NewArena(ArenaConfig{
+			Budget:   cfg.Budget,
+			MaxBytes: cfg.ArenaMaxBytes,
+		})
+		ownsArena = true
+	}
+
+	p := &Partition{
+		cfg:            cfg,
+		partID:         cfg.PartitionID,
+		clock:          cfg.Clock,
+		cold:           cfg.ColdStore,
+		index:          cfg.Index,
+		sink:           cfg.ReadySink,
+		arena:          arena,
+		ownsArena:      ownsArena,
+		budget:         cfg.Budget,
+		inProg:         newInProgStore(),
+		prov:           newProvStore(1),
+		tracker:        newTrackerStore(),
+		ownershipEpoch: cfg.OwnershipEpoch,
+		seq:            partition.NewSequencer(0),
+		qidSeq:         desc.NewQueueIDSeq(0),
+		termCounter:    1,
+	}
+	p.role.Store(uint32(cfg.Role))
+	p.epochAtomic.Store(uint64(cfg.OwnershipEpoch))
+	for i := range p.stripes {
+		p.stripes[i].store = desc.NewStore()
+		p.stripes[i].liveQIDs = make(map[uint64]struct{})
+	}
+	if ownsArena {
+		arena.SetEvictor(p)
+	}
+
+	sm := cfg.ColdStore.StoreMeta()
+	if sm.NextQueueID > 0 {
+		p.qidSeq.Restore(sm.NextQueueID)
+	}
+
+	if cfg.FS != nil {
+		if raw, ok, err := readCheckpointFile(cfg.FS, cfg.CheckpointPath); err != nil {
+			if ownsArena {
+				arena.Close()
+			}
+			return nil, err
+		} else if ok && len(raw) > 0 {
+			if rerr := p.RestoreFromCheckpoint(ctx, raw); rerr != nil {
+				if ownsArena {
+					arena.Close()
+				}
+				return nil, rerr
+			}
+		}
+	}
+
+	if cfg.Index != nil {
+		maxDelSeq, err := p.loadDurableItemDeletes()
+		if err != nil {
+			if ownsArena {
+				arena.Close()
+			}
+			return nil, err
+		}
+		if maxDelSeq > 0 {
+			p.seq.AdvanceFloor(partition.PartitionSeq(maxDelSeq))
+		}
+	}
+
+	if err := p.reconcileColdCounts(ctx); err != nil {
+		if ownsArena {
+			arena.Close()
+		}
+		return nil, err
+	}
+
+	if cfg.OwnershipEpoch > p.ownershipEpoch {
+		p.ownershipEpoch = cfg.OwnershipEpoch
+		p.epochAtomic.Store(uint64(cfg.OwnershipEpoch))
+	}
+
+	return p, nil
+}
+
+// Close closes the Partition, freeing all live hot Arena handles and releasing
+// volatile provisional reservations. Caller retains ownership of ColdStore and Budget.
+func (p *Partition) Close() error {
+	p.coldGateMu.Lock()
+	defer p.coldGateMu.Unlock()
+	p.commitMu.Lock()
+	if p.closed {
+		p.commitMu.Unlock()
+		return nil
+	}
+	p.closed = true
+	p.closedAtomic.Store(true)
+	for _, q := range p.pendingQueue {
+		if !q.aborted {
+			q.aborted = true
+			q.err = queue.ErrClosed
+			q.closeDoneLocked()
+		}
+	}
+	p.pendingQueue = nil
+	p.commitMu.Unlock()
+
+	p.prov.ClearAll()
+	if p.ownsArena {
+		p.arena.Close()
+	} else {
+		// Release all hot handles from caller-owned shared Arena so no slots leak.
+		for _, ip := range p.inProg.Clear() {
+			if ip.HotHandle != 0 {
+				p.arena.Free(ip.HotHandle)
+			}
+		}
+		for i := range p.stripes {
+			st := &p.stripes[i]
+			st.mu.Lock()
+			for qid := range st.liveQIDs {
+				if h, _, ok := st.store.LookupByID(qid); ok {
+					_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
+						if it.PayloadRef != 0 {
+							p.arena.Free(ArenaHandle(it.PayloadRef))
+						}
+						return true
+					})
+				}
+			}
+			st.store = desc.NewStore()
+			clear(st.liveQIDs)
+			st.mu.Unlock()
+		}
+	}
+	return nil
+}
+
+func (p *Partition) PartitionID() partition.PartitionID { return p.partID }
+func (p *Partition) Arena() *Arena                      { return p.arena }
+func (p *Partition) ColdStore() *coldstore.Store        { return p.cold }
+func (p *Partition) Role() Role                         { return Role(p.role.Load()) }
+
+func (p *Partition) FollowerColdPayloadReads() uint64 {
+	return p.followerColdPayloadReads.Load()
+}
+
+func (p *Partition) FollowerExactIndexProbes() uint64 {
+	return p.followerExactIndexProbes.Load()
+}
+
+func (p *Partition) OwnershipEpoch() partition.OwnershipEpoch {
+	return partition.OwnershipEpoch(p.epochAtomic.Load())
+}
+
+// SetOwnershipEpoch monotonically advances the partition's ownership epoch.
+func (p *Partition) SetOwnershipEpoch(epoch partition.OwnershipEpoch) error {
+	if !epoch.Valid() {
+		return partition.ErrInvalidOwnershipEpoch
+	}
+	p.commitMu.Lock()
+	defer p.commitMu.Unlock()
+	if p.closed {
+		return queue.ErrClosed
+	}
+	if epoch < p.ownershipEpoch {
+		return partition.ErrStaleOwnershipEpoch
+	}
+	if epoch > p.ownershipEpoch {
+		p.ownershipEpoch = epoch
+		p.epochAtomic.Store(uint64(epoch))
+		p.clearAllProvisionalsLocked()
+		p.termCounter++
+		p.prov.SetTerm(p.termCounter)
+	}
+	return nil
+}
+
+// SetRole switches the replica between RolePrimary and RoleFollower, clearing
+// primary-local volatile provisional reservations and rotating the volatile
+// term tag to fence pre-failover provisional ConfirmLease retries.
+func (p *Partition) SetRole(role Role) {
+	if role != RolePrimary && role != RoleFollower {
+		return
+	}
+	p.commitMu.Lock()
+	defer p.commitMu.Unlock()
+	prev := Role(p.role.Swap(uint32(role)))
+	if prev != role {
+		p.clearAllProvisionalsLocked()
+		p.termCounter++
+		p.prov.SetTerm(p.termCounter)
+	}
+}
+
+func (p *Partition) clearAllProvisionalsLocked() {
+	cleared := p.prov.ClearAll()
+	for _, pe := range cleared {
+		st := &p.stripes[pe.Pointer.StripeIndex()]
+		st.mu.Lock()
+		if h, d, ok := st.store.LookupByPointer(pe.Pointer); ok && d.ProvisionalCount() > 0 {
+			_, _ = st.store.SubProvisional(h, 1)
+		}
+		st.mu.Unlock()
+	}
+}
+
+func (p *Partition) AppliedSeq() partition.PartitionSeq {
+	p.commitMu.Lock()
+	s := p.appliedSeq
+	p.commitMu.Unlock()
+	return s
+}
+
+func (p *Partition) CommittedSeq() partition.PartitionSeq {
+	p.commitMu.Lock()
+	s := p.committedSeq
+	p.commitMu.Unlock()
+	return s
+}
+
+func (p *Partition) StagedSeq() partition.PartitionSeq {
+	p.commitMu.Lock()
+	s := p.stagedSeq
+	p.commitMu.Unlock()
+	return s
+}
+
+func (p *Partition) CheckpointSeq() partition.PartitionSeq {
+	p.commitMu.Lock()
+	s := p.checkpointSeq
+	p.commitMu.Unlock()
+	return s
+}
+
+func (p *Partition) NextQueueID() uint64 {
+	p.commitMu.Lock()
+	n := p.qidSeq.HighWater()
+	p.commitMu.Unlock()
+	return n
+}
+
+// WALReclaimFloor returns the lowest non-zero WAL sequence (GroupLSN) still
+// needed for crash recovery across coldstore and un-checkpointed hot/metadata
+// mutations. Returns 0 only when all state is durably persisted.
+func (p *Partition) WALReclaimFloor() uint64 {
+	p.commitMu.Lock()
+	hotFloor := p.minUncheckpointedWALSeq
+	p.commitMu.Unlock()
+
+	coldFloor := p.cold.WALReclaimFloor()
+	return minNonZero(coldFloor, hotFloor)
+}
+
+func minNonZero(a, b uint64) uint64 {
+	if a == 0 {
+		return b
+	}
+	if b == 0 {
+		return a
+	}
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func addClampedMS(base, delta int64) int64 {
+	if delta > 0 && base > math.MaxInt64-delta {
+		return math.MaxInt64
+	}
+	if delta < 0 && base < math.MinInt64-delta {
+		return math.MinInt64
+	}
+	return base + delta
+}
+
+// Stats returns a point-in-time snapshot of Partition counts and watermarks.
+func (p *Partition) Stats() Stats {
+	p.commitMu.Lock()
+	st := Stats{
+		AppliedSeq:               p.appliedSeq,
+		CommittedSeq:             p.committedSeq,
+		StagedSeq:                p.stagedSeq,
+		CheckpointSeq:            p.checkpointSeq,
+		NextQueueID:              p.qidSeq.HighWater(),
+		OwnershipEpoch:           p.ownershipEpoch,
+		InProgItems:              int64(p.inProg.Len()),
+		ProvisionalItems:         p.prov.Len(),
+		FollowerColdPayloadReads: p.followerColdPayloadReads.Load(),
+		FollowerExactIndexProbes: p.followerExactIndexProbes.Load(),
+	}
+	p.commitMu.Unlock()
+
+	for i := range p.stripes {
+		s := &p.stripes[i]
+		s.mu.Lock()
+		for qid := range s.liveQIDs {
+			if _, d, ok := s.store.LookupByID(qid); ok {
+				st.LivePointers++
+				st.HotItems += int64(d.HotLen())
+				st.ColdItems += int64(d.ColdCount())
+			}
+		}
+		s.mu.Unlock()
+	}
+	return st
+}
+
+// LookupQueueID returns the deterministic durable QueueID for ptr if live.
+func (p *Partition) LookupQueueID(ptr queue.PointerKey) (uint64, bool) {
+	st := &p.stripes[ptr.StripeIndex()]
+	st.mu.Lock()
+	_, d, ok := st.store.LookupByPointer(ptr)
+	var qid uint64
+	if ok {
+		qid = d.QueueID()
+	}
+	st.mu.Unlock()
+	return qid, ok
+}
+
+// PointerCounts returns descriptor counts and park status for ptr.
+func (p *Partition) PointerCounts(ptr queue.PointerKey) (hotLen, coldCount, inProgCount uint32, provCount uint16, parked bool, ok bool) {
+	st := &p.stripes[ptr.StripeIndex()]
+	st.mu.Lock()
+	_, d, found := st.store.LookupByPointer(ptr)
+	if found {
+		hotLen = d.HotLen()
+		coldCount = d.ColdCount()
+		inProgCount = d.InProgCount()
+		provCount = d.ProvisionalCount()
+		parked = d.HasFlag(desc.FlagParked)
+	}
+	st.mu.Unlock()
+	return hotLen, coldCount, inProgCount, provCount, parked, found
+}
+
+// GetInProg returns a copy of the logical InProgEntry for itemKey, if leased.
+func (p *Partition) GetInProg(itemKey queue.ItemKey) (InProgEntry, bool) {
+	return p.inProg.Get(itemKey)
+}
+
+func (p *Partition) IsScopePaused(level uint8, scopeID [16]byte) bool {
+	return p.tracker.isScopePaused(level, scopeID)
+}
+
+func (p *Partition) ResolvePriority(ptr queue.PointerKey) uint16 {
+	return p.tracker.resolvePriority(ptr)
+}
+
+// Instrumented choke points enforcing zero follower cold reads and zero
+// follower exact-index probes.
+
+func (p *Partition) resolveExactItem(ctx context.Context, queueID uint64, itemKey queue.ItemKey, enqueueSeq uint64) (coldlog.PayloadRef, bool, error) {
+	if p.Role() == RoleFollower {
+		p.followerExactIndexProbes.Add(1)
+		assertInvariant(false, "follower performed ResolveExactItem exact-index probe")
+	}
+	return p.cold.ResolveExactItem(ctx, queueID, itemKey, enqueueSeq)
+}
+
+func (p *Partition) lookupColdByItemKey(ctx context.Context, queueID uint64, itemKey queue.ItemKey) (coldstore.ColdItem, bool, error) {
+	if p.Role() == RoleFollower {
+		p.followerExactIndexProbes.Add(1)
+		assertInvariant(false, "follower performed LookupByItemKey exact-index probe")
+	}
+	return p.cold.LookupByItemKey(ctx, queueID, itemKey)
+}
+
+func (p *Partition) readColdPayloadBatch(ctx context.Context, tenantID uint64, refs []coldlog.PayloadRef) (*coldstore.PayloadBatchLease, error) {
+	if p.Role() == RoleFollower {
+		p.followerColdPayloadReads.Add(1)
+		assertInvariant(false, "follower performed cold ReadPayloadBatch read")
+	}
+	return p.cold.ReadPayloadBatch(ctx, tenantID, refs)
+}
+
+// ReadLeasedPayload returns the payload bytes of an actively leased item on
+// the Primary. For cold items (including after failover promotion), this lazily
+// resolves the replica-local PayloadRef via coldstore.ResolveExactItem and
+// reads via coldstore.ReadPayloadBatch without allocating hot Arena bytes.
+func (p *Partition) ReadLeasedPayload(ctx context.Context, itemKey queue.ItemKey) ([]byte, error) {
+	if p.closedAtomic.Load() {
+		return nil, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return nil, ErrNotPrimary
+	}
+	entry, ok := p.inProg.Get(itemKey)
+	if !ok {
+		return nil, queue.ErrNotFound
+	}
+	body, err := p.readEntryBodyPrimary(ctx, entry)
+	if err != nil {
+		return nil, err
+	}
+	return body.Payload, nil
+}
+
+// GetItemPayload reads a queued or leased item's payload on the Primary without
+// mutating queue state and without allocating hot Arena bytes for cold items.
+func (p *Partition) GetItemPayload(ctx context.Context, ptr queue.PointerKey, itemKey queue.ItemKey) ([]byte, bool, error) {
+	if p.closedAtomic.Load() {
+		return nil, false, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return nil, false, ErrNotPrimary
+	}
+	if entry, ok := p.inProg.Get(itemKey); ok {
+		body, err := p.readEntryBodyPrimary(ctx, entry)
+		if err != nil {
+			return nil, false, err
+		}
+		return body.Payload, true, nil
+	}
+
+	st := &p.stripes[ptr.StripeIndex()]
+	st.mu.Lock()
+	h, d, found := st.store.LookupByPointer(ptr)
+	if !found {
+		st.mu.Unlock()
+		return nil, false, nil
+	}
+	qid := d.QueueID()
+	coldCount := d.ColdCount()
+	hotItem, inHot, _ := st.store.GetByID(h, itemKey)
+	st.mu.Unlock()
+
+	if inHot {
+		raw, ok := p.arena.BytesCopy(ArenaHandle(hotItem.PayloadRef))
+		if !ok {
+			return nil, false, queue.ErrNotFound
+		}
+		body, err := decodeItemBody(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		return body.Payload, true, nil
+	}
+
+	if coldCount == 0 {
+		return nil, false, nil
+	}
+	ci, ok, err := p.lookupColdByItemKey(ctx, qid, itemKey)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	if p.tracker.isItemTombstoned(ci.ItemKey, ci.EnqueueSeq) {
+		return nil, false, nil
+	}
+	body, err := func() (itemBody, error) {
+		lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
+		if rerr != nil {
+			return itemBody{}, rerr
+		}
+		defer lease.Release()
+		return decodeItemBody(lease.Payload(0))
+	}()
+	if err != nil {
+		return nil, false, err
+	}
+	if p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
+		return nil, false, nil
+	}
+	return body.Payload, true, nil
+}
+
+func tenantIDFromL1(l1 [16]byte) uint64 {
+	return binary.BigEndian.Uint64(l1[0:8])
+}
+
+func (p *Partition) readEntryBodyPrimary(ctx context.Context, entry InProgEntry) (itemBody, error) {
+	if !entry.IsCold && entry.HotHandle != 0 {
+		raw, ok := p.arena.BytesCopy(entry.HotHandle)
+		if !ok {
+			return itemBody{}, queue.ErrNotFound
+		}
+		return decodeItemBody(raw)
+	}
+	ref, ok, err := p.resolveExactItem(ctx, entry.QueueID, entry.ItemKey, entry.EnqueueSeq)
+	if err != nil {
+		return itemBody{}, err
+	}
+	if !ok {
+		return itemBody{}, queue.ErrNotFound
+	}
+	lease, err := p.readColdPayloadBatch(ctx, tenantIDFromL1(entry.Pointer.Scope.L1), []coldlog.PayloadRef{ref})
+	if err != nil {
+		return itemBody{}, err
+	}
+	defer lease.Release()
+	return decodeItemBody(lease.Payload(0))
+}
+
+// Primary mutation commands.
+
+func validateEnqueueReq(req *queue.EnqueueReq) (queue.ItemKey, error) {
+	if len(req.ItemID) == 0 || len(req.ItemID) > queue.MaxItemIDBytes {
+		return queue.ItemKey{}, queue.ErrInvalidArg
+	}
+	if len(req.ConstraintKeys) > queue.MaxConstraintKeysBytes {
+		return queue.ItemKey{}, queue.ErrInvalidArg
+	}
+	if len(req.Payload) > queue.MaxItemPayloadBytes {
+		return queue.ItemKey{}, queue.ErrInvalidArg
+	}
+	return queue.HashItemID(req.ItemID), nil
+}
+
+func makeEnqueueWALOp(req queue.EnqueueReq, itemKey queue.ItemKey, nowMS int64) WALOp {
+	return WALOp{
+		Kind:           OpEnqueue,
+		NowMS:          nowMS,
+		Pointer:        req.Pointer,
+		ItemID:         slices.Clone(req.ItemID),
+		ItemKey:        itemKey,
+		GroupID:        req.GroupID,
+		AtMS:           req.AtMS,
+		Flags:          req.Flags,
+		Attempt:        req.Attempt,
+		PointerFlags:   req.PointerFlags,
+		Sequential:     req.Sequential || (req.PointerFlags&queue.PointerFlagSequential != 0),
+		ConstraintKeys: slices.Clone(req.ConstraintKeys),
+		Payload:        slices.Clone(req.Payload),
+	}
+}
+
+// Enqueue appends one item onto req.Pointer.
+func (p *Partition) Enqueue(ctx context.Context, req queue.EnqueueReq) (EnqueueResp, error) {
+	if p.closedAtomic.Load() {
+		return EnqueueResp{}, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return EnqueueResp{}, ErrNotPrimary
+	}
+	itemKey, err := validateEnqueueReq(&req)
+	if err != nil {
+		return EnqueueResp{}, err
+	}
+
+	op := makeEnqueueWALOp(req, itemKey, p.clock.NowMS())
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return EnqueueResp{}, err
+	}
+	if out.err != nil {
+		if len(out.enqueueResps) > 0 {
+			return out.enqueueResps[0], out.err
+		}
+		return EnqueueResp{ItemKey: itemKey}, out.err
+	}
+	if len(out.enqueueResps) == 0 {
+		return EnqueueResp{Seq: out.firstSeq, ItemKey: itemKey}, nil
+	}
+	return out.enqueueResps[0], nil
+}
+
+// EnqueueBatch appends multiple items atomically in one OpEnqueueBatch op.
+func (p *Partition) EnqueueBatch(ctx context.Context, reqs []queue.EnqueueReq) ([]EnqueueResp, error) {
+	if p.closedAtomic.Load() {
+		return nil, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return nil, ErrNotPrimary
+	}
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	nowMS := p.clock.NowMS()
+	children := make([]WALOp, len(reqs))
+	seen := make(map[queue.ItemKey]struct{}, len(reqs))
+	for i, req := range reqs {
+		itemKey, err := validateEnqueueReq(&req)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[itemKey]; dup {
+			return nil, queue.ErrDuplicateItem
+		}
+		seen[itemKey] = struct{}{}
+		children[i] = makeEnqueueWALOp(req, itemKey, nowMS)
+	}
+	op := WALOp{
+		Kind:  OpEnqueueBatch,
+		NowMS: nowMS,
+		Items: children,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return nil, err
+	}
+	if out.err != nil {
+		return out.enqueueResps, out.err
+	}
+	return out.enqueueResps, nil
+}
+
+// checkColdDuplicateCommitLocked checks coldstore for an existing live copy of
+// (ptr, itemKey) using the Bloom-prefix-indexed 0x7B lookup. Must only be
+// invoked on RolePrimary under commitMu (never on RoleFollower).
+func (p *Partition) checkColdDuplicateCommitLocked(ctx context.Context, ptr queue.PointerKey, itemKey queue.ItemKey) (bool, [16]byte, error) {
+	if p.Role() != RolePrimary {
+		return false, [16]byte{}, nil
+	}
+	st := &p.stripes[ptr.StripeIndex()]
+	st.mu.Lock()
+	_, d, ok := st.store.LookupByPointer(ptr)
+	if !ok || d.ColdCount() == 0 {
+		st.mu.Unlock()
+		return false, [16]byte{}, nil
+	}
+	qid := d.QueueID()
+	st.mu.Unlock()
+
+	ci, found, err := p.lookupColdByItemKey(ctx, qid, itemKey)
+	if err != nil || !found {
+		return false, [16]byte{}, err
+	}
+	if p.tracker.isItemTombstoned(ci.ItemKey, ci.EnqueueSeq) {
+		return false, [16]byte{}, nil
+	}
+	body, derr := func() (itemBody, error) {
+		lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
+		if rerr != nil {
+			return itemBody{}, rerr
+		}
+		defer lease.Release()
+		return decodeItemBody(lease.Payload(0))
+	}()
+	if derr != nil {
+		return false, [16]byte{}, derr
+	}
+	if p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
+		return false, [16]byte{}, nil
+	}
+	return true, body.GroupID, nil
+}
+
+type dueCandidate struct {
+	atMS                int64
+	itemKey             queue.ItemKey
+	enqueueSeq          uint64
+	isCold              bool
+	hotItem             desc.HotItem
+	coldItem            coldstore.ColdItem
+	body                itemBody
+	scavengeCount       uint32
+	provisionalExpiries uint32
+	encodedLen          uint32
+}
+
+func compareDueCandidate(a, b dueCandidate) int {
+	if a.atMS < b.atMS {
+		return -1
+	}
+	if a.atMS > b.atMS {
+		return 1
+	}
+	return bytes.Compare(a.itemKey[:], b.itemKey[:])
+}
+
+// ClaimBatch leases up to req.MaxItems due items from req.Pointer in exact
+// ascending (AtMS, ItemKey) order across both hot and cold tiers.
+// Cold items are read exclusively via coldstore.ReadPayloadBatch (zero hot
+// Arena bytes allocated).
+func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBatchResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if p.closedAtomic.Load() {
+		return ClaimBatchResp{}, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ClaimBatchResp{}, ErrNotPrimary
+	}
+	if req.MaxItems <= 0 {
+		return ClaimBatchResp{}, nil
+	}
+	if len(req.ClientID) > queue.MaxClientIDBytes {
+		return ClaimBatchResp{}, queue.ErrInvalidArg
+	}
+	if p.tracker.isPointerPaused(req.Pointer) {
+		return ClaimBatchResp{}, nil
+	}
+
+	nowMS := p.clock.NowMS()
+	cutoffMS := nowMS
+	if req.LookaheadMS > 0 {
+		cutoffMS = addClampedMS(nowMS, req.LookaheadMS)
+	}
+
+	ttlMS := req.LeaseTTLMS
+	if ttlMS <= 0 {
+		if req.Provisional {
+			ttlMS = p.cfg.DefaultProvisionalTTLMS
+		} else {
+			ttlMS = p.cfg.DefaultLeaseTTLMS
+		}
+	}
+	expiresAtMS := addClampedMS(nowMS, ttlMS)
+
+	// Step 1: Snapshot pointer metadata & due hot candidates under QueueStripe.
+	// Expired FlagParked is cleared deterministically via WAL apply rather than
+	// mutated locally on Primary alone.
+	st := &p.stripes[req.Pointer.StripeIndex()]
+	st.mu.Lock()
+	h, d, found := st.store.LookupByPointer(req.Pointer)
+	if !found {
+		st.mu.Unlock()
+		return ClaimBatchResp{}, nil
+	}
+	if d.HasFlag(desc.FlagParked) {
+		if ps, hasPark := st.store.GetParkSide(h); hasPark && nowMS < ps.WakeAtMS {
+			st.mu.Unlock()
+			return ClaimBatchResp{Parked: true, WakeAtMS: ps.WakeAtMS}, nil
+		}
+	}
+	seqMode := req.Sequential || d.HasFlag(desc.FlagSequential)
+	if seqMode && (d.InProgCount() > 0 || d.ProvisionalCount() > 0) {
+		st.mu.Unlock()
+		return ClaimBatchResp{}, nil
+	}
+
+	maxItems := req.MaxItems
+	if seqMode && maxItems > 1 {
+		maxItems = 1
+	}
+
+	qid := d.QueueID()
+	coldCount := d.ColdCount()
+	hotItems, _ := st.store.PeekDueBatch(h, maxItems+32, cutoffMS, func(k queue.ItemKey) bool {
+		return p.prov.IsReserved(k) || p.inProg.Contains(k)
+	}, nil)
+	st.mu.Unlock()
+
+	// Step 2: Merge hot + cold metadata in ascending (AtMS, ItemKey) order and
+	// fetch cold payloads in small batches so unneeded cold payloads are never
+	// read and >32 bounded-BulkCancel tombstones never starve live items.
+	hotCandidates := make([]dueCandidate, 0, len(hotItems))
+	hotKeys := make(map[queue.ItemKey]struct{}, len(hotItems))
+	for _, hi := range hotItems {
+		if p.inProg.Contains(hi.ItemKey) || p.prov.IsReserved(hi.ItemKey) {
+			continue
+		}
+		if p.tracker.isCanceled(hi.ItemKey, hi.GroupID, req.Pointer.Scope.L4, hi.EnqueueSeq) {
+			continue
+		}
+		hotKeys[hi.ItemKey] = struct{}{}
+		hotCandidates = append(hotCandidates, dueCandidate{
+			atMS:                hi.AtMS,
+			itemKey:             hi.ItemKey,
+			enqueueSeq:          hi.EnqueueSeq,
+			isCold:              false,
+			hotItem:             hi,
+			scavengeCount:       uint32(hi.ScavengeCount),
+			provisionalExpiries: uint32(hi.ProvisionalExpiries),
+		})
+	}
+
+	var live []dueCandidate
+	scanLimit := maxItems + p.inProg.CountByPointer(req.Pointer) + p.prov.CountByPointer(req.Pointer) + 32
+	maxScanLimit := int(coldCount) + p.inProg.CountByPointer(req.Pointer) + p.prov.CountByPointer(req.Pointer) + 256
+	if maxScanLimit < scanLimit {
+		maxScanLimit = scanLimit
+	}
+
+	for {
+		var coldItems []coldstore.ColdItem
+		if coldCount > 0 {
+			var err error
+			coldItems, err = p.cold.ScanDueOrder(ctx, qid, cutoffMS, scanLimit)
+			if err != nil {
+				return ClaimBatchResp{}, err
+			}
+		}
+
+		// Merge hot + cold metadata before fetching payloads.
+		merged := make([]dueCandidate, 0, len(hotCandidates)+len(coldItems))
+		merged = append(merged, hotCandidates...)
+		seenKey := make(map[queue.ItemKey]struct{}, len(hotCandidates)+len(coldItems))
+		for k := range hotKeys {
+			seenKey[k] = struct{}{}
+		}
+		for _, ci := range coldItems {
+			if _, dup := seenKey[ci.ItemKey]; dup {
+				continue
+			}
+			if p.inProg.Contains(ci.ItemKey) || p.prov.IsReserved(ci.ItemKey) {
+				continue
+			}
+			if p.tracker.isItemTombstoned(ci.ItemKey, ci.EnqueueSeq) {
+				continue
+			}
+			seenKey[ci.ItemKey] = struct{}{}
+			merged = append(merged, dueCandidate{
+				atMS:       ci.AtMS,
+				itemKey:    ci.ItemKey,
+				enqueueSeq: ci.EnqueueSeq,
+				isCold:     true,
+				coldItem:   ci,
+				encodedLen: ci.EncodedLen,
+			})
+		}
+		slices.SortFunc(merged, compareDueCandidate)
+
+		// Resolve payloads lazily in batches of up to maxItems so we never read
+		// cold payloads beyond the needed items.
+		live = live[:0]
+		for offset := 0; offset < len(merged) && len(live) < maxItems; {
+			need := maxItems - len(live)
+			chunkEnd := min(offset+need, len(merged))
+			var batchColdRefs []coldlog.PayloadRef
+			var batchColdPos []int
+			for idx := offset; idx < chunkEnd; idx++ {
+				if merged[idx].isCold {
+					batchColdRefs = append(batchColdRefs, merged[idx].coldItem.Ref)
+					batchColdPos = append(batchColdPos, idx)
+				}
+			}
+			if len(batchColdRefs) > 0 {
+				if err := func() error {
+					lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(req.Pointer.Scope.L1), batchColdRefs)
+					if rerr != nil {
+						return rerr
+					}
+					defer lease.Release()
+					for i, pos := range batchColdPos {
+						body, derr := decodeItemBody(lease.Payload(i))
+						if derr != nil {
+							return derr
+						}
+						merged[pos].body = body
+						merged[pos].scavengeCount = body.ScavengeCount
+						merged[pos].provisionalExpiries = body.ProvisionalExpiries
+					}
+					return nil
+				}(); err != nil {
+					return ClaimBatchResp{}, err
+				}
+			}
+			for idx := offset; idx < chunkEnd && len(live) < maxItems; idx++ {
+				c := merged[idx]
+				if c.isCold {
+					if p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) {
+						continue
+					}
+					live = append(live, c)
+				} else {
+					raw, ok := p.arena.BytesCopy(ArenaHandle(c.hotItem.PayloadRef))
+					if !ok {
+						continue
+					}
+					body, derr := decodeItemBody(raw)
+					if derr != nil {
+						return ClaimBatchResp{}, derr
+					}
+					c.body = body
+					c.encodedLen = uint32(len(raw))
+					if body.ScavengeCount > c.scavengeCount {
+						c.scavengeCount = body.ScavengeCount
+					}
+					if body.ProvisionalExpiries > c.provisionalExpiries {
+						c.provisionalExpiries = body.ProvisionalExpiries
+					}
+					live = append(live, c)
+				}
+			}
+			offset = chunkEnd
+		}
+
+		// Expand cold scan if we hit scanLimit and still need more items (e.g., >32 bounded BulkCancel skips).
+		if len(live) < maxItems && coldCount > 0 && len(coldItems) == scanLimit && scanLimit < maxScanLimit {
+			nextLimit := scanLimit * 2
+			if nextLimit > maxScanLimit {
+				nextLimit = maxScanLimit
+			}
+			scanLimit = nextLimit
+			continue
+		}
+		break
+	}
+
+	if len(live) == 0 {
+		rem, nextAt := p.pointerRemainingAndNextAt(ctx, req.Pointer)
+		return ClaimBatchResp{RemainingCount: rem, NextAtMS: nextAt}, nil
+	}
+
+	// Step 3a: Volatile provisional reservation path (0 WAL, 0 hot Arena for cold).
+	if req.Provisional {
+		epoch := p.OwnershipEpoch()
+		claimed := make([]ClaimedItem, 0, len(live))
+		allowReserve := func() bool {
+			return !p.closedAtomic.Load() &&
+				p.Role() == RolePrimary &&
+				p.epochAtomic.Load() == uint64(epoch)
+		}
+
+		st.mu.Lock()
+		h, d, found = st.store.LookupByPointer(req.Pointer)
+		if found && allowReserve() {
+			if !d.HasFlag(desc.FlagParked) || func() bool {
+				ps, has := st.store.GetParkSide(h)
+				return !has || nowMS >= ps.WakeAtMS
+			}() {
+				for _, c := range live {
+					if seqMode && (d.InProgCount() > 0 || d.ProvisionalCount() > 0) {
+						break
+					}
+					if p.inProg.Contains(c.itemKey) {
+						continue
+					}
+					if p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) {
+						continue
+					}
+					var hotHandle ArenaHandle
+					if !c.isCold {
+						hi, exists, _ := st.store.GetByID(h, c.itemKey)
+						if !exists {
+							continue
+						}
+						hotHandle = ArenaHandle(hi.PayloadRef)
+					} else if d.ColdCount() == 0 {
+						continue
+					}
+					tok, reserved, rerr := p.prov.ReserveIf(p.partID, epoch, allowReserve, provEntry{
+						QueueID:             qid,
+						Pointer:             req.Pointer,
+						ItemKey:             c.itemKey,
+						EnqueueSeq:          c.enqueueSeq,
+						GroupID:             c.body.GroupID,
+						AtMS:                c.atMS,
+						Flags:               c.body.Flags,
+						Attempt:             c.body.Attempt,
+						ScavengeCount:       c.scavengeCount,
+						ProvisionalExpiries: c.provisionalExpiries,
+						EncodedLen:          c.encodedLen,
+						ClaimedAtMS:         nowMS,
+						LeaseExpiresAtMS:    expiresAtMS,
+						ClientID:            req.ClientID,
+						HotHandle:           hotHandle,
+						IsCold:              c.isCold,
+					})
+					if rerr != nil {
+						st.mu.Unlock()
+						return ClaimBatchResp{}, rerr
+					}
+					if !reserved {
+						continue
+					}
+					_, _ = st.store.AddProvisional(h, 1)
+					claimed = append(claimed, ClaimedItem{
+						Pointer:             req.Pointer,
+						ItemID:              c.body.ItemID,
+						ItemKey:             c.itemKey,
+						GroupID:             c.body.GroupID,
+						AtMS:                c.atMS,
+						EnqueueSeq:          c.enqueueSeq,
+						Flags:               c.body.Flags,
+						ConstraintKeys:      c.body.ConstraintKeys,
+						Payload:             c.body.Payload,
+						Token:               tok,
+						LeaseExpiresAtMS:    expiresAtMS,
+						ClientID:            req.ClientID,
+						Provisional:         true,
+						Attempt:             c.body.Attempt,
+						ScavengeCount:       c.scavengeCount,
+						ProvisionalExpiries: c.provisionalExpiries,
+						IsCold:              c.isCold,
+					})
+				}
+			}
+		}
+		st.mu.Unlock()
+
+		rem, nextAt := p.pointerRemainingAndNextAt(ctx, req.Pointer)
+		return ClaimBatchResp{
+			Items:          claimed,
+			RemainingCount: rem,
+			NextAtMS:       nextAt,
+		}, nil
+	}
+
+	// Step 3b: Replicated confirmed Claim path (logical-only WALOp, zero PayloadRef).
+	ops := make([]WALOp, len(live))
+	for i, c := range live {
+		ops[i] = WALOp{
+			Kind:                OpClaim,
+			NowMS:               nowMS,
+			Pointer:             req.Pointer,
+			ItemKey:             c.itemKey,
+			GroupID:             c.body.GroupID,
+			AtMS:                c.atMS,
+			EnqueueSeq:          c.enqueueSeq,
+			Flags:               c.body.Flags,
+			Attempt:             c.body.Attempt,
+			LeaseExpiresAtMS:    expiresAtMS,
+			ClientID:            req.ClientID,
+			ScavengeCount:       c.scavengeCount,
+			ProvisionalExpiries: c.provisionalExpiries,
+		}
+	}
+
+	out, err := p.submitPrimaryOps(ctx, ops)
+	if err != nil {
+		return ClaimBatchResp{}, err
+	}
+
+	claimed := make([]ClaimedItem, 0, len(live))
+	for i, c := range live {
+		if i >= len(out.claimTokens) || !out.claimTokens[i].IsValid() {
+			continue
+		}
+		claimed = append(claimed, ClaimedItem{
+			Pointer:             req.Pointer,
+			ItemID:              c.body.ItemID,
+			ItemKey:             c.itemKey,
+			GroupID:             c.body.GroupID,
+			AtMS:                c.atMS,
+			EnqueueSeq:          c.enqueueSeq,
+			Flags:               c.body.Flags,
+			ConstraintKeys:      c.body.ConstraintKeys,
+			Payload:             c.body.Payload,
+			Token:               out.claimTokens[i],
+			LeaseExpiresAtMS:    expiresAtMS,
+			ClientID:            req.ClientID,
+			Provisional:         false,
+			Attempt:             c.body.Attempt,
+			ScavengeCount:       c.scavengeCount,
+			ProvisionalExpiries: c.provisionalExpiries,
+			IsCold:              c.isCold,
+		})
+	}
+
+	rem, nextAt := p.pointerRemainingAndNextAt(ctx, req.Pointer)
+	return ClaimBatchResp{
+		Items:          claimed,
+		RemainingCount: rem,
+		NextAtMS:       nextAt,
+	}, nil
+}
+
+func (p *Partition) pointerRemainingAndNextAt(ctx context.Context, ptr queue.PointerKey) (int64, int64) {
+	st := &p.stripes[ptr.StripeIndex()]
+	st.mu.Lock()
+	h, d, found := st.store.LookupByPointer(ptr)
+	if !found {
+		st.mu.Unlock()
+		return 0, 0
+	}
+	hotLen := int64(d.HotLen())
+	coldCnt := int64(d.ColdCount())
+	provCnt := int64(d.ProvisionalCount())
+	qid := d.QueueID()
+	hotMin, hasHot := d.HotMinAtMS()
+	coldMin, _, hasCold := st.store.ColdMeta(h)
+	st.mu.Unlock()
+
+	rem := hotLen + coldCnt - provCnt
+	if rem < 0 {
+		rem = 0
+	}
+	var nextAt int64
+	hasNext := false
+	if hasHot {
+		nextAt = hotMin
+		hasNext = true
+	}
+	if hasCold && coldCnt > 0 && coldMin != desc.EmptyWatermarkMS {
+		if !hasNext || coldMin < nextAt {
+			nextAt = coldMin
+			hasNext = true
+		}
+	} else if coldCnt > 0 && !hasNext && ctx != nil {
+		if items, err := p.cold.ScanDueOrder(ctx, qid, math.MaxInt64, 1); err == nil && len(items) > 0 {
+			nextAt = items[0].AtMS
+		}
+	}
+	return rem, nextAt
+}
+
+// ConfirmLease promotes a volatile provisional reservation into a replicated
+// confirmed lease fenced by LogicalLeaseToken.
+func (p *Partition) ConfirmLease(ctx context.Context, req ConfirmLeaseReq) (ConfirmLeaseResp, error) {
+	if p.closedAtomic.Load() {
+		return ConfirmLeaseResp{}, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ConfirmLeaseResp{}, ErrNotPrimary
+	}
+	if err := req.Token.ValidateForPartition(p.partID, p.OwnershipEpoch()); err != nil {
+		return ConfirmLeaseResp{}, err
+	}
+	if !queue.IsLocalVolatileToken(req.Token.Token) {
+		return ConfirmLeaseResp{}, queue.ErrInvalidLease
+	}
+	pe, ok := p.prov.Lookup(req.ItemKey)
+	if !ok || pe.Token != req.Token {
+		if !ok && p.tracker.hasItemCancel(req.ItemKey) {
+			return ConfirmLeaseResp{}, queue.ErrCanceled
+		}
+		return ConfirmLeaseResp{}, queue.ErrInvalidLease
+	}
+
+	nowMS := p.clock.NowMS()
+	ttlMS := req.LeaseTTLMS
+	if ttlMS <= 0 {
+		ttlMS = p.cfg.DefaultLeaseTTLMS
+	}
+	clientID := req.ClientID
+	if clientID == "" {
+		clientID = pe.ClientID
+	}
+
+	op := WALOp{
+		Kind:                OpConfirmLease,
+		NowMS:               nowMS,
+		Pointer:             pe.Pointer,
+		ItemKey:             pe.ItemKey,
+		GroupID:             pe.GroupID,
+		AtMS:                pe.AtMS,
+		EnqueueSeq:          pe.EnqueueSeq,
+		Flags:               pe.Flags,
+		Attempt:             pe.Attempt,
+		HasToken:            true,
+		Token:               req.Token,
+		LeaseExpiresAtMS:    addClampedMS(nowMS, ttlMS),
+		ClientID:            clientID,
+		ScavengeCount:       pe.ScavengeCount,
+		ProvisionalExpiries: pe.ProvisionalExpiries,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return ConfirmLeaseResp{}, err
+	}
+	if out.err != nil {
+		return ConfirmLeaseResp{}, out.err
+	}
+	return ConfirmLeaseResp{
+		Token:            out.confirmToken,
+		LeaseExpiresAtMS: out.confirmExpires,
+	}, nil
+}
+
+// ExtendLease extends an active replicated lease fenced by LogicalLeaseToken.
+func (p *Partition) ExtendLease(ctx context.Context, req ExtendLeaseReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	if err := req.Token.ValidateForPartition(p.partID, p.OwnershipEpoch()); err != nil {
+		return err
+	}
+	entry, ok := p.inProg.Validate(req.ItemKey, req.Token)
+	if !ok {
+		if !p.inProg.Contains(req.ItemKey) && p.tracker.hasItemCancel(req.ItemKey) {
+			return queue.ErrCanceled
+		}
+		return queue.ErrInvalidLease
+	}
+
+	nowMS := p.clock.NowMS()
+	ttlMS := req.NewLeaseTTLMS
+	if ttlMS <= 0 {
+		ttlMS = p.cfg.DefaultLeaseTTLMS
+	}
+	op := WALOp{
+		Kind:             OpExtendLease,
+		NowMS:            nowMS,
+		Pointer:          entry.Pointer,
+		ItemKey:          req.ItemKey,
+		EnqueueSeq:       entry.EnqueueSeq,
+		HasToken:         true,
+		Token:            req.Token,
+		LeaseExpiresAtMS: addClampedMS(nowMS, ttlMS),
+		ClientID:         req.ClientID,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// Requeue returns an actively leased item back to the queue.
+func (p *Partition) Requeue(ctx context.Context, req RequeueReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	if err := req.Token.ValidateForPartition(p.partID, p.OwnershipEpoch()); err != nil {
+		return err
+	}
+	if req.ReplacePayload && len(req.Payload) > queue.MaxItemPayloadBytes {
+		return queue.ErrInvalidArg
+	}
+	entry, ok := p.inProg.Validate(req.ItemKey, req.Token)
+	if !ok {
+		return queue.ErrInvalidLease
+	}
+
+	nowMS := p.clock.NowMS()
+	op := WALOp{
+		Kind:                OpRequeue,
+		NowMS:               nowMS,
+		Pointer:             entry.Pointer,
+		ItemKey:             req.ItemKey,
+		GroupID:             entry.GroupID,
+		AtMS:                req.NewAtMS,
+		EnqueueSeq:          entry.EnqueueSeq,
+		HasToken:            true,
+		Token:               req.Token,
+		ReplacePayload:      req.ReplacePayload,
+		ClientID:            req.ClientID,
+		ScavengeCount:       entry.ScavengeCount,
+		ProvisionalExpiries: entry.ProvisionalExpiries,
+	}
+	if req.NewPointer != nil && *req.NewPointer != entry.Pointer {
+		op.HasNewPointer = true
+		op.NewPointer = *req.NewPointer
+	}
+	if req.Flags != nil {
+		op.HasFlags = true
+		op.Flags = *req.Flags
+	}
+	newAttempt := entry.Attempt + 1
+	if req.Attempt != nil {
+		newAttempt = *req.Attempt
+		op.HasAttempt = true
+		op.Attempt = *req.Attempt
+	} else {
+		op.HasAttempt = true
+		op.Attempt = newAttempt
+	}
+	if req.ReplacePayload {
+		op.Payload = slices.Clone(req.Payload)
+	}
+
+	// Whenever AtMS, Pointer, Flags, Attempt, or Payload changes, Primary always
+	// carries (ItemID, ConstraintKeys, Payload) regardless of Primary's local
+	// hot/cold placement so Followers whose local tier differs replay with zero
+	// cold reads and zero exact-index probes.
+	needsRewrite := req.ReplacePayload || op.HasNewPointer || req.NewAtMS != entry.AtMS || op.HasFlags || newAttempt != entry.Attempt
+	if needsRewrite {
+		body, err := p.readEntryBodyPrimary(ctx, entry)
+		if err != nil {
+			return err
+		}
+		if req.ReplacePayload {
+			body.Payload = req.Payload
+		}
+		if op.HasFlags {
+			body.Flags = op.Flags
+		}
+		if op.HasAttempt {
+			body.Attempt = op.Attempt
+		}
+		op.ItemID = body.ItemID
+		op.ConstraintKeys = body.ConstraintKeys
+		op.Payload = body.Payload
+		op.Flags = body.Flags
+		op.Attempt = body.Attempt
+		op.HasCarriedPayload = true
+	}
+
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// AckLease permanently completes and removes an actively leased item.
+func (p *Partition) AckLease(ctx context.Context, req AckLeaseReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	if err := req.Token.ValidateForPartition(p.partID, p.OwnershipEpoch()); err != nil {
+		return err
+	}
+	entry, ok := p.inProg.Validate(req.ItemKey, req.Token)
+	if !ok {
+		return queue.ErrInvalidLease
+	}
+
+	op := WALOp{
+		Kind:       OpAckLease,
+		NowMS:      p.clock.NowMS(),
+		Pointer:    entry.Pointer,
+		ItemKey:    req.ItemKey,
+		GroupID:    entry.GroupID,
+		AtMS:       entry.AtMS,
+		EnqueueSeq: entry.EnqueueSeq,
+		HasToken:   true,
+		Token:      req.Token,
+		ClientID:   req.ClientID,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// CommitLease atomically acknowledges req.Ack and enqueues req.Next in one
+// replicated WAL mutation envelope.
+func (p *Partition) CommitLease(ctx context.Context, req CommitLeaseReq) ([]EnqueueResp, error) {
+	if p.closedAtomic.Load() {
+		return nil, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return nil, ErrNotPrimary
+	}
+	if err := req.Ack.Token.ValidateForPartition(p.partID, p.OwnershipEpoch()); err != nil {
+		return nil, err
+	}
+	entry, ok := p.inProg.Validate(req.Ack.ItemKey, req.Ack.Token)
+	if !ok {
+		return nil, queue.ErrInvalidLease
+	}
+
+	nowMS := p.clock.NowMS()
+	children := make([]WALOp, len(req.Next))
+	seen := make(map[queue.ItemKey]struct{}, len(req.Next))
+	for i, nextReq := range req.Next {
+		itemKey, err := validateEnqueueReq(&nextReq)
+		if err != nil {
+			return nil, err
+		}
+		if itemKey == req.Ack.ItemKey {
+			return nil, queue.ErrDuplicateItem
+		}
+		if _, dup := seen[itemKey]; dup {
+			return nil, queue.ErrDuplicateItem
+		}
+		seen[itemKey] = struct{}{}
+		children[i] = makeEnqueueWALOp(nextReq, itemKey, nowMS)
+	}
+
+	op := WALOp{
+		Kind:       OpCommitLease,
+		NowMS:      nowMS,
+		Pointer:    entry.Pointer,
+		ItemKey:    req.Ack.ItemKey,
+		GroupID:    entry.GroupID,
+		AtMS:       entry.AtMS,
+		EnqueueSeq: entry.EnqueueSeq,
+		HasToken:   true,
+		Token:      req.Ack.Token,
+		ClientID:   req.Ack.ClientID,
+		Items:      children,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return nil, err
+	}
+	if out.err != nil {
+		return nil, out.err
+	}
+	return out.enqueueResps, nil
+}
+
+// CancelItem cancels a specific item across hot, cold, inProg, and provStore.
+func (p *Partition) CancelItem(ctx context.Context, req queue.CancelItemReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	op := WALOp{
+		Kind:    OpCancelItem,
+		NowMS:   p.clock.NowMS(),
+		Pointer: req.Pointer,
+		ItemKey: req.ItemIDHash,
+		GroupID: req.GroupID,
+	}
+
+	// Always populate (AtMS, EnqueueSeq, Pointer) on Primary whether the item is
+	// locally inProg, hot, or cold so Followers whose local tier differs can
+	// delete from coldstore with zero exact-index probes.
+	if ip, ok := p.inProg.Get(req.ItemIDHash); ok {
+		op.AtMS = ip.AtMS
+		op.EnqueueSeq = ip.EnqueueSeq
+		if op.Pointer == (queue.PointerKey{}) {
+			op.Pointer = ip.Pointer
+		}
+	} else if req.Pointer != (queue.PointerKey{}) {
+		st := &p.stripes[req.Pointer.StripeIndex()]
+		st.mu.Lock()
+		h, d, found := st.store.LookupByPointer(req.Pointer)
+		var qid uint64
+		var coldCnt uint32
+		var hi desc.HotItem
+		inHot := false
+		if found {
+			qid = d.QueueID()
+			coldCnt = d.ColdCount()
+			hi, inHot, _ = st.store.GetByID(h, req.ItemIDHash)
+		}
+		st.mu.Unlock()
+
+		if inHot {
+			op.AtMS = hi.AtMS
+			op.EnqueueSeq = hi.EnqueueSeq
+		} else if found && coldCnt > 0 {
+			if ci, ok, err := p.lookupColdByItemKey(ctx, qid, req.ItemIDHash); err == nil && ok {
+				op.AtMS = ci.AtMS
+				op.EnqueueSeq = ci.EnqueueSeq
+			}
+		}
+	}
+
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// CancelGroup cancels all live items belonging to req.GroupID and installs a
+// lazy tombstone in both trackerStore and coldstore.
+func (p *Partition) CancelGroup(ctx context.Context, req queue.CancelGroupReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	op := WALOp{
+		Kind:    OpCancelGroup,
+		NowMS:   p.clock.NowMS(),
+		GroupID: req.GroupID,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// BulkCancel cancels all items under req.GroupScope whose GroupID ULID
+// timestamp lies within [req.StartMS, req.EndMS] inclusive.
+func (p *Partition) BulkCancel(ctx context.Context, req queue.BulkCancelReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	op := WALOp{
+		Kind:    OpBulkCancel,
+		NowMS:   p.clock.NowMS(),
+		ScopeID: req.GroupScope,
+		StartMS: req.StartMS,
+		EndMS:   req.EndMS,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// ParkBucket parks req.Pointer out of ready dispatch until WakeAtMS (or now+TTLMS).
+func (p *Partition) ParkBucket(ctx context.Context, req queue.ParkBucketReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	nowMS := p.clock.NowMS()
+	wakeAt := req.WakeAtMS
+	if wakeAt <= 0 {
+		ttl := req.TTLMS
+		if ttl <= 0 {
+			ttl = p.cfg.MaxParkTTLMS
+		}
+		wakeAt = addClampedMS(nowMS, ttl)
+	}
+	if maxWake := addClampedMS(nowMS, p.cfg.MaxParkTTLMS); wakeAt > maxWake {
+		wakeAt = maxWake
+	}
+	if wakeAt < nowMS {
+		wakeAt = nowMS
+	}
+
+	op := WALOp{
+		Kind:         OpParkBucket,
+		NowMS:        nowMS,
+		Pointer:      req.Pointer,
+		ParkWakeAtMS: wakeAt,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// WakeGroup unparks a specific pointer (if req.Pointer != nil) or all parked
+// pointers matching req.GroupScope.
+func (p *Partition) WakeGroup(ctx context.Context, req queue.WakeGroupReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	op := WALOp{
+		Kind:    OpWakeGroup,
+		NowMS:   p.clock.NowMS(),
+		ScopeID: req.GroupScope,
+	}
+	if req.Pointer != nil {
+		op.HasNewPointer = true
+		op.NewPointer = *req.Pointer
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// Scavenge expires stale volatile provisional reservations in DRAM and stages
+// replicated OpScavenge mutations for up to req.MaxItems expired confirmed leases.
+func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.ScavengeResp, error) {
+	if p.closedAtomic.Load() {
+		return queue.ScavengeResp{}, queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return queue.ScavengeResp{}, ErrNotPrimary
+	}
+	maxItems := req.MaxItems
+	if maxItems <= 0 {
+		maxItems = 256
+	}
+	nowMS := p.clock.NowMS()
+	var resp queue.ScavengeResp
+
+	// 1. Release expired volatile provisional reservations in DRAM (zero WAL).
+	expProv := p.prov.PopExpired(nowMS, maxItems)
+	for _, pe := range expProv {
+		st := &p.stripes[pe.Pointer.StripeIndex()]
+		st.mu.Lock()
+		if h, d, ok := st.store.LookupByPointer(pe.Pointer); ok {
+			if d.ProvisionalCount() > 0 {
+				_, _ = st.store.SubProvisional(h, 1)
+			}
+			if !pe.IsCold {
+				_, _ = st.store.UpdateByID(h, pe.ItemKey, func(it *desc.HotItem) {
+					if it.ProvisionalExpiries < math.MaxUint8 {
+						it.ProvisionalExpiries++
+					}
+				})
+			}
+		}
+		st.mu.Unlock()
+		resp.ProvisionalRequeued++
+		resp.Requeued++
+	}
+
+	rem := maxItems - len(expProv)
+	if rem <= 0 {
+		return resp, nil
+	}
+
+	// 2. Detect expired confirmed leases and build replicated OpScavenge ops.
+	expired := p.inProg.DetectExpired(nowMS, rem)
+	if len(expired) == 0 {
+		return resp, nil
+	}
+
+	ops := make([]WALOp, 0, len(expired))
+	for _, ex := range expired {
+		canceled := p.tracker.isCanceled(ex.ItemKey, ex.GroupID, ex.Pointer.Scope.L4, ex.EnqueueSeq)
+		dropLimit := p.cfg.ScavengeDropLimit > 0 && ex.ScavengeCount+1 >= p.cfg.ScavengeDropLimit
+
+		newAt := addClampedMS(nowMS, req.RequeueDelayMS)
+		st := &p.stripes[ex.Pointer.StripeIndex()]
+		st.mu.Lock()
+		if _, d, ok := st.store.LookupByPointer(ex.Pointer); ok && d.HasFlag(desc.FlagSequential) {
+			newAt = ex.AtMS
+		}
+		st.mu.Unlock()
+
+		op := WALOp{
+			Kind:                OpScavenge,
+			NowMS:               nowMS,
+			Pointer:             ex.Pointer,
+			ItemKey:             ex.ItemKey,
+			GroupID:             ex.GroupID,
+			AtMS:                newAt,
+			EnqueueSeq:          ex.EnqueueSeq,
+			Flags:               ex.Flags,
+			Attempt:             ex.Attempt,
+			HasToken:            true,
+			Token:               ex.Token,
+			ScavengeCount:       ex.ScavengeCount + 1,
+			ProvisionalExpiries: ex.ProvisionalExpiries,
+			IsScavenge:          true,
+			DropItem:            canceled || dropLimit,
+		}
+
+		// Always carry item body for non-drop scavenges regardless of Primary's
+		// local hot/cold placement so Followers whose local tier is cold (including
+		// Sequential pointers where newAt == ex.AtMS) rewrite cleanly with zero
+		// follower cold reads.
+		if !op.DropItem {
+			body, err := p.readEntryBodyPrimary(ctx, ex)
+			if err != nil {
+				if errors.Is(err, queue.ErrNotFound) {
+					continue
+				}
+				return resp, err
+			}
+			op.ItemID = body.ItemID
+			op.ConstraintKeys = body.ConstraintKeys
+			op.Payload = body.Payload
+			op.Flags = body.Flags
+			op.Attempt = body.Attempt
+			op.HasCarriedPayload = true
+		}
+		ops = append(ops, op)
+	}
+
+	if len(ops) == 0 {
+		return resp, nil
+	}
+	out, err := p.submitPrimaryOps(ctx, ops)
+	if err != nil {
+		return resp, err
+	}
+	resp.Requeued += out.scavengeResp.Requeued
+	resp.ConfirmedRequeued += out.scavengeResp.ConfirmedRequeued
+	resp.DroppedCanceled += out.scavengeResp.DroppedCanceled
+	resp.ScavengeDropped += out.scavengeResp.ScavengeDropped
+	return resp, out.err
+}
+
+// SetScopePriority configures a replicated priority for a scope or pointer.
+func (p *Partition) SetScopePriority(ctx context.Context, req queue.SetScopePriorityReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	op := WALOp{
+		Kind:       OpSetScopePriority,
+		NowMS:      p.clock.NowMS(),
+		ScopeLevel: req.Level,
+		ScopeID:    req.ScopeID,
+		Pointer:    req.Pointer,
+		Priority:   req.Priority,
+		Version:    req.Version,
+		Explicit:   req.Explicit,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// PauseScope pauses readiness dispatch for (req.Level, req.ScopeID).
+func (p *Partition) PauseScope(ctx context.Context, req queue.PauseScopeReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	op := WALOp{
+		Kind:       OpPauseScope,
+		NowMS:      p.clock.NowMS(),
+		ScopeLevel: req.Level,
+		ScopeID:    req.ScopeID,
+		Version:    req.Version,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// UnpauseScope unpauses readiness dispatch for (req.Level, req.ScopeID).
+func (p *Partition) UnpauseScope(ctx context.Context, req queue.PauseScopeReq) error {
+	if p.closedAtomic.Load() {
+		return queue.ErrClosed
+	}
+	if p.Role() != RolePrimary {
+		return ErrNotPrimary
+	}
+	op := WALOp{
+		Kind:       OpUnpauseScope,
+		NowMS:      p.clock.NowMS(),
+		ScopeLevel: req.Level,
+		ScopeID:    req.ScopeID,
+		Version:    req.Version,
+	}
+	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
+	if err != nil {
+		return err
+	}
+	return out.err
+}
+
+// TryReclaimBytes implements ArenaEvictor by spilling highest-AtMS hot tail
+// items into coldstore and freeing their Arena handles. Invoked strictly off
+// ElasticArenaBudget.mu and Arena.mu. Holds QueueColdGate -> QueueCommit so
+// spills cannot race with concurrent Apply, Claim, or Checkpoint, and writes
+// to coldstore before freeing handles so storage errors never lose items.
+func (p *Partition) TryReclaimBytes(targetBytes int64) int64 {
+	if targetBytes <= 0 {
+		return 0
+	}
+	p.coldGateMu.Lock()
+	defer p.coldGateMu.Unlock()
+
+	p.commitMu.Lock()
+	defer p.commitMu.Unlock()
+	if p.closed {
+		return 0
+	}
+	appliedSeq := uint64(p.appliedSeq)
+	walSeq := p.lastAppliedWALSeq
+	if walSeq == 0 {
+		walSeq = appliedSeq
+	}
+
+	var freed int64
+	ctx := context.Background()
+	for i := range p.stripes {
+		if freed >= targetBytes {
+			break
+		}
+		st := &p.stripes[i]
+		type spillCandidate struct {
+			qid  uint64
+			item desc.HotItem
+			raw  []byte
+		}
+		var batch []spillCandidate
+
+		st.mu.Lock()
+		projected := freed
+		for qid := range st.liveQIDs {
+			if projected >= targetBytes {
+				break
+			}
+			h, d, ok := st.store.LookupByID(qid)
+			if !ok || d.HotLen() == 0 || d.ProvisionalCount() > 0 {
+				continue
+			}
+			popped, _ := st.store.PopEvictableTail(h, 8, appliedSeq, 0, queue.ItemKey{}, false, nil)
+			if len(popped) == 0 {
+				continue
+			}
+			for _, hi := range popped {
+				raw, exists := p.arena.BytesCopy(ArenaHandle(hi.PayloadRef))
+				if !exists {
+					continue
+				}
+				batch = append(batch, spillCandidate{qid: qid, item: hi, raw: raw})
+				projected += int64(len(raw))
+			}
+		}
+		st.mu.Unlock()
+
+		for _, c := range batch {
+			body, derr := decodeItemBody(c.raw)
+			if derr != nil {
+				st.mu.Lock()
+				if h, _, ok := st.store.LookupByID(c.qid); ok {
+					_ = st.store.PushHot(h, c.item)
+				}
+				st.mu.Unlock()
+				continue
+			}
+			if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
+				QueueID:     c.qid,
+				AtMS:        c.item.AtMS,
+				ItemKey:     c.item.ItemKey,
+				EnqueueSeq:  c.item.EnqueueSeq,
+				WALSeq:      walSeq,
+				Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
+				Flags:       body.Flags,
+				EncodedLen:  uint32(len(c.raw)),
+				GroupIDHash: groupIDHash64(body.GroupID),
+				Payload:     c.raw,
+			}); serr != nil {
+				// Restore item back to hot on storage error without leaking ArenaHandle.
+				st.mu.Lock()
+				if h, _, ok := st.store.LookupByID(c.qid); ok {
+					_ = st.store.PushHot(h, c.item)
+				}
+				st.mu.Unlock()
+				continue
+			}
+
+			st.mu.Lock()
+			if h, d, ok := st.store.LookupByID(c.qid); ok {
+				coldCount := d.ColdCount() + 1
+				coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
+				if !hasCold || c.item.AtMS < coldMin {
+					coldMin = c.item.AtMS
+					coldHeadSeq = c.item.EnqueueSeq
+				}
+				_ = st.store.SetColdState(h, coldCount, coldMin, coldHeadSeq)
+			}
+			st.mu.Unlock()
+
+			if p.arena.Free(ArenaHandle(c.item.PayloadRef)) {
+				freed += int64(len(c.raw))
+			}
+		}
+	}
+	return freed
+}

@@ -325,10 +325,23 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		}
 	}
 
+	var beforeHook func(ctx context.Context, srcSegID uint64, dstSegIDs []uint64) error
 	var preWAL uint64
 	s.metaMu.Lock()
 	preWAL = s.storeMeta.AppliedWALSeq
+	beforeHook = s.beforeRelocApplyHook
 	s.metaMu.Unlock()
+
+	if beforeHook != nil {
+		dstIDs := make([]uint64, 0, len(newSegSet))
+		for id := range newSegSet {
+			dstIDs = append(dstIDs, id)
+		}
+		slices.Sort(dstIDs)
+		if herr := beforeHook(ctx, segID, dstIDs); herr != nil {
+			return RelocateResult{}, herr
+		}
+	}
 
 	// Step 4: Atomically update 0x79, 0x7A, 0x7B, and 0x7C manifests in Pebble.
 	// Inside Apply (under applyMu), re-verify each entry against Pebble via

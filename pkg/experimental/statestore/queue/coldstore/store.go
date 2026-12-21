@@ -218,6 +218,7 @@ type Store struct {
 	dirtyManifests         map[uint64]struct{}
 	storeMeta              StoreMeta
 	dirtyApplyMinWALSeq    uint64
+	beforeRelocApplyHook   func(ctx context.Context, srcSegID uint64, dstSegIDs []uint64) error
 
 	// Tracks IndexBackend.Apply durability against FlushPendingSST / FlushIndex.
 	applySeq        atomic.Uint64
@@ -1431,6 +1432,132 @@ func (s *Store) ResolveExactItem(ctx context.Context, queueID uint64, itemKey qu
 	return item.Ref, true, nil
 }
 
+// LookupByItemKey locates the latest live cold item matching (queueID, itemKey)
+// across pendingDelta, flushingDelta, and the Bloom-prefix-indexed 0x7B range
+// in Pebble, short-circuiting negatives via coldItemBloom.
+func (s *Store) LookupByItemKey(ctx context.Context, queueID uint64, itemKey queue.ItemKey) (ColdItem, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return ColdItem{}, false, err
+		}
+	}
+	if !s.HasItem(queueID, itemKey) {
+		return ColdItem{}, false, nil
+	}
+
+	var (
+		best    ColdItem
+		hasBest bool
+	)
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return ColdItem{}, false, ErrClosed
+	}
+	considerQueueMap := func(byQ map[uint64]map[orderKey]*ColdItem) {
+		qMap := byQ[queueID]
+		if len(qMap) == 0 {
+			return
+		}
+		for okKey, it := range qMap {
+			if okKey.itemKey != itemKey {
+				continue
+			}
+			ek := exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq}
+			if _, del := s.inFlightDeleted[ek]; del {
+				continue
+			}
+			if s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq) {
+				continue
+			}
+			if !hasBest || it.EnqueueSeq > best.EnqueueSeq {
+				best = *it
+				hasBest = true
+			}
+		}
+	}
+	considerQueueMap(s.pendingByQueue)
+	considerQueueMap(s.flushingByQueue)
+	s.metaMu.Unlock()
+
+	low, up := exactItemPrefixBounds(queueID, itemKey)
+	it, err := s.index.NewIter(low, up)
+	if err != nil {
+		return ColdItem{}, false, err
+	}
+	defer func() { _ = it.Close() }()
+
+	for ok := it.First(); ok; ok = it.Next() {
+		qID, ik, enqSeq, derr := DecodeExactItemKey(it.LogicalKey())
+		if derr != nil {
+			return ColdItem{}, false, derr
+		}
+		if qID != queueID || ik != itemKey {
+			continue
+		}
+		ev, verr := DecodeExactItemVal(it.Value())
+		if verr != nil {
+			return ColdItem{}, false, verr
+		}
+		ek := exactKey{queueID: qID, itemKey: ik, enqueueSeq: enqSeq}
+		s.metaMu.Lock()
+		canceled := s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq)
+		_, inFlightDel := s.inFlightDeleted[ek]
+		s.metaMu.Unlock()
+		if canceled || inFlightDel {
+			continue
+		}
+		if !hasBest || enqSeq > best.EnqueueSeq {
+			best = ColdItem{
+				QueueID:     qID,
+				AtMS:        ev.AtMS,
+				ItemKey:     ik,
+				EnqueueSeq:  enqSeq,
+				Attempt:     ev.Attempt,
+				Flags:       ev.Flags,
+				EncodedLen:  ev.EncodedLen,
+				GroupIDHash: ev.GroupIDHash,
+				Ref:         ev.Ref,
+			}
+			hasBest = true
+		}
+	}
+	if err := it.Error(); err != nil {
+		return ColdItem{}, false, err
+	}
+	return best, hasBest, nil
+}
+
+// ApplyMetaBatch executes fn inside IndexBackend.Apply and pins
+// WALReclaimFloor at walSeq until FlushIndex flushes the Pebble memtable.
+func (s *Store) ApplyMetaBatch(ctx context.Context, walSeq uint64, fn func(w IndexWriter) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.index.Apply(func(w IndexWriter) error {
+		s.metaMu.Lock()
+		if s.closed {
+			s.metaMu.Unlock()
+			return ErrClosed
+		}
+		s.recordDirtyApplyMetaLocked(walSeq)
+		s.metaMu.Unlock()
+		return fn(w)
+	}, 0)
+}
+
+// SetBeforeRelocateApplyHook installs an optional synchronization hook invoked
+// in RelocateSegment after destination segments are sealed and before Pebble
+// refs are swung in Step 4. Used by split-relocation conformance tests.
+func (s *Store) SetBeforeRelocateApplyHook(fn func(ctx context.Context, srcSegID uint64, dstSegIDs []uint64) error) {
+	s.metaMu.Lock()
+	s.beforeRelocApplyHook = fn
+	s.metaMu.Unlock()
+}
+
 // ScanDueOrder returns up to limit live cold items for queueID with AtMS <= maxAtMS
 // in strict ascending (AtMS, ItemKey) order, merging pendingDelta, flushingDelta,
 // and Pebble while applying lazy tombstones and in-flight deletes consistently.
@@ -1623,6 +1750,12 @@ func compareColdItemOrder(a, b ColdItem) int {
 // and Pebble 0x7A entries without double-counting across concurrent SST flushes
 // and filtering out bulk-canceled entries.
 func (s *Store) ScanDueEligibility(ctx context.Context, maxAtMS int64, limit int) ([]EligibilityEntry, error) {
+	return s.ScanDueEligibilityAfter(ctx, 0, 0, false, maxAtMS, limit)
+}
+
+// ScanDueEligibilityAfter is a paginated variant of ScanDueEligibility that
+// returns entries strictly greater than (afterAtMS, afterQueueID) when hasCursor is true.
+func (s *Store) ScanDueEligibilityAfter(ctx context.Context, afterAtMS int64, afterQueueID uint64, hasCursor bool, maxAtMS int64, limit int) ([]EligibilityEntry, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1633,6 +1766,25 @@ func (s *Store) ScanDueEligibility(ctx context.Context, maxAtMS int64, limit int
 	}
 
 	low, up := eligibilityBounds(maxAtMS)
+	if hasCursor {
+		var curBuf [EligibilityKeyLen]byte
+		low = slices.Clone(EncodeEligibilityKey(&curBuf, afterAtMS, afterQueueID))
+		// Advance cursor by 1 bit to form an exclusive lower bound.
+		incremented := false
+		for i := len(low) - 1; i >= 1; i-- {
+			low[i]++
+			if low[i] != 0 {
+				incremented = true
+				break
+			}
+		}
+		if !incremented {
+			return nil, nil
+		}
+		if bytes.Compare(low, up) >= 0 {
+			return nil, nil
+		}
+	}
 
 	for {
 		// Seqlock check: if an SST ingest is mid-commit (ingestEpoch != flushEpoch),
@@ -1695,6 +1847,9 @@ func (s *Store) ScanDueEligibility(ctx context.Context, maxAtMS int64, limit int
 			}
 			addMem := func(it *ColdItem) {
 				if it.AtMS > maxAtMS {
+					return
+				}
+				if hasCursor && (it.AtMS < afterAtMS || (it.AtMS == afterAtMS && it.QueueID <= afterQueueID)) {
 					return
 				}
 				if s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq) {

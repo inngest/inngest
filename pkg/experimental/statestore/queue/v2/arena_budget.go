@@ -85,7 +85,10 @@ type ArenaBudgetConfig struct {
 	SpillHighWaterRatio float64
 	// SpillSignalCallback is optionally invoked strictly off ElasticArenaBudget.mu
 	// and off Arena.mu when general-pool utilization crosses SpillHighWaterRatio
-	// or when reserved headroom is tapped.
+	// or when reserved headroom is tapped. Callers using Partition must note that
+	// Arena.Alloc may execute while Partition holds QueueCommit and QueueStripe,
+	// so SpillSignalCallback must only signal asynchronously (for example, a
+	// non-blocking channel send) and never call back synchronously into Partition.
 	SpillSignalCallback func()
 }
 

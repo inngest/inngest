@@ -439,6 +439,23 @@ func eligibilityBounds(maxAtMS int64) (lower, upper []byte) {
 	return low, up
 }
 
+func exactItemPrefixBounds(queueID uint64, itemKey queue.ItemKey) (lower, upper []byte) {
+	low := make([]byte, 1+8+16)
+	low[0] = FamilyExactItem
+	binary.BigEndian.PutUint64(low[1:9], queueID)
+	copy(low[9:25], itemKey[:])
+
+	up := make([]byte, 1+8+16)
+	copy(up, low)
+	for i := len(up) - 1; i >= 1; i-- {
+		up[i]++
+		if up[i] != 0 {
+			return low, up
+		}
+	}
+	return low, []byte{FamilyExactItem + 1}
+}
+
 func familyBounds(family byte) (lower, upper []byte) {
 	return []byte{family}, []byte{family + 1}
 }
