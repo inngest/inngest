@@ -2003,8 +2003,10 @@ func TestApplyDeliveryRecoversHandlerPanic(t *testing.T) {
 		r := dst.Reader()
 
 		panicKey := []byte("\x02panic-leak")
+		var handlerCalls int
 		reg := outbox.NewDestRegistry()
 		require.NoError(t, reg.Register(kindPanic, func(_ context.Context, tx outbox.Txn, destSeq partition.PartitionSeq, _ outbox.Intent) (outbox.Outcome, error) {
+			handlerCalls++
 			if err := tx.Set(panicKey, []byte("must-discard")); err != nil {
 				return outbox.Outcome{}, err
 			}
@@ -2020,17 +2022,22 @@ func TestApplyDeliveryRecoversHandlerPanic(t *testing.T) {
 			DestPartID: dstPart,
 			Kind:       kindPanic,
 		}
+		var res outbox.DeliveryResult
 		err = dst.Apply(func(tx outbox.Txn) error {
 			tw := outbox.WithTraceSink(tx, outbox.TraceSinkFunc(func(ev outbox.TraceEvent) {
 				events = append(events, ev)
 			}))
-			_, dErr := outbox.ApplyDelivery(ctx, dstPart, 1, tw, intent, reg)
+			var dErr error
+			res, dErr = outbox.ApplyDelivery(ctx, dstPart, 1, tw, intent, reg)
 			return dErr
 		}, 1)
-		require.ErrorIs(t, err, outbox.ErrHandlerPanic)
-		require.Contains(t, err.Error(), "synthetic handler panic")
+		require.NoError(t, err)
+		require.Equal(t, outbox.DeliveryApplied, res.Status)
+		require.Equal(t, outbox.OutcomeRejected, res.Outcome.Code)
+		require.Equal(t, outbox.ReasonHandlerPanic, res.Outcome.Reason)
+		require.Equal(t, 1, handlerCalls)
 
-		// All staged domain writes, chained intents, sparse outcomes, and trace events are discarded.
+		// All staged domain writes and chained intents are discarded.
 		_, leaked, err := r.Get(panicKey)
 		require.NoError(t, err)
 		require.False(t, leaked, "panicking handler writes must be discarded")
@@ -2039,12 +2046,291 @@ func TestApplyDeliveryRecoversHandlerPanic(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, chained, "panicking handler chained intents must be discarded")
 
-		_, hasOutcome, err := outbox.SparseOutcome(r, intent.Key)
+		// Terminal Rejected(ReasonHandlerPanic) sparse outcome is persisted.
+		saved, hasOutcome, err := outbox.SparseOutcome(r, intent.Key)
 		require.NoError(t, err)
-		require.False(t, hasOutcome, "panicking handler must not persist sparse outcome")
+		require.True(t, hasOutcome)
+		require.Equal(t, outbox.OutcomeRejected, saved.Code)
+		require.Equal(t, outbox.ReasonHandlerPanic, saved.Reason)
 
-		require.Empty(t, events, "panicking handler must not emit trace events")
+		// Only TraceDeliveryFresh for the persisted rejection is emitted (chained TraceStageIntent was discarded).
+		require.Len(t, events, 1)
+		require.Equal(t, outbox.TraceDeliveryFresh, events[0].Kind)
+		require.Equal(t, outbox.OutcomeRejected, events[0].Outcome.Code)
+		require.Equal(t, outbox.ReasonHandlerPanic, events[0].Outcome.Reason)
+
+		// Retrying the same intent returns the cached rejection without re-invoking the handler.
+		var retryRes outbox.DeliveryResult
+		require.NoError(t, dst.Apply(func(tx outbox.Txn) error {
+			var dErr error
+			retryRes, dErr = outbox.ApplyDelivery(ctx, dstPart, 2, tx, intent, reg)
+			return dErr
+		}, 2))
+		require.Equal(t, outbox.DeliveryCachedOutcome, retryRes.Status)
+		require.Equal(t, saved, retryRes.Outcome)
+		require.Equal(t, 1, handlerCalls, "retry must return cached panic rejection without re-running handler")
 	})
+}
+
+func TestApplyDeliveryInvalidOutcomePersistsRejection(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	forEachBackend(t, func(t *testing.T, b testBackend) {
+		const (
+			srcPart     partition.PartitionID = 10
+			dstPart     partition.PartitionID = 20
+			chainPart   partition.PartitionID = 30
+			kindInvalid outbox.OpKind         = 1081
+		)
+		dst, err := b.CreatePartition(ctx, 2, dstPart, 1)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, dst.Close()) }()
+		r := dst.Reader()
+
+		leakKey := []byte("\x02invalid-outcome-leak")
+		var handlerCalls int
+		reg := outbox.NewDestRegistry()
+		require.NoError(t, reg.Register(kindInvalid, func(_ context.Context, tx outbox.Txn, destSeq partition.PartitionSeq, _ outbox.Intent) (outbox.Outcome, error) {
+			handlerCalls++
+			if err := tx.Set(leakKey, []byte("must-discard")); err != nil {
+				return outbox.Outcome{}, err
+			}
+			if err := outbox.StageNoopIntent(tx, dstPart, destSeq, chainPart, 99); err != nil {
+				return outbox.Outcome{}, err
+			}
+			return outbox.Outcome{Code: 0}, nil
+		}))
+
+		var events []outbox.TraceEvent
+		intent := outbox.Intent{
+			Key:        outbox.OpKey{SourcePartID: srcPart, SourceOpID: 5},
+			DestPartID: dstPart,
+			Kind:       kindInvalid,
+		}
+		var res outbox.DeliveryResult
+		require.NoError(t, dst.Apply(func(tx outbox.Txn) error {
+			tw := outbox.WithTraceSink(tx, outbox.TraceSinkFunc(func(ev outbox.TraceEvent) {
+				events = append(events, ev)
+			}))
+			var dErr error
+			res, dErr = outbox.ApplyDelivery(ctx, dstPart, 1, tw, intent, reg)
+			return dErr
+		}, 1))
+		require.Equal(t, outbox.DeliveryApplied, res.Status)
+		require.Equal(t, outbox.OutcomeRejected, res.Outcome.Code)
+		require.Equal(t, outbox.ReasonInvalidOutcome, res.Outcome.Reason)
+		require.Equal(t, 1, handlerCalls)
+
+		_, leaked, err := r.Get(leakKey)
+		require.NoError(t, err)
+		require.False(t, leaked)
+
+		chained, err := outbox.PendingIntentsForDest(r, chainPart, 10)
+		require.NoError(t, err)
+		require.Empty(t, chained)
+
+		saved, hasOutcome, err := outbox.SparseOutcome(r, intent.Key)
+		require.NoError(t, err)
+		require.True(t, hasOutcome)
+		require.Equal(t, outbox.OutcomeRejected, saved.Code)
+		require.Equal(t, outbox.ReasonInvalidOutcome, saved.Reason)
+
+		require.Len(t, events, 1)
+		require.Equal(t, outbox.TraceDeliveryFresh, events[0].Kind)
+		require.Equal(t, outbox.OutcomeRejected, events[0].Outcome.Code)
+		require.Equal(t, outbox.ReasonInvalidOutcome, events[0].Outcome.Reason)
+
+		var retryRes outbox.DeliveryResult
+		require.NoError(t, dst.Apply(func(tx outbox.Txn) error {
+			var dErr error
+			retryRes, dErr = outbox.ApplyDelivery(ctx, dstPart, 2, tx, intent, reg)
+			return dErr
+		}, 2))
+		require.Equal(t, outbox.DeliveryCachedOutcome, retryRes.Status)
+		require.Equal(t, saved, retryRes.Outcome)
+		require.Equal(t, 1, handlerCalls)
+	})
+}
+
+func TestApplyStageIntentRejectsAlreadyResolved(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	forEachBackend(t, func(t *testing.T, b testBackend) {
+		const (
+			srcPart partition.PartitionID = 10
+			dstPart partition.PartitionID = 20
+		)
+		src, err := b.CreatePartition(ctx, 1, srcPart, 1)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, src.Close()) }()
+
+		// Stage ops 1 and 3 targeting dstPart.
+		require.NoError(t, src.Apply(func(tx outbox.Txn) error {
+			if err := outbox.StageNoopIntent(tx, srcPart, 1, dstPart, 1); err != nil {
+				return err
+			}
+			return outbox.StageNoopIntent(tx, srcPart, 3, dstPart, 3)
+		}, 3))
+
+		// Resolve op 3 out of order so op 3 lands in the sparse resolved set (curAcked remains 0).
+		require.NoError(t, src.Apply(func(tx outbox.Txn) error {
+			ack, err := outbox.ApplyResolution(tx, srcPart, dstPart, outbox.OpKey{SourcePartID: srcPart, SourceOpID: 3}, outbox.Accepted())
+			if err != nil {
+				return err
+			}
+			require.Zero(t, ack)
+			return nil
+		}, 4))
+
+		// Staging op 3 again must fail with ErrOpAlreadyResolved (sparse resolved hit).
+		err = src.Apply(func(tx outbox.Txn) error {
+			return outbox.StageNoopIntent(tx, srcPart, 3, dstPart, 33)
+		}, 5)
+		require.ErrorIs(t, err, outbox.ErrOpAlreadyResolved)
+
+		// Resolve op 1 so curAcked advances to 3 and sparse resolved set drains.
+		require.NoError(t, src.Apply(func(tx outbox.Txn) error {
+			ack, err := outbox.ApplyResolution(tx, srcPart, dstPart, outbox.OpKey{SourcePartID: srcPart, SourceOpID: 1}, outbox.Accepted())
+			if err != nil {
+				return err
+			}
+			require.Equal(t, partition.PartitionSeq(3), ack)
+			return nil
+		}, 6))
+
+		// Staging any opID <= curAcked (1, 2, or 3) must fail with ErrOpAlreadyResolved.
+		for _, opID := range []partition.PartitionSeq{1, 2, 3} {
+			err = src.Apply(func(tx outbox.Txn) error {
+				return outbox.StageNoopIntent(tx, srcPart, opID, dstPart, uint64(opID))
+			}, 7)
+			require.ErrorIs(t, err, outbox.ErrOpAlreadyResolved, "opID=%d <= curAcked=3 must be rejected", opID)
+		}
+
+		// Staging op 4 (> curAcked) succeeds.
+		require.NoError(t, src.Apply(func(tx outbox.Txn) error {
+			return outbox.StageNoopIntent(tx, srcPart, 4, dstPart, 4)
+		}, 8))
+	})
+}
+
+func TestPendingAnchorAndTraceGuardCleared(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	forEachBackend(t, func(t *testing.T, b testBackend) {
+		const (
+			srcPart partition.PartitionID = 10
+			dstPart partition.PartitionID = 20
+		)
+		src, err := b.CreatePartition(ctx, 1, srcPart, 1)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, src.Close()) }()
+		r := src.Reader()
+
+		// Validation errors on PendingAnchor.
+		_, _, _, err = outbox.PendingAnchor(nil, []byte("a"))
+		require.ErrorIs(t, err, outbox.ErrInvalidIntent)
+		_, _, _, err = outbox.PendingAnchor(r, make([]byte, outbox.MaxAnchorKeyBytes+1))
+		require.ErrorIs(t, err, outbox.ErrInvalidIntent)
+		d, op, found, err := outbox.PendingAnchor(r, nil)
+		require.NoError(t, err)
+		require.False(t, found)
+		require.Zero(t, d)
+		require.Zero(t, op)
+
+		anchor1 := []byte("anchor-guard-clear")
+		anchor2 := []byte("anchor-implicit-resolve")
+		require.NoError(t, src.Apply(func(tx outbox.Txn) error {
+			if err := outbox.ApplyStageIntent(tx, srcPart, outbox.Intent{
+				Key:        outbox.OpKey{SourcePartID: srcPart, SourceOpID: 7},
+				DestPartID: dstPart,
+				Kind:       outbox.OpKindNoop,
+				AnchorKey:  anchor1,
+				Payload:    outbox.EncodeNoopPayload(outbox.NoopPayload{Tag: 7}),
+			}); err != nil {
+				return err
+			}
+			return outbox.ApplyStageIntent(tx, srcPart, outbox.Intent{
+				Key:        outbox.OpKey{SourcePartID: srcPart, SourceOpID: 8},
+				DestPartID: dstPart,
+				Kind:       outbox.OpKindNoop,
+				AnchorKey:  anchor2,
+				Payload:    outbox.EncodeNoopPayload(outbox.NoopPayload{Tag: 8}),
+			})
+		}, 8))
+
+		gotDest, gotOp, found, err := outbox.PendingAnchor(r, anchor1)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, dstPart, gotDest)
+		require.Equal(t, partition.PartitionSeq(7), gotOp)
+
+		// Guard-only ApplyImplicitCommit emits TraceGuardCleared.
+		var guardEvents []outbox.TraceEvent
+		require.NoError(t, src.Apply(func(tx outbox.Txn) error {
+			tw := outbox.WithTraceSink(tx, outbox.TraceSinkFunc(func(ev outbox.TraceEvent) {
+				guardEvents = append(guardEvents, ev)
+			}))
+			return outbox.ApplyImplicitCommit(tw, anchor1)
+		}, 9))
+		require.Len(t, guardEvents, 1)
+		require.Equal(t, outbox.TraceGuardCleared, guardEvents[0].Kind)
+		require.Equal(t, anchor1, guardEvents[0].AnchorKey)
+
+		_, _, found, err = outbox.PendingAnchor(r, anchor1)
+		require.NoError(t, err)
+		require.False(t, found)
+
+		// ApplyImplicitCommitResolve uses PendingAnchor and emits TraceImplicitCommit.
+		gotDest2, gotOp2, found2, err := outbox.PendingAnchor(r, anchor2)
+		require.NoError(t, err)
+		require.True(t, found2)
+		require.Equal(t, dstPart, gotDest2)
+		require.Equal(t, partition.PartitionSeq(8), gotOp2)
+
+		var commitEvents []outbox.TraceEvent
+		require.NoError(t, src.Apply(func(tx outbox.Txn) error {
+			tw := outbox.WithTraceSink(tx, outbox.TraceSinkFunc(func(ev outbox.TraceEvent) {
+				commitEvents = append(commitEvents, ev)
+			}))
+			committed, _, cErr := outbox.ApplyImplicitCommitResolve(
+				tw,
+				srcPart,
+				gotDest2,
+				outbox.OpKey{SourcePartID: srcPart, SourceOpID: gotOp2},
+				anchor2,
+				outbox.Accepted(),
+			)
+			require.True(t, committed)
+			return cErr
+		}, 10))
+		require.Len(t, commitEvents, 1)
+		require.Equal(t, outbox.TraceImplicitCommit, commitEvents[0].Kind)
+		require.Equal(t, gotOp2, commitEvents[0].OpID)
+	})
+}
+
+func TestMultiBatchWriterZeroWritersErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, w := range []outbox.BatchWriter{
+		outbox.MultiBatchWriter(),
+		outbox.MultiBatchWriter(nil),
+		outbox.MultiBatchWriter(nil, nil),
+	} {
+		require.ErrorIs(t, w.Set([]byte("k"), []byte("v")), outbox.ErrInvalidIntent)
+		require.ErrorIs(t, w.Delete([]byte("k")), outbox.ErrInvalidIntent)
+		require.ErrorIs(t, w.DeleteRange([]byte("a"), []byte("z")), outbox.ErrInvalidIntent)
+
+		ov := outbox.NewOverlay(nil, w)
+		require.NoError(t, ov.Set([]byte("k"), []byte("v")))
+		require.ErrorIs(t, ov.Flush(), outbox.ErrInvalidIntent)
+
+		emptyOv := outbox.NewOverlay(nil, w)
+		require.ErrorIs(t, emptyOv.Flush(), outbox.ErrInvalidIntent)
+	}
 }
 
 func TestEdgeCasesCrossDestSparseHigherSrcRetireReusedAnchorOrphanGuard(t *testing.T) {

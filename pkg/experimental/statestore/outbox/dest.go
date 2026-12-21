@@ -156,14 +156,16 @@ func invokeDestHandler(
 	tx Txn,
 	destPartSeq partition.PartitionSeq,
 	intent Intent,
-) (outcome Outcome, err error) {
+) (outcome Outcome, panicked bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			outcome = Outcome{}
+			panicked = true
 			err = fmt.Errorf("%w: kind=%d op=(%d,%d): %v", ErrHandlerPanic, intent.Kind, intent.Key.SourcePartID, intent.Key.SourceOpID, r)
 		}
 	}()
-	return h(ctx, tx, destPartSeq, intent)
+	outcome, err = h(ctx, tx, destPartSeq, intent)
+	return outcome, false, err
 }
 
 // ApplyDelivery executes intent with exactly-once semantics inside the
@@ -178,10 +180,14 @@ func invokeDestHandler(
 //     DeliveryCachedOutcome with the exact persisted Outcome and zero handler
 //     invocation.
 //  4. Invokes reg's DestHandler against a child RYOW Overlay backed by tx:
-//     - On transient error, handler timeout, or panic: recovers panics as
-//     ErrHandlerPanic, discards overlay writes and trace events, and leaves
-//     tx untouched.
-//     - On OutcomeRejected: discards overlay writes and trace events, and
+//     - On unknown op kind (ErrUnknownOpKind), handler timeout
+//     (ErrHandlerTimeout), or transient error: discards overlay writes and
+//     trace events and leaves tx untouched so the dispatcher can retry.
+//     - On handler panic or invalid Outcome (for example Outcome{Code: 0}):
+//     discards overlay writes and trace events and atomically persists a
+//     terminal OutcomeRejected (ReasonHandlerPanic or ReasonInvalidOutcome) so
+//     a deterministic handler bug cannot wedge AckedThroughOpID.
+//     - On OutcomeRejected: discards overlay writes and trace events and
 //     persists only the sparse Rejected outcome into tx.
 //     - On OutcomeAccepted: flushes overlay writes and chained trace events
 //     into tx and persists the sparse Accepted outcome atomically.
@@ -257,7 +263,7 @@ func ApplyDelivery(
 
 	handlerCtx, cancel := context.WithTimeout(ctx, timeout)
 	start := time.Now()
-	outcome, err := invokeDestHandler(handlerCtx, h, ov, destPartSeq, intent)
+	outcome, panicked, err := invokeDestHandler(handlerCtx, h, ov, destPartSeq, intent)
 	elapsed := time.Since(start)
 	// Capture handler-timeout status and release the timer before slow-handler
 	// callbacks or logging run so slow observability hooks cannot falsely flip
@@ -282,8 +288,23 @@ func ApplyDelivery(
 	if handlerTimedOut {
 		return DeliveryResult{}, fmt.Errorf("%w: %w", ErrHandlerTimeout, context.DeadlineExceeded)
 	}
-	if err != nil {
+	if panicked {
+		if slowLogger != nil {
+			slowLogger.Error(
+				"statestore/outbox: destination handler panicked; persisting permanent rejection",
+				"op_kind", intent.Kind,
+				"source_part_id", intent.Key.SourcePartID,
+				"source_op_id", intent.Key.SourceOpID,
+				"err", err,
+			)
+		}
+		ov.Discard()
+		outcome = Rejected(ReasonHandlerPanic)
+	} else if err != nil {
 		return DeliveryResult{}, err
+	} else if outcome.Validate() != nil {
+		ov.Discard()
+		outcome = Rejected(ReasonInvalidOutcome)
 	}
 	encodedOutcome, err := EncodeOutcome(outcome)
 	if err != nil {
@@ -344,7 +365,10 @@ func ApplyRetire(
 //
 // Returns the durable appliedThrough watermark and hasMore == true when
 // additional sparse outcomes <= retiredThrough remain to be pruned in a
-// subsequent batch.
+// subsequent batch. Callers must loop calling ApplyRetireBounded while
+// hasMore == true until the retire proof is fully drained. Partial chunks are
+// a runtime batching optimization outside single-step OutboxOutcome.tla
+// conformance traces.
 func ApplyRetireBounded(
 	tx Txn,
 	localPartID partition.PartitionID,

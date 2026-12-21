@@ -67,12 +67,15 @@ func coveredByRanges(ranges []overlayRange, key []byte) bool {
 //
 // Overlay is not safe for concurrent use by multiple goroutines.
 type Overlay struct {
-	base    PartitionReader
-	dst     BatchWriter
-	ops     []overlayOp
-	point   *btree.Map[string, overlayPoint]
-	ranges  []overlayRange
-	onFlush []func()
+	base          PartitionReader
+	dst           BatchWriter
+	ops           []overlayOp
+	point         *btree.Map[string, overlayPoint]
+	ranges        []overlayRange
+	onFlush       []func()
+	stagedQueue   *StagingQueue
+	stagedSeq     uint64
+	stagedFlushed bool
 }
 
 // NewOverlay creates an RYOW Overlay reading through base and buffering writes
@@ -103,6 +106,34 @@ func (o *Overlay) DeferOnFlush(fn func()) {
 	}
 }
 
+func (o *Overlay) applyOpToIndex(op overlayOp) {
+	switch op.kind {
+	case overlayOpSet:
+		o.ensureTree()
+		o.point.Set(string(op.key), overlayPoint{deleted: false, val: op.val})
+	case overlayOpDel:
+		o.ensureTree()
+		o.point.Set(string(op.key), overlayPoint{deleted: true})
+	case overlayOpDelRange:
+		// Remove any prior point entries covered by [op.key, op.end) using an O(log N + k)
+		// range walk so o.point only contains mutations issued after this DeleteRange.
+		if o.point != nil && o.point.Len() > 0 {
+			var covered []string
+			o.point.Ascend(string(op.key), func(k string, _ overlayPoint) bool {
+				if op.end != nil && k >= string(op.end) {
+					return false
+				}
+				covered = append(covered, k)
+				return true
+			})
+			for _, k := range covered {
+				o.point.Delete(k)
+			}
+		}
+		o.ranges = append(o.ranges, overlayRange{start: op.key, end: op.end})
+	}
+}
+
 // Set buffers a key/value write in the overlay.
 func (o *Overlay) Set(logicalKey, value []byte) error {
 	kc := make([]byte, len(logicalKey))
@@ -112,9 +143,9 @@ func (o *Overlay) Set(logicalKey, value []byte) error {
 		vc = make([]byte, len(value))
 		copy(vc, value)
 	}
-	o.ops = append(o.ops, overlayOp{kind: overlayOpSet, key: kc, val: vc})
-	o.ensureTree()
-	o.point.Set(string(kc), overlayPoint{deleted: false, val: vc})
+	op := overlayOp{kind: overlayOpSet, key: kc, val: vc}
+	o.ops = append(o.ops, op)
+	o.applyOpToIndex(op)
 	return nil
 }
 
@@ -122,9 +153,9 @@ func (o *Overlay) Set(logicalKey, value []byte) error {
 func (o *Overlay) Delete(logicalKey []byte) error {
 	kc := make([]byte, len(logicalKey))
 	copy(kc, logicalKey)
-	o.ops = append(o.ops, overlayOp{kind: overlayOpDel, key: kc})
-	o.ensureTree()
-	o.point.Set(string(kc), overlayPoint{deleted: true})
+	op := overlayOp{kind: overlayOpDel, key: kc}
+	o.ops = append(o.ops, op)
+	o.applyOpToIndex(op)
 	return nil
 }
 
@@ -147,25 +178,9 @@ func (o *Overlay) DeleteRange(startLogical, endLogical []byte) error {
 		ec = make([]byte, len(endLogical))
 		copy(ec, endLogical)
 	}
-	o.ops = append(o.ops, overlayOp{kind: overlayOpDelRange, key: sc, end: ec})
-
-	rng := overlayRange{start: sc, end: ec}
-	// Remove any prior point entries covered by [sc, ec) using an O(log N + k)
-	// range walk so o.point only contains mutations issued after this DeleteRange.
-	if o.point != nil && o.point.Len() > 0 {
-		var covered []string
-		o.point.Ascend(string(sc), func(k string, _ overlayPoint) bool {
-			if ec != nil && k >= string(ec) {
-				return false
-			}
-			covered = append(covered, k)
-			return true
-		})
-		for _, k := range covered {
-			o.point.Delete(k)
-		}
-	}
-	o.ranges = append(o.ranges, rng)
+	op := overlayOp{kind: overlayOpDelRange, key: sc, end: ec}
+	o.ops = append(o.ops, op)
+	o.applyOpToIndex(op)
 	return nil
 }
 
@@ -353,19 +368,46 @@ func (o *Overlay) ScanKeys(start, end []byte, fn func(key []byte) error) error {
 	return nil
 }
 
+func cloneOverlayOps(ops []overlayOp) []overlayOp {
+	if len(ops) == 0 {
+		return nil
+	}
+	out := make([]overlayOp, len(ops))
+	copy(out, ops)
+	return out
+}
+
 func replayOverlayOps(dst BatchWriter, ops []overlayOp) error {
+	raw := unwrapBatchWriter(dst)
+	if raw == nil {
+		return fmt.Errorf("%w: nil destination batch writer", ErrInvalidIntent)
+	}
+	if ew, ok := raw.(errBatchWriter); ok {
+		return ew.err
+	}
+	if mw, ok := raw.(*multiBatchWriter); ok {
+		for _, child := range mw.writers {
+			if err := replayOverlayOps(child, ops); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if sw, ok := raw.(*stagingQueueWriter); ok {
+		return sw.q.appendOps(sw.seq, ops)
+	}
 	for _, op := range ops {
 		switch op.kind {
 		case overlayOpSet:
-			if err := dst.Set(op.key, op.val); err != nil {
+			if err := raw.Set(op.key, op.val); err != nil {
 				return err
 			}
 		case overlayOpDel:
-			if err := dst.Delete(op.key); err != nil {
+			if err := raw.Delete(op.key); err != nil {
 				return err
 			}
 		case overlayOpDelRange:
-			if err := dst.DeleteRange(op.key, op.end); err != nil {
+			if err := raw.DeleteRange(op.key, op.end); err != nil {
 				return err
 			}
 		}
@@ -386,24 +428,19 @@ func (o *Overlay) Flush() error {
 	if o.dst == nil {
 		return fmt.Errorf("%w: nil destination batch writer", ErrInvalidIntent)
 	}
-	rawDst := unwrapBatchWriter(o.dst)
-	if rawDst == nil {
-		return fmt.Errorf("%w: nil destination batch writer", ErrInvalidIntent)
-	}
-	if mw, ok := rawDst.(*multiBatchWriter); ok {
-		for _, child := range mw.writers {
-			rawChild := unwrapBatchWriter(child)
-			if rawChild == nil {
-				return fmt.Errorf("%w: nil destination batch writer", ErrInvalidIntent)
-			}
-			if err := replayOverlayOps(rawChild, o.ops); err != nil {
-				return err
-			}
+	if o.stagedQueue != nil {
+		if o.stagedFlushed {
+			return fmt.Errorf("%w: record overlay for seq %d already flushed", ErrInvalidIntent, o.stagedSeq)
 		}
-	} else {
-		if err := replayOverlayOps(rawDst, o.ops); err != nil {
+		if err := o.stagedQueue.validateAppendSeq(o.stagedSeq); err != nil {
 			return err
 		}
+	}
+	if err := replayOverlayOps(o.dst, o.ops); err != nil {
+		return err
+	}
+	if o.stagedQueue != nil {
+		o.stagedFlushed = true
 	}
 	var callbacks []func()
 	if len(o.onFlush) > 0 {
@@ -420,28 +457,345 @@ func (o *Overlay) Flush() error {
 // Discard drops all buffered writes and deferred flush callbacks without
 // writing anything to dst.
 func (o *Overlay) Discard() {
+	clear(o.ops)
 	o.ops = o.ops[:0]
 	if o.point != nil {
 		o.point.Clear()
 	}
+	clear(o.ranges)
 	o.ranges = o.ranges[:0]
+	clear(o.onFlush)
 	o.onFlush = o.onFlush[:0]
 }
+
+type stagedRecord struct {
+	seq uint64
+	ops []overlayOp
+}
+
+// StagingQueue manages a bounded FIFO of staged-but-unapplied WAL records
+// layered over a committed PartitionReader for DeferEngineApply runtimes.
+//
+// StagingQueue implements PartitionReader using an aggregated B-tree view over
+// base so Get, ScanPrefix, ScanRange, and ScanKeys run in O(log N + k) time.
+// Callers stage each record atomically via BeginRecord, append committed
+// staged records via Flush or AppendStaged, drop applied records via
+// PopAppliedThrough once Pebble applies them so staging memory stays bounded,
+// and discard failed records via TruncateFrom or DiscardAll on any WAL append
+// or commit failure.
+//
+// Any WAL commit failure must call TruncateFrom(failedSeq) (or DiscardAll) so
+// uncommitted mutations such as cached destination outcomes are never visible
+// to subsequent retries. Runtimes that already maintain their own per-record
+// staging queue (such as KVGroup) should expose a PartitionReader directly
+// from that queue instead of double-buffering.
+//
+// StagingQueue is not safe for concurrent use by multiple goroutines.
+type StagingQueue struct {
+	base    PartitionReader
+	view    *Overlay
+	records []stagedRecord
+}
+
+// NewStagingQueue creates a StagingQueue reading through committed base.
+func NewStagingQueue(base PartitionReader) *StagingQueue {
+	return &StagingQueue{
+		base: base,
+		view: NewOverlay(base, nil),
+	}
+}
+
+func (q *StagingQueue) ensureView() *Overlay {
+	if q.view == nil {
+		q.view = NewOverlay(q.base, nil)
+	}
+	return q.view
+}
+
+func (q *StagingQueue) validateAppendSeq(seq uint64) error {
+	if q == nil {
+		return fmt.Errorf("%w: nil staging queue", ErrInvalidIntent)
+	}
+	if seq == 0 {
+		return fmt.Errorf("%w: zero staging seq", ErrInvalidIntent)
+	}
+	if n := len(q.records); n > 0 && seq <= q.records[n-1].seq {
+		return fmt.Errorf("%w: non-monotonic staging seq %d <= %d", ErrInvalidIntent, seq, q.records[n-1].seq)
+	}
+	return nil
+}
+
+func (q *StagingQueue) appendOps(seq uint64, ops []overlayOp) error {
+	if err := q.validateAppendSeq(seq); err != nil {
+		return err
+	}
+	opsCopy := cloneOverlayOps(ops)
+	q.records = append(q.records, stagedRecord{seq: seq, ops: opsCopy})
+	v := q.ensureView()
+	for _, op := range opsCopy {
+		v.applyOpToIndex(op)
+	}
+	return nil
+}
+
+func (q *StagingQueue) rebuildView() {
+	v := q.ensureView()
+	v.Discard()
+	for _, rec := range q.records {
+		for _, op := range rec.ops {
+			v.applyOpToIndex(op)
+		}
+	}
+}
+
+// BeginRecord creates a per-record atomic Overlay reading through committed
+// base plus all prior unapplied staged records in q. Calling Flush on the
+// returned Overlay (or passing it to AppendStaged) replays the record's writes
+// into walWriter (if non-nil) and then appends the record at seq to q. If
+// walWriter returns an error, q is left untouched.
+func (q *StagingQueue) BeginRecord(seq uint64, walWriter BatchWriter) *Overlay {
+	if q == nil {
+		return NewOverlay(nil, errBatchWriter{err: fmt.Errorf("%w: nil staging queue", ErrInvalidIntent)})
+	}
+	sw := &stagingQueueWriter{q: q, seq: seq}
+	var dst BatchWriter = sw
+	if walWriter != nil {
+		dst = MultiBatchWriter(walWriter, sw)
+	}
+	ov := NewOverlay(q, dst)
+	ov.stagedQueue = q
+	ov.stagedSeq = seq
+	return ov
+}
+
+// AppendStaged flushes recOv (if not already flushed by BeginRecord) and
+// appends its staged writes at seq to q. If recOv was created by
+// BeginRecord(seq, walWriter) and already flushed cleanly, AppendStaged is an
+// idempotent no-op.
+func (q *StagingQueue) AppendStaged(seq uint64, recOv *Overlay) error {
+	if q == nil {
+		return fmt.Errorf("%w: nil staging queue", ErrInvalidIntent)
+	}
+	if recOv == nil {
+		return fmt.Errorf("%w: nil record overlay", ErrInvalidIntent)
+	}
+	if seq == 0 {
+		return fmt.Errorf("%w: zero staging seq", ErrInvalidIntent)
+	}
+	if recOv.stagedQueue != nil {
+		if recOv.stagedQueue != q || recOv.stagedSeq != seq {
+			return fmt.Errorf("%w: overlay bound to different staging queue or seq", ErrInvalidIntent)
+		}
+		if recOv.stagedFlushed {
+			if len(recOv.ops) > 0 {
+				return fmt.Errorf("%w: record overlay for seq %d modified after flush", ErrInvalidIntent, seq)
+			}
+			return nil
+		}
+		return recOv.Flush()
+	}
+	if err := q.validateAppendSeq(seq); err != nil {
+		return err
+	}
+	opsCopy := cloneOverlayOps(recOv.ops)
+	if recOv.dst != nil {
+		if err := replayOverlayOps(recOv.dst, opsCopy); err != nil {
+			return err
+		}
+	}
+	if err := q.appendOps(seq, opsCopy); err != nil {
+		return err
+	}
+	var callbacks []func()
+	if len(recOv.onFlush) > 0 {
+		callbacks = make([]func(), len(recOv.onFlush))
+		copy(callbacks, recOv.onFlush)
+	}
+	recOv.Discard()
+	for _, fn := range callbacks {
+		fn()
+	}
+	return nil
+}
+
+// PopAppliedThrough drops all staged records with seq <= appliedSeq after
+// Pebble has durably applied them, rebuilding the aggregated view from any
+// remaining unapplied records so staging memory stays bounded.
+func (q *StagingQueue) PopAppliedThrough(appliedSeq uint64) {
+	if q == nil || len(q.records) == 0 {
+		return
+	}
+	cut := 0
+	for cut < len(q.records) && q.records[cut].seq <= appliedSeq {
+		cut++
+	}
+	if cut == 0 {
+		return
+	}
+	if cut == len(q.records) {
+		clear(q.records)
+		q.records = nil
+		if q.view != nil {
+			q.view.Discard()
+		}
+		return
+	}
+	rem := make([]stagedRecord, len(q.records)-cut)
+	copy(rem, q.records[cut:])
+	clear(q.records)
+	q.records = rem
+	q.rebuildView()
+}
+
+// TruncateFrom discards failedSeq and every record staged after it from q and
+// rebuilds the aggregated view from the remaining earlier records. Callers
+// must invoke TruncateFrom (or DiscardAll) whenever a WAL append or commit
+// fails so subsequent retries never see uncommitted writes.
+func (q *StagingQueue) TruncateFrom(failedSeq uint64) {
+	if q == nil || len(q.records) == 0 {
+		return
+	}
+	cut := len(q.records)
+	for i, rec := range q.records {
+		if rec.seq >= failedSeq {
+			cut = i
+			break
+		}
+	}
+	if cut == len(q.records) {
+		return
+	}
+	if cut == 0 {
+		clear(q.records)
+		q.records = nil
+		if q.view != nil {
+			q.view.Discard()
+		}
+		return
+	}
+	rem := make([]stagedRecord, cut)
+	copy(rem, q.records[:cut])
+	clear(q.records)
+	q.records = rem
+	q.rebuildView()
+}
+
+// DiscardAll removes every unapplied staged record and clears the aggregated
+// staging view (for example on leadership loss, fencing, or snapshot install).
+func (q *StagingQueue) DiscardAll() {
+	if q == nil {
+		return
+	}
+	clear(q.records)
+	q.records = nil
+	if q.view != nil {
+		q.view.Discard()
+	}
+}
+
+// Len returns the number of staged-but-unapplied records currently retained.
+func (q *StagingQueue) Len() int {
+	if q == nil {
+		return 0
+	}
+	return len(q.records)
+}
+
+// Get reads logicalKey through the aggregated staging view on top of base.
+func (q *StagingQueue) Get(logicalKey []byte) ([]byte, bool, error) {
+	if q == nil {
+		return nil, false, nil
+	}
+	return q.ensureView().Get(logicalKey)
+}
+
+// ScanPrefix visits all visible keys starting with prefix in ascending order.
+func (q *StagingQueue) ScanPrefix(prefix []byte, fn func(key, val []byte) error) error {
+	if q == nil {
+		return nil
+	}
+	return q.ensureView().ScanPrefix(prefix, fn)
+}
+
+// ScanRange visits all visible key/value pairs in [start, end) in ascending order.
+func (q *StagingQueue) ScanRange(start, end []byte, fn func(key, val []byte) error) error {
+	if q == nil {
+		return nil
+	}
+	return q.ensureView().ScanRange(start, end, fn)
+}
+
+// ScanKeys visits all visible keys in [start, end) in ascending order.
+func (q *StagingQueue) ScanKeys(start, end []byte, fn func(key []byte) error) error {
+	if q == nil {
+		return nil
+	}
+	return q.ensureView().ScanKeys(start, end, fn)
+}
+
+type stagingQueueWriter struct {
+	q   *StagingQueue
+	seq uint64
+}
+
+func (s *stagingQueueWriter) Set(logicalKey, value []byte) error {
+	kc := make([]byte, len(logicalKey))
+	copy(kc, logicalKey)
+	var vc []byte
+	if value != nil {
+		vc = make([]byte, len(value))
+		copy(vc, value)
+	}
+	return s.q.appendOps(s.seq, []overlayOp{{kind: overlayOpSet, key: kc, val: vc}})
+}
+
+func (s *stagingQueueWriter) Delete(logicalKey []byte) error {
+	kc := make([]byte, len(logicalKey))
+	copy(kc, logicalKey)
+	return s.q.appendOps(s.seq, []overlayOp{{kind: overlayOpDel, key: kc}})
+}
+
+func (s *stagingQueueWriter) DeleteRange(startLogical, endLogical []byte) error {
+	sc := make([]byte, len(startLogical))
+	copy(sc, startLogical)
+	var ec []byte
+	if endLogical != nil {
+		ec = make([]byte, len(endLogical))
+		copy(ec, endLogical)
+	}
+	return s.q.appendOps(s.seq, []overlayOp{{kind: overlayOpDelRange, key: sc, end: ec}})
+}
+
+type errBatchWriter struct {
+	err error
+}
+
+func (e errBatchWriter) Set(_, _ []byte) error         { return e.err }
+func (e errBatchWriter) Delete(_ []byte) error         { return e.err }
+func (e errBatchWriter) DeleteRange(_, _ []byte) error { return e.err }
 
 type multiBatchWriter struct {
 	writers []BatchWriter
 }
 
 // MultiBatchWriter fans out every Set, Delete, and DeleteRange to each non-nil
-// writer in order. Useful under DeferEngineApply to flush an atomic per-record
-// Overlay simultaneously into a WAL record collector and a persistent
-// cross-record staging Overlay.
+// writer in order. If zero non-nil writers are provided, it returns a
+// BatchWriter whose methods return ErrInvalidIntent rather than silently
+// dropping writes.
 func MultiBatchWriter(writers ...BatchWriter) BatchWriter {
 	var filtered []BatchWriter
 	for _, w := range writers {
-		if w != nil {
-			filtered = append(filtered, w)
+		if w == nil {
+			continue
 		}
+		if mw, ok := w.(*multiBatchWriter); ok {
+			filtered = append(filtered, mw.writers...)
+			continue
+		}
+		filtered = append(filtered, w)
+	}
+	if len(filtered) == 0 {
+		return errBatchWriter{err: fmt.Errorf("%w: MultiBatchWriter requires at least one non-nil writer", ErrInvalidIntent)}
 	}
 	if len(filtered) == 1 {
 		return filtered[0]

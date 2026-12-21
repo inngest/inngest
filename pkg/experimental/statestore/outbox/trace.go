@@ -9,6 +9,7 @@ type TraceEventKind uint8
 const (
 	TraceStageIntent TraceEventKind = iota + 1
 	TraceImplicitCommit
+	TraceGuardCleared
 	TraceResolution
 	TraceAbortPending
 	TraceDeliveryFresh

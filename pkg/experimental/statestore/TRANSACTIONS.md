@@ -202,17 +202,19 @@ Under `R1`'s record lock, `AbortPendingRun`:
 - If `PendingEnqueue` is already cleared (or `R1` has mutations), treats the
   abort as a no-op.
 
-**Implicit commit vs. guard-only clear:**
+**Implicit commit vs. waiting on pending anchors:**
 - **Delivery-proving writes** (a worker `SaveStep`, or a zero-step completion
   `DeleteRecord` triggered by executing the enqueued start job) prove that the
-  destination accepted `Enqueue` and may call `outbox.ApplyImplicitCommitResolve`
-  to clear `PendingEnqueue` and resolve the attached outbox intent as `Accepted`
-  in the same WAL record.
-- **Non-delivery-proving writes** (such as `UpdateMeta` or any user-initiated
-  write that does not prove the start job arrived at the queue) must call
-  guard-only `outbox.ApplyImplicitCommit` to clear `PendingEnqueue` without
-  resolving the outbox intent, leaving resolution to the destination's actual
-  reply so the watermark can never retire an `Enqueue` that never arrived.
+  destination accepted `Enqueue` and call `outbox.ApplyImplicitCommitResolve`
+  (using the `(destPartID, opID)` returned by `outbox.PendingAnchor`, matching
+  `OutboxOutcome.tla` `FirstAnchorMutation` 1:1) to clear `PendingEnqueue` and
+  resolve the attached outbox intent as `Accepted` in the same WAL record.
+- **Non-delivery-proving writes** on a `PendingEnqueue` anchor (such as
+  `UpdateMeta` or any user-initiated write that does not prove the start job
+  arrived at the queue) must wait on `outbox.WaiterHub` until the intent
+  resolves (or return a retryable pending error) rather than calling guard-only
+  `outbox.ApplyImplicitCommit`, avoiding an orphaned live run with no start job
+  if the destination rejects.
 
 **Why this closes the 30-minute `seenRing` TTL edge case:**
 - While a worker is still executing step 0 (even past 30 minutes), the start
@@ -263,9 +265,11 @@ Between Run-shard commit and Queue-shard response (~1ms on the fast path):
 
 - **`record/engine`:** Add `PendingEnqueue` flag + embedded `OutboxIntent` on
   `RecCreateRun`; add `ClearOutbox(runID, outboxID)` and guarded
-  `AbortPendingRun(runID, outboxID)`; implicitly clear `PendingEnqueue` on
-  `SaveStep` / `UpdateMeta` / `DeleteRecord`; include pending outbox intents in
-  checkpoints and snapshot cuts.
+  `AbortPendingRun(runID, outboxID)`; implicitly commit `PendingEnqueue` via
+  `ApplyImplicitCommitResolve` on delivery-proving `SaveStep` / `DeleteRecord`
+  (while non-delivery-proving `UpdateMeta` waits on `WaiterHub` or returns a
+  retryable pending error); include pending outbox intents in checkpoints and
+  snapshot cuts.
 - **`queue/engine`:** Add `GroupID [16]byte` to `seenRingEntry` and checkpoint
   format (`queue/engine/seen_ring.go`, `queue/engine/checkpoint.go`) and return
   `ExistingGroupID` on `ErrIdempotentDuplicate` (and optionally

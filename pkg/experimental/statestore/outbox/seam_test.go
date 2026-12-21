@@ -906,3 +906,203 @@ func TestMultiBatchWriterFlushFailureDoesNotPoisonStagedOverlay(t *testing.T) {
 	require.Len(t, pendingAfter, 1)
 	require.Equal(t, intent, pendingAfter[0])
 }
+
+// TestStagingQueueTruncateOnWALFailureAndPopAppliedThrough verifies that:
+//  1. When a staged WAL record fails to commit after Flushing into StagingQueue,
+//     TruncateFrom(failedSeq) removes it (and any later pipelined records) so a
+//     retry executes the destination handler cleanly instead of hitting a stale
+//     cached outcome in the overlay.
+//  2. Pushing 1,000 staged records and trimming with PopAppliedThrough drops
+//     retained queue length back to 0 while keeping views accurate across
+//     partial trims.
+func TestStagingQueueTruncateOnWALFailureAndPopAppliedThrough(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	pool, err := pebblepool.Open(pebblepool.PoolConfig{
+		Dir:    t.TempDir(),
+		Class:  pebblepool.ClassKV,
+		NumDBs: 1,
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, pool.Close()) }()
+
+	const (
+		srcPart partition.PartitionID = 10
+		dstPart partition.PartitionID = 20
+		kindOp  outbox.OpKind         = 1090
+	)
+	dstH, err := pool.CreatePartition(ctx, 2, dstPart, 1)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, dstH.Close()) }()
+
+	dstBase := outbox.NewPebbleReader(dstH)
+
+	t.Run("wal_commit_failure_truncate_retry_executes_handler", func(t *testing.T) {
+		var committedRuns int
+		reg := outbox.NewDestRegistry()
+		require.NoError(t, reg.Register(kindOp, func(_ context.Context, tx outbox.Txn, destSeq partition.PartitionSeq, intent outbox.Intent) (outbox.Outcome, error) {
+			if err := tx.Set([]byte(fmt.Sprintf("\x02op-%d", intent.Key.SourceOpID)), []byte(fmt.Sprintf("seq-%d", destSeq))); err != nil {
+				return outbox.Outcome{}, err
+			}
+			return outbox.Accepted([]byte(fmt.Sprintf("applied-%d", destSeq))), nil
+		}))
+
+		q := outbox.NewStagingQueue(dstBase)
+		intent7 := outbox.Intent{
+			Key:        outbox.OpKey{SourcePartID: srcPart, SourceOpID: 7},
+			DestPartID: dstPart,
+			Kind:       kindOp,
+			Payload:    []byte("p7"),
+		}
+		intent8 := outbox.Intent{
+			Key:        outbox.OpKey{SourcePartID: srcPart, SourceOpID: 8},
+			DestPartID: dstPart,
+			Kind:       kindOp,
+			Payload:    []byte("p8"),
+		}
+
+		// Record 1 delivers op 7 and flushes into WAL buffer + StagingQueue,
+		// and a pipelined Record 2 delivers op 8 behind it.
+		var walRec1 []rawWriteOp
+		rec1 := q.BeginRecord(1, &recordingBatchWriter{log: &walRec1})
+		res1, err := outbox.ApplyDelivery(ctx, dstPart, 1, rec1, intent7, reg)
+		require.NoError(t, err)
+		require.Equal(t, outbox.DeliveryApplied, res1.Status)
+		require.NoError(t, rec1.Flush())
+		require.Equal(t, 1, q.Len())
+
+		var walRec2Pipelined []rawWriteOp
+		rec2Pipe := q.BeginRecord(2, &recordingBatchWriter{log: &walRec2Pipelined})
+		res2Pipe, err := outbox.ApplyDelivery(ctx, dstPart, 2, rec2Pipe, intent8, reg)
+		require.NoError(t, err)
+		require.Equal(t, outbox.DeliveryApplied, res2Pipe.Status)
+		require.NoError(t, q.AppendStaged(2, rec2Pipe))
+		require.Equal(t, 2, q.Len())
+
+		// WAL commit fails for Record 1: discard Record 1 and pipelined Record 2.
+		q.TruncateFrom(1)
+		require.Equal(t, 0, q.Len())
+
+		_, found7, err := outbox.SparseOutcome(q, intent7.Key)
+		require.NoError(t, err)
+		require.False(t, found7, "truncated op 7 sparse outcome must not remain visible")
+		_, found8, err := outbox.SparseOutcome(q, intent8.Key)
+		require.NoError(t, err)
+		require.False(t, found8, "pipelined op 8 after failed Record 1 must also be discarded")
+
+		// Retry op 7 in Record 2: handler must execute freshly (once in committed state, not zero times).
+		var walRec2Retry []rawWriteOp
+		recRetry := q.BeginRecord(2, &recordingBatchWriter{log: &walRec2Retry})
+		resRetry, err := outbox.ApplyDelivery(ctx, dstPart, 2, recRetry, intent7, reg)
+		require.NoError(t, err)
+		require.Equal(t, outbox.DeliveryApplied, resRetry.Status, "retry after TruncateFrom must execute handler instead of returning cached outcome")
+		require.Equal(t, outbox.OutcomeAccepted, resRetry.Outcome.Code)
+		require.Equal(t, []byte("applied-2"), resRetry.Outcome.Meta)
+		require.NoError(t, recRetry.Flush())
+		require.Equal(t, 1, q.Len())
+
+		// WAL commit for Record 2 succeeds; replay raw ops onto Pebble and trim queue.
+		replayRawOps(t, dstH, walRec2Retry, 2)
+		committedRuns++
+		q.PopAppliedThrough(2)
+		require.Equal(t, 0, q.Len())
+		require.Equal(t, 1, committedRuns)
+
+		// Domain mutation and sparse outcome from Record 2 are durably committed in Pebble.
+		val, exists, err := dstBase.Get([]byte("\x02op-7"))
+		require.NoError(t, err)
+		require.True(t, exists)
+		require.Equal(t, []byte("seq-2"), val)
+
+		saved, found, err := outbox.SparseOutcome(dstBase, intent7.Key)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, resRetry.Outcome, saved)
+
+		// Subsequent duplicate sees cached outcome without re-running handler.
+		var walRec3 []rawWriteOp
+		recDup := q.BeginRecord(3, &recordingBatchWriter{log: &walRec3})
+		resDup, err := outbox.ApplyDelivery(ctx, dstPart, 3, recDup, intent7, reg)
+		require.NoError(t, err)
+		require.Equal(t, outbox.DeliveryCachedOutcome, resDup.Status)
+		require.Equal(t, resRetry.Outcome, resDup.Outcome)
+		recDup.Discard()
+	})
+
+	t.Run("pop_applied_through_1000_records_bounds_queue", func(t *testing.T) {
+		h2, err := pool.CreatePartition(ctx, 3, 21, 1)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, h2.Close()) }()
+
+		base := outbox.NewPebbleReader(h2)
+		q := outbox.NewStagingQueue(base)
+
+		const totalRecords = 1000
+		walLog := make([][]rawWriteOp, totalRecords)
+		for i := 1; i <= totalRecords; i++ {
+			seq := uint64(i)
+			recOv := q.BeginRecord(seq, &recordingBatchWriter{log: &walLog[i-1]})
+			k := []byte(fmt.Sprintf("\x02k-%04d", i))
+			v := []byte(fmt.Sprintf("v-%04d", i))
+			require.NoError(t, recOv.Set(k, v))
+			require.NoError(t, recOv.Flush())
+		}
+		require.Equal(t, totalRecords, q.Len())
+
+		// Partial apply of first 500 records to Pebble, then PopAppliedThrough(500).
+		for i := 1; i <= 500; i++ {
+			replayRawOps(t, h2, walLog[i-1], uint64(i))
+		}
+		q.PopAppliedThrough(500)
+		require.Equal(t, 500, q.Len())
+
+		// Both applied (<=500) and still-staged (>500) keys remain visible through q.
+		v1, ok1, err := q.Get([]byte("\x02k-0001"))
+		require.NoError(t, err)
+		require.True(t, ok1)
+		require.Equal(t, []byte("v-0001"), v1)
+
+		v1000, ok1000, err := q.Get([]byte("\x02k-1000"))
+		require.NoError(t, err)
+		require.True(t, ok1000)
+		require.Equal(t, []byte("v-1000"), v1000)
+
+		// Apply remaining 500 records and pop through 1000 -> queue drops to 0.
+		for i := 501; i <= totalRecords; i++ {
+			replayRawOps(t, h2, walLog[i-1], uint64(i))
+		}
+		q.PopAppliedThrough(totalRecords)
+		require.Equal(t, 0, q.Len())
+
+		// Non-monotonic seq and zero seq fail cleanly without touching WAL writer.
+		recZero := q.BeginRecord(0, &recordingBatchWriter{log: new([]rawWriteOp)})
+		require.NoError(t, recZero.Set([]byte("\x02bad"), []byte("x")))
+		require.ErrorIs(t, recZero.Flush(), outbox.ErrInvalidIntent)
+
+		// TruncateFrom in the middle preserves earlier records; DiscardAll clears all.
+		rA := q.BeginRecord(1001, nil)
+		require.NoError(t, rA.Set([]byte("\x02keep"), []byte("1")))
+		require.NoError(t, rA.Flush())
+		rB := q.BeginRecord(1002, nil)
+		require.NoError(t, rB.Set([]byte("\x02drop"), []byte("2")))
+		require.NoError(t, rB.Flush())
+		require.Equal(t, 2, q.Len())
+
+		q.TruncateFrom(1002)
+		require.Equal(t, 1, q.Len())
+		vKeep, okKeep, err := q.Get([]byte("\x02keep"))
+		require.NoError(t, err)
+		require.True(t, okKeep)
+		require.Equal(t, []byte("1"), vKeep)
+		_, okDrop, err := q.Get([]byte("\x02drop"))
+		require.NoError(t, err)
+		require.False(t, okDrop)
+
+		q.DiscardAll()
+		require.Equal(t, 0, q.Len())
+		_, okKeepAfter, err := q.Get([]byte("\x02keep"))
+		require.NoError(t, err)
+		require.False(t, okKeepAfter)
+	})
+}

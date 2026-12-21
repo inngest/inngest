@@ -25,9 +25,17 @@ See also:
    - Every mutation helper takes a single `outbox.Txn` (`PartitionReader` +
      `BatchWriter`) whose reader **must** reflect committed Pebble state plus
      all earlier unapplied staged records (under `DeferEngineApply`) and all
-     earlier writes within the current batch. Layer a persistent B-tree-backed
-     `outbox.Overlay` over committed Pebble and flush each record through
-     `outbox.MultiBatchWriter(walWriter, stagedOverlay)`.
+     earlier writes within the current batch. Under `DeferEngineApply`, use
+     `outbox.StagingQueue` (`BeginRecord` / `AppendStaged` /
+     `PopAppliedThrough` / `TruncateFrom` / `DiscardAll`) so staging memory
+     stays bounded as Pebble applies records. Any WAL append or commit failure
+     must discard the failed record and every record staged after it from the
+     staging view (`TruncateFrom(failedSeq)` or `DiscardAll`) so retries never
+     observe uncommitted state such as a cached destination outcome. Runtimes
+     that already maintain their own per-record staging queue (such as
+     `KVGroup`) should expose a `PartitionReader` directly from their own queue
+     instead of double-buffering, or use `StagingQueue` with
+     `PopAppliedThrough` and `TruncateFrom`.
    - Replicate only the resulting low-level `Set` / `Delete` writes in the WAL
      record; **followers and WAL recovery apply only those raw writes** without
      re-running outbox helpers.
@@ -53,13 +61,15 @@ See also:
      accepted.
    - Rollback-capable actions (e.g. `CreateRun + Enqueue`, external
      `IdemClaim + CreateRun`) attach an `AnchorKey` and a `Compensator`.
-   - **Only delivery-proving mutations** (e.g. a worker `SaveStep` that could
-     only execute after the enqueued start job arrived at the destination) may
-     call `ApplyImplicitCommitResolve` to both clear the guard and resolve the
-     intent as `Accepted`. Non-delivery-proving anchor mutations (e.g.
-     `UpdateMeta`) must call guard-only `ApplyImplicitCommit` so a late
-     `ApplyAbortPending` cannot delete the record while the destination outcome
-     remains authoritative.
+   - **Only delivery-proving mutations** (e.g. a worker `SaveStep` or zero-step
+     completion `DeleteRecord` that could only execute after the enqueued start
+     job arrived at the destination) may call `ApplyImplicitCommitResolve`
+     (matching `OutboxOutcome.tla` `FirstAnchorMutation` 1:1) to both clear the
+     guard and resolve the intent as `Accepted`. Non-delivery-proving writes on
+     a `PendingEnqueue` anchor (such as `UpdateMeta`) must wait on `WaiterHub`
+     until resolution (or return a retryable pending error) rather than calling
+     guard-only `ApplyImplicitCommit`, avoiding an orphaned live run with no
+     start job if the destination rejects.
 
 ---
 
@@ -111,6 +121,9 @@ type OutcomeCode uint8
 const (
 	OutcomeAccepted OutcomeCode = 1
 	OutcomeRejected OutcomeCode = 2
+
+	ReasonHandlerPanic   uint16 = 65534 // Reserved: DestHandler panicked
+	ReasonInvalidOutcome uint16 = 65535 // Reserved: DestHandler returned invalid Outcome (e.g. Code == 0)
 )
 
 // Outcome records the deterministic terminal result of delivering an Intent.
@@ -167,7 +180,9 @@ type PartitionReader interface {
 // unapplied staged mutations (under DeferEngineApply) and earlier writes in
 // the current atomic batch, together with a BatchWriter for the current WAL
 // record. *Overlay implements Txn directly using a copy-on-write B-tree for
-// O(log N + k) scans across deferred staging windows.
+// O(log N + k) scans across deferred staging windows. Use StagingQueue to
+// bound deferred staging memory (PopAppliedThrough) and roll back failed WAL
+// commits (TruncateFrom / DiscardAll).
 type Txn interface {
 	PartitionReader
 	BatchWriter
@@ -175,19 +190,29 @@ type Txn interface {
 
 // ApplyStageIntent validates intent.Key.SourcePartID == localPartID and writes
 // intent atomically into tx. Fails closed with ErrWrongPartition on foreign
-// SourcePartID, ErrDuplicateIntent if (DestPartID, SourceOpID) already exists,
-// ErrAnchorAlreadyPending if AnchorKey already holds a pending guard, or
-// ErrInvalidIntent if len(AnchorKey) > MaxAnchorKeyBytes (256).
+// SourcePartID, ErrOpAlreadyResolved if SourceOpID <= SourceAckedThrough or
+// already in the sparse resolved set, ErrDuplicateIntent if (DestPartID,
+// SourceOpID) already exists, ErrAnchorAlreadyPending if AnchorKey already
+// holds a pending guard, or ErrInvalidIntent if len(AnchorKey) > MaxAnchorKeyBytes (256).
 func ApplyStageIntent(tx Txn, localPartID partition.PartitionID, intent Intent) error
 
+// PendingAnchor reports whether anchorKey currently has an active
+// pending-anchor guard and returns the authoritative (destPartID, opID)
+// required for ApplyImplicitCommitResolve.
+func PendingAnchor(r PartitionReader, anchorKey []byte) (destPartID partition.PartitionID, opID partition.PartitionSeq, found bool, err error)
+
 // ApplyImplicitCommit clears only the pending-anchor guard for anchorKey
-// without resolving the attached outbox intent (safe for non-delivery-proving
-// mutations such as UpdateMeta).
+// without resolving the attached outbox intent (emitting TraceGuardCleared).
+// Non-delivery-proving writes on a PendingEnqueue anchor (such as UpdateMeta)
+// should wait on WaiterHub until resolution or return a retryable pending error
+// instead of clearing the guard early.
 func ApplyImplicitCommit(tx Txn, anchorKey []byte) error
 
 // ApplyImplicitCommitResolve clears the pending-anchor guard and resolves the
-// attached pending intent as OutcomeAccepted in one batch. Callers may invoke
-// this only on mutations that prove destination delivery (e.g. worker SaveStep).
+// attached pending intent as OutcomeAccepted in one batch (emitting
+// TraceImplicitCommit, matching OutboxOutcome.tla FirstAnchorMutation 1:1).
+// Callers may invoke this only on mutations that prove destination delivery
+// (e.g. worker SaveStep or zero-step completion DeleteRecord).
 func ApplyImplicitCommitResolve(
 	tx Txn,
 	localPartID partition.PartitionID,
@@ -290,9 +315,17 @@ type DeliveryResult struct {
 //     DeliveryAlreadyRetired without calling the handler.
 //  2. If a sparse outcome exists for intent.Key: returns DeliveryCachedOutcome
 //     with the exact persisted Outcome without calling the handler.
-//  3. Otherwise invokes reg's DestHandler on a child RYOW Overlay (recovering
-//     panics as ErrHandlerPanic) and atomically flushes handler writes + sparse
-//     Outcome on Accepted (or only sparse Outcome on Rejected).
+//  3. Otherwise invokes reg's DestHandler on a child RYOW Overlay:
+//     - Deterministic handler failures (panics or invalid Outcomes such as
+//       Outcome{Code: 0}) discard overlay writes and atomically persist
+//       OutcomeRejected with ReasonHandlerPanic (65534) or ReasonInvalidOutcome
+//       (65535), returning DeliveryApplied so a poison intent cannot wedge
+//       AckedThroughOpID or grow sparse outcomes unboundedly.
+//     - ErrUnknownOpKind (rolling upgrades) and ErrHandlerTimeout (transient
+//       Pebble/disk stalls) remain transient/retryable errors; the Phase 5/7
+//       Dispatcher owns backoff, alerting, and bounded retry/quarantine.
+//     - OutcomeAccepted flushes handler writes + sparse Outcome atomically;
+//       OutcomeRejected discards handler writes and persists only the sparse Outcome.
 func ApplyDelivery(
 	ctx context.Context,
 	localPartID partition.PartitionID,
@@ -307,7 +340,9 @@ func ApplyDelivery(
 // max(current, retiredThrough), and atomically prunes all sparse outcomes for
 // srcPartID with SourceOpID <= retiredThrough using point deletes (zero Pebble
 // range tombstones). Use ApplyRetireBounded to bound per-batch deletes after a
-// prolonged outage.
+// prolonged outage; callers must loop while hasMore == true until the retire
+// proof is fully drained. Partial ApplyRetireBounded chunks are a runtime
+// batching optimization outside single-step OutboxOutcome.tla conformance traces.
 func ApplyRetire(
 	tx Txn,
 	localPartID partition.PartitionID,
@@ -335,15 +370,24 @@ func ApplyRetireBounded(
 type Compensator func(ctx context.Context, intent Intent, outcome Outcome) error
 ```
 
-One shared per-node `outbox.Dispatcher`:
-1. Reads `PendingIntents` from active source partitions (plus fast-path
+One shared per-node `outbox.Dispatcher` (Phase 5/7 owns backoff, alerting, and
+bounded retry/quarantine for transient `ErrUnknownOpKind` / `ErrHandlerTimeout`
+failures):
+1. Reads `PendingIntentsFair` from active source partitions (plus fast-path
    immediate wakeups when a primary commits an intent).
 2. Resolves `intent.DestPartID` through the cluster `Table` (following
    `PartitionMovedError` redirects automatically).
-3. Sends generic `MsgOutboxDeliver`, triggers any registered `Compensator` on
-   `OutcomeRejected`, commits `ApplyResolution` on the source partition, wakes
-   any in-memory primary waiter (`WaiterHub`), and sends `MsgOutboxRetire` with
-   the returned `retiredThrough` watermark.
+3. Sends generic `MsgOutboxDeliver`:
+   - On `OutcomeRejected` for an **anchored** intent: runs the source rollback
+     atomically inside `ApplyAbortPending` (invoking `onAbort` only if the
+     pending-anchor guard still matches).
+   - On `OutcomeRejected` for an **unanchored** intent (or any
+     `OutcomeAccepted` response): commits `ApplyResolution` on the source
+     partition (triggering any registered `Compensator` only for unanchored
+     follow-up actions if needed).
+   - Wakes any in-memory primary waiter (`WaiterHub`), and sends
+     `MsgOutboxRetire` with the returned `retiredThrough` watermark (looping
+     `ApplyRetireBounded` while `hasMore == true` until drained).
 
 ---
 
@@ -441,10 +485,12 @@ func RegisterNoopHandler(reg *outbox.DestRegistry) error {
    destination mutations through `tx`; returning `Accepted`, `Rejected`, or a
    transient retry error).
 4. If permanent rejection requires rolling back the source anchor, set
-   `Intent.AnchorKey`, call `outbox.ApplyImplicitCommit(tx, anchorKey)` on
-   non-delivery-proving anchor mutations (or `ApplyImplicitCommitResolve` only
-   on delivery-proving mutations such as worker `SaveStep`), and register a
-   `Compensator`.
+   `Intent.AnchorKey`, look up `(destPartID, opID)` via `outbox.PendingAnchor`
+   and call `outbox.ApplyImplicitCommitResolve` only on delivery-proving anchor
+   mutations (such as worker `SaveStep` or zero-step completion `DeleteRecord`),
+   wait on `WaiterHub` (or return a retryable pending error) for
+   non-delivery-proving anchor writes (such as `UpdateMeta`), and use
+   `ApplyAbortPending` on `OutcomeRejected`.
 5. Add a unit test + fault/duplicate/migration test exercising your `OpKind`
    through `ApplyStageIntent` -> `ApplyDelivery` -> `ApplyResolution` ->
    `ApplyRetire`.

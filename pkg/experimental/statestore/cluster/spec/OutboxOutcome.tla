@@ -1592,7 +1592,9 @@ MonotonicPartitionSeq ==
     /\ (IF dstActive[dstOwner] THEN dstSeq[dstOwner] ELSE dstDestDurableSeq[dstOwner]) = globalDstSeq
 
 \* Every unresolved pending intent survives failover and Src migration, and
-\* keeps its matching PendingEnqueue guard intact on its anchor.
+\* keeps its matching PendingEnqueue guard intact on its anchor; conversely,
+\* no PendingEnqueue guard may outlive its owning pending intent (prevents
+\* stale guards surviving resolution).
 NoLostPendingIntent ==
     \A sp \in SrcParts :
         LET s == srcOwner[sp]
@@ -1602,6 +1604,10 @@ NoLostPendingIntent ==
                 LET a == srcPending[sp][s][op].anchor
                 IN /\ srcAnchorState[sp][s][a] = "PendingEnqueue"
                    /\ srcAnchorOp[sp][s][a] = op
+           /\ \A g \in SrcGroups, a \in Anchors :
+                srcAnchorState[sp][g][a] = "PendingEnqueue" =>
+                    /\ srcAnchorOp[sp][g][a] \in DOMAIN srcPending[sp][g]
+                    /\ srcPending[sp][g][srcAnchorOp[sp][g][a]].anchor = a
 
 \* Every durable Dst outcome > dstRetiredThrough[dstOwner][sp] survives failover,
 \* Dst migration, and retirements from other source partitions.

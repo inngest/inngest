@@ -6,9 +6,17 @@
 //     time while holding the partition staging lock.
 //   - Pass a Txn whose PartitionReader reflects committed Pebble state plus
 //     all earlier unapplied staged records (under DeferEngineApply) and all
-//     earlier writes in the current atomic batch (for example via a layered
-//     Overlay). Never pair a committed-only Pebble reader with a deferred
-//     staging writer across multiple unapplied records.
+//     earlier writes in the current atomic batch (for example via StagingQueue
+//     or a layered Overlay). Never pair a committed-only Pebble reader with a
+//     deferred staging writer across multiple unapplied records.
+//   - Any WAL append or commit failure must immediately discard the failed
+//     record and every record staged after it from the staging view (for
+//     example via StagingQueue.TruncateFrom or DiscardAll) so retries never
+//     observe uncommitted state such as a cached destination outcome.
+//   - Runtimes that already maintain their own per-record staging queue (such
+//     as KVGroup) should expose a PartitionReader directly from that queue
+//     instead of double-buffering, or use StagingQueue together with
+//     PopAppliedThrough and TruncateFrom.
 //   - Replicate only the resulting low-level Set/Delete mutations in the WAL
 //     record; followers and WAL recovery apply those raw mutations without
 //     re-running outbox helpers.
@@ -41,6 +49,15 @@ const (
 	// DefaultSlowHandlerWarn is the default elapsed-time threshold above which
 	// ApplyDelivery emits a slow-handler warning callback or log entry.
 	DefaultSlowHandlerWarn = 50 * time.Millisecond
+
+	// ReasonHandlerPanic is the reserved permanent OutcomeRejected reason code
+	// persisted by ApplyDelivery when a DestHandler panics, preventing a
+	// deterministic poison panic from wedging AckedThroughOpID.
+	ReasonHandlerPanic uint16 = 65534
+	// ReasonInvalidOutcome is the reserved permanent OutcomeRejected reason code
+	// persisted by ApplyDelivery when a DestHandler returns a nil error with an
+	// invalid Outcome (for example Outcome{Code: 0}).
+	ReasonInvalidOutcome uint16 = 65535
 )
 
 // OpKind identifies a registered cross-partition outbox action.
@@ -281,6 +298,7 @@ var (
 	ErrUnknownOpKind          = errors.New("statestore/outbox: unknown op kind")
 	ErrDuplicateOpKind        = errors.New("statestore/outbox: duplicate op kind")
 	ErrDuplicateIntent        = errors.New("statestore/outbox: duplicate pending intent")
+	ErrOpAlreadyResolved      = errors.New("statestore/outbox: op already resolved or retired")
 	ErrAnchorAlreadyPending   = errors.New("statestore/outbox: anchor already has pending intent")
 	ErrAnchorRequiresAbort    = errors.New("statestore/outbox: rejected anchored intent requires ApplyAbortPending")
 	ErrInvalidOutcome         = errors.New("statestore/outbox: invalid outcome")
