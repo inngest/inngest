@@ -30,6 +30,7 @@ export async function fetchLogPage(
   request: LogRequest,
   signal: AbortSignal,
   cursor?: string,
+  deploymentOnly = false,
 ): Promise<LogPage> {
   const { start, end, kind, stream, instanceID, buildID, search } = request;
   if (end <= start || end - start > 7 * 86400000)
@@ -42,6 +43,11 @@ export async function fetchLogPage(
     limit: '200',
   });
   if (kind) params.set('kind', kind.toUpperCase());
+  else if (deploymentOnly) {
+    // buildId alone also returns running app instances.
+    params.append('kind', 'BUILD');
+    params.append('kind', 'DEPLOY');
+  }
   if (stream) params.set('stream', stream.toUpperCase());
   if (instanceID) params.set('instanceId', instanceID);
   if (buildID) params.set('buildId', buildID);

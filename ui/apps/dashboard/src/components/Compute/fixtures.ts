@@ -44,7 +44,16 @@ export type Deployment = {
   app: string;
   version: string;
   started: number;
-  status: 'Deploying' | 'Deployed' | 'Failed';
+  status:
+    | 'Deploying'
+    | 'Deployed'
+    | 'Failed'
+    | 'Pending'
+    | 'Building'
+    | 'Build ready'
+    | 'Syncing'
+    | 'Synced';
+  missingDuration?: boolean;
   buildStatus: 'Succeeded' | 'Failed' | 'Building';
   error?: string;
   duration: number;

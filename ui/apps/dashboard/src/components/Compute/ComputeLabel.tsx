@@ -7,6 +7,18 @@ import { RiInformationLine } from '@remixicon/react';
 
 const definitions = new Map([
   [
+    'Build time',
+    'Time from deployment creation to build completion. This excludes the subsequent sync.',
+  ],
+  [
+    'Tag',
+    'The image tag provided when deploying. It may differ from the app version.',
+  ],
+  [
+    'Build status',
+    'Ready means the image was published. Open the deployment to check its sync result.',
+  ],
+  [
     'Deployment ID',
     'Identifies this deployment and its build. Copy it when troubleshooting or contacting support.',
   ],

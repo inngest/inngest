@@ -25,12 +25,14 @@ type NextPage = { cursor: string; anchor: number };
 
 export function useComputeLogs({
   source,
+  deploymentStart,
   period,
   errorsOnly,
   paused,
   ...filters
 }: Omit<LogRequest, 'start' | 'end' | 'instanceIDs'> & {
   source: LogSource;
+  deploymentStart?: number;
   period: LogWindow;
   errorsOnly: boolean;
   paused: boolean;
@@ -40,13 +42,19 @@ export function useComputeLogs({
   // Historical windows never advance. Avoid automatically repeating slow
   // searches or refetching an entire cursor chain while it is being read.
   const canPoll = (pages: number) =>
-    !sample && !untilOffset && !filters.search && pages <= 1;
+    !sample &&
+    !untilOffset &&
+    !filters.search &&
+    pages <= 1 &&
+    (deploymentStart === undefined ||
+      Date.now() - deploymentStart + 60000 < 7 * day);
   const query = useInfiniteQuery({
     queryKey: [
       'compute',
       'logs',
       sample ? 'sample' : source.environmentID,
       period,
+      deploymentStart,
       filters,
       sample && errorsOnly,
     ],
@@ -55,10 +63,20 @@ export function useComputeLogs({
       // Freeze both bounds across cursors. A refresh starts a new window
       // and rereads late arrivals, including lines with identical timestamps.
       const anchor = pageParam?.anchor ?? (sample ? now : Date.now());
+      const start =
+        deploymentStart === undefined
+          ? anchor - fromOffset
+          : Math.max(
+              anchor - 30 * day,
+              Math.min(deploymentStart - 60000, anchor - 60000),
+            );
       const request = {
         ...filters,
-        start: anchor - fromOffset,
-        end: anchor - untilOffset,
+        start,
+        end:
+          deploymentStart === undefined
+            ? anchor - untilOffset
+            : Math.min(anchor, start + 7 * day),
       };
       const page = sample
         ? readPage(request, pageParam?.cursor, errorsOnly)
@@ -67,6 +85,7 @@ export function useComputeLogs({
             request,
             signal,
             pageParam?.cursor,
+            deploymentStart !== undefined,
           );
       return { ...page, request, anchor };
     },

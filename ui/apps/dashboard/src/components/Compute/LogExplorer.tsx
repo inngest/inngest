@@ -331,11 +331,13 @@ function LogTable({
 }
 
 type Scope = {
+  deploymentStart?: number;
   buildID?: string;
   initialWindow?: LogWindow;
   logSource: LogSource;
 };
 export function LogExplorer({
+  deploymentStart,
   logSource,
   buildID,
   initialWindow = 'Last 5 minutes',
@@ -354,6 +356,7 @@ export function LogExplorer({
   const [inspecting, setInspecting] = useState(false);
   const logs = useComputeLogs({
     source: logSource,
+    deploymentStart,
     paused: paused || inspecting,
     period,
     errorsOnly,

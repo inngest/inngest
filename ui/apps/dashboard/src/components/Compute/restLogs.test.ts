@@ -17,7 +17,9 @@ const line = {
   partial: false,
 };
 const reply = (data: unknown[], page: object) =>
-  vi.fn<InngestAPIFetch>().mockResolvedValue(Response.json({ data, page }));
+  vi
+    .fn<InngestAPIFetch>()
+    .mockImplementation(async () => Response.json({ data, page }));
 
 describe('Compute REST logs', () => {
   it('passes v2 filters, search text, bounds and the opaque cursor without leaking UI fields', async () => {
@@ -113,4 +115,22 @@ describe('Compute REST logs', () => {
       fetchLogPage(reply([], { hasMore: true }), range, signal),
     ).rejects.toThrow();
   });
+});
+
+it('limits deployment output to build and sync unless a stage is selected', async () => {
+  const fetch = reply([], { hasMore: false });
+  for (const kind of [undefined, 'deploy'] as const) {
+    await fetchLogPage(
+      fetch,
+      { ...range, buildID: buildId, kind },
+      signal,
+      undefined,
+      true,
+    );
+  }
+  expect(
+    fetch.mock.calls.map(([path]) =>
+      new URL(path, 'https://api.example.com').searchParams.getAll('kind'),
+    ),
+  ).toEqual([['BUILD', 'DEPLOY'], ['DEPLOY']]);
 });

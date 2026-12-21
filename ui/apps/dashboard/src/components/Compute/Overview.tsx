@@ -246,9 +246,15 @@ function HostedApps({ open }: { open: (app: App) => void }) {
   );
 }
 export function Overview({
+  deployments,
+  now,
+  remote,
   showDeployments,
   openDeployment,
 }: {
+  deployments: Deployment[];
+  now: number;
+  remote: boolean;
   showDeployments: (app?: string) => void;
   openDeployment: (d: Deployment) => void;
 }) {
@@ -267,12 +273,26 @@ export function Overview({
         />
       </div>
       <div className="grid grid-cols-2 gap-4 [@container(min-width:810px)]:grid-cols-4">
-        {[
-          ['Total apps', apps.length],
-          ['Deployments', recent.length],
-          ['Compute time', days === 7 ? '142 h' : '24 h'],
-          ['Estimated cost', days === 7 ? '$12.48' : '$2.11'],
-        ].map(([label, value]) => (
+        {(remote
+          ? [
+              ['Apps with deployments', new Set(recent.map((d) => d.app)).size],
+              ['Deployment attempts', recent.length],
+              [
+                'Builds ready',
+                recent.filter((d) => d.buildStatus === 'Succeeded').length,
+              ],
+              [
+                'Builds failed',
+                recent.filter((d) => d.buildStatus === 'Failed').length,
+              ],
+            ]
+          : [
+              ['Total apps', apps.length],
+              ['Deployments', recent.length],
+              ['Compute time', days === 7 ? '142 h' : '24 h'],
+              ['Estimated cost', days === 7 ? '$12.48' : '$2.11'],
+            ]
+        ).map(([label, value]) => (
           <Card
             key={label}
             className="rounded-lg"
@@ -295,15 +315,23 @@ export function Overview({
           </Card>
         ))}
       </div>
-      <div className="grid grid-cols-1 gap-4 [@container(min-width:950px)]:grid-cols-[minmax(0,1fr)_38%]">
-        <ResourceUsage days={days} />
+      <div
+        className={
+          remote
+            ? undefined
+            : 'grid grid-cols-1 gap-4 [@container(min-width:950px)]:grid-cols-[minmax(0,1fr)_38%]'
+        }
+      >
+        {!remote && <ResourceUsage days={days} />}
         <RecentDeployments
+          now={now}
+          remote={remote}
           rows={recent.slice(0, 4)}
           open={openDeployment}
           viewAll={() => showDeployments()}
         />
       </div>
-      <HostedApps open={(app) => showDeployments(app.name)} />
+      {!remote && <HostedApps open={(app) => showDeployments(app.name)} />}
     </div>
   );
 }

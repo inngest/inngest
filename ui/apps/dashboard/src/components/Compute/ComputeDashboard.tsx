@@ -1,3 +1,5 @@
+import { useDeployments } from './useDeployments';
+import { HostedServeApps } from './HostedServeApps';
 import type { LogSource } from './useComputeLogs';
 import { useState } from 'react';
 import { Button } from '@inngest/components/Button';
@@ -17,6 +19,31 @@ export function ComputeDashboard({ logSource }: { logSource: LogSource }) {
   const [detail, setDetail] = useState<Deployment>();
   const [setup, setSetup] = useState(false);
 
+  const { query, rows, now } = useDeployments(
+    logSource,
+    tab !== 'Logs' && !detail,
+  );
+  const remote = logSource !== 'sample';
+  const notice =
+    remote && query.isError ? (
+      <p role="alert" className="text-error text-sm mb-4">
+        {query.error instanceof Error &&
+        query.error.message.startsWith('Compute deployments')
+          ? query.error.message
+          : 'Could not load deployments.'}{' '}
+        <button className="text-link" onClick={() => void query.refetch()}>
+          Retry
+        </button>
+      </p>
+    ) : remote && query.isPending ? (
+      <p className="text-muted text-sm">Loading deployments…</p>
+    ) : remote && rows.length === 100 ? (
+      <p className="text-muted text-xs mb-3">
+        Showing the latest 100 deployment attempts. Counts and filters apply to
+        these records.
+      </p>
+    ) : null;
+  const ready = !remote || !!query.data;
   function showDeployments(app = 'All apps') {
     setDeploymentApp(app);
     setTab('Deployments');
@@ -28,7 +55,7 @@ export function ComputeDashboard({ logSource }: { logSource: LogSource }) {
         showDivider={!!detail}
         breadcrumb={[{ text: 'Compute' }]}
         infoIcon={
-          logSource === 'sample' || tab !== 'Logs' || detail ? (
+          logSource === 'sample' ? (
             <span className="text-muted text-xs">Sample data</span>
           ) : undefined
         }
@@ -83,13 +110,33 @@ export function ComputeDashboard({ logSource }: { logSource: LogSource }) {
           </Tabs.List>
           <div className="min-h-0 flex-1 overflow-auto p-5">
             <Tabs.Content value="Overview">
-              <Overview
-                showDeployments={showDeployments}
-                openDeployment={setDetail}
-              />
+              {notice}
+              {ready && (
+                <Overview
+                  deployments={rows}
+                  now={now}
+                  remote={remote}
+                  showDeployments={showDeployments}
+                  openDeployment={setDetail}
+                />
+              )}
+              {logSource !== 'sample' && (
+                <div className="mt-6">
+                  <HostedServeApps envID={logSource.environmentID} />
+                </div>
+              )}
             </Tabs.Content>
             <Tabs.Content value="Deployments">
-              <Deployments open={setDetail} initialApp={deploymentApp} />
+              {notice}
+              {ready && (
+                <Deployments
+                  deployments={rows}
+                  now={now}
+                  remote={remote}
+                  open={setDetail}
+                  initialApp={deploymentApp}
+                />
+              )}
             </Tabs.Content>
             <Tabs.Content value="Logs">
               <LogExplorer logSource={logSource} />
@@ -99,6 +146,7 @@ export function ComputeDashboard({ logSource }: { logSource: LogSource }) {
       </div>
       {detail && (
         <DeploymentDetail
+          source={logSource}
           origin={tab}
           deployment={detail}
           onClose={() => setDetail(undefined)}

@@ -5,6 +5,7 @@ import { ComputeTable } from './ComputeTable';
 import { SummaryCards } from './SummaryCards';
 import { Button } from '@inngest/components/Button';
 import {
+  RiTimeLine,
   RiArrowLeftLine,
   RiCalendarLine,
   RiTimerLine,
@@ -17,12 +18,15 @@ import {
 import { useState, useRef, useEffect } from 'react';
 import { Pill } from '@inngest/components/Pill';
 
-import { apps, deployments, now, type Deployment } from './fixtures';
+import type { LogSource } from './useComputeLogs';
+import { useDeployment } from './useDeployments';
+import { deployments, now as sampleTime, type Deployment } from './fixtures';
 import { Filter, Search } from './Controls';
 import { LogExplorer } from './LogExplorer';
 import { windows, type WindowName } from './logs';
 
-function VersionPill({ version }: { version: string }) {
+export function VersionPill({ version }: { version: string }) {
+  if (!version) return <>—</>;
   return (
     <Pill
       appearance="outlined"
@@ -30,7 +34,9 @@ function VersionPill({ version }: { version: string }) {
       iconSide="left"
       className="gap-1 font-mono"
     >
-      {version}
+      <span className="max-w-32 truncate" title={version}>
+        {version}
+      </span>
     </Pill>
   );
 }
@@ -46,9 +52,19 @@ export function Status({ status }: { status: string }) {
       appearance="solidBright"
       className="gap-1"
       iconSide="left"
-      kind={failed ? 'error' : busy ? 'info' : 'primary'}
+      kind={
+        status === 'Pending'
+          ? 'default'
+          : failed
+          ? 'error'
+          : busy
+          ? 'info'
+          : 'primary'
+      }
       icon={
-        failed ? (
+        status === 'Pending' ? (
+          <RiTimeLine size={13} />
+        ) : failed ? (
           <RiErrorWarningFill size={13} />
         ) : busy ? (
           <RiLoader4Line size={13} className="motion-safe:animate-spin" />
@@ -61,7 +77,8 @@ export function Status({ status }: { status: string }) {
     </Pill>
   );
 }
-function durationLabel({ duration }: Deployment) {
+function durationLabel({ duration, missingDuration }: Deployment) {
+  if (missingDuration) return '—';
   const minutes = Math.floor(duration / 60);
   const seconds = duration % 60;
   return minutes
@@ -69,8 +86,8 @@ function durationLabel({ duration }: Deployment) {
     : seconds + 's';
 }
 
-export function elapsed(d: Deployment) {
-  const age = (now - d.started) / 1000;
+export function elapsed(d: Deployment, now = sampleTime) {
+  const age = Math.max(0, (now - d.started) / 1000);
   const [seconds, unit]: [number, Intl.RelativeTimeFormatUnit] =
     age >= 86400
       ? [86400, 'day']
@@ -107,10 +124,14 @@ function DeploymentID({ id }: { id: string }) {
 }
 
 export function RecentDeployments({
+  now,
+  remote,
   rows,
   open,
   viewAll,
 }: {
+  now: number;
+  remote: boolean;
   rows: Deployment[];
   open: (d: Deployment) => void;
   viewAll: () => void;
@@ -148,12 +169,15 @@ export function RecentDeployments({
               </div>
             ),
           },
-          { label: 'Status', render: (d) => <Status status={d.status} /> },
           {
-            label: 'Version',
+            label: remote ? 'Build status' : 'Status',
+            render: (d) => <Status status={d.status} />,
+          },
+          {
+            label: remote ? 'Tag' : 'Version',
             render: (d) => <VersionPill version={d.version} />,
           },
-          { label: 'Started', render: elapsed },
+          { label: 'Started', render: (d) => elapsed(d, now) },
         ]}
       />
     </section>
@@ -161,9 +185,15 @@ export function RecentDeployments({
 }
 
 export function Deployments({
+  deployments,
+  now,
+  remote,
   open,
   initialApp,
 }: {
+  deployments: Deployment[];
+  now: number;
+  remote: boolean;
   initialApp?: string;
 
   open: (d: Deployment) => void;
@@ -195,13 +225,16 @@ export function Deployments({
         />
         <Filter
           label="App"
-          options={['All apps', ...apps.map((a) => a.name)]}
+          options={['All apps', ...new Set(deployments.map((d) => d.app))]}
           value={app}
           onChange={setApp}
         />
         <Filter
           label="Status"
-          options={['All statuses', 'Deploying', 'Deployed', 'Failed']}
+          options={[
+            'All statuses',
+            ...new Set(deployments.map((d) => d.status)),
+          ]}
           value={status}
           onChange={setStatus}
         />
@@ -218,22 +251,25 @@ export function Deployments({
               <span className="font-medium">
                 {d.app}
                 <span className="text-muted hidden text-xs font-normal [@container(max-width:540px)]:block">
-                  <VersionPill version={d.version} /> · {elapsed(d)}
+                  <VersionPill version={d.version} /> · {elapsed(d, now)}
                 </span>
               </span>
             ),
           },
-          { label: 'Status', render: (d) => <Status status={d.status} /> },
           {
-            label: 'Version',
+            label: remote ? 'Build status' : 'Status',
+            render: (d) => <Status status={d.status} />,
+          },
+          {
+            label: remote ? 'Tag' : 'Version',
             render: (d) => <VersionPill version={d.version} />,
           },
-          { label: 'Duration', render: durationLabel },
+          { label: remote ? 'Build time' : 'Duration', render: durationLabel },
           {
             label: 'Deployment ID',
             render: (d) => <DeploymentID id={d.id} />,
           },
-          { label: 'Started', render: elapsed },
+          { label: 'Started', render: (d) => elapsed(d, now) },
         ]}
       />
     </div>
@@ -241,21 +277,28 @@ export function Deployments({
 }
 
 export function DeploymentDetail({
-  deployment: d,
+  deployment: selected,
+  source,
   onClose,
   origin,
 }: {
   deployment: Deployment;
+  source: LogSource;
   onClose: () => void;
   origin: string;
 }) {
-  const building = d.buildStatus === 'Building';
+  const { deployment: d, query } = useDeployment(source, selected);
+  const remote = source !== 'sample';
+  const now = remote ? Date.now() : sampleTime;
+  const building = d.buildStatus === 'Building' && d.status !== 'Pending';
   const failed = d.status === 'Failed';
   const hasSync = d.buildStatus === 'Succeeded';
-  const syncing = d.status === 'Deploying' && d.buildStatus === 'Succeeded';
-  const live = deployments.find(
-    (row) => row.app === d.app && row.status === 'Deployed',
-  );
+  const syncing =
+    d.status === 'Syncing' ||
+    (d.status === 'Deploying' && d.buildStatus === 'Succeeded');
+  const live =
+    !remote &&
+    deployments.find((row) => row.app === d.app && row.status === 'Deployed');
   const status = failed
     ? hasSync
       ? 'Sync failed'
@@ -310,6 +353,14 @@ export function DeploymentDetail({
           <Status status={status} />
           <VersionPill version={d.version} />
         </div>
+        {remote && query.isError && (
+          <p role="alert" className="text-error mb-4 text-sm">
+            Could not refresh deployment details.{' '}
+            <button className="text-link" onClick={() => void query.refetch()}>
+              Retry
+            </button>
+          </p>
+        )}
         <SummaryCards
           items={[
             {
@@ -318,7 +369,13 @@ export function DeploymentDetail({
               icon: <RiCalendarLine size={16} />,
             },
             {
-              label: building || syncing ? 'Elapsed' : 'Duration',
+              label: remote
+                ? d.buildStatus === 'Building'
+                  ? 'Elapsed'
+                  : 'Build time'
+                : building || syncing
+                ? 'Elapsed'
+                : 'Duration',
               value: durationLabel(d),
               icon: <RiTimerLine size={16} />,
             },
@@ -339,9 +396,9 @@ export function DeploymentDetail({
             }
           >
             {failed
-              ? d.error
+              ? d.error || 'No error message was provided.'
               : building
-              ? 'Preparing the app image before syncing functions.'
+              ? 'Preparing the app image.'
               : 'Registering functions with Inngest.'}
             {live && live.started < d.started && (
               <span className="text-subtle block pt-1 text-xs">
@@ -351,12 +408,19 @@ export function DeploymentDetail({
           </div>
         )}
         <h2 className="mb-4 mt-8 text-base font-medium">Deployment logs</h2>
-        <LogExplorer
-          logSource="sample"
-          key={d.buildID}
-          buildID={d.buildID}
-          initialWindow={period}
-        />
+        {remote && now - d.started >= 30 * 86400000 ? (
+          <p className="text-muted text-sm">
+            Deployment logs are retained for 30 days.
+          </p>
+        ) : (
+          <LogExplorer
+            logSource={source}
+            deploymentStart={remote ? d.started : undefined}
+            key={d.buildID}
+            buildID={d.buildID}
+            initialWindow={period}
+          />
+        )}
       </div>
     </section>
   );
