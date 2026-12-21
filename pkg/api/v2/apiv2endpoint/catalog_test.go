@@ -160,3 +160,34 @@ func TestUpdateWebhookCatalog(t *testing.T) {
 	require.Equal(t, "*", endpoint.Body)
 	require.Equal(t, []string{"id"}, endpoint.PathParams)
 }
+
+func TestListFunctionsCatalog(t *testing.T) {
+	byMethod := map[string]Endpoint{}
+	for _, endpoint := range Discover() {
+		byMethod[endpoint.MethodName] = endpoint
+	}
+
+	list := byMethod["ListFunctions"]
+	require.Equal(t, "list-functions", list.CommandName)
+	require.True(t, list.CommandNameExplicit)
+	require.Equal(t, "list_env_functions", list.ToolName)
+	require.Equal(t, http.MethodGet, list.HTTPMethod)
+	require.Equal(t, "/functions", list.Path)
+	require.Equal(t, "functions:read:list", list.AuthzPermission)
+	require.Empty(t, list.PathParams)
+	require.NotNil(t, list.Input.Fields().ByName("metadata_type"))
+
+	// the per-app endpoint keeps its command and tool name
+	require.Equal(t, "get-functions", byMethod["GetFunctions"].CommandName)
+	require.Equal(t, "list_functions", byMethod["GetFunctions"].ToolName)
+
+	require.NotEqual(t, byMethod["GetFunctions"].CommandName, list.CommandName)
+
+	tools := map[string]string{}
+	for _, endpoint := range Discover() {
+		if other, ok := tools[endpoint.ToolName]; ok && other != endpoint.MethodName {
+			t.Errorf("tool %q is used by %s and %s", endpoint.ToolName, other, endpoint.MethodName)
+		}
+		tools[endpoint.ToolName] = endpoint.MethodName
+	}
+}
