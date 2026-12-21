@@ -46,8 +46,8 @@ func ClassifyError(err error) (shard.ErrorClass, bool) {
 }
 
 // isKVPebbleDecodeError matches on-disk corruption/decode sentinels returned by
-// kvstore/engine/kvpebble (which imports this package, so sentinels cannot be
-// imported directly without creating an import cycle).
+// kvstore/engine/kvpebble and kvstore/engine/kvpool (which import this package,
+// so sentinels cannot be imported directly without creating an import cycle).
 func isKVPebbleDecodeError(err error) bool {
 	if err == nil {
 		return false
@@ -55,7 +55,10 @@ func isKVPebbleDecodeError(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "statestore/kvpebble: malformed ") ||
 		strings.Contains(msg, "statestore/kvpebble: meta record without a value record") ||
-		strings.Contains(msg, "statestore/kvpebble: invalid list item")
+		strings.Contains(msg, "statestore/kvpebble: invalid list item") ||
+		strings.Contains(msg, "statestore/kvpool: malformed ") ||
+		strings.Contains(msg, "statestore/kvpool: meta record without a value record") ||
+		strings.Contains(msg, "statestore/kvpool: invalid list item")
 }
 
 // ShardLogAdapter adapts a *shard.Runtime to the Log and BypassAdmissionLog
