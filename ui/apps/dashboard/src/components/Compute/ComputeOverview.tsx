@@ -2,6 +2,7 @@ import { useRef } from 'react';
 import { useAuth } from '@clerk/tanstack-react-start';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { useApps, type FlattenedApp } from '@/components/Apps/useApps';
+import { ComputeAgentPrompt } from './ComputeAgentPrompt';
 import { HostedApps } from './HostedApps';
 import { Button } from '@inngest/components/Button';
 import { ValuePropItem } from '@inngest/components/FeatureEmptyState/ValuePropItem';
@@ -110,7 +111,12 @@ function OverviewContent({
       <ComputeSetupInstructions
         track={track}
         tracking={tracking}
-        title="Deploy from your terminal"
+        beforeManualSetup={
+          <ComputeAgentPrompt
+            onCopy={() => track('agent_prompt_copy_clicked')}
+          />
+        }
+        title="Start manually"
         guideHref="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute/quick-start?ref=cloud-compute-overview#1-create-an-app"
       />
       {!hosted.length && (

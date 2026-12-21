@@ -5,6 +5,7 @@ import {
   render,
   renderHook,
   screen,
+  within,
 } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { PropsWithChildren } from 'react';
@@ -90,7 +91,7 @@ it('shows the benefits and moves focus to the deploy instructions', () => {
   expect(screen.queryByText('Verify account')).toBeNull();
   const command = screen.getByText('npx inngest-cli@latest deploy');
   const target = screen
-    .getByText('Deploy from your terminal')
+    .getByText('Start manually')
     .closest('[tabindex]') as HTMLElement;
   target.scrollIntoView = vi.fn();
   fireEvent.click(screen.getByRole('button', { name: 'Deploy app' }));
@@ -149,7 +150,7 @@ it('shows only hosted apps and keeps deployment available', () => {
   expect(screen.queryByText('External')).toBeNull();
   expect(screen.queryByText('Free to start')).toBeNull();
   const target = screen
-    .getByText('Deploy from your terminal')
+    .getByText('Start manually')
     .closest('[tabindex]') as HTMLElement;
   target.scrollIntoView = vi.fn();
   expect(target.closest('details')?.open).toBe(false);
@@ -173,4 +174,28 @@ it('does not show onboarding while loading or on a failed request', () => {
   rerender(view());
   expect(screen.getByRole('alert')).toBeTruthy();
   expect(screen.queryByText('Get started')).toBeNull();
+});
+
+it('copies the complete agent prompt separately from the manual command', () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal(
+    'navigator',
+    Object.create(navigator, { clipboard: { value: { writeText } } }),
+  );
+  render(
+    <ComputeOverview
+      tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+      envSlug="production"
+    />,
+  );
+  const agent = screen.getByRole('region', { name: 'Start with an agent' });
+  const prompt = within(agent).getByLabelText('Deployment prompt').textContent;
+  expect(prompt).toContain('reference.md');
+  expect(prompt).toContain('one way to trigger a function');
+  fireEvent.click(within(agent).getByRole('button', { name: 'Copy' }));
+  expect(writeText).toHaveBeenCalledWith(prompt);
+  expect(track).toHaveBeenCalledWith('agent_prompt_copy_clicked');
+  fireEvent.click(screen.getByText('npx inngest-cli@latest deploy'));
+  expect(writeText).toHaveBeenLastCalledWith('npx inngest-cli@latest deploy');
+  expect(track).toHaveBeenCalledWith('deploy_copy_clicked');
 });
