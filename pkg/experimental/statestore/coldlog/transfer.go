@@ -626,7 +626,6 @@ func (s *Store) BeginInstall() error {
 	}
 	s.segments = make(map[uint64]*segmentEntry)
 	s.importingSegs = make(map[uint64]struct{})
-	s.nextSegID = 1
 	s.metaMu.Unlock()
 	s.writeInstallGen = newGen
 	s.active = make(map[StreamKind]*activeSegment)

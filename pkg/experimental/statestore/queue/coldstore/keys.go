@@ -30,13 +30,13 @@ const (
 	EligibilityValLen   = 20
 	ExactItemKeyLen     = 1 + 8 + 16 + 8 // 33 B
 	ExactItemValLen     = 44
-	SegmentManifestKeyL = 1 + 1 + 8                     // 10 B
-	SegmentManifestValL = 2 + 8 + 8 + 4 + 4 + 8 + 8 + 8 // 50 B
-	GroupCancelKeyLen   = 1 + 1 + 8 + 8                 // 18 B
-	BulkCancelKeyLen    = 1 + 1 + 8                     // 10 B
+	SegmentManifestKeyL = 1 + 1 + 8                         // 10 B
+	SegmentManifestValL = 2 + 8 + 8 + 4 + 4 + 8 + 8 + 8 + 8 // 58 B
+	GroupCancelKeyLen   = 1 + 1 + 8                         // 10 B (partition-wide)
+	BulkCancelKeyLen    = 1 + 1 + 8                         // 10 B
 	CancelValLen        = 8
 	StoreMetaKeyLen     = 1 + 1 // 2 B
-	StoreMetaValLen     = 24
+	StoreMetaValLen     = 32
 	RecordMetaLen       = 8 + 16 + 8 // 32 B
 )
 
@@ -82,15 +82,16 @@ type ExactItemValue struct {
 
 // SegmentManifest is the durable per-segment manifest stored at 0x7C|0x01|SegID.
 type SegmentManifest struct {
-	SegmentID  uint64
-	StreamKind coldlog.StreamKind
-	MinWALSeq  uint64
-	MaxWALSeq  uint64
-	LiveCount  uint32
-	DeadCount  uint32
-	LiveBytes  uint64
-	MinAtMS    int64
-	MaxAtMS    int64
+	SegmentID     uint64
+	StreamKind    coldlog.StreamKind
+	MinWALSeq     uint64
+	MaxWALSeq     uint64
+	LiveCount     uint32
+	DeadCount     uint32
+	LiveBytes     uint64
+	MinAtMS       int64
+	MaxAtMS       int64
+	MinEnqueueSeq uint64
 }
 
 // StoreMeta is the durable store metadata stored at 0x7C|0x04.
@@ -98,6 +99,7 @@ type StoreMeta struct {
 	AppliedWALSeq   uint64
 	NextQueueID     uint64
 	DurableDeltaSeq uint64
+	NextSegID       uint64
 }
 
 // EncodeOrderKey encodes [0x79 | QueueID u64 BE | biasedAtMS u64 BE | ItemKey 16B].
@@ -258,7 +260,7 @@ func DecodeSegmentManifestKey(raw []byte) (uint64, error) {
 	return binary.BigEndian.Uint64(raw[2:10]), nil
 }
 
-// EncodeSegmentManifestVal encodes a 50-byte SegmentManifest value.
+// EncodeSegmentManifestVal encodes a 58-byte SegmentManifest value.
 func EncodeSegmentManifestVal(dst *[SegmentManifestValL]byte, m SegmentManifest) []byte {
 	binary.BigEndian.PutUint16(dst[0:2], uint16(m.StreamKind))
 	binary.BigEndian.PutUint64(dst[2:10], m.MinWALSeq)
@@ -268,42 +270,43 @@ func EncodeSegmentManifestVal(dst *[SegmentManifestValL]byte, m SegmentManifest)
 	binary.BigEndian.PutUint64(dst[26:34], m.LiveBytes)
 	binary.BigEndian.PutUint64(dst[34:42], uint64(m.MinAtMS))
 	binary.BigEndian.PutUint64(dst[42:50], uint64(m.MaxAtMS))
+	binary.BigEndian.PutUint64(dst[50:58], m.MinEnqueueSeq)
 	return dst[:]
 }
 
-// DecodeSegmentManifestVal decodes a 50-byte SegmentManifest value.
+// DecodeSegmentManifestVal decodes a 58-byte SegmentManifest value.
 func DecodeSegmentManifestVal(segID uint64, raw []byte) (SegmentManifest, error) {
 	if len(raw) != SegmentManifestValL {
 		return SegmentManifest{}, fmt.Errorf("%w: invalid segment manifest val len=%d", ErrCorruptIndex, len(raw))
 	}
 	return SegmentManifest{
-		SegmentID:  segID,
-		StreamKind: coldlog.StreamKind(binary.BigEndian.Uint16(raw[0:2])),
-		MinWALSeq:  binary.BigEndian.Uint64(raw[2:10]),
-		MaxWALSeq:  binary.BigEndian.Uint64(raw[10:18]),
-		LiveCount:  binary.BigEndian.Uint32(raw[18:22]),
-		DeadCount:  binary.BigEndian.Uint32(raw[22:26]),
-		LiveBytes:  binary.BigEndian.Uint64(raw[26:34]),
-		MinAtMS:    int64(binary.BigEndian.Uint64(raw[34:42])),
-		MaxAtMS:    int64(binary.BigEndian.Uint64(raw[42:50])),
+		SegmentID:     segID,
+		StreamKind:    coldlog.StreamKind(binary.BigEndian.Uint16(raw[0:2])),
+		MinWALSeq:     binary.BigEndian.Uint64(raw[2:10]),
+		MaxWALSeq:     binary.BigEndian.Uint64(raw[10:18]),
+		LiveCount:     binary.BigEndian.Uint32(raw[18:22]),
+		DeadCount:     binary.BigEndian.Uint32(raw[22:26]),
+		LiveBytes:     binary.BigEndian.Uint64(raw[26:34]),
+		MinAtMS:       int64(binary.BigEndian.Uint64(raw[34:42])),
+		MaxAtMS:       int64(binary.BigEndian.Uint64(raw[42:50])),
+		MinEnqueueSeq: binary.BigEndian.Uint64(raw[50:58]),
 	}, nil
 }
 
-// EncodeGroupCancelKey encodes [0x7C | 0x02 | QueueID u64 BE | GroupIDHash u64 BE].
-func EncodeGroupCancelKey(dst *[GroupCancelKeyLen]byte, queueID, groupIDHash uint64) []byte {
+// EncodeGroupCancelKey encodes partition-wide [0x7C | 0x02 | GroupIDHash u64 BE].
+func EncodeGroupCancelKey(dst *[GroupCancelKeyLen]byte, groupIDHash uint64) []byte {
 	dst[0] = FamilyMeta
 	dst[1] = MetaSubtypeGroupCancel
-	binary.BigEndian.PutUint64(dst[2:10], queueID)
-	binary.BigEndian.PutUint64(dst[10:18], groupIDHash)
+	binary.BigEndian.PutUint64(dst[2:10], groupIDHash)
 	return dst[:]
 }
 
-// DecodeGroupCancelKey decodes an 18-byte group cancel tombstone key.
-func DecodeGroupCancelKey(raw []byte) (queueID, groupIDHash uint64, err error) {
+// DecodeGroupCancelKey decodes a 10-byte partition-wide group cancel tombstone key.
+func DecodeGroupCancelKey(raw []byte) (groupIDHash uint64, err error) {
 	if len(raw) != GroupCancelKeyLen || raw[0] != FamilyMeta || raw[1] != MetaSubtypeGroupCancel {
-		return 0, 0, fmt.Errorf("%w: invalid group cancel key len=%d", ErrCorruptIndex, len(raw))
+		return 0, fmt.Errorf("%w: invalid group cancel key len=%d", ErrCorruptIndex, len(raw))
 	}
-	return binary.BigEndian.Uint64(raw[2:10]), binary.BigEndian.Uint64(raw[10:18]), nil
+	return binary.BigEndian.Uint64(raw[2:10]), nil
 }
 
 // EncodeBulkCancelKey encodes [0x7C | 0x03 | QueueID u64 BE].
@@ -343,15 +346,16 @@ func EncodeStoreMetaKey(dst *[StoreMetaKeyLen]byte) []byte {
 	return dst[:]
 }
 
-// EncodeStoreMetaVal encodes [AppliedWALSeq u64 | NextQueueID u64 | DurableDeltaSeq u64].
+// EncodeStoreMetaVal encodes [AppliedWALSeq u64 | NextQueueID u64 | DurableDeltaSeq u64 | NextSegID u64].
 func EncodeStoreMetaVal(dst *[StoreMetaValLen]byte, m StoreMeta) []byte {
 	binary.BigEndian.PutUint64(dst[0:8], m.AppliedWALSeq)
 	binary.BigEndian.PutUint64(dst[8:16], m.NextQueueID)
 	binary.BigEndian.PutUint64(dst[16:24], m.DurableDeltaSeq)
+	binary.BigEndian.PutUint64(dst[24:32], m.NextSegID)
 	return dst[:]
 }
 
-// DecodeStoreMetaVal decodes a 24-byte StoreMeta value.
+// DecodeStoreMetaVal decodes a 32-byte StoreMeta value.
 func DecodeStoreMetaVal(raw []byte) (StoreMeta, error) {
 	if len(raw) != StoreMetaValLen {
 		return StoreMeta{}, fmt.Errorf("%w: invalid store meta val len=%d", ErrCorruptIndex, len(raw))
@@ -360,6 +364,7 @@ func DecodeStoreMetaVal(raw []byte) (StoreMeta, error) {
 		AppliedWALSeq:   binary.BigEndian.Uint64(raw[0:8]),
 		NextQueueID:     binary.BigEndian.Uint64(raw[8:16]),
 		DurableDeltaSeq: binary.BigEndian.Uint64(raw[16:24]),
+		NextSegID:       binary.BigEndian.Uint64(raw[24:32]),
 	}, nil
 }
 

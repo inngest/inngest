@@ -2,6 +2,7 @@ package coldlog
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -28,8 +29,9 @@ func (p *ReadPin) SegmentID() uint64 {
 	return p.seg.segID
 }
 
-// Release drops the read pin idempotently and triggers deferred physical
-// deletion if the segment is eligible and all pins have reached zero.
+// Release drops the read pin idempotently without performing synchronous file
+// removal or SyncDir on the read path; eligible unpinned segments are reclaimed
+// asynchronously by RecycleEligible.
 func (p *ReadPin) Release() {
 	if p == nil || p.released.Swap(true) {
 		return
@@ -63,20 +65,10 @@ func (s *Store) releaseReadPinEntry(seg *segmentEntry) {
 	if seg == nil {
 		return
 	}
-	var toDelete *segmentEntry
 	s.metaMu.Lock()
 	assertInvariant(seg.readPins > 0, "readPins underflow")
 	seg.readPins--
-	if s.canScheduleDeleteMetaLocked(seg) {
-		seg.deleting = true
-		s.deleteWG.Add(1)
-		toDelete = seg
-	}
 	s.metaMu.Unlock()
-
-	if toDelete != nil {
-		_ = s.executePhysicalDelete(toDelete)
-	}
 }
 
 // SnapshotPin holds a snapshot pin across all segments present at snapshot start.
@@ -487,18 +479,37 @@ func (h *RelocateHandle) readAndDecodeChunk(ctx context.Context, tenantID uint64
 
 	var recs []Record
 	consumed := 0
-	for consumed+RecordHeaderSize <= len(window) {
+	for consumed < len(window) {
+		absPos := carryOff + uint64(consumed)
+		pageRem := int(PageSize - (absPos % PageSize))
+		if pageRem < PageSize {
+			if pageRem < 4 {
+				if consumed+pageRem <= len(window) && isAllZero(window[consumed:consumed+pageRem]) {
+					consumed += pageRem
+					continue
+				}
+			} else if consumed+4 <= len(window) && binary.LittleEndian.Uint32(window[consumed:consumed+4]) == PadMagic {
+				if consumed+pageRem > len(window) || !isAllZero(window[consumed+4:consumed+pageRem]) {
+					return nil, nil, 0, h.store.latchHalt(fmt.Errorf("%w: corrupt sync pad at offset %d", ErrCorruptRecord, absPos))
+				}
+				consumed += pageRem
+				continue
+			}
+		}
+		if consumed+RecordHeaderSize > len(window) {
+			break
+		}
 		rh := decodeRecordHeader(window[consumed : consumed+RecordHeaderSize])
 		if rh.Magic != RecordMagic || rh.RecordLen < RecordHeaderSize {
-			return nil, nil, 0, h.store.latchHalt(fmt.Errorf("%w: bad record at offset %d", ErrCorruptRecord, carryOff+uint64(consumed)))
+			return nil, nil, 0, h.store.latchHalt(fmt.Errorf("%w: bad record at offset %d", ErrCorruptRecord, absPos))
 		}
-		if carryOff+uint64(consumed)+uint64(rh.RecordLen) > h.validEndOff {
+		if absPos+uint64(rh.RecordLen) > h.validEndOff {
 			return nil, nil, 0, h.store.latchHalt(fmt.Errorf("%w: record length %d exceeds validEndOff %d", ErrCorruptRecord, rh.RecordLen, h.validEndOff))
 		}
 		if consumed+int(rh.RecordLen) > len(window) {
 			break
 		}
-		recOff := uint32(carryOff + uint64(consumed))
+		recOff := uint32(absPos)
 		rec, decErr := decodeAndVerifyRecord(window[consumed:consumed+int(rh.RecordLen)], h.segID, recOff)
 		if decErr != nil {
 			return nil, nil, 0, h.store.latchHalt(decErr)

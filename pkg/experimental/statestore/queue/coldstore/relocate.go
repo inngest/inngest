@@ -40,30 +40,33 @@ type staleCanceledEntry struct {
 type relocWatcher struct {
 	deleted         map[exactKey]struct{}
 	orderOverwrites map[orderKey]uint64
+	sharedDstSegs   map[uint64]struct{}
 }
 
 type manifestDelta struct {
-	streamKind coldlog.StreamKind
-	minWALSeq  uint64
-	maxWALSeq  uint64
-	liveCount  uint32
-	liveBytes  uint64
-	minAtMS    int64
-	maxAtMS    int64
-	hasItems   bool
+	streamKind    coldlog.StreamKind
+	minWALSeq     uint64
+	maxWALSeq     uint64
+	liveCount     uint32
+	liveBytes     uint64
+	minAtMS       int64
+	maxAtMS       int64
+	minEnqueueSeq uint64
+	hasItems      bool
 }
 
 func applyManifestDelta(base SegmentManifest, exists bool, segID uint64, d manifestDelta) SegmentManifest {
 	if !exists {
 		return SegmentManifest{
-			SegmentID:  segID,
-			StreamKind: d.streamKind,
-			MinWALSeq:  d.minWALSeq,
-			MaxWALSeq:  d.maxWALSeq,
-			LiveCount:  d.liveCount,
-			LiveBytes:  d.liveBytes,
-			MinAtMS:    d.minAtMS,
-			MaxAtMS:    d.maxAtMS,
+			SegmentID:     segID,
+			StreamKind:    d.streamKind,
+			MinWALSeq:     d.minWALSeq,
+			MaxWALSeq:     d.maxWALSeq,
+			LiveCount:     d.liveCount,
+			LiveBytes:     d.liveBytes,
+			MinAtMS:       d.minAtMS,
+			MaxAtMS:       d.maxAtMS,
+			MinEnqueueSeq: d.minEnqueueSeq,
 		}
 	}
 	if d.minWALSeq > 0 && (base.MinWALSeq == 0 || d.minWALSeq < base.MinWALSeq) {
@@ -71,6 +74,9 @@ func applyManifestDelta(base SegmentManifest, exists bool, segID uint64, d manif
 	}
 	if d.maxWALSeq > base.MaxWALSeq {
 		base.MaxWALSeq = d.maxWALSeq
+	}
+	if d.minEnqueueSeq > 0 && (base.MinEnqueueSeq == 0 || d.minEnqueueSeq < base.MinEnqueueSeq) {
+		base.MinEnqueueSeq = d.minEnqueueSeq
 	}
 	base.LiveCount += d.liveCount
 	base.LiveBytes += d.liveBytes
@@ -157,16 +163,19 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		}
 	}
 
-	// Register a relocation watcher so concurrent deletes and newer 0x79 order-key
-	// overwrites during relocation are observed atomically inside Step 4.
+	// Register a relocation watcher so concurrent deletes, newer 0x79 order-key
+	// overwrites, and any concurrent non-relocation appends sharing a destination
+	// segment are observed atomically inside Step 4.
 	s.metaMu.Lock()
 	if s.closed {
 		s.metaMu.Unlock()
 		return RelocateResult{}, ErrClosed
 	}
+	relocStartMaxCancel := s.maxCancelSeq
 	watcher := &relocWatcher{
 		deleted:         make(map[exactKey]struct{}),
 		orderOverwrites: make(map[orderKey]uint64),
+		sharedDstSegs:   make(map[uint64]struct{}),
 	}
 	s.relocWatchers[watcher] = struct{}{}
 	s.metaMu.Unlock()
@@ -222,6 +231,16 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		destKind = StreamKindImmediate
 	}
 
+	// Seal any existing active segment on destKind before relocating so relocated
+	// records land in a fresh segment rather than mixing with unswept items from
+	// earlier writes.
+	s.writeMu.Lock()
+	_, _, preSealErr := s.coldlog.Seal(destKind)
+	s.writeMu.Unlock()
+	if preSealErr != nil {
+		return RelocateResult{}, preSealErr
+	}
+
 	var (
 		moved         []relocatedEntry
 		staleCanceled []staleCanceledEntry
@@ -254,7 +273,7 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		}
 
 		s.metaMu.Lock()
-		canceled := s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq)
+		canceled := s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq, ev.Flags)
 		ek := exactKey{queueID: qID, itemKey: itemKey, enqueueSeq: enqSeq}
 		_, deletedDuringReloc := watcher.deleted[ek]
 		_, inFlightDel := s.inFlightDeleted[ek]
@@ -362,7 +381,8 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		prevDstMans    map[uint64]prevManState
 		mutatedMeta    bool
 	)
-	if err := s.index.Apply(func(w IndexWriter) error {
+	curNextSegID := s.coldlog.NextSegID()
+	if err := s.applyIndex(func(w IndexWriter) error {
 		var (
 			oKey [OrderKeyLen]byte
 			xKey [ExactItemKeyLen]byte
@@ -497,7 +517,7 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 			if m.ownsOrder && s.hasNewerOrderMetaLocked(okKey, m.enqueueSeq, watcher) {
 				m.ownsOrder = false
 			}
-			if s.isCanceledMetaLocked(m.queueID, m.exactVal.GroupIDHash, m.enqueueSeq) {
+			if s.isCanceledMetaLocked(m.queueID, m.exactVal.GroupIDHash, m.enqueueSeq, m.exactVal.Flags) {
 				extraSkipped++
 				if m.ownsOrder {
 					eligDecs[eligKey{atMS: m.exactVal.AtMS, queueID: m.queueID}]++
@@ -521,14 +541,15 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 			d := deltas[dstSeg]
 			if !d.hasItems {
 				d = manifestDelta{
-					streamKind: destKind,
-					minWALSeq:  m.walSeq,
-					maxWALSeq:  m.walSeq,
-					liveCount:  1,
-					liveBytes:  uint64(m.exactVal.EncodedLen),
-					minAtMS:    m.exactVal.AtMS,
-					maxAtMS:    m.exactVal.AtMS,
-					hasItems:   true,
+					streamKind:    destKind,
+					minWALSeq:     m.walSeq,
+					maxWALSeq:     m.walSeq,
+					liveCount:     1,
+					liveBytes:     uint64(m.exactVal.EncodedLen),
+					minAtMS:       m.exactVal.AtMS,
+					maxAtMS:       m.exactVal.AtMS,
+					minEnqueueSeq: m.enqueueSeq,
+					hasItems:      true,
 				}
 			} else {
 				if m.walSeq > 0 && (d.minWALSeq == 0 || m.walSeq < d.minWALSeq) {
@@ -536,6 +557,9 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 				}
 				if m.walSeq > d.maxWALSeq {
 					d.maxWALSeq = m.walSeq
+				}
+				if m.enqueueSeq > 0 && (d.minEnqueueSeq == 0 || m.enqueueSeq < d.minEnqueueSeq) {
+					d.minEnqueueSeq = m.enqueueSeq
 				}
 				d.liveCount++
 				d.liveBytes += uint64(m.exactVal.EncodedLen)
@@ -557,6 +581,7 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		}
 		delete(s.manifests, segID)
 		delete(s.dirtyManifests, segID)
+		delete(s.sweptCancelSeq, segID)
 
 		prevDstMans = make(map[uint64]prevManState, len(deltas))
 		mergedManifests := make(map[uint64]SegmentManifest, len(deltas))
@@ -568,7 +593,22 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 			s.manifests[dstSeg] = merged
 			delete(s.dirtyManifests, dstSeg)
 			mergedManifests[dstSeg] = merged
+			if dstSeg >= s.storeMeta.NextSegID {
+				s.storeMeta.NextSegID = dstSeg + 1
+			}
+			// Mark dstSeg swept up to relocStartMaxCancel only when dstSeg did not
+			// receive concurrent unswept writes from Spill/PutDirectCold.
+			if _, shared := watcher.sharedDstSegs[dstSeg]; !shared &&
+				s.pendingSegCounts[dstSeg] == 0 &&
+				s.flushingSegCounts[dstSeg] == 0 &&
+				relocStartMaxCancel > s.sweptCancelSeq[dstSeg] {
+				s.sweptCancelSeq[dstSeg] = relocStartMaxCancel
+			}
 		}
+		if curNextSegID > s.storeMeta.NextSegID {
+			s.storeMeta.NextSegID = curNextSegID
+		}
+		metaSnap := s.storeMeta
 		if s.buildActive {
 			s.buildExcludedManifests[segID] = struct{}{}
 			for dstSeg := range deltas {
@@ -657,8 +697,16 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 			}
 			metaBytes += uint64(len(mk) + len(mv))
 		}
+		var smK [StoreMetaKeyLen]byte
+		var smV [StoreMetaValLen]byte
+		kMeta := EncodeStoreMetaKey(&smK)
+		vMeta := EncodeStoreMetaVal(&smV, metaSnap)
+		if err := w.Set(kMeta, vMeta); err != nil {
+			return err
+		}
+		metaBytes += uint64(len(kMeta) + len(vMeta))
 		return nil
-	}, 0); err != nil {
+	}); err != nil {
 		if mutatedMeta {
 			s.metaMu.Lock()
 			if prevOldMan.existed {
@@ -696,9 +744,17 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 	if err := s.coldlog.CommitRelocate(h); err != nil {
 		return RelocateResult{}, err
 	}
+	var deletedInReloc uint64
+	if _, exists := s.coldlog.SegmentInfo(segID); !exists {
+		deletedInReloc++
+	}
 	recycled, err := s.coldlog.RecycleEligible()
 	if err != nil {
 		return RelocateResult{}, err
+	}
+	deletedInReloc += uint64(recycled)
+	if deletedInReloc > 0 {
+		s.statsRecycledSegments.Add(deletedInReloc)
 	}
 
 	newIDs := make([]uint64, 0, len(newSegSet))
@@ -724,6 +780,11 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 func (s *Store) hasNewerOrderMetaLocked(okKey orderKey, enqueueSeq uint64, watcher *relocWatcher) bool {
 	if watcher != nil && watcher.orderOverwrites[okKey] > enqueueSeq {
 		return true
+	}
+	if qMap := s.bufferedByQueue[okKey.queueID]; qMap != nil {
+		if cur, ok := qMap[okKey]; ok && cur.EnqueueSeq > enqueueSeq {
+			return true
+		}
 	}
 	if qMap := s.pendingByQueue[okKey.queueID]; qMap != nil {
 		if cur, ok := qMap[okKey]; ok && cur.EnqueueSeq > enqueueSeq {

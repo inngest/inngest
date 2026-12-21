@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -14,6 +15,9 @@ import (
 const (
 	// StreamKindImmediate is the mixed immediate spill stream sorted by (QueueID, AtMS, ItemKey).
 	StreamKindImmediate coldlog.StreamKind = 1
+	// StreamKindFutureOverflow is the coarse overflow stream for future buckets
+	// beyond the MaxOpenFutureBuckets - 1 nearest dedicated future streams.
+	StreamKindFutureOverflow coldlog.StreamKind = 99
 	// StreamKindFutureBase is the base stream kind for future time-bucket streams.
 	StreamKindFutureBase coldlog.StreamKind = 100
 	futureStreamMod      uint64             = 8192
@@ -85,6 +89,7 @@ type streamBuffer struct {
 	usedBytes      int
 	accountedBytes int
 	entries        []bufferedSpillEntry
+	queues         map[uint64]struct{}
 	minWALSeq      uint64
 	openedAt       time.Duration
 }
@@ -94,35 +99,57 @@ type streamBuffer struct {
 type spillPool struct {
 	maxTotalBytes int64
 	chunkBytes    int
+	immChunkBytes int
 	inUseBytes    int64
 	peakBytes     int64
-	free          [][]byte
+	free          map[int][][]byte
 }
 
 func newSpillPool(maxTotalBytes int64, chunkBytes int) *spillPool {
+	immChunk := chunkBytes
+	const targetImmChunk = 4 << 20
+	if maxTotalBytes >= int64(chunkBytes)*4 && immChunk < targetImmChunk {
+		cand := int(maxTotalBytes / 4)
+		if cand > targetImmChunk {
+			cand = targetImmChunk
+		}
+		if cand > immChunk {
+			immChunk = cand
+		}
+	}
 	return &spillPool{
 		maxTotalBytes: maxTotalBytes,
 		chunkBytes:    chunkBytes,
+		immChunkBytes: immChunk,
+		free:          make(map[int][][]byte, 2),
 	}
 }
 
-func (p *spillPool) canAcquire() bool {
-	return p.inUseBytes+int64(p.chunkBytes) <= p.maxTotalBytes
+func (p *spillPool) sizeForClass(class streamClass) int {
+	if class == streamClassImmediate {
+		return p.immChunkBytes
+	}
+	return p.chunkBytes
 }
 
-func (p *spillPool) acquire() ([]byte, bool) {
-	if !p.canAcquire() {
+func (p *spillPool) canAcquire(size int) bool {
+	return p.inUseBytes+int64(size) <= p.maxTotalBytes
+}
+
+func (p *spillPool) acquire(size int) ([]byte, bool) {
+	if !p.canAcquire(size) {
 		return nil, false
 	}
 	var chunk []byte
-	if n := len(p.free); n > 0 {
-		chunk = p.free[n-1]
-		p.free[n-1] = nil
-		p.free = p.free[:n-1]
+	if list := p.free[size]; len(list) > 0 {
+		n := len(list)
+		chunk = list[n-1]
+		list[n-1] = nil
+		p.free[size] = list[:n-1]
 	} else {
-		chunk = make([]byte, p.chunkBytes)
+		chunk = make([]byte, size)
 	}
-	p.inUseBytes += int64(p.chunkBytes)
+	p.inUseBytes += int64(size)
 	if p.inUseBytes > p.peakBytes {
 		p.peakBytes = p.inUseBytes
 	}
@@ -134,10 +161,11 @@ func (p *spillPool) release(chunk []byte) {
 	if chunk == nil {
 		return
 	}
-	assertInvariant(p.inUseBytes >= int64(p.chunkBytes), "spillPool inUseBytes underflow")
-	p.inUseBytes -= int64(p.chunkBytes)
-	if cap(chunk) >= p.chunkBytes {
-		p.free = append(p.free, chunk[:p.chunkBytes])
+	sz := len(chunk)
+	assertInvariant(p.inUseBytes >= int64(sz), "spillPool inUseBytes underflow")
+	p.inUseBytes -= int64(sz)
+	if cap(chunk) >= sz {
+		p.free[sz] = append(p.free[sz], chunk[:sz])
 	}
 }
 
@@ -150,9 +178,19 @@ func floorDivInt64(a, b int64) int64 {
 	return q
 }
 
-func futureStreamKindForBucket(bucket int64) coldlog.StreamKind {
-	mod := uint64(bucket) % futureStreamMod
-	return StreamKindFutureBase + coldlog.StreamKind(mod)
+func (s *Store) futureStreamKindForBucket(bucket, baseBucket int64) coldlog.StreamKind {
+	dedicatedSlots := s.cfg.MaxOpenFutureBuckets - 1
+	if dedicatedSlots <= 0 {
+		return StreamKindFutureOverflow
+	}
+	if uint64(dedicatedSlots) > futureStreamMod {
+		dedicatedSlots = int(futureStreamMod)
+	}
+	if bucket >= baseBucket && uint64(bucket-baseBucket) < uint64(dedicatedSlots) {
+		mod := uint64(bucket) % uint64(dedicatedSlots)
+		return StreamKindFutureBase + coldlog.StreamKind(mod)
+	}
+	return StreamKindFutureOverflow
 }
 
 func (s *Store) classifyAndAccountWriteLocked(entry *SpillEntry) (streamClass, coldlog.StreamKind, int64) {
@@ -171,7 +209,11 @@ func (s *Store) classifyAndAccountWriteLocked(entry *SpillEntry) (streamClass, c
 		return streamClassHeavy, heavyKind, 0
 	}
 	if backlog >= s.cfg.HeavyPointerThresholdBytes {
-		slot := s.nextHeavySlot % maxHeavyStreamSlots
+		maxSlots := uint64(s.cfg.MaxOpenHeavyStreams)
+		if maxSlots == 0 || maxSlots > maxHeavyStreamSlots {
+			maxSlots = maxHeavyStreamSlots
+		}
+		slot := s.nextHeavySlot % maxSlots
 		s.nextHeavySlot++
 		heavyKind := StreamKindHeavyBase + coldlog.StreamKind(slot)
 		s.heavyKindByQueue[entry.QueueID] = heavyKind
@@ -184,34 +226,36 @@ func (s *Store) classifyAndAccountWriteLocked(entry *SpillEntry) (streamClass, c
 	nowMS := s.clock.NowMS()
 	if entry.AtMS > nowMS && uint64(entry.AtMS)-uint64(nowMS) > uint64(s.cfg.DirectColdLeadMS) {
 		bucket := floorDivInt64(entry.AtMS, s.cfg.FutureBucketMS)
-		return streamClassFuture, futureStreamKindForBucket(bucket), bucket
+		var leadEndMS int64
+		if nowMS > math.MaxInt64-s.cfg.DirectColdLeadMS {
+			leadEndMS = math.MaxInt64
+		} else {
+			leadEndMS = nowMS + s.cfg.DirectColdLeadMS
+		}
+		baseBucket := floorDivInt64(leadEndMS, s.cfg.FutureBucketMS)
+		return streamClassFuture, s.futureStreamKindForBucket(bucket, baseBucket), bucket
 	}
 	return streamClassImmediate, StreamKindImmediate, 0
 }
 
-func (s *Store) ensureSpillChunkWriteLocked(ctx context.Context) ([]byte, error) {
-	if chunk, ok := s.pool.acquire(); ok {
-		s.statsSpillPoolInUse.Store(s.pool.inUseBytes)
-		s.statsSpillPoolPeak.Store(s.pool.peakBytes)
-		return chunk, nil
+func (s *Store) ensureSpillChunkWriteLocked(ctx context.Context, size int) ([]byte, error) {
+	for {
+		if chunk, ok := s.pool.acquire(size); ok {
+			s.statsSpillPoolInUse.Store(s.pool.inUseBytes)
+			s.statsSpillPoolPeak.Store(s.pool.peakBytes)
+			return chunk, nil
+		}
+		victim := s.selectEvictionVictimWriteLocked(0)
+		if victim == nil {
+			return nil, fmt.Errorf("%w: spill pool exhausted with no active buffer", ErrInvalidConfig)
+		}
+		if err := s.flushStreamBufferWriteLocked(ctx, victim); err != nil {
+			return nil, err
+		}
 	}
-	victim := s.selectEvictionVictimWriteLocked(false)
-	if victim == nil {
-		return nil, fmt.Errorf("%w: spill pool exhausted with no active buffer", ErrInvalidConfig)
-	}
-	if err := s.flushStreamBufferWriteLocked(ctx, victim); err != nil {
-		return nil, err
-	}
-	chunk, ok := s.pool.acquire()
-	if !ok {
-		return nil, fmt.Errorf("%w: spill pool still exhausted after flush", ErrInvalidConfig)
-	}
-	s.statsSpillPoolInUse.Store(s.pool.inUseBytes)
-	s.statsSpillPoolPeak.Store(s.pool.peakBytes)
-	return chunk, nil
 }
 
-func (s *Store) selectEvictionVictimWriteLocked(futureOnly bool) *streamBuffer {
+func (s *Store) selectEvictionVictimWriteLocked(filterClass streamClass) *streamBuffer {
 	var victim *streamBuffer
 	consider := func(sb *streamBuffer) {
 		if sb == nil || sb.chunk == nil {
@@ -221,14 +265,18 @@ func (s *Store) selectEvictionVictimWriteLocked(futureOnly bool) *streamBuffer {
 			victim = sb
 		}
 	}
-	if !futureOnly {
+	if filterClass == 0 || filterClass == streamClassImmediate {
 		consider(s.immBuf)
+	}
+	if filterClass == 0 || filterClass == streamClassHeavy {
 		for _, sb := range s.heavyBufs {
 			consider(sb)
 		}
 	}
-	for _, sb := range s.futureBufs {
-		consider(sb)
+	if filterClass == 0 || filterClass == streamClassFuture {
+		for _, sb := range s.futureBufs {
+			consider(sb)
+		}
 	}
 	return victim
 }
@@ -239,7 +287,7 @@ func (s *Store) getOrCreateStreamBufferWriteLocked(ctx context.Context, class st
 		if s.immBuf != nil && s.immBuf.chunk != nil {
 			return s.immBuf, nil
 		}
-		chunk, err := s.ensureSpillChunkWriteLocked(ctx)
+		chunk, err := s.ensureSpillChunkWriteLocked(ctx, s.pool.sizeForClass(streamClassImmediate))
 		if err != nil {
 			return nil, err
 		}
@@ -247,22 +295,23 @@ func (s *Store) getOrCreateStreamBufferWriteLocked(ctx context.Context, class st
 			class:    streamClassImmediate,
 			kind:     StreamKindImmediate,
 			chunk:    chunk,
+			queues:   make(map[uint64]struct{}),
 			openedAt: s.clock.MonoNow(),
 		}
 		return s.immBuf, nil
 
 	case streamClassFuture:
-		if sb, ok := s.futureBufs[bucket]; ok && sb.chunk != nil {
+		if sb, ok := s.futureBufs[kind]; ok && sb.chunk != nil {
 			return sb, nil
 		}
 		if len(s.futureBufs) >= s.cfg.MaxOpenFutureBuckets {
-			if victim := s.selectEvictionVictimWriteLocked(true); victim != nil {
+			if victim := s.selectEvictionVictimWriteLocked(streamClassFuture); victim != nil {
 				if err := s.flushStreamBufferWriteLocked(ctx, victim); err != nil {
 					return nil, err
 				}
 			}
 		}
-		chunk, err := s.ensureSpillChunkWriteLocked(ctx)
+		chunk, err := s.ensureSpillChunkWriteLocked(ctx, s.pool.sizeForClass(streamClassFuture))
 		if err != nil {
 			return nil, err
 		}
@@ -271,16 +320,24 @@ func (s *Store) getOrCreateStreamBufferWriteLocked(ctx context.Context, class st
 			kind:     kind,
 			bucket:   bucket,
 			chunk:    chunk,
+			queues:   make(map[uint64]struct{}),
 			openedAt: s.clock.MonoNow(),
 		}
-		s.futureBufs[bucket] = sb
+		s.futureBufs[kind] = sb
 		return sb, nil
 
 	case streamClassHeavy:
 		if sb, ok := s.heavyBufs[queueID]; ok && sb.chunk != nil {
 			return sb, nil
 		}
-		chunk, err := s.ensureSpillChunkWriteLocked(ctx)
+		if len(s.heavyBufs) >= s.cfg.MaxOpenHeavyStreams {
+			if victim := s.selectEvictionVictimWriteLocked(streamClassHeavy); victim != nil {
+				if err := s.flushStreamBufferWriteLocked(ctx, victim); err != nil {
+					return nil, err
+				}
+			}
+		}
+		chunk, err := s.ensureSpillChunkWriteLocked(ctx, s.pool.sizeForClass(streamClassHeavy))
 		if err != nil {
 			return nil, err
 		}
@@ -289,6 +346,7 @@ func (s *Store) getOrCreateStreamBufferWriteLocked(ctx context.Context, class st
 			kind:     kind,
 			queueID:  queueID,
 			chunk:    chunk,
+			queues:   make(map[uint64]struct{}),
 			openedAt: s.clock.MonoNow(),
 		}
 		s.heavyBufs[queueID] = sb
@@ -305,8 +363,8 @@ func (s *Store) removeStreamBufferRefWriteLocked(sb *streamBuffer) {
 			s.immBuf = nil
 		}
 	case streamClassFuture:
-		if cur, ok := s.futureBufs[sb.bucket]; ok && cur == sb {
-			delete(s.futureBufs, sb.bucket)
+		if cur, ok := s.futureBufs[sb.kind]; ok && cur == sb {
+			delete(s.futureBufs, sb.kind)
 		}
 	case streamClassHeavy:
 		if cur, ok := s.heavyBufs[sb.queueID]; ok && cur == sb {
@@ -398,15 +456,13 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 		return nil
 	}
 
-	// Sort into exact delivery order: (QueueID, AtMS, ItemKey) for immediate/future,
-	// and (AtMS, ItemKey) for dedicated heavy-pointer streams (all same QueueID).
-	slices.SortFunc(sb.entries, compareBufferedEntries)
-
-	// Filter out any entries deleted or canceled while buffered in SpillPool.
+	// Filter out any entries deleted or canceled while buffered in SpillPool,
+	// then sort the live copy without mutating sb.entries in place so callers
+	// can roll back a failed append cleanly by slicing sb.entries.
 	s.metaMu.Lock()
 	live := make([]bufferedSpillEntry, 0, len(sb.entries))
 	for _, e := range sb.entries {
-		if s.isCanceledMetaLocked(e.queueID, e.groupIDHash, e.enqueueSeq) {
+		if s.isCanceledMetaLocked(e.queueID, e.groupIDHash, e.enqueueSeq, e.flags) {
 			continue
 		}
 		ek := exactKey{queueID: e.queueID, itemKey: e.itemKey, enqueueSeq: e.enqueueSeq}
@@ -416,6 +472,10 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 		live = append(live, e)
 	}
 	s.metaMu.Unlock()
+
+	// Sort into exact delivery order: (QueueID, AtMS, ItemKey) for immediate/future,
+	// and (AtMS, ItemKey) for dedicated heavy-pointer streams (all same QueueID).
+	slices.SortFunc(live, compareBufferedEntries)
 
 	var (
 		writtenItems []ColdItem
@@ -470,15 +530,20 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 
 	remaining := s.totalBufferedSpillEntriesWriteLocked()
 	s.metaMu.Lock()
-	for _, e := range flushedEntries {
-		ek := exactKey{queueID: e.queueID, itemKey: e.itemKey, enqueueSeq: e.enqueueSeq}
-		delete(s.bufferedExact, ek)
-		delete(s.bufferedDeletes, ek)
-	}
-	s.bufferedSpillCount = remaining
 	if remaining == 0 {
-		clear(s.bufferedExact)
+		clear(s.bufferedItems)
+		clear(s.bufferedByQueue)
+		clear(s.bufferedCountByQueue)
+		clear(s.bufferedOrderDups)
 		clear(s.bufferedDeletes)
+		s.bufferedSpillCount = 0
+	} else {
+		for _, e := range flushedEntries {
+			ek := exactKey{queueID: e.queueID, itemKey: e.itemKey, enqueueSeq: e.enqueueSeq}
+			s.removeBufferedItemMetaLocked(ek, e.atMS)
+			delete(s.bufferedDeletes, ek)
+		}
+		s.bufferedSpillCount = remaining
 	}
 	// Evict zero-backlog heavy queue mapping once its buffer is flushed and idle.
 	if sb.class == streamClassHeavy && s.queueBacklogBytes[sb.queueID] <= 0 {
@@ -495,6 +560,353 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 		s.statsFutureSpillBytes.Add(writtenBytes)
 	case streamClassHeavy:
 		s.statsHeavySpillBytes.Add(writtenBytes)
+	}
+	return nil
+}
+
+func (s *Store) removeBufferedItemMetaLocked(ek exactKey, atMS int64) bool {
+	prev, existed := s.bufferedItems[ek]
+	if !existed {
+		return false
+	}
+	itemAtMS := prev.AtMS
+	delete(s.bufferedItems, ek)
+	if n := s.bufferedCountByQueue[ek.queueID] - 1; n <= 0 {
+		delete(s.bufferedCountByQueue, ek.queueID)
+	} else {
+		s.bufferedCountByQueue[ek.queueID] = n
+	}
+	if qMap, ok := s.bufferedByQueue[ek.queueID]; ok {
+		okKey := orderKey{queueID: ek.queueID, atMS: itemAtMS, itemKey: ek.itemKey}
+		dups := s.bufferedOrderDups[okKey]
+		if dups == 0 {
+			// Common unique-orderKey path: strictly O(1) without scanning bufferedItems.
+			if cur, found := qMap[okKey]; found && cur.EnqueueSeq == ek.enqueueSeq {
+				delete(qMap, okKey)
+				if len(qMap) == 0 {
+					delete(s.bufferedByQueue, ek.queueID)
+				}
+			}
+		} else {
+			if dups <= 1 {
+				delete(s.bufferedOrderDups, okKey)
+			} else {
+				s.bufferedOrderDups[okKey] = dups - 1
+			}
+			if cur, found := qMap[okKey]; found && cur.EnqueueSeq == ek.enqueueSeq {
+				// Restore the highest surviving buffered item sharing this orderKey.
+				var best *ColdItem
+				for otherEK, otherIt := range s.bufferedItems {
+					if otherEK.queueID == ek.queueID && otherIt.AtMS == itemAtMS && otherEK.itemKey == ek.itemKey {
+						if best == nil || otherIt.EnqueueSeq > best.EnqueueSeq {
+							best = otherIt
+						}
+					}
+				}
+				if best != nil {
+					qMap[okKey] = best
+				} else {
+					delete(qMap, okKey)
+					if len(qMap) == 0 {
+						delete(s.bufferedByQueue, ek.queueID)
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+// bufferSpillEntryWriteLocked routes a single entry through the sorted SpillPool
+// and 256 KiB heavy-pointer promotion pipeline, exposing it immediately in
+// bufferedItems, bufferedByQueue, and coldItemBloom. If an error occurs, the
+// entry is never left exposed in bufferedItems or pendingExact.
+// Caller holds s.writeMu.
+func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (ColdItem, error) {
+	if e.QueueID == 0 {
+		return ColdItem{}, fmt.Errorf("%w: queueID must be non-zero", ErrInvalidEntry)
+	}
+	if err := s.coldlog.HaltedErr(); err != nil {
+		return ColdItem{}, err
+	}
+
+	// Skip entries already covered by a lazy cancel tombstone before mutating
+	// backlog accounting or buffering them in SpillPool.
+	s.metaMu.Lock()
+	alreadyCanceled := s.isCanceledMetaLocked(e.QueueID, e.GroupIDHash, e.EnqueueSeq, e.Flags)
+	s.metaMu.Unlock()
+	if alreadyCanceled {
+		return ColdItem{}, nil
+	}
+
+	logicalBytes := int64(len(e.Payload))
+	if logicalBytes == 0 && e.EncodedLen > 0 {
+		logicalBytes = int64(e.EncodedLen)
+	}
+	class, kind, bucket := s.classifyAndAccountWriteLocked(&e)
+
+	// Oversized single payload bypasses fixed-size SpillPool chunking.
+	if len(e.Payload) > s.pool.sizeForClass(class) {
+		item, err := s.appendDirectEntryWriteLocked(class, kind, e)
+		if err != nil && logicalBytes > 0 {
+			s.metaMu.Lock()
+			if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
+				s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
+			} else {
+				delete(s.queueBacklogBytes, e.QueueID)
+			}
+			s.metaMu.Unlock()
+		}
+		return item, err
+	}
+
+	sb, err := s.getOrCreateStreamBufferWriteLocked(ctx, class, kind, bucket, e.QueueID)
+	if err != nil {
+		if logicalBytes > 0 {
+			s.metaMu.Lock()
+			if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
+				s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
+			} else {
+				delete(s.queueBacklogBytes, e.QueueID)
+			}
+			s.metaMu.Unlock()
+		}
+		return ColdItem{}, err
+	}
+	entryCost := len(e.Payload) + spillEntryOverhead
+	if (sb.usedBytes+len(e.Payload) > len(sb.chunk) || sb.accountedBytes+entryCost > len(sb.chunk)) && len(sb.entries) > 0 {
+		if err := s.flushStreamBufferWriteLocked(ctx, sb); err != nil {
+			if logicalBytes > 0 {
+				s.metaMu.Lock()
+				if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
+					s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
+				} else {
+					delete(s.queueBacklogBytes, e.QueueID)
+				}
+				s.metaMu.Unlock()
+			}
+			return ColdItem{}, err
+		}
+		sb, err = s.getOrCreateStreamBufferWriteLocked(ctx, class, kind, bucket, e.QueueID)
+		if err != nil {
+			if logicalBytes > 0 {
+				s.metaMu.Lock()
+				if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
+					s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
+				} else {
+					delete(s.queueBacklogBytes, e.QueueID)
+				}
+				s.metaMu.Unlock()
+			}
+			return ColdItem{}, err
+		}
+	}
+
+	off := sb.usedBytes
+	prevAccounted := sb.accountedBytes
+	prevEntriesLen := len(sb.entries)
+	prevMinWAL := sb.minWALSeq
+	_, hadQueue := sb.queues[e.QueueID]
+
+	copy(sb.chunk[off:off+len(e.Payload)], e.Payload)
+	sb.usedBytes += len(e.Payload)
+	sb.accountedBytes += entryCost
+	encLen := e.EncodedLen
+	if encLen == 0 {
+		encLen = uint32(len(e.Payload))
+	}
+	sb.entries = append(sb.entries, bufferedSpillEntry{
+		queueID:     e.QueueID,
+		atMS:        e.AtMS,
+		itemKey:     e.ItemKey,
+		enqueueSeq:  e.EnqueueSeq,
+		walSeq:      e.WALSeq,
+		attempt:     e.Attempt,
+		flags:       e.Flags,
+		encodedLen:  encLen,
+		groupIDHash: e.GroupIDHash,
+		payloadOff:  off,
+		payloadLen:  len(e.Payload),
+	})
+	sb.queues[e.QueueID] = struct{}{}
+	if e.WALSeq > 0 && (sb.minWALSeq == 0 || e.WALSeq < sb.minWALSeq) {
+		sb.minWALSeq = e.WALSeq
+		s.recomputeMinSpillWALSeqWriteLocked()
+	}
+
+	item := ColdItem{
+		QueueID:     e.QueueID,
+		AtMS:        e.AtMS,
+		ItemKey:     e.ItemKey,
+		EnqueueSeq:  e.EnqueueSeq,
+		WALSeq:      e.WALSeq,
+		Attempt:     e.Attempt,
+		Flags:       e.Flags,
+		EncodedLen:  encLen,
+		GroupIDHash: e.GroupIDHash,
+	}
+	ek := exactKey{queueID: e.QueueID, itemKey: e.ItemKey, enqueueSeq: e.EnqueueSeq}
+	okKey := orderKey{queueID: e.QueueID, atMS: e.AtMS, itemKey: e.ItemKey}
+
+	s.metaMu.Lock()
+	cp := item
+	if prev, existed := s.bufferedItems[ek]; existed && prev.AtMS != cp.AtMS {
+		s.removeBufferedItemMetaLocked(ek, prev.AtMS)
+		if s.bufferedSpillCount > 0 {
+			s.bufferedSpillCount--
+		}
+	}
+	qMap := s.bufferedByQueue[e.QueueID]
+	if qMap == nil {
+		qMap = make(map[orderKey]*ColdItem)
+		s.bufferedByQueue[e.QueueID] = qMap
+	}
+	if _, existed := s.bufferedItems[ek]; !existed {
+		s.bufferedCountByQueue[e.QueueID]++
+		s.bufferedSpillCount++
+		if _, dup := qMap[okKey]; dup {
+			s.bufferedOrderDups[okKey]++
+		}
+	}
+	s.bufferedItems[ek] = &cp
+	delete(s.bufferedDeletes, ek)
+	if prev, exists := qMap[okKey]; !exists || cp.EnqueueSeq >= prev.EnqueueSeq {
+		qMap[okKey] = &cp
+	}
+	s.addBloomMetaLocked(e.QueueID, e.ItemKey)
+	s.metaMu.Unlock()
+
+	if sb.usedBytes >= len(sb.chunk) || sb.accountedBytes >= len(sb.chunk) {
+		if err := s.flushStreamBufferWriteLocked(ctx, sb); err != nil {
+			// Roll back e from the buffer, backlog accounting, and RYOW maps so
+			// an error return never leaves e visible in coldstore.
+			sb.usedBytes = off
+			sb.accountedBytes = prevAccounted
+			sb.entries = sb.entries[:prevEntriesLen]
+			sb.minWALSeq = prevMinWAL
+			if !hadQueue {
+				delete(sb.queues, e.QueueID)
+			}
+			s.recomputeMinSpillWALSeqWriteLocked()
+			s.metaMu.Lock()
+			if s.removeBufferedItemMetaLocked(ek, e.AtMS) && s.bufferedSpillCount > 0 {
+				s.bufferedSpillCount--
+			}
+			if logicalBytes > 0 {
+				if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
+					s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
+				} else {
+					delete(s.queueBacklogBytes, e.QueueID)
+				}
+			}
+			s.metaMu.Unlock()
+			return ColdItem{}, err
+		}
+		// After flushing sb, item is in pendingExact with its real PayloadRef.
+		s.metaMu.Lock()
+		if flushed, ok := s.pendingExact[ek]; ok {
+			item = *flushed
+		}
+		s.metaMu.Unlock()
+	}
+
+	return item, nil
+}
+
+// flushSpillBuffersForQueue flushes only the SpillPool stream buffers that
+// currently hold entries for queueID so read/lookup paths get real PayloadRefs
+// without forcing unrelated queues' spill buffers to flush prematurely.
+func (s *Store) flushSpillBuffersForQueue(ctx context.Context, queueID uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return ErrClosed
+	}
+	s.metaMu.Unlock()
+
+	if sb, ok := s.heavyBufs[queueID]; ok && sb != nil {
+		if err := s.flushStreamBufferWriteLocked(ctx, sb); err != nil {
+			return err
+		}
+	}
+	if s.immBuf != nil {
+		if _, has := s.immBuf.queues[queueID]; has {
+			if err := s.flushStreamBufferWriteLocked(ctx, s.immBuf); err != nil {
+				return err
+			}
+		}
+	}
+	var matchingFuture []coldlog.StreamKind
+	for k, sb := range s.futureBufs {
+		if _, has := sb.queues[queueID]; has {
+			matchingFuture = append(matchingFuture, k)
+		}
+	}
+	slices.Sort(matchingFuture)
+	for _, k := range matchingFuture {
+		if err := s.flushStreamBufferWriteLocked(ctx, s.futureBufs[k]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// flushAllSpillBuffersInternal flushes all SpillPool buffers to coldlog and
+// pendingDelta without triggering maybeAutoFlushPendingSST.
+func (s *Store) flushAllSpillBuffersInternal(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return ErrClosed
+	}
+	s.metaMu.Unlock()
+
+	if s.immBuf != nil {
+		if err := s.flushStreamBufferWriteLocked(ctx, s.immBuf); err != nil {
+			return err
+		}
+	}
+
+	futureKinds := make([]coldlog.StreamKind, 0, len(s.futureBufs))
+	for k := range s.futureBufs {
+		futureKinds = append(futureKinds, k)
+	}
+	slices.Sort(futureKinds)
+	for _, k := range futureKinds {
+		if err := s.flushStreamBufferWriteLocked(ctx, s.futureBufs[k]); err != nil {
+			return err
+		}
+	}
+
+	heavyQueues := make([]uint64, 0, len(s.heavyBufs))
+	for q := range s.heavyBufs {
+		heavyQueues = append(heavyQueues, q)
+	}
+	slices.Sort(heavyQueues)
+	for _, q := range heavyQueues {
+		if err := s.flushStreamBufferWriteLocked(ctx, s.heavyBufs[q]); err != nil {
+			return err
+		}
 	}
 	return nil
 }

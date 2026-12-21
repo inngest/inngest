@@ -17,16 +17,20 @@ import (
 )
 
 const (
-	DefaultSpillPoolMaxBytes          int64         = 32 << 20 // 32 MiB
-	DefaultSpillChunkBytes            int           = 4 << 20  // 4 MiB
-	DefaultDirectColdLeadMS           int64         = 60_000   // 60s
-	DefaultFutureBucketMS             int64         = 60_000   // 60s
-	DefaultMaxOpenFutureBuckets       int           = 16
+	DefaultSpillPoolMaxBytes          int64         = 32 << 20  // 32 MiB
+	DefaultSpillChunkBytes            int           = 512 << 10 // 512 KiB (64 concurrent chunks in 32 MiB pool)
+	DefaultDirectColdLeadMS           int64         = 60_000    // 60s
+	DefaultFutureBucketMS             int64         = 60_000    // 60s
+	DefaultMaxOpenFutureBuckets       int           = 32
+	DefaultMaxOpenHeavyStreams        int           = 32
 	DefaultHeavyPointerThresholdBytes int64         = 256 << 10 // 256 KiB
 	DefaultMaxSegmentsPerSST          int           = 64
 	DefaultMaxSSTDueSpanMS            int64         = 30_000 // 30s
+	DefaultMinEntriesForDueSpanSST    int           = 512
+	DefaultMinBytesForDueSpanSST      int64         = 256 << 10 // 256 KiB
 	DefaultMaxPendingDeltaAge         time.Duration = 5 * time.Second
 	DefaultMaxPendingDeltaEntries     int           = 16_384
+	DefaultHardPendingDeltaEntries    int           = 65_536
 	DefaultMaxCoalesceGapBytes        uint32        = 16 << 10  // 16 KiB
 	DefaultMaxCoalesceReadBytes       uint32        = 256 << 10 // 256 KiB
 )
@@ -44,13 +48,17 @@ type Config struct {
 	DirectColdLeadMS           int64
 	FutureBucketMS             int64
 	MaxOpenFutureBuckets       int
+	MaxOpenHeavyStreams        int
 	HeavyPointerThresholdBytes int64
 
-	MaxSegmentsPerSST      int
-	MaxSSTDueSpanMS        int64
-	MaxPendingDeltaAge     time.Duration
-	MaxPendingDeltaEntries int
-	DisableAutoSSTFlush    bool
+	MaxSegmentsPerSST       int
+	MaxSSTDueSpanMS         int64
+	MinEntriesForDueSpanSST int
+	MinBytesForDueSpanSST   int64
+	MaxPendingDeltaAge      time.Duration
+	MaxPendingDeltaEntries  int
+	DisableAutoSSTFlush     bool
+	DeferAutoSSTFlush       bool
 
 	DisableCoalescing    bool
 	MaxCoalesceGapBytes  uint32
@@ -93,6 +101,9 @@ func (c *Config) normalize() error {
 	if c.MaxOpenFutureBuckets <= 0 {
 		c.MaxOpenFutureBuckets = DefaultMaxOpenFutureBuckets
 	}
+	if c.MaxOpenHeavyStreams <= 0 {
+		c.MaxOpenHeavyStreams = DefaultMaxOpenHeavyStreams
+	}
 	if c.HeavyPointerThresholdBytes <= 0 {
 		c.HeavyPointerThresholdBytes = DefaultHeavyPointerThresholdBytes
 	}
@@ -101,6 +112,12 @@ func (c *Config) normalize() error {
 	}
 	if c.MaxSSTDueSpanMS <= 0 {
 		c.MaxSSTDueSpanMS = DefaultMaxSSTDueSpanMS
+	}
+	if c.MinEntriesForDueSpanSST <= 0 {
+		c.MinEntriesForDueSpanSST = DefaultMinEntriesForDueSpanSST
+	}
+	if c.MinBytesForDueSpanSST <= 0 {
+		c.MinBytesForDueSpanSST = DefaultMinBytesForDueSpanSST
 	}
 	if c.MaxPendingDeltaAge <= 0 {
 		c.MaxPendingDeltaAge = DefaultMaxPendingDeltaAge
@@ -151,9 +168,9 @@ type Stats struct {
 //
 // Lock order (strict DAG):
 //
-//	ColdStoreWrite (39) -> ColdStoreMeta (40)
-//	ColdStoreWrite (39) -> coldlog.* (41..44)
-//	IndexBackend.applyMu -> ColdStoreMeta (40) (only inside Apply and IngestSortedSST callbacks)
+//	ColdStoreWrite (47) -> ColdStoreMeta (48)
+//	ColdStoreWrite (47) -> coldlog.* (49..52)
+//	IndexBackend.applyMu -> ColdStoreMeta (48) (only inside Apply and IngestSortedSST callbacks)
 //
 // ColdStoreMeta is never held across any coldlog or IndexBackend call.
 type Store struct {
@@ -163,11 +180,11 @@ type Store struct {
 	clock   sys.Clock
 	bloom   atomic.Pointer[coldItemBloom]
 
-	// Guarded by writeMu (ColdStoreWrite [39]).
+	// Guarded by writeMu (ColdStoreWrite [47]).
 	writeMu    lockrank.Mutex[lockrank.ColdStoreWrite]
 	pool       *spillPool
 	immBuf     *streamBuffer
-	futureBufs map[int64]*streamBuffer
+	futureBufs map[coldlog.StreamKind]*streamBuffer
 	heavyBufs  map[uint64]*streamBuffer
 
 	// Minimum non-zero WALSeq across all active spill buffers (written under writeMu).
@@ -180,7 +197,7 @@ type Store struct {
 	// Tracks long-running FlushPendingSST / RelocateSegment operations for Close drain.
 	opWG sync.WaitGroup
 
-	// Guarded by metaMu (ColdStoreMeta [40]).
+	// Guarded by metaMu (ColdStoreMeta [48]).
 	metaMu                 lockrank.Mutex[lockrank.ColdStoreMeta]
 	closed                 bool
 	rebuildingBloom        *coldItemBloom
@@ -190,12 +207,16 @@ type Store struct {
 	pendingExact           map[exactKey]*ColdItem
 	pendingByQueue         map[uint64]map[orderKey]*ColdItem
 	pendingSegCounts       map[uint64]int
+	pendingBytes           int64
 	pendingMinAtMS         int64
 	pendingMaxAtMS         int64
 	pendingOldestMono      time.Duration
 	pendingMinWALSeq       uint64
 	bufferedSpillCount     int
-	bufferedExact          map[exactKey]struct{}
+	bufferedItems          map[exactKey]*ColdItem
+	bufferedByQueue        map[uint64]map[orderKey]*ColdItem
+	bufferedCountByQueue   map[uint64]int
+	bufferedOrderDups      map[orderKey]int
 	bufferedDeletes        map[exactKey]struct{}
 	flushingExact          map[exactKey]*ColdItem
 	flushingByQueue        map[uint64]map[orderKey]*ColdItem
@@ -213,16 +234,21 @@ type Store struct {
 	relocWatchers          map[*relocWatcher]struct{}
 	relocDestSegs          map[uint64]int
 	bulkCancels            map[uint64]uint64
-	groupCancels           map[groupCancelKey]uint64
+	groupCancels           map[uint64]uint64
+	maxCancelSeq           uint64
+	sweptCancelSeq         map[uint64]uint64
 	manifests              map[uint64]SegmentManifest
 	dirtyManifests         map[uint64]struct{}
 	storeMeta              StoreMeta
 	dirtyApplyMinWALSeq    uint64
 	beforeRelocApplyHook   func(ctx context.Context, srcSegID uint64, dstSegIDs []uint64) error
 
-	// Tracks IndexBackend.Apply durability against FlushPendingSST / FlushIndex.
-	applySeq        atomic.Uint64
-	flushedApplySeq atomic.Uint64
+	// Tracks IndexBackend.Apply durability and in-flight Apply commits against FlushIndex.
+	applySeq         atomic.Uint64
+	flushedApplySeq  atomic.Uint64
+	inFlightApplies  atomic.Int64
+	groupCancelCount atomic.Int64
+	bloomInserts     atomic.Uint64
 
 	// Observability counters.
 	statsSchedIndexBytes     atomic.Uint64
@@ -244,6 +270,7 @@ type Store struct {
 	statsRelocations         atomic.Uint64
 	statsRelocatedLive       atomic.Uint64
 	statsRelocatedSkipped    atomic.Uint64
+	statsRecycledSegments    atomic.Uint64
 }
 
 // Open initializes a Queue v2 coldstore.Store and recovers manifests, lazy
@@ -254,27 +281,31 @@ func Open(cfg Config) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		cfg:               cfg,
-		coldlog:           cfg.ColdLog,
-		index:             cfg.Index,
-		clock:             cfg.Clock,
-		pool:              newSpillPool(cfg.SpillPoolMaxBytes, cfg.SpillChunkBytes),
-		futureBufs:        make(map[int64]*streamBuffer),
-		heavyBufs:         make(map[uint64]*streamBuffer),
-		queueBacklogBytes: make(map[uint64]int64),
-		heavyKindByQueue:  make(map[uint64]coldlog.StreamKind),
-		pendingExact:      make(map[exactKey]*ColdItem),
-		pendingByQueue:    make(map[uint64]map[orderKey]*ColdItem),
-		pendingSegCounts:  make(map[uint64]int),
-		bufferedExact:     make(map[exactKey]struct{}),
-		bufferedDeletes:   make(map[exactKey]struct{}),
-		inFlightDeleted:   make(map[exactKey]int),
-		relocWatchers:     make(map[*relocWatcher]struct{}),
-		relocDestSegs:     make(map[uint64]int),
-		bulkCancels:       make(map[uint64]uint64),
-		groupCancels:      make(map[groupCancelKey]uint64),
-		manifests:         make(map[uint64]SegmentManifest),
-		dirtyManifests:    make(map[uint64]struct{}),
+		cfg:                  cfg,
+		coldlog:              cfg.ColdLog,
+		index:                cfg.Index,
+		clock:                cfg.Clock,
+		pool:                 newSpillPool(cfg.SpillPoolMaxBytes, cfg.SpillChunkBytes),
+		futureBufs:           make(map[coldlog.StreamKind]*streamBuffer),
+		heavyBufs:            make(map[uint64]*streamBuffer),
+		queueBacklogBytes:    make(map[uint64]int64),
+		heavyKindByQueue:     make(map[uint64]coldlog.StreamKind),
+		pendingExact:         make(map[exactKey]*ColdItem),
+		pendingByQueue:       make(map[uint64]map[orderKey]*ColdItem),
+		pendingSegCounts:     make(map[uint64]int),
+		bufferedItems:        make(map[exactKey]*ColdItem),
+		bufferedByQueue:      make(map[uint64]map[orderKey]*ColdItem),
+		bufferedCountByQueue: make(map[uint64]int),
+		bufferedOrderDups:    make(map[orderKey]int),
+		bufferedDeletes:      make(map[exactKey]struct{}),
+		inFlightDeleted:      make(map[exactKey]int),
+		relocWatchers:        make(map[*relocWatcher]struct{}),
+		relocDestSegs:        make(map[uint64]int),
+		bulkCancels:          make(map[uint64]uint64),
+		groupCancels:         make(map[uint64]uint64),
+		sweptCancelSeq:       make(map[uint64]uint64),
+		manifests:            make(map[uint64]SegmentManifest),
+		dirtyManifests:       make(map[uint64]struct{}),
 	}
 	s.bloom.Store(newColdItemBloom(cfg.BloomBits))
 	if err := s.recoverFromIndex(); err != nil {
@@ -301,10 +332,10 @@ func (s *Store) recoverFromIndex() error {
 		return err
 	}
 
-	// 2. Recover 0x7C|0x02 group cancel tombstones.
+	// 2. Recover 0x7C|0x02 partition-wide group cancel tombstones.
 	low, up = metaSubtypeBounds(MetaSubtypeGroupCancel)
 	if err := s.scanRange(low, up, func(k, v []byte) error {
-		qID, gHash, err := DecodeGroupCancelKey(k)
+		gHash, err := DecodeGroupCancelKey(k)
 		if err != nil {
 			return err
 		}
@@ -312,14 +343,17 @@ func (s *Store) recoverFromIndex() error {
 		if err != nil {
 			return err
 		}
-		gk := groupCancelKey{queueID: qID, groupIDHash: gHash}
-		if seq > s.groupCancels[gk] {
-			s.groupCancels[gk] = seq
+		if seq > s.groupCancels[gHash] {
+			s.groupCancels[gHash] = seq
+		}
+		if seq > s.maxCancelSeq {
+			s.maxCancelSeq = seq
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
+	s.groupCancelCount.Store(int64(len(s.groupCancels)))
 
 	// 3. Recover 0x7C|0x03 bulk cancel tombstones.
 	low, up = metaSubtypeBounds(MetaSubtypeBulkCancel)
@@ -335,12 +369,15 @@ func (s *Store) recoverFromIndex() error {
 		if seq > s.bulkCancels[qID] {
 			s.bulkCancels[qID] = seq
 		}
+		if seq > s.maxCancelSeq {
+			s.maxCancelSeq = seq
+		}
 		return nil
 	}); err != nil {
 		return err
 	}
 
-	// 4. Recover 0x7C|0x04 StoreMeta.
+	// 4. Recover 0x7C|0x04 StoreMeta and advance monotonic coldlog NextSegID.
 	var smKey [StoreMetaKeyLen]byte
 	if raw, ok, err := s.index.Get(EncodeStoreMetaKey(&smKey)); err != nil {
 		return err
@@ -351,11 +388,27 @@ func (s *Store) recoverFromIndex() error {
 		}
 		s.storeMeta = m
 	}
+	if s.storeMeta.NextSegID > 0 {
+		s.coldlog.AdvanceNextSegID(s.storeMeta.NextSegID)
+	}
+	if curNext := s.coldlog.NextSegID(); curNext > s.storeMeta.NextSegID {
+		s.storeMeta.NextSegID = curNext
+	}
 
 	// 5. Scan 0x7B ExactItem keys to rebuild coldItemBloom, queue backlog, and
-	// live-referenced segment set.
+	// authoritative per-segment live/dead/MinEnqueueSeq stats.
+	type segScanStats struct {
+		liveCount     uint32
+		liveBytes     uint64
+		canceledCount uint32
+		minAtMS       int64
+		maxAtMS       int64
+		hasLive       bool
+		minEnqueueSeq uint64
+	}
 	bloom := s.bloom.Load()
-	liveSegs := make(map[uint64]struct{})
+	var bloomCount uint64
+	segStats := make(map[uint64]*segScanStats)
 	low, up = familyBounds(FamilyExactItem)
 	if err := s.scanRange(low, up, func(k, v []byte) error {
 		qID, itemKey, enqSeq, err := DecodeExactItemKey(k)
@@ -366,17 +419,50 @@ func (s *Store) recoverFromIndex() error {
 		if err != nil {
 			return err
 		}
-		if s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq) {
+		segID := ev.Ref.SegmentID
+		var st *segScanStats
+		if segID != 0 {
+			st = segStats[segID]
+			if st == nil {
+				st = &segScanStats{}
+				segStats[segID] = st
+			}
+			if enqSeq > 0 && (st.minEnqueueSeq == 0 || enqSeq < st.minEnqueueSeq) {
+				st.minEnqueueSeq = enqSeq
+			}
+		}
+		if s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq, ev.Flags) {
+			if st != nil {
+				st.canceledCount++
+			}
 			return nil
 		}
 		bloom.Add(qID, itemKey)
-		if ev.Ref.SegmentID != 0 {
-			liveSegs[ev.Ref.SegmentID] = struct{}{}
+		bloomCount++
+		if st != nil {
+			st.liveCount++
+			st.liveBytes += uint64(ev.EncodedLen)
+			if !st.hasLive {
+				st.minAtMS = ev.AtMS
+				st.maxAtMS = ev.AtMS
+				st.hasLive = true
+			} else {
+				if ev.AtMS < st.minAtMS {
+					st.minAtMS = ev.AtMS
+				}
+				if ev.AtMS > st.maxAtMS {
+					st.maxAtMS = ev.AtMS
+				}
+			}
 		}
 		s.queueBacklogBytes[qID] += int64(ev.EncodedLen)
 		if s.queueBacklogBytes[qID] >= s.cfg.HeavyPointerThresholdBytes {
 			if _, ok := s.heavyKindByQueue[qID]; !ok {
-				slot := s.nextHeavySlot % maxHeavyStreamSlots
+				maxSlots := uint64(s.cfg.MaxOpenHeavyStreams)
+				if maxSlots == 0 || maxSlots > maxHeavyStreamSlots {
+					maxSlots = maxHeavyStreamSlots
+				}
+				slot := s.nextHeavySlot % maxSlots
 				s.nextHeavySlot++
 				s.heavyKindByQueue[qID] = StreamKindHeavyBase + coldlog.StreamKind(slot)
 			}
@@ -385,18 +471,96 @@ func (s *Store) recoverFromIndex() error {
 	}); err != nil {
 		return err
 	}
+	s.bloomInserts.Store(bloomCount)
 
-	// 6. Reconcile coldlog sealed segments against live refs to reclaim orphan
-	// segments left by a crash mid-relocation or between Apply and CommitRelocate.
-	for _, seg := range s.coldlog.ListSegments() {
-		if !seg.Sealed {
+	// 6. Reconcile coldlog segments and SegmentManifests authoritatively against
+	// the full 0x7B scan so a crash between IngestSortedSST and persistSSTMetadata
+	// never leaves stale LiveCount or missing manifests, and segments still
+	// referenced by canceled 0x7B keys remain tracked until GC cleans up Pebble.
+	coldlogSegs := s.coldlog.ListSegments()
+	presentSegs := make(map[uint64]coldlog.SegmentInfo, len(coldlogSegs))
+	var staleManifestIDs []uint64
+	for _, seg := range coldlogSegs {
+		presentSegs[seg.SegmentID] = seg
+		st, hasRef := segStats[seg.SegmentID]
+		if !hasRef {
+			if seg.Sealed {
+				_, _ = s.coldlog.MarkEligibleForRecycle(seg.SegmentID)
+				if _, had := s.manifests[seg.SegmentID]; had {
+					delete(s.manifests, seg.SegmentID)
+					delete(s.dirtyManifests, seg.SegmentID)
+					staleManifestIDs = append(staleManifestIDs, seg.SegmentID)
+				}
+			}
 			continue
 		}
-		if _, hasLive := liveSegs[seg.SegmentID]; hasLive {
-			continue
+		prev, hadPrev := s.manifests[seg.SegmentID]
+		deadCount := st.canceledCount
+		if seg.RecordCount > uint64(st.liveCount) {
+			derivedDead := uint32(seg.RecordCount - uint64(st.liveCount))
+			if derivedDead > deadCount {
+				deadCount = derivedDead
+			}
 		}
-		_, _ = s.coldlog.MarkEligibleForRecycle(seg.SegmentID)
-		delete(s.manifests, seg.SegmentID)
+		if hadPrev && prev.DeadCount > deadCount {
+			deadCount = prev.DeadCount
+		}
+		minWAL := seg.MinWALSeq
+		if minWAL == 0 && hadPrev {
+			minWAL = prev.MinWALSeq
+		}
+		maxWAL := seg.MaxWALSeq
+		if hadPrev && prev.MaxWALSeq > maxWAL {
+			maxWAL = prev.MaxWALSeq
+		}
+		minAt := st.minAtMS
+		maxAt := st.maxAtMS
+		if !st.hasLive && hadPrev {
+			minAt = prev.MinAtMS
+			maxAt = prev.MaxAtMS
+		}
+		minEnq := st.minEnqueueSeq
+		if minEnq == 0 && hadPrev {
+			minEnq = prev.MinEnqueueSeq
+		}
+		reconciled := SegmentManifest{
+			SegmentID:     seg.SegmentID,
+			StreamKind:    seg.StreamKind,
+			MinWALSeq:     minWAL,
+			MaxWALSeq:     maxWAL,
+			LiveCount:     st.liveCount,
+			DeadCount:     deadCount,
+			LiveBytes:     st.liveBytes,
+			MinAtMS:       minAt,
+			MaxAtMS:       maxAt,
+			MinEnqueueSeq: minEnq,
+		}
+		s.manifests[seg.SegmentID] = reconciled
+		if !hadPrev || reconciled != prev {
+			s.dirtyManifests[seg.SegmentID] = struct{}{}
+		}
+	}
+
+	// Remove orphan manifests for segments no longer present in coldlog.
+	for segID := range s.manifests {
+		if _, exists := presentSegs[segID]; !exists {
+			delete(s.manifests, segID)
+			delete(s.dirtyManifests, segID)
+			staleManifestIDs = append(staleManifestIDs, segID)
+		}
+	}
+	if len(staleManifestIDs) > 0 {
+		if err := s.applyIndex(func(w IndexWriter) error {
+			var mKey [SegmentManifestKeyL]byte
+			for _, segID := range staleManifestIDs {
+				if err := w.Delete(EncodeSegmentManifestKey(&mKey, segID)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -423,17 +587,25 @@ func (s *Store) RebuildBloom(ctx context.Context) error {
 	}
 	s.opWG.Add(1)
 	fresh := newColdItemBloom(s.cfg.BloomBits)
-	// Populate pendingExact and flushingExact before unlocking metaMu so a
-	// concurrent FlushPendingSST retiring flushingExact before scanRange opens
-	// its iterator can never cause a false negative in fresh.
-	for _, it := range s.pendingExact {
-		if !s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq) {
+	// Populate bufferedItems, pendingExact, and flushingExact before unlocking
+	// metaMu so a concurrent flush cannot cause a false negative in fresh.
+	var rebuiltCount uint64
+	for _, it := range s.bufferedItems {
+		if !s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
 			fresh.Add(it.QueueID, it.ItemKey)
+			rebuiltCount++
+		}
+	}
+	for _, it := range s.pendingExact {
+		if !s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
+			fresh.Add(it.QueueID, it.ItemKey)
+			rebuiltCount++
 		}
 	}
 	for _, it := range s.flushingExact {
-		if !s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq) {
+		if !s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
 			fresh.Add(it.QueueID, it.ItemKey)
+			rebuiltCount++
 		}
 	}
 	s.rebuildingBloom = fresh
@@ -465,10 +637,11 @@ func (s *Store) RebuildBloom(ctx context.Context) error {
 			return err
 		}
 		s.metaMu.Lock()
-		canceled := s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq)
+		canceled := s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq, ev.Flags)
 		s.metaMu.Unlock()
 		if !canceled {
 			fresh.Add(qID, itemKey)
+			rebuiltCount++
 		}
 		return nil
 	}); err != nil {
@@ -476,18 +649,24 @@ func (s *Store) RebuildBloom(ctx context.Context) error {
 	}
 
 	s.metaMu.Lock()
+	for _, it := range s.bufferedItems {
+		if !s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
+			fresh.Add(it.QueueID, it.ItemKey)
+		}
+	}
 	for _, it := range s.pendingExact {
-		if !s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq) {
+		if !s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
 			fresh.Add(it.QueueID, it.ItemKey)
 		}
 	}
 	for _, it := range s.flushingExact {
-		if !s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq) {
+		if !s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
 			fresh.Add(it.QueueID, it.ItemKey)
 		}
 	}
 	s.bloom.Store(fresh)
 	s.rebuildingBloom = nil
+	s.bloomInserts.Store(rebuiltCount)
 	swapped = true
 	s.metaMu.Unlock()
 	return nil
@@ -547,11 +726,22 @@ func (s *Store) Close() error {
 
 	s.metaMu.Lock()
 	s.bufferedSpillCount = 0
-	clear(s.bufferedExact)
+	clear(s.bufferedItems)
+	clear(s.bufferedByQueue)
+	clear(s.bufferedCountByQueue)
+	clear(s.bufferedOrderDups)
 	clear(s.bufferedDeletes)
 	s.metaMu.Unlock()
 	s.writeMu.Unlock()
 	return nil
+}
+
+// applyIndex executes fn inside IndexBackend.Apply while tracking in-flight
+// commits so flushDirtyApplies never clears dirtyApplyMinWALSeq early.
+func (s *Store) applyIndex(fn func(w IndexWriter) error) error {
+	s.inFlightApplies.Add(1)
+	defer s.inFlightApplies.Add(-1)
+	return s.index.Apply(fn, 0)
 }
 
 // Spill buffers entries into placement streams sharing the bounded SpillPool,
@@ -579,69 +769,8 @@ func (s *Store) Spill(ctx context.Context, entries ...SpillEntry) error {
 		s.metaMu.Unlock()
 
 		for _, e := range entries {
-			if e.QueueID == 0 {
-				return fmt.Errorf("%w: queueID must be non-zero", ErrInvalidEntry)
-			}
-			class, kind, bucket := s.classifyAndAccountWriteLocked(&e)
-
-			// Oversized single payload bypasses fixed-size SpillPool chunking.
-			if len(e.Payload) > s.cfg.SpillChunkBytes {
-				if _, err := s.appendDirectEntryWriteLocked(class, kind, e); err != nil {
-					return err
-				}
-				continue
-			}
-
-			sb, err := s.getOrCreateStreamBufferWriteLocked(ctx, class, kind, bucket, e.QueueID)
-			if err != nil {
+			if _, err := s.bufferSpillEntryWriteLocked(ctx, e); err != nil {
 				return err
-			}
-			entryCost := len(e.Payload) + spillEntryOverhead
-			if (sb.usedBytes+len(e.Payload) > len(sb.chunk) || sb.accountedBytes+entryCost > len(sb.chunk)) && len(sb.entries) > 0 {
-				if err := s.flushStreamBufferWriteLocked(ctx, sb); err != nil {
-					return err
-				}
-				sb, err = s.getOrCreateStreamBufferWriteLocked(ctx, class, kind, bucket, e.QueueID)
-				if err != nil {
-					return err
-				}
-			}
-
-			off := sb.usedBytes
-			copy(sb.chunk[off:off+len(e.Payload)], e.Payload)
-			sb.usedBytes += len(e.Payload)
-			sb.accountedBytes += entryCost
-			encLen := e.EncodedLen
-			if encLen == 0 {
-				encLen = uint32(len(e.Payload))
-			}
-			sb.entries = append(sb.entries, bufferedSpillEntry{
-				queueID:     e.QueueID,
-				atMS:        e.AtMS,
-				itemKey:     e.ItemKey,
-				enqueueSeq:  e.EnqueueSeq,
-				walSeq:      e.WALSeq,
-				attempt:     e.Attempt,
-				flags:       e.Flags,
-				encodedLen:  encLen,
-				groupIDHash: e.GroupIDHash,
-				payloadOff:  off,
-				payloadLen:  len(e.Payload),
-			})
-			if e.WALSeq > 0 && (sb.minWALSeq == 0 || e.WALSeq < sb.minWALSeq) {
-				sb.minWALSeq = e.WALSeq
-				s.recomputeMinSpillWALSeqWriteLocked()
-			}
-			ek := exactKey{queueID: e.QueueID, itemKey: e.ItemKey, enqueueSeq: e.EnqueueSeq}
-			s.metaMu.Lock()
-			s.bufferedExact[ek] = struct{}{}
-			s.bufferedSpillCount++
-			s.metaMu.Unlock()
-
-			if sb.usedBytes >= len(sb.chunk) || sb.accountedBytes >= len(sb.chunk) {
-				if err := s.flushStreamBufferWriteLocked(ctx, sb); err != nil {
-					return err
-				}
 			}
 		}
 		return nil
@@ -652,8 +781,9 @@ func (s *Store) Spill(ctx context.Context, entries ...SpillEntry) error {
 	return s.maybeAutoFlushPendingSST(ctx)
 }
 
-// PutDirectCold appends a single entry directly into its placement stream in
-// coldlog and immediately publishes it to pendingDelta and coldItemBloom.
+// PutDirectCold routes a single entry through the sorted SpillPool and 256 KiB
+// heavy-pointer promotion pipeline while keeping it immediately visible to all
+// read, scan, and lookup methods. It never leaves an entry exposed on error.
 func (s *Store) PutDirectCold(ctx context.Context, entry SpillEntry) (ColdItem, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -675,15 +805,15 @@ func (s *Store) PutDirectCold(ctx context.Context, entry SpillEntry) (ColdItem, 
 		}
 		s.metaMu.Unlock()
 
-		class, kind, _ := s.classifyAndAccountWriteLocked(&entry)
-		return s.appendDirectEntryWriteLocked(class, kind, entry)
+		return s.bufferSpillEntryWriteLocked(ctx, entry)
 	}()
 	if err != nil {
 		return ColdItem{}, err
 	}
-	if err := s.maybeAutoFlushPendingSST(ctx); err != nil {
-		return item, err
-	}
+	// Best-effort auto-flush after acceptance: never return an error once the
+	// entry is already accepted into coldstore so callers never fall back to
+	// hot storage and double-deliver the item.
+	_ = s.maybeAutoFlushPendingSST(ctx)
 	return item, nil
 }
 
@@ -691,60 +821,15 @@ func (s *Store) PutDirectCold(ctx context.Context, entry SpillEntry) (ColdItem, 
 // in delivery order) and publishes their entries into pendingDelta, returning
 // 100% of SpillPool chunks immediately.
 func (s *Store) FlushSpillBuffers(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	s.writeMu.Lock()
-	err := func() error {
-		defer s.writeMu.Unlock()
-		s.metaMu.Lock()
-		if s.closed {
-			s.metaMu.Unlock()
-			return ErrClosed
-		}
-		s.metaMu.Unlock()
-
-		if s.immBuf != nil {
-			if err := s.flushStreamBufferWriteLocked(ctx, s.immBuf); err != nil {
-				return err
-			}
-		}
-
-		futureBuckets := make([]int64, 0, len(s.futureBufs))
-		for b := range s.futureBufs {
-			futureBuckets = append(futureBuckets, b)
-		}
-		slices.Sort(futureBuckets)
-		for _, b := range futureBuckets {
-			if err := s.flushStreamBufferWriteLocked(ctx, s.futureBufs[b]); err != nil {
-				return err
-			}
-		}
-
-		heavyQueues := make([]uint64, 0, len(s.heavyBufs))
-		for q := range s.heavyBufs {
-			heavyQueues = append(heavyQueues, q)
-		}
-		slices.Sort(heavyQueues)
-		for _, q := range heavyQueues {
-			if err := s.flushStreamBufferWriteLocked(ctx, s.heavyBufs[q]); err != nil {
-				return err
-			}
-		}
-		return nil
-	}()
-	if err != nil {
+	if err := s.flushAllSpillBuffersInternal(ctx); err != nil {
 		return err
 	}
 	return s.maybeAutoFlushPendingSST(ctx)
 }
 
-// FlushAndSync flushes all buffered spill chunks to coldlog and seals/Fdatasyncs
-// all active coldlog segments so coldlog.WALReclaimFloor() drops to 0.
+// FlushAndSync flushes all buffered spill chunks to coldlog, page-pads and
+// Fdatasyncs all active coldlog segments without sealing them (releasing
+// coldlog.WALReclaimFloor() to 0), and flushes pending index Apply mutations.
 func (s *Store) FlushAndSync(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -757,16 +842,48 @@ func (s *Store) FlushAndSync(ctx context.Context) error {
 	}
 
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
 	s.metaMu.Lock()
 	if s.closed {
 		s.metaMu.Unlock()
+		s.writeMu.Unlock()
+		return ErrClosed
+	}
+	s.metaMu.Unlock()
+
+	err := s.coldlog.SyncAll()
+	s.writeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return s.FlushIndex(ctx)
+}
+
+// FlushAndSeal flushes all buffered spill chunks to coldlog, seals and
+// Fdatasyncs all active coldlog segments, updates manifests, and flushes
+// pending index Apply mutations. Intended for snapshot/move cuts and shutdown.
+func (s *Store) FlushAndSeal(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.FlushSpillBuffers(ctx); err != nil {
+		return err
+	}
+
+	s.writeMu.Lock()
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		s.writeMu.Unlock()
 		return ErrClosed
 	}
 	s.metaMu.Unlock()
 
 	sealed, err := s.coldlog.SealAll()
 	if err != nil {
+		s.writeMu.Unlock()
 		return err
 	}
 	if len(sealed) > 0 {
@@ -785,7 +902,8 @@ func (s *Store) FlushAndSync(ctx context.Context) error {
 		}
 		s.metaMu.Unlock()
 	}
-	return nil
+	s.writeMu.Unlock()
+	return s.FlushIndex(ctx)
 }
 
 // DeleteItem deletes a cold item from pendingDelta/flushingDelta and Pebble,
@@ -829,8 +947,19 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 		return ErrClosed
 	}
 	preAppliedWAL = s.storeMeta.AppliedWALSeq
-	if _, isBuffered := s.bufferedExact[ek]; isBuffered {
+	if bufItem, isBuffered := s.bufferedItems[ek]; isBuffered {
 		s.bufferedDeletes[ek] = struct{}{}
+		if s.removeBufferedItemMetaLocked(ek, bufItem.AtMS) && s.bufferedSpillCount > 0 {
+			s.bufferedSpillCount--
+		}
+		if removedEncLen == 0 {
+			removedEncLen = bufItem.EncodedLen
+		}
+	}
+	if qMap, ok := s.bufferedByQueue[queueID]; ok {
+		if cur, found := qMap[okKey]; found && cur.EnqueueSeq > enqueueSeq {
+			deleteOrderInBuild = false
+		}
 	}
 	s.inFlightDeleted[ek]++
 	for w := range s.relocWatchers {
@@ -841,6 +970,10 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 		removedSegID = it.Ref.SegmentID
 		removedEncLen = it.EncodedLen
 		delete(s.pendingExact, ek)
+		s.pendingBytes -= int64(it.EncodedLen)
+		if s.pendingBytes < 0 {
+			s.pendingBytes = 0
+		}
 		s.decPendingSegCountMetaLocked(it.Ref.SegmentID)
 		if qMap, ok := s.pendingByQueue[queueID]; ok {
 			if cur, found := qMap[okKey]; found && cur.EnqueueSeq == enqueueSeq {
@@ -926,7 +1059,7 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 		schedBytes uint64
 		decBacklog int64
 	)
-	if err := s.index.Apply(func(w IndexWriter) error {
+	if err := s.applyIndex(func(w IndexWriter) error {
 		// Phase 2a: Read live Pebble state under applyMu BEFORE acquiring metaMu.
 		existedInDB := false
 		targetSegID := removedSegID
@@ -980,9 +1113,16 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 		)
 		s.metaMu.Lock()
 		if shouldDeleteOrder {
-			if qMap := s.pendingByQueue[queueID]; qMap != nil {
+			if qMap := s.bufferedByQueue[queueID]; qMap != nil {
 				if cur, found := qMap[okKey]; found && cur.EnqueueSeq > enqueueSeq {
 					shouldDeleteOrder = false
+				}
+			}
+			if shouldDeleteOrder {
+				if qMap := s.pendingByQueue[queueID]; qMap != nil {
+					if cur, found := qMap[okKey]; found && cur.EnqueueSeq > enqueueSeq {
+						shouldDeleteOrder = false
+					}
 				}
 			}
 			if shouldDeleteOrder {
@@ -1066,7 +1206,7 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 			metaBytes += uint64(len(mk) + len(mv))
 		}
 		return nil
-	}, 0); err != nil {
+	}); err != nil {
 		if mutatedMan && hadPrevMan {
 			s.metaMu.Lock()
 			s.manifests[updatedSeg] = prevMan
@@ -1089,27 +1229,26 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 	return nil
 }
 
-// CancelGroup lazily records a monotonic group cancel tombstone (0x7C|0x02)
-// canceling all items in (queueID, groupIDHash) with EnqueueSeq <= maxCancelSeq.
-// groupIDHash == 0 denotes ungrouped items and is a clean no-op.
-func (s *Store) CancelGroup(ctx context.Context, queueID, groupIDHash, maxCancelSeq uint64) error {
+// CancelGroup lazily records a partition-wide monotonic group cancel tombstone
+// (0x7C|0x02|GroupIDHash) canceling all items with groupIDHash and
+// EnqueueSeq <= maxCancelSeq. groupIDHash == 0 is a clean no-op.
+func (s *Store) CancelGroup(ctx context.Context, _ uint64, groupIDHash, maxCancelSeq uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if queueID == 0 || groupIDHash == 0 || maxCancelSeq == 0 {
+	if groupIDHash == 0 || maxCancelSeq == 0 {
 		return nil
 	}
 
-	gk := groupCancelKey{queueID: queueID, groupIDHash: groupIDHash}
 	s.metaMu.Lock()
 	if s.closed {
 		s.metaMu.Unlock()
 		return ErrClosed
 	}
-	if maxCancelSeq <= s.groupCancels[gk] {
+	if maxCancelSeq <= s.groupCancels[groupIDHash] {
 		s.metaMu.Unlock()
 		return nil
 	}
@@ -1119,7 +1258,7 @@ func (s *Store) CancelGroup(ctx context.Context, queueID, groupIDHash, maxCancel
 	pinWAL := minNonZeroU64(maxCancelSeq, preAppliedWAL)
 	var kBuf [GroupCancelKeyLen]byte
 	var vBuf [CancelValLen]byte
-	k := EncodeGroupCancelKey(&kBuf, queueID, groupIDHash)
+	k := EncodeGroupCancelKey(&kBuf, groupIDHash)
 	var (
 		written bool
 		prevSeq uint64
@@ -1127,32 +1266,37 @@ func (s *Store) CancelGroup(ctx context.Context, queueID, groupIDHash, maxCancel
 
 	// Advance s.groupCancels and WALReclaimFloor pin atomically inside Apply's
 	// callback (lock order: applyMu -> ColdStoreMeta).
-	if err := s.index.Apply(func(w IndexWriter) error {
+	if err := s.applyIndex(func(w IndexWriter) error {
 		s.metaMu.Lock()
 		if s.closed {
 			s.metaMu.Unlock()
 			return ErrClosed
 		}
-		if maxCancelSeq <= s.groupCancels[gk] {
+		if maxCancelSeq <= s.groupCancels[groupIDHash] {
 			s.metaMu.Unlock()
 			return nil
 		}
-		prevSeq = s.groupCancels[gk]
-		s.groupCancels[gk] = maxCancelSeq
+		prevSeq = s.groupCancels[groupIDHash]
+		s.groupCancels[groupIDHash] = maxCancelSeq
+		s.groupCancelCount.Store(int64(len(s.groupCancels)))
+		if maxCancelSeq > s.maxCancelSeq {
+			s.maxCancelSeq = maxCancelSeq
+		}
 		s.recordDirtyApplyMetaLocked(pinWAL)
 		s.metaMu.Unlock()
 
 		written = true
 		return w.Set(k, EncodeCancelVal(&vBuf, maxCancelSeq))
-	}, 0); err != nil {
+	}); err != nil {
 		if written {
 			s.metaMu.Lock()
-			if s.groupCancels[gk] == maxCancelSeq {
+			if s.groupCancels[groupIDHash] == maxCancelSeq {
 				if prevSeq == 0 {
-					delete(s.groupCancels, gk)
+					delete(s.groupCancels, groupIDHash)
 				} else {
-					s.groupCancels[gk] = prevSeq
+					s.groupCancels[groupIDHash] = prevSeq
 				}
+				s.groupCancelCount.Store(int64(len(s.groupCancels)))
 			}
 			s.metaMu.Unlock()
 		}
@@ -1161,7 +1305,7 @@ func (s *Store) CancelGroup(ctx context.Context, queueID, groupIDHash, maxCancel
 
 	if written {
 		s.metaMu.Lock()
-		s.pruneCanceledMetaLocked(queueID, groupIDHash, maxCancelSeq, false)
+		s.pruneCanceledMetaLocked(0, groupIDHash, maxCancelSeq, false)
 		s.metaMu.Unlock()
 		s.statsMetaIndexBytes.Add(uint64(len(k) + CancelValLen))
 	}
@@ -1204,7 +1348,7 @@ func (s *Store) BulkCancel(ctx context.Context, queueID, maxCancelSeq uint64) er
 
 	// Advance s.bulkCancels and WALReclaimFloor pin atomically inside Apply's
 	// callback (lock order: applyMu -> ColdStoreMeta).
-	if err := s.index.Apply(func(w IndexWriter) error {
+	if err := s.applyIndex(func(w IndexWriter) error {
 		s.metaMu.Lock()
 		if s.closed {
 			s.metaMu.Unlock()
@@ -1216,12 +1360,15 @@ func (s *Store) BulkCancel(ctx context.Context, queueID, maxCancelSeq uint64) er
 		}
 		prevSeq = s.bulkCancels[queueID]
 		s.bulkCancels[queueID] = maxCancelSeq
+		if maxCancelSeq > s.maxCancelSeq {
+			s.maxCancelSeq = maxCancelSeq
+		}
 		s.recordDirtyApplyMetaLocked(pinWAL)
 		s.metaMu.Unlock()
 
 		written = true
 		return w.Set(k, EncodeCancelVal(&vBuf, maxCancelSeq))
-	}, 0); err != nil {
+	}); err != nil {
 		if written {
 			s.metaMu.Lock()
 			if s.bulkCancels[queueID] == maxCancelSeq {
@@ -1274,43 +1421,143 @@ func (s *Store) recordDirtyApplyMetaLocked(walSeq uint64) {
 }
 
 func (s *Store) pruneCanceledMetaLocked(queueID, groupIDHash, maxCancelSeq uint64, bulk bool) {
-	pruneMap := func(exactMap map[exactKey]*ColdItem, byQueue map[uint64]map[orderKey]*ColdItem, decSeg func(uint64)) bool {
-		qMap := byQueue[queueID]
-		if len(qMap) == 0 {
-			return false
+	decBacklog := func(qID uint64, encLen uint32) {
+		if encLen == 0 {
+			return
 		}
+		dec := int64(encLen)
+		if cur := s.queueBacklogBytes[qID]; cur > dec {
+			s.queueBacklogBytes[qID] = cur - dec
+		} else {
+			delete(s.queueBacklogBytes, qID)
+		}
+	}
+	decManifestDead := func(segID uint64, encLen uint32) {
+		if segID == 0 {
+			return
+		}
+		m, ok := s.manifests[segID]
+		if !ok {
+			return
+		}
+		if m.LiveCount > 0 {
+			m.LiveCount--
+		}
+		m.DeadCount++
+		if uint64(encLen) <= m.LiveBytes {
+			m.LiveBytes -= uint64(encLen)
+		} else {
+			m.LiveBytes = 0
+		}
+		s.manifests[segID] = m
+		s.dirtyManifests[segID] = struct{}{}
+	}
+
+	// Prune bufferedItems (exempting Finalize items from group cancels).
+	for ek, it := range s.bufferedItems {
+		match := false
+		if bulk {
+			match = it.QueueID == queueID && it.EnqueueSeq <= maxCancelSeq
+		} else {
+			match = it.Flags&queue.ItemFlagFinalize == 0 && it.GroupIDHash == groupIDHash && it.EnqueueSeq <= maxCancelSeq
+		}
+		if match {
+			if s.removeBufferedItemMetaLocked(ek, it.AtMS) && s.bufferedSpillCount > 0 {
+				s.bufferedSpillCount--
+			}
+			decBacklog(it.QueueID, it.EncodedLen)
+		}
+	}
+
+	pruneMap := func(exactMap map[exactKey]*ColdItem, byQueue map[uint64]map[orderKey]*ColdItem, decSeg func(uint64), isPending bool) bool {
 		removed := false
-		for okKey, it := range qMap {
-			if it.EnqueueSeq <= maxCancelSeq && (bulk || it.GroupIDHash == groupIDHash) {
-				delete(qMap, okKey)
-				delete(exactMap, exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq})
-				decSeg(it.Ref.SegmentID)
+		if bulk {
+			qMap := byQueue[queueID]
+			if len(qMap) == 0 {
+				return false
+			}
+			for okKey, it := range qMap {
+				if it.EnqueueSeq <= maxCancelSeq {
+					delete(qMap, okKey)
+					delete(exactMap, exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq})
+					if decSeg != nil {
+						decSeg(it.Ref.SegmentID)
+					}
+					if isPending {
+						s.pendingBytes -= int64(it.EncodedLen)
+						if s.pendingBytes < 0 {
+							s.pendingBytes = 0
+						}
+						decManifestDead(it.Ref.SegmentID, it.EncodedLen)
+						decBacklog(it.QueueID, it.EncodedLen)
+					}
+					removed = true
+				}
+			}
+			if len(qMap) == 0 {
+				delete(byQueue, queueID)
+			}
+			return removed
+		}
+		for ek, it := range exactMap {
+			if it.Flags&queue.ItemFlagFinalize == 0 && it.GroupIDHash == groupIDHash && it.EnqueueSeq <= maxCancelSeq {
+				delete(exactMap, ek)
+				if qMap := byQueue[it.QueueID]; qMap != nil {
+					okKey := orderKey{queueID: it.QueueID, atMS: it.AtMS, itemKey: it.ItemKey}
+					if cur, found := qMap[okKey]; found && cur.EnqueueSeq == it.EnqueueSeq {
+						delete(qMap, okKey)
+						if len(qMap) == 0 {
+							delete(byQueue, it.QueueID)
+						}
+					}
+				}
+				if decSeg != nil {
+					decSeg(it.Ref.SegmentID)
+				}
+				if isPending {
+					s.pendingBytes -= int64(it.EncodedLen)
+					if s.pendingBytes < 0 {
+						s.pendingBytes = 0
+					}
+					decManifestDead(it.Ref.SegmentID, it.EncodedLen)
+					decBacklog(it.QueueID, it.EncodedLen)
+				}
 				removed = true
 			}
 		}
-		if len(qMap) == 0 {
-			delete(byQueue, queueID)
-		}
 		return removed
 	}
-	if pruneMap(s.pendingExact, s.pendingByQueue, s.decPendingSegCountMetaLocked) {
+	if pruneMap(s.pendingExact, s.pendingByQueue, s.decPendingSegCountMetaLocked, true) {
 		s.recomputePendingMinWALSeqMetaLocked()
 	}
-	if pruneMap(s.flushingExact, s.flushingByQueue, s.decFlushingSegCountMetaLocked) {
+	if pruneMap(s.flushingExact, s.flushingByQueue, s.decFlushingSegCountMetaLocked, false) {
 		s.recomputeFlushingMinWALSeqMetaLocked()
 	}
 }
 
-func (s *Store) isCanceledMetaLocked(queueID, groupIDHash, enqueueSeq uint64) bool {
+func (s *Store) isCanceledMetaLocked(queueID, groupIDHash, enqueueSeq uint64, flags uint16) bool {
 	if bulkSeq, ok := s.bulkCancels[queueID]; ok && enqueueSeq <= bulkSeq {
 		return true
 	}
+	if flags&queue.ItemFlagFinalize != 0 {
+		return false
+	}
 	if groupIDHash != 0 {
-		if grpSeq, ok := s.groupCancels[groupCancelKey{queueID: queueID, groupIDHash: groupIDHash}]; ok && enqueueSeq <= grpSeq {
+		if grpSeq, ok := s.groupCancels[groupIDHash]; ok && enqueueSeq <= grpSeq {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *Store) isGroupCanceled(groupIDHash, enqueueSeq uint64, flags uint16) bool {
+	if flags&queue.ItemFlagFinalize != 0 || groupIDHash == 0 || s.groupCancelCount.Load() == 0 {
+		return false
+	}
+	s.metaMu.Lock()
+	grpSeq, ok := s.groupCancels[groupIDHash]
+	s.metaMu.Unlock()
+	return ok && enqueueSeq <= grpSeq
 }
 
 func (s *Store) recomputePendingMinWALSeqMetaLocked() {
@@ -1363,6 +1610,19 @@ func (s *Store) LookupExactItem(ctx context.Context, queueID uint64, itemKey que
 		s.metaMu.Unlock()
 		return ColdItem{}, false, ErrClosed
 	}
+	_, isBuffered := s.bufferedItems[ek]
+	s.metaMu.Unlock()
+	if isBuffered {
+		if err := s.flushSpillBuffersForQueue(ctx, queueID); err != nil {
+			return ColdItem{}, false, err
+		}
+	}
+
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return ColdItem{}, false, ErrClosed
+	}
 	if _, del := s.inFlightDeleted[ek]; del {
 		s.metaMu.Unlock()
 		return ColdItem{}, false, nil
@@ -1373,7 +1633,7 @@ func (s *Store) LookupExactItem(ctx context.Context, queueID uint64, itemKey que
 	}
 	if it, ok := s.pendingExact[ek]; ok {
 		cp := *it
-		canceled := s.isCanceledMetaLocked(cp.QueueID, cp.GroupIDHash, cp.EnqueueSeq)
+		canceled := s.isCanceledMetaLocked(cp.QueueID, cp.GroupIDHash, cp.EnqueueSeq, cp.Flags)
 		s.metaMu.Unlock()
 		if canceled {
 			return ColdItem{}, false, nil
@@ -1382,7 +1642,7 @@ func (s *Store) LookupExactItem(ctx context.Context, queueID uint64, itemKey que
 	}
 	if it, ok := s.flushingExact[ek]; ok {
 		cp := *it
-		canceled := s.isCanceledMetaLocked(cp.QueueID, cp.GroupIDHash, cp.EnqueueSeq)
+		canceled := s.isCanceledMetaLocked(cp.QueueID, cp.GroupIDHash, cp.EnqueueSeq, cp.Flags)
 		s.metaMu.Unlock()
 		if canceled {
 			return ColdItem{}, false, nil
@@ -1402,7 +1662,7 @@ func (s *Store) LookupExactItem(ctx context.Context, queueID uint64, itemKey que
 	}
 
 	s.metaMu.Lock()
-	canceled := s.isCanceledMetaLocked(queueID, ev.GroupIDHash, enqueueSeq)
+	canceled := s.isCanceledMetaLocked(queueID, ev.GroupIDHash, enqueueSeq, ev.Flags)
 	_, inFlightDel := s.inFlightDeleted[ek]
 	s.metaMu.Unlock()
 	if canceled || inFlightDel {
@@ -1445,6 +1705,19 @@ func (s *Store) LookupByItemKey(ctx context.Context, queueID uint64, itemKey que
 		return ColdItem{}, false, nil
 	}
 
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return ColdItem{}, false, ErrClosed
+	}
+	hasBuffered := s.bufferedCountByQueue[queueID] > 0
+	s.metaMu.Unlock()
+	if hasBuffered {
+		if err := s.flushSpillBuffersForQueue(ctx, queueID); err != nil {
+			return ColdItem{}, false, err
+		}
+	}
+
 	var (
 		best    ColdItem
 		hasBest bool
@@ -1467,7 +1740,7 @@ func (s *Store) LookupByItemKey(ctx context.Context, queueID uint64, itemKey que
 			if _, del := s.inFlightDeleted[ek]; del {
 				continue
 			}
-			if s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq) {
+			if s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
 				continue
 			}
 			if !hasBest || it.EnqueueSeq > best.EnqueueSeq {
@@ -1501,7 +1774,7 @@ func (s *Store) LookupByItemKey(ctx context.Context, queueID uint64, itemKey que
 		}
 		ek := exactKey{queueID: qID, itemKey: ik, enqueueSeq: enqSeq}
 		s.metaMu.Lock()
-		canceled := s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq)
+		canceled := s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq, ev.Flags)
 		_, inFlightDel := s.inFlightDeleted[ek]
 		s.metaMu.Unlock()
 		if canceled || inFlightDel {
@@ -1537,7 +1810,7 @@ func (s *Store) ApplyMetaBatch(ctx context.Context, walSeq uint64, fn func(w Ind
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.index.Apply(func(w IndexWriter) error {
+	return s.applyIndex(func(w IndexWriter) error {
 		s.metaMu.Lock()
 		if s.closed {
 			s.metaMu.Unlock()
@@ -1546,7 +1819,7 @@ func (s *Store) ApplyMetaBatch(ctx context.Context, walSeq uint64, fn func(w Ind
 		s.recordDirtyApplyMetaLocked(walSeq)
 		s.metaMu.Unlock()
 		return fn(w)
-	}, 0)
+	})
 }
 
 // SetBeforeRelocateApplyHook installs an optional synchronization hook invoked
@@ -1576,16 +1849,20 @@ func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 		s.metaMu.Unlock()
 		return nil, ErrClosed
 	}
-	bulkSeq := s.bulkCancels[queueID]
-	var grpCancels map[uint64]uint64
-	for gk, seq := range s.groupCancels {
-		if gk.queueID == queueID {
-			if grpCancels == nil {
-				grpCancels = make(map[uint64]uint64)
-			}
-			grpCancels[gk.groupIDHash] = seq
+	hasBuffered := s.bufferedCountByQueue[queueID] > 0
+	s.metaMu.Unlock()
+	if hasBuffered {
+		if err := s.flushSpillBuffersForQueue(ctx, queueID); err != nil {
+			return nil, err
 		}
 	}
+
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return nil, ErrClosed
+	}
+	bulkSeq := s.bulkCancels[queueID]
 	var delSet map[exactKey]struct{}
 	if len(s.inFlightDeleted) > 0 {
 		for ek := range s.inFlightDeleted {
@@ -1621,10 +1898,8 @@ func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 		if bulkSeq > 0 && it.EnqueueSeq <= bulkSeq {
 			return true
 		}
-		if it.GroupIDHash != 0 && grpCancels != nil {
-			if gSeq, ok := grpCancels[it.GroupIDHash]; ok && it.EnqueueSeq <= gSeq {
-				return true
-			}
+		if s.isGroupCanceled(it.GroupIDHash, it.EnqueueSeq, it.Flags) {
+			return true
 		}
 		if delSet != nil {
 			if _, del := delSet[exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq}]; del {
@@ -1852,7 +2127,7 @@ func (s *Store) ScanDueEligibilityAfter(ctx context.Context, afterAtMS int64, af
 				if hasCursor && (it.AtMS < afterAtMS || (it.AtMS == afterAtMS && it.QueueID <= afterQueueID)) {
 					return
 				}
-				if s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq) {
+				if s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
 					return
 				}
 				ek := exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq}
@@ -1868,6 +2143,9 @@ func (s *Store) ScanDueEligibilityAfter(ctx context.Context, afterAtMS int64, af
 				addMem(it)
 			}
 			for _, it := range s.pendingExact {
+				addMem(it)
+			}
+			for _, it := range s.bufferedItems {
 				addMem(it)
 			}
 		}
@@ -2111,9 +2389,10 @@ func (s *Store) SetStoreMeta(ctx context.Context, meta StoreMeta) error {
 		prev    StoreMeta
 		updated bool
 	)
+	curNextSegID := s.coldlog.NextSegID()
 	k := EncodeStoreMetaKey(&kBuf)
 
-	if err := s.index.Apply(func(w IndexWriter) error {
+	if err := s.applyIndex(func(w IndexWriter) error {
 		s.metaMu.Lock()
 		if s.closed {
 			s.metaMu.Unlock()
@@ -2130,6 +2409,12 @@ func (s *Store) SetStoreMeta(ctx context.Context, meta StoreMeta) error {
 		if merged.DurableDeltaSeq < prev.DurableDeltaSeq {
 			merged.DurableDeltaSeq = prev.DurableDeltaSeq
 		}
+		if merged.NextSegID < prev.NextSegID {
+			merged.NextSegID = prev.NextSegID
+		}
+		if curNextSegID > merged.NextSegID {
+			merged.NextSegID = curNextSegID
+		}
 		s.storeMeta = merged
 		updated = true
 		if s.buildActive {
@@ -2143,7 +2428,7 @@ func (s *Store) SetStoreMeta(ctx context.Context, meta StoreMeta) error {
 		s.metaMu.Unlock()
 
 		return w.Set(k, EncodeStoreMetaVal(&vBuf, merged))
-	}, 0); err != nil {
+	}); err != nil {
 		if updated {
 			s.metaMu.Lock()
 			if s.storeMeta == merged {

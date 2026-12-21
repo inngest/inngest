@@ -2,6 +2,7 @@ package coldlog
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -26,6 +27,7 @@ type Config struct {
 	ReadPool           *ReadBufferPool
 	PartitionID        uint32
 	Epoch              uint64
+	MinNextSegID       uint64
 	SegmentTargetBytes uint64
 	FlushThreshold     int
 	MaxOpenFDs         int
@@ -64,21 +66,22 @@ func (c *Config) normalize() error {
 }
 
 type segmentEntry struct {
-	segID          uint64
-	name           string
-	partitionID    uint32
-	streamKind     StreamKind
-	flags          uint16
-	createdMS      int64
-	epoch          uint64
-	recordCount    uint64
-	validEndOff    uint64
-	flushedOff     uint64
-	fileSize       uint64
-	minWALSeq      uint64
-	maxWALSeq      uint64
-	fullFileCRC32C uint32
-	sealed         bool
+	segID             uint64
+	name              string
+	partitionID       uint32
+	streamKind        StreamKind
+	flags             uint16
+	createdMS         int64
+	epoch             uint64
+	recordCount       uint64
+	validEndOff       uint64
+	flushedOff        uint64
+	fileSize          uint64
+	minWALSeq         uint64
+	maxWALSeq         uint64
+	unsyncedMinWALSeq uint64
+	fullFileCRC32C    uint32
+	sealed            bool
 
 	liveRefEligible bool
 	deleting        bool
@@ -125,22 +128,24 @@ func (e *segmentEntry) toInfo() SegmentInfo {
 }
 
 type activeSegment struct {
-	segID       uint64
-	name        string
-	streamKind  StreamKind
-	flags       uint16
-	createdMS   int64
-	epoch       uint64
-	openedAt    time.Duration
-	dirSynced   bool
-	bufBaseOff  uint64
-	buf         []byte
-	writeOff    uint64
-	flushedOff  uint64
-	recordCount uint64
-	minWALSeq   uint64
-	maxWALSeq   uint64
-	runningCRC  uint32
+	segID             uint64
+	name              string
+	streamKind        StreamKind
+	flags             uint16
+	createdMS         int64
+	epoch             uint64
+	openedAt          time.Duration
+	dirSynced         bool
+	bufBaseOff        uint64
+	buf               []byte
+	writeOff          uint64
+	flushedOff        uint64
+	syncedOff         uint64
+	recordCount       uint64
+	minWALSeq         uint64
+	maxWALSeq         uint64
+	unsyncedMinWALSeq uint64
+	runningCRC        uint32
 }
 
 // Store is the shared 4 KiB-aligned write-once physical segment log substrate.
@@ -228,6 +233,11 @@ func openStore(cfg Config, allowInstallMarker bool) (*Store, error) {
 		cleanupLock()
 	}
 
+	initialNextSegID := cfg.MinNextSegID
+	if initialNextSegID == 0 {
+		initialNextSegID = 1
+	}
+
 	s := &Store{
 		cfg:              cfg,
 		fs:               cfg.FS,
@@ -241,7 +251,7 @@ func openStore(cfg Config, allowInstallMarker bool) (*Store, error) {
 		writeInstallGen:  1,
 		segments:         make(map[uint64]*segmentEntry),
 		importingSegs:    make(map[uint64]struct{}),
-		nextSegID:        1,
+		nextSegID:        initialNextSegID,
 		installGen:       1,
 		installing:       hasMarker,
 		needsInstallWipe: hasMarker,
@@ -368,10 +378,14 @@ func (s *Store) recover() error {
 		s.active[kind] = list[len(list)-1].active
 	}
 
-	s.nextSegID = maxSegID + 1
-	if s.nextSegID == 0 {
-		s.nextSegID = 1
+	nextID := maxSegID + 1
+	if nextID < s.cfg.MinNextSegID {
+		nextID = s.cfg.MinNextSegID
 	}
+	if nextID == 0 {
+		nextID = 1
+	}
+	s.nextSegID = nextID
 	return nil
 }
 
@@ -418,7 +432,10 @@ func (s *Store) recoverOneSegment(segID uint64, name string) (recoveredSegment, 
 			return recoveredSegment{}, ferr
 		}
 		if fn == FooterSize && (hasFooterMagic(ftrPage[:]) || looksLikeCorruptFooter(ftrPage[:], segID, footerOff)) {
-			ftr, err := s.verifySealedFile(f, segID, size, hdr, ftrPage[:])
+			// Fast-open sealed segments by validating header and footer CRCs and bounds
+			// in O(1); full-file CRC32C verification is performed on import finalize
+			// and explicit VerifySegment calls.
+			ftr, err := s.verifySealedHeaderAndFooter(segID, size, hdr, ftrPage[:])
 			if err == nil {
 				entry := &segmentEntry{
 					segID:          segID,
@@ -438,15 +455,6 @@ func (s *Store) recoverOneSegment(segID uint64, name string) (recoveredSegment, 
 					sealed:         true,
 				}
 				return recoveredSegment{entry: entry}, nil
-			}
-			// If the footer itself decoded with valid magic, CRC32C, segment ID, and
-			// ValidEndOff, the file is unambiguously a corrupted sealed segment.
-			if decFtr, ftrErr := decodeFooterPage(ftrPage[:]); ftrErr == nil &&
-				decFtr.SegmentID == segID &&
-				decFtr.ValidEndOff >= HeaderSize &&
-				decFtr.ValidEndOff <= footerOff &&
-				alignUpU64(decFtr.ValidEndOff, PageSize) == footerOff {
-				return recoveredSegment{}, err
 			}
 			// Otherwise, check whether a valid or torn unsealed record covers footerOff
 			// (for example, arbitrary payload bytes matching "CFTR" at the page boundary).
@@ -487,7 +495,25 @@ func (s *Store) unsealedRecordCoversOffset(f sys.File, segID uint64, fileSize in
 	}
 	live := data[:fileSize]
 	pos := uint64(HeaderSize)
-	for pos+RecordHeaderSize <= uint64(len(live)) {
+	for pos < uint64(len(live)) {
+		remInPage := PageSize - (pos % PageSize)
+		if remInPage < PageSize {
+			if remInPage < 4 {
+				if pos+remInPage <= uint64(len(live)) && isAllZero(live[pos:pos+remInPage]) {
+					pos += remInPage
+					continue
+				}
+			} else if pos+4 <= uint64(len(live)) && binary.LittleEndian.Uint32(live[pos:pos+4]) == PadMagic {
+				if pos+remInPage > uint64(len(live)) || !isAllZero(live[pos+4:pos+remInPage]) {
+					return false, nil
+				}
+				pos += remInPage
+				continue
+			}
+		}
+		if pos+RecordHeaderSize > uint64(len(live)) {
+			break
+		}
 		rh := decodeRecordHeader(live[pos : pos+RecordHeaderSize])
 		if rh.Magic != RecordMagic || rh.RecordLen < RecordHeaderSize {
 			return false, nil
@@ -515,7 +541,7 @@ func (s *Store) unsealedRecordCoversOffset(f sys.File, segID uint64, fileSize in
 	return false, nil
 }
 
-func (s *Store) verifySealedFile(f sys.File, segID uint64, fileSize int64, hdr segmentHeader, ftrPage []byte) (segmentFooter, error) {
+func (s *Store) verifySealedHeaderAndFooter(segID uint64, fileSize int64, hdr segmentHeader, ftrPage []byte) (segmentFooter, error) {
 	if fileSize < HeaderSize+FooterSize || fileSize%PageSize != 0 {
 		return segmentFooter{}, fmt.Errorf("%w: invalid sealed file size %d", ErrCorruptSegment, fileSize)
 	}
@@ -533,6 +559,15 @@ func (s *Store) verifySealedFile(f sys.File, segID uint64, fileSize int64, hdr s
 	if hdr.SegmentID != segID {
 		return segmentFooter{}, fmt.Errorf("%w: header segment id mismatch (want=%d got=%d)", ErrCorruptSegment, segID, hdr.SegmentID)
 	}
+	return ftr, nil
+}
+
+func (s *Store) verifySealedFile(f sys.File, segID uint64, fileSize int64, hdr segmentHeader, ftrPage []byte) (segmentFooter, error) {
+	ftr, err := s.verifySealedHeaderAndFooter(segID, fileSize, hdr, ftrPage)
+	if err != nil {
+		return segmentFooter{}, err
+	}
+	footerOff := uint64(fileSize - FooterSize)
 
 	// Verify FullFileCRC32C over [0, footerOff) using 4 KiB-aligned reads.
 	const chunkSize = 64 << 10
@@ -588,7 +623,25 @@ func (s *Store) recoverUnsealedSegment(f sys.File, segID uint64, name string, fi
 		maxWALSeq   uint64
 	)
 
-	for pos+RecordHeaderSize <= uint64(len(live)) {
+	for pos < uint64(len(live)) {
+		remInPage := PageSize - (pos % PageSize)
+		if remInPage < PageSize {
+			if remInPage < 4 {
+				if pos+remInPage <= uint64(len(live)) && isAllZero(live[pos:pos+remInPage]) {
+					pos += remInPage
+					continue
+				}
+			} else if pos+4 <= uint64(len(live)) && binary.LittleEndian.Uint32(live[pos:pos+4]) == PadMagic {
+				if pos+remInPage > uint64(len(live)) || !isAllZero(live[pos+4:pos+remInPage]) {
+					break
+				}
+				pos += remInPage
+				continue
+			}
+		}
+		if pos+RecordHeaderSize > uint64(len(live)) {
+			break
+		}
 		rh := decodeRecordHeader(live[pos : pos+RecordHeaderSize])
 		if rh.Magic == 0 {
 			break
@@ -627,20 +680,20 @@ func (s *Store) recoverUnsealedSegment(f sys.File, segID uint64, name string, fi
 	sectorBase := alignDownU64(validEndOff, PageSize)
 	tailLen := int(validEndOff - sectorBase)
 
-	needsCleanup := uint64(fileSize) != alignedEnd
-	if !needsCleanup && tailLen > 0 {
-		if !isAllZero(live[validEndOff:alignedEnd]) {
-			needsCleanup = true
+	runningCRC := crc32.Checksum(live[:sectorBase], crc32cTable)
+	if tailLen > 0 {
+		// Page-pad any partial recovered tail page with PadMagic (or zero-pad
+		// when fewer than 4 bytes remain) and advance validEndOff to alignedEnd
+		// so subsequent Appends always start on a fresh page without RMWing a
+		// previously fsynced sector.
+		var page [PageSize]byte
+		copy(page[:tailLen], live[sectorBase:validEndOff])
+		padBytes := PageSize - tailLen
+		if padBytes >= 4 {
+			binary.LittleEndian.PutUint32(page[tailLen:tailLen+4], PadMagic)
 		}
-	}
-
-	if needsCleanup {
-		if tailLen > 0 {
-			var page [PageSize]byte
-			copy(page[:tailLen], live[sectorBase:validEndOff])
-			if err := s.pwriteAligned(f, page[:], int64(sectorBase)); err != nil {
-				return recoveredSegment{}, err
-			}
+		if err := s.pwriteAligned(f, page[:], int64(sectorBase)); err != nil {
+			return recoveredSegment{}, err
 		}
 		if uint64(fileSize) != alignedEnd {
 			if err := s.ioPool.Truncate(f, int64(alignedEnd)); err != nil {
@@ -650,13 +703,18 @@ func (s *Store) recoverUnsealedSegment(f sys.File, segID uint64, name string, fi
 		if err := s.ioPool.Fdatasync(f); err != nil {
 			return recoveredSegment{}, err
 		}
-	}
-
-	runningCRC := crc32.Checksum(live[:sectorBase], crc32cTable)
-	var tailBuf []byte
-	if tailLen > 0 {
-		tailBuf = make([]byte, tailLen, PageSize)
-		copy(tailBuf, live[sectorBase:validEndOff])
+		runningCRC = crc32.Update(runningCRC, crc32cTable, page[:])
+		validEndOff = alignedEnd
+		sectorBase = alignedEnd
+	} else {
+		if uint64(fileSize) != alignedEnd {
+			if err := s.ioPool.Truncate(f, int64(alignedEnd)); err != nil {
+				return recoveredSegment{}, err
+			}
+		}
+		if err := s.ioPool.Fdatasync(f); err != nil {
+			return recoveredSegment{}, err
+		}
 	}
 
 	entry := &segmentEntry{
@@ -685,9 +743,10 @@ func (s *Store) recoverUnsealedSegment(f sys.File, segID uint64, name string, fi
 		openedAt:    s.clock.MonoNow(),
 		dirSynced:   false,
 		bufBaseOff:  sectorBase,
-		buf:         tailBuf,
+		buf:         nil,
 		writeOff:    validEndOff,
 		flushedOff:  validEndOff,
+		syncedOff:   validEndOff,
 		recordCount: recordCount,
 		minWALSeq:   minWALSeq,
 		maxWALSeq:   maxWALSeq,
@@ -805,7 +864,7 @@ func (s *Store) Append(kind StreamKind, walSeq uint64, flags uint32, meta, paylo
 		as.buf = as.buf[:needLen]
 	}
 
-	payloadCRC := encodeRecordInto(as.buf[oldLen:needLen], walSeq, flags, meta, payload)
+	payloadCRC := encodeRecordInto(as.buf[oldLen:needLen], as.segID, offset, walSeq, flags, meta, payload)
 	as.writeOff += uint64(recLen)
 	as.recordCount++
 	if walSeq > 0 {
@@ -814,6 +873,9 @@ func (s *Store) Append(kind StreamKind, walSeq uint64, flags uint32, meta, paylo
 		}
 		if walSeq > as.maxWALSeq {
 			as.maxWALSeq = walSeq
+		}
+		if as.unsyncedMinWALSeq == 0 || walSeq < as.unsyncedMinWALSeq {
+			as.unsyncedMinWALSeq = walSeq
 		}
 	}
 
@@ -830,6 +892,7 @@ func (s *Store) Append(kind StreamKind, walSeq uint64, flags uint32, meta, paylo
 		seg.recordCount = as.recordCount
 		seg.minWALSeq = as.minWALSeq
 		seg.maxWALSeq = as.maxWALSeq
+		seg.unsyncedMinWALSeq = as.unsyncedMinWALSeq
 		if as.flushedOff > 0 {
 			aligned := alignUpU64(as.flushedOff, PageSize)
 			if aligned > seg.fileSize {
@@ -897,6 +960,7 @@ func (s *Store) createActiveWriteLocked(kind StreamKind) (*activeSegment, error)
 		buf:        make([]byte, 0, PageSize),
 		writeOff:   HeaderSize,
 		flushedOff: HeaderSize,
+		syncedOff:  HeaderSize,
 		runningCRC: crc32.Checksum(hdrPage[:], crc32cTable),
 	}
 	entry := &segmentEntry{
@@ -971,14 +1035,55 @@ func (s *Store) syncActiveWriteLocked(as *activeSegment) error {
 	if as == nil {
 		return nil
 	}
-	if err := s.flushActiveWriteLocked(as); err != nil {
-		return err
+	if len(as.buf) == 0 && as.syncedOff == as.writeOff && as.dirSynced && as.unsyncedMinWALSeq == 0 {
+		return nil
 	}
+
 	fd, err := s.fdCache.acquire(as.name)
 	if err != nil {
 		return s.latchHalt(err)
 	}
 	defer s.fdCache.release(fd)
+
+	if len(as.buf) > 0 {
+		n := len(as.buf)
+		alignedLen := alignUpInt(n, PageSize)
+		if cap(as.buf) < alignedLen {
+			next := make([]byte, n, alignedLen)
+			copy(next, as.buf)
+			as.buf = next
+		}
+		padded := as.buf[:alignedLen]
+		padBytes := alignedLen - n
+		if padBytes >= 4 {
+			binary.LittleEndian.PutUint32(padded[n:n+4], PadMagic)
+			clear(padded[n+4 : alignedLen])
+		} else if padBytes > 0 {
+			clear(padded[n:alignedLen])
+		}
+
+		if err := s.pwriteAligned(fd.file, padded, int64(as.bufBaseOff)); err != nil {
+			return s.latchHalt(err)
+		}
+
+		// Advancing writeOff to the next 4 KiB page boundary ensures subsequent
+		// Appends start on a fresh page and never RMW an already-fsynced page.
+		as.runningCRC = crc32.Update(as.runningCRC, crc32cTable, padded)
+		as.bufBaseOff += uint64(alignedLen)
+		as.buf = as.buf[:0]
+		as.writeOff = as.bufBaseOff
+		as.flushedOff = as.bufBaseOff
+
+		s.metaMu.Lock()
+		if seg, ok := s.segments[as.segID]; ok {
+			seg.validEndOff = as.writeOff
+			seg.flushedOff = as.flushedOff
+			if as.flushedOff > seg.fileSize {
+				seg.fileSize = as.flushedOff
+			}
+		}
+		s.metaMu.Unlock()
+	}
 
 	if err := s.ioPool.Fdatasync(fd.file); err != nil {
 		return s.latchHalt(err)
@@ -989,6 +1094,14 @@ func (s *Store) syncActiveWriteLocked(as *activeSegment) error {
 		}
 		as.dirSynced = true
 	}
+
+	as.syncedOff = as.writeOff
+	as.unsyncedMinWALSeq = 0
+	s.metaMu.Lock()
+	if seg, ok := s.segments[as.segID]; ok {
+		seg.unsyncedMinWALSeq = 0
+	}
+	s.metaMu.Unlock()
 	return nil
 }
 
@@ -1061,6 +1174,8 @@ func (s *Store) sealActiveWriteLocked(as *activeSegment) (SegmentInfo, error) {
 	}
 
 	delete(s.active, as.streamKind)
+	as.syncedOff = footerOff
+	as.unsyncedMinWALSeq = 0
 
 	s.metaMu.Lock()
 	var info SegmentInfo
@@ -1071,6 +1186,7 @@ func (s *Store) sealActiveWriteLocked(as *activeSegment) (SegmentInfo, error) {
 		seg.recordCount = as.recordCount
 		seg.minWALSeq = as.minWALSeq
 		seg.maxWALSeq = as.maxWALSeq
+		seg.unsyncedMinWALSeq = 0
 		seg.fullFileCRC32C = fullCRC
 		seg.sealed = true
 		info = seg.toInfo()
@@ -1113,10 +1229,9 @@ func (s *Store) FlushAll() error {
 	return nil
 }
 
-// Sync flushes and Fdatasyncs the active segment for kind (plus SyncDir on
-// first sync). Sync guarantees active-segment durability on disk, but does not
-// release WALReclaimFloor; WAL floor release and crash durability independent
-// of WAL replay are guaranteed upon Seal.
+// Sync page-pads any partial tail page, flushes, and Fdatasyncs the active
+// segment for kind (plus SyncDir on first sync), releasing WALReclaimFloor for
+// that stream without sealing the segment.
 func (s *Store) Sync(kind StreamKind) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -1130,8 +1245,8 @@ func (s *Store) Sync(kind StreamKind) error {
 	return s.syncActiveWriteLocked(s.active[kind])
 }
 
-// SyncAll flushes and Fdatasyncs all active segments. SyncAll does not release
-// WALReclaimFloor; call Seal or SealAll to seal segments and advance the floor.
+// SyncAll page-pads any partial tail pages, flushes, and Fdatasyncs all active
+// segments without sealing them, releasing WALReclaimFloor to 0 once durable.
 func (s *Store) SyncAll() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -1238,8 +1353,8 @@ func (s *Store) SealIdleOlderThan(maxAge time.Duration) (int, error) {
 	return sealed, nil
 }
 
-// WALReclaimFloor returns the minimum WALSeq across all active (unsealed)
-// segments, or 0 when every segment is sealed and durable.
+// WALReclaimFloor returns the minimum unsynced WALSeq across all active
+// segments, or 0 once every appended record has been durably synced or sealed.
 func (s *Store) WALReclaimFloor() uint64 {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
@@ -1248,8 +1363,8 @@ func (s *Store) WALReclaimFloor() uint64 {
 		if seg.sealed || seg.deleting || seg.deleted {
 			continue
 		}
-		if seg.minWALSeq > 0 && (floor == 0 || seg.minWALSeq < floor) {
-			floor = seg.minWALSeq
+		if seg.unsyncedMinWALSeq > 0 && (floor == 0 || seg.unsyncedMinWALSeq < floor) {
+			floor = seg.unsyncedMinWALSeq
 		}
 	}
 	return floor
@@ -1484,6 +1599,90 @@ func (s *Store) readDiskRange(ctx context.Context, tenantID uint64, segName stri
 	out := make([]byte, length)
 	copy(out, buf[relStart:relStart+length])
 	return out, nil
+}
+
+// NextSegID returns the next segment ID that will be allocated.
+func (s *Store) NextSegID() uint64 {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	return s.nextSegID
+}
+
+// AdvanceNextSegID raises the segment ID allocator monotonically to at least minID.
+func (s *Store) AdvanceNextSegID(minID uint64) {
+	if minID == 0 {
+		return
+	}
+	s.metaMu.Lock()
+	if minID > s.nextSegID {
+		s.nextSegID = minID
+	}
+	s.metaMu.Unlock()
+}
+
+// VerifySegment performs a full-file header, footer, and FullFileCRC32C check
+// on a sealed segment without halting the store on transient cancellation.
+func (s *Store) VerifySegment(segID uint64) error {
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return ErrClosed
+	}
+	if s.installing {
+		s.metaMu.Unlock()
+		return ErrInstallInProgress
+	}
+	seg, ok := s.segments[segID]
+	if !ok || seg.deleting || seg.deleted {
+		s.metaMu.Unlock()
+		return fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
+	}
+	if !seg.sealed {
+		s.metaMu.Unlock()
+		return fmt.Errorf("%w: segment %d", ErrSegmentNotSealed, segID)
+	}
+	segName := seg.name
+	seg.readPins++
+	s.ioWG.Add(1)
+	s.metaMu.Unlock()
+
+	defer s.releaseReadPinEntry(seg)
+	defer s.ioWG.Done()
+
+	fd, err := s.fdCache.acquire(segName)
+	if err != nil {
+		return err
+	}
+	defer s.fdCache.release(fd)
+
+	size, err := fd.file.Size()
+	if err != nil {
+		return err
+	}
+	if size < HeaderSize+FooterSize || size%PageSize != 0 {
+		return fmt.Errorf("%w: invalid sealed file size %d", ErrCorruptSegment, size)
+	}
+
+	var hdrPage [HeaderSize]byte
+	if n, rerr := s.preadAlignedFull(fd.file, hdrPage[:], 0); rerr != nil && !errors.Is(rerr, io.EOF) {
+		return rerr
+	} else if n != HeaderSize {
+		return fmt.Errorf("%w: short header", ErrCorruptSegment)
+	}
+	hdr, err := decodeHeaderPage(hdrPage[:])
+	if err != nil {
+		return err
+	}
+
+	var ftrPage [FooterSize]byte
+	footerOff := size - FooterSize
+	if n, rerr := s.preadAlignedFull(fd.file, ftrPage[:], footerOff); rerr != nil && !errors.Is(rerr, io.EOF) {
+		return rerr
+	} else if n != FooterSize {
+		return fmt.Errorf("%w: short footer", ErrCorruptSegment)
+	}
+	_, err = s.verifySealedFile(fd.file, segID, size, hdr, ftrPage[:])
+	return err
 }
 
 // SegmentInfo returns metadata for segID if it exists and is not deleted.

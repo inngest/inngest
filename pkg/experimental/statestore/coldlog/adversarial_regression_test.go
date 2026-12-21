@@ -813,6 +813,9 @@ func TestRegressionForEachRecordRaceWithCommitAndAbort(t *testing.T) {
 				if st.HaltedErr() != nil {
 					t.Fatalf("iter %d store falsely halted: %v", iter, st.HaltedErr())
 				}
+				if _, err := st.RecycleEligible(); err != nil {
+					t.Fatalf("iter %d RecycleEligible: %v", iter, err)
+				}
 				names, _ := fs.List()
 				for _, n := range names {
 					if n == segmentFileName(info.SegmentID) {
@@ -950,12 +953,12 @@ func TestRegressionUnsealedTornTailWithCFTRAtPageBoundary(t *testing.T) {
 		t.Fatalf("Sync 1: %v", err)
 	}
 
-	// Record 2 starts at offset 4096 + 32 + 500 = 4628.
-	// Its payload starts at 4628 + 32 = 4660.
-	// Put "CFTR" at offset 8192 (payload index 8192 - 4660 = 3532), total payload 5000 bytes
-	// so the flushed file size is 12288 and the last 4 KiB page starts at 8192 with "CFTR".
+	// Sync(1) page-pads record 1 to offset 8192, so record 2 starts at offset 8192
+	// and its payload starts at 8192 + 32 = 8224. Put "CFTR" at offset 12288
+	// (payload index 12288 - 8224 = 4064), total payload 5000 bytes so the synced
+	// file size is 16384 and the last 4 KiB page starts at 12288 with "CFTR".
 	p2 := bytes.Repeat([]byte("2"), 5000)
-	copy(p2[8192-(HeaderSize+int(ref1.Length)+RecordHeaderSize):], []byte("CFTR"))
+	copy(p2[12288-(2*PageSize+RecordHeaderSize):], []byte("CFTR"))
 	ref2, err := st.Append(1, 20, 0, nil, p2)
 	if err != nil {
 		t.Fatalf("Append 2: %v", err)
@@ -970,9 +973,9 @@ func TestRegressionUnsealedTornTailWithCFTRAtPageBoundary(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Corrupt/zero the tail of record 2 past offset 8192+64 (leaving "CFTR" intact at 8192)
+	// Corrupt/zero the tail of record 2 past offset 12288+64 (leaving "CFTR" intact at 12288)
 	// to simulate a torn record 2 spanning footerOff.
-	fs.InjectBitRot(segmentFileName(ref1.SegmentID), 8192+100, 0xFF)
+	fs.InjectBitRot(segmentFileName(ref1.SegmentID), 12288+100, 0xFF)
 
 	st2 := openTestStore(t, fs, nil, 32*PageSize, nil)
 	defer st2.Close()

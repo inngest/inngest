@@ -178,6 +178,11 @@ func (s *Store) ReadPayloadBatch(ctx context.Context, tenantID uint64, refs []co
 		totalAligned += run.alignedLen
 	}
 
+	poolMax := s.coldlog.MaxReadLeaseBytes()
+	if poolMax > 0 && totalAligned > uint64(poolMax) {
+		return s.readPayloadBatchChunked(ctx, tenantID, len(refs), runs, uint64(poolMax))
+	}
+
 	// Reserve all ReadBufferPool credit atomically up front to eliminate single-
 	// caller self-deadlock and multi-caller AB-BA credit deadlock.
 	batchBufLease, err := s.coldlog.AcquireReadBuffer(ctx, tenantID, int(totalAligned))
@@ -223,6 +228,75 @@ func (s *Store) ReadPayloadBatch(ctx context.Context, tenantID uint64, refs []co
 	ok = true
 	return &PayloadBatchLease{
 		lease:    batchBufLease,
+		payloads: payloads,
+	}, nil
+}
+
+// readPayloadBatchChunked reads runs sequentially in bounded chunks that each
+// fit within poolMax, copying verified payloads into owned slices so large
+// multi-run batches succeed without failing with ErrBufferTooLarge.
+func (s *Store) readPayloadBatchChunked(ctx context.Context, tenantID uint64, count int, runs []coalescedRun, poolMax uint64) (*PayloadBatchLease, error) {
+	payloads := make([][]byte, count)
+
+	for i := 0; i < len(runs); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var chunkAligned uint64
+		j := i
+		for j < len(runs) {
+			if j > i && chunkAligned+runs[j].alignedLen > poolMax {
+				break
+			}
+			chunkAligned += runs[j].alignedLen
+			j++
+			if chunkAligned >= poolMax {
+				break
+			}
+		}
+
+		chunkLease, err := s.coldlog.AcquireReadBuffer(ctx, tenantID, int(chunkAligned))
+		if err != nil {
+			return nil, err
+		}
+		chunkErr := func() error {
+			defer chunkLease.Release()
+			chunkBuf := chunkLease.Bytes()
+			var bufOff uint64
+			for k := i; k < j; k++ {
+				run := runs[k]
+				dst := chunkBuf[bufOff : bufOff+run.alignedLen : bufOff+run.alignedLen]
+				bufOff += run.alignedLen
+
+				rawRun, sealed, rerr := s.coldlog.ReadRangeInto(ctx, run.segID, run.startOff, run.endOff-run.startOff, dst)
+				if rerr != nil {
+					return rerr
+				}
+				for _, it := range run.items {
+					relStart := uint64(it.ref.Offset) - run.startOff
+					relEnd := relStart + uint64(it.ref.Length)
+					if relEnd > uint64(len(rawRun)) {
+						return fmt.Errorf("%w: record [%d,%d) out of run bounds %d", coldlog.ErrCorruptRecord, relStart, relEnd, len(rawRun))
+					}
+					recSlice := rawRun[relStart:relEnd:relEnd]
+					_, payload, verr := s.coldlog.VerifyRecordInRange(recSlice, it.ref.SegmentID, it.ref.Offset, it.ref.CRC32C, sealed)
+					if verr != nil {
+						return verr
+					}
+					owned := make([]byte, len(payload))
+					copy(owned, payload)
+					payloads[it.origIdx] = owned[:len(owned):len(owned)]
+				}
+			}
+			return nil
+		}()
+		if chunkErr != nil {
+			return nil, chunkErr
+		}
+		i = j
+	}
+
+	return &PayloadBatchLease{
 		payloads: payloads,
 	}, nil
 }

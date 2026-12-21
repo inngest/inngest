@@ -106,7 +106,9 @@ func VerifyRecordView(raw []byte, segID uint64, offset uint32) (meta, payload []
 	metaView := raw[metaStart:metaEnd:metaEnd]
 	payloadView := raw[metaEnd:hdr.RecordLen:hdr.RecordLen]
 
-	gotRecCRC := crc32.Update(0, crc32cTable, raw[0:28])
+	loc := recordLocationPrefix(segID, offset)
+	gotRecCRC := crc32.Update(0, crc32cTable, loc[:])
+	gotRecCRC = crc32.Update(gotRecCRC, crc32cTable, raw[0:28])
 	gotRecCRC = crc32.Update(gotRecCRC, crc32cTable, raw[RecordHeaderSize:hdr.RecordLen])
 	if gotRecCRC != hdr.RecordCRC32C {
 		return nil, nil, 0, 0, 0, fmt.Errorf("%w: record crc mismatch at seg=%d off=%d (want=%#x got=%#x)",

@@ -36,6 +36,8 @@ const (
 	FormatVersion uint32 = 1
 	// RecordMagic identifies the start of a coldlog record.
 	RecordMagic uint32 = 0x43524543
+	// PadMagic marks an explicit sync-padding tail extending to the next 4 KiB page boundary.
+	PadMagic uint32 = 0x43504144
 
 	// LockFileName is the directory lock name acquired by Open when supported.
 	LockFileName = "coldlog.lock"
@@ -44,8 +46,9 @@ const (
 	segFileSuffix = ".dat"
 	segTempSuffix = ".tmp"
 
-	// maxSegmentDataEnd leaves room for the footer sector while keeping Offset in uint32.
-	maxSegmentDataEnd = uint64(math.MaxUint32) - 2*PageSize
+	// maxSegmentDataEnd leaves room for the footer sector while keeping Offset in uint32
+	// and staying 4 KiB-aligned so page-padded Sync never exceeds maxSegmentDataEnd.
+	maxSegmentDataEnd = (uint64(math.MaxUint32) - 2*PageSize) &^ (PageSize - 1)
 )
 
 var (
@@ -340,7 +343,14 @@ func decodeFooterPage(page []byte) (segmentFooter, error) {
 	}, nil
 }
 
-func encodeRecordInto(dst []byte, walSeq uint64, flags uint32, meta, payload []byte) (payloadCRC uint32) {
+func recordLocationPrefix(segID uint64, offset uint32) [12]byte {
+	var loc [12]byte
+	binary.BigEndian.PutUint64(loc[0:8], segID)
+	binary.BigEndian.PutUint32(loc[8:12], offset)
+	return loc
+}
+
+func encodeRecordInto(dst []byte, segID uint64, offset uint32, walSeq uint64, flags uint32, meta, payload []byte) (payloadCRC uint32) {
 	recLen := uint32(RecordHeaderSize + len(meta) + len(payload))
 	payloadCRC = crc32.Checksum(payload, crc32cTable)
 
@@ -354,7 +364,9 @@ func encodeRecordInto(dst []byte, walSeq uint64, flags uint32, meta, payload []b
 	copy(dst[RecordHeaderSize:RecordHeaderSize+len(meta)], meta)
 	copy(dst[RecordHeaderSize+len(meta):recLen], payload)
 
-	recCRC := crc32.Update(0, crc32cTable, dst[0:28])
+	loc := recordLocationPrefix(segID, offset)
+	recCRC := crc32.Update(0, crc32cTable, loc[:])
+	recCRC = crc32.Update(recCRC, crc32cTable, dst[0:28])
 	recCRC = crc32.Update(recCRC, crc32cTable, dst[RecordHeaderSize:recLen])
 	binary.LittleEndian.PutUint32(dst[28:32], recCRC)
 	return payloadCRC
@@ -391,7 +403,9 @@ func decodeAndVerifyRecord(raw []byte, segID uint64, offset uint32) (Record, err
 	metaBytes := raw[metaStart:metaEnd]
 	payloadBytes := raw[metaEnd:hdr.RecordLen]
 
-	gotRecCRC := crc32.Update(0, crc32cTable, raw[0:28])
+	loc := recordLocationPrefix(segID, offset)
+	gotRecCRC := crc32.Update(0, crc32cTable, loc[:])
+	gotRecCRC = crc32.Update(gotRecCRC, crc32cTable, raw[0:28])
 	gotRecCRC = crc32.Update(gotRecCRC, crc32cTable, raw[RecordHeaderSize:hdr.RecordLen])
 	if gotRecCRC != hdr.RecordCRC32C {
 		return Record{}, fmt.Errorf("%w: record crc mismatch (want=%#x got=%#x)", ErrCorruptRecord, hdr.RecordCRC32C, gotRecCRC)

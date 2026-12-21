@@ -266,22 +266,23 @@ func TestKeyEncodingAndQueueComparerOrder(t *testing.T) {
 
 	var mvBuf [SegmentManifestValL]byte
 	mWant := SegmentManifest{
-		SegmentID:  77,
-		StreamKind: StreamKindHeavyBase + 3,
-		MinWALSeq:  10,
-		MaxWALSeq:  500,
-		LiveCount:  120,
-		DeadCount:  5,
-		LiveBytes:  123456,
-		MinAtMS:    -100,
-		MaxAtMS:    9999,
+		SegmentID:     77,
+		StreamKind:    StreamKindHeavyBase + 3,
+		MinWALSeq:     10,
+		MaxWALSeq:     500,
+		LiveCount:     120,
+		DeadCount:     5,
+		LiveBytes:     123456,
+		MinAtMS:       -100,
+		MaxAtMS:       9999,
+		MinEnqueueSeq: 42,
 	}
 	if mGot, err := DecodeSegmentManifestVal(77, EncodeSegmentManifestVal(&mvBuf, mWant)); err != nil || mGot != mWant {
 		t.Fatalf("SegmentManifest round-trip mismatch: got=%+v err=%v", mGot, err)
 	}
 
 	var smBuf [StoreMetaValLen]byte
-	smWant := StoreMeta{AppliedWALSeq: 100, NextQueueID: 200, DurableDeltaSeq: 300}
+	smWant := StoreMeta{AppliedWALSeq: 100, NextQueueID: 200, DurableDeltaSeq: 300, NextSegID: 400}
 	if smGot, err := DecodeStoreMetaVal(EncodeStoreMetaVal(&smBuf, smWant)); err != nil || smGot != smWant {
 		t.Fatalf("StoreMeta round-trip mismatch: got=%+v err=%v", smGot, err)
 	}
@@ -495,6 +496,9 @@ func TestPendingDeltaBulkSSTAndZeroResurrectionRace(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("PutDirectCold %d: %v", i, err)
 			}
+			if err := hSeg.store.FlushSpillBuffers(ctx); err != nil {
+				t.Fatalf("FlushSpillBuffers %d: %v", i, err)
+			}
 			// Seal segment after each put so distinct segment count reaches 64.
 			if _, _, err := hSeg.clog.Seal(StreamKindImmediate); err != nil {
 				t.Fatalf("Seal: %v", err)
@@ -507,22 +511,28 @@ func TestPendingDeltaBulkSSTAndZeroResurrectionRace(t *testing.T) {
 				st.SchedulingIndexBytesWritten, st.ExactItemIndexBytesWritten)
 		}
 
-		// 2. Due-time span cap trigger.
+		// 2. Due-time span cap trigger respects MinEntriesForDueSpanSST floor.
 		hSpan := newTestHarness(t, true, 64<<10, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
 			c.MaxSegmentsPerSST = 64
 			c.MaxSSTDueSpanMS = 30_000
+			c.MinEntriesForDueSpanSST = 4
+			c.MinBytesForDueSpanSST = 1 << 20
 			c.MaxPendingDeltaAge = time.Hour
 			c.MaxPendingDeltaEntries = 100_000
 		})
 		defer hSpan.close()
 
 		_, _ = hSpan.store.PutDirectCold(ctx, SpillEntry{QueueID: 1, AtMS: 1000, ItemKey: makeTestItemKey(1), EnqueueSeq: 1, WALSeq: 1, Payload: makePayload(1, 64)})
-		if hSpan.store.Stats().SSTIngests != 0 {
-			t.Fatalf("unexpected early SST ingest before span exceeded")
-		}
 		_, _ = hSpan.store.PutDirectCold(ctx, SpillEntry{QueueID: 1, AtMS: 31_000, ItemKey: makeTestItemKey(2), EnqueueSeq: 2, WALSeq: 2, Payload: makePayload(2, 64)})
+		_ = hSpan.store.FlushSpillBuffers(ctx)
+		if hSpan.store.Stats().SSTIngests != 0 {
+			t.Fatalf("unexpected early SST ingest below MinEntriesForDueSpanSST floor")
+		}
+		_, _ = hSpan.store.PutDirectCold(ctx, SpillEntry{QueueID: 1, AtMS: 32_000, ItemKey: makeTestItemKey(3), EnqueueSeq: 3, WALSeq: 3, Payload: makePayload(3, 64)})
+		_, _ = hSpan.store.PutDirectCold(ctx, SpillEntry{QueueID: 1, AtMS: 33_000, ItemKey: makeTestItemKey(4), EnqueueSeq: 4, WALSeq: 4, Payload: makePayload(4, 64)})
+		_ = hSpan.store.FlushSpillBuffers(ctx)
 		if hSpan.store.Stats().SSTIngests == 0 {
-			t.Fatalf("expected due-span trigger to fire SST ingest")
+			t.Fatalf("expected due-span trigger to fire SST ingest once entry floor reached")
 		}
 
 		// 3. Age cap trigger via SimClock.
@@ -535,8 +545,10 @@ func TestPendingDeltaBulkSSTAndZeroResurrectionRace(t *testing.T) {
 		defer hAge.close()
 
 		_, _ = hAge.store.PutDirectCold(ctx, SpillEntry{QueueID: 1, AtMS: 1000, ItemKey: makeTestItemKey(1), EnqueueSeq: 1, WALSeq: 1, Payload: makePayload(1, 64)})
+		_ = hAge.store.FlushSpillBuffers(ctx)
 		hAge.clk.Advance(3 * time.Second)
 		_, _ = hAge.store.PutDirectCold(ctx, SpillEntry{QueueID: 1, AtMS: 1001, ItemKey: makeTestItemKey(2), EnqueueSeq: 2, WALSeq: 2, Payload: makePayload(2, 64)})
+		_ = hAge.store.FlushSpillBuffers(ctx)
 		if hAge.store.Stats().SSTIngests == 0 {
 			t.Fatalf("expected age trigger to fire SST ingest")
 		}
@@ -680,7 +692,7 @@ func TestPendingDeltaBulkSSTAndZeroResurrectionRace(t *testing.T) {
 					sp.deleted = true
 					allMu.Unlock()
 				}
-				// Mid-stream group cancel on group 2 at index 50.
+				// Mid-stream partition-wide group cancel on group 2 at index 50.
 				if idx == 50 {
 					cutoff := sp.enqueueSeq
 					if err := h.store.CancelGroup(ctx, q, cancelGroupID, cutoff); err != nil {
@@ -688,7 +700,7 @@ func TestPendingDeltaBulkSSTAndZeroResurrectionRace(t *testing.T) {
 						return
 					}
 					allMu.Lock()
-					for _, prev := range list[:idx+1] {
+					for _, prev := range allItems {
 						if prev.groupIDHash == cancelGroupID && prev.enqueueSeq <= cutoff {
 							prev.canceled = true
 						}
@@ -923,7 +935,7 @@ func TestWALReclaimFloorAndCrashRecovery(t *testing.T) {
 	}
 	defer func() { _ = recStore.Close() }()
 
-	// Verify StoreMeta & Manifests recovered identically.
+	// Verify StoreMeta & Manifests recovered (with authoritative 0x7B bounds).
 	if gotMeta := recStore.StoreMeta(); gotMeta != wantMeta {
 		t.Fatalf("recovered StoreMeta = %+v, want %+v", gotMeta, wantMeta)
 	}
@@ -932,8 +944,18 @@ func TestWALReclaimFloorAndCrashRecovery(t *testing.T) {
 		t.Fatalf("recovered manifests len=%d, want %d", len(gotManifests), len(wantManifests))
 	}
 	for i := range wantManifests {
-		if gotManifests[i] != wantManifests[i] {
-			t.Fatalf("manifest[%d] = %+v, want %+v", i, gotManifests[i], wantManifests[i])
+		got, want := gotManifests[i], wantManifests[i]
+		if got.SegmentID != want.SegmentID ||
+			got.StreamKind != want.StreamKind ||
+			got.MinWALSeq != want.MinWALSeq ||
+			got.MaxWALSeq != want.MaxWALSeq ||
+			got.LiveCount != want.LiveCount ||
+			got.DeadCount != want.DeadCount ||
+			got.LiveBytes != want.LiveBytes ||
+			got.MaxAtMS != want.MaxAtMS ||
+			got.MinAtMS < want.MinAtMS ||
+			got.MinEnqueueSeq < want.MinEnqueueSeq {
+			t.Fatalf("manifest[%d] = %+v, want compatible with %+v", i, got, want)
 		}
 	}
 
@@ -942,7 +964,7 @@ func TestWALReclaimFloorAndCrashRecovery(t *testing.T) {
 		qID := (i % 2) + 1
 		gHash := (i % 3) + 1
 		key := makeTestItemKey(i)
-		canceled := (qID == 1 && i <= 2) || (qID == 2 && gHash == 2 && i <= 4)
+		canceled := (qID == 1 && i <= 2) || (gHash == 2 && i <= 4)
 
 		it, ok, err := recStore.LookupExactItem(ctx, qID, key, i)
 		if err != nil {
@@ -1004,21 +1026,27 @@ func TestReadPayloadBatchCoalescingCapsAndPanicSafety(t *testing.T) {
 		seq := uint64(i + 1)
 		p := makePayload(seq, pSize)
 		wants[i] = p
-		it, err := h.store.PutDirectCold(ctx, SpillEntry{
+		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID:    1,
 			AtMS:       1000 + int64(i),
 			ItemKey:    makeTestItemKey(seq),
 			EnqueueSeq: seq,
 			WALSeq:     seq,
 			Payload:    p,
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatalf("PutDirectCold %d: %v", i, err)
 		}
-		refs[i] = it.Ref
 	}
 	if err := h.store.FlushAndSync(ctx); err != nil {
 		t.Fatalf("FlushAndSync: %v", err)
+	}
+	for i := 0; i < count; i++ {
+		seq := uint64(i + 1)
+		ref, ok, err := h.store.ResolveExactItem(ctx, 1, makeTestItemKey(seq), seq)
+		if err != nil || !ok {
+			t.Fatalf("ResolveExactItem %d: ok=%v err=%v", i, ok, err)
+		}
+		refs[i] = ref
 	}
 
 	// Request in reversed/shuffled order to verify input order preservation despite coalescing.
@@ -1150,18 +1178,24 @@ func TestRelocateSegmentAndGC(t *testing.T) {
 		}
 		items[i] = it
 	}
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal: %v", err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST: %v", err)
+	}
+	for i, it := range items {
+		resolved, ok, err := h.store.LookupExactItem(ctx, it.QueueID, it.ItemKey, it.EnqueueSeq)
+		if err != nil || !ok {
+			t.Fatalf("LookupExactItem %d: ok=%v err=%v", i, ok, err)
+		}
+		items[i] = resolved
+	}
 	oldSegID := items[0].Ref.SegmentID
 	for i, it := range items {
 		if it.Ref.SegmentID != oldSegID {
 			t.Fatalf("expected all initial items in one segment, item %d in seg %d", i, it.Ref.SegmentID)
 		}
-	}
-
-	if err := h.store.FlushAndSync(ctx); err != nil {
-		t.Fatalf("FlushAndSync: %v", err)
-	}
-	if _, err := h.store.FlushPendingSST(ctx); err != nil {
-		t.Fatalf("FlushPendingSST: %v", err)
 	}
 
 	// Mark some items deleted via DeleteItem, some via CancelGroup, and some via BulkCancel.
@@ -1222,10 +1256,13 @@ func TestRelocateSegmentAndGC(t *testing.T) {
 		t.Fatalf("expected pinned old segment %d to remain live & EligibleGC, got exists=%v info=%+v", oldSegID, exists, info)
 	}
 
-	// Release ReadPin -> old segment is immediately physically recycled.
+	// Release ReadPin -> segment stays alive off-path until RecycleEligible runs.
 	pin.Release()
+	if _, err := h.clog.RecycleEligible(); err != nil {
+		t.Fatalf("RecycleEligible after unpin: %v", err)
+	}
 	if _, exists := h.clog.SegmentInfo(oldSegID); exists {
-		t.Fatalf("expected old segment %d to be physically recycled after unpin", oldSegID)
+		t.Fatalf("expected old segment %d to be physically recycled after unpin+RecycleEligible", oldSegID)
 	}
 	if _, hasOldManifest := h.store.SegmentManifest(oldSegID); hasOldManifest {
 		t.Fatalf("expected old segment manifest %d to be removed", oldSegID)
@@ -1311,28 +1348,39 @@ func TestRegressionReadPayloadBatchMultiRunNoDeadlock(t *testing.T) {
 	// Write records across 6 distinct sealed segments (each run >= 4 KiB aligned).
 	var refs []coldlog.PayloadRef
 	for i := uint64(1); i <= 6; i++ {
-		it, err := h.store.PutDirectCold(ctx, SpillEntry{
+		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID:    1,
 			AtMS:       1000 + int64(i),
 			ItemKey:    makeTestItemKey(i),
 			EnqueueSeq: i,
 			WALSeq:     i,
 			Payload:    makePayload(i, 512),
-		})
-		if err != nil {
+		}); err != nil {
 			t.Fatalf("PutDirectCold %d: %v", i, err)
 		}
-		if _, _, err := h.clog.Seal(StreamKindImmediate); err != nil {
-			t.Fatalf("Seal %d: %v", i, err)
+		if err := h.store.FlushAndSeal(ctx); err != nil {
+			t.Fatalf("FlushAndSeal %d: %v", i, err)
 		}
-		refs = append(refs, it.Ref)
+		ref, ok, err := h.store.ResolveExactItem(ctx, 1, makeTestItemKey(i), i)
+		if err != nil || !ok {
+			t.Fatalf("ResolveExactItem %d: ok=%v err=%v", i, ok, err)
+		}
+		refs = append(refs, ref)
 	}
 
-	// Single batch requiring 6 * 4 KiB = 24 KiB > MaxTenantBytes (16 KiB) must fail
-	// fast with ErrBufferTooLarge instead of deadlocking.
-	if _, err := h.store.ReadPayloadBatch(ctx, 1, refs); !errors.Is(err, coldlog.ErrBufferTooLarge) {
-		t.Fatalf("expected ErrBufferTooLarge for oversized multi-run batch, got %v", err)
+	// Single batch requiring 6 * 4 KiB = 24 KiB > MaxTenantBytes (16 KiB) succeeds
+	// via bounded sequential chunking without deadlock or credit leaks.
+	bigLease, err := h.store.ReadPayloadBatch(ctx, 1, refs)
+	if err != nil {
+		t.Fatalf("ReadPayloadBatch oversized multi-run batch failed: %v", err)
 	}
+	for i := 0; i < len(refs); i++ {
+		if !bytes.Equal(bigLease.Payload(i), makePayload(uint64(i+1), 512)) {
+			bigLease.Release()
+			t.Fatalf("chunked payload mismatch at %d", i)
+		}
+	}
+	bigLease.Release()
 	if h.readPool.InUseBytes() != 0 {
 		t.Fatalf("ReadBufferPool leaked %d bytes", h.readPool.InUseBytes())
 	}
@@ -1415,25 +1463,28 @@ func TestRegressionDeleteOrderOwnershipAndRelocateRace(t *testing.T) {
 	// P1-2: Two items sharing (QueueID, AtMS, ItemKey) with seq=10 and seq=20.
 	// Deleting seq=10 must not wipe seq=20 from ScanDueOrder (0x79).
 	dupKey := makeTestItemKey(7002)
-	it1, err := h.store.PutDirectCold(ctx, SpillEntry{
+	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: 2, AtMS: 3000, ItemKey: dupKey, EnqueueSeq: 10, WALSeq: 10, Payload: makePayload(10, 256),
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("PutDirectCold seq=10: %v", err)
 	}
-	if err := h.store.FlushAndSync(ctx); err != nil {
-		t.Fatalf("FlushAndSync 1: %v", err)
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal 1: %v", err)
 	}
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST 1: %v", err)
+	}
+	it1, ok1, err := h.store.LookupExactItem(ctx, 2, dupKey, 10)
+	if err != nil || !ok1 {
+		t.Fatalf("LookupExactItem seq=10: ok=%v err=%v", ok1, err)
 	}
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: 2, AtMS: 3000, ItemKey: dupKey, EnqueueSeq: 20, WALSeq: 20, Payload: makePayload(20, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold seq=20: %v", err)
 	}
-	if err := h.store.FlushAndSync(ctx); err != nil {
-		t.Fatalf("FlushAndSync 2: %v", err)
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal 2: %v", err)
 	}
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST 2: %v", err)
@@ -1469,13 +1520,17 @@ func TestRegressionDeleteOrderOwnershipAndRelocateRace(t *testing.T) {
 		}
 		items = append(items, it)
 	}
-	if err := h.store.FlushAndSync(ctx); err != nil {
-		t.Fatalf("FlushAndSync race: %v", err)
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal race: %v", err)
 	}
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST race: %v", err)
 	}
-	segToReloc := items[0].Ref.SegmentID
+	resolvedRace, okRace, err := h.store.LookupExactItem(ctx, items[0].QueueID, items[0].ItemKey, items[0].EnqueueSeq)
+	if err != nil || !okRace {
+		t.Fatalf("LookupExactItem race: ok=%v err=%v", okRace, err)
+	}
+	segToReloc := resolvedRace.Ref.SegmentID
 
 	var delWG sync.WaitGroup
 	delWG.Add(1)
@@ -1605,13 +1660,17 @@ func TestRegressionP01AndP12RelocateAndDeleteOrderRace(t *testing.T) {
 		}
 		oldItems[i] = it
 	}
-	if err := h.store.FlushAndSync(ctx); err != nil {
-		t.Fatalf("FlushAndSync: %v", err)
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal: %v", err)
 	}
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST: %v", err)
 	}
-	oldSegID := oldItems[0].Ref.SegmentID
+	resolvedOld0, okOld0, err := h.store.LookupExactItem(ctx, oldItems[0].QueueID, oldItems[0].ItemKey, oldItems[0].EnqueueSeq)
+	if err != nil || !okOld0 {
+		t.Fatalf("LookupExactItem old0: ok=%v err=%v", okOld0, err)
+	}
+	oldSegID := resolvedOld0.Ref.SegmentID
 
 	// Concurrently:
 	// - Even indices [0, 2, ...]: replaced by newer EnqueueSeq (+1000) + FlushPendingSST,
@@ -1793,26 +1852,31 @@ func TestRegressionP03ConcurrentRelocateAndOrphanReconcile(t *testing.T) {
 	var segIDs []uint64
 	var seq uint64
 	for s := 0; s < 2; s++ {
+		var firstSeq uint64
 		for i := 0; i < 6; i++ {
 			seq++
-			it, err := h.store.PutDirectCold(ctx, SpillEntry{
+			if i == 0 {
+				firstSeq = seq
+			}
+			if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 				QueueID:    1,
 				AtMS:       1000 + int64(seq),
 				ItemKey:    makeTestItemKey(seq),
 				EnqueueSeq: seq,
 				WALSeq:     seq,
 				Payload:    makePayload(seq, 512),
-			})
-			if err != nil {
+			}); err != nil {
 				t.Fatalf("PutDirectCold: %v", err)
 			}
-			if i == 0 {
-				segIDs = append(segIDs, it.Ref.SegmentID)
-			}
 		}
-		if err := h.store.FlushAndSync(ctx); err != nil {
-			t.Fatalf("FlushAndSync %d: %v", s, err)
+		if err := h.store.FlushAndSeal(ctx); err != nil {
+			t.Fatalf("FlushAndSeal %d: %v", s, err)
 		}
+		it, ok, err := h.store.LookupExactItem(ctx, 1, makeTestItemKey(firstSeq), firstSeq)
+		if err != nil || !ok {
+			t.Fatalf("LookupExactItem seg %d: ok=%v err=%v", s, ok, err)
+		}
+		segIDs = append(segIDs, it.Ref.SegmentID)
 	}
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST: %v", err)
@@ -2114,13 +2178,19 @@ func TestRegressionP13CloseDrainsInFlightOps(t *testing.T) {
 		}
 		segID = it.Ref.SegmentID
 	}
-	if err := h.store.FlushAndSync(ctx); err != nil {
+	if err := h.store.FlushAndSeal(ctx); err != nil {
 		h.close()
-		t.Fatalf("FlushAndSync: %v", err)
+		t.Fatalf("FlushAndSeal: %v", err)
 	}
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		h.close()
 		t.Fatalf("FlushPendingSST: %v", err)
+	}
+	if resolved, ok, err := h.store.LookupExactItem(ctx, 1, makeTestItemKey(1), 1); err != nil || !ok {
+		h.close()
+		t.Fatalf("LookupExactItem segID: ok=%v err=%v", ok, err)
+	} else {
+		segID = resolved.Ref.SegmentID
 	}
 	// Add a second batch so FlushPendingSST has work to do concurrently with Close.
 	for i := uint64(17); i <= 32; i++ {
@@ -2317,11 +2387,16 @@ func TestRegression2P01AbortRelocatePreservesSharedDstSegment(t *testing.T) {
 		}
 		oldSegID = it.Ref.SegmentID
 	}
-	if err := h.store.FlushAndSync(ctx); err != nil {
-		t.Fatalf("FlushAndSync: %v", err)
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal: %v", err)
 	}
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST: %v", err)
+	}
+	if resolved, ok, err := h.store.LookupExactItem(ctx, 1, makeTestItemKey(1), 1); err != nil || !ok {
+		t.Fatalf("LookupExactItem oldSegID: ok=%v err=%v", ok, err)
+	} else {
+		oldSegID = resolved.Ref.SegmentID
 	}
 
 	// Run RelocateSegment with a short-lived context that aborts mid-relocation,
@@ -2344,7 +2419,7 @@ func TestRegression2P01AbortRelocatePreservesSharedDstSegment(t *testing.T) {
 			liveItems = append(liveItems, it)
 			liveMu.Unlock()
 			if i%5 == 0 {
-				_ = h.store.FlushAndSync(ctx)
+				_ = h.store.FlushAndSeal(ctx)
 			}
 		}
 	}()
@@ -2373,10 +2448,14 @@ func TestRegression2P01AbortRelocatePreservesSharedDstSegment(t *testing.T) {
 
 	// Every live item written concurrently must still have its segment intact and readable.
 	for _, it := range liveItems {
-		if _, exists := h.clog.SegmentInfo(it.Ref.SegmentID); !exists {
-			t.Fatalf("live item seq=%d segment %d was wrongly recycled by aborted RelocateSegment", it.EnqueueSeq, it.Ref.SegmentID)
+		resolved, ok, err := h.store.LookupExactItem(ctx, it.QueueID, it.ItemKey, it.EnqueueSeq)
+		if err != nil || !ok {
+			t.Fatalf("LookupExactItem live seq=%d: ok=%v err=%v", it.EnqueueSeq, ok, err)
 		}
-		lease, err := h.store.ReadPayloadBatch(ctx, 2, []coldlog.PayloadRef{it.Ref})
+		if _, exists := h.clog.SegmentInfo(resolved.Ref.SegmentID); !exists {
+			t.Fatalf("live item seq=%d segment %d was wrongly recycled by aborted RelocateSegment", it.EnqueueSeq, resolved.Ref.SegmentID)
+		}
+		lease, err := h.store.ReadPayloadBatch(ctx, 2, []coldlog.PayloadRef{resolved.Ref})
 		if err != nil {
 			t.Fatalf("ReadPayloadBatch live seq=%d: %v", it.EnqueueSeq, err)
 		}
@@ -2494,8 +2573,8 @@ func TestRegression2P11RepairConflictedEligAndRelocateNoDoubleDecrement(t *testi
 	}); err != nil {
 		t.Fatalf("PutDirectCold 2: %v", err)
 	}
-	if err := h.store.FlushAndSync(ctx); err != nil {
-		t.Fatalf("FlushAndSync: %v", err)
+	if err := h.store.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal: %v", err)
 	}
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST: %v", err)
@@ -2513,7 +2592,16 @@ func TestRegression2P11RepairConflictedEligAndRelocateNoDoubleDecrement(t *testi
 	}
 
 	// Now RelocateSegment removes item 1's physical 0x79 key and decrements 0x7A by 1.
-	if _, err := h.store.RelocateSegment(ctx, it1.Ref.SegmentID); err != nil {
+	resolved1, ok1, err := h.store.LookupExactItem(ctx, qID, makeTestItemKey(1), 1)
+	if err != nil || !ok1 {
+		// Item 1 is group-canceled so look up live sibling item 2 in the same segment.
+		resolved1, ok1, err = h.store.LookupExactItem(ctx, qID, makeTestItemKey(2), 2)
+		if err != nil || !ok1 {
+			t.Fatalf("LookupExactItem sibling 2: ok=%v err=%v", ok1, err)
+		}
+	}
+	_ = it1
+	if _, err := h.store.RelocateSegment(ctx, resolved1.Ref.SegmentID); err != nil {
 		t.Fatalf("RelocateSegment: %v", err)
 	}
 
