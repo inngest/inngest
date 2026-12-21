@@ -123,7 +123,14 @@ func EncodeBatchOps(ops []WALOp) ([]byte, error) {
 	if len(ops) > math.MaxUint32 {
 		return nil, fmt.Errorf("%w: too many ops", ErrCorruptOp)
 	}
-	var out []byte
+	estimate := 5
+	for i := range ops {
+		estimate += estimateWALOpSize(&ops[i])
+		for j := range ops[i].Items {
+			estimate += estimateWALOpSize(&ops[i].Items[j])
+		}
+	}
+	out := make([]byte, 0, estimate)
 	out = append(out, walBatchVersion)
 	out = binary.BigEndian.AppendUint32(out, uint32(len(ops)))
 	for i := range ops {
@@ -138,6 +145,25 @@ func EncodeBatchOps(ops []WALOp) ([]byte, error) {
 
 // DecodeBatchOps decodes a binary WALOp batch produced by EncodeBatchOps.
 func DecodeBatchOps(raw []byte) ([]WALOp, error) {
+	return decodeBatchOps(raw, false)
+}
+
+// ValidateEnvelopeOps checks the full WAL encoding during follower admission.
+// the follower keeps the envelope for apply, so it needs no copy of the items here.
+func ValidateEnvelopeOps(env partition.MutationEnvelope) error {
+	if err := env.Validate(); err != nil {
+		return err
+	}
+	if _, err := decodeBatchOps(env.Payload, true); err != nil {
+		return err
+	}
+	if n := binary.BigEndian.Uint32(env.Payload[1:5]); n != env.BatchCount {
+		return fmt.Errorf("%w: batch count %d != decoded ops %d", ErrCorruptOp, env.BatchCount, n)
+	}
+	return nil
+}
+
+func decodeBatchOps(raw []byte, validateOnly bool) ([]WALOp, error) {
 	if len(raw) < 5 {
 		return nil, fmt.Errorf("%w: truncated batch header", ErrCorruptOp)
 	}
@@ -149,13 +175,18 @@ func DecodeBatchOps(raw []byte) ([]WALOp, error) {
 		return nil, fmt.Errorf("%w: zero op count", ErrCorruptOp)
 	}
 	off := 5
-	ops := make([]WALOp, 0, min(int(count), 64))
+	var ops []WALOp
+	if !validateOnly {
+		ops = make([]WALOp, 0, min(int(count), 64))
+	}
 	for i := uint32(0); i < count; i++ {
-		op, nextOff, err := decodeWALOp(raw, off, 0)
+		op, nextOff, err := decodeWALOp(raw, off, 0, validateOnly)
 		if err != nil {
 			return nil, err
 		}
-		ops = append(ops, op)
+		if !validateOnly {
+			ops = append(ops, op)
+		}
 		off = nextOff
 	}
 	if off != len(raw) {
@@ -188,17 +219,33 @@ func EncodeEnvelope(
 	return env, nil
 }
 
-// ForEachStagedEnqueueItem invokes fn for every newly enqueued ItemKey/GroupID
-// contained in an encoded MutationEnvelope (OpEnqueue, OpEnqueueBatch, or
-// OpCommitLease child items), returning immediately with zero decode overhead
-// for all other op kinds.
+// ForEachStagedEnqueueItem includes child items so duplicate checks
+// can find their keys before apply.
 func ForEachStagedEnqueueItem(env partition.MutationEnvelope, fn func(itemKey queue.ItemKey, groupID [16]byte)) {
+	ForEachStagedEnqueue(env, func(op *WALOp) { fn(op.ItemKey, op.GroupID) })
+}
+
+// ForEachStagedEnqueue includes child enqueues.  the next claim needs
+// to know if one of these records changes the pointer to sequential.
+func ForEachStagedEnqueue(env partition.MutationEnvelope, fn func(*WALOp)) {
 	if len(env.Payload) < 6 || env.Payload[0] != walBatchVersion {
 		return
 	}
-	firstKind := OpKind(env.Payload[5])
-	if firstKind != OpEnqueue && firstKind != OpEnqueueBatch && firstKind != OpCommitLease {
-		return
+	// a mixed batch can start with a lease.  skip its body so a
+	// later enqueue still protects the pointer until apply.
+	for raw := env.Payload[5:]; ; {
+		if len(raw) < 5 {
+			return
+		}
+		kind := OpKind(raw[0])
+		if kind == OpEnqueue || kind == OpEnqueueBatch || kind == OpCommitLease {
+			break
+		}
+		n := binary.BigEndian.Uint32(raw[1:5])
+		if uint64(n) > uint64(len(raw)-5) {
+			return
+		}
+		raw = raw[5+int(n):]
 	}
 	ops, err := DecodeEnvelopeOps(env)
 	if err != nil {
@@ -207,10 +254,10 @@ func ForEachStagedEnqueueItem(env partition.MutationEnvelope, fn func(itemKey qu
 	for i := range ops {
 		switch ops[i].Kind {
 		case OpEnqueue:
-			fn(ops[i].ItemKey, ops[i].GroupID)
+			fn(&ops[i])
 		case OpEnqueueBatch, OpCommitLease:
 			for j := range ops[i].Items {
-				fn(ops[i].Items[j].ItemKey, ops[i].Items[j].GroupID)
+				fn(&ops[i].Items[j])
 			}
 		}
 	}
@@ -289,11 +336,25 @@ const (
 		extBitHasPriorityHint
 )
 
+func estimateWALOpSize(op *WALOp) int {
+	// reserve space for the fixed fields and the usual extensions.
+	// append handles larger extensions without changing the wire format.
+	n := 176 + queue.PointerKeyWireLen + len(op.ItemID) + len(op.ConstraintKeys) + len(op.Payload) + len(op.ClientID)
+	if op.HasNewPointer {
+		n += queue.PointerKeyWireLen
+	}
+	if op.HasToken {
+		n += queue.LogicalLeaseTokenWireSize
+	}
+	return n
+}
+
 func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
 	if op.Kind < OpEnqueue || op.Kind > OpReleaseSingleton {
 		return nil, fmt.Errorf("%w: unknown op kind %d", ErrCorruptOp, op.Kind)
 	}
-	var body []byte
+	start := len(dst)
+	body := append(dst, byte(op.Kind), 0, 0, 0, 0)
 	var bits uint16
 	if op.HasNewPointer {
 		bits |= opBitHasNewPointer
@@ -436,13 +497,11 @@ func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
 		}
 	}
 
-	dst = append(dst, byte(op.Kind))
-	dst = binary.BigEndian.AppendUint32(dst, uint32(len(body)))
-	dst = append(dst, body...)
-	return dst, nil
+	binary.BigEndian.PutUint32(body[start+1:start+5], uint32(len(body)-start-5))
+	return body, nil
 }
 
-func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
+func decodeWALOp(raw []byte, off int, depth int, validateOnly bool) (WALOp, int, error) {
 	if depth > 1 {
 		return WALOp{}, 0, fmt.Errorf("%w: nested op depth exceeded", ErrCorruptOp)
 	}
@@ -460,7 +519,7 @@ func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
 	}
 	end := start + int(bodyLenU)
 
-	b := raw[start:end]
+	b := raw[start:end:end]
 	pos := 0
 	readU16 := func() (uint16, error) {
 		if pos+2 > len(b) {
@@ -497,7 +556,8 @@ func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
 		if maxLen > 0 && int64(n) > int64(maxLen) {
 			return nil, fmt.Errorf("%w: bytes len=%d exceeds max %d", ErrCorruptOp, n, maxLen)
 		}
-		if n == 0 {
+		if n == 0 || validateOnly {
+			pos += int(n)
 			return nil, nil
 		}
 		cp := make([]byte, n)
@@ -708,16 +768,20 @@ func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
 	}
 	var children []WALOp
 	if childCount > 0 {
-		children = make([]WALOp, 0, min(int(childCount), 64))
+		if !validateOnly {
+			children = make([]WALOp, 0, min(int(childCount), 64))
+		}
 		for i := uint32(0); i < childCount; i++ {
-			ch, nextPos, cerr := decodeWALOp(b, pos, depth+1)
+			ch, nextPos, cerr := decodeWALOp(b, pos, depth+1, validateOnly)
 			if cerr != nil {
 				return WALOp{}, 0, cerr
 			}
 			if ch.Kind != OpEnqueue {
 				return WALOp{}, 0, fmt.Errorf("%w: invalid child op kind %d", ErrCorruptOp, ch.Kind)
 			}
-			children = append(children, ch)
+			if !validateOnly {
+				children = append(children, ch)
+			}
 			pos = nextPos
 		}
 	}
@@ -725,6 +789,9 @@ func decodeWALOp(raw []byte, off int, depth int) (WALOp, int, error) {
 		return WALOp{}, 0, fmt.Errorf("%w: trailing %d bytes in op", ErrCorruptOp, len(b)-pos)
 	}
 
+	if validateOnly {
+		return WALOp{Kind: kind}, end, nil
+	}
 	op := WALOp{
 		Kind:                kind,
 		NowMS:               int64(nowU),
@@ -867,4 +934,11 @@ func decodeItemBody(raw []byte) (itemBody, error) {
 		ConstraintKeys:      ck,
 		Payload:             payload,
 	}, nil
+}
+
+// IsSingleEnqueueEnvelope checks the header for grouping consecutive enqueues.
+// apply still validates the complete record before it advances the partition.
+func IsSingleEnqueueEnvelope(env partition.MutationEnvelope) bool {
+	return env.BatchCount == 1 && len(env.Payload) >= 6 && env.Payload[0] == walBatchVersion &&
+		binary.BigEndian.Uint32(env.Payload[1:5]) == 1 && OpKind(env.Payload[5]) == OpEnqueue
 }

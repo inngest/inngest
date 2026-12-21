@@ -1127,6 +1127,11 @@ func (r *Runtime) persistCommit(lsn uint64, wakeApplier bool) error {
 	persisted := target
 	if r.wal != nil {
 		r.recordDurableCommitInWAL()
+		if r.externalCommitPersist {
+			// a batch on the same WAL can save this commit point.
+			// wait for its sync to avoid a second sync of wal.ckpt.
+			r.wal.WaitForCommitBatch(r.shardID, target)
+		}
 		if err := r.wal.PersistCommittedLSN(r.shardID, target); err != nil {
 			r.stageMu.RUnlock()
 			if Classify(err) == ClassFatalStorage {

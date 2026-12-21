@@ -744,3 +744,39 @@ func BenchmarkColdClaimCanceledRatios(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkColdAckLeaseBatch32(b *testing.B) {
+	ctx := context.Background()
+	ptr := coldBenchPtr(1, 32)
+	b.ReportAllocs()
+	b.StopTimer()
+	for done := 0; done < b.N; {
+		env := newColdBenchV2(b, 2032)
+		env.populateCold(b, ctx, ptr, 2048, 0, false)
+		for range min(64, b.N-done) {
+			cl, err := env.part.ClaimBatch(ctx, queuev2.ClaimBatchReq{
+				Pointer: ptr, MaxItems: 32, LeaseTTLMS: 60_000, ClientID: "v2-drain",
+			})
+			if err != nil || len(cl.Items) != 32 {
+				b.Fatalf("claim returned %d items, err %v", len(cl.Items), err)
+			}
+			var req [32]queue.AckLeaseReq
+			for i, it := range cl.Items {
+				req[i] = queue.AckLeaseReq{ItemIDHash: it.ItemKey, LeaseToken: it.Token.Token}
+			}
+			b.StartTimer()
+			res, err := env.part.AckLeaseBatch(ctx, queue.AckLeaseBatchReq{Items: req[:]})
+			b.StopTimer()
+			if err != nil || len(res.Results) != len(req) {
+				b.Fatalf("ack returned %d results, err %v", len(res.Results), err)
+			}
+			for _, r := range res.Results {
+				if r.Err != nil {
+					b.Fatal(r.Err)
+				}
+			}
+			done++
+		}
+		env.close()
+	}
+}

@@ -190,7 +190,7 @@ func (s *Store) ReadSegmentChunkContext(ctx context.Context, segID uint64, offse
 		}
 	}
 
-	data, err := s.readDiskRange(ctx, 0, segName, offset, int(toRead), true, gen)
+	data, err := s.readDiskRange(ctx, s.cfg.TransferReads, 0, segName, offset, int(toRead), true, gen)
 	if err != nil {
 		if !isNonFatalReadErr(err) {
 			s.latchHalt(err)

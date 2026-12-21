@@ -36,7 +36,7 @@ const (
 	// the primary already changed the hot slab, so Finish need not wait for the
 	// background applier.  followers apply only committed records (A <= C).
 	//
-	// Deprecated: to be retired in Phase 7 when Run migrates to a committed
+	// Deprecated: to be retired in Phase 6 when Run migrates to a committed
 	// overlay; retained for record/engine until then.
 	VisibilityPrimaryPreCommit
 )

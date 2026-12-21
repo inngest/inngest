@@ -607,11 +607,11 @@ func (g *QueueGroup) DeliverOutbox(
 		for _, qop := range queueOps {
 			if qop.Kind == queuev2.OpEnqueue {
 				part.recordStagedItemKey(qop.ItemKey, qop.GroupID, st.ID.LSN, st.ResetGen, false)
-				part.recordStagedPointerLSN(qop.Pointer, st.ID.LSN)
+				part.recordStagedPointerLSN(qop.Pointer, st.ID.LSN, qop.Sequential)
 			} else if qop.Kind == queuev2.OpEnqueueBatch {
 				for _, ch := range qop.Items {
 					part.recordStagedItemKey(ch.ItemKey, ch.GroupID, st.ID.LSN, st.ResetGen, false)
-					part.recordStagedPointerLSN(ch.Pointer, st.ID.LSN)
+					part.recordStagedPointerLSN(ch.Pointer, st.ID.LSN, ch.Sequential)
 				}
 			}
 		}

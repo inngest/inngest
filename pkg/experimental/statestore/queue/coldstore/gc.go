@@ -3,6 +3,7 @@ package coldstore
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 const (
 	// DefaultGCRelocateLiveRatio is the live-byte ratio below which a sealed
 	// segment with dead items becomes eligible for online compaction relocation.
-	DefaultGCRelocateLiveRatio float64 = 0.50
+	DefaultGCRelocateLiveRatio float64 = 0.25
 	// DefaultGCMaxRelocateSegments bounds how many sealed segments are relocated per GC tick.
 	DefaultGCMaxRelocateSegments int = 2
 	// DefaultGCMaxRelocateBytes bounds total live bytes relocated per GC tick.
@@ -25,6 +26,7 @@ const (
 // MaintenanceGCConfig configures one online garbage-collection and compaction tick.
 type MaintenanceGCConfig struct {
 	RelocateLiveRatio     float64
+	RelocateIdleAge       time.Duration
 	MaxRelocateSegments   int
 	MaxRelocateBytes      int64
 	SealIdleAge           time.Duration
@@ -70,11 +72,19 @@ type ColdDiskStats struct {
 	LiveRatio         float64
 }
 
+type sparseSample struct {
+	liveCount uint32
+	since     time.Duration
+	firstSeen time.Duration
+}
+
 type relocCandidate struct {
-	segID     uint64
-	liveBytes uint64
-	fileSize  uint64
-	liveRatio float64
+	observedCount uint32
+	checkDrain    bool
+	segID         uint64
+	liveBytes     uint64
+	fileSize      uint64
+	liveRatio     float64
 }
 
 // RunMaintenanceGC runs one online maintenance GC tick:
@@ -323,6 +333,8 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 	}
 	hasCancels := len(s.groupCancels) > 0 || len(s.bulkCancels) > 0
 	curMaxCancel := s.maxCancelSeq
+	now := s.clock.MonoNow()
+	var samples map[uint64]sparseSample
 	for _, seg := range segs {
 		if !seg.Sealed || seg.EligibleGC || seg.RelocPins > 0 || seg.FileSize == 0 {
 			continue
@@ -342,8 +354,35 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		ratio := float64(m.LiveBytes) / float64(seg.FileSize)
 		sparse := m.DeadCount > 0 && ratio < cfg.RelocateLiveRatio
 		cancelCovered := hasCancels && m.MinEnqueueSeq > 0 && curMaxCancel >= m.MinEnqueueSeq && s.sweptCancelSeq[seg.SegmentID] < curMaxCancel
+		// A draining segment can reach zero without a copy, but bound the total
+		// wait so trickle drains and nearly empty segments still compact.
+		checkDrain := sparse && !cancelCovered && cfg.RelocateIdleAge > 0 && m.LiveCount > 0
+		if checkDrain {
+			prev, seen := s.sparseSegments[seg.SegmentID]
+			if !seen {
+				prev = sparseSample{liveCount: m.LiveCount, since: now, firstSeen: now}
+			} else if prev.liveCount != m.LiveCount {
+				prev.liveCount = m.LiveCount
+				prev.since = now
+			}
+			if samples == nil {
+				samples = make(map[uint64]sparseSample)
+			}
+			samples[seg.SegmentID] = prev
+			maxWait := cfg.RelocateIdleAge * 6
+			if maxWait/6 != cfg.RelocateIdleAge {
+				maxWait = math.MaxInt64
+			}
+			if now-prev.since < cfg.RelocateIdleAge && now-prev.firstSeen < maxWait && ratio >= 0.05 {
+				continue
+			}
+			if now-prev.firstSeen >= maxWait || ratio < 0.05 {
+				checkDrain = false
+			}
+		}
 		if sparse || cancelCovered {
 			candidates = append(candidates, relocCandidate{
+				checkDrain: checkDrain, observedCount: m.LiveCount,
 				segID:     seg.SegmentID,
 				liveBytes: m.LiveBytes,
 				fileSize:  seg.FileSize,
@@ -351,6 +390,7 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 			})
 		}
 	}
+	s.sparseSegments = samples
 	s.metaMu.Unlock()
 
 	slices.SortFunc(candidates, func(a, b relocCandidate) int {
@@ -383,6 +423,12 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 			continue
 		}
 
+		if cand.checkDrain {
+			m, ok := s.SegmentManifest(cand.segID)
+			if !ok || m.LiveCount != cand.observedCount {
+				continue
+			}
+		}
 		_, err := s.RelocateSegment(ctx, cand.segID)
 		if err != nil {
 			if errors.Is(err, coldlog.ErrSegmentNotFound) ||

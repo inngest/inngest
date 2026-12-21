@@ -442,7 +442,7 @@ func (h *RelocateHandle) readAndDecodeChunk(ctx context.Context, tenantID uint64
 		}
 		defer h.store.fdCache.release(fd)
 
-		n, rerr := h.store.preadAlignedFull(fd.file, buf, int64(fileOff))
+		n, rerr := h.store.preadCounted(fd.file, buf, int64(fileOff), h.store.cfg.RelocationReads)
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
 			return 0, h.store.latchHalt(rerr)
 		}

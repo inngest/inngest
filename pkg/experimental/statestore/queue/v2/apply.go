@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
@@ -88,7 +89,7 @@ func (p *Partition) StageEnvelope(env partition.MutationEnvelope) error {
 	if env.FirstSeq <= p.stagedSeq {
 		return partition.ErrNonMonotonicSeq
 	}
-	p.stagedSeq = lastSeq
+	p.setStagedSeqLocked(lastSeq)
 	p.seq.AdvanceFloor(lastSeq)
 	p.pendingQueue = append(p.pendingQueue, &queuedEnvelope{
 		env:     env,
@@ -133,7 +134,7 @@ func (p *Partition) TruncateUncommitted() {
 	}
 	p.pendingQueue = keep
 	if p.stagedSeq > p.committedSeq {
-		p.stagedSeq = p.committedSeq
+		p.setStagedSeqLocked(p.committedSeq)
 	}
 	floor := p.committedSeq
 	if p.appliedSeq > floor {
@@ -170,7 +171,7 @@ func (p *Partition) AdvanceSeqFloor(seq partition.PartitionSeq) {
 	p.commitMu.Lock()
 	p.seq.AdvanceFloor(seq)
 	if seq > p.stagedSeq {
-		p.stagedSeq = seq
+		p.setStagedSeqLocked(seq)
 	}
 	p.commitMu.Unlock()
 }
@@ -204,7 +205,7 @@ func (p *Partition) PrevalidateEnqueue(ctx context.Context, req queue.EnqueueReq
 	if p.Role() != RolePrimary {
 		return EnqueueResp{}, ErrNotPrimary
 	}
-	rejectOut, err := p.prevalidatePrimaryOpsLocked(ctx, []WALOp{op})
+	rejectOut, err := p.prevalidatePrimaryOpsLocked(ctx, []WALOp{op}, nil)
 	if err != nil {
 		return EnqueueResp{}, err
 	}
@@ -363,13 +364,64 @@ func hasMutateItemByID(ops []WALOp) bool {
 // OnEnvelope strictly off all lockrank mutexes in strict FirstSeq order (when
 // configured), and applies committed envelopes contiguously.
 func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOutcome, error) {
+	return p.submitPrimaryOpsWithSelection(ctx, ops, nil)
+}
+
+type claimSelection struct {
+	readGen           uint64
+	qid               uint64
+	sequential        bool
+	pendingSequential bool
+}
+
+func sequentialEnqueuePointers(ops []WALOp) []queue.PointerKey {
+	var pointers []queue.PointerKey
+	for i := range ops {
+		op := &ops[i]
+		if op.Kind == OpEnqueue && op.Sequential && !slices.Contains(pointers, op.Pointer) {
+			pointers = append(pointers, op.Pointer)
+		}
+		for j := range op.Items {
+			if op.Items[j].Sequential && !slices.Contains(pointers, op.Items[j].Pointer) {
+				pointers = append(pointers, op.Items[j].Pointer)
+			}
+		}
+	}
+	return pointers
+}
+
+func (p *Partition) hasPendingSequentialEnqueueLocked(ptr queue.PointerKey) bool {
+	for _, prev := range p.pendingQueue {
+		if prev.aborted || prev.applied || prev.lastSeq <= p.appliedSeq {
+			continue
+		}
+		// StageEnvelope accepts encoded records without decoding the
+		// operations. Cache sequential pointers once so non-enqueue
+		// batches stay zero-decode and repeated checks avoid re-decoding.
+		if !prev.sequentialPointersChecked {
+			ForEachStagedEnqueue(prev.env, func(op *WALOp) {
+				if op.Sequential && !slices.Contains(prev.sequentialPointers, op.Pointer) {
+					prev.sequentialPointers = append(prev.sequentialPointers, op.Pointer)
+				}
+			})
+			prev.sequentialPointersChecked = true
+		}
+		if slices.Contains(prev.sequentialPointers, ptr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Partition) submitPrimaryOpsWithSelection(ctx context.Context, ops []WALOp, selection *claimSelection) (*applyOutcome, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
 	// Fast path when no external replication hook and no deferred apply:
 	// sequence and apply under a single commitMu hold.
-	if p.cfg.OnEnvelope == nil && p.cfg.OnStageEnvelope == nil && !p.cfg.DeferEngineApply {
+	if p.cfg.OnEnvelope == nil && p.cfg.OnStageEnvelope == nil && !p.cfg.DeferEngineApply &&
+		(selection == nil || p.cfg.HasPendingSequentialEnqueue == nil) {
 		var notifications []readyNotification
 		p.commitMu.Lock()
 		if p.closed {
@@ -380,7 +432,7 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 			p.commitMu.Unlock()
 			return nil, ErrNotPrimary
 		}
-		if rejectOut, perr := p.prevalidatePrimaryOpsLocked(ctx, ops); perr != nil {
+		if rejectOut, perr := p.prevalidatePrimaryOpsLocked(ctx, ops, selection); perr != nil {
 			p.commitMu.Unlock()
 			return nil, perr
 		} else if rejectOut != nil {
@@ -432,6 +484,11 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 			return nil, err
 		}
 	}
+	// StageLocker blocks new enqueues.  if apply clears this entry, the
+	// descriptor check under commitMu sees the new delivery order.
+	if selection != nil && !selection.sequential && p.cfg.HasPendingSequentialEnqueue != nil {
+		selection.pendingSequential = p.cfg.HasPendingSequentialEnqueue(ops[0].Pointer)
+	}
 
 	// OpMutateItemByID captures live coordinates (OldAtMS, EnqueueSeq, Pointer)
 	// during prevalidation, so it acts as a non-pipelined barrier: drain any
@@ -478,7 +535,7 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 		p.commitMu.Unlock()
 		return nil, ErrNotPrimary
 	}
-	if rejectOut, perr := p.prevalidatePrimaryOpsLocked(ctx, ops); perr != nil {
+	if rejectOut, perr := p.prevalidatePrimaryOpsLocked(ctx, ops, selection); perr != nil {
 		p.commitMu.Unlock()
 		return nil, perr
 	} else if rejectOut != nil {
@@ -503,11 +560,13 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 	}
 	env.GroupLSN = partition.GroupLSN(firstSeq)
 	lastSeq, _ := env.LastSeq()
-	p.stagedSeq = lastSeq
+	p.setStagedSeqLocked(lastSeq)
 	q := &queuedEnvelope{
-		env:     env,
-		lastSeq: lastSeq,
-		done:    make(chan struct{}),
+		sequentialPointers:        sequentialEnqueuePointers(ops),
+		sequentialPointersChecked: true,
+		env:                       env,
+		lastSeq:                   lastSeq,
+		done:                      make(chan struct{}),
 	}
 	p.pendingQueue = append(p.pendingQueue, q)
 	onStage := p.cfg.OnStageEnvelope
@@ -537,7 +596,7 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 							floor = rem.lastSeq
 						}
 					}
-					p.stagedSeq = floor
+					p.setStagedSeqLocked(floor)
 					p.seq.Reset(floor)
 				}
 			}
@@ -659,7 +718,7 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 							floor = rem.lastSeq
 						}
 					}
-					p.stagedSeq = floor
+					p.setStagedSeqLocked(floor)
 					p.seq.Reset(floor)
 				}
 			}
@@ -704,7 +763,28 @@ func (p *Partition) submitPrimaryOps(ctx context.Context, ops []WALOp) (*applyOu
 // duplicates (inProg + hot + cold) and cancel tombstones on Primary under
 // commitMu BEFORE allocating PartitionSeq or calling OnEnvelope so rejected
 // cold/hot duplicates never enter the WAL or diverge Primary vs Follower state.
-func (p *Partition) prevalidatePrimaryOpsLocked(ctx context.Context, ops []WALOp) (*applyOutcome, error) {
+func (p *Partition) prevalidatePrimaryOpsLocked(ctx context.Context, ops []WALOp, selection *claimSelection) (*applyOutcome, error) {
+	// a claim can wait for staging across a role change.  reject the old
+	// selection before the new primary assigns it a sequence number.
+	if selection != nil {
+		if selection.readGen != p.prov.readGen.Load() {
+			return nil, queue.ErrFenced
+		}
+		// a parallel selection can skip the head.  a prior enqueue in
+		// the WAL can make the pointer sequential before the claim applies.
+		ptr := ops[0].Pointer
+		if !selection.sequential && (selection.pendingSequential || p.hasPendingSequentialEnqueueLocked(ptr)) {
+			return &applyOutcome{prevalidatedReject: true}, nil
+		}
+		st := &p.stripes[ptr.StripeIndex()]
+		st.mu.Lock()
+		_, d, found := st.store.LookupByPointer(ptr)
+		stale := !found || d.QueueID() != selection.qid || (!selection.sequential && d.HasFlag(desc.FlagSequential))
+		st.mu.Unlock()
+		if stale {
+			return &applyOutcome{prevalidatedReject: true}, nil
+		}
+	}
 	checkOneEnqueue := func(op *WALOp, checkSingleton bool) (EnqueueResp, error) {
 		if queue.IsFinalizeItemID(op.ItemID) || queue.IsFinalizePointer(op.Pointer) {
 			return EnqueueResp{ItemKey: op.ItemKey}, queue.ErrInvalidArg
@@ -1093,6 +1173,11 @@ func (p *Partition) applyEnvelopeWithOptionsLocked(
 		walSeq = uint64(env.FirstSeq)
 	}
 
+	indexedAcks, err := p.tryPersistColdAcksLocked(ctx, env.FirstSeq, walSeq, ops)
+	if err != nil {
+		return out, err
+	}
+
 	for i := range ops {
 		opSeq := env.FirstSeq + partition.PartitionSeq(i)
 		if opSeq <= p.appliedSeq {
@@ -1106,18 +1191,23 @@ func (p *Partition) applyEnvelopeWithOptionsLocked(
 			opWALSeq = uint64(opSeq)
 		}
 
-		if err := p.applyOneOpLocked(ctx, env.OwnershipEpoch, opSeq, opWALSeq, i, &ops[i], out, notifications); err != nil {
+		if indexedAcks {
+			if err := p.applyAckLeaseLocked(ctx, opSeq, opWALSeq, &ops[i], notifications, true); err != nil {
+				return out, err
+			}
+			p.noteHotUncheckpointedLocked(opWALSeq)
+		} else if err := p.applyOneOpLocked(ctx, env.OwnershipEpoch, opSeq, opWALSeq, i, &ops[i], out, notifications); err != nil {
 			return out, err
 		}
 
 		if opSeq > p.appliedSeq {
-			p.appliedSeq = opSeq
+			p.setAppliedSeqLocked(opSeq)
 		}
 		if opSeq > p.committedSeq {
 			p.committedSeq = opSeq
 		}
 		if opSeq > p.stagedSeq {
-			p.stagedSeq = opSeq
+			p.setStagedSeqLocked(opSeq)
 		}
 		if opWALSeq > p.lastAppliedWALSeq {
 			p.lastAppliedWALSeq = opWALSeq
@@ -1484,7 +1574,7 @@ func (p *Partition) applyOneOpLocked(
 		return nil
 
 	case OpAckLease:
-		if err := p.applyAckLeaseLocked(ctx, opSeq, walSeq, op, notifications); err != nil {
+		if err := p.applyAckLeaseLocked(ctx, opSeq, walSeq, op, notifications, false); err != nil {
 			if isLogicalRejectErr(err) {
 				out.err = err
 				if opIdx < len(out.opErrs) {
@@ -2622,12 +2712,44 @@ func (p *Partition) applyRequeueLocked(
 	return nil
 }
 
+// tryPersistColdAcksLocked keeps all leases in inProg until the index commits.
+// commitMu keeps the tokens stable.  a tracked run can enqueue a finalize
+// item between two ACKs, so it needs the individual apply path.
+func (p *Partition) tryPersistColdAcksLocked(ctx context.Context, first partition.PartitionSeq, walSeq uint64, ops []WALOp) (bool, error) {
+	if len(ops) < 2 || len(ops) > queue.MaxLeaseBatchItems || ops[0].Kind != OpAckLease || first <= p.appliedSeq || p.index == nil {
+		return false, nil
+	}
+	items := make([]coldstore.ColdItem, len(ops))
+	for i := range ops {
+		op := &ops[i]
+		if op.Kind != OpAckLease || !op.HasToken || op.Token.ValidateForPartition(p.partID, p.ownershipEpoch) != nil {
+			return false, nil
+		}
+		cur, ok := p.inProg.Validate(op.ItemKey, op.Token)
+		if !ok || !cur.IsCold || cur.SkipGroupRemove || cur.EnqueueSeq == 0 || cur.EnqueueSeq != op.EnqueueSeq ||
+			isFinalizeItem(cur.Flags, cur.Pointer, cur.GroupID, cur.ItemKey) || p.runs.HasItem(cur.ItemKey) {
+			return false, nil
+		}
+		items[i] = coldstore.ColdItem{QueueID: cur.QueueID, AtMS: cur.AtMS, ItemKey: cur.ItemKey, EnqueueSeq: cur.EnqueueSeq}
+	}
+	return p.cold.TryDeleteIndexedBatch(ctx, items, walSeq, func(w coldstore.IndexWriter) error {
+		for i := range items {
+			it := &items[i]
+			if err := writeColdAck(w, it.ItemKey, it.EnqueueSeq, uint64(first)+uint64(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (p *Partition) applyAckLeaseLocked(
 	ctx context.Context,
 	opSeq partition.PartitionSeq,
 	walSeq uint64,
 	op *WALOp,
 	notifications *[]readyNotification,
+	indexed bool,
 ) error {
 	if !op.HasToken {
 		return queue.ErrInvalidLease
@@ -2650,7 +2772,9 @@ func (p *Partition) applyAckLeaseLocked(
 		return queue.ErrInvalidLease
 	}
 	p.telemetry.recordInProgDelta(entry.ClientID, -1)
-	if err := p.finishRemovedLeaseWithOptsLocked(ctx, opSeq, walSeq, entry, true, op.NowMS, notifications); err != nil {
+	if indexed {
+		p.finishRemovedLeaseMemoryLocked(opSeq, entry, true, op.NowMS, notifications)
+	} else if err := p.finishRemovedLeaseWithOptsLocked(ctx, opSeq, walSeq, entry, true, op.NowMS, notifications); err != nil {
 		return err
 	}
 
@@ -2691,6 +2815,19 @@ func (p *Partition) finishRemovedLeaseWithOptsLocked(
 	nowMS int64,
 	notifications *[]readyNotification,
 ) error {
+	p.finishRemovedLeaseMemoryLocked(opSeq, entry, isAck, nowMS, notifications)
+	if entry.IsCold {
+		if err := p.persistColdAckTombstone(ctx, entry.ItemKey, entry.EnqueueSeq, uint64(opSeq), walSeq); err != nil {
+			return err
+		}
+		if entry.QueueID != 0 {
+			return p.cold.DeleteItemWithWALSeq(ctx, entry.QueueID, entry.AtMS, entry.ItemKey, entry.EnqueueSeq, walSeq)
+		}
+	}
+	return nil
+}
+
+func (p *Partition) finishRemovedLeaseMemoryLocked(opSeq partition.PartitionSeq, entry InProgEntry, isAck bool, nowMS int64, notifications *[]readyNotification) {
 	if entry.HotHandle != 0 {
 		p.arena.Free(entry.HotHandle)
 	}
@@ -2732,15 +2869,6 @@ func (p *Partition) finishRemovedLeaseWithOptsLocked(
 	if entry.EnqueueSeq > 0 {
 		p.tracker.addColdAckTombstone(entry.ItemKey, entry.EnqueueSeq, uint64(opSeq))
 	}
-	if entry.IsCold {
-		if err := p.persistColdAckTombstone(ctx, entry.ItemKey, entry.EnqueueSeq, uint64(opSeq), walSeq); err != nil {
-			return err
-		}
-		if entry.QueueID != 0 {
-			return p.cold.DeleteItemWithWALSeq(ctx, entry.QueueID, entry.AtMS, entry.ItemKey, entry.EnqueueSeq, walSeq)
-		}
-	}
-	return nil
 }
 
 func (p *Partition) applyCommitLeaseLocked(
@@ -3604,17 +3732,17 @@ func (p *Partition) persistColdAckTombstone(ctx context.Context, key queue.ItemK
 	if p.index == nil || enqueueSeq == 0 {
 		return nil
 	}
-	if ackOpSeq < enqueueSeq {
-		ackOpSeq = enqueueSeq
-	}
+	return p.cold.ApplyMetaBatch(ctx, walSeq, func(w coldstore.IndexWriter) error {
+		return writeColdAck(w, key, enqueueSeq, ackOpSeq)
+	})
+}
+
+func writeColdAck(w coldstore.IndexWriter, key queue.ItemKey, enqueueSeq, ackOpSeq uint64) error {
 	var kBuf [itemDeleteKeyLen]byte
 	var vBuf [16]byte
-	k := encodeColdAckKey(&kBuf, key)
-	binary.BigEndian.PutUint64(vBuf[0:8], enqueueSeq)
-	binary.BigEndian.PutUint64(vBuf[8:16], ackOpSeq)
-	return p.cold.ApplyMetaBatch(ctx, walSeq, func(w coldstore.IndexWriter) error {
-		return w.Set(k, vBuf[:])
-	})
+	binary.BigEndian.PutUint64(vBuf[:8], enqueueSeq)
+	binary.BigEndian.PutUint64(vBuf[8:], max(ackOpSeq, enqueueSeq))
+	return w.Set(encodeColdAckKey(&kBuf, key), vBuf[:])
 }
 
 func (p *Partition) loadDurableItemDeletes() (uint64, error) {

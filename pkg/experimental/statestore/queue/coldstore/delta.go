@@ -394,6 +394,13 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	s.buildPostExcludes = nil
 	s.buildExcludedManifests = make(map[uint64]struct{})
 	s.buildModifiedElig = make(map[eligKey]struct{})
+	// an ACK can still be writing its batch when the iterator opens.
+	// repair shared counts after ingest so the SST cannot undo the ACK.
+	for ack := range s.indexedAcks {
+		for k := range ack.elig {
+			s.buildModifiedElig[k] = struct{}{}
+		}
+	}
 	s.buildExcludeStoreMeta = false
 	s.metaMu.Unlock()
 
@@ -647,8 +654,17 @@ func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentM
 			return ErrClosed
 		}
 		liveManifests := make([]SegmentManifest, 0, len(snapManifests))
+	manifests:
 		for _, m := range snapManifests {
 			if cur, exists := s.manifests[m.SegmentID]; exists {
+				for ack := range s.indexedAcks {
+					if _, pending := ack.segments[m.SegmentID]; pending {
+						// the ACK batch has the updated count.  retry after
+						// its in-memory count includes the same deletes.
+						s.dirtyManifests[m.SegmentID] = struct{}{}
+						continue manifests
+					}
+				}
 				liveManifests = append(liveManifests, cur)
 				delete(s.dirtyManifests, m.SegmentID)
 			}
@@ -873,6 +889,23 @@ func (s *Store) buildSortedSSTEntries(
 
 	// 2. Eligibility (0x7A): aggregate (Count, MinEnqueueSeq, MaxEnqueueSeq) per
 	// (AtMS, QueueID), only incrementing Count for order keys not already in Pebble.
+	// both lists are in index order.  keep the next existing key
+	// across misses so an empty range costs one seek for the whole gap.
+	it, err := s.index.NewIter([]byte{FamilyOrder}, []byte{FamilyEligibility + 1})
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	defer func() { _ = it.Close() }()
+	started := false
+	lookup := func(key []byte) (bool, error) {
+		if !started || (it.Valid() && bytes.Compare(it.LogicalKey(), key) < 0) {
+			started = true
+			if !it.SeekGE(key) {
+				return false, it.Error()
+			}
+		}
+		return it.Valid() && bytes.Equal(it.LogicalKey(), key), nil
+	}
 	type eligAgg struct {
 		count  uint32
 		minSeq uint64
@@ -884,7 +917,7 @@ func (s *Store) buildSortedSSTEntries(
 	for _, it := range dedupOrder {
 		k := eligKey{atMS: it.AtMS, queueID: it.QueueID}
 		origEligCounts[k]++
-		_, existsInDB, gerr := s.index.Get(EncodeOrderKey(&oCheckBuf, it.QueueID, it.AtMS, it.ItemKey))
+		existsInDB, gerr := lookup(EncodeOrderKey(&oCheckBuf, it.QueueID, it.AtMS, it.ItemKey))
 		if gerr != nil {
 			return nil, nil, 0, 0, gerr
 		}
@@ -978,12 +1011,12 @@ func (s *Store) buildSortedSSTEntries(
 		var kBuf [EligibilityKeyLen]byte
 		k := slices.Clone(EncodeEligibilityKey(&kBuf, ek.atMS, ek.queueID))
 		agg := eligMap[ek]
-		existingRaw, ok, gerr := s.index.Get(k)
+		ok, gerr := lookup(k)
 		if gerr != nil {
 			return nil, nil, 0, 0, gerr
 		}
 		if ok {
-			exCount, exMinSeq, exMaxSeq, derr := DecodeEligibilityVal(existingRaw)
+			exCount, exMinSeq, exMaxSeq, derr := DecodeEligibilityVal(it.Value())
 			if derr != nil {
 				return nil, nil, 0, 0, derr
 			}

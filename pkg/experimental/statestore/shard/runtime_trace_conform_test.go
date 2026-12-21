@@ -366,6 +366,21 @@ func shardCommitStateFromRec(role string, r recordedTrace) map[string]any {
 func TestShardRuntimeTraceConform(t *testing.T) {
 	everystateBin := findShardEverystate(t)
 
+	for _, tc := range []commitBatchCase{{name: "joined"}, {name: "stalled", stall: true}} {
+		t.Run("ShardCommit_ExternalPersistJoinsBatch/"+tc.name, func(t *testing.T) {
+			obs := runExternalCommitBatch(t, tc)
+			require.Len(t, obs, 6)
+			// the test publishes the peer ACK after the local sync.
+			require.Equal(t, "PrimaryLocalFsync", obs[2].Action)
+			obs[2].State["peerDurable"] = 0
+			requireShardConform(t, everystateBin, "shard_commit_external_batch_"+tc.name, "ShardCommit.tla", "ShardCommit_Conformance.cfg", obs, runtimeBundledSteps{
+				2: {"PrimaryStartStage"},
+				4: {"PrimaryPeerDurableAck", "PrimaryDecideQuorumCommit"},
+				5: {"PrimaryWakeCommitWaiters"},
+			})
+		})
+	}
+
 	// 1a. ShardCommit_Conformance.cfg: real primary commit/apply/persist/fence/truncate/barrier/escalate.
 	// Includes "F" in EVERY observation so ForgetShard leaving stale F (e.g. 99) is caught.
 	t.Run("ShardCommit_PrimaryAndTruncateAndEscalate", func(t *testing.T) {

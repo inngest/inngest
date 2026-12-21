@@ -1498,6 +1498,12 @@ func TestHealthLatchDirLockAndOSFileStore(t *testing.T) {
 			t.Fatalf("expected AdviseDontNeed called on Seal")
 		}
 		before := advFS.adviseCalls.Load()
+		if _, _, err := st.ReadRangeInto(context.Background(), ref.SegmentID, uint64(ref.Offset), uint64(ref.Length), make([]byte, PageSize)); err != nil {
+			t.Fatal(err)
+		}
+		if advFS.adviseCalls.Load() != before {
+			t.Fatal("range read evicted a shared page")
+		}
 		if _, err := st.ReadPayload(context.Background(), 0, ref); err != nil {
 			t.Fatalf("ReadPayload: %v", err)
 		}
@@ -1681,5 +1687,44 @@ func TestRecoverUnsealedMidPageTailPadsToPageBoundary(t *testing.T) {
 	got3, err := st2.ReadRecord(context.Background(), 0, ref3)
 	if err != nil || !bytes.Equal(got3.Payload, p3) {
 		t.Fatalf("ReadRecord(ref3) after seal: got=%q err=%v", got3.Payload, err)
+	}
+}
+
+func TestReadCountersByCaller(t *testing.T) {
+	var claim, transfer, relocation ReadCounter
+	st, err := Open(Config{
+		FS: sim.NewSimFS(sim.NewRand(321)), IOPoolSyncMode: true,
+		TransferReads: &transfer, RelocationReads: &relocation,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ref, err := st.Append(1, 10, 0, nil, []byte("read"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.Seal(1); err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithRangeReadCounter(context.Background(), &claim)
+	if _, _, err := st.ReadRangeInto(ctx, ref.SegmentID, uint64(ref.Offset), uint64(ref.Length), make([]byte, PageSize)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ReadSegmentChunkContext(ctx, ref.SegmentID, 0, PageSize); err != nil {
+		t.Fatal(err)
+	}
+	h, err := st.BeginRelocate(ref.SegmentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Abort()
+	if err := h.ForEachRecordContext(ctx, 0, func(PayloadRef, uint64, []byte, []byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for name, counter := range map[string]*ReadCounter{"claim": &claim, "transfer": &transfer, "relocation": &relocation} {
+		if counter.Calls.Load() != 1 || counter.Bytes.Load() < PageSize {
+			t.Fatalf("%s got %d reads, %d bytes", name, counter.Calls.Load(), counter.Bytes.Load())
+		}
 	}
 }

@@ -1657,9 +1657,9 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	p.checkpointSeq = ckptSeq
 	p.checkpointWALSeq = ckptWALSeqU
 	p.lastAppliedWALSeq = ckptWALSeqU
-	p.appliedSeq = ckptSeq
+	p.setAppliedSeqLocked(ckptSeq)
 	p.committedSeq = ckptSeq
-	p.stagedSeq = ckptSeq
+	p.setStagedSeqLocked(ckptSeq)
 	p.seq.Reset(ckptSeq)
 	p.qidSeq.Restore(nextQID)
 	p.minUncheckpointedWALSeq = 0
@@ -1881,7 +1881,7 @@ func (p *Partition) captureCheckpointSnapshotLocked(
 }
 
 func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
-	est := 128 + len(snap.rawBuf) + len(snap.descs)*128 + len(snap.ips)*192
+	est := 128 + len(snap.rawBuf) + len(snap.descs)*128 + len(snap.ips)*192 + len(snap.seenEntries)*20
 	out := make([]byte, 0, est)
 	out = binary.BigEndian.AppendUint32(out, checkpointMagic)
 	out = binary.BigEndian.AppendUint16(out, checkpointVersion)
@@ -2036,12 +2036,7 @@ func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
 		out = binary.BigEndian.AppendUint64(out, pc.ent.walSeq)
 	}
 
-	slices.SortFunc(snap.seenEntries, func(a, b seenRingEntry) int {
-		if c := cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[:8]), binary.BigEndian.Uint64(b.ItemKey[:8])); c != 0 {
-			return c
-		}
-		return cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[8:]), binary.BigEndian.Uint64(b.ItemKey[8:]))
-	})
+	sortSeenEntries(snap.seenEntries, 0)
 
 	out = binary.BigEndian.AppendUint32(out, snap.seenMaxSec)
 	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.seenEntries)))
@@ -2165,6 +2160,17 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 	leasedColdByQID := make(map[uint64]uint32)
 	for _, ip := range p.inProg.SnapshotAll() {
 		if ip.IsCold {
+			// the index can contain an ACK newer than the checkpoint.
+			// subtracting its missing item hides a live sibling after replay.
+			if p.tracker.isFutureRecoveryTombstoned(ip.ItemKey, ip.EnqueueSeq, uint64(p.checkpointSeq)) {
+				_, present, err := p.cold.LookupExactItem(ctx, ip.QueueID, ip.ItemKey, ip.EnqueueSeq)
+				if err != nil {
+					return err
+				}
+				if !present {
+					continue
+				}
+			}
 			leasedColdByQID[ip.QueueID]++
 		}
 	}
@@ -2333,4 +2339,43 @@ func readCheckpointFile(fs sys.FileStore, name string) ([]byte, bool, error) {
 	out := make([]byte, dataLen)
 	copy(out, buf[4:4+dataLen])
 	return out, true, nil
+}
+
+// sortSeenEntries preserves the checkpoint byte order across replicas.
+// split large sets by key byte so most comparisons run on small slices.
+func sortSeenEntries(entries []seenRingEntry, depth int) {
+	if len(entries) <= 1 || depth == len(queue.ItemKey{}) {
+		return
+	}
+	if len(entries) < 512 {
+		slices.SortFunc(entries, func(a, b seenRingEntry) int {
+			if c := cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[:8]), binary.BigEndian.Uint64(b.ItemKey[:8])); c != 0 {
+				return c
+			}
+			return cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[8:]), binary.BigEndian.Uint64(b.ItemKey[8:]))
+		})
+
+		return
+	}
+	var counts, next [256]int
+	for i := range entries {
+		counts[entries[i].ItemKey[depth]]++
+	}
+	for i := 1; i < len(next); i++ {
+		next[i] = next[i-1] + counts[i-1]
+	}
+	start := 0
+	for i, n := range counts {
+		end := start + n
+		for next[i] < end {
+			j := next[i]
+			k := entries[j].ItemKey[depth]
+			entries[j], entries[next[k]] = entries[next[k]], entries[j]
+			next[k]++
+		}
+		if n > 1 {
+			sortSeenEntries(entries[start:end], depth+1)
+		}
+		start = end
+	}
 }

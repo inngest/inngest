@@ -281,6 +281,7 @@ func TestStoreMetricsCollectionAndScrape(t *testing.T) {
 		"tier",
 		"block_kind",
 		"volume",
+		"source",
 		"le",
 		"otel_scope_name",
 		"otel_scope_version",

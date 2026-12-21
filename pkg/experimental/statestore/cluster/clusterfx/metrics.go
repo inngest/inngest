@@ -712,7 +712,12 @@ func queueColdGateGauges(samples map[uint32]queueColdGateSample) (queueengine.Co
 	return out, epochLag
 }
 
+type coldReadSample struct {
+	calls, bytes uint64
+}
+
 type queueV2GroupCounterSample struct {
+	reads                    [3]coldReadSample
 	qg                       *cluster.QueueGroup
 	recycledTotal            uint64
 	relocatedTotal           uint64
@@ -753,6 +758,7 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 		relocatedDelta           int64
 		coldReadsDelta           int64
 		coldReadBytesDelta       int64
+		readCalls, readBytes     [3]int64
 		sstIngestsDelta          int64
 		sstWriteStallsDelta      int64
 		followerColdReadsDelta   int64
@@ -799,11 +805,16 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 					}
 					vm := qg.V2MetricsSnapshot()
 					samples[sid] = queueV2GroupCounterSample{
-						qg:                       qg,
-						recycledTotal:            vm.ColdLogRecycledTotal,
-						relocatedTotal:           vm.ColdLogRelocatedTotal,
-						coldReadsTotal:           vm.ColdReadsTotal,
-						coldReadBytesTotal:       vm.ColdReadBytesTotal,
+						qg:                 qg,
+						recycledTotal:      vm.ColdLogRecycledTotal,
+						relocatedTotal:     vm.ColdLogRelocatedTotal,
+						coldReadsTotal:     vm.ColdReadsTotal,
+						coldReadBytesTotal: vm.ColdReadBytesTotal,
+						reads: [3]coldReadSample{
+							{vm.ColdClaimReadsTotal, vm.ColdClaimReadBytesTotal},
+							{vm.ColdRelocationReadsTotal, vm.ColdRelocationReadBytesTotal},
+							{vm.ColdTransferReadsTotal, vm.ColdTransferReadBytesTotal},
+						},
 						sstIngestsTotal:          vm.SSTIngestsTotal,
 						sstWriteStallsTotal:      vm.SSTWriteStallsTotal,
 						followerColdPayloadReads: vm.FollowerColdPayloadReads,
@@ -840,6 +851,10 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 					relocatedDelta += deltaU64(cur.relocatedTotal, base.relocatedTotal)
 					coldReadsDelta += deltaU64(cur.coldReadsTotal, base.coldReadsTotal)
 					coldReadBytesDelta += deltaU64(cur.coldReadBytesTotal, base.coldReadBytesTotal)
+					for i, r := range cur.reads {
+						readCalls[i] += deltaU64(r.calls, base.reads[i].calls)
+						readBytes[i] += deltaU64(r.bytes, base.reads[i].bytes)
+					}
 					sstIngestsDelta += deltaU64(cur.sstIngestsTotal, base.sstIngestsTotal)
 					sstWriteStallsDelta += deltaU64(cur.sstWriteStallsTotal, base.sstWriteStallsTotal)
 					followerColdReadsDelta += deltaU64(cur.followerColdPayloadReads, base.followerColdPayloadReads)
@@ -924,6 +939,21 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 		MetricName:  "statestore_queue_cold_read_bytes_total",
 		Description: "Total coldlog segment bytes read across mounted Queue v2 groups",
 	})
+	for i, source := range [...]string{"claim", "relocation", "transfer"} {
+		tags := map[string]any{"source": source}
+		metrics.RecordCounterMetric(ctx, readCalls[i], metrics.CounterOpt{
+			PkgName:     metricsPkgName,
+			MetricName:  "statestore_queue_cold_preads_total",
+			Description: "Coldlog preads that returned data by source, including page cache hits",
+			Tags:        tags,
+		})
+		metrics.RecordCounterMetric(ctx, readBytes[i], metrics.CounterOpt{
+			PkgName:     metricsPkgName,
+			MetricName:  "statestore_queue_cold_pread_bytes_total",
+			Description: "Coldlog bytes returned by preads by source, including alignment bytes",
+			Tags:        tags,
+		})
+	}
 	metrics.RecordGaugeMetric(ctx, readPoolInUseBytes, metrics.GaugeOpt{
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_queue_read_pool_in_use_bytes",

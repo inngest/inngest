@@ -251,16 +251,6 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		destKind = StreamKindImmediate
 	}
 
-	// Seal any existing active segment on destKind before relocating so relocated
-	// records land in a fresh segment rather than mixing with unswept items from
-	// earlier writes.
-	s.writeMu.Lock()
-	_, _, preSealErr := s.coldlog.Seal(destKind)
-	s.writeMu.Unlock()
-	if preSealErr != nil {
-		return RelocateResult{}, preSealErr
-	}
-
 	var (
 		moved         []relocatedEntry
 		staleCanceled []staleCanceledEntry
@@ -318,6 +308,14 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		// acquiring a ReadPin on the destination segment so no concurrent
 		// relocation or GC can reclaim dstSeg even if Append auto-seals it.
 		s.writeMu.Lock()
+		// start with a fresh destination only when a live record needs
+		// a copy.  an empty sweep can leave the active stream open.
+		if len(moved) == 0 {
+			if _, _, err := s.coldlog.Seal(destKind); err != nil {
+				s.writeMu.Unlock()
+				return err
+			}
+		}
 		newRef, aerr := s.coldlog.Append(destKind, walSeq, 0, meta, payload)
 		if aerr != nil {
 			s.writeMu.Unlock()
@@ -391,6 +389,11 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		existed bool
 		dirty   bool
 	}
+	type dstRollbackState struct {
+		delta   manifestDelta
+		existed bool
+		dirty   bool
+	}
 	var (
 		survivingCount uint64
 		extraSkipped   uint64
@@ -398,7 +401,8 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 		exactBytes     uint64
 		metaBytes      uint64
 		prevOldMan     prevManState
-		prevDstMans    map[uint64]prevManState
+		prevOldAcks    map[*indexedAck]ackSegment
+		prevDstMans    map[uint64]dstRollbackState
 		mutatedMeta    bool
 		recordedRemap  bool
 	)
@@ -594,26 +598,41 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 			deltas[dstSeg] = d
 		}
 
-		// Snapshot prior manifests for rollback on Apply error, then update
-		// s.manifests and s.buildExcludedManifests atomically inside Apply.
+		// Record rollback state, then update s.manifests and
+		// s.buildExcludedManifests atomically inside Apply.
 		if oldMan, ok := s.manifests[segID]; ok {
 			_, wasDirty := s.dirtyManifests[segID]
 			prevOldMan = prevManState{man: oldMan, existed: true, dirty: wasDirty}
+			prevOldAcks = nil
+			for ack := range s.indexedAcks {
+				if d, has := ack.segments[segID]; has {
+					if prevOldAcks == nil {
+						prevOldAcks = make(map[*indexedAck]ackSegment)
+					}
+					prevOldAcks[ack] = d
+				}
+			}
 		}
 		delete(s.manifests, segID)
 		delete(s.dirtyManifests, segID)
 		delete(s.sweptCancelSeq, segID)
 
-		prevDstMans = make(map[uint64]prevManState, len(deltas))
+		prevDstMans = make(map[uint64]dstRollbackState, len(deltas))
 		mergedManifests := make(map[uint64]SegmentManifest, len(deltas))
 		for dstSeg, d := range deltas {
 			base, exists := s.manifests[dstSeg]
 			_, wasDirty := s.dirtyManifests[dstSeg]
-			prevDstMans[dstSeg] = prevManState{man: base, existed: exists, dirty: wasDirty}
+			prevDstMans[dstSeg] = dstRollbackState{delta: d, existed: exists, dirty: wasDirty}
 			merged := applyManifestDelta(base, exists, dstSeg, d)
 			s.manifests[dstSeg] = merged
-			delete(s.dirtyManifests, dstSeg)
-			mergedManifests[dstSeg] = merged
+			pending, overlap := s.pendingIndexedAckDeltaMetaLocked(dstSeg)
+			if overlap {
+				mergedManifests[dstSeg] = applyAckDeltaToManifest(merged, pending)
+				s.dirtyManifests[dstSeg] = struct{}{}
+			} else {
+				mergedManifests[dstSeg] = merged
+				delete(s.dirtyManifests, dstSeg)
+			}
 			if dstSeg >= s.storeMeta.NextSegID {
 				s.storeMeta.NextSegID = dstSeg + 1
 			}
@@ -760,20 +779,30 @@ func (s *Store) RelocateSegment(ctx context.Context, segID uint64) (RelocateResu
 				s.deleteRelocRemapMetaLocked(segID)
 			}
 			if prevOldMan.existed {
-				s.manifests[segID] = prevOldMan.man
-				if prevOldMan.dirty {
+				restored := prevOldMan.man
+				for ack, d := range prevOldAcks {
+					if ack.committed {
+						restored = applyAckDeltaToManifest(restored, d)
+					}
+				}
+				s.manifests[segID] = restored
+				if prevOldMan.dirty || len(prevOldAcks) > 0 {
 					s.dirtyManifests[segID] = struct{}{}
 				}
 			}
 			for dstSeg, prev := range prevDstMans {
-				if prev.existed {
-					s.manifests[dstSeg] = prev.man
-					if prev.dirty {
-						s.dirtyManifests[dstSeg] = struct{}{}
+				if cur, ok := s.manifests[dstSeg]; ok {
+					cur.LiveCount -= min(cur.LiveCount, prev.delta.liveCount)
+					cur.LiveBytes -= min(cur.LiveBytes, prev.delta.liveBytes)
+					if !prev.existed && cur.LiveCount == 0 && cur.DeadCount == 0 {
+						delete(s.manifests, dstSeg)
+						delete(s.dirtyManifests, dstSeg)
+					} else {
+						s.manifests[dstSeg] = cur
+						if prev.dirty {
+							s.dirtyManifests[dstSeg] = struct{}{}
+						}
 					}
-				} else {
-					delete(s.manifests, dstSeg)
-					delete(s.dirtyManifests, dstSeg)
 				}
 			}
 			s.metaMu.Unlock()

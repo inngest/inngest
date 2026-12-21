@@ -44,12 +44,13 @@ func newColdItemBloom(numBits uint64) *coldItemBloom {
 
 // Add inserts (queueID, itemKey) into the filter without taking any lock.
 func (b *coldItemBloom) Add(queueID uint64, itemKey queue.ItemKey) {
-	h1, h2 := hashQueueItem(queueID, itemKey)
-	base := (h1 & b.blockMask) * bloomBlockWords
+	block, probes := hashQueueItem(queueID, itemKey)
+	base := (block & b.blockMask) * bloomBlockWords
 
 	var masks [bloomBlockWords]uint64
-	for i := uint64(0); i < bloomProbes; i++ {
-		bitPos := (h1 + i*h2) & (bloomBlockBits - 1)
+	for range bloomProbes {
+		bitPos := probes & (bloomBlockBits - 1)
+		probes >>= 9
 		masks[bitPos>>6] |= uint64(1) << (bitPos & 63)
 	}
 	for w := uint64(0); w < bloomBlockWords; w++ {
@@ -65,10 +66,11 @@ func (b *coldItemBloom) Add(queueID uint64, itemKey queue.ItemKey) {
 // MayContain reports whether (queueID, itemKey) may exist in the cold store.
 // A false return is guaranteed exact (zero false negatives).
 func (b *coldItemBloom) MayContain(queueID uint64, itemKey queue.ItemKey) bool {
-	h1, h2 := hashQueueItem(queueID, itemKey)
-	base := (h1 & b.blockMask) * bloomBlockWords
-	for i := uint64(0); i < bloomProbes; i++ {
-		bitPos := (h1 + i*h2) & (bloomBlockBits - 1)
+	block, probes := hashQueueItem(queueID, itemKey)
+	base := (block & b.blockMask) * bloomBlockWords
+	for range bloomProbes {
+		bitPos := probes & (bloomBlockBits - 1)
+		probes >>= 9
 		word := b.words[base+(bitPos>>6)].Load()
 		if word&(uint64(1)<<(bitPos&63)) == 0 {
 			return false
@@ -80,12 +82,10 @@ func (b *coldItemBloom) MayContain(queueID uint64, itemKey queue.ItemKey) bool {
 func hashQueueItem(queueID uint64, itemKey queue.ItemKey) (uint64, uint64) {
 	k0 := binary.LittleEndian.Uint64(itemKey[0:8])
 	k1 := binary.LittleEndian.Uint64(itemKey[8:16])
-	h1 := mix64(queueID ^ mix64(k0^0x9e3779b97f4a7c15))
-	h2 := mix64(k1 ^ (queueID * 0xbf58476d1ce4e5b9) ^ 0x94d049bb133111eb)
-	h1 ^= h2 >> 17
-	// Keep h2 odd so probes walk cleanly across the 512-bit block.
-	h2 |= 1
-	return h1, h2
+	// use both halves of the key for each hash.  sharing the block
+	// bits with the probes gives every key in a block the same first bit.
+	seed := mix64(queueID ^ mix64(k0^0x9e3779b97f4a7c15) ^ k1)
+	return seed, mix64(seed ^ 0x94d049bb133111eb)
 }
 
 func mix64(z uint64) uint64 {

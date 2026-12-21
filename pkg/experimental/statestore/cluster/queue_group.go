@@ -164,6 +164,11 @@ type queueGroupApplyEntry struct {
 	memCommitted     bool
 }
 
+type stagedItem struct {
+	key   stqueue.ItemKey
+	entry stagedItemKeyEntry
+}
+
 type stagedItemKeyEntry struct {
 	lsn           uint64
 	resetGen      uint64
@@ -227,10 +232,12 @@ type queueGroupPartition struct {
 	// envelopes (Enqueue, EnqueueBatch, and outbox OpKindEnqueue) so duplicate
 	// retries and provisional ClaimBatch on the same pointer see committed
 	// deferred enqueues without forcing flushes for unrelated pointers.
-	stagedKeysMu    sync.Mutex
-	stagedItemKeys  map[stqueue.ItemKey]stagedItemKeyEntry
-	stagedPtrLSN    map[stqueue.PointerKey]uint64
-	maxStagedPtrLSN atomic.Uint64
+	stagedKeysMu     sync.Mutex
+	stagedItemsByLSN stagedKeys[stagedItem]
+	stagedPtrsByLSN  stagedKeys[stagedPointer]
+	stagedItemKeys   map[stqueue.ItemKey]stagedItemKeyEntry
+	stagedPtrLSN     map[stqueue.PointerKey]pointerLSNs
+	maxStagedPtrLSN  atomic.Uint64
 
 	// ckptFileMu is a pure leaf I/O mutex serializing writes to qgroup_ckpt.bin
 	// for this partition so concurrent Checkpoint() and ApplyPersisted() calls
@@ -359,22 +366,41 @@ func (p *queueGroupPartition) recordStagedItemKey(itemKey stqueue.ItemKey, group
 	if p.stagedItemKeys == nil {
 		p.stagedItemKeys = make(map[stqueue.ItemKey]stagedItemKeyEntry)
 	}
-	p.stagedItemKeys[itemKey] = stagedItemKeyEntry{
+	entry := stagedItemKeyEntry{
 		lsn:           lsn,
 		resetGen:      resetGen,
 		groupID:       groupID,
 		mustWaitApply: mustWaitApply,
 	}
+	p.stagedItemsByLSN.add(lsn, stagedItem{itemKey, entry})
+	if p.stagedItemKeys[itemKey].lsn <= lsn {
+		p.stagedItemKeys[itemKey] = entry
+	}
 	p.stagedKeysMu.Unlock()
 }
 
-func (p *queueGroupPartition) recordStagedPointerLSN(ptr stqueue.PointerKey, lsn uint64) {
+type stagedPointer struct {
+	key        stqueue.PointerKey
+	sequential bool
+}
+
+type pointerLSNs struct {
+	latest, sequential uint64
+}
+
+func (p *queueGroupPartition) recordStagedPointerLSN(ptr stqueue.PointerKey, lsn uint64, sequential bool) {
 	p.stagedKeysMu.Lock()
 	if p.stagedPtrLSN == nil {
-		p.stagedPtrLSN = make(map[stqueue.PointerKey]uint64)
+		p.stagedPtrLSN = make(map[stqueue.PointerKey]pointerLSNs)
 	}
-	if lsn > p.stagedPtrLSN[ptr] {
-		p.stagedPtrLSN[ptr] = lsn
+	cur := p.stagedPtrLSN[ptr]
+	if lsn != cur.latest || (sequential && lsn != cur.sequential) {
+		p.stagedPtrsByLSN.add(lsn, stagedPointer{ptr, sequential})
+		cur.latest = max(lsn, cur.latest)
+		if sequential {
+			cur.sequential = max(lsn, cur.sequential)
+		}
+		p.stagedPtrLSN[ptr] = cur
 	}
 	if lsn > p.maxStagedPtrLSN.Load() {
 		p.maxStagedPtrLSN.Store(lsn)
@@ -382,57 +408,124 @@ func (p *queueGroupPartition) recordStagedPointerLSN(ptr stqueue.PointerKey, lsn
 	p.stagedKeysMu.Unlock()
 }
 
-func (p *queueGroupPartition) hasPendingStagedPointer(ptr stqueue.PointerKey, appliedLSN uint64) bool {
+func (p *queueGroupPartition) pendingPointer(ptr stqueue.PointerKey, appliedLSN uint64) pointerLSNs {
 	if appliedLSN >= p.maxStagedPtrLSN.Load() {
-		return false
+		return pointerLSNs{}
 	}
 	p.stagedKeysMu.Lock()
-	lsn := p.stagedPtrLSN[ptr]
+	lsns := p.stagedPtrLSN[ptr]
 	p.stagedKeysMu.Unlock()
-	return lsn > appliedLSN
+	return lsns
+}
+
+func (p *queueGroupPartition) hasPendingStagedPointer(ptr stqueue.PointerKey, appliedLSN uint64) bool {
+	return p.pendingPointer(ptr, appliedLSN).latest > appliedLSN
+}
+
+type stagedKey[K comparable] struct {
+	lsn   uint64
+	value K
+}
+
+type stagedKeys[K comparable] []stagedKey[K]
+
+func (q *stagedKeys[K]) add(lsn uint64, value K) {
+	i := len(*q)
+	for i > 0 && (*q)[i-1].lsn > lsn {
+		i--
+	}
+	*q = slices.Insert(*q, i, stagedKey[K]{lsn, value})
+}
+
+func (q *stagedKeys[K]) truncateAfter(lsn uint64) {
+	for len(*q) > 0 && (*q)[len(*q)-1].lsn > lsn {
+		*q = (*q)[:len(*q)-1]
+	}
+}
+
+func (q *stagedKeys[K]) compact() {
+	s := *q
+	if len(s) > 0 && cap(s) >= 256 && len(s)*4 <= cap(s) {
+		compacted := make(stagedKeys[K], len(s))
+		copy(compacted, s)
+		*q = compacted
+	}
 }
 
 func (p *queueGroupPartition) popStagedItemKeysThrough(appliedLSN uint64) {
 	p.stagedKeysMu.Lock()
-	for k, ent := range p.stagedItemKeys {
-		if ent.lsn <= appliedLSN {
-			delete(p.stagedItemKeys, k)
+	// a later record can reuse the same key.  applying the older record
+	// must leave the later duplicate and claim checks in place.
+	for len(p.stagedItemsByLSN) > 0 && p.stagedItemsByLSN[0].lsn <= appliedLSN {
+		e := p.stagedItemsByLSN[0]
+		p.stagedItemsByLSN = p.stagedItemsByLSN[1:]
+		if p.stagedItemKeys[e.value.key].lsn == e.lsn {
+			delete(p.stagedItemKeys, e.value.key)
 		}
 	}
-	if len(p.stagedItemKeys) == 0 {
-		p.stagedItemKeys = nil
-	}
-	for ptr, lsn := range p.stagedPtrLSN {
-		if lsn <= appliedLSN {
-			delete(p.stagedPtrLSN, ptr)
+	for len(p.stagedPtrsByLSN) > 0 && p.stagedPtrsByLSN[0].lsn <= appliedLSN {
+		e := p.stagedPtrsByLSN[0]
+		p.stagedPtrsByLSN = p.stagedPtrsByLSN[1:]
+		if p.stagedPtrLSN[e.value.key].latest == e.lsn {
+			delete(p.stagedPtrLSN, e.value.key)
 		}
+	}
+	if len(p.stagedItemsByLSN) == 0 {
+		p.stagedItemsByLSN = nil
+		if len(p.stagedItemKeys) == 0 {
+			p.stagedItemKeys = nil
+		}
+	} else {
+		p.stagedItemsByLSN.compact()
 	}
 	if len(p.stagedPtrLSN) == 0 {
+		p.stagedPtrsByLSN = nil
 		p.stagedPtrLSN = nil
+		p.maxStagedPtrLSN.Store(0)
+	} else {
+		p.stagedPtrsByLSN.compact()
 	}
 	p.stagedKeysMu.Unlock()
 }
 
 func (p *queueGroupPartition) truncateStagedItemKeysAfter(keepLSN uint64) {
 	p.stagedKeysMu.Lock()
-	for k, ent := range p.stagedItemKeys {
-		if ent.lsn > keepLSN {
-			delete(p.stagedItemKeys, k)
-		}
-	}
-	if len(p.stagedItemKeys) == 0 {
+	p.stagedItemsByLSN.truncateAfter(keepLSN)
+	p.stagedPtrsByLSN.truncateAfter(keepLSN)
+	// the truncated record can shadow an older unapplied record.
+	// restore its group, reset generation and pointer before releasing the lock.
+	if len(p.stagedItemsByLSN) == 0 {
+		p.stagedItemsByLSN = nil
 		p.stagedItemKeys = nil
+	} else {
+		p.stagedItemsByLSN.compact()
+		clear(p.stagedItemKeys)
+		if p.stagedItemKeys == nil {
+			p.stagedItemKeys = make(map[stqueue.ItemKey]stagedItemKeyEntry, len(p.stagedItemsByLSN))
+		}
+		for _, e := range p.stagedItemsByLSN {
+			p.stagedItemKeys[e.value.key] = e.value.entry
+		}
 	}
 	var maxPtr uint64
-	for ptr, lsn := range p.stagedPtrLSN {
-		if lsn > keepLSN {
-			delete(p.stagedPtrLSN, ptr)
-		} else if lsn > maxPtr {
-			maxPtr = lsn
-		}
-	}
-	if len(p.stagedPtrLSN) == 0 {
+	if len(p.stagedPtrsByLSN) == 0 {
+		p.stagedPtrsByLSN = nil
 		p.stagedPtrLSN = nil
+	} else {
+		p.stagedPtrsByLSN.compact()
+		clear(p.stagedPtrLSN)
+		if p.stagedPtrLSN == nil {
+			p.stagedPtrLSN = make(map[stqueue.PointerKey]pointerLSNs, len(p.stagedPtrsByLSN))
+		}
+		for _, e := range p.stagedPtrsByLSN {
+			cur := p.stagedPtrLSN[e.value.key]
+			cur.latest = e.lsn
+			if e.value.sequential {
+				cur.sequential = e.lsn
+			}
+			p.stagedPtrLSN[e.value.key] = cur
+			maxPtr = e.lsn
+		}
 	}
 	p.maxStagedPtrLSN.Store(maxPtr)
 	p.stagedKeysMu.Unlock()
@@ -440,6 +533,8 @@ func (p *queueGroupPartition) truncateStagedItemKeysAfter(keepLSN uint64) {
 
 func (p *queueGroupPartition) clearStagedItemKeys() {
 	p.stagedKeysMu.Lock()
+	p.stagedItemsByLSN = nil
+	p.stagedPtrsByLSN = nil
 	p.stagedItemKeys = nil
 	p.stagedPtrLSN = nil
 	p.maxStagedPtrLSN.Store(0)
@@ -715,6 +810,9 @@ type QueueGroup struct {
 	flushErrWarn       storemetrics.WarnLimiter
 	coldReadsTotal     atomic.Uint64
 	coldReadBytesTotal atomic.Uint64
+	claimReads         coldlog.ReadCounter
+	relocationReads    coldlog.ReadCounter
+	transferReads      coldlog.ReadCounter
 	coldHalted         atomic.Bool
 	coldHaltErr        atomic.Pointer[string]
 }
@@ -1196,7 +1294,7 @@ func (g *QueueGroup) HasMaintenanceWork() bool {
 		if skip {
 			continue
 		}
-		if p.coldStore != nil && p.coldStore.NeedsSSTFlush() {
+		if p.coldStore != nil && (p.coldStore.NeedsSSTFlush() || p.coldStore.Stats().PendingDeltaEntries > 0) {
 			return true
 		}
 		for _, seg := range p.coldLog.ListSegments() {
@@ -1311,7 +1409,14 @@ type QueueGroupV2Metrics struct {
 	FollowerColdPayloadReads uint64
 	FollowerExactIndexProbes uint64
 	ApplyErrorsTotal         uint64
-	ArenaLiveBytes           int64
+
+	ColdClaimReadsTotal          uint64
+	ColdClaimReadBytesTotal      uint64
+	ColdRelocationReadsTotal     uint64
+	ColdRelocationReadBytesTotal uint64
+	ColdTransferReadsTotal       uint64
+	ColdTransferReadBytesTotal   uint64
+	ArenaLiveBytes               int64
 }
 
 // observeColdErr latches coldlog.ErrColdHalted onto this QueueGroup and marks
@@ -1394,6 +1499,13 @@ func (g *QueueGroup) V2MetricsSnapshot() QueueGroupV2Metrics {
 		ColdReadsTotal:     g.coldReadsTotal.Load(),
 		ColdReadBytesTotal: g.coldReadBytesTotal.Load(),
 		ApplyErrorsTotal:   g.applyErrors.Load(),
+
+		ColdClaimReadsTotal:          g.claimReads.Calls.Load(),
+		ColdClaimReadBytesTotal:      g.claimReads.Bytes.Load(),
+		ColdRelocationReadsTotal:     g.relocationReads.Calls.Load(),
+		ColdRelocationReadBytesTotal: g.relocationReads.Bytes.Load(),
+		ColdTransferReadsTotal:       g.transferReads.Calls.Load(),
+		ColdTransferReadBytesTotal:   g.transferReads.Bytes.Load(),
 	}
 	if msg := g.coldHaltErr.Load(); msg != nil {
 		out.ColdLogHaltErr = *msg
@@ -1482,7 +1594,8 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 				}
 				p.coldGCDirty.Store(false)
 				st, gerr = p.coldStore.RunMaintenanceGC(ctx, coldstore.MaintenanceGCConfig{
-					SealIdleAge: sealIdleAge,
+					SealIdleAge:     sealIdleAge,
+					RelocateIdleAge: 10 * time.Second,
 				})
 				if gerr != nil || st.SealedByAge > 0 || st.RecycledSegments > 0 || st.RelocatedSegments > 0 {
 					p.coldGCDirty.Store(true)
@@ -2277,6 +2390,8 @@ func (g *QueueGroup) coldLogConfigFor(partID partition.PartitionID, epoch partit
 		SegmentTargetBytes: g.cfg.ColdLogSegmentSize,
 		FlushThreshold:     g.cfg.ColdLogFlushBytes,
 		DisableAdvise:      g.cfg.ColdLogDisableAdvise,
+		RelocationReads:    &g.relocationReads,
+		TransferReads:      &g.transferReads,
 	}
 }
 
@@ -2338,6 +2453,9 @@ func (g *QueueGroup) buildPartitionEngines(
 		return err
 	}
 	csCfg := coldstore.Config{
+		// maintenance flushes each replica outside the queue commit lock.
+		// the hard entry limit still forces a flush if maintenance falls behind.
+		DeferAutoSSTFlush: true,
 		ColdLog:           cl,
 		Index:             coldIdx,
 		Pebble:            ph,
@@ -2379,6 +2497,12 @@ func (g *QueueGroup) buildPartitionEngines(
 		ScavengeDropLimit:       g.cfg.ScavengeDropLimit,
 		DeferEngineApply:        false,
 		StageLocker:             &part.stageMu,
+		HasPendingSequentialEnqueue: func(ptr stqueue.PointerKey) bool {
+			// a prior enqueue can change the delivery order before the claim
+			// applies.  a parallel reader may already have skipped the first item.
+			applied := g.appliedGroupLSN.Load()
+			return part.pendingPointer(ptr, applied).sequential > applied
+		},
 		BeforeStage: func(_ context.Context) error {
 			return part.syncQv2SeqLocked()
 		},
@@ -3126,8 +3250,11 @@ func (g *QueueGroup) stagePrimaryQueueEnvelope(
 		}
 		part.mu.Unlock()
 
-		queuev2.ForEachStagedEnqueueItem(envCopy, func(itemKey stqueue.ItemKey, groupID [16]byte) {
-			part.recordStagedItemKey(itemKey, groupID, st.ID.LSN, st.ResetGen, true)
+		queuev2.ForEachStagedEnqueue(envCopy, func(op *queuev2.WALOp) {
+			part.recordStagedItemKey(op.ItemKey, op.GroupID, st.ID.LSN, st.ResetGen, true)
+			if op.Sequential {
+				part.recordStagedPointerLSN(op.Pointer, st.ID.LSN, true)
+			}
 		})
 
 		g.enqueueApplyEntry(queueGroupApplyEntry{
@@ -3254,6 +3381,12 @@ func (g *QueueGroup) stageDeferredQueueOps(
 	prevalidateReqs []stqueue.EnqueueReq,
 	itemKeys []stqueue.ItemKey,
 ) (partition.PartitionSeq, queuev2.EnqueueResp, error) {
+	// only the envelope header depends on the next partition sequence.
+	// encode the item bodies before taking the partition staging lock.
+	payload, err := queuev2.EncodeBatchOps(ops)
+	if err != nil {
+		return 0, queuev2.EnqueueResp{}, err
+	}
 	part.stageMu.Lock()
 	stageHeld := true
 	defer func() {
@@ -3327,9 +3460,9 @@ func (g *QueueGroup) stageDeferredQueueOps(
 	firstSeq := part.lastStagedPartSeq + 1
 	part.mu.RUnlock()
 
-	env, err := queuev2.EncodeEnvelope(part.partID, epoch, firstSeq, ops)
-	if err != nil {
-		return 0, queuev2.EnqueueResp{}, err
+	env := partition.MutationEnvelope{
+		PartitionID: part.partID, OwnershipEpoch: epoch, FirstSeq: firstSeq,
+		BatchCount: uint32(len(ops)), Payload: payload,
 	}
 	raw, err := partition.EncodeEnvelope(env)
 	if err != nil {
@@ -3366,11 +3499,11 @@ func (g *QueueGroup) stageDeferredQueueOps(
 		for _, op := range ops {
 			if op.Kind == queuev2.OpEnqueue {
 				part.recordStagedItemKey(op.ItemKey, op.GroupID, st.ID.LSN, st.ResetGen, false)
-				part.recordStagedPointerLSN(op.Pointer, st.ID.LSN)
+				part.recordStagedPointerLSN(op.Pointer, st.ID.LSN, op.Sequential)
 			} else if op.Kind == queuev2.OpEnqueueBatch {
 				for _, ch := range op.Items {
 					part.recordStagedItemKey(ch.ItemKey, ch.GroupID, st.ID.LSN, st.ResetGen, false)
-					part.recordStagedPointerLSN(ch.Pointer, st.ID.LSN)
+					part.recordStagedPointerLSN(ch.Pointer, st.ID.LSN, ch.Sequential)
 				}
 			}
 		}
@@ -3571,6 +3704,7 @@ func (g *QueueGroup) ClaimBatch(ctx context.Context, partID partition.PartitionI
 	}
 	defer part.endWrite()
 
+	ctx = coldlog.WithRangeReadCounter(ctx, &g.claimReads)
 	if !req.Provisional {
 		if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
 			return queuev2.ClaimBatchResp{}, err
@@ -3596,7 +3730,7 @@ func (g *QueueGroup) ClaimBatch(ctx context.Context, partID partition.PartitionI
 	if err != nil {
 		return queuev2.ClaimBatchResp{}, g.observeColdErr(err)
 	}
-	if len(resp.Items) == 0 && !resp.Parked && g.deferEngineApply && g.needsFlushForPartition(part.partID) {
+	if len(resp.Items) == 0 && !resp.Parked && !resp.RetrySelection && g.deferEngineApply && g.needsFlushForPartition(part.partID) {
 		if ferr := g.FlushPendingReplicatedContext(ctx); ferr != nil {
 			return queuev2.ClaimBatchResp{}, ferr
 		}
@@ -4654,7 +4788,12 @@ func (s *queueGroupStaging) Admit(items []shard.AdmitItem) (bool, error) {
 			return seq
 		}
 		if p := g.partition(pid); p != nil {
-			seq := p.currentLastSeq()
+			p.mu.RLock()
+			seq := max(p.lastStagedPartSeq, p.committedSeq, p.appliedPartSeq)
+			p.mu.RUnlock()
+			if p.qv2 != nil {
+				seq = max(seq, p.qv2.AdmissionSeq())
+			}
 			prevSeqByP[pid] = seq
 			return seq
 		}
@@ -4745,7 +4884,7 @@ func (s *queueGroupStaging) Admit(items []shard.AdmitItem) (bool, error) {
 					return false, err
 				}
 			} else {
-				if _, err := queuev2.DecodeEnvelopeOps(env); err != nil {
+				if err := queuev2.ValidateEnvelopeOps(env); err != nil {
 					return false, err
 				}
 			}
@@ -5047,27 +5186,32 @@ func (g *QueueGroup) applyUpTo(upTo uint64) error {
 				return err
 			}
 			g.advanceAppliedGroupLSN(head.lsn)
-			g.popApplyHead()
+			g.popApplyHeads(1)
 			continue
 		}
 
+		last := head.lsn
+		var applyErr error
 		switch head.kind {
 		case qApplyKindControl:
 			if err := g.applyControlEntryToEngine(head); err != nil {
 				return err
 			}
 		case qApplyKindQueue:
-			if err := g.applyQueueEntryToEngine(ctx, head); err != nil {
-				return err
-			}
+			last, applyErr = g.applyQueueEntriesToEngine(ctx, head, upTo)
 		case qApplyKindOutbox:
 			if err := g.applyOutboxEntryToEngine(ctx, head); err != nil {
 				return err
 			}
 		}
 
-		g.advanceAppliedGroupLSN(head.lsn)
-		g.popApplyHead()
+		if last != 0 {
+			g.advanceAppliedGroupLSN(last)
+			g.popApplyHeads(last - head.lsn + 1)
+		}
+		if applyErr != nil {
+			return applyErr
+		}
 	}
 
 	if g.appliedGroupLSN.Load() < upTo {
@@ -5079,9 +5223,9 @@ func (g *QueueGroup) applyUpTo(upTo uint64) error {
 	return nil
 }
 
-func (g *QueueGroup) popApplyHead() {
+func (g *QueueGroup) popApplyHeads(n uint64) {
 	g.applyQMu.Lock()
-	if len(g.applyQueue) >= 1 {
+	for ; n > 0 && len(g.applyQueue) != 0; n-- {
 		head := g.applyQueue[0]
 		g.applyQueueBytes -= int64(head.payloadBytes)
 		if g.applyQueueBytes < 0 {
@@ -5094,6 +5238,7 @@ func (g *QueueGroup) popApplyHead() {
 				g.pendingApplyByPart[head.partID] = rem
 			}
 		}
+		g.applyQueue[0] = queueGroupApplyEntry{}
 		g.applyQueue = g.applyQueue[1:]
 		if len(g.applyQueue) == 0 {
 			g.applyQueue = nil
@@ -5119,29 +5264,37 @@ func isDeterministicQueueLogicalErr(err error) bool {
 		errors.Is(err, stqueue.ErrInvalidArg)
 }
 
-func (g *QueueGroup) applyQueueEntryToEngine(ctx context.Context, ent queueGroupApplyEntry) error {
-	if g.isStaleDataRecord(ent.partID, ent.env.OwnershipEpoch, ent.lastPartSeq) {
+// applyQueueEntriesToEngine returns the last LSN covered by the index update.
+// the queue head pins the WAL until the partition takes over that pin.
+func (g *QueueGroup) applyQueueEntriesToEngine(ctx context.Context, ent queueGroupApplyEntry, upTo uint64) (uint64, error) {
+	skip := func() (uint64, error) {
+		if err := g.setDBGroupAppliedLSN(ent.lsn); err != nil {
+			return 0, err
+		}
 		if p := g.partition(ent.partID); p != nil {
 			p.popStagedItemKeysThrough(ent.lsn)
 		}
-		return g.setDBGroupAppliedLSN(ent.lsn)
+		return ent.lsn, nil
+	}
+	if g.isStaleDataRecord(ent.partID, ent.env.OwnershipEpoch, ent.lastPartSeq) {
+		return skip()
 	}
 	part := g.partition(ent.partID)
 	if part == nil || part.qv2 == nil {
-		return g.setDBGroupAppliedLSN(ent.lsn)
+		return skip()
 	}
-	defer part.popStagedItemKeysThrough(ent.lsn)
 
 	curMeta := part.poolMeta()
 	part.mu.RLock()
 	recovering := part.recovering
+	hasBase := part.partFS == nil || part.ckptGroupLSN != 0
 	part.mu.RUnlock()
 
 	if curMeta.State == pebblepool.StateDeleted {
-		return g.setDBGroupAppliedLSN(ent.lsn)
+		return skip()
 	}
 	if curMeta.State == pebblepool.StateFrozen && uint64(ent.lastPartSeq) > curMeta.FrozenAtSeq {
-		return ErrPartFrozen
+		return 0, ErrPartFrozen
 	}
 
 	pebbleAlreadyApplied := recovering && uint64(ent.lastPartSeq) <= curMeta.AppliedPartitionSeq
@@ -5149,7 +5302,7 @@ func (g *QueueGroup) applyQueueEntryToEngine(ctx context.Context, ent queueGroup
 	// Ensure queuev2's OwnershipEpoch matches the envelope epoch (monotonic).
 	if ent.env.OwnershipEpoch > part.qv2.OwnershipEpoch() {
 		if err := part.qv2.SetOwnershipEpoch(ent.env.OwnershipEpoch); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
@@ -5171,8 +5324,15 @@ func (g *QueueGroup) applyQueueEntryToEngine(ctx context.Context, ent queueGroup
 	}
 	if applyErr != nil {
 		if !isDeterministicQueueLogicalErr(applyErr) {
-			return g.observeColdErr(applyErr)
+			return 0, g.observeColdErr(applyErr)
 		}
+	}
+	firstLSN := ent.lsn
+	var tailErr error
+	if ent.lsn < upTo && !ent.fromPrimaryQueue && !recovering && hasBase &&
+		curMeta.State == pebblepool.StateActive && curMeta.OwnershipEpoch == uint64(env.OwnershipEpoch) &&
+		curMeta.AppliedPartitionSeq+1 == uint64(env.FirstSeq) && queuev2.IsSingleEnqueueEnvelope(env) {
+		ent, tailErr = g.applyEnqueueTail(ctx, part, ent, upTo)
 	}
 	part.coldGCDirty.Store(true)
 
@@ -5191,11 +5351,11 @@ func (g *QueueGroup) applyQueueEntryToEngine(ctx context.Context, ent queueGroup
 			nextMeta.AppliedGroupLSN = ent.lsn
 		}
 		if err := part.applyPoolDataMeta(nextMeta, ent.lsn); err != nil {
-			return err
+			return 0, err
 		}
 	} else {
 		if err := g.setDBGroupAppliedLSN(ent.lsn); err != nil {
-			return err
+			return 0, err
 		}
 	}
 
@@ -5212,13 +5372,18 @@ func (g *QueueGroup) applyQueueEntryToEngine(ctx context.Context, ent queueGroup
 	if part.recovering && uint64(part.appliedPartSeq) >= curMeta.AppliedPartitionSeq {
 		part.recovering = false
 	}
-	needBaseCkpt := part.partFS != nil && part.ckptGroupLSN == 0 && ent.lsn > 1
+	// the checkpoint must cover every record before it can drop the first WAL pin.
+	part.lastAppliedGroupLSN = max(part.lastAppliedGroupLSN, ent.lsn)
+	if part.minUncheckpointedGroupLSN == 0 || firstLSN < part.minUncheckpointedGroupLSN {
+		part.minUncheckpointedGroupLSN = firstLSN
+	}
+	needBaseCkpt := part.partFS != nil && part.ckptGroupLSN == 0 && firstLSN > 1
 	part.mu.Unlock()
 	if needBaseCkpt {
-		baseLSN := ent.lsn - 1
+		baseLSN := firstLSN - 1
 		written, err := part.writeCkptMeta(baseLSN, 0, 0, true, false)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if written {
 			part.mu.Lock()
@@ -5228,8 +5393,39 @@ func (g *QueueGroup) applyQueueEntryToEngine(ctx context.Context, ent queueGroup
 			part.mu.Unlock()
 		}
 	}
-	part.noteUncheckpointedGroupLSN(ent.lsn)
-	return nil
+	part.popStagedItemKeysThrough(ent.lsn)
+	return ent.lsn, tailErr
+}
+
+// applyEnqueueTail applies each envelope at its own WAL position.  only
+// the index update is shared.  a failed envelope stays at the head for retry.
+func (g *QueueGroup) applyEnqueueTail(ctx context.Context, part *queueGroupPartition, last queueGroupApplyEntry, upTo uint64) (queueGroupApplyEntry, error) {
+	const maxEntries = 64
+	const maxBytes = 1 << 20
+	size := len(last.env.Payload)
+	for i := 1; i < maxEntries && last.lsn < upTo && size < maxBytes; i++ {
+		g.applyQMu.Lock()
+		if i >= len(g.applyQueue) {
+			g.applyQMu.Unlock()
+			break
+		}
+		next := g.applyQueue[i]
+		g.applyQMu.Unlock()
+		size += len(next.env.Payload)
+		if size > maxBytes || next.kind != qApplyKindQueue || next.skip || next.fromPrimaryQueue ||
+			next.partID != part.partID || next.env.OwnershipEpoch != last.env.OwnershipEpoch ||
+			next.lsn != last.lsn+1 || next.env.FirstSeq != last.lastPartSeq+1 ||
+			next.lastPartSeq != next.env.FirstSeq || !queuev2.IsSingleEnqueueEnvelope(next.env) ||
+			g.isStaleDataRecord(next.partID, next.env.OwnershipEpoch, next.lastPartSeq) {
+			break
+		}
+		next.env.GroupLSN = partition.GroupLSN(next.lsn)
+		if err := part.qv2.ApplyEnvelope(ctx, next.env); err != nil && !isDeterministicQueueLogicalErr(err) {
+			return last, g.observeColdErr(err)
+		}
+		last = next
+	}
+	return last, nil
 }
 
 func (s *queueGroupStaging) Truncate(lsn uint64) {
@@ -5261,6 +5457,7 @@ func (s *queueGroupStaging) Truncate(lsn uint64) {
 		g.applyQueue = nil
 		g.applyQueueBytes = 0
 	} else {
+		clear(g.applyQueue[len(kept):])
 		g.applyQueue = kept
 		g.applyQueueBytes = keptBytes
 	}

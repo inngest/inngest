@@ -33,6 +33,8 @@ type Config struct {
 	MaxOpenFDs         int
 	RecoveryWorkers    int
 	DisableAdvise      bool
+	RelocationReads    *ReadCounter
+	TransferReads      *ReadCounter
 }
 
 func (c *Config) normalize() error {
@@ -1420,7 +1422,7 @@ func (s *Store) ReadRecord(ctx context.Context, tenantID uint64, ref PayloadRef)
 	var raw []byte
 	var err error
 	if sealed || recEnd <= flushedOff {
-		raw, err = s.readDiskRange(ctx, tenantID, segName, int64(ref.Offset), int(ref.Length), sealed, gen)
+		raw, err = s.readDiskRange(ctx, nil, tenantID, segName, int64(ref.Offset), int(ref.Length), sealed, gen)
 	} else {
 		var wasSealed bool
 		raw, wasSealed, err = s.readActiveRange(ctx, tenantID, ref.SegmentID, segName, uint64(ref.Offset), uint64(ref.Length), gen)
@@ -1504,7 +1506,7 @@ func (s *Store) readActiveRange(ctx context.Context, tenantID uint64, segID uint
 		if !isSealed {
 			return nil, false, fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
 		}
-		data, err := s.readDiskRange(ctx, tenantID, segName, int64(startOff), int(length), true, expectedGen)
+		data, err := s.readDiskRange(ctx, nil, tenantID, segName, int64(startOff), int(length), true, expectedGen)
 		return data, true, err
 	}
 	if endOff > as.writeOff {
@@ -1519,7 +1521,7 @@ func (s *Store) readActiveRange(ctx context.Context, tenantID uint64, segID uint
 	}
 	if endOff <= as.bufBaseOff {
 		s.writeMu.Unlock()
-		data, err := s.readDiskRange(ctx, tenantID, segName, int64(startOff), int(length), false, expectedGen)
+		data, err := s.readDiskRange(ctx, nil, tenantID, segName, int64(startOff), int(length), false, expectedGen)
 		return data, false, err
 	}
 	// Record straddles disk [startOff, bufBaseOff) and active buffer [bufBaseOff, endOff).
@@ -1529,7 +1531,7 @@ func (s *Store) readActiveRange(ctx context.Context, tenantID uint64, segID uint
 	copy(suffix, as.buf[:suffixLen])
 	s.writeMu.Unlock()
 
-	prefix, err := s.readDiskRange(ctx, tenantID, segName, int64(startOff), int(splitOff-startOff), false, expectedGen)
+	prefix, err := s.readDiskRange(ctx, nil, tenantID, segName, int64(startOff), int(splitOff-startOff), false, expectedGen)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1539,7 +1541,7 @@ func (s *Store) readActiveRange(ctx context.Context, tenantID uint64, segID uint
 	return out, false, nil
 }
 
-func (s *Store) readDiskRange(ctx context.Context, tenantID uint64, segName string, off int64, length int, adviseDontNeed bool, expectedGen uint64) ([]byte, error) {
+func (s *Store) readDiskRange(ctx context.Context, counter *ReadCounter, tenantID uint64, segName string, off int64, length int, adviseDontNeed bool, expectedGen uint64) ([]byte, error) {
 	alignedOff := alignDownInt64(off, PageSize)
 	alignedEnd := alignUpInt64(off+int64(length), PageSize)
 	alignedLen := int(alignedEnd - alignedOff)
@@ -1582,7 +1584,7 @@ func (s *Store) readDiskRange(ctx context.Context, tenantID uint64, segName stri
 	}
 	defer s.fdCache.release(fd)
 
-	n, err := s.preadAlignedFull(fd.file, buf, alignedOff)
+	n, err := s.preadCounted(fd.file, buf, alignedOff, counter)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
@@ -1734,11 +1736,19 @@ func (s *Store) preadAligned(f sys.File, buf []byte, off int64) (int, error) {
 }
 
 func (s *Store) preadAlignedFull(f sys.File, buf []byte, off int64) (int, error) {
+	return s.preadCounted(f, buf, off, nil)
+}
+
+func (s *Store) preadCounted(f sys.File, buf []byte, off int64, counter *ReadCounter) (int, error) {
 	assertInvariant(off >= 0 && off%PageSize == 0, "preadAlignedFull unaligned offset")
 	assertInvariant(len(buf) > 0 && len(buf)%PageSize == 0, "preadAlignedFull unaligned length")
 	total := 0
 	for total < len(buf) {
 		n, err := s.ioPool.Pread(f, buf[total:], off+int64(total))
+		if n > 0 && counter != nil {
+			counter.Calls.Add(1)
+			counter.Bytes.Add(uint64(n))
+		}
 		if n > 0 {
 			total += n
 		}

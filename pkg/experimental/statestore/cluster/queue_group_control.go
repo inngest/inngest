@@ -311,6 +311,11 @@ func (g *QueueGroup) isStaleDataRecord(partID partition.PartitionID, envEpoch pa
 	}
 	engEpoch := partition.OwnershipEpoch(m.OwnershipEpoch)
 	pebSeq := partition.PartitionSeq(m.AppliedPartitionSeq)
+	// a new record cannot be covered by the index.  avoid waiting for
+	// queue apply during follower admission unless replay needs both cuts.
+	if lastSeq == 0 || lastSeq > pebSeq || envEpoch > engEpoch {
+		return envEpoch < engEpoch
+	}
 	qv2Seq := p.durableAppliedSeq()
 	if envEpoch < engEpoch {
 		p.mu.RLock()
@@ -319,15 +324,12 @@ func (g *QueueGroup) isStaleDataRecord(partID partition.PartitionID, envEpoch pa
 		// During recovery when Pebble flushed a later freeze/unfreeze epoch bump
 		// ahead of queue_v2_checkpoint.bin, still replay uncheckpointed items
 		// covered by Pebble so queuev2 restores them.
-		if recovering && lastSeq > 0 && lastSeq > qv2Seq && lastSeq <= pebSeq {
+		if recovering && lastSeq > qv2Seq {
 			return false
 		}
 		return true
 	}
-	if envEpoch == engEpoch && lastSeq > 0 && lastSeq <= pebSeq && lastSeq <= qv2Seq {
-		return true
-	}
-	return false
+	return lastSeq <= qv2Seq
 }
 
 // isStaleControlRecord reports whether a WAL control record is already

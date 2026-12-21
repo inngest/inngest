@@ -102,6 +102,7 @@ type spillPool struct {
 	chunkBytes    int
 	immChunkBytes int
 	inUseBytes    int64
+	cachedBytes   int64
 	peakBytes     int64
 	free          map[int][][]byte
 }
@@ -147,7 +148,25 @@ func (p *spillPool) acquire(size int) ([]byte, bool) {
 		chunk = list[n-1]
 		list[n-1] = nil
 		p.free[size] = list[:n-1]
+		p.cachedBytes -= int64(size)
 	} else {
+		// a queue can switch chunk sizes when other streams open or close.
+		// count idle chunks against the same limit as chunks in use.
+		available := p.maxTotalBytes - p.inUseBytes - int64(size)
+		if p.cachedBytes > available {
+			for sz, chunks := range p.free {
+				for p.cachedBytes > available && len(chunks) > 0 {
+					i := len(chunks) - 1
+					chunks[i] = nil
+					chunks = chunks[:i]
+					p.cachedBytes -= int64(sz)
+				}
+				p.free[sz] = chunks
+				if p.cachedBytes <= available {
+					break
+				}
+			}
+		}
 		chunk = make([]byte, size)
 	}
 	p.inUseBytes += int64(size)
@@ -165,7 +184,8 @@ func (p *spillPool) release(chunk []byte) {
 	sz := len(chunk)
 	assertInvariant(p.inUseBytes >= int64(sz), "spillPool inUseBytes underflow")
 	p.inUseBytes -= int64(sz)
-	if cap(chunk) >= sz {
+	if cap(chunk) == sz {
+		p.cachedBytes += int64(sz)
 		p.free[sz] = append(p.free[sz], chunk[:sz])
 	}
 }
@@ -338,7 +358,16 @@ func (s *Store) getOrCreateStreamBufferWriteLocked(ctx context.Context, class st
 				}
 			}
 		}
-		chunk, err := s.ensureSpillChunkWriteLocked(ctx, s.pool.sizeForClass(streamClassHeavy))
+		size := s.pool.sizeForClass(streamClassHeavy)
+		// keep one normal chunk available for each other heavy queue.
+		// larger sorted runs reduce the pages a claim must read.
+		const target = 2 << 20
+		remaining := s.cfg.MaxOpenHeavyStreams - len(s.heavyBufs) - 1
+		if size == DefaultSpillChunkBytes && s.pool.canAcquire(target) &&
+			int64(remaining) <= (s.pool.maxTotalBytes-s.pool.inUseBytes-target)/int64(size) {
+			size = target
+		}
+		chunk, err := s.ensureSpillChunkWriteLocked(ctx, size)
 		if err != nil {
 			return nil, err
 		}
@@ -539,6 +568,7 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 		clear(s.bufferedItems)
 		clear(s.bufferedLiveGen)
 		clear(s.bufferedByQueue)
+		clear(s.bufferedCountByItem)
 		clear(s.bufferedCountByQueue)
 		clear(s.bufferedOrderDups)
 		s.bufferedSpillCount = 0
@@ -570,6 +600,13 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 	return nil
 }
 
+// each enqueue sequence counts once.  deleting one version must
+// leave the other versions visible to LookupByItemKey.
+type bufferedItemKey struct {
+	queueID uint64
+	itemKey queue.ItemKey
+}
+
 func (s *Store) insertBufferedItemMetaLocked(ek exactKey, okKey orderKey, cp *ColdItem, gen uint64) {
 	qMap := s.bufferedByQueue[ek.queueID]
 	if qMap == nil {
@@ -577,6 +614,7 @@ func (s *Store) insertBufferedItemMetaLocked(ek exactKey, okKey orderKey, cp *Co
 		s.bufferedByQueue[ek.queueID] = qMap
 	}
 	if _, existed := s.bufferedItems[ek]; !existed {
+		s.bufferedCountByItem[bufferedItemKey{ek.queueID, ek.itemKey}]++
 		s.bufferedCountByQueue[ek.queueID]++
 		if _, dup := qMap[okKey]; dup {
 			s.bufferedOrderDups[okKey]++
@@ -600,6 +638,10 @@ func (s *Store) removeBufferedItemMetaLocked(ek exactKey, atMS int64) bool {
 	itemAtMS := prev.AtMS
 	delete(s.bufferedItems, ek)
 	delete(s.bufferedLiveGen, ek)
+	key := bufferedItemKey{ek.queueID, ek.itemKey}
+	if s.bufferedCountByItem[key]--; s.bufferedCountByItem[key] == 0 {
+		delete(s.bufferedCountByItem, key)
+	}
 	if n := s.bufferedCountByQueue[ek.queueID] - 1; n <= 0 {
 		delete(s.bufferedCountByQueue, ek.queueID)
 	} else {

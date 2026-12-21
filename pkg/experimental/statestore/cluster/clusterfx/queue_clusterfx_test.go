@@ -870,6 +870,12 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 			_, ok := gaugeValue(t, gaugeName, nil)
 			require.True(t, ok, "expected Queue v2 metric %s", gaugeName)
 		}
+		for _, source := range []string{"claim", "relocation", "transfer"} {
+			for _, metric := range []string{"inngest_statestore_queue_cold_preads_total", "inngest_statestore_queue_cold_pread_bytes_total"} {
+				_, ok := gaugeValue(t, metric, map[string]string{"source": source})
+				require.True(t, ok, "missing %s for %s", metric, source)
+			}
+		}
 		_, okActive := gaugeValue(t, "inngest_statestore_queue_coldlog_segments", map[string]string{"state": "active"})
 		require.True(t, okActive, "expected active coldlog segment gauge")
 		_, okSealed := gaugeValue(t, "inngest_statestore_queue_coldlog_segments", map[string]string{"state": "sealed"})

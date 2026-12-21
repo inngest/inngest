@@ -84,6 +84,10 @@ type Config struct {
 	// acquired in submitPrimaryOps (for example to sync PartitionSeq floors).
 	BeforeStage func(ctx context.Context) error
 
+	// HasPendingSequentialEnqueue checks external staging before a claim
+	// enters the WAL.  a pending enqueue can make a parallel scan invalid.
+	HasPendingSequentialEnqueue func(queue.PointerKey) bool
+
 	// OnStageEnvelope splits primary replication into two phases:
 	// Phase 1 runs under StageLocker (off commitMu) to stage into the WAL and
 	// enqueue into the ordered apply queue, returning a finish callback.
@@ -180,6 +184,9 @@ type ClaimBatchResp struct {
 	NextAtMS       int64
 	Parked         bool
 	WakeAtMS       int64
+	// RetrySelection keeps the pointer ready after a read collision or
+	// a change to sequential order.  neither requires a new ready event.
+	RetrySelection bool
 }
 
 // ConfirmLeaseReq confirms a volatile provisional reservation into a replicated lease.
@@ -265,15 +272,17 @@ type partitionStripe struct {
 }
 
 type queuedEnvelope struct {
-	env        partition.MutationEnvelope
-	lastSeq    partition.PartitionSeq
-	committed  bool
-	applied    bool
-	aborted    bool
-	closedDone bool
-	done       chan struct{}
-	outcome    *applyOutcome
-	err        error
+	sequentialPointers        []queue.PointerKey
+	sequentialPointersChecked bool
+	env                       partition.MutationEnvelope
+	lastSeq                   partition.PartitionSeq
+	committed                 bool
+	applied                   bool
+	aborted                   bool
+	closedDone                bool
+	done                      chan struct{}
+	outcome                   *applyOutcome
+	err                       error
 }
 
 // closeDoneLocked closes q.done at most once. Caller holds p.commitMu.
@@ -356,8 +365,10 @@ type Partition struct {
 	seq                     *partition.Sequencer
 	qidSeq                  *desc.QueueIDSeq
 	stagedSeq               partition.PartitionSeq
+	admissionSeq            atomic.Uint64
 	committedSeq            partition.PartitionSeq
 	appliedSeq              partition.PartitionSeq
+	appliedSeqAtomic        atomic.Uint64
 	checkpointSeq           partition.PartitionSeq
 	checkpointWALSeq        uint64
 	lastAppliedWALSeq       uint64
@@ -650,6 +661,22 @@ func (p *Partition) CommittedSeq() partition.PartitionSeq {
 	s := p.committedSeq
 	p.commitMu.Unlock()
 	return s
+}
+
+// AdmissionSeq returns the staged sequence for follower gap checks.
+// it includes unapplied records, so it cannot certify a durable cut.
+func (p *Partition) AdmissionSeq() partition.PartitionSeq {
+	return partition.PartitionSeq(p.admissionSeq.Load())
+}
+
+func (p *Partition) setStagedSeqLocked(seq partition.PartitionSeq) {
+	p.stagedSeq = seq
+	p.admissionSeq.Store(uint64(seq))
+}
+
+func (p *Partition) setAppliedSeqLocked(seq partition.PartitionSeq) {
+	p.appliedSeq = seq
+	p.appliedSeqAtomic.Store(uint64(seq))
 }
 
 func (p *Partition) StagedSeq() partition.PartitionSeq {
@@ -1249,6 +1276,10 @@ func (p *Partition) checkColdDuplicateCommitLocked(
 	return true, false, body.GroupID, nil
 }
 
+// only cold index fields go into this pool.  keeping decoded payloads
+// here would retain queue data after the lease ends.
+var coldScanPool = sync.Pool{New: func() any { return new([]coldstore.ColdItem) }}
+
 type dueCandidate struct {
 	atMS                int64
 	itemKey             queue.ItemKey
@@ -1281,6 +1312,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	readGen := p.prov.readGen.Load()
 	if p.closedAtomic.Load() {
 		return ClaimBatchResp{}, queue.ErrClosed
 	}
@@ -1396,6 +1428,22 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 	var live []dueCandidate
 	inProgPtr := p.inProg.CountByPointer(req.Pointer)
 	provPtr := p.prov.CountByPointer(req.Pointer)
+	parallelCold := coldCount > 0 && !seqMode && hotLen == 0
+	var scanBuf *[]coldstore.ColdItem
+	if coldCount > 0 {
+		scanBuf = coldScanPool.Get().(*[]coldstore.ColdItem)
+		defer func() {
+			if cap(*scanBuf) <= 512 {
+				coldScanPool.Put(scanBuf)
+			}
+		}()
+	}
+	var reading []coldstore.ColdItem
+	var readBusy bool
+	if parallelCold {
+		provPtr += p.prov.readingCount(qid)
+		defer func() { p.prov.releaseColdReads(qid, readGen, reading) }()
+	}
 	slack := 2
 	if p.tracker.hasAnyCancels() {
 		slack = 32
@@ -1423,18 +1471,36 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 	for {
 		var coldItems []coldstore.ColdItem
 		var needPayloadCancelCheck bool
+		readBusy = false
 		if coldCount > 0 {
 			coldMutGen = p.coldMutateGen.Load()
 			var err error
-			coldItems, err = p.cold.ScanDueOrder(ctx, qid, cutoffMS, scanLimit)
+			coldItems, err = p.cold.ScanDueOrderInto(ctx, qid, cutoffMS, scanLimit, *scanBuf)
+			*scanBuf = coldItems[:0]
 			if err != nil {
 				return ClaimBatchResp{}, err
 			}
 		}
 
-		// Snapshot per-pointer inProg and prov key sets once per scan iteration
-		// instead of acquiring both mutexes per scanned cold item.
-		if len(coldItems) > 0 {
+		coldLen := len(coldItems)
+		var lastCold coldstore.ColdItem
+		if coldLen > 0 {
+			lastCold = coldItems[coldLen-1]
+		}
+		filteredCold, needPayloadCancelCheck = p.tracker.filterColdCandidatesMeta(req.Pointer, coldItems, coldItems[:0])
+		// a windowed cancel needs the group ID in the payload.  these
+		// scans must keep other versions of the same key until decode.
+		if parallelCold && !needPayloadCancelCheck && !expandedOnce {
+			reading, readBusy = p.selectColdReads(qid, readGen, filteredCold, maxItems)
+			if len(reading) < maxItems && coldLen == scanLimit && scanLimit < maxScanLimit {
+				p.prov.releaseColdReads(qid, readGen, reading)
+				reading = nil
+				scanLimit = min(maxScanLimit, scanLimit*2)
+				continue
+			}
+			filteredCold = reading
+			inProgKeys, provKeys = nil, nil
+		} else if coldLen > 0 {
 			if inProgKeys != nil {
 				clear(inProgKeys)
 			}
@@ -1447,9 +1513,6 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			if p.prov.Len() > 0 {
 				provKeys = p.prov.CopyKeysByPointer(req.Pointer, provKeys)
 			}
-			filteredCold, needPayloadCancelCheck = p.tracker.filterColdCandidatesMeta(req.Pointer, coldItems, filteredCold[:0])
-		} else {
-			filteredCold = filteredCold[:0]
 		}
 
 		// Merge hot + cold metadata before fetching payloads.
@@ -1457,7 +1520,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		// but cold candidates with the same ItemKey (e.g. an older record canceled
 		// by a time-windowed BulkCancel followed by a newer live re-enqueue) must
 		// not suppress each other until cancellation is checked after payload decode.
-		merged = merged[:0]
+		merged = slices.Grow(merged[:0], len(hotCandidates)+len(filteredCold))
 		if len(hotCandidates) > 0 {
 			merged = append(merged, hotCandidates...)
 		}
@@ -1504,10 +1567,10 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 
 		// Resolve payloads lazily in batches of up to maxItems so we never read
 		// cold payloads beyond the needed items.
-		live = live[:0]
+		live = slices.Grow(live[:0], min(maxItems, len(merged)))
 		var liveKeys map[queue.ItemKey]struct{}
-		if maxItems > 1 {
-			liveKeys = make(map[queue.ItemKey]struct{}, maxItems)
+		if maxItems > 1 && len(reading) == 0 {
+			liveKeys = make(map[queue.ItemKey]struct{}, min(maxItems, len(merged)))
 		}
 		var batchColdRefs []coldlog.PayloadRef
 		var batchColdPos []int
@@ -1616,6 +1679,8 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			offset = chunkEnd
 		}
 		if retrySegNotFound {
+			p.prov.releaseColdReads(qid, readGen, reading)
+			reading = nil
 			continue
 		}
 
@@ -1624,11 +1689,10 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		// (for example when >32 canceled cold items precede an earlier cold item
 		// while a later hot item filled live).
 		needMoreCold := false
-		if coldCount > 0 && len(coldItems) == scanLimit && scanLimit < maxScanLimit {
+		if len(reading) == 0 && coldCount > 0 && coldLen == scanLimit && scanLimit < maxScanLimit {
 			if len(live) < maxItems {
 				needMoreCold = true
 			} else if len(live) > 0 {
-				lastCold := coldItems[len(coldItems)-1]
 				lastLive := live[len(live)-1]
 				if lastCold.AtMS < lastLive.atMS ||
 					(lastCold.AtMS == lastLive.atMS && bytes.Compare(lastCold.ItemKey[:], lastLive.itemKey[:]) <= 0) {
@@ -1676,9 +1740,12 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		break
 	}
 
+	if readGen != p.prov.readGen.Load() {
+		return ClaimBatchResp{}, queue.ErrFenced
+	}
 	if len(live) == 0 {
 		rem, nextAt := p.pointerRemainingAndNextAt(ctx, req.Pointer)
-		return ClaimBatchResp{RemainingCount: rem, NextAtMS: nextAt}, nil
+		return ClaimBatchResp{RemainingCount: rem, NextAtMS: nextAt, RetrySelection: readBusy}, nil
 	}
 
 	// Step 3a: Volatile provisional reservation path (0 WAL, 0 hot Arena for cold).
@@ -1688,12 +1755,30 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		allowReserve := func() bool {
 			return !p.closedAtomic.Load() &&
 				p.Role() == RolePrimary &&
+				readGen == p.prov.readGen.Load() &&
 				p.epochAtomic.Load() == uint64(epoch)
 		}
 
+		pendingSeq := false
+		if !seqMode && (p.cfg.DeferEngineApply || p.AdmissionSeq() > partition.PartitionSeq(p.appliedSeqAtomic.Load())) {
+			p.commitMu.Lock()
+			pendingSeq = p.hasPendingSequentialEnqueueLocked(req.Pointer)
+			p.commitMu.Unlock()
+		}
+
 		st.mu.Lock()
+		if !allowReserve() {
+			st.mu.Unlock()
+			return ClaimBatchResp{}, queue.ErrFenced
+		}
 		h, d, found = st.store.LookupByPointer(req.Pointer)
-		if found && allowReserve() {
+		// A parallel scan can skip a busy head. If a pending or applied enqueue
+		// made the pointer sequential during the read, even the first item can be wrong.
+		becameSequential := found && !seqMode && (d.HasFlag(desc.FlagSequential) ||
+			pendingSeq ||
+			(p.cfg.HasPendingSequentialEnqueue != nil && p.cfg.HasPendingSequentialEnqueue(req.Pointer)))
+		if found && d.QueueID() == qid && !becameSequential &&
+			!p.tracker.isPointerPaused(req.Pointer) {
 			if !d.HasFlag(desc.FlagParked) || func() bool {
 				ps, has := st.store.GetParkSide(h)
 				return !has || nowMS >= ps.WakeAtMS
@@ -1748,6 +1833,10 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 						return ClaimBatchResp{}, rerr
 					}
 					if !reserved {
+						if !allowReserve() {
+							st.mu.Unlock()
+							return ClaimBatchResp{}, queue.ErrFenced
+						}
 						continue
 					}
 					_, _ = st.store.AddProvisional(h, 1)
@@ -1781,6 +1870,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			Items:          claimed,
 			RemainingCount: rem,
 			NextAtMS:       nextAt,
+			RetrySelection: becameSequential,
 		}, nil
 	}
 
@@ -1804,7 +1894,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		}
 	}
 
-	out, err := p.submitPrimaryOps(ctx, ops)
+	out, err := p.submitPrimaryOpsWithSelection(ctx, ops, &claimSelection{readGen: readGen, qid: qid, sequential: seqMode})
 	if err != nil {
 		return ClaimBatchResp{}, err
 	}
@@ -1841,6 +1931,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		Items:          claimed,
 		RemainingCount: rem,
 		NextAtMS:       nextAt,
+		RetrySelection: out.prevalidatedReject,
 	}, nil
 }
 

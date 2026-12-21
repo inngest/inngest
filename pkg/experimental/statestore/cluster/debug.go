@@ -230,6 +230,13 @@ type QueueV2Debug struct {
 	FollowerColdPayloadReads uint64 `json:"follower_cold_payload_reads"`
 	FollowerExactIndexProbes uint64 `json:"follower_exact_index_probes"`
 	ApplyErrorsTotal         uint64 `json:"apply_errors_total"`
+
+	ColdClaimReadsTotal          uint64 `json:"cold_claim_reads_total"`
+	ColdClaimReadBytesTotal      uint64 `json:"cold_claim_read_bytes_total"`
+	ColdRelocationReadsTotal     uint64 `json:"cold_relocation_reads_total"`
+	ColdRelocationReadBytesTotal uint64 `json:"cold_relocation_read_bytes_total"`
+	ColdTransferReadsTotal       uint64 `json:"cold_transfer_reads_total"`
+	ColdTransferReadBytesTotal   uint64 `json:"cold_transfer_read_bytes_total"`
 }
 
 // QueueColdGateDebug reports the use of coldGateMu in one queue shard and the
@@ -735,6 +742,13 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 			FollowerColdPayloadReads: vm.FollowerColdPayloadReads,
 			FollowerExactIndexProbes: vm.FollowerExactIndexProbes,
 			ApplyErrorsTotal:         vm.ApplyErrorsTotal,
+
+			ColdClaimReadsTotal:          vm.ColdClaimReadsTotal,
+			ColdClaimReadBytesTotal:      vm.ColdClaimReadBytesTotal,
+			ColdRelocationReadsTotal:     vm.ColdRelocationReadsTotal,
+			ColdRelocationReadBytesTotal: vm.ColdRelocationReadBytesTotal,
+			ColdTransferReadsTotal:       vm.ColdTransferReadsTotal,
+			ColdTransferReadBytesTotal:   vm.ColdTransferReadBytesTotal,
 		}
 		if w := n.shardWAL(ms.shardID); w != nil {
 			sd.CommittedLSN = max(sd.CommittedLSN, w.CommittedLSN(ms.shardID))

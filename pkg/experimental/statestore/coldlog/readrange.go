@@ -200,8 +200,9 @@ func (s *Store) ReadRangeInto(ctx context.Context, segID uint64, offset uint64, 
 
 	defer s.releaseReadPinEntry(seg)
 
+	counter := rangeReadCounter(ctx)
 	if sealed || endOff <= flushedOff {
-		view, rerr := s.readDiskRangeInto(segName, int64(offset), int(length), dst[:alignedLen], sealed, gen)
+		view, rerr := s.readDiskRangeInto(counter, segName, int64(offset), int(length), dst[:alignedLen], sealed, gen)
 		if rerr != nil {
 			if sealed && !isNonFatalReadErr(rerr) {
 				s.latchHalt(rerr)
@@ -211,7 +212,7 @@ func (s *Store) ReadRangeInto(ctx context.Context, segID uint64, offset uint64, 
 		return view, sealed, nil
 	}
 
-	view, wasSealed, rerr := s.readActiveRangeInto(segID, segName, offset, length, dst[:alignedLen], gen)
+	view, wasSealed, rerr := s.readActiveRangeInto(counter, segID, segName, offset, length, dst[:alignedLen], gen)
 	if wasSealed {
 		sealed = true
 	}
@@ -224,9 +225,8 @@ func (s *Store) ReadRangeInto(ctx context.Context, segID uint64, offset uint64, 
 	return view, sealed, nil
 }
 
-func (s *Store) readDiskRangeInto(segName string, off int64, length int, alignedDst []byte, adviseDontNeed bool, expectedGen uint64) ([]byte, error) {
+func (s *Store) readDiskRangeInto(counter *ReadCounter, segName string, off int64, length int, alignedDst []byte, adviseDontNeed bool, expectedGen uint64) ([]byte, error) {
 	alignedOff := alignDownInt64(off, PageSize)
-	alignedLen := len(alignedDst)
 
 	s.metaMu.Lock()
 	if s.closed {
@@ -247,7 +247,7 @@ func (s *Store) readDiskRangeInto(segName string, off int64, length int, aligned
 	}
 	defer s.fdCache.release(fd)
 
-	n, err := s.preadAlignedFull(fd.file, alignedDst, alignedOff)
+	n, err := s.preadCounted(fd.file, alignedDst, alignedOff, counter)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
@@ -255,15 +255,19 @@ func (s *Store) readDiskRangeInto(segName string, off int64, length int, aligned
 	if n < relStart+length {
 		return nil, fmt.Errorf("%w: short read (%d < %d)", ErrCorruptSegment, n, relStart+length)
 	}
-	if adviseDontNeed && !s.cfg.DisableAdvise {
+	// adjacent records can share the first and last pages.  evict
+	// only pages covered in full by the requested range.
+	first := alignUpInt64(off, PageSize)
+	end := alignDownInt64(off+int64(length), PageSize)
+	if adviseDontNeed && !s.cfg.DisableAdvise && end > first {
 		if adv, ok := fd.file.(sys.PageCacheAdviser); ok {
-			_ = adv.AdviseDontNeed(alignedOff, int64(alignedLen))
+			_ = adv.AdviseDontNeed(first, end-first)
 		}
 	}
 	return alignedDst[relStart : relStart+length : relStart+length], nil
 }
 
-func (s *Store) readActiveRangeInto(segID uint64, segName string, startOff, length uint64, alignedDst []byte, expectedGen uint64) ([]byte, bool, error) {
+func (s *Store) readActiveRangeInto(counter *ReadCounter, segID uint64, segName string, startOff, length uint64, alignedDst []byte, expectedGen uint64) ([]byte, bool, error) {
 	endOff := startOff + length
 
 	s.writeMu.Lock()
@@ -296,7 +300,7 @@ func (s *Store) readActiveRangeInto(segID uint64, segName string, startOff, leng
 		if !isSealed {
 			return nil, false, fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
 		}
-		view, err := s.readDiskRangeInto(segName, int64(startOff), int(length), alignedDst, true, expectedGen)
+		view, err := s.readDiskRangeInto(counter, segName, int64(startOff), int(length), alignedDst, true, expectedGen)
 		return view, true, err
 	}
 	if endOff > as.writeOff {
@@ -310,7 +314,7 @@ func (s *Store) readActiveRangeInto(segID uint64, segName string, startOff, leng
 	}
 	if endOff <= as.bufBaseOff {
 		s.writeMu.Unlock()
-		view, err := s.readDiskRangeInto(segName, int64(startOff), int(length), alignedDst, false, expectedGen)
+		view, err := s.readDiskRangeInto(counter, segName, int64(startOff), int(length), alignedDst, false, expectedGen)
 		return view, false, err
 	}
 	// Straddles disk [startOff, bufBaseOff) and active buffer [bufBaseOff, endOff).
@@ -323,7 +327,7 @@ func (s *Store) readActiveRangeInto(segID uint64, segName string, startOff, leng
 	prefixLen := int(splitOff - startOff)
 	alignedOff := alignDownInt64(int64(startOff), PageSize)
 	prefixAlignedLen := int(alignUpInt64(int64(splitOff), PageSize) - alignedOff)
-	prefixView, err := s.readDiskRangeInto(segName, int64(startOff), prefixLen, alignedDst[:prefixAlignedLen], false, expectedGen)
+	prefixView, err := s.readDiskRangeInto(counter, segName, int64(startOff), prefixLen, alignedDst[:prefixAlignedLen], false, expectedGen)
 	if err != nil {
 		return nil, false, err
 	}

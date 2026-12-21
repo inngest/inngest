@@ -441,13 +441,15 @@ const (
 // group-commit delay lets writes share one flush, but AppendTermBarrier syncs
 // immediately so the start of the new term survives a restart.
 type WAL struct {
-	mu             lockrank.WALMutex
-	leaderCond     *sync.Cond
-	flushing       bool
-	reclaiming     bool
-	inFlightMaxSeq uint64
-	activeReplays  int
-	closing        bool
+	mu              lockrank.WALMutex
+	leaderCond      *sync.Cond
+	flushing        bool
+	reclaiming      bool
+	inFlightMaxSeq  uint64
+	inFlightCommits []checkpointEntry
+	inFlightDone    <-chan struct{}
+	activeReplays   int
+	closing         bool
 
 	fs               sys.FileStore
 	lock             io.Closer // lockName on fs, nil when fs is not a sys.Locker
@@ -3123,6 +3125,8 @@ func (w *WAL) leadFlushLocked() error {
 		}
 	}
 
+	w.inFlightCommits = batchCommits
+	w.inFlightDone = batchDone
 	w.mu.Unlock()
 
 	var ioErr error
@@ -3167,6 +3171,8 @@ func (w *WAL) leadFlushLocked() error {
 
 	w.mu.Lock()
 
+	w.inFlightCommits = nil
+	w.inFlightDone = nil
 	if w.detachedBytes != 0 {
 		w.detachedBytes = 0
 		w.pendingBytesAtomic.Store(int64(w.pendingBytes))
@@ -4605,6 +4611,35 @@ func (w *WAL) RecordCommittedLSN(shardID uint32, lsn uint64) {
 		w.commitMu.Unlock()
 	}
 	w.mu.RUnlock()
+}
+
+// WaitForCommitBatch waits up to one millisecond for a WAL write that
+// includes this commit point.  a stalled write must not block another
+// shard from saving wal.ckpt.  always call PersistCommittedLSN afterward.
+func (w *WAL) WaitForCommitBatch(shardID uint32, lsn uint64) {
+	w.mu.RLock()
+	var done <-chan struct{}
+	entries := w.inFlightCommits
+	if len(entries) > 0 && !w.halted && !w.closing {
+		i := sort.Search(len(entries), func(i int) bool { return entries[i].ShardID >= shardID })
+		if i < len(entries) && entries[i].ShardID == shardID && entries[i].LSN >= lsn {
+			w.commitMu.RLock()
+			if w.persistedCommitted[shardID] < lsn {
+				done = w.inFlightDone
+			}
+			w.commitMu.RUnlock()
+		}
+	}
+	w.mu.RUnlock()
+	if done != nil {
+		expired := make(chan struct{})
+		timer := w.clock.AfterFunc(time.Millisecond, func() { close(expired) })
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-expired:
+		}
+	}
 }
 
 // PersistCommittedLSN stores the commit watermark for shardID in wal.ckpt

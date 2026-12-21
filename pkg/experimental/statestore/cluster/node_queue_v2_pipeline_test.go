@@ -13,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
 	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -238,6 +239,9 @@ func TestNodeQueueV2PipelinedConfirmAckAndVolatileClaim(t *testing.T) {
 
 	// Verify coldlog Pread counting fired on primary cold reads!
 	vmCold := pri.V2MetricsSnapshot()
+	require.Positive(t, vmCold.ColdClaimReadsTotal)
+	require.Positive(t, vmCold.ColdClaimReadBytesTotal)
+	require.LessOrEqual(t, vmCold.ColdClaimReadBytesTotal, vmCold.ColdReadBytesTotal)
 	require.Greater(t, vmCold.ColdReadsTotal, uint64(0), "ColdReadsTotal must be > 0 after cold claims")
 	require.Greater(t, vmCold.ColdReadBytesTotal, uint64(0), "ColdReadBytesTotal must be > 0 after cold claims")
 
@@ -961,4 +965,260 @@ func TestNodeQueueV2CommitLeaseLogicalFailRacingEnqueueNoFalseDuplicate(t *testi
 	require.Len(t, cbX.Items, 1)
 	require.Equal(t, itemXKey, cbX.Items[0].ItemKey)
 	require.Equal(t, []byte("payload-X-winner"), cbX.Items[0].Payload)
+}
+
+func TestQueueGroupDefersColdSSTUntilMaintenance(t *testing.T) {
+	for _, role := range []queuev2.Role{queuev2.RolePrimary, queuev2.RoleFollower} {
+		t.Run(fmt.Sprint(role), func(t *testing.T) {
+			ctx := context.Background()
+			clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+			g, ids := openTestPipelinedQueueGroup(t, 4401, clk, role, role == queuev2.RoleFollower, 1)
+			cs := g.partition(ids[0]).coldStore
+			put := func(seq uint64) {
+				_, err := cs.PutDirectCold(ctx, coldstore.SpillEntry{
+					QueueID: 1, AtMS: clk.NowMS() + 120000, ItemKey: stqueue.ItemKey{byte(seq)},
+					EnqueueSeq: seq, WALSeq: seq, Payload: []byte("cold"),
+				})
+				require.NoError(t, err)
+			}
+			put(1)
+			require.NoError(t, cs.FlushSpillBuffers(ctx))
+			clk.Advance(coldstore.DefaultMaxPendingDeltaAge + time.Second)
+			require.True(t, cs.NeedsSSTFlush())
+			put(2)
+			require.True(t, cs.NeedsSSTFlush())
+			require.Zero(t, g.V2MetricsSnapshot().SSTIngestsTotal)
+			flushed, err := g.FlushColdPendingSSTIfNeeded(ctx)
+			require.NoError(t, err)
+			require.True(t, flushed)
+			require.False(t, cs.NeedsSSTFlush())
+			require.Equal(t, uint64(1), g.V2MetricsSnapshot().SSTIngestsTotal)
+		})
+	}
+}
+
+func TestNodeQueueV2MaintKeepsYoungPendingDeltaScheduledUntilAgeFlush(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	leaseTTL := time.Hour
+	maxDrift := 50 * time.Millisecond
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "mem-leader",
+		LeaderAddr: "mem-leader",
+		LeaseTTL:   leaseTTL,
+		MaxDrift:   maxDrift,
+	})
+	mt := NewMemTransport(clk)
+
+	nodeIDs := []string{"maint-n1", "maint-n2"}
+	azs := []string{"az-a", "az-b"}
+	addrs := map[string]string{
+		"maint-n1": "maint-n1:9000",
+		"maint-n2": "maint-n2:9000",
+	}
+	initNodes := make([]NodeRow, len(nodeIDs))
+	for i, id := range nodeIDs {
+		initNodes[i] = NodeRow{
+			ID:     id,
+			Addr:   addrs[id],
+			AZ:     azs[i],
+			BootID: id + "-boot-1",
+			Voter:  true,
+		}
+	}
+	_, err := coord.Propose(ctx, Command{
+		Type:           CmdInit,
+		Nodes:          initNodes,
+		RF:             2,
+		NumQueueShards: 1,
+		LeaseTTLMS:     leaseTTL.Milliseconds(),
+		MaxDriftMS:     maxDrift.Milliseconds(),
+	})
+	require.NoError(t, err)
+
+	nodes := make(map[string]*Node, len(nodeIDs))
+	for i, id := range nodeIDs {
+		seed := uint64(4500 + i*100)
+		nodeSeed := seed
+		node, nerr := NewNode(NodeConfig{
+			NodeID:      id,
+			Addr:        addrs[id],
+			AZ:          azs[i],
+			BootID:      id + "-boot-1",
+			Clock:       clk,
+			Coordinator: coord,
+			Transport:   mt.Client(addrs[id]),
+			WALFS:       sim.NewSimFS(sim.NewRand(nodeSeed)),
+			ShardFSFactory: func(shardID uint32, _ ShardKind) (sys.FileStore, sys.FileStore, sys.FileStore, error) {
+				s := nodeSeed + uint64(shardID)*17
+				return sim.NewSimFS(sim.NewRand(s + 1)), sim.NewSimFS(sim.NewRand(s + 2)), sim.NewSimFS(sim.NewRand(s + 3)), nil
+			},
+			ReportInterval:              24 * time.Hour,
+			KVCommitPersistInterval:     24 * time.Hour,
+			KVSweepInterval:             24 * time.Hour,
+			QueueLeaderInterval:         24 * time.Hour,
+			QueueMaintInterval:          24 * time.Hour,
+			RunMaintInterval:            -1,
+			KeyTTL:                      24 * time.Hour,
+			KVCacheBytes:                32 << 20,
+			KVMinBlockCacheBytes:        4 << 20,
+			KVMemTableBytes:             2 << 20,
+			QueueV2:                     true,
+			QueueUseMemCold:             true,
+			QueueUseMemColdIndex:        true,
+			QueueColdIndexMemTableBytes: 2 << 20,
+			QueueDirectColdLeadMS:       60_000,
+			QueueColdLogSegmentBytes:    64 << 10,
+			QueueColdLogSealIdleAge:     50 * time.Millisecond,
+		})
+		require.NoError(t, nerr)
+		nodes[id] = node
+		mt.Register(addrs[id], node.HandleRPC)
+	}
+	t.Cleanup(func() {
+		for _, id := range nodeIDs {
+			_ = nodes[id].Close()
+		}
+	})
+
+	tbl := coord.Table()
+	require.Len(t, tbl.QueueShardIDs, 1)
+	sid := tbl.QueueShardIDs[0]
+	sr := tbl.Shards[sid]
+	priID := sr.Primary
+	var folID string
+	for _, id := range nodeIDs {
+		if id != priID {
+			folID = id
+			break
+		}
+	}
+	require.NotEmpty(t, priID)
+	require.NotEmpty(t, folID)
+
+	priNode := nodes[priID]
+	folNode := nodes[folID]
+
+	// Start follower before primary so the initial term barrier replicates without backoff.
+	require.NoError(t, folNode.Start(ctx))
+	require.NoError(t, priNode.Start(ctx))
+
+	require.Eventually(t, func() bool {
+		clk.Advance(5 * time.Millisecond)
+		rep := priNode.Replica(sid)
+		qg := priNode.QueueGroup(sid)
+		fqg := folNode.QueueGroup(sid)
+		return rep != nil && rep.IsOpen() &&
+			qg != nil && !qg.IsFenced() &&
+			fqg != nil && !fqg.NeedsCatchup()
+	}, 10*time.Second, 5*time.Millisecond)
+
+	cli, err := NewClient(ClientConfig{
+		Clock:       clk,
+		Coordinator: coord,
+		Transport:   mt.Client("client:9000"),
+	})
+	require.NoError(t, err)
+	defer cli.Close()
+
+	scope := findQueueGroupForShard(t, tbl, sid, 0xCA90)
+	ptr := makeQueuePointerForGroup(scope, 1, 1)
+	_, err = cli.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("young-delta-cold-1"),
+		GroupID: makeQueueV2Scope16(0xCA91, 1),
+		AtMS:    clk.NowMS() + 300_000,
+		Payload: bytes.Repeat([]byte{'d'}, 1024),
+	})
+	require.NoError(t, err)
+
+	type replicaCase struct {
+		name string
+		node *Node
+		qg   *QueueGroup
+		part *queueGroupPartition
+	}
+	replicas := []replicaCase{
+		{name: "primary", node: priNode, qg: priNode.QueueGroup(sid)},
+		{name: "follower", node: folNode, qg: folNode.QueueGroup(sid)},
+	}
+
+	// Ensure both primary and follower have applied the replicated enqueue and
+	// flushed spill buffers into their active coldlog segment + pendingDelta.
+	for i := range replicas {
+		rc := &replicas[i]
+		require.Eventually(t, func() bool {
+			return rc.qg.CommittedLSN() >= priNode.QueueGroup(sid).CommittedLSN()
+		}, 5*time.Second, 5*time.Millisecond, "%s did not receive replicated commit", rc.name)
+		require.NoError(t, rc.qg.FlushPendingReplicatedContext(ctx))
+		parts := rc.qg.sortedPartitionsSnapshot()
+		require.NotEmpty(t, parts)
+		for _, p := range parts {
+			if p.coldStore != nil && p.coldStore.Stats().SpillPoolInUseBytes > 0 {
+				rc.part = p
+				break
+			}
+		}
+		if rc.part == nil {
+			for _, p := range parts {
+				if p.coldStore != nil {
+					require.NoError(t, p.coldStore.FlushSpillBuffers(ctx))
+					if p.coldStore.Stats().PendingDeltaEntries > 0 {
+						rc.part = p
+						break
+					}
+				}
+			}
+		} else {
+			require.NoError(t, rc.part.coldStore.FlushSpillBuffers(ctx))
+		}
+		require.NotNil(t, rc.part, "%s must have a partition with pendingDelta", rc.name)
+		require.Equal(t, uint64(1), rc.part.coldStore.Stats().PendingDeltaEntries, rc.name)
+		require.False(t, rc.part.coldStore.NeedsSSTFlush(), rc.name)
+		require.Positive(t, rc.part.coldStore.WALReclaimFloor(), rc.name)
+	}
+
+	// Advance clock past QueueColdLogSealIdleAge (50ms), well below DefaultMaxPendingDeltaAge (5s).
+	clk.Advance(100 * time.Millisecond)
+
+	// Pass 1 seals the idle segment; Pass 2 runs against the already-sealed segment
+	// while pendingDelta is still young (< 5s). queueMaintDirty must stay scheduled
+	// on both primary and follower.
+	for _, rc := range replicas {
+		rc.node.runQueueMaintPass(ctx)
+		require.GreaterOrEqual(t, rc.qg.V2MetricsSnapshot().ColdLogSealedSegments, int64(1), "%s must seal idle segment", rc.name)
+		require.Zero(t, rc.qg.V2MetricsSnapshot().SSTIngestsTotal, "%s must not flush young pendingDelta yet", rc.name)
+
+		rc.node.queueMaintVisitedShards.Store(0)
+		rc.node.runQueueMaintPass(ctx)
+		require.Equal(t, uint64(1), rc.node.queueMaintVisitedShards.Load(), "%s pass 2 must visit shard", rc.name)
+		require.Zero(t, rc.qg.V2MetricsSnapshot().SSTIngestsTotal, "%s pass 2 must still defer young pendingDelta", rc.name)
+		require.False(t, rc.part.coldStore.NeedsSSTFlush(), rc.name)
+		require.Equal(t, uint64(1), rc.part.coldStore.Stats().PendingDeltaEntries, rc.name)
+		require.Positive(t, rc.part.coldStore.WALReclaimFloor(), rc.name)
+		require.True(t, rc.qg.HasMaintenanceWork(), "%s HasMaintenanceWork must stay true for young pendingDelta", rc.name)
+		require.Equal(t, 1, rc.node.queueMaintDirty.Len(), "%s shard must remain in queueMaintDirty", rc.name)
+	}
+
+	// Advance SimClock past DefaultMaxPendingDeltaAge. With zero new writes and
+	// zero manual MarkDirty calls, the next runQueueMaintPass must flush the SST
+	// and clear coldStore.WALReclaimFloor() on both primary and follower.
+	clk.Advance(coldstore.DefaultMaxPendingDeltaAge + time.Second)
+	for _, rc := range replicas {
+		require.True(t, rc.part.coldStore.NeedsSSTFlush(), rc.name)
+		rc.node.queueMaintVisitedShards.Store(0)
+		rc.node.runQueueMaintPass(ctx)
+		require.Equal(t, uint64(1), rc.node.queueMaintVisitedShards.Load(), "%s pass 3 must visit scheduled shard", rc.name)
+		require.Equal(t, uint64(1), rc.qg.V2MetricsSnapshot().SSTIngestsTotal, "%s pass 3 must flush aged pendingDelta SST", rc.name)
+		require.Zero(t, rc.part.coldStore.Stats().PendingDeltaEntries, rc.name)
+		require.Zero(t, rc.part.coldStore.WALReclaimFloor(), "%s coldStore WALReclaimFloor must clear after SST flush", rc.name)
+
+		// One follow-up pass observes idle state and drops the shard cleanly.
+		rc.node.runQueueMaintPass(ctx)
+		require.False(t, rc.qg.HasMaintenanceWork(), "%s must return to idle after SST flush", rc.name)
+		require.Zero(t, rc.node.queueMaintDirty.Len(), "%s must drop from queueMaintDirty when idle", rc.name)
+	}
 }

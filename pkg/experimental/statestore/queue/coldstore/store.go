@@ -27,8 +27,8 @@ const (
 	DefaultHeavyPointerThresholdBytes int64         = 256 << 10 // 256 KiB
 	DefaultMaxSegmentsPerSST          int           = 64
 	DefaultMaxSSTDueSpanMS            int64         = 30_000 // 30s
-	DefaultMinEntriesForDueSpanSST    int           = 512
-	DefaultMinBytesForDueSpanSST      int64         = 256 << 10 // 256 KiB
+	DefaultMinEntriesForDueSpanSST    int           = 4096
+	DefaultMinBytesForDueSpanSST      int64         = 4 << 20
 	DefaultMaxPendingDeltaAge         time.Duration = 5 * time.Second
 	DefaultMaxPendingDeltaEntries     int           = 16_384
 	DefaultHardPendingDeltaEntries    int           = 65_536
@@ -257,6 +257,7 @@ type Store struct {
 	bufferedItems          map[exactKey]*ColdItem
 	bufferedLiveGen        map[exactKey]uint64
 	bufferedByQueue        map[uint64]map[orderKey]*ColdItem
+	bufferedCountByItem    map[bufferedItemKey]int
 	bufferedCountByQueue   map[uint64]int
 	bufferedOrderDups      map[orderKey]int
 	flushingExact          map[exactKey]*ColdItem
@@ -270,6 +271,7 @@ type Store struct {
 	buildPostExcludes      [][]byte
 	buildExcludedManifests map[uint64]struct{}
 	buildModifiedElig      map[eligKey]struct{}
+	indexedAcks            map[*indexedAck]struct{}
 	buildExcludeStoreMeta  bool
 	inFlightDeleted        map[exactKey]int
 	relocWatchers          map[*relocWatcher]struct{}
@@ -283,6 +285,7 @@ type Store struct {
 	groupCancels           map[uint64]uint64
 	maxCancelSeq           uint64
 	sweptCancelSeq         map[uint64]uint64
+	sparseSegments         map[uint64]sparseSample
 	manifests              map[uint64]SegmentManifest
 	dirtyManifests         map[uint64]struct{}
 	storeMeta              StoreMeta
@@ -342,6 +345,7 @@ func Open(cfg Config) (*Store, error) {
 		bufferedItems:        make(map[exactKey]*ColdItem),
 		bufferedLiveGen:      make(map[exactKey]uint64),
 		bufferedByQueue:      make(map[uint64]map[orderKey]*ColdItem),
+		bufferedCountByItem:  make(map[bufferedItemKey]int),
 		bufferedCountByQueue: make(map[uint64]int),
 		bufferedOrderDups:    make(map[orderKey]int),
 		inFlightDeleted:      make(map[exactKey]int),
@@ -457,6 +461,7 @@ func (s *Store) recoverFromIndex() error {
 	bloom := s.bloom.Load()
 	var bloomCount uint64
 	segStats := make(map[uint64]*segScanStats)
+	eligibility := make(map[eligKey]recoveryTotals)
 	low, up = familyBounds(FamilyExactItem)
 	if err := s.scanRange(low, up, func(k, v []byte) error {
 		qID, itemKey, enqSeq, err := DecodeExactItemKey(k)
@@ -467,6 +472,15 @@ func (s *Store) recoverFromIndex() error {
 		if err != nil {
 			return err
 		}
+		// Lazy cancels leave physical order keys in the eligibility count.
+		ek := eligKey{atMS: ev.AtMS, queueID: qID}
+		totals := eligibility[ek]
+		totals.exact++
+		if totals.minExact == 0 || (enqSeq > 0 && enqSeq < totals.minExact) {
+			totals.minExact = enqSeq
+		}
+		totals.lastExact = max(totals.lastExact, enqSeq)
+		eligibility[ek] = totals
 		segID := ev.Ref.SegmentID
 		var st *segScanStats
 		if segID != 0 {
@@ -520,6 +534,12 @@ func (s *Store) recoverFromIndex() error {
 		return err
 	}
 	s.bloomInserts.Store(bloomCount)
+	frozen := s.frozenAtOpen()
+	if !frozen {
+		if err := s.recoverEligibility(eligibility); err != nil {
+			return err
+		}
+	}
 
 	// 6. Reconcile coldlog segments and SegmentManifests authoritatively against
 	// the full 0x7B scan so a crash between IngestSortedSST and persistSSTMetadata
@@ -597,7 +617,7 @@ func (s *Store) recoverFromIndex() error {
 			staleManifestIDs = append(staleManifestIDs, segID)
 		}
 	}
-	if len(staleManifestIDs) > 0 {
+	if len(staleManifestIDs) > 0 && !frozen {
 		if err := s.applyIndex(func(w IndexWriter) error {
 			var mKey [SegmentManifestKeyL]byte
 			for _, segID := range staleManifestIDs {
@@ -777,12 +797,14 @@ func (s *Store) Close() error {
 	clear(s.bufferedItems)
 	clear(s.bufferedLiveGen)
 	clear(s.bufferedByQueue)
+	clear(s.bufferedCountByItem)
 	clear(s.bufferedCountByQueue)
 	clear(s.bufferedOrderDups)
 	clear(s.relocRemap)
 	s.relocRemapEntries = 0
 	clear(s.scanHeadFloor)
 	s.scanHeadGen++
+	clear(s.sparseSegments)
 	s.metaMu.Unlock()
 	s.writeMu.Unlock()
 	return nil
@@ -1102,17 +1124,29 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 	// 0x79 EnqueueSeq ownership, read 0x7A eligibility count, update manifest +
 	// queue backlog + WAL floor pin under metaMu, and stage all mutations atomically.
 	var (
-		prevMan          SegmentManifest
-		hadPrevMan       bool
 		prevDirty        bool
 		updatedSeg       uint64
 		mutatedMan       bool
+		decLiveCount     uint32
+		decDeadCount     uint32
+		decLiveBytes     uint64
 		deletedOrderInDB bool
 		metaBytes        uint64
 		schedBytes       uint64
 		decBacklog       int64
 	)
 	if err := s.applyIndex(func(w IndexWriter) error {
+		prevDirty = false
+		updatedSeg = 0
+		mutatedMan = false
+		decLiveCount = 0
+		decDeadCount = 0
+		decLiveBytes = 0
+		deletedOrderInDB = false
+		metaBytes = 0
+		schedBytes = 0
+		decBacklog = 0
+
 		// Phase 2a: Read live Pebble state under applyMu BEFORE acquiring metaMu.
 		existedInDB := false
 		targetSegID := removedSegID
@@ -1188,22 +1222,30 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 		}
 		if targetSegID != 0 {
 			if m, mok := s.manifests[targetSegID]; mok {
-				prevMan = m
-				hadPrevMan = true
 				_, prevDirty = s.dirtyManifests[targetSegID]
 				updatedSeg = targetSegID
 				if m.LiveCount > 0 {
 					m.LiveCount--
+					decLiveCount = 1
 				}
 				m.DeadCount++
+				decDeadCount = 1
 				if uint64(targetEncLen) <= m.LiveBytes {
-					m.LiveBytes -= uint64(targetEncLen)
+					decLiveBytes = uint64(targetEncLen)
+					m.LiveBytes -= decLiveBytes
 				} else {
+					decLiveBytes = m.LiveBytes
 					m.LiveBytes = 0
 				}
 				s.manifests[targetSegID] = m
-				delete(s.dirtyManifests, targetSegID)
-				newMan = m
+				pending, overlap := s.pendingIndexedAckDeltaMetaLocked(targetSegID)
+				if overlap {
+					newMan = applyAckDeltaToManifest(m, pending)
+					s.dirtyManifests[targetSegID] = struct{}{}
+				} else {
+					newMan = m
+					delete(s.dirtyManifests, targetSegID)
+				}
 				writeManifest = true
 				mutatedMan = true
 				if s.buildActive {
@@ -1261,11 +1303,22 @@ func (s *Store) DeleteItemWithWALSeq(ctx context.Context, queueID uint64, atMS i
 		}
 		return nil
 	}); err != nil {
-		if mutatedMan && hadPrevMan {
+		if mutatedMan || decBacklog > 0 {
 			s.metaMu.Lock()
-			s.manifests[updatedSeg] = prevMan
-			if prevDirty {
-				s.dirtyManifests[updatedSeg] = struct{}{}
+			if mutatedMan {
+				if cur, ok := s.manifests[updatedSeg]; ok {
+					cur.LiveCount += decLiveCount
+					cur.LiveBytes += decLiveBytes
+					if cur.DeadCount >= decDeadCount {
+						cur.DeadCount -= decDeadCount
+					} else {
+						cur.DeadCount = 0
+					}
+					s.manifests[updatedSeg] = cur
+					if prevDirty {
+						s.dirtyManifests[updatedSeg] = struct{}{}
+					}
+				}
 			}
 			if decBacklog > 0 {
 				s.queueBacklogBytes[queueID] += decBacklog
@@ -1778,7 +1831,7 @@ func (s *Store) LookupByItemKey(ctx context.Context, queueID uint64, itemKey que
 		s.metaMu.Unlock()
 		return ColdItem{}, false, ErrClosed
 	}
-	hasBuffered := s.bufferedCountByQueue[queueID] > 0
+	hasBuffered := s.bufferedCountByItem[bufferedItemKey{queueID, itemKey}] > 0
 	s.metaMu.Unlock()
 	if hasBuffered {
 		if err := s.flushSpillBuffersForQueue(ctx, queueID); err != nil {
@@ -1903,6 +1956,12 @@ func (s *Store) SetBeforeRelocateApplyHook(fn func(ctx context.Context, srcSegID
 // in strict ascending (AtMS, ItemKey) order, merging pendingDelta, flushingDelta,
 // and Pebble while applying lazy tombstones and in-flight deletes consistently.
 func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64, limit int) ([]ColdItem, error) {
+	return s.ScanDueOrderInto(ctx, queueID, maxAtMS, limit, nil)
+}
+
+// ScanDueOrderInto uses dst as scratch space for the scan result.
+// callers must finish reading the result before reusing dst.
+func (s *Store) ScanDueOrderInto(ctx context.Context, queueID uint64, maxAtMS int64, limit int, dst []ColdItem) ([]ColdItem, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2019,7 +2078,7 @@ func (s *Store) ScanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 	defer func() { _ = it.Close() }()
 
 	var (
-		out             = make([]ColdItem, 0, min(limit, 64))
+		out             = slices.Grow(dst[:0], min(limit, 64))
 		memIdx          int
 		dbValid         = it.First()
 		dbItem          ColdItem

@@ -1938,6 +1938,7 @@ func (g *QueueGroup) claimWorkLoop(
 			winPart        *queueGroupPartition
 			directPick     bool
 			siblingBusy    bool
+			retrySelection bool
 			staleCapHit    bool
 			emptySpinBreak bool
 		)
@@ -2141,6 +2142,22 @@ func (g *QueueGroup) claimWorkLoop(
 						}
 					}
 					return winPartID, out, nil
+				} else if batchResp.RetrySelection {
+					// Briefly defer the read-busy pointer in ReadyHub without evicting
+					// it so healthy sibling pointers can be claimed immediately on this
+					// pass while the busy pointer returns once the deferral expires.
+					if !directPick {
+						if snapVer > 0 {
+							g.readyHub.DeferTransientIfVersion(ptr, nowMS+queueGroupClaimTransientDeferMS, snapVer)
+						} else {
+							g.readyHub.DeferTransient(ptr, nowMS+queueGroupClaimTransientDeferMS)
+						}
+						stalePruneSpins++
+						if stalePruneSpins < queueGroupClaimMaxPruneSpins {
+							continue
+						}
+					}
+					retrySelection = true
 				} else {
 					// Stale/empty pointer cleanup in ReadyHub, then retry up to bounded cap
 					// even on non-blocking calls so one stale entry never hides live work.
@@ -2171,10 +2188,9 @@ func (g *QueueGroup) claimWorkLoop(
 
 		abortCh, stopAbort := g.mergedPrimaryAbortCh(partWakeCh)
 		var werr error
-		if siblingBusy && g.readyHub.HasDueWork(nowMS, req.LookaheadMS) {
-			// Sibling partition has due work in the shared hub, so ReadyHub's
-			// WaitForReady would return immediately. Wait on partWakeCh (instant
-			// wakeup on Enqueue/Freeze/Reclaim) plus a bounded clock slice.
+		if retrySelection || (siblingBusy && g.readyHub.HasDueWork(nowMS, req.LookaheadMS)) {
+			// the hub still has due work.  a normal wait would return
+			// immediately and spin until the other reader finishes.
 			sleepDur := min(rem, queueGroupClaimBusyBackoff)
 			werr = waitClockWithAbortAndWake(ctx, clk, abortCh, partWakeCh, sleepDur)
 		} else if !filter.IsZero() {

@@ -10,6 +10,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
 )
 
 // provEntry tracks one primary-local volatile provisional reservation in DRAM
@@ -82,6 +83,11 @@ type provStore struct {
 	expHeap provExpiryHeap
 	count   atomic.Int64
 
+	// these keys keep concurrent claims from reading the same cold records.
+	// they are not leases.  only ReserveIf or WAL apply grants a lease.
+	reading map[uint64]map[queue.ItemKey]struct{}
+	readGen atomic.Uint64
+
 	termTag uint8
 	nextSeq uint64
 }
@@ -93,6 +99,7 @@ func newProvStore(initTerm uint64) *provStore {
 	}
 	return &provStore{
 		byID:    make(map[queue.ItemKey]*provNode),
+		reading: make(map[uint64]map[queue.ItemKey]struct{}),
 		byPtr:   make(map[queue.PointerKey]map[queue.ItemKey]*provNode),
 		termTag: tag,
 	}
@@ -432,6 +439,8 @@ func (s *provStore) ClearAll() []provEntry {
 	}
 	clear(s.byID)
 	clear(s.byPtr)
+	clear(s.reading)
+	s.readGen.Add(1)
 	s.expHeap = nil
 	s.count.Store(0)
 	return out
@@ -449,4 +458,68 @@ func (s *provStore) deleteNodeLocked(n *provNode) {
 		heap.Remove(&s.expHeap, n.heapIdx)
 	}
 	s.count.Store(int64(len(s.byID)))
+}
+
+func (s *provStore) readingCount(qid uint64) int {
+	s.mu.Lock()
+	n := len(s.reading[qid])
+	s.mu.Unlock()
+	return n
+}
+
+// selectColdReads requires a sorted list of cold items from a parallel queue.
+// check both lease maps together so a confirmation cannot move a key
+// between checks.  compact the private scan result before reading payloads.
+func (p *Partition) selectColdReads(qid, gen uint64, items []coldstore.ColdItem, limit int) ([]coldstore.ColdItem, bool) {
+	p.inProg.mu.Lock()
+	defer p.inProg.mu.Unlock()
+	s := p.prov
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readGen.Load() != gen {
+		return nil, false
+	}
+	reading := s.reading[qid]
+	selected := items[:0]
+	busy := false
+	for _, item := range items {
+		key := item.ItemKey
+		if s.byID[key] != nil || p.inProg.byID[key] != nil {
+			continue
+		}
+		if _, exists := reading[key]; exists {
+			busy = true
+			continue
+		}
+		if reading == nil {
+			reading = make(map[queue.ItemKey]struct{})
+			s.reading[qid] = reading
+		}
+		reading[key] = struct{}{}
+		selected = append(selected, item)
+		if len(selected) == limit {
+			break
+		}
+	}
+	return selected, busy && len(selected) == 0
+}
+
+func (s *provStore) releaseColdReads(qid, gen uint64, items []coldstore.ColdItem) {
+	if len(items) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// a role change clears the map.  a late read must leave the new
+	// primary's keys in place even when the queue ID is unchanged.
+	if s.readGen.Load() != gen {
+		return
+	}
+	reading := s.reading[qid]
+	for _, item := range items {
+		delete(reading, item.ItemKey)
+	}
+	if len(reading) == 0 {
+		delete(s.reading, qid)
+	}
 }
