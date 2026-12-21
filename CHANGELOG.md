@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.58.1] - 2026-12-21
+
+### 🐛 Bug Fixes
+
+- *(api)* Remove unused Insights prompt endpoint (#5500)
+- *(executor)* Cancel pause timers on the routed shard (#5494)
+
+### 💼 Other
+
+- *(npm)* Support tar v8 in CLI postinstall (#5386)
+
 ## [v1.58.0] - 2026-12-18
 
 ### 🚀 Features
@@ -26,6 +37,10 @@ All notable changes to this project will be documented in this file.
 ### ⚡ Performance
 
 - *(queue)* Remove redundant peek-time write during lease (#5490)
+
+### ⚙️ Miscellaneous Tasks
+
+- *(release)* V1.58.0 (#5462)
 
 ## [v1.57.0] - 2026-12-15
 
