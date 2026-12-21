@@ -328,6 +328,8 @@ type Piece = {
   tone: TimelineBlock['tone'];
   startedAt: number;
   endedAt: number;
+  // Number of the turn the piece belongs to.
+  turn?: number;
   live?: boolean;
 };
 
@@ -347,6 +349,7 @@ function recordedPieces(run: ThreadRun): Piece[] {
       tone: tone(item.status),
       startedAt: item.startedAt,
       endedAt: item.endedAt,
+      turn: item.n,
     };
     const tools = item.toolCalls.flatMap((call): Piece[] => {
       if (call.attempts.length === 0) {
@@ -358,6 +361,7 @@ function recordedPieces(run: ThreadRun): Piece[] {
             tone: tone(call.status),
             startedAt: call.startedAt,
             endedAt: call.endedAt,
+            turn: item.n,
           },
         ];
       }
@@ -371,6 +375,7 @@ function recordedPieces(run: ThreadRun): Piece[] {
           tone: !failed ? 'default' : last && call.status === 'FAILED' ? 'failed' : 'retried',
           startedAt: attempt.startedAt,
           endedAt: attempt.endedAt,
+          turn: item.n,
         };
       });
     });
@@ -479,7 +484,8 @@ export function layoutTimeline(
       left + 0.004
     );
     const parent = run.parentRunId ? depths.get(run.parentRunId) : undefined;
-    const depth = place(left, right, parent === undefined ? 0 : parent + 1);
+    // An agent sits under the turns and tool calls of the one that started it.
+    const depth = place(left, right, parent === undefined ? 0 : parent + 3);
     depths.set(run.id, depth);
     blocks.push({
       id: run.key,
@@ -492,19 +498,29 @@ export function layoutTimeline(
       width: right - left,
       durationMs: own.reduce((total, p) => total + (p.endedAt - p.startedAt), 0),
     });
+    // A tool call belongs to the turn that made it, so a turn's bar runs from
+    // its model call to the end of its tools, and they sit on the rows beneath.
     own.forEach((piece, index) => {
+      const tool = piece.kind === 'tool';
+      const until = tool
+        ? Math.max(piece.endedAt, piece.startedAt + 1)
+        : Math.max(
+            ...own
+              .filter((p) => p === piece || (p.turn !== undefined && p.turn === piece.turn))
+              .map((p) => Math.max(p.endedAt, p.startedAt + 1))
+          );
       const l = position(piece.startedAt);
-      const r = Math.max(position(Math.max(piece.endedAt, piece.startedAt + 1)), l + 0.004);
+      const r = Math.max(position(until), l + 0.004);
       blocks.push({
         id: piece.live ? `${piece.key}:live` : `${piece.key}:${index}`,
         key: piece.key,
         label: piece.label,
         kind: piece.kind,
         tone: piece.tone,
-        depth: place(l, r, depth + 1),
+        depth: place(l, r, depth + (tool ? 2 : 1)),
         left: l,
         width: r - l,
-        durationMs: piece.endedAt - piece.startedAt,
+        durationMs: until - piece.startedAt,
         live: piece.live,
       });
     });
