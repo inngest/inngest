@@ -36,6 +36,8 @@ func TestDiscover(t *testing.T) {
 	require.Equal(t, "/account/usage", byMethod["GetAccountUsage"].Path)
 	require.Equal(t, "accounts:read:usage", byMethod["GetAccountUsage"].AuthzPermission)
 	require.Equal(t, "get_compute_allowance", byMethod["GetComputeAllowance"].ToolName)
+	require.Equal(t, "get-compute-allowance", byMethod["GetComputeAllowance"].CommandName)
+	require.Equal(t, http.MethodGet, byMethod["GetComputeAllowance"].HTTPMethod)
 	require.Equal(t, "/account/compute-allowance", byMethod["GetComputeAllowance"].Path)
 	require.Equal(t, "accounts:read:usage", byMethod["GetComputeAllowance"].AuthzPermission)
 	require.Equal(t, "list_functions", byMethod["GetFunctions"].ToolName)

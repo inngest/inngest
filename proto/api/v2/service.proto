@@ -517,7 +517,7 @@ service V2 {
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get compute allowance"
-      description: "Returns the account's monthly compute allowance on the Free plan: 100 vCPU-hours and 100 GiB-hours a month, shared by hosted apps, sandboxes and builds. When an account uses either one, Inngest stops its compute until the allowance resets at 00:00 UTC on the 1st. Usage is checked every 5 minutes, so it can pass a limit a few minutes before cutOff turns true. Paid plans, and free accounts with compute limits set by Inngest, have no allowance: applies is false and the limits and usage are omitted. Only available in Inngest Cloud. The dev server returns 501."
+      description: "Returns the account's monthly compute allowance on the Free plan: 100 vCPU-hours and 100 GiB-hours a month, shared by hosted apps, sandboxes and builds. When an account uses either one, Inngest stops its compute until the allowance resets at 00:00 UTC on the 1st. Usage is checked every 5 minutes, so it can pass a limit a few minutes before cutOff turns true. Paid plans, and free accounts with compute limits set by Inngest, have no allowance: applies is false and the limits and usage are omitted, except for an account that upgraded and is still cut off, which gets them until the next check restores it, within 5 minutes. Only available in Inngest Cloud. The dev server returns 501."
       tags: "Account"
       tags: "Beta"
       security: {
@@ -4123,22 +4123,22 @@ message ComputeAllowance {
   ];
   optional double vcpu_hours_used = 3 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "vCPU-hours used this month. Omitted when the allowance doesn't apply or usage couldn't be read"
+      description: "vCPU-hours used this month. Omitted when the allowance doesn't apply and the account isn't cut off or usage couldn't be read"
     }
   ];
   optional int64 vcpu_hours_limit = 4 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "vCPU-hours included each month. Omitted when the allowance doesn't apply"
+      description: "vCPU-hours included each month. Omitted when the allowance doesn't apply and the account isn't cut off"
     }
   ];
   optional double memory_gib_hours_used = 5 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Memory GiB-hours used this month, where a GiB is 1024 MiB. Omitted when the allowance doesn't apply or usage couldn't be read"
+      description: "Memory GiB-hours used this month, where a GiB is 1024 MiB. Omitted when the allowance doesn't apply and the account isn't cut off or usage couldn't be read"
     }
   ];
   optional int64 memory_gib_hours_limit = 6 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Memory GiB-hours included each month. Omitted when the allowance doesn't apply"
+      description: "Memory GiB-hours included each month. Omitted when the allowance doesn't apply and the account isn't cut off"
     }
   ];
   google.protobuf.Timestamp resets_at = 7 [

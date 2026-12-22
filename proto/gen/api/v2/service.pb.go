@@ -12711,14 +12711,15 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x17GetAccountUsageResponse\x12(\n" +
 	"\x04data\x18\x01 \x01(\v2\x14.api.v2.AccountUsageR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\x1c\n" +
-	"\x1aGetComputeAllowanceRequest\"\xf2\t\n" +
+	"\x1aGetComputeAllowanceRequest\"\xee\n" +
+	"\n" +
 	"\x10ComputeAllowance\x12\x87\x01\n" +
 	"\aapplies\x18\x01 \x01(\bBm\x92Aj2hWhether the allowance applies: the account is on the Free plan and Inngest hasn't set its compute limitsR\aapplies\x12\xe8\x01\n" +
-	"\acut_off\x18\x02 \x01(\bB\xce\x01\x92A\xca\x012\xc7\x01Whether the account used the allowance and its hosted apps, sandboxes and builds can't run until resetsAt. An account that upgraded stays cut off for up to 5 minutes, until the next check restores itR\x06cutOff\x12\x90\x01\n" +
-	"\x0fvcpu_hours_used\x18\x03 \x01(\x01Bc\x92A`2^vCPU-hours used this month. Omitted when the allowance doesn't apply or usage couldn't be readH\x00R\rvcpuHoursUsed\x88\x01\x01\x12|\n" +
-	"\x10vcpu_hours_limit\x18\x04 \x01(\x03BM\x92AJ2HvCPU-hours included each month. Omitted when the allowance doesn't applyH\x01R\x0evcpuHoursLimit\x88\x01\x01\x12\xbb\x01\n" +
-	"\x15memory_gib_hours_used\x18\x05 \x01(\x01B\x82\x01\x92A\x7f2}Memory GiB-hours used this month, where a GiB is 1024 MiB. Omitted when the allowance doesn't apply or usage couldn't be readH\x02R\x12memoryGibHoursUsed\x88\x01\x01\x12\x8d\x01\n" +
-	"\x16memory_gib_hours_limit\x18\x06 \x01(\x03BS\x92AP2NMemory GiB-hours included each month. Omitted when the allowance doesn't applyH\x03R\x13memoryGibHoursLimit\x88\x01\x01\x12\xab\x01\n" +
+	"\acut_off\x18\x02 \x01(\bB\xce\x01\x92A\xca\x012\xc7\x01Whether the account used the allowance and its hosted apps, sandboxes and builds can't run until resetsAt. An account that upgraded stays cut off for up to 5 minutes, until the next check restores itR\x06cutOff\x12\xaf\x01\n" +
+	"\x0fvcpu_hours_used\x18\x03 \x01(\x01B\x81\x01\x92A~2|vCPU-hours used this month. Omitted when the allowance doesn't apply and the account isn't cut off or usage couldn't be readH\x00R\rvcpuHoursUsed\x88\x01\x01\x12\x9a\x01\n" +
+	"\x10vcpu_hours_limit\x18\x04 \x01(\x03Bk\x92Ah2fvCPU-hours included each month. Omitted when the allowance doesn't apply and the account isn't cut offH\x01R\x0evcpuHoursLimit\x88\x01\x01\x12\xdb\x01\n" +
+	"\x15memory_gib_hours_used\x18\x05 \x01(\x01B\xa2\x01\x92A\x9e\x012\x9b\x01Memory GiB-hours used this month, where a GiB is 1024 MiB. Omitted when the allowance doesn't apply and the account isn't cut off or usage couldn't be readH\x02R\x12memoryGibHoursUsed\x88\x01\x01\x12\xab\x01\n" +
+	"\x16memory_gib_hours_limit\x18\x06 \x01(\x03Bq\x92An2lMemory GiB-hours included each month. Omitted when the allowance doesn't apply and the account isn't cut offH\x03R\x13memoryGibHoursLimit\x88\x01\x01\x12\xab\x01\n" +
 	"\tresets_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampBr\x92Ao2mWhen the month's usage resets and a cut-off account can use compute again: 00:00 UTC on the 1st of next monthR\bresetsAtB\x12\n" +
 	"\x10_vcpu_hours_usedB\x13\n" +
 	"\x11_vcpu_hours_limitB\x18\n" +
@@ -13474,7 +13475,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\v\n" +
 	"\aWARNING\x10\x02\x12\b\n" +
-	"\x04INFO\x10\x032\xf6\xd8\x02\n" +
+	"\x04INFO\x10\x032\xf4\xd9\x02\n" +
 	"\x02V2\x12\xbc\x02\n" +
 	"\x06Health\x12\x15.api.v2.HealthRequest\x1a\x16.api.v2.HealthResponse\"\x82\x02\x92A\xef\x01\n" +
 	"\bInternal\x12\fHealth check\x1a,Returns the health status of the API serviceJR\n" +
@@ -13595,11 +13596,11 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13accounts:read:usage\x82\xd3\xe4\x93\x02\x10\x12\x0e/account/usage\x12\x95\n" +
-	"\n" +
-	"\x13GetComputeAllowance\x12\".api.v2.GetComputeAllowanceRequest\x1a#.api.v2.GetComputeAllowanceResponse\"\xb4\t\x92A\xf3\b\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13accounts:read:usage\x82\xd3\xe4\x93\x02\x10\x12\x0e/account/usage\x12\x93\v\n" +
+	"\x13GetComputeAllowance\x12\".api.v2.GetComputeAllowanceRequest\x1a#.api.v2.GetComputeAllowanceResponse\"\xb2\n" +
+	"\x92A\xf1\t\n" +
 	"\aAccount\n" +
-	"\x04Beta\x12\x15Get compute allowance\x1a\xb1\x04Returns the account's monthly compute allowance on the Free plan: 100 vCPU-hours and 100 GiB-hours a month, shared by hosted apps, sandboxes and builds. When an account uses either one, Inngest stops its compute until the allowance resets at 00:00 UTC on the 1st. Usage is checked every 5 minutes, so it can pass a limit a few minutes before cutOff turns true. Paid plans, and free accounts with compute limits set by Inngest, have no allowance: applies is false and the limits and usage are omitted. Only available in Inngest Cloud. The dev server returns 501.JK\n" +
+	"\x04Beta\x12\x15Get compute allowance\x1a\xaf\x05Returns the account's monthly compute allowance on the Free plan: 100 vCPU-hours and 100 GiB-hours a month, shared by hosted apps, sandboxes and builds. When an account uses either one, Inngest stops its compute until the allowance resets at 00:00 UTC on the 1st. Usage is checked every 5 minutes, so it can pass a limit a few minutes before cutOff turns true. Paid plans, and free accounts with compute limits set by Inngest, have no allowance: applies is false and the limits and usage are omitted, except for an account that upgraded and is still cut off, which gets them until the next check restores it, within 5 minutes. Only available in Inngest Cloud. The dev server returns 501.JK\n" +
 	"\x03200\x12D\n" +
 	"\x11Compute allowance\x12/\n" +
 	"-\x1a+#/definitions/v2GetComputeAllowanceResponseJR\n" +
