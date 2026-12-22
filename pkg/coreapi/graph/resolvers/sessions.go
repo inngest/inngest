@@ -391,6 +391,8 @@ func sessionRunStatusString(status enums.RunStatus) string {
 		return "CANCELLED"
 	case enums.RunStatusRunning:
 		return "RUNNING"
+	case enums.RunStatusSkipped:
+		return "SKIPPED"
 	default:
 		return "QUEUED"
 	}
