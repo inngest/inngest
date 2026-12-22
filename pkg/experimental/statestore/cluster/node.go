@@ -3027,8 +3027,13 @@ func (n *Node) reclaimStripe(parentCtx context.Context, coord *wal.NodeWALCoordi
 			n.reclaimDirty.MarkDirty(ms.shardID)
 		} else if ms.queue != nil && (shardErr != nil || ms.queue.HasPendingReclaim() || ms.queue.HasPendingApply()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
-		} else if ms.queueGroup != nil && (shardErr != nil || ms.queueGroup.HasPendingReclaim() || ms.queueGroup.HasPendingApply()) {
-			n.reclaimDirty.MarkDirty(ms.shardID)
+		} else if ms.queueGroup != nil {
+			if shardErr != nil || ms.queueGroup.HasPendingReclaim() || ms.queueGroup.HasPendingApply() {
+				n.reclaimDirty.MarkDirty(ms.shardID)
+			}
+			if ms.queueGroup.HasMaintenanceWork() {
+				n.queueMaintDirty.MarkDirty(ms.shardID)
+			}
 		} else if ms.idem != nil && (shardErr != nil || ms.idem.HasPendingReclaim() || ms.idem.HasSweepableData()) {
 			n.reclaimDirty.MarkDirty(ms.shardID)
 		} else if ms.eng != nil {

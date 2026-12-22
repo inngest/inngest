@@ -3140,6 +3140,245 @@ func TestQueueGroupRunColdGCCoalescesSingleDBFlush(t *testing.T) {
 	}
 }
 
+// TestQueueGroupRunColdGCPerPartitionPreGCCheckpoint verifies that RunColdGC
+// performs per-partition pre-GC checkpointing rather than group-wide checkpoints:
+//   - An active partition with SealedSegments > 0, ColdItems > 0, and
+//     0 < PendingCutSize < threshold does NOT checkpoint during RunColdGC.
+//   - A sibling drained partition (ColdItems == 0, PendingCutSize > 0,
+//     SealedSegments > 0) DOES checkpoint and recycle its sealed segments
+//     without checkpointing active siblings.
+//   - A partition whose PendingCutSize >= threshold DOES checkpoint ONLY itself
+//     without checkpointing active siblings below threshold.
+func TestQueueGroupRunColdGCPerPartitionPreGCCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_250_000, 0))
+	backing := newTestQGroupBacking(9125)
+	node := openTestQGroupNode(t, 9125, "gc-per-part-n1", clk, backing, testQGroupOpts{
+		usePebble:          true,
+		coldLogSegmentSize: 8 << 10,
+		directColdLeadMS:   60_000,
+	})
+	defer node.close()
+
+	const (
+		partActive  partition.PartitionID    = 311
+		partDrained partition.PartitionID    = 312
+		partThresh  partition.PartitionID    = 313
+		ep1         partition.OwnershipEpoch = 1
+	)
+	partIDs := []partition.PartitionID{partActive, partDrained, partThresh}
+	for _, pid := range partIDs {
+		require.NoError(t, node.group.InitPartition(ctx, pid, ep1))
+		node.group.MarkCPActivated(pid, ep1)
+	}
+
+	ptrs := map[partition.PartitionID]stqueue.PointerKey{
+		partActive:  makeTestPtr(111, 1),
+		partDrained: makeTestPtr(112, 1),
+		partThresh:  makeTestPtr(113, 1),
+	}
+	payload := bytes.Repeat([]byte{'p'}, 1024)
+	baseNow := clk.NowMS()
+	for _, pid := range partIDs {
+		for i := range 12 {
+			atMS := baseNow + 120_000 + int64(i)
+			if pid != partDrained && i >= 8 {
+				// Keep 4 far-future live cold items so active/thresh partitions stay non-empty.
+				atMS = baseNow + 600_000 + int64(i)
+			}
+			_, err := node.group.Enqueue(ctx, pid, ep1, makeTestEnqueueReq(
+				ptrs[pid],
+				fmt.Sprintf("perpart-p%d-i%02d", pid, i),
+				atMS,
+				payload,
+			))
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	_, err := node.group.Checkpoint(ctx)
+	require.NoError(t, err)
+
+	pActive := node.group.partition(partActive)
+	pDrained := node.group.partition(partDrained)
+	pThresh := node.group.partition(partThresh)
+	require.NotNil(t, pActive)
+	require.NotNil(t, pDrained)
+	require.NotNil(t, pThresh)
+	for _, pid := range partIDs {
+		p := node.group.partition(pid)
+		require.Greater(t, p.coldStore.DiskStats().SealedSegments, 0,
+			"partition %d must have sealed cold segments after initial checkpoint", pid)
+	}
+
+	claimAndAck := func(pid partition.PartitionID, maxItems int) int {
+		cb, cerr := node.group.ClaimBatch(ctx, pid, ep1, queuev2.ClaimBatchReq{
+			Pointer:    ptrs[pid],
+			MaxItems:   maxItems,
+			LeaseTTLMS: 30_000,
+			ClientID:   "perpart-worker",
+		})
+		require.NoError(t, cerr)
+		for _, it := range cb.Items {
+			require.NoError(t, node.group.AckLease(ctx, pid, ep1, queuev2.AckLeaseReq{
+				ItemKey:  it.ItemKey,
+				Token:    it.Token,
+				ClientID: "perpart-worker",
+			}))
+		}
+		return len(cb.Items)
+	}
+
+	ckptActive0 := pActive.qv2.CheckpointSeq()
+	ckptDrained0 := pDrained.qv2.CheckpointSeq()
+	ckptThresh0 := pThresh.qv2.CheckpointSeq()
+
+	// 1. Advance clock so initial wave is due; ack 2 items on partActive and 2 on partThresh
+	//    so both have SealedSegments > 0, ColdItems > 0, and 0 < PendingCutSize < thresh.
+	clk.Advance(130 * time.Second)
+	require.Equal(t, 2, claimAndAck(partActive, 2))
+	require.Equal(t, 2, claimAndAck(partThresh, 2))
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+
+	require.Greater(t, pActive.qv2.Stats().ColdItems, int64(0))
+	require.Greater(t, pActive.qv2.PendingCutSize(), 0)
+	require.Less(t, pActive.qv2.PendingCutSize(), node.group.pendingCutThreshold())
+	require.Greater(t, pActive.coldStore.DiskStats().SealedSegments, 0)
+
+	_, err = node.group.RunColdGC(ctx, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, ckptActive0, pActive.qv2.CheckpointSeq(),
+		"active partition with ColdItems > 0 and PendingCutSize < threshold must NOT checkpoint during RunColdGC")
+	require.Equal(t, ckptThresh0, pThresh.qv2.CheckpointSeq(),
+		"active sibling below threshold must NOT checkpoint during RunColdGC")
+	require.Equal(t, ckptDrained0, pDrained.qv2.CheckpointSeq(),
+		"unmodified sibling must NOT checkpoint during RunColdGC")
+	require.Greater(t, pActive.qv2.PendingCutSize(), 0)
+
+	// 2. Completely drain partDrained (ColdItems == 0, PendingCutSize > 0, SealedSegments > 0).
+	//    RunColdGC must checkpoint and recycle ONLY partDrained, leaving active siblings uncheckpointed.
+	drainedCount := 0
+	for {
+		n := claimAndAck(partDrained, 16)
+		if n == 0 {
+			break
+		}
+		drainedCount += n
+	}
+	require.Equal(t, 12, drainedCount)
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	require.Zero(t, pDrained.qv2.Stats().ColdItems)
+	require.Greater(t, pDrained.qv2.PendingCutSize(), 0)
+	require.Greater(t, pDrained.coldStore.DiskStats().SealedSegments, 0)
+	require.True(t, node.group.HasMaintenanceWork(),
+		"drained partition with PendingCutSize > 0 and SealedSegments > 0 must signal HasMaintenanceWork")
+
+	// Advance past sealIdleAge so partDrained's active segment seals and recycles too
+	// (remaining active/thresh far-future items at +600s stay cold and live).
+	clk.Advance(2 * time.Second)
+	var recycled int
+	for range 3 {
+		st, gerr := node.group.RunColdGC(ctx, time.Second)
+		require.NoError(t, gerr)
+		recycled += st.RecycledSegments
+	}
+	require.Greater(t, recycled, 0, "drained partition must recycle its dead sealed segments")
+	require.Greater(t, pDrained.qv2.CheckpointSeq(), ckptDrained0,
+		"drained partition must checkpoint during RunColdGC")
+	require.Zero(t, pDrained.qv2.PendingCutSize())
+	require.Zero(t, pDrained.coldStore.DiskStats().SealedSegments)
+	require.Zero(t, pDrained.coldStore.DiskStats().LiveBytes)
+	require.Zero(t, pDrained.coldStore.DiskStats().GarbageBytes)
+
+	require.Equal(t, ckptActive0, pActive.qv2.CheckpointSeq(),
+		"draining sibling must NOT checkpoint active partition")
+	require.Equal(t, ckptThresh0, pThresh.qv2.CheckpointSeq(),
+		"draining sibling must NOT checkpoint other active partition")
+	require.NotZero(t, node.group.WALReclaimFloor(),
+		"WALReclaimFloor must remain pinned by uncheckpointed active siblings")
+
+	ckptDrained1 := pDrained.qv2.CheckpointSeq()
+
+	// 3. Lower PendingCutSize threshold and push ONLY partThresh over threshold while
+	//    keeping ColdItems > 0. RunColdGC must checkpoint ONLY partThresh.
+	node.group.pendingCutCheckpointThreshold = 6
+	require.Equal(t, 5, claimAndAck(partThresh, 5))
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	require.GreaterOrEqual(t, pThresh.qv2.PendingCutSize(), 6)
+	require.Greater(t, pThresh.qv2.Stats().ColdItems, int64(0))
+	require.Greater(t, pActive.qv2.PendingCutSize(), 0)
+	require.Less(t, pActive.qv2.PendingCutSize(), 6)
+	require.True(t, node.group.HasMaintenanceWork(),
+		"partition with PendingCutSize >= threshold must signal HasMaintenanceWork")
+
+	_, err = node.group.RunColdGC(ctx, time.Hour)
+	require.NoError(t, err)
+	require.Greater(t, pThresh.qv2.CheckpointSeq(), ckptThresh0,
+		"partition with PendingCutSize >= threshold must checkpoint during RunColdGC")
+	require.Zero(t, pThresh.qv2.PendingCutSize())
+	require.Equal(t, ckptActive0, pActive.qv2.CheckpointSeq(),
+		"threshold checkpoint on sibling must NOT checkpoint partActive below threshold")
+	require.Equal(t, ckptDrained1, pDrained.qv2.CheckpointSeq(),
+		"threshold checkpoint on sibling must NOT re-checkpoint idle drained partition")
+	require.NotZero(t, node.group.WALReclaimFloor(),
+		"WALReclaimFloor must remain pinned until uncheckpointed partActive checkpoints")
+
+	// 4. Full group checkpoint still succeeds cleanly and unpins WALReclaimFloor.
+	_, err = node.group.Checkpoint(ctx)
+	require.NoError(t, err)
+	require.Greater(t, pActive.qv2.CheckpointSeq(), ckptActive0)
+	require.Zero(t, node.group.WALReclaimFloor())
+
+	// 5. CancelGroup pre-GC checkpointing is rate-limited to 30s per partition,
+	//    while HasMaintenanceWork stays true during cooldown so dead sealed
+	//    segments are never stranded once cooldown expires.
+	g1 := [16]byte{0x70, 0x01}
+	g2 := [16]byte{0x70, 0x02}
+	for i := range 10 {
+		req := makeTestEnqueueReq(ptrs[partActive], fmt.Sprintf("cg-a-%02d", i), clk.NowMS()+120_000+int64(i), payload)
+		req.GroupID = g1
+		_, err := node.group.Enqueue(ctx, partActive, ep1, req)
+		require.NoError(t, err)
+		req2 := makeTestEnqueueReq(ptrs[partActive], fmt.Sprintf("cg-b-%02d", i), clk.NowMS()+120_000+int64(i), payload)
+		req2.GroupID = g2
+		_, err = node.group.Enqueue(ctx, partActive, ep1, req2)
+		require.NoError(t, err)
+	}
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	_, err = node.group.Checkpoint(ctx)
+	require.NoError(t, err)
+	require.Greater(t, pActive.coldStore.DiskStats().SealedSegments, 0)
+
+	// First CancelGroup fires immediately on RunColdGC and arms the 30s cooldown.
+	ckptBeforeCG1 := pActive.qv2.CheckpointSeq()
+	require.NoError(t, node.group.CancelGroup(ctx, partActive, ep1, stqueue.CancelGroupReq{GroupID: g1}))
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	_, err = node.group.RunColdGC(ctx, time.Hour)
+	require.NoError(t, err)
+	ckptAfterCG1 := pActive.qv2.CheckpointSeq()
+	require.Greater(t, ckptAfterCG1, ckptBeforeCG1, "first CancelGroup must trigger pre-GC checkpoint")
+
+	// Second CancelGroup 5s later is throttled by the 30s cooldown, but
+	// HasMaintenanceWork stays true so the shard is NOT dropped from queueMaintDirty!
+	clk.Advance(5 * time.Second)
+	require.NoError(t, node.group.CancelGroup(ctx, partActive, ep1, stqueue.CancelGroupReq{GroupID: g2}))
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	_, err = node.group.RunColdGC(ctx, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, ckptAfterCG1, pActive.qv2.CheckpointSeq(),
+		"second CancelGroup inside 30s cooldown must NOT trigger pre-GC checkpoint")
+	require.True(t, node.group.HasMaintenanceWork(),
+		"HasMaintenanceWork must remain true during cancel cooldown so dead segments are not stranded")
+
+	// At exact 30s cooldown expiry (+25s more), RunColdGC checkpoints and clears PendingCutSize.
+	clk.Advance(defaultPreGCCancelCheckpointCooldown - 5*time.Second)
+	_, err = node.group.RunColdGC(ctx, time.Hour)
+	require.NoError(t, err)
+	require.Greater(t, pActive.qv2.CheckpointSeq(), ckptAfterCG1,
+		"CancelGroup must checkpoint cleanly once 30s cooldown elapses")
+	require.Zero(t, pActive.qv2.PendingCutSize())
+}
+
 // TestQueueGroupRecoverableNoSpaceKeepsMaintenanceWorkAlive verifies that
 // coldlog.ErrNoSpace and syscall.ENOSPC do not latch coldHalted and that
 // HasMaintenanceWork stays true under recoverable space-pressure errors so GC

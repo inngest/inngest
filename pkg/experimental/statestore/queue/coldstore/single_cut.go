@@ -822,7 +822,62 @@ func (a *cutDeleteAccumulator) hasDeletes() bool {
 	return len(a.orderDelList) > 0 || len(a.groupDelList) > 0 || len(a.exactDelList) > 0
 }
 
+// collectDeletesIterThreshold is the minimum delete slice length at which
+// collectDeletes switches from per-item IndexBackend.Get point lookups to two
+// sorted-key forward IndexIter (SeekGE) passes over 0x7B and 0x79.
+const collectDeletesIterThreshold = 8
+
+type orderDeleteCand struct {
+	key        orderKey
+	enqueueSeq uint64
+}
+
+func (a *cutDeleteAccumulator) recordExactHit(d DeferredDelete, isk itemSeqKey, ev ExactItemValue) (int64, bool) {
+	if ev.QueueID != d.QueueID {
+		return 0, false
+	}
+	a.deletedPhysExact[isk] = struct{}{}
+	a.exactDelList = append(a.exactDelList, isk)
+	if ev.GroupID != ([16]byte{}) {
+		a.groupDelList = append(a.groupDelList, groupKey{
+			groupID:    ev.GroupID,
+			queueID:    d.QueueID,
+			itemKey:    d.ItemKey,
+			enqueueSeq: d.EnqueueSeq,
+		})
+	}
+	// Always use the CURRENT Pebble ev.Ref.SegmentID so concurrent
+	// RelocateSegment moves decrement the new destination segment.
+	a.delDBRows = append(a.delDBRows, cutDeletedDBRow{
+		queueID:     d.QueueID,
+		encodedLen:  ev.EncodedLen,
+		segID:       ev.Ref.SegmentID,
+		decDBCounts: true,
+	})
+	a.bloomDelCount++
+	if ev.AtMS != d.AtMS {
+		return ev.AtMS, true
+	}
+	return 0, false
+}
+
+func (a *cutDeleteAccumulator) recordOrderHit(okKey orderKey, ov OrderValue, enqueueSeq uint64) {
+	if ov.EnqueueSeq != enqueueSeq {
+		return
+	}
+	a.deletedOrder[okKey] = struct{}{}
+	a.orderDelList = append(a.orderDelList, okKey)
+	a.eligDec[eligKey{atMS: okKey.atMS, queueID: okKey.queueID}]++
+}
+
 func (a *cutDeleteAccumulator) collectDeletes(s *Store, deletes []DeferredDelete) error {
+	if len(deletes) < collectDeletesIterThreshold {
+		return a.collectDeletesPointGet(s, deletes)
+	}
+	return a.collectDeletesSortedIter(s, deletes)
+}
+
+func (a *cutDeleteAccumulator) collectDeletesPointGet(s *Store, deletes []DeferredDelete) error {
 	var (
 		xKeyBuf [ExactItemKeyLen]byte
 		oKeyBuf [OrderKeyLen]byte
@@ -849,29 +904,8 @@ func (a *cutDeleteAccumulator) collectDeletes(s *Store, deletes []DeferredDelete
 				if derr != nil {
 					return derr
 				}
-				if ev.QueueID == d.QueueID {
-					a.deletedPhysExact[isk] = struct{}{}
-					a.exactDelList = append(a.exactDelList, isk)
-					if ev.GroupID != ([16]byte{}) {
-						a.groupDelList = append(a.groupDelList, groupKey{
-							groupID:    ev.GroupID,
-							queueID:    d.QueueID,
-							itemKey:    d.ItemKey,
-							enqueueSeq: d.EnqueueSeq,
-						})
-					}
-					// Always use the CURRENT Pebble ev.Ref.SegmentID so concurrent
-					// RelocateSegment moves decrement the new destination segment.
-					a.delDBRows = append(a.delDBRows, cutDeletedDBRow{
-						queueID:     d.QueueID,
-						encodedLen:  ev.EncodedLen,
-						segID:       ev.Ref.SegmentID,
-						decDBCounts: true,
-					})
-					a.bloomDelCount++
-					if ev.AtMS != d.AtMS {
-						candAt = append(candAt, ev.AtMS)
-					}
+				if extraAtMS, hasExtra := a.recordExactHit(d, isk, ev); hasExtra {
+					candAt = append(candAt, extraAtMS)
 				}
 			}
 		}
@@ -892,14 +926,225 @@ func (a *cutDeleteAccumulator) collectDeletes(s *Store, deletes []DeferredDelete
 			if derr != nil {
 				return derr
 			}
-			if ov.EnqueueSeq == d.EnqueueSeq {
-				a.deletedOrder[okKey] = struct{}{}
-				a.orderDelList = append(a.orderDelList, okKey)
-				a.eligDec[eligKey{atMS: cAtMS, queueID: d.QueueID}]++
-			}
+			a.recordOrderHit(okKey, ov, d.EnqueueSeq)
 		}
 	}
 	return nil
+}
+
+func (a *cutDeleteAccumulator) collectDeletesSortedIter(s *Store, deletes []DeferredDelete) error {
+	exactLookups := make([]DeferredDelete, 0, len(deletes))
+	orderCands := make([]orderDeleteCand, 0, len(deletes))
+
+	for _, d := range deletes {
+		ek := exactKey{queueID: d.QueueID, itemKey: d.ItemKey, enqueueSeq: d.EnqueueSeq}
+		if _, seen := a.deletedExact[ek]; seen {
+			continue
+		}
+		a.deletedExact[ek] = struct{}{}
+
+		okKey := orderKey{queueID: d.QueueID, atMS: d.AtMS, itemKey: d.ItemKey}
+		if _, seen := a.deletedOrder[okKey]; !seen {
+			orderCands = append(orderCands, orderDeleteCand{key: okKey, enqueueSeq: d.EnqueueSeq})
+		}
+
+		isk := itemSeqKey{itemKey: d.ItemKey, enqueueSeq: d.EnqueueSeq}
+		if _, physSeen := a.deletedPhysExact[isk]; !physSeen {
+			exactLookups = append(exactLookups, d)
+		}
+	}
+
+	if len(exactLookups) > 0 {
+		slices.SortFunc(exactLookups, func(x, y DeferredDelete) int {
+			if c := bytes.Compare(x.ItemKey[:], y.ItemKey[:]); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(x.EnqueueSeq, y.EnqueueSeq); c != 0 {
+				return c
+			}
+			return cmp.Compare(x.QueueID, y.QueueID)
+		})
+		if err := a.collectExactIter(s, exactLookups, &orderCands); err != nil {
+			return err
+		}
+	}
+
+	if len(orderCands) > 0 {
+		slices.SortFunc(orderCands, func(x, y orderDeleteCand) int {
+			if c := cmp.Compare(x.key.queueID, y.key.queueID); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(x.key.atMS, y.key.atMS); c != 0 {
+				return c
+			}
+			if c := bytes.Compare(x.key.itemKey[:], y.key.itemKey[:]); c != 0 {
+				return c
+			}
+			return cmp.Compare(x.enqueueSeq, y.enqueueSeq)
+		})
+		if err := a.collectOrderIter(s, orderCands); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *cutDeleteAccumulator) collectExactIter(s *Store, exactLookups []DeferredDelete, orderCands *[]orderDeleteCand) error {
+	var (
+		firstBuf [ExactItemKeyLen]byte
+		lastBuf  [ExactItemKeyLen]byte
+		xKeyBuf  [ExactItemKeyLen]byte
+	)
+	firstKey := EncodeExactItemKey(&firstBuf, exactLookups[0].ItemKey, exactLookups[0].EnqueueSeq)
+	last := exactLookups[len(exactLookups)-1]
+	lastKey := EncodeExactItemKey(&lastBuf, last.ItemKey, last.EnqueueSeq)
+
+	iter, err := s.index.NewIter(firstKey, nextKeyBytes(lastKey))
+	if err != nil {
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = iter.Close()
+		}
+	}()
+
+	var (
+		valid     bool
+		curKey    []byte
+		hasCurVal bool
+		curEV     ExactItemValue
+	)
+	for _, d := range exactLookups {
+		isk := itemSeqKey{itemKey: d.ItemKey, enqueueSeq: d.EnqueueSeq}
+		if _, physSeen := a.deletedPhysExact[isk]; physSeen {
+			continue
+		}
+		target := EncodeExactItemKey(&xKeyBuf, d.ItemKey, d.EnqueueSeq)
+		if valid {
+			c := bytes.Compare(curKey, target)
+			if c > 0 {
+				continue
+			}
+			if c < 0 {
+				valid = iter.SeekGE(target)
+				if !valid {
+					break
+				}
+				curKey = iter.LogicalKey()
+				hasCurVal = false
+			}
+		} else {
+			valid = iter.SeekGE(target)
+			if !valid {
+				break
+			}
+			curKey = iter.LogicalKey()
+			hasCurVal = false
+		}
+		if !bytes.Equal(curKey, target) {
+			continue
+		}
+		if !hasCurVal {
+			ev, derr := DecodeExactItemVal(iter.Value())
+			if derr != nil {
+				return derr
+			}
+			curEV = ev
+			hasCurVal = true
+		}
+		if extraAtMS, hasExtra := a.recordExactHit(d, isk, curEV); hasExtra {
+			okKey := orderKey{queueID: d.QueueID, atMS: extraAtMS, itemKey: d.ItemKey}
+			if _, seen := a.deletedOrder[okKey]; !seen {
+				*orderCands = append(*orderCands, orderDeleteCand{key: okKey, enqueueSeq: d.EnqueueSeq})
+			}
+		}
+	}
+
+	ierr := iter.Error()
+	closed = true
+	cerr := iter.Close()
+	if ierr != nil {
+		return ierr
+	}
+	return cerr
+}
+
+func (a *cutDeleteAccumulator) collectOrderIter(s *Store, orderCands []orderDeleteCand) error {
+	var (
+		firstBuf [OrderKeyLen]byte
+		lastBuf  [OrderKeyLen]byte
+		oKeyBuf  [OrderKeyLen]byte
+	)
+	firstKey := EncodeOrderKey(&firstBuf, orderCands[0].key.queueID, orderCands[0].key.atMS, orderCands[0].key.itemKey)
+	last := orderCands[len(orderCands)-1].key
+	lastKey := EncodeOrderKey(&lastBuf, last.queueID, last.atMS, last.itemKey)
+
+	iter, err := s.index.NewIter(firstKey, nextKeyBytes(lastKey))
+	if err != nil {
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = iter.Close()
+		}
+	}()
+
+	var (
+		valid     bool
+		curKey    []byte
+		hasCurVal bool
+		curOV     OrderValue
+	)
+	for _, cand := range orderCands {
+		if _, seen := a.deletedOrder[cand.key]; seen {
+			continue
+		}
+		target := EncodeOrderKey(&oKeyBuf, cand.key.queueID, cand.key.atMS, cand.key.itemKey)
+		if valid {
+			c := bytes.Compare(curKey, target)
+			if c > 0 {
+				continue
+			}
+			if c < 0 {
+				valid = iter.SeekGE(target)
+				if !valid {
+					break
+				}
+				curKey = iter.LogicalKey()
+				hasCurVal = false
+			}
+		} else {
+			valid = iter.SeekGE(target)
+			if !valid {
+				break
+			}
+			curKey = iter.LogicalKey()
+			hasCurVal = false
+		}
+		if !bytes.Equal(curKey, target) {
+			continue
+		}
+		if !hasCurVal {
+			ov, derr := DecodeOrderVal(iter.Value())
+			if derr != nil {
+				return derr
+			}
+			curOV = ov
+			hasCurVal = true
+		}
+		a.recordOrderHit(cand.key, curOV, cand.enqueueSeq)
+	}
+
+	ierr := iter.Error()
+	closed = true
+	cerr := iter.Close()
+	if ierr != nil {
+		return ierr
+	}
+	return cerr
 }
 
 // collectGroupCancelScan sweeps [seekKey, gUp) in FamilyGroup (0x78) for gc.

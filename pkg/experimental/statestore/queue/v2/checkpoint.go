@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -3002,9 +3003,17 @@ func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
 
 	out = binary.BigEndian.AppendUint32(out, snap.seenMaxSec)
 	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.seenEntries)))
-	for _, ent := range snap.seenEntries {
-		out = append(out, ent.ItemKey[:]...)
-		out = binary.BigEndian.AppendUint32(out, ent.ExpSec)
+	if n := len(snap.seenEntries); n > 0 {
+		need := n * 20
+		base := len(out)
+		out = slices.Grow(out, need)[:base+need]
+		dst := out[base:]
+		for i := range snap.seenEntries {
+			ent := &snap.seenEntries[i]
+			copy(dst[:16], ent.ItemKey[:])
+			binary.BigEndian.PutUint32(dst[16:20], ent.ExpSec)
+			dst = dst[20:]
+		}
 	}
 
 	out = binary.BigEndian.AppendUint32(out, uint32(len(snap.runSnaps)))
@@ -3575,40 +3584,333 @@ func readCheckpointFile(fs sys.FileStore, name string) ([]byte, bool, error) {
 	return out, true, nil
 }
 
-// sortSeenEntries preserves the checkpoint byte order across replicas.
-// split large sets by key byte so most comparisons run on small slices.
-func sortSeenEntries(entries []seenRingEntry, depth int) {
-	if len(entries) <= 1 || depth == len(queue.ItemKey{}) {
-		return
-	}
-	if len(entries) < 512 {
-		slices.SortFunc(entries, func(a, b seenRingEntry) int {
-			if c := cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[:8]), binary.BigEndian.Uint64(b.ItemKey[:8])); c != 0 {
-				return c
-			}
-			return cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[8:]), binary.BigEndian.Uint64(b.ItemKey[8:]))
-		})
+const (
+	seenSortInsertionThreshold = 48
+	seenSortRadixThreshold     = 128
+)
 
+var seenSortScratchTiers = [...]struct {
+	maxCap int
+	pool   sync.Pool
+}{
+	{maxCap: 4096},
+	{maxCap: 16384},
+	{maxCap: 65536},
+	{maxCap: 262144},
+}
+
+func acquireSeenSortScratch(n int) (int, *[]seenRingEntry) {
+	for i := range seenSortScratchTiers {
+		if n <= seenSortScratchTiers[i].maxCap {
+			if p, ok := seenSortScratchTiers[i].pool.Get().(*[]seenRingEntry); ok {
+				return i, p
+			}
+			buf := make([]seenRingEntry, seenSortScratchTiers[i].maxCap)
+			return i, &buf
+		}
+	}
+	buf := make([]seenRingEntry, n)
+	return -1, &buf
+}
+
+func releaseSeenSortScratch(tier int, p *[]seenRingEntry) {
+	if tier < 0 || p == nil || cap(*p) < seenSortScratchTiers[tier].maxCap {
 		return
 	}
-	var counts, next [256]int
-	for i := range entries {
-		counts[entries[i].ItemKey[depth]]++
+	seenSortScratchTiers[tier].pool.Put(p)
+}
+
+func compareSeenEntry(a, b seenRingEntry) int {
+	if c := cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[:8]), binary.BigEndian.Uint64(b.ItemKey[:8])); c != 0 {
+		return c
 	}
-	for i := 1; i < len(next); i++ {
-		next[i] = next[i-1] + counts[i-1]
+	return cmp.Compare(binary.BigEndian.Uint64(a.ItemKey[8:]), binary.BigEndian.Uint64(b.ItemKey[8:]))
+}
+
+func insertionSortSeenEntries(entries []seenRingEntry, depth int) {
+	if len(entries) <= 1 {
+		return
 	}
-	start := 0
-	for i, n := range counts {
-		end := start + n
-		for next[i] < end {
-			j := next[i]
-			k := entries[j].ItemKey[depth]
-			entries[j], entries[next[k]] = entries[next[k]], entries[j]
-			next[k]++
+	if depth >= 8 {
+		prev := binary.BigEndian.Uint64(entries[0].ItemKey[8:])
+		for i := 1; i < len(entries); i++ {
+			cur := binary.BigEndian.Uint64(entries[i].ItemKey[8:])
+			if cur >= prev {
+				prev = cur
+				continue
+			}
+			v := entries[i]
+			entries[i] = entries[i-1]
+			j := i - 2
+			for j >= 0 && binary.BigEndian.Uint64(entries[j].ItemKey[8:]) > cur {
+				entries[j+1] = entries[j]
+				j--
+			}
+			entries[j+1] = v
 		}
-		if n > 1 {
-			sortSeenEntries(entries[start:end], depth+1)
+		return
+	}
+	prevHi := binary.BigEndian.Uint64(entries[0].ItemKey[:8])
+	for i := 1; i < len(entries); i++ {
+		curHi := binary.BigEndian.Uint64(entries[i].ItemKey[:8])
+		if curHi > prevHi {
+			prevHi = curHi
+			continue
+		}
+		if curHi == prevHi && binary.BigEndian.Uint64(entries[i].ItemKey[8:]) >= binary.BigEndian.Uint64(entries[i-1].ItemKey[8:]) {
+			continue
+		}
+		v := entries[i]
+		entries[i] = entries[i-1]
+		j := i - 2
+		for j >= 0 {
+			jh := binary.BigEndian.Uint64(entries[j].ItemKey[:8])
+			if jh < curHi || (jh == curHi && binary.BigEndian.Uint64(entries[j].ItemKey[8:]) <= binary.BigEndian.Uint64(v.ItemKey[8:])) {
+				break
+			}
+			entries[j+1] = entries[j]
+			j--
+		}
+		entries[j+1] = v
+	}
+}
+
+// sortSeenEntries preserves the canonical ascending ItemKey byte order across
+// replicas. For slices >= seenSortRadixThreshold it uses an out-of-place
+// ping-pong 8-bit MSD radix sort (256 sequential write streams fitting in L1)
+// with shared-prefix skipping and inline insertion sort for small buckets.
+func sortSeenEntries(entries []seenRingEntry, depth int) {
+	if len(entries) <= 1 || depth >= len(queue.ItemKey{}) {
+		return
+	}
+	if depth < 0 {
+		depth = 0
+	}
+	if len(entries) <= seenSortInsertionThreshold {
+		insertionSortSeenEntries(entries, depth)
+		return
+	}
+	if len(entries) < seenSortRadixThreshold {
+		slices.SortFunc(entries, compareSeenEntry)
+		return
+	}
+	tier, scratchPtr := acquireSeenSortScratch(len(entries))
+	defer releaseSeenSortScratch(tier, scratchPtr)
+	sortSeenEntriesRadix(entries, (*scratchPtr)[:len(entries)], depth, false)
+}
+
+func sortSeenEntriesRadix(src, dst []seenRingEntry, depth int, writeToDst bool) {
+	n := len(src)
+	if n <= 1 || depth >= len(queue.ItemKey{}) {
+		if writeToDst {
+			copy(dst, src)
+		}
+		return
+	}
+	if n <= seenSortInsertionThreshold {
+		if writeToDst {
+			copy(dst, src)
+			insertionSortSeenEntries(dst, depth)
+		} else {
+			insertionSortSeenEntries(src, depth)
+		}
+		return
+	}
+	if n < seenSortRadixThreshold {
+		if writeToDst {
+			copy(dst, src)
+			slices.SortFunc(dst, compareSeenEntry)
+		} else {
+			slices.SortFunc(src, compareSeenEntry)
+		}
+		return
+	}
+
+	// Fast shared-prefix skip: avoid redundant scatter passes when all keys
+	// share byte `depth`, advancing directly to the first differing byte.
+	if src[0].ItemKey[depth] == src[1].ItemKey[depth] {
+		firstHi := binary.BigEndian.Uint64(src[0].ItemKey[:8])
+		firstLo := binary.BigEndian.Uint64(src[0].ItemKey[8:])
+		var diffHi, diffLo uint64
+		if depth < 8 {
+			shift := uint(56 - depth*8)
+			for i := 1; i < n; i++ {
+				diffHi |= binary.BigEndian.Uint64(src[i].ItemKey[:8]) ^ firstHi
+				if (diffHi >> shift) != 0 {
+					break
+				}
+				diffLo |= binary.BigEndian.Uint64(src[i].ItemKey[8:]) ^ firstLo
+			}
+			if diffHi == 0 && diffLo == 0 {
+				if writeToDst {
+					copy(dst, src)
+				}
+				return
+			}
+			var firstDiff int
+			if diffHi != 0 {
+				firstDiff = bits.LeadingZeros64(diffHi) / 8
+			} else {
+				firstDiff = 8 + bits.LeadingZeros64(diffLo)/8
+			}
+			if firstDiff > depth {
+				depth = firstDiff
+			}
+		} else {
+			shift := uint(56 - (depth-8)*8)
+			for i := 1; i < n; i++ {
+				diffLo |= binary.BigEndian.Uint64(src[i].ItemKey[8:]) ^ firstLo
+				if (diffLo >> shift) != 0 {
+					break
+				}
+			}
+			if diffLo == 0 {
+				if writeToDst {
+					copy(dst, src)
+				}
+				return
+			}
+			firstDiff := 8 + bits.LeadingZeros64(diffLo)/8
+			if firstDiff > depth {
+				depth = firstDiff
+			}
+		}
+	}
+
+	// For medium L1/L2-resident slices (e.g. depth=0 at 10k or depth=1 buckets
+	// at 250k..1M), a 10-bit pass (1024 buckets, 2 KB uint16 histogram) reduces
+	// average sub-bucket size by 4x so the trailing linear insertion sort runs
+	// almost branch-free.
+	if n >= 512 && n <= 16384 && depth <= len(queue.ItemKey{})-2 {
+		sortSeenEntriesRadix10(src, dst, depth, writeToDst)
+		return
+	}
+
+	var counts [256]int
+	for i := range src {
+		counts[src[i].ItemKey[depth]]++
+	}
+	var offsets [256]int
+	sum := 0
+	maxCount := 0
+	for i, c := range counts {
+		offsets[i] = sum
+		sum += c
+		if c > maxCount {
+			maxCount = c
+		}
+	}
+	for i := range src {
+		b := src[i].ItemKey[depth]
+		dst[offsets[b]] = src[i]
+		offsets[b]++
+	}
+
+	nextDepth := depth + 1
+	nextWriteToDst := !writeToDst
+	if maxCount <= 1 || nextDepth >= len(queue.ItemKey{}) {
+		if nextWriteToDst {
+			copy(src, dst)
+		}
+		return
+	}
+	// When every bucket is small, one linear insertion-sort pass over the
+	// already-partitioned slice stops naturally at every bucket boundary and
+	// eliminates up to 256 per-bucket function calls and loop setups.
+	if maxCount <= seenSortInsertionThreshold {
+		if nextWriteToDst {
+			copy(src, dst)
+			insertionSortSeenEntries(src, depth)
+		} else {
+			insertionSortSeenEntries(dst, depth)
+		}
+		return
+	}
+
+	start := 0
+	for _, c := range counts {
+		if c == 0 {
+			continue
+		}
+		end := start + c
+		if c == 1 {
+			if nextWriteToDst {
+				src[start] = dst[start]
+			}
+		} else if c <= seenSortInsertionThreshold {
+			if nextWriteToDst {
+				copy(src[start:end], dst[start:end])
+				insertionSortSeenEntries(src[start:end], nextDepth)
+			} else {
+				insertionSortSeenEntries(dst[start:end], nextDepth)
+			}
+		} else {
+			sortSeenEntriesRadix(dst[start:end], src[start:end], nextDepth, nextWriteToDst)
+		}
+		start = end
+	}
+}
+
+func sortSeenEntriesRadix10(src, dst []seenRingEntry, depth int, writeToDst bool) {
+	var counts [1024]uint16
+	d1 := depth + 1
+	for i := range src {
+		k := (uint16(src[i].ItemKey[depth]) << 2) | uint16(src[i].ItemKey[d1]>>6)
+		counts[k]++
+	}
+	var offsets [1024]uint32
+	var sum uint32
+	var maxCount uint16
+	for i, c := range counts {
+		offsets[i] = sum
+		sum += uint32(c)
+		if c > maxCount {
+			maxCount = c
+		}
+	}
+	for i := range src {
+		k := (uint16(src[i].ItemKey[depth]) << 2) | uint16(src[i].ItemKey[d1]>>6)
+		dst[offsets[k]] = src[i]
+		offsets[k]++
+	}
+
+	nextWriteToDst := !writeToDst
+	if maxCount <= 1 {
+		if nextWriteToDst {
+			copy(src, dst)
+		}
+		return
+	}
+	if int(maxCount) <= seenSortInsertionThreshold {
+		if nextWriteToDst {
+			copy(src, dst)
+			insertionSortSeenEntries(src, depth)
+		} else {
+			insertionSortSeenEntries(dst, depth)
+		}
+		return
+	}
+
+	start := 0
+	for _, c16 := range counts {
+		c := int(c16)
+		if c == 0 {
+			continue
+		}
+		end := start + c
+		if c == 1 {
+			if nextWriteToDst {
+				src[start] = dst[start]
+			}
+		} else if c <= seenSortInsertionThreshold {
+			if nextWriteToDst {
+				copy(src[start:end], dst[start:end])
+				insertionSortSeenEntries(src[start:end], d1)
+			} else {
+				insertionSortSeenEntries(dst[start:end], d1)
+			}
+		} else {
+			sortSeenEntriesRadix(dst[start:end], src[start:end], d1, nextWriteToDst)
 		}
 		start = end
 	}

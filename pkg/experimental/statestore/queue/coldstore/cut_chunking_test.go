@@ -1,16 +1,26 @@
 package coldstore
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
+	"maps"
+	"math"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/v2/vfs"
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
 // chunkTestBackend wraps IndexBackend to count mutating Apply calls, inject
@@ -1305,4 +1315,532 @@ func TestCutChunking_MidChunkFailureWithCollidingPostCutIngest(t *testing.T) {
 	if n7B := countFamilyKeys(t, h.store, FamilyExactItem); n7B != 1 {
 		t.Fatalf("raw 0x7B count = %d, want 1 (only colliding post-cut item)", n7B)
 	}
+}
+
+func assertCutDeleteAccumulatorsEqual(t *testing.T, label string, got, want cutDeleteAccumulator) {
+	t.Helper()
+	if got.bloomDelCount != want.bloomDelCount {
+		t.Fatalf("%s: bloomDelCount=%d, want %d", label, got.bloomDelCount, want.bloomDelCount)
+	}
+	if !maps.Equal(got.deletedExact, want.deletedExact) {
+		t.Fatalf("%s: deletedExact mismatch: len=%d vs %d", label, len(got.deletedExact), len(want.deletedExact))
+	}
+	if !maps.Equal(got.deletedPhysExact, want.deletedPhysExact) {
+		t.Fatalf("%s: deletedPhysExact mismatch: len=%d vs %d", label, len(got.deletedPhysExact), len(want.deletedPhysExact))
+	}
+	if !maps.Equal(got.deletedOrder, want.deletedOrder) {
+		t.Fatalf("%s: deletedOrder mismatch: len=%d vs %d", label, len(got.deletedOrder), len(want.deletedOrder))
+	}
+	if !maps.Equal(got.eligDec, want.eligDec) {
+		t.Fatalf("%s: eligDec mismatch: got=%v want=%v", label, got.eligDec, want.eligDec)
+	}
+
+	sortItemSeq := func(in []itemSeqKey) []itemSeqKey {
+		out := slices.Clone(in)
+		slices.SortFunc(out, func(a, b itemSeqKey) int {
+			if c := bytes.Compare(a.itemKey[:], b.itemKey[:]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.enqueueSeq, b.enqueueSeq)
+		})
+		return out
+	}
+	if !slices.Equal(sortItemSeq(got.exactDelList), sortItemSeq(want.exactDelList)) {
+		t.Fatalf("%s: exactDelList mismatch: got=%v want=%v", label, got.exactDelList, want.exactDelList)
+	}
+
+	sortGroup := func(in []groupKey) []groupKey {
+		out := slices.Clone(in)
+		slices.SortFunc(out, func(a, b groupKey) int {
+			if c := bytes.Compare(a.groupID[:], b.groupID[:]); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.queueID, b.queueID); c != 0 {
+				return c
+			}
+			if c := bytes.Compare(a.itemKey[:], b.itemKey[:]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.enqueueSeq, b.enqueueSeq)
+		})
+		return out
+	}
+	if !slices.Equal(sortGroup(got.groupDelList), sortGroup(want.groupDelList)) {
+		t.Fatalf("%s: groupDelList mismatch: got=%v want=%v", label, got.groupDelList, want.groupDelList)
+	}
+
+	sortOrder := func(in []orderKey) []orderKey {
+		out := slices.Clone(in)
+		slices.SortFunc(out, func(a, b orderKey) int {
+			if c := cmp.Compare(a.queueID, b.queueID); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.atMS, b.atMS); c != 0 {
+				return c
+			}
+			return bytes.Compare(a.itemKey[:], b.itemKey[:])
+		})
+		return out
+	}
+	if !slices.Equal(sortOrder(got.orderDelList), sortOrder(want.orderDelList)) {
+		t.Fatalf("%s: orderDelList mismatch: got=%v want=%v", label, got.orderDelList, want.orderDelList)
+	}
+
+	sortDBRows := func(in []cutDeletedDBRow) []cutDeletedDBRow {
+		out := slices.Clone(in)
+		slices.SortFunc(out, func(a, b cutDeletedDBRow) int {
+			if c := cmp.Compare(a.queueID, b.queueID); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.segID, b.segID); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.encodedLen, b.encodedLen)
+		})
+		return out
+	}
+	if !slices.Equal(sortDBRows(got.delDBRows), sortDBRows(want.delDBRows)) {
+		t.Fatalf("%s: delDBRows mismatch: got=%+v want=%+v", label, got.delDBRows, want.delDBRows)
+	}
+}
+
+type failIterBackend struct {
+	IndexBackend
+	newIterErr error
+	closeErr   error
+}
+
+type failCloseIter struct {
+	IndexIter
+	closeErr error
+}
+
+func (f *failCloseIter) Close() error {
+	_ = f.IndexIter.Close()
+	return f.closeErr
+}
+
+func (f *failIterBackend) NewIter(lo, hi []byte) (IndexIter, error) {
+	if f.newIterErr != nil {
+		return nil, f.newIterErr
+	}
+	it, err := f.IndexBackend.NewIter(lo, hi)
+	if err != nil {
+		return nil, err
+	}
+	if f.closeErr != nil {
+		return &failCloseIter{IndexIter: it, closeErr: f.closeErr}, nil
+	}
+	return it, nil
+}
+
+// TestCutChunking_CollectDeletesEquivalence verifies that collectDeletesSortedIter
+// (used when len(deletes) >= collectDeletesIterThreshold) produces 100% identical
+// accumulator state to collectDeletesPointGet across out-of-order deletes, missing
+// keys, extreme/negative timestamps, all-0xFF keys, rescheduled items (ev.AtMS != d.AtMS),
+// colliding (queueID, atMS, itemKey) with multiple EnqueueSeqs, colliding (itemKey,
+// enqueueSeq) across different QueueIDs, and duplicate deletes in the same batch.
+func TestCutChunking_CollectDeletesEquivalence(t *testing.T) {
+	for _, useRealPebble := range []bool{false, true} {
+		name := "MemPool"
+		if useRealPebble {
+			name = "Pebble"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			h := newTestHarness(t, useRealPebble, 256<<10, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
+				c.DisableAutoSSTFlush = true
+			})
+			defer h.close()
+
+			const (
+				q1 uint64 = 1
+				q2 uint64 = 2
+				q3 uint64 = 3
+			)
+			gA := makeTestGroupID(0xA001)
+			gB := makeTestGroupID(0xB002)
+
+			var allFFKey queue.ItemKey
+			for i := range allFFKey {
+				allFFKey[i] = 0xFF
+			}
+
+			var (
+				entries []SpillEntry
+				seq     uint64 = 10
+			)
+			// 1. Normal items across queues, with/without GroupID, and extreme/negative AtMS.
+			atSamples := []int64{math.MinInt64, -5000, -1, 0, 1, 1000, 2000, 5000, math.MaxInt64}
+			for i, at := range atSamples {
+				gid := [16]byte{}
+				if i%2 == 0 {
+					gid = gA
+				}
+				entries = append(entries, SpillEntry{
+					QueueID:    q1 + uint64(i%3),
+					AtMS:       at,
+					ItemKey:    makeTestItemKey(seq),
+					EnqueueSeq: seq,
+					WALSeq:     seq,
+					GroupID:    gid,
+					Payload:    makePayload(seq, 128),
+				})
+				seq++
+			}
+
+			// 2. All-0xFF ItemKey with MaxUint64 EnqueueSeq (exercises nextKeyBytes non-overflow).
+			allFFEntry := SpillEntry{
+				QueueID:    q3,
+				AtMS:       math.MaxInt64,
+				ItemKey:    allFFKey,
+				EnqueueSeq: math.MaxUint64,
+				WALSeq:     seq,
+				GroupID:    gB,
+				Payload:    makePayload(seq, 160),
+			}
+			entries = append(entries, allFFEntry)
+			seq++
+
+			// 3. Rescheduled items: seeded at newAtMS in Pebble, deleted with stale oldAtMS.
+			resched1 := SpillEntry{
+				QueueID:    q1,
+				AtMS:       9000,
+				ItemKey:    makeTestItemKey(seq),
+				EnqueueSeq: seq,
+				WALSeq:     seq,
+				GroupID:    gA,
+				Payload:    makePayload(seq, 144),
+			}
+			entries = append(entries, resched1)
+			seq++
+			resched2 := SpillEntry{
+				QueueID:    q2,
+				AtMS:       -9000,
+				ItemKey:    makeTestItemKey(seq),
+				EnqueueSeq: seq,
+				WALSeq:     seq,
+				Payload:    makePayload(seq, 144),
+			}
+			entries = append(entries, resched2)
+			seq++
+
+			// 4. Colliding (queueID, atMS, itemKey) where Pebble holds EnqueueSeq=liveSeq
+			//    and the delete batch contains staleSeq < liveSeq, liveSeq, and futureSeq > liveSeq.
+			collideKey1 := makeTestItemKey(5001)
+			collideLiveSeq1 := seq + 5
+			collideEntry1 := SpillEntry{
+				QueueID:    q1,
+				AtMS:       3333,
+				ItemKey:    collideKey1,
+				EnqueueSeq: collideLiveSeq1,
+				WALSeq:     collideLiveSeq1,
+				GroupID:    gB,
+				Payload:    makePayload(collideLiveSeq1, 128),
+			}
+			entries = append(entries, collideEntry1)
+
+			// Second colliding orderKey where liveSeq is tested with stale entries both before and after.
+			collideKey2 := makeTestItemKey(5002)
+			collideLiveSeq2 := seq + 20
+			collideEntry2 := SpillEntry{
+				QueueID:    q2,
+				AtMS:       4444,
+				ItemKey:    collideKey2,
+				EnqueueSeq: collideLiveSeq2,
+				WALSeq:     collideLiveSeq2,
+				Payload:    makePayload(collideLiveSeq2, 128),
+			}
+			entries = append(entries, collideEntry2)
+			seq = collideLiveSeq2 + 10
+
+			// 5. Survivor items that stay in Pebble between sought keys.
+			for i := 0; i < 12; i++ {
+				entries = append(entries, SpillEntry{
+					QueueID:    q1 + uint64(i%3),
+					AtMS:       1500 + int64(i*7),
+					ItemKey:    makeTestItemKey(seq),
+					EnqueueSeq: seq,
+					WALSeq:     seq,
+					Payload:    makePayload(seq, 128),
+				})
+				seq++
+			}
+
+			seedColdItems(t, ctx, h.store, entries)
+
+			// Build an adversarial, intentionally out-of-order delete slice!
+			deletes := []DeferredDelete{
+				// Missing keys smaller than, between, and larger than seeded keys.
+				{QueueID: q1, AtMS: math.MinInt64, ItemKey: makeTestItemKey(1), EnqueueSeq: 1},
+				{QueueID: q2, AtMS: 7777, ItemKey: makeTestItemKey(999999), EnqueueSeq: 999999},
+				// All-0xFF key.
+				{QueueID: allFFEntry.QueueID, AtMS: allFFEntry.AtMS, ItemKey: allFFEntry.ItemKey, EnqueueSeq: allFFEntry.EnqueueSeq},
+				// Rescheduled items with stale d.AtMS != ev.AtMS (both positive and negative).
+				{QueueID: resched1.QueueID, AtMS: 1111, ItemKey: resched1.ItemKey, EnqueueSeq: resched1.EnqueueSeq},
+				{QueueID: resched2.QueueID, AtMS: 2222, ItemKey: resched2.ItemKey, EnqueueSeq: resched2.EnqueueSeq},
+				// Colliding (queueID, atMS, itemKey) #1: stale BEFORE matching, plus higher stale AFTER.
+				{QueueID: q1, AtMS: 3333, ItemKey: collideKey1, EnqueueSeq: collideLiveSeq1 - 2},
+				{QueueID: q1, AtMS: 3333, ItemKey: collideKey1, EnqueueSeq: collideLiveSeq1},
+				{QueueID: q1, AtMS: 3333, ItemKey: collideKey1, EnqueueSeq: collideLiveSeq1 + 3},
+				// Colliding (queueID, atMS, itemKey) #2: higher stale, then matching, then lower stale.
+				{QueueID: q2, AtMS: 4444, ItemKey: collideKey2, EnqueueSeq: collideLiveSeq2 + 5},
+				{QueueID: q2, AtMS: 4444, ItemKey: collideKey2, EnqueueSeq: collideLiveSeq2},
+				{QueueID: q2, AtMS: 4444, ItemKey: collideKey2, EnqueueSeq: collideLiveSeq2 - 4},
+				// Duplicate ek with DIFFERENT AtMS (second must be ignored by deletedExact!).
+				{QueueID: entries[0].QueueID, AtMS: entries[0].AtMS, ItemKey: entries[0].ItemKey, EnqueueSeq: entries[0].EnqueueSeq},
+				{QueueID: entries[0].QueueID, AtMS: 123456, ItemKey: entries[0].ItemKey, EnqueueSeq: entries[0].EnqueueSeq},
+				// Exact duplicate ek.
+				{QueueID: entries[3].QueueID, AtMS: entries[3].AtMS, ItemKey: entries[3].ItemKey, EnqueueSeq: entries[3].EnqueueSeq},
+				{QueueID: entries[3].QueueID, AtMS: entries[3].AtMS, ItemKey: entries[3].ItemKey, EnqueueSeq: entries[3].EnqueueSeq},
+				// Colliding (itemKey, enqueueSeq) with WRONG QueueID before and after the REAL QueueID!
+				{QueueID: q3, AtMS: entries[1].AtMS, ItemKey: entries[1].ItemKey, EnqueueSeq: entries[1].EnqueueSeq},
+				{QueueID: entries[1].QueueID, AtMS: entries[1].AtMS, ItemKey: entries[1].ItemKey, EnqueueSeq: entries[1].EnqueueSeq},
+				{QueueID: q1, AtMS: entries[1].AtMS, ItemKey: entries[1].ItemKey, EnqueueSeq: entries[1].EnqueueSeq},
+			}
+			// Append remaining normal entries in reverse order.
+			for i := len(atSamples) - 1; i >= 0; i-- {
+				e := entries[i]
+				deletes = append(deletes, DeferredDelete{
+					QueueID:    e.QueueID,
+					AtMS:       e.AtMS,
+					ItemKey:    e.ItemKey,
+					EnqueueSeq: e.EnqueueSeq,
+				})
+			}
+
+			accPoint := newCutDeleteAccumulator(len(deletes))
+			if err := accPoint.collectDeletesPointGet(h.store, deletes); err != nil {
+				t.Fatalf("collectDeletesPointGet: %v", err)
+			}
+
+			accIter := newCutDeleteAccumulator(len(deletes))
+			if err := accIter.collectDeletesSortedIter(h.store, deletes); err != nil {
+				t.Fatalf("collectDeletesSortedIter: %v", err)
+			}
+			assertCutDeleteAccumulatorsEqual(t, "point-vs-iter", accIter, accPoint)
+
+			// Sanity-check that colliding order keys and rescheduled items were actually matched!
+			if _, ok := accIter.deletedOrder[orderKey{queueID: q1, atMS: 3333, itemKey: collideKey1}]; !ok {
+				t.Fatalf("expected colliding orderKey #1 to be matched")
+			}
+			if _, ok := accIter.deletedOrder[orderKey{queueID: q2, atMS: 4444, itemKey: collideKey2}]; !ok {
+				t.Fatalf("expected colliding orderKey #2 to be matched")
+			}
+			if _, ok := accIter.deletedOrder[orderKey{queueID: resched1.QueueID, atMS: resched1.AtMS, itemKey: resched1.ItemKey}]; !ok {
+				t.Fatalf("expected rescheduled #1 ev.AtMS orderKey to be matched")
+			}
+			if _, ok := accIter.deletedOrder[orderKey{queueID: resched2.QueueID, atMS: resched2.AtMS, itemKey: resched2.ItemKey}]; !ok {
+				t.Fatalf("expected rescheduled #2 ev.AtMS orderKey to be matched")
+			}
+			if _, ok := accIter.deletedPhysExact[itemSeqKey{itemKey: allFFEntry.ItemKey, enqueueSeq: allFFEntry.EnqueueSeq}]; !ok {
+				t.Fatalf("expected all-0xFF exactKey to be matched")
+			}
+
+			// Verify collectDeletes dispatch matches both for full slice (>= 8) and small slice (< 8).
+			accDispatchLarge := newCutDeleteAccumulator(len(deletes))
+			if err := accDispatchLarge.collectDeletes(h.store, deletes); err != nil {
+				t.Fatalf("collectDeletes(large): %v", err)
+			}
+			assertCutDeleteAccumulatorsEqual(t, "dispatch-large", accDispatchLarge, accPoint)
+
+			small := deletes[:collectDeletesIterThreshold-1]
+			accSmallPoint := newCutDeleteAccumulator(len(small))
+			accSmallIter := newCutDeleteAccumulator(len(small))
+			if err := accSmallPoint.collectDeletes(h.store, small); err != nil {
+				t.Fatalf("collectDeletes(small): %v", err)
+			}
+			if err := accSmallIter.collectDeletesSortedIter(h.store, small); err != nil {
+				t.Fatalf("collectDeletesSortedIter(small): %v", err)
+			}
+			assertCutDeleteAccumulatorsEqual(t, "small-vs-iter", accSmallIter, accSmallPoint)
+
+			// Verify pre-populated accumulator state (e.g. second call on same accumulator).
+			accPrePoint := newCutDeleteAccumulator(len(deletes))
+			accPreIter := newCutDeleteAccumulator(len(deletes))
+			preISK := itemSeqKey{itemKey: entries[2].ItemKey, enqueueSeq: entries[2].EnqueueSeq}
+			preOK := orderKey{queueID: entries[4].QueueID, atMS: entries[4].AtMS, itemKey: entries[4].ItemKey}
+			accPrePoint.deletedPhysExact[preISK] = struct{}{}
+			accPreIter.deletedPhysExact[preISK] = struct{}{}
+			accPrePoint.deletedOrder[preOK] = struct{}{}
+			accPreIter.deletedOrder[preOK] = struct{}{}
+			if err := accPrePoint.collectDeletesPointGet(h.store, deletes); err != nil {
+				t.Fatalf("pre-populated point: %v", err)
+			}
+			if err := accPreIter.collectDeletesSortedIter(h.store, deletes); err != nil {
+				t.Fatalf("pre-populated iter: %v", err)
+			}
+			assertCutDeleteAccumulatorsEqual(t, "pre-populated", accPreIter, accPrePoint)
+
+			// Verify NewIter and Close errors are surfaced cleanly.
+			errNewIter := errors.New("injected NewIter failure")
+			errCloseIter := errors.New("injected iter.Close failure")
+			origIdx := h.store.index
+			defer func() { h.store.index = origIdx }()
+
+			h.store.index = &failIterBackend{IndexBackend: origIdx, newIterErr: errNewIter}
+			accErr := newCutDeleteAccumulator(len(deletes))
+			if err := accErr.collectDeletesSortedIter(h.store, deletes); !errors.Is(err, errNewIter) {
+				t.Fatalf("NewIter error = %v, want %v", err, errNewIter)
+			}
+
+			h.store.index = &failIterBackend{IndexBackend: origIdx, closeErr: errCloseIter}
+			accErr = newCutDeleteAccumulator(len(deletes))
+			if err := accErr.collectDeletesSortedIter(h.store, deletes); !errors.Is(err, errCloseIter) {
+				t.Fatalf("Close error = %v, want %v", err, errCloseIter)
+			}
+		})
+	}
+}
+
+func BenchmarkCollectDeletes(b *testing.B) {
+	ctx := context.Background()
+	fs := sim.NewSimFS(sim.NewRand(42))
+	fs.SetRequireAlignedIO(coldlog.PageSize)
+	clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	ioPool := sys.NewIOPool(0, true)
+	defer ioPool.Close()
+
+	clog, err := coldlog.Open(coldlog.Config{
+		FS:                 fs,
+		Clock:              clk,
+		IOPool:             ioPool,
+		PartitionID:        1,
+		Epoch:              1,
+		SegmentTargetBytes: 4 << 20,
+		FlushThreshold:     256 << 10,
+	})
+	if err != nil {
+		b.Fatalf("coldlog.Open: %v", err)
+	}
+	defer func() { _ = clog.Close() }()
+
+	pool, err := pebblepool.Open(pebblepool.PoolConfig{
+		Dir:                "/coldstore-bench",
+		FS:                 vfs.NewMem(),
+		Class:              pebblepool.ClassQueue,
+		NumDBs:             1,
+		DisableAutoReclaim: true,
+		Clock:              clk,
+	})
+	if err != nil {
+		b.Fatalf("pebblepool.Open: %v", err)
+	}
+	defer func() { _ = pool.Close() }()
+
+	part, err := pool.CreatePartition(ctx, 1, partition.PartitionID(1), 1)
+	if err != nil {
+		b.Fatalf("CreatePartition: %v", err)
+	}
+	store, err := Open(Config{
+		ColdLog:             clog,
+		Pebble:              part,
+		Clock:               clk,
+		DisableAutoSSTFlush: true,
+	})
+	if err != nil {
+		b.Fatalf("coldstore.Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// Seed 10,000 items across 4 queues and 5 flushed SST batches.
+	const (
+		totalItems = 10000
+		sstBatch   = 2000
+		chunkLen   = cutApplyChunkSize // 512
+	)
+	allEntries := make([]SpillEntry, 0, totalItems)
+	seq := uint64(1)
+	for batch := 0; batch < totalItems/sstBatch; batch++ {
+		entries := make([]SpillEntry, 0, sstBatch)
+		for i := 0; i < sstBatch; i++ {
+			e := SpillEntry{
+				QueueID:    1 + uint64(seq%4),
+				AtMS:       1_700_000_000_000 + int64(seq),
+				ItemKey:    makeTestItemKey(seq),
+				EnqueueSeq: seq,
+				WALSeq:     seq,
+				Payload:    makePayload(seq, 128),
+			}
+			entries = append(entries, e)
+			allEntries = append(allEntries, e)
+			seq++
+		}
+		for i := 0; i < len(entries); i += 256 {
+			end := min(i+256, len(entries))
+			if err := store.Spill(ctx, entries[i:end]...); err != nil {
+				b.Fatalf("Spill: %v", err)
+			}
+		}
+		if err := store.FlushAndSync(ctx); err != nil {
+			b.Fatalf("FlushAndSync: %v", err)
+		}
+		if _, err := store.FlushPendingSST(ctx); err != nil {
+			b.Fatalf("FlushPendingSST: %v", err)
+		}
+		if err := store.FlushIndex(ctx); err != nil {
+			b.Fatalf("FlushIndex: %v", err)
+		}
+	}
+
+	// Build contiguous drain chunk (512 sequential items, matching cron drain)
+	// and scattered chunk (512 items strided across all 5 SSTs).
+	contiguous := make([]DeferredDelete, 0, chunkLen)
+	for i := 0; i < chunkLen; i++ {
+		e := allEntries[2000+i]
+		contiguous = append(contiguous, DeferredDelete{
+			QueueID:    e.QueueID,
+			AtMS:       e.AtMS,
+			ItemKey:    e.ItemKey,
+			EnqueueSeq: e.EnqueueSeq,
+		})
+	}
+	scattered := make([]DeferredDelete, 0, chunkLen)
+	stride := totalItems / chunkLen
+	for i := 0; i < chunkLen; i++ {
+		e := allEntries[(i*stride)%totalItems]
+		scattered = append(scattered, DeferredDelete{
+			QueueID:    e.QueueID,
+			AtMS:       e.AtMS,
+			ItemKey:    e.ItemKey,
+			EnqueueSeq: e.EnqueueSeq,
+		})
+	}
+
+	b.Run("Contiguous512/PointGet", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			acc := newCutDeleteAccumulator(len(contiguous))
+			if err := acc.collectDeletesPointGet(store, contiguous); err != nil {
+				b.Fatalf("collectDeletesPointGet: %v", err)
+			}
+		}
+	})
+	b.Run("Contiguous512/SortedIter", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			acc := newCutDeleteAccumulator(len(contiguous))
+			if err := acc.collectDeletesSortedIter(store, contiguous); err != nil {
+				b.Fatalf("collectDeletesSortedIter: %v", err)
+			}
+		}
+	})
+	b.Run("Scattered512/PointGet", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			acc := newCutDeleteAccumulator(len(scattered))
+			if err := acc.collectDeletesPointGet(store, scattered); err != nil {
+				b.Fatalf("collectDeletesPointGet: %v", err)
+			}
+		}
+	})
+	b.Run("Scattered512/SortedIter", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			acc := newCutDeleteAccumulator(len(scattered))
+			if err := acc.collectDeletesSortedIter(store, scattered); err != nil {
+				b.Fatalf("collectDeletesSortedIter: %v", err)
+			}
+		}
+	})
 }

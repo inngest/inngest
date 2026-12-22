@@ -214,6 +214,17 @@ type queueGroupPartition struct {
 	// sparse, or lazy-canceled sealed segments drain without spinning when idle.
 	coldGCDirty atomic.Bool
 
+	// pendingColdCancelSeq records the highest PartitionSeq of a CancelGroup,
+	// BulkCancel, or CancelPointer envelope applied to this partition. Because
+	// those scope cancels add only 1 entry to PendingCutSize and defer descriptor
+	// ColdCount reconciliation until Checkpoint, a partition with
+	// pendingColdCancelSeq > CheckpointSeq and sealed segments qualifies for a
+	// rate-limited per-partition pre-GC checkpoint (at most once per
+	// defaultPreGCCancelCheckpointCooldown).
+	pendingColdCancelSeq    atomic.Uint64
+	hasPreGCCancelCkpt      atomic.Bool
+	lastPreGCCancelCkptMono atomic.Int64
+
 	// outboxMu guards outboxStaging and outboxStagedResetGen. Leaf lock; never
 	// held across WAL or Pebble I/O.
 	outboxMu             lockrank.Mutex[lockrank.QueueGroupOutbox]
@@ -1615,18 +1626,21 @@ func (g *QueueGroup) HasMaintenanceWork() bool {
 	if g == nil || g.rt == nil || g.rt.Closed() || g.rt.NeedsCatchup() || g.rt.Installing() || g.rt.Wiping() {
 		return false
 	}
-	if uerr := g.rt.UnhealthyError(); uerr != nil && !isRecoverableSpacePressureErr(uerr) {
+	uerr := g.rt.UnhealthyError()
+	if uerr != nil && !isRecoverableSpacePressureErr(uerr) {
 		return false
 	}
 	if g.hasExpiredMigrationSessions() {
 		return true
 	}
+	thresh := g.pendingCutThreshold()
+	spacePressure := isRecoverableSpacePressureErr(uerr)
 	for _, p := range g.sortedPartitionsSnapshot() {
 		if p.retired.Load() || p.coldLog == nil {
 			continue
 		}
 		p.mu.RLock()
-		skip := p.reclaimed || p.frozen || p.freezeFencing
+		skip := p.reclaimed || p.reclaimFencing || p.frozen || p.freezeFencing
 		p.mu.RUnlock()
 		if skip {
 			continue
@@ -1634,14 +1648,8 @@ func (g *QueueGroup) HasMaintenanceWork() bool {
 		if p.coldStore != nil && (p.coldStore.NeedsSSTFlush() || p.coldStore.Stats().PendingDeltaEntries > 0) {
 			return true
 		}
-		if p.qv2 != nil {
-			pendingCut := p.qv2.PendingCutSize()
-			if pendingCut >= g.pendingCutThreshold() {
-				return true
-			}
-			if pendingCut > 0 && p.coldStore != nil && p.coldStore.DiskStats().SealedSegments > 0 {
-				return true
-			}
+		if g.partNeedsPreGCCheckpoint(p, thresh, spacePressure, false) {
+			return true
 		}
 		for _, seg := range p.coldLog.ListSegments() {
 			if !seg.Sealed {
@@ -1995,34 +2003,157 @@ func (g *QueueGroup) pendingCutThreshold() int {
 	return defaultPendingCutCheckpointThreshold
 }
 
-func (g *QueueGroup) needsPreGCCheckpoint() bool {
-	if g == nil || g.rt == nil || g.rt.Closed() || g.rt.NeedsCatchup() || g.rt.Installing() || g.rt.Wiping() {
+func (p *queueGroupPartition) notePendingColdCancelSeq(seq uint64) {
+	for {
+		cur := p.pendingColdCancelSeq.Load()
+		if seq <= cur {
+			return
+		}
+		if p.pendingColdCancelSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+func isColdCancelRuleEnvelope(env partition.MutationEnvelope) bool {
+	if env.BatchCount != 1 || len(env.Payload) < 6 {
 		return false
+	}
+	op := queuev2.OpKind(env.Payload[5])
+	return op == queuev2.OpCancelGroup || op == queuev2.OpBulkCancel || op == queuev2.OpCancelPointer
+}
+
+const defaultPreGCCancelCheckpointCooldown = 30 * time.Second
+
+func (g *QueueGroup) partNeedsPreGCCheckpoint(p *queueGroupPartition, thresh int, spacePressure, enforceCooldown bool) bool {
+	if p == nil || p.qv2 == nil {
+		return false
+	}
+	pendingCut := p.qv2.PendingCutSize()
+	if pendingCut == 0 {
+		return false
+	}
+	if pendingCut >= thresh || spacePressure {
+		return true
+	}
+	if p.coldStore == nil || p.coldStore.DiskStats().SealedSegments == 0 {
+		return false
+	}
+	if cancelSeq := p.pendingColdCancelSeq.Load(); cancelSeq > 0 && cancelSeq > uint64(p.qv2.CheckpointSeq()) {
+		if !enforceCooldown || !p.hasPreGCCancelCkpt.Load() || g.clock == nil ||
+			int64(g.clock.MonoNow())-p.lastPreGCCancelCkptMono.Load() >= int64(defaultPreGCCancelCheckpointCooldown) {
+			return true
+		}
+	}
+	return p.qv2.Stats().ColdItems == 0
+}
+
+func (g *QueueGroup) preGCCheckpointCandidates() []*queueGroupPartition {
+	if g == nil || g.rt == nil || g.rt.Closed() || g.rt.NeedsCatchup() || g.rt.Installing() || g.rt.Wiping() {
+		return nil
 	}
 	thresh := g.pendingCutThreshold()
 	spacePressure := isRecoverableSpacePressureErr(g.UnhealthyError())
+	var candidates []*queueGroupPartition
 	for _, p := range g.sortedPartitionsSnapshot() {
 		if p.retired.Load() || p.qv2 == nil {
 			continue
 		}
 		p.mu.RLock()
-		skip := p.reclaimed || p.frozen || p.freezeFencing
+		skip := p.reclaimed || p.reclaimFencing || p.frozen || p.freezeFencing
 		p.mu.RUnlock()
 		if skip {
 			continue
 		}
-		pendingCut := p.qv2.PendingCutSize()
-		if pendingCut == 0 {
-			continue
-		}
-		if pendingCut >= thresh || spacePressure {
-			return true
-		}
-		if p.coldStore != nil && p.coldStore.DiskStats().SealedSegments > 0 {
-			return true
+		if g.partNeedsPreGCCheckpoint(p, thresh, spacePressure, true) {
+			candidates = append(candidates, p)
 		}
 	}
-	return false
+	return candidates
+}
+
+// preGCCheckpointPartitions checkpoints only the qualifying partitions before
+// coldlog GC without forcing a group-wide checkpoint across active siblings and
+// without advancing group WAL floors or qgroup_ckpt.bin sidecars ahead of
+// uncheckpointed partitions.
+func (g *QueueGroup) preGCCheckpointPartitions(ctx context.Context, candidates []*queueGroupPartition) error {
+	if len(candidates) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return contextCauseOrErr(ctx)
+	}
+	if g.rt.Closed() {
+		return engine.ErrEngineClosed
+	}
+	var firstErr error
+	err := g.rt.WithEnginePinned(true, func(shard.Engine) error {
+		// Serialize queue_v2_checkpoint.bin and Single-Cut Pebble commits
+		// against staged partition directory swaps and deferred reclaimed
+		// directory removals (snapImportMu.Lock). Strictly below
+		// RuntimeReclaim and strictly above QueueGroupPartGC/QueueColdGate/PebblePool.
+		g.snapImportMu.RLock()
+		defer g.snapImportMu.RUnlock()
+
+		for _, p := range candidates {
+			if ctx.Err() != nil {
+				return contextCauseOrErr(ctx)
+			}
+			if p.retired.Load() || p.qv2 == nil {
+				continue
+			}
+			p.mu.RLock()
+			skip := p.reclaimed || p.reclaimFencing || p.frozen || p.freezeFencing
+			p.mu.RUnlock()
+			if skip || p.poolMeta().State == pebblepool.StateFrozen {
+				continue
+			}
+			var cerr error
+			func() {
+				p.gcMu.Lock()
+				defer p.gcMu.Unlock()
+				if p.retired.Load() || p.qv2 == nil {
+					return
+				}
+				p.mu.RLock()
+				skipLocked := p.reclaimed || p.reclaimFencing || p.frozen || p.freezeFencing
+				p.mu.RUnlock()
+				if skipLocked || p.poolMeta().State == pebblepool.StateFrozen {
+					return
+				}
+				cancelSeq := p.pendingColdCancelSeq.Load()
+				ckptBefore := uint64(p.qv2.CheckpointSeq())
+				_, cerr = p.qv2.Checkpoint(ctx)
+				if cerr == nil && cancelSeq > ckptBefore && g.clock != nil {
+					p.lastPreGCCancelCkptMono.Store(int64(g.clock.MonoNow()))
+					p.hasPreGCCancelCkpt.Store(true)
+				}
+			}()
+			if cerr != nil {
+				if p.retired.Load() ||
+					errors.Is(cerr, pebblepool.ErrPartitionFrozen) ||
+					errors.Is(cerr, pebblepool.ErrPartitionDeleted) ||
+					errors.Is(cerr, pebblepool.ErrClosed) ||
+					errors.Is(cerr, coldstore.ErrClosed) ||
+					errors.Is(cerr, coldlog.ErrClosed) ||
+					errors.Is(cerr, stqueue.ErrClosed) {
+					continue
+				}
+				g.observeColdErr(cerr)
+				if firstErr == nil {
+					firstErr = cerr
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return mapQueueGroupErr(err)
+	}
+	return firstErr
 }
 
 // RunColdGC runs one online coldlog garbage-collection and compaction tick
@@ -2049,13 +2180,14 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 			firstErr = e
 		}
 	}
-	// Trigger an early checkpoint before GC when any active partition has a
-	// Single-Cut overlay that either reached the threshold (default 64,000
-	// entries, ~3-6 MiB), is under recoverable space pressure, or has sealed
-	// coldlog segments whose recycling is blocked until pending deletes/cancels
-	// commit. Idle ticks (PendingCutSize == 0) remain O(1) with zero checkpoints.
-	if g.needsPreGCCheckpoint() {
-		if _, cerr := g.Checkpoint(ctx); cerr != nil {
+	// Trigger an early per-partition checkpoint before GC only for active
+	// partitions whose Single-Cut overlay reached the threshold (default 64,000
+	// entries, ~3-6 MiB), that are under recoverable space pressure, or that
+	// drained completely to 0 cold items with sealed coldlog segments awaiting
+	// recycle. Active siblings with live cold items below threshold skip
+	// pre-GC checkpointing, and idle ticks (PendingCutSize == 0) remain O(1).
+	if candidates := g.preGCCheckpointCandidates(); len(candidates) > 0 {
+		if cerr := g.preGCCheckpointPartitions(ctx, candidates); cerr != nil {
 			recordErr(cerr)
 		}
 	}
@@ -7191,6 +7323,9 @@ func (g *QueueGroup) applyPartitionQueueSlice(ctx context.Context, entries []que
 			}
 		}
 		part.coldGCDirty.Store(true)
+		if isColdCancelRuleEnvelope(env) {
+			part.notePendingColdCancelSeq(uint64(ent.lastPartSeq))
+		}
 
 		if !pebbleAlreadyApplied && curMeta.OwnershipEpoch <= uint64(lastEnt.env.OwnershipEpoch) {
 			nextMeta := curMeta
@@ -7365,6 +7500,9 @@ func (g *QueueGroup) applyQueueEntriesToEngine(ctx context.Context, ent queueGro
 		ent, tailErr = g.applyEnqueueTail(ctx, part, ent, upTo)
 	}
 	part.coldGCDirty.Store(true)
+	if isColdCancelRuleEnvelope(env) {
+		part.notePendingColdCancelSeq(uint64(ent.lastPartSeq))
+	}
 
 	// Advance pebblepool partition metadata monotonically through Apply (enforcing
 	// StateFrozen defense-in-depth at pebblepool), skipping redundant Pebble Apply

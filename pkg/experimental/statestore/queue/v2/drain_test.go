@@ -1,10 +1,13 @@
 package queuev2
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -213,6 +216,300 @@ func TestSeenCheckpointOrder(t *testing.T) {
 	}
 }
 
+func TestSortSeenEntries(t *testing.T) {
+	refSort := func(in []seenRingEntry) []seenRingEntry {
+		want := slices.Clone(in)
+		slices.SortFunc(want, func(a, b seenRingEntry) int {
+			return a.ItemKey.Compare(b.ItemKey)
+		})
+		return want
+	}
+
+	makeRandom := func(n int, prefixClear int) []seenRingEntry {
+		out := make([]seenRingEntry, n)
+		var buf [32]byte
+		for i := range n {
+			k := queue.HashItemID(fmt.Appendf(buf[:0], "sort-seen-%d-%d", prefixClear, i))
+			if prefixClear > 0 {
+				clear(k[:prefixClear])
+			}
+			out[i] = seenRingEntry{ItemKey: k, ExpSec: uint32(1000 + i)}
+		}
+		return out
+	}
+
+	// Verify exact match against reference sort for unique-key inputs.
+	uniqueCases := []struct {
+		name    string
+		entries []seenRingEntry
+	}{
+		{name: "empty", entries: nil},
+		{name: "empty_non_nil", entries: []seenRingEntry{}},
+		{name: "single", entries: makeRandom(1, 0)},
+		{name: "two_sorted", entries: func() []seenRingEntry {
+			s := makeRandom(2, 0)
+			return refSort(s)
+		}()},
+		{name: "two_reversed", entries: func() []seenRingEntry {
+			s := refSort(makeRandom(2, 0))
+			slices.Reverse(s)
+			return s
+		}()},
+		{name: "insertion_47", entries: makeRandom(47, 0)},
+		{name: "insertion_48", entries: makeRandom(48, 0)},
+		{name: "insertion_49", entries: makeRandom(49, 0)},
+		{name: "radix_127", entries: makeRandom(127, 0)},
+		{name: "radix_128", entries: makeRandom(128, 0)},
+		{name: "radix_129", entries: makeRandom(129, 0)},
+		{name: "boundary_511", entries: makeRandom(511, 0)},
+		{name: "boundary_512", entries: makeRandom(512, 0)},
+		{name: "boundary_513", entries: makeRandom(513, 0)},
+		{name: "radix10_16383", entries: makeRandom(16383, 0)},
+		{name: "radix10_16384", entries: makeRandom(16384, 0)},
+		{name: "radix10_16385", entries: makeRandom(16385, 0)},
+		{name: "100k_random", entries: makeRandom(100_000, 0)},
+		{name: "all_same_prefix_7_depth7_boundary", entries: makeRandom(2000, 7)},
+		{name: "all_same_prefix_8", entries: makeRandom(2000, 8)},
+		{name: "all_same_prefix_12", entries: makeRandom(10_000, 12)},
+		{name: "all_same_prefix_14", entries: func() []seenRingEntry {
+			// Generate 2000 distinct 16-bit suffixes (odd multiplier mod 2^16 is a bijection).
+			out := make([]seenRingEntry, 2000)
+			for i := range 2000 {
+				v := uint16(i * 40503)
+				var k queue.ItemKey
+				k[14] = byte(v >> 8)
+				k[15] = byte(v)
+				out[i] = seenRingEntry{ItemKey: k, ExpSec: uint32(1000 + i)}
+			}
+			return out
+		}()},
+		{name: "all_same_prefix_15", entries: func() []seenRingEntry {
+			out := make([]seenRingEntry, 256)
+			for i := range 256 {
+				var k queue.ItemKey
+				k[15] = byte(255 - i)
+				out[i] = seenRingEntry{ItemKey: k, ExpSec: uint32(i)}
+			}
+			return out
+		}()},
+		{name: "already_sorted_10k", entries: refSort(makeRandom(10_000, 0))},
+		{name: "reverse_sorted_10k", entries: func() []seenRingEntry {
+			s := refSort(makeRandom(10_000, 0))
+			slices.Reverse(s)
+			return s
+		}()},
+		{name: "reverse_sorted_prefix8_10k", entries: func() []seenRingEntry {
+			s := refSort(makeRandom(10_000, 8))
+			slices.Reverse(s)
+			return s
+		}()},
+		{name: "radix10_heavy_skew_subbucket_recurse", entries: func() []seenRingEntry {
+			// Put 600 keys into the exact same 10-bit bucket (same byte 0 and top 2 bits of byte 1),
+			// plus 100 distinct keys in other buckets to trigger Radix10 -> recursive Radix fallback.
+			out := make([]seenRingEntry, 0, 700)
+			var buf [32]byte
+			for i := range 600 {
+				k := queue.HashItemID(fmt.Appendf(buf[:0], "skew-%d", i))
+				k[0] = 0x42
+				k[1] &= 0x3f // top 2 bits = 00
+				out = append(out, seenRingEntry{ItemKey: k, ExpSec: uint32(i)})
+			}
+			for i := range 100 {
+				k := queue.HashItemID(fmt.Appendf(buf[:0], "other-%d", i))
+				k[0] = byte(i + 1)
+				if k[0] == 0x42 {
+					k[0] = 0x43
+				}
+				out = append(out, seenRingEntry{ItemKey: k, ExpSec: uint32(1000 + i)})
+			}
+			return out
+		}()},
+	}
+
+	for _, tc := range uniqueCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := slices.Clone(tc.entries)
+			want := refSort(tc.entries)
+			sortSeenEntries(got, 0)
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s: sorted output differs from canonical ItemKey order (len=%d)", tc.name, len(got))
+			}
+		})
+	}
+
+	// Duplicate/all-identical key safety: must terminate in O(N), preserve exact
+	// multiset of entries, and remain non-decreasing in ItemKey.
+	t.Run("duplicate_and_identical_keys", func(t *testing.T) {
+		var sameKey queue.ItemKey
+		for i := range sameKey {
+			sameKey[i] = 0xab
+		}
+		var outlierLow, outlierHigh queue.ItemKey
+		outlierLow[0] = 0x01
+		outlierHigh[0] = 0xff
+
+		entries := make([]seenRingEntry, 0, 5002)
+		entries = append(entries, seenRingEntry{ItemKey: outlierHigh, ExpSec: 99999})
+		for i := range 5000 {
+			entries = append(entries, seenRingEntry{ItemKey: sameKey, ExpSec: uint32(i)})
+		}
+		entries = append(entries, seenRingEntry{ItemKey: outlierLow, ExpSec: 88888})
+
+		got := slices.Clone(entries)
+		sortSeenEntries(got, 0)
+		if len(got) != len(entries) {
+			t.Fatalf("len=%d want %d", len(got), len(entries))
+		}
+		for i := 1; i < len(got); i++ {
+			if got[i].ItemKey.Less(got[i-1].ItemKey) {
+				t.Fatalf("out of order at %d", i)
+			}
+		}
+		// Compare exact multisets by sorting both by (ItemKey, ExpSec).
+		fullCmp := func(a, b seenRingEntry) int {
+			if c := a.ItemKey.Compare(b.ItemKey); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.ExpSec, b.ExpSec)
+		}
+		want := slices.Clone(entries)
+		slices.SortFunc(want, fullCmp)
+		slices.SortFunc(got, fullCmp)
+		if !slices.Equal(got, want) {
+			t.Fatal("duplicate-key sort did not preserve exact entry multiset")
+		}
+	})
+
+	// Concurrent sort stress for scratch pool safety under -race.
+	t.Run("concurrent_pool_safety", func(t *testing.T) {
+		sizes := []int{64, 512, 4096, 10_000, 20_000}
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for iter := range 5 {
+					sz := sizes[(id+iter)%len(sizes)]
+					in := makeRandom(sz, (id+iter)%3*4)
+					want := refSort(in)
+					sortSeenEntries(in, 0)
+					if !slices.Equal(in, want) {
+						t.Errorf("goroutine %d iter %d size %d: order mismatch", id, iter, sz)
+						return
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+}
+
+func TestSortSeenEntriesSeenRingParity(t *testing.T) {
+	// Verify dense seenRing Add, update-across-buckets, Contains, Evict, Prune,
+	// Snapshot+Sort, Restore, and post-drain memory release.
+	ring := newSeenRing()
+	ring.maxEntries = 100
+
+	// 1. Add 60 entries in minute 10 (expSec=600..659) and 40 in minute 11 (expSec=660..699).
+	keys := make([]queue.ItemKey, 120)
+	for i := range keys {
+		keys[i] = queue.HashItemID(fmt.Appendf(nil, "ring-item-%d", i))
+	}
+	for i := range 60 {
+		ring.Add(keys[i], uint32(600+i), 500)
+	}
+	for i := 60; i < 100; i++ {
+		ring.Add(keys[i], uint32(660+(i-60)), 500)
+	}
+	// Update keys[0..9] to minute 12 (expSec=720..729) so minute 10 has stale entries.
+	for i := range 10 {
+		ring.Add(keys[i], uint32(720+i), 500)
+	}
+	// Lower expiry update must be ignored.
+	ring.Add(keys[0], 610, 500)
+	// Expired add (expSec <= nowSec) must be ignored.
+	ring.Add(keys[119], 500, 500)
+	if ring.Contains(keys[119], 499) {
+		t.Fatal("expired add must not be inserted")
+	}
+
+	// 2. Adding key 100 hits maxEntries=100 -> must evict minute 10 ONLY (keys[10..59]),
+	// keeping keys[0..9] (moved to minute 12!) and keys[60..99] (minute 11!).
+	ring.Add(keys[100], 730, 500)
+	for i := range 10 {
+		if !ring.Contains(keys[i], 700) {
+			t.Fatalf("moved key %d should survive minute-10 eviction", i)
+		}
+	}
+	for i := 10; i < 60; i++ {
+		if ring.Contains(keys[i], 500) {
+			t.Fatalf("minute-10 key %d should have been evicted", i)
+		}
+	}
+	for i := 60; i < 101; i++ {
+		if !ring.Contains(keys[i], 500) {
+			t.Fatalf("key %d should remain live", i)
+		}
+	}
+
+	// 3. Snapshot + Sort + Restore round-trip determinism in two different insertion orders.
+	snap1, maxSec1 := ring.Snapshot()
+	sortSeenEntries(snap1, 0)
+
+	ring2 := newSeenRing()
+	ring2.maxEntries = 100
+	rev := slices.Clone(snap1)
+	slices.Reverse(rev)
+	ring2.Restore(rev, maxSec1)
+	snap2, maxSec2 := ring2.Snapshot()
+	sortSeenEntries(snap2, 0)
+	if maxSec1 != maxSec2 || !slices.Equal(snap1, snap2) {
+		t.Fatalf("snapshot round-trip mismatch: len1=%d len2=%d", len(snap1), len(snap2))
+	}
+
+	// 4. Checkpoint encoding byte-identical between two snapshots with shuffled seenEntries.
+	enc1, err := encodeCheckpointSnapshot(&checkpointSnapshot{
+		partID:      1,
+		epoch:       1,
+		seenEntries: slices.Clone(snap1),
+		seenMaxSec:  maxSec1,
+	})
+	if err != nil {
+		t.Fatalf("encode 1: %v", err)
+	}
+	enc2, err := encodeCheckpointSnapshot(&checkpointSnapshot{
+		partID:      1,
+		epoch:       1,
+		seenEntries: rev,
+		seenMaxSec:  maxSec2,
+	})
+	if err != nil {
+		t.Fatalf("encode 2: %v", err)
+	}
+	if !bytes.Equal(enc1, enc2) {
+		t.Fatal("encodeCheckpointSnapshot bytes diverged for identical seenRing sets in different order")
+	}
+
+	// 5. Partial prune (minute 11 expired at nowSec=720 -> curMK=12) then full drain (nowSec=800).
+	ring.Prune(720)
+	for i := 60; i < 100; i++ {
+		if ring.Contains(keys[i], 500) {
+			t.Fatalf("minute-11 key %d should have been pruned at nowSec=720", i)
+		}
+	}
+	for i := range 10 {
+		if !ring.Contains(keys[i], 700) {
+			t.Fatalf("minute-12 key %d should still be live at nowSec=720", i)
+		}
+	}
+	ring.Prune(800)
+	snapEmpty, _ := ring.Snapshot()
+	if len(snapEmpty) != 0 || ring.nonEmpty.Load() || len(ring.entries) != 0 || len(ring.itemIdx) != 0 || len(ring.buckets) != 0 || cap(ring.entries) != 0 {
+		t.Fatalf("post-drain seenRing not cleanly reset: snap=%d nonEmpty=%v entries=%d/%d idx=%d buckets=%d",
+			len(snapEmpty), ring.nonEmpty.Load(), len(ring.entries), cap(ring.entries), len(ring.itemIdx), len(ring.buckets))
+	}
+}
+
 func TestStagedSequentialChildAfterLease(t *testing.T) {
 	key := queue.ItemKey{12}
 	env, err := EncodeEnvelope(1, 1, 1, []WALOp{{Kind: OpAckLease}, {Kind: OpCommitLease, Items: []WALOp{{Kind: OpEnqueue, ItemKey: key, Sequential: true}}}})
@@ -228,5 +525,77 @@ func TestStagedSequentialChildAfterLease(t *testing.T) {
 	})
 	if n != 1 {
 		t.Fatalf("found %d staged enqueues", n)
+	}
+}
+
+func makeBenchmarkSeenEntries(n int, sharedPrefix bool) []seenRingEntry {
+	entries := make([]seenRingEntry, n)
+	var buf [32]byte
+	for i := range n {
+		k := queue.HashItemID(fmt.Appendf(buf[:0], "bench-seen-%d", i))
+		if sharedPrefix {
+			clear(k[:12])
+		}
+		entries[i] = seenRingEntry{ItemKey: k, ExpSec: uint32(1_700_000_000 + (i % 1800))}
+	}
+	return entries
+}
+
+func BenchmarkSortSeenEntries(b *testing.B) {
+	cases := []struct {
+		name         string
+		n            int
+		sharedPrefix bool
+	}{
+		{name: "10k_random", n: 10_000},
+		{name: "64k_random", n: 64_000},
+		{name: "250k_random", n: 250_000},
+		{name: "64k_shared_prefix", n: 64_000, sharedPrefix: true},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			base := makeBenchmarkSeenEntries(tc.n, tc.sharedPrefix)
+			work := make([]seenRingEntry, tc.n)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				b.StopTimer()
+				copy(work, base)
+				b.StartTimer()
+				sortSeenEntries(work, 0)
+			}
+		})
+	}
+}
+
+func BenchmarkSeenRingSnapshot(b *testing.B) {
+	for _, n := range []int{10_000, 64_000, 250_000} {
+		b.Run(fmt.Sprintf("%dk", n/1000), func(b *testing.B) {
+			base := makeBenchmarkSeenEntries(n, false)
+			ring := newSeenRing()
+			ring.Restore(base, 1_700_000_000)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				snap, _ := ring.Snapshot()
+				if len(snap) != n {
+					b.Fatalf("len=%d want %d", len(snap), n)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("%dk_snapshot_and_sort", n/1000), func(b *testing.B) {
+			base := makeBenchmarkSeenEntries(n, false)
+			ring := newSeenRing()
+			ring.Restore(base, 1_700_000_000)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				snap, _ := ring.Snapshot()
+				sortSeenEntries(snap, 0)
+				if len(snap) != n {
+					b.Fatalf("len=%d want %d", len(snap), n)
+				}
+			}
+		})
 	}
 }

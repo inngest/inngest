@@ -31,6 +31,10 @@ type seenRingEntry struct {
 
 // seenRing is a clockless 1-minute bucketed post-ack/post-delete idempotency
 // ring synchronized as a strict leaf lockrank.QueueTombLeaf.
+//
+// Live entries are stored densely in `entries` with an O(1) index map `itemIdx`
+// (swap-removed on prune/evict) and minute-bucket slices `buckets` so Snapshot
+// is a single contiguous memmove instead of iterating a large hash map.
 type seenRing struct {
 	mu               lockrank.RWMutex[lockrank.QueueTombLeaf]
 	nonEmpty         atomic.Bool
@@ -39,15 +43,16 @@ type seenRing struct {
 
 	maxEntries int
 	maxSeenSec uint32
-	buckets    map[uint32]map[queue.ItemKey]uint32
-	itemExp    map[queue.ItemKey]uint32
+	entries    []seenRingEntry
+	itemIdx    map[queue.ItemKey]uint32
+	buckets    map[uint32][]queue.ItemKey
 }
 
 func newSeenRing() *seenRing {
 	return &seenRing{
 		maxEntries: maxSeenRingEntries,
-		buckets:    make(map[uint32]map[queue.ItemKey]uint32),
-		itemExp:    make(map[queue.ItemKey]uint32),
+		itemIdx:    make(map[queue.ItemKey]uint32),
+		buckets:    make(map[uint32][]queue.ItemKey),
 	}
 }
 
@@ -79,6 +84,55 @@ func seenExpirySec(nowMS, ttlMS int64) (uint32, bool) {
 	return uint32(sec), true
 }
 
+func (r *seenRing) appendBucketLocked(mk uint32, itemKey queue.ItemKey) {
+	b, exists := r.buckets[mk]
+	if !exists {
+		r.buckets[mk] = []queue.ItemKey{itemKey}
+		if len(r.buckets) == 1 {
+			curMK := r.maxSeenSec / 60
+			if mk >= curMK {
+				r.lastPrunedMinKey.Store(curMK)
+			} else {
+				r.lastPrunedMinKey.Store(mk)
+			}
+		} else if mk < r.lastPrunedMinKey.Load() {
+			r.lastPrunedMinKey.Store(mk)
+		}
+		return
+	}
+	r.buckets[mk] = append(b, itemKey)
+}
+
+func (r *seenRing) deleteBucketLocked(mk uint32) {
+	for _, id := range r.buckets[mk] {
+		idx, ok := r.itemIdx[id]
+		if !ok || r.entries[idx].ExpSec/60 != mk {
+			continue
+		}
+		last := uint32(len(r.entries) - 1)
+		if idx != last {
+			moved := r.entries[last]
+			r.entries[idx] = moved
+			r.itemIdx[moved.ItemKey] = idx
+		}
+		r.entries = r.entries[:last]
+		delete(r.itemIdx, id)
+	}
+	delete(r.buckets, mk)
+}
+
+func (r *seenRing) maybeShrinkEntriesLocked() {
+	if len(r.entries) == 0 {
+		r.entries = nil
+		return
+	}
+	if cap(r.entries) > 4096 && len(r.entries)*4 < cap(r.entries) {
+		shrunk := make([]seenRingEntry, len(r.entries))
+		copy(shrunk, r.entries)
+		r.entries = shrunk
+	}
+}
+
 func (r *seenRing) Add(itemKey queue.ItemKey, expSec, nowSec uint32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -90,49 +144,31 @@ func (r *seenRing) Add(itemKey queue.ItemKey, expSec, nowSec uint32) {
 	if expSec <= nowSec {
 		return
 	}
-	if oldExp, exists := r.itemExp[itemKey]; exists {
+	mk := expSec / 60
+	if idx, exists := r.itemIdx[itemKey]; exists {
+		oldExp := r.entries[idx].ExpSec
 		if oldExp >= expSec {
 			return
 		}
-		oldMK := oldExp / 60
-		newMK := expSec / 60
-		if oldMK != newMK {
-			if b := r.buckets[oldMK]; b != nil {
-				delete(b, itemKey)
-				if len(b) == 0 {
-					delete(r.buckets, oldMK)
-				}
-			}
+		r.entries[idx].ExpSec = expSec
+		if oldExp/60 != mk {
+			r.appendBucketLocked(mk, itemKey)
 		}
-	} else {
-		r.evictOldestIfFullLocked()
+		return
 	}
-	mk := expSec / 60
-	b := r.buckets[mk]
-	if b == nil {
-		b = make(map[queue.ItemKey]uint32)
-		r.buckets[mk] = b
-		if len(r.buckets) == 1 {
-			curMK := r.maxSeenSec / 60
-			if mk >= curMK {
-				r.lastPrunedMinKey.Store(curMK)
-			} else {
-				r.lastPrunedMinKey.Store(mk)
-			}
-		} else if mk < r.lastPrunedMinKey.Load() {
-			r.lastPrunedMinKey.Store(mk)
-		}
-	}
-	b[itemKey] = expSec
-	r.itemExp[itemKey] = expSec
+	r.evictOldestIfFullLocked()
+	idx := uint32(len(r.entries))
+	r.entries = append(r.entries, seenRingEntry{ItemKey: itemKey, ExpSec: expSec})
+	r.itemIdx[itemKey] = idx
+	r.appendBucketLocked(mk, itemKey)
 	r.nonEmpty.Store(true)
 }
 
 func (r *seenRing) evictOldestIfFullLocked() {
-	if r.maxEntries <= 0 || len(r.itemExp) < r.maxEntries {
+	if r.maxEntries <= 0 || len(r.entries) < r.maxEntries {
 		return
 	}
-	for len(r.itemExp) >= r.maxEntries && len(r.buckets) > 0 {
+	for len(r.entries) >= r.maxEntries && len(r.buckets) > 0 {
 		var oldestMK uint32
 		first := true
 		for mk := range r.buckets {
@@ -141,16 +177,12 @@ func (r *seenRing) evictOldestIfFullLocked() {
 				first = false
 			}
 		}
-		for id, exp := range r.buckets[oldestMK] {
-			if cur, ok := r.itemExp[id]; ok && cur == exp {
-				delete(r.itemExp, id)
-			}
-		}
-		delete(r.buckets, oldestMK)
+		r.deleteBucketLocked(oldestMK)
 	}
-	if len(r.itemExp) == 0 {
-		r.itemExp = make(map[queue.ItemKey]uint32)
-		r.buckets = make(map[uint32]map[queue.ItemKey]uint32)
+	if len(r.entries) == 0 {
+		r.entries = nil
+		r.itemIdx = make(map[queue.ItemKey]uint32)
+		r.buckets = make(map[uint32][]queue.ItemKey)
 	}
 }
 
@@ -159,9 +191,10 @@ func (r *seenRing) Contains(itemKey queue.ItemKey, nowSec uint32) bool {
 		return false
 	}
 	r.mu.RLock()
-	exp, ok := r.itemExp[itemKey]
+	idx, ok := r.itemIdx[itemKey]
+	valid := ok && r.entries[idx].ExpSec > nowSec
 	r.mu.RUnlock()
-	return ok && exp > nowSec
+	return valid
 }
 
 func (r *seenRing) Prune(nowSec uint32) {
@@ -183,8 +216,9 @@ func (r *seenRing) Prune(nowSec uint32) {
 
 func (r *seenRing) pruneLocked(nowSec uint32) {
 	if len(r.buckets) == 0 {
-		if len(r.itemExp) > 0 {
-			r.itemExp = make(map[queue.ItemKey]uint32)
+		if len(r.entries) > 0 || len(r.itemIdx) > 0 {
+			r.entries = nil
+			r.itemIdx = make(map[queue.ItemKey]uint32)
 		}
 		r.lastPrunedMinKey.Store(0)
 		r.nonEmpty.Store(false)
@@ -195,25 +229,24 @@ func (r *seenRing) pruneLocked(nowSec uint32) {
 		return
 	}
 	prunedAny := false
-	for mk, b := range r.buckets {
+	for mk := range r.buckets {
 		if mk < curMK {
-			for id, exp := range b {
-				if cur, ok := r.itemExp[id]; ok && cur == exp {
-					delete(r.itemExp, id)
-				}
-			}
-			delete(r.buckets, mk)
+			r.deleteBucketLocked(mk)
 			prunedAny = true
 		}
 	}
-	if len(r.itemExp) == 0 {
+	if len(r.entries) == 0 {
 		if prunedAny {
-			r.itemExp = make(map[queue.ItemKey]uint32)
-			r.buckets = make(map[uint32]map[queue.ItemKey]uint32)
+			r.entries = nil
+			r.itemIdx = make(map[queue.ItemKey]uint32)
+			r.buckets = make(map[uint32][]queue.ItemKey)
 		}
 		r.lastPrunedMinKey.Store(0)
 		r.nonEmpty.Store(false)
 		return
+	}
+	if prunedAny {
+		r.maybeShrinkEntriesLocked()
 	}
 	r.lastPrunedMinKey.Store(curMK)
 	r.nonEmpty.Store(true)
@@ -222,22 +255,30 @@ func (r *seenRing) pruneLocked(nowSec uint32) {
 func (r *seenRing) Snapshot() ([]seenRingEntry, uint32) {
 	r.mu.RLock()
 	cutoff := r.maxSeenSec
-	if len(r.itemExp) == 0 {
+	if len(r.entries) == 0 {
 		r.mu.RUnlock()
 		return nil, cutoff
 	}
-	out := make([]seenRingEntry, 0, len(r.itemExp))
-	for id, exp := range r.itemExp {
-		out = append(out, seenRingEntry{ItemKey: id, ExpSec: exp})
-	}
+	out := make([]seenRingEntry, len(r.entries))
+	copy(out, r.entries)
 	r.mu.RUnlock()
 	return out, cutoff
 }
 
 func (r *seenRing) Restore(entries []seenRingEntry, maxSeenSec uint32) {
 	r.mu.Lock()
-	r.buckets = make(map[uint32]map[queue.ItemKey]uint32)
-	r.itemExp = make(map[queue.ItemKey]uint32)
+	capHint := len(entries)
+	if r.maxEntries > 0 && capHint > r.maxEntries {
+		capHint = r.maxEntries
+	}
+	r.buckets = make(map[uint32][]queue.ItemKey)
+	if capHint > 0 {
+		r.entries = make([]seenRingEntry, 0, capHint)
+		r.itemIdx = make(map[queue.ItemKey]uint32, capHint)
+	} else {
+		r.entries = nil
+		r.itemIdx = make(map[queue.ItemKey]uint32)
+	}
 	r.maxSeenSec = maxSeenSec
 	r.lastPrunedMinKey.Store(0)
 	r.maxSeenSecAtomic.Store(maxSeenSec)
@@ -245,29 +286,33 @@ func (r *seenRing) Restore(entries []seenRingEntry, maxSeenSec uint32) {
 		if ent.ExpSec == 0 {
 			continue
 		}
-		if cur, ok := r.itemExp[ent.ItemKey]; ok && cur >= ent.ExpSec {
+		mk := ent.ExpSec / 60
+		if idx, exists := r.itemIdx[ent.ItemKey]; exists {
+			oldExp := r.entries[idx].ExpSec
+			if oldExp >= ent.ExpSec {
+				continue
+			}
+			r.entries[idx].ExpSec = ent.ExpSec
+			if oldExp/60 != mk {
+				r.buckets[mk] = append(r.buckets[mk], ent.ItemKey)
+			}
 			continue
 		}
-		if _, exists := r.itemExp[ent.ItemKey]; !exists {
-			r.evictOldestIfFullLocked()
-		}
-		mk := ent.ExpSec / 60
-		b := r.buckets[mk]
-		if b == nil {
-			b = make(map[queue.ItemKey]uint32)
-			r.buckets[mk] = b
-		}
-		b[ent.ItemKey] = ent.ExpSec
-		r.itemExp[ent.ItemKey] = ent.ExpSec
+		r.evictOldestIfFullLocked()
+		idx := uint32(len(r.entries))
+		r.entries = append(r.entries, ent)
+		r.itemIdx[ent.ItemKey] = idx
+		r.buckets[mk] = append(r.buckets[mk], ent.ItemKey)
 	}
-	r.nonEmpty.Store(len(r.itemExp) > 0)
+	r.nonEmpty.Store(len(r.entries) > 0)
 	r.mu.Unlock()
 }
 
 func (r *seenRing) Clear() {
 	r.mu.Lock()
-	r.buckets = make(map[uint32]map[queue.ItemKey]uint32)
-	r.itemExp = make(map[queue.ItemKey]uint32)
+	r.entries = nil
+	r.buckets = make(map[uint32][]queue.ItemKey)
+	r.itemIdx = make(map[queue.ItemKey]uint32)
 	r.maxSeenSec = 0
 	r.maxSeenSecAtomic.Store(0)
 	r.lastPrunedMinKey.Store(0)
