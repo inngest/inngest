@@ -79,8 +79,7 @@ function useComputeAllowance(): ComputeAllowance | null {
   return data ?? null;
 }
 
-// Draft wording for accounts without the allowance, such as paid plans; not
-// decided yet.
+// For accounts without the allowance, such as paid plans.
 const noAllowanceLine = 'No monthly limit during early access.';
 
 // The bar shows vCPU-hours only, but memory has its own limit, so a cut-off
@@ -93,7 +92,12 @@ function MonthlyComputeAllowance() {
   let left: number | null = 1;
   let line: ReactNode =
     'Included every month on the Free plan. Card verification is free.';
-  if (allowance?.cutOff) {
+  // An account that just upgraded can still be cut off for a few minutes,
+  // until the cutoff job restores it; it isn't told to upgrade.
+  if (allowance && !allowance.applies) {
+    label = null;
+    line = noAllowanceLine;
+  } else if (allowance?.cutOff) {
     label = 'Used up';
     left = 0;
     line = (
@@ -109,9 +113,6 @@ function MonthlyComputeAllowance() {
         </Link>
       </>
     );
-  } else if (allowance && !allowance.applies) {
-    label = null;
-    line = noAllowanceLine;
   } else if (allowance) {
     const limit = Number(allowance.vcpuHoursLimit);
     const used = allowance.vcpuHoursUsed;
@@ -165,6 +166,7 @@ function formatReset(resetsAt: string) {
     day: 'numeric',
     hour: 'numeric',
     minute: '2-digit',
+    timeZoneName: 'short',
   });
 }
 

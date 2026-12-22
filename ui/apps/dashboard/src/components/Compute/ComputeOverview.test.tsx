@@ -61,6 +61,27 @@ function render(ui: ReactElement) {
   return { ...renderUI(ui, { wrapper }), client };
 }
 
+// The allowance bar: 'full', the width of its fill, or null without a bar.
+function allowanceBar() {
+  const card = screen.getByRole('heading', {
+    name: 'Monthly free compute allowance',
+  }).parentElement!.parentElement!;
+  const bar = card.querySelector<HTMLElement>('[aria-hidden="true"]');
+  if (!bar) return null;
+  const fill = bar.firstElementChild as HTMLElement | null;
+  return fill ? fill.style.width : 'full';
+}
+
+function expectStaticCard() {
+  expect(screen.getByText('100 vCPU-hours')).toBeTruthy();
+  expect(
+    screen.getByText(
+      'Included every month on the Free plan. Card verification is free.',
+    ),
+  ).toBeTruthy();
+  expect(allowanceBar()).toBe('full');
+}
+
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
@@ -152,14 +173,20 @@ it.each([
       ).not.toBe('pending'),
     );
     expect(apiFetch).toHaveBeenCalledWith('/v2/account/compute-allowance');
-    expect(screen.getByText('100 vCPU-hours')).toBeTruthy();
-    expect(
-      screen.getByText(
-        'Included every month on the Free plan. Card verification is free.',
-      ),
-    ).toBeTruthy();
+    expectStaticCard();
   },
 );
+
+it('shows the Free plan allowance while the allowance loads', () => {
+  apiFetch.mockReturnValueOnce(new Promise(() => {}));
+  render(
+    <ComputeOverview
+      tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+      envSlug="production"
+    />,
+  );
+  expectStaticCard();
+});
 
 const resetsAt = '2027-01-01T00:00:00Z';
 it.each([
@@ -173,6 +200,7 @@ it.each([
       resetsAt,
     },
     label: '100 of 100 vCPU-hours left',
+    bar: 'full',
     line: /^Included every month on the Free plan\. Resets /,
   },
   {
@@ -186,6 +214,7 @@ it.each([
       resetsAt,
     },
     label: '62.5 of 100 vCPU-hours left',
+    bar: '62.5%',
     line: /^Included every month on the Free plan\. Resets /,
   },
   {
@@ -199,23 +228,41 @@ it.each([
       resetsAt,
     },
     label: 'Used up',
+    bar: '0%',
     line: /can’t run until the allowance resets/,
   },
   {
     name: 'usage unreadable',
     data: { applies: true, cutOff: false, vcpuHoursLimit: '100', resetsAt },
     label: '100 vCPU-hours',
+    bar: null,
     line: /This month’s usage couldn’t be loaded\./,
   },
   {
     name: 'no allowance',
     data: { applies: false, cutOff: false, resetsAt },
     label: null,
+    bar: 'full',
+    line: /^No monthly limit during early access\.$/,
+  },
+  {
+    // An account that just upgraded stays cut off until the cutoff job
+    // restores it, within 5 minutes; it isn't told to upgrade.
+    name: 'upgraded, not yet restored',
+    data: {
+      applies: false,
+      cutOff: true,
+      vcpuHoursUsed: 100.3,
+      vcpuHoursLimit: '100',
+      resetsAt,
+    },
+    label: null,
+    bar: 'full',
     line: /^No monthly limit during early access\.$/,
   },
 ])(
   'shows the account’s compute allowance: $name',
-  async ({ data, label, line }) => {
+  async ({ data, label, bar, line }) => {
     apiFetch.mockResolvedValueOnce(Response.json({ data }));
     render(
       <ComputeOverview
@@ -228,7 +275,10 @@ it.each([
     expect(screen.queryByText(/vCPU-hours/)).toBe(
       label?.includes('vCPU-hours') ? screen.getByText(label) : null,
     );
-    expect(!!screen.queryByText('Upgrade for more compute')).toBe(data.cutOff);
+    expect(!!screen.queryByText('Upgrade for more compute')).toBe(
+      data.cutOff && data.applies,
+    );
+    expect(allowanceBar()).toBe(bar);
   },
 );
 
