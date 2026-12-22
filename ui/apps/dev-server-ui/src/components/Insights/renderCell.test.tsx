@@ -15,7 +15,9 @@ const pathCreator: PathCreator = {
   sessions: ({ sessionKey }) =>
     sessionKey ? `/sessions/${encodeURIComponent(sessionKey)}` : '/sessions',
   session: ({ sessionKey, sessionId }) =>
-    `/sessions/${encodeURIComponent(sessionKey)}/${encodeURIComponent(sessionId)}`,
+    `/sessions/${encodeURIComponent(sessionKey)}/${encodeURIComponent(
+      sessionId,
+    )}`,
 };
 
 describe('renderCell', () => {

@@ -53,8 +53,15 @@ export function useThread(key: string) {
     // The reader returns the same thread when nothing moved, so there is no
     // need to compare thousands of steps on every read.
     structuralSharing: false,
-    refetchInterval: (query) =>
-      query.state.data?.status === 'RUNNING' ? 1500 : 5000,
+    // A thread goes quiet for a moment between one agent finishing and the
+    // next waking, so it is read quickly for a while after it last moved too.
+    refetchInterval: (query) => {
+      const thread = query.state.data;
+      const active =
+        thread?.status === 'RUNNING' ||
+        (thread && Date.now() - thread.lastActivityAt < 20_000);
+      return active ? 1000 : 5000;
+    },
     retry: false,
   });
 }

@@ -83,7 +83,8 @@ export function findCorrelatedSessionContext(
 
   const expectedKeyName = `${col.name.slice(0, -3)}.key`.toLowerCase();
   const keyColIndex = columns.findIndex(
-    (c) => c.name.toLowerCase() === expectedKeyName && hasSessionHint(c.pathHints),
+    (c) =>
+      c.name.toLowerCase() === expectedKeyName && hasSessionHint(c.pathHints),
   );
   if (keyColIndex === -1) return { role: 'id' };
   return { role: 'id', keys: rowValues[keyColIndex] };
@@ -284,7 +285,13 @@ function linksForMatch(
   if (value == null) return [];
 
   if (hint === InsightsColumnHint.Session) {
-    return sessionLinksForMatch(value, path, spans, pathCreator, correlatedSession);
+    return sessionLinksForMatch(
+      value,
+      path,
+      spans,
+      pathCreator,
+      correlatedSession,
+    );
   }
 
   const links: OffsetLink[] = [];

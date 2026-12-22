@@ -16,7 +16,9 @@ const pathCreator: PathCreator = {
   sessions: ({ sessionKey }) =>
     sessionKey ? `/sessions/${encodeURIComponent(sessionKey)}` : '/sessions',
   session: ({ sessionKey, sessionId }) =>
-    `/sessions/${encodeURIComponent(sessionKey)}/${encodeURIComponent(sessionId)}`,
+    `/sessions/${encodeURIComponent(sessionKey)}/${encodeURIComponent(
+      sessionId,
+    )}`,
 };
 
 const arraySessionHint = [
@@ -59,8 +61,11 @@ describe('correlated sessions deep linking', () => {
       '/sessions/conversation_id/u3yldiqre3q',
       '/sessions/user_id/user_4m925g6n',
     ]);
-    for (const [idx, expected] of ['"u3yldiqre3q"', '"user_4m925g6n"'].entries()) {
-      const link = idRender.monacoLinks![idx]!;
+    for (const [idx, expected] of [
+      '"u3yldiqre3q"',
+      '"user_4m925g6n"',
+    ].entries()) {
+      const link = idRender.monacoLinks![idx];
       expect(idRender.content.slice(link.startOffset, link.endOffset)).toBe(
         expected,
       );
@@ -161,8 +166,13 @@ describe('correlated sessions deep linking', () => {
       buildScalarPathHintLink(rootFnHint, fnUUID, pathCreator),
     ).toBeUndefined();
     expect(
-      buildScalarPathHintLink(rootFnHint, fnUUID, pathCreator, undefined, slugMap)
-        ?.map((l) => l.href),
+      buildScalarPathHintLink(
+        rootFnHint,
+        fnUUID,
+        pathCreator,
+        undefined,
+        slugMap,
+      )?.map((l) => l.href),
     ).toEqual(['/functions/demo-app-fn']);
     expect(
       buildScalarPathHintLink(rootFnHint, 'demo-app-fn', pathCreator)?.map(

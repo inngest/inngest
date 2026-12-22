@@ -234,6 +234,7 @@ function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, no
     nested,
     parentRunId: nested ? parent?.[2] : undefined,
     status,
+    queued: status === 'RUNNING' && ms(row.started_at) === undefined,
     queuedAt: ms(row.queued_at) ?? startedAt,
     startedAt,
     endedAt: ended ?? now,
@@ -265,6 +266,28 @@ export function buildThread(
   );
   const toolCalls = turns.flatMap((turn) => turn.toolCalls);
 
+  // A run woken by a reply carries the key of the thread that replied, which
+  // can be several agents down. That key names the run that started the
+  // replying thread; following starters upwards reaches the earlier run of
+  // this same agent, and the woken run belongs wherever that one does.
+  const byId = new Map(runs.map((run) => [run.id, run]));
+  const starter = new Map(
+    runs.map((run) => [run.id, /:([0-9A-Z]{26})\./.exec(run.threadKey)?.[1]])
+  );
+  for (const run of runs) {
+    if (run.nested || run.threadKey === key) continue;
+    let earlier = byId.get(starter.get(run.id) ?? '');
+    for (let hops = 0; earlier && hops < 50; hops++) {
+      if (earlier.functionSlug === run.functionSlug) {
+        run.threadKey = earlier.threadKey;
+        run.nested = earlier.nested;
+        run.parentRunId = earlier.parentRunId;
+        break;
+      }
+      earlier = byId.get(starter.get(earlier.id) ?? '');
+    }
+  }
+
   for (const run of runs) {
     if (!run.parentRunId) continue;
     // An agent can start the same agent twice, so the address alone does not
@@ -287,13 +310,15 @@ export function buildThread(
     runs,
     turns: turns.length,
     toolCalls: toolCalls.length,
-    runMs: runs.reduce((total, run) => total + (run.endedAt - run.startedAt), 0),
+    runMs: runs.reduce((total, run) => total + (run.queued ? 0 : run.endedAt - run.startedAt), 0),
     startedAt: runs[0]?.queuedAt ?? now,
     lastActivityAt: Math.max(0, ...runs.map((run) => run.endedAt)),
   };
 }
 
-export type TimelineBlock = {
+// A block of the timeline before it has a place on the axis. `from` and `to`
+// index the plan's `times`; one past the end is the present.
+export type PlannedBlock = {
   id: string;
   // Key of the item the block selects; a retried tool call has one per attempt.
   key: string;
@@ -301,10 +326,29 @@ export type TimelineBlock = {
   kind: 'agent' | 'model' | 'tool';
   tone: 'default' | 'retried' | 'failed' | 'cancelled' | 'running';
   depth: number;
+  from: number;
+  to: number;
+  // Time worked, without the part of live work that is still growing.
+  durationMs: number;
+  // When the live work in the block began.
+  live?: number;
+  // Waiting to start. Its width stands for nothing and it takes no time.
+  starting?: boolean;
+};
+
+export type TimelinePlan = {
+  blocks: PlannedBlock[];
+  rows: number;
+  // Every moment a piece of work started or ended, in order.
+  times: number[];
+  // Whether anything was working between each of those and the next.
+  busy: boolean[];
+};
+
+export type TimelineBlock = PlannedBlock & {
   // Fractions of the packed width.
   left: number;
   width: number;
-  durationMs: number;
 };
 
 export type Timeline = {
@@ -318,19 +362,23 @@ type Piece = {
   key: string;
   label: string;
   kind: 'model' | 'tool';
-  tone: TimelineBlock['tone'];
+  tone: PlannedBlock['tone'];
   startedAt: number;
   endedAt: number;
+  // Number of the turn the piece belongs to.
+  turn?: number;
+  // Still going: it ends whenever now is.
+  live?: boolean;
 };
 
-function tone(status: ItemStatus): TimelineBlock['tone'] {
+function tone(status: ItemStatus): PlannedBlock['tone'] {
   if (status === 'FAILED') return 'failed';
   if (status === 'CANCELLED') return 'cancelled';
   if (status === 'RUNNING') return 'running';
   return 'default';
 }
 
-function runPieces(run: ThreadRun): Piece[] {
+function recordedPieces(run: ThreadRun): Piece[] {
   return run.items.flatMap((item) => {
     if (item.kind !== 'turn') return [];
     const model: Piece = {
@@ -340,6 +388,7 @@ function runPieces(run: ThreadRun): Piece[] {
       tone: tone(item.status),
       startedAt: item.startedAt,
       endedAt: item.endedAt,
+      turn: item.n,
     };
     const tools = item.toolCalls.flatMap((call): Piece[] => {
       if (call.attempts.length === 0) {
@@ -351,6 +400,7 @@ function runPieces(run: ThreadRun): Piece[] {
             tone: tone(call.status),
             startedAt: call.startedAt,
             endedAt: call.endedAt,
+            turn: item.n,
           },
         ];
       }
@@ -364,6 +414,7 @@ function runPieces(run: ThreadRun): Piece[] {
           tone: !failed ? 'default' : last && call.status === 'FAILED' ? 'failed' : 'retried',
           startedAt: attempt.startedAt,
           endedAt: attempt.endedAt,
+          turn: item.n,
         };
       });
     });
@@ -371,72 +422,108 @@ function runPieces(run: ThreadRun): Piece[] {
   });
 }
 
-const endOf = (piece: Piece) => Math.max(piece.endedAt, piece.startedAt + 1);
-
-// Maps wall-clock time onto the axis, which only advances while something was
-// working: a wait of any length takes no room. Short stretches of work are
-// widened to a floor so a 1ms tool call still gets space for its name. Order
-// and nesting survive because the mapping stays monotonic.
-function workAxis(pieces: Piece[], minShare: number) {
-  const changes = new Map<number, number>();
-  for (const piece of pieces) {
-    changes.set(piece.startedAt, (changes.get(piece.startedAt) ?? 0) + 1);
-    changes.set(endOf(piece), (changes.get(endOf(piece)) ?? 0) - 1);
-  }
-  const times = [...changes.keys()].sort((a, b) => a - b);
-  const spans: number[] = [];
-  let open = 0;
-  let workMs = 0;
-  for (let i = 0; i < times.length - 1; i++) {
-    open += changes.get(times[i] as number) as number;
-    const span = open > 0 ? (times[i + 1] as number) - (times[i] as number) : 0;
-    spans.push(span);
-    workMs += span;
-  }
-
-  const floor = workMs * minShare;
-  const offsets = [0];
-  for (const span of spans) {
-    offsets.push((offsets[offsets.length - 1] as number) + (span > 0 ? Math.max(span, floor) : 0));
-  }
-  const total = offsets[offsets.length - 1] as number;
-  const index = new Map(times.map((time, i) => [time, i]));
-  // Only ever asked about the start or end of a piece.
-  const position = (time: number) => (offsets[index.get(time) ?? 0] as number) / total;
-  return { position, workMs };
+// A step is only recorded once it finishes, so a run that is still going has
+// nothing to show for what it is doing now. That work is drawn as a tail from
+// the last thing recorded up to the present.
+function runPieces(run: ThreadRun): Piece[] {
+  const recorded = recordedPieces(run);
+  if (run.status !== 'RUNNING' || run.queued) return recorded;
+  const from = recorded.reduce((max, piece) => Math.max(max, endOf(piece)), run.startedAt);
+  return [
+    ...recorded,
+    {
+      key: run.key,
+      label: 'Working',
+      kind: 'model',
+      tone: 'running',
+      live: true,
+      startedAt: from,
+      endedAt: Infinity,
+    },
+  ];
 }
 
-// Lays a thread out as an icicle: each run is a block, with its model calls
-// and tool calls beneath it and the runs of agents it started beneath those.
-export function layoutTimeline(thread: Thread, minShare = 0.06): Timeline {
-  const pieces = new Map(thread.runs.map((run) => [run.id, runPieces(run)]));
-  const all = [...pieces.values()].flat();
-  if (all.length === 0) return { blocks: [], rows: 0, workMs: 0 };
-  const { position, workMs } = workAxis(all, minShare);
+const endOf = (piece: Piece) => Math.max(piece.endedAt, piece.startedAt + 1);
 
+// Rows of intervals that do not overlap, each kept in order.
+function createLanes() {
   const lanes: Array<Array<[number, number]>> = [];
-  const place = (left: number, right: number, from: number): number => {
-    for (let depth = from; ; depth++) {
-      const lane = (lanes[depth] ??= []);
-      if (lane.every(([l, r]) => right <= l + 1e-6 || left >= r - 1e-6)) {
-        lane.push([left, right]);
+  return {
+    count: () => lanes.length,
+    // The first row at or below `from` with room.
+    place(start: number, end: number, from: number): number {
+      for (let depth = from; ; depth++) {
+        const lane = (lanes[depth] ??= []);
+        let low = 0;
+        let high = lane.length;
+        while (low < high) {
+          const middle = (low + high) >> 1;
+          if ((lane[middle] as [number, number])[0] < start) low = middle + 1;
+          else high = middle;
+        }
+        const before = lane[low - 1];
+        const after = lane[low];
+        if ((before && before[1] > start) || (after && after[0] < end)) continue;
+        lane.splice(low, 0, [start, end]);
         return depth;
       }
-    }
+    },
   };
+}
 
-  const blocks: TimelineBlock[] = [];
+// Works out everything about the timeline that only changes when a read brings
+// something new: which blocks there are, which row each is on and which moments
+// it spans. Each run is a block, with its turns beneath it, their tool calls
+// beneath those, and then the runs of agents it started.
+export function planTimeline(thread: Thread): TimelinePlan {
+  const pieces = new Map(thread.runs.map((run) => [run.id, runPieces(run)]));
+  const changes = new Map<number, number>();
+  const change = (time: number, by: number) => changes.set(time, (changes.get(time) ?? 0) + by);
+  for (const own of pieces.values()) {
+    for (const piece of own) {
+      change(piece.startedAt, 1);
+      if (!piece.live) change(endOf(piece), -1);
+    }
+  }
+  const times = [...changes.keys()].sort((a, b) => a - b);
+  let open = 0;
+  const busy = times.map((time) => (open += changes.get(time) as number) > 0);
+  const index = new Map(times.map((time, i) => [time, i]));
+  const at = (time: number) => index.get(time) ?? times.length;
+
+  const lanes = createLanes();
+  const blocks: PlannedBlock[] = [];
   const depths = new Map<string, number>();
   for (const run of thread.runs) {
     const own = pieces.get(run.id) ?? [];
-    if (own.length === 0) continue;
-    const left = position(own.reduce((min, p) => Math.min(min, p.startedAt), Infinity));
-    const right = Math.max(
-      position(own.reduce((max, p) => Math.max(max, endOf(p)), 0)),
-      left + 0.004
-    );
+    if (own.length === 0 && !run.queued) continue;
     const parent = run.parentRunId ? depths.get(run.parentRunId) : undefined;
-    const depth = place(left, right, parent === undefined ? 0 : parent + 1);
+    const top = parent === undefined ? 0 : parent + 3;
+
+    if (run.queued) {
+      let from = times.findIndex((time) => time > run.queuedAt);
+      if (from === -1) from = times.length;
+      const depth = lanes.place(run.queuedAt, Infinity, top);
+      depths.set(run.id, depth);
+      const block = { key: run.key, tone: 'running', from, to: from, durationMs: 0 } as const;
+      blocks.push(
+        { ...block, id: run.key, label: run.agent, kind: 'agent', depth, starting: true },
+        {
+          ...block,
+          id: `${run.key}:live`,
+          label: 'Starting...',
+          kind: 'model',
+          depth: lanes.place(run.queuedAt, Infinity, depth + 1),
+          starting: true,
+        }
+      );
+      continue;
+    }
+
+    const start = own.reduce((min, piece) => Math.min(min, piece.startedAt), Infinity);
+    const end = own.reduce((max, piece) => Math.max(max, endOf(piece)), 0);
+    const live = own.find((piece) => piece.live)?.startedAt;
+    const depth = lanes.place(start, end, top);
     depths.set(run.id, depth);
     blocks.push({
       id: run.key,
@@ -445,26 +532,87 @@ export function layoutTimeline(thread: Thread, minShare = 0.06): Timeline {
       kind: 'agent',
       tone: tone(run.status),
       depth,
-      left,
-      width: right - left,
-      durationMs: own.reduce((total, p) => total + (p.endedAt - p.startedAt), 0),
+      from: at(start),
+      to: at(end),
+      durationMs: own.reduce(
+        (total, piece) => total + (piece.live ? 0 : piece.endedAt - piece.startedAt),
+        0
+      ),
+      live,
     });
-    own.forEach((piece, index) => {
-      const l = position(piece.startedAt);
-      const r = Math.max(position(endOf(piece)), l + 0.004);
+
+    // A tool call belongs to the turn that made it, so a turn's bar runs from
+    // its model call to the end of its tools, and they sit on the rows beneath.
+    const turnEnds = new Map<number, number>();
+    for (const piece of own) {
+      if (piece.turn === undefined) continue;
+      turnEnds.set(piece.turn, Math.max(turnEnds.get(piece.turn) ?? 0, endOf(piece)));
+    }
+    own.forEach((piece, i) => {
+      const tool = piece.kind === 'tool';
+      const until =
+        tool || piece.turn === undefined ? endOf(piece) : turnEnds.get(piece.turn) ?? endOf(piece);
       blocks.push({
-        id: `${piece.key}:${index}`,
+        id: piece.live ? `${piece.key}:live` : `${piece.key}:${i}`,
         key: piece.key,
         label: piece.label,
         kind: piece.kind,
         tone: piece.tone,
-        depth: place(l, r, depth + 1),
-        left: l,
-        width: r - l,
-        durationMs: piece.endedAt - piece.startedAt,
+        depth: lanes.place(piece.startedAt, until, depth + (tool ? 2 : 1)),
+        from: at(piece.startedAt),
+        to: at(until),
+        durationMs: piece.live ? 0 : until - piece.startedAt,
+        live: piece.live ? piece.startedAt : undefined,
       });
     });
   }
 
-  return { blocks, rows: lanes.length, workMs };
+  return { blocks, rows: lanes.count(), times, busy };
+}
+
+// Stretches of work narrower than this share are widened to it, so a 1ms tool
+// call still gets space for its name.
+const minShare = 0.06;
+const minWidth = 0.004;
+const startingWidth = 0.12;
+
+// Where each moment of a plan falls on the axis at `now`, as fractions of its
+// width. The axis only advances while something was working: a wait of any
+// length takes no room. This is all that moves as live work grows, so it is
+// kept to a single pass over the moments.
+export function measureTimeline({ times, busy }: TimelinePlan, now: number) {
+  const count = times.length;
+  const offsets = new Float64Array(count + 1);
+  let workMs = 0;
+  const span = (i: number) => {
+    if (!busy[i]) return 0;
+    const start = times[i] as number;
+    return i === count - 1 ? Math.max(now - start, 1) : (times[i + 1] as number) - start;
+  };
+  for (let i = 0; i < count; i++) workMs += span(i);
+  const floor = workMs * minShare;
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    const ms = span(i);
+    total += ms > 0 ? Math.max(ms, floor) : 0;
+    offsets[i + 1] = total;
+  }
+  if (total > 0) for (let i = 1; i <= count; i++) offsets[i] = (offsets[i] as number) / total;
+  return { offsets, workMs };
+}
+
+export function blockPosition(block: PlannedBlock, offsets: Float64Array): [number, number] {
+  const left = offsets[block.from] ?? 0;
+  if (block.starting) return [Math.min(left, 1 - startingWidth), startingWidth];
+  return [left, Math.max((offsets[block.to] ?? 0) - left, minWidth)];
+}
+
+export function layoutTimeline(thread: Thread, now: number = Date.now()): Timeline {
+  const plan = planTimeline(thread);
+  const { offsets, workMs } = measureTimeline(plan, now);
+  const blocks = plan.blocks.map((block) => {
+    const [left, width] = blockPosition(block, offsets);
+    return { ...block, left, width };
+  });
+  return { blocks, rows: plan.rows, workMs };
 }

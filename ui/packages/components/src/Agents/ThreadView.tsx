@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { StatusDot } from '@inngest/components/Status/StatusDot';
 import { getStatusTextClass } from '@inngest/components/Status/statusClasses';
 import { Time } from '@inngest/components/Time';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@inngest/components/Tooltip';
 import { cn } from '@inngest/components/utils/classNames';
-import { RiArrowDownSLine, RiArrowRightSLine, RiTeamLine } from '@remixicon/react';
+import { RiArrowDownSLine, RiArrowRightSLine, RiCloseLine, RiTeamLine } from '@remixicon/react';
 
-import { layoutTimeline, messageText, type TimelineBlock } from './buildThread';
+import { messageText, type PlannedBlock } from './buildThread';
 import {
   Field,
   FilterBar,
@@ -26,6 +26,7 @@ import type {
   ThreadToolCall,
   ThreadTurn,
 } from './threadTypes';
+import { useLiveTimeline } from './useLiveTimeline';
 
 const statusLabel: Record<ItemStatus, string> = {
   COMPLETED: 'Completed',
@@ -83,7 +84,7 @@ function compact(value: unknown, depth = 0): string {
 
 const ROW = 24;
 
-function blockClass(block: TimelineBlock): string {
+function blockClass(block: PlannedBlock): string {
   if (block.tone === 'failed') {
     return block.kind === 'agent'
       ? 'border-error text-error bg-canvasBase border'
@@ -103,27 +104,119 @@ function blockClass(block: TimelineBlock): string {
 
 const ticks = [0, 0.25, 0.5, 0.75, 1];
 
+// Blocks grow in a row at a time when the timeline first draws. Where they
+// sit after that is eased frame by frame in useLiveTimeline; only the move
+// between rows is left to CSS.
+const timelineMotion = `
+.agents-block[data-fit="0"] > *, .agents-block[data-fit="1"] > [data-duration] { display: none; }
+@keyframes agents-block-in { from { opacity: 0; transform: scaleX(0.5); } }
+.agents-block { transform-origin: left center; transition: top 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.agents-block-in { animation: agents-block-in 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.agents-rows { transition: height 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+@media (prefers-reduced-motion: reduce) { .agents-block, .agents-block-in, .agents-rows { transition: none; animation: none; } }
+`;
+
+type BlockProps = { block: PlannedBlock; selected: boolean; entering: boolean };
+
+// Drawn once and then left alone: useLiveTimeline moves the element itself, so
+// a thread that is still going does not render every block on every frame.
+const Block = memo(
+  function Block({ block, selected, entering }: BlockProps) {
+    return (
+      <button
+        type="button"
+        aria-label={block.label}
+        data-block={block.id}
+        style={{
+          animationDelay: entering ? `${80 + block.depth * 110}ms` : undefined,
+          top: block.depth * ROW,
+          height: ROW - 3,
+        }}
+        className={cn(
+          entering && 'agents-block-in',
+          'agents-block absolute flex min-w-[3px] items-center justify-between gap-2 overflow-hidden rounded-sm font-mono text-[11px]',
+          blockClass(block),
+          selected && 'ring-contrast ring-1'
+        )}
+      >
+        <span className="flex min-w-0 items-center gap-1 pl-1.5">
+          {block.kind === 'agent' && <RiTeamLine className="h-3 w-3 shrink-0" />}
+          <span className="truncate">{block.label}</span>
+        </span>
+        {!block.starting && (
+          <span data-duration className="shrink-0 pr-1.5 opacity-80">
+            {duration(block.durationMs)}
+          </span>
+        )}
+      </button>
+    );
+  },
+  (a, b) =>
+    a.selected === b.selected &&
+    a.entering === b.entering &&
+    a.block.id === b.block.id &&
+    a.block.label === b.block.label &&
+    a.block.tone === b.block.tone &&
+    a.block.depth === b.block.depth &&
+    a.block.starting === b.block.starting &&
+    // The duration of live work is written straight to the element.
+    a.block.live === b.block.live &&
+    (a.block.live !== undefined || a.block.durationMs === b.block.durationMs)
+);
+
 function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection) {
-  const timeline = useMemo(() => layoutTimeline(thread), [thread]);
+  const { plan, ref } = useLiveTimeline(thread, duration);
+  const [entering, setEntering] = useState(true);
+  const [hovered, setHovered] = useState<{ id: string; style: React.CSSProperties }>();
+  useEffect(() => {
+    const timer = setTimeout(() => setEntering(false), 1400);
+    return () => clearTimeout(timer);
+  }, []);
+
+  const blockAt = (target: EventTarget): HTMLElement | null =>
+    target instanceof Element ? target.closest<HTMLElement>('[data-block]') : null;
+  const hover = (target: EventTarget) => {
+    const el = blockAt(target);
+    const id = el?.dataset.block;
+    if (!el || !id) return setHovered(undefined);
+    const { left, width, top, height } = el.style;
+    setHovered((current) =>
+      current?.id === id ? current : { id, style: { left, width, top, height } }
+    );
+  };
+  const tip = hovered && plan.blocks.find((block) => block.id === hovered.id);
 
   return (
     <Panel title="Timeline" action="Working time only - waits between steps are not drawn">
-      <div className="px-4 pb-4 pt-3">
+      <div className="px-4 pb-4 pt-3" ref={ref}>
+        <style>{timelineMotion}</style>
         <div className="text-muted relative mb-1 h-4 font-mono text-[11px]">
           {ticks.map((tick) => (
             <span
               key={tick}
+              data-tick={tick}
               className={cn(
                 'absolute',
                 tick === 1 ? '-translate-x-full' : tick > 0 && '-translate-x-1/2'
               )}
               style={{ left: `${tick * 100}%` }}
-            >
-              {duration(timeline.workMs * tick)}
-            </span>
+            />
           ))}
         </div>
-        <div className="relative" style={{ height: Math.max(timeline.rows, 2) * ROW }}>
+        <div
+          data-rows
+          className="agents-rows relative"
+          style={{ height: Math.max(plan.rows, 2) * ROW }}
+          onClick={(event) => {
+            const id = blockAt(event.target)?.dataset.block;
+            const block = plan.blocks.find((b) => b.id === id);
+            if (block) onSelect(block.key);
+          }}
+          onMouseOver={(event) => hover(event.target)}
+          onMouseLeave={() => setHovered(undefined)}
+          onFocus={(event) => hover(event.target)}
+          onBlur={() => setHovered(undefined)}
+        >
           {ticks.map((tick) => (
             <span
               key={tick}
@@ -131,44 +224,32 @@ function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection
               style={{ left: `${tick * 100}%` }}
             />
           ))}
-          {timeline.blocks.map((block) => (
-            <Tooltip key={block.id}>
+          {plan.blocks.map((block) => (
+            <Block
+              key={block.id}
+              block={block}
+              selected={selected === block.key}
+              entering={entering}
+            />
+          ))}
+          {hovered && tip && (
+            <Tooltip open key={tip.id}>
               <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label={block.label}
-                  onClick={() => onSelect(block.key)}
-                  style={{
-                    left: `${block.left * 100}%`,
-                    width: `calc(${block.width * 100}% - 2px)`,
-                    top: block.depth * ROW,
-                    height: ROW - 3,
-                  }}
-                  className={cn(
-                    'absolute flex min-w-[3px] items-center justify-between gap-2 overflow-hidden rounded-sm font-mono text-[11px]',
-                    blockClass(block),
-                    selected === block.key && 'ring-contrast ring-1'
-                  )}
-                >
-                  {block.width > 0.02 && (
-                    <span className="flex min-w-0 items-center gap-1 pl-1.5">
-                      {block.kind === 'agent' && <RiTeamLine className="h-3 w-3 shrink-0" />}
-                      <span className="truncate">{block.label}</span>
-                    </span>
-                  )}
-                  {block.width > 0.12 && (
-                    <span className="shrink-0 pr-1.5 opacity-80">{duration(block.durationMs)}</span>
-                  )}
-                </button>
+                <span className="pointer-events-none absolute" style={hovered.style} />
               </TooltipTrigger>
               <TooltipContent className="text-xs">
-                <span className="font-mono">{block.label}</span> · {duration(block.durationMs)}
-                {block.tone === 'retried' && ' · failed, retried'}
-                {block.tone === 'failed' && ' · failed'}
-                {block.tone === 'cancelled' && ' · cancelled'}
+                <span className="font-mono">{tip.label}</span>
+                {!tip.starting &&
+                  ` · ${duration(
+                    tip.durationMs + (tip.live === undefined ? 0 : Date.now() - tip.live)
+                  )}`}
+                {tip.live !== undefined && ' · in progress'}
+                {tip.tone === 'retried' && ' · failed, retried'}
+                {tip.tone === 'failed' && ' · failed'}
+                {tip.tone === 'cancelled' && ' · cancelled'}
               </TooltipContent>
             </Tooltip>
-          ))}
+          )}
         </div>
       </div>
     </Panel>
@@ -284,7 +365,7 @@ function ToolRow({
                   ))}
                 </div>
               ))}
-              {run.status === 'RUNNING' && <Working />}
+              {run.status === 'RUNNING' && <Working starting={run.queued} />}
             </div>
           ))}
         </div>
@@ -304,11 +385,13 @@ function EmptyMatches({ onClear }: { onClear: () => void }) {
   );
 }
 
-function Working() {
+function Working({ starting }: { starting: boolean }) {
   return (
     <div className="flex items-center gap-3 px-2 py-1.5">
       <StatusDot status="RUNNING" size="small" />
-      <span className={cn('text-sm', getStatusTextClass('RUNNING'))}>Running</span>
+      <span className={cn('text-sm', getStatusTextClass('RUNNING'))}>
+        {starting ? 'Starting...' : 'Running'}
+      </span>
     </div>
   );
 }
@@ -545,7 +628,7 @@ function RunCard({
           })}
           {run.status === 'RUNNING' && (
             <div className="pb-4">
-              <Working />
+              <Working starting={run.queued} />
             </div>
           )}
           {run.error && !turnsOf(run).some((turn) => turn.error === run.error) && (
@@ -682,10 +765,12 @@ function Details({
   item,
   thread,
   getRunHref,
+  onClose,
 }: {
   item: ThreadItem;
   thread: Thread;
   getRunHref: (runId: string) => string;
+  onClose: () => void;
 }) {
   const run = item.kind === 'run' ? item : thread.runs.find((r) => r.id === item.runId);
   const tabs: Array<{ id: string; value: unknown }> = [];
@@ -724,7 +809,22 @@ function Details({
   return (
     <aside className="border-subtle flex w-[380px] shrink-0 flex-col border-l">
       <div className="flex flex-col gap-4 p-5">
-        <h2 className="text-basis text-base">Details</h2>
+        <div className="flex items-center justify-between">
+          <h2 className="text-basis text-base">Details</h2>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label="Close details"
+                onClick={onClose}
+                className="text-muted hover:text-basis hover:bg-canvasSubtle -mr-1.5 rounded p-1.5"
+              >
+                <RiCloseLine className="h-4 w-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent className="text-xs">Close · Esc</TooltipContent>
+          </Tooltip>
+        </div>
         <Field label={item.kind === 'tool' && item.agentAddress ? 'Agent' : kindLabel[item.kind]}>
           <span className="font-mono">{title}</span>
         </Field>
@@ -863,6 +963,15 @@ export function ThreadView({ thread, getRunHref }: Props) {
   const [collapsed, setCollapsed] = useState<string[]>([]);
   const item = findItem(thread, selected);
   const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }));
+
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSelected(undefined);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected]);
 
   const onSelect = (key: string) => setSelected((current) => (current === key ? undefined : key));
   const onSelectFromTimeline = (key: string) => {
@@ -1036,7 +1145,14 @@ export function ThreadView({ thread, getRunHref }: Props) {
           ))}
         </Panel>
       </div>
-      {item && <Details item={item} thread={thread} getRunHref={getRunHref} />}
+      {item && (
+        <Details
+          item={item}
+          thread={thread}
+          getRunHref={getRunHref}
+          onClose={() => setSelected(undefined)}
+        />
+      )}
     </div>
   );
 }

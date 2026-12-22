@@ -94,6 +94,8 @@ export type ThreadRun = {
   nested: boolean;
   parentRunId?: string;
   status: ItemStatus;
+  // Waiting to start: it has done nothing yet, so it has no duration either.
+  queued: boolean;
   queuedAt: number;
   startedAt: number;
   endedAt: number;
