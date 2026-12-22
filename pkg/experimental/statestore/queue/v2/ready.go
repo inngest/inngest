@@ -3,6 +3,7 @@ package queuev2
 import (
 	"bytes"
 	"cmp"
+	"fmt"
 	"math"
 	"slices"
 	"sync/atomic"
@@ -245,6 +246,11 @@ type trackerStore struct {
 	// checkpoint checks.
 	fifoPointers map[queue.PointerKey]uint32
 	fifoHeap     []fifoExpireCandidate
+
+	// Incremental 128-bit additive digests over pauses, priorities, and FIFO
+	// pointers (guarded by mu).
+	metaDigest logicalDigest
+	fifoDigest logicalDigest
 }
 
 func newTrackerStore() *trackerStore {
@@ -371,12 +377,16 @@ func (t *trackerStore) markFIFO(ptr queue.PointerKey, expireAtSec uint32) {
 				continue
 			}
 			delete(t.fifoPointers, minCand.ptr)
+			t.fifoDigest.sub(fifoPointerDigest(minCand.ptr.PointerHash(), minCand.expSec))
 		}
 		t.fifoPointers[ptr] = expireAtSec
+		t.fifoDigest.add(fifoPointerDigest(ptr.PointerHash(), expireAtSec))
 		t.fifoHeapPushLocked(fifoExpireCandidate{ptr: ptr, expSec: expireAtSec})
 		t.maybeCompactFIFOHeapLocked()
 	} else if expireAtSec > cur {
+		t.fifoDigest.sub(fifoPointerDigest(ptr.PointerHash(), cur))
 		t.fifoPointers[ptr] = expireAtSec
+		t.fifoDigest.add(fifoPointerDigest(ptr.PointerHash(), expireAtSec))
 		t.fifoHeapPushLocked(fifoExpireCandidate{ptr: ptr, expSec: expireAtSec})
 		t.maybeCompactFIFOHeapLocked()
 	}
@@ -390,7 +400,9 @@ func (t *trackerStore) touchFIFOIfMarked(ptr queue.PointerKey, expireAtSec uint3
 	}
 	t.mu.Lock()
 	if cur, ok := t.fifoPointers[ptr]; ok && expireAtSec > cur {
+		t.fifoDigest.sub(fifoPointerDigest(ptr.PointerHash(), cur))
 		t.fifoPointers[ptr] = expireAtSec
+		t.fifoDigest.add(fifoPointerDigest(ptr.PointerHash(), expireAtSec))
 		t.fifoHeapPushLocked(fifoExpireCandidate{ptr: ptr, expSec: expireAtSec})
 		t.maybeCompactFIFOHeapLocked()
 	}
@@ -421,9 +433,11 @@ func (t *trackerStore) deleteExpiredFIFO(ptr queue.PointerKey, nowSec uint32) {
 	t.mu.Lock()
 	if expSec, ok := t.fifoPointers[ptr]; ok && expSec <= nowSec {
 		delete(t.fifoPointers, ptr)
+		t.fifoDigest.sub(fifoPointerDigest(ptr.PointerHash(), expSec))
 		if len(t.fifoPointers) == 0 {
 			t.fifoPointers = make(map[queue.PointerKey]uint32)
 			t.fifoHeap = nil
+			t.fifoDigest = logicalDigest{}
 			t.hasAnyFIFOAtomic.Store(false)
 		}
 	}
@@ -496,12 +510,14 @@ func (t *trackerStore) pruneIdleFIFOPointers(
 		}
 		if cur <= nowSec {
 			delete(t.fifoPointers, c.ptr)
+			t.fifoDigest.sub(fifoPointerDigest(c.ptr.PointerHash(), cur))
 			pruned = true
 		}
 	}
 	if len(t.fifoPointers) == 0 {
 		t.fifoPointers = make(map[queue.PointerKey]uint32)
 		t.fifoHeap = nil
+		t.fifoDigest = logicalDigest{}
 		t.hasAnyFIFOAtomic.Store(false)
 	} else if pruned {
 		t.maybeCompactFIFOHeapLocked()
@@ -1638,11 +1654,17 @@ func (t *trackerStore) setScopePriority(level uint8, scopeID [16]byte, ptr queue
 		if exists && cur.explicit && !explicit && version <= cur.version {
 			return
 		}
+		ptrHash := ptr.PointerHash()
+		if exists {
+			t.metaDigest.sub(pointerPriorityDigest(ptrHash, cur))
+		}
 		if priority == 0 {
 			delete(t.pointerPriorities, ptr)
 			return
 		}
-		t.pointerPriorities[ptr] = scopePriorityEntry{priority: priority, version: version, explicit: explicit}
+		next := scopePriorityEntry{priority: priority, version: version, explicit: explicit}
+		t.pointerPriorities[ptr] = next
+		t.metaDigest.add(pointerPriorityDigest(ptrHash, next))
 		return
 	}
 
@@ -1654,11 +1676,16 @@ func (t *trackerStore) setScopePriority(level uint8, scopeID [16]byte, ptr queue
 	if exists && cur.explicit && !explicit && version <= cur.version {
 		return
 	}
+	if exists {
+		t.metaDigest.sub(scopePriorityDigest(k, cur))
+	}
 	if priority == 0 {
 		delete(t.scopePriorities, k)
 		return
 	}
-	t.scopePriorities[k] = scopePriorityEntry{priority: priority, version: version, explicit: explicit}
+	next := scopePriorityEntry{priority: priority, version: version, explicit: explicit}
+	t.scopePriorities[k] = next
+	t.metaDigest.add(scopePriorityDigest(k, next))
 }
 
 func (t *trackerStore) resolvePriority(ptr queue.PointerKey) uint16 {
@@ -1694,12 +1721,17 @@ func (t *trackerStore) setScopePaused(level uint8, scopeID [16]byte, paused bool
 	if exists && version > 0 && version < cur.version {
 		return
 	}
+	if exists {
+		t.metaDigest.sub(scopePauseDigest(k, cur))
+	}
 	if !paused && version == 0 {
 		delete(t.scopePauses, k)
 		t.refreshAtomicFlagsLocked()
 		return
 	}
-	t.scopePauses[k] = scopePauseEntry{paused: paused, version: version}
+	next := scopePauseEntry{paused: paused, version: version}
+	t.scopePauses[k] = next
+	t.metaDigest.add(scopePauseDigest(k, next))
 	t.refreshAtomicFlagsLocked()
 }
 
@@ -1738,4 +1770,201 @@ func (t *trackerStore) isPointerPaused(ptr queue.PointerKey) bool {
 		}
 	}
 	return false
+}
+
+// recomputeDigestLocked rebuilds metaDigest and fifoDigest from scratch after
+// RestoreFromCheckpoint replaces tracker maps directly. Caller holds t.mu.
+func (t *trackerStore) recomputeDigestLocked() {
+	var md, fd logicalDigest
+	for k, e := range t.scopePauses {
+		md.add(scopePauseDigest(k, e))
+	}
+	for k, e := range t.scopePriorities {
+		md.add(scopePriorityDigest(k, e))
+	}
+	for ptr, e := range t.pointerPriorities {
+		md.add(pointerPriorityDigest(ptr.PointerHash(), e))
+	}
+	for ptr, expSec := range t.fifoPointers {
+		fd.add(fifoPointerDigest(ptr.PointerHash(), expSec))
+	}
+	t.metaDigest = md
+	t.fifoDigest = fd
+}
+
+// DigestAt returns the O(1) incremental 128-bit digest of pauses, priorities,
+// and logically active (expSec > nowSec) FIFO pointers, so replica-local
+// Checkpoint pruning of expired idle FIFO entries never causes false drift.
+func (t *trackerStore) DigestAt(nowSec uint32) logicalDigest {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := t.metaDigest
+	out.add(t.fifoDigest)
+	if len(t.fifoPointers) == 0 || len(t.fifoHeap) == 0 {
+		return out
+	}
+	// Fast O(1) path when the earliest live FIFO expiry is still active.
+	for len(t.fifoHeap) > 0 {
+		top := t.fifoHeap[0]
+		liveExp, exists := t.fifoPointers[top.ptr]
+		if !exists || liveExp != top.expSec {
+			t.fifoHeapPopLocked()
+			continue
+		}
+		if top.expSec > nowSec {
+			return out
+		}
+		break
+	}
+	// Subtract expired-but-unpruned FIFO entries (O(k log N) where k is the
+	// number of expired entries waiting for local checkpoint prune).
+	var popped []fifoExpireCandidate
+	for len(t.fifoHeap) > 0 {
+		top := t.fifoHeap[0]
+		liveExp, exists := t.fifoPointers[top.ptr]
+		if !exists || liveExp != top.expSec {
+			t.fifoHeapPopLocked()
+			continue
+		}
+		if top.expSec > nowSec {
+			break
+		}
+		c := t.fifoHeapPopLocked()
+		if len(popped) > 0 && popped[len(popped)-1] == c {
+			continue
+		}
+		out.sub(fifoPointerDigest(c.ptr.PointerHash(), c.expSec))
+		popped = append(popped, c)
+	}
+	for _, c := range popped {
+		t.fifoHeapPushLocked(c)
+	}
+	return out
+}
+
+// RecomputeDigestAt recomputes the tracker's logical digest from scratch for
+// verification against DigestAt.
+func (t *trackerStore) RecomputeDigestAt(nowSec uint32) logicalDigest {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out logicalDigest
+	for k, e := range t.scopePauses {
+		out.add(scopePauseDigest(k, e))
+	}
+	for k, e := range t.scopePriorities {
+		out.add(scopePriorityDigest(k, e))
+	}
+	for ptr, e := range t.pointerPriorities {
+		out.add(pointerPriorityDigest(ptr.PointerHash(), e))
+	}
+	for ptr, expSec := range t.fifoPointers {
+		if expSec > nowSec {
+			out.add(fifoPointerDigest(ptr.PointerHash(), expSec))
+		}
+	}
+	return out
+}
+
+// VerifyDigest verifies that incremental metaDigest and fifoDigest match a
+// fresh full recompute over the underlying maps.
+func (t *trackerStore) VerifyDigest() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var md, fd logicalDigest
+	for k, e := range t.scopePauses {
+		md.add(scopePauseDigest(k, e))
+	}
+	for k, e := range t.scopePriorities {
+		md.add(scopePriorityDigest(k, e))
+	}
+	for ptr, e := range t.pointerPriorities {
+		md.add(pointerPriorityDigest(ptr.PointerHash(), e))
+	}
+	for ptr, expSec := range t.fifoPointers {
+		fd.add(fifoPointerDigest(ptr.PointerHash(), expSec))
+	}
+	if t.metaDigest != md {
+		return fmt.Errorf("queuev2: tracker metaDigest mismatch: inc=%016x%016x rec=%016x%016x",
+			t.metaDigest[0], t.metaDigest[1], md[0], md[1])
+	}
+	if t.fifoDigest != fd {
+		return fmt.Errorf("queuev2: tracker fifoDigest mismatch: inc=%016x%016x rec=%016x%016x",
+			t.fifoDigest[0], t.fifoDigest[1], fd[0], fd[1])
+	}
+	return nil
+}
+
+func (t *trackerStore) snapshotLogicalMeta(nowSec uint32) (
+	pauses []LogicalScopePauseSnapshot,
+	scopePrios []LogicalScopePrioritySnapshot,
+	ptrPrios []LogicalPointerPrioritySnapshot,
+	fifoPtrs []LogicalFIFOPointerSnapshot,
+) {
+	t.mu.Lock()
+	if len(t.scopePauses) > 0 {
+		pauses = make([]LogicalScopePauseSnapshot, 0, len(t.scopePauses))
+		for k, e := range t.scopePauses {
+			pauses = append(pauses, LogicalScopePauseSnapshot{
+				Level:   k.level,
+				ScopeID: k.scopeID,
+				Paused:  e.paused,
+				Version: e.version,
+			})
+		}
+	}
+	if len(t.scopePriorities) > 0 {
+		scopePrios = make([]LogicalScopePrioritySnapshot, 0, len(t.scopePriorities))
+		for k, e := range t.scopePriorities {
+			scopePrios = append(scopePrios, LogicalScopePrioritySnapshot{
+				Level:    k.level,
+				ScopeID:  k.scopeID,
+				Priority: e.priority,
+				Version:  e.version,
+				Explicit: e.explicit,
+			})
+		}
+	}
+	if len(t.pointerPriorities) > 0 {
+		ptrPrios = make([]LogicalPointerPrioritySnapshot, 0, len(t.pointerPriorities))
+		for ptr, e := range t.pointerPriorities {
+			ptrPrios = append(ptrPrios, LogicalPointerPrioritySnapshot{
+				PointerHash: ptr.PointerHash(),
+				Priority:    e.priority,
+				Version:     e.version,
+				Explicit:    e.explicit,
+			})
+		}
+	}
+	if len(t.fifoPointers) > 0 {
+		fifoPtrs = make([]LogicalFIFOPointerSnapshot, 0, len(t.fifoPointers))
+		for ptr, expSec := range t.fifoPointers {
+			if expSec > nowSec {
+				fifoPtrs = append(fifoPtrs, LogicalFIFOPointerSnapshot{
+					PointerHash: ptr.PointerHash(),
+					ExpireAtSec: expSec,
+				})
+			}
+		}
+	}
+	t.mu.Unlock()
+
+	slices.SortFunc(pauses, func(a, b LogicalScopePauseSnapshot) int {
+		if c := cmp.Compare(a.Level, b.Level); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.ScopeID[:], b.ScopeID[:])
+	})
+	slices.SortFunc(scopePrios, func(a, b LogicalScopePrioritySnapshot) int {
+		if c := cmp.Compare(a.Level, b.Level); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.ScopeID[:], b.ScopeID[:])
+	})
+	slices.SortFunc(ptrPrios, func(a, b LogicalPointerPrioritySnapshot) int {
+		return bytes.Compare(a.PointerHash[:], b.PointerHash[:])
+	})
+	slices.SortFunc(fifoPtrs, func(a, b LogicalFIFOPointerSnapshot) int {
+		return bytes.Compare(a.PointerHash[:], b.PointerHash[:])
+	})
+	return pauses, scopePrios, ptrPrios, fifoPtrs
 }

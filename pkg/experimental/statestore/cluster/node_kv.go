@@ -703,7 +703,7 @@ func (n *Node) seedMountedRuntimeDirty(ms *mountedShard) {
 		if ms.queueGroup.HasPendingApply() || ms.queueGroup.HasUnpersistedCommit() || walC > walP || ms.queueGroup.NeedsPersistedNotify(walP) {
 			n.commitDirty.MarkDirty(sid)
 		}
-		if ms.queueGroup.HasLeaderWork() {
+		if ms.queueGroup.HasLeaderWork() || ms.queueGroup.HasPendingReplicaDigest() {
 			n.queueLeaderDirty.MarkDirty(sid)
 		}
 		if ms.queueGroup.HasMaintenanceWork() {

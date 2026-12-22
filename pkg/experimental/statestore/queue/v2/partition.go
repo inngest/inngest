@@ -269,6 +269,8 @@ type Stats struct {
 	FollowerExactIndexProbes uint64
 	PendingFinalizeCount     int64
 	ColdSegmentMissing       uint64
+	DigestChecks             uint64
+	DigestMismatches         uint64
 }
 
 // CheckpointInfo summarizes a completed Checkpoint call.
@@ -284,6 +286,13 @@ type partitionStripe struct {
 	mu       lockrank.Mutex[lockrank.QueueStripe]
 	store    *desc.Store
 	liveQIDs map[uint64]struct{}
+
+	// coldMutateGen is incremented whenever a cold item in this stripe is
+	// deleted or rewritten in place (Requeue/Unclaim/MutateItemByID/Ack/Cancel).
+	// Partition-wide operations (checkpoint cancel pruning, restore) bump all
+	// 256 stripes via incrementColdMutateGens. ClaimBatch snapshots and checks
+	// its pointer's stripe so unrelated stripes never invalidate each other.
+	coldMutateGen atomic.Uint64
 }
 
 type queuedEnvelope struct {
@@ -428,18 +437,24 @@ type Partition struct {
 	coldSegmentMissing       atomic.Uint64
 	scavengeDropped          atomic.Int64
 
+	// Runtime enumerable replica digest state (digestSeq, digestAt, and
+	// parkedDigest are guarded by commitMu; counters and sequence mirrors are
+	// atomic for lock-free Stats/tick inspection).
+	parkedDigest           logicalDigest
+	digestSeq              uint64
+	digestAt               logicalDigest
+	digestSeqAtomic        atomic.Uint64
+	lastNonDigestSeqAtomic atomic.Uint64
+	lastVerifiedDigestSeq  atomic.Uint64
+	digestChecks           atomic.Uint64
+	digestMismatches       atomic.Uint64
+
 	// missingColdRefs contains the payload refs of index rows whose segment is
 	// gone from this replica.  claims pass over those rows and leave them in the
 	// index.  it is never replicated, so another replica can deliver the jobs.
 	missingColdMu       sync.RWMutex
 	missingColdRefs     map[coldlog.PayloadRef]missingColdRow
 	missingColdRefCount atomic.Int64 // len(missingColdRefs), read without the lock
-
-	// coldMutateGen is incremented whenever a cold item is rewritten in place
-	// (Requeue/Unclaim/MutateItemByID), and before a checkpoint deletes ack and
-	// cancel records.  a ClaimBatch that scanned before the change checks it
-	// again.  without it a claim can lease a job that is acked or canceled.
-	coldMutateGen atomic.Uint64
 
 	// tierTransitionGen is an atomic seqlock counter (odd during in-memory
 	// tier handoffs under commitMu, even at rest) paired with transitioningKeys
@@ -787,10 +802,37 @@ func (p *Partition) setColdStateLocked(st *partitionStripe, h desc.QueueHandle, 
 	return nil
 }
 
+// incrementColdMutateGens bumps coldMutateGen on every stripe so any
+// concurrent ClaimBatch that scanned before a partition-wide change
+// (checkpoint cancel-record pruning or RestoreFromCheckpoint) re-verifies.
+func (p *Partition) incrementColdMutateGens() {
+	for i := range p.stripes {
+		p.stripes[i].coldMutateGen.Add(1)
+	}
+}
+
+// coldMutateGenFor returns the current cold mutation generation for ptr's stripe.
+func (p *Partition) coldMutateGenFor(ptr queue.PointerKey) uint64 {
+	return p.stripes[ptr.StripeIndex()].coldMutateGen.Load()
+}
+
 func (p *Partition) setParkedLocked(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor, wakeAtMS int64) {
 	wasParked := d.HasFlag(desc.FlagParked)
+	var oldWakeAtMS int64
+	if wasParked {
+		if ps, ok := st.store.GetParkSide(h); ok {
+			oldWakeAtMS = ps.WakeAtMS
+		}
+	}
 	_ = st.store.SetFlag(h, desc.FlagParked)
 	_ = st.store.SetParkSide(h, desc.ParkSide{WakeAtMS: wakeAtMS})
+	if ptr, hasPtr := st.store.PointerKeyFor(d); hasPtr {
+		ptrHash := ptr.PointerHash()
+		if wasParked {
+			p.parkedDigest.sub(parkedPointerDigest(ptrHash, oldWakeAtMS))
+		}
+		p.parkedDigest.add(parkedPointerDigest(ptrHash, wakeAtMS))
+	}
 	if !wasParked {
 		p.liveParkedPtrs.Add(1)
 	}
@@ -799,6 +841,13 @@ func (p *Partition) setParkedLocked(st *partitionStripe, h desc.QueueHandle, d *
 func (p *Partition) clearParkedLocked(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor) {
 	if !d.HasFlag(desc.FlagParked) {
 		return
+	}
+	var oldWakeAtMS int64
+	if ps, ok := st.store.GetParkSide(h); ok {
+		oldWakeAtMS = ps.WakeAtMS
+	}
+	if ptr, hasPtr := st.store.PointerKeyFor(d); hasPtr {
+		p.parkedDigest.sub(parkedPointerDigest(ptr.PointerHash(), oldWakeAtMS))
 	}
 	_ = st.store.ClearFlag(h, desc.FlagParked)
 	_ = st.store.ClearParkSide(h)
@@ -984,6 +1033,8 @@ func (p *Partition) Stats() Stats {
 		FollowerExactIndexProbes: p.followerExactIndexProbes.Load(),
 		PendingFinalizeCount:     p.runs.PendingFinalizeCount(),
 		ColdSegmentMissing:       p.coldSegmentMissing.Load(),
+		DigestChecks:             p.digestChecks.Load(),
+		DigestMismatches:         p.digestMismatches.Load(),
 	}
 	p.commitMu.Unlock()
 
@@ -1879,7 +1930,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		segNotFoundRetries int
 		missingPasses      int
 		skippedMissing     bool
-		coldMutGen         = p.coldMutateGen.Load()
+		coldMutGen         = st.coldMutateGen.Load()
 		coldCursorAtMS     int64
 		coldCursorItemKey  queue.ItemKey
 		hasColdCursor      bool
@@ -1983,7 +2034,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			break
 		}
 
-		if gen := p.coldMutateGen.Load(); gen != coldMutGen {
+		if gen := st.coldMutateGen.Load(); gen != coldMutGen {
 			// A concurrent cold mutation may have inserted or rewritten a row
 			// ahead of our cursor; restart cleanly from the head.
 			coldMutGen = gen
@@ -2470,7 +2521,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 							p.tracker.isPointerCanceledAt(req.Pointer, c.enqueueSeq))) ||
 						// this check is after the cancel checks.  a cold delete/rewrite
 						// or checkpoint increments the generation before exposing absence.
-						(c.isCold && p.coldMutateGen.Load() != coldMutGen) {
+						(c.isCold && st.coldMutateGen.Load() != coldMutGen) {
 						dropped = true
 						if _, deleted := p.prov.DeleteIfRawToken(c.itemKey, tok.Token); !deleted {
 							// the cancel deleted the reservation and waits for st.mu to

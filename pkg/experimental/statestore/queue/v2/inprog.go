@@ -101,6 +101,7 @@ type inProgStore struct {
 	byPtr   map[queue.PointerKey]map[queue.ItemKey]*inProgNode
 	byGroup map[[16]byte]map[queue.ItemKey]*inProgNode
 	expHeap inProgExpiryHeap
+	digest  logicalDigest
 	count   atomic.Int64
 }
 
@@ -176,8 +177,11 @@ func (s *inProgStore) Mutate(key queue.ItemKey, fn func(*InProgEntry)) (InProgEn
 		return InProgEntry{}, false
 	}
 	if fn != nil {
+		oldDigest := inProgEntryDigest(&n.entry)
 		oldExp := n.entry.LeaseExpiresAtMS
 		fn(&n.entry)
+		s.digest.sub(oldDigest)
+		s.digest.add(inProgEntryDigest(&n.entry))
 		if n.entry.LeaseExpiresAtMS != oldExp && n.heapIdx >= 0 && n.heapIdx < len(s.expHeap) {
 			heap.Fix(&s.expHeap, n.heapIdx)
 		}
@@ -275,6 +279,7 @@ func (s *inProgStore) Put(e InProgEntry) (prev InProgEntry, replaced bool) {
 		gm[e.ItemKey] = n
 	}
 	heap.Push(&s.expHeap, n)
+	s.digest.add(inProgEntryDigest(&n.entry))
 	s.count.Store(int64(len(s.byID)))
 	return prev, replaced
 }
@@ -319,10 +324,13 @@ func (s *inProgStore) Extend(key queue.ItemKey, tok queue.LogicalLeaseToken, new
 	if !ok || n.entry.Token != tok {
 		return InProgEntry{}, false
 	}
+	oldDigest := inProgEntryDigest(&n.entry)
 	n.entry.LeaseExpiresAtMS = newExpiresAtMS
 	if lastMutSeq > n.entry.LastMutSeq {
 		n.entry.LastMutSeq = lastMutSeq
 	}
+	s.digest.sub(oldDigest)
+	s.digest.add(inProgEntryDigest(&n.entry))
 	heap.Fix(&s.expHeap, n.heapIdx)
 	return n.entry, true
 }
@@ -464,11 +472,30 @@ func (s *inProgStore) Clear() []InProgEntry {
 	clear(s.byPtr)
 	clear(s.byGroup)
 	s.expHeap = nil
+	s.digest = logicalDigest{}
 	s.count.Store(0)
 	return out
 }
 
+func (s *inProgStore) Digest() logicalDigest {
+	s.mu.Lock()
+	d := s.digest
+	s.mu.Unlock()
+	return d
+}
+
+func (s *inProgStore) RecomputeDigest() logicalDigest {
+	s.mu.Lock()
+	var d logicalDigest
+	for _, n := range s.byID {
+		d.add(inProgEntryDigest(&n.entry))
+	}
+	s.mu.Unlock()
+	return d
+}
+
 func (s *inProgStore) unlinkNodeLocked(n *inProgNode) {
+	s.digest.sub(inProgEntryDigest(&n.entry))
 	delete(s.byID, n.entry.ItemKey)
 	if pm := s.byPtr[n.entry.Pointer]; pm != nil {
 		delete(pm, n.entry.ItemKey)

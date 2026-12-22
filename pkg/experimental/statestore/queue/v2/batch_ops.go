@@ -861,7 +861,7 @@ func (p *Partition) applyUnclaimLocked(
 				return err
 			}
 		}
-		p.coldMutateGen.Add(1)
+		p.stripes[cur.Pointer.StripeIndex()].coldMutateGen.Add(1)
 	}
 
 	if !droppedByCancel {
@@ -1108,13 +1108,13 @@ func (p *Partition) applyCancelPointerLocked(
 		if err := p.cold.DeleteItemWithWALSeq(ctx, ip.QueueID, ip.AtMS, ip.ItemKey, ip.EnqueueSeq, walSeq); err != nil {
 			return err
 		}
-		p.coldMutateGen.Add(1)
+		p.stripes[ip.Pointer.StripeIndex()].coldMutateGen.Add(1)
 	}
 	if coldQID != 0 {
 		if err := p.cold.BulkCancel(ctx, coldQID, uint64(opSeq)); err != nil {
 			return err
 		}
-		p.coldMutateGen.Add(1)
+		st.coldMutateGen.Add(1)
 	}
 
 	toFin := p.runs.OnCancelPointer(op.Pointer.PointerHash())
@@ -1158,7 +1158,7 @@ func (p *Partition) applyMutateItemByIDLocked(
 						return err
 					}
 				}
-				p.coldMutateGen.Add(1)
+				p.stripes[entry.Pointer.StripeIndex()].coldMutateGen.Add(1)
 			}
 			if !func() bool {
 				p.beginTierTransitionLocked()
@@ -1267,7 +1267,7 @@ func (p *Partition) applyMutateItemByIDLocked(
 						return err
 					}
 					p.tracker.addRemovedItem(op.ItemKey, op.EnqueueSeq, uint64(opSeq), msToSec(p.lastAppliedNowMS))
-					p.coldMutateGen.Add(1)
+					st.coldMutateGen.Add(1)
 					if expSec, ok := seenExpirySec(op.NowMS, op.IdempotencyTTLMS); ok {
 						p.seen.Add(op.ItemKey, expSec, nowSec)
 					} else {
@@ -1335,7 +1335,7 @@ func (p *Partition) applyMutateItemByIDLocked(
 					return err
 				}
 			}
-			p.coldMutateGen.Add(1)
+			p.stripes[entry.Pointer.StripeIndex()].coldMutateGen.Add(1)
 		}
 		p.addTransitioningKey(entry.ItemKey)
 		defer p.clearTransitioningKey(entry.ItemKey)
@@ -1475,7 +1475,7 @@ func (p *Partition) applyMutateItemByIDLocked(
 		}
 
 		st.mu.Lock()
-		p.coldMutateGen.Add(1)
+		st.coldMutateGen.Add(1)
 		if _, removedProv := p.prov.Delete(op.ItemKey); removedProv {
 			if h2, d2, ok := st.store.LookupByPointer(op.Pointer); ok && d2.ProvisionalCount() > 0 {
 				_, _ = st.store.SubProvisional(h2, 1)

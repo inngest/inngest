@@ -558,9 +558,9 @@ func (p *Partition) finishAppliedCutLocked(
 		}
 	}
 	prunedCancelKeys, prunedShadow := p.tracker.collectPrunableItemCancelsUpTo(uint64(appliedPartSeq), liveNoLiveCold)
-	// Bump coldMutateGen before pruning in-memory cancel records so any
-	// concurrent ClaimBatch that scanned before pruning re-verifies.
-	p.coldMutateGen.Add(1)
+	// Bump coldMutateGen across all stripes before pruning in-memory cancel
+	// records so any concurrent ClaimBatch that scanned before pruning re-verifies.
+	p.incrementColdMutateGens()
 	p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(appliedPartSeq), liveNoLiveCold)
 	prunedScope := p.tracker.pruneScopeCancelsUpTo(uint64(appliedPartSeq), liveMinInProg, liveNoLiveCold, inProgGroupMinSeq)
 	// Deterministically prune expired removedItems and idle FIFO pointers on
@@ -731,11 +731,20 @@ func (p *Partition) reconcileOneColdCancelQIDLocked(
 			// keeping post-checkpoint PendingCutSize() == 0.
 			return false
 		}
-		p.coldMutateGen.Add(1)
+		deletedAny := false
 		for _, ci := range toDelete {
 			if derr := p.cold.DeleteItemWithWALSeq(ctx, qid, ci.AtMS, ci.ItemKey, ci.EnqueueSeq, deleteWALSeq); derr != nil {
+				if deletedAny {
+					st.coldMutateGen.Add(1)
+				}
 				return reconciledAny
 			}
+			deletedAny = true
+		}
+		// Bump coldMutateGen AFTER the cold delete loop finishes so a concurrent
+		// ClaimBatch cannot snapshot the new generation before the deletes land.
+		if deletedAny {
+			st.coldMutateGen.Add(1)
 		}
 		reconciledAny = true
 	}
@@ -2219,6 +2228,12 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 	p.liveHotItems.Store(0)
 	p.liveColdItems.Store(0)
 	p.liveParkedPtrs.Store(0)
+	p.parkedDigest = logicalDigest{}
+	p.digestSeq = 0
+	p.digestSeqAtomic.Store(0)
+	p.digestAt = logicalDigest{}
+	p.lastVerifiedDigestSeq.Store(0)
+	p.incrementColdMutateGens()
 
 	var allocHandles []ArenaHandle
 	restoreOK := false
@@ -2236,6 +2251,11 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 			p.liveHotItems.Store(0)
 			p.liveColdItems.Store(0)
 			p.liveParkedPtrs.Store(0)
+			p.parkedDigest = logicalDigest{}
+			p.digestSeq = 0
+			p.digestSeqAtomic.Store(0)
+			p.digestAt = logicalDigest{}
+			p.lastVerifiedDigestSeq.Store(0)
 			for _, h := range allocHandles {
 				p.arena.Free(h)
 			}
@@ -2285,6 +2305,7 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 		}
 	}
 	p.tracker.rebuildFIFOHeapLocked()
+	p.tracker.recomputeDigestLocked()
 	p.tracker.refreshAtomicFlagsLocked()
 	p.tracker.mu.Unlock()
 
@@ -2507,6 +2528,7 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 	p.checkpointWALSeq = ckptWALSeqU
 	p.lastAppliedWALSeq = ckptWALSeqU
 	p.setAppliedSeqLocked(ckptSeq)
+	p.lastNonDigestSeqAtomic.Store(uint64(ckptSeq))
 	p.committedSeq = ckptSeq
 	p.setStagedSeqLocked(ckptSeq)
 	p.seq.Reset(ckptSeq)

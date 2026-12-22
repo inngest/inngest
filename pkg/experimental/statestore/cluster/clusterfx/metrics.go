@@ -781,6 +781,8 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 		followerExactProbesDelta int64
 		coldSegmentMissingDelta  int64
 		coldCountMismatchDelta   int64
+		digestChecksDelta        int64
+		digestMismatchesDelta    int64
 		applyErrorsDelta         int64
 		rotateProbesDelta        int64
 	)
@@ -896,6 +898,8 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 					followerExactProbesDelta += deltaU64(cur.counters.FollowerExactIndexProbes, base.FollowerExactIndexProbes)
 					coldSegmentMissingDelta += deltaU64(cur.counters.ColdSegmentMissingTotal, base.ColdSegmentMissingTotal)
 					coldCountMismatchDelta += deltaU64(cur.counters.ColdCountMismatchesTotal, base.ColdCountMismatchesTotal)
+					digestChecksDelta += deltaU64(cur.counters.ReplicaDigestChecksTotal, base.ReplicaDigestChecksTotal)
+					digestMismatchesDelta += deltaU64(cur.counters.ReplicaDigestMismatchesTotal, base.ReplicaDigestMismatchesTotal)
 				}
 				s.lastQueueV2.byGroup = samples
 				s.lastQueueV2.byPart = partSamples
@@ -1051,4 +1055,21 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 		MetricName:  "statestore_queue_ready_hub_rotate_probes_total",
 		Description: "Total rotating overflow probes executed across mounted Queue v2 groups",
 	})
+	metrics.RecordCounterMetric(ctx, digestChecksDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_v2_replica_digest_checks_total",
+		Description: "Total Queue v2 runtime enumerable replica digest checks executed across mounted Queue v2 groups",
+	})
+	metrics.RecordCounterMetric(ctx, digestMismatchesDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_v2_replica_digest_mismatches_total",
+		Description: "Total Queue v2 runtime enumerable replica digest mismatches detected across mounted Queue v2 groups",
+	})
+	if digestMismatchesDelta > 0 {
+		metrics.RecordCounterMetric(ctx, digestMismatchesDelta, metrics.CounterOpt{
+			PkgName:     metricsPkgName,
+			MetricName:  "statestore_queue_run_tracker_digest_mismatches_total",
+			Description: "Total number of tracker digest records whose digest differed from this replica's digest at the same LSN",
+		})
+	}
 }

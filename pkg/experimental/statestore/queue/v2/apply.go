@@ -662,7 +662,7 @@ func footprintOf(ops []WALOp) *itemFootprint {
 			for j := range op.Items {
 				fp.keys = append(fp.keys, op.Items[j].ItemKey)
 			}
-		case OpExtendLease, OpParkBucket, OpWakeGroup, OpSetScopePriority, OpPauseScope, OpUnpauseScope, OpReleaseSingleton:
+		case OpExtendLease, OpParkBucket, OpWakeGroup, OpSetScopePriority, OpPauseScope, OpUnpauseScope, OpReleaseSingleton, OpReplicaDigest:
 			// these change a lease deadline, a pointer or a scope.  they never move
 			// an item, so a cancel does not wait for the heartbeats of a worker.
 		case OpCancelGroup:
@@ -854,7 +854,7 @@ func (p *Partition) dropStaleClaimsLocked(ctx context.Context, ops []WALOp, sele
 	ptr := ops[0].Pointer
 	ptrHash := ptr.PointerHash()
 	st := &p.stripes[ptr.StripeIndex()]
-	readIndex := p.coldMutateGen.Load() != selection.coldMutGen
+	readIndex := st.coldMutateGen.Load() != selection.coldMutGen
 	n := 0
 	for i, c := range selection.live {
 		st.mu.Lock()
@@ -1935,6 +1935,9 @@ func (p *Partition) applyEnvelopeWithOptionsLocked(
 			return out, err
 		}
 
+		if ops[i].Kind != OpReplicaDigest {
+			p.lastNonDigestSeqAtomic.Store(uint64(opSeq))
+		}
 		if opSeq > p.appliedSeq {
 			p.setAppliedSeqLocked(opSeq)
 		}
@@ -2140,7 +2143,7 @@ func (p *Partition) applyOneOpLocked(
 						}
 						if !removedHot && coldQID != 0 && (ins.directCold || p.cold.HasItem(coldQID, ins.itemKey)) {
 							if derr := p.cold.DeleteItemWithWALSeq(rollbackCtx, coldQID, ins.atMS, ins.itemKey, ins.enqSeq, walSeq); derr == nil {
-								p.coldMutateGen.Add(1)
+								st.coldMutateGen.Add(1)
 								st.mu.Lock()
 								if h, d, found := st.store.LookupByID(coldQID); found && d.ColdCount() > 0 {
 									cm, chs, has := st.store.ColdMeta(h)
@@ -2389,6 +2392,10 @@ func (p *Partition) applyOneOpLocked(
 	case OpReleaseSingleton:
 		p.applyReleaseSingletonLocked(op, out)
 		p.noteHotUncheckpointedLocked(walSeq)
+		return nil
+
+	case OpReplicaDigest:
+		p.applyReplicaDigestLocked(opSeq, op)
 		return nil
 
 	default:
@@ -3027,7 +3034,7 @@ func (p *Partition) applyRequeueLocked(
 				return err
 			}
 		}
-		p.coldMutateGen.Add(1)
+		p.stripes[cur.Pointer.StripeIndex()].coldMutateGen.Add(1)
 	}
 
 	if !droppedByCancel {
@@ -3275,7 +3282,7 @@ func (p *Partition) applyAckLeaseLocked(
 				return err
 			}
 		}
-		p.coldMutateGen.Add(1)
+		p.stripes[cur.Pointer.StripeIndex()].coldMutateGen.Add(1)
 	}
 	var (
 		entry InProgEntry
@@ -3342,7 +3349,7 @@ func (p *Partition) finishRemovedLeaseWithOptsLocked(
 				return err
 			}
 		}
-		p.coldMutateGen.Add(1)
+		p.stripes[entry.Pointer.StripeIndex()].coldMutateGen.Add(1)
 	}
 	p.finishRemovedLeaseMemoryLocked(entry, uint64(opSeq), isAck, nowMS, notifications)
 	return nil
@@ -3455,7 +3462,7 @@ func (p *Partition) applyCommitLeaseLocked(
 				return nil, err
 			}
 		}
-		p.coldMutateGen.Add(1)
+		p.stripes[cur.Pointer.StripeIndex()].coldMutateGen.Add(1)
 	}
 	var (
 		entry InProgEntry
@@ -3562,7 +3569,7 @@ func (p *Partition) applyCancelItemLocked(
 					return err
 				}
 			}
-			p.coldMutateGen.Add(1)
+			p.stripes[cur.Pointer.StripeIndex()].coldMutateGen.Add(1)
 		}
 		if entry, removed := p.inProg.Remove(op.ItemKey); removed {
 			p.telemetry.recordInProgDelta(entry.ClientID, -1)
@@ -3788,7 +3795,7 @@ func (p *Partition) applyCancelItemLocked(
 		if err := p.cold.DeleteItemWithWALSeq(ctx, qid, op.AtMS, op.ItemKey, op.EnqueueSeq, walSeq); err != nil {
 			return err
 		}
-		p.coldMutateGen.Add(1)
+		st.coldMutateGen.Add(1)
 		p.noteHotUncheckpointedLocked(walSeq)
 	} else if !removedHot {
 		if !alreadyCanceled && (hadColdOnPtr || op.EnqueueSeq == 0) {
@@ -4118,7 +4125,7 @@ func (p *Partition) applyScavengeLocked(
 					return err
 				}
 			}
-			p.coldMutateGen.Add(1)
+			p.stripes[entry.Pointer.StripeIndex()].coldMutateGen.Add(1)
 		}
 		if _, removed := p.inProg.RemoveIfToken(op.ItemKey, op.Token); removed {
 			p.telemetry.recordInProgDelta(entry.ClientID, -1)

@@ -2350,7 +2350,7 @@ func TestA8_ClaimBatchHeadRestartResetsReadBusyAndSkippedMissing(t *testing.T) {
 				r.part.prov.reading[qid][busyReading.ItemKey] = struct{}{}
 				r.part.prov.mu.Unlock()
 
-				genBefore := r.part.coldMutateGen.Load()
+				genBefore := r.part.coldMutateGenFor(ptr)
 
 				// Intercept between chunk 1 (where readBusy=true and
 				// hasColdCursor=true, plus skippedMissing=true in the
@@ -2401,8 +2401,8 @@ func TestA8_ClaimBatchHeadRestartResetsReadBusyAndSkippedMissing(t *testing.T) {
 				if !fired {
 					t.Fatal("expected chunk-2 head-restart hook to fire")
 				}
-				if withWindowCancel && r.part.coldMutateGen.Load() != genBefore {
-					t.Fatalf("expected coldMutateGen unchanged for NeedPayloadCancelCheckRestart (%d -> %d)", genBefore, r.part.coldMutateGen.Load())
+				if withWindowCancel && r.part.coldMutateGenFor(ptr) != genBefore {
+					t.Fatalf("expected coldMutateGen unchanged for NeedPayloadCancelCheckRestart (%d -> %d)", genBefore, r.part.coldMutateGenFor(ptr))
 				}
 				if err != nil {
 					t.Fatalf("ClaimBatch = %v, want nil (skippedMissing leaked across head restart)", err)

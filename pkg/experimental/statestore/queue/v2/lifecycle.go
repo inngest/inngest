@@ -329,6 +329,7 @@ type runLifecycleStore struct {
 	byScopeL4       map[[16]byte]map[[16]byte]struct{}
 	locks           map[singletonLockKey][16]byte
 	finalizeKeys    map[queue.ItemKey][16]byte
+	digest          logicalDigest
 	finalizingCount atomic.Int64
 }
 
@@ -539,6 +540,32 @@ func (r *runLifecycleStore) ValidateCommitLease(ackItem queue.ItemKey, ackGroupI
 	return nil
 }
 
+func (r *runLifecycleStore) mutateRunHeaderLocked(run *trackedRunEntry, fn func()) {
+	r.digest.sub(runHeaderDigest(run))
+	fn()
+	r.digest.add(runHeaderDigest(run))
+}
+
+func (r *runLifecycleStore) Digest() logicalDigest {
+	r.mu.RLock()
+	d := r.digest
+	r.mu.RUnlock()
+	return d
+}
+
+func (r *runLifecycleStore) RecomputeDigest() logicalDigest {
+	r.mu.RLock()
+	var d logicalDigest
+	for _, run := range r.runs {
+		d.add(runHeaderDigest(run))
+		for ik, ph := range run.Items {
+			d.add(runItemDigest(run.GroupID, ik, ph))
+		}
+	}
+	r.mu.RUnlock()
+	return d
+}
+
 func (r *runLifecycleStore) allocRunLocked(groupID [16]byte, scope queue.ScopePath, finalizeOnEmpty bool) *trackedRunEntry {
 	run := &trackedRunEntry{
 		GroupID:         groupID,
@@ -554,6 +581,7 @@ func (r *runLifecycleStore) allocRunLocked(groupID [16]byte, scope queue.ScopePa
 		r.byScopeL4[scope.L4] = sm
 	}
 	sm[groupID] = struct{}{}
+	r.digest.add(runHeaderDigest(run))
 	return run
 }
 
@@ -562,35 +590,56 @@ func (r *runLifecycleStore) enrichRunScopeLocked(run *trackedRunEntry, scope que
 		return
 	}
 	var zero [16]byte
-	if run.Scope.L1 == zero && scope.L1 != zero {
-		run.Scope.L1 = scope.L1
+	needL1 := run.Scope.L1 == zero && scope.L1 != zero
+	needL2 := run.Scope.L2 == zero && scope.L2 != zero
+	needL3 := run.Scope.L3 == zero && scope.L3 != zero
+	if !needL1 && !needL2 && !needL3 {
+		return
 	}
-	if run.Scope.L2 == zero && scope.L2 != zero {
-		run.Scope.L2 = scope.L2
-	}
-	if run.Scope.L3 == zero && scope.L3 != zero {
-		run.Scope.L3 = scope.L3
-	}
+	r.mutateRunHeaderLocked(run, func() {
+		if needL1 {
+			run.Scope.L1 = scope.L1
+		}
+		if needL2 {
+			run.Scope.L2 = scope.L2
+		}
+		if needL3 {
+			run.Scope.L3 = scope.L3
+		}
+	})
 }
 
 func (r *runLifecycleStore) releaseLockOnlyLocked(run *trackedRunEntry) {
 	if !run.HasSingleton {
 		return
 	}
-	lk := singletonLockKey{ScopeL4: run.Scope.L4, KeyHash: run.SingletonKey}
-	if owner, ok := r.locks[lk]; ok && owner == run.GroupID {
-		delete(r.locks, lk)
-	}
-	run.HasSingleton = false
-	run.SingletonKey = [16]byte{}
+	r.mutateRunHeaderLocked(run, func() {
+		lk := singletonLockKey{ScopeL4: run.Scope.L4, KeyHash: run.SingletonKey}
+		if owner, ok := r.locks[lk]; ok && owner == run.GroupID {
+			delete(r.locks, lk)
+		}
+		run.HasSingleton = false
+		run.SingletonKey = [16]byte{}
+	})
 }
 
 func (r *runLifecycleStore) freeRunLocked(run *trackedRunEntry) {
+	if len(run.Items) > 0 {
+		r.clearRunItemsLocked(run)
+	}
+	r.digest.sub(runHeaderDigest(run))
 	if run.Finalizing {
 		run.Finalizing = false
 		r.finalizingCount.Add(-1)
 	}
-	r.releaseLockOnlyLocked(run)
+	if run.HasSingleton {
+		lk := singletonLockKey{ScopeL4: run.Scope.L4, KeyHash: run.SingletonKey}
+		if owner, ok := r.locks[lk]; ok && owner == run.GroupID {
+			delete(r.locks, lk)
+		}
+		run.HasSingleton = false
+		run.SingletonKey = [16]byte{}
+	}
 	delete(r.runs, run.GroupID)
 	delete(r.finalizeKeys, queue.FinalizeItemKey(run.GroupID))
 	if sm := r.byScopeL4[run.Scope.L4]; sm != nil {
@@ -619,6 +668,7 @@ func (r *runLifecycleStore) addItemLocked(run *trackedRunEntry, itemKey queue.It
 	}
 	run.Items[itemKey] = ptrHash
 	r.items[itemKey] = run.GroupID
+	r.digest.add(runItemDigest(run.GroupID, itemKey, ptrHash))
 	pm := r.byPtr[ptrHash]
 	if pm == nil {
 		pm = make(map[queue.ItemKey]struct{})
@@ -639,7 +689,9 @@ func (r *runLifecycleStore) relinkItemPtrLocked(run *trackedRunEntry, itemKey qu
 			delete(r.byPtr, oldPtrHash)
 		}
 	}
+	r.digest.sub(runItemDigest(run.GroupID, itemKey, oldPtrHash))
 	run.Items[itemKey] = newPtrHash
+	r.digest.add(runItemDigest(run.GroupID, itemKey, newPtrHash))
 	pm := r.byPtr[newPtrHash]
 	if pm == nil {
 		pm = make(map[queue.ItemKey]struct{})
@@ -653,6 +705,7 @@ func (r *runLifecycleStore) removeItemFromRunLocked(run *trackedRunEntry, itemKe
 	if !ok {
 		return
 	}
+	r.digest.sub(runItemDigest(run.GroupID, itemKey, ptrHash))
 	delete(run.Items, itemKey)
 	delete(r.items, itemKey)
 	if unlinkPtr {
@@ -667,6 +720,7 @@ func (r *runLifecycleStore) removeItemFromRunLocked(run *trackedRunEntry, itemKe
 
 func (r *runLifecycleStore) clearRunItemsLocked(run *trackedRunEntry) {
 	for itemKey, ptrHash := range run.Items {
+		r.digest.sub(runItemDigest(run.GroupID, itemKey, ptrHash))
 		delete(r.items, itemKey)
 		if pm := r.byPtr[ptrHash]; pm != nil {
 			delete(pm, itemKey)
@@ -682,9 +736,11 @@ func (r *runLifecycleStore) onRunReachedZeroLocked(run *trackedRunEntry, toFinal
 	r.releaseLockOnlyLocked(run)
 	if run.FinalizeOnEmpty {
 		if !run.Finalizing {
-			run.Finalizing = true
+			r.mutateRunHeaderLocked(run, func() {
+				run.Finalizing = true
+				run.SawEnqueueWhileFinalizing = false
+			})
 			r.finalizingCount.Add(1)
-			run.SawEnqueueWhileFinalizing = false
 			*toFinalize = append(*toFinalize, finalizeSpec{
 				GroupID: run.GroupID,
 				Scope:   run.Scope,
@@ -719,7 +775,9 @@ func (r *runLifecycleStore) OnConfirmFinalizeOnEmpty(
 		if run.FinalizeOnEmpty {
 			return
 		}
-		run.FinalizeOnEmpty = true
+		r.mutateRunHeaderLocked(run, func() {
+			run.FinalizeOnEmpty = true
+		})
 		if _, already := r.items[startItemKey]; !already {
 			r.addItemLocked(run, startItemKey, ptrHash)
 		}
@@ -783,15 +841,19 @@ func (r *runLifecycleStore) OnEnqueue(
 						return enqueueRunUndo{}
 					}
 				} else {
-					run.HasSingleton = true
-					run.SingletonKey = lk.KeyHash
+					r.mutateRunHeaderLocked(run, func() {
+						run.HasSingleton = true
+						run.SingletonKey = lk.KeyHash
+					})
 					r.locks[lk] = groupID
 					undo.acquiredLock = true
 				}
 			} else {
 				run := r.allocRunLocked(groupID, scope, false)
-				run.HasSingleton = true
-				run.SingletonKey = lk.KeyHash
+				r.mutateRunHeaderLocked(run, func() {
+					run.HasSingleton = true
+					run.SingletonKey = lk.KeyHash
+				})
 				r.locks[lk] = groupID
 				undo.createdRun = true
 				undo.acquiredLock = true
@@ -814,7 +876,9 @@ func (r *runLifecycleStore) OnEnqueue(
 	if r.addItemLocked(run, itemKey, ptrHash) {
 		undo.addedItem = true
 		if run.Finalizing {
-			run.SawEnqueueWhileFinalizing = true
+			r.mutateRunHeaderLocked(run, func() {
+				run.SawEnqueueWhileFinalizing = true
+			})
 		}
 	}
 	return undo
@@ -859,28 +923,32 @@ func (r *runLifecycleStore) OnFinalizeAcked(groupID [16]byte) (rearmed bool, reE
 		return false, nil
 	}
 	sawEnqueue := run.SawEnqueueWhileFinalizing
-	run.SawEnqueueWhileFinalizing = false
 	if len(run.Items) == 0 {
 		if sawEnqueue && run.FinalizeOnEmpty {
+			r.mutateRunHeaderLocked(run, func() {
+				run.SawEnqueueWhileFinalizing = false
+			})
 			spec := finalizeSpec{
 				GroupID: run.GroupID,
 				Scope:   run.Scope,
 			}
 			return false, &spec
 		}
-		run.Finalizing = false
-		r.finalizingCount.Add(-1)
 		r.freeRunLocked(run)
 		return false, nil
 	}
-	run.Finalizing = false
+	if !run.FinalizeOnEmpty && !run.HasSingleton {
+		r.clearRunItemsLocked(run)
+		r.freeRunLocked(run)
+		return false, nil
+	}
+	r.mutateRunHeaderLocked(run, func() {
+		run.SawEnqueueWhileFinalizing = false
+		run.Finalizing = false
+	})
 	r.finalizingCount.Add(-1)
 	if run.FinalizeOnEmpty {
 		return true, nil
-	}
-	if !run.HasSingleton {
-		r.clearRunItemsLocked(run)
-		r.freeRunLocked(run)
 	}
 	return false, nil
 }
@@ -996,7 +1064,11 @@ func (r *runLifecycleStore) RollbackEnqueue(undo enqueueRunUndo) {
 	}
 	if undo.addedItem {
 		r.removeItemFromRunLocked(run, undo.itemKey, true)
-		run.SawEnqueueWhileFinalizing = undo.prevSawWhileFin
+		if run.SawEnqueueWhileFinalizing != undo.prevSawWhileFin {
+			r.mutateRunHeaderLocked(run, func() {
+				run.SawEnqueueWhileFinalizing = undo.prevSawWhileFin
+			})
+		}
 	}
 	if undo.acquiredLock {
 		r.releaseLockOnlyLocked(run)
@@ -1047,6 +1119,7 @@ func (r *runLifecycleStore) Clear() {
 	clear(r.byScopeL4)
 	clear(r.locks)
 	clear(r.finalizeKeys)
+	r.digest = logicalDigest{}
 	r.finalizingCount.Store(0)
 }
 
@@ -1092,18 +1165,25 @@ func (r *runLifecycleStore) Restore(snaps []trackedRunSnapshot) {
 	clear(r.byScopeL4)
 	clear(r.locks)
 	clear(r.finalizeKeys)
+	r.digest = logicalDigest{}
 
 	var finCount int64
 	for _, s := range snaps {
 		run := r.allocRunLocked(s.GroupID, s.Scope, s.FinalizeOnEmpty)
-		run.Finalizing = s.Finalizing
+		if s.Finalizing || s.SawEnqueueWhileFinalizing || s.HasSingleton {
+			r.mutateRunHeaderLocked(run, func() {
+				run.Finalizing = s.Finalizing
+				run.SawEnqueueWhileFinalizing = s.SawEnqueueWhileFinalizing
+				if s.HasSingleton {
+					run.HasSingleton = true
+					run.SingletonKey = s.SingletonKey
+				}
+			})
+		}
 		if s.Finalizing {
 			finCount++
 		}
-		run.SawEnqueueWhileFinalizing = s.SawEnqueueWhileFinalizing
 		if s.HasSingleton {
-			run.HasSingleton = true
-			run.SingletonKey = s.SingletonKey
 			r.locks[singletonLockKey{ScopeL4: s.Scope.L4, KeyHash: s.SingletonKey}] = s.GroupID
 		}
 		for _, it := range s.Items {

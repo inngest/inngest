@@ -584,10 +584,10 @@ func TestEnqueueBatchRollbackBumpsColdMutateGen(t *testing.T) {
 				},
 			}
 
-			genBefore := part.coldMutateGen.Load()
+			genBefore := part.coldMutateGenFor(ptr)
 			applyErr := part.ApplyEnvelope(bctx, env)
 			require.ErrorIs(t, applyErr, context.Canceled)
-			genAfter := part.coldMutateGen.Load()
+			genAfter := part.coldMutateGenFor(ptr)
 
 			close(rollbackDone)
 

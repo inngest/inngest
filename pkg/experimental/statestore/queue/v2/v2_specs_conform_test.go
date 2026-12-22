@@ -702,7 +702,7 @@ func TestQueueV2PipelineOrderConform(t *testing.T) {
 		claimErr := make(chan error, 1)
 		claimResp := make(chan ClaimBatchResp, 1)
 
-		genBefore := pri.coldMutateGen.Load()
+		genBefore := pri.coldMutateGenFor(h.ptrs["p1"])
 		bctx := &batchFailOnNthErrCtx{
 			Context: ctx,
 			failOn:  2,
@@ -741,7 +741,7 @@ func TestQueueV2PipelineOrderConform(t *testing.T) {
 		// Execute real ApplyEnvelope -> rolls back child 0, bumps coldMutateGen, sets applyIncomplete.
 		applyErr := pri.ApplyEnvelope(bctx, batchEnv)
 		require.ErrorIs(t, applyErr, context.Canceled)
-		genAfter := pri.coldMutateGen.Load()
+		genAfter := pri.coldMutateGenFor(h.ptrs["p1"])
 		require.Greater(t, genAfter, genBefore, "OpEnqueueBatch rollback must bump coldMutateGen")
 
 		// Observe ApplyBatchFinishRollback BEFORE applyIncomplete latches the replica
@@ -1171,7 +1171,7 @@ func TestQueueV2ColdTombstoneGCConform(t *testing.T) {
 		h.clk.Advance(time.Duration(DefaultDirectColdLeadMS+20_000) * time.Millisecond)
 		qid2, hasQID2 := p.LookupQueueID(h.ptrs["p2"])
 		require.True(t, hasQID2)
-		readerGen := p.coldMutateGen.Load()
+		readerGen := p.coldMutateGenFor(h.ptrs["p2"])
 		dueItems, err := h.rep.cstore.ScanDueOrder(h.ctx, qid2, h.clk.NowMS(), 8)
 		require.NoError(t, err)
 		require.Len(t, dueItems, 1)
@@ -1203,7 +1203,7 @@ func TestQueueV2ColdTombstoneGCConform(t *testing.T) {
 		ckpt1, err := p.Checkpoint(h.ctx)
 		require.NoError(t, err)
 		require.Equal(t, uint64(ckpt1.CheckpointSeq), h.rep.cstore.AppliedCutSeq())
-		require.Greater(t, p.coldMutateGen.Load(), readerGen, "Checkpoint pruning must bump coldMutateGen")
+		require.Greater(t, p.coldMutateGenFor(h.ptrs["p2"]), readerGen, "Checkpoint pruning must bump coldMutateGen")
 		// RunMaintenanceGC sweeps any remaining canceled segments & ColdLog payloads.
 		h.clk.Advance(time.Second)
 		for range 2 {

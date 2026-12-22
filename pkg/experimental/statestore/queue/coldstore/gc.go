@@ -167,6 +167,12 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 
 	// Step 2: Recycle sealed segments with LiveCount == 0 and no pending/flushing/relocation refs,
 	// and sweep any orphan manifests for segments already deleted from coldlog.
+	//
+	// Note (C9): Step 2/3 rely on post-commit indexedAck manifest accounting and only probe
+	// LiveCount == 0 segments via proveDeadSegments; a synthetic/over-counted LiveCount > 0
+	// on an actually empty segment is intentionally deferred to reopen (recoverFromIndex
+	// recomputes exact manifests from 0x7B). If belt-and-suspenders online reclamation is
+	// ever wanted, sample 1 oldest sealed segment per Nth idle GC tick.
 	segs := s.coldlog.ListSegments()
 	allSegIDs := make(map[uint64]struct{}, len(segs))
 	sealedSizes := make(map[uint64]uint64, len(segs))

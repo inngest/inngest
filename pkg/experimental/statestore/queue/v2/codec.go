@@ -35,6 +35,7 @@ const (
 	OpCancelPointer
 	OpMutateItemByID
 	OpReleaseSingleton
+	OpReplicaDigest
 )
 
 const (
@@ -350,7 +351,7 @@ func estimateWALOpSize(op *WALOp) int {
 }
 
 func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
-	if op.Kind < OpEnqueue || op.Kind > OpReleaseSingleton {
+	if op.Kind < OpEnqueue || op.Kind > OpReplicaDigest {
 		return nil, fmt.Errorf("%w: unknown op kind %d", ErrCorruptOp, op.Kind)
 	}
 	start := len(dst)
@@ -512,7 +513,7 @@ func decodeWALOp(raw []byte, off int, depth int, validateOnly bool) (WALOp, int,
 		return WALOp{}, 0, fmt.Errorf("%w: truncated op header", ErrCorruptOp)
 	}
 	kind := OpKind(raw[off])
-	if kind < OpEnqueue || kind > OpReleaseSingleton {
+	if kind < OpEnqueue || kind > OpReplicaDigest {
 		return WALOp{}, 0, fmt.Errorf("%w: unknown op kind %d", ErrCorruptOp, kind)
 	}
 	bodyLenU := binary.BigEndian.Uint32(raw[off+1 : off+5])

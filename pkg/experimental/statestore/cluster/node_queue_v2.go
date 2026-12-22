@@ -61,6 +61,9 @@ const (
 	// pool byte cap shared across all mounted Queue v2 partitions (64 MiB).
 	DefaultQueueSpillPoolNodeMaxBytes int64 = 64 << 20
 	maxAutoQueueSpillPoolNodeBytes    int64 = 256 << 20
+	// queueV2ReplicaDigestIntervalMS is the minimum per-partition interval (10s)
+	// between periodic OpReplicaDigest emissions on active primary partitions.
+	queueV2ReplicaDigestIntervalMS int64 = 10_000
 )
 
 // ValidateQueueV2Config validates all Queue v2 configuration fields on NodeConfig.
@@ -756,7 +759,7 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 		return
 	}
 	if ms.replica == nil || ms.replica.Mode() != ModePrimary || !ms.replica.IsOpen() || qg.IsFenced() || ms.replica.CheckPrimaryWrite() != nil {
-		if ms.replica != nil && ms.replica.Mode() == ModePrimary && qg.HasLeaderWork() {
+		if ms.replica != nil && ms.replica.Mode() == ModePrimary && (qg.HasLeaderWork() || qg.HasPendingReplicaDigest()) {
 			n.queueLeaderDirty.MarkDirty(ms.shardID)
 		}
 		return
@@ -769,7 +772,9 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 		qg.OnBecamePrimary()
 	}
 
+	nowMS := n.clock.NowMS()
 	hadErr := false
+	hasPendingDigest := false
 	for _, p := range qg.sortedPartitionsSnapshot() {
 		if shardCtx.Err() != nil || qg.IsFenced() {
 			break
@@ -787,8 +792,39 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 				"err", err,
 			)
 		}
+		if shardCtx.Err() == nil && !qg.IsFenced() && p.qv2 != nil {
+			appliedSeq := p.qv2.AppliedSeq()
+			digestSeq := p.qv2.DigestSeq()
+			baselineSeq := max(partition.PartitionSeq(p.lastEmittedDigestAppliedSeq.Load()), partition.PartitionSeq(digestSeq))
+			// Skip idle partitions once a baseline digest is established and all
+			// non-digest mutations have been verified so idle ticks emit 0 WAL ops.
+			needDigest := appliedSeq > 0 && (digestSeq == 0 || appliedSeq > baselineSeq || p.qv2.HasUnverifiedDigestWork())
+			if needDigest {
+				lastEmitMS := p.lastDigestEmitMS.Load()
+				if lastEmitMS == 0 || nowMS-lastEmitMS >= queueV2ReplicaDigestIntervalMS {
+					if err := qg.EmitReplicaDigest(shardCtx, p.partID, ep); err != nil {
+						if !isIgnorableQueueLoopErr(err) && !isPartitionUnavailableErr(err) {
+							hadErr = true
+							n.log().Warn("cluster: queue v2 EmitReplicaDigest failed",
+								"node_id", n.cfg.NodeID,
+								"shard_id", ms.shardID,
+								"partition_id", p.partID,
+								"err", err,
+							)
+						}
+					} else {
+						p.lastDigestEmitMS.Store(nowMS)
+						p.lastEmittedDigestAppliedSeq.Store(uint64(max(p.qv2.AppliedSeq(), p.qv2.StagedSeq())))
+						if p.qv2.HasUnverifiedDigestWork() {
+							hasPendingDigest = true
+						}
+					}
+				} else {
+					hasPendingDigest = true
+				}
+			}
+		}
 	}
-	nowMS := n.clock.NowMS()
 	if shardCtx.Err() == nil && !qg.IsFenced() {
 		if _, err := qg.PromoteDueColdPointers(shardCtx, nowMS); err != nil && !isIgnorableQueueLoopErr(err) {
 			hadErr = true
@@ -803,7 +839,7 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 		hub.ReleaseExpiredDeferralsContext(shardCtx, nowMS)
 	}
 	qg.PruneClaimReplays(nowMS)
-	if qg.UnhealthyError() == nil && (hadErr || shardCtx.Err() != nil || qg.HasLeaderWork()) {
+	if qg.UnhealthyError() == nil && (hadErr || shardCtx.Err() != nil || qg.HasLeaderWork() || hasPendingDigest) {
 		n.queueLeaderDirty.MarkDirty(ms.shardID)
 	}
 }

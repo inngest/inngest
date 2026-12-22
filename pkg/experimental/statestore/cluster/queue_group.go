@@ -313,6 +313,11 @@ type queueGroupPartition struct {
 
 	retired  atomic.Bool
 	stateGen atomic.Uint64
+
+	// Periodic runtime replica digest emission state (lock-free atomics for
+	// O(1) idle checks in runQueueGroupLeaderTick).
+	lastDigestEmitMS            atomic.Int64
+	lastEmittedDigestAppliedSeq atomic.Uint64
 }
 
 func (p *queueGroupPartition) beginWrite(reqEpoch partition.OwnershipEpoch) error {
@@ -1571,6 +1576,37 @@ func (g *QueueGroup) HasLeaderWork() bool {
 	return false
 }
 
+// HasPendingReplicaDigest reports whether any active primary partition in this
+// group still needs a baseline or verification OpReplicaDigest emission.
+// Uses strictly lock-free atomics on each Partition so it never acquires
+// QueueCommit under QueueGroupMu.
+func (g *QueueGroup) HasPendingReplicaDigest() bool {
+	if g == nil || g.rt == nil || g.rt.Closed() || g.rt.UnhealthyError() != nil {
+		return false
+	}
+	g.mu.RLock()
+	for _, p := range g.partitions {
+		if p.retired.Load() || p.qv2 == nil {
+			continue
+		}
+		if _, active := p.activePrimaryEpoch(); !active {
+			continue
+		}
+		lastNon := partition.PartitionSeq(p.qv2.LastNonDigestSeq())
+		if lastNon == 0 {
+			continue
+		}
+		digestSeq := p.qv2.DigestSeq()
+		baselineSeq := max(partition.PartitionSeq(p.lastEmittedDigestAppliedSeq.Load()), partition.PartitionSeq(digestSeq))
+		if digestSeq == 0 || lastNon > baselineSeq || p.qv2.HasUnverifiedDigestWork() {
+			g.mu.RUnlock()
+			return true
+		}
+	}
+	g.mu.RUnlock()
+	return false
+}
+
 // HasMaintenanceWork reports whether this group has unsealed coldlog segments,
 // pending SST flushes, reclaimable/relocatable sealed coldlog garbage, or
 // expired migration sessions awaiting the 1s queue maintenance pass.
@@ -1722,6 +1758,8 @@ type QueueGroupV2Metrics struct {
 	ColdTransferReadBytesTotal   uint64
 	ArenaLiveBytes               int64
 	ColdSegmentMissingTotal      uint64
+	ReplicaDigestChecksTotal     uint64
+	ReplicaDigestMismatchesTotal uint64
 	ReadyHubOverflowed           bool
 	ReadyHubRotateProbesTotal    uint64
 }
@@ -1730,14 +1768,16 @@ type QueueGroupV2Metrics struct {
 // metrics scrapers can compute deltas per PartitionID without spiking when a
 // partition moves out of a QueueGroup.
 type QueueGroupV2PartitionCounters struct {
-	ColdLogRecycledTotal     uint64
-	ColdLogRelocatedTotal    uint64
-	SSTIngestsTotal          uint64
-	SSTWriteStallsTotal      uint64
-	FollowerColdPayloadReads uint64
-	FollowerExactIndexProbes uint64
-	ColdSegmentMissingTotal  uint64
-	ColdCountMismatchesTotal uint64
+	ColdLogRecycledTotal         uint64
+	ColdLogRelocatedTotal        uint64
+	SSTIngestsTotal              uint64
+	SSTWriteStallsTotal          uint64
+	FollowerColdPayloadReads     uint64
+	FollowerExactIndexProbes     uint64
+	ColdSegmentMissingTotal      uint64
+	ColdCountMismatchesTotal     uint64
+	ReplicaDigestChecksTotal     uint64
+	ReplicaDigestMismatchesTotal uint64
 }
 
 // SetRotateProbeTrigger installs an async callback invoked when ReadyHub is
@@ -1896,6 +1936,8 @@ func (g *QueueGroup) V2MetricsSnapshot() QueueGroupV2Metrics {
 			out.FollowerColdPayloadReads += p.qv2.FollowerColdPayloadReads()
 			out.FollowerExactIndexProbes += p.qv2.FollowerExactIndexProbes()
 			out.ColdSegmentMissingTotal += p.qv2.ColdSegmentMissingCount()
+			out.ReplicaDigestChecksTotal += p.qv2.DigestChecks()
+			out.ReplicaDigestMismatchesTotal += p.qv2.DigestMismatches()
 			if ar := p.qv2.Arena(); ar != nil {
 				out.ArenaLiveBytes += ar.Stats().LiveBytes
 			}
@@ -1930,6 +1972,8 @@ func (g *QueueGroup) V2PartitionCountersSnapshot() map[partition.PartitionID]Que
 			c.FollowerColdPayloadReads = p.qv2.FollowerColdPayloadReads()
 			c.FollowerExactIndexProbes = p.qv2.FollowerExactIndexProbes()
 			c.ColdSegmentMissingTotal = p.qv2.ColdSegmentMissingCount()
+			c.ReplicaDigestChecksTotal = p.qv2.DigestChecks()
+			c.ReplicaDigestMismatchesTotal = p.qv2.DigestMismatches()
 		}
 		out[p.partID] = c
 	}
@@ -5135,11 +5179,10 @@ func (g *QueueGroup) flushPendingForClaimRetry(ctx context.Context, partID parti
 		return nil
 	}
 	var needLSN uint64
-	if part := g.partition(partID); part != nil {
-		needLSN = min(part.pendingPointer(ptr, applied).latest, committed)
-	}
-	if needLSN <= applied && g.needsFlushForPartition(partID) {
+	if g.needsFlushForPartition(partID) {
 		needLSN = committed
+	} else if part := g.partition(partID); part != nil {
+		needLSN = min(part.pendingPointer(ptr, applied).latest, committed)
 	}
 	if needLSN > applied {
 		return g.FlushPendingUpToContext(ctx, needLSN)
@@ -5319,6 +5362,53 @@ func (g *QueueGroup) Scavenge(ctx context.Context, partID partition.PartitionID,
 		return stqueue.ScavengeResp{}, err
 	}
 	return part.qv2.Scavenge(ctx, req)
+}
+
+// EmitReplicaDigest stages one replicated OpReplicaDigest record on partID
+// (primary-only) carrying the previously captured enumerable logical digest.
+func (g *QueueGroup) EmitReplicaDigest(ctx context.Context, partID partition.PartitionID, epoch partition.OwnershipEpoch) error {
+	part, err := g.preparePrimaryWrite(ctx, partID, epoch)
+	if err != nil {
+		return err
+	}
+	defer part.endWrite()
+
+	if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
+		return err
+	}
+	return part.qv2.EmitReplicaDigest(ctx)
+}
+
+// SnapshotLogicalState captures a non-destructive, tier-independent canonical
+// snapshot of partID's complete logical state on this replica (primary or
+// follower) for cross-replica parity verification.
+func (g *QueueGroup) SnapshotLogicalState(ctx context.Context, partID partition.PartitionID, opts queuev2.LogicalSnapshotOpts) (queuev2.LogicalStateSnapshot, error) {
+	if g == nil || g.rt == nil || g.rt.Closed() {
+		return queuev2.LogicalStateSnapshot{}, engine.ErrEngineClosed
+	}
+	part := g.partition(partID)
+	if part == nil || part.retired.Load() || part.qv2 == nil {
+		return queuev2.LogicalStateSnapshot{}, ErrPartNotFound
+	}
+	if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
+		return queuev2.LogicalStateSnapshot{}, err
+	}
+	var snap queuev2.LogicalStateSnapshot
+	err := g.rt.WithEngine(func(_ shard.Engine) error {
+		g.snapImportMu.RLock()
+		defer g.snapImportMu.RUnlock()
+		part := g.partition(partID)
+		if part == nil || part.retired.Load() || part.qv2 == nil {
+			return ErrPartNotFound
+		}
+		var serr error
+		snap, serr = part.qv2.SnapshotLogicalState(ctx, opts)
+		return serr
+	})
+	if err != nil {
+		return queuev2.LogicalStateSnapshot{}, mapQueueGroupErr(err)
+	}
+	return snap, nil
 }
 
 // SetScopePriority sets a replicated priority for a scope or pointer on partID.
