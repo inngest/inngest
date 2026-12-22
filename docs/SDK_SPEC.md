@@ -89,7 +89,7 @@ This document presents the Open Source SDK Specification for Inngest, outlining 
 
 The goal of this document is to provide a standard set of rules and guidance that can be used to create SDKs that interact with an Inngest Server and form discussions around changes when introducing new features or experiences that apply to all implementations.
 
-An Inngest SDK is expected to satisfy the rules outlined here in order to function correctly, but this document makes no rules for the specific APIs exposed to developers when writing code to satsify these rules. Creative use of the Inngest primitives made available here is encouraged, so long as the functional expectations are met.
+An Inngest SDK is expected to satisfy the rules outlined here in order to function correctly, but this document makes no rules for the specific APIs exposed to developers when writing code to satisfy these rules. Creative use of the Inngest primitives made available here is encouraged, so long as the functional expectations are met.
 
 ## 1.1. Taxonomy
 
