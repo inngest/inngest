@@ -1866,6 +1866,7 @@ func (n *Node) flushShardAndStorageMetrics(
 		degraded                 bool
 		underReplicated          [shardKindCount]int64
 		singleCopy               [shardKindCount]int64
+		keptData                 [shardKindCount]int64
 		primariesNotOpen         [shardKindCount]int64
 		applyStalled             [shardKindCount]int64
 		lagLSNMax                [shardKindCount]int64
@@ -1978,6 +1979,9 @@ func (n *Node) flushShardAndStorageMetrics(
 					diskFull:   df,
 					walPending: wp,
 				})
+				if open && rt.KeptData() != nil {
+					keptData[shardKindIndex(ms.kind)]++
+				}
 			}
 			if open && ms.replica != nil {
 				if stats := ms.replica.CatchupPacingStats(); stats.Active {
@@ -2259,6 +2263,7 @@ func (n *Node) flushShardAndStorageMetrics(
 		tags := map[string]any{"shard_kind": shardKindNames[k]}
 		gauge(metrics.GaugeStatestoreShardsUnderReplicated, underReplicated[k], tags)
 		gauge(metrics.GaugeStatestoreShardsSingleCopy, singleCopy[k], tags)
+		gauge(metrics.GaugeStatestoreShardsKeptData, keptData[k], tags)
 		gauge(metrics.GaugeStatestorePrimariesNotOpen, primariesNotOpen[k], tags)
 		gauge(metrics.GaugeStatestoreShardsApplyStalled, applyStalled[k], tags)
 		gauge(metrics.GaugeStatestoreReplicationLagLSNMax, lagLSNMax[k], tags)

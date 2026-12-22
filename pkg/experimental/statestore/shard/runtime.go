@@ -387,6 +387,7 @@ type Runtime struct {
 	fenced               atomic.Bool
 	replicaOnly          atomic.Bool
 	needsCatchup         atomic.Bool
+	kept                 atomic.Pointer[KeptData]
 	walRegistered        atomic.Bool
 	installing           atomic.Bool
 	wiping               atomic.Bool

@@ -98,6 +98,7 @@ type engineConfig struct {
 	dataDir                 string
 	walDir                  string
 	coldFS                  sys.FileStore
+	keepFS                  sys.FileStore
 	coldOpts                []cold.Option
 	defragMaxBytesPerSec    int64
 	defragMaxBytesPerSecSet bool
@@ -278,6 +279,16 @@ func WithColdStore(fs sys.FileStore, opts ...cold.Option) Option {
 	return func(c *engineConfig) {
 		c.coldFS = fs
 		c.coldOpts = append(c.coldOpts, opts...)
+	}
+}
+
+// WithKeepFS configures the buffered FileStore used for kept.json,
+// wipe.started, and private WAL copies when recovery preserves local data.
+// Keeping this separate from coldFS avoids unaligned WAL I/O against
+// O_DIRECT / aligned-I/O cold stores. Defaults to coldFS when unset.
+func WithKeepFS(fs sys.FileStore) Option {
+	return func(c *engineConfig) {
+		c.keepFS = fs
 	}
 }
 
@@ -469,6 +480,7 @@ type Engine struct {
 	shardID                   uint32
 	walFS                     sys.FileStore
 	coldFS                    sys.FileStore
+	keepFS                    sys.FileStore
 	cold                      *cold.Store
 	keyTTL                    time.Duration
 	flushAgeSec               uint32
@@ -838,6 +850,11 @@ func New(opts ...Option) (*Engine, error) {
 		return nil, err
 	}
 
+	keepFS := cfg.keepFS
+	if keepFS == nil {
+		keepFS = coldFS
+	}
+
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	e := &Engine{
 		clock:                     cfg.clock,
@@ -854,6 +871,7 @@ func New(opts ...Option) (*Engine, error) {
 		shardID:                   cfg.shardID,
 		walFS:                     walFS,
 		coldFS:                    coldFS,
+		keepFS:                    keepFS,
 		cold:                      coldStore,
 		defragKick:                defragKick,
 		keyTTL:                    cfg.keyTTL,

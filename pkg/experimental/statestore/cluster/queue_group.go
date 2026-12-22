@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1286,6 +1287,7 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		Logger:                    cfg.Logger,
 		DirtySet:                  cfg.DirtySet,
 		StartFenced:               cfg.StartFenced,
+		AllowZeroInitialTerm:      true,
 		CommitTracking:            cfg.CommitTracking,
 		LocalCommitPolicy:         localCommit,
 		OnStagingPressure:         pressureFn,
@@ -4053,6 +4055,11 @@ func (g *QueueGroup) hideAndResetGroupInDB(ctx context.Context) error {
 		}
 	}
 
+	g.resetGroupMemory()
+	return nil
+}
+
+func (g *QueueGroup) resetGroupMemory() {
 	g.mu.Lock()
 	clear(g.reclaimedBelow)
 	clear(g.cpActivatedEpochs)
@@ -4069,7 +4076,6 @@ func (g *QueueGroup) hideAndResetGroupInDB(ctx context.Context) error {
 	g.applyQMu.Unlock()
 	g.appliedGroupLSN.Store(0)
 	g.committedLSN.Store(0)
-	return nil
 }
 
 func (g *QueueGroup) setDBGroupAppliedLSN(lsn uint64) error {
@@ -6093,6 +6099,7 @@ var (
 	_ shard.SnapshotInstallVerifier = (*queueGroupEngine)(nil)
 	_ shard.SnapshotCutVerifier     = (*queueGroupEngine)(nil)
 	_ shard.SnapshotInstallAborter  = (*queueGroupEngine)(nil)
+	_ shard.LocalDataKeeper         = (*queueGroupEngine)(nil)
 )
 
 func (e *queueGroupEngine) Staging() shard.Staging { return e.group.staging }
@@ -6181,6 +6188,49 @@ func (e *queueGroupEngine) WipeLocal() error {
 		e.group.prepareInstallStaging()
 	}
 	return nil
+}
+
+func (e *queueGroupEngine) KeepFS() sys.FileStore { return e.group.metaFS }
+
+func (e *queueGroupEngine) KeepLocal() error {
+	e.group.closeAllMigrationSessions()
+	e.group.closeAllPartitions()
+	e.group.resetGroupMemory()
+	return nil
+}
+
+// KeptSummary reads group and partition checkpoint LSNs strictly read-only
+// without opening partitions or mutating files on disk.
+func (e *queueGroupEngine) KeptSummary() (uint64, map[string]uint64) {
+	g := e.group
+	var (
+		ckpt    uint64
+		entries []pebblepool.PartitionEntry
+	)
+	if g.pebbleDB != nil {
+		if gm, ok, err := g.pebbleDB.ReadGroupMeta(g.groupID); err == nil && ok {
+			ckpt = gm.AppliedGroupLSN
+		}
+		entries, _ = g.pebbleDB.ListPartitions(g.groupID)
+	} else if g.memDB != nil {
+		if gm, ok, err := g.memDB.ReadGroupMeta(g.groupID); err == nil && ok {
+			ckpt = gm.AppliedGroupLSN
+		}
+		entries, _ = g.memDB.ListPartitions(g.groupID)
+	}
+	lsns := make(map[string]uint64, len(entries))
+	for _, ent := range entries {
+		lsns[strconv.FormatUint(uint64(ent.PartitionID), 10)] = ent.Meta.AppliedGroupLSN
+	}
+	for _, p := range g.sortedPartitionsSnapshot() {
+		p.mu.RLock()
+		k := strconv.FormatUint(uint64(p.partID), 10)
+		if p.ckptGroupLSN > lsns[k] {
+			lsns[k] = p.ckptGroupLSN
+		}
+		p.mu.RUnlock()
+	}
+	return ckpt, lsns
 }
 
 func (e *queueGroupEngine) OnInstallRollback() {

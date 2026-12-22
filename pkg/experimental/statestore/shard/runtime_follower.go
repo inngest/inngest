@@ -1253,16 +1253,19 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 		}
 		// Never forget the shard if writing the install marker failed or was
 		// indeterminate: WAL segments must remain pinned until a marker is durable.
-		if markerErr == nil && r.walRegistered.Swap(false) {
-			r.advancePersistedLSN(r.PersistedCommittedLSN())
-			r.advanceReplayStartLSN(r.ReplayStartLSN())
-			r.reclaimFloor.Store(0)
-			if r.walCoord != nil {
-				r.walCoord.ForgetShard(r.shardID)
-			} else if r.wal != nil {
-				_ = r.wal.ForgetShard(r.shardID)
+		if markerErr == nil && r.walRegistered.Load() {
+			r.keepBeforeReleaseLocked(detail)
+			if r.walRegistered.Swap(false) {
+				r.advancePersistedLSN(r.PersistedCommittedLSN())
+				r.advanceReplayStartLSN(r.ReplayStartLSN())
+				r.reclaimFloor.Store(0)
+				if r.walCoord != nil {
+					r.walCoord.ForgetShard(r.shardID)
+				} else if r.wal != nil {
+					_ = r.wal.ForgetShard(r.shardID)
+				}
+				r.assertLSNOrder()
 			}
-			r.assertLSNOrder()
 		}
 		if markerErr != nil {
 			return fmt.Errorf("%w (%s): %w", ErrNeedsCatchup, detail, markerErr)

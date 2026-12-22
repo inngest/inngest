@@ -67,12 +67,17 @@ var (
 
 // IdemStoreConfig configures an IdemStore backing one ShardKindIdem shard.
 type IdemStoreConfig struct {
-	ShardID        uint32
-	Clock          sys.Clock
-	WALCoord       *wal.NodeWALCoordinator
-	WAL            *wal.WAL
-	DirtySet       *shard.DirtySet
-	SnapFS         sys.FileStore
+	ShardID  uint32
+	Clock    sys.Clock
+	WALCoord *wal.NodeWALCoordinator
+	WAL      *wal.WAL
+	DirtySet *shard.DirtySet
+	SnapFS   sys.FileStore
+	// KeepFS stores wipe.started, kept.json, and the private WAL copy of a
+	// shard that needs a snapshot. Defaults to SnapFS when PebbleDir is empty;
+	// Pebble replaces its directory during install, so Pebble shards must use
+	// a separate KeepFS directory.
+	KeepFS         sys.FileStore
 	DefaultTTL     time.Duration
 	CommitTracking bool
 	StartFenced    bool
@@ -358,6 +363,7 @@ type IdemStore struct {
 	logger     *slog.Logger
 	wal        *wal.WAL
 	snapFS     sys.FileStore
+	keepFS     sys.FileStore
 	defaultTTL time.Duration
 
 	stripes       [idemStripeCount]idemStripe
@@ -477,7 +483,11 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 		logger:     cfg.Logger,
 		wal:        w,
 		snapFS:     cfg.SnapFS,
+		keepFS:     cfg.KeepFS,
 		defaultTTL: cfg.DefaultTTL,
+	}
+	if s.keepFS == nil && cfg.PebbleDir == "" {
+		s.keepFS = cfg.SnapFS
 	}
 	for i := range s.stripes {
 		s.stripes[i].entries = make(map[idemMapKey]idemEntry)

@@ -37,6 +37,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/topk"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -4314,6 +4315,19 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		}
 		if coldFS != nil {
 			opts = append(opts, engine.WithColdStore(coldFS, cold.WithSyncIO(true)))
+			var runKeepFS sys.FileStore
+			if n.cfg.DataDir != "" {
+				runKeepDir := filepath.Join(n.cfg.DataDir, fmt.Sprintf("run-%d.keep", sr.ShardID))
+				if runKeepFS, err = sys.NewOSFileStore(runKeepDir); err != nil {
+					return nil, fmt.Errorf("cluster: open run keep dir for shard %d: %w", sr.ShardID, err)
+				}
+				if err := syncOSDir(n.cfg.DataDir); err != nil {
+					return nil, fmt.Errorf("cluster: sync data dir for run keep shard %d: %w", sr.ShardID, err)
+				}
+			} else {
+				runKeepFS = sim.NewSimFS(sim.NewRand(uint64(sr.ShardID) + 1))
+			}
+			opts = append(opts, engine.WithKeepFS(runKeepFS))
 		}
 
 		eng, err := engine.New(opts...)
@@ -4346,8 +4360,12 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		if n.usesPebbleIdem() {
 			if n.cfg.DataDir != "" {
 				idemCfg.PebbleDir = filepath.Join(n.cfg.DataDir, fmt.Sprintf("shard-%d", sr.ShardID), "idem")
+				if idemCfg.KeepFS, err = sys.NewOSFileStore(idemCfg.PebbleDir + ".keep"); err != nil {
+					return nil, fmt.Errorf("cluster: open idem keep dir for shard %d: %w", sr.ShardID, err)
+				}
 			} else {
 				idemCfg.PebbleDir = fmt.Sprintf("shard-%d/idem", sr.ShardID)
+				idemCfg.KeepFS = sim.NewSimFS(sim.NewRand(uint64(sr.ShardID) + 1))
 			}
 			idemCfg.PebbleSharedCache = n.getOrCreateIdemCache()
 			idemCfg.PebbleCompactions = n.pebbleCompactions
@@ -4448,6 +4466,11 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	ms.catchupWG.Wait()
 
 	ms.replica.Stop()
+	if rt := ms.replica.storeRuntime(); rt != nil && rt.KeptData() != nil {
+		// These files can be the only surviving copy after all replicas failed;
+		// the shared WAL already forgot the shard when its records were copied.
+		forgetWAL = false
+	}
 	snap := ms.snapshotStore()
 	if forgetWAL && snap != nil {
 		// On an error the files stay as they are and the shard is not
@@ -7373,6 +7396,9 @@ func (n *Node) executeForceElect(ctx context.Context, shardID uint32, candidateN
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := n.requireCoordinatorLeader(); err != nil {
+			return err
+		}
 		tbl := n.coord.Table()
 		if tbl == nil {
 			return ErrShardNotFound
@@ -7380,6 +7406,28 @@ func (n *Node) executeForceElect(ctx context.Context, shardID uint32, candidateN
 		shard, ok := tbl.Shard(shardID)
 		if !ok {
 			return fmt.Errorf("%w: shard %d", ErrShardNotFound, shardID)
+		}
+		reports := n.coord.LatestReports()
+		cand := reports[candidateNodeID].Report.Shards[shardID]
+		if cand.KeptData {
+			return fmt.Errorf("%w: replica %s of shard %d keeps local data with an install marker and cannot be elected primary directly (see RB-13)",
+				ErrInvalidCommand, candidateNodeID, shardID)
+		}
+		if cand.DurableLSN == 0 {
+			// Other replicas install from the new primary, so electing an empty
+			// candidate would cause them to wipe the files they keep.
+			for _, id := range shard.Replicas {
+				if id == candidateNodeID {
+					continue
+				}
+				if row, exists := tbl.Node(id); exists && row.Removed {
+					continue
+				}
+				if reports[id].Report.Shards[shardID].KeptData {
+					return fmt.Errorf("%w: replica %s of shard %d has no data, and replica %s keeps data that this election would delete",
+						ErrInvalidCommand, candidateNodeID, shardID, id)
+				}
+			}
 		}
 		candBoot := tbl.Nodes[candidateNodeID].BootID
 		_, err := n.coord.Propose(ctx, Command{

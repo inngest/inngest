@@ -658,6 +658,10 @@ func GaugeStatestoreShardsSingleCopy(ctx context.Context, val int64, opts GaugeO
 	statestoreGauge(ctx, val, "shards_single_copy", "Shards led by this node whose in-sync replica set has only the primary while target RF is above 1, tagged by shard_kind", "", opts)
 }
 
+func GaugeStatestoreShardsKeptData(ctx context.Context, val int64, opts GaugeOpt) {
+	statestoreGauge(ctx, val, "shards_kept_data", "Mounted shard replicas that need a snapshot and keep their local data until one arrives, tagged by shard_kind", "", opts)
+}
+
 func GaugeStatestorePrimariesNotOpen(ctx context.Context, val int64, opts GaugeOpt) {
 	statestoreGauge(ctx, val, "primaries_not_open", "Shards whose primary in the routing table is this node and whose replica is not open, tagged by shard_kind", "", opts)
 }

@@ -348,6 +348,7 @@ func TestDebugReportsFreshExpiredAndShardTelemetry(t *testing.T) {
 				Open:               true,
 				TermBarrierDurable: false,
 				NeedsCatchup:       true,
+				KeptData:           true,
 				LocalApplyP99US:    320,
 				DiskReadP99US:      150,
 				QueueDepth:         4,
@@ -418,6 +419,7 @@ func TestDebugReportsFreshExpiredAndShardTelemetry(t *testing.T) {
 	require.True(t, n1.Shards[0].Open)
 	require.True(t, n1.Shards[0].TermBarrierDurable)
 	require.False(t, n1.Shards[0].NeedsCatchup)
+	require.False(t, n1.Shards[0].KeptData)
 	require.Equal(t, uint64(100), n1.Shards[0].DurableLSN)
 	require.Equal(t, uint64(99), n1.Shards[0].AppliedLSN)
 	require.Equal(t, uint64(98), n1.Shards[0].CommittedLSN)
@@ -427,6 +429,7 @@ func TestDebugReportsFreshExpiredAndShardTelemetry(t *testing.T) {
 	require.Equal(t, uint32(5), n1.Shards[1].ShardID)
 	require.Equal(t, "follower", n1.Shards[1].Role)
 	require.True(t, n1.Shards[1].NeedsCatchup)
+	require.True(t, n1.Shards[1].KeptData)
 	require.Equal(t, uint64(320), n1.Shards[1].LocalApplyP99US)
 
 	// Mutating the returned map must not affect internal lease state.
@@ -453,6 +456,8 @@ func TestDebugReportsFreshExpiredAndShardTelemetry(t *testing.T) {
 
 	// JSON round-trip check.
 	raw, err := json.Marshal(rep)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"kept_data":true`)
 	require.NoError(t, err)
 	var decoded ReportsDebug
 	require.NoError(t, json.Unmarshal(raw, &decoded))

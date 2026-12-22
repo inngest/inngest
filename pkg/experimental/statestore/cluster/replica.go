@@ -4937,6 +4937,9 @@ func (r *Replica) BuildReport() ShardReport {
 	base.PrefixHash = prefixHash
 	base.Open = r.IsOpen()
 	base.NeedsCatchup = needsCatchup
+	if rt := r.storeRuntime(); rt != nil {
+		base.KeptData = rt.KeptData() != nil
+	}
 	base.LocalApplyP99US = localApplyP99US
 	base.DiskReadP99US = diskReadP99US
 	base.QueueDepth = queueDepth

@@ -15,6 +15,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
 )
@@ -194,6 +195,7 @@ var (
 	_ shard.MaxPersistedLSNProvider = (*runShardAdapter)(nil)
 	_ shard.BackgroundErrorChecker  = (*runShardAdapter)(nil)
 	_ shard.InstallMarkerStore      = (*runMarkerShardAdapter)(nil)
+	_ shard.LocalDataKeeper         = (*runMarkerShardAdapter)(nil)
 )
 
 func newRunShardAdapter(eng *Engine) *runShardAdapter {
@@ -828,6 +830,46 @@ func (a *runMarkerShardAdapter) WriteInstallMarker() error {
 
 func (a *runMarkerShardAdapter) RemoveInstallMarker() error {
 	return installmarker.Remove(a.eng.coldFS)
+}
+
+func (a *runMarkerShardAdapter) KeepFS() sys.FileStore { return a.eng.keepFS }
+
+// KeepLocal leaves the cold store open, because only a flush, a delete or a
+// catchup writes to it and all three stop until the snapshot starts.
+func (a *runMarkerShardAdapter) KeepLocal() error {
+	e := a.eng
+	e.lifecycleMu.LockAll()
+	defer e.lifecycleMu.UnlockAll()
+	if e.closed.Load() {
+		return ErrEngineClosed
+	}
+	e.releaseAllSnapshotPins()
+	e.coldMaxFlushedLSN.Store(0)
+	e.coldFlushIntentLSN.Store(0)
+	a.resetRunCheckpointCache()
+	return e.resetInMemoryStateAllLocked()
+}
+
+// KeptSummary inspects the durable checkpoint LSN read-only without mutating
+// any cold files or running recovery.
+func (a *runMarkerShardAdapter) KeptSummary() (uint64, map[string]uint64) {
+	e := a.eng
+	if ckpt, err := readRunCheckpoint(e.coldFS); err == nil && ckpt.ShardID == e.shardID {
+		return ckpt.CoveredLSN, nil
+	}
+	a.ckptMu.Lock()
+	lsn := a.lastPersistedCkptLSN
+	if a.recoveredCoveredLSN > lsn {
+		lsn = a.recoveredCoveredLSN
+	}
+	a.ckptMu.Unlock()
+	if flsn := e.coldMaxFlushedLSN.Load(); flsn > lsn {
+		lsn = flsn
+	}
+	if lsn == 0 && a.hasWALInit && a.walCkptInit > 1 {
+		lsn = a.walCkptInit - 1
+	}
+	return lsn, nil
 }
 
 // runReplicationHookAdapter adapts Engine's ReplicationHook and MutationObserver

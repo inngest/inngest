@@ -222,8 +222,8 @@ func TestRunEngineReplicationMutants(t *testing.T) {
 		{
 			Name:       "BugRecoverRemovesInstallMarker",
 			File:       "../../shard/runtime_recover.go",
-			Anchor:     "\t\t\tif err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, false); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n",
-			Replace:    "\t\t\tif err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, false); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\t_ = markerStore.RemoveInstallMarker()\n",
+			Anchor:     "\t\t\tif err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, false, 0, \"install marker\"); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n",
+			Replace:    "\t\t\tif err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, false, 0, \"install marker\"); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\t_ = markerStore.RemoveInstallMarker()\n",
 			TargetTest: "^TestInstallMarkerSurvivesSecondCrash$",
 			BugCfg:     "RunPipeline_BugDoubleCrashClearsMarker.cfg",
 		},
@@ -356,8 +356,8 @@ func TestRunEngineReplicationMutants(t *testing.T) {
 					Replace: "",
 				},
 				{
-					Anchor:  "\tif err := r.engine.WipeLocal(); err != nil {\n\t\treturn fmt.Errorf(\"statestore/shard: wipe local state during recovery: %w\", err)\n\t}\n",
-					Replace: "\tif err := r.engine.WipeLocal(); err != nil {\n\t\treturn fmt.Errorf(\"statestore/shard: wipe local state during recovery: %w\", err)\n\t}\n\tif writeMarker && hasMarkerStore {\n\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\tr.log().Warn(\"shard: write install marker failed entering catchup\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\treturn err\n\t\t}\n\t}\n",
+					Anchor:  "\t\tif err := r.engine.WipeLocal(); err != nil {\n\t\t\treturn fmt.Errorf(\"statestore/shard: wipe local state during recovery: %w\", err)\n\t\t}\n",
+					Replace: "\t\tif err := r.engine.WipeLocal(); err != nil {\n\t\t\treturn fmt.Errorf(\"statestore/shard: wipe local state during recovery: %w\", err)\n\t\t}\n\t\tif writeMarker && hasMarkerStore {\n\t\t\tif err := markerStore.WriteInstallMarker(); err != nil {\n\t\t\t\tr.log().Warn(\"shard: write install marker failed entering catchup\", \"shard_id\", r.shardID, \"err\", err)\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n",
 				},
 			},
 		},

@@ -96,6 +96,9 @@ func (r *Runtime) WipeForInstall() error {
 	if markerErr != nil {
 		return markerErr
 	}
+	if r.keepFS() != nil {
+		r.emitTrace("shard.install.marker_written", "InstallWriteMarker", RecordID{}, nil)
+	}
 
 	r.PauseAndDrainOps()
 	defer r.ResumeOps()
@@ -114,6 +117,9 @@ func (r *Runtime) WipeForInstall() error {
 		return ErrClosed
 	}
 
+	if err := r.beginWipe(true); err != nil {
+		return err
+	}
 	r.installing.Store(true)
 
 	// wait for writes to the old table before removing its files.
@@ -122,6 +128,7 @@ func (r *Runtime) WipeForInstall() error {
 	r.historyResetGen.Add(1)
 	r.stageMu.Unlock()
 
+	sim.BuggifyYield("shard.install.before_wipe_local")
 	if err := r.engine.WipeLocal(); err != nil {
 		r.installing.Store(false)
 		r.markDirty()
@@ -330,6 +337,17 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	// after marker removal the next process uses these files for recovery.
 	sim.BuggifyYield("shard.install.before_remove_marker")
 	if markerStore, ok := r.engine.(InstallMarkerStore); ok {
+		if err := r.endWipe(); err != nil {
+			r.log().Warn("shard: remove wipe marker failed during snapshot reset", "shard_id", r.shardID, "err", err)
+			// install.inprogress was never touched and remains durable on disk,
+			// so rolling back and releasing WAL segments is safe.
+			rollbackInstall()
+			return err
+		}
+		if r.keepFS() != nil {
+			r.emitTrace("shard.install.end_wipe", "InstallEndWipe", RecordID{Term: term, LSN: snapLSN, StageGen: r.stageGen.Load()}, nil)
+		}
+		sim.BuggifyYield("shard.install.after_end_wipe")
 		if err := markerStore.RemoveInstallMarker(); err != nil {
 			r.log().Warn("shard: remove install marker failed during snapshot reset", "shard_id", r.shardID, "err", err)
 			// RemoveInstallMarker may have unlinked install.inprogress before
@@ -472,6 +490,9 @@ func (r *Runtime) AbortSnapshotInstall() error {
 			r.log().Warn("shard: write install marker failed during abort; preserving installed snapshot data",
 				"shard_id", r.shardID, "err", markerErr)
 			abortErr = markerErr
+			markerOK = false
+		} else if wipeErr := r.beginWipe(false); wipeErr != nil {
+			abortErr = wipeErr
 			markerOK = false
 		}
 	}

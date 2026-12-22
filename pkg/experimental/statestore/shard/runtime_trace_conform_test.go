@@ -16,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
 )
@@ -1568,4 +1570,707 @@ func TestShardRuntimeTraceConform(t *testing.T) {
 
 		requireShardConform(t, everystateBin, "shard_install_recover_marker", "ShardInstall.tla", "ShardInstall_Conformance.cfg", obs, bundled)
 	})
+
+	// 3d. ShardInstall_KeepData_Conformance.cfg: zero-stutter, zero-wildcard
+	// conformance covering live escalation -> keep -> crash -> reopen -> wipe ->
+	// install -> endWipe -> complete, crash mid-wipe, crash after InstallEndWipe
+	// before RemoveInstallMarker, plus corrupt-trace negative controls.
+	t.Run("ShardInstall_KeepData_EscalateCrashInstall", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+		walFS := sim.NewSimFS(sim.NewRand(1041))
+		engFS := sim.NewSimFS(sim.NewRand(1042))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		eng := &keepMapEngine{mapEngine: newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})}
+
+		kc := &keepTraceCollector{eng: eng, fs: engFS}
+		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
+			ShardID:        109,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
+		})
+		require.NoError(t, err)
+		kc.rt = rt
+		rt.SetTraceSink(kc.sink())
+
+		initWM := rt.Watermarks()
+		obs := []conformObs{{
+			State: map[string]any{
+				"phase":         "running",
+				"fenced":        false,
+				"needsCatchup":  false,
+				"installMarker": false,
+				"walRegistered": initWM.WALRegistered,
+				"healthLatched": false,
+				"wipeStarted":   false,
+				"keptWAL":       false,
+				"keptMeta":      false,
+				"keptInMem":     false,
+				"lsnK":          initWM.K,
+				"lsnA":          initWM.A,
+				"lsnC":          initWM.C,
+				"lsnP":          initWM.P,
+				"lsnD":          initWM.D,
+				"lsnR":          initWM.R,
+				"lsnF":          initWM.F,
+			},
+		}}
+		bundled := runtimeBundledSteps{}
+
+		// Write LSN 1 -> commit -> persist -> apply -> reclaim (ckpt=1).
+		fsyncDone := make(chan struct{})
+		applyDone := make(chan struct{})
+		rt.SetReplicationHook(traceBarrierHook{onMutation: func() { close(fsyncDone); <-applyDone }})
+		st1, err := eng.StageOnly(rt, mapOp{Key: "1", Val: "1"})
+		require.NoError(t, err)
+		finDone := make(chan error, 1)
+		go func() { finDone <- rt.Finish(context.Background(), st1) }()
+		<-fsyncDone
+		rt.AdvanceCommit(1)
+		require.NoError(t, rt.PersistCommit(1))
+		require.NoError(t, rt.DrainApply(context.Background()))
+		close(applyDone)
+		require.NoError(t, <-finDone)
+		rt.SetReplicationHook(nil)
+
+		require.NoError(t, rt.ReclaimWAL(context.Background()))
+		_, err = coord.Reclaim(0)
+		require.NoError(t, err)
+
+		// Write LSN 2 (stays in WAL above checkpoint so private WAL copy writes wal-00000001.seg).
+		fsyncDone2 := make(chan struct{})
+		applyDone2 := make(chan struct{})
+		rt.SetReplicationHook(traceBarrierHook{onMutation: func() { close(fsyncDone2); <-applyDone2 }})
+		st2, err := eng.StageOnly(rt, mapOp{Key: "2", Val: "2"})
+		require.NoError(t, err)
+		finDone2 := make(chan error, 1)
+		go func() { finDone2 <- rt.Finish(context.Background(), st2) }()
+		<-fsyncDone2
+		rt.AdvanceCommit(2)
+		require.NoError(t, rt.PersistCommit(2))
+		require.NoError(t, rt.DrainApply(context.Background()))
+		close(applyDone2)
+		require.NoError(t, <-finDone2)
+		rt.SetReplicationHook(nil)
+
+		// Fence -> EscalateStuckFenced (emits ReleaseFloorWriteMarker ->
+		// ReleaseFloorLatchNeedsCatchup -> KeepCopyPrivateWAL -> KeepWriteKeptMeta ->
+		// ReleaseFloorForgetShard).
+		_, _, _, err = rt.Fence()
+		require.NoError(t, err)
+		escalated, err := rt.EscalateStuckFenced()
+		require.NoError(t, err)
+		require.True(t, escalated)
+		require.NotNil(t, rt.KeptData())
+
+		// Verify kept.json is 4 KiB-aligned on disk.
+		kf, err := engFS.Open(keptFile)
+		require.NoError(t, err)
+		ksz, err := kf.Size()
+		require.NoError(t, err)
+		require.NoError(t, kf.Close())
+		require.Zero(t, ksz%keptFileAlign, "kept.json must be 4 KiB-aligned")
+
+		// Simulate crash before install.
+		require.NoError(t, w.Close())
+		obs = appendKeepConformRecords(t, obs, bundled, kc.snapshot())
+
+		// Reopen after crash: RecoverInstallMarker reloads kept.json without wiping.
+		w2, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		defer w2.Close()
+		coord2 := wal.NewNodeWALCoordinator(w2, clk)
+		eng2 := &keepMapEngine{mapEngine: newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})}
+		kc2 := &keepTraceCollector{eng: eng2, fs: engFS}
+		rt2, err := OpenRuntime(context.Background(), RuntimeConfig{
+			ShardID:        109,
+			Engine:         eng2,
+			WAL:            w2,
+			WALCoord:       coord2,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
+			TraceSink:      kc2.sink(),
+		})
+		require.NoError(t, err)
+		defer rt2.Close()
+		kc2.rt = rt2
+		require.NotNil(t, rt2.KeptData())
+
+		recSnap := kc2.snapshot()
+		require.Len(t, recSnap, 1)
+		require.Equal(t, "RecoverInstallMarker", recSnap[0].ev.Action)
+		// Patch runtime-dependent fields captured right after OpenRuntime returned.
+		recSnap[0].fenced = rt2.Fenced()
+		recSnap[0].needsCatchup = rt2.NeedsCatchup()
+		recSnap[0].keptInMem = rt2.KeptData() != nil
+		obs = appendKeepConformRecords(t, obs, bundled, recSnap)
+		bundled[len(obs)] = []string{"CrashClean"}
+
+		// Now run full WipeForInstall -> ResetFromSnapshot -> Unfence.
+		kc3 := &keepTraceCollector{rt: rt2, eng: eng2, fs: engFS}
+		rt2.SetTraceSink(kc3.sink())
+		require.NoError(t, rt2.WipeForInstall())
+		require.Nil(t, rt2.KeptData())
+		require.NoError(t, eng2.StageSnapshotFiles(3, map[string]string{"1": "2"}, true))
+		require.NoError(t, rt2.ResetFromSnapshot(context.Background(), 2, 3, 555))
+		require.NoError(t, rt2.Unfence(2))
+		obs = appendKeepConformRecords(t, obs, bundled, kc3.snapshot())
+
+		requireShardConform(t, everystateBin, "shard_install_keepdata_full", "ShardInstall.tla", "ShardInstall_KeepData_Conformance.cfg", obs, bundled)
+
+		// Corrupt-trace negative control 1: dropping InstallWriteWipeStarted before InstallStart MUST fail!
+		var badNoWipeStarted []conformObs
+		dropped := false
+		for _, o := range obs {
+			if o.Action == "InstallWriteWipeStarted" || o.Action == "InstallRemoveKept" {
+				dropped = true
+				continue
+			}
+			badNoWipeStarted = append(badNoWipeStarted, o)
+		}
+		require.True(t, dropped)
+		badPath := writeConformTrace(t, "shard_install_keepdata_bad_skip_wipe_started", badNoWipeStarted)
+		out, cErr := runShardConform(t, everystateBin, "ShardInstall.tla", "ShardInstall_KeepData_Conformance.cfg", badPath, maxRuntimeBundledHidden(bundled), true)
+		require.Error(t, cErr, "expected everystate conform to reject InstallStart without InstallWriteWipeStarted, got:\n%s", out)
+
+		// Corrupt-trace negative control 2: ReleaseFloorForgetShard with keptMeta=false
+		// (forgetting shared WAL before kept.json is durable) MUST fail!
+		badForgetEarly := make([]conformObs, len(obs))
+		copy(badForgetEarly, obs)
+		mutatedForget := false
+		for i := range badForgetEarly {
+			if badForgetEarly[i].Action == "ReleaseFloorForgetShard" {
+				st := make(map[string]any, len(badForgetEarly[i].State))
+				for k, v := range badForgetEarly[i].State {
+					st[k] = v
+				}
+				st["keptMeta"] = false
+				st["keptInMem"] = false
+				badForgetEarly[i].State = st
+				mutatedForget = true
+				break
+			}
+		}
+		require.True(t, mutatedForget)
+		badPath2 := writeConformTrace(t, "shard_install_keepdata_bad_forget_before_meta", badForgetEarly)
+		out2, cErr2 := runShardConform(t, everystateBin, "ShardInstall.tla", "ShardInstall_KeepData_Conformance.cfg", badPath2, maxRuntimeBundledHidden(bundled), true)
+		require.Error(t, cErr2, "expected everystate conform to reject ReleaseFloorForgetShard with keptMeta=false, got:\n%s", out2)
+	})
+
+	t.Run("ShardInstall_KeepData_CrashMidWipe", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+		walFS := sim.NewSimFS(sim.NewRand(1051))
+		engFS := sim.NewSimFS(sim.NewRand(1052))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		eng := &keepMapEngine{mapEngine: newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})}
+
+		kc := &keepTraceCollector{eng: eng, fs: engFS}
+		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
+			ShardID:        110,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
+		})
+		require.NoError(t, err)
+		kc.rt = rt
+		rt.SetTraceSink(kc.sink())
+
+		initWM := rt.Watermarks()
+		obs := []conformObs{{
+			State: map[string]any{
+				"phase":         "running",
+				"fenced":        false,
+				"needsCatchup":  false,
+				"installMarker": false,
+				"walRegistered": initWM.WALRegistered,
+				"healthLatched": false,
+				"wipeStarted":   false,
+				"keptWAL":       false,
+				"keptMeta":      false,
+				"keptInMem":     false,
+				"lsnK":          initWM.K,
+				"lsnA":          initWM.A,
+				"lsnC":          initWM.C,
+				"lsnP":          initWM.P,
+				"lsnD":          initWM.D,
+				"lsnR":          initWM.R,
+				"lsnF":          initWM.F,
+			},
+		}}
+		bundled := runtimeBundledSteps{}
+
+		_, _, _, err = rt.Fence()
+		require.NoError(t, err)
+		require.NoError(t, rt.WipeForInstall())
+		require.NoError(t, w.Close())
+		obs = appendKeepConformRecords(t, obs, bundled, kc.snapshot())
+
+		// Reopen after mid-wipe crash: wipe.started is TRUE, so RecoverInstallMarker
+		// deletes partial files and never keeps them (keptMeta=false, keptInMem=false).
+		w2, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		defer w2.Close()
+		coord2 := wal.NewNodeWALCoordinator(w2, clk)
+		eng2 := &keepMapEngine{mapEngine: newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})}
+		kc2 := &keepTraceCollector{eng: eng2, fs: engFS}
+		rt2, err := OpenRuntime(context.Background(), RuntimeConfig{
+			ShardID:        110,
+			Engine:         eng2,
+			WAL:            w2,
+			WALCoord:       coord2,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
+			TraceSink:      kc2.sink(),
+		})
+		require.NoError(t, err)
+		defer rt2.Close()
+		require.True(t, rt2.NeedsCatchup())
+		require.Nil(t, rt2.KeptData())
+
+		recSnap := kc2.snapshot()
+		require.Len(t, recSnap, 1)
+		require.Equal(t, "RecoverInstallMarker", recSnap[0].ev.Action)
+		recSnap[0].fenced = rt2.Fenced()
+		recSnap[0].needsCatchup = rt2.NeedsCatchup()
+		recSnap[0].keptInMem = rt2.KeptData() != nil
+		obs = appendKeepConformRecords(t, obs, bundled, recSnap)
+		bundled[len(obs)] = []string{"CrashClean"}
+
+		requireShardConform(t, everystateBin, "shard_install_keepdata_crash_mid_wipe", "ShardInstall.tla", "ShardInstall_KeepData_Conformance.cfg", obs, bundled)
+	})
+
+	t.Run("ShardInstall_KeepData_CrashAfterEndWipeBeforeRemoveMarker", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+		walFS := sim.NewSimFS(sim.NewRand(1061))
+		engFS := sim.NewSimFS(sim.NewRand(1062))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		eng := &keepMapEngine{mapEngine: newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})}
+
+		kc := &keepTraceCollector{eng: eng, fs: engFS}
+		rt, err := OpenRuntime(context.Background(), RuntimeConfig{
+			ShardID:        111,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
+		})
+		require.NoError(t, err)
+		kc.rt = rt
+		rt.SetTraceSink(kc.sink())
+
+		initWM := rt.Watermarks()
+		obs := []conformObs{{
+			State: map[string]any{
+				"phase":         "running",
+				"fenced":        false,
+				"needsCatchup":  false,
+				"installMarker": false,
+				"walRegistered": initWM.WALRegistered,
+				"healthLatched": false,
+				"wipeStarted":   false,
+				"keptWAL":       false,
+				"keptMeta":      false,
+				"keptInMem":     false,
+				"lsnK":          initWM.K,
+				"lsnA":          initWM.A,
+				"lsnC":          initWM.C,
+				"lsnP":          initWM.P,
+				"lsnD":          initWM.D,
+				"lsnR":          initWM.R,
+				"lsnF":          initWM.F,
+			},
+		}}
+		bundled := runtimeBundledSteps{}
+
+		_, _, _, err = rt.Fence()
+		require.NoError(t, err)
+		require.NoError(t, rt.WipeForInstall())
+		require.NoError(t, eng.StageSnapshotFiles(2, map[string]string{"1": "1"}, true))
+
+		// Inject RemoveInstallMarker failure right AFTER InstallEndWipe removes
+		// wipe.started, simulating power loss between InstallEndWipe and RemoveInstallMarker!
+		eng.mu.Lock()
+		eng.removeMarkerErr = fmt.Errorf("simulated crash before marker unlink")
+		eng.mu.Unlock()
+		require.Error(t, rt.ResetFromSnapshot(context.Background(), 2, 2, 777))
+		require.NoError(t, w.Close())
+
+		// Confirm on disk: wipe.started is GONE, install.inprogress is PRESENT.
+		hasWipe, err := installmarker.HasNamed(engFS, wipeStartedFile)
+		require.NoError(t, err)
+		require.False(t, hasWipe)
+		hasIM, err := eng.HasInstallMarker()
+		require.NoError(t, err)
+		require.True(t, hasIM)
+
+		obs = appendKeepConformRecords(t, obs, bundled, kc.snapshot())
+
+		// Reopen after crash: install.inprogress without wipe.started keeps the
+		// complete newly installed snapshot (KeepCopyPrivateWAL -> KeepWriteKeptMeta
+		// -> KeepFinishAndReleaseSharedWAL)!
+		w2, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		defer w2.Close()
+		coord2 := wal.NewNodeWALCoordinator(w2, clk)
+		eng2 := &keepMapEngine{mapEngine: newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})}
+		kc2 := &keepTraceCollector{eng: eng2, fs: engFS}
+		rt2, err := OpenRuntime(context.Background(), RuntimeConfig{
+			ShardID:        111,
+			Engine:         eng2,
+			WAL:            w2,
+			WALCoord:       coord2,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
+			TraceSink:      kc2.sink(),
+		})
+		require.NoError(t, err)
+		defer rt2.Close()
+		require.True(t, rt2.NeedsCatchup())
+		require.NotNil(t, rt2.KeptData())
+
+		recSnap := kc2.snapshot()
+		require.Len(t, recSnap, 3, "expected KeepCopyPrivateWAL, KeepWriteKeptMeta, RecoverInstallMarker")
+		require.Equal(t, "KeepCopyPrivateWAL", recSnap[0].ev.Action)
+		require.Equal(t, "KeepWriteKeptMeta", recSnap[1].ev.Action)
+		require.Equal(t, "RecoverInstallMarker", recSnap[2].ev.Action)
+		// Map the recovery completion event after KeepWriteKeptMeta to
+		// KeepFinishAndReleaseSharedWAL (the Rule #8 final keep-recovery step).
+		recSnap[2].ev.Action = "KeepFinishAndReleaseSharedWAL"
+		recSnap[2].fenced = rt2.Fenced()
+		recSnap[2].needsCatchup = rt2.NeedsCatchup()
+		recSnap[2].keptInMem = rt2.KeptData() != nil
+		obsBefore := len(obs)
+		obs = appendKeepConformRecords(t, obs, bundled, recSnap)
+		bundled[obsBefore+1] = []string{"CrashClean"}
+
+		requireShardConform(t, everystateBin, "shard_install_keepdata_crash_after_end_wipe", "ShardInstall.tla", "ShardInstall_KeepData_Conformance.cfg", obs, bundled)
+	})
+}
+
+type keepMapEngine struct {
+	*mapEngine
+}
+
+var _ LocalDataKeeper = (*keepMapEngine)(nil)
+
+func (e *keepMapEngine) KeepFS() sys.FileStore { return e.fs }
+
+func (e *keepMapEngine) KeepLocal() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.appliedLSN = 0
+	e.applied = make(map[string]string)
+	e.staged = nil
+	e.stagedBytes = 0
+	e.committedLSN = 0
+	e.persistedLSN = 0
+	e.lastLSN = 0
+	return nil
+}
+
+func (e *keepMapEngine) KeptSummary() (uint64, map[string]uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ckptLSN, nil
+}
+
+type keepRecordedTrace struct {
+	recordedTrace
+	wipeStarted bool
+	keptWAL     bool
+	keptMeta    bool
+	keptInMem   bool
+}
+
+type keepTraceCollector struct {
+	mu      sync.Mutex
+	rt      *Runtime
+	eng     *keepMapEngine
+	fs      *sim.SimFS
+	records []keepRecordedTrace
+}
+
+func (c *keepTraceCollector) sink() TraceSink {
+	return func(ev TraceEvent) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		rec := keepRecordedTrace{
+			recordedTrace: recordedTrace{
+				ev:            ev,
+				walRegistered: ev.Watermarks.WALRegistered,
+			},
+		}
+		if c.rt != nil {
+			rec.fenced = c.rt.Fenced()
+			rec.needsCatchup = c.rt.NeedsCatchup()
+			rec.reclaimFloor = c.rt.ReclaimFloor()
+			rec.unhealthy = c.rt.UnhealthyError() != nil
+			rec.keptInMem = c.rt.KeptData() != nil
+		}
+		if c.eng != nil {
+			if ok, err := c.eng.HasInstallMarker(); err == nil {
+				rec.hasMarker = ok
+			}
+		}
+		if c.fs != nil {
+			if names, err := c.fs.List(); err == nil {
+				for _, n := range names {
+					switch {
+					case n == wipeStartedFile:
+						rec.wipeStarted = true
+					case n == keptFile:
+						rec.keptMeta = true
+					case strings.HasPrefix(n, "wal-"):
+						rec.keptWAL = true
+					}
+				}
+			}
+		}
+		c.records = append(c.records, rec)
+	}
+}
+
+func (c *keepTraceCollector) snapshot() []keepRecordedTrace {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]keepRecordedTrace, len(c.records))
+	copy(out, c.records)
+	return out
+}
+
+func appendKeepConformRecords(t *testing.T, obs []conformObs, bundled runtimeBundledSteps, recs []keepRecordedTrace) []conformObs {
+	t.Helper()
+	for _, r := range recs {
+		action := r.ev.Action
+		wm := r.ev.Watermarks
+		base := map[string]any{
+			"phase":         "running",
+			"fenced":        r.fenced,
+			"needsCatchup":  r.needsCatchup,
+			"installMarker": r.hasMarker,
+			"walRegistered": wm.WALRegistered,
+			"healthLatched": r.unhealthy,
+			"wipeStarted":   r.wipeStarted,
+			"keptMeta":      r.keptMeta,
+			"keptInMem":     r.keptInMem,
+			"lsnK":          wm.K,
+			"lsnA":          wm.A,
+			"lsnC":          wm.C,
+			"lsnP":          wm.P,
+			"lsnD":          wm.D,
+		}
+		var hidden []string
+		switch action {
+		case "PrimaryFinishStage", "PrimaryAckWrite":
+			continue
+		case "PrimaryLocalFsync":
+			action = "EnvStageAndSync"
+		case "PrimaryPublishStoreCommit":
+			action = "EnvAdvanceCommit"
+		case "PersistCommit":
+			action = "EnvPersistCommit"
+		case "ApplyCompleteHead":
+			action = "EnvApplyComplete"
+		case "ReclaimStart", "ReclaimCheckpointComplete":
+		case "ReclaimPublishFloor":
+			base["lsnF"] = wm.F
+		case "CompleteFence":
+			action = "EnvFence"
+		case "ReleaseFloorWriteMarker", "ReleaseFloorLatchNeedsCatchup", "ReleaseFloorForgetShard":
+			base["lsnF"] = r.reclaimFloor
+			base["lsnR"] = wm.R
+		case "KeepCopyPrivateWAL":
+			if r.keptWAL {
+				base["keptWAL"] = true
+			}
+			// During recovery before OpenRuntime returns, phase is recover_keep and
+			// r.rt is not yet populated in the collector.
+			if r.needsCatchup {
+				base["phase"] = "running"
+			} else {
+				base = map[string]any{
+					"phase":         "recover_keep",
+					"installMarker": r.hasMarker,
+					"wipeStarted":   r.wipeStarted,
+					"keptMeta":      r.keptMeta,
+				}
+			}
+		case "KeepWriteKeptMeta":
+			if r.keptWAL {
+				base["keptWAL"] = true
+			}
+			if r.needsCatchup {
+				base["phase"] = "running"
+			} else {
+				base = map[string]any{
+					"phase":         "recover_keep",
+					"installMarker": r.hasMarker,
+					"wipeStarted":   r.wipeStarted,
+					"keptMeta":      r.keptMeta,
+					"keptInMem":     true,
+				}
+			}
+		case "KeepFinishAndReleaseSharedWAL":
+			base["lsnF"] = wm.F
+			base["lsnR"] = wm.R
+		case "RecoverInstallMarker":
+			base["lsnF"] = wm.F
+			base["lsnR"] = wm.R
+			if !r.wipeStarted {
+				base["keptWAL"] = r.keptWAL
+			} else {
+				base["keptWAL"] = false
+			}
+		case "InstallWriteMarker":
+			base = map[string]any{
+				"phase":         "running",
+				"fenced":        r.fenced,
+				"needsCatchup":  r.needsCatchup,
+				"installMarker": r.hasMarker,
+				"wipeStarted":   r.wipeStarted,
+				"keptMeta":      r.keptMeta,
+				"keptInMem":     r.keptInMem,
+			}
+		case "InstallWriteWipeStarted":
+			base = map[string]any{
+				"phase":         "running",
+				"fenced":        r.fenced,
+				"needsCatchup":  r.needsCatchup,
+				"installMarker": r.hasMarker,
+				"wipeStarted":   r.wipeStarted,
+				"keptMeta":      r.keptMeta,
+				"keptInMem":     r.keptInMem,
+			}
+		case "InstallRemoveKept":
+			base = map[string]any{
+				"phase":         "running",
+				"fenced":        r.fenced,
+				"needsCatchup":  r.needsCatchup,
+				"installMarker": r.hasMarker,
+				"wipeStarted":   r.wipeStarted,
+				"keptWAL":       r.keptWAL,
+				"keptMeta":      r.keptMeta,
+				"keptInMem":     r.keptInMem,
+			}
+		case "InstallStart":
+			base["lsnF"] = wm.F
+			base["keptWAL"] = r.keptWAL
+		case "InstallVerifyCutAndLSN":
+			hidden = []string{"InstallCommitFiles"}
+			base = map[string]any{
+				"phase":          "running",
+				"fenced":         r.fenced,
+				"needsCatchup":   r.needsCatchup,
+				"installMarker":  r.hasMarker,
+				"walRegistered":  wm.WALRegistered,
+				"healthLatched":  r.unhealthy,
+				"wipeStarted":    r.wipeStarted,
+				"keptMeta":       r.keptMeta,
+				"keptInMem":      r.keptInMem,
+				"installSnapLSN": r.ev.RecordID.LSN,
+				"lsnA":           wm.A,
+				"lsnC":           wm.C,
+				"lsnP":           wm.P,
+				"lsnD":           wm.D,
+			}
+		case "InstallAppendWALReset":
+			base = map[string]any{
+				"phase":          "running",
+				"fenced":         r.fenced,
+				"needsCatchup":   r.needsCatchup,
+				"installMarker":  r.hasMarker,
+				"walRegistered":  wm.WALRegistered,
+				"healthLatched":  r.unhealthy,
+				"wipeStarted":    r.wipeStarted,
+				"keptMeta":       r.keptMeta,
+				"keptInMem":      r.keptInMem,
+				"installSnapLSN": r.ev.RecordID.LSN,
+				"lsnA":           wm.A,
+				"lsnC":           wm.C,
+				"lsnP":           wm.P,
+				"lsnD":           wm.D,
+			}
+		case "InstallResetCoordinator", "InstallEndWipe", "InstallRemoveMarker":
+			base = map[string]any{
+				"phase":          "running",
+				"fenced":         r.fenced,
+				"needsCatchup":   r.needsCatchup,
+				"installMarker":  r.hasMarker,
+				"walRegistered":  wm.WALRegistered,
+				"healthLatched":  r.unhealthy,
+				"wipeStarted":    r.wipeStarted,
+				"keptMeta":       r.keptMeta,
+				"keptInMem":      r.keptInMem,
+				"installSnapLSN": r.ev.RecordID.LSN,
+				"lsnK":           wm.K,
+				"lsnA":           wm.A,
+				"lsnC":           wm.C,
+				"lsnP":           wm.P,
+				"lsnD":           wm.D,
+				"lsnR":           wm.R,
+			}
+		case "InstallSetWatermarks":
+			base = map[string]any{
+				"phase":          "running",
+				"fenced":         r.fenced,
+				"needsCatchup":   r.needsCatchup,
+				"installMarker":  r.hasMarker,
+				"walRegistered":  wm.WALRegistered,
+				"healthLatched":  r.unhealthy,
+				"wipeStarted":    r.wipeStarted,
+				"keptMeta":       r.keptMeta,
+				"keptInMem":      r.keptInMem,
+				"installSnapLSN": r.ev.RecordID.LSN,
+				"lsnK":           wm.K,
+				"lsnA":           wm.A,
+				"lsnC":           wm.C,
+				"lsnP":           wm.P,
+				"lsnD":           wm.D,
+				"lsnR":           wm.R,
+			}
+		case "InstallComplete":
+			base["lsnF"] = wm.F
+			base["lsnR"] = wm.R
+		case "UnfencePrimary":
+			action = "EnvUnfence"
+			base["lsnF"] = wm.F
+			base["lsnR"] = wm.R
+		default:
+			t.Fatalf("unexpected TraceSink action in ShardInstall KeepData trace: %q", action)
+		}
+		obs = append(obs, conformObs{Action: action, State: base})
+		if len(hidden) > 0 {
+			bundled[len(obs)] = hidden
+		}
+	}
+	return obs
 }

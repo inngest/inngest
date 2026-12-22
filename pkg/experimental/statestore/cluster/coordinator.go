@@ -53,7 +53,10 @@ type ShardReport struct {
 	Open               bool   `json:"open"`
 	TermBarrierDurable bool   `json:"term_barrier_durable"`
 	NeedsCatchup       bool   `json:"needs_catchup,omitempty"`
-	Stuck              bool   `json:"stuck,omitempty"`
+	// KeptData reports that this node keeps the replica's local files (and
+	// private WAL copy) until a primary begins sending a full snapshot.
+	KeptData bool `json:"kept_data,omitempty"`
+	Stuck    bool `json:"stuck,omitempty"`
 	// HasLocalData explicitly reports whether this replica currently holds
 	// local shard data of its own (not freshly empty and not wiped for install).
 	// Nil preserves backward compatibility with older nodes, falling back to
@@ -71,7 +74,7 @@ func (sr ShardReport) LocalDataPresent() bool {
 	if sr.HasLocalData != nil {
 		return *sr.HasLocalData
 	}
-	return sr.DurableLSN > 0 || sr.AppliedLSN > 0 || sr.CommittedLSN > 0 || sr.PrefixHash != 0
+	return sr.KeptData || sr.DurableLSN > 0 || sr.AppliedLSN > 0 || sr.CommittedLSN > 0 || sr.PrefixHash != 0
 }
 
 // NodeReport is sent periodically by each storage node to renew its monotonic

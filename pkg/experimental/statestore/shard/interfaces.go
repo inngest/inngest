@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
@@ -207,6 +208,21 @@ type InstallMarkerStore interface {
 	HasInstallMarker() (bool, error)
 	WriteInstallMarker() error
 	RemoveInstallMarker() error
+}
+
+// LocalDataKeeper lets a shard that needs a snapshot keep its files until a
+// primary starts to send one. Without it recovery deletes them, and a failure
+// of all replicas at once can then delete the only copies.
+type LocalDataKeeper interface {
+	// KeepFS returns the directory for wipe.started, kept.json and the
+	// private WAL. Nil means that the engine has no such directory.
+	KeepFS() sys.FileStore
+	// KeepLocal closes the files and clears in-memory state. It deletes nothing.
+	KeepLocal() error
+	// KeptSummary returns a strictly read-only summary of the engine's durable
+	// checkpoint LSN and per-partition checkpoint LSNs (nil if the shard has no
+	// partitions) WITHOUT opening partitions or mutating files on disk.
+	KeptSummary() (checkpointLSN uint64, partitions map[string]uint64)
 }
 
 // InstallCompleteHook is optionally implemented by engines that keep an

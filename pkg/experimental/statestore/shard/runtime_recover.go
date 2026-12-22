@@ -44,7 +44,7 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 			return err
 		}
 		if hasIM {
-			if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, false); err != nil {
+			if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, false, 0, "install marker"); err != nil {
 				return err
 			}
 			r.emitTrace("shard.recover.install_marker", "RecoverInstallMarker", RecordID{}, nil)
@@ -64,7 +64,7 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 					return nil
 				}
 			}
-			if eErr := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true); eErr != nil {
+			if eErr := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true, 0, err.Error()); eErr != nil {
 				return eErr
 			}
 			r.emitTrace("shard.recover.install_marker", "RecoverInstallMarker", RecordID{}, nil)
@@ -149,21 +149,21 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 	// reconstruct records that the WAL no longer contains.
 	sim.BuggifyYield("shard.recover.before_coverage")
 	if rLSN > 0 && rLSN-1 > k {
-		if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true); err != nil {
+		if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true, k, "records are missing before the WAL replay start"); err != nil {
 			return err
 		}
 		r.emitTrace("shard.recover.missing_prefix_r", "RecoverMissingPrefixReplayStartGap", RecordID{}, nil)
 		return nil
 	}
 	if hasReset && resetAnc.LSN > k {
-		if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true); err != nil {
+		if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true, k, "WAL reset is ahead of the checkpoint"); err != nil {
 			return err
 		}
 		r.emitTrace("shard.recover.missing_prefix_reset", "RecoverMissingPrefixResetAnchorAhead", RecordID{}, nil)
 		return nil
 	}
 	if k < d && r.wal.PerShardLSN() && walMinLSN > 0 && walMinLSN-1 > k {
-		if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true); err != nil {
+		if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true, k, "records are missing before the first WAL record"); err != nil {
 			return err
 		}
 		r.emitTrace("shard.recover.missing_prefix_wal", "RecoverMissingPrefixFirstWALPastK", RecordID{}, nil)
@@ -263,7 +263,7 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 		}
 		if missingPrefix || !firstChecked {
 			staging.Truncate(0)
-			if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true); err != nil {
+			if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true, k, "records are missing before the first WAL record"); err != nil {
 				return err
 			}
 			r.emitTrace("shard.recover.missing_prefix_first_lsn", "RecoverMissingPrefixFirstWALPastK", RecordID{}, nil)
@@ -299,7 +299,7 @@ func (r *Runtime) recoverOnOpen(ctx context.Context) error {
 	initF, err := InitialFloor(k, rLSN)
 	if err != nil {
 		staging.Truncate(0)
-		if eErr := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true); eErr != nil {
+		if eErr := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true, k, err.Error()); eErr != nil {
 			return eErr
 		}
 		r.emitTrace("shard.recover.missing_prefix_r", "RecoverMissingPrefixReplayStartGap", RecordID{}, nil)
@@ -449,14 +449,21 @@ func (r *Runtime) finishQuarantineStartupLocked(
 	hasMarkerStore bool,
 	markerLSN, walLSN uint64,
 ) error {
+	const reason = "local data is ahead of the WAL"
 	if quarStore != nil {
-		if err := quarStore.QuarantineLocal(markerLSN, walLSN); err != nil {
+		keep, err := r.keepsLocalData()
+		if err != nil {
 			return err
+		}
+		if !keep {
+			if err := quarStore.QuarantineLocal(markerLSN, walLSN); err != nil {
+				return err
+			}
 		}
 		// keep the quarantine marker until the install marker protects the
 		// empty shard.  a crash between these writes must still require a
 		// snapshot.
-		if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true); err != nil {
+		if err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true, markerLSN, reason); err != nil {
 			return err
 		}
 		sim.BuggifyYield("shard.recover.before_remove_quarantine_marker")
@@ -465,10 +472,13 @@ func (r *Runtime) finishQuarantineStartupLocked(
 		}
 		return nil
 	}
-	return r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true)
+	return r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true, markerLSN, reason)
 }
 
-func (r *Runtime) enterCatchupEmptyLocked(markerStore InstallMarkerStore, hasMarkerStore bool, writeMarker bool) error {
+// enterCatchupEmptyLocked leaves the shard empty in memory and waits for a
+// snapshot. It deletes local files only if an install had started
+// (wipe.started is present) or the engine cannot keep them.
+func (r *Runtime) enterCatchupEmptyLocked(markerStore InstallMarkerStore, hasMarkerStore bool, writeMarker bool, checkpointLSN uint64, reason string) error {
 	if writeMarker && hasMarkerStore {
 		if err := markerStore.WriteInstallMarker(); err != nil {
 			r.log().Warn("shard: write install marker failed entering catchup", "shard_id", r.shardID, "err", err)
@@ -485,8 +495,28 @@ func (r *Runtime) enterCatchupEmptyLocked(markerStore InstallMarkerStore, hasMar
 	}
 	r.unfenceMu.Unlock()
 
-	if err := r.engine.WipeLocal(); err != nil {
-		return fmt.Errorf("statestore/shard: wipe local state during recovery: %w", err)
+	keep, err := r.keepsLocalData()
+	if err != nil {
+		return err
+	}
+	if keep {
+		// The reset below hides these records in the shared WAL.
+		if err := r.saveKeptLocked(reason, checkpointLSN); err != nil {
+			return err
+		}
+		if err := r.engine.(LocalDataKeeper).KeepLocal(); err != nil {
+			return fmt.Errorf("statestore/shard: close local state during recovery: %w", err)
+		}
+	} else {
+		if fs := r.keepFS(); fs != nil {
+			r.kept.Store(nil)
+			if err := removeKept(fs); err != nil {
+				return fmt.Errorf("statestore/shard: remove kept state during recovery: %w", err)
+			}
+		}
+		if err := r.engine.WipeLocal(); err != nil {
+			return fmt.Errorf("statestore/shard: wipe local state during recovery: %w", err)
+		}
 	}
 	r.engine.Staging().Truncate(0)
 

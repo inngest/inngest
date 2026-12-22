@@ -178,6 +178,7 @@ type ShardReportDebug struct {
 	Open               bool              `json:"open"`
 	TermBarrierDurable bool              `json:"term_barrier_durable"`
 	NeedsCatchup       bool              `json:"needs_catchup,omitempty"`
+	KeptData           bool              `json:"kept_data,omitempty"`
 	LocalApplyP99US    uint64            `json:"local_apply_p99_us,omitempty"`
 	DiskReadP99US      uint64            `json:"disk_read_p99_us,omitempty"`
 	QueueDepth         uint32            `json:"queue_depth,omitempty"`
@@ -369,6 +370,7 @@ func (c *RaftCoordinator) DebugReports() ReportsDebug {
 						Open:               sr.Open,
 						TermBarrierDurable: sr.TermBarrierDurable,
 						NeedsCatchup:       sr.NeedsCatchup,
+						KeptData:           sr.KeptData,
 						LocalApplyP99US:    sr.LocalApplyP99US,
 						DiskReadP99US:      sr.DiskReadP99US,
 						QueueDepth:         sr.QueueDepth,

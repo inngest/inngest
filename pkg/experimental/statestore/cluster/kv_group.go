@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1602,6 +1603,11 @@ func (g *KVGroup) hideAndResetGroupInDB(ctx context.Context) error {
 		}
 	}
 
+	g.resetGroupMemory()
+	return nil
+}
+
+func (g *KVGroup) resetGroupMemory() {
 	g.mu.Lock()
 	clear(g.reclaimedBelow)
 	clear(g.cpActivatedEpochs)
@@ -1614,7 +1620,6 @@ func (g *KVGroup) hideAndResetGroupInDB(ctx context.Context) error {
 	g.applyQMu.Unlock()
 	g.appliedGroupLSN.Store(0)
 	g.committedLSN.Store(0)
-	return nil
 }
 
 func (g *KVGroup) setDBGroupAppliedLSN(lsn uint64) error {
@@ -2907,6 +2912,7 @@ var (
 	_ shard.SnapshotInstallVerifier = (*kvGroupEngine)(nil)
 	_ shard.SnapshotCutVerifier     = (*kvGroupEngine)(nil)
 	_ shard.SnapshotInstallAborter  = (*kvGroupEngine)(nil)
+	_ shard.LocalDataKeeper         = (*kvGroupEngine)(nil)
 )
 
 func (e *kvGroupEngine) Staging() shard.Staging { return e.group.staging }
@@ -3039,6 +3045,42 @@ func (e *kvGroupEngine) WipeLocal() error {
 	}
 	e.group.emitKVTrace("KV.BeginInstall", nil, nil)
 	return nil
+}
+
+func (e *kvGroupEngine) KeepFS() sys.FileStore { return e.group.metaFS }
+
+func (e *kvGroupEngine) KeepLocal() error {
+	e.group.closeAllMigrationSessions()
+	e.group.closeAllPartitions()
+	e.group.resetGroupMemory()
+	e.group.emitKVTrace("KV.BeginInstall", nil, nil)
+	return nil
+}
+
+// KeptSummary reads group and partition checkpoint LSNs strictly read-only
+// without opening partitions or mutating files on disk.
+func (e *kvGroupEngine) KeptSummary() (uint64, map[string]uint64) {
+	g := e.group
+	var (
+		ckpt    uint64
+		entries []pebblepool.PartitionEntry
+	)
+	if g.pebbleDB != nil {
+		if gm, ok, err := g.pebbleDB.ReadGroupMeta(g.groupID); err == nil && ok {
+			ckpt = gm.AppliedGroupLSN
+		}
+		entries, _ = g.pebbleDB.ListPartitions(g.groupID)
+	} else if g.memDB != nil {
+		if gm, ok, err := g.memDB.ReadGroupMeta(g.groupID); err == nil && ok {
+			ckpt = gm.AppliedGroupLSN
+		}
+		entries, _ = g.memDB.ListPartitions(g.groupID)
+	}
+	lsns := make(map[string]uint64, len(entries))
+	for _, ent := range entries {
+		lsns[strconv.FormatUint(uint64(ent.PartitionID), 10)] = ent.Meta.AppliedGroupLSN
+	}
+	return ckpt, lsns
 }
 
 func (e *kvGroupEngine) OnInstallRollback() {

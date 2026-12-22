@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -97,11 +98,35 @@ func requireQuarantined(t *testing.T, s *IdemStore, snapFS sys.FileStore) {
 	require.Zero(t, s.overlayCount.Load())
 }
 
-// the node stops after the RecShardReset of an unmount and before idem.snap
-// is removed.  the reset explains the gap, so the alert is at info level.
-// the marker keeps NeedsCatchup across a restart until a catchup Restore.
+func requireKeptIdemSnapshot(t *testing.T, s *IdemStore, snapFS sys.FileStore) {
+	t.Helper()
+	require.True(t, s.NeedsCatchup())
+	require.True(t, s.IsFenced())
+	require.NotNil(t, s.Runtime().KeptData())
+	names, err := snapFS.List()
+	require.NoError(t, err)
+	require.Contains(t, names, idemSnapFilename)
+	require.Contains(t, names, "kept.json")
+	require.Contains(t, names, "install.inprogress")
+	// Unfence must refuse to clear fenced while NeedsCatchup is latched, and
+	// the kept key K must not be loaded into the in-memory store.
+	s.Unfence(0)
+	require.True(t, s.IsFenced())
+	_, _, err = s.LookupContext(context.Background(), "acct", "K")
+	require.ErrorIs(t, err, engine.ErrFenced)
+	st := &s.stripes[idemStripeIndex("acct", "K")]
+	st.mu.RLock()
+	_, found := st.entries[idemMapKey{accountID: "acct", key: "K"}]
+	st.mu.RUnlock()
+	require.False(t, found)
+	require.Zero(t, s.overlayCount.Load())
+}
+
+// The node stops after the RecShardReset of an unmount and before idem.snap
+// is removed. With keep-data-at-recovery, startup preserves idem.snap and
+// writes kept.json until a snapshot Restore arrives (which wipes and clears
+// kept.json and install.inprogress).
 func TestQuarantineIdemResetCauseLogsInfo(t *testing.T) {
-	logs := captureQuarantineLog(t)
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
 	walFS := sim.NewSimFS(sim.NewRand(2))
 	snapFS := sim.NewSimFS(sim.NewRand(3))
@@ -113,14 +138,10 @@ func TestQuarantineIdemResetCauseLogsInfo(t *testing.T) {
 	snapFS.Crash(sim.PowerLossDropAll)
 
 	f2, coord2 := openIdemFollower(t, clk, walFS, snapFS)
-	requireQuarantined(t, f2, snapFS)
-	level, attrs := logs.last(t)
-	require.Equal(t, slog.LevelInfo, level)
-	require.Equal(t, "reset", attrs["cause"])
-	require.Equal(t, uint64(idemTestShard), attrs["shard_id"])
-	require.Equal(t, uint64(2), attrs["snapshot_lsn"])
-	require.Equal(t, uint64(0), attrs["wal_durable_lsn"])
-	require.Positive(t, attrs["bytes"])
+	requireKeptIdemSnapshot(t, f2, snapFS)
+	kept := f2.Runtime().KeptData()
+	require.Equal(t, uint64(2), kept.CheckpointLSN)
+	require.Equal(t, uint64(0), kept.DurableLSN)
 	_ = f2.Close()
 	_ = coord2.Close()
 
@@ -130,8 +151,10 @@ func TestQuarantineIdemResetCauseLogsInfo(t *testing.T) {
 		_ = coord3.Close()
 	}()
 	require.True(t, f3.NeedsCatchup())
+	require.NotNil(t, f3.Runtime().KeptData())
 	require.NoError(t, f3.Restore(nil, 1, 0, 0))
 	require.False(t, f3.NeedsCatchup())
+	require.Nil(t, f3.Runtime().KeptData())
 	f3.Unfence(1)
 	require.False(t, f3.IsFenced())
 	_, st, err := f3.LookupContext(context.Background(), "acct", "K")
@@ -140,10 +163,13 @@ func TestQuarantineIdemResetCauseLogsInfo(t *testing.T) {
 	names, err := snapFS.List()
 	require.NoError(t, err)
 	require.NotContains(t, names, "install.inprogress")
+	require.NotContains(t, names, "kept.json")
+	require.NotContains(t, names, "wipe.started")
 }
 
-// the WAL directory is lost.  idem.snap has records and the WAL has no state
-// for the shard, so the alert is at error level.
+// The WAL directory is lost while idem.snap has records. Startup keeps
+// idem.snap intact (without moving it to quarantine) until an install starts;
+// if wipe.started is present (interrupted install), recovery quarantines it.
 func TestQuarantineIdemWALLostLogsError(t *testing.T) {
 	logs := captureQuarantineLog(t)
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -153,11 +179,24 @@ func TestQuarantineIdemWALLostLogsError(t *testing.T) {
 	_ = coord.Close()
 
 	f2, coord2 := openIdemFollower(t, clk, sim.NewSimFS(sim.NewRand(4)), snapFS)
+	requireKeptIdemSnapshot(t, f2, snapFS)
+	kept := f2.Runtime().KeptData()
+	require.Equal(t, uint64(2), kept.CheckpointLSN)
+	require.Equal(t, uint64(0), kept.DurableLSN)
+	_ = f2.Close()
+	_ = coord2.Close()
+
+	// When wipe.started is on disk (partial install), recovery must NOT keep
+	// idem.snap and must quarantine/wipe it and log error-level WAL loss.
+	require.NoError(t, installmarker.Remove(snapFS))
+	require.NoError(t, installmarker.WriteNamed(snapFS, "wipe.started"))
+	f3, coord3 := openIdemFollower(t, clk, sim.NewSimFS(sim.NewRand(4)), snapFS)
 	defer func() {
-		_ = f2.Close()
-		_ = coord2.Close()
+		_ = f3.Close()
+		_ = coord3.Close()
 	}()
-	requireQuarantined(t, f2, snapFS)
+	requireQuarantined(t, f3, snapFS)
+	require.Nil(t, f3.Runtime().KeptData())
 	level, attrs := logs.last(t)
 	require.Equal(t, slog.LevelError, level)
 	require.Equal(t, "wal_lost_or_damaged", attrs["cause"])
@@ -185,6 +224,52 @@ func TestQuarantineIdemTruncateLogsFork(t *testing.T) {
 	require.Equal(t, true, attrs["fork"])
 }
 
+// Regression test for P1-3: idemMarkerEngine.KeptSummary() must be strictly
+// read-only and never promote or delete idem.snap.tmp on disk.
+func TestIdemKeptSummaryReadOnlyLeavesSnapTmpUntouched(t *testing.T) {
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(31))
+	snapFS := sim.NewSimFS(sim.NewRand(32))
+
+	f, coord := quarantineFollower(t, clk, walFS, snapFS)
+	defer func() {
+		_ = f.Close()
+		_ = coord.Close()
+	}()
+
+	// Write an explicit idem.snap.tmp alongside idem.snap and clear lastSnapLSN
+	// so KeptSummary must inspect snapFS directly.
+	tmpPayload := []byte("stale-partial-idem-snap-tmp-content")
+	tf, err := snapFS.Open(idemSnapTmpFilename)
+	require.NoError(t, err)
+	_, err = tf.Pwrite(tmpPayload, 0)
+	require.NoError(t, err)
+	require.NoError(t, tf.Fdatasync())
+	require.NoError(t, tf.Close())
+	require.NoError(t, snapFS.SyncDir())
+
+	f.lastSnapLSN = 0
+	eng := &idemMarkerEngine{idemShardEngine: &idemShardEngine{store: f}}
+	gotLSN, parts := eng.KeptSummary()
+	require.Equal(t, uint64(2), gotLSN)
+	require.Nil(t, parts)
+
+	// idem.snap.tmp MUST still exist untouched on disk!
+	names, err := snapFS.List()
+	require.NoError(t, err)
+	require.Contains(t, names, idemSnapTmpFilename)
+	require.Contains(t, names, idemSnapFilename)
+
+	checkF, err := snapFS.Open(idemSnapTmpFilename)
+	require.NoError(t, err)
+	gotTmp := make([]byte, len(tmpPayload))
+	n, err := checkF.Pread(gotTmp, 0)
+	require.NoError(t, err)
+	require.NoError(t, checkF.Close())
+	require.Equal(t, len(tmpPayload), n)
+	require.Equal(t, tmpPayload, gotTmp)
+}
+
 // quarantineNoRenameFS fails every move into the quarantine directory.
 type quarantineNoRenameFS struct {
 	*sim.SimFS
@@ -197,8 +282,9 @@ func (f quarantineNoRenameFS) Rename(oldName, newName string) error {
 	return f.SimFS.Rename(oldName, newName)
 }
 
-// the process stops after the marker is durable and before the rename.  the
-// next open finishes the quarantine and never loads idem.snap.
+// The process stops after the quarantine marker is durable (with wipe.started
+// indicating a wipe/quarantine is in progress) and before the rename. The next
+// open finishes the quarantine and never loads idem.snap.
 func TestQuarantineIdemCrashBetweenMarkerAndRename(t *testing.T) {
 	logs := captureQuarantineLog(t)
 	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
@@ -206,6 +292,7 @@ func TestQuarantineIdemCrashBetweenMarkerAndRename(t *testing.T) {
 	f, coord := quarantineFollower(t, clk, sim.NewSimFS(sim.NewRand(2)), snapFS)
 	_ = f.Close()
 	_ = coord.Close()
+	require.NoError(t, installmarker.WriteNamed(snapFS, "wipe.started"))
 
 	walFS := sim.NewSimFS(sim.NewRand(4))
 	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))

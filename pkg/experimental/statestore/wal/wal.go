@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -345,6 +346,7 @@ type shardTruncateRule struct {
 	batchOff  int64
 	recIdx    int
 	targetLSN uint64
+	target    ShardState
 }
 
 // isAfter reports whether r is physically strictly after (segID, batchOff, recIdx).
@@ -1017,6 +1019,7 @@ func (w *WAL) recoverSegment(sf segFileInfo, isLast, hasPriorSegment, hasOriginS
 					batchOff:  off,
 					recIdx:    i,
 					targetLSN: rec.LSN,
+					target:    shardStateAt(rec),
 				})
 				clampCommitMap(w.committed, rec.ShardID, rec.LSN)
 				clampCommitMap(w.persistedCommitted, rec.ShardID, rec.LSN)
@@ -1300,6 +1303,7 @@ func (w *WAL) recoverSealedSegmentWithReset(f sys.File, sf segFileInfo, dataOff,
 					batchOff:  off,
 					recIdx:    i,
 					targetLSN: rec.LSN,
+					target:    shardStateAt(rec),
 				})
 				clampCommitMap(w.committed, rec.ShardID, rec.LSN)
 				clampCommitMap(w.persistedCommitted, rec.ShardID, rec.LSN)
@@ -3405,6 +3409,7 @@ func (w *WAL) leadFlushLocked() error {
 				batchOff:  batchOff,
 				recIdx:    i,
 				targetLSN: r.LSN,
+				target:    shardStateAt(r),
 			})
 			w.shardResetGen[r.ShardID]++
 			resetClamps = append(resetClamps, resetClamp{shardID: r.ShardID, maxLSN: r.LSN})
@@ -5690,6 +5695,163 @@ func (w *WAL) ShardMinRetainedLSN(shardID uint32) uint64 {
 		}
 	}
 	return minL
+}
+
+func shardStateAt(rec *Record) ShardState {
+	return ShardState{
+		ShardID:    rec.ShardID,
+		LastTerm:   rec.Term,
+		DurableLSN: rec.LSN,
+		PrefixHash: rec.PrefixHash,
+	}
+}
+
+type baseStateCandidate struct {
+	segID    uint64
+	batchOff int64
+	recIdx   int
+	state    ShardState
+	valid    bool
+}
+
+func (c baseStateCandidate) after(other baseStateCandidate) bool {
+	if !other.valid {
+		return true
+	}
+	if c.segID != other.segID {
+		return c.segID > other.segID
+	}
+	if c.batchOff != other.batchOff {
+		return c.batchOff > other.batchOff
+	}
+	return c.recIdx > other.recIdx
+}
+
+// ShardBaseState returns the durable ShardState immediately before record
+// firstLSN for shardID. A private WAL copy of retained records needs this base
+// state so the prefix hash chain starting at firstLSN matches the shared WAL
+// even after earlier segments were reclaimed, reset, or truncated.
+func (w *WAL) ShardBaseState(shardID uint32, firstLSN uint64) (ShardState, error) {
+	if firstLSN <= 1 {
+		return ShardState{ShardID: shardID}, nil
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.closed {
+		return ShardState{}, ErrWALClosed
+	}
+
+	prevLSN := firstLSN - 1
+	resetLoc, hasReset := w.shardResetPos[shardID]
+	truncRules := w.shardTruncates[shardID]
+
+	var best baseStateCandidate
+	if hasReset {
+		if anchor, ok := w.shardResetAnchors[shardID]; ok && anchor.LSN == prevLSN {
+			superseded := false
+			for _, rule := range truncRules {
+				if rule.targetLSN < anchor.LSN {
+					superseded = true
+					break
+				}
+			}
+			if !superseded {
+				cand := baseStateCandidate{
+					segID:    resetLoc.segID,
+					batchOff: resetLoc.batchOff,
+					recIdx:   resetLoc.recIdx,
+					state:    shardStateAt(&anchor),
+					valid:    true,
+				}
+				if cand.after(best) {
+					best = cand
+				}
+			}
+		}
+	}
+
+	for i, rule := range truncRules {
+		if rule.targetLSN != prevLSN {
+			continue
+		}
+		superseded := false
+		for j := i + 1; j < len(truncRules); j++ {
+			if truncRules[j].targetLSN < rule.targetLSN {
+				superseded = true
+				break
+			}
+		}
+		if superseded {
+			continue
+		}
+		cand := baseStateCandidate{
+			segID:    rule.segID,
+			batchOff: rule.batchOff,
+			recIdx:   rule.recIdx,
+			state:    rule.target,
+			valid:    true,
+		}
+		if cand.after(best) {
+			best = cand
+		}
+	}
+
+	for _, seg := range slices.Backward(w.segments) {
+		// Segment headers capture shard states BEFORE any records inside that
+		// segment, so headers on or before resetLoc.segID predate RecShardReset.
+		if hasReset && seg.id <= resetLoc.segID {
+			break
+		}
+		// Any valid candidate at or after seg.id physically follows seg's header.
+		if best.valid && best.segID >= seg.id {
+			continue
+		}
+		if _, ok := seg.findSpan(shardID); !ok {
+			continue
+		}
+		truncated := false
+		for _, rule := range truncRules {
+			if rule.segID >= seg.id && rule.targetLSN < prevLSN {
+				truncated = true
+				break
+			}
+		}
+		if truncated {
+			continue
+		}
+		f, err := w.fs.Open(seg.name)
+		if err != nil {
+			return ShardState{}, err
+		}
+		// A segment without records can be shorter than its state list, so the
+		// size limit comes from dataOff.
+		hdr, valid, err := readSegmentHeader(f, seg.id, seg.dataOff)
+		if err = errors.Join(err, f.Close()); err != nil {
+			return ShardState{}, err
+		}
+		if valid {
+			for _, st := range hdr.States {
+				if st.ShardID == shardID && st.DurableLSN == prevLSN {
+					cand := baseStateCandidate{
+						segID:    seg.id,
+						batchOff: 0,
+						recIdx:   -1,
+						state:    st,
+						valid:    true,
+					}
+					if cand.after(best) {
+						best = cand
+					}
+					break
+				}
+			}
+		}
+	}
+
+	if best.valid {
+		return best.state, nil
+	}
+	return ShardState{}, fmt.Errorf("%w: no state for shard %d before lsn %d", ErrCorruptSegment, shardID, firstLSN)
 }
 
 // ShardSealedMaxLSN returns the highest LSN of shardID present in any sealed

@@ -456,7 +456,7 @@ func (r *Runtime) EscalateStuckFenced() (bool, error) {
 	r.broadcastApplyWaiters()
 	r.emitTrace("shard.escalate.latched", "ReleaseFloorLatchNeedsCatchup", RecordID{}, nil)
 
-	r.releaseWALAfterDurableMarkerLocked()
+	r.releaseWALAfterDurableMarkerLocked("shard stayed fenced for too long")
 
 	return true, nil
 }
@@ -465,7 +465,11 @@ func (r *Runtime) EscalateStuckFenced() (bool, error) {
 // persisted commit P and replay start R so a subsequent crash or install never
 // loses watermark monotonicity.  Caller must hold reclaimMu and applyMu and
 // must have durably written the install marker beforehand.
-func (r *Runtime) releaseWALAfterDurableMarkerLocked() {
+func (r *Runtime) releaseWALAfterDurableMarkerLocked(reason string) {
+	if !r.walRegistered.Load() {
+		return
+	}
+	r.keepBeforeReleaseLocked(reason)
 	if !r.walRegistered.Swap(false) {
 		return
 	}
@@ -497,5 +501,5 @@ func (r *Runtime) releaseWALForNeedsCatchupLocked() {
 		r.log().Warn("shard: write install marker failed during catchup WAL release", "shard_id", r.shardID, "err", err)
 		return
 	}
-	r.releaseWALAfterDurableMarkerLocked()
+	r.releaseWALAfterDurableMarkerLocked("shard diverged or failed while it ran")
 }

@@ -101,7 +101,7 @@ VARIABLES
     snapSendLSN,            \* Snapshot LSN being sent (0 when idle)
     snapSendMap,            \* Snapshot KV map captured at SnapshotSendStart
     livePin,                \* Active WAL pin LSN (0 when no pin)
-    installPC,              \* N13: "idle"|"wiped"|"verify"|"wal_reset"|"coord_reset"|"remove_marker"|"marker_remove_failed"|"set_watermarks"|"register_wal"
+    installPC,              \* N13: "idle"|"wiped"|"verify"|"wal_reset"|"coord_reset"|"remove_marker"|"marker_remove_failed"|"abort_marker_restored"|"abort_wipe_started"|"set_watermarks"|"register_wal"
     installSnapLSN,         \* Target snapshot LSN for active install
     installSrcWAL,          \* Source committed WAL prefix for active snapshot install
     installSnapMap,         \* Snapshot KV map committed to disk for active install
@@ -125,7 +125,37 @@ VARIABLES
     a1Escalated,            \* TRUE while A1 shared-WAL escalation latched marker + forgot shard
     persistedFloor,         \* On-disk lsnP floor outside wipe/anomaly
     replayStartFloor,       \* On-disk lsnR floor outside wipe/anomaly
-    recoveredFloorBad       \* TRUE iff recovery set lsnF /= (lsnR if lsnR>0 else lsnK+1)
+    recoveredFloorBad,      \* TRUE iff recovery set lsnF /= (lsnR if lsnR>0 else lsnK+1)
+    wipeStarted,            \* Durable wipe.started file on disk
+    wholeData,              \* TRUE while on-disk local files have not been deleted by an install
+    keptWAL,                \* Durable private WAL copy (wal-*) on disk
+    keptMeta,               \* Durable kept.json metadata file on disk
+    keptInMem,              \* Volatile Runtime.kept pointer (non-nil iff TRUE)
+    keepPC,                 \* Keep-save sub-PC: "idle"|"copied_wal"|"meta_written"|"copy_failed"|"clear_quarantine"
+    wipePC,                 \* Wipe sub-PC: "idle"|"install_marker_written"|"marker_written"|"kept_removed"
+    endWipeDone,            \* Volatile: TRUE after InstallEndWipe removed wipe.started in remove_marker
+    wholeDataDeleted,       \* Latched TRUE iff recovery deleted wholeData without wipeStarted
+    walReleasedBeforeKept,  \* Latched TRUE iff shared WAL released before keptMeta (outside failed copy)
+    staleKeptAfterPartialWipe \* Latched TRUE iff keptMeta/keptWAL survived recovery after wipeStarted
+
+baseVars == <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
+              engineMap, ckptMap, resetGen, resetAnchor, fenced, needsCatchup,
+              installMarker, quarantineMarker, walRegistered, engineHasData,
+              stagedCount, partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+              crashes, releaseFloorPC, reclaimPC, reclaimSnapGen, reclaimTargetK,
+              stageGen, reclaimStageGen, staleStageFloor,
+              snapSendPC, snapSendLSN, snapSendMap, livePin, installPC,
+              installSnapLSN, installSrcWAL, installSnapMap, installCutValid,
+              installLSNValid, installCutVerified, installLSNVerified,
+              installWALResetDone, installCoordResetDone, recoveredValid,
+              recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+              recoveryMissingPrefix, installedLSNMismatch,
+              healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+              a1Escalated, persistedFloor, replayStartFloor, recoveredFloorBad>>
+
+keepVars == <<wipeStarted, wholeData, keptWAL, keptMeta, keptInMem, keepPC,
+              wipePC, endWipeDone, wholeDataDeleted, walReleasedBeforeKept,
+              staleKeptAfterPartialWipe>>
 
 vars == <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
           engineMap, ckptMap, resetGen, resetAnchor, fenced, needsCatchup,
@@ -140,13 +170,29 @@ vars == <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
           recoveredCommit, recoveredLSN, recoveredMap, installedValid,
           recoveryMissingPrefix, installedLSNMismatch,
           healthLatchActive, walHalted, walHaltLatched, applyIncomplete, a1Escalated, persistedFloor,
-          replayStartFloor, recoveredFloorBad>>
+          replayStartFloor, recoveredFloorBad,
+          wipeStarted, wholeData, keptWAL, keptMeta, keptInMem, keepPC,
+          wipePC, endWipeDone, wholeDataDeleted, walReleasedBeforeKept,
+          staleKeptAfterPartialWipe>>
 
 \* Optional V2 extensions (default FALSE so all existing ShardInstall*.cfg
 \* and ShardInstall_Conformance.cfg remain 100% compatible without changes).
 EnableApplyIncompleteAndA1 == FALSE
 BugSnapshotDuringApplyIncomplete == FALSE
 BugUnfenceAfterA1Escalate == FALSE
+
+\* Optional V3 KeepData extensions (default FALSE so all existing
+\* ShardInstall*.cfg and ShardInstall_Conformance.cfg remain 100% unchanged).
+EnableKeepData == FALSE
+BugRecoveryDeletesLocalData == FALSE
+BugWipeWithoutStartedMarker == FALSE
+BugWipeStartedOutlivesInstall == FALSE
+BugKeepForgetsWALBeforeKeptMeta == FALSE
+BugPartialWipeLeavesKeptMeta == FALSE
+
+\* KeepIdle enforces the real reclaimMu+applyMu mutual exclusion held during
+\* beginWipe() and saveKeptLocked() in Go when EnableKeepData is active.
+KeepIdle == (~EnableKeepData \/ (keepPC = "idle" /\ wipePC = "idle"))
 
 Keys == {1, 2}
 Vals == {1, 2}
@@ -225,6 +271,17 @@ Init ==
     /\ persistedFloor = 0
     /\ replayStartFloor = 0
     /\ recoveredFloorBad = FALSE
+    /\ wipeStarted = FALSE
+    /\ wholeData = TRUE
+    /\ keptWAL = FALSE
+    /\ keptMeta = FALSE
+    /\ keptInMem = FALSE
+    /\ keepPC = "idle"
+    /\ wipePC = "idle"
+    /\ endWipeDone = FALSE
+    /\ wholeDataDeleted = FALSE
+    /\ walReleasedBeforeKept = FALSE
+    /\ staleKeptAfterPartialWipe = FALSE
 
 \* NextStageGen is stageGen after a fence, an install step or a reset changes it.
 \* reclaim only compares stageGen with its value at ReclaimStart, so the model
@@ -259,6 +316,7 @@ AssumeAppliedIsCompletePrefix(targetA) ==
 EnvStageAndSync ==
     /\ phase = "running"
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ ~needsCatchup
     /\ walRegistered
     /\ lsnD < LSNLimit
@@ -268,6 +326,7 @@ EnvStageAndSync ==
     /\ stagedCount' = stagedCount + 1
     /\ recoveredValid' = FALSE
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnA, lsnR, lsnF, walMinLSN,
                    engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -288,11 +347,13 @@ EnvStageAndSync ==
 EnvAdvanceCommit ==
     /\ phase = "running"
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ ~needsCatchup
     /\ \E nextC \in (lsnC + 1)..LSNLimit :
         /\ AssumeLSNOrderInv(lsnP, nextC)
         /\ lsnC' = nextC
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -313,12 +374,14 @@ EnvAdvanceCommit ==
 EnvPersistCommit ==
     /\ phase = "running"
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ ~needsCatchup
     /\ \E nextP \in (lsnP + 1)..LSNLimit :
         /\ AssumeLSNOrderInv(nextP, lsnC)
         /\ lsnP' = nextP
         /\ persistedFloor' = MaxLSN(persistedFloor, nextP)
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -338,6 +401,7 @@ EnvPersistCommit ==
 EnvApplyComplete ==
     /\ phase = "running"
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ ~needsCatchup
     /\ partialApplyLSN = 0
     /\ stagedCount > 0
@@ -349,6 +413,7 @@ EnvApplyComplete ==
        /\ engineMap' = [engineMap EXCEPT ![op.key] = op.val]
        /\ stagedCount' = stagedCount - 1
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnR, lsnF, walMinLSN,
                    wal, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -369,6 +434,7 @@ EnvApplyComplete ==
 EnvApplyStartPartial ==
     /\ phase = "running"
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ ~needsCatchup
     /\ partialApplyLSN = 0
     /\ stagedCount > 0
@@ -376,6 +442,7 @@ EnvApplyStartPartial ==
     /\ partialApplyLSN' = lsnA + 1
     /\ resumePos' = 1
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -396,6 +463,7 @@ EnvApplyStartPartial ==
 EnvApplyFinishPartial ==
     /\ phase = "running"
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ ~needsCatchup
     /\ partialApplyLSN > 0
     /\ stagedCount > 0
@@ -407,6 +475,7 @@ EnvApplyFinishPartial ==
        /\ partialApplyLSN' = 0
        /\ resumePos' = 0
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnR, lsnF, walMinLSN,
                    wal, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -428,6 +497,7 @@ EnvFence ==
     /\ phase = "running"
     /\ ~fenced
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ snapSendPC = "idle"
     /\ fenced' = TRUE
     /\ \E nextCount \in 0..stagedCount :
@@ -435,6 +505,7 @@ EnvFence ==
         /\ stagedCount' = nextCount
     /\ stageGen' = NextStageGen
     /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, needsCatchup, installMarker,
@@ -462,9 +533,11 @@ EnvUnfence ==
        \/ /\ BugUnfenceAfterA1Escalate
           /\ a1Escalated
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ releaseFloorPC = "idle"
     /\ fenced' = FALSE
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, needsCatchup, installMarker,
@@ -489,12 +562,14 @@ EnvUnfence ==
 EnvLatchFatalHealth ==
     /\ phase = "running"
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ ~needsCatchup
     /\ walRegistered
     /\ ~healthLatched
     /\ healthLatched' = TRUE
     /\ healthLatchActive' = TRUE
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -514,12 +589,14 @@ EnvLatchFatalHealth ==
 EnvWALHalt ==
     /\ phase = "running"
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ ~needsCatchup
     /\ walRegistered
     /\ ~walHalted
     /\ walHalted' = TRUE
     /\ walHaltLatched' = TRUE
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -543,6 +620,7 @@ EnvApplyIncomplete ==
     /\ EnableApplyIncompleteAndA1
     /\ phase = "running"
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ snapSendPC = "idle"
     /\ ~needsCatchup
     /\ walRegistered
@@ -550,6 +628,7 @@ EnvApplyIncomplete ==
     /\ applyIncomplete' = TRUE
     /\ stageGen' = NextStageGen
     /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -577,6 +656,7 @@ A1EscalateFencedFollower ==
     /\ fenced
     /\ ~a1Escalated
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ releaseFloorPC = "idle"
     /\ snapSendPC = "idle"
     /\ walRegistered
@@ -590,6 +670,7 @@ A1EscalateFencedFollower ==
     /\ a1Escalated' = TRUE
     /\ stageGen' = NextStageGen
     /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, quarantineMarker,
@@ -612,6 +693,7 @@ ReleaseFloorWriteMarker ==
     /\ phase = "running"
     /\ fenced
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ reclaimPC = "idle"
     /\ snapSendPC = "idle"
     /\ releaseFloorPC = "idle"
@@ -626,6 +708,7 @@ ReleaseFloorWriteMarker ==
            /\ releaseFloorPC' = "marker_written"
            /\ UNCHANGED <<walRegistered, needsCatchup, lsnF>>
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, quarantineMarker,
@@ -645,12 +728,14 @@ ReleaseFloorWriteMarker ==
 ReleaseFloorLatchNeedsCatchup ==
     /\ phase = "running"
     /\ releaseFloorPC = "marker_written"
+    /\ KeepIdle
     /\ needsCatchup' = TRUE
     /\ stagedCount' = 0
     /\ partialApplyLSN' = 0
     /\ resumePos' = 0
     /\ releaseFloorPC' = "latched"
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, installMarker,
@@ -670,11 +755,25 @@ ReleaseFloorLatchNeedsCatchup ==
 ReleaseFloorForgetShard ==
     /\ phase = "running"
     /\ releaseFloorPC = "latched"
+    /\ (~EnableKeepData
+        \/ keepPC \in {"meta_written", "copy_failed"}
+        \/ keptMeta
+        \/ wipeStarted
+        \/ BugKeepForgetsWALBeforeKeptMeta)
     /\ walRegistered' = FALSE
     /\ lsnF' = 0
     /\ lsnP' = IF BugForgetZeroesDiskFacts THEN 0 ELSE lsnP
     /\ lsnR' = IF BugForgetZeroesReplayStart THEN 0 ELSE lsnR
     /\ releaseFloorPC' = "idle"
+    /\ IF EnableKeepData THEN
+           /\ walReleasedBeforeKept' =
+                (walReleasedBeforeKept \/ (~wipeStarted /\ ~keptMeta /\ keepPC /= "copy_failed"))
+           /\ keptInMem' = IF ~wipeStarted /\ keptMeta THEN TRUE ELSE keptInMem
+           /\ keepPC' = "idle"
+           /\ UNCHANGED <<wipeStarted, wholeData, keptWAL, keptMeta, wipePC,
+                          endWipeDone, wholeDataDeleted, staleKeptAfterPartialWipe>>
+       ELSE
+           UNCHANGED keepVars
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnC, lsnD, lsnA, walMinLSN,
                    wal, engineMap, ckptMap,
@@ -719,6 +818,7 @@ ReclaimGenCurrent ==
 ReclaimStart ==
     /\ phase = "running"
     /\ ReclaimInstallIdle
+    /\ KeepIdle
     /\ ~FencedAboveCommit
     /\ reclaimPC = "idle"
     /\ releaseFloorPC = "idle"
@@ -730,6 +830,7 @@ ReclaimStart ==
     /\ reclaimSnapGen' = resetGen
     /\ reclaimStageGen' = stageGen
     /\ UNCHANGED <<stageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -773,6 +874,7 @@ ReclaimCheckpointComplete ==
               /\ reclaimTargetK' = target
               /\ reclaimPC' = "ckpt_done"
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -802,6 +904,7 @@ ReclaimCheckpointDeferred ==
     /\ stageGen' = 0
     /\ reclaimStageGen' = 0
     /\ UNCHANGED staleStageFloor
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -847,6 +950,7 @@ ReclaimPublishFloor ==
     /\ staleStageFloor' = (staleStageFloor \/ stageGen /= reclaimStageGen)
     /\ stageGen' = 0
     /\ reclaimStageGen' = 0
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, wal, engineMap, ckptMap,
                    resetGen, resetAnchor,
                    fenced, needsCatchup, installMarker, quarantineMarker,
@@ -877,6 +981,7 @@ ReclaimAbortStale ==
     /\ stageGen' = 0
     /\ reclaimStageGen' = 0
     /\ UNCHANGED staleStageFloor
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -901,6 +1006,7 @@ SnapshotSendStart ==
     /\ ~fenced
     /\ ~needsCatchup
     /\ installPC = "idle"
+    /\ KeepIdle
     /\ snapSendPC = "idle"
     /\ releaseFloorPC = "idle"
     /\ walRegistered
@@ -914,6 +1020,7 @@ SnapshotSendStart ==
     /\ livePin' = lsnK + 1
     /\ lsnF' = IF lsnF > 0 THEN MinLSN(lsnF, lsnK + 1) ELSE lsnF
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -938,6 +1045,7 @@ SnapshotSendFinish ==
     /\ snapSendMap' = EmptyMap
     /\ livePin' = 0
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -960,6 +1068,7 @@ SnapshotSendFinish ==
 InstallStart ==
     /\ phase = "running"
     /\ installPC = "idle"
+    /\ (~EnableKeepData \/ wipePC = "kept_removed")
     /\ snapSendPC = "idle"
     /\ releaseFloorPC = "idle"
     /\ resetGen < MaxResetGen
@@ -1003,6 +1112,16 @@ InstallStart ==
            /\ UNCHANGED <<walRegistered, lsnF>>
     /\ healthLatched' = IF BugResetClearsHealthEarly THEN FALSE ELSE healthLatched
     /\ stageGen' = NextStageGen
+    /\ IF EnableKeepData THEN
+           /\ wholeData' = FALSE
+           /\ wipePC' = "idle"
+           /\ endWipeDone' = FALSE
+           /\ keptInMem' = FALSE
+           /\ UNCHANGED <<wipeStarted, keptWAL, keptMeta, keepPC,
+                          wholeDataDeleted, walReleasedBeforeKept,
+                          staleKeptAfterPartialWipe>>
+       ELSE
+           UNCHANGED keepVars
     /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnD, walMinLSN, wal, resetGen, resetAnchor,
                    quarantineMarker, diskAnomaly,
@@ -1031,6 +1150,7 @@ InstallCommitFiles ==
         /\ engineHasData' = pair[1]
     /\ installPC' = "verify"
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -1056,6 +1176,7 @@ InstallVerifyCutAndLSN ==
     /\ installLSNVerified' = installLSNValid
     /\ installPC' = "wal_reset"
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -1085,6 +1206,7 @@ InstallAbortBadCut ==
     /\ installLSNValid' = FALSE
     /\ stageGen' = NextStageGen
     /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetAnchor, fenced, needsCatchup, installMarker,
@@ -1117,6 +1239,7 @@ InstallAbortBadLSN ==
     /\ installLSNValid' = FALSE
     /\ stageGen' = NextStageGen
     /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap,
                    resetAnchor, fenced, needsCatchup, installMarker,
@@ -1160,6 +1283,7 @@ InstallAppendWALReset ==
                   /\ UNCHANGED <<lsnP, lsnC, persistedFloor>>
                   /\ installPC' = "coord_reset"
            /\ UNCHANGED installMarker
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnA, lsnR, lsnF, engineMap, ckptMap, fenced,
                    needsCatchup, quarantineMarker, walRegistered,
                    engineHasData, healthLatched, diskAnomaly, crashes,
@@ -1200,6 +1324,7 @@ InstallResetCoordinator ==
            /\ UNCHANGED <<lsnF, walMinLSN>>
     /\ healthLatched' = IF BugClearHealthBeforeMarkerRemoved THEN FALSE ELSE healthLatched
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnD, lsnA, wal, engineMap, ckptMap,
                    resetGen, resetAnchor,
                    fenced, needsCatchup, installMarker, quarantineMarker,
@@ -1218,8 +1343,17 @@ InstallResetCoordinator ==
 InstallRemoveMarker ==
     /\ phase = "running"
     /\ installPC = "remove_marker"
+    /\ (~EnableKeepData \/ endWipeDone \/ BugWipeStartedOutlivesInstall)
     /\ installMarker' = FALSE
     /\ installPC' = "set_watermarks"
+    /\ IF EnableKeepData THEN
+           /\ wholeData' = TRUE
+           /\ endWipeDone' = FALSE
+           /\ UNCHANGED <<wipeStarted, keptWAL, keptMeta, keptInMem, keepPC,
+                          wipePC, wholeDataDeleted, walReleasedBeforeKept,
+                          staleKeptAfterPartialWipe>>
+       ELSE
+           UNCHANGED keepVars
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
@@ -1244,8 +1378,17 @@ InstallRemoveMarker ==
 InstallRemoveMarkerIndeterminate ==
     /\ phase = "running"
     /\ installPC = "remove_marker"
+    /\ (~EnableKeepData \/ endWipeDone \/ BugWipeStartedOutlivesInstall)
     /\ installMarker' = FALSE
     /\ installPC' = "marker_remove_failed"
+    /\ IF EnableKeepData THEN
+           /\ wholeData' = TRUE
+           /\ endWipeDone' = FALSE
+           /\ UNCHANGED <<wipeStarted, keptWAL, keptMeta, keptInMem, keepPC,
+                          wipePC, wholeDataDeleted, walReleasedBeforeKept,
+                          staleKeptAfterPartialWipe>>
+       ELSE
+           UNCHANGED keepVars
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
@@ -1264,12 +1407,114 @@ InstallRemoveMarkerIndeterminate ==
                    walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
+\* Under EnableKeepData, AbortSnapshotInstall is split at every durable I/O
+\* boundary: WriteInstallMarker -> beginWipe (wipe.started + removeKept, or live
+\* non-crash beginWipe failure preserving the verified snapshot) -> WipeLocal +
+\* ForgetShard.
+InstallAbortRestoreMarker ==
+    /\ EnableKeepData
+    /\ phase = "running"
+    /\ installPC = "marker_remove_failed"
+    /\ installMarker' = TRUE
+    /\ installPC' = "abort_marker_restored"
+    /\ UNCHANGED keepVars
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap, resetGen, resetAnchor, fenced,
+                   needsCatchup, quarantineMarker, walRegistered, engineHasData,
+                   stagedCount, partialApplyLSN, resumePos, healthLatched,
+                   diskAnomaly, crashes, releaseFloorPC, reclaimPC,
+                   reclaimSnapGen, reclaimTargetK, snapSendPC, snapSendLSN,
+                   snapSendMap, livePin, installSnapLSN, installSrcWAL,
+                   installSnapMap, installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   a1Escalated, persistedFloor, replayStartFloor,
+                   recoveredFloorBad>>
+
+\* Non-crash failure in beginWipe(false) during AbortSnapshotInstall after
+\* WriteInstallMarker succeeded: markerOK = false so installed snapshot files
+\* are preserved and the shard stays registered at installSnapLSN + 1.
+InstallAbortBeginWipeFail ==
+    /\ EnableKeepData
+    /\ phase = "running"
+    /\ installPC = "abort_marker_restored"
+    /\ lsnA' = installSnapLSN
+    /\ engineMap' = ckptMap
+    /\ walRegistered' = TRUE
+    /\ lsnF' = installSnapLSN + 1
+    /\ a1Escalated' = FALSE
+    /\ installPC' = "idle"
+    /\ installSnapLSN' = 0
+    /\ installSrcWAL' = <<>>
+    /\ installSnapMap' = EmptyMap
+    /\ installCutValid' = FALSE
+    /\ installLSNValid' = FALSE
+    /\ installCutVerified' = FALSE
+    /\ installLSNVerified' = FALSE
+    /\ installWALResetDone' = FALSE
+    /\ installCoordResetDone' = FALSE
+    /\ \E indet \in {FALSE, TRUE} :
+        IF indet THEN
+            /\ wipeStarted' = TRUE
+            /\ keptInMem' = FALSE
+        ELSE
+            /\ UNCHANGED <<wipeStarted, keptInMem>>
+    /\ UNCHANGED <<wholeData, keptWAL, keptMeta, keepPC, wipePC, endWipeDone,
+                   wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnR, walMinLSN, wal, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   recoveredValid, recoveredCommit, recoveredLSN, recoveredMap,
+                   installedValid, recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   persistedFloor, replayStartFloor, recoveredFloorBad>>
+
+\* Durable I/O (AbortSnapshotInstall): beginWipe(false) writes wipe.started and
+\* clears any kept files strictly before AbortSnapshotInstall wipes snapshot files.
+InstallAbortWriteWipeStarted ==
+    /\ EnableKeepData
+    /\ phase = "running"
+    /\ installPC = "abort_marker_restored"
+    /\ wipeStarted' = IF BugWipeWithoutStartedMarker THEN wipeStarted ELSE TRUE
+    /\ keptInMem' = FALSE
+    /\ keptWAL' = IF BugPartialWipeLeavesKeptMeta THEN keptWAL ELSE FALSE
+    /\ keptMeta' = IF BugPartialWipeLeavesKeptMeta THEN keptMeta ELSE FALSE
+    /\ installPC' = "abort_wipe_started"
+    /\ UNCHANGED <<wholeData, keepPC, wipePC, endWipeDone, wholeDataDeleted,
+                   walReleasedBeforeKept, staleKeptAfterPartialWipe>>
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap, resetGen, resetAnchor, fenced,
+                   needsCatchup, installMarker, quarantineMarker, walRegistered,
+                   engineHasData, stagedCount, partialApplyLSN, resumePos,
+                   healthLatched, diskAnomaly, crashes, releaseFloorPC,
+                   reclaimPC, reclaimSnapGen, reclaimTargetK, snapSendPC,
+                   snapSendLSN, snapSendMap, livePin, installSnapLSN,
+                   installSrcWAL, installSnapMap, installCutValid,
+                   installLSNValid, installCutVerified, installLSNVerified,
+                   installWALResetDone, installCoordResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   a1Escalated, persistedFloor, replayStartFloor,
+                   recoveredFloorBad>>
+
 \* ResetFromSnapshot rollback or AbortSnapshotInstall
 \* restores durable installMarker BEFORE wiping installed snapshot files, then
 \* forgets the shard safely (matching shard/runtime_install.go).
 InstallAbortRestoreMarkerAndWipe ==
     /\ phase = "running"
-    /\ installPC = "marker_remove_failed"
+    /\ \/ (~EnableKeepData /\ installPC = "marker_remove_failed")
+       \/ (EnableKeepData /\ installPC = "abort_wipe_started")
     /\ installMarker' = TRUE
     /\ lsnK' = 0
     /\ lsnA' = 0
@@ -1293,6 +1538,14 @@ InstallAbortRestoreMarkerAndWipe ==
     /\ installLSNVerified' = FALSE
     /\ installWALResetDone' = FALSE
     /\ installCoordResetDone' = FALSE
+    /\ IF EnableKeepData THEN
+           /\ wholeData' = FALSE
+           /\ endWipeDone' = FALSE
+           /\ UNCHANGED <<wipeStarted, keptWAL, keptMeta, keptInMem, keepPC,
+                          wipePC, wholeDataDeleted, walReleasedBeforeKept,
+                          staleKeptAfterPartialWipe>>
+       ELSE
+           UNCHANGED keepVars
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
     /\ UNCHANGED <<phase, lsnD, walMinLSN,
                    wal,
@@ -1342,6 +1595,7 @@ InstallAbortMarkerUnavailable ==
     /\ installWALResetDone' = FALSE
     /\ installCoordResetDone' = FALSE
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnR, walMinLSN,
                    wal,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -1367,6 +1621,7 @@ InstallSetWatermarks ==
     /\ installedLSNMismatch' = (installedLSNMismatch \/ ~installLSNVerified)
     /\ installPC' = "register_wal"
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnP, lsnC, lsnD, lsnR, lsnF, walMinLSN, wal, ckptMap,
                    resetGen,
                    resetAnchor, fenced, needsCatchup, installMarker,
@@ -1414,6 +1669,7 @@ InstallComplete ==
     /\ installWALResetDone' = FALSE
     /\ installCoordResetDone' = FALSE
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, installMarker, quarantineMarker,
@@ -1473,14 +1729,25 @@ DropVolatileOnCrash ==
     /\ installCoordResetDone' = FALSE
     /\ recoveredValid' = FALSE
     /\ installedValid' = FALSE
+    /\ keptInMem' = FALSE
+    /\ keepPC' = "idle"
+    /\ wipePC' = "idle"
+    /\ endWipeDone' = FALSE
+
+KeepDurableUnchanged ==
+    UNCHANGED <<wipeStarted, wholeData, keptWAL, keptMeta,
+                wholeDataDeleted, walReleasedBeforeKept,
+                staleKeptAfterPartialWipe>>
 
 CrashClean ==
     /\ \/ (phase = "running" /\ crashes < MaxCrashes)
        \/ (phase = "quarantine_move" /\ quarantineMarker /\ crashes <= MaxCrashes)
+       \/ (EnableKeepData /\ phase = "recover_keep" /\ installMarker /\ crashes <= MaxCrashes)
     /\ phase' = "crashed"
     /\ crashes' = crashes + 1
     /\ lsnC' = lsnP
     /\ DropVolatileOnCrash
+    /\ KeepDurableUnchanged
     /\ UNCHANGED <<lsnK, lsnP, lsnD, lsnR, walMinLSN, wal, ckptMap,
                    resetAnchor,
                    installMarker, quarantineMarker,
@@ -1505,6 +1772,7 @@ CrashAnomalyKAheadOfD ==
     /\ persistedFloor' = MinLSN(lsnP, lsnK - 1)
     /\ lsnC' = MinLSN(lsnP, lsnK - 1)
     /\ DropVolatileOnCrash
+    /\ KeepDurableUnchanged
     /\ UNCHANGED <<lsnK, lsnR, walMinLSN, ckptMap, resetAnchor,
                    installMarker, quarantineMarker,
                    engineHasData, recoveredCommit, recoveredLSN,
@@ -1530,6 +1798,7 @@ CrashAnomalyWALEmptyWithData ==
     /\ replayStartFloor' = 0
     /\ walMinLSN' = 1
     /\ DropVolatileOnCrash
+    /\ KeepDurableUnchanged
     /\ UNCHANGED <<lsnK, ckptMap, resetAnchor,
                    installMarker, quarantineMarker, engineHasData,
                    recoveredCommit, recoveredLSN, recoveredMap,
@@ -1553,6 +1822,7 @@ CrashAnomalyReplayStartGap ==
     /\ replayStartFloor' = 2
     /\ lsnC' = lsnP
     /\ DropVolatileOnCrash
+    /\ KeepDurableUnchanged
     /\ UNCHANGED <<lsnK, lsnP, lsnD, walMinLSN, wal, ckptMap,
                    resetAnchor,
                    installMarker, quarantineMarker,
@@ -1576,6 +1846,7 @@ CrashAnomalyResetAnchorAhead ==
     /\ resetAnchor' = 1
     /\ lsnC' = lsnP
     /\ DropVolatileOnCrash
+    /\ KeepDurableUnchanged
     /\ UNCHANGED <<lsnK, lsnP, lsnD, lsnR, walMinLSN, wal, ckptMap,
                    installMarker, quarantineMarker,
                    engineHasData, recoveredCommit, recoveredLSN,
@@ -1599,6 +1870,7 @@ CrashAnomalyFirstWALPastK ==
     /\ walMinLSN' = 2
     /\ lsnC' = lsnP
     /\ DropVolatileOnCrash
+    /\ KeepDurableUnchanged
     /\ UNCHANGED <<lsnK, lsnP, lsnD, lsnR, wal, ckptMap,
                    resetAnchor,
                    installMarker, quarantineMarker,
@@ -1667,6 +1939,7 @@ CompleteRecoveryReplay ==
     /\ fenced' = FALSE
     /\ phase' = "running"
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<lsnK, lsnP, lsnD, lsnR, walMinLSN, wal, ckptMap,
                    resetGen, resetAnchor,
                    needsCatchup, installMarker, quarantineMarker,
@@ -1680,12 +1953,44 @@ CompleteRecoveryReplay ==
                    healthLatchActive, walHalted,
                    walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor>>
 
+\* KeepOrDeleteOnRecovery governs how recovery-to-catchup actions interact with
+\* local files when EnableKeepData is TRUE:
+\* - If wipeStarted = TRUE (or BugRecoveryDeletesLocalData): wipe local files
+\*   and remove any orphaned kept.json/wal-* (unless BugPartialWipeLeavesKeptMeta).
+\* - If ~wipeStarted /\ keptMeta: keep files intact and reload keptInMem = TRUE.
+\* - If ~wipeStarted /\ ~keptMeta /\ ~BugRecoveryDeletesLocalData: recovery must
+\*   use the split Rule #8 keep pipeline (RecoverWriteMarkerForKeep /
+\*   KeepCopyPrivateWAL -> KeepWriteKeptMeta -> KeepFinishAndReleaseSharedWAL).
+KeepOrDeleteOnRecovery ==
+    IF ~EnableKeepData THEN
+        UNCHANGED keepVars
+    ELSE
+        /\ (wipeStarted \/ BugRecoveryDeletesLocalData \/ keptMeta)
+        /\ IF wipeStarted \/ BugRecoveryDeletesLocalData THEN
+               /\ wholeDataDeleted' = (wholeDataDeleted \/ (~wipeStarted /\ wholeData))
+               /\ wholeData' = FALSE
+               /\ keptInMem' = FALSE
+               /\ IF BugPartialWipeLeavesKeptMeta THEN
+                      /\ staleKeptAfterPartialWipe' = (staleKeptAfterPartialWipe \/ (wipeStarted /\ (keptMeta \/ keptWAL)))
+                      /\ UNCHANGED <<keptWAL, keptMeta>>
+                  ELSE
+                      /\ keptWAL' = FALSE
+                      /\ keptMeta' = FALSE
+                      /\ UNCHANGED staleKeptAfterPartialWipe
+               /\ UNCHANGED <<wipeStarted, keepPC, wipePC, endWipeDone, walReleasedBeforeKept>>
+           ELSE
+               /\ keptInMem' = TRUE
+               /\ UNCHANGED <<wipeStarted, wholeData, keptWAL, keptMeta, keepPC, wipePC,
+                              endWipeDone, wholeDataDeleted, walReleasedBeforeKept,
+                              staleKeptAfterPartialWipe>>
+
 \* Recovery disjunct 1a: durable install marker present -> enterCatchupEmptyLocked
-\* (wipes local state, appends RecShardReset(0,0,0) zeroing D/R, latches needsCatchup).
+\* (wipes local state when wipeStarted or ~EnableKeepData, or reloads keptMeta).
 RecoverInstallMarker ==
     /\ phase = "crashed"
     /\ installMarker
     /\ ~quarantineMarker
+    /\ KeepOrDeleteOnRecovery
     /\ lsnK' = 0
     /\ lsnA' = 0
     /\ lsnC' = 0
@@ -1731,6 +2036,7 @@ RecoverInstallMarker ==
 RecoverQuarantineMarker ==
     /\ phase = "crashed"
     /\ quarantineMarker
+    /\ KeepOrDeleteOnRecovery
     /\ lsnK' = 0
     /\ lsnA' = 0
     /\ lsnC' = 0
@@ -1782,6 +2088,7 @@ RecoverQuarantineKAheadOfD ==
     /\ quarantineMarker' = IF BugQuarantineSkipsMarkerFirst THEN FALSE ELSE TRUE
     /\ phase' = "quarantine_move"
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -1809,6 +2116,7 @@ RecoverQuarantineWALEmptyWithData ==
     /\ quarantineMarker' = IF BugQuarantineSkipsMarkerFirst THEN FALSE ELSE TRUE
     /\ phase' = "quarantine_move"
     /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED keepVars
     /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
                    wal, engineMap, ckptMap,
                    resetGen, resetAnchor, fenced, needsCatchup, installMarker,
@@ -1828,6 +2136,7 @@ RecoverQuarantineWALEmptyWithData ==
 
 QuarantineMoveFilesAndFinish ==
     /\ phase = "quarantine_move"
+    /\ KeepOrDeleteOnRecovery
     /\ lsnK' = 0
     /\ lsnA' = 0
     /\ lsnC' = 0
@@ -1870,6 +2179,7 @@ QuarantineMoveFilesAndFinish ==
                    recoveredFloorBad>>
 
 FinishMissingPrefixResetEmpty ==
+    /\ KeepOrDeleteOnRecovery
     /\ lsnK' = 0
     /\ lsnA' = 0
     /\ lsnC' = 0
@@ -1984,6 +2294,464 @@ RecoverReplayFromCheckpoint ==
     /\ CompleteRecoveryReplay
 
 -----------------------------------------------------------------------------
+\* Rule #8 Split KeepData Durable I/O Actions (gated by EnableKeepData).
+\* Every durable I/O boundary (write install.inprogress, copy private WAL,
+\* write kept.json, reset/forget shared WAL, write wipe.started, remove kept
+\* files, wipe local files, remove wipe.started, remove install.inprogress)
+\* is modeled as a separate action with crashes and live non-crash errors
+\* permitted between every pair.
+
+\* Recovery step 0 (when install.inprogress is not yet on disk): durably write
+\* install.inprogress before copying the private WAL.
+RecoverWriteMarkerForKeep ==
+    /\ EnableKeepData
+    /\ ~wipeStarted
+    /\ ~keptMeta
+    /\ ~BugRecoveryDeletesLocalData
+    /\ \/ (phase = "crashed" /\ ~installMarker /\ (quarantineMarker \/ (~(lsnK > lsnD) /\ ~(lsnD = 0 /\ engineHasData) /\ DetectedMissingPrefix)))
+       \/ (phase = "quarantine_move")
+    /\ installMarker' = TRUE
+    /\ phase' = "recover_keep"
+    /\ keepPC' = "idle"
+    /\ UNCHANGED <<wipeStarted, wholeData, keptWAL, keptMeta, keptInMem,
+                   wipePC, endWipeDone, wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
+                   engineMap, ckptMap, resetGen, resetAnchor, fenced, needsCatchup,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly, crashes,
+                   releaseFloorPC, reclaimPC, reclaimSnapGen, reclaimTargetK,
+                   stageGen, reclaimStageGen, staleStageFloor,
+                   snapSendPC, snapSendLSN, snapSendMap, livePin, installPC,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone, installCoordResetDone,
+                   recoveredValid, recoveredCommit, recoveredLSN, recoveredMap,
+                   installedValid, recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   a1Escalated, persistedFloor, replayStartFloor, recoveredFloorBad>>
+
+\* Durable I/O 1 (Keep): copy retained shard WAL records to private WAL in keepFS.
+\* Enabled both on live escalation (releaseFloorPC = "latched") and during
+\* startup recovery (either from crashed with durable installMarker, or from
+\* recover_keep after RecoverWriteMarkerForKeep).
+KeepCopyPrivateWAL ==
+    /\ EnableKeepData
+    /\ keepPC = "idle"
+    /\ ~wipeStarted
+    /\ ~keptMeta
+    /\ ~BugRecoveryDeletesLocalData
+    /\ \/ /\ phase = "running"
+          /\ releaseFloorPC = "latched"
+          /\ phase' = "running"
+       \/ /\ phase = "crashed"
+          /\ installMarker
+          /\ phase' = "recover_keep"
+       \/ /\ phase = "recover_keep"
+          /\ phase' = "recover_keep"
+    /\ keptWAL' = TRUE
+    /\ keepPC' = "copied_wal"
+    /\ UNCHANGED <<wipeStarted, wholeData, keptMeta, keptInMem, wipePC,
+                   endWipeDone, wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
+                   engineMap, ckptMap, resetGen, resetAnchor, fenced, needsCatchup,
+                   installMarker, quarantineMarker, walRegistered, engineHasData,
+                   stagedCount, partialApplyLSN, resumePos, healthLatched,
+                   diskAnomaly, crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, stageGen, reclaimStageGen, staleStageFloor,
+                   snapSendPC, snapSendLSN, snapSendMap, livePin, installPC,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone, installCoordResetDone,
+                   recoveredValid, recoveredCommit, recoveredLSN, recoveredMap,
+                   installedValid, recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   a1Escalated, persistedFloor, replayStartFloor, recoveredFloorBad>>
+
+\* Non-crash I/O failure during KeepCopyPrivateWAL (e.g. ENOSPC on keepFS):
+\* - Live escalation: cleans partial copy, logs error, and still permits
+\*   ReleaseFloorForgetShard so other shards on the shared WAL do not stall.
+\* - Startup recovery: cleans partial copy and fails mount without deleting
+\*   local files or releasing shared WAL (allowing later retry once space frees).
+KeepCopyPrivateWALFail ==
+    /\ EnableKeepData
+    /\ keepPC = "idle"
+    /\ ~wipeStarted
+    /\ ~keptMeta
+    /\ ~BugRecoveryDeletesLocalData
+    /\ \/ /\ phase = "running"
+          /\ releaseFloorPC = "latched"
+          /\ phase' = "running"
+          /\ keptWAL' = FALSE
+          /\ keepPC' = "copy_failed"
+       \/ /\ \/ (phase = "crashed" /\ installMarker)
+             \/ (phase = "recover_keep")
+          /\ phase' = "crashed"
+          /\ keptWAL' = FALSE
+          /\ keepPC' = "idle"
+    /\ UNCHANGED <<wipeStarted, wholeData, keptMeta, keptInMem, wipePC,
+                   endWipeDone, wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
+                   engineMap, ckptMap, resetGen, resetAnchor, fenced, needsCatchup,
+                   installMarker, quarantineMarker, walRegistered, engineHasData,
+                   stagedCount, partialApplyLSN, resumePos, healthLatched,
+                   diskAnomaly, crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, stageGen, reclaimStageGen, staleStageFloor,
+                   snapSendPC, snapSendLSN, snapSendMap, livePin, installPC,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone, installCoordResetDone,
+                   recoveredValid, recoveredCommit, recoveredLSN, recoveredMap,
+                   installedValid, recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   a1Escalated, persistedFloor, replayStartFloor, recoveredFloorBad>>
+
+\* Durable I/O 2 (Keep): atomically write and fsync 4 KiB-aligned kept.json.
+KeepWriteKeptMeta ==
+    /\ EnableKeepData
+    /\ phase \in {"running", "recover_keep"}
+    /\ keepPC = "copied_wal"
+    /\ keptMeta' = TRUE
+    /\ keptInMem' = TRUE
+    /\ keepPC' = "meta_written"
+    /\ UNCHANGED <<wipeStarted, wholeData, keptWAL, wipePC, endWipeDone,
+                   wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED baseVars
+
+\* Non-crash I/O failure during KeepWriteKeptMeta (write/rename/SyncDir error
+\* after KeepCopyPrivateWAL):
+\* - Live escalation: best-effort removeKept (may succeed or leave orphan wal-*),
+\*   logs error, and allows ReleaseFloorForgetShard to proceed without stalling
+\*   other shards on the shared WAL.
+\* - Startup recovery: best-effort removeKept and fails mount without deleting
+\*   local files or releasing shared WAL (allowing later retry).
+KeepWriteKeptMetaFail ==
+    /\ EnableKeepData
+    /\ keepPC = "copied_wal"
+    /\ ~wipeStarted
+    /\ ~keptMeta
+    /\ ~BugRecoveryDeletesLocalData
+    /\ \/ /\ phase = "running"
+          /\ releaseFloorPC = "latched"
+          /\ phase' = "running"
+          /\ keepPC' = "copy_failed"
+       \/ /\ phase = "recover_keep"
+          /\ phase' = "crashed"
+          /\ keepPC' = "idle"
+    /\ keptWAL' \in {FALSE, TRUE}
+    /\ UNCHANGED <<wipeStarted, wholeData, keptMeta, keptInMem, wipePC,
+                   endWipeDone, wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
+                   engineMap, ckptMap, resetGen, resetAnchor, fenced,
+                   needsCatchup, installMarker, quarantineMarker, walRegistered,
+                   engineHasData, stagedCount, partialApplyLSN, resumePos,
+                   healthLatched, diskAnomaly, crashes, releaseFloorPC,
+                   reclaimPC, reclaimSnapGen, reclaimTargetK, stageGen,
+                   reclaimStageGen, staleStageFloor, snapSendPC, snapSendLSN,
+                   snapSendMap, livePin, installPC, installSnapLSN,
+                   installSrcWAL, installSnapMap, installCutValid,
+                   installLSNValid, installCutVerified, installLSNVerified,
+                   installWALResetDone, installCoordResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   a1Escalated, persistedFloor, replayStartFloor,
+                   recoveredFloorBad>>
+
+\* Durable I/O 3 (Keep recovery): KeepLocal + AppendShardReset(0,0,0) + ForgetShard
+\* after kept.json is durable on disk. When quarantineMarker is TRUE, removing
+\* quarantine.inprogress is a separate durable I/O step (KeepRemoveQuarantineMarker).
+KeepFinishAndReleaseSharedWAL ==
+    /\ EnableKeepData
+    /\ phase = "recover_keep"
+    /\ (keepPC = "meta_written" \/ (BugKeepForgetsWALBeforeKeptMeta /\ keepPC /= "clear_quarantine"))
+    /\ lsnK' = 0
+    /\ lsnA' = 0
+    /\ lsnC' = 0
+    /\ lsnP' = 0
+    /\ persistedFloor' = 0
+    /\ lsnD' = 0
+    /\ lsnR' = 0
+    /\ replayStartFloor' = 0
+    /\ lsnF' = 0
+    /\ walMinLSN' = 1
+    /\ wal' = <<>>
+    /\ resetGen' = resetGen + 1
+    /\ resetAnchor' = 0
+    /\ engineMap' = EmptyMap
+    /\ ckptMap' = EmptyMap
+    /\ recoveredMap' = EmptyMap
+    /\ engineHasData' = FALSE
+    /\ stagedCount' = 0
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ installMarker' = TRUE
+    /\ needsCatchup' = TRUE
+    /\ fenced' = TRUE
+    /\ walRegistered' = FALSE
+    /\ diskAnomaly' = FALSE
+    /\ phase' = IF quarantineMarker THEN "recover_keep" ELSE "running"
+    /\ stageGen' = NextStageGen
+    /\ walReleasedBeforeKept' = (walReleasedBeforeKept \/ ~keptMeta)
+    /\ keptInMem' = keptMeta
+    /\ keepPC' = IF quarantineMarker THEN "clear_quarantine" ELSE "idle"
+    /\ UNCHANGED <<wipeStarted, wholeData, keptWAL, keptMeta, wipePC,
+                   endWipeDone, wholeDataDeleted, staleKeptAfterPartialWipe>>
+    /\ UNCHANGED <<quarantineMarker, reclaimStageGen, staleStageFloor,
+                   healthLatched, crashes, releaseFloorPC, reclaimPC,
+                   reclaimSnapGen, reclaimTargetK, snapSendPC, snapSendLSN,
+                   snapSendMap, livePin, installPC, installSnapLSN,
+                   installSrcWAL, installSnapMap, installCutValid,
+                   installLSNValid, installCutVerified, installLSNVerified,
+                   installWALResetDone, installCoordResetDone, recoveredValid,
+                   recoveredCommit, recoveredLSN, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   a1Escalated, recoveredFloorBad>>
+
+\* Durable I/O 4 (Keep quarantine recovery): remove quarantine.inprogress strictly
+\* after enterCatchupEmptyLocked (install.inprogress + kept.json + WAL reset/forget).
+KeepRemoveQuarantineMarker ==
+    /\ EnableKeepData
+    /\ phase = "recover_keep"
+    /\ keepPC = "clear_quarantine"
+    /\ quarantineMarker
+    /\ quarantineMarker' = FALSE
+    /\ phase' = "running"
+    /\ keepPC' = "idle"
+    /\ UNCHANGED <<wipeStarted, wholeData, keptWAL, keptMeta, keptInMem, wipePC,
+                   endWipeDone, wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED <<lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
+                   engineMap, ckptMap, resetGen, resetAnchor, fenced,
+                   needsCatchup, installMarker, walRegistered, engineHasData,
+                   stagedCount, partialApplyLSN, resumePos, healthLatched,
+                   diskAnomaly, crashes, releaseFloorPC, reclaimPC,
+                   reclaimSnapGen, reclaimTargetK, stageGen, reclaimStageGen,
+                   staleStageFloor, snapSendPC, snapSendLSN, snapSendMap,
+                   livePin, installPC, installSnapLSN, installSrcWAL,
+                   installSnapMap, installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   a1Escalated, persistedFloor, replayStartFloor,
+                   recoveredFloorBad>>
+
+\* Non-crash I/O error removing quarantine.inprogress after KeepFinishAndReleaseSharedWAL:
+\* OpenRuntime fails cleanly without deleting local files (quarantine.inprogress
+\* may remain or have been unlinked indeterminately; install.inprogress and
+\* kept.json remain durable on disk for retry).
+KeepRemoveQuarantineMarkerFail ==
+    /\ EnableKeepData
+    /\ phase = "recover_keep"
+    /\ keepPC = "clear_quarantine"
+    /\ quarantineMarker
+    /\ phase' = "crashed"
+    /\ quarantineMarker' \in {TRUE, FALSE}
+    /\ lsnC' = lsnP
+    /\ DropVolatileOnCrash
+    /\ KeepDurableUnchanged
+    /\ UNCHANGED <<lsnK, lsnP, lsnD, lsnR, walMinLSN, wal, ckptMap,
+                   resetAnchor, installMarker, engineHasData, diskAnomaly,
+                   crashes, recoveredCommit, recoveredLSN, recoveredMap,
+                   recoveryMissingPrefix, installedLSNMismatch, persistedFloor,
+                   replayStartFloor, recoveredFloorBad>>
+
+\* Durable I/O 1a (WipeForInstall): durably write install.inprogress and latch
+\* needsCatchup + fence BEFORE releasing unfenceMu and acquiring reclaimMu/applyMu.
+\* A crash or non-crash failure between InstallWriteMarker and
+\* InstallWriteWipeStarted leaves wipe.started absent so recovery keeps files.
+InstallWriteMarker ==
+    /\ EnableKeepData
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ wipePC = "idle"
+    /\ keepPC = "idle"
+    /\ snapSendPC = "idle"
+    /\ releaseFloorPC = "idle"
+    /\ resetGen < MaxResetGen
+    /\ (fenced \/ needsCatchup)
+    /\ installMarker' = TRUE
+    /\ needsCatchup' = TRUE
+    /\ fenced' = TRUE
+    /\ stagedCount' = 0
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ wipePC' = "install_marker_written"
+    /\ UNCHANGED <<wipeStarted, wholeData, keptWAL, keptMeta, keptInMem, keepPC,
+                   endWipeDone, wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap, resetGen, resetAnchor,
+                   quarantineMarker, walRegistered, engineHasData, healthLatched,
+                   diskAnomaly, crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, stageGen, reclaimStageGen, staleStageFloor,
+                   snapSendPC, snapSendLSN, snapSendMap, livePin, installPC,
+                   installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid, installCutVerified,
+                   installLSNVerified, installWALResetDone, installCoordResetDone,
+                   recoveredValid, recoveredCommit, recoveredLSN, recoveredMap,
+                   installedValid, recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   a1Escalated, persistedFloor, replayStartFloor, recoveredFloorBad>>
+
+\* Durable I/O 1b (WipeForInstall): write durable wipe.started and clear in-memory
+\* Runtime.kept BEFORE touching kept.json/wal-* or deleting engine files.
+InstallWriteWipeStarted ==
+    /\ EnableKeepData
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ wipePC = "install_marker_written"
+    /\ keepPC = "idle"
+    /\ snapSendPC = "idle"
+    /\ releaseFloorPC = "idle"
+    /\ wipeStarted' = IF BugWipeWithoutStartedMarker THEN wipeStarted ELSE TRUE
+    /\ keptInMem' = FALSE
+    /\ wipePC' = "marker_written"
+    /\ UNCHANGED <<wholeData, keptWAL, keptMeta, keepPC,
+                   endWipeDone, wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED baseVars
+
+\* Non-crash I/O error writing wipe.started during WipeForInstall:
+\* - Clean failure: wipe.started is absent and keptInMem remains intact for retry.
+\* - Indeterminate failure: wipe.started may be on disk and keptInMem is cleared.
+\* Either way engine files are untouched (wholeData unchanged) and process stays alive.
+InstallWriteWipeStartedFail ==
+    /\ EnableKeepData
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ wipePC = "install_marker_written"
+    /\ keepPC = "idle"
+    /\ snapSendPC = "idle"
+    /\ releaseFloorPC = "idle"
+    /\ wipePC' = "idle"
+    /\ \E indet \in {FALSE, TRUE} :
+        IF indet THEN
+            /\ wipeStarted' = TRUE
+            /\ keptInMem' = FALSE
+        ELSE
+            /\ UNCHANGED <<wipeStarted, keptInMem>>
+    /\ UNCHANGED <<wholeData, keptWAL, keptMeta, keepPC, endWipeDone,
+                   wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED baseVars
+
+\* Durable I/O 2 (WipeForInstall): remove kept.json and private WAL after
+\* wipe.started is durable on disk.
+InstallRemoveKept ==
+    /\ EnableKeepData
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ wipePC = "marker_written"
+    /\ keptInMem' = FALSE
+    /\ keptWAL' = IF BugPartialWipeLeavesKeptMeta THEN keptWAL ELSE FALSE
+    /\ keptMeta' = IF BugPartialWipeLeavesKeptMeta THEN keptMeta ELSE FALSE
+    /\ wipePC' = "kept_removed"
+    /\ UNCHANGED <<wipeStarted, wholeData, keepPC, endWipeDone,
+                   wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED baseVars
+
+\* Non-crash I/O error in removeKept(fs) after wipe.started is durable:
+\* WipeForInstall returns early BEFORE WipeLocal (wholeData remains intact),
+\* keptInMem stays FALSE, and kept.json may or may not have been removed before
+\* the error. A subsequent retry of WipeForInstall or crash recovery finishes
+\* cleaning any remaining kept files.
+InstallRemoveKeptFail ==
+    /\ EnableKeepData
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ wipePC = "marker_written"
+    /\ wipePC' = "idle"
+    /\ keptInMem' = FALSE
+    /\ \E metaGone \in {FALSE, TRUE} :
+        keptMeta' = IF metaGone THEN FALSE ELSE keptMeta
+    /\ UNCHANGED <<wipeStarted, wholeData, keptWAL, keepPC, endWipeDone,
+                   wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED baseVars
+
+\* Durable I/O (ResetFromSnapshot): remove wipe.started while install.inprogress
+\* is still durable on disk, once the installed snapshot is verified and
+\* committed to WAL and coordinator. A crash after this keeps the complete
+\* newly installed snapshot files.
+InstallEndWipe ==
+    /\ EnableKeepData
+    /\ phase = "running"
+    /\ installPC = "remove_marker"
+    /\ ~endWipeDone
+    /\ ~BugWipeStartedOutlivesInstall
+    /\ wipeStarted' = FALSE
+    /\ wholeData' = TRUE
+    /\ endWipeDone' = TRUE
+    /\ UNCHANGED <<keptWAL, keptMeta, keptInMem, keepPC, wipePC,
+                   wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED baseVars
+
+\* Non-crash I/O error removing wipe.started during ResetFromSnapshot:
+\* install.inprogress was never touched and stays durable on disk, so rollback
+\* returns cleanly to installPC = "idle" while keeping the process alive for
+\* a live retry of WipeForInstall. Models both clean failure (wipe.started still
+\* present) and indeterminate unlink (wipe.started removed before SyncDir error,
+\* leaving the verified snapshot files complete on disk with wholeData = TRUE).
+InstallEndWipeFail ==
+    /\ EnableKeepData
+    /\ phase = "running"
+    /\ installPC = "remove_marker"
+    /\ ~endWipeDone
+    /\ lsnK' = 0
+    /\ lsnA' = 0
+    /\ lsnC' = 0
+    /\ lsnP' = 0
+    /\ persistedFloor' = 0
+    /\ lsnR' = 0
+    /\ replayStartFloor' = 0
+    /\ engineMap' = EmptyMap
+    /\ ckptMap' = EmptyMap
+    /\ engineHasData' = FALSE
+    /\ walRegistered' = FALSE
+    /\ lsnF' = 0
+    /\ installPC' = "idle"
+    /\ installSnapLSN' = 0
+    /\ installSrcWAL' = <<>>
+    /\ installSnapMap' = EmptyMap
+    /\ installCutValid' = FALSE
+    /\ installLSNValid' = FALSE
+    /\ installCutVerified' = FALSE
+    /\ installLSNVerified' = FALSE
+    /\ installWALResetDone' = FALSE
+    /\ installCoordResetDone' = FALSE
+    /\ \E unlinked \in {FALSE, TRUE} :
+        IF unlinked THEN
+            /\ wipeStarted' = FALSE
+            /\ wholeData' = TRUE
+        ELSE
+            /\ UNCHANGED wipeStarted
+            /\ wholeData' = FALSE
+    /\ endWipeDone' = FALSE
+    /\ UNCHANGED <<keptWAL, keptMeta, keptInMem, keepPC, wipePC,
+                   wholeDataDeleted, walReleasedBeforeKept,
+                   staleKeptAfterPartialWipe>>
+    /\ UNCHANGED <<stageGen, reclaimStageGen, staleStageFloor,
+                   phase, lsnD, walMinLSN, wal, resetGen, resetAnchor, fenced,
+                   needsCatchup, installMarker, quarantineMarker, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   recoveredValid, recoveredCommit, recoveredLSN, recoveredMap,
+                   installedValid, recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
+                   a1Escalated, recoveredFloorBad>>
+
+-----------------------------------------------------------------------------
 Next ==
     \/ EnvStageAndSync
     \/ EnvAdvanceCommit
@@ -2000,6 +2768,14 @@ Next ==
     \/ ReleaseFloorWriteMarker
     \/ ReleaseFloorLatchNeedsCatchup
     \/ ReleaseFloorForgetShard
+    \/ RecoverWriteMarkerForKeep
+    \/ KeepCopyPrivateWAL
+    \/ KeepCopyPrivateWALFail
+    \/ KeepWriteKeptMeta
+    \/ KeepWriteKeptMetaFail
+    \/ KeepFinishAndReleaseSharedWAL
+    \/ KeepRemoveQuarantineMarker
+    \/ KeepRemoveQuarantineMarkerFail
     \/ ReclaimStart
     \/ ReclaimCheckpointComplete
     \/ ReclaimCheckpointDeferred
@@ -2007,6 +2783,11 @@ Next ==
     \/ ReclaimAbortStale
     \/ SnapshotSendStart
     \/ SnapshotSendFinish
+    \/ InstallWriteMarker
+    \/ InstallWriteWipeStarted
+    \/ InstallWriteWipeStartedFail
+    \/ InstallRemoveKept
+    \/ InstallRemoveKeptFail
     \/ InstallStart
     \/ InstallCommitFiles
     \/ InstallVerifyCutAndLSN
@@ -2014,8 +2795,13 @@ Next ==
     \/ InstallAbortBadLSN
     \/ InstallAppendWALReset
     \/ InstallResetCoordinator
+    \/ InstallEndWipe
+    \/ InstallEndWipeFail
     \/ InstallRemoveMarker
     \/ InstallRemoveMarkerIndeterminate
+    \/ InstallAbortRestoreMarker
+    \/ InstallAbortBeginWipeFail
+    \/ InstallAbortWriteWipeStarted
     \/ InstallAbortRestoreMarkerAndWipe
     \/ InstallAbortMarkerUnavailable
     \/ InstallSetWatermarks
@@ -2059,6 +2845,7 @@ Quiescent ==
     /\ reclaimPC = "idle"
     /\ releaseFloorPC = "idle"
     /\ snapSendPC = "idle"
+    /\ KeepIdle
 
 Finished ==
     /\ BoundsExhausted
@@ -2112,7 +2899,7 @@ SnapshotEqualsCommittedPrefix ==
 
 InstallMarkerSurvivesCrash ==
     /\ (phase = "running" /\ installPC = "idle" /\ ~walRegistered) => installMarker
-    /\ (installPC \in {"wiped", "verify", "wal_reset", "coord_reset"}) => installMarker
+    /\ (installPC \in {"wiped", "verify", "wal_reset", "coord_reset", "abort_marker_restored", "abort_wipe_started"}) => installMarker
     /\ (phase = "quarantine_move") => quarantineMarker
     \* After RecShardReset is in WAL, if installMarker is absent on disk,
     \* the verified snapshot files on disk must never have been wiped.
@@ -2202,5 +2989,30 @@ A1EscalateBlocksUnfence ==
         /\ fenced
         /\ needsCatchup
         /\ (installPC = "idle" => (installMarker /\ ~walRegistered))
+
+\* Recovery deletes intact local data ONLY after an install started (wipe.started),
+\* and wipe.started must never outlive a completed install (otherwise a later
+\* fault recovery would delete intact installed data).
+LocalDataDeletedOnlyByInstall ==
+    /\ ~wholeDataDeleted
+    /\ (EnableKeepData /\ phase = "running" /\ installPC = "idle" /\ ~needsCatchup) => ~wipeStarted
+
+\* Files that an install started modifying/wiping are never kept as a recovery source.
+KeptDataIsComplete ==
+    (keptMeta \/ keptInMem) => wholeData
+
+\* Shared WAL is never released before kept.json is durable on disk (outside
+\* logged escalation copy failure or an active wipe.started).
+KeepWALBeforeSharedWALRelease ==
+    ~walReleasedBeforeKept
+
+\* When wipe.started is durable on disk, Runtime.kept in memory is always nil,
+\* and once WipeForInstall or recovery finishes cleanly, no stale kept.json or
+\* private WAL files remain on disk.
+NoKeptFilesAfterPartialWipe ==
+    /\ ~staleKeptAfterPartialWipe
+    /\ (EnableKeepData /\ phase = "running" /\ wipeStarted) => ~keptInMem
+    /\ (EnableKeepData /\ phase = "running" /\ (installPC /= "idle" \/ wipePC = "kept_removed") /\ wipeStarted) =>
+           (~keptMeta /\ ~keptWAL)
 
 =============================================================================

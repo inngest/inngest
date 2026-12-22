@@ -183,8 +183,17 @@ func (r *Replica) HasLocalData() bool {
 		return false
 	}
 	if r.runtimeStore != nil {
-		if rt := r.runtimeStore.Runtime(); rt != nil && (rt.Wiping() || rt.Installing()) {
-			return false
+		if rt := r.runtimeStore.Runtime(); rt != nil {
+			if rt.Wiping() || rt.Installing() {
+				return false
+			}
+			// A kept-data replica holds its intact local files until a full
+			// snapshot install begins wiping them; report HasLocalData=true so
+			// the primary's A2 wipe-admission guard serializes wipes across
+			// kept-data followers instead of letting two wipe simultaneously.
+			if rt.KeptData() != nil {
+				return true
+			}
 		}
 	}
 	if r.store == nil {
@@ -3535,6 +3544,9 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		r.recordFence("catchup")
 		r.setLocalDataWiped(true)
 		if err := r.snap.WipeForInstall(); err != nil {
+			if rt := r.storeRuntime(); rt != nil && rt.KeptData() != nil {
+				r.setLocalDataWiped(false)
+			}
 			failReason = catchupFailInstall
 			return fmt.Errorf("cluster: wipe cold/aux for install: %w", err)
 		}

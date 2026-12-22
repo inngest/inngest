@@ -772,6 +772,46 @@ func TestShardBuggifyCoverage(t *testing.T) {
 		require.NoError(t, events[1].Watermarks.CheckLSNOrder())
 	}
 
+	{
+		// 6. KeepData escalation (private WAL copy + kept.json) followed by
+		// WipeForInstall (wipe.started + removeKept) and ResetFromSnapshot (endWipe).
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(1019))
+		engFS := sim.NewSimFS(sim.NewRand(1020))
+		w, wErr := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, wErr)
+		defer w.Close()
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		eng := &keepMapEngine{mapEngine: newMapEngine(mapEngineConfig{FS: engFS, Mode: VisibilityApplied})}
+		rt, rErr := OpenRuntime(ctx, RuntimeConfig{
+			ShardID:        1019,
+			Engine:         eng,
+			WAL:            w,
+			WALCoord:       coord,
+			Clock:          clk,
+			VisibilityMode: VisibilityApplied,
+			CommitTracking: true,
+			ApplyMode:      ApplyModeManual,
+			Term:           1,
+		})
+		require.NoError(t, rErr)
+		defer rt.Close()
+		st, sErr := eng.StageOnly(rt, mapOp{Key: "k1", Val: "v1"})
+		require.NoError(t, sErr)
+		require.NoError(t, w.WaitDurable(st.Append))
+		rt.AdvanceCommit(1)
+		require.NoError(t, rt.PersistCommit(1))
+		require.NoError(t, rt.DrainApply(ctx))
+		_, _, _, fErr := rt.Fence()
+		require.NoError(t, fErr)
+		esc, eErr := rt.EscalateStuckFenced()
+		require.NoError(t, eErr)
+		require.True(t, esc)
+		require.NoError(t, rt.WipeForInstall())
+		require.NoError(t, eng.StageSnapshotFiles(2, map[string]string{"k1": "v2"}, true))
+		require.NoError(t, rt.ResetFromSnapshot(ctx, 2, 2, 12345))
+	}
+
 	// Verify 100% of static "shard.*" Buggify points were hit dynamically!
 	hitMu.Lock()
 	var missing []string

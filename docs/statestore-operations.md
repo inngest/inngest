@@ -15,7 +15,7 @@ All throughput, latency (`P50 / P95 / P99 / P99.9`), resource, and recovery-time
 5. [Alerting Matrix & SLOs](#5-alerting-matrix--slos)
 6. [Cluster Lifecycle & Day-2 Operations](#6-cluster-lifecycle--day-2-operations)
    - [6.6 16h+ Soak Findings: Operational Gotchas, Backpressure & Recent Fixes](#66-16h-soak-findings-operational-gotchas-backpressure--recent-fixes)
-7. [Incident Response Playbooks (RB-1 through RB-12)](#7-incident-response-playbooks-rb-1-through-rb-12)
+7. [Incident Response Playbooks (RB-1 through RB-13)](#7-incident-response-playbooks-rb-1-through-rb-13)
 8. [Diagnostic Quick-Reference Cheat Sheet](#8-diagnostic-quick-reference-cheat-sheet)
 
 ---
@@ -348,6 +348,7 @@ sum by (reason) (increase(inngest_statestore_kv_pebble_stall_duration_microsecon
 | `inngest_statestore_replica_rebalance_blocked` | Gauge | `shard_kind`, `reason` | 1 for the current reason an imbalanced pool cannot start another move. |
 | `inngest_statestore_shards_under_replicated` | Gauge | `shard_kind` | **`0`** steady state; transient `> 0` during chaos/rebalance (`< 60s`) |
 | `inngest_statestore_shards_single_copy` | Gauge | `shard_kind` | **`0`**; `> 0` means `len(InSync) == 1` on `RF > 1` (zero fault tolerance remaining) |
+| `inngest_statestore_shards_kept_data` | Gauge | `shard_kind` | **`0`**; `> 0` means replicas on this node need a snapshot and keep their old files until a primary sends one → **[RB-13](#rb-13-replicas-that-keep-data-and-wait-for-a-snapshot)** |
 | `inngest_statestore_primaries_not_open` | Gauge | `shard_kind` | **`0`**; sustained `> 0` means writes to those shards are unavailable |
 | `inngest_statestore_shards_apply_stalled` | Gauge | `shard_kind` | **`0`**; `> 0` means mounted shard runtime apply loop is stalled on errors or headroom waits |
 | `inngest_statestore_node_degraded` | Gauge | — | **`0`**; `1` if table marks `Degraded`, WAL halted, cold halted, or any shard unhealthy |
@@ -500,6 +501,7 @@ Watch saturation signals in order so on-call scales out before shedding begins:
 | **StateStorePrimariesNotOpen** | `sum(inngest_statestore_primaries_not_open) > 0` | `30s` | Assigned primary unable to open → **[RB-2](#rb-2-empty-disk-node-replacement-on-reused-ip)** / **[RB-12](#rb-12-total-quorum-loss--disaster-recovery)** |
 | **StateStoreRaftNoLeader** | `max(inngest_statestore_raftcoord_raft_leader_known) == 0` or `sum(inngest_statestore_raftcoord_raft_leader) != 1` | `15s` | Control plane has no quorum → **[RB-1](#rb-1-dead-raft-voter--active-raft-leader-loss)** |
 | **StateStoreSingleCopyShard** | `sum(inngest_statestore_shards_single_copy) > 0` | `2m` | `RF=3` shard down to 1 `InSync` copy (next failure = outage/data risk) → **[RB-4](#rb-4-slow-follower-brownout--degraded-node-triage)** / **[RB-6](#rb-6-catchup-pacing-active-a3--tail-overflows)** |
+| **StateStoreShardsKeptData** | `sum(inngest_statestore_shards_kept_data) > 0` | `5m` | Replicas need a snapshot and no healthy replica has sent one yet. If the shard has no primary, their files can be the only copy. Do not delete a data directory → **[RB-13](#rb-13-replicas-that-keep-data-and-wait-for-a-snapshot)** |
 | **StateStoreStuckFollowerBlocksWrites** | `sum(increase(inngest_statestore_controller_actions_total{action="timeout_shrink",result="blocked_circuit_breaker"}[2m])) > 0` | `1m` | A follower is alive but does not ack, and the circuit breaker keeps it in `InSync`.  Writes to its shards stall → **[RB-4](#rb-4-slow-follower-brownout--degraded-node-triage)** |
 | **StateStoreFollowerDivergence** | `increase(inngest_statestore_follower_divergences_total[5m]) > 0` | `0m` | Replica log divergence detected → inspect immediately, check disk/transport |
 | **StateStoreQueueIntegrityAnomaly** | `increase(inngest_statestore_queue_run_tracker_anomalies_total[5m]) > 0` or `increase(inngest_statestore_queue_run_tracker_digest_mismatches_total[5m]) > 0` or `increase(inngest_statestore_queue_run_tracker_undercounts_total[5m]) > 0` | `0m` | Queue run-tracker invariant violation → capture `/debug/shards` & logs immediately |
@@ -783,7 +785,7 @@ Operators should distinguish **healthy typed retryable shedding** (`inngest_stat
 
 ---
 
-## 7. Incident Response Playbooks (RB-1 through RB-12)
+## 7. Incident Response Playbooks (RB-1 through RB-13)
 
 ### RB-1: Dead Raft Voter / Active Raft Leader Loss
 
@@ -1000,6 +1002,37 @@ The timestamp tracks voluntary moves that start and finish under the same leader
 
 ---
 
+### RB-13: Replicas That Keep Data and Wait for a Snapshot
+
+**Symptoms:** `inngest_statestore_shards_kept_data > 0`, or the log line `shard needs a snapshot and keeps its local data until a primary sends one`.
+
+**What it means:** The replica cannot use its files (for example, WAL records are missing, or the replica stayed fenced too long). It reports no usable WAL progress to the cluster and never becomes primary, but it deletes nothing. A node restart does not change this. The old files are deleted only after a primary starts sending a full snapshot (`wipe.started` is written first).
+
+**What is on disk** in the shard's keep directory:
+
+| File | Content |
+| --- | --- |
+| `kept.json` | Reason, last term, committed and durable LSN, checkpoint LSN of the shard and of each partition, and the first and last LSN of the gap |
+| `wal-*` | The records of this shard, copied from the shared WAL |
+| Checkpoint, block, and segment files | Unchanged |
+
+Idem shards on Pebble store `kept.json` and `wal-*` in `shard-<id>/idem.keep`. `/debug/shards` exposes the contents of `kept.json` as `kept_data`.
+
+**Actions:**
+1. If the shard has a primary, wait. The replica installs a snapshot and the gauge returns to `0`.
+2. If the shard has no primary, **do not** delete any data directory and **do not** replace a disk. Copy the data directories first.
+3. Compare the replicas with `curl -sf -H "$AUTH" "$HOST/debug/shards" | jq '.shards[] | select(.kept_data) | {shard_id, kept_data}'` on each node. The replica with the highest `committed_lsn` and smallest gap holds the most complete data.
+4. A forced election (`ForceElectAllowDataLoss`) refuses an empty replica while any non-removed replica of the shard reports `kept_data`. The error names that replica. To explicitly accept losing its files, remove that replica from the shard first (`ForceRemoveMember`).
+
+There is currently no automated command that promotes a shard directly from kept data.
+
+**Limits & Manual Cleanup Warning:**
+- The legacy queue is not covered; its replicas still delete their files when they need a snapshot.
+- If the disk is full, copying the WAL records can fail. At node startup the mount fails and nothing is deleted. On a running node the error is logged and the shared WAL still releases the records so other shards are not stalled, meaning the kept files may have a gap.
+- If a shard with kept data moves to another node, its files remain on the old node. **NEVER delete a shared `pebblepool` directory by hand** — Queue v2 and KV groups share Pebble pool DBs with other healthy shards on the same node, so deleting the shared Pebble directory destroys unrelated live shards! Once the moved shard is confirmed healthy elsewhere, you may remove only the per-shard keep metadata files (`kept.json`, `wal-*`, `install.inprogress`) in that shard's own metadata directory (or `shard-<id>/idem.keep` / per-shard cold directory).
+
+---
+
 ## 8. Diagnostic Quick-Reference Cheat Sheet
 
 ### CLI Commands
@@ -1057,7 +1090,7 @@ curl -sf -H "$AUTH" "$HOST/debug/raft" | jq '{is_leader, state, term, voters, no
 curl -sf -H "$AUTH" "$HOST/debug/reports" | jq '{leader_id, table_version, nodes: [.nodes[] | {node_id, az, alive, degraded, drain, age_ms, disk_free_gb: ((.disk_free_bytes // 0)/1073741824 | floor), shard_count}]}'
 
 # Quick Prometheus health grep
-curl -sf "$HOST/metrics" | grep -E 'statestore_(wal_halted|cold_halted|node_degraded|shards_under_replicated|shards_single_copy|primaries_not_open|run_index_soft_pressure|run_index_overdraft_bytes|stuck_fenced_escalations|catchup_pacing_active|tail_subscriber_overflows|lease_min_remaining_ms|raftcoord_raft_voters|raftcoord_leader_shards_without_primary)'
+curl -sf "$HOST/metrics" | grep -E 'statestore_(wal_halted|cold_halted|node_degraded|shards_under_replicated|shards_single_copy|shards_kept_data|primaries_not_open|run_index_soft_pressure|run_index_overdraft_bytes|stuck_fenced_escalations|catchup_pacing_active|tail_subscriber_overflows|lease_min_remaining_ms|raftcoord_raft_voters|raftcoord_leader_shards_without_primary)'
 ```
 
 #### Key Diagnostic Fields (`/debug/status` & `/debug/shards`)

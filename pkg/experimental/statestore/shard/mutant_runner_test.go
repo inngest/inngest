@@ -257,8 +257,8 @@ func TestShardRuntimeMutants(t *testing.T) {
 		{
 			Name:       "BugQuarantineRemovesMarkerBeforeCatchup",
 			File:       "runtime_recover.go",
-			Anchor:     "\t\tif err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tsim.BuggifyYield(\"shard.recover.before_remove_quarantine_marker\")\n\t\tif err := quarStore.RemoveQuarantineMarker(); err != nil {\n\t\t\treturn err\n\t\t}\n\t\treturn nil",
-			Replace:    "\t\tif err := quarStore.RemoveQuarantineMarker(); err != nil {\n\t\t\treturn err\n\t\t}\n\t\treturn r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true)",
+			Anchor:     "\t\tif err := r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true, markerLSN, reason); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tsim.BuggifyYield(\"shard.recover.before_remove_quarantine_marker\")\n\t\tif err := quarStore.RemoveQuarantineMarker(); err != nil {\n\t\t\treturn err\n\t\t}\n\t\treturn nil",
+			Replace:    "\t\tif err := quarStore.RemoveQuarantineMarker(); err != nil {\n\t\t\treturn err\n\t\t}\n\t\treturn r.enterCatchupEmptyLocked(markerStore, hasMarkerStore, true, markerLSN, reason)",
 			TargetTest: "^TestRuntimeInterleaving_InterruptedQuarantineRetainsMarker$",
 		},
 		{

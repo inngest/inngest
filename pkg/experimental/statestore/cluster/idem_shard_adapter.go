@@ -14,6 +14,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/oklog/ulid/v2"
 )
@@ -707,6 +708,74 @@ func (e *idemMarkerEngine) HasInstallMarker() (bool, error) {
 		e.mu.Unlock()
 	}
 	return marked, err
+}
+
+var _ shard.LocalDataKeeper = (*idemMarkerEngine)(nil)
+
+func (e *idemMarkerEngine) KeepFS() sys.FileStore { return e.store.keepFS }
+
+func (e *idemMarkerEngine) KeepLocal() error {
+	s := e.store
+	if p := s.pebble; p != nil {
+		p.writeMu.Lock()
+		err := p.closeDBLocked()
+		p.sweepCursor = nil
+		p.writeMu.Unlock()
+		if err != nil {
+			return err
+		}
+		p.setMetaState(0, 0, 0)
+		p.hasPrimaryKeys.Store(false)
+	}
+	e.mu.Lock()
+	e.recoveredHasData = false
+	e.markedStartup = false
+	e.mu.Unlock()
+	s.clearAllStripes()
+	s.clearAllKeyGates()
+	s.lastSnapLSN = 0
+	s.hasData.Store(false)
+	return nil
+}
+
+// KeptSummary reads the durable checkpoint LSN strictly read-only without
+// opening a writable Pebble DB or mutating files on disk.
+func (e *idemMarkerEngine) KeptSummary() (uint64, map[string]uint64) {
+	s := e.store
+	if p := s.pebble; p != nil {
+		if lsn := p.persistedLSN.Load(); lsn > 0 {
+			return lsn, nil
+		}
+		roOpts := &pebble.Options{
+			FS:                 p.fs,
+			Cache:              p.cache,
+			DisableWAL:         true,
+			ErrorIfNotExists:   true,
+			ReadOnly:           true,
+			FormatMajorVersion: pebble.FormatNewest,
+			Logger:             idemQuietLogger{},
+		}
+		roDB, err := p.compactions.Open(p.dir, roOpts)
+		if err == nil {
+			_, lsn, _, metaErr := readIdemPebbleMeta(roDB)
+			_ = roDB.Close()
+			if metaErr == nil {
+				return lsn, nil
+			}
+		}
+		return 0, nil
+	}
+	if s.lastSnapLSN > 0 {
+		return s.lastSnapLSN, nil
+	}
+	if s.snapFS != nil {
+		if names, err := s.snapFS.List(); err == nil && slices.Contains(names, idemSnapFilename) {
+			if _, snapLSN, _, _, readErr := s.readDiskSnapshotFileLocked(idemSnapFilename); readErr == nil {
+				return snapLSN, nil
+			}
+		}
+	}
+	return 0, nil
 }
 
 func wrapIdemInstallMarkerErr(err error) error {
