@@ -182,11 +182,12 @@ func buildExperimentSQL(scope Scope) (string, []any, error) {
 
 	// Bound args after `base` and `fn_runs`:
 	// 1) `spans` WHERE name = ?
-	// 2) `attributed` HAVING ... = ?
-	args = append(args, scope.ExperimentName, scope.ExperimentName)
+	// 2) `attributed_emissions` WHERE explicit experiment = ?
+	// 3) `attributed_emissions` HAVING explicit experiment = ? OR step fallback = ?
+	args = append(args, scope.ExperimentName, scope.ExperimentName, scope.ExperimentName, scope.ExperimentName)
 
 	query := fmt.Sprintf(`WITH base AS (
-  SELECT run_id, run_queued_at, span_id, kind, created_at, values AS raw
+  SELECT run_id, run_queued_at, span_id, scope, kind, created_at, values AS raw
   FROM run_metadata
   WHERE account_id = ?
     AND env_id = ?
@@ -237,11 +238,19 @@ attributed_emissions AS (
   FROM base AS sc
   INNER JOIN experiments AS e USING (run_id, span_id)
   WHERE sc.kind != 'experiment'
+    AND (
+      JSONExtractString(sc.raw, 'experiment') = ?
+      OR (
+        JSONExtractString(sc.raw, 'experiment') = ''
+        AND sc.scope != 'run'
+      )
+    )
   GROUP BY sc.run_id, sc.span_id, sc.kind, sc.created_at, sc.raw
-  HAVING coalesce(
-    nullIf(argMaxIf(e.name, (e.created_at, e.raw), e.created_at <= sc.created_at), ''),
-    argMin(e.name, (e.created_at, e.raw))
-  ) = ?
+  HAVING JSONExtractString(sc.raw, 'experiment') = ?
+    OR coalesce(
+      nullIf(argMaxIf(e.name, (e.created_at, e.raw), e.created_at <= sc.created_at), ''),
+      argMin(e.name, (e.created_at, e.raw))
+    ) = ?
 ),
 latest_scores AS (
   SELECT run_id, span_id, kind, created_at, raw
@@ -311,7 +320,12 @@ metrics AS (
   SELECT
     variant,
     key,
-    if(isFinite(avg(value)), avg(value), sum(value / n)) AS avg_val,
+    multiIf(
+      isFinite(avg(value)), avg(value),
+      isFinite(sum((value / 2.0) / n) * 2.0), greatest(min(value), least(max(value), sum((value / 2.0) / n) * 2.0)),
+      sum((value / 2.0) / n) > 0, max(value),
+      min(value)
+    ) AS avg_val,
     min(value) AS min_val,
     max(value) AS max_val
   FROM variant_scores

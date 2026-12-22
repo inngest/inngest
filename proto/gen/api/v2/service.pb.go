@@ -8135,154 +8135,6 @@ func (x *InsightsTableColumn) GetType() string {
 	return ""
 }
 
-type QueryInsightsPromptRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Prompt        string                 `protobuf:"bytes,1,opt,name=prompt,proto3" json:"prompt,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *QueryInsightsPromptRequest) Reset() {
-	*x = QueryInsightsPromptRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[122]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *QueryInsightsPromptRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*QueryInsightsPromptRequest) ProtoMessage() {}
-
-func (x *QueryInsightsPromptRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[122]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use QueryInsightsPromptRequest.ProtoReflect.Descriptor instead.
-func (*QueryInsightsPromptRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{122}
-}
-
-func (x *QueryInsightsPromptRequest) GetPrompt() string {
-	if x != nil {
-		return x.Prompt
-	}
-	return ""
-}
-
-type QueryInsightsPromptResponse struct {
-	state         protoimpl.MessageState   `protogen:"open.v1"`
-	Data          *QueryInsightsPromptData `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
-	Metadata      *ResponseMetadata        `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *QueryInsightsPromptResponse) Reset() {
-	*x = QueryInsightsPromptResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[123]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *QueryInsightsPromptResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*QueryInsightsPromptResponse) ProtoMessage() {}
-
-func (x *QueryInsightsPromptResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[123]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use QueryInsightsPromptResponse.ProtoReflect.Descriptor instead.
-func (*QueryInsightsPromptResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{123}
-}
-
-func (x *QueryInsightsPromptResponse) GetData() *QueryInsightsPromptData {
-	if x != nil {
-		return x.Data
-	}
-	return nil
-}
-
-func (x *QueryInsightsPromptResponse) GetMetadata() *ResponseMetadata {
-	if x != nil {
-		return x.Metadata
-	}
-	return nil
-}
-
-type QueryInsightsPromptData struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Sql           string                 `protobuf:"bytes,1,opt,name=sql,proto3" json:"sql,omitempty"`
-	Summary       string                 `protobuf:"bytes,2,opt,name=summary,proto3" json:"summary,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *QueryInsightsPromptData) Reset() {
-	*x = QueryInsightsPromptData{}
-	mi := &file_api_v2_service_proto_msgTypes[124]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *QueryInsightsPromptData) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*QueryInsightsPromptData) ProtoMessage() {}
-
-func (x *QueryInsightsPromptData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[124]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use QueryInsightsPromptData.ProtoReflect.Descriptor instead.
-func (*QueryInsightsPromptData) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{124}
-}
-
-func (x *QueryInsightsPromptData) GetSql() string {
-	if x != nil {
-		return x.Sql
-	}
-	return ""
-}
-
-func (x *QueryInsightsPromptData) GetSummary() string {
-	if x != nil {
-		return x.Summary
-	}
-	return ""
-}
-
 type ListInsightsEventSchemasRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Cursor        *string                `protobuf:"bytes,1,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
@@ -8293,7 +8145,7 @@ type ListInsightsEventSchemasRequest struct {
 
 func (x *ListInsightsEventSchemasRequest) Reset() {
 	*x = ListInsightsEventSchemasRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[125]
+	mi := &file_api_v2_service_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8305,7 +8157,7 @@ func (x *ListInsightsEventSchemasRequest) String() string {
 func (*ListInsightsEventSchemasRequest) ProtoMessage() {}
 
 func (x *ListInsightsEventSchemasRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[125]
+	mi := &file_api_v2_service_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8318,7 +8170,7 @@ func (x *ListInsightsEventSchemasRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListInsightsEventSchemasRequest.ProtoReflect.Descriptor instead.
 func (*ListInsightsEventSchemasRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{125}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *ListInsightsEventSchemasRequest) GetCursor() string {
@@ -8346,7 +8198,7 @@ type ListInsightsEventSchemasResponse struct {
 
 func (x *ListInsightsEventSchemasResponse) Reset() {
 	*x = ListInsightsEventSchemasResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[126]
+	mi := &file_api_v2_service_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8358,7 +8210,7 @@ func (x *ListInsightsEventSchemasResponse) String() string {
 func (*ListInsightsEventSchemasResponse) ProtoMessage() {}
 
 func (x *ListInsightsEventSchemasResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[126]
+	mi := &file_api_v2_service_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8371,7 +8223,7 @@ func (x *ListInsightsEventSchemasResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListInsightsEventSchemasResponse.ProtoReflect.Descriptor instead.
 func (*ListInsightsEventSchemasResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{126}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *ListInsightsEventSchemasResponse) GetData() []*InsightsEventSchema {
@@ -8405,7 +8257,7 @@ type InsightsEventSchema struct {
 
 func (x *InsightsEventSchema) Reset() {
 	*x = InsightsEventSchema{}
-	mi := &file_api_v2_service_proto_msgTypes[127]
+	mi := &file_api_v2_service_proto_msgTypes[124]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8417,7 +8269,7 @@ func (x *InsightsEventSchema) String() string {
 func (*InsightsEventSchema) ProtoMessage() {}
 
 func (x *InsightsEventSchema) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[127]
+	mi := &file_api_v2_service_proto_msgTypes[124]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8430,7 +8282,7 @@ func (x *InsightsEventSchema) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InsightsEventSchema.ProtoReflect.Descriptor instead.
 func (*InsightsEventSchema) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{127}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{124}
 }
 
 func (x *InsightsEventSchema) GetName() string {
@@ -8461,7 +8313,7 @@ type ListExperimentsRequest struct {
 
 func (x *ListExperimentsRequest) Reset() {
 	*x = ListExperimentsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[128]
+	mi := &file_api_v2_service_proto_msgTypes[125]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8473,7 +8325,7 @@ func (x *ListExperimentsRequest) String() string {
 func (*ListExperimentsRequest) ProtoMessage() {}
 
 func (x *ListExperimentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[128]
+	mi := &file_api_v2_service_proto_msgTypes[125]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8486,7 +8338,7 @@ func (x *ListExperimentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListExperimentsRequest.ProtoReflect.Descriptor instead.
 func (*ListExperimentsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{128}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{125}
 }
 
 func (x *ListExperimentsRequest) GetCursor() string {
@@ -8542,7 +8394,7 @@ type ListExperimentsResponse struct {
 
 func (x *ListExperimentsResponse) Reset() {
 	*x = ListExperimentsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[129]
+	mi := &file_api_v2_service_proto_msgTypes[126]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8554,7 +8406,7 @@ func (x *ListExperimentsResponse) String() string {
 func (*ListExperimentsResponse) ProtoMessage() {}
 
 func (x *ListExperimentsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[129]
+	mi := &file_api_v2_service_proto_msgTypes[126]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8567,7 +8419,7 @@ func (x *ListExperimentsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListExperimentsResponse.ProtoReflect.Descriptor instead.
 func (*ListExperimentsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{129}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{126}
 }
 
 func (x *ListExperimentsResponse) GetData() []*Experiment {
@@ -8607,7 +8459,7 @@ type Experiment struct {
 
 func (x *Experiment) Reset() {
 	*x = Experiment{}
-	mi := &file_api_v2_service_proto_msgTypes[130]
+	mi := &file_api_v2_service_proto_msgTypes[127]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8619,7 +8471,7 @@ func (x *Experiment) String() string {
 func (*Experiment) ProtoMessage() {}
 
 func (x *Experiment) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[130]
+	mi := &file_api_v2_service_proto_msgTypes[127]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8632,7 +8484,7 @@ func (x *Experiment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Experiment.ProtoReflect.Descriptor instead.
 func (*Experiment) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{130}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{127}
 }
 
 func (x *Experiment) GetId() string {
@@ -8705,7 +8557,7 @@ type GetExperimentRequest struct {
 
 func (x *GetExperimentRequest) Reset() {
 	*x = GetExperimentRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[131]
+	mi := &file_api_v2_service_proto_msgTypes[128]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8717,7 +8569,7 @@ func (x *GetExperimentRequest) String() string {
 func (*GetExperimentRequest) ProtoMessage() {}
 
 func (x *GetExperimentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[131]
+	mi := &file_api_v2_service_proto_msgTypes[128]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8730,7 +8582,7 @@ func (x *GetExperimentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetExperimentRequest.ProtoReflect.Descriptor instead.
 func (*GetExperimentRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{131}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{128}
 }
 
 func (x *GetExperimentRequest) GetFunctionId() string {
@@ -8785,7 +8637,7 @@ type GetExperimentResponse struct {
 
 func (x *GetExperimentResponse) Reset() {
 	*x = GetExperimentResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[132]
+	mi := &file_api_v2_service_proto_msgTypes[129]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8797,7 +8649,7 @@ func (x *GetExperimentResponse) String() string {
 func (*GetExperimentResponse) ProtoMessage() {}
 
 func (x *GetExperimentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[132]
+	mi := &file_api_v2_service_proto_msgTypes[129]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8810,7 +8662,7 @@ func (x *GetExperimentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetExperimentResponse.ProtoReflect.Descriptor instead.
 func (*GetExperimentResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{132}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{129}
 }
 
 func (x *GetExperimentResponse) GetData() *ExperimentDetail {
@@ -8841,7 +8693,7 @@ type ExperimentDetail struct {
 
 func (x *ExperimentDetail) Reset() {
 	*x = ExperimentDetail{}
-	mi := &file_api_v2_service_proto_msgTypes[133]
+	mi := &file_api_v2_service_proto_msgTypes[130]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8853,7 +8705,7 @@ func (x *ExperimentDetail) String() string {
 func (*ExperimentDetail) ProtoMessage() {}
 
 func (x *ExperimentDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[133]
+	mi := &file_api_v2_service_proto_msgTypes[130]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8866,7 +8718,7 @@ func (x *ExperimentDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExperimentDetail.ProtoReflect.Descriptor instead.
 func (*ExperimentDetail) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{133}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{130}
 }
 
 func (x *ExperimentDetail) GetId() string {
@@ -8922,7 +8774,7 @@ type ExperimentVariantMetrics struct {
 
 func (x *ExperimentVariantMetrics) Reset() {
 	*x = ExperimentVariantMetrics{}
-	mi := &file_api_v2_service_proto_msgTypes[134]
+	mi := &file_api_v2_service_proto_msgTypes[131]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8934,7 +8786,7 @@ func (x *ExperimentVariantMetrics) String() string {
 func (*ExperimentVariantMetrics) ProtoMessage() {}
 
 func (x *ExperimentVariantMetrics) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[134]
+	mi := &file_api_v2_service_proto_msgTypes[131]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8947,7 +8799,7 @@ func (x *ExperimentVariantMetrics) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExperimentVariantMetrics.ProtoReflect.Descriptor instead.
 func (*ExperimentVariantMetrics) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{134}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{131}
 }
 
 func (x *ExperimentVariantMetrics) GetVariantName() string {
@@ -8983,7 +8835,7 @@ type ExperimentVariantMetric struct {
 
 func (x *ExperimentVariantMetric) Reset() {
 	*x = ExperimentVariantMetric{}
-	mi := &file_api_v2_service_proto_msgTypes[135]
+	mi := &file_api_v2_service_proto_msgTypes[132]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8995,7 +8847,7 @@ func (x *ExperimentVariantMetric) String() string {
 func (*ExperimentVariantMetric) ProtoMessage() {}
 
 func (x *ExperimentVariantMetric) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[135]
+	mi := &file_api_v2_service_proto_msgTypes[132]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9008,7 +8860,7 @@ func (x *ExperimentVariantMetric) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExperimentVariantMetric.ProtoReflect.Descriptor instead.
 func (*ExperimentVariantMetric) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{135}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{132}
 }
 
 func (x *ExperimentVariantMetric) GetKey() string {
@@ -9049,7 +8901,7 @@ type ExperimentVariantWeight struct {
 
 func (x *ExperimentVariantWeight) Reset() {
 	*x = ExperimentVariantWeight{}
-	mi := &file_api_v2_service_proto_msgTypes[136]
+	mi := &file_api_v2_service_proto_msgTypes[133]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9061,7 +8913,7 @@ func (x *ExperimentVariantWeight) String() string {
 func (*ExperimentVariantWeight) ProtoMessage() {}
 
 func (x *ExperimentVariantWeight) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[136]
+	mi := &file_api_v2_service_proto_msgTypes[133]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9074,7 +8926,7 @@ func (x *ExperimentVariantWeight) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExperimentVariantWeight.ProtoReflect.Descriptor instead.
 func (*ExperimentVariantWeight) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{136}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{133}
 }
 
 func (x *ExperimentVariantWeight) GetVariantName() string {
@@ -9102,7 +8954,7 @@ type ListSessionKeysRequest struct {
 
 func (x *ListSessionKeysRequest) Reset() {
 	*x = ListSessionKeysRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[137]
+	mi := &file_api_v2_service_proto_msgTypes[134]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9114,7 +8966,7 @@ func (x *ListSessionKeysRequest) String() string {
 func (*ListSessionKeysRequest) ProtoMessage() {}
 
 func (x *ListSessionKeysRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[137]
+	mi := &file_api_v2_service_proto_msgTypes[134]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9127,7 +8979,7 @@ func (x *ListSessionKeysRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSessionKeysRequest.ProtoReflect.Descriptor instead.
 func (*ListSessionKeysRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{137}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{134}
 }
 
 func (x *ListSessionKeysRequest) GetSearch() string {
@@ -9162,7 +9014,7 @@ type ListSessionKeysResponse struct {
 
 func (x *ListSessionKeysResponse) Reset() {
 	*x = ListSessionKeysResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[138]
+	mi := &file_api_v2_service_proto_msgTypes[135]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9174,7 +9026,7 @@ func (x *ListSessionKeysResponse) String() string {
 func (*ListSessionKeysResponse) ProtoMessage() {}
 
 func (x *ListSessionKeysResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[138]
+	mi := &file_api_v2_service_proto_msgTypes[135]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9187,7 +9039,7 @@ func (x *ListSessionKeysResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSessionKeysResponse.ProtoReflect.Descriptor instead.
 func (*ListSessionKeysResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{138}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{135}
 }
 
 func (x *ListSessionKeysResponse) GetData() []*SessionKey {
@@ -9221,7 +9073,7 @@ type SessionKey struct {
 
 func (x *SessionKey) Reset() {
 	*x = SessionKey{}
-	mi := &file_api_v2_service_proto_msgTypes[139]
+	mi := &file_api_v2_service_proto_msgTypes[136]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9233,7 +9085,7 @@ func (x *SessionKey) String() string {
 func (*SessionKey) ProtoMessage() {}
 
 func (x *SessionKey) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[139]
+	mi := &file_api_v2_service_proto_msgTypes[136]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9246,7 +9098,7 @@ func (x *SessionKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionKey.ProtoReflect.Descriptor instead.
 func (*SessionKey) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{139}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{136}
 }
 
 func (x *SessionKey) GetId() string {
@@ -9277,7 +9129,7 @@ type ListSessionsRequest struct {
 
 func (x *ListSessionsRequest) Reset() {
 	*x = ListSessionsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[140]
+	mi := &file_api_v2_service_proto_msgTypes[137]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9289,7 +9141,7 @@ func (x *ListSessionsRequest) String() string {
 func (*ListSessionsRequest) ProtoMessage() {}
 
 func (x *ListSessionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[140]
+	mi := &file_api_v2_service_proto_msgTypes[137]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9302,7 +9154,7 @@ func (x *ListSessionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSessionsRequest.ProtoReflect.Descriptor instead.
 func (*ListSessionsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{140}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{137}
 }
 
 func (x *ListSessionsRequest) GetSessionKey() string {
@@ -9358,7 +9210,7 @@ type ListSessionsResponse struct {
 
 func (x *ListSessionsResponse) Reset() {
 	*x = ListSessionsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[141]
+	mi := &file_api_v2_service_proto_msgTypes[138]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9370,7 +9222,7 @@ func (x *ListSessionsResponse) String() string {
 func (*ListSessionsResponse) ProtoMessage() {}
 
 func (x *ListSessionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[141]
+	mi := &file_api_v2_service_proto_msgTypes[138]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9383,7 +9235,7 @@ func (x *ListSessionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSessionsResponse.ProtoReflect.Descriptor instead.
 func (*ListSessionsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{141}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{138}
 }
 
 func (x *ListSessionsResponse) GetData() []*SessionGroup {
@@ -9421,7 +9273,7 @@ type SessionGroup struct {
 
 func (x *SessionGroup) Reset() {
 	*x = SessionGroup{}
-	mi := &file_api_v2_service_proto_msgTypes[142]
+	mi := &file_api_v2_service_proto_msgTypes[139]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9433,7 +9285,7 @@ func (x *SessionGroup) String() string {
 func (*SessionGroup) ProtoMessage() {}
 
 func (x *SessionGroup) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[142]
+	mi := &file_api_v2_service_proto_msgTypes[139]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9446,7 +9298,7 @@ func (x *SessionGroup) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionGroup.ProtoReflect.Descriptor instead.
 func (*SessionGroup) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{142}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{139}
 }
 
 func (x *SessionGroup) GetId() string {
@@ -9505,7 +9357,7 @@ type ListSessionRunsRequest struct {
 
 func (x *ListSessionRunsRequest) Reset() {
 	*x = ListSessionRunsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[143]
+	mi := &file_api_v2_service_proto_msgTypes[140]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9517,7 +9369,7 @@ func (x *ListSessionRunsRequest) String() string {
 func (*ListSessionRunsRequest) ProtoMessage() {}
 
 func (x *ListSessionRunsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[143]
+	mi := &file_api_v2_service_proto_msgTypes[140]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9530,7 +9382,7 @@ func (x *ListSessionRunsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSessionRunsRequest.ProtoReflect.Descriptor instead.
 func (*ListSessionRunsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{143}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{140}
 }
 
 func (x *ListSessionRunsRequest) GetSessionKey() string {
@@ -9586,7 +9438,7 @@ type ListSessionRunsResponse struct {
 
 func (x *ListSessionRunsResponse) Reset() {
 	*x = ListSessionRunsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[144]
+	mi := &file_api_v2_service_proto_msgTypes[141]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9598,7 +9450,7 @@ func (x *ListSessionRunsResponse) String() string {
 func (*ListSessionRunsResponse) ProtoMessage() {}
 
 func (x *ListSessionRunsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[144]
+	mi := &file_api_v2_service_proto_msgTypes[141]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9611,7 +9463,7 @@ func (x *ListSessionRunsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSessionRunsResponse.ProtoReflect.Descriptor instead.
 func (*ListSessionRunsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{144}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{141}
 }
 
 func (x *ListSessionRunsResponse) GetData() []*SessionRun {
@@ -9650,7 +9502,7 @@ type SessionRun struct {
 
 func (x *SessionRun) Reset() {
 	*x = SessionRun{}
-	mi := &file_api_v2_service_proto_msgTypes[145]
+	mi := &file_api_v2_service_proto_msgTypes[142]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9662,7 +9514,7 @@ func (x *SessionRun) String() string {
 func (*SessionRun) ProtoMessage() {}
 
 func (x *SessionRun) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[145]
+	mi := &file_api_v2_service_proto_msgTypes[142]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9675,7 +9527,7 @@ func (x *SessionRun) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionRun.ProtoReflect.Descriptor instead.
 func (*SessionRun) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{145}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{142}
 }
 
 func (x *SessionRun) GetId() string {
@@ -9749,7 +9601,7 @@ type ListRunsRequest struct {
 
 func (x *ListRunsRequest) Reset() {
 	*x = ListRunsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[146]
+	mi := &file_api_v2_service_proto_msgTypes[143]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9761,7 +9613,7 @@ func (x *ListRunsRequest) String() string {
 func (*ListRunsRequest) ProtoMessage() {}
 
 func (x *ListRunsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[146]
+	mi := &file_api_v2_service_proto_msgTypes[143]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9774,7 +9626,7 @@ func (x *ListRunsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListRunsRequest.ProtoReflect.Descriptor instead.
 func (*ListRunsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{146}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{143}
 }
 
 // Deprecated: Marked as deprecated in api/v2/service.proto.
@@ -9891,7 +9743,7 @@ type ListFunctionRunsRequest struct {
 
 func (x *ListFunctionRunsRequest) Reset() {
 	*x = ListFunctionRunsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[147]
+	mi := &file_api_v2_service_proto_msgTypes[144]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9903,7 +9755,7 @@ func (x *ListFunctionRunsRequest) String() string {
 func (*ListFunctionRunsRequest) ProtoMessage() {}
 
 func (x *ListFunctionRunsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[147]
+	mi := &file_api_v2_service_proto_msgTypes[144]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9916,7 +9768,7 @@ func (x *ListFunctionRunsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFunctionRunsRequest.ProtoReflect.Descriptor instead.
 func (*ListFunctionRunsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{147}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{144}
 }
 
 func (x *ListFunctionRunsRequest) GetAppId() string {
@@ -10022,7 +9874,7 @@ type ListRunsResponse struct {
 
 func (x *ListRunsResponse) Reset() {
 	*x = ListRunsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[148]
+	mi := &file_api_v2_service_proto_msgTypes[145]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10034,7 +9886,7 @@ func (x *ListRunsResponse) String() string {
 func (*ListRunsResponse) ProtoMessage() {}
 
 func (x *ListRunsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[148]
+	mi := &file_api_v2_service_proto_msgTypes[145]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10047,7 +9899,7 @@ func (x *ListRunsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListRunsResponse.ProtoReflect.Descriptor instead.
 func (*ListRunsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{148}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{145}
 }
 
 func (x *ListRunsResponse) GetData() []*FunctionRun {
@@ -10082,7 +9934,7 @@ type ListFunctionRunsResponse struct {
 
 func (x *ListFunctionRunsResponse) Reset() {
 	*x = ListFunctionRunsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[149]
+	mi := &file_api_v2_service_proto_msgTypes[146]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10094,7 +9946,7 @@ func (x *ListFunctionRunsResponse) String() string {
 func (*ListFunctionRunsResponse) ProtoMessage() {}
 
 func (x *ListFunctionRunsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[149]
+	mi := &file_api_v2_service_proto_msgTypes[146]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10107,7 +9959,7 @@ func (x *ListFunctionRunsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListFunctionRunsResponse.ProtoReflect.Descriptor instead.
 func (*ListFunctionRunsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{149}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{146}
 }
 
 func (x *ListFunctionRunsResponse) GetData() []*FunctionRun {
@@ -10140,7 +9992,7 @@ type CancelRunRequest struct {
 
 func (x *CancelRunRequest) Reset() {
 	*x = CancelRunRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[150]
+	mi := &file_api_v2_service_proto_msgTypes[147]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10152,7 +10004,7 @@ func (x *CancelRunRequest) String() string {
 func (*CancelRunRequest) ProtoMessage() {}
 
 func (x *CancelRunRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[150]
+	mi := &file_api_v2_service_proto_msgTypes[147]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10165,7 +10017,7 @@ func (x *CancelRunRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelRunRequest.ProtoReflect.Descriptor instead.
 func (*CancelRunRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{150}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{147}
 }
 
 func (x *CancelRunRequest) GetRunId() string {
@@ -10185,7 +10037,7 @@ type CancelRunResponse struct {
 
 func (x *CancelRunResponse) Reset() {
 	*x = CancelRunResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[151]
+	mi := &file_api_v2_service_proto_msgTypes[148]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10197,7 +10049,7 @@ func (x *CancelRunResponse) String() string {
 func (*CancelRunResponse) ProtoMessage() {}
 
 func (x *CancelRunResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[151]
+	mi := &file_api_v2_service_proto_msgTypes[148]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10210,7 +10062,7 @@ func (x *CancelRunResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelRunResponse.ProtoReflect.Descriptor instead.
 func (*CancelRunResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{151}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{148}
 }
 
 func (x *CancelRunResponse) GetData() *CancelRunData {
@@ -10236,7 +10088,7 @@ type CancelRunData struct {
 
 func (x *CancelRunData) Reset() {
 	*x = CancelRunData{}
-	mi := &file_api_v2_service_proto_msgTypes[152]
+	mi := &file_api_v2_service_proto_msgTypes[149]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10248,7 +10100,7 @@ func (x *CancelRunData) String() string {
 func (*CancelRunData) ProtoMessage() {}
 
 func (x *CancelRunData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[152]
+	mi := &file_api_v2_service_proto_msgTypes[149]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10261,7 +10113,7 @@ func (x *CancelRunData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelRunData.ProtoReflect.Descriptor instead.
 func (*CancelRunData) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{152}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{149}
 }
 
 func (x *CancelRunData) GetRunId() string {
@@ -10281,7 +10133,7 @@ type RunDeferredFrom struct {
 
 func (x *RunDeferredFrom) Reset() {
 	*x = RunDeferredFrom{}
-	mi := &file_api_v2_service_proto_msgTypes[153]
+	mi := &file_api_v2_service_proto_msgTypes[150]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10293,7 +10145,7 @@ func (x *RunDeferredFrom) String() string {
 func (*RunDeferredFrom) ProtoMessage() {}
 
 func (x *RunDeferredFrom) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[153]
+	mi := &file_api_v2_service_proto_msgTypes[150]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10306,7 +10158,7 @@ func (x *RunDeferredFrom) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunDeferredFrom.ProtoReflect.Descriptor instead.
 func (*RunDeferredFrom) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{153}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{150}
 }
 
 func (x *RunDeferredFrom) GetFunctionSlug() string {
@@ -10335,7 +10187,7 @@ type PauseFunctionRequest struct {
 
 func (x *PauseFunctionRequest) Reset() {
 	*x = PauseFunctionRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[154]
+	mi := &file_api_v2_service_proto_msgTypes[151]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10347,7 +10199,7 @@ func (x *PauseFunctionRequest) String() string {
 func (*PauseFunctionRequest) ProtoMessage() {}
 
 func (x *PauseFunctionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[154]
+	mi := &file_api_v2_service_proto_msgTypes[151]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10360,7 +10212,7 @@ func (x *PauseFunctionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseFunctionRequest.ProtoReflect.Descriptor instead.
 func (*PauseFunctionRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{154}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{151}
 }
 
 func (x *PauseFunctionRequest) GetAppId() string {
@@ -10387,7 +10239,7 @@ type PauseFunctionResponse struct {
 
 func (x *PauseFunctionResponse) Reset() {
 	*x = PauseFunctionResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[155]
+	mi := &file_api_v2_service_proto_msgTypes[152]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10399,7 +10251,7 @@ func (x *PauseFunctionResponse) String() string {
 func (*PauseFunctionResponse) ProtoMessage() {}
 
 func (x *PauseFunctionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[155]
+	mi := &file_api_v2_service_proto_msgTypes[152]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10412,7 +10264,7 @@ func (x *PauseFunctionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseFunctionResponse.ProtoReflect.Descriptor instead.
 func (*PauseFunctionResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{155}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{152}
 }
 
 func (x *PauseFunctionResponse) GetData() *Function {
@@ -10441,7 +10293,7 @@ type ResumeFunctionRequest struct {
 
 func (x *ResumeFunctionRequest) Reset() {
 	*x = ResumeFunctionRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[156]
+	mi := &file_api_v2_service_proto_msgTypes[153]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10453,7 +10305,7 @@ func (x *ResumeFunctionRequest) String() string {
 func (*ResumeFunctionRequest) ProtoMessage() {}
 
 func (x *ResumeFunctionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[156]
+	mi := &file_api_v2_service_proto_msgTypes[153]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10466,7 +10318,7 @@ func (x *ResumeFunctionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeFunctionRequest.ProtoReflect.Descriptor instead.
 func (*ResumeFunctionRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{156}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{153}
 }
 
 func (x *ResumeFunctionRequest) GetAppId() string {
@@ -10493,7 +10345,7 @@ type ResumeFunctionResponse struct {
 
 func (x *ResumeFunctionResponse) Reset() {
 	*x = ResumeFunctionResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[157]
+	mi := &file_api_v2_service_proto_msgTypes[154]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10505,7 +10357,7 @@ func (x *ResumeFunctionResponse) String() string {
 func (*ResumeFunctionResponse) ProtoMessage() {}
 
 func (x *ResumeFunctionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[157]
+	mi := &file_api_v2_service_proto_msgTypes[154]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10518,7 +10370,7 @@ func (x *ResumeFunctionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeFunctionResponse.ProtoReflect.Descriptor instead.
 func (*ResumeFunctionResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{157}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{154}
 }
 
 func (x *ResumeFunctionResponse) GetData() *Function {
@@ -10545,7 +10397,7 @@ type ArchiveFunctionRequest struct {
 
 func (x *ArchiveFunctionRequest) Reset() {
 	*x = ArchiveFunctionRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[158]
+	mi := &file_api_v2_service_proto_msgTypes[155]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10557,7 +10409,7 @@ func (x *ArchiveFunctionRequest) String() string {
 func (*ArchiveFunctionRequest) ProtoMessage() {}
 
 func (x *ArchiveFunctionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[158]
+	mi := &file_api_v2_service_proto_msgTypes[155]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10570,7 +10422,7 @@ func (x *ArchiveFunctionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ArchiveFunctionRequest.ProtoReflect.Descriptor instead.
 func (*ArchiveFunctionRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{158}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{155}
 }
 
 func (x *ArchiveFunctionRequest) GetAppId() string {
@@ -10597,7 +10449,7 @@ type ArchiveFunctionResponse struct {
 
 func (x *ArchiveFunctionResponse) Reset() {
 	*x = ArchiveFunctionResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[159]
+	mi := &file_api_v2_service_proto_msgTypes[156]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10609,7 +10461,7 @@ func (x *ArchiveFunctionResponse) String() string {
 func (*ArchiveFunctionResponse) ProtoMessage() {}
 
 func (x *ArchiveFunctionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[159]
+	mi := &file_api_v2_service_proto_msgTypes[156]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10622,7 +10474,7 @@ func (x *ArchiveFunctionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ArchiveFunctionResponse.ProtoReflect.Descriptor instead.
 func (*ArchiveFunctionResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{159}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{156}
 }
 
 func (x *ArchiveFunctionResponse) GetData() *Function {
@@ -10649,7 +10501,7 @@ type UnarchiveFunctionRequest struct {
 
 func (x *UnarchiveFunctionRequest) Reset() {
 	*x = UnarchiveFunctionRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[160]
+	mi := &file_api_v2_service_proto_msgTypes[157]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10661,7 +10513,7 @@ func (x *UnarchiveFunctionRequest) String() string {
 func (*UnarchiveFunctionRequest) ProtoMessage() {}
 
 func (x *UnarchiveFunctionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[160]
+	mi := &file_api_v2_service_proto_msgTypes[157]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10674,7 +10526,7 @@ func (x *UnarchiveFunctionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnarchiveFunctionRequest.ProtoReflect.Descriptor instead.
 func (*UnarchiveFunctionRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{160}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{157}
 }
 
 func (x *UnarchiveFunctionRequest) GetAppId() string {
@@ -10701,7 +10553,7 @@ type UnarchiveFunctionResponse struct {
 
 func (x *UnarchiveFunctionResponse) Reset() {
 	*x = UnarchiveFunctionResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[161]
+	mi := &file_api_v2_service_proto_msgTypes[158]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10713,7 +10565,7 @@ func (x *UnarchiveFunctionResponse) String() string {
 func (*UnarchiveFunctionResponse) ProtoMessage() {}
 
 func (x *UnarchiveFunctionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[161]
+	mi := &file_api_v2_service_proto_msgTypes[158]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10726,7 +10578,7 @@ func (x *UnarchiveFunctionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnarchiveFunctionResponse.ProtoReflect.Descriptor instead.
 func (*UnarchiveFunctionResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{161}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{158}
 }
 
 func (x *UnarchiveFunctionResponse) GetData() *Function {
@@ -10753,7 +10605,7 @@ type PauseFunctionsRequest struct {
 
 func (x *PauseFunctionsRequest) Reset() {
 	*x = PauseFunctionsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[162]
+	mi := &file_api_v2_service_proto_msgTypes[159]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10765,7 +10617,7 @@ func (x *PauseFunctionsRequest) String() string {
 func (*PauseFunctionsRequest) ProtoMessage() {}
 
 func (x *PauseFunctionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[162]
+	mi := &file_api_v2_service_proto_msgTypes[159]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10778,7 +10630,7 @@ func (x *PauseFunctionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseFunctionsRequest.ProtoReflect.Descriptor instead.
 func (*PauseFunctionsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{162}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{159}
 }
 
 func (x *PauseFunctionsRequest) GetAppId() string {
@@ -10805,7 +10657,7 @@ type PauseFunctionsResponse struct {
 
 func (x *PauseFunctionsResponse) Reset() {
 	*x = PauseFunctionsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[163]
+	mi := &file_api_v2_service_proto_msgTypes[160]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10817,7 +10669,7 @@ func (x *PauseFunctionsResponse) String() string {
 func (*PauseFunctionsResponse) ProtoMessage() {}
 
 func (x *PauseFunctionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[163]
+	mi := &file_api_v2_service_proto_msgTypes[160]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10830,7 +10682,7 @@ func (x *PauseFunctionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PauseFunctionsResponse.ProtoReflect.Descriptor instead.
 func (*PauseFunctionsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{163}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{160}
 }
 
 func (x *PauseFunctionsResponse) GetData() []*FunctionPauseResult {
@@ -10857,7 +10709,7 @@ type ResumeFunctionsRequest struct {
 
 func (x *ResumeFunctionsRequest) Reset() {
 	*x = ResumeFunctionsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[164]
+	mi := &file_api_v2_service_proto_msgTypes[161]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10869,7 +10721,7 @@ func (x *ResumeFunctionsRequest) String() string {
 func (*ResumeFunctionsRequest) ProtoMessage() {}
 
 func (x *ResumeFunctionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[164]
+	mi := &file_api_v2_service_proto_msgTypes[161]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10882,7 +10734,7 @@ func (x *ResumeFunctionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeFunctionsRequest.ProtoReflect.Descriptor instead.
 func (*ResumeFunctionsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{164}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{161}
 }
 
 func (x *ResumeFunctionsRequest) GetAppId() string {
@@ -10909,7 +10761,7 @@ type ResumeFunctionsResponse struct {
 
 func (x *ResumeFunctionsResponse) Reset() {
 	*x = ResumeFunctionsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[165]
+	mi := &file_api_v2_service_proto_msgTypes[162]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10921,7 +10773,7 @@ func (x *ResumeFunctionsResponse) String() string {
 func (*ResumeFunctionsResponse) ProtoMessage() {}
 
 func (x *ResumeFunctionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[165]
+	mi := &file_api_v2_service_proto_msgTypes[162]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10934,7 +10786,7 @@ func (x *ResumeFunctionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResumeFunctionsResponse.ProtoReflect.Descriptor instead.
 func (*ResumeFunctionsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{165}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{162}
 }
 
 func (x *ResumeFunctionsResponse) GetData() []*FunctionPauseResult {
@@ -10965,7 +10817,7 @@ type FunctionPauseResult struct {
 
 func (x *FunctionPauseResult) Reset() {
 	*x = FunctionPauseResult{}
-	mi := &file_api_v2_service_proto_msgTypes[166]
+	mi := &file_api_v2_service_proto_msgTypes[163]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10977,7 +10829,7 @@ func (x *FunctionPauseResult) String() string {
 func (*FunctionPauseResult) ProtoMessage() {}
 
 func (x *FunctionPauseResult) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[166]
+	mi := &file_api_v2_service_proto_msgTypes[163]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10990,7 +10842,7 @@ func (x *FunctionPauseResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FunctionPauseResult.ProtoReflect.Descriptor instead.
 func (*FunctionPauseResult) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{166}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{163}
 }
 
 func (x *FunctionPauseResult) GetFunctionId() string {
@@ -11055,7 +10907,7 @@ type ListEventsRequest struct {
 
 func (x *ListEventsRequest) Reset() {
 	*x = ListEventsRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[167]
+	mi := &file_api_v2_service_proto_msgTypes[164]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11067,7 +10919,7 @@ func (x *ListEventsRequest) String() string {
 func (*ListEventsRequest) ProtoMessage() {}
 
 func (x *ListEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[167]
+	mi := &file_api_v2_service_proto_msgTypes[164]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11080,7 +10932,7 @@ func (x *ListEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEventsRequest.ProtoReflect.Descriptor instead.
 func (*ListEventsRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{167}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{164}
 }
 
 func (x *ListEventsRequest) GetCursor() string {
@@ -11135,7 +10987,7 @@ type GetEventRequest struct {
 
 func (x *GetEventRequest) Reset() {
 	*x = GetEventRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[168]
+	mi := &file_api_v2_service_proto_msgTypes[165]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11147,7 +10999,7 @@ func (x *GetEventRequest) String() string {
 func (*GetEventRequest) ProtoMessage() {}
 
 func (x *GetEventRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[168]
+	mi := &file_api_v2_service_proto_msgTypes[165]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11160,7 +11012,7 @@ func (x *GetEventRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEventRequest.ProtoReflect.Descriptor instead.
 func (*GetEventRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{168}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{165}
 }
 
 func (x *GetEventRequest) GetEventId() string {
@@ -11188,7 +11040,7 @@ type ListEventsResponse struct {
 
 func (x *ListEventsResponse) Reset() {
 	*x = ListEventsResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[169]
+	mi := &file_api_v2_service_proto_msgTypes[166]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11200,7 +11052,7 @@ func (x *ListEventsResponse) String() string {
 func (*ListEventsResponse) ProtoMessage() {}
 
 func (x *ListEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[169]
+	mi := &file_api_v2_service_proto_msgTypes[166]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11213,7 +11065,7 @@ func (x *ListEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEventsResponse.ProtoReflect.Descriptor instead.
 func (*ListEventsResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{169}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{166}
 }
 
 func (x *ListEventsResponse) GetData() []*Event {
@@ -11247,7 +11099,7 @@ type GetEventResponse struct {
 
 func (x *GetEventResponse) Reset() {
 	*x = GetEventResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[170]
+	mi := &file_api_v2_service_proto_msgTypes[167]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11259,7 +11111,7 @@ func (x *GetEventResponse) String() string {
 func (*GetEventResponse) ProtoMessage() {}
 
 func (x *GetEventResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[170]
+	mi := &file_api_v2_service_proto_msgTypes[167]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11272,7 +11124,7 @@ func (x *GetEventResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEventResponse.ProtoReflect.Descriptor instead.
 func (*GetEventResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{170}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{167}
 }
 
 func (x *GetEventResponse) GetData() *Event {
@@ -11305,7 +11157,7 @@ type Event struct {
 
 func (x *Event) Reset() {
 	*x = Event{}
-	mi := &file_api_v2_service_proto_msgTypes[171]
+	mi := &file_api_v2_service_proto_msgTypes[168]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11317,7 +11169,7 @@ func (x *Event) String() string {
 func (*Event) ProtoMessage() {}
 
 func (x *Event) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[171]
+	mi := &file_api_v2_service_proto_msgTypes[168]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11330,7 +11182,7 @@ func (x *Event) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Event.ProtoReflect.Descriptor instead.
 func (*Event) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{171}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{168}
 }
 
 func (x *Event) GetId() string {
@@ -11399,7 +11251,7 @@ type EventSource struct {
 
 func (x *EventSource) Reset() {
 	*x = EventSource{}
-	mi := &file_api_v2_service_proto_msgTypes[172]
+	mi := &file_api_v2_service_proto_msgTypes[169]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11411,7 +11263,7 @@ func (x *EventSource) String() string {
 func (*EventSource) ProtoMessage() {}
 
 func (x *EventSource) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[172]
+	mi := &file_api_v2_service_proto_msgTypes[169]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11424,7 +11276,7 @@ func (x *EventSource) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventSource.ProtoReflect.Descriptor instead.
 func (*EventSource) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{172}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{169}
 }
 
 func (x *EventSource) GetId() string {
@@ -11455,7 +11307,7 @@ type CreateReplayRequest struct {
 
 func (x *CreateReplayRequest) Reset() {
 	*x = CreateReplayRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[173]
+	mi := &file_api_v2_service_proto_msgTypes[170]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11467,7 +11319,7 @@ func (x *CreateReplayRequest) String() string {
 func (*CreateReplayRequest) ProtoMessage() {}
 
 func (x *CreateReplayRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[173]
+	mi := &file_api_v2_service_proto_msgTypes[170]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11480,7 +11332,7 @@ func (x *CreateReplayRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateReplayRequest.ProtoReflect.Descriptor instead.
 func (*CreateReplayRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{173}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{170}
 }
 
 func (x *CreateReplayRequest) GetAppId() string {
@@ -11535,7 +11387,7 @@ type CreateReplayResponse struct {
 
 func (x *CreateReplayResponse) Reset() {
 	*x = CreateReplayResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[174]
+	mi := &file_api_v2_service_proto_msgTypes[171]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11547,7 +11399,7 @@ func (x *CreateReplayResponse) String() string {
 func (*CreateReplayResponse) ProtoMessage() {}
 
 func (x *CreateReplayResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[174]
+	mi := &file_api_v2_service_proto_msgTypes[171]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11560,7 +11412,7 @@ func (x *CreateReplayResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateReplayResponse.ProtoReflect.Descriptor instead.
 func (*CreateReplayResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{174}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{171}
 }
 
 func (x *CreateReplayResponse) GetData() *Replay {
@@ -11592,7 +11444,7 @@ type Replay struct {
 
 func (x *Replay) Reset() {
 	*x = Replay{}
-	mi := &file_api_v2_service_proto_msgTypes[175]
+	mi := &file_api_v2_service_proto_msgTypes[172]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11604,7 +11456,7 @@ func (x *Replay) String() string {
 func (*Replay) ProtoMessage() {}
 
 func (x *Replay) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[175]
+	mi := &file_api_v2_service_proto_msgTypes[172]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11617,7 +11469,7 @@ func (x *Replay) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Replay.ProtoReflect.Descriptor instead.
 func (*Replay) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{175}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{172}
 }
 
 func (x *Replay) GetId() string {
@@ -11683,7 +11535,7 @@ type CreateCancellationRequest struct {
 
 func (x *CreateCancellationRequest) Reset() {
 	*x = CreateCancellationRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[176]
+	mi := &file_api_v2_service_proto_msgTypes[173]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11695,7 +11547,7 @@ func (x *CreateCancellationRequest) String() string {
 func (*CreateCancellationRequest) ProtoMessage() {}
 
 func (x *CreateCancellationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[176]
+	mi := &file_api_v2_service_proto_msgTypes[173]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11708,7 +11560,7 @@ func (x *CreateCancellationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateCancellationRequest.ProtoReflect.Descriptor instead.
 func (*CreateCancellationRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{176}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{173}
 }
 
 func (x *CreateCancellationRequest) GetAppId() string {
@@ -11763,7 +11615,7 @@ type CreateCancellationResponse struct {
 
 func (x *CreateCancellationResponse) Reset() {
 	*x = CreateCancellationResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[177]
+	mi := &file_api_v2_service_proto_msgTypes[174]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11775,7 +11627,7 @@ func (x *CreateCancellationResponse) String() string {
 func (*CreateCancellationResponse) ProtoMessage() {}
 
 func (x *CreateCancellationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[177]
+	mi := &file_api_v2_service_proto_msgTypes[174]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11788,7 +11640,7 @@ func (x *CreateCancellationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateCancellationResponse.ProtoReflect.Descriptor instead.
 func (*CreateCancellationResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{177}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{174}
 }
 
 func (x *CreateCancellationResponse) GetData() *Cancellation {
@@ -11821,7 +11673,7 @@ type Cancellation struct {
 
 func (x *Cancellation) Reset() {
 	*x = Cancellation{}
-	mi := &file_api_v2_service_proto_msgTypes[178]
+	mi := &file_api_v2_service_proto_msgTypes[175]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11833,7 +11685,7 @@ func (x *Cancellation) String() string {
 func (*Cancellation) ProtoMessage() {}
 
 func (x *Cancellation) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[178]
+	mi := &file_api_v2_service_proto_msgTypes[175]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11846,7 +11698,7 @@ func (x *Cancellation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Cancellation.ProtoReflect.Descriptor instead.
 func (*Cancellation) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{178}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{175}
 }
 
 func (x *Cancellation) GetId() string {
@@ -11917,7 +11769,7 @@ type SubmitFeedbackRequest struct {
 
 func (x *SubmitFeedbackRequest) Reset() {
 	*x = SubmitFeedbackRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[179]
+	mi := &file_api_v2_service_proto_msgTypes[176]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11929,7 +11781,7 @@ func (x *SubmitFeedbackRequest) String() string {
 func (*SubmitFeedbackRequest) ProtoMessage() {}
 
 func (x *SubmitFeedbackRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[179]
+	mi := &file_api_v2_service_proto_msgTypes[176]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -11942,7 +11794,7 @@ func (x *SubmitFeedbackRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitFeedbackRequest.ProtoReflect.Descriptor instead.
 func (*SubmitFeedbackRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{179}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{176}
 }
 
 func (x *SubmitFeedbackRequest) GetFeedback() string {
@@ -11983,7 +11835,7 @@ type SubmitFeedbackResponse struct {
 
 func (x *SubmitFeedbackResponse) Reset() {
 	*x = SubmitFeedbackResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[180]
+	mi := &file_api_v2_service_proto_msgTypes[177]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -11995,7 +11847,7 @@ func (x *SubmitFeedbackResponse) String() string {
 func (*SubmitFeedbackResponse) ProtoMessage() {}
 
 func (x *SubmitFeedbackResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[180]
+	mi := &file_api_v2_service_proto_msgTypes[177]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12008,7 +11860,7 @@ func (x *SubmitFeedbackResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitFeedbackResponse.ProtoReflect.Descriptor instead.
 func (*SubmitFeedbackResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{180}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{177}
 }
 
 func (x *SubmitFeedbackResponse) GetData() *FeedbackData {
@@ -12034,7 +11886,7 @@ type FeedbackData struct {
 
 func (x *FeedbackData) Reset() {
 	*x = FeedbackData{}
-	mi := &file_api_v2_service_proto_msgTypes[181]
+	mi := &file_api_v2_service_proto_msgTypes[178]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12046,7 +11898,7 @@ func (x *FeedbackData) String() string {
 func (*FeedbackData) ProtoMessage() {}
 
 func (x *FeedbackData) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[181]
+	mi := &file_api_v2_service_proto_msgTypes[178]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12059,7 +11911,7 @@ func (x *FeedbackData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FeedbackData.ProtoReflect.Descriptor instead.
 func (*FeedbackData) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{181}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{178}
 }
 
 func (x *FeedbackData) GetAccepted() bool {
@@ -12080,7 +11932,7 @@ type GetObjectInboxRequest struct {
 
 func (x *GetObjectInboxRequest) Reset() {
 	*x = GetObjectInboxRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[182]
+	mi := &file_api_v2_service_proto_msgTypes[179]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12092,7 +11944,7 @@ func (x *GetObjectInboxRequest) String() string {
 func (*GetObjectInboxRequest) ProtoMessage() {}
 
 func (x *GetObjectInboxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[182]
+	mi := &file_api_v2_service_proto_msgTypes[179]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12105,7 +11957,7 @@ func (x *GetObjectInboxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetObjectInboxRequest.ProtoReflect.Descriptor instead.
 func (*GetObjectInboxRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{182}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{179}
 }
 
 func (x *GetObjectInboxRequest) GetRunId() string {
@@ -12139,7 +11991,7 @@ type ObjectInboxEvent struct {
 
 func (x *ObjectInboxEvent) Reset() {
 	*x = ObjectInboxEvent{}
-	mi := &file_api_v2_service_proto_msgTypes[183]
+	mi := &file_api_v2_service_proto_msgTypes[180]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12151,7 +12003,7 @@ func (x *ObjectInboxEvent) String() string {
 func (*ObjectInboxEvent) ProtoMessage() {}
 
 func (x *ObjectInboxEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[183]
+	mi := &file_api_v2_service_proto_msgTypes[180]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12164,7 +12016,7 @@ func (x *ObjectInboxEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ObjectInboxEvent.ProtoReflect.Descriptor instead.
 func (*ObjectInboxEvent) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{183}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{180}
 }
 
 func (x *ObjectInboxEvent) GetId() string {
@@ -12191,7 +12043,7 @@ type GetObjectInboxResponse struct {
 
 func (x *GetObjectInboxResponse) Reset() {
 	*x = GetObjectInboxResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[184]
+	mi := &file_api_v2_service_proto_msgTypes[181]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12203,7 +12055,7 @@ func (x *GetObjectInboxResponse) String() string {
 func (*GetObjectInboxResponse) ProtoMessage() {}
 
 func (x *GetObjectInboxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[184]
+	mi := &file_api_v2_service_proto_msgTypes[181]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12216,7 +12068,7 @@ func (x *GetObjectInboxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetObjectInboxResponse.ProtoReflect.Descriptor instead.
 func (*GetObjectInboxResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{184}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{181}
 }
 
 func (x *GetObjectInboxResponse) GetData() []*ObjectInboxEvent {
@@ -12246,7 +12098,7 @@ type GetObjectStateRequest struct {
 
 func (x *GetObjectStateRequest) Reset() {
 	*x = GetObjectStateRequest{}
-	mi := &file_api_v2_service_proto_msgTypes[185]
+	mi := &file_api_v2_service_proto_msgTypes[182]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12258,7 +12110,7 @@ func (x *GetObjectStateRequest) String() string {
 func (*GetObjectStateRequest) ProtoMessage() {}
 
 func (x *GetObjectStateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[185]
+	mi := &file_api_v2_service_proto_msgTypes[182]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12271,7 +12123,7 @@ func (x *GetObjectStateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetObjectStateRequest.ProtoReflect.Descriptor instead.
 func (*GetObjectStateRequest) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{185}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{182}
 }
 
 func (x *GetObjectStateRequest) GetAppId() string {
@@ -12320,7 +12172,7 @@ type ObjectState struct {
 
 func (x *ObjectState) Reset() {
 	*x = ObjectState{}
-	mi := &file_api_v2_service_proto_msgTypes[186]
+	mi := &file_api_v2_service_proto_msgTypes[183]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12332,7 +12184,7 @@ func (x *ObjectState) String() string {
 func (*ObjectState) ProtoMessage() {}
 
 func (x *ObjectState) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[186]
+	mi := &file_api_v2_service_proto_msgTypes[183]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12345,7 +12197,7 @@ func (x *ObjectState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ObjectState.ProtoReflect.Descriptor instead.
 func (*ObjectState) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{186}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{183}
 }
 
 func (x *ObjectState) GetState() *structpb.Value {
@@ -12379,7 +12231,7 @@ type GetObjectStateResponse struct {
 
 func (x *GetObjectStateResponse) Reset() {
 	*x = GetObjectStateResponse{}
-	mi := &file_api_v2_service_proto_msgTypes[187]
+	mi := &file_api_v2_service_proto_msgTypes[184]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -12391,7 +12243,7 @@ func (x *GetObjectStateResponse) String() string {
 func (*GetObjectStateResponse) ProtoMessage() {}
 
 func (x *GetObjectStateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_v2_service_proto_msgTypes[187]
+	mi := &file_api_v2_service_proto_msgTypes[184]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -12404,7 +12256,7 @@ func (x *GetObjectStateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetObjectStateResponse.ProtoReflect.Descriptor instead.
 func (*GetObjectStateResponse) Descriptor() ([]byte, []int) {
-	return file_api_v2_service_proto_rawDescGZIP(), []int{187}
+	return file_api_v2_service_proto_rawDescGZIP(), []int{184}
 }
 
 func (x *GetObjectStateResponse) GetData() *ObjectState {
@@ -13110,15 +12962,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x13InsightsTableColumn\x12A\n" +
 	"\x04name\x18\x01 \x01(\tB-\x92A*2(Name of the column in the insights tableR\x04name\x12h\n" +
 	"\vdescription\x18\x02 \x01(\tBF\x92AC2AHuman-readable description of the column and the data it containsR\vdescription\x12a\n" +
-	"\x04type\x18\x03 \x01(\tBM\x92AJ2HData type of the column (e.g., 'String', 'Int64', 'Array(String)', etc.)R\x04type\"\xb4\x01\n" +
-	"\x1aQueryInsightsPromptRequest\x12\x95\x01\n" +
-	"\x06prompt\x18\x01 \x01(\tB}\x92Az25Natural language description of the query to generateJA\"Show me the top 10 functions by failure rate in the last 7 days\"R\x06prompt\"\x88\x01\n" +
-	"\x1bQueryInsightsPromptResponse\x123\n" +
-	"\x04data\x18\x01 \x01(\v2\x1f.api.v2.QueryInsightsPromptDataR\x04data\x124\n" +
-	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\"\x8e\x05\n" +
-	"\x17QueryInsightsPromptData\x12\xa4\x02\n" +
-	"\x03sql\x18\x01 \x01(\tB\x91\x02\x92A\x8d\x022 The generated Insights SQL queryJ\xe8\x01\"SELECT function_id, COUNT(*) AS total, countIf(status = 'Failed') AS failures, failures / total AS failure_rate FROM function_runs WHERE started_at >= now() - INTERVAL 7 DAY GROUP BY function_id ORDER BY failure_rate DESC LIMIT 10\"R\x03sql\x12\xcb\x02\n" +
-	"\asummary\x18\x02 \x01(\tB\xb0\x02\x92A\xac\x022eA natural language summary of the generated query, useful for explaining the query's intent to agentsJ\xc2\x01\"This query retrieves the top 10 functions with the highest failure rate over the past week, showing the total number of runs, number of failures, and calculated failure rate for each function.\"R\asummary\"\xe5\x01\n" +
+	"\x04type\x18\x03 \x01(\tBM\x92AJ2HData type of the column (e.g., 'String', 'Int64', 'Array(String)', etc.)R\x04type\"\xe5\x01\n" +
 	"\x1fListInsightsEventSchemasRequest\x12J\n" +
 	"\x06cursor\x18\x01 \x01(\tB-\x92A*2(Pagination cursor from previous responseH\x00R\x06cursor\x88\x01\x01\x12a\n" +
 	"\x05limit\x18\x02 \x01(\x05BF\x92AC2=Number of event schemas to return per page (min: 1, max: 100):\x0220H\x01R\x05limit\x88\x01\x01B\t\n" +
@@ -13586,7 +13430,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\v\n" +
 	"\aWARNING\x10\x02\x12\b\n" +
-	"\x04INFO\x10\x032\x90\xdb\x02\n" +
+	"\x04INFO\x10\x032\xdd\xd4\x02\n" +
 	"\x02V2\x12\xbc\x02\n" +
 	"\x06Health\x12\x15.api.v2.HealthRequest\x1a\x16.api.v2.HealthResponse\"\x82\x02\x92A\xef\x01\n" +
 	"\bInternal\x12\fHealth check\x1a,Returns the health status of the API serviceJR\n" +
@@ -14457,31 +14301,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18$\b\x01\x12 insights:read:list_event_schemas\x82\xd3\xe4\x93\x02\x1a\x12\x18/insights/events/schemas\x12\xb0\x06\n" +
-	"\x13QueryInsightsPrompt\x12\".api.v2.QueryInsightsPromptRequest\x1a#.api.v2.QueryInsightsPromptResponse\"\xcf\x05\x92A\x8e\x05\n" +
-	"\bInsights\n" +
-	"\x04Beta\x12#Generate insights query from prompt\x1a@Translates a natural language prompt into an Insights SQL query.JV\n" +
-	"\x03200\x12O\n" +
-	"\x1cQuery generated successfully\x12/\n" +
-	"-\x1a+#/definitions/v2QueryInsightsPromptResponseJL\n" +
-	"\x03400\x12E\n" +
-	" Bad Request - invalid input data\x12!\n" +
-	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJR\n" +
-	"\x03401\x12K\n" +
-	"&Unauthorized - authentication required\x12!\n" +
-	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJP\n" +
-	"\x03403\x12I\n" +
-	"$Forbidden - insufficient permissions\x12!\n" +
-	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJt\n" +
-	"\x03422\x12m\n" +
-	"HUnprocessable Entity - prompt could not be translated into a valid query\x12!\n" +
-	"\x1f\x1a\x1d#/definitions/v2ErrorResponseJA\n" +
-	"\x03500\x12:\n" +
-	"\x15Internal Server Error\x12!\n" +
-	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
-	"\x0e\n" +
-	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x18\b\x01\x12\x14insights:read:prompt\x82\xd3\xe4\x93\x02\x1b:\x01*\"\x16/insights/query/prompt\x12\xa9\x06\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18$\b\x01\x12 insights:read:list_event_schemas\x82\xd3\xe4\x93\x02\x1a\x12\x18/insights/events/schemas\x12\xa9\x06\n" +
 	"\rQueryInsights\x12\x1c.api.v2.QueryInsightsRequest\x1a\x1d.api.v2.QueryInsightsResponse\"\xda\x05\x92A\xa1\x05\n" +
 	"\bInsights\n" +
 	"\x04Beta\x12\x0eQuery insights\x1a,Query Insights using the provided SQL query.JO\n" +
@@ -14591,7 +14411,7 @@ func file_api_v2_service_proto_rawDescGZIP() []byte {
 }
 
 var file_api_v2_service_proto_enumTypes = make([]protoimpl.EnumInfo, 12)
-var file_api_v2_service_proto_msgTypes = make([]protoimpl.MessageInfo, 189)
+var file_api_v2_service_proto_msgTypes = make([]protoimpl.MessageInfo, 186)
 var file_api_v2_service_proto_goTypes = []any{
 	(FunctionRunStatus)(0),                        // 0: api.v2.FunctionRunStatus
 	(TraceSpanStatus)(0),                          // 1: api.v2.TraceSpanStatus
@@ -14727,145 +14547,142 @@ var file_api_v2_service_proto_goTypes = []any{
 	(*ListInsightsTablesResponse)(nil),            // 131: api.v2.ListInsightsTablesResponse
 	(*InsightsTable)(nil),                         // 132: api.v2.InsightsTable
 	(*InsightsTableColumn)(nil),                   // 133: api.v2.InsightsTableColumn
-	(*QueryInsightsPromptRequest)(nil),            // 134: api.v2.QueryInsightsPromptRequest
-	(*QueryInsightsPromptResponse)(nil),           // 135: api.v2.QueryInsightsPromptResponse
-	(*QueryInsightsPromptData)(nil),               // 136: api.v2.QueryInsightsPromptData
-	(*ListInsightsEventSchemasRequest)(nil),       // 137: api.v2.ListInsightsEventSchemasRequest
-	(*ListInsightsEventSchemasResponse)(nil),      // 138: api.v2.ListInsightsEventSchemasResponse
-	(*InsightsEventSchema)(nil),                   // 139: api.v2.InsightsEventSchema
-	(*ListExperimentsRequest)(nil),                // 140: api.v2.ListExperimentsRequest
-	(*ListExperimentsResponse)(nil),               // 141: api.v2.ListExperimentsResponse
-	(*Experiment)(nil),                            // 142: api.v2.Experiment
-	(*GetExperimentRequest)(nil),                  // 143: api.v2.GetExperimentRequest
-	(*GetExperimentResponse)(nil),                 // 144: api.v2.GetExperimentResponse
-	(*ExperimentDetail)(nil),                      // 145: api.v2.ExperimentDetail
-	(*ExperimentVariantMetrics)(nil),              // 146: api.v2.ExperimentVariantMetrics
-	(*ExperimentVariantMetric)(nil),               // 147: api.v2.ExperimentVariantMetric
-	(*ExperimentVariantWeight)(nil),               // 148: api.v2.ExperimentVariantWeight
-	(*ListSessionKeysRequest)(nil),                // 149: api.v2.ListSessionKeysRequest
-	(*ListSessionKeysResponse)(nil),               // 150: api.v2.ListSessionKeysResponse
-	(*SessionKey)(nil),                            // 151: api.v2.SessionKey
-	(*ListSessionsRequest)(nil),                   // 152: api.v2.ListSessionsRequest
-	(*ListSessionsResponse)(nil),                  // 153: api.v2.ListSessionsResponse
-	(*SessionGroup)(nil),                          // 154: api.v2.SessionGroup
-	(*ListSessionRunsRequest)(nil),                // 155: api.v2.ListSessionRunsRequest
-	(*ListSessionRunsResponse)(nil),               // 156: api.v2.ListSessionRunsResponse
-	(*SessionRun)(nil),                            // 157: api.v2.SessionRun
-	(*ListRunsRequest)(nil),                       // 158: api.v2.ListRunsRequest
-	(*ListFunctionRunsRequest)(nil),               // 159: api.v2.ListFunctionRunsRequest
-	(*ListRunsResponse)(nil),                      // 160: api.v2.ListRunsResponse
-	(*ListFunctionRunsResponse)(nil),              // 161: api.v2.ListFunctionRunsResponse
-	(*CancelRunRequest)(nil),                      // 162: api.v2.CancelRunRequest
-	(*CancelRunResponse)(nil),                     // 163: api.v2.CancelRunResponse
-	(*CancelRunData)(nil),                         // 164: api.v2.CancelRunData
-	(*RunDeferredFrom)(nil),                       // 165: api.v2.RunDeferredFrom
-	(*PauseFunctionRequest)(nil),                  // 166: api.v2.PauseFunctionRequest
-	(*PauseFunctionResponse)(nil),                 // 167: api.v2.PauseFunctionResponse
-	(*ResumeFunctionRequest)(nil),                 // 168: api.v2.ResumeFunctionRequest
-	(*ResumeFunctionResponse)(nil),                // 169: api.v2.ResumeFunctionResponse
-	(*ArchiveFunctionRequest)(nil),                // 170: api.v2.ArchiveFunctionRequest
-	(*ArchiveFunctionResponse)(nil),               // 171: api.v2.ArchiveFunctionResponse
-	(*UnarchiveFunctionRequest)(nil),              // 172: api.v2.UnarchiveFunctionRequest
-	(*UnarchiveFunctionResponse)(nil),             // 173: api.v2.UnarchiveFunctionResponse
-	(*PauseFunctionsRequest)(nil),                 // 174: api.v2.PauseFunctionsRequest
-	(*PauseFunctionsResponse)(nil),                // 175: api.v2.PauseFunctionsResponse
-	(*ResumeFunctionsRequest)(nil),                // 176: api.v2.ResumeFunctionsRequest
-	(*ResumeFunctionsResponse)(nil),               // 177: api.v2.ResumeFunctionsResponse
-	(*FunctionPauseResult)(nil),                   // 178: api.v2.FunctionPauseResult
-	(*ListEventsRequest)(nil),                     // 179: api.v2.ListEventsRequest
-	(*GetEventRequest)(nil),                       // 180: api.v2.GetEventRequest
-	(*ListEventsResponse)(nil),                    // 181: api.v2.ListEventsResponse
-	(*GetEventResponse)(nil),                      // 182: api.v2.GetEventResponse
-	(*Event)(nil),                                 // 183: api.v2.Event
-	(*EventSource)(nil),                           // 184: api.v2.EventSource
-	(*CreateReplayRequest)(nil),                   // 185: api.v2.CreateReplayRequest
-	(*CreateReplayResponse)(nil),                  // 186: api.v2.CreateReplayResponse
-	(*Replay)(nil),                                // 187: api.v2.Replay
-	(*CreateCancellationRequest)(nil),             // 188: api.v2.CreateCancellationRequest
-	(*CreateCancellationResponse)(nil),            // 189: api.v2.CreateCancellationResponse
-	(*Cancellation)(nil),                          // 190: api.v2.Cancellation
-	(*SubmitFeedbackRequest)(nil),                 // 191: api.v2.SubmitFeedbackRequest
-	(*SubmitFeedbackResponse)(nil),                // 192: api.v2.SubmitFeedbackResponse
-	(*FeedbackData)(nil),                          // 193: api.v2.FeedbackData
-	(*GetObjectInboxRequest)(nil),                 // 194: api.v2.GetObjectInboxRequest
-	(*ObjectInboxEvent)(nil),                      // 195: api.v2.ObjectInboxEvent
-	(*GetObjectInboxResponse)(nil),                // 196: api.v2.GetObjectInboxResponse
-	(*GetObjectStateRequest)(nil),                 // 197: api.v2.GetObjectStateRequest
-	(*ObjectState)(nil),                           // 198: api.v2.ObjectState
-	(*GetObjectStateResponse)(nil),                // 199: api.v2.GetObjectStateResponse
-	nil,                                           // 200: api.v2.TraceSpanMetadata.ValuesEntry
-	(*timestamppb.Timestamp)(nil),                 // 201: google.protobuf.Timestamp
-	(*structpb.Struct)(nil),                       // 202: google.protobuf.Struct
-	(*structpb.ListValue)(nil),                    // 203: google.protobuf.ListValue
-	(*structpb.Value)(nil),                        // 204: google.protobuf.Value
-	(*CreateBuildRequest)(nil),                    // 205: api.v2.CreateBuildRequest
-	(*CommitBuildRequest)(nil),                    // 206: api.v2.CommitBuildRequest
-	(*GetBuildRequest)(nil),                       // 207: api.v2.GetBuildRequest
-	(*ListBuildsRequest)(nil),                     // 208: api.v2.ListBuildsRequest
-	(*CancelBuildRequest)(nil),                    // 209: api.v2.CancelBuildRequest
-	(*CreateDeployRequest)(nil),                   // 210: api.v2.CreateDeployRequest
-	(*CommitDeployRequest)(nil),                   // 211: api.v2.CommitDeployRequest
-	(*GetDeployRequest)(nil),                      // 212: api.v2.GetDeployRequest
-	(*ListDeploysRequest)(nil),                    // 213: api.v2.ListDeploysRequest
-	(*CancelDeployRequest)(nil),                   // 214: api.v2.CancelDeployRequest
-	(*CreateSandboxRequest)(nil),                  // 215: api.v2.CreateSandboxRequest
-	(*ListSandboxesRequest)(nil),                  // 216: api.v2.ListSandboxesRequest
-	(*GetSandboxRequest)(nil),                     // 217: api.v2.GetSandboxRequest
-	(*DestroySandboxRequest)(nil),                 // 218: api.v2.DestroySandboxRequest
-	(*PauseSandboxRequest)(nil),                   // 219: api.v2.PauseSandboxRequest
-	(*ResumeSandboxRequest)(nil),                  // 220: api.v2.ResumeSandboxRequest
-	(*CreateSandboxSnapshotRequest)(nil),          // 221: api.v2.CreateSandboxSnapshotRequest
-	(*ListSandboxSnapshotsRequest)(nil),           // 222: api.v2.ListSandboxSnapshotsRequest
-	(*GetSandboxSnapshotRequest)(nil),             // 223: api.v2.GetSandboxSnapshotRequest
-	(*DeleteSandboxSnapshotRequest)(nil),          // 224: api.v2.DeleteSandboxSnapshotRequest
-	(*ExecSandboxRequest)(nil),                    // 225: api.v2.ExecSandboxRequest
-	(*StreamSandboxLogsRequest)(nil),              // 226: api.v2.StreamSandboxLogsRequest
-	(*WriteSandboxFileRequest)(nil),               // 227: api.v2.WriteSandboxFileRequest
-	(*ReadSandboxFileRequest)(nil),                // 228: api.v2.ReadSandboxFileRequest
-	(*StartSandboxProcessRequest)(nil),            // 229: api.v2.StartSandboxProcessRequest
-	(*ListSandboxProcessesRequest)(nil),           // 230: api.v2.ListSandboxProcessesRequest
-	(*GetSandboxProcessRequest)(nil),              // 231: api.v2.GetSandboxProcessRequest
-	(*SignalSandboxProcessRequest)(nil),           // 232: api.v2.SignalSandboxProcessRequest
-	(*WaitSandboxProcessRequest)(nil),             // 233: api.v2.WaitSandboxProcessRequest
-	(*GetSandboxProcessOutputRequest)(nil),        // 234: api.v2.GetSandboxProcessOutputRequest
-	(*StreamSandboxProcessOutputRequest)(nil),     // 235: api.v2.StreamSandboxProcessOutputRequest
-	(*CreateBuildResponse)(nil),                   // 236: api.v2.CreateBuildResponse
-	(*BuildResponse)(nil),                         // 237: api.v2.BuildResponse
-	(*ListBuildsResponse)(nil),                    // 238: api.v2.ListBuildsResponse
-	(*CreateDeployResponse)(nil),                  // 239: api.v2.CreateDeployResponse
-	(*DeployResponse)(nil),                        // 240: api.v2.DeployResponse
-	(*ListDeploysResponse)(nil),                   // 241: api.v2.ListDeploysResponse
-	(*CreateSandboxResponse)(nil),                 // 242: api.v2.CreateSandboxResponse
-	(*ListSandboxesResponse)(nil),                 // 243: api.v2.ListSandboxesResponse
-	(*GetSandboxResponse)(nil),                    // 244: api.v2.GetSandboxResponse
-	(*DestroySandboxResponse)(nil),                // 245: api.v2.DestroySandboxResponse
-	(*PauseSandboxResponse)(nil),                  // 246: api.v2.PauseSandboxResponse
-	(*ResumeSandboxResponse)(nil),                 // 247: api.v2.ResumeSandboxResponse
-	(*CreateSandboxSnapshotResponse)(nil),         // 248: api.v2.CreateSandboxSnapshotResponse
-	(*ListSandboxSnapshotsResponse)(nil),          // 249: api.v2.ListSandboxSnapshotsResponse
-	(*GetSandboxSnapshotResponse)(nil),            // 250: api.v2.GetSandboxSnapshotResponse
-	(*DeleteSandboxSnapshotResponse)(nil),         // 251: api.v2.DeleteSandboxSnapshotResponse
-	(*ExecSandboxResponse)(nil),                   // 252: api.v2.ExecSandboxResponse
-	(*StreamSandboxLogsResponse)(nil),             // 253: api.v2.StreamSandboxLogsResponse
-	(*WriteSandboxFileResponse)(nil),              // 254: api.v2.WriteSandboxFileResponse
-	(*httpbody.HttpBody)(nil),                     // 255: google.api.HttpBody
-	(*StartSandboxProcessResponse)(nil),           // 256: api.v2.StartSandboxProcessResponse
-	(*ListSandboxProcessesResponse)(nil),          // 257: api.v2.ListSandboxProcessesResponse
-	(*GetSandboxProcessResponse)(nil),             // 258: api.v2.GetSandboxProcessResponse
-	(*SignalSandboxProcessResponse)(nil),          // 259: api.v2.SignalSandboxProcessResponse
-	(*WaitSandboxProcessResponse)(nil),            // 260: api.v2.WaitSandboxProcessResponse
-	(*GetSandboxProcessOutputResponse)(nil),       // 261: api.v2.GetSandboxProcessOutputResponse
-	(*StreamSandboxProcessOutputResponse)(nil),    // 262: api.v2.StreamSandboxProcessOutputResponse
+	(*ListInsightsEventSchemasRequest)(nil),       // 134: api.v2.ListInsightsEventSchemasRequest
+	(*ListInsightsEventSchemasResponse)(nil),      // 135: api.v2.ListInsightsEventSchemasResponse
+	(*InsightsEventSchema)(nil),                   // 136: api.v2.InsightsEventSchema
+	(*ListExperimentsRequest)(nil),                // 137: api.v2.ListExperimentsRequest
+	(*ListExperimentsResponse)(nil),               // 138: api.v2.ListExperimentsResponse
+	(*Experiment)(nil),                            // 139: api.v2.Experiment
+	(*GetExperimentRequest)(nil),                  // 140: api.v2.GetExperimentRequest
+	(*GetExperimentResponse)(nil),                 // 141: api.v2.GetExperimentResponse
+	(*ExperimentDetail)(nil),                      // 142: api.v2.ExperimentDetail
+	(*ExperimentVariantMetrics)(nil),              // 143: api.v2.ExperimentVariantMetrics
+	(*ExperimentVariantMetric)(nil),               // 144: api.v2.ExperimentVariantMetric
+	(*ExperimentVariantWeight)(nil),               // 145: api.v2.ExperimentVariantWeight
+	(*ListSessionKeysRequest)(nil),                // 146: api.v2.ListSessionKeysRequest
+	(*ListSessionKeysResponse)(nil),               // 147: api.v2.ListSessionKeysResponse
+	(*SessionKey)(nil),                            // 148: api.v2.SessionKey
+	(*ListSessionsRequest)(nil),                   // 149: api.v2.ListSessionsRequest
+	(*ListSessionsResponse)(nil),                  // 150: api.v2.ListSessionsResponse
+	(*SessionGroup)(nil),                          // 151: api.v2.SessionGroup
+	(*ListSessionRunsRequest)(nil),                // 152: api.v2.ListSessionRunsRequest
+	(*ListSessionRunsResponse)(nil),               // 153: api.v2.ListSessionRunsResponse
+	(*SessionRun)(nil),                            // 154: api.v2.SessionRun
+	(*ListRunsRequest)(nil),                       // 155: api.v2.ListRunsRequest
+	(*ListFunctionRunsRequest)(nil),               // 156: api.v2.ListFunctionRunsRequest
+	(*ListRunsResponse)(nil),                      // 157: api.v2.ListRunsResponse
+	(*ListFunctionRunsResponse)(nil),              // 158: api.v2.ListFunctionRunsResponse
+	(*CancelRunRequest)(nil),                      // 159: api.v2.CancelRunRequest
+	(*CancelRunResponse)(nil),                     // 160: api.v2.CancelRunResponse
+	(*CancelRunData)(nil),                         // 161: api.v2.CancelRunData
+	(*RunDeferredFrom)(nil),                       // 162: api.v2.RunDeferredFrom
+	(*PauseFunctionRequest)(nil),                  // 163: api.v2.PauseFunctionRequest
+	(*PauseFunctionResponse)(nil),                 // 164: api.v2.PauseFunctionResponse
+	(*ResumeFunctionRequest)(nil),                 // 165: api.v2.ResumeFunctionRequest
+	(*ResumeFunctionResponse)(nil),                // 166: api.v2.ResumeFunctionResponse
+	(*ArchiveFunctionRequest)(nil),                // 167: api.v2.ArchiveFunctionRequest
+	(*ArchiveFunctionResponse)(nil),               // 168: api.v2.ArchiveFunctionResponse
+	(*UnarchiveFunctionRequest)(nil),              // 169: api.v2.UnarchiveFunctionRequest
+	(*UnarchiveFunctionResponse)(nil),             // 170: api.v2.UnarchiveFunctionResponse
+	(*PauseFunctionsRequest)(nil),                 // 171: api.v2.PauseFunctionsRequest
+	(*PauseFunctionsResponse)(nil),                // 172: api.v2.PauseFunctionsResponse
+	(*ResumeFunctionsRequest)(nil),                // 173: api.v2.ResumeFunctionsRequest
+	(*ResumeFunctionsResponse)(nil),               // 174: api.v2.ResumeFunctionsResponse
+	(*FunctionPauseResult)(nil),                   // 175: api.v2.FunctionPauseResult
+	(*ListEventsRequest)(nil),                     // 176: api.v2.ListEventsRequest
+	(*GetEventRequest)(nil),                       // 177: api.v2.GetEventRequest
+	(*ListEventsResponse)(nil),                    // 178: api.v2.ListEventsResponse
+	(*GetEventResponse)(nil),                      // 179: api.v2.GetEventResponse
+	(*Event)(nil),                                 // 180: api.v2.Event
+	(*EventSource)(nil),                           // 181: api.v2.EventSource
+	(*CreateReplayRequest)(nil),                   // 182: api.v2.CreateReplayRequest
+	(*CreateReplayResponse)(nil),                  // 183: api.v2.CreateReplayResponse
+	(*Replay)(nil),                                // 184: api.v2.Replay
+	(*CreateCancellationRequest)(nil),             // 185: api.v2.CreateCancellationRequest
+	(*CreateCancellationResponse)(nil),            // 186: api.v2.CreateCancellationResponse
+	(*Cancellation)(nil),                          // 187: api.v2.Cancellation
+	(*SubmitFeedbackRequest)(nil),                 // 188: api.v2.SubmitFeedbackRequest
+	(*SubmitFeedbackResponse)(nil),                // 189: api.v2.SubmitFeedbackResponse
+	(*FeedbackData)(nil),                          // 190: api.v2.FeedbackData
+	(*GetObjectInboxRequest)(nil),                 // 191: api.v2.GetObjectInboxRequest
+	(*ObjectInboxEvent)(nil),                      // 192: api.v2.ObjectInboxEvent
+	(*GetObjectInboxResponse)(nil),                // 193: api.v2.GetObjectInboxResponse
+	(*GetObjectStateRequest)(nil),                 // 194: api.v2.GetObjectStateRequest
+	(*ObjectState)(nil),                           // 195: api.v2.ObjectState
+	(*GetObjectStateResponse)(nil),                // 196: api.v2.GetObjectStateResponse
+	nil,                                           // 197: api.v2.TraceSpanMetadata.ValuesEntry
+	(*timestamppb.Timestamp)(nil),                 // 198: google.protobuf.Timestamp
+	(*structpb.Struct)(nil),                       // 199: google.protobuf.Struct
+	(*structpb.ListValue)(nil),                    // 200: google.protobuf.ListValue
+	(*structpb.Value)(nil),                        // 201: google.protobuf.Value
+	(*CreateBuildRequest)(nil),                    // 202: api.v2.CreateBuildRequest
+	(*CommitBuildRequest)(nil),                    // 203: api.v2.CommitBuildRequest
+	(*GetBuildRequest)(nil),                       // 204: api.v2.GetBuildRequest
+	(*ListBuildsRequest)(nil),                     // 205: api.v2.ListBuildsRequest
+	(*CancelBuildRequest)(nil),                    // 206: api.v2.CancelBuildRequest
+	(*CreateDeployRequest)(nil),                   // 207: api.v2.CreateDeployRequest
+	(*CommitDeployRequest)(nil),                   // 208: api.v2.CommitDeployRequest
+	(*GetDeployRequest)(nil),                      // 209: api.v2.GetDeployRequest
+	(*ListDeploysRequest)(nil),                    // 210: api.v2.ListDeploysRequest
+	(*CancelDeployRequest)(nil),                   // 211: api.v2.CancelDeployRequest
+	(*CreateSandboxRequest)(nil),                  // 212: api.v2.CreateSandboxRequest
+	(*ListSandboxesRequest)(nil),                  // 213: api.v2.ListSandboxesRequest
+	(*GetSandboxRequest)(nil),                     // 214: api.v2.GetSandboxRequest
+	(*DestroySandboxRequest)(nil),                 // 215: api.v2.DestroySandboxRequest
+	(*PauseSandboxRequest)(nil),                   // 216: api.v2.PauseSandboxRequest
+	(*ResumeSandboxRequest)(nil),                  // 217: api.v2.ResumeSandboxRequest
+	(*CreateSandboxSnapshotRequest)(nil),          // 218: api.v2.CreateSandboxSnapshotRequest
+	(*ListSandboxSnapshotsRequest)(nil),           // 219: api.v2.ListSandboxSnapshotsRequest
+	(*GetSandboxSnapshotRequest)(nil),             // 220: api.v2.GetSandboxSnapshotRequest
+	(*DeleteSandboxSnapshotRequest)(nil),          // 221: api.v2.DeleteSandboxSnapshotRequest
+	(*ExecSandboxRequest)(nil),                    // 222: api.v2.ExecSandboxRequest
+	(*StreamSandboxLogsRequest)(nil),              // 223: api.v2.StreamSandboxLogsRequest
+	(*WriteSandboxFileRequest)(nil),               // 224: api.v2.WriteSandboxFileRequest
+	(*ReadSandboxFileRequest)(nil),                // 225: api.v2.ReadSandboxFileRequest
+	(*StartSandboxProcessRequest)(nil),            // 226: api.v2.StartSandboxProcessRequest
+	(*ListSandboxProcessesRequest)(nil),           // 227: api.v2.ListSandboxProcessesRequest
+	(*GetSandboxProcessRequest)(nil),              // 228: api.v2.GetSandboxProcessRequest
+	(*SignalSandboxProcessRequest)(nil),           // 229: api.v2.SignalSandboxProcessRequest
+	(*WaitSandboxProcessRequest)(nil),             // 230: api.v2.WaitSandboxProcessRequest
+	(*GetSandboxProcessOutputRequest)(nil),        // 231: api.v2.GetSandboxProcessOutputRequest
+	(*StreamSandboxProcessOutputRequest)(nil),     // 232: api.v2.StreamSandboxProcessOutputRequest
+	(*CreateBuildResponse)(nil),                   // 233: api.v2.CreateBuildResponse
+	(*BuildResponse)(nil),                         // 234: api.v2.BuildResponse
+	(*ListBuildsResponse)(nil),                    // 235: api.v2.ListBuildsResponse
+	(*CreateDeployResponse)(nil),                  // 236: api.v2.CreateDeployResponse
+	(*DeployResponse)(nil),                        // 237: api.v2.DeployResponse
+	(*ListDeploysResponse)(nil),                   // 238: api.v2.ListDeploysResponse
+	(*CreateSandboxResponse)(nil),                 // 239: api.v2.CreateSandboxResponse
+	(*ListSandboxesResponse)(nil),                 // 240: api.v2.ListSandboxesResponse
+	(*GetSandboxResponse)(nil),                    // 241: api.v2.GetSandboxResponse
+	(*DestroySandboxResponse)(nil),                // 242: api.v2.DestroySandboxResponse
+	(*PauseSandboxResponse)(nil),                  // 243: api.v2.PauseSandboxResponse
+	(*ResumeSandboxResponse)(nil),                 // 244: api.v2.ResumeSandboxResponse
+	(*CreateSandboxSnapshotResponse)(nil),         // 245: api.v2.CreateSandboxSnapshotResponse
+	(*ListSandboxSnapshotsResponse)(nil),          // 246: api.v2.ListSandboxSnapshotsResponse
+	(*GetSandboxSnapshotResponse)(nil),            // 247: api.v2.GetSandboxSnapshotResponse
+	(*DeleteSandboxSnapshotResponse)(nil),         // 248: api.v2.DeleteSandboxSnapshotResponse
+	(*ExecSandboxResponse)(nil),                   // 249: api.v2.ExecSandboxResponse
+	(*StreamSandboxLogsResponse)(nil),             // 250: api.v2.StreamSandboxLogsResponse
+	(*WriteSandboxFileResponse)(nil),              // 251: api.v2.WriteSandboxFileResponse
+	(*httpbody.HttpBody)(nil),                     // 252: google.api.HttpBody
+	(*StartSandboxProcessResponse)(nil),           // 253: api.v2.StartSandboxProcessResponse
+	(*ListSandboxProcessesResponse)(nil),          // 254: api.v2.ListSandboxProcessesResponse
+	(*GetSandboxProcessResponse)(nil),             // 255: api.v2.GetSandboxProcessResponse
+	(*SignalSandboxProcessResponse)(nil),          // 256: api.v2.SignalSandboxProcessResponse
+	(*WaitSandboxProcessResponse)(nil),            // 257: api.v2.WaitSandboxProcessResponse
+	(*GetSandboxProcessOutputResponse)(nil),       // 258: api.v2.GetSandboxProcessOutputResponse
+	(*StreamSandboxProcessOutputResponse)(nil),    // 259: api.v2.StreamSandboxProcessOutputResponse
 }
 var file_api_v2_service_proto_depIdxs = []int32{
 	15,  // 0: api.v2.HealthResponse.data:type_name -> api.v2.HealthData
 	18,  // 1: api.v2.HealthResponse.metadata:type_name -> api.v2.ResponseMetadata
 	16,  // 2: api.v2.ErrorResponse.errors:type_name -> api.v2.Error
-	201, // 3: api.v2.ResponseMetadata.fetched_at:type_name -> google.protobuf.Timestamp
-	201, // 4: api.v2.ResponseMetadata.cached_until:type_name -> google.protobuf.Timestamp
+	198, // 3: api.v2.ResponseMetadata.fetched_at:type_name -> google.protobuf.Timestamp
+	198, // 4: api.v2.ResponseMetadata.cached_until:type_name -> google.protobuf.Timestamp
 	19,  // 5: api.v2.ResponseMetadata.time_range:type_name -> api.v2.TimeRange
-	201, // 6: api.v2.TimeRange.from:type_name -> google.protobuf.Timestamp
-	201, // 7: api.v2.TimeRange.until:type_name -> google.protobuf.Timestamp
+	198, // 6: api.v2.TimeRange.from:type_name -> google.protobuf.Timestamp
+	198, // 7: api.v2.TimeRange.until:type_name -> google.protobuf.Timestamp
 	21,  // 8: api.v2.FunctionRef.app:type_name -> api.v2.AppRef
 	3,   // 9: api.v2.FunctionTrigger.type:type_name -> api.v2.FunctionTriggerType
 	4,   // 10: api.v2.FunctionConcurrencyConfiguration.scope:type_name -> api.v2.FunctionConcurrencyScope
@@ -14883,34 +14700,34 @@ var file_api_v2_service_proto_depIdxs = []int32{
 	23,  // 22: api.v2.Function.triggers:type_name -> api.v2.FunctionTrigger
 	24,  // 23: api.v2.Function.failure_handler:type_name -> api.v2.FunctionFailureHandler
 	34,  // 24: api.v2.Function.configuration:type_name -> api.v2.FunctionConfiguration
-	202, // 25: api.v2.Function.metadata:type_name -> google.protobuf.Struct
+	199, // 25: api.v2.Function.metadata:type_name -> google.protobuf.Struct
 	20,  // 26: api.v2.FunctionRun.function:type_name -> api.v2.FunctionRef
 	21,  // 27: api.v2.FunctionRun.app:type_name -> api.v2.AppRef
 	0,   // 28: api.v2.FunctionRun.status:type_name -> api.v2.FunctionRunStatus
-	201, // 29: api.v2.FunctionRun.queued_at:type_name -> google.protobuf.Timestamp
-	201, // 30: api.v2.FunctionRun.started_at:type_name -> google.protobuf.Timestamp
-	201, // 31: api.v2.FunctionRun.ended_at:type_name -> google.protobuf.Timestamp
+	198, // 29: api.v2.FunctionRun.queued_at:type_name -> google.protobuf.Timestamp
+	198, // 30: api.v2.FunctionRun.started_at:type_name -> google.protobuf.Timestamp
+	198, // 31: api.v2.FunctionRun.ended_at:type_name -> google.protobuf.Timestamp
 	36,  // 32: api.v2.FunctionRun.trigger:type_name -> api.v2.RunTrigger
-	202, // 33: api.v2.FunctionRun.output:type_name -> google.protobuf.Struct
-	165, // 34: api.v2.FunctionRun.deferred_from:type_name -> api.v2.RunDeferredFrom
+	199, // 33: api.v2.FunctionRun.output:type_name -> google.protobuf.Struct
+	162, // 34: api.v2.FunctionRun.deferred_from:type_name -> api.v2.RunDeferredFrom
 	37,  // 35: api.v2.GetFunctionRunResponse.data:type_name -> api.v2.FunctionRun
 	18,  // 36: api.v2.GetFunctionRunResponse.metadata:type_name -> api.v2.ResponseMetadata
 	37,  // 37: api.v2.GetEventRunsResponse.data:type_name -> api.v2.FunctionRun
 	18,  // 38: api.v2.GetEventRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
 	81,  // 39: api.v2.GetEventRunsResponse.page:type_name -> api.v2.Page
 	43,  // 40: api.v2.RerunRequest.from_step:type_name -> api.v2.RerunFromStep
-	203, // 41: api.v2.RerunFromStep.input:type_name -> google.protobuf.ListValue
+	200, // 41: api.v2.RerunFromStep.input:type_name -> google.protobuf.ListValue
 	45,  // 42: api.v2.RerunResponse.data:type_name -> api.v2.RerunData
 	18,  // 43: api.v2.RerunResponse.metadata:type_name -> api.v2.ResponseMetadata
-	200, // 44: api.v2.TraceSpanMetadata.values:type_name -> api.v2.TraceSpanMetadata.ValuesEntry
-	201, // 45: api.v2.TraceSpanMetadata.updated_at:type_name -> google.protobuf.Timestamp
+	197, // 44: api.v2.TraceSpanMetadata.values:type_name -> api.v2.TraceSpanMetadata.ValuesEntry
+	198, // 45: api.v2.TraceSpanMetadata.updated_at:type_name -> google.protobuf.Timestamp
 	1,   // 46: api.v2.TraceSpan.status:type_name -> api.v2.TraceSpanStatus
 	2,   // 47: api.v2.TraceSpan.step_op:type_name -> api.v2.TraceStepOp
-	201, // 48: api.v2.TraceSpan.queued_at:type_name -> google.protobuf.Timestamp
-	201, // 49: api.v2.TraceSpan.started_at:type_name -> google.protobuf.Timestamp
-	201, // 50: api.v2.TraceSpan.ended_at:type_name -> google.protobuf.Timestamp
-	202, // 51: api.v2.TraceSpan.input:type_name -> google.protobuf.Struct
-	202, // 52: api.v2.TraceSpan.output:type_name -> google.protobuf.Struct
+	198, // 48: api.v2.TraceSpan.queued_at:type_name -> google.protobuf.Timestamp
+	198, // 49: api.v2.TraceSpan.started_at:type_name -> google.protobuf.Timestamp
+	198, // 50: api.v2.TraceSpan.ended_at:type_name -> google.protobuf.Timestamp
+	199, // 51: api.v2.TraceSpan.input:type_name -> google.protobuf.Struct
+	199, // 52: api.v2.TraceSpan.output:type_name -> google.protobuf.Struct
 	46,  // 53: api.v2.TraceSpan.metadata:type_name -> api.v2.TraceSpanMetadata
 	47,  // 54: api.v2.TraceSpan.children:type_name -> api.v2.TraceSpan
 	47,  // 55: api.v2.FunctionTrace.root_span:type_name -> api.v2.TraceSpan
@@ -14919,10 +14736,10 @@ var file_api_v2_service_proto_depIdxs = []int32{
 	35,  // 58: api.v2.GetFunctionResponse.data:type_name -> api.v2.Function
 	18,  // 59: api.v2.GetFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
 	6,   // 60: api.v2.App.method:type_name -> api.v2.AppMethod
-	201, // 61: api.v2.App.created_at:type_name -> google.protobuf.Timestamp
-	201, // 62: api.v2.App.archived_at:type_name -> google.protobuf.Timestamp
+	198, // 61: api.v2.App.created_at:type_name -> google.protobuf.Timestamp
+	198, // 62: api.v2.App.archived_at:type_name -> google.protobuf.Timestamp
 	54,  // 63: api.v2.App.latest_sync:type_name -> api.v2.AppSync
-	201, // 64: api.v2.AppSync.synced_at:type_name -> google.protobuf.Timestamp
+	198, // 64: api.v2.AppSync.synced_at:type_name -> google.protobuf.Timestamp
 	53,  // 65: api.v2.GetAppResponse.data:type_name -> api.v2.App
 	18,  // 66: api.v2.GetAppResponse.metadata:type_name -> api.v2.ResponseMetadata
 	53,  // 67: api.v2.DeleteAppResponse.data:type_name -> api.v2.App
@@ -14941,34 +14758,34 @@ var file_api_v2_service_proto_depIdxs = []int32{
 	69,  // 80: api.v2.CreateEnvResponse.data:type_name -> api.v2.Env
 	18,  // 81: api.v2.CreateEnvResponse.metadata:type_name -> api.v2.ResponseMetadata
 	7,   // 82: api.v2.Env.type:type_name -> api.v2.EnvType
-	201, // 83: api.v2.Env.createdAt:type_name -> google.protobuf.Timestamp
-	201, // 84: api.v2.CreateAccountData.createdAt:type_name -> google.protobuf.Timestamp
-	201, // 85: api.v2.CreateAccountData.updatedAt:type_name -> google.protobuf.Timestamp
+	198, // 83: api.v2.Env.createdAt:type_name -> google.protobuf.Timestamp
+	198, // 84: api.v2.CreateAccountData.createdAt:type_name -> google.protobuf.Timestamp
+	198, // 85: api.v2.CreateAccountData.updatedAt:type_name -> google.protobuf.Timestamp
 	80,  // 86: api.v2.FetchAccountsResponse.data:type_name -> api.v2.Account
 	18,  // 87: api.v2.FetchAccountsResponse.metadata:type_name -> api.v2.ResponseMetadata
 	81,  // 88: api.v2.FetchAccountsResponse.page:type_name -> api.v2.Page
 	80,  // 89: api.v2.FetchAccountResponse.data:type_name -> api.v2.Account
 	18,  // 90: api.v2.FetchAccountResponse.metadata:type_name -> api.v2.ResponseMetadata
-	201, // 91: api.v2.AccountUsage.period_start:type_name -> google.protobuf.Timestamp
-	201, // 92: api.v2.AccountUsage.period_end:type_name -> google.protobuf.Timestamp
+	198, // 91: api.v2.AccountUsage.period_start:type_name -> google.protobuf.Timestamp
+	198, // 92: api.v2.AccountUsage.period_end:type_name -> google.protobuf.Timestamp
 	76,  // 93: api.v2.AccountUsage.execution_cap:type_name -> api.v2.AccountUsageExecutionCap
 	77,  // 94: api.v2.AccountUsage.seats:type_name -> api.v2.AccountUsageSeats
 	78,  // 95: api.v2.AccountUsage.limits:type_name -> api.v2.AccountUsageLimits
 	75,  // 96: api.v2.GetAccountUsageResponse.data:type_name -> api.v2.AccountUsage
 	18,  // 97: api.v2.GetAccountUsageResponse.metadata:type_name -> api.v2.ResponseMetadata
-	201, // 98: api.v2.Account.createdAt:type_name -> google.protobuf.Timestamp
-	201, // 99: api.v2.Account.updatedAt:type_name -> google.protobuf.Timestamp
+	198, // 98: api.v2.Account.createdAt:type_name -> google.protobuf.Timestamp
+	198, // 99: api.v2.Account.updatedAt:type_name -> google.protobuf.Timestamp
 	84,  // 100: api.v2.FetchAccountEventKeysResponse.data:type_name -> api.v2.EventKey
 	18,  // 101: api.v2.FetchAccountEventKeysResponse.metadata:type_name -> api.v2.ResponseMetadata
 	81,  // 102: api.v2.FetchAccountEventKeysResponse.page:type_name -> api.v2.Page
-	201, // 103: api.v2.EventKey.createdAt:type_name -> google.protobuf.Timestamp
+	198, // 103: api.v2.EventKey.createdAt:type_name -> google.protobuf.Timestamp
 	69,  // 104: api.v2.FetchAccountEnvsResponse.data:type_name -> api.v2.Env
 	18,  // 105: api.v2.FetchAccountEnvsResponse.metadata:type_name -> api.v2.ResponseMetadata
 	81,  // 106: api.v2.FetchAccountEnvsResponse.page:type_name -> api.v2.Page
 	89,  // 107: api.v2.FetchAccountSigningKeysResponse.data:type_name -> api.v2.SigningKey
 	18,  // 108: api.v2.FetchAccountSigningKeysResponse.metadata:type_name -> api.v2.ResponseMetadata
 	81,  // 109: api.v2.FetchAccountSigningKeysResponse.page:type_name -> api.v2.Page
-	201, // 110: api.v2.SigningKey.createdAt:type_name -> google.protobuf.Timestamp
+	198, // 110: api.v2.SigningKey.createdAt:type_name -> google.protobuf.Timestamp
 	92,  // 111: api.v2.CreateWebhookRequest.event_filter:type_name -> api.v2.EventFilter
 	97,  // 112: api.v2.CreateWebhookResponse.data:type_name -> api.v2.Webhook
 	18,  // 113: api.v2.CreateWebhookResponse.metadata:type_name -> api.v2.ResponseMetadata
@@ -14979,26 +14796,26 @@ var file_api_v2_service_proto_depIdxs = []int32{
 	97,  // 118: api.v2.UpdateWebhookResponse.data:type_name -> api.v2.Webhook
 	18,  // 119: api.v2.UpdateWebhookResponse.metadata:type_name -> api.v2.ResponseMetadata
 	92,  // 120: api.v2.Webhook.event_filter:type_name -> api.v2.EventFilter
-	201, // 121: api.v2.Webhook.createdAt:type_name -> google.protobuf.Timestamp
-	201, // 122: api.v2.Webhook.updatedAt:type_name -> google.protobuf.Timestamp
+	198, // 121: api.v2.Webhook.createdAt:type_name -> google.protobuf.Timestamp
+	198, // 122: api.v2.Webhook.updatedAt:type_name -> google.protobuf.Timestamp
 	69,  // 123: api.v2.PatchEnvsResponse.data:type_name -> api.v2.Env
 	18,  // 124: api.v2.PatchEnvsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	202, // 125: api.v2.SendEventRequest.data:type_name -> google.protobuf.Struct
-	202, // 126: api.v2.SendEventRequest.user:type_name -> google.protobuf.Struct
+	199, // 125: api.v2.SendEventRequest.data:type_name -> google.protobuf.Struct
+	199, // 126: api.v2.SendEventRequest.user:type_name -> google.protobuf.Struct
 	102, // 127: api.v2.SendEventResponse.data:type_name -> api.v2.SendEventData
 	18,  // 128: api.v2.SendEventResponse.metadata:type_name -> api.v2.ResponseMetadata
-	202, // 129: api.v2.InvokeFunctionRequest.data:type_name -> google.protobuf.Struct
+	199, // 129: api.v2.InvokeFunctionRequest.data:type_name -> google.protobuf.Struct
 	105, // 130: api.v2.InvokeFunctionResponse.data:type_name -> api.v2.InvokeFunctionData
 	18,  // 131: api.v2.InvokeFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
-	201, // 132: api.v2.InvokeFunctionData.queued_at:type_name -> google.protobuf.Timestamp
-	201, // 133: api.v2.InvokeFunctionData.started_at:type_name -> google.protobuf.Timestamp
-	201, // 134: api.v2.InvokeFunctionData.completed_at:type_name -> google.protobuf.Timestamp
+	198, // 132: api.v2.InvokeFunctionData.queued_at:type_name -> google.protobuf.Timestamp
+	198, // 133: api.v2.InvokeFunctionData.started_at:type_name -> google.protobuf.Timestamp
+	198, // 134: api.v2.InvokeFunctionData.completed_at:type_name -> google.protobuf.Timestamp
 	107, // 135: api.v2.CreateScoreRequest.scores:type_name -> api.v2.CreateScoreInput
-	204, // 136: api.v2.CreateScoreInput.value:type_name -> google.protobuf.Value
+	201, // 136: api.v2.CreateScoreInput.value:type_name -> google.protobuf.Value
 	108, // 137: api.v2.CreateScoreInput.experiment:type_name -> api.v2.ScoreExperiment
 	110, // 138: api.v2.CreateScoreResponse.data:type_name -> api.v2.Score
 	18,  // 139: api.v2.CreateScoreResponse.metadata:type_name -> api.v2.ResponseMetadata
-	204, // 140: api.v2.Score.value:type_name -> google.protobuf.Value
+	201, // 140: api.v2.Score.value:type_name -> google.protobuf.Value
 	108, // 141: api.v2.Score.experiment:type_name -> api.v2.ScoreExperiment
 	113, // 142: api.v2.SyncAppResponse.data:type_name -> api.v2.SyncAppData
 	18,  // 143: api.v2.SyncAppResponse.metadata:type_name -> api.v2.ResponseMetadata
@@ -15009,7 +14826,7 @@ var file_api_v2_service_proto_depIdxs = []int32{
 	119, // 148: api.v2.GetAppSyncResponse.data:type_name -> api.v2.Sync
 	18,  // 149: api.v2.GetAppSyncResponse.metadata:type_name -> api.v2.ResponseMetadata
 	114, // 150: api.v2.Sync.error:type_name -> api.v2.SyncAppError
-	201, // 151: api.v2.Sync.created_at:type_name -> google.protobuf.Timestamp
+	198, // 151: api.v2.Sync.created_at:type_name -> google.protobuf.Timestamp
 	122, // 152: api.v2.QueryInsightsResponse.data:type_name -> api.v2.QueryInsightsData
 	18,  // 153: api.v2.QueryInsightsResponse.metadata:type_name -> api.v2.ResponseMetadata
 	124, // 154: api.v2.QueryInsightsData.columns:type_name -> api.v2.InsightsOutputColumn
@@ -15020,292 +14837,288 @@ var file_api_v2_service_proto_depIdxs = []int32{
 	125, // 159: api.v2.InsightsOutputColumn.path_hints:type_name -> api.v2.InsightsPathHint
 	126, // 160: api.v2.InsightsPathHint.path:type_name -> api.v2.InsightsPathSegment
 	9,   // 161: api.v2.InsightsPathHint.hint:type_name -> api.v2.InsightsColumnHint
-	204, // 162: api.v2.InsightsRow.values:type_name -> google.protobuf.Value
+	201, // 162: api.v2.InsightsRow.values:type_name -> google.protobuf.Value
 	11,  // 163: api.v2.InsightsDiagnostic.severity:type_name -> api.v2.InsightsDiagnosticSeverity
 	129, // 164: api.v2.InsightsDiagnostic.position:type_name -> api.v2.InsightsDiagnosticPosition
 	132, // 165: api.v2.ListInsightsTablesResponse.data:type_name -> api.v2.InsightsTable
 	18,  // 166: api.v2.ListInsightsTablesResponse.metadata:type_name -> api.v2.ResponseMetadata
 	133, // 167: api.v2.InsightsTable.columns:type_name -> api.v2.InsightsTableColumn
-	136, // 168: api.v2.QueryInsightsPromptResponse.data:type_name -> api.v2.QueryInsightsPromptData
-	18,  // 169: api.v2.QueryInsightsPromptResponse.metadata:type_name -> api.v2.ResponseMetadata
-	139, // 170: api.v2.ListInsightsEventSchemasResponse.data:type_name -> api.v2.InsightsEventSchema
-	18,  // 171: api.v2.ListInsightsEventSchemasResponse.metadata:type_name -> api.v2.ResponseMetadata
-	81,  // 172: api.v2.ListInsightsEventSchemasResponse.page:type_name -> api.v2.Page
-	202, // 173: api.v2.InsightsEventSchema.schema:type_name -> google.protobuf.Struct
-	201, // 174: api.v2.ListExperimentsRequest.from:type_name -> google.protobuf.Timestamp
-	201, // 175: api.v2.ListExperimentsRequest.until:type_name -> google.protobuf.Timestamp
-	142, // 176: api.v2.ListExperimentsResponse.data:type_name -> api.v2.Experiment
-	18,  // 177: api.v2.ListExperimentsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	81,  // 178: api.v2.ListExperimentsResponse.page:type_name -> api.v2.Page
-	20,  // 179: api.v2.Experiment.function:type_name -> api.v2.FunctionRef
-	201, // 180: api.v2.Experiment.first_seen:type_name -> google.protobuf.Timestamp
-	201, // 181: api.v2.Experiment.last_seen:type_name -> google.protobuf.Timestamp
-	201, // 182: api.v2.GetExperimentRequest.from:type_name -> google.protobuf.Timestamp
-	201, // 183: api.v2.GetExperimentRequest.until:type_name -> google.protobuf.Timestamp
-	145, // 184: api.v2.GetExperimentResponse.data:type_name -> api.v2.ExperimentDetail
-	18,  // 185: api.v2.GetExperimentResponse.metadata:type_name -> api.v2.ResponseMetadata
-	146, // 186: api.v2.ExperimentDetail.variants:type_name -> api.v2.ExperimentVariantMetrics
-	148, // 187: api.v2.ExperimentDetail.variant_weights:type_name -> api.v2.ExperimentVariantWeight
-	201, // 188: api.v2.ExperimentDetail.first_seen:type_name -> google.protobuf.Timestamp
-	201, // 189: api.v2.ExperimentDetail.last_seen:type_name -> google.protobuf.Timestamp
-	147, // 190: api.v2.ExperimentVariantMetrics.metrics:type_name -> api.v2.ExperimentVariantMetric
-	151, // 191: api.v2.ListSessionKeysResponse.data:type_name -> api.v2.SessionKey
-	18,  // 192: api.v2.ListSessionKeysResponse.metadata:type_name -> api.v2.ResponseMetadata
-	81,  // 193: api.v2.ListSessionKeysResponse.page:type_name -> api.v2.Page
-	201, // 194: api.v2.SessionKey.created_at:type_name -> google.protobuf.Timestamp
-	201, // 195: api.v2.ListSessionsRequest.from:type_name -> google.protobuf.Timestamp
-	201, // 196: api.v2.ListSessionsRequest.until:type_name -> google.protobuf.Timestamp
-	154, // 197: api.v2.ListSessionsResponse.data:type_name -> api.v2.SessionGroup
-	18,  // 198: api.v2.ListSessionsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	81,  // 199: api.v2.ListSessionsResponse.page:type_name -> api.v2.Page
-	201, // 200: api.v2.SessionGroup.last_active_at:type_name -> google.protobuf.Timestamp
-	20,  // 201: api.v2.SessionGroup.functions:type_name -> api.v2.FunctionRef
-	201, // 202: api.v2.ListSessionRunsRequest.from:type_name -> google.protobuf.Timestamp
-	201, // 203: api.v2.ListSessionRunsRequest.until:type_name -> google.protobuf.Timestamp
-	157, // 204: api.v2.ListSessionRunsResponse.data:type_name -> api.v2.SessionRun
-	18,  // 205: api.v2.ListSessionRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	81,  // 206: api.v2.ListSessionRunsResponse.page:type_name -> api.v2.Page
-	20,  // 207: api.v2.SessionRun.function:type_name -> api.v2.FunctionRef
-	0,   // 208: api.v2.SessionRun.status:type_name -> api.v2.FunctionRunStatus
-	201, // 209: api.v2.SessionRun.queued_at:type_name -> google.protobuf.Timestamp
-	201, // 210: api.v2.SessionRun.started_at:type_name -> google.protobuf.Timestamp
-	201, // 211: api.v2.SessionRun.ended_at:type_name -> google.protobuf.Timestamp
-	201, // 212: api.v2.ListRunsRequest.from:type_name -> google.protobuf.Timestamp
-	201, // 213: api.v2.ListRunsRequest.until:type_name -> google.protobuf.Timestamp
-	201, // 214: api.v2.ListFunctionRunsRequest.from:type_name -> google.protobuf.Timestamp
-	201, // 215: api.v2.ListFunctionRunsRequest.until:type_name -> google.protobuf.Timestamp
-	37,  // 216: api.v2.ListRunsResponse.data:type_name -> api.v2.FunctionRun
-	18,  // 217: api.v2.ListRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	81,  // 218: api.v2.ListRunsResponse.page:type_name -> api.v2.Page
-	37,  // 219: api.v2.ListFunctionRunsResponse.data:type_name -> api.v2.FunctionRun
-	18,  // 220: api.v2.ListFunctionRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	81,  // 221: api.v2.ListFunctionRunsResponse.page:type_name -> api.v2.Page
-	164, // 222: api.v2.CancelRunResponse.data:type_name -> api.v2.CancelRunData
-	18,  // 223: api.v2.CancelRunResponse.metadata:type_name -> api.v2.ResponseMetadata
-	35,  // 224: api.v2.PauseFunctionResponse.data:type_name -> api.v2.Function
-	18,  // 225: api.v2.PauseFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
-	35,  // 226: api.v2.ResumeFunctionResponse.data:type_name -> api.v2.Function
-	18,  // 227: api.v2.ResumeFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
-	35,  // 228: api.v2.ArchiveFunctionResponse.data:type_name -> api.v2.Function
-	18,  // 229: api.v2.ArchiveFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
-	35,  // 230: api.v2.UnarchiveFunctionResponse.data:type_name -> api.v2.Function
-	18,  // 231: api.v2.UnarchiveFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
-	178, // 232: api.v2.PauseFunctionsResponse.data:type_name -> api.v2.FunctionPauseResult
-	18,  // 233: api.v2.PauseFunctionsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	178, // 234: api.v2.ResumeFunctionsResponse.data:type_name -> api.v2.FunctionPauseResult
-	18,  // 235: api.v2.ResumeFunctionsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	35,  // 236: api.v2.FunctionPauseResult.function:type_name -> api.v2.Function
-	16,  // 237: api.v2.FunctionPauseResult.error:type_name -> api.v2.Error
-	201, // 238: api.v2.ListEventsRequest.from:type_name -> google.protobuf.Timestamp
-	201, // 239: api.v2.ListEventsRequest.until:type_name -> google.protobuf.Timestamp
-	183, // 240: api.v2.ListEventsResponse.data:type_name -> api.v2.Event
-	18,  // 241: api.v2.ListEventsResponse.metadata:type_name -> api.v2.ResponseMetadata
-	81,  // 242: api.v2.ListEventsResponse.page:type_name -> api.v2.Page
-	183, // 243: api.v2.GetEventResponse.data:type_name -> api.v2.Event
-	18,  // 244: api.v2.GetEventResponse.metadata:type_name -> api.v2.ResponseMetadata
-	201, // 245: api.v2.Event.received_at:type_name -> google.protobuf.Timestamp
-	201, // 246: api.v2.Event.occurred_at:type_name -> google.protobuf.Timestamp
-	184, // 247: api.v2.Event.source:type_name -> api.v2.EventSource
-	202, // 248: api.v2.Event.payload:type_name -> google.protobuf.Struct
-	201, // 249: api.v2.CreateReplayRequest.from:type_name -> google.protobuf.Timestamp
-	201, // 250: api.v2.CreateReplayRequest.until:type_name -> google.protobuf.Timestamp
-	187, // 251: api.v2.CreateReplayResponse.data:type_name -> api.v2.Replay
-	18,  // 252: api.v2.CreateReplayResponse.metadata:type_name -> api.v2.ResponseMetadata
-	201, // 253: api.v2.Replay.created_at:type_name -> google.protobuf.Timestamp
-	201, // 254: api.v2.Replay.from:type_name -> google.protobuf.Timestamp
-	201, // 255: api.v2.Replay.until:type_name -> google.protobuf.Timestamp
-	201, // 256: api.v2.CreateCancellationRequest.from:type_name -> google.protobuf.Timestamp
-	201, // 257: api.v2.CreateCancellationRequest.until:type_name -> google.protobuf.Timestamp
-	190, // 258: api.v2.CreateCancellationResponse.data:type_name -> api.v2.Cancellation
-	18,  // 259: api.v2.CreateCancellationResponse.metadata:type_name -> api.v2.ResponseMetadata
-	201, // 260: api.v2.Cancellation.from:type_name -> google.protobuf.Timestamp
-	201, // 261: api.v2.Cancellation.until:type_name -> google.protobuf.Timestamp
-	201, // 262: api.v2.Cancellation.created_at:type_name -> google.protobuf.Timestamp
-	193, // 263: api.v2.SubmitFeedbackResponse.data:type_name -> api.v2.FeedbackData
-	18,  // 264: api.v2.SubmitFeedbackResponse.metadata:type_name -> api.v2.ResponseMetadata
-	202, // 265: api.v2.ObjectInboxEvent.event:type_name -> google.protobuf.Struct
-	195, // 266: api.v2.GetObjectInboxResponse.data:type_name -> api.v2.ObjectInboxEvent
-	18,  // 267: api.v2.GetObjectInboxResponse.metadata:type_name -> api.v2.ResponseMetadata
-	204, // 268: api.v2.ObjectState.state:type_name -> google.protobuf.Value
-	198, // 269: api.v2.GetObjectStateResponse.data:type_name -> api.v2.ObjectState
-	18,  // 270: api.v2.GetObjectStateResponse.metadata:type_name -> api.v2.ResponseMetadata
-	12,  // 271: api.v2.V2.Health:input_type -> api.v2.HealthRequest
-	12,  // 272: api.v2.V2._SchemaOnly:input_type -> api.v2.HealthRequest
-	65,  // 273: api.v2.V2.CreatePartnerAccount:input_type -> api.v2.CreateAccountRequest
-	67,  // 274: api.v2.V2.CreateEnv:input_type -> api.v2.CreateEnvRequest
-	71,  // 275: api.v2.V2.FetchPartnerAccounts:input_type -> api.v2.FetchAccountsRequest
-	13,  // 276: api.v2.V2.FetchAccount:input_type -> api.v2.FetchAccountRequest
-	74,  // 277: api.v2.V2.GetAccountUsage:input_type -> api.v2.GetAccountUsageRequest
-	85,  // 278: api.v2.V2.FetchAccountEnvs:input_type -> api.v2.FetchAccountEnvsRequest
-	82,  // 279: api.v2.V2.FetchAccountEventKeys:input_type -> api.v2.FetchAccountEventKeysRequest
-	87,  // 280: api.v2.V2.FetchAccountSigningKeys:input_type -> api.v2.FetchAccountSigningKeysRequest
-	90,  // 281: api.v2.V2.CreateWebhook:input_type -> api.v2.CreateWebhookRequest
-	93,  // 282: api.v2.V2.ListWebhooks:input_type -> api.v2.ListWebhooksRequest
-	95,  // 283: api.v2.V2.UpdateWebhook:input_type -> api.v2.UpdateWebhookRequest
-	98,  // 284: api.v2.V2.PatchEnv:input_type -> api.v2.PatchEnvRequest
-	38,  // 285: api.v2.V2.GetFunctionRun:input_type -> api.v2.GetFunctionRunRequest
-	158, // 286: api.v2.V2.ListRuns:input_type -> api.v2.ListRunsRequest
-	159, // 287: api.v2.V2.ListFunctionRuns:input_type -> api.v2.ListFunctionRunsRequest
-	40,  // 288: api.v2.V2.GetEventRuns:input_type -> api.v2.GetEventRunsRequest
-	185, // 289: api.v2.V2.CreateReplay:input_type -> api.v2.CreateReplayRequest
-	42,  // 290: api.v2.V2.Rerun:input_type -> api.v2.RerunRequest
-	162, // 291: api.v2.V2.CancelRun:input_type -> api.v2.CancelRunRequest
-	55,  // 292: api.v2.V2.GetApp:input_type -> api.v2.GetAppRequest
-	59,  // 293: api.v2.V2.GetApps:input_type -> api.v2.GetAppsRequest
-	57,  // 294: api.v2.V2.DeleteApp:input_type -> api.v2.DeleteAppRequest
-	205, // 295: api.v2.V2.CreateBuild:input_type -> api.v2.CreateBuildRequest
-	206, // 296: api.v2.V2.CommitBuild:input_type -> api.v2.CommitBuildRequest
-	207, // 297: api.v2.V2.GetBuild:input_type -> api.v2.GetBuildRequest
-	208, // 298: api.v2.V2.ListBuilds:input_type -> api.v2.ListBuildsRequest
-	209, // 299: api.v2.V2.CancelBuild:input_type -> api.v2.CancelBuildRequest
-	210, // 300: api.v2.V2.CreateDeploy:input_type -> api.v2.CreateDeployRequest
-	211, // 301: api.v2.V2.CommitDeploy:input_type -> api.v2.CommitDeployRequest
-	212, // 302: api.v2.V2.GetDeploy:input_type -> api.v2.GetDeployRequest
-	213, // 303: api.v2.V2.ListDeploys:input_type -> api.v2.ListDeploysRequest
-	214, // 304: api.v2.V2.CancelDeploy:input_type -> api.v2.CancelDeployRequest
-	215, // 305: api.v2.V2.CreateSandbox:input_type -> api.v2.CreateSandboxRequest
-	216, // 306: api.v2.V2.ListSandboxes:input_type -> api.v2.ListSandboxesRequest
-	217, // 307: api.v2.V2.GetSandbox:input_type -> api.v2.GetSandboxRequest
-	218, // 308: api.v2.V2.DestroySandbox:input_type -> api.v2.DestroySandboxRequest
-	219, // 309: api.v2.V2.PauseSandbox:input_type -> api.v2.PauseSandboxRequest
-	220, // 310: api.v2.V2.ResumeSandbox:input_type -> api.v2.ResumeSandboxRequest
-	221, // 311: api.v2.V2.CreateSandboxSnapshot:input_type -> api.v2.CreateSandboxSnapshotRequest
-	222, // 312: api.v2.V2.ListSandboxSnapshots:input_type -> api.v2.ListSandboxSnapshotsRequest
-	223, // 313: api.v2.V2.GetSandboxSnapshot:input_type -> api.v2.GetSandboxSnapshotRequest
-	224, // 314: api.v2.V2.DeleteSandboxSnapshot:input_type -> api.v2.DeleteSandboxSnapshotRequest
-	225, // 315: api.v2.V2.ExecSandbox:input_type -> api.v2.ExecSandboxRequest
-	226, // 316: api.v2.V2.StreamSandboxLogs:input_type -> api.v2.StreamSandboxLogsRequest
-	227, // 317: api.v2.V2.WriteSandboxFile:input_type -> api.v2.WriteSandboxFileRequest
-	228, // 318: api.v2.V2.ReadSandboxFile:input_type -> api.v2.ReadSandboxFileRequest
-	229, // 319: api.v2.V2.StartSandboxProcess:input_type -> api.v2.StartSandboxProcessRequest
-	230, // 320: api.v2.V2.ListSandboxProcesses:input_type -> api.v2.ListSandboxProcessesRequest
-	231, // 321: api.v2.V2.GetSandboxProcess:input_type -> api.v2.GetSandboxProcessRequest
-	232, // 322: api.v2.V2.SignalSandboxProcess:input_type -> api.v2.SignalSandboxProcessRequest
-	233, // 323: api.v2.V2.WaitSandboxProcess:input_type -> api.v2.WaitSandboxProcessRequest
-	234, // 324: api.v2.V2.GetSandboxProcessOutput:input_type -> api.v2.GetSandboxProcessOutputRequest
-	235, // 325: api.v2.V2.StreamSandboxProcessOutput:input_type -> api.v2.StreamSandboxProcessOutputRequest
-	106, // 326: api.v2.V2.CreateScore:input_type -> api.v2.CreateScoreRequest
-	111, // 327: api.v2.V2.SyncApp:input_type -> api.v2.SyncAppRequest
-	115, // 328: api.v2.V2.ListAppSyncs:input_type -> api.v2.ListAppSyncsRequest
-	117, // 329: api.v2.V2.GetAppSync:input_type -> api.v2.GetAppSyncRequest
-	49,  // 330: api.v2.V2.GetFunctionTrace:input_type -> api.v2.GetFunctionTraceRequest
-	51,  // 331: api.v2.V2.GetFunction:input_type -> api.v2.GetFunctionRequest
-	188, // 332: api.v2.V2.CreateCancellation:input_type -> api.v2.CreateCancellationRequest
-	166, // 333: api.v2.V2.PauseFunction:input_type -> api.v2.PauseFunctionRequest
-	168, // 334: api.v2.V2.ResumeFunction:input_type -> api.v2.ResumeFunctionRequest
-	170, // 335: api.v2.V2.ArchiveFunction:input_type -> api.v2.ArchiveFunctionRequest
-	172, // 336: api.v2.V2.UnarchiveFunction:input_type -> api.v2.UnarchiveFunctionRequest
-	174, // 337: api.v2.V2.PauseFunctions:input_type -> api.v2.PauseFunctionsRequest
-	176, // 338: api.v2.V2.ResumeFunctions:input_type -> api.v2.ResumeFunctionsRequest
-	61,  // 339: api.v2.V2.GetFunctions:input_type -> api.v2.GetFunctionsRequest
-	63,  // 340: api.v2.V2.ListFunctions:input_type -> api.v2.ListFunctionsRequest
-	179, // 341: api.v2.V2.ListEvents:input_type -> api.v2.ListEventsRequest
-	180, // 342: api.v2.V2.GetEvent:input_type -> api.v2.GetEventRequest
-	100, // 343: api.v2.V2.SendEvent:input_type -> api.v2.SendEventRequest
-	103, // 344: api.v2.V2.InvokeFunction:input_type -> api.v2.InvokeFunctionRequest
-	130, // 345: api.v2.V2.ListInsightsTables:input_type -> api.v2.ListInsightsTablesRequest
-	137, // 346: api.v2.V2.ListInsightsEventSchemas:input_type -> api.v2.ListInsightsEventSchemasRequest
-	134, // 347: api.v2.V2.QueryInsightsPrompt:input_type -> api.v2.QueryInsightsPromptRequest
-	120, // 348: api.v2.V2.QueryInsights:input_type -> api.v2.QueryInsightsRequest
-	140, // 349: api.v2.V2.ListExperiments:input_type -> api.v2.ListExperimentsRequest
-	143, // 350: api.v2.V2.GetExperiment:input_type -> api.v2.GetExperimentRequest
-	149, // 351: api.v2.V2.ListSessionKeys:input_type -> api.v2.ListSessionKeysRequest
-	152, // 352: api.v2.V2.ListSessions:input_type -> api.v2.ListSessionsRequest
-	155, // 353: api.v2.V2.ListSessionRuns:input_type -> api.v2.ListSessionRunsRequest
-	191, // 354: api.v2.V2.SubmitFeedback:input_type -> api.v2.SubmitFeedbackRequest
-	194, // 355: api.v2.V2.GetObjectInbox:input_type -> api.v2.GetObjectInboxRequest
-	197, // 356: api.v2.V2.GetObjectState:input_type -> api.v2.GetObjectStateRequest
-	14,  // 357: api.v2.V2.Health:output_type -> api.v2.HealthResponse
-	17,  // 358: api.v2.V2._SchemaOnly:output_type -> api.v2.ErrorResponse
-	66,  // 359: api.v2.V2.CreatePartnerAccount:output_type -> api.v2.CreateAccountResponse
-	68,  // 360: api.v2.V2.CreateEnv:output_type -> api.v2.CreateEnvResponse
-	72,  // 361: api.v2.V2.FetchPartnerAccounts:output_type -> api.v2.FetchAccountsResponse
-	73,  // 362: api.v2.V2.FetchAccount:output_type -> api.v2.FetchAccountResponse
-	79,  // 363: api.v2.V2.GetAccountUsage:output_type -> api.v2.GetAccountUsageResponse
-	86,  // 364: api.v2.V2.FetchAccountEnvs:output_type -> api.v2.FetchAccountEnvsResponse
-	83,  // 365: api.v2.V2.FetchAccountEventKeys:output_type -> api.v2.FetchAccountEventKeysResponse
-	88,  // 366: api.v2.V2.FetchAccountSigningKeys:output_type -> api.v2.FetchAccountSigningKeysResponse
-	91,  // 367: api.v2.V2.CreateWebhook:output_type -> api.v2.CreateWebhookResponse
-	94,  // 368: api.v2.V2.ListWebhooks:output_type -> api.v2.ListWebhooksResponse
-	96,  // 369: api.v2.V2.UpdateWebhook:output_type -> api.v2.UpdateWebhookResponse
-	99,  // 370: api.v2.V2.PatchEnv:output_type -> api.v2.PatchEnvsResponse
-	39,  // 371: api.v2.V2.GetFunctionRun:output_type -> api.v2.GetFunctionRunResponse
-	160, // 372: api.v2.V2.ListRuns:output_type -> api.v2.ListRunsResponse
-	161, // 373: api.v2.V2.ListFunctionRuns:output_type -> api.v2.ListFunctionRunsResponse
-	41,  // 374: api.v2.V2.GetEventRuns:output_type -> api.v2.GetEventRunsResponse
-	186, // 375: api.v2.V2.CreateReplay:output_type -> api.v2.CreateReplayResponse
-	44,  // 376: api.v2.V2.Rerun:output_type -> api.v2.RerunResponse
-	163, // 377: api.v2.V2.CancelRun:output_type -> api.v2.CancelRunResponse
-	56,  // 378: api.v2.V2.GetApp:output_type -> api.v2.GetAppResponse
-	60,  // 379: api.v2.V2.GetApps:output_type -> api.v2.GetAppsResponse
-	58,  // 380: api.v2.V2.DeleteApp:output_type -> api.v2.DeleteAppResponse
-	236, // 381: api.v2.V2.CreateBuild:output_type -> api.v2.CreateBuildResponse
-	237, // 382: api.v2.V2.CommitBuild:output_type -> api.v2.BuildResponse
-	237, // 383: api.v2.V2.GetBuild:output_type -> api.v2.BuildResponse
-	238, // 384: api.v2.V2.ListBuilds:output_type -> api.v2.ListBuildsResponse
-	237, // 385: api.v2.V2.CancelBuild:output_type -> api.v2.BuildResponse
-	239, // 386: api.v2.V2.CreateDeploy:output_type -> api.v2.CreateDeployResponse
-	240, // 387: api.v2.V2.CommitDeploy:output_type -> api.v2.DeployResponse
-	240, // 388: api.v2.V2.GetDeploy:output_type -> api.v2.DeployResponse
-	241, // 389: api.v2.V2.ListDeploys:output_type -> api.v2.ListDeploysResponse
-	240, // 390: api.v2.V2.CancelDeploy:output_type -> api.v2.DeployResponse
-	242, // 391: api.v2.V2.CreateSandbox:output_type -> api.v2.CreateSandboxResponse
-	243, // 392: api.v2.V2.ListSandboxes:output_type -> api.v2.ListSandboxesResponse
-	244, // 393: api.v2.V2.GetSandbox:output_type -> api.v2.GetSandboxResponse
-	245, // 394: api.v2.V2.DestroySandbox:output_type -> api.v2.DestroySandboxResponse
-	246, // 395: api.v2.V2.PauseSandbox:output_type -> api.v2.PauseSandboxResponse
-	247, // 396: api.v2.V2.ResumeSandbox:output_type -> api.v2.ResumeSandboxResponse
-	248, // 397: api.v2.V2.CreateSandboxSnapshot:output_type -> api.v2.CreateSandboxSnapshotResponse
-	249, // 398: api.v2.V2.ListSandboxSnapshots:output_type -> api.v2.ListSandboxSnapshotsResponse
-	250, // 399: api.v2.V2.GetSandboxSnapshot:output_type -> api.v2.GetSandboxSnapshotResponse
-	251, // 400: api.v2.V2.DeleteSandboxSnapshot:output_type -> api.v2.DeleteSandboxSnapshotResponse
-	252, // 401: api.v2.V2.ExecSandbox:output_type -> api.v2.ExecSandboxResponse
-	253, // 402: api.v2.V2.StreamSandboxLogs:output_type -> api.v2.StreamSandboxLogsResponse
-	254, // 403: api.v2.V2.WriteSandboxFile:output_type -> api.v2.WriteSandboxFileResponse
-	255, // 404: api.v2.V2.ReadSandboxFile:output_type -> google.api.HttpBody
-	256, // 405: api.v2.V2.StartSandboxProcess:output_type -> api.v2.StartSandboxProcessResponse
-	257, // 406: api.v2.V2.ListSandboxProcesses:output_type -> api.v2.ListSandboxProcessesResponse
-	258, // 407: api.v2.V2.GetSandboxProcess:output_type -> api.v2.GetSandboxProcessResponse
-	259, // 408: api.v2.V2.SignalSandboxProcess:output_type -> api.v2.SignalSandboxProcessResponse
-	260, // 409: api.v2.V2.WaitSandboxProcess:output_type -> api.v2.WaitSandboxProcessResponse
-	261, // 410: api.v2.V2.GetSandboxProcessOutput:output_type -> api.v2.GetSandboxProcessOutputResponse
-	262, // 411: api.v2.V2.StreamSandboxProcessOutput:output_type -> api.v2.StreamSandboxProcessOutputResponse
-	109, // 412: api.v2.V2.CreateScore:output_type -> api.v2.CreateScoreResponse
-	112, // 413: api.v2.V2.SyncApp:output_type -> api.v2.SyncAppResponse
-	116, // 414: api.v2.V2.ListAppSyncs:output_type -> api.v2.ListAppSyncsResponse
-	118, // 415: api.v2.V2.GetAppSync:output_type -> api.v2.GetAppSyncResponse
-	50,  // 416: api.v2.V2.GetFunctionTrace:output_type -> api.v2.GetFunctionTraceResponse
-	52,  // 417: api.v2.V2.GetFunction:output_type -> api.v2.GetFunctionResponse
-	189, // 418: api.v2.V2.CreateCancellation:output_type -> api.v2.CreateCancellationResponse
-	167, // 419: api.v2.V2.PauseFunction:output_type -> api.v2.PauseFunctionResponse
-	169, // 420: api.v2.V2.ResumeFunction:output_type -> api.v2.ResumeFunctionResponse
-	171, // 421: api.v2.V2.ArchiveFunction:output_type -> api.v2.ArchiveFunctionResponse
-	173, // 422: api.v2.V2.UnarchiveFunction:output_type -> api.v2.UnarchiveFunctionResponse
-	175, // 423: api.v2.V2.PauseFunctions:output_type -> api.v2.PauseFunctionsResponse
-	177, // 424: api.v2.V2.ResumeFunctions:output_type -> api.v2.ResumeFunctionsResponse
-	62,  // 425: api.v2.V2.GetFunctions:output_type -> api.v2.GetFunctionsResponse
-	64,  // 426: api.v2.V2.ListFunctions:output_type -> api.v2.ListFunctionsResponse
-	181, // 427: api.v2.V2.ListEvents:output_type -> api.v2.ListEventsResponse
-	182, // 428: api.v2.V2.GetEvent:output_type -> api.v2.GetEventResponse
-	101, // 429: api.v2.V2.SendEvent:output_type -> api.v2.SendEventResponse
-	104, // 430: api.v2.V2.InvokeFunction:output_type -> api.v2.InvokeFunctionResponse
-	131, // 431: api.v2.V2.ListInsightsTables:output_type -> api.v2.ListInsightsTablesResponse
-	138, // 432: api.v2.V2.ListInsightsEventSchemas:output_type -> api.v2.ListInsightsEventSchemasResponse
-	135, // 433: api.v2.V2.QueryInsightsPrompt:output_type -> api.v2.QueryInsightsPromptResponse
-	121, // 434: api.v2.V2.QueryInsights:output_type -> api.v2.QueryInsightsResponse
-	141, // 435: api.v2.V2.ListExperiments:output_type -> api.v2.ListExperimentsResponse
-	144, // 436: api.v2.V2.GetExperiment:output_type -> api.v2.GetExperimentResponse
-	150, // 437: api.v2.V2.ListSessionKeys:output_type -> api.v2.ListSessionKeysResponse
-	153, // 438: api.v2.V2.ListSessions:output_type -> api.v2.ListSessionsResponse
-	156, // 439: api.v2.V2.ListSessionRuns:output_type -> api.v2.ListSessionRunsResponse
-	192, // 440: api.v2.V2.SubmitFeedback:output_type -> api.v2.SubmitFeedbackResponse
-	196, // 441: api.v2.V2.GetObjectInbox:output_type -> api.v2.GetObjectInboxResponse
-	199, // 442: api.v2.V2.GetObjectState:output_type -> api.v2.GetObjectStateResponse
-	357, // [357:443] is the sub-list for method output_type
-	271, // [271:357] is the sub-list for method input_type
-	271, // [271:271] is the sub-list for extension type_name
-	271, // [271:271] is the sub-list for extension extendee
-	0,   // [0:271] is the sub-list for field type_name
+	136, // 168: api.v2.ListInsightsEventSchemasResponse.data:type_name -> api.v2.InsightsEventSchema
+	18,  // 169: api.v2.ListInsightsEventSchemasResponse.metadata:type_name -> api.v2.ResponseMetadata
+	81,  // 170: api.v2.ListInsightsEventSchemasResponse.page:type_name -> api.v2.Page
+	199, // 171: api.v2.InsightsEventSchema.schema:type_name -> google.protobuf.Struct
+	198, // 172: api.v2.ListExperimentsRequest.from:type_name -> google.protobuf.Timestamp
+	198, // 173: api.v2.ListExperimentsRequest.until:type_name -> google.protobuf.Timestamp
+	139, // 174: api.v2.ListExperimentsResponse.data:type_name -> api.v2.Experiment
+	18,  // 175: api.v2.ListExperimentsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	81,  // 176: api.v2.ListExperimentsResponse.page:type_name -> api.v2.Page
+	20,  // 177: api.v2.Experiment.function:type_name -> api.v2.FunctionRef
+	198, // 178: api.v2.Experiment.first_seen:type_name -> google.protobuf.Timestamp
+	198, // 179: api.v2.Experiment.last_seen:type_name -> google.protobuf.Timestamp
+	198, // 180: api.v2.GetExperimentRequest.from:type_name -> google.protobuf.Timestamp
+	198, // 181: api.v2.GetExperimentRequest.until:type_name -> google.protobuf.Timestamp
+	142, // 182: api.v2.GetExperimentResponse.data:type_name -> api.v2.ExperimentDetail
+	18,  // 183: api.v2.GetExperimentResponse.metadata:type_name -> api.v2.ResponseMetadata
+	143, // 184: api.v2.ExperimentDetail.variants:type_name -> api.v2.ExperimentVariantMetrics
+	145, // 185: api.v2.ExperimentDetail.variant_weights:type_name -> api.v2.ExperimentVariantWeight
+	198, // 186: api.v2.ExperimentDetail.first_seen:type_name -> google.protobuf.Timestamp
+	198, // 187: api.v2.ExperimentDetail.last_seen:type_name -> google.protobuf.Timestamp
+	144, // 188: api.v2.ExperimentVariantMetrics.metrics:type_name -> api.v2.ExperimentVariantMetric
+	148, // 189: api.v2.ListSessionKeysResponse.data:type_name -> api.v2.SessionKey
+	18,  // 190: api.v2.ListSessionKeysResponse.metadata:type_name -> api.v2.ResponseMetadata
+	81,  // 191: api.v2.ListSessionKeysResponse.page:type_name -> api.v2.Page
+	198, // 192: api.v2.SessionKey.created_at:type_name -> google.protobuf.Timestamp
+	198, // 193: api.v2.ListSessionsRequest.from:type_name -> google.protobuf.Timestamp
+	198, // 194: api.v2.ListSessionsRequest.until:type_name -> google.protobuf.Timestamp
+	151, // 195: api.v2.ListSessionsResponse.data:type_name -> api.v2.SessionGroup
+	18,  // 196: api.v2.ListSessionsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	81,  // 197: api.v2.ListSessionsResponse.page:type_name -> api.v2.Page
+	198, // 198: api.v2.SessionGroup.last_active_at:type_name -> google.protobuf.Timestamp
+	20,  // 199: api.v2.SessionGroup.functions:type_name -> api.v2.FunctionRef
+	198, // 200: api.v2.ListSessionRunsRequest.from:type_name -> google.protobuf.Timestamp
+	198, // 201: api.v2.ListSessionRunsRequest.until:type_name -> google.protobuf.Timestamp
+	154, // 202: api.v2.ListSessionRunsResponse.data:type_name -> api.v2.SessionRun
+	18,  // 203: api.v2.ListSessionRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	81,  // 204: api.v2.ListSessionRunsResponse.page:type_name -> api.v2.Page
+	20,  // 205: api.v2.SessionRun.function:type_name -> api.v2.FunctionRef
+	0,   // 206: api.v2.SessionRun.status:type_name -> api.v2.FunctionRunStatus
+	198, // 207: api.v2.SessionRun.queued_at:type_name -> google.protobuf.Timestamp
+	198, // 208: api.v2.SessionRun.started_at:type_name -> google.protobuf.Timestamp
+	198, // 209: api.v2.SessionRun.ended_at:type_name -> google.protobuf.Timestamp
+	198, // 210: api.v2.ListRunsRequest.from:type_name -> google.protobuf.Timestamp
+	198, // 211: api.v2.ListRunsRequest.until:type_name -> google.protobuf.Timestamp
+	198, // 212: api.v2.ListFunctionRunsRequest.from:type_name -> google.protobuf.Timestamp
+	198, // 213: api.v2.ListFunctionRunsRequest.until:type_name -> google.protobuf.Timestamp
+	37,  // 214: api.v2.ListRunsResponse.data:type_name -> api.v2.FunctionRun
+	18,  // 215: api.v2.ListRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	81,  // 216: api.v2.ListRunsResponse.page:type_name -> api.v2.Page
+	37,  // 217: api.v2.ListFunctionRunsResponse.data:type_name -> api.v2.FunctionRun
+	18,  // 218: api.v2.ListFunctionRunsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	81,  // 219: api.v2.ListFunctionRunsResponse.page:type_name -> api.v2.Page
+	161, // 220: api.v2.CancelRunResponse.data:type_name -> api.v2.CancelRunData
+	18,  // 221: api.v2.CancelRunResponse.metadata:type_name -> api.v2.ResponseMetadata
+	35,  // 222: api.v2.PauseFunctionResponse.data:type_name -> api.v2.Function
+	18,  // 223: api.v2.PauseFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
+	35,  // 224: api.v2.ResumeFunctionResponse.data:type_name -> api.v2.Function
+	18,  // 225: api.v2.ResumeFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
+	35,  // 226: api.v2.ArchiveFunctionResponse.data:type_name -> api.v2.Function
+	18,  // 227: api.v2.ArchiveFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
+	35,  // 228: api.v2.UnarchiveFunctionResponse.data:type_name -> api.v2.Function
+	18,  // 229: api.v2.UnarchiveFunctionResponse.metadata:type_name -> api.v2.ResponseMetadata
+	175, // 230: api.v2.PauseFunctionsResponse.data:type_name -> api.v2.FunctionPauseResult
+	18,  // 231: api.v2.PauseFunctionsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	175, // 232: api.v2.ResumeFunctionsResponse.data:type_name -> api.v2.FunctionPauseResult
+	18,  // 233: api.v2.ResumeFunctionsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	35,  // 234: api.v2.FunctionPauseResult.function:type_name -> api.v2.Function
+	16,  // 235: api.v2.FunctionPauseResult.error:type_name -> api.v2.Error
+	198, // 236: api.v2.ListEventsRequest.from:type_name -> google.protobuf.Timestamp
+	198, // 237: api.v2.ListEventsRequest.until:type_name -> google.protobuf.Timestamp
+	180, // 238: api.v2.ListEventsResponse.data:type_name -> api.v2.Event
+	18,  // 239: api.v2.ListEventsResponse.metadata:type_name -> api.v2.ResponseMetadata
+	81,  // 240: api.v2.ListEventsResponse.page:type_name -> api.v2.Page
+	180, // 241: api.v2.GetEventResponse.data:type_name -> api.v2.Event
+	18,  // 242: api.v2.GetEventResponse.metadata:type_name -> api.v2.ResponseMetadata
+	198, // 243: api.v2.Event.received_at:type_name -> google.protobuf.Timestamp
+	198, // 244: api.v2.Event.occurred_at:type_name -> google.protobuf.Timestamp
+	181, // 245: api.v2.Event.source:type_name -> api.v2.EventSource
+	199, // 246: api.v2.Event.payload:type_name -> google.protobuf.Struct
+	198, // 247: api.v2.CreateReplayRequest.from:type_name -> google.protobuf.Timestamp
+	198, // 248: api.v2.CreateReplayRequest.until:type_name -> google.protobuf.Timestamp
+	184, // 249: api.v2.CreateReplayResponse.data:type_name -> api.v2.Replay
+	18,  // 250: api.v2.CreateReplayResponse.metadata:type_name -> api.v2.ResponseMetadata
+	198, // 251: api.v2.Replay.created_at:type_name -> google.protobuf.Timestamp
+	198, // 252: api.v2.Replay.from:type_name -> google.protobuf.Timestamp
+	198, // 253: api.v2.Replay.until:type_name -> google.protobuf.Timestamp
+	198, // 254: api.v2.CreateCancellationRequest.from:type_name -> google.protobuf.Timestamp
+	198, // 255: api.v2.CreateCancellationRequest.until:type_name -> google.protobuf.Timestamp
+	187, // 256: api.v2.CreateCancellationResponse.data:type_name -> api.v2.Cancellation
+	18,  // 257: api.v2.CreateCancellationResponse.metadata:type_name -> api.v2.ResponseMetadata
+	198, // 258: api.v2.Cancellation.from:type_name -> google.protobuf.Timestamp
+	198, // 259: api.v2.Cancellation.until:type_name -> google.protobuf.Timestamp
+	198, // 260: api.v2.Cancellation.created_at:type_name -> google.protobuf.Timestamp
+	190, // 261: api.v2.SubmitFeedbackResponse.data:type_name -> api.v2.FeedbackData
+	18,  // 262: api.v2.SubmitFeedbackResponse.metadata:type_name -> api.v2.ResponseMetadata
+	199, // 263: api.v2.ObjectInboxEvent.event:type_name -> google.protobuf.Struct
+	192, // 264: api.v2.GetObjectInboxResponse.data:type_name -> api.v2.ObjectInboxEvent
+	18,  // 265: api.v2.GetObjectInboxResponse.metadata:type_name -> api.v2.ResponseMetadata
+	201, // 266: api.v2.ObjectState.state:type_name -> google.protobuf.Value
+	195, // 267: api.v2.GetObjectStateResponse.data:type_name -> api.v2.ObjectState
+	18,  // 268: api.v2.GetObjectStateResponse.metadata:type_name -> api.v2.ResponseMetadata
+	12,  // 269: api.v2.V2.Health:input_type -> api.v2.HealthRequest
+	12,  // 270: api.v2.V2._SchemaOnly:input_type -> api.v2.HealthRequest
+	65,  // 271: api.v2.V2.CreatePartnerAccount:input_type -> api.v2.CreateAccountRequest
+	67,  // 272: api.v2.V2.CreateEnv:input_type -> api.v2.CreateEnvRequest
+	71,  // 273: api.v2.V2.FetchPartnerAccounts:input_type -> api.v2.FetchAccountsRequest
+	13,  // 274: api.v2.V2.FetchAccount:input_type -> api.v2.FetchAccountRequest
+	74,  // 275: api.v2.V2.GetAccountUsage:input_type -> api.v2.GetAccountUsageRequest
+	85,  // 276: api.v2.V2.FetchAccountEnvs:input_type -> api.v2.FetchAccountEnvsRequest
+	82,  // 277: api.v2.V2.FetchAccountEventKeys:input_type -> api.v2.FetchAccountEventKeysRequest
+	87,  // 278: api.v2.V2.FetchAccountSigningKeys:input_type -> api.v2.FetchAccountSigningKeysRequest
+	90,  // 279: api.v2.V2.CreateWebhook:input_type -> api.v2.CreateWebhookRequest
+	93,  // 280: api.v2.V2.ListWebhooks:input_type -> api.v2.ListWebhooksRequest
+	95,  // 281: api.v2.V2.UpdateWebhook:input_type -> api.v2.UpdateWebhookRequest
+	98,  // 282: api.v2.V2.PatchEnv:input_type -> api.v2.PatchEnvRequest
+	38,  // 283: api.v2.V2.GetFunctionRun:input_type -> api.v2.GetFunctionRunRequest
+	155, // 284: api.v2.V2.ListRuns:input_type -> api.v2.ListRunsRequest
+	156, // 285: api.v2.V2.ListFunctionRuns:input_type -> api.v2.ListFunctionRunsRequest
+	40,  // 286: api.v2.V2.GetEventRuns:input_type -> api.v2.GetEventRunsRequest
+	182, // 287: api.v2.V2.CreateReplay:input_type -> api.v2.CreateReplayRequest
+	42,  // 288: api.v2.V2.Rerun:input_type -> api.v2.RerunRequest
+	159, // 289: api.v2.V2.CancelRun:input_type -> api.v2.CancelRunRequest
+	55,  // 290: api.v2.V2.GetApp:input_type -> api.v2.GetAppRequest
+	59,  // 291: api.v2.V2.GetApps:input_type -> api.v2.GetAppsRequest
+	57,  // 292: api.v2.V2.DeleteApp:input_type -> api.v2.DeleteAppRequest
+	202, // 293: api.v2.V2.CreateBuild:input_type -> api.v2.CreateBuildRequest
+	203, // 294: api.v2.V2.CommitBuild:input_type -> api.v2.CommitBuildRequest
+	204, // 295: api.v2.V2.GetBuild:input_type -> api.v2.GetBuildRequest
+	205, // 296: api.v2.V2.ListBuilds:input_type -> api.v2.ListBuildsRequest
+	206, // 297: api.v2.V2.CancelBuild:input_type -> api.v2.CancelBuildRequest
+	207, // 298: api.v2.V2.CreateDeploy:input_type -> api.v2.CreateDeployRequest
+	208, // 299: api.v2.V2.CommitDeploy:input_type -> api.v2.CommitDeployRequest
+	209, // 300: api.v2.V2.GetDeploy:input_type -> api.v2.GetDeployRequest
+	210, // 301: api.v2.V2.ListDeploys:input_type -> api.v2.ListDeploysRequest
+	211, // 302: api.v2.V2.CancelDeploy:input_type -> api.v2.CancelDeployRequest
+	212, // 303: api.v2.V2.CreateSandbox:input_type -> api.v2.CreateSandboxRequest
+	213, // 304: api.v2.V2.ListSandboxes:input_type -> api.v2.ListSandboxesRequest
+	214, // 305: api.v2.V2.GetSandbox:input_type -> api.v2.GetSandboxRequest
+	215, // 306: api.v2.V2.DestroySandbox:input_type -> api.v2.DestroySandboxRequest
+	216, // 307: api.v2.V2.PauseSandbox:input_type -> api.v2.PauseSandboxRequest
+	217, // 308: api.v2.V2.ResumeSandbox:input_type -> api.v2.ResumeSandboxRequest
+	218, // 309: api.v2.V2.CreateSandboxSnapshot:input_type -> api.v2.CreateSandboxSnapshotRequest
+	219, // 310: api.v2.V2.ListSandboxSnapshots:input_type -> api.v2.ListSandboxSnapshotsRequest
+	220, // 311: api.v2.V2.GetSandboxSnapshot:input_type -> api.v2.GetSandboxSnapshotRequest
+	221, // 312: api.v2.V2.DeleteSandboxSnapshot:input_type -> api.v2.DeleteSandboxSnapshotRequest
+	222, // 313: api.v2.V2.ExecSandbox:input_type -> api.v2.ExecSandboxRequest
+	223, // 314: api.v2.V2.StreamSandboxLogs:input_type -> api.v2.StreamSandboxLogsRequest
+	224, // 315: api.v2.V2.WriteSandboxFile:input_type -> api.v2.WriteSandboxFileRequest
+	225, // 316: api.v2.V2.ReadSandboxFile:input_type -> api.v2.ReadSandboxFileRequest
+	226, // 317: api.v2.V2.StartSandboxProcess:input_type -> api.v2.StartSandboxProcessRequest
+	227, // 318: api.v2.V2.ListSandboxProcesses:input_type -> api.v2.ListSandboxProcessesRequest
+	228, // 319: api.v2.V2.GetSandboxProcess:input_type -> api.v2.GetSandboxProcessRequest
+	229, // 320: api.v2.V2.SignalSandboxProcess:input_type -> api.v2.SignalSandboxProcessRequest
+	230, // 321: api.v2.V2.WaitSandboxProcess:input_type -> api.v2.WaitSandboxProcessRequest
+	231, // 322: api.v2.V2.GetSandboxProcessOutput:input_type -> api.v2.GetSandboxProcessOutputRequest
+	232, // 323: api.v2.V2.StreamSandboxProcessOutput:input_type -> api.v2.StreamSandboxProcessOutputRequest
+	106, // 324: api.v2.V2.CreateScore:input_type -> api.v2.CreateScoreRequest
+	111, // 325: api.v2.V2.SyncApp:input_type -> api.v2.SyncAppRequest
+	115, // 326: api.v2.V2.ListAppSyncs:input_type -> api.v2.ListAppSyncsRequest
+	117, // 327: api.v2.V2.GetAppSync:input_type -> api.v2.GetAppSyncRequest
+	49,  // 328: api.v2.V2.GetFunctionTrace:input_type -> api.v2.GetFunctionTraceRequest
+	51,  // 329: api.v2.V2.GetFunction:input_type -> api.v2.GetFunctionRequest
+	185, // 330: api.v2.V2.CreateCancellation:input_type -> api.v2.CreateCancellationRequest
+	163, // 331: api.v2.V2.PauseFunction:input_type -> api.v2.PauseFunctionRequest
+	165, // 332: api.v2.V2.ResumeFunction:input_type -> api.v2.ResumeFunctionRequest
+	167, // 333: api.v2.V2.ArchiveFunction:input_type -> api.v2.ArchiveFunctionRequest
+	169, // 334: api.v2.V2.UnarchiveFunction:input_type -> api.v2.UnarchiveFunctionRequest
+	171, // 335: api.v2.V2.PauseFunctions:input_type -> api.v2.PauseFunctionsRequest
+	173, // 336: api.v2.V2.ResumeFunctions:input_type -> api.v2.ResumeFunctionsRequest
+	61,  // 337: api.v2.V2.GetFunctions:input_type -> api.v2.GetFunctionsRequest
+	63,  // 338: api.v2.V2.ListFunctions:input_type -> api.v2.ListFunctionsRequest
+	176, // 339: api.v2.V2.ListEvents:input_type -> api.v2.ListEventsRequest
+	177, // 340: api.v2.V2.GetEvent:input_type -> api.v2.GetEventRequest
+	100, // 341: api.v2.V2.SendEvent:input_type -> api.v2.SendEventRequest
+	103, // 342: api.v2.V2.InvokeFunction:input_type -> api.v2.InvokeFunctionRequest
+	130, // 343: api.v2.V2.ListInsightsTables:input_type -> api.v2.ListInsightsTablesRequest
+	134, // 344: api.v2.V2.ListInsightsEventSchemas:input_type -> api.v2.ListInsightsEventSchemasRequest
+	120, // 345: api.v2.V2.QueryInsights:input_type -> api.v2.QueryInsightsRequest
+	137, // 346: api.v2.V2.ListExperiments:input_type -> api.v2.ListExperimentsRequest
+	140, // 347: api.v2.V2.GetExperiment:input_type -> api.v2.GetExperimentRequest
+	146, // 348: api.v2.V2.ListSessionKeys:input_type -> api.v2.ListSessionKeysRequest
+	149, // 349: api.v2.V2.ListSessions:input_type -> api.v2.ListSessionsRequest
+	152, // 350: api.v2.V2.ListSessionRuns:input_type -> api.v2.ListSessionRunsRequest
+	188, // 351: api.v2.V2.SubmitFeedback:input_type -> api.v2.SubmitFeedbackRequest
+	191, // 352: api.v2.V2.GetObjectInbox:input_type -> api.v2.GetObjectInboxRequest
+	194, // 353: api.v2.V2.GetObjectState:input_type -> api.v2.GetObjectStateRequest
+	14,  // 354: api.v2.V2.Health:output_type -> api.v2.HealthResponse
+	17,  // 355: api.v2.V2._SchemaOnly:output_type -> api.v2.ErrorResponse
+	66,  // 356: api.v2.V2.CreatePartnerAccount:output_type -> api.v2.CreateAccountResponse
+	68,  // 357: api.v2.V2.CreateEnv:output_type -> api.v2.CreateEnvResponse
+	72,  // 358: api.v2.V2.FetchPartnerAccounts:output_type -> api.v2.FetchAccountsResponse
+	73,  // 359: api.v2.V2.FetchAccount:output_type -> api.v2.FetchAccountResponse
+	79,  // 360: api.v2.V2.GetAccountUsage:output_type -> api.v2.GetAccountUsageResponse
+	86,  // 361: api.v2.V2.FetchAccountEnvs:output_type -> api.v2.FetchAccountEnvsResponse
+	83,  // 362: api.v2.V2.FetchAccountEventKeys:output_type -> api.v2.FetchAccountEventKeysResponse
+	88,  // 363: api.v2.V2.FetchAccountSigningKeys:output_type -> api.v2.FetchAccountSigningKeysResponse
+	91,  // 364: api.v2.V2.CreateWebhook:output_type -> api.v2.CreateWebhookResponse
+	94,  // 365: api.v2.V2.ListWebhooks:output_type -> api.v2.ListWebhooksResponse
+	96,  // 366: api.v2.V2.UpdateWebhook:output_type -> api.v2.UpdateWebhookResponse
+	99,  // 367: api.v2.V2.PatchEnv:output_type -> api.v2.PatchEnvsResponse
+	39,  // 368: api.v2.V2.GetFunctionRun:output_type -> api.v2.GetFunctionRunResponse
+	157, // 369: api.v2.V2.ListRuns:output_type -> api.v2.ListRunsResponse
+	158, // 370: api.v2.V2.ListFunctionRuns:output_type -> api.v2.ListFunctionRunsResponse
+	41,  // 371: api.v2.V2.GetEventRuns:output_type -> api.v2.GetEventRunsResponse
+	183, // 372: api.v2.V2.CreateReplay:output_type -> api.v2.CreateReplayResponse
+	44,  // 373: api.v2.V2.Rerun:output_type -> api.v2.RerunResponse
+	160, // 374: api.v2.V2.CancelRun:output_type -> api.v2.CancelRunResponse
+	56,  // 375: api.v2.V2.GetApp:output_type -> api.v2.GetAppResponse
+	60,  // 376: api.v2.V2.GetApps:output_type -> api.v2.GetAppsResponse
+	58,  // 377: api.v2.V2.DeleteApp:output_type -> api.v2.DeleteAppResponse
+	233, // 378: api.v2.V2.CreateBuild:output_type -> api.v2.CreateBuildResponse
+	234, // 379: api.v2.V2.CommitBuild:output_type -> api.v2.BuildResponse
+	234, // 380: api.v2.V2.GetBuild:output_type -> api.v2.BuildResponse
+	235, // 381: api.v2.V2.ListBuilds:output_type -> api.v2.ListBuildsResponse
+	234, // 382: api.v2.V2.CancelBuild:output_type -> api.v2.BuildResponse
+	236, // 383: api.v2.V2.CreateDeploy:output_type -> api.v2.CreateDeployResponse
+	237, // 384: api.v2.V2.CommitDeploy:output_type -> api.v2.DeployResponse
+	237, // 385: api.v2.V2.GetDeploy:output_type -> api.v2.DeployResponse
+	238, // 386: api.v2.V2.ListDeploys:output_type -> api.v2.ListDeploysResponse
+	237, // 387: api.v2.V2.CancelDeploy:output_type -> api.v2.DeployResponse
+	239, // 388: api.v2.V2.CreateSandbox:output_type -> api.v2.CreateSandboxResponse
+	240, // 389: api.v2.V2.ListSandboxes:output_type -> api.v2.ListSandboxesResponse
+	241, // 390: api.v2.V2.GetSandbox:output_type -> api.v2.GetSandboxResponse
+	242, // 391: api.v2.V2.DestroySandbox:output_type -> api.v2.DestroySandboxResponse
+	243, // 392: api.v2.V2.PauseSandbox:output_type -> api.v2.PauseSandboxResponse
+	244, // 393: api.v2.V2.ResumeSandbox:output_type -> api.v2.ResumeSandboxResponse
+	245, // 394: api.v2.V2.CreateSandboxSnapshot:output_type -> api.v2.CreateSandboxSnapshotResponse
+	246, // 395: api.v2.V2.ListSandboxSnapshots:output_type -> api.v2.ListSandboxSnapshotsResponse
+	247, // 396: api.v2.V2.GetSandboxSnapshot:output_type -> api.v2.GetSandboxSnapshotResponse
+	248, // 397: api.v2.V2.DeleteSandboxSnapshot:output_type -> api.v2.DeleteSandboxSnapshotResponse
+	249, // 398: api.v2.V2.ExecSandbox:output_type -> api.v2.ExecSandboxResponse
+	250, // 399: api.v2.V2.StreamSandboxLogs:output_type -> api.v2.StreamSandboxLogsResponse
+	251, // 400: api.v2.V2.WriteSandboxFile:output_type -> api.v2.WriteSandboxFileResponse
+	252, // 401: api.v2.V2.ReadSandboxFile:output_type -> google.api.HttpBody
+	253, // 402: api.v2.V2.StartSandboxProcess:output_type -> api.v2.StartSandboxProcessResponse
+	254, // 403: api.v2.V2.ListSandboxProcesses:output_type -> api.v2.ListSandboxProcessesResponse
+	255, // 404: api.v2.V2.GetSandboxProcess:output_type -> api.v2.GetSandboxProcessResponse
+	256, // 405: api.v2.V2.SignalSandboxProcess:output_type -> api.v2.SignalSandboxProcessResponse
+	257, // 406: api.v2.V2.WaitSandboxProcess:output_type -> api.v2.WaitSandboxProcessResponse
+	258, // 407: api.v2.V2.GetSandboxProcessOutput:output_type -> api.v2.GetSandboxProcessOutputResponse
+	259, // 408: api.v2.V2.StreamSandboxProcessOutput:output_type -> api.v2.StreamSandboxProcessOutputResponse
+	109, // 409: api.v2.V2.CreateScore:output_type -> api.v2.CreateScoreResponse
+	112, // 410: api.v2.V2.SyncApp:output_type -> api.v2.SyncAppResponse
+	116, // 411: api.v2.V2.ListAppSyncs:output_type -> api.v2.ListAppSyncsResponse
+	118, // 412: api.v2.V2.GetAppSync:output_type -> api.v2.GetAppSyncResponse
+	50,  // 413: api.v2.V2.GetFunctionTrace:output_type -> api.v2.GetFunctionTraceResponse
+	52,  // 414: api.v2.V2.GetFunction:output_type -> api.v2.GetFunctionResponse
+	186, // 415: api.v2.V2.CreateCancellation:output_type -> api.v2.CreateCancellationResponse
+	164, // 416: api.v2.V2.PauseFunction:output_type -> api.v2.PauseFunctionResponse
+	166, // 417: api.v2.V2.ResumeFunction:output_type -> api.v2.ResumeFunctionResponse
+	168, // 418: api.v2.V2.ArchiveFunction:output_type -> api.v2.ArchiveFunctionResponse
+	170, // 419: api.v2.V2.UnarchiveFunction:output_type -> api.v2.UnarchiveFunctionResponse
+	172, // 420: api.v2.V2.PauseFunctions:output_type -> api.v2.PauseFunctionsResponse
+	174, // 421: api.v2.V2.ResumeFunctions:output_type -> api.v2.ResumeFunctionsResponse
+	62,  // 422: api.v2.V2.GetFunctions:output_type -> api.v2.GetFunctionsResponse
+	64,  // 423: api.v2.V2.ListFunctions:output_type -> api.v2.ListFunctionsResponse
+	178, // 424: api.v2.V2.ListEvents:output_type -> api.v2.ListEventsResponse
+	179, // 425: api.v2.V2.GetEvent:output_type -> api.v2.GetEventResponse
+	101, // 426: api.v2.V2.SendEvent:output_type -> api.v2.SendEventResponse
+	104, // 427: api.v2.V2.InvokeFunction:output_type -> api.v2.InvokeFunctionResponse
+	131, // 428: api.v2.V2.ListInsightsTables:output_type -> api.v2.ListInsightsTablesResponse
+	135, // 429: api.v2.V2.ListInsightsEventSchemas:output_type -> api.v2.ListInsightsEventSchemasResponse
+	121, // 430: api.v2.V2.QueryInsights:output_type -> api.v2.QueryInsightsResponse
+	138, // 431: api.v2.V2.ListExperiments:output_type -> api.v2.ListExperimentsResponse
+	141, // 432: api.v2.V2.GetExperiment:output_type -> api.v2.GetExperimentResponse
+	147, // 433: api.v2.V2.ListSessionKeys:output_type -> api.v2.ListSessionKeysResponse
+	150, // 434: api.v2.V2.ListSessions:output_type -> api.v2.ListSessionsResponse
+	153, // 435: api.v2.V2.ListSessionRuns:output_type -> api.v2.ListSessionRunsResponse
+	189, // 436: api.v2.V2.SubmitFeedback:output_type -> api.v2.SubmitFeedbackResponse
+	193, // 437: api.v2.V2.GetObjectInbox:output_type -> api.v2.GetObjectInboxResponse
+	196, // 438: api.v2.V2.GetObjectState:output_type -> api.v2.GetObjectStateResponse
+	354, // [354:439] is the sub-list for method output_type
+	269, // [269:354] is the sub-list for method input_type
+	269, // [269:269] is the sub-list for extension type_name
+	269, // [269:269] is the sub-list for extension extendee
+	0,   // [0:269] is the sub-list for field type_name
 }
 
 func init() { file_api_v2_service_proto_init() }
@@ -15369,35 +15182,35 @@ func file_api_v2_service_proto_init() {
 	file_api_v2_service_proto_msgTypes[111].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[114].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[116].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[122].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[125].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[128].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[131].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[134].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[137].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[140].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[142].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[143].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[145].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[146].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[147].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[153].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[166].OneofWrappers = []any{
+	file_api_v2_service_proto_msgTypes[144].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[150].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[163].OneofWrappers = []any{
 		(*FunctionPauseResult_Function)(nil),
 		(*FunctionPauseResult_Error)(nil),
 	}
-	file_api_v2_service_proto_msgTypes[167].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[171].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[172].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[164].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[168].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[169].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[173].OneofWrappers = []any{}
+	file_api_v2_service_proto_msgTypes[175].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[176].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[178].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[179].OneofWrappers = []any{}
 	file_api_v2_service_proto_msgTypes[182].OneofWrappers = []any{}
-	file_api_v2_service_proto_msgTypes[185].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_v2_service_proto_rawDesc), len(file_api_v2_service_proto_rawDesc)),
 			NumEnums:      12,
-			NumMessages:   189,
+			NumMessages:   186,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

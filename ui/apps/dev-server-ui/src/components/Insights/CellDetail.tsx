@@ -16,7 +16,7 @@ import {
 } from '@remixicon/react';
 import { toast } from 'sonner';
 
-import { InsightsColumnType } from '@/store/generated';
+import { InsightsColumnType, useGetFunctionsQuery } from '@/store/generated';
 import {
   buildJsonCellRender,
   buildScalarPathHintLink,
@@ -45,6 +45,16 @@ export function CellDetail({
   selectedCell: CellDetailData | null;
 }) {
   const { pathCreator } = usePathCreator();
+  const { data: functionsData } = useGetFunctionsQuery();
+  const functionSlugByID = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const fn of functionsData?.functions ?? []) {
+      if (fn.id && fn.slug) {
+        map.set(fn.id.toLowerCase(), fn.slug);
+      }
+    }
+    return map;
+  }, [functionsData?.functions]);
 
   if (!selectedCell) {
     return (
@@ -71,6 +81,7 @@ export function CellDetail({
           correlatedSession={selectedCell.correlatedSession}
           value={selectedCell.value}
           pathCreator={pathCreator}
+          functionSlugByID={functionSlugByID}
         />
       </div>
       <div className="border-subtle flex items-center gap-1.5 border-t px-4 py-3">
@@ -96,12 +107,14 @@ function CellValueDisplay({
   correlatedSession,
   value,
   pathCreator,
+  functionSlugByID,
 }: {
   columnType: InsightsColumnType;
   columnPathHints: readonly PathHintLike[] | null | undefined;
   correlatedSession?: CorrelatedSessionContext;
   value: unknown;
   pathCreator: PathCreator;
+  functionSlugByID?: ReadonlyMap<string, string>;
 }) {
   // A hinted value can be the column's own whole value (a bare scalar
   // cell, e.g. a plain-text run_id column, or a whole array --
@@ -139,6 +152,7 @@ function CellValueDisplay({
         value,
         pathCreator,
         correlatedSession,
+        functionSlugByID,
       );
       return { ...rendered, language: 'json' };
     }
@@ -153,9 +167,17 @@ function CellValueDisplay({
         text,
         pathCreator,
         correlatedSession,
+        functionSlugByID,
       ),
     };
-  }, [columnType, value, columnPathHints, correlatedSession, pathCreator]);
+  }, [
+    columnType,
+    value,
+    columnPathHints,
+    correlatedSession,
+    pathCreator,
+    functionSlugByID,
+  ]);
 
   if (columnType === InsightsColumnType.Datetime && value != null) {
     return <DateDisplay value={value} />;

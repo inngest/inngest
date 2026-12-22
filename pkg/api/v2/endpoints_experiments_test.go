@@ -83,7 +83,7 @@ INSERT INTO run_metadata
 	}
 	md("experiment", map[string]any{"name": name, "variant": variant})
 	for k, v := range scores {
-		md("score."+k, map[string]any{"value": v})
+		md("score."+k, map[string]any{"value": v, "experiment": name})
 	}
 }
 

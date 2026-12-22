@@ -137,6 +137,7 @@ func TestListInsightsTables(t *testing.T) {
 }
 
 func TestListInsightsTables_RunsTableColumns(t *testing.T) {
+	// Default (neither backend configured) preserves backwards-compatible DuckDB schema.
 	service := NewService(ServiceOptions{})
 
 	resp, err := service.ListInsightsTables(context.Background(), &apiv2.ListInsightsTablesRequest{})
@@ -151,25 +152,33 @@ func TestListInsightsTables_RunsTableColumns(t *testing.T) {
 	require.NotNil(t, runs)
 	require.NotEmpty(t, runs.Description)
 	require.NotEmpty(t, runs.Columns)
-	require.Equal(t, "id", runs.Columns[0].Name)
+	require.Equal(t, "run_id", runs.Columns[0].Name)
 	require.Equal(t, "STRING", runs.Columns[0].Type)
 	require.NotEmpty(t, runs.Columns[0].Description)
+
+	// When ClickHouse is configured, ListInsightsTables serves the ClickHouse schema.
+	chService := NewService(ServiceOptions{ClickHouse: &chdriver.Handle{}})
+	chResp, err := chService.ListInsightsTables(context.Background(), &apiv2.ListInsightsTablesRequest{})
+	require.NoError(t, err)
+
+	var chRuns *apiv2.InsightsTable
+	for _, tbl := range chResp.Data {
+		if tbl.Name == "runs" {
+			chRuns = tbl
+		}
+	}
+	require.NotNil(t, chRuns)
+	require.NotEmpty(t, chRuns.Columns)
+	require.Equal(t, "id", chRuns.Columns[0].Name)
+	require.Equal(t, "STRING", chRuns.Columns[0].Type)
 }
 
-// QueryInsightsPrompt and ListInsightsEventSchemas have no backing
-// implementation anywhere in this codebase (no NL->SQL capability, no
-// event-schema-catalog concept in pkg/duckdb/insights) -- they stay 501
-// stubs regardless of DuckDB availability.
-func TestInsightsPromptAndEventSchemasStillStubbed(t *testing.T) {
+// ListInsightsEventSchemas has no backing event-schema-catalog implementation
+// in pkg/duckdb/insights and stays a 501 stub regardless of DuckDB availability.
+func TestInsightsEventSchemasStillStubbed(t *testing.T) {
 	db, cleanup := newTestDuckDB(t)
 	defer cleanup()
 	service := NewService(ServiceOptions{DuckDB: db})
-
-	t.Run("QueryInsightsPrompt", func(t *testing.T) {
-		_, err := service.QueryInsightsPrompt(context.Background(), &apiv2.QueryInsightsPromptRequest{Prompt: "top functions by failure rate"})
-		require.Equal(t, codes.Unimplemented, status.Code(err))
-		require.ErrorContains(t, err, "Insights not implemented in OSS")
-	})
 
 	t.Run("ListInsightsEventSchemas", func(t *testing.T) {
 		_, err := service.ListInsightsEventSchemas(context.Background(), &apiv2.ListInsightsEventSchemasRequest{})

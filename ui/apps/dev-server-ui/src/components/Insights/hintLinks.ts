@@ -51,12 +51,24 @@ export function idHintHref(
     : pathCreator.eventPopout({ eventID: id });
 }
 
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function badgeHintHref(
   hint: InsightsColumnHint.AppId | InsightsColumnHint.FunctionId,
   pathCreator: PathCreator,
   value: string,
-): string {
-  return hint === InsightsColumnHint.AppId
-    ? pathCreator.app({ externalAppID: value })
-    : pathCreator.function({ functionSlug: value });
+  functionSlugByID?: ReadonlyMap<string, string>,
+): string | undefined {
+  if (hint === InsightsColumnHint.AppId) {
+    return pathCreator.app({ externalAppID: value });
+  }
+  // ClickHouse's `function_id` column carries a UUID while `/functions/config`
+  // looks up functions by slug (`function_slug`). Resolve UUID -> slug when
+  // known, and omit the link rather than emitting a broken `/functions/config?slug=<uuid>`.
+  if (UUID_RE.test(value)) {
+    const slug = functionSlugByID?.get(value.toLowerCase());
+    return slug ? pathCreator.function({ functionSlug: slug }) : undefined;
+  }
+  return pathCreator.function({ functionSlug: value });
 }

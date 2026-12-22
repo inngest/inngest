@@ -483,6 +483,53 @@ func TestGetSpansByRunIDSkipsMalformedMetadataAndOrdersDeterministically(t *test
 	require.Equal(t, "z.later", string(root.Metadata[2].Kind))
 }
 
+func TestGetSpansByRunIDDeduplicatesEqualStartTimeAndClearsStaleParent(t *testing.T) {
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
+
+	// Earlier revision of root-span has a bogus parent_span_id pointing to child-span
+	// and an earlier end_time. Newer revision has identical start_time, later end_time,
+	// and empty parent_span_id. If stale parentOf["root-span"] leaked, root-span
+	// would be attached under child-span instead of becoming the root.
+	require.NoError(t, ins.InsertSpans(ctx, []tracingv3.Span{
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-dedup", SpanID: "root-span",
+			ParentSpanID: "child-span", Name: meta.SpanNameRun,
+			StartTime: now, EndTime: now.Add(10 * time.Millisecond),
+			Attributes: json.RawMessage(`{"_inngest.dynamic.status":"Running"}`),
+		},
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-dedup", SpanID: "child-span",
+			ParentSpanID: "root-span", Name: meta.SpanNameStep,
+			StartTime: now.Add(time.Millisecond), EndTime: now.Add(5 * time.Millisecond),
+			Attributes: json.RawMessage(`{}`),
+		},
+	}))
+	time.Sleep(5 * time.Millisecond)
+	require.NoError(t, ins.InsertSpans(ctx, []tracingv3.Span{
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-dedup", SpanID: "root-span",
+			ParentSpanID: "", Name: meta.SpanNameRun,
+			StartTime: now, EndTime: now.Add(50 * time.Millisecond),
+			Attributes: json.RawMessage(`{"_inngest.dynamic.status":"Completed"}`),
+		},
+	}))
+
+	root, err := m.GetSpansByRunID(ctx, runID)
+	require.NoError(t, err)
+	require.Equal(t, "root-span", root.SpanID)
+	require.Equal(t, enums.StepStatusCompleted, root.Status)
+	require.Empty(t, root.ParentSpanID)
+	require.Len(t, root.Children, 1)
+	require.Equal(t, "child-span", root.Children[0].SpanID)
+}
+
 func TestGetSpanOutputTenantScopingAndDeterministicOrder(t *testing.T) {
 	acctA, envA := uuid.New(), uuid.New()
 	acctB, envB := uuid.New(), uuid.New()
@@ -541,4 +588,100 @@ func TestGetSpanOutputTenantScopingAndDeterministicOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, outCross.Data)
 	require.Empty(t, outCross.Input)
+}
+
+func TestGetSpansByRunIDIncludesStepsWhileRunIsInFlight(t *testing.T) {
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
+
+	// While a run is still running, executor.run (span_id="future-root") has
+	// not been written yet; queued/started markers and completed/waiting steps
+	// all point to parent_span_id="future-root".
+	require.NoError(t, ins.InsertSpans(ctx, []tracingv3.Span{
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-live", SpanID: "queued-span",
+			ParentSpanID: "future-root", Name: tracingv3.SpanNameRunQueued,
+			StartTime: now, EndTime: now, Attributes: json.RawMessage(`{"_inngest.dynamic.status":"Queued"}`),
+		},
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-live", SpanID: "started-span",
+			ParentSpanID: "future-root", Name: tracingv3.SpanNameRunStarted,
+			StartTime: now.Add(5 * time.Millisecond), EndTime: now.Add(5 * time.Millisecond),
+			Attributes: json.RawMessage(`{"_inngest.dynamic.status":"Running"}`),
+		},
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-live", SpanID: "step-1",
+			ParentSpanID: "future-root", Name: meta.SpanNameStep,
+			StartTime: now.Add(10 * time.Millisecond), EndTime: now.Add(20 * time.Millisecond),
+			Attributes: json.RawMessage(`{"_inngest.step.id":"s1","_inngest.dynamic.status":"Completed"}`),
+		},
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-live", SpanID: "step-2",
+			ParentSpanID: "future-root", Name: meta.SpanNameStep,
+			StartTime: now.Add(25 * time.Millisecond), EndTime: now.Add(30 * time.Millisecond),
+			Attributes: json.RawMessage(`{"_inngest.step.id":"s2","_inngest.dynamic.status":"Waiting"}`),
+		},
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-live", SpanID: "step-2-exec",
+			ParentSpanID: "step-2", Name: meta.SpanNameExecution,
+			StartTime: now.Add(26 * time.Millisecond), EndTime: now.Add(29 * time.Millisecond),
+			Attributes: json.RawMessage(`{}`),
+		},
+	}))
+
+	root, err := m.GetSpansByRunID(ctx, runID)
+	require.NoError(t, err)
+	require.Equal(t, "started-span", root.SpanID)
+	require.Len(t, root.Children, 2, "sibling steps under missing root must be attached while running")
+	require.Equal(t, "step-1", root.Children[0].SpanID)
+	require.Equal(t, "step-2", root.Children[1].SpanID)
+	require.Len(t, root.Children[1].Children, 1)
+	require.Equal(t, "step-2-exec", root.Children[1].Children[0].SpanID)
+}
+
+func TestGetStepSpanByStepIDPrefersLatestRetryAttempt(t *testing.T) {
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
+
+	require.NoError(t, ins.InsertSpans(ctx, []tracingv3.Span{
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-retry", SpanID: "attempt-0",
+			Name: meta.SpanNameStep, StartTime: now, EndTime: now.Add(10 * time.Millisecond),
+			Attributes: json.RawMessage(`{"_inngest.step.id":"flaky","_inngest.step.attempt":"0","_inngest.dynamic.status":"Errored"}`),
+		},
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-retry", SpanID: "attempt-1",
+			Name: meta.SpanNameStep, StartTime: now.Add(20 * time.Millisecond), EndTime: now.Add(30 * time.Millisecond),
+			Attributes: json.RawMessage(`{"_inngest.step.id":"flaky","_inngest.step.attempt":"1","_inngest.dynamic.status":"Completed"}`),
+		},
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-retry", SpanID: "retrying-0",
+			Name: meta.SpanNameStep, StartTime: now, EndTime: now.Add(5 * time.Millisecond),
+			Attributes: json.RawMessage(`{"_inngest.step.id":"still-retrying","_inngest.step.attempt":"0","_inngest.dynamic.status":"Errored"}`),
+		},
+	}))
+
+	got, err := m.GetStepSpanByStepID(ctx, runID, "flaky", accountID, envID)
+	require.NoError(t, err)
+	require.Equal(t, "attempt-1", got.SpanID)
+	require.Equal(t, enums.StepStatusCompleted, got.Status)
+
+	retrying, err := m.GetStepSpanByStepID(ctx, runID, "still-retrying", accountID, envID)
+	require.NoError(t, err)
+	require.Equal(t, "retrying-0", retrying.SpanID)
+	require.Equal(t, enums.StepStatusErrored, retrying.Status)
 }

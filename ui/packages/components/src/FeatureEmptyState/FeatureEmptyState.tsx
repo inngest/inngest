@@ -1,13 +1,10 @@
-import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import CommandBlock, { type TabsProps } from '@inngest/components/CodeBlock/CommandBlock';
 import { Link } from '@inngest/components/Link';
 
-export type FeatureEmptyStateValueProp = {
-  icon: ComponentType<{ className?: string }>;
-  iconClassName?: string;
-  title: string;
-  description: string;
-};
+import { ValuePropItem, type FeatureEmptyStateValueProp } from './ValuePropItem';
+
+export type { FeatureEmptyStateValueProp } from './ValuePropItem';
 
 export type FeatureEmptyStateProps = {
   title: string;
@@ -36,25 +33,6 @@ export type FeatureEmptyStateProps = {
 };
 
 const PROMPT_HEIGHT = 124;
-
-function ValuePropItem({
-  icon: Icon,
-  iconClassName,
-  title,
-  description,
-}: FeatureEmptyStateValueProp) {
-  return (
-    <div className="flex items-start gap-3">
-      <div className="border-subtle bg-canvasSubtle text-basis flex h-10 w-10 shrink-0 items-center justify-center rounded-md border">
-        <Icon className={`h-5 w-5 ${iconClassName ?? ''}`} />
-      </div>
-      <div className="flex flex-col gap-0.5">
-        <p className="text-basis text-sm font-medium">{title}</p>
-        <p className="text-muted text-sm leading-relaxed">{description}</p>
-      </div>
-    </div>
-  );
-}
 
 function ExampleBlock({
   description,
