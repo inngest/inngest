@@ -150,7 +150,8 @@ func (p *cqrsFunctionProvider) GetFunctions(ctx context.Context, appID string, o
 }
 
 // ListFunctions returns a page of functions across every app in the dev server
-// environment, optionally only those whose metadata.type matches.
+// environment, optionally only those whose metadata.type matches. Archived
+// functions are returned instead of active ones when opts.Archived is set.
 func (p *cqrsFunctionProvider) ListFunctions(ctx context.Context, opts apiv2.ListFunctionsOpts) (*apiv2.ListFunctionsResult, error) {
 	limit := opts.Limit
 	if limit < 1 {
@@ -169,6 +170,7 @@ func (p *cqrsFunctionProvider) ListFunctions(ctx context.Context, opts apiv2.Lis
 			WorkspaceID: consts.DevServerEnvID,
 			Cursor:      cursor,
 			Limit:       limit + 1,
+			Archived:    opts.Archived,
 		})
 		if err != nil {
 			return nil, err
