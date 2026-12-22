@@ -956,43 +956,65 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 					return hideErr
 				}
 
-				// StateDeleted is now durable on disk; detach from map and mark
-				// retired so no new callers acquire p.
-				g.mu.Lock()
-				if g.partitions[ent.partID] == p {
-					delete(g.partitions, ent.partID)
-				}
-				g.mu.Unlock()
+				// StateDeleted is now durable on disk; atomically detach p from
+				// g.partitions and register removingPartDirs[ent.partID] so no
+				// concurrent ensurePartition can open part-<id>/ between detaching
+				// p and closeOrDeferReclaimedColdLog finishing cleanup.
+				func() {
+					var reclaimDirDoneCh chan struct{}
+					g.mu.Lock()
+					if g.partitions[ent.partID] == p {
+						delete(g.partitions, ent.partID)
+					}
+					if g.partitions[ent.partID] == nil && g.openingParts[ent.partID] == 0 && g.removingPartDirs[ent.partID] == nil {
+						reclaimDirDoneCh = make(chan struct{})
+						if g.removingPartDirs == nil {
+							g.removingPartDirs = make(map[partition.PartitionID]chan struct{})
+						}
+						g.removingPartDirs[ent.partID] = reclaimDirDoneCh
+					}
+					g.mu.Unlock()
+					if reclaimDirDoneCh != nil {
+						defer func() {
+							g.mu.Lock()
+							if g.removingPartDirs[ent.partID] == reclaimDirDoneCh {
+								delete(g.removingPartDirs, ent.partID)
+							}
+							g.mu.Unlock()
+							close(reclaimDirDoneCh)
+						}()
+					}
 
-				// Never block applyUpTo on waitInFlightWrites(); ReclaimPartition
-				// drains in-flight writers before staging qPartOpReclaim, and
-				// p.retired + concurrency-safe Close() handle any stragglers.
-				p.retired.Store(true)
-				p.signalWake()
+					// Never block applyUpTo on waitInFlightWrites(); ReclaimPartition
+					// drains in-flight writers before staging qPartOpReclaim, and
+					// p.retired + concurrency-safe Close() handle any stragglers.
+					p.retired.Store(true)
+					p.signalWake()
 
-				// Drain any concurrent raiseCkptMeta / writeCkptMeta call before
-				// closeOrDeferReclaimedColdLog removes the partition directory.
-				p.ckptFileMu.Lock()
-				p.ckptFileMu.Unlock()
+					// Drain any concurrent raiseCkptMeta / writeCkptMeta call before
+					// closeOrDeferReclaimedColdLog removes the partition directory.
+					p.ckptFileMu.Lock()
+					p.ckptFileMu.Unlock()
 
-				// Re-detach read sessions strictly after removing p from
-				// g.partitions and setting p.retired so any concurrent Phase 3
-				// registration racing ahead of retired is closed cleanly.
-				g.partMigMu.Lock()
-				lateReads := g.detachPartSnapReadsForPartitionLocked(ent.partID)
-				g.partMigMu.Unlock()
-				for _, rs := range lateReads {
-					rs.closeLocked()
-				}
+					// Re-detach read sessions strictly after removing p from
+					// g.partitions and setting p.retired so any concurrent Phase 3
+					// registration racing ahead of retired is closed cleanly.
+					g.partMigMu.Lock()
+					lateReads := g.detachPartSnapReadsForPartitionLocked(ent.partID)
+					g.partMigMu.Unlock()
+					for _, rs := range lateReads {
+						rs.closeLocked()
+					}
 
-				if p.pebbleHandle != nil {
-					_ = p.pebbleHandle.Close()
-				} else if p.memHandle != nil {
-					_ = p.memHandle.Close()
-				}
-				// Defer closing p.coldLog and removing its directory if any group
-				// catchup snapshot pin still references p.coldLog.
-				g.closeOrDeferReclaimedColdLog(ent.partID, p.coldLog)
+					if p.pebbleHandle != nil {
+						_ = p.pebbleHandle.Close()
+					} else if p.memHandle != nil {
+						_ = p.memHandle.Close()
+					}
+					// Defer closing p.coldLog and removing its directory if any group
+					// catchup snapshot pin still references p.coldLog.
+					g.closeOrDeferReclaimedColdLog(ent.partID, p.coldLog, reclaimDirDoneCh != nil)
+				}()
 				return nil
 			}
 		}
@@ -1090,12 +1112,18 @@ func (g *QueueGroup) InitPartition(ctx context.Context, partID partition.Partiti
 	migMu.Lock()
 	defer migMu.Unlock()
 
-	p, err := g.ensurePartition(ctx, partID, epoch, false, 0)
-	if err != nil {
+	var curSeq partition.PartitionSeq
+	if err := g.rt.WithEnginePinned(false, func(shard.Engine) error {
+		p, err := g.ensurePartition(ctx, partID, epoch, false, 0)
+		if err != nil {
+			return err
+		}
+		curSeq = p.currentLastSeq()
+		return nil
+	}); err != nil {
 		return err
 	}
-	curSeq := p.currentLastSeq()
-	_, err = g.stageAndCommitControlOp(ctx, partID, epoch, curSeq, qPartControlOp{
+	_, err := g.stageAndCommitControlOp(ctx, partID, epoch, curSeq, qPartControlOp{
 		op:    qPartOpInit,
 		epoch: epoch,
 	})
@@ -1215,8 +1243,23 @@ func (g *QueueGroup) FreezePartition(ctx context.Context, req PartFreezeReq) (Pa
 		if part.retired.Load() {
 			return engine.ErrFenced
 		}
+		g.snapImportMu.RLock()
+		defer g.snapImportMu.RUnlock()
+		if part.retired.Load() {
+			return engine.ErrFenced
+		}
 		if part.qv2 != nil {
-			if _, cerr := part.qv2.Checkpoint(ctx); cerr != nil {
+			var cerr error
+			func() {
+				part.gcMu.Lock()
+				defer part.gcMu.Unlock()
+				if part.retired.Load() || part.qv2 == nil {
+					cerr = engine.ErrFenced
+					return
+				}
+				_, cerr = part.qv2.Checkpoint(ctx)
+			}()
+			if cerr != nil {
 				return cerr
 			}
 		}

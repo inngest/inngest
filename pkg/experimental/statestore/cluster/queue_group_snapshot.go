@@ -856,8 +856,12 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 
 		// Pre-flush checkpoint, pending coldstore SSTs, and active coldlog
 		// segments off PauseAndDrainApply so the paused cut only flushes any
-		// incremental writes that arrived since pre-flush.
+		// incremental writes that arrived since pre-flush. Hold snapImportMu.RLock
+		// so p.qv2.Checkpoint never races with a staged directory swap.
 		if err := g.rt.WithEngine(func(shard.Engine) error {
+			g.snapImportMu.RLock()
+			defer g.snapImportMu.RUnlock()
+
 			if g.rt.Closed() {
 				return engine.ErrEngineClosed
 			}
@@ -884,11 +888,18 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 			if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
 				return ErrPartNotFound
 			}
-			if _, err := p.qv2.Checkpoint(ctx); err != nil {
-				return g.observeColdErr(err)
+			isFrozen := p.poolMeta().State == pebblepool.StateFrozen
+			if !isFrozen {
+				if _, err := p.qv2.Checkpoint(ctx); err != nil {
+					if errors.Is(err, pebblepool.ErrPartitionFrozen) {
+						isFrozen = true
+					} else {
+						return g.observeColdErr(err)
+					}
+				}
 			}
-			if p.coldStore != nil {
-				if _, err := p.coldStore.FlushPendingSST(ctx); err != nil {
+			if p.coldStore != nil && !isFrozen {
+				if _, err := p.coldStore.FlushPendingSST(ctx); err != nil && !errors.Is(err, pebblepool.ErrPartitionFrozen) {
 					return g.observeColdErr(err)
 				}
 			}
@@ -963,20 +974,31 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 			if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
 				return ErrPartNotFound
 			}
-			ckptInfo, err := p.qv2.Checkpoint(ctx)
-			if err != nil {
-				return g.observeColdErr(err)
+			isFrozen := p.poolMeta().State == pebblepool.StateFrozen
+			var ckptInfo queuev2.CheckpointInfo
+			if !isFrozen {
+				var err error
+				ckptInfo, err = p.qv2.Checkpoint(ctx)
+				if err != nil {
+					if errors.Is(err, pebblepool.ErrPartitionFrozen) {
+						isFrozen = true
+						ckptInfo = queuev2.CheckpointInfo{}
+					} else {
+						return g.observeColdErr(err)
+					}
+				}
 			}
 			// Always read the current checkpoint payload inside the paused cut
 			// rather than reusing pre-flush bytes so non-WAL checkpoint updates
 			// (such as arena spills at the same CheckpointSeq) stay consistent
 			// with the Pebble snapshot cut.
+			var err error
 			ckptData, err = readQueuePartCheckpointData(p, ckptInfo)
 			if err != nil {
 				return g.observeColdErr(err)
 			}
-			if p.coldStore != nil {
-				if _, err := p.coldStore.FlushPendingSST(ctx); err != nil {
+			if p.coldStore != nil && !isFrozen {
+				if _, err := p.coldStore.FlushPendingSST(ctx); err != nil && !errors.Is(err, pebblepool.ErrPartitionFrozen) {
 					return g.observeColdErr(err)
 				}
 			}
@@ -991,6 +1013,9 @@ func (g *QueueGroup) ReadPartitionSnapshotChunk(ctx context.Context, req PartSna
 			coldLog = p.coldLog
 			partRef = p
 			snapSeq = ckptInfo.CheckpointSeq
+			if snapSeq == 0 && isFrozen {
+				snapSeq = p.durableCheckpointSeq()
+			}
 
 			if p.pebbleHandle != nil {
 				snap, err := p.pebbleHandle.NewSnapshot()
@@ -2240,6 +2265,33 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 				return verr
 			}
 		}
+
+		// Coordinate with concurrent ensurePartition (e.g., SyncPartitionsFromTable)
+		// via g.mu (openingParts + removingPartDirs). Because applyUpTo is already
+		// paused/drained and ensurePartition never waits on snapImportMu or
+		// PauseAndDrainApply, failing closed with ErrNeedCatchup when openingParts > 0
+		// and holding removingPartDirs[partID] across the swap + reopen/rollback is
+		// deadlock-free.
+		g.mu.Lock()
+		if g.openingParts[req.PartitionID] > 0 || g.removingPartDirs[req.PartitionID] != nil {
+			g.mu.Unlock()
+			return ErrNeedCatchup
+		}
+		swapDirDoneCh := make(chan struct{})
+		if g.removingPartDirs == nil {
+			g.removingPartDirs = make(map[partition.PartitionID]chan struct{})
+		}
+		g.removingPartDirs[req.PartitionID] = swapDirDoneCh
+		g.mu.Unlock()
+		defer func() {
+			g.mu.Lock()
+			if g.removingPartDirs[req.PartitionID] == swapDirDoneCh {
+				delete(g.removingPartDirs, req.PartitionID)
+			}
+			g.mu.Unlock()
+			close(swapDirDoneCh)
+		}()
+
 		if _, _, eligErr := g.validateSnapInstallEligibility(req); eligErr != nil {
 			return eligErr
 		}
@@ -2276,19 +2328,151 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 			return err
 		}
 
-		// 2. Detach and close any previous non-active staging partition before
-		// swapping the finalized coldlog directory/FS into the live location.
+		// 2. Checkpoint any uncheckpointed tail on oldPart before detaching/closing
+		// it so that if the replacement swap or importer.Finish fails, rollback
+		// preserves all applied tail records instead of truncating back to an older
+		// checkpoint. Snapshot oldPart metadata after checkpointing so any swap or
+		// importer.Finish error rolls back and remounts oldPart cleanly instead of
+		// vanishing it. If oldPart.coldLog is pinned by an active
+		// PinSnapshotWithHandle, keep it open and defer closing + removing oldDir
+		// until the pin releases.
+		finishCtx := context.WithoutCancel(ctx)
+		if curOld := g.partition(req.PartitionID); curOld != nil && curOld.qv2 != nil {
+			if curOld.qv2.AppliedSeq() > curOld.qv2.CheckpointSeq() || curOld.qv2.WALReclaimFloor() != 0 {
+				var (
+					ckptInfo queuev2.CheckpointInfo
+					ckptErr  error
+				)
+				func() {
+					curOld.gcMu.Lock()
+					defer curOld.gcMu.Unlock()
+					if curOld.retired.Load() || curOld.qv2 == nil {
+						return
+					}
+					ckptInfo, ckptErr = curOld.qv2.Checkpoint(finishCtx)
+				}()
+				if ckptErr != nil {
+					return ckptErr
+				}
+				if _, ferr := g.flushDBContext(finishCtx); ferr != nil {
+					return ferr
+				}
+				curOld.mu.Lock()
+				if ckptInfo.CheckpointSeq > curOld.ckptPartSeq {
+					curOld.ckptPartSeq = ckptInfo.CheckpointSeq
+				}
+				if curOld.lastAppliedGroupLSN > curOld.ckptGroupLSN {
+					curOld.ckptGroupLSN = curOld.lastAppliedGroupLSN
+				}
+				ckptLSN := curOld.ckptGroupLSN
+				ckptSeq := curOld.ckptPartSeq
+				clDigest := curOld.coldLogDigest
+				curOld.mu.Unlock()
+				if _, werr := curOld.writeCkptMeta(ckptLSN, ckptSeq, clDigest, false, false); werr != nil {
+					return werr
+				}
+			}
+		}
+
+		var (
+			oldPart          *queueGroupPartition
+			savedOld         qPartRollbackState
+			oldColdLog       *coldlog.Store
+			oldColdFS        *coldReadCountingFS
+			oldColdLogPinned bool
+		)
 		g.mu.Lock()
-		oldPart := g.partitions[req.PartitionID]
+		oldPart = g.partitions[req.PartitionID]
 		if oldPart != nil {
+			oldPart.mu.RLock()
+			savedOld = qPartRollbackState{
+				localEpoch:                oldPart.localEpoch,
+				epochControlLSN:           oldPart.epochControlLSN,
+				active:                    oldPart.active,
+				cpActivatedEpoch:          oldPart.cpActivatedEpoch,
+				frozen:                    oldPart.frozen,
+				freezeFencing:             oldPart.freezeFencing,
+				frozenEpoch:               oldPart.frozenEpoch,
+				frozenAtSeq:               oldPart.frozenAtSeq,
+				snapInstalled:             oldPart.snapInstalled,
+				snapEpoch:                 oldPart.snapEpoch,
+				snapSeq:                   oldPart.snapSeq,
+				stagingTargetGen:          oldPart.stagingTargetGen,
+				snapDigest:                oldPart.snapDigest,
+				coldLogDigest:             oldPart.coldLogDigest,
+				recovering:                oldPart.recovering,
+				lastStagedPartSeq:         oldPart.lastStagedPartSeq,
+				committedSeq:              oldPart.committedSeq,
+				appliedPartSeq:            oldPart.appliedPartSeq,
+				ckptGroupLSN:              oldPart.ckptGroupLSN,
+				ckptPartSeq:               oldPart.ckptPartSeq,
+				lastAppliedGroupLSN:       oldPart.lastAppliedGroupLSN,
+				minUncheckpointedGroupLSN: oldPart.minUncheckpointedGroupLSN,
+			}
+			oldPart.mu.RUnlock()
+			oldColdLog = oldPart.coldLog
+			oldColdFS = oldPart.coldFS
 			delete(g.partitions, req.PartitionID)
 		}
 		g.mu.Unlock()
 		if oldPart != nil {
-			oldPart.closeHandles()
+			if oldPart.qv2 != nil && oldPart.qv2.AppliedSeq() > savedOld.appliedPartSeq {
+				savedOld.appliedPartSeq = oldPart.qv2.AppliedSeq()
+			}
+			g.snap.mu.Lock()
+			oldColdLogPinned = oldColdLog != nil && g.coldLogPinnedLocked(oldColdLog)
+			g.snap.mu.Unlock()
+			oldPart.closeHandlesWithColdLog(!oldColdLogPinned)
 		}
 
-		if err := g.swapStagedPartColdLogFS(req.PartitionID, req.SnapID, buf.stageFS, buf.stageDir); err != nil {
+		swapCommitted := false
+		var rollbackSwap func() error
+		defer func() {
+			if swapCommitted {
+				return
+			}
+			var rbErr error
+			if rollbackSwap != nil {
+				rbErr = rollbackSwap()
+			}
+			if oldPart == nil {
+				return
+			}
+			if rbErr != nil {
+				if oldColdLogPinned && oldColdLog != nil {
+					g.deferOrCloseColdLog(oldColdLog, req.PartitionID, "")
+				}
+				g.observeColdErr(fmt.Errorf("%w: rollback swap for partition %d failed: %w", coldlog.ErrColdHalted, req.PartitionID, rbErr))
+				return
+			}
+			var (
+				reuseCL *coldlog.Store
+				reuseFS *coldReadCountingFS
+			)
+			if oldColdLogPinned && oldColdLog != nil {
+				reuseCL = oldColdLog
+				reuseFS = oldColdFS
+			}
+			if _, rerr := g.reopenPartitionAfterRollback(finishCtx, req.PartitionID, savedOld, reuseCL, reuseFS); rerr != nil {
+				if reuseCL != nil {
+					g.deferOrCloseColdLog(reuseCL, req.PartitionID, "")
+				}
+				g.observeColdErr(fmt.Errorf("%w: rollback reopen partition %d failed: %w", coldlog.ErrColdHalted, req.PartitionID, rerr))
+			}
+		}()
+
+		var commitSwap func()
+		commitSwap, rollbackSwap, err = g.swapStagedPartColdLogFS(
+			req.PartitionID,
+			req.SnapID,
+			buf.stageFS,
+			buf.stageDir,
+			oldPart != nil,
+			oldColdLog,
+			oldColdFS,
+			oldColdLogPinned,
+		)
+		if err != nil {
 			return err
 		}
 		buf.stageDir = ""
@@ -2304,28 +2488,39 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 			StagingTargetGen:    effGen,
 			SnapDigest:          snapDigest,
 		}
-		finishCtx := context.WithoutCancel(ctx)
 		var impErr error
-		if buf.importer != nil {
-			stats, impErr = buf.importer.Finish(finishCtx, meta, pebblepool.ImportOptions{})
-		} else if buf.memImporter != nil {
-			stats, impErr = buf.memImporter.Finish(finishCtx, meta, pebblepool.ImportOptions{})
-			if impErr == nil && g.memDB != nil && g.metaFS != nil {
-				if ferr := g.memDB.FlushContext(finishCtx); ferr != nil {
-					impErr = ferr
-				} else if perr := g.persistMemGroupSnap(finishCtx, g.appliedGroupLSN.Load()); perr != nil {
-					impErr = perr
+		if hook := g.beforePartImportFinishHook.Load(); hook != nil && *hook != nil {
+			impErr = (*hook)()
+		}
+		if impErr == nil {
+			if buf.importer != nil {
+				stats, impErr = buf.importer.Finish(finishCtx, meta, pebblepool.ImportOptions{})
+			} else if buf.memImporter != nil {
+				stats, impErr = buf.memImporter.Finish(finishCtx, meta, pebblepool.ImportOptions{})
+				if impErr == nil && g.memDB != nil && g.metaFS != nil {
+					if ferr := g.memDB.FlushContext(finishCtx); ferr != nil {
+						impErr = ferr
+					} else if perr := g.persistMemGroupSnap(finishCtx, g.appliedGroupLSN.Load()); perr != nil {
+						impErr = perr
+					}
 				}
+			} else {
+				return engine.ErrEngineClosed
 			}
-		} else {
-			return engine.ErrEngineClosed
 		}
 		if impErr != nil {
 			return impErr
 		}
+		swapCommitted = true
+		if commitSwap != nil {
+			commitSwap()
+		}
 
 		var openErr error
 		reopened, openErr = g.reopenPartitionAfterImport(finishCtx, req.PartitionID, req.ExpectedEpoch, req.SnapSeq, effGen, snapDigest, coldLogDigest, false)
+		if openErr != nil {
+			g.observeColdErr(fmt.Errorf("%w: reopen imported partition %d failed: %w", coldlog.ErrColdHalted, req.PartitionID, openErr))
+		}
 		return openErr
 	})
 	if err != nil {
@@ -2386,54 +2581,307 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 	}, nil
 }
 
-func (g *QueueGroup) swapStagedPartColdLogFS(partID partition.PartitionID, snapID uint64, stageFS sys.FileStore, stageDir string) error {
+type memReadOnlyFileStore struct {
+	files map[string][]byte
+}
+
+func (m *memReadOnlyFileStore) Open(name string) (sys.File, error) {
+	data, ok := m.files[name]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return &memReadOnlyFile{data: data}, nil
+}
+
+func (m *memReadOnlyFileStore) Remove(string) error {
+	return errors.New("cluster: read-only backup fs")
+}
+
+func (m *memReadOnlyFileStore) Rename(string, string) error {
+	return errors.New("cluster: read-only backup fs")
+}
+
+func (m *memReadOnlyFileStore) List() ([]string, error) {
+	names := make([]string, 0, len(m.files))
+	for n := range m.files {
+		names = append(names, n)
+	}
+	return names, nil
+}
+
+func (m *memReadOnlyFileStore) SyncDir() error { return nil }
+
+type memReadOnlyFile struct {
+	data []byte
+}
+
+func (f *memReadOnlyFile) Pread(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("cluster: negative pread offset")
+	}
+	if off >= int64(len(f.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, f.data[off:])
+	if off+int64(n) >= int64(len(f.data)) && n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (f *memReadOnlyFile) Pwrite([]byte, int64) (int, error) {
+	return 0, errors.New("cluster: read-only backup file")
+}
+
+func (f *memReadOnlyFile) Fdatasync() error     { return nil }
+func (f *memReadOnlyFile) Truncate(int64) error { return errors.New("cluster: read-only backup file") }
+func (f *memReadOnlyFile) Size() (int64, error) { return int64(len(f.data)), nil }
+func (f *memReadOnlyFile) Close() error         { return nil }
+
+func backupPartFSFiles(fs sys.FileStore) (map[string][]byte, error) {
+	names, err := fs.List()
+	if err != nil {
+		return nil, err
+	}
+	backup := make(map[string][]byte, len(names))
+	for _, n := range names {
+		if strings.HasSuffix(n, ".tmp") || n == coldlog.LockFileName {
+			continue
+		}
+		f, oerr := fs.Open(n)
+		if oerr != nil {
+			return nil, oerr
+		}
+		sz, serr := f.Size()
+		if serr != nil {
+			_ = f.Close()
+			return nil, serr
+		}
+		buf := make([]byte, sz)
+		for off := int64(0); off < sz; {
+			rn, rerr := f.Pread(buf[off:], off)
+			off += int64(rn)
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				_ = f.Close()
+				return nil, rerr
+			}
+			if rn == 0 {
+				_ = f.Close()
+				return nil, io.ErrUnexpectedEOF
+			}
+		}
+		_ = f.Close()
+		backup[n] = buf
+	}
+	return backup, nil
+}
+
+func restorePartFSFiles(fs sys.FileStore, backup map[string][]byte) error {
+	curNames, err := fs.List()
+	if err != nil {
+		return err
+	}
+	for _, n := range curNames {
+		if n == coldlog.LockFileName {
+			continue
+		}
+		if rerr := fs.Remove(n); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return rerr
+		}
+	}
+	for n, data := range backup {
+		dst, err := fs.Open(n)
+		if err != nil {
+			return err
+		}
+		if err := dst.Truncate(0); err != nil {
+			_ = dst.Close()
+			return err
+		}
+		if len(data) > 0 {
+			if _, err := dst.Pwrite(data, 0); err != nil {
+				_ = dst.Close()
+				return err
+			}
+		}
+		if err := dst.Fdatasync(); err != nil {
+			_ = dst.Close()
+			return err
+		}
+		if err := dst.Close(); err != nil {
+			return err
+		}
+	}
+	return fs.SyncDir()
+}
+
+func (g *QueueGroup) swapStagedPartColdLogFS(
+	partID partition.PartitionID,
+	snapID uint64,
+	stageFS sys.FileStore,
+	stageDir string,
+	hadPrevPart bool,
+	oldColdLog *coldlog.Store,
+	oldColdFS *coldReadCountingFS,
+	oldColdLogPinned bool,
+) (commitSwap func(), rollbackSwap func() error, err error) {
 	if stageDir != "" && g.cfg.ColdLogDir != "" && g.cfg.ColdLogFSFactory == nil {
 		liveDir := g.partColdLogDir(partID)
 		oldDir := filepath.Join(g.cfg.ColdLogDir, fmt.Sprintf("part-%d.old-%d", partID, snapID))
 		_ = os.RemoveAll(oldDir)
 		hadOld := false
-		if _, err := os.Stat(liveDir); err == nil {
-			if rerr := os.Rename(liveDir, oldDir); rerr != nil {
-				return rerr
+		var origBase sys.FileStore
+		if _, serr := os.Stat(liveDir); serr == nil {
+			if oldColdLogPinned && oldColdFS != nil {
+				oldColdFS.mu.Lock()
+				if rerr := os.Rename(liveDir, oldDir); rerr != nil {
+					oldColdFS.mu.Unlock()
+					return nil, nil, rerr
+				}
+				oldFS, ferr := sys.NewOSFileStore(oldDir)
+				if ferr != nil {
+					restErr := os.Rename(oldDir, liveDir)
+					oldColdFS.mu.Unlock()
+					if restErr != nil {
+						return nil, func() error { return restErr }, ferr
+					}
+					return nil, nil, ferr
+				}
+				origBase = oldColdFS.base
+				oldColdFS.base = oldFS
+				oldColdFS.mu.Unlock()
+			} else {
+				if rerr := os.Rename(liveDir, oldDir); rerr != nil {
+					return nil, nil, rerr
+				}
 			}
 			hadOld = true
 		}
-		if err := os.Rename(stageDir, liveDir); err != nil {
-			if hadOld {
-				_ = os.Rename(oldDir, liveDir)
+		restoreOldDir := func(removeLive bool) error {
+			if removeLive {
+				_ = os.RemoveAll(liveDir)
 			}
-			return err
+			var rerr error
+			if hadOld {
+				if oldColdLogPinned && oldColdFS != nil && origBase != nil {
+					oldColdFS.mu.Lock()
+					rerr = os.Rename(oldDir, liveDir)
+					if rerr == nil {
+						oldColdFS.base = origBase
+					}
+					oldColdFS.mu.Unlock()
+				} else {
+					rerr = os.Rename(oldDir, liveDir)
+				}
+			}
+			if fd, oerr := os.Open(g.cfg.ColdLogDir); oerr == nil {
+				serr := fd.Sync()
+				cerr := fd.Close()
+				if rerr == nil {
+					if serr != nil {
+						rerr = serr
+					} else if cerr != nil {
+						rerr = cerr
+					}
+				}
+			} else if rerr == nil {
+				rerr = oerr
+			}
+			return rerr
+		}
+		failWithRestoreOldDir := func(removeLive bool, swapErr error) (func(), func() error, error) {
+			if restErr := restoreOldDir(removeLive); restErr != nil {
+				return nil, func() error { return restErr }, swapErr
+			}
+			return nil, nil, swapErr
+		}
+		if rerr := os.Rename(stageDir, liveDir); rerr != nil {
+			return failWithRestoreOldDir(false, rerr)
 		}
 		dirFD, derr := os.Open(g.cfg.ColdLogDir)
 		if derr != nil {
-			return derr
+			return failWithRestoreOldDir(true, derr)
 		}
 		syncErr := dirFD.Sync()
 		closeErr := dirFD.Close()
 		if syncErr != nil {
-			return syncErr
+			return failWithRestoreOldDir(true, syncErr)
 		}
 		if closeErr != nil {
-			return closeErr
-		}
-		if hadOld {
-			_ = os.RemoveAll(oldDir)
+			return failWithRestoreOldDir(true, closeErr)
 		}
 		g.noteKnownColdLogPart(partID)
-		return nil
+		commit := func() {
+			if oldColdLogPinned && oldColdLog != nil {
+				dirToRemove := ""
+				if hadOld {
+					dirToRemove = oldDir
+				}
+				g.deferOrCloseColdLog(oldColdLog, partID, dirToRemove)
+				return
+			}
+			if hadOld {
+				_ = os.RemoveAll(oldDir)
+			}
+		}
+		rollback := func() error {
+			return restoreOldDir(true)
+		}
+		return commit, rollback, nil
 	}
 	liveFS, err := g.openPartColdLogFS(partID)
 	if err != nil {
-		return err
+		return nil, nil, err
+	}
+	var (
+		backupFiles map[string][]byte
+		origBase    sys.FileStore
+	)
+	if hadPrevPart {
+		backupFiles, err = backupPartFSFiles(liveFS)
+		if err != nil {
+			return nil, nil, err
+		}
+		if oldColdLogPinned && oldColdFS != nil {
+			oldColdFS.mu.Lock()
+			origBase = oldColdFS.base
+			oldColdFS.base = &memReadOnlyFileStore{files: backupFiles}
+			oldColdFS.mu.Unlock()
+		}
+	}
+	restoreLiveFS := func() error {
+		if !hadPrevPart {
+			_ = g.removePartColdLogDir(partID)
+			return nil
+		}
+		rerr := restorePartFSFiles(liveFS, backupFiles)
+		if rerr == nil && oldColdLogPinned && oldColdFS != nil && origBase != nil {
+			oldColdFS.mu.Lock()
+			oldColdFS.base = origBase
+			oldColdFS.mu.Unlock()
+		}
+		return rerr
+	}
+	failWithRestoreLiveFS := func(swapErr error) (func(), func() error, error) {
+		if rerr := restoreLiveFS(); rerr != nil {
+			return nil, func() error { return rerr }, swapErr
+		}
+		return nil, nil, swapErr
 	}
 	if oldNames, lerr := liveFS.List(); lerr == nil {
 		for _, n := range oldNames {
+			if n == coldlog.LockFileName {
+				continue
+			}
 			_ = liveFS.Remove(n)
 		}
 	}
 	names, err := stageFS.List()
 	if err != nil {
-		return err
+		return failWithRestoreLiveFS(err)
 	}
 	const copyBufSize = 64 << 10
 	copyBuf := make([]byte, copyBufSize)
@@ -2443,22 +2891,22 @@ func (g *QueueGroup) swapStagedPartColdLogFS(partID partition.PartitionID, snapI
 		}
 		src, oerr := stageFS.Open(n)
 		if oerr != nil {
-			return oerr
+			return failWithRestoreLiveFS(oerr)
 		}
 		sz, serr := src.Size()
 		if serr != nil {
 			_ = src.Close()
-			return serr
+			return failWithRestoreLiveFS(serr)
 		}
 		dst, derr := liveFS.Open(n)
 		if derr != nil {
 			_ = src.Close()
-			return derr
+			return failWithRestoreLiveFS(derr)
 		}
 		if terr := dst.Truncate(0); terr != nil {
 			_ = src.Close()
 			_ = dst.Close()
-			return terr
+			return failWithRestoreLiveFS(terr)
 		}
 		for off := int64(0); off < sz; {
 			want := min(int64(len(copyBuf)), sz-off)
@@ -2466,7 +2914,7 @@ func (g *QueueGroup) swapStagedPartColdLogFS(partID partition.PartitionID, snapI
 			if rerr != nil && !errors.Is(rerr, io.EOF) {
 				_ = src.Close()
 				_ = dst.Close()
-				return rerr
+				return failWithRestoreLiveFS(rerr)
 			}
 			if rn == 0 {
 				break
@@ -2474,20 +2922,32 @@ func (g *QueueGroup) swapStagedPartColdLogFS(partID partition.PartitionID, snapI
 			if _, werr := dst.Pwrite(copyBuf[:rn], off); werr != nil {
 				_ = src.Close()
 				_ = dst.Close()
-				return werr
+				return failWithRestoreLiveFS(werr)
 			}
 			off += int64(rn)
 		}
 		_ = src.Close()
 		if ferr := dst.Fdatasync(); ferr != nil {
 			_ = dst.Close()
-			return ferr
+			return failWithRestoreLiveFS(ferr)
 		}
 		if cerr := dst.Close(); cerr != nil {
-			return cerr
+			return failWithRestoreLiveFS(cerr)
 		}
 	}
-	return liveFS.SyncDir()
+	if serr := liveFS.SyncDir(); serr != nil {
+		return failWithRestoreLiveFS(serr)
+	}
+	var commit func()
+	if oldColdLogPinned && oldColdLog != nil {
+		commit = func() {
+			g.deferOrCloseColdLog(oldColdLog, partID, "")
+		}
+	}
+	rollback := func() error {
+		return restoreLiveFS()
+	}
+	return commit, rollback, nil
 }
 
 func writeQueueCheckpointAtomic(fs sys.FileStore, name string, data []byte) error {
@@ -2815,12 +3275,19 @@ func (aw *qGroupAuxWriter) recordTailLocked(data []byte) {
 	}
 }
 
+type qGroupDeferredColdLogClose struct {
+	cl         *coldlog.Store
+	partID     partition.PartitionID
+	removePart bool
+	removeDir  string
+}
+
 type qGroupSnapState struct {
 	mu                    sync.Mutex
 	memMarker             bool
 	nextPinID             uint64
 	pinsByID              map[uint64]*qGroupPinnedSnap
-	deferredReclaimCloses map[*coldlog.Store]partition.PartitionID
+	deferredReclaimCloses map[*coldlog.Store]qGroupDeferredColdLogClose
 	installing            bool
 	incoming              map[string][]byte
 	finalized             map[string]bool
@@ -2875,70 +3342,239 @@ func pinnedColdFiles(partID partition.PartitionID, pinned []uint64, segs []coldl
 	return files, nil
 }
 
-func (g *QueueGroup) closeOrDeferReclaimedColdLog(partID partition.PartitionID, cl *coldlog.Store) {
-	if cl == nil {
-		_ = g.removePartColdLogDir(partID)
+func (g *QueueGroup) removePartColdLogDirIfUnused(partID partition.PartitionID) {
+	g.mu.Lock()
+	if g.partitions[partID] != nil ||
+		g.openingParts[partID] > 0 ||
+		g.removingPartDirs[partID] != nil ||
+		(g.rt != nil && g.rt.Installing()) {
+		g.mu.Unlock()
 		return
 	}
+	doneCh := make(chan struct{})
+	if g.removingPartDirs == nil {
+		g.removingPartDirs = make(map[partition.PartitionID]chan struct{})
+	}
+	g.removingPartDirs[partID] = doneCh
+	g.mu.Unlock()
+
+	defer func() {
+		g.mu.Lock()
+		if g.removingPartDirs[partID] == doneCh {
+			delete(g.removingPartDirs, partID)
+		}
+		g.mu.Unlock()
+		close(doneCh)
+	}()
+
+	if hook := g.beforeDeferredColdLogRemoveHook.Load(); hook != nil && *hook != nil {
+		(*hook)(partID)
+	}
+	_ = g.removePartColdLogDir(partID)
+}
+
+func (g *QueueGroup) removePartColdLogDirOwned(partID partition.PartitionID) {
+	if g.rt != nil && g.rt.Installing() {
+		return
+	}
+	if hook := g.beforeDeferredColdLogRemoveHook.Load(); hook != nil && *hook != nil {
+		(*hook)(partID)
+	}
+	_ = g.removePartColdLogDir(partID)
+}
+
+func (g *QueueGroup) closeOrDeferReclaimedColdLog(partID partition.PartitionID, cl *coldlog.Store, ownsRemoveDir bool) {
+	removeDir := func() {
+		if ownsRemoveDir {
+			g.removePartColdLogDirOwned(partID)
+			return
+		}
+		g.removePartColdLogDirIfUnused(partID)
+	}
+	if cl == nil {
+		removeDir()
+		return
+	}
+	coldFS := g.unregisterColdFS(cl)
+
+	g.snap.mu.Lock()
+	pinned := g.coldLogPinnedLocked(cl)
+	g.snap.mu.Unlock()
+	if !pinned {
+		_ = cl.Close()
+		removeDir()
+		return
+	}
+
+	// While cl is pinned by an active PinSnapshotWithHandle, detach its live
+	// directory/FS from part-<id> so a higher-epoch bounce-back ensurePartition
+	// never observes stale queue_v2_checkpoint.bin or segment files from the
+	// reclaimed epoch, while active snapshot readers keep reading seamlessly.
+	var (
+		detachedDir string
+		detached    bool
+	)
+	if coldFS != nil {
+		var (
+			canDetach bool
+			doneCh    chan struct{}
+		)
+		if ownsRemoveDir {
+			canDetach = g.rt == nil || !g.rt.Installing()
+		} else {
+			g.mu.Lock()
+			canDetach = g.partitions[partID] == nil &&
+				g.openingParts[partID] == 0 &&
+				g.removingPartDirs[partID] == nil &&
+				(g.rt == nil || !g.rt.Installing())
+			if canDetach {
+				doneCh = make(chan struct{})
+				if g.removingPartDirs == nil {
+					g.removingPartDirs = make(map[partition.PartitionID]chan struct{})
+				}
+				g.removingPartDirs[partID] = doneCh
+			}
+			g.mu.Unlock()
+		}
+
+		if canDetach {
+			func() {
+				if doneCh != nil {
+					defer func() {
+						g.mu.Lock()
+						if g.removingPartDirs[partID] == doneCh {
+							delete(g.removingPartDirs, partID)
+						}
+						g.mu.Unlock()
+						close(doneCh)
+					}()
+				}
+
+				if g.cfg.ColdLogDir != "" && g.cfg.ColdLogFSFactory == nil {
+					liveDir := g.partColdLogDir(partID)
+					seq := g.reclaimDirSeq.Add(1)
+					reclaimDir := filepath.Join(g.cfg.ColdLogDir, fmt.Sprintf("part-%d.old-reclaim-%d", partID, seq))
+					_ = os.RemoveAll(reclaimDir)
+					if _, serr := os.Stat(liveDir); serr == nil {
+						coldFS.mu.Lock()
+						if rerr := os.Rename(liveDir, reclaimDir); rerr == nil {
+							if oldFS, ferr := sys.NewOSFileStore(reclaimDir); ferr == nil {
+								coldFS.base = oldFS
+								detachedDir = reclaimDir
+								detached = true
+							} else {
+								_ = os.Rename(reclaimDir, liveDir)
+							}
+						}
+						coldFS.mu.Unlock()
+						if detached {
+							if fd, oerr := os.Open(g.cfg.ColdLogDir); oerr == nil {
+								_ = fd.Sync()
+								_ = fd.Close()
+							}
+						}
+					} else if errors.Is(serr, os.ErrNotExist) {
+						detached = true
+					}
+				} else if g.cfg.ColdLogFSFactory != nil {
+					if liveFS, oerr := g.openPartColdLogFS(partID); oerr == nil && liveFS != nil {
+						if backup, berr := backupPartFSFiles(liveFS); berr == nil {
+							coldFS.mu.Lock()
+							coldFS.base = &memReadOnlyFileStore{files: backup}
+							coldFS.mu.Unlock()
+							_ = g.removePartColdLogDir(partID)
+							detached = true
+						}
+					}
+				}
+			}()
+		}
+	}
+
 	g.snap.mu.Lock()
 	if g.coldLogPinnedLocked(cl) {
 		if g.snap.deferredReclaimCloses == nil {
-			g.snap.deferredReclaimCloses = make(map[*coldlog.Store]partition.PartitionID)
+			g.snap.deferredReclaimCloses = make(map[*coldlog.Store]qGroupDeferredColdLogClose)
 		}
-		g.snap.deferredReclaimCloses[cl] = partID
+		g.snap.deferredReclaimCloses[cl] = qGroupDeferredColdLogClose{
+			cl:         cl,
+			partID:     partID,
+			removePart: !detached,
+			removeDir:  detachedDir,
+		}
 		g.snap.mu.Unlock()
 		return
 	}
 	g.snap.mu.Unlock()
 	_ = cl.Close()
-	_ = g.removePartColdLogDir(partID)
+	if detachedDir != "" {
+		_ = os.RemoveAll(detachedDir)
+	}
+	if !detached {
+		removeDir()
+	}
 }
 
-func (g *QueueGroup) takeUnpinnedDeferredReclaimsLocked() []struct {
-	cl     *coldlog.Store
-	partID partition.PartitionID
-} {
-	var ready []struct {
-		cl     *coldlog.Store
-		partID partition.PartitionID
+func (g *QueueGroup) deferOrCloseColdLog(cl *coldlog.Store, partID partition.PartitionID, removeDir string) {
+	if cl == nil {
+		if removeDir != "" {
+			_ = os.RemoveAll(removeDir)
+		}
+		return
 	}
-	for cl, pid := range g.snap.deferredReclaimCloses {
+	g.unregisterColdFS(cl)
+	g.snap.mu.Lock()
+	if g.coldLogPinnedLocked(cl) {
+		if g.snap.deferredReclaimCloses == nil {
+			g.snap.deferredReclaimCloses = make(map[*coldlog.Store]qGroupDeferredColdLogClose)
+		}
+		g.snap.deferredReclaimCloses[cl] = qGroupDeferredColdLogClose{
+			cl:         cl,
+			partID:     partID,
+			removePart: false,
+			removeDir:  removeDir,
+		}
+		g.snap.mu.Unlock()
+		return
+	}
+	g.snap.mu.Unlock()
+	_ = cl.Close()
+	if removeDir != "" {
+		_ = os.RemoveAll(removeDir)
+	}
+}
+
+func (g *QueueGroup) takeUnpinnedDeferredReclaimsLocked() []qGroupDeferredColdLogClose {
+	var ready []qGroupDeferredColdLogClose
+	for cl, item := range g.snap.deferredReclaimCloses {
 		if !g.coldLogPinnedLocked(cl) {
 			delete(g.snap.deferredReclaimCloses, cl)
-			ready = append(ready, struct {
-				cl     *coldlog.Store
-				partID partition.PartitionID
-			}{cl: cl, partID: pid})
+			ready = append(ready, item)
 		}
 	}
 	return ready
 }
 
-func (g *QueueGroup) finalizeDeferredReclaimedColdLog(cl *coldlog.Store, partID partition.PartitionID) {
-	if cl != nil {
-		_ = cl.Close()
+func (g *QueueGroup) finalizeDeferredReclaimedColdLog(item qGroupDeferredColdLogClose) {
+	if item.cl != nil {
+		g.unregisterColdFS(item.cl)
+		_ = item.cl.Close()
 	}
-	// Hold snapImportMu so a concurrent live bounce-back install or InitPartition
-	// cannot race with directory removal. Only remove the coldlog directory if
-	// partID is still absent from g.partitions and has no active staging install.
+	if item.removeDir != "" {
+		_ = os.RemoveAll(item.removeDir)
+	}
+	if !item.removePart {
+		return
+	}
+	// Hold snapImportMu so a concurrent live bounce-back install swap,
+	// checkpoint, or snapshot cut cannot race with directory removal. Also
+	// coordinate via g.mu (openingParts + removingPartDirs) so a concurrent
+	// ensurePartition (which must not take snapImportMu) never opens part-<id>/
+	// concurrently with os.RemoveAll.
 	g.snapImportMu.Lock()
 	defer g.snapImportMu.Unlock()
-	if g.partition(partID) != nil {
-		return
-	}
-	g.partMigMu.Lock()
-	hasInstall := false
-	for k := range g.partSnapInstalls {
-		if k.partID == partID {
-			hasInstall = true
-			break
-		}
-	}
-	g.partMigMu.Unlock()
-	if hasInstall {
-		return
-	}
-	_ = g.removePartColdLogDir(partID)
+
+	g.removePartColdLogDirIfUnused(item.partID)
 }
 
 func (g *QueueGroup) releaseAllGroupSnapPins() {
@@ -2952,8 +3588,8 @@ func (g *QueueGroup) releaseAllGroupSnapPins() {
 	for _, pin := range pins {
 		pin.release()
 	}
-	for cl, pid := range deferred {
-		g.finalizeDeferredReclaimedColdLog(cl, pid)
+	for _, item := range deferred {
+		g.finalizeDeferredReclaimedColdLog(item)
 	}
 }
 
@@ -3005,9 +3641,85 @@ func (g *QueueGroup) FlushForSnapshot(ctx context.Context, snapLSN uint64, _ int
 	return err
 }
 
+type qGroupCutPart struct {
+	partID        partition.PartitionID
+	meta          pebblepool.PartitionMeta
+	snapInstalled bool
+	snapEpoch     partition.OwnershipEpoch
+	snapSeq       partition.PartitionSeq
+	ckptData      []byte
+	coldFiles     []qGroupSnapColdFile
+	pebbleSnap    *pebblepool.PartitionSnapshot
+	memSnap       *pebblepool.MemPartitionSnapshot
+}
+
+func exportPartitionSnapshotToStream(
+	ctx context.Context,
+	pebbleSnap *pebblepool.PartitionSnapshot,
+	memSnap *pebblepool.MemPartitionSnapshot,
+) ([]byte, error) {
+	var streamBuf []byte
+	if pebbleSnap != nil {
+		it, err := pebbleSnap.NewIter(nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if it != nil {
+				_ = it.Close()
+			}
+		}()
+		for ok := it.First(); ok; ok = it.Next() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			v, err := it.ValueAndErr()
+			if err != nil {
+				return nil, err
+			}
+			streamBuf = appendKVStreamEntry(streamBuf, it.LogicalKey(), v)
+		}
+		if err := it.Error(); err != nil {
+			return nil, err
+		}
+		err = it.Close()
+		it = nil
+		if err != nil {
+			return nil, err
+		}
+		return streamBuf, nil
+	}
+	if memSnap != nil {
+		it, err := memSnap.NewIter(nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if it != nil {
+				_ = it.Close()
+			}
+		}()
+		for ok := it.First(); ok; ok = it.Next() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			streamBuf = appendKVStreamEntry(streamBuf, it.LogicalKey(), it.Value())
+		}
+		err = it.Close()
+		it = nil
+		if err != nil {
+			return nil, err
+		}
+		return streamBuf, nil
+	}
+	return []byte{}, nil
+}
+
 // PinSnapshotWithHandle exports all non-deleted hosted partitions (checkpoint,
 // Pebble KV stream, and pinned sealed coldlog segments via BeginPinSnapshot) at
-// a consistent GroupLSN >= minSnapLSN.
+// a consistent GroupLSN >= minSnapLSN. Heavy Pebble/MemDB KV scanning and
+// checksum serialization run strictly off PauseAndDrainApply against O(1)
+// immutable point-in-time snapshots captured during the brief paused cut.
 func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []SnapshotFile, func(), error) {
 	if g.rt.Closed() {
 		return 0, 0, nil, nil, engine.ErrEngineClosed
@@ -3036,16 +3748,147 @@ func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, [
 	)
 
 	pinErr := g.rt.WithEnginePinned(true, func(shard.Engine) error {
+		ctx := context.Background()
+
+		// Phase 0: Pre-flush checkpoints, pending coldstore SSTs, and open
+		// coldlog segments strictly off PauseAndDrainApply so the paused cut
+		// below only flushes any incremental delta that arrived since pre-flush.
+		if err := func() error {
+			g.snapImportMu.RLock()
+			defer g.snapImportMu.RUnlock()
+
+			for _, p := range g.sortedPartitionsSnapshot() {
+				if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
+					continue
+				}
+				p.mu.RLock()
+				skip := p.reclaimed || p.frozen || p.freezeFencing
+				p.mu.RUnlock()
+				if skip {
+					continue
+				}
+				if err := func() error {
+					p.gcMu.Lock()
+					defer p.gcMu.Unlock()
+					if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
+						return nil
+					}
+					p.mu.RLock()
+					skipLocked := p.reclaimed || p.frozen || p.freezeFencing
+					p.mu.RUnlock()
+					if skipLocked {
+						return nil
+					}
+					if hook := g.beforeGroupSnapPhase0PartHook.Load(); hook != nil && *hook != nil {
+						(*hook)(p.partID)
+					}
+					isClosedPartErr := func(err error) bool {
+						return !g.rt.Closed() && (errors.Is(err, stqueue.ErrClosed) ||
+							errors.Is(err, coldstore.ErrClosed) ||
+							errors.Is(err, coldlog.ErrClosed) ||
+							errors.Is(err, pebblepool.ErrClosed) ||
+							errors.Is(err, engine.ErrEngineClosed))
+					}
+					isFrozen := p.poolMeta().State == pebblepool.StateFrozen
+					if !isFrozen {
+						if _, err := p.qv2.Checkpoint(ctx); err != nil {
+							if g.rt.Closed() {
+								return engine.ErrEngineClosed
+							}
+							if errors.Is(err, pebblepool.ErrPartitionFrozen) {
+								isFrozen = true
+							} else if !p.retired.Load() &&
+								!errors.Is(err, pebblepool.ErrPartitionDeleted) &&
+								!isClosedPartErr(err) {
+								return g.observeColdErr(err)
+							}
+						}
+					}
+					if p.coldStore != nil && !isFrozen {
+						if _, err := p.coldStore.FlushPendingSST(ctx); err != nil {
+							if g.rt.Closed() {
+								return engine.ErrEngineClosed
+							}
+							if !p.retired.Load() &&
+								!errors.Is(err, pebblepool.ErrPartitionFrozen) &&
+								!errors.Is(err, pebblepool.ErrPartitionDeleted) &&
+								!isClosedPartErr(err) {
+								return g.observeColdErr(err)
+							}
+						}
+					}
+					if _, err := p.coldLog.SealAll(); err != nil {
+						if g.rt.Closed() {
+							return engine.ErrEngineClosed
+						}
+						if !p.retired.Load() &&
+							!errors.Is(err, coldlog.ErrClosed) {
+							return g.observeColdErr(err)
+						}
+					}
+					return nil
+				}(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}(); err != nil {
+			return err
+		}
+
 		var (
-			actualSnapLSN uint64
-			preWalUnpin   func()
-			keepPreWal    bool
+			actualSnapLSN     uint64
+			preWalUnpin       func()
+			keepPreWal        bool
+			keepResult        bool
+			cutParts          []qGroupCutPart
+			tombstones        []kvGroupSnapTombstone
+			registeredPin     *qGroupPinnedSnap
+			registeredPinID   uint64
+			keepRegisteredPin bool
 		)
 		defer func() {
-			if !keepPreWal && preWalUnpin != nil {
-				preWalUnpin()
+			for i := range cutParts {
+				if cutParts[i].pebbleSnap != nil {
+					_ = cutParts[i].pebbleSnap.Close()
+					cutParts[i].pebbleSnap = nil
+				}
+				if cutParts[i].memSnap != nil {
+					_ = cutParts[i].memSnap.Close()
+					cutParts[i].memSnap = nil
+				}
 			}
 		}()
+		defer func() {
+			if !keepRegisteredPin && registeredPinID != 0 {
+				g.snap.mu.Lock()
+				p := g.snap.pinsByID[registeredPinID]
+				delete(g.snap.pinsByID, registeredPinID)
+				g.snap.mu.Unlock()
+				if p != nil {
+					p.release()
+				}
+				g.snap.mu.Lock()
+				ready := g.takeUnpinnedDeferredReclaimsLocked()
+				g.snap.mu.Unlock()
+				for _, item := range ready {
+					g.finalizeDeferredReclaimedColdLog(item)
+				}
+			}
+		}()
+		defer func() {
+			if !keepResult && walUnpin != nil {
+				walUnpin()
+				walUnpin = nil
+			}
+			if !keepPreWal && preWalUnpin != nil {
+				preWalUnpin()
+				preWalUnpin = nil
+			}
+		}()
+
+		// Phase 1: Pin WAL before pausing apply so WAL reclamation cannot prune
+		// records past the cut point.
 		if err := g.rt.WithReclaim(func() error {
 			actualSnapLSN = g.appliedGroupLSN.Load()
 			if actualSnapLSN < minSnapLSN {
@@ -3064,188 +3907,313 @@ func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, [
 			return err
 		}
 
-		g.snapImportMu.RLock()
-		defer g.snapImportMu.RUnlock()
+		// Phase 2: Brief atomic cut under snapImportMu.RLock + PauseAndDrainApply.
+		// Captures consistent checkpoints, coldlog SnapshotPins, O(1) Pebble/Mem
+		// snapshots, tombstones, and WAL pin, and registers the pin in
+		// g.snap.pinsByID so concurrent reclaims defer closing pinned coldLogs
+		// once apply resumes for Phase 3.
+		if err := func() error {
+			g.snapImportMu.RLock()
+			defer g.snapImportMu.RUnlock()
 
-		g.rt.PauseAndDrainApply()
-		defer g.rt.ResumeApply()
+			g.rt.PauseAndDrainApply()
+			defer g.rt.ResumeApply()
 
-		pinnedLSN = g.appliedGroupLSN.Load()
-		if pinnedLSN < minSnapLSN {
-			return fmt.Errorf("%w: queuegroup pinned lsn %d < min snap lsn %d", ErrCatchupAborted, pinnedLSN, minSnapLSN)
-		}
-		if g.rt.CommitTracking() && pinnedLSN > g.rt.CommittedLSN() {
-			return fmt.Errorf("%w: queuegroup pinned lsn %d exceeds committed lsn %d", ErrCatchupAborted, pinnedLSN, g.rt.CommittedLSN())
-		}
-
-		ctx := context.Background()
-		parts := g.sortedPartitionsSnapshot()
-		fileBlobs := make(map[string][]byte, len(parts)*2+1)
-		auxSegs := make(map[string]qGroupPinnedColdSeg)
-		var coldPins []*coldlog.SnapshotPin
-		var pinnedColdLogs []*coldlog.Store
-		keepPins := false
-		defer func() {
-			if !keepPins {
-				for _, cp := range coldPins {
-					cp.Release()
-				}
+			pinnedLSN = g.appliedGroupLSN.Load()
+			if pinnedLSN < minSnapLSN {
+				return fmt.Errorf("%w: queuegroup pinned lsn %d < min snap lsn %d", ErrCatchupAborted, pinnedLSN, minSnapLSN)
 			}
-		}()
-
-		manifest := qGroupSnapManifest{
-			SnapLSN: pinnedLSN,
-			Parts:   make([]qGroupSnapPartRecord, 0, len(parts)),
-		}
-
-		for _, p := range parts {
-			if p.qv2 == nil || p.coldLog == nil {
-				continue
+			if g.rt.CommitTracking() && pinnedLSN > g.rt.CommittedLSN() {
+				return fmt.Errorf("%w: queuegroup pinned lsn %d exceeds committed lsn %d", ErrCatchupAborted, pinnedLSN, g.rt.CommittedLSN())
 			}
-			var (
-				ckptData  []byte
-				coldPin   *coldlog.SnapshotPin
-				streamBuf []byte
-				meta      pebblepool.PartitionMeta
-				skipPart  bool
-			)
-			if err := func() error {
-				p.gcMu.Lock()
-				defer p.gcMu.Unlock()
 
-				if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
-					skipPart = true
-					return nil
-				}
-				ckptInfo, err := p.qv2.Checkpoint(ctx)
-				if err != nil {
-					return g.observeColdErr(err)
-				}
-				ckptData, err = readQueuePartCheckpointData(p, ckptInfo)
-				if err != nil {
-					return g.observeColdErr(err)
-				}
-				if p.coldStore != nil {
-					if _, err := p.coldStore.FlushPendingSST(ctx); err != nil {
-						return g.observeColdErr(err)
+			parts := g.sortedPartitionsSnapshot()
+			auxSegs := make(map[string]qGroupPinnedColdSeg)
+			var coldPins []*coldlog.SnapshotPin
+			var pinnedColdLogs []*coldlog.Store
+			keepLocalPins := false
+			defer func() {
+				if !keepLocalPins {
+					for _, cp := range coldPins {
+						cp.Release()
 					}
 				}
-				if _, err := p.coldLog.SealAll(); err != nil {
-					return g.observeColdErr(err)
+			}()
+
+			cutParts = make([]qGroupCutPart, 0, len(parts))
+			for _, p := range parts {
+				if p.qv2 == nil || p.coldLog == nil {
+					continue
 				}
-				// Acquire coldlog SnapshotPin before ExportPartition under gcMu so no
-				// sealed segment referenced by the exported Pebble snapshot can be
-				// relocated or recycled between SealAll and ExportPartition.
-				coldPin, err = p.coldLog.BeginPinSnapshot()
-				if err != nil {
-					return g.observeColdErr(err)
+				var (
+					cp       qGroupCutPart
+					coldPin  *coldlog.SnapshotPin
+					skipPart bool
+				)
+				if err := func() error {
+					p.gcMu.Lock()
+					defer p.gcMu.Unlock()
+
+					if p.retired.Load() || p.qv2 == nil || p.coldLog == nil {
+						skipPart = true
+						return nil
+					}
+					isFrozen := p.poolMeta().State == pebblepool.StateFrozen
+					var ckptInfo queuev2.CheckpointInfo
+					if !isFrozen {
+						var err error
+						ckptInfo, err = p.qv2.Checkpoint(ctx)
+						if err != nil {
+							if errors.Is(err, pebblepool.ErrPartitionFrozen) {
+								isFrozen = true
+								ckptInfo = queuev2.CheckpointInfo{}
+							} else {
+								return g.observeColdErr(err)
+							}
+						}
+					}
+					ckptData, err := readQueuePartCheckpointData(p, ckptInfo)
+					if err != nil {
+						return g.observeColdErr(err)
+					}
+					if p.coldStore != nil && !isFrozen {
+						if _, err := p.coldStore.FlushPendingSST(ctx); err != nil && !errors.Is(err, pebblepool.ErrPartitionFrozen) {
+							return g.observeColdErr(err)
+						}
+					}
+					if _, err := p.coldLog.SealAll(); err != nil {
+						return g.observeColdErr(err)
+					}
+					// Acquire coldlog SnapshotPin before NewSnapshot under gcMu so
+					// no sealed segment referenced by the Pebble snapshot can be
+					// relocated or recycled between SealAll and NewSnapshot.
+					pin, err := p.coldLog.BeginPinSnapshot()
+					if err != nil {
+						return g.observeColdErr(err)
+					}
+					pinKept := false
+					defer func() {
+						if !pinKept && pin != nil {
+							pin.Release()
+						}
+					}()
+
+					var (
+						meta       pebblepool.PartitionMeta
+						pebbleSnap *pebblepool.PartitionSnapshot
+						memSnap    *pebblepool.MemPartitionSnapshot
+					)
+					snapKept := false
+					defer func() {
+						if !snapKept {
+							if pebbleSnap != nil {
+								_ = pebbleSnap.Close()
+							}
+							if memSnap != nil {
+								_ = memSnap.Close()
+							}
+						}
+					}()
+					if p.pebbleHandle != nil {
+						snap, serr := p.pebbleHandle.NewSnapshot()
+						if errors.Is(serr, pebblepool.ErrPartitionDeleted) {
+							skipPart = true
+							return nil
+						}
+						if serr != nil {
+							g.rt.RecordReadError(serr)
+							return serr
+						}
+						pebbleSnap = snap
+						meta, serr = snap.ReadMeta()
+						if errors.Is(serr, pebblepool.ErrPartitionDeleted) || (serr == nil && meta.State == pebblepool.StateDeleted) {
+							skipPart = true
+							return nil
+						}
+						if serr != nil {
+							g.rt.RecordReadError(serr)
+							return serr
+						}
+					} else if p.memHandle != nil {
+						snap, serr := p.memHandle.NewSnapshot()
+						if errors.Is(serr, pebblepool.ErrPartitionDeleted) {
+							skipPart = true
+							return nil
+						}
+						if serr != nil {
+							g.rt.RecordReadError(serr)
+							return serr
+						}
+						memSnap = snap
+						meta, serr = snap.ReadMeta()
+						if errors.Is(serr, pebblepool.ErrPartitionDeleted) || (serr == nil && meta.State == pebblepool.StateDeleted) {
+							skipPart = true
+							return nil
+						}
+						if serr != nil {
+							g.rt.RecordReadError(serr)
+							return serr
+						}
+					} else {
+						skipPart = true
+						return nil
+					}
+
+					var (
+						snapInstalled bool
+						snapEpoch     partition.OwnershipEpoch
+						snapSeq       partition.PartitionSeq
+					)
+					if meta.State == pebblepool.StateStaging {
+						installed := meta.AppliedGroupLSN > 0
+						if !installed {
+							p.mu.RLock()
+							installed = p.snapInstalled
+							p.mu.RUnlock()
+						}
+						if !installed {
+							skipPart = true
+							return nil
+						}
+						snapInstalled = true
+						snapEpoch = partition.OwnershipEpoch(meta.OwnershipEpoch)
+						snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
+					}
+
+					coldFiles, err := pinnedColdFiles(p.partID, pin.SegmentIDs(), p.coldLog.ListSegments())
+					if err != nil {
+						return g.observeColdErr(err)
+					}
+					for _, cf := range coldFiles {
+						auxSegs[cf.FileName] = qGroupPinnedColdSeg{coldLog: p.coldLog, segID: cf.SegID}
+					}
+
+					coldPin = pin
+					pinKept = true
+					snapKept = true
+					cp = qGroupCutPart{
+						partID:        p.partID,
+						meta:          meta,
+						snapInstalled: snapInstalled,
+						snapEpoch:     snapEpoch,
+						snapSeq:       snapSeq,
+						ckptData:      ckptData,
+						coldFiles:     coldFiles,
+						pebbleSnap:    pebbleSnap,
+						memSnap:       memSnap,
+					}
+					return nil
+				}(); err != nil {
+					return err
+				}
+				if skipPart {
+					continue
 				}
 				coldPins = append(coldPins, coldPin)
 				pinnedColdLogs = append(pinnedColdLogs, p.coldLog)
+				cutParts = append(cutParts, cp)
+			}
 
-				if p.pebbleHandle != nil {
-					meta, err = pebblepool.ExportPartition(ctx, p.pebbleHandle, func(k, v []byte) error {
-						streamBuf = appendKVStreamEntry(streamBuf, k, v)
-						return nil
+			var allEntries []pebblepool.PartitionEntry
+			var listErr error
+			if g.pebbleDB != nil {
+				allEntries, listErr = g.pebbleDB.ListAllPartitions(g.groupID)
+			} else if g.memDB != nil {
+				allEntries, listErr = g.memDB.ListAllPartitions(g.groupID)
+			}
+			if listErr != nil {
+				// without the tombstones, the follower can bring back a partition
+				// that was moved away.
+				g.rt.RecordReadError(listErr)
+				return listErr
+			}
+			for _, ent := range allEntries {
+				if ent.Meta.State == pebblepool.StateDeleted && ent.Meta.ReclaimedBelowEpoch > 0 {
+					tombstones = append(tombstones, kvGroupSnapTombstone{
+						PartID:              ent.PartitionID,
+						ReclaimedBelowEpoch: partition.OwnershipEpoch(ent.Meta.ReclaimedBelowEpoch),
 					})
-				} else if p.memHandle != nil {
-					meta, err = pebblepool.ExportMemPartition(ctx, p.memHandle, func(k, v []byte) error {
-						streamBuf = appendKVStreamEntry(streamBuf, k, v)
-						return nil
-					})
-				} else {
-					skipPart = true
-					return nil
 				}
-				if errors.Is(err, pebblepool.ErrPartitionDeleted) {
-					skipPart = true
-					return nil
+			}
+
+			if pinnedLSN > actualSnapLSN {
+				pinLSN := pinnedLSN + 1
+				if pinnedLSN == math.MaxUint64 {
+					pinLSN = math.MaxUint64
 				}
-				if err != nil {
-					g.rt.RecordReadError(err)
-					return err
-				}
-				if meta.State == pebblepool.StateDeleted {
-					skipPart = true
-					return nil
-				}
-				return nil
-			}(); err != nil {
+				walUnpin = g.rt.PinWAL(pinLSN)
+			} else {
+				walUnpin = preWalUnpin
+				keepPreWal = true
+			}
+
+			g.snap.mu.Lock()
+			g.snap.nextPinID++
+			pinID = g.snap.nextPinID
+			if g.snap.pinsByID == nil {
+				g.snap.pinsByID = make(map[uint64]*qGroupPinnedSnap)
+			}
+			registeredPin = &qGroupPinnedSnap{
+				id:       pinID,
+				auxSegs:  auxSegs,
+				coldPins: coldPins,
+				coldLogs: pinnedColdLogs,
+			}
+			g.snap.pinsByID[pinID] = registeredPin
+			registeredPinID = pinID
+			keepLocalPins = true
+			g.snap.mu.Unlock()
+			return nil
+		}(); err != nil {
+			return err
+		}
+
+		// Phase 3: Export immutable Pebble/Mem snapshots, encode manifest, and
+		// compute checksums strictly off PauseAndDrainApply, snapImportMu, and gcMu.
+		if hook := g.beforeGroupSnapExportScanHook.Load(); hook != nil && *hook != nil {
+			(*hook)()
+		}
+
+		fileBlobs := make(map[string][]byte, len(cutParts)*2+1)
+		manifest := qGroupSnapManifest{
+			SnapLSN:    pinnedLSN,
+			Parts:      make([]qGroupSnapPartRecord, 0, len(cutParts)),
+			Tombstones: tombstones,
+		}
+		for i := range cutParts {
+			cp := &cutParts[i]
+			streamBuf, err := exportPartitionSnapshotToStream(ctx, cp.pebbleSnap, cp.memSnap)
+			if cp.pebbleSnap != nil {
+				_ = cp.pebbleSnap.Close()
+				cp.pebbleSnap = nil
+			}
+			if cp.memSnap != nil {
+				_ = cp.memSnap.Close()
+				cp.memSnap = nil
+			}
+			if err != nil {
+				g.rt.RecordReadError(err)
 				return err
 			}
-			if skipPart {
-				continue
-			}
-
-			var (
-				snapInstalled bool
-				snapEpoch     partition.OwnershipEpoch
-				snapSeq       partition.PartitionSeq
-			)
-			if meta.State == pebblepool.StateStaging {
-				installed := meta.AppliedGroupLSN > 0
-				if !installed {
-					p.mu.RLock()
-					installed = p.snapInstalled
-					p.mu.RUnlock()
-				}
-				if !installed {
-					continue
-				}
-				snapInstalled = true
-				snapEpoch = partition.OwnershipEpoch(meta.OwnershipEpoch)
-				snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
-			}
-
-			coldFiles, err := pinnedColdFiles(p.partID, coldPin.SegmentIDs(), p.coldLog.ListSegments())
-			if err != nil {
-				return g.observeColdErr(err)
-			}
-			for _, cf := range coldFiles {
-				auxSegs[cf.FileName] = qGroupPinnedColdSeg{coldLog: p.coldLog, segID: cf.SegID}
-			}
-
-			kvName := fmt.Sprintf("part-%d-kv.bin", p.partID)
-			ckptName := fmt.Sprintf("part-%d-ckpt.bin", p.partID)
+			kvName := fmt.Sprintf("part-%d-kv.bin", cp.partID)
+			ckptName := fmt.Sprintf("part-%d-ckpt.bin", cp.partID)
 			if streamBuf == nil {
 				streamBuf = []byte{}
 			}
 			fileBlobs[kvName] = streamBuf
-			fileBlobs[ckptName] = ckptData
+			fileBlobs[ckptName] = cp.ckptData
 
 			manifest.Parts = append(manifest.Parts, qGroupSnapPartRecord{
-				PartID:        p.partID,
-				Meta:          meta,
-				Active:        meta.State == pebblepool.StateActive || meta.State == pebblepool.StateFrozen,
-				SnapInstalled: snapInstalled,
-				SnapEpoch:     snapEpoch,
-				SnapSeq:       snapSeq,
+				PartID:        cp.partID,
+				Meta:          cp.meta,
+				Active:        cp.meta.State == pebblepool.StateActive || cp.meta.State == pebblepool.StateFrozen,
+				SnapInstalled: cp.snapInstalled,
+				SnapEpoch:     cp.snapEpoch,
+				SnapSeq:       cp.snapSeq,
 				KVFileName:    kvName,
 				CkptFileName:  ckptName,
-				ColdFiles:     coldFiles,
+				ColdFiles:     cp.coldFiles,
 			})
-		}
-
-		var allEntries []pebblepool.PartitionEntry
-		var listErr error
-		if g.pebbleDB != nil {
-			allEntries, listErr = g.pebbleDB.ListAllPartitions(g.groupID)
-		} else if g.memDB != nil {
-			allEntries, listErr = g.memDB.ListAllPartitions(g.groupID)
-		}
-		if listErr != nil {
-			// without the tombstones, the follower can bring back a partition
-			// that was moved away.
-			g.rt.RecordReadError(listErr)
-			return listErr
-		}
-		for _, ent := range allEntries {
-			if ent.Meta.State == pebblepool.StateDeleted && ent.Meta.ReclaimedBelowEpoch > 0 {
-				manifest.Tombstones = append(manifest.Tombstones, kvGroupSnapTombstone{
-					PartID:              ent.PartitionID,
-					ReclaimedBelowEpoch: partition.OwnershipEpoch(ent.Meta.ReclaimedBelowEpoch),
-				})
-			}
 		}
 
 		manifestBlob := encodeQGroupManifest(manifest)
@@ -3283,32 +4251,10 @@ func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, [
 		}
 
 		g.snap.mu.Lock()
-		g.snap.nextPinID++
-		pinID = g.snap.nextPinID
-		if g.snap.pinsByID == nil {
-			g.snap.pinsByID = make(map[uint64]*qGroupPinnedSnap)
-		}
-		pinned := &qGroupPinnedSnap{
-			id:       pinID,
-			files:    fileBlobs,
-			auxSegs:  auxSegs,
-			coldPins: coldPins,
-			coldLogs: pinnedColdLogs,
-		}
-		g.snap.pinsByID[pinID] = pinned
-		keepPins = true
+		registeredPin.files = fileBlobs
+		keepRegisteredPin = true
+		keepResult = true
 		g.snap.mu.Unlock()
-
-		if pinnedLSN > actualSnapLSN {
-			pinLSN := pinnedLSN + 1
-			if pinnedLSN == math.MaxUint64 {
-				pinLSN = math.MaxUint64
-			}
-			walUnpin = g.rt.PinWAL(pinLSN)
-		} else {
-			walUnpin = preWalUnpin
-			keepPreWal = true
-		}
 
 		capturedID := pinID
 		pinUnpin = func() {
@@ -3323,7 +4269,7 @@ func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, [
 			ready := g.takeUnpinnedDeferredReclaimsLocked()
 			g.snap.mu.Unlock()
 			for _, item := range ready {
-				g.finalizeDeferredReclaimedColdLog(item.cl, item.partID)
+				g.finalizeDeferredReclaimedColdLog(item)
 			}
 		}
 		return nil
@@ -3683,7 +4629,7 @@ func (g *QueueGroup) removeInstallMarker() error {
 
 func (g *QueueGroup) prepareInstallStaging() {
 	g.snap.mu.Lock()
-	g.closeAuxInstallLocked()
+	orphanParts := g.closeAuxInstallLocked()
 	g.snap.installing = true
 	g.snap.incoming = make(map[string][]byte)
 	g.snap.finalized = make(map[string]bool)
@@ -3691,29 +4637,42 @@ func (g *QueueGroup) prepareInstallStaging() {
 	g.snap.auxStores = make(map[partition.PartitionID]*coldlog.Store)
 	g.snap.auxWriters = make(map[string]*qGroupAuxWriter)
 	g.snap.mu.Unlock()
+	for _, pid := range orphanParts {
+		if g.partition(pid) == nil {
+			_ = g.removePartColdLogDir(pid)
+		}
+	}
 }
 
 func (g *QueueGroup) clearInstallStaging() {
 	g.snap.mu.Lock()
-	g.closeAuxInstallLocked()
+	orphanParts := g.closeAuxInstallLocked()
 	g.snap.installing = false
 	g.snap.incoming = nil
 	g.snap.finalized = nil
 	g.snap.auxFinalized = nil
 	g.snap.mu.Unlock()
+	for _, pid := range orphanParts {
+		if g.partition(pid) == nil {
+			_ = g.removePartColdLogDir(pid)
+		}
+	}
 }
 
-func (g *QueueGroup) closeAuxInstallLocked() {
+func (g *QueueGroup) closeAuxInstallLocked() []partition.PartitionID {
 	for _, aw := range g.snap.auxWriters {
 		aw.mu.Lock()
 		_ = aw.w.Abort()
 		aw.mu.Unlock()
 	}
 	g.snap.auxWriters = nil
-	for _, st := range g.snap.auxStores {
+	var orphanParts []partition.PartitionID
+	for pid, st := range g.snap.auxStores {
 		_ = st.Close()
+		orphanParts = append(orphanParts, pid)
 	}
 	g.snap.auxStores = nil
+	return orphanParts
 }
 
 type openedQueueGroupSnapshot struct {
@@ -4073,6 +5032,16 @@ func (g *QueueGroup) removeMemGroupSnap() error {
 func readQueuePartCheckpointData(p *queueGroupPartition, ckptInfo queuev2.CheckpointInfo) ([]byte, error) {
 	if len(ckptInfo.Data) > 0 || p.partFS == nil {
 		return ckptInfo.Data, nil
+	}
+	names, err := p.partFS.List()
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(names, queuev2.DefaultCheckpointFile) {
+		if p.qv2 == nil || (p.qv2.CheckpointSeq() == 0 && p.qv2.AppliedSeq() == 0) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%w: missing checkpoint file", queuev2.ErrCorruptCheckpoint)
 	}
 	f, err := p.partFS.Open(queuev2.DefaultCheckpointFile)
 	if err != nil {

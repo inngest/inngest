@@ -756,7 +756,6 @@ func TestKVGroupContractCommitTrackingBlocksPrimaryWriteUntilCommitOrFence(t *te
 
 func TestKVGroupContractQuarantineMarkerAndEngineAheadOfWAL(t *testing.T) {
 	forEachKVBackend(t, func(t *testing.T, kind kvBackendKind) {
-		ctx := context.Background()
 		k1 := kvTestKey(t, kvstore.KindValue, "ns", "k1")
 
 		populateFlushedGroup := func(t *testing.T, clk *sim.SimClock, walFS *sim.SimFS, h *kvGroupConformHarness) {
@@ -794,8 +793,7 @@ func TestKVGroupContractQuarantineMarkerAndEngineAheadOfWAL(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, marked)
 
-			_, _, err = sh2.Table().Get(ctx, k1, nil)
-			require.ErrorIs(t, err, kvstore.ErrNotFound)
+			require.Nil(t, sh2.Table(), "Table() must return nil and not recreate default partition while NeedsCatchup")
 
 			closeKVGroupAndHarness(t, sh2, coord2, h)
 
@@ -834,8 +832,7 @@ func TestKVGroupContractQuarantineMarkerAndEngineAheadOfWAL(t *testing.T) {
 			marked, err := sh2.HasInstallMarker()
 			require.NoError(t, err)
 			require.True(t, marked)
-			_, _, err = sh2.Table().Get(ctx, k1, nil)
-			require.ErrorIs(t, err, kvstore.ErrNotFound)
+			require.Nil(t, sh2.Table(), "Table() must return nil and not recreate default partition while NeedsCatchup")
 		})
 
 		t.Run("crash_between_marker_and_quarantine_wipe", func(t *testing.T) {
@@ -891,8 +888,7 @@ func TestKVGroupContractQuarantineMarkerAndEngineAheadOfWAL(t *testing.T) {
 			marked, err := sh2.HasInstallMarker()
 			require.NoError(t, err)
 			require.True(t, marked)
-			_, _, err = sh2.Table().Get(ctx, k1, nil)
-			require.ErrorIs(t, err, kvstore.ErrNotFound)
+			require.Nil(t, sh2.Table(), "Table() must return nil and not recreate default partition while NeedsCatchup")
 		})
 
 		t.Run("leftover_install_marker_wipes_and_stays_latched", func(t *testing.T) {
@@ -917,8 +913,7 @@ func TestKVGroupContractQuarantineMarkerAndEngineAheadOfWAL(t *testing.T) {
 			require.True(t, sh2.NeedsCatchup())
 			require.True(t, sh2.IsFenced())
 			require.Equal(t, uint64(0), sh2.EngineAppliedLSN())
-			_, _, err := sh2.Table().Get(ctx, k1, nil)
-			require.ErrorIs(t, err, kvstore.ErrNotFound)
+			require.Nil(t, sh2.Table(), "Table() must return nil and not recreate default partition while NeedsCatchup")
 		})
 	})
 }
@@ -2756,7 +2751,6 @@ func TestKVGroupContractFollowerOverlayExactCostBackpressureNoDivergence(t *test
 	})
 }
 
-
 // =============================================================================
 // 27. Overlapping Pinned Snapshot Reads
 // =============================================================================
@@ -4220,8 +4214,7 @@ func TestKVGroupContractAbortSnapshotInstallAfterCommitInstallDoesNotMountUnveri
 		require.NoError(t, mErr)
 		require.True(t, marked)
 		require.Equal(t, uint64(0), follower.EngineAppliedLSN(), "aborted install must not mount unverified snapshot LSN")
-		_, _, err = follower.Table().Get(ctx, k1, nil)
-		require.ErrorIs(t, err, kvstore.ErrNotFound, "aborted install must not expose unverified snapshot keys")
+		require.Nil(t, follower.Table(), "aborted install must not expose or lazily recreate table while NeedsCatchup")
 
 		closeKVGroupAndHarness(t, follower, fCoord, hf)
 
@@ -4233,8 +4226,7 @@ func TestKVGroupContractAbortSnapshotInstallAfterCommitInstallDoesNotMountUnveri
 		defer closeKVGroupAndHarness(t, reopened, rCoord, hf)
 		require.True(t, reopened.NeedsCatchup())
 		require.Equal(t, uint64(0), reopened.EngineAppliedLSN())
-		_, _, err = reopened.Table().Get(ctx, k1, nil)
-		require.ErrorIs(t, err, kvstore.ErrNotFound)
+		require.Nil(t, reopened.Table(), "reopened group must not expose or lazily recreate table while NeedsCatchup")
 	})
 }
 

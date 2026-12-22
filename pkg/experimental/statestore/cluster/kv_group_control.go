@@ -432,19 +432,27 @@ func (g *KVGroup) InitPartition(ctx context.Context, partID partition.PartitionI
 	if !epoch.Valid() {
 		return partition.ErrInvalidOwnershipEpoch
 	}
+	if g.rt.NeedsCatchup() || g.rt.Installing() || g.rt.Wiping() {
+		return shard.ErrNeedsCatchup
+	}
 	migMu := g.migMuFor(partID)
 	migMu.Lock()
 	defer migMu.Unlock()
 
-	p, err := g.ensurePartition(ctx, partID, epoch, false, 0)
-	if err != nil {
+	var curSeq partition.PartitionSeq
+	if err := g.rt.WithEnginePinned(false, func(shard.Engine) error {
+		p, err := g.ensurePartition(ctx, partID, epoch, false, 0)
+		if err != nil {
+			return err
+		}
+		if p != nil && p.tbl != nil {
+			curSeq = p.tbl.LastPartitionSeq()
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	var curSeq partition.PartitionSeq
-	if p != nil && p.tbl != nil {
-		curSeq = p.tbl.LastPartitionSeq()
-	}
-	_, err = g.stageAndCommitControlOp(ctx, partID, epoch, curSeq, kvPartControlOp{
+	_, err := g.stageAndCommitControlOp(ctx, partID, epoch, curSeq, kvPartControlOp{
 		op:    kvPartOpInit,
 		epoch: epoch,
 	})

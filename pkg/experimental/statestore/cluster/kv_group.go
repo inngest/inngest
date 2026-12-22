@@ -844,6 +844,9 @@ func (g *KVGroup) AllPartitionTables() []*kvengine.Table {
 // PartitionID). If no partitions have been synced yet, it lazily opens the
 // group's default partition so single-partition unit tests continue to work.
 func (g *KVGroup) Table() *kvengine.Table {
+	if g.rt.NeedsCatchup() || g.rt.Installing() || g.rt.Wiping() {
+		return nil
+	}
 	parts := g.sortedPartitionsSnapshot()
 	for _, p := range parts {
 		p.mu.RLock()
@@ -853,15 +856,20 @@ func (g *KVGroup) Table() *kvengine.Table {
 			return p.tbl
 		}
 	}
-	defaultID := defaultKVPartitionIDForGroup(g.groupID)
-	if g.reclaimedBelowFor(defaultID) > 1 {
+	var tbl *kvengine.Table
+	_ = g.rt.WithEnginePinned(false, func(_ shard.Engine) error {
+		defaultID := defaultKVPartitionIDForGroup(g.groupID)
+		if g.reclaimedBelowFor(defaultID) > 1 {
+			return nil
+		}
+		p, err := g.ensurePartition(context.Background(), defaultID, 1, true, 1)
+		if err != nil || p == nil {
+			return nil
+		}
+		tbl = p.tbl
 		return nil
-	}
-	p, err := g.ensurePartition(context.Background(), defaultID, 1, true, 1)
-	if err != nil || p == nil {
-		return nil
-	}
-	return p.tbl
+	})
+	return tbl
 }
 
 // WithTable runs fn against the group's primary/default Table while pinning the
@@ -1017,7 +1025,20 @@ func (g *KVGroup) ActiveSweepPartitions(requireSweepableData bool) []*kvGroupPar
 // Step 6 write-fencing lifts immediately when CP commits OwnerActivated == true
 // (even if SyncPartitionsFromTable arrives before ActivatePartition!).
 func (g *KVGroup) SyncPartitionsFromTable(tbl *Table) error {
-	if tbl == nil || g.rt.Closed() || g.rt.Installing() || g.rt.Wiping() {
+	if tbl == nil {
+		return nil
+	}
+	err := g.rt.WithEnginePinned(false, func(_ shard.Engine) error {
+		return g.syncPartitionsFromTablePinned(tbl)
+	})
+	if errors.Is(err, shard.ErrClosed) || errors.Is(err, shard.ErrFenced) || errors.Is(err, shard.ErrNeedsCatchup) {
+		return nil
+	}
+	return err
+}
+
+func (g *KVGroup) syncPartitionsFromTablePinned(tbl *Table) error {
+	if tbl == nil || g.rt.Closed() || g.rt.Installing() || g.rt.Wiping() || g.rt.NeedsCatchup() {
 		return nil
 	}
 	rows := tbl.PartitionsForGroup(g.groupID)

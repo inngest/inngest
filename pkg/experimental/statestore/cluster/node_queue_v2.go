@@ -708,7 +708,7 @@ func (n *Node) mountQueueGroup(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 			_ = qg.Close()
 			return fmt.Errorf("cluster: sync queue group %d partitions: %w", sr.ShardID, err)
 		}
-	} else {
+	} else if !qg.NeedsCatchup() {
 		defaultID := defaultQueuePartitionIDForGroup(sr.ShardID)
 		initEpoch := partition.OwnershipEpoch(1)
 		if qg.reclaimedBelowFor(defaultID) <= initEpoch {
