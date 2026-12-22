@@ -134,13 +134,13 @@ var unsupportedDevServerMCPMethods = map[string]struct{}{
 	"GetSandbox":                 {},
 	"GetSandboxProcess":          {},
 	"GetSandboxProcessOutput":    {},
+	"ListComputeLogs":            {},
 	"ListExperiments":            {},
 	"ListInsightsEventSchemas":   {}, // no event-schema-catalog capability in OSS yet
 	"ListSandboxProcesses":       {},
 	"ListSandboxes":              {},
 	"ListWebhooks":               {},
 	"PatchEnv":                   {},
-	"QueryInsightsPrompt":        {}, // no NL->SQL capability in OSS yet
 	"ReadSandboxFile":            {},
 	"SendEvent":                  {},
 	"SignalSandboxProcess":       {},

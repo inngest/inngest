@@ -122,7 +122,7 @@ func openOutputSplitLake(t *testing.T) *sql.DB {
 func writeOutputSplitRun(t *testing.T, db *sql.DB) sv2.Metadata {
 	t.Helper()
 	ctx := context.Background()
-	l := NewListener(db, func(o *setupOpts) { o.batchInterval = 20 * time.Millisecond })
+	l := NewListener(db, WithBatchInterval(20 * time.Millisecond))
 	// Stop the batching workers (they run on context.Background()) before the
 	// db cleanup registered earlier closes the db.
 	t.Cleanup(func() {

@@ -44,6 +44,9 @@ func TestDeployApp(t *testing.T) {
 		wantConfig map[string]string
 		// rejected is an app whose CreateDeploy fails with machineSize.
 		rejected string
+		// refused is the 403 body of ListDeploys, which deploy calls before
+		// it builds anything.
+		refused string
 		// deploy is the GetDeploy response, with the deploy ID as {id}.
 		deploy string
 		// syncing makes the first GetDeploy of each deploy report a ready
@@ -164,6 +167,13 @@ dockerfile = "./cmd/all-in-one/Dockerfile"`,
 			output: []string{"Summary:\n  worker: deploy d1 is ready\n  web: deploy d2 is ready\n"},
 		},
 		{
+			name:    "unverified account builds nothing",
+			toml:    "[apps.inngest]\nserve = {}",
+			refused: unverified,
+			err: `this account needs a one-time check before its first deploy: Inngest verifies a US mobile number and a US credit or debit card to prevent abuse.  It takes about a minute, and verifying doesn't charge your card.
+Verify at https://app.inngest.com/verify?account_id=a1&source=cli, then run inngest deploy again`,
+		},
+		{
 			name: "unknown app after a known app",
 			toml: twoApps,
 			args: []string{"web", "wrker"},
@@ -215,6 +225,14 @@ dockerfile = "./cmd/all-in-one/Dockerfile"`,
 				calls = append(calls, call)
 			}
 			mux := http.NewServeMux()
+			mux.HandleFunc("GET /v2/deploys", func(w http.ResponseWriter, r *http.Request) {
+				if tc.refused != "" {
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(tc.refused))
+					return
+				}
+				_, _ = w.Write([]byte(`{"data":[]}`))
+			})
 			mux.HandleFunc("POST /v2/deploys/{name}", func(w http.ResponseWriter, r *http.Request) {
 				name := r.PathValue("name")
 				record("create " + name)
@@ -316,6 +334,104 @@ dockerfile = "./cmd/all-in-one/Dockerfile"`,
 			}
 			if !strings.Contains(tc.toml, "serve") {
 				require.NotContains(t, stdout.String(), "sync")
+			}
+		})
+	}
+}
+
+// unverified is the API's answer to an account that has not been verified.
+const unverified = `{"errors":[{"code":"verification_required","message":"This account must be verified before it can use compute or sandboxes. Verify at https://app.inngest.com/verify?account_id=a1"}]}`
+
+// TestCheckAccess checks what deploy does before it builds, for an account
+// that the API lets deploy, refuses, or wants verified.
+func TestCheckAccess(t *testing.T) {
+	const (
+		ok        = `{"data":[]}`
+		suspended = `{"errors":[{"code":"compute_suspended","message":"Compute is suspended for this account. Contact hello@inngest.com."}]}`
+		link      = "https://app.inngest.com/verify?account_id=a1&source=cli"
+	)
+	for _, tc := range []struct {
+		name string
+		wait bool
+		// answers are the ListDeploys bodies in order; the last repeats.
+		answers []string
+		// wantOpened is the link opened in the browser.
+		wantOpened string
+		wantCalls  int
+		err        string
+		output     []string
+	}{
+		{name: "verified", answers: []string{ok}, wantCalls: 1},
+		{
+			name:      "suspended",
+			wait:      true,
+			answers:   []string{suspended},
+			wantCalls: 1,
+			err:       "Compute is suspended for this account. Contact hello@inngest.com.",
+		},
+		{
+			name:      "unverified without a terminal",
+			answers:   []string{unverified},
+			wantCalls: 1,
+			err:       "this account needs a one-time check before its first deploy: Inngest verifies a US mobile number and a US credit or debit card to prevent abuse.  It takes about a minute, and verifying doesn't charge your card.\nVerify at " + link + ", then run inngest deploy again",
+		},
+		{
+			name:       "verified in the browser",
+			wait:       true,
+			answers:    []string{unverified, unverified, ok},
+			wantOpened: link,
+			wantCalls:  3,
+			output: []string{
+				"This account needs a one-time check before its first deploy.\nTo prevent abuse, Inngest verifies a US mobile number and a US credit or debit card.\nIt takes about a minute, and verifying doesn't charge your card.\n\nOpening " + link + "\n",
+				"The account is verified.  Continuing the deploy.",
+			},
+		},
+		{
+			name:       "suspended while waiting",
+			wait:       true,
+			answers:    []string{unverified, suspended},
+			wantOpened: link,
+			wantCalls:  2,
+			err:        "Compute is suspended for this account. Contact hello@inngest.com.",
+		},
+		{
+			name:      "message without a link",
+			wait:      true,
+			answers:   []string{`{"errors":[{"code":"verification_required","message":"This account must be verified."}]}`},
+			wantCalls: 1,
+			err:       "This account must be verified.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, "GET /v2/deploys", r.Method+" "+r.URL.Path)
+				answer := tc.answers[min(calls, len(tc.answers)-1)]
+				calls++
+				if answer != ok {
+					w.WriteHeader(http.StatusForbidden)
+				}
+				_, _ = w.Write([]byte(answer))
+			}))
+			defer srv.Close()
+			login(t, srv.URL)
+			var opened string
+			openBrowser = func(url string) error { opened = url; return nil }
+			t.Cleanup(func() { openBrowser = cliauth.OpenBrowser })
+
+			api, err := newClient(context.Background(), nil)
+			require.NoError(t, err)
+			var stdout bytes.Buffer
+			err = checkAccess(context.Background(), &stdout, api, tc.wait)
+			if tc.err != "" {
+				require.EqualError(t, err, tc.err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantCalls, calls)
+			require.Equal(t, tc.wantOpened, opened)
+			for _, line := range tc.output {
+				require.Contains(t, stdout.String(), line)
 			}
 		})
 	}

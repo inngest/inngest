@@ -54,6 +54,7 @@ const (
 	V2_GetDeploy_FullMethodName                  = "/api.v2.V2/GetDeploy"
 	V2_ListDeploys_FullMethodName                = "/api.v2.V2/ListDeploys"
 	V2_CancelDeploy_FullMethodName               = "/api.v2.V2/CancelDeploy"
+	V2_ListComputeLogs_FullMethodName            = "/api.v2.V2/ListComputeLogs"
 	V2_CreateSandbox_FullMethodName              = "/api.v2.V2/CreateSandbox"
 	V2_ListSandboxes_FullMethodName              = "/api.v2.V2/ListSandboxes"
 	V2_GetSandbox_FullMethodName                 = "/api.v2.V2/GetSandbox"
@@ -95,7 +96,6 @@ const (
 	V2_InvokeFunction_FullMethodName             = "/api.v2.V2/InvokeFunction"
 	V2_ListInsightsTables_FullMethodName         = "/api.v2.V2/ListInsightsTables"
 	V2_ListInsightsEventSchemas_FullMethodName   = "/api.v2.V2/ListInsightsEventSchemas"
-	V2_QueryInsightsPrompt_FullMethodName        = "/api.v2.V2/QueryInsightsPrompt"
 	V2_QueryInsights_FullMethodName              = "/api.v2.V2/QueryInsights"
 	V2_ListExperiments_FullMethodName            = "/api.v2.V2/ListExperiments"
 	V2_GetExperiment_FullMethodName              = "/api.v2.V2/GetExperiment"
@@ -148,6 +148,7 @@ type V2Client interface {
 	GetDeploy(ctx context.Context, in *GetDeployRequest, opts ...grpc.CallOption) (*DeployResponse, error)
 	ListDeploys(ctx context.Context, in *ListDeploysRequest, opts ...grpc.CallOption) (*ListDeploysResponse, error)
 	CancelDeploy(ctx context.Context, in *CancelDeployRequest, opts ...grpc.CallOption) (*DeployResponse, error)
+	ListComputeLogs(ctx context.Context, in *ListComputeLogsRequest, opts ...grpc.CallOption) (*ListComputeLogsResponse, error)
 	CreateSandbox(ctx context.Context, in *CreateSandboxRequest, opts ...grpc.CallOption) (*CreateSandboxResponse, error)
 	ListSandboxes(ctx context.Context, in *ListSandboxesRequest, opts ...grpc.CallOption) (*ListSandboxesResponse, error)
 	GetSandbox(ctx context.Context, in *GetSandboxRequest, opts ...grpc.CallOption) (*GetSandboxResponse, error)
@@ -189,7 +190,6 @@ type V2Client interface {
 	InvokeFunction(ctx context.Context, in *InvokeFunctionRequest, opts ...grpc.CallOption) (*InvokeFunctionResponse, error)
 	ListInsightsTables(ctx context.Context, in *ListInsightsTablesRequest, opts ...grpc.CallOption) (*ListInsightsTablesResponse, error)
 	ListInsightsEventSchemas(ctx context.Context, in *ListInsightsEventSchemasRequest, opts ...grpc.CallOption) (*ListInsightsEventSchemasResponse, error)
-	QueryInsightsPrompt(ctx context.Context, in *QueryInsightsPromptRequest, opts ...grpc.CallOption) (*QueryInsightsPromptResponse, error)
 	QueryInsights(ctx context.Context, in *QueryInsightsRequest, opts ...grpc.CallOption) (*QueryInsightsResponse, error)
 	ListExperiments(ctx context.Context, in *ListExperimentsRequest, opts ...grpc.CallOption) (*ListExperimentsResponse, error)
 	GetExperiment(ctx context.Context, in *GetExperimentRequest, opts ...grpc.CallOption) (*GetExperimentResponse, error)
@@ -543,6 +543,16 @@ func (c *v2Client) CancelDeploy(ctx context.Context, in *CancelDeployRequest, op
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(DeployResponse)
 	err := c.cc.Invoke(ctx, V2_CancelDeploy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *v2Client) ListComputeLogs(ctx context.Context, in *ListComputeLogsRequest, opts ...grpc.CallOption) (*ListComputeLogsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListComputeLogsResponse)
+	err := c.cc.Invoke(ctx, V2_ListComputeLogs_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -986,16 +996,6 @@ func (c *v2Client) ListInsightsEventSchemas(ctx context.Context, in *ListInsight
 	return out, nil
 }
 
-func (c *v2Client) QueryInsightsPrompt(ctx context.Context, in *QueryInsightsPromptRequest, opts ...grpc.CallOption) (*QueryInsightsPromptResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(QueryInsightsPromptResponse)
-	err := c.cc.Invoke(ctx, V2_QueryInsightsPrompt_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *v2Client) QueryInsights(ctx context.Context, in *QueryInsightsRequest, opts ...grpc.CallOption) (*QueryInsightsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(QueryInsightsResponse)
@@ -1127,6 +1127,7 @@ type V2Server interface {
 	GetDeploy(context.Context, *GetDeployRequest) (*DeployResponse, error)
 	ListDeploys(context.Context, *ListDeploysRequest) (*ListDeploysResponse, error)
 	CancelDeploy(context.Context, *CancelDeployRequest) (*DeployResponse, error)
+	ListComputeLogs(context.Context, *ListComputeLogsRequest) (*ListComputeLogsResponse, error)
 	CreateSandbox(context.Context, *CreateSandboxRequest) (*CreateSandboxResponse, error)
 	ListSandboxes(context.Context, *ListSandboxesRequest) (*ListSandboxesResponse, error)
 	GetSandbox(context.Context, *GetSandboxRequest) (*GetSandboxResponse, error)
@@ -1168,7 +1169,6 @@ type V2Server interface {
 	InvokeFunction(context.Context, *InvokeFunctionRequest) (*InvokeFunctionResponse, error)
 	ListInsightsTables(context.Context, *ListInsightsTablesRequest) (*ListInsightsTablesResponse, error)
 	ListInsightsEventSchemas(context.Context, *ListInsightsEventSchemasRequest) (*ListInsightsEventSchemasResponse, error)
-	QueryInsightsPrompt(context.Context, *QueryInsightsPromptRequest) (*QueryInsightsPromptResponse, error)
 	QueryInsights(context.Context, *QueryInsightsRequest) (*QueryInsightsResponse, error)
 	ListExperiments(context.Context, *ListExperimentsRequest) (*ListExperimentsResponse, error)
 	GetExperiment(context.Context, *GetExperimentRequest) (*GetExperimentResponse, error)
@@ -1289,6 +1289,9 @@ func (UnimplementedV2Server) ListDeploys(context.Context, *ListDeploysRequest) (
 }
 func (UnimplementedV2Server) CancelDeploy(context.Context, *CancelDeployRequest) (*DeployResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CancelDeploy not implemented")
+}
+func (UnimplementedV2Server) ListComputeLogs(context.Context, *ListComputeLogsRequest) (*ListComputeLogsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListComputeLogs not implemented")
 }
 func (UnimplementedV2Server) CreateSandbox(context.Context, *CreateSandboxRequest) (*CreateSandboxResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateSandbox not implemented")
@@ -1412,9 +1415,6 @@ func (UnimplementedV2Server) ListInsightsTables(context.Context, *ListInsightsTa
 }
 func (UnimplementedV2Server) ListInsightsEventSchemas(context.Context, *ListInsightsEventSchemasRequest) (*ListInsightsEventSchemasResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListInsightsEventSchemas not implemented")
-}
-func (UnimplementedV2Server) QueryInsightsPrompt(context.Context, *QueryInsightsPromptRequest) (*QueryInsightsPromptResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method QueryInsightsPrompt not implemented")
 }
 func (UnimplementedV2Server) QueryInsights(context.Context, *QueryInsightsRequest) (*QueryInsightsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method QueryInsights not implemented")
@@ -2072,6 +2072,24 @@ func _V2_CancelDeploy_Handler(srv interface{}, ctx context.Context, dec func(int
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(V2Server).CancelDeploy(ctx, req.(*CancelDeployRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _V2_ListComputeLogs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListComputeLogsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(V2Server).ListComputeLogs(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: V2_ListComputeLogs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(V2Server).ListComputeLogs(ctx, req.(*ListComputeLogsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2793,24 +2811,6 @@ func _V2_ListInsightsEventSchemas_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
-func _V2_QueryInsightsPrompt_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(QueryInsightsPromptRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(V2Server).QueryInsightsPrompt(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: V2_QueryInsightsPrompt_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(V2Server).QueryInsightsPrompt(ctx, req.(*QueryInsightsPromptRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _V2_QueryInsights_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(QueryInsightsRequest)
 	if err := dec(in); err != nil {
@@ -3117,6 +3117,10 @@ var V2_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _V2_CancelDeploy_Handler,
 		},
 		{
+			MethodName: "ListComputeLogs",
+			Handler:    _V2_ListComputeLogs_Handler,
+		},
+		{
 			MethodName: "CreateSandbox",
 			Handler:    _V2_CreateSandbox_Handler,
 		},
@@ -3267,10 +3271,6 @@ var V2_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListInsightsEventSchemas",
 			Handler:    _V2_ListInsightsEventSchemas_Handler,
-		},
-		{
-			MethodName: "QueryInsightsPrompt",
-			Handler:    _V2_QueryInsightsPrompt_Handler,
 		},
 		{
 			MethodName: "QueryInsights",

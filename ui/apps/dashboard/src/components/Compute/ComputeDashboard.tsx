@@ -9,11 +9,21 @@ import { Modal } from '@inngest/components/Modal';
 import { RiAddLine } from '@remixicon/react';
 import { ComputeSetupInstructions } from '../Apps/ComputeSetupInstructions';
 import { Overview } from './Overview';
+import { computeTabs } from './computeTabs';
+import type { Environment } from '@/utils/environments';
 import { Deployments, DeploymentDetail } from './Deployments';
 import { LogExplorer } from './LogExplorer';
 import type { Deployment } from './fixtures';
 
-export function ComputeDashboard({ logSource }: { logSource: LogSource }) {
+export function ComputeDashboard({
+  logSource,
+  environment,
+}: {
+  logSource: LogSource;
+  // environment adds the Compute page tabs and the setup note for a
+  // non-production environment; the sample demo has none.
+  environment?: Pick<Environment, 'name' | 'slug'>;
+}) {
   const [deploymentApp, setDeploymentApp] = useState('All apps');
   const [tab, setTab] = useState('Overview');
   const [detail, setDetail] = useState<Deployment>();
@@ -54,6 +64,7 @@ export function ComputeDashboard({ logSource }: { logSource: LogSource }) {
       <Header
         showDivider={!!detail}
         breadcrumb={[{ text: 'Compute' }]}
+        tabs={environment && computeTabs(environment.slug)}
         infoIcon={
           logSource === 'sample' ? (
             <span className="text-muted text-xs">Sample data</span>
@@ -72,7 +83,10 @@ export function ComputeDashboard({ logSource }: { logSource: LogSource }) {
       <Modal isOpen={setup} onClose={setSetup}>
         <Modal.Header>Inngest Compute</Modal.Header>
         <Modal.Body>
-          <ComputeSetupInstructions track={() => undefined} />
+          <ComputeSetupInstructions
+            track={() => undefined}
+            environment={environment}
+          />
         </Modal.Body>
         <Modal.Footer className="flex justify-end">
           <Button

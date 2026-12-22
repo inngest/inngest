@@ -75,6 +75,7 @@ func TestMCPToolsMatchGeneratedContractWithCompatibilityTools(t *testing.T) {
 	require.NotContains(t, names, "archive_function")
 	require.NotContains(t, names, "unarchive_function")
 	require.NotContains(t, names, "delete_app")
+	require.NotContains(t, names, "list_compute_logs")
 	for method := range unsupportedDevServerMCPMethods {
 		// The dev server keeps its older send_event tool for eventIdSeed support.
 		if method == "SendEvent" {

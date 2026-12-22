@@ -13,6 +13,7 @@ import {
   SendVerificationCodeDocument,
 } from './operations';
 import type { Summary, TransientVerification } from './adapter';
+import type { VerificationStep } from './useVerificationTracking';
 
 type Command =
   | { kind: 'email' }
@@ -26,7 +27,10 @@ type Payload = {
   cardClientSecret: string | null;
 };
 
-export function useComputeVerification(targetAccountID: string) {
+export function useComputeVerification(
+  targetAccountID: string,
+  onStep?: (step: VerificationStep, details?: Record<string, string>) => void,
+) {
   const client = useClient();
   const [account, setAccount] = useState<ComputeVerificationQuery['account']>();
   const [loading, setLoading] = useState(true);
@@ -38,6 +42,18 @@ export function useComputeVerification(targetAccountID: string) {
   const epoch = useRef(0);
   const busy = useRef(false);
   const emailAttempted = useRef(false);
+  const opened = useRef(false);
+  const step = useRef(onStep);
+  step.current = onStep;
+  // the last status this page saw.  verified is recorded on the change from
+  // REQUIRED, whether a write or a later read saw it, so an account that was
+  // verified when the page opened isn't counted.
+  const status = useRef<string>();
+  const observe = (next: string) => {
+    if (status.current === 'REQUIRED' && next === 'VERIFIED')
+      step.current?.('verified');
+    status.current = next;
+  };
 
   const load = useCallback(async () => {
     const version = epoch.current;
@@ -56,6 +72,13 @@ export function useComputeVerification(targetAccountID: string) {
         throw new Error('Verification unavailable');
       accountRef.current = result.data.account;
       ready.current = true;
+      if (!opened.current) {
+        opened.current = true;
+        step.current?.('opened', {
+          verification_status: result.data.account.computeVerification.status,
+        });
+      }
+      observe(result.data.account.computeVerification.status);
       setAccount(result.data.account);
       setReadError(false);
       return result.data.account;
@@ -163,7 +186,22 @@ export function useComputeVerification(targetAccountID: string) {
       if (response.error || !response.payload)
         throw new Error('Verification request failed');
       const payload = response.payload;
+      const passed = (kind: string) =>
+        payload.verification?.checks.some(
+          (check) => check.kind === kind && check.passed,
+        );
+      if (command.kind === 'send' && !payload.error)
+        step.current?.('code_sent');
+      if (command.kind === 'code' && passed('PHONE'))
+        step.current?.('phone_verified');
+      if (command.kind === 'card')
+        step.current?.('card_submitted', {
+          result:
+            payload.error ??
+            (payload.cardClientSecret ? '3D_SECURE' : 'ACCEPTED'),
+        });
       if (payload.verification) {
+        observe(payload.verification.status);
         accountRef.current = {
           ...selected,
           computeVerification: payload.verification,

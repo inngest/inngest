@@ -114,6 +114,17 @@ describe('supplied verification state', () => {
       ).not.toBeNull();
     },
   );
+  it.each(['happy', 'saved'] as const)(
+    'offers people outside the US a way to ask for access in the %s scenario',
+    (id) => {
+      setup(scenarioState(id));
+      expect(
+        screen
+          .getByRole('link', { name: 'Email us to request access' })
+          .getAttribute('href'),
+      ).toMatch(/^mailto:hello@inngest\.com\?/);
+    },
+  );
   it('shows the admin-required explanation without a status breakdown or active forms', () => {
     setup(scenarioState('admin'));
     expect(screen.getByRole('heading').textContent).toBe(
@@ -341,7 +352,7 @@ describe('card, email, and completion', () => {
   it.each([
     ['complete-cli', null],
     ['complete-dashboard', 'Back to dashboard'],
-    ['complete-api', null],
+    ['complete-api', 'Go to dashboard'],
   ] as const)('uses entry-specific completion for %s', (scenario, label) => {
     const { actions } = setup(scenarioState(scenario));
     if (label) {
@@ -349,11 +360,7 @@ describe('card, email, and completion', () => {
       expect(actions.onReturn).toHaveBeenCalledOnce();
     } else {
       expect(
-        screen.getByText(
-          scenario === 'complete-cli'
-            ? 'Return to your terminal to continue your deploy.'
-            : 'You can now use Compute and Sandboxes. Retry your original request.',
-        ),
+        screen.getByText('Return to your terminal to continue your deploy.'),
       ).toBeTruthy();
       expect(screen.queryByRole('button')).toBeNull();
       expect(actions.onReturn).not.toHaveBeenCalled();

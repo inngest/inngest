@@ -1,4 +1,4 @@
-package tracing
+package listener
 
 import (
 	"context"
@@ -23,23 +23,47 @@ type BatchingSink struct {
 	ins      tracingv3.Inserter
 	batchers []interface{ stop() }
 	wg       sync.WaitGroup
+
+	closeOnce sync.Once
+	closeDone chan struct{}
+	closeErr  error
 }
 
 // NewBatchingSink returns a BatchingSink flushing through ins, with its
 // batcher goroutines already running. They run until Close.
+//
+// If ins implements tracingv3.FlushErrorClassifier (and no explicit
+// WithErrorClassifier option was passed), the batchers automatically use it to
+// classify retryable and terminal-disabled flush failures.
 func NewBatchingSink(ins tracingv3.Inserter, opts ...Option) *BatchingSink {
 	o := defaultSetupOpts()
 	for _, apply := range opts {
-		apply(&o)
+		if apply != nil {
+			apply(&o)
+		}
+	}
+	classifier := o.classifier
+	if classifier == nil {
+		if c, ok := ins.(tracingv3.FlushErrorClassifier); ok {
+			classifier = c
+		}
 	}
 
 	s := newBatchingSinkChannels(o.spansCap, o.eventsCap, o.metadataCap)
 	s.ins = ins
 
-	// One shared disabledState across every batcher, so the driver's
-	// terminal duckdb.ErrDisabled state stops the whole dual-write path and
-	// is logged once rather than once per entity.
-	bopts := batcherOpts{maxSize: o.batchMaxSize, flushInterval: o.batchInterval, disabled: &disabledState{}}
+	// One shared disabledState across every batcher, so a backend's terminal
+	// disabled state stops the whole dual-write path and is logged once rather
+	// than once per entity.
+	bopts := batcherOpts{
+		maxSize:        o.batchMaxSize,
+		flushInterval:  o.batchInterval,
+		disabled:       &disabledState{backend: o.backendName},
+		classifier:     classifier,
+		maxAttempts:    o.maxAttempts,
+		retryBaseDelay: o.retryBaseDelay,
+		retryMaxDelay:  o.retryMaxDelay,
+	}
 	startBatcher(s, newBatcher("run_trace_spans", s.spans, ins.InsertSpans, bopts))
 	startBatcher(s, newBatcher("events", s.events, ins.InsertEvents, bopts))
 	startBatcher(s, newBatcher("run_metadata", s.metadata, ins.InsertRunMetadata, bopts))
@@ -50,9 +74,10 @@ func NewBatchingSink(ins tracingv3.Inserter, opts ...Option) *BatchingSink {
 // batchers, so tests can observe buffering and drops directly.
 func newBatchingSinkChannels(spansCap, eventsCap, metadataCap int) *BatchingSink {
 	return &BatchingSink{
-		spans:    make(chan tracingv3.Span, spansCap),
-		events:   make(chan tracingv3.Event, eventsCap),
-		metadata: make(chan tracingv3.RunMetadata, metadataCap),
+		spans:     make(chan tracingv3.Span, spansCap),
+		events:    make(chan tracingv3.Event, eventsCap),
+		metadata:  make(chan tracingv3.RunMetadata, metadataCap),
+		closeDone: make(chan struct{}),
 	}
 }
 
@@ -100,29 +125,49 @@ func (s *BatchingSink) Dropped() (spans, events, metadata int64) {
 // Close stops every batcher, waits (bounded by ctx) for them to drain and
 // flush, then closes the Inserter if it implements interface{ Close() error }.
 //
+// Safe to call repeatedly or concurrently: shutdown runs once, and every caller
+// receives the same result (or ctx.Err() if a concurrent caller's context
+// expires before shutdown finishes).
+//
 // If ctx expires before every batcher has drained, Close does not wait
-// forever: it closes the Inserter anyway (for DuckDBInserter, the db, which
-// kills any subprocess a batcher is still blocked on and unblocks it), so a
-// wedged batcher self-resolves within roughly db.Close()'s own teardown bound
+// forever: it closes the Inserter anyway so a wedged backend call is unblocked
 // rather than leaking permanently.
 func (s *BatchingSink) Close(ctx context.Context) error {
-	for _, b := range s.batchers {
-		b.stop()
-	}
+	s.closeOnce.Do(func() {
+		defer close(s.closeDone)
 
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
+		for _, b := range s.batchers {
+			b.stop()
+		}
+
+		done := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+
+		if c, ok := s.ins.(interface{ Close() error }); ok {
+			s.closeErr = c.Close()
+		}
+	})
+
+	// Prefer closeErr if shutdown already finished, even if ctx also expired
+	// during the drain (Go's multi-case select would otherwise pick randomly).
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	default:
+	}
 
 	select {
-	case <-done:
+	case <-s.closeDone:
+		return s.closeErr
 	case <-ctx.Done():
+		return ctx.Err()
 	}
-
-	if c, ok := s.ins.(interface{ Close() error }); ok {
-		return c.Close()
-	}
-	return nil
 }
