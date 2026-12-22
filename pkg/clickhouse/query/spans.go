@@ -47,9 +47,25 @@ func (m *Manager) GetSpansByRunID(ctx context.Context, runID ulid.ULID) (*cqrs.O
 	where = append(where, "account_id = ?", "env_id = ?", "run_id = ?")
 	args = append(args, accountID.String(), envID.String(), runID.String())
 
-	spanQuery := fmt.Sprintf(
-		"SELECT %s FROM run_trace_spans WHERE %s ORDER BY start_time ASC",
-		spanSelectCols, strings.Join(where, " AND "),
+	const outerSpanSelectCols = `span_id, trace_id, parent_span_id, start_time, end_time, name,
+	attributes, run_id, app_id, function_id, has_io`
+
+	// Deduplicate per span_id in SQL using the same canonical precedence as
+	// GetSpanOutput (end_time DESC, ingested_at DESC) before ordering by
+	// start_time ASC for tree construction, so duplicate revisions on equal
+	// start_time are deterministic and obsolete parent_span_id values cannot
+	// leak into parentOf.
+	spanQuery := fmt.Sprintf(`
+SELECT %s
+FROM (
+  SELECT %s, ingested_at
+  FROM run_trace_spans
+  WHERE %s
+  ORDER BY end_time DESC, ingested_at DESC
+  LIMIT 1 BY span_id
+)
+ORDER BY start_time ASC, span_id ASC`,
+		outerSpanSelectCols, spanSelectCols, strings.Join(where, " AND "),
 	)
 	rows, err := m.conn.Query(ctx, spanQuery, args...)
 	if err != nil {
@@ -66,9 +82,7 @@ func (m *Manager) GetSpansByRunID(ctx context.Context, runID ulid.ULID) (*cqrs.O
 		if err != nil {
 			return nil, fmt.Errorf("chquery: scanning span row: %w", err)
 		}
-		if _, seen := byID[span.SpanID]; !seen {
-			order = append(order, span.SpanID)
-		}
+		order = append(order, span.SpanID)
 		byID[span.SpanID] = span
 		if parentSpanID != "" {
 			parentOf[span.SpanID] = parentSpanID

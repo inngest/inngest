@@ -20,19 +20,19 @@ import (
 const (
 	closedRunSelectCols = `account_id, env_id, app_id, function_id, run_id,
 	queued_at, started_at, ended_at, status,
-	output AS output_json,
-	error AS error_json,
+	output,
+	error,
 	event_ids, is_deferred, defer_parent_fn_slug, trace_id, app_name, function_slug`
 
 	openRunSelectCols = `account_id, env_id, app_id, function_id, run_id,
 	queued_at, started_at, ended_at, status,
-	CAST(NULL, 'Nullable(String)') AS output_json,
-	CAST(NULL, 'Nullable(String)') AS error_json,
+	CAST(NULL, 'Nullable(String)') AS output,
+	CAST(NULL, 'Nullable(String)') AS error,
 	event_ids, is_deferred, defer_parent_fn_slug, trace_id, app_name, function_slug`
 
 	outerRunSelectCols = `account_id, env_id, app_id, function_id, run_id,
 	queued_at, started_at, ended_at, status,
-	output_json, error_json,
+	output, error,
 	event_ids, is_deferred, defer_parent_fn_slug, trace_id, app_name, function_slug`
 )
 
@@ -390,15 +390,21 @@ func (m *Manager) GetTraceRunsByTriggerID(ctx context.Context, triggerID ulid.UL
 	query := fmt.Sprintf(`
 SELECT %s
 FROM (
-  SELECT %s, toUInt8(1) AS _closed
-  FROM runs
-  WHERE %s
-  UNION ALL
-  SELECT %s, toUInt8(0) AS _closed
-  FROM open_runs FINAL
-  WHERE %s
+  SELECT %s
+  FROM (
+    SELECT %s, toUInt8(0) AS _src, ingested_at AS _ingested_at
+    FROM runs
+    WHERE %s
+    UNION ALL
+    SELECT %s, toUInt8(1) AS _src, ingested_at AS _ingested_at
+    FROM open_runs FINAL
+    WHERE %s
+  )
+  ORDER BY _src ASC, isNull(ended_at) ASC, _ingested_at DESC
+  LIMIT 1 BY run_id
 )
-ORDER BY queued_at ASC, run_id ASC, _closed DESC`,
+ORDER BY queued_at ASC, run_id ASC`,
+		outerRunSelectCols,
 		outerRunSelectCols,
 		closedRunSelectCols, strings.Join(closedWhere, " AND "),
 		openRunSelectCols, strings.Join(openWhere, " AND "),
@@ -430,8 +436,9 @@ ORDER BY queued_at ASC, run_id ASC, _closed DESC`,
 	return out, nil
 }
 
-// runsQuery holds the compiled WHERE fragments for `runs` and `open_runs FINAL`
-// plus the post-dedup status filter and optional Go CEL matcher.
+// runsQuery holds the compiled immutable WHERE fragments for `runs` and
+// `open_runs FINAL` plus the post-dedup mutable predicates (status, CEL event
+// and output pushdowns) and optional Go CEL matcher.
 type runsQuery struct {
 	closedWhere     string
 	closedArgs      []any
@@ -439,6 +446,10 @@ type runsQuery struct {
 	openArgs        []any
 	statusWhere     string
 	statusArgs      []any
+	eventFrag       string
+	eventArgs       []any
+	outputFrag      string
+	outputArgs      []any
 	includeOpenRuns bool
 	matcher         *runCELMatcher
 	noMatch         bool
@@ -447,6 +458,11 @@ type runsQuery struct {
 // buildRunsQuery compiles filter + filter.CEL into ClickHouse SQL predicates
 // for closed `runs` and (when applicable) `open_runs FINAL`, plus the exact Go
 // CEL matcher.
+//
+// Mutable predicates (status, event inputs, output/error CEL pushdowns) are
+// kept separate and applied AFTER `LIMIT 1 BY run_id` so a stale revision
+// matching an older output or status can never be resurrected when a newer
+// revision exists.
 //
 // Open runs never carry output/error (open_runs has no error column and
 // open_runs_mv never populates output), and runCELMatcher rejects any run with
@@ -491,30 +507,12 @@ func buildRunsQuery(ctx context.Context, filter cqrs.GetTraceRunFilter) (runsQue
 
 	closedWhere := baseWhere
 	closedArgs := append([]any{}, baseArgs...)
-	if !includeOpen && statusWhere != "" {
-		closedWhere += " AND " + statusWhere
-		closedArgs = append(closedArgs, statusArgs...)
-		statusWhere = ""
-		statusArgs = nil
-	}
-	if eventFrag != "" {
-		closedWhere += " AND (" + eventFrag + ")"
-		closedArgs = append(closedArgs, eventArgs...)
-	}
-	if outputFrag != "" {
-		closedWhere += " AND (" + outputFrag + ")"
-		closedArgs = append(closedArgs, outputArgs...)
-	}
 
 	var openWhere string
 	var openArgs []any
 	if includeOpen {
 		openWhere = baseWhere + " AND ended_at IS NULL"
 		openArgs = append([]any{}, baseArgs...)
-		if eventFrag != "" {
-			openWhere += " AND (" + eventFrag + ")"
-			openArgs = append(openArgs, eventArgs...)
-		}
 	}
 
 	return runsQuery{
@@ -524,6 +522,10 @@ func buildRunsQuery(ctx context.Context, filter cqrs.GetTraceRunFilter) (runsQue
 		openArgs:        openArgs,
 		statusWhere:     statusWhere,
 		statusArgs:      statusArgs,
+		eventFrag:       eventFrag,
+		eventArgs:       eventArgs,
+		outputFrag:      outputFrag,
+		outputArgs:      outputArgs,
 		includeOpenRuns: includeOpen,
 		matcher:         matcher,
 	}, nil
@@ -635,13 +637,18 @@ func (m *Manager) getTraceRunsBatch(
 	out *[]*cqrs.TraceRun,
 ) (uint, *cqrs.TraceRun, error) {
 	needInputs := rq.matcher != nil && len(rq.matcher.eventEvals) > 0
+	needDedupInputs := needInputs || rq.eventFrag != "" || rq.outputFrag != ""
 
 	closedCols := closedRunSelectCols
 	openCols := openRunSelectCols
+	dedupCols := outerRunSelectCols
 	outerCols := outerRunSelectCols
-	if needInputs {
+	if needDedupInputs {
 		closedCols += ", inputs"
 		openCols += ", inputs"
+		dedupCols += ", inputs"
+	}
+	if needInputs {
 		outerCols += ", inputs"
 	}
 
@@ -678,7 +685,7 @@ func (m *Manager) getTraceRunsBatch(
   )
   ORDER BY _src ASC, isNull(ended_at) ASC, _ingested_at DESC
   LIMIT 1 BY run_id`,
-			outerCols,
+			dedupCols,
 			closedCols, closedWhere,
 			openCols, openWhere,
 		)
@@ -691,7 +698,7 @@ func (m *Manager) getTraceRunsBatch(
   )
   ORDER BY isNull(ended_at) ASC, _ingested_at DESC
   LIMIT 1 BY run_id`,
-			outerCols,
+			dedupCols,
 			closedCols, closedWhere,
 		)
 		args = closedArgs
@@ -701,6 +708,14 @@ func (m *Manager) getTraceRunsBatch(
 	if rq.statusWhere != "" {
 		outerPreds = append(outerPreds, rq.statusWhere)
 		args = append(args, rq.statusArgs...)
+	}
+	if rq.eventFrag != "" {
+		outerPreds = append(outerPreds, "("+rq.eventFrag+")")
+		args = append(args, rq.eventArgs...)
+	}
+	if rq.outputFrag != "" {
+		outerPreds = append(outerPreds, "("+rq.outputFrag+")")
+		args = append(args, rq.outputArgs...)
 	}
 	if seekWhere != "" && !pushSeekInner {
 		outerPreds = append(outerPreds, seekWhere)
@@ -827,11 +842,11 @@ func (m *Manager) GetTraceRunsCount(ctx context.Context, opt cqrs.GetTraceRunOpt
 
 	var query string
 	var args []any
+	outerWhere := ""
+	if rq.statusWhere != "" {
+		outerWhere = "\nWHERE " + rq.statusWhere
+	}
 	if rq.includeOpenRuns {
-		outerWhere := ""
-		if rq.statusWhere != "" {
-			outerWhere = "\nWHERE " + rq.statusWhere
-		}
 		query = fmt.Sprintf(`
 SELECT count() AS c
 FROM (
@@ -847,22 +862,22 @@ FROM (
 			rq.closedWhere, rq.openWhere, outerWhere,
 		)
 		args = append(append([]any{}, rq.closedArgs...), rq.openArgs...)
-		if rq.statusWhere != "" {
-			args = append(args, rq.statusArgs...)
-		}
 	} else {
 		query = fmt.Sprintf(`
 SELECT count() AS c
 FROM (
-  SELECT run_id
+  SELECT run_id, status
   FROM runs
   WHERE %s
   ORDER BY isNull(ended_at) ASC, ingested_at DESC
   LIMIT 1 BY run_id
-)`,
-			rq.closedWhere,
+)%s`,
+			rq.closedWhere, outerWhere,
 		)
-		args = rq.closedArgs
+		args = append([]any{}, rq.closedArgs...)
+	}
+	if rq.statusWhere != "" {
+		args = append(args, rq.statusArgs...)
 	}
 
 	n, err := scanCount(ctx, m.conn, query, args...)
@@ -875,36 +890,57 @@ FROM (
 func (m *Manager) countTraceRunsInGo(ctx context.Context, rq runsQuery) (int, error) {
 	needInputs := len(rq.matcher.eventEvals) > 0
 	needOutput := len(rq.matcher.outputEvals) > 0
+	needDedupInputs := needInputs || rq.eventFrag != "" || rq.outputFrag != ""
+	needDedupOutput := needOutput || rq.outputFrag != ""
 
-	var closedSelects, openSelects, outerSelects []string
-	if needInputs {
+	var closedSelects, openSelects, dedupSelects, outerSelects []string
+	if needDedupInputs {
 		closedSelects = append(closedSelects, "inputs")
 		openSelects = append(openSelects, "inputs")
+		dedupSelects = append(dedupSelects, "inputs")
+	}
+	if needInputs {
 		outerSelects = append(outerSelects, "inputs")
 	}
-	if needOutput {
-		closedSelects = append(closedSelects,
-			"output AS output_json",
-			"error AS error_json",
-		)
+	if needDedupOutput {
+		closedSelects = append(closedSelects, "output", "error")
 		openSelects = append(openSelects,
-			"CAST(NULL, 'Nullable(String)') AS output_json",
-			"CAST(NULL, 'Nullable(String)') AS error_json",
+			"CAST(NULL, 'Nullable(String)') AS output",
+			"CAST(NULL, 'Nullable(String)') AS error",
 		)
-		outerSelects = append(outerSelects, "output_json", "error_json")
+		dedupSelects = append(dedupSelects, "output", "error")
+	}
+	if needOutput {
+		outerSelects = append(outerSelects, "output", "error")
 	}
 
 	closedCols := strings.Join(closedSelects, ", ")
 	openCols := strings.Join(openSelects, ", ")
+	dedupCols := strings.Join(dedupSelects, ", ")
 	outerCols := strings.Join(outerSelects, ", ")
+
+	var outerPreds []string
+	var outerArgs []any
+	if rq.statusWhere != "" {
+		outerPreds = append(outerPreds, rq.statusWhere)
+		outerArgs = append(outerArgs, rq.statusArgs...)
+	}
+	if rq.eventFrag != "" {
+		outerPreds = append(outerPreds, "("+rq.eventFrag+")")
+		outerArgs = append(outerArgs, rq.eventArgs...)
+	}
+	if rq.outputFrag != "" {
+		outerPreds = append(outerPreds, "("+rq.outputFrag+")")
+		outerArgs = append(outerArgs, rq.outputArgs...)
+	}
+	outerWhere := ""
+	if len(outerPreds) > 0 {
+		outerWhere = "\nWHERE " + strings.Join(outerPreds, " AND ")
+	}
 
 	var query string
 	var args []any
 	if rq.includeOpenRuns {
-		outerWhere := ""
-		if rq.statusWhere != "" {
-			outerWhere = "\nWHERE " + rq.statusWhere
-		}
 		query = fmt.Sprintf(`
 SELECT %s
 FROM (
@@ -918,32 +954,31 @@ FROM (
   LIMIT 1 BY run_id
 )%s
 ORDER BY queued_at DESC, run_id ASC`,
-			outerCols, outerCols,
+			outerCols, dedupCols,
 			closedCols, rq.closedWhere,
 			openCols, rq.openWhere,
 			outerWhere,
 		)
 		args = append(append([]any{}, rq.closedArgs...), rq.openArgs...)
-		if rq.statusWhere != "" {
-			args = append(args, rq.statusArgs...)
-		}
 	} else {
 		query = fmt.Sprintf(`
 SELECT %s
 FROM (
-  SELECT run_id, queued_at, %s
+  SELECT run_id, queued_at, status, %s
   FROM (
-    SELECT run_id, queued_at, ended_at, ingested_at AS _ingested_at, %s FROM runs WHERE %s
+    SELECT run_id, queued_at, status, ended_at, ingested_at AS _ingested_at, %s FROM runs WHERE %s
   )
   ORDER BY isNull(ended_at) ASC, _ingested_at DESC
   LIMIT 1 BY run_id
-)
+)%s
 ORDER BY queued_at DESC, run_id ASC`,
-			outerCols, outerCols,
+			outerCols, dedupCols,
 			closedCols, rq.closedWhere,
+			outerWhere,
 		)
 		args = append([]any{}, rq.closedArgs...)
 	}
+	args = append(args, outerArgs...)
 	if maxCELCountScan > 0 {
 		query += "\nLIMIT ?"
 		args = append(args, int64(maxCELCountScan+1))

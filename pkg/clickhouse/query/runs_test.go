@@ -548,6 +548,61 @@ func TestGetTraceRunsDeduplicatesDuplicateAndSplitRuns(t *testing.T) {
 	cntOut, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: outFilter})
 	require.NoError(t, err)
 	require.Equal(t, 2, cntOut)
+
+	// Stale revision predicate: run1's rev 1 had output.rev == 1, superseded by rev 2.
+	// Filtering output.rev == 1 must NOT resurrect rev 1 in either listing or counting.
+	staleOutFilter := filter
+	staleOutFilter.CEL = `output.rev == 1`
+	gotStaleOut, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: staleOutFilter, Items: 20})
+	require.NoError(t, err)
+	require.Empty(t, gotStaleOut)
+	cntStaleOut, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: staleOutFilter})
+	require.NoError(t, err)
+	require.Equal(t, 0, cntStaleOut)
+
+	// Stale terminal status revision: rev 1 Failed superseded by rev 2 Completed.
+	// Terminal-only Status=[Failed] filter must NOT resurrect rev 1.
+	run3 := ulid.MustNew(ulid.Timestamp(base.Add(2*time.Second)), rand.Reader)
+	triggerID := ulid.MustNew(ulid.Timestamp(base), rand.Reader)
+	outV3Old := `{"data":{"rev":10}}`
+	outV3New := `{"data":{"rev":20}}`
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: run3, SpanID: "span-run3-queued", Name: tracingv3.SpanNameRunQueued,
+		QueuedAt: base.Add(2 * time.Second), Status: enums.StepStatusQueued,
+		EventIDs: []string{triggerID.String()},
+	})
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: run3, SpanID: "span-run3-a", Name: tracingv3.SpanNameRun,
+		QueuedAt: base.Add(2 * time.Second), StartedAt: &started, EndedAt: &ended,
+		Status: enums.StepStatusFailed, EventIDs: []string{triggerID.String()},
+		OutputEnvelope: &outV3Old,
+	})
+	time.Sleep(5 * time.Millisecond)
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: run3, SpanID: "span-run3-b", Name: tracingv3.SpanNameRun,
+		QueuedAt: base.Add(2 * time.Second), StartedAt: &started, EndedAt: &ended,
+		Status: enums.StepStatusCompleted, EventIDs: []string{triggerID.String()},
+		OutputEnvelope: &outV3New,
+	})
+
+	failedFilter := filter
+	failedFilter.Status = []enums.RunStatus{enums.RunStatusFailed}
+	gotFailed, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: failedFilter, Items: 20})
+	require.NoError(t, err)
+	require.Empty(t, gotFailed)
+	cntFailed, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: failedFilter})
+	require.NoError(t, err)
+	require.Equal(t, 0, cntFailed)
+
+	// GetTraceRunsByTriggerID must also deterministically pick the latest closed revision.
+	byTrigger, err := m.GetTraceRunsByTriggerID(ctx, triggerID)
+	require.NoError(t, err)
+	require.Len(t, byTrigger, 1)
+	require.Equal(t, enums.RunStatusCompleted, byTrigger[0].Status)
+	require.Equal(t, outV3New, string(byTrigger[0].Output))
 }
 
 func TestGetTraceRunsUnknownOnlyStatusReturnsEmpty(t *testing.T) {

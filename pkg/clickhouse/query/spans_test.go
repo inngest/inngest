@@ -483,6 +483,53 @@ func TestGetSpansByRunIDSkipsMalformedMetadataAndOrdersDeterministically(t *test
 	require.Equal(t, "z.later", string(root.Metadata[2].Kind))
 }
 
+func TestGetSpansByRunIDDeduplicatesEqualStartTimeAndClearsStaleParent(t *testing.T) {
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	runID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
+
+	// Earlier revision of root-span has a bogus parent_span_id pointing to child-span
+	// and an earlier end_time. Newer revision has identical start_time, later end_time,
+	// and empty parent_span_id. If stale parentOf["root-span"] leaked, root-span
+	// would be attached under child-span instead of becoming the root.
+	require.NoError(t, ins.InsertSpans(ctx, []tracingv3.Span{
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-dedup", SpanID: "root-span",
+			ParentSpanID: "child-span", Name: meta.SpanNameRun,
+			StartTime: now, EndTime: now.Add(10 * time.Millisecond),
+			Attributes: json.RawMessage(`{"_inngest.dynamic.status":"Running"}`),
+		},
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-dedup", SpanID: "child-span",
+			ParentSpanID: "root-span", Name: meta.SpanNameStep,
+			StartTime: now.Add(time.Millisecond), EndTime: now.Add(5 * time.Millisecond),
+			Attributes: json.RawMessage(`{}`),
+		},
+	}))
+	time.Sleep(5 * time.Millisecond)
+	require.NoError(t, ins.InsertSpans(ctx, []tracingv3.Span{
+		{
+			AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+			RunID: runID, RunQueuedAt: now, TraceID: "t-dedup", SpanID: "root-span",
+			ParentSpanID: "", Name: meta.SpanNameRun,
+			StartTime: now, EndTime: now.Add(50 * time.Millisecond),
+			Attributes: json.RawMessage(`{"_inngest.dynamic.status":"Completed"}`),
+		},
+	}))
+
+	root, err := m.GetSpansByRunID(ctx, runID)
+	require.NoError(t, err)
+	require.Equal(t, "root-span", root.SpanID)
+	require.Equal(t, enums.StepStatusCompleted, root.Status)
+	require.Empty(t, root.ParentSpanID)
+	require.Len(t, root.Children, 1)
+	require.Equal(t, "child-span", root.Children[0].SpanID)
+}
+
 func TestGetSpanOutputTenantScopingAndDeterministicOrder(t *testing.T) {
 	acctA, envA := uuid.New(), uuid.New()
 	acctB, envB := uuid.New(), uuid.New()
