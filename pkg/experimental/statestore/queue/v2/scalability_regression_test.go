@@ -1088,7 +1088,9 @@ func TestCheckpointWithoutFSDefersPruningUntilAck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("baseline Checkpoint(FS=nil): %v", err)
 	}
-	part.AckCheckpointPersisted(baseInfo.CheckpointSeq, baseInfo.CheckpointWALSeq)
+	if err := part.AckCheckpointPersisted(baseInfo.CheckpointSeq, baseInfo.CheckpointWALSeq); err != nil {
+		t.Fatalf("baseline AckCheckpointPersisted: %v", err)
+	}
 	baseSeq := baseInfo.CheckpointSeq
 
 	if err := part.CancelItem(ctx, queue.CancelItemReq{
@@ -1135,7 +1137,9 @@ func TestCheckpointWithoutFSDefersPruningUntilAck(t *testing.T) {
 	// Acknowledge external persistence: AckCheckpointPersisted advances
 	// checkpointSeq, commits the Single-Cut batch to Pebble, and prunes
 	// superseded in-memory cancel tombstones.
-	part.AckCheckpointPersisted(info.CheckpointSeq, info.CheckpointWALSeq)
+	if err := part.AckCheckpointPersisted(info.CheckpointSeq, info.CheckpointWALSeq); err != nil {
+		t.Fatalf("AckCheckpointPersisted: %v", err)
+	}
 	if part.checkpointSeq != info.CheckpointSeq {
 		t.Fatalf("checkpointSeq after AckCheckpointPersisted = %d, want %d", part.checkpointSeq, info.CheckpointSeq)
 	}

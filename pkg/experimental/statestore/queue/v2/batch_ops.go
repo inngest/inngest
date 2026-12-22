@@ -1249,7 +1249,7 @@ func (p *Partition) applyMutateItemByIDLocked(
 					return false
 				}
 				p.telemetry.recordInProgDelta(removed.ClientID, -1)
-				p.finishRemovedLeaseMemoryLocked(removed, false, 0, notifications)
+				p.finishRemovedLeaseMemoryLocked(removed, uint64(opSeq), false, 0, notifications)
 				if expSec, ok := seenExpirySec(op.NowMS, op.IdempotencyTTLMS); ok {
 					p.seen.Add(op.ItemKey, expSec, nowSec)
 				} else {
@@ -1278,7 +1278,8 @@ func (p *Partition) applyMutateItemByIDLocked(
 		if op.EnqueueSeq > 0 {
 			prev := uint64(opSeq) - 1
 			alreadyCanceled = p.tracker.isPointerCanceledAtOp(op.Pointer, op.EnqueueSeq, prev) ||
-				p.tracker.isCanceledAtOp(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq, prev)
+				p.tracker.isCanceledAtOp(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq, prev) ||
+				p.tracker.isItemRemovedAt(op.ItemKey, op.EnqueueSeq, uint64(opSeq), msToSec(p.lastAppliedNowMS))
 		}
 
 		// 2. Delete from hot or cold on op.Pointer (zero follower 0x7B probes).
@@ -1306,6 +1307,9 @@ func (p *Partition) applyMutateItemByIDLocked(
 					st.mu.Unlock()
 					if hi.PayloadRef != 0 {
 						p.arena.Free(ArenaHandle(hi.PayloadRef))
+					}
+					if hi.EnqueueSeq > 0 {
+						p.tracker.addRemovedItem(op.ItemKey, hi.EnqueueSeq, uint64(opSeq), msToSec(p.lastAppliedNowMS))
 					}
 					if expSec, ok := seenExpirySec(op.NowMS, op.IdempotencyTTLMS); ok {
 						p.seen.Add(op.ItemKey, expSec, nowSec)
@@ -1343,6 +1347,7 @@ func (p *Partition) applyMutateItemByIDLocked(
 					if err := p.cold.DeleteItemWithWALSeq(ctx, qid, op.OldAtMS, op.ItemKey, op.EnqueueSeq, walSeq); err != nil {
 						return err
 					}
+					p.tracker.addRemovedItem(op.ItemKey, op.EnqueueSeq, uint64(opSeq), msToSec(p.lastAppliedNowMS))
 					p.coldMutateGen.Add(1)
 					if expSec, ok := seenExpirySec(op.NowMS, op.IdempotencyTTLMS); ok {
 						p.seen.Add(op.ItemKey, expSec, nowSec)
@@ -1538,7 +1543,8 @@ func (p *Partition) applyMutateItemByIDLocked(
 	isFin := isFinalizeItem(op.Flags, op.Pointer, op.GroupID, op.ItemKey)
 	if d.ColdCount() > 0 && op.HasCarriedPayload && op.EnqueueSeq > 0 &&
 		(isFin || (!p.tracker.isPointerCanceledAtOp(op.Pointer, op.EnqueueSeq, uint64(opSeq)) &&
-			!p.tracker.isCanceledAtOp(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq, uint64(opSeq)))) {
+			!p.tracker.isCanceledAtOp(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq, uint64(opSeq)) &&
+			!p.tracker.isItemRemovedAt(op.ItemKey, op.EnqueueSeq, uint64(opSeq), msToSec(p.lastAppliedNowMS)))) {
 		st.mu.Unlock()
 		p.addTransitioningKey(op.ItemKey)
 		defer p.clearTransitioningKey(op.ItemKey)

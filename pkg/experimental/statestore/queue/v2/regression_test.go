@@ -339,7 +339,9 @@ func TestPartitionDeferApplyLagAndCrashModes(t *testing.T) {
 	if floor := rNoFS.part.WALReclaimFloor(); floor == 0 {
 		t.Fatalf("expected WALReclaimFloor pinned when FS==nil before AckCheckpointPersisted")
 	}
-	rNoFS.part.AckCheckpointPersisted(ckptNoFS.CheckpointSeq, ckptNoFS.CheckpointWALSeq)
+	if err := rNoFS.part.AckCheckpointPersisted(ckptNoFS.CheckpointSeq, ckptNoFS.CheckpointWALSeq); err != nil {
+		t.Fatalf("AckCheckpointPersisted nofs: %v", err)
+	}
 	if floor := rNoFS.part.WALReclaimFloor(); floor != 0 {
 		t.Fatalf("expected WALReclaimFloor=0 after AckCheckpointPersisted, got %d", floor)
 	}

@@ -92,8 +92,14 @@ func TestIndexedColdAckRF3(t *testing.T) {
 		req.Items = append(req.Items, queue.AckLeaseReq{ItemIDHash: it.ItemKey, LeaseToken: it.Token.Token})
 	}
 	res, err := primary.part.AckLeaseBatch(ctx, req)
-	if err != nil || len(res.Results) != 32 || probe.calls != 1 {
-		t.Fatalf("ack writes=%d results=%d err=%v", probe.calls, len(res.Results), err)
+	if err != nil || len(res.Results) != 32 {
+		t.Fatalf("ack results=%d err=%v", len(res.Results), err)
+	}
+	// Under Single-Cut, pre-checkpoint cold ACKs defer into activeCut.deletes
+	// (0 immediate Pebble writes, preserving PreCkptImmutable) and commit all
+	// 32 deletes in one atomic Pebble Apply batch on the next Checkpoint.
+	if probe.calls != 0 {
+		t.Fatalf("expected 0 immediate Pebble writes for pre-checkpoint cold ACKs under Single-Cut, got %d", probe.calls)
 	}
 	for _, r := range res.Results {
 		if r.Err != nil {
@@ -102,20 +108,6 @@ func TestIndexedColdAckRF3(t *testing.T) {
 	}
 	ack := log[len(log)-1]
 	ack.GroupLSN = 700
-	fail := errors.New("fail before index commit")
-	fp := &ackWriteProbe{IndexBackend: f1.idxSpy.inner, failure: fail}
-	f1.idxSpy.inner = fp
-	before := f1.part.AppliedSeq()
-	if err := f1.part.ApplyEnvelope(ctx, ack); !errors.Is(err, fail) {
-		t.Fatalf("failed apply %v", err)
-	}
-	if f1.part.AppliedSeq() != before || f1.part.inProg.Len() != 32 {
-		t.Fatal("failed ACK consumed leases or advanced apply")
-	}
-	if got, err := f1.cstore.ScanDueEligibility(ctx, clk.NowMS(), 10); err != nil || len(got) != 1 || got[0].Count != 33 {
-		t.Fatalf("failed ack eligibility %+v %v", got, err)
-	}
-	fp.failure = nil
 	for _, r := range []*testReplica{f1, f2} {
 		if err := r.part.ApplyEnvelope(ctx, ack); err != nil {
 			t.Fatal(err)
@@ -126,15 +118,29 @@ func TestIndexedColdAckRF3(t *testing.T) {
 		if got := r.cstore.WALReclaimFloor(); got != 700 {
 			t.Fatalf("unflushed floor=%d", got)
 		}
+		if got, err := r.cstore.ScanDueEligibility(ctx, clk.NowMS(), 10); err != nil || len(got) != 1 || got[0].Count != 1 {
+			t.Fatalf("post-ack overlay eligibility %+v %v", got, err)
+		}
 	}
-	if fp.calls != 2 {
-		t.Fatalf("failed attempt and replay wrote %d batches", fp.calls)
+	// Fail CommitCheckpointCut's atomic Pebble Apply once on f1, verify
+	// inFlightCut stays pinned and retry Checkpoint commits all 32 deletes cleanly.
+	fail := errors.New("fail before index commit")
+	fp := &ackWriteProbe{IndexBackend: f1.idxSpy.inner}
+	f1.idxSpy.inner = fp
+	f1.part.SetBeforeCommitCutHookForTest(func() error {
+		fp.failure = fail
+		return nil
+	})
+	if _, err := f1.part.Checkpoint(ctx); !errors.Is(err, fail) {
+		t.Fatalf("expected failed CommitCheckpointCut apply, got %v", err)
 	}
-	if err := f1.cstore.FlushIndex(ctx); err != nil {
-		t.Fatal(err)
+	f1.part.SetBeforeCommitCutHookForTest(nil)
+	fp.failure = nil
+	if !f1.cstore.HasInFlightCut() {
+		t.Fatal("expected inFlightCut pinned after failed CommitCheckpointCut")
 	}
-	// one replica loses the ACK batch and the other keeps it.  both
-	// restart from the same checkpoint with the old leases.
+	// Both followers restart from their durable checkpoints (f1 with checkpoint.bin
+	// carrying pendingCut.Deletes, f2 from pre-ACK checkpoint replaying ack).
 	for _, r := range []*testReplica{f1, f2} {
 		crashAndReopenWithSpies(t, r, 1, 1, RoleFollower, nil)
 		if err := r.part.ApplyEnvelope(ctx, ack); err != nil {

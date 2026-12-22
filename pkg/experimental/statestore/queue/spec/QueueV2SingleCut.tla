@@ -82,7 +82,7 @@ OptDue == {0} \cup DueTimes
 OptItem == {"none"} \cup Items
 Modes == {"Normal", "Recovering"}
 CkptStages == {"Idle", "Captured", "FileWritten", "CutRetryPending", "CutApplied"}
-OpenStages == {"None", "StoreOpened", "Purged"}
+OpenStages == {"None", "StoreOpened", "Purged", "CutCommitted", "Spilled"}
 WALOps == {"Enqueue", "Claim", "Requeue", "Reschedule", "Ack", "CancelItem", "CancelScope"}
 
 Max2(a, b) == IF a >= b THEN a ELSE b
@@ -337,12 +337,24 @@ RemoveColdCopy(idx, dels, rws, k, oldAt, enqSeq) ==
                dels |-> dels,
                rws  |-> rws]
 
+\* True when (k, enqSeq) already has a pending deferred delete in defDeletes
+\* or InFlightCut.deletes (e.g. after AbortCheckpoint lowers EffectiveDurableCut
+\* while a pre-abort deferred delete for (k, enqSeq) remains in activeCut).
+\* Writing (k, newAt, enqSeq) directly to Pebble would overwrite 0x7B(k, enqSeq)
+\* while 0x79(oldAt, k) still exists in Pebble and cause the pending delete to
+\* wipe the live item on the next CommitCheckpointCut!
+HasExactOverlayDelete(k, enqSeq, delSet) ==
+    \/ (\E d \in delSet : d[1] = k /\ d[2] = enqSeq)
+    \/ (\E d \in InFlightCut.deletes : d[1] = k /\ d[2] = enqSeq)
+
 \* Write a new cold copy (k, newAt, enqSeq).
-\* Pre-cut rewrites and any row colliding on (k, newAt) with pre-cut/deferred/in-flight
-\* state go into defRewrites instead of mutating idxLive in-place.
+\* Pre-cut rewrites, items with a pending exact deferred delete in the overlay,
+\* and any row colliding on (k, newAt) with pre-cut/deferred/in-flight state go
+\* into defRewrites instead of mutating idxLive in-place.
 WriteColdCopy(idx, dels, rws, k, newAt, enqSeq) ==
     LET mustDefer ==
             \/ enqSeq <= EffectiveDurableCut
+            \/ HasExactOverlayDelete(k, enqSeq, dels)
             \/ (~BugIngestCollidingSameIDRow /\ HasOrderCollision(idx, k, newAt, dels))
     IN IF mustDefer
        THEN [idx |-> idx,
@@ -719,6 +731,7 @@ SpillHotToCold(k) ==
     /\ LET h == hot[k]
            canWriteDirect ==
                /\ (h.enqSeq > EffectiveDurableCut \/ h.lastMutSeq <= idxLive.appliedCutSeq)
+               /\ ~HasExactOverlayDelete(k, h.enqSeq, defDeletes)
                /\ ~HasOrderCollision(idxLive, k, h.at, defDeletes)
        IN /\ hot' = [hot EXCEPT ![k] = NoHot]
           /\ coldCount' = coldCount + 1
@@ -809,6 +822,62 @@ CommitCheckpointCut ==
                    hot, inProg, coldCount, ptrExists,
                    defDeletes, defRewrites, defCancels,
                    ckpt, idxDur, crashesSoFar,
+                   openStage, openLowMem, partCkptSeq, unlinkedSegs>>
+
+\* Non-crash pre-rename failure in Phase 2a ("Captured" -> "Idle"):
+\* Calls AbortCheckpointCut() / mergeInFlightIntoActiveMetaLocked(), folding
+\* ckptSnap.pendingCut back into the active overlay (defDeletes, defRewrites,
+\* defCancels) while preserving any newer concurrent post-capture active
+\* overlay mutations.
+AbortCheckpoint ==
+    /\ ModelHardened
+    /\ openStage = "None"
+    /\ ckptStage = "Captured"
+    /\ LET inF == ckptSnap.pendingCut
+           mergedCancels == Max2(inF.cancels, defCancels)
+           mergedDeletes == inF.deletes \cup defDeletes
+           mergedRewrites == [k \in Items |->
+               IF defRewrites[k].present
+               THEN defRewrites[k]
+               ELSE IF inF.rewrites[k].present
+                       /\ ~(\E d \in defDeletes : d[1] = k /\ d[2] = inF.rewrites[k].enqSeq)
+                       /\ ~(inF.rewrites[k].enqSeq <= defCancels)
+                    THEN inF.rewrites[k]
+                    ELSE NoRewrite]
+       IN /\ defDeletes' = mergedDeletes
+          /\ defRewrites' = mergedRewrites
+          /\ defCancels' = mergedCancels
+          /\ ckptSnap' = EmptyCkptSnap
+          /\ ckptStage' = "Idle"
+          /\ UNCHANGED <<wal, walFloor, mode, appliedSeq, oracle,
+                         hot, inProg, coldCount, ptrExists,
+                         ckpt, idxLive, idxDur, crashesSoFar, prevCut,
+                         openStage, openLowMem, partCkptSeq, unlinkedSegs>>
+
+\* Non-crash post-rename SyncDir failure ("Captured" -> "CutRetryPending"):
+\* fs.Rename already swapped checkpoint.bin on disk (ckpt' = ckptSnap), so Go
+\* MUST NOT call AbortCheckpointCut; inFlightCut stays pinned in CutRetryPending
+\* until the next Checkpoint runs SyncDir + CommitCheckpointCut or crashes.
+SyncDirFailed ==
+    /\ ModelHardened
+    /\ openStage = "None"
+    /\ ckptStage = "Captured"
+    /\ idxDur' = idxLive
+    /\ ckpt' = [
+           valid       |-> TRUE,
+           seq         |-> ckptSnap.seq,
+           hot         |-> ckptSnap.hot,
+           inProg      |-> ckptSnap.inProg,
+           coldCount   |-> ckptSnap.coldCount,
+           ptrExists   |-> ckptSnap.ptrExists,
+           scopeCancel |-> ckptSnap.scopeCancel,
+           pendingCut  |-> ckptSnap.pendingCut
+       ]
+    /\ ckptStage' = "CutRetryPending"
+    /\ UNCHANGED <<wal, walFloor, mode, appliedSeq, oracle,
+                   hot, inProg, coldCount, ptrExists,
+                   defDeletes, defRewrites, defCancels,
+                   ckptSnap, idxLive, crashesSoFar, prevCut,
                    openStage, openLowMem, partCkptSeq, unlinkedSegs>>
 
 \* SC-P0-1: Non-crash transient failure of CommitCheckpointCut after
@@ -940,9 +1009,11 @@ GCSweepCanceled(k, s) ==
                    ckpt, ckptSnap, ckptStage, idxDur, crashesSoFar, prevCut,
                    openStage, openLowMem, partCkptSeq, unlinkedSegs>>
 
-\* GC prunes obsolete 0x7C|0x03 scopeCancel once all rows <= scopeCancel have
-\* been swept from BOTH idxLive and flushed idxDur and scopeCancel <= ckpt.seq
-\* (matching RunMaintenanceGC / pruneObsoleteBulkCancels after FlushIndex).
+\* GC prunes obsolete 0x7C|0x02/0x03 scopeCancel once all rows <= scopeCancel
+\* have been swept from BOTH idxLive and flushed idxDur and scopeCancel <= ckpt.seq
+\* (enforced in Go by pruneObsoleteCancels checking flushedApplySeq >=
+\* lastExactDeleteApplySeq under applyIndex in both DeferFlush=false and
+\* DeferFlush=true modes).
 GCPruneScopeCancel ==
     /\ openStage = "None"
     /\ idxLive.scopeCancel > 0
@@ -1135,27 +1206,45 @@ OpenPurgeAboveSeq ==
                          ckpt, ckptSnap, ckptStage, crashesSoFar, prevCut,
                          openLowMem, partCkptSeq, unlinkedSegs>>
 
-\* SC-P0-2 Split Open Step 3: Commit checkpoint.bin's pendingCut (if
-\* appliedCutSeq < ckptSeq), flush committed cut to idxDur, spill under
-\* lowMem if needed, deduplicate hot+cold overlaps, restore partCkptSeq,
-\* and finish Open().
-OpenCommitAndFinish ==
+\* Split Open Step 3: Commit checkpoint.bin's pendingCut (if
+\* appliedCutSeq < ckptSeq) and durably flush committed cut to idxDur
+\* (matching RestoreFromCheckpoint -> CommitCheckpointCut), permitting a
+\* crash right between OpenCommitCut and OpenRestoreSpill.
+OpenCommitCut ==
     /\ ModelHardened
     /\ openStage = "Purged"
     /\ LET ckptSeq == IF ckpt.valid THEN ckpt.seq ELSE 0
-           baseHot == IF ckpt.valid THEN ckpt.hot ELSE [k \in Items |-> NoHot]
-           baseIP  == IF ckpt.valid THEN ckpt.inProg ELSE [k \in Items |-> NoInProg]
-           idx2 == IF ckpt.valid /\ ~BugSkipPendingCutOnOpen
+           needCut == ckpt.valid /\ ~BugSkipPendingCutOnOpen
                       /\ (BugReapplyCommittedCut \/ idxLive.appliedCutSeq < ckptSeq)
+           idx2 == IF needCut
                    THEN ApplyCut(idxLive, ckpt.pendingCut, ckptSeq)
                    ELSE idxLive
+       IN /\ idxLive' = idx2
+          /\ idxDur' = IF needCut THEN idx2 ELSE idxDur
+          /\ openStage' = "CutCommitted"
+          /\ UNCHANGED <<wal, walFloor, mode, appliedSeq, oracle,
+                         hot, inProg, coldCount, ptrExists,
+                         defDeletes, defRewrites, defCancels,
+                         ckpt, ckptSnap, ckptStage, crashesSoFar, prevCut,
+                         openLowMem, partCkptSeq, unlinkedSegs>>
+
+\* Split Open Step 4: Restore hot/inProg state from checkpoint.bin, spilling
+\* to coldstore + flushing durably if openLowMem is active (matching
+\* RestoreFromCheckpoint's Arena.Alloc spill loop + FlushAndSync +
+\* FlushPendingSST + FlushIndex), permitting a crash right between
+\* OpenRestoreSpill and OpenDedupAndFinish.
+OpenRestoreSpill ==
+    /\ ModelHardened
+    /\ openStage = "CutCommitted"
+    /\ LET baseHot == IF ckpt.valid THEN ckpt.hot ELSE [k \in Items |-> NoHot]
+           baseIP  == IF ckpt.valid THEN ckpt.inProg ELSE [k \in Items |-> NoInProg]
            spillSet ==
                IF openLowMem /\ ckpt.valid
                THEN { k \in Items : baseHot[k].present \/ (baseIP[k].present /\ ~baseIP[k].isCold) }
                ELSE {}
            idx3 == IF spillSet # {}
-                   THEN RestoreSpillIdx(idx2, baseHot, baseIP, spillSet)
-                   ELSE idx2
+                   THEN RestoreSpillIdx(idxLive, baseHot, baseIP, spillSet)
+                   ELSE idxLive
            restoredHot == [k \in Items |->
                IF k \in spillSet THEN NoHot ELSE baseHot[k]]
            restoredIP == [k \in Items |->
@@ -1163,30 +1252,47 @@ OpenCommitAndFinish ==
                ELSE IF k \in spillSet /\ ~baseIP[k].isCold
                     THEN [baseIP[k] EXCEPT !.isCold = TRUE]
                     ELSE baseIP[k]]
-           idx4 == DedupHotColdOverlap(idx3, restoredHot, restoredIP)
+       IN /\ hot' = restoredHot
+          /\ inProg' = restoredIP
+          /\ idxLive' = idx3
+          /\ idxDur' = IF spillSet # {} THEN idx3 ELSE idxDur
+          /\ openStage' = "Spilled"
+          /\ UNCHANGED <<wal, walFloor, mode, appliedSeq, oracle,
+                         coldCount, ptrExists,
+                         defDeletes, defRewrites, defCancels,
+                         ckpt, ckptSnap, ckptStage, crashesSoFar, prevCut,
+                         openLowMem, partCkptSeq, unlinkedSegs>>
+
+\* Split Open Step 5: Deduplicate hot+cold overlap (reconcileColdCountsLocked),
+\* recompute exact coldCount, restore partCkptSeq, and finish Open().
+\* Leaves idxDur unchanged so a crash immediately after OpenDedupAndFinish
+\* (before FlushIndex) is also verified.
+OpenDedupAndFinish ==
+    /\ ModelHardened
+    /\ openStage = "Spilled"
+    /\ LET ckptSeq == IF ckpt.valid THEN ckpt.seq ELSE 0
+           idx4 == DedupHotColdOverlap(idxLive, hot, inProg)
            liveColdRows == Cardinality(LiveOrderRows(idx4, idx4.scopeCancel))
            leasedColdCount == Cardinality({ k \in Items :
-               restoredIP[k].present /\ restoredIP[k].isCold /\ restoredIP[k].enqSeq > idx4.scopeCancel })
+               inProg[k].present /\ inProg[k].isCold /\ inProg[k].enqSeq > idx4.scopeCancel })
            newColdCount == IF liveColdRows >= leasedColdCount
                            THEN liveColdRows - leasedColdCount
                            ELSE 0
            restoredPtr ==
                IF ckpt.valid THEN ckpt.ptrExists
-               ELSE ~PtrIsEmpty(restoredHot, restoredIP, newColdCount)
+               ELSE ~PtrIsEmpty(hot, inProg, newColdCount)
        IN /\ appliedSeq' = ckptSeq
           /\ partCkptSeq' = ckptSeq
-          /\ hot' = restoredHot
-          /\ inProg' = restoredIP
           /\ coldCount' = newColdCount
           /\ ptrExists' = restoredPtr
           /\ idxLive' = idx4
-          /\ idxDur' = idx2
           /\ openStage' = "None"
           /\ openLowMem' = FALSE
           /\ mode' = IF ckptSeq < Len(wal) THEN "Recovering" ELSE "Normal"
           /\ UNCHANGED <<wal, walFloor, oracle,
+                         hot, inProg,
                          defDeletes, defRewrites, defCancels,
-                         ckpt, ckptSnap, ckptStage, crashesSoFar, prevCut, unlinkedSegs>>
+                         ckpt, ckptSnap, ckptStage, idxDur, crashesSoFar, prevCut, unlinkedSegs>>
 
 -----------------------------------------------------------------------------
 (* WAL Recovery Replay: Calls the EXACT SAME ApplyRecord as Normal Mode! *)
@@ -1219,6 +1325,8 @@ Next ==
     \/ CancelScope
     \/ \E k \in Items : SpillHotToCold(k)
     \/ BeginCheckpoint
+    \/ AbortCheckpoint
+    \/ SyncDirFailed
     \/ WriteCheckpointFile
     \/ CommitCheckpointCut
     \/ CommitCheckpointCutFailed
@@ -1234,7 +1342,9 @@ Next ==
     \/ \E lm \in BOOLEAN : CrashAndOpen(lm)
     \/ \E lm \in BOOLEAN : CrashStartOpen(lm)
     \/ OpenPurgeAboveSeq
-    \/ OpenCommitAndFinish
+    \/ OpenCommitCut
+    \/ OpenRestoreSpill
+    \/ OpenDedupAndFinish
     \/ ReplayNextWAL
 
 Spec == Init /\ [][Next]_vars

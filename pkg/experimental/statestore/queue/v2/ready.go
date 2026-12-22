@@ -1,7 +1,10 @@
 package queuev2
 
 import (
+	"bytes"
+	"cmp"
 	"math"
+	"slices"
 	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
@@ -160,6 +163,49 @@ type groupQIDCount struct {
 	count uint32
 }
 
+const (
+	// removedItemsRetainSeqWindow, maxRemovedItemsEntries, and
+	// removedItemsRetainTTLSec deterministically bound tracker.removedItems on
+	// steady-state workloads and drain idle entries to zero map buckets on the
+	// replicated WAL clock without depending on local checkpoint timing or
+	// replica-local tiering.
+	removedItemsRetainSeqWindow uint64 = 4096
+	maxRemovedItemsEntries             = 4096
+	removedItemsRetainTTLSec    uint32 = 30 * 60
+
+	// defaultFIFOIdleTTLSec retains empty FIFO pointer membership across
+	// descriptor release, lazy cancels, and failovers while allowing idle
+	// ephemeral FIFO keys to be reclaimed post-drain (Rule #2).
+	defaultFIFOIdleTTLSec  uint32 = 30 * 60
+	maxTrackedFIFOPointers        = 65536
+)
+
+type removedItemEntry struct {
+	enqSeq      uint64
+	removeSeq   uint64
+	removeAtSec uint32
+}
+
+type removedQueueEntry struct {
+	key         queue.ItemKey
+	removeSeq   uint64
+	removeAtSec uint32
+}
+
+func fifoExpireSec(nowMS, atMS, leaseExpMS int64) uint32 {
+	base := msToSec(nowMS)
+	if s := msToSec(atMS); s > base {
+		base = s
+	}
+	if s := msToSec(leaseExpMS); s > base {
+		base = s
+	}
+	if base > math.MaxUint32-defaultFIFOIdleTTLSec {
+		return math.MaxUint32
+	}
+	return base + defaultFIFOIdleTTLSec
+}
+
 // trackerStore tracks cancel tombstones, refcounted group-to-pointer routing
 // hints, scope priorities, and scope pause flags under lockrank.QueueTracker.
 type trackerStore struct {
@@ -169,10 +215,16 @@ type trackerStore struct {
 	hasAnyItemCancelAtomic    atomic.Bool
 	hasAnyPointerCancelAtomic atomic.Bool
 	hasAnyGroupOrBulkAtomic   atomic.Bool
+	hasAnyRemovedItemAtomic   atomic.Bool
+	removedFloorSeqAtomic     atomic.Uint64
 	hasAnyPauseAtomic         atomic.Bool
 	hasAnyFIFOAtomic          atomic.Bool
 
 	itemCancels         map[queue.ItemKey]itemCancelEntry
+	removedFloorSeq     uint64
+	removedItems        map[queue.ItemKey]removedItemEntry
+	removedQueue        []removedQueueEntry
+	removedQueueHead    int
 	groupCancels        map[[16]byte]scopeCancelEntry
 	groupCancelHashes   map[uint64]uint64 // newest groupCancels sequence for each groupIDHash64
 	pointerCancels      map[queue.PointerKey]scopeCancelEntry
@@ -187,13 +239,20 @@ type trackerStore struct {
 	// fifoPointers persists FIFO pointer membership outside releasable
 	// descriptors (A9) so empty descriptor release on one replica never
 	// causes Leader/Follower disagreement while another holds lazy-canceled
-	// cold rows.
-	fifoPointers map[queue.PointerKey]struct{}
+	// cold rows. Values store the deterministic replicated idle expiry
+	// timestamp (unix seconds) so drained ephemeral FIFO keys return to
+	// baseline post-drain instead of growing monotonically forever.
+	// fifoHeap orders entries deterministically by (expSec, canonical ptr)
+	// for O(log N) replicated over-cap eviction in markFIFO and O(1) idle
+	// checkpoint checks.
+	fifoPointers map[queue.PointerKey]uint32
+	fifoHeap     []fifoExpireCandidate
 }
 
 func newTrackerStore() *trackerStore {
 	return &trackerStore{
 		itemCancels:         make(map[queue.ItemKey]itemCancelEntry),
+		removedItems:        make(map[queue.ItemKey]removedItemEntry),
 		groupCancels:        make(map[[16]byte]scopeCancelEntry),
 		groupCancelHashes:   make(map[uint64]uint64),
 		pointerCancels:      make(map[queue.PointerKey]scopeCancelEntry),
@@ -204,7 +263,7 @@ func newTrackerStore() *trackerStore {
 		scopePriorities:     make(map[scopeKey]scopePriorityEntry),
 		pointerPriorities:   make(map[queue.PointerKey]scopePriorityEntry),
 		scopePauses:         make(map[scopeKey]scopePauseEntry),
-		fifoPointers:        make(map[queue.PointerKey]struct{}),
+		fifoPointers:        make(map[queue.PointerKey]uint32),
 	}
 }
 
@@ -216,25 +275,242 @@ func (t *trackerStore) refreshAtomicFlagsLocked() {
 	t.hasAnyPointerCancelAtomic.Store(hasPtr)
 	t.hasAnyGroupOrBulkAtomic.Store(hasGrpOrBulk)
 	t.hasAnyCancelsAtomic.Store(hasItem || hasPtr || hasGrpOrBulk)
+	t.hasAnyRemovedItemAtomic.Store(len(t.removedItems) > 0)
+	t.removedFloorSeqAtomic.Store(t.removedFloorSeq)
 	t.hasAnyPauseAtomic.Store(len(t.scopePauses) > 0)
 	t.hasAnyFIFOAtomic.Store(len(t.fifoPointers) > 0)
 }
 
-func (t *trackerStore) markFIFO(ptr queue.PointerKey) {
+func fifoCandidateLess(a, b fifoExpireCandidate) bool {
+	if a.expSec != b.expSec {
+		return a.expSec < b.expSec
+	}
+	var ba, bb [queue.PointerKeyWireLen]byte
+	a.ptr.EncodeCanonical(&ba)
+	b.ptr.EncodeCanonical(&bb)
+	return bytes.Compare(ba[:], bb[:]) < 0
+}
+
+func (t *trackerStore) fifoHeapPushLocked(c fifoExpireCandidate) {
+	t.fifoHeap = append(t.fifoHeap, c)
+	i := len(t.fifoHeap) - 1
+	for i > 0 {
+		parent := (i - 1) / 2
+		if !fifoCandidateLess(t.fifoHeap[i], t.fifoHeap[parent]) {
+			break
+		}
+		t.fifoHeap[i], t.fifoHeap[parent] = t.fifoHeap[parent], t.fifoHeap[i]
+		i = parent
+	}
+}
+
+func (t *trackerStore) fifoHeapPopLocked() fifoExpireCandidate {
+	last := len(t.fifoHeap) - 1
+	top := t.fifoHeap[0]
+	t.fifoHeap[0] = t.fifoHeap[last]
+	t.fifoHeap[last] = fifoExpireCandidate{}
+	t.fifoHeap = t.fifoHeap[:last]
+	t.fifoHeapSiftDownLocked(0)
+	return top
+}
+
+func (t *trackerStore) fifoHeapSiftDownLocked(i int) {
+	n := len(t.fifoHeap)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		smallest := left
+		if right := left + 1; right < n && fifoCandidateLess(t.fifoHeap[right], t.fifoHeap[left]) {
+			smallest = right
+		}
+		if !fifoCandidateLess(t.fifoHeap[smallest], t.fifoHeap[i]) {
+			break
+		}
+		t.fifoHeap[i], t.fifoHeap[smallest] = t.fifoHeap[smallest], t.fifoHeap[i]
+		i = smallest
+	}
+}
+
+func (t *trackerStore) rebuildFIFOHeapLocked() {
+	if len(t.fifoPointers) == 0 {
+		t.fifoHeap = nil
+		return
+	}
+	h := make([]fifoExpireCandidate, 0, len(t.fifoPointers))
+	for ptr, expSec := range t.fifoPointers {
+		h = append(h, fifoExpireCandidate{ptr: ptr, expSec: expSec})
+	}
+	t.fifoHeap = h
+	for i := len(t.fifoHeap)/2 - 1; i >= 0; i-- {
+		t.fifoHeapSiftDownLocked(i)
+	}
+}
+
+func (t *trackerStore) maybeCompactFIFOHeapLocked() {
+	if len(t.fifoPointers) == 0 {
+		t.fifoHeap = nil
+		return
+	}
+	if len(t.fifoHeap) > max(len(t.fifoPointers)*2, 1024) {
+		t.rebuildFIFOHeapLocked()
+	}
+}
+
+func (t *trackerStore) markFIFO(ptr queue.PointerKey, expireAtSec uint32) {
+	if expireAtSec == 0 {
+		expireAtSec = defaultFIFOIdleTTLSec
+	}
 	t.mu.Lock()
-	t.fifoPointers[ptr] = struct{}{}
-	t.hasAnyFIFOAtomic.Store(true)
+	cur, ok := t.fifoPointers[ptr]
+	if !ok {
+		// Deterministic replicated over-cap eviction ordered strictly by
+		// (expSec, canonical ptr) so all replicas evict the exact same entry
+		// independently of Checkpoint timing or Go map iteration order.
+		for len(t.fifoPointers) >= maxTrackedFIFOPointers && len(t.fifoHeap) > 0 {
+			minCand := t.fifoHeapPopLocked()
+			if liveExp, exists := t.fifoPointers[minCand.ptr]; !exists || liveExp != minCand.expSec {
+				continue
+			}
+			delete(t.fifoPointers, minCand.ptr)
+		}
+		t.fifoPointers[ptr] = expireAtSec
+		t.fifoHeapPushLocked(fifoExpireCandidate{ptr: ptr, expSec: expireAtSec})
+		t.maybeCompactFIFOHeapLocked()
+	} else if expireAtSec > cur {
+		t.fifoPointers[ptr] = expireAtSec
+		t.fifoHeapPushLocked(fifoExpireCandidate{ptr: ptr, expSec: expireAtSec})
+		t.maybeCompactFIFOHeapLocked()
+	}
+	t.hasAnyFIFOAtomic.Store(len(t.fifoPointers) > 0)
 	t.mu.Unlock()
 }
 
-func (t *trackerStore) isFIFO(ptr queue.PointerKey) bool {
+func (t *trackerStore) touchFIFOIfMarked(ptr queue.PointerKey, expireAtSec uint32) {
+	if expireAtSec == 0 || !t.hasAnyFIFOAtomic.Load() {
+		return
+	}
+	t.mu.Lock()
+	if cur, ok := t.fifoPointers[ptr]; ok && expireAtSec > cur {
+		t.fifoPointers[ptr] = expireAtSec
+		t.fifoHeapPushLocked(fifoExpireCandidate{ptr: ptr, expSec: expireAtSec})
+		t.maybeCompactFIFOHeapLocked()
+	}
+	t.mu.Unlock()
+}
+
+// isFIFOAt evaluates FIFO membership deterministically on the replicated clock
+// nowSec (msToSec(lastAppliedNowMS)) so whether Checkpoint() pruned expired
+// entries beforehand never alters Primary, Follower, or Crash-Replay decisions.
+func (t *trackerStore) isFIFOAt(ptr queue.PointerKey, nowSec uint32) bool {
 	if !t.hasAnyFIFOAtomic.Load() {
 		return false
 	}
 	t.mu.Lock()
-	_, ok := t.fifoPointers[ptr]
+	expSec, ok := t.fifoPointers[ptr]
 	t.mu.Unlock()
-	return ok
+	return ok && expSec > nowSec
+}
+
+func (t *trackerStore) isFIFO(ptr queue.PointerKey) bool {
+	return t.isFIFOAt(ptr, 0)
+}
+
+func (t *trackerStore) deleteExpiredFIFO(ptr queue.PointerKey, nowSec uint32) {
+	if !t.hasAnyFIFOAtomic.Load() {
+		return
+	}
+	t.mu.Lock()
+	if expSec, ok := t.fifoPointers[ptr]; ok && expSec <= nowSec {
+		delete(t.fifoPointers, ptr)
+		if len(t.fifoPointers) == 0 {
+			t.fifoPointers = make(map[queue.PointerKey]uint32)
+			t.fifoHeap = nil
+			t.hasAnyFIFOAtomic.Store(false)
+		}
+	}
+	t.mu.Unlock()
+}
+
+type fifoExpireCandidate struct {
+	ptr    queue.PointerKey
+	expSec uint32
+}
+
+// pruneIdleFIFOPointers removes expired (expSec <= nowSec) FIFO pointers that
+// have no live sequential descriptor. Over-cap eviction happens deterministically
+// inside replicated markFIFO; Checkpoint only reclaims expired entries on the
+// replicated clock (msToSec(lastAppliedNowMS)). hasLiveFIFO is invoked strictly
+// off tracker.mu so callers may acquire stripe locks without violating lockrank.
+func (t *trackerStore) pruneIdleFIFOPointers(
+	nowSec uint32,
+	hasLiveFIFO func(queue.PointerKey) bool,
+) bool {
+	if !t.hasAnyFIFOAtomic.Load() {
+		return false
+	}
+
+	var candidates []fifoExpireCandidate
+	t.mu.Lock()
+	// O(1) idle fast path: drop stale heap tops and exit immediately if the
+	// earliest live expiry is still strictly in the future.
+	for len(t.fifoHeap) > 0 {
+		top := t.fifoHeap[0]
+		liveExp, exists := t.fifoPointers[top.ptr]
+		if !exists || liveExp != top.expSec {
+			t.fifoHeapPopLocked()
+			continue
+		}
+		if top.expSec > nowSec {
+			t.mu.Unlock()
+			return false
+		}
+		break
+	}
+	for ptr, expSec := range t.fifoPointers {
+		if expSec <= nowSec {
+			candidates = append(candidates, fifoExpireCandidate{ptr: ptr, expSec: expSec})
+		}
+	}
+	t.mu.Unlock()
+
+	if len(candidates) == 0 {
+		return false
+	}
+
+	var toDelete []fifoExpireCandidate
+	for _, c := range candidates {
+		if hasLiveFIFO(c.ptr) {
+			continue
+		}
+		toDelete = append(toDelete, c)
+	}
+	if len(toDelete) == 0 {
+		return false
+	}
+
+	pruned := false
+	t.mu.Lock()
+	for _, c := range toDelete {
+		cur, ok := t.fifoPointers[c.ptr]
+		if !ok {
+			continue
+		}
+		if cur <= nowSec {
+			delete(t.fifoPointers, c.ptr)
+			pruned = true
+		}
+	}
+	if len(t.fifoPointers) == 0 {
+		t.fifoPointers = make(map[queue.PointerKey]uint32)
+		t.fifoHeap = nil
+		t.hasAnyFIFOAtomic.Store(false)
+	} else if pruned {
+		t.maybeCompactFIFOHeapLocked()
+	}
+	t.mu.Unlock()
+	return pruned
 }
 
 func (t *trackerStore) hasAnyCancels() bool {
@@ -744,6 +1020,126 @@ func (t *trackerStore) qidsForScope(scopeL4 [16]byte) []uint64 {
 
 func (t *trackerStore) addItemCancel(key queue.ItemKey, seq uint64) {
 	t.addItemCancelWithShadow(key, seq, false)
+}
+
+func (t *trackerStore) addRemovedItem(key queue.ItemKey, enqSeq, removeSeq uint64, nowSec uint32) {
+	if enqSeq == 0 {
+		return
+	}
+	t.mu.Lock()
+	if enqSeq <= t.removedFloorSeq {
+		t.mu.Unlock()
+		return
+	}
+	cur, ok := t.removedItems[key]
+	if !ok || enqSeq > cur.enqSeq || removeSeq > cur.removeSeq || nowSec > cur.removeAtSec {
+		nextEnq := max(cur.enqSeq, enqSeq)
+		nextRem := max(cur.removeSeq, removeSeq)
+		nextSec := max(cur.removeAtSec, nowSec)
+		t.removedItems[key] = removedItemEntry{enqSeq: nextEnq, removeSeq: nextRem, removeAtSec: nextSec}
+		t.removedQueue = append(t.removedQueue, removedQueueEntry{key: key, removeSeq: nextRem, removeAtSec: nextSec})
+	}
+	t.pruneRemovedQueueLocked(removeSeq, nowSec, true)
+	t.mu.Unlock()
+}
+
+func (t *trackerStore) pruneRemovedQueueLocked(currentOpSeq uint64, nowSec uint32, enforceCap bool) bool {
+	pruned := false
+	for t.removedQueueHead < len(t.removedQueue) {
+		head := t.removedQueue[t.removedQueueHead]
+		ent, exists := t.removedItems[head.key]
+		if !exists || ent.removeSeq != head.removeSeq || ent.removeAtSec != head.removeAtSec {
+			t.removedQueueHead++
+			continue
+		}
+		overCap := enforceCap && len(t.removedItems) > maxRemovedItemsEntries
+		overWindow := currentOpSeq > head.removeSeq && currentOpSeq-head.removeSeq > removedItemsRetainSeqWindow
+		overTTL := head.removeAtSec > 0 && nowSec > head.removeAtSec && nowSec-head.removeAtSec >= removedItemsRetainTTLSec
+		if !overCap && !overWindow && !overTTL {
+			break
+		}
+		delete(t.removedItems, head.key)
+		t.removedQueueHead++
+		pruned = true
+	}
+	if t.removedQueueHead >= 1024 && t.removedQueueHead*2 >= len(t.removedQueue) {
+		rem := len(t.removedQueue) - t.removedQueueHead
+		copy(t.removedQueue[:rem], t.removedQueue[t.removedQueueHead:])
+		clear(t.removedQueue[rem:])
+		t.removedQueue = t.removedQueue[:rem]
+		t.removedQueueHead = 0
+	}
+	if len(t.removedItems) == 0 {
+		t.removedItems = make(map[queue.ItemKey]removedItemEntry)
+		t.removedQueue = nil
+		t.removedQueueHead = 0
+	}
+	t.hasAnyRemovedItemAtomic.Store(len(t.removedItems) > 0)
+	return pruned
+}
+
+// pruneRemovedItems deterministically drops removedItems entries that have
+// already expired under the replicated seq window or replicated idle TTL,
+// reallocating the map to zero buckets when empty. Because isItemRemovedAt
+// enforces the exact same seq-window and TTL bounds, running pruneRemovedItems
+// at any Checkpoint or ApplyEnvelope boundary preserves 100% Primary, Follower,
+// and Crash-Replay parity and never wipes post-capture entries.
+func (t *trackerStore) pruneRemovedItems(currentOpSeq uint64, nowSec uint32) bool {
+	if !t.hasAnyRemovedItemAtomic.Load() {
+		return false
+	}
+	t.mu.Lock()
+	pruned := t.pruneRemovedQueueLocked(currentOpSeq, nowSec, false)
+	t.mu.Unlock()
+	return pruned
+}
+
+func (t *trackerStore) isItemRemovedAt(key queue.ItemKey, enqSeq, opSeq uint64, nowSec uint32) bool {
+	if enqSeq == 0 {
+		return false
+	}
+	if floor := t.removedFloorSeqAtomic.Load(); floor > 0 && enqSeq <= floor {
+		return true
+	}
+	if !t.hasAnyRemovedItemAtomic.Load() {
+		return false
+	}
+	t.mu.Lock()
+	ent, ok := t.removedItems[key]
+	t.mu.Unlock()
+	if !ok || enqSeq > ent.enqSeq {
+		return false
+	}
+	if opSeq > ent.removeSeq && opSeq-ent.removeSeq > removedItemsRetainSeqWindow {
+		return false
+	}
+	if ent.removeAtSec > 0 && nowSec > ent.removeAtSec && nowSec-ent.removeAtSec >= removedItemsRetainTTLSec {
+		return false
+	}
+	return true
+}
+
+func (t *trackerStore) rebuildRemovedQueueLocked() {
+	if len(t.removedItems) == 0 {
+		t.removedQueue = nil
+		t.removedQueueHead = 0
+		return
+	}
+	q := make([]removedQueueEntry, 0, len(t.removedItems))
+	for k, ent := range t.removedItems {
+		q = append(q, removedQueueEntry{key: k, removeSeq: ent.removeSeq, removeAtSec: ent.removeAtSec})
+	}
+	slices.SortFunc(q, func(a, b removedQueueEntry) int {
+		if a.removeSeq != b.removeSeq {
+			return cmp.Compare(a.removeSeq, b.removeSeq)
+		}
+		if a.removeAtSec != b.removeAtSec {
+			return cmp.Compare(a.removeAtSec, b.removeAtSec)
+		}
+		return bytes.Compare(a.key[:], b.key[:])
+	})
+	t.removedQueue = q
+	t.removedQueueHead = 0
 }
 
 func (t *trackerStore) addItemCancelWithShadow(key queue.ItemKey, seq uint64, shadowOnly bool) {

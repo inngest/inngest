@@ -47,7 +47,7 @@ const (
 )
 
 var (
-	errFuzzBeforeCommitCut = errors.New("fuzz: injected crash before CommitCheckpointCut")
+	errFuzzBeforeCommitCut  = errors.New("fuzz: injected crash before CommitCheckpointCut")
 	errFuzzBeforeCkptRename = errors.New("fuzz: injected crash before checkpoint.bin rename")
 )
 
@@ -122,19 +122,19 @@ type singleCutFuzzHarness struct {
 	cstore   *coldstore.Store
 	part     *Partition
 
-	ptrs         []queue.PointerKey // 4 normal pointers across 2 L4 scopes
-	finPtrs      []queue.PointerKey // 2 dedicated finalize pointers (1 per L4 scope)
-	groupsByL4   map[[16]byte][][16]byte
-	allGroups    [][16]byte
-	wal          []partition.MutationEnvelope
-	walFloor     partition.PartitionSeq
-	oracle       map[queue.ItemKey]*fuzzOracleItem
-	runs         map[[16]byte]*fuzzOracleRun
-	runItems     map[queue.ItemKey][16]byte
-	deadHistory  []fuzzDeadRecord
-	ptrCancelSeq map[queue.PointerKey]uint64
-	nextItemSeq  uint64
-	nextGroupSeq uint64
+	ptrs               []queue.PointerKey // 4 normal pointers across 2 L4 scopes
+	finPtrs            []queue.PointerKey // 2 dedicated finalize pointers (1 per L4 scope)
+	groupsByL4         map[[16]byte][][16]byte
+	allGroups          [][16]byte
+	wal                []partition.MutationEnvelope
+	walFloor           partition.PartitionSeq
+	oracle             map[queue.ItemKey]*fuzzOracleItem
+	runs               map[[16]byte]*fuzzOracleRun
+	runItems           map[queue.ItemKey][16]byte
+	deadHistory        []fuzzDeadRecord
+	ptrCancelSeq       map[queue.PointerKey]uint64
+	nextItemSeq        uint64
+	nextGroupSeq       uint64
 	stepNum            int
 	stats              map[string]int
 	traceEnabled       bool
@@ -228,6 +228,10 @@ func newSingleCutFuzzHarness(t *testing.T, seed int64, mode sim.PowerLossMode) *
 }
 
 func (h *singleCutFuzzHarness) open(arenaMaxBytes int64) error {
+	return h.openWithAfterPurgeHook(arenaMaxBytes, true, nil)
+}
+
+func (h *singleCutFuzzHarness) openWithAfterPurgeHook(arenaMaxBytes int64, singleCutCfg bool, afterPurgeErr error) error {
 	var err error
 	wrappedFS := &fuzzFileStore{
 		FileStore:          h.fs,
@@ -247,6 +251,8 @@ func (h *singleCutFuzzHarness) open(arenaMaxBytes int64) error {
 		return fmt.Errorf("coldlog.Open: %w", err)
 	}
 	if h.memPart, err = h.memPool.OpenPartition(1, fuzzPartID); err != nil {
+		_ = h.clog.Close()
+		h.clog = nil
 		return fmt.Errorf("memPool.OpenPartition: %w", err)
 	}
 	idx := coldstore.NewMemBackend(h.memPart)
@@ -255,16 +261,23 @@ func (h *singleCutFuzzHarness) open(arenaMaxBytes int64) error {
 		Index:            idx,
 		Clock:            h.clk,
 		DirectColdLeadMS: fuzzDirectLead,
-		SingleCut:        true,
+		SingleCut:        singleCutCfg,
 	}); err != nil {
+		_ = h.clog.Close()
+		_ = h.memPart.Close()
+		h.clog = nil
+		h.memPart = nil
 		return fmt.Errorf("coldstore.Open: %w", err)
+	}
+	if afterPurgeErr != nil {
+		setAfterRestorePurgeHookForTest(h.cstore, func() error { return afterPurgeErr })
 	}
 	onEnv := func(env partition.MutationEnvelope) error {
 		env.Payload = bytes.Clone(env.Payload)
 		h.wal = append(h.wal, env)
 		return nil
 	}
-	if h.part, err = Open(h.ctx, Config{
+	h.part, err = Open(h.ctx, Config{
 		PartitionID:             fuzzPartID,
 		OwnershipEpoch:          fuzzEpoch,
 		Role:                    RolePrimary,
@@ -279,7 +292,15 @@ func (h *singleCutFuzzHarness) open(arenaMaxBytes int64) error {
 		DefaultLeaseTTLMS:       fuzzLeaseMS,
 		DefaultProvisionalTTLMS: fuzzProvMS,
 		OnEnvelope:              onEnv,
-	}); err != nil {
+	})
+	setAfterRestorePurgeHookForTest(h.cstore, nil)
+	if err != nil {
+		_ = h.cstore.Close()
+		_ = h.clog.Close()
+		_ = h.memPart.Close()
+		h.cstore = nil
+		h.clog = nil
+		h.memPart = nil
 		return fmt.Errorf("Partition.Open: %w", err)
 	}
 	return nil
@@ -456,17 +477,40 @@ func (h *singleCutFuzzHarness) checkpointAndCrashBeforeCommitCut(lowMem bool, se
 	h.assertFullStorageInvariants(fuzzPhasePostReopenBeforeReplay, tag+"/midcut-post-reopen")
 
 	if secondCrash {
-		// Optionally flush Pebble so AppliedCutSeq is durable before Crash #2,
-		// verifying the AppliedCutSeq >= cutSeq fence prevents re-applying the cut.
 		if h.rng.Intn(2) == 0 {
-			if ferr := h.cstore.FlushIndex(h.ctx); ferr != nil {
-				h.t.Fatalf("seed %d step %d (%s): FlushIndex before 2nd crash: %v", h.seed, h.stepNum, tag, ferr)
+			// Exercise SC-P0-2 boundary: crash #2 strictly AFTER PurgeAboveSeq
+			// and BEFORE CommitCheckpointCut inside RestoreFromCheckpoint!
+			h.shut()
+			h.fs.Crash(h.mode)
+			if cerr := h.memPool.DBForGroup(1).Crash(); cerr != nil {
+				h.t.Fatalf("seed %d step %d (%s): MemDB.Crash #2a before purge-hook reopen: %v", h.seed, h.stepNum, tag, cerr)
 			}
-		}
-		h.shut()
-		h.fs.Crash(h.mode)
-		if cerr := h.memPool.DBForGroup(1).Crash(); cerr != nil {
-			h.t.Fatalf("seed %d step %d (%s): MemDB.Crash #2 after midcut: %v", h.seed, h.stepNum, tag, cerr)
+			afterPurgeErr := errors.New("fuzz: injected crash between PurgeAboveSeq and CommitCheckpointCut")
+			oerr := h.openWithAfterPurgeHook(24<<10, false, afterPurgeErr)
+			if oerr != nil && !errors.Is(oerr, afterPurgeErr) {
+				h.t.Fatalf("seed %d step %d (%s): unexpected error on purge-hook reopen: %v", h.seed, h.stepNum, tag, oerr)
+			}
+			if oerr == nil {
+				// No checkpoint.bin existed yet (or clean open); close before Crash #2.
+				h.shut()
+			}
+			h.fs.Crash(h.mode)
+			if cerr := h.memPool.DBForGroup(1).Crash(); cerr != nil {
+				h.t.Fatalf("seed %d step %d (%s): MemDB.Crash #2b after PurgeAboveSeq: %v", h.seed, h.stepNum, tag, cerr)
+			}
+		} else {
+			// Optionally flush Pebble so AppliedCutSeq is durable before Crash #2,
+			// verifying the AppliedCutSeq >= cutSeq fence prevents re-applying the cut.
+			if h.rng.Intn(2) == 0 {
+				if ferr := h.cstore.FlushIndex(h.ctx); ferr != nil {
+					h.t.Fatalf("seed %d step %d (%s): FlushIndex before 2nd crash: %v", h.seed, h.stepNum, tag, ferr)
+				}
+			}
+			h.shut()
+			h.fs.Crash(h.mode)
+			if cerr := h.memPool.DBForGroup(1).Crash(); cerr != nil {
+				h.t.Fatalf("seed %d step %d (%s): MemDB.Crash #2 after midcut: %v", h.seed, h.stepNum, tag, cerr)
+			}
 		}
 		if oerr := h.open(24 << 10); oerr != nil {
 			h.t.Fatalf("seed %d step %d (%s): reopen #2 after midcut: %v", h.seed, h.stepNum, tag, oerr)
@@ -1477,8 +1521,10 @@ func (h *singleCutFuzzHarness) stepRandom() {
 
 	case "ckpt_retry_and_cutgen":
 		if h.rng.Intn(2) == 0 {
-			// Mode A: Live Phase 2c failure (beforeCommitCutHook returns
-			// context.DeadlineExceeded once) -> live retry Checkpoint() WITHOUT crashing!
+			// Mode A (SC-P0-1): Live Phase 2c failure (beforeCommitCutHook returns
+			// context.DeadlineExceeded once) -> interleave live mutation while
+			// inFlightCut is pinned (verifying BeginCheckpointCut refuses overwrite)
+			// -> live retry Checkpoint() WITHOUT crashing!
 			hookFired := false
 			p.beforeCommitCutHook = func() error {
 				hookFired = true
@@ -1490,11 +1536,24 @@ func (h *singleCutFuzzHarness) stepRandom() {
 				if !errors.Is(err, context.DeadlineExceeded) {
 					h.t.Fatalf("seed %d step %d live Phase 2c failure: expected DeadlineExceeded, got %v", h.seed, h.stepNum, err)
 				}
-				h.assertFullStorageInvariants(fuzzPhaseSteady, fmt.Sprintf("step%d-phase2c-failed", h.stepNum))
+				if !h.cstore.HasInFlightCut() {
+					h.t.Fatalf("seed %d step %d expected HasInFlightCut()==true after Phase 2c failure", h.seed, h.stepNum)
+				}
+				if _, berr := h.cstore.BeginCheckpointCut(uint64(p.AppliedSeq())); !errors.Is(berr, coldstore.ErrCheckpointCutInFlight) {
+					h.t.Fatalf("seed %d step %d BeginCheckpointCut with active inFlightCut: got %v, want ErrCheckpointCutInFlight", h.seed, h.stepNum, berr)
+				}
+				// Interleave a live cold enqueue while inFlightCut is pinned!
+				req := h.buildNewEnqueueReq(true)
+				resp, eerr := p.Enqueue(ctx, req)
+				if eerr != nil {
+					h.t.Fatalf("seed %d step %d interleaved Enqueue while inFlightCut pinned: %v", h.seed, h.stepNum, eerr)
+				}
+				h.oracleOnEnqueue(req, uint64(resp.Seq))
+				h.assertFullStorageInvariants(fuzzPhaseSteady, fmt.Sprintf("step%d-phase2c-failed-interleaved", h.stepNum))
 			} else if err != nil {
 				h.t.Fatalf("seed %d step %d live Phase 2c noop Checkpoint err: %v", h.seed, h.stepNum, err)
 			}
-			// Retry Checkpoint() live (must finish committing the cut cleanly!).
+			// Retry Checkpoint() live (must drain inFlightCut first, then commit cleanly!).
 			if _, err := p.Checkpoint(ctx); err != nil {
 				h.t.Fatalf("seed %d step %d live retry Checkpoint after Phase 2c failure: %v", h.seed, h.stepNum, err)
 			}
@@ -2291,6 +2350,9 @@ func (h *singleCutFuzzHarness) drainAndVerifyResourceReturn() {
 		}
 	}
 	h.clk.Advance(35 * time.Minute)
+	if err := p.WakeGroup(ctx, queue.WakeGroupReq{}); err != nil {
+		h.t.Fatalf("seed %d post-drain replicated clock advance: %v", h.seed, err)
+	}
 	p.seen.Prune(msToSec(h.clk.NowMS()))
 	if _, err := p.Checkpoint(ctx); err != nil {
 		h.t.Fatalf("seed %d post-drain Checkpoint #2: %v", h.seed, err)
@@ -2351,10 +2413,12 @@ func (h *singleCutFuzzHarness) drainAndVerifyResourceReturn() {
 	pGroups := len(p.tracker.ptrGroups)
 	sPtrs := len(p.tracker.scopePtrs)
 	dCold := len(p.tracker.dirtyColdCancelQIDs)
+	remItems := len(p.tracker.removedItems)
+	fifoPtrs := len(p.tracker.fifoPointers)
 	p.tracker.mu.Unlock()
-	if gPtrs != 0 || pGroups != 0 || sPtrs != 0 || dCold != 0 || p.itemPtrHint.Len() != 0 || p.inProg.Len() != 0 || p.runs.PendingFinalizeCount() != 0 {
-		h.t.Fatalf("seed %d post-drain in-memory maps leaked: groupPtrs=%d ptrGroups=%d scopePtrs=%d dirtyCold=%d itemPtrHint=%d inProg=%d pendingFin=%d",
-			h.seed, gPtrs, pGroups, sPtrs, dCold, p.itemPtrHint.Len(), p.inProg.Len(), p.runs.PendingFinalizeCount())
+	if gPtrs != 0 || pGroups != 0 || sPtrs != 0 || dCold != 0 || remItems != 0 || fifoPtrs != 0 || p.itemPtrHint.Len() != 0 || p.inProg.Len() != 0 || p.runs.PendingFinalizeCount() != 0 {
+		h.t.Fatalf("seed %d post-drain in-memory maps leaked: groupPtrs=%d ptrGroups=%d scopePtrs=%d dirtyCold=%d removedItems=%d fifoPtrs=%d itemPtrHint=%d inProg=%d pendingFin=%d",
+			h.seed, gPtrs, pGroups, sPtrs, dCold, remItems, fifoPtrs, p.itemPtrHint.Len(), p.inProg.Len(), p.runs.PendingFinalizeCount())
 	}
 
 	// Assert coldlog segment count & disk usage returned to baseline.
@@ -2429,16 +2493,18 @@ func TestQueueV2SingleCutCrashFuzzer_FirstCheckpointSealedRewriteDoubleCrash(t *
 	}
 
 	variants := []struct {
-		name          string
-		phase2aTo2b   bool // crash strictly between Phase 2a FlushIndex and Phase 2b checkpoint.bin rename -> idle Checkpoint()
-		crashBeforeP  bool // crash #2 right after coldstore.Open before Partition.Open runs CommitCheckpointCut
-		lowMemCrash2  bool // reopen crash #2 under tiny ArenaMaxBytes=1
-		flushManifest bool // flush Pebble + seal after first reopen before crash #2
+		name            string
+		phase2aTo2b     bool // crash strictly between Phase 2a FlushIndex and Phase 2b checkpoint.bin rename -> idle Checkpoint()
+		crashBeforeP    bool // crash #2 right after coldstore.Open before Partition.Open runs CommitCheckpointCut
+		crashAfterPurge bool // SC-P0-2: crash #2 strictly AFTER PurgeAboveSeq and BEFORE CommitCheckpointCut (with SingleCut:false on coldstore.Open)
+		lowMemCrash2    bool // reopen crash #2 under tiny ArenaMaxBytes=1
+		flushManifest   bool // flush Pebble + seal after first reopen before crash #2
 	}{
-		{"phase2a_to_2b_crash_then_idle_checkpoint", true, false, false, false},
-		{"crash_after_coldstore_open_before_commitcut", false, true, false, false},
-		{"crash_after_commitcut_flush_normal_mem", false, false, false, true},
-		{"crash_after_commitcut_flush_low_mem", false, false, true, true},
+		{"phase2a_to_2b_crash_then_idle_checkpoint", true, false, false, false, false},
+		{"crash_after_coldstore_open_before_commitcut", false, true, false, false, false},
+		{"crash_between_purge_and_commitcut", false, false, true, false, false},
+		{"crash_after_commitcut_flush_normal_mem", false, false, false, false, true},
+		{"crash_after_commitcut_flush_low_mem", false, false, false, true, true},
 	}
 
 	for mIdx, m := range modes {
@@ -2590,7 +2656,20 @@ func TestQueueV2SingleCutCrashFuzzer_FirstCheckpointSealedRewriteDoubleCrash(t *
 						t.Fatalf("Crash #1: %v", cerr)
 					}
 
-					if v.crashBeforeP {
+					if v.crashAfterPurge {
+						// SC-P0-2: Reopen with SingleCut=false on coldstore.Open, run
+						// RestoreFromCheckpoint through PurgeAboveSeq(ckptSeq), then
+						// crash strictly BEFORE CommitCheckpointCut!
+						afterPurgeErr := errors.New("fuzz: injected first-ckpt crash after PurgeAboveSeq")
+						oerr := h.openWithAfterPurgeHook(24<<10, false, afterPurgeErr)
+						if !errors.Is(oerr, afterPurgeErr) {
+							t.Fatalf("expected afterPurgeErr on reopen #1, got %v", oerr)
+						}
+						h.fs.Crash(h.mode)
+						if cerr := h.memPool.DBForGroup(1).Crash(); cerr != nil {
+							t.Fatalf("Crash #2 (after PurgeAboveSeq): %v", cerr)
+						}
+					} else if v.crashBeforeP {
 						// Open ONLY coldlog + coldstore (with SingleCut: true) and crash #2
 						// BEFORE Partition.Open / RestoreFromCheckpoint can commit pendingCut!
 						clog1, oerr := coldlog.Open(coldlog.Config{

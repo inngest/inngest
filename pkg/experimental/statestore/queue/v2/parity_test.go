@@ -1898,3 +1898,526 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 		}
 	})
 }
+
+// TestRemovedItemsCrossCheckpointParityAndBoundedChurn verifies P1-2 and P1-3:
+//  1. Cross-checkpoint and crash/restore parity: if seq=5 removes item K
+//     (AckLease or MutateItemByID Delete) while a live sibling S remains on the
+//     same pointer, a replica that checkpoints or crashes+restores at seq=5
+//     produces 100% identical state to a replica that did not checkpoint when
+//     raced seq=6..8 ops (ConfirmLease, CancelItem, MutateItemByID Delete and
+//     Reschedule) arrive for K.
+//  2. Bounded memory & post-drain empty: pure-hot churn with a long-lived item
+//     keeps len(tracker.removedItems) <= maxRemovedItemsEntries with O(1)
+//     eviction, and draining the partition returns len(removedItems) == 0.
+func TestRemovedItemsCrossCheckpointParityAndBoundedChurn(t *testing.T) {
+	ctx := context.Background()
+
+	for _, removeMode := range []string{"delete", "ack"} {
+		t.Run("CrossCheckpointAndCrashParity/"+removeMode, func(t *testing.T) {
+			clk := sim.NewSimClock(time.Date(2026, 8, 15, 0, 0, 0, 0, time.UTC))
+			partID := partition.PartitionID(420)
+			if removeMode == "ack" {
+				partID = 421
+			}
+
+			flwNoCkpt := newTestReplica(t, 4201, clk, partID, 1, RoleFollower, func(c *Config) {
+				c.DirectColdLeadMS = 5_000
+			})
+			flwCkpt := newTestReplica(t, 4202, clk, partID, 1, RoleFollower, func(c *Config) {
+				c.DirectColdLeadMS = 5_000
+			})
+			flwCrash := newTestReplica(t, 4203, clk, partID, 1, RoleFollower, func(c *Config) {
+				c.DirectColdLeadMS = 5_000
+			})
+
+			applyToFollowers := func(env partition.MutationEnvelope) error {
+				for _, flw := range []*testReplica{flwNoCkpt, flwCkpt, flwCrash} {
+					cp := env
+					cp.Payload = bytes.Clone(env.Payload)
+					if err := flw.part.ApplyEnvelope(ctx, cp); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+
+			pri := newTestReplica(t, 4200, clk, partID, 1, RolePrimary, func(c *Config) {
+				c.DirectColdLeadMS = 5_000
+				c.OnEnvelope = applyToFollowers
+			})
+
+			ptr := makeTestPtr(1, 1, 1, 120, 1, 20)
+			now := clk.NowMS()
+			gK := makeTestGroup(now, 1)
+			gS := makeTestGroup(now, 2)
+
+			rk, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
+				Pointer: ptr, ItemID: []byte("victim-k"), GroupID: gK, AtMS: now + 20_000, Payload: []byte("k-body"),
+			})
+			if err != nil || !rk.DirectCold {
+				t.Fatalf("enqueue victim-k: %+v err=%v", rk, err)
+			}
+			rs, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
+				Pointer: ptr, ItemID: []byte("sibling-s"), GroupID: gS, AtMS: now + 30_000, Payload: []byte("s-body"),
+			})
+			if err != nil || !rs.DirectCold {
+				t.Fatalf("enqueue sibling-s: %+v err=%v", rs, err)
+			}
+
+			// Remove K via either MutateItemByID(Delete) or Claim+AckLease.
+			if removeMode == "delete" {
+				if err := pri.part.MutateItemByID(ctx, queue.MutateItemByIDReq{
+					ItemIDHash: rk.ItemKey, Pointer: &ptr, Delete: true,
+				}); err != nil {
+					t.Fatalf("MutateItemByID delete K: %v", err)
+				}
+			} else {
+				clk.Advance(21 * time.Second)
+				cl, err := pri.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 30_000})
+				if err != nil || len(cl.Items) != 1 || cl.Items[0].ItemKey != rk.ItemKey {
+					t.Fatalf("claim K: %+v err=%v", cl.Items, err)
+				}
+				if err := pri.part.AckLease(ctx, AckLeaseReq{ItemKey: rk.ItemKey, Token: cl.Items[0].Token}); err != nil {
+					t.Fatalf("AckLease K: %v", err)
+				}
+			}
+
+			// Replica flwCkpt checkpoints at seq=5; flwCrash checkpoints + crashes + restores at seq=5;
+			// pri and flwNoCkpt do NOT checkpoint!
+			if _, err := flwCkpt.part.Checkpoint(ctx); err != nil {
+				t.Fatalf("flwCkpt Checkpoint: %v", err)
+			}
+			if _, err := flwCrash.part.Checkpoint(ctx); err != nil {
+				t.Fatalf("flwCrash Checkpoint: %v", err)
+			}
+			crashAndReopenWithSpies(t, flwCrash, partID, 1, RoleFollower, func(c *Config) {
+				c.DirectColdLeadMS = 5_000
+			})
+
+			// Inject raced WAL ops for already-removed K across ALL 4 replicas.
+			racedTok, err := queue.FormatLocalReplicatedToken(999)
+			if err != nil {
+				t.Fatalf("FormatLocalReplicatedToken: %v", err)
+			}
+			racedOps := []WALOp{
+				{
+					Kind:             OpConfirmLease,
+					NowMS:            clk.NowMS(),
+					Pointer:          ptr,
+					ItemKey:          rk.ItemKey,
+					GroupID:          gK,
+					AtMS:             now + 20_000,
+					EnqueueSeq:       uint64(rk.Seq),
+					HasToken:         true,
+					Token:            queue.LogicalLeaseToken{PartitionID: partID, OwnershipEpoch: 1, Token: racedTok},
+					LeaseExpiresAtMS: clk.NowMS() + 5_000,
+				},
+				{
+					Kind:       OpCancelItem,
+					NowMS:      clk.NowMS(),
+					Pointer:    ptr,
+					ItemKey:    rk.ItemKey,
+					GroupID:    gK,
+					AtMS:       now + 20_000,
+					EnqueueSeq: uint64(rk.Seq),
+				},
+				{
+					Kind:         OpMutateItemByID,
+					NowMS:        clk.NowMS(),
+					Pointer:      ptr,
+					ItemKey:      rk.ItemKey,
+					GroupID:      gK,
+					OldAtMS:      now + 20_000,
+					HasOldAtMS:   true,
+					EnqueueSeq:   uint64(rk.Seq),
+					MutateDelete: true,
+				},
+				{
+					Kind:              OpMutateItemByID,
+					NowMS:             clk.NowMS(),
+					Pointer:           ptr,
+					ItemKey:           rk.ItemKey,
+					GroupID:           gK,
+					ItemID:            []byte("victim-k"),
+					Payload:           []byte("zombie"),
+					AtMS:              clk.NowMS() + 500,
+					OldAtMS:           now + 20_000,
+					HasOldAtMS:        true,
+					EnqueueSeq:        uint64(rk.Seq),
+					MutateHasAtMS:     true,
+					HasCarriedPayload: true,
+				},
+			}
+			for idx, op := range racedOps {
+				env, err := pri.part.PrepareEnvelope([]WALOp{op})
+				if err != nil {
+					t.Fatalf("PrepareEnvelope raced[%d]: %v", idx, err)
+				}
+				if err := pri.part.ApplyEnvelope(ctx, env); err != nil {
+					t.Fatalf("pri ApplyEnvelope raced[%d]: %v", idx, err)
+				}
+				if err := applyToFollowers(env); err != nil {
+					t.Fatalf("followers ApplyEnvelope raced[%d]: %v", idx, err)
+				}
+			}
+
+			// All 4 replicas MUST have 100% identical state: 0 inProg, 0 hot, 1 cold (sibling S).
+			for name, rep := range map[string]*testReplica{
+				"primary":   pri,
+				"flwNoCkpt": flwNoCkpt,
+				"flwCkpt":   flwCkpt,
+				"flwCrash":  flwCrash,
+			} {
+				st := rep.part.Stats()
+				if st.InProgItems != 0 || st.HotItems != 0 || st.ColdItems != 1 || st.LivePointers != 1 {
+					t.Fatalf("%s diverged after raced ops: %+v", name, st)
+				}
+				_, coldCnt, _, _, _, ok := rep.part.PointerCounts(ptr)
+				if !ok || coldCnt != 1 {
+					t.Fatalf("%s sibling ColdCount corrupted: ok=%v coldCnt=%d", name, ok, coldCnt)
+				}
+				if rep.part.inProg.Contains(rk.ItemKey) {
+					t.Fatalf("%s created phantom inProg lease for victim-k", name)
+				}
+				if rep == pri {
+					if _, err := rep.part.GetItem(ctx, rk.ItemKey); !errors.Is(err, queue.ErrNotFound) {
+						t.Fatalf("%s resurrected victim-k: err=%v", name, err)
+					}
+				}
+			}
+
+			// Verify sibling S is cleanly claimable and ackable on Primary and replicated to all followers.
+			clk.Advance(35 * time.Second)
+			clS, err := pri.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 30_000})
+			if err != nil || len(clS.Items) != 1 || clS.Items[0].ItemKey != rs.ItemKey {
+				t.Fatalf("claim sibling-s: %+v err=%v", clS.Items, err)
+			}
+			if err := pri.part.AckLease(ctx, AckLeaseReq{ItemKey: rs.ItemKey, Token: clS.Items[0].Token}); err != nil {
+				t.Fatalf("ack sibling-s: %v", err)
+			}
+			for name, rep := range map[string]*testReplica{
+				"primary":   pri,
+				"flwNoCkpt": flwNoCkpt,
+				"flwCkpt":   flwCkpt,
+				"flwCrash":  flwCrash,
+			} {
+				st := rep.part.Stats()
+				if st.InProgItems != 0 || st.HotItems != 0 || st.ColdItems != 0 || st.LivePointers != 0 {
+					t.Fatalf("%s not empty after draining sibling-s: %+v", name, st)
+				}
+			}
+		})
+	}
+
+	t.Run("PureHotBoundedAndPostDrainEmpty", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 8, 15, 1, 0, 0, 0, time.UTC))
+		rep := newTestReplica(t, 4210, clk, 422, 1, RolePrimary, nil)
+		ptrAnchor := makeTestPtr(1, 1, 1, 121, 1, 1)
+		ptrChurn := makeTestPtr(1, 1, 1, 121, 1, 2)
+		now := clk.NowMS()
+
+		// Keep one long-lived hot item alive so the partition is non-empty throughout churn.
+		anchor, err := rep.part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptrAnchor, ItemID: []byte("anchor"), GroupID: makeTestGroup(now, 1), AtMS: now + 3_600_000, Payload: []byte("a"),
+		})
+		if err != nil {
+			t.Fatalf("enqueue anchor: %v", err)
+		}
+
+		const churnN = maxRemovedItemsEntries + 1500
+		for i := range churnN {
+			itemID := []byte(fmt.Sprintf("hot-churn-%d", i))
+			if _, err := rep.part.Enqueue(ctx, queue.EnqueueReq{
+				Pointer: ptrChurn, ItemID: itemID, GroupID: makeTestGroup(now, uint64(i+2)), AtMS: now, Payload: []byte("p"),
+			}); err != nil {
+				t.Fatalf("enqueue %d: %v", i, err)
+			}
+			cl, err := rep.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptrChurn, MaxItems: 1, LeaseTTLMS: 30_000})
+			if err != nil || len(cl.Items) != 1 {
+				t.Fatalf("claim %d: items=%d err=%v", i, len(cl.Items), err)
+			}
+			if err := rep.part.AckLease(ctx, AckLeaseReq{ItemKey: cl.Items[0].ItemKey, Token: cl.Items[0].Token}); err != nil {
+				t.Fatalf("ack %d: %v", i, err)
+			}
+		}
+
+		rep.part.tracker.mu.Lock()
+		peakLen := len(rep.part.tracker.removedItems)
+		rep.part.tracker.mu.Unlock()
+		if peakLen > maxRemovedItemsEntries {
+			t.Fatalf("P1-3: removedItems grew unbounded to %d (cap=%d)", peakLen, maxRemovedItemsEntries)
+		}
+
+		// Drain anchor, advance replicated clock past idle TTL, and verify
+		// removedItems returns to 0 with zero retained map buckets.
+		if err := rep.part.MutateItemByID(ctx, queue.MutateItemByIDReq{
+			ItemIDHash: anchor.ItemKey, Pointer: &ptrAnchor, Delete: true,
+		}); err != nil {
+			t.Fatalf("delete anchor: %v", err)
+		}
+		clk.Advance(35 * time.Minute)
+		if err := rep.part.WakeGroup(ctx, queue.WakeGroupReq{}); err != nil {
+			t.Fatalf("replicated clock advance: %v", err)
+		}
+		if _, err := rep.part.Checkpoint(ctx); err != nil {
+			t.Fatalf("post-drain checkpoint: %v", err)
+		}
+		rep.part.tracker.mu.Lock()
+		postDrainLen := len(rep.part.tracker.removedItems)
+		rep.part.tracker.mu.Unlock()
+		if postDrainLen != 0 || rep.part.tracker.hasAnyRemovedItemAtomic.Load() {
+			t.Fatalf("P1-3: expected removedItems drained to 0, got len=%d", postDrainLen)
+		}
+	})
+}
+
+// TestCheckpointPhase3DoesNotWipePostCaptureRemovedItems verifies Finding 1:
+// pre-cut cancel + Checkpoint Phase 1 capture at seq=S + concurrent
+// Enqueue(I, >S)->Claim->Ack during Phase 2 + Phase 3 pruning pre-cut cancel
+// must NEVER wipe I from removedItems; isItemRemovedAt(I, enqSeq) remains true
+// and a subsequent raced ConfirmLease(I) is rejected.
+func TestCheckpointPhase3DoesNotWipePostCaptureRemovedItems(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 8, 16, 0, 0, 0, 0, time.UTC))
+	const partID = partition.PartitionID(423)
+
+	rep := newTestReplica(t, 4230, clk, partID, 1, RolePrimary, func(c *Config) {
+		c.DirectColdLeadMS = 5_000
+	})
+
+	ptr := makeTestPtr(1, 1, 1, 122, 1, 1)
+	now := clk.NowMS()
+	gPre := makeTestGroup(now, 1)
+
+	// 1. Create and cancel a pre-cut item so Phase 1 captures an active cancel.
+	pre, err := rep.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr, ItemID: []byte("pre-cut-canceled"), GroupID: gPre, AtMS: now, Payload: []byte("pre"),
+	})
+	if err != nil {
+		t.Fatalf("enqueue pre-cut: %v", err)
+	}
+	if err := rep.part.CancelItem(ctx, queue.CancelItemReq{ItemIDHash: pre.ItemKey, Pointer: ptr}); err != nil {
+		t.Fatalf("cancel pre-cut: %v", err)
+	}
+	preCutSeq := rep.part.AppliedSeq()
+
+	// 2. During Checkpoint Phase 2 (after Phase 1 captured appliedPartSeq=preCutSeq),
+	// run concurrent Enqueue(I)->Claim->Ack so I has enqSeq > appliedPartSeq.
+	var postItem EnqueueResp
+	gPost := makeTestGroup(now, 2)
+	rep.part.SetBeforeCommitCutHookForTest(func() error {
+		var herr error
+		postItem, herr = rep.part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr, ItemID: []byte("post-cut-item"), GroupID: gPost, AtMS: now, Payload: []byte("post"),
+		})
+		if herr != nil {
+			return herr
+		}
+		cl, herr := rep.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 30_000})
+		if herr != nil || len(cl.Items) != 1 || cl.Items[0].ItemKey != postItem.ItemKey {
+			return fmt.Errorf("claim post-cut: items=%d err=%v", len(cl.Items), herr)
+		}
+		return rep.part.AckLease(ctx, AckLeaseReq{ItemKey: postItem.ItemKey, Token: cl.Items[0].Token})
+	})
+
+	info, err := rep.part.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	rep.part.SetBeforeCommitCutHookForTest(nil)
+	if info.CheckpointSeq != preCutSeq {
+		t.Fatalf("expected checkpoint captured at seq=%d, got %d", preCutSeq, info.CheckpointSeq)
+	}
+	if uint64(postItem.Seq) <= uint64(preCutSeq) {
+		t.Fatalf("expected post-cut item seq (%d) > pre-cut seq (%d)", postItem.Seq, preCutSeq)
+	}
+
+	// 3. Verify isItemRemovedAt(postItem) remains true after Phase 3 pruned pre-cut cancel.
+	curSeq := uint64(rep.part.AppliedSeq())
+	curSec := msToSec(rep.part.lastAppliedNowMSAtomic.Load())
+	if !rep.part.tracker.isItemRemovedAt(postItem.ItemKey, uint64(postItem.Seq), curSeq, curSec) {
+		t.Fatalf("Finding 1 regression: Phase-3 checkpoint wiped post-capture removedItem (enqSeq=%d, ckptSeq=%d, curSeq=%d)",
+			postItem.Seq, info.CheckpointSeq, curSeq)
+	}
+
+	// 4. Enqueue a cold sibling on ptr and verify a raced ConfirmLease(postItem)
+	// fails closed without creating a phantom lease or decrementing sibling ColdCount.
+	sib, err := rep.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr, ItemID: []byte("cold-sibling"), GroupID: makeTestGroup(now, 3), AtMS: now + 30_000, Payload: []byte("sib"),
+	})
+	if err != nil || !sib.DirectCold {
+		t.Fatalf("enqueue cold sibling: %+v err=%v", sib, err)
+	}
+	racedTok, err := queue.FormatLocalReplicatedToken(777)
+	if err != nil {
+		t.Fatalf("FormatLocalReplicatedToken: %v", err)
+	}
+	env, err := rep.part.PrepareEnvelope([]WALOp{{
+		Kind:             OpConfirmLease,
+		NowMS:            clk.NowMS(),
+		Pointer:          ptr,
+		ItemKey:          postItem.ItemKey,
+		GroupID:          gPost,
+		AtMS:             now,
+		EnqueueSeq:       uint64(postItem.Seq),
+		HasToken:         true,
+		Token:            queue.LogicalLeaseToken{PartitionID: partID, OwnershipEpoch: 1, Token: racedTok},
+		LeaseExpiresAtMS: clk.NowMS() + 5_000,
+	}})
+	if err != nil {
+		t.Fatalf("PrepareEnvelope raced confirm: %v", err)
+	}
+	if err := rep.part.ApplyEnvelope(ctx, env); err != nil {
+		t.Fatalf("ApplyEnvelope raced confirm: %v", err)
+	}
+	if st := rep.part.Stats(); st.InProgItems != 0 || st.ColdItems != 1 {
+		t.Fatalf("raced ConfirmLease corrupted post-cut state: %+v", st)
+	}
+}
+
+// TestRemovedItemsPrimaryFollowerParityUnderLazyCancelAndWindowEviction verifies
+// Finding 3: Primary hot + Follower cold + CancelGroup + Primary Checkpoint +
+// I2 ack + cold sibling I3 + >removedItemsRetainSeqWindow churn removals +
+// late raced ConfirmLease(I2) must produce 100% identical Primary and Follower
+// removed-item and lease state (no immortal Primary-only removedFloorSeq drift).
+func TestRemovedItemsPrimaryFollowerParityUnderLazyCancelAndWindowEviction(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 8, 17, 0, 0, 0, 0, time.UTC))
+	const partID = partition.PartitionID(424)
+
+	flw := newTestReplica(t, 4241, clk, partID, 1, RoleFollower, func(c *Config) {
+		c.DirectColdLeadMS = 5_000
+	})
+	pri := newTestReplica(t, 4240, clk, partID, 1, RolePrimary, func(c *Config) {
+		c.DirectColdLeadMS = 5_000
+		c.OnEnvelope = func(env partition.MutationEnvelope) error {
+			cp := env
+			cp.Payload = bytes.Clone(env.Payload)
+			return flw.part.ApplyEnvelope(ctx, cp)
+		}
+	})
+
+	ptr := makeTestPtr(1, 1, 1, 123, 1, 1)
+	ptrChurn := makeTestPtr(1, 1, 1, 123, 1, 2)
+	now := clk.NowMS()
+	g1 := makeTestGroup(now, 1)
+	g2 := makeTestGroup(now, 2)
+	g3 := makeTestGroup(now, 3)
+
+	// 1. I1 hot on Primary, spilled to cold on Follower only.
+	r1, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr, ItemID: []byte("p1-3-i1"), GroupID: g1, AtMS: now, Payload: bytes.Repeat([]byte("X"), 1024),
+	})
+	if err != nil || r1.DirectCold {
+		t.Fatalf("enqueue I1: %+v err=%v", r1, err)
+	}
+	if freed := flw.part.TryReclaimBytes(1 << 20); freed <= 0 {
+		t.Fatalf("expected follower spill of I1, freed=%d", freed)
+	}
+
+	// 2. CancelGroup(g1) + Primary Checkpoint (Follower does NOT checkpoint and
+	// retains lazy-canceled ColdCount=1 on ptr).
+	if err := pri.part.CancelGroup(ctx, queue.CancelGroupReq{GroupID: g1}); err != nil {
+		t.Fatalf("CancelGroup(g1): %v", err)
+	}
+	if _, err := pri.part.Checkpoint(ctx); err != nil {
+		t.Fatalf("primary Checkpoint: %v", err)
+	}
+	if pri.part.Stats().ColdItems != 0 || flw.part.Stats().ColdItems != 1 {
+		t.Fatalf("expected asymmetric lazy cold count: pri=%+v flw=%+v", pri.part.Stats(), flw.part.Stats())
+	}
+
+	// 3. Enqueue -> Claim -> Ack I2 on ptr.
+	r2, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr, ItemID: []byte("p1-3-i2"), GroupID: g2, AtMS: now, Payload: []byte("i2"),
+	})
+	if err != nil {
+		t.Fatalf("enqueue I2: %v", err)
+	}
+	cl2, err := pri.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 30_000})
+	if err != nil || len(cl2.Items) != 1 || cl2.Items[0].ItemKey != r2.ItemKey {
+		t.Fatalf("claim I2: %+v err=%v", cl2.Items, err)
+	}
+	if err := pri.part.AckLease(ctx, AckLeaseReq{ItemKey: r2.ItemKey, Token: cl2.Items[0].Token}); err != nil {
+		t.Fatalf("ack I2: %v", err)
+	}
+
+	// 4. Keep a long-lived direct-cold sibling I3 alive on ptr across >4096 removals.
+	r3, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr, ItemID: []byte("p1-3-i3"), GroupID: g3, AtMS: now + 3_600_000, Payload: []byte("i3"),
+	})
+	if err != nil || !r3.DirectCold {
+		t.Fatalf("enqueue I3: %+v err=%v", r3, err)
+	}
+
+	// Within window: both Primary and Follower agree I2 is removed.
+	midSeq := uint64(pri.part.AppliedSeq())
+	midSec := msToSec(pri.part.lastAppliedNowMSAtomic.Load())
+	if !pri.part.tracker.isItemRemovedAt(r2.ItemKey, uint64(r2.Seq), midSeq, midSec) ||
+		!flw.part.tracker.isItemRemovedAt(r2.ItemKey, uint64(r2.Seq), midSeq, midSec) {
+		t.Fatalf("expected both replicas to report I2 removed within window")
+	}
+
+	// Run >removedItemsRetainSeqWindow removals on ptrChurn (using single-op
+	// Enqueue + MutateItemByID Delete for fast deterministic seq advancement).
+	const churnOps = int(removedItemsRetainSeqWindow)/2 + 64
+	for i := range churnOps {
+		resp, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptrChurn, ItemID: []byte(fmt.Sprintf("churn-%d", i)), GroupID: makeTestGroup(now, uint64(100+i)), AtMS: now, Payload: []byte("c"),
+		})
+		if err != nil {
+			t.Fatalf("churn enqueue %d: %v", i, err)
+		}
+		if err := pri.part.MutateItemByID(ctx, queue.MutateItemByIDReq{
+			ItemIDHash: resp.ItemKey, Pointer: &ptrChurn, Delete: true,
+		}); err != nil {
+			t.Fatalf("churn delete %d: %v", i, err)
+		}
+	}
+
+	// Past window: Primary and Follower MUST agree 100% on isItemRemovedAt(I2).
+	lateSeq := uint64(pri.part.AppliedSeq()) + 1
+	lateSec := msToSec(pri.part.lastAppliedNowMSAtomic.Load())
+	priRemoved := pri.part.tracker.isItemRemovedAt(r2.ItemKey, uint64(r2.Seq), lateSeq, lateSec)
+	flwRemoved := flw.part.tracker.isItemRemovedAt(r2.ItemKey, uint64(r2.Seq), lateSeq, lateSec)
+	if priRemoved != flwRemoved {
+		t.Fatalf("Finding 3 parity divergence: isItemRemovedAt(I2) pri=%v flw=%v (priFloor=%d flwFloor=%d)",
+			priRemoved, flwRemoved, pri.part.tracker.removedFloorSeq, flw.part.tracker.removedFloorSeq)
+	}
+
+	// 5. Inject late replicated ConfirmLease(I2) on BOTH Primary and Follower and
+	// verify identical InProgItems / inProg membership (no Primary vs Follower split).
+	racedTok, err := queue.FormatLocalReplicatedToken(888)
+	if err != nil {
+		t.Fatalf("FormatLocalReplicatedToken: %v", err)
+	}
+	env, err := pri.part.PrepareEnvelope([]WALOp{{
+		Kind:             OpConfirmLease,
+		NowMS:            clk.NowMS(),
+		Pointer:          ptr,
+		ItemKey:          r2.ItemKey,
+		GroupID:          g2,
+		AtMS:             now,
+		EnqueueSeq:       uint64(r2.Seq),
+		HasToken:         true,
+		Token:            queue.LogicalLeaseToken{PartitionID: partID, OwnershipEpoch: 1, Token: racedTok},
+		LeaseExpiresAtMS: clk.NowMS() + 5_000,
+	}})
+	if err != nil {
+		t.Fatalf("PrepareEnvelope late ConfirmLease(I2): %v", err)
+	}
+	if err := pri.part.ApplyEnvelope(ctx, env); err != nil {
+		t.Fatalf("pri ApplyEnvelope late ConfirmLease(I2): %v", err)
+	}
+	flwEnv := env
+	flwEnv.Payload = bytes.Clone(env.Payload)
+	if err := flw.part.ApplyEnvelope(ctx, flwEnv); err != nil {
+		t.Fatalf("flw ApplyEnvelope late ConfirmLease(I2): %v", err)
+	}
+	if pri.part.Stats().InProgItems != flw.part.Stats().InProgItems ||
+		pri.part.inProg.Contains(r2.ItemKey) != flw.part.inProg.Contains(r2.ItemKey) {
+		t.Fatalf("Finding 3 divergence after late ConfirmLease(I2): priInProg=%d(%v) flwInProg=%d(%v)",
+			pri.part.Stats().InProgItems, pri.part.inProg.Contains(r2.ItemKey),
+			flw.part.Stats().InProgItems, flw.part.inProg.Contains(r2.ItemKey))
+	}
+}

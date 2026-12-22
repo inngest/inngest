@@ -915,15 +915,21 @@ func (p *Partition) dropStaleClaimsLocked(ctx context.Context, ops []WALOp, sele
 	return nil
 }
 
+// isSequentialEnqueueOp reports whether an enqueue WALOp opts its pointer
+// into sequential/FIFO mode via either the boolean flag or PointerFlagSequential.
+func isSequentialEnqueueOp(op *WALOp) bool {
+	return op.Sequential || op.PointerFlags&queue.PointerFlagSequential != 0
+}
+
 func sequentialEnqueuePointers(ops []WALOp) []queue.PointerKey {
 	var pointers []queue.PointerKey
 	for i := range ops {
 		op := &ops[i]
-		if op.Kind == OpEnqueue && (op.Sequential || op.PointerFlags&queue.PointerFlagSequential != 0) && !slices.Contains(pointers, op.Pointer) {
+		if op.Kind == OpEnqueue && isSequentialEnqueueOp(op) && !slices.Contains(pointers, op.Pointer) {
 			pointers = append(pointers, op.Pointer)
 		}
 		for j := range op.Items {
-			if (op.Items[j].Sequential || op.Items[j].PointerFlags&queue.PointerFlagSequential != 0) && !slices.Contains(pointers, op.Items[j].Pointer) {
+			if isSequentialEnqueueOp(&op.Items[j]) && !slices.Contains(pointers, op.Items[j].Pointer) {
 				pointers = append(pointers, op.Items[j].Pointer)
 			}
 		}
@@ -973,7 +979,7 @@ func (p *Partition) hasPendingSequentialEnqueueLocked(ptr queue.PointerKey) bool
 		// batches stay zero-decode and repeated checks avoid re-decoding.
 		if !prev.sequentialPointersChecked {
 			ForEachStagedEnqueue(prev.env, func(op *WALOp) {
-				if op.Sequential && !slices.Contains(prev.sequentialPointers, op.Pointer) {
+				if isSequentialEnqueueOp(op) && !slices.Contains(prev.sequentialPointers, op.Pointer) {
 					prev.sequentialPointers = append(prev.sequentialPointers, op.Pointer)
 				}
 			})
@@ -1936,6 +1942,7 @@ func (p *Partition) applyEnvelopeWithOptionsLocked(
 		}
 		if ops[i].NowMS > p.lastAppliedNowMS {
 			p.lastAppliedNowMS = ops[i].NowMS
+			p.lastAppliedNowMSAtomic.Store(ops[i].NowMS)
 		}
 		opWALSeq := walSeq
 		if env.GroupLSN == 0 {
@@ -1959,6 +1966,10 @@ func (p *Partition) applyEnvelopeWithOptionsLocked(
 			p.lastAppliedWALSeq = opWALSeq
 		}
 		p.seq.AdvanceFloor(opSeq)
+	}
+
+	if p.tracker.hasAnyRemovedItemAtomic.Load() {
+		p.tracker.pruneRemovedItems(uint64(p.appliedSeq), msToSec(p.lastAppliedNowMS))
 	}
 
 	return out, nil
@@ -2183,7 +2194,7 @@ func (p *Partition) applyOneOpLocked(
 						st := &p.stripes[si]
 						st.mu.Lock()
 						for qid := range st.liveQIDs {
-							if qid > savedQIDHighWater {
+							if desc.QueueIDSeqNum(qid) > savedQIDHighWater {
 								anyRetained = true
 								break
 							}
@@ -2410,9 +2421,12 @@ func (p *Partition) applyOneOpLocked(
 }
 
 func (p *Partition) getOrCreatePointerLocked(st *partitionStripe, ptr queue.PointerKey, fifo bool) (desc.QueueHandle, *desc.Descriptor, bool, bool, error) {
+	nowSec := msToSec(p.lastAppliedNowMS)
+	expSec := fifoExpireSec(p.lastAppliedNowMS, 0, 0)
 	if fifo {
-		p.tracker.markFIFO(ptr)
-	} else if p.tracker.isFIFO(ptr) {
+		p.tracker.markFIFO(ptr, expSec)
+	} else if p.tracker.isFIFOAt(ptr, nowSec) {
+		p.tracker.touchFIFOIfMarked(ptr, expSec)
 		fifo = true
 	}
 	if h, d, ok := st.store.LookupByPointer(ptr); ok {
@@ -2420,8 +2434,13 @@ func (p *Partition) getOrCreatePointerLocked(st *partitionStripe, ptr queue.Poin
 		if fifo && !d.HasFlag(desc.FlagSequential) {
 			_ = st.store.SetFlag(h, desc.FlagSequential)
 			newlySeq = true
+		} else if d.HasFlag(desc.FlagSequential) {
+			p.tracker.markFIFO(ptr, expSec)
 		}
 		return h, d, false, newlySeq, nil
+	}
+	if !fifo {
+		p.tracker.deleteExpiredFIFO(ptr, nowSec)
 	}
 	qid := p.qidSeq.Next(ptr.StripeIndex())
 	h, d, err := st.store.Create(ptr, qid)
@@ -2530,6 +2549,37 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 	p.seen.Prune(nowSec)
 
 	st := &p.stripes[op.Pointer.StripeIndex()]
+	// A9 parity: if a non-sequential enqueue arrives after FIFO TTL expiry on
+	// a replica that still retains a lazy-canceled cold descriptor (e.g., a
+	// Follower after CancelGroup/BulkCancel while Primary already released the
+	// hot descriptor), reconcile off st.mu so a zombie descriptor cannot keep
+	// FlagSequential alive past FIFO expiry.
+	if !isSequentialEnqueueOp(op) && p.cold != nil && p.tracker.hasAnyCancels() {
+		var zombieQID uint64
+		appliedNowSec := msToSec(p.lastAppliedNowMS)
+		st.mu.Lock()
+		if _, d, exists := st.store.LookupByPointer(op.Pointer); exists &&
+			d.HasFlag(desc.FlagSequential) &&
+			d.HotLen() == 0 &&
+			d.InProgCount() == 0 &&
+			d.ColdCount() > 0 &&
+			!p.tracker.isFIFOAt(op.Pointer, appliedNowSec) {
+			zombieQID = d.QueueID()
+		}
+		st.mu.Unlock()
+		if zombieQID != 0 {
+			var unclaimedBuf, metaFilteredBuf []coldstore.ColdItem
+			p.reconcileOneColdCancelQIDLocked(
+				ctx,
+				packQID(int(op.Pointer.StripeIndex()), zombieQID),
+				true,
+				walSeq,
+				notifications,
+				&unclaimedBuf,
+				&metaFilteredBuf,
+			)
+		}
+	}
 	st.mu.Lock()
 	if hExist, _, exists := st.store.LookupByPointer(op.Pointer); exists {
 		if hi, dup, _ := st.store.GetByID(hExist, op.ItemKey); dup {
@@ -2552,10 +2602,13 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 			return EnqueueResp{ItemKey: op.ItemKey}, enqueueRunUndo{}, enqueueMaterialization{}, err
 		}
 	}
-	h, d, created, _, err := p.getOrCreatePointerLocked(st, op.Pointer, op.Sequential || op.PointerFlags&queue.PointerFlagSequential != 0)
+	h, d, created, _, err := p.getOrCreatePointerLocked(st, op.Pointer, isSequentialEnqueueOp(op))
 	if err != nil {
 		st.mu.Unlock()
 		return EnqueueResp{ItemKey: op.ItemKey}, enqueueRunUndo{}, enqueueMaterialization{}, err
+	}
+	if d.HasFlag(desc.FlagSequential) {
+		p.tracker.touchFIFOIfMarked(op.Pointer, fifoExpireSec(op.NowMS, op.AtMS, 0))
 	}
 	qid := d.QueueID()
 
@@ -2761,6 +2814,9 @@ func (p *Partition) applyClaimLocked(
 	if !isFin && (p.tracker.isCanceledAtOp(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq, uint64(opSeq)) ||
 		p.tracker.isPointerCanceledAtOp(op.Pointer, op.EnqueueSeq, uint64(opSeq))) {
 		return queue.LogicalLeaseToken{}, queue.ErrCanceled
+	}
+	if !isFin && op.EnqueueSeq > 0 && p.tracker.isItemRemovedAt(op.ItemKey, op.EnqueueSeq, uint64(opSeq), msToSec(p.lastAppliedNowMS)) {
+		return queue.LogicalLeaseToken{}, queue.ErrNotFound
 	}
 
 	localTok, err := queue.FormatLocalReplicatedToken(opSeq)
@@ -3233,7 +3289,7 @@ func (p *Partition) applyAckLeaseLocked(
 			return false
 		}
 		p.telemetry.recordInProgDelta(entry.ClientID, -1)
-		p.finishRemovedLeaseMemoryLocked(entry, true, op.NowMS, notifications)
+		p.finishRemovedLeaseMemoryLocked(entry, uint64(opSeq), true, op.NowMS, notifications)
 		isFin = isFinalizeItem(entry.Flags, entry.Pointer, entry.GroupID, entry.ItemKey)
 		if !isFin {
 			nowSec := msToSec(op.NowMS)
@@ -3262,15 +3318,17 @@ func (p *Partition) applyAckLeaseLocked(
 
 func (p *Partition) finishRemovedLeaseLocked(
 	ctx context.Context,
+	opSeq partition.PartitionSeq,
 	walSeq uint64,
 	entry InProgEntry,
 	notifications *[]readyNotification,
 ) error {
-	return p.finishRemovedLeaseWithOptsLocked(ctx, walSeq, entry, false, 0, notifications)
+	return p.finishRemovedLeaseWithOptsLocked(ctx, opSeq, walSeq, entry, false, 0, notifications)
 }
 
 func (p *Partition) finishRemovedLeaseWithOptsLocked(
 	ctx context.Context,
+	opSeq partition.PartitionSeq,
 	walSeq uint64,
 	entry InProgEntry,
 	isAck bool,
@@ -3285,11 +3343,11 @@ func (p *Partition) finishRemovedLeaseWithOptsLocked(
 		}
 		p.coldMutateGen.Add(1)
 	}
-	p.finishRemovedLeaseMemoryLocked(entry, isAck, nowMS, notifications)
+	p.finishRemovedLeaseMemoryLocked(entry, uint64(opSeq), isAck, nowMS, notifications)
 	return nil
 }
 
-func (p *Partition) finishRemovedLeaseMemoryLocked(entry InProgEntry, isAck bool, nowMS int64, notifications *[]readyNotification) {
+func (p *Partition) finishRemovedLeaseMemoryLocked(entry InProgEntry, removeSeq uint64, isAck bool, nowMS int64, notifications *[]readyNotification) {
 	if entry.HotHandle != 0 {
 		p.arena.Free(entry.HotHandle)
 	}
@@ -3319,6 +3377,14 @@ func (p *Partition) finishRemovedLeaseMemoryLocked(entry InProgEntry, isAck bool
 	}
 	st.mu.Unlock()
 	p.tracker.removeGroupItem(entry.QueueID, entry.GroupID)
+	// Record entry.EnqueueSeq (not opSeq) as the in-memory item watermark for
+	// non-finalize items so raced OpConfirmLease / OpMutateItemByID / OpCancelItem
+	// for an already-acked/deleted hot or cold item fail closed without touching
+	// sibling ColdCount or creating phantom leases, while never shadowing a newer
+	// re-enqueue (including same-opSeq CommitLease follow-ups).
+	if entry.EnqueueSeq > 0 && !isFinalizeItem(entry.Flags, entry.Pointer, entry.GroupID, entry.ItemKey) {
+		p.tracker.addRemovedItem(entry.ItemKey, entry.EnqueueSeq, removeSeq, msToSec(p.lastAppliedNowMS))
+	}
 }
 
 func (p *Partition) applyCommitLeaseLocked(
@@ -3409,7 +3475,7 @@ func (p *Partition) applyCommitLeaseLocked(
 			return false
 		}
 		p.telemetry.recordInProgDelta(entry.ClientID, -1)
-		p.finishRemovedLeaseMemoryLocked(entry, true, op.NowMS, notifications)
+		p.finishRemovedLeaseMemoryLocked(entry, uint64(opSeq), true, op.NowMS, notifications)
 		isFin = isFinalizeItem(entry.Flags, entry.Pointer, entry.GroupID, entry.ItemKey)
 		if !isFin {
 			if expSec, ok := seenExpirySec(op.NowMS, op.IdempotencyTTLMS); ok {
@@ -3479,7 +3545,8 @@ func (p *Partition) applyCancelItemLocked(
 	if op.EnqueueSeq > 0 {
 		prev := uint64(opSeq) - 1
 		alreadyCanceled = p.tracker.isPointerCanceledAtOp(op.Pointer, op.EnqueueSeq, prev) ||
-			p.tracker.isCanceledAtOp(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq, prev)
+			p.tracker.isCanceledAtOp(op.ItemKey, op.GroupID, op.Pointer.Scope.L4, op.EnqueueSeq, prev) ||
+			p.tracker.isItemRemovedAt(op.ItemKey, op.EnqueueSeq, uint64(opSeq), msToSec(p.lastAppliedNowMS))
 	}
 
 	p.tracker.addItemCancel(op.ItemKey, uint64(opSeq))
@@ -3505,7 +3572,7 @@ func (p *Partition) applyCancelItemLocked(
 		if entry, removed := p.inProg.Remove(op.ItemKey); removed {
 			p.telemetry.recordInProgDelta(entry.ClientID, -1)
 			p.noteHotUncheckpointedLocked(walSeq)
-			p.finishRemovedLeaseMemoryLocked(entry, false, 0, notifications)
+			p.finishRemovedLeaseMemoryLocked(entry, uint64(opSeq), false, 0, notifications)
 			toFin := p.runs.OnItemRemoved(op.ItemKey)
 			return p.commitFinalizeSpecsLocked(ctx, opSeq, walSeq, op.NowMS, toFin, notifications)
 		}
@@ -3767,7 +3834,7 @@ func (p *Partition) applyCancelGroupLocked(
 
 	for _, entry := range p.inProg.RemoveByGroup(op.GroupID, uint64(opSeq)) {
 		p.telemetry.recordInProgDelta(entry.ClientID, -1)
-		if err := p.finishRemovedLeaseLocked(ctx, walSeq, entry, notifications); err != nil {
+		if err := p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, entry, notifications); err != nil {
 			return err
 		}
 	}
@@ -3867,7 +3934,7 @@ func (p *Partition) applyBulkCancelLocked(
 
 	for _, entry := range p.inProg.RemoveByBulkCancel(op.ScopeID, op.StartMS, op.EndMS, uint64(opSeq)) {
 		p.telemetry.recordInProgDelta(entry.ClientID, -1)
-		if err := p.finishRemovedLeaseLocked(ctx, walSeq, entry, notifications); err != nil {
+		if err := p.finishRemovedLeaseLocked(ctx, opSeq, walSeq, entry, notifications); err != nil {
 			return err
 		}
 	}
@@ -4054,7 +4121,7 @@ func (p *Partition) applyScavengeLocked(
 		}
 		if _, removed := p.inProg.RemoveIfToken(op.ItemKey, op.Token); removed {
 			p.telemetry.recordInProgDelta(entry.ClientID, -1)
-			p.finishRemovedLeaseMemoryLocked(entry, false, 0, notifications)
+			p.finishRemovedLeaseMemoryLocked(entry, uint64(opSeq), false, 0, notifications)
 			if canceled {
 				resp.DroppedCanceled++
 			} else {

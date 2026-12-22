@@ -360,7 +360,7 @@ func TestCheckpointAckIgnoredAfterIncompleteApply(t *testing.T) {
 	r.failNextIndexWrite()
 	require.ErrorIs(t, r.part.ApplyEnvelope(ctx, envs[last]), errIndexWrite)
 
-	r.part.AckCheckpointPersisted(info.CheckpointSeq, info.CheckpointWALSeq)
+	require.ErrorIs(t, r.part.AckCheckpointPersisted(info.CheckpointSeq, info.CheckpointWALSeq), errIndexWrite)
 	require.Zero(t, r.part.CheckpointSeq())
 	require.True(t, r.part.tracker.hasItemCancel(canceled))
 	require.NotZero(t, r.part.WALReclaimFloor())

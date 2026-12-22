@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -34,7 +37,7 @@ func flushAllCold(t *testing.T, ctx context.Context, r *testReplica) {
 func assertExactOrderSymmetry(t *testing.T, r *testReplica) (orderCount, exactCount int) {
 	t.Helper()
 	orderRows := make(map[[2]uint64]map[queue.ItemKey]uint64) // [qid, atMS] -> itemKey -> enqSeq
-	exactRows := make(map[[2]uint64]int64)                   // [qid, enqSeq] keyed with item below
+	exactRows := make(map[[2]uint64]int64)                    // [qid, enqSeq] keyed with item below
 	type exactCoord struct {
 		qid    uint64
 		key    queue.ItemKey
@@ -653,11 +656,11 @@ func TestCrashRecoveryFixP05_RepeatedIDRewritePurgesEarlierGen(t *testing.T) {
 }
 
 // TestCrashRecoveryFixP06_RecoveryPhantomRequeueScopeCanceled verifies P0-6:
-// 1. Same-pointer Requeue of a RecoveryPreDeleted lease covered by a future
-//    scope cancel (CancelPointer) is treated as a recovery phantom (does not
-//    re-materialize cold rows or inflate ColdCount).
-// 2. Cross-pointer Requeue (P1 -> P2) followed by CancelPointer(P1) does NOT
-//    falsely drop the item on P2.
+//  1. Same-pointer Requeue of a RecoveryPreDeleted lease covered by a future
+//     scope cancel (CancelPointer) is treated as a recovery phantom (does not
+//     re-materialize cold rows or inflate ColdCount).
+//  2. Cross-pointer Requeue (P1 -> P2) followed by CancelPointer(P1) does NOT
+//     falsely drop the item on P2.
 func TestCrashRecoveryFixP06_RecoveryPhantomRequeueScopeCanceled(t *testing.T) {
 	t.Run("SamePointerScopeCancelPhantom", func(t *testing.T) {
 		ctx := context.Background()
@@ -2330,5 +2333,1059 @@ func TestSingleCutP1_WindowedBulkCancelPostDrainReturnsDiskAndSegmentsToBaseline
 	}
 	if reads := fol.part.FollowerColdPayloadReads(); reads != 0 {
 		t.Fatalf("follower performed %d cold payload reads during windowed BulkCancel reconciliation, want 0", reads)
+	}
+}
+
+type faultCutIndexBackend struct {
+	coldstore.IndexBackend
+	mu            sync.Mutex
+	failNextApply bool
+	applyErr      error
+	failNextFlush bool
+	flushErr      error
+}
+
+func (f *faultCutIndexBackend) Apply(fn func(w coldstore.IndexWriter) error, groupAppliedLSN uint64) error {
+	f.mu.Lock()
+	if f.failNextApply {
+		f.failNextApply = false
+		err := f.applyErr
+		f.mu.Unlock()
+		return err
+	}
+	f.mu.Unlock()
+	return f.IndexBackend.Apply(fn, groupAppliedLSN)
+}
+
+func (f *faultCutIndexBackend) Flush(ctx context.Context) error {
+	f.mu.Lock()
+	if f.failNextFlush {
+		f.failNextFlush = false
+		err := f.flushErr
+		f.mu.Unlock()
+		return err
+	}
+	f.mu.Unlock()
+	return f.IndexBackend.Flush(ctx)
+}
+
+func openFaultBackendReplica(
+	t *testing.T,
+	seed int64,
+	clk *sim.SimClock,
+	partID partition.PartitionID,
+	withFS bool,
+	mutCfg func(*Config),
+) (*testReplica, *faultCutIndexBackend) {
+	t.Helper()
+	ctx := context.Background()
+	fs := sim.NewSimFS(sim.NewRand(uint64(seed)))
+	fs.SetRequireAlignedIO(coldlog.PageSize)
+	ioPool := sys.NewIOPool(0, true)
+	readPool, err := coldlog.NewReadBufferPool(coldlog.ReadBufferPoolConfig{
+		MaxNodeBytes:   8 << 20,
+		MaxTenantBytes: 4 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewReadBufferPool: %v", err)
+	}
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+	if err != nil {
+		t.Fatalf("NewMemPool: %v", err)
+	}
+	memPart, err := memPool.CreatePartition(ctx, 1, partID, 1)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	clog, err := coldlog.Open(coldlog.Config{
+		FS:                 fs,
+		Clock:              clk,
+		IOPool:             ioPool,
+		ReadPool:           readPool,
+		PartitionID:        uint32(partID),
+		Epoch:              1,
+		SegmentTargetBytes: 64 << 10,
+		FlushThreshold:     4 << 10,
+		RecoveryWorkers:    1,
+	})
+	if err != nil {
+		t.Fatalf("coldlog.Open: %v", err)
+	}
+	faultIdx := &faultCutIndexBackend{IndexBackend: coldstore.NewMemBackend(memPart)}
+	cstore, err := coldstore.Open(coldstore.Config{
+		SingleCut:        true,
+		ColdLog:          clog,
+		Index:            faultIdx,
+		Clock:            clk,
+		DirectColdLeadMS: 1_000,
+	})
+	if err != nil {
+		t.Fatalf("coldstore.Open: %v", err)
+	}
+	cfg := Config{
+		PartitionID:      partID,
+		OwnershipEpoch:   1,
+		Role:             RolePrimary,
+		ColdStore:        cstore,
+		Index:            faultIdx,
+		Clock:            clk,
+		DirectColdLeadMS: 1_000,
+		OnEnvelope:       func(partition.MutationEnvelope) error { return nil },
+	}
+	if withFS {
+		cfg.FS = fs
+	}
+	if mutCfg != nil {
+		mutCfg(&cfg)
+	}
+	part, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return &testReplica{
+		clk:      clk,
+		fs:       fs,
+		ioPool:   ioPool,
+		readPool: readPool,
+		memPool:  memPool,
+		memPart:  memPart,
+		clog:     clog,
+		cstore:   cstore,
+		part:     part,
+	}, faultIdx
+}
+
+// TestSingleCutSC_P0_1_TransientCommitCutFailureLiveRetryBothPaths verifies SC-P0-1:
+// When CommitCheckpointCut fails transiently WITHOUT restarting (both in normal
+// Checkpoint() and in external AckCheckpointPersisted()), inFlightCut is never
+// silently overwritten (BeginCheckpointCut enforces ErrCheckpointCutInFlight),
+// CheckpointSeq/cancels are not prematurely advanced/pruned, and a live retry
+// commits all deferred deletes, cancels, and rewrites cleanly.
+func TestSingleCutSC_P0_1_TransientCommitCutFailureLiveRetryBothPaths(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("normal_checkpoint", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC))
+		r, faultIdx := openFaultBackendReplica(t, 730, clk, 730, true, nil)
+		defer r.close()
+
+		ptr := makePtr(21, 1, 1)
+		gidKeep := [16]byte{0, 0, 0, 0, 0, 21, 1}
+		gidCancel := [16]byte{0, 0, 0, 0, 0, 21, 2}
+
+		for _, req := range []queue.EnqueueReq{
+			{Pointer: ptr, ItemID: []byte("del-item"), GroupID: gidKeep, AtMS: clk.NowMS() + 10_000, Payload: []byte("del-v1")},
+			{Pointer: ptr, ItemID: []byte("cancel-item"), GroupID: gidCancel, AtMS: clk.NowMS() + 10_001, Payload: []byte("cancel-v1")},
+			{Pointer: ptr, ItemID: []byte("rw-item"), GroupID: gidKeep, AtMS: clk.NowMS() + 10_002, Payload: []byte("rw-v1")},
+		} {
+			if _, err := r.part.Enqueue(ctx, req); err != nil {
+				t.Fatalf("Enqueue %s: %v", req.ItemID, err)
+			}
+		}
+		if _, err := r.part.Checkpoint(ctx); err != nil {
+			t.Fatalf("baseline Checkpoint: %v", err)
+		}
+
+		// Produce deferred delete (Ack), deferred group cancel, and deferred rewrite (Requeue).
+		if err := r.part.CancelGroup(ctx, queue.CancelGroupReq{GroupScope: ptr.Scope.L4, GroupID: gidCancel}); err != nil {
+			t.Fatalf("CancelGroup: %v", err)
+		}
+		clk.Advance(15 * time.Second)
+		cl, err := r.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 60_000, ClientID: "c1"})
+		if err != nil || len(cl.Items) != 2 {
+			t.Fatalf("ClaimBatch: items=%d err=%v", len(cl.Items), err)
+		}
+		delKey := queue.HashItemID([]byte("del-item"))
+		rwKey := queue.HashItemID([]byte("rw-item"))
+		cancelKey := queue.HashItemID([]byte("cancel-item"))
+		newAt := clk.NowMS() + 30_000
+		for _, it := range cl.Items {
+			if it.ItemKey == delKey {
+				if err := r.part.AckLease(ctx, AckLeaseReq{ItemKey: it.ItemKey, Token: it.Token, ClientID: "c1"}); err != nil {
+					t.Fatalf("AckLease del-item: %v", err)
+				}
+			} else {
+				if err := r.part.Requeue(ctx, RequeueReq{
+					ItemKey: it.ItemKey, Token: it.Token, NewAtMS: newAt,
+					ReplacePayload: true, Payload: []byte("rw-v2"), ClientID: "c1",
+				}); err != nil {
+					t.Fatalf("Requeue rw-item: %v", err)
+				}
+			}
+		}
+
+		// Inject transient Apply failure inside CommitCheckpointCut right after
+		// writeCheckpointFileAtomic succeeds.
+		applyErr := errors.New("injected transient CommitCheckpointCut Apply failure")
+		r.part.SetBeforeCommitCutHookForTest(func() error {
+			faultIdx.mu.Lock()
+			faultIdx.failNextApply = true
+			faultIdx.applyErr = applyErr
+			faultIdx.mu.Unlock()
+			return nil
+		})
+		_, err = r.part.Checkpoint(ctx)
+		r.part.SetBeforeCommitCutHookForTest(nil)
+		if !errors.Is(err, applyErr) {
+			t.Fatalf("expected transient CommitCheckpointCut Apply error, got %v", err)
+		}
+		if !r.cstore.HasInFlightCut() {
+			t.Fatalf("expected HasInFlightCut()==true after transient CommitCheckpointCut Apply failure")
+		}
+		// Production runtime guard must reject BeginCheckpointCut while inFlightCut is pinned.
+		if _, err := r.cstore.BeginCheckpointCut(uint64(r.part.AppliedSeq())); !errors.Is(err, coldstore.ErrCheckpointCutInFlight) {
+			t.Fatalf("BeginCheckpointCut while inFlightCut pinned: got %v, want ErrCheckpointCutInFlight", err)
+		}
+
+		// Interleave a new post-cut cold enqueue before live retry.
+		if _, err := r.part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr, ItemID: []byte("post-item"), GroupID: gidKeep,
+			AtMS: newAt + 50, Payload: []byte("post-v1"),
+		}); err != nil {
+			t.Fatalf("Enqueue post-item: %v", err)
+		}
+
+		// Live retry Checkpoint() without restarting must drain inFlightCut first and commit cleanly.
+		if _, err := r.part.Checkpoint(ctx); err != nil {
+			t.Fatalf("live retry Checkpoint: %v", err)
+		}
+		if r.cstore.HasInFlightCut() || r.part.PendingCutSize() != 0 {
+			t.Fatalf("expected clean cut state after live retry, hasInFlight=%v pendingCut=%d",
+				r.cstore.HasInFlightCut(), r.part.PendingCutSize())
+		}
+		if got := r.cstore.AppliedCutSeq(); got != uint64(r.part.CheckpointSeq()) {
+			t.Fatalf("AppliedCutSeq=%d != CheckpointSeq=%d", got, r.part.CheckpointSeq())
+		}
+
+		// Drain and verify zero resurrected deletes/cancels and exact rewritten payload.
+		clk.Advance(60 * time.Second)
+		drained := drainAllPointers(t, ctx, r.part, []queue.PointerKey{ptr})[ptr]
+		if len(drained) != 2 {
+			t.Fatalf("expected 2 drained items (rw-item + post-item), got %d: %+v", len(drained), drained)
+		}
+		got := make(map[queue.ItemKey]drainedRecord, len(drained))
+		for _, d := range drained {
+			got[d.itemKey] = d
+		}
+		if _, ok := got[delKey]; ok {
+			t.Fatalf("del-item resurrected after transient CommitCheckpointCut live retry")
+		}
+		if _, ok := got[cancelKey]; ok {
+			t.Fatalf("cancel-item resurrected after transient CommitCheckpointCut live retry")
+		}
+		if rw, ok := got[rwKey]; !ok || rw.atMS != newAt || !bytes.Equal(rw.payload, []byte("rw-v2")) {
+			t.Fatalf("rw-item mismatch after live retry: ok=%v got=%+v", ok, rw)
+		}
+	})
+
+	t.Run("external_ack_checkpoint_persisted", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 12, 3, 1, 0, 0, 0, time.UTC))
+		r, faultIdx := openFaultBackendReplica(t, 731, clk, 731, false, nil)
+		defer r.close()
+
+		ptr := makePtr(21, 2, 1)
+		gid := [16]byte{0, 0, 0, 0, 0, 21, 3}
+		for _, req := range []queue.EnqueueReq{
+			{Pointer: ptr, ItemID: []byte("ext-del"), GroupID: gid, AtMS: clk.NowMS() + 10_000, Payload: []byte("d1")},
+			{Pointer: ptr, ItemID: []byte("ext-rw"), GroupID: gid, AtMS: clk.NowMS() + 10_001, Payload: []byte("r1")},
+		} {
+			if _, err := r.part.Enqueue(ctx, req); err != nil {
+				t.Fatalf("Enqueue %s: %v", req.ItemID, err)
+			}
+		}
+		baseInfo, err := r.part.Checkpoint(ctx)
+		if err != nil {
+			t.Fatalf("baseline external Checkpoint: %v", err)
+		}
+		if err := r.part.AckCheckpointPersisted(baseInfo.CheckpointSeq, baseInfo.CheckpointWALSeq); err != nil {
+			t.Fatalf("baseline AckCheckpointPersisted: %v", err)
+		}
+
+		clk.Advance(15 * time.Second)
+		cl, err := r.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 2, LeaseTTLMS: 60_000, ClientID: "c1"})
+		if err != nil || len(cl.Items) != 2 {
+			t.Fatalf("ClaimBatch: items=%d err=%v", len(cl.Items), err)
+		}
+		delKey := queue.HashItemID([]byte("ext-del"))
+		rwKey := queue.HashItemID([]byte("ext-rw"))
+		newAt := clk.NowMS() + 30_000
+		for _, it := range cl.Items {
+			if it.ItemKey == delKey {
+				if err := r.part.AckLease(ctx, AckLeaseReq{ItemKey: it.ItemKey, Token: it.Token, ClientID: "c1"}); err != nil {
+					t.Fatalf("AckLease ext-del: %v", err)
+				}
+			} else {
+				if err := r.part.Requeue(ctx, RequeueReq{
+					ItemKey: it.ItemKey, Token: it.Token, NewAtMS: newAt,
+					ReplacePayload: true, Payload: []byte("r2"), ClientID: "c1",
+				}); err != nil {
+					t.Fatalf("Requeue ext-rw: %v", err)
+				}
+			}
+		}
+
+		info2, err := r.part.Checkpoint(ctx)
+		if err != nil {
+			t.Fatalf("external Checkpoint #2: %v", err)
+		}
+		ckptBefore := r.part.CheckpointSeq()
+
+		// Inject transient Apply failure during AckCheckpointPersisted!
+		faultIdx.mu.Lock()
+		faultIdx.failNextApply = true
+		faultIdx.applyErr = errors.New("injected transient AckCheckpointPersisted Apply error")
+		faultIdx.mu.Unlock()
+		if err := r.part.AckCheckpointPersisted(info2.CheckpointSeq, info2.CheckpointWALSeq); err == nil {
+			t.Fatalf("expected error from AckCheckpointPersisted on injected Apply error")
+		}
+
+		// Must keep hasPendingExternalCut = true and NOT advance CheckpointSeq.
+		r.part.commitMu.Lock()
+		stillPending := r.part.hasPendingExternalCut
+		r.part.commitMu.Unlock()
+		if !stillPending {
+			t.Fatalf("expected hasPendingExternalCut=true after transient CommitCheckpointCut failure")
+		}
+		if !r.cstore.HasInFlightCut() {
+			t.Fatalf("expected HasInFlightCut()=true after failed AckCheckpointPersisted")
+		}
+		if r.part.CheckpointSeq() != ckptBefore {
+			t.Fatalf("CheckpointSeq advanced from %d to %d despite failed CommitCheckpointCut", ckptBefore, r.part.CheckpointSeq())
+		}
+		// Calling Checkpoint() while external cut is still pending must fail (never overwrite inFlightCut).
+		if _, err := r.part.Checkpoint(ctx); err == nil {
+			t.Fatalf("expected Checkpoint() to reject while external cut is still pending")
+		}
+
+		// Retry AckCheckpointPersisted cleanly.
+		if err := r.part.AckCheckpointPersisted(info2.CheckpointSeq, info2.CheckpointWALSeq); err != nil {
+			t.Fatalf("retried AckCheckpointPersisted: %v", err)
+		}
+		if r.cstore.HasInFlightCut() {
+			t.Fatalf("expected HasInFlightCut()=false after retried AckCheckpointPersisted")
+		}
+		if r.part.CheckpointSeq() != info2.CheckpointSeq || r.cstore.AppliedCutSeq() != uint64(info2.CheckpointSeq) {
+			t.Fatalf("watermark mismatch after retried AckCheckpointPersisted: ckpt=%d appliedCut=%d want=%d",
+				r.part.CheckpointSeq(), r.cstore.AppliedCutSeq(), info2.CheckpointSeq)
+		}
+
+		clk.Advance(60 * time.Second)
+		drained := drainAllPointers(t, ctx, r.part, []queue.PointerKey{ptr})[ptr]
+		if len(drained) != 1 || drained[0].itemKey != rwKey || drained[0].atMS != newAt || !bytes.Equal(drained[0].payload, []byte("r2")) {
+			t.Fatalf("unexpected drained items after external retry: %+v", drained)
+		}
+	})
+}
+
+// TestSingleCutSC_P0_2_FirstCheckpointDoubleCrashBetweenPurgeAndCommitCut
+// verifies SC-P0-2: on the very first checkpoint (0 -> N, AppliedCutSeq == 0),
+// a double crash strictly between PurgeAboveSeq and CommitCheckpointCut inside
+// RestoreFromCheckpoint — even when coldstore.Open is called WITHOUT setting
+// Config.SingleCut = true — MUST NOT unlink the sealed rewrite segment,
+// preserving exact payload + CRC, and post-drain RunMaintenanceGC returns all
+// sealed segments to zero.
+func TestSingleCutSC_P0_2_FirstCheckpointDoubleCrashBetweenPurgeAndCommitCut(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC))
+	const partID partition.PartitionID = 732
+	ptr := makePtr(21, 3, 1)
+	gid := [16]byte{0, 0, 0, 0, 0, 21, 4}
+	itemID := []byte("sc-p0-2-first-ckpt-rewrite")
+	gen2Payload := bytes.Repeat([]byte("Z"), 1024)
+
+	fs := sim.NewSimFS(sim.NewRand(732))
+	fs.SetRequireAlignedIO(coldlog.PageSize)
+	ioPool := sys.NewIOPool(0, true)
+	defer ioPool.Close()
+	readPool, err := coldlog.NewReadBufferPool(coldlog.ReadBufferPoolConfig{
+		MaxNodeBytes:   8 << 20,
+		MaxTenantBytes: 4 << 20,
+	})
+	if err != nil {
+		t.Fatalf("NewReadBufferPool: %v", err)
+	}
+	defer readPool.Close()
+	memPool, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+	if err != nil {
+		t.Fatalf("NewMemPool: %v", err)
+	}
+	defer func() { _ = memPool.Close() }()
+	mp0, err := memPool.CreatePartition(ctx, 1, partID, 1)
+	if err != nil {
+		t.Fatalf("CreatePartition: %v", err)
+	}
+	_ = mp0.Close()
+	if err := memPool.DBForGroup(1).FlushContext(ctx); err != nil {
+		t.Fatalf("initial FlushContext: %v", err)
+	}
+
+	openStack := func(singleCutCfg bool, afterPurgeErr error) (*coldlog.Store, *pebblepool.MemPartitionHandle, *coldstore.Store, *Partition, error) {
+		clog, oerr := coldlog.Open(coldlog.Config{
+			FS:                 fs,
+			Clock:              clk,
+			IOPool:             ioPool,
+			ReadPool:           readPool,
+			PartitionID:        uint32(partID),
+			Epoch:              1,
+			SegmentTargetBytes: 64 << 10,
+			FlushThreshold:     4 << 10,
+			RecoveryWorkers:    1,
+		})
+		if oerr != nil {
+			return nil, nil, nil, nil, oerr
+		}
+		mp, oerr := memPool.OpenPartition(1, partID)
+		if oerr != nil {
+			_ = clog.Close()
+			return nil, nil, nil, nil, oerr
+		}
+		idx := coldstore.NewMemBackend(mp)
+		cs, oerr := coldstore.Open(coldstore.Config{
+			SingleCut:        singleCutCfg,
+			ColdLog:          clog,
+			Index:            idx,
+			Clock:            clk,
+			DirectColdLeadMS: 1_000,
+		})
+		if oerr != nil {
+			_ = clog.Close()
+			_ = mp.Close()
+			return nil, nil, nil, nil, oerr
+		}
+		if afterPurgeErr != nil {
+			setAfterRestorePurgeHookForTest(cs, func() error { return afterPurgeErr })
+		}
+		part, oerr := Open(ctx, Config{
+			PartitionID:      partID,
+			OwnershipEpoch:   1,
+			Role:             RolePrimary,
+			ColdStore:        cs,
+			Index:            idx,
+			FS:               fs,
+			Clock:            clk,
+			DirectColdLeadMS: 1_000,
+			OnEnvelope:       func(partition.MutationEnvelope) error { return nil },
+		})
+		setAfterRestorePurgeHookForTest(cs, nil)
+		if oerr != nil {
+			_ = cs.Close()
+			_ = clog.Close()
+			_ = mp.Close()
+			return nil, nil, nil, nil, oerr
+		}
+		return clog, mp, cs, part, nil
+	}
+
+	// Step 1: Seed gen1 -> seal + flush -> CancelGroup -> colliding gen2 -> seal rewrite segment.
+	clog0, mp0, cs0, part0, err := openStack(true, nil)
+	if err != nil {
+		t.Fatalf("openStack initial: %v", err)
+	}
+	sameAt := clk.NowMS() + 20_000
+	if _, err := part0.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr, ItemID: itemID, GroupID: gid, AtMS: sameAt, Payload: bytes.Repeat([]byte("A"), 1024),
+	}); err != nil {
+		t.Fatalf("Enqueue gen1: %v", err)
+	}
+	if err := cs0.FlushAndSync(ctx); err != nil {
+		t.Fatalf("FlushAndSync(gen1): %v", err)
+	}
+	if _, err := cs0.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST(gen1): %v", err)
+	}
+	if err := cs0.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal(gen1): %v", err)
+	}
+	if err := cs0.FlushIndex(ctx); err != nil {
+		t.Fatalf("FlushIndex(gen1): %v", err)
+	}
+	if err := part0.CancelGroup(ctx, queue.CancelGroupReq{GroupScope: ptr.Scope.L4, GroupID: gid}); err != nil {
+		t.Fatalf("CancelGroup: %v", err)
+	}
+	gen2Resp, err := part0.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr, ItemID: itemID, GroupID: gid, AtMS: sameAt, Payload: gen2Payload,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue gen2: %v", err)
+	}
+	// Do NOT seal gen2's segment yet so a post-checkpoint item shares the same
+	// segment, gets ingested into Pebble, and causes PurgeAboveSeq(ckptSeq) on
+	// reopen #1 to decrement that segment's persisted manifest LiveCount to 0!
+
+	// Step 2: First checkpoint writes checkpoint.bin (pendingCut.Rewrites) and crashes BEFORE CommitCheckpointCut.
+	midCutErr := errors.New("injected crash before first CommitCheckpointCut")
+	part0.SetBeforeCommitCutHookForTest(func() error { return midCutErr })
+	if _, err := part0.Checkpoint(ctx); !errors.Is(err, midCutErr) {
+		t.Fatalf("expected midCutErr, got %v", err)
+	}
+	part0.SetBeforeCommitCutHookForTest(nil)
+	if cs0.AppliedCutSeq() != 0 {
+		t.Fatalf("expected AppliedCutSeq=0 before first CommitCheckpointCut, got %d", cs0.AppliedCutSeq())
+	}
+	// Enqueue a post-checkpoint cold item (> ckptSeq) onto the same open segment,
+	// ingest into Pebble, and seal the segment before Crash #1!
+	if _, err := part0.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr, ItemID: []byte("post-ckpt-same-seg"), GroupID: gid, AtMS: sameAt + 5_000, Payload: bytes.Repeat([]byte("P"), 256),
+	}); err != nil {
+		t.Fatalf("Enqueue post-ckpt-same-seg: %v", err)
+	}
+	if _, err := cs0.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST(post-ckpt): %v", err)
+	}
+	if err := cs0.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal(gen2+post): %v", err)
+	}
+	if err := cs0.FlushIndex(ctx); err != nil {
+		t.Fatalf("FlushIndex(gen2+post): %v", err)
+	}
+	_ = part0.Close()
+	_ = cs0.Close()
+	_ = clog0.Close()
+	_ = mp0.Close()
+	fs.Crash(sim.PowerLossDropAll)
+	if err := memPool.DBForGroup(1).Crash(); err != nil {
+		t.Fatalf("Crash #1: %v", err)
+	}
+
+	// Step 3: Reopen #1 (with SingleCut=false on coldstore.Open!) runs PurgeAboveSeq
+	// and crashes strictly BEFORE CommitCheckpointCut!
+	afterPurgeErr := errors.New("injected crash strictly between PurgeAboveSeq and CommitCheckpointCut")
+	_, _, _, _, err = openStack(false, afterPurgeErr)
+	if !errors.Is(err, afterPurgeErr) {
+		t.Fatalf("expected afterPurgeErr on reopen #1, got %v", err)
+	}
+	fs.Crash(sim.PowerLossDropAll)
+	if err := memPool.DBForGroup(1).Crash(); err != nil {
+		t.Fatalf("Crash #2: %v", err)
+	}
+
+	// Step 4: Reopen #2 (again with SingleCut=false on coldstore.Open!) MUST NOT
+	// unlink the sealed rewrite segment and MUST serve gen2 with exact payload CRC!
+	clog2, mp2, cs2, part2, err := openStack(false, nil)
+	if err != nil {
+		t.Fatalf("reopen #2 failed: %v", err)
+	}
+	defer func() {
+		_ = part2.Close()
+		_ = cs2.Close()
+		_ = clog2.Close()
+		_ = mp2.Close()
+	}()
+	qid, ok := part2.LookupQueueID(ptr)
+	if !ok {
+		t.Fatalf("expected pointer descriptor after reopen #2")
+	}
+	ci, found, err := cs2.LookupExactItem(ctx, qid, queue.HashItemID(itemID), uint64(gen2Resp.Seq))
+	if err != nil || !found {
+		t.Fatalf("LookupExactItem(gen2) after double crash: found=%v err=%v", found, err)
+	}
+	lease, err := cs2.ReadPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
+	if err != nil {
+		t.Fatalf("ReadPayloadBatch(gen2) failed (SC-P0-2 sealed rewrite segment unlinked!): %v", err)
+	}
+	body, err := decodeItemBody(lease.Payload(0))
+	lease.Release()
+	if err != nil {
+		t.Fatalf("decodeItemBody(gen2): %v", err)
+	}
+	if !bytes.Equal(body.Payload, gen2Payload) {
+		t.Fatalf("gen2 payload mismatch after double crash")
+	}
+
+	// Step 5: Drain and verify RunMaintenanceGC recycles all sealed segments to 0.
+	clk.Advance(30 * time.Second)
+	drained := drainAllPointers(t, ctx, part2, []queue.PointerKey{ptr})[ptr]
+	if len(drained) != 1 || !bytes.Equal(drained[0].payload, gen2Payload) {
+		t.Fatalf("unexpected drained items: %+v", drained)
+	}
+	if _, err := part2.Checkpoint(ctx); err != nil {
+		t.Fatalf("post-drain Checkpoint: %v", err)
+	}
+	if err := cs2.FlushAndSeal(ctx); err != nil {
+		t.Fatalf("FlushAndSeal: %v", err)
+	}
+	if _, err := cs2.RunMaintenanceGC(ctx, coldstore.MaintenanceGCConfig{
+		RelocateLiveRatio:   0.99,
+		MaxRelocateSegments: 8,
+	}); err != nil {
+		t.Fatalf("RunMaintenanceGC post-drain: %v", err)
+	}
+	if ds := cs2.DiskStats(); ds.SealedSegments != 0 || ds.TotalSegmentBytes != 0 {
+		t.Fatalf("expected 0 sealed segments/bytes post-drain, got %+v", ds)
+	}
+}
+
+// TestSingleCutSC_P1_1_TrailingFlushIndexFailureNoWatermarkInversion verifies SC-P1-1:
+// When CommitCheckpointCut commits its Pebble Apply batch and ONLY the trailing
+// FlushIndex fails transiently (without restarting), Partition NEVER leaves
+// AppliedCutSeq > CheckpointSeq in memory, keeps WALReclaimFloor > 0 until flush
+// succeeds, and a subsequent Checkpoint() succeeds cleanly.
+func TestSingleCutSC_P1_1_TrailingFlushIndexFailureNoWatermarkInversion(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("normal_checkpoint", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 12, 3, 3, 0, 0, 0, time.UTC))
+		r, faultIdx := openFaultBackendReplica(t, 733, clk, 733, true, nil)
+		defer r.close()
+
+		ptr := makePtr(21, 4, 1)
+		gid := [16]byte{0, 0, 0, 0, 0, 21, 5}
+		e1, err := r.part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr, ItemID: []byte("flush-fail-1"), GroupID: gid,
+			AtMS: clk.NowMS() + 10_000, Payload: []byte("p1"),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		if _, err := r.part.Checkpoint(ctx); err != nil {
+			t.Fatalf("baseline Checkpoint: %v", err)
+		}
+		if err := r.part.CancelItem(ctx, queue.CancelItemReq{Pointer: ptr, ItemIDHash: e1.ItemKey, GroupID: gid}); err != nil {
+			t.Fatalf("CancelItem: %v", err)
+		}
+
+		// Fail ONLY the trailing FlushIndex inside CommitCheckpointCut (after Apply commits!).
+		flushErr := errors.New("injected transient trailing FlushIndex failure")
+		r.part.SetBeforeCommitCutHookForTest(func() error {
+			faultIdx.mu.Lock()
+			faultIdx.failNextFlush = true
+			faultIdx.flushErr = flushErr
+			faultIdx.mu.Unlock()
+			return nil
+		})
+		_, err = r.part.Checkpoint(ctx)
+		r.part.SetBeforeCommitCutHookForTest(nil)
+		if !errors.Is(err, flushErr) {
+			t.Fatalf("expected trailing FlushIndex error, got %v", err)
+		}
+
+		// Zero watermark inversion: AppliedCutSeq MUST be <= CheckpointSeq!
+		appliedCut := r.cstore.AppliedCutSeq()
+		ckptSeq := uint64(r.part.CheckpointSeq())
+		if appliedCut > ckptSeq {
+			t.Fatalf("SC-P1-1 watermark inversion: AppliedCutSeq=%d > CheckpointSeq=%d", appliedCut, ckptSeq)
+		}
+		if r.cstore.HasInFlightCut() {
+			t.Fatalf("expected HasInFlightCut()=false once Apply committed")
+		}
+		if floor := r.part.WALReclaimFloor(); floor == 0 {
+			t.Fatalf("expected WALReclaimFloor > 0 while trailing FlushIndex is pending")
+		}
+
+		// Subsequent Checkpoint() flushes Pebble cleanly and releases WALReclaimFloor to 0.
+		if _, err := r.part.Checkpoint(ctx); err != nil {
+			t.Fatalf("subsequent Checkpoint after trailing flush failure: %v", err)
+		}
+		if floor := r.part.WALReclaimFloor(); floor != 0 {
+			t.Fatalf("expected WALReclaimFloor == 0 after recovery Checkpoint, got %d", floor)
+		}
+		if r.cstore.AppliedCutSeq() != uint64(r.part.CheckpointSeq()) {
+			t.Fatalf("AppliedCutSeq=%d != CheckpointSeq=%d after recovery Checkpoint",
+				r.cstore.AppliedCutSeq(), r.part.CheckpointSeq())
+		}
+	})
+
+	t.Run("external_ack_checkpoint_persisted", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Date(2026, 12, 3, 4, 0, 0, 0, time.UTC))
+		r, faultIdx := openFaultBackendReplica(t, 734, clk, 734, false, nil)
+		defer r.close()
+
+		ptr := makePtr(21, 5, 1)
+		gid := [16]byte{0, 0, 0, 0, 0, 21, 6}
+		e1, err := r.part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer: ptr, ItemID: []byte("ext-flush-fail-1"), GroupID: gid,
+			AtMS: clk.NowMS() + 10_000, Payload: []byte("p1"),
+		})
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		info1, err := r.part.Checkpoint(ctx)
+		if err != nil {
+			t.Fatalf("baseline external Checkpoint: %v", err)
+		}
+		if err := r.part.AckCheckpointPersisted(info1.CheckpointSeq, info1.CheckpointWALSeq); err != nil {
+			t.Fatalf("baseline AckCheckpointPersisted: %v", err)
+		}
+
+		if err := r.part.CancelItem(ctx, queue.CancelItemReq{Pointer: ptr, ItemIDHash: e1.ItemKey, GroupID: gid}); err != nil {
+			t.Fatalf("CancelItem: %v", err)
+		}
+		info2, err := r.part.Checkpoint(ctx)
+		if err != nil {
+			t.Fatalf("external Checkpoint #2: %v", err)
+		}
+
+		// Fail trailing FlushIndex inside CommitCheckpointCut during AckCheckpointPersisted.
+		faultIdx.mu.Lock()
+		faultIdx.failNextFlush = true
+		faultIdx.flushErr = errors.New("injected external trailing FlushIndex failure")
+		faultIdx.mu.Unlock()
+		if err := r.part.AckCheckpointPersisted(info2.CheckpointSeq, info2.CheckpointWALSeq); err == nil {
+			t.Fatalf("expected flush error from AckCheckpointPersisted on injected FlushIndex failure")
+		}
+
+		if gotCut, gotCkpt := r.cstore.AppliedCutSeq(), uint64(r.part.CheckpointSeq()); gotCut > gotCkpt {
+			t.Fatalf("SC-P1-1 external watermark inversion: AppliedCutSeq=%d > CheckpointSeq=%d", gotCut, gotCkpt)
+		}
+		if r.cstore.HasInFlightCut() {
+			t.Fatalf("expected HasInFlightCut()=false once Apply committed")
+		}
+		if floor := r.part.WALReclaimFloor(); floor == 0 {
+			t.Fatalf("expected WALReclaimFloor > 0 while external trailing FlushIndex is pending")
+		}
+
+		// Subsequent Checkpoint + AckCheckpointPersisted flushes cleanly and releases WALReclaimFloor to 0.
+		info3, err := r.part.Checkpoint(ctx)
+		if err != nil {
+			t.Fatalf("subsequent external Checkpoint: %v", err)
+		}
+		if err := r.part.AckCheckpointPersisted(info3.CheckpointSeq, info3.CheckpointWALSeq); err != nil {
+			t.Fatalf("recovery AckCheckpointPersisted: %v", err)
+		}
+		if floor := r.part.WALReclaimFloor(); floor != 0 {
+			t.Fatalf("expected WALReclaimFloor == 0 after recovery external Checkpoint, got %d", floor)
+		}
+	})
+}
+
+// TestEnqueueBatchRollbackRestoresQIDSeqOnNonZeroStripe verifies P2-2:
+// OpEnqueueBatch rollback compares desc.QueueIDSeqNum(qid) (not packed qid)
+// against savedQIDHighWater so existing pointers on stripes > 0 do not block
+// qidSeq rollback when a batch fails and rolls back cleanly.
+func TestEnqueueBatchRollbackRestoresQIDSeqOnNonZeroStripe(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC))
+	r := newTestReplica(t, 9501, clk, 950, 1, RolePrimary, nil)
+	now := clk.NowMS()
+
+	// Find two distinct pointers that both map to a non-zero stripe (> 0).
+	var ptrExisting, ptrNew queue.PointerKey
+	for i := uint64(1); i < 10_000; i++ {
+		cand := makePtr(10, 10, i)
+		if cand.StripeIndex() == 0 {
+			continue
+		}
+		if ptrExisting == (queue.PointerKey{}) {
+			ptrExisting = cand
+		} else if cand.StripeIndex() == ptrExisting.StripeIndex() && cand != ptrExisting {
+			ptrNew = cand
+			break
+		}
+	}
+	if ptrExisting == (queue.PointerKey{}) || ptrNew == (queue.PointerKey{}) {
+		t.Fatal("failed to find two pointers on the same non-zero stripe")
+	}
+
+	// Materialize ptrExisting on stripe > 0 so st.liveQIDs contains a packed qid
+	// whose raw uint64 value has high stripe bits > savedQIDHighWater.
+	if _, err := r.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptrExisting, ItemID: []byte("existing"), GroupID: makeGroupID(now, 1), AtMS: now, Payload: []byte("e"),
+	}); err != nil {
+		t.Fatalf("enqueue existing: %v", err)
+	}
+	savedHW := r.part.qidSeq.HighWater()
+
+	// Construct an OpEnqueueBatch that inserts item 1 on ptrNew (allocating a
+	// fresh qid on the same non-zero stripe), then hits a coldstore write error
+	// on item 2 (far-future direct cold) after closing coldstore/halting? Even
+	// cleaner: inject a single-shot Apply/Write error via a faulty coldstore or
+	// fail item 2 via invalid arg? Pre-validation checks invalid arg before
+	// inserting, whereas a canceled context fails item 2's cold PutDirectCold!
+	r.part.cfg.DirectColdLeadMS = 1_000
+	// Force item 2 to fail inside applyEnqueueOneInternalLocked by using a
+	// duplicate coldstore or cancelled context on item 2: set an invalid
+	// canceled ctx only during item 2? Actually, a pointer whose direct-cold
+	// fails when ctx is already canceled fails item 1 if item 1 is direct-cold,
+	// whereas item 1 is hot (no ctx check) and item 2 is direct-cold (ctx err)!
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	env, err := r.part.PrepareEnvelope([]WALOp{{
+		Kind:  OpEnqueueBatch,
+		NowMS: now,
+		Items: []WALOp{
+			{
+				Kind:    OpEnqueue,
+				NowMS:   now,
+				Pointer: ptrNew,
+				ItemKey: queue.HashItemID([]byte("batch-hot-1")),
+				ItemID:  []byte("batch-hot-1"),
+				GroupID: makeGroupID(now, 2),
+				AtMS:    now,
+				Payload: []byte("hot"),
+			},
+			{
+				Kind:    OpEnqueue,
+				NowMS:   now,
+				Pointer: ptrNew,
+				ItemKey: queue.HashItemID([]byte("batch-cold-2")),
+				ItemID:  []byte("batch-cold-2"),
+				GroupID: makeGroupID(now, 3),
+				AtMS:    now + 60_000, // direct cold -> hits canceledCtx
+				Payload: []byte("cold"),
+			},
+		},
+	}})
+	if err != nil {
+		t.Fatalf("PrepareEnvelope: %v", err)
+	}
+	if err := r.part.ApplyEnvelope(canceledCtx, env); err == nil {
+		t.Fatalf("expected batch failure on canceled context for direct-cold item 2")
+	}
+	if gotHW := r.part.qidSeq.HighWater(); gotHW != savedHW {
+		t.Fatalf("P2-2: qidSeq HighWater=%d after rollback on non-zero stripe %d, want %d",
+			gotHW, ptrExisting.StripeIndex(), savedHW)
+	}
+}
+
+// TestHasPendingSequentialEnqueueChecksPointerFlagFIFO verifies P2-3:
+// hasPendingSequentialEnqueueLocked uses the shared isSequentialEnqueueOp
+// helper so staged OpEnqueue records carrying PointerFlagFIFO (with
+// Sequential=false) are recognized identically to Sequential=true.
+func TestHasPendingSequentialEnqueueChecksPointerFlagFIFO(t *testing.T) {
+	clk := sim.NewSimClock(time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC))
+	r := newTestReplica(t, 9502, clk, 951, 1, RolePrimary, func(c *Config) {
+		c.DeferEngineApply = true
+	})
+	ptr := makePtr(11, 11, 1)
+	now := clk.NowMS()
+
+	env, err := EncodeEnvelope(951, 1, 1, []WALOp{{
+		Kind:         OpEnqueue,
+		NowMS:        now,
+		Pointer:      ptr,
+		ItemKey:      queue.HashItemID([]byte("flag-fifo-only")),
+		ItemID:       []byte("flag-fifo-only"),
+		GroupID:      makeGroupID(now, 1),
+		AtMS:         now,
+		Sequential:   false,
+		PointerFlags: queue.PointerFlagFIFO,
+		Payload:      []byte("p"),
+	}})
+	if err != nil {
+		t.Fatalf("EncodeEnvelope: %v", err)
+	}
+	if err := r.part.StageEnvelope(env); err != nil {
+		t.Fatalf("StageEnvelope: %v", err)
+	}
+	r.part.commitMu.Lock()
+	got := r.part.hasPendingSequentialEnqueueLocked(ptr)
+	r.part.commitMu.Unlock()
+	if !got {
+		t.Fatalf("P2-3: hasPendingSequentialEnqueueLocked returned false for PointerFlagFIFO-only staged enqueue")
+	}
+}
+
+// TestExternalCheckpointAbortAndOffCommitMuAck verifies P2-4:
+//  1. AbortExternalCheckpoint cancels an unacknowledged external checkpoint,
+//     merging coldstore inFlightCut back into activeCut so a fresh Checkpoint
+//     succeeds without data loss.
+//  2. AckCheckpointPersisted returns an explicit error on sequence mismatch
+//     and runs coldstore CommitCheckpointCut/FlushIndex off commitMu.
+func TestExternalCheckpointAbortAndOffCommitMuAck(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC))
+	r := newTestReplica(t, 9503, clk, 952, 1, RolePrimary, func(c *Config) {
+		c.FS = nil
+		c.DirectColdLeadMS = 1_000
+	})
+	ptr := makePtr(12, 12, 1)
+	now := clk.NowMS()
+	gid := makeGroupID(now, 1)
+
+	e1, err := r.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr, ItemID: []byte("ext-a"), GroupID: gid, AtMS: now + 10_000, Payload: []byte("a"),
+	})
+	if err != nil || !e1.DirectCold {
+		t.Fatalf("enqueue ext-a: %+v err=%v", e1, err)
+	}
+	base, err := r.part.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("base Checkpoint: %v", err)
+	}
+	if err := r.part.AckCheckpointPersisted(base.CheckpointSeq+99, base.CheckpointWALSeq); err == nil {
+		t.Fatalf("expected error on mismatched AckCheckpointPersisted seq")
+	}
+	if err := r.part.AckCheckpointPersisted(base.CheckpointSeq, base.CheckpointWALSeq); err != nil {
+		t.Fatalf("base AckCheckpointPersisted: %v", err)
+	}
+
+	if err := r.part.CancelItem(ctx, queue.CancelItemReq{Pointer: ptr, ItemIDHash: e1.ItemKey, GroupID: gid}); err != nil {
+		t.Fatalf("CancelItem: %v", err)
+	}
+	if _, err := r.part.Checkpoint(ctx); err != nil {
+		t.Fatalf("Checkpoint #2: %v", err)
+	}
+	if !r.cstore.HasInFlightCut() {
+		t.Fatalf("expected HasInFlightCut=true before AbortExternalCheckpoint")
+	}
+
+	// Abort external checkpoint -> inFlightCut merges back into activeCut cleanly.
+	r.part.AbortExternalCheckpoint()
+	if r.cstore.HasInFlightCut() {
+		t.Fatalf("expected HasInFlightCut=false after AbortExternalCheckpoint")
+	}
+	if r.part.PendingCutSize() == 0 {
+		t.Fatalf("expected activeCut to retain merged deferred delete after AbortExternalCheckpoint")
+	}
+
+	// Subsequent Checkpoint + AckCheckpointPersisted commits cleanly.
+	info3, err := r.part.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("Checkpoint #3 after abort: %v", err)
+	}
+	if err := r.part.AckCheckpointPersisted(info3.CheckpointSeq, info3.CheckpointWALSeq); err != nil {
+		t.Fatalf("AckCheckpointPersisted #3: %v", err)
+	}
+	if r.part.PendingCutSize() != 0 || r.cstore.AppliedCutSeq() != uint64(info3.CheckpointSeq) {
+		t.Fatalf("unexpected post-ack state: pending=%d appliedCut=%d want=%d",
+			r.part.PendingCutSize(), r.cstore.AppliedCutSeq(), info3.CheckpointSeq)
+	}
+}
+
+// TestRetryInFlightCutPreservesCheckpointWALSeq verifies P2-5:
+// when a Phase 2c CommitCheckpointCut failure leaves inFlightCut pinned and a
+// subsequent Checkpoint() drains that inFlightCut, Partition.checkpointWALSeq
+// advances to the saved inFlightCutWALSeq (GroupLSN space) rather than 0.
+func TestRetryInFlightCutPreservesCheckpointWALSeq(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 9, 4, 0, 0, 0, 0, time.UTC))
+	r, faultIdx := openFaultBackendReplica(t, 9504, clk, 953, true, func(c *Config) {
+		c.DirectColdLeadMS = 1_000
+	})
+	ptr := makePtr(13, 13, 1)
+	now := clk.NowMS()
+	gid := makeGroupID(now, 1)
+
+	// Apply an envelope whose GroupLSN (1000) is strictly larger than FirstSeq (1).
+	env, err := EncodeEnvelope(953, 1, 1, []WALOp{{
+		Kind:    OpEnqueue,
+		NowMS:   now,
+		Pointer: ptr,
+		ItemKey: queue.HashItemID([]byte("walseq-item")),
+		ItemID:  []byte("walseq-item"),
+		GroupID: gid,
+		AtMS:    now + 10_000,
+		Payload: []byte("body"),
+	}})
+	if err != nil {
+		t.Fatalf("EncodeEnvelope: %v", err)
+	}
+	env.GroupLSN = 1000
+	if err := r.part.ApplyEnvelope(ctx, env); err != nil {
+		t.Fatalf("ApplyEnvelope: %v", err)
+	}
+
+	// Fail Phase 2c CommitCheckpointCut Apply so checkpoint.bin is renamed and
+	// inFlightCut stays pinned with inFlightCutWALSeq = 1000.
+	faultIdx.mu.Lock()
+	faultIdx.failNextApply = true
+	faultIdx.applyErr = errors.New("injected transient Phase 2c apply error")
+	faultIdx.mu.Unlock()
+	if _, err := r.part.Checkpoint(ctx); err == nil {
+		t.Fatalf("expected Phase 2c Checkpoint error")
+	}
+
+	// Next Checkpoint drains inFlightCut and must preserve CheckpointWALSeq == 1000.
+	info, err := r.part.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("retry Checkpoint: %v", err)
+	}
+	r.part.commitMu.Lock()
+	gotWALSeq := r.part.checkpointWALSeq
+	r.part.commitMu.Unlock()
+	if info.CheckpointWALSeq != 1000 || gotWALSeq != 1000 {
+		t.Fatalf("P2-5: CheckpointWALSeq lost on retry: info=%d part=%d, want 1000",
+			info.CheckpointWALSeq, gotWALSeq)
+	}
+}
+
+// TestSingleCutAbortCheckpointThenSpillPreservesIndexSymmetry is a regression
+// test for the P0 bug discovered by everystate on QueueV2SingleCut_Hardened.cfg
+// when AbortCheckpoint was added:
+//  1. Cold item K (enqSeq=1, at=t1) sits in Pebble with ckptSeq=0.
+//  2. BeginCheckpointCut(1) raises EffectiveDurableCut to 1.
+//  3. Reschedule K to hot at t2 places <<K, 1, t1>> in activeCut.deletes.
+//  4. Phase 2a fails and AbortCheckpointCut() lowers EffectiveDurableCut back to 0.
+//  5. Spilling hot K (enqSeq=1, at=t2) MUST route into activeCut.rewrites
+//     (NOT directly to Pebble) because activeCut.deletes still holds (K, 1).
+func TestSingleCutAbortCheckpointThenSpillPreservesIndexSymmetry(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 9, 5, 0, 0, 0, 0, time.UTC))
+	r := newTestReplica(t, 9505, clk, 954, 1, RolePrimary, func(c *Config) {
+		c.FS = nil
+		c.DirectColdLeadMS = 1_000
+	})
+	ptr := makePtr(14, 14, 1)
+	now := clk.NowMS()
+	gid := makeGroupID(now, 1)
+
+	t1 := now + 20_000
+	t2 := now + 100 // hot (< DirectColdLeadMS)
+	e1, err := r.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr, ItemID: []byte("abort-spill-k"), GroupID: gid, AtMS: t1, Payload: []byte("v1"),
+	})
+	if err != nil || !e1.DirectCold {
+		t.Fatalf("enqueue k: %+v err=%v", e1, err)
+	}
+	// Flush item 1 into Pebble SST while ckptSeq == 0.
+	if err := r.cstore.FlushAndSync(ctx); err != nil {
+		t.Fatalf("FlushAndSync: %v", err)
+	}
+	if _, err := r.cstore.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST: %v", err)
+	}
+
+	// Start external Checkpoint (raises EffectiveDurableCut to 1), then reschedule
+	// K to hot at t2 (defers delete of (K, enqSeq=1, t1) into activeCut.deletes).
+	if _, err := r.part.Checkpoint(ctx); err != nil {
+		t.Fatalf("external Checkpoint #1: %v", err)
+	}
+	if err := r.part.MutateItemByID(ctx, queue.MutateItemByIDReq{
+		ItemIDHash: e1.ItemKey, Pointer: &ptr, HasAtMS: true, NewAtMS: t2,
+	}); err != nil {
+		t.Fatalf("MutateItemByID reschedule to hot: %v", err)
+	}
+
+	// Abort Checkpoint #1 (simulating Phase 2a error -> EffectiveDurableCut drops to 0).
+	r.part.AbortExternalCheckpoint()
+
+	// Spill hot K (enqSeq=1, at=t2) to cold under low-memory reclaim.
+	if freed := r.part.TryReclaimBytes(1 << 20); freed <= 0 {
+		t.Fatalf("expected TryReclaimBytes to spill hot K, freed=%d", freed)
+	}
+
+	// Commit a real Checkpoint + Ack and verify K is delivered cleanly at t2
+	// with zero data loss and zero orphaned 0x79 keys!
+	info, err := r.part.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("Checkpoint #2: %v", err)
+	}
+	if err := r.part.AckCheckpointPersisted(info.CheckpointSeq, info.CheckpointWALSeq); err != nil {
+		t.Fatalf("AckCheckpointPersisted #2: %v", err)
+	}
+	clk.Advance(time.Second)
+	cl, err := r.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 30_000})
+	if err != nil || len(cl.Items) != 1 || cl.Items[0].ItemKey != e1.ItemKey || cl.Items[0].AtMS != t2 {
+		t.Fatalf("P0 abort+spill lost or corrupted item K: got %+v err=%v", cl.Items, err)
+	}
+	if err := r.part.AckLease(ctx, AckLeaseReq{ItemKey: cl.Items[0].ItemKey, Token: cl.Items[0].Token}); err != nil {
+		t.Fatalf("AckLease K: %v", err)
+	}
+	info3, err := r.part.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("Checkpoint #3: %v", err)
+	}
+	if err := r.part.AckCheckpointPersisted(info3.CheckpointSeq, info3.CheckpointWALSeq); err != nil {
+		t.Fatalf("AckCheckpointPersisted #3: %v", err)
+	}
+	// Verify raw Pebble 0x79 and 0x7B are both 0 (zero orphaned order key at t1!).
+	it, err := r.memPart.NewIter([]byte{coldstore.FamilyOrder}, []byte{coldstore.FamilyExactItem + 1})
+	if err != nil {
+		t.Fatalf("NewIter: %v", err)
+	}
+	defer func() { _ = it.Close() }()
+	if it.First() {
+		t.Fatalf("orphaned Pebble key left after AbortCheckpoint+Spill drain: family=0x%x", it.LogicalKey()[0])
 	}
 }

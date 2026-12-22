@@ -129,6 +129,18 @@ type ckptGroupPtrEntry struct {
 	ptrs []ckptGroupPtrCount
 }
 
+type ckptFIFOPointer struct {
+	ptr         queue.PointerKey
+	expireAtSec uint32
+}
+
+type ckptRemovedItem struct {
+	key         queue.ItemKey
+	enqSeq      uint64
+	removeSeq   uint64
+	removeAtSec uint32
+}
+
 type checkpointSnapshot struct {
 	partID           partition.PartitionID
 	epoch            partition.OwnershipEpoch
@@ -153,7 +165,9 @@ type checkpointSnapshot struct {
 	pointerPriorities []ckptPtrPrio
 	scopePauses       []ckptScopePause
 	groupPtrs         []ckptGroupPtrEntry
-	fifoPointers      []queue.PointerKey
+	fifoPointers      []ckptFIFOPointer
+	removedFloorSeq   uint64
+	removedItems      []ckptRemovedItem
 
 	seenEntries []seenRingEntry
 	seenMaxSec  uint32
@@ -254,9 +268,14 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 			var retryNotifs []readyNotification
 			p.commitMu.Lock()
 			if !p.closed && p.applyErr == nil {
-				_ = p.finishAppliedCutLocked(ctx, partition.PartitionSeq(pendingCut.CutSeq), 0, false, &retryNotifs)
+				retryWALSeq := p.inFlightCutWALSeq
+				if retryWALSeq == 0 {
+					retryWALSeq = pendingCut.CutSeq
+				}
+				_ = p.finishAppliedCutLocked(ctx, partition.PartitionSeq(pendingCut.CutSeq), retryWALSeq, false, &retryNotifs)
 				p.hasPendingExternalCut = false
 				p.pendingExternalCut = coldstore.CheckpointCut{}
+				p.inFlightCutWALSeq = 0
 				p.dirtyCheckpoint = true
 			}
 			p.commitMu.Unlock()
@@ -299,6 +318,12 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		p.dirtyCheckpoint = true
 	}
 	if p.reconcileCanceledRunsLocked() {
+		p.dirtyCheckpoint = true
+	}
+	if p.pruneIdleFIFOPointersLocked(msToSec(p.lastAppliedNowMS)) {
+		p.dirtyCheckpoint = true
+	}
+	if p.tracker.pruneRemovedItems(uint64(p.appliedSeq), msToSec(p.lastAppliedNowMS)) {
 		p.dirtyCheckpoint = true
 	}
 	if p.cfg.FS != nil && p.hasCheckpointed &&
@@ -351,10 +376,14 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		return CheckpointInfo{}, err
 	}
 	snap.pendingCut = pendingCut
+	p.inFlightCutWALSeq = appliedWALSeq
 	cutActive := true
 	defer func() {
 		if cutActive {
 			p.cold.AbortCheckpointCut()
+			p.commitMu.Lock()
+			p.inFlightCutWALSeq = 0
+			p.commitMu.Unlock()
 		}
 	}()
 	p.commitMu.Unlock()
@@ -463,11 +492,13 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		snapshotChangedInPhase3 := p.finishAppliedCutLocked(ctx, appliedPartSeq, appliedWALSeq, noLiveCold, &phase3ReconcileNotifs)
 		p.minUncheckpointedWALSeq = p.ckptInFlightMinWALSeq
 		p.dirtyCheckpoint = p.ckptInFlightDirty || snapshotChangedInPhase3 || phase2cFlushErr != nil
+		p.inFlightCutWALSeq = 0
 		clearInFlight = false
 		p.ckptInFlight = false
 	} else {
 		p.pendingExternalCut = snap.pendingCut
 		p.hasPendingExternalCut = true
+		p.inFlightCutWALSeq = appliedWALSeq
 		cutActive = false
 		if p.reconcileDirtyColdCancelQIDsWithOptionsLocked(ctx, &phase3ReconcileNotifs, false) ||
 			p.reconcileEmptyColdStoreLocked(&phase3ReconcileNotifs) ||
@@ -517,7 +548,13 @@ func (p *Partition) finishAppliedCutLocked(
 	p.coldMutateGen.Add(1)
 	p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(appliedPartSeq), liveNoLiveCold)
 	prunedScope := p.tracker.pruneScopeCancelsUpTo(uint64(appliedPartSeq), liveMinInProg, liveNoLiveCold)
-	snapshotChanged := reconciledDirty || reconciledEmptyCold || reconciledStranded || reconciledRuns || p.tracker.hasDirtyColdCancelQIDs() ||
+	// Deterministically prune expired removedItems and idle FIFO pointers on
+	// the replicated WAL state (p.appliedSeq / lastAppliedNowMS) so Phase 3
+	// never wipes post-capture removedItems and never diverges across Primary,
+	// Follower, or Crash-Replay.
+	prunedRemoved := p.tracker.pruneRemovedItems(uint64(p.appliedSeq), msToSec(p.lastAppliedNowMS))
+	prunedFIFO := p.pruneIdleFIFOPointersLocked(msToSec(p.lastAppliedNowMS))
+	snapshotChanged := reconciledDirty || reconciledEmptyCold || reconciledStranded || reconciledRuns || prunedRemoved || prunedFIFO || p.tracker.hasDirtyColdCancelQIDs() ||
 		(liveNoLiveCold && !snapshotNoLiveCold && (prunedScope || prunedShadow))
 
 	if appliedPartSeq > p.checkpointSeq {
@@ -553,229 +590,242 @@ func (p *Partition) reconcileDirtyColdCancelQIDsWithOptionsLocked(ctx context.Co
 	var metaFilteredBuf []coldstore.ColdItem
 
 	for _, packed := range batch {
-		stripeIdx, qid := unpackQID(packed)
-		st := &p.stripes[stripeIdx]
-
-		st.mu.Lock()
-		h, d, ok := st.store.LookupByID(qid)
-		if !ok {
-			st.mu.Unlock()
-			p.tracker.clearDirtyColdCancelQID(packed)
-			continue
-		}
-		ptr, hasPtr := st.store.PointerKeyFor(d)
-		curCold := d.ColdCount()
-		curMinAt, curHeadSeq, hasCurCold := st.store.ColdMeta(h)
-		if curCold == 0 && d.CanRelease() && !d.HasFlag(desc.FlagParked) {
-			if p.maybeReleaseEmptyPointerLocked(st, h, d) {
-				if hasPtr {
-					p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
-				}
-				reconciledAny = true
-			}
-			st.mu.Unlock()
-			p.tracker.clearDirtyColdCancelQID(packed)
-			continue
-		}
-		st.mu.Unlock()
-
-		if !hasPtr || curCold == 0 || queue.IsFinalizePointer(ptr) {
-			p.tracker.clearDirtyColdCancelQID(packed)
-			continue
-		}
-
-		inProgOnPtr := p.inProg.CountByPointer(ptr)
-		scanLimit := int(curCold) + inProgOnPtr + 64
-		maxScanLimit := max(scanLimit*4, 1<<20)
-		var coldItems []coldstore.ColdItem
-		saturated := false
-		for {
-			var err error
-			coldItems, err = p.cold.ScanDueOrder(ctx, qid, math.MaxInt64, scanLimit)
-			if err != nil {
-				saturated = true
-				break
-			}
-			if len(coldItems) < scanLimit {
-				break
-			}
-			if scanLimit >= maxScanLimit {
-				saturated = true
-				break
-			}
-			nextLimit := scanLimit * 2
-			if nextLimit > maxScanLimit {
-				nextLimit = maxScanLimit
-			}
-			scanLimit = nextLimit
-		}
-		if saturated {
-			continue
-		}
-
-		// Exclude confirmed inProg leases on this pointer (provisional cold
-		// reservations remain part of ColdCount until ConfirmLease/Cancel).
-		unclaimedBuf = unclaimedBuf[:0]
-		for _, ci := range coldItems {
-			if ip, inIP := p.inProg.Get(ci.ItemKey); inIP && ip.IsCold && ip.QueueID == qid && ip.EnqueueSeq == ci.EnqueueSeq {
-				continue
-			}
-			unclaimedBuf = append(unclaimedBuf, ci)
-		}
-
-		metaFilteredBuf = metaFilteredBuf[:0]
-		filtered, needPayloadCheck := p.tracker.filterColdCandidatesMeta(ptr, unclaimedBuf, metaFilteredBuf)
-
-		// Collect cold rows canceled by rules that RunMaintenanceGC cannot sweep
-		// on its own (windowed BulkCancel and shadow itemCancels, which do not
-		// write 0x7C|0x02 or 0x7C|0x03 watermarks to coldstore) so they are
-		// deleted via Single-Cut overlay and their segments recycle cleanly.
-		var toDelete []coldstore.ColdItem
-		if len(filtered) < len(unclaimedBuf) && p.tracker.hasAnyItemCancelAtomic.Load() {
-			for _, ci := range unclaimedBuf {
-				if ci.Flags&queue.ItemFlagFinalize == 0 && p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq) {
-					toDelete = append(toDelete, ci)
-				}
-			}
-		}
-
-		var exactLiveCount uint32
-		exactMinAtMS := desc.EmptyWatermarkMS
-		var exactMinSeq uint64
-		skipApply := false
-
-		if !needPayloadCheck || len(filtered) == 0 {
-			for _, ci := range filtered {
-				if exactLiveCount == 0 {
-					exactMinAtMS = ci.AtMS
-					exactMinSeq = ci.EnqueueSeq
-				}
-				exactLiveCount++
-			}
-		} else if p.Role() == RoleFollower {
-			// Followers never read coldlog payloads. Resolve windowed BulkCancel
-			// candidates in RAM using ptrGroups[packed], which tracks the exact
-			// 16-byte GroupIDs still live on this pointer (with bulk-canceled
-			// groups already removed by removeGroupsMatchingBulkCancel).
-			liveGroups := p.liveGroupIDsForPointer(packed)
-			for _, ci := range filtered {
-				isFin := ci.Flags&queue.ItemFlagFinalize != 0
-				if !isFin && ci.GroupIDHash != 0 && p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq) {
-					alive := false
-					for _, gid := range liveGroups {
-						if groupIDHash64(gid) == ci.GroupIDHash &&
-							!p.tracker.isCanceled(ci.ItemKey, gid, ptr.Scope.L4, ci.EnqueueSeq) {
-							alive = true
-							break
-						}
-					}
-					if !alive {
-						toDelete = append(toDelete, ci)
-						continue
-					}
-				}
-				if exactLiveCount == 0 {
-					exactMinAtMS = ci.AtMS
-					exactMinSeq = ci.EnqueueSeq
-				}
-				exactLiveCount++
-			}
-		} else {
-			var needRefs []coldlog.PayloadRef
-			var needPos []int
-			for idx, ci := range filtered {
-				isFin := ci.Flags&queue.ItemFlagFinalize != 0
-				if !isFin && (ci.GroupIDHash == 0 || p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq)) {
-					if ci.Ref.SegmentID == 0 {
-						skipApply = true
-						break
-					}
-					needRefs = append(needRefs, ci.Ref)
-					needPos = append(needPos, idx)
-				}
-			}
-			canceledIdx := make(map[int]struct{}, len(needPos))
-			if !skipApply && len(needRefs) > 0 {
-				if err := func() error {
-					lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), needRefs)
-					if rerr != nil {
-						return rerr
-					}
-					defer lease.Release()
-					for i, pos := range needPos {
-						body, derr := decodeItemBody(lease.Payload(i))
-						if derr != nil {
-							return derr
-						}
-						ci := filtered[pos]
-						if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
-							p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
-							canceledIdx[pos] = struct{}{}
-						}
-					}
-					return nil
-				}(); err != nil {
-					skipApply = true
-				}
-			}
-			if !skipApply {
-				for idx, ci := range filtered {
-					if _, canceled := canceledIdx[idx]; canceled {
-						toDelete = append(toDelete, ci)
-						continue
-					}
-					if exactLiveCount == 0 {
-						exactMinAtMS = ci.AtMS
-						exactMinSeq = ci.EnqueueSeq
-					}
-					exactLiveCount++
-				}
-			}
-		}
-
-		if skipApply {
-			continue
-		}
-
-		if len(toDelete) > 0 {
-			if !allowColdDelete {
-				// Leave dirtyColdCancelQID armed so the next Checkpoint's Phase 1
-				// deletes these rows into activeCut BEFORE BeginCheckpointCut,
-				// keeping post-checkpoint PendingCutSize() == 0.
-				continue
-			}
-			p.coldMutateGen.Add(1)
-			for _, ci := range toDelete {
-				if derr := p.cold.DeleteItemWithWALSeq(ctx, qid, ci.AtMS, ci.ItemKey, ci.EnqueueSeq, 0); derr != nil {
-					skipApply = true
-					break
-				}
-			}
-			if skipApply {
-				continue
-			}
+		if p.reconcileOneColdCancelQIDLocked(ctx, packed, allowColdDelete, 0, notifications, &unclaimedBuf, &metaFilteredBuf) {
 			reconciledAny = true
 		}
+	}
 
-		st.mu.Lock()
-		if h2, d2, ok2 := st.store.LookupByID(qid); ok2 {
-			newMinAt := desc.EmptyWatermarkMS
-			var newHeadSeq uint64
-			if exactLiveCount > 0 {
-				newMinAt = exactMinAtMS
-				newHeadSeq = exactMinSeq
+	return reconciledAny
+}
+
+func (p *Partition) reconcileOneColdCancelQIDLocked(
+	ctx context.Context,
+	packed uint64,
+	allowColdDelete bool,
+	deleteWALSeq uint64,
+	notifications *[]readyNotification,
+	unclaimedBuf *[]coldstore.ColdItem,
+	metaFilteredBuf *[]coldstore.ColdItem,
+) bool {
+	stripeIdx, qid := unpackQID(packed)
+	st := &p.stripes[stripeIdx]
+
+	st.mu.Lock()
+	h, d, ok := st.store.LookupByID(qid)
+	if !ok {
+		st.mu.Unlock()
+		p.tracker.clearDirtyColdCancelQID(packed)
+		return false
+	}
+	ptr, hasPtr := st.store.PointerKeyFor(d)
+	curCold := d.ColdCount()
+	curMinAt, curHeadSeq, hasCurCold := st.store.ColdMeta(h)
+	if curCold == 0 && d.CanRelease() && !d.HasFlag(desc.FlagParked) {
+		released := false
+		if p.maybeReleaseEmptyPointerLocked(st, h, d) {
+			if hasPtr {
+				p.recordPointerReadyNotificationLocked(st, h, d, ptr, notifications)
 			}
-			if exactLiveCount != curCold || (exactLiveCount > 0 && (!hasCurCold || newMinAt != curMinAt || newHeadSeq != curHeadSeq)) {
-				_ = p.setColdStateLocked(st, h2, d2, exactLiveCount, newMinAt, newHeadSeq)
-				p.recordPointerReadyNotificationLocked(st, h2, d2, ptr, notifications)
-				p.maybeReleaseEmptyPointerLocked(st, h2, d2)
-				reconciledAny = true
-			}
+			released = true
 		}
 		st.mu.Unlock()
 		p.tracker.clearDirtyColdCancelQID(packed)
+		return released
+	}
+	st.mu.Unlock()
+
+	if !hasPtr || curCold == 0 || queue.IsFinalizePointer(ptr) {
+		p.tracker.clearDirtyColdCancelQID(packed)
+		return false
 	}
 
+	inProgOnPtr := p.inProg.CountByPointer(ptr)
+	scanLimit := int(curCold) + inProgOnPtr + 64
+	maxScanLimit := max(scanLimit*4, 1<<20)
+	var coldItems []coldstore.ColdItem
+	saturated := false
+	for {
+		var err error
+		coldItems, err = p.cold.ScanDueOrder(ctx, qid, math.MaxInt64, scanLimit)
+		if err != nil {
+			saturated = true
+			break
+		}
+		if len(coldItems) < scanLimit {
+			break
+		}
+		if scanLimit >= maxScanLimit {
+			saturated = true
+			break
+		}
+		nextLimit := scanLimit * 2
+		if nextLimit > maxScanLimit {
+			nextLimit = maxScanLimit
+		}
+		scanLimit = nextLimit
+	}
+	if saturated {
+		return false
+	}
+
+	// Exclude confirmed inProg leases on this pointer (provisional cold
+	// reservations remain part of ColdCount until ConfirmLease/Cancel).
+	*unclaimedBuf = (*unclaimedBuf)[:0]
+	for _, ci := range coldItems {
+		if ip, inIP := p.inProg.Get(ci.ItemKey); inIP && ip.IsCold && ip.QueueID == qid && ip.EnqueueSeq == ci.EnqueueSeq {
+			continue
+		}
+		*unclaimedBuf = append(*unclaimedBuf, ci)
+	}
+
+	*metaFilteredBuf = (*metaFilteredBuf)[:0]
+	filtered, needPayloadCheck := p.tracker.filterColdCandidatesMeta(ptr, *unclaimedBuf, *metaFilteredBuf)
+
+	// Collect cold rows canceled by rules that RunMaintenanceGC cannot sweep
+	// on its own (windowed BulkCancel and shadow itemCancels, which do not
+	// write 0x7C|0x02 or 0x7C|0x03 watermarks to coldstore) so they are
+	// deleted via Single-Cut overlay and their segments recycle cleanly.
+	var toDelete []coldstore.ColdItem
+	if len(filtered) < len(*unclaimedBuf) && p.tracker.hasAnyItemCancelAtomic.Load() {
+		for _, ci := range *unclaimedBuf {
+			if ci.Flags&queue.ItemFlagFinalize == 0 && p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq) {
+				toDelete = append(toDelete, ci)
+			}
+		}
+	}
+
+	var exactLiveCount uint32
+	exactMinAtMS := desc.EmptyWatermarkMS
+	var exactMinSeq uint64
+	skipApply := false
+
+	if !needPayloadCheck || len(filtered) == 0 {
+		for _, ci := range filtered {
+			if exactLiveCount == 0 {
+				exactMinAtMS = ci.AtMS
+				exactMinSeq = ci.EnqueueSeq
+			}
+			exactLiveCount++
+		}
+	} else if p.Role() == RoleFollower {
+		// Followers never read coldlog payloads. Resolve windowed BulkCancel
+		// candidates in RAM using ptrGroups[packed], which tracks the exact
+		// 16-byte GroupIDs still live on this pointer (with bulk-canceled
+		// groups already removed by removeGroupsMatchingBulkCancel).
+		liveGroups := p.liveGroupIDsForPointer(packed)
+		for _, ci := range filtered {
+			isFin := ci.Flags&queue.ItemFlagFinalize != 0
+			if !isFin && ci.GroupIDHash != 0 && p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq) {
+				alive := false
+				for _, gid := range liveGroups {
+					if groupIDHash64(gid) == ci.GroupIDHash &&
+						!p.tracker.isCanceled(ci.ItemKey, gid, ptr.Scope.L4, ci.EnqueueSeq) {
+						alive = true
+						break
+					}
+				}
+				if !alive {
+					toDelete = append(toDelete, ci)
+					continue
+				}
+			}
+			if exactLiveCount == 0 {
+				exactMinAtMS = ci.AtMS
+				exactMinSeq = ci.EnqueueSeq
+			}
+			exactLiveCount++
+		}
+	} else {
+		var needRefs []coldlog.PayloadRef
+		var needPos []int
+		for idx, ci := range filtered {
+			isFin := ci.Flags&queue.ItemFlagFinalize != 0
+			if !isFin && (ci.GroupIDHash == 0 || p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq)) {
+				if ci.Ref.SegmentID == 0 {
+					skipApply = true
+					break
+				}
+				needRefs = append(needRefs, ci.Ref)
+				needPos = append(needPos, idx)
+			}
+		}
+		canceledIdx := make(map[int]struct{}, len(needPos))
+		if !skipApply && len(needRefs) > 0 {
+			if err := func() error {
+				lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), needRefs)
+				if rerr != nil {
+					return rerr
+				}
+				defer lease.Release()
+				for i, pos := range needPos {
+					body, derr := decodeItemBody(lease.Payload(i))
+					if derr != nil {
+						return derr
+					}
+					ci := filtered[pos]
+					if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
+						p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
+						canceledIdx[pos] = struct{}{}
+					}
+				}
+				return nil
+			}(); err != nil {
+				skipApply = true
+			}
+		}
+		if !skipApply {
+			for idx, ci := range filtered {
+				if _, canceled := canceledIdx[idx]; canceled {
+					toDelete = append(toDelete, ci)
+					continue
+				}
+				if exactLiveCount == 0 {
+					exactMinAtMS = ci.AtMS
+					exactMinSeq = ci.EnqueueSeq
+				}
+				exactLiveCount++
+			}
+		}
+	}
+
+	if skipApply {
+		return false
+	}
+
+	reconciledAny := false
+	if len(toDelete) > 0 {
+		if !allowColdDelete {
+			// Leave dirtyColdCancelQID armed so the next Checkpoint's Phase 1
+			// deletes these rows into activeCut BEFORE BeginCheckpointCut,
+			// keeping post-checkpoint PendingCutSize() == 0.
+			return false
+		}
+		p.coldMutateGen.Add(1)
+		for _, ci := range toDelete {
+			if derr := p.cold.DeleteItemWithWALSeq(ctx, qid, ci.AtMS, ci.ItemKey, ci.EnqueueSeq, deleteWALSeq); derr != nil {
+				return reconciledAny
+			}
+		}
+		reconciledAny = true
+	}
+
+	st.mu.Lock()
+	if h2, d2, ok2 := st.store.LookupByID(qid); ok2 {
+		newMinAt := desc.EmptyWatermarkMS
+		var newHeadSeq uint64
+		if exactLiveCount > 0 {
+			newMinAt = exactMinAtMS
+			newHeadSeq = exactMinSeq
+		}
+		if exactLiveCount != curCold || (exactLiveCount > 0 && (!hasCurCold || newMinAt != curMinAt || newHeadSeq != curHeadSeq)) {
+			_ = p.setColdStateLocked(st, h2, d2, exactLiveCount, newMinAt, newHeadSeq)
+			p.recordPointerReadyNotificationLocked(st, h2, d2, ptr, notifications)
+			p.maybeReleaseEmptyPointerLocked(st, h2, d2)
+			reconciledAny = true
+		}
+	}
+	st.mu.Unlock()
+	p.tracker.clearDirtyColdCancelQID(packed)
 	return reconciledAny
 }
 
@@ -991,53 +1041,132 @@ func filterSnapshotCancels(snap *checkpointSnapshot, maxPartSeq, minInProgEnqSeq
 	}
 }
 
-// AckCheckpointPersisted marks an externally persisted checkpoint (when cfg.FS
-// is nil) as durable so CheckpointSeq and WALReclaimFloor can advance safely
-// and superseded tombstones can be pruned atomically.
-func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptWALSeq uint64) {
+// pruneIdleFIFOPointersLocked reclaims expired empty FIFO pointers on the
+// replicated WAL clock while preserving A9 replica parity. Caller holds p.commitMu.
+func (p *Partition) pruneIdleFIFOPointersLocked(nowSec uint32) bool {
+	if !p.tracker.hasAnyFIFOAtomic.Load() {
+		return false
+	}
+	return p.tracker.pruneIdleFIFOPointers(nowSec, func(ptr queue.PointerKey) bool {
+		st := &p.stripes[ptr.StripeIndex()]
+		st.mu.Lock()
+		_, d, ok := st.store.LookupByPointer(ptr)
+		liveFIFO := ok && d.HasFlag(desc.FlagSequential)
+		st.mu.Unlock()
+		return liveFIFO
+	})
+}
+
+// AbortExternalCheckpoint cancels an unacknowledged external checkpoint (when
+// cfg.FS is nil), merging coldstore's inFlightCut back into activeCut so a
+// subsequent Checkpoint() can capture a fresh snapshot.
+func (p *Partition) AbortExternalCheckpoint() {
 	p.checkpointMu.Lock()
 	defer p.checkpointMu.Unlock()
+
 	p.commitMu.Lock()
-	defer p.commitMu.Unlock()
-	if p.closed || p.applyErr != nil {
+	if !p.hasPendingExternalCut {
+		p.commitMu.Unlock()
 		return
 	}
-	if !p.hasCheckpointed && p.needsUncheckpointedPurge && p.cold != nil {
-		if err := p.cold.PurgeAboveSeq(context.Background(), 0); err != nil {
-			return
-		}
-		p.needsUncheckpointedPurge = false
+	p.hasPendingExternalCut = false
+	p.pendingExternalCut = coldstore.CheckpointCut{}
+	p.inFlightCutWALSeq = 0
+	p.dirtyCheckpoint = true
+	p.commitMu.Unlock()
+
+	if p.cold != nil {
+		p.cold.AbortCheckpointCut()
 	}
-	var ackFlushErr error
-	if p.hasPendingExternalCut {
-		if p.pendingExternalCut.CutSeq != uint64(ckptSeq) {
-			return
+}
+
+// AckCheckpointPersisted marks an externally persisted checkpoint (when cfg.FS
+// is nil) as durable so CheckpointSeq and WALReclaimFloor can advance safely
+// and superseded tombstones can be pruned atomically. Coldstore I/O
+// (CommitCheckpointCut / FlushIndex) runs off p.commitMu under p.checkpointMu
+// only, matching Checkpoint().
+func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptWALSeq uint64) error {
+	ctx := context.Background()
+	p.checkpointMu.Lock()
+	defer p.checkpointMu.Unlock()
+
+	p.commitMu.Lock()
+	if p.closed {
+		p.commitMu.Unlock()
+		return queue.ErrClosed
+	}
+	if err := p.applyIncompleteLocked(); err != nil {
+		p.commitMu.Unlock()
+		return err
+	}
+	needsPurge := !p.hasCheckpointed && p.needsUncheckpointedPurge
+	hasPendingExt := p.hasPendingExternalCut
+	pendingCut := p.pendingExternalCut
+	if hasPendingExt && pendingCut.CutSeq != uint64(ckptSeq) {
+		p.commitMu.Unlock()
+		return fmt.Errorf("queue/v2: AckCheckpointPersisted seq=%d does not match pending external cut seq=%d", ckptSeq, pendingCut.CutSeq)
+	}
+	p.commitMu.Unlock()
+
+	if needsPurge && p.cold != nil {
+		p.coldGateMu.Lock()
+		p.commitMu.Lock()
+		if p.closed {
+			p.commitMu.Unlock()
+			p.coldGateMu.Unlock()
+			return queue.ErrClosed
 		}
-		if err := p.cold.CommitCheckpointCut(context.Background(), p.pendingExternalCut); err != nil {
+		if err := p.applyIncompleteLocked(); err != nil {
+			p.commitMu.Unlock()
+			p.coldGateMu.Unlock()
+			return err
+		}
+		if !p.hasCheckpointed && p.needsUncheckpointedPurge {
+			if err := p.cold.PurgeAboveSeq(ctx, 0); err != nil {
+				p.commitMu.Unlock()
+				p.coldGateMu.Unlock()
+				return err
+			}
+			p.needsUncheckpointedPurge = false
+		}
+		p.commitMu.Unlock()
+		p.coldGateMu.Unlock()
+	}
+
+	var ackFlushErr error
+	if hasPendingExt && p.cold != nil {
+		if err := p.cold.CommitCheckpointCut(ctx, pendingCut); err != nil {
 			if !errors.Is(err, coldstore.ErrCutAppliedFlushFailed) {
 				// Cut did NOT commit to Pebble: preserve hasPendingExternalCut = true
-				// and do NOT advance checkpointSeq or prune cancels.
-				return
+				// and inFlightCut pinned, and do NOT advance checkpointSeq or prune cancels.
+				return err
 			}
 			ackFlushErr = err
 		}
 		if ackFlushErr == nil && p.cold.WALReclaimFloor() != 0 {
-			if err := p.cold.FlushIndex(context.Background()); err != nil {
+			if err := p.cold.FlushIndex(ctx); err != nil {
 				ackFlushErr = err
 			}
 		}
+	}
+
+	var ackNotifs []readyNotification
+	p.commitMu.Lock()
+	if p.closed {
+		p.commitMu.Unlock()
+		return queue.ErrClosed
+	}
+	if err := p.applyIncompleteLocked(); err != nil {
+		p.commitMu.Unlock()
+		return err
+	}
+	if hasPendingExt {
 		p.hasPendingExternalCut = false
 		p.pendingExternalCut = coldstore.CheckpointCut{}
+		p.inFlightCutWALSeq = 0
 	}
-	if ckptSeq > p.checkpointSeq {
-		p.checkpointSeq = ckptSeq
-	}
-	if ckptWALSeq > p.checkpointWALSeq {
-		p.checkpointWALSeq = ckptWALSeq
-	}
-	p.hasCheckpointed = true
-	p.needsUncheckpointedPurge = false
-	if ackFlushErr != nil {
+	snapshotChanged := p.finishAppliedCutLocked(ctx, ckptSeq, ckptWALSeq, false, &ackNotifs)
+	if ackFlushErr != nil || snapshotChanged {
 		p.dirtyCheckpoint = true
 	}
 	if p.minUncheckpointedWALSeq != 0 && p.minUncheckpointedWALSeq <= ckptWALSeq {
@@ -1047,14 +1176,9 @@ func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptW
 			p.minUncheckpointedWALSeq = ckptWALSeq + 1
 		}
 	}
-	liveNoLiveCold := p.hasNoLiveColdLocked()
-	liveMinInProg := p.inProg.MinEnqueueSeq()
-	prunedCancelKeys, _ := p.tracker.collectPrunableItemCancelsUpTo(uint64(ckptSeq), liveNoLiveCold)
-	// Bump coldMutateGen before pruning in-memory cancel records so any
-	// concurrent ClaimBatch that scanned before pruning re-verifies.
-	p.coldMutateGen.Add(1)
-	p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(ckptSeq), liveNoLiveCold)
-	p.tracker.pruneScopeCancelsUpTo(uint64(ckptSeq), liveMinInProg, liveNoLiveCold)
+	p.commitMu.Unlock()
+	p.dispatchReadyNotifications(ackNotifs)
+	return ackFlushErr
 }
 
 // RestoreFromCheckpoint verifies CRC32C and loads a serialized v3 checkpoint
@@ -1131,7 +1255,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		return fmt.Errorf("%w: bad magic", ErrCorruptCheckpoint)
 	}
 	ver, err := readU16()
-	if err != nil || ver != checkpointVersion {
+	if err != nil || (ver != 4 && ver != checkpointVersion) {
 		return fmt.Errorf("%w: unsupported version %d", ErrCorruptCheckpoint, ver)
 	}
 	partID, err := readU64()
@@ -1893,19 +2017,61 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		}
 	}
 
-	// Decode persisted FIFO pointer set (v5, A9).
-	fifoCnt, err := readU32()
-	if err != nil {
-		return err
-	}
-	fifoPointers := make(map[queue.PointerKey]struct{}, min(int(fifoCnt), maxPreallocCap))
-	for i := uint32(0); i < fifoCnt; i++ {
-		if pos+queue.PointerKeyWireLen > len(b) {
-			return fmt.Errorf("%w: short fifo pointer", ErrCorruptCheckpoint)
+	// Decode v5 sections (FIFO pointers with idle expiry, removedFloorSeq, and
+	// deterministic removedItems). v4 checkpoints omit these trailing sections
+	// and recover FIFO membership from descriptor FlagSequential bits below.
+	fifoPointers := make(map[queue.PointerKey]uint32)
+	var removedFloorSeq uint64
+	removedItems := make(map[queue.ItemKey]removedItemEntry)
+	if ver >= 5 {
+		fifoCnt, err := readU32()
+		if err != nil {
+			return err
 		}
-		ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
-		pos += queue.PointerKeyWireLen
-		fifoPointers[ptr] = struct{}{}
+		fifoPointers = make(map[queue.PointerKey]uint32, min(int(fifoCnt), maxPreallocCap))
+		for i := uint32(0); i < fifoCnt; i++ {
+			if pos+queue.PointerKeyWireLen > len(b) {
+				return fmt.Errorf("%w: short fifo pointer", ErrCorruptCheckpoint)
+			}
+			ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
+			pos += queue.PointerKeyWireLen
+			expSec, err := readU32()
+			if err != nil {
+				return err
+			}
+			fifoPointers[ptr] = expSec
+		}
+
+		removedFloorSeq, err = readU64()
+		if err != nil {
+			return err
+		}
+		remCnt, err := readU32()
+		if err != nil {
+			return err
+		}
+		removedItems = make(map[queue.ItemKey]removedItemEntry, min(int(remCnt), maxPreallocCap))
+		for i := uint32(0); i < remCnt; i++ {
+			if pos+16 > len(b) {
+				return fmt.Errorf("%w: short removed item key", ErrCorruptCheckpoint)
+			}
+			var ik queue.ItemKey
+			copy(ik[:], b[pos:pos+16])
+			pos += 16
+			enqSeq, err := readU64()
+			if err != nil {
+				return err
+			}
+			remSeq, err := readU64()
+			if err != nil {
+				return err
+			}
+			remAtSec, err := readU32()
+			if err != nil {
+				return err
+			}
+			removedItems[ik] = removedItemEntry{enqSeq: enqSeq, removeSeq: remSeq, removeAtSec: remAtSec}
+		}
 	}
 
 	if pos != len(b) {
@@ -1950,10 +2116,12 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	if p.hasPendingExternalCut {
 		p.hasPendingExternalCut = false
 		p.pendingExternalCut = coldstore.CheckpointCut{}
+		p.inFlightCutWALSeq = 0
 		if p.cold != nil {
 			p.cold.AbortCheckpointCut()
 		}
 	}
+	p.inFlightCutWALSeq = 0
 
 	p.missingColdMu.Lock()
 	clear(p.missingColdRefs)
@@ -2020,6 +2188,9 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 
 	p.tracker.mu.Lock()
 	p.tracker.itemCancels = itemCancels
+	p.tracker.removedFloorSeq = removedFloorSeq
+	p.tracker.removedItems = removedItems
+	p.tracker.rebuildRemovedQueueLocked()
 	p.tracker.groupCancels = groupCancels
 	p.tracker.rebuildGroupCancelHashesLocked()
 	p.tracker.bulkCancels = bulkCancels
@@ -2041,11 +2212,15 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	for _, sp := range scopePauses {
 		p.tracker.scopePauses[sp.k] = sp.v
 	}
+	defaultFIFOExp := fifoExpireSec(lastAppliedNowMS, 0, 0)
 	for _, cd := range descs {
 		if cd.flags&desc.FlagSequential != 0 {
-			p.tracker.fifoPointers[cd.ptr] = struct{}{}
+			if cur, ok := p.tracker.fifoPointers[cd.ptr]; !ok || cur == 0 {
+				p.tracker.fifoPointers[cd.ptr] = defaultFIFOExp
+			}
 		}
 	}
+	p.tracker.rebuildFIFOHeapLocked()
 	p.tracker.refreshAtomicFlagsLocked()
 	p.tracker.mu.Unlock()
 
@@ -2092,7 +2267,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		}
 		st.liveQIDs[cd.qid] = struct{}{}
 		flags := cd.flags &^ desc.FlagParked
-		if p.tracker.isFIFO(cd.ptr) {
+		if p.tracker.isFIFOAt(cd.ptr, msToSec(lastAppliedNowMS)) {
 			flags |= desc.FlagSequential
 		}
 		if flags != 0 {
@@ -2258,6 +2433,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	p.seen.Restore(seenEntries, seenMaxSec)
 	p.runs.Restore(runSnaps)
 	p.lastAppliedNowMS = lastAppliedNowMS
+	p.lastAppliedNowMSAtomic.Store(lastAppliedNowMS)
 
 	if partition.OwnershipEpoch(epochU) > p.ownershipEpoch {
 		p.ownershipEpoch = partition.OwnershipEpoch(epochU)
@@ -2469,9 +2645,21 @@ func (p *Partition) captureCheckpointSnapshotLocked(
 		}
 	}
 	if len(p.tracker.fifoPointers) > 0 {
-		snap.fifoPointers = make([]queue.PointerKey, 0, len(p.tracker.fifoPointers))
-		for ptr := range p.tracker.fifoPointers {
-			snap.fifoPointers = append(snap.fifoPointers, ptr)
+		snap.fifoPointers = make([]ckptFIFOPointer, 0, len(p.tracker.fifoPointers))
+		for ptr, expSec := range p.tracker.fifoPointers {
+			snap.fifoPointers = append(snap.fifoPointers, ckptFIFOPointer{ptr: ptr, expireAtSec: expSec})
+		}
+	}
+	snap.removedFloorSeq = p.tracker.removedFloorSeq
+	if len(p.tracker.removedItems) > 0 {
+		snap.removedItems = make([]ckptRemovedItem, 0, len(p.tracker.removedItems))
+		for k, ent := range p.tracker.removedItems {
+			snap.removedItems = append(snap.removedItems, ckptRemovedItem{
+				key:         k,
+				enqSeq:      ent.enqSeq,
+				removeSeq:   ent.removeSeq,
+				removeAtSec: ent.removeAtSec,
+			})
 		}
 	}
 	p.tracker.mu.Unlock()
@@ -2822,18 +3010,39 @@ func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
 		out = binary.BigEndian.AppendUint64(out, bc.CancelSeq)
 	}
 
-	// Encode persisted FIFO pointers in deterministic canonical order (v5, A9).
+	// Encode persisted FIFO pointers with idle expiry in deterministic canonical order (v5, A9).
 	fifoPtrs := slices.Clone(snap.fifoPointers)
-	slices.SortFunc(fifoPtrs, func(a, b queue.PointerKey) int {
+	slices.SortFunc(fifoPtrs, func(a, b ckptFIFOPointer) int {
 		var ba, bb [queue.PointerKeyWireLen]byte
-		a.EncodeCanonical(&ba)
-		b.EncodeCanonical(&bb)
+		a.ptr.EncodeCanonical(&ba)
+		b.ptr.EncodeCanonical(&bb)
 		return bytes.Compare(ba[:], bb[:])
 	})
 	out = binary.BigEndian.AppendUint32(out, uint32(len(fifoPtrs)))
-	for _, ptr := range fifoPtrs {
-		ptr.EncodeCanonical(&ptrBuf)
+	for _, fp := range fifoPtrs {
+		fp.ptr.EncodeCanonical(&ptrBuf)
 		out = append(out, ptrBuf[:]...)
+		out = binary.BigEndian.AppendUint32(out, fp.expireAtSec)
+	}
+
+	// Encode deterministic removedFloorSeq and removedItems (v5, P1-2 parity).
+	out = binary.BigEndian.AppendUint64(out, snap.removedFloorSeq)
+	remItems := slices.Clone(snap.removedItems)
+	slices.SortFunc(remItems, func(a, b ckptRemovedItem) int {
+		if a.removeSeq != b.removeSeq {
+			return cmp.Compare(a.removeSeq, b.removeSeq)
+		}
+		if a.enqSeq != b.enqSeq {
+			return cmp.Compare(a.enqSeq, b.enqSeq)
+		}
+		return bytes.Compare(a.key[:], b.key[:])
+	})
+	out = binary.BigEndian.AppendUint32(out, uint32(len(remItems)))
+	for _, ri := range remItems {
+		out = append(out, ri.key[:]...)
+		out = binary.BigEndian.AppendUint64(out, ri.enqSeq)
+		out = binary.BigEndian.AppendUint64(out, ri.removeSeq)
+		out = binary.BigEndian.AppendUint32(out, ri.removeAtSec)
 	}
 
 	crc := crc32.Checksum(out, crc32cTable)

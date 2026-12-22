@@ -465,7 +465,7 @@ func TestClaimRereadsIndexAfterExternalCheckpoint(t *testing.T) {
 					}))
 					info, err := f.rep.part.Checkpoint(ctx)
 					require.NoError(t, err)
-					f.rep.part.AckCheckpointPersisted(info.CheckpointSeq, info.CheckpointWALSeq)
+					require.NoError(t, f.rep.part.AckCheckpointPersisted(info.CheckpointSeq, info.CheckpointWALSeq))
 				},
 			}
 			for _, it := range f.claim(t, claimCtx, 3, provisional).Items {

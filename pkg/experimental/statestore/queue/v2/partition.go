@@ -383,33 +383,35 @@ type Partition struct {
 	// applyErr is the storage error that stopped a mutation halfway.  only a new
 	// Partition clears it.  a checkpoint of the current state loses the job that
 	// the mutation was moving, and a retry skips it.
-	applyErr                error
-	ownershipEpoch          partition.OwnershipEpoch
-	seq                     *partition.Sequencer
-	qidSeq                  *desc.QueueIDSeq
-	stagedSeq               partition.PartitionSeq
-	admissionSeq            atomic.Uint64
-	committedSeq            partition.PartitionSeq
-	appliedSeq              partition.PartitionSeq
-	appliedSeqAtomic        atomic.Uint64
-	checkpointSeq           partition.PartitionSeq
-	checkpointWALSeq        uint64
-	lastAppliedWALSeq       uint64
-	minUncheckpointedWALSeq uint64
-	hasCheckpointed         bool
-	dirtyCheckpoint         bool
-	hasExternalSeqGaps      bool
+	applyErr                 error
+	ownershipEpoch           partition.OwnershipEpoch
+	seq                      *partition.Sequencer
+	qidSeq                   *desc.QueueIDSeq
+	stagedSeq                partition.PartitionSeq
+	admissionSeq             atomic.Uint64
+	committedSeq             partition.PartitionSeq
+	appliedSeq               partition.PartitionSeq
+	appliedSeqAtomic         atomic.Uint64
+	checkpointSeq            partition.PartitionSeq
+	checkpointWALSeq         uint64
+	lastAppliedWALSeq        uint64
+	minUncheckpointedWALSeq  uint64
+	hasCheckpointed          bool
+	dirtyCheckpoint          bool
+	hasExternalSeqGaps       bool
 	ckptInFlight             bool
 	ckptInFlightMinWALSeq    uint64
 	ckptInFlightDirty        bool
 	needsUncheckpointedPurge bool
 	pendingExternalCut       coldstore.CheckpointCut
 	hasPendingExternalCut    bool
+	inFlightCutWALSeq        uint64
 	beforeCommitCutHook      func() error
 	pendingQueue             []*queuedEnvelope
-	pendingEnqueueCount   atomic.Int32
-	termCounter           uint64
-	lastAppliedNowMS      int64
+	pendingEnqueueCount      atomic.Int32
+	termCounter              uint64
+	lastAppliedNowMS         int64
+	lastAppliedNowMSAtomic   atomic.Int64
 
 	// Lock-free O(1) live state counters for HasLeaderWork.
 	liveHotItems   atomic.Int64
@@ -515,20 +517,20 @@ func Open(ctx context.Context, cfg Config) (*Partition, error) {
 	}
 
 	p := &Partition{
-		cfg:                  cfg,
-		partID:               cfg.PartitionID,
-		clock:                cfg.Clock,
-		cold:                 cfg.ColdStore,
-		index:                cfg.Index,
-		sink:                 cfg.ReadySink,
-		arena:                arena,
-		ownsArena:            ownsArena,
-		budget:               cfg.Budget,
-		inProg:               newInProgStore(),
-		prov:                 newProvStore(1),
-		tracker:              newTrackerStore(),
-		itemPtrHint:          newItemPtrIndex(),
-		runs:                 newRunLifecycleStore(),
+		cfg:            cfg,
+		partID:         cfg.PartitionID,
+		clock:          cfg.Clock,
+		cold:           cfg.ColdStore,
+		index:          cfg.Index,
+		sink:           cfg.ReadySink,
+		arena:          arena,
+		ownsArena:      ownsArena,
+		budget:         cfg.Budget,
+		inProg:         newInProgStore(),
+		prov:           newProvStore(1),
+		tracker:        newTrackerStore(),
+		itemPtrHint:    newItemPtrIndex(),
+		runs:           newRunLifecycleStore(),
 		seen:           newSeenRing(),
 		telemetry:      newTelemetryStore(),
 		ownershipEpoch: cfg.OwnershipEpoch,
@@ -632,10 +634,12 @@ func (p *Partition) Close() error {
 	if p.hasPendingExternalCut {
 		p.hasPendingExternalCut = false
 		p.pendingExternalCut = coldstore.CheckpointCut{}
+		p.inFlightCutWALSeq = 0
 		if p.cold != nil {
 			p.cold.AbortCheckpointCut()
 		}
 	}
+	p.inFlightCutWALSeq = 0
 	p.needsUncheckpointedPurge = false
 	p.liveHotItems.Store(0)
 	p.liveColdItems.Store(0)
@@ -1729,7 +1733,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			return ClaimBatchResp{Parked: true, WakeAtMS: ps.WakeAtMS}, nil
 		}
 	}
-	seqMode := req.Sequential || d.HasFlag(desc.FlagSequential) || p.tracker.isFIFO(req.Pointer)
+	seqMode := req.Sequential || d.HasFlag(desc.FlagSequential) || p.tracker.isFIFOAt(req.Pointer, msToSec(p.lastAppliedNowMSAtomic.Load()))
 	if seqMode && (d.InProgCount() > 0 || d.ProvisionalCount() > 0) {
 		st.mu.Unlock()
 		return ClaimBatchResp{}, nil
@@ -3095,7 +3099,7 @@ func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.
 		newAt := addClampedMS(nowMS, req.RequeueDelayMS)
 		st := &p.stripes[ex.Pointer.StripeIndex()]
 		st.mu.Lock()
-		if _, d, ok := st.store.LookupByPointer(ex.Pointer); ok && (d.HasFlag(desc.FlagSequential) || p.tracker.isFIFO(ex.Pointer)) {
+		if _, d, ok := st.store.LookupByPointer(ex.Pointer); ok && (d.HasFlag(desc.FlagSequential) || p.tracker.isFIFOAt(ex.Pointer, msToSec(p.lastAppliedNowMSAtomic.Load()))) {
 			newAt = ex.AtMS
 		}
 		st.mu.Unlock()

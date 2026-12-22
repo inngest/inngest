@@ -3,7 +3,9 @@ package queuev2
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"math"
 	"testing"
 	"time"
@@ -297,4 +299,269 @@ func TestFIFOPersistenceAcrossEmptyDescriptorCheckpointAndCrash(t *testing.T) {
 		EndMS:      math.MaxInt64,
 	}))
 	require.True(t, r.part.tracker.isFIFO(ptr))
+}
+
+// TestFIFOPointersPostDrainResourceReturn verifies P1-4 (Global Rule #2):
+// ephemeral FIFO PointerKeys do not leak monotonically in RAM or checkpoint.bin;
+// after draining work, advancing past the idle TTL, and running normal
+// Checkpoint + GC ticks, len(fifoPointers) returns to 0 and checkpoint.bin
+// shrinks back to empty baseline.
+func TestFIFOPointersPostDrainResourceReturn(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 7, 3, 0, 0, 0, 0, time.UTC))
+	r := newTestReplica(t, 9450, clk, 945, 1, RolePrimary, nil)
+
+	// Record baseline empty checkpoint size.
+	baseCkpt, err := r.part.Checkpoint(ctx)
+	require.NoError(t, err)
+	baseSize := len(baseCkpt.Data)
+
+	const numEphemeral = 500
+	now := clk.NowMS()
+	for i := range numEphemeral {
+		ptr := makePtr(95, 95, uint64(i+1))
+		_, err := r.part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer:      ptr,
+			ItemID:       []byte(fmt.Sprintf("eph-fifo-%d", i)),
+			GroupID:      makeGroupID(now, uint64(i+1)),
+			AtMS:         now,
+			PointerFlags: queue.PointerFlagFIFO,
+			Payload:      []byte("body"),
+		})
+		require.NoError(t, err)
+		cl, err := r.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 30_000})
+		require.NoError(t, err)
+		require.Len(t, cl.Items, 1)
+		require.NoError(t, r.part.AckLease(ctx, AckLeaseReq{ItemKey: cl.Items[0].ItemKey, Token: cl.Items[0].Token}))
+	}
+
+	// While within idle TTL, FIFO pointers are retained.
+	ckptWarm, err := r.part.Checkpoint(ctx)
+	require.NoError(t, err)
+	require.Greater(t, len(ckptWarm.Data), baseSize+numEphemeral*queue.PointerKeyWireLen/2)
+	r.part.tracker.mu.Lock()
+	warmFIFOs := len(r.part.tracker.fifoPointers)
+	r.part.tracker.mu.Unlock()
+	require.Equal(t, numEphemeral, warmFIFOs)
+
+	// Advance past defaultFIFOIdleTTLSec (30m) on the replicated clock and run
+	// normal Checkpoint + GC. Local wall-clock drift alone must not mutate FIFO
+	// expiry across replicas; a replicated op at T+35m advances lastAppliedNowMS
+	// deterministically on Primary and Followers alike.
+	clk.Advance(35 * time.Minute)
+	require.NoError(t, r.part.WakeGroup(ctx, queue.WakeGroupReq{}))
+	r.part.seen.Prune(msToSec(clk.NowMS()))
+	_, err = r.cstore.RunMaintenanceGC(ctx, coldstore.MaintenanceGCConfig{
+		RelocateLiveRatio: 1, RelocateIdleAge: time.Nanosecond, SealIdleAge: time.Nanosecond,
+	})
+	require.NoError(t, err)
+	ckptDrained, err := r.part.Checkpoint(ctx)
+	require.NoError(t, err)
+
+	r.part.tracker.mu.Lock()
+	drainedFIFOs := len(r.part.tracker.fifoPointers)
+	drainedRemoved := len(r.part.tracker.removedItems)
+	r.part.tracker.mu.Unlock()
+	require.Zero(t, drainedFIFOs, "P1-4: drained ephemeral fifoPointers must return to 0")
+	require.Zero(t, drainedRemoved, "P1-4: drained removedItems must return to 0")
+	require.False(t, r.part.tracker.hasAnyFIFOAtomic.Load())
+	require.False(t, r.part.tracker.hasAnyRemovedItemAtomic.Load())
+	require.Equal(t, baseSize, len(ckptDrained.Data), "P1-4: checkpoint.bin size must return to baseline")
+}
+
+// TestRestoreFromCheckpointV4BackwardCompatibility verifies P2-1:
+// RestoreFromCheckpoint cleanly decodes a v4 checkpoint.bin (without v5
+// trailing fifoPointers / removedFloorSeq / removedItems sections) and
+// recovers FIFO membership from descriptor FlagSequential bits.
+func TestRestoreFromCheckpointV4BackwardCompatibility(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 7, 4, 0, 0, 0, 0, time.UTC))
+	src := newTestReplica(t, 9460, clk, 946, 1, RolePrimary, nil)
+
+	ptr := makePtr(96, 96, 1)
+	now := clk.NowMS()
+	_, err := src.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:      ptr,
+		ItemID:       []byte("v4-compat-1"),
+		GroupID:      makeGroupID(now, 1),
+		AtMS:         now,
+		PointerFlags: queue.PointerFlagFIFO,
+		Payload:      []byte("v4-body"),
+	})
+	require.NoError(t, err)
+	_, err = src.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("v4-compat-2"),
+		GroupID: makeGroupID(now, 1),
+		AtMS:    now + 10,
+		Payload: []byte("v4-body-2"),
+	})
+	require.NoError(t, err)
+
+	info, err := src.part.Checkpoint(ctx)
+	require.NoError(t, err)
+
+	// Construct an exact v4 payload from the v5 bytes by stripping the trailing
+	// v5 section (fifoPointers: 4 + 1*(82+4) bytes; removedFloorSeq: 8 bytes;
+	// removedItems: 4 bytes) and changing version from 5 -> 4 + recomputing CRC32C.
+	body := bytes.Clone(info.Data[:len(info.Data)-4])
+	v5TrailLen := 4 + (queue.PointerKeyWireLen + 4) + 8 + 4
+	require.Greater(t, len(body), v5TrailLen+6)
+	v4Body := body[:len(body)-v5TrailLen]
+	binary.BigEndian.PutUint16(v4Body[4:6], 4)
+	v4Data := binary.BigEndian.AppendUint32(v4Body, crc32.Checksum(v4Body, crc32cTable))
+
+	dst := newTestReplica(t, 9461, clk, 946, 1, RolePrimary, nil)
+	require.NoError(t, dst.part.RestoreFromCheckpoint(ctx, v4Data))
+	require.Equal(t, info.CheckpointSeq, dst.part.CheckpointSeq())
+	require.EqualValues(t, 2, dst.part.Stats().HotItems)
+	require.True(t, dst.part.tracker.isFIFO(ptr), "v4 restore must recover FIFO membership from descriptor FlagSequential")
+
+	// Verify FIFO exclusivity still holds on the v4-restored partition.
+	clk.Advance(time.Second)
+	cl, err := dst.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 30_000})
+	require.NoError(t, err)
+	require.Len(t, cl.Items, 1)
+	require.Equal(t, []byte("v4-compat-1"), cl.Items[0].ItemID)
+}
+
+// TestFIFOPointersExpiredLazyCanceledFollowerParity verifies Finding 2 (A9):
+// Primary hot + Follower cold + CancelGroup + Primary Checkpoint + replicated
+// T+35m (past defaultFIFOIdleTTLSec) + Enqueue(ptr, Sequential=false) produces
+// 100% identical non-FIFO state across Primary, Follower (which never ran
+// Checkpoint and retained a lazy-canceled cold descriptor), and a second
+// Primary/Follower that never checkpointed at all.
+func TestFIFOPointersExpiredLazyCanceledFollowerParity(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 7, 5, 0, 0, 0, 0, time.UTC))
+	const partID = partition.PartitionID(947)
+
+	flw := newTestReplica(t, 9471, clk, partID, 1, RoleFollower, nil)
+	pri := newTestReplica(t, 9470, clk, partID, 1, RolePrimary, func(c *Config) {
+		c.OnEnvelope = func(env partition.MutationEnvelope) error {
+			cp := env
+			cp.Payload = bytes.Clone(env.Payload)
+			return flw.part.ApplyEnvelope(ctx, cp)
+		}
+	})
+
+	ptr := makePtr(97, 97, 1)
+	now := clk.NowMS()
+	gid1 := makeGroupID(now, 1)
+
+	// 1. Enqueue FIFO item hot on Primary, spill to cold on Follower only.
+	r1, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
+		Pointer:      ptr,
+		ItemID:       []byte("a9-exp-1"),
+		GroupID:      gid1,
+		AtMS:         now,
+		PointerFlags: queue.PointerFlagFIFO,
+		Payload:      bytes.Repeat([]byte("F"), 1024),
+	})
+	require.NoError(t, err)
+	require.False(t, r1.DirectCold)
+
+	freed := flw.part.TryReclaimBytes(1 << 20)
+	require.Greater(t, freed, int64(0), "follower must spill item 1 to cold")
+	require.EqualValues(t, 1, pri.part.Stats().HotItems)
+	require.EqualValues(t, 1, flw.part.Stats().ColdItems)
+
+	// 2. CancelGroup(gid1): Primary releases hot descriptor immediately while
+	// Follower retains lazy-canceled cold descriptor (FlagSequential=true, ColdCount=1).
+	require.NoError(t, pri.part.CancelGroup(ctx, queue.CancelGroupReq{GroupID: gid1}))
+	_, hasPriDesc := pri.part.LookupQueueID(ptr)
+	require.False(t, hasPriDesc, "primary must release drained hot descriptor")
+	_, hasFlwDesc := flw.part.LookupQueueID(ptr)
+	require.True(t, hasFlwDesc, "follower retains lazy-canceled cold descriptor")
+
+	// 3. Primary checkpoints (Follower does NOT checkpoint).
+	_, err = pri.part.Checkpoint(ctx)
+	require.NoError(t, err)
+
+	// 4. Local clock advances 35m WITHOUT replicated op: Primary checkpoint
+	// MUST NOT prune fifoPointers using local wall clock.
+	clk.Advance(35 * time.Minute)
+	_, err = pri.part.Checkpoint(ctx)
+	require.NoError(t, err)
+	require.True(t, pri.part.tracker.isFIFOAt(ptr, msToSec(pri.part.lastAppliedNowMS)),
+		"local wall-clock drift without replicated op must not expire fifoPointers")
+
+	// 5. Replicated clock advances to T+35m via replicated op, then Primary
+	// checkpoints (pruning ptr on Primary while Follower has NOT checkpointed).
+	require.NoError(t, pri.part.WakeGroup(ctx, queue.WakeGroupReq{}))
+	_, err = pri.part.Checkpoint(ctx)
+	require.NoError(t, err)
+
+	// 6. Enqueue two non-sequential items on ptr at T+35m.
+	now2 := clk.NowMS()
+	gid2 := makeGroupID(now2, 2)
+	for i := 1; i <= 2; i++ {
+		_, err := pri.part.Enqueue(ctx, queue.EnqueueReq{
+			Pointer:    ptr,
+			ItemID:     []byte(fmt.Sprintf("a9-nonfifo-%d", i)),
+			GroupID:    gid2,
+			AtMS:       now2,
+			Sequential: false,
+			Payload:    []byte("non-fifo-body"),
+		})
+		require.NoError(t, err)
+	}
+
+	// Assert Primary == Follower FIFO state: neither descriptor may carry FlagSequential,
+	// and isFIFOAt must return false on both.
+	checkSeq := func(name string, rep *testReplica) bool {
+		st := &rep.part.stripes[ptr.StripeIndex()]
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		_, d, found := st.store.LookupByPointer(ptr)
+		require.True(t, found, "%s must have descriptor for ptr", name)
+		return d.HasFlag(desc.FlagSequential)
+	}
+	priSeq := checkSeq("primary", pri)
+	flwSeq := checkSeq("follower", flw)
+	require.False(t, priSeq, "primary descriptor must be non-FIFO after TTL expiry")
+	require.Equal(t, priSeq, flwSeq, "primary and follower must agree on FlagSequential after TTL expiry")
+	require.False(t, pri.part.tracker.isFIFOAt(ptr, msToSec(pri.part.lastAppliedNowMS)))
+	require.False(t, flw.part.tracker.isFIFOAt(ptr, msToSec(flw.part.lastAppliedNowMS)))
+
+	// Both non-FIFO items can be claimed concurrently (proving FIFO exclusivity expired).
+	cl, err := pri.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 30_000, ClientID: "w1"})
+	require.NoError(t, err)
+	require.Len(t, cl.Items, 2, "expired FIFO pointer must allow concurrent non-FIFO claims")
+}
+
+// TestFIFOPointersDeterministicOverCapEviction verifies Finding 2's deterministic
+// replicated over-cap eviction in markFIFO: regardless of insertion order across
+// replicas, exceeding maxTrackedFIFOPointers evicts strictly by (expSec, canonical ptr).
+func TestFIFOPointersDeterministicOverCapEviction(t *testing.T) {
+	t1 := newTrackerStore()
+	t2 := newTrackerStore()
+
+	const total = maxTrackedFIFOPointers + 64
+	ptrs := make([]queue.PointerKey, total)
+	exps := make([]uint32, total)
+	for i := range total {
+		ptrs[i] = makePtr(98, 98, uint64(i+1))
+		// Mix equal and staggered expiries to exercise both expSec and canonical ptr tie-breaking.
+		exps[i] = uint32(10_000 + (i % 17))
+	}
+	// Insert in forward order on t1 and reverse order (on the initial cap) then same overflow on t2.
+	for i := range maxTrackedFIFOPointers {
+		t1.markFIFO(ptrs[i], exps[i])
+	}
+	for i := maxTrackedFIFOPointers - 1; i >= 0; i-- {
+		t2.markFIFO(ptrs[i], exps[i])
+	}
+	for i := maxTrackedFIFOPointers; i < total; i++ {
+		t1.markFIFO(ptrs[i], exps[i])
+		t2.markFIFO(ptrs[i], exps[i])
+	}
+
+	require.Equal(t, maxTrackedFIFOPointers, len(t1.fifoPointers))
+	require.Equal(t, len(t1.fifoPointers), len(t2.fifoPointers))
+	for ptr, exp1 := range t1.fifoPointers {
+		exp2, ok := t2.fifoPointers[ptr]
+		require.True(t, ok, "t2 missing FIFO ptr present in t1")
+		require.Equal(t, exp1, exp2)
+	}
 }
