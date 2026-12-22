@@ -674,17 +674,28 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 				defer lease.Release()
 				return decodeItemBody(lease.Payload(0))
 			}()
+			missingSeg := false
 			if err != nil {
 				if isTransientSegmentNotFound(err) {
 					if attempt == 0 {
 						continue
 					}
 					p.coldSegmentMissing.Add(1)
-					return locatedItem{}, false, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
+					if needBody {
+						return locatedItem{}, false, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
+					}
+					body, err = p.bodyHeaderFromRow(ptr, qid, ci), nil
+					missingSeg = true
 				}
-				return locatedItem{}, false, err
+				if err != nil {
+					return locatedItem{}, false, err
+				}
 			}
-			if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
+			if missingSeg {
+				if p.isMissingSegmentColdRowCanceled(ptr, ci, body) {
+					return locatedItem{}, false, nil
+				}
+			} else if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
 				p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
 				return locatedItem{}, false, nil
 			}
@@ -798,17 +809,28 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 				defer lease.Release()
 				return decodeItemBody(lease.Payload(0))
 			}()
+			missingSeg := false
 			if err != nil {
 				if isTransientSegmentNotFound(err) {
 					if attempt == 0 {
 						continue
 					}
 					p.coldSegmentMissing.Add(1)
-					return locatedItem{}, false, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
+					if needBody {
+						return locatedItem{}, false, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
+					}
+					body, err = p.bodyHeaderFromRow(cand.ptr, cand.qid, ci), nil
+					missingSeg = true
 				}
-				return locatedItem{}, false, err
+				if err != nil {
+					return locatedItem{}, false, err
+				}
 			}
-			if !isFinalizeItem(body.Flags, cand.ptr, body.GroupID, ci.ItemKey) &&
+			if missingSeg {
+				if p.isMissingSegmentColdRowCanceled(cand.ptr, ci, body) {
+					break
+				}
+			} else if !isFinalizeItem(body.Flags, cand.ptr, body.GroupID, ci.ItemKey) &&
 				p.tracker.isCanceled(ci.ItemKey, body.GroupID, cand.ptr.Scope.L4, ci.EnqueueSeq) {
 				break
 			}
@@ -830,6 +852,50 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 	}
 
 	return locatedItem{}, false, nil
+}
+
+// bodyHeaderFromRow constructs the metadata header fields of a cold job whose
+// coldlog payload segment is missing. Cancel and Delete operations only need
+// these fields; the full 16-byte GroupID is matched by hash against the
+// pointer's live groups (staying zero if a bulk cancel already removed it).
+func (p *Partition) bodyHeaderFromRow(ptr queue.PointerKey, qid uint64, ci coldstore.ColdItem) itemBody {
+	body := itemBody{
+		Flags:   ci.Flags,
+		Attempt: uint32(ci.Attempt),
+	}
+	if ci.GroupIDHash != 0 {
+		for _, gid := range p.liveGroupIDsForPointer(packQID(int(ptr.StripeIndex()), qid)) {
+			if groupIDHash64(gid) == ci.GroupIDHash {
+				body.GroupID = gid
+				break
+			}
+		}
+	}
+	return body
+}
+
+// isMissingSegmentColdRowCanceled reports whether a cold index row whose
+// payload segment is missing is already canceled by item, pointer, group, or
+// windowed BulkCancel rules. Shared by locateItemPrimary and
+// checkColdDuplicateCommitLocked so missing-segment windowed BulkCancel rows
+// are never misclassified as live duplicates or double-decremented on followers.
+func (p *Partition) isMissingSegmentColdRowCanceled(ptr queue.PointerKey, ci coldstore.ColdItem, hdr itemBody) bool {
+	if isFinalizeItem(hdr.Flags, ptr, hdr.GroupID, ci.ItemKey) {
+		return false
+	}
+	if p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq) ||
+		p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq) ||
+		p.tracker.isGroupHashCanceledAt(ci.GroupIDHash, ci.EnqueueSeq) {
+		return true
+	}
+	if hdr.GroupID != ([16]byte{}) {
+		return p.tracker.isCanceled(ci.ItemKey, hdr.GroupID, ptr.Scope.L4, ci.EnqueueSeq)
+	}
+	// Windowed BulkCancel removes matching GroupIDs from ptrGroups, so a
+	// non-zero GroupIDHash with no live GroupID on ptr while a windowed
+	// BulkCancel covers (ptr.Scope.L4, ci.EnqueueSeq) means the group was
+	// already bulk-canceled (matching reconcileOneColdCancelQIDLocked).
+	return ci.GroupIDHash != 0 && p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq)
 }
 
 // MutateItemByID deletes or updates (NewAtMS, ResetAttempt) an item by

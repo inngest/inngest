@@ -995,6 +995,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 	if committedMetaSnap.NextSegID > s.storeMeta.NextSegID {
 		s.storeMeta.NextSegID = committedMetaSnap.NextSegID
 	}
+	s.legacyStoreMeta = false
 	// Record oldRef -> newRef remap atomically in the same metaMu critical
 	// section as delete(s.manifests, segID) so concurrent pruneDeadRelocRemaps
 	// never sees a transient gap where segID is absent from both maps.

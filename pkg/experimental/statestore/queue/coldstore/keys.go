@@ -25,22 +25,23 @@ const (
 	MetaSubtypeAppliedCutSeq   byte = 0x08
 
 	// Fixed encoded lengths.
-	OrderKeyLen         = 1 + 8 + 8 + 16 // 33 B
-	OrderValLen         = 44
-	EligibilityKeyLen   = 1 + 8 + 8 // 17 B
-	EligibilityValLen   = 20
-	ExactItemKeyLen     = 1 + 8 + 16 + 8 // 33 B
-	ExactItemValLen     = 44
-	SegmentManifestKeyL = 1 + 1 + 8                         // 10 B
-	SegmentManifestValL = 2 + 8 + 8 + 4 + 4 + 8 + 8 + 8 + 8 // 58 B
-	GroupCancelKeyLen   = 1 + 1 + 8                         // 10 B (partition-wide)
-	BulkCancelKeyLen    = 1 + 1 + 8                         // 10 B
-	CancelValLen        = 8
-	StoreMetaKeyLen     = 1 + 1 // 2 B
-	StoreMetaValLen     = 32
-	AppliedCutSeqKeyLen = 1 + 1 // 2 B
-	AppliedCutSeqValLen = 16
-	RecordMetaLen       = 8 + 16 + 8 // 32 B
+	OrderKeyLen           = 1 + 8 + 8 + 16 // 33 B
+	OrderValLen           = 44
+	EligibilityKeyLen     = 1 + 8 + 8 // 17 B
+	EligibilityValLen     = 20
+	ExactItemKeyLen       = 1 + 8 + 16 + 8 // 33 B
+	ExactItemValLen       = 44
+	SegmentManifestKeyL   = 1 + 1 + 8                         // 10 B
+	SegmentManifestValL   = 2 + 8 + 8 + 4 + 4 + 8 + 8 + 8 + 8 // 58 B
+	GroupCancelKeyLen     = 1 + 1 + 8                         // 10 B (partition-wide)
+	BulkCancelKeyLen      = 1 + 1 + 8                         // 10 B
+	CancelValLen          = 8
+	StoreMetaKeyLen       = 1 + 1 // 2 B
+	LegacyStoreMetaValLen = 32
+	StoreMetaValLen       = 40
+	AppliedCutSeqKeyLen   = 1 + 1 // 2 B
+	AppliedCutSeqValLen   = 16
+	RecordMetaLen         = 8 + 16 + 8 // 32 B
 )
 
 // EncodeBiasedAtMS encodes a signed int64 timestamp as an unsigned big-endian
@@ -103,6 +104,7 @@ type StoreMeta struct {
 	NextQueueID     uint64
 	DurableDeltaSeq uint64
 	NextSegID       uint64
+	CheckpointSeq   uint64
 }
 
 // EncodeOrderKey encodes [0x79 | QueueID u64 BE | biasedAtMS u64 BE | ItemKey 16B].
@@ -349,26 +351,32 @@ func EncodeStoreMetaKey(dst *[StoreMetaKeyLen]byte) []byte {
 	return dst[:]
 }
 
-// EncodeStoreMetaVal encodes [AppliedWALSeq u64 | NextQueueID u64 | DurableDeltaSeq u64 | NextSegID u64].
+// EncodeStoreMetaVal encodes [AppliedWALSeq u64 | NextQueueID u64 | DurableDeltaSeq u64 | NextSegID u64 | CheckpointSeq u64].
 func EncodeStoreMetaVal(dst *[StoreMetaValLen]byte, m StoreMeta) []byte {
 	binary.BigEndian.PutUint64(dst[0:8], m.AppliedWALSeq)
 	binary.BigEndian.PutUint64(dst[8:16], m.NextQueueID)
 	binary.BigEndian.PutUint64(dst[16:24], m.DurableDeltaSeq)
 	binary.BigEndian.PutUint64(dst[24:32], m.NextSegID)
+	binary.BigEndian.PutUint64(dst[32:40], m.CheckpointSeq)
 	return dst[:]
 }
 
-// DecodeStoreMetaVal decodes a 32-byte StoreMeta value.
+// DecodeStoreMetaVal decodes a 40-byte StoreMeta value (also accepting legacy
+// 32-byte StoreMeta values without CheckpointSeq).
 func DecodeStoreMetaVal(raw []byte) (StoreMeta, error) {
-	if len(raw) != StoreMetaValLen {
+	if len(raw) != StoreMetaValLen && len(raw) != LegacyStoreMetaValLen {
 		return StoreMeta{}, fmt.Errorf("%w: invalid store meta val len=%d", ErrCorruptIndex, len(raw))
 	}
-	return StoreMeta{
+	m := StoreMeta{
 		AppliedWALSeq:   binary.BigEndian.Uint64(raw[0:8]),
 		NextQueueID:     binary.BigEndian.Uint64(raw[8:16]),
 		DurableDeltaSeq: binary.BigEndian.Uint64(raw[16:24]),
 		NextSegID:       binary.BigEndian.Uint64(raw[24:32]),
-	}, nil
+	}
+	if len(raw) == StoreMetaValLen {
+		m.CheckpointSeq = binary.BigEndian.Uint64(raw[32:40])
+	}
+	return m, nil
 }
 
 // EncodeAppliedCutSeqKey encodes [0x7C | 0x08].

@@ -3014,7 +3014,7 @@ func (p *Partition) applyRequeueLocked(
 
 	droppedByCancel := !isFin && (p.tracker.isCanceledAtOp(cur.ItemKey, cur.GroupID, targetPtr.Scope.L4, cur.EnqueueSeq, uint64(opSeq)) ||
 		p.tracker.isPointerCanceledAtOp(targetPtr, cur.EnqueueSeq, uint64(opSeq)))
-	inPlaceCold := cur.IsCold && !op.HasCarriedPayload && !op.ReplacePayload && !op.IsScavenge &&
+	inPlaceCold := cur.IsCold && !op.HasCarriedPayload && !op.ReplacePayload &&
 		op.AtMS == cur.AtMS
 	coldDeleteBeforeRelease := cur.IsCold && (droppedByCancel || !inPlaceCold)
 

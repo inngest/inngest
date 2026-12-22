@@ -43,6 +43,10 @@ const (
 	// missingColdScanRows is the number of index rows that one pass checks for
 	// missing payloads after the rows that the claim scanned.
 	missingColdScanRows = 1024
+	// maxColdScanChunk bounds each stateless cursor continuation chunk inside
+	// ClaimBatch so scanning past large runs of window-canceled rows stays O(N)
+	// with bounded per-chunk allocations.
+	maxColdScanChunk = 1024
 	// maxMissingColdPasses bounds the passes of one claim.  the next claim
 	// continues after the recorded jobs.
 	maxMissingColdPasses = 8
@@ -565,7 +569,7 @@ func Open(ctx context.Context, cfg Config) (*Partition, error) {
 			}
 			return nil, err
 		} else if ok && len(raw) > 0 {
-			if rerr := p.RestoreFromCheckpoint(ctx, raw); rerr != nil {
+			if rerr := p.restoreFromCheckpoint(ctx, raw, true); rerr != nil {
 				if ownsArena {
 					arena.Close()
 				}
@@ -1088,6 +1092,30 @@ func isTransientSegmentNotFound(err error) bool {
 	return err != nil && errors.Is(err, coldlog.ErrSegmentNotFound) && !errors.Is(err, coldlog.ErrColdHalted)
 }
 
+// prevOrderCursor returns the immediate predecessor of (atMS, key) in the
+// ascending (AtMS, ItemKey) scheduling order, so ScanDueOrderAfterInto with
+// the returned cursor begins strictly at (atMS, key). When (atMS, key) is the
+// global minimum (math.MinInt64, zeroKey), hasCursor is false so the scan
+// starts from the head.
+func prevOrderCursor(atMS int64, key queue.ItemKey) (int64, queue.ItemKey, bool) {
+	for i := len(key) - 1; i >= 0; i-- {
+		if key[i] > 0 {
+			key[i]--
+			for j := i + 1; j < len(key); j++ {
+				key[j] = 0xff
+			}
+			return atMS, key, true
+		}
+	}
+	if atMS > math.MinInt64 {
+		return atMS - 1, queue.ItemKey{
+			0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+			0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		}, true
+	}
+	return 0, queue.ItemKey{}, false
+}
+
 // missingColdRow is the index row of one recorded payload ref.
 type missingColdRow struct {
 	queueID    uint64
@@ -1102,7 +1130,16 @@ type missingColdRow struct {
 // returns the new place.  scanLimit is the row limit of the failed claim, so
 // the scan reaches the job that failed.  the result is false when the records
 // are full and a new scan by the claim would fail again.
-func (p *Partition) recordMissingColdRefs(ctx context.Context, ptr queue.PointerKey, qid uint64, cutoffMS int64, scanLimit int) (bool, error) {
+func (p *Partition) recordMissingColdRefs(
+	ctx context.Context,
+	ptr queue.PointerKey,
+	qid uint64,
+	cutoffMS int64,
+	afterAtMS int64,
+	afterItemKey queue.ItemKey,
+	hasCursor bool,
+	scanLimit int,
+) (bool, error) {
 	known := int(p.missingColdRefCount.Load())
 	if known >= maxMissingColdRefs {
 		return false, nil
@@ -1111,7 +1148,7 @@ func (p *Partition) recordMissingColdRefs(ctx context.Context, ptr queue.Pointer
 	// a claim does not read canceled or leased jobs.  GC can delete the segment
 	// of a canceled job, so a record of it would only use up space.
 	scan := func() ([]coldstore.ColdItem, error) {
-		items, err := p.cold.ScanDueOrder(ctx, qid, cutoffMS, limit)
+		items, err := p.cold.ScanDueOrderAfterInto(ctx, qid, afterAtMS, afterItemKey, hasCursor, cutoffMS, limit, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -1631,8 +1668,17 @@ func (p *Partition) checkColdDuplicateCommitLocked(
 				if attempt < 3 {
 					continue
 				}
+				// B5: A live cold index row whose coldlog segment is missing on
+				// this replica may still be healthy on another replica. Treat
+				// duplicate Enqueue as ErrDuplicateItem (never ErrSegmentNotFound
+				// / internal error) unless already canceled (including windowed
+				// BulkCancel via shared missing-segment cancel predicate).
 				p.coldSegmentMissing.Add(1)
-				return false, [16]byte{}, fmt.Errorf("%w: %w", ErrColdSegmentMissing, derr)
+				hdr := p.bodyHeaderFromRow(ptr, qid, ci)
+				if p.isMissingSegmentColdRowCanceled(ptr, ci, hdr) {
+					return false, [16]byte{}, nil
+				}
+				return true, hdr.GroupID, nil
 			}
 			return false, [16]byte{}, derr
 		}
@@ -1655,6 +1701,7 @@ type dueCandidate struct {
 	enqueueSeq          uint64
 	isCold              bool
 	bodyDecoded         bool
+	hotEvicted          bool
 	hotItem             desc.HotItem
 	coldItem            coldstore.ColdItem
 	body                itemBody
@@ -1786,17 +1833,6 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		}
 	}
 
-	type coldMemoKey struct {
-		itemKey    queue.ItemKey
-		enqueueSeq uint64
-	}
-	type coldMemoVal struct {
-		canceled            bool
-		body                itemBody
-		scavengeCount       uint32
-		provisionalExpiries uint32
-	}
-
 	var live []dueCandidate
 	inProgPtr := p.inProg.CountByPointer(req.Pointer)
 	provPtr := p.prov.CountByPointer(req.Pointer)
@@ -1823,63 +1859,205 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		slack = 16
 	}
 	scanLimit := maxItems + len(hotKeys) + inProgPtr + provPtr + slack
-	maxScanLimit := int(coldCount) + inProgPtr + provPtr + 256
-	if maxScanLimit < scanLimit {
-		maxScanLimit = scanLimit
+	if scanLimit > maxColdScanChunk {
+		scanLimit = maxColdScanChunk
 	}
 
 	var (
 		filteredCold       []coldstore.ColdItem
-		merged             []dueCandidate
+		chunkCands         []dueCandidate
+		coldLive           []dueCandidate
+		coldLiveKeys       map[queue.ItemKey]struct{}
 		inProgKeys         map[queue.ItemKey]struct{}
 		provKeys           map[queue.ItemKey]struct{}
-		coldMemo           map[coldMemoKey]coldMemoVal
-		expandedOnce       bool
 		hotRawBuf          []byte
 		segNotFoundRetries int
 		missingPasses      int
 		skippedMissing     bool
-		coldMutGen         uint64
+		coldMutGen         = p.coldMutateGen.Load()
+		coldCursorAtMS     int64
+		coldCursorItemKey  queue.ItemKey
+		hasColdCursor      bool
+		chunkLimit         = scanLimit
+		parallelActive     = parallelCold
 	)
 
-	for {
-		var coldItems []coldstore.ColdItem
-		var needPayloadCancelCheck bool
-		readBusy = false
-		if coldCount > 0 {
-			if gen := p.coldMutateGen.Load(); gen != coldMutGen {
-				// a rewritten job keeps its key and sequence.  a cached body can be
-				// the old one.
-				clear(coldMemo)
-				coldMutGen = gen
+	// decodeHotAt lazily decodes hotCandidates[idx] from p.arena at most once
+	// across multi-chunk cold cursor iterations.
+	decodeHotAt := func(idx int) (bool, error) {
+		c := &hotCandidates[idx]
+		if c.hotEvicted {
+			return false, nil
+		}
+		if c.bodyDecoded {
+			return true, nil
+		}
+		var ok bool
+		hotRawBuf, ok = p.arena.ReadInto(ArenaHandle(c.hotItem.PayloadRef), hotRawBuf[:0])
+		if !ok {
+			c.hotEvicted = true
+			return false, nil
+		}
+		body, derr := decodeItemBody(hotRawBuf)
+		if derr != nil {
+			return false, derr
+		}
+		c.body = body
+		c.encodedLen = uint32(len(hotRawBuf))
+		if body.ScavengeCount > c.scavengeCount {
+			c.scavengeCount = body.ScavengeCount
+		}
+		if body.ProvisionalExpiries > c.provisionalExpiries {
+			c.provisionalExpiries = body.ProvisionalExpiries
+		}
+		c.bodyDecoded = true
+		return true, nil
+	}
+
+	// mergeLive merges already-sorted hotCandidates and decoded coldLive into
+	// live (up to maxItems and req.MaxBytes), returning whether the byte budget
+	// filled before reaching maxItems.
+	mergeLive := func() (bool, error) {
+		live = slices.Grow(live[:0], min(maxItems, len(hotCandidates)+len(coldLive)))
+		var liveBytes int64
+		byteBudgetFull := false
+		var liveKeys map[queue.ItemKey]struct{}
+		if maxItems > 1 && !parallelActive {
+			liveKeys = make(map[queue.ItemKey]struct{}, min(maxItems, len(hotCandidates)+len(coldLive)))
+		}
+		hi, ci := 0, 0
+		for len(live) < maxItems && (hi < len(hotCandidates) || ci < len(coldLive)) {
+			pickHot := false
+			if hi < len(hotCandidates) && ci < len(coldLive) {
+				pickHot = compareDueCandidate(hotCandidates[hi], coldLive[ci]) <= 0
+			} else if hi < len(hotCandidates) {
+				pickHot = true
 			}
-			var err error
-			coldItems, err = p.cold.ScanDueOrderInto(ctx, qid, cutoffMS, scanLimit, *scanBuf)
-			*scanBuf = coldItems[:0]
-			if err != nil {
+			var cand dueCandidate
+			if pickHot {
+				ok, err := decodeHotAt(hi)
+				if err != nil {
+					return false, err
+				}
+				cand = hotCandidates[hi]
+				hi++
+				if !ok {
+					continue
+				}
+			} else {
+				cand = coldLive[ci]
+				ci++
+			}
+			if liveKeys != nil {
+				if _, dup := liveKeys[cand.itemKey]; dup {
+					continue
+				}
+			}
+			itemBytes := req.ItemOverheadBytes + cand.body.dataLen()
+			if req.MaxBytes > 0 && len(live) > 0 && liveBytes+itemBytes > req.MaxBytes {
+				byteBudgetFull = true
+				break
+			}
+			if liveKeys != nil {
+				liveKeys[cand.itemKey] = struct{}{}
+			}
+			live = append(live, cand)
+			liveBytes += itemBytes
+		}
+		return byteBudgetFull, nil
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return ClaimBatchResp{}, err
+		}
+		if coldCount == 0 {
+			if _, err := mergeLive(); err != nil {
 				return ClaimBatchResp{}, err
+			}
+			break
+		}
+
+		if gen := p.coldMutateGen.Load(); gen != coldMutGen {
+			// A concurrent cold mutation may have inserted or rewritten a row
+			// ahead of our cursor; restart cleanly from the head.
+			coldMutGen = gen
+			if hasColdCursor || len(coldLive) > 0 || len(reading) > 0 || readBusy || skippedMissing {
+				p.prov.releaseColdReads(qid, readGen, reading)
+				reading = nil
+				hasColdCursor = false
+				coldCursorAtMS = 0
+				coldCursorItemKey = queue.ItemKey{}
+				coldLive = coldLive[:0]
+				clear(coldLiveKeys)
+				chunkLimit = scanLimit
+				parallelActive = parallelCold
+				readBusy = false
+				skippedMissing = false
 			}
 		}
 
+		coldItems, err := p.cold.ScanDueOrderAfterInto(
+			ctx, qid, coldCursorAtMS, coldCursorItemKey, hasColdCursor, cutoffMS, chunkLimit, *scanBuf,
+		)
+		*scanBuf = coldItems[:0]
+		if err != nil {
+			return ClaimBatchResp{}, err
+		}
+
 		coldLen := len(coldItems)
+		exhausted := coldLen < chunkLimit
 		var lastCold coldstore.ColdItem
 		if coldLen > 0 {
 			lastCold = coldItems[coldLen-1]
 		}
+		var needPayloadCancelCheck bool
 		filteredCold, needPayloadCancelCheck = p.tracker.filterColdCandidatesMeta(req.Pointer, coldItems, coldItems[:0])
 		// a sequential pointer must stop at the missing job.  a later job must
 		// not run before it.
 		if !seqMode {
-			filteredCold, skippedMissing = p.dropMissingColdRefs(filteredCold)
+			var chunkSkipped bool
+			filteredCold, chunkSkipped = p.dropMissingColdRefs(filteredCold)
+			if chunkSkipped {
+				skippedMissing = true
+			}
 		}
-		// a windowed cancel needs the group ID in the payload.  these
-		// scans must keep other versions of the same key until decode.
-		if parallelCold && !needPayloadCancelCheck && !expandedOnce {
-			reading, readBusy = p.selectColdReads(qid, readGen, filteredCold, maxItems)
-			if len(reading) < maxItems && coldLen == scanLimit && scanLimit < maxScanLimit {
+
+		// A windowed cancel needs the group ID in the payload, so scans must
+		// keep other versions of the same key until decode.
+		if parallelActive && needPayloadCancelCheck {
+			if len(reading) > 0 || hasColdCursor {
 				p.prov.releaseColdReads(qid, readGen, reading)
 				reading = nil
-				scanLimit = min(maxScanLimit, scanLimit*2)
+				hasColdCursor = false
+				coldCursorAtMS = 0
+				coldCursorItemKey = queue.ItemKey{}
+				coldLive = coldLive[:0]
+				clear(coldLiveKeys)
+				chunkLimit = scanLimit
+				parallelActive = false
+				readBusy = false
+				skippedMissing = false
+				continue
+			}
+			parallelActive = false
+		}
+
+		if parallelActive {
+			sel, busy := p.selectColdReads(qid, readGen, filteredCold, maxItems-len(reading))
+			if len(sel) > 0 {
+				// Copy into reading (separate from *scanBuf) so subsequent
+				// cursor chunks do not overwrite reserved items.
+				reading = append(reading, sel...)
+			}
+			if busy {
+				readBusy = true
+			}
+			if len(reading) < maxItems && !exhausted {
+				coldCursorAtMS = lastCold.AtMS
+				coldCursorItemKey = lastCold.ItemKey
+				hasColdCursor = true
+				chunkLimit = min(maxColdScanChunk, max(chunkLimit*2, 256))
 				continue
 			}
 			filteredCold = reading
@@ -1899,15 +2077,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			}
 		}
 
-		// Merge hot + cold metadata before fetching payloads.
-		// Hot items always take precedence over cold shadows of the same ItemKey,
-		// but cold candidates with the same ItemKey (e.g. an older record canceled
-		// by a time-windowed BulkCancel followed by a newer live re-enqueue) must
-		// not suppress each other until cancellation is checked after payload decode.
-		merged = slices.Grow(merged[:0], len(hotCandidates)+len(filteredCold))
-		if len(hotCandidates) > 0 {
-			merged = append(merged, hotCandidates...)
-		}
+		chunkCands = slices.Grow(chunkCands[:0], len(filteredCold))
 		for _, ci := range filteredCold {
 			if hotKeys != nil {
 				if _, dup := hotKeys[ci.ItemKey]; dup {
@@ -1924,64 +2094,61 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					continue
 				}
 			}
-			cand := dueCandidate{
+			if coldLiveKeys != nil {
+				if _, dup := coldLiveKeys[ci.ItemKey]; dup {
+					continue
+				}
+			}
+			chunkCands = append(chunkCands, dueCandidate{
 				atMS:       ci.AtMS,
 				itemKey:    ci.ItemKey,
 				enqueueSeq: ci.EnqueueSeq,
 				isCold:     true,
 				coldItem:   ci,
 				encodedLen: ci.EncodedLen,
-			}
-			if coldMemo != nil {
-				if mv, cached := coldMemo[coldMemoKey{itemKey: ci.ItemKey, enqueueSeq: ci.EnqueueSeq}]; cached {
-					if mv.canceled {
-						continue
-					}
-					cand.body = mv.body
-					cand.bodyDecoded = true
-					cand.scavengeCount = mv.scavengeCount
-					cand.provisionalExpiries = mv.provisionalExpiries
-				}
-			}
-			merged = append(merged, cand)
-		}
-		if len(hotCandidates) > 0 && len(merged) > len(hotCandidates) {
-			slices.SortFunc(merged, compareDueCandidate)
+			})
 		}
 
-		// Resolve payloads lazily in batches of up to maxItems (and respecting
-		// req.MaxBytes when set) so unneeded cold payloads are never read.
-		live = slices.Grow(live[:0], min(maxItems, len(merged)))
-		var liveBytes int64
-		byteBudgetFull := false
-		var liveKeys map[queue.ItemKey]struct{}
-		if maxItems > 1 && len(reading) == 0 {
-			liveKeys = make(map[queue.ItemKey]struct{}, min(maxItems, len(merged)))
-		}
+		// Decode cold candidates in this chunk lazily so unneeded cold payloads
+		// are never read, while coalescing batches when skipping runs of
+		// window-canceled rows (A8).
 		var batchColdRefs []coldlog.PayloadRef
 		var batchColdPos []int
 		var batchColdCanceled []bool
 		retrySegNotFound := false
-		for offset := 0; offset < len(merged) && len(live) < maxItems && !byteBudgetFull; {
-			need := maxItems - len(live)
-			chunkEnd := min(offset+need, len(merged))
-			if req.MaxBytes > 0 {
+		coldBudgetFull := false
+		coldLiveBase := len(coldLive)
+		var coldLiveBytes int64
+		if req.MaxBytes > 0 && len(hotCandidates) == 0 {
+			for i := range coldLive {
+				coldLiveBytes += req.ItemOverheadBytes + coldLive[i].body.dataLen()
+			}
+		}
+		chunkBatchSize := max(maxItems-len(coldLive), 1)
+		for offset := 0; offset < len(chunkCands) && len(coldLive) < maxItems; {
+			need := maxItems - len(coldLive)
+			step := need
+			if needPayloadCancelCheck && chunkBatchSize > step {
+				step = chunkBatchSize
+			}
+			chunkEnd := min(offset+step, len(chunkCands))
+			if req.MaxBytes > 0 && len(hotCandidates) == 0 && !needPayloadCancelCheck {
 				var projBytes int64
 				limitEnd := offset
 				for idx := offset; idx < chunkEnd; idx++ {
-					est := int64(merged[idx].encodedLen)
+					est := int64(chunkCands[idx].encodedLen)
 					if est > itemBodyHdrLen {
 						est -= itemBodyHdrLen
 					}
 					est += req.ItemOverheadBytes
-					if (limitEnd > offset || len(live) > 0) && liveBytes+projBytes+est > req.MaxBytes {
+					if (limitEnd > offset || len(coldLive) > 0) && coldLiveBytes+projBytes+est > req.MaxBytes {
 						break
 					}
 					projBytes += est
 					limitEnd = idx + 1
 				}
 				if limitEnd == offset {
-					byteBudgetFull = true
+					coldBudgetFull = true
 					break
 				}
 				chunkEnd = limitEnd
@@ -1989,10 +2156,8 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			batchColdRefs = batchColdRefs[:0]
 			batchColdPos = batchColdPos[:0]
 			for idx := offset; idx < chunkEnd; idx++ {
-				if merged[idx].isCold && !merged[idx].bodyDecoded {
-					batchColdRefs = append(batchColdRefs, merged[idx].coldItem.Ref)
-					batchColdPos = append(batchColdPos, idx)
-				}
+				batchColdRefs = append(batchColdRefs, chunkCands[idx].coldItem.Ref)
+				batchColdPos = append(batchColdPos, idx)
 			}
 			if cap(batchColdCanceled) < len(batchColdPos) {
 				batchColdCanceled = make([]bool, len(batchColdPos))
@@ -2014,10 +2179,10 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 							if herr != nil {
 								return herr
 							}
-							if !isFinalizeItem(flags, req.Pointer, gid, merged[pos].itemKey) &&
-								p.tracker.isCanceled(merged[pos].itemKey, gid, req.Pointer.Scope.L4, merged[pos].enqueueSeq) {
+							if !isFinalizeItem(flags, req.Pointer, gid, chunkCands[pos].itemKey) &&
+								p.tracker.isCanceled(chunkCands[pos].itemKey, gid, req.Pointer.Scope.L4, chunkCands[pos].enqueueSeq) {
 								batchColdCanceled[i] = true
-								merged[pos].bodyDecoded = true
+								chunkCands[pos].bodyDecoded = true
 								continue
 							}
 						}
@@ -2025,17 +2190,42 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 						if derr != nil {
 							return derr
 						}
-						merged[pos].body = body
-						merged[pos].bodyDecoded = true
-						merged[pos].scavengeCount = body.ScavengeCount
-						merged[pos].provisionalExpiries = body.ProvisionalExpiries
+						chunkCands[pos].body = body
+						chunkCands[pos].bodyDecoded = true
+						chunkCands[pos].scavengeCount = body.ScavengeCount
+						chunkCands[pos].provisionalExpiries = body.ProvisionalExpiries
 					}
 					return nil
 				}(); err != nil {
 					if isTransientSegmentNotFound(err) {
 						if segNotFoundRetries == 3 && !seqMode && missingPasses < maxMissingColdPasses {
 							missingPasses++
-							retry, rerr := p.recordMissingColdRefs(ctx, req.Pointer, qid, cutoffMS, scanLimit)
+							recAfterAtMS, recAfterKey, recHasCursor := coldCursorAtMS, coldCursorItemKey, hasColdCursor
+							if parallelActive {
+								if len(batchColdPos) > 0 {
+									// Anchor directly before the first missing item in
+									// batchColdPos so recordMissingColdRefs lands on
+									// the failing row even when >2048 busy or
+									// same-AtMS rows precede it.
+									firstMissing := chunkCands[batchColdPos[0]].coldItem
+									if missingRefs := p.cold.MissingRefs(batchColdRefs); len(missingRefs) > 0 {
+										missingSet := make(map[coldlog.PayloadRef]struct{}, len(missingRefs))
+										for _, ref := range missingRefs {
+											missingSet[ref] = struct{}{}
+										}
+										for i, pos := range batchColdPos {
+											if _, ok := missingSet[batchColdRefs[i]]; ok {
+												firstMissing = chunkCands[pos].coldItem
+												break
+											}
+										}
+									}
+									recAfterAtMS, recAfterKey, recHasCursor = prevOrderCursor(firstMissing.AtMS, firstMissing.ItemKey)
+								} else {
+									recAfterAtMS, recAfterKey, recHasCursor = 0, queue.ItemKey{}, false
+								}
+							}
+							retry, rerr := p.recordMissingColdRefs(ctx, req.Pointer, qid, cutoffMS, recAfterAtMS, recAfterKey, recHasCursor, chunkLimit)
 							if rerr != nil {
 								return ClaimBatchResp{}, rerr
 							}
@@ -2045,8 +2235,23 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 						}
 						if segNotFoundRetries < 3 {
 							segNotFoundRetries++
-							if coldMemo != nil {
-								clear(coldMemo)
+							// Roll back any partial coldLive entries added from
+							// this chunk so retrying the chunk preserves strict
+							// ascending (AtMS, ItemKey) order even if a concurrent
+							// earlier-AtMS cold enqueue arrives before the retry.
+							for i := coldLiveBase; i < len(coldLive); i++ {
+								delete(coldLiveKeys, coldLive[i].itemKey)
+							}
+							coldLive = coldLive[:coldLiveBase]
+							p.prov.releaseColdReads(qid, readGen, reading)
+							reading = nil
+							if parallelActive {
+								hasColdCursor = false
+								coldCursorAtMS = 0
+								coldCursorItemKey = queue.ItemKey{}
+								chunkLimit = scanLimit
+								readBusy = false
+								skippedMissing = false
 							}
 							retrySegNotFound = true
 							break
@@ -2057,143 +2262,81 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					return ClaimBatchResp{}, err
 				}
 			}
-			coldBatchIdx := 0
-			for idx := offset; idx < chunkEnd && len(live) < maxItems; idx++ {
-				c := merged[idx]
-				preCanceled := false
-				if coldBatchIdx < len(batchColdPos) && batchColdPos[coldBatchIdx] == idx {
-					preCanceled = batchColdCanceled[coldBatchIdx]
-					coldBatchIdx++
+			liveInBatch := 0
+			for i, pos := range batchColdPos {
+				if len(coldLive) >= maxItems {
+					break
 				}
-				if liveKeys != nil {
-					if _, dup := liveKeys[c.itemKey]; dup {
+				c := chunkCands[pos]
+				canceled := batchColdCanceled[i]
+				if !canceled && needPayloadCancelCheck &&
+					!isFinalizeItem(c.body.Flags, req.Pointer, c.body.GroupID, c.itemKey) &&
+					p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) {
+					canceled = true
+				}
+				if canceled {
+					continue
+				}
+				if coldLiveKeys != nil {
+					if _, dup := coldLiveKeys[c.itemKey]; dup {
 						continue
 					}
 				}
-				if c.isCold {
-					canceled := preCanceled
-					if !canceled && needPayloadCancelCheck &&
-						!isFinalizeItem(c.body.Flags, req.Pointer, c.body.GroupID, c.itemKey) &&
-						p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) {
-						canceled = true
-					}
-					if expandedOnce {
-						if coldMemo == nil {
-							coldMemo = make(map[coldMemoKey]coldMemoVal, len(merged))
-						}
-						mk := coldMemoKey{itemKey: c.itemKey, enqueueSeq: c.enqueueSeq}
-						if canceled {
-							coldMemo[mk] = coldMemoVal{canceled: true}
-						} else {
-							coldMemo[mk] = coldMemoVal{
-								body:                c.body,
-								scavengeCount:       c.scavengeCount,
-								provisionalExpiries: c.provisionalExpiries,
-							}
-						}
-					}
-					if canceled {
-						continue
-					}
-					itemBytes := req.ItemOverheadBytes + c.body.dataLen()
-					if req.MaxBytes > 0 && len(live) > 0 && liveBytes+itemBytes > req.MaxBytes {
-						byteBudgetFull = true
-						break
-					}
-					if liveKeys != nil {
-						liveKeys[c.itemKey] = struct{}{}
-					}
-					live = append(live, c)
-					liveBytes += itemBytes
-				} else {
-					var ok bool
-					hotRawBuf, ok = p.arena.ReadInto(ArenaHandle(c.hotItem.PayloadRef), hotRawBuf[:0])
-					if !ok {
-						continue
-					}
-					body, derr := decodeItemBody(hotRawBuf)
-					if derr != nil {
-						return ClaimBatchResp{}, derr
-					}
-					itemBytes := req.ItemOverheadBytes + body.dataLen()
-					if req.MaxBytes > 0 && len(live) > 0 && liveBytes+itemBytes > req.MaxBytes {
-						byteBudgetFull = true
-						break
-					}
-					c.body = body
-					c.encodedLen = uint32(len(hotRawBuf))
-					if body.ScavengeCount > c.scavengeCount {
-						c.scavengeCount = body.ScavengeCount
-					}
-					if body.ProvisionalExpiries > c.provisionalExpiries {
-						c.provisionalExpiries = body.ProvisionalExpiries
-					}
-					if liveKeys != nil {
-						liveKeys[c.itemKey] = struct{}{}
-					}
-					live = append(live, c)
-					liveBytes += itemBytes
+				itemBytes := req.ItemOverheadBytes + c.body.dataLen()
+				if req.MaxBytes > 0 && len(hotCandidates) == 0 && len(coldLive) > 0 && coldLiveBytes+itemBytes > req.MaxBytes {
+					coldBudgetFull = true
+					break
 				}
+				if maxItems > 1 && !parallelActive {
+					if coldLiveKeys == nil {
+						coldLiveKeys = make(map[queue.ItemKey]struct{}, maxItems)
+					}
+					coldLiveKeys[c.itemKey] = struct{}{}
+				}
+				coldLive = append(coldLive, c)
+				coldLiveBytes += itemBytes
+				liveInBatch++
+			}
+			if coldBudgetFull {
+				break
+			}
+			if needPayloadCancelCheck && liveInBatch == 0 {
+				// Coalesce subsequent reads while scanning past a run of
+				// window-canceled rows.
+				chunkBatchSize = min(64, max(chunkBatchSize*2, 16))
 			}
 			offset = chunkEnd
 		}
 		if retrySegNotFound {
-			p.prov.releaseColdReads(qid, readGen, reading)
-			reading = nil
 			continue
 		}
 
-		// Expand cold scan whenever scanLimit saturated and either we still need
-		// more items or unscanned cold items may sort at or before the tail of live
-		// (for example when >32 canceled cold items precede an earlier cold item
-		// while a later hot item filled live).
+		byteBudgetFull, err := mergeLive()
+		if err != nil {
+			return ClaimBatchResp{}, err
+		}
+
+		// Continue scanning via stateless cursor whenever this chunk saturated
+		// and either we still need more items or unscanned cold items may sort
+		// strictly before the tail of live (e.g., when canceled cold items
+		// preceded a live cold item while a later hot item filled live).
 		needMoreCold := false
-		if len(reading) == 0 && coldCount > 0 && coldLen == scanLimit && scanLimit < maxScanLimit {
+		if !parallelActive && !exhausted && !coldBudgetFull && coldCount > 0 && coldLen > 0 {
 			if len(live) < maxItems && !byteBudgetFull {
 				needMoreCold = true
 			} else if len(live) > 0 {
 				lastLive := live[len(live)-1]
 				if lastCold.AtMS < lastLive.atMS ||
-					(lastCold.AtMS == lastLive.atMS && bytes.Compare(lastCold.ItemKey[:], lastLive.itemKey[:]) <= 0) {
+					(lastCold.AtMS == lastLive.atMS && bytes.Compare(lastCold.ItemKey[:], lastLive.itemKey[:]) < 0) {
 					needMoreCold = true
 				}
 			}
 		}
 		if needMoreCold {
-			if !expandedOnce {
-				expandedOnce = true
-				if coldMemo == nil {
-					coldMemo = make(map[coldMemoKey]coldMemoVal, len(merged))
-				}
-				// Seed coldMemo with all cold candidates decoded during iteration 1
-				// so iteration 2 never re-reads or re-decodes them from disk.
-				liveByKey := make(map[coldMemoKey]struct{}, len(live))
-				for _, lc := range live {
-					if lc.isCold {
-						mk := coldMemoKey{itemKey: lc.itemKey, enqueueSeq: lc.enqueueSeq}
-						liveByKey[mk] = struct{}{}
-						coldMemo[mk] = coldMemoVal{
-							body:                lc.body,
-							scavengeCount:       lc.scavengeCount,
-							provisionalExpiries: lc.provisionalExpiries,
-						}
-					}
-				}
-				for _, mc := range merged {
-					if !mc.isCold || !mc.bodyDecoded {
-						continue
-					}
-					mk := coldMemoKey{itemKey: mc.itemKey, enqueueSeq: mc.enqueueSeq}
-					if _, isLive := liveByKey[mk]; !isLive {
-						coldMemo[mk] = coldMemoVal{canceled: true}
-					}
-				}
-			}
-			nextLimit := scanLimit * 2
-			if nextLimit > maxScanLimit {
-				nextLimit = maxScanLimit
-			}
-			scanLimit = nextLimit
+			coldCursorAtMS = lastCold.AtMS
+			coldCursorItemKey = lastCold.ItemKey
+			hasColdCursor = true
+			chunkLimit = min(maxColdScanChunk, max(chunkLimit*2, 256))
 			continue
 		}
 		break
@@ -3089,6 +3232,8 @@ func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.
 		return resp, nil
 	}
 
+	missingSegs := 0
+	var missingRowErr error
 	ops := make([]WALOp, 0, len(expired))
 	for _, ex := range expired {
 		isFin := isFinalizeItem(ex.Flags, ex.Pointer, ex.GroupID, ex.ItemKey)
@@ -3131,22 +3276,94 @@ func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.
 			body, err := p.readEntryBodyPrimary(ctx, ex)
 			if err != nil {
 				if errors.Is(err, queue.ErrNotFound) {
+					// A18 Fix C: Never silently continue forever stranding
+					// inProg=1 across all replicas (which deadlocks FIFO
+					// pointers). Re-check live lease status, cancellation, and
+					// unfiltered cold index presence:
+					//   - If lease was already released concurrently: skip.
+					//   - If canceled/pre-deleted/covered by coldstore cancel
+					//     watermark: emit OpScavenge(DropItem=true).
+					//   - Otherwise (unexpected missing 0x7B row on a live
+					//     lease): continue processing healthy leases and fail
+					//     closed with ErrMissingColdRow (shard.ErrNeedsCatchup).
+					cur, stillLeased := p.inProg.Validate(ex.ItemKey, ex.Token)
+					if !stillLeased || cur.LeaseExpiresAtMS > nowMS {
+						continue
+					}
+					if !cur.IsCold {
+						if cur.HotHandle != ex.HotHandle {
+							body, rerr := p.readEntryBodyPrimary(ctx, cur)
+							if rerr == nil {
+								op.ItemID = body.ItemID
+								op.ConstraintKeys = body.ConstraintKeys
+								op.Payload = body.Payload
+								op.Flags = body.Flags
+								op.Attempt = body.Attempt
+								op.HasCarriedPayload = true
+								ops = append(ops, op)
+								continue
+							}
+							if !errors.Is(rerr, queue.ErrNotFound) {
+								return resp, rerr
+							}
+						}
+						continue
+					}
+					isFinCur := isFinalizeItem(cur.Flags, cur.Pointer, cur.GroupID, cur.ItemKey)
+					canceledNow := !isFinCur && (p.tracker.isCanceled(cur.ItemKey, cur.GroupID, cur.Pointer.Scope.L4, cur.EnqueueSeq) ||
+						p.tracker.isPointerCanceledAt(cur.Pointer, cur.EnqueueSeq) ||
+						(cur.IsCold && cur.QueueID != 0 && (p.cold.IsBulkCanceled(cur.QueueID, cur.EnqueueSeq) ||
+							p.tracker.isGroupHashCanceledAt(groupIDHash64(cur.GroupID), cur.EnqueueSeq))))
+					if !isFinCur && (canceledNow || cur.RecoveryPreDeleted) {
+						op.DropItem = true
+						ops = append(ops, op)
+						continue
+					}
+					if cur.IsCold && cur.QueueID != 0 {
+						_, present, uerr := p.cold.LookupExactItemUnfiltered(ctx, cur.QueueID, cur.ItemKey, cur.EnqueueSeq)
+						if uerr != nil {
+							return resp, uerr
+						}
+						if present {
+							// Row exists unfiltered, meaning ResolveExactItem
+							// filtered it solely due to a cancel watermark.
+							if !isFinCur {
+								op.DropItem = true
+								ops = append(ops, op)
+								continue
+							}
+						}
+					}
+					if missingRowErr == nil {
+						missingRowErr = fmt.Errorf("%w: partition=%d qid=%d item=%x enqSeq=%d",
+							ErrMissingColdRow, p.partID, cur.QueueID, cur.ItemKey, cur.EnqueueSeq)
+					}
 					continue
 				}
-				return resp, err
+				if ex.IsCold && errors.Is(err, ErrColdSegmentMissing) {
+					// A7: End the expired lease in-place without a body and
+					// leave the cold row unchanged so healthy expired leases
+					// scavenge promptly, claims on this replica skip the job,
+					// and another replica that has the segment can deliver it.
+					op.AtMS = ex.AtMS
+					missingSegs++
+				} else {
+					return resp, err
+				}
+			} else {
+				op.ItemID = body.ItemID
+				op.ConstraintKeys = body.ConstraintKeys
+				op.Payload = body.Payload
+				op.Flags = body.Flags
+				op.Attempt = body.Attempt
+				op.HasCarriedPayload = true
 			}
-			op.ItemID = body.ItemID
-			op.ConstraintKeys = body.ConstraintKeys
-			op.Payload = body.Payload
-			op.Flags = body.Flags
-			op.Attempt = body.Attempt
-			op.HasCarriedPayload = true
 		}
 		ops = append(ops, op)
 	}
 
 	if len(ops) == 0 {
-		return resp, nil
+		return resp, missingRowErr
 	}
 	out, err := p.submitPrimaryOps(ctx, ops)
 	if err != nil {
@@ -3156,7 +3373,20 @@ func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.
 	resp.ConfirmedRequeued += out.scavengeResp.ConfirmedRequeued
 	resp.DroppedCanceled += out.scavengeResp.DroppedCanceled
 	resp.ScavengeDropped += out.scavengeResp.ScavengeDropped
-	return resp, out.err
+	if missingSegs > 0 {
+		log := p.cfg.Logger
+		if log == nil {
+			log = slog.Default()
+		}
+		log.Error("queue/v2: expired leases ended for jobs whose payload is gone from this replica",
+			"partition_id", p.partID,
+			"jobs", missingSegs,
+		)
+	}
+	if out.err != nil {
+		return resp, out.err
+	}
+	return resp, missingRowErr
 }
 
 // SetScopePriority configures a replicated priority for a scope or pointer.

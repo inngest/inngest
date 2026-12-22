@@ -236,7 +236,9 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		var verifiedZero []uint64
 		var verifiedOrphans []uint64
 		var lostOrphans []uint64
+		var wroteMeta bool
 		if err := s.applyIndex(func(w IndexWriter) error {
+			wroteMeta = false
 			s.metaMu.Lock()
 			if s.closed {
 				s.metaMu.Unlock()
@@ -292,6 +294,7 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 			s.metaMu.Unlock()
 
 			if writeMeta {
+				wroteMeta = true
 				var smK [StoreMetaKeyLen]byte
 				var smV [StoreMetaValLen]byte
 				return w.Set(EncodeStoreMetaKey(&smK), EncodeStoreMetaVal(&smV, metaSnap))
@@ -299,6 +302,11 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 			return nil
 		}); err != nil {
 			return stats, err
+		}
+		if wroteMeta {
+			s.metaMu.Lock()
+			s.legacyStoreMeta = false
+			s.metaMu.Unlock()
 		}
 		orphanManifests = verifiedOrphans
 		// The file is already gone; this report is the only signal that its
@@ -1545,6 +1553,9 @@ func (s *Store) deleteRecycledManifests(ctx context.Context, segIDs []uint64) er
 		}
 		return err
 	}
+	s.metaMu.Lock()
+	s.legacyStoreMeta = false
+	s.metaMu.Unlock()
 	return nil
 }
 

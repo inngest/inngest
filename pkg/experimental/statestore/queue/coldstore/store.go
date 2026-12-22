@@ -340,6 +340,7 @@ type Store struct {
 	manifests                   map[uint64]SegmentManifest
 	dirtyManifests              map[uint64]struct{}
 	storeMeta                   StoreMeta
+	legacyStoreMeta             bool
 	dirtyApplyMinWALSeq         uint64
 	flushingDirtyApplyMinWALSeq uint64
 	dirtyFlushActive            bool
@@ -535,6 +536,7 @@ func (s *Store) recoverFromIndex() error {
 			return err
 		}
 		s.storeMeta = m
+		s.legacyStoreMeta = len(raw) == LegacyStoreMetaValLen
 	}
 	if s.storeMeta.NextSegID > 0 {
 		s.coldlog.AdvanceNextSegID(s.storeMeta.NextSegID)
@@ -2875,17 +2877,43 @@ func (s *Store) ForEachIndexRow(ctx context.Context, queueID uint64, fn func(Col
 // ScanDueOrderInto uses dst as scratch space for the scan result.
 // callers must finish reading the result before reusing dst.
 func (s *Store) ScanDueOrderInto(ctx context.Context, queueID uint64, maxAtMS int64, limit int, dst []ColdItem) ([]ColdItem, error) {
-	return s.scanDueOrder(ctx, queueID, maxAtMS, limit, 0, dst)
+	return s.scanDueOrder(ctx, queueID, maxAtMS, limit, 0, nil, dst)
+}
+
+// ScanDueOrderAfterInto returns up to limit live cold items for queueID with
+// AtMS <= maxAtMS strictly after the cursor (afterAtMS, afterItemKey) in
+// ascending (AtMS, ItemKey) order, using dst as scratch space. Unlike
+// scanHeadFloor, cursor continuation is stateless and never mutates
+// Store.scanHeadFloor, so concurrent inserts at earlier timestamps are never
+// hidden.
+func (s *Store) ScanDueOrderAfterInto(
+	ctx context.Context,
+	queueID uint64,
+	afterAtMS int64,
+	afterItemKey queue.ItemKey,
+	hasCursor bool,
+	maxAtMS int64,
+	limit int,
+	dst []ColdItem,
+) ([]ColdItem, error) {
+	if !hasCursor {
+		return s.scanDueOrder(ctx, queueID, maxAtMS, limit, 0, nil, dst)
+	}
+	startFloor, ok := nextOrderFloor(afterAtMS, afterItemKey)
+	if !ok || startFloor.atMS > maxAtMS {
+		return dst[:0], nil
+	}
+	return s.scanDueOrder(ctx, queueID, maxAtMS, limit, 0, &startFloor, dst)
 }
 
 // ScanDueOrderGroup returns the items of ScanDueOrder that can belong to the
 // group.  an item with no group hash is included, so callers must check the
 // group in the payload.  limit counts only returned items.
 func (s *Store) ScanDueOrderGroup(ctx context.Context, queueID uint64, groupIDHash uint64, limit int) ([]ColdItem, error) {
-	return s.scanDueOrder(ctx, queueID, math.MaxInt64, limit, groupIDHash, nil)
+	return s.scanDueOrder(ctx, queueID, math.MaxInt64, limit, groupIDHash, nil, nil)
 }
 
-func (s *Store) scanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64, limit int, groupIDHash uint64, dst []ColdItem) ([]ColdItem, error) {
+func (s *Store) scanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64, limit int, groupIDHash uint64, cursorFloor *scanOrderFloor, dst []ColdItem) ([]ColdItem, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2945,6 +2973,9 @@ func (s *Store) scanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 			var memByOrder map[orderKey]ColdItem
 			addMemOrder := func(it *ColdItem) {
 				if it.AtMS > maxAtMS {
+					return
+				}
+				if cursorFloor != nil && compareScanOrderFloor(it.AtMS, it.ItemKey, *cursorFloor) < 0 {
 					return
 				}
 				if memByOrder == nil {
@@ -3021,12 +3052,22 @@ func (s *Store) scanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 		s.metaMu.Unlock()
 
 		var (
-			lowBuf   [OrderKeyLen]byte
-			upBuf    [17]byte
-			floorPtr *scanOrderFloor
+			lowBuf           [OrderKeyLen]byte
+			upBuf            [17]byte
+			floorPtr         *scanOrderFloor
+			effFloor         scanOrderFloor
+			useScanHeadFloor bool
 		)
-		if hasFloor {
+		if cursorFloor != nil {
+			effFloor = *cursorFloor
+			if hasFloor && compareScanOrderFloor(floor.atMS, floor.itemKey, effFloor) > 0 {
+				effFloor = floor
+				useScanHeadFloor = true
+			}
+			floorPtr = &effFloor
+		} else if hasFloor {
 			floorPtr = &floor
+			useScanHeadFloor = true
 		}
 		low, up := orderQueueBoundsInto(&lowBuf, &upBuf, queueID, maxAtMS, floorPtr)
 		it, err := s.index.NewIter(low, up)
@@ -3055,7 +3096,7 @@ func (s *Store) scanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 		e2 := s.ingestEpoch.Load()
 		f2 := s.flushEpoch.Load()
 		floorOK := true
-		if hasFloor {
+		if useScanHeadFloor {
 			curFloor, ok := s.scanHeadFloor[queueID]
 			if !ok || compareScanOrderFloor(curFloor.atMS, curFloor.itemKey, floor) < 0 {
 				floorOK = false
@@ -3136,6 +3177,9 @@ func (s *Store) scanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 
 			addMemOrder := func(item *ColdItem) {
 				if item.AtMS > maxAtMS {
+					return
+				}
+				if cursorFloor != nil && compareScanOrderFloor(item.AtMS, item.ItemKey, *cursorFloor) < 0 {
 					return
 				}
 				if memByOrder == nil {
@@ -3397,9 +3441,10 @@ func (s *Store) scanDueOrder(ctx context.Context, queueID uint64, maxAtMS int64,
 			continue
 		}
 
-		// Update ephemeral scanHeadFloor if no SST ingest was active and no
-		// concurrent insert/ingest bumped scanHeadGen while we were scanning Pebble.
-		if !wasBuildActive {
+		// Update ephemeral scanHeadFloor if no SST ingest was active, this was
+		// a head-of-queue scan (cursorFloor == nil), and no concurrent
+		// insert/ingest bumped scanHeadGen while we were scanning Pebble.
+		if !wasBuildActive && cursorFloor == nil {
 			if hasFirstStop {
 				if !hasFloor || compareScanOrderFloor(firstStopFloor.atMS, firstStopFloor.itemKey, floor) > 0 {
 					s.metaMu.Lock()
@@ -4071,6 +4116,15 @@ func (s *Store) StoreMeta() StoreMeta {
 	return s.storeMeta
 }
 
+// IsLegacyStoreMeta reports whether the persisted 0x7C|0x04 StoreMeta record
+// was recovered in the legacy 32-byte format (without CheckpointSeq) and has
+// not yet been rewritten in the 40-byte format.
+func (s *Store) IsLegacyStoreMeta() bool {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	return s.legacyStoreMeta
+}
+
 // SetStoreMeta persists StoreMeta to 0x7C|0x04 in Pebble monotonically and
 // updates the in-memory copy, excluding 0x7C|0x04 from any in-flight SST build.
 func (s *Store) SetStoreMeta(ctx context.Context, meta StoreMeta) error {
@@ -4111,6 +4165,9 @@ func (s *Store) SetStoreMeta(ctx context.Context, meta StoreMeta) error {
 		if merged.NextSegID < prev.NextSegID {
 			merged.NextSegID = prev.NextSegID
 		}
+		if merged.CheckpointSeq < prev.CheckpointSeq {
+			merged.CheckpointSeq = prev.CheckpointSeq
+		}
 		if curNextSegID > merged.NextSegID {
 			merged.NextSegID = curNextSegID
 		}
@@ -4138,6 +4195,9 @@ func (s *Store) SetStoreMeta(ctx context.Context, meta StoreMeta) error {
 		return err
 	}
 
+	s.metaMu.Lock()
+	s.legacyStoreMeta = false
+	s.metaMu.Unlock()
 	s.statsMetaIndexBytes.Add(uint64(len(k) + StoreMetaValLen))
 	return nil
 }

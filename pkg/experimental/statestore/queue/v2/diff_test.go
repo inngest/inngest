@@ -442,13 +442,13 @@ func runDifferentialSeed(t *testing.T, seed int64, steps int) {
 
 				errL := legacy.Requeue(ctx, queue.RequeueReq{
 					ItemIDHash: l.itemKey, LeaseToken: l.legacyTok, NewAtMS: newAt,
-					Payload:    newPayload, ReplacePayload: replace,
+					Payload: newPayload, ReplacePayload: replace,
 					Flags: newFlags, Attempt: newAttempt,
 					ClientID: "w",
 				})
 				errV := v2.Requeue(ctx, queuev2.RequeueReq{
 					ItemKey: l.itemKey, Token: l.v2Tok, NewAtMS: newAt,
-					Payload:    newPayload, ReplacePayload: replace,
+					Payload: newPayload, ReplacePayload: replace,
 					Flags: newFlags, Attempt: newAttempt,
 					ClientID: "w",
 				})

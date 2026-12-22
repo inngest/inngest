@@ -1241,6 +1241,9 @@ func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentM
 		remarkDirty()
 		return err
 	}
+	s.metaMu.Lock()
+	s.legacyStoreMeta = false
+	s.metaMu.Unlock()
 	if metaBytes > 0 {
 		s.statsMetaIndexBytes.Add(metaBytes)
 	}

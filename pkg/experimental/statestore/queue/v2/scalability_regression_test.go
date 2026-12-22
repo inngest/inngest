@@ -266,6 +266,13 @@ func TestTrackerBoundedMapsAndConstantCheckpointSize(t *testing.T) {
 		t.Fatalf("BulkCancel: %v", err)
 	}
 
+	// Advance the replicated clock past removedItemsRetainTTLSec (30m) so
+	// deterministic replicated removedItems entries expire before final checkpoint.
+	clk.Advance(35 * time.Minute)
+	if err := r.part.WakeGroup(ctx, queue.WakeGroupReq{}); err != nil {
+		t.Fatalf("WakeGroup advance replicated clock: %v", err)
+	}
+
 	ckpt, err := r.part.Checkpoint(ctx)
 	if err != nil {
 		t.Fatalf("final Checkpoint: %v", err)
@@ -279,13 +286,14 @@ func TestTrackerBoundedMapsAndConstantCheckpointSize(t *testing.T) {
 	gCancels := len(r.part.tracker.groupCancels)
 	pCancels := len(r.part.tracker.pointerCancels)
 	bCancels := len(r.part.tracker.bulkCancels)
+	rItems := len(r.part.tracker.removedItems)
 	r.part.tracker.mu.Unlock()
 	pCut := r.part.PendingCutSize()
 
 	if gPtrs != 0 || pGroups != 0 || sPtrs != 0 || iCancels != 0 || pCut != 0 ||
-		gCancels != 0 || pCancels != 0 || bCancels != 0 {
-		t.Fatalf("tracker map leak after %d runs: groupPtrs=%d ptrGroups=%d scopePtrs=%d itemCancels=%d pendingCut=%d groupCancels=%d pointerCancels=%d bulkCancels=%d",
-			totalRuns, gPtrs, pGroups, sPtrs, iCancels, pCut, gCancels, pCancels, bCancels)
+		gCancels != 0 || pCancels != 0 || bCancels != 0 || rItems != 0 {
+		t.Fatalf("tracker map leak after %d runs: groupPtrs=%d ptrGroups=%d scopePtrs=%d itemCancels=%d pendingCut=%d groupCancels=%d pointerCancels=%d bulkCancels=%d removedItems=%d",
+			totalRuns, gPtrs, pGroups, sPtrs, iCancels, pCut, gCancels, pCancels, bCancels, rItems)
 	}
 	if hintLen := r.part.itemPtrHint.Len(); hintLen != 0 {
 		t.Fatalf("itemPtrHint leak after %d runs: len=%d", totalRuns, hintLen)

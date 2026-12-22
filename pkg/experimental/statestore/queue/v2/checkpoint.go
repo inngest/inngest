@@ -416,6 +416,7 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	if err := p.cold.SetStoreMeta(ctx, coldstore.StoreMeta{
 		AppliedWALSeq: max(curMeta.AppliedWALSeq, appliedWALSeq),
 		NextQueueID:   max(curMeta.NextQueueID, nextQID),
+		CheckpointSeq: max(curMeta.CheckpointSeq, uint64(appliedPartSeq)),
 	}); err != nil {
 		return CheckpointInfo{}, err
 	}
@@ -1181,11 +1182,15 @@ func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptW
 	return ackFlushErr
 }
 
-// RestoreFromCheckpoint verifies CRC32C and loads a serialized v3 checkpoint
+// RestoreFromCheckpoint verifies CRC32C and loads a serialized v4/v5 checkpoint
 // into p, replacing all in-memory hot descriptors, Arena payloads, active
 // leases, and tracker state so subsequent WAL replay resumes strictly from
 // CheckpointSeq+1.
 func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) error {
+	return p.restoreFromCheckpoint(ctx, data, false)
+}
+
+func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, fromDisk bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2101,6 +2106,59 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	if err := p.applyIncompleteLocked(); err != nil {
 		return err
 	}
+
+	// A18 Fix A: Fail closed with ErrCheckpointCutDiverged (wrapping
+	// shard.ErrNeedsCatchup) if queue_v2_checkpoint.bin is ahead of Pebble's
+	// durable cut (StoreMeta.CheckpointSeq / AppliedCutSeq / legacy
+	// StoreMeta.AppliedWALSeq). Without this check, split-disk crashes or
+	// skewed snapshot restores would reconcile ColdCount from stale Pebble and
+	// skip WAL replay <= ckptSeq, silently dropping cold rows or resurrecting
+	// canceled cold items.
+	//
+	// Direct (non-disk) RestoreFromCheckpoint of a hot-only snapshot into a
+	// completely fresh empty coldstore remains permitted for standalone
+	// in-memory/hot-only snapshot restore callers.
+	if p.cold != nil && ckptSeq > 0 {
+		sm := p.cold.StoreMeta()
+		appliedCutSeq := p.cold.AppliedCutSeq()
+		ckptHasColdState := len(pendingCut.Deletes) > 0 || len(pendingCut.Rewrites) > 0 ||
+			len(pendingCut.GroupCancels) > 0 || len(pendingCut.BulkCancels) > 0
+		if !ckptHasColdState {
+			for _, cd := range descs {
+				if cd.coldCount > 0 {
+					ckptHasColdState = true
+					break
+				}
+			}
+		}
+		if !ckptHasColdState {
+			for _, ip := range inProgs {
+				if ip.entry.IsCold {
+					ckptHasColdState = true
+					break
+				}
+			}
+		}
+		pebHasAnyState := sm.CheckpointSeq > 0 || sm.AppliedWALSeq > 0 || appliedCutSeq > 0 ||
+			p.hasAnyColdStoreData() || p.cold.MaxKnownQueueID() > 0
+
+		if fromDisk || pebHasAnyState || ckptHasColdState {
+			pebCutSeq := max(sm.CheckpointSeq, appliedCutSeq)
+			cutOK := false
+			if pebCutSeq >= uint64(ckptSeq) {
+				cutOK = true
+			} else if sm.CheckpointSeq == 0 && p.cold.IsLegacyStoreMeta() && ckptWALSeqU > 0 && sm.AppliedWALSeq >= ckptWALSeqU {
+				// Legacy 32-byte StoreMeta without CheckpointSeq field: accept
+				// when Phase 2a durably flushed AppliedWALSeq >= ckptWALSeq.
+				cutOK = true
+			}
+			if !cutOK {
+				return fmt.Errorf("%w: ckptSeq=%d ckptWALSeq=%d > coldstore (ckptSeq=%d appliedCutSeq=%d appliedWALSeq=%d legacy=%v)",
+					ErrCheckpointCutDiverged, ckptSeq, ckptWALSeqU, sm.CheckpointSeq, appliedCutSeq, sm.AppliedWALSeq, p.cold.IsLegacyStoreMeta())
+			}
+		}
+	}
+
 	p.beginTierTransitionLocked()
 	defer p.endTierTransitionLocked()
 
@@ -3198,30 +3256,60 @@ func (p *Partition) reconcileColdCountsLocked(ctx context.Context, hasCheckpoint
 	}
 
 	// Subtract actively leased cold items per QueueID since leased cold items
-	// stay in coldstore until Ack/Cancel.
+	// stay in coldstore until Ack/Cancel. Verify physical backing 0x7B row
+	// existence via LookupExactItemUnfiltered for EVERY IsCold inProg entry
+	// (A18 Fix B) so a missing-row lease can never undercount a live sibling's
+	// ColdCount (which would cause ConfirmLeaseBatch -> ErrNotFound).
+	//
+	// Only mark RecoveryPreDeleted = true when the missing-row lease is also
+	// provably canceled; an uncanceled missing-row lease stays non-pre-deleted
+	// so Scavenge fails closed with ErrMissingColdRow (shard.ErrNeedsCatchup)
+	// rather than silently dropping a live job cluster-wide via OpScavenge.
 	leasedColdByQID := make(map[uint64]uint32)
 	for _, ip := range inProgSnap {
-		if ip.IsCold {
-			if p.cold.IsBulkCanceled(ip.QueueID, ip.EnqueueSeq) {
-				// ScanDueEligibilityAfter already filtered out bulk-canceled rows.
-				continue
-			}
-			// Under a committed <= ckptSeq CancelGroup watermark,
-			// ScanDueEligibilityAfter counts unfiltered 0x7A rows while GC may
-			// already have swept the row. Verify physical presence unfiltered
-			// (P2-15) so ColdCount is never inflated or under-counted.
-			isFin := isFinalizeItem(ip.Flags, ip.Pointer, ip.GroupID, ip.ItemKey)
-			if !isFin && p.tracker.isGroupCanceledAt(ip.GroupID, ip.EnqueueSeq) {
-				_, present, err := p.cold.LookupExactItemUnfiltered(ctx, ip.QueueID, ip.ItemKey, ip.EnqueueSeq)
-				if err != nil {
-					return err
-				}
-				if !present {
-					continue
-				}
-			}
-			leasedColdByQID[ip.QueueID]++
+		if !ip.IsCold {
+			continue
 		}
+		isFin := isFinalizeItem(ip.Flags, ip.Pointer, ip.GroupID, ip.ItemKey)
+		isProvablyCanceled := !isFin && (p.tracker.isCanceled(ip.ItemKey, ip.GroupID, ip.Pointer.Scope.L4, ip.EnqueueSeq) ||
+			p.tracker.isPointerCanceledAt(ip.Pointer, ip.EnqueueSeq) ||
+			(ip.QueueID != 0 && p.cold.IsBulkCanceled(ip.QueueID, ip.EnqueueSeq)) ||
+			p.tracker.isGroupCanceledAt(ip.GroupID, ip.EnqueueSeq) ||
+			p.tracker.isGroupHashCanceledAt(groupIDHash64(ip.GroupID), ip.EnqueueSeq))
+		if ip.QueueID == 0 || ip.EnqueueSeq == 0 {
+			if isProvablyCanceled {
+				p.inProg.Mutate(ip.ItemKey, func(e *InProgEntry) {
+					e.RecoveryPreDeleted = true
+				})
+			}
+			continue
+		}
+		if p.cold.IsBulkCanceled(ip.QueueID, ip.EnqueueSeq) {
+			// ScanDueEligibilityAfter already filtered out bulk-canceled rows.
+			_, present, err := p.cold.LookupExactItemUnfiltered(ctx, ip.QueueID, ip.ItemKey, ip.EnqueueSeq)
+			if err != nil {
+				return err
+			}
+			if !present && isProvablyCanceled {
+				p.inProg.Mutate(ip.ItemKey, func(e *InProgEntry) {
+					e.RecoveryPreDeleted = true
+				})
+			}
+			continue
+		}
+		_, present, err := p.cold.LookupExactItemUnfiltered(ctx, ip.QueueID, ip.ItemKey, ip.EnqueueSeq)
+		if err != nil {
+			return err
+		}
+		if !present {
+			if isProvablyCanceled {
+				p.inProg.Mutate(ip.ItemKey, func(e *InProgEntry) {
+					e.RecoveryPreDeleted = true
+				})
+			}
+			continue
+		}
+		leasedColdByQID[ip.QueueID]++
 	}
 
 	reconciled := make(map[uint64]struct{})

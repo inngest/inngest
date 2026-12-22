@@ -1669,6 +1669,10 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 			}
 		} else {
 			gHash := groupIDHash64(groupID)
+			var (
+				skippedMissing bool
+				missingErr     error
+			)
 			for _, cp := range coldPtrs {
 				limit := int(cp.coldCount) + p.inProg.CountByPointer(cp.ptr) + 64
 				for attempt := 0; attempt < 4; attempt++ {
@@ -1694,6 +1698,30 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 					if len(refs) == 0 {
 						break
 					}
+					appendMatched := func(ci coldstore.ColdItem, raw []byte) error {
+						body, derr := decodeItemBody(raw)
+						if derr != nil {
+							return derr
+						}
+						if body.GroupID != groupID {
+							return nil
+						}
+						if !isFinalizeItem(body.Flags, cp.ptr, body.GroupID, ci.ItemKey) &&
+							p.tracker.isCanceled(ci.ItemKey, body.GroupID, cp.ptr.Scope.L4, ci.EnqueueSeq) {
+							return nil
+						}
+						seen[ci.ItemKey] = struct{}{}
+						items = append(items, queue.GroupJobSummary{
+							ItemIDHash:  ci.ItemKey,
+							PointerHash: cp.ptr.PointerHash(),
+							Pointer:     cp.ptr,
+							AtMS:        ci.AtMS,
+							EnqueueLSN:  ci.EnqueueSeq,
+							InProg:      p.prov.IsReserved(ci.ItemKey),
+							InCold:      true,
+						})
+						return nil
+					}
 					rerr := func() error {
 						lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(cp.ptr.Scope.L1), refs)
 						if rerr != nil {
@@ -1701,27 +1729,9 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 						}
 						defer lease.Release()
 						for i, ci := range matching {
-							body, derr := decodeItemBody(lease.Payload(i))
-							if derr != nil {
+							if derr := appendMatched(ci, lease.Payload(i)); derr != nil {
 								return derr
 							}
-							if body.GroupID != groupID {
-								continue
-							}
-							if !isFinalizeItem(body.Flags, cp.ptr, body.GroupID, ci.ItemKey) &&
-								p.tracker.isCanceled(ci.ItemKey, body.GroupID, cp.ptr.Scope.L4, ci.EnqueueSeq) {
-								continue
-							}
-							seen[ci.ItemKey] = struct{}{}
-							items = append(items, queue.GroupJobSummary{
-								ItemIDHash:  ci.ItemKey,
-								PointerHash: cp.ptr.PointerHash(),
-								Pointer:     cp.ptr,
-								AtMS:        ci.AtMS,
-								EnqueueLSN:  ci.EnqueueSeq,
-								InProg:      p.prov.IsReserved(ci.ItemKey),
-								InCold:      true,
-							})
 						}
 						return nil
 					}()
@@ -1730,13 +1740,82 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 							if attempt < 3 {
 								continue
 							}
-							p.coldSegmentMissing.Add(1)
-							return queue.ItemsByGroupResp{}, fmt.Errorf("%w: %w", ErrColdSegmentMissing, rerr)
+							// Isolate missing-segment items so healthy cold
+							// items in the same pointer/group are still
+							// returned cleanly (B5).
+							goneSet := make(map[coldlog.PayloadRef]struct{})
+							for _, ref := range p.cold.MissingRefs(refs) {
+								goneSet[ref] = struct{}{}
+							}
+							var healthyItems []coldstore.ColdItem
+							var healthyRefs []coldlog.PayloadRef
+							for i, ci := range matching {
+								if _, gone := goneSet[refs[i]]; gone {
+									p.coldSegmentMissing.Add(1)
+									skippedMissing = true
+									if missingErr == nil {
+										missingErr = rerr
+									}
+									continue
+								}
+								healthyItems = append(healthyItems, ci)
+								healthyRefs = append(healthyRefs, refs[i])
+							}
+							if len(healthyRefs) > 0 {
+								if len(goneSet) > 0 {
+									herr := func() error {
+										lease, lerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(cp.ptr.Scope.L1), healthyRefs)
+										if lerr != nil {
+											return lerr
+										}
+										defer lease.Release()
+										for i, ci := range healthyItems {
+											if derr := appendMatched(ci, lease.Payload(i)); derr != nil {
+												return derr
+											}
+										}
+										return nil
+									}()
+									if herr == nil {
+										break
+									}
+									if !isTransientSegmentNotFound(herr) {
+										return queue.ItemsByGroupResp{}, herr
+									}
+								}
+								// Fallback per-item read if MissingRefs raced
+								// with another missing segment.
+								for i, ci := range healthyItems {
+									perErr := func() error {
+										lease, lerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(cp.ptr.Scope.L1), []coldlog.PayloadRef{healthyRefs[i]})
+										if lerr != nil {
+											return lerr
+										}
+										defer lease.Release()
+										return appendMatched(ci, lease.Payload(0))
+									}()
+									if perErr != nil {
+										if isTransientSegmentNotFound(perErr) {
+											p.coldSegmentMissing.Add(1)
+											skippedMissing = true
+											if missingErr == nil {
+												missingErr = perErr
+											}
+											continue
+										}
+										return queue.ItemsByGroupResp{}, perErr
+									}
+								}
+							}
+							break
 						}
 						return queue.ItemsByGroupResp{}, rerr
 					}
 					break
 				}
+			}
+			if skippedMissing && len(items) == 0 {
+				return queue.ItemsByGroupResp{}, fmt.Errorf("%w: %w", ErrColdSegmentMissing, missingErr)
 			}
 		}
 	}

@@ -803,8 +803,8 @@ func TestStreamA3_ColdSegmentMissingError(t *testing.T) {
 		GroupID: gid,
 		AtMS:    clk.NowMS() + 10_000,
 		Payload: []byte("dup-probe"),
-	}); !errors.Is(err, ErrColdSegmentMissing) {
-		t.Fatalf("Enqueue duplicate probe err = %v, want ErrColdSegmentMissing", err)
+	}); !errors.Is(err, queue.ErrDuplicateItem) {
+		t.Fatalf("Enqueue duplicate probe err = %v, want ErrDuplicateItem", err)
 	}
 
 	cnt := r.part.ColdSegmentMissingCount()

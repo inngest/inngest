@@ -766,6 +766,7 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		committedTouchedSegs    []uint64
 		committedWrittenManSegs map[uint64]struct{}
 		committedMetaNextSegID  uint64
+		committedStoreMeta      bool
 		cutApplySeq             uint64
 		newAppliedGen           uint64
 		bloomDelCount           uint64
@@ -786,6 +787,7 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		committedTouchedSegs = nil
 		committedWrittenManSegs = nil
 		committedMetaNextSegID = 0
+		committedStoreMeta = false
 		cutApplySeq = 0
 		newAppliedGen = 0
 		bloomDelCount = 0
@@ -1345,6 +1347,7 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		}
 		if writeStoreMeta {
 			committedMetaNextSegID = metaSnap.NextSegID
+			committedStoreMeta = true
 			if s.buildActive {
 				s.buildExcludeStoreMeta = true
 			}
@@ -1617,6 +1620,9 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 	}
 	if committedMetaNextSegID > s.storeMeta.NextSegID {
 		s.storeMeta.NextSegID = committedMetaNextSegID
+	}
+	if committedStoreMeta {
+		s.legacyStoreMeta = false
 	}
 	s.appliedCutSeq = cut.CutSeq
 	s.appliedCutGen = newAppliedGen
@@ -1987,6 +1993,61 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 		s.maxCancelSeq = maxC
 		s.metaMu.Unlock()
 		purgedAny = true
+	}
+
+	// Clamp StoreMeta.CheckpointSeq to maxSeq when PurgeAboveSeq rolls Pebble
+	// back past a previously flushed Phase-2a StoreMeta.CheckpointSeq (e.g.,
+	// crash between Phase 2a SetStoreMeta and Phase 2b rename), and upgrade a
+	// legacy 32-byte StoreMeta to 40 bytes on PurgeAboveSeq(0), so a later
+	// split-disk crash cannot bypass RestoreFromCheckpoint's cut-divergence
+	// check (A18 Fix A).
+	s.metaMu.Lock()
+	clampStoreMeta := s.storeMeta.CheckpointSeq > maxSeq || (maxSeq == 0 && s.legacyStoreMeta)
+	s.metaMu.Unlock()
+	if clampStoreMeta {
+		var prevMeta, nextMeta StoreMeta
+		var clamped bool
+		if err := s.applyIndex(func(w IndexWriter) error {
+			s.metaMu.Lock()
+			if s.closed {
+				s.metaMu.Unlock()
+				return ErrClosed
+			}
+			if s.storeMeta.CheckpointSeq <= maxSeq && !(maxSeq == 0 && s.legacyStoreMeta) {
+				s.metaMu.Unlock()
+				return nil
+			}
+			prevMeta = s.storeMeta
+			nextMeta = prevMeta
+			if nextMeta.CheckpointSeq > maxSeq {
+				nextMeta.CheckpointSeq = maxSeq
+			}
+			s.storeMeta = nextMeta
+			clamped = true
+			if s.buildActive {
+				s.buildExcludeStoreMeta = true
+			}
+			s.recordDirtyApplyMetaLocked(nextMeta.AppliedWALSeq)
+			s.metaMu.Unlock()
+			var smK [StoreMetaKeyLen]byte
+			var smV [StoreMetaValLen]byte
+			return w.Set(EncodeStoreMetaKey(&smK), EncodeStoreMetaVal(&smV, nextMeta))
+		}); err != nil {
+			if clamped {
+				s.metaMu.Lock()
+				if s.storeMeta == nextMeta {
+					s.storeMeta = prevMeta
+				}
+				s.metaMu.Unlock()
+			}
+			return err
+		}
+		if clamped {
+			s.metaMu.Lock()
+			s.legacyStoreMeta = false
+			s.metaMu.Unlock()
+			purgedAny = true
+		}
 	}
 
 	if purgedAny {
