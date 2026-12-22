@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -62,9 +63,14 @@ func TestRegressionRecycleEligibleErrorDoesNotDeadlockClose(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Seal2 %d: %v", i, err)
 		}
-		st2.metaMu.Lock()
-		st2.segments[info.SegmentID].liveRefEligible = true
-		st2.metaMu.Unlock()
+		rp, err := st2.AcquireReadPin(info.SegmentID)
+		if err != nil {
+			t.Fatalf("AcquireReadPin2 %d: %v", i, err)
+		}
+		if _, err := st2.MarkEligibleForRecycle(info.SegmentID); err != nil {
+			t.Fatalf("MarkEligibleForRecycle2 %d: %v", i, err)
+		}
+		rp.Release()
 	}
 	fs2.InjectSyncError(sim.ErrInjectedIO, 1)
 	if _, err := st2.RecycleEligible(); !errors.Is(err, ErrColdHalted) {
@@ -371,10 +377,13 @@ func TestRegressionImportWriteChunkRollbackOnWriteError(t *testing.T) {
 		t.Fatalf("ReadSegmentChunk: %v", err)
 	}
 
-	// Inject write error on first aligned chunk (5000 bytes >= 4096).
-	dstFS.InjectWriteError(sim.ErrInjectedIO, 1)
-	if err := w.WriteChunk(0, fullBytes[:5000]); !errors.Is(err, sim.ErrInjectedIO) {
-		t.Fatalf("expected ErrInjectedIO, got %v", err)
+	// Inject recoverable ENOSPC write error on first aligned chunk (5000 bytes >= 4096).
+	dstFS.InjectWriteError(syscall.ENOSPC, 1)
+	if err := w.WriteChunk(0, fullBytes[:5000]); !errors.Is(err, ErrNoSpace) {
+		t.Fatalf("expected ErrNoSpace, got %v", err)
+	}
+	if dst.HaltedErr() != nil {
+		t.Fatalf("ENOSPC WriteChunk must not halt store: %v", dst.HaltedErr())
 	}
 	if w.Offset() != 0 {
 		t.Fatalf("expected Offset rolled back to 0 after write error, got %d", w.Offset())
@@ -881,7 +890,8 @@ func TestRegressionImportSegmentWriterFencingDuplicatesAndClose(t *testing.T) {
 			t.Fatalf("stale segment must not be registered")
 		}
 
-		// Open writer during install, then CommitInstall before wMid finalizes -> fenced!
+		// Open writer during install: CommitInstall must reject while wMid is active,
+		// and succeed once wMid is closed (sweeping its orphan .tmp file).
 		wMid, err := dst.NewImportSegmentWriter(srcInfo.SegmentID)
 		if err != nil {
 			t.Fatalf("NewImportSegmentWriter mid: %v", err)
@@ -889,11 +899,20 @@ func TestRegressionImportSegmentWriterFencingDuplicatesAndClose(t *testing.T) {
 		if err := wMid.WriteChunk(0, segBytes); err != nil {
 			t.Fatalf("wMid WriteChunk: %v", err)
 		}
-		if err := dst.CommitInstall(); err != nil {
-			t.Fatalf("CommitInstall: %v", err)
+		if err := dst.CommitInstall(); !errors.Is(err, ErrInstallInProgress) {
+			t.Fatalf("expected ErrInstallInProgress from CommitInstall with active importer, got %v", err)
 		}
-		if _, err := wMid.Finalize(); !errors.Is(err, ErrInstallInProgress) {
-			t.Fatalf("expected ErrInstallInProgress for stale mid-install writer after CommitInstall, got %v", err)
+		if dst.HaltedErr() != nil {
+			t.Fatalf("CommitInstall rejection must not halt store: %v", dst.HaltedErr())
+		}
+		if err := wMid.Close(); err != nil {
+			t.Fatalf("wMid Close: %v", err)
+		}
+		if err := dst.CommitInstall(); err != nil {
+			t.Fatalf("CommitInstall after Close: %v", err)
+		}
+		if _, err := wMid.Finalize(); !errors.Is(err, ErrClosed) {
+			t.Fatalf("expected ErrClosed for closed mid-install writer after CommitInstall, got %v", err)
 		}
 		if dst.HaltedErr() != nil {
 			t.Fatalf("stale mid-install writer must not halt store: %v", dst.HaltedErr())

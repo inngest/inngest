@@ -124,22 +124,18 @@ func VerifyRecordView(raw []byte, segID uint64, offset uint32) (meta, payload []
 }
 
 // VerifyRecordInRange verifies a raw record slice read from segID and checks
-// payload CRC against expectedCRC. If sealed is true and verification fails,
-// the Store latches halt matching ReadRecord.
+// payload CRC against expectedCRC. Verification failure latches halt on the
+// Store matching ReadRecord regardless of whether the segment was sealed.
 func (s *Store) VerifyRecordInRange(raw []byte, segID uint64, offset uint32, expectedCRC uint32, sealed bool) (meta, payload []byte, err error) {
 	meta, payload, _, _, gotCRC, verr := VerifyRecordView(raw, segID, offset)
 	if verr != nil {
-		if sealed {
-			s.latchHalt(verr)
-		}
+		s.latchHalt(verr)
 		return nil, nil, verr
 	}
 	if gotCRC != expectedCRC {
 		crcErr := fmt.Errorf("%w: ref crc mismatch at seg=%d off=%d (ref=%#x rec=%#x)",
 			ErrCorruptRecord, segID, offset, expectedCRC, gotCRC)
-		if sealed {
-			s.latchHalt(crcErr)
-		}
+		s.latchHalt(crcErr)
 		return nil, nil, crcErr
 	}
 	return meta, payload, nil
@@ -204,7 +200,7 @@ func (s *Store) ReadRangeInto(ctx context.Context, segID uint64, offset uint64, 
 	if sealed || endOff <= flushedOff {
 		view, rerr := s.readDiskRangeInto(counter, segName, int64(offset), int(length), dst[:alignedLen], sealed, gen)
 		if rerr != nil {
-			if sealed && !isNonFatalReadErr(rerr) {
+			if !isNonFatalReadErr(rerr) {
 				s.latchHalt(rerr)
 			}
 			return nil, sealed, rerr
@@ -217,7 +213,7 @@ func (s *Store) ReadRangeInto(ctx context.Context, segID uint64, offset uint64, 
 		sealed = true
 	}
 	if rerr != nil {
-		if sealed && !isNonFatalReadErr(rerr) {
+		if !isNonFatalReadErr(rerr) {
 			s.latchHalt(rerr)
 		}
 		return nil, sealed, rerr

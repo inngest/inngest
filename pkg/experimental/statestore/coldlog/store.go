@@ -208,12 +208,15 @@ type Store struct {
 
 	metaMu           lockrank.Mutex[lockrank.ColdLogMeta]
 	segments         map[uint64]*segmentEntry
+	unsealedSegs     map[uint64]*segmentEntry
+	eligibleSegs     map[uint64]*segmentEntry
 	importingSegs    map[uint64]struct{}
 	nextSegID        uint64
 	installGen       uint64
-	closed           bool
-	installing       bool
-	needsInstallWipe bool
+	closed            bool
+	installing        bool
+	committingInstall bool
+	needsInstallWipe  bool
 	haltedErr        error
 	scrub            scrubCursor
 
@@ -297,6 +300,8 @@ func openStore(cfg Config, allowInstallMarker bool) (*Store, error) {
 		active:           make(map[StreamKind]*activeSegment),
 		writeInstallGen:  1,
 		segments:         make(map[uint64]*segmentEntry),
+		unsealedSegs:     make(map[uint64]*segmentEntry),
+		eligibleSegs:     make(map[uint64]*segmentEntry),
 		importingSegs:    make(map[uint64]struct{}),
 		nextSegID:        initialNextSegID,
 		installGen:       1,
@@ -398,6 +403,9 @@ func (s *Store) recover() error {
 			continue
 		}
 		s.segments[res.entry.segID] = res.entry
+		if !res.entry.sealed {
+			s.unsealedSegs[res.entry.segID] = res.entry
+		}
 		if last := lastSealed[res.entry.streamKind]; res.entry.sealed && (last == nil || last.segID < res.entry.segID) {
 			lastSealed[res.entry.streamKind] = res.entry
 		}
@@ -406,8 +414,11 @@ func (s *Store) recover() error {
 		}
 	}
 
-	// a stream creates its next segment only after the footer of the last one is on
-	// disk.  only the last footer of each stream can be in the page cache only.
+	// A stream creates its next local segment only after the footer of the last
+	// one is fsynced on disk, and live ImportSegmentWriter.Finalize seals any
+	// older active segment on the same stream before installing a higher segID
+	// (while imported segments fsync their footer before rename). Only the
+	// highest-segID sealed footer per stream kind can ever be page-cache-only.
 	for _, seg := range lastSealed {
 		if err := s.saveFooter(seg); err != nil {
 			return fmt.Errorf("coldlog: save footer of %s: %w", seg.name, err)
@@ -544,7 +555,7 @@ func (s *Store) recoverOneSegment(segID uint64, name string) (recoveredSegment, 
 			if scanErr != nil {
 				return recoveredSegment{}, scanErr
 			}
-			if !coversFooter {
+			if !coversFooter && (looksLikeCorruptFooter(ftrPage[:], segID, footerOff) || hasPlausibleFooterStructure(ftrPage[:], segID, footerOff)) {
 				return recoveredSegment{}, err
 			}
 		}
@@ -1132,6 +1143,7 @@ func (s *Store) createActiveWriteLocked(kind StreamKind) (*activeSegment, error)
 
 	s.metaMu.Lock()
 	s.segments[segID] = entry
+	s.unsealedSegs[segID] = entry
 	s.metaMu.Unlock()
 	s.active[kind] = as
 	return as, nil
@@ -1511,6 +1523,7 @@ func (s *Store) sealActiveWriteLocked(as *activeSegment) (SegmentInfo, error) {
 		seg.unsyncedSpans = nil
 		seg.fullFileCRC32C = fullCRC
 		seg.sealed = true
+		delete(s.unsealedSegs, as.segID)
 		info = seg.toInfo()
 	}
 	s.metaMu.Unlock()
@@ -1658,7 +1671,7 @@ func (s *Store) WALReclaimFloor() uint64 {
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	var floor uint64
-	for _, seg := range s.segments {
+	for _, seg := range s.unsealedSegs {
 		if seg.sealed || seg.deleting || seg.deleted {
 			continue
 		}
@@ -1733,7 +1746,7 @@ func (s *Store) ReadRecord(ctx context.Context, tenantID uint64, ref PayloadRef)
 		}
 	}
 	if err != nil {
-		if sealed && !isNonFatalReadErr(err) {
+		if !isNonFatalReadErr(err) {
 			s.latchHalt(err)
 		}
 		return Record{}, err
@@ -1741,16 +1754,12 @@ func (s *Store) ReadRecord(ctx context.Context, tenantID uint64, ref PayloadRef)
 
 	rec, err := decodeAndVerifyRecord(raw, ref.SegmentID, ref.Offset)
 	if err != nil {
-		if sealed {
-			s.latchHalt(err)
-		}
+		s.latchHalt(err)
 		return Record{}, err
 	}
 	if rec.Ref.CRC32C != ref.CRC32C {
 		crcErr := fmt.Errorf("%w: ref crc mismatch (ref=%#x rec=%#x)", ErrCorruptRecord, ref.CRC32C, rec.Ref.CRC32C)
-		if sealed {
-			s.latchHalt(crcErr)
-		}
+		s.latchHalt(crcErr)
 		return Record{}, crcErr
 	}
 	return rec, nil
@@ -1770,6 +1779,8 @@ func isNonFatalReadErr(err error) bool {
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, ErrClosed) ||
 		errors.Is(err, ErrInstallInProgress) ||
+		errors.Is(err, ErrSegmentNotFound) ||
+		errors.Is(err, ErrOffsetOutOfRange) ||
 		errors.Is(err, sys.ErrIOPoolClosed) ||
 		errors.Is(err, ErrBufferTooLarge)
 }

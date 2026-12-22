@@ -104,6 +104,9 @@ func (s *Store) BeginPinSnapshot() (*SnapshotPin, error) {
 	if s.closed {
 		return nil, ErrClosed
 	}
+	if s.haltedErr != nil {
+		return nil, s.haltedErr
+	}
 	if s.installing {
 		return nil, ErrInstallInProgress
 	}
@@ -136,6 +139,7 @@ func (s *Store) releaseSnapshotPin(segs []*segmentEntry) {
 		seg.snapPins--
 		if s.canScheduleDeleteMetaLocked(seg) {
 			seg.deleting = true
+			delete(s.eligibleSegs, seg.segID)
 			s.deleteWG.Add(1)
 			toDelete = append(toDelete, seg)
 		}
@@ -167,8 +171,11 @@ func (s *Store) MarkEligibleForRecycle(segID uint64) (bool, error) {
 	seg.liveRefEligible = true
 	if seg.canRecycle() {
 		seg.deleting = true
+		delete(s.eligibleSegs, seg.segID)
 		s.deleteWG.Add(1)
 		toDelete = seg
+	} else {
+		s.eligibleSegs[seg.segID] = seg
 	}
 	s.metaMu.Unlock()
 
@@ -197,6 +204,7 @@ func (s *Store) RecycleSegment(segID uint64) (bool, error) {
 		return false, nil
 	}
 	seg.deleting = true
+	delete(s.eligibleSegs, seg.segID)
 	s.deleteWG.Add(1)
 	toDelete = seg
 	s.metaMu.Unlock()
@@ -216,9 +224,14 @@ func (s *Store) RecycleEligible() (int, error) {
 		s.metaMu.Unlock()
 		return 0, err
 	}
-	for _, seg := range s.segments {
+	for id, seg := range s.eligibleSegs {
+		if s.segments[id] != seg || seg.deleting || seg.deleted {
+			delete(s.eligibleSegs, id)
+			continue
+		}
 		if seg.canRecycle() {
 			seg.deleting = true
+			delete(s.eligibleSegs, id)
 			s.deleteWG.Add(1)
 			toDelete = append(toDelete, seg)
 		}
@@ -270,6 +283,8 @@ func (s *Store) executePhysicalDelete(seg *segmentEntry) error {
 	seg.deleted = true
 	if s.segments[seg.segID] == seg {
 		delete(s.segments, seg.segID)
+		delete(s.unsealedSegs, seg.segID)
+		delete(s.eligibleSegs, seg.segID)
 	}
 	s.metaMu.Unlock()
 	return nil
@@ -542,8 +557,11 @@ func (s *Store) CommitRelocate(h *RelocateHandle) error {
 	seg.relocPins--
 	if s.canScheduleDeleteMetaLocked(seg) {
 		seg.deleting = true
+		delete(s.eligibleSegs, seg.segID)
 		s.deleteWG.Add(1)
 		toDelete = seg
+	} else if s.segments[seg.segID] == seg && !seg.deleting && !seg.deleted {
+		s.eligibleSegs[seg.segID] = seg
 	}
 	s.metaMu.Unlock()
 
@@ -565,6 +583,7 @@ func (s *Store) AbortRelocate(h *RelocateHandle) error {
 	seg.relocPins--
 	if s.canScheduleDeleteMetaLocked(seg) {
 		seg.deleting = true
+		delete(s.eligibleSegs, seg.segID)
 		s.deleteWG.Add(1)
 		toDelete = seg
 	}

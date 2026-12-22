@@ -45,6 +45,7 @@ func (p *MovePin) Release() {
 		seg.movePins--
 		if p.store.canScheduleDeleteMetaLocked(seg) {
 			seg.deleting = true
+			delete(p.store.eligibleSegs, seg.segID)
 			p.store.deleteWG.Add(1)
 			toDelete = append(toDelete, seg)
 		}
@@ -61,6 +62,9 @@ func (s *Store) BeginMovePin(segIDs []uint64) (*MovePin, error) {
 	defer s.metaMu.Unlock()
 	if s.closed {
 		return nil, ErrClosed
+	}
+	if s.haltedErr != nil {
+		return nil, s.haltedErr
 	}
 	if s.installing {
 		return nil, ErrInstallInProgress
@@ -107,6 +111,9 @@ func (s *Store) PinAllDurableForMove() (*MovePin, error) {
 	if s.closed {
 		return nil, ErrClosed
 	}
+	if s.haltedErr != nil {
+		return nil, s.haltedErr
+	}
 	if s.installing {
 		return nil, ErrInstallInProgress
 	}
@@ -150,6 +157,11 @@ func (s *Store) ReadSegmentChunkContext(ctx context.Context, segID uint64, offse
 	if s.closed {
 		s.metaMu.Unlock()
 		return nil, false, ErrClosed
+	}
+	if s.haltedErr != nil {
+		err := s.haltedErr
+		s.metaMu.Unlock()
+		return nil, false, err
 	}
 	if s.installing {
 		s.metaMu.Unlock()
@@ -242,6 +254,10 @@ func (s *Store) openImportSegmentWriter(segID uint64, resume bool) (*ImportSegme
 	if s.needsInstallWipe {
 		s.metaMu.Unlock()
 		return nil, ErrNeedsCatchup
+	}
+	if s.committingInstall {
+		s.metaMu.Unlock()
+		return nil, ErrInstallInProgress
 	}
 	if _, dup := s.importingSegs[segID]; dup {
 		s.metaMu.Unlock()
@@ -374,9 +390,17 @@ func (w *ImportSegmentWriter) WriteChunk(offset int64, data []byte) error {
 	fullBytes := len(w.buf) &^ (PageSize - 1)
 	if fullBytes > 0 {
 		if err := w.store.pwriteAligned(w.file, w.buf[:fullBytes], w.bufBaseOff); err != nil {
-			// Roll back uncommitted buffer bytes so caller can retry cleanly.
+			// Roll back uncommitted buffer bytes and truncate away any partial
+			// pages written to the temp file so live retry or resume sees a
+			// clean aligned prefix at w.bufBaseOff.
 			w.buf = w.buf[:oldLen]
-			return err
+			if trErr := w.store.ioPool.Truncate(w.file, w.bufBaseOff); trErr != nil {
+				return w.store.latchHalt(trErr)
+			}
+			if isNoSpaceErr(err) {
+				return wrapNoSpace(err)
+			}
+			return w.store.latchHalt(err)
 		}
 		rem := len(w.buf) - fullBytes
 		copy(w.buf[:rem], w.buf[fullBytes:])
@@ -443,9 +467,25 @@ func (w *ImportSegmentWriter) Finalize() (SegmentInfo, error) {
 		return failAndClean(fmt.Errorf("%w: invalid imported segment size %d", ErrCorruptSegment, w.writtenOff))
 	}
 
+	// Verify the temp file's actual size matches w.writtenOff strictly before
+	// verifying or renaming so an oversized temp file can never be installed.
+	sz, err := w.file.Size()
+	if err != nil {
+		if !isNonFatalReadErr(err) {
+			err = w.store.latchHalt(err)
+		}
+		return failAndClean(err)
+	}
+	if sz != w.writtenOff {
+		return failAndClean(fmt.Errorf("%w: imported temp file size %d != writtenOff %d", ErrCorruptSegment, sz, w.writtenOff))
+	}
+
 	// Read and verify header, footer, and FullFileCRC32C on the temp file.
 	var hdrPage [HeaderSize]byte
 	if n, err := w.store.preadAlignedFull(w.file, hdrPage[:], 0); err != nil && !errors.Is(err, io.EOF) {
+		if !isNonFatalReadErr(err) {
+			err = w.store.latchHalt(err)
+		}
 		return failAndClean(err)
 	} else if n != HeaderSize {
 		return failAndClean(fmt.Errorf("%w: short imported header", ErrCorruptSegment))
@@ -461,13 +501,50 @@ func (w *ImportSegmentWriter) Finalize() (SegmentInfo, error) {
 	var ftrPage [FooterSize]byte
 	footerOff := w.writtenOff - FooterSize
 	if n, err := w.store.preadAlignedFull(w.file, ftrPage[:], footerOff); err != nil && !errors.Is(err, io.EOF) {
+		if !isNonFatalReadErr(err) {
+			err = w.store.latchHalt(err)
+		}
 		return failAndClean(err)
 	} else if n != FooterSize {
 		return failAndClean(fmt.Errorf("%w: short imported footer", ErrCorruptSegment))
 	}
 	ftr, err := w.store.verifySealedFile(w.file, w.segID, w.writtenOff, hdr, ftrPage[:])
 	if err != nil {
+		if !errors.Is(err, ErrCorruptSegment) && !isNonFatalReadErr(err) {
+			err = w.store.latchHalt(err)
+		}
 		return failAndClean(err)
+	}
+
+	// For non-install live imports, seal (or retire if empty) any older active
+	// unsealed segment on the same StreamKind before installing a higher segID.
+	// That guarantees a local segment on stream K never seals after a higher-ID
+	// imported segment on stream K, keeping recovery's O(numStreams) lastSealed
+	// footer sync exact.
+	if !w.forInstall {
+		if as := w.store.active[hdr.StreamKind]; as != nil && as.segID < w.segID {
+			if as.recordCount > 0 {
+				if _, err := w.store.sealActiveWriteLocked(as); err != nil {
+					return failAndClean(err)
+				}
+			} else {
+				delete(w.store.active, hdr.StreamKind)
+				var emptySeg *segmentEntry
+				w.store.metaMu.Lock()
+				if seg := w.store.segments[as.segID]; seg != nil && !seg.deleting && !seg.deleted && seg.totalPins() == 0 {
+					seg.deleting = true
+					delete(w.store.unsealedSegs, seg.segID)
+					w.store.deleteWG.Add(1)
+					emptySeg = seg
+				}
+				w.store.metaMu.Unlock()
+				if emptySeg != nil {
+					if err := w.store.executePhysicalDelete(emptySeg); err != nil {
+						return failAndClean(err)
+					}
+				}
+			}
+		}
 	}
 
 	if err := w.store.ioPool.Fdatasync(w.file); err != nil {
@@ -628,6 +705,8 @@ func (s *Store) BeginInstall() error {
 		oldNames = append(oldNames, seg.name)
 	}
 	s.segments = make(map[uint64]*segmentEntry)
+	s.unsealedSegs = make(map[uint64]*segmentEntry)
+	s.eligibleSegs = make(map[uint64]*segmentEntry)
 	s.importingSegs = make(map[uint64]struct{})
 	s.metaMu.Unlock()
 	s.writeInstallGen = newGen
@@ -685,11 +764,40 @@ func (s *Store) CommitInstall() error {
 		s.metaMu.Unlock()
 		return nil
 	}
+	if len(s.importingSegs) > 0 {
+		active := len(s.importingSegs)
+		s.metaMu.Unlock()
+		return fmt.Errorf("%w: %d segment import(s) still active", ErrInstallInProgress, active)
+	}
+	s.committingInstall = true
 	names := make([]string, 0, len(s.segments))
 	for _, seg := range s.segments {
 		names = append(names, seg.name)
 	}
 	s.metaMu.Unlock()
+
+	committing := true
+	defer func() {
+		if committing {
+			s.metaMu.Lock()
+			s.committingInstall = false
+			s.metaMu.Unlock()
+		}
+	}()
+
+	// Sweep any orphan temp files (e.g. from closed resumable imports) before
+	// fsyncing the directory and removing install.inprogress.
+	dirEntries, err := s.fs.List()
+	if err != nil {
+		return s.latchHalt(err)
+	}
+	for _, name := range dirEntries {
+		if isTempFileName(name) {
+			if rmErr := s.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return s.latchHalt(rmErr)
+			}
+		}
+	}
 
 	for _, name := range names {
 		fd, err := s.fdCache.acquire(name)
@@ -710,6 +818,8 @@ func (s *Store) CommitInstall() error {
 	}
 
 	s.metaMu.Lock()
+	s.committingInstall = false
+	committing = false
 	s.installing = false
 	s.installGen++
 	newGen := s.installGen

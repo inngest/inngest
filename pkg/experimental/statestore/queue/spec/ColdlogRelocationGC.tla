@@ -31,12 +31,22 @@
  *      readPins during payload delivery. After FailoverPromote, the promoted
  *      Follower lazily resolves its own localRef["Follower"][i] for both
  *      Queued and actively Leased items.
- *   6. Split relocation preserving actively leased items:
+ *   6. Split relocation preserving actively leased items & un-fused durable I/O:
  *      BeginRelocateSegment seals src, copies live items (both Queued and
  *      Leased) to a fresh segment dst, and pins both src and dst while claims,
  *      extends, requeues, acks, failovers, and moves may interleave.
- *      CommitRelocateSegment atomically swings live refs and unpins;
- *      AbortRelocateSegment cancels cleanly leaving dst eligible for GC.
+ *      When crashes or BugUnlinkBeforePebbleFlush are enabled, commit is
+ *      un-fused into three separate durable I/O boundaries with crashes and
+ *      non-crash transient errors permitted between every pair:
+ *        (a) ApplyRelocateIndex (Pebble memtable Apply: localRef swings src->dst
+ *            while durableRef remains on src; src remains relocation-pinned),
+ *        (b) FlushIndex (Pebble Flush: durableRef := localRef),
+ *        (c) CompleteRelocateUnlink (coldlog.CommitRelocate: releases reloc pin
+ *            and physically unlinks src if unpinned).
+ *      RelocApplyFail -> AbortRelocateSegment and RelocFlushFail model
+ *      non-crash transient I/O errors with live re-entry without restart.
+ *      (When MaxCrashes = 0 and ~BugUnlinkBeforePebbleFlush, CommitRelocateSegment
+ *      provides the zero-crash shorthand for -hidden 0 trace conformance.)
  *   7. Live partition move pinning and post-move GC:
  *      StartMove snapshots live source segments and pins them with movePins.
  *      TransferSegmentToMoveDst copies each pinned source segment into
@@ -80,6 +90,7 @@ CONSTANTS
     MaxCrashes,
     MaxCancels,
     MaxSpills,
+    MaxRelocFails,
     VerifyRowsBeforeSegmentDelete,
     \* Negative-control bug switches (all FALSE in clean configs)
     BugFollowerHydratesOnReplay,
@@ -88,7 +99,8 @@ CONSTANTS
     BugRelocateDropsLeaseRef,
     BugCrashMidRelocLosesItem,
     BugRelocResurrectsCanceled,
-    BugGCTrustsWrongLiveCount
+    BugGCTrustsWrongLiveCount,
+    BugUnlinkBeforePebbleFlush
 
 ASSUME Items # {}
 ASSUME MaxSegs >= 3
@@ -105,7 +117,9 @@ ASSUME MaxMoves >= 0
 ASSUME MaxCrashes >= 0
 ASSUME MaxCancels >= 0
 ASSUME MaxSpills >= 0
+ASSUME MaxRelocFails >= 0
 ASSUME VerifyRowsBeforeSegmentDelete \in BOOLEAN
+ASSUME BugUnlinkBeforePebbleFlush \in BOOLEAN
 
 Nodes == {"Primary", "Follower", "MoveDst"}
 GroupReplicas == {"Primary", "Follower"}
@@ -113,6 +127,7 @@ SegIDs == 1..MaxSegs
 SegStates == {"Free", "Open", "Sealed", "Recycled"}
 ItemStates == {"Absent", "Hot", "HotLeased", "Queued", "Leased", "Acked", "Canceled"}
 MoveStates == {"Idle", "InProgress", "Committed"}
+RelocPhases == {"Idle", "Copied", "ApplyFailed", "IdxApplied"}
 RepOps == {"Enqueue", "EnqueueHot", "Claim", "Extend", "Requeue", "Ack", "CancelItem", "CancelScope"}
 
 MinSet(S) == CHOOSE x \in S : \A y \in S : x <= y
@@ -176,7 +191,11 @@ VARIABLES
     canceledOnNode,         \* [Nodes -> SUBSET Items]
     crashesSoFar,           \* 0..MaxCrashes
     cancelsSoFar,           \* 0..MaxCancels
-    spillsSoFar             \* 0..MaxSpills
+    spillsSoFar,            \* 0..MaxSpills
+    \* Un-fused Pebble durability (idxDur vs idxLive) and relocation error phase
+    durableRef,             \* [Nodes -> [Items -> {0} \cup SegIDs]] durable on-disk Pebble index
+    relocPhase,             \* RelocPhases: "Idle" | "Copied" | "ApplyFailed" | "IdxApplied"
+    relocFailsSoFar         \* 0..MaxRelocFails
 
 vars == <<owner, nextSeq, pendingRepLog,
           itemState, itemEnqSeq, leaseGen,
@@ -186,10 +205,12 @@ vars == <<owner, nextSeq, pendingRepLog,
           requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
           failoversSoFar, movesStarted,
           segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
-          crashesSoFar, cancelsSoFar, spillsSoFar>>
+          crashesSoFar, cancelsSoFar, spillsSoFar,
+          durableRef, relocPhase, relocFailsSoFar>>
 
 extVars == <<segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
-             crashesSoFar, cancelsSoFar, spillsSoFar>>
+             crashesSoFar, cancelsSoFar, spillsSoFar,
+             durableRef, relocPhase, relocFailsSoFar>>
 
 -----------------------------------------------------------------------------
 (* Helpers *)
@@ -224,6 +245,12 @@ HasLiveRef(n, s) ==
     /\ \E i \in Items :
          /\ itemState[n][i] \in {"Queued", "Leased"}
          /\ localRef[n][i] = s
+
+HasDurableRef(n, s) ==
+    /\ ReplicaOwnsPartition(n)
+    /\ \E i \in Items :
+         /\ itemState[n][i] \in {"Queued", "Leased"}
+         /\ durableRef[n][i] = s
 
 FreeSegs(n) ==
     { s \in SegIDs : segState[n][s] = "Free" }
@@ -285,6 +312,11 @@ TypeOK ==
     /\ crashesSoFar \in 0..MaxCrashes
     /\ cancelsSoFar \in 0..MaxCancels
     /\ spillsSoFar \in 0..MaxSpills
+    /\ durableRef \in [Nodes -> [Items -> {0} \cup SegIDs]]
+    /\ relocPhase \in RelocPhases
+    /\ relocFailsSoFar \in 0..MaxRelocFails
+    /\ (reloc.active <=> relocPhase # "Idle")
+    /\ (reloc.active => relocationsSoFar >= 1)
 
 Init ==
     /\ owner = "Primary"
@@ -320,6 +352,9 @@ Init ==
     /\ crashesSoFar = 0
     /\ cancelsSoFar = 0
     /\ spillsSoFar = 0
+    /\ durableRef = [n \in Nodes |-> [i \in Items |-> 0]]
+    /\ relocPhase = "Idle"
+    /\ relocFailsSoFar = 0
 
 -----------------------------------------------------------------------------
 (* Primary / Authoritative Owner Actions *)
@@ -349,6 +384,7 @@ PrimaryEnqueue(i) ==
        /\ segState' = [segState EXCEPT ![owner][s] = newSegSt]
        /\ segItems' = [segItems EXCEPT ![owner][s] = newItems]
        /\ localRef' = [localRef EXCEPT ![owner][i] = s]
+       /\ durableRef' = [durableRef EXCEPT ![owner][i] = s]
        /\ segFlushed' = IF crashesSoFar < MaxCrashes THEN [segFlushed EXCEPT ![owner][s] = FALSE] ELSE segFlushed
     /\ UNCHANGED <<owner, readPins, snapPins, movePins, reloc,
                    followerColdReads, followerExactProbes,
@@ -356,7 +392,8 @@ PrimaryEnqueue(i) ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segIsRelocDst, segLiveCountWrong, canceledOnNode,
-                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   relocPhase, relocFailsSoFar>>
 
 \* Enqueue item i into hot DRAM on the active group primary (eligible to spill
 \* to coldlog via SpillHotToCold independently on Primary and Follower).
@@ -378,6 +415,7 @@ PrimaryEnqueueHot(i) ==
        /\ itemEnqSeq' = [itemEnqSeq EXCEPT ![owner][i] = seq]
        /\ leaseGen' = [leaseGen EXCEPT ![owner][i] = 0]
        /\ localRef' = [localRef EXCEPT ![owner][i] = 0]
+       /\ durableRef' = [durableRef EXCEPT ![owner][i] = 0]
        /\ spillsSoFar' = spillsSoFar + 1
     /\ UNCHANGED <<owner, segState, segItems, readPins, snapPins, movePins, reloc,
                    followerColdReads, followerExactProbes,
@@ -385,7 +423,8 @@ PrimaryEnqueueHot(i) ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
-                   crashesSoFar, cancelsSoFar>>
+                   crashesSoFar, cancelsSoFar,
+                   relocPhase, relocFailsSoFar>>
 
 \* Independently spill a hot DRAM item into a node-local coldlog segment.
 SpillHotToCold(n, i) ==
@@ -403,6 +442,7 @@ SpillHotToCold(n, i) ==
        /\ segState' = [segState EXCEPT ![n][s] = newSegSt]
        /\ segItems' = [segItems EXCEPT ![n][s] = newItems]
        /\ localRef' = [localRef EXCEPT ![n][i] = s]
+       /\ durableRef' = [durableRef EXCEPT ![n][i] = s]
        /\ segFlushed' = IF crashesSoFar < MaxCrashes THEN [segFlushed EXCEPT ![n][s] = FALSE] ELSE segFlushed
     /\ UNCHANGED <<owner, nextSeq, pendingRepLog, itemEnqSeq, leaseGen,
                    readPins, snapPins, movePins, reloc,
@@ -411,7 +451,8 @@ SpillHotToCold(n, i) ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segIsRelocDst, segLiveCountWrong, canceledOnNode,
-                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   relocPhase, relocFailsSoFar>>
 
 \* Point-in-time single-item cancel on the authoritative owner.
 PrimaryCancelItem(i) ==
@@ -436,7 +477,8 @@ PrimaryCancelItem(i) ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segFlushed, segIsRelocDst, segLiveCountWrong,
-                   crashesSoFar, spillsSoFar>>
+                   crashesSoFar, spillsSoFar,
+                   durableRef, relocPhase, relocFailsSoFar>>
 
 \* Point-in-time scope cancel on the authoritative owner: cancels all items
 \* currently live on owner without deleting immutable coldlog segment bytes.
@@ -463,7 +505,8 @@ PrimaryCancelScope ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segFlushed, segIsRelocDst, segLiveCountWrong,
-                   crashesSoFar, spillsSoFar>>
+                   crashesSoFar, spillsSoFar,
+                   durableRef, relocPhase, relocFailsSoFar>>
 
 \* Authoritative owner claims item i, lazily resolving its local PayloadRef
 \* from coldlog and incrementing readPins on that local segment while streaming
@@ -608,6 +651,7 @@ FollowerApplyEnqueue ==
           /\ segState' = [segState EXCEPT ![f][s] = newSegSt]
           /\ segItems' = [segItems EXCEPT ![f][s] = newItems]
           /\ localRef' = [localRef EXCEPT ![f][i] = s]
+          /\ durableRef' = [durableRef EXCEPT ![f][i] = s]
           /\ segFlushed' = IF crashesSoFar < MaxCrashes THEN [segFlushed EXCEPT ![f][s] = FALSE] ELSE segFlushed
     /\ UNCHANGED <<owner, nextSeq, readPins, snapPins, movePins, reloc,
                    followerColdReads, followerExactProbes,
@@ -615,7 +659,8 @@ FollowerApplyEnqueue ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segIsRelocDst, segLiveCountWrong, canceledOnNode,
-                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   relocPhase, relocFailsSoFar>>
 
 \* Follower applies an EnqueueHot record into hot DRAM (0 cold reads, 0 exact probes).
 FollowerApplyEnqueueHot ==
@@ -631,11 +676,15 @@ FollowerApplyEnqueueHot ==
        /\ itemEnqSeq' = [itemEnqSeq EXCEPT ![f][i] = rec.enqueueSeq]
        /\ leaseGen' = [leaseGen EXCEPT ![f][i] = 0]
        /\ localRef' = [localRef EXCEPT ![f][i] = 0]
+       /\ durableRef' = [durableRef EXCEPT ![f][i] = 0]
     /\ UNCHANGED <<owner, nextSeq, segState, segItems, readPins, snapPins, movePins, reloc,
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted, extVars>>
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   relocPhase, relocFailsSoFar>>
 
 \* Metadata-only follower cancel replay: CancelItem marks item Canceled with
 \* 0 cold payload reads and 0 exact-index probes.
@@ -660,7 +709,8 @@ FollowerApplyCancelItem ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segFlushed, segIsRelocDst, segLiveCountWrong,
-                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef, relocPhase, relocFailsSoFar>>
 
 \* Metadata-only follower cancel replay: CancelScope marks all items enqueued
 \* before rec.enqueueSeq as Canceled with 0 cold payload reads and 0 exact probes.
@@ -685,7 +735,8 @@ FollowerApplyCancelScope ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segFlushed, segIsRelocDst, segLiveCountWrong,
-                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef, relocPhase, relocFailsSoFar>>
 
 \* Metadata-only follower lease replay: Claim updates only logical lease state
 \* with 0 cold payload reads and 0 exact-index probes.
@@ -876,6 +927,7 @@ ReleaseSnapPin(n, s) ==
 \*     staging segments onto MoveDst.
 BeginRelocateSegment(n, src) ==
     /\ ~reloc.active
+    /\ relocPhase = "Idle"
     /\ relocationsSoFar < MaxRelocations
     /\ n \in Nodes
     /\ src \in SegIDs
@@ -901,6 +953,7 @@ BeginRelocateSegment(n, src) ==
             /\ segState' = [segState EXCEPT ![n][src] = "Sealed"]
             /\ UNCHANGED <<segItems, segFlushed, segIsRelocDst>>
             /\ reloc' = [active |-> TRUE, node |-> n, src |-> src, dst |-> 0, copied |-> {}]
+       /\ relocPhase' = "Copied"
        /\ relocationsSoFar' = relocationsSoFar + 1
     /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
                    itemState, itemEnqSeq, leaseGen,
@@ -910,16 +963,69 @@ BeginRelocateSegment(n, src) ==
                    requeuesSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segLiveCountWrong, canceledOnNode,
-                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef, relocFailsSoFar>>
 
-\* Commit an in-flight relocation, atomically swinging still-live items'
-\* localRef from src to dst and releasing the relocation pin on src and dst.
-\* Clean protocol requires dst to be fsynced (segFlushed[n][dst]) before
-\* committing the ref swing (unless BugCrashMidRelocLosesItem is TRUE), and
-\* never resurrects items canceled while relocation was in flight (unless
-\* BugRelocResurrectsCanceled is TRUE).
+\* Zero-crash shorthand (MaxCrashes = 0 /\ ~BugUnlinkBeforePebbleFlush):
+\* preserves 1-step -hidden 0 trace conformance with queue/v2/conform_test.go
+\* (where physical unlink is deferred to RecycleSegment via a read pin).
+\* Whenever MaxCrashes > 0 or BugUnlinkBeforePebbleFlush is TRUE, relocation
+\* MUST execute the three un-fused durable I/O steps:
+\*   ApplyRelocateIndex -> FlushIndex -> CompleteRelocateUnlink.
 CommitRelocateSegment ==
+    /\ MaxCrashes = 0
+    /\ ~BugUnlinkBeforePebbleFlush
     /\ reloc.active
+    /\ relocPhase = "Copied"
+    /\ LET n   == reloc.node
+           src == reloc.src
+           dst == reloc.dst
+       IN
+       /\ (BugCrashMidRelocLosesItem \/ dst = 0 \/ segFlushed[n][dst])
+       /\ IF ReplicaOwnsPartition(n) THEN
+            LET stillLive == { i \in segItems[n][src] :
+                                 itemState[n][i] \in {"Queued", "Leased"} /\ localRef[n][i] = src }
+                resurrected == IF BugRelocResurrectsCanceled /\ dst # 0
+                               THEN { i \in reloc.copied : itemState[n][i] = "Canceled" }
+                               ELSE {}
+                swung == IF BugRelocateDropsLeaseRef
+                         THEN { i \in stillLive \cap reloc.copied : itemState[n][i] = "Queued" }
+                         ELSE (stillLive \cap reloc.copied) \cup resurrected
+                dropped == stillLive \ swung
+                newRefs == [i \in Items |->
+                              IF i \in swung THEN dst
+                              ELSE IF i \in dropped THEN 0
+                              ELSE localRef[n][i]]
+            IN
+            /\ localRef' = [localRef EXCEPT ![n] = newRefs]
+            /\ durableRef' = [durableRef EXCEPT ![n] = newRefs]
+            /\ itemState' = IF resurrected # {}
+                            THEN [itemState EXCEPT ![n] =
+                                   [i \in Items |-> IF i \in resurrected THEN "Queued" ELSE @[i]]]
+                            ELSE itemState
+          ELSE
+            UNCHANGED <<localRef, durableRef, itemState>>
+       /\ reloc' = NoReloc
+       /\ relocPhase' = "Idle"
+    /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
+                   itemEnqSeq, leaseGen,
+                   segState, segItems, readPins, snapPins, movePins,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar, relocFailsSoFar>>
+
+\* Un-fused Step 4 (relocate.go:474-1018): apply relocated 0x79/0x7B/0x7C refs
+\* to the live Pebble memtable (localRef) WITHOUT flushing Pebble SSTs yet
+\* (durableRef remains pointing at src) and WITHOUT unlinking src (reloc handle
+\* remains pinned in relocPhase = "IdxApplied"). Crashes and RelocFlushFail are
+\* permitted immediately after this step.
+ApplyRelocateIndex ==
+    /\ (MaxCrashes > 0 \/ BugUnlinkBeforePebbleFlush)
+    /\ reloc.active
+    /\ relocPhase = "Copied"
     /\ LET n   == reloc.node
            src == reloc.src
            dst == reloc.dst
@@ -947,28 +1053,146 @@ CommitRelocateSegment ==
                             ELSE itemState
           ELSE
             UNCHANGED <<localRef, itemState>>
-       /\ reloc' = NoReloc
+       /\ relocPhase' = "IdxApplied"
     /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
                    itemEnqSeq, leaseGen,
-                   segState, segItems, readPins, snapPins, movePins,
+                   segState, segItems, readPins, snapPins, movePins, reloc,
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted, extVars>>
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef, relocFailsSoFar>>
 
-\* Abort an in-flight relocation (e.g. on failover, move cutover, or I/O
-\* cancellation), leaving localRef intact on src and releasing relocation pins
-\* so any staged dst segment recycles cleanly.
-AbortRelocateSegment ==
+\* Un-fused Step 5a (relocate.go:1059, gc.go:345, gc.go:644): flush dirty Pebble
+\* memtable index updates to durable SSTs on disk (durableRef[n] := localRef[n]).
+\* Crashes are permitted both before and after FlushIndex.
+FlushIndex(n) ==
+    /\ (MaxCrashes > 0 \/ BugUnlinkBeforePebbleFlush)
+    /\ n \in Nodes
+    /\ durableRef[n] # localRef[n]
+    /\ durableRef' = [durableRef EXCEPT ![n] = localRef[n]]
+    /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
+                   itemState, itemEnqSeq, leaseGen,
+                   segState, segItems, localRef, readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   relocPhase, relocFailsSoFar>>
+
+\* Un-fused Step 5b (relocate.go:1064, gc.go:711, coldlog/pins.go:533-554):
+\* coldlog.CommitRelocate(h) releases the relocation pin on src and physically
+\* unlinks src if no read/snap/move pins or live refs remain.
+\* Clean protocol requires Pebble FlushIndex to have made the relocated refs
+\* durable first (durableRef[n] = localRef[n]); BugUnlinkBeforePebbleFlush
+\* omits that guard and unlinks src while durableRef[n] still points to src.
+CompleteRelocateUnlink ==
+    /\ (MaxCrashes > 0 \/ BugUnlinkBeforePebbleFlush)
     /\ reloc.active
+    /\ relocPhase = "IdxApplied"
+    /\ LET n   == reloc.node
+           src == reloc.src
+           pebbleFlushed == (durableRef[n] = localRef[n])
+           canUnlink ==
+             /\ IsLiveSeg(n, src)
+             /\ ~HasLiveRef(n, src)
+             /\ (BugUnlinkBeforePebbleFlush \/ ~HasDurableRef(n, src))
+             /\ readPins[n][src] = 0
+             /\ snapPins[n][src] = 0
+             /\ ~movePins[n][src]
+       IN
+       /\ (BugUnlinkBeforePebbleFlush \/ pebbleFlushed)
+       /\ IF canUnlink THEN
+            /\ segState' = [segState EXCEPT ![n][src] = "Recycled"]
+            /\ segItems' = [segItems EXCEPT ![n][src] = {}]
+            /\ segFlushed' = [segFlushed EXCEPT ![n][src] = TRUE]
+            /\ segIsRelocDst' = [segIsRelocDst EXCEPT ![n][src] = FALSE]
+            /\ segLiveCountWrong' = [segLiveCountWrong EXCEPT ![n][src] = FALSE]
+          ELSE
+            UNCHANGED <<segState, segItems, segFlushed, segIsRelocDst, segLiveCountWrong>>
+       /\ reloc' = NoReloc
+       /\ relocPhase' = "Idle"
+    /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
+                   itemState, itemEnqSeq, leaseGen,
+                   localRef, readPins, snapPins, movePins,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   canceledOnNode, crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef, relocFailsSoFar>>
+
+\* Non-crash failure during Step 4 Pebble Apply (ENOSPC / ctx.DeadlineExceeded /
+\* transient Pebble error, relocate.go:971-1017): rolls back in-memory metadata
+\* leaving localRef and durableRef intact on src while reloc handle awaits
+\* defer h.Abort() (AbortRelocateSegment). Process stays alive for live re-entry.
+RelocApplyFail ==
+    /\ reloc.active
+    /\ relocPhase = "Copied"
+    /\ relocFailsSoFar < MaxRelocFails
+    /\ relocPhase' = "ApplyFailed"
+    /\ relocFailsSoFar' = relocFailsSoFar + 1
+    /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
+                   itemState, itemEnqSeq, leaseGen,
+                   segState, segItems, localRef, readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef>>
+
+\* Non-crash failure during Step 5a flushDirtyApplies (relocate.go:1059-1061):
+\* Pebble memtable ALREADY points live items to dst while durableRef still
+\* points to src; defer h.Abort() releases the reloc pin without unlinking src,
+\* leaving the live process able to re-enter writes/relocate/FlushIndex/GC.
+RelocFlushFail ==
+    /\ (MaxCrashes > 0 \/ BugUnlinkBeforePebbleFlush)
+    /\ reloc.active
+    /\ relocPhase = "IdxApplied"
+    /\ durableRef[reloc.node] # localRef[reloc.node]
+    /\ relocFailsSoFar < MaxRelocFails
     /\ reloc' = NoReloc
+    /\ relocPhase' = "Idle"
+    /\ relocFailsSoFar' = relocFailsSoFar + 1
     /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
                    itemState, itemEnqSeq, leaseGen,
                    segState, segItems, localRef, readPins, snapPins, movePins,
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted, extVars>>
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef>>
+
+\* Abort an in-flight relocation (e.g. on failover, move cutover, I/O
+\* cancellation, or after RelocApplyFail via defer h.Abort() at relocate.go:152),
+\* leaving localRef and durableRef intact on src and releasing relocation pins
+\* so any staged dst segment recycles cleanly and live callers can re-enter.
+\* When aborting after RelocApplyFail, refunds the relocation budget slot
+\* (bounded by MaxRelocFails) so live retry of BeginRelocateSegment is checked.
+AbortRelocateSegment ==
+    /\ reloc.active
+    /\ relocPhase \in {"Copied", "ApplyFailed"}
+    /\ reloc' = NoReloc
+    /\ relocPhase' = "Idle"
+    /\ relocationsSoFar' = IF relocPhase = "ApplyFailed" THEN relocationsSoFar - 1 ELSE relocationsSoFar
+    /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
+                   itemState, itemEnqSeq, leaseGen,
+                   segState, segItems, localRef, readPins, snapPins, movePins,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef, relocFailsSoFar>>
 
 \* Start live partition move from the active group owner to MoveDst:
 \* snapshots live items' source segments and pins them with movePins until
@@ -1015,6 +1239,8 @@ TransferSegmentToMoveDst(s) ==
        /\ segItems' = [segItems EXCEPT !["MoveDst"][dstSeg] = segLive]
        /\ localRef' = [localRef EXCEPT !["MoveDst"] =
             [i \in Items |-> IF i \in segLive THEN dstSeg ELSE @[i]]]
+       /\ durableRef' = [durableRef EXCEPT !["MoveDst"] =
+            [i \in Items |-> IF i \in segLive THEN dstSeg ELSE @[i]]]
        /\ itemState' = [itemState EXCEPT !["MoveDst"] =
             [i \in Items |-> IF i \in segLive THEN itemState[moveSrc][i] ELSE @[i]]]
        /\ itemEnqSeq' = [itemEnqSeq EXCEPT !["MoveDst"] =
@@ -1027,7 +1253,10 @@ TransferSegmentToMoveDst(s) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted, extVars>>
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   relocPhase, relocFailsSoFar>>
 
 \* Commit the durable move cutover to MoveDst: switches authoritative owner to
 \* MoveDst and unpins all source movePins so source segments can GC cleanly.
@@ -1063,7 +1292,8 @@ FlushSegment(n, s) ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segLiveCountWrong, canceledOnNode,
-                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef, relocPhase, relocFailsSoFar>>
 
 \* Inject manifest liveCount drift on a live segment (manifest reports liveCount=0
 \* even though Pebble index rows still reference segment s). Models C11 fault.
@@ -1083,7 +1313,8 @@ DriftSegLiveCount(n, s) ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segFlushed, segIsRelocDst, canceledOnNode,
-                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef, relocPhase, relocFailsSoFar>>
 
 \* Clean GC verifies live rows in Pebble before segment deletion (C11): when a
 \* segment's cached liveCount drifted to 0 while Pebble still has live rows,
@@ -1105,17 +1336,21 @@ VerifyAndRepairSegLiveCount(n, s) ==
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
                    segFlushed, segIsRelocDst, canceledOnNode,
-                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+                   crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef, relocPhase, relocFailsSoFar>>
 
-\* Crash and recover node n (mid-relocation, mid-move, or with an un-flushed
-\* segment). Volatile pins reset to 0, in-flight relocation/move aborts cleanly,
-\* WAL-backed un-flushed enqueue/spill segments replay durably, and any
-\* un-flushed relocation target segment loses its un-fsynced bytes.
+\* Crash and recover node n (mid-relocation, between ApplyRelocateIndex and
+\* FlushIndex, after FlushIndex and before CompleteRelocateUnlink, mid-move,
+\* or with an un-flushed segment). Volatile pins reset to 0, in-flight
+\* relocation/move aborts cleanly, un-flushed Pebble memtable reverts to
+\* durableRef[n], WAL-backed un-flushed enqueue/spill segments replay durably,
+\* and any un-flushed relocation target segment loses its un-fsynced bytes.
 CrashAndRecover(n) ==
     /\ crashesSoFar < MaxCrashes
     /\ n \in Nodes
     /\ \/ \E s \in SegIDs : IsLiveSeg(n, s) /\ ~segFlushed[n][s]
        \/ (reloc.active /\ reloc.node = n)
+       \/ (durableRef[n] # localRef[n])
        \/ (moveState = "InProgress" /\ (moveSrc = n \/ n = "MoveDst"))
        \/ \E s \in SegIDs : readPins[n][s] > 0 \/ snapPins[n][s] > 0
     /\ LET abortMove == (moveState = "InProgress" /\ (moveSrc = n \/ n = "MoveDst"))
@@ -1123,6 +1358,7 @@ CrashAndRecover(n) ==
        IN
        /\ crashesSoFar' = crashesSoFar + 1
        /\ reloc' = IF reloc.active /\ reloc.node = n THEN NoReloc ELSE reloc
+       /\ relocPhase' = IF reloc.active /\ reloc.node = n THEN "Idle" ELSE relocPhase
        /\ readPins' = [m \in Nodes |->
             IF m = n \/ (abortMove /\ m = "MoveDst")
             THEN [s \in SegIDs |-> 0]
@@ -1151,6 +1387,13 @@ CrashAndRecover(n) ==
             IF abortMove /\ m = "MoveDst" THEN [s \in SegIDs |-> FALSE]
             ELSE IF m = n THEN [s \in SegIDs |-> IF s \in lostSegs THEN FALSE ELSE segLiveCountWrong[n][s]]
             ELSE segLiveCountWrong[m]]
+       /\ localRef' = [m \in Nodes |->
+            IF abortMove /\ m = "MoveDst" THEN [i \in Items |-> 0]
+            ELSE IF m = n THEN durableRef[n]
+            ELSE localRef[m]]
+       /\ durableRef' = [m \in Nodes |->
+            IF abortMove /\ m = "MoveDst" THEN [i \in Items |-> 0]
+            ELSE durableRef[m]]
        /\ IF abortMove THEN
             /\ moveState' = "Idle"
             /\ moveSrc' = "None"
@@ -1161,26 +1404,28 @@ CrashAndRecover(n) ==
             /\ itemState' = [itemState EXCEPT !["MoveDst"] = [i \in Items |-> "Absent"]]
             /\ itemEnqSeq' = [itemEnqSeq EXCEPT !["MoveDst"] = [i \in Items |-> 0]]
             /\ leaseGen' = [leaseGen EXCEPT !["MoveDst"] = [i \in Items |-> 0]]
-            /\ localRef' = [localRef EXCEPT !["MoveDst"] = [i \in Items |-> 0]]
             /\ canceledOnNode' = [canceledOnNode EXCEPT !["MoveDst"] = {}]
           ELSE
             UNCHANGED <<moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
-                        movePins, itemState, itemEnqSeq, leaseGen, localRef, canceledOnNode>>
+                        movePins, itemState, itemEnqSeq, leaseGen, canceledOnNode>>
     /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
                    followerColdReads, followerExactProbes,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted, cancelsSoFar, spillsSoFar>>
+                   failoversSoFar, movesStarted, cancelsSoFar, spillsSoFar,
+                   relocFailsSoFar>>
 
 \* Recycle an unreferenced, unpinned coldlog segment on node n.
-\* Clean protocol verifies live rows in Pebble (~HasLiveRef(n, s)) rather than
-\* trusting a potentially wrong manifest liveCount, and requires readPins = 0,
-\* snapPins = 0, ~movePins, and ~RelocPins.
+\* Clean protocol verifies live AND durable rows in Pebble (~HasLiveRef /\
+\* ~HasDurableRef, matching gc.go:345 FlushIndex + gc.go:654 flushedApplySeq
+\* gate) rather than trusting a potentially wrong manifest liveCount, and
+\* requires readPins = 0, snapPins = 0, ~movePins, and ~RelocPins.
 RecycleSegment(n, s) ==
     /\ n \in Nodes
     /\ s \in SegIDs
     /\ IsLiveSeg(n, s)
     /\ LET cleanEligible ==
              /\ ~HasLiveRef(n, s)
+             /\ (BugUnlinkBeforePebbleFlush \/ ~HasDurableRef(n, s))
              /\ readPins[n][s] = 0
              /\ snapPins[n][s] = 0
              /\ ~movePins[n][s]
@@ -1221,15 +1466,17 @@ RecycleSegment(n, s) ==
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
                    failoversSoFar, movesStarted,
-                   canceledOnNode, crashesSoFar, cancelsSoFar, spillsSoFar>>
+                   canceledOnNode, crashesSoFar, cancelsSoFar, spillsSoFar,
+                   durableRef, relocPhase, relocFailsSoFar>>
 
 \* Quiescent terminal self-loop: enabled once no move or relocation is in
-\* flight, follower replay has caught up, all pins are released, and every
-\* unreferenced segment has been recycled.
+\* flight, follower replay has caught up, Pebble index is flushed, all pins
+\* are released, and every unreferenced segment has been recycled.
 Done ==
     /\ moveState \in {"Idle", "Committed"}
     /\ ~reloc.active
     /\ (owner \in GroupReplicas => pendingRepLog = <<>>)
+    /\ \A n \in Nodes : durableRef[n] = localRef[n]
     /\ \A n \in Nodes, s \in SegIDs : ~IsPinned(n, s)
     /\ \A n \in Nodes, s \in SegIDs : ~(IsLiveSeg(n, s) /\ ~HasLiveRef(n, s))
     /\ UNCHANGED vars
@@ -1265,8 +1512,14 @@ Next ==
          \/ ReleaseSnapPin(n, s)
          \/ BeginRelocateSegment(n, s)
          \/ RecycleSegment(n, s)
-    \/ \E n \in Nodes : CrashAndRecover(n)
+    \/ \E n \in Nodes :
+         \/ FlushIndex(n)
+         \/ CrashAndRecover(n)
     \/ CommitRelocateSegment
+    \/ ApplyRelocateIndex
+    \/ CompleteRelocateUnlink
+    \/ RelocApplyFail
+    \/ RelocFlushFail
     \/ AbortRelocateSegment
     \/ StartMove
     \/ \E s \in SegIDs : TransferSegmentToMoveDst(s)
@@ -1284,6 +1537,9 @@ Fairness ==
     /\ \A n \in Nodes, s \in SegIDs : WF_vars(ReleaseReadPin(n, s))
     /\ \A n \in Nodes, s \in SegIDs : WF_vars(ReleaseSnapPin(n, s))
     /\ WF_vars(CommitRelocateSegment)
+    /\ WF_vars(ApplyRelocateIndex)
+    /\ \A n \in Nodes : WF_vars(FlushIndex(n))
+    /\ WF_vars(CompleteRelocateUnlink)
     /\ \A s \in SegIDs : WF_vars(TransferSegmentToMoveDst(s))
     /\ WF_vars(CommitMoveDurable)
     /\ \A n \in Nodes, s \in SegIDs : WF_vars(RecycleSegment(n, s))
@@ -1321,6 +1577,12 @@ NoRecycleWhilePinnedOrLive ==
         segState[n][s] = "Recycled" =>
             /\ ~IsPinned(n, s)
             /\ ~HasLiveRef(n, s)
+
+\* No segment is ever recycled while a durable on-disk Pebble index entry
+\* (durableRef) for a live item still references it.
+DurableRefsNeverRecycled ==
+    \A n \in Nodes, s \in SegIDs :
+        segState[n][s] = "Recycled" => ~HasDurableRef(n, s)
 
 \* Follower lease replay performs zero cold payload reads and zero exact-index
 \* probes.

@@ -291,6 +291,44 @@ func hasFooterMagic(page []byte) bool {
 		page[3] == footerMagic[3]
 }
 
+// hasPlausibleFooterStructure reports whether a page starting with "CFTR"
+// looks like a genuine sealed-segment footer (matching FormatVersion/SegmentID,
+// a single-bit flip in FormatVersion or SegmentID, a bitflip in trailing
+// padding, or a valid footer swapped from another segment) rather than
+// arbitrary torn user payload bytes that happened to begin with "CFTR" at a
+// 4 KiB page boundary.
+func hasPlausibleFooterStructure(page []byte, segID uint64, footerOff uint64) bool {
+	if len(page) < FooterSize || !hasFooterMagic(page) {
+		return false
+	}
+	ver := binary.LittleEndian.Uint32(page[4:8])
+	pageSegID := binary.LittleEndian.Uint64(page[8:16])
+	pageCRC := binary.LittleEndian.Uint32(page[60:64])
+	crcValid := crc32.Checksum(page[0:60], crc32cTable) == pageCRC
+	padZero := isAllZero(page[FooterPayloadSize:FooterSize])
+
+	// (a) Exact FormatVersion + SegmentID with zeroed padding (bitflip in
+	// fields 16..63) or intact 60-byte CRC (bitflip in trailing padding).
+	if ver == FormatVersion && pageSegID == segID && (padZero || crcValid) {
+		return true
+	}
+	if !padZero {
+		return false
+	}
+	// (c) Any valid swapped footer from another segment (regardless of size).
+	if crcValid {
+		return true
+	}
+	// (b) Single-bit flip in FormatVersion (bytes 4..7) or SegmentID
+	// (bytes 8..15), or same-size swapped footer with a bitflip.
+	validEnd := binary.LittleEndian.Uint64(page[24:32])
+	return pageCRC != 0 &&
+		validEnd >= HeaderSize &&
+		validEnd <= footerOff &&
+		alignUpU64(validEnd, PageSize) == footerOff &&
+		(ver == FormatVersion || pageSegID == segID)
+}
+
 // looksLikeCorruptFooter detects a bitflip in the footer magic itself on a
 // sealed segment where the remaining footer payload fields match the segment.
 func looksLikeCorruptFooter(page []byte, segID uint64, footerOff uint64) bool {
