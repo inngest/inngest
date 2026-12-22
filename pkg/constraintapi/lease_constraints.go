@@ -9,24 +9,14 @@ import (
 	"github.com/inngest/inngest/pkg/util/errs"
 )
 
-// LeaseConstraintAdder atomically adds constraints to a live capacity lease
-// and renews its expiry. A denial leaves the original lease untouched. A
-// missing lease returns a response without a lease ID or exhausted constraints.
-type LeaseConstraintAdder interface {
-	AddLeaseConstraints(context.Context, *CapacityExtendLeaseRequest, []ConstraintItem) (*CapacityExtendLeaseResponse, []ConstraintItem, errs.InternalError)
-}
-
 // ErrAddLeaseConstraintsUnsupported indicates that the serving backend does
-// not implement lease updates. It is safe to use legacy admission in this case.
+// not implement lease updates. Dispatch must retry rather than acquire a second lease.
 var ErrAddLeaseConstraintsUnsupported = errors.New("capacity manager does not support adding lease constraints")
 
-// AddLeaseConstraints forwards the optional capability through a manager wrapper.
+// AddLeaseConstraints forwards the operation through a manager wrapper.
+// Deprecated: call manager.AddLeaseConstraints directly.
 func AddLeaseConstraints(ctx context.Context, manager CapacityManager, req *CapacityExtendLeaseRequest, constraints []ConstraintItem) (*CapacityExtendLeaseResponse, []ConstraintItem, errs.InternalError) {
-	adder, ok := manager.(LeaseConstraintAdder)
-	if !ok {
-		return nil, nil, errs.Wrap(0, false, "%w", ErrAddLeaseConstraintsUnsupported)
-	}
-	return adder.AddLeaseConstraints(ctx, req, constraints)
+	return manager.AddLeaseConstraints(ctx, req, constraints)
 }
 
 // ValidateLeaseConstraints validates the additive operation without mutating
@@ -57,7 +47,7 @@ func ValidateLeaseConstraints(accountID uuid.UUID, constraints []ConstraintItem)
 	return nil
 }
 
-var _ LeaseConstraintAdder = (*redisCapacityManager)(nil)
+var _ CapacityManager = (*redisCapacityManager)(nil)
 
 func (r *redisCapacityManager) AddLeaseConstraints(ctx context.Context, req *CapacityExtendLeaseRequest, constraints []ConstraintItem) (*CapacityExtendLeaseResponse, []ConstraintItem, errs.InternalError) {
 	if err := ValidateLeaseConstraints(req.AccountID, constraints); err != nil {

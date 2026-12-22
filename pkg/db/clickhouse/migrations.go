@@ -13,10 +13,15 @@ import (
 //go:embed migrations/*.sql
 var MigrationsFS embed.FS
 
+// MigrationTableName is the Inngest-specific goose migration tracking table
+// name so Migrate never mistakes another application's generic goose_db_version
+// table for an existing Inngest ClickHouse installation.
+const MigrationTableName = "inngest_goose_db_version"
+
 // MigrateOptions configures Migrate.
 type MigrateOptions struct {
 	// AllowExistingDatabase permits migrating a non-empty remote/cloud database
-	// that does not yet contain a goose_db_version table.
+	// that does not yet contain an inngest_goose_db_version table.
 	AllowExistingDatabase bool
 }
 
@@ -37,7 +42,7 @@ type MigrateOptions struct {
 //	  SETTINGS readonly = 2;
 //
 // For non-local handles (remote/cloud), Migrate refuses to adopt a non-empty
-// database that lacks goose_db_version unless opts.AllowExistingDatabase is set.
+// database that lacks inngest_goose_db_version unless opts.AllowExistingDatabase is set.
 func Migrate(ctx context.Context, h *driver.Handle, opts MigrateOptions) error {
 	if h == nil || h.SQLDB == nil {
 		return fmt.Errorf("clickhouse: handle and SQLDB must be initialized before migrating")
@@ -58,6 +63,7 @@ func Migrate(ctx context.Context, h *driver.Handle, opts MigrateOptions) error {
 		goose.DialectClickHouse,
 		h.SQLDB,
 		subFS,
+		goose.WithTableName(MigrationTableName),
 	)
 	if err != nil {
 		return fmt.Errorf("clickhouse: initializing goose provider: %w", err)
@@ -74,18 +80,18 @@ func Migrate(ctx context.Context, h *driver.Handle, opts MigrateOptions) error {
 }
 
 func ensureSafeRemoteDatabase(ctx context.Context, h *driver.Handle) error {
-	var totalTables, hasGoose uint64
+	var totalTables, hasInngestGoose uint64
 	if err := h.SQLDB.QueryRowContext(ctx, `
-		SELECT count(), countIf(name = 'goose_db_version')
+		SELECT count(), countIf(name = $1)
 		FROM system.tables
 		WHERE database = currentDatabase()
-	`).Scan(&totalTables, &hasGoose); err != nil {
+	`, MigrationTableName).Scan(&totalTables, &hasInngestGoose); err != nil {
 		return fmt.Errorf("clickhouse: inspecting existing tables in database %q: %w", h.Database, err)
 	}
-	if totalTables > 0 && hasGoose == 0 {
+	if totalTables > 0 && hasInngestGoose == 0 {
 		return fmt.Errorf(
-			"clickhouse: refusing to migrate non-empty database %q (%d existing table(s) without goose_db_version); use a dedicated ClickHouse database or enable AllowExistingDatabase",
-			h.Database, totalTables,
+			"clickhouse: refusing to migrate non-empty database %q (%d existing table(s) without %s); use a dedicated ClickHouse database or enable AllowExistingDatabase",
+			h.Database, totalTables, MigrationTableName,
 		)
 	}
 	return nil

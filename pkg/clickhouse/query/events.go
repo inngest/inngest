@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	eventColumns = "account_id, workspace_id, internal_id, received_at, ingest_source, ingest_source_id, event_id, event_name, event_data, event_v, event_ts"
+	eventColumns       = "account_id, workspace_id, internal_id, received_at, ingest_source, ingest_source_id, event_id, event_name, event_data, event_v, event_ts"
+	eventColumnsNoData = "account_id, workspace_id, internal_id, received_at, ingest_source, ingest_source_id, event_id, event_name, '{}' AS event_data, event_v, event_ts"
 
 	// eventULIDPartitionSlack widens the ULID-derived partition pruning window on
 	// events.received_at by ±1 day to tolerate clock skew between ULID generation
@@ -162,37 +163,67 @@ func (m *Manager) GetEvents(ctx context.Context, accountID, workspaceID uuid.UUI
 		return []*cqrs.Event{}, nil
 	}
 
-	query := fmt.Sprintf(
-		"SELECT %s FROM events FINAL WHERE account_id = ? AND workspace_id = ? AND received_at <= ? AND received_at >= ?",
-		eventColumns,
-	)
+	cel, err := eventsCELWhere(ctx, opts.CEL)
+	if err != nil {
+		return nil, err
+	}
+
+	innerCols := eventColumns
+	if opts.OmitEventData && cel.matcher == nil {
+		innerCols = eventColumnsNoData
+	}
+
+	innerWhere := "account_id = ? AND workspace_id = ? AND received_at <= ? AND received_at >= ?"
 	args := []any{acct.String(), env.String(), opts.Newest.UnixMilli(), opts.Oldest.UnixMilli()}
 
 	if opts.Cursor != nil {
-		query += " AND internal_id < ?"
+		innerWhere += " AND internal_id < ?"
 		args = append(args, opts.Cursor.String())
 	}
 	if len(opts.Names) > 0 {
 		for _, name := range opts.Names {
 			args = append(args, name)
 		}
-		query += fmt.Sprintf(" AND event_name IN (%s)", makePlaceholders(len(opts.Names)))
+		innerWhere += fmt.Sprintf(" AND event_name IN (%s)", makePlaceholders(len(opts.Names)))
 	}
 	if !opts.IncludeInternalEvents {
-		query += " AND event_name NOT LIKE 'inngest/%'"
+		innerWhere += " AND event_name NOT LIKE 'inngest/%'"
 	}
 
-	cel, err := eventsCELWhere(ctx, opts.CEL)
-	if err != nil {
-		return nil, err
-	}
-	if cel.where != "" {
-		query += " AND (" + cel.where + ")"
-		args = append(args, cel.args...)
+	// Collapse deterministically per internal_id (matching GetEventsCount) so
+	// multiple event_name rows sharing one seeded internal_id can never be split
+	// across internal_id cursor pages.
+	buildDedupQuery := func(extraInnerWhere string, extraInnerArgs []any) (string, []any) {
+		where := innerWhere + extraInnerWhere
+		qArgs := append(append([]any{}, args...), extraInnerArgs...)
+		q := fmt.Sprintf(`
+SELECT %s
+FROM (
+  SELECT %s
+  FROM events FINAL
+  WHERE %s
+  ORDER BY received_at DESC, event_name DESC
+  LIMIT 1 BY internal_id
+)`, eventColumns, innerCols, where)
+		if cel.where != "" {
+			q += "\nWHERE (" + cel.where + ")"
+			qArgs = append(qArgs, cel.args...)
+		}
+		return q, qArgs
 	}
 
 	if cel.matcher == nil {
-		return m.queryEvents(ctx, query+" ORDER BY internal_id DESC LIMIT ?", append(args, int64(opts.Limit))...)
+		q, qArgs := buildDedupQuery("", nil)
+		evts, err := m.queryEvents(ctx, q+"\nORDER BY internal_id DESC\nLIMIT ?", append(qArgs, int64(opts.Limit))...)
+		if err != nil {
+			return nil, err
+		}
+		if opts.OmitEventData {
+			for _, evt := range evts {
+				evt.EventData = nil
+			}
+		}
+		return evts, nil
 	}
 
 	// The CEL SQL is a superset prefilter, so page through candidates in
@@ -209,13 +240,15 @@ func (m *Manager) GetEvents(ctx context.Context, accountID, workspaceID uuid.UUI
 				batchLimit = remaining + 1
 			}
 		}
-		batchQuery, batchArgs := query, append([]any{}, args...)
+		extraWhere := ""
+		var extraArgs []any
 		if after != nil {
-			batchQuery += " AND internal_id < ?"
-			batchArgs = append(batchArgs, after.String())
+			extraWhere = " AND internal_id < ?"
+			extraArgs = []any{after.String()}
 		}
+		batchQuery, batchArgs := buildDedupQuery(extraWhere, extraArgs)
 		scanned := 0
-		err := m.eachEvent(ctx, batchQuery+" ORDER BY internal_id DESC LIMIT ?", append(batchArgs, int64(batchLimit)), func(evt *cqrs.Event) (bool, error) {
+		err := m.eachEvent(ctx, batchQuery+"\nORDER BY internal_id DESC\nLIMIT ?", append(batchArgs, int64(batchLimit)), func(evt *cqrs.Event) (bool, error) {
 			scanned++
 			if maxCELEventsScan > 0 && totalScanned+scanned > maxCELEventsScan {
 				return false, fmt.Errorf("%w: scanned more than %d candidate events; narrow the time range or filter", ErrCELScanLimitExceeded, maxCELEventsScan)
@@ -225,6 +258,9 @@ func (m *Manager) GetEvents(ctx context.Context, accountID, workspaceID uuid.UUI
 			ok, err := cel.matcher.MatchEventExpressions(ctx, evt.GetEvent())
 			if err != nil || !ok {
 				return true, err
+			}
+			if opts.OmitEventData {
+				evt.EventData = nil
 			}
 			out = append(out, evt)
 			return len(out) < opts.Limit, nil
@@ -254,36 +290,54 @@ func (m *Manager) GetEventsCount(ctx context.Context, accountID, workspaceID uui
 		return 0, nil
 	}
 
-	whereClause := "FROM events FINAL WHERE account_id = ? AND workspace_id = ? AND received_at <= ? AND received_at >= ?"
+	innerWhere := "account_id = ? AND workspace_id = ? AND received_at <= ? AND received_at >= ?"
 	args := []any{acct.String(), env.String(), opts.Newest.UnixMilli(), opts.Oldest.UnixMilli()}
 
 	if len(opts.Names) > 0 {
 		for _, name := range opts.Names {
 			args = append(args, name)
 		}
-		whereClause += fmt.Sprintf(" AND event_name IN (%s)", makePlaceholders(len(opts.Names)))
+		innerWhere += fmt.Sprintf(" AND event_name IN (%s)", makePlaceholders(len(opts.Names)))
 	}
 	if !opts.IncludeInternalEvents {
-		whereClause += " AND event_name NOT LIKE 'inngest/%'"
+		innerWhere += " AND event_name NOT LIKE 'inngest/%'"
 	}
 
 	cel, err := eventsCELWhere(ctx, opts.CEL)
 	if err != nil {
 		return 0, err
 	}
-	if cel.where != "" {
-		whereClause += " AND (" + cel.where + ")"
-		args = append(args, cel.args...)
-	}
 
 	if cel.matcher == nil {
-		return scanCount(ctx, m.conn, "SELECT count() AS c "+whereClause, args...)
+		countSQL := fmt.Sprintf(`
+SELECT count() AS c
+FROM (
+  SELECT internal_id
+  FROM events FINAL
+  WHERE %s
+  ORDER BY received_at DESC, event_name DESC
+  LIMIT 1 BY internal_id
+)`, innerWhere)
+		return scanCount(ctx, m.conn, countSQL, args...)
 	}
 
-	countQuery := "SELECT " + eventColumns + " " + whereClause + " ORDER BY internal_id DESC"
+	countQuery := fmt.Sprintf(`
+SELECT %s
+FROM (
+  SELECT %s
+  FROM events FINAL
+  WHERE %s
+  ORDER BY received_at DESC, event_name DESC
+  LIMIT 1 BY internal_id
+)`, eventColumns, eventColumns, innerWhere)
 	countArgs := append([]any{}, args...)
+	if cel.where != "" {
+		countQuery += "\nWHERE (" + cel.where + ")"
+		countArgs = append(countArgs, cel.args...)
+	}
+	countQuery += "\nORDER BY internal_id DESC"
 	if maxCELEventsCountScan > 0 {
-		countQuery += " LIMIT ?"
+		countQuery += "\nLIMIT ?"
 		countArgs = append(countArgs, int64(maxCELEventsCountScan+1))
 	}
 

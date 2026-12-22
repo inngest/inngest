@@ -151,4 +151,23 @@ describe('correlated sessions deep linking', () => {
       '/sessions/conversation_id/c1',
     ]);
   });
+
+  it('resolves function UUID links via functionSlugByID and omits unresolved UUID links', () => {
+    const fnUUID = '550e8400-e29b-41d4-a716-446655440000';
+    const rootFnHint = [{ path: [], hint: InsightsColumnHint.FunctionId }];
+    const slugMap = new Map([[fnUUID, 'demo-app-fn']]);
+
+    expect(
+      buildScalarPathHintLink(rootFnHint, fnUUID, pathCreator),
+    ).toBeUndefined();
+    expect(
+      buildScalarPathHintLink(rootFnHint, fnUUID, pathCreator, undefined, slugMap)
+        ?.map((l) => l.href),
+    ).toEqual(['/functions/demo-app-fn']);
+    expect(
+      buildScalarPathHintLink(rootFnHint, 'demo-app-fn', pathCreator)?.map(
+        (l) => l.href,
+      ),
+    ).toEqual(['/functions/demo-app-fn']);
+  });
 });

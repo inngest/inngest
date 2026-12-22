@@ -24,9 +24,9 @@ func requireClickHouse(t *testing.T) {
 
 func appliedGooseVersions(t *testing.T, ctx context.Context, h *driver.Handle) map[int64]bool {
 	t.Helper()
-	rows, err := h.Read.Query(ctx, "SELECT version_id FROM goose_db_version WHERE is_applied = 1 AND version_id > 0")
+	rows, err := h.Read.Query(ctx, "SELECT version_id FROM "+dbch.MigrationTableName+" WHERE is_applied = 1 AND version_id > 0")
 	if err != nil {
-		t.Fatalf("querying goose_db_version: %v", err)
+		t.Fatalf("querying %s: %v", dbch.MigrationTableName, err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -353,9 +353,13 @@ func TestMigrateSharedDatabaseSafetyGuard(t *testing.T) {
 	}
 	defer func() { _ = h.Close(ctx) }()
 
-	// Seed an unrelated pre-existing table without goose_db_version.
+	// Seed an unrelated pre-existing table AND another application's generic
+	// goose_db_version table (without Inngest's inngest_goose_db_version).
 	if err := h.Write.Exec(ctx, "CREATE TABLE unrelated_app_data (id UInt64) ENGINE = MergeTree ORDER BY id"); err != nil {
 		t.Fatalf("creating unrelated table: %v", err)
+	}
+	if err := h.Write.Exec(ctx, "CREATE TABLE goose_db_version (version_id Int64, is_applied UInt8, tstamp DateTime DEFAULT now()) ENGINE = MergeTree ORDER BY version_id"); err != nil {
+		t.Fatalf("creating unrelated goose_db_version table: %v", err)
 	}
 
 	// Simulate a non-local (remote/cloud) handle targeting that existing database.
@@ -373,10 +377,10 @@ func TestMigrateSharedDatabaseSafetyGuard(t *testing.T) {
 
 	err = dbch.Migrate(ctx, remoteLike, dbch.MigrateOptions{})
 	if err == nil {
-		t.Fatal("expected Migrate to refuse migrating a non-empty remote database without goose_db_version")
+		t.Fatalf("expected Migrate to refuse migrating a non-empty remote database without %s (even when generic goose_db_version exists)", dbch.MigrationTableName)
 	}
-	if !strings.Contains(err.Error(), "goose_db_version") {
-		t.Fatalf("expected error mentioning goose_db_version, got: %v", err)
+	if !strings.Contains(err.Error(), dbch.MigrationTableName) {
+		t.Fatalf("expected error mentioning %s, got: %v", dbch.MigrationTableName, err)
 	}
 
 	// Explicit AllowExistingDatabase bypasses the guard cleanly.
@@ -384,9 +388,9 @@ func TestMigrateSharedDatabaseSafetyGuard(t *testing.T) {
 		t.Fatalf("Migrate with AllowExistingDatabase=true failed: %v", err)
 	}
 
-	// Subsequent Migrate without AllowExistingDatabase now succeeds because goose_db_version exists.
+	// Subsequent Migrate without AllowExistingDatabase now succeeds because inngest_goose_db_version exists.
 	if err := dbch.Migrate(ctx, remoteLike, dbch.MigrateOptions{}); err != nil {
-		t.Fatalf("subsequent Migrate after goose_db_version created failed: %v", err)
+		t.Fatalf("subsequent Migrate after %s created failed: %v", dbch.MigrationTableName, err)
 	}
 }
 

@@ -68,7 +68,13 @@ func (g GeneratorOpcode) Validate() error {
 		return ErrStepInputTooLarge
 	}
 
-	if output, _ := g.Output(); output != "" && len(output) > consts.MaxStepOutputSize {
+	limit := consts.MaxStepOutputSize
+	if g.Op == enums.OpcodeObjectReturn {
+		// a full object state leaves no room for the other ObjectReturn fields.
+		// the executor checks the state size before it commits the record.
+		limit = consts.MaxSDKResponseBodySize
+	}
+	if output, _ := g.Output(); output != "" && len(output) > limit {
 		return ErrStepOutputTooLarge
 	}
 

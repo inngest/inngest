@@ -12,31 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRemoveCachedBinaryIfForcedRemovesExistingFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "clickhouse")
-	require.NoError(t, os.WriteFile(path, []byte("stale"), 0o755))
-
-	require.NoError(t, removeCachedBinaryIfForced(path, true))
-	require.NoFileExists(t, path)
-}
-
-func TestRemoveCachedBinaryIfForcedNoopWhenNotForced(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "clickhouse")
-	require.NoError(t, os.WriteFile(path, []byte("kept"), 0o755))
-
-	require.NoError(t, removeCachedBinaryIfForced(path, false))
-	require.FileExists(t, path)
-}
-
-func TestRemoveCachedBinaryIfForcedNoopWhenMissing(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "clickhouse")
-
-	require.NoError(t, removeCachedBinaryIfForced(path, true))
-}
-
 // TestDownloadCommandUsesCacheWithoutNetwork proves the `clickhouse download`
 // subcommand resolves --state-dir into a state dir and calls
 // chdriver.EnsureBinary against it — pre-seeding the cache means this never
@@ -44,8 +19,8 @@ func TestRemoveCachedBinaryIfForcedNoopWhenMissing(t *testing.T) {
 func TestDownloadCommandUsesCacheWithoutNetwork(t *testing.T) {
 	stateDir := t.TempDir()
 	cached := chdriver.BinaryPath(stateDir)
-	require.NoError(t, os.MkdirAll(filepath.Dir(cached), 0o755))
-	require.NoError(t, os.WriteFile(cached, []byte("cached binary"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(cached), 0o700))
+	require.NoError(t, os.WriteFile(cached, []byte("cached binary"), 0o700))
 
 	cmd := Command()
 	out := &bytes.Buffer{}
@@ -62,16 +37,30 @@ func TestDownloadCommandUsesCacheWithoutNetwork(t *testing.T) {
 	require.Contains(t, out.String(), chdriver.PinnedVersion)
 }
 
-// TestDownloadCommandForceRemovesCacheBeforeEnsuring proves --force deletes
-// whatever is cached before resolving.
-func TestDownloadCommandForceRemovesCacheBeforeEnsuring(t *testing.T) {
+// TestDownloadCommandForceChecksSafetyBeforeDeleting proves --force delegates
+// to EnsureBinaryForce so a symlinked cache dir is rejected without removing
+// the target file.
+func TestDownloadCommandForceChecksSafetyBeforeDeleting(t *testing.T) {
 	stateDir := t.TempDir()
-	cached := chdriver.BinaryPath(stateDir)
-	require.NoError(t, os.MkdirAll(filepath.Dir(cached), 0o755))
-	require.NoError(t, os.WriteFile(cached, []byte("stale binary"), 0o755))
+	victimDir := t.TempDir()
+	victimBin := filepath.Join(victimDir, "clickhouse")
+	require.NoError(t, os.WriteFile(victimBin, []byte("precious"), 0o700))
+	require.NoError(t, os.Symlink(victimDir, filepath.Join(stateDir, "bin")))
 
-	require.NoError(t, removeCachedBinaryIfForced(cached, true))
-	require.NoFileExists(t, cached, "force must remove the previously cached binary")
+	cmd := Command()
+	out := &bytes.Buffer{}
+	cmd.Writer = out
+
+	err := cmd.Run(context.Background(), []string{
+		"clickhouse", "download",
+		"--state-dir", stateDir,
+		"--force",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "symlink")
+	got, readErr := os.ReadFile(victimBin)
+	require.NoError(t, readErr)
+	require.Equal(t, "precious", string(got))
 }
 
 func TestCommandRegistersDownloadSubcommand(t *testing.T) {

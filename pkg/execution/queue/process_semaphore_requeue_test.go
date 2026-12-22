@@ -311,3 +311,7 @@ func (m releaseRecordingManager) Release(_ context.Context, req *constraintapi.C
 	m.releases <- req
 	return &constraintapi.CapacityReleaseResponse{}, nil
 }
+
+func (releaseRecordingManager) AddLeaseConstraints(context.Context, *constraintapi.CapacityExtendLeaseRequest, []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	panic("unexpected AddLeaseConstraints")
+}

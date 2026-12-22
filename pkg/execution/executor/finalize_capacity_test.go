@@ -292,3 +292,7 @@ func TestFinalizeRemoveJobsFreesRefillCapacityOfCancelledRuns(t *testing.T) {
 	refill()
 	require.Equal(t, 1, ready(), "the next run must be refilled without waiting")
 }
+
+func (*recordingCapacityManager) AddLeaseConstraints(context.Context, *constraintapi.CapacityExtendLeaseRequest, []constraintapi.ConstraintItem) (*constraintapi.CapacityExtendLeaseResponse, []constraintapi.ConstraintItem, errs.InternalError) {
+	panic("unexpected AddLeaseConstraints")
+}

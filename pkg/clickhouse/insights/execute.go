@@ -203,7 +203,7 @@ func Execute(
 
 		row := make([]any, len(colTypes))
 		for i, ptr := range destPtrs {
-			val := decodeCellValue(normalizeScannedValue(ptr), colDecoders[i])
+			val := decodeCellValue(normalizeScannedValueWithType(ptr, colTypes[i].DatabaseTypeName()), colDecoders[i])
 			totalBytes += estimateValueBytes(val)
 			if maxResultBytes > 0 && totalBytes > maxResultBytes {
 				triggerCancel()
@@ -432,6 +432,10 @@ func createScanDestPtrs(colTypes []chdriver.ColumnType) []any {
 // (chcol.Variant/Dynamic, chcol.JSON, uuid.UUID, slices, maps, tuples,
 // decimals) into clean JSON-friendly Go values.
 func normalizeScannedValue(v any) any {
+	return normalizeScannedValueWithType(v, "")
+}
+
+func normalizeScannedValueWithType(v any, dbType string) any {
 	if v == nil {
 		return nil
 	}
@@ -447,6 +451,7 @@ func normalizeScannedValue(v any) any {
 		return nil
 	}
 
+	unwrappedType := unwrapCHTypeWrappers(dbType)
 	val := rv.Interface()
 	switch x := val.(type) {
 	case nil, string, bool,
@@ -479,6 +484,16 @@ func normalizeScannedValue(v any) any {
 		bi := new(big.Int).Set(&x)
 		return bi
 	case []byte:
+		// clickhouse-go scans Array(UInt8) as []uint8 (identical to []byte).
+		// Convert numeric byte arrays to []any of uint8 so encoding/json
+		// serializes [1,2] instead of a base64 string.
+		if _, isArr := unwrapCHArrayElemType(unwrappedType); isArr {
+			out := make([]any, len(x))
+			for i, b := range x {
+				out[i] = b
+			}
+			return out
+		}
 		cp := make([]byte, len(x))
 		copy(cp, x)
 		return cp
@@ -489,9 +504,10 @@ func normalizeScannedValue(v any) any {
 		if rv.Kind() == reflect.Slice && rv.IsNil() {
 			return []any{}
 		}
+		elemType, _ := unwrapCHArrayElemType(unwrappedType)
 		out := make([]any, rv.Len())
 		for i := range out {
-			out[i] = normalizeScannedValue(rv.Index(i).Interface())
+			out[i] = normalizeScannedValueWithType(rv.Index(i).Interface(), elemType)
 		}
 		return out
 
@@ -499,11 +515,12 @@ func normalizeScannedValue(v any) any {
 		if rv.IsNil() {
 			return map[string]any{}
 		}
+		keyType, valType := unwrapCHMapTypes(unwrappedType)
 		out := make(map[string]any, rv.Len())
 		iter := rv.MapRange()
 		for iter.Next() {
-			k := normalizeScannedValue(iter.Key().Interface())
-			out[fmt.Sprint(k)] = normalizeScannedValue(iter.Value().Interface())
+			k := normalizeScannedValueWithType(iter.Key().Interface(), keyType)
+			out[fmt.Sprint(k)] = normalizeScannedValueWithType(iter.Value().Interface(), valType)
 		}
 		return out
 
@@ -515,6 +532,7 @@ func normalizeScannedValue(v any) any {
 			}
 		}
 		// Fallback: convert exported struct fields (e.g. typed tuples) to a map.
+		tupleTypes := unwrapCHTupleTypes(unwrappedType)
 		rt := rv.Type()
 		out := make(map[string]any, rt.NumField())
 		for i := range rt.NumField() {
@@ -522,12 +540,109 @@ func normalizeScannedValue(v any) any {
 			if !sf.IsExported() {
 				continue
 			}
-			out[sf.Name] = normalizeScannedValue(rv.Field(i).Interface())
+			fieldType := ""
+			if i < len(tupleTypes) {
+				fieldType = tupleTypes[i]
+			}
+			out[sf.Name] = normalizeScannedValueWithType(rv.Field(i).Interface(), fieldType)
 		}
 		return out
 	}
 
 	return val
+}
+
+func unwrapCHTypeWrappers(dbType string) string {
+	t := strings.TrimSpace(dbType)
+	for {
+		switch {
+		case strings.HasPrefix(t, "Nullable(") && strings.HasSuffix(t, ")"):
+			t = strings.TrimSpace(t[len("Nullable(") : len(t)-1])
+		case strings.HasPrefix(t, "LowCardinality(") && strings.HasSuffix(t, ")"):
+			t = strings.TrimSpace(t[len("LowCardinality(") : len(t)-1])
+		default:
+			return t
+		}
+	}
+}
+
+func unwrapCHArrayElemType(dbType string) (string, bool) {
+	t := unwrapCHTypeWrappers(dbType)
+	if strings.HasPrefix(t, "Array(") && strings.HasSuffix(t, ")") {
+		return strings.TrimSpace(t[len("Array(") : len(t)-1]), true
+	}
+	return "", false
+}
+
+func unwrapCHMapTypes(dbType string) (string, string) {
+	t := unwrapCHTypeWrappers(dbType)
+	if !strings.HasPrefix(t, "Map(") || !strings.HasSuffix(t, ")") {
+		return "", ""
+	}
+	parts := splitCHTypeArgs(t[len("Map(") : len(t)-1])
+	if len(parts) != 2 {
+		return "", ""
+	}
+	return parts[0], parts[1]
+}
+
+func unwrapCHTupleTypes(dbType string) []string {
+	t := unwrapCHTypeWrappers(dbType)
+	if !strings.HasPrefix(t, "Tuple(") || !strings.HasSuffix(t, ")") {
+		return nil
+	}
+	parts := splitCHTypeArgs(t[len("Tuple(") : len(t)-1])
+	for i, p := range parts {
+		// Named tuple elements look like `name Type`; keep the type suffix.
+		if idx := indexTopLevelSpace(p); idx >= 0 {
+			parts[i] = strings.TrimSpace(p[idx+1:])
+		}
+	}
+	return parts
+}
+
+func splitCHTypeArgs(s string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, strings.TrimSpace(s[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if start < len(s) {
+		parts = append(parts, strings.TrimSpace(s[start:]))
+	}
+	return parts
+}
+
+func indexTopLevelSpace(s string) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ' ', '\t':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func estimateValueBytes(v any) int64 {

@@ -3,6 +3,7 @@ package dashboards_test
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -183,7 +184,7 @@ func seedExperiments(t *testing.T) experimentFixture {
 	t3 := f.now.Add(-90 * time.Minute)
 	f.run(t, "r3", f.checkoutFn, "app-checkout", t3)
 	f.md(t, testMetadata{runID: "r3", queuedAt: t3, spanID: "r3-run", scope: "run", kind: "experiment", values: map[string]any{"name": "checkout", "variant": "b"}})
-	f.md(t, testMetadata{runID: "r3", queuedAt: t3, spanID: "r3-run", scope: "run", kind: "score.latency", values: map[string]any{"value": 50}})
+	f.md(t, testMetadata{runID: "r3", queuedAt: t3, spanID: "r3-run", scope: "run", kind: "score.latency", values: map[string]any{"value": 50, "experiment": "checkout"}})
 
 	t4 := f.now.Add(-time.Hour)
 	f.run(t, "r4", f.otherFn, "app-other", t4)
@@ -345,11 +346,11 @@ func TestGetExperiment_TwoExperimentsOnOneRun(t *testing.T) {
 		f.md(t, testMetadata{runID: "r7", queuedAt: t1, spanID: "r7-run", scope: "run", kind: kind, values: values, createdAt: t1.Add(at)})
 	}
 	run("experiment", map[string]any{"name": "A", "variant": "a1"}, 1*time.Second)
-	run("score.qa", map[string]any{"value": 1}, 2*time.Second)
+	run("score.qa", map[string]any{"value": 1, "experiment": "A"}, 2*time.Second)
 	run("experiment", map[string]any{"name": "B", "variant": "b1"}, 3*time.Second)
-	run("score.qb", map[string]any{"value": 2}, 4*time.Second)
+	run("score.qb", map[string]any{"value": 2, "experiment": "B"}, 4*time.Second)
 	run("experiment", map[string]any{"name": "A", "variant": "a1"}, 5*time.Second)
-	run("score.qc", map[string]any{"value": 3}, 6*time.Second)
+	run("score.qc", map[string]any{"value": 3, "experiment": "A"}, 6*time.Second)
 
 	require.Equal(t, []dashboards.ExperimentVariant{{
 		Name: "a1", RunCount: 1,
@@ -387,9 +388,10 @@ func TestGetExperiment_NonFiniteScores(t *testing.T) {
 	t1 := f.now.Add(-time.Hour)
 	f.run(t, "r1", f.checkoutFn, "app-checkout", t1)
 	exp := map[string]any{"name": "A", "variant": "v"}
-	for _, span := range []string{"s1", "s2"} {
+	for _, span := range []string{"s1", "s2", "s3"} {
 		f.md(t, testMetadata{runID: "r1", queuedAt: t1, spanID: span, kind: "experiment", values: exp})
-		f.md(t, testMetadata{runID: "r1", queuedAt: t1, spanID: span, kind: "score.big", values: map[string]any{"value": 1e308}})
+		f.md(t, testMetadata{runID: "r1", queuedAt: t1, spanID: span, kind: "score.big", values: map[string]any{"value": math.MaxFloat64}})
+		f.md(t, testMetadata{runID: "r1", queuedAt: t1, spanID: span, kind: "score.neg_big", values: map[string]any{"value": -math.MaxFloat64}})
 		f.md(t, testMetadata{runID: "r1", queuedAt: t1, spanID: span, kind: "score.nan", values: map[string]any{"value": "nan"}})
 		f.md(t, testMetadata{runID: "r1", queuedAt: t1, spanID: span, kind: "score.inf", values: map[string]any{"value": "inf"}})
 		f.md(t, testMetadata{runID: "r1", queuedAt: t1, spanID: span, kind: "score.str", values: map[string]any{"value": "12"}})
@@ -399,7 +401,8 @@ func TestGetExperiment_NonFiniteScores(t *testing.T) {
 	require.Equal(t, []dashboards.ExperimentVariant{{
 		Name: "v", RunCount: 1,
 		Metrics: []dashboards.ExperimentMetric{
-			{Key: "big", Avg: 1e308, Min: 1e308, Max: 1e308},
+			{Key: "big", Avg: math.MaxFloat64, Min: math.MaxFloat64, Max: math.MaxFloat64},
+			{Key: "neg_big", Avg: -math.MaxFloat64, Min: -math.MaxFloat64, Max: -math.MaxFloat64},
 			{Key: "ok", Avg: 2, Min: 2, Max: 2},
 		},
 	}}, f.get(t, "A").Variants)
@@ -466,13 +469,18 @@ func TestGetExperiment_SharedScoreKeyAndSubMillisecondAttribution(t *testing.T) 
 	}
 
 	// Simulate two experiments scored with the SAME score key ("accuracy") and
-	// distinct keys within the same millisecond (microsecond-spaced).
-	emit("experiment", map[string]any{"name": "exp-a", "variant": "va"}, 0*time.Microsecond)
-	emit("score.accuracy", map[string]any{"value": 0.9}, 1*time.Microsecond)
-	emit("score.only_a", map[string]any{"value": 10}, 2*time.Microsecond)
-	emit("experiment", map[string]any{"name": "exp-b", "variant": "vb"}, 3*time.Microsecond)
-	emit("score.accuracy", map[string]any{"value": 0.2}, 4*time.Microsecond)
-	emit("score.only_b", map[string]any{"value": 20}, 5*time.Microsecond)
+	// distinct keys within the same millisecond (microsecond-spaced), plus
+	// unrelated ordinary run-scoped scores before and after that must never
+	// contaminate or overwrite either experiment's metrics.
+	emit("score.unrelated_before", map[string]any{"value": 99}, 0*time.Microsecond)
+	emit("experiment", map[string]any{"name": "exp-a", "variant": "va"}, 1*time.Microsecond)
+	emit("score.accuracy", map[string]any{"value": 0.9, "experiment": "exp-a"}, 2*time.Microsecond)
+	emit("score.only_a", map[string]any{"value": 10, "experiment": "exp-a"}, 3*time.Microsecond)
+	emit("experiment", map[string]any{"name": "exp-b", "variant": "vb"}, 4*time.Microsecond)
+	emit("score.accuracy", map[string]any{"value": 0.2, "experiment": "exp-b"}, 5*time.Microsecond)
+	emit("score.only_b", map[string]any{"value": 20, "experiment": "exp-b"}, 6*time.Microsecond)
+	emit("score.accuracy", map[string]any{"value": 0.01}, 7*time.Microsecond)
+	emit("score.unrelated_after", map[string]any{"value": 88}, 8*time.Microsecond)
 
 	require.Equal(t, []dashboards.ExperimentVariant{{
 		Name: "va", RunCount: 1,

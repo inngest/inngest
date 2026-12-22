@@ -27,6 +27,7 @@ import { useEnvironments } from '@/queries';
 import {
   EnvironmentType,
   getDefaultEnvironment,
+  getEnvironmentSwitchPath,
   getSortedBranchEnvironments,
   getTestEnvironments,
   type Environment,
@@ -179,7 +180,7 @@ export default function EnvironmentSelectMenu({
     }
 
     navigate({
-      to: `/env/${value.slug}${nextPathname}`,
+      to: getEnvironmentSwitchPath(value, nextPathname),
     });
   };
 
