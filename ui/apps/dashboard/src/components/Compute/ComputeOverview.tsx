@@ -28,19 +28,17 @@ const benefits = [
   {
     icon: RiLockLine,
     title: 'Private by default',
-    description: 'Your functions run on a private network with no public URL.',
+    description: 'Your app runs on a private network with no public URL.',
   },
   {
     icon: RiTerminalBoxLine,
     title: 'Automatic setup',
-    description:
-      'Deploy with one command. No signing keys or endpoints to configure.',
+    description: 'One command sets up signing keys and syncs your app.',
   },
   {
     icon: RiFlashlightLine,
     title: 'Starts in under 1s',
-    description:
-      'When a function needs to run, a new instance can launch in under a second.',
+    description: 'New instances launch as your functions need them.',
   },
 ];
 
