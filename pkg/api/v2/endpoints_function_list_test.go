@@ -114,6 +114,29 @@ func TestService_ListFunctions(t *testing.T) {
 		require.Equal(t, second.ID.String(), resp.Page.GetCursor())
 	})
 
+	t.Run("passes archived through and defaults to active", func(t *testing.T) {
+		var got []ListFunctionsOpts
+		service := NewService(ServiceOptions{FunctionLister: functionListerFunc(func(_ context.Context, opts ListFunctionsOpts) (*ListFunctionsResult, error) {
+			got = append(got, opts)
+			return &ListFunctionsResult{}, nil
+		})})
+
+		for _, req := range []*apiv2.ListFunctionsRequest{
+			{},
+			{Archived: new(false)},
+			{Archived: new(true), MetadataType: new("agent"), Limit: new(int32(5))},
+		} {
+			_, err := service.ListFunctions(t.Context(), req)
+			require.NoError(t, err)
+		}
+
+		require.Equal(t, []ListFunctionsOpts{
+			{Limit: defaultFunctionsLimit},
+			{Limit: defaultFunctionsLimit},
+			{Limit: 5, MetadataType: "agent", Archived: true},
+		}, got)
+	})
+
 	t.Run("returns an empty list when the provider returns nil", func(t *testing.T) {
 		service := NewService(ServiceOptions{FunctionLister: functionListerFunc(func(context.Context, ListFunctionsOpts) (*ListFunctionsResult, error) {
 			return nil, nil

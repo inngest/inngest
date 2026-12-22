@@ -162,3 +162,82 @@ func TestListFunctionsHTTP(t *testing.T) {
 	require.Equal(t, "reviewer", body.Data[0].ID)
 	require.False(t, body.Page.HasMore)
 }
+
+func TestFunctionProviderListFunctionsArchived(t *testing.T) {
+	ds := newTestDevServer(t)
+	seedListFunctions(t, ds)
+	// Archive the billing invoice and the agents reviewer. The "gone" app's
+	// function is excluded because its app is archived, whatever the mode.
+	require.NoError(t, ds.Data.DeleteFunctionsByIDs(t.Context(), []uuid.UUID{
+		uuid.MustParse("00000000-0000-0000-0000-000000000002"),
+		uuid.MustParse("00000000-0000-0000-0000-000000000005"),
+	}))
+	provider := NewFunctionProvider(ds.Data, nil, nil)
+
+	list := func(t *testing.T, opts apiv2.ListFunctionsOpts) ([]string, bool) {
+		t.Helper()
+		result, err := provider.ListFunctions(t.Context(), opts)
+		require.NoError(t, err)
+		var got []string
+		for _, fn := range result.Functions {
+			require.Equal(t, opts.Archived, !fn.ArchivedAt.IsZero())
+			got = append(got, fn.AppName+"/"+fn.Function.Slug)
+		}
+		return got, result.HasMore
+	}
+
+	t.Run("hides archived functions by default", func(t *testing.T) {
+		got, _ := list(t, apiv2.ListFunctionsOpts{Limit: 20})
+		require.Equal(t, []string{"agents/planner", "agents/writer", "billing/thread"}, got)
+	})
+
+	t.Run("returns only archived functions and skips archived apps", func(t *testing.T) {
+		got, hasMore := list(t, apiv2.ListFunctionsOpts{Limit: 20, Archived: true})
+		require.Equal(t, []string{"billing/invoice", "agents/reviewer"}, got)
+		require.False(t, hasMore)
+	})
+
+	t.Run("pages archived functions with a cursor", func(t *testing.T) {
+		result, err := provider.ListFunctions(t.Context(), apiv2.ListFunctionsOpts{Limit: 1, Archived: true})
+		require.NoError(t, err)
+		require.True(t, result.HasMore)
+		require.Len(t, result.Functions, 1)
+
+		got, hasMore := list(t, apiv2.ListFunctionsOpts{Limit: 1, Archived: true, Cursor: result.Functions[0].ID})
+		require.Equal(t, []string{"agents/reviewer"}, got)
+		require.False(t, hasMore)
+	})
+
+	t.Run("combines with metadata type", func(t *testing.T) {
+		got, _ := list(t, apiv2.ListFunctionsOpts{Limit: 20, Archived: true, MetadataType: "agent"})
+		require.Equal(t, []string{"agents/reviewer"}, got)
+	})
+}
+
+func TestListFunctionsHTTPArchived(t *testing.T) {
+	ds := newTestDevServer(t)
+	seedListFunctions(t, ds)
+	require.NoError(t, ds.Data.DeleteFunctionsByIDs(t.Context(), []uuid.UUID{uuid.MustParse("00000000-0000-0000-0000-000000000005")}))
+	provider := NewFunctionProvider(ds.Data, nil, nil)
+	params := apiParams{
+		CQRS: ds.Data, Functions: provider, Clients: &redisClients{}, Devserver: &devserver{},
+		DualWrite: &dualWrite{data: ds.Data},
+	}
+	handler, err := apiv2.NewHTTPHandler(t.Context(), params.v2ServiceOptions(), apiv2.HTTPHandlerOptions{}, apiv2base.NewBase())
+	require.NoError(t, err)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/functions?archived=true", nil))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var body struct {
+		Data []struct {
+			ID         string `json:"id"`
+			IsArchived bool   `json:"isArchived"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Len(t, body.Data, 1)
+	require.Equal(t, "reviewer", body.Data[0].ID)
+	require.True(t, body.Data[0].IsArchived)
+}

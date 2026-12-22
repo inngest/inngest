@@ -1438,12 +1438,12 @@ func TestCommandListsFunctionsInEnvironment(t *testing.T) {
 	var out bytes.Buffer
 	cmd.Writer = &out
 
-	require.NoError(t, cmd.Run(t.Context(), []string{"api", "list-functions", "--api-host", srv.URL, "--env", "branch-a", "--metadata-type", "agent", "--limit", "50"}))
+	require.NoError(t, cmd.Run(t.Context(), []string{"api", "list-functions", "--api-host", srv.URL, "--env", "branch-a", "--metadata-type", "agent", "--archived", "--limit", "50"}))
 
 	require.Equal(t, http.MethodGet, method)
 	require.Equal(t, "/api/v2/functions", path)
 	require.Equal(t, "branch-a", env)
-	require.Equal(t, url.Values{"metadataType": {"agent"}, "limit": {"50"}}, query)
+	require.Equal(t, url.Values{"metadataType": {"agent"}, "archived": {"true"}, "limit": {"50"}}, query)
 	require.Contains(t, out.String(), `"metadata"`)
 
 	// the per-app command is unchanged

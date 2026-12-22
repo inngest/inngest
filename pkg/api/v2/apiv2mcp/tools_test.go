@@ -559,12 +559,14 @@ func TestListFunctionsTool(t *testing.T) {
 	properties := InputSchema(endpoint)["properties"].(map[string]any)
 	require.NotContains(t, properties, "appId")
 	require.Contains(t, properties["metadataType"].(map[string]any)["description"], "metadata.type equals this value")
+	require.Contains(t, properties["archived"].(map[string]any)["description"], "archived functions instead of active")
 
 	req, err := Request(t.Context(), endpoint, map[string]any{
-		"env": "branch-a", "metadataType": "agent", "limit": 50, "cursor": "11111111-1111-1111-1111-111111111111",
+		"env": "branch-a", "metadataType": "agent", "archived": true, "limit": 50, "cursor": "11111111-1111-1111-1111-111111111111",
 	}, Options{EnvHeader: "X-Inngest-Env"})
 	require.NoError(t, err)
 	require.Equal(t, http.MethodGet, req.Method)
+	require.Equal(t, "true", req.URL.Query().Get("archived"))
 	require.Equal(t, "/api/v2/functions", req.URL.Path)
 	require.Equal(t, "branch-a", req.Header.Get("X-Inngest-Env"))
 	require.Equal(t, "agent", req.URL.Query().Get("metadataType"))
