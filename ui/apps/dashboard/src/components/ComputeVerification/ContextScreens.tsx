@@ -27,9 +27,8 @@ export function IntroductionScreen({
     <Panel>
       <VerificationIcon kind="lock" large />
       <Heading title="Verify your account">
-        To help prevent abuse, we ask you to verify{' '}
-        <strong className="break-words">{companyName}</strong> once before using
-        Compute and Sandboxes. It takes about a minute.
+        Verify <strong className="break-words">{companyName}</strong> once to
+        use Compute and Sandboxes.
       </Heading>
       <ol className="flex flex-col gap-4">
         {[
