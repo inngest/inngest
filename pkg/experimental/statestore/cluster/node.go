@@ -29,6 +29,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblecompaction"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
@@ -343,6 +344,9 @@ type NodeConfig struct {
 	QueueUseMemColdIndex        bool
 	QueueColdIndexMemTableBytes int
 	QueuePebbleFS               vfs.FS
+	// queueColdLogFS overrides the per-partition coldlog FileStore factory for
+	// tests so injected faults and files persist across unmount/reopen/restart.
+	queueColdLogFS func(groupID uint32) (func(partition.PartitionID) (sys.FileStore, error), func(partition.PartitionID) error)
 	// QueueV2 enables the Queue v2 storage engine (QueueGroup, shared
 	// pebblepool-queue, node-wide ElasticArenaBudget, and shared coldlog
 	// ReadBufferPool). Default false preserves legacy QueueShard behavior.
@@ -851,6 +855,7 @@ type Node struct {
 	reconcileFailVer         uint64
 	reconcileNextRetryMono   time.Duration
 	reconcileBackoff         time.Duration
+	queueReopens             map[uint32]*queueReopen
 	reconcileWarn            *storemetrics.WarnLimiter
 	reportWarn               *storemetrics.WarnLimiter
 	registerWarn             *storemetrics.WarnLimiter
@@ -1095,6 +1100,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		runIndexBudget:       runIndexBudget,
 		replByteBudget:       replByteBudget,
 		replicas:             make(map[uint32]*mountedShard),
+		queueReopens:         make(map[uint32]*queueReopen),
 		nonRuntimeShards:     make(map[uint32]*mountedShard),
 		dirtyTrackingEnabled: true,
 		lastShardLeases:      make(map[uint32]cachedShardLease),
@@ -1458,6 +1464,7 @@ func (n *Node) diskProbeLoop(ctx context.Context) {
 			return
 		case <-tickCh:
 			n.refreshDiskSpace()
+			n.reopenFullDiskQueueGroups()
 			scheduleNext()
 		}
 	}
@@ -3450,21 +3457,35 @@ func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool
 		assignedSet[sr.ShardID] = sr
 	}
 
-	// Unmount replicas no longer assigned to this node.
+	// Unmount replicas no longer assigned to this node, or due for full-disk reopen.
 	unmountedAny := false
 	for shardID, ms := range existing {
 		if _, keep := assignedSet[shardID]; keep {
+			if n.closeForQueueReopen(ms) {
+				delete(existing, shardID)
+				unmountedAny = true
+			}
 			continue
 		}
 		n.unmountShard(ms, true)
 		unmountedAny = true
 	}
+	// Clear any full-disk reopen state for shards no longer assigned to this
+	// node (including shards already unmounted in failed/reopening states) so
+	// an immediate re-assignment before the next diskProbeLoop tick remounts cleanly.
+	n.mu.Lock()
+	for shardID := range n.queueReopens {
+		if _, keep := assignedSet[shardID]; !keep {
+			delete(n.queueReopens, shardID)
+		}
+	}
+	n.mu.Unlock()
 
 	// Collect newly assigned shards (assigned is already in deterministic
 	// ShardID order) and mount them concurrently with bounded parallelism.
 	var toMount []ShardRow
 	for _, sr := range assigned {
-		if existing[sr.ShardID] == nil {
+		if existing[sr.ShardID] == nil && n.takeQueueReopenMount(sr.ShardID) {
 			toMount = append(toMount, sr)
 		}
 	}
@@ -3498,6 +3519,7 @@ func (n *Node) reconcileTable(ctx context.Context, tbl *Table, allowCatchup bool
 				PkgName: storemetrics.PkgName,
 				Tags:    map[string]any{"shard_kind": shardKindNames[shardKindIndex(sr.Kind)]},
 			})
+			n.noteQueueReopenFailed(sr.ShardID, err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -4185,6 +4207,7 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 		Kind:             sr.Kind,
 		NodeID:           n.cfg.NodeID,
 		BootID:           n.cfg.BootID,
+		ClosedTerm:       n.queueReopenClosedTerm(sr.ShardID),
 		SelfAddr:         n.cfg.Addr,
 		Clock:            n.clock,
 		WALCoord:         coord,
@@ -4428,6 +4451,9 @@ func (n *Node) unmountShard(ms *mountedShard, forgetWAL bool) {
 	n.mu.Lock()
 	delete(n.replicas, ms.shardID)
 	delete(n.nonRuntimeShards, ms.shardID)
+	if forgetWAL {
+		delete(n.queueReopens, ms.shardID)
+	}
 	n.publishReplicasSnapshotLocked()
 	n.mu.Unlock()
 	n.runtimeDirty.Remove(ms.shardID)

@@ -21,7 +21,7 @@ CONSTANTS Nodes, RF, MaxTerm, MaxEpoch, MaxLSN, MaxBoot, LeaseTTL, MaxTime, MaxF
 VARIABLES
     epoch, term, minCommittedTerm, primary, primaryBoot, inSync, expanding,
     preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, transferCmds, now,
-    localBoot, nodeTerm, completedTerm, nodePrimary, appliedInSync, appliedExpanding,
+    localBoot, closedTerm, nodeTerm, completedTerm, nodePrimary, appliedInSync, appliedExpanding,
     durableLog, commitLSN, replCommit, serving, promoting, recovering,
     recoverAnchor, plannedTransfer, transferTarget, abortConfirmed,
     localLeaseExpiry, openNotBefore, acked,
@@ -38,8 +38,10 @@ Scheduled(name) ==
     /\ envIdx < Len(EnvSchedule)
     /\ EnvSchedule[envIdx + 1] = name
     /\ envIdx' = envIdx + 1
+    /\ UNCHANGED closedTerm
 
-Free == UNCHANGED envIdx
+\* the traces have no reopen, so closedTerm stays 0.
+Free == UNCHANGED <<envIdx, closedTerm>>
 
 HasLater(name) ==
     \E i \in (envIdx + 1)..Len(EnvSchedule) : EnvSchedule[i] = name
@@ -59,7 +61,7 @@ Tick ==
     /\ openNotBefore' = [n \in Nodes |-> 0]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
                    expanding, preBarrierInSync, waitLeaseBeforeOpen, nodeBoot,
-                   transferCmds, now, localBoot, nodeTerm, completedTerm, nodePrimary,
+                   transferCmds, now, localBoot, closedTerm, nodeTerm, completedTerm, nodePrimary,
                    appliedInSync, appliedExpanding, promoting, plannedTransfer,
                    transferTarget, abortConfirmed, acked, expandBoot, replCommit,
                    durableLog, commitLSN, recovering, recoverAnchor, partitioned,

@@ -876,12 +876,25 @@ func (c *NodeWALCoordinator) DiskFull() bool {
 }
 
 // DiskNearlyExhausted reports whether less than a tenth of the space that the
-// used-percentage limit keeps free is left.  a write that DiskFull does not
+// used-percentage limit keeps free is left. A write that DiskFull does not
 // block must stop here, else it can fill the disk and halt the WAL.
 func (c *NodeWALCoordinator) DiskNearlyExhausted() bool {
+	return c.diskFreeBelow(1)
+}
+
+// DiskBelowReopenReserve reports whether less than half of the space that the
+// used-percentage limit keeps free is left. A queue group that a full disk
+// stopped writes when it opens, so it needs more headroom than drain ops do.
+func (c *NodeWALCoordinator) DiskBelowReopenReserve() bool {
+	return c.diskFreeBelow(5)
+}
+
+// diskFreeBelow compares the most-constrained volume's free space against
+// tenths/10 of the reserve space configured by rejectUsedPct.
+func (c *NodeWALCoordinator) diskFreeBelow(tenths int) bool {
 	rejectPct, _ := normalizeDiskUsedPct(int(c.rejectUsedPct.Load()), int(c.recoverUsedPct.Load()))
 	ds := c.loadDiskState()
-	return ds.totalBytes > 0 && !mul64GE(ds.freeBytes, 1000, ds.totalBytes, uint64(100-rejectPct))
+	return ds.totalBytes > 0 && !mul64GE(ds.freeBytes, 1000, ds.totalBytes, uint64((100-rejectPct)*tenths))
 }
 
 // MaxWALPendingBytes returns the configured WAL pending-bytes admission cap

@@ -54,6 +54,13 @@
  *     StateStoreProtocol_BugDiskLossNoTargetCheck.cfg each turn one check off
  *     and must fail.  StateStoreProtocol_DiskLossNoPromoteCheck.cfg turns the
  *     promotion check off and passes.
+ *   - StateStoreProtocol_Reopen.cfg checks a replica that a full disk stopped
+ *     and that the same process opens again, with elections, transfers,
+ *     crashes, partitions, and truncates.
+ *     StateStoreProtocol_ReopenLiveness.cfg checks that the shard serves again.
+ *     StateStoreProtocol_BugReopenSameTerm.cfg lets the replica promote again at
+ *     its old term (bypassing ClosedAt) and must fail on
+ *     TransferCmdProposerFenced / AtMostOneServingPrimary.
  *   - StateStoreProtocol_Liveness.cfg checks liveness under finite faults.
  *   - StateStoreProtocol_Conformance.cfg is for everystate conform with
  *     StateStoreProtocolTrace.tla on traces of the real cluster.
@@ -101,6 +108,9 @@ VARIABLES
 
     \* local state of each node.
     localBoot,        \* boot generation of the running process
+    \* the highest term that the running process closed the shard at before it
+    \* opened the shard again (Replica.closedAtTerm).  0 when it did not.
+    closedTerm,
     nodeTerm,         \* term of the last table the node applied
     completedTerm,    \* last term for which the node completed primary promotion (0 if deposed/crashed)
     nodePrimary,      \* the node itself while it runs a replicator, else "none"
@@ -151,9 +161,11 @@ replVars == <<completedTerm, nodePrimary, appliedInSync, appliedExpanding, servi
 
 reportVars == <<reportedTerm, reportedLSN, reportedBoot>>
 
-vars == <<tableVars, now, localBoot, nodeTerm, replVars, durableLog,
-          commitLSN, recovering, recoverAnchor, partitioned, reportVars,
-          committed, faultBudget, needsCatchup>>
+protocolVars == <<tableVars, now, localBoot, nodeTerm, replVars, durableLog,
+                  commitLSN, recovering, recoverAnchor, partitioned, reportVars,
+                  committed, faultBudget, needsCatchup>>
+
+vars == <<protocolVars, closedTerm>>
 
 NodeSymmetry == Permutations(Nodes)
 
@@ -302,6 +314,13 @@ TransferCmdApplies(m) ==
 
 On(area) == area \in Areas
 
+\* n opened the shard again after it closed it at this term or later, so it
+\* does not promote or renew its lease until a new term is elected.
+ClosedAt(n) ==
+    /\ Fix("NoReopenTermGate")
+    /\ closedTerm[n] > 0
+    /\ term <= closedTerm[n]
+
 -----------------------------------------------------------------------------
 \* initial states
 
@@ -322,6 +341,7 @@ InitWithPrimary(p0) ==
     /\ transferCmds = {}
     /\ now = 0
     /\ localBoot = [n \in Nodes |-> 1]
+    /\ closedTerm = [n \in Nodes |-> 0]
     /\ nodeTerm = [n \in Nodes |-> 1]
     /\ completedTerm = [n \in Nodes |-> IF n = p0 THEN 1 ELSE 0]
     /\ nodePrimary = [n \in Nodes |-> IF n = p0 THEN p0 ELSE "none"]
@@ -370,6 +390,7 @@ LivenessInit ==
     /\ transferCmds = {}
     /\ now = 0
     /\ localBoot = [n \in Nodes |-> 1]
+    /\ closedTerm = [n \in Nodes |-> 0]
     /\ nodeTerm = [n \in Nodes |-> 1]
     /\ completedTerm = [n \in Nodes |-> 0]
     /\ nodePrimary = [n \in Nodes |-> IF n = p0 THEN p0 ELSE "none"]
@@ -444,9 +465,10 @@ StartPromotionLocal(n, leaseExpiry) ==
 
 \* the term that n takes from a table that does not make it the primary.  a
 \* rebooted node that the table still lists as primary keeps its term until
-\* a new term is elected (Replica.applyTableLocked).
+\* a new term is elected (Replica.applyTableLocked).  a node that opened the
+\* shard again does the same.
 DeposedTerm(n) ==
-    IF n = primary /\ localBoot[n] # primaryBoot THEN nodeTerm[n] ELSE term
+    IF n = primary /\ (localBoot[n] # primaryBoot \/ ClosedAt(n)) THEN nodeTerm[n] ELSE term
 
 \* local state of n when the table says n is not the primary.  n closes,
 \* revokes its lease and stops its replicator.  its WAL stays as it is.
@@ -488,7 +510,7 @@ DeposeNeeded(n) ==
 \* does not start a promotion.
 DeliverTable(n) ==
     /\ ~partitioned[n]
-    /\ LET isAuthPrimary == n = primary /\ localBoot[n] = primaryBoot
+    /\ LET isAuthPrimary == n = primary /\ localBoot[n] = primaryBoot /\ ~ClosedAt(n)
            fencedTransfer == isAuthPrimary /\ plannedTransfer[n] /\ nodeTerm[n] = term
            effectivePrimary == isAuthPrimary /\ ~fencedTransfer /\ ~recovering[n]
            startsPromotion == effectivePrimary /\ (nodeTerm[n] < term \/ nodePrimary[n] # n)
@@ -520,7 +542,7 @@ DeliverTable(n) ==
 SendReport(n) ==
     /\ ~partitioned[n]
     /\ localBoot[n] = nodeBoot[n]
-    /\ LET isAuthPrimary == IsPrimaryBootCurrent(n)
+    /\ LET isAuthPrimary == IsPrimaryBootCurrent(n) /\ ~ClosedAt(n)
            fencedTransfer == isAuthPrimary /\ plannedTransfer[n] /\ nodeTerm[n] = term
            effectivePrimary == isAuthPrimary /\ ~fencedTransfer /\ ~recovering[n]
            startsPromotion == effectivePrimary /\ (nodeTerm[n] < term \/ nodePrimary[n] # n)
@@ -836,14 +858,9 @@ FinishRecover(f) ==
 -----------------------------------------------------------------------------
 \* faults
 
-\* local state of the next process of n.  it has applied no table, so its
-\* term is 0.  the table and the reports do not change until RegisterNode.
-\* the replicator of every other node keeps the ack of the earlier process
-\* until HeartbeatAck.
-RestartLocal(n, log) ==
-    /\ localBoot[n] < MaxBoot
-    /\ localBoot[n] = nodeBoot[n]
-    /\ localBoot' = [localBoot EXCEPT ![n] = @ + 1]
+\* local state of n after it opens the shard.  it has applied no table, so its
+\* term is 0.
+OpenLocal(n, log) ==
     /\ needsCatchup' = [needsCatchup EXCEPT ![n] = RestartNeedsCatchup(log)]
     /\ nodeTerm' = [nodeTerm EXCEPT ![n] = 0]
     /\ completedTerm' = [completedTerm EXCEPT ![n] = 0]
@@ -865,6 +882,25 @@ RestartLocal(n, log) ==
     /\ replCommit' = [replCommit EXCEPT ![n] = 0]
     /\ transferTargetBoot' = [transferTargetBoot EXCEPT ![n] = 0]
     /\ UNCHANGED <<tableVars, now, partitioned, reportVars, committed>>
+
+\* local state of the next process of n.  the table and the reports do not
+\* change until RegisterNode.  the replicator of every other node keeps the ack
+\* of the earlier process until HeartbeatAck.
+RestartLocal(n, log) ==
+    /\ localBoot[n] < MaxBoot
+    /\ localBoot[n] = nodeBoot[n]
+    /\ localBoot' = [localBoot EXCEPT ![n] = @ + 1]
+    /\ OpenLocal(n, log)
+
+\* a full disk stopped the shard on n, and the same process opens it again
+\* after space returns (Node.closeForQueueReopen).  the WAL stays, and the
+\* engine starts at the persisted commit point.  the boot does not change, so
+\* the table and the other nodes see no restart.
+ReopenStep(n) ==
+    /\ OpenLocal(n, durableLog[n])
+    /\ closedTerm' = [closedTerm EXCEPT ![n] = Max2(@, nodeTerm[n])]
+    /\ \E c \in 0..commitLSN[n] : commitLSN' = [commitLSN EXCEPT ![n] = c]
+    /\ UNCHANGED <<durableLog, localBoot>>
 
 \* the process of n stops and starts again on the same disk.  the WAL stays.
 \* the new engine starts at the persisted commit point, which can be lower
@@ -1397,7 +1433,7 @@ BeginExpand(p, f) == BeginExpandStep(p, f) /\ UNCHANGED faultBudget
 \* each area of Areas turns on the actions that start it.  the steps that
 \* only continue an area, such as FenceTransfer or ExecRecoverTruncate, need
 \* no switch.
-Next ==
+ProtocolNext ==
     \/ Tick
     \/ On("crash") /\ \E n \in Nodes : Crash(n)
     \/ On("crash") /\ \E n \in Nodes : RegisterNode(n)
@@ -1435,6 +1471,14 @@ Next ==
     \/ \E from \in Nodes : ConfirmTransferAbort(from)
     \/ \E from \in Nodes : AbortTransfer(from)
 
+\* closedTerm is in memory, so a new process starts at 0.
+KeepClosedTerm ==
+    closedTerm' = [n \in Nodes |-> IF localBoot'[n] = localBoot[n] THEN closedTerm[n] ELSE 0]
+
+Next ==
+    \/ ProtocolNext /\ KeepClosedTerm
+    \/ On("reopen") /\ \E n \in Nodes : ReopenStep(n) /\ UNCHANGED faultBudget
+
 Spec == Init /\ [][Next]_vars
 
 \* each table change and crash spends from a budget of MaxEpoch - 1, and each
@@ -1445,9 +1489,10 @@ Spec == Init /\ [][Next]_vars
 StateConstraint ==
     /\ epoch <= MaxEpoch
     /\ Cardinality({n \in Nodes : partitioned[n]}) <= 1
+    /\ Cardinality({n \in Nodes : closedTerm[n] > 0}) <= 1
     /\ Cardinality({n \in Nodes : localBoot[n] > 1}) <= 1
-    /\ (epoch - 1) + Cardinality({n \in Nodes : localBoot[n] > 1}) <= MaxEpoch - 1
-    /\ (epoch - 1) + Cardinality({n \in Nodes : localBoot[n] > 1})
+    /\ (epoch - 1) + Cardinality({n \in Nodes : localBoot[n] > 1 \/ closedTerm[n] > 0}) <= MaxEpoch - 1
+    /\ (epoch - 1) + Cardinality({n \in Nodes : localBoot[n] > 1 \/ closedTerm[n] > 0})
        + Cardinality({r \in UNION {LogRecSet(durableLog[n]) : n \in Nodes} : ~r.isBarrier}) <= MaxEpoch
 
 -----------------------------------------------------------------------------
@@ -1482,9 +1527,10 @@ WaitLeaseTick ==
     /\ \E n \in Nodes : promoting[n] /\ now < openNotBefore[n]
     /\ Tick
 
-\* the controller deposes a primary only when it is partitioned or rebooted.
+\* the controller deposes a primary only when it is partitioned, rebooted, or
+\* closed after a reopen.
 LivenessElectPrimary(c, newISR) ==
-    /\ partitioned[primary] \/ nodeBoot[primary] # primaryBoot
+    /\ partitioned[primary] \/ nodeBoot[primary] # primaryBoot \/ ClosedAt(primary)
     /\ ElectPrimary(c, newISR)
 
 LivenessShrinkDeadPeer(p, f) ==
@@ -1538,7 +1584,7 @@ LivenessExpandInSync(p, f) ==
     /\ CommitExpandInSync(p, f)
 
 \* Areas turns the faults and the planned operations on, as in Next.
-LivenessNext ==
+LivenessProtocolNext ==
     \/ On("partition") /\ \E n \in Nodes : CausePartition(n)
     \/ On("crash") /\ \E n \in Nodes : BudgetedCrash(n)
     \/ On("diskloss") /\ \E n \in Nodes : BudgetedDiskLoss(n)
@@ -1579,41 +1625,46 @@ LivenessNext ==
     \/ \E p, f \in Nodes : LivenessRegisterRejoin(p, f)
     \/ \E p, f \in Nodes : LivenessBeginRejoin(p, f)
 
+LivenessNext ==
+    \/ LivenessProtocolNext /\ KeepClosedTerm
+    \/ On("reopen") /\ \E n \in Nodes : Spend(ReopenStep(n))
+
+\* no step of the protocol changes only closedTerm, so protocolVars is enough.
 LivenessFairness ==
-    /\ \A n \in Nodes : WF_vars(HealPartition(n))
-    /\ \A n \in Nodes : WF_vars(RegisterNode(n))
-    /\ \A n \in Nodes : WF_vars(DeliverTable(n))
-    /\ \A n \in Nodes : WF_vars(SendReport(n))
-    /\ WF_vars(\E c \in Nodes, newISR \in SUBSET Nodes : LivenessElectPrimary(c, newISR))
-    /\ \A from \in Nodes : WF_vars(FenceTransfer(from))
-    /\ \A from \in Nodes : WF_vars(ProposeTransfer(from))
-    /\ WF_vars(\E from, to \in Nodes : CommitTransferPrimary(from, to))
-    /\ \A from \in Nodes : WF_vars(ConfirmTransferAbort(from))
-    /\ \A from \in Nodes : WF_vars(AbortTransfer(from))
-    /\ \A p, f \in Nodes : WF_vars(LivenessExpandInSync(p, f))
-    /\ \A p, f \in Nodes : WF_vars(LivenessAbortDeadExpand(p, f))
-    /\ \A p \in Nodes : WF_vars(PromoteAppendBarrier(p))
-    /\ \A p, f \in Nodes : WF_vars(TruncateUnapplied(p, f))
-    /\ \A p, f \in Nodes : WF_vars(EnterRecovering(p, f))
+    /\ \A n \in Nodes : WF_protocolVars(HealPartition(n))
+    /\ \A n \in Nodes : WF_protocolVars(RegisterNode(n))
+    /\ \A n \in Nodes : WF_protocolVars(DeliverTable(n))
+    /\ \A n \in Nodes : WF_protocolVars(SendReport(n))
+    /\ WF_protocolVars(\E c \in Nodes, newISR \in SUBSET Nodes : LivenessElectPrimary(c, newISR))
+    /\ \A from \in Nodes : WF_protocolVars(FenceTransfer(from))
+    /\ \A from \in Nodes : WF_protocolVars(ProposeTransfer(from))
+    /\ WF_protocolVars(\E from, to \in Nodes : CommitTransferPrimary(from, to))
+    /\ \A from \in Nodes : WF_protocolVars(ConfirmTransferAbort(from))
+    /\ \A from \in Nodes : WF_protocolVars(AbortTransfer(from))
+    /\ \A p, f \in Nodes : WF_protocolVars(LivenessExpandInSync(p, f))
+    /\ \A p, f \in Nodes : WF_protocolVars(LivenessAbortDeadExpand(p, f))
+    /\ \A p \in Nodes : WF_protocolVars(PromoteAppendBarrier(p))
+    /\ \A p, f \in Nodes : WF_protocolVars(TruncateUnapplied(p, f))
+    /\ \A p, f \in Nodes : WF_protocolVars(EnterRecovering(p, f))
     \* FinishRecover can end the task before the truncate, so the truncate is
     \* enabled only now and then.  strong fairness says the task does not end
     \* that way forever.
-    /\ \A f \in Nodes : SF_vars(ExecRecoverTruncate(f))
-    /\ \A f \in Nodes : WF_vars(FinishRecover(f))
-    /\ \A p, f \in Nodes : WF_vars(ReplicateRecord(p, f))
-    /\ \A p, f \in Nodes : WF_vars(AdvanceFollowerCommit(p, f))
-    /\ \A p \in Nodes : WF_vars(\E idx \in 1..Len(durableLog[p]) : CommitTo(p, idx))
-    /\ \A p, f \in Nodes : WF_vars(LivenessShrinkDeadPeer(p, f))
-    /\ \A p \in Nodes : WF_vars(ConfirmTermBarrier(p))
-    /\ \A p \in Nodes : WF_vars(CompletePromotion(p))
-    /\ WF_vars(WaitLeaseTick)
-    /\ \A p, f \in Nodes : WF_vars(HeartbeatAck(p, f))
-    /\ \A p \in Nodes : WF_vars(PromoteRefused(p))
-    /\ \A from \in Nodes : WF_vars(LivenessAbortBlockedTransfer(from))
-    /\ \A p, f \in Nodes : WF_vars(LivenessShrinkLatchedPeer(p, f))
-    /\ \A p, f \in Nodes : WF_vars(LivenessCatchup(p, f))
-    /\ \A p, f \in Nodes : WF_vars(LivenessRegisterRejoin(p, f))
-    /\ \A p, f \in Nodes : WF_vars(LivenessBeginRejoin(p, f))
+    /\ \A f \in Nodes : SF_protocolVars(ExecRecoverTruncate(f))
+    /\ \A f \in Nodes : WF_protocolVars(FinishRecover(f))
+    /\ \A p, f \in Nodes : WF_protocolVars(ReplicateRecord(p, f))
+    /\ \A p, f \in Nodes : WF_protocolVars(AdvanceFollowerCommit(p, f))
+    /\ \A p \in Nodes : WF_protocolVars(\E idx \in 1..Len(durableLog[p]) : CommitTo(p, idx))
+    /\ \A p, f \in Nodes : WF_protocolVars(LivenessShrinkDeadPeer(p, f))
+    /\ \A p \in Nodes : WF_protocolVars(ConfirmTermBarrier(p))
+    /\ \A p \in Nodes : WF_protocolVars(CompletePromotion(p))
+    /\ WF_protocolVars(WaitLeaseTick)
+    /\ \A p, f \in Nodes : WF_protocolVars(HeartbeatAck(p, f))
+    /\ \A p \in Nodes : WF_protocolVars(PromoteRefused(p))
+    /\ \A from \in Nodes : WF_protocolVars(LivenessAbortBlockedTransfer(from))
+    /\ \A p, f \in Nodes : WF_protocolVars(LivenessShrinkLatchedPeer(p, f))
+    /\ \A p, f \in Nodes : WF_protocolVars(LivenessCatchup(p, f))
+    /\ \A p, f \in Nodes : WF_protocolVars(LivenessRegisterRejoin(p, f))
+    /\ \A p, f \in Nodes : WF_protocolVars(LivenessBeginRejoin(p, f))
 
 LivenessSpec == LivenessInit /\ [][LivenessNext]_vars /\ LivenessFairness
 

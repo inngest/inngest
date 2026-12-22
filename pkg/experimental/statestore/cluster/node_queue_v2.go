@@ -636,7 +636,9 @@ func (n *Node) mountQueueGroup(sr ShardRow, coldFS sys.FileStore, ms *mountedSha
 		coldLogFSFactory func(partition.PartitionID) (sys.FileStore, error)
 		coldLogRemoveFS  func(partition.PartitionID) error
 	)
-	if !n.cfg.QueueUseMemCold && n.cfg.DataDir != "" {
+	if n.cfg.queueColdLogFS != nil {
+		coldLogFSFactory, coldLogRemoveFS = n.cfg.queueColdLogFS(sr.ShardID)
+	} else if !n.cfg.QueueUseMemCold && n.cfg.DataDir != "" {
 		coldLogDir = filepath.Join(n.cfg.DataDir, fmt.Sprintf("queue_group_%d", sr.ShardID), "coldlog")
 		if err := os.MkdirAll(coldLogDir, 0o755); err != nil {
 			return fmt.Errorf("cluster: mkdir queue group coldlog dir for shard %d: %w", sr.ShardID, err)

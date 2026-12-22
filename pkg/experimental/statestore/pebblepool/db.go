@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1515,6 +1516,42 @@ func (d *DB) BackgroundError() error {
 		return p.err
 	}
 	return nil
+}
+
+// FlushRetrying reports whether Pebble has an active flush error with an
+// immutable memtable still queued for internal flush retry (MemTable.Count > 1),
+// matching wouldWriteStall()'s flush-retry predicate so stale compaction errors
+// or cleared-memtable flushes do not wedge callers waiting for flush retries.
+func (d *DB) FlushRetrying() bool {
+	if d == nil || d.lastFlushErr.Load() == nil {
+		return false
+	}
+	if err := d.acquireOp(); err != nil {
+		return false
+	}
+	defer d.releaseOp()
+	return d.pebble != nil && d.lastFlushErr.Load() != nil && d.pebble.Metrics().MemTable.Count > 1
+}
+
+// ManifestError inspects all three Pebble background error slots (compaction,
+// flush, and generic background errors) and returns the first active error
+// referencing a MANIFEST file, or nil if none is present.
+func (d *DB) ManifestError() error {
+	if d == nil {
+		return nil
+	}
+	for _, slot := range []*atomic.Pointer[bgError]{&d.lastCompactionErr, &d.lastFlushErr, &d.lastOtherBgErr} {
+		if p := slot.Load(); p != nil && p.err != nil && strings.Contains(p.err.Error(), "MANIFEST") {
+			return p.err
+		}
+	}
+	return nil
+}
+
+// HasManifestError reports whether any active Pebble background error slot
+// references a MANIFEST file.
+func (d *DB) HasManifestError() bool {
+	return d.ManifestError() != nil
 }
 
 // flushHealthErr returns any active flush or generic background error without

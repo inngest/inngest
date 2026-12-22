@@ -924,6 +924,10 @@ func IncrStatestoreShardMountErrorsCounter(ctx context.Context, n int64, opts Co
 	statestoreCounter(ctx, n, "shard_mount_errors_total", "Errors encountered while mounting shard replicas, tagged by shard_kind", "", opts)
 }
 
+func IncrStatestoreQueueGroupReopensCounter(ctx context.Context, n int64, opts CounterOpt) {
+	statestoreCounter(ctx, n, "queue_group_reopens_total", "Queue groups stopped by full disk, tagged by state (waiting, reopening, failed, reopened, wal_enospc, manifest_enospc)", "", opts)
+}
+
 func IncrStatestoreLeaseRenewalErrorsCounter(ctx context.Context, n int64, opts CounterOpt) {
 	statestoreCounter(ctx, n, "lease_renewal_errors_total", "Primary lease renewal errors encountered, tagged by reason", "", opts)
 }

@@ -152,9 +152,9 @@ func (f *crashableNodePebbleFS) List(dir string) ([]string, error) { return f.in
 func (f *crashableNodePebbleFS) Stat(name string) (vfs.FileInfo, error) {
 	return f.inner.Stat(name)
 }
-func (f *crashableNodePebbleFS) PathBase(path string) string        { return f.inner.PathBase(path) }
-func (f *crashableNodePebbleFS) PathJoin(elem ...string) string     { return f.inner.PathJoin(elem...) }
-func (f *crashableNodePebbleFS) PathDir(path string) string         { return f.inner.PathDir(path) }
+func (f *crashableNodePebbleFS) PathBase(path string) string    { return f.inner.PathBase(path) }
+func (f *crashableNodePebbleFS) PathJoin(elem ...string) string { return f.inner.PathJoin(elem...) }
+func (f *crashableNodePebbleFS) PathDir(path string) string     { return f.inner.PathDir(path) }
 func (f *crashableNodePebbleFS) GetDiskUsage(path string) (vfs.DiskUsage, error) {
 	return f.inner.GetDiskUsage(path)
 }
@@ -301,16 +301,17 @@ type qv2CrashCluster struct {
 
 func newQV2CrashCluster(t *testing.T, clk *offsetWallClock, mutateNodeCfg func(nodeID string, cfg *NodeConfig)) *qv2CrashCluster {
 	t.Helper()
+	return newQV2CrashClusterSized(t, clk, 3, 1, mutateNodeCfg)
+}
+
+func newQV2CrashClusterSized(t *testing.T, clk *offsetWallClock, numNodes, numQueueShards int, mutateNodeCfg func(nodeID string, cfg *NodeConfig)) *qv2CrashCluster {
+	t.Helper()
 	if clk == nil {
 		clk = newOffsetWallClock()
 	}
 
-	const (
-		numNodes       = 3
-		numQueueShards = 1
-		queuePartCount = 1
-		rf             = 3
-	)
+	queuePartCount := numQueueShards
+	rf := numNodes
 	leaseTTL := 800 * time.Millisecond
 	maxDrift := 50 * time.Millisecond
 	reportInterval := 60 * time.Millisecond

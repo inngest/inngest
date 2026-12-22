@@ -174,6 +174,10 @@ type ReplicaConfig struct {
 	Transport        RPCTransport
 	ResolveAddr      func(nodeID string) string
 	WakeReport       func()
+	// ClosedTerm is the highest term at which this process closed the shard
+	// before reopening it in-process. The replica refuses primary promotion
+	// and lease renewal at or below ClosedTerm until a new term is elected.
+	ClosedTerm uint64
 	// OnPrimaryOpen is invoked (non-blockingly on the replica control actor)
 	// whenever the replica transitions into an open primary state with a valid
 	// lease (on promotion or lease renewal), so node-level dirty sets never
@@ -1366,7 +1370,7 @@ func (r *Replica) canClearEmptyDiskCatchupForPromotion(shard ShardRow) bool {
 // so re-applying the current routing table can retry a transiently failed
 // promotion (such as a bounded promotion drain timeout).
 func (r *Replica) NeedsPromotionRetry(shard ShardRow) bool {
-	if r.walHalted() || r.storeUnhealthy() != nil {
+	if r.walHalted() || r.storeUnhealthy() != nil || r.closedAtTerm(shard.Term) {
 		return false
 	}
 	if (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) {
@@ -1387,6 +1391,12 @@ func (r *Replica) NeedsPromotionRetry(shard ShardRow) bool {
 		!ps.plannedTransfer &&
 		!ps.catchupStarting &&
 		ps.term <= shard.Term
+}
+
+// closedAtTerm reports whether this process closed the shard at term or later
+// and reopened it in the same process incarnation.
+func (r *Replica) closedAtTerm(term uint64) bool {
+	return r.cfg.ClosedTerm > 0 && term <= r.cfg.ClosedTerm
 }
 
 // storeUnhealthy returns the backing store's latched health error when the
@@ -1493,7 +1503,7 @@ func (r *Replica) handleReportAck(ev evReportAck) {
 		r.lease.Revoke()
 		return
 	}
-	if ev.leaseTTL <= 0 || r.plannedTransfer {
+	if ev.leaseTTL <= 0 || r.plannedTransfer || r.closedAtTerm(ev.term) {
 		return
 	}
 	if ev.term != r.term {
@@ -1621,10 +1631,12 @@ func (r *Replica) handleRevokeIfDeposed(ev evRevokeIfDeposed) {
 	}
 	sr, ok := ev.tbl.Shard(r.shardID)
 	bootMismatch := sr.PrimaryBootID != "" && r.cfg.BootID != "" && sr.PrimaryBootID != r.cfg.BootID
+	closedReopen := r.closedAtTerm(sr.Term)
 	deposed := !ok ||
 		sr.Primary != r.nodeID ||
 		sr.Term > r.term ||
-		bootMismatch
+		bootMismatch ||
+		closedReopen
 	if !deposed {
 		ev.doneCh <- revokeDeposedReply{}
 		return
@@ -1638,7 +1650,7 @@ func (r *Replica) handleRevokeIfDeposed(ev evRevokeIfDeposed) {
 	// floor of every follower to the report time, and a follower that the
 	// next table elects can not take a lease at that time.
 	heldPrimaryRole := r.mode == ModePrimary || r.promoting || r.plannedTransfer
-	if heldPrimaryRole && (!ok || sr.Primary != r.nodeID || bootMismatch) {
+	if heldPrimaryRole && (!ok || sr.Primary != r.nodeID || bootMismatch || closedReopen) {
 		r.minLeaseReqStartMono = r.cfg.Clock.MonoNow()
 		r.leaseFloorSet = true
 	}
@@ -1649,9 +1661,9 @@ func (r *Replica) handleRevokeIfDeposed(ev evRevokeIfDeposed) {
 		drop := ev.tbl.Version > r.pendingApplyTable.Version
 		if ev.tbl.Version == 0 {
 			psr, hasPending := r.pendingApplyTable.Shard(r.shardID)
-			drop = !hasPending || !ok || sr.Term > psr.Term || sr.Primary != r.nodeID || bootMismatch
+			drop = !hasPending || !ok || sr.Term > psr.Term || sr.Primary != r.nodeID || bootMismatch || closedReopen
 		}
-		if drop && ev.tbl.Version > 0 && ok && sr.Primary == r.nodeID && !bootMismatch {
+		if drop && ev.tbl.Version > 0 && ok && sr.Primary == r.nodeID && !bootMismatch && !closedReopen {
 			// a newer table that still elects this node replaces it.
 			r.queuePendingApplyTableLocked(r.pendingApplyCtx, ev.tbl, nil)
 		} else if drop {
@@ -1941,9 +1953,11 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 
 	// Case 1: This node is the shard Primary in tbl.
 	if shard.Primary == r.nodeID {
-		if prevMode != ModePrimary && shard.PrimaryBootID != "" && r.cfg.BootID != "" && shard.PrimaryBootID != r.cfg.BootID {
+		bootMismatch := shard.PrimaryBootID != "" && r.cfg.BootID != "" && shard.PrimaryBootID != r.cfg.BootID
+		if prevMode != ModePrimary && (bootMismatch || r.closedAtTerm(shard.Term)) {
 			// Node rebooted with a new BootID while still listed as primary from
-			// a previous boot; stay closed and fenced until a new term is elected.
+			// a previous boot, or reopened the shard in the same boot; stay
+			// closed and fenced until a new term is elected.
 			r.table = tbl
 			r.epoch = shard.Epoch
 			r.primaryNode = shard.Primary
@@ -3780,7 +3794,7 @@ func (r *Replica) isTransferAbortDeposed(tbl *Table, curTerm uint64) (ShardRow, 
 	if !ok || sr.Primary != r.nodeID || sr.Term != curTerm {
 		return ShardRow{}, true
 	}
-	if sr.PrimaryBootID != "" && r.cfg.BootID != "" && sr.PrimaryBootID != r.cfg.BootID {
+	if (sr.PrimaryBootID != "" && r.cfg.BootID != "" && sr.PrimaryBootID != r.cfg.BootID) || r.closedAtTerm(sr.Term) {
 		return ShardRow{}, true
 	}
 	if len(tbl.Nodes) > 0 {
