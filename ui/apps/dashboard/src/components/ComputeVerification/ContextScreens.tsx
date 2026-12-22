@@ -53,12 +53,15 @@ export function IntroductionScreen({
           </li>
         ))}
       </ol>
-      <p className="text-basis text-sm">
-        <strong className="mb-1 block font-medium">
-          This is a verification check only.
-        </strong>
-        You won’t be charged for verification or while on the Free plan.
-      </p>
+      <div className="border-subtle flex items-start justify-between gap-4 border-t pt-5">
+        <p className="text-subtle text-sm">
+          <strong className="text-basis mb-1 block font-medium">
+            This is a verification check only.
+          </strong>
+          You won’t be charged for verification or while on the Free plan.
+        </p>
+        <span className="text-success shrink-0 text-xl font-medium">$0.00</span>
+      </div>
       <ActionButton label="Start verification" onClick={onStart} />
       <NonUSNote onRequestAccess={onRequestAccess} />
     </Panel>
