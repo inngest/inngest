@@ -761,9 +761,12 @@ func TestSupervisorLockFDCloseOnExecAllowsReapAfterSIGKILL(t *testing.T) {
 	pidPath := filepath.Join(dataDir, "clickhouse.pid")
 
 	fakeBin := filepath.Join(t.TempDir(), "fake-clickhouse")
-	// Ignore SIGTERM briefly or stay alive until explicitly reaped so we verify
-	// that SIGKILLing the supervisor releases .lock even while the child lives.
+	// Ignore SIGTERM before publishing the pidfile so Linux Pdeathsig=SIGTERM
+	// cannot kill the child when the supervisor is SIGKILL'd; this proves that
+	// .lock is released while the orphaned child is still live and that
+	// reapStalePIDFile escalates to SIGKILL and kills its process group.
 	script := "#!/bin/sh\n" +
+		"trap '' TERM\n" +
 		"for arg in \"$@\"; do\n" +
 		"  case \"$arg\" in\n" +
 		"    --pidfile=*) echo \"$$\" > \"${arg#--pidfile=}\" ;;\n" +
@@ -833,7 +836,7 @@ func TestSupervisorLockFDCloseOnExecAllowsReapAfterSIGKILL(t *testing.T) {
 
 	// Hard-kill the supervisor (simulating OOM kill). Because LockFD is marked
 	// close-on-exec, the child never inherited .lock, so .lock must be released
-	// immediately and the next startup can acquire it and reap the child.
+	// immediately even while the orphaned child remains alive.
 	if err := supCmd.Process.Kill(); err != nil {
 		t.Fatalf("killing supervisor: %v", err)
 	}
@@ -845,9 +848,55 @@ func TestSupervisorLockFDCloseOnExecAllowsReapAfterSIGKILL(t *testing.T) {
 	}
 	defer releaseDataDirLock(newLock)
 
-	reapStalePIDFile(pidPath, cfgPath)
-	if err := syscall.Kill(childPID, 0); err == nil {
+	if !isPIDAlive(childPID) {
+		t.Fatalf("expected orphaned child pid %d to still be alive after supervisor SIGKILL (trap '' TERM)", childPID)
+	}
+	if got := checkManagedClickHousePID(childPID, cfgPath, pidPath); got != pidMatchManaged {
+		t.Fatalf("expected orphaned child pid %d to match managed paths, got %v", childPID, got)
+	}
+
+	if !reapStalePIDFile(pidPath, cfgPath) {
+		t.Fatalf("expected reapStalePIDFile to confirm termination of orphaned child pid %d", childPID)
+	}
+	reapDeadline := time.Now().Add(1 * time.Second)
+	for isPIDAlive(childPID) && time.Now().Before(reapDeadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if isPIDAlive(childPID) {
 		t.Fatalf("expected orphaned child pid %d to be reaped after supervisor SIGKILL", childPID)
+	}
+}
+
+func TestSweepStaleEphemeralDirsPreservesDirOnUnreadablePIDFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses 0000 file mode")
+	}
+	tmpRoot := t.TempDir()
+	staleDir := filepath.Join(tmpRoot, "inngest-clickhouse-unreadable-pid")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := writeManagedDirMarker(staleDir); err != nil {
+		t.Fatalf("writeManagedDirMarker: %v", err)
+	}
+	pidPath := filepath.Join(staleDir, "clickhouse.pid")
+	if err := os.WriteFile(pidPath, []byte("99999\n"), 0o000); err != nil {
+		t.Fatalf("WriteFile pid: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(pidPath, 0o600) })
+
+	old := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(staleDir, old, old); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	sweepStaleEphemeralDirsIn(tmpRoot, 2*time.Minute)
+
+	if _, err := os.Stat(staleDir); err != nil {
+		t.Fatalf("expected sweeper to preserve dir when pidfile cannot be read/verified, stat err=%v", err)
+	}
+	if _, err := os.Stat(pidPath); err != nil {
+		t.Fatalf("expected sweeper to preserve unreadable pidfile, stat err=%v", err)
 	}
 }
 

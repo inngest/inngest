@@ -416,15 +416,170 @@ func TestSubprocessIgnoresPlantedConfigDAndUsersD(t *testing.T) {
 	}
 	defer func() { _ = h.Close(ctx) }()
 
-	// Verify the planted attacker user was NOT loaded.
-	var attackerCount uint64
-	if err := h.Read.QueryRow(ctx, "SELECT count() FROM system.users WHERE name = 'attacker'").Scan(&attackerCount); err == nil && attackerCount > 0 {
-		t.Fatalf("planted users.d user 'attacker' was loaded into ClickHouse")
+	// Verify the planted attacker user was NOT loaded by attempting to
+	// authenticate as 'attacker' with an empty password (which succeeds if
+	// planted users.d was merged).
+	attackerConn, err := clickhouse.Open(&clickhouse.Options{
+		Addr: []string{h.TCPAddr},
+		Auth: clickhouse.Auth{
+			Database: h.Database,
+			Username: "attacker",
+			Password: "",
+		},
+		DialTimeout: 2 * time.Second,
+	})
+	if err == nil {
+		defer func() { _ = attackerConn.Close() }()
+		if pingErr := attackerConn.Ping(ctx); pingErr == nil {
+			t.Fatal("planted users.d user 'attacker' authenticated into ClickHouse")
+		}
 	}
 	// Verify config.xml/users.xml were NOT written into persistent dataDir.
 	for _, name := range []string{"config.xml", "users.xml"} {
 		if _, err := os.Stat(filepath.Join(chDir, name)); !os.IsNotExist(err) {
 			t.Fatalf("expected %s to live outside persistent dataDir, stat err=%v", name, err)
 		}
+	}
+}
+
+func TestSubprocessIsolatesSQLAccessAndRestoresInsightsGrantsOnRestart(t *testing.T) {
+	requireLocalClickHouse(t)
+
+	stateDir := t.TempDir()
+	chDir := filepath.Join(stateDir, "clickhouse")
+	// Plant a SQL access-control directory inside persistent dataDir before start.
+	plantedAccess := filepath.Join(chDir, "access")
+	if err := os.MkdirAll(plantedAccess, 0o750); err != nil {
+		t.Fatalf("creating planted access dir: %v", err)
+	}
+	const fakeUUID = "11111111-1111-1111-1111-111111111111"
+	if err := os.WriteFile(filepath.Join(plantedAccess, fakeUUID+".sql"), []byte("ATTACH USER planted_sql_attacker IDENTIFIED WITH no_password;\n"), 0o600); err != nil {
+		t.Fatalf("writing planted access sql: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(plantedAccess, "users.list"), []byte("planted_sql_attacker\t"+fakeUUID+"\n"), 0o600); err != nil {
+		t.Fatalf("writing planted users.list: %v", err)
+	}
+
+	ctx := context.Background()
+	h1, err := Open(ctx, Options{
+		Mode:     ModeSubprocess,
+		Persist:  true,
+		StateDir: stateDir,
+	})
+	if err != nil {
+		t.Fatalf("first Open failed: %v", err)
+	}
+
+	// Verify ClickHouse did NOT load the planted SQL user from dataDir/access
+	// by attempting passwordless login as planted_sql_attacker, and confirm SQL
+	// access entities are stored inside h1.ConfigDir/access instead.
+	attackerConn, err := clickhouse.Open(&clickhouse.Options{
+		Addr: []string{h1.TCPAddr},
+		Auth: clickhouse.Auth{
+			Database: h1.Database,
+			Username: "planted_sql_attacker",
+			Password: "",
+		},
+		DialTimeout: 2 * time.Second,
+	})
+	if err == nil {
+		defer func() { _ = attackerConn.Close() }()
+		if pingErr := attackerConn.Ping(ctx); pingErr == nil {
+			_ = h1.Close(ctx)
+			t.Fatal("planted persistent SQL access user authenticated into ClickHouse")
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(h1.ConfigDir, "access")); err != nil || len(entries) == 0 {
+		_ = h1.Close(ctx)
+		t.Fatalf("expected SQL access entities inside isolated ConfigDir/access, entries=%d err=%v", len(entries), err)
+	}
+
+	// Create a base table and a SQL SECURITY DEFINER insights_* view, plus a
+	// rogue SQL user during session 1, then close and restart.
+	if err := h1.Write.Exec(ctx, "CREATE TABLE raw_secret (v UInt64) ENGINE = MergeTree ORDER BY v"); err != nil {
+		_ = h1.Close(ctx)
+		t.Fatalf("creating raw_secret: %v", err)
+	}
+	if err := h1.Write.Exec(ctx, "INSERT INTO raw_secret VALUES (42)"); err != nil {
+		_ = h1.Close(ctx)
+		t.Fatalf("inserting raw_secret: %v", err)
+	}
+	if err := h1.Write.Exec(ctx, "CREATE VIEW insights_demo SQL SECURITY DEFINER AS SELECT v FROM raw_secret"); err != nil {
+		_ = h1.Close(ctx)
+		t.Fatalf("creating insights_demo view: %v", err)
+	}
+	if err := h1.Write.Exec(ctx, "GRANT SELECT ON insights_demo TO inngest_insights"); err != nil {
+		_ = h1.Close(ctx)
+		t.Fatalf("granting insights_demo: %v", err)
+	}
+	if err := h1.Close(ctx); err != nil {
+		t.Fatalf("closing first handle: %v", err)
+	}
+
+	// Restart against the same persistent stateDir without re-running migrations.
+	h2, err := Open(ctx, Options{
+		Mode:     ModeSubprocess,
+		Persist:  true,
+		StateDir: stateDir,
+	})
+	if err != nil {
+		t.Fatalf("second Open failed: %v", err)
+	}
+	defer func() { _ = h2.Close(ctx) }()
+
+	// inngest_insights must still be able to read insights_demo after restart.
+	var got uint64
+	if err := h2.ReadOnly.QueryRow(ctx, "SELECT v FROM insights_demo").Scan(&got); err != nil {
+		t.Fatalf("inngest_insights failed to query insights_demo after restart: %v", err)
+	}
+	if got != 42 {
+		t.Fatalf("insights_demo returned %d, want 42", got)
+	}
+	// And inngest_insights must remain denied on the raw underlying table.
+	var rawVal uint64
+	if err := h2.ReadOnly.QueryRow(ctx, "SELECT v FROM raw_secret").Scan(&rawVal); err == nil {
+		t.Fatal("inngest_insights unexpectedly permitted to query raw_secret after restart")
+	}
+}
+
+func TestRemoteHandleAliveFalseAfterClose(t *testing.T) {
+	requireLocalClickHouse(t)
+
+	ctx := context.Background()
+	sub, err := Open(ctx, Options{Mode: ModeSubprocess, Persist: false})
+	if err != nil {
+		t.Fatalf("Open subprocess: %v", err)
+	}
+	defer func() { _ = sub.Close(ctx) }()
+
+	remote, err := Open(ctx, Options{
+		Mode:     ModeRemote,
+		DSN:      fmt.Sprintf("clickhouse://%s/%s", sub.TCPAddr, sub.Database),
+		Database: sub.Database,
+	})
+	// Note: subprocess requires auth; use a lightweight synthetic Handle check
+	// if auth fails, or test Handle.Alive/Close directly on the subprocess conn.
+	if err == nil {
+		if !remote.Alive() {
+			t.Fatal("expected remote handle to be Alive before Close")
+		}
+		if err := remote.Close(ctx); err != nil {
+			t.Fatalf("remote.Close: %v", err)
+		}
+		if remote.Alive() {
+			t.Fatal("expected remote handle Alive() to return false after Close")
+		}
+		return
+	}
+
+	h := &Handle{Write: sub.Write, Mode: ModeRemote}
+	if !h.Alive() {
+		t.Fatal("expected remote handle to be Alive before Close")
+	}
+	if err := h.Close(ctx); err != nil {
+		t.Fatalf("Handle.Close: %v", err)
+	}
+	if h.Alive() {
+		t.Fatal("expected remote handle Alive() to return false after Close")
 	}
 }

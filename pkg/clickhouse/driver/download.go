@@ -149,16 +149,26 @@ func resolveBinary(
 // EnsureBinary ensures the pinned ClickHouse binary is present at
 // BinaryPath(stateDir), downloading and atomically installing it on first use.
 func EnsureBinary(ctx context.Context, stateDir string) (string, error) {
-	return ensureBinary(ctx, stateDir, defaultInstallBaseURL, pinnedChecksums, verifyExtractedBinary)
+	return ensureBinary(ctx, stateDir, false, defaultInstallBaseURL, pinnedChecksums, verifyExtractedBinary)
+}
+
+// EnsureBinaryForce validates cache-directory safety, downloads and verifies
+// the pinned ClickHouse binary even if one is already cached, and atomically
+// replaces the cached binary only after verification succeeds.
+func EnsureBinaryForce(ctx context.Context, stateDir string) (string, error) {
+	return ensureBinary(ctx, stateDir, true, defaultInstallBaseURL, pinnedChecksums, verifyExtractedBinary)
 }
 
 type binaryVerifyFunc func(ctx context.Context, path string) error
 
-// ensureBinary is EnsureBinary with injectable baseURL, checksum table, and
-// pre-install verification hook for unit testing without hitting the network.
+// ensureBinary is EnsureBinary with injectable force flag, baseURL, checksum
+// table, and pre-install verification hook for unit testing without hitting
+// the network.
 func ensureBinary(
 	ctx context.Context,
-	stateDir, baseURL string,
+	stateDir string,
+	force bool,
+	baseURL string,
 	checksums map[string]string,
 	verifyFn binaryVerifyFunc,
 ) (string, error) {
@@ -167,15 +177,21 @@ func ensureBinary(
 	}
 
 	path := BinaryPath(stateDir)
-	if info, err := os.Lstat(path); err == nil {
-		if err := verifyCachedBinarySafety(stateDir, path); err != nil {
-			return "", err
+	binDir := filepath.Dir(path)
+	if err := verifyExistingCacheHierarchy(stateDir, binDir); err != nil {
+		return "", err
+	}
+	if !force {
+		if info, err := os.Lstat(path); err == nil {
+			if err := verifyCachedBinarySafety(stateDir, path); err != nil {
+				return "", err
+			}
+			if !info.IsDir() {
+				return path, nil
+			}
+		} else if !os.IsNotExist(err) {
+			return "", fmt.Errorf("clickhouse: checking cached binary at %q: %w", path, err)
 		}
-		if !info.IsDir() {
-			return path, nil
-		}
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("clickhouse: checking cached binary at %q: %w", path, err)
 	}
 
 	assetName, err := assetNameFor(runtime.GOOS, runtime.GOARCH)
@@ -188,10 +204,10 @@ func ensureBinary(
 		return "", fmt.Errorf("clickhouse: refusing to download %s without a pinned SHA-256 checksum", assetName)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		return "", fmt.Errorf("clickhouse: creating bin directory: %w", err)
 	}
-	if err := verifyCacheDirSafety(stateDir, filepath.Dir(path)); err != nil {
+	if err := verifyCacheDirSafety(stateDir, binDir); err != nil {
 		return "", err
 	}
 
@@ -235,7 +251,9 @@ func checkClickHouseBinaryVersion(ctx context.Context, binPath string) (string, 
 	vctx, cancel := context.WithTimeout(ctx, binaryVersionCheckTimeout)
 	defer cancel()
 
-	out, err := exec.CommandContext(vctx, binPath, "--version").CombinedOutput()
+	cmd := exec.CommandContext(vctx, binPath, "--version")
+	configureVersionCheckCmd(cmd)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if errors.Is(vctx.Err(), context.DeadlineExceeded) {
 			return "", 0, fmt.Errorf("running %q --version timed out after %s: %w", binPath, binaryVersionCheckTimeout, vctx.Err())

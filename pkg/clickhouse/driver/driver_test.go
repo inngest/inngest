@@ -75,6 +75,7 @@ func TestResolveMode(t *testing.T) {
 		{"auto self-hosted http", ModeAuto, "http://ch.internal:8123/inngest", ModeRemote},
 		{"auto cloud native", ModeAuto, "clickhouses://default:secret@abc123.us-east-1.aws.clickhouse.cloud:9440/inngest", ModeCloud},
 		{"auto cloud https", ModeAuto, "https://default:secret@abc123.eu-west-1.aws.clickhouse.cloud:8443/inngest", ModeCloud},
+		{"auto cloud trailing newline", ModeAuto, "  clickhouse://default:secret@abc123.us-east-1.aws.clickhouse.cloud/inngest\n", ModeCloud},
 		{"explicit subprocess wins", ModeSubprocess, "clickhouse://localhost:9000/inngest", ModeSubprocess},
 		{"explicit remote overrides cloud host", ModeRemote, "https://abc.clickhouse.cloud:8443/inngest", ModeRemote},
 		{"explicit cloud overrides custom host", ModeCloud, "clickhouses://ch.custom.dev:9440/inngest", ModeCloud},
@@ -95,6 +96,8 @@ func TestIsCloudDSN(t *testing.T) {
 		"https://u:p@SVC.US-WEST-2.AWS.CLICKHOUSE.CLOUD/db",
 		"clickhouse://a.clickhouse.cloud.:9440/db?secure=true",
 		"clickhouses://host1.local:9440,svc.clickhouse.cloud:9440/db",
+		"  clickhouse://u:p@svc.us-east-1.aws.clickhouse.cloud/db\n",
+		"\thttp://u:p@svc.us-east-1.aws.clickhouse.cloud/db\r\n",
 	}
 	for _, dsn := range yes {
 		if !isCloudDSN(dsn) {
@@ -282,12 +285,13 @@ func TestParseDSN(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported scheme and parse errors redact passwords", func(t *testing.T) {
+	t.Run("unsupported scheme and parse errors never leak passwords", func(t *testing.T) {
 		const secret = "s3cr3t-P@ssw0rd-999"
 		badDSNs := []string{
 			"postgres://alice:" + secret + "@localhost:5432/db",
 			"clickhouse://alice:" + secret + "@host:badport/db",
 			"clickhouse://alice:" + secret + "@host\x7f/db",
+			"clickhouse://alice:prefix@" + secret + "%zz@host:9000/db",
 			"clickhouse://alice@host:9000/db?password=" + secret + "&dial_timeout=notaduration",
 		}
 		for _, dsn := range badDSNs {
@@ -296,8 +300,10 @@ func TestParseDSN(t *testing.T) {
 				t.Errorf("parseDSN(%q): expected error", dsn)
 				continue
 			}
-			if strings.Contains(err.Error(), secret) {
-				t.Errorf("error leaked secret password for %q: %v", dsn, err)
+			for _, forbidden := range []string{secret, "prefix", "alice"} {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Errorf("error leaked %q for %q: %v", forbidden, dsn, err)
+				}
 			}
 		}
 	})

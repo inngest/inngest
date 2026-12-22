@@ -120,11 +120,11 @@ WHERE run_trace_spans.name = 'executor.run';
 -- (MATERIALIZED from ended_at IS NOT NULL) so ReplacingMergeTree(version,
 -- is_ended) automatically hides finished runs under FINAL without duplicating
 -- runs. Conditional TTL drops collapsed finished tombstones automatically
--- after a 1-day grace period; min_age_to_force_merge_seconds = 3600 (with
--- min_age_to_force_merge_on_partition_only = 0 so ongoing writes to the active
--- weekly partition don't starve merges) forces older queued/started parts and
--- finished tombstone parts to collapse long before the 1-day TTL can drop a
--- lone tombstone part and resurrect an earlier queued row.
+-- after a 30-day replay grace period; min_age_to_force_merge_seconds = 3600
+-- (with min_age_to_force_merge_on_partition_only = 0 so ongoing writes to the
+-- active weekly partition don't starve merges) forces older queued/started
+-- parts and finished tombstone parts to collapse long before the TTL can drop
+-- a lone tombstone part and resurrect an earlier queued row.
 CREATE TABLE IF NOT EXISTS open_runs (
   account_id UUID,
   env_id UUID,
@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS open_runs (
 ENGINE = ReplacingMergeTree(version, is_ended)
 PARTITION BY toYearWeek(queued_at)
 ORDER BY (toYearWeek(queued_at), account_id, env_id, queued_at, run_id)
-TTL coalesce(ended_at, toDateTime64('2099-01-01 00:00:00', 3)) + INTERVAL 1 DAY DELETE WHERE ended_at IS NOT NULL
+TTL coalesce(ended_at, toDateTime64('2099-01-01 00:00:00', 3)) + INTERVAL 30 DAY DELETE WHERE ended_at IS NOT NULL
 SETTINGS
   non_replicated_deduplication_window = 1000,
   min_age_to_force_merge_seconds = 3600,

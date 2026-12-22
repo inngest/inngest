@@ -149,7 +149,7 @@ func TestCachedBinarySafetyRejectsUntrustedPaths(t *testing.T) {
 			t.Fatalf("Symlink: %v", err)
 		}
 
-		_, err := ensureBinary(context.Background(), cacheDir, "http://127.0.0.1:0/", pinnedChecksums, nil)
+		_, err := ensureBinary(context.Background(), cacheDir, false, "http://127.0.0.1:0/", pinnedChecksums, nil)
 		if err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("expected symlink error, got: %v", err)
 		}
@@ -356,7 +356,7 @@ func TestEnsureBinaryDownloadsVerifiesAndCaches(t *testing.T) {
 	baseURL := testDownloadServer(t, assetName, archive)
 	stateDir := t.TempDir()
 
-	path, err := ensureBinary(context.Background(), stateDir, baseURL, checksums, verifyExtractedBinary)
+	path, err := ensureBinary(context.Background(), stateDir, false, baseURL, checksums, verifyExtractedBinary)
 	if err != nil {
 		t.Fatalf("ensureBinary: %v", err)
 	}
@@ -391,7 +391,7 @@ func TestEnsureBinaryDownloadsVerifiesAndCaches(t *testing.T) {
 	}
 
 	// Second call hits cache with zero network access.
-	path2, err := ensureBinary(context.Background(), stateDir, "http://127.0.0.1:1/", checksums, verifyExtractedBinary)
+	path2, err := ensureBinary(context.Background(), stateDir, false, "http://127.0.0.1:1/", checksums, verifyExtractedBinary)
 	if err != nil {
 		t.Fatalf("cached ensureBinary: %v", err)
 	}
@@ -412,7 +412,7 @@ func TestEnsureBinaryFailsClosedOnMissingAndMismatchedChecksum(t *testing.T) {
 
 	// Empty checksum MUST fail closed and install nothing.
 	stateDir1 := t.TempDir()
-	_, err = ensureBinary(context.Background(), stateDir1, baseURL, map[string]string{assetName: ""}, nil)
+	_, err = ensureBinary(context.Background(), stateDir1, false, baseURL, map[string]string{assetName: ""}, nil)
 	if err == nil {
 		t.Fatal("expected error when checksum is empty")
 	}
@@ -422,7 +422,7 @@ func TestEnsureBinaryFailsClosedOnMissingAndMismatchedChecksum(t *testing.T) {
 
 	// Missing checksum map entry MUST fail closed and install nothing.
 	stateDirMissing := t.TempDir()
-	_, err = ensureBinary(context.Background(), stateDirMissing, baseURL, map[string]string{}, nil)
+	_, err = ensureBinary(context.Background(), stateDirMissing, false, baseURL, map[string]string{}, nil)
 	if err == nil {
 		t.Fatal("expected error when checksum is missing")
 	}
@@ -432,7 +432,7 @@ func TestEnsureBinaryFailsClosedOnMissingAndMismatchedChecksum(t *testing.T) {
 
 	// Mismatched non-empty checksum fails closed and installs nothing.
 	stateDir2 := t.TempDir()
-	_, err = ensureBinary(context.Background(), stateDir2, baseURL, map[string]string{
+	_, err = ensureBinary(context.Background(), stateDir2, false, baseURL, map[string]string{
 		assetName: "0000000000000000000000000000000000000000000000000000000000000000",
 	}, nil)
 	if err == nil {
@@ -445,7 +445,7 @@ func TestEnsureBinaryFailsClosedOnMissingAndMismatchedChecksum(t *testing.T) {
 	// Pre-install sanity check failure leaves nothing installed.
 	sum := sha256.Sum256(archive)
 	stateDir3 := t.TempDir()
-	_, err = ensureBinary(context.Background(), stateDir3, baseURL, map[string]string{
+	_, err = ensureBinary(context.Background(), stateDir3, false, baseURL, map[string]string{
 		assetName: hex.EncodeToString(sum[:]),
 	}, func(context.Context, string) error {
 		return errors.New("corrupt binary")
@@ -670,7 +670,9 @@ func TestBinaryVersionCheckTimeout(t *testing.T) {
 	}
 
 	slowBin := filepath.Join(t.TempDir(), "slow-clickhouse")
-	if err := os.WriteFile(slowBin, []byte("#!/bin/sh\nsleep 5\n"), 0o755); err != nil {
+	// Spawn a background descendant that inherits stdout/stderr pipes to verify
+	// timeout cancellation does not hang waiting for grandchildren.
+	if err := os.WriteFile(slowBin, []byte("#!/bin/sh\nsleep 5 &\nwait\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -678,11 +680,90 @@ func TestBinaryVersionCheckTimeout(t *testing.T) {
 	binaryVersionCheckTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { binaryVersionCheckTimeout = orig })
 
+	start := time.Now()
 	_, _, err := checkClickHouseBinaryVersion(context.Background(), slowBin)
+	elapsed := time.Since(start)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
 	}
 	if !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout message, got: %v", err)
 	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("checkClickHouseBinaryVersion hung past timeout: elapsed=%s", elapsed)
+	}
+}
+
+func TestEnsureBinaryForceSafetyAndAtomicReplace(t *testing.T) {
+	assetName, err := assetNameFor(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		t.Skipf("unsupported platform: %v", err)
+	}
+
+	t.Run("rejects symlinked bin dir without deleting target", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix symlink test")
+		}
+		stateDir := t.TempDir()
+		victimDir := t.TempDir()
+		victimBin := filepath.Join(victimDir, "clickhouse")
+		if err := os.WriteFile(victimBin, []byte("precious"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victimDir, filepath.Join(stateDir, "bin")); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := ensureBinary(context.Background(), stateDir, true, "http://127.0.0.1:0/", pinnedChecksums, nil)
+		if err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink rejection error, got: %v", err)
+		}
+		got, err := os.ReadFile(victimBin)
+		if err != nil || string(got) != "precious" {
+			t.Fatalf("victim file was modified or deleted: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("preserves working binary on failure and replaces atomically on success", func(t *testing.T) {
+		stateDir := t.TempDir()
+		path := BinaryPath(stateDir)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		oldContent := []byte("#!/bin/sh\necho 'ClickHouse local version 26.10.4.207.'\n# old\n")
+		if err := os.WriteFile(path, oldContent, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		// Failed forced download must leave existing binary intact.
+		newContent := []byte("#!/bin/sh\necho 'ClickHouse local version 26.10.4.207.'\n# new\n")
+		archive := buildFakeArchiveForCurrentPlatform(t, assetName, newContent)
+		sum := sha256.Sum256(archive)
+		checksums := map[string]string{assetName: hex.EncodeToString(sum[:])}
+		baseURL := testDownloadServer(t, assetName, archive)
+
+		_, err := ensureBinary(context.Background(), stateDir, true, baseURL, checksums, func(context.Context, string) error {
+			return errors.New("verification failed")
+		})
+		if err == nil {
+			t.Fatal("expected forced ensureBinary to fail when verify fails")
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, oldContent) {
+			t.Fatalf("expected old cached binary to remain intact after failed force download, got=%q err=%v", got, err)
+		}
+
+		// Successful forced download replaces the cached binary atomically.
+		resolved, err := ensureBinary(context.Background(), stateDir, true, baseURL, checksums, verifyExtractedBinary)
+		if err != nil {
+			t.Fatalf("forced ensureBinary: %v", err)
+		}
+		if resolved != path {
+			t.Fatalf("resolved = %q, want %q", resolved, path)
+		}
+		got, err = os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, newContent) {
+			t.Fatalf("expected replaced binary %q, got %q (err=%v)", newContent, got, err)
+		}
+	})
 }

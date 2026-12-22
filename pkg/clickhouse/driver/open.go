@@ -12,10 +12,11 @@ func ResolveMode(mode Mode, dsn string) Mode {
 	if mode != ModeAuto {
 		return mode
 	}
-	if strings.TrimSpace(dsn) == "" {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" {
 		return ModeSubprocess
 	}
-	if isCloudDSN(dsn) {
+	if isCloudDSN(trimmed) {
 		return ModeCloud
 	}
 	return ModeRemote
@@ -25,6 +26,8 @@ func ResolveMode(mode Mode, dsn string) Mode {
 // ModeAuto).
 func Open(ctx context.Context, opts Options) (*Handle, error) {
 	opts = opts.withDefaults()
+	opts.DSN = strings.TrimSpace(opts.DSN)
+	opts.ReadOnlyDSN = strings.TrimSpace(opts.ReadOnlyDSN)
 	resolved := ResolveMode(opts.Mode, opts.DSN)
 
 	switch resolved {

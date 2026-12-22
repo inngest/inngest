@@ -5,6 +5,7 @@ package driver
 import (
 	"os"
 	"os/exec"
+	"time"
 )
 
 // SupervisorConfig configures the detached ClickHouse supervisor (Unix only).
@@ -43,12 +44,19 @@ func releaseDataDirLock(f *os.File) {
 	}
 }
 
-func reapStalePIDFile(pidPath, _ string) {
+func reapStalePIDFile(pidPath, _ string) bool {
 	_ = os.Remove(pidPath)
+	return true
 }
 
 func forceKillManagedPIDFile(_, _ string) {}
 
+func verifyExistingCacheHierarchy(_, _ string) error { return nil }
+
 func verifyCacheDirSafety(_, _ string) error { return nil }
 
 func verifyCachedBinarySafety(_, _ string) error { return nil }
+
+func configureVersionCheckCmd(cmd *exec.Cmd) {
+	cmd.WaitDelay = 500 * time.Millisecond
+}

@@ -9,16 +9,10 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
-)
-
-var (
-	dsnUserInfoPassRe = regexp.MustCompile(`(://[^/@:\s]+):([^/@\s]*)@`)
-	dsnQueryPassRe    = regexp.MustCompile(`(?i)([?&]password=)([^&\s]*)`)
 )
 
 func openRemote(ctx context.Context, opts Options, mode Mode) (*Handle, error) {
@@ -162,7 +156,10 @@ func parseDSN(rawDSN, dbOverride, tlsCACert string, tlsSkipVerify bool, mode Mod
 
 	chOpts, err := clickhouse.ParseDSN(normalized)
 	if err != nil {
-		return nil, fmt.Errorf("clickhouse: parsing DSN %q: %s", redactDSN(rawDSN), redactError(err, rawDSN, normalized))
+		if target := safeDSNTarget(normalized); target != "" {
+			return nil, fmt.Errorf("clickhouse: parsing DSN for %s: %s", target, redactError(err, rawDSN, normalized))
+		}
+		return nil, fmt.Errorf("clickhouse: parsing DSN: %s", redactError(err, rawDSN, normalized))
 	}
 
 	if dbOverride != "" {
@@ -191,12 +188,12 @@ func normalizeDSN(rawDSN string, mode Mode) (string, error) {
 	if err != nil {
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) && urlErr.Err != nil {
-			return "", fmt.Errorf("clickhouse: invalid DSN %q: %s", redactDSN(trimmed), redactError(urlErr.Err, trimmed))
+			return "", fmt.Errorf("clickhouse: invalid DSN: %s", redactError(urlErr.Err, trimmed))
 		}
-		return "", fmt.Errorf("clickhouse: invalid DSN %q: %s", redactDSN(trimmed), redactError(err, trimmed))
+		return "", fmt.Errorf("clickhouse: invalid DSN: %s", redactError(err, trimmed))
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("clickhouse: DSN %q must include a host", redactDSN(trimmed))
+		return "", errors.New("clickhouse: DSN must include a host")
 	}
 
 	isCloud := mode == ModeCloud
@@ -227,7 +224,7 @@ func normalizeDSN(rawDSN string, mode Mode) (string, error) {
 		defaultPort = "8443"
 		forceSecure = true
 	default:
-		return "", fmt.Errorf("clickhouse: unsupported DSN scheme %q in %q (expected clickhouse, clickhouses, http, or https)", u.Scheme, redactDSN(trimmed))
+		return "", fmt.Errorf("clickhouse: unsupported DSN scheme %q (expected clickhouse, clickhouses, http, or https)", u.Scheme)
 	}
 
 	// Ensure every comma-separated host has a port so clickhouse-go dials
@@ -253,37 +250,15 @@ func normalizeDSN(rawDSN string, mode Mode) (string, error) {
 	return u.String(), nil
 }
 
-// redactDSN strips passwords from both userinfo and query parameters so DSNs
-// can safely appear in error messages and logs even when url.Parse fails.
-func redactDSN(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+// safeDSNTarget extracts only explicit non-secret components (scheme, host,
+// path) from a validly parsed DSN, omitting userinfo, query parameters, and
+// fragments. Returns "" if raw cannot be parsed cleanly.
+func safeDSNTarget(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return ""
 	}
-	if u, err := url.Parse(trimmed); err == nil {
-		if u.RawQuery != "" {
-			q := u.Query()
-			changed := false
-			for k := range q {
-				if strings.EqualFold(k, "password") {
-					q.Set(k, "REDACTED")
-					changed = true
-				}
-			}
-			if changed {
-				u.RawQuery = q.Encode()
-			}
-		}
-		if u.User != nil {
-			if _, hasPass := u.User.Password(); hasPass {
-				u.User = url.UserPassword(u.User.Username(), "REDACTED")
-			}
-		}
-		return u.String()
-	}
-	s := dsnUserInfoPassRe.ReplaceAllString(trimmed, "${1}:REDACTED@")
-	s = dsnQueryPassRe.ReplaceAllString(s, "${1}REDACTED")
-	return s
+	return u.Scheme + "://" + u.Host + u.Path
 }
 
 // redactError ensures credentials from any provided DSN strings never leak into
@@ -295,33 +270,55 @@ func redactError(err error, rawDSNs ...string) string {
 	msg := err.Error()
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.URL != "" {
-		msg = strings.ReplaceAll(msg, urlErr.URL, redactDSN(urlErr.URL))
+		msg = strings.ReplaceAll(msg, urlErr.URL, "<redacted-dsn>")
+	}
+	scrub := func(secret string) {
+		if secret == "" {
+			return
+		}
+		msg = strings.ReplaceAll(msg, secret, "REDACTED")
+		if unescaped, decErr := url.QueryUnescape(secret); decErr == nil && unescaped != "" {
+			msg = strings.ReplaceAll(msg, unescaped, "REDACTED")
+		}
 	}
 	for _, raw := range rawDSNs {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
 		}
-		msg = strings.ReplaceAll(msg, trimmed, redactDSN(trimmed))
-		for _, m := range dsnUserInfoPassRe.FindAllStringSubmatch(trimmed, -1) {
-			if len(m) >= 3 && m[2] != "" {
-				msg = strings.ReplaceAll(msg, m[2], "REDACTED")
-				if unescaped, decErr := url.QueryUnescape(m[2]); decErr == nil && unescaped != "" {
-					msg = strings.ReplaceAll(msg, unescaped, "REDACTED")
+		msg = strings.ReplaceAll(msg, trimmed, "<redacted-dsn>")
+		if u, parseErr := url.Parse(trimmed); parseErr == nil {
+			if u.User != nil {
+				if pass, ok := u.User.Password(); ok {
+					scrub(pass)
 				}
 			}
+			for k, vals := range u.Query() {
+				if strings.EqualFold(k, "password") {
+					for _, v := range vals {
+						scrub(v)
+					}
+				}
+			}
+			continue
 		}
-		for _, m := range dsnQueryPassRe.FindAllStringSubmatch(trimmed, -1) {
-			if len(m) >= 3 && m[2] != "" {
-				msg = strings.ReplaceAll(msg, m[2], "REDACTED")
-				if unescaped, decErr := url.QueryUnescape(m[2]); decErr == nil && unescaped != "" {
-					msg = strings.ReplaceAll(msg, unescaped, "REDACTED")
+		// Fallback for unparseable DSNs: extract the entire authority userinfo
+		// up to the LAST '@' before any '/' or '?' so passwords containing '@'
+		// (e.g. "user:prefix@secret%zz@host") are scrubbed in full.
+		if _, afterScheme, ok := strings.Cut(trimmed, "://"); ok {
+			authority := afterScheme
+			if idx := strings.IndexAny(authority, "/?#"); idx >= 0 {
+				authority = authority[:idx]
+			}
+			if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+				userInfo := authority[:at]
+				scrub(userInfo)
+				if _, pass, hasColon := strings.Cut(userInfo, ":"); hasColon {
+					scrub(pass)
 				}
 			}
 		}
 	}
-	msg = dsnUserInfoPassRe.ReplaceAllString(msg, "${1}:REDACTED@")
-	msg = dsnQueryPassRe.ReplaceAllString(msg, "${1}REDACTED")
 	return msg
 }
 
