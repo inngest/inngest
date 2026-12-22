@@ -1440,8 +1440,18 @@ func (p *Partition) ProbeReadyPointers(startStripe uint32, maxExamined, maxOut i
 					total := int64(d.HotLen()) + int64(d.ColdCount())
 					if total > 0 {
 						provCnt := int64(d.ProvisionalCount())
-						unreserved := maxInt64(0, total-provCnt)
-						awaiting := unreserved == 0 && provCnt > 0
+						var unreserved int64
+						var awaiting bool
+						if d.HasFlag(desc.FlagSequential) && provCnt > 0 {
+							// FIFO head is provisionally leased: queued items behind
+							// it are head-locked until the provisional lease finishes
+							// or expires.
+							unreserved = 0
+							awaiting = true
+						} else {
+							unreserved = maxInt64(0, total-provCnt)
+							awaiting = unreserved == 0 && provCnt > 0
+						}
 						var leaseUntil int64
 						if awaiting {
 							leaseUntil = p.prov.MaxExpiryForPointer(ptr)
@@ -1498,8 +1508,18 @@ func (p *Partition) ReadyPointers() []queue.ReadyEvent {
 				continue
 			}
 			provCnt := int64(d.ProvisionalCount())
-			unreserved := maxInt64(0, total-provCnt)
-			awaiting := unreserved == 0 && provCnt > 0
+			var unreserved int64
+			var awaiting bool
+			if d.HasFlag(desc.FlagSequential) && provCnt > 0 {
+				// FIFO head is provisionally leased: queued items behind it
+				// are head-locked until the provisional lease finishes or
+				// expires.
+				unreserved = 0
+				awaiting = true
+			} else {
+				unreserved = maxInt64(0, total-provCnt)
+				awaiting = unreserved == 0 && provCnt > 0
+			}
 			var leaseUntil int64
 			if awaiting {
 				leaseUntil = p.prov.MaxExpiryForPointer(ptr)

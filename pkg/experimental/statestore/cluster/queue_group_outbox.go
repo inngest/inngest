@@ -67,7 +67,11 @@ func EncodeEnqueueOutboxPayload(req stqueue.EnqueueReq) ([]byte, error) {
 	w.putBytes(req.ItemID)
 	w.buf = append(w.buf, req.GroupID[:]...)
 	w.putUint64(uint64(req.AtMS))
-	w.putUint16(req.Flags)
+	flags := req.Flags &^ stqueue.ItemFlagFinalize
+	if req.FinalizeOnEmpty {
+		flags |= stqueue.ItemFlagFinalizeOnEmpty
+	}
+	w.putUint16(flags)
 	w.putUint32(req.Attempt)
 	w.putUint16(req.PointerFlags)
 	var seqByte uint8
@@ -142,17 +146,19 @@ func DecodeEnqueueOutboxPayload(raw []byte) (stqueue.EnqueueReq, error) {
 	if err := r.checkDone(); err != nil {
 		return stqueue.EnqueueReq{}, err
 	}
+	flags &= ^stqueue.ItemFlagFinalize
 	req := stqueue.EnqueueReq{
-		Pointer:        ptr,
-		ItemID:         itemID,
-		GroupID:        groupID,
-		AtMS:           int64(atU),
-		Flags:          flags,
-		Attempt:        attempt,
-		PointerFlags:   ptrFlags,
-		Sequential:     seqB != 0,
-		ConstraintKeys: ck,
-		Payload:        payload,
+		Pointer:         ptr,
+		ItemID:          itemID,
+		GroupID:         groupID,
+		AtMS:            int64(atU),
+		Flags:           flags,
+		Attempt:         attempt,
+		PointerFlags:    ptrFlags,
+		Sequential:      seqB != 0,
+		ConstraintKeys:  ck,
+		Payload:         payload,
+		FinalizeOnEmpty: flags&stqueue.ItemFlagFinalizeOnEmpty != 0,
 	}
 	if _, err := validateGroupEnqueueReq(&req); err != nil {
 		return stqueue.EnqueueReq{}, err
@@ -421,7 +427,7 @@ func (g *QueueGroup) handleOutboxEnqueue(
 		}
 		if part.qv2 != nil {
 			if _, perr := part.qv2.PrevalidateEnqueue(ctx, req); perr != nil {
-				if errors.Is(perr, stqueue.ErrDuplicateItem) {
+				if errors.Is(perr, stqueue.ErrDuplicateItem) || errors.Is(perr, stqueue.ErrIdempotentDuplicate) {
 					return outbox.Rejected(OutboxReasonDuplicateItem), nil
 				}
 				return outbox.Outcome{}, perr

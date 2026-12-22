@@ -854,12 +854,43 @@ func (g *QueueGroup) syncPartitionReadyIntoHub(part *queueGroupPartition) {
 	if g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary {
 		return
 	}
+	var nowMS int64
+	if g.clock != nil {
+		nowMS = g.clock.NowMS()
+	}
 	var events []stqueue.ReadyEvent
+	var hasFutureParked bool
 	err := g.rt.WithEngine(func(shard.Engine) error {
 		if !part.isActiveForReady() || part.qv2 == nil {
 			return nil
 		}
 		events = part.qv2.ReadyPointers()
+		if g.clock != nil {
+			for _, ps := range part.qv2.ListPointers(stqueue.ScopePath{}, 0) {
+				if !ps.Parked || ps.Paused || (ps.Sequential && ps.InProgCount > 0) {
+					continue
+				}
+				unres := ps.HotCount + ps.ColdCount
+				if unres <= 0 {
+					continue
+				}
+				if ps.ParkWakeAtMS > nowMS {
+					hasFutureParked = true
+					continue
+				}
+				minAt := ps.MinAtMS
+				if ps.ParkWakeAtMS > minAt {
+					minAt = ps.ParkWakeAtMS
+				}
+				events = append(events, stqueue.ReadyEvent{
+					Kind:     stqueue.ReadyEventReady,
+					Pointer:  ps.Pointer,
+					MinAtMS:  minAt,
+					Count:    unres,
+					Priority: part.qv2.ResolvePriority(ps.Pointer),
+				})
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -868,16 +899,21 @@ func (g *QueueGroup) syncPartitionReadyIntoHub(part *queueGroupPartition) {
 	if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary || !part.isActiveForReady() {
 		return
 	}
-	if len(events) == 0 {
+	if len(events) == 0 && !hasFutureParked {
 		return
 	}
-	g.notePointerPartitionsBatch(part.partID, events)
+	if len(events) > 0 {
+		g.notePointerPartitionsBatch(part.partID, events)
+	}
 	g.readyNotifyGen.Add(1)
 	for _, ev := range events {
 		if g.rt.Closed() || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary || !part.isActiveForReady() {
 			return
 		}
 		g.readyHub.OnReadyEvent(ev)
+	}
+	if hasFutureParked {
+		g.readyHub.NotifyExternalReady()
 	}
 	part.signalWake()
 }
@@ -1400,17 +1436,25 @@ func (g *QueueGroup) PromoteDueColdPointers(ctx context.Context, nowMS int64) (i
 					seenQID[e.QueueID] = struct{}{}
 
 					ptr, ok := p.lookupPointerByQueueID(e.QueueID)
+					lookedUpFresh := false
 					if !ok {
 						if lookedUp, lok := p.qv2.LookupPointerByQueueID(e.QueueID); lok {
-							p.noteQueueIDPointer(e.QueueID, lookedUp)
 							ptr, ok = lookedUp, true
+							lookedUpFresh = true
 						}
 					}
 					if !ok {
 						continue
 					}
-					hotLen, coldCount, _, provCnt, parked, exists := p.qv2.PointerCounts(ptr)
-					if !exists || parked || isQueueV2PointerPaused(p.qv2, ptr) {
+					hotLen, coldCount, inProg, provCnt, parked, exists := p.qv2.PointerCounts(ptr)
+					if !exists || (hotLen == 0 && coldCount == 0 && inProg == 0 && provCnt == 0 && !parked) {
+						p.deleteQueueIDPointer(ptr)
+						continue
+					}
+					if lookedUpFresh {
+						p.noteQueueIDPointer(e.QueueID, ptr)
+					}
+					if parked || isQueueV2PointerPaused(p.qv2, ptr) {
 						continue
 					}
 					total := int64(hotLen) + int64(coldCount)
@@ -2266,6 +2310,21 @@ func (g *QueueGroup) claimWorkLoop(
 	parkDeadlineMono := clk.MonoNow() + wait
 	finalCheck := noPark
 	stalePruneSpins := 0
+	var (
+		skipEmpty          map[stqueue.PointerKey]struct{}
+		skipStartNotifyGen uint64
+		skipStartExtGen    uint64
+	)
+	markSkipped := func(p stqueue.PointerKey, notifyGen, extGen uint64) {
+		if len(skipEmpty) == 0 {
+			skipStartNotifyGen = notifyGen
+			skipStartExtGen = extGen
+		}
+		if skipEmpty == nil {
+			skipEmpty = make(map[stqueue.PointerKey]struct{}, 4)
+		}
+		skipEmpty[p] = struct{}{}
+	}
 
 	for {
 		// Capture partition wake channel before checkClaimWorkPrimary so any
@@ -2293,6 +2352,7 @@ func (g *QueueGroup) claimWorkLoop(
 
 		nowMS := clk.NowMS()
 		cutoffMS := claimWorkCutoffMS(nowMS, req.LookaheadMS)
+		iterNotifyGen := g.readyNotifyGen.Load()
 		extGen := g.readyHub.ExternalGen()
 
 		ptr, prio, nextWakeMS, snapVer, ok := g.selectNextFromHub(filter, nowMS, req.LookaheadMS)
@@ -2302,6 +2362,7 @@ func (g *QueueGroup) claimWorkLoop(
 			}
 			nowMS = clk.NowMS()
 			cutoffMS = claimWorkCutoffMS(nowMS, req.LookaheadMS)
+			iterNotifyGen = g.readyNotifyGen.Load()
 			extGen = g.readyHub.ExternalGen()
 			ptr, prio, nextWakeMS, snapVer, ok = g.selectNextFromHub(filter, nowMS, req.LookaheadMS)
 		}
@@ -2372,7 +2433,7 @@ func (g *QueueGroup) claimWorkLoop(
 		if !ok {
 			// Re-check ReadyPointers() / expired parked buckets / cold eligibility
 			// (handles ReadyHub overflow, expired parked pointers, stale bursts, or sibling contention).
-			probe := g.probeReadyIntoHub(ctx, targetPart, nowMS, req.LookaheadMS, cutoffMS, filter)
+			probe := g.probeReadyIntoHub(ctx, targetPart, nowMS, req.LookaheadMS, cutoffMS, filter, skipEmpty)
 			if probe.nextWakeMS > 0 && (nextWakeMS == 0 || probe.nextWakeMS < nextWakeMS) {
 				nextWakeMS = probe.nextWakeMS
 			}
@@ -2482,10 +2543,11 @@ func (g *QueueGroup) claimWorkLoop(
 							} else {
 								g.readyHub.DeferTransient(ptr, nowMS+queueGroupClaimMissingSegDeferMS)
 							}
-							stalePruneSpins++
-							if stalePruneSpins < queueGroupClaimMaxPruneSpins {
-								continue
-							}
+						}
+						markSkipped(ptr, iterNotifyGen, extGen)
+						stalePruneSpins++
+						if stalePruneSpins < queueGroupClaimMaxPruneSpins {
+							continue
 						}
 						emptySpinBreak = true
 					} else {
@@ -2522,7 +2584,7 @@ func (g *QueueGroup) claimWorkLoop(
 						NextAtMS:       batchResp.NextAtMS,
 						Priority:       prio,
 					}
-					g.reconcileHubAfterClaim(ptr, prio, snapVer, req, batchResp, claimNow)
+					g.reconcileHubAfterClaim(winPart, ptr, prio, snapVer, req, batchResp, claimNow)
 					if hasNonce && winReplay != nil {
 						expAt := claimWorkMinLeaseExpiry(outItems, req, claimNow)
 						winReplay.RecordIfGen(replayGen, nonceKey, out, expAt, claimNow)
@@ -2539,6 +2601,9 @@ func (g *QueueGroup) claimWorkLoop(
 						} else {
 							g.readyHub.DeferTransient(ptr, nowMS+queueGroupClaimTransientDeferMS)
 						}
+					}
+					markSkipped(ptr, iterNotifyGen, extGen)
+					if !directPick {
 						stalePruneSpins++
 						if stalePruneSpins < queueGroupClaimMaxPruneSpins {
 							continue
@@ -2549,6 +2614,7 @@ func (g *QueueGroup) claimWorkLoop(
 					// Stale/empty pointer cleanup in ReadyHub, then retry up to bounded cap
 					// even on non-blocking calls so one stale entry never hides live work.
 					g.reconcileHubAfterEmptyClaim(winPart, ptr, snapVer, nowMS, req.LookaheadMS, batchResp)
+					markSkipped(ptr, iterNotifyGen, extGen)
 					if batchResp.Parked && batchResp.WakeAtMS > 0 && (nextWakeMS == 0 || batchResp.WakeAtMS < nextWakeMS) {
 						nextWakeMS = batchResp.WakeAtMS
 					}
@@ -2564,7 +2630,16 @@ func (g *QueueGroup) claimWorkLoop(
 		if finalCheck {
 			return 0, stqueue.ClaimWorkResp{}, nil
 		}
+		if len(skipEmpty) > 0 && (g.readyNotifyGen.Load() != skipStartNotifyGen || g.readyHub.ExternalGen() != skipStartExtGen) {
+			clear(skipEmpty)
+			stalePruneSpins = 0
+			if clk.MonoNow() >= parkDeadlineMono {
+				finalCheck = true
+			}
+			continue
+		}
 		stalePruneSpins = 0
+		clear(skipEmpty)
 		rem := parkDeadlineMono - clk.MonoNow()
 		if rem <= 0 {
 			return 0, stqueue.ClaimWorkResp{}, nil
@@ -2619,6 +2694,7 @@ func (g *QueueGroup) selectNextFromHub(
 }
 
 func (g *QueueGroup) reconcileHubAfterClaim(
+	part *queueGroupPartition,
 	ptr stqueue.PointerKey,
 	prio uint16,
 	snapVer uint64,
@@ -2626,6 +2702,13 @@ func (g *QueueGroup) reconcileHubAfterClaim(
 	batchResp queuev2.ClaimBatchResp,
 	nowMS int64,
 ) {
+	if g.isPointerPausedPinned(part, ptr) {
+		if snapVer > 0 {
+			g.readyHub.EvictIfVersion(ptr, snapVer)
+		}
+		g.readyHub.WakeOneIfDue(nowMS, req.LookaheadMS, false)
+		return
+	}
 	cutoffMS := claimWorkCutoffMS(nowMS, req.LookaheadMS)
 	if batchResp.RemainingCount == 0 {
 		if req.Provisional {
@@ -2703,6 +2786,7 @@ func (g *QueueGroup) reconcileHubAfterEmptyClaim(
 		} else {
 			g.readyHub.OnPointerEmpty(ptr)
 		}
+		g.pruneEmptyPointerCachesPinned(part, ptr)
 		return
 	}
 	if batchResp.NextAtMS > cutoffMS {
@@ -2954,10 +3038,11 @@ func (g *QueueGroup) ProbeOverflowIntoHub(ctx context.Context, nowMS, lookaheadM
 						seenQID[e.QueueID] = struct{}{}
 
 						ptr, ok := p.lookupPointerByQueueID(e.QueueID)
+						lookedUpFresh := false
 						if !ok {
 							if lookedUp, lok := p.qv2.LookupPointerByQueueID(e.QueueID); lok {
-								p.noteQueueIDPointer(e.QueueID, lookedUp)
 								ptr, ok = lookedUp, true
+								lookedUpFresh = true
 							}
 						}
 						if !ok {
@@ -2966,8 +3051,15 @@ func (g *QueueGroup) ProbeOverflowIntoHub(ctx context.Context, nowMS, lookaheadM
 						if _, dupPtr := seenPtrs[ptr]; dupPtr {
 							continue
 						}
-						hotLen, coldCount, _, provCnt, parked, exists := p.qv2.PointerCounts(ptr)
-						if !exists || parked || isQueueV2PointerPaused(p.qv2, ptr) {
+						hotLen, coldCount, inProg, provCnt, parked, exists := p.qv2.PointerCounts(ptr)
+						if !exists || (hotLen == 0 && coldCount == 0 && inProg == 0 && provCnt == 0 && !parked) {
+							p.deleteQueueIDPointer(ptr)
+							continue
+						}
+						if lookedUpFresh {
+							p.noteQueueIDPointer(e.QueueID, ptr)
+						}
+						if parked || isQueueV2PointerPaused(p.qv2, ptr) {
 							continue
 						}
 						total := int64(hotLen) + int64(coldCount)
@@ -3076,6 +3168,7 @@ func (g *QueueGroup) probeReadyIntoHub(
 	targetPart *queueGroupPartition,
 	nowMS, lookaheadMS, cutoffMS int64,
 	filter stqueue.ScopeFilter,
+	skipPtrs map[stqueue.PointerKey]struct{},
 ) readyProbeResult {
 	var res readyProbeResult
 	var seedEvents []stqueue.ReadyEvent
@@ -3100,20 +3193,8 @@ func (g *QueueGroup) probeReadyIntoHub(
 				continue
 			}
 
-			consider := func(ev stqueue.ReadyEvent) {
-				if !pointerMatchesScopeFilter(ev.Pointer, filter) {
-					return
-				}
-				owners = append(owners, ptrOwner{ptr: ev.Pointer, partID: p.partID})
-				seedEvents = append(seedEvents, ev)
-				if !ev.AwaitingConfirm && ev.Count > 0 && ev.MinAtMS <= cutoffMS {
-					if !res.hasDirect || betterDirectCandidate(ev, res.directEv) {
-						res.hasDirect = true
-						res.directEv = ev
-						res.directPartID = p.partID
-						res.directEpoch = ep
-					}
-				} else if ev.AwaitingConfirm && ev.ProvisionalLeaseUntilMS > 0 {
+			updateNextWake := func(ev stqueue.ReadyEvent) {
+				if ev.AwaitingConfirm && ev.ProvisionalLeaseUntilMS > 0 {
 					if res.nextWakeMS == 0 || ev.ProvisionalLeaseUntilMS < res.nextWakeMS {
 						res.nextWakeMS = ev.ProvisionalLeaseUntilMS
 					}
@@ -3128,14 +3209,58 @@ func (g *QueueGroup) probeReadyIntoHub(
 				}
 			}
 
+			consider := func(ev stqueue.ReadyEvent) {
+				if !pointerMatchesScopeFilter(ev.Pointer, filter) {
+					return
+				}
+				if _, skipped := skipPtrs[ev.Pointer]; skipped {
+					updateNextWake(ev)
+					return
+				}
+				owners = append(owners, ptrOwner{ptr: ev.Pointer, partID: p.partID})
+				seedEvents = append(seedEvents, ev)
+				if !ev.AwaitingConfirm && ev.Count > 0 && ev.MinAtMS <= cutoffMS {
+					if !res.hasDirect || betterDirectCandidate(ev, res.directEv) {
+						res.hasDirect = true
+						res.directEv = ev
+						res.directPartID = p.partID
+						res.directEpoch = ep
+					}
+				} else {
+					updateNextWake(ev)
+				}
+			}
+
+			ptrs := p.qv2.ListPointers(stqueue.ScopePath{}, 0)
+			var seqBlocked map[stqueue.PointerKey]int64
+			for i := range ptrs {
+				ps := &ptrs[i]
+				if ps.Sequential && ps.InProgCount > 0 {
+					if seqBlocked == nil {
+						seqBlocked = make(map[stqueue.PointerKey]int64)
+					}
+					var wake int64
+					if ps.ProvisionalCount > 0 && ps.ProvisionalLeaseUntilMS > 0 {
+						wake = ps.ProvisionalLeaseUntilMS
+					}
+					seqBlocked[ps.Pointer] = wake
+				}
+			}
+
 			for _, ev := range p.qv2.ReadyPointers() {
+				if wake, blocked := seqBlocked[ev.Pointer]; blocked {
+					if wake > 0 && pointerMatchesScopeFilter(ev.Pointer, filter) && (res.nextWakeMS == 0 || wake < res.nextWakeMS) {
+						res.nextWakeMS = wake
+					}
+					continue
+				}
 				consider(ev)
 			}
 
 			// Also inspect parked pointers so expired parks re-enter ReadyHub
 			// and future parks set an accurate nextWakeMS.
-			for _, ps := range p.qv2.ListPointers(stqueue.ScopePath{}, 0) {
-				if !ps.Parked || ps.Paused {
+			for _, ps := range ptrs {
+				if !ps.Parked || ps.Paused || (ps.Sequential && ps.InProgCount > 0) {
 					continue
 				}
 				if !pointerMatchesScopeFilter(ps.Pointer, filter) {
@@ -3241,6 +3366,25 @@ func (g *QueueGroup) isPointerPausedPinned(part *queueGroupPartition, ptr stqueu
 		return nil
 	})
 	return paused
+}
+
+func (g *QueueGroup) pruneEmptyPointerCachesPinned(part *queueGroupPartition, ptr stqueue.PointerKey) {
+	if g == nil || g.rt == nil || part == nil {
+		return
+	}
+	var empty bool
+	_ = g.rt.WithEngine(func(shard.Engine) error {
+		if part.retired.Load() || part.qv2 == nil {
+			return nil
+		}
+		hotLen, coldCount, inProg, provCnt, parked, exists := part.qv2.PointerCounts(ptr)
+		empty = !exists || (hotLen == 0 && coldCount == 0 && inProg == 0 && provCnt == 0 && !parked)
+		return nil
+	})
+	if empty {
+		part.deleteQueueIDPointer(ptr)
+		g.deletePointerPartition(ptr, part.partID)
+	}
 }
 
 func (g *QueueGroup) findActivePartitionForPointer(ptr stqueue.PointerKey) (partition.PartitionID, partition.OwnershipEpoch, bool) {
@@ -3844,7 +3988,7 @@ func (g *QueueGroup) NextReadyWakeMS(nowMS, lookaheadMS int64) int64 {
 		}
 	}
 	cutoffMS := claimWorkCutoffMS(nowMS, lookaheadMS)
-	probe := g.probeReadyIntoHub(context.Background(), nil, nowMS, lookaheadMS, cutoffMS, stqueue.ScopeFilter{})
+	probe := g.probeReadyIntoHub(context.Background(), nil, nowMS, lookaheadMS, cutoffMS, stqueue.ScopeFilter{}, nil)
 	if probe.hasDirect {
 		return nowMS
 	}
