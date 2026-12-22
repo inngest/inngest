@@ -54,7 +54,7 @@ export function IntroductionScreen({
           </li>
         ))}
       </ol>
-      <Alert severity="success" className="text-sm">
+      <Alert severity="info" className="text-sm">
         <strong className="block font-medium">Verification is free.</strong>
         You won’t be charged on the Free plan.
       </Alert>
