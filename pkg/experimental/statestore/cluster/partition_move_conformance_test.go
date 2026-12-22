@@ -800,6 +800,74 @@ func TestPartitionMoveTraceConform(t *testing.T) {
 		requirePartitionMoveConform(t, everystateBin, "post_publish_recover_dead_dest", obs)
 	})
 
+	// 3b. Live-target ActivateDest -> RecoverDeadPublishedDest (G2 stays alive!).
+	// Proves the un-guarded RecoverDeadPublishedDest transition in ClusterPartitionMove.tla
+	// conforms when an alive target already executed Step 6a ActivateDest without
+	// Step 6b AckActivated before CP rolled back to the retained frozen source G1.
+	t.Run("LiveTargetActivateDest_ThenRecoverDeadPublishedDest", func(t *testing.T) {
+		ctx := context.Background()
+		h := setupPartitionMoveConformHarness(t)
+
+		h.writeKey(t, ctx, 0, "ep1-before-live-recover")
+		h.startMove(t, ctx, h.g2)
+
+		// Step until Step 5 PublishEpoch commits (Owner=G2, Epoch=2, OwnerActivated=false).
+		for range 10 {
+			require.False(t, h.stepOnce(t, ctx))
+			row, _ := h.tc.coord.Table().Partition(h.partID)
+			if row.OwnerGroupID == h.g2 && !row.OwnerActivated {
+				break
+			}
+		}
+		pubRow, _ := h.tc.coord.Table().Partition(h.partID)
+		require.Equal(t, h.g2, pubRow.OwnerGroupID)
+		require.False(t, pubRow.OwnerActivated)
+
+		// Execute Step 6a ActivatePartition directly on ALIVE G2 WITHOUT committing
+		// Step 6b CmdPartitionAckActivated (simulating target primary timeout right
+		// after ActivateDest commits locally).
+		g2Primary := h.tc.nodes[h.tc.coord.Table().Shards[h.g2].Primary].KVGroup(h.g2)
+		require.NotNil(t, g2Primary)
+		actResp, err := g2Primary.ActivatePartition(ctx, PartActivateReq{
+			GroupID:     h.g2,
+			PartitionID: h.partID,
+			Epoch:       pubRow.OwnershipEpoch,
+			ExpectedSeq: pubRow.Migration.FrozenAtSeq,
+			TargetGen:   pubRow.Migration.TargetGen,
+		}, nil)
+		require.NoError(t, err)
+		require.True(t, actResp.Activated)
+		h.rec.record("ActivateDest", []any{"G2", int(pubRow.OwnershipEpoch)}, "published")
+
+		// While G2 remains ALIVE (groupAlive["G2"] == true) and locally active
+		// (but cpOwnerActivated == false), CP rolls back via RecoverDeadDest!
+		_, err = h.tc.coord.Propose(ctx, Command{
+			Type:                   CmdPartitionRecoverDeadDest,
+			PartitionID:            h.partID,
+			ExpectedOwnershipEpoch: pubRow.OwnershipEpoch,
+		})
+		require.NoError(t, err)
+		h.reconcileLiveNodes(t, ctx, h.tc.coord.Table())
+		h.rec.record("RecoverDeadPublishedDest", nil, "aborting")
+
+		// Drive DeliverUnfreezeCmd -> CompleteAbort on G1.
+		for range 8 {
+			if h.stepOnce(t, ctx) {
+				break
+			}
+		}
+		finalRow, _ := h.tc.coord.Table().Partition(h.partID)
+		require.Nil(t, finalRow.Migration)
+		require.Equal(t, h.g1, finalRow.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(3), finalRow.OwnershipEpoch)
+
+		// Write 2 on recovered G1 at Epoch 3 while live unacked G2 remains fenced!
+		h.writeKey(t, ctx, 1, "ep3-after-live-recover")
+
+		obs := h.rec.export()
+		requirePartitionMoveConform(t, everystateBin, "live_target_activate_then_recover_dead_dest", obs)
+	})
+
 	// 4. Multi-hop bounce-back (G1 -> G2 -> G1).
 	t.Run("MultiHop_BounceBack_G1_G2_G1", func(t *testing.T) {
 		ctx := context.Background()

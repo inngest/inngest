@@ -354,6 +354,65 @@ func TestQueueCodecRoundTripAndFraming(t *testing.T) {
 				assertTruncatedAndTrailing(t, "QueueClaimBatchResp/"+tc.name, b, DecodeQueueClaimBatchResp)
 			})
 		}
+
+		// Verify optional RetrySelection extension: round-trip, backward-compatible
+		// legacy-frame decode, truncated extension rejection, and trailing unknown bytes.
+		t.Run("retry_selection_extension", func(t *testing.T) {
+			in := QueueClaimBatchResp{
+				Resp: stqueue.ClaimBatchResp{
+					RemainingCount: 7,
+					NextAtMS:       1766000008000,
+					Parked:         false,
+					WakeAtMS:       0,
+					RetrySelection: true,
+				},
+			}
+			b, err := EncodeQueueClaimBatchResp(in)
+			if err != nil {
+				t.Fatalf("EncodeQueueClaimBatchResp: %v", err)
+			}
+			got, err := DecodeQueueClaimBatchResp(b)
+			if err != nil {
+				t.Fatalf("DecodeQueueClaimBatchResp: %v", err)
+			}
+			if !reflect.DeepEqual(got, in) {
+				t.Fatalf("mismatch:\ngot:  %+v\nwant: %+v", got, in)
+			}
+			// Legacy frame (stopping right before the 6-byte extension) decodes
+			// identically with RetrySelection=false.
+			legacyBytes := b[:len(b)-6]
+			legacyGot, err := DecodeQueueClaimBatchResp(legacyBytes)
+			if err != nil {
+				t.Fatalf("DecodeQueueClaimBatchResp(legacy): %v", err)
+			}
+			wantLegacy := in
+			wantLegacy.Resp.RetrySelection = false
+			if !reflect.DeepEqual(legacyGot, wantLegacy) {
+				t.Fatalf("legacy mismatch:\ngot:  %+v\nwant: %+v", legacyGot, wantLegacy)
+			}
+			// Every cut except the legacy boundary (len-6) must fail with ErrInvalidMessage.
+			for cut := range len(b) {
+				if cut == len(b)-6 {
+					continue
+				}
+				if _, err := DecodeQueueClaimBatchResp(b[:cut]); !errors.Is(err, ErrInvalidMessage) {
+					t.Fatalf("truncated at %d/%d: got err=%v, want ErrInvalidMessage", cut, len(b), err)
+				}
+			}
+			// Unknown trailing bytes after extension are ignored cleanly.
+			before := CodecTrailingBytesIgnored()
+			withTrailing := append(append([]byte(nil), b...), 0xAB, 0xCD, 0xEF)
+			gotTrailing, err := DecodeQueueClaimBatchResp(withTrailing)
+			if err != nil {
+				t.Fatalf("trailing bytes: got err=%v, want nil", err)
+			}
+			if !reflect.DeepEqual(gotTrailing, in) {
+				t.Fatalf("trailing mismatch:\ngot:  %+v\nwant: %+v", gotTrailing, in)
+			}
+			if after := CodecTrailingBytesIgnored(); after < before+3 {
+				t.Fatalf("CodecTrailingBytesIgnored did not advance: before=%d after=%d", before, after)
+			}
+		})
 	})
 
 	t.Run("QueueClaimWorkReq_and_Resp", func(t *testing.T) {

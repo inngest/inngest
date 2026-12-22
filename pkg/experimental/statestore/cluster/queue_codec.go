@@ -56,6 +56,11 @@ const (
 	// bit 0 preserves backwards compatibility with the previous TrackSingleton bool byte.
 	queueEnqueueFlagTrackSingleton  uint8 = 1 << 0
 	queueEnqueueFlagFinalizeOnEmpty uint8 = 1 << 1
+
+	// optional trailing extension block tag for QueueClaimBatchResp.
+	// emitted only when RetrySelection is true so default responses remain
+	// bit-for-bit identical to legacy frames; older peers skip via checkDone().
+	queueClaimBatchRespExtTag uint8 = 1
 )
 
 func (w *binWriter) putQueueClientHeader(h ClientHeader) {
@@ -595,6 +600,9 @@ func queueClaimBatchRespHint(resp *QueueClaimBatchResp) (int, error) {
 		}
 		hint += queueClaimedItemMinWireSize + len(it.ItemID) + len(it.ConstraintKeys) + len(it.Payload) + len(it.ClientID)
 	}
+	if resp.Resp.RetrySelection {
+		hint += 1 + 4 + 1
+	}
 	return hint, nil
 }
 
@@ -619,6 +627,12 @@ func appendQueueClaimBatchRespWithHint(dst []byte, resp QueueClaimBatchResp, hin
 	w.putUint32(uint32(len(resp.Resp.Items)))
 	for i := range resp.Resp.Items {
 		w.putClaimedItem(resp.Resp.Items[i])
+	}
+	if resp.Resp.RetrySelection {
+		w.putUint8(queueClaimBatchRespExtTag)
+		w.putExtension(func(ew *binWriter) {
+			ew.putBool(resp.Resp.RetrySelection)
+		})
 	}
 	return w.buf
 }
@@ -669,6 +683,24 @@ func DecodeQueueClaimBatchResp(b []byte) (QueueClaimBatchResp, error) {
 			resp.Resp.Items = make([]stqueue.ClaimedItem, n)
 			for i := range n {
 				if resp.Resp.Items[i], err = r.getClaimedItem(); err != nil {
+					return resp, err
+				}
+			}
+		}
+		if r.remaining() > 0 && r.b[r.off] == queueClaimBatchRespExtTag {
+			r.off++
+			if r.remaining() == 0 {
+				return resp, fmt.Errorf("%w: truncated queue claim batch extension", ErrInvalidMessage)
+			}
+			ext, ok, err := r.readExtension()
+			if err != nil {
+				return resp, err
+			}
+			if ok {
+				if resp.Resp.RetrySelection, err = ext.getBool(); err != nil {
+					return resp, err
+				}
+				if err := ext.checkDone(); err != nil {
 					return resp, err
 				}
 			}

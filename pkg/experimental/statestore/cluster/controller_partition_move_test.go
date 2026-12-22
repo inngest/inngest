@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"sync"
@@ -2633,4 +2634,560 @@ func TestPartitionMovePriorityPreventsFrozenStarvation(t *testing.T) {
 	require.Equal(t, 0, cache.Len())
 	cl.assertOwnerMatchesOracle(part1)
 	cl.assertOwnerMatchesOracle(part2)
+}
+
+type faultInjectingPartMoveTransport struct {
+	PartitionMoveTransport
+	onStatus      func(ctx context.Context, groupID uint32, req PartStatusReq) (PartStatusResp, error, bool)
+	onActivate    func(ctx context.Context, groupID uint32, req PartActivateReq) (PartActivateResp, error, bool)
+	onInstallTail func(ctx context.Context, groupID uint32, req PartTailInstallReq) (PartTailInstallResp, error, bool)
+}
+
+func (f *faultInjectingPartMoveTransport) PartitionStatus(ctx context.Context, groupID uint32, req PartStatusReq) (PartStatusResp, error) {
+	if f.onStatus != nil {
+		if resp, err, handled := f.onStatus(ctx, groupID, req); handled {
+			return resp, err
+		}
+	}
+	return f.PartitionMoveTransport.PartitionStatus(ctx, groupID, req)
+}
+
+func (f *faultInjectingPartMoveTransport) ActivatePartition(ctx context.Context, groupID uint32, req PartActivateReq) (PartActivateResp, error) {
+	if f.onActivate != nil {
+		if resp, err, handled := f.onActivate(ctx, groupID, req); handled {
+			return resp, err
+		}
+	}
+	return f.PartitionMoveTransport.ActivatePartition(ctx, groupID, req)
+}
+
+func (f *faultInjectingPartMoveTransport) InstallTail(ctx context.Context, groupID uint32, req PartTailInstallReq) (PartTailInstallResp, error) {
+	if f.onInstallTail != nil {
+		if resp, err, handled := f.onInstallTail(ctx, groupID, req); handled {
+			return resp, err
+		}
+	}
+	return f.PartitionMoveTransport.InstallTail(ctx, groupID, req)
+}
+
+// TestControllerPartitionMoveDeadTargetPrimaryRecoversPromptly verifies B7:
+// when a target group still has live RF3 quorum (IsGroupAlive == true) but its
+// primary dies, gets fenced, or blackholes between Freeze/Publish and Activate,
+// the controller MUST NOT leave writes frozen across a multi-second primary
+// election window; it bounds the target probe and immediately rolls back /
+// aborts onto the alive, open retained source (while still protecting against
+// concurrent AckActivated races and allowing a healthy target to activate if
+// the source primary is transiently failing over).
+func TestControllerPartitionMoveDeadTargetPrimaryRecoversPromptly(t *testing.T) {
+	driveToPublished := func(t *testing.T, cl *fakePartitionMoveCluster, partID partition.PartitionID, g1, g2 uint32) {
+		t.Helper()
+		ctx := context.Background()
+		for i := 1; i <= 3; i++ {
+			_, err := cl.Write(g1, partID, fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i))
+			require.NoError(t, err)
+		}
+		orch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+		_, err := orch.StartMove(ctx, 1, partID, g2)
+		require.NoError(t, err)
+		for range 12 {
+			done, err := orch.StepPartitionMove(ctx, 1, cl.coord.Table(), partID)
+			require.NoError(t, err)
+			require.False(t, done)
+			row, _ := cl.coord.Table().Partition(partID)
+			if row.OwnerGroupID == g2 && !row.OwnerActivated {
+				return
+			}
+		}
+		t.Fatalf("partition %d never reached published-unactivated state", partID)
+	}
+
+	t.Run("Published_TargetPrimaryCrashed_RollsBackImmediately", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+		driveToPublished(t, cl, partID, g1, g2)
+
+		// Target group G2 remains alive (RF3 quorum intact), but its primary is dead.
+		require.True(t, cl.IsGroupAlive(cl.coord.Table(), g2))
+		tr := &faultInjectingPartMoveTransport{
+			PartitionMoveTransport: cl,
+			onStatus: func(_ context.Context, groupID uint32, _ PartStatusReq) (PartStatusResp, error, bool) {
+				if groupID == g2 {
+					return PartStatusResp{}, ErrPeerUnavailable, true
+				}
+				return PartStatusResp{}, nil, false
+			},
+		}
+		orch := NewPartitionMoveOrchestrator(cl.coord, tr, cl, PartitionMoveConfig{
+			FreezeOnlyWhenZeroLag: true,
+			Tier0TargetRPCTimeout: 50 * time.Millisecond,
+		})
+
+		done, err := orch.StepPartitionMove(context.Background(), 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+
+		row, _ := cl.coord.Table().Partition(partID)
+		require.Equal(t, g1, row.OwnerGroupID, "must roll back immediately to alive retained source")
+		require.Equal(t, partition.OwnershipEpoch(3), row.OwnershipEpoch)
+		require.NotNil(t, row.Migration)
+		require.True(t, row.Migration.Aborting)
+
+		runMoveToCompletion(t, orch, cl.coord, partID, 6)
+		_, err = cl.Write(g1, partID, "after-rollback", "ok")
+		require.NoError(t, err)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("Published_TargetPrimaryBlackholed_TimesOutFastAndRollsBack", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+		driveToPublished(t, cl, partID, g1, g2)
+
+		// Target primary silently drops packets (blocks until probe ctx expires).
+		tr := &faultInjectingPartMoveTransport{
+			PartitionMoveTransport: cl,
+			onStatus: func(ctx context.Context, groupID uint32, _ PartStatusReq) (PartStatusResp, error, bool) {
+				if groupID == g2 {
+					<-ctx.Done()
+					return PartStatusResp{}, ctx.Err(), true
+				}
+				return PartStatusResp{}, nil, false
+			},
+		}
+		orch := NewPartitionMoveOrchestrator(cl.coord, tr, cl, PartitionMoveConfig{
+			FreezeOnlyWhenZeroLag: true,
+			Tier0TargetRPCTimeout: 50 * time.Millisecond,
+		})
+
+		stepCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		start := time.Now()
+		done, err := orch.StepPartitionMove(stepCtx, 1, cl.coord.Table(), partID)
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		require.False(t, done)
+		require.Less(t, elapsed, 500*time.Millisecond, "blackholed target primary must fail fast well under 2s step budget")
+
+		row, _ := cl.coord.Table().Partition(partID)
+		require.Equal(t, g1, row.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(3), row.OwnershipEpoch)
+		require.True(t, row.Migration.Aborting)
+
+		runMoveToCompletion(t, orch, cl.coord, partID, 6)
+		_, err = cl.Write(g1, partID, "after-blackhole-rollback", "ok")
+		require.NoError(t, err)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("Published_TargetPrimaryFencedDuringActivate_RollsBack", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+		driveToPublished(t, cl, partID, g1, g2)
+
+		tr := &faultInjectingPartMoveTransport{
+			PartitionMoveTransport: cl,
+			onActivate: func(_ context.Context, groupID uint32, _ PartActivateReq) (PartActivateResp, error, bool) {
+				if groupID == g2 {
+					return PartActivateResp{}, &NotPrimaryError{ShardID: g2, PrimaryNode: "n2"}, true
+				}
+				return PartActivateResp{}, nil, false
+			},
+		}
+		orch := NewPartitionMoveOrchestrator(cl.coord, tr, cl, PartitionMoveConfig{
+			FreezeOnlyWhenZeroLag: true,
+			Tier0TargetRPCTimeout: 50 * time.Millisecond,
+		})
+
+		done, err := orch.StepPartitionMove(context.Background(), 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+		row, _ := cl.coord.Table().Partition(partID)
+		require.Equal(t, g1, row.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(3), row.OwnershipEpoch)
+		require.True(t, row.Migration.Aborting)
+
+		runMoveToCompletion(t, orch, cl.coord, partID, 6)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("Published_ActivateCommitsAckBeforeIOEOF_DoesNotRollBack", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+		driveToPublished(t, cl, partID, g1, g2)
+
+		tr := &faultInjectingPartMoveTransport{
+			PartitionMoveTransport: cl,
+			onActivate: func(ctx context.Context, groupID uint32, req PartActivateReq) (PartActivateResp, error, bool) {
+				if groupID == g2 {
+					_, aerr := cl.ActivatePartition(ctx, groupID, req)
+					require.NoError(t, aerr)
+					_, perr := cl.coord.Propose(ctx, Command{
+						Type:                   CmdPartitionAckActivated,
+						PartitionID:            partID,
+						ExpectedOwnershipEpoch: req.Epoch,
+						GroupID:                g2,
+					})
+					require.NoError(t, perr)
+					return PartActivateResp{}, io.EOF, true
+				}
+				return PartActivateResp{}, nil, false
+			},
+		}
+		orch := NewPartitionMoveOrchestrator(cl.coord, tr, cl, PartitionMoveConfig{
+			FreezeOnlyWhenZeroLag: true,
+			Tier0TargetRPCTimeout: 50 * time.Millisecond,
+		})
+
+		done, err := orch.StepPartitionMove(context.Background(), 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+		row, _ := cl.coord.Table().Partition(partID)
+		require.Equal(t, g2, row.OwnerGroupID, "must NOT roll back after AckActivated already committed")
+		require.True(t, row.OwnerActivated)
+
+		runMoveToCompletion(t, orch, cl.coord, partID, 6)
+		_, err = cl.Write(g2, partID, "post-ack-eof", "ok")
+		require.NoError(t, err)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("Published_SourcePrimaryUnavailable_HealthyTargetStillActivates", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+		driveToPublished(t, cl, partID, g1, g2)
+
+		tr := &faultInjectingPartMoveTransport{
+			PartitionMoveTransport: cl,
+			onStatus: func(_ context.Context, groupID uint32, _ PartStatusReq) (PartStatusResp, error, bool) {
+				if groupID == g1 {
+					return PartStatusResp{}, ErrNotPrimary, true
+				}
+				return PartStatusResp{}, nil, false
+			},
+		}
+		orch := NewPartitionMoveOrchestrator(cl.coord, tr, cl, PartitionMoveConfig{
+			FreezeOnlyWhenZeroLag: true,
+			Tier0TargetRPCTimeout: 50 * time.Millisecond,
+		})
+
+		done, err := orch.StepPartitionMove(context.Background(), 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+		row, _ := cl.coord.Table().Partition(partID)
+		require.Equal(t, g2, row.OwnerGroupID)
+		require.True(t, row.OwnerActivated, "transient source primary outage must not block activation of healthy target")
+
+		// Source primary recovers before Step 7 reclaim.
+		tr.onStatus = nil
+		runMoveToCompletion(t, orch, cl.coord, partID, 6)
+		_, err = cl.Write(g2, partID, "post-src-blip", "ok")
+		require.NoError(t, err)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("PostFreeze_TargetPrimaryUnreachable_AbortsPromptly", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+		_, err := cl.Write(g1, partID, "k1", "v1")
+		require.NoError(t, err)
+		baseOrch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{FreezeOnlyWhenZeroLag: true})
+		_, err = baseOrch.StartMove(context.Background(), 1, partID, g2)
+		require.NoError(t, err)
+
+		// Advance until G1 is durably frozen (before Step 5 PublishOwner).
+		for range 12 {
+			_, err := baseOrch.StepPartitionMove(context.Background(), 1, cl.coord.Table(), partID)
+			require.NoError(t, err)
+			row, _ := cl.coord.Table().Partition(partID)
+			if row.Migration != nil && row.Migration.FreezeSent && row.OwnerGroupID == g1 {
+				st, stErr := cl.PartitionStatus(context.Background(), g1, PartStatusReq{GroupID: g1, PartitionID: partID})
+				require.NoError(t, stErr)
+				if st.Frozen {
+					break
+				}
+			}
+		}
+
+		// Target group G2 stays alive, but its primary is unreachable.
+		tr := &faultInjectingPartMoveTransport{
+			PartitionMoveTransport: cl,
+			onStatus: func(_ context.Context, groupID uint32, _ PartStatusReq) (PartStatusResp, error, bool) {
+				if groupID == g2 {
+					return PartStatusResp{}, ErrNotPrimary, true
+				}
+				return PartStatusResp{}, nil, false
+			},
+		}
+		orch := NewPartitionMoveOrchestrator(cl.coord, tr, cl, PartitionMoveConfig{
+			FreezeOnlyWhenZeroLag: true,
+			Tier0TargetRPCTimeout: 50 * time.Millisecond,
+		})
+
+		done, err := orch.StepPartitionMove(context.Background(), 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+		row, _ := cl.coord.Table().Partition(partID)
+		require.Equal(t, g1, row.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(2), row.OwnershipEpoch)
+		require.NotNil(t, row.Migration)
+		require.True(t, row.Migration.Aborting, "must abort immediately when target primary dies post-freeze")
+
+		runMoveToCompletion(t, orch, cl.coord, partID, 6)
+		_, err = cl.Write(g1, partID, "after-postfreeze-abort", "ok")
+		require.NoError(t, err)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("Published_SlowActivateWriteTimeout_HealthyPrimaryDoesNotRollBack", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+		driveToPublished(t, cl, partID, g1, g2)
+
+		var statusProbes int
+		tr := &faultInjectingPartMoveTransport{
+			PartitionMoveTransport: cl,
+			onStatus: func(ctx context.Context, groupID uint32, req PartStatusReq) (PartStatusResp, error, bool) {
+				if groupID == g2 {
+					statusProbes++
+				}
+				return PartStatusResp{}, nil, false
+			},
+			onActivate: func(ctx context.Context, groupID uint32, _ PartActivateReq) (PartActivateResp, error, bool) {
+				if groupID == g2 {
+					<-ctx.Done()
+					return PartActivateResp{}, ctx.Err(), true
+				}
+				return PartActivateResp{}, nil, false
+			},
+		}
+		orch := NewPartitionMoveOrchestrator(cl.coord, tr, cl, PartitionMoveConfig{
+			FreezeOnlyWhenZeroLag:   true,
+			Tier0TargetRPCTimeout:   40 * time.Millisecond,
+			Tier0TargetWriteTimeout: 80 * time.Millisecond,
+		})
+
+		done, err := orch.StepPartitionMove(context.Background(), 1, cl.coord.Table(), partID)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.False(t, done)
+		require.GreaterOrEqual(t, statusProbes, 2, "must probe PartitionStatus after ActivatePartition DeadlineExceeded")
+
+		// Healthy primary responded to PartitionStatus probe -> MUST NOT roll back!
+		row, _ := cl.coord.Table().Partition(partID)
+		require.Equal(t, g2, row.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(2), row.OwnershipEpoch)
+		require.NotNil(t, row.Migration)
+		require.False(t, row.Migration.Aborting)
+
+		// Unblock ActivatePartition and finish cleanly.
+		tr.onActivate = nil
+		runMoveToCompletion(t, orch, cl.coord, partID, 6)
+		_, err = cl.Write(g2, partID, "after-slow-activate", "ok")
+		require.NoError(t, err)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("Published_BlackholedActivateWriteTimeout_UnreachableProbeRollsBack", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+		driveToPublished(t, cl, partID, g1, g2)
+
+		var statusCalls int
+		tr := &faultInjectingPartMoveTransport{
+			PartitionMoveTransport: cl,
+			onStatus: func(ctx context.Context, groupID uint32, _ PartStatusReq) (PartStatusResp, error, bool) {
+				if groupID == g2 {
+					statusCalls++
+					// First status succeeds; post-timeout probe blackholes.
+					if statusCalls >= 2 {
+						<-ctx.Done()
+						return PartStatusResp{}, ctx.Err(), true
+					}
+				}
+				return PartStatusResp{}, nil, false
+			},
+			onActivate: func(ctx context.Context, groupID uint32, _ PartActivateReq) (PartActivateResp, error, bool) {
+				if groupID == g2 {
+					<-ctx.Done()
+					return PartActivateResp{}, ctx.Err(), true
+				}
+				return PartActivateResp{}, nil, false
+			},
+		}
+		orch := NewPartitionMoveOrchestrator(cl.coord, tr, cl, PartitionMoveConfig{
+			FreezeOnlyWhenZeroLag:   true,
+			Tier0TargetRPCTimeout:   40 * time.Millisecond,
+			Tier0TargetWriteTimeout: 80 * time.Millisecond,
+		})
+
+		done, err := orch.StepPartitionMove(context.Background(), 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+
+		row, _ := cl.coord.Table().Partition(partID)
+		require.Equal(t, g1, row.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(3), row.OwnershipEpoch)
+		require.NotNil(t, row.Migration)
+		require.True(t, row.Migration.Aborting)
+
+		tr.onStatus = nil
+		tr.onActivate = nil
+		runMoveToCompletion(t, orch, cl.coord, partID, 6)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("PostFreeze_SlowInstallTailWriteTimeout_HealthyPrimaryDoesNotAbort", func(t *testing.T) {
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+		_, err := cl.Write(g1, partID, "k1", "v1")
+		require.NoError(t, err)
+		baseOrch := NewPartitionMoveOrchestrator(cl.coord, cl, cl, PartitionMoveConfig{
+			MaxFreezeTailGap: 100,
+		})
+		_, err = baseOrch.StartMove(context.Background(), 1, partID, g2)
+		require.NoError(t, err)
+		// Step 1b: install snapshot at seq 1.
+		_, err = baseOrch.StepPartitionMove(context.Background(), 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		// Write k2 after snapshot so frozen tail install is required after freeze.
+		_, err = cl.Write(g1, partID, "k2", "v2")
+		require.NoError(t, err)
+		// Mark FreezeSent + freeze source at seq 2 (without calling InstallTail yet).
+		_, err = cl.coord.Propose(context.Background(), Command{
+			Type:                   CmdPartitionMarkFreezeSent,
+			PartitionID:            partID,
+			ExpectedOwnershipEpoch: 1,
+			ExpectedTargetGroupID:  g2,
+			ExpectedTargetGen:      1,
+		})
+		require.NoError(t, err)
+		_, err = cl.FreezePartition(context.Background(), g1, PartFreezeReq{
+			GroupID:       g1,
+			PartitionID:   partID,
+			ExpectedEpoch: 1,
+		})
+		require.NoError(t, err)
+
+		var statusProbes int
+		tr := &faultInjectingPartMoveTransport{
+			PartitionMoveTransport: cl,
+			onStatus: func(_ context.Context, groupID uint32, _ PartStatusReq) (PartStatusResp, error, bool) {
+				if groupID == g2 {
+					statusProbes++
+				}
+				return PartStatusResp{}, nil, false
+			},
+			onInstallTail: func(ctx context.Context, groupID uint32, _ PartTailInstallReq) (PartTailInstallResp, error, bool) {
+				if groupID == g2 {
+					<-ctx.Done()
+					return PartTailInstallResp{}, ctx.Err(), true
+				}
+				return PartTailInstallResp{}, nil, false
+			},
+		}
+		orch := NewPartitionMoveOrchestrator(cl.coord, tr, cl, PartitionMoveConfig{
+			MaxFreezeTailGap:        100,
+			Tier0TargetRPCTimeout:   40 * time.Millisecond,
+			Tier0TargetWriteTimeout: 80 * time.Millisecond,
+		})
+
+		done, err := orch.StepPartitionMove(context.Background(), 1, cl.coord.Table(), partID)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.False(t, done)
+		require.GreaterOrEqual(t, statusProbes, 2, "must probe PartitionStatus after InstallTail DeadlineExceeded")
+
+		// Healthy primary responded -> MUST NOT abort!
+		row, _ := cl.coord.Table().Partition(partID)
+		require.Equal(t, g1, row.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(1), row.OwnershipEpoch)
+		require.NotNil(t, row.Migration)
+		require.False(t, row.Migration.Aborting)
+
+		tr.onInstallTail = nil
+		runMoveToCompletion(t, orch, cl.coord, partID, 8)
+		cl.assertOwnerMatchesOracle(partID)
+	})
+
+	t.Run("Published_BlackholedActivateWithinBoundedStepBudgetRollsBackSameTick", func(t *testing.T) {
+		// Verify default budgets leave >=500ms headroom inside the 2s production
+		// partitionMoveStepContext budget so probe + rollback Raft proposal
+		// complete within the same tick.
+		require.LessOrEqual(t,
+			DefaultTier0TargetWriteTimeout+DefaultTier0TargetRPCTimeout,
+			1500*time.Millisecond,
+			"default Tier-0 write+probe timeouts must leave >=500ms headroom inside 2s step budget")
+
+		cl := newFakePartitionMoveCluster(t, 3, 3)
+		groups := cl.kvGroupIDs()
+		g1, g2 := groups[0], groups[1]
+		partID := cl.coord.Table().PartitionsForGroup(g1)[0].PartitionID
+
+		driveToPublished(t, cl, partID, g1, g2)
+
+		var targetStatusCount int
+		tr := &faultInjectingPartMoveTransport{
+			PartitionMoveTransport: cl,
+			onStatus: func(ctx context.Context, groupID uint32, _ PartStatusReq) (PartStatusResp, error, bool) {
+				if groupID == g2 {
+					targetStatusCount++
+					if targetStatusCount >= 2 {
+						// Blackhole the post-write verification probe.
+						<-ctx.Done()
+						return PartStatusResp{}, ctx.Err(), true
+					}
+				}
+				return PartStatusResp{}, nil, false
+			},
+			onActivate: func(ctx context.Context, groupID uint32, _ PartActivateReq) (PartActivateResp, error, bool) {
+				if groupID == g2 {
+					<-ctx.Done()
+					return PartActivateResp{}, ctx.Err(), true
+				}
+				return PartActivateResp{}, nil, false
+			},
+		}
+		// Scale the 2s / 1000ms / 350ms production ratio down 10x (200ms / 100ms / 35ms)
+		// to prove same-tick write timeout + probe timeout + rollback proposal succeed
+		// before the bounded parent step context expires.
+		orch := NewPartitionMoveOrchestrator(cl.coord, tr, cl, PartitionMoveConfig{
+			MaxFreezeTailGap:        100,
+			Tier0TargetWriteTimeout: 100 * time.Millisecond,
+			Tier0TargetRPCTimeout:   35 * time.Millisecond,
+		})
+
+		stepCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+
+		done, err := orch.StepPartitionMove(stepCtx, 1, cl.coord.Table(), partID)
+		require.NoError(t, err)
+		require.False(t, done)
+		require.NoError(t, stepCtx.Err(), "rollback must complete with headroom before parent stepCtx expires")
+
+		row, ok := cl.coord.Table().Partition(partID)
+		require.True(t, ok)
+		require.Equal(t, g1, row.OwnerGroupID)
+		require.Equal(t, partition.OwnershipEpoch(3), row.OwnershipEpoch)
+		require.True(t, row.OwnerActivated)
+		require.NotNil(t, row.Migration)
+		require.True(t, row.Migration.Aborting)
+	})
 }

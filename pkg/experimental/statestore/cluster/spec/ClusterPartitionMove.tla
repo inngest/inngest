@@ -65,7 +65,7 @@ CONSTANTS
 ASSUME MaxEpoch >= 1 + MaxMoves + MaxDeaths
 
 Groups == {"G1", "G2", "G3"}
-MaxGroupLSN == SrcInitGroupLSN + (3 * MaxWrites) + MaxTerm + (3 * MaxMoves) + 6
+MaxGroupLSN == SrcInitGroupLSN + (4 * MaxWrites) + MaxTerm + (4 * MaxMoves) + (2 * MaxEpoch) + 8
 MaxSeqVal == MaxGroupLSN + MaxWrites
 Phases == {
     "idle", "preparing", "snapshotted", "streaming", "freezing",
@@ -89,7 +89,7 @@ VARIABLES
     movesStarted,           \* Bounded count of started migration attempts
     coordCrashes,           \* Bounded count of coordinator crashes
     failoversSoFar,         \* Bounded count of primary failovers across groups
-    deathsSoFar,            \* Bounded count of permanent group deaths
+    deathsSoFar,            \* Bounded count of target deaths / live primary-unreachable faults
 
     \* Per-group replication, log, and storage state
     groupAlive,             \* [Groups -> BOOLEAN] whether group is alive
@@ -989,13 +989,17 @@ CancelPreFreezeMigration ==
                    groupBaseVars, freezeVars, destDurableSeq, netVars, oracleVars>>
 
 \* Post-freeze Abort Step 1 (Control Plane) — AbortPublishEpoch:
-\* Destination died after Step 3 Freeze before Step 5 Publish.
+\* Destination died OR its primary became transiently unreachable after Step 3
+\* Freeze before Step 5 Publish (groupAlive[targetGroup] may remain TRUE!).
+\* When targetGroup is still alive, consumes the bounded target-fault budget
+\* (deathsSoFar < MaxDeaths) so TLC explores live target concurrency without
+\* unbounded vacuous fault loops.
 \* CP bumps cpEpoch (unless BugAbortWithoutEpochBump), clears targetGroup,
 \* enters "aborting", and enqueues persistent UnfreezeCmd <<src, oldEp, newEp>>.
 AbortPublishEpoch ==
     /\ srcGroup \in Groups /\ targetGroup \in Groups
     /\ ownerGroup = srcGroup
-    /\ ~groupAlive[targetGroup]
+    /\ (~groupAlive[targetGroup] \/ deathsSoFar < MaxDeaths)
     /\ groupFreezeState[srcGroup] = "committed"
     /\ groupFrozenEpoch[srcGroup] = cpEpoch
     /\ migPhase \in {"freezing", "frozen", "dest_ready"}
@@ -1004,23 +1008,26 @@ AbortPublishEpoch ==
        IN /\ cpEpoch' = nextEp
           /\ targetGroup' = "None"
           /\ migPhase' = "aborting"
+          /\ deathsSoFar' = IF groupAlive[targetGroup] THEN deathsSoFar + 1 ELSE deathsSoFar
           /\ unfreezeCmds' = unfreezeCmds \cup {<<srcGroup, cpEpoch, nextEp>>}
-    /\ UNCHANGED <<ownerGroup, srcGroup, cpFreezeSent, cpOwnerActivated, movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
+    /\ UNCHANGED <<ownerGroup, srcGroup, cpFreezeSent, cpOwnerActivated, movesStarted, coordCrashes, failoversSoFar,
                    groupBaseVars, freezeVars, snapVars,
                    freezeCmds, inFlightPubs, activateCmds, zombiePubRejected, pubGhostVars, oracleVars>>
 
-\* Post-publish-before-activation dead-destination recovery:
-\* PublishEpoch(t) won the race against destination death (or t died after
-\* Step 5 before Step 6 ActivateDest). Because Step 7 ReclaimSource is forbidden
-\* before cpOwnerActivated, srcGroup STILL durably holds the frozen cut at F!
-\* CP fences dead t by publishing cpEpoch' = cpEpoch + 1 back to srcGroup and
+\* Post-publish-before-activation rollback (RecoverDeadPublishedDest):
+\* PublishEpoch(t) won the race against destination death OR destination primary
+\* became unreachable before Step 6b AckActivated (groupAlive[ownerGroup] may
+\* remain TRUE and ownerGroup may even have executed Step 6a ActivateDest!).
+\* Because Step 7 ReclaimSource is forbidden before cpOwnerActivated, srcGroup
+\* STILL durably holds the frozen cut at F!
+\* CP fences t by publishing cpEpoch' = cpEpoch + 1 back to srcGroup and
 \* enqueuing persistent UnfreezeCmd <<srcGroup, frozenEpoch, cpEpoch + 1>>.
 RecoverDeadPublishedDest ==
     /\ migPhase = "published"
     /\ srcGroup \in Groups
     /\ ownerGroup \in Groups \ {srcGroup}
     /\ ~cpOwnerActivated
-    /\ ~groupAlive[ownerGroup]
+    /\ (~groupAlive[ownerGroup] \/ deathsSoFar < MaxDeaths)
     /\ ~groupReclaimed[srcGroup]
     /\ groupAlive[srcGroup]
     /\ groupFreezeState[srcGroup] = "committed"
@@ -1031,9 +1038,10 @@ RecoverDeadPublishedDest ==
           /\ targetGroup' = "None"
           /\ cpOwnerActivated' = TRUE
           /\ migPhase' = "aborting"
+          /\ deathsSoFar' = IF groupAlive[ownerGroup] THEN deathsSoFar + 1 ELSE deathsSoFar
           /\ unfreezeCmds' = unfreezeCmds \cup
                 {<<srcGroup, groupFrozenEpoch[srcGroup], nextEp>>}
-    /\ UNCHANGED <<srcGroup, cpFreezeSent, movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
+    /\ UNCHANGED <<srcGroup, cpFreezeSent, movesStarted, coordCrashes, failoversSoFar,
                    groupBaseVars, freezeVars, snapVars,
                    freezeCmds, inFlightPubs, activateCmds, zombiePubRejected, pubGhostVars, oracleVars>>
 
@@ -1116,13 +1124,17 @@ ZombiePublish(t, ep) ==
                    freezeVars, snapVars, freezeCmds, unfreezeCmds, inFlightPubs, oracleVars>>
 
 \* Recovery Path 2 — RetargetMigration:
-\* After Step 3 Freeze + target death, switch target directly to another alive
-\* group `t2` from the retained frozen source at F (inFlightPubs is persistent;
-\* targetGroup = t2 fences prior <<oldTarget, ep>>).
+\* After Step 3 Freeze + target death OR live target primary unavailability
+\* (groupAlive[targetGroup] may remain TRUE!), switch target directly to another
+\* alive group `t2` from the retained frozen source at F (inFlightPubs is
+\* persistent; targetGroup = t2 fences prior <<oldTarget, ep>>).
+\* When targetGroup is still alive, consumes the bounded target-fault budget
+\* (deathsSoFar < MaxDeaths) so liveness checking explores live retargets
+\* without unbounded vacuous retarget loops.
 RetargetMigration(t2) ==
     /\ srcGroup \in Groups /\ targetGroup \in Groups
     /\ ownerGroup = srcGroup
-    /\ ~groupAlive[targetGroup]
+    /\ (~groupAlive[targetGroup] \/ deathsSoFar < MaxDeaths)
     /\ t2 \in Groups \ {srcGroup, targetGroup}
     /\ groupAlive[t2]
     /\ groupFreezeState[srcGroup] = "committed"
@@ -1130,10 +1142,11 @@ RetargetMigration(t2) ==
     /\ migPhase \in {"frozen", "dest_ready"}
     /\ targetGroup' = t2
     /\ migPhase' = "frozen"
+    /\ deathsSoFar' = IF groupAlive[targetGroup] THEN deathsSoFar + 1 ELSE deathsSoFar
     /\ destSnapInstalled' = [destSnapInstalled EXCEPT ![t2] = FALSE]
     /\ destDurableSeq' = [destDurableSeq EXCEPT ![t2] = 0]
     /\ UNCHANGED <<ownerGroup, cpEpoch, srcGroup, cpFreezeSent, cpOwnerActivated,
-                   movesStarted, coordCrashes, failoversSoFar, deathsSoFar,
+                   movesStarted, coordCrashes, failoversSoFar,
                    groupBaseVars, freezeVars,
                    snapSeq, snapOps, snapPendingOutbox, snapRetiredThrough, snapLeases,
                    netVars, pubGhostVars, oracleVars>>

@@ -151,6 +151,11 @@ type ClaimBatchResp struct {
 	NextAtMS       int64
 	Parked         bool
 	WakeAtMS       int64
+	// RetrySelection is true when ClaimBatch returned zero items because head
+	// candidates were transiently skipped/pruned (e.g. canceled items, cold read
+	// collision, or sequential-mode flip) and callers should retry selection
+	// rather than treating the pointer as drained or blocked.
+	RetrySelection bool
 }
 
 // ExtendLeaseReq extends (and optionally confirms) an active lease.

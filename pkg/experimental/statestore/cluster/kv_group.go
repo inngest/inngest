@@ -1996,6 +1996,7 @@ func (g *KVGroup) applyControlEntryToEngine(ent kvGroupApplyEntry) error {
 	case kvPartOpReclaim:
 		g.recordReclaimedBelow(ent.partID, c.reclaimBelowEpoch)
 		p := g.partition(ent.partID)
+		hid := false
 		if p != nil && p.rawEng != nil {
 			engEpoch := partition.OwnershipEpoch(p.rawEng.Meta().OwnershipEpoch)
 			p.mu.RLock()
@@ -2019,7 +2020,32 @@ func (g *KVGroup) applyControlEntryToEngine(ent kvGroupApplyEntry) error {
 				}
 				g.mu.Unlock()
 				p.closeHandles()
-				return nil
+				hid = hideErr == nil && (p.pebbleHandle != nil || p.memHandle != nil)
+			}
+		}
+		// Detach & abort stale staging buffers and read sessions < reclaimBelowEpoch
+		// on all replicas (including RF3 followers) outside g.mu using leaf partMigMu.
+		g.partMigMu.Lock()
+		aborted := g.clearPartSnapInstallsBelowEpochLocked(ent.partID, c.reclaimBelowEpoch)
+		detachedReads := g.detachPartSnapReadsBelowEpochLocked(ent.partID, c.reclaimBelowEpoch)
+		g.partMigMu.Unlock()
+		abortPartSnapInstallBuffers(aborted)
+		for _, rs := range detachedReads {
+			rs.closeLocked()
+		}
+		if hid {
+			return nil
+		}
+		// Persist the durable partition tombstone before advancing the group
+		// applied LSN even when the partition is already absent or not hidden.
+		if g.pebbleDB != nil {
+			if err := g.pebbleDB.RecordPartitionTombstone(context.Background(), g.groupID, ent.partID, uint64(c.reclaimBelowEpoch)); err != nil {
+				return err
+			}
+		}
+		if g.memDB != nil {
+			if err := g.memDB.RecordPartitionTombstone(context.Background(), g.groupID, ent.partID, uint64(c.reclaimBelowEpoch)); err != nil {
+				return err
 			}
 		}
 		return g.setDBGroupAppliedLSN(ent.lsn)

@@ -4809,6 +4809,31 @@ func (g *QueueGroup) ClaimBatch(ctx context.Context, partID partition.PartitionI
 	return resp, nil
 }
 
+// flushPendingForClaimRetry flushes deferred applies only when deferEngineApply
+// is active and unapplied committed work exists for ptr (or partID), avoiding
+// unnecessary full-group flushes on RetrySelection retries.
+func (g *QueueGroup) flushPendingForClaimRetry(ctx context.Context, partID partition.PartitionID, ptr stqueue.PointerKey) error {
+	if !g.deferEngineApply {
+		return nil
+	}
+	applied := g.appliedGroupLSN.Load()
+	committed := g.rt.CommittedLSN()
+	if applied >= committed {
+		return nil
+	}
+	var needLSN uint64
+	if part := g.partition(partID); part != nil {
+		needLSN = min(part.pendingPointer(ptr, applied).latest, committed)
+	}
+	if needLSN <= applied && g.needsFlushForPartition(partID) {
+		needLSN = committed
+	}
+	if needLSN > applied {
+		return g.FlushPendingUpToContext(ctx, needLSN)
+	}
+	return nil
+}
+
 // ConfirmLease promotes a provisional reservation into a replicated confirmed lease.
 func (g *QueueGroup) ConfirmLease(ctx context.Context, partID partition.PartitionID, epoch partition.OwnershipEpoch, req queuev2.ConfirmLeaseReq) (queuev2.ConfirmLeaseResp, error) {
 	part, err := g.preparePrimaryWrite(ctx, partID, epoch)

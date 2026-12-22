@@ -51,18 +51,18 @@ type InspectSnapshot struct {
 type Shard struct {
 	queue.ShadowNoop
 
-	opts     options
-	qopts    *queue.QueueOptions
-	clock    sys.Clock
+	opts          options
+	qopts         *queue.QueueOptions
+	clock         sys.Clock
 	client        QueueClient
 	ackBatcher    *ackBatcher
 	wakeCoalescer wakeCoalescer
 	local         *LocalBackend // non-nil for NewEmbedded
-	kv       KVBackend
-	ownsKV   bool
-	ownsCli  bool
-	ownerID  [16]byte
-	claimSeq atomic.Uint64
+	kv            KVBackend
+	ownsKV        bool
+	ownsCli       bool
+	ownerID       [16]byte
+	claimSeq      atomic.Uint64
 
 	ewmaMu   sync.RWMutex
 	ewma     map[uuid.UUID]int64
@@ -945,9 +945,11 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 	}
 
 	const (
-		leaseScanBatch = 32
-		leaseScanCap   = int(queue.AbsoluteQueuePeekMax)
+		leaseScanBatch       = 32
+		leaseScanCap         = int(queue.AbsoluteQueuePeekMax)
+		maxEmptyLeaseRetries = 8
 	)
+	emptyRetries := 0
 	for scanned := 0; scanned < leaseScanCap && matched == nil; {
 		resp, err := s.client.ClaimBatch(ctx, stqueue.ClaimBatchReq{
 			Pointer:     ptr,
@@ -961,9 +963,28 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 		if err != nil {
 			return nil, err
 		}
-		if len(resp.Items) == 0 || resp.Parked {
+		if resp.Parked {
 			break
 		}
+		if len(resp.Items) == 0 {
+			// Only retry empty batches when the store explicitly signals
+			// RetrySelection (head candidates dropped by cancel, cold-read
+			// collision, or sequential-mode flip), avoiding false-positive
+			// retries on FIFO-blocked pointers or bystander-exhausted scans.
+			if !resp.RetrySelection || emptyRetries >= maxEmptyLeaseRetries {
+				break
+			}
+			emptyRetries++
+			timer := time.NewTimer(time.Duration(emptyRetries) * 2 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		emptyRetries = 0
 		scanned += len(resp.Items)
 		for idx := range resp.Items {
 			ci := &resp.Items[idx]

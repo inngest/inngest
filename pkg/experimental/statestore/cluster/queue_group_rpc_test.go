@@ -1930,3 +1930,109 @@ func TestQueueGroupReadFencingSyncHubScopedAndSiblingBusy(t *testing.T) {
 	require.NoError(t, pri.SyncReadyHub(ctx))
 	require.Equal(t, 0, sharedHub.Len(), "fenced/stepped-down SyncReadyHub must not populate ReadyHub")
 }
+
+// TestQueueGroupGroupStatsIgnoresUnCPActivatedPartition verifies P1: an
+// un-reclaimed StateActive target orphan (p.active == true at localEpoch but
+// cpActivatedEpoch < localEpoch, e.g. after Step 6a ActivateDest followed by
+// RecoverDeadDest rollback) must never double-count backlog/inprog/cold stats
+// in QueueGroup.GroupStats().
+func TestQueueGroupGroupStatsIgnoresUnCPActivatedPartition(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	rf3 := newTestRF3QueueGroup(t, 205, clk, testQGroupOpts{
+		directColdLeadMS: 60_000,
+		hotHeadMaxItems:  4,
+	}, 2050)
+	pri := rf3.primaryNode().group
+
+	const (
+		part1 partition.PartitionID    = 1
+		part2 partition.PartitionID    = 2
+		ep1   partition.OwnershipEpoch = 1
+	)
+	require.NoError(t, pri.InitPartition(ctx, part1, ep1))
+	require.NoError(t, pri.InitPartition(ctx, part2, ep1))
+	rf3.markCPActivated(part1, ep1)
+	rf3.markCPActivated(part2, ep1)
+
+	ptr1 := makeScopedTestPtr(1, 1, 1, 1, 10)
+	ptr2 := makeScopedTestPtr(2, 2, 2, 2, 20)
+	nowMS := clk.NowMS()
+
+	for i := range 2 {
+		_, err := pri.Enqueue(ctx, part1, ep1, stqueue.EnqueueReq{
+			Pointer: ptr1,
+			ItemID:  fmt.Appendf(nil, "p1-hot-%d", i),
+			GroupID: makeTestKey16(1),
+			AtMS:    nowMS,
+			Payload: []byte("p1-payload"),
+		})
+		require.NoError(t, err)
+	}
+	for i := range 3 {
+		_, err := pri.Enqueue(ctx, part2, ep1, stqueue.EnqueueReq{
+			Pointer: ptr2,
+			ItemID:  fmt.Appendf(nil, "p2-hot-%d", i),
+			GroupID: makeTestKey16(2),
+			AtMS:    nowMS,
+			Payload: []byte("p2-payload"),
+		})
+		require.NoError(t, err)
+	}
+	// Also put one cold item and one in-progress item on part2.
+	_, err := pri.Enqueue(ctx, part2, ep1, stqueue.EnqueueReq{
+		Pointer: ptr2,
+		ItemID:  []byte("p2-cold-0"),
+		GroupID: makeTestKey16(2),
+		AtMS:    nowMS + 120_000,
+		Payload: []byte("p2-cold-payload"),
+	})
+	require.NoError(t, err)
+	clm, err := pri.ClaimBatch(ctx, part2, ep1, queuev2.ClaimBatchReq{
+		Pointer:     ptr2,
+		MaxItems:    1,
+		LeaseTTLMS:  10_000,
+		Provisional: false,
+		ClientID:    "w1",
+	})
+	require.NoError(t, err)
+	require.Len(t, clm.Items, 1)
+
+	st1, err := pri.Stats(ctx, part1, ep1)
+	require.NoError(t, err)
+	st2, err := pri.Stats(ctx, part2, ep1)
+	require.NoError(t, err)
+	require.Greater(t, st2.BacklogSize, int64(0))
+	require.Greater(t, st2.ColdItemCount, int64(0))
+	require.Greater(t, st2.InProgCount, int64(0))
+
+	// Both CP-activated: GroupStats sums both partitions.
+	gsBoth := pri.GroupStats()
+	require.Equal(t, st1.BacklogSize+st2.BacklogSize, gsBoth.BacklogSize)
+	require.Equal(t, st1.ColdItemCount+st2.ColdItemCount, gsBoth.ColdItemCount)
+	require.Equal(t, st1.InProgCount+st2.InProgCount, gsBoth.InProgCount)
+
+	// Simulate un-CP-activated StateActive target orphan on part2 (localEpoch=2,
+	// active=true, cpActivatedEpoch=0).
+	p2 := pri.partition(part2)
+	require.NotNil(t, p2)
+	p2.mu.Lock()
+	p2.localEpoch = 2
+	p2.active = true
+	p2.cpActivatedEpoch = 0
+	p2.mu.Unlock()
+
+	gsOrphanExcluded := pri.GroupStats()
+	require.Equal(t, st1.BacklogSize, gsOrphanExcluded.BacklogSize, "un-CP-activated partition must not double-count backlog")
+	require.Equal(t, st1.ColdItemCount, gsOrphanExcluded.ColdItemCount, "un-CP-activated partition must not double-count cold items")
+	require.Equal(t, st1.InProgCount, gsOrphanExcluded.InProgCount, "un-CP-activated partition must not double-count in-prog items")
+
+	// Once CP confirms OwnerActivated at epoch 2, part2 is counted again.
+	p2.mu.Lock()
+	p2.cpActivatedEpoch = 2
+	p2.mu.Unlock()
+	gsRestored := pri.GroupStats()
+	require.Equal(t, st1.BacklogSize+st2.BacklogSize, gsRestored.BacklogSize)
+	require.Equal(t, st1.ColdItemCount+st2.ColdItemCount, gsRestored.ColdItemCount)
+	require.Equal(t, st1.InProgCount+st2.InProgCount, gsRestored.InProgCount)
+}

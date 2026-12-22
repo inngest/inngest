@@ -1799,7 +1799,15 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 		partID, epoch, err := n.resolveQueueGroupPartitionForScope(req.Header, ms.queueGroup, req.Req.Pointer.Scope.L4)
 		var res stqueue.ClaimBatchResp
 		if err == nil {
-			v2Resp, cerr := ms.queueGroup.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+			// ClaimBatch can return empty with RetrySelection=true when head
+			// candidates are dropped by a cancel, a concurrent cold read
+			// collision, or a sequential-mode flip. Do a small bounded number
+			// of fast server-side retries (flushing only when deferEngineApply
+			// has unapplied committed work for this pointer/partition) and
+			// return RetrySelection on the wire if still busy so RPC workers
+			// are never pinned for long sleeps.
+			const maxClaimBatchRetrySelection = 4
+			claimReq := queuev2.ClaimBatchReq{
 				Pointer:     req.Req.Pointer,
 				MaxItems:    req.Req.MaxItems,
 				LookaheadMS: req.Req.LookaheadMS,
@@ -1807,8 +1815,34 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				Provisional: req.Req.Provisional,
 				Sequential:  req.Req.Sequential,
 				ClientID:    req.Req.ClientID,
-			})
-			err = cerr
+			}
+			var v2Resp queuev2.ClaimBatchResp
+			backoff := time.Millisecond
+			for attempt := 0; ; attempt++ {
+				v2Resp, err = ms.queueGroup.ClaimBatch(ctx, partID, epoch, claimReq)
+				if err != nil || len(v2Resp.Items) > 0 || v2Resp.Parked || !v2Resp.RetrySelection || attempt >= maxClaimBatchRetrySelection {
+					break
+				}
+				if ferr := ms.queueGroup.flushPendingForClaimRetry(ctx, partID, req.Req.Pointer); ferr != nil {
+					err = ferr
+					break
+				}
+				if attempt > 0 {
+					timer := time.NewTimer(backoff)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						err = ctx.Err()
+					case <-timer.C:
+					}
+					if err != nil {
+						break
+					}
+					if backoff < 2*time.Millisecond {
+						backoff = 2 * time.Millisecond
+					}
+				}
+			}
 			if err == nil {
 				items := convertClaimedItems(v2Resp.Items, n.clock.NowMS())
 				res = stqueue.ClaimBatchResp{
@@ -1817,6 +1851,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 					NextAtMS:       v2Resp.NextAtMS,
 					Parked:         v2Resp.Parked,
 					WakeAtMS:       v2Resp.WakeAtMS,
+					RetrySelection: v2Resp.RetrySelection,
 				}
 			}
 		}

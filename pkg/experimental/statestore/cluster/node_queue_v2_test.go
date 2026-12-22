@@ -4113,5 +4113,134 @@ func TestNodeQueueV2RF3PostDrainAllReplicasAndLeaderTickScaling(t *testing.T) {
 	})
 }
 
+// TestNodeQueueV2_ClaimBatchRetriesOnPendingCancelRetrySelection verifies B11:
+// when >=64 head items on a pointer are covered by a committed-but-unapplied
+// CancelGroup (DeferEngineApply=true), QueueGroup.ClaimBatch(MaxItems=32) drops
+// the first 32 items and returns Items=nil with RetrySelection=true. The
+// MsgQueueClaimBatch RPC handler MUST flush pending applied cancels and retry
+// boundedly so callers (including Shard.Lease) immediately receive the live job
+// sitting behind >32 canceled items.
+func TestNodeQueueV2_ClaimBatchRetriesOnPendingCancelRetrySelection(t *testing.T) {
+	clk := newOffsetWallClock()
+	tc := newQueueV2TCPCluster(t, queueV2TCPClusterOpts{
+		numNodes:       1,
+		numKVShards:    1,
+		numQueueShards: 1,
+		queuePartCount: 1,
+		rf:             1,
+		clk:            clk,
+		mutateNodeCfg: func(_ string, cfg *NodeConfig) {
+			cfg.QueueMaintInterval = time.Hour
+		},
+	})
+
+	ctx := context.Background()
+	tbl := tc.coord.Table()
+	sid := tbl.QueueShardIDs[0]
+	priNode := tc.nodes[tbl.Shards[sid].Primary]
+	qg := priNode.QueueGroup(sid)
+	require.NotNil(t, qg)
+
+	scope := findQueueGroupForShard(t, tbl, sid, 0xB110)
+	ptr := makeQueuePointerForGroup(scope, 1, 1)
+	canceledGroup := makeQueueV2Scope16(0xB111, 1)
+	liveGroup := makeQueueV2Scope16(0xB112, 2)
+	nowMS := clk.NowMS()
+
+	const canceledCount = 64
+	for i := range canceledCount {
+		_, err := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  fmt.Appendf(nil, "b11-canceled-%03d", i),
+			GroupID: canceledGroup,
+			AtMS:    nowMS + int64(i),
+			Payload: []byte("canceled-payload"),
+		})
+		require.NoError(t, err)
+	}
+	liveID := []byte("b11-live-after-64")
+	_, err := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  liveID,
+		GroupID: liveGroup,
+		AtMS:    nowMS + int64(canceledCount+10),
+		Payload: []byte("live-payload"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+
+	// Gate CancelGroup's replication so the cancel is deterministically staged
+	// in pendingQueue (unapplied) while MsgQueueClaimBatch enters the handler,
+	// forcing v2 ClaimBatch(MaxItems=32) to drop all 32 head items and return
+	// Items=nil with RetrySelection=true.
+	qg.hookMu.Lock()
+	prevHook := qg.repHook
+	qg.hookMu.Unlock()
+
+	cancelEntered := make(chan struct{})
+	cancelRelease := make(chan struct{})
+	var gateOnce sync.Once
+	qg.SetReplicationHook(funcReplicationHook(func(hctx context.Context, rec wal.Record) error {
+		gateOnce.Do(func() {
+			close(cancelEntered)
+			<-cancelRelease
+		})
+		if prevHook != nil {
+			return prevHook.OnMutation(hctx, rec)
+		}
+		qg.rt.AdvanceCommit(rec.LSN)
+		return nil
+	}))
+	defer qg.SetReplicationHook(prevHook)
+
+	cancelDone := make(chan error, 1)
+	go func() {
+		cancelDone <- tc.client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{
+			GroupID:    canceledGroup,
+			GroupScope: scope,
+		})
+	}()
+	<-cancelEntered
+
+	// Confirm the raw partition ClaimBatch(MaxItems=32) hits RetrySelection=true
+	// with 0 items while CancelGroup is staged in pendingQueue.
+	partID, _, err := priNode.resolveQueueGroupPartitionForScope(ClientHeader{ShardID: sid}, qg, scope)
+	require.NoError(t, err)
+	rawPart := qg.partition(partID)
+	require.NotNil(t, rawPart)
+	rawResp, err := rawPart.qv2.ClaimBatch(ctx, queuev2.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    32,
+		LookaheadMS: 60_000,
+		LeaseTTLMS:  10_000,
+		Provisional: true,
+		ClientID:    "b11-probe",
+	})
+	require.NoError(t, err)
+	require.Empty(t, rawResp.Items, "raw v2 ClaimBatch(32) must drop all 32 pending-canceled head items")
+	require.True(t, rawResp.RetrySelection, "raw v2 ClaimBatch(32) must signal RetrySelection=true")
+
+	// Start MsgQueueClaimBatch while CancelGroup is still staged, then release
+	// the cancel shortly after so the bounded RetrySelection loop reaches the
+	// live item on a single RPC instead of returning empty/ErrNotFound.
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		close(cancelRelease)
+	}()
+
+	claimResp, err := tc.client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    32,
+		LookaheadMS: 60_000,
+		LeaseTTLMS:  10_000,
+		Provisional: true,
+		ClientID:    "b11-rpc-worker",
+	})
+	require.NoError(t, err)
+	require.NoError(t, <-cancelDone)
+	require.Len(t, claimResp.Items, 1, "MsgQueueClaimBatch must retry past 64 canceled head items")
+	require.Equal(t, liveID, claimResp.Items[0].ItemID)
+}
+
 // Verify errors import stays used if needed across subtests.
 var _ = errors.Is

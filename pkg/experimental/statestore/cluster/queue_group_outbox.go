@@ -35,8 +35,9 @@ const (
 	// OutboxReasonDuplicateItem is the permanent rejection reason persisted when
 	// an OpKindEnqueue intent targets an ItemKey already live in the partition.
 	OutboxReasonDuplicateItem uint16 = 2
-	// OutboxReasonCanceledItem is the permanent rejection reason persisted when
-	// an OpKindEnqueue intent targets a canceled item or group.
+	// OutboxReasonCanceledItem is retained for outcome-code compatibility
+	// (unused under point-in-time cancel semantics where earlier cancels never
+	// reject later enqueues).
 	OutboxReasonCanceledItem uint16 = 3
 )
 
@@ -402,8 +403,11 @@ func (g *QueueGroup) handleOutboxEnqueue(
 		return outbox.Rejected(OutboxReasonInvalidEnqueueReq), nil
 	}
 	// Pre-validate against both staged-but-unapplied item keys and queuev2
-	// (inProg + hot + cold + cancel tombstones) so duplicates and canceled items
-	// persist a deterministic Outcome without emitting a diverging OpEnqueue op.
+	// (inProg + hot + cold live duplicates, singletons, and seenRing) so
+	// duplicates persist a deterministic Outcome without emitting a diverging
+	// OpEnqueue op. Under point-in-time cancel semantics, earlier cancels never
+	// reject later enqueues, so an outbox job sent before a cancel and
+	// delivered after it is accepted and runs normally.
 	if part, ok := ctx.Value(outboxPartitionCtxKey{}).(*queueGroupPartition); ok && part != nil {
 		if ent, dup := part.lookupStagedItemKey(itemKey); dup {
 			if ent.mustWaitApply || (g.rt != nil && (ent.lsn > g.rt.CommittedLSN() || ent.resetGen != g.rt.ResetGen())) {
@@ -419,9 +423,6 @@ func (g *QueueGroup) handleOutboxEnqueue(
 			if _, perr := part.qv2.PrevalidateEnqueue(ctx, req); perr != nil {
 				if errors.Is(perr, stqueue.ErrDuplicateItem) {
 					return outbox.Rejected(OutboxReasonDuplicateItem), nil
-				}
-				if errors.Is(perr, stqueue.ErrCanceled) {
-					return outbox.Rejected(OutboxReasonCanceledItem), nil
 				}
 				return outbox.Outcome{}, perr
 			}

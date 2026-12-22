@@ -6,13 +6,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
+	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
 
 // Default thresholds for PartitionMoveOrchestrator.
@@ -51,6 +57,19 @@ const (
 	// chunks transferred for one partition in a single step when
 	// SnapResumeCache is enabled.
 	DefaultPartMaxSnapChunksPerStep = 32
+	// DefaultTier0TargetRPCTimeout bounds per-RPC wait time for lightweight
+	// Tier-0 PartitionStatus probes during post-freeze / post-publish phases so
+	// a crashed or blackholed target primary fails fast and rolls back to the
+	// alive retained source well within client retry budgets. Kept with
+	// DefaultTier0TargetWriteTimeout well below the 2s partitionMoveStepContext
+	// budget (1350ms combined, >=650ms headroom for prior RPCs + rollback Raft).
+	DefaultTier0TargetRPCTimeout = 350 * time.Millisecond
+	// DefaultTier0TargetWriteTimeout bounds durable Tier-0 target write RPCs
+	// (InstallTail, ActivatePartition) that execute replicated WAL fsyncs so a
+	// slow healthy primary does not spuriously time out and roll back; if this
+	// budget expires, the orchestrator probes PartitionStatus with
+	// Tier0TargetRPCTimeout before declaring the target primary dead.
+	DefaultTier0TargetWriteTimeout = 1000 * time.Millisecond
 )
 
 var errSnapSliceYield = errors.New("cluster: snapshot transfer yielded per-tick slice budget")
@@ -257,7 +276,17 @@ type PartitionMoveConfig struct {
 	// MaxSnapChunksPerStep bounds the number of snapshot chunks transferred for
 	// one partition in a single step when SnapResumeCache != nil.
 	MaxSnapChunksPerStep int
-	Logger               *slog.Logger
+	// Tier0TargetRPCTimeout bounds lightweight PartitionStatus probes during
+	// unwritable Tier-0 phases (post-freeze / published-unactivated) so a dead
+	// or blackholed target primary triggers prompt rollback/abort to the alive
+	// retained source rather than blocking writes across a full failover window.
+	// Zero defaults to DefaultTier0TargetRPCTimeout.
+	Tier0TargetRPCTimeout time.Duration
+	// Tier0TargetWriteTimeout bounds durable write RPCs (InstallTail,
+	// ActivatePartition) during unwritable Tier-0 phases. Zero defaults to
+	// DefaultTier0TargetWriteTimeout.
+	Tier0TargetWriteTimeout time.Duration
+	Logger                  *slog.Logger
 }
 
 func (cfg PartitionMoveConfig) withDefaults() PartitionMoveConfig {
@@ -277,6 +306,12 @@ func (cfg PartitionMoveConfig) withDefaults() PartitionMoveConfig {
 		if cfg.MaxSnapChunksPerStep <= 0 {
 			cfg.MaxSnapChunksPerStep = DefaultPartMaxSnapChunksPerStep
 		}
+	}
+	if cfg.Tier0TargetRPCTimeout <= 0 {
+		cfg.Tier0TargetRPCTimeout = DefaultTier0TargetRPCTimeout
+	}
+	if cfg.Tier0TargetWriteTimeout <= 0 {
+		cfg.Tier0TargetWriteTimeout = DefaultTier0TargetWriteTimeout
 	}
 	return cfg
 }
@@ -623,9 +658,104 @@ func (o *PartitionMoveOrchestrator) stepAborting(
 	return false, nil
 }
 
+func (o *PartitionMoveOrchestrator) tier0TargetCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if o.cfg.Tier0TargetRPCTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, o.cfg.Tier0TargetRPCTimeout)
+}
+
+func (o *PartitionMoveOrchestrator) tier0TargetWriteCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if o.cfg.Tier0TargetWriteTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, o.cfg.Tier0TargetWriteTimeout)
+}
+
+// confirmTargetPrimaryUnavailableOnWriteErr decides whether an error from a
+// durable Tier-0 write RPC (InstallTail, ActivatePartition) proves the target
+// primary is unavailable and warrants rollback/abort. Definitive transport or
+// role errors return true immediately; DeadlineExceeded triggers a fast
+// PartitionStatus probe (Tier0TargetRPCTimeout) so a slow healthy fsync does
+// not spuriously roll back a live migration.
+func (o *PartitionMoveOrchestrator) confirmTargetPrimaryUnavailableOnWriteErr(
+	ctx context.Context,
+	groupID uint32,
+	partID partition.PartitionID,
+	rpcErr error,
+) bool {
+	if !isTargetPrimaryUnavailableErr(rpcErr, ctx) {
+		return false
+	}
+	if !errors.Is(rpcErr, context.DeadlineExceeded) {
+		return true
+	}
+	probeCtx, cancelProbe := o.tier0TargetCtx(ctx)
+	_, _, probeErr := o.queryStatusAllowAbsent(probeCtx, groupID, partID)
+	cancelProbe()
+	return isTargetPrimaryUnavailableErr(probeErr, ctx)
+}
+
+// isTargetPrimaryUnavailableErr reports whether err from a migration RPC
+// indicates that the group's primary is currently unreachable, dead, fenced,
+// or not serving (as opposed to caller/controller cancellation or an
+// authoritative protocol rejection from a live primary).
+func isTargetPrimaryUnavailableErr(err error, parentCtx context.Context) bool {
+	if err == nil {
+		return false
+	}
+	if parentCtx != nil && parentCtx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, ErrPartStaleEpoch) ||
+		errors.Is(err, ErrPartFutureEpoch) ||
+		errors.Is(err, ErrPartSeqGap) ||
+		errors.Is(err, ErrPartNotFound) ||
+		errors.Is(err, ErrPartReclaimed) ||
+		errors.Is(err, ErrPartFrozen) ||
+		errors.Is(err, ErrInvalidCommand) ||
+		errors.Is(err, ErrInvalidMessage) ||
+		errors.Is(err, ErrNotLeader) ||
+		errors.Is(err, ErrCatchupAborted) ||
+		errors.Is(err, ErrCatchupStalled) ||
+		errors.Is(err, ErrNeedCatchup) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrPeerUnavailable) ||
+		errors.Is(err, ErrPartTargetDead) ||
+		errors.Is(err, ErrNotPrimary) ||
+		errors.Is(err, ErrShardNotFound) ||
+		errors.Is(err, engine.ErrFenced) ||
+		errors.Is(err, engine.ErrEngineClosed) ||
+		errors.Is(err, shard.ErrFenced) ||
+		errors.Is(err, shard.ErrWALHalted) ||
+		errors.Is(err, wal.ErrWALHalted) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var npe *NotPrimaryError
+	if errors.As(err, &npe) {
+		return true
+	}
+	var wse *WrongShardError
+	if errors.As(err, &wse) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
 // stepPublished handles Step 6 activation (ActivatePartition -> AckActivated)
-// or dead-destination rollback (RecoverDeadDest) when Target died or lost its
-// durable copy before Step 6.
+// or dead-destination rollback (RecoverDeadDest) when Target died, lost its
+// primary while Source is open and frozen, or lost its durable copy before Step 6.
 func (o *PartitionMoveOrchestrator) stepPublished(
 	ctx context.Context,
 	raftTerm uint64,
@@ -645,26 +775,77 @@ func (o *PartitionMoveOrchestrator) stepPublished(
 
 	// Always derive ExpectedSeq from durable CP PartitionMigration.FrozenAtSeq
 	// (NEVER fall back to target's reported DurableSeq). When SrcGroupID is
-	// alive, cross-check that the retained frozen source still agrees.
+	// alive, cross-check that the retained frozen source still agrees. If the
+	// source primary is transiently unreachable (e.g. failing over), do not
+	// block activation of a healthy target, and record srcReachable so we only
+	// fast-rollback a dead target primary onto an open source primary.
 	expectedSeq := m.FrozenAtSeq
+	srcReachable := false
 	if o.isGroupAlive(tbl, m.SrcGroupID) {
-		srcStatus, err := o.queryStatus(ctx, m.SrcGroupID, row.PartitionID)
+		srcCtx, cancelSrc := o.tier0TargetCtx(ctx)
+		srcStatus, err := o.queryStatus(srcCtx, m.SrcGroupID, row.PartitionID)
+		cancelSrc()
 		if err != nil {
-			return false, err
-		}
-		if srcStatus.Reclaimed || !srcStatus.Frozen || srcStatus.LocalEpoch != prevEpoch {
-			return false, fmt.Errorf("%w: retained source group %d invalid during Step 6 (frozen=%v reclaimed=%v epoch=%d want=%d)",
-				ErrPartStaleEpoch, m.SrcGroupID, srcStatus.Frozen, srcStatus.Reclaimed, srcStatus.LocalEpoch, prevEpoch)
-		}
-		if srcStatus.FrozenAtSeq != expectedSeq {
-			return false, fmt.Errorf("%w: retained source frozen seq %d != durable CP frozen_at_seq %d",
-				ErrPartSeqGap, srcStatus.FrozenAtSeq, expectedSeq)
+			if !isTargetPrimaryUnavailableErr(err, ctx) {
+				return false, err
+			}
+			o.log().Warn("controller: retained source primary transiently unreachable during Step 6; proceeding with durable CP frozen_at_seq",
+				"partition_id", row.PartitionID,
+				"src_group_id", m.SrcGroupID,
+				"err", err,
+			)
+		} else {
+			if srcStatus.Reclaimed || !srcStatus.Frozen || srcStatus.LocalEpoch != prevEpoch {
+				return false, fmt.Errorf("%w: retained source group %d invalid during Step 6 (frozen=%v reclaimed=%v epoch=%d want=%d)",
+					ErrPartStaleEpoch, m.SrcGroupID, srcStatus.Frozen, srcStatus.Reclaimed, srcStatus.LocalEpoch, prevEpoch)
+			}
+			if srcStatus.FrozenAtSeq != expectedSeq {
+				return false, fmt.Errorf("%w: retained source frozen seq %d != durable CP frozen_at_seq %d",
+					ErrPartSeqGap, srcStatus.FrozenAtSeq, expectedSeq)
+			}
+			srcReachable = true
 		}
 	}
 
-	destStatus, notHosted, err := o.queryStatusAllowAbsent(ctx, m.TargetGroupID, row.PartitionID)
+	recoverIfTargetPrimaryUnreachable := func(rpcErr error) (bool, error) {
+		if !isTargetPrimaryUnavailableErr(rpcErr, ctx) {
+			return false, rpcErr
+		}
+		// If Target already committed AckActivated before crashing or timing
+		// out, Step 6 is already complete and we must NOT roll back.
+		if latestRow, ok := o.coord.Table().Partition(row.PartitionID); ok &&
+			(latestRow.OwnershipEpoch != row.OwnershipEpoch ||
+				latestRow.OwnerGroupID != m.TargetGroupID ||
+				latestRow.OwnerActivated) {
+			return false, nil
+		}
+		if !srcReachable {
+			return false, rpcErr
+		}
+		o.log().Warn("controller: published target primary unreachable before activation; rolling back promptly via RecoverDeadDest",
+			"partition_id", row.PartitionID,
+			"target_group_id", m.TargetGroupID,
+			"src_group_id", m.SrcGroupID,
+			"epoch", row.OwnershipEpoch,
+			"err", rpcErr,
+		)
+		done, recErr := o.proposeRecoverDeadDest(ctx, raftTerm, tbl, row)
+		if recErr != nil {
+			if latestRow, ok := o.coord.Table().Partition(row.PartitionID); ok &&
+				latestRow.OwnershipEpoch == row.OwnershipEpoch &&
+				latestRow.OwnerGroupID == m.TargetGroupID &&
+				latestRow.OwnerActivated {
+				return false, nil
+			}
+		}
+		return done, recErr
+	}
+
+	destCtx, cancelDest := o.tier0TargetCtx(ctx)
+	destStatus, notHosted, err := o.queryStatusAllowAbsent(destCtx, m.TargetGroupID, row.PartitionID)
+	cancelDest()
 	if err != nil {
-		return false, err
+		return recoverIfTargetPrimaryUnreachable(err)
 	}
 	if !notHosted && destStatus.LocalEpoch > row.OwnershipEpoch {
 		return false, fmt.Errorf("%w: published target group %d epoch %d ahead of CP epoch %d",
@@ -702,18 +883,26 @@ func (o *PartitionMoveOrchestrator) stepPublished(
 		return o.proposeRecoverDeadDest(ctx, raftTerm, tbl, row)
 	}
 
-	resp, err := o.transport.ActivatePartition(ctx, m.TargetGroupID, PartActivateReq{
+	actCtx, cancelAct := o.tier0TargetWriteCtx(ctx)
+	resp, err := o.transport.ActivatePartition(actCtx, m.TargetGroupID, PartActivateReq{
 		GroupID:     m.TargetGroupID,
 		PartitionID: row.PartitionID,
 		Epoch:       row.OwnershipEpoch,
 		ExpectedSeq: expectedSeq,
 		TargetGen:   m.TargetGen,
 	})
+	cancelAct()
 	if err != nil {
-		return false, err
+		if !o.confirmTargetPrimaryUnavailableOnWriteErr(ctx, m.TargetGroupID, row.PartitionID, err) {
+			return false, err
+		}
+		return recoverIfTargetPrimaryUnreachable(err)
 	}
 	if rerr := resp.Err.Err(); rerr != nil {
-		return false, rerr
+		if !o.confirmTargetPrimaryUnavailableOnWriteErr(ctx, m.TargetGroupID, row.PartitionID, rerr) {
+			return false, rerr
+		}
+		return recoverIfTargetPrimaryUnreachable(rerr)
 	}
 	if !resp.Activated {
 		return false, nil
@@ -1100,51 +1289,25 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 	// is not held frozen across a cold snapshot copy, unless a replacement group
 	// already holds a warm snapshot at row.OwnershipEpoch.
 	if !o.isGroupAlive(tbl, m.TargetGroupID) {
-		if o.health != nil {
-			if nextTarget, ok := o.health.PickRetargetGroup(tbl, row); ok &&
-				nextTarget != 0 &&
-				nextTarget != m.SrcGroupID &&
-				nextTarget != m.TargetGroupID &&
-				o.isGroupAlive(tbl, nextTarget) {
-				shouldRetarget := o.cfg.AllowFrozenRetarget
-				if !shouldRetarget {
-					candStatus, notHosted, qerr := o.queryStatusAllowAbsent(ctx, nextTarget, row.PartitionID)
-					if qerr == nil && !notHosted && !candStatus.Active && !candStatus.Frozen &&
-						!targetNeedsSnapshot(candStatus, notHosted, row.OwnershipEpoch) {
-						shouldRetarget = true
-					}
-				}
-				if shouldRetarget {
-					if _, err := o.propose(ctx, raftTerm, Command{
-						Type:                   CmdPartitionRetarget,
-						PartitionID:            row.PartitionID,
-						ExpectedOwnershipEpoch: row.OwnershipEpoch,
-						ExpectedTargetGroupID:  m.TargetGroupID,
-						ExpectedTargetGen:      m.TargetGen,
-						NewTargetGroupID:       nextTarget,
-					}); err != nil {
-						return false, err
-					}
-					return false, nil
-				}
-			}
-		}
-		if _, err := o.propose(ctx, raftTerm, Command{
-			Type:                   CmdPartitionAbortMigration,
-			PartitionID:            row.PartitionID,
-			ExpectedOwnershipEpoch: row.OwnershipEpoch,
-			ExpectedTargetGroupID:  m.TargetGroupID,
-			ExpectedTargetGen:      m.TargetGen,
-		}); err != nil {
-			return false, err
-		}
-		return false, nil
+		return o.recoverPostFreezeTargetUnavailable(ctx, raftTerm, tbl, row)
 	}
 
 	// Step 4a: Ensure Target has snapshot installed (required after Retarget
 	// to a fresh group) and all frozen tail batches through frozenAtSeq.
-	destStatus, notHosted, err := o.queryStatusAllowAbsent(ctx, m.TargetGroupID, row.PartitionID)
+	destCtx, cancelDest := o.tier0TargetCtx(ctx)
+	destStatus, notHosted, err := o.queryStatusAllowAbsent(destCtx, m.TargetGroupID, row.PartitionID)
+	cancelDest()
 	if err != nil {
+		if isTargetPrimaryUnavailableErr(err, ctx) {
+			o.log().Warn("controller: post-freeze target primary unreachable; aborting or retargeting promptly",
+				"partition_id", row.PartitionID,
+				"target_group_id", m.TargetGroupID,
+				"src_group_id", m.SrcGroupID,
+				"epoch", row.OwnershipEpoch,
+				"err", err,
+			)
+			return o.recoverPostFreezeTargetUnavailable(ctx, raftTerm, tbl, row)
+		}
 		return false, err
 	}
 	if !notHosted && !destStatus.Reclaimed && (destStatus.Active || destStatus.Frozen) {
@@ -1201,17 +1364,39 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 		if err != nil {
 			return false, err
 		}
-		instResp, err := o.transport.InstallTail(ctx, m.TargetGroupID, PartTailInstallReq{
+		tailCtx, cancelTail := o.tier0TargetWriteCtx(ctx)
+		instResp, err := o.transport.InstallTail(tailCtx, m.TargetGroupID, PartTailInstallReq{
 			GroupID:       m.TargetGroupID,
 			PartitionID:   row.PartitionID,
 			ExpectedEpoch: row.OwnershipEpoch,
 			Batches:       fetchResp.Batches,
 			TargetGen:     m.TargetGen,
 		})
+		cancelTail()
 		if err != nil {
+			if o.confirmTargetPrimaryUnavailableOnWriteErr(ctx, m.TargetGroupID, row.PartitionID, err) {
+				o.log().Warn("controller: post-freeze target primary unreachable during frozen tail install; aborting or retargeting promptly",
+					"partition_id", row.PartitionID,
+					"target_group_id", m.TargetGroupID,
+					"src_group_id", m.SrcGroupID,
+					"epoch", row.OwnershipEpoch,
+					"err", err,
+				)
+				return o.recoverPostFreezeTargetUnavailable(ctx, raftTerm, tbl, row)
+			}
 			return false, err
 		}
 		if rerr := instResp.Err.Err(); rerr != nil {
+			if o.confirmTargetPrimaryUnavailableOnWriteErr(ctx, m.TargetGroupID, row.PartitionID, rerr) {
+				o.log().Warn("controller: post-freeze target primary unavailable during frozen tail install; aborting or retargeting promptly",
+					"partition_id", row.PartitionID,
+					"target_group_id", m.TargetGroupID,
+					"src_group_id", m.SrcGroupID,
+					"epoch", row.OwnershipEpoch,
+					"err", rerr,
+				)
+				return o.recoverPostFreezeTargetUnavailable(ctx, raftTerm, tbl, row)
+			}
 			return false, rerr
 		}
 		if instResp.DurableSeq < lastSeq || instResp.DurableSeq > frozenAtSeq {
@@ -1232,6 +1417,56 @@ func (o *PartitionMoveOrchestrator) stepPostFreeze(
 		ExpectedTargetGroupID:  m.TargetGroupID,
 		ExpectedTargetGen:      m.TargetGen,
 		FrozenAtSeq:            frozenAtSeq,
+	}); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func (o *PartitionMoveOrchestrator) recoverPostFreezeTargetUnavailable(
+	ctx context.Context,
+	raftTerm uint64,
+	tbl *Table,
+	row PartitionRow,
+) (bool, error) {
+	m := row.Migration
+	if o.health != nil {
+		if nextTarget, ok := o.health.PickRetargetGroup(tbl, row); ok &&
+			nextTarget != 0 &&
+			nextTarget != m.SrcGroupID &&
+			nextTarget != m.TargetGroupID &&
+			o.isGroupAlive(tbl, nextTarget) {
+			shouldRetarget := o.cfg.AllowFrozenRetarget
+			if !shouldRetarget {
+				candCtx, cancelCand := o.tier0TargetCtx(ctx)
+				candStatus, notHosted, qerr := o.queryStatusAllowAbsent(candCtx, nextTarget, row.PartitionID)
+				cancelCand()
+				if qerr == nil && !notHosted && !candStatus.Active && !candStatus.Frozen &&
+					!targetNeedsSnapshot(candStatus, notHosted, row.OwnershipEpoch) {
+					shouldRetarget = true
+				}
+			}
+			if shouldRetarget {
+				if _, err := o.propose(ctx, raftTerm, Command{
+					Type:                   CmdPartitionRetarget,
+					PartitionID:            row.PartitionID,
+					ExpectedOwnershipEpoch: row.OwnershipEpoch,
+					ExpectedTargetGroupID:  m.TargetGroupID,
+					ExpectedTargetGen:      m.TargetGen,
+					NewTargetGroupID:       nextTarget,
+				}); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
+		}
+	}
+	if _, err := o.propose(ctx, raftTerm, Command{
+		Type:                   CmdPartitionAbortMigration,
+		PartitionID:            row.PartitionID,
+		ExpectedOwnershipEpoch: row.OwnershipEpoch,
+		ExpectedTargetGroupID:  m.TargetGroupID,
+		ExpectedTargetGen:      m.TargetGen,
 	}); err != nil {
 		return false, err
 	}

@@ -1915,7 +1915,7 @@ func (g *QueueGroup) GroupStats() stqueue.QueueStats {
 				continue
 			}
 			p.mu.RLock()
-			active := !p.reclaimed && p.active
+			active := !p.reclaimed && !p.reclaimFencing && p.active && p.localEpoch.Valid() && p.cpActivatedEpoch >= p.localEpoch
 			p.mu.RUnlock()
 			if !active {
 				continue
