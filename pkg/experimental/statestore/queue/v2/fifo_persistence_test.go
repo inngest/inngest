@@ -401,13 +401,14 @@ func TestRestoreFromCheckpointV4BackwardCompatibility(t *testing.T) {
 	info, err := src.part.Checkpoint(ctx)
 	require.NoError(t, err)
 
-	// Construct an exact v4 payload from the v5 bytes by stripping the trailing
-	// v5 section (fifoPointers: 4 + 1*(82+4) bytes; removedFloorSeq: 8 bytes;
-	// removedItems: 4 bytes) and changing version from 5 -> 4 + recomputing CRC32C.
+	// Construct an exact v4 payload from the v6 bytes by stripping the trailing
+	// v5+v6 sections (fifoPointers: 4 + 1*(82+4) bytes; removedFloorSeq: 8 bytes;
+	// removedItems: 4 bytes; v6 windowedBulkCancels: 4 bytes) and changing
+	// version from 6 -> 4 + recomputing CRC32C.
 	body := bytes.Clone(info.Data[:len(info.Data)-4])
-	v5TrailLen := 4 + (queue.PointerKeyWireLen + 4) + 8 + 4
-	require.Greater(t, len(body), v5TrailLen+6)
-	v4Body := body[:len(body)-v5TrailLen]
+	v5v6TrailLen := 4 + (queue.PointerKeyWireLen + 4) + 8 + 4 + 4
+	require.Greater(t, len(body), v5v6TrailLen+6)
+	v4Body := body[:len(body)-v5v6TrailLen]
 	binary.BigEndian.PutUint16(v4Body[4:6], 4)
 	v4Data := binary.BigEndian.AppendUint32(v4Body, crc32.Checksum(v4Body, crc32cTable))
 

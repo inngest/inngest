@@ -13,13 +13,13 @@ import (
 func (h *accountingHarness) putSeq(seq uint64, buffered bool) {
 	h.t.Helper()
 	e := SpillEntry{
-		QueueID:     1,
-		AtMS:        5000,
-		ItemKey:     makeTestItemKey(1),
-		EnqueueSeq:  seq,
-		WALSeq:      seq,
-		GroupIDHash: accountingGroup,
-		Payload:     makePayload(seq, 700),
+		QueueID:    1,
+		AtMS:       5000,
+		ItemKey:    makeTestItemKey(1),
+		EnqueueSeq: seq,
+		WALSeq:     seq,
+		GroupID:    makeTestGroupID(accountingGroup),
+		Payload:    makePayload(seq, 700),
 	}
 	var err error
 	if buffered {
@@ -53,7 +53,7 @@ func (h *accountingHarness) requireOrderRows(where string, live ...uint64) {
 		}
 		orders[eligKey{atMS: atMS, queueID: qID}]++
 		var xBuf [ExactItemKeyLen]byte
-		raw, ok, err := h.store.index.Get(EncodeExactItemKey(&xBuf, qID, itemKey, ov.EnqueueSeq))
+		raw, ok, err := h.store.index.Get(EncodeExactItemKey(&xBuf, itemKey, ov.EnqueueSeq))
 		if err != nil {
 			return err
 		}
@@ -109,7 +109,7 @@ func TestOrderRowOfReplacedItem(t *testing.T) {
 				h.must(h.store.BulkCancel(ctx, 1, seq))
 				return
 			}
-			h.must(h.store.CancelGroup(ctx, 0, accountingGroup, seq))
+			h.must(h.store.CancelGroup(ctx, 0, makeTestGroupID(accountingGroup), seq))
 		}
 		removeOld := map[string]func(h *accountingHarness){
 			"sweep": func(h *accountingHarness) {

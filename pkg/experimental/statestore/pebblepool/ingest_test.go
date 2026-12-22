@@ -36,22 +36,20 @@ func makeQueueV2EligibilityKey(dueAt uint64, queueID uint64) []byte {
 	return k
 }
 
-func makeQueueV2ItemPrefix(queueID uint64, itemID uint64) []byte {
-	k := make([]byte, 1+8+16)
+func makeQueueV2ItemPrefix(_ uint64, itemID uint64) []byte {
+	k := make([]byte, 1+16)
 	k[0] = QueueV2ItemFamily
-	binary.BigEndian.PutUint64(k[1:9], queueID)
-	binary.BigEndian.PutUint64(k[9:17], itemID)
-	binary.BigEndian.PutUint64(k[17:25], itemID^0xa5a5a5a5a5a5a5a5)
+	binary.BigEndian.PutUint64(k[1:9], itemID)
+	binary.BigEndian.PutUint64(k[9:17], itemID^0xa5a5a5a5a5a5a5a5)
 	return k
 }
 
-func makeQueueV2ItemKey(queueID uint64, itemID uint64, enqueueSeq uint64) []byte {
-	k := make([]byte, 1+8+16+8)
+func makeQueueV2ItemKey(_ uint64, itemID uint64, enqueueSeq uint64) []byte {
+	k := make([]byte, 1+16+8)
 	k[0] = QueueV2ItemFamily
-	binary.BigEndian.PutUint64(k[1:9], queueID)
-	binary.BigEndian.PutUint64(k[9:17], itemID)
-	binary.BigEndian.PutUint64(k[17:25], itemID^0xa5a5a5a5a5a5a5a5)
-	binary.BigEndian.PutUint64(k[25:33], enqueueSeq)
+	binary.BigEndian.PutUint64(k[1:9], itemID)
+	binary.BigEndian.PutUint64(k[9:17], itemID^0xa5a5a5a5a5a5a5a5)
+	binary.BigEndian.PutUint64(k[17:25], enqueueSeq)
 	return k
 }
 
@@ -130,18 +128,18 @@ func TestQueueComparerV2FamilyPrefixesAndBloom(t *testing.T) {
 	require.Greater(t, bytes.Compare(eligSucc, eligPhys), 0)
 	require.Equal(t, len(eligSucc), QueueComparer.Split(eligSucc))
 
-	// 3. Exact item index (0x7B): prefix split = 17 + 1 + 8 + 16 = 42 bytes (prefix and full key with EnqueueSeq).
+	// 3. Exact item index (0x7B): prefix split = 17 + 1 + 16 = 34 bytes (prefix and full key with EnqueueSeq).
 	itemPrefixPhys := EncodeDataKey(nil, prefix, makeQueueV2ItemPrefix(42, 99))
-	require.Equal(t, DataPrefixLen+1+8+16, QueueComparer.Split(itemPrefixPhys))
+	require.Equal(t, DataPrefixLen+1+16, QueueComparer.Split(itemPrefixPhys))
 	itemFullPhys := EncodeDataKey(nil, prefix, makeQueueV2ItemKey(42, 99, 7))
-	require.Equal(t, DataPrefixLen+1+8+16, QueueComparer.Split(itemFullPhys))
+	require.Equal(t, DataPrefixLen+1+16, QueueComparer.Split(itemFullPhys))
 	itemPfx := itemFullPhys[:QueueComparer.Split(itemFullPhys)]
 	itemSucc := QueueComparer.ImmediateSuccessor(nil, itemPfx)
 	require.Greater(t, bytes.Compare(itemSucc, itemFullPhys), 0)
 	require.Equal(t, len(itemSucc), QueueComparer.Split(itemSucc))
 
-	// Carry across all-0xff QueueID+ItemKey bytes: must carry into family byte 0x7B -> 0x7C.
-	itemAllFF := make([]byte, 1+8+16)
+	// Carry across all-0xff ItemKey bytes: must carry into family byte 0x7B -> 0x7C.
+	itemAllFF := make([]byte, 1+16)
 	itemAllFF[0] = QueueV2ItemFamily
 	for i := 1; i < len(itemAllFF); i++ {
 		itemAllFF[i] = 0xff
@@ -151,6 +149,17 @@ func TestQueueComparerV2FamilyPrefixesAndBloom(t *testing.T) {
 	require.Greater(t, bytes.Compare(itemAllFFSucc, itemAllFFPhys), 0)
 	require.Equal(t, len(itemAllFFSucc), QueueComparer.Split(itemAllFFSucc))
 	require.Equal(t, QueueV2MetaFamily, itemAllFFSucc[DataPrefixLen])
+
+	// 3b. Group index (0x78): prefix split = 17 + 1 + 16 = 34 bytes (family + GroupID).
+	groupKey := make([]byte, 1+16+8+16+8)
+	groupKey[0] = QueueV2GroupFamily
+	groupKey[16] = 0x42
+	groupPhys := EncodeDataKey(nil, prefix, groupKey)
+	require.Equal(t, DataPrefixLen+1+16, QueueComparer.Split(groupPhys))
+	groupPfx := groupPhys[:QueueComparer.Split(groupPhys)]
+	groupSucc := QueueComparer.ImmediateSuccessor(nil, groupPfx)
+	require.Greater(t, bytes.Compare(groupSucc, groupPhys), 0)
+	require.Equal(t, len(groupSucc), QueueComparer.Split(groupSucc))
 
 	// 4. Meta family (0x7C): full-key split.
 	metaPhys := EncodeDataKey(nil, prefix, makeQueueV2MetaKey(7))

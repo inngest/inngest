@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
-	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
 
 var (
@@ -56,34 +55,26 @@ func (h *accountingHarness) failIngest(committed bool, race func()) {
 	}
 }
 
-// requireDBCounts compares the row counts per queue and group with the index.
+// requireDBCounts compares the row counts per queue with the index.
 func (h *accountingHarness) requireDBCounts(where string) {
 	h.t.Helper()
 	queues := map[uint64]int64{}
-	groups := map[uint64]int64{}
 	low, up := familyBounds(FamilyExactItem)
 	h.must(h.store.scanRange(low, up, func(k, v []byte) error {
-		qID, _, _, err := DecodeExactItemKey(k)
-		if err != nil {
+		if _, _, err := DecodeExactItemKey(k); err != nil {
 			return err
 		}
 		ev, err := DecodeExactItemVal(v)
 		if err != nil {
 			return err
 		}
-		queues[qID]++
-		if ev.GroupIDHash != 0 && ev.Flags&queue.ItemFlagFinalize == 0 {
-			groups[ev.GroupIDHash]++
-		}
+		queues[ev.QueueID]++
 		return nil
 	}))
 	h.store.metaMu.Lock()
 	defer h.store.metaMu.Unlock()
 	if got, want := fmt.Sprint(h.store.dbQueueCount), fmt.Sprint(queues); got != want {
 		h.t.Errorf("%s: queue row counts %s, want %s", where, got, want)
-	}
-	if got, want := fmt.Sprint(h.store.dbGroupCount), fmt.Sprint(groups); got != want {
-		h.t.Errorf("%s: group row counts %s, want %s", where, got, want)
 	}
 }
 
@@ -100,13 +91,15 @@ func TestFailedIngestRacesWithRemoval(t *testing.T) {
 				h.del(id)
 			}
 		},
-		"group cancel": func(h *accountingHarness) { h.must(h.store.CancelGroup(ctx, 0, accountingGroup, items)) },
-		"bulk cancel":  func(h *accountingHarness) { h.must(h.store.BulkCancel(ctx, 1, items)) },
+		"group cancel": func(h *accountingHarness) {
+			h.must(h.store.CancelGroup(ctx, 0, makeTestGroupID(accountingGroup), items))
+		},
+		"bulk cancel": func(h *accountingHarness) { h.must(h.store.BulkCancel(ctx, 1, items)) },
 		// the cancel record exists, and the maps still contain the items.
 		"cancel before prune": func(h *accountingHarness) {
 			h.store.metaMu.Lock()
 			defer h.store.metaMu.Unlock()
-			h.store.groupCancels[accountingGroup] = items
+			h.store.groupCancels[GroupIDHash64(makeTestGroupID(accountingGroup))] = items
 		},
 		"delete and put again": func(h *accountingHarness) {
 			h.del(1)
@@ -140,7 +133,7 @@ func TestFailedIngestRacesWithRemoval(t *testing.T) {
 					h.failIngest(committed, func() { race(h) })
 					if name == "cancel before prune" {
 						h.store.metaMu.Lock()
-						h.store.pruneCanceledMetaLocked(0, accountingGroup, items, false)
+						h.store.pruneCanceledGroupMetaLocked(makeTestGroupID(accountingGroup), items)
 						h.store.metaMu.Unlock()
 					}
 					h.requireExact("after the failed ingest")

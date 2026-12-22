@@ -23,7 +23,7 @@ func mustBeginCut(t *testing.T, s *Store, cutSeq uint64) CheckpointCut {
 func mustRawExactExists(t *testing.T, idx IndexBackend, qID uint64, key queue.ItemKey, enqSeq uint64) (ExactItemValue, bool) {
 	t.Helper()
 	var buf [ExactItemKeyLen]byte
-	raw, ok, err := idx.Get(EncodeExactItemKey(&buf, qID, key, enqSeq))
+	raw, ok, err := idx.Get(EncodeExactItemKey(&buf, key, enqSeq))
 	if err != nil {
 		t.Fatalf("raw index.Get(0x7B): %v", err)
 	}
@@ -33,6 +33,9 @@ func mustRawExactExists(t *testing.T, idx IndexBackend, qID uint64, key queue.It
 	ev, err := DecodeExactItemVal(raw)
 	if err != nil {
 		t.Fatalf("DecodeExactItemVal: %v", err)
+	}
+	if qID != 0 && ev.QueueID != qID {
+		return ExactItemValue{}, false
 	}
 	return ev, true
 }
@@ -98,12 +101,12 @@ func TestSingleCutDeferredDeletesAndCancelsZeroPebbleIO(t *testing.T) {
 	const (
 		q1 uint64 = 1
 		q2 uint64 = 2
-		g1 uint64 = 0xAA11
 	)
+	g1 := makeTestGroupID(0xAA11)
 	k1, k2, k3 := makeTestItemKey(1), makeTestItemKey(2), makeTestItemKey(3)
 	for _, e := range []SpillEntry{
 		{QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1, Payload: makePayload(1, 256)},
-		{QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 2, WALSeq: 2, GroupIDHash: g1, Payload: makePayload(2, 256)},
+		{QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 2, WALSeq: 2, GroupID: g1, Payload: makePayload(2, 256)},
 		{QueueID: q2, AtMS: 1000, ItemKey: k3, EnqueueSeq: 3, WALSeq: 3, Payload: makePayload(3, 256)},
 	} {
 		if _, err := h.store.PutDirectCold(ctx, e); err != nil {
@@ -151,9 +154,8 @@ func TestSingleCutDeferredDeletesAndCancelsZeroPebbleIO(t *testing.T) {
 	if _, ok := mustRawOrderExists(t, h.store.index, q1, 1000, k1); !ok {
 		t.Fatalf("pre-cut k1 0x79 was mutated in Pebble before CommitCheckpointCut")
 	}
-	var gcBuf [GroupCancelKeyLen]byte
-	if _, ok, err := h.store.index.Get(EncodeGroupCancelKey(&gcBuf, g1)); err != nil || ok {
-		t.Fatalf("uncommitted group cancel leaked to Pebble: ok=%v err=%v", ok, err)
+	if _, ok := mustRawExactExists(t, h.store.index, q1, k2, 2); !ok {
+		t.Fatalf("pre-cut k2 was swept in Pebble before CommitCheckpointCut")
 	}
 	var bcBuf [BulkCancelKeyLen]byte
 	if _, ok, err := h.store.index.Get(EncodeBulkCancelKey(&bcBuf, q2)); err != nil || ok {
@@ -197,8 +199,12 @@ func TestSingleCutDeferredDeletesAndCancelsZeroPebbleIO(t *testing.T) {
 	if _, ok := mustRawExactExists(t, h.store.index, q1, k1, 1); ok {
 		t.Fatalf("k1 still exists in Pebble after CommitCheckpointCut")
 	}
-	if _, ok, err := h.store.index.Get(EncodeGroupCancelKey(&gcBuf, g1)); err != nil || !ok {
-		t.Fatalf("group cancel missing from Pebble after CommitCheckpointCut: ok=%v err=%v", ok, err)
+	if _, ok := mustRawExactExists(t, h.store.index, q1, k2, 2); ok {
+		t.Fatalf("k2 still exists in Pebble after CommitCheckpointCut exact 0x78 sweep")
+	}
+	var gBuf [GroupItemKeyLen]byte
+	if _, ok, err := h.store.index.Get(EncodeGroupItemKey(&gBuf, g1, q1, k2, 2)); err != nil || ok {
+		t.Fatalf("k2 0x78 row still exists in Pebble after CommitCheckpointCut: ok=%v err=%v", ok, err)
 	}
 	if _, ok, err := h.store.index.Get(EncodeBulkCancelKey(&bcBuf, q2)); err != nil || !ok {
 		t.Fatalf("bulk cancel missing from Pebble after CommitCheckpointCut: ok=%v err=%v", ok, err)
@@ -333,12 +339,12 @@ func TestSingleCutFourWayHasOrderCollision(t *testing.T) {
 
 	const (
 		q1 uint64 = 1
-		g1 uint64 = 0x55AA
 	)
+	g1 := makeTestGroupID(0x55AA)
 	k1, k2, k3 := makeTestItemKey(1), makeTestItemKey(2), makeTestItemKey(3)
 	for _, e := range []SpillEntry{
 		{QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1, Payload: makePayload(1, 256)},
-		{QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 2, WALSeq: 2, GroupIDHash: g1, Payload: makePayload(2, 256)},
+		{QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 2, WALSeq: 2, GroupID: g1, Payload: makePayload(2, 256)},
 		{QueueID: q1, AtMS: 1000, ItemKey: k3, EnqueueSeq: 3, WALSeq: 3, Payload: makePayload(3, 256)},
 	} {
 		if _, err := h.store.PutDirectCold(ctx, e); err != nil {
@@ -369,7 +375,7 @@ func TestSingleCutFourWayHasOrderCollision(t *testing.T) {
 		t.Fatalf("CancelGroup(g1, 5): %v", err)
 	}
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 6, WALSeq: 6, GroupIDHash: g1, Payload: makePayload(6, 256),
+		QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 6, WALSeq: 6, GroupID: g1, Payload: makePayload(6, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(k2, seq=6): %v", err)
 	}
@@ -472,8 +478,8 @@ func TestSingleCutCrashBeforeCommitAndIdempotency(t *testing.T) {
 
 	const (
 		q1 uint64 = 1
-		g1 uint64 = 0xCAFE
 	)
+	g1 := makeTestGroupID(0xCAFE)
 	k1, k2, k3 := makeTestItemKey(1), makeTestItemKey(2), makeTestItemKey(3)
 	for _, e := range []SpillEntry{
 		{QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1, Payload: makePayload(1, 256)},
@@ -617,12 +623,12 @@ func TestSingleCutGCSegmentSafetyInvariants(t *testing.T) {
 
 	const (
 		q1 uint64 = 1
-		g1 uint64 = 0xBEEF
 	)
+	g1 := makeTestGroupID(0xBEEF)
 	k1, k2 := makeTestItemKey(1), makeTestItemKey(2)
 	for _, e := range []SpillEntry{
 		{QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1, Payload: makePayload(1, 512)},
-		{QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 2, WALSeq: 2, GroupIDHash: g1, Payload: makePayload(2, 512)},
+		{QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 2, WALSeq: 2, GroupID: g1, Payload: makePayload(2, 512)},
 	} {
 		if _, err := h.store.PutDirectCold(ctx, e); err != nil {
 			t.Fatalf("PutDirectCold: %v", err)
@@ -713,14 +719,14 @@ func TestSingleCutGCSegmentSafetyInvariants(t *testing.T) {
 
 	// Now commit cut4:
 	// - k1 is deleted from Pebble and decrements seg2's manifest (NOT stale seg1!).
-	// - CancelGroup(g1, 3) commits to Pebble so GC can now sweep k2 on seg2 and recycle seg2!
+	// - CancelGroup(g1, 3) eagerly sweeps k2 via [0x78|g1] so seg2 hits LiveCount=0 and GC recycles seg2!
 	// - kRW commits to Pebble on segRW, unpinning segRW from inFlightCut!
 	if err := h.store.CommitCheckpointCut(ctx, cut4); err != nil {
 		t.Fatalf("CommitCheckpointCut(4): %v", err)
 	}
 	m2, ok := h.store.SegmentManifest(seg2)
-	if !ok || m2.LiveCount != 1 {
-		t.Fatalf("seg2 manifest after CommitCheckpointCut(4): ok=%v m=%+v (want LiveCount=1 for k2)", ok, m2)
+	if !ok || m2.LiveCount != 0 {
+		t.Fatalf("seg2 manifest after CommitCheckpointCut(4): ok=%v m=%+v (want LiveCount=0 after eager 0x78 sweep of k2)", ok, m2)
 	}
 	if _, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{RelocateLiveRatio: 0.99}); err != nil {
 		t.Fatalf("RunMaintenanceGC post-cut4: %v", err)
@@ -1037,8 +1043,8 @@ func TestSingleCutOverlayCancelCollisionAtZeroEffCut(t *testing.T) {
 
 	const (
 		q1 uint64 = 1
-		g1 uint64 = 0x7777
 	)
+	g1 := makeTestGroupID(0x7777)
 	k1 := makeTestItemKey(1)
 	k2 := makeTestItemKey(2)
 
@@ -1047,7 +1053,7 @@ func TestSingleCutOverlayCancelCollisionAtZeroEffCut(t *testing.T) {
 
 	// 1. Pebble collision at effCut == 0: Put(k1, seq=2) -> FlushPendingSST -> CancelGroup(g1, 5) -> Put(k1, seq=9).
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 2, WALSeq: 2, GroupIDHash: g1, Payload: makePayload(2, 256),
+		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 2, WALSeq: 2, GroupID: g1, Payload: makePayload(2, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(k1, seq=2): %v", err)
 	}
@@ -1057,7 +1063,7 @@ func TestSingleCutOverlayCancelCollisionAtZeroEffCut(t *testing.T) {
 
 	// 2. Also test in-memory pendingExact collision at effCut == 0: Put(k2, seq=3) left in pendingExact!
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 3, WALSeq: 3, GroupIDHash: g1, Payload: makePayload(3, 256),
+		QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 3, WALSeq: 3, GroupID: g1, Payload: makePayload(3, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(k2, seq=3): %v", err)
 	}
@@ -1072,12 +1078,12 @@ func TestSingleCutOverlayCancelCollisionAtZeroEffCut(t *testing.T) {
 
 	// Re-enqueue BOTH k1(seq=9) and k2(seq=10) at the EXACT SAME AtMS=1000!
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 9, WALSeq: 9, GroupIDHash: g1, Payload: makePayload(9, 256),
+		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 9, WALSeq: 9, GroupID: g1, Payload: makePayload(9, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(k1, seq=9): %v", err)
 	}
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 10, WALSeq: 10, GroupIDHash: g1, Payload: makePayload(10, 256),
+		QueueID: q1, AtMS: 1000, ItemKey: k2, EnqueueSeq: 10, WALSeq: 10, GroupID: g1, Payload: makePayload(10, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(k2, seq=10): %v", err)
 	}
@@ -1132,11 +1138,11 @@ func TestSingleCutWALFloorNeverMixesPartitionSeqOrStaleAppliedWAL(t *testing.T) 
 	const (
 		q1 uint64 = 1
 		q2 uint64 = 2
-		g1 uint64 = 0x1234
 	)
+	g1 := makeTestGroupID(0x1234)
 	k1 := makeTestItemKey(1)
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 10, GroupIDHash: g1, Payload: makePayload(1, 128),
+		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 10, GroupID: g1, Payload: makePayload(1, 128),
 	}); err != nil {
 		t.Fatalf("PutDirectCold: %v", err)
 	}
@@ -1409,8 +1415,8 @@ func TestSingleCutSameSeqCancelAndMutSeqZeroFailClosed(t *testing.T) {
 	const (
 		q1 uint64 = 1
 		q2 uint64 = 2
-		g1 uint64 = 0x9999
 	)
+	g1 := makeTestGroupID(0x9999)
 	h.store.EnableSingleCut(5)
 	if err := h.store.CommitCheckpointCut(ctx, CheckpointCut{CutSeq: 5, CutGen: 1}); err != nil {
 		t.Fatalf("CommitCheckpointCut(5): %v", err)
@@ -1749,7 +1755,7 @@ func TestSingleCutConcurrentFlushAndCommitCutRace(t *testing.T) {
 	rawExact := make(map[exactKey]ExactItemValue)
 	low, up := familyBounds(FamilyExactItem)
 	if err := h.store.scanRange(low, up, func(k, v []byte) error {
-		qID, ik, enqSeq, err := DecodeExactItemKey(k)
+		ik, enqSeq, err := DecodeExactItemKey(k)
 		if err != nil {
 			return err
 		}
@@ -1757,7 +1763,7 @@ func TestSingleCutConcurrentFlushAndCommitCutRace(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		rawExact[exactKey{queueID: qID, itemKey: ik, enqueueSeq: enqSeq}] = ev
+		rawExact[exactKey{queueID: ev.QueueID, itemKey: ik, enqueueSeq: enqSeq}] = ev
 		return nil
 	}); err != nil {
 		t.Fatalf("scan 0x7B: %v", err)
@@ -1930,13 +1936,13 @@ func TestSingleCutOrderRewriteDeletesSupersededExactRow(t *testing.T) {
 
 	const (
 		q1 uint64 = 1
-		g1 uint64 = 0xDEAD
 	)
+	g1 := makeTestGroupID(0xDEAD)
 	k1 := makeTestItemKey(1)
 
 	// Enqueue gen1(seq=1) in group g1 and commit cut 1.
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1, GroupIDHash: g1, Payload: makePayload(1, 256),
+		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1, GroupID: g1, Payload: makePayload(1, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(seq=1): %v", err)
 	}
@@ -1953,7 +1959,7 @@ func TestSingleCutOrderRewriteDeletesSupersededExactRow(t *testing.T) {
 		t.Fatalf("CancelGroup: %v", err)
 	}
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 3, WALSeq: 3, GroupIDHash: g1, Payload: makePayload(3, 256),
+		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 3, WALSeq: 3, GroupID: g1, Payload: makePayload(3, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(seq=3): %v", err)
 	}
@@ -2277,14 +2283,14 @@ func TestSingleCutSC_P0_2_OpenWithoutSingleCutFlagPreservesSealedRewrite(t *test
 
 	const (
 		q1 uint64 = 1
-		g1 uint64 = 0xCAFE
 	)
+	g1 := makeTestGroupID(0xCAFE)
 	k1 := makeTestItemKey(1)
 	gen2Payload := makePayload(2, 512)
 
 	// Gen 1 flushed & sealed before any checkpoint (AppliedCutSeq == 0).
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1, GroupIDHash: g1, Payload: makePayload(1, 512),
+		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1, GroupID: g1, Payload: makePayload(1, 512),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(1): %v", err)
 	}
@@ -2303,7 +2309,7 @@ func TestSingleCutSC_P0_2_OpenWithoutSingleCutFlagPreservesSealedRewrite(t *test
 		t.Fatalf("CancelGroup: %v", err)
 	}
 	rwItem, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 3, WALSeq: 3, GroupIDHash: g1, Payload: gen2Payload,
+		QueueID: q1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 3, WALSeq: 3, GroupID: g1, Payload: gen2Payload,
 	})
 	if err != nil {
 		t.Fatalf("PutDirectCold(3): %v", err)

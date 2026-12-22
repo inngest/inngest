@@ -149,21 +149,21 @@ func TestCancelGroupAndBulkCancelPruneWithoutRewritingUnrelatedSegments(t *testi
 
 	const (
 		unrelatedQueue uint64 = 1
-		unrelatedGroup uint64 = 0xaaaa_1111
 	)
+	unrelatedGroup := makeTestGroupID(0xaaaa_1111)
 
 	// Segment 1: one long-lived unrelated cold item at EnqueueSeq=1.
 	unrelatedKey := makeTestItemKey(1)
 	unrelatedPayload := makePayload(1, 256)
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID:     unrelatedQueue,
-		AtMS:        10_000,
-		ItemKey:     unrelatedKey,
-		EnqueueSeq:  1,
-		WALSeq:      1,
-		GroupIDHash: unrelatedGroup,
-		EncodedLen:  256,
-		Payload:     unrelatedPayload,
+		QueueID:    unrelatedQueue,
+		AtMS:       10_000,
+		ItemKey:    unrelatedKey,
+		EnqueueSeq: 1,
+		WALSeq:     1,
+		GroupID:    unrelatedGroup,
+		EncodedLen: 256,
+		Payload:    unrelatedPayload,
 	}); err != nil {
 		t.Fatalf("PutDirectCold unrelated: %v", err)
 	}
@@ -185,14 +185,14 @@ func TestCancelGroupAndBulkCancelPruneWithoutRewritingUnrelatedSegments(t *testi
 	for g := uint64(0); g < 500; g++ {
 		seq++
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-			QueueID:     2 + (g % 5),
-			AtMS:        20_000 + int64(g),
-			ItemKey:     makeTestItemKey(seq),
-			EnqueueSeq:  seq,
-			WALSeq:      seq,
-			GroupIDHash: 0x2000 + g,
-			EncodedLen:  256,
-			Payload:     makePayload(seq, 256),
+			QueueID:    2 + (g % 5),
+			AtMS:       20_000 + int64(g),
+			ItemKey:    makeTestItemKey(seq),
+			EnqueueSeq: seq,
+			WALSeq:     seq,
+			GroupID:    makeTestGroupID(0x2000 + g),
+			EncodedLen: 256,
+			Payload:    makePayload(seq, 256),
 		}); err != nil {
 			t.Fatalf("PutDirectCold group %d: %v", g, err)
 		}
@@ -201,14 +201,14 @@ func TestCancelGroupAndBulkCancelPruneWithoutRewritingUnrelatedSegments(t *testi
 		for j := 0; j < 5; j++ {
 			seq++
 			if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-				QueueID:     q,
-				AtMS:        30_000 + int64(j),
-				ItemKey:     makeTestItemKey(seq),
-				EnqueueSeq:  seq,
-				WALSeq:      seq,
-				GroupIDHash: 0x9000 + q,
-				EncodedLen:  256,
-				Payload:     makePayload(seq, 256),
+				QueueID:    q,
+				AtMS:       30_000 + int64(j),
+				ItemKey:    makeTestItemKey(seq),
+				EnqueueSeq: seq,
+				WALSeq:     seq,
+				GroupID:    makeTestGroupID(0x9000 + q),
+				EncodedLen: 256,
+				Payload:    makePayload(seq, 256),
 			}); err != nil {
 				t.Fatalf("PutDirectCold bulk q=%d: %v", q, err)
 			}
@@ -223,11 +223,13 @@ func TestCancelGroupAndBulkCancelPruneWithoutRewritingUnrelatedSegments(t *testi
 
 	cancelSeq := seq + 100
 	// Fire 500 CancelGroups for empty runs (zero cold items) and 500 for populated runs.
+	// With 0x78 exact group index, CancelGroup eagerly sweeps matching rows and writes
+	// ZERO 0x7C|0x02 tombstones.
 	for g := uint64(0); g < 500; g++ {
-		if err := h.store.CancelGroup(ctx, 0, 0x5000+g, cancelSeq+g); err != nil {
+		if err := h.store.CancelGroup(ctx, 0, makeTestGroupID(0x5000+g), cancelSeq+g); err != nil {
 			t.Fatalf("CancelGroup empty %d: %v", g, err)
 		}
-		if err := h.store.CancelGroup(ctx, 0, 0x2000+g, cancelSeq+500+g); err != nil {
+		if err := h.store.CancelGroup(ctx, 0, makeTestGroupID(0x2000+g), cancelSeq+500+g); err != nil {
 			t.Fatalf("CancelGroup populated %d: %v", g, err)
 		}
 	}
@@ -243,14 +245,14 @@ func TestCancelGroupAndBulkCancelPruneWithoutRewritingUnrelatedSegments(t *testi
 	newerSeq := cancelSeq + 3000
 	newerKey := makeTestItemKey(newerSeq)
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID:     10,
-		AtMS:        40_000,
-		ItemKey:     newerKey,
-		EnqueueSeq:  newerSeq,
-		WALSeq:      newerSeq,
-		GroupIDHash: 0x7777,
-		EncodedLen:  256,
-		Payload:     makePayload(newerSeq, 256),
+		QueueID:    10,
+		AtMS:       40_000,
+		ItemKey:    newerKey,
+		EnqueueSeq: newerSeq,
+		WALSeq:     newerSeq,
+		GroupID:    makeTestGroupID(0x7777),
+		EncodedLen: 256,
+		Payload:    makePayload(newerSeq, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold newer q=10: %v", err)
 	}
@@ -261,7 +263,7 @@ func TestCancelGroupAndBulkCancelPruneWithoutRewritingUnrelatedSegments(t *testi
 		t.Fatalf("FlushPendingSST newer: %v", err)
 	}
 
-	var totalPrunedGroups, totalPrunedBulks int
+	var totalPrunedBulks int
 	for tick := 0; tick < 8; tick++ {
 		st, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{
 			MaxRelocateSegments: 16,
@@ -269,16 +271,12 @@ func TestCancelGroupAndBulkCancelPruneWithoutRewritingUnrelatedSegments(t *testi
 		if err != nil {
 			t.Fatalf("RunMaintenanceGC tick %d: %v", tick, err)
 		}
-		totalPrunedGroups += st.PrunedGroupCancels
 		totalPrunedBulks += st.PrunedBulkCancels
 		if st.RelocatedSegments == 0 && st.RecycledSegments == 0 && st.PrunedGroupCancels == 0 && st.PrunedBulkCancels == 0 {
 			break
 		}
 	}
 
-	if totalPrunedGroups != 1000 {
-		t.Fatalf("totalPrunedGroups = %d, want 1000", totalPrunedGroups)
-	}
 	if totalPrunedBulks != 8 {
 		t.Fatalf("totalPrunedBulks = %d, want 8", totalPrunedBulks)
 	}
@@ -474,36 +472,36 @@ func TestCancelGroupOMatchedWith50kPendingItems(t *testing.T) {
 	defer h.close()
 
 	const (
-		totalPending        = 50_000
-		targetGroup  uint64 = 0xdead_beef
-		targetCount         = 5
+		totalPending = 50_000
+		targetCount  = 5
 	)
+	targetGroup := makeTestGroupID(0xdead_beef)
 
 	// Populate 50k pending items directly into pendingDelta across unrelated groups.
 	items := make([]ColdItem, 0, totalPending+targetCount)
 	for i := uint64(1); i <= totalPending; i++ {
 		items = append(items, ColdItem{
-			QueueID:     1 + (i % 16),
-			AtMS:        10_000 + int64(i),
-			ItemKey:     makeTestItemKey(i),
-			EnqueueSeq:  i,
-			WALSeq:      i,
-			EncodedLen:  64,
-			GroupIDHash: 0x1000 + (i % 10_000),
-			Ref:         coldlog.PayloadRef{SegmentID: 1, Offset: 4096, Length: 64},
+			QueueID:    1 + (i % 16),
+			AtMS:       10_000 + int64(i),
+			ItemKey:    makeTestItemKey(i),
+			EnqueueSeq: i,
+			WALSeq:     i,
+			EncodedLen: 64,
+			GroupID:    makeTestGroupID(0x1000 + (i % 10_000)),
+			Ref:        coldlog.PayloadRef{SegmentID: 1, Offset: 4096, Length: 64},
 		})
 	}
 	for i := uint64(1); i <= targetCount; i++ {
 		seq := totalPending + i
 		items = append(items, ColdItem{
-			QueueID:     1,
-			AtMS:        10_000 + int64(seq),
-			ItemKey:     makeTestItemKey(seq),
-			EnqueueSeq:  seq,
-			WALSeq:      seq,
-			EncodedLen:  64,
-			GroupIDHash: targetGroup,
-			Ref:         coldlog.PayloadRef{SegmentID: 1, Offset: 4096, Length: 64},
+			QueueID:    1,
+			AtMS:       10_000 + int64(seq),
+			ItemKey:    makeTestItemKey(seq),
+			EnqueueSeq: seq,
+			WALSeq:     seq,
+			EncodedLen: 64,
+			GroupID:    targetGroup,
+			Ref:        coldlog.PayloadRef{SegmentID: 1, Offset: 4096, Length: 64},
 		})
 	}
 	h.store.insertPendingItems(StreamKindImmediate, items)
@@ -516,7 +514,7 @@ func TestCancelGroupOMatchedWith50kPendingItems(t *testing.T) {
 	// 50,000 pending items. O(N) scanning would iterate 10,000,000 map entries.
 	start := time.Now()
 	for i := uint64(0); i < 199; i++ {
-		if err := h.store.CancelGroup(ctx, 0, 0x9000_0000+i, totalPending+100); err != nil {
+		if err := h.store.CancelGroup(ctx, 0, makeTestGroupID(0x9000_0000+i), totalPending+100); err != nil {
 			t.Fatalf("CancelGroup miss %d: %v", i, err)
 		}
 	}
@@ -724,13 +722,13 @@ func TestRecoverySweepsCanceledExactKeysPointingAtMissingSegment(t *testing.T) {
 	defer h.close()
 
 	const (
-		qID   uint64 = 19
-		gHash uint64 = 0xfeed_face
+		qID uint64 = 19
 	)
+	gID := makeTestGroupID(0xfeed_face)
 	for i := uint64(1); i <= 4; i++ {
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID: qID, AtMS: 5000, ItemKey: makeTestItemKey(i),
-			EnqueueSeq: i, WALSeq: i, GroupIDHash: gHash, EncodedLen: 128, Payload: makePayload(i, 128),
+			EnqueueSeq: i, WALSeq: i, GroupID: gID, EncodedLen: 128, Payload: makePayload(i, 128),
 		}); err != nil {
 			t.Fatalf("PutDirectCold %d: %v", i, err)
 		}
@@ -743,8 +741,8 @@ func TestRecoverySweepsCanceledExactKeysPointingAtMissingSegment(t *testing.T) {
 	}
 	segID := h.store.ListSegmentManifests()[0].SegmentID
 
-	if err := h.store.CancelGroup(ctx, 0, gHash, 10); err != nil {
-		t.Fatalf("CancelGroup: %v", err)
+	if err := h.store.BulkCancel(ctx, qID, 10); err != nil {
+		t.Fatalf("BulkCancel: %v", err)
 	}
 	if err := h.store.FlushIndex(ctx); err != nil {
 		t.Fatalf("FlushIndex: %v", err)
@@ -795,8 +793,8 @@ func TestRecoverySweepsCanceledExactKeysPointingAtMissingSegment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunMaintenanceGC: %v", err)
 	}
-	if gcStats.PrunedGroupCancels != 1 {
-		t.Fatalf("PrunedGroupCancels = %d, want 1", gcStats.PrunedGroupCancels)
+	if gcStats.PrunedBulkCancels != 1 {
+		t.Fatalf("PrunedBulkCancels = %d, want 1", gcStats.PrunedBulkCancels)
 	}
 }
 
@@ -1372,16 +1370,16 @@ func TestInFlightReputIngestionAndOrderCleanup(t *testing.T) {
 		defer h.close()
 
 		const (
-			qID   uint64 = 73
-			seq   uint64 = 10
-			atMS  int64  = 7000
-			gOld  uint64 = 0x111
-			gTemp uint64 = 0x222
+			qID  uint64 = 73
+			seq  uint64 = 10
+			atMS int64  = 7000
 		)
+		gOld := makeTestGroupID(0x111)
+		gTemp := makeTestGroupID(0x222)
 		key := makeTestItemKey(73)
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID: qID, AtMS: atMS, ItemKey: key, EnqueueSeq: seq, WALSeq: 10,
-			GroupIDHash: gOld, EncodedLen: 128, Payload: makePayload(1, 128),
+			GroupID: gOld, EncodedLen: 128, Payload: makePayload(1, 128),
 		}); err != nil {
 			t.Fatalf("PutDirectCold v1: %v", err)
 		}
@@ -1410,7 +1408,7 @@ func TestInFlightReputIngestionAndOrderCleanup(t *testing.T) {
 		// Re-put v2 in memory with gTemp, then cancel gTemp before v2 ever reaches Pebble.
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID: qID, AtMS: atMS, ItemKey: key, EnqueueSeq: seq, WALSeq: 12,
-			GroupIDHash: gTemp, EncodedLen: 128, Payload: makePayload(2, 128),
+			GroupID: gTemp, EncodedLen: 128, Payload: makePayload(2, 128),
 		}); err != nil {
 			close(release)
 			t.Fatalf("PutDirectCold v2: %v", err)
@@ -1493,16 +1491,16 @@ func TestUngroupedAndFinalizeSegmentsNotRewrittenByCancelGroup(t *testing.T) {
 	})
 	defer h.close()
 
-	// Segment 1: ungrouped item (GroupIDHash == 0) + finalize item.
+	// Segment 1: ungrouped item (GroupID == zero) + finalize item.
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: 1, AtMS: 1000, ItemKey: makeTestItemKey(1), EnqueueSeq: 1, WALSeq: 1,
-		GroupIDHash: 0, EncodedLen: 256, Payload: makePayload(1, 256),
+		GroupID: [16]byte{}, EncodedLen: 256, Payload: makePayload(1, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold ungrouped: %v", err)
 	}
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: 1, AtMS: 1001, ItemKey: makeTestItemKey(2), EnqueueSeq: 2, WALSeq: 2,
-		GroupIDHash: 0x3333, Flags: queue.ItemFlagFinalize, EncodedLen: 256, Payload: makePayload(2, 256),
+		GroupID: makeTestGroupID(0x3333), Flags: queue.ItemFlagFinalize, EncodedLen: 256, Payload: makePayload(2, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold finalize: %v", err)
 	}
@@ -1514,10 +1512,10 @@ func TestUngroupedAndFinalizeSegmentsNotRewrittenByCancelGroup(t *testing.T) {
 	}
 	seg1ID := h.store.ListSegmentManifests()[0].SegmentID
 
-	// Segment 2: active (unsealed) segment with grouped item so CancelGroup(0x4444) stays active.
+	// Segment 2: active (unsealed) segment with grouped item.
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: 2, AtMS: 2000, ItemKey: makeTestItemKey(3), EnqueueSeq: 3, WALSeq: 3,
-		GroupIDHash: 0x4444, EncodedLen: 256, Payload: makePayload(3, 256),
+		GroupID: makeTestGroupID(0x4444), EncodedLen: 256, Payload: makePayload(3, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold grouped: %v", err)
 	}
@@ -1527,7 +1525,7 @@ func TestUngroupedAndFinalizeSegmentsNotRewrittenByCancelGroup(t *testing.T) {
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST seg2: %v", err)
 	}
-	if err := h.store.CancelGroup(ctx, 0, 0x4444, 100); err != nil {
+	if err := h.store.CancelGroup(ctx, 0, makeTestGroupID(0x4444), 100); err != nil {
 		t.Fatalf("CancelGroup 0x4444: %v", err)
 	}
 

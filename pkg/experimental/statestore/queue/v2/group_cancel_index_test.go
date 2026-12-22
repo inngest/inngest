@@ -12,27 +12,15 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/zeebo/xxh3"
 )
 
-func assertGroupCancelHashesMatch(t *testing.T, tr *trackerStore, wantGroups int) {
+func assertGroupCancelsCount(t *testing.T, tr *trackerStore, wantGroups int) {
 	t.Helper()
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	if len(tr.groupCancels) != wantGroups {
 		t.Fatalf("groupCancels has %d entries, want %d", len(tr.groupCancels), wantGroups)
-	}
-	want := make(map[uint64]uint64)
-	for gid, ent := range tr.groupCancels {
-		h := groupIDHash64(gid)
-		want[h] = max(want[h], ent.seq)
-	}
-	if len(want) != len(tr.groupCancelHashes) {
-		t.Fatalf("groupCancelHashes has %d entries, want %d", len(tr.groupCancelHashes), len(want))
-	}
-	for h, seq := range want {
-		if got := tr.groupCancelHashes[h]; got != seq {
-			t.Fatalf("groupCancelHashes[%x] = %d, want %d", h, got, seq)
-		}
 	}
 }
 
@@ -47,7 +35,7 @@ func TestColdCandidateFilterCostIndependentOfGroupCancelCount(t *testing.T) {
 		items := make([]coldstore.ColdItem, 32)
 		for i := range items {
 			items[i].EnqueueSeq = uint64(i + 1)
-			items[i].GroupIDHash = uint64(i + 12345)
+			binary.BigEndian.PutUint64(items[i].GroupID[8:], uint64(i+1_000_000))
 		}
 		dst := make([]coldstore.ColdItem, 0, len(items))
 		best := time.Duration(math.MaxInt64)
@@ -58,8 +46,8 @@ func TestColdCandidateFilterCostIndependentOfGroupCancelCount(t *testing.T) {
 				if len(kept) != len(items) || needPayload {
 					t.Fatalf("kept=%d needPayload=%v, want %d live items and no payload check", len(kept), needPayload, len(items))
 				}
-				if tr.isGroupHashCanceledAt(items[0].GroupIDHash, 1) {
-					t.Fatal("live group hash reported as canceled")
+				if tr.isGroupCanceledAt(items[0].GroupID, 1) {
+					t.Fatal("live group reported as canceled")
 				}
 			}
 			best = min(best, time.Since(start))
@@ -73,7 +61,7 @@ func TestColdCandidateFilterCostIndependentOfGroupCancelCount(t *testing.T) {
 	}
 }
 
-func TestGroupCancelHashesFollowAddPruneAndRestore(t *testing.T) {
+func TestGroupCancelsPrunedAcrossCheckpointBehindSleeper(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC))
 	r := newTestReplica(t, 911, clk, 911, 1, RolePrimary, nil)
@@ -97,69 +85,75 @@ func TestGroupCancelHashesFollowAddPruneAndRestore(t *testing.T) {
 		cancel(i + 1)
 	}
 	cancel(3) // a repeated cancel raises the sequence of the same group.
-	assertGroupCancelHashesMatch(t, r.part.tracker, 20)
+	assertGroupCancelsCount(t, r.part.tracker, 20)
 
+	// Under Single-Cut + 0x78 exact group index, Checkpoint eagerly sweeps all
+	// pre-cut group cancels and prunes tracker.groupCancels to 0 even while an
+	// unrelated sleeping cold job remains!
 	if _, err := r.part.Checkpoint(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// the restored partition has its cancels only from the checkpoint file.
-	crashAndReopenWithSpies(t, r, 911, 1, RolePrimary, nil)
-	assertGroupCancelHashesMatch(t, r.part.tracker, 20)
+	assertGroupCancelsCount(t, r.part.tracker, 0)
 
-	tr := r.part.tracker
-	tr.mu.Lock()
-	third := tr.groupCancels[makeGroupID(now, 3)].seq
-	tr.mu.Unlock()
-	// the repeated cancel is the newest, so it is the only one that stays.
-	if !tr.pruneScopeCancelsUpTo(third-1, 0, true) {
+	// Restored partition also has 0 groupCancels from checkpoint.bin.
+	crashAndReopenWithSpies(t, r, 911, 1, RolePrimary, nil)
+	assertGroupCancelsCount(t, r.part.tracker, 0)
+
+	// Verify tracker prune semantics directly.
+	tr := newTrackerStore()
+	g1 := makeGroupID(now, 1)
+	g3 := makeGroupID(now, 3)
+	tr.addGroupCancel(g1, 10, 10)
+	tr.addGroupCancel(g3, 25, 25)
+	if !tr.pruneScopeCancelsUpTo(24, 0, false, nil) {
 		t.Fatal("prune removed nothing")
 	}
-	assertGroupCancelHashesMatch(t, tr, 1)
-	if !tr.pruneScopeCancelsUpTo(third, 0, true) {
+	assertGroupCancelsCount(t, tr, 1)
+	if !tr.pruneScopeCancelsUpTo(25, 0, false, nil) {
 		t.Fatal("prune removed nothing")
 	}
-	assertGroupCancelHashesMatch(t, tr, 0)
+	assertGroupCancelsCount(t, tr, 0)
 }
 
-// one canceled group can be pruned while another canceled group with the same
-// hash stays.  its old jobs must stay hidden and newer jobs must stay visible.
-func TestGroupCancelHashCollisionKeepsRemainingCancel(t *testing.T) {
+// A11: Two distinct 16-byte GroupIDs that collide under xxh3 64-bit hash must
+// NEVER affect each other when filtering or pruning exact group cancels.
+func TestGroupCancelExactMatchNoHashCollision(t *testing.T) {
 	first := [16]byte{0xb8, 0x39, 0x42, 0xea, 0x7b, 0x73, 0x82, 0x67, 0x5d, 0x17, 0xb5, 0x08, 0x3b, 0xbc, 0x56, 0xaf}
 	second := [16]byte{0xb9, 0x39, 0x42, 0xea, 0x7b, 0x73, 0x82, 0x67, 0xf4, 0xd8, 0xd0, 0x0b, 0x3b, 0xbc, 0x56, 0xae}
-	gHash := groupIDHash64(first)
-	if first == second || groupIDHash64(second) != gHash {
-		t.Fatal("the two groups must be different and have the same hash")
+	if first == second || xxh3.Hash(first[:]) != xxh3.Hash(second[:]) {
+		t.Fatal("the two groups must be different and share the same 64-bit xxh3 hash")
 	}
-	for _, prunedFirst := range []bool{true, false} {
-		t.Run(fmt.Sprintf("prunedFirst=%v", prunedFirst), func(t *testing.T) {
+	for _, cancelFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cancelFirst=%v", cancelFirst), func(t *testing.T) {
 			tr := newTrackerStore()
-			old, kept := first, second
-			if !prunedFirst {
-				old, kept = second, first
+			canceled, live := first, second
+			if !cancelFirst {
+				canceled, live = second, first
 			}
-			tr.addGroupCancel(kept, 20, 20)
-			tr.addGroupCancel(old, 10, 10)
-			check := func(label string) {
-				t.Helper()
-				items := []coldstore.ColdItem{
-					{GroupIDHash: gHash, EnqueueSeq: 5},
-					{GroupIDHash: gHash, EnqueueSeq: 20},
-					{GroupIDHash: gHash, EnqueueSeq: 21},
-				}
-				got, needPayload := tr.filterColdCandidatesMeta(queue.PointerKey{}, items, nil)
-				if len(got) != 1 || got[0].EnqueueSeq != 21 || needPayload {
-					t.Fatalf("%s: visible jobs %+v needPayload=%v, want only sequence 21", label, got, needPayload)
-				}
-				if !tr.isGroupHashCanceledAt(gHash, 20) || tr.isGroupHashCanceledAt(gHash, 21) {
-					t.Fatalf("%s: wrong cancel sequence for the shared hash", label)
-				}
+			tr.addGroupCancel(canceled, 20, 20)
+			items := []coldstore.ColdItem{
+				{GroupID: canceled, EnqueueSeq: 5},
+				{GroupID: canceled, EnqueueSeq: 20},
+				{GroupID: canceled, EnqueueSeq: 21},
+				{GroupID: live, EnqueueSeq: 5},
+				{GroupID: live, EnqueueSeq: 20},
 			}
-			check("before prune")
-			if !tr.pruneScopeCancelsUpTo(10, 0, true) {
-				t.Fatal("prune removed nothing")
+			got, needPayload := tr.filterColdCandidatesMeta(queue.PointerKey{}, items, nil)
+			if needPayload {
+				t.Fatal("needPayload = true, want false")
 			}
-			assertGroupCancelHashesMatch(t, tr, 1)
-			check("after prune")
+			if len(got) != 3 ||
+				got[0].GroupID != canceled || got[0].EnqueueSeq != 21 ||
+				got[1].GroupID != live || got[1].EnqueueSeq != 5 ||
+				got[2].GroupID != live || got[2].EnqueueSeq != 20 {
+				t.Fatalf("visible jobs %+v, want canceled@21 + live@5 + live@20", got)
+			}
+			if tr.isGroupCanceledAt(live, 5) {
+				t.Fatal("colliding live group falsely reported as canceled")
+			}
+			if !tr.isGroupCanceledAt(canceled, 20) || tr.isGroupCanceledAt(canceled, 21) {
+				t.Fatal("wrong cancel sequence for canceled group")
+			}
 		})
 	}
 }

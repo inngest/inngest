@@ -968,7 +968,7 @@ func (h *gcHarness) readRawSSTAndPending() (pending []gcRow, sst []gcRow, coldLo
 	it, err := h.rep.memPart.NewIter([]byte{coldstore.FamilyExactItem}, []byte{coldstore.FamilyExactItem + 1})
 	require.NoError(h.t, err)
 	for ok := it.First(); ok; ok = it.Next() {
-		_, itemKey, enqSeq, derr := coldstore.DecodeExactItemKey(it.LogicalKey())
+		itemKey, enqSeq, derr := coldstore.DecodeExactItemKey(it.LogicalKey())
 		require.NoError(h.t, derr)
 		if _, known := h.keyToID[itemKey]; !known {
 			continue
@@ -1493,9 +1493,13 @@ func (h *fifoSpecHarness) readReplicaSets(rep *testReplica) (resident bool, hot,
 		}
 	}
 	if qid != 0 {
+		maxSeq := uint64(p.AppliedSeq())
 		for i := 1; i <= 2; i++ {
-			if _, ok, err := p.cold.LookupByItemKey(h.ctx, qid, h.keys[i]); err == nil && ok {
-				cold = append(cold, i)
+			for seq := uint64(1); seq <= maxSeq; seq++ {
+				if _, ok, err := p.cold.LookupExactItemUnfiltered(h.ctx, qid, h.keys[i], seq); err == nil && ok {
+					cold = append(cold, i)
+					break
+				}
 			}
 		}
 	}

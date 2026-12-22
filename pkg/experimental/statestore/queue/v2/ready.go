@@ -11,7 +11,6 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/desc"
-	"github.com/zeebo/xxh3"
 )
 
 // packQID validates and returns the canonical 64-bit stripe-tagged QueueID.
@@ -226,7 +225,6 @@ type trackerStore struct {
 	removedQueue        []removedQueueEntry
 	removedQueueHead    int
 	groupCancels        map[[16]byte]scopeCancelEntry
-	groupCancelHashes   map[uint64]uint64 // newest groupCancels sequence for each groupIDHash64
 	pointerCancels      map[queue.PointerKey]scopeCancelEntry
 	bulkCancels         []bulkCancelRule
 	groupPtrs           map[[16]byte]groupPtrEntry
@@ -254,7 +252,6 @@ func newTrackerStore() *trackerStore {
 		itemCancels:         make(map[queue.ItemKey]itemCancelEntry),
 		removedItems:        make(map[queue.ItemKey]removedItemEntry),
 		groupCancels:        make(map[[16]byte]scopeCancelEntry),
-		groupCancelHashes:   make(map[uint64]uint64),
 		pointerCancels:      make(map[queue.PointerKey]scopeCancelEntry),
 		groupPtrs:           make(map[[16]byte]groupPtrEntry),
 		ptrGroups:           make(map[uint64]ptrGroupEntry),
@@ -524,17 +521,6 @@ func groupTimestampMS(gid [16]byte) int64 {
 		uint64(gid[3])<<16 |
 		uint64(gid[4])<<8 |
 		uint64(gid[5]))
-}
-
-func groupIDHash64(gid [16]byte) uint64 {
-	if gid == ([16]byte{}) {
-		return 0
-	}
-	h := xxh3.Hash(gid[:])
-	if h == 0 {
-		return 1
-	}
-	return h
 }
 
 func (t *trackerStore) addPtrGroupLocked(packedQID uint64, groupID [16]byte) {
@@ -1183,21 +1169,8 @@ func (t *trackerStore) addGroupCancel(groupID [16]byte, seq, walSeq uint64) {
 		cur.walSeq = walSeq
 	}
 	t.groupCancels[groupID] = cur
-	gHash := groupIDHash64(groupID)
-	t.groupCancelHashes[gHash] = max(t.groupCancelHashes[gHash], cur.seq)
 	t.refreshAtomicFlagsLocked()
 	t.mu.Unlock()
-}
-
-// rebuildGroupCancelHashesLocked must run after groupCancels loses or replaces
-// entries.  two groups can share one hash, so deleting the hash of one group
-// would hide the cancel of the other.
-func (t *trackerStore) rebuildGroupCancelHashesLocked() {
-	t.groupCancelHashes = make(map[uint64]uint64, len(t.groupCancels))
-	for gid, ent := range t.groupCancels {
-		gHash := groupIDHash64(gid)
-		t.groupCancelHashes[gHash] = max(t.groupCancelHashes[gHash], ent.seq)
-	}
 }
 
 func (t *trackerStore) addBulkCancel(rule bulkCancelRule) {
@@ -1244,19 +1217,9 @@ func (t *trackerStore) isPointerCanceledAtOp(ptr queue.PointerKey, enqueueSeq, o
 	return ok && enqueueSeq <= ent.seq && ent.seq <= opSeq
 }
 
-func (t *trackerStore) isGroupHashCanceledAt(gHash, enqueueSeq uint64) bool {
-	if gHash == 0 || !t.hasAnyGroupOrBulkAtomic.Load() {
-		return false
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	cancelSeq, ok := t.groupCancelHashes[gHash]
-	return ok && enqueueSeq <= cancelSeq
-}
-
-// filterColdCandidatesMeta filters coldItems in a single tracker.mu hold,
-// returning surviving cold items and whether post-decode payload inspection is
-// still required for time-windowed BulkCancel or zero-GroupIDHash items.
+// filterColdCandidatesMeta filters coldItems in a single tracker.mu hold using
+// exact 16-byte GroupID matching for both groupCancels and time-windowed
+// BulkCancel rules (zero coldlog payload reads required).
 func (t *trackerStore) filterColdCandidatesMeta(
 	ptr queue.PointerKey,
 	coldItems []coldstore.ColdItem,
@@ -1281,7 +1244,8 @@ func (t *trackerStore) filterColdCandidatesMeta(
 	}
 
 	var fullRangeBulkSeq uint64
-	hasWindowedBulk := false
+	var windowedBulkBuf [4]bulkCancelRule
+	windowedBulk := windowedBulkBuf[:0]
 	if !isFinPtr && len(t.bulkCancels) > 0 {
 		for _, r := range t.bulkCancels {
 			if r.ScopeL4 != ptr.Scope.L4 {
@@ -1292,7 +1256,7 @@ func (t *trackerStore) filterColdCandidatesMeta(
 					fullRangeBulkSeq = r.MaxSeq
 				}
 			} else {
-				hasWindowedBulk = true
+				windowedBulk = append(windowedBulk, r)
 			}
 		}
 	}
@@ -1310,20 +1274,28 @@ func (t *trackerStore) filterColdCandidatesMeta(
 			if fullRangeBulkSeq > 0 && ci.EnqueueSeq <= fullRangeBulkSeq {
 				continue
 			}
-			// the payload of a canceled item can be in a segment that GC deleted.
-			// drop the item here, because a payload read would fail the claim.
-			if hasGroupCancels && ci.GroupIDHash != 0 {
-				if cancelSeq, ok := t.groupCancelHashes[ci.GroupIDHash]; ok && ci.EnqueueSeq <= cancelSeq {
+			if hasGroupCancels && ci.GroupID != ([16]byte{}) {
+				if ent, ok := t.groupCancels[ci.GroupID]; ok && ci.EnqueueSeq <= ent.seq {
 					continue
 				}
 			}
-			if hasWindowedBulk || (hasGroupCancels && ci.GroupIDHash == 0) {
-				needPayloadCancelCheck = true
+			if len(windowedBulk) > 0 && ci.GroupID != ([16]byte{}) {
+				ts := groupTimestampMS(ci.GroupID)
+				winCanceled := false
+				for _, r := range windowedBulk {
+					if ci.EnqueueSeq <= r.MaxSeq && ts >= r.StartMS && ts <= r.EndMS {
+						winCanceled = true
+						break
+					}
+				}
+				if winCanceled {
+					continue
+				}
 			}
 		}
 		dst = append(dst, ci)
 	}
-	return dst, needPayloadCancelCheck
+	return dst, false
 }
 
 func (t *trackerStore) isFullRangeBulkCanceled(scopeL4 [16]byte, enqueueSeq uint64) bool {
@@ -1544,8 +1516,8 @@ func (t *trackerStore) pruneItemCancelsUpTo(maxSeq uint64, noLiveCold bool) []qu
 	return pruned
 }
 
-func (t *trackerStore) pruneScopeCancelsUpTo(maxSeq, minInProgEnqSeq uint64, noLiveCold bool) bool {
-	if maxSeq == 0 || !noLiveCold {
+func (t *trackerStore) pruneScopeCancelsUpTo(maxSeq, minInProgEnqSeq uint64, noLiveCold bool, inProgGroupMinSeq map[[16]byte]uint64) bool {
+	if maxSeq == 0 {
 		return false
 	}
 	if !t.hasAnyGroupOrBulkAtomic.Load() && !t.hasAnyPointerCancelAtomic.Load() {
@@ -1560,34 +1532,45 @@ func (t *trackerStore) pruneScopeCancelsUpTo(maxSeq, minInProgEnqSeq uint64, noL
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	prunedAny := false
+	// Under Single-Cut + 0x78 exact group index, CommitCheckpointCut eagerly
+	// sweeps every pre-cut [0x78|GroupID] row and Apply(CancelGroup) already
+	// removed matching hot/inProg items, so groupCancels <= maxSeq can be
+	// pruned unconditionally even while unrelated cold or leased jobs remain
+	// (only pinned if an active inProg lease for the SAME group has seq <= ent.seq).
 	for gid, ent := range t.groupCancels {
-		if canPrune(ent.seq) {
-			delete(t.groupCancels, gid)
-			prunedAny = true
+		if ent.seq > maxSeq {
+			continue
 		}
-	}
-	if prunedAny {
-		t.rebuildGroupCancelHashesLocked()
-	}
-	for ptr, ent := range t.pointerCancels {
-		if canPrune(ent.seq) {
-			delete(t.pointerCancels, ptr)
-			prunedAny = true
+		if minSeq, hasIP := inProgGroupMinSeq[gid]; hasIP && minSeq <= ent.seq {
+			continue
 		}
+		delete(t.groupCancels, gid)
+		prunedAny = true
 	}
-	if len(t.bulkCancels) > 0 {
-		keep := t.bulkCancels[:0]
-		for _, r := range t.bulkCancels {
-			if canPrune(r.MaxSeq) {
+	if len(t.groupCancels) == 0 && prunedAny {
+		t.groupCancels = make(map[[16]byte]scopeCancelEntry)
+	}
+	if noLiveCold {
+		for ptr, ent := range t.pointerCancels {
+			if canPrune(ent.seq) {
+				delete(t.pointerCancels, ptr)
 				prunedAny = true
-				continue
 			}
-			keep = append(keep, r)
 		}
-		if len(keep) == 0 {
-			t.bulkCancels = nil
-		} else {
-			t.bulkCancels = keep
+		if len(t.bulkCancels) > 0 {
+			keep := t.bulkCancels[:0]
+			for _, r := range t.bulkCancels {
+				if canPrune(r.MaxSeq) {
+					prunedAny = true
+					continue
+				}
+				keep = append(keep, r)
+			}
+			if len(keep) == 0 {
+				t.bulkCancels = nil
+			} else {
+				t.bulkCancels = keep
+			}
 		}
 	}
 	if prunedAny {

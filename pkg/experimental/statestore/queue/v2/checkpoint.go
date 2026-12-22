@@ -56,7 +56,7 @@ func getAfterRestorePurgeHookForTest(cs *coldstore.Store) func() error {
 
 const (
 	checkpointMagic   uint32 = 0x51563243 // "QV2C"
-	checkpointVersion uint16 = 5
+	checkpointVersion uint16 = 6
 	maxPreallocCap           = 256
 )
 
@@ -543,12 +543,26 @@ func (p *Partition) finishAppliedCutLocked(
 	reconciledRuns := p.reconcileCanceledRunsLocked()
 	liveNoLiveCold := p.hasNoLiveColdLocked()
 	liveMinInProg := p.inProg.MinEnqueueSeq()
+	var inProgGroupMinSeq map[[16]byte]uint64
+	if p.inProg.Len() > 0 && p.tracker.hasAnyGroupOrBulkAtomic.Load() {
+		for _, ip := range p.inProg.SnapshotAll() {
+			if ip.GroupID == ([16]byte{}) {
+				continue
+			}
+			if inProgGroupMinSeq == nil {
+				inProgGroupMinSeq = make(map[[16]byte]uint64)
+			}
+			if cur, ok := inProgGroupMinSeq[ip.GroupID]; !ok || ip.EnqueueSeq < cur {
+				inProgGroupMinSeq[ip.GroupID] = ip.EnqueueSeq
+			}
+		}
+	}
 	prunedCancelKeys, prunedShadow := p.tracker.collectPrunableItemCancelsUpTo(uint64(appliedPartSeq), liveNoLiveCold)
 	// Bump coldMutateGen before pruning in-memory cancel records so any
 	// concurrent ClaimBatch that scanned before pruning re-verifies.
 	p.coldMutateGen.Add(1)
 	p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(appliedPartSeq), liveNoLiveCold)
-	prunedScope := p.tracker.pruneScopeCancelsUpTo(uint64(appliedPartSeq), liveMinInProg, liveNoLiveCold)
+	prunedScope := p.tracker.pruneScopeCancelsUpTo(uint64(appliedPartSeq), liveMinInProg, liveNoLiveCold, inProgGroupMinSeq)
 	// Deterministically prune expired removedItems and idle FIFO pointers on
 	// the replicated WAL state (p.appliedSeq / lastAppliedNowMS) so Phase 3
 	// never wipes post-capture removedItems and never diverges across Primary,
@@ -680,16 +694,19 @@ func (p *Partition) reconcileOneColdCancelQIDLocked(
 	}
 
 	*metaFilteredBuf = (*metaFilteredBuf)[:0]
-	filtered, needPayloadCheck := p.tracker.filterColdCandidatesMeta(ptr, *unclaimedBuf, *metaFilteredBuf)
+	filtered, _ := p.tracker.filterColdCandidatesMeta(ptr, *unclaimedBuf, *metaFilteredBuf)
 
 	// Collect cold rows canceled by rules that RunMaintenanceGC cannot sweep
-	// on its own (windowed BulkCancel and shadow itemCancels, which do not
-	// write 0x7C|0x02 or 0x7C|0x03 watermarks to coldstore) so they are
-	// deleted via Single-Cut overlay and their segments recycle cleanly.
+	// on its own (shadow itemCancels and any unrecorded windowed BulkCancels)
+	// directly from exact 16B GroupID metadata with ZERO coldlog payload reads.
 	var toDelete []coldstore.ColdItem
-	if len(filtered) < len(*unclaimedBuf) && p.tracker.hasAnyItemCancelAtomic.Load() {
+	if len(filtered) < len(*unclaimedBuf) {
 		for _, ci := range *unclaimedBuf {
-			if ci.Flags&queue.ItemFlagFinalize == 0 && p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq) {
+			if ci.Flags&queue.ItemFlagFinalize != 0 {
+				continue
+			}
+			if p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq) ||
+				p.tracker.isBulkCanceled(ptr.Scope.L4, ci.GroupID, ci.EnqueueSeq) {
 				toDelete = append(toDelete, ci)
 			}
 		}
@@ -698,99 +715,12 @@ func (p *Partition) reconcileOneColdCancelQIDLocked(
 	var exactLiveCount uint32
 	exactMinAtMS := desc.EmptyWatermarkMS
 	var exactMinSeq uint64
-	skipApply := false
-
-	if !needPayloadCheck || len(filtered) == 0 {
-		for _, ci := range filtered {
-			if exactLiveCount == 0 {
-				exactMinAtMS = ci.AtMS
-				exactMinSeq = ci.EnqueueSeq
-			}
-			exactLiveCount++
+	for _, ci := range filtered {
+		if exactLiveCount == 0 {
+			exactMinAtMS = ci.AtMS
+			exactMinSeq = ci.EnqueueSeq
 		}
-	} else if p.Role() == RoleFollower {
-		// Followers never read coldlog payloads. Resolve windowed BulkCancel
-		// candidates in RAM using ptrGroups[packed], which tracks the exact
-		// 16-byte GroupIDs still live on this pointer (with bulk-canceled
-		// groups already removed by removeGroupsMatchingBulkCancel).
-		liveGroups := p.liveGroupIDsForPointer(packed)
-		for _, ci := range filtered {
-			isFin := ci.Flags&queue.ItemFlagFinalize != 0
-			if !isFin && ci.GroupIDHash != 0 && p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq) {
-				alive := false
-				for _, gid := range liveGroups {
-					if groupIDHash64(gid) == ci.GroupIDHash &&
-						!p.tracker.isCanceled(ci.ItemKey, gid, ptr.Scope.L4, ci.EnqueueSeq) {
-						alive = true
-						break
-					}
-				}
-				if !alive {
-					toDelete = append(toDelete, ci)
-					continue
-				}
-			}
-			if exactLiveCount == 0 {
-				exactMinAtMS = ci.AtMS
-				exactMinSeq = ci.EnqueueSeq
-			}
-			exactLiveCount++
-		}
-	} else {
-		var needRefs []coldlog.PayloadRef
-		var needPos []int
-		for idx, ci := range filtered {
-			isFin := ci.Flags&queue.ItemFlagFinalize != 0
-			if !isFin && (ci.GroupIDHash == 0 || p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq)) {
-				if ci.Ref.SegmentID == 0 {
-					skipApply = true
-					break
-				}
-				needRefs = append(needRefs, ci.Ref)
-				needPos = append(needPos, idx)
-			}
-		}
-		canceledIdx := make(map[int]struct{}, len(needPos))
-		if !skipApply && len(needRefs) > 0 {
-			if err := func() error {
-				lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), needRefs)
-				if rerr != nil {
-					return rerr
-				}
-				defer lease.Release()
-				for i, pos := range needPos {
-					body, derr := decodeItemBody(lease.Payload(i))
-					if derr != nil {
-						return derr
-					}
-					ci := filtered[pos]
-					if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
-						p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
-						canceledIdx[pos] = struct{}{}
-					}
-				}
-				return nil
-			}(); err != nil {
-				skipApply = true
-			}
-		}
-		if !skipApply {
-			for idx, ci := range filtered {
-				if _, canceled := canceledIdx[idx]; canceled {
-					toDelete = append(toDelete, ci)
-					continue
-				}
-				if exactLiveCount == 0 {
-					exactMinAtMS = ci.AtMS
-					exactMinSeq = ci.EnqueueSeq
-				}
-				exactLiveCount++
-			}
-		}
-	}
-
-	if skipApply {
-		return false
+		exactLiveCount++
 	}
 
 	reconciledAny := false
@@ -1004,6 +934,36 @@ func filterSnapshotCancels(snap *checkpointSnapshot, maxPartSeq, minInProgEnqSeq
 		}
 		snap.itemCancels = keep
 	}
+	// Under Single-Cut + 0x78 exact group index, CommitCheckpointCut eagerly
+	// sweeps every pre-cut [0x78|GroupID] row, so groupCancels <= maxPartSeq
+	// are pruned from the snapshot even while unrelated cold or leased jobs
+	// remain (only pinned if a captured inProg entry for the SAME group has
+	// EnqueueSeq <= ent.seq).
+	if len(snap.groupCancels) > 0 {
+		var inProgGroupMin map[[16]byte]uint64
+		for _, ip := range snap.ips {
+			if ip.entry.GroupID == ([16]byte{}) {
+				continue
+			}
+			if inProgGroupMin == nil {
+				inProgGroupMin = make(map[[16]byte]uint64)
+			}
+			if cur, ok := inProgGroupMin[ip.entry.GroupID]; !ok || ip.entry.EnqueueSeq < cur {
+				inProgGroupMin[ip.entry.GroupID] = ip.entry.EnqueueSeq
+			}
+		}
+		keep := snap.groupCancels[:0]
+		for _, gc := range snap.groupCancels {
+			if gc.ent.seq > maxPartSeq {
+				keep = append(keep, gc)
+				continue
+			}
+			if minSeq, hasIP := inProgGroupMin[gc.gid]; hasIP && minSeq <= gc.ent.seq {
+				keep = append(keep, gc)
+			}
+		}
+		snap.groupCancels = keep
+	}
 	if !noLiveCold {
 		return
 	}
@@ -1012,15 +972,6 @@ func filterSnapshotCancels(snap *checkpointSnapshot, maxPartSeq, minInProgEnqSeq
 			return false
 		}
 		return minInProgEnqSeq == 0 || cancelSeq < minInProgEnqSeq
-	}
-	if len(snap.groupCancels) > 0 {
-		keep := snap.groupCancels[:0]
-		for _, gc := range snap.groupCancels {
-			if !canPrune(gc.ent.seq) {
-				keep = append(keep, gc)
-			}
-		}
-		snap.groupCancels = keep
 	}
 	if len(snap.pointerCancels) > 0 {
 		keep := snap.pointerCancels[:0]
@@ -1260,7 +1211,7 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 		return fmt.Errorf("%w: bad magic", ErrCorruptCheckpoint)
 	}
 	ver, err := readU16()
-	if err != nil || (ver != 4 && ver != checkpointVersion) {
+	if err != nil || (ver != 4 && ver != 5 && ver != checkpointVersion) {
 		return fmt.Errorf("%w: unsupported version %d", ErrCorruptCheckpoint, ver)
 	}
 	partID, err := readU64()
@@ -1940,9 +1891,17 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 			if err != nil {
 				return err
 			}
-			gHash, err := readU64()
-			if err != nil {
-				return err
+			var gid [16]byte
+			if ver >= 6 {
+				if pos+16 > len(b) {
+					return fmt.Errorf("%w: short pendingCut rewrite groupID", ErrCorruptCheckpoint)
+				}
+				copy(gid[:], b[pos:pos+16])
+				pos += 16
+			} else {
+				if _, err := readU64(); err != nil {
+					return err
+				}
 			}
 			segID, err := readU64()
 			if err != nil {
@@ -1961,15 +1920,15 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 				return err
 			}
 			pendingCut.Rewrites = append(pendingCut.Rewrites, coldstore.ColdItem{
-				QueueID:     qid,
-				AtMS:        int64(atU),
-				ItemKey:     ik,
-				EnqueueSeq:  enqSeq,
-				WALSeq:      walSeq,
-				Attempt:     att,
-				Flags:       fl,
-				EncodedLen:  encLen,
-				GroupIDHash: gHash,
+				QueueID:    qid,
+				AtMS:       int64(atU),
+				ItemKey:    ik,
+				EnqueueSeq: enqSeq,
+				WALSeq:     walSeq,
+				Attempt:    att,
+				Flags:      fl,
+				EncodedLen: encLen,
+				GroupID:    gid,
 				Ref: coldlog.PayloadRef{
 					SegmentID: segID,
 					Offset:    off,
@@ -1984,20 +1943,33 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 		return err
 	}
 	if gcCnt > 0 {
-		pendingCut.GroupCancels = make([]coldstore.DeferredCancelEntry, 0, min(int(gcCnt), maxPreallocCap))
-		for i := uint32(0); i < gcCnt; i++ {
-			id, err := readU64()
-			if err != nil {
-				return err
+		if ver >= 6 {
+			pendingCut.GroupCancels = make([]coldstore.DeferredGroupCancelEntry, 0, min(int(gcCnt), maxPreallocCap))
+			for i := uint32(0); i < gcCnt; i++ {
+				if pos+16 > len(b) {
+					return fmt.Errorf("%w: short pendingCut groupCancel", ErrCorruptCheckpoint)
+				}
+				var gid [16]byte
+				copy(gid[:], b[pos:pos+16])
+				pos += 16
+				cSeq, err := readU64()
+				if err != nil {
+					return err
+				}
+				pendingCut.GroupCancels = append(pendingCut.GroupCancels, coldstore.DeferredGroupCancelEntry{
+					GroupID:   gid,
+					CancelSeq: cSeq,
+				})
 			}
-			cSeq, err := readU64()
-			if err != nil {
-				return err
+		} else {
+			for i := uint32(0); i < gcCnt; i++ {
+				if _, err := readU64(); err != nil {
+					return err
+				}
+				if _, err := readU64(); err != nil {
+					return err
+				}
 			}
-			pendingCut.GroupCancels = append(pendingCut.GroupCancels, coldstore.DeferredCancelEntry{
-				ID:        id,
-				CancelSeq: cSeq,
-			})
 		}
 	}
 	bcCnt, err := readU32()
@@ -2078,6 +2050,40 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 			removedItems[ik] = removedItemEntry{enqSeq: enqSeq, removeSeq: remSeq, removeAtSec: remAtSec}
 		}
 	}
+	// Decode v6 trailing section (windowed BulkCancels in pendingCut).
+	if ver >= 6 {
+		wbcCnt, err := readU32()
+		if err != nil {
+			return err
+		}
+		if wbcCnt > 0 {
+			pendingCut.WindowedBulkCancels = make([]coldstore.WindowedBulkCancel, 0, min(int(wbcCnt), maxPreallocCap))
+			for i := uint32(0); i < wbcCnt; i++ {
+				qID, err := readU64()
+				if err != nil {
+					return err
+				}
+				cSeq, err := readU64()
+				if err != nil {
+					return err
+				}
+				stU, err := readU64()
+				if err != nil {
+					return err
+				}
+				enU, err := readU64()
+				if err != nil {
+					return err
+				}
+				pendingCut.WindowedBulkCancels = append(pendingCut.WindowedBulkCancels, coldstore.WindowedBulkCancel{
+					QueueID:   qID,
+					CancelSeq: cSeq,
+					StartMS:   int64(stU),
+					EndMS:     int64(enU),
+				})
+			}
+		}
+	}
 
 	if pos != len(b) {
 		return fmt.Errorf("%w: trailing %d bytes in checkpoint", ErrCorruptCheckpoint, len(b)-pos)
@@ -2122,7 +2128,8 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 		sm := p.cold.StoreMeta()
 		appliedCutSeq := p.cold.AppliedCutSeq()
 		ckptHasColdState := len(pendingCut.Deletes) > 0 || len(pendingCut.Rewrites) > 0 ||
-			len(pendingCut.GroupCancels) > 0 || len(pendingCut.BulkCancels) > 0
+			len(pendingCut.GroupCancels) > 0 || len(pendingCut.BulkCancels) > 0 ||
+			len(pendingCut.WindowedBulkCancels) > 0
 		if !ckptHasColdState {
 			for _, cd := range descs {
 				if cd.coldCount > 0 {
@@ -2250,7 +2257,6 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 	p.tracker.removedItems = removedItems
 	p.tracker.rebuildRemovedQueueLocked()
 	p.tracker.groupCancels = groupCancels
-	p.tracker.rebuildGroupCancelHashesLocked()
 	p.tracker.bulkCancels = bulkCancels
 	p.tracker.pointerCancels = pointerCancels
 	clear(p.tracker.groupPtrs)
@@ -2383,17 +2389,17 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 					return derr
 				}
 				if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-					QueueID:     cd.qid,
-					AtMS:        sp.item.AtMS,
-					ItemKey:     sp.item.ItemKey,
-					EnqueueSeq:  sp.item.EnqueueSeq,
-					MutSeq:      uint64(ckptSeq),
-					WALSeq:      ckptWALSeqU,
-					Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
-					Flags:       body.Flags,
-					EncodedLen:  uint32(len(sp.raw)),
-					GroupIDHash: groupIDHash64(body.GroupID),
-					Payload:     sp.raw,
+					QueueID:    cd.qid,
+					AtMS:       sp.item.AtMS,
+					ItemKey:    sp.item.ItemKey,
+					EnqueueSeq: sp.item.EnqueueSeq,
+					MutSeq:     uint64(ckptSeq),
+					WALSeq:     ckptWALSeqU,
+					Attempt:    uint16(min(body.Attempt, math.MaxUint16)),
+					Flags:      body.Flags,
+					EncodedLen: uint32(len(sp.raw)),
+					GroupID:    body.GroupID,
+					Payload:    sp.raw,
 				}); serr != nil {
 					return serr
 				}
@@ -2450,17 +2456,17 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 						return derr
 					}
 					if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-						QueueID:     e.QueueID,
-						AtMS:        e.AtMS,
-						ItemKey:     e.ItemKey,
-						EnqueueSeq:  e.EnqueueSeq,
-						MutSeq:      uint64(ckptSeq),
-						WALSeq:      ckptWALSeqU,
-						Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
-						Flags:       body.Flags,
-						EncodedLen:  uint32(len(ip.raw)),
-						GroupIDHash: groupIDHash64(body.GroupID),
-						Payload:     ip.raw,
+						QueueID:    e.QueueID,
+						AtMS:       e.AtMS,
+						ItemKey:    e.ItemKey,
+						EnqueueSeq: e.EnqueueSeq,
+						MutSeq:     uint64(ckptSeq),
+						WALSeq:     ckptWALSeqU,
+						Attempt:    uint16(min(body.Attempt, math.MaxUint16)),
+						Flags:      body.Flags,
+						EncodedLen: uint32(len(ip.raw)),
+						GroupID:    body.GroupID,
+						Payload:    ip.raw,
 					}); serr != nil {
 						return serr
 					}
@@ -3018,8 +3024,8 @@ func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
 		return cmp.Compare(a.EnqueueSeq, b.EnqueueSeq)
 	})
 	gcs := slices.Clone(cut.GroupCancels)
-	slices.SortFunc(gcs, func(a, b coldstore.DeferredCancelEntry) int {
-		if c := cmp.Compare(a.ID, b.ID); c != 0 {
+	slices.SortFunc(gcs, func(a, b coldstore.DeferredGroupCancelEntry) int {
+		if c := bytes.Compare(a.GroupID[:], b.GroupID[:]); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.CancelSeq, b.CancelSeq)
@@ -3030,6 +3036,19 @@ func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
 			return c
 		}
 		return cmp.Compare(a.CancelSeq, b.CancelSeq)
+	})
+	wbcs := slices.Clone(cut.WindowedBulkCancels)
+	slices.SortFunc(wbcs, func(a, b coldstore.WindowedBulkCancel) int {
+		if c := cmp.Compare(a.QueueID, b.QueueID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.CancelSeq, b.CancelSeq); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.StartMS, b.StartMS); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.EndMS, b.EndMS)
 	})
 
 	out = binary.BigEndian.AppendUint64(out, cut.CutSeq)
@@ -3051,7 +3070,7 @@ func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
 		out = binary.BigEndian.AppendUint16(out, rw.Attempt)
 		out = binary.BigEndian.AppendUint16(out, rw.Flags)
 		out = binary.BigEndian.AppendUint32(out, rw.EncodedLen)
-		out = binary.BigEndian.AppendUint64(out, rw.GroupIDHash)
+		out = append(out, rw.GroupID[:]...)
 		out = binary.BigEndian.AppendUint64(out, rw.Ref.SegmentID)
 		out = binary.BigEndian.AppendUint32(out, rw.Ref.Offset)
 		out = binary.BigEndian.AppendUint32(out, rw.Ref.Length)
@@ -3059,7 +3078,7 @@ func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
 	}
 	out = binary.BigEndian.AppendUint32(out, uint32(len(gcs)))
 	for _, gc := range gcs {
-		out = binary.BigEndian.AppendUint64(out, gc.ID)
+		out = append(out, gc.GroupID[:]...)
 		out = binary.BigEndian.AppendUint64(out, gc.CancelSeq)
 	}
 	out = binary.BigEndian.AppendUint32(out, uint32(len(bcs)))
@@ -3101,6 +3120,15 @@ func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
 		out = binary.BigEndian.AppendUint64(out, ri.enqSeq)
 		out = binary.BigEndian.AppendUint64(out, ri.removeSeq)
 		out = binary.BigEndian.AppendUint32(out, ri.removeAtSec)
+	}
+
+	// Encode v6 trailing section: WindowedBulkCancels in pendingCut.
+	out = binary.BigEndian.AppendUint32(out, uint32(len(wbcs)))
+	for _, wbc := range wbcs {
+		out = binary.BigEndian.AppendUint64(out, wbc.QueueID)
+		out = binary.BigEndian.AppendUint64(out, wbc.CancelSeq)
+		out = binary.BigEndian.AppendUint64(out, uint64(wbc.StartMS))
+		out = binary.BigEndian.AppendUint64(out, uint64(wbc.EndMS))
 	}
 
 	crc := crc32.Checksum(out, crc32cTable)
@@ -3274,8 +3302,7 @@ func (p *Partition) reconcileColdCountsLocked(ctx context.Context, hasCheckpoint
 		isProvablyCanceled := !isFin && (p.tracker.isCanceled(ip.ItemKey, ip.GroupID, ip.Pointer.Scope.L4, ip.EnqueueSeq) ||
 			p.tracker.isPointerCanceledAt(ip.Pointer, ip.EnqueueSeq) ||
 			(ip.QueueID != 0 && p.cold.IsBulkCanceled(ip.QueueID, ip.EnqueueSeq)) ||
-			p.tracker.isGroupCanceledAt(ip.GroupID, ip.EnqueueSeq) ||
-			p.tracker.isGroupHashCanceledAt(groupIDHash64(ip.GroupID), ip.EnqueueSeq))
+			p.tracker.isGroupCanceledAt(ip.GroupID, ip.EnqueueSeq))
 		if ip.QueueID == 0 || ip.EnqueueSeq == 0 {
 			if isProvablyCanceled {
 				p.inProg.Mutate(ip.ItemKey, func(e *InProgEntry) {

@@ -472,10 +472,8 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 				leases   []activeLeaseInfo
 				singKeys []struct{ l4, key [16]byte }
 			)
-			// a duplicate check covers leased jobs and one pointer.  a retry of a
-			// job that moved to another pointer is accepted as a second job, and
-			// ItemsByGroup lists only one job for each ID.
-			moved := make(map[queue.ItemKey]struct{})
+			// Partition-wide 0x7B + hot duplicate checks reject retries even after
+			// a job moves to another pointer via Requeue(NewPointer).
 			for i := 0; i < 4; i++ {
 				var sk [16]byte
 				binary.BigEndian.PutUint64(sk[0:8], uint64(seed))
@@ -537,11 +535,10 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 
 				case op < 42 && len(enqReqs) > 0: // Commit-timeout duplicate Enqueue retry
 					orig := enqReqs[rng.Intn(len(enqReqs))]
-					// Both primary retry and idempotent replay of an already-committed
-					// envelope must keep replicas identical with zero follower cold probes.
-					if _, ok := moved[queue.HashItemID(orig.ItemID)]; !ok {
-						_, _ = curPri.part.Enqueue(ctx, orig)
-					}
+					// Both primary retry (including cross-pointer after Requeue) and
+					// idempotent replay of an already-committed envelope must keep
+					// replicas identical with zero follower cold probes.
+					_, _ = curPri.part.Enqueue(ctx, orig)
 					if len(walLog) > 0 {
 						replayEnv := walLog[rng.Intn(len(walLog))]
 						if err := curPri.part.ApplyEnvelope(ctx, replayEnv); err != nil {

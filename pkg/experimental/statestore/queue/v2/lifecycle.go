@@ -1280,16 +1280,16 @@ func (p *Partition) insertFinalizeItemLocked(
 	st.mu.Unlock()
 
 	if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-		QueueID:     qid,
-		AtMS:        atMS,
-		ItemKey:     itemKey,
-		EnqueueSeq:  uint64(opSeq),
-		MutSeq:      uint64(opSeq),
-		WALSeq:      walSeq,
-		Flags:       queue.ItemFlagFinalize,
-		EncodedLen:  uint32(len(encoded)),
-		GroupIDHash: 0,
-		Payload:     encoded,
+		QueueID:    qid,
+		AtMS:       atMS,
+		ItemKey:    itemKey,
+		EnqueueSeq: uint64(opSeq),
+		MutSeq:     uint64(opSeq),
+		WALSeq:     walSeq,
+		Flags:      queue.ItemFlagFinalize,
+		EncodedLen: uint32(len(encoded)),
+		GroupID:    spec.GroupID,
+		Payload:    encoded,
 	}); serr != nil {
 		return serr
 	}

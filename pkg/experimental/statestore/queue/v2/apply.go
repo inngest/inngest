@@ -214,23 +214,11 @@ func (p *Partition) PrevalidateEnqueue(ctx context.Context, req queue.EnqueueReq
 		return EnqueueResp{ItemKey: itemKey}, queue.ErrDuplicateItem
 	}
 
-	var (
-		qid     uint64
-		coldCnt uint32
-	)
-	st := &p.stripes[req.Pointer.StripeIndex()]
-	st.mu.Lock()
-	if h, d, exists := st.store.LookupByPointer(req.Pointer); exists {
-		if hi, dup, _ := st.store.GetByID(h, itemKey); dup {
-			st.mu.Unlock()
-			return EnqueueResp{ItemKey: itemKey, ExistingGroupID: hi.GroupID}, queue.ErrDuplicateItem
-		}
-		qid = d.QueueID()
-		coldCnt = d.ColdCount()
+	if dup, existingGID := p.checkHotDuplicateAcrossPartition(req.Pointer, itemKey); dup {
+		return EnqueueResp{ItemKey: itemKey, ExistingGroupID: existingGID}, queue.ErrDuplicateItem
 	}
-	st.mu.Unlock()
 
-	if coldCnt > 0 && p.cold.HasItem(qid, itemKey) {
+	if p.cold != nil && p.cold.HasItemAny(itemKey) {
 		p.commitMu.Lock()
 		if p.closed {
 			p.commitMu.Unlock()
@@ -1484,15 +1472,9 @@ func (p *Partition) prevalidatePrimaryOpsLocked(ctx context.Context, ops []WALOp
 		} else if dup {
 			return EnqueueResp{ItemKey: op.ItemKey, ExistingGroupID: existingGID}, queue.ErrDuplicateItem
 		}
-		st := &p.stripes[op.Pointer.StripeIndex()]
-		st.mu.Lock()
-		if h, _, exists := st.store.LookupByPointer(op.Pointer); exists {
-			if hi, dup, _ := st.store.GetByID(h, op.ItemKey); dup {
-				st.mu.Unlock()
-				return EnqueueResp{ItemKey: op.ItemKey, ExistingGroupID: hi.GroupID}, queue.ErrDuplicateItem
-			}
+		if dup, existingGID := p.checkHotDuplicateAcrossPartition(op.Pointer, op.ItemKey); dup {
+			return EnqueueResp{ItemKey: op.ItemKey, ExistingGroupID: existingGID}, queue.ErrDuplicateItem
 		}
-		st.mu.Unlock()
 		if p.seen.Contains(op.ItemKey, msToSec(op.NowMS)) {
 			return EnqueueResp{ItemKey: op.ItemKey}, queue.ErrIdempotentDuplicate
 		}
@@ -2053,17 +2035,11 @@ func (p *Partition) applyOneOpLocked(
 				out.enqueueResps = append(out.enqueueResps, EnqueueResp{ItemKey: ch.ItemKey, ExistingGroupID: existing.GroupID})
 				return nil
 			}
-			st := &p.stripes[ch.Pointer.StripeIndex()]
-			st.mu.Lock()
-			if h, _, ok := st.store.LookupByPointer(ch.Pointer); ok {
-				if hi, exists, _ := st.store.GetByID(h, ch.ItemKey); exists {
-					st.mu.Unlock()
-					out.err = queue.ErrDuplicateItem
-					out.enqueueResps = append(out.enqueueResps, EnqueueResp{ItemKey: ch.ItemKey, ExistingGroupID: hi.GroupID})
-					return nil
-				}
+			if dup, existingGID := p.checkHotDuplicateAcrossPartition(ch.Pointer, ch.ItemKey); dup {
+				out.err = queue.ErrDuplicateItem
+				out.enqueueResps = append(out.enqueueResps, EnqueueResp{ItemKey: ch.ItemKey, ExistingGroupID: existingGID})
+				return nil
 			}
-			st.mu.Unlock()
 			chEnqSeq := ch.EnqueueSeq
 			if chEnqSeq == 0 {
 				chEnqSeq = uint64(opSeq)
@@ -2580,11 +2556,36 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 			)
 		}
 	}
+	if packed, hasHint := p.itemPtrHint.Get(op.ItemKey); hasHint {
+		hintStripeIdx, hintQID := unpackQID(packed)
+		if hintStripeIdx != int(op.Pointer.StripeIndex()) {
+			hst := &p.stripes[hintStripeIdx]
+			hst.mu.Lock()
+			if hExist, _, exists := hst.store.LookupByID(hintQID); exists {
+				if hi, dup, _ := hst.store.GetByID(hExist, op.ItemKey); dup {
+					hst.mu.Unlock()
+					return EnqueueResp{ItemKey: op.ItemKey, ExistingGroupID: hi.GroupID}, enqueueRunUndo{}, enqueueMaterialization{}, queue.ErrDuplicateItem
+				}
+			}
+			hst.mu.Unlock()
+		}
+	}
 	st.mu.Lock()
 	if hExist, _, exists := st.store.LookupByPointer(op.Pointer); exists {
 		if hi, dup, _ := st.store.GetByID(hExist, op.ItemKey); dup {
 			st.mu.Unlock()
 			return EnqueueResp{ItemKey: op.ItemKey, ExistingGroupID: hi.GroupID}, enqueueRunUndo{}, enqueueMaterialization{}, queue.ErrDuplicateItem
+		}
+	}
+	if packed, hasHint := p.itemPtrHint.Get(op.ItemKey); hasHint {
+		hintStripeIdx, hintQID := unpackQID(packed)
+		if hintStripeIdx == int(op.Pointer.StripeIndex()) {
+			if hExist, _, exists := st.store.LookupByID(hintQID); exists {
+				if hi, dup, _ := st.store.GetByID(hExist, op.ItemKey); dup {
+					st.mu.Unlock()
+					return EnqueueResp{ItemKey: op.ItemKey, ExistingGroupID: hi.GroupID}, enqueueRunUndo{}, enqueueMaterialization{}, queue.ErrDuplicateItem
+				}
+			}
 		}
 	}
 	if p.seen.Contains(op.ItemKey, nowSec) {
@@ -2705,17 +2706,17 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 			return EnqueueResp{ItemKey: op.ItemKey}, enqueueRunUndo{}, enqueueMaterialization{}, derr
 		}
 		if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-			QueueID:     qid,
-			AtMS:        spillTail.AtMS,
-			ItemKey:     spillTail.ItemKey,
-			EnqueueSeq:  spillTail.EnqueueSeq,
-			MutSeq:      spillTail.LastMutSeq,
-			WALSeq:      walSeq,
-			Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
-			Flags:       body.Flags,
-			EncodedLen:  uint32(len(spillTailRaw)),
-			GroupIDHash: groupIDHash64(body.GroupID),
-			Payload:     spillTailRaw,
+			QueueID:    qid,
+			AtMS:       spillTail.AtMS,
+			ItemKey:    spillTail.ItemKey,
+			EnqueueSeq: spillTail.EnqueueSeq,
+			MutSeq:     spillTail.LastMutSeq,
+			WALSeq:     walSeq,
+			Attempt:    uint16(min(body.Attempt, math.MaxUint16)),
+			Flags:      body.Flags,
+			EncodedLen: uint32(len(spillTailRaw)),
+			GroupID:    body.GroupID,
+			Payload:    spillTailRaw,
 		}); serr != nil {
 			rollbackHotOnSpillErr()
 			return EnqueueResp{ItemKey: op.ItemKey}, enqueueRunUndo{}, enqueueMaterialization{}, serr
@@ -2738,17 +2739,17 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 
 	if routeCold {
 		if _, err := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-			QueueID:     qid,
-			AtMS:        op.AtMS,
-			ItemKey:     op.ItemKey,
-			EnqueueSeq:  enqSeq,
-			MutSeq:      uint64(opSeq),
-			WALSeq:      walSeq,
-			Attempt:     uint16(min(op.Attempt, math.MaxUint16)),
-			Flags:       flags,
-			EncodedLen:  uint32(len(encoded)),
-			GroupIDHash: groupIDHash64(op.GroupID),
-			Payload:     encoded,
+			QueueID:    qid,
+			AtMS:       op.AtMS,
+			ItemKey:    op.ItemKey,
+			EnqueueSeq: enqSeq,
+			MutSeq:     uint64(opSeq),
+			WALSeq:     walSeq,
+			Attempt:    uint16(min(op.Attempt, math.MaxUint16)),
+			Flags:      flags,
+			EncodedLen: uint32(len(encoded)),
+			GroupID:    op.GroupID,
+			Payload:    encoded,
 		}); err != nil {
 			if created {
 				st.mu.Lock()
@@ -3220,17 +3221,17 @@ func (p *Partition) applyRequeueLocked(
 	}
 
 	if _, err := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-		QueueID:     qid,
-		AtMS:        op.AtMS,
-		ItemKey:     entry.ItemKey,
-		EnqueueSeq:  entry.EnqueueSeq,
-		MutSeq:      uint64(opSeq),
-		WALSeq:      walSeq,
-		Attempt:     uint16(min(newAttempt, math.MaxUint16)),
-		Flags:       newFlags,
-		EncodedLen:  uint32(len(newEncoded)),
-		GroupIDHash: groupIDHash64(entry.GroupID),
-		Payload:     newEncoded,
+		QueueID:    qid,
+		AtMS:       op.AtMS,
+		ItemKey:    entry.ItemKey,
+		EnqueueSeq: entry.EnqueueSeq,
+		MutSeq:     uint64(opSeq),
+		WALSeq:     walSeq,
+		Attempt:    uint16(min(newAttempt, math.MaxUint16)),
+		Flags:      newFlags,
+		EncodedLen: uint32(len(newEncoded)),
+		GroupID:    entry.GroupID,
+		Payload:    newEncoded,
 	}); err != nil {
 		p.arena.Free(entry.HotHandle)
 		return err
@@ -3425,15 +3426,9 @@ func (p *Partition) applyCommitLeaseLocked(
 		if p.inProg.Contains(ch.ItemKey) {
 			return nil, queue.ErrDuplicateItem
 		}
-		st := &p.stripes[ch.Pointer.StripeIndex()]
-		st.mu.Lock()
-		if h, _, ok := st.store.LookupByPointer(ch.Pointer); ok {
-			if dup, _ := st.store.HasID(h, ch.ItemKey); dup {
-				st.mu.Unlock()
-				return nil, queue.ErrDuplicateItem
-			}
+		if dup, _ := p.checkHotDuplicateAcrossPartition(ch.Pointer, ch.ItemKey); dup {
+			return nil, queue.ErrDuplicateItem
 		}
-		st.mu.Unlock()
 		chEnqSeq := ch.EnqueueSeq
 		if chEnqSeq == 0 {
 			chEnqSeq = uint64(opSeq)
@@ -3897,9 +3892,8 @@ func (p *Partition) applyCancelGroupLocked(
 	if len(dirtyColdQIDs) > 0 {
 		p.tracker.markDirtyColdCancelQIDs(dirtyColdQIDs)
 	}
-	gHash := groupIDHash64(op.GroupID)
-	if gHash != 0 && (anyCold || p.hasAnyColdStoreData()) {
-		if err := p.cold.CancelGroup(ctx, 0, gHash, uint64(opSeq)); err != nil {
+	if op.GroupID != ([16]byte{}) && (anyCold || p.hasAnyColdStoreData()) {
+		if err := p.cold.CancelGroup(ctx, 0, op.GroupID, uint64(opSeq)); err != nil {
 			return err
 		}
 	}
@@ -3987,6 +3981,7 @@ func (p *Partition) applyBulkCancelLocked(
 					coldQID = qid
 					_ = p.setColdStateLocked(st, h, d, 0, desc.EmptyWatermarkMS, 0)
 				} else {
+					coldQID = qid
 					dirtyColdQIDs = append(dirtyColdQIDs, packed)
 				}
 			}
@@ -4001,8 +3996,14 @@ func (p *Partition) applyBulkCancelLocked(
 			p.arena.Free(fh)
 		}
 		if coldQID != 0 {
-			if err := p.cold.BulkCancel(ctx, coldQID, uint64(opSeq)); err != nil {
-				return err
+			if fullRange {
+				if err := p.cold.BulkCancel(ctx, coldQID, uint64(opSeq)); err != nil {
+					return err
+				}
+			} else {
+				if err := p.cold.BulkCancelWindow(ctx, coldQID, op.StartMS, op.EndMS, uint64(opSeq)); err != nil {
+					return err
+				}
 			}
 		}
 	}

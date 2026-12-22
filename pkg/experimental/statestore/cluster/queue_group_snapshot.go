@@ -578,9 +578,13 @@ func (g *QueueGroup) ClosePartitionSnapshotSession(snapID uint64) {
 }
 
 func isExactItemCanceled(
-	queueID, groupIDHash, enqueueSeq uint64,
+	queueID uint64,
+	groupID [16]byte,
+	enqueueSeq uint64,
 	flags uint16,
-	bulkCancels, groupCancels map[uint64]uint64,
+	bulkCancels map[uint64]uint64,
+	windowedBulkCancels map[uint64][]coldstore.WindowedBulkCancel,
+	legacyGroupCancels map[uint64]uint64,
 ) bool {
 	if bulkSeq, ok := bulkCancels[queueID]; ok && enqueueSeq <= bulkSeq {
 		return true
@@ -588,8 +592,13 @@ func isExactItemCanceled(
 	if flags&stqueue.ItemFlagFinalize != 0 {
 		return false
 	}
-	if groupIDHash != 0 {
-		if grpSeq, ok := groupCancels[groupIDHash]; ok && enqueueSeq <= grpSeq {
+	for _, w := range windowedBulkCancels[queueID] {
+		if w.Matches(groupID, enqueueSeq, flags) {
+			return true
+		}
+	}
+	if len(legacyGroupCancels) > 0 && groupID != ([16]byte{}) {
+		if grpSeq, ok := legacyGroupCancels[coldstore.GroupIDHash64(groupID)]; ok && enqueueSeq <= grpSeq {
 			return true
 		}
 	}
@@ -597,8 +606,9 @@ func isExactItemCanceled(
 }
 
 // scanPartSnapForMove scans an immutable partition snapshot strictly off
-// WithEngine and PauseAndDrainApply, decoding 0x7C|0x02 and 0x7C|0x03 cancel
-// tombstones first so live 0x7B items can be distinguished from canceled ones.
+// WithEngine and PauseAndDrainApply, decoding 0x7C|0x02 (legacy), 0x7C|0x03,
+// and 0x7C|0x05 cancel tombstones first so live 0x7B items can be distinguished
+// from canceled ones.
 func (g *QueueGroup) scanPartSnapForMove(
 	ctx context.Context,
 	pebbleSnap *pebblepool.PartitionSnapshot,
@@ -611,12 +621,13 @@ func (g *QueueGroup) scanPartSnapForMove(
 	err error,
 ) {
 	bulkCancels := make(map[uint64]uint64)
-	groupCancels := make(map[uint64]uint64)
+	windowedBulkCancels := make(map[uint64][]coldstore.WindowedBulkCancel)
+	legacyGroupCancels := make(map[uint64]uint64)
 	liveSegSet = make(map[uint64]struct{})
 	canceledSegSet = make(map[uint64]struct{})
 
 	cancelLow := []byte{coldstore.FamilyMeta, coldstore.MetaSubtypeGroupCancel}
-	cancelUp := []byte{coldstore.FamilyMeta, coldstore.MetaSubtypeStoreMeta}
+	cancelUp := []byte{coldstore.FamilyMeta, coldstore.MetaSubtypeWindowedBulkCancel + 1}
 
 	recordCancel := func(lk, v []byte) error {
 		if len(lk) < 2 || lk[0] != coldstore.FamilyMeta {
@@ -632,8 +643,8 @@ func (g *QueueGroup) scanPartSnapForMove(
 			if verr != nil {
 				return verr
 			}
-			if seq > groupCancels[gHash] {
-				groupCancels[gHash] = seq
+			if seq > legacyGroupCancels[gHash] {
+				legacyGroupCancels[gHash] = seq
 			}
 		case coldstore.MetaSubtypeBulkCancel:
 			qID, kerr := coldstore.DecodeBulkCancelKey(lk)
@@ -647,6 +658,21 @@ func (g *QueueGroup) scanPartSnapForMove(
 			if seq > bulkCancels[qID] {
 				bulkCancels[qID] = seq
 			}
+		case coldstore.MetaSubtypeWindowedBulkCancel:
+			qID, cancelSeq, kerr := coldstore.DecodeWindowedBulkCancelKey(lk)
+			if kerr != nil {
+				return kerr
+			}
+			startMS, endMS, verr := coldstore.DecodeWindowedBulkCancelVal(v)
+			if verr != nil {
+				return verr
+			}
+			windowedBulkCancels[qID] = append(windowedBulkCancels[qID], coldstore.WindowedBulkCancel{
+				QueueID:   qID,
+				StartMS:   startMS,
+				EndMS:     endMS,
+				CancelSeq: cancelSeq,
+			})
 		}
 		return nil
 	}
@@ -655,7 +681,7 @@ func (g *QueueGroup) scanPartSnapForMove(
 		pebbleBytes += uint64(len(lk) + len(v))
 		pebbleCount++
 		if len(lk) > 0 && lk[0] == coldstore.FamilyExactItem {
-			qID, _, enqSeq, kerr := coldstore.DecodeExactItemKey(lk)
+			_, enqSeq, kerr := coldstore.DecodeExactItemKey(lk)
 			if kerr != nil {
 				return kerr
 			}
@@ -664,7 +690,7 @@ func (g *QueueGroup) scanPartSnapForMove(
 				return verr
 			}
 			if ev.Ref.SegmentID != 0 {
-				if isExactItemCanceled(qID, ev.GroupIDHash, enqSeq, ev.Flags, bulkCancels, groupCancels) {
+				if isExactItemCanceled(ev.QueueID, ev.GroupID, enqSeq, ev.Flags, bulkCancels, windowedBulkCancels, legacyGroupCancels) {
 					canceledSegSet[ev.Ref.SegmentID] = struct{}{}
 				} else {
 					liveSegSet[ev.Ref.SegmentID] = struct{}{}
@@ -754,7 +780,7 @@ func (g *QueueGroup) scanPartSnapForMove(
 
 // ReadPartitionSnapshotChunk pulls one framed, resumable snapshot chunk
 // containing the manifest, queuev2 checkpoint, pebblepool KV export (including
-// outbox 0x50..0x55 and coldstore 0x79..0x7C keys), and byte-for-byte sealed
+// outbox 0x50..0x55 and coldstore 0x78..0x7C keys), and byte-for-byte sealed
 // coldlog segment files pinned via BeginMovePin. When req.CloseOnly is true,
 // the matching read session (or all sessions for PartitionID/OwnershipEpoch
 // when SnapID == 0) is closed and its movePin released without reading entries.

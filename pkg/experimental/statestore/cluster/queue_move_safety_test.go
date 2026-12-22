@@ -400,11 +400,14 @@ func TestQueueMoveSafety_MissingSegmentFailClosedAndCanceledSkip(t *testing.T) {
 
 	t.Run("finalize_flag_exempt_from_group_cancel_not_bulk_cancel", func(t *testing.T) {
 		bulk := map[uint64]uint64{10: 50}
-		group := map[uint64]uint64{99: 50}
-		require.True(t, isExactItemCanceled(1, 99, 25, 0, bulk, group))
-		require.False(t, isExactItemCanceled(1, 99, 25, stqueue.ItemFlagFinalize, bulk, group))
-		require.True(t, isExactItemCanceled(10, 99, 25, stqueue.ItemFlagFinalize, bulk, group))
-		require.False(t, isExactItemCanceled(1, 99, 51, 0, bulk, group))
+		var g99 [16]byte
+		g99[15] = 99
+		gHash := coldstore.GroupIDHash64(g99)
+		group := map[uint64]uint64{gHash: 50}
+		require.True(t, isExactItemCanceled(1, g99, 25, 0, bulk, nil, group))
+		require.False(t, isExactItemCanceled(1, g99, 25, stqueue.ItemFlagFinalize, bulk, nil, group))
+		require.True(t, isExactItemCanceled(10, g99, 25, stqueue.ItemFlagFinalize, bulk, nil, group))
+		require.False(t, isExactItemCanceled(1, g99, 51, 0, bulk, nil, group))
 		_ = coldstore.FamilyExactItem
 	})
 }
@@ -492,12 +495,14 @@ func TestQueueMoveSafety_MovePinLifetimeAcrossDoneReleaseAndTTLExpiry(t *testing
 		// Run multiple aggressive GC ticks BEFORE CloseOnly is sent.
 		require.NoError(t, g.CancelGroup(ctx, partID, 1, stqueue.CancelGroupReq{GroupID: grp}))
 		require.NoError(t, g.FlushPendingReplicatedContext(ctx))
+		_, err := g.Checkpoint(ctx)
+		require.NoError(t, err)
 		clk.Advance(15 * time.Second)
 		for range 8 {
 			_, err := g.RunColdGC(ctx, 0)
 			require.NoError(t, err)
 		}
-		_, err := p.coldLog.RecycleEligible()
+		_, err = p.coldLog.RecycleEligible()
 		require.NoError(t, err)
 
 		// Every pinned segment must STILL exist with MovePins > 0.
@@ -571,13 +576,15 @@ func TestQueueMoveSafety_MovePinLifetimeAcrossDoneReleaseAndTTLExpiry(t *testing
 		// Simulate controller crash: never send CloseOnly.
 		require.NoError(t, g.CancelGroup(ctx, partID, 1, stqueue.CancelGroupReq{GroupID: grp}))
 		require.NoError(t, g.FlushPendingReplicatedContext(ctx))
+		_, err := g.Checkpoint(ctx)
+		require.NoError(t, err)
 		clk.Advance(partSnapSessionIdleTTL / 2)
 		g.EvictExpiredMigrationSessions()
 		for range 8 {
 			_, err := g.RunColdGC(ctx, 0)
 			require.NoError(t, err)
 		}
-		_, err := p.coldLog.RecycleEligible()
+		_, err = p.coldLog.RecycleEligible()
 		require.NoError(t, err)
 
 		// Before TTL expires, segments stay pinned.

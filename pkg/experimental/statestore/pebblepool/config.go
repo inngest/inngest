@@ -99,27 +99,32 @@ const (
 	// Bump the version suffix whenever QueueComparer.Split or ImmediateSuccessor
 	// prefix rules change so Pebble rejects incompatible on-disk prefix Bloom
 	// filters at open time instead of silently returning false negatives.
-	QueueComparerName = "statestore.pebblepool.queue/v2"
+	QueueComparerName = "statestore.pebblepool.queue/v3"
 
 	// Queue v2 logical key family bytes (disjoint from KV 0x00..0x0F,
-	// Run 0x30..0x3F, Idem 0x40..0x41, Outbox 0x50..0x55, and legacy queue 'f'..'x'):
+	// Run 0x30..0x3F, Idem 0x40..0x41, Outbox 0x50..0x55, and legacy queue 'f'..'w').
+	// 0x78 ('x') is also the pending-finalize family of the legacy queue; the two
+	// engines never share a partition, and both use the same 17-byte inner prefix split.
+	//   0x78 ('x'): Group index       [0x78][GroupID:16B][QueueID:8B BE][ItemKey:16B][EnqueueSeq:8B BE]
+	//               Prefix split: DataPrefixLen + 1 + 16 = 34 B (family + GroupID Bloom).
 	//   0x79 ('y'): Order index       [0x79][QueueID:8B BE][orderInt64(dueAt):8B][ItemKey:16B]
 	//               Prefix split: DataPrefixLen + 1 + 8 = 26 B (family + QueueID Bloom).
 	//   0x7A ('z'): Eligibility index [0x7A][orderInt64(dueAt):8B][QueueID:8B BE]
 	//               Full-key split (range scan by dueAt).
-	//   0x7B ('{'): Exact item index  [0x7B][QueueID:8B BE][ItemKey:16B][EnqueueSeq:8B BE]
-	//               Prefix split: DataPrefixLen + 1 + 8 + 16 = 42 B (family + QueueID + ItemKey Bloom).
+	//   0x7B ('{'): Exact item index  [0x7B][ItemKey:16B][EnqueueSeq:8B BE]
+	//               Prefix split: DataPrefixLen + 1 + 16 = 34 B (family + ItemKey Bloom).
 	//   0x7C ('|'): Meta / segment manifest / tombstones
 	//               Full-key split.
+	QueueV2GroupFamily       byte = 0x78
 	QueueV2OrderFamily       byte = 0x79
 	QueueV2EligibilityFamily byte = 0x7A
 	QueueV2ItemFamily        byte = 0x7B
 	QueueV2MetaFamily        byte = 0x7C
 
-	queueInnerPrefixLen          = 1 + 16      // 17 B: prefix byte + 16-byte hash/scope
+	queueInnerPrefixLen          = 1 + 16      // 17 B: prefix byte + 16-byte hash/scope/group
 	queueInnerSingletonPrefixLen = 1 + 16 + 16 // 33 B: 'l' + ScopeL4 + KeyHash
 	queueV2OrderInnerPrefixLen   = 1 + 8       // 9 B: 0x79 + QueueID(8B BE)
-	queueV2ItemInnerPrefixLen    = 1 + 8 + 16  // 25 B: 0x7B + QueueID(8B BE) + ItemKey(16B)
+	queueV2ItemInnerPrefixLen    = 1 + 16      // 17 B: 0x7B + ItemKey(16B)
 	queueFullPrefixLen           = DataPrefixLen + queueInnerPrefixLen
 	queueFullSingletonPrefixLen  = DataPrefixLen + queueInnerSingletonPrefixLen
 	queueV2OrderFullPrefixLen    = DataPrefixLen + queueV2OrderInnerPrefixLen
@@ -237,10 +242,10 @@ func isQueuePrefixedKey(prefix byte) bool {
 //
 // For partition data keys ([0x03][partID:8][incarnation:8][logicalKey...]), it
 // supports both legacy queue/engine coldIndexComparer prefixes and Queue v2
-// QueueID-keyed prefixes, all offset by DataPrefixLen (17 bytes):
+// prefixes, all offset by DataPrefixLen (17 bytes):
 //   - 17 + 33 = 50 byte prefix Split for logical prefix 'l' (singleton lock)
-//   - 17 + 25 = 42 byte prefix Split for Queue v2 Exact Item family 0x7B ('{', family + QueueID(8B BE) + ItemKey(16B))
-//   - 17 + 17 = 34 byte prefix Split for legacy prefixes 'i','g','h','p','q','s','t','u','v','w','k','x'
+//   - 17 + 17 = 34 byte prefix Split for Queue v2 Exact Item family 0x7B ('{', family + ItemKey(16B))
+//   - 17 + 17 = 34 byte prefix Split for Queue v2 Group family 0x78 ('x', family + GroupID(16B)) and legacy prefixes 'i','g','h','p','q','s','t','u','v','w','k','x'
 //   - 17 + 9 = 26 byte prefix Split for Queue v2 Order family 0x79 ('y', family + QueueID(8B BE))
 //   - full-key Split (len(key)) for Queue v2 Eligibility (0x7A), Meta (0x7C),
 //     all other data keys, and metadata namespaces

@@ -677,13 +677,10 @@ func (r *oracleRun) step(op oracleOp) error {
 			req.Payload = r.payload("again:", op.d)
 		}
 		live := r.model[queue.HashItemID(req.ItemID)]
-		if live != nil && live.ptr != req.Pointer {
-			// KNOWN LIMITATION: duplicate checks read the requested pointer only,
-			// so an item that a requeue moved to another pointer is not found.
-			return nil
-		}
 		_, err := p.Enqueue(ctx, req)
 		switch {
+		case err == nil && live != nil:
+			return fmt.Errorf("item %s is live (ptr=%v), but cross-pointer/retry enqueue on ptr=%v succeeded", req.ItemID, live.ptr, req.Pointer)
 		case err == nil:
 			return r.add(req)
 		case errors.Is(err, queue.ErrDuplicateItem) && live == nil:

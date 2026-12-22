@@ -2042,8 +2042,7 @@ func TestQueueV2ColdlogConform(t *testing.T) {
 		// leased item 1's 0x7B exact-item ref from Pebble before emitting the
 		// CommitRelocateSegment observation (reproducing BugRelocateDropsLeaseRef).
 		pNode := h.nodes["Primary"]
-		qid, ok := pNode.part.LookupQueueID(h.ptr)
-		if !ok {
+		if _, ok := pNode.part.LookupQueueID(h.ptr); !ok {
 			t.Fatal("missing Primary QueueID")
 		}
 		h.relocResume <- nil
@@ -2053,7 +2052,7 @@ func TestQueueV2ColdlogConform(t *testing.T) {
 			t.Fatalf("RelocateSegment: %v", out.err)
 		}
 		var ek [coldstore.ExactItemKeyLen]byte
-		coldstore.EncodeExactItemKey(&ek, qid, h.keys[1], uint64(pNode.itemEnqSeq[1]))
+		coldstore.EncodeExactItemKey(&ek, h.keys[1], uint64(pNode.itemEnqSeq[1]))
 		if err := pNode.idxWrap.Apply(func(w coldstore.IndexWriter) error {
 			return w.Delete(ek[:])
 		}, 0); err != nil {

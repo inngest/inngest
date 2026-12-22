@@ -456,19 +456,19 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 		if i > 50 {
 			qID = 2
 		}
-		gHash := uint64(888)
+		gID := makeTestGroupID(888)
 		if i%2 == 0 {
-			gHash = 777
+			gID = makeTestGroupID(777)
 		}
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-			QueueID:     qID,
-			AtMS:        baseAt,
-			ItemKey:     makeTestItemKey(i),
-			EnqueueSeq:  i,
-			WALSeq:      i,
-			GroupIDHash: gHash,
-			EncodedLen:  256,
-			Payload:     makePayload(i, 256),
+			QueueID:    qID,
+			AtMS:       baseAt,
+			ItemKey:    makeTestItemKey(i),
+			EnqueueSeq: i,
+			WALSeq:     i,
+			GroupID:    gID,
+			EncodedLen: 256,
+			Payload:    makePayload(i, 256),
 		}); err != nil {
 			t.Fatalf("PutDirectCold %d: %v", i, err)
 		}
@@ -480,13 +480,13 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 		t.Fatalf("FlushPendingSST: %v", err)
 	}
 
-	// Single partition-wide CancelGroup(0, 777, 100) cancels group 777 across BOTH queues!
-	if err := h.store.CancelGroup(ctx, 0, 777, 100); err != nil {
+	// Single partition-wide CancelGroup(0, g777, 100) eagerly sweeps group 777 across BOTH queues!
+	if err := h.store.CancelGroup(ctx, 0, makeTestGroupID(777), 100); err != nil {
 		t.Fatalf("CancelGroup partition-wide: %v", err)
 	}
 
-	// Populate 50,000 additional CancelGroup tombstones in-memory + Pebble via batch Apply
-	// to benchmark O(items scanned) vs O(tombstones) ScanDueOrder latency.
+	// Populate 50,000 legacy group cancel tombstones in-memory to benchmark
+	// O(items scanned) vs O(tombstones) ScanDueOrder latency.
 	const numTombstones = 50_000
 	h.store.metaMu.Lock()
 	for g := uint64(10_000); g < 10_000+numTombstones; g++ {
@@ -522,30 +522,34 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 		t.Fatalf("ScanDueOrder with 50k tombstones too slow: %v", avgDur)
 	}
 
-	// Remove the 50k synthetic tombstones except 10 real ones persisted in Pebble,
-	// then verify GC sweeps the cancel-covered segment, updates 0x7A eligibility counts
-	// to exact surviving counts (25 per queue), and prunes obsolete tombstones once
-	// all live segments have MinWALSeq > cancelSeq!
+	// 0x7A eligibility counts must ALREADY reflect exact surviving 25 items per queue
+	// immediately after eager 0x78 CancelGroup sweep, with zero 0x7C|0x02 tombstones.
+	eligsPreGC, err := h.store.ScanDueEligibility(ctx, math.MaxInt64, 10)
+	if err != nil {
+		t.Fatalf("ScanDueEligibility after eager CancelGroup: %v", err)
+	}
+	if len(eligsPreGC) != 2 || eligsPreGC[0].Count != 25 || eligsPreGC[1].Count != 25 {
+		t.Fatalf("0x7A eligibility counts immediately after eager CancelGroup = %+v, want Count=25 for q1 and q2", eligsPreGC)
+	}
+
+	// Clear the synthetic legacy tombstones and verify GC relocates the 50%-dead segment.
 	h.store.metaMu.Lock()
 	clear(h.store.groupCancels)
-	h.store.groupCancels[777] = 100
-	h.store.groupCancelCount.Store(1)
+	h.store.groupCancelCount.Store(0)
 	h.store.metaMu.Unlock()
 
 	gc1, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{
 		MaxRelocateSegments: 8,
+		RelocateLiveRatio:   0.6,
 	})
 	if err != nil {
 		t.Fatalf("RunMaintenanceGC cancel sweep: %v", err)
 	}
 	if gc1.RelocatedSegments == 0 {
-		t.Fatalf("expected RunMaintenanceGC to relocate cancel-covered segment")
-	}
-	if gc1.PrunedGroupCancels != 1 {
-		t.Fatalf("gc1.PrunedGroupCancels = %d, want 1 once all canceled group 777 items are swept", gc1.PrunedGroupCancels)
+		t.Fatalf("expected RunMaintenanceGC to relocate 50%%-dead segment after eager CancelGroup")
 	}
 	if h.store.groupCancelCount.Load() != 0 {
-		t.Fatalf("groupCancelCount = %d after gc1 prune, want 0", h.store.groupCancelCount.Load())
+		t.Fatalf("groupCancelCount = %d after gc1, want 0", h.store.groupCancelCount.Load())
 	}
 
 	// 0x7A eligibility counts must now reflect exact surviving 25 items per queue!

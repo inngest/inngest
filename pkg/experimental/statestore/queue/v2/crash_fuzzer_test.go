@@ -1662,13 +1662,21 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 	exactRows := make(map[exactCoord]coldstore.ExactItemValue)
 	eligRows := make(map[eligCoord]uint32)
 	orderBucketCnt := make(map[eligCoord]uint32)
-	pebbleGroupCancels := make(map[uint64]uint64) // groupIDHash -> maxCancelSeq
+	type groupCoord struct {
+		groupID [16]byte
+		qid     uint64
+		key     queue.ItemKey
+		enqSeq  uint64
+	}
+	groupRows := make(map[groupCoord]struct{})
+	pebbleGroupCancels := make(map[uint64]uint64) // legacy 0x7C|0x02 (must stay empty!)
 	pebbleBulkCancels := make(map[uint64]uint64)  // qid -> maxCancelSeq
+	pebbleWinBulkCancels := make(map[uint64][]coldstore.WindowedBulkCancel)
 	var rawAppliedCutSeq uint64
 	var rawAppliedCutGen uint64
 	hasRawAppliedCutSeq := false
 
-	it, err := h.memPart.NewIter([]byte{coldstore.FamilyOrder}, []byte{coldstore.FamilyMeta + 1})
+	it, err := h.memPart.NewIter([]byte{coldstore.FamilyGroup}, []byte{coldstore.FamilyMeta + 1})
 	if err != nil {
 		fail("NewIter raw Pebble: %v", err)
 	}
@@ -1679,6 +1687,14 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 			fail("empty logical key in Pebble")
 		}
 		switch k[0] {
+		case coldstore.FamilyGroup:
+			gid, qid, ik, enqSeq, derr := coldstore.DecodeGroupItemKey(k)
+			if derr != nil {
+				_ = it.Close()
+				fail("DecodeGroupItemKey: %v", derr)
+			}
+			groupRows[groupCoord{groupID: gid, qid: qid, key: ik, enqSeq: enqSeq}] = struct{}{}
+
 		case coldstore.FamilyOrder:
 			qid, atMS, ik, derr := coldstore.DecodeOrderKey(k)
 			if derr != nil {
@@ -1707,7 +1723,7 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 			eligRows[eligCoord{atMS: atMS, qid: qid}] = cnt
 
 		case coldstore.FamilyExactItem:
-			qid, ik, enqSeq, derr := coldstore.DecodeExactItemKey(k)
+			ik, enqSeq, derr := coldstore.DecodeExactItemKey(k)
 			if derr != nil {
 				_ = it.Close()
 				fail("DecodeExactItemKey: %v", derr)
@@ -1717,7 +1733,7 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 				_ = it.Close()
 				fail("DecodeExactItemVal: %v", verr)
 			}
-			exactRows[exactCoord{qid: qid, key: ik, enqSeq: enqSeq}] = ev
+			exactRows[exactCoord{qid: ev.QueueID, key: ik, enqSeq: enqSeq}] = ev
 
 		case coldstore.FamilyMeta:
 			if len(k) < 2 {
@@ -1748,6 +1764,23 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 					fail("DecodeCancelVal(bulk): %v", verr)
 				}
 				pebbleBulkCancels[qid] = seq
+			case coldstore.MetaSubtypeWindowedBulkCancel:
+				qid, cSeq, derr := coldstore.DecodeWindowedBulkCancelKey(k)
+				if derr != nil {
+					_ = it.Close()
+					fail("DecodeWindowedBulkCancelKey: %v", derr)
+				}
+				startMS, endMS, verr := coldstore.DecodeWindowedBulkCancelVal(it.Value())
+				if verr != nil {
+					_ = it.Close()
+					fail("DecodeWindowedBulkCancelVal: %v", verr)
+				}
+				pebbleWinBulkCancels[qid] = append(pebbleWinBulkCancels[qid], coldstore.WindowedBulkCancel{
+					QueueID:   qid,
+					CancelSeq: cSeq,
+					StartMS:   startMS,
+					EndMS:     endMS,
+				})
 			case coldstore.MetaSubtypeAppliedCutSeq:
 				cutSeq, cutGen, verr := coldstore.DecodeAppliedCutMetaVal(it.Value())
 				if verr != nil {
@@ -1766,7 +1799,11 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 	}
 	_ = it.Close()
 
-	// 1a. Every 0x79 row MUST have an exact matching 0x7B row.
+	if len(pebbleGroupCancels) != 0 {
+		fail("unexpected legacy 0x7C|0x02 group cancel tombstones in Pebble: count=%d", len(pebbleGroupCancels))
+	}
+
+	// 1a. Every 0x79 row MUST have an exact matching 0x7B row (with matching QueueID & 16B GroupID).
 	for oc, ov := range orderRows {
 		ec := exactCoord{qid: oc.qid, key: oc.key, enqSeq: ov.EnqueueSeq}
 		ev, ok := exactRows[ec]
@@ -1774,35 +1811,56 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 			fail("orphan 0x79 order row without 0x7B exact row: qid=%d atMS=%d key=%x enqSeq=%d",
 				oc.qid, oc.atMS, oc.key[:4], ov.EnqueueSeq)
 		}
-		if ev.AtMS != oc.atMS || ev.Ref != ov.Ref || ev.Flags != ov.Flags || ev.GroupIDHash != ov.GroupIDHash {
-			fail("0x79 <-> 0x7B value mismatch for qid=%d key=%x enqSeq=%d: order=(at=%d ref=%+v flags=%x g=%d) exact=(at=%d ref=%+v flags=%x g=%d)",
+		if ev.AtMS != oc.atMS || ev.Ref != ov.Ref || ev.Flags != ov.Flags || ev.GroupID != ov.GroupID {
+			fail("0x79 <-> 0x7B value mismatch for qid=%d key=%x enqSeq=%d: order=(at=%d ref=%+v flags=%x g=%x) exact=(at=%d ref=%+v flags=%x g=%x)",
 				oc.qid, oc.key[:4], ov.EnqueueSeq,
-				oc.atMS, ov.Ref, ov.Flags, ov.GroupIDHash,
-				ev.AtMS, ev.Ref, ev.Flags, ev.GroupIDHash)
+				oc.atMS, ov.Ref, ov.Flags, ov.GroupID[:4],
+				ev.AtMS, ev.Ref, ev.Flags, ev.GroupID[:4])
+		}
+	}
+
+	// 1a-group. Strict 0x78 <-> 0x7B bijection: every 0x7B row with non-zero
+	// GroupID MUST have an exact matching 0x78 row, and every 0x78 row MUST
+	// have an exact matching 0x7B row with matching GroupID & QueueID.
+	for ec, ev := range exactRows {
+		if ev.GroupID == ([16]byte{}) {
+			continue
+		}
+		gc := groupCoord{groupID: ev.GroupID, qid: ec.qid, key: ec.key, enqSeq: ec.enqSeq}
+		if _, ok := groupRows[gc]; !ok {
+			fail("missing 0x78 group row for 0x7B exact row: gid=%x qid=%d key=%x enqSeq=%d",
+				ev.GroupID[:4], ec.qid, ec.key[:4], ec.enqSeq)
+		}
+	}
+	for gc := range groupRows {
+		ec := exactCoord{qid: gc.qid, key: gc.key, enqSeq: gc.enqSeq}
+		ev, ok := exactRows[ec]
+		if !ok || ev.GroupID != gc.groupID {
+			fail("orphan 0x78 group row without matching 0x7B exact row: gid=%x qid=%d key=%x enqSeq=%d (ok=%v evGid=%x)",
+				gc.groupID[:4], gc.qid, gc.key[:4], gc.enqSeq, ok, ev.GroupID[:4])
 		}
 	}
 
 	// 1b. Every live (non-scope-canceled) 0x7B row MUST have an exact matching
-	// 0x79 row. A scope-canceled 0x7B row (covered by durable Pebble 0x7C
-	// group/bulk cancel, or a tracker windowed BulkCancel) is swept lazily and
-	// may be shadowed or have its shared 0x79 key deleted after a newer
-	// generation at the same (qid, atMS, key) overwrites and later deletes that
-	// 0x79 key (matching QueueV2SingleCut.tla ExactIndexSymmetry).
+	// 0x79 row. A scope-canceled 0x7B row (covered by durable Pebble 0x7C|0x03
+	// or 0x7C|0x05 bulk cancel, or a tracker windowed BulkCancel) is swept
+	// lazily and may be shadowed or have its shared 0x79 key deleted after a
+	// newer generation at the same (qid, atMS, key) overwrites and later deletes
+	// that 0x79 key (matching QueueV2SingleCut.tla ExactIndexSymmetry).
 	isWindowedBulkCanceledRow := func(ec exactCoord, ev coldstore.ExactItemValue) bool {
-		if ev.Flags&queue.ItemFlagFinalize != 0 || !p.tracker.hasAnyGroupOrBulkAtomic.Load() {
+		if ev.Flags&queue.ItemFlagFinalize != 0 {
 			return false
 		}
-		lease, rerr := p.cold.ReadPayloadBatch(ctx, 1, []coldlog.PayloadRef{ev.Ref})
-		if rerr != nil {
-			return false
+		for _, wbc := range pebbleWinBulkCancels[ec.qid] {
+			if wbc.Matches(ev.GroupID, ec.enqSeq, ev.Flags) {
+				return true
+			}
 		}
-		body, berr := decodeItemBody(lease.Payload(0))
-		lease.Release()
-		if berr != nil {
+		if !p.tracker.hasAnyGroupOrBulkAtomic.Load() {
 			return false
 		}
 		for _, ptr := range h.ptrs {
-			if p.tracker.isCanceled(ec.key, body.GroupID, ptr.Scope.L4, ec.enqSeq) {
+			if p.tracker.isCanceled(ec.key, ev.GroupID, ptr.Scope.L4, ec.enqSeq) {
 				return true
 			}
 		}
@@ -1810,8 +1868,7 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 	}
 	for ec, ev := range exactRows {
 		coveredByCancel := ev.Flags&queue.ItemFlagFinalize == 0 &&
-			(pebbleBulkCancels[ec.qid] >= ec.enqSeq ||
-				(ev.GroupIDHash != 0 && pebbleGroupCancels[ev.GroupIDHash] >= ec.enqSeq))
+			pebbleBulkCancels[ec.qid] >= ec.enqSeq
 		oc := orderCoord{qid: ec.qid, atMS: ev.AtMS, key: ec.key}
 		ov, ok := orderRows[oc]
 		if !ok {
@@ -2377,14 +2434,16 @@ func (h *singleCutFuzzHarness) drainAndVerifyResourceReturn() {
 			h.seed, p.PendingCutSize(), h.cstore.PendingCutSize())
 	}
 
-	// Assert raw Pebble 0x79, 0x7A, 0x7B are ALL completely empty (0 keys!).
-	it, err := h.memPart.NewIter([]byte{coldstore.FamilyOrder}, []byte{coldstore.FamilyExactItem + 1})
+	// Assert raw Pebble 0x78, 0x79, 0x7A, 0x7B are ALL completely empty (0 keys!).
+	it, err := h.memPart.NewIter([]byte{coldstore.FamilyGroup}, []byte{coldstore.FamilyExactItem + 1})
 	if err != nil {
 		h.t.Fatalf("seed %d post-drain Pebble scan: %v", h.seed, err)
 	}
-	var orderN, eligN, exactN int
+	var groupN, orderN, eligN, exactN int
 	for ok := it.First(); ok; ok = it.Next() {
 		switch it.LogicalKey()[0] {
+		case coldstore.FamilyGroup:
+			groupN++
 		case coldstore.FamilyOrder:
 			orderN++
 		case coldstore.FamilyEligibility:
@@ -2398,9 +2457,9 @@ func (h *singleCutFuzzHarness) drainAndVerifyResourceReturn() {
 		h.t.Fatalf("seed %d post-drain Pebble iter err: %v", h.seed, ierr)
 	}
 	_ = it.Close()
-	if orderN != 0 || eligN != 0 || exactN != 0 {
-		h.t.Fatalf("seed %d post-drain raw Pebble not empty: 0x79=%d 0x7A=%d 0x7B=%d",
-			h.seed, orderN, eligN, exactN)
+	if groupN != 0 || orderN != 0 || eligN != 0 || exactN != 0 {
+		h.t.Fatalf("seed %d post-drain raw Pebble not empty: 0x78=%d 0x79=%d 0x7A=%d 0x7B=%d",
+			h.seed, groupN, orderN, eligN, exactN)
 	}
 
 	// Assert all descriptors and in-memory maps drained to 0.

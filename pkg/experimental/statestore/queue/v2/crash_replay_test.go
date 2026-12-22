@@ -303,7 +303,7 @@ func checkColdIndex(idx coldstore.IndexBackend, scopeCancelled map[queue.ItemKey
 			}
 			eligible[due{qid, at}] = int(n)
 		case coldstore.FamilyExactItem:
-			qid, key, seq, err := coldstore.DecodeExactItemKey(k)
+			key, seq, err := coldstore.DecodeExactItemKey(k)
 			if err != nil {
 				return err
 			}
@@ -311,7 +311,7 @@ func checkColdIndex(idx coldstore.IndexBackend, scopeCancelled map[queue.ItemKey
 			if err != nil {
 				return err
 			}
-			exact[itemID{qid, key, seq}] = row{v.AtMS, v.Ref}
+			exact[itemID{v.QueueID, key, seq}] = row{v.AtMS, v.Ref}
 		}
 	}
 	if err := it.Error(); err != nil {

@@ -1062,9 +1062,10 @@ func runQV2MoveCrashChaos(t *testing.T, seed uint64, dur time.Duration, legacyTo
 							fam[fmt.Sprintf("%x", lk[:min(2, len(lk))])]++
 							if len(lk) > 0 && lk[0] == coldstore.FamilyExactItem {
 								rows++
-								qid, ik, sq, _ := coldstore.DecodeExactItemKey(lk)
+								ik, sq, _ := coldstore.DecodeExactItemKey(lk)
 								v, _ := iter.ValueAndErr()
 								ev, _ := coldstore.DecodeExactItemVal(v)
+								qid := ev.QueueID
 								for _, it := range m.list {
 									if it.key == stqueue.ItemKey(ik) {
 										t.Logf("COLDROW g%d %s p%d qid=%d seq=%d seg=%d flags=%x item=%s hist=[%s]", s, id, p.partID, qid, sq, ev.Ref.SegmentID, ev.Flags, it.id, strings.Join(it.hist, "; "))

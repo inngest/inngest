@@ -28,6 +28,23 @@ func makeTestItemKey(v uint64) queue.ItemKey {
 	return queue.HashItemID(buf[:])
 }
 
+func makeTestGroupID(v uint64) [16]byte {
+	if v == 0 {
+		return [16]byte{}
+	}
+	var gid [16]byte
+	// Encode a deterministic 48-bit timestamp in [0:6] and v in [8:16].
+	ts := uint64(1_700_000_000_000) + v*1000
+	gid[0] = byte(ts >> 40)
+	gid[1] = byte(ts >> 32)
+	gid[2] = byte(ts >> 24)
+	gid[3] = byte(ts >> 16)
+	gid[4] = byte(ts >> 8)
+	gid[5] = byte(ts)
+	binary.BigEndian.PutUint64(gid[8:16], v)
+	return gid
+}
+
 func makeOrderedItemKey(hi, lo uint64) queue.ItemKey {
 	var k queue.ItemKey
 	binary.BigEndian.PutUint64(k[0:8], hi)
@@ -240,12 +257,12 @@ func TestKeyEncodingAndQueueComparerOrder(t *testing.T) {
 	// Verify exact value round-trips for all families.
 	var ovBuf [OrderValLen]byte
 	ovWant := OrderValue{
-		EnqueueSeq:  99,
-		Attempt:     3,
-		Flags:       7,
-		EncodedLen:  512,
-		GroupIDHash: 0xdeadbeef,
-		Ref:         coldlog.PayloadRef{SegmentID: 12, Offset: 4096, Length: 600, CRC32C: 0x12345678},
+		EnqueueSeq: 99,
+		Attempt:    3,
+		Flags:      7,
+		EncodedLen: 512,
+		GroupID:    makeTestGroupID(0xdeadbeef),
+		Ref:        coldlog.PayloadRef{SegmentID: 12, Offset: 4096, Length: 600, CRC32C: 0x12345678},
 	}
 	if ovGot, err := DecodeOrderVal(EncodeOrderVal(&ovBuf, ovWant)); err != nil || ovGot != ovWant {
 		t.Fatalf("OrderVal round-trip mismatch: got=%+v err=%v", ovGot, err)
@@ -253,12 +270,13 @@ func TestKeyEncodingAndQueueComparerOrder(t *testing.T) {
 
 	var xvBuf [ExactItemValLen]byte
 	xvWant := ExactItemValue{
-		AtMS:        -555,
-		Attempt:     4,
-		Flags:       9,
-		EncodedLen:  1024,
-		GroupIDHash: 0xcafebabe,
-		Ref:         ovWant.Ref,
+		QueueID:    5,
+		AtMS:       -555,
+		Attempt:    4,
+		Flags:      9,
+		EncodedLen: 1024,
+		GroupID:    makeTestGroupID(0xcafebabe),
+		Ref:        ovWant.Ref,
 	}
 	if xvGot, err := DecodeExactItemVal(EncodeExactItemVal(&xvBuf, xvWant)); err != nil || xvGot != xvWant {
 		t.Fatalf("ExactItemVal round-trip mismatch: got=%+v err=%v", xvGot, err)
@@ -313,9 +331,9 @@ func TestKeyEncodingAndQueueComparerOrder(t *testing.T) {
 	}
 
 	var xK [ExactItemKeyLen]byte
-	physExact := pebblepool.EncodeDataKey(nil, prefix, EncodeExactItemKey(&xK, 5, keyA, 1))
-	if got := pebblepool.QueueComparer.Split(physExact); got != 42 {
-		t.Fatalf("QueueComparer.Split(0x7B) = %d, want 42", got)
+	physExact := pebblepool.EncodeDataKey(nil, prefix, EncodeExactItemKey(&xK, keyA, 1))
+	if got := pebblepool.QueueComparer.Split(physExact); got != 34 {
+		t.Fatalf("QueueComparer.Split(0x7B) = %d, want 34", got)
 	}
 	var eValBuf [EligibilityValLen]byte
 	if c, mn, mx, derr := DecodeEligibilityVal(EncodeEligibilityVal(&eValBuf, 7, 11, 29)); derr != nil || c != 7 || mn != 11 || mx != 29 {
@@ -575,14 +593,14 @@ func TestPendingDeltaBulkSSTAndZeroResurrectionRace(t *testing.T) {
 	)
 
 	type itemSpec struct {
-		queueID     uint64
-		atMS        int64
-		itemKey     queue.ItemKey
-		enqueueSeq  uint64
-		groupIDHash uint64
-		payload     []byte
-		deleted     bool
-		canceled    bool
+		queueID    uint64
+		atMS       int64
+		itemKey    queue.ItemKey
+		enqueueSeq uint64
+		groupID    [16]byte
+		payload    []byte
+		deleted    bool
+		canceled   bool
 	}
 
 	var (
@@ -599,12 +617,12 @@ func TestPendingDeltaBulkSSTAndZeroResurrectionRace(t *testing.T) {
 		for i := 0; i < itemsPerQueue; i++ {
 			s := seqGen.Add(1)
 			sp := &itemSpec{
-				queueID:     q,
-				atMS:        10_000 + int64(i*25),
-				itemKey:     makeTestItemKey(s),
-				enqueueSeq:  s,
-				groupIDHash: uint64(i%groupMod) + 1,
-				payload:     makePayload(s, 192),
+				queueID:    q,
+				atMS:       10_000 + int64(i*25),
+				itemKey:    makeTestItemKey(s),
+				enqueueSeq: s,
+				groupID:    makeTestGroupID(q*100 + uint64(i%groupMod) + 1),
+				payload:    makePayload(s, 192),
 			}
 			specsByQueue[q] = append(specsByQueue[q], sp)
 			allItems = append(allItems, sp)
@@ -669,14 +687,14 @@ func TestPendingDeltaBulkSSTAndZeroResurrectionRace(t *testing.T) {
 			list := specsByQueue[q]
 			for idx, sp := range list {
 				_, err := h.store.PutDirectCold(ctx, SpillEntry{
-					QueueID:     sp.queueID,
-					AtMS:        sp.atMS,
-					ItemKey:     sp.itemKey,
-					EnqueueSeq:  sp.enqueueSeq,
-					WALSeq:      sp.enqueueSeq,
-					EncodedLen:  uint32(len(sp.payload)),
-					GroupIDHash: sp.groupIDHash,
-					Payload:     sp.payload,
+					QueueID:    sp.queueID,
+					AtMS:       sp.atMS,
+					ItemKey:    sp.itemKey,
+					EnqueueSeq: sp.enqueueSeq,
+					WALSeq:     sp.enqueueSeq,
+					EncodedLen: uint32(len(sp.payload)),
+					GroupID:    sp.groupID,
+					Payload:    sp.payload,
 				})
 				if err != nil {
 					readerErr.Store(&err)
@@ -692,16 +710,17 @@ func TestPendingDeltaBulkSSTAndZeroResurrectionRace(t *testing.T) {
 					sp.deleted = true
 					allMu.Unlock()
 				}
-				// Mid-stream partition-wide group cancel on group 2 at index 50.
+				// Mid-stream group cancel on this queue's cancelGroupID at index 50.
 				if idx == 50 {
 					cutoff := sp.enqueueSeq
-					if err := h.store.CancelGroup(ctx, q, cancelGroupID, cutoff); err != nil {
+					cancelGID := makeTestGroupID(q*100 + cancelGroupID)
+					if err := h.store.CancelGroup(ctx, q, cancelGID, cutoff); err != nil {
 						readerErr.Store(&err)
 						return
 					}
 					allMu.Lock()
-					for _, prev := range allItems {
-						if prev.groupIDHash == cancelGroupID && prev.enqueueSeq <= cutoff {
+					for _, prev := range list[:idx+1] {
+						if prev.groupID == cancelGID && prev.enqueueSeq <= cutoff {
 							prev.canceled = true
 						}
 					}
@@ -760,7 +779,7 @@ func TestPendingDeltaBulkSSTAndZeroResurrectionRace(t *testing.T) {
 			t.Fatalf("LOST LIVE ITEM: %+v not found in LookupExactItem", ek)
 		}
 		liveExpected[ek] = sp
-		if got.AtMS != sp.atMS || got.GroupIDHash != sp.groupIDHash {
+		if got.AtMS != sp.atMS || got.GroupID != sp.groupID {
 			t.Fatalf("metadata mismatch for %+v", ek)
 		}
 	}
@@ -834,14 +853,14 @@ func TestWALReclaimFloorAndCrashRecovery(t *testing.T) {
 	// 1. Buffer entries in SpillPool (not yet flushed to coldlog).
 	for i := uint64(1); i <= 10; i++ {
 		if err := h.store.Spill(ctx, SpillEntry{
-			QueueID:     (i % 2) + 1,
-			AtMS:        1000 + int64(i*10),
-			ItemKey:     makeTestItemKey(i),
-			EnqueueSeq:  i,
-			WALSeq:      100 + i,
-			GroupIDHash: (i % 3) + 1,
-			EncodedLen:  256,
-			Payload:     makePayload(i, 256),
+			QueueID:    (i % 2) + 1,
+			AtMS:       1000 + int64(i*10),
+			ItemKey:    makeTestItemKey(i),
+			EnqueueSeq: i,
+			WALSeq:     100 + i,
+			GroupID:    makeTestGroupID((i % 3) + 1),
+			EncodedLen: 256,
+			Payload:    makePayload(i, 256),
 		}); err != nil {
 			t.Fatalf("Spill %d: %v", i, err)
 		}
@@ -874,7 +893,7 @@ func TestWALReclaimFloorAndCrashRecovery(t *testing.T) {
 	}
 
 	// Record tombstones and StoreMeta before FlushPendingSST.
-	if err := h.store.CancelGroup(ctx, 2, 2, 4); err != nil {
+	if err := h.store.CancelGroup(ctx, 2, makeTestGroupID(2), 4); err != nil {
 		t.Fatalf("CancelGroup: %v", err)
 	}
 	if err := h.store.BulkCancel(ctx, 1, 2); err != nil {
@@ -1164,14 +1183,14 @@ func TestRelocateSegmentAndGC(t *testing.T) {
 			qID = 2
 		}
 		it, err := h.store.PutDirectCold(ctx, SpillEntry{
-			QueueID:     qID,
-			AtMS:        5000 + int64(i*10),
-			ItemKey:     makeTestItemKey(seq),
-			EnqueueSeq:  seq,
-			WALSeq:      seq,
-			GroupIDHash: uint64(i%3) + 1,
-			EncodedLen:  512,
-			Payload:     makePayload(seq, 512),
+			QueueID:    qID,
+			AtMS:       5000 + int64(i*10),
+			ItemKey:    makeTestItemKey(seq),
+			EnqueueSeq: seq,
+			WALSeq:     seq,
+			GroupID:    makeTestGroupID(uint64(i%3) + 1),
+			EncodedLen: 512,
+			Payload:    makePayload(seq, 512),
 		})
 		if err != nil {
 			t.Fatalf("PutDirectCold %d: %v", i, err)
@@ -1207,12 +1226,13 @@ func TestRelocateSegmentAndGC(t *testing.T) {
 		}
 		dead[it.EnqueueSeq] = true
 	}
-	// Cancel group 2 on queue 1 up to seq 15.
-	if err := h.store.CancelGroup(ctx, 1, 2, 15); err != nil {
+	// Cancel group 2 up to seq 15 (all items with seq<=15 are in queue 1).
+	cancelGID2 := makeTestGroupID(2)
+	if err := h.store.CancelGroup(ctx, 1, cancelGID2, 15); err != nil {
 		t.Fatalf("CancelGroup: %v", err)
 	}
 	for _, it := range items {
-		if it.QueueID == 1 && it.GroupIDHash == 2 && it.EnqueueSeq <= 15 {
+		if it.QueueID == 1 && it.GroupID == cancelGID2 && it.EnqueueSeq <= 15 {
 			dead[it.EnqueueSeq] = true
 		}
 	}
@@ -1966,10 +1986,16 @@ func TestRegressionP04WALReclaimFloorAllApplyOps(t *testing.T) {
 	defer h.close()
 
 	it, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: 1, AtMS: 1000, ItemKey: makeTestItemKey(1), EnqueueSeq: 10, WALSeq: 10, GroupIDHash: 5, Payload: makePayload(10, 128),
+		QueueID: 1, AtMS: 1000, ItemKey: makeTestItemKey(1), EnqueueSeq: 10, WALSeq: 10, GroupID: makeTestGroupID(5), Payload: makePayload(10, 128),
 	})
 	if err != nil {
 		t.Fatalf("PutDirectCold: %v", err)
+	}
+	// Second item in group 5 so Step 2 (CancelGroup) performs a real Pebble sweep delete.
+	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+		QueueID: 1, AtMS: 1000, ItemKey: makeTestItemKey(2), EnqueueSeq: 12, WALSeq: 12, GroupID: makeTestGroupID(5), Payload: makePayload(12, 128),
+	}); err != nil {
+		t.Fatalf("PutDirectCold 2: %v", err)
 	}
 	if err := h.store.FlushAndSync(ctx); err != nil {
 		t.Fatalf("FlushAndSync: %v", err)
@@ -2002,7 +2028,7 @@ func TestRegressionP04WALReclaimFloorAllApplyOps(t *testing.T) {
 	}
 
 	// 2. CancelGroup(cancelSeq=40) must pin at <= 40 even though AppliedWALSeq == 200.
-	if err := h.store.CancelGroup(ctx, 1, 5, 40); err != nil {
+	if err := h.store.CancelGroup(ctx, 1, makeTestGroupID(5), 40); err != nil {
 		t.Fatalf("CancelGroup: %v", err)
 	}
 	if floor := h.store.WALReclaimFloor(); floor != 40 {
@@ -2258,7 +2284,7 @@ func TestRegressionCrashMidPhasesAndHygiene(t *testing.T) {
 
 	// Durable baseline item (seq=1).
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: 1, AtMS: 1000, ItemKey: makeTestItemKey(1), EnqueueSeq: 1, WALSeq: 1, GroupIDHash: 7, Payload: makePayload(1, 256),
+		QueueID: 1, AtMS: 1000, ItemKey: makeTestItemKey(1), EnqueueSeq: 1, WALSeq: 1, GroupID: makeTestGroupID(7), Payload: makePayload(1, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold 1: %v", err)
 	}
@@ -2272,8 +2298,8 @@ func TestRegressionCrashMidPhasesAndHygiene(t *testing.T) {
 		t.Fatalf("MemDB.Flush baseline: %v", err)
 	}
 
-	// CancelGroup with groupIDHash=0 must be a clean no-op (P2-3).
-	if err := h.store.CancelGroup(ctx, 1, 0, 999); err != nil {
+	// CancelGroup with zero groupID must be a clean no-op (P2-3).
+	if err := h.store.CancelGroup(ctx, 1, [16]byte{}, 999); err != nil {
 		t.Fatalf("CancelGroup(0): %v", err)
 	}
 	if _, ok, err := h.store.LookupExactItem(ctx, 1, makeTestItemKey(1), 1); err != nil || !ok {
@@ -2567,15 +2593,15 @@ func TestRegression2P11RepairConflictedEligAndRelocateNoDoubleDecrement(t *testi
 		atMS int64  = 5000
 	)
 	// Insert 2 items at the same (AtMS, QueueID) with different groups:
-	// item 1 (group 10, will be canceled) and item 2 (group 20, stays live).
+	// item 1 (seq=1, will be lazily bulk-canceled) and item 2 (seq=2, stays live).
 	it1, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: qID, AtMS: atMS, ItemKey: makeTestItemKey(1), EnqueueSeq: 1, WALSeq: 1, GroupIDHash: 10, Payload: makePayload(1, 128),
+		QueueID: qID, AtMS: atMS, ItemKey: makeTestItemKey(1), EnqueueSeq: 1, WALSeq: 1, GroupID: makeTestGroupID(10), Payload: makePayload(1, 128),
 	})
 	if err != nil {
 		t.Fatalf("PutDirectCold 1: %v", err)
 	}
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: qID, AtMS: atMS, ItemKey: makeTestItemKey(2), EnqueueSeq: 2, WALSeq: 2, GroupIDHash: 20, Payload: makePayload(2, 128),
+		QueueID: qID, AtMS: atMS, ItemKey: makeTestItemKey(2), EnqueueSeq: 2, WALSeq: 2, GroupID: makeTestGroupID(20), Payload: makePayload(2, 128),
 	}); err != nil {
 		t.Fatalf("PutDirectCold 2: %v", err)
 	}
@@ -2586,9 +2612,9 @@ func TestRegression2P11RepairConflictedEligAndRelocateNoDoubleDecrement(t *testi
 		t.Fatalf("FlushPendingSST: %v", err)
 	}
 
-	// Cancel group 10 (item 1 is still physically in Pebble 0x79 until relocation).
-	if err := h.store.CancelGroup(ctx, qID, 10, 1); err != nil {
-		t.Fatalf("CancelGroup: %v", err)
+	// Lazily cancel item 1 via BulkCancel(seq=1) (item 1 is still physically in Pebble 0x79 until relocation).
+	if err := h.store.BulkCancel(ctx, qID, 1); err != nil {
+		t.Fatalf("BulkCancel: %v", err)
 	}
 
 	// Trigger repairConflictedEligibility directly on (atMS, qID) -> must count

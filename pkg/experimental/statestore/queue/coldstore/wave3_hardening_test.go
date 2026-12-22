@@ -57,13 +57,13 @@ func TestWave3P0_FailedCancelApplyDoesNotCorruptRelocateBloomOrSpill(t *testing.
 		defer h.close()
 
 		const (
-			qID   = uint64(1)
-			gHash = uint64(0xCAFE)
+			qID = uint64(1)
 		)
+		gID := makeTestGroupID(0xCAFE)
 		k1 := makeTestItemKey(1)
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID: qID, AtMS: 1000, ItemKey: k1, EnqueueSeq: 10, WALSeq: 10,
-			GroupIDHash: gHash, EncodedLen: 128, Payload: makePayload(10, 128),
+			GroupID: gID, EncodedLen: 128, Payload: makePayload(10, 128),
 		}); err != nil {
 			t.Fatalf("PutDirectCold(k1): %v", err)
 		}
@@ -74,8 +74,8 @@ func TestWave3P0_FailedCancelApplyDoesNotCorruptRelocateBloomOrSpill(t *testing.
 			t.Fatalf("FlushPendingSST: %v", err)
 		}
 
-		// Inject a failing Apply on CancelGroup and verify s.groupCancels is NOT
-		// mutated even INSIDE Apply before the failure returns!
+		// Inject a failing Apply on CancelGroup and verify dbQueueCount/manifests/bloom
+		// are NOT mutated even INSIDE Apply before the failure returns!
 		var sawUncommittedGroup bool
 		var bloomFalseNegDuringApply bool
 		hook.onApply = func(fn func(IndexWriter) error, lsn uint64, next func(func(IndexWriter) error, uint64) error) error {
@@ -83,9 +83,8 @@ func TestWave3P0_FailedCancelApplyDoesNotCorruptRelocateBloomOrSpill(t *testing.
 				if ferr := fn(w); ferr != nil {
 					return ferr
 				}
-				// Inspect live in-memory cancel table right before Pebble commit fails.
 				h.store.metaMu.Lock()
-				if h.store.groupCancels[gHash] != 0 || h.store.groupCancelCount.Load() != 0 {
+				if h.store.dbQueueCount[qID] != 1 || h.store.queueBacklogBytes[qID] != 128 {
 					sawUncommittedGroup = true
 				}
 				h.store.metaMu.Unlock()
@@ -98,11 +97,11 @@ func TestWave3P0_FailedCancelApplyDoesNotCorruptRelocateBloomOrSpill(t *testing.
 			return err
 		}
 
-		if err := h.store.CancelGroup(ctx, qID, gHash, 100); !errors.Is(err, errApplyFail) {
+		if err := h.store.CancelGroup(ctx, qID, gID, 100); !errors.Is(err, errApplyFail) {
 			t.Fatalf("CancelGroup err = %v, want %v", err, errApplyFail)
 		}
 		if sawUncommittedGroup {
-			t.Fatalf("P0-1 regression: CancelGroup speculatively mutated s.groupCancels before Apply committed")
+			t.Fatalf("P0-1 regression: CancelGroup speculatively mutated counts before Apply committed")
 		}
 		if bloomFalseNegDuringApply {
 			t.Fatalf("P0-1 regression: RebuildBloom dropped live item due to uncommitted CancelGroup")
@@ -136,7 +135,7 @@ func TestWave3P0_FailedCancelApplyDoesNotCorruptRelocateBloomOrSpill(t *testing.
 		k2 := makeTestItemKey(2)
 		if err := h.store.Spill(ctx, SpillEntry{
 			QueueID: qID, AtMS: 2000, ItemKey: k2, EnqueueSeq: 20, WALSeq: 20,
-			GroupIDHash: gHash, EncodedLen: 128, Payload: makePayload(20, 128),
+			GroupID: gID, EncodedLen: 128, Payload: makePayload(20, 128),
 		}); err != nil {
 			t.Fatalf("Spill(k2): %v", err)
 		}
@@ -169,13 +168,13 @@ func TestWave3P0_FailedCancelApplyDoesNotCorruptRelocateBloomOrSpill(t *testing.
 		defer h.close()
 
 		const (
-			qID   = uint64(1)
-			gHash = uint64(0xBEEF)
+			qID = uint64(1)
 		)
+		gID := makeTestGroupID(0xBEEF)
 		k1 := makeTestItemKey(1)
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID: qID, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1,
-			GroupIDHash: gHash, EncodedLen: 128, Payload: makePayload(1, 128),
+			GroupID: gID, EncodedLen: 128, Payload: makePayload(1, 128),
 		}); err != nil {
 			t.Fatalf("PutDirectCold: %v", err)
 		}
@@ -191,7 +190,7 @@ func TestWave3P0_FailedCancelApplyDoesNotCorruptRelocateBloomOrSpill(t *testing.
 		if err := h.store.DeleteItemWithWALSeq(ctx, qID, 1000, k1, 1, 2); err != nil {
 			t.Fatalf("DeleteItem: %v", err)
 		}
-		if err := h.store.CancelGroup(ctx, qID, gHash, 5); err != nil {
+		if err := h.store.CancelGroup(ctx, qID, gID, 5); err != nil {
 			t.Fatalf("CancelGroup: %v", err)
 		}
 		cut, err := h.store.BeginCheckpointCut(5)
@@ -206,9 +205,7 @@ func TestWave3P0_FailedCancelApplyDoesNotCorruptRelocateBloomOrSpill(t *testing.
 					return ferr
 				}
 				h.store.metaMu.Lock()
-				if h.store.groupCancels[gHash] != 0 ||
-					h.store.appliedCutSeq != 1 ||
-					h.store.dbGroupCount[gHash] != 1 ||
+				if h.store.appliedCutSeq != 1 ||
 					h.store.dbQueueCount[qID] != 1 ||
 					h.store.queueBacklogBytes[qID] != 128 {
 					sawUncommitted = true
@@ -238,19 +235,19 @@ func TestWave3P0_FailedCancelApplyDoesNotCorruptRelocateBloomOrSpill(t *testing.
 			t.Fatalf("AppliedCutSeq = %d, want 5", got)
 		}
 		h.store.metaMu.Lock()
-		if h.store.dbGroupCount[gHash] != 0 || h.store.dbQueueCount[qID] != 0 || h.store.queueBacklogBytes[qID] != 0 {
-			t.Fatalf("post-commit counts not zeroed: dbGroup=%v dbQueue=%v backlog=%v",
-				h.store.dbGroupCount, h.store.dbQueueCount, h.store.queueBacklogBytes)
+		if h.store.dbQueueCount[qID] != 0 || h.store.queueBacklogBytes[qID] != 0 {
+			t.Fatalf("post-commit counts not zeroed: dbQueue=%v backlog=%v",
+				h.store.dbQueueCount, h.store.queueBacklogBytes)
 		}
 		h.store.metaMu.Unlock()
 	})
 }
 
 // TestWave3P0_FailedDeleteOrRelocateApplyDoesNotLetGCPruneLiveCancel verifies P0-2:
-// DeleteItemWithWALSeq and RelocateSegment MUST NOT decrement s.dbGroupCount,
-// s.dbQueueCount, s.manifests, or s.queueBacklogBytes before Apply commits, so
-// a failing Apply never exposes premature dbGroupCount==0 to pruneObsoleteGroupCancels
-// or drops manifest LiveCount to 0.
+// DeleteItemWithWALSeq and RelocateSegment MUST NOT decrement s.dbQueueCount,
+// s.manifests, or s.queueBacklogBytes before Apply commits, so a failing Apply
+// never exposes premature dbQueueCount==0 to pruneObsoleteCancels or drops
+// manifest LiveCount to 0.
 func TestWave3P0_FailedDeleteOrRelocateApplyDoesNotLetGCPruneLiveCancel(t *testing.T) {
 	ctx := context.Background()
 	errApplyFail := errors.New("wave3: injected delete/relocate apply failure")
@@ -264,13 +261,13 @@ func TestWave3P0_FailedDeleteOrRelocateApplyDoesNotLetGCPruneLiveCancel(t *testi
 	defer h.close()
 
 	const (
-		qID   = uint64(1)
-		gHash = uint64(0x1234)
+		qID = uint64(1)
 	)
+	gID := makeTestGroupID(0x1234)
 	k1 := makeTestItemKey(1)
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1,
-		GroupIDHash: gHash, EncodedLen: 256, Payload: makePayload(1, 256),
+		GroupID: gID, EncodedLen: 256, Payload: makePayload(1, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold: %v", err)
 	}
@@ -280,11 +277,11 @@ func TestWave3P0_FailedDeleteOrRelocateApplyDoesNotLetGCPruneLiveCancel(t *testi
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST: %v", err)
 	}
-	if err := h.store.CancelGroup(ctx, qID, gHash, 10); err != nil {
-		t.Fatalf("CancelGroup: %v", err)
+	if err := h.store.BulkCancel(ctx, qID, 10); err != nil {
+		t.Fatalf("BulkCancel: %v", err)
 	}
 
-	// 1. Failing DeleteItemWithWALSeq Apply must keep dbGroupCount==1, dbQueueCount==1,
+	// 1. Failing DeleteItemWithWALSeq Apply must keep dbQueueCount==1,
 	// manifest.LiveCount==1, and queueBacklogBytes==256 intact throughout Apply!
 	var delSpeculated bool
 	hook.onApply = func(fn func(IndexWriter) error, lsn uint64, next func(func(IndexWriter) error, uint64) error) error {
@@ -293,8 +290,7 @@ func TestWave3P0_FailedDeleteOrRelocateApplyDoesNotLetGCPruneLiveCancel(t *testi
 				return ferr
 			}
 			h.store.metaMu.Lock()
-			if h.store.dbGroupCount[gHash] != 1 ||
-				h.store.dbQueueCount[qID] != 1 ||
+			if h.store.dbQueueCount[qID] != 1 ||
 				h.store.manifests[1].LiveCount != 1 ||
 				h.store.queueBacklogBytes[qID] != 256 {
 				delSpeculated = true
@@ -317,7 +313,7 @@ func TestWave3P0_FailedDeleteOrRelocateApplyDoesNotLetGCPruneLiveCancel(t *testi
 	h.store.metaMu.Unlock()
 
 	// 2. Failing RelocateSegment Apply sweeping the canceled item must ALSO keep
-	// dbGroupCount==1, dbQueueCount==1, manifests[1] present, and queueBacklogBytes==256
+	// dbQueueCount==1, manifests[1] present, and queueBacklogBytes==256
 	// intact throughout Apply!
 	var relocSpeculated bool
 	hook.onApply = func(fn func(IndexWriter) error, lsn uint64, next func(func(IndexWriter) error, uint64) error) error {
@@ -328,7 +324,6 @@ func TestWave3P0_FailedDeleteOrRelocateApplyDoesNotLetGCPruneLiveCancel(t *testi
 			h.store.metaMu.Lock()
 			_, hasSrcMan := h.store.manifests[1]
 			if !hasSrcMan ||
-				h.store.dbGroupCount[gHash] != 1 ||
 				h.store.dbQueueCount[qID] != 1 ||
 				h.store.queueBacklogBytes[qID] != 256 {
 				relocSpeculated = true
@@ -346,12 +341,12 @@ func TestWave3P0_FailedDeleteOrRelocateApplyDoesNotLetGCPruneLiveCancel(t *testi
 
 	// Verify live 0x7C cancel is NOT pruned while k1 is still physically in Pebble.
 	hook.onApply = nil
-	pruned, _, _, err := h.store.pruneObsoleteCancels(ctx, false)
+	_, prunedBulks, _, err := h.store.pruneObsoleteCancels(ctx, false)
 	if err != nil {
 		t.Fatalf("pruneObsoleteCancels: %v", err)
 	}
-	if pruned != 0 {
-		t.Fatalf("pruneObsoleteCancels pruned %d live cancels while canceled 0x7B row still in Pebble", pruned)
+	if prunedBulks != 0 {
+		t.Fatalf("pruneObsoleteCancels pruned %d live bulk cancels while canceled 0x7B row still in Pebble", prunedBulks)
 	}
 }
 
@@ -691,14 +686,14 @@ func TestWave3P1_GCProgressesWhenCanceledOrSparseSegmentExceedsMaxRelocateBytes(
 	defer h.close()
 
 	const (
-		qID   = uint64(1)
-		gHash = uint64(0x9999)
+		qID = uint64(1)
 	)
+	gID := makeTestGroupID(0x9999)
 	for i := range 8 {
 		seq := uint64(i + 1)
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID: qID, AtMS: 1000 + int64(i)*100, ItemKey: makeTestItemKey(seq),
-			EnqueueSeq: seq, WALSeq: seq, GroupIDHash: gHash,
+			EnqueueSeq: seq, WALSeq: seq, GroupID: gID,
 			EncodedLen: 1024, Payload: makePayload(seq, 1024),
 		}); err != nil {
 			t.Fatalf("PutDirectCold(%d): %v", seq, err)
@@ -711,8 +706,8 @@ func TestWave3P1_GCProgressesWhenCanceledOrSparseSegmentExceedsMaxRelocateBytes(
 		t.Fatalf("FlushPendingSST: %v", err)
 	}
 	// Lazily cancel all 8 items (manifest LiveBytes stays 8192 > MaxRelocateBytes=512!).
-	if err := h.store.CancelGroup(ctx, qID, gHash, 100); err != nil {
-		t.Fatalf("CancelGroup: %v", err)
+	if err := h.store.BulkCancel(ctx, qID, 100); err != nil {
+		t.Fatalf("BulkCancel: %v", err)
 	}
 
 	h.clk.Advance(61 * time.Second)
@@ -735,12 +730,12 @@ func TestWave3P1_GCProgressesWhenCanceledOrSparseSegmentExceedsMaxRelocateBytes(
 }
 
 // TestWave3P1_HeavyKindByQueueAndBacklogDrainCleanlyOnCancelAndRollback verifies P1-3:
-// 1. Draining a promoted heavy queue via DeleteItem / TryDeleteIndexedBatch removes
-//    its entry from BOTH s.queueBacklogBytes AND s.heavyKindByQueue.
-// 2. A concurrent DeleteItem during SpillPool chunk-flush error rollback does NOT
-//    double-decrement queueBacklogBytes.
-// 3. A direct oversized entry canceled concurrently before insertPendingItemsMetaLocked
-//    releases its queueBacklogBytes cleanly.
+//  1. Draining a promoted heavy queue via DeleteItem / TryDeleteIndexedBatch removes
+//     its entry from BOTH s.queueBacklogBytes AND s.heavyKindByQueue.
+//  2. A concurrent DeleteItem during SpillPool chunk-flush error rollback does NOT
+//     double-decrement queueBacklogBytes.
+//  3. A direct oversized entry canceled concurrently before insertPendingItemsMetaLocked
+//     releases its queueBacklogBytes cleanly.
 func TestWave3P1_HeavyKindByQueueAndBacklogDrainCleanlyOnCancelAndRollback(t *testing.T) {
 	ctx := context.Background()
 
@@ -910,28 +905,28 @@ func TestWave3P1_PendingOrderKeyShadowPreservesSurvivingFinalizeItem(t *testing.
 	defer h.close()
 
 	const (
-		qID   = uint64(1)
-		atMS  = int64(5000)
-		gHash = uint64(0x7777)
+		qID  = uint64(1)
+		atMS = int64(5000)
 	)
+	gID := makeTestGroupID(0x7777)
 	ik := makeTestItemKey(42)
 
 	// Subtest 1: CancelGroup cancels higher seq=2 -> must restore lower ItemFlagFinalize seq=1.
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: atMS, ItemKey: ik, EnqueueSeq: 1, WALSeq: 1,
-		GroupIDHash: gHash, Flags: queue.ItemFlagFinalize,
+		GroupID: gID, Flags: queue.ItemFlagFinalize,
 		EncodedLen: 128, Payload: makePayload(1, 128),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(seq=1 finalize): %v", err)
 	}
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: atMS, ItemKey: ik, EnqueueSeq: 2, WALSeq: 2,
-		GroupIDHash: gHash, Flags: 0,
+		GroupID: gID, Flags: 0,
 		EncodedLen: 128, Payload: makePayload(2, 128),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(seq=2 regular): %v", err)
 	}
-	if err := h.store.CancelGroup(ctx, qID, gHash, 10); err != nil {
+	if err := h.store.CancelGroup(ctx, qID, gID, 10); err != nil {
 		t.Fatalf("CancelGroup: %v", err)
 	}
 
@@ -950,7 +945,7 @@ func TestWave3P1_PendingOrderKeyShadowPreservesSurvivingFinalizeItem(t *testing.
 	// Subtest 2: DeleteItemWithWALSeq deletes higher seq=3 -> must restore seq=1.
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: atMS, ItemKey: ik, EnqueueSeq: 3, WALSeq: 3,
-		GroupIDHash: 0, Flags: 0,
+		GroupID: [16]byte{}, Flags: 0,
 		EncodedLen: 128, Payload: makePayload(3, 128),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(seq=3): %v", err)
@@ -968,11 +963,11 @@ func TestWave3P1_PendingOrderKeyShadowPreservesSurvivingFinalizeItem(t *testing.
 }
 
 // TestWave3P2_PurgeAboveSeqCancelDeletionRefreshesBloom verifies P2-2 & P2-3:
-// 1. When PurgeAboveSeq deletes a 0x7C group/bulk cancel marker whose CancelSeq > maxSeq,
-//    RebuildBloom refreshes coldItemBloom so newly un-canceled 0x7B rows <= maxSeq
-//    never suffer a bloom false negative.
-// 2. MissingRefs bounds relocation remap hops by maxRelocRemapHops so a remap
-//    cycle can never infinite-loop.
+//  1. When PurgeAboveSeq deletes a 0x7C group/bulk cancel marker whose CancelSeq > maxSeq,
+//     RebuildBloom refreshes coldItemBloom so newly un-canceled 0x7B rows <= maxSeq
+//     never suffer a bloom false negative.
+//  2. MissingRefs bounds relocation remap hops by maxRelocRemapHops so a remap
+//     cycle can never infinite-loop.
 func TestWave3P2_PurgeAboveSeqCancelDeletionRefreshesBloom(t *testing.T) {
 	ctx := context.Background()
 	h := newTestHarness(t, false, 64<<10, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
@@ -982,24 +977,24 @@ func TestWave3P2_PurgeAboveSeqCancelDeletionRefreshesBloom(t *testing.T) {
 	defer h.close()
 
 	const (
-		qID   = uint64(1)
-		gHash = uint64(0x5555)
+		qID = uint64(1)
 	)
+	gID := makeTestGroupID(0x5555)
 	k1 := makeTestItemKey(1)
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: 1000, ItemKey: k1, EnqueueSeq: 5, WALSeq: 5,
-		GroupIDHash: gHash, EncodedLen: 128, Payload: makePayload(5, 128),
+		GroupID: gID, EncodedLen: 128, Payload: makePayload(5, 128),
 	}); err != nil {
 		t.Fatalf("PutDirectCold(seq=5): %v", err)
 	}
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST: %v", err)
 	}
-	// Commit a cancel marker at CancelSeq=10 (> 5) into Pebble, then reopen.
+	// Commit a lazy BulkCancel marker at CancelSeq=10 (> 5) into Pebble, then reopen.
 	if err := h.store.CommitCheckpointCut(ctx, CheckpointCut{
-		CutSeq:       10,
-		CutGen:       1,
-		GroupCancels: []DeferredCancelEntry{{ID: gHash, CancelSeq: 10}},
+		CutSeq:      10,
+		CutGen:      1,
+		BulkCancels: []DeferredCancelEntry{{ID: qID, CancelSeq: 10}},
 	}); err != nil {
 		t.Fatalf("CommitCheckpointCut(10): %v", err)
 	}
@@ -1252,9 +1247,18 @@ func TestWave3Pass2_P0_1_PruneObsoleteCancelsSkipsNewerPebbleSeqAndActiveCutComm
 			gHash uint64 = 0xAA01
 			qID   uint64 = 11
 		)
-		if err := h.store.CancelGroup(ctx, 0, gHash, 10); err != nil {
-			t.Fatalf("CancelGroup(10): %v", err)
+		// Seed a legacy 0x7C|0x02 group cancel + 0x7C|0x03 bulk cancel at seq=10.
+		if err := h.store.applyIndex(func(w IndexWriter) error {
+			var gBuf [GroupCancelKeyLen]byte
+			var vBuf [CancelValLen]byte
+			return w.Set(EncodeGroupCancelKey(&gBuf, gHash), EncodeCancelVal(&vBuf, 10))
+		}); err != nil {
+			t.Fatalf("seed legacy group cancel: %v", err)
 		}
+		h.store.metaMu.Lock()
+		h.store.groupCancels[gHash] = 10
+		h.store.groupCancelCount.Store(1)
+		h.store.metaMu.Unlock()
 		if err := h.store.BulkCancel(ctx, qID, 10); err != nil {
 			t.Fatalf("BulkCancel(10): %v", err)
 		}
@@ -1309,9 +1313,17 @@ func TestWave3Pass2_P0_1_PruneObsoleteCancelsSkipsNewerPebbleSeqAndActiveCutComm
 		defer h.close()
 
 		const gHash uint64 = 0xAA02
-		if err := h.store.CancelGroup(ctx, 0, gHash, 10); err != nil {
-			t.Fatalf("CancelGroup: %v", err)
+		if err := h.store.applyIndex(func(w IndexWriter) error {
+			var gBuf [GroupCancelKeyLen]byte
+			var vBuf [CancelValLen]byte
+			return w.Set(EncodeGroupCancelKey(&gBuf, gHash), EncodeCancelVal(&vBuf, 10))
+		}); err != nil {
+			t.Fatalf("seed legacy group cancel: %v", err)
 		}
+		h.store.metaMu.Lock()
+		h.store.groupCancels[gHash] = 10
+		h.store.groupCancelCount.Store(1)
+		h.store.metaMu.Unlock()
 		if err := h.store.FlushIndex(ctx); err != nil {
 			t.Fatalf("FlushIndex: %v", err)
 		}
@@ -1479,7 +1491,7 @@ func TestWave3Pass2_P0_2_MaskedBaseItemsDroppedNeverResurrectedToRewrites(t *tes
 			t.Fatalf("P0-2 regression (PostBuild): LiveCount=%d backlog=%d, want 0/0", m.LiveCount, backlog)
 		}
 		var xBuf [ExactItemKeyLen]byte
-		if _, ok, err := origIdx.Get(EncodeExactItemKey(&xBuf, q1, k3, 22)); err != nil || ok {
+		if _, ok, err := origIdx.Get(EncodeExactItemKey(&xBuf, k3, 22)); err != nil || ok {
 			t.Fatalf("P0-2 regression (PostBuild): masked k3 ingested into Pebble (ok=%v err=%v)", ok, err)
 		}
 	})
@@ -1550,11 +1562,11 @@ func TestWave3Pass2_P0_3_CommitCheckpointCutIdempotentFastPathWaitsForBuildActiv
 }
 
 // TestWave3Pass2_P0_4_PostCommitIndexedAckManifestAccounting verifies Pass-2 P0-4:
-// 1. Overlapping DeleteItemWithWALSeq / TryDeleteIndexedBatch against a pending
-//    relocateSegment/CommitCheckpointCut addCount indexedAck never clamps to 0
-//    or loses decrements (neither in Pebble nor post-commit in s.manifests).
-// 2. CommitCheckpointCut preserves s.dirtyManifests for segments skipped due to
-//    provingDeadSegs / relocApplyingSrc.
+//  1. Overlapping DeleteItemWithWALSeq / TryDeleteIndexedBatch against a pending
+//     relocateSegment/CommitCheckpointCut addCount indexedAck never clamps to 0
+//     or loses decrements (neither in Pebble nor post-commit in s.manifests).
+//  2. CommitCheckpointCut preserves s.dirtyManifests for segments skipped due to
+//     provingDeadSegs / relocApplyingSrc.
 func TestWave3Pass2_P0_4_PostCommitIndexedAckManifestAccounting(t *testing.T) {
 	ctx := context.Background()
 

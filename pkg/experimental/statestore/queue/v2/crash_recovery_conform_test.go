@@ -545,7 +545,7 @@ func (h *crConformHarness) scanRawPebble(action string) crRawPebbleState {
 		h.t.Fatalf("NewIter(0x7B) during observe(%s): %v", action, err)
 	} else {
 		for ok := it.First(); ok; ok = it.Next() {
-			_, itemKey, enqSeq, derr := coldstore.DecodeExactItemKey(it.LogicalKey())
+			itemKey, enqSeq, derr := coldstore.DecodeExactItemKey(it.LogicalKey())
 			if derr != nil {
 				_ = it.Close()
 				h.t.Fatalf("DecodeExactItemKey: %v", derr)

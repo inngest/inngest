@@ -2648,7 +2648,7 @@ func TestPebblePoolQueueComparerAndBoundsProperty(t *testing.T) {
 				EncodeDataKey(nil, pfx, makeQueueV2EligibilityKey(math.MaxUint64, math.MaxUint64)),
 			)
 			// Queue v2 0x7B (Item: short, exact prefix, full, all-0x00, all-0xff).
-			allFFItem := make([]byte, 1+8+16+8)
+			allFFItem := make([]byte, 1+16+8)
 			allFFItem[0] = QueueV2ItemFamily
 			for i := 1; i < len(allFFItem); i++ {
 				allFFItem[i] = 0xff
@@ -2657,7 +2657,7 @@ func TestPebblePoolQueueComparerAndBoundsProperty(t *testing.T) {
 				EncodeDataKey(nil, pfx, []byte{QueueV2ItemFamily, 0x00}),
 				EncodeDataKey(nil, pfx, makeQueueV2ItemPrefix(0, 0)),
 				EncodeDataKey(nil, pfx, makeQueueV2ItemKey(0, 0, 0)),
-				EncodeDataKey(nil, pfx, allFFItem[:1+8+16]),
+				EncodeDataKey(nil, pfx, allFFItem[:1+16]),
 				EncodeDataKey(nil, pfx, allFFItem),
 			)
 			// Queue v2 0x7C (Meta).
@@ -2702,7 +2702,7 @@ func TestPebblePoolQueueComparerAndBoundsProperty(t *testing.T) {
 			lo, _ := DataLowerBound(pid, inc)
 			var pfx [DataPrefixLen]byte
 			copy(pfx[:], lo)
-			fams := []byte{QueueV2OrderFamily, QueueV2EligibilityFamily, QueueV2ItemFamily, QueueV2MetaFamily}
+			fams := []byte{QueueV2GroupFamily, QueueV2OrderFamily, QueueV2EligibilityFamily, QueueV2ItemFamily, QueueV2MetaFamily}
 			fam := fams[rng.Intn(len(fams))]
 			lk := make([]byte, 1+rng.Intn(40))
 			lk[0] = fam

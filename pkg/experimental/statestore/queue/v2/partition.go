@@ -1033,11 +1033,7 @@ func (p *Partition) lookupPointerByPackedQID(packed uint64) (queue.PointerKey, b
 }
 
 func (p *Partition) hasAnyColdStoreData() bool {
-	cs := p.cold.Stats()
-	if cs.PendingDeltaEntries > 0 || cs.SpillPoolInUseBytes > 0 {
-		return true
-	}
-	return len(p.cold.ListSegmentManifests()) > 0
+	return p.cold != nil && p.cold.HasAnyData()
 }
 
 // PointerCounts returns descriptor counts and park status for ptr.
@@ -1086,6 +1082,56 @@ func (p *Partition) lookupColdByItemKey(ctx context.Context, queueID uint64, ite
 		assertInvariant(false, "follower performed LookupByItemKey exact-index probe")
 	}
 	return p.cold.LookupByItemKey(ctx, queueID, itemKey)
+}
+
+func (p *Partition) lookupColdExactByItemKey(ctx context.Context, itemKey queue.ItemKey) (coldstore.ColdItem, bool, error) {
+	if p.Role() == RoleFollower {
+		p.followerExactIndexProbes.Add(1)
+		assertInvariant(false, "follower performed LookupExactByItemKey exact-index probe")
+	}
+	return p.cold.LookupExactByItemKey(ctx, itemKey)
+}
+
+// checkHotDuplicateAcrossPartition checks whether itemKey currently exists in
+// the hot tier of ANY pointer in this partition (closing A5 cross-pointer hot
+// duplicates in O(1) via itemPtrHint + direct stripe lookup). Never holds two
+// stripe locks simultaneously.
+func (p *Partition) checkHotDuplicateAcrossPartition(reqPtr queue.PointerKey, itemKey queue.ItemKey) (dup bool, existingGID [16]byte) {
+	reqStripeIdx := int(reqPtr.StripeIndex())
+	var hintStripeIdx = -1
+	var hintQID uint64
+	if packed, ok := p.itemPtrHint.Get(itemKey); ok {
+		hintStripeIdx, hintQID = unpackQID(packed)
+	}
+	if hintStripeIdx >= 0 && hintStripeIdx != reqStripeIdx {
+		hst := &p.stripes[hintStripeIdx]
+		hst.mu.Lock()
+		if h, _, ok := hst.store.LookupByID(hintQID); ok {
+			if hi, exists, _ := hst.store.GetByID(h, itemKey); exists {
+				hst.mu.Unlock()
+				return true, hi.GroupID
+			}
+		}
+		hst.mu.Unlock()
+	}
+	st := &p.stripes[reqStripeIdx]
+	st.mu.Lock()
+	if h, _, exists := st.store.LookupByPointer(reqPtr); exists {
+		if hi, found, _ := st.store.GetByID(h, itemKey); found {
+			st.mu.Unlock()
+			return true, hi.GroupID
+		}
+	}
+	if hintStripeIdx == reqStripeIdx {
+		if h, _, ok := st.store.LookupByID(hintQID); ok {
+			if hi, exists, _ := st.store.GetByID(h, itemKey); exists {
+				st.mu.Unlock()
+				return true, hi.GroupID
+			}
+		}
+	}
+	st.mu.Unlock()
+	return false, [16]byte{}
 }
 
 func isTransientSegmentNotFound(err error) bool {
@@ -1602,10 +1648,11 @@ func (p *Partition) EnqueueBatch(ctx context.Context, reqs []queue.EnqueueReq) (
 	return out.enqueueResps, nil
 }
 
-// checkColdDuplicateCommitLocked checks coldstore for an existing live copy of
-// (ptr, itemKey). During WAL apply (replayEnqSeq > 0) and on RoleFollower, it
-// performs zero coldstore exact-index probes and zero coldlog payload reads
-// (Primary prevalidates cold duplicates before WAL append).
+// checkColdDuplicateCommitLocked checks coldstore partition-wide (A5) for an
+// existing live copy of itemKey across ANY pointer in this partition. During
+// WAL apply (replayEnqSeq > 0) and on RoleFollower, it performs zero coldstore
+// exact-index probes and zero coldlog payload reads (Primary prevalidates cold
+// duplicates before WAL append).
 func (p *Partition) checkColdDuplicateCommitLocked(
 	ctx context.Context,
 	ptr queue.PointerKey,
@@ -1613,17 +1660,6 @@ func (p *Partition) checkColdDuplicateCommitLocked(
 	opGroupID [16]byte,
 	replayEnqSeq uint64,
 ) (dup bool, existingGID [16]byte, err error) {
-	st := &p.stripes[ptr.StripeIndex()]
-	st.mu.Lock()
-	_, d, ok := st.store.LookupByPointer(ptr)
-	if !ok {
-		st.mu.Unlock()
-		return false, [16]byte{}, nil
-	}
-	qid := d.QueueID()
-	coldCnt := d.ColdCount()
-	st.mu.Unlock()
-
 	if replayEnqSeq > 0 {
 		// WAL apply executes identically on Primary and Follower with zero
 		// coldstore exact-index probes and zero coldlog payload reads; Primary
@@ -1635,60 +1671,29 @@ func (p *Partition) checkColdDuplicateCommitLocked(
 		return false, [16]byte{}, nil
 	}
 
-	if coldCnt == 0 {
+	if p.cold == nil || !p.cold.HasItemAny(itemKey) {
 		return false, [16]byte{}, nil
 	}
 
-	if !p.cold.HasItem(qid, itemKey) {
+	ci, found, err := p.lookupColdExactByItemKey(ctx, itemKey)
+	if err != nil || !found {
+		return false, [16]byte{}, err
+	}
+	ownerPtr, hasOwner := p.lookupPointerByPackedQID(ci.QueueID)
+	if !hasOwner {
 		return false, [16]byte{}, nil
 	}
-
-	for attempt := 0; attempt < 4; attempt++ {
-		ci, found, err := p.lookupColdByItemKey(ctx, qid, itemKey)
-		if err != nil || !found {
-			return false, [16]byte{}, err
-		}
-		isFin := ci.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(ptr)
-		if !isFin && (p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq)) {
-			return false, [16]byte{}, nil
-		}
-		if !isFin && p.tracker.isGroupHashCanceledAt(ci.GroupIDHash, ci.EnqueueSeq) {
-			return false, [16]byte{}, nil
-		}
-		body, derr := func() (itemBody, error) {
-			lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
-			if rerr != nil {
-				return itemBody{}, rerr
-			}
-			defer lease.Release()
-			return decodeItemBody(lease.Payload(0))
-		}()
-		if derr != nil {
-			if isTransientSegmentNotFound(derr) {
-				if attempt < 3 {
-					continue
-				}
-				// B5: A live cold index row whose coldlog segment is missing on
-				// this replica may still be healthy on another replica. Treat
-				// duplicate Enqueue as ErrDuplicateItem (never ErrSegmentNotFound
-				// / internal error) unless already canceled (including windowed
-				// BulkCancel via shared missing-segment cancel predicate).
-				p.coldSegmentMissing.Add(1)
-				hdr := p.bodyHeaderFromRow(ptr, qid, ci)
-				if p.isMissingSegmentColdRowCanceled(ptr, ci, hdr) {
-					return false, [16]byte{}, nil
-				}
-				return true, hdr.GroupID, nil
-			}
-			return false, [16]byte{}, derr
-		}
-		if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
-			p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
-			return false, [16]byte{}, nil
-		}
-		return true, body.GroupID, nil
+	isFin := isFinalizeItem(ci.Flags, ownerPtr, ci.GroupID, ci.ItemKey)
+	if !isFin && (p.tracker.isCanceled(ci.ItemKey, ci.GroupID, ownerPtr.Scope.L4, ci.EnqueueSeq) ||
+		p.tracker.isPointerCanceledAt(ownerPtr, ci.EnqueueSeq)) {
+		return false, [16]byte{}, nil
 	}
-	return false, [16]byte{}, nil
+	// B5: Track missing coldlog segment telemetry without performing any
+	// payload read (exact 16B GroupID is stored directly in 0x7B value).
+	if ci.Ref.SegmentID != 0 && len(p.cold.MissingRefs([]coldlog.PayloadRef{ci.Ref})) > 0 {
+		p.coldSegmentMissing.Add(1)
+	}
+	return true, ci.GroupID, nil
 }
 
 // only cold index fields go into this pool.  keeping decoded payloads
@@ -3312,8 +3317,7 @@ func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.
 					isFinCur := isFinalizeItem(cur.Flags, cur.Pointer, cur.GroupID, cur.ItemKey)
 					canceledNow := !isFinCur && (p.tracker.isCanceled(cur.ItemKey, cur.GroupID, cur.Pointer.Scope.L4, cur.EnqueueSeq) ||
 						p.tracker.isPointerCanceledAt(cur.Pointer, cur.EnqueueSeq) ||
-						(cur.IsCold && cur.QueueID != 0 && (p.cold.IsBulkCanceled(cur.QueueID, cur.EnqueueSeq) ||
-							p.tracker.isGroupHashCanceledAt(groupIDHash64(cur.GroupID), cur.EnqueueSeq))))
+						(cur.IsCold && cur.QueueID != 0 && p.cold.IsBulkCanceled(cur.QueueID, cur.EnqueueSeq)))
 					if !isFinCur && (canceledNow || cur.RecoveryPreDeleted) {
 						op.DropItem = true
 						ops = append(ops, op)
@@ -3540,17 +3544,17 @@ func (p *Partition) TryReclaimBytes(targetBytes int64) int64 {
 					continue
 				}
 				if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-					QueueID:     c.qid,
-					AtMS:        c.item.AtMS,
-					ItemKey:     c.item.ItemKey,
-					EnqueueSeq:  c.item.EnqueueSeq,
-					MutSeq:      c.item.LastMutSeq,
-					WALSeq:      walSeq,
-					Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
-					Flags:       body.Flags,
-					EncodedLen:  uint32(len(c.raw)),
-					GroupIDHash: groupIDHash64(body.GroupID),
-					Payload:     c.raw,
+					QueueID:    c.qid,
+					AtMS:       c.item.AtMS,
+					ItemKey:    c.item.ItemKey,
+					EnqueueSeq: c.item.EnqueueSeq,
+					MutSeq:     c.item.LastMutSeq,
+					WALSeq:     walSeq,
+					Attempt:    uint16(min(body.Attempt, math.MaxUint16)),
+					Flags:      body.Flags,
+					EncodedLen: uint32(len(c.raw)),
+					GroupID:    body.GroupID,
+					Payload:    c.raw,
 				}); serr != nil {
 					// Restore item back to hot on storage error without leaking ArenaHandle.
 					st.mu.Lock()

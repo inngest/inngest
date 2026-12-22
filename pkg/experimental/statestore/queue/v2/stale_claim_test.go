@@ -320,16 +320,19 @@ func TestDirectClaimDropsJobWithRequeueInFlight(t *testing.T) {
 	require.Len(t, f.drain(t, nil), 4)
 }
 
-// a claim scans again when canceled jobs fill its first scan.  a job that was
-// requeued between the scans must have its new attempt and payload.
+// a claim scans again when shadow-canceled cold jobs fill its first scan. a job
+// that was requeued between the scans must have its new attempt and payload.
 func TestClaimRereadsJobChangedBetweenScans(t *testing.T) {
 	for _, provisional := range []bool{false, true} {
 		t.Run(fmt.Sprintf("provisional=%v", provisional), func(t *testing.T) {
 			ctx := context.Background()
-			f := newStaleClaimFixture(t, 26, 0, false)
+			// 21 cold + 5 tail cold = 26 due cold items, plus 1 hot item (kept in hot
+			// by advancing AtMS so hotLen > 0 disables parallelCold single-chunk mode).
+			f := newStaleClaimFixture(t, 21, 0, false)
 			const canceledRunMS = 5_000_000
+			shadowCanceled := make([]EnqueueResp, 0, 350)
 			for i := range 60 {
-				_, err := f.rep.part.Enqueue(ctx, queue.EnqueueReq{
+				enq, err := f.rep.part.Enqueue(ctx, queue.EnqueueReq{
 					Pointer: f.ptr,
 					ItemID:  fmt.Appendf(nil, "canceled-%03d", i),
 					GroupID: makeGroupID(canceledRunMS, uint64(i+1)),
@@ -337,16 +340,46 @@ func TestClaimRereadsJobChangedBetweenScans(t *testing.T) {
 					Payload: []byte("canceled"),
 				})
 				require.NoError(t, err)
+				shadowCanceled = append(shadowCanceled, enq)
+			}
+			for i := range 5 {
+				_, err := f.rep.part.Enqueue(ctx, queue.EnqueueReq{
+					Pointer: f.ptr,
+					ItemID:  fmt.Appendf(nil, "tail-live-%03d", i),
+					GroupID: makeGroupID(f.clk.NowMS(), uint64(1000+i)),
+					AtMS:    f.clk.NowMS() + DefaultDirectColdLeadMS + 20_000 + int64(i),
+					Payload: []byte("tail-live"),
+				})
+				require.NoError(t, err)
+			}
+			for i := 60; i < 350; i++ {
+				enq, err := f.rep.part.Enqueue(ctx, queue.EnqueueReq{
+					Pointer: f.ptr,
+					ItemID:  fmt.Appendf(nil, "canceled-%03d", i),
+					GroupID: makeGroupID(canceledRunMS, uint64(i+1)),
+					AtMS:    f.clk.NowMS() + DefaultDirectColdLeadMS + 30_000 + int64(i),
+					Payload: []byte("canceled"),
+				})
+				require.NoError(t, err)
+				shadowCanceled = append(shadowCanceled, enq)
 			}
 			require.NoError(t, f.rep.cstore.FlushSpillBuffers(ctx))
 			_, err := f.rep.cstore.FlushPendingSST(ctx)
 			require.NoError(t, err)
 			f.clk.Advance(time.Duration(DefaultDirectColdLeadMS+60_000) * time.Millisecond)
-			require.NoError(t, f.rep.part.BulkCancel(ctx, queue.BulkCancelReq{
-				GroupScope: f.ptr.Scope.L4,
-				StartMS:    canceledRunMS - 1,
-				EndMS:      canceledRunMS + 1,
-			}))
+			// Enqueue 1 future hot item (not due yet) so hotLen > 0 enables multi-chunk
+			// cold cursor scanning without altering the 26 due cold items.
+			_, err = f.rep.part.Enqueue(ctx, queue.EnqueueReq{
+				Pointer: f.ptr,
+				ItemID:  []byte("future-hot-sentinel"),
+				GroupID: makeGroupID(f.clk.NowMS(), 9999),
+				AtMS:    f.clk.NowMS() + 10_000,
+				Payload: []byte("future"),
+			})
+			require.NoError(t, err)
+			for _, enq := range shadowCanceled {
+				f.rep.part.tracker.addItemCancelWithShadow(enq.ItemKey, uint64(enq.Seq), true)
+			}
 
 			var changed queue.ItemKey
 			change := func() {

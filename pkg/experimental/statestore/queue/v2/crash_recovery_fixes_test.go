@@ -75,7 +75,7 @@ func assertExactOrderSymmetry(t *testing.T, r *testReplica) (orderCount, exactCo
 		t.Fatalf("NewIter exact: %v", err)
 	}
 	for ok := itX.First(); ok; ok = itX.Next() {
-		qid, ik, enqSeq, derr := coldstore.DecodeExactItemKey(itX.LogicalKey())
+		ik, enqSeq, derr := coldstore.DecodeExactItemKey(itX.LogicalKey())
 		if derr != nil {
 			t.Fatalf("DecodeExactItemKey: %v", derr)
 		}
@@ -83,6 +83,7 @@ func assertExactOrderSymmetry(t *testing.T, r *testReplica) (orderCount, exactCo
 		if derr != nil {
 			t.Fatalf("DecodeExactItemVal: %v", derr)
 		}
+		qid := ev.QueueID
 		exactCount++
 		exactByCoord[exactCoord{qid: qid, key: ik, enqSeq: enqSeq}] = ev.AtMS
 		exactRows[[2]uint64{qid, enqSeq}] = ev.AtMS

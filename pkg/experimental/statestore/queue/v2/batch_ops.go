@@ -608,16 +608,14 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 		}
 	}
 
-	checkPointer := func(ptr queue.PointerKey) (locatedItem, bool, error) {
+	checkHotPointer := func(ptr queue.PointerKey) (locatedItem, bool, error) {
 		st := &p.stripes[ptr.StripeIndex()]
 		st.mu.Lock()
-		h, d, found := st.store.LookupByPointer(ptr)
+		h, _, found := st.store.LookupByPointer(ptr)
 		if !found {
 			st.mu.Unlock()
 			return locatedItem{}, false, nil
 		}
-		qid := d.QueueID()
-		coldCnt := d.ColdCount()
 		hi, inHot, _ := st.store.GetByID(h, itemKey)
 		var raw []byte
 		var hasRaw bool
@@ -626,47 +624,71 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 		}
 		st.mu.Unlock()
 
-		if inHot {
-			if !hasRaw {
-				return locatedItem{}, false, nil
-			}
-			body, err := decodeItemBody(raw)
-			if err != nil {
-				return locatedItem{}, false, err
-			}
-			if !isFinalizeItem(body.Flags, ptr, body.GroupID, hi.ItemKey) &&
-				(p.tracker.isCanceled(hi.ItemKey, body.GroupID, ptr.Scope.L4, hi.EnqueueSeq) ||
-					p.tracker.isPointerCanceledAt(ptr, hi.EnqueueSeq)) {
-				return locatedItem{}, false, nil
-			}
-			return locatedItem{
-				pointer:             ptr,
-				itemKey:             hi.ItemKey,
-				groupID:             body.GroupID,
-				atMS:                hi.AtMS,
-				enqueueSeq:          hi.EnqueueSeq,
-				flags:               body.Flags,
-				attempt:             body.Attempt,
-				scavengeCount:       max(body.ScavengeCount, uint32(hi.ScavengeCount)),
-				provisionalExpiries: max(body.ProvisionalExpiries, uint32(hi.ProvisionalExpiries)),
-				body:                body,
-				provisional:         p.prov.IsReserved(hi.ItemKey),
-				isCold:              false,
-			}, true, nil
-		}
-
-		if coldCnt == 0 || !p.cold.HasItem(qid, itemKey) {
+		if !inHot || !hasRaw {
 			return locatedItem{}, false, nil
 		}
-		for attempt := 0; attempt < 2; attempt++ {
-			ci, ok, err := p.lookupColdByItemKey(ctx, qid, itemKey)
-			if err != nil || !ok {
-				return locatedItem{}, false, err
+		body, err := decodeItemBody(raw)
+		if err != nil {
+			return locatedItem{}, false, err
+		}
+		if !isFinalizeItem(body.Flags, ptr, body.GroupID, hi.ItemKey) &&
+			(p.tracker.isCanceled(hi.ItemKey, body.GroupID, ptr.Scope.L4, hi.EnqueueSeq) ||
+				p.tracker.isPointerCanceledAt(ptr, hi.EnqueueSeq)) {
+			return locatedItem{}, false, nil
+		}
+		return locatedItem{
+			pointer:             ptr,
+			itemKey:             hi.ItemKey,
+			groupID:             body.GroupID,
+			atMS:                hi.AtMS,
+			enqueueSeq:          hi.EnqueueSeq,
+			flags:               body.Flags,
+			attempt:             body.Attempt,
+			scavengeCount:       max(body.ScavengeCount, uint32(hi.ScavengeCount)),
+			provisionalExpiries: max(body.ProvisionalExpiries, uint32(hi.ProvisionalExpiries)),
+			body:                body,
+			provisional:         p.prov.IsReserved(hi.ItemKey),
+			isCold:              false,
+		}, true, nil
+	}
+
+	// 2. O(1) hot lookup via caller hintPtr and exact partition-wide itemPtrHint.
+	if hintPtr != nil && *hintPtr != (queue.PointerKey{}) {
+		if loc, ok, err := checkHotPointer(*hintPtr); err != nil || ok {
+			return loc, ok, err
+		}
+	}
+	if packed, ok := p.itemPtrHint.Get(itemKey); ok {
+		if hPtr, found := p.lookupPointerByPackedQID(packed); found && (hintPtr == nil || hPtr != *hintPtr) {
+			if loc, ok, err := checkHotPointer(hPtr); err != nil || ok {
+				return loc, ok, err
 			}
-			if (!queue.IsFinalizePointer(ptr) && p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq)) || p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq) {
-				return locatedItem{}, false, nil
-			}
-			body, err := func() (itemBody, error) {
+		}
+	}
+
+	// 3. O(1) partition-wide cold lookup via bloom + [0x7B|ItemKey] (C10).
+	if p.cold == nil || !p.cold.HasItemAny(itemKey) {
+		return locatedItem{}, false, nil
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		ci, ok, err := p.lookupColdExactByItemKey(ctx, itemKey)
+		if err != nil || !ok {
+			return locatedItem{}, false, err
+		}
+		ptr, hasPtr := p.lookupPointerByPackedQID(ci.QueueID)
+		if !hasPtr {
+			return locatedItem{}, false, nil
+		}
+		isFin := isFinalizeItem(ci.Flags, ptr, ci.GroupID, ci.ItemKey)
+		if !isFin && (p.tracker.isCanceled(ci.ItemKey, ci.GroupID, ptr.Scope.L4, ci.EnqueueSeq) ||
+			p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq)) {
+			return locatedItem{}, false, nil
+		}
+		var body itemBody
+		if !needBody {
+			body = p.bodyHeaderFromRow(ptr, ci.QueueID, ci)
+		} else {
+			body, err = func() (itemBody, error) {
 				lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
 				if rerr != nil {
 					return itemBody{}, rerr
@@ -674,228 +696,59 @@ func (p *Partition) locateItemPrimary(ctx context.Context, itemKey queue.ItemKey
 				defer lease.Release()
 				return decodeItemBody(lease.Payload(0))
 			}()
-			missingSeg := false
 			if err != nil {
 				if isTransientSegmentNotFound(err) {
 					if attempt == 0 {
 						continue
 					}
 					p.coldSegmentMissing.Add(1)
-					if needBody {
-						return locatedItem{}, false, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
-					}
-					body, err = p.bodyHeaderFromRow(ptr, qid, ci), nil
-					missingSeg = true
+					return locatedItem{}, false, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
 				}
-				if err != nil {
-					return locatedItem{}, false, err
-				}
+				return locatedItem{}, false, err
 			}
-			if missingSeg {
-				if p.isMissingSegmentColdRowCanceled(ptr, ci, body) {
-					return locatedItem{}, false, nil
-				}
-			} else if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
+			if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
 				p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
 				return locatedItem{}, false, nil
 			}
-			return locatedItem{
-				pointer:             ptr,
-				itemKey:             ci.ItemKey,
-				groupID:             body.GroupID,
-				atMS:                ci.AtMS,
-				enqueueSeq:          ci.EnqueueSeq,
-				flags:               body.Flags,
-				attempt:             body.Attempt,
-				scavengeCount:       body.ScavengeCount,
-				provisionalExpiries: body.ProvisionalExpiries,
-				body:                body,
-				provisional:         p.prov.IsReserved(ci.ItemKey),
-				isCold:              true,
-			}, true, nil
 		}
-		return locatedItem{}, false, nil
-	}
-
-	if hintPtr != nil && *hintPtr != (queue.PointerKey{}) {
-		if loc, ok, err := checkPointer(*hintPtr); err != nil || ok {
-			return loc, ok, err
-		}
-	}
-
-	// 3. Scan all stripes for hot matches and bloom-filtered cold candidates.
-	type coldCand struct {
-		ptr queue.PointerKey
-		qid uint64
-	}
-	var coldCands []coldCand
-
-	for i := range p.stripes {
-		st := &p.stripes[i]
-		st.mu.Lock()
-		var matchedHot bool
-		var matchedPtr queue.PointerKey
-		var matchedHI desc.HotItem
-		var matchedRaw []byte
-		for qid := range st.liveQIDs {
-			h, d, ok := st.store.LookupByID(qid)
-			if !ok {
-				continue
-			}
-			ptr, okPtr := st.store.PointerKeyFor(d)
-			if !okPtr {
-				continue
-			}
-			if hi, inHot, _ := st.store.GetByID(h, itemKey); inHot {
-				raw, hasRaw := p.arena.BytesCopy(ArenaHandle(hi.PayloadRef))
-				if hasRaw {
-					matchedHot = true
-					matchedPtr = ptr
-					matchedHI = hi
-					matchedRaw = raw
-					break
-				}
-			}
-			if d.ColdCount() > 0 && p.cold.HasItem(qid, itemKey) {
-				coldCands = append(coldCands, coldCand{ptr: ptr, qid: qid})
-			}
-		}
-		st.mu.Unlock()
-
-		if matchedHot {
-			body, err := decodeItemBody(matchedRaw)
-			if err != nil {
-				return locatedItem{}, false, err
-			}
-			if !isFinalizeItem(body.Flags, matchedPtr, body.GroupID, matchedHI.ItemKey) &&
-				(p.tracker.isCanceled(matchedHI.ItemKey, body.GroupID, matchedPtr.Scope.L4, matchedHI.EnqueueSeq) ||
-					p.tracker.isPointerCanceledAt(matchedPtr, matchedHI.EnqueueSeq)) {
-				continue
-			}
-			return locatedItem{
-				pointer:             matchedPtr,
-				itemKey:             matchedHI.ItemKey,
-				groupID:             body.GroupID,
-				atMS:                matchedHI.AtMS,
-				enqueueSeq:          matchedHI.EnqueueSeq,
-				flags:               body.Flags,
-				attempt:             body.Attempt,
-				scavengeCount:       max(body.ScavengeCount, uint32(matchedHI.ScavengeCount)),
-				provisionalExpiries: max(body.ProvisionalExpiries, uint32(matchedHI.ProvisionalExpiries)),
-				body:                body,
-				provisional:         p.prov.IsReserved(matchedHI.ItemKey),
-				isCold:              false,
-			}, true, nil
-		}
-	}
-
-	for _, cand := range coldCands {
-		for attempt := 0; attempt < 2; attempt++ {
-			ci, ok, err := p.lookupColdByItemKey(ctx, cand.qid, itemKey)
-			if err != nil {
-				return locatedItem{}, false, err
-			}
-			if !ok {
-				break
-			}
-			if (!queue.IsFinalizePointer(cand.ptr) && p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq)) || p.tracker.isPointerCanceledAt(cand.ptr, ci.EnqueueSeq) {
-				break
-			}
-			body, err := func() (itemBody, error) {
-				lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(cand.ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
-				if rerr != nil {
-					return itemBody{}, rerr
-				}
-				defer lease.Release()
-				return decodeItemBody(lease.Payload(0))
-			}()
-			missingSeg := false
-			if err != nil {
-				if isTransientSegmentNotFound(err) {
-					if attempt == 0 {
-						continue
-					}
-					p.coldSegmentMissing.Add(1)
-					if needBody {
-						return locatedItem{}, false, fmt.Errorf("%w: %w", ErrColdSegmentMissing, err)
-					}
-					body, err = p.bodyHeaderFromRow(cand.ptr, cand.qid, ci), nil
-					missingSeg = true
-				}
-				if err != nil {
-					return locatedItem{}, false, err
-				}
-			}
-			if missingSeg {
-				if p.isMissingSegmentColdRowCanceled(cand.ptr, ci, body) {
-					break
-				}
-			} else if !isFinalizeItem(body.Flags, cand.ptr, body.GroupID, ci.ItemKey) &&
-				p.tracker.isCanceled(ci.ItemKey, body.GroupID, cand.ptr.Scope.L4, ci.EnqueueSeq) {
-				break
-			}
-			return locatedItem{
-				pointer:             cand.ptr,
-				itemKey:             ci.ItemKey,
-				groupID:             body.GroupID,
-				atMS:                ci.AtMS,
-				enqueueSeq:          ci.EnqueueSeq,
-				flags:               body.Flags,
-				attempt:             body.Attempt,
-				scavengeCount:       body.ScavengeCount,
-				provisionalExpiries: body.ProvisionalExpiries,
-				body:                body,
-				provisional:         p.prov.IsReserved(ci.ItemKey),
-				isCold:              true,
-			}, true, nil
-		}
+		return locatedItem{
+			pointer:             ptr,
+			itemKey:             ci.ItemKey,
+			groupID:             body.GroupID,
+			atMS:                ci.AtMS,
+			enqueueSeq:          ci.EnqueueSeq,
+			flags:               body.Flags,
+			attempt:             body.Attempt,
+			scavengeCount:       body.ScavengeCount,
+			provisionalExpiries: body.ProvisionalExpiries,
+			body:                body,
+			provisional:         p.prov.IsReserved(ci.ItemKey),
+			isCold:              true,
+		}, true, nil
 	}
 
 	return locatedItem{}, false, nil
 }
 
-// bodyHeaderFromRow constructs the metadata header fields of a cold job whose
-// coldlog payload segment is missing. Cancel and Delete operations only need
-// these fields; the full 16-byte GroupID is matched by hash against the
-// pointer's live groups (staying zero if a bulk cancel already removed it).
-func (p *Partition) bodyHeaderFromRow(ptr queue.PointerKey, qid uint64, ci coldstore.ColdItem) itemBody {
-	body := itemBody{
+// bodyHeaderFromRow constructs the metadata header fields of a cold job
+// directly from its 0x7B index value (which carries the exact 16-byte GroupID).
+func (p *Partition) bodyHeaderFromRow(_ queue.PointerKey, _ uint64, ci coldstore.ColdItem) itemBody {
+	return itemBody{
+		GroupID: ci.GroupID,
 		Flags:   ci.Flags,
 		Attempt: uint32(ci.Attempt),
 	}
-	if ci.GroupIDHash != 0 {
-		for _, gid := range p.liveGroupIDsForPointer(packQID(int(ptr.StripeIndex()), qid)) {
-			if groupIDHash64(gid) == ci.GroupIDHash {
-				body.GroupID = gid
-				break
-			}
-		}
-	}
-	return body
 }
 
 // isMissingSegmentColdRowCanceled reports whether a cold index row whose
 // payload segment is missing is already canceled by item, pointer, group, or
-// windowed BulkCancel rules. Shared by locateItemPrimary and
-// checkColdDuplicateCommitLocked so missing-segment windowed BulkCancel rows
-// are never misclassified as live duplicates or double-decremented on followers.
+// windowed BulkCancel rules.
 func (p *Partition) isMissingSegmentColdRowCanceled(ptr queue.PointerKey, ci coldstore.ColdItem, hdr itemBody) bool {
 	if isFinalizeItem(hdr.Flags, ptr, hdr.GroupID, ci.ItemKey) {
 		return false
 	}
-	if p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq) ||
-		p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq) ||
-		p.tracker.isGroupHashCanceledAt(ci.GroupIDHash, ci.EnqueueSeq) {
-		return true
-	}
-	if hdr.GroupID != ([16]byte{}) {
-		return p.tracker.isCanceled(ci.ItemKey, hdr.GroupID, ptr.Scope.L4, ci.EnqueueSeq)
-	}
-	// Windowed BulkCancel removes matching GroupIDs from ptrGroups, so a
-	// non-zero GroupIDHash with no live GroupID on ptr while a windowed
-	// BulkCancel covers (ptr.Scope.L4, ci.EnqueueSeq) means the group was
-	// already bulk-canceled (matching reconcileOneColdCancelQIDLocked).
-	return ci.GroupIDHash != 0 && p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq)
+	return p.tracker.isCanceled(ci.ItemKey, hdr.GroupID, ptr.Scope.L4, ci.EnqueueSeq) ||
+		p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq)
 }
 
 // MutateItemByID deletes or updates (NewAtMS, ResetAttempt) an item by
@@ -1148,17 +1001,17 @@ func (p *Partition) applyUnclaimLocked(
 		return queue.ErrNotFound
 	}
 	if _, err := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-		QueueID:     qid,
-		AtMS:        targetAtMS,
-		ItemKey:     entry.ItemKey,
-		EnqueueSeq:  entry.EnqueueSeq,
-		MutSeq:      uint64(opSeq),
-		WALSeq:      walSeq,
-		Attempt:     minUint16Attempt(entry.Attempt),
-		Flags:       entry.Flags,
-		EncodedLen:  uint32(len(raw)),
-		GroupIDHash: groupIDHash64(entry.GroupID),
-		Payload:     raw,
+		QueueID:    qid,
+		AtMS:       targetAtMS,
+		ItemKey:    entry.ItemKey,
+		EnqueueSeq: entry.EnqueueSeq,
+		MutSeq:     uint64(opSeq),
+		WALSeq:     walSeq,
+		Attempt:    minUint16Attempt(entry.Attempt),
+		Flags:      entry.Flags,
+		EncodedLen: uint32(len(raw)),
+		GroupID:    entry.GroupID,
+		Payload:    raw,
 	}); err != nil {
 		p.arena.Free(entry.HotHandle)
 		return err
@@ -1741,17 +1594,17 @@ func (p *Partition) insertExistingItemLocked(
 	st.mu.Unlock()
 
 	if _, err := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-		QueueID:     qid,
-		AtMS:        atMS,
-		ItemKey:     itemKey,
-		EnqueueSeq:  enqueueSeq,
-		MutSeq:      uint64(opSeq),
-		WALSeq:      walSeq,
-		Attempt:     minUint16Attempt(attempt),
-		Flags:       flags,
-		EncodedLen:  uint32(len(encoded)),
-		GroupIDHash: groupIDHash64(groupID),
-		Payload:     encoded,
+		QueueID:    qid,
+		AtMS:       atMS,
+		ItemKey:    itemKey,
+		EnqueueSeq: enqueueSeq,
+		MutSeq:     uint64(opSeq),
+		WALSeq:     walSeq,
+		Attempt:    minUint16Attempt(attempt),
+		Flags:      flags,
+		EncodedLen: uint32(len(encoded)),
+		GroupID:    groupID,
+		Payload:    encoded,
 	}); err != nil {
 		return 0, false, err
 	}

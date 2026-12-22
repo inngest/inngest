@@ -25,8 +25,9 @@ const (
 )
 
 // coldItemBloom is a lock-free cache-line-blocked Bloom filter over
-// (QueueID, ItemKey). Reads and writes use atomic word operations with zero
-// mutex contention so negative LookupExactItem and HasItem checks avoid Pebble.
+// partition-wide ItemKey. Reads and writes use atomic word operations with zero
+// mutex contention so negative LookupExactByItemKey, LookupExactItem, and
+// HasItemAny checks avoid Pebble across all queues in the partition.
 type coldItemBloom struct {
 	words     []atomic.Uint64
 	blockMask uint64
@@ -50,9 +51,9 @@ func newColdItemBloom(numBits uint64) *coldItemBloom {
 	}
 }
 
-// Add inserts (queueID, itemKey) into the filter without taking any lock.
-func (b *coldItemBloom) Add(queueID uint64, itemKey queue.ItemKey) {
-	block, probes := hashQueueItem(queueID, itemKey)
+// Add inserts itemKey into the partition-wide filter without taking any lock.
+func (b *coldItemBloom) Add(itemKey queue.ItemKey) {
+	block, probes := hashItemKey(itemKey)
 	base := (block & b.blockMask) * bloomBlockWords
 
 	var masks [bloomBlockWords]uint64
@@ -71,10 +72,10 @@ func (b *coldItemBloom) Add(queueID uint64, itemKey queue.ItemKey) {
 	}
 }
 
-// MayContain reports whether (queueID, itemKey) may exist in the cold store.
+// MayContain reports whether itemKey may exist in any queue of the cold store.
 // A false return is guaranteed exact (zero false negatives).
-func (b *coldItemBloom) MayContain(queueID uint64, itemKey queue.ItemKey) bool {
-	block, probes := hashQueueItem(queueID, itemKey)
+func (b *coldItemBloom) MayContain(itemKey queue.ItemKey) bool {
+	block, probes := hashItemKey(itemKey)
 	base := (block & b.blockMask) * bloomBlockWords
 	for range bloomProbes {
 		bitPos := probes & (bloomBlockBits - 1)
@@ -87,12 +88,12 @@ func (b *coldItemBloom) MayContain(queueID uint64, itemKey queue.ItemKey) bool {
 	return true
 }
 
-func hashQueueItem(queueID uint64, itemKey queue.ItemKey) (uint64, uint64) {
+func hashItemKey(itemKey queue.ItemKey) (uint64, uint64) {
 	k0 := binary.LittleEndian.Uint64(itemKey[0:8])
 	k1 := binary.LittleEndian.Uint64(itemKey[8:16])
-	// use both halves of the key for each hash.  sharing the block
-	// bits with the probes gives every key in a block the same first bit.
-	seed := mix64(queueID ^ mix64(k0^0x9e3779b97f4a7c15) ^ k1)
+	// Use both halves of the key for each hash so keys sharing a block do not
+	// share probe bit positions.
+	seed := mix64(mix64(k0^0x9e3779b97f4a7c15) ^ k1)
 	return seed, mix64(seed ^ 0x94d049bb133111eb)
 }
 

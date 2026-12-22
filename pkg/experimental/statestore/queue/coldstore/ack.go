@@ -50,9 +50,9 @@ type eligCount struct {
 }
 
 type ackItemMeta struct {
-	groupIDHash uint64
-	flags       uint16
-	encodedLen  uint32
+	groupID    [16]byte
+	flags      uint16
+	encodedLen uint32
 }
 
 type ackScratch struct {
@@ -532,9 +532,6 @@ func (s *Store) tryDeleteIndexedBatchDirect(ctx context.Context, items []ColdIte
 		})
 		slices.SortFunc(exactIdx, func(a, b int) int {
 			ia, ib := &items[a], &items[b]
-			if c := cmp.Compare(ia.QueueID, ib.QueueID); c != 0 {
-				return c
-			}
 			if c := bytes.Compare(ia.ItemKey[:], ib.ItemKey[:]); c != 0 {
 				return c
 			}
@@ -639,13 +636,13 @@ func (s *Store) tryDeleteIndexedBatchDirect(ctx context.Context, items []ColdIte
 			}
 		}
 
-		// Pass 3: FamilyExactItem (0x7B) in strictly ascending logical key order.
+		// Pass 3: FamilyExactItem (0x7B) in strictly ascending (ItemKey, EnqueueSeq) order.
 		if segments == nil {
 			segments = make(map[uint64]ackSegment, 4)
 		}
 		for _, idx := range exactIdx {
 			item := items[idx]
-			xkey := EncodeExactItemKey(&scratch.exact, item.QueueID, item.ItemKey, item.EnqueueSeq)
+			xkey := EncodeExactItemKey(&scratch.exact, item.ItemKey, item.EnqueueSeq)
 			raw, err := get(xkey)
 			if err != nil {
 				return err
@@ -654,19 +651,22 @@ func (s *Store) tryDeleteIndexedBatchDirect(ctx context.Context, items []ColdIte
 			if err != nil {
 				return err
 			}
-			if ev.Ref != orderRefs[idx] || ev.AtMS != item.AtMS || ev.Ref.SegmentID == 0 {
+			if ev.QueueID != item.QueueID || ev.Ref != orderRefs[idx] || ev.AtMS != item.AtMS || ev.Ref.SegmentID == 0 {
 				return errNotIndexed
 			}
 			metas[idx] = ackItemMeta{
-				groupIDHash: ev.GroupIDHash,
-				flags:       ev.Flags,
-				encodedLen:  ev.EncodedLen,
+				groupID:    ev.GroupID,
+				flags:      ev.Flags,
+				encodedLen: ev.EncodedLen,
 			}
 			d := segments[ev.Ref.SegmentID]
 			d.count++
 			d.bytes += uint64(ev.EncodedLen)
 			segments[ev.Ref.SegmentID] = d
 			if err := w.Delete(xkey); err != nil {
+				return err
+			}
+			if err := deleteGroupRow(w, ev.GroupID, item.QueueID, item.ItemKey, item.EnqueueSeq); err != nil {
 				return err
 			}
 		}
@@ -696,7 +696,7 @@ func (s *Store) tryDeleteIndexedBatchDirect(ctx context.Context, items []ColdIte
 				effCut = s.effectiveDurableCutMetaLocked()
 			}
 			for i, item := range items {
-				if s.isCanceledMetaLocked(item.QueueID, metas[i].groupIDHash, item.EnqueueSeq, metas[i].flags) {
+				if s.isCanceledMetaLocked(item.QueueID, metas[i].groupID, item.EnqueueSeq, metas[i].flags) {
 					return errNotIndexed
 				}
 				ek := exactKey{item.QueueID, item.ItemKey, item.EnqueueSeq}
@@ -794,7 +794,7 @@ func (s *Store) tryDeleteIndexedBatchDirect(ctx context.Context, items []ColdIte
 	}
 	for i, item := range items {
 		s.decBacklogMetaLocked(item.QueueID, metas[i].encodedLen)
-		s.decDBCountsMetaLocked(item.QueueID, metas[i].groupIDHash, metas[i].flags)
+		s.decDBCountsMetaLocked(item.QueueID)
 	}
 	s.bloomDeletes.Add(uint64(len(items)))
 	if !s.closed && !s.buildActive && s.scanHeadGen == scratch.scanGen {

@@ -186,7 +186,7 @@ func TestGCKeepsReferencedSegmentWithZeroCount(t *testing.T) {
 			}
 			h.flush()
 			h.seal()
-			h.must(h.store.CancelGroup(ctx, 0, accountingGroup, 20))
+			h.must(h.store.BulkCancel(ctx, 1, 20))
 			// A swept mark hides the canceled rows from the cancel sweep.
 			h.store.metaMu.Lock()
 			h.store.sweptCancelSeq[1] = 20
@@ -399,8 +399,10 @@ func TestRemovalDuringProofLeavesNoExtraCount(t *testing.T) {
 				h.del(id)
 			}
 		},
-		"group cancel": func(h *accountingHarness) { h.must(h.store.CancelGroup(ctx, 0, accountingGroup, items)) },
-		"flush":        func(h *accountingHarness) { h.flush() },
+		"group cancel": func(h *accountingHarness) {
+			h.must(h.store.CancelGroup(ctx, 0, makeTestGroupID(accountingGroup), items))
+		},
+		"flush": func(h *accountingHarness) { h.flush() },
 		"new copy": func(h *accountingHarness) {
 			h.put(1, accountingGroup)
 			h.flush()
@@ -622,7 +624,7 @@ func TestGCDuringIngestIgnoresCanceledCopy(t *testing.T) {
 	h.hook.before = func() {
 		h.store.metaMu.Lock()
 		defer h.store.metaMu.Unlock()
-		h.store.groupCancels[accountingGroup] = 1
+		h.store.groupCancels[GroupIDHash64(makeTestGroupID(accountingGroup))] = 1
 	}
 	h.hook.after = func(err error) error {
 		dead, perr := h.store.proveSegmentFileDead(context.Background(), 1)
@@ -970,13 +972,13 @@ func TestFailedIngestThreeVersionsNoOrphanedOrderRow(t *testing.T) {
 	putVer := func(seq, grp uint64) {
 		t.Helper()
 		_, err := th.store.PutDirectCold(ctx, SpillEntry{
-			QueueID:     qID,
-			AtMS:        atMS,
-			ItemKey:     itemKey,
-			EnqueueSeq:  seq,
-			WALSeq:      seq,
-			GroupIDHash: grp,
-			Payload:     makePayload(seq, 700),
+			QueueID:    qID,
+			AtMS:       atMS,
+			ItemKey:    itemKey,
+			EnqueueSeq: seq,
+			WALSeq:     seq,
+			GroupID:    makeTestGroupID(grp),
+			Payload:    makePayload(seq, 700),
 		})
 		if err != nil {
 			t.Fatalf("put v%d: %v", seq, err)
@@ -993,7 +995,7 @@ func TestFailedIngestThreeVersionsNoOrphanedOrderRow(t *testing.T) {
 		if err := th.store.FlushAndSeal(ctx); err != nil {
 			t.Fatalf("flush and seal v2/v3: %v", err)
 		}
-		if err := th.store.CancelGroup(ctx, 0, grp3, 3); err != nil {
+		if err := th.store.CancelGroup(ctx, 0, makeTestGroupID(grp3), 3); err != nil {
 			t.Fatalf("cancel v3: %v", err)
 		}
 	}
@@ -1016,7 +1018,7 @@ func TestFailedIngestThreeVersionsNoOrphanedOrderRow(t *testing.T) {
 
 	// Step 4: Flush 2 builds SST with 0x79(ok) -> v2; before ingest, cancel v2.
 	failBackend.before = func() {
-		if err := th.store.CancelGroup(ctx, 0, grp2, 2); err != nil {
+		if err := th.store.CancelGroup(ctx, 0, makeTestGroupID(grp2), 2); err != nil {
 			t.Fatalf("cancel v2: %v", err)
 		}
 	}
@@ -1103,13 +1105,13 @@ func TestFailedIngestThreeVersionsKeepsLiveHigherOrderRow(t *testing.T) {
 	putVer := func(seq, grp uint64) {
 		t.Helper()
 		_, err := th.store.PutDirectCold(ctx, SpillEntry{
-			QueueID:     qID,
-			AtMS:        atMS,
-			ItemKey:     itemKey,
-			EnqueueSeq:  seq,
-			WALSeq:      seq,
-			GroupIDHash: grp,
-			Payload:     makePayload(seq, 700),
+			QueueID:    qID,
+			AtMS:       atMS,
+			ItemKey:    itemKey,
+			EnqueueSeq: seq,
+			WALSeq:     seq,
+			GroupID:    makeTestGroupID(grp),
+			Payload:    makePayload(seq, 700),
 		})
 		if err != nil {
 			t.Fatalf("put v%d: %v", seq, err)
@@ -1123,7 +1125,7 @@ func TestFailedIngestThreeVersionsKeepsLiveHigherOrderRow(t *testing.T) {
 	if err := th.store.FlushAndSeal(ctx); err != nil {
 		t.Fatalf("flush and seal: %v", err)
 	}
-	if err := th.store.CancelGroup(ctx, 0, grp3, 3); err != nil {
+	if err := th.store.CancelGroup(ctx, 0, makeTestGroupID(grp3), 3); err != nil {
 		t.Fatalf("cancel v3: %v", err)
 	}
 	th.store.metaMu.Lock()
@@ -1136,7 +1138,7 @@ func TestFailedIngestThreeVersionsKeepsLiveHigherOrderRow(t *testing.T) {
 
 	// During Flush, cancel lower v1 while higher v2 stays live.
 	failBackend.before = func() {
-		if err := th.store.CancelGroup(ctx, 0, grp1, 1); err != nil {
+		if err := th.store.CancelGroup(ctx, 0, makeTestGroupID(grp1), 1); err != nil {
 			t.Fatalf("cancel v1: %v", err)
 		}
 	}
@@ -1238,7 +1240,6 @@ func TestGCDeferFlushPinsPostProofApplySeqOnConcurrentDelete(t *testing.T) {
 		h.put(1, accountingGroup)
 		h.flush()
 		h.seal()
-		h.must(h.store.CancelGroup(ctx, 10, accountingGroup, 1))
 		h.must(h.store.BulkCancel(ctx, 1, 1))
 		h.must(h.store.FlushIndex(ctx))
 
@@ -1259,12 +1260,12 @@ func TestGCDeferFlushPinsPostProofApplySeqOnConcurrentDelete(t *testing.T) {
 			t.Fatalf("P1-5: 0x7C cancels pruned before 0x7B delete flushed: %+v", st1)
 		}
 
-		// After FlushIndex makes the 0x7B delete durable, DeferFlush GC prunes both 0x7C cancels.
+		// After FlushIndex makes the 0x7B delete durable, DeferFlush GC prunes the 0x7C bulk cancel.
 		h.must(h.store.FlushIndex(ctx))
 		st2, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{DeferFlush: true})
 		h.must(err)
-		if st2.PrunedGroupCancels != 1 || st2.PrunedBulkCancels != 1 {
-			t.Fatalf("expected both 0x7C cancels pruned after FlushIndex, got %+v", st2)
+		if st2.PrunedBulkCancels != 1 {
+			t.Fatalf("expected 0x7C bulk cancel pruned after FlushIndex, got %+v", st2)
 		}
 		h.requireDrained()
 	})

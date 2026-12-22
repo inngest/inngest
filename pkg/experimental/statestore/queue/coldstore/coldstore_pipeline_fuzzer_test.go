@@ -62,14 +62,14 @@ func (b *pipelineHookBackend) IngestSortedSST(
 }
 
 type fuzzOracleItem struct {
-	queueID     uint64
-	atMS        int64
-	itemKey     queue.ItemKey
-	enqueueSeq  uint64
-	groupIDHash uint64
-	flags       uint16
-	attempt     uint16
-	payload     []byte
+	queueID    uint64
+	atMS       int64
+	itemKey    queue.ItemKey
+	enqueueSeq uint64
+	groupID    [16]byte
+	flags      uint16
+	attempt    uint16
+	payload    []byte
 }
 
 type fuzzWALOpKind uint8
@@ -80,6 +80,7 @@ const (
 	walOpDeleteUpToSeq
 	walOpCancelGroup
 	walOpBulkCancel
+	walOpBulkCancelWindow
 )
 
 type fuzzWALOp struct {
@@ -90,12 +91,14 @@ type fuzzWALOp struct {
 	itemKey       queue.ItemKey
 	enqueueSeq    uint64
 	mutSeq        uint64
-	groupIDHash   uint64
+	groupID       [16]byte
 	flags         uint16
 	attempt       uint16
 	payload       []byte
 	maxCancelSeq  uint64
 	maxEnqueueSeq uint64
+	winStartMS    int64
+	winEndMS      int64
 	viaSpill      bool
 }
 
@@ -106,36 +109,43 @@ type collisionTarget struct {
 }
 
 type pipelineFuzzOracle struct {
-	live         map[exactKey]fuzzOracleItem
-	groupCancels map[uint64]uint64
-	bulkCancels  map[uint64]uint64
+	live                map[exactKey]fuzzOracleItem
+	groupCancels        map[[16]byte]uint64
+	bulkCancels         map[uint64]uint64
+	windowedBulkCancels map[uint64][]WindowedBulkCancel
 }
 
 func newPipelineFuzzOracle() *pipelineFuzzOracle {
 	return &pipelineFuzzOracle{
-		live:         make(map[exactKey]fuzzOracleItem),
-		groupCancels: make(map[uint64]uint64),
-		bulkCancels:  make(map[uint64]uint64),
+		live:                make(map[exactKey]fuzzOracleItem),
+		groupCancels:        make(map[[16]byte]uint64),
+		bulkCancels:         make(map[uint64]uint64),
+		windowedBulkCancels: make(map[uint64][]WindowedBulkCancel),
 	}
 }
 
-func (o *pipelineFuzzOracle) isCanceled(queueID, groupIDHash, enqueueSeq uint64, flags uint16) bool {
+func (o *pipelineFuzzOracle) isCanceled(queueID uint64, groupID [16]byte, enqueueSeq uint64, flags uint16) bool {
 	if bSeq, ok := o.bulkCancels[queueID]; ok && enqueueSeq <= bSeq {
 		return true
 	}
 	if flags&queue.ItemFlagFinalize != 0 {
 		return false
 	}
-	if groupIDHash != 0 {
-		if gSeq, ok := o.groupCancels[groupIDHash]; ok && enqueueSeq <= gSeq {
+	if groupID != ([16]byte{}) {
+		if gSeq, ok := o.groupCancels[groupID]; ok && enqueueSeq <= gSeq {
 			return true
+		}
+		for _, w := range o.windowedBulkCancels[queueID] {
+			if w.Matches(groupID, enqueueSeq, flags) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 func (o *pipelineFuzzOracle) applyPut(it fuzzOracleItem) {
-	if o.isCanceled(it.queueID, it.groupIDHash, it.enqueueSeq, it.flags) {
+	if o.isCanceled(it.queueID, it.groupID, it.enqueueSeq, it.flags) {
 		return
 	}
 	ek := exactKey{queueID: it.queueID, itemKey: it.itemKey, enqueueSeq: it.enqueueSeq}
@@ -156,15 +166,15 @@ func (o *pipelineFuzzOracle) applyDeleteUpToSeq(queueID uint64, itemKey queue.It
 	}
 }
 
-func (o *pipelineFuzzOracle) applyCancelGroup(groupIDHash, maxCancelSeq uint64) {
-	if groupIDHash == 0 || maxCancelSeq == 0 {
+func (o *pipelineFuzzOracle) applyCancelGroup(groupID [16]byte, maxCancelSeq uint64) {
+	if groupID == ([16]byte{}) || maxCancelSeq == 0 {
 		return
 	}
-	if maxCancelSeq > o.groupCancels[groupIDHash] {
-		o.groupCancels[groupIDHash] = maxCancelSeq
+	if maxCancelSeq > o.groupCancels[groupID] {
+		o.groupCancels[groupID] = maxCancelSeq
 	}
 	for ek, it := range o.live {
-		if it.flags&queue.ItemFlagFinalize == 0 && it.groupIDHash == groupIDHash && it.enqueueSeq <= maxCancelSeq {
+		if it.flags&queue.ItemFlagFinalize == 0 && it.groupID == groupID && it.enqueueSeq <= maxCancelSeq {
 			delete(o.live, ek)
 		}
 	}
@@ -179,6 +189,28 @@ func (o *pipelineFuzzOracle) applyBulkCancel(queueID, maxCancelSeq uint64) {
 	}
 	for ek, it := range o.live {
 		if it.queueID == queueID && it.enqueueSeq <= maxCancelSeq {
+			delete(o.live, ek)
+		}
+	}
+}
+
+func (o *pipelineFuzzOracle) applyBulkCancelWindow(queueID uint64, startMS, endMS int64, maxCancelSeq uint64) {
+	if queueID == 0 || maxCancelSeq == 0 {
+		return
+	}
+	if startMS <= 0 && endMS == math.MaxInt64 {
+		o.applyBulkCancel(queueID, maxCancelSeq)
+		return
+	}
+	rule := WindowedBulkCancel{
+		QueueID:   queueID,
+		StartMS:   startMS,
+		EndMS:     endMS,
+		CancelSeq: maxCancelSeq,
+	}
+	o.windowedBulkCancels[queueID] = append(o.windowedBulkCancels[queueID], rule)
+	for ek, it := range o.live {
+		if it.queueID == queueID && rule.Matches(it.groupID, it.enqueueSeq, it.flags) {
 			delete(o.live, ek)
 		}
 	}
@@ -260,21 +292,21 @@ func makeTaggedPayload(seed, queueID, seq, variant uint64, size int) []byte {
 }
 
 type pipelineFuzzHarness struct {
-	t           *testing.T
-	seed        uint64
-	rng         *rand.Rand
-	trace       bool
-	singleCut   bool
-	crashMode   sim.PowerLossMode
-	autoFlush   bool
-	baseNowMS   int64
-	epoch       uint64
-	step        int
-	nextSeq     uint64
-	payloadVar  uint64
-	queueIDs    []uint64
-	groupHashes []uint64
-	itemKeys    []queue.ItemKey
+	t          *testing.T
+	seed       uint64
+	rng        *rand.Rand
+	trace      bool
+	singleCut  bool
+	crashMode  sim.PowerLossMode
+	autoFlush  bool
+	baseNowMS  int64
+	epoch      uint64
+	step       int
+	nextSeq    uint64
+	payloadVar uint64
+	queueIDs   []uint64
+	groupIDs   [][16]byte
+	itemKeys   []queue.ItemKey
 
 	fs       *sim.SimFS
 	clk      *sim.SimClock
@@ -295,6 +327,8 @@ type pipelineFuzzHarness struct {
 	ckptCut                 CheckpointCut
 	hasCkpt                 bool
 	pendingCutPendingCommit bool
+	saturatedBurstDone      bool
+	saturatedBurstSeq       uint64
 }
 
 func newPipelineFuzzHarness(t *testing.T, seed uint64, singleCut bool, crashMode sim.PowerLossMode, trace bool) *pipelineFuzzHarness {
@@ -339,25 +373,25 @@ func newPipelineFuzzHarness(t *testing.T, seed uint64, singleCut bool, crashMode
 	}
 
 	h := &pipelineFuzzHarness{
-		t:           t,
-		seed:        seed,
-		rng:         rng,
-		trace:       trace,
-		singleCut:   singleCut,
-		crashMode:   crashMode,
-		autoFlush:   (seed/4)%2 == 1,
-		baseNowMS:   clk.NowMS(),
-		epoch:       1,
-		queueIDs:    []uint64{1, 2, 3, 4},
-		groupHashes: []uint64{0, 0x101, 0x202, 0x303},
-		itemKeys:    keys,
-		fs:          fs,
-		clk:         clk,
-		ioPool:      ioPool,
-		readPool:    rp,
-		memPool:     mp,
-		memPart:     part,
-		oracle:      newPipelineFuzzOracle(),
+		t:         t,
+		seed:      seed,
+		rng:       rng,
+		trace:     trace,
+		singleCut: singleCut,
+		crashMode: crashMode,
+		autoFlush: (seed/4)%2 == 1,
+		baseNowMS: clk.NowMS(),
+		epoch:     1,
+		queueIDs:  []uint64{1, 2, 3, 4},
+		groupIDs:  [][16]byte{{}, makeTestGroupID(0x101), makeTestGroupID(0x202), makeTestGroupID(0x303)},
+		itemKeys:  keys,
+		fs:        fs,
+		clk:       clk,
+		ioPool:    ioPool,
+		readPool:  rp,
+		memPool:   mp,
+		memPart:   part,
+		oracle:    newPipelineFuzzOracle(),
 	}
 	h.openStore(singleCut)
 	return h
@@ -486,28 +520,28 @@ func (h *pipelineFuzzHarness) execPut(ctx context.Context, entry SpillEntry, via
 		h.t.Fatalf("seed=%d step=%d put(viaSpill=%v q=%d seq=%d): %v", h.seed, h.step, viaSpill, entry.QueueID, entry.EnqueueSeq, err)
 	}
 	h.oracle.applyPut(fuzzOracleItem{
-		queueID:     entry.QueueID,
-		atMS:        entry.AtMS,
-		itemKey:     entry.ItemKey,
-		enqueueSeq:  entry.EnqueueSeq,
-		groupIDHash: entry.GroupIDHash,
-		flags:       entry.Flags,
-		attempt:     entry.Attempt,
-		payload:     entry.Payload,
+		queueID:    entry.QueueID,
+		atMS:       entry.AtMS,
+		itemKey:    entry.ItemKey,
+		enqueueSeq: entry.EnqueueSeq,
+		groupID:    entry.GroupID,
+		flags:      entry.Flags,
+		attempt:    entry.Attempt,
+		payload:    entry.Payload,
 	})
 	h.walLog = append(h.walLog, fuzzWALOp{
-		kind:        walOpPut,
-		walSeq:      entry.WALSeq,
-		queueID:     entry.QueueID,
-		atMS:        entry.AtMS,
-		itemKey:     entry.ItemKey,
-		enqueueSeq:  entry.EnqueueSeq,
-		mutSeq:      entry.MutSeq,
-		groupIDHash: entry.GroupIDHash,
-		flags:       entry.Flags,
-		attempt:     entry.Attempt,
-		payload:     slices.Clone(entry.Payload),
-		viaSpill:    viaSpill,
+		kind:       walOpPut,
+		walSeq:     entry.WALSeq,
+		queueID:    entry.QueueID,
+		atMS:       entry.AtMS,
+		itemKey:    entry.ItemKey,
+		enqueueSeq: entry.EnqueueSeq,
+		mutSeq:     entry.MutSeq,
+		groupID:    entry.GroupID,
+		flags:      entry.Flags,
+		attempt:    entry.Attempt,
+		payload:    slices.Clone(entry.Payload),
+		viaSpill:   viaSpill,
 	})
 }
 
@@ -548,22 +582,22 @@ func (h *pipelineFuzzHarness) execDeleteUpToSeq(ctx context.Context, queueID uin
 	})
 }
 
-func (h *pipelineFuzzHarness) execCancelGroup(ctx context.Context, qID, groupHash, maxCancelSeq, walSeq uint64) {
+func (h *pipelineFuzzHarness) execCancelGroup(ctx context.Context, qID uint64, groupID [16]byte, maxCancelSeq, walSeq uint64) {
 	h.t.Helper()
-	if err := h.store.CancelGroup(ctx, qID, groupHash, maxCancelSeq); err != nil {
-		h.t.Fatalf("seed=%d step=%d CancelGroup(g=%#x seq=%d): %v", h.seed, h.step, groupHash, maxCancelSeq, err)
+	if err := h.store.CancelGroup(ctx, qID, groupID, maxCancelSeq); err != nil {
+		h.t.Fatalf("seed=%d step=%d CancelGroup(g=%x seq=%d): %v", h.seed, h.step, groupID[:4], maxCancelSeq, err)
 	}
 	for _, it := range h.oracle.allLiveSorted() {
-		if it.flags&queue.ItemFlagFinalize == 0 && it.groupIDHash == groupHash && it.enqueueSeq <= maxCancelSeq {
+		if it.flags&queue.ItemFlagFinalize == 0 && it.groupID == groupID && it.enqueueSeq <= maxCancelSeq {
 			h.recordCollision(it.queueID, it.atMS, it.itemKey)
 		}
 	}
-	h.oracle.applyCancelGroup(groupHash, maxCancelSeq)
+	h.oracle.applyCancelGroup(groupID, maxCancelSeq)
 	h.walLog = append(h.walLog, fuzzWALOp{
 		kind:         walOpCancelGroup,
 		walSeq:       walSeq,
 		queueID:      qID,
-		groupIDHash:  groupHash,
+		groupID:      groupID,
 		maxCancelSeq: maxCancelSeq,
 	})
 }
@@ -587,6 +621,116 @@ func (h *pipelineFuzzHarness) execBulkCancel(ctx context.Context, qID, maxCancel
 	})
 }
 
+func (h *pipelineFuzzHarness) pickWindowRange() (int64, int64) {
+	// h.groupIDs = {{}, 0x101 (ts=...257_000), 0x202 (ts=...514_000), 0x303 (ts=...771_000)}
+	switch h.rng.IntN(4) {
+	case 0:
+		return 1_700_000_200_000, 1_700_000_300_000 // matches 0x101 only
+	case 1:
+		return 1_700_000_200_000, 1_700_000_600_000 // matches 0x101, 0x202
+	case 2:
+		return 1_700_000_500_000, 1_700_000_800_000 // matches 0x202, 0x303
+	default:
+		return 1_700_000_900_000, 1_700_001_000_000 // empty window (no group matches)
+	}
+}
+
+func (h *pipelineFuzzHarness) execBulkCancelWindow(ctx context.Context, qID uint64, startMS, endMS int64, maxCancelSeq, walSeq uint64) {
+	h.t.Helper()
+	if err := h.store.BulkCancelWindow(ctx, qID, startMS, endMS, maxCancelSeq); err != nil {
+		h.t.Fatalf("seed=%d step=%d BulkCancelWindow(q=%d [%d,%d] seq=%d): %v", h.seed, h.step, qID, startMS, endMS, maxCancelSeq, err)
+	}
+	rule := WindowedBulkCancel{QueueID: qID, StartMS: startMS, EndMS: endMS, CancelSeq: maxCancelSeq}
+	for _, it := range h.oracle.allLiveSorted() {
+		if it.queueID == qID && rule.Matches(it.groupID, it.enqueueSeq, it.flags) {
+			h.recordCollision(it.queueID, it.atMS, it.itemKey)
+		}
+	}
+	h.oracle.applyBulkCancelWindow(qID, startMS, endMS, maxCancelSeq)
+	h.walLog = append(h.walLog, fuzzWALOp{
+		kind:         walOpBulkCancelWindow,
+		walSeq:       walSeq,
+		queueID:      qID,
+		winStartMS:   startMS,
+		winEndMS:     endMS,
+		maxCancelSeq: maxCancelSeq,
+	})
+}
+
+// opSaturatedWindowedBulkCancel populates >256 items on qID=4 across Pebble +
+// pendingExact + bufferedItems (mix of in-window regular, in-window Finalize,
+// and out-of-window), then issues BulkCancelWindow so both saturated (>256
+// spillover to 0x7C|0x05 + RunMaintenanceGC sweeping) and in-memory pruning
+// are exercised inside every fuzz seed!
+func (h *pipelineFuzzHarness) opSaturatedWindowedBulkCancel(ctx context.Context) {
+	const (
+		qID            uint64 = 4
+		pebbleInWin           = 255
+		pebbleOutWin          = 10
+		pebbleFinalize        = 4
+		inMemInWin            = 4 // 2 pendingExact + 2 bufferedItems
+	)
+	winStart, winEnd := int64(1_700_000_200_000), int64(1_700_000_600_000)
+	baseKey := uint64(50_000) + h.saturatedBurstSeq*1_000
+	h.saturatedBurstSeq++
+
+	h.logf("opSaturatedWindowedBulkCancel q=%d pebble=%d inMem=%d", qID, pebbleInWin+pebbleOutWin+pebbleFinalize, inMemInWin)
+	putBurst := func(idx uint64, gID [16]byte, flags uint16, viaSpill bool) {
+		seq := h.allocSeq()
+		h.payloadVar++
+		payload := makeTaggedPayload(h.seed, qID, seq, h.payloadVar, 512)
+		h.execPut(ctx, SpillEntry{
+			QueueID:    qID,
+			AtMS:       h.baseNowMS + int64(idx%4)*1000,
+			ItemKey:    makeTestItemKey(baseKey + idx),
+			EnqueueSeq: seq,
+			MutSeq:     seq,
+			WALSeq:     seq,
+			Attempt:    1,
+			Flags:      flags,
+			EncodedLen: uint32(len(payload)),
+			GroupID:    gID,
+			Payload:    payload,
+		}, viaSpill)
+	}
+	var idx uint64
+	for range pebbleInWin {
+		idx++
+		putBurst(idx, h.groupIDs[1+(idx%2)], 0, false)
+	}
+	for range pebbleOutWin {
+		idx++
+		putBurst(idx, h.groupIDs[3], 0, false)
+	}
+	for range pebbleFinalize {
+		idx++
+		putBurst(idx, h.groupIDs[1], queue.ItemFlagFinalize, false)
+	}
+	// Flush the >256 rows into Pebble so CommitCheckpointCut hits saturation (>256)!
+	if err := h.store.FlushAndSync(ctx); err != nil {
+		h.t.Fatalf("seed=%d step=%d saturated FlushAndSync: %v", h.seed, h.step, err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		h.t.Fatalf("seed=%d step=%d saturated FlushPendingSST: %v", h.seed, h.step, err)
+	}
+	// Add 2 in-window rows to pendingExact and 2 to bufferedItems!
+	for range inMemInWin / 2 {
+		idx++
+		putBurst(idx, h.groupIDs[1], 0, false)
+	}
+	if err := h.store.FlushAndSync(ctx); err != nil {
+		h.t.Fatalf("seed=%d step=%d saturated FlushAndSync(pending): %v", h.seed, h.step, err)
+	}
+	for range inMemInWin / 2 {
+		idx++
+		putBurst(idx, h.groupIDs[2], 0, true)
+	}
+
+	walSeq := h.allocSeq()
+	h.execBulkCancelWindow(ctx, qID, winStart, winEnd, walSeq, walSeq)
+	h.saturatedBurstDone = true
+}
+
 func (h *pipelineFuzzHarness) opPut(ctx context.Context) (preserveBuffered bool) {
 	mode := h.rng.IntN(10)
 	switch {
@@ -601,26 +745,26 @@ func (h *pipelineFuzzHarness) opPut(ctx context.Context) (preserveBuffered bool)
 		}
 		seq := h.allocSeq()
 		h.payloadVar++
-		gHash := h.groupHashes[h.rng.IntN(len(h.groupHashes))]
+		gID := h.groupIDs[h.rng.IntN(len(h.groupIDs))]
 		var flags uint16
 		if h.rng.IntN(4) == 0 {
 			flags = queue.ItemFlagFinalize
 		}
 		payload := makeTaggedPayload(h.seed, ct.queueID, seq, h.payloadVar, h.pickPayloadSize())
 		viaSpill := h.rng.IntN(2) == 0
-		h.logf("opPutCollision q=%d atMS=%d seq=%d g=%#x flags=%#x viaSpill=%v", ct.queueID, ct.atMS, seq, gHash, flags, viaSpill)
+		h.logf("opPutCollision q=%d atMS=%d seq=%d g=%x flags=%#x viaSpill=%v", ct.queueID, ct.atMS, seq, gID[:4], flags, viaSpill)
 		h.execPut(ctx, SpillEntry{
-			QueueID:     ct.queueID,
-			AtMS:        ct.atMS,
-			ItemKey:     ct.itemKey,
-			EnqueueSeq:  seq,
-			MutSeq:      seq,
-			WALSeq:      seq,
-			Attempt:     uint16(h.rng.IntN(5)),
-			Flags:       flags,
-			EncodedLen:  uint32(len(payload)),
-			GroupIDHash: gHash,
-			Payload:     payload,
+			QueueID:    ct.queueID,
+			AtMS:       ct.atMS,
+			ItemKey:    ct.itemKey,
+			EnqueueSeq: seq,
+			MutSeq:     seq,
+			WALSeq:     seq,
+			Attempt:    uint16(h.rng.IntN(5)),
+			Flags:      flags,
+			EncodedLen: uint32(len(payload)),
+			GroupID:    gID,
+			Payload:    payload,
 		}, viaSpill)
 		return viaSpill && h.rng.IntN(2) == 0
 
@@ -642,17 +786,17 @@ func (h *pipelineFuzzHarness) opPut(ctx context.Context) (preserveBuffered bool)
 		h.logf("opPutSameExactKey reschedule=%v q=%d seq=%d oldAtMS=%d newAtMS=%d wal=%d viaSpill=%v",
 			reschedule, cur.queueID, cur.enqueueSeq, cur.atMS, newAtMS, walSeq, viaSpill)
 		h.execPut(ctx, SpillEntry{
-			QueueID:     cur.queueID,
-			AtMS:        newAtMS,
-			ItemKey:     cur.itemKey,
-			EnqueueSeq:  cur.enqueueSeq,
-			MutSeq:      walSeq,
-			WALSeq:      walSeq,
-			Attempt:     cur.attempt + 1,
-			Flags:       cur.flags,
-			EncodedLen:  uint32(len(payload)),
-			GroupIDHash: cur.groupIDHash,
-			Payload:     payload,
+			QueueID:    cur.queueID,
+			AtMS:       newAtMS,
+			ItemKey:    cur.itemKey,
+			EnqueueSeq: cur.enqueueSeq,
+			MutSeq:     walSeq,
+			WALSeq:     walSeq,
+			Attempt:    cur.attempt + 1,
+			Flags:      cur.flags,
+			EncodedLen: uint32(len(payload)),
+			GroupID:    cur.groupID,
+			Payload:    payload,
 		}, viaSpill)
 		return viaSpill && h.rng.IntN(2) == 0
 
@@ -675,7 +819,7 @@ func (h *pipelineFuzzHarness) opPut(ctx context.Context) (preserveBuffered bool)
 			}
 			seq := h.allocSeq()
 			h.payloadVar++
-			gHash := h.groupHashes[h.rng.IntN(len(h.groupHashes))]
+			gID := h.groupIDs[h.rng.IntN(len(h.groupIDs))]
 			var flags uint16
 			if h.rng.IntN(4) == 0 {
 				flags = queue.ItemFlagFinalize
@@ -683,17 +827,17 @@ func (h *pipelineFuzzHarness) opPut(ctx context.Context) (preserveBuffered bool)
 			atMS := h.pickAtMS()
 			payload := makeTaggedPayload(h.seed, qID, seq, h.payloadVar, h.pickPayloadSize())
 			entries = append(entries, SpillEntry{
-				QueueID:     qID,
-				AtMS:        atMS,
-				ItemKey:     ik,
-				EnqueueSeq:  seq,
-				MutSeq:      seq,
-				WALSeq:      seq,
-				Attempt:     uint16(h.rng.IntN(4)),
-				Flags:       flags,
-				EncodedLen:  uint32(len(payload)),
-				GroupIDHash: gHash,
-				Payload:     payload,
+				QueueID:    qID,
+				AtMS:       atMS,
+				ItemKey:    ik,
+				EnqueueSeq: seq,
+				MutSeq:     seq,
+				WALSeq:     seq,
+				Attempt:    uint16(h.rng.IntN(4)),
+				Flags:      flags,
+				EncodedLen: uint32(len(payload)),
+				GroupID:    gID,
+				Payload:    payload,
 			})
 		}
 		h.logf("opSpillBatch count=%d", len(entries))
@@ -702,28 +846,28 @@ func (h *pipelineFuzzHarness) opPut(ctx context.Context) (preserveBuffered bool)
 		}
 		for _, entry := range entries {
 			h.oracle.applyPut(fuzzOracleItem{
-				queueID:     entry.QueueID,
-				atMS:        entry.AtMS,
-				itemKey:     entry.ItemKey,
-				enqueueSeq:  entry.EnqueueSeq,
-				groupIDHash: entry.GroupIDHash,
-				flags:       entry.Flags,
-				attempt:     entry.Attempt,
-				payload:     entry.Payload,
+				queueID:    entry.QueueID,
+				atMS:       entry.AtMS,
+				itemKey:    entry.ItemKey,
+				enqueueSeq: entry.EnqueueSeq,
+				groupID:    entry.GroupID,
+				flags:      entry.Flags,
+				attempt:    entry.Attempt,
+				payload:    entry.Payload,
 			})
 			h.walLog = append(h.walLog, fuzzWALOp{
-				kind:        walOpPut,
-				walSeq:      entry.WALSeq,
-				queueID:     entry.QueueID,
-				atMS:        entry.AtMS,
-				itemKey:     entry.ItemKey,
-				enqueueSeq:  entry.EnqueueSeq,
-				mutSeq:      entry.MutSeq,
-				groupIDHash: entry.GroupIDHash,
-				flags:       entry.Flags,
-				attempt:     entry.Attempt,
-				payload:     slices.Clone(entry.Payload),
-				viaSpill:    true,
+				kind:       walOpPut,
+				walSeq:     entry.WALSeq,
+				queueID:    entry.QueueID,
+				atMS:       entry.AtMS,
+				itemKey:    entry.ItemKey,
+				enqueueSeq: entry.EnqueueSeq,
+				mutSeq:     entry.MutSeq,
+				groupID:    entry.GroupID,
+				flags:      entry.Flags,
+				attempt:    entry.Attempt,
+				payload:    slices.Clone(entry.Payload),
+				viaSpill:   true,
 			})
 		}
 		return true
@@ -738,7 +882,7 @@ func (h *pipelineFuzzHarness) opPut(ctx context.Context) (preserveBuffered bool)
 		}
 		seq := h.allocSeq()
 		h.payloadVar++
-		gHash := h.groupHashes[h.rng.IntN(len(h.groupHashes))]
+		gID := h.groupIDs[h.rng.IntN(len(h.groupIDs))]
 		var flags uint16
 		if h.rng.IntN(4) == 0 {
 			flags = queue.ItemFlagFinalize
@@ -746,19 +890,19 @@ func (h *pipelineFuzzHarness) opPut(ctx context.Context) (preserveBuffered bool)
 		atMS := h.pickAtMS()
 		payload := makeTaggedPayload(h.seed, qID, seq, h.payloadVar, h.pickPayloadSize())
 		viaSpill := h.rng.IntN(2) == 0
-		h.logf("opPut q=%d atMS=%d seq=%d g=%#x flags=%#x len=%d viaSpill=%v", qID, atMS, seq, gHash, flags, len(payload), viaSpill)
+		h.logf("opPut q=%d atMS=%d seq=%d g=%x flags=%#x len=%d viaSpill=%v", qID, atMS, seq, gID[:4], flags, len(payload), viaSpill)
 		h.execPut(ctx, SpillEntry{
-			QueueID:     qID,
-			AtMS:        atMS,
-			ItemKey:     ik,
-			EnqueueSeq:  seq,
-			MutSeq:      seq,
-			WALSeq:      seq,
-			Attempt:     uint16(h.rng.IntN(4)),
-			Flags:       flags,
-			EncodedLen:  uint32(len(payload)),
-			GroupIDHash: gHash,
-			Payload:     payload,
+			QueueID:    qID,
+			AtMS:       atMS,
+			ItemKey:    ik,
+			EnqueueSeq: seq,
+			MutSeq:     seq,
+			WALSeq:     seq,
+			Attempt:    uint16(h.rng.IntN(4)),
+			Flags:      flags,
+			EncodedLen: uint32(len(payload)),
+			GroupID:    gID,
+			Payload:    payload,
 		}, viaSpill)
 		return h.rng.IntN(2) == 0
 	}
@@ -789,14 +933,14 @@ func (h *pipelineFuzzHarness) opDelete(ctx context.Context) {
 			it := all[perm[i]]
 			chosen = append(chosen, it)
 			batch = append(batch, ColdItem{
-				QueueID:     it.queueID,
-				AtMS:        it.atMS,
-				ItemKey:     it.itemKey,
-				EnqueueSeq:  it.enqueueSeq,
-				Attempt:     it.attempt,
-				Flags:       it.flags,
-				EncodedLen:  uint32(len(it.payload)),
-				GroupIDHash: it.groupIDHash,
+				QueueID:    it.queueID,
+				AtMS:       it.atMS,
+				ItemKey:    it.itemKey,
+				EnqueueSeq: it.enqueueSeq,
+				Attempt:    it.attempt,
+				Flags:      it.flags,
+				EncodedLen: uint32(len(it.payload)),
+				GroupID:    it.groupID,
 			})
 		}
 		walSeq := h.allocSeq()
@@ -857,17 +1001,25 @@ func (h *pipelineFuzzHarness) opCancel(ctx context.Context) {
 		return
 	}
 	walSeq := h.allocSeq()
-	if h.rng.IntN(3) != 0 {
+	switch h.rng.IntN(4) {
+	case 0, 1:
 		// CancelGroup on one of the 3 non-zero groups (must preserve ItemFlagFinalize!).
-		gHash := h.groupHashes[1+h.rng.IntN(len(h.groupHashes)-1)]
+		gID := h.groupIDs[1+h.rng.IntN(len(h.groupIDs)-1)]
 		qID := h.queueIDs[h.rng.IntN(len(h.queueIDs))]
-		h.logf("opCancelGroup g=%#x maxSeq=%d", gHash, walSeq)
-		h.execCancelGroup(ctx, qID, gHash, walSeq, walSeq)
-	} else {
+		h.logf("opCancelGroup g=%x maxSeq=%d", gID[:4], walSeq)
+		h.execCancelGroup(ctx, qID, gID, walSeq, walSeq)
+	case 2:
 		// BulkCancel on one of the 4 queues.
 		qID := h.queueIDs[h.rng.IntN(len(h.queueIDs))]
 		h.logf("opBulkCancel q=%d maxSeq=%d", qID, walSeq)
 		h.execBulkCancel(ctx, qID, walSeq, walSeq)
+	default:
+		// Unsaturated BulkCancelWindow on one of the 4 queues (may have items in
+		// bufferedItems, pendingExact, and/or Pebble; preserves ItemFlagFinalize and out-of-window!).
+		qID := h.queueIDs[h.rng.IntN(len(h.queueIDs))]
+		startMS, endMS := h.pickWindowRange()
+		h.logf("opBulkCancelWindow q=%d [%d,%d] maxSeq=%d", qID, startMS, endMS, walSeq)
+		h.execBulkCancelWindow(ctx, qID, startMS, endMS, walSeq, walSeq)
 	}
 }
 
@@ -930,7 +1082,7 @@ func (h *pipelineFuzzHarness) opFlushPendingSSTWithMidBuildFault(ctx context.Con
 		return bytes.Compare(a.ItemKey[:], b.ItemKey[:])
 	})
 
-	faultKind := h.rng.IntN(4)
+	faultKind := h.rng.IntN(5)
 	target := pendSample[h.rng.IntN(len(pendSample))]
 	h.logf("opFlushPendingSST_MidBuildHook faultKind=%d target=(q=%d seq=%d)", faultKind, target.QueueID, target.EnqueueSeq)
 
@@ -948,30 +1100,35 @@ func (h *pipelineFuzzHarness) opFlushPendingSSTWithMidBuildFault(ctx context.Con
 			h.payloadVar++
 			payload := makeTaggedPayload(h.seed, target.QueueID, newSeq, h.payloadVar, h.pickPayloadSize())
 			h.execPut(ctx, SpillEntry{
-				QueueID:     target.QueueID,
-				AtMS:        target.AtMS,
-				ItemKey:     target.ItemKey,
-				EnqueueSeq:  newSeq,
-				MutSeq:      newSeq,
-				WALSeq:      newSeq,
-				Attempt:     target.Attempt + 1,
-				Flags:       target.Flags,
-				EncodedLen:  uint32(len(payload)),
-				GroupIDHash: target.GroupIDHash,
-				Payload:     payload,
+				QueueID:    target.QueueID,
+				AtMS:       target.AtMS,
+				ItemKey:    target.ItemKey,
+				EnqueueSeq: newSeq,
+				MutSeq:     newSeq,
+				WALSeq:     newSeq,
+				Attempt:    target.Attempt + 1,
+				Flags:      target.Flags,
+				EncodedLen: uint32(len(payload)),
+				GroupID:    target.GroupID,
+				Payload:    payload,
 			}, false)
 		case 2:
 			// CancelGroup mid-SST-build covering flushingExact items!
-			gHash := target.GroupIDHash
-			if gHash == 0 {
-				gHash = h.groupHashes[1]
+			gID := target.GroupID
+			if gID == ([16]byte{}) {
+				gID = h.groupIDs[1]
 			}
 			walSeq := h.allocSeq()
-			h.execCancelGroup(ctx, target.QueueID, gHash, walSeq, walSeq)
+			h.execCancelGroup(ctx, target.QueueID, gID, walSeq, walSeq)
 		case 3:
 			// BulkCancel mid-SST-build covering flushingExact items!
 			walSeq := h.allocSeq()
 			h.execBulkCancel(ctx, target.QueueID, walSeq, walSeq)
+		case 4:
+			// BulkCancelWindow mid-SST-build covering flushingExact items!
+			startMS, endMS := h.pickWindowRange()
+			walSeq := h.allocSeq()
+			h.execBulkCancelWindow(ctx, target.QueueID, startMS, endMS, walSeq, walSeq)
 		}
 	}
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
@@ -1286,24 +1443,42 @@ func (h *pipelineFuzzHarness) opScanAndRead(ctx context.Context) {
 		}
 	}
 
-	// Also exercise ScanDueOrderGroup.
-	gHash := h.groupHashes[1+h.rng.IntN(len(h.groupHashes)-1)]
-	gotGrp, err := h.store.ScanDueOrderGroup(ctx, qID, gHash, 64)
+	// Also exercise exact 0x78 GroupItems parity across all queues.
+	gID := h.groupIDs[1+h.rng.IntN(len(h.groupIDs)-1)]
+	gotGrp, err := h.store.GroupItems(ctx, gID)
 	if err != nil {
-		h.t.Fatalf("seed=%d step=%d ScanDueOrderGroup: %v", h.seed, h.step, err)
+		h.t.Fatalf("seed=%d step=%d GroupItems: %v", h.seed, h.step, err)
 	}
 	var wantGrp []fuzzOracleItem
-	for _, it := range h.oracle.liveForQueueSorted(qID, math.MaxInt64) {
-		if it.groupIDHash == 0 || it.groupIDHash == gHash {
+	for _, it := range h.oracle.allLiveSorted() {
+		if it.groupID == gID {
 			wantGrp = append(wantGrp, it)
 		}
 	}
+	slices.SortFunc(gotGrp, func(a, b ColdItem) int {
+		if c := cmp.Compare(a.QueueID, b.QueueID); c != 0 {
+			return c
+		}
+		if c := a.ItemKey.Compare(b.ItemKey); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.EnqueueSeq, b.EnqueueSeq)
+	})
+	slices.SortFunc(wantGrp, func(a, b fuzzOracleItem) int {
+		if c := cmp.Compare(a.queueID, b.queueID); c != 0 {
+			return c
+		}
+		if c := a.itemKey.Compare(b.itemKey); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.enqueueSeq, b.enqueueSeq)
+	})
 	if len(gotGrp) != len(wantGrp) {
-		h.t.Fatalf("seed=%d step=%d ScanDueOrderGroup(q=%d g=%#x): got %d, want %d", h.seed, h.step, qID, gHash, len(gotGrp), len(wantGrp))
+		h.t.Fatalf("seed=%d step=%d GroupItems(g=%x): got %d, want %d", h.seed, h.step, gID[:4], len(gotGrp), len(wantGrp))
 	}
 	for i := range wantGrp {
-		if gotGrp[i].AtMS != wantGrp[i].atMS || gotGrp[i].ItemKey != wantGrp[i].itemKey || gotGrp[i].EnqueueSeq != wantGrp[i].enqueueSeq {
-			h.t.Fatalf("seed=%d step=%d ScanDueOrderGroup[%d] mismatch", h.seed, h.step, i)
+		if gotGrp[i].QueueID != wantGrp[i].queueID || gotGrp[i].AtMS != wantGrp[i].atMS || gotGrp[i].ItemKey != wantGrp[i].itemKey || gotGrp[i].EnqueueSeq != wantGrp[i].enqueueSeq {
+			h.t.Fatalf("seed=%d step=%d GroupItems[%d] mismatch", h.seed, h.step, i)
 		}
 	}
 }
@@ -1341,17 +1516,17 @@ func (h *pipelineFuzzHarness) replayWALOp(ctx context.Context, op fuzzWALOp) {
 	switch op.kind {
 	case walOpPut:
 		entry := SpillEntry{
-			QueueID:     op.queueID,
-			AtMS:        op.atMS,
-			ItemKey:     op.itemKey,
-			EnqueueSeq:  op.enqueueSeq,
-			MutSeq:      op.mutSeq,
-			WALSeq:      op.walSeq,
-			Attempt:     op.attempt,
-			Flags:       op.flags,
-			EncodedLen:  uint32(len(op.payload)),
-			GroupIDHash: op.groupIDHash,
-			Payload:     op.payload,
+			QueueID:    op.queueID,
+			AtMS:       op.atMS,
+			ItemKey:    op.itemKey,
+			EnqueueSeq: op.enqueueSeq,
+			MutSeq:     op.mutSeq,
+			WALSeq:     op.walSeq,
+			Attempt:    op.attempt,
+			Flags:      op.flags,
+			EncodedLen: uint32(len(op.payload)),
+			GroupID:    op.groupID,
+			Payload:    op.payload,
 		}
 		var err error
 		if op.viaSpill {
@@ -1371,12 +1546,16 @@ func (h *pipelineFuzzHarness) replayWALOp(ctx context.Context, op fuzzWALOp) {
 			h.t.Fatalf("seed=%d step=%d WAL replay deleteUpToSeq(wal=%d maxSeq=%d): %v", h.seed, h.step, op.walSeq, op.maxEnqueueSeq, err)
 		}
 	case walOpCancelGroup:
-		if err := h.store.CancelGroup(ctx, op.queueID, op.groupIDHash, op.maxCancelSeq); err != nil {
-			h.t.Fatalf("seed=%d step=%d WAL replay cancelGroup(wal=%d g=%#x): %v", h.seed, h.step, op.walSeq, op.groupIDHash, err)
+		if err := h.store.CancelGroup(ctx, op.queueID, op.groupID, op.maxCancelSeq); err != nil {
+			h.t.Fatalf("seed=%d step=%d WAL replay cancelGroup(wal=%d g=%x): %v", h.seed, h.step, op.walSeq, op.groupID[:4], err)
 		}
 	case walOpBulkCancel:
 		if err := h.store.BulkCancel(ctx, op.queueID, op.maxCancelSeq); err != nil {
 			h.t.Fatalf("seed=%d step=%d WAL replay bulkCancel(wal=%d q=%d): %v", h.seed, h.step, op.walSeq, op.queueID, err)
+		}
+	case walOpBulkCancelWindow:
+		if err := h.store.BulkCancelWindow(ctx, op.queueID, op.winStartMS, op.winEndMS, op.maxCancelSeq); err != nil {
+			h.t.Fatalf("seed=%d step=%d WAL replay bulkCancelWindow(wal=%d q=%d): %v", h.seed, h.step, op.walSeq, op.queueID, err)
 		}
 	}
 }
@@ -1452,6 +1631,18 @@ func (h *pipelineFuzzHarness) assertRawStorageInvariantsOnly(where string) {
 func assertRawColdstoreBijectionAndAccounting(t *testing.T, s *Store, clog *coldlog.Store, where string) {
 	t.Helper()
 	orders, eligs, exacts := scanRawColdFamilies(t, s)
+	groups := make(map[groupKey]struct{})
+	gLow, gUp := familyBounds(FamilyGroup)
+	if err := s.scanRange(gLow, gUp, func(k, _ []byte) error {
+		gid, qID, ik, seq, err := DecodeGroupItemKey(k)
+		if err != nil {
+			return err
+		}
+		groups[groupKey{groupID: gid, queueID: qID, itemKey: ik, enqueueSeq: seq}] = struct{}{}
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: scan FamilyGroup: %v", where, err)
+	}
 
 	// Collect present coldlog segment IDs.
 	presentSegs := make(map[uint64]coldlog.SegmentInfo)
@@ -1470,9 +1661,29 @@ func assertRawColdstoreBijectionAndAccounting(t *testing.T, s *Store, clog *cold
 				where, okKey.queueID, okKey.atMS, ov.EnqueueSeq)
 		}
 		if ev.AtMS != okKey.atMS || ev.Attempt != ov.Attempt || ev.Flags != ov.Flags ||
-			ev.EncodedLen != ov.EncodedLen || ev.GroupIDHash != ov.GroupIDHash || ev.Ref != ov.Ref {
+			ev.EncodedLen != ov.EncodedLen || ev.GroupID != ov.GroupID || ev.Ref != ov.Ref {
 			t.Fatalf("%s: 0x79 vs 0x7B value mismatch for (q=%d seq=%d): 0x79=%+v 0x7B=%+v",
 				where, okKey.queueID, ov.EnqueueSeq, ov, ev)
+		}
+	}
+
+	// 1b. Strict 0x78 <-> 0x7B bijection across all grouped rows!
+	for ek, ev := range exacts {
+		if ev.GroupID == ([16]byte{}) {
+			continue
+		}
+		gk := groupKey{groupID: ev.GroupID, queueID: ek.queueID, itemKey: ek.itemKey, enqueueSeq: ek.enqueueSeq}
+		if _, ok := groups[gk]; !ok {
+			t.Fatalf("%s: missing 0x78 group row for 0x7B exact row (gid=%x q=%d seq=%d)",
+				where, ev.GroupID[:4], ek.queueID, ek.enqueueSeq)
+		}
+	}
+	for gk := range groups {
+		ek := exactKey{queueID: gk.queueID, itemKey: gk.itemKey, enqueueSeq: gk.enqueueSeq}
+		ev, ok := exacts[ek]
+		if !ok || ev.GroupID != gk.groupID {
+			t.Fatalf("%s: orphan 0x78 group row (gid=%x q=%d seq=%d) missing matching 0x7B (ok=%v evGid=%x)",
+				where, gk.groupID[:4], gk.queueID, gk.enqueueSeq, ok, ev.GroupID[:4])
 		}
 	}
 
@@ -1497,7 +1708,6 @@ func assertRawColdstoreBijectionAndAccounting(t *testing.T, s *Store, clog *cold
 	wantSegs := make(map[uint64]segTotals)
 	wantBacklog := make(map[uint64]int64)
 	wantDBQueue := make(map[uint64]int64)
-	wantDBGroup := make(map[uint64]int64)
 
 	addCopy := func(qID, segID uint64, encLen uint32) {
 		wantBacklog[qID] += int64(encLen)
@@ -1515,7 +1725,7 @@ func assertRawColdstoreBijectionAndAccounting(t *testing.T, s *Store, clog *cold
 	for ek, ev := range exacts {
 		okKey := orderKey{queueID: ek.queueID, atMS: ev.AtMS, itemKey: ek.itemKey}
 		ov, hasOrder := orders[okKey]
-		canceledInDB := s.isCanceledMetaLocked(ek.queueID, ev.GroupIDHash, ek.enqueueSeq, ev.Flags)
+		canceledInDB := s.isCanceledMetaLocked(ek.queueID, ev.GroupID, ek.enqueueSeq, ev.Flags)
 		if !hasOrder {
 			if !canceledInDB {
 				t.Fatalf("%s: orphaned non-canceled 0x7B exact row (q=%d seq=%d atMS=%d) missing 0x79 order row",
@@ -1536,9 +1746,6 @@ func assertRawColdstoreBijectionAndAccounting(t *testing.T, s *Store, clog *cold
 		addCopy(ek.queueID, ev.Ref.SegmentID, ev.EncodedLen)
 		if ek.queueID != 0 {
 			wantDBQueue[ek.queueID]++
-		}
-		if ev.GroupIDHash != 0 && ev.Flags&queue.ItemFlagFinalize == 0 {
-			wantDBGroup[ev.GroupIDHash]++
 		}
 	}
 
@@ -1610,12 +1817,9 @@ func assertRawColdstoreBijectionAndAccounting(t *testing.T, s *Store, clog *cold
 		}
 	}
 
-	// 5. Exact dbQueueCount, dbGroupCount, and queueBacklogBytes parity!
+	// 5. Exact dbQueueCount and queueBacklogBytes parity!
 	if !mapsEqualInt64(s.dbQueueCount, wantDBQueue) {
 		t.Fatalf("%s: dbQueueCount=%v, want %v", where, s.dbQueueCount, wantDBQueue)
-	}
-	if !mapsEqualInt64(s.dbGroupCount, wantDBGroup) {
-		t.Fatalf("%s: dbGroupCount=%v, want %v", where, s.dbGroupCount, wantDBGroup)
 	}
 	if !mapsEqualInt64(s.queueBacklogBytes, wantBacklog) {
 		t.Fatalf("%s: queueBacklogBytes=%v, want %v", where, s.queueBacklogBytes, wantBacklog)
@@ -1731,7 +1935,7 @@ func (h *pipelineFuzzHarness) assertColdstorePipelineInvariants(ctx context.Cont
 				h.t.Fatalf("%s: LookupExactItemUnfiltered missing live item (q=%d seq=%d): ok=%v err=%v",
 					tag, it.queueID, it.enqueueSeq, ok, lerr)
 			}
-			if got.AtMS != it.atMS || got.GroupIDHash != it.groupIDHash || got.Flags != it.flags {
+			if got.AtMS != it.atMS || got.GroupID != it.groupID || got.Flags != it.flags {
 				h.t.Fatalf("%s: LookupExactItemUnfiltered mismatch for (q=%d seq=%d): got=%+v want=%+v",
 					tag, it.queueID, it.enqueueSeq, got, it)
 			}
@@ -1755,7 +1959,7 @@ func (h *pipelineFuzzHarness) assertColdstorePipelineInvariants(ctx context.Cont
 		if len(got) != len(want) {
 			var wantSummary []string
 			for _, w := range want {
-				wantSummary = append(wantSummary, fmt.Sprintf("{q=%d at=%d seq=%d g=%#x flags=%#x len=%d}", w.queueID, w.atMS, w.enqueueSeq, w.groupIDHash, w.flags, len(w.payload)))
+				wantSummary = append(wantSummary, fmt.Sprintf("{q=%d at=%d seq=%d g=%x flags=%#x len=%d}", w.queueID, w.atMS, w.enqueueSeq, w.groupID[:4], w.flags, len(w.payload)))
 			}
 			h.t.Fatalf("%s: ScanDueOrder(q=%d) len=%d, want %d\ngot=%+v\nwant=%v",
 				tag, qID, len(got), len(want), got, wantSummary)
@@ -1763,7 +1967,7 @@ func (h *pipelineFuzzHarness) assertColdstorePipelineInvariants(ctx context.Cont
 		for i := range want {
 			g, w := got[i], want[i]
 			if g.QueueID != w.queueID || g.AtMS != w.atMS || g.ItemKey != w.itemKey ||
-				g.EnqueueSeq != w.enqueueSeq || g.GroupIDHash != w.groupIDHash ||
+				g.EnqueueSeq != w.enqueueSeq || g.GroupID != w.groupID ||
 				g.Flags != w.flags || g.Attempt != w.attempt || g.EncodedLen != uint32(len(w.payload)) {
 				h.t.Fatalf("%s: ScanDueOrder(q=%d)[%d] mismatch:\ngot =%+v\nwant=%+v", tag, qID, i, g, w)
 			}
@@ -1878,7 +2082,7 @@ func (h *pipelineFuzzHarness) assertExactEligibilityParity(tag string, gotElig m
 	// 1. In-memory live items deduplicated by orderKey.
 	memByOrder := make(map[orderKey]*ColdItem)
 	addMem := func(it *ColdItem, layer int) {
-		if h.store.isEffectiveCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
+		if h.store.isEffectiveCanceledMetaLocked(it.QueueID, it.GroupID, it.EnqueueSeq, it.Flags) {
 			return
 		}
 		ek := exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq}
@@ -1969,14 +2173,14 @@ func (h *pipelineFuzzHarness) drainAndAssertBaseline(ctx context.Context) {
 			batch := make([]ColdItem, chunkN)
 			for i, it := range chunk {
 				batch[i] = ColdItem{
-					QueueID:     it.queueID,
-					AtMS:        it.atMS,
-					ItemKey:     it.itemKey,
-					EnqueueSeq:  it.enqueueSeq,
-					Attempt:     it.attempt,
-					Flags:       it.flags,
-					EncodedLen:  uint32(len(it.payload)),
-					GroupIDHash: it.groupIDHash,
+					QueueID:    it.queueID,
+					AtMS:       it.atMS,
+					ItemKey:    it.itemKey,
+					EnqueueSeq: it.enqueueSeq,
+					Attempt:    it.attempt,
+					Flags:      it.flags,
+					EncodedLen: uint32(len(it.payload)),
+					GroupID:    it.groupID,
 				}
 			}
 			walSeq := h.allocSeq()
@@ -2085,11 +2289,19 @@ func assertPostDrainBaseline(t *testing.T, ctx context.Context, s *Store, clog *
 	t.Helper()
 
 	orders, eligs, exacts := scanRawColdFamilies(t, s)
-	if len(orders) != 0 || len(eligs) != 0 || len(exacts) != 0 {
-		t.Fatalf("%s: raw Pebble data families not empty: 0x79=%d 0x7A=%d 0x7B=%d", tag, len(orders), len(eligs), len(exacts))
+	groupN := 0
+	gLow, gUp := familyBounds(FamilyGroup)
+	if err := s.scanRange(gLow, gUp, func(_, _ []byte) error {
+		groupN++
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: scan 0x78: %v", tag, err)
+	}
+	if groupN != 0 || len(orders) != 0 || len(eligs) != 0 || len(exacts) != 0 {
+		t.Fatalf("%s: raw Pebble data families not empty: 0x78=%d 0x79=%d 0x7A=%d 0x7B=%d", tag, groupN, len(orders), len(eligs), len(exacts))
 	}
 
-	// Verify 0 raw 0x7C|0x01 manifests, 0x7C|0x02 group cancels, and 0x7C|0x03 bulk cancels!
+	// Verify 0 raw 0x7C|0x01 manifests, 0x7C|0x02 group cancels, 0x7C|0x03 bulk cancels, and 0x7C|0x05 windowed bulk cancels!
 	for _, sub := range []struct {
 		name string
 		code byte
@@ -2097,6 +2309,7 @@ func assertPostDrainBaseline(t *testing.T, ctx context.Context, s *Store, clog *
 		{"SegmentManifest", MetaSubtypeSegmentManifest},
 		{"GroupCancel", MetaSubtypeGroupCancel},
 		{"BulkCancel", MetaSubtypeBulkCancel},
+		{"WindowedBulkCancel", MetaSubtypeWindowedBulkCancel},
 	} {
 		cnt := 0
 		low, up := metaSubtypeBounds(sub.code)
@@ -2148,22 +2361,23 @@ func assertPostDrainBaseline(t *testing.T, ctx context.Context, s *Store, clog *
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
 	if len(s.manifests) != 0 || len(s.dirtyManifests) != 0 ||
-		len(s.pendingExact) != 0 || len(s.pendingByQueue) != 0 || len(s.pendingByGroup) != 0 ||
+		len(s.pendingExact) != 0 || len(s.pendingByQueue) != 0 || len(s.pendingByGroup) != 0 || len(s.pendingByItem) != 0 ||
 		len(s.pendingCountByQueue) != 0 || len(s.pendingSegCounts) != 0 ||
-		len(s.bufferedItems) != 0 || len(s.bufferedByQueue) != 0 || len(s.bufferedByGroup) != 0 ||
+		len(s.bufferedItems) != 0 || len(s.bufferedByQueue) != 0 || len(s.bufferedByGroup) != 0 || len(s.bufferedByItem) != 0 ||
 		len(s.bufferedCountByItem) != 0 || len(s.bufferedCountByQueue) != 0 || len(s.bufferedOrderDups) != 0 ||
-		len(s.flushingExact) != 0 || len(s.flushingByQueue) != 0 || len(s.flushingByGroup) != 0 ||
+		len(s.flushingExact) != 0 || len(s.flushingByQueue) != 0 || len(s.flushingByGroup) != 0 || len(s.flushingByItem) != 0 ||
 		len(s.flushingCountByQueue) != 0 || len(s.flushingSegCounts) != 0 ||
-		len(s.queueBacklogBytes) != 0 || len(s.dbQueueCount) != 0 || len(s.dbGroupCount) != 0 ||
-		len(s.groupCancels) != 0 || len(s.bulkCancels) != 0 ||
+		len(s.queueBacklogBytes) != 0 || len(s.dbQueueCount) != 0 ||
+		len(s.groupCancels) != 0 || len(s.bulkCancels) != 0 || len(s.windowedBulkCancels) != 0 ||
+		len(s.sweptWindowedBulkSeq) != 0 || len(s.windowedBulkCursor) != 0 ||
 		len(s.relocRemap) != 0 || s.relocRemapEntries != 0 ||
 		len(s.scanHeadFloor) != 0 || len(s.pendingDeferredRecycles) != 0 ||
 		len(s.segGroupFilter) != 0 || len(s.segQueueFilter) != 0 ||
 		len(s.inFlightDeleted) != 0 || len(s.inFlightReputGen) != 0 || len(s.inFlightIngestedGen) != 0 {
-		t.Fatalf("%s: leaked internal maps after drain: manifests=%d dirty=%d pend=%d buf=%d flush=%d backlog=%d dbQ=%d dbG=%d gC=%d bC=%d remap=%d floor=%d defRec=%d",
+		t.Fatalf("%s: leaked internal maps after drain: manifests=%d dirty=%d pend=%d buf=%d flush=%d backlog=%d dbQ=%d gC=%d bC=%d wbC=%d remap=%d floor=%d defRec=%d",
 			tag, len(s.manifests), len(s.dirtyManifests), len(s.pendingExact), len(s.bufferedItems),
-			len(s.flushingExact), len(s.queueBacklogBytes), len(s.dbQueueCount), len(s.dbGroupCount),
-			len(s.groupCancels), len(s.bulkCancels), len(s.relocRemap), len(s.scanHeadFloor),
+			len(s.flushingExact), len(s.queueBacklogBytes), len(s.dbQueueCount),
+			len(s.groupCancels), len(s.bulkCancels), len(s.windowedBulkCancels), len(s.relocRemap), len(s.scanHeadFloor),
 			len(s.pendingDeferredRecycles))
 	}
 }
@@ -2205,6 +2419,14 @@ func TestColdstore4TierPipelineCrashFuzzer(t *testing.T) {
 				roll := h.rng.IntN(100)
 				fullReadCheck := true
 
+				if !h.saturatedBurstDone && step == numSteps/3 {
+					h.opSaturatedWindowedBulkCancel(ctx)
+					// Preserve the 2 bufferedItems across the step boundary into the next op/cut!
+					fullReadCheck = false
+					h.assertColdstorePipelineInvariants(ctx, "post-saturated-winbulk", fullReadCheck)
+					continue
+				}
+
 				switch {
 				case roll < 34:
 					if h.opPut(ctx) {
@@ -2243,13 +2465,13 @@ func TestColdstore4TierPipelineCrashFuzzer(t *testing.T) {
 // =============================================================================
 
 type raceLiveEntry struct {
-	queueID     uint64
-	atMS        int64
-	itemKey     queue.ItemKey
-	enqueueSeq  uint64
-	groupIDHash uint64
-	flags       uint16
-	payload     []byte
+	queueID    uint64
+	atMS       int64
+	itemKey    queue.ItemKey
+	enqueueSeq uint64
+	groupID    [16]byte
+	flags      uint16
+	payload    []byte
 }
 
 func TestColdstore4TierConcurrentPipelineRace(t *testing.T) {
@@ -2286,11 +2508,11 @@ func runConcurrent4TierPipelineRace(t *testing.T, singleCut bool) {
 	defer h.close()
 
 	const (
-		pinnedQueueID     uint64 = 1
-		cancelableGroup   uint64 = 0xAA01
-		uncancelableGroup uint64 = 0xBB02
-		numPinnedItems           = 16
+		pinnedQueueID  uint64 = 1
+		numPinnedItems        = 16
 	)
+	cancelableGroup := makeTestGroupID(0xAA01)
+	uncancelableGroup := makeTestGroupID(0xBB02)
 	baseNowMS := h.clk.NowMS()
 
 	var (
@@ -2335,25 +2557,25 @@ func runConcurrent4TierPipelineRace(t *testing.T, singleCut bool) {
 		seq := seqAlloc.Add(1)
 		ik := makeTestItemKey(10_000 + uint64(i))
 		atMS := baseNowMS + int64(i%4)*1000
-		gHash := uncancelableGroup
+		gID := uncancelableGroup
 		var flags uint16
 		if i%2 == 0 {
-			gHash = cancelableGroup
+			gID = cancelableGroup
 			flags = queue.ItemFlagFinalize
 		}
 		payload := makeTaggedPayload(777, pinnedQueueID, seq, 1, 768+i*64)
 		ci, err := h.store.PutDirectCold(ctx, SpillEntry{
-			QueueID:     pinnedQueueID,
-			AtMS:        atMS,
-			ItemKey:     ik,
-			EnqueueSeq:  seq,
-			MutSeq:      seq,
-			WALSeq:      seq,
-			Attempt:     1,
-			Flags:       flags,
-			EncodedLen:  uint32(len(payload)),
-			GroupIDHash: gHash,
-			Payload:     payload,
+			QueueID:    pinnedQueueID,
+			AtMS:       atMS,
+			ItemKey:    ik,
+			EnqueueSeq: seq,
+			MutSeq:     seq,
+			WALSeq:     seq,
+			Attempt:    1,
+			Flags:      flags,
+			EncodedLen: uint32(len(payload)),
+			GroupID:    gID,
+			Payload:    payload,
 		})
 		if err != nil {
 			t.Fatalf("seed pinned[%d]: %v", i, err)
@@ -2361,18 +2583,46 @@ func runConcurrent4TierPipelineRace(t *testing.T, singleCut bool) {
 		bumpPublished(seq)
 		pinned[i] = pinnedRecord{
 			item: raceLiveEntry{
-				queueID:     pinnedQueueID,
-				atMS:        atMS,
-				itemKey:     ik,
-				enqueueSeq:  seq,
-				groupIDHash: gHash,
-				flags:       flags,
-				payload:     payload,
+				queueID:    pinnedQueueID,
+				atMS:       atMS,
+				itemKey:    ik,
+				enqueueSeq: seq,
+				groupID:    gID,
+				flags:      flags,
+				payload:    payload,
 			},
 			origRef: ci.Ref,
 		}
 	}
-	// Flush & seal initial pinned items so they sit on sealed segments eligible for
+	// Seed >256 regular cancelableGroup items on Queue 4 so concurrent BulkCancelWindow
+	// exercises BOTH saturated (>256 spillover to 0x7C|0x05 + sweepWindowedBulkCancels)
+	// and unsaturated (<=256 inline sweep + bufferedItems/pendingExact pruning) queues!
+	const (
+		winCancelStartMS int64 = 1_700_043_000_000
+		winCancelEndMS   int64 = 1_700_044_000_000
+	)
+	for i := range 270 {
+		seq := seqAlloc.Add(1)
+		ik := makeTestItemKey(20_000 + uint64(i))
+		atMS := baseNowMS + int64(i%4)*1000
+		payload := makeTaggedPayload(888, 4, seq, 1, 512)
+		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+			QueueID:    4,
+			AtMS:       atMS,
+			ItemKey:    ik,
+			EnqueueSeq: seq,
+			MutSeq:     seq,
+			WALSeq:     seq,
+			Attempt:    1,
+			EncodedLen: uint32(len(payload)),
+			GroupID:    cancelableGroup,
+			Payload:    payload,
+		}); err != nil {
+			t.Fatalf("seed saturated q4[%d]: %v", i, err)
+		}
+		bumpPublished(seq)
+	}
+	// Flush & seal initial pinned + saturated q4 items so they sit on sealed segments eligible for
 	// concurrent RelocateSegment, and capture their pre-relocation refs!
 	if err := h.store.FlushAndSeal(ctx); err != nil {
 		t.Fatalf("initial FlushAndSeal: %v", err)
@@ -2466,30 +2716,30 @@ func runConcurrent4TierPipelineRace(t *testing.T, singleCut bool) {
 				liveMu.Unlock()
 
 				seq := seqAlloc.Add(1)
-				gHash := uint64(0)
+				var gID [16]byte
 				var flags uint16
 				switch rng.IntN(4) {
 				case 1:
-					gHash = cancelableGroup
+					gID = cancelableGroup
 				case 2:
-					gHash = uncancelableGroup
+					gID = uncancelableGroup
 				case 3:
-					gHash = cancelableGroup
+					gID = cancelableGroup
 					flags = queue.ItemFlagFinalize
 				}
 				payload := makeTaggedPayload(uint64(id+1), qID, seq, 1, 512+rng.IntN(2048))
 				entry := SpillEntry{
-					QueueID:     qID,
-					AtMS:        atMS,
-					ItemKey:     ik,
-					EnqueueSeq:  seq,
-					MutSeq:      seq,
-					WALSeq:      seq,
-					Attempt:     1,
-					Flags:       flags,
-					EncodedLen:  uint32(len(payload)),
-					GroupIDHash: gHash,
-					Payload:     payload,
+					QueueID:    qID,
+					AtMS:       atMS,
+					ItemKey:    ik,
+					EnqueueSeq: seq,
+					MutSeq:     seq,
+					WALSeq:     seq,
+					Attempt:    1,
+					Flags:      flags,
+					EncodedLen: uint32(len(payload)),
+					GroupID:    gID,
+					Payload:    payload,
 				}
 
 				payloadsMu.Lock()
@@ -2510,13 +2760,13 @@ func runConcurrent4TierPipelineRace(t *testing.T, singleCut bool) {
 
 				liveMu.Lock()
 				liveQueue = append(liveQueue, raceLiveEntry{
-					queueID:     qID,
-					atMS:        atMS,
-					itemKey:     ik,
-					enqueueSeq:  seq,
-					groupIDHash: gHash,
-					flags:       flags,
-					payload:     payload,
+					queueID:    qID,
+					atMS:       atMS,
+					itemKey:    ik,
+					enqueueSeq: seq,
+					groupID:    gID,
+					flags:      flags,
+					payload:    payload,
 				})
 				liveMu.Unlock()
 
@@ -2545,9 +2795,19 @@ func runConcurrent4TierPipelineRace(t *testing.T, singleCut bool) {
 				if rng.IntN(25) == 0 {
 					cSeq := maxPublishedSeq.Load()
 					if cSeq > 0 {
-						if err := h.store.CancelGroup(ctx, 2, cancelableGroup, cSeq); err != nil {
-							recordErr(fmt.Errorf("deleter %d CancelGroup: %w", id, err))
-							return
+						if rng.IntN(2) == 0 {
+							if err := h.store.CancelGroup(ctx, 2, cancelableGroup, cSeq); err != nil {
+								recordErr(fmt.Errorf("deleter %d CancelGroup: %w", id, err))
+								return
+							}
+						} else {
+							// Exercise BulkCancelWindow across queues 1..4 (q=1 verifies finalize
+							// & out-of-window pinned survival; q=2,3 unsaturated; q=4 saturated >256).
+							targetQ := uint64(1 + rng.IntN(4))
+							if err := h.store.BulkCancelWindow(ctx, targetQ, winCancelStartMS, winCancelEndMS, cSeq); err != nil {
+								recordErr(fmt.Errorf("deleter %d BulkCancelWindow(q=%d): %w", id, targetQ, err))
+								return
+							}
 						}
 					}
 					continue
@@ -2576,14 +2836,14 @@ func runConcurrent4TierPipelineRace(t *testing.T, singleCut bool) {
 					batch := make([]ColdItem, len(chosen))
 					for i, it := range chosen {
 						batch[i] = ColdItem{
-							QueueID:     it.queueID,
-							AtMS:        it.atMS,
-							ItemKey:     it.itemKey,
-							EnqueueSeq:  it.enqueueSeq,
-							Attempt:     1,
-							Flags:       it.flags,
-							EncodedLen:  uint32(len(it.payload)),
-							GroupIDHash: it.groupIDHash,
+							QueueID:    it.queueID,
+							AtMS:       it.atMS,
+							ItemKey:    it.itemKey,
+							EnqueueSeq: it.enqueueSeq,
+							Attempt:    1,
+							Flags:      it.flags,
+							EncodedLen: uint32(len(it.payload)),
+							GroupID:    it.groupID,
 						}
 					}
 					ok, err := h.store.TryDeleteIndexedBatch(ctx, batch, walSeq, nil)

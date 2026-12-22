@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
 
 const (
@@ -154,6 +155,14 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 			return stats, err
 		}
 		stats.SealedByAge = sealed
+	}
+
+	// Step 1b (C6): Sweep committed time-window BulkCancel rows (0x7C|0x05)
+	// directly from the 0x79 index using each row's exact 16-byte GroupID ULID
+	// timestamp with ZERO coldlog payload reads, freeing dead segments before
+	// Step 2 zero-live recycle. Strictly budget-bounded per tick and O(1) when idle.
+	if err := s.sweepWindowedBulkCancels(ctx); err != nil {
+		return stats, err
 	}
 
 	// Step 2: Recycle sealed segments with LiveCount == 0 and no pending/flushing/relocation refs,
@@ -987,7 +996,7 @@ func (s *Store) collectSegmentReferences(ek exactKey, segID uint64, refs map[col
 	s.metaMu.Unlock()
 
 	var kBuf [ExactItemKeyLen]byte
-	raw, ok, err := s.index.Get(EncodeExactItemKey(&kBuf, ek.queueID, ek.itemKey, ek.enqueueSeq))
+	raw, ok, err := s.index.Get(EncodeExactItemKey(&kBuf, ek.itemKey, ek.enqueueSeq))
 	if err != nil || !ok {
 		return err
 	}
@@ -995,18 +1004,220 @@ func (s *Store) collectSegmentReferences(ek exactKey, segID uint64, refs map[col
 	if err != nil {
 		return err
 	}
-	if ev.Ref.SegmentID == segID {
+	if ev.QueueID == ek.queueID && ev.Ref.SegmentID == segID {
 		refs[ev.Ref] = ColdItem{
-			QueueID:     ek.queueID,
-			AtMS:        ev.AtMS,
-			ItemKey:     ek.itemKey,
-			EnqueueSeq:  ek.enqueueSeq,
-			Attempt:     ev.Attempt,
-			Flags:       ev.Flags,
-			EncodedLen:  ev.EncodedLen,
-			GroupIDHash: ev.GroupIDHash,
-			Ref:         ev.Ref,
+			QueueID:    ek.queueID,
+			AtMS:       ev.AtMS,
+			ItemKey:    ek.itemKey,
+			EnqueueSeq: ek.enqueueSeq,
+			Attempt:    ev.Attempt,
+			Flags:      ev.Flags,
+			EncodedLen: ev.EncodedLen,
+			GroupID:    ev.GroupID,
+			Ref:        ev.Ref,
 		}
+	}
+	return nil
+}
+
+const (
+	maxWindowedBulkSweepPerTick = 4096
+	maxWindowedBulkScanPerTick  = 32768
+)
+
+// sweepWindowedBulkCancels sweeps Pebble rows covered by committed 0x7C|0x05
+// time-window BulkCancel rules using only the 0x79 OrderValue's 16-byte GroupID
+// (48-bit ULID timestamp) with ZERO coldlog payload reads (C6).
+// Each GC tick is bounded by both swept rows (maxWindowedBulkSweepPerTick) and
+// scanned rows (maxWindowedBulkScanPerTick) using a per-queue resume cursor
+// invalidated by windowedBulkGen. Idle ticks do O(1) work.
+func (s *Store) sweepWindowedBulkCancels(ctx context.Context) error {
+	if s.windowedBulkCancelCount.Load() == 0 {
+		return nil
+	}
+	type sweepPlan struct {
+		queueID   uint64
+		maxSeq    uint64
+		gen       uint64
+		rules     []WindowedBulkCancel
+		cutLimit  uint64
+		singleCut bool
+		cursor    scanOrderFloor
+		hasCursor bool
+	}
+	var (
+		plans         []sweepPlan
+		scanBudget    int
+		afterPlanHook func()
+	)
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return ErrClosed
+	}
+	gen := s.windowedBulkGen
+	scanBudget = s.testWindowedBulkScanBudget
+	afterPlanHook = s.afterWinBulkPlanHook
+	for qID, rules := range s.windowedBulkCancels {
+		if len(rules) == 0 {
+			continue
+		}
+		var maxSeq uint64
+		for _, r := range rules {
+			if r.CancelSeq > maxSeq {
+				maxSeq = r.CancelSeq
+			}
+		}
+		if s.sweptWindowedBulkSeq[qID] >= maxSeq {
+			continue
+		}
+		cur, hasCur := s.windowedBulkCursor[qID]
+		plans = append(plans, sweepPlan{
+			queueID:   qID,
+			maxSeq:    maxSeq,
+			gen:       gen,
+			rules:     slices.Clone(rules),
+			cutLimit:  s.appliedCutSeq,
+			singleCut: s.singleCutEnabled,
+			cursor:    cur,
+			hasCursor: hasCur,
+		})
+	}
+	s.metaMu.Unlock()
+	if len(plans) == 0 {
+		return nil
+	}
+	if afterPlanHook != nil {
+		afterPlanHook()
+	}
+	if scanBudget <= 0 {
+		scanBudget = maxWindowedBulkScanPerTick
+	}
+	slices.SortFunc(plans, func(a, b sweepPlan) int {
+		if a.queueID < b.queueID {
+			return -1
+		}
+		if a.queueID > b.queueID {
+			return 1
+		}
+		return 0
+	})
+
+	type delTarget struct {
+		queueID    uint64
+		atMS       int64
+		itemKey    queue.ItemKey
+		enqueueSeq uint64
+	}
+	remainingSweepBudget := maxWindowedBulkSweepPerTick
+	remainingScanBudget := scanBudget
+	for _, pl := range plans {
+		if remainingSweepBudget <= 0 || remainingScanBudget <= 0 {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var (
+			lowBuf   [OrderKeyLen]byte
+			upBuf    [17]byte
+			floorPtr *scanOrderFloor
+		)
+		if pl.hasCursor {
+			c := pl.cursor
+			floorPtr = &c
+		}
+		low, up := orderQueueBoundsInto(&lowBuf, &upBuf, pl.queueID, math.MaxInt64, floorPtr)
+		it, err := s.index.NewIter(low, up)
+		if err != nil {
+			return err
+		}
+		var (
+			targets    []delTarget
+			scanned    int
+			hitBudget  bool
+			lastAtMS   int64
+			lastIK     queue.ItemKey
+			hasLastKey bool
+		)
+		for ok := it.First(); ok; ok = it.Next() {
+			if err := ctx.Err(); err != nil {
+				_ = it.Close()
+				return err
+			}
+			qID, atMS, ik, derr := DecodeOrderKey(it.LogicalKey())
+			if derr != nil {
+				_ = it.Close()
+				return derr
+			}
+			ov, verr := DecodeOrderVal(it.Value())
+			if verr != nil {
+				_ = it.Close()
+				return verr
+			}
+			scanned++
+			lastAtMS = atMS
+			lastIK = ik
+			hasLastKey = true
+
+			if !(pl.singleCut && ov.EnqueueSeq > pl.cutLimit) {
+				matched := false
+				for _, r := range pl.rules {
+					if r.Matches(ov.GroupID, ov.EnqueueSeq, ov.Flags) {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					targets = append(targets, delTarget{
+						queueID:    qID,
+						atMS:       atMS,
+						itemKey:    ik,
+						enqueueSeq: ov.EnqueueSeq,
+					})
+				}
+			}
+			if len(targets) >= remainingSweepBudget || scanned >= remainingScanBudget {
+				hitBudget = true
+				break
+			}
+		}
+		ierr := it.Error()
+		cerr := it.Close()
+		if ierr != nil {
+			return ierr
+		}
+		if cerr != nil {
+			return cerr
+		}
+
+		for _, t := range targets {
+			if err := s.deleteItemDirectWithWALSeq(ctx, t.queueID, t.atMS, t.itemKey, t.enqueueSeq, 0); err != nil {
+				return err
+			}
+		}
+		remainingSweepBudget -= len(targets)
+		remainingScanBudget -= scanned
+
+		s.metaMu.Lock()
+		if !s.closed && s.windowedBulkGen == pl.gen && len(s.windowedBulkCancels[pl.queueID]) > 0 {
+			if hitBudget && hasLastKey {
+				if nextCursor, ok := nextOrderFloor(lastAtMS, lastIK); ok {
+					s.windowedBulkCursor[pl.queueID] = nextCursor
+				} else {
+					delete(s.windowedBulkCursor, pl.queueID)
+					if pl.maxSeq > s.sweptWindowedBulkSeq[pl.queueID] {
+						s.sweptWindowedBulkSeq[pl.queueID] = pl.maxSeq
+					}
+				}
+			} else {
+				delete(s.windowedBulkCursor, pl.queueID)
+				if pl.maxSeq > s.sweptWindowedBulkSeq[pl.queueID] {
+					s.sweptWindowedBulkSeq[pl.queueID] = pl.maxSeq
+				}
+			}
+		}
+		s.metaMu.Unlock()
 	}
 	return nil
 }
@@ -1022,31 +1233,46 @@ type activeCancel struct {
 }
 
 func (s *Store) collectActiveGroupCancelsMetaLocked() []activeCancel {
-	if len(s.groupCancels) == 0 || len(s.dbGroupCount) == 0 {
+	if len(s.groupCancels) == 0 {
 		return nil
 	}
-	var out []activeCancel
-	if len(s.groupCancels) <= len(s.dbGroupCount) {
-		for gHash, seq := range s.groupCancels {
-			if s.dbGroupCount[gHash] > 0 {
-				out = append(out, activeCancel{id: gHash, cancelSeq: seq})
-			}
-		}
-	} else {
-		for gHash, cnt := range s.dbGroupCount {
-			if cnt > 0 {
-				if seq, ok := s.groupCancels[gHash]; ok {
-					out = append(out, activeCancel{id: gHash, cancelSeq: seq})
-				}
-			}
-		}
+	out := make([]activeCancel, 0, len(s.groupCancels))
+	for gHash, seq := range s.groupCancels {
+		out = append(out, activeCancel{id: gHash, cancelSeq: seq})
 	}
 	return out
 }
 
 func (s *Store) collectActiveBulkCancelsMetaLocked() []activeCancel {
-	if len(s.bulkCancels) == 0 || len(s.dbQueueCount) == 0 {
+	if (len(s.bulkCancels) == 0 && len(s.windowedBulkCancels) == 0) || len(s.dbQueueCount) == 0 {
 		return nil
+	}
+	var maxByQ map[uint64]uint64
+	if len(s.windowedBulkCancels) > 0 {
+		maxByQ = make(map[uint64]uint64, len(s.bulkCancels)+len(s.windowedBulkCancels))
+		for qID, seq := range s.bulkCancels {
+			if s.dbQueueCount[qID] > 0 {
+				maxByQ[qID] = seq
+			}
+		}
+		for qID, rules := range s.windowedBulkCancels {
+			if s.dbQueueCount[qID] <= 0 {
+				continue
+			}
+			for _, r := range rules {
+				if r.CancelSeq > maxByQ[qID] {
+					maxByQ[qID] = r.CancelSeq
+				}
+			}
+		}
+		if len(maxByQ) == 0 {
+			return nil
+		}
+		out := make([]activeCancel, 0, len(maxByQ))
+		for qID, seq := range maxByQ {
+			out = append(out, activeCancel{id: qID, cancelSeq: seq})
+		}
+		return out
 	}
 	var out []activeCancel
 	if len(s.bulkCancels) <= len(s.dbQueueCount) {
@@ -1100,7 +1326,7 @@ func (s *Store) segmentCancelCoveredMetaLocked(segID uint64, m SegmentManifest, 
 func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prunedGroups int, prunedBulks int, needsFlush bool, err error) {
 	s.metaMu.Lock()
 	hasGroups := len(s.groupCancels) > 0
-	hasBulks := len(s.bulkCancels) > 0
+	hasBulks := len(s.bulkCancels) > 0 || len(s.windowedBulkCancels) > 0
 	s.metaMu.Unlock()
 	if !hasGroups && !hasBulks {
 		return 0, 0, false, nil
@@ -1142,12 +1368,14 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 		inDB bool
 	}
 	var (
-		verifiedGroups []cancelCand
-		verifiedBulks  []cancelCand
+		verifiedGroups   []cancelCand
+		verifiedBulks    []cancelCand
+		verifiedWinBulks []cancelCand
 	)
 	if err := s.applyIndex(func(w IndexWriter) error {
 		verifiedGroups = nil
 		verifiedBulks = nil
+		verifiedWinBulks = nil
 		// Re-check under applyMu that no concurrent 0x7B Pebble delete raced
 		// ahead of flushedApplySeq since the pre-check/flush above.
 		if s.flushedApplySeq.Load() < s.lastExactDeleteApplySeq.Load() {
@@ -1177,7 +1405,7 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 		}
 
 		s.metaMu.Lock()
-		if s.closed || s.cutCommitActive || (len(s.groupCancels) == 0 && len(s.bulkCancels) == 0) {
+		if s.closed || s.cutCommitActive || (len(s.groupCancels) == 0 && len(s.bulkCancels) == 0 && len(s.windowedBulkCancels) == 0) {
 			s.metaMu.Unlock()
 			return nil
 		}
@@ -1197,7 +1425,6 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 		}
 		if !hasLiveData && !hasExactInDB && len(s.indexedAcks) == 0 {
 			// Store is completely empty in both coldlog and Pebble; clear any residual counts.
-			clear(s.dbGroupCount)
 			clear(s.dbQueueCount)
 		}
 
@@ -1209,24 +1436,26 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 			if enforceCutoff && cancelSeq > cutoffSeq {
 				continue
 			}
-			inMemCount := len(s.bufferedByGroup[gHash]) + len(s.pendingByGroup[gHash]) + len(s.flushingByGroup[gHash])
-			if s.singleCutEnabled {
-				if s.activeCut != nil {
-					inMemCount += len(s.activeCut.rewriteByGroup[gHash])
-				}
-				if s.inFlightCut != nil {
-					inMemCount += len(s.inFlightCut.rewriteByGroup[gHash])
-				}
-			}
-			if s.dbGroupCount[gHash] <= 0 && inMemCount == 0 {
+			if !hasLiveData && !hasExactInDB {
 				candGroups = append(candGroups, cancelCand{id: gHash, seq: cancelSeq})
 				continue
 			}
-			// Even if gHash still has newer live items, prune once every item
-			// of gHash in memory and every matching segment has MinEnqueueSeq > cancelSeq.
-			if s.groupMinSeqAboveMetaLocked(gHash, cancelSeq, nonEmptySegs) {
+			if s.legacyGroupMinSeqAboveMetaLocked(gHash, cancelSeq, nonEmptySegs) {
 				candGroups = append(candGroups, cancelCand{id: gHash, seq: cancelSeq})
 			}
+		}
+
+		queueInMemCount := func(qID uint64) int {
+			n := s.bufferedCountByQueue[qID] + s.pendingCountByQueue[qID] + s.flushingCountByQueue[qID]
+			if s.singleCutEnabled {
+				if s.activeCut != nil {
+					n += s.activeCut.rewriteCountByQ[qID]
+				}
+				if s.inFlightCut != nil {
+					n += s.inFlightCut.rewriteCountByQ[qID]
+				}
+			}
+			return n
 		}
 
 		var candBulks []cancelCand
@@ -1234,16 +1463,7 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 			if enforceCutoff && cancelSeq > cutoffSeq {
 				continue
 			}
-			inMemCount := s.bufferedCountByQueue[qID] + s.pendingCountByQueue[qID] + s.flushingCountByQueue[qID]
-			if s.singleCutEnabled {
-				if s.activeCut != nil {
-					inMemCount += s.activeCut.rewriteCountByQ[qID]
-				}
-				if s.inFlightCut != nil {
-					inMemCount += s.inFlightCut.rewriteCountByQ[qID]
-				}
-			}
-			if s.dbQueueCount[qID] <= 0 && inMemCount == 0 {
+			if s.dbQueueCount[qID] <= 0 && queueInMemCount(qID) == 0 {
 				candBulks = append(candBulks, cancelCand{id: qID, seq: cancelSeq})
 				continue
 			}
@@ -1251,9 +1471,23 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 				candBulks = append(candBulks, cancelCand{id: qID, seq: cancelSeq})
 			}
 		}
+
+		var candWinBulks []cancelCand
+		for qID, rules := range s.windowedBulkCancels {
+			inMem := queueInMemCount(qID)
+			dbCnt := s.dbQueueCount[qID]
+			for _, r := range rules {
+				if enforceCutoff && r.CancelSeq > cutoffSeq {
+					continue
+				}
+				if (dbCnt <= 0 && inMem == 0) || s.queueMinSeqAboveMetaLocked(qID, r.CancelSeq, nonEmptySegs) {
+					candWinBulks = append(candWinBulks, cancelCand{id: qID, seq: r.CancelSeq})
+				}
+			}
+		}
 		s.metaMu.Unlock()
 
-		if len(candGroups) == 0 && len(candBulks) == 0 {
+		if len(candGroups) == 0 && len(candBulks) == 0 && len(candWinBulks) == 0 {
 			return nil
 		}
 		slices.SortFunc(candGroups, func(a, b cancelCand) int {
@@ -1274,10 +1508,25 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 			}
 			return 0
 		})
+		slices.SortFunc(candWinBulks, func(a, b cancelCand) int {
+			if a.id != b.id {
+				if a.id < b.id {
+					return -1
+				}
+				return 1
+			}
+			if a.seq < b.seq {
+				return -1
+			}
+			if a.seq > b.seq {
+				return 1
+			}
+			return 0
+		})
 
 		// Verify live Pebble cancelSeq values under applyMu (no metaMu held) so we
 		// never delete a newer cancel marker whose post-commit metaMu update from
-		// CancelGroup/BulkCancel/CommitCheckpointCut has not yet landed.
+		// BulkCancel/BulkCancelWindow/CommitCheckpointCut has not yet landed.
 		var gBuf [GroupCancelKeyLen]byte
 		var anyDBDelete bool
 		for _, cg := range candGroups {
@@ -1311,6 +1560,18 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 			}
 			verifiedBulks = append(verifiedBulks, cb)
 		}
+		var wbBuf [WindowedBulkCancelKeyLen]byte
+		for _, cw := range candWinBulks {
+			_, ok, gerr := s.index.Get(EncodeWindowedBulkCancelKey(&wbBuf, cw.id, cw.seq))
+			if gerr != nil {
+				return gerr
+			}
+			if ok {
+				cw.inDB = true
+				anyDBDelete = true
+			}
+			verifiedWinBulks = append(verifiedWinBulks, cw)
+		}
 		if !anyDBDelete {
 			return nil
 		}
@@ -1320,6 +1581,7 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 			s.metaMu.Unlock()
 			verifiedGroups = nil
 			verifiedBulks = nil
+			verifiedWinBulks = nil
 			return nil
 		}
 		s.recordDirtyApplyMetaLocked(s.storeMeta.AppliedWALSeq)
@@ -1341,12 +1603,20 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 				return err
 			}
 		}
+		for _, cw := range verifiedWinBulks {
+			if !cw.inDB {
+				continue
+			}
+			if err := w.Delete(EncodeWindowedBulkCancelKey(&wbBuf, cw.id, cw.seq)); err != nil {
+				return err
+			}
+		}
 		return nil
 	}); err != nil {
 		return 0, 0, false, err
 	}
 
-	if len(verifiedGroups) > 0 || len(verifiedBulks) > 0 {
+	if len(verifiedGroups) > 0 || len(verifiedBulks) > 0 || len(verifiedWinBulks) > 0 {
 		s.metaMu.Lock()
 		for _, cg := range verifiedGroups {
 			if cur, ok := s.groupCancels[cg.id]; ok && cur == cg.seq {
@@ -1363,31 +1633,36 @@ func (s *Store) pruneObsoleteCancels(ctx context.Context, deferFlush bool) (prun
 				prunedBulks++
 			}
 		}
+		for _, cw := range verifiedWinBulks {
+			before := len(s.windowedBulkCancels[cw.id])
+			s.removeWindowedBulkCancelBySeqMetaLocked(cw.id, cw.seq)
+			if len(s.windowedBulkCancels[cw.id]) < before {
+				prunedBulks++
+			}
+		}
 		s.metaMu.Unlock()
 	}
 	return prunedGroups, prunedBulks, needsFlush, nil
 }
 
-func (s *Store) groupMinSeqAboveMetaLocked(gHash, cancelSeq uint64, nonEmptySegs []uint64) bool {
-	checkMem := func(byGroup map[uint64]map[exactKey]struct{}, items map[exactKey]*ColdItem) bool {
-		for ek := range byGroup[gHash] {
-			it := items[ek]
-			if it == nil || it.EnqueueSeq == 0 || it.EnqueueSeq <= cancelSeq {
+func (s *Store) legacyGroupMinSeqAboveMetaLocked(gHash, cancelSeq uint64, nonEmptySegs []uint64) bool {
+	checkMem := func(items map[exactKey]*ColdItem) bool {
+		for _, it := range items {
+			if it != nil && it.GroupID != ([16]byte{}) && it.Flags&queue.ItemFlagFinalize == 0 &&
+				GroupIDHash64(it.GroupID) == gHash && (it.EnqueueSeq == 0 || it.EnqueueSeq <= cancelSeq) {
 				return false
 			}
 		}
 		return true
 	}
-	if !checkMem(s.bufferedByGroup, s.bufferedItems) ||
-		!checkMem(s.pendingByGroup, s.pendingExact) ||
-		!checkMem(s.flushingByGroup, s.flushingExact) {
+	if !checkMem(s.bufferedItems) || !checkMem(s.pendingExact) || !checkMem(s.flushingExact) {
 		return false
 	}
 	if s.singleCutEnabled {
-		if s.activeCut != nil && !checkMem(s.activeCut.rewriteByGroup, s.activeCut.rewrites) {
+		if s.activeCut != nil && !checkMem(s.activeCut.rewrites) {
 			return false
 		}
-		if s.inFlightCut != nil && !checkMem(s.inFlightCut.rewriteByGroup, s.inFlightCut.rewrites) {
+		if s.inFlightCut != nil && !checkMem(s.inFlightCut.rewrites) {
 			return false
 		}
 	}

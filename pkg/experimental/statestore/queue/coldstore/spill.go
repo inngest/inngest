@@ -44,46 +44,46 @@ const (
 
 // SpillEntry is one logical queue item submitted to the cold store.
 type SpillEntry struct {
-	QueueID     uint64
-	AtMS        int64
-	ItemKey     queue.ItemKey
-	EnqueueSeq  uint64
-	MutSeq      uint64
-	WALSeq      uint64
-	Attempt     uint16
-	Flags       uint16
-	EncodedLen  uint32
-	GroupIDHash uint64
-	Payload     []byte
+	QueueID    uint64
+	AtMS       int64
+	ItemKey    queue.ItemKey
+	EnqueueSeq uint64
+	MutSeq     uint64
+	WALSeq     uint64
+	Attempt    uint16
+	Flags      uint16
+	EncodedLen uint32
+	GroupID    [16]byte
+	Payload    []byte
 }
 
 // ColdItem is a persisted cold queue item with its replica-local coldlog PayloadRef.
 type ColdItem struct {
-	QueueID     uint64
-	AtMS        int64
-	ItemKey     queue.ItemKey
-	EnqueueSeq  uint64
-	WALSeq      uint64
-	Attempt     uint16
-	Flags       uint16
-	EncodedLen  uint32
-	GroupIDHash uint64
-	Ref         coldlog.PayloadRef
+	QueueID    uint64
+	AtMS       int64
+	ItemKey    queue.ItemKey
+	EnqueueSeq uint64
+	WALSeq     uint64
+	Attempt    uint16
+	Flags      uint16
+	EncodedLen uint32
+	GroupID    [16]byte
+	Ref        coldlog.PayloadRef
 }
 
 type bufferedSpillEntry struct {
-	queueID     uint64
-	atMS        int64
-	itemKey     queue.ItemKey
-	enqueueSeq  uint64
-	walSeq      uint64
-	gen         uint64
-	attempt     uint16
-	flags       uint16
-	encodedLen  uint32
-	groupIDHash uint64
-	payloadOff  int
-	payloadLen  int
+	queueID    uint64
+	atMS       int64
+	itemKey    queue.ItemKey
+	enqueueSeq uint64
+	walSeq     uint64
+	gen        uint64
+	attempt    uint16
+	flags      uint16
+	encodedLen uint32
+	groupID    [16]byte
+	payloadOff int
+	payloadLen int
 }
 
 type streamBuffer struct {
@@ -583,7 +583,7 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 	s.metaMu.Lock()
 	live := make([]bufferedSpillEntry, 0, len(sb.entries))
 	for _, e := range sb.entries {
-		if s.isCanceledMetaLocked(e.queueID, e.groupIDHash, e.enqueueSeq, e.flags) {
+		if s.isCanceledMetaLocked(e.queueID, e.groupID, e.enqueueSeq, e.flags) {
 			continue
 		}
 		ek := exactKey{queueID: e.queueID, itemKey: e.itemKey, enqueueSeq: e.enqueueSeq}
@@ -619,16 +619,16 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 				encLen = uint32(len(payload))
 			}
 			writtenItems = append(writtenItems, ColdItem{
-				QueueID:     e.queueID,
-				AtMS:        e.atMS,
-				ItemKey:     e.itemKey,
-				EnqueueSeq:  e.enqueueSeq,
-				WALSeq:      e.walSeq,
-				Attempt:     e.attempt,
-				Flags:       e.flags,
-				EncodedLen:  encLen,
-				GroupIDHash: e.groupIDHash,
-				Ref:         ref,
+				QueueID:    e.queueID,
+				AtMS:       e.atMS,
+				ItemKey:    e.itemKey,
+				EnqueueSeq: e.enqueueSeq,
+				WALSeq:     e.walSeq,
+				Attempt:    e.attempt,
+				Flags:      e.flags,
+				EncodedLen: encLen,
+				GroupID:    e.groupID,
+				Ref:        ref,
 			})
 			writtenGens = append(writtenGens, e.gen)
 			writtenBytes += uint64(len(payload))
@@ -658,7 +658,7 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 	for _, e := range flushedEntries {
 		ek := exactKey{queueID: e.queueID, itemKey: e.itemKey, enqueueSeq: e.enqueueSeq}
 		if s.bufferedLiveGen[ek] == e.gen {
-			if s.isCanceledMetaLocked(e.queueID, e.groupIDHash, e.enqueueSeq, e.flags) {
+			if s.isCanceledMetaLocked(e.queueID, e.groupID, e.enqueueSeq, e.flags) {
 				s.decBacklogMetaLocked(e.queueID, e.encodedLen)
 			}
 			s.removeBufferedItemMetaLocked(ek, e.atMS)
@@ -669,6 +669,7 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 		clear(s.bufferedLiveGen)
 		clear(s.bufferedByQueue)
 		clear(s.bufferedByGroup)
+		clear(s.bufferedByItem)
 		clear(s.bufferedCountByItem)
 		clear(s.bufferedCountByQueue)
 		clear(s.bufferedOrderDups)
@@ -714,11 +715,12 @@ func (s *Store) insertBufferedItemMetaLocked(ek exactKey, okKey orderKey, cp *Co
 			s.bufferedOrderDups[okKey]++
 		}
 	} else {
-		delByGroup(s.bufferedByGroup, prev.GroupIDHash, prev.Flags, ek)
+		delByGroup(s.bufferedByGroup, prev.GroupID, ek)
 	}
 	s.bufferedItems[ek] = cp
 	s.bufferedLiveGen[ek] = gen
-	addByGroup(s.bufferedByGroup, cp.GroupIDHash, cp.Flags, ek)
+	addByGroup(s.bufferedByGroup, cp.GroupID, ek)
+	addByItem(s.bufferedByItem, ek.itemKey, ek)
 	if _, deleting := s.inFlightDeleted[ek]; deleting {
 		if gen > s.inFlightReputGen[ek] {
 			s.inFlightReputGen[ek] = gen
@@ -740,7 +742,8 @@ func (s *Store) removeBufferedItemMetaLocked(ek exactKey, atMS int64) bool {
 	itemAtMS := prev.AtMS
 	delete(s.bufferedItems, ek)
 	delete(s.bufferedLiveGen, ek)
-	delByGroup(s.bufferedByGroup, prev.GroupIDHash, prev.Flags, ek)
+	delByGroup(s.bufferedByGroup, prev.GroupID, ek)
+	delByItem(s.bufferedByItem, ek.itemKey, ek)
 	key := bufferedItemKey{ek.queueID, ek.itemKey}
 	if s.bufferedCountByItem[key]--; s.bufferedCountByItem[key] == 0 {
 		delete(s.bufferedCountByItem, key)
@@ -807,7 +810,7 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 	// Skip entries already covered by a lazy cancel tombstone before mutating
 	// backlog accounting or buffering them in SpillPool.
 	s.metaMu.Lock()
-	alreadyCanceled := s.isEffectiveCanceledMetaLocked(e.QueueID, e.GroupIDHash, e.EnqueueSeq, e.Flags)
+	alreadyCanceled := s.isEffectiveCanceledMetaLocked(e.QueueID, e.GroupID, e.EnqueueSeq, e.Flags)
 	var mustDefer, needPebbleCheck bool
 	if !alreadyCanceled && s.singleCutEnabled {
 		mustDefer, needPebbleCheck, _ = s.checkDeferWriteMetaLocked(e)
@@ -817,7 +820,7 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 		return ColdItem{}, nil
 	}
 	if needPebbleCheck {
-		collides, err := s.hasPebbleOrderCollision(e.QueueID, e.AtMS, e.ItemKey, e.EnqueueSeq)
+		collides, err := s.hasPebbleOrderCollision(e.QueueID, e.AtMS, e.ItemKey, e.EnqueueSeq, e.GroupID)
 		if err != nil {
 			return ColdItem{}, err
 		}
@@ -909,17 +912,17 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 	}
 
 	sb.entries = append(sb.entries, bufferedSpillEntry{
-		queueID:     e.QueueID,
-		atMS:        e.AtMS,
-		itemKey:     e.ItemKey,
-		enqueueSeq:  e.EnqueueSeq,
-		walSeq:      e.WALSeq,
-		attempt:     e.Attempt,
-		flags:       e.Flags,
-		encodedLen:  encLen,
-		groupIDHash: e.GroupIDHash,
-		payloadOff:  off,
-		payloadLen:  len(e.Payload),
+		queueID:    e.QueueID,
+		atMS:       e.AtMS,
+		itemKey:    e.ItemKey,
+		enqueueSeq: e.EnqueueSeq,
+		walSeq:     e.WALSeq,
+		attempt:    e.Attempt,
+		flags:      e.Flags,
+		encodedLen: encLen,
+		groupID:    e.GroupID,
+		payloadOff: off,
+		payloadLen: len(e.Payload),
 	})
 	sb.queues[e.QueueID] = struct{}{}
 	if e.WALSeq > 0 && (sb.minWALSeq == 0 || e.WALSeq < sb.minWALSeq) {
@@ -928,15 +931,15 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 	}
 
 	item := ColdItem{
-		QueueID:     e.QueueID,
-		AtMS:        e.AtMS,
-		ItemKey:     e.ItemKey,
-		EnqueueSeq:  e.EnqueueSeq,
-		WALSeq:      e.WALSeq,
-		Attempt:     e.Attempt,
-		Flags:       e.Flags,
-		EncodedLen:  encLen,
-		GroupIDHash: e.GroupIDHash,
+		QueueID:    e.QueueID,
+		AtMS:       e.AtMS,
+		ItemKey:    e.ItemKey,
+		EnqueueSeq: e.EnqueueSeq,
+		WALSeq:     e.WALSeq,
+		Attempt:    e.Attempt,
+		Flags:      e.Flags,
+		EncodedLen: encLen,
+		GroupID:    e.GroupID,
 	}
 	ek := exactKey{queueID: e.QueueID, itemKey: e.ItemKey, enqueueSeq: e.EnqueueSeq}
 	okKey := orderKey{queueID: e.QueueID, atMS: e.AtMS, itemKey: e.ItemKey}
@@ -982,7 +985,7 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 		}
 	}
 	s.insertBufferedItemMetaLocked(ek, okKey, &cp, entryGen)
-	s.addBloomMetaLocked(e.QueueID, e.ItemKey)
+	s.addBloomMetaLocked(e.ItemKey)
 	s.metaMu.Unlock()
 	sb.entries[prevEntriesLen].gen = entryGen
 
@@ -1148,16 +1151,16 @@ func (s *Store) appendDirectEntryWriteLocked(class streamClass, kind coldlog.Str
 		encLen = uint32(len(entry.Payload))
 	}
 	item := ColdItem{
-		QueueID:     entry.QueueID,
-		AtMS:        entry.AtMS,
-		ItemKey:     entry.ItemKey,
-		EnqueueSeq:  entry.EnqueueSeq,
-		WALSeq:      entry.WALSeq,
-		Attempt:     entry.Attempt,
-		Flags:       entry.Flags,
-		EncodedLen:  encLen,
-		GroupIDHash: entry.GroupIDHash,
-		Ref:         ref,
+		QueueID:    entry.QueueID,
+		AtMS:       entry.AtMS,
+		ItemKey:    entry.ItemKey,
+		EnqueueSeq: entry.EnqueueSeq,
+		WALSeq:     entry.WALSeq,
+		Attempt:    entry.Attempt,
+		Flags:      entry.Flags,
+		EncodedLen: encLen,
+		GroupID:    entry.GroupID,
+		Ref:        ref,
 	}
 	s.insertPendingItems(kind, []ColdItem{item})
 

@@ -82,13 +82,13 @@ const accountingGroup = 7
 func (h *accountingHarness) put(id, group uint64) {
 	h.t.Helper()
 	_, err := h.store.PutDirectCold(context.Background(), SpillEntry{
-		QueueID:     1,
-		AtMS:        5000,
-		ItemKey:     makeTestItemKey(id),
-		EnqueueSeq:  id,
-		WALSeq:      id,
-		GroupIDHash: group,
-		Payload:     makePayload(id, 700),
+		QueueID:    1,
+		AtMS:       5000,
+		ItemKey:    makeTestItemKey(id),
+		EnqueueSeq: id,
+		WALSeq:     id,
+		GroupID:    makeTestGroupID(group),
+		Payload:    makePayload(id, 700),
 	})
 	h.must(err)
 }
@@ -148,15 +148,14 @@ func requireExactAccounting(t *testing.T, s *Store, where string) {
 	}
 	low, up := familyBounds(FamilyExactItem)
 	if err := s.scanRange(low, up, func(k, v []byte) error {
-		qID, _, _, err := DecodeExactItemKey(k)
-		if err != nil {
+		if _, _, err := DecodeExactItemKey(k); err != nil {
 			return err
 		}
 		ev, err := DecodeExactItemVal(v)
 		if err != nil {
 			return err
 		}
-		add(qID, ev.Ref.SegmentID, ev.EncodedLen)
+		add(ev.QueueID, ev.Ref.SegmentID, ev.EncodedLen)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -234,7 +233,7 @@ func TestCancelDuringSSTBuildReleasesSegments(t *testing.T) {
 			if bulk {
 				return h.store.BulkCancel(ctx, 1, 100)
 			}
-			return h.store.CancelGroup(ctx, 0, accountingGroup, 100)
+			return h.store.CancelGroup(ctx, 0, makeTestGroupID(accountingGroup), 100)
 		}
 		t.Run(fmt.Sprintf("bulk=%v", bulk), func(t *testing.T) {
 			t.Run("before ingest", func(t *testing.T) {
@@ -254,16 +253,16 @@ func TestCancelDuringSSTBuildReleasesSegments(t *testing.T) {
 				if bulk {
 					h.store.bulkCancels[1] = 100
 				} else {
-					h.store.groupCancels[accountingGroup] = 100
+					h.store.groupCancels[GroupIDHash64(makeTestGroupID(accountingGroup))] = 100
 				}
 			}
 			prune := func(h *accountingHarness) {
 				h.store.metaMu.Lock()
 				defer h.store.metaMu.Unlock()
 				if bulk {
-					h.store.pruneCanceledMetaLocked(1, 0, 100, true)
+					h.store.pruneCanceledBulkMetaLocked(1, 100)
 				} else {
-					h.store.pruneCanceledMetaLocked(0, accountingGroup, 100, false)
+					h.store.pruneCanceledGroupMetaLocked(makeTestGroupID(accountingGroup), 100)
 				}
 			}
 			t.Run("tombstone before ingest and prune after", func(t *testing.T) {
@@ -483,7 +482,7 @@ func TestDeleteCanceledRowAfterReopenKeepsLiveNeighbor(t *testing.T) {
 	h.put(2, 0)
 	h.flush()
 	h.seal()
-	h.must(h.store.CancelGroup(ctx, 0, accountingGroup, 1))
+	h.must(h.store.CancelGroup(ctx, 0, makeTestGroupID(accountingGroup), 1))
 	h.reopen()
 	h.requireExact("after reopen")
 	h.del(1)
@@ -530,7 +529,7 @@ func TestSweptCanceledItemsReduceQueueBacklog(t *testing.T) {
 		h.put(id, accountingGroup)
 	}
 	h.flush()
-	h.must(h.store.CancelGroup(ctx, 0, accountingGroup, 20))
+	h.must(h.store.CancelGroup(ctx, 0, makeTestGroupID(accountingGroup), 20))
 	h.requireDrained()
 	if n := h.store.queueBacklogBytes[1]; n != 0 {
 		t.Fatalf("backlog of a swept queue is %d bytes", n)

@@ -47,7 +47,7 @@ func scanRawColdFamilies(t *testing.T, s *Store) (orders map[orderKey]OrderValue
 
 	low, up = familyBounds(FamilyExactItem)
 	if err := s.scanRange(low, up, func(k, v []byte) error {
-		qID, ik, seq, err := DecodeExactItemKey(k)
+		ik, seq, err := DecodeExactItemKey(k)
 		if err != nil {
 			return err
 		}
@@ -55,7 +55,7 @@ func scanRawColdFamilies(t *testing.T, s *Store) (orders map[orderKey]OrderValue
 		if err != nil {
 			return err
 		}
-		exacts[exactKey{queueID: qID, itemKey: ik, enqueueSeq: seq}] = ev
+		exacts[exactKey{queueID: ev.QueueID, itemKey: ik, enqueueSeq: seq}] = ev
 		return nil
 	}); err != nil {
 		t.Fatalf("scan FamilyExactItem: %v", err)
@@ -74,9 +74,9 @@ func TestDeleteItemWithWALSeqStaleAtMS_ZeroOrphans(t *testing.T) {
 		k3 := makeTestItemKey(3)
 
 		for _, e := range []SpillEntry{
-			{QueueID: 1, AtMS: 5000, ItemKey: k1, EnqueueSeq: 10, WALSeq: 10, GroupIDHash: 7, Payload: makePayload(10, 128)},
-			{QueueID: 1, AtMS: 5000, ItemKey: k2, EnqueueSeq: 11, WALSeq: 11, GroupIDHash: 7, Payload: makePayload(11, 128)},
-			{QueueID: 1, AtMS: 6000, ItemKey: k3, EnqueueSeq: 12, WALSeq: 12, GroupIDHash: 7, Payload: makePayload(12, 128)},
+			{QueueID: 1, AtMS: 5000, ItemKey: k1, EnqueueSeq: 10, WALSeq: 10, GroupID: makeTestGroupID(7), Payload: makePayload(10, 128)},
+			{QueueID: 1, AtMS: 5000, ItemKey: k2, EnqueueSeq: 11, WALSeq: 11, GroupID: makeTestGroupID(7), Payload: makePayload(11, 128)},
+			{QueueID: 1, AtMS: 6000, ItemKey: k3, EnqueueSeq: 12, WALSeq: 12, GroupID: makeTestGroupID(7), Payload: makePayload(12, 128)},
 		} {
 			_, err := h.store.PutDirectCold(ctx, e)
 			h.must(err)
@@ -242,25 +242,26 @@ func TestLookupExactItemUnfiltered_IgnoresCancelWatermarks(t *testing.T) {
 	kBuf := makeTestItemKey(4)
 	kPend := makeTestItemKey(5)
 
-	const groupHash uint64 = 4242
+	groupID := makeTestGroupID(4242)
+	groupTS := GroupTimestampMS(groupID)
 
 	_, err := h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: 1, AtMS: 5000, ItemKey: kBulk, EnqueueSeq: 10, WALSeq: 10, GroupIDHash: 111, Payload: makePayload(10, 128),
+		QueueID: 1, AtMS: 5000, ItemKey: kBulk, EnqueueSeq: 10, WALSeq: 10, GroupID: makeTestGroupID(111), Payload: makePayload(10, 128),
 	})
 	h.must(err)
 	_, err = h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: 2, AtMS: 6000, ItemKey: kGroup, EnqueueSeq: 12, WALSeq: 12, GroupIDHash: groupHash, Payload: makePayload(12, 128),
+		QueueID: 2, AtMS: 6000, ItemKey: kGroup, EnqueueSeq: 12, WALSeq: 12, GroupID: groupID, Payload: makePayload(12, 128),
 	})
 	h.must(err)
 	_, err = h.store.PutDirectCold(ctx, SpillEntry{
-		QueueID: 2, AtMS: 7000, ItemKey: kLive, EnqueueSeq: 20, WALSeq: 20, GroupIDHash: groupHash, Payload: makePayload(20, 128),
+		QueueID: 2, AtMS: 7000, ItemKey: kLive, EnqueueSeq: 20, WALSeq: 20, GroupID: groupID, Payload: makePayload(20, 128),
 	})
 	h.must(err)
 	h.flush()
 
-	// Cancel kBulk via BulkCancel(queue 1, seq 15) and kGroup via CancelGroup(groupHash, seq 15).
+	// Cancel kBulk via BulkCancel(queue 1, seq 15) and kGroup via BulkCancelWindow(queue 2, groupTS, seq 15).
 	h.must(h.store.BulkCancel(ctx, 1, 15))
-	h.must(h.store.CancelGroup(ctx, 0, groupHash, 15))
+	h.must(h.store.BulkCancelWindow(ctx, 2, groupTS, groupTS, 15))
 
 	// Put one item in pendingExact and one in bufferedItems.
 	_, err = h.store.PutDirectCold(ctx, SpillEntry{
@@ -274,7 +275,7 @@ func TestLookupExactItemUnfiltered_IgnoresCancelWatermarks(t *testing.T) {
 
 	verify := func(where string) {
 		t.Helper()
-		// Filtered LookupExactItem must hide BulkCancel and CancelGroup items.
+		// Filtered LookupExactItem must hide BulkCancel and windowed BulkCancel items.
 		if _, ok, err := h.store.LookupExactItem(ctx, 1, kBulk, 10); err != nil || ok {
 			t.Fatalf("%s: LookupExactItem(kBulk) = (%v, %v), want (false, nil)", where, ok, err)
 		}
@@ -288,7 +289,7 @@ func TestLookupExactItemUnfiltered_IgnoresCancelWatermarks(t *testing.T) {
 			t.Fatalf("%s: LookupExactItemUnfiltered(kBulk) = (%+v, %v, %v), want found at 5000", where, ci, ok, err)
 		}
 		ci, ok, err = h.store.LookupExactItemUnfiltered(ctx, 2, kGroup, 12)
-		if err != nil || !ok || ci.AtMS != 6000 || ci.EnqueueSeq != 12 || ci.GroupIDHash != groupHash {
+		if err != nil || !ok || ci.AtMS != 6000 || ci.EnqueueSeq != 12 || ci.GroupID != groupID {
 			t.Fatalf("%s: LookupExactItemUnfiltered(kGroup) = (%+v, %v, %v), want found at 6000", where, ci, ok, err)
 		}
 		// Live item still found by both.
@@ -334,25 +335,26 @@ func TestDeleteExactItemsUpToSeq_UnfilteredMultiGenAndPreservesNewerOrder(t *tes
 		t.Run(tc.name, func(t *testing.T) {
 			h := newAccountingHarness(t)
 			k1 := makeTestItemKey(1)
-			const groupHash uint64 = 9001
+			groupID := makeTestGroupID(9001)
+			groupTS := GroupTimestampMS(groupID)
 
 			// Put repeated-ID generations sharing AtMS=5000 (seq 1, 4, 7) plus seq 2 at AtMS=3000.
 			for _, e := range []SpillEntry{
-				{QueueID: 1, AtMS: 5000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1, GroupIDHash: groupHash, Payload: makePayload(1, 128)},
-				{QueueID: 1, AtMS: 3000, ItemKey: k1, EnqueueSeq: 2, WALSeq: 2, GroupIDHash: groupHash, Payload: makePayload(2, 128)},
-				{QueueID: 1, AtMS: 5000, ItemKey: k1, EnqueueSeq: 4, WALSeq: 4, GroupIDHash: groupHash, Payload: makePayload(4, 128)},
-				{QueueID: 1, AtMS: 5000, ItemKey: k1, EnqueueSeq: 7, WALSeq: 7, GroupIDHash: groupHash, Payload: makePayload(7, 128)},
+				{QueueID: 1, AtMS: 5000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1, GroupID: groupID, Payload: makePayload(1, 128)},
+				{QueueID: 1, AtMS: 3000, ItemKey: k1, EnqueueSeq: 2, WALSeq: 2, GroupID: groupID, Payload: makePayload(2, 128)},
+				{QueueID: 1, AtMS: 5000, ItemKey: k1, EnqueueSeq: 4, WALSeq: 4, GroupID: groupID, Payload: makePayload(4, 128)},
+				{QueueID: 1, AtMS: 5000, ItemKey: k1, EnqueueSeq: 7, WALSeq: 7, GroupID: groupID, Payload: makePayload(7, 128)},
 			} {
 				_, err := h.store.PutDirectCold(ctx, e)
 				h.must(err)
 			}
 			h.flush()
 
-			// Cover seq 1, 2, 4 with a cancel watermark while leaving seq 7 live.
+			// Cover seq 1, 2, 4 with a lazy cancel watermark while leaving seq 7 live.
 			if tc.bulk {
 				h.must(h.store.BulkCancel(ctx, 1, 5))
 			} else {
-				h.must(h.store.CancelGroup(ctx, 0, groupHash, 5))
+				h.must(h.store.BulkCancelWindow(ctx, 1, groupTS, groupTS, 5))
 			}
 			if tc.reopen {
 				h.reopen()
@@ -459,27 +461,29 @@ func TestSetCancelPruneCutoff_RetainsAheadOfCkptAndPrunesAfterCkpt(t *testing.T)
 
 	h.store.SetCancelPruneCutoff(2)
 
+	g1 := makeTestGroupID(77)
+	g1TS := GroupTimestampMS(g1)
 	k1 := makeTestItemKey(901)
 	k2 := makeTestItemKey(902)
 	_, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: 1, AtMS: 1000, ItemKey: k1, EnqueueSeq: 1, WALSeq: 1,
-		GroupIDHash: 77, Payload: makePayload(1, 128),
+		GroupID: g1, Payload: makePayload(1, 128),
 	})
 	h.must(err)
 	_, err = h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: 2, AtMS: 2000, ItemKey: k2, EnqueueSeq: 2, WALSeq: 2,
-		GroupIDHash: 88, Payload: makePayload(2, 128),
+		GroupID: makeTestGroupID(88), Payload: makePayload(2, 128),
 	})
 	h.must(err)
 	h.flush()
 
-	// Cancel both at seq=5 (> cutoff=2).
-	h.must(h.store.CancelGroup(ctx, 1, 77, 5))
+	// Cancel queue 1 via windowed BulkCancel and queue 2 via full BulkCancel at seq=5 (> cutoff=2).
+	h.must(h.store.BulkCancelWindow(ctx, 1, g1TS, g1TS, 5))
 	h.must(h.store.BulkCancel(ctx, 2, 5))
 	h.must(h.store.FlushIndex(ctx))
 
 	// Run GC before checkpoint advances past seq=5: segments may be swept,
-	// but 0x7C group/bulk cancel markers MUST survive in Pebble.
+	// but 0x7C bulk cancel markers MUST survive in Pebble.
 	h.clk.Advance(5 * time.Second)
 	st1, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{
 		SealIdleAge:       time.Second,
@@ -495,11 +499,11 @@ func TestSetCancelPruneCutoff_RetainsAheadOfCkptAndPrunesAfterCkpt(t *testing.T)
 	h.reopen()
 	h.store.SetCancelPruneCutoff(2)
 	h.store.metaMu.Lock()
-	gSeq := h.store.groupCancels[77]
+	wbLen := len(h.store.windowedBulkCancels[1])
 	bSeq := h.store.bulkCancels[2]
 	h.store.metaMu.Unlock()
-	if gSeq != 5 || bSeq != 5 {
-		t.Fatalf("expected groupCancel=5 and bulkCancel=5 after reopen, got group=%d bulk=%d", gSeq, bSeq)
+	if wbLen != 1 || bSeq != 5 {
+		t.Fatalf("expected windowedBulkCancel=1 and bulkCancel=5 after reopen, got win=%d bulk=%d", wbLen, bSeq)
 	}
 
 	// Advance checkpoint cutoff past seq=5 and run GC: both markers must prune back to baseline.
@@ -510,13 +514,13 @@ func TestSetCancelPruneCutoff_RetainsAheadOfCkptAndPrunesAfterCkpt(t *testing.T)
 		RelocateLiveRatio: 0.99,
 	})
 	h.must(err)
-	if st2.PrunedGroupCancels != 1 || st2.PrunedBulkCancels != 1 {
-		t.Fatalf("expected 1 group + 1 bulk cancel pruned once cutoff=5 >= cancelSeq=5, got %+v", st2)
+	if st2.PrunedBulkCancels != 2 {
+		t.Fatalf("expected 2 bulk cancels (1 windowed + 1 full) pruned once cutoff=5 >= cancelSeq=5, got %+v", st2)
 	}
 	h.store.metaMu.Lock()
-	remG, remB := len(h.store.groupCancels), len(h.store.bulkCancels)
+	remWB, remB := len(h.store.windowedBulkCancels), len(h.store.bulkCancels)
 	h.store.metaMu.Unlock()
-	if remG != 0 || remB != 0 {
-		t.Fatalf("expected 0 residual cancel maps after post-ckpt GC, got group=%d bulk=%d", remG, remB)
+	if remWB != 0 || remB != 0 {
+		t.Fatalf("expected 0 residual cancel maps after post-ckpt GC, got win=%d bulk=%d", remWB, remB)
 	}
 }

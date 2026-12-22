@@ -23,14 +23,14 @@ func TestBloomProbeDistribution(t *testing.T) {
 			const n = 65536
 			b := newColdItemBloom(DefaultBloomBits)
 			for i := range uint64(n) {
-				b.Add(1, key(i))
+				b.Add(key(i))
 			}
 			fp := 0
 			for i := range uint64(n) {
-				if !b.MayContain(1, key(i)) {
+				if !b.MayContain(key(i)) {
 					t.Fatalf("missing key %d", i)
 				}
-				if b.MayContain(1, key(i+n)) {
+				if b.MayContain(key(i + n)) {
 					fp++
 				}
 			}
@@ -56,7 +56,7 @@ func TestLookupByItemKeyFlushesOnlyMatchingBuffer(t *testing.T) {
 		t.Fatal(err)
 	}
 	miss := makeTestItemKey(2)
-	h.store.bloom.Load().Add(1, miss)
+	h.store.bloom.Load().Add(miss)
 	if _, ok, err := h.store.LookupByItemKey(ctx, 1, miss); err != nil || ok {
 		t.Fatalf("miss found=%v err=%v", ok, err)
 	}
@@ -403,7 +403,22 @@ func TestSparseSegmentTrickleDrainBoundedWait(t *testing.T) {
 }
 
 func TestIndexedAckRejectsLazyCanceledItems(t *testing.T) {
-	for _, cancelMode := range []string{"group", "bulk"} {
+	makeULIDGroup := func(tsMS int64, low uint64) [16]byte {
+		var g [16]byte
+		u := uint64(tsMS)
+		g[0] = byte(u >> 40)
+		g[1] = byte(u >> 32)
+		g[2] = byte(u >> 24)
+		g[3] = byte(u >> 16)
+		g[4] = byte(u >> 8)
+		g[5] = byte(u)
+		g[15] = byte(low)
+		return g
+	}
+	const ts101 int64 = 1_700_000_101_000
+	const ts202 int64 = 1_700_000_202_000
+
+	for _, cancelMode := range []string{"windowed_bulk", "bulk"} {
 		t.Run(cancelMode, func(t *testing.T) {
 			ctx := context.Background()
 			h := newTestHarness(t, false, 128<<10, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
@@ -412,13 +427,13 @@ func TestIndexedAckRejectsLazyCanceledItems(t *testing.T) {
 			defer h.close()
 
 			for seq := uint64(1); seq <= 4; seq++ {
-				groupHash := uint64(101)
+				groupID := makeULIDGroup(ts101, 101)
 				if seq >= 3 {
-					groupHash = 202
+					groupID = makeULIDGroup(ts202, 202)
 				}
 				if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 					QueueID: 1, AtMS: 100, ItemKey: makeTestItemKey(seq),
-					EnqueueSeq: seq, WALSeq: seq, GroupIDHash: groupHash,
+					EnqueueSeq: seq, WALSeq: seq, GroupID: groupID,
 					EncodedLen: 128, Payload: makePayload(seq, 128),
 				}); err != nil {
 					t.Fatal(err)
@@ -430,8 +445,8 @@ func TestIndexedAckRejectsLazyCanceledItems(t *testing.T) {
 			if _, err := h.store.FlushPendingSST(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if cancelMode == "group" {
-				if err := h.store.CancelGroup(ctx, 1, 101, 2); err != nil {
+			if cancelMode == "windowed_bulk" {
+				if err := h.store.BulkCancelWindow(ctx, 1, ts101, ts101, 2); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -974,7 +989,7 @@ func TestTryDeleteIndexedBatchOrderedPass(t *testing.T) {
 					key := makeTestItemKey(sp.seq)
 					if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 						QueueID: sp.q, AtMS: sp.atMS, ItemKey: key,
-						EnqueueSeq: sp.seq, WALSeq: sp.seq, GroupIDHash: sp.group,
+						EnqueueSeq: sp.seq, WALSeq: sp.seq, GroupID: makeTestGroupID(sp.group),
 						EncodedLen: 128, Payload: makePayload(sp.seq, 128),
 					}); err != nil {
 						t.Fatal(err)
@@ -1053,11 +1068,10 @@ func TestTryDeleteIndexedBatchOrderedPass(t *testing.T) {
 				}
 				h.store.metaMu.Lock()
 				q1, q2, q3 := h.store.dbQueueCount[1], h.store.dbQueueCount[2], h.store.dbQueueCount[3]
-				g11, g12, g13 := h.store.dbGroupCount[11], h.store.dbGroupCount[12], h.store.dbGroupCount[13]
 				b1, b2, b3 := h.store.queueBacklogBytes[1], h.store.queueBacklogBytes[2], h.store.queueBacklogBytes[3]
 				h.store.metaMu.Unlock()
-				if q1 != 1 || q2 != 1 || q3 != 0 || g11 != 0 || g12 != 1 || g13 != 1 || b1 != 128 || b2 != 128 || b3 != 0 {
-					t.Fatalf("counts mismatch: q=(%d,%d,%d) g=(%d,%d,%d) backlog=(%d,%d,%d)", q1, q2, q3, g11, g12, g13, b1, b2, b3)
+				if q1 != 1 || q2 != 1 || q3 != 0 || b1 != 128 || b2 != 128 || b3 != 0 {
+					t.Fatalf("counts mismatch: q=(%d,%d,%d) backlog=(%d,%d,%d)", q1, q2, q3, b1, b2, b3)
 				}
 			})
 		}
@@ -1141,7 +1155,7 @@ func TestTryDeleteIndexedBatchOrderedPass(t *testing.T) {
 		for _, seq := range present {
 			if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 				QueueID: 1, AtMS: 1000, ItemKey: makeOrderedItemKey(0, seq),
-				EnqueueSeq: seq, WALSeq: seq, GroupIDHash: 77,
+				EnqueueSeq: seq, WALSeq: seq, GroupID: makeTestGroupID(77),
 				EncodedLen: 128, Payload: makePayload(seq, 128),
 			}); err != nil {
 				t.Fatal(err)

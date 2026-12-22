@@ -658,7 +658,7 @@ func TestMemPoolConcurrentLockRankStress(t *testing.T) {
 }
 
 func TestQueueComparerNameVersionAndLegacyMismatchRejection(t *testing.T) {
-	require.Equal(t, "statestore.pebblepool.queue/v2", QueueComparerName)
+	require.Equal(t, "statestore.pebblepool.queue/v3", QueueComparerName)
 	require.Equal(t, QueueComparerName, QueueComparer.Name)
 
 	ctx := context.Background()

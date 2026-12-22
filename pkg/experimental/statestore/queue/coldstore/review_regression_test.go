@@ -26,9 +26,9 @@ func TestFinalizeItemImmuneToGroupCancel(t *testing.T) {
 	defer h.close()
 
 	const (
-		qID   uint64 = 7
-		gHash uint64 = 0xfeedface
+		qID uint64 = 7
 	)
+	gID := makeTestGroupID(0xfeedface)
 
 	// 1. Insert normal + finalize items (both at EnqueueSeq <= 20) into SpillPool.
 	normalPendingKey := makeTestItemKey(1)
@@ -41,11 +41,11 @@ func TestFinalizeItemImmuneToGroupCancel(t *testing.T) {
 	for _, e := range []SpillEntry{
 		{
 			QueueID: qID, AtMS: 1000, ItemKey: normalIngestedKey, EnqueueSeq: 10, WALSeq: 10,
-			GroupIDHash: gHash, Flags: 0, EncodedLen: 128, Payload: makePayload(10, 128),
+			GroupID: gID, Flags: 0, EncodedLen: 128, Payload: makePayload(10, 128),
 		},
 		{
 			QueueID: qID, AtMS: 1001, ItemKey: finalIngestedKey, EnqueueSeq: 10, WALSeq: 11,
-			GroupIDHash: gHash, Flags: queue.ItemFlagFinalize, EncodedLen: 128, Payload: makePayload(11, 128),
+			GroupID: gID, Flags: queue.ItemFlagFinalize, EncodedLen: 128, Payload: makePayload(11, 128),
 		},
 	} {
 		if _, err := h.store.PutDirectCold(ctx, e); err != nil {
@@ -63,11 +63,11 @@ func TestFinalizeItemImmuneToGroupCancel(t *testing.T) {
 	for _, e := range []SpillEntry{
 		{
 			QueueID: qID, AtMS: 1002, ItemKey: normalPendingKey, EnqueueSeq: 15, WALSeq: 15,
-			GroupIDHash: gHash, Flags: 0, EncodedLen: 128, Payload: makePayload(15, 128),
+			GroupID: gID, Flags: 0, EncodedLen: 128, Payload: makePayload(15, 128),
 		},
 		{
 			QueueID: qID, AtMS: 1003, ItemKey: finalPendingKey, EnqueueSeq: 15, WALSeq: 16,
-			GroupIDHash: gHash, Flags: queue.ItemFlagFinalize, EncodedLen: 128, Payload: makePayload(16, 128),
+			GroupID: gID, Flags: queue.ItemFlagFinalize, EncodedLen: 128, Payload: makePayload(16, 128),
 		},
 	} {
 		if _, err := h.store.PutDirectCold(ctx, e); err != nil {
@@ -82,11 +82,11 @@ func TestFinalizeItemImmuneToGroupCancel(t *testing.T) {
 	for _, e := range []SpillEntry{
 		{
 			QueueID: qID, AtMS: 1004, ItemKey: normalBufferedKey, EnqueueSeq: 20, WALSeq: 20,
-			GroupIDHash: gHash, Flags: 0, EncodedLen: 128, Payload: makePayload(20, 128),
+			GroupID: gID, Flags: 0, EncodedLen: 128, Payload: makePayload(20, 128),
 		},
 		{
 			QueueID: qID, AtMS: 1005, ItemKey: finalBufferedKey, EnqueueSeq: 20, WALSeq: 21,
-			GroupIDHash: gHash, Flags: queue.ItemFlagFinalize, EncodedLen: 128, Payload: makePayload(21, 128),
+			GroupID: gID, Flags: queue.ItemFlagFinalize, EncodedLen: 128, Payload: makePayload(21, 128),
 		},
 	} {
 		if _, err := h.store.PutDirectCold(ctx, e); err != nil {
@@ -95,7 +95,7 @@ func TestFinalizeItemImmuneToGroupCancel(t *testing.T) {
 	}
 
 	// Cancel group at seq 20 (covers all 6 items by EnqueueSeq).
-	if err := h.store.CancelGroup(ctx, 0, gHash, 20); err != nil {
+	if err := h.store.CancelGroup(ctx, 0, gID, 20); err != nil {
 		t.Fatalf("CancelGroup: %v", err)
 	}
 
@@ -103,7 +103,7 @@ func TestFinalizeItemImmuneToGroupCancel(t *testing.T) {
 	finalLateKey := makeTestItemKey(7)
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: 1006, ItemKey: finalLateKey, EnqueueSeq: 18, WALSeq: 22,
-		GroupIDHash: gHash, Flags: queue.ItemFlagFinalize, EncodedLen: 128, Payload: makePayload(22, 128),
+		GroupID: gID, Flags: queue.ItemFlagFinalize, EncodedLen: 128, Payload: makePayload(22, 128),
 	}); err != nil {
 		t.Fatalf("PutDirectCold late finalize: %v", err)
 	}
@@ -207,16 +207,16 @@ func TestGroupCancelPruningUsesMinEnqueueSeqNotWALSeq(t *testing.T) {
 	defer h.close()
 
 	const (
-		qID   uint64 = 11
-		gHash uint64 = 0x12345678
+		qID uint64 = 11
 	)
+	gID := makeTestGroupID(0x12345678)
 
-	// Item has low EnqueueSeq=5 but high WALSeq=1000, canceled at cancelSeq=100.
+	// Item has low EnqueueSeq=5 but high WALSeq=1000, lazily canceled by BulkCancel(cancelSeq=100).
 	// Using MinWALSeq (1000 > 100) would have pruned the tombstone prematurely.
 	key := makeTestItemKey(500)
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: 1000, ItemKey: key, EnqueueSeq: 5, WALSeq: 1000,
-		GroupIDHash: gHash, EncodedLen: 256, Payload: makePayload(500, 256),
+		GroupID: gID, EncodedLen: 256, Payload: makePayload(500, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold: %v", err)
 	}
@@ -228,8 +228,8 @@ func TestGroupCancelPruningUsesMinEnqueueSeqNotWALSeq(t *testing.T) {
 		t.Fatalf("FlushPendingSST: %v", err)
 	}
 
-	if err := h.store.CancelGroup(ctx, 0, gHash, 100); err != nil {
-		t.Fatalf("CancelGroup: %v", err)
+	if err := h.store.BulkCancel(ctx, qID, 100); err != nil {
+		t.Fatalf("BulkCancel: %v", err)
 	}
 
 	// RunMaintenanceGC while segment is still active: tombstone must not be pruned.
@@ -237,8 +237,8 @@ func TestGroupCancelPruningUsesMinEnqueueSeqNotWALSeq(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunMaintenanceGC active: %v", err)
 	}
-	if gc1.PrunedGroupCancels != 0 {
-		t.Fatalf("PrunedGroupCancels=%d while EnqueueSeq=5 item still exists, want 0", gc1.PrunedGroupCancels)
+	if gc1.PrunedBulkCancels != 0 {
+		t.Fatalf("PrunedBulkCancels=%d while EnqueueSeq=5 item still exists, want 0", gc1.PrunedBulkCancels)
 	}
 	if _, ok, err := h.store.LookupExactItem(ctx, qID, key, 5); err != nil || ok {
 		t.Fatalf("canceled item resurrected before seal: ok=%v err=%v", ok, err)
@@ -280,8 +280,8 @@ func TestGroupCancelPruningUsesMinEnqueueSeqNotWALSeq(t *testing.T) {
 	if gc2.RelocatedSegments != 1 {
 		t.Fatalf("RelocatedSegments=%d, want 1 (cancel-sweep relocation)", gc2.RelocatedSegments)
 	}
-	if gc2.PrunedGroupCancels != 1 {
-		t.Fatalf("PrunedGroupCancels=%d, want 1 after canceled keys deleted", gc2.PrunedGroupCancels)
+	if gc2.PrunedBulkCancels != 1 {
+		t.Fatalf("PrunedBulkCancels=%d, want 1 after canceled keys deleted", gc2.PrunedBulkCancels)
 	}
 
 	// Reopen again after tombstone pruning: canceled item must never resurrect.
@@ -612,13 +612,13 @@ func TestRelocateSharedDestSegNotMarkedCancelSwept(t *testing.T) {
 	defer h.close()
 
 	const (
-		qID   uint64 = 41
-		gHash uint64 = 0xabcdef
+		qID uint64 = 41
 	)
+	gID := makeTestGroupID(0xabcdef)
 	for i := uint64(1); i <= 4; i++ {
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID: qID, AtMS: 1000 + int64(i), ItemKey: makeTestItemKey(i),
-			EnqueueSeq: i, WALSeq: i, GroupIDHash: gHash, EncodedLen: 256, Payload: makePayload(i, 256),
+			EnqueueSeq: i, WALSeq: i, GroupID: gID, EncodedLen: 256, Payload: makePayload(i, 256),
 		}); err != nil {
 			t.Fatalf("PutDirectCold %d: %v", i, err)
 		}
@@ -631,11 +631,11 @@ func TestRelocateSharedDestSegNotMarkedCancelSwept(t *testing.T) {
 	}
 	srcSeg := h.store.ListSegmentManifests()[0].SegmentID
 
-	// Delete 2 items and install a cancel covering seq<=2.
+	// Delete 1 item and install a cancel covering seq<=2.
 	if err := h.store.DeleteItem(ctx, qID, 1001, makeTestItemKey(1), 1); err != nil {
 		t.Fatalf("DeleteItem: %v", err)
 	}
-	if err := h.store.CancelGroup(ctx, 0, gHash, 2); err != nil {
+	if err := h.store.CancelGroup(ctx, 0, gID, 2); err != nil {
 		t.Fatalf("CancelGroup: %v", err)
 	}
 
@@ -830,14 +830,14 @@ func TestOrphanManifestSweepAndCancelPruneAccounting(t *testing.T) {
 	defer h.close()
 
 	const (
-		qID   uint64 = 71
-		gHash uint64 = 0x998877
+		qID uint64 = 71
 	)
+	gID := makeTestGroupID(0x998877)
 
 	// Insert one item into pendingExact and one into bufferedItems.
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: 1000, ItemKey: makeTestItemKey(1), EnqueueSeq: 1, WALSeq: 1,
-		GroupIDHash: gHash, EncodedLen: 256, Payload: makePayload(1, 256),
+		GroupID: gID, EncodedLen: 256, Payload: makePayload(1, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold 1: %v", err)
 	}
@@ -846,13 +846,13 @@ func TestOrphanManifestSweepAndCancelPruneAccounting(t *testing.T) {
 	}
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: 1001, ItemKey: makeTestItemKey(2), EnqueueSeq: 2, WALSeq: 2,
-		GroupIDHash: gHash, EncodedLen: 256, Payload: makePayload(2, 256),
+		GroupID: gID, EncodedLen: 256, Payload: makePayload(2, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold 2: %v", err)
 	}
 
 	// Cancel both items.
-	if err := h.store.CancelGroup(ctx, 0, gHash, 10); err != nil {
+	if err := h.store.CancelGroup(ctx, 0, gID, 10); err != nil {
 		t.Fatalf("CancelGroup: %v", err)
 	}
 
@@ -1044,17 +1044,17 @@ func TestGroupCancelPrunesWithoutStaleEligPinning(t *testing.T) {
 	defer h.close()
 
 	const (
-		qID       uint64 = 91
-		sharedAt  int64  = 5000
-		oldGroup  uint64 = 0x1111
-		liveGroup uint64 = 0x2222
+		qID      uint64 = 91
+		sharedAt int64  = 5000
 	)
+	oldGroup := makeTestGroupID(0x1111)
+	liveGroup := makeTestGroupID(0x2222)
 
 	// Segment 1: old item with EnqueueSeq=10 at (qID, sharedAt).
 	oldKey := makeTestItemKey(1)
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: sharedAt, ItemKey: oldKey, EnqueueSeq: 10, WALSeq: 10,
-		GroupIDHash: oldGroup, EncodedLen: 256, Payload: makePayload(1, 256),
+		GroupID: oldGroup, EncodedLen: 256, Payload: makePayload(1, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold old: %v", err)
 	}
@@ -1071,14 +1071,14 @@ func TestGroupCancelPrunesWithoutStaleEligPinning(t *testing.T) {
 	liveKey := makeTestItemKey(2)
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: sharedAt, ItemKey: liveKey, EnqueueSeq: 500, WALSeq: 500,
-		GroupIDHash: liveGroup, EncodedLen: 256, Payload: makePayload(2, 256),
+		GroupID: liveGroup, EncodedLen: 256, Payload: makePayload(2, 256),
 	}); err != nil {
 		t.Fatalf("PutDirectCold live: %v", err)
 	}
 	for i := uint64(0); i < 1000; i++ {
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID: qID + 1 + (i % 10), AtMS: 10000 + int64(i), ItemKey: makeTestItemKey(1000 + i),
-			EnqueueSeq: 1000 + i, WALSeq: 1000 + i, GroupIDHash: liveGroup,
+			EnqueueSeq: 1000 + i, WALSeq: 1000 + i, GroupID: liveGroup,
 			EncodedLen: 128, Payload: makePayload(1000+i, 128),
 		}); err != nil {
 			t.Fatalf("PutDirectCold filler %d: %v", i, err)
@@ -1091,9 +1091,9 @@ func TestGroupCancelPrunesWithoutStaleEligPinning(t *testing.T) {
 		t.Fatalf("FlushPendingSST seg2: %v", err)
 	}
 
-	// Cancel oldGroup at seq 50 (covers EnqueueSeq=10 in seg1, strictly below seg2's MinEnqueueSeq=500).
-	if err := h.store.CancelGroup(ctx, 0, oldGroup, 50); err != nil {
-		t.Fatalf("CancelGroup: %v", err)
+	// Lazily BulkCancel qID at seq 50 (covers EnqueueSeq=10 in seg1, strictly below seg2's MinEnqueueSeq=500).
+	if err := h.store.BulkCancel(ctx, qID, 50); err != nil {
+		t.Fatalf("BulkCancel: %v", err)
 	}
 
 	gcStats, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{
@@ -1105,8 +1105,8 @@ func TestGroupCancelPrunesWithoutStaleEligPinning(t *testing.T) {
 	if gcStats.RelocatedSegments != 1 {
 		t.Fatalf("RelocatedSegments = %d, want 1 (seg1 swept)", gcStats.RelocatedSegments)
 	}
-	if gcStats.PrunedGroupCancels != 1 {
-		t.Fatalf("PrunedGroupCancels = %d, want 1 (stale 0x7A.minSeq must not pin tombstone)", gcStats.PrunedGroupCancels)
+	if gcStats.PrunedBulkCancels != 1 {
+		t.Fatalf("PrunedBulkCancels = %d, want 1 (stale 0x7A.minSeq must not pin tombstone)", gcStats.PrunedBulkCancels)
 	}
 
 	// Verify oldKey is gone while liveKey at the same (qID, sharedAt) remains intact.
@@ -1633,20 +1633,20 @@ func TestScanHeadFloorSkipsDeletedAndCanceledPrefixAndRewindsOnEarlierInsert(t *
 	defer h.close()
 
 	const (
-		qID  uint64 = 130
-		gBad uint64 = 0xbad001
-		gOK  uint64 = 0x000002
+		qID uint64 = 130
 	)
+	gBad := makeTestGroupID(0xbad001)
+	gOK := makeTestGroupID(0x000002)
 
 	// Seed 200 items into Pebble: 1..180 in gBad (90% canceled prefix), 181..200 in gOK.
 	for i := uint64(1); i <= 200; i++ {
-		gh := gBad
+		gid := gBad
 		if i > 180 {
-			gh = gOK
+			gid = gOK
 		}
 		if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 			QueueID: qID, AtMS: 2000 + int64(i), ItemKey: makeTestItemKey(i),
-			EnqueueSeq: i, WALSeq: i, GroupIDHash: gh,
+			EnqueueSeq: i, WALSeq: i, GroupID: gid,
 			EncodedLen: 128, Payload: makePayload(i, 128),
 		}); err != nil {
 			t.Fatalf("PutDirectCold %d: %v", i, err)
@@ -1658,8 +1658,8 @@ func TestScanHeadFloorSkipsDeletedAndCanceledPrefixAndRewindsOnEarlierInsert(t *
 	if _, err := h.store.FlushPendingSST(ctx); err != nil {
 		t.Fatalf("FlushPendingSST: %v", err)
 	}
-	if err := h.store.CancelGroup(ctx, 0, gBad, 180); err != nil {
-		t.Fatalf("CancelGroup: %v", err)
+	if err := h.store.BulkCancel(ctx, qID, 180); err != nil {
+		t.Fatalf("BulkCancel: %v", err)
 	}
 
 	// First scan skips the 180 canceled items and returns item 181 (AtMS=2181).
@@ -1696,7 +1696,7 @@ func TestScanHeadFloorSkipsDeletedAndCanceledPrefixAndRewindsOnEarlierInsert(t *
 	earlyKey := makeTestItemKey(500)
 	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
 		QueueID: qID, AtMS: 1500, ItemKey: earlyKey,
-		EnqueueSeq: 500, WALSeq: 500, GroupIDHash: gOK,
+		EnqueueSeq: 500, WALSeq: 500, GroupID: gOK,
 		EncodedLen: 128, Payload: makePayload(500, 128),
 	}); err != nil {
 		t.Fatalf("PutDirectCold earlier item: %v", err)

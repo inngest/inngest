@@ -31,15 +31,15 @@ type relocatedEntry struct {
 }
 
 type staleCanceledEntry struct {
-	queueID     uint64
-	atMS        int64
-	itemKey     queue.ItemKey
-	enqueueSeq  uint64
-	groupIDHash uint64
-	flags       uint16
-	encodedLen  uint32
-	oldRef      coldlog.PayloadRef
-	ownsOrder   bool
+	queueID    uint64
+	atMS       int64
+	itemKey    queue.ItemKey
+	enqueueSeq uint64
+	groupID    [16]byte
+	flags      uint16
+	encodedLen uint32
+	oldRef     coldlog.PayloadRef
+	ownsOrder  bool
 }
 
 type relocWatcher struct {
@@ -294,7 +294,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		scanned = append(scanned, exactKey{queueID: qID, itemKey: itemKey, enqueueSeq: enqSeq})
 
 		var xKeyBuf [ExactItemKeyLen]byte
-		rawExact, found, gerr := s.index.Get(EncodeExactItemKey(&xKeyBuf, qID, itemKey, enqSeq))
+		rawExact, found, gerr := s.index.Get(EncodeExactItemKey(&xKeyBuf, itemKey, enqSeq))
 		if gerr != nil {
 			return gerr
 		}
@@ -306,13 +306,13 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		if verr != nil {
 			return verr
 		}
-		if ev.Ref != ref {
+		if ev.QueueID != qID || ev.Ref != ref {
 			skipped++
 			return nil
 		}
 
 		s.metaMu.Lock()
-		canceled := s.isCanceledMetaLocked(qID, ev.GroupIDHash, enqSeq, ev.Flags)
+		canceled := s.isCanceledMetaLocked(qID, ev.GroupID, enqSeq, ev.Flags)
 		ek := exactKey{queueID: qID, itemKey: itemKey, enqueueSeq: enqSeq}
 		_, deletedDuringReloc := watcher.deleted[ek]
 		inFlightDel := s.isInFlightDeletedMetaLocked(ek)
@@ -325,13 +325,13 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		if canceled {
 			skipped++
 			staleCanceled = append(staleCanceled, staleCanceledEntry{
-				queueID:     qID,
-				atMS:        ev.AtMS,
-				itemKey:     itemKey,
-				enqueueSeq:  enqSeq,
-				groupIDHash: ev.GroupIDHash,
-				flags:       ev.Flags,
-				oldRef:      ref,
+				queueID:    qID,
+				atMS:       ev.AtMS,
+				itemKey:    itemKey,
+				enqueueSeq: enqSeq,
+				groupID:    ev.GroupID,
+				flags:      ev.Flags,
+				oldRef:     ref,
 			})
 			return nil
 		}
@@ -413,15 +413,10 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		}
 	}
 
-	// Sort moved and staleCanceled in strict 0x7B ExactItem key order off-lock
-	// so Phase 4a can verify them with one forward iterator merge under applyMu.
-	cmpExact := func(qA uint64, kA queue.ItemKey, sA uint64, qB uint64, kB queue.ItemKey, sB uint64) int {
-		if qA < qB {
-			return -1
-		}
-		if qA > qB {
-			return 1
-		}
+	// Sort moved and staleCanceled in strict partition-wide 0x7B ExactItem key
+	// order (ItemKey, EnqueueSeq) off-lock so Phase 4a can verify them with one
+	// forward iterator merge under applyMu.
+	cmpExact := func(kA queue.ItemKey, sA uint64, kB queue.ItemKey, sB uint64) int {
 		if c := bytes.Compare(kA[:], kB[:]); c != 0 {
 			return c
 		}
@@ -434,10 +429,10 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		return 0
 	}
 	slices.SortFunc(moved, func(a, b relocatedEntry) int {
-		return cmpExact(a.queueID, a.itemKey, a.enqueueSeq, b.queueID, b.itemKey, b.enqueueSeq)
+		return cmpExact(a.itemKey, a.enqueueSeq, b.itemKey, b.enqueueSeq)
 	})
 	slices.SortFunc(staleCanceled, func(a, b staleCanceledEntry) int {
-		return cmpExact(a.queueID, a.itemKey, a.enqueueSeq, b.queueID, b.itemKey, b.enqueueSeq)
+		return cmpExact(a.itemKey, a.enqueueSeq, b.itemKey, b.enqueueSeq)
 	})
 
 	// Step 4: Atomically update 0x79, 0x7A, 0x7B, and 0x7C manifests in Pebble.
@@ -530,14 +525,14 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 				return nil, false, it.Error()
 			}
 
-			// Pass 1: Merge-scan 0x7B ExactItem keys in ascending order.
+			// Pass 1: Merge-scan 0x7B ExactItem keys in ascending (ItemKey, EnqueueSeq) order.
 			mi, si := 0, 0
 			for mi < len(moved) || si < len(staleCanceled) {
 				takeMoved := false
 				if mi < len(moved) && si < len(staleCanceled) {
 					takeMoved = cmpExact(
-						moved[mi].queueID, moved[mi].itemKey, moved[mi].enqueueSeq,
-						staleCanceled[si].queueID, staleCanceled[si].itemKey, staleCanceled[si].enqueueSeq,
+						moved[mi].itemKey, moved[mi].enqueueSeq,
+						staleCanceled[si].itemKey, staleCanceled[si].enqueueSeq,
 					) <= 0
 				} else if mi < len(moved) {
 					takeMoved = true
@@ -545,7 +540,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 				if takeMoved {
 					m := moved[mi]
 					mi++
-					rawX, okX, gerr := seekForward(EncodeExactItemKey(&xKey, m.queueID, m.itemKey, m.enqueueSeq))
+					rawX, okX, gerr := seekForward(EncodeExactItemKey(&xKey, m.itemKey, m.enqueueSeq))
 					if gerr != nil {
 						return gerr
 					}
@@ -557,7 +552,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 					if derr != nil {
 						return derr
 					}
-					if ev.Ref != m.oldRef {
+					if ev.QueueID != m.queueID || ev.Ref != m.oldRef {
 						extraSkipped++
 						continue
 					}
@@ -567,7 +562,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 				} else {
 					sc := staleCanceled[si]
 					si++
-					rawX, okX, gerr := seekForward(EncodeExactItemKey(&xKey, sc.queueID, sc.itemKey, sc.enqueueSeq))
+					rawX, okX, gerr := seekForward(EncodeExactItemKey(&xKey, sc.itemKey, sc.enqueueSeq))
 					if gerr != nil {
 						return gerr
 					}
@@ -578,11 +573,11 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 					if derr != nil {
 						return derr
 					}
-					if ev.Ref != sc.oldRef {
+					if ev.QueueID != sc.queueID || ev.Ref != sc.oldRef {
 						continue
 					}
 					sc.atMS = ev.AtMS
-					sc.groupIDHash = ev.GroupIDHash
+					sc.groupID = ev.GroupID
 					sc.flags = ev.Flags
 					sc.encodedLen = ev.EncodedLen
 					sc.ownsOrder = false
@@ -713,7 +708,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		eligDecs := make(map[eligKey]uint32)
 
 		for _, sc := range verifiedCanceled {
-			if !s.isCanceledMetaLocked(sc.queueID, sc.groupIDHash, sc.enqueueSeq, sc.flags) {
+			if !s.isCanceledMetaLocked(sc.queueID, sc.groupID, sc.enqueueSeq, sc.flags) {
 				// Defense-in-depth: skip any entry whose cancel watermark is not committed.
 				continue
 			}
@@ -734,21 +729,21 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 				extraSkipped++
 				continue
 			}
-			if s.isCanceledMetaLocked(m.queueID, m.exactVal.GroupIDHash, m.enqueueSeq, m.exactVal.Flags) {
+			if s.isCanceledMetaLocked(m.queueID, m.exactVal.GroupID, m.enqueueSeq, m.exactVal.Flags) {
 				extraSkipped++
 				if m.ownsOrder {
 					eligDecs[eligKey{atMS: m.exactVal.AtMS, queueID: m.queueID}]++
 				}
 				toDeleteCanceled = append(toDeleteCanceled, staleCanceledEntry{
-					queueID:     m.queueID,
-					atMS:        m.exactVal.AtMS,
-					itemKey:     m.itemKey,
-					enqueueSeq:  m.enqueueSeq,
-					groupIDHash: m.exactVal.GroupIDHash,
-					flags:       m.exactVal.Flags,
-					encodedLen:  m.exactVal.EncodedLen,
-					oldRef:      m.oldRef,
-					ownsOrder:   m.ownsOrder,
+					queueID:    m.queueID,
+					atMS:       m.exactVal.AtMS,
+					itemKey:    m.itemKey,
+					enqueueSeq: m.enqueueSeq,
+					groupID:    m.exactVal.GroupID,
+					flags:      m.exactVal.Flags,
+					encodedLen: m.exactVal.EncodedLen,
+					oldRef:     m.oldRef,
+					ownsOrder:  m.ownsOrder,
 				})
 				continue
 			}
@@ -869,12 +864,12 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 			if m.ownsOrder {
 				okBytes := EncodeOrderKey(&oKey, m.queueID, ev.AtMS, m.itemKey)
 				ovBytes := EncodeOrderVal(&oVal, OrderValue{
-					EnqueueSeq:  m.enqueueSeq,
-					Attempt:     ev.Attempt,
-					Flags:       ev.Flags,
-					EncodedLen:  ev.EncodedLen,
-					GroupIDHash: ev.GroupIDHash,
-					Ref:         m.newRef,
+					EnqueueSeq: m.enqueueSeq,
+					Attempt:    ev.Attempt,
+					Flags:      ev.Flags,
+					EncodedLen: ev.EncodedLen,
+					GroupID:    ev.GroupID,
+					Ref:        m.newRef,
 				})
 				if err := w.Set(okBytes, ovBytes); err != nil {
 					return err
@@ -882,7 +877,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 				schedBytes += uint64(len(okBytes) + len(ovBytes))
 			}
 
-			xkBytes := EncodeExactItemKey(&xKey, m.queueID, m.itemKey, m.enqueueSeq)
+			xkBytes := EncodeExactItemKey(&xKey, m.itemKey, m.enqueueSeq)
 			xvBytes := EncodeExactItemVal(&xVal, ev)
 			if err := w.Set(xkBytes, xvBytes); err != nil {
 				return err
@@ -895,7 +890,10 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 					return err
 				}
 			}
-			if err := w.Delete(EncodeExactItemKey(&xKey, sc.queueID, sc.itemKey, sc.enqueueSeq)); err != nil {
+			if err := w.Delete(EncodeExactItemKey(&xKey, sc.itemKey, sc.enqueueSeq)); err != nil {
+				return err
+			}
+			if err := deleteGroupRow(w, sc.groupID, sc.queueID, sc.itemKey, sc.enqueueSeq); err != nil {
 				return err
 			}
 		}
@@ -964,11 +962,11 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 	delete(s.segGroupFilter, segID)
 	delete(s.segQueueFilter, segID)
 	for _, sc := range committedCanceled {
-		s.decDBCountsMetaLocked(sc.queueID, sc.groupIDHash, sc.flags)
+		s.decDBCountsMetaLocked(sc.queueID)
 		s.decBacklogMetaLocked(sc.queueID, sc.encodedLen)
 	}
 	for _, m := range committedSurviving {
-		s.addSegFiltersMetaLocked(m.newRef.SegmentID, m.queueID, m.exactVal.GroupIDHash, m.exactVal.Flags)
+		s.addSegFiltersMetaLocked(m.newRef.SegmentID, m.queueID, m.exactVal.GroupID, m.exactVal.Flags)
 	}
 	for dstSeg, d := range committedDeltas {
 		base, exists := s.manifests[dstSeg]
