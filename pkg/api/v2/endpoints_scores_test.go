@@ -396,6 +396,13 @@ func TestScoreMetadataUpdate(t *testing.T) {
 
 	_, err = ScoreMetadataUpdate(strings.Repeat("a", metadata.MaxScoreNameByteLength+1), 1.0)
 	require.Error(t, err)
+
+	expUpdate, err := ScoreMetadataUpdateWithExperiment("accuracy", 0.85, "model-routing")
+	require.NoError(t, err)
+	require.Equal(t, metadata.Values{
+		"value":      json.RawMessage(`0.85`),
+		"experiment": json.RawMessage(`"model-routing"`),
+	}, expUpdate.RawUpdate.Values)
 }
 
 func TestScoreExperimentMetadataUpdate(t *testing.T) {
