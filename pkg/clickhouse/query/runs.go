@@ -22,18 +22,23 @@ const (
 	queued_at, started_at, ended_at, status,
 	output,
 	error,
-	event_ids, is_deferred, defer_parent_fn_slug, trace_id, app_name, function_slug`
+	event_ids, is_deferred, defer_parent_fn_slug, trace_id, app_name, function_slug,
+	attributes['_inngest.batch.id'] AS batch_id,
+	attributes['_inngest.cron.schedule'] AS cron_schedule`
 
 	openRunSelectCols = `account_id, env_id, app_id, function_id, run_id,
 	queued_at, started_at, ended_at, status,
 	CAST(NULL, 'Nullable(String)') AS output,
 	CAST(NULL, 'Nullable(String)') AS error,
-	event_ids, is_deferred, defer_parent_fn_slug, trace_id, app_name, function_slug`
+	event_ids, is_deferred, defer_parent_fn_slug, trace_id, app_name, function_slug,
+	attributes['_inngest.batch.id'] AS batch_id,
+	attributes['_inngest.cron.schedule'] AS cron_schedule`
 
 	outerRunSelectCols = `account_id, env_id, app_id, function_id, run_id,
 	queued_at, started_at, ended_at, status,
 	output, error,
-	event_ids, is_deferred, defer_parent_fn_slug, trace_id, app_name, function_slug`
+	event_ids, is_deferred, defer_parent_fn_slug, trace_id, app_name, function_slug,
+	batch_id, cron_schedule`
 )
 
 // runStatusToStepStatusString maps a cqrs.TraceRun filter's RunStatus back
@@ -133,7 +138,7 @@ var (
 // `Running`). Timestamps are bound as millisecond Unix integers via
 // fromUnixTimestamp64Milli(?) to avoid clickhouse-go/v2's positional time.Time
 // second truncation.
-func buildRunsBaseWhere(filter cqrs.GetTraceRunFilter) (baseWhere string, baseArgs []any, statusWhere string, statusArgs []any, hasActiveStatus bool, tsField string, noMatch bool) {
+func buildRunsBaseWhere(filter cqrs.GetTraceRunFilter, includeSkipped bool) (baseWhere string, baseArgs []any, statusWhere string, statusArgs []any, hasActiveStatus bool, tsField string, noMatch bool) {
 	where := []string{"account_id = ?", "env_id = ?"}
 	args := []any{filter.AccountID.String(), filter.WorkspaceID.String()}
 
@@ -175,6 +180,12 @@ func buildRunsBaseWhere(filter cqrs.GetTraceRunFilter) (baseWhere string, baseAr
 			statusArgs = append(statusArgs, v)
 		}
 		statusWhere = fmt.Sprintf("status IN (%s)", makePlaceholders(len(statusValues)))
+	} else if !includeSkipped {
+		// Mirror primary CQRS: ordinary unfiltered run lists omit skipped runs
+		// unless IncludeSkipped is explicitly requested (or Status filters for
+		// RunStatusSkipped above).
+		statusWhere = "status != ?"
+		statusArgs = []any{enums.StepStatusSkipped.String()}
 	}
 
 	tsField = runTimeFieldColumn(filter.TimeField)
@@ -200,9 +211,57 @@ func buildRunsBaseWhere(filter cqrs.GetTraceRunFilter) (baseWhere string, baseAr
 	return strings.Join(where, " AND "), args, statusWhere, statusArgs, hasActiveStatus, tsField, false
 }
 
-// buildRunsCursorSeek decodes a request cursor into a keyset-pagination
-// predicate keyed on (orderCol, orderDir, run_id ASC).
-func buildRunsCursorSeek(cursorStr, orderCol, orderDir string) (string, []any, error) {
+type runOrderSpec struct {
+	col string
+	dir string
+}
+
+func resolveRunOrderSpecs(order []cqrs.GetTraceRunOrder, fallbackTimeField enums.TraceRunTime) []runOrderSpec {
+	if len(order) == 0 {
+		return []runOrderSpec{{col: runTimeFieldColumn(fallbackTimeField), dir: "DESC"}}
+	}
+	seen := make(map[string]struct{}, len(order))
+	specs := make([]runOrderSpec, 0, len(order))
+	for _, o := range order {
+		col := runTimeFieldColumn(o.Field)
+		if _, dup := seen[col]; dup {
+			continue
+		}
+		seen[col] = struct{}{}
+		dir := "DESC"
+		if o.Direction == enums.TraceRunOrderAsc {
+			dir = "ASC"
+		}
+		specs = append(specs, runOrderSpec{col: col, dir: dir})
+	}
+	if len(specs) == 0 {
+		return []runOrderSpec{{col: runTimeFieldColumn(fallbackTimeField), dir: "DESC"}}
+	}
+	return specs
+}
+
+// runOrderColExpr normalizes nullable run timestamp columns (started_at,
+// ended_at) to Unix epoch 0 when NULL so ORDER BY and keyset seek predicates
+// compare deterministically without SQL NULL absorption.
+func runOrderColExpr(col string) string {
+	if col == "queued_at" {
+		return col
+	}
+	return fmt.Sprintf("coalesce(%s, fromUnixTimestamp64Milli(0))", col)
+}
+
+func formatRunOrderBy(specs []runOrderSpec) string {
+	parts := make([]string, 0, len(specs)+1)
+	for _, s := range specs {
+		parts = append(parts, runOrderColExpr(s.col)+" "+s.dir)
+	}
+	parts = append(parts, "run_id ASC")
+	return strings.Join(parts, ", ")
+}
+
+// buildRunsCursorSeek decodes a request cursor into a lexicographic keyset
+// predicate matching (specs..., run_id ASC).
+func buildRunsCursorSeek(cursorStr string, specs []runOrderSpec) (string, []any, error) {
 	if cursorStr == "" {
 		return "", nil, nil
 	}
@@ -210,42 +269,96 @@ func buildRunsCursorSeek(cursorStr, orderCol, orderDir string) (string, []any, e
 	if err := cur.Decode(cursorStr); err != nil {
 		return "", nil, fmt.Errorf("chquery: decoding runs cursor: %w", err)
 	}
-	tc := cur.Find(orderCol)
-	if tc == nil || cur.ID == "" {
+	if cur.ID == "" {
 		return "", nil, nil
 	}
-	where, args := runsSeek(orderCol, orderDir, time.UnixMilli(tc.Value), cur.ID)
+	vals := make([]int64, 0, len(specs))
+	usedSpecs := make([]runOrderSpec, 0, len(specs))
+	for _, s := range specs {
+		tc := cur.Find(s.col)
+		if tc == nil {
+			break
+		}
+		usedSpecs = append(usedSpecs, s)
+		vals = append(vals, tc.Value)
+	}
+	if len(usedSpecs) == 0 {
+		return "", nil, nil
+	}
+	where, args := runsSeek(usedSpecs, vals, cur.ID)
 	return where, args, nil
 }
 
-// runsSeek builds the keyset-pagination predicate for rows after (val, runID)
-// in (orderCol orderDir, run_id ASC) order using millisecond precision.
-func runsSeek(orderCol, orderDir string, val time.Time, runID string) (string, []any) {
-	cmp := ">"
-	if orderDir == "DESC" {
-		cmp = "<"
+// runsSeek builds a lexicographic keyset-pagination predicate for rows after
+// (vals..., runID) in (specs..., run_id ASC) order using millisecond precision.
+func runsSeek(specs []runOrderSpec, vals []int64, runID string) (string, []any) {
+	var (
+		branches []string
+		args     []any
+	)
+	for i := range specs {
+		var parts []string
+		for j := 0; j < i; j++ {
+			parts = append(parts, fmt.Sprintf("%s = fromUnixTimestamp64Milli(?)", runOrderColExpr(specs[j].col)))
+			args = append(args, vals[j])
+		}
+		cmp := ">"
+		if specs[i].dir == "DESC" {
+			cmp = "<"
+		}
+		parts = append(parts, fmt.Sprintf("%s %s fromUnixTimestamp64Milli(?)", runOrderColExpr(specs[i].col), cmp))
+		args = append(args, vals[i])
+		branches = append(branches, "("+strings.Join(parts, " AND ")+")")
 	}
-	ms := val.UnixMilli()
-	return fmt.Sprintf("(%s %s fromUnixTimestamp64Milli(?) OR (%s = fromUnixTimestamp64Milli(?) AND run_id > ?))", orderCol, cmp, orderCol), []any{ms, ms, runID}
+
+	// Tie-breaker branch: all sort columns equal AND run_id > ?
+	var tieParts []string
+	for j := range specs {
+		tieParts = append(tieParts, fmt.Sprintf("%s = fromUnixTimestamp64Milli(?)", runOrderColExpr(specs[j].col)))
+		args = append(args, vals[j])
+	}
+	tieParts = append(tieParts, "run_id > ?")
+	args = append(args, runID)
+	branches = append(branches, "("+strings.Join(tieParts, " AND ")+")")
+
+	return "(" + strings.Join(branches, " OR ") + ")", args
 }
 
-func runOrderTime(r *cqrs.TraceRun, orderCol string) time.Time {
+func runOrderTimeMs(r *cqrs.TraceRun, orderCol string) int64 {
+	var t time.Time
 	switch orderCol {
 	case "started_at":
-		return r.StartedAt
+		t = r.StartedAt
 	case "ended_at":
-		return r.EndedAt
+		t = r.EndedAt
 	default:
-		return r.QueuedAt
+		t = r.QueuedAt
 	}
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixMilli()
 }
 
-func encodeRunsCursor(r *cqrs.TraceRun, orderCol string) (string, error) {
+func runOrderValues(r *cqrs.TraceRun, specs []runOrderSpec) []int64 {
+	vals := make([]int64, len(specs))
+	for i, s := range specs {
+		vals[i] = runOrderTimeMs(r, s.col)
+	}
+	return vals
+}
+
+func encodeRunsCursor(r *cqrs.TraceRun, specs []runOrderSpec) (string, error) {
+	cursors := make(map[string]cqrs.TraceCursor, len(specs))
+	for _, s := range specs {
+		cursors[s.col] = cqrs.TraceCursor{
+			Field: s.col,
+			Value: runOrderTimeMs(r, s.col),
+		}
+	}
 	c := cqrs.TracePageCursor{
-		ID: r.RunID,
-		Cursors: map[string]cqrs.TraceCursor{
-			orderCol: {Field: orderCol, Value: runOrderTime(r, orderCol).UnixMilli()},
-		},
+		ID:      r.RunID,
+		Cursors: cursors,
 	}
 	return c.Encode()
 }
@@ -469,13 +582,13 @@ type runsQuery struct {
 // no output/error whenever OutputExprList is non-empty. Similarly, filtering on
 // ended_at or terminal-only statuses can never match open runs. In those cases
 // includeOpenRuns is false so ClickHouse skips open_runs FINAL entirely.
-func buildRunsQuery(ctx context.Context, filter cqrs.GetTraceRunFilter) (runsQuery, error) {
+func buildRunsQuery(ctx context.Context, filter cqrs.GetTraceRunFilter, includeSkipped bool) (runsQuery, error) {
 	expHandler, err := run.NewExpressionHandler(ctx, run.WithExpressionHandlerBlob(filter.CEL, "\n"))
 	if err != nil {
 		return runsQuery{}, fmt.Errorf("%w: %v", cqrs.ErrInvalidRunExpression, err)
 	}
 
-	baseWhere, baseArgs, statusWhere, statusArgs, hasActiveStatus, tsField, noMatch := buildRunsBaseWhere(filter)
+	baseWhere, baseArgs, statusWhere, statusArgs, hasActiveStatus, tsField, noMatch := buildRunsBaseWhere(filter, includeSkipped)
 	if noMatch {
 		return runsQuery{noMatch: true}, nil
 	}
@@ -561,7 +674,7 @@ func (m *Manager) GetTraceRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]
 	}
 	opt.Filter = resolvedFilter
 
-	rq, err := buildRunsQuery(ctx, opt.Filter)
+	rq, err := buildRunsQuery(ctx, opt.Filter, opt.IncludeSkipped)
 	if err != nil {
 		return nil, err
 	}
@@ -569,18 +682,9 @@ func (m *Manager) GetTraceRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]
 		return []*cqrs.TraceRun{}, nil
 	}
 
-	orderCol := runTimeFieldColumn(opt.Filter.TimeField)
-	orderDir := "DESC"
-	for _, o := range opt.Order {
-		if o.Field == opt.Filter.TimeField {
-			if o.Direction == enums.TraceRunOrderAsc {
-				orderDir = "ASC"
-			}
-			break
-		}
-	}
+	orderSpecs := resolveRunOrderSpecs(opt.Order, opt.Filter.TimeField)
 
-	seekWhere, seekArgs, err := buildRunsCursorSeek(opt.Cursor, orderCol, orderDir)
+	seekWhere, seekArgs, err := buildRunsCursorSeek(opt.Cursor, orderSpecs)
 	if err != nil {
 		return nil, err
 	}
@@ -612,7 +716,7 @@ func (m *Manager) GetTraceRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]
 				batchLimit = remaining + 1
 			}
 		}
-		scanned, last, err := m.getTraceRunsBatch(ctx, opt, rq, orderCol, orderDir, seekWhere, seekArgs, batchLimit, scanCap, hasScanCap, &out)
+		scanned, last, err := m.getTraceRunsBatch(ctx, opt, rq, orderSpecs, seekWhere, seekArgs, batchLimit, scanCap, hasScanCap, &out)
 		if err != nil {
 			return nil, err
 		}
@@ -621,7 +725,7 @@ func (m *Manager) GetTraceRuns(ctx context.Context, opt cqrs.GetTraceRunOpt) ([]
 		if full || rq.matcher == nil || batchLimit == 0 || scanned < batchLimit {
 			return out, nil
 		}
-		seekWhere, seekArgs = runsSeek(orderCol, orderDir, runOrderTime(last, orderCol), last.RunID)
+		seekWhere, seekArgs = runsSeek(orderSpecs, runOrderValues(last, orderSpecs), last.RunID)
 	}
 }
 
@@ -629,7 +733,8 @@ func (m *Manager) getTraceRunsBatch(
 	ctx context.Context,
 	opt cqrs.GetTraceRunOpt,
 	rq runsQuery,
-	orderCol, orderDir, seekWhere string,
+	orderSpecs []runOrderSpec,
+	seekWhere string,
 	seekArgs []any,
 	limit uint,
 	scanCap uint,
@@ -652,11 +757,12 @@ func (m *Manager) getTraceRunsBatch(
 		outerCols += ", inputs"
 	}
 
-	// For queued_at, every span of a run shares the same run_queued_at, so
-	// pushing keyset seek into each arm preserves partition/minmax pruning.
-	// For started_at/ended_at, apply seek after LIMIT 1 BY run_id so a stale
-	// duplicate row with an earlier timestamp cannot leak onto a later page.
-	pushSeekInner := seekWhere != "" && orderCol == "queued_at"
+	// For a single queued_at sort, every span of a run shares the same
+	// run_queued_at, so pushing keyset seek into each arm preserves
+	// partition/minmax pruning. For started_at/ended_at or multi-column sorts,
+	// apply seek after LIMIT 1 BY run_id so a stale duplicate row cannot leak
+	// onto a later page.
+	pushSeekInner := seekWhere != "" && len(orderSpecs) == 1 && orderSpecs[0].col == "queued_at"
 
 	closedWhere := rq.closedWhere
 	closedArgs := append([]any{}, rq.closedArgs...)
@@ -730,8 +836,8 @@ func (m *Manager) getTraceRunsBatch(
 SELECT %s
 FROM (%s
 )%s
-ORDER BY %s %s, run_id ASC`,
-		outerCols, dedupSubquery, outerWhere, orderCol, orderDir,
+ORDER BY %s`,
+		outerCols, dedupSubquery, outerWhere, formatRunOrderBy(orderSpecs),
 	)
 
 	if limit > 0 {
@@ -788,7 +894,7 @@ ORDER BY %s %s, run_id ASC`,
 			last = trun
 		}
 
-		trun.Cursor, err = encodeRunsCursor(trun, orderCol)
+		trun.Cursor, err = encodeRunsCursor(trun, orderSpecs)
 		if err != nil {
 			return 0, nil, fmt.Errorf("chquery: encoding run cursor: %w", err)
 		}
@@ -828,7 +934,7 @@ func (m *Manager) GetTraceRunsCount(ctx context.Context, opt cqrs.GetTraceRunOpt
 	}
 	opt.Filter = resolvedFilter
 
-	rq, err := buildRunsQuery(ctx, opt.Filter)
+	rq, err := buildRunsQuery(ctx, opt.Filter, opt.IncludeSkipped)
 	if err != nil {
 		return 0, err
 	}
@@ -1055,6 +1161,8 @@ func scanTraceRunOutput(rows chdriver.Rows, extra ...any) (*cqrs.TraceRun, runOu
 		traceID           *string
 		appName           string
 		functionSlug      string
+		batchIDStr        string
+		cronScheduleStr   string
 	)
 	dest := append([]any{
 		&accountID, &envID, &appID, &functionID, &runID,
@@ -1062,6 +1170,7 @@ func scanTraceRunOutput(rows chdriver.Rows, extra ...any) (*cqrs.TraceRun, runOu
 		&outputJSON, &errorJSON,
 		&eventIDs, &isDeferred, &deferParentFnSlug, &traceID,
 		&appName, &functionSlug,
+		&batchIDStr, &cronScheduleStr,
 	}, extra...)
 	if err := rows.Scan(dest...); err != nil {
 		return nil, runOutput{}, err
@@ -1084,6 +1193,22 @@ func scanTraceRunOutput(rows chdriver.Rows, extra ...any) (*cqrs.TraceRun, runOu
 		triggerIDs = eventIDs
 	}
 
+	var (
+		batchID      *ulid.ULID
+		isBatch      bool
+		cronSchedule *string
+	)
+	if batchIDStr != "" {
+		if parsed, err := ulid.Parse(batchIDStr); err == nil {
+			batchID = &parsed
+			isBatch = true
+		}
+	}
+	if cronScheduleStr != "" {
+		cron := cronScheduleStr
+		cronSchedule = &cron
+	}
+
 	return &cqrs.TraceRun{
 		AccountID:               accountID,
 		WorkspaceID:             envID,
@@ -1097,6 +1222,9 @@ func scanTraceRunOutput(rows chdriver.Rows, extra ...any) (*cqrs.TraceRun, runOu
 		Output:                  cqrs.SpanOutputEnvelope(out.data, out.err),
 		Status:                  runStatus,
 		TriggerIDs:              triggerIDs,
+		IsBatch:                 isBatch,
+		BatchID:                 batchID,
+		CronSchedule:            cronSchedule,
 		IsDeferred:              isDeferred,
 		DeferParentFunctionSlug: nullableString(deferParentFnSlug),
 		AppName:                 appName,

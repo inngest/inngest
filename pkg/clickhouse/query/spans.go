@@ -117,9 +117,25 @@ ORDER BY start_time ASC, span_id ASC`,
 		candidates = append(candidates, rootCandidate{span: span, genuineRoot: true})
 	}
 
-	root := selectRootSpan(candidates)
+	root, genuine := selectRootSpan(candidates)
 	if root == nil {
 		return nil, fmt.Errorf("chquery: no root span found for run %s", runID)
+	}
+	if !genuine {
+		// While a run is still in-flight, the true executor.run root hasn't
+		// been written yet, so executor.run.started/queued and any completed
+		// or waiting steps all share the same unresolved parent_span_id.
+		// Attach all non-lifecycle orphaned spans under the selected fallback
+		// root in start_time order so running traces never hide their steps.
+		for _, c := range candidates {
+			if c.span == root {
+				continue
+			}
+			if c.span.Name == tracingv3.SpanNameRunQueued || c.span.Name == tracingv3.SpanNameRunStarted {
+				continue
+			}
+			root.Children = append(root.Children, c.span)
+		}
 	}
 	return root, nil
 }
@@ -213,11 +229,11 @@ type rootCandidate struct {
 // parent. A genuinely rootless span always wins. Before a run finishes,
 // none exists yet, so deterministically prefer executor.run.started over
 // executor.run.queued instead.
-func selectRootSpan(candidates []rootCandidate) *cqrs.OtelSpan {
+func selectRootSpan(candidates []rootCandidate) (*cqrs.OtelSpan, bool) {
 	var started, queued, first *cqrs.OtelSpan
 	for _, c := range candidates {
 		if c.genuineRoot {
-			return c.span
+			return c.span, true
 		}
 		if first == nil {
 			first = c.span
@@ -234,12 +250,12 @@ func selectRootSpan(candidates []rootCandidate) *cqrs.OtelSpan {
 		}
 	}
 	if started != nil {
-		return started
+		return started, false
 	}
 	if queued != nil {
-		return queued
+		return queued, false
 	}
-	return first
+	return first, false
 }
 
 // GetSpanOutput backs Query.RunTraceSpanOutputByID's preview path.
@@ -361,15 +377,23 @@ func (m *Manager) GetStepSpanByStepID(ctx context.Context, runID ulid.ULID, step
 		stepID,
 	)
 
+	// Prefer finalized executor.step spans over discovery / pause_started
+	// markers, and among finalized attempts select the latest attempt (falling
+	// back to latest end_time / ingested_at) so retried steps that eventually
+	// succeed return the final Completed span instead of an earlier Errored one.
 	query := fmt.Sprintf(`
 SELECT %s
 FROM run_trace_spans
 WHERE %s
-ORDER BY if(name = ?, 0, 1) ASC, start_time ASC
+ORDER BY
+  if(name = ?, 0, 1) ASC,
+  coalesce(toInt64OrNull(attributes[?]), -1) DESC,
+  end_time DESC,
+  ingested_at DESC
 LIMIT 1`,
 		spanSelectCols, strings.Join(where, " AND "),
 	)
-	args = append(args, meta.SpanNameStep)
+	args = append(args, meta.SpanNameStep, meta.Attrs.StepAttempt.Key())
 
 	rows, err := m.conn.Query(ctx, query, args...)
 	if err != nil {
