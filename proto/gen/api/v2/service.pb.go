@@ -13475,7 +13475,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\v\n" +
 	"\aWARNING\x10\x02\x12\b\n" +
-	"\x04INFO\x10\x032\xf4\xd9\x02\n" +
+	"\x04INFO\x10\x032\xef\xd9\x02\n" +
 	"\x02V2\x12\xbc\x02\n" +
 	"\x06Health\x12\x15.api.v2.HealthRequest\x1a\x16.api.v2.HealthResponse\"\x82\x02\x92A\xef\x01\n" +
 	"\bInternal\x12\fHealth check\x1a,Returns the health status of the API serviceJR\n" +
@@ -13596,11 +13596,10 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x1f\x1a\x1d#/definitions/v2ErrorResponseb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13accounts:read:usage\x82\xd3\xe4\x93\x02\x10\x12\x0e/account/usage\x12\x93\v\n" +
-	"\x13GetComputeAllowance\x12\".api.v2.GetComputeAllowanceRequest\x1a#.api.v2.GetComputeAllowanceResponse\"\xb2\n" +
-	"\x92A\xf1\t\n" +
-	"\aAccount\n" +
-	"\x04Beta\x12\x15Get compute allowance\x1a\xaf\x05Returns the account's monthly compute allowance on the Free plan: 100 vCPU-hours and 100 GiB-hours a month, shared by hosted apps, sandboxes and builds. When an account uses either one, Inngest stops its compute until the allowance resets at 00:00 UTC on the 1st. Usage is checked every 5 minutes, so it can pass a limit a few minutes before cutOff turns true. Paid plans, and free accounts with compute limits set by Inngest, have no allowance: applies is false and the limits and usage are omitted, except for an account that upgraded and is still cut off, which gets them until the next check restores it, within 5 minutes. Only available in Inngest Cloud. The dev server returns 501.JK\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13accounts:read:usage\x82\xd3\xe4\x93\x02\x10\x12\x0e/account/usage\x12\x8e\v\n" +
+	"\x13GetComputeAllowance\x12\".api.v2.GetComputeAllowanceRequest\x1a#.api.v2.GetComputeAllowanceResponse\"\xad\n" +
+	"\x92A\xec\t\n" +
+	"\bInternal\x12\x15Get compute allowance\x1a\xaf\x05Returns the account's monthly compute allowance on the Free plan: 100 vCPU-hours and 100 GiB-hours a month, shared by hosted apps, sandboxes and builds. When an account uses either one, Inngest stops its compute until the allowance resets at 00:00 UTC on the 1st. Usage is checked every 5 minutes, so it can pass a limit a few minutes before cutOff turns true. Paid plans, and free accounts with compute limits set by Inngest, have no allowance: applies is false and the limits and usage are omitted, except for an account that upgraded and is still cut off, which gets them until the next check restores it, within 5 minutes. Only available in Inngest Cloud. The dev server returns 501.JK\n" +
 	"\x03200\x12D\n" +
 	"\x11Compute allowance\x12/\n" +
 	"-\x1a+#/definitions/v2GetComputeAllowanceResponseJR\n" +

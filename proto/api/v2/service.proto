@@ -518,8 +518,7 @@ service V2 {
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Get compute allowance"
       description: "Returns the account's monthly compute allowance on the Free plan: 100 vCPU-hours and 100 GiB-hours a month, shared by hosted apps, sandboxes and builds. When an account uses either one, Inngest stops its compute until the allowance resets at 00:00 UTC on the 1st. Usage is checked every 5 minutes, so it can pass a limit a few minutes before cutOff turns true. Paid plans, and free accounts with compute limits set by Inngest, have no allowance: applies is false and the limits and usage are omitted, except for an account that upgraded and is still cut off, which gets them until the next check restores it, within 5 minutes. Only available in Inngest Cloud. The dev server returns 501."
-      tags: "Account"
-      tags: "Beta"
+      tags: "Internal"
       security: {
         security_requirement: {
           key: "BearerAuth"

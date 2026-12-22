@@ -87,7 +87,7 @@ func (s *Service) GetComputeAllowance(ctx context.Context, req *apiv2.GetCompute
 		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited, "API rate limit exceeded. The request was rejected and no compute allowance was fetched.")
 	}
 	return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented,
-		"The compute allowance is only available in Inngest Cloud. Run: inngest api --prod get-compute-allowance")
+		"The compute allowance is only available in Inngest Cloud.")
 }
 
 func (s *Service) FetchAccountEventKeys(ctx context.Context, req *apiv2.FetchAccountEventKeysRequest) (*apiv2.FetchAccountEventKeysResponse, error) {
