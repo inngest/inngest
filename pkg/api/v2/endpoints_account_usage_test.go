@@ -13,10 +13,15 @@ func TestHTTPGateway_GetAccountUsageCloudOnly(t *testing.T) {
 	handler, err := newTestHTTPHandler(t.Context(), ServiceOptions{}, HTTPHandlerOptions{})
 	require.NoError(t, err)
 
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v2/account/usage", nil))
-	require.Equal(t, http.StatusNotImplemented, rec.Code, rec.Body.String())
-	require.JSONEq(t, `{"errors":[{"code":"not_implemented","message":"Account usage is only available in Inngest Cloud. Run: inngest api --prod get-account-usage"}]}`, rec.Body.String())
+	for path, message := range map[string]string{
+		"/v2/account/usage":             "Account usage is only available in Inngest Cloud. Run: inngest api --prod get-account-usage",
+		"/v2/account/compute-allowance": "The compute allowance is only available in Inngest Cloud. Run: inngest api --prod get-compute-allowance",
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusNotImplemented, rec.Code, rec.Body.String())
+		require.JSONEq(t, `{"errors":[{"code":"not_implemented","message":"`+message+`"}]}`, rec.Body.String())
+	}
 }
 
 func TestHTTPGateway_GetAccountUsageRateLimited(t *testing.T) {

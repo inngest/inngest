@@ -82,6 +82,14 @@ func (s *Service) GetAccountUsage(ctx context.Context, req *apiv2.GetAccountUsag
 		"Account usage is only available in Inngest Cloud. Run: inngest api --prod get-account-usage")
 }
 
+func (s *Service) GetComputeAllowance(ctx context.Context, req *apiv2.GetComputeAllowanceRequest) (*apiv2.GetComputeAllowanceResponse, error) {
+	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_GetComputeAllowance_FullMethodName); result.Limited {
+		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited, "API rate limit exceeded. The request was rejected and no compute allowance was fetched.")
+	}
+	return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented,
+		"The compute allowance is only available in Inngest Cloud. Run: inngest api --prod get-compute-allowance")
+}
+
 func (s *Service) FetchAccountEventKeys(ctx context.Context, req *apiv2.FetchAccountEventKeysRequest) (*apiv2.FetchAccountEventKeysResponse, error) {
 	// Extract environment from X-Inngest-Env header
 	envName := s.base.GetInngestEnvHeader(ctx)

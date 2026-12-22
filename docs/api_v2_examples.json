@@ -52,6 +52,24 @@
       }
     }
   },
+  "/account/compute-allowance": {
+    "get": {
+      "200": {
+        "data": {
+          "applies": true,
+          "cutOff": false,
+          "vcpuHoursUsed": 37.4,
+          "vcpuHoursLimit": "100",
+          "memoryGibHoursUsed": 74.8,
+          "memoryGibHoursLimit": "100",
+          "resetsAt": "2027-01-01T00:00:00Z"
+        },
+        "metadata": {
+          "fetchedAt": "2026-12-22T12:00:00Z"
+        }
+      }
+    }
+  },
   "/apps/{appId}": {
     "get": {
       "200": {

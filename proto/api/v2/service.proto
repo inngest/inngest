@@ -507,6 +507,94 @@ service V2 {
     };
   }
 
+  rpc GetComputeAllowance(GetComputeAllowanceRequest) returns (GetComputeAllowanceResponse) {
+    option (google.api.http) = {
+      get: "/account/compute-allowance"
+    };
+    option (authz) = {
+      require_authz: true
+      permission: "accounts:read:usage"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "Get compute allowance"
+      description: "Returns the account's monthly compute allowance on the Free plan: 100 vCPU-hours and 100 GiB-hours a month, shared by hosted apps, sandboxes and builds. When an account uses either one, Inngest stops its compute until the allowance resets at 00:00 UTC on the 1st. Usage is checked every 5 minutes, so it can pass a limit a few minutes before cutOff turns true. Paid plans, and free accounts with compute limits set by Inngest, have no allowance: applies is false and the limits and usage are omitted. Only available in Inngest Cloud. The dev server returns 501."
+      tags: "Account"
+      tags: "Beta"
+      security: {
+        security_requirement: {
+          key: "BearerAuth"
+          value: {}
+        }
+      }
+      responses: {
+        key: "200"
+        value: {
+          description: "Compute allowance"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2GetComputeAllowanceResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "401"
+        value: {
+          description: "Unauthorized - authentication required"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "403"
+        value: {
+          description: "Forbidden - Insufficient permissions"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "429"
+        value: {
+          description: "Too Many Requests - API rate limit exceeded"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "500"
+        value: {
+          description: "Internal Server Error"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+      responses: {
+        key: "501"
+        value: {
+          description: "Not Implemented - the compute allowance is only available in Inngest Cloud"
+          schema: {
+            json_schema: {
+              ref: "#/definitions/v2ErrorResponse"
+            }
+          }
+        }
+      }
+    };
+  }
+
   rpc FetchAccountEnvs(FetchAccountEnvsRequest) returns (FetchAccountEnvsResponse) {
     option (google.api.http) = {
       get: "/envs"
@@ -4017,6 +4105,51 @@ message AccountUsageLimits {
 
 message GetAccountUsageResponse {
   AccountUsage data = 1;
+  ResponseMetadata metadata = 2;
+}
+
+message GetComputeAllowanceRequest {}
+
+message ComputeAllowance {
+  bool applies = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Whether the allowance applies: the account is on the Free plan and Inngest hasn't set its compute limits"
+    }
+  ];
+  bool cut_off = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Whether the account used the allowance and its hosted apps, sandboxes and builds can't run until resetsAt. An account that upgraded stays cut off for up to 5 minutes, until the next check restores it"
+    }
+  ];
+  optional double vcpu_hours_used = 3 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "vCPU-hours used this month. Omitted when the allowance doesn't apply or usage couldn't be read"
+    }
+  ];
+  optional int64 vcpu_hours_limit = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "vCPU-hours included each month. Omitted when the allowance doesn't apply"
+    }
+  ];
+  optional double memory_gib_hours_used = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Memory GiB-hours used this month, where a GiB is 1024 MiB. Omitted when the allowance doesn't apply or usage couldn't be read"
+    }
+  ];
+  optional int64 memory_gib_hours_limit = 6 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Memory GiB-hours included each month. Omitted when the allowance doesn't apply"
+    }
+  ];
+  google.protobuf.Timestamp resets_at = 7 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "When the month's usage resets and a cut-off account can use compute again: 00:00 UTC on the 1st of next month"
+    }
+  ];
+}
+
+message GetComputeAllowanceResponse {
+  ComputeAllowance data = 1;
   ResponseMetadata metadata = 2;
 }
 
