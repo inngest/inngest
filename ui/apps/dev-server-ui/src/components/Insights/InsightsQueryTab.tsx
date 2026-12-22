@@ -334,7 +334,9 @@ export function renderCell(
         return (
           <CopyableCell value={value}>
             <LinkCell
-              className={correlatedSession.role === 'id' ? 'font-mono' : undefined}
+              className={
+                correlatedSession.role === 'id' ? 'font-mono' : undefined
+              }
               href={href}
             >
               {value}

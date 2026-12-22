@@ -3,18 +3,25 @@ import type {
   AgentStats,
   AgentSummary,
 } from '@inngest/components/Agents/agentTypes';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
+
+import { client } from '@/store/baseApi';
+import {
+  agentStatsSql,
+  agentStepsSql,
+  type AgentStatsRow,
+  type AgentStepsRow,
+} from '@inngest/components/Agents/sql';
+
 import {
   defaultThreadFilters,
   devServerThreadsScope,
-  sinceSql,
   threadTotalsSql,
   toThreadTotals,
   type ThreadTotals,
   type ThreadTotalsRow,
 } from '@inngest/components/Agents/threadsQuery';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
 
-import { client } from '@/store/baseApi';
 import { queryInsights } from './insights';
 
 const functionsQuery = `
@@ -42,50 +49,7 @@ type FunctionsResult = {
   }>;
 };
 
-function since(column: string, time: string, now: number): string {
-  const start = sinceSql(time, now);
-  return start ? ` AND ${column} >= ${start}` : '';
-}
-
-// Aliases must not shadow a column another aggregate reads. The window bounds
-// the counts; last activity is the agent's latest ever.
-const statsSql = (time: string, now: number) => {
-  const inWindow = `queued_at >= ${
-    sinceSql(time, now) ?? 'toDateTime64(0, 3)'
-  }`;
-  return `
-SELECT
-  function_slug,
-  uniqExactIf(sessions.id[indexOf(sessions.key, 'agent_session')], ${inWindow}) AS threads,
-  countIf(${inWindow}) AS runs,
-  countIf(status = 'Failed' AND ${inWindow}) AS failed_runs,
-  max(coalesce(ended_at, started_at, queued_at)) AS last_activity_at
-FROM runs
-WHERE has(sessions.key, 'agent_session')
-GROUP BY function_slug
-`;
-};
-
-const stepsSql = (time: string, now: number) => `
-SELECT
-  r.function_slug AS fn,
-  avgIf(dateDiff('millisecond', s.started_at, s.ended_at), s.id LIKE 'agent:model:%') AS model_ms,
-  uniqExactIf(concat(s.run_id, extract(s.id, '^agent:([0-9]+\\.[0-9]+):')), s.id NOT LIKE 'agent:model:%') AS tool_calls
-FROM step_attempts s JOIN runs r ON r.id = s.run_id
-WHERE s.id LIKE 'agent:%'${since('s.started_at', time, now)}
-GROUP BY fn
-`;
-
-type StepsRow = { fn: string; model_ms: number | null; tool_calls: number };
-
-type StatsRow = {
-  function_slug: string;
-  threads: number;
-  runs: number;
-  failed_runs: number;
-  last_activity_at: string | null;
-};
-
+// Aliases must not shadow a column another aggregate reads.
 type Metadata = {
   type?: string;
   system?: string;
@@ -196,11 +160,10 @@ export function useAgents(time = '') {
   return useQuery({
     queryKey: ['agents', 'list', time],
     queryFn: async (): Promise<AgentSummary[]> => {
-      const now = Date.now();
       const [{ functions }, stats, steps] = await Promise.all([
         client.request<FunctionsResult>(functionsQuery),
-        queryInsights<StatsRow>(statsSql(time, now)),
-        queryInsights<StepsRow>(stepsSql(time, now)),
+        queryInsights<AgentStatsRow>(agentStatsSql(undefined, time)),
+        queryInsights<AgentStepsRow>(agentStepsSql(undefined, time)),
       ]);
       const stepsBySlug = new Map(steps.map((row) => [row.fn, row]));
       const bySlug = new Map<string, AgentStats>(

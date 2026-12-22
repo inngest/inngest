@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import { Link } from '@inngest/components/Link';
+import { Pill } from '@inngest/components/Pill';
+import { RiPauseCircleLine } from '@remixicon/react';
 
 import type { AgentConfig } from './agentTypes';
 import { Field, Panel } from './primitives';
@@ -81,7 +83,14 @@ export function AgentConfiguration({ agent, functionHref, threadsHref }: Props) 
 
   return (
     <div className="flex flex-col gap-6 p-6">
-      <h1 className="text-basis font-mono text-2xl">{agent.name}</h1>
+      <div className="flex items-center gap-3">
+        <h1 className="text-basis font-mono text-2xl">{agent.name}</h1>
+        {agent.paused && (
+          <Pill kind="warning" icon={<RiPauseCircleLine className="h-4 w-4" />} iconSide="left">
+            Paused
+          </Pill>
+        )}
+      </div>
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
         <div className="flex min-w-0 flex-1 flex-col gap-4">
           <Panel

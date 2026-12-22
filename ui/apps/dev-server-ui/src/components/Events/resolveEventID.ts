@@ -1,7 +1,4 @@
-import {
-  parseSearchWith,
-  stringifySearchWith,
-} from '@tanstack/react-router';
+import { parseSearchWith, stringifySearchWith } from '@tanstack/react-router';
 
 import { client } from '@/store/baseApi';
 
@@ -157,8 +154,7 @@ export async function withExternalEventIDFallback<T>(
     resolveExternalID?: ExternalEventResolver;
   },
 ): Promise<T> {
-  const resolveFn =
-    options?.resolveExternalID ?? defaultResolveExternalEventID;
+  const resolveFn = options?.resolveExternalID ?? defaultResolveExternalEventID;
 
   if (!isULID(eventID)) {
     const resolved = await resolveCoalesced(eventID, resolveFn);

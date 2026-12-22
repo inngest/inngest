@@ -115,16 +115,16 @@ export function createThreadReader(key: string, queries: Queries) {
   };
 }
 
-// The SQL condition for steps after a point. Times are compared as epoch
-// milliseconds, which both Insights return alike.
+// The SQL condition for steps after a point, over `step_attempts s`. Times are
+// compared as epoch milliseconds, which both Insights return alike.
 export function stepsAfterSql(after: StepsAfter | undefined, quote: (v: string) => string) {
   if (!after) return '';
-  const ended = 'toUnixTimestamp64Milli(ended_at)';
+  const ended = 'toUnixTimestamp64Milli(s.ended_at)';
   const past =
     after.runId === undefined || after.id === undefined
       ? `${ended} >= ${after.endedAt}`
-      : `(${ended}, run_id, id, attempt) > (${after.endedAt}, ${quote(after.runId)}, ${quote(
+      : `(${ended}, s.run_id, s.id, s.attempt) > (${after.endedAt}, ${quote(after.runId)}, ${quote(
           after.id
         )}, ${after.attempt ?? 0})`;
-  return ` AND (ended_at IS NULL OR ${past})`;
+  return ` AND (s.ended_at IS NULL OR ${past})`;
 }

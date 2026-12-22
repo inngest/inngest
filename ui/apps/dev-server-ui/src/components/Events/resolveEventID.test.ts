@@ -192,7 +192,9 @@ describe('resolveEventID', () => {
       const router = createRouter({
         routeTree,
         history: createMemoryHistory({
-          initialEntries: [`/event?eventID=${encodeURIComponent(rawID)}&page=2`],
+          initialEntries: [
+            `/event?eventID=${encodeURIComponent(rawID)}&page=2`,
+          ],
         }),
         parseSearch: parseDevServerSearch,
         stringifySearch: stringifyDevServerSearch,

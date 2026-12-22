@@ -53,6 +53,8 @@ import { Route as AuthedSettingsApiKeysIndexRouteImport } from './routes/_authed
 import { Route as AuthedSettingsIntegrationsIndexRouteImport } from './routes/_authed/settings/integrations/index'
 import { Route as AuthedSettingsOrganizationSplatRouteImport } from './routes/_authed/settings/organization/$'
 import { Route as AuthedSettingsUserSplatRouteImport } from './routes/_authed/settings/user/$'
+import { Route as AuthedEnvEnvSlugAgentsIndexRouteImport } from './routes/_authed/env/$envSlug/agents/index'
+import { Route as AuthedEnvEnvSlugAgentsFunctionSlugRouteImport } from './routes/_authed/env/$envSlug/agents/$functionSlug'
 import { Route as AuthedEnvEnvSlugAiOverviewIndexRouteImport } from './routes/_authed/env/$envSlug/ai-overview/index'
 import { Route as AuthedEnvEnvSlugAppsIndexRouteImport } from './routes/_authed/env/$envSlug/apps/index'
 import { Route as AuthedEnvEnvSlugAppsExternalIDRouteRouteImport } from './routes/_authed/env/$envSlug/apps/$externalID/route'
@@ -74,6 +76,8 @@ import { Route as AuthedEnvEnvSlugRunsIndexRouteImport } from './routes/_authed/
 import { Route as AuthedEnvEnvSlugSandboxesIndexRouteImport } from './routes/_authed/env/$envSlug/sandboxes/index'
 import { Route as AuthedEnvEnvSlugScoresIndexRouteImport } from './routes/_authed/env/$envSlug/scores/index'
 import { Route as AuthedEnvEnvSlugSessionsIndexRouteImport } from './routes/_authed/env/$envSlug/sessions/index'
+import { Route as AuthedEnvEnvSlugThreadsIndexRouteImport } from './routes/_authed/env/$envSlug/threads/index'
+import { Route as AuthedEnvEnvSlugThreadsThreadRouteImport } from './routes/_authed/env/$envSlug/threads/$thread'
 import { Route as AuthedEnvEnvSlugUnattachedSyncsIndexRouteImport } from './routes/_authed/env/$envSlug/unattached-syncs/index'
 import { Route as AuthedIntegrationsVercelCallbackIndexRouteImport } from './routes/_authed/integrations/vercel/callback/index'
 import { Route as AuthedSettingsIntegrationsDatadogIndexRouteImport } from './routes/_authed/settings/integrations/datadog/index'
@@ -351,6 +355,18 @@ const AuthedSettingsUserSplatRoute = AuthedSettingsUserSplatRouteImport.update({
   path: '/user/$',
   getParentRoute: () => AuthedSettingsRouteRoute,
 } as any)
+const AuthedEnvEnvSlugAgentsIndexRoute =
+  AuthedEnvEnvSlugAgentsIndexRouteImport.update({
+    id: '/agents/',
+    path: '/agents/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugAgentsFunctionSlugRoute =
+  AuthedEnvEnvSlugAgentsFunctionSlugRouteImport.update({
+    id: '/agents/$functionSlug',
+    path: '/agents/$functionSlug',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
 const AuthedEnvEnvSlugAiOverviewIndexRoute =
   AuthedEnvEnvSlugAiOverviewIndexRouteImport.update({
     id: '/ai-overview/',
@@ -475,6 +491,18 @@ const AuthedEnvEnvSlugSessionsIndexRoute =
   AuthedEnvEnvSlugSessionsIndexRouteImport.update({
     id: '/sessions/',
     path: '/sessions/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugThreadsIndexRoute =
+  AuthedEnvEnvSlugThreadsIndexRouteImport.update({
+    id: '/threads/',
+    path: '/threads/',
+    getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
+  } as any)
+const AuthedEnvEnvSlugThreadsThreadRoute =
+  AuthedEnvEnvSlugThreadsThreadRouteImport.update({
+    id: '/threads/$thread',
+    path: '/threads/$thread',
     getParentRoute: () => AuthedEnvEnvSlugRouteRoute,
   } as any)
 const AuthedEnvEnvSlugUnattachedSyncsIndexRoute =
@@ -782,6 +810,9 @@ export interface FileRoutesByFullPath {
   '/env/$envSlug/onboarding/$step': typeof AuthedEnvEnvSlugOnboardingStepRouteRouteWithChildren
   '/settings/integrations/neon/$step': typeof AuthedSettingsIntegrationsNeonStepRouteRouteWithChildren
   '/settings/integrations/supabase/$step': typeof AuthedSettingsIntegrationsSupabaseStepRouteRouteWithChildren
+  '/env/$envSlug/agents/$functionSlug': typeof AuthedEnvEnvSlugAgentsFunctionSlugRoute
+  '/env/$envSlug/threads/$thread': typeof AuthedEnvEnvSlugThreadsThreadRoute
+  '/env/$envSlug/agents/': typeof AuthedEnvEnvSlugAgentsIndexRoute
   '/env/$envSlug/ai-overview/': typeof AuthedEnvEnvSlugAiOverviewIndexRoute
   '/env/$envSlug/apps/': typeof AuthedEnvEnvSlugAppsIndexRoute
   '/env/$envSlug/compute/': typeof AuthedEnvEnvSlugComputeIndexRoute
@@ -797,6 +828,7 @@ export interface FileRoutesByFullPath {
   '/env/$envSlug/sandboxes/': typeof AuthedEnvEnvSlugSandboxesIndexRoute
   '/env/$envSlug/scores/': typeof AuthedEnvEnvSlugScoresIndexRoute
   '/env/$envSlug/sessions/': typeof AuthedEnvEnvSlugSessionsIndexRoute
+  '/env/$envSlug/threads/': typeof AuthedEnvEnvSlugThreadsIndexRoute
   '/env/$envSlug/unattached-syncs/': typeof AuthedEnvEnvSlugUnattachedSyncsIndexRoute
   '/integrations/vercel/callback/': typeof AuthedIntegrationsVercelCallbackIndexRoute
   '/settings/integrations/datadog/': typeof AuthedSettingsIntegrationsDatadogIndexRoute
@@ -877,6 +909,9 @@ export interface FileRoutesByTo {
   '/oauth/device': typeof AuthedOauthDeviceIndexRoute
   '/settings/api-keys': typeof AuthedSettingsApiKeysIndexRoute
   '/settings/integrations': typeof AuthedSettingsIntegrationsIndexRoute
+  '/env/$envSlug/agents/$functionSlug': typeof AuthedEnvEnvSlugAgentsFunctionSlugRoute
+  '/env/$envSlug/threads/$thread': typeof AuthedEnvEnvSlugThreadsThreadRoute
+  '/env/$envSlug/agents': typeof AuthedEnvEnvSlugAgentsIndexRoute
   '/env/$envSlug/ai-overview': typeof AuthedEnvEnvSlugAiOverviewIndexRoute
   '/env/$envSlug/apps': typeof AuthedEnvEnvSlugAppsIndexRoute
   '/env/$envSlug/compute': typeof AuthedEnvEnvSlugComputeIndexRoute
@@ -892,6 +927,7 @@ export interface FileRoutesByTo {
   '/env/$envSlug/sandboxes': typeof AuthedEnvEnvSlugSandboxesIndexRoute
   '/env/$envSlug/scores': typeof AuthedEnvEnvSlugScoresIndexRoute
   '/env/$envSlug/sessions': typeof AuthedEnvEnvSlugSessionsIndexRoute
+  '/env/$envSlug/threads': typeof AuthedEnvEnvSlugThreadsIndexRoute
   '/env/$envSlug/unattached-syncs': typeof AuthedEnvEnvSlugUnattachedSyncsIndexRoute
   '/integrations/vercel/callback': typeof AuthedIntegrationsVercelCallbackIndexRoute
   '/settings/integrations/datadog': typeof AuthedSettingsIntegrationsDatadogIndexRoute
@@ -987,6 +1023,9 @@ export interface FileRoutesById {
   '/_authed/env/$envSlug/onboarding/$step': typeof AuthedEnvEnvSlugOnboardingStepRouteRouteWithChildren
   '/_authed/settings/integrations/neon/$step': typeof AuthedSettingsIntegrationsNeonStepRouteRouteWithChildren
   '/_authed/settings/integrations/supabase/$step': typeof AuthedSettingsIntegrationsSupabaseStepRouteRouteWithChildren
+  '/_authed/env/$envSlug/agents/$functionSlug': typeof AuthedEnvEnvSlugAgentsFunctionSlugRoute
+  '/_authed/env/$envSlug/threads/$thread': typeof AuthedEnvEnvSlugThreadsThreadRoute
+  '/_authed/env/$envSlug/agents/': typeof AuthedEnvEnvSlugAgentsIndexRoute
   '/_authed/env/$envSlug/ai-overview/': typeof AuthedEnvEnvSlugAiOverviewIndexRoute
   '/_authed/env/$envSlug/apps/': typeof AuthedEnvEnvSlugAppsIndexRoute
   '/_authed/env/$envSlug/compute/': typeof AuthedEnvEnvSlugComputeIndexRoute
@@ -1002,6 +1041,7 @@ export interface FileRoutesById {
   '/_authed/env/$envSlug/sandboxes/': typeof AuthedEnvEnvSlugSandboxesIndexRoute
   '/_authed/env/$envSlug/scores/': typeof AuthedEnvEnvSlugScoresIndexRoute
   '/_authed/env/$envSlug/sessions/': typeof AuthedEnvEnvSlugSessionsIndexRoute
+  '/_authed/env/$envSlug/threads/': typeof AuthedEnvEnvSlugThreadsIndexRoute
   '/_authed/env/$envSlug/unattached-syncs/': typeof AuthedEnvEnvSlugUnattachedSyncsIndexRoute
   '/_authed/integrations/vercel/callback/': typeof AuthedIntegrationsVercelCallbackIndexRoute
   '/_authed/settings/integrations/datadog/': typeof AuthedSettingsIntegrationsDatadogIndexRoute
@@ -1097,6 +1137,9 @@ export interface FileRouteTypes {
     | '/env/$envSlug/onboarding/$step'
     | '/settings/integrations/neon/$step'
     | '/settings/integrations/supabase/$step'
+    | '/env/$envSlug/agents/$functionSlug'
+    | '/env/$envSlug/threads/$thread'
+    | '/env/$envSlug/agents/'
     | '/env/$envSlug/ai-overview/'
     | '/env/$envSlug/apps/'
     | '/env/$envSlug/compute/'
@@ -1112,6 +1155,7 @@ export interface FileRouteTypes {
     | '/env/$envSlug/sandboxes/'
     | '/env/$envSlug/scores/'
     | '/env/$envSlug/sessions/'
+    | '/env/$envSlug/threads/'
     | '/env/$envSlug/unattached-syncs/'
     | '/integrations/vercel/callback/'
     | '/settings/integrations/datadog/'
@@ -1192,6 +1236,9 @@ export interface FileRouteTypes {
     | '/oauth/device'
     | '/settings/api-keys'
     | '/settings/integrations'
+    | '/env/$envSlug/agents/$functionSlug'
+    | '/env/$envSlug/threads/$thread'
+    | '/env/$envSlug/agents'
     | '/env/$envSlug/ai-overview'
     | '/env/$envSlug/apps'
     | '/env/$envSlug/compute'
@@ -1207,6 +1254,7 @@ export interface FileRouteTypes {
     | '/env/$envSlug/sandboxes'
     | '/env/$envSlug/scores'
     | '/env/$envSlug/sessions'
+    | '/env/$envSlug/threads'
     | '/env/$envSlug/unattached-syncs'
     | '/integrations/vercel/callback'
     | '/settings/integrations/datadog'
@@ -1301,6 +1349,9 @@ export interface FileRouteTypes {
     | '/_authed/env/$envSlug/onboarding/$step'
     | '/_authed/settings/integrations/neon/$step'
     | '/_authed/settings/integrations/supabase/$step'
+    | '/_authed/env/$envSlug/agents/$functionSlug'
+    | '/_authed/env/$envSlug/threads/$thread'
+    | '/_authed/env/$envSlug/agents/'
     | '/_authed/env/$envSlug/ai-overview/'
     | '/_authed/env/$envSlug/apps/'
     | '/_authed/env/$envSlug/compute/'
@@ -1316,6 +1367,7 @@ export interface FileRouteTypes {
     | '/_authed/env/$envSlug/sandboxes/'
     | '/_authed/env/$envSlug/scores/'
     | '/_authed/env/$envSlug/sessions/'
+    | '/_authed/env/$envSlug/threads/'
     | '/_authed/env/$envSlug/unattached-syncs/'
     | '/_authed/integrations/vercel/callback/'
     | '/_authed/settings/integrations/datadog/'
@@ -1689,6 +1741,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthedSettingsUserSplatRouteImport
       parentRoute: typeof AuthedSettingsRouteRoute
     }
+    '/_authed/env/$envSlug/agents/': {
+      id: '/_authed/env/$envSlug/agents/'
+      path: '/agents'
+      fullPath: '/env/$envSlug/agents/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugAgentsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/agents/$functionSlug': {
+      id: '/_authed/env/$envSlug/agents/$functionSlug'
+      path: '/agents/$functionSlug'
+      fullPath: '/env/$envSlug/agents/$functionSlug'
+      preLoaderRoute: typeof AuthedEnvEnvSlugAgentsFunctionSlugRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
     '/_authed/env/$envSlug/ai-overview/': {
       id: '/_authed/env/$envSlug/ai-overview/'
       path: '/ai-overview'
@@ -1834,6 +1900,20 @@ declare module '@tanstack/react-router' {
       path: '/sessions'
       fullPath: '/env/$envSlug/sessions/'
       preLoaderRoute: typeof AuthedEnvEnvSlugSessionsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/threads/': {
+      id: '/_authed/env/$envSlug/threads/'
+      path: '/threads'
+      fullPath: '/env/$envSlug/threads/'
+      preLoaderRoute: typeof AuthedEnvEnvSlugThreadsIndexRouteImport
+      parentRoute: typeof AuthedEnvEnvSlugRouteRoute
+    }
+    '/_authed/env/$envSlug/threads/$thread': {
+      id: '/_authed/env/$envSlug/threads/$thread'
+      path: '/threads/$thread'
+      fullPath: '/env/$envSlug/threads/$thread'
+      preLoaderRoute: typeof AuthedEnvEnvSlugThreadsThreadRouteImport
       parentRoute: typeof AuthedEnvEnvSlugRouteRoute
     }
     '/_authed/env/$envSlug/unattached-syncs/': {
@@ -2445,6 +2525,9 @@ interface AuthedEnvEnvSlugRouteRouteChildren {
   AuthedEnvEnvSlugIndexRoute: typeof AuthedEnvEnvSlugIndexRoute
   AuthedEnvEnvSlugEventTypesEventTypeNameRouteRoute: typeof AuthedEnvEnvSlugEventTypesEventTypeNameRouteRouteWithChildren
   AuthedEnvEnvSlugFunctionsSlugRouteRoute: typeof AuthedEnvEnvSlugFunctionsSlugRouteRouteWithChildren
+  AuthedEnvEnvSlugAgentsFunctionSlugRoute: typeof AuthedEnvEnvSlugAgentsFunctionSlugRoute
+  AuthedEnvEnvSlugThreadsThreadRoute: typeof AuthedEnvEnvSlugThreadsThreadRoute
+  AuthedEnvEnvSlugAgentsIndexRoute: typeof AuthedEnvEnvSlugAgentsIndexRoute
   AuthedEnvEnvSlugAiOverviewIndexRoute: typeof AuthedEnvEnvSlugAiOverviewIndexRoute
   AuthedEnvEnvSlugComputeIndexRoute: typeof AuthedEnvEnvSlugComputeIndexRoute
   AuthedEnvEnvSlugDebuggerIndexRoute: typeof AuthedEnvEnvSlugDebuggerIndexRoute
@@ -2458,6 +2541,7 @@ interface AuthedEnvEnvSlugRouteRouteChildren {
   AuthedEnvEnvSlugSandboxesIndexRoute: typeof AuthedEnvEnvSlugSandboxesIndexRoute
   AuthedEnvEnvSlugScoresIndexRoute: typeof AuthedEnvEnvSlugScoresIndexRoute
   AuthedEnvEnvSlugSessionsIndexRoute: typeof AuthedEnvEnvSlugSessionsIndexRoute
+  AuthedEnvEnvSlugThreadsIndexRoute: typeof AuthedEnvEnvSlugThreadsIndexRoute
   AuthedEnvEnvSlugComputeSecretsIndexRoute: typeof AuthedEnvEnvSlugComputeSecretsIndexRoute
   AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute: typeof AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute
   AuthedEnvEnvSlugEventsEventIDIndexRoute: typeof AuthedEnvEnvSlugEventsEventIDIndexRoute
@@ -2481,6 +2565,10 @@ const AuthedEnvEnvSlugRouteRouteChildren: AuthedEnvEnvSlugRouteRouteChildren = {
     AuthedEnvEnvSlugEventTypesEventTypeNameRouteRouteWithChildren,
   AuthedEnvEnvSlugFunctionsSlugRouteRoute:
     AuthedEnvEnvSlugFunctionsSlugRouteRouteWithChildren,
+  AuthedEnvEnvSlugAgentsFunctionSlugRoute:
+    AuthedEnvEnvSlugAgentsFunctionSlugRoute,
+  AuthedEnvEnvSlugThreadsThreadRoute: AuthedEnvEnvSlugThreadsThreadRoute,
+  AuthedEnvEnvSlugAgentsIndexRoute: AuthedEnvEnvSlugAgentsIndexRoute,
   AuthedEnvEnvSlugAiOverviewIndexRoute: AuthedEnvEnvSlugAiOverviewIndexRoute,
   AuthedEnvEnvSlugComputeIndexRoute: AuthedEnvEnvSlugComputeIndexRoute,
   AuthedEnvEnvSlugDebuggerIndexRoute: AuthedEnvEnvSlugDebuggerIndexRoute,
@@ -2494,6 +2582,7 @@ const AuthedEnvEnvSlugRouteRouteChildren: AuthedEnvEnvSlugRouteRouteChildren = {
   AuthedEnvEnvSlugSandboxesIndexRoute: AuthedEnvEnvSlugSandboxesIndexRoute,
   AuthedEnvEnvSlugScoresIndexRoute: AuthedEnvEnvSlugScoresIndexRoute,
   AuthedEnvEnvSlugSessionsIndexRoute: AuthedEnvEnvSlugSessionsIndexRoute,
+  AuthedEnvEnvSlugThreadsIndexRoute: AuthedEnvEnvSlugThreadsIndexRoute,
   AuthedEnvEnvSlugComputeSecretsIndexRoute:
     AuthedEnvEnvSlugComputeSecretsIndexRoute,
   AuthedEnvEnvSlugDebuggerFunctionSlugIndexRoute:

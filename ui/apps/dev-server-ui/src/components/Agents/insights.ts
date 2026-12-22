@@ -49,6 +49,4 @@ export async function queryInsights<T extends Record<string, unknown>>(
   });
 }
 
-export function sqlString(value: string): string {
-  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
-}
+export { sqlString } from '@inngest/components/Agents/sql';

@@ -1,4 +1,4 @@
-import { RiBox3Line } from '@remixicon/react';
+import { RiBox3Line, RiNodeTree, RiUserLine } from '@remixicon/react';
 import type { ComponentType } from 'react';
 import { AIOverviewIcon } from '@inngest/components/icons/sections/AIOverview';
 import { AppsIcon } from '@inngest/components/icons/sections/Apps';
@@ -72,6 +72,18 @@ export const aiOverviewItem: NavItemConfig = {
   label: 'AI Overview',
   route: 'ai-overview',
   Icon: AIOverviewIcon,
+};
+
+export const agentsItem: NavItemConfig = {
+  label: 'Agents',
+  route: 'agents',
+  Icon: RiUserLine,
+};
+
+export const threadsItem: NavItemConfig = {
+  label: 'Threads',
+  route: 'threads',
+  Icon: RiNodeTree,
 };
 
 export const sandboxesItem: NavItemConfig = {

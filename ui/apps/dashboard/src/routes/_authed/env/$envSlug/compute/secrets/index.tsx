@@ -11,8 +11,9 @@ export const Route = createFileRoute('/_authed/env/$envSlug/compute/secrets/')({
 
 function ComputeSecretsPage() {
   const { envSlug } = Route.useParams();
-  const { compute, branch, isPending } =
-    useComputeOverviewAccess(useEnvironment());
+  const { compute, branch, isPending } = useComputeOverviewAccess(
+    useEnvironment(),
+  );
   if (isPending) return null;
   if (!compute) throw notFound();
   if (branch) return <ComputeBranchEmptyState />;
