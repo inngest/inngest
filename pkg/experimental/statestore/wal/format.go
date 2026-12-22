@@ -615,7 +615,7 @@ func encodeBatchFrameWithScratch(segID uint64, recs []Record, useLZ4 bool, sc *b
 }
 
 func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []checkpointEntry, useLZ4 bool, perShardMode bool, sc *batchEncoderScratch) (frame []byte, rawLen int, compressed bool, err error) {
-	if len(recs) == 0 {
+	if len(recs) == 0 && len(commits) == 0 {
 		return nil, 0, false, errors.New("empty batch")
 	}
 	totalRaw := 0
@@ -702,20 +702,23 @@ func encodeBatchFrameFullWithScratch(segID uint64, recs []Record, commits []chec
 		payloadLen = len(raw)
 	}
 
-	firstLSN := recs[0].LSN
-	lastLSN := recs[len(recs)-1].LSN
-	if flags&batchFlagPerShardLSN != 0 {
-		minL, maxL := recs[0].LSN, recs[0].LSN
-		for i := 1; i < len(recs); i++ {
-			if recs[i].LSN < minL {
-				minL = recs[i].LSN
+	var firstLSN, lastLSN uint64
+	if len(recs) > 0 {
+		firstLSN = recs[0].LSN
+		lastLSN = recs[len(recs)-1].LSN
+		if flags&batchFlagPerShardLSN != 0 {
+			minL, maxL := recs[0].LSN, recs[0].LSN
+			for i := 1; i < len(recs); i++ {
+				if recs[i].LSN < minL {
+					minL = recs[i].LSN
+				}
+				if recs[i].LSN > maxL {
+					maxL = recs[i].LSN
+				}
 			}
-			if recs[i].LSN > maxL {
-				maxL = recs[i].LSN
-			}
+			firstLSN = minL
+			lastLSN = maxL
 		}
-		firstLSN = minL
-		lastLSN = maxL
 	}
 
 	frame = frameBuf[:BatchHeaderSize+payloadLen]
@@ -762,7 +765,8 @@ func decodeBatchHeader(buf []byte) (batchHeader, error) {
 	if h.Reserved != 0 {
 		return batchHeader{}, fmt.Errorf("%w: non-zero batch reserved bytes", errUnsupportedBatchFormat)
 	}
-	if h.RecordCount == 0 || h.RawLen == 0 || h.CompressedLen == 0 {
+	isCommitOnly := h.RecordCount == 0 && h.Flags&batchFlagHasCommits != 0
+	if (!isCommitOnly && h.RecordCount == 0) || h.RawLen == 0 || h.CompressedLen == 0 {
 		return batchHeader{}, errors.New("empty batch dimensions")
 	}
 	if h.RawLen > maxDecodableBatchRawBytes {
@@ -778,7 +782,11 @@ func decodeBatchHeader(buf []byte) (batchHeader, error) {
 	} else if h.CompressedLen > maxDecodableBatchRawBytes {
 		return batchHeader{}, fmt.Errorf("batch compressed size %d exceeds limit", h.CompressedLen)
 	}
-	if h.Flags&batchFlagPerShardLSN != 0 {
+	if isCommitOnly {
+		if h.FirstLSN != 0 || h.LastLSN != 0 {
+			return batchHeader{}, errors.New("invalid batch LSN range")
+		}
+	} else if h.Flags&batchFlagPerShardLSN != 0 {
 		if h.FirstLSN > h.LastLSN {
 			return batchHeader{}, errors.New("invalid batch LSN range")
 		}
@@ -907,7 +915,11 @@ func decodeBatchPayloadWithCommitsInto(
 	} else if off != len(raw) {
 		return nil, nil, rawScratch, fmt.Errorf("trailing %d bytes after %d records", len(raw)-off, hdr.RecordCount)
 	}
-	if perShard {
+	if hdr.RecordCount == 0 {
+		if hdr.FirstLSN != 0 || hdr.LastLSN != 0 || len(commits) == 0 {
+			return nil, nil, rawScratch, errors.New("invalid commit-only batch")
+		}
+	} else if perShard {
 		if minLSN != hdr.FirstLSN || maxLSN != hdr.LastLSN {
 			return nil, nil, rawScratch, errors.New("batch header LSN bounds mismatch")
 		}
