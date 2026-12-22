@@ -12,7 +12,11 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
+	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
@@ -24,6 +28,7 @@ const (
 	defaultCatchupConcurrency     = 4
 	defaultCatchupLiveBufSize     = 16384
 	defaultCatchupStallTimeout    = 30 * time.Second
+	defaultFullSnapshotHoldWindow = 3 * defaultNodeReportInterval
 	maxCatchupWaitCommittedWindow = 5 * time.Second
 	defaultCatchupLiveBatchMax    = 2048
 	catchupLiveBatchHeaderBytes   = 64
@@ -91,6 +96,385 @@ type catchupWarnState struct {
 }
 
 var catchupWarnStates sync.Map // map[*Replica]*catchupWarnState
+
+// ErrFullSnapshotLimit is returned (retryably) by HandleCatchupStart when a
+// follower that still holds local shard data requests a full snapshot while
+// another full snapshot is already running on the shard or another replica in
+// the shard's table reports having no local data (A2 wipe admission limit).
+var ErrFullSnapshotLimit = errors.New("cluster: full snapshot admission limited")
+
+// FullSnapshotBlockInfo describes why a primary replica is currently refusing
+// full snapshots for data-bearing followers under the A2 wipe admission limit.
+type FullSnapshotBlockInfo struct {
+	Reason    string `json:"reason"`
+	BlockedBy string `json:"blocked_by,omitempty"`
+	SinceMS   int64  `json:"since_ms,omitempty"`
+}
+
+type fullSnapshotBlockError struct {
+	info FullSnapshotBlockInfo
+}
+
+func (e *fullSnapshotBlockError) Error() string {
+	return fmt.Sprintf("%s: reason=%s blocked_by=%s since_ms=%d",
+		ErrFullSnapshotLimit.Error(), e.info.Reason, e.info.BlockedBy, e.info.SinceMS)
+}
+
+func (e *fullSnapshotBlockError) Unwrap() error {
+	return ErrFullSnapshotLimit
+}
+
+type emptyPeerTracked struct {
+	nodeID    string
+	reportAge time.Duration
+	sinceMS   int64
+}
+
+// catchupWipeLimitState holds per-Replica A2 wipe-limit state. All non-atomic
+// fields are protected by Replica.catchupMu so no new mutex is introduced.
+type catchupWipeLimitState struct {
+	localDataWiped atomic.Bool
+
+	seenTerm       uint64
+	reportSeenTerm uint64
+	hasReportReply bool
+	lastReplyMono  time.Duration
+	emptyPeers     []emptyPeerTracked
+
+	holdUntilMono time.Duration
+	holdReason    string
+	holdBy        string
+	holdSinceMS   int64
+}
+
+var catchupWipeLimitStates sync.Map // map[*Replica]*catchupWipeLimitState
+
+func (r *Replica) wipeLimitState() *catchupWipeLimitState {
+	if v, ok := catchupWipeLimitStates.Load(r); ok {
+		return v.(*catchupWipeLimitState)
+	}
+	st := &catchupWipeLimitState{}
+	actual, loaded := catchupWipeLimitStates.LoadOrStore(r, st)
+	if !loaded && r.stopCtx != nil {
+		context.AfterFunc(r.stopCtx, func() {
+			catchupWipeLimitStates.Delete(r)
+		})
+	}
+	return actual.(*catchupWipeLimitState)
+}
+
+func (r *Replica) setLocalDataWiped(wiped bool) {
+	if r == nil {
+		return
+	}
+	prev := r.wipeLimitState().localDataWiped.Swap(wiped)
+	if wiped && !prev && r.cfg.WakeReport != nil {
+		r.cfg.WakeReport()
+	}
+}
+
+// HasLocalData reports whether this replica currently holds local shard data of
+// its own (not freshly empty and not wiped/installing a snapshot).
+func (r *Replica) HasLocalData() bool {
+	if r == nil {
+		return false
+	}
+	if r.wipeLimitState().localDataWiped.Load() {
+		return false
+	}
+	if r.runtimeStore != nil {
+		if rt := r.runtimeStore.Runtime(); rt != nil && (rt.Wiping() || rt.Installing()) {
+			return false
+		}
+	}
+	if r.store == nil {
+		return false
+	}
+	if r.store.AppliedLSN() > 0 || r.store.CommittedLSN() > 0 {
+		return true
+	}
+	if r.cfg.WALCoord != nil && r.cfg.WALCoord.WAL() != nil {
+		w := r.cfg.WALCoord.WAL()
+		st, _ := w.ShardState(r.shardID)
+		if st.DurableLSN > 0 || st.PrefixHash != 0 || w.ShardStagedLSN(r.shardID) > 0 {
+			return true
+		}
+	}
+	_, dur, staged, hash := r.store.WALState()
+	return dur > 0 || staged > 0 || hash != 0
+}
+
+func (r *Replica) fullSnapshotHoldDuration() time.Duration {
+	return min(defaultFullSnapshotHoldWindow, r.catchupRPCTimeout())
+}
+
+// OnEmptyPeerReport delivers the coordinator's latest per-shard summary of
+// empty table peers from ReportReply to this primary replica.
+func (r *Replica) OnEmptyPeerReport(term uint64, reqStartMono time.Duration, peers []EmptyPeerShardInfo) {
+	if r == nil || term == 0 {
+		return
+	}
+	nowMS := r.cfg.Clock.NowMS()
+	r.catchupMu.Lock()
+	defer r.catchupMu.Unlock()
+
+	st := r.wipeLimitState()
+	if term < st.reportSeenTerm {
+		return
+	}
+	if term == st.reportSeenTerm && st.hasReportReply && reqStartMono < st.lastReplyMono {
+		return
+	}
+
+	prevSince := make(map[string]int64, len(st.emptyPeers))
+	for _, p := range st.emptyPeers {
+		prevSince[p.nodeID] = p.sinceMS
+	}
+
+	st.reportSeenTerm = term
+	st.hasReportReply = true
+	st.lastReplyMono = reqStartMono
+	if term > st.seenTerm {
+		st.seenTerm = term
+	}
+	if st.holdReason == "awaiting_peer_report" {
+		st.holdUntilMono = 0
+		st.holdReason = ""
+		st.holdBy = ""
+		st.holdSinceMS = 0
+	}
+
+	if len(peers) == 0 {
+		st.emptyPeers = nil
+		return
+	}
+	tracked := make([]emptyPeerTracked, 0, len(peers))
+	for _, p := range peers {
+		if p.NodeID == "" || p.NodeID == r.nodeID {
+			continue
+		}
+		sinceMS := prevSince[p.NodeID]
+		if sinceMS == 0 {
+			if p.LastReportMS > 0 {
+				sinceMS = p.LastReportMS
+			} else {
+				sinceMS = nowMS
+			}
+		}
+		tracked = append(tracked, emptyPeerTracked{
+			nodeID:    p.NodeID,
+			reportAge: max(p.ReportAge, 0),
+			sinceMS:   sinceMS,
+		})
+	}
+	st.emptyPeers = tracked
+}
+
+// ArmFullSnapshotPreReportHold explicitly arms the pre-first-reply full
+// snapshot hold window for the current primary term until either a fresh
+// OnEmptyPeerReport arrives or the hold window elapses.
+func (r *Replica) ArmFullSnapshotPreReportHold() {
+	if r == nil {
+		return
+	}
+	ps := r.primarySnap.Load()
+	var term uint64
+	if ps != nil {
+		term = ps.term
+	}
+	nowMono := r.cfg.Clock.MonoNow()
+	nowMS := r.cfg.Clock.NowMS()
+	r.catchupMu.Lock()
+	st := r.wipeLimitState()
+	st.seenTerm = term
+	if st.reportSeenTerm >= term {
+		st.reportSeenTerm = 0
+		st.hasReportReply = false
+	}
+	st.holdUntilMono = nowMono + r.fullSnapshotHoldDuration()
+	st.holdReason = "awaiting_peer_report"
+	st.holdBy = "coordinator"
+	st.holdSinceMS = nowMS
+	r.catchupMu.Unlock()
+}
+
+// FullSnapshotBlockInfo returns the active A2 full-snapshot admission blocker
+// on this primary replica (if any) for operational observability (/debug/shards).
+func (r *Replica) FullSnapshotBlockInfo() *FullSnapshotBlockInfo {
+	if r == nil {
+		return nil
+	}
+	ps := r.primarySnap.Load()
+	if ps == nil || ps.mode != ModePrimary {
+		return nil
+	}
+	r.catchupMu.Lock()
+	block, blocked, _ := r.checkFullSnapshotAdmissionLocked("", ps.term, ps, false)
+	r.catchupMu.Unlock()
+	if !blocked {
+		return nil
+	}
+	return &block
+}
+
+func (r *Replica) armFullSnapshotPostAbortHoldLocked(followerID string) {
+	if followerID == "" {
+		return
+	}
+	nowMono := r.cfg.Clock.MonoNow()
+	until := nowMono + r.fullSnapshotHoldDuration()
+	st := r.wipeLimitState()
+	if until > st.holdUntilMono {
+		st.holdUntilMono = until
+	}
+	st.holdReason = "recent_full_snapshot_abort"
+	st.holdBy = followerID
+	st.holdSinceMS = r.cfg.Clock.NowMS()
+}
+
+func (r *Replica) hasOtherTablePeer(ps *replicaPrimarySnap, excludeFollowerID string) bool {
+	if ps == nil || len(ps.replicas) == 0 {
+		return false
+	}
+	for _, id := range ps.replicas {
+		if id != r.nodeID && (excludeFollowerID == "" || id != excludeFollowerID) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkFullSnapshotAdmissionLocked evaluates the A2 wipe admission rule for a
+// data-bearing follower requesting a full snapshot. The caller holds r.catchupMu.
+func (r *Replica) checkFullSnapshotAdmissionLocked(
+	excludeFollowerID string,
+	curTerm uint64,
+	ps *replicaPrimarySnap,
+	armPreReport bool,
+) (block FullSnapshotBlockInfo, blocked bool, shouldWakeReport bool) {
+	nowMono := r.cfg.Clock.MonoNow()
+	st := r.wipeLimitState()
+
+	// 1. Another active full snapshot session on this shard.
+	var bestActive *primaryCatchupSession
+	for _, active := range r.catchupSessions {
+		if !active.fullSession {
+			continue
+		}
+		if excludeFollowerID != "" && active.followerID == excludeFollowerID {
+			continue
+		}
+		if bestActive == nil || active.startOrder < bestActive.startOrder {
+			bestActive = active
+		}
+	}
+	if bestActive != nil {
+		by := bestActive.followerID
+		if by == "" {
+			by = fmt.Sprintf("session:%d", bestActive.sessionID)
+		}
+		return FullSnapshotBlockInfo{
+			Reason:    "active_full_snapshot",
+			BlockedBy: by,
+			SinceMS:   bestActive.fullStartedAtMS,
+		}, true, false
+	}
+
+	// 2. Another replica in the shard's table reports no local data, unless it
+	//    has left the table or exceeded CatchupStallTimeout without a report.
+	stallTimeout := r.catchupRPCTimeout()
+	if st.hasReportReply && len(st.emptyPeers) > 0 {
+		elapsed := max(nowMono-st.lastReplyMono, 0)
+		for _, peer := range st.emptyPeers {
+			if peer.nodeID == "" || peer.nodeID == r.nodeID {
+				continue
+			}
+			if excludeFollowerID != "" && peer.nodeID == excludeFollowerID {
+				continue
+			}
+			if ps != nil && len(ps.replicas) > 0 && !slices.Contains(ps.replicas, peer.nodeID) {
+				continue
+			}
+			if peer.reportAge+elapsed >= stallTimeout {
+				continue
+			}
+			return FullSnapshotBlockInfo{
+				Reason:    "empty_peer",
+				BlockedBy: peer.nodeID,
+				SinceMS:   peer.sinceMS,
+			}, true, false
+		}
+	}
+
+	// 3. Pre-first-reply window on a newly promoted Node-managed primary when
+	//    another peer exists in the table whose empty state is not yet known.
+	if armPreReport && curTerm > 0 && st.seenTerm != curTerm {
+		st.seenTerm = curTerm
+		if st.reportSeenTerm < curTerm && r.cfg.Coordinator != nil && r.cfg.WakeReport != nil && r.hasOtherTablePeer(ps, excludeFollowerID) {
+			st.holdUntilMono = nowMono + r.fullSnapshotHoldDuration()
+			st.holdReason = "awaiting_peer_report"
+			st.holdBy = "coordinator"
+			st.holdSinceMS = r.cfg.Clock.NowMS()
+		}
+	}
+
+	// 4. Short single-timestamp hold window (post-aborted full snapshot or
+	//    pre-first-reply window on a new primary).
+	if st.holdReason != "" && nowMono < st.holdUntilMono {
+		switch st.holdReason {
+		case "recent_full_snapshot_abort":
+			if excludeFollowerID != "" && st.holdBy == excludeFollowerID {
+				return FullSnapshotBlockInfo{}, false, false
+			}
+			if st.holdBy != "" && ps != nil && len(ps.replicas) > 0 && !slices.Contains(ps.replicas, st.holdBy) {
+				return FullSnapshotBlockInfo{}, false, false
+			}
+			return FullSnapshotBlockInfo{
+				Reason:    st.holdReason,
+				BlockedBy: st.holdBy,
+				SinceMS:   st.holdSinceMS,
+			}, true, false
+		case "awaiting_peer_report":
+			if st.reportSeenTerm < curTerm && (ps == nil || len(ps.replicas) == 0 || r.hasOtherTablePeer(ps, excludeFollowerID)) {
+				return FullSnapshotBlockInfo{
+					Reason:    st.holdReason,
+					BlockedBy: st.holdBy,
+					SinceMS:   st.holdSinceMS,
+				}, true, true
+			}
+		}
+	}
+
+	return FullSnapshotBlockInfo{}, false, false
+}
+
+// promoteSessionToFull enforces the A2 full-snapshot admission limit when a
+// delta catchup attempt falls back to a full snapshot (replacing setDeltaMode(false)).
+func (r *Replica) promoteSessionToFull(sess *primaryCatchupSession) error {
+	var wakeReport bool
+	defer func() {
+		if wakeReport && r.cfg.WakeReport != nil {
+			r.cfg.WakeReport()
+		}
+	}()
+
+	r.catchupMu.Lock()
+	defer r.catchupMu.Unlock()
+	if r.catchupSessions[sess.sessionID] != sess {
+		return ErrCatchupAborted
+	}
+	if sess.hasLocalData {
+		block, blocked, wake := r.checkFullSnapshotAdmissionLocked(sess.followerID, sess.term, r.primarySnap.Load(), true)
+		if blocked {
+			wakeReport = wake
+			return &fullSnapshotBlockError{info: block}
+		}
+	}
+	sess.fullSession = true
+	sess.fullStartedAtMS = r.cfg.Clock.NowMS()
+	sess.setDeltaMode(false)
+	return nil
+}
 
 func (r *Replica) catchupWarns() *catchupWarnState {
 	if v, ok := catchupWarnStates.Load(r); ok {
@@ -168,7 +552,11 @@ type primaryCatchupSession struct {
 	unsubscribe          func()
 	skipLiveStream       bool
 	startReady           atomic.Bool
-	registering          bool // protected by Replica.catchupMu
+	registering          bool  // protected by Replica.catchupMu
+	fullSession          bool  // protected by Replica.catchupMu
+	priorFullWipeRisk    bool  // protected by Replica.catchupMu
+	hasLocalData         bool  // immutable after session creation
+	fullStartedAtMS      int64 // protected by Replica.catchupMu
 	liveSentLSN          atomic.Uint64
 
 	mu                sync.Mutex
@@ -648,6 +1036,13 @@ func (r *Replica) nextUniqueCatchupSessionID(followerID string) uint64 {
 }
 
 func (r *Replica) registerCatchupSession(ctx context.Context, sess *primaryCatchupSession) (*primaryCatchupSession, error) {
+	var wakeReport bool
+	defer func() {
+		if wakeReport && r.cfg.WakeReport != nil {
+			r.cfg.WakeReport()
+		}
+	}()
+
 	r.catchupMu.Lock()
 	defer r.catchupMu.Unlock()
 	if existing := r.catchupSessions[sess.sessionID]; existing != nil {
@@ -675,12 +1070,31 @@ func (r *Replica) registerCatchupSession(ctx context.Context, sess *primaryCatch
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Enforce A2 full-snapshot wipe admission limit BEFORE deleting any
+	// previous session so a refused request never tears down an active session.
+	if sess.fullSession && sess.hasLocalData {
+		block, blocked, wake := r.checkFullSnapshotAdmissionLocked(sess.followerID, sess.term, r.primarySnap.Load(), true)
+		if blocked {
+			wakeReport = wake
+			return nil, &fullSnapshotBlockError{info: block}
+		}
+	}
 	if previous != nil {
+		if previous.fullSession && (previous.startReady.Load() || previous.priorFullWipeRisk) {
+			if sess.fullSession {
+				sess.priorFullWipeRisk = true
+			} else if previous.followerID != "" {
+				r.armFullSnapshotPostAbortHoldLocked(previous.followerID)
+			}
+		}
 		delete(r.catchupSessions, previous.sessionID)
 	}
 	delete(r.finishingCatchups, sess.followerID)
 	if r.catchupSessions == nil {
 		r.catchupSessions = make(map[uint64]*primaryCatchupSession)
+	}
+	if sess.fullSession {
+		sess.fullStartedAtMS = r.cfg.Clock.NowMS()
 	}
 	r.clearCatchupFailureLocked(sess.sessionID)
 	r.catchupSessions[sess.sessionID] = sess
@@ -693,12 +1107,13 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 	startOrder := r.nextCatchupStart.Add(1)
 	sessionID := req.SessionID
 	isDeltaAttempt := !req.SkipLiveStream && !req.NeedsFullSnapshot && req.LocalLSN > 0 && req.LocalPrefixHash != 0
-	rejectStart := func(delta bool, reason, errMsg string) CatchupStartRespMsg {
+	rejectStartErr := func(delta bool, reason string, err error) CatchupStartRespMsg {
+		errMsg := err.Error()
 		r.recordCatchupFailure(delta, catchupRolePrimary, reason)
 		if shouldLog, consecutive, suppressed := r.catchupWarns().startReject.Fail(
-			r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), errors.New(errMsg),
+			r.cfg.Clock.MonoNow(), r.cfg.Clock.Now(), err,
 		); shouldLog {
-			r.log().Warn("cluster: catchup start rejected",
+			args := []any{
 				"shard_id", r.shardID,
 				"shard_kind", shardKindNames[shardKindIndex(r.kind)],
 				"node_id", r.nodeID,
@@ -708,7 +1123,16 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 				"err", errMsg,
 				"consecutive", consecutive,
 				"suppressed", suppressed,
-			)
+			}
+			var blockErr *fullSnapshotBlockError
+			if errors.As(err, &blockErr) {
+				args = append(args,
+					"block_reason", blockErr.info.Reason,
+					"blocked_by", blockErr.info.BlockedBy,
+					"blocked_since_ms", blockErr.info.SinceMS,
+				)
+			}
+			r.log().Warn("cluster: catchup start rejected", args...)
 		}
 		return CatchupStartRespMsg{
 			ShardID:   r.shardID,
@@ -716,6 +1140,9 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			OK:        false,
 			ErrMsg:    errMsg,
 		}
+	}
+	rejectStart := func(delta bool, reason, errMsg string) CatchupStartRespMsg {
+		return rejectStartErr(delta, reason, errors.New(errMsg))
 	}
 
 	if req.ShardID != r.shardID {
@@ -830,6 +1257,8 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 	forceUnpaced := sess.unpacedSnapshot
 	tryDelta := isDeltaAttempt && !forceUnpaced && snapLSN >= req.LocalLSN
 	sess.deltaMode = tryDelta
+	sess.fullSession = !tryDelta
+	sess.hasLocalData = req.HasLocalData || req.LocalLSN > 0 || req.LocalPrefixHash != 0
 	previous, err := r.registerCatchupSession(ctx, sess)
 	if err != nil {
 		if !req.SkipLiveStream {
@@ -839,7 +1268,7 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 		if unsubscribe != nil {
 			unsubscribe()
 		}
-		return rejectStart(isDeltaAttempt, classifyCatchupStartErr(err), err.Error())
+		return rejectStartErr(tryDelta, classifyCatchupStartErr(err), err)
 	}
 	if rep := r.Replicator(); rep != nil && req.FollowerID != "" {
 		rep.ClearExpandingPacing(req.FollowerID)
@@ -930,7 +1359,10 @@ func (r *Replica) HandleCatchupStart(ctx context.Context, req CatchupStartReqMsg
 			sess.startReady.Store(true)
 			return resp
 		}
-		sess.setDeltaMode(false)
+		if err := r.promoteSessionToFull(sess); err != nil {
+			r.abortCatchupSessionPtr(sess, err)
+			return rejectStartErr(false, catchupFailStartRejected, err)
+		}
 	}
 
 	if r.snap != nil {
@@ -1754,6 +2186,9 @@ func (r *Replica) abortCatchupSession(sessionID uint64, cause error) {
 	sess, ok := r.catchupSessions[sessionID]
 	if ok {
 		delete(r.catchupSessions, sessionID)
+		if sess.fullSession && (sess.startReady.Load() || sess.priorFullWipeRisk) && sess.followerID != "" {
+			r.armFullSnapshotPostAbortHoldLocked(sess.followerID)
+		}
 		if isCatchupLiveOverflowErr(cause) || (!sess.skipLiveStream && r.tail != nil && r.tail.IsOverflowed(sess.subID)) {
 			r.recordCatchupFailureLocked(sessionID, errCatchupLiveOverflow)
 		} else if cause == ErrCatchupStalled {
@@ -1776,6 +2211,9 @@ func (r *Replica) abortCatchupSessionPtr(target *primaryCatchupSession, cause er
 	sess, ok := r.catchupSessions[sessionID]
 	if ok && sess == target {
 		delete(r.catchupSessions, sessionID)
+		if sess.fullSession && (sess.startReady.Load() || sess.priorFullWipeRisk) && sess.followerID != "" {
+			r.armFullSnapshotPostAbortHoldLocked(sess.followerID)
+		}
 		if isCatchupLiveOverflowErr(cause) || (!sess.skipLiveStream && r.tail != nil && r.tail.IsOverflowed(sess.subID)) {
 			r.recordCatchupFailureLocked(sessionID, errCatchupLiveOverflow)
 		} else if cause == ErrCatchupStalled {
@@ -1801,6 +2239,14 @@ func (r *Replica) abortAllCatchupSessions(cause error) {
 	r.recentCatchupFailures = nil
 	r.catchupFailureOrder = nil
 	r.finishingCatchups = nil
+	if v, ok := catchupWipeLimitStates.Load(r); ok {
+		st := v.(*catchupWipeLimitState)
+		st.emptyPeers = nil
+		st.holdUntilMono = 0
+		st.holdReason = ""
+		st.holdBy = ""
+		st.holdSinceMS = 0
+	}
 	r.catchupMu.Unlock()
 
 	for _, s := range sessions {
@@ -2298,8 +2744,14 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 		r.catchupMu.Unlock()
 		return rejectDone(sess.isDeltaMode(), catchupFailAborted, ErrCatchupAborted.Error(), true)
 	}
+	var sessFullSession, sessPriorFullRisk bool
 	if ok {
+		sessFullSession = sess.fullSession
+		sessPriorFullRisk = sess.priorFullWipeRisk
 		delete(r.catchupSessions, req.SessionID)
+		if req.Abort && sessFullSession && (sess.startReady.Load() || sessPriorFullRisk) && sess.followerID != "" {
+			r.armFullSnapshotPostAbortHoldLocked(sess.followerID)
+		}
 		if !req.Abort && sess.followerID != "" {
 			if r.finishingCatchups == nil {
 				r.finishingCatchups = make(map[string]*primaryCatchupSession)
@@ -2326,6 +2778,7 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 	}
 
 	pacingTransferred := false
+	completedOK := false
 	defer func() {
 		if !pacingTransferred {
 			r.clearCatchupSessionPacing(req.SessionID)
@@ -2334,6 +2787,19 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 			r.catchupMu.Lock()
 			if r.finishingCatchups[sess.followerID] == sess {
 				delete(r.finishingCatchups, sess.followerID)
+			}
+			if completedOK {
+				if v, loaded := catchupWipeLimitStates.Load(r); loaded {
+					st := v.(*catchupWipeLimitState)
+					if st.holdReason == "recent_full_snapshot_abort" && st.holdBy == sess.followerID {
+						st.holdUntilMono = 0
+						st.holdReason = ""
+						st.holdBy = ""
+						st.holdSinceMS = 0
+					}
+				}
+			} else if sessFullSession && (sess.startReady.Load() || sessPriorFullRisk) {
+				r.armFullSnapshotPostAbortHoldLocked(sess.followerID)
 			}
 			r.catchupMu.Unlock()
 		}
@@ -2472,6 +2938,7 @@ func (r *Replica) HandleCatchupDone(req CatchupDoneReqMsg) CatchupDoneRespMsg {
 		}
 	}
 
+	completedOK = true
 	r.catchupWarns().doneReject.Succeed()
 	return CatchupDoneRespMsg{
 		ShardID:   r.shardID,
@@ -2857,6 +3324,11 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		r.cfg.metrics.recordDeltaFallback("stalled")
 	}
 	isDeltaTransfer = !needsFull && localLSN > 0 && localHash != 0
+	// Delta attempts already advertise local data via LocalLSN > 0 and
+	// LocalPrefixHash != 0 (recognized by HandleCatchupStart if the delta falls
+	// back to full snapshot); only emit the HasLocalData TLV extension on
+	// non-delta requests so delta-stream wire frames keep their exact 5-byte
+	// legacy extension length.
 	startPayload := EncodeCatchupStartReq(CatchupStartReqMsg{
 		ShardID:             r.shardID,
 		Epoch:               epoch,
@@ -2869,6 +3341,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		LocalPrefixHash:     localHash,
 		NeedsFullSnapshot:   needsFull,
 		SupportsDeltaStream: isDeltaTransfer,
+		HasLocalData:        !isDeltaTransfer && r.HasLocalData(),
 	})
 	// match armCatchupWatchdog's wider 4x replayTimeout for MsgCatchupStartReq
 	// so legitimate dirty-run FlushForSnapshot or 36 MiB WAL delta scans do not
@@ -2988,7 +3461,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 				if oe, ok := asOverloadError(err); ok && oe.Reason == shard.OverloadOverlayBudget {
 					r.cfg.metrics.recordDeltaFallback("staging_limit")
 					r.follower.SetNeedsCatchup(true)
-				} else if errors.Is(err, wal.ErrPrefixHashMismatch) || errors.Is(err, ErrInvalidMessage) ||
+				} else if isDeltaFatalDivergenceErr(err) || errors.Is(err, ErrInvalidMessage) ||
 					errors.Is(err, errCatchupDeltaUnavailable) || r.storeUnhealthy() != nil {
 					r.follower.SetNeedsCatchup(true)
 				}
@@ -3040,6 +3513,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		r.follower.SetNeedsCatchup(true)
 		_, _, _, _ = r.store.Fence()
 		r.recordFence("catchup")
+		r.setLocalDataWiped(true)
 		if err := r.snap.WipeForInstall(); err != nil {
 			failReason = catchupFailInstall
 			return fmt.Errorf("cluster: wipe cold/aux for install: %w", err)
@@ -3097,6 +3571,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 				NeedsFullSnapshot: true,
 				SkipLiveStream:    skipLive,
 				PacePrewarm:       pacePrewarm,
+				HasLocalData:      false,
 			})
 			roundCtx, cancelRound := withClockTimeout(catchupCtx, r.cfg.Clock, 4*r.catchupRPCTimeout())
 			rID, rPayload, relResp, rpcErr := callBulkPooled(roundCtx, r.cfg.Transport, primaryAddr, MsgCatchupStartReq, reqPayload)
@@ -3319,6 +3794,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 			return fmt.Errorf("cluster: reset from cold snapshot: %w", resetErr)
 		}
 		installDone = true
+		r.setLocalDataWiped(false)
 	} else {
 		failReason = catchupFailInstall
 		return ErrSnapshotUnsupported
@@ -3330,6 +3806,12 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 
 	sim.BuggifyYield("replica.catchup.before_replay_live")
 
+	failReplay := func(err error) {
+		failReason = catchupFailReplay
+		if isDeltaFatalDivergenceErr(err) {
+			r.follower.SetNeedsCatchup(true)
+		}
+	}
 	appliedLSN := startResp.SnapLSN
 	passTimeSlice := min(max(r.catchupRPCTimeout()/4, 50*time.Millisecond), time.Second)
 	recheckWait := min(max(r.catchupRPCTimeout()/8, 10*time.Millisecond), 50*time.Millisecond)
@@ -3413,11 +3895,11 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 			return batcher.Add(rec)
 		})
 		if err != nil && !errors.Is(err, errCatchupPassSliceDone) {
-			failReason = catchupFailReplay
+			failReplay(err)
 			return fmt.Errorf("cluster: replay catchup wal: %w", err)
 		}
 		if err := batcher.Flush(); err != nil {
-			failReason = catchupFailReplay
+			failReplay(err)
 			return fmt.Errorf("cluster: apply catchup wal batch: %w", err)
 		}
 		if batcher.lastLSN > appliedLSN {
@@ -3450,11 +3932,11 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 			return batcher.Add(rec)
 		})
 		if err != nil {
-			failReason = catchupFailReplay
+			failReplay(err)
 			return fmt.Errorf("cluster: replay catchup wal: %w", err)
 		}
 		if err := batcher.Flush(); err != nil {
-			failReason = catchupFailReplay
+			failReplay(err)
 			return fmt.Errorf("cluster: apply catchup wal batch: %w", err)
 		}
 		if batcher.lastLSN > appliedLSN {
@@ -3463,7 +3945,7 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 	} else if initialized && leaderCommittedLSN > r.store.CommittedLSN() {
 		if commitTo := min(leaderCommittedLSN, appliedLSN); commitTo > r.store.CommittedLSN() {
 			if err := r.store.ApplyReplicatedWithCommit(nil, commitTo); err != nil {
-				failReason = catchupFailReplay
+				failReplay(err)
 				return fmt.Errorf("cluster: apply catchup commit watermark: %w", err)
 			}
 		}
@@ -4188,6 +4670,21 @@ func (r *Replica) applyCatchupBatchWithDrain(
 		}
 	}
 	return nil
+}
+
+// isDeltaFatalDivergenceErr reports whether err means that WAL records alone
+// cannot repair this follower, for example because the WAL does not contain the
+// imported data of a moved partition.  each new delta stops at the same record,
+// so only a snapshot lets the follower rejoin.  a timeout or a full disk must
+// not match, because the snapshot copies all data again.
+func isDeltaFatalDivergenceErr(err error) bool {
+	return errors.Is(err, ErrNeedCatchup) ||
+		errors.Is(err, engine.ErrNeedCatchup) ||
+		errors.Is(err, shard.ErrNeedsCatchup) ||
+		errors.Is(err, stqueue.ErrNeedCatchup) ||
+		errors.Is(err, coldlog.ErrNeedsCatchup) ||
+		errors.Is(err, partition.ErrNonContiguousSeq) ||
+		errors.Is(err, wal.ErrPrefixHashMismatch)
 }
 
 func wipeFileStore(fs sys.FileStore) error {

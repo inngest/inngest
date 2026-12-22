@@ -4,6 +4,7 @@ import csv
 import json
 import math
 import re
+import subprocess
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -17,6 +18,14 @@ import validation
 sweep.CLIENTS.update({"mixed": ("ops/s", "KVSet"), "run_mixed": ("runs/s", "Create")})
 LOCK = re.compile(r'^inngest_statestore_lock_hold_max_nanoseconds\{.*?lock="([^"]+)".*\} (\S+)')
 WAIT = 'inngest_statestore_peer_commit_wait_duration_microseconds_bucket{'
+FLOORS = {
+    'kv': '04_kv_flat4k_w1024',
+    'mixed': '05_kv_mixed_w512',
+    'run_only': '02_run_only_1k_w1024',
+    'run_idem': '01_run_idem_1k_w1024',
+    'run_mixed': '03_run_mixed_w512',
+    'exec': '06_exec_e2e_all4',
+}
 
 
 def write(path, rows):
@@ -35,6 +44,21 @@ def waits(prom):
             lab = dict(re.findall(r'(\w+)="([^"]*)"', line))
             result[lab['shard_kind'], float(lab['le'])] += int(float(line.split()[-1]))
     return result
+
+
+def peer_errors(start, end):
+    for node in sweep.NODES:
+        counts = Counter()
+        for sign, path in ((-1, start), (1, end)):
+            for line in (path / (node+'.prom')).read_text().splitlines():
+                if line.startswith('inngest_statestore_repl_batch_errors_total{'):
+                    labels = dict(re.findall(r'(\w+)="([^"]*)"', line))
+                    counts[labels['shard_kind'], labels['reason']] += sign * int(float(line.split()[-1]))
+        for (kind, reason), n in counts.items():
+            if n < 0:
+                raise ValueError(f"peer error counter reset on {node} in {end}")
+            if n:
+                yield dict(node=node, kind=kind, reason=reason, count=n)
 
 
 def samples(start, end, traces):
@@ -122,7 +146,7 @@ def extras(path, name):
 
 def analyze(root, profiles=False):
     report, probe, telemetry, mem, extra, latency, events = [], [], [], [], [], [], []
-    outer = []
+    outer, reasons, floors, ops, statuses = [], [], [], [], []
     for d in sorted(root.glob("*/k[0-9]*")):
         if not (d / "monitor0.jsonl").exists():
             continue
@@ -135,6 +159,13 @@ def analyze(root, profiles=False):
                 raise ValueError(f"unhealthy RF3 at end of {d}")
         if (d / 'partial.log').exists():
             mem.extend({**info, **row} for row in memory(d))
+            if profiles:
+                for stage in STAGES:
+                    heaps = [d / stage / (n+'.heap') for n in sweep.NODES]
+                    if all(p.exists() for p in heaps):
+                        with (d / stage / 'heap.txt').open('w') as fp:
+                            subprocess.run(['go', 'tool', 'pprof', '-top', '-inuse_space', *heaps],
+                                           check=True, stdout=fp)
         if (d / 'drain_end/n3.time').exists():
             probe.extend({**info, **row} for row in validation.probe_rows(d, k))
         traces = [[json.loads(x) for x in f.read_text().splitlines(keepends=True) if x.endswith('\n')]
@@ -151,6 +182,7 @@ def analyze(root, profiles=False):
                 meta = dict(**info, phase=a+'_'+b)
                 telemetry.append(dict(**meta, **samples(d/a, d/b, traces)))
                 events.extend({**meta, **row} for row in replication.interval(d/a, d/b))
+                reasons.extend({**meta, **row} for row in peer_errors(d/a, d/b))
         for start in sorted(d.glob("*_start")):
             name = start.name.removesuffix('_start')
             stop = d / (name + "_end")
@@ -159,6 +191,7 @@ def analyze(root, profiles=False):
             meta = dict(**info, phase=name)
             telemetry.append(dict(**meta, **samples(start, stop, traces)))
             events.extend({**meta, **row} for row in replication.interval(start, stop))
+            reasons.extend({**meta, **row} for row in peer_errors(start, stop))
             if name in sweep.CLIENTS:
                 if not (d / (name+'_after/n3.time')).exists():
                     continue
@@ -166,10 +199,23 @@ def analyze(root, profiles=False):
                 for op, p50, p95, p99, p999 in re.findall(
                         r'^\s*(\w+):\s+([\d.]+) / ([\d.]+) / ([\d.]+) / ([\d.]+)', raw, re.M):
                     latency.append(dict(**meta, op=op, p50_ms=p50, p95_ms=p95, p99_ms=p99, p999_ms=p999))
-            elif name in ('ingest', 'promotion', 'drain'):
+            if name in FLOORS:
+                suite = FLOORS[name]
+                data = baseline.measure(d, suite, phase=name)
+                misses = baseline.check(suite, data)
+                floors.append(dict(**meta, template=suite, passed=not misses,
+                                   failures=' | '.join(misses), **data['throughput']))
+                server, status = data['server'], data['statuses']
+            elif name in ('write_dirs', 'range_dirs', 'ingest', 'drain'):
+                server, status = baseline.interval(start, stop)
+            else:
+                server, status = {}, {}
+            ops.extend(dict(**meta, op=op, p99_est_ms=x) for op, x in sorted(server.items()))
+            statuses.extend(dict(**meta, status=key, count=x) for key, x in sorted(status.items()))
+            if name in ('ingest', 'promotion', 'drain'):
                 if not (d / 'drain_end/n3.time').exists():
                     continue
-            else:
+            elif name not in sweep.CLIENTS:
                 extra.extend({**meta, **r} for r in extras(d, name))
                 if profiles:
                     dest = d / name
@@ -182,7 +228,9 @@ def analyze(root, profiles=False):
                 row = {**sweep.client(d, name), **sweep.server(start, stop)}
             report.append({**meta, **row})
     for name, rows in [('sweep',report),('client',latency),('probes',probe),('telemetry',telemetry),
-                       ('memory',mem),('extras',extra),('replication',events),('full_replication',outer)]:
+                       ('memory',mem),('extras',extra),('replication',events),('full_replication',outer),
+                       ('floors',floors),('server',ops),('statuses',statuses),
+                       ('peer_errors',reasons)]:
         write(root / (name+'.csv'), rows)
     for r in report:
         print(r['suite'],r['phase'],r['rate'],r['unit'],r['latency'],r['p99_ms'],r['errors'],r['violations'])

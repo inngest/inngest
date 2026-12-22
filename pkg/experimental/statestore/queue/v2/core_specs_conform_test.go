@@ -261,14 +261,14 @@ func (h *v2CLAHarness) observe(action string) {
 
 	s2State := "none"
 	switch {
-	case s2Canceled:
-		s2State = "canceled"
 	case s2Queued:
 		if h.s2PreEnqueued {
 			s2State = "duplicate"
 		} else {
 			s2State = "queued"
 		}
+	case s2Canceled:
+		s2State = "canceled"
 	}
 
 	// Derive arenaFree directly from real Arena.Stats().LiveItems so any leaked
@@ -1023,8 +1023,8 @@ func TestQueueV2CoreSpecsEverystateConform(t *testing.T) {
 			"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_Conformance.cfg", 0, h.obs)
 	})
 
-	t.Run("CommitLeaseAtomicity_ArenaFlowAndCanceledAndDupAbort", func(t *testing.T) {
-		// Part A: ArenaConsume/ArenaRelease + Canceled S2 atomic abort.
+	t.Run("CommitLeaseAtomicity_ArenaFlowAndCanceledCommitAndDupAbort", func(t *testing.T) {
+		// Part A: ArenaConsume/ArenaRelease + a cancel of S2 that does not block the commit.
 		h := newV2CLAHarness(t, 6102)
 		h.observe("")
 
@@ -1058,7 +1058,7 @@ func TestQueueV2CoreSpecsEverystateConform(t *testing.T) {
 		}
 		h.observe("ArenaRelease")
 
-		// Cancel S2 before CommitLease -> must abort atomically with ErrCanceled.
+		// a cancel of S2 before the CommitLease removes nothing and blocks nothing.
 		if err := h.rep.part.CancelItem(h.ctx, queue.CancelItemReq{Pointer: h.ptr, ItemIDHash: h.s2Hash, GroupID: h.gid}); err != nil {
 			t.Fatalf("Cancel S2: %v", err)
 		}
@@ -1074,14 +1074,14 @@ func TestQueueV2CoreSpecsEverystateConform(t *testing.T) {
 				{Pointer: h.ptr, ItemID: h.s1ID, GroupID: h.gid, AtMS: h.clk.NowMS(), Payload: []byte("s1")},
 				{Pointer: h.ptr, ItemID: h.s2ID, GroupID: h.gid, AtMS: h.clk.NowMS(), Payload: []byte("s2")},
 			},
-		}); !errors.Is(err, queue.ErrCanceled) {
-			t.Fatalf("expected CommitLease ErrCanceled for canceled S2, got %v", err)
+		}); err != nil {
+			t.Fatalf("CommitLease after the cancel of S2: %v", err)
 		}
-		h.staged = "aborted"
+		h.staged = "committed"
 		h.observe("ApplyCommitLease")
 
-		requireCoreSpecConform(t, bin, "QueueV2_CommitLeaseAtomicity_CanceledS2Abort",
-			"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_Conformance.cfg", 0, h.obs)
+		requireCoreSpecConform(t, bin, "QueueV2_CommitLeaseAtomicity_CanceledS2Commit",
+			"CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_PointInTimeCancel.cfg", 0, h.obs)
 
 		// Part B: Pre-inserted duplicate S2 atomic abort (also testing apply-time envelope replay!).
 		h2 := newV2CLAHarness(t, 6103)

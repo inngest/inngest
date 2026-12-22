@@ -55,7 +55,7 @@ func TestInvariant_NoDroppedWork_NonReadyPointersSurviveRestart(t *testing.T) {
 	fnPaused := uuid.New()
 	fnSeq := uuid.New()
 
-	seqOpt := WithSequentialFunc(func(qi queue.QueueItem) bool {
+	seqOpt := WithFIFOFunc(func(qi queue.QueueItem) bool {
 		return qi.FunctionID == fnSeq
 	})
 

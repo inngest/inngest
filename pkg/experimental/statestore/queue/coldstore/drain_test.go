@@ -447,7 +447,7 @@ func TestIndexedAckRejectsLazyCanceledItems(t *testing.T) {
 			}
 			h.store = nil
 
-			// Reopen so recoverFromIndex sets LiveCount=2 (excluding canceled items 1 and 2).
+			// recovery counts canceled items 1 and 2 until GC sweeps their rows.
 			s, err := Open(Config{ColdLog: h.clog, Mem: h.memPart, Clock: h.clk, DisableAutoSSTFlush: true})
 			if err != nil {
 				t.Fatal(err)
@@ -460,8 +460,8 @@ func TestIndexedAckRejectsLazyCanceledItems(t *testing.T) {
 			}
 			segID := segs[0].SegmentID
 			man, ok := s.SegmentManifest(segID)
-			if !ok || man.LiveCount != 2 {
-				t.Fatalf("expected LiveCount=2 after reopen, got %+v ok=%v", man, ok)
+			if !ok || man.LiveCount != 4 {
+				t.Fatalf("expected LiveCount=4 after reopen, got %+v ok=%v", man, ok)
 			}
 
 			canceledBatch := []ColdItem{
@@ -482,7 +482,7 @@ func TestIndexedAckRejectsLazyCanceledItems(t *testing.T) {
 				}
 			}
 			manAfter, ok := s.SegmentManifest(segID)
-			if !ok || manAfter.LiveCount != 2 || manAfter.LiveBytes != man.LiveBytes {
+			if !ok || manAfter.LiveCount != 4 || manAfter.LiveBytes != man.LiveBytes {
 				t.Fatalf("LiveCount changed after rejected canceled batch: got %+v want %+v", manAfter, man)
 			}
 
@@ -496,8 +496,8 @@ func TestIndexedAckRejectsLazyCanceledItems(t *testing.T) {
 				t.Fatalf("expected live batch applied, got (%v, %v)", applied, err)
 			}
 			manFinal, ok := s.SegmentManifest(segID)
-			if !ok || manFinal.LiveCount != 0 {
-				t.Fatalf("expected LiveCount=0 after live batch, got %+v ok=%v", manFinal, ok)
+			if !ok || manFinal.LiveCount != 2 {
+				t.Fatalf("expected LiveCount=2 after live batch, got %+v ok=%v", manFinal, ok)
 			}
 		})
 	}

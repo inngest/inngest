@@ -620,8 +620,8 @@ func TestQueueLeaseOpsAcrossLivePartitionMove(t *testing.T) {
 	})
 	require.ErrorIs(t, err, stqueue.ErrInvalidLease)
 
-	// 2) Requeue item[1] on G2 (with NewPointer on same partition + ReplacePayload).
-	require.NoError(t, tc.client.QueueRequeue(ctx, stqueue.RequeueReq{
+	// 2) Requeue item[1] on G2 (in-place on ptrMain + ReplacePayload); NewPointer rejected with ErrInvalidArg.
+	err = tc.client.QueueRequeue(ctx, stqueue.RequeueReq{
 		ItemIDHash:     cbMain.Items[1].ItemIDHash,
 		LeaseToken:     cbMain.Items[1].LeaseToken,
 		LogicalToken:   cbMain.Items[1].LogicalToken,
@@ -630,14 +630,24 @@ func TestQueueLeaseOpsAcrossLivePartitionMove(t *testing.T) {
 		Payload:        []byte("requeued-on-g2"),
 		ReplacePayload: true,
 		ClientID:       "post-move-worker",
+	})
+	require.ErrorIs(t, err, stqueue.ErrInvalidArg)
+	require.NoError(t, tc.client.QueueRequeue(ctx, stqueue.RequeueReq{
+		ItemIDHash:     cbMain.Items[1].ItemIDHash,
+		LeaseToken:     cbMain.Items[1].LeaseToken,
+		LogicalToken:   cbMain.Items[1].LogicalToken,
+		NewAtMS:        nowMS,
+		Payload:        []byte("requeued-on-g2"),
+		ReplacePayload: true,
+		ClientID:       "post-move-worker",
 	}))
 	requeuedGot, err := tc.client.QueueGetItem(ctx, stqueue.GetItemReq{
 		ItemIDHash: cbMain.Items[1].ItemIDHash,
-		Pointer:    &ptrAlt,
+		Pointer:    &ptrMain,
 	})
 	require.NoError(t, err)
 	require.Equal(t, []byte("requeued-on-g2"), requeuedGot.Payload)
-	require.Equal(t, ptrAlt, requeuedGot.Pointer)
+	require.Equal(t, ptrMain, requeuedGot.Pointer)
 
 	// 3) CommitLease item[2] on G2 atomically enqueuing a follow-up item on partID.
 	commitRes, err := tc.client.QueueCommitLease(ctx, stqueue.CommitLeaseReq{
@@ -858,11 +868,18 @@ func TestNodeQueueV2FrozenRetryBudgetAndStaleNodeTable(t *testing.T) {
 		_, err = frozenClient.RefreshTable(ctx)
 		require.NoError(t, err)
 
+		// pause again after the new owner is published and before it is active.
+		// no group accepts writes then, so the client must keep waiting.
 		var moveCompleted atomic.Bool
 		moveDoneCh := make(chan error, 1)
 		go func() {
 			time.Sleep(200 * time.Millisecond)
+			publishPaused := false
 			for i := 0; i < 128; i++ {
+				if row, ok := tc.coord.Table().Partition(partID); ok && !row.OwnerActivated && !publishPaused {
+					publishPaused = true
+					time.Sleep(200 * time.Millisecond)
+				}
 				stepNum++
 				done, stepErr := orch.StepPartitionMove(ctx, stepNum, tc.coord.Table(), partID)
 				if stepErr != nil {
@@ -936,6 +953,9 @@ func TestNodeQueueV2FrozenRetryBudgetAndStaleNodeTable(t *testing.T) {
 			queuePartCount: 2,
 			rf:             3,
 			clk:            clk,
+			// reports can replace the stale table below, so they stay off.  reports
+			// also renew the primary leases, so the leases must outlive the test.
+			leaseTTL: time.Minute,
 			mutateNodeCfg: func(_ string, cfg *NodeConfig) {
 				cfg.ReportInterval = 10 * time.Minute
 			},

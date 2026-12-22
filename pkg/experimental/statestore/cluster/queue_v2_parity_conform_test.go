@@ -486,8 +486,8 @@ func TestQueueV2ClusterRF3ParityWithFailoverAndCommitTimeouts(t *testing.T) {
 			delete(liveItems, chosen.key)
 
 		case op < 97:
-			// CancelGroup on a random group, verify re-enqueue into the canceled
-			// group rejects with ErrCanceled, then rotate to a fresh group ID.
+			// CancelGroup on a random group, verify that a later job in the same
+			// group runs, then rotate to a fresh group ID.
 			gIdx := rng.IntN(numGroups)
 			grp := groups[gIdx]
 			require.NoError(t, tc.client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{
@@ -500,14 +500,23 @@ func TestQueueV2ClusterRF3ParityWithFailoverAndCommitTimeouts(t *testing.T) {
 					delete(liveItems, k)
 				}
 			}
-			_, rejErr := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
-				Pointer: ptrs[0],
-				ItemID:  fmt.Appendf(nil, "canceled-grp-probe-%d", step),
-				GroupID: grp,
-				AtMS:    clk.NowMS(),
-				Payload: qv2MakeRealisticPayload('X', uint64(step), 1),
+			late := &trackedItem{
+				itemID:  fmt.Appendf(nil, "canceled-grp-probe-%d", step),
+				ptr:     ptrs[0],
+				groupID: grp,
+				atMS:    clk.NowMS(),
+				payload: qv2MakeRealisticPayload('X', uint64(step), 1),
+			}
+			late.key = stqueue.HashItemID(late.itemID)
+			_, err := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+				Pointer: late.ptr,
+				ItemID:  late.itemID,
+				GroupID: late.groupID,
+				AtMS:    late.atMS,
+				Payload: late.payload,
 			})
-			require.ErrorIs(t, rejErr, stqueue.ErrCanceled, "step %d enqueue into canceled group must fail", step)
+			require.NoError(t, err, "step %d enqueue after cancel group", step)
+			liveItems[late.key] = late
 			nextGroupID++
 			groups[gIdx] = qv2MakeULIDGroup(baseGroupTS+int64(nextGroupID)*10_000, nextGroupID)
 

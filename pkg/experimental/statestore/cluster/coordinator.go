@@ -1,8 +1,10 @@
 package cluster
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -52,10 +54,24 @@ type ShardReport struct {
 	TermBarrierDurable bool              `json:"term_barrier_durable"`
 	NeedsCatchup       bool              `json:"needs_catchup,omitempty"`
 	Stuck              bool              `json:"stuck,omitempty"`
+	// HasLocalData explicitly reports whether this replica currently holds
+	// local shard data of its own (not freshly empty and not wiped for install).
+	// Nil preserves backward compatibility with older nodes, falling back to
+	// non-zero LSN/PrefixHash watermarks.
+	HasLocalData       *bool             `json:"has_local_data,omitempty"`
 	LocalApplyP99US    uint64            `json:"local_apply_p99_us"`
 	DiskReadP99US      uint64            `json:"disk_read_p99_us"`
 	QueueDepth         uint32            `json:"queue_depth"`
 	FollowerAckP99US   map[string]uint64 `json:"follower_ack_p99_us,omitempty"`
+}
+
+// LocalDataPresent reports whether sr indicates the replica currently holds
+// local shard data of its own.
+func (sr ShardReport) LocalDataPresent() bool {
+	if sr.HasLocalData != nil {
+		return *sr.HasLocalData
+	}
+	return sr.DurableLSN > 0 || sr.AppliedLSN > 0 || sr.CommittedLSN > 0 || sr.PrefixHash != 0
 }
 
 // NodeReport is sent periodically by each storage node to renew its monotonic
@@ -78,14 +94,94 @@ type NodeReportState struct {
 	GrantedUntilMono time.Duration
 }
 
+// EmptyPeerShardInfo describes another replica in a shard's routing table that
+// currently reports having no local data of its own. The coordinator attaches
+// these summaries to ReportReply so primaries enforce the A2 full-snapshot wipe
+// admission limit without direct peer-to-peer gossip.
+type EmptyPeerShardInfo struct {
+	NodeID       string        `json:"node_id"`
+	ReportAge    time.Duration `json:"report_age,omitempty"`
+	LastReportMS int64         `json:"last_report_ms,omitempty"`
+}
+
 // ReportReply is returned by Coordinator.Report when a heartbeat is accepted.
 type ReportReply struct {
-	TableVersion    uint64            `json:"table_version"`
-	RaftLeaderNowMS int64             `json:"raft_leader_now_ms"`
-	LeaseTTL        time.Duration     `json:"lease_ttl"`
-	LeaderID        string            `json:"leader_id"`
-	Table           *Table            `json:"table,omitempty"`
-	GrantedShards   map[uint32]uint64 `json:"granted_shards,omitempty"`
+	TableVersion    uint64                          `json:"table_version"`
+	RaftLeaderNowMS int64                           `json:"raft_leader_now_ms"`
+	LeaseTTL        time.Duration                   `json:"lease_ttl"`
+	LeaderID        string                          `json:"leader_id"`
+	Table           *Table                          `json:"table,omitempty"`
+	GrantedShards   map[uint32]uint64               `json:"granted_shards,omitempty"`
+	EmptyPeerShards map[uint32][]EmptyPeerShardInfo `json:"empty_peer_shards,omitempty"`
+}
+
+// ComputeEmptyPeerShards computes, for each shard where primaryNodeID is the
+// current primary in t, all other table replicas whose latest valid node report
+// indicates no local shard data, along with the report staleness age at nowMono.
+func ComputeEmptyPeerShards(
+	t *Table,
+	primaryNodeID, primaryBootID string,
+	nowMono time.Duration,
+	leaderNowMS int64,
+	reports map[string]NodeReportState,
+) map[uint32][]EmptyPeerShardInfo {
+	if t == nil || len(t.Shards) == 0 || len(reports) == 0 {
+		return nil
+	}
+	var out map[uint32][]EmptyPeerShardInfo
+	for sid, sr := range t.Shards {
+		if sr.Primary != primaryNodeID {
+			continue
+		}
+		if sr.PrimaryBootID != "" && sr.PrimaryBootID != primaryBootID {
+			continue
+		}
+		var peers []EmptyPeerShardInfo
+		for _, peerID := range sr.Replicas {
+			if peerID == primaryNodeID {
+				continue
+			}
+			node, hasNode := t.Nodes[peerID]
+			if hasNode && node.Removed {
+				continue
+			}
+			st, hasRep := reports[peerID]
+			if !hasRep {
+				continue
+			}
+			if hasNode && node.BootID != "" && st.Report.BootID != node.BootID {
+				continue
+			}
+			peerSR, hasShard := st.Report.Shards[sid]
+			if !hasShard || peerSR.LocalDataPresent() {
+				continue
+			}
+			age := max(nowMono-st.ReceivedMono, 0)
+			var lastReportMS int64
+			if leaderNowMS > 0 {
+				lastReportMS = leaderNowMS - age.Milliseconds()
+			}
+			peers = append(peers, EmptyPeerShardInfo{
+				NodeID:       peerID,
+				ReportAge:    age,
+				LastReportMS: lastReportMS,
+			})
+		}
+		if len(peers) == 0 {
+			continue
+		}
+		slices.SortFunc(peers, func(a, b EmptyPeerShardInfo) int {
+			if c := cmp.Compare(a.ReportAge, b.ReportAge); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.NodeID, b.NodeID)
+		})
+		if out == nil {
+			out = make(map[uint32][]EmptyPeerShardInfo)
+		}
+		out[sid] = peers
+	}
+	return out
 }
 
 // Coordinator is the control-plane handle used by storage nodes and the
@@ -264,6 +360,7 @@ func (c *MemCoordinator) Report(ctx context.Context, rep NodeReport) (ReportRepl
 		return ReportReply{}, err
 	}
 	nowMono := c.clock.MonoNow()
+	leaderNowMS := c.clock.NowMS()
 	c.mu.Lock()
 	if c.closed || !c.isLeader {
 		c.mu.Unlock()
@@ -271,6 +368,10 @@ func (c *MemCoordinator) Report(ctx context.Context, rep NodeReport) (ReportRepl
 	}
 	t := c.table
 	_, leaseGranted, grantedShards := c.leases.RecordReport(t, rep, nowMono)
+	var reports map[string]NodeReportState
+	if leaseGranted && len(grantedShards) > 0 {
+		reports = c.leases.LatestReports()
+	}
 	c.mu.Unlock()
 
 	leaseTTL := time.Duration(0)
@@ -282,12 +383,18 @@ func (c *MemCoordinator) Report(ctx context.Context, rep NodeReport) (ReportRepl
 		}
 	}
 
+	var emptyPeerShards map[uint32][]EmptyPeerShardInfo
+	if len(reports) > 0 {
+		emptyPeerShards = ComputeEmptyPeerShards(t, rep.NodeID, rep.BootID, nowMono, leaderNowMS, reports)
+	}
+
 	reply := ReportReply{
 		TableVersion:    t.Version,
-		RaftLeaderNowMS: c.clock.NowMS(),
+		RaftLeaderNowMS: leaderNowMS,
 		LeaseTTL:        leaseTTL,
 		LeaderID:        c.leaderID,
 		GrantedShards:   grantedShards,
+		EmptyPeerShards: emptyPeerShards,
 	}
 	if rep.KnownTableVersion == 0 || rep.KnownTableVersion < t.Version {
 		reply.Table = t

@@ -74,6 +74,12 @@ type IngestOptions struct {
 // IngestStats summarizes the work, delete-resurrection filtering, and LSM
 // pressure observed during an active-partition IngestSortedSST call.
 type IngestStats struct {
+	// Committed reports that the entries are in the DB.  it is set as soon as
+	// they are, so a call that fails later returns it together with the error.
+	// with an error and no Committed, the DB contains none of the entries.
+	// Pebble exits the process when it cannot tell if a MANIFEST write reached
+	// the disk.
+	Committed                 bool
 	SSTCount                  int
 	KeyCount                  uint64
 	BytesWritten              uint64
@@ -298,6 +304,7 @@ func (h *PartitionHandle) IngestSortedSST(
 		memOverlaps        int
 		approxL0Bytes      uint64
 		appliedDeleteBatch bool
+		committed          bool
 	)
 
 	if err := func() error {
@@ -404,6 +411,7 @@ func (h *PartitionHandle) IngestSortedSST(
 			memOverlaps = opStats.MemtableOverlappingFiles
 			approxL0Bytes = opStats.ApproxIngestedIntoL0Bytes
 		}
+		committed = true
 
 		if opts.ApplyPostBuildDeletesToDB && len(sortedDBDeletes) > 0 {
 			b := h.batch
@@ -426,7 +434,7 @@ func (h *PartitionHandle) IngestSortedSST(
 
 		return nil
 	}(); err != nil {
-		return IngestStats{}, err
+		return IngestStats{Committed: committed}, err
 	}
 
 	// Step 4: If Pebble queued the ingestion as a flushable due to memtable
@@ -435,7 +443,7 @@ func (h *PartitionHandle) IngestSortedSST(
 	// before returning. Performed outside applyMu and incMu.
 	if memOverlaps > 0 || appliedDeleteBatch {
 		if err := h.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
-			return IngestStats{}, err
+			return IngestStats{Committed: committed}, err
 		}
 	}
 
@@ -453,6 +461,7 @@ func (h *PartitionHandle) IngestSortedSST(
 	}
 
 	return IngestStats{
+		Committed:                 committed,
 		SSTCount:                  len(finalPaths),
 		KeyCount:                  keptKeys,
 		BytesWritten:              ingestBytes,

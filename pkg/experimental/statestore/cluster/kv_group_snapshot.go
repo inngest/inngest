@@ -510,10 +510,17 @@ func (g *KVGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, []Sn
 		// Preserve durable reclaimed tombstones from the DB so catchup
 		// followers never resurrect reclaimed partitions from stale tables.
 		var allEntries []pebblepool.PartitionEntry
+		var listErr error
 		if g.pebbleDB != nil {
-			allEntries, _ = g.pebbleDB.ListAllPartitions(g.groupID)
+			allEntries, listErr = g.pebbleDB.ListAllPartitions(g.groupID)
 		} else if g.memDB != nil {
-			allEntries, _ = g.memDB.ListAllPartitions(g.groupID)
+			allEntries, listErr = g.memDB.ListAllPartitions(g.groupID)
+		}
+		if listErr != nil {
+			// without the tombstones, the follower can bring back a partition
+			// that was moved away.
+			g.rt.RecordReadError(listErr)
+			return listErr
 		}
 		for _, ent := range allEntries {
 			if ent.Meta.State == pebblepool.StateDeleted && ent.Meta.ReclaimedBelowEpoch > 0 {
@@ -1140,11 +1147,30 @@ func (g *KVGroup) persistMemGroupSnap(ctx context.Context, snapLSN uint64) error
 }
 
 func (g *KVGroup) loadMemGroupSnap(ctx context.Context) error {
-	if g.memDB == nil || g.metaFS == nil {
+	if g.memDB == nil {
 		return nil
 	}
 	// If memDB already has data for this group (e.g. shared MemPool reopen), skip file load.
-	if gm, ok, err := g.memDB.ReadGroupMeta(g.groupID); err == nil && ok && gm.AppliedGroupLSN > 0 {
+	// Without an entry in wal.ckpt, recovery sets the WAL floor to AppliedGroupLSN+1.
+	// Flush memDB (and persist kvgroup.memsnap when metaFS is configured) first so a
+	// subsequent power loss or MemDB.Crash cannot lose unflushed writes and trigger a
+	// false WAL gap wipe on the next open.
+	if gm, ok, err := g.memDB.ReadGroupMeta(g.groupID); err != nil {
+		return err
+	} else if ok && gm.AppliedGroupLSN > 0 {
+		if g.wal != nil && g.wal.Checkpoint(g.groupID) == 0 {
+			if err := g.memDB.FlushContext(ctx); err != nil {
+				return err
+			}
+			if g.metaFS != nil {
+				if err := g.persistMemGroupSnap(ctx, gm.AppliedGroupLSN); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if g.metaFS == nil {
 		return nil
 	}
 	data, found, err := loadKVGroupMemSnapFile(g.metaFS)

@@ -358,12 +358,11 @@ func TestSubmitPrimaryOpsTwoPhasePipelining(t *testing.T) {
 	}
 }
 
-// TestMutateItemByIDNonPipelinedBarrierColdIntegrity verifies that
-// OpMutateItemByID acts as a non-pipelined barrier when racing concurrent
-// MutateItemByID, ConfirmLease, Requeue, and volatile ClaimBatch on cold items
-// sharing a pointer with untouched siblings, preserving exact ColdCount with
-// zero duplicate or orphaned cold entries.
-func TestMutateItemByIDNonPipelinedBarrierColdIntegrity(t *testing.T) {
+// TestMutateItemByIDColdRaceIntegrity races MutateItemByID, ConfirmLease,
+// Requeue and volatile ClaimBatch on cold items that share a pointer with
+// untouched siblings.  ColdCount must stay exact, with no duplicate or orphaned
+// cold entries.
+func TestMutateItemByIDColdRaceIntegrity(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
 
@@ -602,8 +601,8 @@ func TestMutateItemByIDNonPipelinedBarrierColdIntegrity(t *testing.T) {
 }
 
 // TestVolatileClaimVsColdRequeueUnclaimAndMutateNoStaleCopyOrResurrection races
-// continuous volatile ClaimBatch against cold Requeue(NewPointer), canceled
-// cross-scope Requeue, UnclaimAndPark(RequeueAtMS), MutateItemByID(Delete=true),
+// continuous volatile ClaimBatch against cold Requeue(NewAtMS=farFuture),
+// AckLease, UnclaimAndPark(RequeueAtMS), MutateItemByID(Delete=true),
 // and MutateItemByID(NewAtMS=farFuture) with sibling cold items keeping
 // ColdCount > 0 on the source pointer.
 func TestVolatileClaimVsColdRequeueUnclaimAndMutateNoStaleCopyOrResurrection(t *testing.T) {
@@ -613,11 +612,9 @@ func TestVolatileClaimVsColdRequeueUnclaimAndMutateNoStaleCopyOrResurrection(t *
 	defer r.close()
 
 	srcPtr := makePtr(21, 21, 1)
-	dstPtr := makePtr(21, 21, 2)
-	canceledPtr := makePtr(21, 99, 3)
 	nowMS := clk.NowMS()
 
-	const nItems = 50 // 10 move, 10 unclaim-rewrite, 10 delete-leased, 10 delete-queued, 10 reschedule-far-future
+	const nItems = 50 // 10 requeue-far-future, 10 unclaim-rewrite, 5 ack, 5 delete-leased, 10 delete-queued, 10 reschedule-far-future
 	const nSiblings = 10
 	total := nItems + nSiblings
 	reqs := make([]queue.EnqueueReq, total)
@@ -634,16 +631,6 @@ func TestVolatileClaimVsColdRequeueUnclaimAndMutateNoStaleCopyOrResurrection(t *
 	if err != nil {
 		t.Fatalf("EnqueueBatch: %v", err)
 	}
-	// Bulk-cancel canceledPtr's L4 scope AFTER EnqueueBatch (so CancelSeq >
-	// item.EnqueueSeq) so cross-scope Requeue into canceledPtr triggers the
-	// cancel-drop path.
-	if err := r.part.BulkCancel(ctx, queue.BulkCancelReq{
-		GroupScope: canceledPtr.Scope.L4,
-		StartMS:    0,
-		EndMS:      nowMS + DefaultDirectColdLeadMS + 1_000_000,
-	}); err != nil {
-		t.Fatalf("BulkCancel: %v", err)
-	}
 	if err := r.cstore.FlushSpillBuffers(ctx); err != nil {
 		t.Fatalf("FlushSpillBuffers: %v", err)
 	}
@@ -656,9 +643,9 @@ func TestVolatileClaimVsColdRequeueUnclaimAndMutateNoStaleCopyOrResurrection(t *
 	farFutureMS := curMS + DefaultDirectColdLeadMS + 600_000
 
 	// Classify targets:
-	//   [0..9]:   confirmed -> Requeue(NewPointer: dstPtr, farFutureMS)
+	//   [0..9]:   confirmed -> Requeue(farFutureMS)
 	//   [10..19]: confirmed -> UnclaimAndPark(RequeueAtMS: farFutureMS)
-	//   [20..24]: confirmed -> Requeue(NewPointer: canceledPtr) [cancel-dropped]
+	//   [20..24]: confirmed -> AckLease
 	//   [25..29]: confirmed -> MutateItemByID(Delete=true) [leased delete]
 	//   [30..39]: queued    -> MutateItemByID(Delete=true)
 	//   [40..49]: queued    -> MutateItemByID(NewAtMS: farFutureMS)
@@ -772,7 +759,7 @@ func TestVolatileClaimVsColdRequeueUnclaimAndMutateNoStaleCopyOrResurrection(t *
 	// Execute all cold delete / rewrite / move / reschedule operations concurrently
 	// with the volatile ClaimBatch hammer.
 	var opWG sync.WaitGroup
-	// [0..9]: Requeue to dstPtr at farFutureMS
+	// [0..9]: Requeue on srcPtr at farFutureMS
 	for i := 0; i < 10; i++ {
 		key := resps[i].ItemKey
 		tok := confirmedTokens[key]
@@ -780,13 +767,12 @@ func TestVolatileClaimVsColdRequeueUnclaimAndMutateNoStaleCopyOrResurrection(t *
 		go func(k queue.ItemKey, tkn queue.LogicalLeaseToken) {
 			defer opWG.Done()
 			if err := r.part.Requeue(ctx, RequeueReq{
-				ItemKey:    k,
-				Token:      tkn,
-				NewAtMS:    farFutureMS,
-				NewPointer: &dstPtr,
-				ClientID:   "setup-claimer",
+				ItemKey:  k,
+				Token:    tkn,
+				NewAtMS:  farFutureMS,
+				ClientID: "setup-claimer",
 			}); err != nil {
-				t.Errorf("Requeue(dstPtr): %v", err)
+				t.Errorf("Requeue(farFutureMS): %v", err)
 			}
 		}(key, tok)
 	}
@@ -811,21 +797,19 @@ func TestVolatileClaimVsColdRequeueUnclaimAndMutateNoStaleCopyOrResurrection(t *
 			}
 		}(key, tok)
 	}
-	// [20..24]: Cross-scope Requeue into canceledPtr (dropped)
+	// [20..24]: AckLease on active leased cold items
 	for i := 20; i < 25; i++ {
 		key := resps[i].ItemKey
 		tok := confirmedTokens[key]
 		opWG.Add(1)
 		go func(k queue.ItemKey, tkn queue.LogicalLeaseToken) {
 			defer opWG.Done()
-			if err := r.part.Requeue(ctx, RequeueReq{
-				ItemKey:    k,
-				Token:      tkn,
-				NewAtMS:    curMS,
-				NewPointer: &canceledPtr,
-				ClientID:   "setup-claimer",
+			if err := r.part.AckLease(ctx, AckLeaseReq{
+				ItemKey:  k,
+				Token:    tkn,
+				ClientID: "setup-claimer",
 			}); err != nil {
-				t.Errorf("Requeue(canceledPtr): %v", err)
+				t.Errorf("AckLease: %v", err)
 			}
 		}(key, tok)
 	}
@@ -890,11 +874,11 @@ func TestVolatileClaimVsColdRequeueUnclaimAndMutateNoStaleCopyOrResurrection(t *
 		t.Fatalf("detected %d stale-copy claims or cold resurrections on srcPtr", staleOrResur.Load())
 	}
 
-	// Advance clock past farFutureMS and drain both srcPtr and dstPtr completely.
-	// Expect 40 survivors: 10 moved (dstPtr) + 10 unclaimed + 10 rescheduled + 10 siblings (srcPtr).
+	// Advance clock past farFutureMS and drain srcPtr completely.
+	// Expect 40 survivors: 10 requeued + 10 unclaimed + 10 rescheduled + 10 siblings.
 	clk.Advance(time.Duration(DefaultDirectColdLeadMS+700_000) * time.Millisecond)
 	drained := make(map[queue.ItemKey]int)
-	for _, pKey := range []queue.PointerKey{srcPtr, dstPtr} {
+	for _, pKey := range []queue.PointerKey{srcPtr} {
 		for {
 			cb, cerr := r.part.ClaimBatch(ctx, ClaimBatchReq{
 				Pointer:    pKey,

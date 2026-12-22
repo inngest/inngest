@@ -594,8 +594,15 @@ type Replica struct {
 	follower *Follower
 	lease    *LeaseTracker
 
-	open                 atomic.Bool
-	transferFencing      atomic.Bool
+	open            atomic.Bool
+	transferFencing atomic.Bool
+	// completedTerm is the last term for which this process completed primary
+	// promotion (committed and applied its inherited WAL and unfenced).
+	// Later records in that same term were staged by this process, so a
+	// restore after a rejected planned transfer can reopen without waiting on
+	// its own uncommitted suffix, while a retried promotion before completion
+	// must commit and apply all inherited WAL records before opening.
+	completedTerm        atomic.Uint64
 	raftLeaderNowMS      atomic.Int64
 	nextCatchupSessionID atomic.Uint64
 	nextCatchupStart     atomic.Uint64
@@ -1662,6 +1669,7 @@ func (r *Replica) handleRevokeIfDeposed(ev evRevokeIfDeposed) {
 		r.plannedTransferLSN = 0
 		r.transferFencing.Store(false)
 		r.termBarrierDurable = false
+		r.completedTerm.Store(0)
 		r.detachReplicatorHooks()
 		stopRep = r.replicator
 		r.replicator = nil
@@ -1720,6 +1728,7 @@ func (r *Replica) handleHigherTermDepose(ev evHigherTermDepose) {
 		r.plannedTransferLSN = 0
 		r.transferFencing.Store(false)
 		r.termBarrierDurable = false
+		r.completedTerm.Store(0)
 		r.detachReplicatorHooks()
 		stopRep = r.replicator
 		r.replicator = nil
@@ -1891,6 +1900,7 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 		r.open.Store(false)
 		r.lease.Revoke()
 		r.cancelActiveOp(ErrReplicaClosed)
+		r.completedTerm.Store(0)
 		_, _, _, _ = r.store.Fence()
 		r.recordFence("removed")
 		r.resolvePendingApplyReplies(ErrReplicaClosed)
@@ -2032,6 +2042,7 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 		r.plannedTransferLSN = 0
 		r.transferFencing.Store(false)
 		r.termBarrierDurable = false
+		r.completedTerm.Store(0)
 		if shard.Term > r.term {
 			r.term = shard.Term
 		}
@@ -2433,6 +2444,7 @@ func (r *Replica) handlePromoteComplete(ev evPromoteComplete) {
 	r.replicas = slices.Clone(shard.Replicas)
 	r.inSync = slices.Clone(shard.InSync)
 	r.mode = ModePrimary
+	r.completedTerm.Store(ev.term)
 	r.promoting = false
 	r.promoteConfirmRetry = false
 	r.termBarrierDurable = true
@@ -2639,14 +2651,23 @@ func (r *Replica) setupPromotionReplicator(
 		if r.tail.MaxLSN() != walPrevLSN || (walPrevLSN > 0 && r.tail.MinLSN() == 0) {
 			r.seedTailFromWAL(walPrevTerm, walPrevLSN, walPrevHash)
 		}
-		if walPrevLSN > 0 && shard.MinCommittedTerm < shard.Term {
+		// A promotion at this term can fail after CmdConfirmTermBarrier has
+		// already confirmed shard.MinCommittedTerm == shard.Term (for example,
+		// when the pending-replicated drain times out). The WAL then still ends
+		// with inherited records and the term barrier above CommittedLSN that
+		// have not been committed or applied on this replica yet. Wait for them
+		// to commit and apply before opening, while still allowing a primary
+		// restored after a rejected planned transfer at a term it already
+		// completed to reopen without waiting on its own staged suffix.
+		inheritedUncommitted := r.completedTerm.Load() != shard.Term && walPrevLSN > r.store.CommittedLSN()
+		if inheritedUncommitted || (walPrevLSN > 0 && shard.MinCommittedTerm < shard.Term) {
 			barrierTargetLSN = walPrevLSN
 		}
 	}
 
 	_, curLSN, _ := r.durableWALState()
 	r.keepCommitTrackingEnabled()
-	needBarrierReplication := barrierTargetLSN > 0 && shard.MinCommittedTerm < shard.Term && r.cfg.Transport != nil
+	needBarrierReplication := barrierTargetLSN > 0 && r.cfg.Transport != nil
 
 	// the replicator starts committed at the store's committed LSN and its
 	// head at the WAL tip.  a WAL record above that point commits only after
@@ -3997,6 +4018,7 @@ func (r *Replica) handleTransferCommitted(ev evTransferCommitted) {
 				r.inSync = slices.Clone(sr.InSync)
 			}
 			r.term = sr.Term
+			r.completedTerm.Store(0)
 			r.plannedTransfer = false
 			r.plannedTransferLSN = 0
 			r.transferFencing.Store(false)

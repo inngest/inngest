@@ -241,6 +241,40 @@ func (s *Store) resolveRelocatedRefs(refs []coldlog.PayloadRef) ([]coldlog.Paylo
 	return out, true
 }
 
+// MissingRefs returns the refs whose payload this replica no longer has.
+// relocation records the new location before it removes a segment, so a ref
+// that still resolves to its old, removed segment was not relocated.
+func (s *Store) MissingRefs(refs []coldlog.PayloadRef) []coldlog.PayloadRef {
+	cur := refs
+	for {
+		exists := make(map[uint64]bool)
+		anyGone := false
+		for _, ref := range cur {
+			if _, seen := exists[ref.SegmentID]; !seen {
+				_, ok := s.coldlog.SegmentInfo(ref.SegmentID)
+				exists[ref.SegmentID] = ok
+				anyGone = anyGone || !ok
+			}
+		}
+		if !anyGone {
+			return nil
+		}
+		// the lookup of moved refs must run after the segment check.  a segment
+		// that was gone in the check then has its new location here.
+		next, moved := s.resolveRelocatedRefs(cur)
+		if !moved {
+			var missing []coldlog.PayloadRef
+			for i, ref := range cur {
+				if !exists[ref.SegmentID] {
+					missing = append(missing, refs[i])
+				}
+			}
+			return missing
+		}
+		cur = next
+	}
+}
+
 func (s *Store) readPayloadBatchOnce(ctx context.Context, tenantID uint64, refs []coldlog.PayloadRef) (*PayloadBatchLease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -806,7 +806,13 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 	}
 }
 
+// isRecoverableSpacePressureErr is false for a halted coldlog, also when a full
+// disk caused the halt.  a halted coldlog rejects writes and GC until the process
+// opens it again.
 func isRecoverableSpacePressureErr(err error) bool {
+	if errors.Is(err, coldlog.ErrColdHalted) {
+		return false
+	}
 	return errors.Is(err, coldlog.ErrNoSpace) || errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
 }
 
@@ -921,9 +927,66 @@ func queueV2TokenFromWire(wireTok uint64) uint64 {
 	return wireTok
 }
 
+// batchFailureIndex returns the index of the error that represents a batch in
+// which every partition failed.  an unknown outcome has priority.  a retryable
+// error in its place makes the client send the batch again, and the items that
+// were committed the first time then fail as invalid leases.
+func batchFailureIndex(errs []error) int {
+	for i, err := range errs {
+		if errors.Is(err, engine.ErrMutationOutcomeUnknown) || errors.Is(err, stqueue.ErrMutationOutcomeUnknown) {
+			return i
+		}
+	}
+	return 0
+}
+
 func encodeClaimedItemsWireTokens(shardID uint32, items []stqueue.ClaimedItem) {
 	for i := range items {
 		items[i].LeaseToken = wireLeaseTokenFromQueueV2(shardID, items[i].LeaseToken)
+	}
+}
+
+// releaseUnsentClaim returns the items of a claim response that is not sent.
+// without it the items stay leased until the TTL ends, and no worker has them.
+// call it before the nonce is released.  a retry must not read the cached
+// response after its leases are gone.
+func (n *Node) releaseUnsentClaim(ctx context.Context, ms *mountedShard, nonce queueengine.ClaimWorkNonceKey, ptr stqueue.PointerKey, items []stqueue.ClaimedItem) {
+	if ms == nil || ms.queueGroup == nil || len(items) == 0 {
+		return
+	}
+	g := ms.queueGroup
+	tok := items[0].LogicalToken
+	if part := g.partition(tok.PartitionID); part != nil {
+		part.ensureClaimReplay().Delete(nonce)
+	}
+	if items[0].Provisional {
+		// the engine compares local tokens, not tokens in wire format.
+		for i := range items {
+			items[i].LeaseToken = items[i].LogicalToken.Token
+		}
+		g.ReleaseVolatileTokens(tok.PartitionID, items)
+		return
+	}
+	req := stqueue.UnclaimAndParkReq{
+		Pointer: ptr,
+		Items:   make([]stqueue.AckLeaseReq, len(items)),
+	}
+	for i := range items {
+		req.Items[i] = stqueue.AckLeaseReq{
+			ItemIDHash:   items[i].ItemIDHash,
+			LeaseToken:   items[i].LogicalToken.Token,
+			LogicalToken: items[i].LogicalToken,
+			ClientID:     items[i].ClientID,
+		}
+	}
+	if err := g.UnclaimAndPark(ctx, tok.PartitionID, tok.OwnershipEpoch, req); err != nil {
+		n.log().Warn("cluster: unsent claim stays leased until its TTL ends",
+			"node_id", n.cfg.NodeID,
+			"shard_id", ms.shardID,
+			"partition_id", tok.PartitionID,
+			"items", len(items),
+			"err", err,
+		)
 	}
 }
 
@@ -1774,7 +1837,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			Err:  EncodeWireError(err),
 			Resp: res,
 		})
-		if encErr == nil && err == nil && len(b) > queueBulkResponseMaxBytes() {
+		if encErr == nil && err == nil && claimResponseTooLarge(len(b), len(res.Items)) {
 			releaseBinBuf(bp)
 			bp = nil
 			n.log().Warn("cluster: QueueClaimBatch response exceeded MaxQueueBulkResponseBytes",
@@ -1783,6 +1846,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				"encoded_bytes", len(b),
 				"max_bytes", queueBulkResponseMaxBytes(),
 			)
+			n.releaseUnsentClaim(ctx, ms, queueengine.ClaimWorkNonceKey{}, req.Req.Pointer, res.Items)
 			err = fmt.Errorf("cluster: QueueClaimBatch response size %d exceeds max bulk response size %d: %w",
 				len(b), queueBulkResponseMaxBytes(), stqueue.ErrMutationOutcomeUnknown)
 			b, bp, encErr = encodeQueueClaimBatchRespMaybePooled(poolResp, QueueClaimBatchResp{
@@ -2239,7 +2303,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			Err:  EncodeWireError(err),
 			Resp: res,
 		})
-		if encErr == nil && err == nil && len(b) > queueBulkResponseMaxBytes() {
+		if encErr == nil && err == nil && claimResponseTooLarge(len(b), len(res.Items)) {
 			releaseBinBuf(bp)
 			bp = nil
 			n.log().Warn("cluster: QueueClaimWork response exceeded MaxQueueBulkResponseBytes",
@@ -2248,6 +2312,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				"encoded_bytes", len(b),
 				"max_bytes", queueBulkResponseMaxBytes(),
 			)
+			n.releaseUnsentClaim(ctx, ms, queueengine.ClaimWorkNonceKey{OwnerID: cwReq.OwnerID, Seq: cwReq.Seq}, res.Pointer, res.Items)
 			err = fmt.Errorf("cluster: QueueClaimWork response size %d exceeds max bulk response size %d: %w",
 				len(b), queueBulkResponseMaxBytes(), stqueue.ErrMutationOutcomeUnknown)
 			b, bp, encErr = encodeQueueClaimWorkRespMaybePooled(poolResp, QueueClaimWorkResp{
@@ -3894,9 +3959,14 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 						}
 					}
 					if !anyCommitted {
-						pb0 := byPart[order[0]]
-						partID, epoch = pb0.partID, pb0.epoch
-						err = outcomes[0].err
+						errs := make([]error, len(outcomes))
+						for bi := range outcomes {
+							errs[bi] = outcomes[bi].err
+						}
+						failed := batchFailureIndex(errs)
+						pb := byPart[order[failed]]
+						partID, epoch = pb.partID, pb.epoch
+						err = errs[failed]
 						res = stqueue.ConfirmLeaseBatchResp{}
 					} else {
 						res.Results = make([]stqueue.ConfirmLeaseItemResult, len(v2Items))
@@ -4096,9 +4166,14 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 						}
 					}
 					if !anyCommitted {
-						pb0 := byPart[order[0]]
-						partID, epoch = pb0.partID, pb0.epoch
-						err = outcomes[0].err
+						errs := make([]error, len(outcomes))
+						for bi := range outcomes {
+							errs[bi] = outcomes[bi].err
+						}
+						failed := batchFailureIndex(errs)
+						pb := byPart[order[failed]]
+						partID, epoch = pb.partID, pb.epoch
+						err = errs[failed]
 						res = stqueue.AckLeaseBatchResp{}
 					} else {
 						res.Results = make([]stqueue.AckLeaseItemResult, len(v2Items))

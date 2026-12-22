@@ -666,7 +666,7 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 			Err:  EncodeWireError(opErr),
 			Resp: resp,
 		})
-		if encErr == nil && opErr == nil && len(b) > queueBulkResponseMaxBytes() {
+		if encErr == nil && opErr == nil && claimResponseTooLarge(len(b), len(resp.Resp.Items)) {
 			releaseBinBuf(bp)
 			bp = nil
 			n.log().Warn("cluster: QueueClaimWorkNode response exceeded MaxQueueBulkResponseBytes",
@@ -675,6 +675,7 @@ func (n *Node) handleQueueClaimWorkNode(ctx context.Context, msgID uint8, payloa
 				"encoded_bytes", len(b),
 				"max_bytes", queueBulkResponseMaxBytes(),
 			)
+			n.releaseUnsentClaim(ctx, winningMS, queueengine.ClaimWorkNonceKey{OwnerID: req.Req.OwnerID, Seq: req.Req.Seq}, resp.Resp.Pointer, resp.Resp.Items)
 			opErr = fmt.Errorf("cluster: QueueClaimWorkNode response size %d exceeds max bulk response size %d: %w",
 				len(b), queueBulkResponseMaxBytes(), stqueue.ErrMutationOutcomeUnknown)
 			b, bp, encErr = encodeQueueClaimWorkNodeRespMaybePooled(poolResp, QueueClaimWorkNodeResp{

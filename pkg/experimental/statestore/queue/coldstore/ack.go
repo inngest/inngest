@@ -197,6 +197,102 @@ func (s *Store) TryDeleteIndexedBatch(ctx context.Context, items []ColdItem, wal
 		return false, nil
 	}
 
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return false, ErrClosed
+	}
+	if s.singleCutEnabled {
+		effCut := s.effectiveDurableCutMetaLocked()
+		var deferred []ColdItem
+		var direct []ColdItem
+		for _, item := range items {
+			if item.QueueID == 0 || item.EnqueueSeq == 0 {
+				s.metaMu.Unlock()
+				return false, nil
+			}
+			ek := exactKey{queueID: item.QueueID, itemKey: item.ItemKey, enqueueSeq: item.EnqueueSeq}
+			isDef := item.EnqueueSeq <= effCut ||
+				(s.activeCut != nil && s.activeCut.rewrites[ek] != nil) ||
+				(s.inFlightCut != nil && s.inFlightCut.rewrites[ek] != nil)
+			if isDef {
+				deferred = append(deferred, item)
+			} else {
+				direct = append(direct, item)
+			}
+		}
+		if len(direct) == 0 {
+			if tombstones != nil {
+				s.metaMu.Unlock()
+				if err := s.ApplyMetaBatch(ctx, walSeq, tombstones); err != nil {
+					return false, err
+				}
+				s.metaMu.Lock()
+				if s.closed {
+					s.metaMu.Unlock()
+					return false, ErrClosed
+				}
+			}
+			var fallback []ColdItem
+			for _, item := range deferred {
+				if !s.deleteDeferredItemMetaLocked(item.QueueID, item.AtMS, item.ItemKey, item.EnqueueSeq, walSeq) {
+					fallback = append(fallback, item)
+				}
+			}
+			s.metaMu.Unlock()
+			for _, item := range fallback {
+				if err := s.DeleteItemWithWALSeq(ctx, item.QueueID, item.AtMS, item.ItemKey, item.EnqueueSeq, walSeq); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
+		}
+		s.metaMu.Unlock()
+
+		if len(deferred) > 0 {
+			if len(direct) == 1 {
+				if tombstones != nil {
+					return false, nil
+				}
+				d := direct[0]
+				if err := s.DeleteItemWithWALSeq(ctx, d.QueueID, d.AtMS, d.ItemKey, d.EnqueueSeq, walSeq); err != nil {
+					return false, err
+				}
+			} else {
+				ok, err := s.tryDeleteIndexedBatchDirect(ctx, direct, walSeq, tombstones)
+				if err != nil || !ok {
+					return ok, err
+				}
+			}
+			s.metaMu.Lock()
+			if s.closed {
+				s.metaMu.Unlock()
+				return false, ErrClosed
+			}
+			var fallback []ColdItem
+			for _, item := range deferred {
+				if !s.deleteDeferredItemMetaLocked(item.QueueID, item.AtMS, item.ItemKey, item.EnqueueSeq, walSeq) {
+					fallback = append(fallback, item)
+				}
+			}
+			s.metaMu.Unlock()
+			for _, item := range fallback {
+				if err := s.DeleteItemWithWALSeq(ctx, item.QueueID, item.AtMS, item.ItemKey, item.EnqueueSeq, walSeq); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
+		}
+		return s.tryDeleteIndexedBatchDirect(ctx, items, walSeq, tombstones)
+	}
+	s.metaMu.Unlock()
+
+	return s.tryDeleteIndexedBatchDirect(ctx, items, walSeq, tombstones)
+}
+
+func (s *Store) tryDeleteIndexedBatchDirect(ctx context.Context, items []ColdItem, walSeq uint64, tombstones func(IndexWriter) error) (bool, error) {
+	n := len(items)
+
 	firstQueue := items[0].QueueID
 	firstAtMS := items[0].AtMS
 	sameQueue := true
@@ -502,11 +598,22 @@ func (s *Store) TryDeleteIndexedBatch(ctx context.Context, items []ColdItem, wal
 			if s.closed {
 				return ErrClosed
 			}
+			var effCut uint64
+			if s.singleCutEnabled {
+				effCut = s.effectiveDurableCutMetaLocked()
+			}
 			for i, item := range items {
 				if s.isCanceledMetaLocked(item.QueueID, metas[i].groupIDHash, item.EnqueueSeq, metas[i].flags) {
 					return errNotIndexed
 				}
 				ek := exactKey{item.QueueID, item.ItemKey, item.EnqueueSeq}
+				if s.singleCutEnabled {
+					if item.EnqueueSeq <= effCut ||
+						(s.activeCut != nil && s.activeCut.rewrites[ek] != nil) ||
+						(s.inFlightCut != nil && s.inFlightCut.rewrites[ek] != nil) {
+						return errNotIndexed
+					}
+				}
 				ok := orderKey{item.QueueID, item.AtMS, item.ItemKey}
 				if s.isInFlightDeletedMetaLocked(ek) || s.bufferedItems[ek] != nil || s.pendingExact[ek] != nil || s.flushingExact[ek] != nil ||
 					s.bufferedByQueue[item.QueueID][ok] != nil || s.pendingByQueue[item.QueueID][ok] != nil || s.flushingByQueue[item.QueueID][ok] != nil {

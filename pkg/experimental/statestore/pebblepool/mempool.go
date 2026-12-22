@@ -1430,6 +1430,7 @@ func (h *MemPartitionHandle) IngestSortedSST(
 	h.db.mu.Unlock()
 
 	return IngestStats{
+		Committed:        true,
 		SSTCount:         sstCount,
 		KeyCount:         uint64(len(kept)),
 		BytesWritten:     keptBytes,

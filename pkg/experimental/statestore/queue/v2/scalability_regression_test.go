@@ -137,7 +137,7 @@ func newCountingTestReplica(
 		t.Fatalf("FlushContext: %v", err)
 	}
 	idx := coldstore.NewMemBackend(mh)
-	csCfg := coldstore.Config{ColdLog: clog, Index: idx, Clock: clk}
+	csCfg := coldstore.Config{SingleCut: true, ColdLog: clog, Index: idx, Clock: clk}
 	if flushThreshold == 1 {
 		// Small spill chunk so oversized test payloads bypass SpillPool directly to coldlog.
 		csCfg.SpillChunkBytes = 8 << 10
@@ -276,16 +276,16 @@ func TestTrackerBoundedMapsAndConstantCheckpointSize(t *testing.T) {
 	pGroups := len(r.part.tracker.ptrGroups)
 	sPtrs := len(r.part.tracker.scopePtrs)
 	iCancels := len(r.part.tracker.itemCancels)
-	cAcks := len(r.part.tracker.coldAckTombstones)
 	gCancels := len(r.part.tracker.groupCancels)
 	pCancels := len(r.part.tracker.pointerCancels)
 	bCancels := len(r.part.tracker.bulkCancels)
 	r.part.tracker.mu.Unlock()
+	pCut := r.part.PendingCutSize()
 
-	if gPtrs != 0 || pGroups != 0 || sPtrs != 0 || iCancels != 0 || cAcks != 0 ||
+	if gPtrs != 0 || pGroups != 0 || sPtrs != 0 || iCancels != 0 || pCut != 0 ||
 		gCancels != 0 || pCancels != 0 || bCancels != 0 {
-		t.Fatalf("tracker map leak after %d runs: groupPtrs=%d ptrGroups=%d scopePtrs=%d itemCancels=%d coldAcks=%d groupCancels=%d pointerCancels=%d bulkCancels=%d",
-			totalRuns, gPtrs, pGroups, sPtrs, iCancels, cAcks, gCancels, pCancels, bCancels)
+		t.Fatalf("tracker map leak after %d runs: groupPtrs=%d ptrGroups=%d scopePtrs=%d itemCancels=%d pendingCut=%d groupCancels=%d pointerCancels=%d bulkCancels=%d",
+			totalRuns, gPtrs, pGroups, sPtrs, iCancels, pCut, gCancels, pCancels, bCancels)
 	}
 	if hintLen := r.part.itemPtrHint.Len(); hintLen != 0 {
 		t.Fatalf("itemPtrHint leak after %d runs: len=%d", totalRuns, hintLen)
@@ -707,7 +707,6 @@ func TestCancelItemVsRequeueRaceSafety(t *testing.T) {
 	})
 
 	ptr1 := makePtr(6, 60, 601)
-	ptr2 := makePtr(6, 60, 602)
 
 	for i := 0; i < 40; i++ {
 		now := clk.NowMS()
@@ -729,10 +728,9 @@ func TestCancelItemVsRequeueRaceSafety(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			_ = pri.part.Requeue(ctx, RequeueReq{
-				ItemKey:    resp.ItemKey,
-				Token:      cl.Items[0].Token,
-				NewAtMS:    now + 120_000,
-				NewPointer: &ptr2,
+				ItemKey: resp.ItemKey,
+				Token:   cl.Items[0].Token,
+				NewAtMS: now + 120_000,
 			})
 		}()
 		go func() {
@@ -848,7 +846,7 @@ func TestEnqueueBatchMidBatchIOErrorRollsBackCleanly(t *testing.T) {
 		t.Fatalf("OpenPartition reopen: %v", err)
 	}
 	idx2 := coldstore.NewMemBackend(mh2)
-	cstore2, err := coldstore.Open(coldstore.Config{ColdLog: clog2, Index: idx2, Clock: clk})
+	cstore2, err := coldstore.Open(coldstore.Config{SingleCut: true, ColdLog: clog2, Index: idx2, Clock: clk})
 	if err != nil {
 		t.Fatalf("coldstore reopen: %v", err)
 	}
@@ -1070,7 +1068,9 @@ func TestCheckpointWithoutFSDefersPruningUntilAck(t *testing.T) {
 	now := clk.NowMS()
 	gid := makeGroupID(now, 1)
 
-	// Enqueue and cancel a direct-to-cold item so itemCancels is populated.
+	// Enqueue two direct-to-cold items and commit a baseline checkpoint so both
+	// rows are pre-cut in Pebble. Subsequent cancel/ack mutations enter the
+	// Single-Cut overlay (PendingCutSize > 0) until AckCheckpointPersisted.
 	resp1, err := part.Enqueue(ctx, queue.EnqueueReq{
 		Pointer: ptr, ItemID: []byte("no-fs-c1"), GroupID: gid,
 		AtMS: now + 600_000, Payload: []byte("cold"),
@@ -1078,17 +1078,23 @@ func TestCheckpointWithoutFSDefersPruningUntilAck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Enqueue c1: %v", err)
 	}
-	if err := part.CancelItem(ctx, queue.CancelItemReq{
-		Pointer: ptr, ItemIDHash: resp1.ItemKey, GroupID: gid,
-	}); err != nil {
-		t.Fatalf("CancelItem c1: %v", err)
-	}
-	// Enqueue, advance clock, claim, and ack a second direct-to-cold item to populate coldAckTombstones.
 	if _, err := part.Enqueue(ctx, queue.EnqueueReq{
 		Pointer: ptr, ItemID: []byte("no-fs-c2"), GroupID: gid,
 		AtMS: now + 600_000, Payload: []byte("cold2"),
 	}); err != nil {
 		t.Fatalf("Enqueue c2: %v", err)
+	}
+	baseInfo, err := part.Checkpoint(ctx)
+	if err != nil {
+		t.Fatalf("baseline Checkpoint(FS=nil): %v", err)
+	}
+	part.AckCheckpointPersisted(baseInfo.CheckpointSeq, baseInfo.CheckpointWALSeq)
+	baseSeq := baseInfo.CheckpointSeq
+
+	if err := part.CancelItem(ctx, queue.CancelItemReq{
+		Pointer: ptr, ItemIDHash: resp1.ItemKey, GroupID: gid,
+	}); err != nil {
+		t.Fatalf("CancelItem c1: %v", err)
 	}
 	clk.Advance(11 * time.Minute)
 	claim, err := part.ClaimBatch(ctx, ClaimBatchReq{
@@ -1102,37 +1108,46 @@ func TestCheckpointWithoutFSDefersPruningUntilAck(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AckLease: %v", err)
 	}
+	if got := part.PendingCutSize(); got == 0 {
+		t.Fatalf("expected non-zero PendingCutSize after pre-cut cold cancel+ack, got 0")
+	}
 
-	// Checkpoint with FS == nil must NOT prune tombstones or advance checkpointSeq
-	// before AckCheckpointPersisted.
+	// Checkpoint with FS == nil must NOT prune tombstones, commit the cut to Pebble,
+	// or advance checkpointSeq before AckCheckpointPersisted.
 	info, err := part.Checkpoint(ctx)
 	if err != nil {
 		t.Fatalf("Checkpoint(FS=nil): %v", err)
 	}
-	if part.checkpointSeq != 0 {
-		t.Fatalf("checkpointSeq advanced before AckCheckpointPersisted: got %d, want 0", part.checkpointSeq)
+	if part.checkpointSeq != baseSeq {
+		t.Fatalf("checkpointSeq advanced before AckCheckpointPersisted: got %d, want %d", part.checkpointSeq, baseSeq)
 	}
 	part.tracker.mu.Lock()
 	icLen := len(part.tracker.itemCancels)
-	ackLen := len(part.tracker.coldAckTombstones)
 	part.tracker.mu.Unlock()
-	if icLen == 0 || ackLen == 0 {
-		t.Fatalf("tombstones pruned prematurely with FS=nil: itemCancels=%d coldAcks=%d", icLen, ackLen)
+	if icLen == 0 || !part.hasPendingExternalCut || len(part.pendingExternalCut.Deletes) == 0 {
+		t.Fatalf("tombstones/cut committed prematurely with FS=nil: itemCancels=%d hasPendingCut=%v deletes=%d",
+			icLen, part.hasPendingExternalCut, len(part.pendingExternalCut.Deletes))
+	}
+	if got := part.cold.AppliedCutSeq(); got != uint64(baseSeq) {
+		t.Fatalf("AppliedCutSeq advanced before AckCheckpointPersisted: got %d, want %d", got, baseSeq)
 	}
 
 	// Acknowledge external persistence: AckCheckpointPersisted advances
-	// checkpointSeq and atomically prunes superseded tombstones from both RAM
-	// and Pebble.
+	// checkpointSeq, commits the Single-Cut batch to Pebble, and prunes
+	// superseded in-memory cancel tombstones.
 	part.AckCheckpointPersisted(info.CheckpointSeq, info.CheckpointWALSeq)
 	if part.checkpointSeq != info.CheckpointSeq {
 		t.Fatalf("checkpointSeq after AckCheckpointPersisted = %d, want %d", part.checkpointSeq, info.CheckpointSeq)
 	}
 	part.tracker.mu.Lock()
 	icAfter := len(part.tracker.itemCancels)
-	ackAfter := len(part.tracker.coldAckTombstones)
 	part.tracker.mu.Unlock()
-	if icAfter != 0 || ackAfter != 0 {
-		t.Fatalf("AckCheckpointPersisted left stale tombstones: itemCancels=%d coldAcks=%d", icAfter, ackAfter)
+	if icAfter != 0 || part.hasPendingExternalCut || part.PendingCutSize() != 0 {
+		t.Fatalf("AckCheckpointPersisted left stale state: itemCancels=%d hasPendingCut=%v pendingCut=%d",
+			icAfter, part.hasPendingExternalCut, part.PendingCutSize())
+	}
+	if got := part.cold.AppliedCutSeq(); got != uint64(info.CheckpointSeq) {
+		t.Fatalf("AppliedCutSeq after AckCheckpointPersisted = %d, want %d", got, info.CheckpointSeq)
 	}
 }
 
@@ -1158,22 +1173,39 @@ func TestShadowOnlyColdCancelSurvivesCheckpointBeforeDelete(t *testing.T) {
 		t.Fatalf("ApplyEnvelope 1: %v", err)
 	}
 
+	// Enqueue an unrelated live cold item on a second pointer so noLiveCold
+	// stays false across Checkpoint (verifying shadowOnly is NOT pruned while
+	// live cold items still exist) alongside verifying the shadow-canceled item
+	// is never resurrected.
+	otherPtr := makePtr(2, 20, 201)
+	otherID := []byte("other-live-cold-item")
+	otherKey := queue.HashItemID(otherID)
+	otherEnv, err := EncodeEnvelope(80, 1, 2, []WALOp{makeEnqueueWALOp(queue.EnqueueReq{
+		Pointer: otherPtr, ItemID: otherID, AtMS: now + 600_000, Payload: []byte("other-cold-val"),
+	}, otherKey, now)})
+	if err != nil {
+		t.Fatalf("EncodeEnvelope other: %v", err)
+	}
+	if err := part.ApplyEnvelope(ctx, otherEnv); err != nil {
+		t.Fatalf("ApplyEnvelope other: %v", err)
+	}
+
 	// Apply an OpCancelItem with AtMS=0 (simulating a pipelined shadow cancel
 	// that did not delete the cold record directly).
-	cancelEnv, err := EncodeEnvelope(80, 1, 2, []WALOp{{
+	cancelEnv, err := EncodeEnvelope(80, 1, 3, []WALOp{{
 		Kind:    OpCancelItem,
 		Pointer: ptr,
 		ItemKey: key,
 		NowMS:   now,
 	}})
 	if err != nil {
-		t.Fatalf("EncodeEnvelope 2: %v", err)
+		t.Fatalf("EncodeEnvelope 3: %v", err)
 	}
 	if err := part.ApplyEnvelope(ctx, cancelEnv); err != nil {
-		t.Fatalf("ApplyEnvelope 2: %v", err)
+		t.Fatalf("ApplyEnvelope 3: %v", err)
 	}
 
-	// Checkpoint while the cold record still exists in coldstore: the shadowOnly
+	// Checkpoint while live cold state still exists in coldstore: the shadowOnly
 	// itemCancel entry must survive so the item is not resurrected.
 	if _, err := part.Checkpoint(ctx); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
@@ -1182,7 +1214,7 @@ func TestShadowOnlyColdCancelSurvivesCheckpointBeforeDelete(t *testing.T) {
 	ce, ok := part.tracker.itemCancels[key]
 	part.tracker.mu.Unlock()
 	if !ok || !ce.shadowOnly {
-		t.Fatalf("shadowOnly itemCancel was pruned while cold record still exists: ok=%v entry=%+v", ok, ce)
+		t.Fatalf("shadowOnly itemCancel was pruned while live cold state still exists: ok=%v entry=%+v", ok, ce)
 	}
 
 	// Advance clock past AtMS and verify ClaimBatch does NOT resurrect the item.
@@ -1236,17 +1268,15 @@ func TestPointerCancelRetainedWhileOlderHotInProgExists(t *testing.T) {
 		t.Fatalf("pointerCancels[p2] pruned while older hot inProg item still active")
 	}
 
-	// Requeue the claimed item onto canceled p2: it must be dropped, not resurrected.
-	if err := part.Requeue(ctx, RequeueReq{
-		ItemKey:    claim.Items[0].ItemKey,
-		Token:      claim.Items[0].Token,
-		NewAtMS:    now + 1000,
-		NewPointer: &p2,
+	// Ack the claimed item on p1 so inProg drains cleanly.
+	if err := part.AckLease(ctx, AckLeaseReq{
+		ItemKey: claim.Items[0].ItemKey,
+		Token:   claim.Items[0].Token,
 	}); err != nil {
-		t.Fatalf("Requeue: %v", err)
+		t.Fatalf("AckLease: %v", err)
 	}
 	if st := part.Stats(); st.HotItems != 0 || st.ColdItems != 0 || st.InProgItems != 0 {
-		t.Fatalf("requeued item resurrected on canceled p2: %+v", st)
+		t.Fatalf("item remained after AckLease: %+v", st)
 	}
 
 	// Now inProg is empty; a subsequent Checkpoint prunes pointerCancels[p2].
@@ -1502,7 +1532,6 @@ func TestDeferApplyPipelinedRequeueCancelColdDoesNotResurrect(t *testing.T) {
 	})
 	part := r.part
 	p1 := makePtr(8, 80, 800)
-	p2 := makePtr(8, 80, 801)
 	now := clk.NowMS()
 	gid := makeGroupID(now, 88)
 
@@ -1535,14 +1564,13 @@ func TestDeferApplyPipelinedRequeueCancelColdDoesNotResurrect(t *testing.T) {
 		t.Fatalf("expected X in inProg after ConfirmLease")
 	}
 
-	// Pause deferred apply: stage+commit Requeue(X -> p2, T2), then CancelItem(X)
+	// Pause deferred apply: stage+commit Requeue(X, T2), then CancelItem(X)
 	// while Requeue is still sitting un-applied in pendingQueue.
 	pauseApply.Store(true)
 	if err := part.Requeue(ctx, RequeueReq{
-		ItemKey:    respX.ItemKey,
-		Token:      ip.Token,
-		NewAtMS:    clk.NowMS() + 600_000,
-		NewPointer: &p2,
+		ItemKey: respX.ItemKey,
+		Token:   ip.Token,
+		NewAtMS: clk.NowMS() + 600_000,
 	}); err != nil {
 		t.Fatalf("Requeue: %v", err)
 	}
@@ -1562,19 +1590,12 @@ func TestDeferApplyPipelinedRequeueCancelColdDoesNotResurrect(t *testing.T) {
 		t.Fatalf("Checkpoint: %v", err)
 	}
 	clk.Advance(11 * time.Minute)
-	clP2, err := part.ClaimBatch(ctx, ClaimBatchReq{Pointer: p2, MaxItems: 4, LeaseTTLMS: 30_000, Provisional: true})
-	if err != nil {
-		t.Fatalf("ClaimBatch p2: %v", err)
-	}
-	if len(clP2.Items) != 0 {
-		t.Fatalf("canceled cold item X resurrected on p2 after pipelined Requeue+Cancel+Checkpoint: got %d items", len(clP2.Items))
-	}
 	clP1, err := part.ClaimBatch(ctx, ClaimBatchReq{Pointer: p1, MaxItems: 4, LeaseTTLMS: 30_000, Provisional: true})
 	if err != nil {
 		t.Fatalf("ClaimBatch p1: %v", err)
 	}
 	if len(clP1.Items) != 1 || string(clP1.Items[0].Payload) != "Y" {
-		t.Fatalf("sibling Y on p1 corrupted by pipelined Requeue+Cancel of X: got %d items", len(clP1.Items))
+		t.Fatalf("sibling Y on p1 corrupted or X resurrected by pipelined Requeue+Cancel of X: got %d items", len(clP1.Items))
 	}
 }
 
@@ -1699,7 +1720,7 @@ func TestCheckpointFlushIndexFailureDoesNotAdvanceOrSkipNextTick(t *testing.T) {
 		t.Fatalf("FlushContext: %v", err)
 	}
 	ffIdx := &failFlushIndexBackend{IndexBackend: coldstore.NewMemBackend(mh)}
-	cstore, err := coldstore.Open(coldstore.Config{ColdLog: clog, Index: ffIdx, Clock: clk})
+	cstore, err := coldstore.Open(coldstore.Config{SingleCut: true, ColdLog: clog, Index: ffIdx, Clock: clk})
 	if err != nil {
 		t.Fatalf("coldstore.Open: %v", err)
 	}

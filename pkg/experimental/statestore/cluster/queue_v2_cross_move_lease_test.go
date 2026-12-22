@@ -726,7 +726,7 @@ func TestQueueV2ClusterLiveMoveWithActiveLeasesAndGC(t *testing.T) {
 
 	// (b) Requeue pre-move confirmed lease on G2 with replaced 1.5 KiB payload.
 	reqPayload := qv2MovePayload('Q', 1)
-	require.NoError(t, qc.Requeue(ctx, stqueue.RequeueReq{
+	require.ErrorIs(t, qc.Requeue(ctx, stqueue.RequeueReq{
 		ItemIDHash:     cbHot.Items[1].ItemIDHash,
 		LeaseToken:     cbHot.Items[1].LeaseToken,
 		LogicalToken:   cbHot.Items[1].LogicalToken,
@@ -735,8 +735,17 @@ func TestQueueV2ClusterLiveMoveWithActiveLeasesAndGC(t *testing.T) {
 		Payload:        reqPayload,
 		ReplacePayload: true,
 		ClientID:       "post-move-w",
+	}), stqueue.ErrInvalidArg)
+	require.NoError(t, qc.Requeue(ctx, stqueue.RequeueReq{
+		ItemIDHash:     cbHot.Items[1].ItemIDHash,
+		LeaseToken:     cbHot.Items[1].LeaseToken,
+		LogicalToken:   cbHot.Items[1].LogicalToken,
+		NewAtMS:        clk.NowMS(),
+		Payload:        reqPayload,
+		ReplacePayload: true,
+		ClientID:       "post-move-w",
 	}))
-	gotReq, err := qc.GetItem(ctx, stqueue.GetItemReq{ItemIDHash: cbHot.Items[1].ItemIDHash, Pointer: &ptrRequeueDst})
+	gotReq, err := qc.GetItem(ctx, stqueue.GetItemReq{ItemIDHash: cbHot.Items[1].ItemIDHash, Pointer: &cbHot.Items[1].Pointer})
 	require.NoError(t, err)
 	require.Equal(t, reqPayload, gotReq.Payload)
 

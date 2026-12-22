@@ -3,7 +3,9 @@ package cluster
 import (
 	"sync/atomic"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/cluster/tcp"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
+	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 )
 
 // MaxQueueBulkResponseBytes is the maximum encoded wire payload size (32 MiB)
@@ -23,6 +25,27 @@ func queueBulkResponseMaxBytes() int {
 		return int(v)
 	}
 	return MaxQueueBulkResponseBytes
+}
+
+// queueClaimRespMaxHeaderBytes is the size of a ClaimWorkNode response without
+// items.  the other claim responses have smaller headers.
+const queueClaimRespMaxHeaderBytes = 2 + 4 + 8 + 4 + queuePointerKeyWireSize + 8 + 8 + 2 + 4
+
+// boundClaimResponse limits a claim to the items that fit in one bulk response.
+// without the limit, a pointer with many large jobs builds a response that
+// cannot be sent, and no job on that pointer is delivered.
+func boundClaimResponse(req *queuev2.ClaimBatchReq) {
+	budget := int64(max(1, queueBulkResponseMaxBytes()-queueClaimRespMaxHeaderBytes))
+	if req.MaxBytes <= 0 || req.MaxBytes > budget {
+		req.MaxBytes = budget
+	}
+	req.ItemOverheadBytes = int64(queueClaimedItemMinWireSize + len(req.ClientID))
+}
+
+// claimResponseTooLarge reports whether a claim response must not be sent.  a
+// response with one item may use the full frame, because it cannot be split.
+func claimResponseTooLarge(encodedBytes, items int) bool {
+	return encodedBytes > queueBulkResponseMaxBytes() && (items > 1 || encodedBytes > tcp.MaxBulkFrameBytes)
 }
 
 // wire message payloads for Queue shard client RPCs (128..163).

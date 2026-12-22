@@ -213,6 +213,7 @@ func newTestReplica(
 	}
 	idxSpy := &followerIdxSpy{inner: coldstore.NewMemBackend(mh)}
 	cstore, err := coldstore.Open(coldstore.Config{
+		SingleCut:        true,
 		ColdLog:          clog,
 		Index:            idxSpy,
 		Clock:            clk,
@@ -324,6 +325,7 @@ func (r *testReplica) crashAndReopen(t *testing.T, partID partition.PartitionID,
 	}
 	idx := coldstore.NewMemBackend(mh)
 	cstore, err := coldstore.Open(coldstore.Config{
+		SingleCut:        true,
 		ColdLog:          clog,
 		Index:            idx,
 		Clock:            r.clk,

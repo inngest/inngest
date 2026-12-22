@@ -23,6 +23,8 @@ const (
 	// PointerFlagSequential opts a pointer into strict sequential FIFO mode:
 	// at most 1 item may be in-progress at a time for that pointer.
 	PointerFlagSequential uint16 = 1 << 0
+	// PointerFlagFIFO is the preferred alias for PointerFlagSequential.
+	PointerFlagFIFO uint16 = PointerFlagSequential
 
 	// queue-reserved item flags occupy the high bits of Item.Flags so callers
 	// may continue to use lower bits for opaque application flags.

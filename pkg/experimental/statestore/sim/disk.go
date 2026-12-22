@@ -475,7 +475,7 @@ func (s *SimFS) SyncDir() error {
 	return nil
 }
 
-// Crash simulates an abrupt power loss / SIGKILL using mode.
+// Crash simulates an abrupt power loss using mode.
 // Under PowerLossDropAll, all un-SyncDired directory mutations (creates,
 // renames, removes) are rolled back and un-Fdatasynced writes/truncates are
 // discarded. Under PowerLossReorderSubset, pending renames may also persist
@@ -587,6 +587,19 @@ func (s *SimFS) Crash(mode PowerLossMode) {
 		nextLive[name] = ino
 	}
 	s.liveDir = nextLive
+	s.killLocked()
+}
+
+// Kill simulates a SIGKILL without power loss.  every file handle stops working
+// and every Lock is released.  the next Open still reads all written bytes from
+// the page cache, also the bytes that a failed Fdatasync did not save.
+func (s *SimFS) Kill() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.killLocked()
+}
+
+func (s *SimFS) killLocked() {
 	s.openInodes = make(map[*simInode]int)
 	s.locks = nil
 	s.crashEpoch++

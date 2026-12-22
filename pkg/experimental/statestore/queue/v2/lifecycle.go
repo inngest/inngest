@@ -1284,6 +1284,7 @@ func (p *Partition) insertFinalizeItemLocked(
 		AtMS:        atMS,
 		ItemKey:     itemKey,
 		EnqueueSeq:  uint64(opSeq),
+		MutSeq:      uint64(opSeq),
 		WALSeq:      walSeq,
 		Flags:       queue.ItemFlagFinalize,
 		EncodedLen:  uint32(len(encoded)),

@@ -48,6 +48,7 @@ type SpillEntry struct {
 	AtMS        int64
 	ItemKey     queue.ItemKey
 	EnqueueSeq  uint64
+	MutSeq      uint64
 	WALSeq      uint64
 	Attempt     uint16
 	Flags       uint16
@@ -308,24 +309,26 @@ func (s *Store) classifyAndAccountWriteLocked(entry *SpillEntry) (streamClass, c
 	if backlog > 0 {
 		s.queueBacklogBytes[entry.QueueID] = backlog
 	}
-	if heavyKind, ok := s.heavyKindByQueue[entry.QueueID]; ok {
-		s.metaMu.Unlock()
-		return streamClassHeavy, heavyKind, 0
-	}
-	if backlog >= s.cfg.HeavyPointerThresholdBytes {
+	heavyKind, heavy := s.heavyKindByQueue[entry.QueueID]
+	if !heavy && backlog >= s.cfg.HeavyPointerThresholdBytes {
 		maxSlots := uint64(s.cfg.MaxOpenHeavyStreams)
 		if maxSlots == 0 || maxSlots > maxHeavyStreamSlots {
 			maxSlots = maxHeavyStreamSlots
 		}
 		slot := s.nextHeavySlot % maxSlots
 		s.nextHeavySlot++
-		heavyKind := StreamKindHeavyBase + coldlog.StreamKind(slot)
+		heavyKind = StreamKindHeavyBase + coldlog.StreamKind(slot)
+		heavy = true
 		s.heavyKindByQueue[entry.QueueID] = heavyKind
-		s.metaMu.Unlock()
 		s.statsHeavyPromotions.Add(1)
-		return streamClassHeavy, heavyKind, 0
 	}
 	s.metaMu.Unlock()
+	// when every heavy stream is in use, more heavy queues share the time based
+	// streams.  opening one more would flush the buffer of another queue after
+	// one or two items, and each claim would then read many small runs.
+	if heavy && (s.heavyBufs[entry.QueueID] != nil || len(s.heavyBufs) < s.cfg.MaxOpenHeavyStreams) {
+		return streamClassHeavy, heavyKind, 0
+	}
 
 	nowMS := s.clock.NowMS()
 	if entry.AtMS > nowMS && uint64(entry.AtMS)-uint64(nowMS) > uint64(s.cfg.DirectColdLeadMS) {
@@ -655,6 +658,9 @@ func (s *Store) flushStreamBufferWriteLocked(ctx context.Context, sb *streamBuff
 	for _, e := range flushedEntries {
 		ek := exactKey{queueID: e.queueID, itemKey: e.itemKey, enqueueSeq: e.enqueueSeq}
 		if s.bufferedLiveGen[ek] == e.gen {
+			if s.isCanceledMetaLocked(e.queueID, e.groupIDHash, e.enqueueSeq, e.flags) {
+				s.decBacklogMetaLocked(e.queueID, e.encodedLen)
+			}
 			s.removeBufferedItemMetaLocked(ek, e.atMS)
 		}
 	}
@@ -801,10 +807,26 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 	// Skip entries already covered by a lazy cancel tombstone before mutating
 	// backlog accounting or buffering them in SpillPool.
 	s.metaMu.Lock()
-	alreadyCanceled := s.isCanceledMetaLocked(e.QueueID, e.GroupIDHash, e.EnqueueSeq, e.Flags)
+	alreadyCanceled := s.isEffectiveCanceledMetaLocked(e.QueueID, e.GroupIDHash, e.EnqueueSeq, e.Flags)
+	var mustDefer, needPebbleCheck bool
+	if !alreadyCanceled && s.singleCutEnabled {
+		mustDefer, needPebbleCheck, _ = s.checkDeferWriteMetaLocked(e)
+	}
 	s.metaMu.Unlock()
 	if alreadyCanceled {
 		return ColdItem{}, nil
+	}
+	if needPebbleCheck {
+		collides, err := s.hasPebbleOrderCollision(e.QueueID, e.AtMS, e.ItemKey)
+		if err != nil {
+			return ColdItem{}, err
+		}
+		if collides {
+			mustDefer = true
+		}
+	}
+	if mustDefer {
+		return s.appendActiveCutRewriteWriteLocked(e)
 	}
 
 	logicalBytes := int64(len(e.Payload))
@@ -952,6 +974,24 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 		entryGen     uint64
 	)
 	s.metaMu.Lock()
+	if s.singleCutEnabled && e.EnqueueSeq > s.effectiveDurableCutMetaLocked() &&
+		s.hasOrderCollisionWithOverlayMetaLocked(e.QueueID, e.AtMS, e.ItemKey, e.EnqueueSeq) {
+		// A concurrent deferred delete/rewrite landed on okKey while we prepared
+		// the spill buffer; undo buffer append and route to activeCut.rewrites.
+		if logicalBytes > 0 {
+			s.decBacklogMetaLocked(e.QueueID, uint32(logicalBytes))
+		}
+		s.metaMu.Unlock()
+		sb.usedBytes = off
+		sb.accountedBytes = prevAccounted
+		sb.entries = sb.entries[:prevEntriesLen]
+		sb.minWALSeq = prevMinWAL
+		if !hadQueue {
+			delete(sb.queues, e.QueueID)
+		}
+		s.recomputeMinSpillWALSeqWriteLocked()
+		return s.appendActiveCutRewriteWriteLocked(e)
+	}
 	s.metaMutationGen++
 	entryGen = s.metaMutationGen
 	prevReputGen, hadPrevReput = s.inFlightReputGen[ek]
@@ -960,6 +1000,7 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 		prevBuffered = *prev
 		prevGen = s.bufferedLiveGen[ek]
 		hadPrevBuf = true
+		s.decBacklogMetaLocked(prev.QueueID, prev.EncodedLen)
 		if prev.AtMS != cp.AtMS {
 			s.removeBufferedItemMetaLocked(ek, prev.AtMS)
 		}
@@ -988,6 +1029,7 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 					restored := prevBuffered
 					prevOK := orderKey{queueID: restored.QueueID, atMS: restored.AtMS, itemKey: restored.ItemKey}
 					s.insertBufferedItemMetaLocked(ek, prevOK, &restored, prevGen)
+					s.queueBacklogBytes[restored.QueueID] += int64(restored.EncodedLen)
 				}
 				s.bufferedSpillCount = len(s.bufferedItems)
 			}

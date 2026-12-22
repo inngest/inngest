@@ -1066,6 +1066,13 @@ func (g *KVGroup) SyncPartitionsFromTable(tbl *Table) error {
 			// Initial partitions created by CmdInit have OwnerActivated == true
 			// and OwnershipEpoch == 1; migration destinations before Step 6
 			// have OwnerActivated == false.
+			if row.OwnershipEpoch > 1 && (g.rt.Fenced() || g.rt.ReplicaOnly()) {
+				// each epoch after the first has control records in the group
+				// WAL.  an empty partition at the table epoch makes this
+				// follower skip those records as stale, and it then joins the
+				// in-sync set without the imported keys.
+				continue
+			}
 			var cpEp partition.OwnershipEpoch
 			if row.OwnerActivated {
 				cpEp = row.OwnershipEpoch
@@ -2877,6 +2884,15 @@ func (e *kvGroupEngine) Recover(_ context.Context) (uint64, error) {
 		err error
 	)
 	if g.pebbleDB != nil {
+		// without an entry in wal.ckpt, recovery sets the WAL floor to the LSN read
+		// here plus one.  a reopen in the same process can read writes that are not
+		// on disk.  if that floor is saved first, a power loss leaves a gap in the
+		// WAL and the next open deletes the state of the group.
+		if g.wal != nil && g.wal.Checkpoint(g.groupID) == 0 {
+			if err := g.pebbleDB.FlushContext(context.Background()); err != nil {
+				return 0, err
+			}
+		}
 		gm, ok, err = g.pebbleDB.ReadGroupMeta(g.groupID)
 	} else if g.memDB != nil {
 		if err := g.loadMemGroupSnap(context.Background()); err != nil {

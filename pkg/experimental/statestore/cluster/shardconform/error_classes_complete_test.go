@@ -132,6 +132,7 @@ var classifiedEngineErrors = map[string]ErrorClass{
 	"queue.ErrDuplicateItem":          ClassCallerValidation,
 	"queue.ErrIdempotentDuplicate":    ClassCallerValidation,
 	"queue.ErrInvalidLease":           ClassCallerValidation,
+	"queue.ErrInvalidLeaseToken":      ClassCallerValidation,
 	"queue.ErrItemLeased":             ClassCallerValidation,
 	"queue.ErrOverlayFull":            ClassTransient,
 	"queue.ErrArenaFull":              ClassTransient,
@@ -184,6 +185,16 @@ var classifiedEngineErrors = map[string]ErrorClass{
 	"cluster.ErrIdemTombstone":          ClassCallerValidation,
 	"cluster.ErrTransferInProgress":     ClassTransient,
 	"cluster.ErrKVBulkReadLimit":        ClassTransient,
+	"cluster.ErrFullSnapshotLimit":      ClassTransient,
+	"cluster.ErrPartFrozen":             ClassTransient,
+	"cluster.ErrPartFutureEpoch":        ClassTransient,
+	"cluster.ErrPartNotFound":           ClassCallerValidation,
+	"cluster.ErrPartReclaimed":          ClassCallerValidation,
+	"cluster.ErrPartSeqGap":             ClassFatalStorage,
+	"cluster.ErrPartStaleEpoch":         ClassCallerValidation,
+	"cluster.ErrPartTargetDead":         ClassTransient,
+	"cluster.ErrPartitionMoved":         ClassCallerValidation,
+	"cluster.ErrPartitionNotFound":      ClassCallerValidation,
 }
 
 // controlFlowSentinels lists the sentinels that are in no error class.  each
@@ -213,6 +224,7 @@ var controlFlowSentinels = map[string]string{
 	"record/engine.ErrSuffixAlreadyApplied":     "run primary already applied mutations past the truncation anchor into hot slabs",
 	"record/engine/cold.ErrStoreClosed":         "the cold store is closed",
 	"record/engine/cold.ErrNoEligibleBlock":     "the defrag loop has no block to compact and stops",
+	"kvstore/engine.ErrClosed":                  "the kv engine is closed",
 	"queue.ErrClosed":                           "the queue store is closed",
 	"queue.ErrFenced":                           "the runtime fenced the shard",
 	"queue.ErrMutationOutcomeUnknown":           "the runtime cannot tell the caller if the write committed",
@@ -275,6 +287,10 @@ var classifiedEngineErrorTypes = map[string]ErrorTypeClass{
 	"cluster.WrongShardError": {
 		Class: ClassCallerValidation,
 		Note:  "Unwrap() returns cluster.ErrWrongShard",
+	},
+	"cluster.PartitionMovedError": {
+		Class: ClassCallerValidation,
+		Note:  "Unwrap() returns cluster.ErrPartitionMoved",
 	},
 }
 
@@ -548,12 +564,14 @@ var runtimeSentinelValues = map[string]error{
 
 	// kvstore/engine
 	"kvstore/engine.ErrBadPayload": kvengine.ErrBadPayload,
+	"kvstore/engine.ErrClosed":     kvengine.ErrClosed,
 
 	// queue
 	"queue.ErrNotFound":               queue.ErrNotFound,
 	"queue.ErrDuplicateItem":          queue.ErrDuplicateItem,
 	"queue.ErrIdempotentDuplicate":    queue.ErrIdempotentDuplicate,
 	"queue.ErrInvalidLease":           queue.ErrInvalidLease,
+	"queue.ErrInvalidLeaseToken":      queue.ErrInvalidLeaseToken,
 	"queue.ErrItemLeased":             queue.ErrItemLeased,
 	"queue.ErrOverlayFull":            queue.ErrOverlayFull,
 	"queue.ErrArenaFull":              queue.ErrArenaFull,

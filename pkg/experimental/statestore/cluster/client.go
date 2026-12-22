@@ -29,9 +29,11 @@ const (
 	maxClientRetryBackoff           = 250 * time.Millisecond
 	defaultClientFrozenRetryBudget  = 15 * time.Second
 	defaultClientFrozenRetryBackoff = 25 * time.Millisecond
-	maxClientFrozenRetryBackoff     = 100 * time.Millisecond
+	maxClientFrozenRetryBackoff     = 250 * time.Millisecond
+	frozenRefreshCooldown           = 50 * time.Millisecond
 	defaultIdempotentAttemptTimeout = 5 * time.Second
 	defaultRefreshCandidateTimeout  = 2 * time.Second
+	unknownRefreshTimeout           = 5 * time.Second
 	defaultClientWatchTimeout       = 5 * time.Second
 	maxWatchTimeout                 = 30 * time.Second
 	defaultClientWatchRetryBackoff  = 100 * time.Millisecond
@@ -108,6 +110,18 @@ type Client struct {
 
 	table   atomic.Pointer[Table]
 	refresh tableRefresh
+	// lastTableFetchMono stores (c.clock.MonoNow() + 1) in nanoseconds when
+	// fetchTable last succeeded with a non-nil table, so frozen-partition
+	// retries skip redundant GetTable RPCs within frozenRefreshCooldown.
+	lastTableFetchMono atomic.Int64
+	// unknownRefresh is true while refreshAfterUnknown runs in the background.
+	unknownRefresh atomic.Bool
+
+	bgMu     sync.Mutex
+	closed   bool
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
 
 	leaderMu      sync.RWMutex
 	leaderAddr    string
@@ -142,6 +156,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		binary.LittleEndian.PutUint64(defaultOwnerID[8:16], clientOwnerFallbackSeq.Add(1))
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	c := &Client{
 		transport:         cfg.Transport,
 		coord:             cfg.Coordinator,
@@ -152,6 +167,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		frozenRetryBudget: cfg.FrozenRetryBudget,
 		watchTimeout:      cfg.WatchTimeout,
 		watchRetryBackoff: cfg.WatchRetryBackoff,
+		bgCtx:             bgCtx,
+		bgCancel:          bgCancel,
 		defaultOwnerID:    defaultOwnerID,
 	}
 
@@ -178,10 +195,32 @@ func (c *Client) Table() *Table {
 	return c.table.Load()
 }
 
+func (c *Client) recordTableFetch() {
+	if c.clock == nil {
+		return
+	}
+	now := int64(c.clock.MonoNow()) + 1
+	for {
+		prev := c.lastTableFetchMono.Load()
+		if now <= prev {
+			return
+		}
+		if c.lastTableFetchMono.CompareAndSwap(prev, now) {
+			return
+		}
+	}
+}
+
 // RefreshTable fetches the latest routing table from Coordinator or seed nodes
 // and updates the client's atomic table cache.
 func (c *Client) RefreshTable(ctx context.Context) (*Table, error) {
-	return c.refresh.do(ctx, c.fetchTable)
+	return c.refresh.do(ctx, func(fetchCtx context.Context) (*Table, error) {
+		tbl, err := c.fetchTable(fetchCtx)
+		if err == nil && tbl != nil {
+			c.recordTableFetch()
+		}
+		return tbl, err
+	})
 }
 
 func (c *Client) refreshAfter(ctx context.Context, version uint64) (*Table, error) {
@@ -189,6 +228,68 @@ func (c *Client) refreshAfter(ctx context.Context, version uint64) (*Table, erro
 		return tbl, nil
 	}
 	return c.RefreshTable(ctx)
+}
+
+// refreshAfterFrozen skips redundant table fetches during a live partition
+// move freeze/activation window when a fetch already completed within
+// frozenRefreshCooldown. Jittered frozen retries spread callers across time
+// and would otherwise defeat singleflight coalescing while the table version
+// has not yet advanced.
+func (c *Client) refreshAfterFrozen(ctx context.Context, version uint64) (*Table, error) {
+	if tbl := c.table.Load(); tbl != nil && tbl.Version > version {
+		return tbl, nil
+	}
+	if c.clock != nil {
+		cooldown := frozenRefreshCooldown
+		if c.frozenRetryBudget > 0 {
+			cooldown = min(cooldown, c.frozenRetryBudget/2)
+		}
+		if last := c.lastTableFetchMono.Load(); last > 0 && cooldown > 0 {
+			lastMono := time.Duration(last - 1)
+			nowMono := c.clock.MonoNow()
+			if nowMono >= lastMono && nowMono-lastMono < cooldown {
+				return c.table.Load(), nil
+			}
+		}
+	}
+	return c.RefreshTable(ctx)
+}
+
+// refreshAfterUnknown updates the table after a call that ends without a reply
+// and without a retry. Without this refresh, a caller that sends only such
+// calls stays on a dead primary. The refresh always runs in the background so
+// a hung table server never delays the caller, and is canceled/awaited by Close.
+func (c *Client) refreshAfterUnknown(version uint64) {
+	if tbl := c.table.Load(); tbl != nil && tbl.Version > version {
+		return
+	}
+	if !c.unknownRefresh.CompareAndSwap(false, true) {
+		return
+	}
+	c.bgMu.Lock()
+	if c.closed {
+		c.bgMu.Unlock()
+		c.unknownRefresh.Store(false)
+		return
+	}
+	baseCtx := c.bgCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	c.bgWG.Add(1)
+	c.bgMu.Unlock()
+
+	go func() {
+		defer c.bgWG.Done()
+		defer c.unknownRefresh.Store(false)
+		clk := c.clock
+		if clk == nil {
+			clk = sys.NewRealClock()
+		}
+		refreshCtx, cancel := withClockTimeout(baseCtx, clk, unknownRefreshTimeout)
+		defer cancel()
+		_, _ = c.refreshAfter(refreshCtx, version)
+	}()
 }
 
 func (c *Client) fetchTable(ctx context.Context) (*Table, error) {
@@ -836,14 +937,33 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 		hintAddr          string
 		lastAddr          string
 		lastErr           error
+		unknownErr        error
 		frozenStarted     bool
 		frozenDeadline    time.Duration
 		lastFrozenSkipVer uint64
 	)
+	recordUnknown := func(err error) {
+		if unknownErr == nil && (errors.Is(err, engine.ErrMutationOutcomeUnknown) || errors.Is(err, stqueue.ErrMutationOutcomeUnknown)) {
+			unknownErr = err
+		}
+	}
+	wrapUnknown := func(err error) error {
+		if unknownErr == nil {
+			return err
+		}
+		if err == nil {
+			return unknownErr
+		}
+		if errors.Is(err, engine.ErrMutationOutcomeUnknown) || errors.Is(err, stqueue.ErrMutationOutcomeUnknown) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", unknownErr, err)
+	}
+	shardLimits := queueShardLimitsFromContext(ctx)
 
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, wrapUnknown(err)
 		}
 
 		tbl, err := c.ensureTable(ctx)
@@ -852,7 +972,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			if attempt < c.maxRetries {
 				recordClientRetry(ctx, msgID, "transport")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
-					return nil, sleepErr
+					return nil, wrapUnknown(sleepErr)
 				}
 				backoff = min(backoff*2, maxClientRetryBackoff)
 			}
@@ -867,7 +987,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 				if attempt < c.maxRetries {
 					recordClientRetry(ctx, msgID, "transport")
 					if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
-						return nil, sleepErr
+						return nil, wrapUnknown(sleepErr)
 					}
 					backoff = min(backoff*2, maxClientRetryBackoff)
 				}
@@ -875,7 +995,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			}
 			shard, ok = route(tbl)
 			if !ok {
-				return nil, ErrWrongShard
+				return nil, wrapUnknown(ErrWrongShard)
 			}
 		}
 
@@ -893,7 +1013,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			if attempt < c.maxRetries {
 				recordClientRetry(ctx, msgID, "not_primary")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
-					return nil, sleepErr
+					return nil, wrapUnknown(sleepErr)
 				}
 				backoff = min(backoff*2, maxClientRetryBackoff)
 			}
@@ -906,47 +1026,83 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			Epoch:        shard.Epoch,
 			TableVersion: tbl.Version,
 		}
-		bp := acquireBinBuf(256)
-		payload, err := buildPayload((*bp)[:0], hdr)
-		if err != nil {
-			releaseBinBuf(bp)
-			return nil, err
-		}
 
-		lastAddr = targetAddr
-		callBulk := forceBulk
-		if !callBulk && msgID == MsgCreateRun && len(payload) > MaxSmallFrameBytes/2 {
-			// CreateRunResp echoes the created state with initialized metadata
-			// and stack entries; route requests above half MaxSmallFrameBytes
-			// over the bulk lane so the response never overflows the control
-			// lane post-commit.
-			callBulk = true
-		}
+		var (
+			respID       uint8
+			respBytes    []byte
+			rpcErr       error
+			attemptCause error
+			setupErr     error
+			rerouteShard bool
+		)
+		func() {
+			if shardLimits != nil {
+				release, acqErr := shardLimits.acquire(ctx, shard.ShardID)
+				if acqErr != nil {
+					setupErr = acqErr
+					return
+				}
+				defer release()
+				// If a sibling refreshed the table while we waited for a slot,
+				// release the slot and re-route against the newer table so we
+				// never hold a stale shard's slot or send a stale-epoch RPC.
+				if latest := c.table.Load(); latest != nil && latest.Version > tbl.Version {
+					rerouteShard = true
+					return
+				}
+			}
 
-		callCtx := ctx
-		var cancelAttempt context.CancelFunc
-		var perAttemptTimeout time.Duration
-		if attemptTimeoutFn != nil {
-			perAttemptTimeout = attemptTimeoutFn()
-		} else if idempotent && msgID != MsgQueueClaimWork && c.maxRetries > 1 {
-			perAttemptTimeout = defaultIdempotentAttemptTimeout
-		}
-		if perAttemptTimeout > 0 {
-			callCtx, cancelAttempt = context.WithTimeout(ctx, perAttemptTimeout)
-		}
-		respID, respBytes, rpcErr := c.callNode(callCtx, targetAddr, msgID, payload, callBulk, idempotent)
-		var attemptCause error
-		if cancelAttempt != nil {
-			if callCtx.Err() != nil && ctx.Err() == nil {
+			bp := acquireBinBuf(256)
+			payload, buildErr := buildPayload((*bp)[:0], hdr)
+			if buildErr != nil {
+				releaseBinBuf(bp)
+				setupErr = buildErr
+				return
+			}
+			defer func() {
+				*bp = payload[:0]
+				releaseBinBuf(bp)
+			}()
+
+			lastAddr = targetAddr
+			callBulk := forceBulk
+			if !callBulk && msgID == MsgCreateRun && len(payload) > MaxSmallFrameBytes/2 {
+				// CreateRunResp echoes the created state with initialized metadata
+				// and stack entries; route requests above half MaxSmallFrameBytes
+				// over the bulk lane so the response never overflows the control
+				// lane post-commit.
+				callBulk = true
+			}
+
+			callCtx := ctx
+			var cancelAttempt context.CancelFunc
+			var perAttemptTimeout time.Duration
+			if attemptTimeoutFn != nil {
+				perAttemptTimeout = attemptTimeoutFn()
+			} else if idempotent && msgID != MsgQueueClaimWork && c.maxRetries > 1 {
+				perAttemptTimeout = defaultIdempotentAttemptTimeout
+			}
+			if perAttemptTimeout > 0 {
+				callCtx, cancelAttempt = context.WithTimeout(ctx, perAttemptTimeout)
+				defer cancelAttempt()
+			}
+			respID, respBytes, rpcErr = c.callNode(callCtx, targetAddr, msgID, payload, callBulk, idempotent)
+			if cancelAttempt != nil && callCtx.Err() != nil && ctx.Err() == nil {
 				attemptCause = callCtx.Err()
 			}
-			cancelAttempt()
+		}()
+		if rerouteShard {
+			attempt--
+			continue
 		}
-		*bp = payload[:0]
-		releaseBinBuf(bp)
+		if setupErr != nil {
+			return nil, wrapUnknown(setupErr)
+		}
 		if rpcErr != nil {
+			recordUnknown(rpcErr)
 			if ctx.Err() != nil {
 				if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
+					c.refreshAfterUnknown(tbl.Version)
 					causeErr := rpcErr
 					if !errors.Is(causeErr, ctx.Err()) {
 						causeErr = fmt.Errorf("%w: %w", ctx.Err(), rpcErr)
@@ -956,7 +1112,10 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 					}
 					return nil, causeErr
 				}
-				return nil, ctx.Err()
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
+					c.refreshAfterUnknown(tbl.Version)
+				}
+				return nil, wrapUnknown(ctx.Err())
 			}
 			// Non-idempotent mutations (e.g. Create, IncrementMetadataSize,
 			// ClaimFinalization, Inbox writes, QueueEnqueue, etc.) may only
@@ -966,44 +1125,49 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			// tcp.ErrClosed, tcp.ErrFrameTooLarge on response, or RemoteError)
 			// where the server may have already committed the mutation.
 			if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
+				c.refreshAfterUnknown(tbl.Version)
 				if !errors.Is(rpcErr, engine.ErrMutationOutcomeUnknown) {
 					return nil, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, rpcErr)
 				}
 				return nil, rpcErr
 			}
 			if isFatalTransportError(rpcErr) {
-				return nil, rpcErr
+				return nil, wrapUnknown(rpcErr)
 			}
 			if attemptCause != nil && errors.Is(attemptCause, context.DeadlineExceeded) {
 				rpcErr = attemptCause
 			}
 			lastErr = rpcErr
 			if !errors.Is(rpcErr, tcp.ErrOverloaded) {
-				_, _ = c.refreshAfter(ctx, tbl.Version)
+				if _, refErr := c.refreshAfter(ctx, tbl.Version); refErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					c.refreshAfterUnknown(tbl.Version)
+				}
 			}
 			if attempt < c.maxRetries {
 				recordClientRetry(ctx, msgID, "transport")
 				if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
-					return nil, sleepErr
+					return nil, wrapUnknown(sleepErr)
 				}
 				backoff = min(backoff*2, maxClientRetryBackoff)
 			}
 			continue
 		}
 		if respID != msgID {
-			return nil, fmt.Errorf("%w: unexpected client response msgID %d (want %d)", ErrInvalidMessage, respID, msgID)
+			return nil, wrapUnknown(fmt.Errorf("%w: unexpected client response msgID %d (want %d)", ErrInvalidMessage, respID, msgID))
 		}
 
 		wireErr, decErr := decodeErr(respBytes)
 		if decErr != nil {
-			return nil, decErr
+			return nil, wrapUnknown(decErr)
 		}
 		if wireErr == nil {
 			return respBytes, nil
 		}
 
+		recordUnknown(wireErr)
 		retryable, hint, immediate := isRetryableClientError(wireErr)
 		if !idempotent && (errors.Is(wireErr, engine.ErrMutationOutcomeUnknown) || errors.Is(wireErr, stqueue.ErrMutationOutcomeUnknown) || errors.Is(wireErr, ErrPeerUnavailable)) {
+			c.refreshAfterUnknown(tbl.Version)
 			retryable = false
 		}
 		if !retryable {
@@ -1012,12 +1176,20 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 
 		lastErr = wireErr
 		hintAddr = hint
-		refreshedTbl, _ := c.refreshAfter(ctx, tbl.Version)
+		isFrozenWait := errors.Is(wireErr, ErrPartFrozen) || errors.Is(wireErr, ErrPartFutureEpoch)
+		var refreshedTbl *Table
+		if isFrozenWait {
+			refreshedTbl, _ = c.refreshAfterFrozen(ctx, tbl.Version)
+		} else {
+			refreshedTbl, _ = c.refreshAfter(ctx, tbl.Version)
+		}
 
 		// ErrPartFrozen indicates a live partition migration freeze window;
 		// wait within the dedicated frozen budget without consuming maxRetries
 		// and redirect immediately once a newer table moves the partition.
-		if errors.Is(wireErr, ErrPartFrozen) {
+		// ErrPartFutureEpoch is the end of the same window.  the new owner is
+		// published but not active yet, and no group accepts the request.
+		if isFrozenWait {
 			nowMono := c.clock.MonoNow()
 			if !frozenStarted {
 				frozenStarted = true
@@ -1025,7 +1197,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			}
 			rem := frozenDeadline - nowMono
 			if rem <= 0 {
-				return nil, lastErr
+				return nil, wrapUnknown(lastErr)
 			}
 			recordClientRetry(ctx, msgID, "partition_frozen")
 			if refreshedTbl != nil && refreshedTbl.Version > tbl.Version && refreshedTbl.Version > lastFrozenSkipVer {
@@ -1041,9 +1213,9 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 					}
 				}
 			}
-			sleepDur := min(frozenBackoff, rem)
+			sleepDur := min(jitteredKVRetryBackoff(c.clock, frozenBackoff), rem)
 			if sleepErr := sleepClock(ctx, c.clock, sleepDur); sleepErr != nil {
-				return nil, sleepErr
+				return nil, wrapUnknown(sleepErr)
 			}
 			frozenBackoff = min(frozenBackoff*2, maxClientFrozenRetryBackoff)
 			attempt--
@@ -1059,8 +1231,7 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 				errors.Is(wireErr, ErrPartReclaimed),
 				errors.Is(wireErr, ErrPartNotFound):
 				reason = "partition_moved"
-			case errors.Is(wireErr, ErrPartStaleEpoch),
-				errors.Is(wireErr, ErrPartFutureEpoch):
+			case errors.Is(wireErr, ErrPartStaleEpoch):
 				reason = "partition_epoch"
 			case errors.Is(wireErr, ErrNotPrimary),
 				errors.Is(wireErr, engine.ErrFenced),
@@ -1075,16 +1246,16 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 				continue
 			}
 			if sleepErr := sleepClock(ctx, c.clock, backoff); sleepErr != nil {
-				return nil, sleepErr
+				return nil, wrapUnknown(sleepErr)
 			}
 			backoff = min(backoff*2, maxClientRetryBackoff)
 		}
 	}
 
 	if lastErr != nil {
-		return nil, lastErr
+		return nil, wrapUnknown(lastErr)
 	}
-	return nil, ErrNotPrimary
+	return nil, wrapUnknown(ErrNotPrimary)
 }
 
 func (c *Client) routeRunFunc(runID ulid.ULID) func(*Table) (ShardRow, bool) {
@@ -1100,16 +1271,24 @@ func (c *Client) routeIdemFunc(accountID, idemKey string) func(*Table) (ShardRow
 	}
 }
 
-// Close stops any background table watch goroutine and waits for it to exit.
-// Close is idempotent and leaves the transport and coordinator open for their
-// owner to close.
+// Close stops any background table watch and background refresh goroutines and
+// waits for them to exit. Close is idempotent and leaves the transport and
+// coordinator open for their owner to close.
 func (c *Client) Close() error {
+	c.bgMu.Lock()
+	c.closed = true
+	cancelBg := c.bgCancel
+	c.bgMu.Unlock()
+	if cancelBg != nil {
+		cancelBg()
+	}
 	c.watchOnce.Do(func() {
 		if c.watchCancel != nil {
 			c.watchCancel()
 		}
 	})
 	c.watchWG.Wait()
+	c.bgWG.Wait()
 	return nil
 }
 

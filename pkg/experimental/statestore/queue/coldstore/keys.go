@@ -22,6 +22,7 @@ const (
 	MetaSubtypeGroupCancel     byte = 0x02
 	MetaSubtypeBulkCancel      byte = 0x03
 	MetaSubtypeStoreMeta       byte = 0x04
+	MetaSubtypeAppliedCutSeq   byte = 0x08
 
 	// Fixed encoded lengths.
 	OrderKeyLen         = 1 + 8 + 8 + 16 // 33 B
@@ -37,6 +38,8 @@ const (
 	CancelValLen        = 8
 	StoreMetaKeyLen     = 1 + 1 // 2 B
 	StoreMetaValLen     = 32
+	AppliedCutSeqKeyLen = 1 + 1 // 2 B
+	AppliedCutSeqValLen = 16
 	RecordMetaLen       = 8 + 16 + 8 // 32 B
 )
 
@@ -366,6 +369,46 @@ func DecodeStoreMetaVal(raw []byte) (StoreMeta, error) {
 		DurableDeltaSeq: binary.BigEndian.Uint64(raw[16:24]),
 		NextSegID:       binary.BigEndian.Uint64(raw[24:32]),
 	}, nil
+}
+
+// EncodeAppliedCutSeqKey encodes [0x7C | 0x08].
+func EncodeAppliedCutSeqKey(dst *[2]byte) []byte {
+	dst[0] = FamilyMeta
+	dst[1] = MetaSubtypeAppliedCutSeq
+	return dst[:]
+}
+
+// EncodeAppliedCutSeqVal encodes an 8-byte legacy [AppliedCutSeq u64 BE] value.
+func EncodeAppliedCutSeqVal(dst *[8]byte, seq uint64) []byte {
+	binary.BigEndian.PutUint64(dst[0:8], seq)
+	return dst[:]
+}
+
+// DecodeAppliedCutSeqVal decodes the AppliedCutSeq from an 8-byte or 16-byte 0x7C|0x08 value.
+func DecodeAppliedCutSeqVal(raw []byte) (uint64, error) {
+	if len(raw) != 8 && len(raw) != AppliedCutSeqValLen {
+		return 0, fmt.Errorf("%w: invalid applied cut seq val len=%d", ErrCorruptIndex, len(raw))
+	}
+	return binary.BigEndian.Uint64(raw[0:8]), nil
+}
+
+// EncodeAppliedCutMetaVal encodes [AppliedCutSeq u64 BE | AppliedCutGen u64 BE].
+func EncodeAppliedCutMetaVal(dst *[AppliedCutSeqValLen]byte, cutSeq, cutGen uint64) []byte {
+	binary.BigEndian.PutUint64(dst[0:8], cutSeq)
+	binary.BigEndian.PutUint64(dst[8:16], cutGen)
+	return dst[:]
+}
+
+// DecodeAppliedCutMetaVal decodes [AppliedCutSeq u64 BE | AppliedCutGen u64 BE]
+// (also accepting legacy 8-byte values with cutGen == 0).
+func DecodeAppliedCutMetaVal(raw []byte) (cutSeq, cutGen uint64, err error) {
+	if len(raw) == 8 {
+		return binary.BigEndian.Uint64(raw[0:8]), 0, nil
+	}
+	if len(raw) != AppliedCutSeqValLen {
+		return 0, 0, fmt.Errorf("%w: invalid applied cut meta val len=%d", ErrCorruptIndex, len(raw))
+	}
+	return binary.BigEndian.Uint64(raw[0:8]), binary.BigEndian.Uint64(raw[8:16]), nil
 }
 
 // EncodeRecordMeta encodes the 32-byte coldlog record meta header

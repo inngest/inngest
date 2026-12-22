@@ -612,6 +612,8 @@ func DecodeReplAck(b []byte) (ReplAckMsg, error) {
 	return m, nil
 }
 
+const catchupStartReqExtTagHasLocalData uint8 = 1
+
 // deltaStreamFlag leaves streaming off when an older peer sends no
 // extension.  an incomplete extension cannot select a transfer mode.
 func (r *binReader) deltaStreamFlag() (bool, error) {
@@ -626,9 +628,44 @@ func (r *binReader) deltaStreamFlag() (bool, error) {
 	return flag, ext.checkDone()
 }
 
+// catchupStartReqExt decodes the optional CatchupStartReqMsg extension block.
+// Older peers omit the extension (both flags false); pre-A2 peers send only
+// the 1-byte SupportsDeltaStream flag; A2 peers append TLV fields (tag 1 =
+// HasLocalData) after SupportsDeltaStream.
+func (r *binReader) catchupStartReqExt() (supportsDeltaStream, hasLocalData bool, err error) {
+	ext, ok, err := r.readExtension()
+	if err != nil || !ok {
+		return false, false, err
+	}
+	supportsDeltaStream, err = ext.getBool()
+	if err != nil {
+		return false, false, err
+	}
+	for ext.remaining() >= 5 {
+		tag, _ := ext.getUint8()
+		n, _ := ext.getUint32()
+		if uint64(n) > uint64(ext.remaining()) {
+			return false, false, fmt.Errorf("%w: truncated ext field tag=%d len=%d rem=%d", ErrInvalidMessage, tag, n, ext.remaining())
+		}
+		val := ext.b[ext.off : ext.off+int(n)]
+		ext.off += int(n)
+		switch tag {
+		case catchupStartReqExtTagHasLocalData:
+			if len(val) != 1 {
+				return false, false, fmt.Errorf("%w: invalid has_local_data len=%d", ErrInvalidMessage, len(val))
+			}
+			hasLocalData = val[0] != 0
+		}
+	}
+	if err := ext.checkDone(); err != nil {
+		return false, false, err
+	}
+	return supportsDeltaStream, hasLocalData, nil
+}
+
 // EncodeCatchupStartReq encodes a CatchupStartReqMsg.
 func EncodeCatchupStartReq(m CatchupStartReqMsg) []byte {
-	w := newBinWriter(68 + len(m.FollowerID) + len(m.FollowerAddr))
+	w := newBinWriter(76 + len(m.FollowerID) + len(m.FollowerAddr))
 	w.putUint32(m.ShardID)
 	w.putUint64(m.Epoch)
 	w.putUint64(m.Term)
@@ -641,7 +678,12 @@ func EncodeCatchupStartReq(m CatchupStartReqMsg) []byte {
 	w.putBool(m.NeedsFullSnapshot)
 	w.putBool(m.SkipLiveStream)
 	w.putBool(m.PacePrewarm)
-	w.putExtension(func(ext *binWriter) { ext.putBool(m.SupportsDeltaStream) })
+	w.putExtension(func(ext *binWriter) {
+		ext.putBool(m.SupportsDeltaStream)
+		if m.HasLocalData {
+			ext.putExtField(catchupStartReqExtTagHasLocalData, []byte{1})
+		}
+	})
 	return w.buf
 }
 
@@ -686,7 +728,7 @@ func DecodeCatchupStartReq(b []byte) (CatchupStartReqMsg, error) {
 	if m.PacePrewarm, err = r.getBool(); err != nil {
 		return m, err
 	}
-	if m.SupportsDeltaStream, err = r.deltaStreamFlag(); err != nil {
+	if m.SupportsDeltaStream, m.HasLocalData, err = r.catchupStartReqExt(); err != nil {
 		return m, err
 	}
 	if err := r.checkDone(); err != nil {

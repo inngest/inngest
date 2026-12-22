@@ -388,6 +388,11 @@ type CatchupStartReqMsg struct {
 	// SupportsDeltaStream lets the primary send the delta in separate
 	// replies.  an older follower expects all records in the start reply.
 	SupportsDeltaStream bool
+	// HasLocalData reports whether the follower currently holds local shard
+	// data of its own that a full snapshot install would wipe. A follower
+	// without local data is always admitted immediately; a follower with local
+	// data is subject to the primary-side full-snapshot wipe admission limit.
+	HasLocalData bool
 }
 
 // CatchupStartRespMsg returns the pinned snapshot manifest for a catchup

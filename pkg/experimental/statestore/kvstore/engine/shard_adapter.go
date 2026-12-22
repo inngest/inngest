@@ -31,6 +31,9 @@ func ClassifyError(err error) (shard.ErrorClass, bool) {
 		isKVPebbleDecodeError(err) {
 		return shard.ClassFatalStorage, true
 	}
+	if errors.Is(err, ErrClosed) {
+		return shard.ClassRuntimeControl, true
+	}
 	if errors.Is(err, kvstore.ErrOverlayFull) {
 		return shard.ClassTransient, true
 	}

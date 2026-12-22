@@ -271,6 +271,16 @@ func (c *ClaimWorkReplayCache) BeginOrLookup(key ClaimWorkNonceKey, nowMS int64)
 	return queue.ClaimWorkResp{}, false, nil, true
 }
 
+// Delete removes the entry for key.  the caller must own the nonce so that no
+// retry reads the entry while its leases are released.
+func (c *ClaimWorkReplayCache) Delete(key ClaimWorkNonceKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.entries[key]; ok {
+		c.evictLocked(e)
+	}
+}
+
 // Finish releases singleflight ownership for key and unblocks any concurrent
 // callers waiting on the channel returned by BeginOrLookup.
 func (c *ClaimWorkReplayCache) Finish(key ClaimWorkNonceKey) {

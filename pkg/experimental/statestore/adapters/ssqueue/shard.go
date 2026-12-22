@@ -817,9 +817,9 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 	if s.opts.priorityWeightFn != nil {
 		prioHint = s.opts.priorityWeightFn(ctx, i)
 	}
-	sequential := false
-	if s.opts.sequentialFn != nil {
-		sequential = s.opts.sequentialFn(i)
+	fifo := false
+	if s.opts.fifoFn != nil {
+		fifo = s.opts.fifoFn(i)
 	}
 	var attempt uint32
 	if i.Data.Attempt > 0 {
@@ -836,7 +836,7 @@ func (s *Shard) EnqueueItem(ctx context.Context, i queue.QueueItem, at time.Time
 		GroupID:         groupID,
 		AtMS:            scheduleAtMS,
 		Attempt:         attempt,
-		Sequential:      sequential,
+		Sequential:      fifo,
 		ConstraintKeys:  EncodeConstraintKeys(i),
 		Payload:         payload,
 		RawKeyHash:      rawKeyHash,
@@ -972,9 +972,10 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 				matched = &cp
 			} else {
 				bystanders = append(bystanders, stqueue.AckLeaseReq{
-					ItemIDHash: ci.ItemIDHash,
-					LeaseToken: ci.LeaseToken,
-					ClientID:   s.opts.ClientID(),
+					ItemIDHash:   ci.ItemIDHash,
+					LeaseToken:   ci.LeaseToken,
+					LogicalToken: ci.LogicalToken,
+					ClientID:     s.opts.ClientID(),
 				})
 			}
 		}
@@ -985,10 +986,11 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 	}
 
 	confirmedExpiryMS, err := s.client.ConfirmLease(ctx, stqueue.ConfirmLeaseReq{
-		ItemIDHash: matched.ItemIDHash,
-		LeaseToken: matched.LeaseToken,
-		LeaseTTLMS: leaseDuration.Milliseconds(),
-		ClientID:   s.opts.ClientID(),
+		ItemIDHash:   matched.ItemIDHash,
+		LeaseToken:   matched.LeaseToken,
+		LogicalToken: matched.LogicalToken,
+		LeaseTTLMS:   leaseDuration.Milliseconds(),
+		ClientID:     s.opts.ClientID(),
 	})
 	if err != nil {
 		if errors.Is(err, stqueue.ErrInvalidLease) {
@@ -1002,15 +1004,16 @@ func (s *Shard) Lease(ctx context.Context, item queue.QueueItem, leaseDuration t
 		// confirmed lease is not left orphaned.
 		unclaimCtx, cancelUnclaim := freshCheckCtx(ctx)
 		s.unclaimItemsBestEffort(unclaimCtx, ptr, []stqueue.AckLeaseReq{{
-			ItemIDHash: matched.ItemIDHash,
-			LeaseToken: matched.LeaseToken,
-			ClientID:   s.opts.ClientID(),
+			ItemIDHash:   matched.ItemIDHash,
+			LeaseToken:   matched.LeaseToken,
+			LogicalToken: matched.LogicalToken,
+			ClientID:     s.opts.ClientID(),
 		}}, 0, 0)
 		cancelUnclaim()
 		return nil, err
 	}
 
-	leaseID := EncodeLeaseID(confirmedExpiryMS, ptr.Slot(), matched.LeaseToken)
+	leaseID := encodeLease(confirmedExpiryMS, ptr.Slot(), matched.LeaseToken, matched.LogicalToken)
 	return &leaseID, nil
 }
 
@@ -1072,7 +1075,7 @@ func (o options) ClientID() string {
 }
 
 func (s *Shard) ExtendLease(ctx context.Context, i queue.QueueItem, leaseID ulid.ULID, duration time.Duration, _ ...queue.ExtendLeaseOptionFn) (*ulid.ULID, error) {
-	_, slot, leaseToken := DecodeLeaseID(leaseID)
+	leaseToken, logicalToken := decodeLease(leaseID)
 	if leaseToken == 0 {
 		return nil, queue.ErrQueueItemLeaseMismatch
 	}
@@ -1081,6 +1084,7 @@ func (s *Shard) ExtendLease(ctx context.Context, i queue.QueueItem, leaseID ulid
 	newExpiryMS, err := s.client.ExtendLease(ctx, stqueue.ExtendLeaseReq{
 		ItemIDHash:    itemHash,
 		LeaseToken:    leaseToken,
+		LogicalToken:  logicalToken,
 		NewLeaseTTLMS: duration.Milliseconds(),
 		ClientID:      s.opts.clientID,
 	})
@@ -1094,7 +1098,10 @@ func (s *Shard) ExtendLease(ctx context.Context, i queue.QueueItem, leaseID ulid
 		return nil, err
 	}
 
-	nextLease := EncodeLeaseID(newExpiryMS, slot, leaseToken)
+	nextLease := leaseID
+	if err := nextLease.SetTime(uint64(max(newExpiryMS, 0))); err != nil {
+		return nil, err
+	}
 	return &nextLease, nil
 }
 
@@ -1119,7 +1126,7 @@ func (s *Shard) Requeue(ctx context.Context, i queue.QueueItem, at time.Time, op
 
 	itemHash := itemIDHashForItem(i)
 	if origLease != nil {
-		_, _, leaseToken := DecodeLeaseID(*origLease)
+		leaseToken, logicalToken := decodeLease(*origLease)
 		if leaseToken == 0 {
 			if o.MatchItemLease {
 				return queue.ErrQueueItemLeaseMismatch
@@ -1149,6 +1156,7 @@ func (s *Shard) Requeue(ctx context.Context, i queue.QueueItem, at time.Time, op
 		err := s.client.Requeue(ctx, stqueue.RequeueReq{
 			ItemIDHash:     itemHash,
 			LeaseToken:     leaseToken,
+			LogicalToken:   logicalToken,
 			NewAtMS:        at.UnixMilli(),
 			NewPointer:     nil,
 			Attempt:        &att,
@@ -1280,11 +1288,14 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 		}
 	}
 
-	var leaseToken uint64
+	var (
+		leaseToken   uint64
+		logicalToken stqueue.LogicalLeaseToken
+	)
 	if i.LeaseID != nil {
 		// Never short-circuit on executor-clock IsLeased(s.clock.Now()): let
 		// AckLease validate (itemHash, leaseToken) authoritatively on the primary.
-		_, _, leaseToken = DecodeLeaseID(*i.LeaseID)
+		leaseToken, logicalToken = decodeLease(*i.LeaseID)
 		if leaseToken == 0 && o.MatchItemLease {
 			return queue.ErrQueueItemLeaseMismatch
 		}
@@ -1299,6 +1310,7 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 		ackReq := stqueue.AckLeaseReq{
 			ItemIDHash:       itemHash,
 			LeaseToken:       leaseToken,
+			LogicalToken:     logicalToken,
 			ClientID:         s.opts.clientID,
 			IdempotencyTTLMS: seenTTLMS,
 		}

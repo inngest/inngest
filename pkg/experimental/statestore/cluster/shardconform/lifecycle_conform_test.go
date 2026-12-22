@@ -1068,6 +1068,11 @@ func runN1FencePoint(t *testing.T, factory Factory, shardID uint32, point n1Fenc
 				return nil
 			}))
 			require.NoError(t, primary.PrepareForReadFault(ctx, "n1-cold-seed", "cold"))
+			if seeder, ok := primary.(interface {
+				SeedColdBloomForKeys(context.Context, ...string) error
+			}); ok {
+				require.NoError(t, seeder.SeedColdBloomForKeys(ctx, "n1-"+string(point)))
+			}
 			_, dur, _, _ := primary.Store().WALState()
 			require.NoError(t, follower.AdvanceAndApply(ctx, dur))
 		}

@@ -972,8 +972,14 @@ func verifyQueueMidBatchForegroundOutcomes(t *testing.T, ctx context.Context, fa
 	h := openSeededPrimaryForMatrix(t, factory, shardID)
 	defer h.ClearAllFaults()
 
-	// Spill a cold item so coldItemCount > 0 and every Enqueue apply hits ColdIndex.GetItem.
+	// Spill a cold item so coldItemCount > 0 and seed coldItemBloom for the
+	// 3 target keys so every Enqueue apply hits ColdIndex.GetItemsBatch.
 	require.NoError(t, h.PrepareForReadFault(ctx, "midbatch-fg-cold-seed", "cold-payload"))
+	if seeder, ok := h.(interface {
+		SeedColdBloomForKeys(context.Context, ...string) error
+	}); ok {
+		require.NoError(t, seeder.SeedColdBloomForKeys(ctx, "midbatch-fg-q-1", "midbatch-fg-q-2", "midbatch-fg-q-3"))
+	}
 
 	// pause all 3 staged writes inside ReplicationHook until all 3 are staged in
 	// WAL + overlay, so they form one 3-record committed batch when released.

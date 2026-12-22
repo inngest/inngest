@@ -31,7 +31,9 @@
 // Shard is a thin, stateless adapter with zero per-item Go heap maps:
 //   - LeaseID packs (expiresAtMS [48b], slot [16b], leaseToken [64b]) so
 //     ExtendLease, Dequeue, and Requeue operate directly on ItemIDHash +
-//     LeaseToken with zero local lease caches.
+//     LeaseToken with zero local lease caches.  a lease from Queue v2 packs its
+//     LogicalLeaseToken in the last 80 bits instead, so it stays usable after
+//     the partition moves to another shard.
 //   - Provisional leases (AwaitingConfirm / ProvisionalLeaseUntilMS) are owned atomically
 //     by queueengine.Table and pushed to readyHub via ReadyEventObserver.
 //   - Active pointer enumeration (Peek, PartitionPeek, AccountPeek,

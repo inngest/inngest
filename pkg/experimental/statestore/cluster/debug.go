@@ -135,8 +135,9 @@ type ShardDebug struct {
 	CatchupConsecutiveErrs      int64               `json:"catchup_consecutive_errs,omitempty"`
 	LastCatchupErr              string              `json:"last_catchup_err,omitempty"`
 	LastCatchupErrAt            int64               `json:"last_catchup_err_at,omitempty"`
-	ActiveCatchupSessions       int                 `json:"active_catchup_sessions,omitempty"`
-	CatchupPacing               *CatchupPacingStats `json:"catchup_pacing,omitempty"`
+	ActiveCatchupSessions       int                    `json:"active_catchup_sessions,omitempty"`
+	FullSnapshotBlock           *FullSnapshotBlockInfo `json:"full_snapshot_block,omitempty"`
+	CatchupPacing               *CatchupPacingStats    `json:"catchup_pacing,omitempty"`
 	LastProposalErr             string              `json:"last_proposal_err,omitempty"`
 	LeaseRemainingMS            int64               `json:"lease_remaining_ms,omitempty"`
 	UnhealthyErr                string              `json:"unhealthy_err,omitempty"`
@@ -592,6 +593,7 @@ func (n *Node) buildShardDebug(ms *mountedShard, tbl *Table, includeTopKLists bo
 		sd.Fenced = rep.store.IsFenced()
 		sd.NeedsCatchup = rep.NeedsCatchup()
 		sd.ActiveCatchupSessions = rep.ActiveCatchupSessions()
+		sd.FullSnapshotBlock = rep.FullSnapshotBlockInfo()
 		sd.LastProposalErr = rep.LastProposalErr()
 		if fol := rep.Follower(); fol != nil {
 			sd.ApplyDiverged = fol.ApplyDiverged()

@@ -77,11 +77,18 @@ CONSTANTS
     MaxLazyResolves,
     MaxFailovers,
     MaxMoves,
+    MaxCrashes,
+    MaxCancels,
+    MaxSpills,
+    VerifyRowsBeforeSegmentDelete,
     \* Negative-control bug switches (all FALSE in clean configs)
     BugFollowerHydratesOnReplay,
     BugRecycleBeforeMoveDurable,
     BugRecyclePinnedSegment,
-    BugRelocateDropsLeaseRef
+    BugRelocateDropsLeaseRef,
+    BugCrashMidRelocLosesItem,
+    BugRelocResurrectsCanceled,
+    BugGCTrustsWrongLiveCount
 
 ASSUME Items # {}
 ASSUME MaxSegs >= 3
@@ -95,14 +102,18 @@ ASSUME MaxSnaps >= 0
 ASSUME MaxLazyResolves >= 0
 ASSUME MaxFailovers >= 0
 ASSUME MaxMoves >= 0
+ASSUME MaxCrashes >= 0
+ASSUME MaxCancels >= 0
+ASSUME MaxSpills >= 0
+ASSUME VerifyRowsBeforeSegmentDelete \in BOOLEAN
 
 Nodes == {"Primary", "Follower", "MoveDst"}
 GroupReplicas == {"Primary", "Follower"}
 SegIDs == 1..MaxSegs
 SegStates == {"Free", "Open", "Sealed", "Recycled"}
-ItemStates == {"Absent", "Queued", "Leased", "Acked"}
+ItemStates == {"Absent", "Hot", "HotLeased", "Queued", "Leased", "Acked", "Canceled"}
 MoveStates == {"Idle", "InProgress", "Committed"}
-RepOps == {"Enqueue", "Claim", "Extend", "Requeue", "Ack"}
+RepOps == {"Enqueue", "EnqueueHot", "Claim", "Extend", "Requeue", "Ack", "CancelItem", "CancelScope"}
 
 MinSet(S) == CHOOSE x \in S : \A y \in S : x <= y
 
@@ -112,7 +123,7 @@ NoReloc == [active |-> FALSE, node |-> "None", src |-> 0, dst |-> 0, copied |-> 
 
 \* Replicated WAL entries carry only logical identity, never physical segment IDs.
 RepRecordDomain ==
-    [op : RepOps, item : Items, enqueueSeq : 1..MaxSeq]
+    [op : RepOps, item : {0} \cup Items, enqueueSeq : 1..MaxSeq]
 
 -----------------------------------------------------------------------------
 (* Variables *)
@@ -156,7 +167,16 @@ VARIABLES
     snapsSoFar,             \* 0..MaxSnaps
     lazyResolvesSoFar,      \* 0..MaxLazyResolves
     failoversSoFar,         \* 0..MaxFailovers
-    movesStarted            \* 0..MaxMoves
+    movesStarted,           \* 0..MaxMoves
+
+    \* Crash durability, cancel, spill, and GC live-count verification state
+    segFlushed,             \* [Nodes -> [SegIDs -> BOOLEAN]]
+    segIsRelocDst,          \* [Nodes -> [SegIDs -> BOOLEAN]]
+    segLiveCountWrong,      \* [Nodes -> [SegIDs -> BOOLEAN]]
+    canceledOnNode,         \* [Nodes -> SUBSET Items]
+    crashesSoFar,           \* 0..MaxCrashes
+    cancelsSoFar,           \* 0..MaxCancels
+    spillsSoFar             \* 0..MaxSpills
 
 vars == <<owner, nextSeq, pendingRepLog,
           itemState, itemEnqSeq, leaseGen,
@@ -164,7 +184,12 @@ vars == <<owner, nextSeq, pendingRepLog,
           reloc, followerColdReads, followerExactProbes,
           moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
           requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-          failoversSoFar, movesStarted>>
+          failoversSoFar, movesStarted,
+          segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+          crashesSoFar, cancelsSoFar, spillsSoFar>>
+
+extVars == <<segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+             crashesSoFar, cancelsSoFar, spillsSoFar>>
 
 -----------------------------------------------------------------------------
 (* Helpers *)
@@ -253,6 +278,13 @@ TypeOK ==
     /\ lazyResolvesSoFar \in 0..MaxLazyResolves
     /\ failoversSoFar \in 0..MaxFailovers
     /\ movesStarted \in 0..MaxMoves
+    /\ segFlushed \in [Nodes -> [SegIDs -> BOOLEAN]]
+    /\ segIsRelocDst \in [Nodes -> [SegIDs -> BOOLEAN]]
+    /\ segLiveCountWrong \in [Nodes -> [SegIDs -> BOOLEAN]]
+    /\ canceledOnNode \in [Nodes -> SUBSET Items]
+    /\ crashesSoFar \in 0..MaxCrashes
+    /\ cancelsSoFar \in 0..MaxCancels
+    /\ spillsSoFar \in 0..MaxSpills
 
 Init ==
     /\ owner = "Primary"
@@ -281,6 +313,13 @@ Init ==
     /\ lazyResolvesSoFar = 0
     /\ failoversSoFar = 0
     /\ movesStarted = 0
+    /\ segFlushed = [n \in Nodes |-> [s \in SegIDs |-> TRUE]]
+    /\ segIsRelocDst = [n \in Nodes |-> [s \in SegIDs |-> FALSE]]
+    /\ segLiveCountWrong = [n \in Nodes |-> [s \in SegIDs |-> FALSE]]
+    /\ canceledOnNode = [n \in Nodes |-> {}]
+    /\ crashesSoFar = 0
+    /\ cancelsSoFar = 0
+    /\ spillsSoFar = 0
 
 -----------------------------------------------------------------------------
 (* Primary / Authoritative Owner Actions *)
@@ -310,11 +349,121 @@ PrimaryEnqueue(i) ==
        /\ segState' = [segState EXCEPT ![owner][s] = newSegSt]
        /\ segItems' = [segItems EXCEPT ![owner][s] = newItems]
        /\ localRef' = [localRef EXCEPT ![owner][i] = s]
+       /\ segFlushed' = IF crashesSoFar < MaxCrashes THEN [segFlushed EXCEPT ![owner][s] = FALSE] ELSE segFlushed
     /\ UNCHANGED <<owner, readPins, snapPins, movePins, reloc,
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted,
+                   segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+
+\* Enqueue item i into hot DRAM on the active group primary (eligible to spill
+\* to coldlog via SpillHotToCold independently on Primary and Follower).
+PrimaryEnqueueHot(i) ==
+    /\ MaxSpills > 0
+    /\ spillsSoFar < MaxSpills
+    /\ i \in Items
+    /\ owner \in GroupReplicas
+    /\ moveState = "Idle"
+    /\ nextSeq < MaxSeq
+    /\ itemState[owner][i] = "Absent"
+    /\ \A j \in Items : j < i => itemState[owner][j] # "Absent"
+    /\ LET seq == nextSeq + 1
+           rec == [op |-> "EnqueueHot", item |-> i, enqueueSeq |-> seq]
+       IN
+       /\ nextSeq' = seq
+       /\ pendingRepLog' = Append(pendingRepLog, rec)
+       /\ itemState' = [itemState EXCEPT ![owner][i] = "Hot"]
+       /\ itemEnqSeq' = [itemEnqSeq EXCEPT ![owner][i] = seq]
+       /\ leaseGen' = [leaseGen EXCEPT ![owner][i] = 0]
+       /\ localRef' = [localRef EXCEPT ![owner][i] = 0]
+       /\ spillsSoFar' = spillsSoFar + 1
+    /\ UNCHANGED <<owner, segState, segItems, readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar>>
+
+\* Independently spill a hot DRAM item into a node-local coldlog segment.
+SpillHotToCold(n, i) ==
+    /\ MaxSpills > 0
+    /\ n \in GroupReplicas
+    /\ i \in Items
+    /\ moveState = "Idle"
+    /\ itemState[n][i] = "Hot"
+    /\ (AppendableSegs(n) # {} \/ FreeSegs(n) # {})
+    /\ LET s        == TargetSegForEnqueue(n)
+           newItems == segItems[n][s] \cup {i}
+           newSegSt == IF Cardinality(newItems) >= SegCap THEN "Sealed" ELSE "Open"
+       IN
+       /\ itemState' = [itemState EXCEPT ![n][i] = "Queued"]
+       /\ segState' = [segState EXCEPT ![n][s] = newSegSt]
+       /\ segItems' = [segItems EXCEPT ![n][s] = newItems]
+       /\ localRef' = [localRef EXCEPT ![n][i] = s]
+       /\ segFlushed' = IF crashesSoFar < MaxCrashes THEN [segFlushed EXCEPT ![n][s] = FALSE] ELSE segFlushed
+    /\ UNCHANGED <<owner, nextSeq, pendingRepLog, itemEnqSeq, leaseGen,
+                   readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+
+\* Point-in-time single-item cancel on the authoritative owner.
+PrimaryCancelItem(i) ==
+    /\ cancelsSoFar < MaxCancels
+    /\ i \in Items
+    /\ owner \in GroupReplicas
+    /\ moveState = "Idle"
+    /\ nextSeq < MaxSeq
+    /\ itemState[owner][i] \in {"Hot", "HotLeased", "Queued", "Leased"}
+    /\ LET seq == nextSeq + 1
+           rec == [op |-> "CancelItem", item |-> i, enqueueSeq |-> seq]
+       IN
+       /\ nextSeq' = seq
+       /\ pendingRepLog' = Append(pendingRepLog, rec)
+       /\ itemState' = [itemState EXCEPT ![owner][i] = "Canceled"]
+       /\ canceledOnNode' = [canceledOnNode EXCEPT ![owner] = @ \cup {i}]
+       /\ cancelsSoFar' = cancelsSoFar + 1
+    /\ UNCHANGED <<owner, itemEnqSeq, leaseGen,
+                   segState, segItems, localRef, readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong,
+                   crashesSoFar, spillsSoFar>>
+
+\* Point-in-time scope cancel on the authoritative owner: cancels all items
+\* currently live on owner without deleting immutable coldlog segment bytes.
+PrimaryCancelScope ==
+    /\ cancelsSoFar < MaxCancels
+    /\ owner \in GroupReplicas
+    /\ moveState = "Idle"
+    /\ nextSeq < MaxSeq
+    /\ LET liveNow == { i \in Items : itemState[owner][i] \in {"Hot", "HotLeased", "Queued", "Leased"} }
+           seq     == nextSeq + 1
+           rec     == [op |-> "CancelScope", item |-> 0, enqueueSeq |-> seq]
+       IN
+       /\ liveNow # {}
+       /\ nextSeq' = seq
+       /\ pendingRepLog' = Append(pendingRepLog, rec)
+       /\ itemState' = [itemState EXCEPT ![owner] =
+            [i \in Items |-> IF i \in liveNow THEN "Canceled" ELSE @[i]]]
+       /\ canceledOnNode' = [canceledOnNode EXCEPT ![owner] = @ \cup liveNow]
+       /\ cancelsSoFar' = cancelsSoFar + 1
+    /\ UNCHANGED <<owner, itemEnqSeq, leaseGen,
+                   segState, segItems, localRef, readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong,
+                   crashesSoFar, spillsSoFar>>
 
 \* Authoritative owner claims item i, lazily resolving its local PayloadRef
 \* from coldlog and incrementing readPins on that local segment while streaming
@@ -344,12 +493,12 @@ PrimaryDeliverClaim(i) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Extend an active lease on the authoritative owner (logical metadata only).
 PrimaryExtend(i) ==
     /\ i \in Items
-    /\ itemState[owner][i] = "Leased"
+    /\ itemState[owner][i] \in {"Leased", "HotLeased"}
     /\ leaseGen[owner][i] < MaxLeaseGen
     /\ nextSeq < MaxSeq
     /\ (owner \in GroupReplicas => moveState = "Idle")
@@ -365,17 +514,18 @@ PrimaryExtend(i) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
-\* Requeue a leased item back to Queued on the authoritative owner.
+\* Requeue a leased item back to Queued (or Hot) on the authoritative owner.
 PrimaryRequeue(i) ==
     /\ i \in Items
-    /\ itemState[owner][i] = "Leased"
+    /\ itemState[owner][i] \in {"Leased", "HotLeased"}
     /\ requeuesSoFar < MaxRequeues
     /\ nextSeq < MaxSeq
     /\ (owner \in GroupReplicas => moveState = "Idle")
     /\ nextSeq' = nextSeq + 1
-    /\ itemState' = [itemState EXCEPT ![owner][i] = "Queued"]
+    /\ itemState' = [itemState EXCEPT ![owner][i] =
+         IF itemState[owner][i] = "HotLeased" THEN "Hot" ELSE "Queued"]
     /\ requeuesSoFar' = requeuesSoFar + 1
     /\ IF owner \in GroupReplicas THEN
          LET rec == [op |-> "Requeue", item |-> i, enqueueSeq |-> itemEnqSeq[owner][i]]
@@ -387,12 +537,12 @@ PrimaryRequeue(i) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Ack a leased item on the authoritative owner, terminating its liveness.
 PrimaryAck(i) ==
     /\ i \in Items
-    /\ itemState[owner][i] = "Leased"
+    /\ itemState[owner][i] \in {"Leased", "HotLeased"}
     /\ nextSeq < MaxSeq
     /\ (owner \in GroupReplicas => moveState = "Idle")
     /\ nextSeq' = nextSeq + 1
@@ -407,7 +557,7 @@ PrimaryAck(i) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Lazy PayloadRef resolution of an actively leased item on the authoritative
 \* owner (e.g. after FailoverPromote or relocation) increments readPins on the
@@ -430,7 +580,7 @@ PrimaryLazyResolveLeased(i) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 -----------------------------------------------------------------------------
 (* Metadata-Only Follower WAL Replay Actions *)
@@ -458,11 +608,84 @@ FollowerApplyEnqueue ==
           /\ segState' = [segState EXCEPT ![f][s] = newSegSt]
           /\ segItems' = [segItems EXCEPT ![f][s] = newItems]
           /\ localRef' = [localRef EXCEPT ![f][i] = s]
+          /\ segFlushed' = IF crashesSoFar < MaxCrashes THEN [segFlushed EXCEPT ![f][s] = FALSE] ELSE segFlushed
     /\ UNCHANGED <<owner, nextSeq, readPins, snapPins, movePins, reloc,
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted,
+                   segIsRelocDst, segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+
+\* Follower applies an EnqueueHot record into hot DRAM (0 cold reads, 0 exact probes).
+FollowerApplyEnqueueHot ==
+    /\ owner \in GroupReplicas
+    /\ Len(pendingRepLog) > 0
+    /\ LET f   == OtherGroupReplica(owner)
+           rec == Head(pendingRepLog)
+           i   == rec.item
+       IN
+       /\ rec.op = "EnqueueHot"
+       /\ pendingRepLog' = Tail(pendingRepLog)
+       /\ itemState' = [itemState EXCEPT ![f][i] = "Hot"]
+       /\ itemEnqSeq' = [itemEnqSeq EXCEPT ![f][i] = rec.enqueueSeq]
+       /\ leaseGen' = [leaseGen EXCEPT ![f][i] = 0]
+       /\ localRef' = [localRef EXCEPT ![f][i] = 0]
+    /\ UNCHANGED <<owner, nextSeq, segState, segItems, readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted, extVars>>
+
+\* Metadata-only follower cancel replay: CancelItem marks item Canceled with
+\* 0 cold payload reads and 0 exact-index probes.
+FollowerApplyCancelItem ==
+    /\ owner \in GroupReplicas
+    /\ Len(pendingRepLog) > 0
+    /\ LET f   == OtherGroupReplica(owner)
+           rec == Head(pendingRepLog)
+           i   == rec.item
+           s   == localRef[f][i]
+           hydrates == BugFollowerHydratesOnReplay /\ s # 0 /\ i \in segItems[f][s]
+       IN
+       /\ rec.op = "CancelItem"
+       /\ pendingRepLog' = Tail(pendingRepLog)
+       /\ itemState' = [itemState EXCEPT ![f][i] = "Canceled"]
+       /\ canceledOnNode' = [canceledOnNode EXCEPT ![f] = @ \cup {i}]
+       /\ followerColdReads' = IF hydrates THEN 1 ELSE followerColdReads
+       /\ followerExactProbes' = IF hydrates THEN 1 ELSE followerExactProbes
+    /\ UNCHANGED <<owner, nextSeq, itemEnqSeq, leaseGen,
+                   segState, segItems, localRef, readPins, snapPins, movePins, reloc,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong,
+                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+
+\* Metadata-only follower cancel replay: CancelScope marks all items enqueued
+\* before rec.enqueueSeq as Canceled with 0 cold payload reads and 0 exact probes.
+FollowerApplyCancelScope ==
+    /\ owner \in GroupReplicas
+    /\ Len(pendingRepLog) > 0
+    /\ LET f   == OtherGroupReplica(owner)
+           rec == Head(pendingRepLog)
+           hit == { i \in Items :
+                      /\ itemState[f][i] \in {"Hot", "HotLeased", "Queued", "Leased"}
+                      /\ itemEnqSeq[f][i] < rec.enqueueSeq }
+       IN
+       /\ rec.op = "CancelScope"
+       /\ pendingRepLog' = Tail(pendingRepLog)
+       /\ itemState' = [itemState EXCEPT ![f] =
+            [i \in Items |-> IF i \in hit THEN "Canceled" ELSE @[i]]]
+       /\ canceledOnNode' = [canceledOnNode EXCEPT ![f] = @ \cup hit]
+    /\ UNCHANGED <<owner, nextSeq, itemEnqSeq, leaseGen,
+                   segState, segItems, localRef, readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, segLiveCountWrong,
+                   crashesSoFar, cancelsSoFar, spillsSoFar>>
 
 \* Metadata-only follower lease replay: Claim updates only logical lease state
 \* with 0 cold payload reads and 0 exact-index probes.
@@ -478,7 +701,8 @@ FollowerApplyClaim ==
        IN
        /\ rec.op = "Claim"
        /\ pendingRepLog' = Tail(pendingRepLog)
-       /\ itemState' = [itemState EXCEPT ![f][i] = "Leased"]
+       /\ itemState' = [itemState EXCEPT ![f][i] =
+            IF itemState[f][i] = "Hot" THEN "HotLeased" ELSE "Leased"]
        /\ leaseGen' = [leaseGen EXCEPT ![f][i] = @ + 1]
        /\ followerColdReads' = IF hydrates THEN 1 ELSE followerColdReads
        /\ followerExactProbes' = IF hydrates THEN 1 ELSE followerExactProbes
@@ -486,7 +710,7 @@ FollowerApplyClaim ==
                    segState, segItems, localRef, readPins, snapPins, movePins, reloc,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Metadata-only follower lease replay: Extend updates only leaseGen with
 \* 0 cold payload reads and 0 exact-index probes.
@@ -508,7 +732,7 @@ FollowerApplyExtend ==
                    segState, segItems, localRef, readPins, snapPins, movePins, reloc,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Metadata-only follower lease replay: Requeue returns item to Queued with
 \* 0 cold payload reads and 0 exact-index probes.
@@ -523,14 +747,15 @@ FollowerApplyRequeue ==
        IN
        /\ rec.op = "Requeue"
        /\ pendingRepLog' = Tail(pendingRepLog)
-       /\ itemState' = [itemState EXCEPT ![f][i] = "Queued"]
+       /\ itemState' = [itemState EXCEPT ![f][i] =
+            IF itemState[f][i] = "HotLeased" THEN "Hot" ELSE "Queued"]
        /\ followerColdReads' = IF hydrates THEN 1 ELSE followerColdReads
        /\ followerExactProbes' = IF hydrates THEN 1 ELSE followerExactProbes
     /\ UNCHANGED <<owner, nextSeq, itemEnqSeq, leaseGen,
                    segState, segItems, localRef, readPins, snapPins, movePins, reloc,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Metadata-only follower lease replay: Ack marks item Acked with
 \* 0 cold payload reads and 0 exact-index probes.
@@ -552,7 +777,7 @@ FollowerApplyAck ==
                    segState, segItems, localRef, readPins, snapPins, movePins, reloc,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 -----------------------------------------------------------------------------
 (* Sealing, Failover, Refcounted Pins, Split Relocation, Move, and GC *)
@@ -574,7 +799,7 @@ SealActiveByAge(n, s) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Promote caught-up Follower to authoritative primary. Promoted primary will
 \* lazily resolve its own local PayloadRefs for both Queued and Leased items.
@@ -592,7 +817,7 @@ FailoverPromote ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   movesStarted>>
+                   movesStarted, extVars>>
 
 \* Release one refcounted transport read pin on segment s of node n.
 ReleaseReadPin(n, s) ==
@@ -606,7 +831,7 @@ ReleaseReadPin(n, s) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Acquire one refcounted checkpoint/snapshot pin on a live segment s of node n.
 AcquireSnapPin(n, s) ==
@@ -624,7 +849,7 @@ AcquireSnapPin(n, s) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Release one refcounted checkpoint/snapshot pin on segment s of node n.
 ReleaseSnapPin(n, s) ==
@@ -638,7 +863,7 @@ ReleaseSnapPin(n, s) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Begin split relocation of segment src on node n:
 \*   - Seals src (so no new enqueues append to src while relocating).
@@ -669,10 +894,12 @@ BeginRelocateSegment(n, src) ==
        /\ IF copied # {} THEN
             /\ segState' = [segState EXCEPT ![n][src] = "Sealed", ![n][dst] = "Sealed"]
             /\ segItems' = [segItems EXCEPT ![n][dst] = copied]
+            /\ segFlushed' = IF crashesSoFar < MaxCrashes THEN [segFlushed EXCEPT ![n][dst] = FALSE] ELSE segFlushed
+            /\ segIsRelocDst' = IF crashesSoFar < MaxCrashes THEN [segIsRelocDst EXCEPT ![n][dst] = TRUE] ELSE segIsRelocDst
             /\ reloc' = [active |-> TRUE, node |-> n, src |-> src, dst |-> dst, copied |-> copied]
           ELSE
             /\ segState' = [segState EXCEPT ![n][src] = "Sealed"]
-            /\ UNCHANGED segItems
+            /\ UNCHANGED <<segItems, segFlushed, segIsRelocDst>>
             /\ reloc' = [active |-> TRUE, node |-> n, src |-> src, dst |-> 0, copied |-> {}]
        /\ relocationsSoFar' = relocationsSoFar + 1
     /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
@@ -681,41 +908,53 @@ BeginRelocateSegment(n, src) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted,
+                   segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar>>
 
 \* Commit an in-flight relocation, atomically swinging still-live items'
 \* localRef from src to dst and releasing the relocation pin on src and dst.
-\* If the partition moved away from reloc.node before commit, clears reloc so
-\* both src and dst become eligible for post-move GC.
+\* Clean protocol requires dst to be fsynced (segFlushed[n][dst]) before
+\* committing the ref swing (unless BugCrashMidRelocLosesItem is TRUE), and
+\* never resurrects items canceled while relocation was in flight (unless
+\* BugRelocResurrectsCanceled is TRUE).
 CommitRelocateSegment ==
     /\ reloc.active
     /\ LET n   == reloc.node
            src == reloc.src
            dst == reloc.dst
        IN
+       /\ (BugCrashMidRelocLosesItem \/ dst = 0 \/ segFlushed[n][dst])
        /\ IF ReplicaOwnsPartition(n) THEN
             LET stillLive == { i \in segItems[n][src] :
                                  itemState[n][i] \in {"Queued", "Leased"} /\ localRef[n][i] = src }
+                resurrected == IF BugRelocResurrectsCanceled /\ dst # 0
+                               THEN { i \in reloc.copied : itemState[n][i] = "Canceled" }
+                               ELSE {}
                 swung == IF BugRelocateDropsLeaseRef
                          THEN { i \in stillLive \cap reloc.copied : itemState[n][i] = "Queued" }
-                         ELSE stillLive \cap reloc.copied
+                         ELSE (stillLive \cap reloc.copied) \cup resurrected
                 dropped == stillLive \ swung
             IN
-            localRef' = [localRef EXCEPT ![n] =
+            /\ localRef' = [localRef EXCEPT ![n] =
                 [i \in Items |->
                    IF i \in swung THEN dst
                    ELSE IF i \in dropped THEN 0
                    ELSE @[i]]]
+            /\ itemState' = IF resurrected # {}
+                            THEN [itemState EXCEPT ![n] =
+                                   [i \in Items |-> IF i \in resurrected THEN "Queued" ELSE @[i]]]
+                            ELSE itemState
           ELSE
-            UNCHANGED localRef
+            UNCHANGED <<localRef, itemState>>
        /\ reloc' = NoReloc
     /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
-                   itemState, itemEnqSeq, leaseGen,
+                   itemEnqSeq, leaseGen,
                    segState, segItems, readPins, snapPins, movePins,
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Abort an in-flight relocation (e.g. on failover, move cutover, or I/O
 \* cancellation), leaving localRef intact on src and releasing relocation pins
@@ -729,7 +968,7 @@ AbortRelocateSegment ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Start live partition move from the active group owner to MoveDst:
 \* snapshots live items' source segments and pins them with movePins until
@@ -745,6 +984,7 @@ StartMove ==
        IN
        /\ liveItems # {}
        /\ needed # {}
+       /\ \A i \in Items : itemState[src][i] \notin {"Hot", "HotLeased"}
        /\ moveState' = "InProgress"
        /\ moveSrc' = src
        /\ moveNeededSegs' = needed
@@ -759,7 +999,7 @@ StartMove ==
                    segState, segItems, localRef, readPins, snapPins, reloc,
                    followerColdReads, followerExactProbes,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar>>
+                   failoversSoFar, extVars>>
 
 \* Transfer one pinned source segment s from moveSrc into an independent Sealed
 \* local coldlog segment on MoveDst.
@@ -787,7 +1027,7 @@ TransferSegmentToMoveDst(s) ==
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
 
 \* Commit the durable move cutover to MoveDst: switches authoritative owner to
 \* MoveDst and unpins all source movePins so source segments can GC cleanly.
@@ -803,16 +1043,138 @@ CommitMoveDurable ==
                    followerColdReads, followerExactProbes,
                    moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted, extVars>>
+
+\* Fsync an un-flushed coldlog segment on node n, making its bytes durable
+\* across CrashAndRecover.
+FlushSegment(n, s) ==
+    /\ MaxCrashes > 0
+    /\ n \in Nodes
+    /\ s \in SegIDs
+    /\ IsLiveSeg(n, s)
+    /\ ~segFlushed[n][s]
+    /\ segFlushed' = [segFlushed EXCEPT ![n][s] = TRUE]
+    /\ segIsRelocDst' = [segIsRelocDst EXCEPT ![n][s] = FALSE]
+    /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
+                   itemState, itemEnqSeq, leaseGen,
+                   segState, segItems, localRef, readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segLiveCountWrong, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+
+\* Inject manifest liveCount drift on a live segment (manifest reports liveCount=0
+\* even though Pebble index rows still reference segment s). Models C11 fault.
+DriftSegLiveCount(n, s) ==
+    /\ (MaxCrashes > 0 \/ MaxCancels > 0 \/ BugGCTrustsWrongLiveCount \/ ~VerifyRowsBeforeSegmentDelete)
+    /\ \A m \in Nodes, t \in SegIDs : ~segLiveCountWrong[m][t]
+    /\ n \in Nodes
+    /\ s \in SegIDs
+    /\ IsLiveSeg(n, s)
+    /\ HasLiveRef(n, s)
+    /\ segLiveCountWrong' = [segLiveCountWrong EXCEPT ![n][s] = TRUE]
+    /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
+                   itemState, itemEnqSeq, leaseGen,
+                   segState, segItems, localRef, readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+
+\* Clean GC verifies live rows in Pebble before segment deletion (C11): when a
+\* segment's cached liveCount drifted to 0 while Pebble still has live rows,
+\* GC refuses deletion and repairs the manifest count.
+VerifyAndRepairSegLiveCount(n, s) ==
+    /\ VerifyRowsBeforeSegmentDelete
+    /\ ~BugGCTrustsWrongLiveCount
+    /\ n \in Nodes
+    /\ s \in SegIDs
+    /\ IsLiveSeg(n, s)
+    /\ segLiveCountWrong[n][s]
+    /\ HasLiveRef(n, s)
+    /\ segLiveCountWrong' = [segLiveCountWrong EXCEPT ![n][s] = FALSE]
+    /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
+                   itemState, itemEnqSeq, leaseGen,
+                   segState, segItems, localRef, readPins, snapPins, movePins, reloc,
+                   followerColdReads, followerExactProbes,
+                   moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted,
+                   segFlushed, segIsRelocDst, canceledOnNode,
+                   crashesSoFar, cancelsSoFar, spillsSoFar>>
+
+\* Crash and recover node n (mid-relocation, mid-move, or with an un-flushed
+\* segment). Volatile pins reset to 0, in-flight relocation/move aborts cleanly,
+\* WAL-backed un-flushed enqueue/spill segments replay durably, and any
+\* un-flushed relocation target segment loses its un-fsynced bytes.
+CrashAndRecover(n) ==
+    /\ crashesSoFar < MaxCrashes
+    /\ n \in Nodes
+    /\ \/ \E s \in SegIDs : IsLiveSeg(n, s) /\ ~segFlushed[n][s]
+       \/ (reloc.active /\ reloc.node = n)
+       \/ (moveState = "InProgress" /\ (moveSrc = n \/ n = "MoveDst"))
+       \/ \E s \in SegIDs : readPins[n][s] > 0 \/ snapPins[n][s] > 0
+    /\ LET abortMove == (moveState = "InProgress" /\ (moveSrc = n \/ n = "MoveDst"))
+           lostSegs  == { s \in SegIDs : IsLiveSeg(n, s) /\ ~segFlushed[n][s] /\ segIsRelocDst[n][s] }
+       IN
+       /\ crashesSoFar' = crashesSoFar + 1
+       /\ reloc' = IF reloc.active /\ reloc.node = n THEN NoReloc ELSE reloc
+       /\ readPins' = [m \in Nodes |->
+            IF m = n \/ (abortMove /\ m = "MoveDst")
+            THEN [s \in SegIDs |-> 0]
+            ELSE readPins[m]]
+       /\ snapPins' = [m \in Nodes |->
+            IF m = n \/ (abortMove /\ m = "MoveDst")
+            THEN [s \in SegIDs |-> 0]
+            ELSE snapPins[m]]
+       /\ segState' = [m \in Nodes |->
+            IF abortMove /\ m = "MoveDst" THEN [s \in SegIDs |-> "Free"]
+            ELSE IF m = n THEN [s \in SegIDs |-> IF s \in lostSegs THEN "Free" ELSE segState[n][s]]
+            ELSE segState[m]]
+       /\ segItems' = [m \in Nodes |->
+            IF abortMove /\ m = "MoveDst" THEN [s \in SegIDs |-> {}]
+            ELSE IF m = n THEN [s \in SegIDs |-> IF s \in lostSegs THEN {} ELSE segItems[n][s]]
+            ELSE segItems[m]]
+       /\ segFlushed' = [m \in Nodes |->
+            IF m = n \/ (abortMove /\ m = "MoveDst")
+            THEN [s \in SegIDs |-> TRUE]
+            ELSE segFlushed[m]]
+       /\ segIsRelocDst' = [m \in Nodes |->
+            IF m = n \/ (abortMove /\ m = "MoveDst")
+            THEN [s \in SegIDs |-> FALSE]
+            ELSE segIsRelocDst[m]]
+       /\ segLiveCountWrong' = [m \in Nodes |->
+            IF abortMove /\ m = "MoveDst" THEN [s \in SegIDs |-> FALSE]
+            ELSE IF m = n THEN [s \in SegIDs |-> IF s \in lostSegs THEN FALSE ELSE segLiveCountWrong[n][s]]
+            ELSE segLiveCountWrong[m]]
+       /\ IF abortMove THEN
+            /\ moveState' = "Idle"
+            /\ moveSrc' = "None"
+            /\ moveNeededSegs' = {}
+            /\ moveTransferredSegs' = {}
+            /\ moveItemSrcSeg' = [i \in Items |-> 0]
+            /\ movePins' = [m \in Nodes |-> [s \in SegIDs |-> FALSE]]
+            /\ itemState' = [itemState EXCEPT !["MoveDst"] = [i \in Items |-> "Absent"]]
+            /\ itemEnqSeq' = [itemEnqSeq EXCEPT !["MoveDst"] = [i \in Items |-> 0]]
+            /\ leaseGen' = [leaseGen EXCEPT !["MoveDst"] = [i \in Items |-> 0]]
+            /\ localRef' = [localRef EXCEPT !["MoveDst"] = [i \in Items |-> 0]]
+            /\ canceledOnNode' = [canceledOnNode EXCEPT !["MoveDst"] = {}]
+          ELSE
+            UNCHANGED <<moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
+                        movePins, itemState, itemEnqSeq, leaseGen, localRef, canceledOnNode>>
+    /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
+                   followerColdReads, followerExactProbes,
+                   requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
+                   failoversSoFar, movesStarted, cancelsSoFar, spillsSoFar>>
 
 \* Recycle an unreferenced, unpinned coldlog segment on node n.
-\* Clean protocol requires ~HasLiveRef(n, s) /\ readPins = 0 /\ snapPins = 0 /\
-\* ~movePins /\ ~RelocPins.
-\* BugRecycleBeforeMoveDurable keeps ~HasLiveRef, readPins = 0, snapPins = 0,
-\* and ~RelocPins, omitting only the movePins check so a relocated-out source
-\* segment still pinned by an active move is recycled before CommitMoveDurable.
-\* BugRecyclePinnedSegment recycles an unreferenced segment while readPins > 0
-\* or snapPins > 0.
+\* Clean protocol verifies live rows in Pebble (~HasLiveRef(n, s)) rather than
+\* trusting a potentially wrong manifest liveCount, and requires readPins = 0,
+\* snapPins = 0, ~movePins, and ~RelocPins.
 RecycleSegment(n, s) ==
     /\ n \in Nodes
     /\ s \in SegIDs
@@ -838,17 +1200,28 @@ RecycleSegment(n, s) ==
              /\ ~movePins[n][s]
              /\ ~RelocPins(n, s)
              /\ (readPins[n][s] > 0 \/ snapPins[n][s] > 0)
+           bugWrongLiveCountRecycle ==
+             /\ (~VerifyRowsBeforeSegmentDelete \/ BugGCTrustsWrongLiveCount)
+             /\ segLiveCountWrong[n][s]
+             /\ readPins[n][s] = 0
+             /\ snapPins[n][s] = 0
+             /\ ~movePins[n][s]
+             /\ ~RelocPins(n, s)
        IN
-       /\ cleanEligible \/ bugMoveRecycle \/ bugPinnedRecycle
+       /\ cleanEligible \/ bugMoveRecycle \/ bugPinnedRecycle \/ bugWrongLiveCountRecycle
        /\ segState' = [segState EXCEPT ![n][s] = "Recycled"]
        /\ segItems' = [segItems EXCEPT ![n][s] = {}]
+       /\ segFlushed' = [segFlushed EXCEPT ![n][s] = TRUE]
+       /\ segIsRelocDst' = [segIsRelocDst EXCEPT ![n][s] = FALSE]
+       /\ segLiveCountWrong' = [segLiveCountWrong EXCEPT ![n][s] = FALSE]
     /\ UNCHANGED <<owner, nextSeq, pendingRepLog,
                    itemState, itemEnqSeq, leaseGen,
                    localRef, readPins, snapPins, movePins, reloc,
                    followerColdReads, followerExactProbes,
                    moveState, moveSrc, moveNeededSegs, moveTransferredSegs, moveItemSrcSeg,
                    requeuesSoFar, relocationsSoFar, snapsSoFar, lazyResolvesSoFar,
-                   failoversSoFar, movesStarted>>
+                   failoversSoFar, movesStarted,
+                   canceledOnNode, crashesSoFar, cancelsSoFar, spillsSoFar>>
 
 \* Quiescent terminal self-loop: enabled once no move or relocation is in
 \* flight, follower replay has caught up, all pins are released, and every
@@ -864,24 +1237,35 @@ Done ==
 Next ==
     \/ \E i \in Items :
          \/ PrimaryEnqueue(i)
+         \/ PrimaryEnqueueHot(i)
          \/ PrimaryDeliverClaim(i)
          \/ PrimaryExtend(i)
          \/ PrimaryRequeue(i)
          \/ PrimaryAck(i)
          \/ PrimaryLazyResolveLeased(i)
+         \/ PrimaryCancelItem(i)
+    \/ PrimaryCancelScope
     \/ FollowerApplyEnqueue
+    \/ FollowerApplyEnqueueHot
     \/ FollowerApplyClaim
     \/ FollowerApplyExtend
     \/ FollowerApplyRequeue
     \/ FollowerApplyAck
+    \/ FollowerApplyCancelItem
+    \/ FollowerApplyCancelScope
+    \/ \E n \in GroupReplicas, i \in Items : SpillHotToCold(n, i)
     \/ FailoverPromote
     \/ \E n \in Nodes, s \in SegIDs :
          \/ SealActiveByAge(n, s)
+         \/ FlushSegment(n, s)
+         \/ DriftSegLiveCount(n, s)
+         \/ VerifyAndRepairSegLiveCount(n, s)
          \/ ReleaseReadPin(n, s)
          \/ AcquireSnapPin(n, s)
          \/ ReleaseSnapPin(n, s)
          \/ BeginRelocateSegment(n, s)
          \/ RecycleSegment(n, s)
+    \/ \E n \in Nodes : CrashAndRecover(n)
     \/ CommitRelocateSegment
     \/ AbortRelocateSegment
     \/ StartMove
@@ -961,6 +1345,11 @@ MovePreservesDurability ==
                  IN /\ s # 0
                     /\ IsLiveSeg("MoveDst", s)
                     /\ i \in segItems["MoveDst"][s])
+
+\* No item canceled on a node is ever resurrected by relocation commit.
+NoCanceledItemResurrected ==
+    \A n \in Nodes, i \in Items :
+        i \in canceledOnNode[n] => itemState[n][i] = "Canceled"
 
 -----------------------------------------------------------------------------
 (* Liveness Properties *)

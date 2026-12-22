@@ -3165,6 +3165,8 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 	shards := make(map[uint32]ShardReport, len(replicas))
 	for _, ms := range replicas {
 		sr := ms.replica.BuildReport()
+		hasData := ms.replica.HasLocalData()
+		sr.HasLocalData = &hasData
 		if byteCap > 0 || timeCap > 0 {
 			if st := n.assessFencedShard(ms, tblSnap, reqStartMono, byteCap, timeCap); st.triggered {
 				sr.Stuck = true
@@ -3349,6 +3351,9 @@ func (n *Node) SendReport(ctx context.Context) (ReportReply, error) {
 				grantedTerm = gt
 				shardTTL = reply.LeaseTTL
 			}
+		}
+		if grantedTerm > 0 {
+			r.OnEmptyPeerReport(grantedTerm, reqStartMono, reply.EmptyPeerShards[r.ShardID()])
 		}
 		r.OnReportAckTagged(grantedTerm, tblEpoch, reqStartMono, shardTTL, effectiveLeaderNowMS)
 	}

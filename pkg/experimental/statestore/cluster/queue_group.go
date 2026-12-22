@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -182,11 +183,6 @@ type stagedItemKeyEntry struct {
 	mustWaitApply bool
 }
 
-type claimReplayEpochEntry struct {
-	epoch partition.OwnershipEpoch
-	gen   uint64
-}
-
 type queueGroupPartition struct {
 	partID       partition.PartitionID
 	group        *QueueGroup
@@ -260,12 +256,14 @@ type queueGroupPartition struct {
 	ckptFileMu         sync.Mutex
 	lastWrittenCkptLSN uint64
 	lastWrittenCkptSeq partition.PartitionSeq
+	// ckptMetaExists is true when qgroup_ckpt.bin is in partFS.  its LSN can
+	// still be zero.  buildPartitionEngines sets it again from the directory.
+	ckptMetaExists bool
 
-	// Per-partition ClaimWork replay cache and epoch fence (standalone leaf locks;
+	// Per-partition ClaimWork replay cache (standalone leaf locks;
 	// never held across QueueGroup, queuev2, or ReadyHub locks).
-	claimReplay      *queueengine.ClaimWorkReplayCache
-	claimReplayMu    sync.RWMutex
-	claimReplayEpoch map[queueengine.ClaimWorkNonceKey]claimReplayEpochEntry
+	claimReplay   *queueengine.ClaimWorkReplayCache
+	claimReplayMu sync.RWMutex
 
 	// partWakeMu guards partWakeCh, closed and replaced whenever this partition
 	// becomes ready, frozen, reclaimed, activated, or deactivated. Leaf lock.
@@ -932,6 +930,10 @@ type QueueGroup struct {
 	readyNotifyGen    atomic.Uint64
 	syncReadyHubCalls atomic.Uint64
 
+	// pendingCutCheckpointThreshold overrides the default 64,000 PendingCutSize
+	// early-checkpoint threshold in tests when > 0.
+	pendingCutCheckpointThreshold int
+
 	unflushedControlLSN atomic.Uint64
 
 	rt         *shard.Runtime
@@ -1573,6 +1575,9 @@ func (g *QueueGroup) HasMaintenanceWork() bool {
 		if p.coldStore != nil && (p.coldStore.NeedsSSTFlush() || p.coldStore.Stats().PendingDeltaEntries > 0) {
 			return true
 		}
+		if p.qv2 != nil && p.qv2.PendingCutSize() >= g.pendingCutThreshold() {
+			return true
+		}
 		for _, seg := range p.coldLog.ListSegments() {
 			if !seg.Sealed {
 				if seg.RecordCount > 0 {
@@ -1709,6 +1714,7 @@ type QueueGroupV2PartitionCounters struct {
 	FollowerColdPayloadReads uint64
 	FollowerExactIndexProbes uint64
 	ColdSegmentMissingTotal  uint64
+	ColdCountMismatchesTotal uint64
 }
 
 // SetRotateProbeTrigger installs an async callback invoked when ReadyHub is
@@ -1744,7 +1750,7 @@ func (g *QueueGroup) observeColdErr(err error) error {
 	if err == nil || g == nil {
 		return err
 	}
-	if errors.Is(err, coldlog.ErrNoSpace) || isRecoverableSpacePressureErr(err) {
+	if isRecoverableSpacePressureErr(err) {
 		return err
 	}
 	if errors.Is(err, coldlog.ErrColdHalted) {
@@ -1895,6 +1901,7 @@ func (g *QueueGroup) V2PartitionCountersSnapshot() map[partition.PartitionID]Que
 			cs := p.coldStore.Stats()
 			c.SSTIngestsTotal = cs.SSTIngests
 			c.SSTWriteStallsTotal = cs.WriteStalls
+			c.ColdCountMismatchesTotal = cs.GCCountMismatches
 		}
 		if p.qv2 != nil {
 			c.FollowerColdPayloadReads = p.qv2.FollowerColdPayloadReads()
@@ -1904,6 +1911,34 @@ func (g *QueueGroup) V2PartitionCountersSnapshot() map[partition.PartitionID]Que
 		out[p.partID] = c
 	}
 	return out
+}
+
+const defaultPendingCutCheckpointThreshold = 64_000
+
+func (g *QueueGroup) pendingCutThreshold() int {
+	if g != nil && g.pendingCutCheckpointThreshold > 0 {
+		return g.pendingCutCheckpointThreshold
+	}
+	return defaultPendingCutCheckpointThreshold
+}
+
+func (g *QueueGroup) hasPendingCutThreshold() bool {
+	thresh := g.pendingCutThreshold()
+	for _, p := range g.sortedPartitionsSnapshot() {
+		if p.retired.Load() || p.qv2 == nil {
+			continue
+		}
+		p.mu.RLock()
+		skip := p.reclaimed || p.frozen || p.freezeFencing
+		p.mu.RUnlock()
+		if skip {
+			continue
+		}
+		if p.qv2.PendingCutSize() >= thresh {
+			return true
+		}
+	}
+	return false
 }
 
 // RunColdGC runs one online coldlog garbage-collection and compaction tick
@@ -1928,6 +1963,15 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 		g.observeColdErr(e)
 		if firstErr == nil {
 			firstErr = e
+		}
+	}
+	// Trigger an early checkpoint before GC when any active partition's
+	// Single-Cut overlay reaches the threshold (default 64,000 entries, ~3-6 MiB)
+	// so sustained cold drains keep overlay memory bounded and unblock segment
+	// recycling in the same maintenance tick.
+	if g.hasPendingCutThreshold() {
+		if _, cerr := g.Checkpoint(ctx); cerr != nil {
+			recordErr(cerr)
 		}
 	}
 	err := g.rt.WithEngine(func(shard.Engine) error {
@@ -2458,6 +2502,15 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 		hasCkpt       bool
 	}
 	recs := make([]ckptRecord, 0, len(parts))
+	// the WAL floor moves to the group LSN.  a partition whose checkpoint
+	// contains all of its records must save that LSN too, else recovery finds a
+	// gap in the WAL and deletes the state of the group.
+	coveredLSN := func(ckptLSN uint64, ckptSeq, appliedSeq partition.PartitionSeq) uint64 {
+		if ckptSeq >= appliedSeq {
+			return max(ckptLSN, lsn)
+		}
+		return ckptLSN
+	}
 	for _, p := range parts {
 		if p.retired.Load() {
 			continue
@@ -2490,7 +2543,7 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 				}
 				recs = append(recs, ckptRecord{
 					p:             p,
-					ckptLSN:       ckptLSN,
+					ckptLSN:       coveredLSN(ckptLSN, ckptSeq, partAppliedSeq),
 					ckptSeq:       ckptSeq,
 					coldLogDigest: clDigest,
 					hasCkpt:       true,
@@ -2512,7 +2565,7 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 					}
 					recs = append(recs, ckptRecord{
 						p:             p,
-						ckptLSN:       ckptLSN,
+						ckptLSN:       coveredLSN(ckptLSN, ckptSeq, partAppliedSeq),
 						ckptSeq:       ckptSeq,
 						coldLogDigest: clDigest,
 						hasCkpt:       true,
@@ -2532,7 +2585,7 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 		}
 		recs = append(recs, ckptRecord{
 			p:             p,
-			ckptLSN:       ckptLSN,
+			ckptLSN:       coveredLSN(ckptLSN, ckptSeq, partAppliedSeq),
 			ckptSeq:       ckptSeq,
 			coldLogDigest: clDigest,
 			hasCkpt:       true,
@@ -2579,6 +2632,12 @@ func (g *QueueGroup) checkpointAllPartitions(ctx context.Context) (uint64, error
 	covered := min(lsn, flushedLSN)
 	if floor := g.WALReclaimFloor(); floor > 0 && floor-1 < covered {
 		covered = floor - 1
+	}
+	// a partition that cannot save its last record now also needs its
+	// qgroup_ckpt.bin at covered.  else recovery finds a gap in the WAL and deletes
+	// the state of the group.
+	if err := raiseCkptMeta(g.sortedPartitionsSnapshot(), covered); err != nil {
+		return 0, err
 	}
 	return covered, nil
 }
@@ -2867,6 +2926,13 @@ func (g *QueueGroup) SyncPartitionsFromTable(tbl *Table) error {
 
 		existing := g.partition(row.PartitionID)
 		if existing == nil {
+			if row.OwnershipEpoch > 1 && g.Role() != queuev2.RolePrimary {
+				// each epoch after the first has control records in the group
+				// WAL.  an empty partition at the table epoch makes this
+				// follower skip those records as stale, and it then joins the
+				// in-sync set without the imported jobs.
+				continue
+			}
 			var cpEp partition.OwnershipEpoch
 			if row.OwnerActivated {
 				cpEp = row.OwnershipEpoch
@@ -3074,6 +3140,7 @@ func (g *QueueGroup) buildPartitionEngines(
 	csCfg := coldstore.Config{
 		// maintenance flushes each replica outside the queue commit lock.
 		// the hard entry limit still forces a flush if maintenance falls behind.
+		SingleCut:             true,
 		DeferAutoSSTFlush:     true,
 		ColdLog:               cl,
 		Index:                 coldIdx,
@@ -3139,7 +3206,7 @@ func (g *QueueGroup) buildPartitionEngines(
 	}
 
 	sweepOrphanQGroupCkptTmps(partFS)
-	ckptLSN, ckptPartSeq, ckptColdDigest, _, _ := readQGroupCkptMeta(partFS)
+	ckptLSN, ckptPartSeq, ckptColdDigest, hasCkptMeta, _ := readQGroupCkptMeta(partFS)
 	if qv2.CheckpointSeq() > ckptPartSeq {
 		ckptPartSeq = qv2.CheckpointSeq()
 	}
@@ -3154,6 +3221,7 @@ func (g *QueueGroup) buildPartitionEngines(
 	part.ckptFileMu.Lock()
 	part.lastWrittenCkptLSN = ckptLSN
 	part.lastWrittenCkptSeq = ckptPartSeq
+	part.ckptMetaExists = hasCkptMeta
 	part.ckptFileMu.Unlock()
 	if ckptColdDigest != 0 && part.coldLogDigest == 0 {
 		part.coldLogDigest = ckptColdDigest
@@ -3485,6 +3553,24 @@ func (g *QueueGroup) reopenAllPartitionsFromDB(
 		nextParts[ent.PartitionID] = part
 	}
 
+	// recovery sets the WAL floor from wal.ckpt.  without an entry there it uses
+	// effectiveGroupLSN+1.  a checkpoint of another shard can save that floor, so
+	// each qgroup_ckpt.bin must reach it first.  pebble must be on disk too, because
+	// a remount in the same process can read writes that are not flushed.
+	floorLSN := effectiveGroupLSN
+	if r := g.wal.Checkpoint(g.groupID); r > 0 {
+		floorLSN = min(floorLSN, r-1)
+	} else if g.pebbleDB != nil {
+		if err := g.pebbleDB.FlushContext(ctx); err != nil {
+			cleanupNext()
+			return 0, err
+		}
+	}
+	if err := raiseCkptMeta(slices.Collect(maps.Values(nextParts)), floorLSN); err != nil {
+		cleanupNext()
+		return 0, err
+	}
+
 	g.mu.Lock()
 	g.partitions = nextParts
 	g.mu.Unlock()
@@ -3533,13 +3619,18 @@ func (g *QueueGroup) closeAllMigrationSessions() {
 	g.partSnapInstalls = nil
 	g.partSnapCompleted = nil
 	g.partStagingGen = nil
+	idle := make([]*qPartSnapInstallBuffer, 0, len(installs))
+	for _, b := range installs {
+		// the installer of a buffer in use still writes to it and aborts it.
+		if !b.inUse {
+			idle = append(idle, b)
+		}
+	}
 	g.partMigMu.Unlock()
 	for _, s := range reads {
 		s.closeLocked()
 	}
-	for _, b := range installs {
-		b.abort()
-	}
+	abortQPartSnapInstallBuffers(idle)
 }
 
 func (g *QueueGroup) hideAndResetGroupInDB(ctx context.Context) error {
@@ -3772,6 +3863,20 @@ func (g *QueueGroup) stageWithApplyHook(
 		g.rt.WakeApplier()
 	}
 	return st, err
+}
+
+// bypassDiskFull reports whether env can be staged while the disk-full latch is
+// set.  the WAL pending cap still applies, because the bypass skips that check
+// too.  env is decoded only while the latch is set.
+func (g *QueueGroup) bypassDiskFull(env partition.MutationEnvelope) bool {
+	wc := g.walCoord
+	if wc == nil || !wc.DiskFull() || wc.DiskNearlyExhausted() {
+		return false
+	}
+	if limit := wc.MaxWALPendingBytes(); limit > 0 && wc.WALPendingBytes() >= limit {
+		return false
+	}
+	return queuev2.IsDrainEnvelope(env)
 }
 
 func (g *QueueGroup) enqueueApplyEntry(ent queueGroupApplyEntry) {
@@ -4009,6 +4114,7 @@ func (g *QueueGroup) stagePrimaryQueueEnvelope(
 	if err != nil {
 		return preAbort(err)
 	}
+	bypassAdmission := g.bypassDiskFull(env)
 
 	var (
 		st                 shard.Staged
@@ -4031,7 +4137,7 @@ func (g *QueueGroup) stagePrimaryQueueEnvelope(
 
 		walStageStart := time.Now()
 		var stageErr error
-		st, stageErr = g.stageWithApplyHook(raw, false, func(id shard.RecordID, _ uint64) error {
+		st, stageErr = g.stageWithApplyHook(raw, bypassAdmission, func(id shard.RecordID, _ uint64) error {
 			envCopy = env
 			envCopy.GroupLSN = partition.GroupLSN(id.LSN)
 			truncGen = part.beginStagedRecord()
@@ -4617,6 +4723,7 @@ func (g *QueueGroup) ClaimBatch(ctx context.Context, partID partition.PartitionI
 	}
 	defer part.endWrite()
 
+	boundClaimResponse(&req)
 	ctx = coldlog.WithRangeReadCounter(ctx, &g.claimReads)
 	if !req.Provisional {
 		if g.deferEngineApply {
@@ -7006,10 +7113,11 @@ func (p *queueGroupPartition) writeCkptMeta(
 		return false, nil
 	}
 	if onlyIfMissing {
-		if p.lastWrittenCkptLSN > 0 {
+		if p.lastWrittenCkptLSN > 0 || p.ckptMetaExists {
 			return false, nil
 		}
 		if _, _, _, hasMeta, _ := readQGroupCkptMeta(p.partFS); hasMeta {
+			p.ckptMetaExists = true
 			return false, nil
 		}
 	}
@@ -7024,6 +7132,7 @@ func (p *queueGroupPartition) writeCkptMeta(
 	if err := writeQGroupCkptMeta(p.partFS, ckptGroupLSN, ckptPartSeq, coldLogDigest); err != nil {
 		return false, err
 	}
+	p.ckptMetaExists = true
 	if force || ckptGroupLSN > p.lastWrittenCkptLSN {
 		p.lastWrittenCkptLSN = ckptGroupLSN
 		p.lastWrittenCkptSeq = ckptPartSeq
@@ -7031,6 +7140,26 @@ func (p *queueGroupPartition) writeCkptMeta(
 		p.lastWrittenCkptSeq = ckptPartSeq
 	}
 	return true, nil
+}
+
+// raiseCkptMeta writes lsn to each qgroup_ckpt.bin that contains a lower LSN.  the
+// caller makes sure that each record through lsn is in a checkpoint and in pebble.
+func raiseCkptMeta(parts []*queueGroupPartition, lsn uint64) error {
+	for _, p := range parts {
+		p.ckptFileMu.Lock()
+		behind := p.lastWrittenCkptLSN < lsn
+		p.ckptFileMu.Unlock()
+		if !behind || p.retired.Load() {
+			continue
+		}
+		p.mu.RLock()
+		clDigest := p.coldLogDigest
+		p.mu.RUnlock()
+		if _, err := p.writeCkptMeta(lsn, p.durableCheckpointSeq(), clDigest, false, false); err != nil && !p.retired.Load() {
+			return err
+		}
+	}
+	return nil
 }
 
 func writeQGroupCkptMeta(fs sys.FileStore, ckptGroupLSN uint64, ckptPartSeq partition.PartitionSeq, coldLogDigest uint64) error {

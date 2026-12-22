@@ -518,7 +518,15 @@ SendReport(n) ==
            fencedTransfer == isAuthPrimary /\ plannedTransfer[n] /\ nodeTerm[n] = term
            effectivePrimary == isAuthPrimary /\ ~fencedTransfer /\ ~recovering[n]
            startsPromotion == effectivePrimary /\ (nodeTerm[n] < term \/ nodePrimary[n] # n)
-           canReopen == effectivePrimary /\ ~startsPromotion /\ ~promoting[n] /\ ~plannedTransfer[n] /\ minCommittedTerm = term
+           canReopen ==
+               /\ effectivePrimary
+               /\ ~startsPromotion
+               /\ ~promoting[n]
+               /\ ~plannedTransfer[n]
+               /\ minCommittedTerm = term
+               /\ Fix("OpenBeforeInherited") =>
+                      /\ HasTermBarrier(durableLog[n], nodeTerm[n])
+                      /\ commitLSN[n] >= BarrierIdx(durableLog[n], nodeTerm[n])
            curTerm == LastTerm(durableLog[n])
            curLSN  == LastLSN(durableLog[n])
            reportChanged == reportedTerm[n] # curTerm \/ reportedLSN[n] # curLSN \/ reportedBoot[n] # localBoot[n]
@@ -1106,14 +1114,18 @@ ConfirmTermBarrier(p) ==
                    recovering, recoverAnchor, partitioned, reportVars, needsCatchup>>
 
 \* the promotion task ends (Replica.handlePromoteComplete).  the table confirmed
-\* the barrier of the term of p and no later barrier.  p opens only with a
-\* valid lease.
+\* the barrier of the term of p and no later barrier.  p must have committed
+\* its own WAL tip (covering all inherited records and the term barrier) even
+\* when minCommittedTerm already equals nodeTerm[p] (e.g. same-term promotion
+\* retry after PromotionFailed or restore after AbortTransfer).  p opens only
+\* with a valid lease.
 CompletePromotion(p) ==
     /\ promoting[p]
     /\ nodePrimary[p] = p
     /\ ~recovering[p]
     /\ minCommittedTerm = nodeTerm[p]
     /\ HasTermBarrier(durableLog[p], nodeTerm[p])
+    /\ Fix("OpenBeforeInherited") => replCommit[p] >= Len(durableLog[p])
     /\ promoting' = [promoting EXCEPT ![p] = FALSE]
     /\ serving' = [serving EXCEPT ![p] = now < localLeaseExpiry[p]]
     /\ commitLSN' = [commitLSN EXCEPT ![p] = Max2(@, replCommit[p])]
@@ -1675,6 +1687,14 @@ NoTruncateBelowCommit ==
 TransferCmdProposerFenced ==
     \A m \in transferCmds :
         TransferCmdApplies(m) => nodePrimary[m.from] # m.from
+
+\* a serving primary has committed and applied its log at least through the
+\* barrier of its own term (covering every record inherited from prior terms).
+OpenCoversInherited ==
+    \A n \in Nodes :
+        serving[n] =>
+            /\ HasTermBarrier(durableLog[n], nodeTerm[n])
+            /\ commitLSN[n] >= BarrierIdx(durableLog[n], nodeTerm[n])
 
 TableStructuralInvariants ==
     /\ epoch >= 1

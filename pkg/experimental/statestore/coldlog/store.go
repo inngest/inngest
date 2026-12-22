@@ -19,10 +19,10 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
-// ErrNoSpace is returned when a write, flush, sync, or segment creation fails
-// due to insufficient disk space. Unlike fatal I/O or corruption errors,
-// ErrNoSpace does not latch ErrColdHalted, allowing reads and segment recycling
-// to reclaim space before retrying writes.
+// ErrNoSpace is returned when a segment write or file creation finds no disk
+// space.  it does not latch ErrColdHalted, so reads and segment recycling can
+// free space before the caller retries.  a failed fsync always latches
+// ErrColdHalted.
 var ErrNoSpace = errors.New("coldlog: no space left on device")
 
 func isNoSpaceErr(err error) bool {
@@ -105,6 +105,9 @@ type unsyncedSpan struct {
 }
 
 type segmentEntry struct {
+	// syncMu permits one fsync of the file at a time.  see fsyncOrHalt.
+	syncMu sync.Mutex
+
 	segID          uint64
 	name           string
 	partitionID    uint32
@@ -213,6 +216,9 @@ type Store struct {
 	needsInstallWipe bool
 	haltedErr        error
 	scrub            scrubCursor
+
+	// dirSyncMu permits one fsync of the directory at a time.  see fsyncOrHalt.
+	dirSyncMu sync.Mutex
 
 	deleteWG sync.WaitGroup
 	ioWG     sync.WaitGroup
@@ -328,14 +334,12 @@ func (s *Store) recover() error {
 	}
 	var segFiles []segFile
 	var maxSegID uint64
-	dirtyDir := false
 
 	for _, name := range names {
 		if isTempFileName(name) {
 			if rmErr := s.fs.Remove(name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				return fmt.Errorf("coldlog: remove orphan temp %s: %w", name, rmErr)
 			}
-			dirtyDir = true
 			continue
 		}
 		if id, ok := parseSegmentFileName(name); ok {
@@ -384,25 +388,36 @@ func (s *Store) recover() error {
 	}
 
 	unsealedByKind := make(map[StreamKind][]*recoveredSegment)
+	lastSealed := make(map[StreamKind]*segmentEntry)
 	for i := range results {
 		res := &results[i]
 		if res.remove {
 			if rmErr := s.fs.Remove(segFiles[i].name); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				return fmt.Errorf("coldlog: remove empty segment %s: %w", segFiles[i].name, rmErr)
 			}
-			dirtyDir = true
 			continue
 		}
 		s.segments[res.entry.segID] = res.entry
+		if last := lastSealed[res.entry.streamKind]; res.entry.sealed && (last == nil || last.segID < res.entry.segID) {
+			lastSealed[res.entry.streamKind] = res.entry
+		}
 		if res.active != nil {
 			unsealedByKind[res.active.streamKind] = append(unsealedByKind[res.active.streamKind], res)
 		}
 	}
 
-	if dirtyDir {
-		if err := s.ioPool.SyncDir(s.fs); err != nil {
-			return fmt.Errorf("coldlog: sync dir after recovery cleanup: %w", err)
+	// a stream creates its next segment only after the footer of the last one is on
+	// disk.  only the last footer of each stream can be in the page cache only.
+	for _, seg := range lastSealed {
+		if err := s.saveFooter(seg); err != nil {
+			return fmt.Errorf("coldlog: save footer of %s: %w", seg.name, err)
 		}
+	}
+
+	// a file name can be visible here but not on disk, because the last process
+	// stopped before its directory fsync or that fsync failed.
+	if err := s.ioPool.SyncDir(s.fs); err != nil {
+		return fmt.Errorf("coldlog: sync dir after recovery: %w", err)
 	}
 
 	// Keep at most one active unsealed segment per StreamKind; seal any older ones.
@@ -428,6 +443,30 @@ func (s *Store) recover() error {
 	}
 	s.nextSegID = nextID
 	return nil
+}
+
+// saveFooter writes the footer page again and fsyncs it.  an fsync alone skips a
+// page that a failed fsync marked clean.  the records of a sealed segment are
+// already on disk, because Seal fsyncs them before it writes the footer.
+func (s *Store) saveFooter(seg *segmentEntry) error {
+	f, err := s.fs.Open(seg.name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	page := encodeFooterPage(segmentFooter{
+		Version:        FormatVersion,
+		SegmentID:      seg.segID,
+		RecordCount:    seg.recordCount,
+		ValidEndOff:    seg.validEndOff,
+		MinWALSeq:      seg.minWALSeq,
+		MaxWALSeq:      seg.maxWALSeq,
+		FullFileCRC32C: seg.fullFileCRC32C,
+	})
+	if err := s.pwriteAligned(f, page[:], int64(seg.fileSize)-FooterSize); err != nil {
+		return err
+	}
+	return s.ioPool.Fdatasync(f)
 }
 
 func (s *Store) recoverOneSegment(segID uint64, name string) (recoveredSegment, error) {
@@ -718,46 +757,32 @@ func (s *Store) recoverUnsealedSegment(f sys.File, segID uint64, name string, fi
 		return recoveredSegment{remove: true}, nil
 	}
 
-	validEndOff := pos
-	alignedEnd := alignUpU64(validEndOff, PageSize)
-	sectorBase := alignDownU64(validEndOff, PageSize)
-	tailLen := int(validEndOff - sectorBase)
+	// pad a partial tail page with PadMagic, or with zeros when fewer than 4
+	// bytes remain.  the next Append then starts on a fresh page and never
+	// changes a page that is already on disk.
+	validEndOff := alignUpU64(pos, PageSize)
+	data = data[:validEndOff]
+	tail := data[pos:]
+	clear(tail)
+	if len(tail) >= 4 {
+		binary.LittleEndian.PutUint32(tail, PadMagic)
+	}
 
-	runningCRC := crc32.Checksum(live[:sectorBase], crc32cTable)
-	if tailLen > 0 {
-		// Page-pad any partial recovered tail page with PadMagic (or zero-pad
-		// when fewer than 4 bytes remain) and advance validEndOff to alignedEnd
-		// so subsequent Appends always start on a fresh page without RMWing a
-		// previously fsynced sector.
-		var page [PageSize]byte
-		copy(page[:tailLen], live[sectorBase:validEndOff])
-		padBytes := PageSize - tailLen
-		if padBytes >= 4 {
-			binary.LittleEndian.PutUint32(page[tailLen:tailLen+4], PadMagic)
-		}
-		if err := s.pwriteAligned(f, page[:], int64(sectorBase)); err != nil {
+	// after a failed fsync the kernel marks the pages clean, so reads return
+	// records that are not on disk and the next fsync skips them.  write every
+	// page back to make it dirty again.  without this, a power loss leaves a hole
+	// and the next Open drops every record after it.  the bytes do not change, so
+	// a power loss during the write cannot damage a record that is on disk.
+	if err := s.pwriteAligned(f, data, 0); err != nil {
+		return recoveredSegment{}, err
+	}
+	if uint64(fileSize) != validEndOff {
+		if err := s.ioPool.Truncate(f, int64(validEndOff)); err != nil {
 			return recoveredSegment{}, err
 		}
-		if uint64(fileSize) != alignedEnd {
-			if err := s.ioPool.Truncate(f, int64(alignedEnd)); err != nil {
-				return recoveredSegment{}, err
-			}
-		}
-		if err := s.ioPool.Fdatasync(f); err != nil {
-			return recoveredSegment{}, err
-		}
-		runningCRC = crc32.Update(runningCRC, crc32cTable, page[:])
-		validEndOff = alignedEnd
-		sectorBase = alignedEnd
-	} else {
-		if uint64(fileSize) != alignedEnd {
-			if err := s.ioPool.Truncate(f, int64(alignedEnd)); err != nil {
-				return recoveredSegment{}, err
-			}
-		}
-		if err := s.ioPool.Fdatasync(f); err != nil {
-			return recoveredSegment{}, err
-		}
+	}
+	if err := s.ioPool.Fdatasync(f); err != nil {
+		return recoveredSegment{}, err
 	}
 
 	entry := &segmentEntry{
@@ -773,7 +798,7 @@ func (s *Store) recoverUnsealedSegment(f sys.File, segID uint64, name string, fi
 		flushedOff:  validEndOff,
 		syncedOff:   validEndOff,
 		dirSynced:   false,
-		fileSize:    alignedEnd,
+		fileSize:    validEndOff,
 		minWALSeq:   minWALSeq,
 		maxWALSeq:   maxWALSeq,
 		sealed:      false,
@@ -786,14 +811,14 @@ func (s *Store) recoverUnsealedSegment(f sys.File, segID uint64, name string, fi
 		createdMS:   hdr.CreatedMS,
 		epoch:       hdr.Epoch,
 		openedAt:    s.clock.MonoNow(),
-		bufBaseOff:  sectorBase,
+		bufBaseOff:  validEndOff,
 		buf:         nil,
 		writeOff:    validEndOff,
 		flushedOff:  validEndOff,
 		recordCount: recordCount,
 		minWALSeq:   minWALSeq,
 		maxWALSeq:   maxWALSeq,
-		runningCRC:  runningCRC,
+		runningCRC:  crc32.Checksum(data, crc32cTable),
 	}
 	return recoveredSegment{entry: entry, active: act}, nil
 }
@@ -833,6 +858,12 @@ func (s *Store) HaltedErr() error {
 	return s.haltedErr
 }
 
+// Halt stops the store as a fatal storage error does.  no segment is unlinked
+// after this, and only a reopen clears it.
+func (s *Store) Halt(err error) error {
+	return s.latchHalt(err)
+}
+
 func (s *Store) latchHalt(err error) error {
 	if err == nil {
 		return nil
@@ -845,9 +876,28 @@ func (s *Store) latchHalt(err error) error {
 	return s.haltedErr
 }
 
+// fsyncOrHalt runs fsync with mu locked and latches its error before it unlocks
+// mu.  the kernel reports a failed fsync to one caller only.  the next caller
+// for the same file must find the store halted, because its own fsync returns
+// success for records that are not on disk.
+func (s *Store) fsyncOrHalt(mu *sync.Mutex, fsync func() error) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if err := s.HaltedErr(); err != nil {
+		return err
+	}
+	return s.latchHalt(fsync())
+}
+
+func (s *Store) syncDirOrHalt() error {
+	return s.fsyncOrHalt(&s.dirSyncMu, func() error { return s.ioPool.SyncDir(s.fs) })
+}
+
 // classifyWriteErr returns a wrapped ErrNoSpace without halting the store on
 // recoverable disk-full errors, preserves ErrClosed, and latches ErrColdHalted
-// on all other fatal storage errors.
+// on all other fatal storage errors.  do not use it for an fsync error.  the
+// kernel can drop dirty pages when fsync fails, and the next fsync then returns
+// success for records that are not on disk.
 func (s *Store) classifyWriteErr(err error) error {
 	if err == nil {
 		return nil
@@ -1049,9 +1099,6 @@ func (s *Store) createActiveWriteLocked(kind StreamKind) (*activeSegment, error)
 	// concurrent SyncDir from another stream cannot expose an uninitialized
 	// zero header with trailing data pages after a reordered/torn crash.
 	if err := s.ioPool.Fdatasync(fd.file); err != nil {
-		if isNoSpaceErr(err) {
-			return nil, cleanupOnNoSpace(err)
-		}
 		return nil, s.latchHalt(err)
 	}
 	releaseFD()
@@ -1309,24 +1356,26 @@ func (s *Store) syncActiveStreams(kind StreamKind, all bool) error {
 				return s.classifyWriteErr(err)
 			}
 			defer s.fdCache.release(fd)
-			if err := s.ioPool.Fdatasync(fd.file); err != nil {
-				return s.classifyWriteErr(err)
-			}
-			return nil
+			return s.fsyncOrHalt(&t.seg.syncMu, func() error { return s.ioPool.Fdatasync(fd.file) })
 		}()
 		if syncErr != nil {
 			return syncErr
 		}
 	}
 	if needDirSync {
-		if err := s.ioPool.SyncDir(s.fs); err != nil {
-			return s.classifyWriteErr(err)
+		if err := s.syncDirOrHalt(); err != nil {
+			return err
 		}
 	}
 
 	// Phase 3 (under metaMu): monotonically advance durable watermarks and retire
 	// only the unsynced WAL spans covered by syncedOff.
 	s.metaMu.Lock()
+	if s.haltedErr != nil {
+		err := s.haltedErr
+		s.metaMu.Unlock()
+		return err
+	}
 	for _, t := range targets {
 		if s.installGen != t.installGen || t.seg.deleted {
 			continue
@@ -1375,19 +1424,23 @@ func (s *Store) sealActiveWriteLocked(as *activeSegment) (SegmentInfo, error) {
 	// In-place footer sealing relies on the 64-byte footer payload fitting
 	// within a single 512-byte atomic disk sector so torn 4 KiB writes leave
 	// either a complete footer or an all-zero sector.
-	if err := s.ioPool.Fdatasync(fd.file); err != nil {
-		return SegmentInfo{}, s.classifyWriteErr(err)
+	s.metaMu.Lock()
+	seg := s.segments[as.segID]
+	s.metaMu.Unlock()
+	if seg == nil {
+		return SegmentInfo{}, fmt.Errorf("%w: segment %d", ErrSegmentNotFound, as.segID)
+	}
+	syncFile := func() error { return s.ioPool.Fdatasync(fd.file) }
+	if err := s.fsyncOrHalt(&seg.syncMu, syncFile); err != nil {
+		return SegmentInfo{}, err
 	}
 
 	s.metaMu.Lock()
-	needDirSync := true
-	if seg, ok := s.segments[as.segID]; ok && seg.dirSynced {
-		needDirSync = false
-	}
+	needDirSync := !seg.dirSynced
 	s.metaMu.Unlock()
 	if needDirSync {
-		if err := s.ioPool.SyncDir(s.fs); err != nil {
-			return SegmentInfo{}, s.classifyWriteErr(err)
+		if err := s.syncDirOrHalt(); err != nil {
+			return SegmentInfo{}, err
 		}
 		s.metaMu.Lock()
 		if seg, ok := s.segments[as.segID]; ok {
@@ -1430,14 +1483,8 @@ func (s *Store) sealActiveWriteLocked(as *activeSegment) (SegmentInfo, error) {
 		}
 		return SegmentInfo{}, s.latchHalt(err)
 	}
-	if err := s.ioPool.Fdatasync(fd.file); err != nil {
-		if isNoSpaceErr(err) {
-			if trErr := s.ioPool.Truncate(fd.file, int64(footerOff)); trErr != nil {
-				return SegmentInfo{}, s.latchHalt(trErr)
-			}
-			return SegmentInfo{}, wrapNoSpace(err)
-		}
-		return SegmentInfo{}, s.latchHalt(err)
+	if err := s.fsyncOrHalt(&seg.syncMu, syncFile); err != nil {
+		return SegmentInfo{}, err
 	}
 
 	finalSize := footerOff + FooterSize

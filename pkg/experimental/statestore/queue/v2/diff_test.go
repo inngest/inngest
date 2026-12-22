@@ -261,6 +261,10 @@ func runDifferentialSeed(t *testing.T, seed int64, steps int) {
 				}
 			}
 			_, errL := legacy.Enqueue(ctx, req)
+			if errors.Is(errL, queue.ErrCanceled) {
+				// a legacy cancel also blocks later jobs.  a v2 cancel does not.
+				continue
+			}
 			_, errV := v2.Enqueue(ctx, req)
 			assertSameErrorClass(t, seed, step, "Enqueue", errL, errV)
 			if errL == nil {
@@ -425,17 +429,6 @@ func runDifferentialSeed(t *testing.T, seed int64, steps int) {
 				if replace {
 					newPayload = []byte(fmt.Sprintf("requeued-%d-%d", seed, step))
 				}
-				var newPtr *queue.PointerKey
-				// Cross-pointer move between normal pointers ptrs[0] <-> ptrs[1].
-				if !isSeqPtr(l.ptr) && rng.Intn(3) == 0 {
-					var target queue.PointerKey
-					if l.ptr == ptrs[0] {
-						target = ptrs[1]
-					} else {
-						target = ptrs[0]
-					}
-					newPtr = &target
-				}
 				var newAttempt *uint32
 				if rng.Intn(2) == 0 {
 					v := uint32(1 + rng.Intn(5))
@@ -449,26 +442,17 @@ func runDifferentialSeed(t *testing.T, seed int64, steps int) {
 
 				errL := legacy.Requeue(ctx, queue.RequeueReq{
 					ItemIDHash: l.itemKey, LeaseToken: l.legacyTok, NewAtMS: newAt,
-					NewPointer: newPtr,
 					Payload:    newPayload, ReplacePayload: replace,
 					Flags: newFlags, Attempt: newAttempt,
 					ClientID: "w",
 				})
 				errV := v2.Requeue(ctx, queuev2.RequeueReq{
 					ItemKey: l.itemKey, Token: l.v2Tok, NewAtMS: newAt,
-					NewPointer: newPtr,
 					Payload:    newPayload, ReplacePayload: replace,
 					Flags: newFlags, Attempt: newAttempt,
 					ClientID: "w",
 				})
 				assertSameErrorClass(t, seed, step, "Requeue", errL, errV)
-				if errL == nil && newPtr != nil {
-					for i := range knownItems {
-						if knownItems[i].key == l.itemKey {
-							knownItems[i].ptr = *newPtr
-						}
-					}
-				}
 			}
 
 		case op < 78 && len(activeLease) > 0: // AckLease or CommitLease (random confirmed; includes dup follow-ups)
@@ -515,6 +499,10 @@ func runDifferentialSeed(t *testing.T, seed int64, steps int) {
 						Ack:  queue.AckLeaseReq{ItemIDHash: l.itemKey, LeaseToken: l.legacyTok, ClientID: "w"},
 						Next: []queue.EnqueueReq{fReq},
 					})
+					if errors.Is(errL, queue.ErrCanceled) {
+						// a legacy cancel also blocks later jobs.  a v2 cancel does not.
+						continue
+					}
 					_, errV := v2.CommitLease(ctx, queuev2.CommitLeaseReq{
 						Ack:  queuev2.AckLeaseReq{ItemKey: l.itemKey, Token: l.v2Tok, ClientID: "w"},
 						Next: []queue.EnqueueReq{fReq},
@@ -994,9 +982,12 @@ func TestLegacyVsV2ParityBatchMutateSingletonFinalize(t *testing.T) {
 	postCancelReq := queue.EnqueueReq{Pointer: ptr2, ItemID: []byte("after-ptr-cancel"), GroupID: mkGrp(clk.NowMS(), 4), AtMS: clk.NowMS()}
 	_, eL = legacy.Enqueue(ctx, postCancelReq)
 	_, eV = v2.Enqueue(ctx, postCancelReq)
-	assertErrParity("enqueue after CancelPointer", eL, eV)
-	if !errors.Is(eV, queue.ErrCanceled) {
-		t.Fatalf("expected ErrCanceled after CancelPointer, got %v", eV)
+	// a legacy cancel also blocks later jobs.  a v2 cancel does not.
+	if !errors.Is(eL, queue.ErrCanceled) || eV != nil {
+		t.Fatalf("enqueue after CancelPointer: legacy=%v want ErrCanceled, v2=%v want nil", eL, eV)
+	}
+	if err := v2.CancelPointer(ctx, ptr2); err != nil {
+		t.Fatalf("second CancelPointer: %v", err)
 	}
 
 	// 3. Singleton + FinalizeOnEmpty differential parity.

@@ -522,9 +522,11 @@ func TestSSQueueV2E2E_FullSurfaceAndOps(t *testing.T) {
 		GroupScope: [16]byte(fnA),
 	})
 	require.NoError(t, err)
-	expMS, _, tok := ssqueue.DecodeLeaseID(*lid)
+	expMS, _, _ := ssqueue.DecodeLeaseID(*lid)
 	require.Equal(t, storedLeased.LeaseExpiresAtMS, expMS)
-	require.Equal(t, storedLeased.LeaseToken, tok)
+	decodedLeased, err := ssqueue.DecodeStoredItem(storedLeased)
+	require.NoError(t, err)
+	require.Equal(t, *lid, *decodedLeased.LeaseID)
 
 	tc.clk.AdvanceWall(20 * time.Millisecond)
 	extLid, err := sh.ExtendLease(ctx, hotSingle, *lid, 20*time.Second)

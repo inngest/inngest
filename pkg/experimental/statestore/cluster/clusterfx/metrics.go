@@ -94,8 +94,12 @@ func (s *Store) flushMetrics(ctx context.Context, open bool) {
 	}
 	s.flushQueueMetrics(ctx, open)
 	s.flushQueueV2Metrics(ctx, open)
-	s.flushQueueRunTrackerMetrics(ctx, open)
-	s.flushQueueColdGateMetrics(ctx, open)
+	if !s.cfg.Tuning.QueueV2 {
+		// queue v2 has no run tracker digest, no reconcile pass and no cold gate.
+		// a constant 0 here would report checks that never ran as passed.
+		s.flushQueueRunTrackerMetrics(ctx, open)
+		s.flushQueueColdGateMetrics(ctx, open)
+	}
 	if rc := s.raftCoordPtr.Load(); rc != nil {
 		rc.FlushMetrics(ctx)
 	}
@@ -286,6 +290,10 @@ func (s *Store) flushQueueMetrics(ctx context.Context, open bool) {
 		MetricName:  "statestore_queue_unhealthy_shards",
 		Description: "Number of mounted queue shards reporting a fatal unhealthy error",
 	})
+	if s.cfg.Tuning.QueueV2 {
+		// only the legacy table has the finalize values below.
+		return
+	}
 	metrics.RecordCounterMetric(ctx, finalizeRearmsDelta, metrics.CounterOpt{
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_queue_finalize_rearms_total",
@@ -772,6 +780,7 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 		followerColdReadsDelta   int64
 		followerExactProbesDelta int64
 		coldSegmentMissingDelta  int64
+		coldCountMismatchDelta   int64
 		applyErrorsDelta         int64
 		rotateProbesDelta        int64
 	)
@@ -886,6 +895,7 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 					followerColdReadsDelta += deltaU64(cur.counters.FollowerColdPayloadReads, base.FollowerColdPayloadReads)
 					followerExactProbesDelta += deltaU64(cur.counters.FollowerExactIndexProbes, base.FollowerExactIndexProbes)
 					coldSegmentMissingDelta += deltaU64(cur.counters.ColdSegmentMissingTotal, base.ColdSegmentMissingTotal)
+					coldCountMismatchDelta += deltaU64(cur.counters.ColdCountMismatchesTotal, base.ColdCountMismatchesTotal)
 				}
 				s.lastQueueV2.byGroup = samples
 				s.lastQueueV2.byPart = partSamples
@@ -1025,6 +1035,11 @@ func (s *Store) flushQueueV2Metrics(ctx context.Context, open bool) {
 		PkgName:     metricsPkgName,
 		MetricName:  "statestore_queue_cold_segment_missing_total",
 		Description: "Total Queue v2 coldlog segment-missing errors across mounted Queue v2 groups",
+	})
+	metrics.RecordCounterMetric(ctx, coldCountMismatchDelta, metrics.CounterOpt{
+		PkgName:     metricsPkgName,
+		MetricName:  "statestore_queue_cold_count_mismatches_total",
+		Description: "Total Queue v2 coldlog segments that GC found with a wrong live count",
 	})
 	metrics.RecordGaugeMetric(ctx, readyHubOverflowedGroups, metrics.GaugeOpt{
 		PkgName:     metricsPkgName,

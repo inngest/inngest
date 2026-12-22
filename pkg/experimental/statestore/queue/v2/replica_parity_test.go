@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"slices"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue/coldstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/queue/desc"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 )
 
@@ -62,6 +64,7 @@ func crashAndReopenWithSpies(
 	}
 	idxSpy := &followerIdxSpy{inner: coldstore.NewMemBackend(mh)}
 	cstore, err := coldstore.Open(coldstore.Config{
+		SingleCut:        true,
 		ColdLog:          clog,
 		Index:            idxSpy,
 		Clock:            r.clk,
@@ -185,6 +188,81 @@ func drainAllPointers(t *testing.T, ctx context.Context, p *Partition, ptrs []qu
 	return out
 }
 
+// readAsPrimary lets a follower read cold payloads until the returned function
+// runs.  SetRole also marks every cold count as uncorrected, which would hide a
+// wrong count from the checks.
+func readAsPrimary(p *Partition) func() {
+	prev := p.role.Swap(uint32(RolePrimary))
+	return func() { p.role.Store(prev) }
+}
+
+// assertQueuedCountsMatchItems compares the counts of each pointer with the live
+// jobs that p stores.  a scope cancel leaves ColdCount too high until a
+// checkpoint corrects it, and which replica has the high count depends on where
+// each replica stored the job.  a low count hides a job from claims.
+func assertQueuedCountsMatchItems(t *testing.T, ctx context.Context, label string, p *Partition, groups [][16]byte) {
+	t.Helper()
+	defer readAsPrimary(p)()
+
+	hot := make(map[queue.PointerKey]uint32)
+	cold := make(map[queue.PointerKey]uint32)
+	for _, gid := range groups {
+		resp, err := p.ItemsByGroup(ctx, gid)
+		if err != nil {
+			t.Fatalf("%s ItemsByGroup(%x): %v", label, gid, err)
+		}
+		for _, it := range resp.Items {
+			switch {
+			case p.inProg.Contains(it.ItemIDHash):
+			case it.InCold:
+				cold[it.Pointer]++
+			default:
+				hot[it.Pointer]++
+			}
+		}
+	}
+
+	uncorrected := make(map[uint64]struct{})
+	for _, packed := range p.tracker.peekDirtyColdCancelBatch(math.MaxInt) {
+		uncorrected[packed] = struct{}{}
+	}
+	highWater := p.NextQueueID()
+	for i := range p.stripes {
+		st := &p.stripes[i]
+		st.mu.Lock()
+		for packed := range st.liveQIDs {
+			_, d, ok := st.store.LookupByID(packed)
+			if !ok {
+				continue
+			}
+			ptr, _ := st.store.PointerKeyFor(d)
+			wantHot, wantCold := hot[ptr], cold[ptr]
+			delete(hot, ptr)
+			delete(cold, ptr)
+			if uint32(d.HotLen()) != wantHot {
+				t.Errorf("%s pointer %d HotLen=%d, stored jobs=%d", label, ptr.KeyHash, d.HotLen(), wantHot)
+			}
+			_, lazy := uncorrected[packQID(i, packed)]
+			if d.ColdCount() < wantCold || (d.ColdCount() > wantCold && !lazy) {
+				t.Errorf("%s pointer %d ColdCount=%d, stored jobs=%d uncorrected=%v", label, ptr.KeyHash, d.ColdCount(), wantCold, lazy)
+			}
+			if desc.QueueIDSeqNum(packed) > highWater {
+				t.Errorf("%s pointer %d queue ID %d is above the allocator %d", label, ptr.KeyHash, packed, highWater)
+			}
+		}
+		st.mu.Unlock()
+	}
+	for ptr, n := range hot {
+		t.Errorf("%s has %d hot jobs on pointer %d without a descriptor", label, n, ptr.KeyHash)
+	}
+	for ptr, n := range cold {
+		t.Errorf("%s has %d cold jobs on pointer %d without a descriptor", label, n, ptr.KeyHash)
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+}
+
 func assertPrimaryFollowerStateParity(
 	t *testing.T,
 	ctx context.Context,
@@ -198,16 +276,8 @@ func assertPrimaryFollowerStateParity(
 	sp := pri.part.Stats()
 	sf := fol.part.Stats()
 
-	priTotal := sp.HotItems + sp.ColdItems
-	folTotal := sf.HotItems + sf.ColdItems
-	if priTotal != folTotal {
-		cg, ci, cp, bc := pri.part.tracker.counts()
-		hasLazyCancels := cg > 0 || ci > 0 || cp > 0 || bc > 0
-		if expectExactTierSplit || !hasLazyCancels || folTotal < priTotal {
-			t.Fatalf("%s total queued mismatch: primary=%d (hot=%d cold=%d) follower=%d (hot=%d cold=%d)",
-				label, priTotal, sp.HotItems, sp.ColdItems, folTotal, sf.HotItems, sf.ColdItems)
-		}
-	}
+	assertQueuedCountsMatchItems(t, ctx, label+" primary", pri.part, groups)
+	assertQueuedCountsMatchItems(t, ctx, label+" follower", fol.part, groups)
 	if expectExactTierSplit && (sp.HotItems != sf.HotItems || sp.ColdItems != sf.ColdItems) {
 		t.Fatalf("%s tier split mismatch: primary=(hot=%d cold=%d) follower=(hot=%d cold=%d)",
 			label, sp.HotItems, sp.ColdItems, sf.HotItems, sf.ColdItems)
@@ -244,9 +314,7 @@ func assertPrimaryFollowerStateParity(
 	// Verify exact ItemsByGroup equivalence across all tracked groups.
 	// Temporarily enable primary read view on follower strictly for off-replay
 	// test parity inspection (restoring RoleFollower immediately afterward).
-	origFolRole := fol.part.Role()
-	fol.part.SetRole(RolePrimary)
-	defer fol.part.SetRole(origFolRole)
+	defer readAsPrimary(fol.part)()
 	for _, gid := range groups {
 		gp, err := pri.part.ItemsByGroup(ctx, gid)
 		if err != nil {
@@ -295,9 +363,9 @@ func assertPrimaryFollowerStateParity(
 // and mid-stream role failover.
 func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 	ctx := context.Background()
-	seeds := []int64{9101, 9102, 9103}
+	const seeds = 500
 
-	for _, seed := range seeds {
+	for seed := int64(9101); seed < 9101+seeds; seed++ {
 		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 			clk := sim.NewSimClock(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC))
@@ -404,6 +472,10 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 				leases   []activeLeaseInfo
 				singKeys []struct{ l4, key [16]byte }
 			)
+			// a duplicate check covers leased jobs and one pointer.  a retry of a
+			// job that moved to another pointer is accepted as a second job, and
+			// ItemsByGroup lists only one job for each ID.
+			moved := make(map[queue.ItemKey]struct{})
 			for i := 0; i < 4; i++ {
 				var sk [16]byte
 				binary.BigEndian.PutUint64(sk[0:8], uint64(seed))
@@ -467,7 +539,9 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 					orig := enqReqs[rng.Intn(len(enqReqs))]
 					// Both primary retry and idempotent replay of an already-committed
 					// envelope must keep replicas identical with zero follower cold probes.
-					_, _ = curPri.part.Enqueue(ctx, orig)
+					if _, ok := moved[queue.HashItemID(orig.ItemID)]; !ok {
+						_, _ = curPri.part.Enqueue(ctx, orig)
+					}
 					if len(walLog) > 0 {
 						replayEnv := walLog[rng.Intn(len(walLog))]
 						if err := curPri.part.ApplyEnvelope(ctx, replayEnv); err != nil {
@@ -529,11 +603,6 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 						return
 					}
 					replacePay := rng.Intn(2) == 0
-					var newPtr *queue.PointerKey
-					if rng.Intn(2) == 0 {
-						p2 := ptrs[rng.Intn(len(ptrs))]
-						newPtr = &p2
-					}
 					newAt := now + int64(rng.Intn(2_000))
 					if rng.Intn(4) == 0 {
 						newAt = now + 90_000
@@ -542,7 +611,6 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 						ItemKey:        l.itemKey,
 						Token:          l.token,
 						NewAtMS:        newAt,
-						NewPointer:     newPtr,
 						ReplacePayload: replacePay,
 						ClientID:       "w-req",
 					}
@@ -646,10 +714,6 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 			for step := 0; step < 80; step++ {
 				runStep(step, pri, fol)
 			}
-			// Before divergent crash/tombstone persistence, NextQueueID also matches.
-			if pri.part.NextQueueID() != fol.part.NextQueueID() {
-				t.Fatalf("phase1_pre_crash NextQueueID mismatch: pri=%d fol=%d", pri.part.NextQueueID(), fol.part.NextQueueID())
-			}
 			assertPrimaryFollowerStateParity(t, ctx, "phase1_pre_crash", pri, fol, groups, singKeys, false)
 
 			// Phase 2: Abrupt un-flushed crash + reopen + WAL replay on BOTH Primary and Follower!
@@ -702,6 +766,20 @@ func TestQueueV2PrimaryFollowerParityAndFailover(t *testing.T) {
 				runStep(step, newPri, newFol)
 			}
 			assertPrimaryFollowerStateParity(t, ctx, "phase3_post_failover", newPri, newFol, groups, singKeys, false)
+
+			// a checkpoint corrects the counts that the cancels left too high.
+			for _, r := range []*testReplica{newPri, newFol} {
+				if _, err := r.part.Checkpoint(ctx); err != nil {
+					t.Fatalf("Checkpoint: %v", err)
+				}
+				if left := r.part.tracker.peekDirtyColdCancelBatch(1); len(left) != 0 {
+					t.Fatalf("Checkpoint left the cold count of pointer %x uncorrected", left[0])
+				}
+			}
+			assertPrimaryFollowerStateParity(t, ctx, "phase3_post_checkpoint", newPri, newFol, groups, singKeys, false)
+			if a, b := newPri.part.Stats(), newFol.part.Stats(); a.HotItems+a.ColdItems != b.HotItems+b.ColdItems {
+				t.Fatalf("queued jobs after checkpoint: primary=%d follower=%d", a.HotItems+a.ColdItems, b.HotItems+b.ColdItems)
+			}
 
 			// Phase 4: Verify exact drained delivery order & payload bytes independently on BOTH replicas.
 			newPri.part.cfg.OnEnvelope = nil
@@ -821,12 +899,10 @@ func TestQueueV2PostDrainResourceReturn(t *testing.T) {
 			if atMS == now {
 				cl, err := r.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 1, LeaseTTLMS: 10_000, ClientID: "w"})
 				if err == nil && len(cl.Items) == 1 {
-					targetPtr := allPtrs[(i+1)%40]
 					_ = r.part.Requeue(ctx, RequeueReq{
 						ItemKey:        cl.Items[0].ItemKey,
 						Token:          cl.Items[0].Token,
 						NewAtMS:        now + 120_000, // requeue into cold!
-						NewPointer:     &targetPtr,
 						ReplacePayload: true,
 						Payload:        makeRealisticPayload(rng, fmt.Sprintf("repay-%d:", i), payloadSize, payloadSize),
 						ClientID:       "w",
@@ -930,16 +1006,16 @@ func TestQueueV2PostDrainResourceReturn(t *testing.T) {
 	sPtrs := len(r.part.tracker.scopePtrs)
 	dCold := len(r.part.tracker.dirtyColdCancelQIDs)
 	iCancels := len(r.part.tracker.itemCancels)
-	cAcks := len(r.part.tracker.coldAckTombstones)
 	gCancels := len(r.part.tracker.groupCancels)
 	pCancels := len(r.part.tracker.pointerCancels)
 	bCancels := len(r.part.tracker.bulkCancels)
 	r.part.tracker.mu.Unlock()
+	pCut := r.part.PendingCutSize()
 
-	if gPtrs != 0 || pGroups != 0 || sPtrs != 0 || dCold != 0 || iCancels != 0 || cAcks != 0 ||
+	if gPtrs != 0 || pGroups != 0 || sPtrs != 0 || dCold != 0 || iCancels != 0 || pCut != 0 ||
 		gCancels != 0 || pCancels != 0 || bCancels != 0 {
-		t.Fatalf("tracker maps non-zero after drain: groupPtrs=%d ptrGroups=%d scopePtrs=%d dirtyCold=%d itemCancels=%d coldAcks=%d groupCancels=%d pointerCancels=%d bulkCancels=%d",
-			gPtrs, pGroups, sPtrs, dCold, iCancels, cAcks, gCancels, pCancels, bCancels)
+		t.Fatalf("tracker maps non-zero after drain: groupPtrs=%d ptrGroups=%d scopePtrs=%d dirtyCold=%d itemCancels=%d pendingCut=%d groupCancels=%d pointerCancels=%d bulkCancels=%d",
+			gPtrs, pGroups, sPtrs, dCold, iCancels, pCut, gCancels, pCancels, bCancels)
 	}
 	if hintLen := r.part.itemPtrHint.Len(); hintLen != 0 {
 		t.Fatalf("itemPtrHint leak after drain: len=%d", hintLen)

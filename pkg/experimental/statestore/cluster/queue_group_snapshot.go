@@ -406,6 +406,29 @@ func (g *QueueGroup) clearPartSnapInstallsForPartitionLocked(partID partition.Pa
 	return aborted
 }
 
+// clearPartSnapInstallsBelowEpochLocked detaches the installs that a reclaim
+// makes stale.  an install at belowEpoch or later belongs to the partition's
+// next stay in this group, and removing it stops that move.  a buffer in use is
+// not returned, because its installer still writes to it and aborts it.
+func (g *QueueGroup) clearPartSnapInstallsBelowEpochLocked(partID partition.PartitionID, belowEpoch partition.OwnershipEpoch) []*qPartSnapInstallBuffer {
+	var aborted []*qPartSnapInstallBuffer
+	for k, b := range g.partSnapInstalls {
+		if k.partID != partID || b.epoch >= belowEpoch {
+			continue
+		}
+		delete(g.partSnapInstalls, k)
+		if !b.inUse {
+			aborted = append(aborted, b)
+		}
+	}
+	for k, c := range g.partSnapCompleted {
+		if k.partID == partID && c.epoch < belowEpoch {
+			delete(g.partSnapCompleted, k)
+		}
+	}
+	return aborted
+}
+
 func (g *QueueGroup) detachOtherPartSnapInstallsForPartitionLocked(partID partition.PartitionID, keepSnapID uint64) []*qPartSnapInstallBuffer {
 	var aborted []*qPartSnapInstallBuffer
 	for k, b := range g.partSnapInstalls {
@@ -1949,7 +1972,13 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 		g.partMigMu.Lock()
 		buf.inUse = false
 		buf.lastAccess = g.clock.MonoNow()
+		detached := g.partSnapInstalls[key] != buf
 		g.partMigMu.Unlock()
+		if detached {
+			// a reclaim or a group reset does not abort a buffer in use.
+			// its staging files and importer pins leak without this abort.
+			buf.abort()
+		}
 	}()
 
 	// Apply chunk entries into streaming importers (O(1) RAM for coldlog & Pebble).
@@ -2219,6 +2248,12 @@ func (g *QueueGroup) installOrStagePartitionSnapshotChunk(
 		}
 		if err := ctx.Err(); err != nil {
 			return contextCauseOrErr(ctx)
+		}
+		g.partMigMu.Lock()
+		attached := g.partSnapInstalls[key] == buf
+		g.partMigMu.Unlock()
+		if !attached {
+			return ErrNeedCatchup
 		}
 
 		finishAttempted = true
@@ -2808,6 +2843,38 @@ func (g *QueueGroup) coldLogPinnedLocked(cl *coldlog.Store) bool {
 	return false
 }
 
+// pinnedColdFiles returns the snapshot files for the pinned segments of one
+// partition.  a pinned segment that is not in segs, or that has records and is
+// not sealed, fails the snapshot.  without its file, the follower would install
+// rows without their payload.
+func pinnedColdFiles(partID partition.PartitionID, pinned []uint64, segs []coldlog.SegmentInfo) ([]qGroupSnapColdFile, error) {
+	segByID := make(map[uint64]coldlog.SegmentInfo, len(segs))
+	for _, si := range segs {
+		segByID[si.SegmentID] = si
+	}
+	var files []qGroupSnapColdFile
+	for _, sid := range pinned {
+		si, ok := segByID[sid]
+		if !ok {
+			return nil, fmt.Errorf("%w: pinned segment %d of queue partition %d", coldlog.ErrSegmentNotFound, sid, partID)
+		}
+		if !si.Sealed {
+			if si.RecordCount > 0 {
+				return nil, fmt.Errorf("%w: pinned segment %d of queue partition %d is not sealed", ErrCatchupAborted, sid, partID)
+			}
+			// a failed first append leaves an open segment without records.
+			continue
+		}
+		files = append(files, qGroupSnapColdFile{
+			SegID:    sid,
+			FileSize: si.FileSize,
+			Checksum: si.FullFileCRC32C,
+			FileName: fmt.Sprintf("part-%d-seg-%06d.dat", partID, sid),
+		})
+	}
+	return files, nil
+}
+
 func (g *QueueGroup) closeOrDeferReclaimedColdLog(partID partition.PartitionID, cl *coldlog.Store) {
 	if cl == nil {
 		_ = g.removePartColdLogDir(partID)
@@ -3130,26 +3197,12 @@ func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, [
 				snapSeq = partition.PartitionSeq(meta.AppliedPartitionSeq)
 			}
 
-			segByID := make(map[uint64]coldlog.SegmentInfo)
-			for _, si := range p.coldLog.ListSegments() {
-				if si.Sealed {
-					segByID[si.SegmentID] = si
-				}
+			coldFiles, err := pinnedColdFiles(p.partID, coldPin.SegmentIDs(), p.coldLog.ListSegments())
+			if err != nil {
+				return g.observeColdErr(err)
 			}
-			var coldFiles []qGroupSnapColdFile
-			for _, sid := range coldPin.SegmentIDs() {
-				si, ok := segByID[sid]
-				if !ok {
-					continue
-				}
-				fname := fmt.Sprintf("part-%d-seg-%06d.dat", p.partID, sid)
-				coldFiles = append(coldFiles, qGroupSnapColdFile{
-					SegID:    sid,
-					FileSize: si.FileSize,
-					Checksum: si.FullFileCRC32C,
-					FileName: fname,
-				})
-				auxSegs[fname] = qGroupPinnedColdSeg{coldLog: p.coldLog, segID: sid}
+			for _, cf := range coldFiles {
+				auxSegs[cf.FileName] = qGroupPinnedColdSeg{coldLog: p.coldLog, segID: cf.SegID}
 			}
 
 			kvName := fmt.Sprintf("part-%d-kv.bin", p.partID)
@@ -3174,10 +3227,17 @@ func (g *QueueGroup) PinSnapshotWithHandle(minSnapLSN uint64) (uint64, uint64, [
 		}
 
 		var allEntries []pebblepool.PartitionEntry
+		var listErr error
 		if g.pebbleDB != nil {
-			allEntries, _ = g.pebbleDB.ListAllPartitions(g.groupID)
+			allEntries, listErr = g.pebbleDB.ListAllPartitions(g.groupID)
 		} else if g.memDB != nil {
-			allEntries, _ = g.memDB.ListAllPartitions(g.groupID)
+			allEntries, listErr = g.memDB.ListAllPartitions(g.groupID)
+		}
+		if listErr != nil {
+			// without the tombstones, the follower can bring back a partition
+			// that was moved away.
+			g.rt.RecordReadError(listErr)
+			return listErr
 		}
 		for _, ent := range allEntries {
 			if ent.Meta.State == pebblepool.StateDeleted && ent.Meta.ReclaimedBelowEpoch > 0 {

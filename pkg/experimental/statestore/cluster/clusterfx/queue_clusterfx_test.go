@@ -16,6 +16,7 @@ import (
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	"github.com/inngest/inngest/pkg/logger"
+	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/stretchr/testify/require"
 )
 
@@ -855,8 +856,27 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 			ClientID:   "cfx-qv2-worker",
 		}))
 
+		// a v2 node has no legacy queue table.  a flush must not write 0 to the
+		// metrics that only the legacy table can fill.
+		legacyOnly := []string{
+			"statestore_queue_tracked_runs",
+			"statestore_queue_index_delete_pending_keys",
+			"statestore_queue_finalize_reserved_bytes",
+		}
+		for _, name := range legacyOnly {
+			metrics.RecordGaugeMetric(ctx, 777, metrics.GaugeOpt{
+				PkgName:    metricsPkgName,
+				MetricName: name,
+			})
+		}
+
 		// Flush metrics and verify Queue v2 Prometheus families are exported.
 		stores[0].FlushMetrics(ctx)
+		for _, name := range legacyOnly {
+			val, ok := gaugeValue(t, "inngest_"+name, nil)
+			require.True(t, ok, "missing %s", name)
+			require.EqualValues(t, 777, val, "a v2 node wrote %s", name)
+		}
 		for _, gaugeName := range []string{
 			"inngest_statestore_queue_v2_arena_live_bytes",
 			"inngest_statestore_queue_v2_arena_granted_bytes",
@@ -868,6 +888,7 @@ func TestQueueV2ClusterFXConfigAndE2E(t *testing.T) {
 			"inngest_statestore_queue_read_pool_in_use_bytes",
 			"inngest_statestore_queue_pending_delta_entries",
 			"inngest_statestore_queue_cold_segment_missing_total",
+			"inngest_statestore_queue_cold_count_mismatches_total",
 			"inngest_statestore_queue_ready_hub_overflowed",
 			"inngest_statestore_queue_ready_hub_rotate_probes_total",
 		} {

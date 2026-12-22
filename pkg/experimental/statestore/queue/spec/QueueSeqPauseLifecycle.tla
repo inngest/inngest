@@ -21,7 +21,9 @@ EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
   BugHydrateCopiesStaleSequentialAfterBulkCancel,
-  BugUnpauseMissesReadyGenBump
+  BugUnpauseMissesReadyGenBump,
+  PersistFIFOOutsideDesc,
+  BugFIFODroppedOnDescRelease
 
 VARIABLES
   \* Leader (resident) state for sequential pointer pSeq (in scope "A")
@@ -29,6 +31,7 @@ VARIABLES
   lHot,
   lInProg,
   lSeq,
+  lFifoPersisted,
 
   \* Follower (asymmetric cold-capable) state for pSeq
   fOwner,            \* "none" | "dram" | "evicted" | "delta"
@@ -36,6 +39,7 @@ VARIABLES
   fCold,
   fInProg,
   fSeq,
+  fFifoPersisted,
   fEvictMetaSeq,
   fCancelClearedSeq,
   fPendingCancel,
@@ -60,11 +64,13 @@ VARIABLES
   ckptLHot,
   ckptLInProg,
   ckptLSeq,
+  ckptLFifoPersisted,
   ckptFOwner,
   ckptFHot,
   ckptFCold,
   ckptFInProg,
   ckptFSeq,
+  ckptFFifoPersisted,
   ckptFEvictMetaSeq,
   ckptTombDead,
   ckptOtherReady,
@@ -74,14 +80,14 @@ VARIABLES
   opsLeft            \* Bounded WAL mutation budget to keep BFS finite
 
 vars == <<
-  lResident, lHot, lInProg, lSeq,
-  fOwner, fHot, fCold, fInProg, fSeq, fEvictMetaSeq, fCancelClearedSeq,
+  lResident, lHot, lInProg, lSeq, lFifoPersisted,
+  fOwner, fHot, fCold, fInProg, fSeq, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq,
   fPendingCancel, fEvictPrep,
   tombDead, otherReady, scopePaused,
   hubPtr, hubOverflowed, hubExtDirty,
   waiterState, waiterReadyDirty, waiterExtDirty,
-  ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-  ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+  ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+  ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
   ckptTombDead, ckptOtherReady, ckptScopePaused,
   postCkptOps, crashedOnce, opsLeft
 >>
@@ -103,9 +109,17 @@ POtherClaimable == (~scopePaused["B"]) /\ otherReady
 \* Live (non-tombstoned) cold items physically present on Follower.
 FSurvivingCold == fCold \ tombDead
 
-\* Effective logical sequential mode on Follower across all ownership states.
+\* Effective logical sequential/FIFO mode on Leader and Follower.
+\* In Queue V2 (PersistFIFOOutsideDesc = TRUE), FIFO is persisted outside the
+\* releasable pointer descriptor so lazy cold cancels / descriptor release on
+\* one replica never cause replica disagreement (A9).
+LeaderLogicalSeq ==
+  IF PersistFIFOOutsideDesc THEN lFifoPersisted ELSE lSeq
+
 FollowerLogicalSeq ==
-  IF fOwner = "none" THEN FALSE
+  IF PersistFIFOOutsideDesc THEN
+    fFifoPersisted
+  ELSE IF fOwner = "none" THEN FALSE
   ELSE IF fOwner = "dram" THEN
     fSeq /\ (fHot # {} \/ fInProg # {} \/ FSurvivingCold # {})
   ELSE IF fOwner = "evicted" THEN
@@ -124,11 +138,13 @@ Init ==
   /\ lHot = {}
   /\ lInProg = {}
   /\ lSeq = FALSE
+  /\ lFifoPersisted = FALSE
   /\ fOwner = "none"
   /\ fHot = {}
   /\ fCold = {}
   /\ fInProg = {}
   /\ fSeq = FALSE
+  /\ fFifoPersisted = FALSE
   /\ fEvictMetaSeq = FALSE
   /\ fCancelClearedSeq = FALSE
   /\ fPendingCancel = FALSE
@@ -147,11 +163,13 @@ Init ==
   /\ ckptLHot = {}
   /\ ckptLInProg = {}
   /\ ckptLSeq = FALSE
+  /\ ckptLFifoPersisted = FALSE
   /\ ckptFOwner = "none"
   /\ ckptFHot = {}
   /\ ckptFCold = {}
   /\ ckptFInProg = {}
   /\ ckptFSeq = FALSE
+  /\ ckptFFifoPersisted = FALSE
   /\ ckptFEvictMetaSeq = FALSE
   /\ ckptTombDead = {}
   /\ ckptOtherReady = TRUE
@@ -177,11 +195,13 @@ ApplyEnqueueSeq ==
   /\ lResident' = TRUE
   /\ lHot' = lHot \cup {1}
   /\ lSeq' = TRUE
+  /\ lFifoPersisted' = IF PersistFIFOOutsideDesc THEN TRUE ELSE lFifoPersisted
   /\ fOwner' = IF fOwner = "none" THEN "dram"
                ELSE IF fOwner = "evicted" THEN "delta"
                ELSE fOwner
   /\ fHot' = fHot \cup {1}
   /\ fSeq' = TRUE
+  /\ fFifoPersisted' = IF PersistFIFOOutsideDesc THEN TRUE ELSE fFifoPersisted
   /\ fCancelClearedSeq' = FALSE
   /\ fEvictPrep' = StalePrep(fEvictPrep)
   /\ waiterReadyDirty' = DirtyIfProbing(waiterReadyDirty)
@@ -200,24 +220,29 @@ ApplyEnqueueSeq ==
   /\ UNCHANGED <<
        lInProg, fCold, fInProg, fEvictMetaSeq, fPendingCancel,
        tombDead, otherReady, scopePaused,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, crashedOnce
      >>
 
 \* Action 2: Enqueue item 2 with Sequential = FALSE (tests cross-tier parity
-\* when Follower has evicted/cold dead items vs live cold items).
+\* when Follower has evicted/cold dead items vs live cold items, and V2 FIFO
+\* inheritance across descriptor release + re-enqueue).
 ApplyEnqueueNonSeq ==
   /\ opsLeft > 0
   /\ 2 \notin lHot /\ 2 \notin lInProg /\ 2 \notin tombDead
   /\ ~ckptTaken \/ Len(postCkptOps) < 1
-  /\ LET nextLSeq == IF lResident /\ (lHot # {} \/ lInProg # {}) THEN lSeq ELSE FALSE
+  /\ LET nextLSeq ==
+           IF PersistFIFOOutsideDesc THEN lFifoPersisted
+           ELSE IF lResident /\ (lHot # {} \/ lInProg # {}) THEN lSeq
+           ELSE FALSE
          nextFOwner == IF fOwner = "none" THEN "dram"
                        ELSE IF fOwner = "evicted" THEN "delta"
                        ELSE fOwner
          hasLiveCold == (~fPendingCancel) /\ (FSurvivingCold # {})
          nextFSeq ==
-           IF fOwner = "none" THEN FALSE
+           IF PersistFIFOOutsideDesc THEN fFifoPersisted
+           ELSE IF fOwner = "none" THEN FALSE
            ELSE IF fOwner = "dram" THEN
              IF fHot = {} /\ fInProg = {} /\ ~hasLiveCold THEN FALSE ELSE fSeq
            ELSE IF fOwner = "evicted" THEN
@@ -227,7 +252,7 @@ ApplyEnqueueNonSeq ==
              ELSE IF fEvictMetaSeq /\ ~fCancelClearedSeq /\ hasLiveCold THEN TRUE
              ELSE FALSE
          nextCancelCleared ==
-           IF ~BugHydrateCopiesStaleSequentialAfterBulkCancel /\ fOwner \in {"evicted", "delta"} /\ (fEvictMetaSeq \/ (fOwner = "delta" /\ fSeq)) /\ fHot = {} /\ fInProg = {} /\ ~hasLiveCold THEN TRUE
+           IF ~PersistFIFOOutsideDesc /\ ~BugHydrateCopiesStaleSequentialAfterBulkCancel /\ fOwner \in {"evicted", "delta"} /\ (fEvictMetaSeq \/ (fOwner = "delta" /\ fSeq)) /\ fHot = {} /\ fInProg = {} /\ ~hasLiveCold THEN TRUE
            ELSE fCancelClearedSeq
          localReadyAfter == ~nextLSeq \/ lInProg = {}
          h == IF localReadyAfter
@@ -251,10 +276,10 @@ ApplyEnqueueNonSeq ==
      /\ postCkptOps' = AppendPostCkpt("enq2_nonseq")
      /\ opsLeft' = opsLeft - 1
   /\ UNCHANGED <<
-       lInProg, fCold, fInProg, fEvictMetaSeq, fPendingCancel,
+       lInProg, lFifoPersisted, fCold, fInProg, fFifoPersisted, fEvictMetaSeq, fPendingCancel,
        tombDead, otherReady, scopePaused,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, crashedOnce
      >>
 
@@ -272,22 +297,26 @@ ApplyClaim(i) ==
   /\ fInProg' = fInProg \cup {i}
   /\ tombDead' = IF i \in fCold THEN tombDead \cup {i} ELSE tombDead
   /\ fOwner' = IF fOwner = "evicted" THEN "delta" ELSE fOwner
-  /\ fSeq' = IF fOwner \in {"evicted", "delta"} /\ fEvictMetaSeq /\ ~fCancelClearedSeq THEN TRUE ELSE fSeq
+  /\ fSeq' = IF PersistFIFOOutsideDesc THEN fFifoPersisted
+             ELSE IF fOwner \in {"evicted", "delta"} /\ fEvictMetaSeq /\ ~fCancelClearedSeq THEN TRUE
+             ELSE fSeq
   /\ fEvictPrep' = StalePrep(fEvictPrep)
   /\ waiterReadyDirty' = DirtyIfProbing(waiterReadyDirty)
   /\ hubPtr' = IF hubPtr = "pSeq" /\ (lHot \ {i} = {} \/ lSeq) THEN "none" ELSE hubPtr
   /\ postCkptOps' = AppendPostCkpt(IF i = 1 THEN "claim1" ELSE "claim2")
   /\ opsLeft' = opsLeft - 1
   /\ UNCHANGED <<
-       lResident, lSeq, fCold, fEvictMetaSeq, fCancelClearedSeq, fPendingCancel,
+       lResident, lSeq, lFifoPersisted, fCold, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq, fPendingCancel,
        otherReady, scopePaused, hubOverflowed, hubExtDirty,
        waiterState, waiterExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, crashedOnce
      >>
 
-\* Action 4: Ack in-progress item on pSeq (prunes empty sequential pointer immediately).
+\* Action 4: Ack in-progress item on pSeq (prunes empty descriptor immediately;
+\* in V2, FIFO stays persisted outside the releasable descriptor unless
+\* BugFIFODroppedOnDescRelease is enabled).
 ApplyAck(i) ==
   /\ opsLeft > 0
   /\ i \in lInProg
@@ -303,9 +332,13 @@ ApplyAck(i) ==
      /\ lInProg' = remLInProg
      /\ lResident' = IF lNowEmpty THEN FALSE ELSE lResident
      /\ lSeq' = IF lNowEmpty THEN FALSE ELSE lSeq
+     /\ lFifoPersisted' = IF PersistFIFOOutsideDesc /\ lNowEmpty /\ BugFIFODroppedOnDescRelease
+                          THEN FALSE ELSE lFifoPersisted
      /\ fInProg' = remFInProg
      /\ fOwner' = IF fCanPrune THEN "none" ELSE fOwner
      /\ fSeq' = IF fCanPrune THEN FALSE ELSE fSeq
+     /\ fFifoPersisted' = IF PersistFIFOOutsideDesc /\ fCanPrune /\ BugFIFODroppedOnDescRelease
+                          THEN FALSE ELSE fFifoPersisted
      /\ fEvictPrep' = StalePrep(fEvictPrep)
      /\ waiterReadyDirty' = DirtyIfProbing(waiterReadyDirty)
      /\ hubPtr' = h[1]
@@ -319,30 +352,42 @@ ApplyAck(i) ==
   /\ UNCHANGED <<
        lHot, fHot, fCold, fEvictMetaSeq, fCancelClearedSeq, fPendingCancel,
        tombDead, otherReady, scopePaused,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, crashedOnce
      >>
 
-\* Action 5: CancelPointer(pSeq) — wipes hot/inProg/cold on Leader and Follower;
-\* sets fPendingCancel + fCancelClearedSeq on unhydrated delta so stale 'p'
-\* never resurrects meta.Sequential.
+\* Action 5: CancelPointer(pSeq) — wipes hot/inProg on Leader and Follower.
+\* In V2 (PersistFIFOOutsideDesc = TRUE), cold cancels are lazy (fCold stays
+\* until AsyncColdDrop) while Leader immediately releases its descriptor;
+\* FIFO remains persisted outside the releasable descriptor unless
+\* BugFIFODroppedOnDescRelease is enabled.
 ApplyCancelPointer ==
   /\ opsLeft > 0
   /\ (lHot # {} \/ lInProg # {} \/ fCold # {})
   /\ ~ckptTaken \/ Len(postCkptOps) < 1
-  /\ LET wasEvictedOrDelta == fOwner \in {"evicted", "delta"} IN
+  /\ LET wasEvictedOrDelta == fOwner \in {"evicted", "delta"}
+         fCanPruneCancel == IF PersistFIFOOutsideDesc
+                            THEN (fOwner = "dram" /\ fCold = {})
+                            ELSE (fOwner = "dram")
+     IN
      /\ lResident' = FALSE
      /\ lHot' = {}
      /\ lInProg' = {}
      /\ lSeq' = FALSE
+     /\ lFifoPersisted' = IF PersistFIFOOutsideDesc /\ BugFIFODroppedOnDescRelease
+                          THEN FALSE ELSE lFifoPersisted
      /\ tombDead' = tombDead \cup lHot \cup lInProg \cup fCold
      /\ fHot' = {}
      /\ fInProg' = {}
-     /\ fCold' = IF fOwner = "dram" THEN {} ELSE fCold
-     /\ fOwner' = IF fOwner = "dram" THEN "none" ELSE fOwner
-     /\ fSeq' = FALSE
-     /\ fCancelClearedSeq' = IF fOwner = "delta" THEN TRUE ELSE fCancelClearedSeq
+     /\ fCold' = IF ~PersistFIFOOutsideDesc /\ fOwner = "dram" THEN {} ELSE fCold
+     /\ fOwner' = IF fCanPruneCancel THEN "none" ELSE fOwner
+     /\ fSeq' = IF PersistFIFOOutsideDesc
+                THEN (IF fCanPruneCancel THEN FALSE ELSE fSeq)
+                ELSE FALSE
+     /\ fFifoPersisted' = IF PersistFIFOOutsideDesc /\ fCanPruneCancel /\ BugFIFODroppedOnDescRelease
+                          THEN FALSE ELSE fFifoPersisted
+     /\ fCancelClearedSeq' = IF ~PersistFIFOOutsideDesc /\ fOwner = "delta" THEN TRUE ELSE fCancelClearedSeq
      /\ fPendingCancel' = IF wasEvictedOrDelta THEN TRUE ELSE fPendingCancel
      /\ fEvictPrep' = StalePrep(fEvictPrep)
      /\ waiterReadyDirty' = DirtyIfProbing(waiterReadyDirty)
@@ -352,8 +397,8 @@ ApplyCancelPointer ==
   /\ UNCHANGED <<
        fEvictMetaSeq, otherReady, scopePaused,
        hubOverflowed, hubExtDirty, waiterState, waiterExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, crashedOnce
      >>
 
@@ -375,10 +420,14 @@ ApplyBulkCancel ==
      /\ lInProg' = nextLInProg
      /\ lResident' = IF lNowEmpty THEN FALSE ELSE lResident
      /\ lSeq' = IF lNowEmpty THEN FALSE ELSE lSeq
+     /\ lFifoPersisted' = IF PersistFIFOOutsideDesc /\ lNowEmpty /\ BugFIFODroppedOnDescRelease
+                          THEN FALSE ELSE lFifoPersisted
      /\ fHot' = nextFHot
      /\ fInProg' = nextFInProg
      /\ fOwner' = IF fCanPrune THEN "none" ELSE fOwner
      /\ fSeq' = IF fCanPrune THEN FALSE ELSE fSeq
+     /\ fFifoPersisted' = IF PersistFIFOOutsideDesc /\ fCanPrune /\ BugFIFODroppedOnDescRelease
+                          THEN FALSE ELSE fFifoPersisted
      /\ fEvictPrep' = StalePrep(fEvictPrep)
      /\ waiterReadyDirty' = DirtyIfProbing(waiterReadyDirty)
      /\ hubPtr' = IF lNowEmpty /\ hubPtr = "pSeq" THEN "none" ELSE hubPtr
@@ -388,8 +437,8 @@ ApplyBulkCancel ==
        fCold, fEvictMetaSeq, fCancelClearedSeq, fPendingCancel,
        otherReady, scopePaused, hubOverflowed, hubExtDirty,
        waiterState, waiterExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, crashedOnce
      >>
 
@@ -401,13 +450,13 @@ SpillSeqPtrToCold ==
   /\ fHot' = {}
   /\ fEvictPrep' = StalePrep(fEvictPrep)
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
-       fOwner, fInProg, fSeq, fEvictMetaSeq, fCancelClearedSeq, fPendingCancel,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
+       fOwner, fInProg, fSeq, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq, fPendingCancel,
        tombDead, otherReady, scopePaused,
        hubPtr, hubOverflowed, hubExtDirty,
        waiterState, waiterReadyDirty, waiterExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, postCkptOps, crashedOnce, opsLeft
      >>
 
@@ -419,14 +468,14 @@ EvictSeqPtrPrepare ==
   /\ fEvictPrep = "none"
   /\ fEvictPrep' = "fresh"
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
-       fOwner, fHot, fCold, fInProg, fSeq, fEvictMetaSeq, fCancelClearedSeq,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
+       fOwner, fHot, fCold, fInProg, fSeq, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq,
        fPendingCancel,
        tombDead, otherReady, scopePaused,
        hubPtr, hubOverflowed, hubExtDirty,
        waiterState, waiterReadyDirty, waiterExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, postCkptOps, crashedOnce, opsLeft
      >>
 
@@ -444,13 +493,13 @@ EvictSeqPtrPublish ==
        /\ fEvictPrep' = "none"
        /\ UNCHANGED <<fOwner, fEvictMetaSeq, fSeq, waiterReadyDirty>>
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
-       fHot, fCold, fInProg, fCancelClearedSeq, fPendingCancel,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
+       fHot, fCold, fInProg, fFifoPersisted, fCancelClearedSeq, fPendingCancel,
        tombDead, otherReady, scopePaused,
        hubPtr, hubOverflowed, hubExtDirty,
        waiterState, waiterExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, postCkptOps, crashedOnce, opsLeft
      >>
 
@@ -466,7 +515,11 @@ HydrateSeqPtr ==
        /\ fEvictMetaSeq' = FALSE
        /\ fPendingCancel' = FALSE
        /\ fCancelClearedSeq' = FALSE
-       /\ fSeq' = IF emptyAfter THEN FALSE ELSE fSeq
+       /\ fSeq' = IF emptyAfter THEN FALSE
+                  ELSE IF PersistFIFOOutsideDesc THEN fFifoPersisted
+                  ELSE fSeq
+       /\ fFifoPersisted' = IF PersistFIFOOutsideDesc /\ emptyAfter /\ BugFIFODroppedOnDescRelease
+                            THEN FALSE ELSE fFifoPersisted
        /\ fEvictPrep' = StalePrep(fEvictPrep)
        /\ waiterReadyDirty' = DirtyIfProbing(waiterReadyDirty)
      ELSE
@@ -476,7 +529,8 @@ HydrateSeqPtr ==
              THEN fEvictMetaSeq /\ ~fCancelClearedSeq
              ELSE fEvictMetaSeq /\ surviving /\ ~fCancelClearedSeq
            nextSeq ==
-             IF ~surviving /\ fHot = {} /\ fInProg = {} THEN FALSE
+             IF PersistFIFOOutsideDesc THEN fFifoPersisted
+             ELSE IF ~surviving /\ fHot = {} /\ fInProg = {} THEN FALSE
              ELSE fSeq \/ copyMetaSeq
            emptyAfter == fHot = {} /\ fInProg = {} /\ fCold = {}
        IN
@@ -486,16 +540,18 @@ HydrateSeqPtr ==
        /\ fPendingCancel' = FALSE
        /\ fCancelClearedSeq' = FALSE
        /\ fSeq' = IF emptyAfter THEN FALSE ELSE nextSeq
+       /\ fFifoPersisted' = IF PersistFIFOOutsideDesc /\ emptyAfter /\ BugFIFODroppedOnDescRelease
+                            THEN FALSE ELSE fFifoPersisted
        /\ fEvictPrep' = StalePrep(fEvictPrep)
        /\ waiterReadyDirty' = DirtyIfProbing(waiterReadyDirty)
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
        fHot, fInProg,
        tombDead, otherReady, scopePaused,
        hubPtr, hubOverflowed, hubExtDirty,
        waiterState, waiterExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, postCkptOps, crashedOnce, opsLeft
      >>
 
@@ -507,6 +563,7 @@ AsyncColdDrop ==
          retiringEvicted == fOwner = "evicted" /\ remCold = {}
          retiringDelta == fOwner = "delta" /\ remCold = {}
          pruningDram == fOwner = "dram" /\ fHot = {} /\ fInProg = {} /\ remCold = {}
+         becomesNone == pruningDram \/ retiringEvicted \/ (retiringDelta /\ fHot = {} /\ fInProg = {})
      IN
      /\ fCold' = remCold
      /\ fPendingCancel' = IF fPendingCancel /\ remCold = {} THEN FALSE ELSE fPendingCancel
@@ -517,19 +574,21 @@ AsyncColdDrop ==
           ELSE fOwner
      /\ fEvictMetaSeq' = IF retiringEvicted \/ retiringDelta THEN FALSE ELSE fEvictMetaSeq
      /\ fSeq' =
-          IF pruningDram \/ retiringEvicted THEN FALSE
-          ELSE IF retiringDelta /\ fHot = {} /\ fInProg = {} THEN FALSE
+          IF becomesNone THEN FALSE
+          ELSE IF PersistFIFOOutsideDesc THEN fFifoPersisted
           ELSE fSeq
+     /\ fFifoPersisted' = IF PersistFIFOOutsideDesc /\ becomesNone /\ BugFIFODroppedOnDescRelease
+                          THEN FALSE ELSE fFifoPersisted
      /\ fCancelClearedSeq' = IF retiringEvicted \/ retiringDelta THEN FALSE ELSE fCancelClearedSeq
      /\ fEvictPrep' = StalePrep(fEvictPrep)
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
        fHot, fInProg,
        tombDead, otherReady, scopePaused,
        hubPtr, hubOverflowed, hubExtDirty,
        waiterState, waiterReadyDirty, waiterExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, postCkptOps, crashedOnce, opsLeft
      >>
 
@@ -550,12 +609,12 @@ PauseScope(s) ==
      /\ postCkptOps' = AppendPostCkpt(IF s = "A" THEN "pause_A" ELSE "pause_B")
      /\ opsLeft' = opsLeft - 1
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
-       fOwner, fHot, fCold, fInProg, fSeq, fEvictMetaSeq, fCancelClearedSeq,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
+       fOwner, fHot, fCold, fInProg, fSeq, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq,
        fPendingCancel, fEvictPrep,
        tombDead, otherReady,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, crashedOnce
      >>
 
@@ -578,12 +637,12 @@ UnpauseScope(s) ==
   /\ postCkptOps' = AppendPostCkpt(IF s = "A" THEN "unpause_A" ELSE "unpause_B")
   /\ opsLeft' = opsLeft - 1
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
-       fOwner, fHot, fCold, fInProg, fSeq, fEvictMetaSeq, fCancelClearedSeq,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
+       fOwner, fHot, fCold, fInProg, fSeq, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq,
        fPendingCancel, fEvictPrep,
        tombDead, otherReady, hubPtr,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, crashedOnce
      >>
 
@@ -594,13 +653,13 @@ WaiterBeginProbe ==
   /\ waiterReadyDirty' = FALSE
   /\ waiterExtDirty' = FALSE
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
-       fOwner, fHot, fCold, fInProg, fSeq, fEvictMetaSeq, fCancelClearedSeq,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
+       fOwner, fHot, fCold, fInProg, fSeq, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq,
        fPendingCancel, fEvictPrep,
        tombDead, otherReady, scopePaused,
        hubPtr, hubOverflowed, hubExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, postCkptOps, crashedOnce, opsLeft
      >>
 
@@ -621,13 +680,13 @@ WaiterProbeOverflow ==
        /\ hubPtr' = "none"
        /\ hubOverflowed' = FALSE
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
-       fOwner, fHot, fCold, fInProg, fSeq, fEvictMetaSeq, fCancelClearedSeq,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
+       fOwner, fHot, fCold, fInProg, fSeq, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq,
        fPendingCancel, fEvictPrep,
        tombDead, otherReady, scopePaused,
        waiterState, waiterReadyDirty, waiterExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, postCkptOps, crashedOnce, opsLeft
      >>
 
@@ -645,13 +704,13 @@ WaiterClaimFromHub ==
        /\ otherReady' = otherReady
        /\ hubPtr' = hubPtr
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
-       fOwner, fHot, fCold, fInProg, fSeq, fEvictMetaSeq, fCancelClearedSeq,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
+       fOwner, fHot, fCold, fInProg, fSeq, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq,
        fPendingCancel, fEvictPrep,
        tombDead, scopePaused,
        hubOverflowed, hubExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, postCkptOps, crashedOnce, opsLeft
      >>
 
@@ -671,13 +730,13 @@ WaiterPark ==
        /\ waiterReadyDirty' = FALSE
        /\ waiterExtDirty' = FALSE
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
-       fOwner, fHot, fCold, fInProg, fSeq, fEvictMetaSeq, fCancelClearedSeq,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
+       fOwner, fHot, fCold, fInProg, fSeq, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq,
        fPendingCancel, fEvictPrep,
        tombDead, otherReady, scopePaused,
        hubPtr, hubOverflowed, hubExtDirty,
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, postCkptOps, crashedOnce, opsLeft
      >>
 
@@ -694,19 +753,21 @@ TakeCheckpoint ==
   /\ ckptLHot' = lHot
   /\ ckptLInProg' = lInProg
   /\ ckptLSeq' = lSeq
+  /\ ckptLFifoPersisted' = lFifoPersisted
   /\ ckptFOwner' = fOwner
   /\ ckptFHot' = fHot
   /\ ckptFCold' = fCold
   /\ ckptFInProg' = fInProg
   /\ ckptFSeq' = fSeq
+  /\ ckptFFifoPersisted' = fFifoPersisted
   /\ ckptFEvictMetaSeq' = fEvictMetaSeq
   /\ ckptTombDead' = tombDead
   /\ ckptOtherReady' = otherReady
   /\ ckptScopePaused' = scopePaused
   /\ postCkptOps' = <<>>
   /\ UNCHANGED <<
-       lResident, lHot, lInProg, lSeq,
-       fOwner, fHot, fCold, fInProg, fSeq, fEvictMetaSeq, fCancelClearedSeq,
+       lResident, lHot, lInProg, lSeq, lFifoPersisted,
+       fOwner, fHot, fCold, fInProg, fSeq, fFifoPersisted, fEvictMetaSeq, fCancelClearedSeq,
        fPendingCancel, fEvictPrep,
        tombDead, otherReady, scopePaused,
        hubPtr, hubOverflowed, hubExtDirty,
@@ -745,8 +806,14 @@ CrashAndRestore ==
            ELSE ckptLInProg
          rLEmpty == rLHot = {} /\ rLInProg = {}
          rLResident == ~rLEmpty
+         rLFifo ==
+           IF ~PersistFIFOOutsideDesc THEN FALSE
+           ELSE IF op = "enq1_seq" THEN TRUE
+           ELSE IF op \in {"ack1", "ack2", "cancel_ptr", "bulk_cancel"} /\ rLEmpty /\ BugFIFODroppedOnDescRelease THEN FALSE
+           ELSE ckptLFifoPersisted
          rLSeq ==
            IF rLEmpty THEN FALSE
+           ELSE IF PersistFIFOOutsideDesc THEN rLFifo
            ELSE IF op = "enq1_seq" THEN TRUE
            ELSE IF op = "enq2_nonseq" THEN
              IF ckptLResident /\ (ckptLHot # {} \/ ckptLInProg # {}) THEN ckptLSeq ELSE FALSE
@@ -768,7 +835,7 @@ CrashAndRestore ==
            ELSE IF op = "bulk_cancel" THEN ckptFInProg \ {1}
            ELSE ckptFInProg
          rFCold ==
-           IF op = "cancel_ptr" /\ ckptFOwner = "dram" THEN {}
+           IF ~PersistFIFOOutsideDesc /\ op = "cancel_ptr" /\ ckptFOwner = "dram" THEN {}
            ELSE ckptFCold
          rFPendingCancel == (op = "cancel_ptr" /\ ckptFOwner = "evicted")
          rFSurvCold == (~rFPendingCancel) /\ ((rFCold \ rTomb) # {})
@@ -781,8 +848,14 @@ CrashAndRestore ==
              IF ckptFOwner = "evicted" THEN "delta" ELSE ckptFOwner
            ELSE IF ckptFOwner = "dram" /\ rFHot = {} /\ rFInProg = {} /\ rFCold = {} THEN "none"
            ELSE ckptFOwner
+         rFFifo ==
+           IF ~PersistFIFOOutsideDesc THEN FALSE
+           ELSE IF op = "enq1_seq" THEN TRUE
+           ELSE IF op \in {"ack1", "ack2", "cancel_ptr", "bulk_cancel"} /\ rFOwner = "none" /\ BugFIFODroppedOnDescRelease THEN FALSE
+           ELSE ckptFFifoPersisted
          rFSeq ==
            IF rFOwner = "none" \/ rFOwner = "evicted" THEN FALSE
+           ELSE IF PersistFIFOOutsideDesc THEN rFFifo
            ELSE IF op = "enq1_seq" THEN TRUE
            ELSE IF op = "enq2_nonseq" THEN
              IF ckptFOwner = "evicted" THEN (ckptFEvictMetaSeq /\ rFSurvCold)
@@ -792,7 +865,7 @@ CrashAndRestore ==
            ELSE IF op = "cancel_ptr" THEN FALSE
            ELSE ckptFSeq
          rFEvictMetaSeq == IF rFOwner \in {"evicted", "delta"} THEN ckptFEvictMetaSeq ELSE FALSE
-         rFCancelCleared == (op = "enq2_nonseq" /\ ckptFOwner = "evicted" /\ ckptFEvictMetaSeq /\ ~rFSurvCold)
+         rFCancelCleared == (~PersistFIFOOutsideDesc /\ op = "enq2_nonseq" /\ ckptFOwner = "evicted" /\ ckptFEvictMetaSeq /\ ~rFSurvCold)
          rScopePaused ==
            IF op = "pause_A" THEN [ckptScopePaused EXCEPT !["A"] = TRUE]
            ELSE IF op = "pause_B" THEN [ckptScopePaused EXCEPT !["B"] = TRUE]
@@ -806,11 +879,13 @@ CrashAndRestore ==
      /\ lHot' = rLHot
      /\ lInProg' = rLInProg
      /\ lSeq' = rLSeq
+     /\ lFifoPersisted' = rLFifo
      /\ fOwner' = rFOwner
      /\ fHot' = rFHot
      /\ fCold' = rFCold
      /\ fInProg' = rFInProg
      /\ fSeq' = rFSeq
+     /\ fFifoPersisted' = rFFifo
      /\ fEvictMetaSeq' = rFEvictMetaSeq
      /\ fCancelClearedSeq' = rFCancelCleared
      /\ fPendingCancel' = rFPendingCancel
@@ -827,8 +902,8 @@ CrashAndRestore ==
      /\ crashedOnce' = TRUE
      /\ postCkptOps' = <<>>
   /\ UNCHANGED <<
-       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq,
-       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFEvictMetaSeq,
+       ckptTaken, ckptLResident, ckptLHot, ckptLInProg, ckptLSeq, ckptLFifoPersisted,
+       ckptFOwner, ckptFHot, ckptFCold, ckptFInProg, ckptFSeq, ckptFFifoPersisted, ckptFEvictMetaSeq,
        ckptTombDead, ckptOtherReady, ckptScopePaused, opsLeft
      >>
 
@@ -872,11 +947,13 @@ TypeOK ==
   /\ lHot \subseteq Items
   /\ lInProg \subseteq Items
   /\ lSeq \in BOOLEAN
+  /\ lFifoPersisted \in BOOLEAN
   /\ fOwner \in {"none", "dram", "evicted", "delta"}
   /\ fHot \subseteq Items
   /\ fCold \subseteq Items
   /\ fInProg \subseteq Items
   /\ fSeq \in BOOLEAN
+  /\ fFifoPersisted \in BOOLEAN
   /\ fEvictMetaSeq \in BOOLEAN
   /\ fCancelClearedSeq \in BOOLEAN
   /\ fPendingCancel \in BOOLEAN
@@ -891,12 +968,15 @@ TypeOK ==
   /\ waiterReadyDirty \in BOOLEAN
   /\ waiterExtDirty \in BOOLEAN
   /\ ckptTaken \in BOOLEAN
+  /\ ckptLFifoPersisted \in BOOLEAN
+  /\ ckptFFifoPersisted \in BOOLEAN
   /\ crashedOnce \in BOOLEAN
 
 \* Invariant 1: Leader (hot) and Follower (asymmetric cold/evicted/delta)
-\* agree on logical sequential mode of pSeq at every committed WAL LSN.
+\* agree on logical sequential/FIFO mode of pSeq at every committed WAL LSN.
 InvReplicaSeqParity ==
-  lSeq = FollowerLogicalSeq
+  /\ LeaderLogicalSeq = FollowerLogicalSeq
+  /\ (PersistFIFOOutsideDesc /\ lResident /\ fOwner \in {"dram", "delta"}) => (lSeq = fSeq)
 
 \* Invariant 2: Once drained (empty backlog and zero in-progress) with no cold
 \* items, sequential pointer is pruned to 0 resident entries and sequential=FALSE.

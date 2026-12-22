@@ -267,7 +267,7 @@ func TestEmbeddedE2E_RetriesBackoffAlwaysAndNeverRetry(t *testing.T) {
 
 func TestEmbeddedE2E_PriorityFactorAndSequentialOrdering(t *testing.T) {
 	shard, err := ssqueue.NewEmbedded("",
-		ssqueue.WithSequentialFunc(func(queue.QueueItem) bool { return true }),
+		ssqueue.WithFIFOFunc(func(queue.QueueItem) bool { return true }),
 		ssqueue.WithClaimBatchSize(4),
 	)
 	require.NoError(t, err)

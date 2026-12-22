@@ -51,9 +51,9 @@ type WALOp struct {
 
 	NowMS int64
 
-	Pointer       queue.PointerKey
-	HasNewPointer bool
-	NewPointer    queue.PointerKey
+	Pointer        queue.PointerKey
+	HasWakePointer bool
+	WakePointer    queue.PointerKey
 
 	ItemID         []byte
 	ItemKey        queue.ItemKey
@@ -285,7 +285,7 @@ func DecodeEnvelopeOps(env partition.MutationEnvelope) ([]WALOp, error) {
 }
 
 const (
-	opBitHasNewPointer uint16 = 1 << iota
+	opBitHasWakePointer uint16 = 1 << iota
 	opBitHasFlags
 	opBitHasAttempt
 	opBitSequential
@@ -298,7 +298,7 @@ const (
 	opBitHasTokenEpoch
 	opBitHasExt
 
-	opKnownBitsMask = opBitHasNewPointer |
+	opKnownBitsMask = opBitHasWakePointer |
 		opBitHasFlags |
 		opBitHasAttempt |
 		opBitSequential |
@@ -340,7 +340,7 @@ func estimateWALOpSize(op *WALOp) int {
 	// reserve space for the fixed fields and the usual extensions.
 	// append handles larger extensions without changing the wire format.
 	n := 176 + queue.PointerKeyWireLen + len(op.ItemID) + len(op.ConstraintKeys) + len(op.Payload) + len(op.ClientID)
-	if op.HasNewPointer {
+	if op.HasWakePointer {
 		n += queue.PointerKeyWireLen
 	}
 	if op.HasToken {
@@ -356,8 +356,11 @@ func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
 	start := len(dst)
 	body := append(dst, byte(op.Kind), 0, 0, 0, 0)
 	var bits uint16
-	if op.HasNewPointer {
-		bits |= opBitHasNewPointer
+	if op.HasWakePointer {
+		if op.Kind != OpWakeGroup {
+			return nil, fmt.Errorf("%w: wake pointer only valid on OpWakeGroup (kind=%d)", ErrCorruptOp, op.Kind)
+		}
+		bits |= opBitHasWakePointer
 	}
 	if op.HasFlags {
 		bits |= opBitHasFlags
@@ -431,8 +434,8 @@ func appendWALOp(dst []byte, op *WALOp) ([]byte, error) {
 	var ptrBuf [queue.PointerKeyWireLen]byte
 	op.Pointer.EncodeCanonical(&ptrBuf)
 	body = append(body, ptrBuf[:]...)
-	if op.HasNewPointer {
-		op.NewPointer.EncodeCanonical(&ptrBuf)
+	if op.HasWakePointer {
+		op.WakePointer.EncodeCanonical(&ptrBuf)
 		body = append(body, ptrBuf[:]...)
 	}
 
@@ -584,13 +587,16 @@ func decodeWALOp(raw []byte, off int, depth int, validateOnly bool) (WALOp, int,
 	ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
 	pos += queue.PointerKeyWireLen
 
-	var newPtr queue.PointerKey
-	hasNewPtr := bits&opBitHasNewPointer != 0
-	if hasNewPtr {
-		if pos+queue.PointerKeyWireLen > len(b) {
-			return WALOp{}, 0, fmt.Errorf("%w: short new pointer", ErrCorruptOp)
+	var wakePtr queue.PointerKey
+	hasWakePtr := bits&opBitHasWakePointer != 0
+	if hasWakePtr {
+		if kind != OpWakeGroup {
+			return WALOp{}, 0, fmt.Errorf("%w: wake pointer bit invalid on op kind %d", ErrCorruptOp, kind)
 		}
-		newPtr = queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
+		if pos+queue.PointerKeyWireLen > len(b) {
+			return WALOp{}, 0, fmt.Errorf("%w: short wake pointer", ErrCorruptOp)
+		}
+		wakePtr = queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
 		pos += queue.PointerKeyWireLen
 	}
 
@@ -796,8 +802,8 @@ func decodeWALOp(raw []byte, off int, depth int, validateOnly bool) (WALOp, int,
 		Kind:                kind,
 		NowMS:               int64(nowU),
 		Pointer:             ptr,
-		HasNewPointer:       hasNewPtr,
-		NewPointer:          newPtr,
+		HasWakePointer:      hasWakePtr,
+		WakePointer:         wakePtr,
 		ItemID:              itemID,
 		ItemKey:             itemKey,
 		GroupID:             groupID,
@@ -865,6 +871,11 @@ type itemBody struct {
 	ItemID              []byte
 	ConstraintKeys      []byte
 	Payload             []byte
+}
+
+// dataLen is the number of bytes that a claim response copies from the body.
+func (b *itemBody) dataLen() int64 {
+	return int64(len(b.ItemID)) + int64(len(b.ConstraintKeys)) + int64(len(b.Payload))
 }
 
 func encodeItemBody(b itemBody) []byte {
@@ -955,4 +966,37 @@ func decodeItemBody(raw []byte) (itemBody, error) {
 func IsSingleEnqueueEnvelope(env partition.MutationEnvelope) bool {
 	return env.BatchCount == 1 && len(env.Payload) >= 6 && env.Payload[0] == walBatchVersion &&
 		binary.BigEndian.Uint32(env.Payload[1:5]) == 1 && OpKind(env.Payload[5]) == OpEnqueue
+}
+
+// IsDrainEnvelope reports whether every op in env runs or finishes work that is
+// already in the queue.  a full disk must still admit these ops, else a finished
+// job cannot be acked and runs again when its lease expires.  an op that adds an
+// item or a new payload makes the whole envelope false.
+func IsDrainEnvelope(env partition.MutationEnvelope) bool {
+	ops, err := DecodeEnvelopeOps(env)
+	if err != nil {
+		return false
+	}
+	for i := range ops {
+		switch op := &ops[i]; op.Kind {
+		case OpClaim, OpConfirmLease, OpExtendLease, OpAckLease, OpUnclaim, OpScavenge,
+			OpCancelItem, OpCancelGroup, OpBulkCancel, OpCancelPointer,
+			OpParkBucket, OpWakeGroup, OpReleaseSingleton:
+		case OpRequeue:
+			if op.ReplacePayload {
+				return false
+			}
+		case OpCommitLease:
+			if len(op.Items) > 0 {
+				return false
+			}
+		case OpMutateItemByID:
+			if !op.MutateDelete {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }

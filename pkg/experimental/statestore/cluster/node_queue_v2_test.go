@@ -63,6 +63,7 @@ type queueV2TCPClusterOpts struct {
 	queuePartCount int
 	rf             int
 	clk            *offsetWallClock
+	leaseTTL       time.Duration
 	mutateNodeCfg  func(nodeID string, cfg *NodeConfig)
 }
 
@@ -100,6 +101,9 @@ func newQueueV2TCPCluster(t *testing.T, opts queueV2TCPClusterOpts) *queueV2TCPC
 	}
 
 	leaseTTL := 800 * time.Millisecond
+	if opts.leaseTTL > 0 {
+		leaseTTL = opts.leaseTTL
+	}
 	maxDrift := 50 * time.Millisecond
 	reportInterval := 75 * time.Millisecond
 
@@ -172,6 +176,8 @@ func newQueueV2TCPCluster(t *testing.T, opts queueV2TCPClusterOpts) *queueV2TCPC
 		LeaseTTL:     leaseTTL,
 		MaxDrift:     maxDrift,
 		StepInterval: 50 * time.Millisecond,
+		// zero keeps the default.
+		NodeDeadAfter: opts.leaseTTL,
 	})
 
 	nodes := make(map[string]*Node, opts.numNodes)

@@ -1,13 +1,17 @@
 package queuev2
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"math"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
@@ -17,9 +21,42 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
 
+var (
+	hasAfterRestorePurgeHook atomic.Bool
+	afterRestorePurgeHooksMu sync.Mutex
+	afterRestorePurgeHooks   map[*coldstore.Store]func() error
+)
+
+// setAfterRestorePurgeHookForTest registers a per-coldstore hook invoked
+// strictly after PurgeAboveSeq and before CommitCheckpointCut inside
+// RestoreFromCheckpoint. Safe for parallel tests under -race.
+func setAfterRestorePurgeHookForTest(cs *coldstore.Store, fn func() error) {
+	afterRestorePurgeHooksMu.Lock()
+	defer afterRestorePurgeHooksMu.Unlock()
+	if fn == nil {
+		delete(afterRestorePurgeHooks, cs)
+		hasAfterRestorePurgeHook.Store(len(afterRestorePurgeHooks) > 0)
+		return
+	}
+	if afterRestorePurgeHooks == nil {
+		afterRestorePurgeHooks = make(map[*coldstore.Store]func() error)
+	}
+	afterRestorePurgeHooks[cs] = fn
+	hasAfterRestorePurgeHook.Store(true)
+}
+
+func getAfterRestorePurgeHookForTest(cs *coldstore.Store) func() error {
+	if !hasAfterRestorePurgeHook.Load() {
+		return nil
+	}
+	afterRestorePurgeHooksMu.Lock()
+	defer afterRestorePurgeHooksMu.Unlock()
+	return afterRestorePurgeHooks[cs]
+}
+
 const (
 	checkpointMagic   uint32 = 0x51563243 // "QV2C"
-	checkpointVersion uint16 = 3
+	checkpointVersion uint16 = 5
 	maxPreallocCap           = 256
 )
 
@@ -116,10 +153,12 @@ type checkpointSnapshot struct {
 	pointerPriorities []ckptPtrPrio
 	scopePauses       []ckptScopePause
 	groupPtrs         []ckptGroupPtrEntry
+	fifoPointers      []queue.PointerKey
 
 	seenEntries []seenRingEntry
 	seenMaxSec  uint32
 	runSnaps    []trackedRunSnapshot
+	pendingCut  coldstore.CheckpointCut
 }
 
 // Checkpoint flushes and syncs coldstore, prunes superseded tombstones,
@@ -147,6 +186,96 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	p.checkpointMu.Lock()
 	defer p.checkpointMu.Unlock()
 
+	// P0-1 & P1-1: Before Phase 1, check closed/incomplete state, enforce
+	// pending external checkpoint sequencing, purge any uncheckpointed cold
+	// rows left by a crash between Phase 2a and 2b, and drain any prior
+	// Phase 2b/2c InFlightCut whose CommitCheckpointCut or SyncDir failed.
+	p.commitMu.Lock()
+	if p.closed {
+		p.commitMu.Unlock()
+		return CheckpointInfo{}, queue.ErrClosed
+	}
+	if err := p.applyIncompleteLocked(); err != nil {
+		p.commitMu.Unlock()
+		return CheckpointInfo{}, err
+	}
+	needsPurge := !p.hasCheckpointed && p.needsUncheckpointedPurge
+	hasPendingExt := p.hasPendingExternalCut
+	pendingExtSeq := p.pendingExternalCut.CutSeq
+	p.commitMu.Unlock()
+
+	if p.cfg.FS == nil && hasPendingExt {
+		return CheckpointInfo{}, fmt.Errorf("queue/v2: external checkpoint seq=%d awaiting AckCheckpointPersisted", pendingExtSeq)
+	}
+	if needsPurge && p.cold != nil {
+		p.coldGateMu.Lock()
+		p.commitMu.Lock()
+		if p.closed {
+			p.commitMu.Unlock()
+			p.coldGateMu.Unlock()
+			return CheckpointInfo{}, queue.ErrClosed
+		}
+		if err := p.applyIncompleteLocked(); err != nil {
+			p.commitMu.Unlock()
+			p.coldGateMu.Unlock()
+			return CheckpointInfo{}, err
+		}
+		if !p.hasCheckpointed && p.needsUncheckpointedPurge {
+			if err := p.cold.PurgeAboveSeq(ctx, 0); err != nil {
+				p.commitMu.Unlock()
+				p.coldGateMu.Unlock()
+				return CheckpointInfo{}, err
+			}
+			p.needsUncheckpointedPurge = false
+		}
+		p.commitMu.Unlock()
+		p.coldGateMu.Unlock()
+	}
+	if p.cfg.FS != nil && p.cold != nil {
+		if pendingCut, hasPending := p.cold.InFlightCut(); hasPending {
+			// Ensure the renamed checkpoint.bin directory entry is fsynced on
+			// disk BEFORE committing pendingCut to Pebble, in case the prior
+			// attempt failed in fs.SyncDir() right after fs.Rename succeeded.
+			if err := p.cfg.FS.SyncDir(); err != nil {
+				return CheckpointInfo{}, err
+			}
+			var retryFlushErr error
+			if err := p.cold.CommitCheckpointCut(ctx, pendingCut); err != nil {
+				if !errors.Is(err, coldstore.ErrCutAppliedFlushFailed) {
+					return CheckpointInfo{}, err
+				}
+				retryFlushErr = err
+			}
+			if retryFlushErr == nil && p.cold.WALReclaimFloor() != 0 {
+				if err := p.cold.FlushIndex(ctx); err != nil {
+					retryFlushErr = err
+				}
+			}
+			var retryNotifs []readyNotification
+			p.commitMu.Lock()
+			if !p.closed && p.applyErr == nil {
+				_ = p.finishAppliedCutLocked(ctx, partition.PartitionSeq(pendingCut.CutSeq), 0, false, &retryNotifs)
+				p.hasPendingExternalCut = false
+				p.pendingExternalCut = coldstore.CheckpointCut{}
+				p.dirtyCheckpoint = true
+			}
+			p.commitMu.Unlock()
+			p.dispatchReadyNotifications(retryNotifs)
+			if retryFlushErr != nil {
+				return CheckpointInfo{}, retryFlushErr
+			}
+		}
+	}
+
+	// Flush any buffered coldlog spill chunks before Phase 1 reconciliation when
+	// dirty cold cancel QIDs are queued on the primary so ReadPayloadBatch has
+	// durable PayloadRefs even when Single-Cut overlay pins WALReclaimFloor > 0.
+	if p.cold != nil && p.Role() != RoleFollower && p.tracker.hasDirtyColdCancelQIDs() && p.cold.Stats().SpillPoolInUseBytes > 0 {
+		if err := p.cold.FlushAndSync(ctx); err != nil {
+			return CheckpointInfo{}, err
+		}
+	}
+
 	// Phase 1: Reconcile ghost ColdCount left by CancelGroup/BulkCancel once
 	// RunMaintenanceGC has swept all cold segments empty, then run clean-skip
 	// check and fast in-memory snapshot under commitMu.
@@ -155,8 +284,12 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		p.commitMu.Unlock()
 		return CheckpointInfo{}, queue.ErrClosed
 	}
+	if err := p.applyIncompleteLocked(); err != nil {
+		p.commitMu.Unlock()
+		return CheckpointInfo{}, err
+	}
 	var reconcileNotifs []readyNotification
-	if p.reconcileDirtyColdCancelQIDsLocked(ctx, &reconcileNotifs) || p.tracker.hasDirtyColdCancelQIDs() {
+	if p.reconcileDirtyColdCancelQIDsWithOptionsLocked(ctx, &reconcileNotifs, true) || p.tracker.hasDirtyColdCancelQIDs() {
 		p.dirtyCheckpoint = true
 	}
 	if (p.liveColdItems.Load() > 0 || p.dirtyCheckpoint) && p.reconcileEmptyColdStoreLocked(&reconcileNotifs) {
@@ -172,7 +305,11 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		p.appliedSeq == p.checkpointSeq &&
 		p.minUncheckpointedWALSeq == 0 &&
 		!p.dirtyCheckpoint &&
-		p.cold.WALReclaimFloor() == 0 {
+		!p.needsUncheckpointedPurge &&
+		p.cold.WALReclaimFloor() == 0 &&
+		!p.cold.HasInFlightCut() &&
+		p.cold.PendingCutSize() == 0 &&
+		p.cold.AppliedCutSeq() >= uint64(p.checkpointSeq) {
 		info := CheckpointInfo{
 			CheckpointSeq:    p.checkpointSeq,
 			CheckpointWALSeq: p.checkpointWALSeq,
@@ -205,6 +342,21 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	}()
 
 	snap := p.captureCheckpointSnapshotLocked(appliedPartSeq, appliedWALSeq, nextQID, epoch)
+	pendingCut, err := p.cold.BeginCheckpointCut(uint64(appliedPartSeq))
+	if err != nil {
+		p.ckptInFlight = false
+		p.dirtyCheckpoint = true
+		p.commitMu.Unlock()
+		p.dispatchReadyNotifications(reconcileNotifs)
+		return CheckpointInfo{}, err
+	}
+	snap.pendingCut = pendingCut
+	cutActive := true
+	defer func() {
+		if cutActive {
+			p.cold.AbortCheckpointCut()
+		}
+	}()
 	p.commitMu.Unlock()
 	p.dispatchReadyNotifications(reconcileNotifs)
 
@@ -218,10 +370,9 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		}
 	}()
 
-	// Phase 2: Copy pinned Arena payloads off commitMu, release the snapshot
-	// pin immediately, flush coldstore, persist monotonic StoreMeta, flush
-	// Pebble index, filter prunable tombstones, encode snapshot, and persist
-	// checkpoint file strictly off commitMu and coldGateMu.
+	// Phase 2a: Copy pinned Arena payloads off commitMu, release the snapshot
+	// pin immediately, flush non-colliding coldstore writes & StoreMeta, filter
+	// prunable cancels, and encode the v4 snapshot (embedding pendingCut).
 	materializeCheckpointArenaPayloads(p.arena, &snap)
 	p.arena.EndSnapshotPin()
 	arenaPinned = false
@@ -242,13 +393,11 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	if err := p.cold.FlushIndex(ctx); err != nil {
 		return CheckpointInfo{}, err
 	}
+	p.forgetRemovedMissingColdRefs(ctx)
 
-	// Only treat noLiveCold as true when no live cold items/segments exist AND
-	// Pebble has no unflushed cold deletes (WALReclaimFloor == 0) so concurrent
-	// Apply deletes cannot cause premature cancel tombstone pruning ahead of
-	// Pebble durability.
 	_, anyLiveManifest := p.minLiveColdSegmentWALSeq()
-	noLiveCold := snap.totalColdDescs == 0 && snap.totalColdInProg == 0 && !anyLiveManifest && p.cold.WALReclaimFloor() == 0
+	noLiveCold := snap.totalColdDescs == 0 && snap.totalColdInProg == 0 &&
+		!anyLiveManifest && p.cold.WALReclaimFloor() == 0 && len(snap.pendingCut.Rewrites) == 0
 	filterSnapshotCancels(&snap, uint64(appliedPartSeq), snap.minInProgEnqSeq, noLiveCold)
 
 	data, err := encodeCheckpointSnapshot(&snap)
@@ -256,19 +405,48 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		return CheckpointInfo{}, err
 	}
 
+	// Phase 2b: Atomically replace checkpoint.bin with the v4 snapshot.
+	// Once fs.Rename swaps checkpoint.bin on disk, NEVER call AbortCheckpointCut
+	// even if fs.SyncDir or Phase 2c subsequently fails — keeping inFlightCut
+	// pinned guarantees PreCkptImmutable until the next Checkpoint or reopen
+	// drains it cleanly.
+	var phase2cFlushErr error
 	if p.cfg.FS != nil {
-		if err := writeCheckpointFileAtomic(p.cfg.FS, p.cfg.CheckpointPath, data); err != nil {
+		renamed, err := writeCheckpointFileAtomic(p.cfg.FS, p.cfg.CheckpointPath, data)
+		if renamed {
+			cutActive = false
+		}
+		if err != nil {
 			return CheckpointInfo{}, err
+		}
+
+		// Phase 2c: Strictly after checkpoint.bin is durable, invoke optional
+		// test hook and commit pendingCut atomically to Pebble (advancing
+		// 0x7C|0x08 AppliedCutSeq = appliedPartSeq).
+		if p.beforeCommitCutHook != nil {
+			if err := p.beforeCommitCutHook(); err != nil {
+				return CheckpointInfo{}, err
+			}
+		}
+		if err := p.cold.CommitCheckpointCut(ctx, snap.pendingCut); err != nil {
+			if !errors.Is(err, coldstore.ErrCutAppliedFlushFailed) {
+				return CheckpointInfo{}, err
+			}
+			// Cut is already committed to Pebble memtable (AppliedCutSeq == appliedPartSeq)
+			// and checkpoint.bin is durable; finish Phase 3 watermark advancement so
+			// AppliedCutSeq <= CheckpointSeq always holds while WALReclaimFloor stays
+			// pinned until a subsequent FlushIndex succeeds.
+			phase2cFlushErr = err
+		}
+		if phase2cFlushErr == nil && p.cold.WALReclaimFloor() != 0 {
+			if err := p.cold.FlushIndex(ctx); err != nil {
+				phase2cFlushErr = err
+			}
 		}
 	}
 
-	// Phase 3: Under commitMu, reconcile any ghost ColdCount now that Phase 2
-	// flushed Pebble (WALReclaimFloor == 0), then atomically prune superseded
-	// tombstones (and delete their Pebble keys before unlocking so concurrent
-	// re-cancels/acks at newer seqs can never be clobbered). Watermarks only
-	// advance after all Pebble flushes succeed.
-	needPostMetaFlush := false
-	snapshotChangedInPhase3 := false
+	// Phase 3: Under commitMu, reconcile ghost ColdCount, advance watermarks,
+	// and prune superseded in-memory cancel entries <= appliedPartSeq.
 	var phase3ReconcileNotifs []readyNotification
 	p.commitMu.Lock()
 	if p.closed {
@@ -277,71 +455,21 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 		p.commitMu.Unlock()
 		return CheckpointInfo{}, queue.ErrClosed
 	}
+	if err := p.applyIncompleteLocked(); err != nil {
+		p.commitMu.Unlock()
+		return CheckpointInfo{}, err
+	}
 	if p.cfg.FS != nil {
-		reconciledDirty := p.reconcileDirtyColdCancelQIDsLocked(ctx, &phase3ReconcileNotifs)
-		reconciledEmptyCold := p.reconcileEmptyColdStoreLocked(&phase3ReconcileNotifs)
-		reconciledStranded := p.releaseStrandedEmptyPointersLocked(&phase3ReconcileNotifs)
-		reconciledRuns := p.reconcileCanceledRunsLocked()
-		liveNoLiveCold := p.hasNoLiveColdLocked()
-		liveMinInProg := p.inProg.MinEnqueueSeq()
-		prunedAckKeys := p.tracker.collectPrunableColdAcksUpTo(uint64(appliedPartSeq))
-		prunedCancelKeys, prunedShadow := p.tracker.collectPrunableItemCancelsUpTo(uint64(appliedPartSeq), liveNoLiveCold)
-		prunedRewriteKeys := p.tracker.collectPrunableColdRewritesUpTo(uint64(appliedPartSeq))
-		if p.index != nil && (len(prunedAckKeys) > 0 || len(prunedCancelKeys) > 0 || len(prunedRewriteKeys) > 0) {
-			if err := p.cold.ApplyMetaBatch(ctx, appliedWALSeq, func(w coldstore.IndexWriter) error {
-				var kBuf [itemDeleteKeyLen]byte
-				for _, k := range prunedAckKeys {
-					if err := w.Delete(encodeColdAckKey(&kBuf, k)); err != nil {
-						return err
-					}
-				}
-				for _, k := range prunedCancelKeys {
-					if err := w.Delete(encodeItemDeleteKey(&kBuf, k)); err != nil {
-						return err
-					}
-				}
-				for _, k := range prunedRewriteKeys {
-					if err := w.Delete(encodeColdRewriteKey(&kBuf, k)); err != nil {
-						return err
-					}
-				}
-				return nil
-			}); err != nil {
-				p.commitMu.Unlock()
-				p.dispatchReadyNotifications(phase3ReconcileNotifs)
-				return CheckpointInfo{}, err
-			}
-			needPostMetaFlush = true
-		}
-		p.tracker.deletePrunedColdAcks(prunedAckKeys, uint64(appliedPartSeq))
-		p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(appliedPartSeq), liveNoLiveCold)
-		p.tracker.deletePrunedColdRewrites(prunedRewriteKeys, uint64(appliedPartSeq))
-		prunedScope := p.tracker.pruneScopeCancelsUpTo(uint64(appliedPartSeq), liveMinInProg, liveNoLiveCold)
-		// Only mark the checkpoint dirty if Phase 3 reconciled descriptors,
-		// left remaining dirty cold-cancel QIDs, or pruned shadow/scope cancels
-		// still encoded into the Phase 2 snapshot.
-		snapshotChangedInPhase3 = reconciledDirty || reconciledEmptyCold || reconciledStranded || reconciledRuns || p.tracker.hasDirtyColdCancelQIDs() ||
-			(liveNoLiveCold && !noLiveCold && (prunedScope || prunedShadow))
-
-		if !needPostMetaFlush {
-			if appliedPartSeq > p.checkpointSeq {
-				p.checkpointSeq = appliedPartSeq
-			}
-			if appliedWALSeq > p.checkpointWALSeq {
-				p.checkpointWALSeq = appliedWALSeq
-			}
-			p.hasCheckpointed = true
-			p.minUncheckpointedWALSeq = p.ckptInFlightMinWALSeq
-			p.dirtyCheckpoint = p.ckptInFlightDirty || snapshotChangedInPhase3
-			clear(p.reconciledColdQIDs)
-			clear(p.unreconciledColdQIDs)
-			p.pendingRewriteDeletes = nil
-			p.pruneRecoveredColdPostCkptLocked(uint64(appliedPartSeq))
-			clearInFlight = false
-			p.ckptInFlight = false
-		}
+		snapshotChangedInPhase3 := p.finishAppliedCutLocked(ctx, appliedPartSeq, appliedWALSeq, noLiveCold, &phase3ReconcileNotifs)
+		p.minUncheckpointedWALSeq = p.ckptInFlightMinWALSeq
+		p.dirtyCheckpoint = p.ckptInFlightDirty || snapshotChangedInPhase3 || phase2cFlushErr != nil
+		clearInFlight = false
+		p.ckptInFlight = false
 	} else {
-		if p.reconcileDirtyColdCancelQIDsLocked(ctx, &phase3ReconcileNotifs) ||
+		p.pendingExternalCut = snap.pendingCut
+		p.hasPendingExternalCut = true
+		cutActive = false
+		if p.reconcileDirtyColdCancelQIDsWithOptionsLocked(ctx, &phase3ReconcileNotifs, false) ||
 			p.reconcileEmptyColdStoreLocked(&phase3ReconcileNotifs) ||
 			p.releaseStrandedEmptyPointersLocked(&phase3ReconcileNotifs) ||
 			p.reconcileCanceledRunsLocked() ||
@@ -353,34 +481,8 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	}
 	p.commitMu.Unlock()
 	p.dispatchReadyNotifications(phase3ReconcileNotifs)
-
-	// Phase 4: When Phase 3 deleted Pebble tombstone keys, flush Pebble off
-	// commitMu before advancing checkpoint watermarks and clearing dirty flags.
-	if needPostMetaFlush {
-		if err := p.cold.FlushIndex(ctx); err != nil {
-			return CheckpointInfo{}, err
-		}
-		p.commitMu.Lock()
-		clearInFlight = false
-		p.ckptInFlight = false
-		if p.closed {
-			p.commitMu.Unlock()
-			return CheckpointInfo{}, queue.ErrClosed
-		}
-		if appliedPartSeq > p.checkpointSeq {
-			p.checkpointSeq = appliedPartSeq
-		}
-		if appliedWALSeq > p.checkpointWALSeq {
-			p.checkpointWALSeq = appliedWALSeq
-		}
-		p.hasCheckpointed = true
-		p.minUncheckpointedWALSeq = p.ckptInFlightMinWALSeq
-		p.dirtyCheckpoint = p.ckptInFlightDirty || snapshotChangedInPhase3
-		clear(p.reconciledColdQIDs)
-		clear(p.unreconciledColdQIDs)
-		p.pendingRewriteDeletes = nil
-		p.pruneRecoveredColdPostCkptLocked(uint64(appliedPartSeq))
-		p.commitMu.Unlock()
+	if phase2cFlushErr != nil {
+		return CheckpointInfo{}, phase2cFlushErr
 	}
 
 	return CheckpointInfo{
@@ -392,6 +494,43 @@ func (p *Partition) Checkpoint(ctx context.Context) (CheckpointInfo, error) {
 	}, nil
 }
 
+// finishAppliedCutLocked advances Partition checkpoint watermarks and prunes
+// superseded cancel entries up to appliedPartSeq after both checkpoint.bin
+// (or external snapshot) and CommitCheckpointCut's Pebble Apply have succeeded.
+// Caller holds p.commitMu.
+func (p *Partition) finishAppliedCutLocked(
+	ctx context.Context,
+	appliedPartSeq partition.PartitionSeq,
+	appliedWALSeq uint64,
+	snapshotNoLiveCold bool,
+	notifications *[]readyNotification,
+) bool {
+	reconciledDirty := p.reconcileDirtyColdCancelQIDsWithOptionsLocked(ctx, notifications, false)
+	reconciledEmptyCold := p.reconcileEmptyColdStoreLocked(notifications)
+	reconciledStranded := p.releaseStrandedEmptyPointersLocked(notifications)
+	reconciledRuns := p.reconcileCanceledRunsLocked()
+	liveNoLiveCold := p.hasNoLiveColdLocked()
+	liveMinInProg := p.inProg.MinEnqueueSeq()
+	prunedCancelKeys, prunedShadow := p.tracker.collectPrunableItemCancelsUpTo(uint64(appliedPartSeq), liveNoLiveCold)
+	// Bump coldMutateGen before pruning in-memory cancel records so any
+	// concurrent ClaimBatch that scanned before pruning re-verifies.
+	p.coldMutateGen.Add(1)
+	p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(appliedPartSeq), liveNoLiveCold)
+	prunedScope := p.tracker.pruneScopeCancelsUpTo(uint64(appliedPartSeq), liveMinInProg, liveNoLiveCold)
+	snapshotChanged := reconciledDirty || reconciledEmptyCold || reconciledStranded || reconciledRuns || p.tracker.hasDirtyColdCancelQIDs() ||
+		(liveNoLiveCold && !snapshotNoLiveCold && (prunedScope || prunedShadow))
+
+	if appliedPartSeq > p.checkpointSeq {
+		p.checkpointSeq = appliedPartSeq
+	}
+	if appliedWALSeq > p.checkpointWALSeq {
+		p.checkpointWALSeq = appliedWALSeq
+	}
+	p.hasCheckpointed = true
+	p.needsUncheckpointedPurge = false
+	return snapshotChanged
+}
+
 const maxDirtyColdReconcilePerTick = 256
 
 // reconcileDirtyColdCancelQIDsLocked reconciles exact unclaimed live ColdCount
@@ -400,9 +539,10 @@ const maxDirtyColdReconcilePerTick = 256
 // in the same partition. Caller holds p.commitMu; stripe locks are always
 // released before calling p.cold to preserve strict lockrank ordering.
 func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, notifications *[]readyNotification) bool {
-	if p.cold.WALReclaimFloor() != 0 {
-		return false
-	}
+	return p.reconcileDirtyColdCancelQIDsWithOptionsLocked(ctx, notifications, true)
+}
+
+func (p *Partition) reconcileDirtyColdCancelQIDsWithOptionsLocked(ctx context.Context, notifications *[]readyNotification, allowColdDelete bool) bool {
 	batch := p.tracker.peekDirtyColdCancelBatch(maxDirtyColdReconcilePerTick)
 	if len(batch) == 0 {
 		return false
@@ -486,6 +626,19 @@ func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, noti
 		metaFilteredBuf = metaFilteredBuf[:0]
 		filtered, needPayloadCheck := p.tracker.filterColdCandidatesMeta(ptr, unclaimedBuf, metaFilteredBuf)
 
+		// Collect cold rows canceled by rules that RunMaintenanceGC cannot sweep
+		// on its own (windowed BulkCancel and shadow itemCancels, which do not
+		// write 0x7C|0x02 or 0x7C|0x03 watermarks to coldstore) so they are
+		// deleted via Single-Cut overlay and their segments recycle cleanly.
+		var toDelete []coldstore.ColdItem
+		if len(filtered) < len(unclaimedBuf) && p.tracker.hasAnyItemCancelAtomic.Load() {
+			for _, ci := range unclaimedBuf {
+				if ci.Flags&queue.ItemFlagFinalize == 0 && p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq) {
+					toDelete = append(toDelete, ci)
+				}
+			}
+		}
+
 		var exactLiveCount uint32
 		exactMinAtMS := desc.EmptyWatermarkMS
 		var exactMinSeq uint64
@@ -517,6 +670,7 @@ func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, noti
 						}
 					}
 					if !alive {
+						toDelete = append(toDelete, ci)
 						continue
 					}
 				}
@@ -532,12 +686,16 @@ func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, noti
 			for idx, ci := range filtered {
 				isFin := ci.Flags&queue.ItemFlagFinalize != 0
 				if !isFin && (ci.GroupIDHash == 0 || p.tracker.hasWindowedBulkCancelForScopeAt(ptr.Scope.L4, ci.EnqueueSeq)) {
+					if ci.Ref.SegmentID == 0 {
+						skipApply = true
+						break
+					}
 					needRefs = append(needRefs, ci.Ref)
 					needPos = append(needPos, idx)
 				}
 			}
 			canceledIdx := make(map[int]struct{}, len(needPos))
-			if len(needRefs) > 0 {
+			if !skipApply && len(needRefs) > 0 {
 				if err := func() error {
 					lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), needRefs)
 					if rerr != nil {
@@ -563,6 +721,7 @@ func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, noti
 			if !skipApply {
 				for idx, ci := range filtered {
 					if _, canceled := canceledIdx[idx]; canceled {
+						toDelete = append(toDelete, ci)
 						continue
 					}
 					if exactLiveCount == 0 {
@@ -576,6 +735,26 @@ func (p *Partition) reconcileDirtyColdCancelQIDsLocked(ctx context.Context, noti
 
 		if skipApply {
 			continue
+		}
+
+		if len(toDelete) > 0 {
+			if !allowColdDelete {
+				// Leave dirtyColdCancelQID armed so the next Checkpoint's Phase 1
+				// deletes these rows into activeCut BEFORE BeginCheckpointCut,
+				// keeping post-checkpoint PendingCutSize() == 0.
+				continue
+			}
+			p.coldMutateGen.Add(1)
+			for _, ci := range toDelete {
+				if derr := p.cold.DeleteItemWithWALSeq(ctx, qid, ci.AtMS, ci.ItemKey, ci.EnqueueSeq, 0); derr != nil {
+					skipApply = true
+					break
+				}
+			}
+			if skipApply {
+				continue
+			}
+			reconciledAny = true
 		}
 
 		st.mu.Lock()
@@ -708,15 +887,6 @@ func (p *Partition) releaseStrandedEmptyPointersLocked(notifications *[]readyNot
 	return releasedAny
 }
 
-func (p *Partition) pruneRecoveredColdPostCkptLocked(maxSeq uint64) {
-	for k := range p.recoveredColdPostCkpt {
-		if k.enqueueSeq <= maxSeq {
-			delete(p.recoveredColdPostCkpt, k)
-		}
-	}
-	p.tracker.pruneRecoveryMetaUpTo(maxSeq)
-}
-
 // reconcileCanceledRunsLocked removes stale non-finalizing tracked runs once
 // the partition is drained without mutating logical queue state off-WAL.
 // Caller holds commitMu.
@@ -825,10 +995,39 @@ func filterSnapshotCancels(snap *checkpointSnapshot, maxPartSeq, minInProgEnqSeq
 // is nil) as durable so CheckpointSeq and WALReclaimFloor can advance safely
 // and superseded tombstones can be pruned atomically.
 func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptWALSeq uint64) {
+	p.checkpointMu.Lock()
+	defer p.checkpointMu.Unlock()
 	p.commitMu.Lock()
 	defer p.commitMu.Unlock()
-	if p.closed {
+	if p.closed || p.applyErr != nil {
 		return
+	}
+	if !p.hasCheckpointed && p.needsUncheckpointedPurge && p.cold != nil {
+		if err := p.cold.PurgeAboveSeq(context.Background(), 0); err != nil {
+			return
+		}
+		p.needsUncheckpointedPurge = false
+	}
+	var ackFlushErr error
+	if p.hasPendingExternalCut {
+		if p.pendingExternalCut.CutSeq != uint64(ckptSeq) {
+			return
+		}
+		if err := p.cold.CommitCheckpointCut(context.Background(), p.pendingExternalCut); err != nil {
+			if !errors.Is(err, coldstore.ErrCutAppliedFlushFailed) {
+				// Cut did NOT commit to Pebble: preserve hasPendingExternalCut = true
+				// and do NOT advance checkpointSeq or prune cancels.
+				return
+			}
+			ackFlushErr = err
+		}
+		if ackFlushErr == nil && p.cold.WALReclaimFloor() != 0 {
+			if err := p.cold.FlushIndex(context.Background()); err != nil {
+				ackFlushErr = err
+			}
+		}
+		p.hasPendingExternalCut = false
+		p.pendingExternalCut = coldstore.CheckpointCut{}
 	}
 	if ckptSeq > p.checkpointSeq {
 		p.checkpointSeq = ckptSeq
@@ -837,6 +1036,10 @@ func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptW
 		p.checkpointWALSeq = ckptWALSeq
 	}
 	p.hasCheckpointed = true
+	p.needsUncheckpointedPurge = false
+	if ackFlushErr != nil {
+		p.dirtyCheckpoint = true
+	}
 	if p.minUncheckpointedWALSeq != 0 && p.minUncheckpointedWALSeq <= ckptWALSeq {
 		if p.lastAppliedWALSeq <= ckptWALSeq {
 			p.minUncheckpointedWALSeq = 0
@@ -846,43 +1049,12 @@ func (p *Partition) AckCheckpointPersisted(ckptSeq partition.PartitionSeq, ckptW
 	}
 	liveNoLiveCold := p.hasNoLiveColdLocked()
 	liveMinInProg := p.inProg.MinEnqueueSeq()
-	prunedAckKeys := p.tracker.collectPrunableColdAcksUpTo(uint64(ckptSeq))
 	prunedCancelKeys, _ := p.tracker.collectPrunableItemCancelsUpTo(uint64(ckptSeq), liveNoLiveCold)
-	prunedRewriteKeys := p.tracker.collectPrunableColdRewritesUpTo(uint64(ckptSeq))
-	metaDeleted := true
-	if p.index != nil && (len(prunedAckKeys) > 0 || len(prunedCancelKeys) > 0 || len(prunedRewriteKeys) > 0) {
-		if err := p.cold.ApplyMetaBatch(context.Background(), ckptWALSeq, func(w coldstore.IndexWriter) error {
-			var kBuf [itemDeleteKeyLen]byte
-			for _, k := range prunedAckKeys {
-				if err := w.Delete(encodeColdAckKey(&kBuf, k)); err != nil {
-					return err
-				}
-			}
-			for _, k := range prunedCancelKeys {
-				if err := w.Delete(encodeItemDeleteKey(&kBuf, k)); err != nil {
-					return err
-				}
-			}
-			for _, k := range prunedRewriteKeys {
-				if err := w.Delete(encodeColdRewriteKey(&kBuf, k)); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
-			metaDeleted = false
-		}
-	}
-	if metaDeleted {
-		p.tracker.deletePrunedColdAcks(prunedAckKeys, uint64(ckptSeq))
-		p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(ckptSeq), liveNoLiveCold)
-		p.tracker.deletePrunedColdRewrites(prunedRewriteKeys, uint64(ckptSeq))
-	}
+	// Bump coldMutateGen before pruning in-memory cancel records so any
+	// concurrent ClaimBatch that scanned before pruning re-verifies.
+	p.coldMutateGen.Add(1)
+	p.tracker.deletePrunedItemCancels(prunedCancelKeys, uint64(ckptSeq), liveNoLiveCold)
 	p.tracker.pruneScopeCancelsUpTo(uint64(ckptSeq), liveMinInProg, liveNoLiveCold)
-	clear(p.reconciledColdQIDs)
-	clear(p.unreconciledColdQIDs)
-	p.pendingRewriteDeletes = nil
-	p.pruneRecoveredColdPostCkptLocked(uint64(ckptSeq))
 }
 
 // RestoreFromCheckpoint verifies CRC32C and loads a serialized v3 checkpoint
@@ -1555,9 +1727,201 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	}
 	lastAppliedNowMS := int64(lastNowU)
 
+	// Decode embedded Single-Cut pendingCut (v4).
+	var pendingCut coldstore.CheckpointCut
+	pendingCut.CutSeq, err = readU64()
+	if err != nil {
+		return err
+	}
+	pendingCut.CutGen, err = readU64()
+	if err != nil {
+		return err
+	}
+	delCnt, err := readU32()
+	if err != nil {
+		return err
+	}
+	if delCnt > 0 {
+		pendingCut.Deletes = make([]coldstore.DeferredDelete, 0, min(int(delCnt), maxPreallocCap))
+		for i := uint32(0); i < delCnt; i++ {
+			qid, err := readU64()
+			if err != nil {
+				return err
+			}
+			atU, err := readU64()
+			if err != nil {
+				return err
+			}
+			if pos+16 > len(b) {
+				return fmt.Errorf("%w: short pendingCut delete itemKey", ErrCorruptCheckpoint)
+			}
+			var ik queue.ItemKey
+			copy(ik[:], b[pos:pos+16])
+			pos += 16
+			enqSeq, err := readU64()
+			if err != nil {
+				return err
+			}
+			pendingCut.Deletes = append(pendingCut.Deletes, coldstore.DeferredDelete{
+				QueueID:    qid,
+				AtMS:       int64(atU),
+				ItemKey:    ik,
+				EnqueueSeq: enqSeq,
+			})
+		}
+	}
+	rwCnt, err := readU32()
+	if err != nil {
+		return err
+	}
+	if rwCnt > 0 {
+		pendingCut.Rewrites = make([]coldstore.ColdItem, 0, min(int(rwCnt), maxPreallocCap))
+		for i := uint32(0); i < rwCnt; i++ {
+			qid, err := readU64()
+			if err != nil {
+				return err
+			}
+			atU, err := readU64()
+			if err != nil {
+				return err
+			}
+			if pos+16 > len(b) {
+				return fmt.Errorf("%w: short pendingCut rewrite itemKey", ErrCorruptCheckpoint)
+			}
+			var ik queue.ItemKey
+			copy(ik[:], b[pos:pos+16])
+			pos += 16
+			enqSeq, err := readU64()
+			if err != nil {
+				return err
+			}
+			walSeq, err := readU64()
+			if err != nil {
+				return err
+			}
+			att, err := readU16()
+			if err != nil {
+				return err
+			}
+			fl, err := readU16()
+			if err != nil {
+				return err
+			}
+			encLen, err := readU32()
+			if err != nil {
+				return err
+			}
+			gHash, err := readU64()
+			if err != nil {
+				return err
+			}
+			segID, err := readU64()
+			if err != nil {
+				return err
+			}
+			off, err := readU32()
+			if err != nil {
+				return err
+			}
+			length, err := readU32()
+			if err != nil {
+				return err
+			}
+			refCRC, err := readU32()
+			if err != nil {
+				return err
+			}
+			pendingCut.Rewrites = append(pendingCut.Rewrites, coldstore.ColdItem{
+				QueueID:     qid,
+				AtMS:        int64(atU),
+				ItemKey:     ik,
+				EnqueueSeq:  enqSeq,
+				WALSeq:      walSeq,
+				Attempt:     att,
+				Flags:       fl,
+				EncodedLen:  encLen,
+				GroupIDHash: gHash,
+				Ref: coldlog.PayloadRef{
+					SegmentID: segID,
+					Offset:    off,
+					Length:    length,
+					CRC32C:    refCRC,
+				},
+			})
+		}
+	}
+	gcCnt, err := readU32()
+	if err != nil {
+		return err
+	}
+	if gcCnt > 0 {
+		pendingCut.GroupCancels = make([]coldstore.DeferredCancelEntry, 0, min(int(gcCnt), maxPreallocCap))
+		for i := uint32(0); i < gcCnt; i++ {
+			id, err := readU64()
+			if err != nil {
+				return err
+			}
+			cSeq, err := readU64()
+			if err != nil {
+				return err
+			}
+			pendingCut.GroupCancels = append(pendingCut.GroupCancels, coldstore.DeferredCancelEntry{
+				ID:        id,
+				CancelSeq: cSeq,
+			})
+		}
+	}
+	bcCnt, err := readU32()
+	if err != nil {
+		return err
+	}
+	if bcCnt > 0 {
+		pendingCut.BulkCancels = make([]coldstore.DeferredCancelEntry, 0, min(int(bcCnt), maxPreallocCap))
+		for i := uint32(0); i < bcCnt; i++ {
+			id, err := readU64()
+			if err != nil {
+				return err
+			}
+			cSeq, err := readU64()
+			if err != nil {
+				return err
+			}
+			pendingCut.BulkCancels = append(pendingCut.BulkCancels, coldstore.DeferredCancelEntry{
+				ID:        id,
+				CancelSeq: cSeq,
+			})
+		}
+	}
+
+	// Decode persisted FIFO pointer set (v5, A9).
+	fifoCnt, err := readU32()
+	if err != nil {
+		return err
+	}
+	fifoPointers := make(map[queue.PointerKey]struct{}, min(int(fifoCnt), maxPreallocCap))
+	for i := uint32(0); i < fifoCnt; i++ {
+		if pos+queue.PointerKeyWireLen > len(b) {
+			return fmt.Errorf("%w: short fifo pointer", ErrCorruptCheckpoint)
+		}
+		ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
+		pos += queue.PointerKeyWireLen
+		fifoPointers[ptr] = struct{}{}
+	}
+
 	if pos != len(b) {
 		return fmt.Errorf("%w: trailing %d bytes in checkpoint", ErrCorruptCheckpoint, len(b)-pos)
 	}
+	for _, cd := range descs {
+		if cd.qid == 0 || desc.QueueIDSeqNum(cd.qid) == 0 || desc.QueueIDStripe(cd.qid) != cd.ptr.StripeIndex() {
+			return fmt.Errorf("%w: invalid descriptor queue id %d for stripe %d", ErrCorruptCheckpoint, cd.qid, cd.ptr.StripeIndex())
+		}
+	}
+	for _, ip := range inProgs {
+		if ip.entry.QueueID != 0 && (desc.QueueIDSeqNum(ip.entry.QueueID) == 0 || desc.QueueIDStripe(ip.entry.QueueID) != ip.entry.Pointer.StripeIndex()) {
+			return fmt.Errorf("%w: invalid inprog queue id %d for stripe %d", ErrCorruptCheckpoint, ip.entry.QueueID, ip.entry.Pointer.StripeIndex())
+		}
+	}
+	ckptSeq := partition.PartitionSeq(ckptPartSeqU)
 
 	// Apply decoded state under checkpointMu -> coldGateMu -> commitMu.
 	p.checkpointMu.Lock()
@@ -1566,6 +1930,11 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	defer p.coldGateMu.Unlock()
 	p.commitMu.Lock()
 	defer p.commitMu.Unlock()
+	// the index can contain rows of the failed mutation, and only Open repairs
+	// them.
+	if err := p.applyIncompleteLocked(); err != nil {
+		return err
+	}
 	p.beginTierTransitionLocked()
 	defer p.endTierTransitionLocked()
 
@@ -1578,7 +1947,18 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	}
 	p.pendingQueue = nil
 	p.pendingEnqueueCount.Store(0)
+	if p.hasPendingExternalCut {
+		p.hasPendingExternalCut = false
+		p.pendingExternalCut = coldstore.CheckpointCut{}
+		if p.cold != nil {
+			p.cold.AbortCheckpointCut()
+		}
+	}
 
+	p.missingColdMu.Lock()
+	clear(p.missingColdRefs)
+	p.missingColdRefCount.Store(0)
+	p.missingColdMu.Unlock()
 	p.clearAllProvisionalsLocked()
 	p.itemPtrHint.Clear()
 	for _, oldIP := range p.inProg.Clear() {
@@ -1640,12 +2020,8 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 
 	p.tracker.mu.Lock()
 	p.tracker.itemCancels = itemCancels
-	clear(p.tracker.coldAckTombstones)
-	clear(p.tracker.coldRewriteMarkers)
-	clear(p.tracker.recoveryMaterializedCold)
-	clear(p.tracker.futureGroupHashCancels)
-	clear(p.tracker.futureQIDCancels)
 	p.tracker.groupCancels = groupCancels
+	p.tracker.rebuildGroupCancelHashesLocked()
 	p.tracker.bulkCancels = bulkCancels
 	p.tracker.pointerCancels = pointerCancels
 	clear(p.tracker.groupPtrs)
@@ -1655,6 +2031,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	clear(p.tracker.scopePriorities)
 	clear(p.tracker.pointerPriorities)
 	clear(p.tracker.scopePauses)
+	p.tracker.fifoPointers = fifoPointers
 	for _, sp := range scopePrios {
 		p.tracker.scopePriorities[sp.k] = sp.v
 	}
@@ -1664,16 +2041,43 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	for _, sp := range scopePauses {
 		p.tracker.scopePauses[sp.k] = sp.v
 	}
+	for _, cd := range descs {
+		if cd.flags&desc.FlagSequential != 0 {
+			p.tracker.fifoPointers[cd.ptr] = struct{}{}
+		}
+	}
 	p.tracker.refreshAtomicFlagsLocked()
 	p.tracker.mu.Unlock()
 
+	// Single-Cut coldstore restore matching QueueV2SingleCut.tla:
+	//   1. Pin durableCutSeq = ckptSeq.
+	//   2. Purge any post-checkpoint Pebble rows (> ckptSeq).
+	//   3. If AppliedCutSeq < ckptSeq (crash between checkpoint.bin rename and
+	//      CommitCheckpointCut), atomically commit checkpoint.bin's pendingCut.
+	if p.cold != nil {
+		p.cold.EnableSingleCut(uint64(ckptSeq))
+		if err := p.cold.PurgeAboveSeq(ctx, uint64(ckptSeq)); err != nil {
+			return err
+		}
+		if hook := getAfterRestorePurgeHookForTest(p.cold); hook != nil {
+			if err := hook(); err != nil {
+				return err
+			}
+		}
+		appliedCutSeq := p.cold.AppliedCutSeq()
+		if appliedCutSeq < uint64(ckptSeq) ||
+			(appliedCutSeq == uint64(ckptSeq) && p.cold.AppliedCutGen() < pendingCut.CutGen) {
+			if err := p.cold.CommitCheckpointCut(ctx, pendingCut); err != nil {
+				return err
+			}
+		}
+	}
+
 	ptrToQID := make(map[queue.PointerKey]uint64, len(descs))
 	spilledAny := false
+	deletedDirect := false
 	var maxRestoredQIDSeq uint64
 	for _, cd := range descs {
-		if cd.qid == 0 || desc.QueueIDSeqNum(cd.qid) == 0 || desc.QueueIDStripe(cd.qid) != cd.ptr.StripeIndex() {
-			return fmt.Errorf("%w: invalid descriptor queue id %d for stripe %d", ErrCorruptCheckpoint, cd.qid, cd.ptr.StripeIndex())
-		}
 		if seqNum := desc.QueueIDSeqNum(cd.qid); seqNum > maxRestoredQIDSeq {
 			maxRestoredQIDSeq = seqNum
 		}
@@ -1687,7 +2091,11 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			return err
 		}
 		st.liveQIDs[cd.qid] = struct{}{}
-		if flags := cd.flags &^ desc.FlagParked; flags != 0 {
+		flags := cd.flags &^ desc.FlagParked
+		if p.tracker.isFIFO(cd.ptr) {
+			flags |= desc.FlagSequential
+		}
+		if flags != 0 {
 			_ = st.store.SetFlag(h, flags)
 		}
 		if cd.parked || cd.flags&desc.FlagParked != 0 {
@@ -1722,26 +2130,42 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		st.store.TouchLRU(h)
 		st.mu.Unlock()
 
+		spilledToCold := false
 		for _, sp := range spilled {
 			spilledAny = true
-			body, derr := decodeItemBody(sp.raw)
-			if derr != nil {
-				return derr
+			existing, found, lerr := p.cold.LookupExactItemUnfiltered(ctx, cd.qid, sp.item.ItemKey, sp.item.EnqueueSeq)
+			if lerr != nil {
+				return lerr
 			}
-			if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-				QueueID:     cd.qid,
-				AtMS:        sp.item.AtMS,
-				ItemKey:     sp.item.ItemKey,
-				EnqueueSeq:  sp.item.EnqueueSeq,
-				WALSeq:      ckptWALSeqU,
-				Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
-				Flags:       body.Flags,
-				EncodedLen:  uint32(len(sp.raw)),
-				GroupIDHash: groupIDHash64(body.GroupID),
-				Payload:     sp.raw,
-			}); serr != nil {
-				return serr
+			if found && existing.AtMS != sp.item.AtMS {
+				if derr := p.cold.DeleteDirectForRestore(ctx, cd.qid, existing.AtMS, sp.item.ItemKey, sp.item.EnqueueSeq); derr != nil {
+					return derr
+				}
+				deletedDirect = true
+				found = false
 			}
+			if !found {
+				body, derr := decodeItemBody(sp.raw)
+				if derr != nil {
+					return derr
+				}
+				if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
+					QueueID:     cd.qid,
+					AtMS:        sp.item.AtMS,
+					ItemKey:     sp.item.ItemKey,
+					EnqueueSeq:  sp.item.EnqueueSeq,
+					MutSeq:      uint64(ckptSeq),
+					WALSeq:      ckptWALSeqU,
+					Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
+					Flags:       body.Flags,
+					EncodedLen:  uint32(len(sp.raw)),
+					GroupIDHash: groupIDHash64(body.GroupID),
+					Payload:     sp.raw,
+				}); serr != nil {
+					return serr
+				}
+			}
+			spilledToCold = true
 			st.mu.Lock()
 			if h2, d2, ok := st.store.LookupByID(cd.qid); ok {
 				coldCnt := d2.ColdCount() + 1
@@ -1753,7 +2177,7 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		}
 		_ = d
 		p.tracker.noteScopePointer(packedQID, cd.ptr.Scope.L4)
-		if hasRestoredColdCancels && (cd.coldCount > 0 || len(spilled) > 0) && !queue.IsFinalizePointer(cd.ptr) {
+		if hasRestoredColdCancels && (cd.coldCount > 0 || spilledToCold) && !queue.IsFinalizePointer(cd.ptr) {
 			p.tracker.markDirtyColdCancelQID(packedQID)
 		}
 	}
@@ -1776,23 +2200,37 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 			ah, aerr := p.arena.Alloc(e.Pointer.Scope.L1, ip.raw)
 			if aerr != nil {
 				spilledAny = true
-				body, derr := decodeItemBody(ip.raw)
-				if derr != nil {
-					return derr
+				existing, found, lerr := p.cold.LookupExactItemUnfiltered(ctx, e.QueueID, e.ItemKey, e.EnqueueSeq)
+				if lerr != nil {
+					return lerr
 				}
-				if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
-					QueueID:     e.QueueID,
-					AtMS:        e.AtMS,
-					ItemKey:     e.ItemKey,
-					EnqueueSeq:  e.EnqueueSeq,
-					WALSeq:      ckptWALSeqU,
-					Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
-					Flags:       body.Flags,
-					EncodedLen:  uint32(len(ip.raw)),
-					GroupIDHash: groupIDHash64(body.GroupID),
-					Payload:     ip.raw,
-				}); serr != nil {
-					return serr
+				if found && existing.AtMS != e.AtMS {
+					if derr := p.cold.DeleteDirectForRestore(ctx, e.QueueID, existing.AtMS, e.ItemKey, e.EnqueueSeq); derr != nil {
+						return derr
+					}
+					deletedDirect = true
+					found = false
+				}
+				if !found {
+					body, derr := decodeItemBody(ip.raw)
+					if derr != nil {
+						return derr
+					}
+					if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
+						QueueID:     e.QueueID,
+						AtMS:        e.AtMS,
+						ItemKey:     e.ItemKey,
+						EnqueueSeq:  e.EnqueueSeq,
+						MutSeq:      uint64(ckptSeq),
+						WALSeq:      ckptWALSeqU,
+						Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
+						Flags:       body.Flags,
+						EncodedLen:  uint32(len(ip.raw)),
+						GroupIDHash: groupIDHash64(body.GroupID),
+						Payload:     ip.raw,
+					}); serr != nil {
+						return serr
+					}
 				}
 				e.IsCold = true
 				e.HotHandle = 0
@@ -1803,9 +2241,6 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		}
 		p.inProg.Put(e)
 		if e.QueueID != 0 {
-			if desc.QueueIDSeqNum(e.QueueID) == 0 || desc.QueueIDStripe(e.QueueID) != e.Pointer.StripeIndex() {
-				return fmt.Errorf("%w: invalid inprog queue id %d for stripe %d", ErrCorruptCheckpoint, e.QueueID, e.Pointer.StripeIndex())
-			}
 			if seqNum := desc.QueueIDSeqNum(e.QueueID); seqNum > maxRestoredQIDSeq {
 				maxRestoredQIDSeq = seqNum
 			}
@@ -1828,7 +2263,6 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 		p.ownershipEpoch = partition.OwnershipEpoch(epochU)
 		p.epochAtomic.Store(epochU)
 	}
-	ckptSeq := partition.PartitionSeq(ckptPartSeqU)
 	p.checkpointSeq = ckptSeq
 	p.checkpointWALSeq = ckptWALSeqU
 	p.lastAppliedWALSeq = ckptWALSeqU
@@ -1840,17 +2274,37 @@ func (p *Partition) RestoreFromCheckpoint(ctx context.Context, data []byte) erro
 	if sm := p.cold.StoreMeta(); sm.NextQueueID > restoreNextQID {
 		restoreNextQID = sm.NextQueueID
 	}
+	if maxKnownQIDSeq := desc.QueueIDSeqNum(p.cold.MaxKnownQueueID()); maxKnownQIDSeq > restoreNextQID {
+		restoreNextQID = maxKnownQIDSeq
+	}
 	if maxRestoredQIDSeq > restoreNextQID {
 		restoreNextQID = maxRestoredQIDSeq
 	}
 	p.qidSeq.Restore(restoreNextQID)
+	if p.cold != nil {
+		if spilledAny {
+			if err := p.cold.FlushAndSync(ctx); err != nil {
+				return err
+			}
+			if _, err := p.cold.FlushPendingSST(ctx); err != nil {
+				return err
+			}
+			if err := p.cold.FlushIndex(ctx); err != nil {
+				return err
+			}
+		} else if deletedDirect {
+			if err := p.cold.FlushIndex(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	p.minUncheckpointedWALSeq = 0
-	p.hasCheckpointed = true
 	p.dirtyCheckpoint = spilledAny
-	clear(p.reconciledColdQIDs)
-	clear(p.unreconciledColdQIDs)
-	clear(p.recoveredColdPostCkpt)
-	p.pendingRewriteDeletes = nil
+	if err := p.reconcileColdCountsLocked(ctx, true); err != nil {
+		return err
+	}
+	p.hasCheckpointed = true
+	p.needsUncheckpointedPurge = false
 	restoreOK = true
 	return nil
 }
@@ -2012,6 +2466,12 @@ func (p *Partition) captureCheckpointSnapshotLocked(
 		snap.pointerCancels = make([]ckptPtrCancel, 0, len(p.tracker.pointerCancels))
 		for ptr, ent := range p.tracker.pointerCancels {
 			snap.pointerCancels = append(snap.pointerCancels, ckptPtrCancel{ptr: ptr, ent: ent})
+		}
+	}
+	if len(p.tracker.fifoPointers) > 0 {
+		snap.fifoPointers = make([]queue.PointerKey, 0, len(p.tracker.fifoPointers))
+		for ptr := range p.tracker.fifoPointers {
+			snap.fifoPointers = append(snap.fifoPointers, ptr)
 		}
 	}
 	p.tracker.mu.Unlock()
@@ -2283,6 +2743,99 @@ func encodeCheckpointSnapshot(snap *checkpointSnapshot) ([]byte, error) {
 	}
 	out = binary.BigEndian.AppendUint64(out, uint64(snap.lastAppliedNowMS))
 
+	// Encode Single-Cut pendingCut (v4) in deterministic canonical order.
+	cut := snap.pendingCut
+	dels := slices.Clone(cut.Deletes)
+	slices.SortFunc(dels, func(a, b coldstore.DeferredDelete) int {
+		if c := cmp.Compare(a.QueueID, b.QueueID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.AtMS, b.AtMS); c != 0 {
+			return c
+		}
+		if c := a.ItemKey.Compare(b.ItemKey); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.EnqueueSeq, b.EnqueueSeq)
+	})
+	rws := slices.Clone(cut.Rewrites)
+	slices.SortFunc(rws, func(a, b coldstore.ColdItem) int {
+		if c := cmp.Compare(a.QueueID, b.QueueID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.AtMS, b.AtMS); c != 0 {
+			return c
+		}
+		if c := a.ItemKey.Compare(b.ItemKey); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.EnqueueSeq, b.EnqueueSeq)
+	})
+	gcs := slices.Clone(cut.GroupCancels)
+	slices.SortFunc(gcs, func(a, b coldstore.DeferredCancelEntry) int {
+		if c := cmp.Compare(a.ID, b.ID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.CancelSeq, b.CancelSeq)
+	})
+	bcs := slices.Clone(cut.BulkCancels)
+	slices.SortFunc(bcs, func(a, b coldstore.DeferredCancelEntry) int {
+		if c := cmp.Compare(a.ID, b.ID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.CancelSeq, b.CancelSeq)
+	})
+
+	out = binary.BigEndian.AppendUint64(out, cut.CutSeq)
+	out = binary.BigEndian.AppendUint64(out, cut.CutGen)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(dels)))
+	for _, d := range dels {
+		out = binary.BigEndian.AppendUint64(out, d.QueueID)
+		out = binary.BigEndian.AppendUint64(out, uint64(d.AtMS))
+		out = append(out, d.ItemKey[:]...)
+		out = binary.BigEndian.AppendUint64(out, d.EnqueueSeq)
+	}
+	out = binary.BigEndian.AppendUint32(out, uint32(len(rws)))
+	for _, rw := range rws {
+		out = binary.BigEndian.AppendUint64(out, rw.QueueID)
+		out = binary.BigEndian.AppendUint64(out, uint64(rw.AtMS))
+		out = append(out, rw.ItemKey[:]...)
+		out = binary.BigEndian.AppendUint64(out, rw.EnqueueSeq)
+		out = binary.BigEndian.AppendUint64(out, rw.WALSeq)
+		out = binary.BigEndian.AppendUint16(out, rw.Attempt)
+		out = binary.BigEndian.AppendUint16(out, rw.Flags)
+		out = binary.BigEndian.AppendUint32(out, rw.EncodedLen)
+		out = binary.BigEndian.AppendUint64(out, rw.GroupIDHash)
+		out = binary.BigEndian.AppendUint64(out, rw.Ref.SegmentID)
+		out = binary.BigEndian.AppendUint32(out, rw.Ref.Offset)
+		out = binary.BigEndian.AppendUint32(out, rw.Ref.Length)
+		out = binary.BigEndian.AppendUint32(out, rw.Ref.CRC32C)
+	}
+	out = binary.BigEndian.AppendUint32(out, uint32(len(gcs)))
+	for _, gc := range gcs {
+		out = binary.BigEndian.AppendUint64(out, gc.ID)
+		out = binary.BigEndian.AppendUint64(out, gc.CancelSeq)
+	}
+	out = binary.BigEndian.AppendUint32(out, uint32(len(bcs)))
+	for _, bc := range bcs {
+		out = binary.BigEndian.AppendUint64(out, bc.ID)
+		out = binary.BigEndian.AppendUint64(out, bc.CancelSeq)
+	}
+
+	// Encode persisted FIFO pointers in deterministic canonical order (v5, A9).
+	fifoPtrs := slices.Clone(snap.fifoPointers)
+	slices.SortFunc(fifoPtrs, func(a, b queue.PointerKey) int {
+		var ba, bb [queue.PointerKeyWireLen]byte
+		a.EncodeCanonical(&ba)
+		b.EncodeCanonical(&bb)
+		return bytes.Compare(ba[:], bb[:])
+	})
+	out = binary.BigEndian.AppendUint32(out, uint32(len(fifoPtrs)))
+	for _, ptr := range fifoPtrs {
+		ptr.EncodeCanonical(&ptrBuf)
+		out = append(out, ptrBuf[:]...)
+	}
+
 	crc := crc32.Checksum(out, crc32cTable)
 	out = binary.BigEndian.AppendUint32(out, crc)
 	return out, nil
@@ -2299,6 +2852,75 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 	defer p.coldGateMu.Unlock()
 	p.commitMu.Lock()
 	defer p.commitMu.Unlock()
+	return p.reconcileColdCountsLocked(ctx, p.hasCheckpointed)
+}
+
+func (p *Partition) reconcileColdCountsLocked(ctx context.Context, hasCheckpointed bool) error {
+
+	// Deduplicate hot+cold overlaps (both hot inProg leases and hot queued
+	// items left in coldstore by a prior low-memory restore or crash mid-spill)
+	// directly in Pebble BEFORE scanning cold eligibility so ColdCount,
+	// ColdMinAtMS, ColdHeadSeq are exact and PendingCutSize() remains 0.
+	deletedDirect := false
+	inProgSnap := p.inProg.SnapshotAll()
+	for _, ip := range inProgSnap {
+		if !ip.IsCold && ip.QueueID != 0 && ip.EnqueueSeq > 0 {
+			ci, found, err := p.cold.LookupExactItemUnfiltered(ctx, ip.QueueID, ip.ItemKey, ip.EnqueueSeq)
+			if err != nil {
+				return err
+			}
+			if found {
+				if derr := p.cold.DeleteDirectForRestore(ctx, ip.QueueID, ci.AtMS, ci.ItemKey, ci.EnqueueSeq); derr != nil {
+					return derr
+				}
+				deletedDirect = true
+			}
+		}
+	}
+	if p.hasAnyColdStoreData() || p.cold.MaxKnownQueueID() > 0 {
+		type dupCold struct {
+			qid        uint64
+			itemKey    queue.ItemKey
+			enqueueSeq uint64
+		}
+		var hotDups []dupCold
+		for i := range p.stripes {
+			st := &p.stripes[i]
+			st.mu.Lock()
+			for qid := range st.liveQIDs {
+				h, d, ok := st.store.LookupByID(qid)
+				if !ok || d.HotLen() == 0 {
+					continue
+				}
+				_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
+					hotDups = append(hotDups, dupCold{
+						qid:        qid,
+						itemKey:    it.ItemKey,
+						enqueueSeq: it.EnqueueSeq,
+					})
+					return true
+				})
+			}
+			st.mu.Unlock()
+		}
+		for _, dup := range hotDups {
+			ci, found, err := p.cold.LookupExactItemUnfiltered(ctx, dup.qid, dup.itemKey, dup.enqueueSeq)
+			if err != nil {
+				return err
+			}
+			if found {
+				if derr := p.cold.DeleteDirectForRestore(ctx, dup.qid, ci.AtMS, ci.ItemKey, ci.EnqueueSeq); derr != nil {
+					return derr
+				}
+				deletedDirect = true
+			}
+		}
+	}
+	if deletedDirect {
+		if err := p.cold.FlushIndex(ctx); err != nil {
+			return err
+		}
+	}
 
 	type agg struct {
 		count         uint32
@@ -2366,22 +2988,22 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 		p.qidSeq.Restore(maxColdQIDSeq)
 	}
 
-	clear(p.reconciledColdQIDs)
-	clear(p.unreconciledColdQIDs)
-	clear(p.recoveredColdPostCkpt)
-
 	// Subtract actively leased cold items per QueueID since leased cold items
 	// stay in coldstore until Ack/Cancel.
 	leasedColdByQID := make(map[uint64]uint32)
-	for _, ip := range p.inProg.SnapshotAll() {
+	for _, ip := range inProgSnap {
 		if ip.IsCold {
-			// The index can contain an ACK, rewrite, or scope cancel newer than
-			// the checkpoint. Subtracting an already-deleted leased item would
-			// under-count a live sibling after replay.
-			if p.tracker.isFutureRecoveryTombstoned(ip.ItemKey, ip.EnqueueSeq, uint64(p.checkpointSeq)) ||
-				p.tracker.isFutureColdRewritten(ip.ItemKey, ip.EnqueueSeq, uint64(p.checkpointSeq)) ||
-				p.tracker.isFutureScopeCanceled(ip.QueueID, ip.GroupID, ip.EnqueueSeq, uint64(p.checkpointSeq)) {
-				_, present, err := p.cold.LookupExactItem(ctx, ip.QueueID, ip.ItemKey, ip.EnqueueSeq)
+			if p.cold.IsBulkCanceled(ip.QueueID, ip.EnqueueSeq) {
+				// ScanDueEligibilityAfter already filtered out bulk-canceled rows.
+				continue
+			}
+			// Under a committed <= ckptSeq CancelGroup watermark,
+			// ScanDueEligibilityAfter counts unfiltered 0x7A rows while GC may
+			// already have swept the row. Verify physical presence unfiltered
+			// (P2-15) so ColdCount is never inflated or under-counted.
+			isFin := isFinalizeItem(ip.Flags, ip.Pointer, ip.GroupID, ip.ItemKey)
+			if !isFin && p.tracker.isGroupCanceledAt(ip.GroupID, ip.EnqueueSeq) {
+				_, present, err := p.cold.LookupExactItemUnfiltered(ctx, ip.QueueID, ip.ItemKey, ip.EnqueueSeq)
 				if err != nil {
 					return err
 				}
@@ -2393,20 +3015,18 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 		}
 	}
 
-	var postCkptReconciledQIDs []uint64
+	reconciled := make(map[uint64]struct{})
 
-	// Walk all restored live descriptors: deduplicate any hot+cold overlap left
-	// by a crash mid-spill, update live ColdCount/ColdMinAtMS, and zero stale
-	// ColdCount for any pointer absent from coldstore.
+	// the index still contains canceled rows that GC has not swept, so the count
+	// from the index can be too high.  the next checkpoint recounts these
+	// pointers.  without the recount an empty pointer reports items forever.
+	recount := p.tracker.hasAnyCancels()
+	var recountQIDs []uint64
+
+	// Walk all restored live descriptors: update live ColdCount/ColdMinAtMS,
+	// and zero stale ColdCount for any pointer absent from coldstore.
 	for i := range p.stripes {
 		st := &p.stripes[i]
-		type dupCold struct {
-			qid        uint64
-			atMS       int64
-			itemKey    queue.ItemKey
-			enqueueSeq uint64
-		}
-		var dups []dupCold
 
 		st.mu.Lock()
 		for qid := range st.liveQIDs {
@@ -2425,24 +3045,7 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 				continue
 			}
 
-			p.reconciledColdQIDs[qid] = a.maxEnqueueSeq
-			if a.maxEnqueueSeq > uint64(p.checkpointSeq) {
-				postCkptReconciledQIDs = append(postCkptReconciledQIDs, qid)
-			}
-
-			if d.HotLen() > 0 {
-				_ = st.store.ForEachHot(h, func(it desc.HotItem) bool {
-					if p.cold.HasItem(qid, it.ItemKey) {
-						dups = append(dups, dupCold{
-							qid:        qid,
-							atMS:       it.AtMS,
-							itemKey:    it.ItemKey,
-							enqueueSeq: it.EnqueueSeq,
-						})
-					}
-					return true
-				})
-			}
+			reconciled[qid] = struct{}{}
 
 			netCold := a.count
 			if leased := leasedColdByQID[qid]; netCold > leased {
@@ -2457,117 +3060,74 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 				headSeq = 0
 			}
 			_ = p.setColdStateLocked(st, h, d, netCold, minAt, headSeq)
+			if recount && netCold > 0 {
+				recountQIDs = append(recountQIDs, packQID(i, qid))
+			}
 			if netCold == 0 && d.CanRelease() && !d.HasFlag(desc.FlagParked) {
 				p.dirtyCheckpoint = true
 			}
 		}
 		st.mu.Unlock()
-
-		for _, dup := range dups {
-			if ci, found, err := p.cold.LookupExactItem(ctx, dup.qid, dup.itemKey, dup.enqueueSeq); err == nil && found {
-				_ = p.cold.DeleteItemWithWALSeq(ctx, dup.qid, ci.AtMS, ci.ItemKey, ci.EnqueueSeq, 0)
-				st.mu.Lock()
-				if h, d, ok := st.store.LookupByID(dup.qid); ok && d.ColdCount() > 0 {
-					cm, chs, has := st.store.ColdMeta(h)
-					if !has {
-						cm = desc.EmptyWatermarkMS
-					}
-					nc := d.ColdCount() - 1
-					if nc == 0 {
-						cm = desc.EmptyWatermarkMS
-						chs = 0
-					}
-					_ = p.setColdStateLocked(st, h, d, nc, cm, chs)
-					if nc == 0 && d.CanRelease() && !d.HasFlag(desc.FlagParked) {
-						p.dirtyCheckpoint = true
-					}
-				}
-				st.mu.Unlock()
-			}
-		}
 	}
 
-	// Cache post-checkpoint cold items on reconciled descriptors in RAM so
-	// recovery WAL replay deduplicates them with zero follower Pebble probes.
-	for _, qid := range postCkptReconciledQIDs {
-		a := byQID[qid]
-		limit := int(a.count) + 64
-		for {
-			items, err := p.cold.ScanDueOrder(ctx, qid, math.MaxInt64, limit)
+	// Preserve MoveDst-safe deferred purge when no checkpoint has been restored
+	// yet AND Pebble has committed/staged checkpoint metadata (AppliedCutSeq > 0
+	// or AppliedWALSeq > 0): do NOT purge in Open (in case RestoreFromCheckpoint
+	// follows for an imported partition), and instead arm needsUncheckpointedPurge
+	// so the first WAL apply purges seq > 0 cleanly. When AppliedCutSeq == 0 and
+	// AppliedWALSeq == 0, Open() already ran PurgeAboveSeq(0) immediately.
+	if !hasCheckpointed {
+		if p.cold.AppliedCutSeq() > 0 || p.cold.StoreMeta().AppliedWALSeq > 0 {
+			p.needsUncheckpointedPurge = true
+		}
+	} else {
+		purgedOrphans := false
+		for qid, a := range byQID {
+			if _, ok := reconciled[qid]; ok {
+				continue
+			}
+			nPurged, err := p.purgeColdQIDLocked(ctx, qid, int(a.count)+64)
 			if err != nil {
 				return err
 			}
-			if len(items) < limit || limit >= 1<<20 {
-				for _, ci := range items {
-					if ci.EnqueueSeq > uint64(p.checkpointSeq) {
-						p.recoveredColdPostCkpt[recoveredColdKey{
-							qid:        qid,
-							itemKey:    ci.ItemKey,
-							enqueueSeq: ci.EnqueueSeq,
-						}] = ci.AtMS
-					}
-				}
-				break
+			if nPurged > 0 {
+				purgedOrphans = true
 			}
-			limit *= 2
+		}
+		if purgedOrphans {
+			if err := p.cold.FlushIndex(ctx); err != nil {
+				return err
+			}
 		}
 	}
-
-	// When a checkpoint was restored, purge cold entries for QueueIDs whose
-	// descriptors did not yet exist in the checkpoint: p.qidSeq never rewinds
-	// past existing cold QueueIDs, so WAL replay recreates those pointers with
-	// fresh QueueIDs without leaving orphaned 0x79/0x7B entries in Pebble.
-	// When no checkpoint exists yet (e.g., fresh partition move target opening
-	// imported SSTs before RestoreFromCheckpoint), retain the QIDs in
-	// p.unreconciledColdQIDs and purge them only if WAL recovery replays from
-	// seq 1 without a prior RestoreFromCheckpoint.
-	for qid, a := range byQID {
-		if _, reconciled := p.reconciledColdQIDs[qid]; reconciled {
-			continue
-		}
-		if !p.hasCheckpointed {
-			p.unreconciledColdQIDs[qid] = a.maxEnqueueSeq
-			continue
-		}
-		if err := p.purgeColdQIDLocked(ctx, qid, int(a.count)+64); err != nil {
-			return err
-		}
+	if len(recountQIDs) > 0 {
+		p.tracker.markDirtyColdCancelQIDs(recountQIDs)
+		p.dirtyCheckpoint = true
 	}
 	return nil
 }
 
-func (p *Partition) purgeColdQIDLocked(ctx context.Context, qid uint64, initLimit int) error {
+func (p *Partition) purgeColdQIDLocked(ctx context.Context, qid uint64, initLimit int) (int, error) {
 	limit := max(initLimit, 64)
+	purged := 0
 	for {
 		items, err := p.cold.ScanDueOrder(ctx, qid, math.MaxInt64, limit)
 		if err != nil {
-			return err
+			return purged, err
 		}
 		for _, ci := range items {
-			if derr := p.cold.DeleteItemWithWALSeq(ctx, qid, ci.AtMS, ci.ItemKey, ci.EnqueueSeq, 0); derr != nil {
-				return derr
+			if derr := p.cold.DeleteDirectForRestore(ctx, qid, ci.AtMS, ci.ItemKey, ci.EnqueueSeq); derr != nil {
+				return purged, derr
 			}
+			purged++
 		}
 		if len(items) < limit {
-			return nil
+			return purged, nil
 		}
 	}
 }
 
-func (p *Partition) purgeUnreconciledColdQIDsLocked(ctx context.Context) error {
-	if len(p.unreconciledColdQIDs) == 0 {
-		return nil
-	}
-	for qid := range p.unreconciledColdQIDs {
-		if err := p.purgeColdQIDLocked(ctx, qid, 256); err != nil {
-			return err
-		}
-	}
-	clear(p.unreconciledColdQIDs)
-	return nil
-}
-
-func writeCheckpointFileAtomic(fs sys.FileStore, name string, data []byte) error {
+func writeCheckpointFileAtomic(fs sys.FileStore, name string, data []byte) (renamed bool, err error) {
 	total := 4 + len(data)
 	padded := ((total + coldlog.PageSize - 1) / coldlog.PageSize) * coldlog.PageSize
 	buf := make([]byte, padded)
@@ -2577,27 +3137,27 @@ func writeCheckpointFileAtomic(fs sys.FileStore, name string, data []byte) error
 	tmp := name + ".tmp"
 	f, err := fs.Open(tmp)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := f.Truncate(0); err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if _, err := f.Pwrite(buf, 0); err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if err := f.Fdatasync(); err != nil {
 		_ = f.Close()
-		return err
+		return false, err
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err := fs.Rename(tmp, name); err != nil {
-		return err
+		return false, err
 	}
-	return fs.SyncDir()
+	return true, fs.SyncDir()
 }
 
 func readCheckpointFile(fs sys.FileStore, name string) ([]byte, bool, error) {

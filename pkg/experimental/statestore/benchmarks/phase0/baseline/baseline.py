@@ -102,8 +102,9 @@ def required(pattern, text):
     return found.group(1)
 
 
-def measure(path, suite, historical=False):
-    log = (path / f'{suite}.log').read_text()
+def measure(path, suite, historical=False, *, phase=None):
+    phase = phase or suite
+    log = (path / f'{phase}.log').read_text()
     template = FLOOR['suites'][suite]
     if float(required(r'elapsed=([\d.]+)s', log)) != template['seconds']:
         raise ValueError(f'wrong duration in {suite}')
@@ -111,7 +112,7 @@ def measure(path, suite, historical=False):
     throughput = {k: float(required(r'\b' + k + r'=([\d.]+)', rates)) for k in template['min_throughput']}
     client = {op: float(required(r'^\s*' + op + r':\s+[\d.]+ / [\d.]+ / ([\d.]+)', log))
               for op in template.get('max_client_p99_ms', {})}
-    start, end = path / (suite + '_start'), path / (suite + '_end')
+    start, end = path / (phase + '_start'), path / (phase + '_end')
     if historical and suite == QUEUE:
         start, end = path / 't35_start', path / 't275_end'
     server, status = interval(start, end)

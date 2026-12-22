@@ -514,13 +514,15 @@ func TestStreamA3_ThreeReplicaUnflushedCrashProbe(t *testing.T) {
 					crashAndReopenWithSpies(t, fol2, partID, epoch, RoleFollower, cfgFol)
 					pri.part.cfg.OnEnvelope = nil
 
-					for _, env := range walLog {
+					for i, env := range walLog {
 						if err := pri.part.ApplyEnvelopeForRecovery(ctx, env); err != nil {
 							t.Fatalf("step %d pri recovery seq=%d: %v", step, env.FirstSeq, err)
 						}
 						for _, f := range []*testReplica{fol1, fol2} {
-							f.fsSpy.trackFollower.Store(true)
-							f.idxSpy.trackFollower.Store(true)
+							// the first envelope also deletes the stale cold rows, which
+							// reads the index once for each start of the process.
+							f.fsSpy.trackFollower.Store(i > 0)
+							f.idxSpy.trackFollower.Store(i > 0)
 							err := f.part.ApplyEnvelopeForRecovery(ctx, env)
 							f.idxSpy.trackFollower.Store(false)
 							f.fsSpy.trackFollower.Store(false)
@@ -1998,25 +2000,23 @@ func TestStreamA3_ReviewRegressionCases(t *testing.T) {
 		crashAndReopenWithSpies(t, r, 94, 1, RolePrimary, func(c *Config) {
 			c.DirectColdLeadMS = 1_000
 		})
-		// Open() must keep pendingRewriteDeletes intact across reconcileColdCounts
-		// until ApplyEnvelopeForRecovery purges them (or RestoreFromCheckpoint clears them).
+		// Open() without checkpoint.bin and with AppliedCutSeq==0 && AppliedWALSeq==0
+		// must immediately purge pre-first-checkpoint cold rows via PurgeAboveSeq(0)
+		// and leave needsUncheckpointedPurge=false.
 		r.part.commitMu.Lock()
-		pendingLen := len(r.part.pendingRewriteDeletes)
+		needsPurge := r.part.needsUncheckpointedPurge
 		r.part.commitMu.Unlock()
-		if pendingLen == 0 {
-			t.Fatalf("expected Open() without checkpoint.bin to retain pendingRewriteDeletes, got 0")
+		if needsPurge {
+			t.Fatalf("expected Open() without prior checkpoint to purge immediately and leave needsUncheckpointedPurge=false")
+		}
+		if st := r.part.Stats(); st.ColdItems != 0 {
+			t.Fatalf("expected 0 cold items immediately after uncheckpointed Open(), got %d", st.ColdItems)
 		}
 
 		for _, env := range walLog {
 			if err := r.part.ApplyEnvelopeForRecovery(ctx, env); err != nil {
 				t.Fatalf("recovery replay seq=%d: %v", env.FirstSeq, err)
 			}
-		}
-		r.part.commitMu.Lock()
-		remainingPending := len(r.part.pendingRewriteDeletes)
-		r.part.commitMu.Unlock()
-		if remainingPending != 0 {
-			t.Fatalf("expected ApplyEnvelopeForRecovery to purge pendingRewriteDeletes, got %d", remainingPending)
 		}
 
 		clk.Advance(30 * time.Second)

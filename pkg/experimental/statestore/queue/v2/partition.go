@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -37,16 +38,14 @@ const (
 	DefaultMaxParkTTLMS     int64 = 60_000
 	DefaultCheckpointFile         = "queue_v2_checkpoint.bin"
 
-	// metaSubtypeItemDelete stores durable single-item cancel tombstones under
-	// FamilyMeta (0x7C|0x05|ItemKey -> maxDeleteSeq) when Index is provided;
-	// metaSubtypeColdAck stores transient cold-ack replay tombstones (0x7C|0x06)
-	// and metaSubtypeColdRewrite stores transient cold-rewrite markers (0x7C|0x07),
-	// both pruned automatically on Checkpoint.
-	metaSubtypeItemDelete  byte = 0x05
-	metaSubtypeColdAck     byte = 0x06
-	metaSubtypeColdRewrite byte = 0x07
-	itemDeleteKeyLen            = 1 + 1 + 16
-	coldRewriteValLen           = 32
+	// maxMissingColdRefs bounds the memory of missingColdRefs.
+	maxMissingColdRefs = 65_536
+	// missingColdScanRows is the number of index rows that one pass checks for
+	// missing payloads after the rows that the claim scanned.
+	missingColdScanRows = 1024
+	// maxMissingColdPasses bounds the passes of one claim.  the next claim
+	// continues after the recorded jobs.
+	maxMissingColdPasses = 8
 )
 
 // Config configures a single-partition Queue v2 engine core.
@@ -159,6 +158,11 @@ type ClaimBatchReq struct {
 	Provisional bool
 	Sequential  bool
 	ClientID    string
+
+	// ItemOverheadBytes is added to each item's ID, constraint keys and payload
+	// when the claim counts toward MaxBytes.  the first item is always returned,
+	// even when it is larger than MaxBytes.
+	ItemOverheadBytes int64
 }
 
 // ClaimedItem is one item leased or provisionally reserved by ClaimBatch.
@@ -216,12 +220,12 @@ type ExtendLeaseReq struct {
 	ClientID      string
 }
 
-// RequeueReq returns an active confirmed lease back to the queue.
+// RequeueReq returns an active confirmed lease back to the queue on its
+// existing pointer.
 type RequeueReq struct {
 	ItemKey        queue.ItemKey
 	Token          queue.LogicalLeaseToken
 	NewAtMS        int64
-	NewPointer     *queue.PointerKey
 	Flags          *uint16
 	Attempt        *uint32
 	Payload        []byte
@@ -283,6 +287,7 @@ type queuedEnvelope struct {
 	sequentialPointersChecked bool
 	enqItemKeys               []queue.ItemKey
 	enqItemKeysChecked        bool
+	footprint                 *itemFootprint
 	env                       partition.MutationEnvelope
 	lastSeq                   partition.PartitionSeq
 	stagedInWAL               bool
@@ -295,19 +300,6 @@ type queuedEnvelope struct {
 	done                      chan struct{}
 	outcome                   *applyOutcome
 	err                       error
-}
-
-type recoveredColdKey struct {
-	qid        uint64
-	itemKey    queue.ItemKey
-	enqueueSeq uint64
-}
-
-type pendingColdRewriteDelete struct {
-	key        queue.ItemKey
-	enqueueSeq uint64
-	srcQID     uint64
-	dstQID     uint64
 }
 
 // closeDoneLocked closes q.done at most once. Caller holds p.commitMu.
@@ -383,9 +375,15 @@ type Partition struct {
 	closedAtomic atomic.Bool
 	epochAtomic  atomic.Uint64
 	role         atomic.Uint32
+	// applyFailed is true when applyErr is set.
+	applyFailed atomic.Bool
 
 	// Guarded by commitMu.
-	closed                  bool
+	closed bool
+	// applyErr is the storage error that stopped a mutation halfway.  only a new
+	// Partition clears it.  a checkpoint of the current state loses the job that
+	// the mutation was moving, and a retry skips it.
+	applyErr                error
 	ownershipEpoch          partition.OwnershipEpoch
 	seq                     *partition.Sequencer
 	qidSeq                  *desc.QueueIDSeq
@@ -401,17 +399,17 @@ type Partition struct {
 	hasCheckpointed         bool
 	dirtyCheckpoint         bool
 	hasExternalSeqGaps      bool
-	ckptInFlight            bool
-	ckptInFlightMinWALSeq   uint64
-	ckptInFlightDirty       bool
-	reconciledColdQIDs      map[uint64]uint64
-	unreconciledColdQIDs    map[uint64]uint64
-	recoveredColdPostCkpt   map[recoveredColdKey]int64
-	pendingRewriteDeletes   []pendingColdRewriteDelete
-	pendingQueue            []*queuedEnvelope
-	pendingEnqueueCount     atomic.Int32
-	termCounter             uint64
-	lastAppliedNowMS        int64
+	ckptInFlight             bool
+	ckptInFlightMinWALSeq    uint64
+	ckptInFlightDirty        bool
+	needsUncheckpointedPurge bool
+	pendingExternalCut       coldstore.CheckpointCut
+	hasPendingExternalCut    bool
+	beforeCommitCutHook      func() error
+	pendingQueue             []*queuedEnvelope
+	pendingEnqueueCount   atomic.Int32
+	termCounter           uint64
+	lastAppliedNowMS      int64
 
 	// Lock-free O(1) live state counters for HasLeaderWork.
 	liveHotItems   atomic.Int64
@@ -424,9 +422,17 @@ type Partition struct {
 	coldSegmentMissing       atomic.Uint64
 	scavengeDropped          atomic.Int64
 
+	// missingColdRefs contains the payload refs of index rows whose segment is
+	// gone from this replica.  claims pass over those rows and leave them in the
+	// index.  it is never replicated, so another replica can deliver the jobs.
+	missingColdMu       sync.RWMutex
+	missingColdRefs     map[coldlog.PayloadRef]missingColdRow
+	missingColdRefCount atomic.Int64 // len(missingColdRefs), read without the lock
+
 	// coldMutateGen is incremented whenever a cold item is rewritten in place
-	// (Requeue/Unclaim/MutateItemByID) so concurrent provisional ClaimBatch scans
-	// that started before the rewrite skip stale cold candidates in Step 3a.
+	// (Requeue/Unclaim/MutateItemByID), and before a checkpoint deletes ack and
+	// cancel records.  a ClaimBatch that scanned before the change checks it
+	// again.  without it a claim can lease a job that is acked or canceled.
 	coldMutateGen atomic.Uint64
 
 	// tierTransitionGen is an atomic seqlock counter (odd during in-memory
@@ -509,29 +515,26 @@ func Open(ctx context.Context, cfg Config) (*Partition, error) {
 	}
 
 	p := &Partition{
-		cfg:                   cfg,
-		partID:                cfg.PartitionID,
-		clock:                 cfg.Clock,
-		cold:                  cfg.ColdStore,
-		index:                 cfg.Index,
-		sink:                  cfg.ReadySink,
-		arena:                 arena,
-		ownsArena:             ownsArena,
-		budget:                cfg.Budget,
-		inProg:                newInProgStore(),
-		prov:                  newProvStore(1),
-		tracker:               newTrackerStore(),
-		itemPtrHint:           newItemPtrIndex(),
-		runs:                  newRunLifecycleStore(),
-		seen:                  newSeenRing(),
-		telemetry:             newTelemetryStore(),
-		reconciledColdQIDs:    make(map[uint64]uint64),
-		unreconciledColdQIDs:  make(map[uint64]uint64),
-		recoveredColdPostCkpt: make(map[recoveredColdKey]int64),
-		ownershipEpoch:        cfg.OwnershipEpoch,
-		seq:                   partition.NewSequencer(0),
-		qidSeq:                desc.NewQueueIDSeq(0),
-		termCounter:           1,
+		cfg:                  cfg,
+		partID:               cfg.PartitionID,
+		clock:                cfg.Clock,
+		cold:                 cfg.ColdStore,
+		index:                cfg.Index,
+		sink:                 cfg.ReadySink,
+		arena:                arena,
+		ownsArena:            ownsArena,
+		budget:               cfg.Budget,
+		inProg:               newInProgStore(),
+		prov:                 newProvStore(1),
+		tracker:              newTrackerStore(),
+		itemPtrHint:          newItemPtrIndex(),
+		runs:                 newRunLifecycleStore(),
+		seen:           newSeenRing(),
+		telemetry:      newTelemetryStore(),
+		ownershipEpoch: cfg.OwnershipEpoch,
+		seq:            partition.NewSequencer(0),
+		qidSeq:         desc.NewQueueIDSeq(0),
+		termCounter:    1,
 	}
 	p.role.Store(uint32(cfg.Role))
 	p.epochAtomic.Store(uint64(cfg.OwnershipEpoch))
@@ -543,9 +546,14 @@ func Open(ctx context.Context, cfg Config) (*Partition, error) {
 		arena.SetEvictor(p)
 	}
 
+	cfg.ColdStore.EnableSingleCut(0)
+
 	sm := cfg.ColdStore.StoreMeta()
 	if sm.NextQueueID > 0 {
 		p.qidSeq.Restore(sm.NextQueueID)
+	}
+	if maxKnownQIDSeq := desc.QueueIDSeqNum(cfg.ColdStore.MaxKnownQueueID()); maxKnownQIDSeq > 0 {
+		p.qidSeq.Restore(maxKnownQIDSeq)
 	}
 
 	if cfg.FS != nil {
@@ -564,24 +572,30 @@ func Open(ctx context.Context, cfg Config) (*Partition, error) {
 		}
 	}
 
-	if cfg.Index != nil {
-		maxDelSeq, err := p.loadDurableItemDeletes(ctx)
-		if err != nil {
+	// If no checkpoint was restored and Pebble has never had a checkpoint
+	// committed or staged (AppliedCutSeq == 0 && AppliedWALSeq == 0), purge any
+	// pre-first-checkpoint cold rows immediately before reconcileColdCounts.
+	// When AppliedCutSeq > 0 || AppliedWALSeq > 0 (e.g. MoveDst or external
+	// checkpoint snapshot awaiting RestoreFromCheckpoint), defer purge via
+	// needsUncheckpointedPurge inside reconcileColdCounts.
+	if !p.hasCheckpointed && cfg.ColdStore.AppliedCutSeq() == 0 && sm.AppliedWALSeq == 0 {
+		if p.hasAnyColdStoreData() || cfg.ColdStore.MaxKnownQueueID() > 0 {
+			if perr := cfg.ColdStore.PurgeAboveSeq(ctx, 0); perr != nil {
+				if ownsArena {
+					arena.Close()
+				}
+				return nil, perr
+			}
+		}
+	}
+
+	if !p.hasCheckpointed {
+		if err := p.reconcileColdCounts(ctx); err != nil {
 			if ownsArena {
 				arena.Close()
 			}
 			return nil, err
 		}
-		if maxDelSeq > 0 {
-			p.seq.AdvanceFloor(partition.PartitionSeq(maxDelSeq))
-		}
-	}
-
-	if err := p.reconcileColdCounts(ctx); err != nil {
-		if ownsArena {
-			arena.Close()
-		}
-		return nil, err
 	}
 
 	if cfg.OwnershipEpoch > p.ownershipEpoch {
@@ -615,10 +629,14 @@ func (p *Partition) Close() error {
 	}
 	p.pendingQueue = nil
 	p.pendingEnqueueCount.Store(0)
-	clear(p.reconciledColdQIDs)
-	clear(p.unreconciledColdQIDs)
-	clear(p.recoveredColdPostCkpt)
-	p.pendingRewriteDeletes = nil
+	if p.hasPendingExternalCut {
+		p.hasPendingExternalCut = false
+		p.pendingExternalCut = coldstore.CheckpointCut{}
+		if p.cold != nil {
+			p.cold.AbortCheckpointCut()
+		}
+	}
+	p.needsUncheckpointedPurge = false
 	p.liveHotItems.Store(0)
 	p.liveColdItems.Store(0)
 	p.liveParkedPtrs.Store(0)
@@ -662,6 +680,24 @@ func (p *Partition) PartitionID() partition.PartitionID { return p.partID }
 func (p *Partition) Arena() *Arena                      { return p.arena }
 func (p *Partition) ColdStore() *coldstore.Store        { return p.cold }
 func (p *Partition) Role() Role                         { return Role(p.role.Load()) }
+
+// PendingCutSize returns the number of deferred single-cut overlay entries
+// buffered in coldstore awaiting the next Checkpoint.
+func (p *Partition) PendingCutSize() int {
+	if p == nil || p.cold == nil {
+		return 0
+	}
+	return p.cold.PendingCutSize()
+}
+
+// SetBeforeCommitCutHookForTest installs a test-only hook invoked strictly
+// after checkpoint.bin is atomically renamed (Phase 2b) and before
+// CommitCheckpointCut (Phase 2c). Pass nil to clear.
+func (p *Partition) SetBeforeCommitCutHookForTest(fn func() error) {
+	p.checkpointMu.Lock()
+	p.beforeCommitCutHook = fn
+	p.checkpointMu.Unlock()
+}
 
 func (p *Partition) FollowerColdPayloadReads() uint64 {
 	return p.followerColdPayloadReads.Load()
@@ -1048,6 +1084,168 @@ func isTransientSegmentNotFound(err error) bool {
 	return err != nil && errors.Is(err, coldlog.ErrSegmentNotFound) && !errors.Is(err, coldlog.ErrColdHalted)
 }
 
+// missingColdRow is the index row of one recorded payload ref.
+type missingColdRow struct {
+	queueID    uint64
+	itemKey    queue.ItemKey
+	enqueueSeq uint64
+}
+
+// recordMissingColdRefs records the due jobs of one pointer whose payload is
+// gone from this replica.  it records a job only when a second scan, started
+// after the segment was gone, returns the same place.  relocation moves the
+// index row before it removes the segment, so the second scan of a moved job
+// returns the new place.  scanLimit is the row limit of the failed claim, so
+// the scan reaches the job that failed.  the result is false when the records
+// are full and a new scan by the claim would fail again.
+func (p *Partition) recordMissingColdRefs(ctx context.Context, ptr queue.PointerKey, qid uint64, cutoffMS int64, scanLimit int) (bool, error) {
+	known := int(p.missingColdRefCount.Load())
+	if known >= maxMissingColdRefs {
+		return false, nil
+	}
+	limit := max(scanLimit, known) + missingColdScanRows
+	// a claim does not read canceled or leased jobs.  GC can delete the segment
+	// of a canceled job, so a record of it would only use up space.
+	scan := func() ([]coldstore.ColdItem, error) {
+		items, err := p.cold.ScanDueOrder(ctx, qid, cutoffMS, limit)
+		if err != nil {
+			return nil, err
+		}
+		items, _ = p.tracker.filterColdCandidatesMeta(ptr, items, items[:0])
+		items, _ = p.dropMissingColdRefs(items)
+		return slices.DeleteFunc(items, func(ci coldstore.ColdItem) bool {
+			return p.inProg.Contains(ci.ItemKey) || p.prov.IsReserved(ci.ItemKey)
+		}), nil
+	}
+	items, err := scan()
+	if err != nil {
+		return false, err
+	}
+	refs := make([]coldlog.PayloadRef, len(items))
+	for i := range items {
+		refs[i] = items[i].Ref
+	}
+	gone := make(map[coldlog.PayloadRef]struct{})
+	for _, ref := range p.cold.MissingRefs(refs) {
+		gone[ref] = struct{}{}
+	}
+	if len(gone) == 0 {
+		return true, nil
+	}
+	if items, err = scan(); err != nil {
+		return false, err
+	}
+	full := false
+	p.missingColdMu.Lock()
+	if p.missingColdRefs == nil {
+		p.missingColdRefs = make(map[coldlog.PayloadRef]missingColdRow)
+	}
+	before := len(p.missingColdRefs)
+	for i := range items {
+		ci := &items[i]
+		if _, ok := gone[ci.Ref]; !ok {
+			continue
+		}
+		if len(p.missingColdRefs) >= maxMissingColdRefs {
+			full = true
+			break
+		}
+		p.missingColdRefs[ci.Ref] = missingColdRow{
+			queueID:    ci.QueueID,
+			itemKey:    ci.ItemKey,
+			enqueueSeq: ci.EnqueueSeq,
+		}
+	}
+	added := len(p.missingColdRefs) - before
+	p.missingColdRefCount.Store(int64(len(p.missingColdRefs)))
+	p.missingColdMu.Unlock()
+	if added == 0 {
+		// the jobs moved or a concurrent claim recorded them, unless it is full.
+		return !full, nil
+	}
+	log := p.cfg.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	log.Error("queue/v2: claims skip jobs whose payload is gone from this replica",
+		"partition_id", p.partID,
+		"pointer", ptr.PointerHash(),
+		"jobs", added,
+	)
+	return true, nil
+}
+
+// dropMissingColdRefs removes the candidates whose payload is recorded as
+// missing.  it filters items in place and reports whether it removed a job that
+// is not leased.  it looks for each recorded payload again, because an install
+// can add the segment back and the job must then be delivered.
+func (p *Partition) dropMissingColdRefs(items []coldstore.ColdItem) ([]coldstore.ColdItem, bool) {
+	if p.missingColdRefCount.Load() == 0 {
+		return items, false
+	}
+	var recorded []coldlog.PayloadRef
+	p.missingColdMu.RLock()
+	for i := range items {
+		if _, ok := p.missingColdRefs[items[i].Ref]; ok {
+			recorded = append(recorded, items[i].Ref)
+		}
+	}
+	p.missingColdMu.RUnlock()
+	if len(recorded) == 0 {
+		return items, false
+	}
+	missing := make(map[coldlog.PayloadRef]struct{}, len(recorded))
+	for _, ref := range p.cold.MissingRefs(recorded) {
+		missing[ref] = struct{}{}
+	}
+	if len(missing) < len(recorded) {
+		p.forgetMissingColdRefs(slices.DeleteFunc(recorded, func(ref coldlog.PayloadRef) bool {
+			_, ok := missing[ref]
+			return ok
+		}))
+	}
+	skipped := false
+	kept := items[:0]
+	for _, ci := range items {
+		if _, ok := missing[ci.Ref]; ok {
+			skipped = skipped || !p.inProg.Contains(ci.ItemKey)
+			continue
+		}
+		kept = append(kept, ci)
+	}
+	return kept, skipped
+}
+
+func (p *Partition) forgetMissingColdRefs(refs []coldlog.PayloadRef) {
+	p.missingColdMu.Lock()
+	for _, ref := range refs {
+		delete(p.missingColdRefs, ref)
+	}
+	p.missingColdRefCount.Store(int64(len(p.missingColdRefs)))
+	p.missingColdMu.Unlock()
+}
+
+// forgetRemovedMissingColdRefs drops the records whose index row was deleted or
+// names another place.  without it the records of canceled, acked and requeued
+// jobs fill the map, and no new missing job can be recorded.  a record stays
+// when its row cannot be read, because the checkpoint must not fail for it.
+func (p *Partition) forgetRemovedMissingColdRefs(ctx context.Context) {
+	if p.missingColdRefCount.Load() == 0 {
+		return
+	}
+	p.missingColdMu.RLock()
+	rows := maps.Clone(p.missingColdRefs)
+	p.missingColdMu.RUnlock()
+	var removed []coldlog.PayloadRef
+	for ref, row := range rows {
+		cur, ok, err := p.cold.ResolveExactItem(ctx, row.queueID, row.itemKey, row.enqueueSeq)
+		if err == nil && (!ok || cur != ref) {
+			removed = append(removed, ref)
+		}
+	}
+	p.forgetMissingColdRefs(removed)
+}
+
 func (p *Partition) readColdPayloadBatch(ctx context.Context, tenantID uint64, refs []coldlog.PayloadRef) (*coldstore.PayloadBatchLease, error) {
 	if p.Role() == RoleFollower {
 		p.followerColdPayloadReads.Add(1)
@@ -1127,7 +1325,7 @@ func (p *Partition) GetItemPayload(ctx context.Context, ptr queue.PointerKey, it
 		if err != nil || !ok {
 			return nil, false, err
 		}
-		if p.tracker.isItemTombstonedForPointer(ptr, ci.ItemKey, ci.EnqueueSeq) {
+		if !queue.IsFinalizePointer(ptr) && p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq) {
 			return nil, false, nil
 		}
 		body, err := func() (itemBody, error) {
@@ -1364,68 +1562,57 @@ func (p *Partition) EnqueueBatch(ctx context.Context, reqs []queue.EnqueueReq) (
 }
 
 // checkColdDuplicateCommitLocked checks coldstore for an existing live copy of
-// (ptr, itemKey). During crash-recovery replay (replayEnqSeq > 0), it first
-// checks the startup-populated in-RAM recoveredColdPostCkpt table with zero
-// Pebble I/O on both Primary and Follower. On RoleFollower, it performs zero
-// coldstore exact-index probes and zero coldlog payload reads (Primary
-// prevalidates cold duplicates before WAL append).
+// (ptr, itemKey). During WAL apply (replayEnqSeq > 0) and on RoleFollower, it
+// performs zero coldstore exact-index probes and zero coldlog payload reads
+// (Primary prevalidates cold duplicates before WAL append).
 func (p *Partition) checkColdDuplicateCommitLocked(
 	ctx context.Context,
 	ptr queue.PointerKey,
 	itemKey queue.ItemKey,
 	opGroupID [16]byte,
 	replayEnqSeq uint64,
-) (dup bool, alreadyInCold bool, existingGID [16]byte, err error) {
+) (dup bool, existingGID [16]byte, err error) {
 	st := &p.stripes[ptr.StripeIndex()]
 	st.mu.Lock()
 	_, d, ok := st.store.LookupByPointer(ptr)
 	if !ok {
 		st.mu.Unlock()
-		return false, false, [16]byte{}, nil
+		return false, [16]byte{}, nil
 	}
 	qid := d.QueueID()
 	coldCnt := d.ColdCount()
 	st.mu.Unlock()
 
 	if replayEnqSeq > 0 {
-		if len(p.recoveredColdPostCkpt) > 0 {
-			rk := recoveredColdKey{qid: qid, itemKey: itemKey, enqueueSeq: replayEnqSeq}
-			if _, foundRec := p.recoveredColdPostCkpt[rk]; foundRec {
-				return false, true, [16]byte{}, nil
-			}
-		}
 		// WAL apply executes identically on Primary and Follower with zero
 		// coldstore exact-index probes and zero coldlog payload reads; Primary
 		// prevalidates cold duplicates before WAL append (replayEnqSeq == 0).
-		return false, false, [16]byte{}, nil
+		return false, [16]byte{}, nil
 	}
 
 	if p.Role() == RoleFollower {
-		return false, false, [16]byte{}, nil
+		return false, [16]byte{}, nil
 	}
 
 	if coldCnt == 0 {
-		return false, false, [16]byte{}, nil
+		return false, [16]byte{}, nil
 	}
 
 	if !p.cold.HasItem(qid, itemKey) {
-		return false, false, [16]byte{}, nil
+		return false, [16]byte{}, nil
 	}
 
 	for attempt := 0; attempt < 4; attempt++ {
 		ci, found, err := p.lookupColdByItemKey(ctx, qid, itemKey)
 		if err != nil || !found {
-			return false, false, [16]byte{}, err
-		}
-		if replayEnqSeq > 0 && ci.EnqueueSeq == replayEnqSeq {
-			return false, true, [16]byte{}, nil
-		}
-		if p.tracker.isItemTombstoned(ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq) {
-			return false, false, [16]byte{}, nil
+			return false, [16]byte{}, err
 		}
 		isFin := ci.Flags&queue.ItemFlagFinalize != 0 || queue.IsFinalizePointer(ptr)
+		if !isFin && (p.tracker.isItemCanceledAt(ci.ItemKey, ci.EnqueueSeq) || p.tracker.isPointerCanceledAt(ptr, ci.EnqueueSeq)) {
+			return false, [16]byte{}, nil
+		}
 		if !isFin && p.tracker.isGroupHashCanceledAt(ci.GroupIDHash, ci.EnqueueSeq) {
-			return false, false, [16]byte{}, nil
+			return false, [16]byte{}, nil
 		}
 		body, derr := func() (itemBody, error) {
 			lease, rerr := p.readColdPayloadBatch(ctx, tenantIDFromL1(ptr.Scope.L1), []coldlog.PayloadRef{ci.Ref})
@@ -1441,17 +1628,17 @@ func (p *Partition) checkColdDuplicateCommitLocked(
 					continue
 				}
 				p.coldSegmentMissing.Add(1)
-				return false, false, [16]byte{}, fmt.Errorf("%w: %w", ErrColdSegmentMissing, derr)
+				return false, [16]byte{}, fmt.Errorf("%w: %w", ErrColdSegmentMissing, derr)
 			}
-			return false, false, [16]byte{}, derr
+			return false, [16]byte{}, derr
 		}
 		if !isFinalizeItem(body.Flags, ptr, body.GroupID, ci.ItemKey) &&
 			p.tracker.isCanceled(ci.ItemKey, body.GroupID, ptr.Scope.L4, ci.EnqueueSeq) {
-			return false, false, [16]byte{}, nil
+			return false, [16]byte{}, nil
 		}
-		return true, false, body.GroupID, nil
+		return true, body.GroupID, nil
 	}
-	return false, false, [16]byte{}, nil
+	return false, [16]byte{}, nil
 }
 
 // only cold index fields go into this pool.  keeping decoded payloads
@@ -1542,7 +1729,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			return ClaimBatchResp{Parked: true, WakeAtMS: ps.WakeAtMS}, nil
 		}
 	}
-	seqMode := req.Sequential || d.HasFlag(desc.FlagSequential)
+	seqMode := req.Sequential || d.HasFlag(desc.FlagSequential) || p.tracker.isFIFO(req.Pointer)
 	if seqMode && (d.InProgCount() > 0 || d.ProvisionalCount() > 0) {
 		st.mu.Unlock()
 		return ClaimBatchResp{}, nil
@@ -1646,6 +1833,8 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		expandedOnce       bool
 		hotRawBuf          []byte
 		segNotFoundRetries int
+		missingPasses      int
+		skippedMissing     bool
 		coldMutGen         uint64
 	)
 
@@ -1654,7 +1843,12 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		var needPayloadCancelCheck bool
 		readBusy = false
 		if coldCount > 0 {
-			coldMutGen = p.coldMutateGen.Load()
+			if gen := p.coldMutateGen.Load(); gen != coldMutGen {
+				// a rewritten job keeps its key and sequence.  a cached body can be
+				// the old one.
+				clear(coldMemo)
+				coldMutGen = gen
+			}
 			var err error
 			coldItems, err = p.cold.ScanDueOrderInto(ctx, qid, cutoffMS, scanLimit, *scanBuf)
 			*scanBuf = coldItems[:0]
@@ -1669,6 +1863,11 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			lastCold = coldItems[coldLen-1]
 		}
 		filteredCold, needPayloadCancelCheck = p.tracker.filterColdCandidatesMeta(req.Pointer, coldItems, coldItems[:0])
+		// a sequential pointer must stop at the missing job.  a later job must
+		// not run before it.
+		if !seqMode {
+			filteredCold, skippedMissing = p.dropMissingColdRefs(filteredCold)
+		}
 		// a windowed cancel needs the group ID in the payload.  these
 		// scans must keep other versions of the same key until decode.
 		if parallelCold && !needPayloadCancelCheck && !expandedOnce {
@@ -1770,15 +1969,18 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					if est > itemBodyHdrLen {
 						est -= itemBodyHdrLen
 					}
-					if limitEnd > offset && liveBytes+projBytes+est > req.MaxBytes {
+					est += req.ItemOverheadBytes
+					if (limitEnd > offset || len(live) > 0) && liveBytes+projBytes+est > req.MaxBytes {
 						break
 					}
 					projBytes += est
 					limitEnd = idx + 1
 				}
-				if limitEnd > offset {
-					chunkEnd = limitEnd
+				if limitEnd == offset {
+					byteBudgetFull = true
+					break
 				}
+				chunkEnd = limitEnd
 			}
 			batchColdRefs = batchColdRefs[:0]
 			batchColdPos = batchColdPos[:0]
@@ -1827,6 +2029,16 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					return nil
 				}(); err != nil {
 					if isTransientSegmentNotFound(err) {
+						if segNotFoundRetries == 3 && !seqMode && missingPasses < maxMissingColdPasses {
+							missingPasses++
+							retry, rerr := p.recordMissingColdRefs(ctx, req.Pointer, qid, cutoffMS, scanLimit)
+							if rerr != nil {
+								return ClaimBatchResp{}, rerr
+							}
+							if retry {
+								segNotFoundRetries = 0
+							}
+						}
 						if segNotFoundRetries < 3 {
 							segNotFoundRetries++
 							if coldMemo != nil {
@@ -1879,7 +2091,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					if canceled {
 						continue
 					}
-					itemBytes := int64(len(c.body.Payload))
+					itemBytes := req.ItemOverheadBytes + c.body.dataLen()
 					if req.MaxBytes > 0 && len(live) > 0 && liveBytes+itemBytes > req.MaxBytes {
 						byteBudgetFull = true
 						break
@@ -1899,7 +2111,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					if derr != nil {
 						return ClaimBatchResp{}, derr
 					}
-					itemBytes := int64(len(body.Payload))
+					itemBytes := req.ItemOverheadBytes + body.dataLen()
 					if req.MaxBytes > 0 && len(live) > 0 && liveBytes+itemBytes > req.MaxBytes {
 						byteBudgetFull = true
 						break
@@ -1986,6 +2198,12 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 	if readGen != p.prov.readGen.Load() {
 		return ClaimBatchResp{}, queue.ErrFenced
 	}
+	if skippedMissing {
+		p.coldSegmentMissing.Add(1)
+		if len(live) == 0 && !readBusy {
+			return ClaimBatchResp{}, fmt.Errorf("%w: every due job of the pointer has no payload on this replica", ErrColdSegmentMissing)
+		}
+	}
 	if len(live) == 0 {
 		rem, nextAt := p.pointerRemainingAndNextAt(ctx, req.Pointer)
 		return ClaimBatchResp{RemainingCount: rem, NextAtMS: nextAt, RetrySelection: readBusy}, nil
@@ -2003,9 +2221,27 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		}
 
 		pendingSeq := false
-		if !seqMode && (p.cfg.DeferEngineApply || p.AdmissionSeq() > partition.PartitionSeq(p.appliedSeqAtomic.Load())) {
+		// dropped is set when a job of the selection was left out.  other due jobs
+		// can remain, so an empty result must not remove the queue from the hub.
+		dropped := false
+		droppedByCancel := false
+		if p.cfg.DeferEngineApply || p.AdmissionSeq() > partition.PartitionSeq(p.appliedSeqAtomic.Load()) {
+			ptrHash := req.Pointer.PointerHash()
 			p.commitMu.Lock()
-			pendingSeq = p.hasPendingSequentialEnqueueLocked(req.Pointer)
+			pendingSeq = !seqMode && p.hasPendingSequentialEnqueueLocked(req.Pointer)
+			if len(p.pendingQueue) > 0 {
+				kept := live[:0]
+				for _, c := range live {
+					// a confirm of this job is rejected until the cancel is applied.
+					if p.isPendingCanceledLocked(req.Pointer, ptrHash, c.itemKey, c.body.GroupID, c.body.Flags, c.enqueueSeq) {
+						dropped = true
+						droppedByCancel = true
+						continue
+					}
+					kept = append(kept, c)
+				}
+				live = kept
+			}
 			p.commitMu.Unlock()
 		}
 
@@ -2031,14 +2267,6 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 						break
 					}
 					if p.inProg.Contains(c.itemKey) {
-						continue
-					}
-					if c.isCold && (p.coldMutateGen.Load() != coldMutGen || p.tracker.isColdAckTombstoned(c.itemKey, c.enqueueSeq)) {
-						continue
-					}
-					if !isFinalizeItem(c.body.Flags, req.Pointer, c.body.GroupID, c.itemKey) &&
-						(p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) ||
-							p.tracker.isPointerCanceledAt(req.Pointer, c.enqueueSeq)) {
 						continue
 					}
 					var hotHandle ArenaHandle
@@ -2082,6 +2310,23 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 						}
 						continue
 					}
+					// a cancel records itself and then deletes the reservation.  this
+					// check is after the reservation, so one of the two sees the other
+					// and no reservation of a canceled job remains.
+					if (!isFinalizeItem(c.body.Flags, req.Pointer, c.body.GroupID, c.itemKey) &&
+						(p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) ||
+							p.tracker.isPointerCanceledAt(req.Pointer, c.enqueueSeq))) ||
+						// this check is after the cancel checks.  a cold delete/rewrite
+						// or checkpoint increments the generation before exposing absence.
+						(c.isCold && p.coldMutateGen.Load() != coldMutGen) {
+						dropped = true
+						if _, deleted := p.prov.DeleteIfRawToken(c.itemKey, tok.Token); !deleted {
+							// the cancel deleted the reservation and waits for st.mu to
+							// lower the count.
+							_, _ = st.store.AddProvisional(h, 1)
+						}
+						continue
+					}
 					_, _ = st.store.AddProvisional(h, 1)
 					claimed = append(claimed, ClaimedItem{
 						Pointer:             req.Pointer,
@@ -2113,7 +2358,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			Items:          claimed,
 			RemainingCount: rem,
 			NextAtMS:       nextAt,
-			RetrySelection: becameSequential,
+			RetrySelection: becameSequential || droppedByCancel || (dropped && len(claimed) == 0),
 		}, nil
 	}
 
@@ -2137,9 +2382,26 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		}
 	}
 
-	out, err := p.submitPrimaryOpsWithSelection(ctx, ops, &claimSelection{readGen: readGen, qid: qid, sequential: seqMode})
-	if err != nil {
-		return ClaimBatchResp{}, err
+	selection := &claimSelection{
+		readGen:    readGen,
+		qid:        qid,
+		sequential: seqMode,
+		live:       live,
+		coldMutGen: coldMutGen,
+	}
+	var out *applyOutcome
+	for {
+		var err error
+		out, err = p.submitPrimaryOpsWithSelection(ctx, ops, selection)
+		if err != nil {
+			return ClaimBatchResp{}, err
+		}
+		live = selection.live
+		if len(live) == len(ops) || len(live) == 0 {
+			break
+		}
+		// some jobs changed after the selection.  claim the others.
+		ops = ops[:len(live)]
 	}
 
 	claimed := make([]ClaimedItem, 0, len(live))
@@ -2174,7 +2436,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		Items:          claimed,
 		RemainingCount: rem,
 		NextAtMS:       nextAt,
-		RetrySelection: out.prevalidatedReject,
+		RetrySelection: out.prevalidatedReject || selection.droppedByCancel,
 	}, nil
 }
 
@@ -2297,6 +2559,9 @@ func (p *Partition) ConfirmLease(ctx context.Context, req ConfirmLeaseReq) (Conf
 		return ConfirmLeaseResp{}, err
 	}
 	if out.err != nil {
+		if errors.Is(out.err, queue.ErrCanceled) {
+			p.releaseCanceledConfirm(op.ItemKey, op.Token.Token)
+		}
 		return ConfirmLeaseResp{}, out.err
 	}
 	if len(pe.ItemID) > 0 || len(pe.ConstraintKeys) > 0 {
@@ -2359,6 +2624,16 @@ func (p *Partition) ReleaseVolatileTokens(items []queue.ClaimedItem) {
 		st.mu.Unlock()
 	}
 	p.dispatchReadyNotifications(notifications)
+}
+
+// releaseCanceledConfirm releases the reservation of a job whose confirm was
+// rejected.  the cancel can still fail in replication, and the caller does not
+// release a job that it sees as canceled.
+func (p *Partition) releaseCanceledConfirm(key queue.ItemKey, token uint64) {
+	p.ReleaseVolatileTokens([]queue.ClaimedItem{{
+		ItemIDHash: key,
+		LeaseToken: token,
+	}})
 }
 
 // ExtendLease extends an active replicated lease fenced by LogicalLeaseToken.
@@ -2455,16 +2730,6 @@ func (p *Partition) Requeue(ctx context.Context, req RequeueReq) error {
 	if isFin && req.ReplacePayload {
 		return queue.ErrInvalidArg
 	}
-	if req.NewPointer != nil && *req.NewPointer != entry.Pointer {
-		if isFin || queue.IsFinalizePointer(*req.NewPointer) {
-			return queue.ErrInvalidArg
-		}
-		if req.NewPointer.Scope.L4 != entry.Pointer.Scope.L4 && p.runs.HasItem(req.ItemKey) {
-			return queue.ErrInvalidArg
-		}
-		op.HasNewPointer = true
-		op.NewPointer = *req.NewPointer
-	}
 	if req.Flags != nil {
 		if (*req.Flags&queue.ItemFlagFinalizeOnEmpty) != (entry.Flags&queue.ItemFlagFinalizeOnEmpty) ||
 			(*req.Flags&queue.ItemFlagFinalize) != (entry.Flags&queue.ItemFlagFinalize) {
@@ -2482,13 +2747,13 @@ func (p *Partition) Requeue(ctx context.Context, req RequeueReq) error {
 		op.HasAttempt = true
 		op.Attempt = newAttempt
 	}
-	// Whenever AtMS, Pointer, Flags, Attempt, Payload, or in-place BodyDirty
-	// changes, Primary always carries (ItemID, ConstraintKeys, Payload)
-	// regardless of Primary's local hot/cold placement so Followers whose local
-	// tier differs replay with zero cold reads and zero exact-index probes.
-	// When ReplacePayload is true and ItemID/ConstraintKeys were cached at claim
+	// Whenever AtMS, Flags, Attempt, Payload, or in-place BodyDirty changes,
+	// Primary always carries (ItemID, ConstraintKeys, Payload) regardless of
+	// Primary's local hot/cold placement so Followers whose local tier differs
+	// replay with zero cold reads and zero exact-index probes. When
+	// ReplacePayload is true and ItemID/ConstraintKeys were cached at claim
 	// time, skip reading and discarding the old cold payload.
-	needsRewrite := req.ReplacePayload || op.HasNewPointer || req.NewAtMS != entry.AtMS || op.HasFlags || newAttempt != entry.Attempt || entry.BodyDirty
+	needsRewrite := req.ReplacePayload || req.NewAtMS != entry.AtMS || op.HasFlags || newAttempt != entry.Attempt || entry.BodyDirty
 	if needsRewrite {
 		if req.ReplacePayload && entry.HasCachedMeta {
 			finalFlags := entry.Flags
@@ -2760,8 +3025,8 @@ func (p *Partition) WakeGroup(ctx context.Context, req queue.WakeGroupReq) error
 		ScopeID: req.GroupScope,
 	}
 	if req.Pointer != nil {
-		op.HasNewPointer = true
-		op.NewPointer = *req.Pointer
+		op.HasWakePointer = true
+		op.WakePointer = *req.Pointer
 	}
 	out, err := p.submitPrimaryOps(ctx, []WALOp{op})
 	if err != nil {
@@ -2830,7 +3095,7 @@ func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.
 		newAt := addClampedMS(nowMS, req.RequeueDelayMS)
 		st := &p.stripes[ex.Pointer.StripeIndex()]
 		st.mu.Lock()
-		if _, d, ok := st.store.LookupByPointer(ex.Pointer); ok && d.HasFlag(desc.FlagSequential) {
+		if _, d, ok := st.store.LookupByPointer(ex.Pointer); ok && (d.HasFlag(desc.FlagSequential) || p.tracker.isFIFO(ex.Pointer)) {
 			newAt = ex.AtMS
 		}
 		st.mu.Unlock()
@@ -3040,24 +3305,12 @@ func (p *Partition) TryReclaimBytes(targetBytes int64) int64 {
 					nextClear = idx + 1
 					continue
 				}
-				if c.item.LastMutSeq > uint64(p.checkpointSeq) && c.item.EnqueueSeq <= uint64(p.checkpointSeq) {
-					if merr := p.persistColdRewriteMarker(ctx, c.item.ItemKey, c.item.EnqueueSeq, c.item.LastMutSeq, 0, c.qid, walSeq); merr != nil {
-						st.mu.Lock()
-						if h, _, ok := st.store.LookupByID(c.qid); ok {
-							_ = p.pushHotLocked(st, h, c.item)
-						}
-						st.mu.Unlock()
-						p.clearTransitioningKey(c.item.ItemKey)
-						nextClear = idx + 1
-						continue
-					}
-					p.tracker.recordColdRewriteMarker(c.item.ItemKey, c.item.EnqueueSeq, c.item.LastMutSeq, 0, c.qid, false)
-				}
 				if _, serr := p.cold.PutDirectCold(ctx, coldstore.SpillEntry{
 					QueueID:     c.qid,
 					AtMS:        c.item.AtMS,
 					ItemKey:     c.item.ItemKey,
 					EnqueueSeq:  c.item.EnqueueSeq,
+					MutSeq:      c.item.LastMutSeq,
 					WALSeq:      walSeq,
 					Attempt:     uint16(min(body.Attempt, math.MaxUint16)),
 					Flags:       body.Flags,

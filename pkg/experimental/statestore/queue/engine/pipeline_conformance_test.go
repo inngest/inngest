@@ -4046,6 +4046,9 @@ func TestQueueSpecModelChecks(t *testing.T) {
 	t.Run("CommitLeaseAtomicity_clean", func(t *testing.T) {
 		runModelCheck(t, "CommitLeaseAtomicity.tla", "CommitLeaseAtomicity.cfg", 0)
 	})
+	t.Run("CommitLeaseAtomicity_PointInTimeCancel_clean", func(t *testing.T) {
+		runModelCheck(t, "CommitLeaseAtomicity.tla", "CommitLeaseAtomicity_PointInTimeCancel.cfg", 0)
+	})
 
 	t.Run("QueueApplyLifecycle_clean", func(t *testing.T) {
 		runDeadlockCheck(t, "QueueApplyLifecycle.tla", "QueueApplyLifecycle.cfg", 0)

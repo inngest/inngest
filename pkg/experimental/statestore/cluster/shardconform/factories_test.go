@@ -2624,11 +2624,47 @@ func (h *queueHarness) PrepareForApplyFault(ctx context.Context) (func(context.C
 	}, nil
 }
 
+// SeedColdBloomForKeys ensures coldItemBloom contains keys while keeping an
+// anchor cold item live (coldItemCount > 0), then deletes keys from cold
+// storage (preserving their Bloom bits) so subsequent OpEnqueue calls for
+// keys pass coldItemBloom and consult ColdIndex.GetItemsBatch during apply.
+func (h *queueHarness) SeedColdBloomForKeys(ctx context.Context, keys ...string) error {
+	farFuture := h.opts.Clock.NowMS() + (10 * time.Minute).Milliseconds()
+	for _, k := range keys {
+		if err := h.enqueueAt(ctx, k, "bloom-seed", farFuture); err != nil {
+			return err
+		}
+	}
+	_, dur, _, _ := h.qs.WALState()
+	if err := h.AdvanceAndApply(ctx, dur); err != nil {
+		return err
+	}
+	if _, err := h.Checkpoint(ctx); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if err := h.qs.WithTable(func(tbl *queueengine.Table) error {
+			return tbl.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
+				ItemIDHash: stqueue.HashItemID([]byte(k)),
+				Delete:     true,
+			})
+		}); err != nil {
+			return err
+		}
+	}
+	_, dur, _, _ = h.qs.WALState()
+	return h.AdvanceAndApply(ctx, dur)
+}
+
 func (h *queueHarness) PrepareMidBatchApply(ctx context.Context) (MidBatchSpec, error) {
-	// Seed and spill a far-future cold item so coldItemCount > 0 and every
-	// OpEnqueue consults ColdIndex.GetItemsBatch during apply prefetch.
+	// Seed and spill a far-future cold item so coldItemCount > 0 and seed
+	// coldItemBloom for the 3 target keys so OpEnqueue consults
+	// ColdIndex.GetItemsBatch during apply prefetch.
 	const coldSeedKey = "midbatch-cold-seed"
 	if err := h.PrepareForReadFault(ctx, coldSeedKey, "cold-payload"); err != nil {
+		return MidBatchSpec{}, err
+	}
+	if err := h.SeedColdBloomForKeys(ctx, "midbatch-q-1", "midbatch-q-2", "midbatch-q-3"); err != nil {
 		return MidBatchSpec{}, err
 	}
 	term, baseLSN, _, hash := h.qs.WALState()

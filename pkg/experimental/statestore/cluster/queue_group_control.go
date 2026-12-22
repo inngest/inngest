@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
@@ -32,6 +33,10 @@ const (
 	qPartOpActivate    byte = 5 // [tag:1][op:1][epoch:8][expectedSeq:8] = 18B
 	qPartOpReclaim     byte = 6 // [tag:1][op:1][reclaimBelowEpoch:8] = 10B
 )
+
+// qGroupReclaimBeforeHideHook is a test-only hook invoked immediately before
+// HideAndScheduleReclaimWithMeta in qPartOpReclaim. Nil in production.
+var qGroupReclaimBeforeHideHook atomic.Pointer[func(partition.PartitionID)]
 
 type qPartControlOp struct {
 	op                byte
@@ -893,7 +898,7 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 		// both Primary and Followers so movePins and staging handles never leak.
 		g.partMigMu.Lock()
 		detachedReads := g.detachPartSnapReadsForPartitionLocked(ent.partID)
-		abortedInstalls := g.clearPartSnapInstallsForPartitionLocked(ent.partID)
+		abortedInstalls := g.clearPartSnapInstallsBelowEpochLocked(ent.partID, c.reclaimBelowEpoch)
 		g.partMigMu.Unlock()
 		for _, rs := range detachedReads {
 			rs.closeLocked()
@@ -907,23 +912,68 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 			memEpoch := p.localEpoch
 			p.mu.RUnlock()
 			if engEpoch < c.reclaimBelowEpoch && memEpoch < c.reclaimBelowEpoch {
-				// Detach from map first so no new callers acquire p.
+				// Evict all ReadyHub entries and clear replay cache for this
+				// reclaimed partition before closing p.qv2 (off p.mu/g.mu).
+				p.clearClaimReplay()
+				g.evictPartitionFromReadyHubDirect(ent.partID, p)
+				p.signalWake()
+
+				p.outboxMu.Lock()
+				p.outboxStaging = nil
+				p.outboxMu.Unlock()
+				p.clearStagedItemKeys()
+
+				// Close p.qv2 and p.coldStore without nil-ing shared struct
+				// pointers so no background ingest/checkpoint mutates the pool
+				// handle while HideAndScheduleReclaimWithMeta persists
+				// StateDeleted. Keep p in g.partitions with p.retired==false
+				// until StateDeleted is durable on disk: an overlapping
+				// checkpointAllPartitions pass that flushed Pebble before
+				// HideAndScheduleReclaimWithMeta will still raise p's
+				// qgroup_ckpt.bin via raiseCkptMeta, preventing a false WAL
+				// gap if power fails before StateDeleted reaches disk.
+				if p.qv2 != nil {
+					_ = p.qv2.Close()
+				}
+				if p.coldStore != nil {
+					_ = p.coldStore.Close()
+				}
+
+				if hook := qGroupReclaimBeforeHideHook.Load(); hook != nil && *hook != nil {
+					(*hook)(ent.partID)
+				}
+
+				var hideErr error
+				if p.pebbleHandle != nil {
+					hideErr = p.pebbleHandle.HideAndScheduleReclaimWithMeta(context.Background(), uint64(c.reclaimBelowEpoch), ent.lsn)
+				} else if p.memHandle != nil {
+					hideErr = p.memHandle.HideAndScheduleReclaimWithMeta(context.Background(), uint64(c.reclaimBelowEpoch), ent.lsn)
+					if hideErr == nil && g.metaFS != nil {
+						hideErr = g.persistMemGroupSnap(context.Background(), ent.lsn)
+					}
+				}
+				if hideErr != nil && !errors.Is(hideErr, pebblepool.ErrPartitionDeleted) {
+					return hideErr
+				}
+
+				// StateDeleted is now durable on disk; detach from map and mark
+				// retired so no new callers acquire p.
 				g.mu.Lock()
 				if g.partitions[ent.partID] == p {
 					delete(g.partitions, ent.partID)
 				}
 				g.mu.Unlock()
 
-				// Evict all ReadyHub entries and clear replay cache for this
-				// reclaimed partition before closing p.qv2 (off p.mu/g.mu).
-				p.clearClaimReplay()
-				g.evictPartitionFromReadyHubDirect(ent.partID, p)
-
 				// Never block applyUpTo on waitInFlightWrites(); ReclaimPartition
 				// drains in-flight writers before staging qPartOpReclaim, and
 				// p.retired + concurrency-safe Close() handle any stragglers.
 				p.retired.Store(true)
 				p.signalWake()
+
+				// Drain any concurrent raiseCkptMeta / writeCkptMeta call before
+				// closeOrDeferReclaimedColdLog removes the partition directory.
+				p.ckptFileMu.Lock()
+				p.ckptFileMu.Unlock()
 
 				// Re-detach read sessions strictly after removing p from
 				// g.partitions and setting p.retired so any concurrent Phase 3
@@ -935,31 +985,10 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 					rs.closeLocked()
 				}
 
-				p.outboxMu.Lock()
-				p.outboxStaging = nil
-				p.outboxMu.Unlock()
-				p.clearStagedItemKeys()
-
-				// Close handles without nil-ing shared struct pointers so any
-				// concurrent reader/observer holding p sees safe ErrClosed rather
-				// than a data race or nil-pointer dereference.
-				if p.qv2 != nil {
-					_ = p.qv2.Close()
-				}
-				if p.coldStore != nil {
-					_ = p.coldStore.Close()
-				}
-
-				var hideErr error
 				if p.pebbleHandle != nil {
-					hideErr = p.pebbleHandle.HideAndScheduleReclaimWithMeta(context.Background(), uint64(c.reclaimBelowEpoch), ent.lsn)
 					_ = p.pebbleHandle.Close()
 				} else if p.memHandle != nil {
-					hideErr = p.memHandle.HideAndScheduleReclaimWithMeta(context.Background(), uint64(c.reclaimBelowEpoch), ent.lsn)
 					_ = p.memHandle.Close()
-				}
-				if hideErr != nil && !errors.Is(hideErr, pebblepool.ErrPartitionDeleted) {
-					return hideErr
 				}
 				// Defer closing p.coldLog and removing its directory if any group
 				// catchup snapshot pin still references p.coldLog.
@@ -1930,7 +1959,7 @@ func (g *QueueGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (
 			}
 		}
 		g.partMigMu.Lock()
-		aborted := g.clearPartSnapInstallsForPartitionLocked(req.PartitionID)
+		aborted := g.clearPartSnapInstallsBelowEpochLocked(req.PartitionID, req.ReclaimBelowEpoch)
 		detachedReads := g.detachPartSnapReadsForPartitionLocked(req.PartitionID)
 		g.partMigMu.Unlock()
 		abortQPartSnapInstallBuffers(aborted)
@@ -2026,7 +2055,7 @@ func (g *QueueGroup) ReclaimPartition(ctx context.Context, req PartReclaimReq) (
 		return PartReclaimResp{}, err
 	}
 	g.partMigMu.Lock()
-	aborted := g.clearPartSnapInstallsForPartitionLocked(req.PartitionID)
+	aborted := g.clearPartSnapInstallsBelowEpochLocked(req.PartitionID, req.ReclaimBelowEpoch)
 	g.partMigMu.Unlock()
 	abortQPartSnapInstallBuffers(aborted)
 

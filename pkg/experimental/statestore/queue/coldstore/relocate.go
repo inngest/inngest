@@ -37,14 +37,14 @@ type staleCanceledEntry struct {
 	enqueueSeq  uint64
 	groupIDHash uint64
 	flags       uint16
+	encodedLen  uint32
 	oldRef      coldlog.PayloadRef
 	ownsOrder   bool
 }
 
 type relocWatcher struct {
-	deleted         map[exactKey]struct{}
-	orderOverwrites map[orderKey]uint64
-	sharedDstSegs   map[uint64]struct{}
+	deleted       map[exactKey]struct{}
+	sharedDstSegs map[uint64]struct{}
 }
 
 type relocRemapEntry struct {
@@ -163,6 +163,10 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		s.metaMu.Unlock()
 		return RelocateResult{}, fmt.Errorf("%w: segment %d is an active relocation destination", coldlog.ErrSegmentRelocating, segID)
 	}
+	if s.cutRewriteSegCountMetaLocked(segID) > 0 {
+		s.metaMu.Unlock()
+		return RelocateResult{}, fmt.Errorf("%w: segment %d is pinned by uncommitted single-cut rewrites", coldlog.ErrSegmentRelocating, segID)
+	}
 	s.metaMu.Unlock()
 
 	// Write barrier: drain any pre-seal Spill/PutDirectCold holding writeMu so
@@ -176,6 +180,10 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		if s.closed {
 			s.metaMu.Unlock()
 			return RelocateResult{}, ErrClosed
+		}
+		if s.cutRewriteSegCountMetaLocked(segID) > 0 {
+			s.metaMu.Unlock()
+			return RelocateResult{}, fmt.Errorf("%w: segment %d is pinned by uncommitted single-cut rewrites", coldlog.ErrSegmentRelocating, segID)
 		}
 		_, hasPending := s.pendingSegCounts[segID]
 		_, hasFlushing := s.flushingSegCounts[segID]
@@ -199,9 +207,8 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 	relocStartMaxCancel := s.maxCancelSeq
 	curAppliedWAL := s.storeMeta.AppliedWALSeq
 	watcher := &relocWatcher{
-		deleted:         make(map[exactKey]struct{}),
-		orderOverwrites: make(map[orderKey]uint64),
-		sharedDstSegs:   make(map[uint64]struct{}),
+		deleted:       make(map[exactKey]struct{}),
+		sharedDstSegs: make(map[uint64]struct{}),
 	}
 	s.relocWatchers[watcher] = struct{}{}
 	s.metaMu.Unlock()
@@ -240,22 +247,27 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 						continue
 					}
 				}
+				canRecycle := false
 				s.writeMu.Lock()
 				if info, ok := s.coldlog.SegmentInfo(dstID); ok && info.Sealed {
 					s.metaMu.Lock()
-					canRecycle := !s.closed &&
+					canRecycle = !s.closed &&
 						s.relocDestSegs[dstID] == 0 &&
 						s.pendingSegCounts[dstID] == 0 &&
-						s.flushingSegCounts[dstID] == 0
+						s.flushingSegCounts[dstID] == 0 &&
+						s.cutRewriteSegCountMetaLocked(dstID) == 0
 					if _, has := s.manifests[dstID]; has {
 						canRecycle = false
 					}
 					s.metaMu.Unlock()
-					if canRecycle {
+				}
+				s.writeMu.Unlock()
+				// A failed proof leaves the segment for the next GC tick.
+				if canRecycle {
+					if dead, err := s.proveSegmentFileDead(ctx, dstID); err == nil && dead {
 						_, _ = s.coldlog.MarkEligibleForRecycle(dstID)
 					}
 				}
-				s.writeMu.Unlock()
 			}
 		}
 	}()
@@ -270,6 +282,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		staleCanceled []staleCanceledEntry
 		skipped       uint64
 		newSegSet     = make(map[uint64]struct{})
+		scanned       []exactKey
 	)
 
 	err = h.ForEachRecordContext(ctx, 0, func(ref coldlog.PayloadRef, walSeq uint64, meta, payload []byte) error {
@@ -277,6 +290,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		if derr != nil {
 			return derr
 		}
+		scanned = append(scanned, exactKey{queueID: qID, itemKey: itemKey, enqueueSeq: enqSeq})
 
 		var xKeyBuf [ExactItemKeyLen]byte
 		rawExact, found, gerr := s.index.Get(EncodeExactItemKey(&xKeyBuf, qID, itemKey, enqSeq))
@@ -555,6 +569,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 					sc.atMS = ev.AtMS
 					sc.groupIDHash = ev.GroupIDHash
 					sc.flags = ev.Flags
+					sc.encodedLen = ev.EncodedLen
 					sc.ownsOrder = false
 					verifiedCanceled = append(verifiedCanceled, sc)
 				}
@@ -667,8 +682,12 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 			}
 		}
 
-		// Phase 4b (under applyMu -> metaMu): filter against in-memory deletes,
-		// tombstones, and newer order overwrites; update manifests and WAL floor pin.
+		// Phase 4b (under applyMu -> metaMu): filter against in-memory deletes and
+		// tombstones; update manifests and WAL floor pin.
+		// an order row that Pass 2 matched changes even if memory contains a newer
+		// version of the item.  that version writes its own order row at ingest.  a
+		// cancel can drop it before the ingest, and an old row that stays then
+		// returns a canceled item from ScanDueOrder.
 		s.metaMu.Lock()
 		if s.closed {
 			s.metaMu.Unlock()
@@ -679,12 +698,6 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		eligDecs := make(map[eligKey]uint32)
 
 		for _, sc := range verifiedCanceled {
-			okKey := orderKey{queueID: sc.queueID, atMS: sc.atMS, itemKey: sc.itemKey}
-			if sc.ownsOrder {
-				if s.hasNewerOrderMetaLocked(okKey, sc.enqueueSeq, watcher) {
-					sc.ownsOrder = false
-				}
-			}
 			if sc.ownsOrder {
 				eligDecs[eligKey{atMS: sc.atMS, queueID: sc.queueID}]++
 			}
@@ -702,10 +715,6 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 				extraSkipped++
 				continue
 			}
-			okKey := orderKey{queueID: m.queueID, atMS: m.exactVal.AtMS, itemKey: m.itemKey}
-			if m.ownsOrder && s.hasNewerOrderMetaLocked(okKey, m.enqueueSeq, watcher) {
-				m.ownsOrder = false
-			}
 			if s.isCanceledMetaLocked(m.queueID, m.exactVal.GroupIDHash, m.enqueueSeq, m.exactVal.Flags) {
 				extraSkipped++
 				if m.ownsOrder {
@@ -718,6 +727,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 					enqueueSeq:  m.enqueueSeq,
 					groupIDHash: m.exactVal.GroupIDHash,
 					flags:       m.exactVal.Flags,
+					encodedLen:  m.exactVal.EncodedLen,
 					oldRef:      m.oldRef,
 					ownsOrder:   m.ownsOrder,
 				})
@@ -787,6 +797,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 
 		for _, sc := range toDeleteCanceled {
 			s.decDBCountsMetaLocked(sc.queueID, sc.groupIDHash, sc.flags)
+			s.decBacklogMetaLocked(sc.queueID, sc.encodedLen)
 		}
 		decCanceled = toDeleteCanceled
 		deletedCanceledCnt = uint64(len(toDeleteCanceled))
@@ -819,6 +830,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 			if _, shared := watcher.sharedDstSegs[dstSeg]; !shared &&
 				s.pendingSegCounts[dstSeg] == 0 &&
 				s.flushingSegCounts[dstSeg] == 0 &&
+				s.cutRewriteSegCountMetaLocked(dstSeg) == 0 &&
 				relocStartMaxCancel > s.sweptCancelSeq[dstSeg] {
 				s.sweptCancelSeq[dstSeg] = relocStartMaxCancel
 			}
@@ -982,6 +994,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 			}
 			for _, sc := range decCanceled {
 				s.incDBCountsMetaLocked(sc.queueID, sc.groupIDHash, sc.flags)
+				s.queueBacklogBytes[sc.queueID] += int64(sc.encodedLen)
 			}
 			for dstSeg, prev := range prevDstMans {
 				if cur, ok := s.manifests[dstSeg]; ok {
@@ -1011,8 +1024,24 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 	s.statsExactIndexBytes.Add(exactBytes)
 	s.statsMetaIndexBytes.Add(metaBytes)
 
+	// A delete that this relocation skipped can fail or remain in flight,
+	// leaving its row referencing segID. Verify zero references before unlink.
+	dead, err := s.proveSegmentDead(h.Info(), func(visit func(exactKey) error) error {
+		for _, ek := range scanned {
+			if err := visit(ek); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return RelocateResult{}, err
+	}
+
 	var recycled int
-	if deferFlush {
+	if !dead {
+		// GC will re-verify segID once its remaining references are gone.
+	} else if deferFlush {
 		// Defer physical unlink until the caller flushes Pebble and invokes
 		// FinalizeRecycledSegments; keep h pinned so segID stays protected.
 		s.metaMu.Lock()
@@ -1068,26 +1097,4 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		NewSegmentIDs:    newIDs,
 		RecycledSegments: recycled,
 	}, nil
-}
-
-func (s *Store) hasNewerOrderMetaLocked(okKey orderKey, enqueueSeq uint64, watcher *relocWatcher) bool {
-	if watcher != nil && watcher.orderOverwrites[okKey] > enqueueSeq {
-		return true
-	}
-	if qMap := s.bufferedByQueue[okKey.queueID]; qMap != nil {
-		if cur, ok := qMap[okKey]; ok && cur.EnqueueSeq > enqueueSeq {
-			return true
-		}
-	}
-	if qMap := s.pendingByQueue[okKey.queueID]; qMap != nil {
-		if cur, ok := qMap[okKey]; ok && cur.EnqueueSeq > enqueueSeq {
-			return true
-		}
-	}
-	if qMap := s.flushingByQueue[okKey.queueID]; qMap != nil {
-		if cur, ok := qMap[okKey]; ok && cur.EnqueueSeq > enqueueSeq {
-			return true
-		}
-	}
-	return false
 }

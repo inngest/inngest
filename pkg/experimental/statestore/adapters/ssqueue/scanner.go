@@ -729,9 +729,10 @@ func (s *Shard) processClaimedBatch(
 			)
 			cleanupCtx, cancelCleanup := detachedCleanupCtx(ctx)
 			s.unclaimItemsBestEffort(cleanupCtx, ptr, []stqueue.AckLeaseReq{{
-				ItemIDHash: ci.ItemIDHash,
-				LeaseToken: ci.LeaseToken,
-				ClientID:   s.opts.clientID,
+				ItemIDHash:   ci.ItemIDHash,
+				LeaseToken:   ci.LeaseToken,
+				LogicalToken: ci.LogicalToken,
+				ClientID:     s.opts.clientID,
 			}}, parkWakeAtMS, parkTTLMS)
 			cancelCleanup()
 			continue
@@ -847,17 +848,19 @@ func (s *Shard) processClaimedBatch(
 		reqs := make([]stqueue.AckLeaseReq, 0, total)
 		for j := startCand; j < len(candidates); j++ {
 			reqs = append(reqs, stqueue.AckLeaseReq{
-				ItemIDHash: candidates[j].ci.ItemIDHash,
-				LeaseToken: candidates[j].ci.LeaseToken,
-				ClientID:   s.opts.clientID,
+				ItemIDHash:   candidates[j].ci.ItemIDHash,
+				LeaseToken:   candidates[j].ci.LeaseToken,
+				LogicalToken: candidates[j].ci.LogicalToken,
+				ClientID:     s.opts.clientID,
 			})
 		}
 		if hasTail {
 			for j := tailStart; j < len(items); j++ {
 				reqs = append(reqs, stqueue.AckLeaseReq{
-					ItemIDHash: items[j].ItemIDHash,
-					LeaseToken: items[j].LeaseToken,
-					ClientID:   s.opts.clientID,
+					ItemIDHash:   items[j].ItemIDHash,
+					LeaseToken:   items[j].LeaseToken,
+					LogicalToken: items[j].LogicalToken,
+					ClientID:     s.opts.clientID,
 				})
 			}
 		}
@@ -1120,10 +1123,11 @@ func (s *Shard) processClaimedBatch(
 		}
 		confirmIdx = append(confirmIdx, i)
 		confirmReqs = append(confirmReqs, stqueue.ConfirmLeaseReq{
-			ItemIDHash: ready[i].ci.ItemIDHash,
-			LeaseToken: ready[i].ci.LeaseToken,
-			LeaseTTLMS: leaseTTLMS,
-			ClientID:   s.opts.clientID,
+			ItemIDHash:   ready[i].ci.ItemIDHash,
+			LeaseToken:   ready[i].ci.LeaseToken,
+			LogicalToken: ready[i].ci.LogicalToken,
+			LeaseTTLMS:   leaseTTLMS,
+			ClientID:     s.opts.clientID,
 		})
 	}
 
@@ -1191,7 +1195,9 @@ func (s *Shard) processClaimedBatch(
 								if checkCtx.Err() != nil || isConfirmProbeAbortErr(getErr) {
 									probeAborted = true
 								}
-							} else if !stored.Provisional && stored.LeaseToken == p.ci.LeaseToken {
+							} else if !stored.Provisional && (stored.LeaseToken == p.ci.LeaseToken ||
+								// the shard ID in LeaseToken changes when the partition moves.
+								(p.ci.LogicalToken.IsValid() && stored.LogicalToken == p.ci.LogicalToken)) {
 								confirmedExpiryMS = stored.LeaseExpiresAtMS
 								confirmed = true
 							}
@@ -1209,16 +1215,17 @@ func (s *Shard) processClaimedBatch(
 							!errors.Is(itemErr, stqueue.ErrNotFound) &&
 							!errors.Is(itemErr, stqueue.ErrCanceled) {
 							toUnclaim = append(toUnclaim, stqueue.AckLeaseReq{
-								ItemIDHash: p.ci.ItemIDHash,
-								LeaseToken: p.ci.LeaseToken,
-								ClientID:   s.opts.clientID,
+								ItemIDHash:   p.ci.ItemIDHash,
+								LeaseToken:   p.ci.LeaseToken,
+								LogicalToken: p.ci.LogicalToken,
+								ClientID:     s.opts.clientID,
 							})
 						}
 						continue
 					}
 				}
 
-				confirmedLeaseID := EncodeLeaseID(confirmedExpiryMS, p.slot, p.ci.LeaseToken)
+				confirmedLeaseID := encodeLease(confirmedExpiryMS, p.slot, p.ci.LeaseToken, p.ci.LogicalToken)
 				p.qi.LeaseID = &confirmedLeaseID
 			}
 		}
@@ -1268,9 +1275,10 @@ func (s *Shard) processClaimedBatch(
 				releaseSem()
 				s.releaseCapacityLeaseBestEffort(qp, hasQP, ready[j].qi, ready[j].capLease, hasManualSemaphore(ready[j].qi.Data.Semaphores))
 				unclaimReqs = append(unclaimReqs, stqueue.AckLeaseReq{
-					ItemIDHash: ready[j].ci.ItemIDHash,
-					LeaseToken: ready[j].ci.LeaseToken,
-					ClientID:   s.opts.clientID,
+					ItemIDHash:   ready[j].ci.ItemIDHash,
+					LeaseToken:   ready[j].ci.LeaseToken,
+					LogicalToken: ready[j].ci.LogicalToken,
+					ClientID:     s.opts.clientID,
 				})
 			}
 			cleanupCtx, cancelCleanup := detachedCleanupCtx(ctx)

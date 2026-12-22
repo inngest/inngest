@@ -1003,6 +1003,10 @@ func (c *RaftCoordinator) Report(ctx context.Context, rep cluster.NodeReport) (r
 	}
 	t := c.Table()
 	_, leaseGranted, grantedShards := c.leases.RecordReport(t, rep, nowMono)
+	var reports map[string]cluster.NodeReportState
+	if leaseGranted && len(grantedShards) > 0 {
+		reports = c.leases.LatestReports()
+	}
 	c.leaderMu.Unlock()
 
 	leaseTTL := time.Duration(0)
@@ -1014,12 +1018,19 @@ func (c *RaftCoordinator) Report(ctx context.Context, rep cluster.NodeReport) (r
 		}
 	}
 
+	leaderNowMS := c.clock.NowMS()
+	var emptyPeerShards map[uint32][]cluster.EmptyPeerShardInfo
+	if len(reports) > 0 {
+		emptyPeerShards = cluster.ComputeEmptyPeerShards(t, rep.NodeID, rep.BootID, nowMono, leaderNowMS, reports)
+	}
+
 	reply = cluster.ReportReply{
 		TableVersion:    t.Version,
-		RaftLeaderNowMS: c.clock.NowMS(),
+		RaftLeaderNowMS: leaderNowMS,
 		LeaseTTL:        leaseTTL,
 		LeaderID:        c.cfg.ID,
 		GrantedShards:   grantedShards,
+		EmptyPeerShards: emptyPeerShards,
 	}
 	if rep.KnownTableVersion == 0 || rep.KnownTableVersion < t.Version {
 		reply.Table = t

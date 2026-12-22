@@ -237,6 +237,8 @@ VARIABLES
     fReceiver,              \* the last transfer or the failure that requires a snapshot
     fStalled,               \* MarkStalled keeps a verified prefix available on retry
     fFatalDiverged,         \* SetNeedsCatchup sets this latch but MarkStalled leaves it clear
+    fApplyIncomplete,       \* follower hit ErrApplyIncomplete during catchup replay
+    fA1Escalated,           \* A1 shared-WAL reclaim escalated fenced follower (marker + ForgetShard)
     fReadsFailFast,         \* WipeForInstall fails reads immediately with transient error
     fNeedsCatchup,          \* the store clears its latch at install completion
     fWALRegistered,         \* follower WAL registration (registered ONLY at install complete)
@@ -254,7 +256,7 @@ VARIABLES
     readFastFailed,              \* a concurrent client read fast-failed during the current wipe
     readObservedWipe             \* a concurrent client read proceeded during wipe and observed wiped state
 
-followerVars == <<fModeCatchup, fReceiver, fStalled, fFatalDiverged>>
+followerVars == <<fModeCatchup, fReceiver, fStalled, fFatalDiverged, fApplyIncomplete, fA1Escalated>>
 
 snapshotFields == <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut, latestCut,
               recvChunkCut, installPhase, installFaults, fInstallMarker,
@@ -265,7 +267,7 @@ snapshotFields == <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut, lat
 
 snapVars == <<snapshotFields, fFenced>>
 
-vars == <<fModeCatchup, fReceiver, fStalled, fFatalDiverged,
+vars == <<fModeCatchup, fReceiver, fStalled, fFatalDiverged, fApplyIncomplete, fA1Escalated,
           credit, sinceSend, bursts, fPhase, appliedLag, snapLag, walLag, targetLag,
           sentLag, replaying, passes, copyLeft, recvClosing, sub, buf,
           streamOn, inflight, inflightLag, aborted, rejects, stalls, gap,
@@ -294,9 +296,12 @@ CutConsistent ==
 \* CatchupSession_Stream.cfg enables writes between pulls.
 StreamDelta == FALSE
 BugDeltaFence == "none"
-DeltaFailures == {"invalid", "stage_limit", "missing"}
+EnableReplayAndA1 == FALSE
+BugDoneAfterApplyIncomplete == FALSE
+BugA1EscalateUnfencesSession == FALSE
+DeltaFailures == {"invalid", "stage_limit", "missing", "apply_incomplete", "a1_escalated"}
 AcceptsReplBatch == ~fModeCatchup
-NeedsCatchup == fNeedsCatchup \/ fFatalDiverged \/ fStalled
+NeedsCatchup == fNeedsCatchup \/ fFatalDiverged \/ fStalled \/ fApplyIncomplete \/ fA1Escalated
 
 Phases == {"idle", "copy", "delta", "prewarm", "pre", "post", "doneSent", "expanding", "acking",
            "insync"}
@@ -350,6 +355,8 @@ TypeOK ==
     /\ fReceiver \in {"open", "stream", "partial", "inline", "snapshot", "fallback", "inline_failed"} \cup DeltaFailures
     /\ fStalled \in BOOLEAN
     /\ fFatalDiverged \in BOOLEAN
+    /\ fApplyIncomplete \in BOOLEAN
+    /\ fA1Escalated \in BOOLEAN
     /\ fReadsFailFast \in BOOLEAN
     /\ fNeedsCatchup \in BOOLEAN
     /\ fWALRegistered \in BOOLEAN
@@ -415,6 +422,8 @@ Init ==
     /\ fReceiver = "open"
     /\ fStalled = FALSE
     /\ fFatalDiverged = FALSE
+    /\ fApplyIncomplete = FALSE
+    /\ fA1Escalated = FALSE
     /\ fReadsFailFast = FALSE
     /\ fNeedsCatchup = (EnableSnapshotProtocol /\ appliedLag > DeltaCap)
     /\ fWALRegistered = (EnableSnapshotProtocol /\ appliedLag <= DeltaCap)
@@ -618,6 +627,8 @@ HandleDone ==
                           \/ (sub = "skipped" /\ ~BugPrewarmDoneWithoutLive)
                           \/ aborted
                           \/ (streamOn /\ sub = "overflowed")
+                          \/ (fApplyIncomplete /\ ~BugDoneAfterApplyIncomplete)
+                          \/ (fA1Escalated /\ ~BugA1EscalateUnfencesSession)
                           \/ other
             IN /\ fPhase' = IF reject THEN "idle" ELSE "expanding"
                /\ fFenced' = IF reject THEN fFenced ELSE FALSE
@@ -633,7 +644,7 @@ HandleDone ==
     /\ ClearStream
     /\ UNCHANGED <<pacedEver, prewarmed>>
     /\ UNCHANGED <<credit, appliedLag, sentLag, aborted>>
-    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED <<bursts, stalls, fApplyIncomplete, fA1Escalated>>
     /\ UNCHANGED snapshotFields
 
 \* the primary registered the peer but the follower did not get the reply.
@@ -649,7 +660,7 @@ LoseDoneReply ==
     /\ EndSession
     /\ fModeCatchup' = (NeedsCatchup /\ BugDeltaFence # "early_batch")
     /\ UNCHANGED <<credit, appliedLag, sentLag, aborted, bursts, stalls, gap,
-                   fReceiver, fStalled, fFatalDiverged>>
+                   fReceiver, fStalled, fFatalDiverged, fApplyIncomplete, fA1Escalated>>
     /\ UNCHANGED snapVars
 
 \* the replicator sends AppliedLSN+1 and the rest of the Tail.  the Tail has
@@ -700,6 +711,7 @@ Start ==
     /\ fModeCatchup' = StreamDelta
     /\ fFenced' = (StreamDelta \/ fFenced)
     /\ IF appliedLag <= DeltaCap /\ ~(EnableSnapshotProtocol /\ (fHealthLatched \/ fNeedsCatchup))
+          /\ ~fApplyIncomplete /\ ~fA1Escalated
           /\ (~fFatalDiverged \/ BugDeltaFence = "retry_delta")
          THEN /\ fPhase' = IF StreamDelta /\ appliedLag > 0 THEN "delta" ELSE "pre"
               /\ gap' = (gap \/ appliedLag > DeltaCap)
@@ -746,7 +758,7 @@ Start ==
     /\ paced' = startPaced
     /\ pacedEver' = (pacedEver \/ startPaced)
     /\ UNCHANGED <<targetLag, sentLag, rejects, needCatchup, prewarmed>>
-    /\ UNCHANGED <<bursts, stalls>>
+    /\ UNCHANGED <<bursts, stalls, fApplyIncomplete, fA1Escalated>>
 
 \* the next RPC of the follower fails after the primary aborted the session.
 \* with PrewarmOnOverflow, an abort during cold copy enters a copy-only prewarm
@@ -865,7 +877,7 @@ DeltaChunk ==
     /\ UNCHANGED pacingVars
     /\ UNCHANGED snapVars
     /\ fReceiver' = IF fPhase' = "delta" THEN "partial" ELSE "stream"
-    /\ UNCHANGED <<fModeCatchup, fStalled, fFatalDiverged>>
+    /\ UNCHANGED <<fModeCatchup, fStalled, fFatalDiverged, fApplyIncomplete, fA1Escalated>>
 
 \* a bad record, an indivisible staging failure or a missing WAL range
 \* requires a snapshot even when the last valid prefix is still in the tail.
@@ -878,11 +890,12 @@ DeltaFailure ==
     /\ rejects' = rejects + 1
     /\ fPhase' = "idle"
     /\ EndSession
-    /\ fReceiver' \in DeltaFailures
+    /\ fReceiver' \in DeltaFailures \ {"apply_incomplete", "a1_escalated"}
     /\ fStalled' = FALSE
     /\ fFatalDiverged' = (BugDeltaFence # "skip_latch")
     /\ fFenced' = (fFenced /\ BugDeltaFence # "unfence")
-    /\ UNCHANGED <<credit, appliedLag, sentLag, aborted, bursts, stalls, gap, fModeCatchup>>
+    /\ UNCHANGED <<credit, appliedLag, sentLag, aborted, bursts, stalls, gap,
+                   fModeCatchup, fApplyIncomplete, fA1Escalated>>
     /\ UNCHANGED snapshotFields
 
 CopyStep ==
@@ -1404,7 +1417,9 @@ FollowerCompleteInstall ==
     /\ UNCHANGED pacingVars
     /\ UNCHANGED <<latestCut, installFaults, fInstallMarker, fFenced,
                    fSharedWALHaltEver, readObservedWipe>>
-    /\ UNCHANGED followerVars
+    /\ fApplyIncomplete' = FALSE
+    /\ fA1Escalated' = FALSE
+    /\ UNCHANGED <<fModeCatchup, fReceiver, fStalled, fFatalDiverged>>
 
 \* N13.5e + N12.4: AbortSnapshotInstall on any verification/checksum failure or
 \* halted shared WAL during ResetFromSnapshot.  Keeps fNeedsCatchup = TRUE,
@@ -1604,6 +1619,82 @@ PostReplayStep ==
     /\ UNCHANGED snapVars
     /\ UNCHANGED followerVars
 
+\* Follower hits ErrApplyIncomplete during live or final catchup replay
+\* (ReplayStep / PostReplayStep). It must latch fatal divergence and
+\* needsCatchup, refuse SendDone/HandleDone, and force a full snapshot install
+\* on retry. With BugDoneAfterApplyIncomplete, the session continues to Done.
+ReplayApplyIncomplete ==
+    /\ EnableReplayAndA1
+    /\ EnableSnapshotProtocol
+    /\ StreamDelta
+    /\ fPhase \in {"pre", "post"}
+    /\ ~aborted
+    /\ ~fApplyIncomplete
+    /\ installFaults < MaxInstallFaults
+    /\ installFaults' = installFaults + 1
+    /\ fApplyIncomplete' = TRUE
+    /\ fFatalDiverged' = TRUE
+    /\ fStalled' = FALSE
+    /\ fReceiver' = "apply_incomplete"
+    /\ fNeedsCatchup' = TRUE
+    /\ fHealthLatched' = TRUE
+    /\ IF BugDoneAfterApplyIncomplete
+         THEN /\ UNCHANGED <<fPhase, credit, sinceSend, snapLag, walLag,
+                             targetLag, replaying, passes, copyLeft,
+                             recvClosing, sub, buf, streamOn, inflight,
+                             inflightLag, pacingVars>>
+         ELSE /\ fPhase' = "idle"
+              /\ credit' = Refill
+              /\ EndSession
+    /\ UNCHANGED <<appliedLag, sentLag, aborted, rejects, gap, bursts, stalls>>
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installPhase, fInstallMarker,
+                   fFenced, fReadsFailFast, fWALRegistered, fileCorrupted,
+                   blockCutID, auxCutID, prefixHashValid, cutVerified,
+                   prefixHashVerified, fHealthLatchedAtInstallStart,
+                   fSharedWALHalted, fSharedWALHaltEver, abortedInstall,
+                   readFastFailed, readObservedWipe>>
+    /\ UNCHANGED <<fModeCatchup, fA1Escalated>>
+
+\* A1 shared-WAL reclamation escalates a fenced follower asynchronously:
+\* writes durable install marker, latches needsCatchup & fatal divergence,
+\* and calls ForgetShard (~fWALRegistered). During delta, the session aborts
+\* to idle for full snapshot fallback; during pre/post/doneSent it races
+\* HandleDone, which must reject and keep the follower fenced.
+A1EscalateFollower ==
+    /\ EnableReplayAndA1
+    /\ EnableSnapshotProtocol
+    /\ StreamDelta
+    /\ fPhase \in {"delta", "pre", "post", "doneSent"}
+    /\ fFenced
+    /\ ~fA1Escalated
+    /\ installFaults < MaxInstallFaults
+    /\ installFaults' = installFaults + 1
+    /\ fA1Escalated' = TRUE
+    /\ fInstallMarker' = TRUE
+    /\ fNeedsCatchup' = TRUE
+    /\ fWALRegistered' = FALSE
+    /\ fFatalDiverged' = TRUE
+    /\ fStalled' = FALSE
+    /\ fReceiver' = "a1_escalated"
+    /\ IF fPhase = "delta"
+         THEN /\ fPhase' = "idle"
+              /\ credit' = Refill
+              /\ EndSession
+         ELSE UNCHANGED <<fPhase, credit, sinceSend, snapLag, walLag,
+                          targetLag, replaying, passes, copyLeft,
+                          recvClosing, sub, buf, streamOn, inflight,
+                          inflightLag, pacingVars>>
+    /\ UNCHANGED <<appliedLag, sentLag, aborted, rejects, gap, bursts, stalls>>
+    /\ UNCHANGED <<snapSendPhase, walPinned, walRetainedLag, sessionPinCut,
+                   latestCut, recvChunkCut, installPhase, fFenced,
+                   fReadsFailFast, fileCorrupted, blockCutID, auxCutID,
+                   prefixHashValid, cutVerified, prefixHashVerified,
+                   fHealthLatched, fHealthLatchedAtInstallStart,
+                   fSharedWALHalted, fSharedWALHaltEver, abortedInstall,
+                   readFastFailed, readObservedWipe>>
+    /\ UNCHANGED <<fModeCatchup, fApplyIncomplete>>
+
 SendDone ==
     /\ fPhase = "post"
     /\ appliedLag <= targetLag
@@ -1715,6 +1806,8 @@ Next ==
     \/ PassStart
     \/ ReplayStep
     \/ PostReplayStep
+    \/ ReplayApplyIncomplete
+    \/ A1EscalateFollower
     \/ SendDone
     \/ ExpandAck
     \/ SteadyApply
@@ -1925,5 +2018,27 @@ InstallMarkerSurvivesCrash ==
         /\ (fInstallMarker => fNeedsCatchup)
         /\ ((fPhase = "idle" /\ fInstallMarker) => (fNeedsCatchup /\ fFenced /\ ~fWALRegistered))
         /\ ((abortedInstall /\ fPhase = "idle") => fInstallMarker)
+
+\* ErrApplyIncomplete during catchup replay latches fatal divergence, refuses
+\* HandleDone unfence, and requires a full snapshot install to clear.
+NoDoneAfterApplyIncomplete ==
+    fApplyIncomplete =>
+        /\ fPhase \notin {"expanding", "acking", "insync"}
+        /\ fFenced
+        /\ fFatalDiverged
+        /\ (EnableSnapshotProtocol => (fNeedsCatchup /\ fHealthLatched))
+
+\* A1 shared-WAL escalation racing an in-flight catchup session / HandleDone
+\* keeps the follower fenced with its install marker and unregistered WAL
+\* until a full snapshot install completes.
+A1EscalatePreventsUnfence ==
+    fA1Escalated =>
+        /\ fPhase \notin {"expanding", "acking", "insync"}
+        /\ fFenced
+        /\ fFatalDiverged
+        /\ (EnableSnapshotProtocol =>
+                /\ fNeedsCatchup
+                /\ ~fWALRegistered
+                /\ (installPhase \notin {"marker_removed", "marker_remove_failed"} => fInstallMarker))
 
 =============================================================================

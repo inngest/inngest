@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
+	"os"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,6 +20,257 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/stretchr/testify/require"
 )
+
+// crashableNodePebbleFS wraps a crashable *vfs.MemFS so crashNode can
+// linearizably freeze Pebble writes/syncs at the exact CrashClone instant.
+// Any in-flight Checkpoint / ReadPartitionSnapshotChunk / Node.Close that has
+// not yet synced Pebble fails with syscall.EIO and cannot subsequently write
+// queue_v2_checkpoint.bin or qgroup_ckpt.bin referencing un-cloned Pebble state.
+type crashableNodePebbleFS struct {
+	mu     sync.RWMutex
+	frozen bool
+	inner  *vfs.MemFS
+}
+
+func newCrashableNodePebbleFS(inner *vfs.MemFS) *crashableNodePebbleFS {
+	return &crashableNodePebbleFS{inner: inner}
+}
+
+func (f *crashableNodePebbleFS) FreezeAndClone() *vfs.MemFS {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.frozen = true
+	return f.inner.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+}
+
+func (f *crashableNodePebbleFS) Create(name string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.frozen {
+		return nil, syscall.EIO
+	}
+	file, err := f.inner.Create(name, category)
+	if err != nil {
+		return nil, err
+	}
+	return &crashableNodePebbleFile{fs: f, file: file}, nil
+}
+
+func (f *crashableNodePebbleFS) Link(oldname, newname string) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.frozen {
+		return syscall.EIO
+	}
+	return f.inner.Link(oldname, newname)
+}
+
+func (f *crashableNodePebbleFS) Open(name string, opts ...vfs.OpenOption) (vfs.File, error) {
+	return f.inner.Open(name, opts...)
+}
+
+func (f *crashableNodePebbleFS) OpenReadWrite(name string, category vfs.DiskWriteCategory, opts ...vfs.OpenOption) (vfs.File, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.frozen {
+		return nil, syscall.EIO
+	}
+	file, err := f.inner.OpenReadWrite(name, category, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &crashableNodePebbleFile{fs: f, file: file}, nil
+}
+
+func (f *crashableNodePebbleFS) OpenDir(name string) (vfs.File, error) {
+	file, err := f.inner.OpenDir(name)
+	if err != nil {
+		return nil, err
+	}
+	return &crashableNodePebbleFile{fs: f, file: file}, nil
+}
+
+func (f *crashableNodePebbleFS) Remove(name string) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.frozen {
+		return syscall.EIO
+	}
+	return f.inner.Remove(name)
+}
+
+func (f *crashableNodePebbleFS) RemoveAll(name string) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.frozen {
+		return syscall.EIO
+	}
+	return f.inner.RemoveAll(name)
+}
+
+func (f *crashableNodePebbleFS) Rename(oldname, newname string) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.frozen {
+		return syscall.EIO
+	}
+	return f.inner.Rename(oldname, newname)
+}
+
+func (f *crashableNodePebbleFS) ReuseForWrite(oldname, newname string, category vfs.DiskWriteCategory) (vfs.File, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.frozen {
+		return nil, syscall.EIO
+	}
+	file, err := f.inner.ReuseForWrite(oldname, newname, category)
+	if err != nil {
+		return nil, err
+	}
+	return &crashableNodePebbleFile{fs: f, file: file}, nil
+}
+
+func (f *crashableNodePebbleFS) MkdirAll(dir string, perm os.FileMode) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.frozen {
+		return syscall.EIO
+	}
+	return f.inner.MkdirAll(dir, perm)
+}
+
+func (f *crashableNodePebbleFS) Lock(name string) (io.Closer, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.frozen {
+		return nil, syscall.EIO
+	}
+	return f.inner.Lock(name)
+}
+
+func (f *crashableNodePebbleFS) List(dir string) ([]string, error) { return f.inner.List(dir) }
+func (f *crashableNodePebbleFS) Stat(name string) (vfs.FileInfo, error) {
+	return f.inner.Stat(name)
+}
+func (f *crashableNodePebbleFS) PathBase(path string) string        { return f.inner.PathBase(path) }
+func (f *crashableNodePebbleFS) PathJoin(elem ...string) string     { return f.inner.PathJoin(elem...) }
+func (f *crashableNodePebbleFS) PathDir(path string) string         { return f.inner.PathDir(path) }
+func (f *crashableNodePebbleFS) GetDiskUsage(path string) (vfs.DiskUsage, error) {
+	return f.inner.GetDiskUsage(path)
+}
+func (f *crashableNodePebbleFS) Unwrap() vfs.FS { return nil }
+
+type crashableNodePebbleFile struct {
+	fs   *crashableNodePebbleFS
+	file vfs.File
+}
+
+func (f *crashableNodePebbleFile) Close() error { return f.file.Close() }
+func (f *crashableNodePebbleFile) Read(p []byte) (int, error) {
+	return f.file.Read(p)
+}
+func (f *crashableNodePebbleFile) ReadAt(p []byte, off int64) (int, error) {
+	return f.file.ReadAt(p, off)
+}
+func (f *crashableNodePebbleFile) Write(p []byte) (int, error) {
+	f.fs.mu.RLock()
+	defer f.fs.mu.RUnlock()
+	if f.fs.frozen {
+		return 0, syscall.EIO
+	}
+	return f.file.Write(p)
+}
+func (f *crashableNodePebbleFile) WriteAt(p []byte, off int64) (int, error) {
+	f.fs.mu.RLock()
+	defer f.fs.mu.RUnlock()
+	if f.fs.frozen {
+		return 0, syscall.EIO
+	}
+	return f.file.WriteAt(p, off)
+}
+func (f *crashableNodePebbleFile) Preallocate(offset, length int64) error {
+	f.fs.mu.RLock()
+	defer f.fs.mu.RUnlock()
+	if f.fs.frozen {
+		return syscall.EIO
+	}
+	return f.file.Preallocate(offset, length)
+}
+func (f *crashableNodePebbleFile) Stat() (vfs.FileInfo, error) { return f.file.Stat() }
+func (f *crashableNodePebbleFile) Sync() error {
+	f.fs.mu.RLock()
+	defer f.fs.mu.RUnlock()
+	if f.fs.frozen {
+		return syscall.EIO
+	}
+	return f.file.Sync()
+}
+func (f *crashableNodePebbleFile) SyncTo(length int64) (bool, error) {
+	f.fs.mu.RLock()
+	defer f.fs.mu.RUnlock()
+	if f.fs.frozen {
+		return false, syscall.EIO
+	}
+	return f.file.SyncTo(length)
+}
+func (f *crashableNodePebbleFile) SyncData() error {
+	f.fs.mu.RLock()
+	defer f.fs.mu.RUnlock()
+	if f.fs.frozen {
+		return syscall.EIO
+	}
+	return f.file.SyncData()
+}
+func (f *crashableNodePebbleFile) Prefetch(offset, length int64) error {
+	return f.file.Prefetch(offset, length)
+}
+func (f *crashableNodePebbleFile) Fd() uintptr { return f.file.Fd() }
+
+// nodeRPCGate tracks in-flight RPCs for one node boot so crashNode can
+// immediately cancel their contexts and wait for all RPC goroutines to exit
+// before the node is reopened on the same DataDir.
+type nodeRPCGate struct {
+	mu     sync.Mutex
+	closed bool
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func newNodeRPCGate(parent context.Context) *nodeRPCGate {
+	ctx, cancel := context.WithCancel(parent)
+	return &nodeRPCGate{ctx: ctx, cancel: cancel}
+}
+
+func (g *nodeRPCGate) closeAndCancel() {
+	g.mu.Lock()
+	g.closed = true
+	cancel := g.cancel
+	g.mu.Unlock()
+	cancel()
+}
+
+func (g *nodeRPCGate) wrap(h Handler) Handler {
+	return func(ctx context.Context, msgID uint8, payload []byte) (uint8, []byte, error) {
+		g.mu.Lock()
+		if g.closed {
+			g.mu.Unlock()
+			return 0, nil, ErrPeerUnavailable
+		}
+		g.wg.Add(1)
+		gateCtx := g.ctx
+		g.mu.Unlock()
+		defer g.wg.Done()
+
+		callCtx, stop := context.WithCancel(ctx)
+		stopWatch := context.AfterFunc(gateCtx, stop)
+		defer func() {
+			stopWatch()
+			stop()
+		}()
+		return h(callCtx, msgID, payload)
+	}
+}
 
 type qv2CrashCluster struct {
 	t             *testing.T
@@ -33,14 +287,16 @@ type qv2CrashCluster struct {
 	transports    map[string]*tcp.Transport
 	handlerMu     *sync.RWMutex
 	handlers      map[string]Handler
+	rpcGates      map[string]*nodeRPCGate
 	clientTr      *tcp.Transport
 	client        *Client
 	ctx           context.Context
 	cancel        context.CancelFunc
 	mutateNodeCfg func(nodeID string, cfg *NodeConfig)
 
-	closedMu    sync.Mutex
-	closedNodes map[string]bool
+	closedMu       sync.Mutex
+	closedNodes    map[string]bool
+	pebbleWrappers map[string]*crashableNodePebbleFS
 }
 
 func newQV2CrashCluster(t *testing.T, clk *offsetWallClock, mutateNodeCfg func(nodeID string, cfg *NodeConfig)) *qv2CrashCluster {
@@ -167,9 +423,7 @@ func newQV2CrashCluster(t *testing.T, clk *offsetWallClock, mutateNodeCfg func(n
 			t.Fatalf("NewNode %s: %v", id, err)
 		}
 		cc.nodes[id] = node
-		handlerMu.Lock()
-		handlers[id] = node.HandleRPC
-		handlerMu.Unlock()
+		cc.installTrackedHandler(id, node.HandleRPC)
 	}
 
 	for _, id := range nodeIDs {
@@ -210,14 +464,49 @@ func newQV2CrashCluster(t *testing.T, clk *offsetWallClock, mutateNodeCfg func(n
 	return cc
 }
 
+func (cc *qv2CrashCluster) installTrackedHandler(id string, h Handler) {
+	gate := newNodeRPCGate(cc.ctx)
+	wrapped := gate.wrap(h)
+	cc.handlerMu.Lock()
+	if cc.rpcGates == nil {
+		cc.rpcGates = make(map[string]*nodeRPCGate, len(cc.nodeOrder))
+	}
+	cc.rpcGates[id] = gate
+	cc.handlers[id] = wrapped
+	cc.handlerMu.Unlock()
+}
+
+func (cc *qv2CrashCluster) ensureTrackedHandlers() {
+	cc.handlerMu.Lock()
+	defer cc.handlerMu.Unlock()
+	if cc.rpcGates == nil {
+		cc.rpcGates = make(map[string]*nodeRPCGate, len(cc.nodeOrder))
+	}
+	for _, id := range cc.nodeOrder {
+		if cc.handlers[id] != nil && cc.rpcGates[id] == nil {
+			gate := newNodeRPCGate(cc.ctx)
+			cc.rpcGates[id] = gate
+			cc.handlers[id] = gate.wrap(cc.handlers[id])
+		}
+	}
+}
+
 func (cc *qv2CrashCluster) buildNodeConfig(id string, reportInterval time.Duration) NodeConfig {
+	wrapper := newCrashableNodePebbleFS(cc.pebbleFS[id])
+	cc.closedMu.Lock()
+	if cc.pebbleWrappers == nil {
+		cc.pebbleWrappers = make(map[string]*crashableNodePebbleFS, len(cc.nodeOrder))
+	}
+	cc.pebbleWrappers[id] = wrapper
+	cc.closedMu.Unlock()
+
 	nodeCfg := NodeConfig{
 		NodeID:                      id,
 		Addr:                        cc.addrs[id],
 		AZ:                          cc.azs[id],
 		BootID:                      fmt.Sprintf("%s-boot-%d", id, cc.bootSeq[id]),
 		DataDir:                     cc.dataDirs[id],
-		QueuePebbleFS:               cc.pebbleFS[id],
+		QueuePebbleFS:               wrapper,
 		Clock:                       cc.clk,
 		Coordinator:                 cc.coord,
 		Controller:                  cc.ctrl,
@@ -255,6 +544,7 @@ func (cc *qv2CrashCluster) buildNodeConfig(id string, reportInterval time.Durati
 
 func (cc *qv2CrashCluster) waitAllOpenAndSynced(timeout time.Duration) {
 	cc.t.Helper()
+	cc.ensureTrackedHandlers()
 	queueTCPWaitUntil(cc.t, timeout, "all crash-matrix RF3 queue replicas open and synced", func() bool {
 		tbl := cc.coord.Table()
 		if len(tbl.QueueShardIDs) == 0 {
@@ -295,24 +585,49 @@ func (cc *qv2CrashCluster) waitAllOpenAndSynced(timeout time.Duration) {
 }
 
 // crashNode abruptly drops unsynced Pebble state via CrashClone before tearing
-// down the running Node (no pre-crash Checkpoint or FlushIndex).
+// down the running Node (no pre-crash Checkpoint or FlushIndex). It cancels all
+// in-flight RPCs, linearizably freezes Pebble writes/syncs at the exact
+// CrashClone instant so no in-flight ReadPartitionSnapshotChunk or Checkpoint
+// can land queue_v2_checkpoint.bin referencing un-cloned Pebble state, and waits
+// for all RPC goroutines to exit before returning.
 func (cc *qv2CrashCluster) crashNode(id string) {
 	cc.t.Helper()
 	cc.handlerMu.Lock()
 	delete(cc.handlers, id)
+	var gate *nodeRPCGate
+	if cc.rpcGates != nil {
+		gate = cc.rpcGates[id]
+		delete(cc.rpcGates, id)
+	}
 	cc.handlerMu.Unlock()
+	if gate != nil {
+		gate.closeAndCancel()
+	}
 
 	cc.closedMu.Lock()
 	n := cc.nodes[id]
 	cc.nodes[id] = nil
 	cc.closedNodes[id] = true
+	var wrapper *crashableNodePebbleFS
+	if cc.pebbleWrappers != nil {
+		wrapper = cc.pebbleWrappers[id]
+		delete(cc.pebbleWrappers, id)
+	}
 	cc.closedMu.Unlock()
 
-	// Capture an un-flushed power-loss Pebble snapshot before Node.Close()
-	// can flush Pebble memtables.
-	crashedFS := cc.pebbleFS[id].CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+	// Capture an un-flushed power-loss Pebble snapshot and freeze all further
+	// Pebble writes/syncs atomically before Node.Close() runs.
+	var crashedFS *vfs.MemFS
+	if wrapper != nil {
+		crashedFS = wrapper.FreezeAndClone()
+	} else {
+		crashedFS = cc.pebbleFS[id].CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
+	}
 	if n != nil {
 		_ = n.Close()
+	}
+	if gate != nil {
+		gate.wg.Wait()
 	}
 	cc.pebbleFS[id] = crashedFS
 }
@@ -329,9 +644,7 @@ func (cc *qv2CrashCluster) reopenNode(id string) *Node {
 	cc.closedNodes[id] = false
 	cc.closedMu.Unlock()
 
-	cc.handlerMu.Lock()
-	cc.handlers[id] = node.HandleRPC
-	cc.handlerMu.Unlock()
+	cc.installTrackedHandler(id, node.HandleRPC)
 
 	require.NoError(cc.t, node.Start(cc.ctx), "reopen Start %s", id)
 	return node
@@ -345,7 +658,15 @@ func (cc *qv2CrashCluster) close() {
 	for _, id := range cc.nodeOrder {
 		cc.handlerMu.Lock()
 		delete(cc.handlers, id)
+		var gate *nodeRPCGate
+		if cc.rpcGates != nil {
+			gate = cc.rpcGates[id]
+			delete(cc.rpcGates, id)
+		}
 		cc.handlerMu.Unlock()
+		if gate != nil {
+			gate.closeAndCancel()
+		}
 		if tr := cc.transports[id]; tr != nil {
 			_ = tr.Close()
 		}
@@ -356,6 +677,9 @@ func (cc *qv2CrashCluster) close() {
 		cc.closedMu.Unlock()
 		if n != nil {
 			_ = n.Close()
+		}
+		if gate != nil {
+			gate.wg.Wait()
 		}
 	}
 	_ = cc.coord.Close()
@@ -626,14 +950,61 @@ func TestQueueV2ClusterCrashMatrix_PebbleAheadOfCheckpoint(t *testing.T) {
 		expectedLive[enq.ItemIDHash] = expectedItem{key: enq.ItemIDHash, ptr: ptrCold, atMS: atMS, payload: payload}
 	}
 
+	// this item is leased when the checkpoint is written.  it is then requeued
+	// to cold storage and cancelled, so replay meets its own durable cancel.
+	// the sibling keeps the queue alive and shows a wrong ColdCount.
+	_, err := cc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptrCancel,
+		ItemID:  []byte("requeue-then-cancel"),
+		GroupID: liveGrp,
+		AtMS:    nowMS - 10,
+		Payload: qv2MakeRealisticPayload('Z', 1234, 1),
+	})
+	require.NoError(t, err)
+	siblingPayload := qv2MakeRealisticPayload('Y', 1235, 1)
+	sibling, err := cc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptrCancel,
+		ItemID:  []byte("requeue-then-cancel-sibling"),
+		GroupID: liveGrp,
+		AtMS:    nowMS + 240_000,
+		Payload: siblingPayload,
+	})
+	require.NoError(t, err)
+	expectedLive[sibling.ItemIDHash] = expectedItem{
+		key:     sibling.ItemIDHash,
+		ptr:     ptrCancel,
+		atMS:    nowMS + 240_000,
+		payload: siblingPayload,
+	}
+	retryClaim, err := cc.client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
+		Pointer:     ptrCancel,
+		MaxItems:    1,
+		LeaseTTLMS:  600_000,
+		Provisional: true,
+		ClientID:    "crash-w-retry",
+	})
+	require.NoError(t, err)
+	require.Len(t, retryClaim.Items, 1)
+	retried := retryClaim.Items[0]
+	require.Equal(t, stqueue.HashItemID([]byte("requeue-then-cancel")), retried.ItemIDHash)
+	_, err = cc.client.QueueConfirmLease(ctx, stqueue.ConfirmLeaseReq{
+		ItemIDHash:   retried.ItemIDHash,
+		LeaseToken:   retried.LeaseToken,
+		LogicalToken: retried.LogicalToken,
+		LeaseTTLMS:   600_000,
+		ClientID:     "crash-w-retry",
+	})
+	require.NoError(t, err)
+
 	priID := cc.coord.Table().Shards[sid].Primary
 	qv2WaitAllReplicasApplied(t, cc.nodes, cc.nodeOrder, sid, cc.nodes[priID].QueueGroup(sid).CommittedLSN())
 	ckptLSNBefore := make(map[string]uint64, len(cc.nodeOrder))
 	for _, nid := range cc.nodeOrder {
 		qg := cc.nodes[nid].QueueGroup(sid)
-		lsn, err := qg.Checkpoint(ctx)
+		_, err := qg.Checkpoint(ctx)
 		require.NoError(t, err)
-		ckptLSNBefore[nid] = lsn
+		require.NoError(t, qg.ReclaimWALContext(ctx))
+		ckptLSNBefore[nid] = qg.LastCheckpointLSN()
 	}
 
 	// Wave 1: hot + direct-to-cold enqueues (1.5 KiB payloads), confirm leases,
@@ -888,6 +1259,16 @@ func TestQueueV2ClusterCrashMatrix_PebbleAheadOfCheckpoint(t *testing.T) {
 		activeInProgKeys = append(activeInProgKeys, it.ItemIDHash)
 	}
 
+	require.NoError(t, cc.client.QueueRequeue(ctx, stqueue.RequeueReq{
+		ItemIDHash:   retried.ItemIDHash,
+		LeaseToken:   retried.LeaseToken,
+		LogicalToken: retried.LogicalToken,
+		NewAtMS:      clk.NowMS() + 300_000,
+		ClientID:     "crash-w-retry",
+	}))
+	itemCancelKeys = append(itemCancelKeys, retried.ItemIDHash)
+	canceledKeys[retried.ItemIDHash] = struct{}{}
+
 	// Issue item cancel, group cancel, and bulk cancel.
 	for _, k := range itemCancelKeys {
 		require.NoError(t, cc.client.QueueCancelItem(ctx, stqueue.CancelItemReq{
@@ -927,7 +1308,7 @@ func TestQueueV2ClusterCrashMatrix_PebbleAheadOfCheckpoint(t *testing.T) {
 		require.NoError(t, p.coldStore.FlushIndex(ctx))
 
 		// Confirm Checkpoint has NOT advanced past the initial baseline.
-		require.Equal(t, ckptLSNBefore[nid], qg.LastCheckpointLSN(),
+		require.LessOrEqual(t, qg.LastCheckpointLSN(), ckptLSNBefore[nid],
 			"node %s Checkpoint LSN must stay behind Pebble FlushIndex/RunColdGC", nid)
 		require.Greater(t, qg.AppliedLSN(), qg.LastCheckpointLSN(),
 			"node %s AppliedLSN must be strictly ahead of Checkpoint LSN", nid)
@@ -1316,7 +1697,10 @@ func TestQueueV2ClusterPostDrainResourceReturn(t *testing.T) {
 
 	qv2WaitAllReplicasApplied(t, tc.nodes, tc.nodeOrder, sid, tc.nodes[priID].QueueGroup(sid).CommittedLSN())
 	for _, nid := range tc.nodeOrder {
-		p := tc.nodes[nid].QueueGroup(sid).partition(partID)
+		qg := tc.nodes[nid].QueueGroup(sid)
+		_, err := qg.Checkpoint(ctx)
+		require.NoError(t, err)
+		p := qg.partition(partID)
 		gcCnt, bcCnt := qv2CountColdCancelTombstones(t, p)
 		require.GreaterOrEqual(t, gcCnt, 2, "replica %s must persist groupCancels before prune", nid)
 		require.GreaterOrEqual(t, bcCnt, 1, "replica %s must persist bulkCancels before prune", nid)

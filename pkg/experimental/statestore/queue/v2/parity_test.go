@@ -417,7 +417,7 @@ func TestBatchAndMutateRF3ZeroHydration(t *testing.T) {
 	assertReplicaStatsParity(t, "after MutateItemByID", primary.part, f1.part)
 	assertReplicaStatsParity(t, "after MutateItemByID f2", primary.part, f2.part)
 
-	// 6. CancelPointer on ptrC (which has hot/cold/inProg items) -> frees Arena handles, releases pointer, rejects new enqueues.
+	// 6. CancelPointer on ptrC (which has hot/cold/inProg items) -> frees Arena handles and releases the pointer.  a later enqueue is accepted.
 	if err := primary.part.CancelPointer(ctx, ptrC); err != nil {
 		t.Fatalf("CancelPointer ptrC: %v", err)
 	}
@@ -429,9 +429,12 @@ func TestBatchAndMutateRF3ZeroHydration(t *testing.T) {
 		ItemID:  []byte("post-cancel-ptr"),
 		GroupID: makeTestGroup(now, 22),
 		AtMS:    now,
-		Payload: []byte("nope"),
-	}); !errors.Is(err, queue.ErrCanceled) {
-		t.Fatalf("enqueue onto canceled pointer expected ErrCanceled, got %v", err)
+		Payload: []byte("later"),
+	}); err != nil {
+		t.Fatalf("enqueue after CancelPointer: %v", err)
+	}
+	if err := primary.part.CancelPointer(ctx, ptrC); err != nil {
+		t.Fatalf("second CancelPointer ptrC: %v", err)
 	}
 	// Also CancelPointer on ptrB to clear remaining items and verify Arena LiveBytes == 0 across all replicas.
 	if err := primary.part.CancelPointer(ctx, ptrB); err != nil {
@@ -1858,13 +1861,8 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 			t.Fatalf("CommitLease with FinalizeOnEmpty successor expected ErrInvalidArg, got %v", err)
 		}
 
-		// Requeue must reject moving onto FinalizePointer or toggling ItemFlagFinalizeOnEmpty.
+		// Requeue must reject toggling ItemFlagFinalizeOnEmpty.
 		finPtr := queue.FinalizePointer(ptr.Scope)
-		if err := rep.part.Requeue(ctx, RequeueReq{
-			ItemKey: c.Items[0].ItemKey, Token: conf1.Token, NewAtMS: now, NewPointer: &finPtr,
-		}); !errors.Is(err, queue.ErrInvalidArg) {
-			t.Fatalf("Requeue onto FinalizePointer expected ErrInvalidArg, got %v", err)
-		}
 		zeroFlags := uint16(0)
 		if err := rep.part.Requeue(ctx, RequeueReq{
 			ItemKey: c.Items[0].ItemKey, Token: conf1.Token, NewAtMS: now, Flags: &zeroFlags,
@@ -1872,7 +1870,7 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 			t.Fatalf("Requeue toggling ItemFlagFinalizeOnEmpty expected ErrInvalidArg, got %v", err)
 		}
 
-		// Ack s1 -> claim F -> Requeue must reject ReplacePayload on F and moving F.
+		// Ack s1 -> claim F -> Requeue must reject ReplacePayload on F.
 		if err := rep.part.AckLease(ctx, AckLeaseReq{ItemKey: c.Items[0].ItemKey, Token: conf1.Token}); err != nil {
 			t.Fatalf("ack s1: %v", err)
 		}
@@ -1884,11 +1882,6 @@ func TestAdversarialRegressionsSeam52B2a(t *testing.T) {
 			ItemKey: fc.Items[0].ItemKey, Token: fc.Items[0].Token, NewAtMS: now, ReplacePayload: true, Payload: []byte("no"),
 		}); !errors.Is(err, queue.ErrInvalidArg) {
 			t.Fatalf("Requeue ReplacePayload on F expected ErrInvalidArg, got %v", err)
-		}
-		if err := rep.part.Requeue(ctx, RequeueReq{
-			ItemKey: fc.Items[0].ItemKey, Token: fc.Items[0].Token, NewAtMS: now, NewPointer: &ptr,
-		}); !errors.Is(err, queue.ErrInvalidArg) {
-			t.Fatalf("Requeue moving F expected ErrInvalidArg, got %v", err)
 		}
 		_ = rep.part.AckLease(ctx, AckLeaseReq{ItemKey: fc.Items[0].ItemKey, Token: fc.Items[0].Token})
 

@@ -23,7 +23,7 @@ Four foundational decisions anchor this plan:
 
 - **Keep PacificA replication — do NOT move replication into Raft.** Raft is too slow for our latency/throughput envelope. Any future `RF = majority` commit work is strictly a telemetry-gated, separate extension to our PacificA protocol (Phase 10.2), never a switch to Raft.
 - **Keep specialized storage engines.** Do not collapse `Run`, `KV`, and `Queue` into a generic DB abstraction. Share physical substrates (`shard.Runtime`, `coldlog/` primitives, engine-isolated `pebblepool/`, striped WAL, transport) and place the Idem index in Run partitions.
-- **Colocate Idem with Run.** For generated Run IDs, route by idempotency key and write one atomic `Claim + CreateRun` WAL record.  External Run IDs use the same key owner and may need a cross-partition create.  Keep `ShardKindIdem` authoritative during development.  Phase 3.1 gates the ownership transfer and Phase 10.1 gates rollout.
+- **Colocate Idem with Run.** For generated Run IDs, route by idempotency key and write one atomic `Claim + CreateRun` WAL record.  External Run IDs use the same key owner and may need a cross-partition create.  Keep `ShardKindIdem` authoritative during development.  Phase 3.1 verifies the library contract.  Phase 6 owns the integrated cutover and Phase 10.1 covers optional tuning.
 - **No v1/v2 compatibility bridges or mixed-version shims.** `pkg/experimental/statestore` has never been deployed in production. Do not build dual wire/on-disk translation bridges, mixed-version RPC negotiation, or online v1→v2 format conversion; cut over cleanly and delete superseded code in Phase 9 cleanup.
 - **LOC reduction is an outcome, not a hard quota.** Aiming toward `~120–140K` prod LOC (down from `~280K`) is directional pressure to eliminate duplicate durability, recovery, locking, and storage-lifetime protocols.
 
@@ -50,12 +50,12 @@ and [`124717_c856a5a2f_queue-fullthrottle-5m/`](../../pkg/experimental/statestor
 
 ### v2 Scale, Latency, Memory & Correctness Targets
 
-- **Decomposed latency targets** (evaluated at declared offered load, cluster size, and available execution credits—not as an impossible simultaneous-burst wall):
+- **Decomposed latency targets** (evaluated at declared offered load, cluster size, and available worker capacity):
   - **Enqueue latency** (request arrival → durable acceptance): `< 10 ms` p99 steady-state, `< 25 ms` p99 under load.
   - **Scheduling lateness** (due time → eligible selection): `< 5 µs` `SelectNext` at 100K+ simultaneously due functions.
-  - **Dispatch latency** (eligible selection → worker delivery): `< 5 ms` p99 (credit-based push / volatile reserve).
+  - **Dispatch latency** (eligible selection → worker delivery): `< 5 ms` p99 with volatile reservations.
   - **Constraint latency** (reservation → capacity decision): amortized via grouped `AcquireBatch`.
-  - **Execution wait** (due time → execution start, given available worker credits & non-constrained): `< 25 ms` p99.
+  - **Execution wait** (due time → execution start, given available worker slots & non-constrained): `< 25 ms` p99.
   - **Storm drain rate** & **unrelated-tenant isolation latency**: measure sustained dispatches/s during a 5M cron storm while verifying unrelated tenants stay `< 25 ms` p99.
 - **Tiered singleton memory targets** (validated with prototypes & CI cardinality benchmarks):
   - Incremental scheduling descriptor per singleton: **`<= 128 B`**.
@@ -136,6 +136,10 @@ To close both the `seenRing` capacity-eviction gap (`seen_ring.go:82`) and delay
 
 ## Vertical-Slice Implementation Sequence
 
+After Phase 5, keep single-pointer long polling through Run integration
+(Phase 6) and cross-engine isolation and recovery (Phase 7).  Phase 8
+introduces grouped claims and repeats the same checks before Phase 9 cleanup.
+
 ### Phase 0 — Baseline Lock & Go/No-Go Prototypes
 
 #### What the prototypes support (2026-12-19)
@@ -170,13 +174,13 @@ The live cluster used the current queue on four `i8g.4xlarge` hosts. The immutab
 
 #### Validation order
 
-The scanner and storage experiments ran independently of WAL striping.  The three-way Idem comparison followed the striped RF3 deployment.  Phase 0.3 records the decision to colocate Idem with Run.  Phase 3.1 covers migration safety.  The remaining integrated cold delivery test in 0.2 can proceed alongside the Phase 1 model.  See [the next engineering work](#next-engineering-work).
+The scanner and storage experiments ran independently of WAL striping.  The three-way Idem comparison followed the striped RF3 deployment.  Phase 0.3 records the decision to colocate Idem with Run.  Phase 3.1 covers migration safety.  Phase 5.4 owns the remaining integrated cold delivery tests on Queue v2.  See [the next engineering work](#next-engineering-work).
 
 - [x] **0.1 Lock `fba90a285` baseline & reconcile test deltas**:
   - All seven archived suites passed. The four-node capture wrapper passed against recorded fixtures. No branch test or model changes were needed.
   - Confirm no unmerged test/spec gaps remain from `perf/queue-lock-contention` (`fa82b9b30`) and record `./benchmarks/2026-12-19/` as the automated regression floor (`0` server failures, `VIOL = 0`).
   - Update benchmark harness to capture **independent start-of-suite and end-of-suite mutex profiles** on all nodes so per-suite lock attribution is exact (not cumulative).
-- [ ] **0.2 Benchmark immutable payload `coldlog` placement streams & cold point-lookup strategies**: Prototype `coldlog` with mixed immediate, future time-bucket, and dedicated heavy-pointer FIFO streams + hot LRU cache vs. `ODirectFIFOWheelStore`, comparing **three cold lookup designs** (plus scheduling-index volume for `(dueAt, QueueID)` / `(QueueID, dueAt, ItemID)`):
+- **0.2 Prototype results for immutable payload `coldlog` placement streams & cold point-lookup strategies**: Prototype `coldlog` with mixed immediate, future time-bucket, and dedicated heavy-pointer FIFO streams + hot LRU cache vs. `ODirectFIFOWheelStore`, comparing **three cold lookup designs** (plus scheduling-index volume for `(dueAt, QueueID)` / `(QueueID, dueAt, ItemID)`):
   - **(a) Per-segment manifests + two-level Bloom** as the reference for measuring false-positive fan-out.
   - **(b) Individual Pebble point keys / sorted SST `Ingest`**.
   - **(c) Global negative Bloom + compact hash-locality partition lookup index** (`ItemIDHash → (SegmentID, offset)` via off-heap hash table, immutable sorted index + mutable delta, or hash-partitioned immutable indexes—decoupling payload time/queue locality from lookup hash locality).
@@ -185,7 +189,7 @@ The scanner and storage experiments ran independently of WAL striping.  The thre
   - [x] Run the [dedicated-file overlay on Linux RF3](../../pkg/experimental/statestore/benchmarks/2026-12-19/155328_fba90a285_phase0-validation/README.md#live-rf3-immutable-payload-experiment).  Separate client and replication bytes, payload reads, device reads and scheduling writes.  The hot loop completed 19,032 cycles without adding payload or scheduling table bytes.  The two 5M-job drains each completed without unrelated rejections.
   - [x] Verify [planned handoff](../../pkg/experimental/statestore/benchmarks/2026-12-19/155328_fba90a285_phase0-validation/cold-elephant/k4/transfer.log) and [loss of the primary](../../pkg/experimental/statestore/benchmarks/2026-12-19/155328_fba90a285_phase0-validation/cold-elephant/k4/loss.log).  Each test acknowledged 16,384 unique jobs with no losses, verified the held leases and rejected stale ack and requeue.  These tests used preplaced replicas.
   - [x] Test [one-record reads](../../pkg/experimental/statestore/benchmarks/2026-12-19/155328_fba90a285_phase0-validation/cold-exact/k4/cold.csv) on the capped 64-pointer drain.  They reduced application reads from 51.45× to 1.00×, but the device served about 6.16 GB in both runs.  Read requests increased from 94,652 to 1,020,479.  Claim p99 was 97.20 ms and unrelated delivery p99 was 34.52 ms.  Compare both bytes and operations.  The tests used different builds and prior load.
-  - [ ] Close the integrated cold delivery gate.  With 512 pointers the prototype cut drain from 83.51 to 17.81 s, but unrelated delivery p99 was 115.47 ms.  With 64 pointers and eviction, claim p99 was 94.14 ms and unrelated delivery p99 was 27.80 ms.  Both tests read over 51× the logical payload bytes at the file API.  Confirm application and device reads independently.  Repeat with the legacy reference lookup removed and with mixed streams, portable snapshot install and GC under load.
+  - **Integrated delivery remains open in Phase 5.4.**  With 512 pointers the prototype cut drain from 83.51 to 17.81 s, but unrelated delivery p99 was 115.47 ms.  With 64 pointers and eviction, claim p99 was 94.14 ms and unrelated delivery p99 was 27.80 ms.  Both tests read over 51× the logical payload bytes at the file API.  Confirm application and device reads independently.  Repeat with the legacy reference lookup removed and with mixed streams, portable snapshot install and GC under load.
   - [x] Sweep the heavy-pointer promotion threshold under skew, cancellation and fragmentation. Measure mixed and dedicated streams at the same offered load and cache budget.
   - [x] Compare the hybrid and overlapping SST point indexes at 100M IDs under a 512 MiB cgroup, including cold reopen, reference updates, deletes and probe distributions.
   - [x] Compare the same global Bloom in front of both exact indexes. For the hybrid, persist a checksummed Bloom with its manifest generation and replay position. Apply subsequent insertions before trusting a negative answer. On mismatch use exact lookups until rebuilt. Measure restart, sustained inserts and uniform relocation with bounded delta runs versus segment indirection. Count all intermediate writes and lookup fan-out.
@@ -242,12 +246,12 @@ Evaluate each change independently.  Check throughput and client tails alongside
   - At K=4 all 5M cron jobs drained and the probes had zero failures. Claim p99 still reached 903 ms and probe delivery p99 reached 91.3 ms. Refill accounted for 56.66% of the drain mutex delay and WAL append for 0.09%. The different seeds and single trial per K cannot establish a safe stripe count for tenant isolation.
   - [x] Run a standalone NVMe preflight with 12 shards and 240K offered records/s on two hosts. At K=4, sync p99 was 138–145 µs and replica wait p99 was 300–314 µs, down from 414–418 µs at K=1. Both met the offered rate. Repeat in the production node to measure saturation, mutex delay and quorum latency.
   - If fsync p99 rises at higher K, check XFS journal contention. Linux already preallocates with `FALLOC_FL_KEEP_SIZE`. Test fixed-size segments separately if file growth is implicated. Verify crash recovery distinguishes the valid WAL tail from unused or recycled bytes before adopting that layout.
-- [ ] **0.5.2 Concurrent WAL staging & ordered publication for `KV` (`overlay.go:323`) & `Idem` (`idem_shard.go:1109`)**:
+- **0.5.2 Parked experiment in concurrent WAL staging & ordered publication for `KV` (`overlay.go:323`) & `Idem` (`idem_shard.go:1109`)**:
   - [x] Implement ordered publication in `Runtime.StageOrdered` for KV and Idem. Wait for lower assigned records before publishing. Drain publication on fence and reject stale waits after truncate. The bounded `ShardStageOrder` model covered 8,506 strict and 16,080 buffered states. Both configurations rejected early publication, missing commit waits and incomplete fence drains. The strict trace gate covers WAL assignment and publication. KV first-version assignment across distinct keys is separate.
   - [x] Run an independent adversarial and atomicity review. The final shard race suite, KV and Idem race tests, lockrank, invariants and focused conformance checks passed. Follow up on the pre-existing gap between generation validation and the engine callback in `Runtime.NotifyPersistedCommit`, and on outcome cleanup if a replication hook panics during Idem Finish.
   - [x] Compare the [reviewed WAL and ordered builds](../../pkg/experimental/statestore/benchmarks/2026-12-19/155328_fba90a285_phase0-validation/README.md#ordered-staging-at-k4) with K=4, RF3 and 1,024 workers.  Across one 90 s pair, KV rose 0.7% and KVSet p99 moved from 11.12 to 11.10 ms.  Run + Idem fell 2.1%.  KV WAL append grew from 1.11% to 36.56% of aggregate mutex delay.  Waiting for publication added 26.82 µs of aggregate blocked time per KV WAL record.  The mutex and block profiles overlap.
   - [x] Park ordered staging separately from `9e6ffbd3e`.  The local Git stash is named `phase 0.5.2 ordered staging experiment`.  The validation directory also contains `ordered.diff`.
-  - [ ] Before enabling ordered staging, measure WAL lock hold times on Linux RF3 and repeat at lower concurrency.  Require a repeatable client benefit.  Preserve per-key gates, ordered ListStaging entries and the rule that Apply cannot pass an unpublished lower LSN.
+  - Any new KV experiment belongs to Phase 10.5.  Dedicated Idem retires in Phase 6.
 - [x] **0.5.3 Bound ReadyHub expiry and measure exclusive lock holds**
   - Release up to 128 deferrals or 400 µs of work per acquisition, notify off lock and resume immediately.  The leader marks the shard dirty if the context expires.  The time check runs between items.  At 100K simultaneous expirations the [observed maximum](../../pkg/experimental/statestore/benchmarks/2026-12-19/223243_9e6ffbd3e_phase053-expiry/SUMMARY.txt) fell from 195–209 ms to 430–670 µs.  The whole sweep still took 168–177 ms.
   - Report the maximum completed exclusive hold per flush for ReadyHub, provStore, queue stripe, commit, cold gate, KV stripe and WAL writers.  [Uncontended timing](../../pkg/experimental/statestore/benchmarks/2026-12-19/223341_9e6ffbd3e_phase05-telemetry/holds.log) added about 50 ns with no allocations.
@@ -274,10 +278,8 @@ Evaluate each change independently.  Check throughput and client tails alongside
 
 #### Next engineering work
 
-1. **Close the Phase 0.2 cold delivery gate first.** The [5M production pair](../../pkg/experimental/statestore/benchmarks/2026-12-20/000419_9e6ffbd3e_phase05-rf3/README.md#five-million-jobs-due-together) improved drain from 52.1K to 67.9K jobs/s.  Three unrelated baseline enqueues failed on arena capacity starting 3.438 s into drain.  The fixed run rejected none, but unrelated delivery p99 rose from 97.6 to 123.2 ms against the 25 ms limit.  Fixed claim p99 reached 989 ms.  Cold refill accounted for 58.87% of drain mutex delay and WAL append 0.53%.  The four-second CPU sample attributed 64.97% to hydration.  Remove the legacy reference lookup in the integrated prototype.  Carry scheduling metadata through lease replay and read immutable payloads only on the delivering primary.  Apply the Phase 5.2 limits to outstanding reads, response bytes and tenant headroom.
-   - [ ] Repeat the 512-queue storm and capped 64-queue drain with matched key distributions and reversed build order.  Include mixed streams, cancellations, a slow consumer, snapshot install and relocation.  Count ordinary follower payload bytes and reference probes separately.  Require zero of each, all 5M ACKs in the no-cancellation case, zero unrelated rejections and unrelated delivery p99 below 25 ms.  Check logical bytes, physical bytes and IOPS separately against 0.2.
-   - [ ] Correlate queue [replication failures](../../pkg/experimental/statestore/benchmarks/2026-12-20/000419_9e6ffbd3e_phase05-rf3/peer_errors.csv) with local apply lag, pending bytes, hold times and client latency on a common clock.  Queue batches reporting `overlay_full` increased from 298 to 4,957.  Fixed cold gate and commit hold maxima reached 517 and 220 ms.  Estimated queue peer wait p99 was 47.74 ms.  Neither run reduced in-sync membership.  Keep RF3 and reassess after removing follower reads.  Overlapping peer waits cannot establish the benefit of a quorum change.
-2. **Close the Phase 1 review findings in parallel with the prototype.** Resolve envelope reuse, apply policy conflicts and delayed publication after destination death before wiring KV migration.  Include generated and external Run IDs in the ownership tests.  The destination for the Idem index remains the Run partition.  Prove one discoverable owner, independent expiry and safe deletion before moving traffic.
+1. **Carry the Phase 0.2 cold delivery results into Phase 5.4.** The [5M production pair](../../pkg/experimental/statestore/benchmarks/2026-12-20/000419_9e6ffbd3e_phase05-rf3/README.md#five-million-jobs-due-together) improved drain from 52.1K to 67.9K jobs/s.  Three unrelated baseline enqueues failed on arena capacity starting 3.438 s into drain.  The fixed run rejected none, but unrelated delivery p99 rose from 97.6 to 123.2 ms against the 25 ms limit.  Fixed claim p99 reached 989 ms.  Cold refill accounted for 58.87% of drain mutex delay and WAL append 0.53%.  The four-second CPU sample attributed 64.97% to hydration.  Remove the legacy reference lookup in the integrated prototype.  Carry scheduling metadata through lease replay and read immutable payloads only on the delivering primary.  Apply the Phase 5.2 limits to outstanding reads, response bytes and tenant headroom.
+2. **Phase 1 resolved envelope reuse, apply policy conflicts and delayed publication after destination death.**  Include generated and external Run IDs in the ownership tests.  The destination for the Idem index remains the Run partition.  Prove one discoverable owner, independent expiry and safe deletion before moving traffic.
 3. **Isolate the Idem write stalls on the current path.** The [two orders](../../pkg/experimental/statestore/benchmarks/2026-12-20/000419_9e6ffbd3e_phase05-rf3/idem-stalls.csv) recorded 2 and 0 steady Pebble write stalls on the controls vs 41 and 74 on fixed.  Run + Idem throughput fell 1.5% and 3.8%.  Both still cleared the historic floor.  Every recorded stall hit the memtable count limit.  Most clustered about 30 seconds apart.  A repeat control completed periodic reclaim without stalls.
    - [x] [Isolate the two Idem files locally](../../pkg/experimental/statestore/benchmarks/2026-12-20/072817_8ccd77118_idem-reclaim/README.md).  All 71 stalls started in explicit DB.Flush.  Both builds stalled on all three 30-second ticks as the overlay drain overlapped a Pebble flush.  Moving the first tick to 28 seconds avoided that overlap on both.  The RF3 difference remains open.
    - [x] Compare direct staging calls separately.  The local variant improved median throughput by 2.25% with periodic reclaim off.  Landed in `568d78ba3` with the same gate ownership, generation and order checks.  [Distinct-key benchmarks](../../pkg/experimental/statestore/benchmarks/2026-12-20/081115_4a3d23425_idem-direct/README.md) confirmed one fewer allocation per fresh claim on memory and Pebble, about 80 B.  RF3 throughput remains unmeasured for this change.
@@ -309,7 +311,7 @@ Evaluate each change independently.  Check throughput and client tails alongside
   - [x] **Restored in-memory embedded startup (`a276d11d3`)**: `OpenKVShard` uses `ApplyModeBackground` for deferred KV without a WAL while preserving `ApplyModeExternalPersist` for WAL-backed nodes; all 7 `TestEmbedded*` tests and `TestKVShardDeferredApplyWithoutWAL` pass.
   - [x] Rejected precommit apply combined with `ApplyNeedsPersistedCommit` / `ApplyModeExternalPersist` before recovery, added fail-closed `default:` for unknown `RecordType` on follower `AppendReplicated`/`StageReplicated` + recovery, added lock-free O(1) `HasPendingBlockWork()` & `ReadyHub.HasDeferrals()`, wired `ClaimWorkReplayCache` idle-shard dirty wakeups, fixed cursor-continuity-guarded KV TTL sweep hint, fixed `MaintBudget` nil-clock 0-alloc singleton, and stopped unhealthy queue dirty-pass spinning (`a276d11d3`).
   - Folded in [docs/plans/012-statestore-shard-maintenance.md](012-statestore-shard-maintenance.md): unified `LocalCommitPolicy` + `ApplyMode` construction (`RuntimeConfig` 37 → 33 fields), moved queue eligibility (`HasLeaderWork`/`HasMaintenanceWork`/`HasPendingBlockWork`) into `queue/engine` with zero `Stats()` reads, unified `deferredApplyShard` commit-persist hooks and engine-owned KV `HasSweepableData()`, and deduplicated `StartOrJoinSharedFlush` / `clearApplyTransientStateLocked` / `releaseWALAfterDurableMarkerLocked` (`statestore-lifecycle-duplication.sh` `-33` lines).
-  - Keep `cluster/` decomposition incremental (`controlplane/`, `replication/`, `transport/` with schema-generated codecs) as engines adopt it rather than big-bang refactoring upfront.
+  - Extract shared code as engines adopt the same lifecycle.  Keep broad package moves and codec generation in [FUTURE, UNPLANNED](#future-unplanned).
 
 > **Phase 1 Status: Complete** — Final commit `a276d11d3` (Phase 1.0 `efaecbd7f`, Phase 1.1 `9ec420535`, Phase 1.2 `a276d11d3`). Independent adversarial + TLA+ audits signed off clean (0 P0/P1/P2 remaining); verified across `go vet`, `-race`, `-tags=lockrank`, `-tags=invariants`, and `everystate` (14 invariants + recurring liveness + 18/18 negative controls).
 
@@ -343,14 +345,14 @@ the cleanest ordered-keyspace engine first.
   - **Unified Run+Idem slot table & cluster-salted `RunSlot` (`cluster/slots.go`, `cluster/table.go`, `cluster/spec/IdemColocation.tla`)**: Added `Table.RunSlotSalt`, `NewRunSlotSalt`, `RunSlot`, and zero-alloc `NewColocatedRunID` preserving `runID[0:6]` timestamp ordering and high 68 entropy bits while steering the low 12 bits via salted `xxhash64` so generated RunIDs colocate with `P_idem` (`P_idem == P_run`) and external/monotonic ULIDs distribute uniformly without adversarial targeting (verified via chi-squared uniformity & uninvertibility tests). Formalized in `cluster/spec/IdemColocation.tla` (TLC-verified across clean, liveness, and 4 negative `Bug*` configs).
   - **Embedded `idem/` library (`pkg/experimental/statestore/idem/`)**: Built pure Layer-2 embedded helpers (`Lookup`, `ApplyClaimIfAbsent`, `ApplyTombstoneIfOwner`, owner-CAS `ApplyReleaseClaim`, O(k) `ScanKeys` `ApplySweepExpired`, single-WAL `ApplyColocatedClaimAndCreate`, `ApplyExternalClaimWithOutbox`, authoritative intent-validated `ApplyExternalCreateResolution`, and `RegisterExternalCreateHandler` forwarding `destPartSeq` with permanent `ReasonBadExternalCreatePayload` rejection) under disjoint logical prefixes `0x40..0x41` inside `pebblepool` `nsData`.
   - **Verification**: Real code-emitted `everystate conform -hidden 0` (zero `-stutter`) `TestIdemConform` (5 positive traces across 8–31 observations + 4 negative controls), `G1→G2→G1` `ExportPartition`/`ImportPartition` live-migration tests, RF3 follower replay determinism, `vfs.MemFS.CrashClone` crash-between-steps recovery (`idem/seam_test.go`), and 480k+ codec fuzz executions.
-  - Keep `cluster/idem_*.go` and `ShardKindIdem` until Phase 7 wires `record/engine` onto `PartitionSeq` + unified Run partitions; leave `idem-stalls.csv` periodic-flush root cause & Pebble pool-class isolation explicitly open to isolated Linux RF3 measurement before cutover.
+  - Keep `cluster/idem_*.go` and `ShardKindIdem` until Phase 6 wires `record/engine` onto `PartitionSeq` + unified Run partitions; leave `idem-stalls.csv` periodic-flush root cause & Pebble pool-class isolation explicitly open to isolated Linux RF3 measurement before cutover.
 - [x] **3.2 Build reliable durable outbox (`pkg/experimental/statestore/outbox/`) with `(SourcePartitionID, SourceOperationID, DestinationPartitionID)` + retirement watermark** (`c2aa20cb0`, `a7742325d`, `ae8204a7b`, `88c7be02b`)
   - Formalized in `cluster/spec/OutboxOutcome.tla` (TLC-verified across `OutboxOutcome.cfg` 4.82M states, `OutboxOutcome_Liveness.cfg` 4.82M states, `OutboxOutcome_ConcurrentMoves.cfg` 598k states, `OutboxOutcome_Ops3.cfg` 114k states, `OutboxOutcome_MultiSource.cfg` 3.38M states, and 6/6 negative `Bug*` configs including `BugSparseBypass`) and documented with the live `OpKindNoop` reference action in `pkg/experimental/statestore/OUTBOX.md` + `TRANSACTIONS.md`.
   - **Embedded `outbox/` library (`pkg/experimental/statestore/outbox/`)**: Pure Layer-2 helpers under disjoint logical prefixes `0x50..0x55` inside `pebblepool` `nsData` — single `Txn` interface enforcing primary-only stage-time RYOW across `DeferEngineApply` windows, COW B-tree-backed `Overlay` (`O(log N + k)` scans, `O(1)` scan snapshot, sequential per-child `MultiBatchWriter` flush, `DeferOnFlush` trace buffering), `Source` (`ApplyStageIntent`, `PendingIntent`, guard-only `ApplyImplicitCommit`, delivery-proving `ApplyImplicitCommitResolve` failing closed on orphan guards, guarded 1-WAL `ApplyAbortPending`, `localPartID` + `OpKey` fencing, point-delete `ApplyResolution` at `5.97 µs/op` under 10k other-dest backlog with zero Pebble range tombstones, round-robin `PendingIntentsFair`), `Dest` (`DestRegistry` with `DefaultHandlerTimeout = 2s` / `DefaultSlowHandlerWarn = 50ms`, `localPartID` `ErrWrongPartition` fencing, `ApplyDelivery` forwarding `destPartSeq` + panic recovery as `ErrHandlerPanic`, point-delete `ApplyRetire` / `ApplyRetireBounded` keeping unrelated `Get`s at `13.2 µs p50 / 21.0 µs p99` after 2k retires in a shared DB), and two-phase panic-safe `WaiterHub` (non-latching `CancelAll` vs permanently latching `Close`), where `SourceOperationID` is strictly the committed `PartitionSeq` of the source WAL record.
-  - **Verification**: Real code-emitted `everystate conform -hidden 0` (zero `-stutter`) `TestOutboxConform` (5 positive traces across 8–34 observations + 3 negative controls, asserting code-emitted `OpID`/`PartSeq`), wired into `Makefile` (`statestore-tla` + `statestore-tla-conform`), 4,000-op randomized B-tree `Overlay` differential model test, two-record `DeferEngineApply` seam tests + `MultiBatchWriter` mid-flush failure isolation, RF3 follower replay determinism, `vfs.MemFS.CrashClone` crash-between-steps + unknown-outcome retry (`outbox/seam_test.go`), 2k-retire zero-range-tombstone shared-DB test, 10k-op bounded-memory stress, and multi-source / 3-op sparse-bypass / anchor-reuse mutant-killing tests. Live `Queue` destination wiring waits for Queue `PartitionSeq` in Phase 5 and live `Run` source/destination wiring waits for Run `PartitionSeq` in Phase 7.
+  - **Verification**: Real code-emitted `everystate conform -hidden 0` (zero `-stutter`) `TestOutboxConform` (5 positive traces across 8–34 observations + 3 negative controls, asserting code-emitted `OpID`/`PartSeq`), wired into `Makefile` (`statestore-tla` + `statestore-tla-conform`), 4,000-op randomized B-tree `Overlay` differential model test, two-record `DeferEngineApply` seam tests + `MultiBatchWriter` mid-flush failure isolation, RF3 follower replay determinism, `vfs.MemFS.CrashClone` crash-between-steps + unknown-outcome retry (`outbox/seam_test.go`), 2k-retire zero-range-tombstone shared-DB test, 10k-op bounded-memory stress, and multi-source / 3-op sparse-bypass / anchor-reuse mutant-killing tests. Live `Queue` destination wiring waits for Queue `PartitionSeq` in Phase 5 and live `Run` source/destination wiring waits for Run `PartitionSeq` in Phase 6.
   - *Context hints*: `OUTBOX.md`, `TRANSACTIONS.md`, `queue/engine/seen_ring.go`.
 
-> **Phase 3 Status: Complete** — Final commits `c2aa20cb0`, `a7742325d`, `ae8204a7b`, `ba31c5de1`, `88c7be02b`, `17a18ee51`. Passed independent TLA+ spec audit (Wave 1, 2nd-pass `0 P0/P1`, tightened `NoLostPendingIntent` converse invariant verified across 4.82M states) and three rounds of independent adversarial code + mutation reviews (all P1/P2/P3 findings fixed with dedicated regression tests: single `Txn` + B-tree `Overlay` + `StagingQueue` `PopAppliedThrough`/`TruncateFrom` cross-record `DeferEngineApply` contract, sequential flattened `MultiBatchWriter` flush isolation, zero-range-tombstone point-delete `ApplyRetireBounded`/`ApplyResolution`, `ErrOpAlreadyResolved` staging guard, terminal `ReasonHandlerPanic`/`ReasonInvalidOutcome` poison-op rejection, `localPartID` + `OpKey` source fencing, `DeferOnFlush` composable `outbox`+`idem` trace sinks, `PendingAnchor` + `TraceGuardCleared`, non-latching `WaiterHub.CancelAll`, orphan-guard `ErrCorruptRecord`, `WaiterHub` parking for non-delivery-proving `UpdateMeta`, and `idem/seam_test.go`). Verified clean across `go vet`, `TestImportGuard`, `TestSlogGuard`, `-race`, `-tags=lockrank`, `-tags=invariants`, `REQUIRE_EVERYSTATE=1` (`TestOutboxConform` + `TestIdemConform` with `-hidden 0`, zero `-stutter`), and `TestRunSlot|TestTableRunSlotSalt`.
+> **Phase 3 library and protocol verification complete.** Integrated cutover and RF3 performance remain open in Phase 6.  Final commits `c2aa20cb0`, `a7742325d`, `ae8204a7b`, `ba31c5de1`, `88c7be02b`, `17a18ee51`. Passed independent TLA+ spec audit (Wave 1, 2nd-pass `0 P0/P1`, tightened `NoLostPendingIntent` converse invariant verified across 4.82M states) and three rounds of independent adversarial code + mutation reviews (all P1/P2/P3 findings fixed with dedicated regression tests: single `Txn` + B-tree `Overlay` + `StagingQueue` `PopAppliedThrough`/`TruncateFrom` cross-record `DeferEngineApply` contract, sequential flattened `MultiBatchWriter` flush isolation, zero-range-tombstone point-delete `ApplyRetireBounded`/`ApplyResolution`, `ErrOpAlreadyResolved` staging guard, terminal `ReasonHandlerPanic`/`ReasonInvalidOutcome` poison-op rejection, `localPartID` + `OpKey` source fencing, `DeferOnFlush` composable `outbox`+`idem` trace sinks, `PendingAnchor` + `TraceGuardCleared`, non-latching `WaiterHub.CancelAll`, orphan-guard `ErrCorruptRecord`, `WaiterHub` parking for non-delivery-proving `UpdateMeta`, and `idem/seam_test.go`). Verified clean across `go vet`, `TestImportGuard`, `TestSlogGuard`, `-race`, `-tags=lockrank`, `-tags=invariants`, `REQUIRE_EVERYSTATE=1` (`TestOutboxConform` + `TestIdemConform` with `-hidden 0`, zero `-stutter`), and `TestRunSlot|TestTableRunSlotSalt`.
 
 ### Phase 4 — Queue Metadata Prototype & Cardinality Validation
 
@@ -384,7 +386,7 @@ Executed in narrow, independently reviewed seams with zero v1/v2 backcompat burd
 - [x] **5.0 Formal TLA+ specs & `pebblepool/` bulk-SST ingest substrate** (`702ad3fa2` + `queue/spec/`):
   - `queue/spec/QueueDirectToCold.tla` (`MaxCrashes=2, MaxSeq=8`, 69,471 distinct states + liveness, split `StageDelete` -> `CommitWAL` -> `ApplyNextWAL`, post-build delete/overwrite exclusion, WAL reclaim floor safety, 3 negative `Bug*` configs) + `queue/spec/ColdlogRelocationGC.tla` (`MaxPins=2`, 8.97M distinct states + 73.4M liveness branch states, refcounted `readPins`/`snapPins`, split `BeginRelocateSegment`/`CommitRelocateSegment`, multi-segment moves via `SealActiveByAge`, non-vacuous `FollowerZeroPayloadReads`, 4 negative `Bug*` configs), wired into `Makefile` (`statestore-tla` + `statestore-tla-bugs`) and passed 2nd-pass independent TLA+ audit (`0 P0/P1/P2`).
   - `pebblepool/` active-partition `PartitionHandle.IngestSortedSST` (+ `MemPartitionHandle` parity) with `PostBuildDeletes` + `PostBuildExcludeKeys` + `PostBuildExcludeRanges` under `applyMu` + `incMu.RLock()`, `QueueComparer` v2 family prefixes (`0x79` Order 26B split, `0x7A` Eligibility full, `0x7B` Item 34B split, `0x7C` Meta full), compaction/write-stall delta counters, and 25k-key/5k-concurrent-delete resurrection torture test (`0` resurrections, `0` write stalls).
-- [ ] **5.1A Shared `coldlog/` physical segment-log substrate** (shared by Phase 5 Queue v2 and Phase 7 Runs v2):
+- [ ] **5.1A Shared `coldlog/` physical segment-log substrate** (shared by Phase 5 Queue v2 and Phase 6 Runs v2):
   - 4 KiB-aligned write-once segments (`seg-%06d.dat`), Castagnoli CRC32C (header/record/footer/cached full-file), `sys.FileStore` + `sys.IOPool` + `PageCacheAdviser`, refcounted open-FD LRU cache (`lockrank.ColdLogIO`), latched `ErrColdHalted`, bounded node + per-tenant pinned `ReadBufferPool` (`lockrank.ColdLogReadPool`), refcounted `readPins`/`snapPins`/`movePins`/`relocPins` (`lockrank.ColdLogMeta`), `internal/installmarker` fail-closed install, resumable chunked segment transfer for live moves, two-phase relocation primitive, seal-by-age + `WALReclaimFloor`/`WALReclaimLag`, `SimFS` aligned-I/O + `CrashClone` matrix, and `-hidden 0` `everystate conform` against `ColdlogRelocationGC.tla`.
 - [ ] **5.1B Queue placement streams & `pebblepool-queue` bulk-SST scheduling/exact-item index (`queue/coldstore/`)**:
   - Queue placement streams sharing ONE bounded spill buffer pool: immediate mixed sorted by `(QueueID, AtMS, ItemKey)` (matching `queue/desc` tie-break order), future time-bucket, and dedicated heavy-pointer FIFO promoted at `256 KiB` logical backlog (multi-spill read-amp verified `<= 1.15×` including equal-deadline cron).
@@ -394,77 +396,115 @@ Executed in narrow, independently reviewed seams with zero v1/v2 backcompat burd
   - Legacy-vs-v2 differential fuzz/property harness + `-hidden 0` TLA+ conformance against `QueueSemantics`, `CommitLeaseAtomicity`, `QueueWorkConservation`.
 - [ ] **5.2B Multi-partition `QueueGroup` (`cluster/queue_group.go`) + `outbox.Dest` + resumable `coldlog/` move transfer + `cluster/node_queue.go` cutover**:
   - Multi-partition `QueueGroup` mirroring `KVGroup` on lazy node-wide `pebblepool-queue`, wiring `outbox.Dest` (`OpKindEnqueue`), resumable chunked `coldlog/` segment transfer during live partition moves (segments pinned via `movePins` until destination durable), RF3 failover & paused-applier (`DeferEngineApply`) seam tests.
+  - [ ] Define the queue routing contract before cutover.  Verify that routing by `Scope.L4` keeps every atomic queue transition for a run on one logical partition even when Start-only throttle keys or Finalize bucket keys change.  Keep scheduling keys independent of routing.  Reuse the existing identity if it satisfies this invariant.
 - [ ] **5.3 `EnqueueBatch` + Option-A direct-to-cold far-future ingest (5M+ cron storms)**:
   - Replicate batched payloads through striped WAL (Option A), bypass hot `Arena` for `AtMS > now + 60s`, stream committed payloads directly into time-bucketed `coldlog/` segments with seal-by-age + `wal_reclaim_lag` counter + bounded pending delta + bulk SST (`64` segments/SST + due-time span cap), and `-hidden 0` `everystate conform` against `QueueDirectToCold.tla`.
 - [ ] **5.4 AWS Spot Linux RF3 K=4 hardware gates & legacy multi-tier deletion**:
   - Pass 5-min full-throttle `queuesoak` (`>= 91.6k enq/s`, `Enqueue p99 <= 36.3 ms`, `ClaimWork p99 <= 23.5 ms`, `ConfirmLease p99 <= 27.9 ms`, `AckLease p99 <= 22.1 ms`, Pebble compaction CPU `< 21–30%`), 5M-job/512-queue/+150s cron storm (`0 B` hot arena for cold ingest/promotions/claims, `0` leaked buffers, `0` unrelated rejections, unrelated delivery `p99 < 25 ms`, `0` `overlay_full`, `0 B` follower cold reads, `0` follower exact-index probes, sweeping 64 vs 128 segments/SST), and live queue partition migration under load.
-  - Delete legacy multi-tier physical-movement machinery (`cold_shallow_fifo.go`, `cold_relocation.go`, `follower_prefetch.go`, `inTransitCold`, `0x10`/`0x11`/`0x12` physical migrations) once the Spot gate is green.
+  - [ ] Repeat the 512-queue storm and capped 64-queue drain with matched key distributions and reversed build order.  Include mixed streams, cancellations, a slow consumer, snapshot install and relocation.  Count ordinary follower payload bytes and reference probes separately.  Require zero of each, all 5M ACKs in the no-cancellation case, zero unrelated rejections and unrelated delivery p99 below 25 ms.  Check logical bytes, physical bytes and IOPS separately against 0.2.
+  - [ ] Correlate queue [replication failures](../../pkg/experimental/statestore/benchmarks/2026-12-20/000419_9e6ffbd3e_phase05-rf3/peer_errors.csv) with local apply lag, pending bytes, hold times and client latency on a common clock.  Queue batches reporting `overlay_full` increased from 298 to 4,957.  Fixed cold gate and commit hold maxima reached 517 and 220 ms.  Estimated queue peer wait p99 was 47.74 ms.  Neither run reduced in-sync membership.  Keep RF3 and reassess after removing follower reads.  Overlapping peer waits cannot establish the benefit of a quorum change.
+  - Delete legacy multi-tier physical-movement machinery (`cold_shallow_fifo.go`, `cold_relocation.go`, `follower_prefetch.go`, `inTransitCold`, `0x10`/`0x11`/`0x12` physical migrations) and legacy v1-vs-v2 comparison harnesses once the Spot gate is green and v2 is confirmed better than v1, while **keeping the standalone Queue v2 performance benchmarks** (hot memory, `CancelGroup` scaling, repeated cold claims at batch sizes 1/8/32/128, concurrent heavy-pointer consumers, and 10%/50%/90% cancelled cold scans) as permanent regression gates.
 
-### Phase 6 — Grouped Claims, Batched Constraints & Credit-Based Streaming Push
+### Phase 6 — `Run` Engine Integration (`record/`)
 
-See the [Phase 6 queue dispatch and executor credit design](../statestore/queue-dispatch.md)
-for the current scanner, proposed executor API, credit lifecycle, reconnect
-protocol, fairness tests and RF3 comparison.  Phase 6 starts after the
-Phase 5 storm gate.  **6.1 grouped long polling is the default.  6.2 is
-optional and off by default.**  Keep the [credit model in its own package](../statestore/queue-dispatch.md#optional-package-boundary),
-`pkg/experimental/statestore/queue/credits`.  The queue engine and grouped
-RPCs must work independently of it.
+Integrate Run with the shared storage and partition lifecycle after Phase 5.4.
+Use existing single-pointer claims for the Run and Exec benchmarks so a change
+in dispatch cannot mask a regression in Run, Idem or outbox delivery.
 
-- [ ] **6.1 Grouped multi-pointer claims + batched `CapacityManager.Acquire` (on existing transport)**:
-  - Extend `ClaimWorkResp` to `{Groups []ClaimGroup}` (`ClaimGroup{Pointer, Items}`), bounded by items, bytes, and elapsed time—returning immediately with available work (never waiting to fill).
-  - Pair with batched multi-backlog `CapacityManager.AcquireBatch` (independent per-group capacity decisions without slowest-decision HOL blocking) and grouped `ConfirmLeaseBatch` (confirm admitted + independently park/release rejected).
-- [ ] **6.2 Optional credit-based delivery and persistent streams**
-  - [ ] **6.2.1** Isolate pool-wide reservations in `queue/credits`.  Bound worker slots, provisionals and inbound bytes.  Verify no credit state or background work when disabled.
-  - [ ] **6.2.2** Model [grant expiry and acknowledged shrink](../statestore/queue-dispatch.md#grant-expiry-and-acknowledged-shrink) in TLA+ and deterministic simulation.  Charge pending returns until settled.
-  - [ ] **6.2.3** Fence grants by executor session and stream generation.  Revoke unused grants on loss, reconcile in-flight deliveries using node expiry plus `MaxDrift` and [preconnect moving partitions](../statestore/queue-dispatch.md#partition-freeze-and-handoff).
-  - [ ] **6.2.4** Support [live executor policy changes](../statestore/queue-dispatch.md#live-policy-changes) through the [allocation API](../statestore/queue-dispatch.md#allocation-api) and [versioned configuration](../statestore/queue-dispatch.md#configuration-api) without redeploying storage.  Compare zero grants plus wake against minimum idle grants.  Test rollback with outstanding shrinks.
-  - [ ] **6.2.5** Use bounded demand summaries and verify [cross-partition L1 fairness and fair service across executors](../statestore/queue-dispatch.md#distribution-and-fairness) under skew, moves and reconnects.
-  - [ ] **6.2.6** Run the [four-way RF3 comparison](../statestore/queue-dispatch.md#rf3-comparison).  Measure the disabled path and compare streaming against pipelined grouped RPCs with identical credit limits before opt-in rollout.
-
-**Optional 6.3 experiment.**  Evaluate [metadata-first delivery](../statestore/queue-dispatch.md#optional-63-experiment-with-metadata-first-delivery)
-for constrained cold queues separately from the Phase 6 release gates.
-
-### Phase 7 — `Run` Engine Integration (`record/`)
-
-Migrate the most mature engine onto the already-proven shared substrates.
-
-- [ ] **7.1 Align `record/engine` onto shared visibility contract, `coldlog/`, and `PartitionSeq`**:
+- [ ] **6.0 Extract shared partition-group lifecycle/move/control base (`cluster/part_group*.go`)**:
+  - Factor out the duplicated multi-partition group scaffolding from Spot-proven `KVGroup` (~10k LOC) and `QueueGroup` (~15k LOC) *before* writing `RunGroup`: 7-step `PartitionMove` fencing (`StateStaging`/`StateFrozen`/`StateActive`/`ReclaimedBelowEpoch`, `reclaimFencing`, `OwnerActivated`), `applyQueue` + `DeferEngineApply` recovery/stale-control guards, `partSnapReads`/`partSnapInstalls` session lifecycle & TTL eviction, `StagingResetter`, and `controlApplyMu` transitions.
+  - Keep as a pure refactor seam verified against the full `KVGroup` + `QueueGroup` test & conformance suites so `RunGroup` builds on one shared implementation instead of duplicating control-op edge cases a third time.
+- [ ] **6.1 Align `record/engine` onto shared visibility contract, `coldlog/`, and `PartitionSeq`**:
   - Retire `VisibilityPrimaryPreCommit` in favor of shared committed-overlay visibility (preserving `RunIndex` 32 B/entry, hot slabs, deltas, `RunIndexBudget`, and `>= 70.5k runs/s` Pure Run baseline).
   - **Preserve parallel same-run `SaveStep` concurrency (Plan 011 Stage 5.2 guard)**: Keep `SaveStep` deltas commutative/append-only in the committed overlay—serializing only against `CreateRun`/`DeleteRun` and **never** blocking behind prior uncommitted `SaveStep`s on the same `RunID`—so we avoid re-introducing `waitSlotCommitted` stalls (`+12% to +27%` regression on contended runs).
   - Adopt `coldlog/` physical primitives while keeping Run-specific placement, delta consolidation, and liveness policies.
-- [ ] **7.2 Wire `CreateRun + Enqueue` via Phase 3.2 reliable durable outbox**:
+  - *`coldlog/` Phase 6 footnotes*: (1) `coldlog` currently targets 4 MiB segments (`Queue` caps payloads at 3 MiB); if Runs requires single blobs `> 4 MiB`, either chunk above `coldlog` or add an oversized single-record segment mode (~50 LOC) to `coldlog`. (2) Per-partition `coldlog.Store` instances currently share node-wide `sys.IOPool` and `ReadBufferPool` but keep per-store `fdCache` budgets; if dense nodes exceed `256+` partitions/node, lift `fdCache` to a shared node-wide FD cap.
+  - Establish the run's stable queue routing identity at creation.  Preserve it through recovery and outbox delivery.  Persist any information that cannot be reconstructed from existing durable fields.
+- [ ] **6.2 Wire `CreateRun + Enqueue` via Phase 3.2 reliable durable outbox**:
   - Implement `PendingEnqueue`, `AbortPendingRun(runID, outboxID)`, implicit commit on first run mutation, and primary waiter dedup (`TRANSACTIONS.md`) with durable destination outcome retention.
+- [ ] **6.3 Cut over Idem ownership to Run partitions**
+  - Wire the Phase 3.1 helpers into the live Run client and engine.  Verify one atomic `Claim + CreateRun` WAL record for generated IDs and the outbox path for external IDs.  Test `LookupKey` without a Run ID, independent tombstone expiry, deletion, restart, failover and migration before retiring dedicated Idem.
+  - Run the integrated RF3 colocation gate in the Phase 6 matrix.  Retain the separate stall measurements so the cutover cannot hide periodic flush regressions.
 
-### Phase 8 — Hot-Function Splitting, Resource-Aware Placement & Early Admission
+### Phase 7 — Routing, Resource Isolation and Recovery
 
-- [ ] **8.1 Separate `RoutingIdentity` from `SchedulingIdentity` & graduate hot functions**:
-  - Persist a stable run-level `RoutingIdentity` at run creation and propagate it across `Start`, `Edge`, `Retry`, `Sleep/Resume`, `Finalize`, `Cancel`, `CommitLease`, and `Outbox` (decoupling it from `SchedulingIdentity`—fixing both Start-only throttle divergence in `adapters/ssqueue/codec.go:161-179` and `Finalize` cleared keyHash in `codec.go:109` / `shard.go:414`).
-  - Enforce invariant: *every mutation participating in a run's atomic queue transition resolves to the same logical partition for the lifetime of that run.*
-  - Specify and implement **hot-function graduation** from a shared partition to dedicated partition(s) (whole-function move first, then selective key-partition splitting where sequential/singleton/cancel semantics permit, retaining a single logical owner where required and maintaining cross-partition L1 fairness).
-- [ ] **8.2 Resource-aware placement & early tenant admission control**:
-  - Upgrade `controlplane/` placement (`cluster/controller.go:4161`) to multi-signal sustained-pressure balancing with hysteresis (WAL bytes/s, apply CPU/lag, live metadata/arena pressure, read amp/compaction debt, oldest runnable job age).
-  - Add byte- and work-based tenant admission at the storage boundary (active-tenant accounting + bounded heavy-hitter tracking) with **guaranteed reserved capacity** for acks/lease completion, replication apply, recovery, and cleanup that frees resources.
-  - Enforce per-follower backlog isolation, bounded catchup bandwidth, and foreground vs. maintenance I/O separation.
+Validate KV, Queue and Run + Idem together under load using single-pointer
+long polling.  Archive the S4 workload, binary revision and results as
+[variant A](../statestore/queue-dispatch.md#rf3-comparison) before changing
+dispatch.  Phase 8 repeats this workload with grouped claims.
+
+- [ ] **7.1 Verify stable routing during live moves**
+  - Exercise `Start`, `Edge`, `Retry`, `Sleep/Resume`, `Finalize`, `Cancel`, `CommitLease` and outbox delivery through move, abort and failover.  Each atomic queue transition stays on the same logical partition for the lifetime of the run.  Cross-partition outbox operations retain their source and destination identities.
+  - Verify cross-partition L1 fairness with multiple existing functions per account, including one busy account spread across several partitions.  Measure service to a quiet tenant during skew and movement.
+- [ ] **7.2 Protect tenants and reserve capacity for progress**
+  - Enforce byte and work limits at storage admission.  Bound active-tenant accounting and heavy-hitter tracking.  Reserve capacity for acknowledgements, lease completion, replication apply, recovery and cleanup.
+  - Isolate follower backlogs, bound catchup bandwidth and separate foreground I/O from maintenance.  Record partition and group pressure alongside oldest runnable job age.
+- [ ] **7.3 Prove catchup under sustained writes before deleting legacy code**
+  - Port the relevant slow-copy and live-buffer overflow cases in `cluster/kv_catchup_overflow_test.go` from `KVShard` to `KVGroup`.  Cover equivalent recovery paths in `QueueGroup` and `RunGroup`.
+  - Verify bounded memory, safe failure on retry exhaustion, and eventual convergence under supported load.  Fix any failure to converge before cleanup.  Phase 10.3 covers additional performance tuning only.
+
+### Phase 8 — Grouped Claims and Batched Constraints
+
+Use the Phase 7 single-pointer baseline to measure [grouped long polling](../statestore/queue-dispatch.md#81-group-independent-claims)
+on the existing transport.  Use one admission, confirmation and cleanup path
+for all groups.  Keep [executor credits and streaming](#106-optional-executor-credits-and-streaming)
+optional after Phase 9.
+
+- [ ] **8.1 Grouped multi-pointer claims + batched `CapacityManager.Acquire` (on existing transport)**:
+  - Extend `ClaimWorkResp` to `{Groups []ClaimGroup}` (`ClaimGroup{Pointer, Items}`), bounded by items, bytes, and elapsed time—returning immediately with available work (never waiting to fill).
+  - Pair with batched multi-backlog `CapacityManager.AcquireBatch` (independent per-group capacity decisions without slowest-decision HOL blocking) and grouped `ConfirmLeaseBatch` (confirm admitted + independently park/release rejected).
+  - Archive the single-pointer and grouped RPC baselines with useful dispatches/s, items per frame, unclaims by reason, cold bytes per dispatch, idle worker time and per-account service at fixed worker count as storage nodes increase.  Use these measurements to evaluate Phase 10.6.
+  - Repeat Phase 7's S4 workload with grouped claims at the same offered load, worker count, placement and constraint mix.  Compare per-account service and unrelated delivery latency during moves, failover, skew and overload.  Require the same lease, recovery and isolation guarantees before Phase 9.
 
 ### Phase 9 — Post-Implementation Cleanup, Dead-Code Removal & Hygiene
 
-Since `pkg/experimental/statestore` has never been deployed, replace mixed-version migration work with a dedicated cleanup pass once Phases 1–8 are implemented:
+After Phase 8 passes the grouped dispatch checks, run the release suite on
+grouped long polling.  Keep the Phase 7 single-pointer results for comparison.
+See [FUTURE, UNPLANNED](#future-unplanned) for separate proposals.
 
 - [ ] **9.1 Remove superseded code & temporary scaffolding**:
   - Delete shard-ID bit-packed `LeaseToken` helpers (`LeaseTokenShardShift`, `LeaseTokenPrefixForShard`, `ShardIDFromLeaseToken`, `LeaseTokenPrefix`, and old `FormatVolatileLeaseToken` in `queue/lease_token.go` + callers/tests) once Queue uses `LogicalLeaseToken` exclusively.
-  - Delete `VisibilityPrimaryPreCommit` and any remaining pre-commit primary slab rollback code once `Run` adopts committed-overlay visibility (Phase 7).
-  - Delete superseded cold storage, old per-shard Pebble wrappers (`cluster/kv_shard.go`, `cluster/kv_shard_test.go`, `kvstore/engine/kvpebble/` once `kv_catchup_overflow_test.go` is ported in Phase 10.3), unused WAL record types/paths, `cluster/idem_*.go` (once Phase 3.1/7 transfers ownership), and any temporary feature flags or benchmark-only shims.
-- [ ] **9.2 Package organization, duplication & hygiene audit**:
-  - Re-organize packages cleanly across `partition/`, `wal/`, `shard/`, `coldlog/`, `pebblepool/`, `kvstore/`, `queue/`, `record/`, and `cluster/` (`controlplane/`, `replication/`, `transport/`), removing dead exports, stale comments, and orphaned test helpers.
+  - Delete `VisibilityPrimaryPreCommit` and any remaining pre-commit primary slab rollback code once `Run` adopts committed-overlay visibility (Phase 6).
+  - After Phase 7.3, remove the legacy KV wrappers and tests (`cluster/kv_shard.go`, `cluster/kv_shard_test.go`, `kvstore/engine/kvpebble/`).  Verify the Phase 6 Idem retirement and remove any remaining superseded cold storage, unused WAL paths, temporary flags and benchmark shims.
+- [ ] **9.2 Duplication and hygiene audit**:
+  - Remove dead exports, stale comments and orphaned helpers.  Consolidate duplicate lifecycle and recovery paths where the engines already share a contract.  Keep unrelated package boundaries stable.
   - Run `scripts/statestore-lifecycle-duplication.sh`, `go vet`, `golangci-lint`, `-race`, `-tags=lockrank`, `-tags=invariants`, and all TLA+ / `everystate conform` gates after cleanup; update `docs/statestore-operations.md` and package `AGENTS.md` docs to match the final architecture.
 
 ### Phase 10 — Measurement-Gated Follow-Ups (Only If Telemetry Justifies)
 
-- [ ] **10.1 Production rollout & tuning of `Idem + Run` single-WAL colocation after Phase 3.1 verification**: Once `Run` runs on `PartitionSeq` (Phase 7), roll out / tune the single-WAL colocated `Claim + CreateRun` fast path for generated RunIDs while preserving the single-authoritative-owner invariant (Phase 3.1) for `LookupKey` and arbitrary/external RunIDs, plus independent expiry/tombstone lifetime after run deletion.
+- [ ] **10.1 Additional Run + Idem tuning**.  If Phase 6 profiles show residual cost, tune the colocated create path while preserving single-owner lookup, independent expiry and external-ID semantics.
 - [ ] **10.2 Optional PacificA `RF = majority` commit extension**: Never switch to Raft. Only if Phase 0.5.8 per-peer commit-wait telemetry proves single-follower jitter still breaches `< 25 ms` write p99 at `RF = 3` *after* multi-WAL striping, `0 B` follower cold reads, catchup pacing, and I/O separation, design and TLA+-verify a Vertical/Flexible Paxos (`Q2 = 2, Q1 = 2`) commit & Phase-1 recovery extension directly on PacificA.
-- [ ] **10.3 `KVGroup` cold-copy live-buffer overflow convergence (`Install-then-WAL-delta`) & `kv_catchup_overflow_test.go` port**: Extend `RunFullCatchup` / `KVGroup` so when a follower hits `errCatchupLiveOverflow` during a slow-link cold snapshot copy under continuous primary writes, it installs the prewarmed `KVGroup` snapshot at `SnapLSN = L1` (no raw `.sst` streaming needed) and finishes via incremental WAL catchup from `L1 → head` with `PacePrewarm` write pacing; port `cluster/kv_catchup_overflow_test.go` onto `KVGroup`.
-- [ ] **10.4 Autonomous KV partition rebalancer & async snapshot worker**: Build autonomous partition-count / load balancing on top of `Controller.StartPartitionMove` (`MsgAdminMovePartition`, `461491da8`), and optionally offload multi-GB snapshot streaming from `Controller.step` into an async worker alongside Phase 8.2 resource-aware placement.
+- [ ] **10.3 Faster snapshot catchup**.  If Phase 7.3 passes but repeated copying is expensive, compare installing the prewarmed snapshot at `SnapLSN` and replaying the retained WAL suffix against existing retries.  Measure `PacePrewarm`, retained bytes and foreground impact.
+- [ ] **10.4 Asynchronous snapshot transfer**.  Only if large transfers delay other controller work despite existing per-tick budgets, evaluate moving snapshot streaming out of `Controller.step` while preserving cancellation, fencing and resumability.
 - [ ] **10.5 Optional `KVGroup` staging lock-convoy decoupling (`Table.qmu → KVGroup.stageOrderMu`)**: Only if pure 1,024-worker `KV Flat 4KB` saturation needs the remaining ~10% (`436k → 489k ops/s`), decouple per-partition `Table.qmu` from group-wide `KVGroup.stageOrderMu` via ordered publication.
+  - Before enabling ordered staging, measure WAL lock hold times on Linux RF3 and repeat at lower concurrency.  Require a repeatable client benefit.  Preserve per-key gates, ordered ListStaging entries and the rule that Apply cannot pass an unpublished lower LSN.
+
+#### 10.6 Optional executor credits and streaming
+
+**After Phase 9, only if measurements justify it.**  Reproduce wasted claims,
+cold reads for jobs rejected for lack of worker slots, or idle workers waiting
+on serial claim RPCs despite eligible backlog.  If grouped polling meets the
+targets without material waste, stop there.  Keep grouped polling as the
+default and reuse its admission, lease and cleanup code in any experiment.
+
+Keep the [credit model](../statestore/queue-dispatch.md#optional-package-boundary)
+in `pkg/experimental/statestore/queue/credits`.  The shared queue engine,
+partition lifecycle and grouped RPCs must remain independent of it.
+
+- [ ] **10.6.1** Isolate pool-wide reservations in `queue/credits`.  Bound worker slots, provisionals and inbound bytes.  Verify no credit state or background work when disabled.
+- [ ] **10.6.2** Model [grant expiry and acknowledged shrink](../statestore/queue-dispatch.md#grant-expiry-and-acknowledged-shrink) in TLA+ and deterministic simulation.  Charge pending returns until settled.
+- [ ] **10.6.3** Fence grants by executor session and stream generation.  Revoke unused grants on loss, reconcile in-flight deliveries using node expiry plus `MaxDrift` and [preconnect moving partitions](../statestore/queue-dispatch.md#partition-freeze-and-handoff).
+- [ ] **10.6.4** Support [live executor policy changes](../statestore/queue-dispatch.md#live-policy-changes) through the [allocation API](../statestore/queue-dispatch.md#allocation-api) and [versioned configuration](../statestore/queue-dispatch.md#configuration-api) without redeploying storage.  Isolate declarative policy evaluation in `queue/credits/policy`.  Compare zero grants plus wake against minimum idle grants.  Test rollback with outstanding shrinks.
+- [ ] **10.6.5** Use bounded demand summaries and verify [cross-partition L1 fairness and fair service across executors](../statestore/queue-dispatch.md#distribution-and-fairness) under skew, moves and reconnects.
+- [ ] **10.6.6** Run the [four-way RF3 comparison](../statestore/queue-dispatch.md#rf3-comparison).  Measure the disabled path and compare streaming against pipelined grouped RPCs with identical credit limits before opt-in rollout.
+
+Repeat S4 with credits enabled before offering the option.  Require global
+conservation across nodes, bounded provisionals and bytes, session fencing,
+and the same fairness, latency and migration guarantees as grouped polling.
+
+#### 10.7 Optional metadata-first delivery
+
+- [ ] If constraint denials waste significant payload I/O after Phase 9, test [metadata-first delivery](../statestore/queue-dispatch.md#optional-107-experiment-with-metadata-first-delivery) independently on grouped RPCs.  Compare full payloads with fetching admitted payloads during confirmation.  This experiment does not require Phase 10.6.
 
 ---
 
@@ -498,13 +538,13 @@ Every phase must pass the **common exit bar** before the next phase starts:
 | Phase | Correctness / Formal Exit Gate | Benchmark Gate (Linux RF3 K=4 unless noted) |
 |---|---|---|
 | **2 — `pebblepool/` + KV + Live Move** | 7-step KV migration (`G1→G2→G1` bounce-back, crash between every pair of steps, dead-published-dest recovery) under active reads/writes/CAS/Range/TTL; zero stale linearizable reads. | KV Flat 4KB `>= 436.3k ops/s` (K=4 floor `~515k`), KV Mixed `>= 51.5k ops/s`, hot/warm `kv_get` p99 `<= 0.5 ms` (`~0.19 ms` target). Heavy partition or 5M queue churn in `pebblepool-queue` causes **0 L0 write stalls** in `pebblepool-kv`. Live move freeze-to-activate pause bounded; `DeleteRange` logical vs physical reclaim measured separately. |
-| **3 — Idem Index + Durable Outbox** | Single-authoritative-owner invariant for generated & external RunIDs + `LookupKey` without RunID; independent TTL/tombstone lifetime after Run delete; outbox `RetiredThroughOpID` + sparse outcomes survive failover, post-GC delayed duplicates, and live migration of source or dest. | **Stable RF3 membership (0 in-sync drops)**: colocated `CreateRun + Idem` `>= 98k/s` @ 256w / `>= 140k/s` @ 1024w, fresh create p50 `<= 3.0 ms`, **1 logical WAL record** (down from 2). Resolve periodic-flush Pebble write stalls (`idem-stalls.csv`: 41–74 stalls → ~0). Outbox memory bounded independent of `seenRing` size. |
+| **3 — Idem Index + Durable Outbox** | Verify the library contract for generated and external IDs, independent expiry, durable outcomes and retirement through retries, failover, cleanup and moves. | Bound outbox memory independently of `seenRing` size.  Verify the live creation path in Phase 6 once the Run engine uses these libraries. |
 | **4 — Compact Queue Metadata + Elastic `ReadyHub`** | Deterministic replicated `QueueID` (`PartitionSeq`-derived, identical on primary/follower, migration-safe); 64-bit generation-checked `QueueHandle`s; 5-state descriptor transitions (Empty/Singleton/Small/Deep/Cold-only). | **S1 (local + RF3)**: 1M singleton queues × 1M tenants → `<= 128 B` descriptor, `<= 220 B/job` (shared tenant/fn), `<= 384–512 B/job` (unique tenant/fn); post-drain heap & mapped arena/tracker bytes cleanly reclaimed. **Elastic `ReadyHub`**: 64 shards mounted (63 idle, 1M runnable key-queues on 1 fn) borrows idle node capacity without starving a 2nd active tenant (`SelectNext` p99 `< 5 µs`, lock hold `< 500 µs`). |
 | **5 — `coldlog/` + Queue v2 + Direct-to-Cold Cron** | TLA+ proof that direct-to-cold enqueue never exposes a committed scheduling ref without durable payload in `coldlog/` or retained WAL; 16 B `LogicalLeaseToken` (`granted <= current`, `PartitionSeq` token) wired into real ACK/renew/requeue/cancel; SimFS crash/relocation/reuse/GC oracles. | **S2 (5M cron storm, 6 GiB @ 1.2 KiB, +150s, 512 queues, slow consumers + cancelled RPCs)**: **0 B follower cold payload reads** AND **0 follower exact-index probes** on ordinary lease replay; **0 hot arena payload bytes** on cold promote/claim; **0 leaked buffers**; **0 unrelated enqueue rejections**; unrelated tenant delivery p99 **`< 25 ms`**; `Enqueue >= 91.6k/s` (`129.9k` peak), `Enqueue p99 <= 36.3 ms`, `ClaimWork p99 <= 23.5 ms`; `pebblepool-queue` compaction CPU well below `21–30%`. **S3 (5M elephant @ 16K IOPS)**: cold `ClaimBatch` p99 `< 5 ms`, `cold_ra <= 3×`, hot p99 `< 1 ms`, steady hot workload = `0` cold writes. |
-| **6 — Grouped Claims (6.1) + Optional Credit Push (6.2)** | **6.1**: per-pointer lease fencing, partial denials, slow-group isolation, lost-reply retry. **6.2 when enabled** requires conserved global executor credits, bounded provisionals and bytes, session fencing and simulation of shrink, expiry and recovery. | **6.1**: 32-backlog singleton population acquired in 1 frame (`>= 5×` p50 gain over serial RPCs). **6.2 when enabled (S4 part 1)** requires end-to-end enqueue→deliver p99 **`< 25 ms`** under mixed singleton + multi-item load and cross-partition L1 fairness during reconnects and disconnects. |
-| **7 — `Run` on Shared Visibility + `coldlog/` + Outbox** | Retire `VisibilityPrimaryPreCommit`; `CreateRun + Enqueue` via Phase 3.2 outbox (`PendingEnqueue`, `AbortPendingRun`, crash at every step, live migration). | **B0 Run & Exec**: Pure Run 1KB `>= 102k runs/s` (K=4 floor), **0% regression** on contended same-run parallel `SaveStep` (no Plan 011 Stage 5.2 `waitSlotCommitted` stall); Run+Idem & Exec E2E meet/beat `000419` K=4 baselines. |
-| **8 — Hot-Fn Splitting + Resource Placement + Admission** | Persisted run-level `RoutingIdentity` immutable across `Start/Edge/Retry/Sleep/Finalize/Cancel/CommitLease/Outbox`; whole-function & key-partition graduation with zero broken atomic transitions. | **S4 (full) + B0 (all 7 suites)**: hot function scales across shards with cross-partition L1 fairness; overload admission keeps acks/apply/recovery/cleanup immune (`< 25 ms` unrelated p99); live migration under active load has **0 lost committed jobs, 0 simultaneous lease owners, 0 duplicate committed transitions, 0 duplicate dispatches on healthy move**. |
-| **9 — Cleanup & Hygiene** | Zero legacy shard-ID lease helpers, zero `VisibilityPrimaryPreCommit`, zero old cold relocation/shallow FIFO files, zero dead `cluster/idem_*.go`. | `statestore-lifecycle-duplication.sh`, `go vet`, `golangci-lint`, `-race`, `lockrank`, `invariants`, `make statestore-tla`, `make statestore-tla-bugs`, and full **B0 + S1–S4** green. |
+| **6 — `Run` on Shared Visibility + `coldlog/` + Outbox** | Retire `VisibilityPrimaryPreCommit`; `CreateRun + Enqueue` via Phase 3.2 outbox (`PendingEnqueue`, `AbortPendingRun`, crash at every step, live migration). | **B0 Run & Exec**: Pure Run 1KB `>= 102k runs/s` (K=4 floor), **0% regression** on contended same-run parallel `SaveStep` (no Plan 011 Stage 5.2 `waitSlotCommitted` stall); Run+Idem & Exec E2E meet/beat `000419` K=4 baselines.  **Stable RF3 membership (0 in-sync drops)**: colocated `CreateRun + Idem` `>= 98k/s` @ 256w / `>= 140k/s` @ 1024w, fresh create p50 `<= 3.0 ms`, **1 logical WAL record** (down from 2). Resolve periodic-flush Pebble write stalls (`idem-stalls.csv`: 41–74 stalls → ~0). |
+| **7 — Routing, Isolation and Recovery** | Stable routing through live moves and failover, atomic queue transitions, bounded catchup and convergence under supported load. | **S4 with single-pointer claims + B0 (all 7 suites)**.  Archive variant A.  Verify cross-partition L1 fairness, unrelated delivery p99 `< 25 ms`, progress for acks, apply, recovery and cleanup, and safe migration under load. |
+| **8 — Grouped Claims and Batched Constraints** | Per-pointer lease fencing, partial denials, slow-group isolation and lost-reply retry on grouped long polls. | **S4 with grouped claims**.  Repeat the Phase 7 move, isolation and recovery checks as variant B.  Acquire 32 singleton backlogs in one frame (`>= 5×` p50 improvement over serial RPCs).  Verify mixed singleton and multi-item enqueue-to-delivery p99 **`< 25 ms`** and cross-partition L1 fairness during reconnects and disconnects on the default path. |
+| **9 — Cleanup & Hygiene** | Zero legacy shard-ID lease helpers, zero `VisibilityPrimaryPreCommit`, zero old cold relocation/shallow FIFO files, zero dead `cluster/idem_*.go`. | `statestore-lifecycle-duplication.sh`, `go vet`, `golangci-lint`, `-race`, `lockrank`, `invariants`, `make statestore-tla`, `make statestore-tla-bugs`, and full **B0 + S1–S4** green on grouped polling. |
 
 ### Transition Plan Between Phases
 
@@ -513,13 +553,15 @@ Because `pkg/experimental/statestore` has never been deployed, transitions focus
 1. **Hard phase-boundary gates (do not overlap mismatched layers)**:
    - **2 → 3/5**: Do not wire Queue or Run onto movable partitions until KV proves 7-step live migration + `pebblepool` workload isolation end-to-end in Phase 2.
    - **4 → 5**: Treat Phase 4 as a standalone memory/scheduler gate; do not wire into `cluster/` until `<= 128 B` descriptors and 64-shard elastic `ReadyHub` hit their targets locally.
-   - **5 → 6**: Do not start grouped claims / credit push until Phase 5 closes the 5M cron storm (`0 B` follower cold reads, `< 25 ms` unrelated tenant p99).
-   - **2+5+7 → 8**: Do not build the resource-aware placement controller or hot-function splitter until KV, Queue, and Run+Idem all share one `PartitionID`/`PartitionSeq`/7-step move contract.
+   - **5 → 6**.  Pass Phase 5.4, including the 5M cron storm (`0 B` follower cold reads and `< 25 ms` unrelated delivery p99), before Run integration.
+   - **6 → 7**.  Verify routing, resource isolation and recovery across KV, Queue and Run + Idem once they share partition identity, sequencing and the seven-step move contract.
+   - **7 → 8**.  Pass S4 with single-pointer claims and archive variant A before introducing grouped claims.
+   - **8 → 9**.  Pass S4 with grouped claims and archive variant B before retiring the old scanner.
 2. **Clean vertical-slice cutover per engine (max 1-phase overlap, delete immediately)**:
    - Never add v1/v2 wire bridges or long-lived dual-write feature flags.
-   - Delete superseded engine internals inside the phase that replaces them (e.g., delete `cold_shallow_fifo.go`, `cold_relocation.go`, and `inTransitCold` inside Phase 5; delete `VisibilityPrimaryPreCommit` and `cluster/idem_*.go` once Phase 7 completes). Reserve Phase 9 for cross-cutting leftovers, package re-org, and docs/hygiene.
+   - Delete superseded engine internals inside the phase that replaces them (e.g., delete `cold_shallow_fifo.go`, `cold_relocation.go`, and `inTransitCold` inside Phase 5; delete `VisibilityPrimaryPreCommit` and `cluster/idem_*.go` once Phase 6 completes). Reserve Phase 9 for remaining cleanup, documentation and verification.
 3. **Frozen benchmark checkpoint at every boundary**:
-   - Archive a matched Linux RF3 K=4 benchmark snapshot in `benchmarks/<date>_<sha>_phaseN/` after each phase passes its gate, and promote it to the regression floor for Phase `N+1`.
+   - Archive a matched Linux RF3 K=4 benchmark snapshot in `benchmarks/<date>_<sha>_phaseN/` after each phase passes its gate, and promote it to the regression floor for the next phase in release order.
    - Keep `make statestore-tla`, `make statestore-tla-bugs`, and `B0` green at every boundary; never defer broken tests or spec violations to a later phase.
 
 ---
@@ -536,4 +578,45 @@ Per `AGENTS.md` and `pkg/experimental/statestore/AGENTS.md`:
   - **S1 (Cardinality & elastic `ReadyHub`)**: `1M` jobs × `1M` singleton queues × `1M` tenants + 64-shard (63-idle / 1M key-queues on 1 fn) test meeting tiered memory targets and full post-drain map reclamation.
   - **S2 (5M Cron Storm)**: `6 GiB` burst via `EnqueueBatch` + Option-A direct-to-cold → sustained ingest, `< 5 µs` `SelectNext`, `0 B` follower cold reads, unrelated tenant isolation p99 `< 25 ms`, separate WA/RA counters within budget.
   - **S3 (Elephant + Compaction Isolation)**: Interleaved `5M`-item elephant drain on EBS-like `16K IOPS` + noisy KV partition compaction debt → hot p99 `< 1 ms`, cold refill p99 `< 5 ms`, ack/apply/cleanup immune to overload.
-  - **S4 (Grouped Dispatch + Live Migration + Hot-Fn Split)** exercises live partition migration and hot-function graduation with grouped RPCs (`32` singleton queues/frame).  When validating optional credit delivery, repeat S4 with credits enabled and verify global conservation.  In both modes, preserve committed jobs, enforce one valid lease owner per generation and commit each operation at most once.  Require zero duplicate dispatches during healthy migration.
+  - **S4 (Dispatch, Live Migration and Isolation)** exercises operator-initiated moves of existing partitions, failover, skew and overload.  Run it first with single-pointer claims in Phase 7 and again with grouped RPCs (`32` singleton queues/frame) in Phase 8.  For both runs, measure service to accounts with functions on multiple partitions.  Verify cross-partition L1 fairness, unrelated delivery p99 below 25 ms and progress for lease completion and recovery.  Preserve committed jobs, enforce one valid lease owner per generation and commit each operation at most once.  Require zero duplicate dispatches during healthy migration.
+
+---
+
+## FUTURE, UNPLANNED
+
+These ideas have no scheduled phase, implementation checklist or release
+gate.  Phases 1–9 and the optional Phase 10 experiments work without them.
+Keep the current placement and administrative move APIs.  Revisit an idea
+only with workload evidence and a separate design review.
+
+### Autonomous partition placement
+
+Consider a shared placement policy for KV, Queue and Run if operator-driven
+moves cannot keep up with sustained imbalance.  Replay recorded WAL bytes,
+apply CPU and lag, memory pressure, read amplification, compaction debt and
+oldest runnable age.  Compare recommendations with actual moves before
+considering automatic execution through `Controller.StartPartitionMove`.
+Account for transfer cost and avoid repeatedly moving the same partition.
+
+### Dedicated placement for a hot function
+
+If a single function harms unrelated tenants despite admission limits and
+moving its existing partition, evaluate giving that function a dedicated
+partition.  First measure one function with 1, 1K, 100K and 1M active key
+queues.  Separate ownership limits from constraint capacity, executor
+availability, CPU, disk and network saturation.
+
+### Splitting one function across partitions
+
+Consider splitting by key only if a dedicated partition still limits useful
+throughput.  Require a separate protocol for ordering, singleton ownership,
+group cancellation, finalization, atomic lease transitions, recovery and
+merging.  Test live splits and merges under failure.  Extra partitions must
+never multiply an account's scheduling entitlement.
+
+### Broad package changes and generated codecs
+
+Revisit a full `cluster/` reorganization into `controlplane/`, `replication/`
+and `transport/`, or schema-generated wire codecs, only if specific
+maintenance costs warrant the churn.  The shared partition lifecycle in
+Phase 6.0 and removal of duplicate implementations in Phase 9 stand alone.

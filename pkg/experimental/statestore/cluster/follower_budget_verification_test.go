@@ -9,6 +9,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -53,18 +54,18 @@ func openFollowerBudgetFixture(t *testing.T, kind string, overlayBytes int64) fo
 			makeRec: func(term, lsn, prevHash uint64, tag string) wal.Record {
 				k := makeKVTestKey("budget", fmt.Sprintf("%s-%d-%d", tag, term, lsn))
 				val := makeDeterministicVal(64<<10, byte(lsn+term))
-				payload := kvengine.AppendMutation(nil, kvengine.Mutation{
+				payload := makeKVGroupEnvelopePayload(t, sid, partition.PartitionSeq(lsn), kvengine.Mutation{
 					Op:    kvengine.OpPut,
 					Key:   k,
 					Meta:  kvstore.Meta{Version: lsn},
 					Value: val,
 				})
 				return wal.Record{
-					Type:       wal.RecKVOp,
+					Type:       wal.RecPartitionBatch,
 					ShardID:    sid,
 					Term:       term,
 					LSN:        lsn,
-					PrefixHash: wal.NextPrefixHash(prevHash, term, lsn, wal.RecKVOp, payload),
+					PrefixHash: wal.NextPrefixHash(prevHash, term, lsn, wal.RecPartitionBatch, payload),
 					Payload:    payload,
 				}
 			},

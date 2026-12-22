@@ -2,7 +2,32 @@
 
 [Plan 015](../../../../../docs/plans/015-statestore-v2-architecture.md) · [Local run index](../2026-12-19/README_fba90a285_phase0.md)
 
-The baseline uses `fba90a285` on Linux and macOS arm64. The RF3 stripe trials use the working tree based on that commit. The first section covers the Linux follow-up. The local prototypes below explain the initial design choices. Dated directories contain local logs and are ignored by Git.
+The first Linux and macOS experiments use `fba90a285`.  The December 20 comparison uses the striped WAL commit `9e6ffbd3e` as its control.  Dated directories contain local artifacts and are ignored by Git.
+
+## Local follow-up on 2026-12-20
+
+- [Idem reclaim](../2026-12-20/072817_8ccd77118_idem-reclaim/README.md) and [harness](idem/reclaim/README.md).  All 71 memtable stalls started in explicit DB.Flush.  Both versions stalled on all three 30-second ticks.  The RF3 difference remains open.  Direct staging calls removed about 80 B of allocations per fresh claim in the benchmark.
+- [KV promotion](../2026-12-20/072932_8ccd77118_phase1-kv-promotion/README.md) and [harness](kv/promotion/README.md).  Keep the threshold of 64 pending names.  Deferral to 256 saved bookkeeping without improving the serial Pebble writes.  Deferring all work until the first range took up to 9.22 ms at 32,768 pending names.
+- [Phase 1 adversarial review](phase1-review.md).  In-memory embedded startup fails on 8ccd77118.  A KV-only candidate restores all seven failing tests.  Other reproductions cover input buffer reuse, delayed publication after destination death, conflicting runtime policies and lease conversion.  Resolve these before wiring migration.
+
+## Linux RF3 verification on 2026-12-20
+
+[Paired results](../2026-12-20/000419_9e6ffbd3e_phase05-rf3/README.md) · [Performance floors](../2026-12-20/000419_9e6ffbd3e_phase05-rf3/floors.csv) · [Reproduction and analysis](linux/README.md#matched-production-verification)
+
+The fixed server matches `265b3ff5b`.  Both builds used the same four i8g.4xlarge nodes with K=4, RF3 and 12 shards per engine.  The six main soaks met the throughput floors in the first pair.  Only the two uniform 1 KiB Run suites cleared every latency check.  The 5M cron workload does not replace the five-minute queue regression suite.
+
+| Measurement | 9e6ffbd3e | Fixed |
+| --- | ---: | ---: |
+| 1M tenants, loaded cluster Go heap after two GCs | 9,933 MiB | 7,319 MiB |
+| Same cluster after drain and maintenance | 3,006 MiB | 780 MiB |
+| Mixed expiry, last confirmed successor observed | 422 ms | 426 ms |
+| Mixed expiry, last provisional successor observed | 212 ms | 425 ms |
+| 64 simultaneous removals of 4,096 IDs with a writer, p99 | 6,686–6,833 ms | 31–33 ms |
+| 5M cron drain jobs/s | 52,054 | 67,923 |
+| Unrelated enqueue rejections during drain | 3 | 0 |
+| Unrelated delivery p99 during drain | 97.6 ms | 123.2 ms |
+
+The partial drain used 11-byte payloads.  Subtracting the empty process heaps and dividing by three million job replicas gives about 3,381 vs 2,470 Go heap bytes per copy at full load.  This includes process overhead and excludes native allocations.  It does not predict RSS or the size of a 100M-job cold queue.  Both builds missed the 25 ms isolation target.  See [Plan 015](../../../../../docs/plans/015-statestore-v2-architecture.md#next-engineering-work) for the next experiments.
 
 ## Local queue, KV and telemetry checks on 9e6ffbd3e
 
@@ -18,7 +43,7 @@ These runs use the working tree on the striped WAL commit, with ordered staging 
 | [KV Range](../2026-12-19/234408_9e6ffbd3e_phase057-kv-fixes/SUMMARY.txt), 32,768 pending names, 10 live keys | 4.18 ms | 3.96 µs |
 | Same Range with only tombstones, first page | 5.57 ms | 18.3 µs |
 
-The memory matrix uses 11-byte payloads and reports heap separately from mapped arena and tracker bytes.  The benchmark also records heap after a second GC.  Across [four extra 10K-queue runs](../2026-12-19/223341_9e6ffbd3e_phase05-telemetry/cardinality-10k.log), heap after the first GC varied from 17.0 to 35.5 MiB.  After the second GC it was 17.0 MiB in all four runs.  Both versions retain 548 MiB of those mappings immediately after drain.  The KV measurements use the in-memory engine.  The index embeds the tree node in the 896-byte record.  Maintaining 32,768 pending names took 402 ns per link and unlink pair with no separate node allocation.  A tombstone-heavy range may return an empty page with a continuation cursor.  Follow the cursor to finish the scan.  [Lock timing](../2026-12-19/223341_9e6ffbd3e_phase05-telemetry/holds.log) adds about 50 ns per uncontended exclusive lock and unlock in this local benchmark.  The next Linux comparison should include that overhead.
+The memory matrix uses 11-byte payloads and reports heap separately from mapped arena and tracker bytes.  The benchmark also records heap after a second GC.  Across [four extra 10K-queue runs](../2026-12-19/223341_9e6ffbd3e_phase05-telemetry/cardinality-10k.log), heap after the first GC varied from 17.0 to 35.5 MiB.  After the second GC it was 17.0 MiB in all four runs.  Both versions retain 548 MiB of those mappings immediately after drain.  The KV measurements use the in-memory engine.  The index embeds the tree node in the 896-byte record.  Maintaining 32,768 pending names took 402 ns per link and unlink pair with no separate node allocation.  A tombstone-heavy range may return an empty page with a continuation cursor.  Follow the cursor to finish the scan.  [Lock timing](../2026-12-19/223341_9e6ffbd3e_phase05-telemetry/holds.log) adds about 50 ns per uncontended exclusive lock and unlock in this local benchmark.  The December 20 comparison includes lock timing in the fixed build.
 
 [Review fixes and raw results](../2026-12-19/234115_9e6ffbd3e_phase05-fixes/README.md) include expiry under continued arrivals, partial drains, a restore between Idem gate acquisition and engine pinning, and list writes during an off-lock read.  Both 4,096-ID removal probes now finish in one pass.  The [reader benchmark](kv/run.py) isolates the time to publish changed IDs to active readers and measures registration separately.  Run `GOMAXPROCS=3 python3 benchmarks/phase0/kv/run.py` from the statestore directory.  Check KV Flat, KV Mixed, large write-heavy directories and simultaneous cold reads of one list on Linux RF3.
 

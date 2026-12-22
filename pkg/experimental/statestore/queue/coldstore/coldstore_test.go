@@ -1912,7 +1912,8 @@ func TestRegressionP03ConcurrentRelocateAndOrphanReconcile(t *testing.T) {
 
 	// Simulate an orphan sealed segment in coldlog (e.g. crash between Apply flush
 	// and CommitRelocate): append & seal a record directly into coldlog without indexing it.
-	if _, err := h.clog.Append(StreamKindImmediate, 999, 0, nil, makePayload(999, 256)); err != nil {
+	var orphanMeta [RecordMetaLen]byte
+	if _, err := h.clog.Append(StreamKindImmediate, 999, 0, EncodeRecordMeta(&orphanMeta, 1, makeTestItemKey(999), 999), makePayload(999, 256)); err != nil {
 		t.Fatalf("orphan Append: %v", err)
 	}
 	orphanInfo, ok, err := h.clog.Seal(StreamKindImmediate)
@@ -1923,15 +1924,20 @@ func TestRegressionP03ConcurrentRelocateAndOrphanReconcile(t *testing.T) {
 		t.Fatalf("FlushIndex: %v", err)
 	}
 
-	// Reopen: Open() must reconcile and recycle the orphan sealed segment.
+	// Reopen: Open() defers zero-live sealed segment recycling to RunMaintenanceGC
+	// so uncommitted checkpoint.bin pendingCut.Rewrites are never unlinked on Open();
+	// RunMaintenanceGC then reconciles and recycles the orphan sealed segment.
 	recStore, err := Open(Config{ColdLog: h.clog, Mem: h.memPart, Clock: h.clk})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer func() { _ = recStore.Close() }()
 
+	if _, err := recStore.RunMaintenanceGC(ctx, MaintenanceGCConfig{}); err != nil {
+		t.Fatalf("RunMaintenanceGC after reopen: %v", err)
+	}
 	if _, exists := h.clog.SegmentInfo(orphanInfo.SegmentID); exists {
-		t.Fatalf("orphan sealed segment %d was not recycled on Open()", orphanInfo.SegmentID)
+		t.Fatalf("orphan sealed segment %d was not recycled by RunMaintenanceGC after Open()", orphanInfo.SegmentID)
 	}
 	// All 12 live items must still be readable with zero dangling refs.
 	live, err := recStore.ScanDueOrder(ctx, 1, 10_000, 50)

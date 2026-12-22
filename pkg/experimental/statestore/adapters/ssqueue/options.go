@@ -152,7 +152,7 @@ type options struct {
 	priorityWeightFn      PriorityWeightFunc
 	bucketCountFn         BucketCountFunc
 	bucketFn              BucketFunc
-	sequentialFn          func(queue.QueueItem) bool
+	fifoFn                func(queue.QueueItem) bool
 	log                   logger.Logger
 	shardAssignmentConfig queue.ShardAssignmentConfig
 	queueOpts             []queue.QueueOpt
@@ -317,11 +317,11 @@ func WithBucketFunc(fn BucketFunc) Option {
 	}
 }
 
-// WithSequentialFunc optionally marks items whose pointers should enforce
-// strict sequential FIFO processing (at most 1 in-progress item per pointer).
-func WithSequentialFunc(fn func(queue.QueueItem) bool) Option {
+// WithFIFOFunc optionally marks items whose pointers should enforce
+// strict FIFO processing (at most 1 in-progress item per pointer).
+func WithFIFOFunc(fn func(queue.QueueItem) bool) Option {
 	return func(o *options) {
-		o.sequentialFn = fn
+		o.fifoFn = fn
 	}
 }
 

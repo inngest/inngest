@@ -1672,7 +1672,7 @@ func (p *Partition) ItemsByGroup(ctx context.Context, groupID [16]byte) (queue.I
 			for _, cp := range coldPtrs {
 				limit := int(cp.coldCount) + p.inProg.CountByPointer(cp.ptr) + 64
 				for attempt := 0; attempt < 4; attempt++ {
-					cItems, err := p.cold.ScanDueOrder(ctx, cp.qid, math.MaxInt64, limit)
+					cItems, err := p.cold.ScanDueOrderGroup(ctx, cp.qid, gHash, limit)
 					if err != nil {
 						return queue.ItemsByGroupResp{}, err
 					}

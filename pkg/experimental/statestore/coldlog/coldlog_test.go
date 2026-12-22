@@ -1842,7 +1842,8 @@ func TestSyncAllOffWriteMuConcurrentAppendAndWALFloor(t *testing.T) {
 			t.Fatalf("WALReclaimFloor while SyncAll #1 in-flight = %d, want 10", floor)
 		}
 
-		// Start concurrent SyncAll #2 that will sync ref2/ref3, gated separately.
+		// SyncAll #2 syncs ref2/ref3, gated separately.  it waits for SyncAll #1,
+		// because the kernel reports a failed fsync to one of them only.
 		sync2Started, releaseSync2 := gfs.armNextSyncGate()
 		sync2Done := make(chan error, 1)
 		go func() {
@@ -1850,9 +1851,10 @@ func TestSyncAllOffWriteMuConcurrentAppendAndWALFloor(t *testing.T) {
 		}()
 		select {
 		case <-sync2Started:
-		case <-time.After(5 * time.Second):
 			close(releaseSync)
-			t.Fatal("timed out waiting for SyncAll #2 Fdatasync to start")
+			close(releaseSync2)
+			t.Fatal("two fsyncs of one segment ran at the same time")
+		case <-time.After(50 * time.Millisecond):
 		}
 
 		// Release SyncAll #1 first. WALReclaimFloor MUST advance from 10 to 20 (never 0!).
@@ -1864,6 +1866,13 @@ func TestSyncAllOffWriteMuConcurrentAppendAndWALFloor(t *testing.T) {
 		if floor := st.WALReclaimFloor(); floor != 20 {
 			close(releaseSync2)
 			t.Fatalf("WALReclaimFloor after SyncAll #1 with unsynced concurrent appends = %d, want 20", floor)
+		}
+
+		select {
+		case <-sync2Started:
+		case <-time.After(5 * time.Second):
+			close(releaseSync2)
+			t.Fatal("timed out waiting for SyncAll #2 Fdatasync to start")
 		}
 
 		// Release SyncAll #2; now all spans are synced and WALReclaimFloor drops to 0.

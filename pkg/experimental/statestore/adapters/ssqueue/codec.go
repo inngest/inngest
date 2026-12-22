@@ -16,6 +16,7 @@ import (
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/execution/state"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	pb "github.com/inngest/inngest/proto/gen/queue/v1"
 	"github.com/oklog/ulid/v2"
@@ -273,6 +274,7 @@ func synthesizeFinalizeItem(
 	scavengeCount uint32,
 	inProgress bool,
 	leaseToken uint64,
+	logicalToken stqueue.LogicalLeaseToken,
 	leaseExpiresAtMS int64,
 ) queue.QueueItem {
 	acctID := uuid.UUID(ptr.Scope.L1)
@@ -319,7 +321,7 @@ func synthesizeFinalizeItem(
 		},
 	}
 	if inProgress && leaseToken != 0 {
-		lid := EncodeLeaseID(leaseExpiresAtMS, ptr.Slot(), leaseToken)
+		lid := encodeLease(leaseExpiresAtMS, ptr.Slot(), leaseToken, logicalToken)
 		qi.LeaseID = &lid
 	}
 	return qi
@@ -347,7 +349,8 @@ func EncodeLeaseID(expiresAtMS int64, slot uint16, leaseToken uint64) ulid.ULID 
 	return id
 }
 
-// DecodeLeaseID unpacks a LeaseID produced by EncodeLeaseID.
+// DecodeLeaseID unpacks a LeaseID produced by EncodeLeaseID.  only expiresAtMS
+// is valid for a lease ID that contains a logical lease token.
 // The returned slot field is non-routing; replicated cluster lease RPCs route
 // exclusively via leaseToken >> 44.
 func DecodeLeaseID(id ulid.ULID) (expiresAtMS int64, slot uint16, leaseToken uint64) {
@@ -355,6 +358,75 @@ func DecodeLeaseID(id ulid.ULID) (expiresAtMS int64, slot uint16, leaseToken uin
 	slot = binary.BigEndian.Uint16(id[6:8])
 	leaseToken = binary.BigEndian.Uint64(id[8:16])
 	return expiresAtMS, slot, leaseToken
+}
+
+// a lease ID with leaseIDLogicalFlag set contains a stqueue.LogicalLeaseToken
+// after its 48-bit expiry, in this layout.
+//
+//	 1 bit   leaseIDLogicalFlag
+//	15 bits  PartitionID
+//	20 bits  OwnershipEpoch
+//	44 bits  Token, packed as in the lower 44 bits of a wire lease token
+//
+// a slot is less than stqueue.SlotCount, so the flag is never set in a lease ID
+// from EncodeLeaseID.
+const (
+	leaseIDLogicalFlag  = uint16(1) << 15
+	leaseIDMaxPartition = uint64(leaseIDLogicalFlag) - 1
+	leaseIDMaxEpoch     = stqueue.MaxLeaseTokenShardID
+)
+
+// encodeLease returns the lease ID for a claimed or stored item.  it contains
+// logical when logical is set and its fields fit.  the shard ID in leaseToken
+// becomes wrong when the partition moves to another shard, so a lease ID with
+// only leaseToken cannot extend, ack or requeue after a move.
+func encodeLease(expiresAtMS int64, slot uint16, leaseToken uint64, logical stqueue.LogicalLeaseToken) ulid.ULID {
+	if !logical.IsValid() || uint64(logical.PartitionID) > leaseIDMaxPartition || uint64(logical.OwnershipEpoch) > leaseIDMaxEpoch {
+		return EncodeLeaseID(expiresAtMS, slot, leaseToken)
+	}
+	var packed uint64
+	if seq, ok := stqueue.ParseLocalReplicatedToken(logical.Token); ok {
+		packed = uint64(seq)
+		if packed > stqueue.LeaseTokenReplicatedSeqMask {
+			return EncodeLeaseID(expiresAtMS, slot, leaseToken)
+		}
+	} else {
+		term, seq, _ := stqueue.ParseLocalVolatileToken(logical.Token)
+		if seq > stqueue.LeaseTokenVolatileSeqMask {
+			return EncodeLeaseID(expiresAtMS, slot, leaseToken)
+		}
+		packed = stqueue.FormatVolatileLeaseToken(0, term, seq)
+	}
+	return EncodeLeaseID(
+		expiresAtMS,
+		leaseIDLogicalFlag|uint16(logical.PartitionID),
+		uint64(logical.OwnershipEpoch)<<stqueue.LeaseTokenShardShift|packed,
+	)
+}
+
+// decodeLease returns the tokens in a lease ID from encodeLease or
+// EncodeLeaseID.  logical is zero when the lease ID contains only a shard-prefixed
+// token.
+func decodeLease(id ulid.ULID) (leaseToken uint64, logical stqueue.LogicalLeaseToken) {
+	_, slot, raw := DecodeLeaseID(id)
+	if slot&leaseIDLogicalFlag == 0 {
+		return raw, stqueue.LogicalLeaseToken{}
+	}
+	var tok uint64
+	var err error
+	if stqueue.IsVolatileLeaseToken(raw) {
+		tok, err = stqueue.FormatLocalVolatileToken(stqueue.TermTagFromVolatileLeaseToken(raw), raw&stqueue.LeaseTokenVolatileSeqMask)
+	} else {
+		tok, err = stqueue.FormatLocalReplicatedToken(partition.PartitionSeq(raw & stqueue.LeaseTokenReplicatedSeqMask))
+	}
+	if err != nil {
+		return 0, stqueue.LogicalLeaseToken{}
+	}
+	return tok, stqueue.LogicalLeaseToken{
+		PartitionID:    partition.PartitionID(slot &^ leaseIDLogicalFlag),
+		OwnershipEpoch: partition.OwnershipEpoch(raw >> stqueue.LeaseTokenShardShift),
+		Token:          tok,
+	}
 }
 
 // EncodeQueueItem serializes a queue.QueueItem into protobuf wire bytes using
@@ -405,6 +477,7 @@ func DecodeStoredItem(stored stqueue.StoredItem) (*queue.QueueItem, error) {
 			stored.ScavengeCount,
 			stored.InProgress,
 			stored.LeaseToken,
+			stored.LogicalToken,
 			stored.LeaseExpiresAtMS,
 		)
 		return &qi, nil
@@ -432,7 +505,7 @@ func DecodeStoredItem(stored stqueue.StoredItem) (*queue.QueueItem, error) {
 	qi.Data.Attempt = int(stored.Attempt)
 	qi.ScavengeCount = int(stored.ScavengeCount)
 	if stored.InProgress && stored.LeaseToken != 0 {
-		lid := EncodeLeaseID(stored.LeaseExpiresAtMS, stored.Pointer.Slot(), stored.LeaseToken)
+		lid := encodeLease(stored.LeaseExpiresAtMS, stored.Pointer.Slot(), stored.LeaseToken, stored.LogicalToken)
 		qi.LeaseID = &lid
 	} else {
 		qi.LeaseID = nil
@@ -454,6 +527,7 @@ func DecodeClaimedItem(ci stqueue.ClaimedItem) (queue.QueueItem, error) {
 			ci.ScavengeCount,
 			true,
 			ci.LeaseToken,
+			ci.LogicalToken,
 			ci.LeaseExpiresAtMS,
 		), nil
 	}
@@ -480,7 +554,7 @@ func DecodeClaimedItem(ci stqueue.ClaimedItem) (queue.QueueItem, error) {
 	qi.Data.Attempt = int(ci.Attempt)
 	qi.ScavengeCount = int(ci.ScavengeCount)
 	if ci.LeaseToken != 0 {
-		lid := EncodeLeaseID(ci.LeaseExpiresAtMS, ci.Pointer.Slot(), ci.LeaseToken)
+		lid := encodeLease(ci.LeaseExpiresAtMS, ci.Pointer.Slot(), ci.LeaseToken, ci.LogicalToken)
 		qi.LeaseID = &lid
 	} else {
 		qi.LeaseID = nil

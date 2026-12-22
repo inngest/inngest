@@ -397,7 +397,10 @@ func (w *ImportSegmentWriter) Sync() error {
 		return err
 	}
 	defer w.store.ioWG.Done()
-	return w.store.ioPool.Fdatasync(w.file)
+	if err := w.store.ioPool.Fdatasync(w.file); err != nil {
+		return w.store.latchHalt(err)
+	}
+	return nil
 }
 
 // Finalize verifies the complete imported segment's header, footer, and
@@ -493,9 +496,9 @@ func (w *ImportSegmentWriter) Finalize() (SegmentInfo, error) {
 		w.releaseImportSlot()
 		return SegmentInfo{}, w.store.latchHalt(err)
 	}
-	if err := w.store.ioPool.SyncDir(w.store.fs); err != nil {
+	if err := w.store.syncDirOrHalt(); err != nil {
 		w.releaseImportSlot()
-		return SegmentInfo{}, w.store.latchHalt(err)
+		return SegmentInfo{}, err
 	}
 
 	entry := &segmentEntry{
@@ -609,8 +612,8 @@ func (s *Store) BeginInstall() error {
 	s.metaMu.Unlock()
 
 	// Write durable install marker before mutating or deleting any segment.
-	if err := installmarker.Write(s.fs); err != nil {
-		return s.latchHalt(err)
+	if err := s.fsyncOrHalt(&s.dirSyncMu, func() error { return installmarker.Write(s.fs) }); err != nil {
+		return err
 	}
 
 	// Fence new reads, pins, imports, and deletes, then drain all in-flight I/O
@@ -649,8 +652,8 @@ func (s *Store) BeginInstall() error {
 			}
 		}
 	}
-	if err := s.ioPool.SyncDir(s.fs); err != nil {
-		return s.latchHalt(err)
+	if err := s.syncDirOrHalt(); err != nil {
+		return err
 	}
 	s.metaMu.Lock()
 	s.needsInstallWipe = false
@@ -699,11 +702,11 @@ func (s *Store) CommitInstall() error {
 			return s.latchHalt(syncErr)
 		}
 	}
-	if err := s.ioPool.SyncDir(s.fs); err != nil {
-		return s.latchHalt(err)
+	if err := s.syncDirOrHalt(); err != nil {
+		return err
 	}
-	if err := installmarker.Remove(s.fs); err != nil {
-		return s.latchHalt(err)
+	if err := s.fsyncOrHalt(&s.dirSyncMu, func() error { return installmarker.Remove(s.fs) }); err != nil {
+		return err
 	}
 
 	s.metaMu.Lock()

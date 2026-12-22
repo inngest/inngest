@@ -262,8 +262,8 @@ func (s *Store) executePhysicalDelete(seg *segmentEntry) error {
 	if err := s.fs.Remove(seg.name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return s.latchHalt(err)
 	}
-	if err := s.ioPool.SyncDir(s.fs); err != nil {
-		return s.latchHalt(err)
+	if err := s.syncDirOrHalt(); err != nil {
+		return err
 	}
 
 	s.metaMu.Lock()

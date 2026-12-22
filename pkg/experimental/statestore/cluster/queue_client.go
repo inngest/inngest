@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -673,7 +674,7 @@ func (c *Client) QueueEnqueueBatch(ctx context.Context, reqs []stqueue.EnqueueRe
 		needsRegroup bool
 	}
 
-	callGroup := func(g shardGroup) groupOutcome {
+	callGroup := func(callCtx context.Context, g shardGroup) groupOutcome {
 		var (
 			wireResp     QueueEnqueueBatchResp
 			splitInRoute bool
@@ -733,7 +734,7 @@ func (c *Client) QueueEnqueueBatch(ctx context.Context, reqs []stqueue.EnqueueRe
 			return firstRow, true
 		}
 		err := c.callQueue(
-			ctx,
+			callCtx,
 			routeFn,
 			MsgQueueEnqueueBatch,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
@@ -811,7 +812,7 @@ func (c *Client) QueueEnqueueBatch(ctx context.Context, reqs []stqueue.EnqueueRe
 	for regroupAttempt := 0; ; regroupAttempt++ {
 		outcomes := make([]groupOutcome, len(groups))
 		if len(groups) == 1 {
-			outcomes[0] = callGroup(groups[0])
+			outcomes[0] = callGroup(ctx, groups[0])
 		} else {
 			// Dispatch chunks targeting the same (shardID, partID) sequentially
 			// so duplicate and singleton ordering across auto-chunk boundaries
@@ -834,19 +835,17 @@ func (c *Client) QueueEnqueueBatch(ctx context.Context, reqs []stqueue.EnqueueRe
 			}
 			if len(lanes) == 1 {
 				for _, gi := range lanes[0] {
-					outcomes[gi] = callGroup(groups[gi])
+					outcomes[gi] = callGroup(ctx, groups[gi])
 				}
 			} else {
-				sem := make(chan struct{}, min(len(lanes), queueFanoutConcurrency))
+				callCtx := withQueueShardLimits(ctx, newQueueShardLimits())
 				var wg sync.WaitGroup
 				for _, lane := range lanes {
 					wg.Add(1)
 					go func(lane []int) {
 						defer wg.Done()
-						sem <- struct{}{}
-						defer func() { <-sem }()
 						for _, gi := range lane {
-							outcomes[gi] = callGroup(groups[gi])
+							outcomes[gi] = callGroup(callCtx, groups[gi])
 						}
 					}(lane)
 				}
@@ -1649,14 +1648,14 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 		return stqueue.ConfirmLeaseBatchResp{Results: results}, nil
 	}
 
-	callGroup := func(g shardGroup) error {
+	callGroup := func(callCtx context.Context, g shardGroup) error {
 		var (
 			wireResp     QueueConfirmLeaseBatchResp
 			routedPartID partition.PartitionID
 			routedEpoch  partition.OwnershipEpoch
 		)
 		err := c.callQueue(
-			ctx,
+			callCtx,
 			func(curTbl *Table) (ShardRow, bool) {
 				if g.partID != 0 {
 					part, sr, ok := routeQueuePartitionByID(curTbl, g.partID)
@@ -1726,22 +1725,20 @@ func (c *Client) QueueConfirmLeaseBatch(ctx context.Context, req stqueue.Confirm
 	}
 
 	if len(groups) == 1 {
-		if err := callGroup(groups[0]); err != nil {
+		if err := callGroup(ctx, groups[0]); err != nil {
 			return stqueue.ConfirmLeaseBatchResp{Results: results}, err
 		}
 		return stqueue.ConfirmLeaseBatchResp{Results: results}, nil
 	}
 
 	errs := make([]error, len(groups))
-	sem := make(chan struct{}, min(len(groups), queueFanoutConcurrency))
+	callCtx := withQueueShardLimits(ctx, newQueueShardLimits())
 	var wg sync.WaitGroup
 	for gi := range groups {
 		wg.Add(1)
 		go func(gi int) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			errs[gi] = callGroup(groups[gi])
+			errs[gi] = callGroup(callCtx, groups[gi])
 		}(gi)
 	}
 	wg.Wait()
@@ -1956,14 +1953,14 @@ func (c *Client) QueueAckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBat
 		return stqueue.AckLeaseBatchResp{Results: results}, nil
 	}
 
-	callGroup := func(g shardGroup) error {
+	callGroup := func(callCtx context.Context, g shardGroup) error {
 		var (
 			wireResp     QueueAckLeaseBatchResp
 			routedPartID partition.PartitionID
 			routedEpoch  partition.OwnershipEpoch
 		)
 		err := c.callQueue(
-			ctx,
+			callCtx,
 			func(curTbl *Table) (ShardRow, bool) {
 				if g.partID != 0 {
 					part, sr, ok := routeQueuePartitionByID(curTbl, g.partID)
@@ -2031,22 +2028,20 @@ func (c *Client) QueueAckLeaseBatch(ctx context.Context, req stqueue.AckLeaseBat
 	}
 
 	if len(groups) == 1 {
-		if err := callGroup(groups[0]); err != nil {
+		if err := callGroup(ctx, groups[0]); err != nil {
 			return stqueue.AckLeaseBatchResp{Results: results}, err
 		}
 		return stqueue.AckLeaseBatchResp{Results: results}, nil
 	}
 
 	errs := make([]error, len(groups))
-	sem := make(chan struct{}, min(len(groups), queueFanoutConcurrency))
+	callCtx := withQueueShardLimits(ctx, newQueueShardLimits())
 	var wg sync.WaitGroup
 	for gi := range groups {
 		wg.Add(1)
 		go func(gi int) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			errs[gi] = callGroup(groups[gi])
+			errs[gi] = callGroup(callCtx, groups[gi])
 		}(gi)
 	}
 	wg.Wait()
@@ -2165,6 +2160,61 @@ func (c *Client) queueShardIDs(ctx context.Context) ([]uint32, error) {
 	return ids, nil
 }
 
+// queueTarget is one destination of a fan-out.  partID is zero when the RPC
+// covers the whole shard.
+type queueTarget struct {
+	shardID uint32
+	partID  partition.PartitionID
+}
+
+// queueTargets returns one target for each queue partition, and one for each
+// queue shard that contains no partition.
+//
+// a shard-wide RPC covers only the partitions that the shard can serve at that
+// moment.  a partition that is moving is missing from the answer of both its old
+// and its new shard.  an RPC that names the partition gets a retryable error
+// until the move is complete.  callers that treat an empty answer as final must
+// use these targets.
+func (c *Client) queueTargets(ctx context.Context) ([]queueTarget, error) {
+	shardIDs, err := c.queueShardIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tbl := c.table.Load()
+	targets := make([]queueTarget, 0, max(len(shardIDs), len(tbl.Partitions)))
+	owners := make(map[uint32]struct{}, len(shardIDs))
+	for _, row := range tbl.Partitions {
+		if row.Kind == ShardKindQueue {
+			targets = append(targets, queueTarget{shardID: row.OwnerGroupID, partID: row.PartitionID})
+			owners[row.OwnerGroupID] = struct{}{}
+		}
+	}
+	for _, sid := range shardIDs {
+		if _, ok := owners[sid]; !ok {
+			targets = append(targets, queueTarget{shardID: sid})
+		}
+	}
+	slices.SortFunc(targets, func(a, b queueTarget) int {
+		return cmp.Or(cmp.Compare(a.shardID, b.shardID), cmp.Compare(a.partID, b.partID))
+	})
+	return targets, nil
+}
+
+func (c *Client) callQueueTarget(
+	ctx context.Context,
+	target queueTarget,
+	msgID uint8,
+	buildPayload func(dst []byte, hdr ClientHeader) ([]byte, error),
+	forceBulk bool,
+	idempotent bool,
+	decodeErr func(respBytes []byte) (wireErr error, decodeFailure error),
+) error {
+	if target.partID != 0 {
+		return c.callQueuePartition(ctx, target.partID, msgID, buildPayload, forceBulk, idempotent, decodeErr)
+	}
+	return c.callQueueShardID(ctx, target.shardID, msgID, buildPayload, forceBulk, idempotent, decodeErr)
+}
+
 func (c *Client) callQueueShardID(
 	ctx context.Context,
 	shardID uint32,
@@ -2194,25 +2244,75 @@ func (c *Client) callQueueShardID(
 	)
 }
 
-// fanoutQueueShards executes fn across shardIDs with bounded concurrency
-// (queueFanoutConcurrency). When cancelOnErr is true (reads), the first shard
-// error cancels sibling RPCs. When cancelOnErr is false (idempotent writes),
-// all shards are attempted so healthy shards converge immediately and any
-// failed shard errors are returned via errors.Join for retry convergence.
-func fanoutQueueShards[T any](
+type queueShardLimitsCtxKey struct{}
+
+// queueShardLimits enforces queueFanoutConcurrency concurrent RPC attempts per
+// current target shard. With one shared limit, calls to a hung primary exhaust
+// every slot and starve healthy shards; keying by the initial pre-move shard
+// leaks slots on the old shard when a partition moves to a hung shard.
+// Acquiring per attempt inside routeAndCallWithAttemptTimeout isolates both.
+type queueShardLimits struct {
+	shards sync.Map // map[uint32]chan struct{}
+}
+
+func newQueueShardLimits() *queueShardLimits {
+	return &queueShardLimits{}
+}
+
+func (l *queueShardLimits) sem(shardID uint32) chan struct{} {
+	if v, ok := l.shards.Load(shardID); ok {
+		return v.(chan struct{})
+	}
+	ch := make(chan struct{}, queueFanoutConcurrency)
+	actual, _ := l.shards.LoadOrStore(shardID, ch)
+	return actual.(chan struct{})
+}
+
+func (l *queueShardLimits) acquire(ctx context.Context, shardID uint32) (func(), error) {
+	sem := l.sem(shardID)
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func withQueueShardLimits(ctx context.Context, lim *queueShardLimits) context.Context {
+	if lim == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, queueShardLimitsCtxKey{}, lim)
+}
+
+func queueShardLimitsFromContext(ctx context.Context) *queueShardLimits {
+	if ctx == nil {
+		return nil
+	}
+	lim, _ := ctx.Value(queueShardLimitsCtxKey{}).(*queueShardLimits)
+	return lim
+}
+
+// fanoutQueueShards executes fn across targets with per-shard bounded
+// concurrency (queueFanoutConcurrency per current target shard, enforced on
+// every RPC attempt). When cancelOnErr is true (reads), the first shard error
+// cancels sibling RPCs. When cancelOnErr is false (idempotent writes), all
+// targets are attempted so healthy shards converge immediately and any failed
+// shard errors are returned via errors.Join for retry convergence.
+func fanoutQueueShards[K, T any](
 	ctx context.Context,
-	shardIDs []uint32,
+	targets []K,
 	cancelOnErr bool,
-	fn func(ctx context.Context, shardID uint32) (T, error),
+	fn func(ctx context.Context, target K) (T, error),
 ) ([]T, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(shardIDs) == 0 {
+	if len(targets) == 0 {
 		return nil, ErrShardNotFound
 	}
-	if len(shardIDs) == 1 {
-		v, err := fn(ctx, shardIDs[0])
+	if len(targets) == 1 {
+		v, err := fn(ctx, targets[0])
 		if err != nil {
 			return nil, err
 		}
@@ -2225,24 +2325,21 @@ func fanoutQueueShards[T any](
 		runCtx, cancel = context.WithCancel(ctx)
 		defer cancel()
 	}
+	runCtx = withQueueShardLimits(runCtx, newQueueShardLimits())
 
-	results := make([]T, len(shardIDs))
-	errs := make([]error, len(shardIDs))
-	sem := make(chan struct{}, min(queueFanoutConcurrency, len(shardIDs)))
+	results := make([]T, len(targets))
+	errs := make([]error, len(targets))
 	var wg sync.WaitGroup
 
-	for i, sid := range shardIDs {
+	for i, target := range targets {
 		wg.Add(1)
-		go func(idx int, shardID uint32) {
+		go func(idx int, target K) {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-runCtx.Done():
-				errs[idx] = runCtx.Err()
+			if err := runCtx.Err(); err != nil {
+				errs[idx] = err
 				return
 			}
-			v, err := fn(runCtx, shardID)
+			v, err := fn(runCtx, target)
 			if err != nil {
 				errs[idx] = err
 				if cancel != nil {
@@ -2251,7 +2348,7 @@ func fanoutQueueShards[T any](
 				return
 			}
 			results[idx] = v
-		}(i, sid)
+		}(i, target)
 	}
 	wg.Wait()
 
@@ -2283,20 +2380,8 @@ func hintGroupScope(ptr *stqueue.PointerKey, groupScope [16]byte) ([16]byte, boo
 
 // scatterGatherQueue executes a point lookup/mutation by optional L4 hint
 // first; on stqueue.ErrNotFound (or when no hint is provided) it falls back to
-// bounded-concurrency scatter-gather across all remaining queue shards.
-func queuePartitionsHostedOnShard(tbl *Table, shardID uint32) int {
-	if tbl == nil || shardID == 0 {
-		return 0
-	}
-	count := 0
-	for _, row := range tbl.Partitions {
-		if row.Kind == ShardKindQueue && row.OwnerGroupID == shardID {
-			count++
-		}
-	}
-	return count
-}
-
+// bounded-concurrency scatter-gather across all remaining queue partitions.
+//
 // scatterGatherQueue executes a lookup or mutation across queue shards with
 // error precedence: if no shard finds the item, any transport error,
 // ErrMutationOutcomeUnknown, or other non-ErrNotFound error wins over
@@ -2307,18 +2392,18 @@ func scatterGatherQueue[T any](
 	hintPtr *stqueue.PointerKey,
 	hintScope [16]byte,
 	hintFn func(ctx context.Context, groupScope [16]byte) (T, uint32, error),
-	fn func(ctx context.Context, shardID uint32) (T, error),
+	fn func(ctx context.Context, target queueTarget) (T, error),
 ) (T, error) {
 	var zero T
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	shardIDs, err := c.queueShardIDs(ctx)
+	targets, err := c.queueTargets(ctx)
 	if err != nil {
 		return zero, err
 	}
 
-	remaining := shardIDs
+	remaining := targets
 	if l4, hasHint := hintGroupScope(hintPtr, hintScope); hasHint {
 		if hintFn != nil {
 			val, triedShard, hErr := hintFn(ctx, l4)
@@ -2328,36 +2413,18 @@ func scatterGatherQueue[T any](
 			if !errors.Is(hErr, stqueue.ErrNotFound) {
 				return zero, hErr
 			}
-			if triedShard != 0 {
-				// Only skip triedShard in the fallback scatter-gather when that
-				// shard hosts at most one Queue partition. When triedShard hosts
-				// multiple partitions, hintFn only probed one PartitionID and the
-				// fallback PartitionID=0 scan must still check sibling partitions.
-				if tbl := c.table.Load(); tbl != nil && queuePartitionsHostedOnShard(tbl, triedShard) <= 1 {
-					remaining = make([]uint32, 0, len(shardIDs))
-					for _, sid := range shardIDs {
-						if sid != triedShard {
-							remaining = append(remaining, sid)
-						}
-					}
+			tried := queueTarget{shardID: triedShard}
+			if tbl := c.table.Load(); tbl != nil {
+				if part, _, ok := tbl.RouteQueueGroupPartition(l4); ok {
+					tried = queueTarget{partID: part.PartitionID}
 				}
 			}
-		} else if tbl := c.table.Load(); tbl != nil {
-			if hintRow, ok := tbl.RouteQueueGroup(l4); ok {
-				val, hErr := fn(ctx, hintRow.ShardID)
-				if hErr == nil {
-					return val, nil
+			remaining = slices.DeleteFunc(targets, func(t queueTarget) bool {
+				if tried.partID != 0 {
+					return t.partID == tried.partID
 				}
-				if !errors.Is(hErr, stqueue.ErrNotFound) {
-					return zero, hErr
-				}
-				remaining = make([]uint32, 0, len(shardIDs)-1)
-				for _, sid := range shardIDs {
-					if sid != hintRow.ShardID {
-						remaining = append(remaining, sid)
-					}
-				}
-			}
+				return t.partID == 0 && t.shardID == tried.shardID
+			})
 		}
 	}
 
@@ -2370,25 +2437,22 @@ func scatterGatherQueue[T any](
 
 	sgCtx, sgCancel := context.WithCancel(ctx)
 	defer sgCancel()
+	sgCtx = withQueueShardLimits(sgCtx, newQueueShardLimits())
 
 	vals := make([]T, len(remaining))
 	errs := make([]error, len(remaining))
 	found := make([]bool, len(remaining))
-	sem := make(chan struct{}, min(queueFanoutConcurrency, len(remaining)))
 	var wg sync.WaitGroup
 
-	for i, sid := range remaining {
+	for i, target := range remaining {
 		wg.Add(1)
-		go func(idx int, shardID uint32) {
+		go func(idx int, target queueTarget) {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-sgCtx.Done():
-				errs[idx] = sgCtx.Err()
+			if err := sgCtx.Err(); err != nil {
+				errs[idx] = err
 				return
 			}
-			v, callErr := fn(sgCtx, shardID)
+			v, callErr := fn(sgCtx, target)
 			if callErr != nil {
 				errs[idx] = callErr
 				return
@@ -2399,7 +2463,7 @@ func scatterGatherQueue[T any](
 			// sibling shard RPCs so a failing-over or unavailable unrelated
 			// shard never stalls or fails the lookup.
 			sgCancel()
-		}(i, sid)
+		}(i, target)
 	}
 	wg.Wait()
 
@@ -2495,15 +2559,15 @@ func (c *Client) QueueCancelItem(ctx context.Context, req stqueue.CancelItemReq)
 		return mapQueueClientErr(DecodeWireError(resp.Err))
 	}
 
-	shardIDs, err := c.queueShardIDs(ctx)
+	targets, err := c.queueTargets(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+	_, err = fanoutQueueShards(ctx, targets, false, func(sctx context.Context, target queueTarget) (struct{}, error) {
 		var resp QueueCancelItemResp
-		callErr := c.callQueueShardID(
+		callErr := c.callQueueTarget(
 			sctx,
-			shardID,
+			target,
 			MsgQueueCancelItem,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
 				return appendQueueCancelItemReq(dst, QueueCancelItemReq{
@@ -2564,9 +2628,9 @@ func (c *Client) QueueCancelPointer(ctx context.Context, ptr stqueue.PointerKey)
 //
 // When req.GroupScope and/or req.ExtraGroupScopes provide one or more non-zero
 // authoritative L4 scopes, each scope is resolved via the routing table, target
-// shard IDs are deduplicated, and MsgQueueCancelGroup is sent only to those
-// distinct shards (O(1) RPCs). When all provided scopes are zero (or omitted),
-// it fans out across all queue shards.
+// partitions are deduplicated, and MsgQueueCancelGroup is sent once for each
+// distinct partition (O(1) RPCs). When all provided scopes are zero (or omitted),
+// it fans out across all queue partitions.
 func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupReq) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -2584,16 +2648,16 @@ func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupRe
 		return c.queueCancelGroupMultiScope(ctx, req.GroupID, scopes)
 	}
 
-	shardIDs, err := c.queueShardIDs(ctx)
+	targets, err := c.queueTargets(ctx)
 	if err != nil {
 		return err
 	}
 	wireReq := stqueue.CancelGroupReq{GroupID: req.GroupID}
-	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+	_, err = fanoutQueueShards(ctx, targets, false, func(sctx context.Context, target queueTarget) (struct{}, error) {
 		var resp QueueCancelGroupResp
-		callErr := c.callQueueShardID(
+		callErr := c.callQueueTarget(
 			sctx,
-			shardID,
+			target,
 			MsgQueueCancelGroup,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
 				return appendQueueCancelGroupReq(dst, QueueCancelGroupReq{
@@ -2622,20 +2686,40 @@ func (c *Client) QueueCancelGroup(ctx context.Context, req stqueue.CancelGroupRe
 
 type cancelGroupTarget struct {
 	shardID uint32
-	scope   [16]byte
+	// partID is zero when the table has no partition for the scope.
+	partID partition.PartitionID
+	scope  [16]byte
+}
+
+// key identifies the state that one MsgQueueCancelGroup RPC covers.  a shard
+// can contain more than one partition, and a scoped RPC cancels only the
+// partition of its scope.  a partition keeps its ID when it moves, so the shard
+// is not part of the key.
+func (t cancelGroupTarget) key() cancelGroupTarget {
+	if t.partID != 0 {
+		return cancelGroupTarget{partID: t.partID}
+	}
+	return cancelGroupTarget{shardID: t.shardID}
 }
 
 // queueCancelGroupMultiScope resolves all provided non-zero scopes to unique
-// queue shard IDs and issues O(1) MsgQueueCancelGroup RPCs.
+// queue partitions (or shard IDs for a table without partitions) and issues
+// O(1) MsgQueueCancelGroup RPCs.
 //
 // Invariant: QueueShardIDs / QueueSlots are fixed at cluster init (matching
-// callQueueLease), so shard deduplication is stable across primary failovers.
+// callQueueLease), so deduplication is stable across primary failovers.
 // As a defensive safeguard against any future dynamic resharding, if any shard
 // RPC observes a WrongShardError we re-resolve all original scopes against a
 // refreshed routing table and issue CancelGroup to any newly mapped shards so
 // no deduplicated scope is ever dropped.
 func (c *Client) queueCancelGroupMultiScope(ctx context.Context, groupID [16]byte, scopes [][16]byte) error {
-	canceledShards := make(map[uint32]struct{}, len(scopes))
+	canceled := make(map[cancelGroupTarget]struct{}, len(scopes))
+	markCanceled := func(t cancelGroupTarget, handledShardID uint32) {
+		if handledShardID != 0 {
+			t.shardID = handledShardID
+		}
+		canceled[t.key()] = struct{}{}
+	}
 
 	for reroute := 0; reroute <= c.maxRetries; reroute++ {
 		targets, err := c.resolveCancelGroupTargets(ctx, scopes, reroute > 0)
@@ -2645,7 +2729,7 @@ func (c *Client) queueCancelGroupMultiScope(ctx context.Context, groupID [16]byt
 
 		pending := make([]cancelGroupTarget, 0, len(targets))
 		for _, t := range targets {
-			if _, done := canceledShards[t.shardID]; !done {
+			if _, done := canceled[t.key()]; !done {
 				pending = append(pending, t)
 			}
 		}
@@ -2662,12 +2746,10 @@ func (c *Client) queueCancelGroupMultiScope(ctx context.Context, groupID [16]byt
 				return callErr
 			}
 			if sawWrongShard {
-				// Record the exact shard that handled pending[0].scope after
+				// Record the exact target that handled pending[0].scope after
 				// table refresh, then re-resolve all original scopes so any
 				// previously colliding sibling scope is never missed.
-				if handledShardID != 0 {
-					canceledShards[handledShardID] = struct{}{}
-				}
+				markCanceled(pending[0], handledShardID)
 				if reroute < c.maxRetries {
 					continue
 				}
@@ -2676,30 +2758,18 @@ func (c *Client) queueCancelGroupMultiScope(ctx context.Context, groupID [16]byt
 			return nil
 		}
 
-		targetShardIDs := make([]uint32, len(pending))
-		scopeByShard := make(map[uint32][16]byte, len(pending))
-		for i, t := range pending {
-			targetShardIDs[i] = t.shardID
-			scopeByShard[t.shardID] = t.scope
-		}
-
 		var (
 			sawWrongShard atomic.Bool
 			doneMu        sync.Mutex
 		)
-		_, err = fanoutQueueShards(ctx, targetShardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
-			sc := scopeByShard[shardID]
-			handledShardID, ws, callErr := c.callQueueCancelGroupRoute(sctx, groupID, sc)
+		_, err = fanoutQueueShards(ctx, pending, false, func(sctx context.Context, target cancelGroupTarget) (struct{}, error) {
+			handledShardID, ws, callErr := c.callQueueCancelGroupRoute(sctx, groupID, target.scope)
 			if ws {
 				sawWrongShard.Store(true)
 			}
 			if callErr == nil {
-				actualShardID := handledShardID
-				if actualShardID == 0 {
-					actualShardID = shardID
-				}
 				doneMu.Lock()
-				canceledShards[actualShardID] = struct{}{}
+				markCanceled(target, handledShardID)
 				doneMu.Unlock()
 			}
 			return struct{}{}, callErr
@@ -2721,7 +2791,7 @@ func (c *Client) queueCancelGroupMultiScope(ctx context.Context, groupID [16]byt
 	return ErrWrongShard
 }
 
-// resolveCancelGroupTargets resolves scopes to deduplicated shard targets,
+// resolveCancelGroupTargets resolves scopes to deduplicated targets,
 // retrying transient RefreshTable blips with exponential backoff up to
 // c.maxRetries and refreshing stale cached tables when a scope route is missing.
 func (c *Client) resolveCancelGroupTargets(ctx context.Context, scopes [][16]byte, forceRefresh bool) ([]cancelGroupTarget, error) {
@@ -2808,19 +2878,24 @@ func dedupeCancelGroupTargets(tbl *Table, scopes [][16]byte) ([]cancelGroupTarge
 	}
 	targets := make([]cancelGroupTarget, 0, len(scopes))
 	for _, sc := range scopes {
-		sr, ok := tbl.RouteQueueGroup(sc)
+		part, sr, ok := tbl.RouteQueueGroupPartition(sc)
+		if !ok {
+			// use the zero partition ID of the failed lookup.
+			sr, ok = tbl.RouteQueueGroup(sc)
+		}
 		if !ok {
 			return nil, false
 		}
+		target := cancelGroupTarget{shardID: sr.ShardID, partID: part.PartitionID, scope: sc}
 		dup := false
 		for _, t := range targets {
-			if t.shardID == sr.ShardID {
+			if t.key() == target.key() {
 				dup = true
 				break
 			}
 		}
 		if !dup {
-			targets = append(targets, cancelGroupTarget{shardID: sr.ShardID, scope: sc})
+			targets = append(targets, target)
 		}
 	}
 	return targets, true
@@ -2936,15 +3011,15 @@ func (c *Client) QueueBulkCancel(ctx context.Context, req stqueue.BulkCancelReq)
 		return mapQueueClientErr(DecodeWireError(resp.Err))
 	}
 
-	shardIDs, err := c.queueShardIDs(ctx)
+	targets, err := c.queueTargets(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+	_, err = fanoutQueueShards(ctx, targets, false, func(sctx context.Context, target queueTarget) (struct{}, error) {
 		var resp QueueBulkCancelResp
-		callErr := c.callQueueShardID(
+		callErr := c.callQueueTarget(
 			sctx,
-			shardID,
+			target,
 			MsgQueueBulkCancel,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
 				return appendQueueBulkCancelReq(dst, QueueBulkCancelReq{
@@ -3155,15 +3230,15 @@ func (c *Client) QueueItemsByGroup(ctx context.Context, req stqueue.ItemsByGroup
 		})
 	}
 
-	shardIDs, err := c.queueShardIDs(ctx)
+	targets, err := c.queueTargets(ctx)
 	if err != nil {
 		return stqueue.ItemsByGroupResp{}, err
 	}
-	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) (stqueue.ItemsByGroupResp, error) {
+	perShard, err := fanoutQueueShards(ctx, targets, true, func(sctx context.Context, target queueTarget) (stqueue.ItemsByGroupResp, error) {
 		return fetchPages(func(_ context.Context, wireReq QueueItemsByGroupReq, resp *QueueItemsByGroupResp) error {
-			return c.callQueueShardID(
+			return c.callQueueTarget(
 				sctx,
-				shardID,
+				target,
 				MsgQueueItemsByGroup,
 				func(dst []byte, hdr ClientHeader) ([]byte, error) {
 					wireReq.Header = hdr
@@ -3186,8 +3261,21 @@ func (c *Client) QueueItemsByGroup(ctx context.Context, req stqueue.ItemsByGroup
 		return stqueue.ItemsByGroupResp{}, err
 	}
 	merged := stqueue.ItemsByGroupResp{GroupID: req.GroupID}
+	type itemRef struct {
+		id  stqueue.ItemKey
+		ptr stqueue.PointerKey
+	}
+	seen := make(map[itemRef]struct{})
 	for _, r := range perShard {
-		merged.Items = append(merged.Items, r.Items...)
+		// the legacy engine answers for the whole shard, so two partitions on
+		// one shard return the same items.
+		for _, it := range r.Items {
+			ref := itemRef{id: it.ItemIDHash, ptr: it.Pointer}
+			if _, dup := seen[ref]; !dup {
+				seen[ref] = struct{}{}
+				merged.Items = append(merged.Items, it)
+			}
+		}
 		if r.Truncated {
 			merged.Truncated = true
 		}
@@ -3448,11 +3536,11 @@ func (c *Client) QueueInspectItem(ctx context.Context, req stqueue.InspectItemRe
 			}
 			return resp.Inspection, triedShard, nil
 		},
-		func(sctx context.Context, shardID uint32) (stqueue.ItemInspection, error) {
+		func(sctx context.Context, target queueTarget) (stqueue.ItemInspection, error) {
 			var resp QueueInspectItemResp
-			callErr := c.callQueueShardID(
+			callErr := c.callQueueTarget(
 				sctx,
-				shardID,
+				target,
 				MsgQueueInspectItem,
 				func(dst []byte, hdr ClientHeader) ([]byte, error) {
 					return appendQueueInspectItemReq(dst, QueueInspectItemReq{
@@ -3525,15 +3613,15 @@ func (c *Client) QueueSetScopePriority(ctx context.Context, req stqueue.SetScope
 		return mapQueueClientErr(DecodeWireError(resp.Err))
 	}
 
-	shardIDs, err := c.queueShardIDs(ctx)
+	targets, err := c.queueTargets(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+	_, err = fanoutQueueShards(ctx, targets, false, func(sctx context.Context, target queueTarget) (struct{}, error) {
 		var resp QueueSetScopePriorityResp
-		callErr := c.callQueueShardID(
+		callErr := c.callQueueTarget(
 			sctx,
-			shardID,
+			target,
 			MsgQueueSetScopePriority,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
 				return appendQueueSetScopePriorityReq(dst, QueueSetScopePriorityReq{
@@ -3599,15 +3687,15 @@ func (c *Client) QueuePauseScope(ctx context.Context, req stqueue.PauseScopeReq)
 		return mapQueueClientErr(DecodeWireError(resp.Err))
 	}
 
-	shardIDs, err := c.queueShardIDs(ctx)
+	targets, err := c.queueTargets(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+	_, err = fanoutQueueShards(ctx, targets, false, func(sctx context.Context, target queueTarget) (struct{}, error) {
 		var resp QueuePauseScopeResp
-		callErr := c.callQueueShardID(
+		callErr := c.callQueueTarget(
 			sctx,
-			shardID,
+			target,
 			MsgQueuePauseScope,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
 				return appendQueuePauseScopeReq(dst, QueuePauseScopeReq{
@@ -3673,15 +3761,15 @@ func (c *Client) QueueUnpauseScope(ctx context.Context, req stqueue.PauseScopeRe
 		return mapQueueClientErr(DecodeWireError(resp.Err))
 	}
 
-	shardIDs, err := c.queueShardIDs(ctx)
+	targets, err := c.queueTargets(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = fanoutQueueShards(ctx, shardIDs, false, func(sctx context.Context, shardID uint32) (struct{}, error) {
+	_, err = fanoutQueueShards(ctx, targets, false, func(sctx context.Context, target queueTarget) (struct{}, error) {
 		var resp QueueUnpauseScopeResp
-		callErr := c.callQueueShardID(
+		callErr := c.callQueueTarget(
 			sctx,
-			shardID,
+			target,
 			MsgQueueUnpauseScope,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
 				return appendQueueUnpauseScopeReq(dst, QueueUnpauseScopeReq{
@@ -3749,15 +3837,15 @@ func (c *Client) QueueIsScopePaused(ctx context.Context, level uint8, scopeID [1
 		return resp.Paused, nil
 	}
 
-	shardIDs, err := c.queueShardIDs(ctx)
+	targets, err := c.queueTargets(ctx)
 	if err != nil {
 		return false, err
 	}
-	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) (bool, error) {
+	perShard, err := fanoutQueueShards(ctx, targets, true, func(sctx context.Context, target queueTarget) (bool, error) {
 		var resp QueueIsScopePausedResp
-		callErr := c.callQueueShardID(
+		callErr := c.callQueueTarget(
 			sctx,
-			shardID,
+			target,
 			MsgQueueIsScopePaused,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
 				return appendQueueIsScopePausedReq(dst, QueueIsScopePausedReq{
@@ -3836,11 +3924,11 @@ func (c *Client) QueueGetItem(ctx context.Context, req stqueue.GetItemReq) (stqu
 			}
 			return resp.Item, triedShard, nil
 		},
-		func(sctx context.Context, shardID uint32) (stqueue.StoredItem, error) {
+		func(sctx context.Context, target queueTarget) (stqueue.StoredItem, error) {
 			var resp QueueGetItemResp
-			callErr := c.callQueueShardID(
+			callErr := c.callQueueTarget(
 				sctx,
-				shardID,
+				target,
 				MsgQueueGetItem,
 				func(dst []byte, hdr ClientHeader) ([]byte, error) {
 					return appendQueueGetItemReq(dst, QueueGetItemReq{
@@ -4065,15 +4153,15 @@ func (c *Client) QueueListPointers(ctx context.Context, scope stqueue.ScopePath,
 		})
 	}
 
-	shardIDs, err := c.queueShardIDs(ctx)
+	targets, err := c.queueTargets(ctx)
 	if err != nil {
 		return nil, err
 	}
-	perShard, err := fanoutQueueShards(ctx, shardIDs, true, func(sctx context.Context, shardID uint32) ([]stqueue.PointerSummary, error) {
+	perShard, err := fanoutQueueShards(ctx, targets, true, func(sctx context.Context, target queueTarget) ([]stqueue.PointerSummary, error) {
 		return fetchPages(func(wireReq QueueListPointersReq, resp *QueueListPointersResp) error {
-			return c.callQueueShardID(
+			return c.callQueueTarget(
 				sctx,
-				shardID,
+				target,
 				MsgQueueListPointers,
 				func(dst []byte, hdr ClientHeader) ([]byte, error) {
 					wireReq.Header = hdr
@@ -4096,8 +4184,16 @@ func (c *Client) QueueListPointers(ctx context.Context, scope stqueue.ScopePath,
 		return nil, err
 	}
 	var merged []stqueue.PointerSummary
+	seen := make(map[stqueue.PointerKey]struct{})
 	for _, list := range perShard {
-		merged = append(merged, list...)
+		// the legacy engine answers for the whole shard, so two partitions on
+		// one shard return the same pointers.
+		for _, sum := range list {
+			if _, dup := seen[sum.Pointer]; !dup {
+				seen[sum.Pointer] = struct{}{}
+				merged = append(merged, sum)
+			}
+		}
 	}
 	return merged, nil
 }
@@ -4205,11 +4301,11 @@ func (c *Client) QueueMutateItemByID(ctx context.Context, req stqueue.MutateItem
 			}
 			return struct{}{}, triedShard, mapQueueClientErr(DecodeWireError(resp.Err))
 		},
-		func(sctx context.Context, shardID uint32) (struct{}, error) {
+		func(sctx context.Context, target queueTarget) (struct{}, error) {
 			var resp QueueMutateItemByIDResp
-			callErr := c.callQueueShardID(
+			callErr := c.callQueueTarget(
 				sctx,
-				shardID,
+				target,
 				MsgQueueMutateItemByID,
 				func(dst []byte, hdr ClientHeader) ([]byte, error) {
 					return appendQueueMutateItemByIDReq(dst, QueueMutateItemByIDReq{
@@ -4354,11 +4450,11 @@ func (c *Client) QueueInspectRun(ctx context.Context, scopeL4, groupID [16]byte)
 		return resp.Resp, nil
 	}
 
-	res, err := scatterGatherQueue(ctx, c, nil, zeroScope, nil, func(sctx context.Context, shardID uint32) (stqueue.InspectRunResp, error) {
+	res, err := scatterGatherQueue(ctx, c, nil, zeroScope, nil, func(sctx context.Context, target queueTarget) (stqueue.InspectRunResp, error) {
 		var resp QueueInspectRunResp
-		callErr := c.callQueueShardID(
+		callErr := c.callQueueTarget(
 			sctx,
-			shardID,
+			target,
 			MsgQueueInspectRun,
 			func(dst []byte, hdr ClientHeader) ([]byte, error) {
 				return appendQueueInspectRunReq(dst, QueueInspectRunReq{

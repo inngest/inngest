@@ -44,6 +44,7 @@
  *
  * run model checks with everystate
  *   everystate -workers auto -deadlock -config CommitLeaseAtomicity.cfg CommitLeaseAtomicity.tla
+ *   everystate -workers auto -deadlock -config CommitLeaseAtomicity_PointInTimeCancel.cfg CommitLeaseAtomicity.tla
  *   everystate -workers auto -deadlock -config CommitLeaseAtomicity_BugPartialCommitLease.cfg CommitLeaseAtomicity.tla
  *   everystate -workers auto -deadlock -config CommitLeaseAtomicity_BugStaleCommitLeaksSuccessors.cfg CommitLeaseAtomicity.tla
  *
@@ -55,6 +56,7 @@ EXTENDS Naturals, Integers, FiniteSets
 CONSTANTS
   MaxArena,
   MaxToken,
+  CancelBlocksEnqueue,            \* TRUE for queue/engine.  FALSE for queue/v2, where a cancel removes only the items that exist
   BugPartialCommitLease,          \* ApplyCommitLease acks P and enqueues S1 even when S2 fails arena/pre-check
   BugStaleCommitLeaksSuccessors   \* ApplyStaleCommitLease drops Ack(P) on stale token but still enqueues S1/S2
 
@@ -150,13 +152,15 @@ ArenaRelease ==
 \* CommitLease apply paths.
 
 \* atomic all-or-nothing apply when P's token still matches stagedToken.
-\* succeeds ONLY if S1 and S2 both pass pre-checks (state = "none") AND
+\* succeeds ONLY if S1 and S2 both pass pre-checks (state = "none", or
+\* "canceled" when an earlier cancel does not block an enqueue) AND
 \* arena pre-allocation succeeds (arenaFree >= 2).
 ApplyCommitLease ==
   /\ staged = "pending"
   /\ pState = "inprog"
   /\ pToken = stagedToken
-  /\ LET preCheckOK == (s1State = "none") /\ (s2State = "none") /\ (arenaFree >= 2) IN
+  /\ LET s2OK       == s2State = "none" \/ (s2State = "canceled" /\ ~CancelBlocksEnqueue)
+         preCheckOK == (s1State = "none") /\ s2OK /\ (arenaFree >= 2) IN
      IF preCheckOK THEN
        /\ pState' = "done"
        /\ s1State' = "queued"

@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,7 @@ import (
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	coldqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine/cold"
+	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	runengine "github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	runcold "github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
@@ -5361,6 +5363,10 @@ type shardInstallSample struct {
 	recoveredMapKnown  bool
 	recoveredMap       map[string]int
 	installedValid     bool
+	applyIncompleteSet bool
+	applyIncomplete    bool
+	a1EscalatedSet     bool
+	a1Escalated        bool
 }
 
 func (s shardInstallSample) toObs(action string) shardTraceObs {
@@ -5418,6 +5424,12 @@ func (s shardInstallSample) toObs(action string) shardTraceObs {
 	}
 	if s.installedValid {
 		st["installedValid"] = true
+	}
+	if s.applyIncompleteSet {
+		st["applyIncomplete"] = s.applyIncomplete
+	}
+	if s.a1EscalatedSet {
+		st["a1Escalated"] = s.a1Escalated
 	}
 	return shardTraceObs{Action: action, State: st}
 }
@@ -6003,6 +6015,290 @@ func recordShardInstallKVRecoveryWithRFloorXFail(t *testing.T, kind kvBackendKin
 	require.Equal(t, map[string]int{"1": 2, "2": 0}, sRec.recoveredMap)
 	obs = append(obs, sRec.toObs("RecoverZeroKFromStart"))
 
+	return obs
+}
+
+// shardInstallApplyIncompleteAndA1Cfg enables the ApplyIncomplete + A1
+// escalation actions and invariants on top of ShardInstall_Conformance.cfg.
+func shardInstallApplyIncompleteAndA1Cfg() map[string]string {
+	return map[string]string{
+		"EnableApplyIncompleteAndA1 = FALSE": "EnableApplyIncompleteAndA1 = TRUE",
+		"StageChangeAbortsReclaimFloor":      "StageChangeAbortsReclaimFloor\n    ApplyIncompleteBlocksCheckpointAndSnapshot\n    A1EscalateBlocksUnfence",
+	}
+}
+
+// recordShardInstallKVA1Escalate exercises real KVGroup.EscalateStuckFenced()
+// against ShardInstall.A1EscalateFencedFollower with EnableApplyIncompleteAndA1=TRUE
+// and verifies Unfence fails closed while a1Escalated / needsCatchup is latched.
+func recordShardInstallKVA1Escalate(t *testing.T, kind kvBackendKind, seed uint64) []shardTraceObs {
+	t.Helper()
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(seed))
+	h := newKVGroupConformHarness(t, kind, kvTestShard, clk, seed+1)
+
+	sh, coord := openKVTestGroup(t, clk, walFS, h, func(c *KVGroupConfig) {
+		c.CommitTracking = true
+		c.DeferEngineApply = true
+	})
+	defer func() { closeKVGroupAndHarness(t, sh, coord, h) }()
+	sh.SetTerm(1)
+	sh.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error { return nil }))
+
+	var (
+		obs         []shardTraceObs
+		retainedWAL []shardKVOp
+	)
+	emit := func(action string, a1 bool, tweak func(*shardInstallSample)) {
+		s := sampleKVInstall(t, sh, coord, h, retainedWAL, 0, "idle")
+		if len(s.wal) > len(retainedWAL) {
+			retainedWAL = append([]shardKVOp(nil), s.wal...)
+		}
+		s.applyIncompleteSet = true
+		s.applyIncomplete = false
+		s.a1EscalatedSet = true
+		s.a1Escalated = a1
+		if tweak != nil {
+			tweak(&s)
+		}
+		obs = append(obs, s.toObs(action))
+	}
+	emit("", false, nil)
+
+	p1 := stageKVConformSet(t, ctx, sh, kvstore.SetReq{Key: kvConformKey(t, 1), Value: kvConformValBytes(1, 1), TTL: time.Hour})
+	require.NoError(t, sh.FlushWAL())
+	emit("EnvStageAndSync", false, nil)
+	sh.SetCommittedLSN(1)
+	p1.waitCommitted(t)
+	emit("EnvAdvanceCommit", false, nil)
+	require.NoError(t, coord.WAL().PersistCommittedLSN(kvTestShard, 1))
+	emit("EnvPersistCommit", false, nil)
+	require.NoError(t, sh.ApplyPersisted(1))
+	emit("EnvApplyComplete", false, nil)
+	emit("ReclaimStart", false, func(s *shardInstallSample) { s.reclaimPC = "started" })
+	_, err := sh.flushDBContext(ctx)
+	require.NoError(t, err)
+	emit("ReclaimCheckpointComplete", false, func(s *shardInstallSample) { s.reclaimPC = "ckpt_done" })
+	require.NoError(t, sh.ReclaimWAL())
+	_, err = coord.Reclaim(0)
+	require.NoError(t, err)
+	emit("ReclaimPublishFloor", false, nil)
+
+	_, _, _, err = sh.Fence()
+	require.NoError(t, err)
+	emit("EnvFence", false, nil)
+
+	escalated, err := sh.EscalateStuckFenced()
+	require.NoError(t, err)
+	require.True(t, escalated)
+	// A1EscalateBlocksUnfence: Unfence must fail closed while needsCatchup is latched.
+	sh.Unfence(2)
+	require.True(t, sh.IsFenced(), "A1-escalated KVGroup must remain fenced on Unfence without snapshot install")
+	require.True(t, sh.NeedsCatchup(), "A1-escalated KVGroup must keep needsCatchup latched")
+	emit("A1EscalateFencedFollower", true, nil)
+	return obs
+}
+
+// recordShardInstallQueueA1Escalate exercises real QueueShard.EscalateStuckFenced()
+// against ShardInstall.A1EscalateFencedFollower with EnableApplyIncompleteAndA1=TRUE
+// and verifies Unfence fails closed while a1Escalated / needsCatchup is latched.
+func recordShardInstallQueueA1Escalate(t *testing.T, kind queueBackendKind, seed uint64) []shardTraceObs {
+	t.Helper()
+	ctx := context.Background()
+	qh := newQueueTraceHarness(t, kind, 42, seed, func(h *queueTraceHarness) {
+		h.deferApply = false
+	})
+	defer func() { _ = qh.close() }()
+	qh.qs.SetReplicationHook(idemRecordHook(func(_ context.Context, _ wal.Record) error { return nil }))
+
+	var (
+		obs         []shardTraceObs
+		items       []queueConformItem
+		retainedWAL []shardKVOp
+	)
+	emit := func(action string, a1 bool, tweak func(*shardInstallSample)) {
+		s := sampleQueueInstall(t, qh, items, retainedWAL, 0, "idle")
+		if len(s.wal) > len(retainedWAL) {
+			retainedWAL = append([]shardKVOp(nil), s.wal...)
+		}
+		s.applyIncompleteSet = true
+		s.applyIncomplete = false
+		s.a1EscalatedSet = true
+		s.a1Escalated = a1
+		if tweak != nil {
+			tweak(&s)
+		}
+		obs = append(obs, s.toObs(action))
+	}
+	emit("", false, nil)
+
+	rec1 := queueTestEnqueueRecord(qh.shardID, 1, 1, 0, qh.ptr, queueConformItemID(1, 1), qh.gid, qh.clk.NowMS()+(10*time.Minute).Milliseconds(), qh.clk.NowMS(), kvConformValBytes(1, 1))
+	require.NoError(t, qh.qs.ApplyReplicatedWithCommit([]wal.Record{rec1}, 0))
+	require.NoError(t, qh.qs.FlushWAL())
+	items = append(items, queueConformItem{LSN: 1, Key: 1, ItemID: queueConformItemID(1, 1)})
+	emit("EnvStageAndSync", false, nil)
+
+	qh.qs.SetCommittedLSN(1)
+	emit("EnvAdvanceCommit", false, nil)
+	require.NoError(t, qh.qs.FlushPendingReplicatedContext(ctx))
+	emit("EnvApplyComplete", false, nil)
+	require.NoError(t, qh.w.PersistCommittedLSN(qh.shardID, 1))
+	qh.qs.NotifyPersistedCommit()
+	emit("EnvPersistCommit", false, nil)
+
+	emit("ReclaimStart", false, func(s *shardInstallSample) { s.reclaimPC = "started" })
+	_, err := qh.qs.Shard().FlushAndCheckpoint(ctx)
+	require.NoError(t, err)
+	emit("ReclaimCheckpointComplete", false, func(s *shardInstallSample) { s.reclaimPC = "ckpt_done" })
+	require.NoError(t, qh.qs.ReclaimWALContext(ctx))
+	_, err = qh.coord.Reclaim(0)
+	require.NoError(t, err)
+	emit("ReclaimPublishFloor", false, nil)
+
+	_, _, _, err = qh.qs.Fence()
+	require.NoError(t, err)
+	emit("EnvFence", false, nil)
+
+	escalated, err := qh.qs.EscalateStuckFenced()
+	require.NoError(t, err)
+	require.True(t, escalated)
+	// A1EscalateBlocksUnfence: Unfence must fail closed while needsCatchup is latched.
+	qh.qs.Unfence(2)
+	require.True(t, qh.qs.IsFenced(), "A1-escalated QueueShard must remain fenced on Unfence without snapshot install")
+	require.True(t, qh.qs.NeedsCatchup(), "A1-escalated QueueShard must keep needsCatchup latched")
+	emit("A1EscalateFencedFollower", true, nil)
+	return obs
+}
+
+// recordShardInstallQueueV2ApplyIncomplete exercises real QueueGroup coldlog
+// ENOSPC latching ErrApplyIncomplete against ShardInstall.EnvApplyIncomplete
+// (with EnableApplyIncompleteAndA1=TRUE), proving Checkpoint and
+// PinSnapshotWithHandle fail closed until crash recovery clears applyIncomplete.
+func recordShardInstallQueueV2ApplyIncomplete(t *testing.T, seed uint64) []shardTraceObs {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	clk := sim.NewSimClock(time.Unix(1_767_300_000, 0))
+	backing := newTestQGroupBacking(seed)
+	opts := testQGroupOpts{directColdLeadMS: 60_000}
+	const (
+		groupID uint32                  = 935
+		partID  partition.PartitionID   = 405
+		ep      partition.OwnershipEpoch = 1
+	)
+	node := openTestQGroupNode(t, groupID, "n1", clk, backing, opts)
+	closed := false
+	defer func() {
+		if !closed {
+			node.close()
+		}
+	}()
+
+	initWM := node.group.Runtime().Watermarks()
+	obs := []shardTraceObs{{
+		State: map[string]any{
+			"phase":           "running",
+			"fenced":          node.group.IsFenced(),
+			"needsCatchup":    node.group.Runtime().NeedsCatchup(),
+			"walRegistered":   initWM.WALRegistered,
+			"installPC":       "idle",
+			"reclaimPC":       "idle",
+			"snapSendPC":      "idle",
+			"applyIncomplete": false,
+			"a1Escalated":     false,
+		},
+	}}
+
+	require.NoError(t, node.group.InitPartition(ctx, partID, ep))
+	node.group.MarkCPActivated(partID, ep)
+	ptr := makeTestPtr(145, 1)
+	_, err := node.group.Enqueue(ctx, partID, ep, makeTestEnqueueReq(ptr, "job", clk.NowMS(), []byte("x")))
+	require.NoError(t, err)
+	claim, err := node.group.ClaimBatch(ctx, partID, ep, queuev2.ClaimBatchReq{
+		Pointer:    ptr,
+		MaxItems:   1,
+		LeaseTTLMS: 20_000,
+		ClientID:   "w",
+	})
+	require.NoError(t, err)
+	require.Len(t, claim.Items, 1)
+	conf, err := node.group.ConfirmLease(ctx, partID, ep, queuev2.ConfirmLeaseReq{
+		ItemKey:    claim.Items[0].ItemKey,
+		Token:      claim.Items[0].Token,
+		LeaseTTLMS: 20_000,
+		ClientID:   "w",
+	})
+	require.NoError(t, err)
+
+	// Inject coldlog ENOSPC during Requeue payload spill to latch ErrApplyIncomplete.
+	coldFS := backing.coldFSMap[partID].(*spyColdLogFS).inner
+	coldFS.InjectWriteError(sim.ErrNoSpace, 1)
+	reqErr := node.group.Requeue(ctx, partID, ep, queuev2.RequeueReq{
+		ItemKey:        claim.Items[0].ItemKey,
+		Token:          conf.Token,
+		NewAtMS:        clk.NowMS() + 600_000,
+		Payload:        bytes.Repeat([]byte("p"), 700<<10),
+		ReplacePayload: true,
+		ClientID:       "w",
+	})
+	coldFS.ClearFaults()
+	require.Error(t, reqErr)
+	require.Error(t, node.group.UnhealthyError())
+
+	// ApplyIncompleteBlocksCheckpointAndSnapshot: both Checkpoint and SnapshotSend must fail closed.
+	_, ckptErr := node.group.Checkpoint(ctx)
+	require.ErrorIs(t, ckptErr, queuev2.ErrApplyIncomplete)
+	_, _, _, _, pinErr := node.group.PinSnapshotWithHandle(0)
+	require.ErrorIs(t, pinErr, queuev2.ErrApplyIncomplete)
+
+	incWM := node.group.Runtime().Watermarks()
+	obs = append(obs, shardTraceObs{
+		Action: "EnvApplyIncomplete",
+		State: map[string]any{
+			"phase":           "running",
+			"needsCatchup":    node.group.Runtime().NeedsCatchup(),
+			"walRegistered":   incWM.WALRegistered,
+			"installPC":       "idle",
+			"reclaimPC":       "idle",
+			"snapSendPC":      "idle",
+			"applyIncomplete": true,
+			"a1Escalated":     false,
+		},
+	})
+
+	// Crash (close) clears volatile applyIncomplete; reopen recovers cleanly and Checkpoint succeeds.
+	node.close()
+	closed = true
+	obs = append(obs, shardTraceObs{
+		Action: "CrashClean",
+		State: map[string]any{
+			"phase":           "crashed",
+			"fenced":          true,
+			"walRegistered":   false,
+			"applyIncomplete": false,
+			"a1Escalated":     false,
+		},
+	})
+
+	node = openTestQGroupNode(t, groupID, "n1", clk, backing, opts)
+	closed = false
+	require.NoError(t, node.group.UnhealthyError())
+	node.group.MarkCPActivated(partID, ep)
+	require.NoError(t, node.group.FlushPendingReplicatedContext(ctx))
+	_, err = node.group.Checkpoint(ctx)
+	require.NoError(t, err)
+
+	recWM := node.group.Runtime().Watermarks()
+	obs = append(obs, shardTraceObs{
+		Action: "RecoverZeroEmpty",
+		State: map[string]any{
+			"phase":           "running",
+			"needsCatchup":    node.group.Runtime().NeedsCatchup(),
+			"walRegistered":   recWM.WALRegistered,
+			"applyIncomplete": false,
+			"a1Escalated":     false,
+		},
+	})
 	return obs
 }
 
@@ -7591,6 +7887,7 @@ var (
 		"InstallRemoveMarkerIndeterminate": {Scope: "runtime", Reason: "indeterminate RemoveInstallMarker SyncDir EIO covered across all 6 engine/backend combos in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
 		"InstallAbortRestoreMarkerAndWipe": {Scope: "runtime", Reason: "marker restoration before abort wipe covered across all 6 engine/backend combos in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
 		"InstallAbortMarkerUnavailable":    {Scope: "runtime", Reason: "fail-closed abort preserving snapshot + WAL registration when marker rewrite fails covered in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
+		"EnvApplyIncomplete":               {Scope: "queue", Reason: "ErrApplyIncomplete is QueueV2 (QueueGroup) coldlog spill failure; covered in TestShardEverystateConform/ShardInstall/QueueV2"},
 	}
 
 	shardInstallQueueExpectedGaps = map[string]shardActionGap{
@@ -7604,6 +7901,7 @@ var (
 		"InstallRemoveMarkerIndeterminate": {Scope: "runtime", Reason: "indeterminate RemoveInstallMarker SyncDir EIO covered across all 6 engine/backend combos in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
 		"InstallAbortRestoreMarkerAndWipe": {Scope: "runtime", Reason: "marker restoration before abort wipe covered across all 6 engine/backend combos in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
 		"InstallAbortMarkerUnavailable":    {Scope: "runtime", Reason: "fail-closed abort preserving snapshot + WAL registration when marker rewrite fails covered in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
+		"EnvApplyIncomplete":               {Scope: "queue", Reason: "ErrApplyIncomplete is QueueV2 (QueueGroup) coldlog spill failure; legacy QueueShard never latches ErrApplyIncomplete; covered in TestShardEverystateConform/ShardInstall/QueueV2"},
 	}
 )
 
@@ -7690,6 +7988,11 @@ func TestShardEverystateConform(t *testing.T) {
 					Observed: map[string]any{"stageGen": 3},
 				})
 			})
+		})
+
+		t.Run("QueueV2", func(t *testing.T) {
+			obsInc := recordShardInstallQueueV2ApplyIncomplete(t, 32501)
+			requireShardConform(t, everystateBin, "ShardInstall", shardInstallApplyIncompleteAndA1Cfg(), nil, nil, "install_queuev2_apply_incomplete", obsInc)
 		})
 
 		t.Run("Idem", func(t *testing.T) {
@@ -7791,6 +8094,11 @@ func TestShardEverystateConform(t *testing.T) {
 			})
 		})
 
+		t.Run("QueueV2", func(t *testing.T) {
+			obsInc := recordShardInstallQueueV2ApplyIncomplete(t, 32501)
+			requireShardConform(t, everystateBin, "ShardInstall", shardInstallApplyIncompleteAndA1Cfg(), nil, nil, "install_queuev2_apply_incomplete", obsInc)
+		})
+
 		t.Run("Idem", func(t *testing.T) {
 			for _, mode := range idemBackendModes {
 				t.Run(mode.name, func(t *testing.T) {
@@ -7838,6 +8146,9 @@ func TestShardEverystateConform(t *testing.T) {
 				obsEsc, bEsc := recordShardInstallKVEscalateForgetXFail(t, kind, 31301)
 				requireShardConform(t, everystateBin, "ShardInstall", nil, bEsc, kvCov, "install_kv_escalate_forget_"+string(kind), obsEsc)
 
+				obsA1 := recordShardInstallKVA1Escalate(t, kind, 31321)
+				requireShardConform(t, everystateBin, "ShardInstall", shardInstallApplyIncompleteAndA1Cfg(), nil, kvCov, "install_kv_a1_escalate_"+string(kind), obsA1)
+
 				obsSnapInst, bSnapInst := recordShardInstallKVSnapshotInstall(t, kind, 31351)
 				requireShardConform(t, everystateBin, "ShardInstall", nil, bSnapInst, kvCov, "install_kv_snap_install_"+string(kind), obsSnapInst)
 
@@ -7874,6 +8185,9 @@ func TestShardEverystateConform(t *testing.T) {
 				requireShardConform(t, everystateBin, "ShardInstall", nil, bQ1, queueCov, "install_queue_quarantine_empty_wal_"+string(kind), obsQ1)
 				requireShardConform(t, everystateBin, "ShardInstall", nil, bQ2, queueCov, "install_queue_quarantine_marker_"+string(kind), obsQ2)
 
+				obsA1 := recordShardInstallQueueA1Escalate(t, kind, 32351)
+				requireShardConform(t, everystateBin, "ShardInstall", shardInstallApplyIncompleteAndA1Cfg(), nil, queueCov, "install_queue_a1_escalate_"+string(kind), obsA1)
+
 				for name, tc := range recordShardInstallQueueXFails(t, kind, 32401) {
 					if tc.xfail.Action == "" {
 						requireShardConform(t, everystateBin, "ShardInstall", nil, tc.bundled, queueCov, name+"_"+string(kind), tc.obs)
@@ -7883,6 +8197,11 @@ func TestShardEverystateConform(t *testing.T) {
 					}
 				}
 			})
+		})
+
+		t.Run("QueueV2", func(t *testing.T) {
+			obsInc := recordShardInstallQueueV2ApplyIncomplete(t, 32501)
+			requireShardConform(t, everystateBin, "ShardInstall", shardInstallApplyIncompleteAndA1Cfg(), nil, nil, "install_queuev2_apply_incomplete", obsInc)
 		})
 
 		t.Run("Idem", func(t *testing.T) {

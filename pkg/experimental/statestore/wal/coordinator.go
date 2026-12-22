@@ -831,6 +831,15 @@ func (c *NodeWALCoordinator) DiskFull() bool {
 	return c.diskFull.Load()
 }
 
+// DiskNearlyExhausted reports whether less than a tenth of the space that the
+// used-percentage limit keeps free is left.  a write that DiskFull does not
+// block must stop here, else it can fill the disk and halt the WAL.
+func (c *NodeWALCoordinator) DiskNearlyExhausted() bool {
+	rejectPct, _ := normalizeDiskUsedPct(int(c.rejectUsedPct.Load()), int(c.recoverUsedPct.Load()))
+	free, total := c.freeDiskBytes.Load(), c.totalDiskBytes.Load()
+	return total > 0 && !mul64GE(free, 1000, total, uint64(100-rejectPct))
+}
+
 // MaxWALPendingBytes returns the configured WAL pending-bytes admission cap
 // (0 = disabled). Lock-free.
 func (c *NodeWALCoordinator) MaxWALPendingBytes() int64 {

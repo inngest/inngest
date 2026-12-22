@@ -3,6 +3,7 @@ package coldstore
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"slices"
 	"time"
@@ -18,6 +19,9 @@ const (
 	DefaultGCMaxRelocateSegments int = 2
 	// DefaultGCMaxRelocateBytes bounds total live bytes relocated per GC tick.
 	DefaultGCMaxRelocateBytes int64 = 8 << 20
+	// gcMaxVerifyBytes bounds the segment bytes that one GC tick reads to prove
+	// that segments are dead. The next tick reads the remaining segments.
+	gcMaxVerifyBytes uint64 = 64 << 20
 	// DefaultGCBloomRebuildThreshold triggers a coldItemBloom rebuild after this
 	// many inserts or deletes since the last rebuild to keep false-positive rates low.
 	DefaultGCBloomRebuildThreshold uint64 = 100_000
@@ -166,6 +170,9 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 
 	var zeroLive []uint64
 	var orphanManifests []uint64
+	if s.afterGCListHook != nil {
+		s.afterGCListHook()
+	}
 	s.metaMu.Lock()
 	if s.closed {
 		s.metaMu.Unlock()
@@ -177,7 +184,7 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		if _, deferred := s.pendingDeferredRecycles[segID]; deferred {
 			continue
 		}
-		if s.pendingSegCounts[segID] > 0 || s.flushingSegCounts[segID] > 0 || s.relocDestSegs[segID] > 0 {
+		if s.pendingSegCounts[segID] > 0 || s.flushingSegCounts[segID] > 0 || s.relocDestSegs[segID] > 0 || s.cutRewriteSegCountMetaLocked(segID) > 0 {
 			continue
 		}
 		if _, present := allSegIDs[segID]; !present {
@@ -201,12 +208,19 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		if _, hasMan := s.manifests[segID]; hasMan {
 			continue
 		}
-		if s.pendingSegCounts[segID] > 0 || s.flushingSegCounts[segID] > 0 || s.relocDestSegs[segID] > 0 {
+		if s.pendingSegCounts[segID] > 0 || s.flushingSegCounts[segID] > 0 || s.relocDestSegs[segID] > 0 || s.cutRewriteSegCountMetaLocked(segID) > 0 {
 			continue
 		}
 		zeroLive = append(zeroLive, segID)
 	}
 	s.metaMu.Unlock()
+	// a segment created after ListSegments has a manifest and is not in segs.
+	// without this check GC deletes that manifest, and the next tick unlinks a
+	// segment that still contains live jobs.
+	orphanManifests = slices.DeleteFunc(orphanManifests, func(segID uint64) bool {
+		_, exists := s.coldlog.SegmentInfo(segID)
+		return exists
+	})
 
 	var verifyApplySeq uint64
 	if len(zeroLive) > 0 || len(orphanManifests) > 0 {
@@ -221,6 +235,7 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		curNextSegID := s.coldlog.NextSegID()
 		var verifiedZero []uint64
 		var verifiedOrphans []uint64
+		var lostOrphans []uint64
 		if err := s.applyIndex(func(w IndexWriter) error {
 			s.metaMu.Lock()
 			if s.closed {
@@ -234,7 +249,7 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 				if _, deferred := s.pendingDeferredRecycles[segID]; deferred {
 					continue
 				}
-				if s.pendingSegCounts[segID] > 0 || s.flushingSegCounts[segID] > 0 || s.relocDestSegs[segID] > 0 {
+				if s.pendingSegCounts[segID] > 0 || s.flushingSegCounts[segID] > 0 || s.relocDestSegs[segID] > 0 || s.cutRewriteSegCountMetaLocked(segID) > 0 {
 					continue
 				}
 				m, ok := s.manifests[segID]
@@ -249,14 +264,19 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 				verifiedZero = append(verifiedZero, segID)
 			}
 			verifiedOrphans = make([]uint64, 0, len(orphanManifests))
+			lostOrphans = nil
 			for _, segID := range orphanManifests {
-				if _, ok := s.manifests[segID]; !ok {
+				m, ok := s.manifests[segID]
+				if !ok {
 					continue
 				}
-				if s.pendingSegCounts[segID] > 0 || s.flushingSegCounts[segID] > 0 || s.relocDestSegs[segID] > 0 {
+				if s.pendingSegCounts[segID] > 0 || s.flushingSegCounts[segID] > 0 || s.relocDestSegs[segID] > 0 || s.cutRewriteSegCountMetaLocked(segID) > 0 {
 					continue
 				}
 				verifiedOrphans = append(verifiedOrphans, segID)
+				if m.LiveCount > 0 {
+					lostOrphans = append(lostOrphans, segID)
+				}
 			}
 			var writeMeta bool
 			var metaSnap StoreMeta
@@ -280,8 +300,18 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		}); err != nil {
 			return stats, err
 		}
-		zeroLive = verifiedZero
 		orphanManifests = verifiedOrphans
+		// The file is already gone; this report is the only signal that its
+		// live items lost their payload.
+		for _, segID := range lostOrphans {
+			s.reportSegmentCount(segID, "the segment file is gone and its live count is not zero", nil)
+		}
+		// No new reference to a sealed segment can start after the two
+		// barriers above, so the proof remains valid until the unlink.
+		var err error
+		if zeroLive, err = s.proveDeadSegments(ctx, verifiedZero, gcMaxVerifyBytes); err != nil {
+			return stats, err
+		}
 	}
 
 	if len(zeroLive) > 0 {
@@ -398,7 +428,7 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		if _, deferred := s.pendingDeferredRecycles[seg.SegmentID]; deferred {
 			continue
 		}
-		if s.relocDestSegs[seg.SegmentID] > 0 {
+		if s.relocDestSegs[seg.SegmentID] > 0 || s.cutRewriteSegCountMetaLocked(seg.SegmentID) > 0 {
 			continue
 		}
 		m, ok := s.manifests[seg.SegmentID]
@@ -729,6 +759,228 @@ func (s *Store) finalizeDeferredRecycles(ctx context.Context, allowFlush bool) (
 	return stats, nil
 }
 
+// proveDeadSegments returns the segments in segIDs that no live or
+// recovery-needed item references. A manifest LiveCount can drift too low, and
+// without this row verification GC would unlink a segment still needed by a
+// live or deferred-delete pre-cut job.
+func (s *Store) proveDeadSegments(ctx context.Context, segIDs []uint64, maxBytes uint64) ([]uint64, error) {
+	slices.Sort(segIDs)
+	dead := make([]uint64, 0, len(segIDs))
+	var readBytes uint64
+	for _, segID := range segIDs {
+		info, ok := s.coldlog.SegmentInfo(segID)
+		// An earlier tick already proved an EligibleGC segment (a read pin kept it).
+		if !ok || (!info.EligibleGC && readBytes >= maxBytes) {
+			continue
+		}
+		if !info.EligibleGC {
+			readBytes += info.FileSize
+			if proven, err := s.proveSegmentFileDead(ctx, segID); err != nil {
+				return nil, err
+			} else if !proven {
+				continue
+			}
+		}
+		dead = append(dead, segID)
+	}
+	return dead, nil
+}
+
+// proveSegmentFileDead reads the records of a sealed segment for
+// proveSegmentDead. Any segment that cannot be read stays on disk.
+func (s *Store) proveSegmentFileDead(ctx context.Context, segID uint64) (bool, error) {
+	h, err := s.coldlog.BeginRelocate(segID)
+	if errors.Is(err, coldlog.ErrSegmentNotFound) ||
+		errors.Is(err, coldlog.ErrSegmentRelocating) ||
+		errors.Is(err, coldlog.ErrSegmentNotSealed) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer h.Abort()
+	dead, err := s.proveSegmentDead(h.Info(), func(visit func(exactKey) error) error {
+		return h.ForEachRecordContext(ctx, 0, func(_ coldlog.PayloadRef, _ uint64, meta, _ []byte) error {
+			qID, itemKey, enqSeq, err := DecodeRecordMeta(meta)
+			if err != nil {
+				return err
+			}
+			return visit(exactKey{queueID: qID, itemKey: itemKey, enqueueSeq: enqSeq})
+		})
+	})
+	if err == nil || ctx.Err() != nil || errors.Is(err, ErrClosed) || errors.Is(err, coldlog.ErrClosed) {
+		return dead, err
+	}
+	s.reportSegmentCount(segID, "the segment cannot be checked", err)
+	// A corrupt record halts the coldlog; if the coldlog is still healthy,
+	// keep this unreadable segment and allow other segments to be verified.
+	return false, s.coldlog.HaltedErr()
+}
+
+// proveSegmentDead reports whether none of the items that scan visits still
+// references the sealed segment (in pendingExact, flushingExact, Single-Cut
+// activeCut/inFlightCut rewrites, or Pebble 0x7B — including pre-cut rows whose
+// delete is still deferred in Single-Cut). If any reference remains, it repairs
+// the manifest count and refuses deletion. The caller must have already passed
+// a writeMu barrier after the segment was sealed.
+func (s *Store) proveSegmentDead(info coldlog.SegmentInfo, scan func(visit func(exactKey) error) error) (bool, error) {
+	segID := info.SegmentID
+	var before SegmentManifest
+	var known, busy bool
+	// A delete lowers the count before its row is gone, and an indexed batch
+	// ACK commits its Pebble deletes before updating the in-memory manifest.
+	// Serialize via applyIndex and bail out if an SST ingest or indexed ACK is
+	// mid-commit so we never observe mismatched memory/Pebble state.
+	if err := s.applyIndex(func(IndexWriter) error {
+		s.metaMu.Lock()
+		defer s.metaMu.Unlock()
+		if s.closed {
+			return ErrClosed
+		}
+		_, pendingAck := s.pendingIndexedAckDeltaMetaLocked(segID)
+		// flushingExact still contains canceled copies that are not counted.
+		if busy = s.ingestStartedMetaLocked() || pendingAck; busy {
+			return nil
+		}
+		if before, known = s.manifests[segID]; !known {
+			// A removal during the scan is visible only if a manifest exists.
+			s.manifests[segID] = SegmentManifest{
+				SegmentID:  segID,
+				StreamKind: info.StreamKind,
+			}
+		}
+		return nil
+	}); err != nil || busy {
+		return false, err
+	}
+
+	seenEK := make(map[exactKey]struct{})
+	refs := make(map[coldlog.PayloadRef]ColdItem)
+	if err := scan(func(ek exactKey) error {
+		if _, dup := seenEK[ek]; dup {
+			return nil
+		}
+		seenEK[ek] = struct{}{}
+		return s.collectSegmentReferences(ek, segID, refs)
+	}); err != nil {
+		if !known {
+			s.metaMu.Lock()
+			if cur, ok := s.manifests[segID]; ok && cur.LiveCount == 0 && cur.DeadCount == 0 {
+				delete(s.manifests, segID)
+			}
+			s.metaMu.Unlock()
+		}
+		return false, err
+	}
+
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return false, ErrClosed
+	}
+	cur, stillExists := s.manifests[segID]
+	_, pendingAck := s.pendingIndexedAckDeltaMetaLocked(segID)
+	if len(refs) == 0 {
+		if pendingAck {
+			s.metaMu.Unlock()
+			return false, nil
+		}
+		if !known && stillExists && cur.LiveCount == 0 {
+			delete(s.manifests, segID)
+		}
+		s.metaMu.Unlock()
+		return true, nil
+	}
+	// Each removal raises DeadCount (or registers an indexed ACK). Repairing
+	// with stale refs could leave LiveCount too high forever, so let the next
+	// tick re-verify.
+	if !stillExists || cur.DeadCount != before.DeadCount || pendingAck {
+		s.metaMu.Unlock()
+		return false, nil
+	}
+	// Rebuilding the manifest clears sweptCancelSeq and segment filters so any
+	// canceled rows are swept cleanly on subsequent ticks.
+	delete(s.manifests, segID)
+	delete(s.segGroupFilter, segID)
+	delete(s.segQueueFilter, segID)
+	wrong := false
+	for _, it := range refs {
+		s.recordManifestAddMetaLocked(info.StreamKind, it)
+		ek := exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq}
+		wrong = wrong || !s.isInFlightDeletedMetaLocked(ek)
+	}
+	m := s.manifests[segID]
+	if info.RecordCount >= uint64(m.LiveCount) {
+		m.DeadCount = uint32(info.RecordCount - uint64(m.LiveCount))
+	} else {
+		m.DeadCount = 0
+	}
+	s.manifests[segID] = m
+	s.metaMu.Unlock()
+	if wrong {
+		s.reportSegmentCount(segID, "the live count was too low", nil)
+	}
+	return false, nil
+}
+
+// collectSegmentReferences adds every live in-memory copy (pendingExact,
+// flushingExact, and Single-Cut activeCut/inFlightCut rewrites) and any Pebble
+// 0x7B row of ek that references segID into refs. In-memory copies are checked
+// before Pebble because SST ingest and CommitCheckpointCut remove in-memory
+// copies only after their 0x7B row commits; keying by PayloadRef counts
+// distinct offsets separately while deduplicating a copy transitioning into
+// Pebble with the same PayloadRef.
+func (s *Store) collectSegmentReferences(ek exactKey, segID uint64, refs map[coldlog.PayloadRef]ColdItem) error {
+	s.metaMu.Lock()
+	for _, it := range []*ColdItem{s.pendingExact[ek], s.flushingExact[ek]} {
+		if it != nil && it.Ref.SegmentID == segID {
+			refs[it.Ref] = *it
+		}
+	}
+	if s.singleCutEnabled {
+		if s.activeCut != nil {
+			if it := s.activeCut.rewrites[ek]; it != nil && it.Ref.SegmentID == segID {
+				refs[it.Ref] = *it
+			}
+		}
+		if s.inFlightCut != nil {
+			if it := s.inFlightCut.rewrites[ek]; it != nil && it.Ref.SegmentID == segID {
+				refs[it.Ref] = *it
+			}
+		}
+	}
+	s.metaMu.Unlock()
+
+	var kBuf [ExactItemKeyLen]byte
+	raw, ok, err := s.index.Get(EncodeExactItemKey(&kBuf, ek.queueID, ek.itemKey, ek.enqueueSeq))
+	if err != nil || !ok {
+		return err
+	}
+	ev, err := DecodeExactItemVal(raw)
+	if err != nil {
+		return err
+	}
+	if ev.Ref.SegmentID == segID {
+		refs[ev.Ref] = ColdItem{
+			QueueID:     ek.queueID,
+			AtMS:        ev.AtMS,
+			ItemKey:     ek.itemKey,
+			EnqueueSeq:  ek.enqueueSeq,
+			Attempt:     ev.Attempt,
+			Flags:       ev.Flags,
+			EncodedLen:  ev.EncodedLen,
+			GroupIDHash: ev.GroupIDHash,
+			Ref:         ev.Ref,
+		}
+	}
+	return nil
+}
+
+func (s *Store) reportSegmentCount(segID uint64, reason string, err error) {
+	s.statsGCCountMismatches.Add(1)
+	slog.Error("coldstore: gc found a wrong segment", "segment_id", segID, "reason", reason, "err", err)
+}
+
 type activeCancel struct {
 	id        uint64
 	cancelSeq uint64
@@ -871,7 +1123,8 @@ func (s *Store) pruneObsoleteGroupCancels(ctx context.Context) (int, error) {
 				break
 			}
 		}
-		hasLiveData := len(nonEmptySegs) > 0 || hasManifestData || s.bufferedSpillCount > 0 || len(s.pendingExact) > 0 || len(s.flushingExact) > 0
+		hasOverlayRewrites := s.singleCutEnabled && ((s.activeCut != nil && len(s.activeCut.rewrites) > 0) || (s.inFlightCut != nil && len(s.inFlightCut.rewrites) > 0))
+		hasLiveData := len(nonEmptySegs) > 0 || hasManifestData || s.bufferedSpillCount > 0 || len(s.pendingExact) > 0 || len(s.flushingExact) > 0 || hasOverlayRewrites
 		if !hasLiveData && hasExactInDB {
 			s.metaMu.Unlock()
 			return nil
@@ -882,9 +1135,22 @@ func (s *Store) pruneObsoleteGroupCancels(ctx context.Context) (int, error) {
 			clear(s.dbQueueCount)
 		}
 
+		enforceCutoff := s.cancelPruneCutoffEnabled.Load()
+		cutoffSeq := s.cancelPruneCutoffSeq.Load()
 		var toPrune []uint64
 		for gHash, cancelSeq := range s.groupCancels {
+			if enforceCutoff && cancelSeq > cutoffSeq {
+				continue
+			}
 			inMemCount := len(s.bufferedByGroup[gHash]) + len(s.pendingByGroup[gHash]) + len(s.flushingByGroup[gHash])
+			if s.singleCutEnabled {
+				if s.activeCut != nil {
+					inMemCount += len(s.activeCut.rewriteByGroup[gHash])
+				}
+				if s.inFlightCut != nil {
+					inMemCount += len(s.inFlightCut.rewriteByGroup[gHash])
+				}
+			}
 			if s.dbGroupCount[gHash] <= 0 && inMemCount == 0 {
 				toPrune = append(toPrune, gHash)
 				continue
@@ -950,6 +1216,14 @@ func (s *Store) groupMinSeqAboveMetaLocked(gHash, cancelSeq uint64, nonEmptySegs
 		!checkMem(s.pendingByGroup, s.pendingExact) ||
 		!checkMem(s.flushingByGroup, s.flushingExact) {
 		return false
+	}
+	if s.singleCutEnabled {
+		if s.activeCut != nil && !checkMem(s.activeCut.rewriteByGroup, s.activeCut.rewrites) {
+			return false
+		}
+		if s.inFlightCut != nil && !checkMem(s.inFlightCut.rewriteByGroup, s.inFlightCut.rewrites) {
+			return false
+		}
 	}
 	for _, segID := range nonEmptySegs {
 		if _, deferred := s.pendingDeferredRecycles[segID]; deferred {
@@ -1038,15 +1312,29 @@ func (s *Store) pruneObsoleteBulkCancels(ctx context.Context) (int, error) {
 				break
 			}
 		}
-		hasLiveData := len(nonEmptySegs) > 0 || hasManifestData || s.bufferedSpillCount > 0 || len(s.pendingExact) > 0 || len(s.flushingExact) > 0
+		hasOverlayRewrites := s.singleCutEnabled && ((s.activeCut != nil && len(s.activeCut.rewrites) > 0) || (s.inFlightCut != nil && len(s.inFlightCut.rewrites) > 0))
+		hasLiveData := len(nonEmptySegs) > 0 || hasManifestData || s.bufferedSpillCount > 0 || len(s.pendingExact) > 0 || len(s.flushingExact) > 0 || hasOverlayRewrites
 		if !hasLiveData && hasExactInDB {
 			s.metaMu.Unlock()
 			return nil
 		}
 
+		enforceCutoff := s.cancelPruneCutoffEnabled.Load()
+		cutoffSeq := s.cancelPruneCutoffSeq.Load()
 		var toPrune []uint64
 		for qID, cancelSeq := range s.bulkCancels {
+			if enforceCutoff && cancelSeq > cutoffSeq {
+				continue
+			}
 			inMemCount := s.bufferedCountByQueue[qID] + s.pendingCountByQueue[qID] + s.flushingCountByQueue[qID]
+			if s.singleCutEnabled {
+				if s.activeCut != nil {
+					inMemCount += s.activeCut.rewriteCountByQ[qID]
+				}
+				if s.inFlightCut != nil {
+					inMemCount += s.inFlightCut.rewriteCountByQ[qID]
+				}
+			}
 			if s.dbQueueCount[qID] <= 0 && inMemCount == 0 {
 				toPrune = append(toPrune, qID)
 				continue
@@ -1119,6 +1407,14 @@ func (s *Store) queueMinSeqAboveMetaLocked(qID, cancelSeq uint64, nonEmptySegs [
 		!checkQueue(s.pendingByQueue, s.pendingExact, s.pendingCountByQueue) ||
 		!checkQueue(s.flushingByQueue, s.flushingExact, s.flushingCountByQueue) {
 		return false
+	}
+	if s.singleCutEnabled {
+		if s.activeCut != nil && !checkQueue(s.activeCut.rewriteByQueue, s.activeCut.rewrites, s.activeCut.rewriteCountByQ) {
+			return false
+		}
+		if s.inFlightCut != nil && !checkQueue(s.inFlightCut.rewriteByQueue, s.inFlightCut.rewrites, s.inFlightCut.rewriteCountByQ) {
+			return false
+		}
 	}
 	for _, segID := range nonEmptySegs {
 		if _, deferred := s.pendingDeferredRecycles[segID]; deferred {

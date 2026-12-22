@@ -121,6 +121,8 @@ VARIABLES
     healthLatchActive,      \* TRUE while shard-local fatal health must stay latched until install finishes
     walHalted,              \* Shared-WAL halt latch (never cleared by one shard's install)
     walHaltLatched,         \* TRUE once shared-WAL halt occurred in this process incarnation
+    applyIncomplete,        \* TRUE while engine has latched ErrApplyIncomplete
+    a1Escalated,            \* TRUE while A1 shared-WAL escalation latched marker + forgot shard
     persistedFloor,         \* On-disk lsnP floor outside wipe/anomaly
     replayStartFloor,       \* On-disk lsnR floor outside wipe/anomaly
     recoveredFloorBad       \* TRUE iff recovery set lsnF /= (lsnR if lsnR>0 else lsnK+1)
@@ -137,8 +139,14 @@ vars == <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN, wal,
           installWALResetDone, installCoordResetDone, recoveredValid,
           recoveredCommit, recoveredLSN, recoveredMap, installedValid,
           recoveryMissingPrefix, installedLSNMismatch,
-          healthLatchActive, walHalted, walHaltLatched, persistedFloor,
+          healthLatchActive, walHalted, walHaltLatched, applyIncomplete, a1Escalated, persistedFloor,
           replayStartFloor, recoveredFloorBad>>
+
+\* Optional V2 extensions (default FALSE so all existing ShardInstall*.cfg
+\* and ShardInstall_Conformance.cfg remain 100% compatible without changes).
+EnableApplyIncompleteAndA1 == FALSE
+BugSnapshotDuringApplyIncomplete == FALSE
+BugUnfenceAfterA1Escalate == FALSE
 
 Keys == {1, 2}
 Vals == {1, 2}
@@ -212,6 +220,8 @@ Init ==
     /\ healthLatchActive = FALSE
     /\ walHalted = FALSE
     /\ walHaltLatched = FALSE
+    /\ applyIncomplete = FALSE
+    /\ a1Escalated = FALSE
     /\ persistedFloor = 0
     /\ replayStartFloor = 0
     /\ recoveredFloorBad = FALSE
@@ -272,7 +282,7 @@ EnvStageAndSync ==
                    recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 EnvAdvanceCommit ==
@@ -297,7 +307,7 @@ EnvAdvanceCommit ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 EnvPersistCommit ==
@@ -323,7 +333,7 @@ EnvPersistCommit ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, replayStartFloor, recoveredFloorBad>>
+                   walHaltLatched, applyIncomplete, a1Escalated, replayStartFloor, recoveredFloorBad>>
 
 EnvApplyComplete ==
     /\ phase = "running"
@@ -353,7 +363,7 @@ EnvApplyComplete ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 EnvApplyStartPartial ==
@@ -380,7 +390,7 @@ EnvApplyStartPartial ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 EnvApplyFinishPartial ==
@@ -411,7 +421,7 @@ EnvApplyFinishPartial ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 EnvFence ==
@@ -439,15 +449,18 @@ EnvFence ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 EnvUnfence ==
     /\ phase = "running"
     /\ fenced
-    /\ ~needsCatchup
-    /\ ~installMarker
-    /\ walRegistered
+    /\ \/ /\ ~needsCatchup
+          /\ ~installMarker
+          /\ walRegistered
+          /\ ~a1Escalated
+       \/ /\ BugUnfenceAfterA1Escalate
+          /\ a1Escalated
     /\ installPC = "idle"
     /\ releaseFloorPC = "idle"
     /\ fenced' = FALSE
@@ -466,7 +479,7 @@ EnvUnfence ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 \* environment actions: shard-local fatal health latch and node-wide
@@ -495,7 +508,7 @@ EnvLatchFatalHealth ==
                    installCoordResetDone, recoveredValid, recoveredCommit,
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
-                   walHalted, walHaltLatched,
+                   walHalted, walHaltLatched, applyIncomplete, a1Escalated,
                    persistedFloor, replayStartFloor, recoveredFloorBad>>
 
 EnvWALHalt ==
@@ -520,7 +533,76 @@ EnvWALHalt ==
                    installCoordResetDone, recoveredValid, recoveredCommit,
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
-                   healthLatchActive,
+                   healthLatchActive, applyIncomplete, a1Escalated,
+                   persistedFloor, replayStartFloor, recoveredFloorBad>>
+
+\* Partial/failed engine apply (ErrApplyIncomplete): blocks both
+\* ReclaimCheckpointComplete and SnapshotSendStart until crash recovery or a
+\* full snapshot install completes.
+EnvApplyIncomplete ==
+    /\ EnableApplyIncompleteAndA1
+    /\ phase = "running"
+    /\ installPC = "idle"
+    /\ snapSendPC = "idle"
+    /\ ~needsCatchup
+    /\ walRegistered
+    /\ ~applyIncomplete
+    /\ applyIncomplete' = TRUE
+    /\ stageGen' = NextStageGen
+    /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, lsnF, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, needsCatchup, installMarker,
+                   quarantineMarker, walRegistered, engineHasData, stagedCount,
+                   partialApplyLSN, resumePos, healthLatched, diskAnomaly,
+                   crashes, releaseFloorPC, reclaimPC, reclaimSnapGen,
+                   reclaimTargetK, snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, a1Escalated,
+                   persistedFloor, replayStartFloor, recoveredFloorBad>>
+
+\* A1 shared-WAL reclamation escalates a fenced follower asynchronously
+\* (racing ReclaimStart / InstallStart / EnvUnfence): writes durable install
+\* marker, latches needsCatchup, clears staged/partial apply state, calls
+\* ForgetShard (~walRegistered, lsnF = 0), and bumps stageGen so any in-flight
+\* reclaim aborts cleanly.
+A1EscalateFencedFollower ==
+    /\ EnableApplyIncompleteAndA1
+    /\ phase = "running"
+    /\ fenced
+    /\ ~a1Escalated
+    /\ installPC = "idle"
+    /\ releaseFloorPC = "idle"
+    /\ snapSendPC = "idle"
+    /\ walRegistered
+    /\ installMarker' = TRUE
+    /\ needsCatchup' = TRUE
+    /\ stagedCount' = 0
+    /\ partialApplyLSN' = 0
+    /\ resumePos' = 0
+    /\ walRegistered' = FALSE
+    /\ lsnF' = 0
+    /\ a1Escalated' = TRUE
+    /\ stageGen' = NextStageGen
+    /\ UNCHANGED <<reclaimStageGen, staleStageFloor>>
+    /\ UNCHANGED <<phase, lsnK, lsnP, lsnC, lsnD, lsnA, lsnR, walMinLSN,
+                   wal, engineMap, ckptMap,
+                   resetGen, resetAnchor, fenced, quarantineMarker,
+                   engineHasData, healthLatched, diskAnomaly, crashes,
+                   releaseFloorPC, reclaimPC, reclaimSnapGen, reclaimTargetK,
+                   snapSendPC, snapSendLSN, snapSendMap, livePin,
+                   installPC, installSnapLSN, installSrcWAL, installSnapMap,
+                   installCutValid, installLSNValid,
+                   installCutVerified, installLSNVerified, installWALResetDone,
+                   installCoordResetDone, recoveredValid, recoveredCommit,
+                   recoveredLSN, recoveredMap, installedValid,
+                   recoveryMissingPrefix, installedLSNMismatch,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete,
                    persistedFloor, replayStartFloor, recoveredFloorBad>>
 
 -----------------------------------------------------------------------------
@@ -557,7 +639,7 @@ ReleaseFloorWriteMarker ==
                    recoveredCommit, recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 ReleaseFloorLatchNeedsCatchup ==
@@ -582,7 +664,7 @@ ReleaseFloorLatchNeedsCatchup ==
                    recoveredCommit, recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 ReleaseFloorForgetShard ==
@@ -608,7 +690,7 @@ ReleaseFloorForgetShard ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 -----------------------------------------------------------------------------
@@ -643,6 +725,7 @@ ReclaimStart ==
     /\ walRegistered
     /\ ~healthLatched
     /\ ~walHalted
+    /\ ~applyIncomplete
     /\ reclaimPC' = "started"
     /\ reclaimSnapGen' = resetGen
     /\ reclaimStageGen' = stageGen
@@ -661,7 +744,7 @@ ReclaimStart ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 \* the checkpoint here copies the committed WAL prefix, not engine memory, so a
@@ -673,6 +756,7 @@ ReclaimCheckpointComplete ==
     /\ ReclaimInstallIdle
     /\ ~healthLatched
     /\ ~walHalted
+    /\ ~applyIncomplete
     /\ IF BugCheckpointPassesPartialApply /\ partialApplyLSN > 0 THEN
            /\ lsnK' = partialApplyLSN
            /\ ckptMap' = FoldRange(wal, ckptMap, lsnK + 1, partialApplyLSN)
@@ -703,7 +787,7 @@ ReclaimCheckpointComplete ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 \* CheckpointResult.Deferred is NOT an error and must never latch health.
@@ -730,7 +814,7 @@ ReclaimCheckpointDeferred ==
                    installCoordResetDone, recoveredValid, recoveredCommit,
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
-                   healthLatchActive, walHalted, walHaltLatched,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete, a1Escalated,
                    persistedFloor, replayStartFloor, recoveredFloorBad>>
 
 ReclaimPublishFloor ==
@@ -747,6 +831,7 @@ ReclaimPublishFloor ==
            /\ ReclaimInstallIdle
            /\ ~healthLatched
            /\ ~walHalted
+           /\ ~applyIncomplete
            /\ ~FencedAboveCommit
            /\ ReclaimGenCurrent
            /\ LET rawFloor == reclaimTargetK + 1
@@ -775,7 +860,7 @@ ReclaimPublishFloor ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, recoveredFloorBad>>
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, recoveredFloorBad>>
 
 \* clean abort of an in-flight reclaim when install, health, WAL halt,
 \* FencedAboveCommit, resetGen or stageGen changed.  a fence that starts during the pass changes
@@ -783,8 +868,9 @@ ReclaimPublishFloor ==
 ReclaimAbortStale ==
     /\ phase = "running"
     /\ reclaimPC \in {"started", "ckpt_done"}
-    /\ (needsCatchup \/ healthLatched \/ walHalted \/ installPC /= "idle" \/
-        FencedAboveCommit \/ resetGen /= reclaimSnapGen \/ stageGen /= reclaimStageGen)
+    /\ (needsCatchup \/ healthLatched \/ walHalted \/ applyIncomplete \/
+        installPC /= "idle" \/ FencedAboveCommit \/
+        resetGen /= reclaimSnapGen \/ stageGen /= reclaimStageGen)
     /\ reclaimPC' = "idle"
     /\ reclaimSnapGen' = 0
     /\ reclaimTargetK' = 0
@@ -804,7 +890,7 @@ ReclaimAbortStale ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 -----------------------------------------------------------------------------
@@ -818,6 +904,7 @@ SnapshotSendStart ==
     /\ snapSendPC = "idle"
     /\ releaseFloorPC = "idle"
     /\ walRegistered
+    /\ (~applyIncomplete \/ BugSnapshotDuringApplyIncomplete)
     /\ lsnK > 0
     /\ lsnK = lsnC
     /\ partialApplyLSN = 0
@@ -840,7 +927,7 @@ SnapshotSendStart ==
                    recoveredCommit, recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 SnapshotSendFinish ==
@@ -864,7 +951,7 @@ SnapshotSendFinish ==
                    recoveredCommit, recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 -----------------------------------------------------------------------------
@@ -924,7 +1011,7 @@ InstallStart ==
                    recoveredCommit, recoveredLSN, recoveredMap,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, recoveredFloorBad>>
+                   walHaltLatched, applyIncomplete, a1Escalated, recoveredFloorBad>>
 
 InstallCommitFiles ==
     /\ phase = "running"
@@ -957,7 +1044,7 @@ InstallCommitFiles ==
                    recoveredCommit, recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 InstallVerifyCutAndLSN ==
@@ -982,7 +1069,7 @@ InstallVerifyCutAndLSN ==
                    recoveredCommit, recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 InstallAbortBadCut ==
@@ -1010,7 +1097,7 @@ InstallAbortBadCut ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 InstallAbortBadLSN ==
@@ -1042,7 +1129,7 @@ InstallAbortBadLSN ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 InstallAppendWALReset ==
@@ -1084,7 +1171,7 @@ InstallAppendWALReset ==
                    recoveredCommit, recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, replayStartFloor, recoveredFloorBad,
+                   walHaltLatched, applyIncomplete, a1Escalated, replayStartFloor, recoveredFloorBad,
                    reclaimStageGen, staleStageFloor>>
 
 \* N13 step 3 (ResetCoord -> PersistCommittedLSN): reset coordinator checkpoint
@@ -1126,7 +1213,7 @@ InstallResetCoordinator ==
                    recoveredCommit, recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, recoveredFloorBad>>
+                   walHaltLatched, applyIncomplete, a1Escalated, recoveredFloorBad>>
 
 InstallRemoveMarker ==
     /\ phase = "running"
@@ -1148,7 +1235,7 @@ InstallRemoveMarker ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 \* RemoveInstallMarker unlinks install.inprogress on disk and then
@@ -1174,7 +1261,7 @@ InstallRemoveMarkerIndeterminate ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 \* ResetFromSnapshot rollback or AbortSnapshotInstall
@@ -1218,7 +1305,7 @@ InstallAbortRestoreMarkerAndWipe ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched,
+                   walHaltLatched, applyIncomplete, a1Escalated,
                    recoveredFloorBad>>
 
 \* WriteInstallMarker fails persistently after indeterminate
@@ -1243,6 +1330,7 @@ InstallAbortMarkerUnavailable ==
            /\ engineMap' = ckptMap
            /\ walRegistered' = TRUE
            /\ lsnF' = installSnapLSN + 1
+    /\ a1Escalated' = IF BugAbortWipesWithoutMarker THEN a1Escalated ELSE FALSE
     /\ installPC' = "idle"
     /\ installSnapLSN' = 0
     /\ installSrcWAL' = <<>>
@@ -1265,7 +1353,7 @@ InstallAbortMarkerUnavailable ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 InstallSetWatermarks ==
@@ -1292,7 +1380,7 @@ InstallSetWatermarks ==
                    installCoordResetDone, recoveredValid, recoveredCommit,
                    recoveredLSN, recoveredMap, recoveryMissingPrefix,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 \* N13 final step (RegisterWAL -> ClearHealthAtComplete): register shard with
@@ -1313,6 +1401,8 @@ InstallComplete ==
     /\ healthLatched' = FALSE
     /\ healthLatchActive' = IF installCutVerified /\ ~installMarker THEN FALSE ELSE healthLatchActive
     /\ walHalted' = IF BugInstallClearsWALHalt THEN FALSE ELSE walHalted
+    /\ applyIncomplete' = FALSE
+    /\ a1Escalated' = FALSE
     /\ installPC' = "idle"
     /\ installSnapLSN' = 0
     /\ installSrcWAL' = <<>>
@@ -1358,6 +1448,8 @@ DropVolatileOnCrash ==
     /\ healthLatchActive' = FALSE
     /\ walHalted' = FALSE
     /\ walHaltLatched' = FALSE
+    /\ applyIncomplete' = FALSE
+    /\ a1Escalated' = FALSE
     /\ releaseFloorPC' = "idle"
     /\ reclaimPC' = IF BugCrashKeepsGuardedWrite THEN reclaimPC ELSE "idle"
     /\ reclaimSnapGen' = IF BugCrashKeepsGuardedWrite THEN reclaimSnapGen ELSE 0
@@ -1586,7 +1678,7 @@ CompleteRecoveryReplay ==
                    installCutVerified, installLSNVerified, installWALResetDone,
                    installCoordResetDone, installedValid, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor>>
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor>>
 
 \* Recovery disjunct 1a: durable install marker present -> enterCatchupEmptyLocked
 \* (wipes local state, appends RecShardReset(0,0,0) zeroing D/R, latches needsCatchup).
@@ -1631,7 +1723,7 @@ RecoverInstallMarker ==
                    installCoordResetDone, recoveredValid, recoveredCommit,
                    recoveredLSN, installedValid, recoveryMissingPrefix,
                    installedLSNMismatch,
-                   healthLatchActive, walHalted, walHaltLatched,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete, a1Escalated,
                    recoveredFloorBad>>
 
 \* Recovery disjunct 1b: durable quarantine marker present (crash during quarantine_move)
@@ -1677,7 +1769,7 @@ RecoverQuarantineMarker ==
                    installCoordResetDone, recoveredValid, recoveredCommit,
                    recoveredLSN, installedValid, recoveryMissingPrefix,
                    installedLSNMismatch,
-                   healthLatchActive, walHalted, walHaltLatched,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete, a1Escalated,
                    recoveredFloorBad>>
 
 \* Recovery disjunct 2: K > D (with D > 0) -> quarantine (marker before move!).
@@ -1704,7 +1796,7 @@ RecoverQuarantineKAheadOfD ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 \* Recovery disjunct 3: D = 0 and engine has data -> quarantine (marker first!).
@@ -1731,7 +1823,7 @@ RecoverQuarantineWALEmptyWithData ==
                    recoveredLSN, recoveredMap, installedValid,
                    recoveryMissingPrefix, installedLSNMismatch,
                    healthLatchActive, walHalted,
-                   walHaltLatched, persistedFloor, replayStartFloor,
+                   walHaltLatched, applyIncomplete, a1Escalated, persistedFloor, replayStartFloor,
                    recoveredFloorBad>>
 
 QuarantineMoveFilesAndFinish ==
@@ -1774,7 +1866,7 @@ QuarantineMoveFilesAndFinish ==
                    installCoordResetDone, recoveredValid, recoveredCommit,
                    recoveredLSN, installedValid, recoveryMissingPrefix,
                    installedLSNMismatch,
-                   healthLatchActive, walHalted, walHaltLatched,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete, a1Escalated,
                    recoveredFloorBad>>
 
 FinishMissingPrefixResetEmpty ==
@@ -1815,7 +1907,7 @@ FinishMissingPrefixResetEmpty ==
                    installCoordResetDone, recoveredValid, recoveredCommit,
                    recoveredLSN, installedValid, recoveryMissingPrefix,
                    installedLSNMismatch,
-                   healthLatchActive, walHalted, walHaltLatched,
+                   healthLatchActive, walHalted, walHaltLatched, applyIncomplete, a1Escalated,
                    recoveredFloorBad>>
 
 \* Recovery disjunct 4a: missing prefix due to R > K + 1.
@@ -1903,6 +1995,8 @@ Next ==
     \/ EnvUnfence
     \/ EnvLatchFatalHealth
     \/ EnvWALHalt
+    \/ EnvApplyIncomplete
+    \/ A1EscalateFencedFollower
     \/ ReleaseFloorWriteMarker
     \/ ReleaseFloorLatchNeedsCatchup
     \/ ReleaseFloorForgetShard
@@ -2091,5 +2185,22 @@ CrashClearsGuardedWrites ==
         /\ livePin = 0
         /\ releaseFloorPC = "idle"
         /\ installPC = "idle"
+
+\* ErrApplyIncomplete blocks both ReclaimCheckpointComplete and SnapshotSendStart
+\* until crash recovery or a full snapshot install completes. If ApplyIncomplete
+\* arrives while a reclaim pass already finished checkpointing (reclaimPC="ckpt_done"),
+\* stageGen advances so ReclaimPublishFloor cannot publish and ReclaimAbortStale runs.
+ApplyIncompleteBlocksCheckpointAndSnapshot ==
+    /\ applyIncomplete => snapSendPC = "idle"
+    /\ (applyIncomplete /\ reclaimPC = "ckpt_done") => (stageGen /= reclaimStageGen)
+
+\* A1 escalation of a fenced follower keeps the shard fenced with needsCatchup
+\* (and durable install marker + unregistered WAL when install is idle) until
+\* a full snapshot install completes.
+A1EscalateBlocksUnfence ==
+    a1Escalated =>
+        /\ fenced
+        /\ needsCatchup
+        /\ (installPC = "idle" => (installMarker /\ ~walRegistered))
 
 =============================================================================

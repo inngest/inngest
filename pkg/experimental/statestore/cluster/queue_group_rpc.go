@@ -20,6 +20,7 @@ import (
 
 const (
 	queueGroupClaimTransientDeferMS     = 10
+	queueGroupClaimMissingSegDeferMS    = 1000
 	queueGroupClaimBusyBackoff          = 5 * time.Millisecond
 	queueGroupClaimMaxPruneSpins        = 16
 	promoteDueColdBatchLimit            = 256
@@ -409,52 +410,13 @@ func (p *queueGroupPartition) clearClaimReplay() {
 	if cr != nil {
 		cr.Clear()
 	}
-	p.claimReplayMu.Lock()
-	clear(p.claimReplayEpoch)
-	p.claimReplayMu.Unlock()
 }
 
-func (p *queueGroupPartition) recordClaimReplayEpoch(
-	key queueengine.ClaimWorkNonceKey,
-	epoch partition.OwnershipEpoch,
-	gen uint64,
-) {
-	if p == nil {
-		return
-	}
-	p.claimReplayMu.Lock()
-	if p.claimReplayEpoch == nil {
-		p.claimReplayEpoch = make(map[queueengine.ClaimWorkNonceKey]claimReplayEpochEntry)
-	}
-	p.claimReplayEpoch[key] = claimReplayEpochEntry{epoch: epoch, gen: gen}
-	p.claimReplayMu.Unlock()
-}
-
-func (p *queueGroupPartition) deleteClaimReplayEpochIfMatch(
-	key queueengine.ClaimWorkNonceKey,
-	epoch partition.OwnershipEpoch,
-	gen uint64,
-) {
-	if p == nil {
-		return
-	}
-	p.claimReplayMu.Lock()
-	if cur, ok := p.claimReplayEpoch[key]; ok && cur.epoch == epoch && cur.gen == gen {
-		delete(p.claimReplayEpoch, key)
-	}
-	p.claimReplayMu.Unlock()
-}
-
-func (p *queueGroupPartition) lookupClaimReplayEpoch(
-	key queueengine.ClaimWorkNonceKey,
-) (claimReplayEpochEntry, bool) {
-	if p == nil {
-		return claimReplayEpochEntry{}, false
-	}
-	p.claimReplayMu.RLock()
-	ent, ok := p.claimReplayEpoch[key]
-	p.claimReplayMu.RUnlock()
-	return ent, ok
+// claimReplayMatchesEpoch reports whether the leases in a cached claim belong
+// to epoch.  a claim from an older epoch must not be returned, because its
+// leases are fenced and the worker cannot confirm them.
+func claimReplayMatchesEpoch(cached stqueue.ClaimWorkResp, epoch partition.OwnershipEpoch) bool {
+	return len(cached.Items) > 0 && cached.Items[0].LogicalToken.OwnershipEpoch == epoch
 }
 
 func (g *QueueGroup) notePointerPartition(ptr stqueue.PointerKey, partID partition.PartitionID) {
@@ -637,13 +599,10 @@ func (g *QueueGroup) lookupClaimReplayAcrossActivePartitions(
 		if cr == nil {
 			continue
 		}
+		// a clear changes gen, so a response read before the clear is refused.
+		gen := cr.Gen()
 		cached, hit := cr.Lookup(key, nowMS)
-		if !hit {
-			continue
-		}
-		curGen := cr.Gen()
-		ent, hasEnt := part.lookupClaimReplayEpoch(key)
-		if !hasEnt || ent.epoch != ep || ent.gen != curGen {
+		if !hit || cr.Gen() != gen || !claimReplayMatchesEpoch(cached, ep) {
 			continue
 		}
 		if part.CheckReadStillValid(tok) != nil || g.rt.Fenced() || g.rt.Wiping() || g.Role() != queuev2.RolePrimary {
@@ -2197,11 +2156,11 @@ func (g *QueueGroup) claimWorkLoop(
 			targetPartReplay = initTargetPart.ensureClaimReplay()
 			for {
 				partWakeCh := initTargetPart.wakeCh()
+				// a clear changes gen, so a response read before the clear is refused.
+				gen := targetPartReplay.Gen()
 				cached, hit, waitCh, owned := targetPartReplay.BeginOrLookup(nonceKey, clk.NowMS())
 				if hit {
-					curGen := targetPartReplay.Gen()
-					ent, hasEnt := initTargetPart.lookupClaimReplayEpoch(nonceKey)
-					if hasEnt && ent.epoch == reqEpoch && ent.gen == curGen &&
+					if targetPartReplay.Gen() == gen && claimReplayMatchesEpoch(cached, reqEpoch) &&
 						initTargetPart.CheckReadStillValid(initTargetTok) == nil &&
 						!g.rt.Fenced() && !g.rt.Wiping() && g.Role() == queuev2.RolePrimary {
 						if verifyBeforeRecord != nil {
@@ -2514,6 +2473,21 @@ func (g *QueueGroup) claimWorkLoop(
 							continue
 						}
 						emptySpinBreak = true
+					} else if errors.Is(cerr, queuev2.ErrColdSegmentMissing) {
+						// no due job of this pointer has its payload on this replica.
+						// an error here would also fail claims for healthy pointers.
+						if !directPick {
+							if snapVer > 0 {
+								g.readyHub.DeferTransientIfVersion(ptr, nowMS+queueGroupClaimMissingSegDeferMS, snapVer)
+							} else {
+								g.readyHub.DeferTransient(ptr, nowMS+queueGroupClaimMissingSegDeferMS)
+							}
+							stalePruneSpins++
+							if stalePruneSpins < queueGroupClaimMaxPruneSpins {
+								continue
+							}
+						}
+						emptySpinBreak = true
 					} else {
 						return 0, stqueue.ClaimWorkResp{}, g.observeColdErr(cerr)
 					}
@@ -2551,10 +2525,7 @@ func (g *QueueGroup) claimWorkLoop(
 					g.reconcileHubAfterClaim(ptr, prio, snapVer, req, batchResp, claimNow)
 					if hasNonce && winReplay != nil {
 						expAt := claimWorkMinLeaseExpiry(outItems, req, claimNow)
-						winPart.recordClaimReplayEpoch(nonceKey, winEpoch, replayGen)
-						if !winReplay.RecordIfGen(replayGen, nonceKey, out, expAt, claimNow) {
-							winPart.deleteClaimReplayEpochIfMatch(nonceKey, winEpoch, replayGen)
-						}
+						winReplay.RecordIfGen(replayGen, nonceKey, out, expAt, claimNow)
 					}
 					g.maybeTriggerRotateProbe(ctx, claimNow, req.LookaheadMS)
 					return winPartID, out, nil
@@ -3684,6 +3655,9 @@ func (g *QueueGroup) RequeueLogicalWire(
 	}
 	defer part.endWrite()
 
+	if req.NewPointer != nil {
+		return stqueue.ScopePath{}, fmt.Errorf("cluster: queue v2 requeue does not support NewPointer: %w", stqueue.ErrInvalidArg)
+	}
 	tok, scope, _, _, err := g.resolveAndValidateWireLeaseToken(ctx, part, partID, reqEpoch, req.ItemIDHash, rawTok, logicalTok)
 	if err != nil {
 		return scope, err
@@ -3692,7 +3666,6 @@ func (g *QueueGroup) RequeueLogicalWire(
 		ItemKey:        req.ItemIDHash,
 		Token:          tok,
 		NewAtMS:        req.NewAtMS,
-		NewPointer:     req.NewPointer,
 		Attempt:        req.Attempt,
 		Flags:          req.Flags,
 		ReplacePayload: req.ReplacePayload,

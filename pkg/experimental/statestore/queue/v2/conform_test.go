@@ -1429,6 +1429,27 @@ func (h *coldlogConformHarness) commitMoveDurable() {
 	src := h.nodes[h.moveSrc]
 	dst := h.nodes["MoveDst"]
 
+	// Hand off Partition descriptor/inProg checkpoint from source to MoveDst
+	// and copy StoreMeta (0x7C|0x04) + AppliedCutSeq (0x7C|0x08) just like a
+	// real partition move snapshot transfer, so MoveDst's Open() preserves
+	// imported Pebble rows until RestoreFromCheckpoint completes.
+	ckpt, err := src.part.Checkpoint(h.ctx)
+	if err != nil {
+		h.t.Fatalf("src.part.Checkpoint during CommitMoveDurable: %v", err)
+	}
+	if err := dst.idxWrap.Apply(func(w coldstore.IndexWriter) error {
+		var smK [coldstore.StoreMetaKeyLen]byte
+		var smV [coldstore.StoreMetaValLen]byte
+		if err := w.Set(coldstore.EncodeStoreMetaKey(&smK), coldstore.EncodeStoreMetaVal(&smV, src.cstore.StoreMeta())); err != nil {
+			return err
+		}
+		var cutK [coldstore.AppliedCutSeqKeyLen]byte
+		var cutV [coldstore.AppliedCutSeqValLen]byte
+		return w.Set(coldstore.EncodeAppliedCutSeqKey(&cutK), coldstore.EncodeAppliedCutMetaVal(&cutV, src.cstore.AppliedCutSeq(), src.cstore.AppliedCutGen()))
+	}, 0); err != nil {
+		h.t.Fatalf("copy StoreMeta/AppliedCutSeq to MoveDst: %v", err)
+	}
+
 	// Reopen MoveDst's coldstore + Partition so imported Pebble manifests and
 	// bloom filter load identically to a real partition move cutover.
 	_ = dst.part.Close()
@@ -1439,6 +1460,7 @@ func (h *coldlogConformHarness) commitMoveDurable() {
 		Clock:               h.clk,
 		DirectColdLeadMS:    60_000,
 		DisableAutoSSTFlush: true,
+		SingleCut:           true,
 	})
 	if err != nil {
 		h.t.Fatalf("MoveDst coldstore reopen during CommitMoveDurable: %v", err)
@@ -1458,13 +1480,6 @@ func (h *coldlogConformHarness) commitMoveDurable() {
 		h.t.Fatalf("MoveDst Partition reopen during CommitMoveDurable: %v", err)
 	}
 	dst.part = rePart
-
-	// Hand off Partition descriptor/inProg checkpoint from source to MoveDst so
-	// MoveDst claims and serves payloads directly from its imported coldlog!
-	ckpt, err := src.part.Checkpoint(h.ctx)
-	if err != nil {
-		h.t.Fatalf("src.part.Checkpoint during CommitMoveDurable: %v", err)
-	}
 	if err := dst.part.RestoreFromCheckpoint(h.ctx, ckpt.Data); err != nil {
 		h.t.Fatalf("dst.part.RestoreFromCheckpoint during CommitMoveDurable: %v", err)
 	}
@@ -1522,6 +1537,11 @@ func (h *coldlogConformHarness) recycleSegment(nodeName string, tlaSeg int) {
 		} else {
 			if !info.Sealed {
 				h.clk.Advance(time.Minute)
+			}
+			if n.part.PendingCutSize() > 0 {
+				if _, err := n.part.Checkpoint(h.ctx); err != nil {
+					h.t.Fatalf("Checkpoint before RunMaintenanceGC(%s, %d): %v", nodeName, physSeg, err)
+				}
 			}
 			if _, err := n.cstore.FlushPendingSST(h.ctx); err != nil {
 				h.t.Fatalf("FlushPendingSST before RunMaintenanceGC(%s, %d): %v", nodeName, physSeg, err)
@@ -2660,17 +2680,19 @@ func (h *directColdConformHarness) applyNextWAL() {
 			if !slices.Contains(h.sstLive, rec.item) {
 				h.pendingDelta = addUniqueInt(h.pendingDelta, rec.item)
 			}
-		} else {
-			if _, ok, _ := h.cstore.LookupExactItem(h.ctx, h.qid, h.keys[rec.item], h.enqSeq[rec.item]); ok {
-				h.t.Fatalf("deleted item %d resurrected during replay", rec.item)
-			}
 		}
+		// Under Single-Cut, uncheckpointed deletes are replayed via WAL order
+		// (Enqueue followed by Delete) rather than durable 0x7C|0x05 tombstones;
+		// zero-resurrection is verified immediately once Delete replays below.
 	} else {
 		h.pendingDelta = removeInt(h.pendingDelta, rec.item)
 		h.sstLive = removeInt(h.sstLive, rec.item)
 		h.deletedItems = addUniqueInt(h.deletedItems, rec.item)
 		if h.sstBuildActive {
 			h.deletedSinceBuild = addUniqueInt(h.deletedSinceBuild, rec.item)
+		}
+		if _, ok, _ := h.cstore.LookupExactItem(h.ctx, h.qid, h.keys[rec.item], h.enqSeq[rec.item]); ok {
+			h.t.Fatalf("deleted item %d resurrected after Delete replay", rec.item)
 		}
 		// Verify Delete pins real WALReclaimFloor BEFORE FlushIndex runs!
 		h.assertWALFloorPinnedAtMost(lsn)
@@ -2686,8 +2708,8 @@ func (h *directColdConformHarness) applyNextWAL() {
 // crash recovery or WAL reclamation.
 func (h *directColdConformHarness) flushDurableDeletes() {
 	h.t.Helper()
-	if err := h.cstore.FlushIndex(h.ctx); err != nil {
-		h.t.Fatalf("FlushIndex: %v", err)
+	if err := h.cstore.FlushAndSync(h.ctx); err != nil {
+		h.t.Fatalf("FlushAndSync: %v", err)
 	}
 }
 
