@@ -88,11 +88,6 @@ it('shows setup instructions without a Deploy app button in the empty state', ()
       envSlug="production"
     />,
   );
-  expect(
-    screen.getByRole('heading', { name: 'Monthly free compute allowance' }),
-  ).toBeTruthy();
-  expect(screen.getByText('100 vCPU-hours')).toBeTruthy();
-  expect(screen.queryByText(/remaining this month|% left/)).toBeNull();
   for (const name of [
     'Private by default',
     'Automatic setup',
@@ -110,6 +105,76 @@ it('shows setup instructions without a Deploy app button in the empty state', ()
   expect(screen.queryByText('Verify account')).toBeNull();
   expect(screen.getByText('npx inngest-cli@latest deploy')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Deploy app' })).toBeNull();
+});
+
+it.each([
+  {
+    name: 'no usage',
+    used: 0,
+    cutOff: false,
+    want: '100 of 100 vCPU-hours left',
+  },
+  // Rounded down: 62.58 left shows as 62.5, never as more than is left.
+  {
+    name: 'some usage',
+    used: 37.42,
+    cutOff: false,
+    want: '62.5 of 100 vCPU-hours left',
+  },
+  // Memory can run out first, so cutOff wins over the vCPU-hours left.
+  { name: 'cut off', used: 40, cutOff: true, want: 'Used up' },
+  {
+    name: 'usage unreadable',
+    used: null,
+    cutOff: false,
+    want: '100 vCPU-hours',
+  },
+])('shows the account’s compute allowance: $name', ({ used, cutOff, want }) => {
+  query.mockReturnValue([
+    {
+      data: {
+        account: {
+          id: 'acct',
+          computeAllowance: {
+            cutOff,
+            vcpuHoursUsed: used,
+            vcpuHoursLimit: 100,
+            resetsAt: '2027-01-01T00:00:00Z',
+          },
+        },
+      },
+    },
+  ]);
+  render(
+    <ComputeOverview
+      tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+      envSlug="production"
+    />,
+  );
+  expect(
+    screen.getByRole('heading', { name: 'Monthly free compute allowance' }),
+  ).toBeTruthy();
+  expect(screen.getByText(want)).toBeTruthy();
+  expect(!!screen.queryByText('Upgrade for more compute')).toBe(cutOff);
+  expect(!!screen.queryByText(/usage couldn’t be loaded/)).toBe(used === null);
+});
+
+it.each([
+  {
+    name: 'no allowance applies',
+    result: { data: { account: { id: 'acct', computeAllowance: null } } },
+  },
+  { name: 'the query fails', result: { error: new Error('down') } },
+])('hides the compute allowance when $name', ({ result }) => {
+  query.mockReturnValue([result]);
+  render(
+    <ComputeOverview
+      tracking={{ accountID: 'acct', status: 'VERIFIED' }}
+      envSlug="production"
+    />,
+  );
+  expect(screen.getByRole('heading', { name: 'Get started' })).toBeTruthy();
+  expect(screen.queryByText('Monthly free compute allowance')).toBeNull();
 });
 
 it('shows how to deploy to an environment other than Production', () => {

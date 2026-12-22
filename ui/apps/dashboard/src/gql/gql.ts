@@ -50,6 +50,7 @@ type Documents = {
     "\n  query GetBillableRuns($month: Int!, $year: Int!) {\n    usage: runCountTimeSeries(timeOptions: { month: $month, year: $year }) {\n      data {\n        time\n        value\n      }\n    }\n  }\n": typeof types.GetBillableRunsDocument,
     "\n  query GetBillableExecutions($month: Int!, $year: Int!) {\n    usage: executionTimeSeries(timeOptions: { month: $month, year: $year }) {\n      data {\n        time\n        value\n      }\n    }\n  }\n": typeof types.GetBillableExecutionsDocument,
     "\n  query GetBillingInfo {\n    account {\n      entitlements: ents {\n        executions {\n          limit\n        }\n        stepCount {\n          limit\n        }\n        runCount {\n          limit\n        }\n      }\n      plan {\n        slug\n      }\n    }\n  }\n": typeof types.GetBillingInfoDocument,
+    "\n  query ComputeAllowance {\n    account {\n      id\n      computeAllowance {\n        cutOff\n        vcpuHoursUsed\n        vcpuHoursLimit\n        resetsAt\n      }\n    }\n  }\n": typeof types.ComputeAllowanceDocument,
     "query ComputeVerification { account { id name computeVerification { status canVerify checks { kind passed display } } ents { sandboxes { enabled } } } }": typeof types.ComputeVerificationDocument,
     "mutation CheckVerificationEmail { checkComputeVerificationEmail { error cardClientSecret verification { status canVerify checks { kind passed display } } } }": typeof types.CheckVerificationEmailDocument,
     "mutation SendVerificationCode($phoneNumber: String!) { sendComputeVerificationCode(phoneNumber: $phoneNumber) { error cardClientSecret verification { status canVerify checks { kind passed display } } } }": typeof types.SendVerificationCodeDocument,
@@ -242,6 +243,7 @@ const documents: Documents = {
     "\n  query GetBillableRuns($month: Int!, $year: Int!) {\n    usage: runCountTimeSeries(timeOptions: { month: $month, year: $year }) {\n      data {\n        time\n        value\n      }\n    }\n  }\n": types.GetBillableRunsDocument,
     "\n  query GetBillableExecutions($month: Int!, $year: Int!) {\n    usage: executionTimeSeries(timeOptions: { month: $month, year: $year }) {\n      data {\n        time\n        value\n      }\n    }\n  }\n": types.GetBillableExecutionsDocument,
     "\n  query GetBillingInfo {\n    account {\n      entitlements: ents {\n        executions {\n          limit\n        }\n        stepCount {\n          limit\n        }\n        runCount {\n          limit\n        }\n      }\n      plan {\n        slug\n      }\n    }\n  }\n": types.GetBillingInfoDocument,
+    "\n  query ComputeAllowance {\n    account {\n      id\n      computeAllowance {\n        cutOff\n        vcpuHoursUsed\n        vcpuHoursLimit\n        resetsAt\n      }\n    }\n  }\n": types.ComputeAllowanceDocument,
     "query ComputeVerification { account { id name computeVerification { status canVerify checks { kind passed display } } ents { sandboxes { enabled } } } }": types.ComputeVerificationDocument,
     "mutation CheckVerificationEmail { checkComputeVerificationEmail { error cardClientSecret verification { status canVerify checks { kind passed display } } } }": types.CheckVerificationEmailDocument,
     "mutation SendVerificationCode($phoneNumber: String!) { sendComputeVerificationCode(phoneNumber: $phoneNumber) { error cardClientSecret verification { status canVerify checks { kind passed display } } } }": types.SendVerificationCodeDocument,
@@ -556,6 +558,10 @@ export function graphql(source: "\n  query GetBillableExecutions($month: Int!, $
  * The graphql function is used to parse GraphQL queries into a document that can be used by GraphQL clients.
  */
 export function graphql(source: "\n  query GetBillingInfo {\n    account {\n      entitlements: ents {\n        executions {\n          limit\n        }\n        stepCount {\n          limit\n        }\n        runCount {\n          limit\n        }\n      }\n      plan {\n        slug\n      }\n    }\n  }\n"): (typeof documents)["\n  query GetBillingInfo {\n    account {\n      entitlements: ents {\n        executions {\n          limit\n        }\n        stepCount {\n          limit\n        }\n        runCount {\n          limit\n        }\n      }\n      plan {\n        slug\n      }\n    }\n  }\n"];
+/**
+ * The graphql function is used to parse GraphQL queries into a document that can be used by GraphQL clients.
+ */
+export function graphql(source: "\n  query ComputeAllowance {\n    account {\n      id\n      computeAllowance {\n        cutOff\n        vcpuHoursUsed\n        vcpuHoursLimit\n        resetsAt\n      }\n    }\n  }\n"): (typeof documents)["\n  query ComputeAllowance {\n    account {\n      id\n      computeAllowance {\n        cutOff\n        vcpuHoursUsed\n        vcpuHoursLimit\n        resetsAt\n      }\n    }\n  }\n"];
 /**
  * The graphql function is used to parse GraphQL queries into a document that can be used by GraphQL clients.
  */

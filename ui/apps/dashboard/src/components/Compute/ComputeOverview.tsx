@@ -1,5 +1,8 @@
 import { useRef } from 'react';
 import { useAuth } from '@clerk/tanstack-react-start';
+import { useQuery } from 'urql';
+import { graphql } from '@/gql';
+import { pathCreator } from '@/utils/urls';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { useApps, type FlattenedApp } from '@/components/Apps/useApps';
 import { ComputeAgentPrompt } from './ComputeAgentPrompt';
@@ -42,17 +45,86 @@ const benefits = [
   },
 ];
 
-// An empty environment doesn't tell us how much the account has used.
+const ComputeAllowanceDocument = graphql(`
+  query ComputeAllowance {
+    account {
+      id
+      computeAllowance {
+        cutOff
+        vcpuHoursUsed
+        vcpuHoursLimit
+        resetsAt
+      }
+    }
+  }
+`);
+
+// The account's usage, not the environment's: an empty environment can belong
+// to an account that used compute elsewhere. Renders nothing while loading, on
+// error, and when no allowance applies, such as on a paid plan. The bar shows
+// vCPU-hours only, but memory has its own limit, so a cut-off account can
+// have vCPU-hours left; cutOff decides.
 function MonthlyComputeAllowance() {
+  const [{ data }] = useQuery({ query: ComputeAllowanceDocument });
+  const allowance = data?.account.computeAllowance;
+  if (!allowance) return null;
+  const { cutOff, vcpuHoursUsed: used, vcpuHoursLimit: limit } = allowance;
+  const resets = new Date(allowance.resetsAt).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  // Rounded down, so any usage shows as less than the full allowance.
+  const left = cutOff
+    ? 0
+    : used === null
+      ? null
+      : Math.floor(Math.max(0, limit - used) * 10) / 10;
   return (
     <div className="border-subtle bg-canvasBase flex flex-col gap-3 rounded-[10px] border p-5 shadow-md">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-base">Monthly free compute allowance</h2>
-        <span className="text-sm font-medium">100 vCPU-hours</span>
+        <span className="text-sm font-medium">
+          {cutOff
+            ? 'Used up'
+            : left === null
+              ? `${limit} vCPU-hours`
+              : `${left.toLocaleString()} of ${limit} vCPU-hours left`}
+        </span>
       </div>
-      <div aria-hidden="true" className="bg-primary-intense h-2 rounded-full" />
+      {left !== null && (
+        <div
+          aria-hidden="true"
+          className="bg-canvasMuted h-2 overflow-hidden rounded-full"
+        >
+          <div
+            className="bg-primary-intense h-full rounded-full"
+            style={{ width: `${(left / limit) * 100}%` }}
+          />
+        </div>
+      )}
       <p className="text-muted text-sm leading-[21px]">
-        Included every month on the Free plan. Card verification is free.
+        {cutOff ? (
+          <>
+            Hosted apps, sandboxes and builds can’t run until the allowance
+            resets on {resets}.{' '}
+            <Link
+              className="inline-block"
+              href={pathCreator.billing({
+                tab: 'plans',
+                ref: 'compute-allowance',
+              })}
+              target="_self"
+            >
+              Upgrade for more compute
+            </Link>
+          </>
+        ) : left === null ? (
+          'Included every month on the Free plan. This month’s usage couldn’t be loaded.'
+        ) : (
+          `Included every month on the Free plan. Resets ${resets}.`
+        )}
       </p>
     </div>
   );

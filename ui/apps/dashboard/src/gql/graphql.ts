@@ -124,6 +124,12 @@ export type Account = {
   billingEmail: Scalars['String']['output'];
   /** Burst concurrency for the current period. Null when burst is off for the account. */
   burstConcurrency: Maybe<AccountBurstConcurrency>;
+  /**
+   * The free plan's monthly compute allowance, shared by hosted apps, sandboxes
+   * and builds. Null when no allowance applies: a paid plan, or a free account
+   * staff gave its own compute limits. The used fields read ClickHouse.
+   */
+  computeAllowance: Maybe<AccountComputeAllowance>;
   /** Compute early access verification, which new free and self-serve accounts pass before they use hosted compute or sandboxes. */
   computeVerification: Maybe<ComputeVerification>;
   /** Recent account concurrency limit hits. */
@@ -148,7 +154,6 @@ export type Account = {
    */
   marketplaceBillingURL: Maybe<Scalars['String']['output']>;
   name: Maybe<Scalars['NullString']['output']>;
-  paymentIntents: Array<PaymentIntent>;
   paymentMethods: Maybe<Array<PaymentMethod>>;
   /**
    * Collections / payment status for the account. Null when the account is in
@@ -157,6 +162,8 @@ export type Account = {
    */
   paymentStatus: Maybe<AccountPaymentStatus>;
   plan: Maybe<BillingPlan>;
+  /** Platform add-ons of a usage-based plan, in the billing Overview's order. Empty on other plans. */
+  platformAddons: Array<PlatformAddon>;
   quickSearch: QuickSearchResults;
   search: SearchResults;
   securityEmail: Maybe<Scalars['String']['output']>;
@@ -224,6 +231,25 @@ export type AccountBurstConcurrency = {
   periodStart: Scalars['Time']['output'];
   /** Usage for the current period. Scans the whole period in ClickHouse; select only where needed. */
   usage: BurstConcurrencyUsage;
+};
+
+export type AccountComputeAllowance = {
+  __typename?: 'AccountComputeAllowance';
+  /**
+   * Whether the account used the allowance and is cut off: hosted apps,
+   * sandboxes and builds are refused until resetsAt. A job checks usage every 5
+   * minutes, so the used fields can pass the limits a few minutes before this
+   * turns true.
+   */
+  cutOff: Scalars['Boolean']['output'];
+  memoryGiBHoursLimit: Scalars['Int']['output'];
+  /** Memory GiB-hours used this month, where a GiB is 1024 MiB. Null when usage couldn't be read; cutOff is still right. */
+  memoryGiBHoursUsed: Maybe<Scalars['Float']['output']>;
+  /** When the month's usage resets and a cut-off account can use compute again: the 1st of next month at 00:00 UTC. */
+  resetsAt: Scalars['Time']['output'];
+  vcpuHoursLimit: Scalars['Int']['output'];
+  /** vCPU-hours used this month. Null when usage couldn't be read; cutOff is still right. */
+  vcpuHoursUsed: Maybe<Scalars['Float']['output']>;
 };
 
 export type AccountConcurrencyStatus = {
@@ -613,6 +639,14 @@ export type CancellationEdge = {
 export type CancellationRunCountInput = {
   queuedAtMax: Scalars['Time']['input'];
   queuedAtMin?: InputMaybe<Scalars['Time']['input']>;
+};
+
+export type ChangePlatformAddonInput = {
+  /** The quantity the caller last read. The change is refused if it has changed since. */
+  fromQuantity: Scalars['Int']['input'];
+  kind: PlatformAddonKind;
+  /** Units to hold. 0 removes the add-on. */
+  toQuantity: Scalars['Int']['input'];
 };
 
 export type CodedError = {
@@ -1615,6 +1649,11 @@ export type Mutation = {
   cdcTestCredentials: CdcSetupResponse;
   cdcTestLogicalReplication: CdcSetupResponse;
   cdcTestSetup: CdcSetupResponse;
+  /**
+   * Sets a platform add-on's quantity on a usage-based plan's subscription.
+   * Stripe prorates the change onto the next invoice. Billing admins only.
+   */
+  changePlatformAddon: PlatformAddon;
   /** Records the card check once the page finished 3D Secure for addComputeVerificationCard's SetupIntent. */
   checkComputeVerificationCard: ComputeVerificationResult;
   checkComputeVerificationCode: ComputeVerificationResult;
@@ -1749,6 +1788,11 @@ export type MutationCdcTestLogicalReplicationArgs = {
 export type MutationCdcTestSetupArgs = {
   envID: Scalars['UUID']['input'];
   input: CdcConnectionInput;
+};
+
+
+export type MutationChangePlatformAddonArgs = {
+  input: ChangePlatformAddonInput;
 };
 
 
@@ -2155,15 +2199,6 @@ export enum PaymentCollectionStage {
   Suspended = 'SUSPENDED'
 }
 
-export type PaymentIntent = {
-  __typename?: 'PaymentIntent';
-  amountLabel: Scalars['String']['output'];
-  createdAt: Scalars['Time']['output'];
-  description: Scalars['String']['output'];
-  invoiceURL: Maybe<Scalars['String']['output']>;
-  status: Scalars['String']['output'];
-};
-
 export type PaymentMethod = {
   __typename?: 'PaymentMethod';
   brand: Scalars['String']['output'];
@@ -2212,6 +2247,44 @@ export type PlanEntitlements = {
   stepCount: EntitlementWithOverage;
   tracingCustomSpans: EntitlementInt;
   userCount: EntitlementNullableInt;
+};
+
+export type PlatformAddon = {
+  __typename?: 'PlatformAddon';
+  /** Amount bought: purchase.quantity × purchase.increment. 0 when the add-on can't be bought. */
+  additional: Scalars['Int']['output'];
+  /** Amount the plan includes: a count, days for TRACE_RETENTION, or bytes for MAX_EVENT_SIZE. */
+  included: Scalars['Int']['output'];
+  kind: PlatformAddonKind;
+  /** The account's effective limit. Usually included + additional; account overrides can change it. */
+  limit: Scalars['Int']['output'];
+  /** Null when the plan doesn't sell this add-on. */
+  purchase: Maybe<PlatformAddonPurchase>;
+  /** Current use, for USERS only. */
+  usage: Maybe<Scalars['Int']['output']>;
+};
+
+/** What the next subscription invoice would charge if the period ended now. Amounts are in cents. */
+export enum PlatformAddonKind {
+  Concurrency = 'CONCURRENCY',
+  ConnectWorkers = 'CONNECT_WORKERS',
+  MaxEventSize = 'MAX_EVENT_SIZE',
+  TraceRetention = 'TRACE_RETENTION',
+  Users = 'USERS'
+}
+
+export type PlatformAddonPurchase = {
+  __typename?: 'PlatformAddonPurchase';
+  /** Amount one unit adds, the stepper's increment. */
+  increment: Scalars['Int']['output'];
+  /** Most units the account can hold. */
+  maxQuantity: Scalars['Int']['output'];
+  /** quantity × unitAmountCents. */
+  monthlyAmountCents: Scalars['Int']['output'];
+  /** Units bought, from account_addons. */
+  quantity: Scalars['Int']['output'];
+  /** Monthly price of one unit at the plan's current price, in cents. */
+  unitAmountCents: Scalars['Int']['output'];
 };
 
 export type Price = {
@@ -2596,6 +2669,7 @@ export type RunTraceSpan = {
   stepInfo: Maybe<StepInfo>;
   stepOp: Maybe<StepOp>;
   stepType: Scalars['String']['output'];
+  ticks: Array<SpanTick>;
   traceID: Scalars['String']['output'];
   userlandSpan: Maybe<UserlandSpan>;
   workspace: Workspace;
@@ -2968,6 +3042,14 @@ export type SpanMetadata = {
   values: Scalars['SpanMetadataValues']['output'];
 };
 
+export type SpanTick = {
+  __typename?: 'SpanTick';
+  at: Scalars['Time']['output'];
+  id: Scalars['String']['output'];
+  readAt: Maybe<Scalars['Time']['output']>;
+  sources: Array<Scalars['String']['output']>;
+};
+
 export type StartWorkflowInput = {
   workflowID: Scalars['ID']['input'];
   workflowVersion?: InputMaybe<Scalars['Int']['input']>;
@@ -2991,9 +3073,11 @@ export type StepInfo = InvokeStepInfo | SleepStepInfo | WaitForEventStepInfo;
 
 export enum StepOp {
   AiGateway = 'AI_GATEWAY',
+  InboxRead = 'INBOX_READ',
   Invoke = 'INVOKE',
   Run = 'RUN',
   Sleep = 'SLEEP',
+  Subscribe = 'SUBSCRIBE',
   WaitForEvent = 'WAIT_FOR_EVENT'
 }
 
@@ -3052,7 +3136,6 @@ export type TimeSeriesPoint = {
   value: Maybe<Scalars['Float']['output']>;
 };
 
-/** What the next subscription invoice would charge if the period ended now. Amounts are in cents. */
 export type UpcomingInvoice = {
   __typename?: 'UpcomingInvoice';
   /** What will be charged, after credits, discounts, tax, and the customer's balance. */
@@ -3845,6 +3928,11 @@ export type GetBillingInfoQueryVariables = Exact<{ [key: string]: never; }>;
 
 
 export type GetBillingInfoQuery = { __typename?: 'Query', account: { __typename?: 'Account', entitlements: { __typename?: 'AccountEntitlements', executions: { __typename?: 'EntitlementWithOverage', limit: number | null }, stepCount: { __typename?: 'EntitlementWithOverage', limit: number | null }, runCount: { __typename?: 'EntitlementWithOverage', limit: number | null } }, plan: { __typename?: 'BillingPlan', slug: string } | null } };
+
+export type ComputeAllowanceQueryVariables = Exact<{ [key: string]: never; }>;
+
+
+export type ComputeAllowanceQuery = { __typename?: 'Query', account: { __typename?: 'Account', id: string, computeAllowance: { __typename?: 'AccountComputeAllowance', cutOff: boolean, vcpuHoursUsed: number | null, vcpuHoursLimit: number, resetsAt: string } | null } };
 
 export type ComputeVerificationQueryVariables = Exact<{ [key: string]: never; }>;
 
@@ -5101,6 +5189,7 @@ export const GetBillableStepsDocument = {"kind":"Document","definitions":[{"kind
 export const GetBillableRunsDocument = {"kind":"Document","definitions":[{"kind":"OperationDefinition","operation":"query","name":{"kind":"Name","value":"GetBillableRuns"},"variableDefinitions":[{"kind":"VariableDefinition","variable":{"kind":"Variable","name":{"kind":"Name","value":"month"}},"type":{"kind":"NonNullType","type":{"kind":"NamedType","name":{"kind":"Name","value":"Int"}}}},{"kind":"VariableDefinition","variable":{"kind":"Variable","name":{"kind":"Name","value":"year"}},"type":{"kind":"NonNullType","type":{"kind":"NamedType","name":{"kind":"Name","value":"Int"}}}}],"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","alias":{"kind":"Name","value":"usage"},"name":{"kind":"Name","value":"runCountTimeSeries"},"arguments":[{"kind":"Argument","name":{"kind":"Name","value":"timeOptions"},"value":{"kind":"ObjectValue","fields":[{"kind":"ObjectField","name":{"kind":"Name","value":"month"},"value":{"kind":"Variable","name":{"kind":"Name","value":"month"}}},{"kind":"ObjectField","name":{"kind":"Name","value":"year"},"value":{"kind":"Variable","name":{"kind":"Name","value":"year"}}}]}}],"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"data"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"time"}},{"kind":"Field","name":{"kind":"Name","value":"value"}}]}}]}}]}}]} as unknown as DocumentNode<GetBillableRunsQuery, GetBillableRunsQueryVariables>;
 export const GetBillableExecutionsDocument = {"kind":"Document","definitions":[{"kind":"OperationDefinition","operation":"query","name":{"kind":"Name","value":"GetBillableExecutions"},"variableDefinitions":[{"kind":"VariableDefinition","variable":{"kind":"Variable","name":{"kind":"Name","value":"month"}},"type":{"kind":"NonNullType","type":{"kind":"NamedType","name":{"kind":"Name","value":"Int"}}}},{"kind":"VariableDefinition","variable":{"kind":"Variable","name":{"kind":"Name","value":"year"}},"type":{"kind":"NonNullType","type":{"kind":"NamedType","name":{"kind":"Name","value":"Int"}}}}],"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","alias":{"kind":"Name","value":"usage"},"name":{"kind":"Name","value":"executionTimeSeries"},"arguments":[{"kind":"Argument","name":{"kind":"Name","value":"timeOptions"},"value":{"kind":"ObjectValue","fields":[{"kind":"ObjectField","name":{"kind":"Name","value":"month"},"value":{"kind":"Variable","name":{"kind":"Name","value":"month"}}},{"kind":"ObjectField","name":{"kind":"Name","value":"year"},"value":{"kind":"Variable","name":{"kind":"Name","value":"year"}}}]}}],"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"data"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"time"}},{"kind":"Field","name":{"kind":"Name","value":"value"}}]}}]}}]}}]} as unknown as DocumentNode<GetBillableExecutionsQuery, GetBillableExecutionsQueryVariables>;
 export const GetBillingInfoDocument = {"kind":"Document","definitions":[{"kind":"OperationDefinition","operation":"query","name":{"kind":"Name","value":"GetBillingInfo"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"account"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","alias":{"kind":"Name","value":"entitlements"},"name":{"kind":"Name","value":"ents"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"executions"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"limit"}}]}},{"kind":"Field","name":{"kind":"Name","value":"stepCount"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"limit"}}]}},{"kind":"Field","name":{"kind":"Name","value":"runCount"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"limit"}}]}}]}},{"kind":"Field","name":{"kind":"Name","value":"plan"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"slug"}}]}}]}}]}}]} as unknown as DocumentNode<GetBillingInfoQuery, GetBillingInfoQueryVariables>;
+export const ComputeAllowanceDocument = {"kind":"Document","definitions":[{"kind":"OperationDefinition","operation":"query","name":{"kind":"Name","value":"ComputeAllowance"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"account"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"id"}},{"kind":"Field","name":{"kind":"Name","value":"computeAllowance"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"cutOff"}},{"kind":"Field","name":{"kind":"Name","value":"vcpuHoursUsed"}},{"kind":"Field","name":{"kind":"Name","value":"vcpuHoursLimit"}},{"kind":"Field","name":{"kind":"Name","value":"resetsAt"}}]}}]}}]}}]} as unknown as DocumentNode<ComputeAllowanceQuery, ComputeAllowanceQueryVariables>;
 export const ComputeVerificationDocument = {"kind":"Document","definitions":[{"kind":"OperationDefinition","operation":"query","name":{"kind":"Name","value":"ComputeVerification"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"account"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"id"}},{"kind":"Field","name":{"kind":"Name","value":"name"}},{"kind":"Field","name":{"kind":"Name","value":"computeVerification"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"status"}},{"kind":"Field","name":{"kind":"Name","value":"canVerify"}},{"kind":"Field","name":{"kind":"Name","value":"checks"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"kind"}},{"kind":"Field","name":{"kind":"Name","value":"passed"}},{"kind":"Field","name":{"kind":"Name","value":"display"}}]}}]}},{"kind":"Field","name":{"kind":"Name","value":"ents"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"sandboxes"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"enabled"}}]}}]}}]}}]}}]} as unknown as DocumentNode<ComputeVerificationQuery, ComputeVerificationQueryVariables>;
 export const CheckVerificationEmailDocument = {"kind":"Document","definitions":[{"kind":"OperationDefinition","operation":"mutation","name":{"kind":"Name","value":"CheckVerificationEmail"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"checkComputeVerificationEmail"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"error"}},{"kind":"Field","name":{"kind":"Name","value":"cardClientSecret"}},{"kind":"Field","name":{"kind":"Name","value":"verification"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"status"}},{"kind":"Field","name":{"kind":"Name","value":"canVerify"}},{"kind":"Field","name":{"kind":"Name","value":"checks"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"kind"}},{"kind":"Field","name":{"kind":"Name","value":"passed"}},{"kind":"Field","name":{"kind":"Name","value":"display"}}]}}]}}]}}]}}]} as unknown as DocumentNode<CheckVerificationEmailMutation, CheckVerificationEmailMutationVariables>;
 export const SendVerificationCodeDocument = {"kind":"Document","definitions":[{"kind":"OperationDefinition","operation":"mutation","name":{"kind":"Name","value":"SendVerificationCode"},"variableDefinitions":[{"kind":"VariableDefinition","variable":{"kind":"Variable","name":{"kind":"Name","value":"phoneNumber"}},"type":{"kind":"NonNullType","type":{"kind":"NamedType","name":{"kind":"Name","value":"String"}}}}],"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"sendComputeVerificationCode"},"arguments":[{"kind":"Argument","name":{"kind":"Name","value":"phoneNumber"},"value":{"kind":"Variable","name":{"kind":"Name","value":"phoneNumber"}}}],"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"error"}},{"kind":"Field","name":{"kind":"Name","value":"cardClientSecret"}},{"kind":"Field","name":{"kind":"Name","value":"verification"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"status"}},{"kind":"Field","name":{"kind":"Name","value":"canVerify"}},{"kind":"Field","name":{"kind":"Name","value":"checks"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"kind"}},{"kind":"Field","name":{"kind":"Name","value":"passed"}},{"kind":"Field","name":{"kind":"Name","value":"display"}}]}}]}}]}}]}}]} as unknown as DocumentNode<SendVerificationCodeMutation, SendVerificationCodeMutationVariables>;
