@@ -5447,6 +5447,14 @@ func sampleKVInstall(
 	w := coord.WAL()
 	_, dur, _, _ := sh.WALState()
 	kLSN, ckptMap := readKVDurableCheckpoint(t, h)
+	if sh.rt.KeptData() != nil && sh.rt.CheckpointLSN() == 0 {
+		// A1 KeepData preserves the pre-reset durable snapshot file on disk
+		// for operator recovery while resetting the live shard to empty
+		// (matching ShardInstall.tla KeepFinishAndReleaseSharedWAL:
+		// lsnK'=0, ckptMap'=EmptyMap, engineHasData'=FALSE).
+		kLSN = 0
+		ckptMap = emptyKVMap()
+	}
 	engMap := readKVEngineMap(t, sh)
 	walOps, walMin := readKVWALOps(t, w, sh.ShardID(), retainedWAL)
 	f, reg := coord.EffectiveSafeLSN(sh.ShardID())
@@ -6633,8 +6641,18 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 			c.DeferEngineApply = true
 		})
 		require.NoError(t, sh.ReclaimWAL())
-		require.GreaterOrEqual(t, traceRec.count("KV.QuarantineStep1"), 1)
-		require.GreaterOrEqual(t, traceRec.count("KV.QuarantineStep2"), 1)
+		if h.metaFS != nil {
+			// A1 KeepData preserves local data in-place (KeepLocal -> KV.BeginInstall)
+			// instead of running destructive QuarantineLocal when MetaFS is configured.
+			require.NotNil(t, sh.rt.KeptData())
+			require.GreaterOrEqual(t, traceRec.count("KV.BeginInstall"), 1)
+			require.Equal(t, 0, traceRec.count("KV.QuarantineStep1"))
+			keptK, _ := readKVDurableCheckpoint(t, h)
+			require.Equal(t, uint64(shardInstallLimit), keptK, "A1 KeepData must preserve on-disk checkpoint K=6 until install")
+		} else {
+			require.GreaterOrEqual(t, traceRec.count("KV.QuarantineStep1"), 1)
+			require.GreaterOrEqual(t, traceRec.count("KV.QuarantineStep2"), 1)
+		}
 
 		// OpenKVGroup quarantines and finishes in one call.
 		bundled := shardBundledSteps{len(obs) + 1: {"RecoverQuarantineKAheadOfD"}}
@@ -6702,6 +6720,11 @@ func recordShardInstallKVAnomaliesXFail(t *testing.T, kind kvBackendKind, seed u
 			c.DeferEngineApply = true
 		})
 		require.NoError(t, sh.ReclaimWAL())
+		if h.metaFS != nil {
+			require.NotNil(t, sh.rt.KeptData())
+			keptK, _ := readKVDurableCheckpoint(t, h)
+			require.Equal(t, uint64(1), keptK, "A1 KeepData must preserve on-disk checkpoint K=1 until install")
+		}
 		bundled := shardBundledSteps{len(obs) + 1: {"RecoverQuarantineWALEmptyWithData"}}
 		sQ2 := sampleKVInstall(t, sh, coord, h, nil, 1, "idle")
 		require.True(t, sQ2.installMarker)
@@ -7888,6 +7911,24 @@ var (
 		"InstallAbortRestoreMarkerAndWipe": {Scope: "runtime", Reason: "marker restoration before abort wipe covered across all 6 engine/backend combos in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
 		"InstallAbortMarkerUnavailable":    {Scope: "runtime", Reason: "fail-closed abort preserving snapshot + WAL registration when marker rewrite fails covered in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
 		"EnvApplyIncomplete":               {Scope: "queue", Reason: "ErrApplyIncomplete is QueueV2 (QueueGroup) coldlog spill failure; covered in TestShardEverystateConform/ShardInstall/QueueV2"},
+		"KeepCopyPrivateWAL":               {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg) and shard/runtime_keep_test.go"},
+		"KeepCopyPrivateWALFail":           {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"KeepWriteKeptMeta":                {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg) and cluster/keep_data_engines_test.go"},
+		"KeepWriteKeptMetaFail":            {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"KeepFinishAndReleaseSharedWAL":    {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg) and shard/runtime_keep_test.go"},
+		"KeepRemoveQuarantineMarker":       {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) quarantine-marker cleanup covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"KeepRemoveQuarantineMarkerFail":   {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"RecoverWriteMarkerForKeep":        {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) recovery marker rewrite covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallWriteMarker":               {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg)"},
+		"InstallWriteWipeStarted":          {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg)"},
+		"InstallWriteWipeStartedFail":      {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallRemoveKept":                {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg)"},
+		"InstallRemoveKeptFail":            {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallEndWipe":                   {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg)"},
+		"InstallEndWipeFail":               {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallAbortRestoreMarker":        {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) abort path covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallAbortWriteWipeStarted":     {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) abort path covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallAbortBeginWipeFail":        {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
 	}
 
 	shardInstallQueueExpectedGaps = map[string]shardActionGap{
@@ -7902,6 +7943,24 @@ var (
 		"InstallAbortRestoreMarkerAndWipe": {Scope: "runtime", Reason: "marker restoration before abort wipe covered across all 6 engine/backend combos in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
 		"InstallAbortMarkerUnavailable":    {Scope: "runtime", Reason: "fail-closed abort preserving snapshot + WAL registration when marker rewrite fails covered in cluster/install_marker_abort_test.go and shard/runtime_install_test.go"},
 		"EnvApplyIncomplete":               {Scope: "queue", Reason: "ErrApplyIncomplete is QueueV2 (QueueGroup) coldlog spill failure; legacy QueueShard never latches ErrApplyIncomplete; covered in TestShardEverystateConform/ShardInstall/QueueV2"},
+		"KeepCopyPrivateWAL":               {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg) and shard/runtime_keep_test.go"},
+		"KeepCopyPrivateWALFail":           {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"KeepWriteKeptMeta":                {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg) and cluster/keep_data_engines_test.go"},
+		"KeepWriteKeptMetaFail":            {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"KeepFinishAndReleaseSharedWAL":    {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg) and shard/runtime_keep_test.go"},
+		"KeepRemoveQuarantineMarker":       {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) quarantine-marker cleanup covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"KeepRemoveQuarantineMarkerFail":   {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"RecoverWriteMarkerForKeep":        {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) recovery marker rewrite covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallWriteMarker":               {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg)"},
+		"InstallWriteWipeStarted":          {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg)"},
+		"InstallWriteWipeStartedFail":      {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallRemoveKept":                {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg)"},
+		"InstallRemoveKeptFail":            {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallEndWipe":                   {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) covered directly in shard/runtime_trace_conform_test.go (ShardInstall_KeepData_Conformance.cfg)"},
+		"InstallEndWipeFail":               {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallAbortRestoreMarker":        {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) abort path covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallAbortWriteWipeStarted":     {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) abort path covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
+		"InstallAbortBeginWipeFail":        {Scope: "runtime", Reason: "KeepData (A1, EnableKeepData=TRUE) non-crash error transition covered in shard/spec/ShardInstall_KeepData.cfg and shard/runtime_keep_test.go"},
 	}
 )
 
@@ -8428,7 +8487,8 @@ func recordShardCommitIdemPrimaryTrace(t *testing.T, mode idemBackendMode, seed 
 			hidden = []string{"FlushForBarrier"}
 		case "ReleaseFloorForgetShard":
 			action = "EnvReleaseWALFloor"
-		case "ReleaseFloorWriteMarker", "ReleaseFloorLatchNeedsCatchup":
+		case "ReleaseFloorWriteMarker", "ReleaseFloorLatchNeedsCatchup",
+			"KeepCopyPrivateWAL", "KeepWriteKeptMeta":
 			continue
 		default:
 			t.Fatalf("unexpected TraceSink action in Idem ShardCommit trace: %q", action)
@@ -8730,7 +8790,9 @@ func recordShardInstallIdemTrace(t *testing.T, mode idemBackendMode, seed uint64
 		}
 		var hidden []string
 		switch action {
-		case "PrimaryFinishStage", "PrimaryAckWrite":
+		case "PrimaryFinishStage", "PrimaryAckWrite",
+			"KeepCopyPrivateWAL", "KeepWriteKeptMeta",
+			"InstallWriteMarker", "InstallWriteWipeStarted", "InstallRemoveKept", "InstallEndWipe":
 			continue
 		case "PrimaryLocalFsync":
 			action = "EnvStageAndSync"
@@ -9149,7 +9211,8 @@ func recordShardCommitRunFollowerTrace(t *testing.T, seed uint64) ([]shardTraceO
 			hidden = []string{"StartTruncate"}
 		case "ReleaseFloorForgetShard":
 			action = "EnvReleaseWALFloor"
-		case "ReleaseFloorWriteMarker", "ReleaseFloorLatchNeedsCatchup":
+		case "ReleaseFloorWriteMarker", "ReleaseFloorLatchNeedsCatchup",
+			"KeepCopyPrivateWAL", "KeepWriteKeptMeta":
 			continue
 		default:
 			t.Fatalf("unexpected TraceSink action in Run follower ShardCommit trace: %q", action)
@@ -9213,7 +9276,8 @@ func recordShardCommitRunPrimaryLifecycleTrace(t *testing.T, seed uint64) ([]sha
 			hidden = []string{"FlushForBarrier"}
 		case "ReleaseFloorForgetShard":
 			action = "EnvReleaseWALFloor"
-		case "ReleaseFloorWriteMarker", "ReleaseFloorLatchNeedsCatchup":
+		case "ReleaseFloorWriteMarker", "ReleaseFloorLatchNeedsCatchup",
+			"KeepCopyPrivateWAL", "KeepWriteKeptMeta":
 			continue
 		default:
 			t.Fatalf("unexpected TraceSink action in Run primary ShardCommit trace: %q", action)
@@ -9553,6 +9617,9 @@ func recordShardInstallRunTrace(t *testing.T, seed uint64) ([]shardTraceObs, sha
 		}
 		var hidden []string
 		switch action {
+		case "KeepCopyPrivateWAL", "KeepWriteKeptMeta",
+			"InstallWriteMarker", "InstallWriteWipeStarted", "InstallRemoveKept", "InstallEndWipe":
+			continue
 		case "FollowerAppendReplicated":
 			action = "EnvStageAndSync"
 		case "FollowerAdvanceCommit":

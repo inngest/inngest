@@ -4336,9 +4336,9 @@ func (n *Node) openShardForMount(sr ShardRow, preReservedRunBytes int64, disarmP
 				engine.WithOnWALCheckpointAdvance(n.onRunCheckpointAdvance),
 			)
 		}
+		var runKeepFS sys.FileStore
 		if coldFS != nil {
 			opts = append(opts, engine.WithColdStore(coldFS, cold.WithSyncIO(true)))
-			var runKeepFS sys.FileStore
 			if n.cfg.DataDir != "" {
 				runKeepDir := filepath.Join(n.cfg.DataDir, fmt.Sprintf("run-%d.keep", sr.ShardID))
 				if runKeepFS, err = sys.NewOSFileStore(runKeepDir); err != nil {
@@ -7436,8 +7436,10 @@ func (n *Node) executeForceElect(ctx context.Context, shardID uint32, candidateN
 		reports := n.coord.LatestReports()
 		cand := reports[candidateNodeID].Report.Shards[shardID]
 		if cand.KeptData {
-			return fmt.Errorf("%w: replica %s of shard %d keeps local data with an install marker and cannot be elected primary directly (see RB-13)",
-				ErrInvalidCommand, candidateNodeID, shardID)
+			if !allowDataLoss || hasOtherNonRemovedReplica(tbl, shard, candidateNodeID) {
+				return fmt.Errorf("%w: replica %s of shard %d keeps local data with an install marker and cannot be elected primary directly while other replicas remain (see RB-13)",
+					ErrInvalidCommand, candidateNodeID, shardID)
+			}
 		}
 		if cand.DurableLSN == 0 {
 			// Other replicas install from the new primary, so electing an empty

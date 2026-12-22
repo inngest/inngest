@@ -4220,14 +4220,91 @@ func TestNodeQueueV2_ClaimBatchRetriesOnPendingCancelRetrySelection(t *testing.T
 	require.Empty(t, rawResp.Items, "raw v2 ClaimBatch(32) must drop all 32 pending-canceled head items")
 	require.True(t, rawResp.RetrySelection, "raw v2 ClaimBatch(32) must signal RetrySelection=true")
 
-	// Start MsgQueueClaimBatch while CancelGroup is still staged, then release
-	// the cancel shortly after so the bounded RetrySelection loop reaches the
-	// live item on a single RPC instead of returning empty/ErrNotFound.
-	go func() {
-		time.Sleep(5 * time.Millisecond)
-		close(cancelRelease)
-	}()
+	// Subcase (a): When CancelGroup stays in-flight (uncommitted) longer than
+	// the bounded server retry window, MsgQueueClaimBatch must return promptly
+	// with Items=nil and RetrySelection=true (never falsely RetrySelection=false),
+	// and once CancelGroup completes, the very next QueueClaimBatch returns liveID.
+	inFlightResp, err := tc.client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    32,
+		LookaheadMS: 60_000,
+		LeaseTTLMS:  10_000,
+		Provisional: true,
+		ClientID:    "b11-rpc-inflight",
+	})
+	require.NoError(t, err)
+	require.Empty(t, inFlightResp.Items, "in-flight uncommitted cancel must not leak canceled head items")
+	require.True(t, inFlightResp.RetrySelection, "exhausted server retry cap must surface RetrySelection=true")
 
+	close(cancelRelease)
+	require.NoError(t, <-cancelDone)
+
+	afterCompleteResp, err := tc.client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    32,
+		LookaheadMS: 60_000,
+		LeaseTTLMS:  10_000,
+		Provisional: true,
+		ClientID:    "b11-rpc-after-complete",
+	})
+	require.NoError(t, err)
+	require.Len(t, afterCompleteResp.Items, 1, "QueueClaimBatch after CancelGroup completion must return liveID")
+	require.Equal(t, liveID, afterCompleteResp.Items[0].ItemID)
+
+	// Subcase (b): Enqueue a second batch of 64 canceled head items + live item,
+	// commit CancelGroup with background apply paused (committed-but-unapplied),
+	// and verify a SINGLE MsgQueueClaimBatch RPC flushes the pending cancel on
+	// retry attempt 0 and immediately returns the live item with zero timing race.
+	canceledGroup2 := makeQueueV2Scope16(0xB113, 3)
+	for i := range canceledCount {
+		_, err := tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+			Pointer: ptr,
+			ItemID:  fmt.Appendf(nil, "b11-canceled2-%03d", i),
+			GroupID: canceledGroup2,
+			AtMS:    nowMS + int64(i),
+			Payload: []byte("canceled-payload-2"),
+		})
+		require.NoError(t, err)
+	}
+	liveID2 := []byte("b11-live-after-64-second")
+	_, err = tc.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  liveID2,
+		GroupID: liveGroup,
+		AtMS:    nowMS + int64(canceledCount+20),
+		Payload: []byte("live-payload-2"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+
+	qg.SetReplicationHook(prevHook)
+	qg.Runtime().PauseAndDrainApply()
+	cancelDone2 := make(chan error, 1)
+	go func() {
+		cancelDone2 <- tc.client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{
+			GroupID:    canceledGroup2,
+			GroupScope: scope,
+		})
+	}()
+	require.Eventually(t, func() bool {
+		return qg.CommittedLSN() > qg.EngineAppliedLSN()
+	}, 5*time.Second, time.Millisecond, "CancelGroup must commit while apply is paused")
+
+	rawResp2, err := rawPart.qv2.ClaimBatch(ctx, queuev2.ClaimBatchReq{
+		Pointer:     ptr,
+		MaxItems:    32,
+		LookaheadMS: 60_000,
+		LeaseTTLMS:  10_000,
+		Provisional: true,
+		ClientID:    "b11-probe-2",
+	})
+	require.NoError(t, err)
+	require.Empty(t, rawResp2.Items, "raw v2 ClaimBatch(32) must drop all 32 pending-canceled head items in subcase b")
+	require.True(t, rawResp2.RetrySelection, "raw v2 ClaimBatch(32) must signal RetrySelection=true in subcase b")
+
+	// Resume apply right before ClaimBatch so flushPendingForClaimRetry can
+	// synchronously flush the committed-but-unapplied cancel on attempt 0.
+	qg.Runtime().ResumeApply()
 	claimResp, err := tc.client.QueueClaimBatch(ctx, stqueue.ClaimBatchReq{
 		Pointer:     ptr,
 		MaxItems:    32,
@@ -4237,9 +4314,9 @@ func TestNodeQueueV2_ClaimBatchRetriesOnPendingCancelRetrySelection(t *testing.T
 		ClientID:    "b11-rpc-worker",
 	})
 	require.NoError(t, err)
-	require.NoError(t, <-cancelDone)
-	require.Len(t, claimResp.Items, 1, "MsgQueueClaimBatch must retry past 64 canceled head items")
-	require.Equal(t, liveID, claimResp.Items[0].ItemID)
+	require.NoError(t, <-cancelDone2)
+	require.Len(t, claimResp.Items, 1, "single MsgQueueClaimBatch RPC must flush committed-but-unapplied cancel and return liveID2")
+	require.Equal(t, liveID2, claimResp.Items[0].ItemID)
 }
 
 // Verify errors import stays used if needed across subtests.

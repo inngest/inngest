@@ -230,8 +230,8 @@ func TestIdemStoreGoMutants(t *testing.T) {
 			Edits: []idemMutantEdit{
 				{
 					RelPath: "shard/runtime_stage.go",
-					Anchor:  "\tr.advanceWALLastLSN(sa.LSN)\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\tr.stageMu.RUnlock()\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}\n\tr.stageMu.RUnlock()",
-					Replace: "\tr.advanceWALLastLSN(sa.LSN)\n\tr.stageMu.RUnlock()\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}",
+					Anchor: "\tr.advanceWALLastLSN(sa.LSN)\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\tstageLocked = false\n\t\t\tr.stageMu.RUnlock()\n\t\t\tif !errors.Is(hookErr, ErrClosed) {\n\t\t\t\t// Record is already appended to the WAL; failing to register it\n\t\t\t\t// in engine staging leaves WAL ahead of staging and requires\n\t\t\t\t// fail-closed catchup.\n\t\t\t\tr.latchHealthErr(hookErr)\n\t\t\t\tr.unfenceMu.Lock()\n\t\t\t\tr.latchNeedsCatchupAndFenceLocked()\n\t\t\t\tr.unfenceMu.Unlock()\n\t\t\t\tr.broadcastCommitWaiters()\n\t\t\t\tr.broadcastApplyWaiters()\n\t\t\t}\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}\n\tstageLocked = false\n\tr.stageMu.RUnlock()",
+					Replace: "\tr.advanceWALLastLSN(sa.LSN)\n\tstageLocked = false\n\tr.stageMu.RUnlock()\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\tif !errors.Is(hookErr, ErrClosed) {\n\t\t\t\tr.latchHealthErr(hookErr)\n\t\t\t\tr.unfenceMu.Lock()\n\t\t\t\tr.latchNeedsCatchupAndFenceLocked()\n\t\t\t\tr.unfenceMu.Unlock()\n\t\t\t\tr.broadcastCommitWaiters()\n\t\t\t\tr.broadcastApplyWaiters()\n\t\t\t}\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}",
 				},
 				{
 					RelPath: "shard/list_staging.go",
@@ -246,8 +246,8 @@ func TestIdemStoreGoMutants(t *testing.T) {
 			Edits: []idemMutantEdit{
 				{
 					RelPath: "shard/runtime_stage.go",
-					Anchor:  "\tr.advanceWALLastLSN(sa.LSN)\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\tr.stageMu.RUnlock()\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}\n\tr.stageMu.RUnlock()",
-					Replace: "\tr.advanceWALLastLSN(sa.LSN)\n\tr.stageMu.RUnlock()\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}",
+					Anchor: "\tr.advanceWALLastLSN(sa.LSN)\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\tstageLocked = false\n\t\t\tr.stageMu.RUnlock()\n\t\t\tif !errors.Is(hookErr, ErrClosed) {\n\t\t\t\t// Record is already appended to the WAL; failing to register it\n\t\t\t\t// in engine staging leaves WAL ahead of staging and requires\n\t\t\t\t// fail-closed catchup.\n\t\t\t\tr.latchHealthErr(hookErr)\n\t\t\t\tr.unfenceMu.Lock()\n\t\t\t\tr.latchNeedsCatchupAndFenceLocked()\n\t\t\t\tr.unfenceMu.Unlock()\n\t\t\t\tr.broadcastCommitWaiters()\n\t\t\t\tr.broadcastApplyWaiters()\n\t\t\t}\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}\n\tstageLocked = false\n\tr.stageMu.RUnlock()",
+					Replace: "\tr.advanceWALLastLSN(sa.LSN)\n\tstageLocked = false\n\tr.stageMu.RUnlock()\n\tif onStaged != nil {\n\t\tsim.BuggifyYield(\"shard.stage.before_hook\")\n\t\tif hookErr := onStaged(id); hookErr != nil {\n\t\t\tif !errors.Is(hookErr, ErrClosed) {\n\t\t\t\tr.latchHealthErr(hookErr)\n\t\t\t\tr.unfenceMu.Lock()\n\t\t\t\tr.latchNeedsCatchupAndFenceLocked()\n\t\t\t\tr.unfenceMu.Unlock()\n\t\t\t\tr.broadcastCommitWaiters()\n\t\t\t\tr.broadcastApplyWaiters()\n\t\t\t}\n\t\t\treturn Staged{}, hookErr\n\t\t}\n\t}",
 				},
 			},
 			TargetTest: "^TestIdemAdversarialFenceAndBarrierDuringStageNeverDropsClaim$",

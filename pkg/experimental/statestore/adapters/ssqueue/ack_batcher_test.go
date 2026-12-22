@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/execution/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/adapters/ssqueue"
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/oklog/ulid/v2"
@@ -251,15 +252,17 @@ func TestAckBatcher_PartialFailureExactPerItemErrorsAndFallback(t *testing.T) {
 
 	// 1. Valid leased item -> Dequeue succeeds via AckLeaseBatch.
 	// 2. Expired+scavenged (unleased) item with stale LeaseID, Dequeue WITHOUT MatchItemLease ->
-	//    AckLeaseBatch returns ErrInvalidLease, Dequeue falls back to MutateItemByID(UnleasedOnly: true) and succeeds.
+	//    AckLeaseBatch returns ErrInvalidLease; Dequeue MUST NOT delete an unleased item by ID
+	//    (prevents late acks from deleting a newer re-enqueued job with the same ID) and returns
+	//    ErrQueueItemLeaseMismatch while preserving items[1] in backlog.
 	// 3. Expired+scavenged item with stale LeaseID, Dequeue WITH MatchItemLease ->
 	//    AckLeaseBatch returns ErrInvalidLease -> returns ErrQueueItemLeaseMismatch.
 	// 4. Expired+scavenged item re-leased by Worker B, stale Worker A calls Dequeue WITHOUT MatchItemLease ->
-	//    AckLeaseBatch returns ErrInvalidLease -> fallback MutateItemByID(UnleasedOnly: true) fails with ErrItemLeased ->
-	//    returns ErrQueueItemLeaseMismatch and preserves Worker B's leased item!
+	//    AckLeaseBatch returns ErrInvalidLease -> returns ErrQueueItemLeaseMismatch and preserves
+	//    Worker B's leased item!
 	items := enqueueAndLeaseItems(t, ctx, sh, clk.Now(), 4, "ack-mixed")
 	validItem := items[0]
-	staleUnleasedFallback := items[1]
+	staleUnleased := items[1]
 	staleMatchStrict := items[2]
 	staleReLeased := items[3]
 
@@ -293,7 +296,7 @@ func TestAckBatcher_PartialFailureExactPerItemErrorsAndFallback(t *testing.T) {
 	}
 
 	run(0, func() error { return sh.Dequeue(ctx, validItem, queue.DequeueMatchItemLease()) })
-	run(1, func() error { return sh.Dequeue(ctx, staleUnleasedFallback) })
+	run(1, func() error { return sh.Dequeue(ctx, staleUnleased) })
 	run(2, func() error { return sh.Dequeue(ctx, staleMatchStrict, queue.DequeueMatchItemLease()) })
 	run(3, func() error { return sh.Dequeue(ctx, staleReLeased) })
 	close(startGate)
@@ -303,14 +306,14 @@ func TestAckBatcher_PartialFailureExactPerItemErrorsAndFallback(t *testing.T) {
 	require.Equal(t, int32(4), batchLen.Load())
 
 	require.NoError(t, errs[0], "valid leased item must succeed")
-	require.NoError(t, errs[1], "stale unleased item without MatchItemLease must succeed via UnleasedOnly fallback")
+	require.ErrorIs(t, errs[1], queue.ErrQueueItemLeaseMismatch, "stale unleased item with stale LeaseID must NOT be deleted and must return ErrQueueItemLeaseMismatch")
 	require.ErrorIs(t, errs[2], queue.ErrQueueItemLeaseMismatch, "stale item with MatchItemLease must return ErrQueueItemLeaseMismatch")
 	require.ErrorIs(t, errs[3], queue.ErrQueueItemLeaseMismatch, "stale item re-leased by Worker B must fail with ErrQueueItemLeaseMismatch")
 
-	// Verify exact table state: items[0] and items[1] deleted, items[2] still in backlog, items[3] still leased by Worker B.
+	// Verify exact table state: items[0] deleted, items[1] and items[2] preserved in backlog, items[3] still leased by Worker B.
 	st, err := lb.Stats(ctx)
 	require.NoError(t, err)
-	require.Equal(t, int64(1), st.BacklogSize, "items[2] must remain in backlog")
+	require.Equal(t, int64(2), st.BacklogSize, "items[1] and items[2] must remain in backlog")
 	require.Equal(t, int64(1), st.InProgCount, "Worker B's leased item must remain in-progress")
 
 	// Worker B can still cleanly dequeue its own lease.
@@ -924,4 +927,286 @@ func TestAckBatcher_PartialMultiShardErrorPreservesCommittedResults(t *testing.T
 	}
 	require.Equal(t, 2, okCount, "healthy shard items must receive nil even when sibling shard errored")
 	require.Equal(t, 2, errCount, "failing shard items must receive their exact shard error")
+}
+
+func TestAckBatcher_CrossShardHeadOfLineIsolation(t *testing.T) {
+	makeLeasedItem := func(id string, leaseID ulid.ULID) queue.QueueItem {
+		acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+		lid := leaseID
+		return queue.QueueItem{
+			ID:          id,
+			FunctionID:  fnID,
+			WorkspaceID: envID,
+			LeaseID:     &lid,
+			Data:        makeItem(acctID, envID, fnID, ulid.Make(), id, queue.KindEdge),
+		}
+	}
+
+	t.Run("legacy_v1_shard_prefixed_batch_does_not_block_healthy_shard", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC))
+		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, lb.Close()) })
+
+		shard1Started := make(chan struct{}, 1)
+		shard1Release := make(chan struct{})
+		shard1Err := errors.New("shard 1 primary frozen")
+		var (
+			shard1Batches atomic.Int32
+			shard2Batches atomic.Int32
+			mixedBatch    atomic.Bool
+		)
+
+		spy := &ackBatchSpyClient{
+			QueueClient: lb,
+			ackLeaseBatchFn: func(callCtx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
+				require.NotEmpty(t, req.Items)
+				firstShard := stqueue.ShardIDFromLeaseToken(req.Items[0].LeaseToken)
+				for _, it := range req.Items[1:] {
+					if stqueue.ShardIDFromLeaseToken(it.LeaseToken) != firstShard {
+						mixedBatch.Store(true)
+					}
+				}
+				if firstShard == 1 {
+					shard1Batches.Add(1)
+					select {
+					case shard1Started <- struct{}{}:
+					default:
+					}
+					select {
+					case <-shard1Release:
+						return stqueue.AckLeaseBatchResp{}, shard1Err
+					case <-callCtx.Done():
+						return stqueue.AckLeaseBatchResp{}, callCtx.Err()
+					}
+				}
+				shard2Batches.Add(1)
+				return stqueue.AckLeaseBatchResp{
+					Results: make([]stqueue.AckLeaseItemResult, len(req.Items)),
+				}, nil
+			},
+		}
+
+		sh, err := ssqueue.NewCluster(spy, ssqueue.NewMemKV(clk),
+			ssqueue.WithClock(clk),
+			ssqueue.WithAckBatchSize(4),
+			ssqueue.WithAckBatchWindow(50*time.Millisecond),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, sh.Close()) })
+
+		expiryMS := clk.Now().Add(30 * time.Second).UnixMilli()
+		s1Item0 := makeLeasedItem("s1-job-0", ssqueue.EncodeLeaseID(expiryMS, 0, stqueue.LeaseTokenPrefixForShard(1)|1))
+		s1Item1 := makeLeasedItem("s1-job-1", ssqueue.EncodeLeaseID(expiryMS, 0, stqueue.LeaseTokenPrefixForShard(1)|2))
+		s2Item0 := makeLeasedItem("s2-job-0", ssqueue.EncodeLeaseID(expiryMS, 0, stqueue.LeaseTokenPrefixForShard(2)|1))
+		s2Item1 := makeLeasedItem("s2-job-1", ssqueue.EncodeLeaseID(expiryMS, 0, stqueue.LeaseTokenPrefixForShard(2)|2))
+
+		s1ErrCh0 := make(chan error, 1)
+		s1ErrCh1 := make(chan error, 1)
+		s2ErrCh0 := make(chan error, 1)
+		s2ErrCh1 := make(chan error, 1)
+
+		startGate := make(chan struct{})
+		go func() { <-startGate; s1ErrCh0 <- sh.Dequeue(ctx, s1Item0, queue.DequeueMatchItemLease()) }()
+		go func() { <-startGate; s1ErrCh1 <- sh.Dequeue(ctx, s1Item1, queue.DequeueMatchItemLease()) }()
+		go func() { <-startGate; s2ErrCh0 <- sh.Dequeue(ctx, s2Item0, queue.DequeueMatchItemLease()) }()
+		go func() { <-startGate; s2ErrCh1 <- sh.Dequeue(ctx, s2Item1, queue.DequeueMatchItemLease()) }()
+		close(startGate)
+
+		// Healthy shard 2 acks MUST return immediately while shard 1 is still hung!
+		for i, ch := range []chan error{s2ErrCh0, s2ErrCh1} {
+			select {
+			case deqErr := <-ch:
+				require.NoError(t, deqErr, "healthy shard 2 item %d must complete immediately", i)
+			case <-time.After(1 * time.Second):
+				close(shard1Release)
+				t.Fatalf("healthy shard 2 item %d was head-of-line blocked by frozen shard 1", i)
+			}
+		}
+
+		// Confirm shard 1's batch is actively blocked before releasing it.
+		select {
+		case <-shard1Started:
+		case <-time.After(1 * time.Second):
+			close(shard1Release)
+			t.Fatal("timed out waiting for shard 1 AckLeaseBatch to start")
+		}
+		select {
+		case err0 := <-s1ErrCh0:
+			t.Fatalf("shard 1 item 0 returned prematurely before release: %v", err0)
+		default:
+		}
+
+		close(shard1Release)
+		require.ErrorIs(t, <-s1ErrCh0, shard1Err)
+		require.ErrorIs(t, <-s1ErrCh1, shard1Err)
+		require.False(t, mixedBatch.Load(), "AckLeaseBatch must not mix distinct shards in one RPC")
+		require.Equal(t, int32(1), shard1Batches.Load())
+		require.Equal(t, int32(1), shard2Batches.Load())
+	})
+
+	t.Run("logical_v2_partition_batch_does_not_block_healthy_partition", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC))
+		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, lb.Close()) })
+
+		part1Started := make(chan struct{}, 1)
+		part1Release := make(chan struct{})
+		part1Err := errors.New("partition 101 primary frozen")
+		var (
+			part1Batches atomic.Int32
+			part2Batches atomic.Int32
+			mixedPart    atomic.Bool
+		)
+
+		spy := &ackBatchSpyClient{
+			QueueClient: lb,
+			ackLeaseBatchFn: func(callCtx context.Context, req stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
+				require.NotEmpty(t, req.Items)
+				firstPart := req.Items[0].LogicalToken.PartitionID
+				require.NotZero(t, firstPart, "expected v2 LogicalToken.PartitionID")
+				for _, it := range req.Items[1:] {
+					if it.LogicalToken.PartitionID != firstPart {
+						mixedPart.Store(true)
+					}
+				}
+				if firstPart == 101 {
+					part1Batches.Add(1)
+					select {
+					case part1Started <- struct{}{}:
+					default:
+					}
+					select {
+					case <-part1Release:
+						return stqueue.AckLeaseBatchResp{}, part1Err
+					case <-callCtx.Done():
+						return stqueue.AckLeaseBatchResp{}, callCtx.Err()
+					}
+				}
+				part2Batches.Add(1)
+				return stqueue.AckLeaseBatchResp{
+					Results: make([]stqueue.AckLeaseItemResult, len(req.Items)),
+				}, nil
+			},
+		}
+
+		sh, err := ssqueue.NewCluster(spy, ssqueue.NewMemKV(clk),
+			ssqueue.WithClock(clk),
+			ssqueue.WithAckBatchSize(4),
+			ssqueue.WithAckBatchWindow(50*time.Millisecond),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, sh.Close()) })
+
+		const logicalFlag = uint16(1) << 15
+		encodeLogicalLease := func(partID partition.PartitionID, epoch uint64, seq uint64) ulid.ULID {
+			expiryMS := clk.Now().Add(30 * time.Second).UnixMilli()
+			return ssqueue.EncodeLeaseID(
+				expiryMS,
+				logicalFlag|uint16(partID),
+				epoch<<stqueue.LeaseTokenShardShift|seq,
+			)
+		}
+
+		p1Item0 := makeLeasedItem("p101-job-0", encodeLogicalLease(101, 1, 1))
+		p1Item1 := makeLeasedItem("p101-job-1", encodeLogicalLease(101, 1, 2))
+		p2Item0 := makeLeasedItem("p202-job-0", encodeLogicalLease(202, 1, 1))
+		p2Item1 := makeLeasedItem("p202-job-1", encodeLogicalLease(202, 1, 2))
+
+		p1ErrCh0 := make(chan error, 1)
+		p1ErrCh1 := make(chan error, 1)
+		p2ErrCh0 := make(chan error, 1)
+		p2ErrCh1 := make(chan error, 1)
+
+		startGate := make(chan struct{})
+		go func() { <-startGate; p1ErrCh0 <- sh.Dequeue(ctx, p1Item0, queue.DequeueMatchItemLease()) }()
+		go func() { <-startGate; p1ErrCh1 <- sh.Dequeue(ctx, p1Item1, queue.DequeueMatchItemLease()) }()
+		go func() { <-startGate; p2ErrCh0 <- sh.Dequeue(ctx, p2Item0, queue.DequeueMatchItemLease()) }()
+		go func() { <-startGate; p2ErrCh1 <- sh.Dequeue(ctx, p2Item1, queue.DequeueMatchItemLease()) }()
+		close(startGate)
+
+		for i, ch := range []chan error{p2ErrCh0, p2ErrCh1} {
+			select {
+			case deqErr := <-ch:
+				require.NoError(t, deqErr, "healthy partition 202 item %d must complete immediately", i)
+			case <-time.After(1 * time.Second):
+				close(part1Release)
+				t.Fatalf("healthy partition 202 item %d was head-of-line blocked by frozen partition 101", i)
+			}
+		}
+
+		select {
+		case <-part1Started:
+		case <-time.After(1 * time.Second):
+			close(part1Release)
+			t.Fatal("timed out waiting for partition 101 AckLeaseBatch to start")
+		}
+
+		close(part1Release)
+		require.ErrorIs(t, <-p1ErrCh0, part1Err)
+		require.ErrorIs(t, <-p1ErrCh1, part1Err)
+		require.False(t, mixedPart.Load(), "AckLeaseBatch must not mix distinct partitions in one RPC")
+		require.Equal(t, int32(1), part1Batches.Load())
+		require.Equal(t, int32(1), part2Batches.Load())
+	})
+
+	t.Run("single_item_per_shard_in_same_window_isolated", func(t *testing.T) {
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC))
+		lb, err := ssqueue.NewLocalBackend(ctx, "", ssqueue.WithClock(clk), ssqueue.WithMaintenanceInterval(time.Hour))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, lb.Close()) })
+
+		shard1Release := make(chan struct{})
+		shard1Err := errors.New("shard 1 single hung")
+		spy := &ackBatchSpyClient{
+			QueueClient: lb,
+			ackLeaseFn: func(callCtx context.Context, req stqueue.AckLeaseReq) error {
+				if stqueue.ShardIDFromLeaseToken(req.LeaseToken) == 1 {
+					select {
+					case <-shard1Release:
+						return shard1Err
+					case <-callCtx.Done():
+						return callCtx.Err()
+					}
+				}
+				return nil
+			},
+			ackLeaseBatchFn: func(_ context.Context, _ stqueue.AckLeaseBatchReq) (stqueue.AckLeaseBatchResp, error) {
+				t.Errorf("single-item per-shard sub-batches should use AckLease directly")
+				return stqueue.AckLeaseBatchResp{}, errors.New("unexpected batch call")
+			},
+		}
+
+		sh, err := ssqueue.NewCluster(spy, ssqueue.NewMemKV(clk),
+			ssqueue.WithClock(clk),
+			ssqueue.WithAckBatchSize(8),
+			ssqueue.WithAckBatchWindow(20*time.Millisecond),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, sh.Close()) })
+
+		expiryMS := clk.Now().Add(30 * time.Second).UnixMilli()
+		s1Item := makeLeasedItem("s1-lone", ssqueue.EncodeLeaseID(expiryMS, 0, stqueue.LeaseTokenPrefixForShard(1)|1))
+		s2Item := makeLeasedItem("s2-lone", ssqueue.EncodeLeaseID(expiryMS, 0, stqueue.LeaseTokenPrefixForShard(2)|1))
+
+		s1ErrCh := make(chan error, 1)
+		s2ErrCh := make(chan error, 1)
+		go func() { s1ErrCh <- sh.Dequeue(ctx, s1Item, queue.DequeueMatchItemLease()) }()
+		go func() { s2ErrCh <- sh.Dequeue(ctx, s2Item, queue.DequeueMatchItemLease()) }()
+
+		select {
+		case deqErr := <-s2ErrCh:
+			require.NoError(t, deqErr)
+		case <-time.After(1 * time.Second):
+			close(shard1Release)
+			t.Fatal("healthy shard 2 single-item ack was blocked by frozen shard 1")
+		}
+
+		close(shard1Release)
+		require.ErrorIs(t, <-s1ErrCh, shard1Err)
+	})
 }

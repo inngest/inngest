@@ -31,8 +31,11 @@ const (
 	defaultClientFrozenRetryBackoff = 25 * time.Millisecond
 	maxClientFrozenRetryBackoff     = 250 * time.Millisecond
 	frozenRefreshCooldown           = 50 * time.Millisecond
-	defaultIdempotentAttemptTimeout = 5 * time.Second
-	defaultRefreshCandidateTimeout  = 2 * time.Second
+	defaultIdempotentAttemptTimeout    = 5 * time.Second
+	defaultNonIdempotentAttemptTimeout = 10 * time.Second
+	defaultSlowCallFailoverGrace       = 500 * time.Millisecond
+	defaultSlowCallRefreshInterval     = 500 * time.Millisecond
+	defaultRefreshCandidateTimeout     = 2 * time.Second
 	unknownRefreshTimeout           = 5 * time.Second
 	defaultClientWatchTimeout       = 5 * time.Second
 	maxWatchTimeout                 = 30 * time.Second
@@ -65,6 +68,11 @@ type ClientConfig struct {
 	MaxRetries        int
 	RetryBackoff      time.Duration
 	FrozenRetryBudget time.Duration
+	// NonIdempotentAttemptTimeout bounds a single RPC attempt for
+	// non-idempotent mutations (e.g. QueueAckLease, QueueEnqueue, CreateRecord)
+	// when the caller's context has no deadline or a longer deadline. Defaults
+	// to 10s so a frozen/blackholed primary never hangs callers indefinitely.
+	NonIdempotentAttemptTimeout time.Duration
 }
 
 func (c ClientConfig) withDefaults() ClientConfig {
@@ -79,6 +87,9 @@ func (c ClientConfig) withDefaults() ClientConfig {
 	}
 	if c.FrozenRetryBudget <= 0 {
 		c.FrozenRetryBudget = defaultClientFrozenRetryBudget
+	}
+	if c.NonIdempotentAttemptTimeout <= 0 {
+		c.NonIdempotentAttemptTimeout = defaultNonIdempotentAttemptTimeout
 	}
 	if c.SeedResolveTTL <= 0 {
 		c.SeedResolveTTL = defaultSeedResolveTTL
@@ -102,14 +113,17 @@ type Client struct {
 	coord             Coordinator
 	seedRes           *seedResolver
 	clock             sys.Clock
-	maxRetries        int
-	retryBackoff      time.Duration
-	frozenRetryBudget time.Duration
-	watchTimeout      time.Duration
-	watchRetryBackoff time.Duration
+	maxRetries                  int
+	retryBackoff                time.Duration
+	frozenRetryBudget           time.Duration
+	nonIdempotentAttemptTimeout time.Duration
+	watchTimeout                time.Duration
+	watchRetryBackoff           time.Duration
 
-	table   atomic.Pointer[Table]
-	refresh tableRefresh
+	table         atomic.Pointer[Table]
+	tableNotifyMu sync.Mutex
+	tableNotifyCh chan struct{}
+	refresh       tableRefresh
 	// lastTableFetchMono stores (c.clock.MonoNow() + 1) in nanoseconds when
 	// fetchTable last succeeded with a non-nil table, so frozen-partition
 	// retries skip redundant GetTable RPCs within frozenRefreshCooldown.
@@ -120,6 +134,11 @@ type Client struct {
 	// causes the worker to loop until the cached table advances past it.
 	unknownRefresh              atomic.Bool
 	unknownRefreshWantedVersion atomic.Uint64
+	unknownRefreshReqSeq        atomic.Uint64
+	// slowWatchRefreshMono rate-limits background GetTable refreshes triggered
+	// by slow-attempt failover watchers so N concurrent stalled RPCs coalesce
+	// into O(1) coordinator fetches per cooldown window.
+	slowWatchRefreshMono atomic.Int64
 
 	bgMu     sync.Mutex
 	closed   bool
@@ -166,10 +185,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		coord:             cfg.Coordinator,
 		seedRes:           seedRes,
 		clock:             cfg.Clock,
-		maxRetries:        cfg.MaxRetries,
-		retryBackoff:      cfg.RetryBackoff,
-		frozenRetryBudget: cfg.FrozenRetryBudget,
-		watchTimeout:      cfg.WatchTimeout,
+		maxRetries:                  cfg.MaxRetries,
+		retryBackoff:                cfg.RetryBackoff,
+		frozenRetryBudget:           cfg.FrozenRetryBudget,
+		nonIdempotentAttemptTimeout: cfg.NonIdempotentAttemptTimeout,
+		watchTimeout:                cfg.WatchTimeout,
 		watchRetryBackoff: cfg.WatchRetryBackoff,
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
@@ -281,6 +301,7 @@ func (c *Client) refreshAfterUnknown(version uint64) {
 		return
 	}
 	c.recordUnknownRefreshWanted(version)
+	c.unknownRefreshReqSeq.Add(1)
 	if !c.unknownRefresh.CompareAndSwap(false, true) {
 		return
 	}
@@ -310,6 +331,7 @@ func (c *Client) refreshAfterUnknown(version uint64) {
 			clk = sys.NewRealClock()
 		}
 		for {
+			reqSeq := c.unknownRefreshReqSeq.Load()
 			minWanted := c.unknownRefreshWantedVersion.Load()
 			if minWanted == 0 || baseCtx.Err() != nil {
 				return
@@ -323,12 +345,21 @@ func (c *Client) refreshAfterUnknown(version uint64) {
 			if baseCtx.Err() != nil {
 				return
 			}
-			if c.unknownRefreshWantedVersion.Load() > minWanted {
+			needsAnother := func() bool {
+				curWanted := c.unknownRefreshWantedVersion.Load()
+				if curWanted > minWanted {
+					return true
+				}
+				curTbl := c.table.Load()
+				stillStale := curTbl == nil || curTbl.Version < curWanted
+				return stillStale && c.unknownRefreshReqSeq.Load() > reqSeq
+			}
+			if needsAnother() {
 				continue
 			}
 			holding = false
 			c.unknownRefresh.Store(false)
-			if c.unknownRefreshWantedVersion.Load() > minWanted && c.unknownRefresh.CompareAndSwap(false, true) {
+			if needsAnother() && c.unknownRefresh.CompareAndSwap(false, true) {
 				holding = true
 				continue
 			}
@@ -481,7 +512,194 @@ func (c *Client) storeTableIfNewer(tbl *Table) {
 			}
 		}
 		if c.table.CompareAndSwap(cur, tbl) {
+			c.notifyTableUpdate()
 			return
+		}
+	}
+}
+
+func (c *Client) tableChangedCh() <-chan struct{} {
+	c.tableNotifyMu.Lock()
+	if c.tableNotifyCh == nil {
+		c.tableNotifyCh = make(chan struct{})
+	}
+	ch := c.tableNotifyCh
+	c.tableNotifyMu.Unlock()
+	return ch
+}
+
+func (c *Client) notifyTableUpdate() {
+	c.tableNotifyMu.Lock()
+	if c.tableNotifyCh != nil {
+		close(c.tableNotifyCh)
+		c.tableNotifyCh = nil
+	}
+	c.tableNotifyMu.Unlock()
+}
+
+// shardPrimarySuperseded reports whether latest has moved shard away from the
+// primary/term/address targeted by an in-flight RPC attempt. ISR-only epoch
+// bumps that preserve Primary, Term, and address return false so healthy
+// primaries are never aborted prematurely.
+func (c *Client) shardPrimarySuperseded(latest *Table, shard ShardRow, targetAddr string) bool {
+	if latest == nil {
+		return false
+	}
+	next, ok := latest.Shard(shard.ShardID)
+	if !ok {
+		return true
+	}
+	if next.Term > shard.Term {
+		return true
+	}
+	if shard.Primary != "" && next.Primary != shard.Primary {
+		return true
+	}
+	if next.Primary != "" && c.resolveNodeAddr(latest, next.Primary) != targetAddr {
+		return true
+	}
+	return false
+}
+
+// watchSlowAttemptFailover arms a grace-period timer so fast healthy RPCs incur
+// zero goroutine or mutex overhead. If an attempt remains blocked past the
+// grace period (e.g. a frozen/blackholed primary), it checks for primary
+// failover, triggers a singleflight background table refresh, and cancels
+// callCtx with ErrNotPrimary as soon as the shard's primary/term changes.
+func (c *Client) watchSlowAttemptFailover(
+	callCtx context.Context,
+	cancelFailover context.CancelCauseFunc,
+	tableVer uint64,
+	shard ShardRow,
+	targetAddr string,
+	usedHint bool,
+	perAttemptTimeout time.Duration,
+) func() {
+	grace := min(defaultSlowCallFailoverGrace, perAttemptTimeout/4)
+	if grace <= 0 {
+		return func() {
+			cancelFailover(nil)
+		}
+	}
+	var (
+		mu      sync.Mutex
+		stopped bool
+		doneCh  chan struct{}
+	)
+	timer := time.AfterFunc(grace, func() {
+		mu.Lock()
+		if stopped || callCtx.Err() != nil {
+			mu.Unlock()
+			return
+		}
+		ch := make(chan struct{})
+		doneCh = ch
+		mu.Unlock()
+		defer close(ch)
+		c.runSlowAttemptFailoverWatch(callCtx, cancelFailover, tableVer, shard, targetAddr, usedHint, perAttemptTimeout)
+	})
+	return func() {
+		cancelFailover(nil)
+		if timer.Stop() {
+			return
+		}
+		mu.Lock()
+		stopped = true
+		ch := doneCh
+		mu.Unlock()
+		if ch != nil {
+			<-ch
+		}
+	}
+}
+
+func (c *Client) runSlowAttemptFailoverWatch(
+	callCtx context.Context,
+	cancelFailover context.CancelCauseFunc,
+	tableVer uint64,
+	shard ShardRow,
+	targetAddr string,
+	usedHint bool,
+	perAttemptTimeout time.Duration,
+) {
+	refreshInterval := min(defaultSlowCallRefreshInterval, max(perAttemptTimeout/4, 25*time.Millisecond))
+	refreshCooldown := min(refreshInterval/2, 100*time.Millisecond)
+	check := func() bool {
+		latest := c.table.Load()
+		if latest == nil || latest.Version <= tableVer {
+			return false
+		}
+		if usedHint {
+			next, ok := latest.Shard(shard.ShardID)
+			if !ok {
+				cancelFailover(ErrNotPrimary)
+				return true
+			}
+			if next.Primary != "" {
+				if c.resolveNodeAddr(latest, next.Primary) == targetAddr {
+					// The refreshed table confirmed targetAddr as the new
+					// primary; re-baseline so only a subsequent failover away
+					// from next cancels this healthy in-flight attempt.
+					shard = next
+					tableVer = latest.Version
+					usedHint = false
+					return false
+				}
+				cancelFailover(ErrNotPrimary)
+				return true
+			}
+			return false
+		}
+		if c.shardPrimarySuperseded(latest, shard, targetAddr) {
+			cancelFailover(ErrNotPrimary)
+			return true
+		}
+		return false
+	}
+	triggerRefresh := func() {
+		if c.clock != nil && refreshCooldown > 0 {
+			nowVal := c.clock.MonoNow().Nanoseconds() + 1
+			for {
+				prev := c.slowWatchRefreshMono.Load()
+				if prev > 0 && time.Duration(nowVal-prev) < refreshCooldown {
+					return
+				}
+				if c.slowWatchRefreshMono.CompareAndSwap(prev, nowVal) {
+					break
+				}
+			}
+		}
+		curVer := tableVer
+		if latest := c.table.Load(); latest != nil && latest.Version > curVer {
+			curVer = latest.Version
+		}
+		c.refreshAfterUnknown(curVer)
+	}
+	if check() {
+		return
+	}
+	triggerRefresh()
+
+	ticker := time.NewTicker(refreshInterval)
+	defer ticker.Stop()
+
+	for {
+		tableCh := c.tableChangedCh()
+		if check() {
+			return
+		}
+		select {
+		case <-callCtx.Done():
+			return
+		case <-tableCh:
+			if check() {
+				return
+			}
+		case <-ticker.C:
+			if check() {
+				return
+			}
+			triggerRefresh()
 		}
 	}
 }
@@ -1048,8 +1266,10 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 		if shard.Primary != "" {
 			targetAddr = c.resolveNodeAddr(tbl, shard.Primary)
 		}
+		usedHint := false
 		if hintAddr != "" && hintAddr != lastAddr && (targetAddr == "" || targetAddr == lastAddr) {
 			targetAddr = hintAddr
+			usedHint = true
 		}
 		hintAddr = ""
 		if targetAddr == "" {
@@ -1121,19 +1341,32 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 
 			callCtx := ctx
 			var cancelAttempt context.CancelFunc
+			var cancelFailover context.CancelCauseFunc
 			var perAttemptTimeout time.Duration
 			if attemptTimeoutFn != nil {
 				perAttemptTimeout = attemptTimeoutFn()
-			} else if idempotent && msgID != MsgQueueClaimWork && c.maxRetries > 1 {
-				perAttemptTimeout = defaultIdempotentAttemptTimeout
+			} else if idempotent {
+				if msgID != MsgQueueClaimWork && c.maxRetries > 1 {
+					perAttemptTimeout = defaultIdempotentAttemptTimeout
+				}
+			} else {
+				perAttemptTimeout = c.nonIdempotentAttemptTimeout
+				if perAttemptTimeout <= 0 {
+					perAttemptTimeout = defaultNonIdempotentAttemptTimeout
+				}
 			}
 			if perAttemptTimeout > 0 {
 				callCtx, cancelAttempt = context.WithTimeout(ctx, perAttemptTimeout)
 				defer cancelAttempt()
 			}
+			if perAttemptTimeout > 0 && msgID != MsgQueueClaimWork && attemptTimeoutFn == nil {
+				callCtx, cancelFailover = context.WithCancelCause(callCtx)
+				stopWatch := c.watchSlowAttemptFailover(callCtx, cancelFailover, tbl.Version, shard, targetAddr, usedHint, perAttemptTimeout)
+				defer stopWatch()
+			}
 			respID, respBytes, rpcErr = c.callNode(callCtx, targetAddr, msgID, payload, callBulk, idempotent)
-			if cancelAttempt != nil && callCtx.Err() != nil && ctx.Err() == nil {
-				attemptCause = callCtx.Err()
+			if (cancelAttempt != nil || cancelFailover != nil) && callCtx.Err() != nil && ctx.Err() == nil {
+				attemptCause = context.Cause(callCtx)
 			}
 		}()
 		if rerouteShard {
@@ -1171,15 +1404,23 @@ func (c *Client) routeAndCallWithAttemptTimeout(
 			// where the server may have already committed the mutation.
 			if !idempotent && !isPreSendDialError(rpcErr) && !errors.Is(rpcErr, tcp.ErrOverloaded) {
 				c.refreshAfterUnknown(tbl.Version)
-				if !errors.Is(rpcErr, engine.ErrMutationOutcomeUnknown) {
-					return nil, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, rpcErr)
+				causeErr := rpcErr
+				if attemptCause != nil {
+					if errors.Is(rpcErr, context.Canceled) || errors.Is(rpcErr, context.DeadlineExceeded) {
+						causeErr = attemptCause
+					} else if !errors.Is(causeErr, attemptCause) {
+						causeErr = fmt.Errorf("%w: %w", attemptCause, rpcErr)
+					}
 				}
-				return nil, rpcErr
+				if !errors.Is(causeErr, engine.ErrMutationOutcomeUnknown) {
+					return nil, fmt.Errorf("%w: %w", engine.ErrMutationOutcomeUnknown, causeErr)
+				}
+				return nil, causeErr
 			}
 			if isFatalTransportError(rpcErr) {
 				return nil, wrapUnknown(rpcErr)
 			}
-			if attemptCause != nil && errors.Is(attemptCause, context.DeadlineExceeded) {
+			if attemptCause != nil && (errors.Is(attemptCause, context.DeadlineExceeded) || errors.Is(attemptCause, ErrNotPrimary)) {
 				rpcErr = attemptCause
 			}
 			lastErr = rpcErr

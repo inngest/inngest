@@ -745,6 +745,16 @@ func (g *KVGroup) AbortSnapshotInstall() {
 	_ = g.rt.AbortSnapshotInstall()
 }
 
+func (g *KVGroup) stageEmptySnapshotForReset() error {
+	raw := encodeKVGroupManifest(kvGroupSnapManifest{
+		SnapLSN: 0,
+	})
+	if err := g.WriteSnapshotChunk(SnapshotFamilyBlock, kvGroupSnapManifestName, 0, raw); err != nil {
+		return err
+	}
+	return g.FinalizeSnapshotFile(SnapshotFamilyBlock, kvGroupSnapManifestName, crc32.Checksum(raw, kvSnapCRC32Table))
+}
+
 // Install marker helpers shared by kvGroupEngine.
 func (g *KVGroup) hasInstallMarker() (bool, error) {
 	if g.markerMgr != nil {

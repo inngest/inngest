@@ -514,10 +514,18 @@ func (a *runShardAdapter) Recover(_ context.Context) (uint64, error) {
 		return ckpt.CoveredLSN, nil
 	}
 
-	if !a.hasWALInit {
+	// When a cold store is configured, run.ckpt is the authoritative durable
+	// checkpoint for the data volume. Never fall back to trusting the WAL's
+	// checkpoint/reset position when run.ckpt is missing: a wiped or recreated
+	// data volume must report covered=0 so recovery forces catchup whenever the
+	// WAL starts past LSN 1.
+	if e.coldFS != nil || !a.hasWALInit {
 		a.resetRunCheckpointCache()
 		return 0, nil
 	}
+
+	// WAL-only mode (no coldFS / no data volume): run.ckpt cannot be stored,
+	// and WAL checkpoints only advance past fully deleted runs.
 	var covered uint64
 	if a.walCkptInit > 1 {
 		covered = a.walCkptInit - 1
@@ -865,9 +873,6 @@ func (a *runMarkerShardAdapter) KeptSummary() (uint64, map[string]uint64) {
 	a.ckptMu.Unlock()
 	if flsn := e.coldMaxFlushedLSN.Load(); flsn > lsn {
 		lsn = flsn
-	}
-	if lsn == 0 && a.hasWALInit && a.walCkptInit > 1 {
-		lsn = a.walCkptInit - 1
 	}
 	return lsn, nil
 }

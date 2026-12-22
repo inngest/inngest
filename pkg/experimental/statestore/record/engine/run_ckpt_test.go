@@ -261,13 +261,13 @@ func TestRunCkptCorruptionAndWrongShardFailClosed(t *testing.T) {
 	}
 }
 
-// TestRunCkptResetFromSnapshotWipeAndLegacyFallback verifies:
+// TestRunCkptResetFromSnapshotWipeAndMissingCkptRequiresCatchup verifies:
 //   - WipeLocal removes run.ckpt
 //   - ResetFromSnapshot persists run.ckpt at snapLSN
 //   - AbortSnapshotInstall removes run.ckpt
-//   - Legacy coldFS without run.ckpt falls back cleanly to walCkptInit-1 and
-//     writes run.ckpt on the next checkpoint.
-func TestRunCkptResetFromSnapshotWipeAndLegacyFallback(t *testing.T) {
+//   - Missing run.ckpt (or a completely wiped data volume) while WAL retains
+//     checkpoint > 1 refuses to open healthy and requires catchup.
+func TestRunCkptResetFromSnapshotWipeAndMissingCkptRequiresCatchup(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("ResetFromSnapshotUpdatesAndWipeRemoves", func(t *testing.T) {
@@ -336,7 +336,7 @@ func TestRunCkptResetFromSnapshotWipeAndLegacyFallback(t *testing.T) {
 		require.NoError(t, re.Close())
 	})
 
-	t.Run("LegacyNoRunCkptUpgradeFallback", func(t *testing.T) {
+	t.Run("MissingRunCkptForcesCatchup", func(t *testing.T) {
 		clk := sim.NewSimClock(time.Unix(1_767_600_000, 0))
 		walFS := sim.NewSimFS(sim.NewRand(8601))
 		coldFS := sim.NewSimFS(sim.NewRand(8602))
@@ -344,35 +344,59 @@ func TestRunCkptResetFromSnapshotWipeAndLegacyFallback(t *testing.T) {
 
 		eng := newCutTestEngine(t, clk, sid, walFS, coldFS)
 		run1 := makeFenceTestRunID(8611)
-		_, err := eng.CreateRecord(ctx, makeFenceTestCreateState(run1, "legacy-run-1"))
+		_, err := eng.CreateRecord(ctx, makeFenceTestCreateState(run1, "missing-ckpt-run-1"))
 		require.NoError(t, err)
 		require.NoError(t, eng.FlushRun(run1))
 		_, err = eng.ReclaimWAL(0)
 		require.NoError(t, err)
-		ckptLSN := eng.DurableLSN()
 		require.NoError(t, eng.Close())
 
-		// Remove run.ckpt to simulate a legacy disk predating D5.
+		// Remove run.ckpt while WAL retains checkpoint > 1.
 		require.NoError(t, removeRunCheckpoint(coldFS))
 		hasCkpt, err := installmarker.HasNamed(coldFS, RunCkptFileName)
 		require.NoError(t, err)
 		require.False(t, hasCkpt)
 
-		// Reopen falls back cleanly to walCkptInit-1.
+		// Reopen must NOT trust wal.ckpt; it must report covered=0 and require catchup.
 		re := newCutTestEngine(t, clk, sid, walFS, coldFS)
 		defer func() { _ = re.Close() }()
-		require.False(t, re.NeedsCatchup())
-		require.Equal(t, ckptLSN, re.rt.CheckpointLSN())
-		exists, err := re.RecordExists(ctx, run1)
+		require.True(t, re.NeedsCatchup(), "missing run.ckpt with WAL checkpoint > 1 must require catchup")
+		require.True(t, re.IsFenced(), "shard requiring catchup must remain fenced")
+		hasMarker, err := installmarker.Has(coldFS)
 		require.NoError(t, err)
-		require.True(t, exists)
+		require.True(t, hasMarker, "missing run.ckpt catchup must persist install.inprogress")
+	})
 
-		// Subsequent checkpoint writes run.ckpt.
-		_, err = re.ReclaimWAL(0)
+	t.Run("WipedDataVolumeWithRetainedWALRequiresCatchup", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_767_700_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(8701))
+		coldFS := sim.NewSimFS(sim.NewRand(8702))
+		const sid uint32 = 87
+
+		eng := newCutTestEngine(t, clk, sid, walFS, coldFS)
+		run1 := makeFenceTestRunID(8711)
+		_, err := eng.CreateRecord(ctx, makeFenceTestCreateState(run1, "wiped-vol-run-1"))
 		require.NoError(t, err)
-		ckpt, err := readRunCheckpoint(coldFS)
+		require.NoError(t, eng.FlushRun(run1))
+		_, err = eng.ReclaimWAL(0)
 		require.NoError(t, err)
-		require.Equal(t, sid, ckpt.ShardID)
-		require.Equal(t, ckptLSN, ckpt.CoveredLSN)
+
+		// Write a second run after checkpoint so WAL has records past checkpoint too.
+		run2 := makeFenceTestRunID(8712)
+		_, err = eng.CreateRecord(ctx, makeFenceTestCreateState(run2, "wiped-vol-run-2"))
+		require.NoError(t, err)
+		require.NoError(t, eng.Close())
+
+		// Simulate complete data-volume loss: fresh empty coldFS (no cold blocks, no run.ckpt)
+		// while walFS still retains checkpoint > 1.
+		freshColdFS := sim.NewSimFS(sim.NewRand(8703))
+		re := newCutTestEngine(t, clk, sid, walFS, freshColdFS)
+		defer func() { _ = re.Close() }()
+
+		require.True(t, re.NeedsCatchup(), "wiped data volume with WAL checkpoint > 1 must refuse to open healthy and require catchup")
+		require.True(t, re.IsFenced(), "shard with wiped data volume must stay fenced until snapshot install")
+		hasMarker, err := installmarker.Has(freshColdFS)
+		require.NoError(t, err)
+		require.True(t, hasMarker, "wiped data volume recovery must persist install.inprogress")
 	})
 }

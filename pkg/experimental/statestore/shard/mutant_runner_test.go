@@ -89,8 +89,8 @@ func TestShardRuntimeMutants(t *testing.T) {
 		{
 			Name:       "BugTruncateWhileUnfenced",
 			File:       "runtime_follower.go",
-			Anchor:     "\tif !r.clientWritesBlocked() {\n\t\tr.stageMu.Unlock()\n\t\treturn fmt.Errorf(\"statestore/shard: shard %d must be fenced or follower before truncate: %w\", r.shardID, ErrFenced)\n\t}",
-			Replace:    "\tif false && !r.clientWritesBlocked() {\n\t\tr.stageMu.Unlock()\n\t\treturn fmt.Errorf(\"statestore/shard: shard %d must be fenced or follower before truncate: %w\", r.shardID, ErrFenced)\n\t}",
+			Anchor:     "\tif !r.clientWritesBlocked() {\n\t\treturn fmt.Errorf(\"statestore/shard: shard %d must be fenced or follower before %s: %w\", r.shardID, op, ErrFenced)\n\t}",
+			Replace:    "\tif false && !r.clientWritesBlocked() {\n\t\treturn fmt.Errorf(\"statestore/shard: shard %d must be fenced or follower before %s: %w\", r.shardID, op, ErrFenced)\n\t}",
 			TargetTest: "^TestRuntimeTruncateOrderingsAndPartialApply$",
 		},
 		{

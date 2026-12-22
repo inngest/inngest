@@ -590,11 +590,24 @@ func (r *Runtime) minNonTruncatableExceptAppliedLSN() uint64 {
 	return minAllowed
 }
 
+func (r *Runtime) checkTruncatePreconditions(op string) error {
+	if r.closed.Load() || r.closing.Load() {
+		return ErrClosed
+	}
+	if !r.clientWritesBlocked() {
+		return fmt.Errorf("statestore/shard: shard %d must be fenced or follower before %s: %w", r.shardID, op, ErrFenced)
+	}
+	return nil
+}
+
 // Truncate discards the uncommitted suffix above anchorLSN while primary
 // writes are blocked.  the anchor must cover every change the engine cannot
 // undo.  both stageGen and resetGen change because a new record can reuse a
 // discarded LSN.
 func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
+	if err := r.checkTruncatePreconditions("truncate"); err != nil {
+		return err
+	}
 	releaseDrain := r.beginStagedDrain()
 	defer releaseDrain()
 	r.applyMu.Lock()
@@ -610,13 +623,9 @@ func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
 	sim.BuggifyYield("shard.truncate.before_wal")
 
 	r.stageMu.Lock()
-	if r.closed.Load() || r.closing.Load() {
+	if err := r.checkTruncatePreconditions("truncate"); err != nil {
 		r.stageMu.Unlock()
-		return ErrClosed
-	}
-	if !r.clientWritesBlocked() {
-		r.stageMu.Unlock()
-		return fmt.Errorf("statestore/shard: shard %d must be fenced or follower before truncate: %w", r.shardID, ErrFenced)
+		return err
 	}
 	if r.allowPrimaryApplyBeforeCommit {
 		if applied := r.appliedLSN.Load(); anchorLSN < applied {
@@ -1076,6 +1085,9 @@ func (r *Runtime) RollbackOverlayOrCatchup(maxLSN uint64) error {
 // targetLSN can be below AppliedLSN because the primary already changed hot slabs.
 // call RebuildFromWAL after truncation to undo those changes in memory.
 func (r *Runtime) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
+	if err := r.checkTruncatePreconditions("WAL truncate"); err != nil {
+		return err
+	}
 	releaseDrain := r.beginStagedDrain()
 	defer releaseDrain()
 	r.applyMu.Lock()
@@ -1091,13 +1103,9 @@ func (r *Runtime) TruncateWAL(targetTerm, targetLSN, targetHash uint64) error {
 	sim.BuggifyYield("shard.truncate_wal.before_wal")
 
 	r.stageMu.Lock()
-	if r.closed.Load() || r.closing.Load() {
+	if err := r.checkTruncatePreconditions("WAL truncate"); err != nil {
 		r.stageMu.Unlock()
-		return ErrClosed
-	}
-	if !r.clientWritesBlocked() {
-		r.stageMu.Unlock()
-		return fmt.Errorf("statestore/shard: shard %d must be fenced or follower before WAL truncate: %w", r.shardID, ErrFenced)
+		return err
 	}
 	var floor uint64
 	if r.allowPrimaryApplyBeforeCommit {
@@ -1274,7 +1282,10 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 	}
 
 	if bounded {
-		floor := max(r.committedLSN.Load(), r.PersistedCommittedLSN(), r.checkpointLSN.Load())
+		floor := max(r.PersistedCommittedLSN(), r.checkpointLSN.Load())
+		if r.commitTracking.Load() {
+			floor = max(floor, r.committedLSN.Load())
+		}
 		if r.wal != nil {
 			floor = max(floor, r.wal.CommittedLSN(r.shardID))
 		}
@@ -1473,7 +1484,10 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 		return fmt.Errorf("statestore/shard: shard %d client writes unblocked during rebuild: %w", r.shardID, ErrFenced)
 	}
 	if bounded {
-		p := max(r.committedLSN.Load(), r.PersistedCommittedLSN())
+		p := r.PersistedCommittedLSN()
+		if r.commitTracking.Load() {
+			p = max(p, r.committedLSN.Load())
+		}
 		if r.wal != nil {
 			p = max(p, r.wal.CommittedLSN(r.shardID))
 		}

@@ -4606,6 +4606,16 @@ func (g *QueueGroup) AbortSnapshotInstall() {
 	_ = g.rt.AbortSnapshotInstall()
 }
 
+func (g *QueueGroup) stageEmptySnapshotForReset() error {
+	raw := encodeQGroupManifest(qGroupSnapManifest{
+		SnapLSN: 0,
+	})
+	if err := g.WriteSnapshotChunk(SnapshotFamilyBlock, qGroupSnapManifestName, 0, raw); err != nil {
+		return err
+	}
+	return g.FinalizeSnapshotFile(SnapshotFamilyBlock, qGroupSnapManifestName, crc32.Checksum(raw, kvSnapCRC32Table))
+}
+
 func (g *QueueGroup) hasInstallMarker() (bool, error) {
 	if g.markerMgr != nil {
 		return g.markerMgr.HasInstallMarker()

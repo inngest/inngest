@@ -1027,9 +1027,11 @@ func TestReplicaBoundedPromotionDrainAndUnhealthyStore(t *testing.T) {
 		// term.  the table below confirms term 1, so both WALs have the
 		// barrier of that term.
 		for _, st := range []*mockBoundShardStore{pStore, fStore} {
-			if _, err := st.AppendTermBarrier(1); err != nil {
+			lsn, err := st.AppendTermBarrier(1)
+			if err != nil {
 				t.Fatalf("AppendTermBarrier: %v", err)
 			}
+			st.SetCommittedLSN(lsn)
 		}
 
 		primary, err := NewReplica(ReplicaConfig{
@@ -1126,6 +1128,84 @@ func TestReplicaBoundedPromotionDrainAndUnhealthyStore(t *testing.T) {
 		primary.OnReportAckTagged(1, 1, clk.MonoNow(), DefaultLeaseTTL, clk.NowMS())
 		if primary.Lease().Valid(clk.MonoNow()) {
 			t.Fatal("OnReportAck on unhealthy primary must revoke lease")
+		}
+	})
+
+	t.Run("promotion_hands_off_when_insync_peer_evicted_from_tail", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		coord := NewMemCoordinator(clk)
+		defer func() { _ = coord.Close() }()
+		mt := NewMemTransport(clk)
+
+		const shardID = uint32(23)
+		pStore := newMockBoundShardStore(shardID)
+		fStore := newMockBoundShardStore(shardID)
+		// Leave the term-1 barrier uncommitted (CommittedLSN == 0) with no
+		// WAL/tail backing so promotion enters WaitCommittedOrPeerFailure(lsn=1)
+		// and the InSync peer hits the "evicted from tail" dispatch path.
+		for _, st := range []*mockBoundShardStore{pStore, fStore} {
+			if _, err := st.AppendTermBarrier(1); err != nil {
+				t.Fatalf("AppendTermBarrier: %v", err)
+			}
+		}
+
+		primary, err := NewReplica(ReplicaConfig{
+			ShardID:     shardID,
+			Kind:        ShardKindKV,
+			NodeID:      "node-1",
+			BootID:      "boot-node-1",
+			SelfAddr:    "node-1",
+			Clock:       clk,
+			Coordinator: coord,
+			Transport:   mt,
+			Store:       pStore,
+			ResolveAddr: func(id string) string { return id },
+		})
+		if err != nil {
+			t.Fatalf("primary NewReplica: %v", err)
+		}
+		defer primary.Stop()
+
+		follower, err := NewReplica(ReplicaConfig{
+			ShardID:     shardID,
+			Kind:        ShardKindKV,
+			NodeID:      "node-2",
+			BootID:      "boot-node-2",
+			SelfAddr:    "node-2",
+			Clock:       clk,
+			Coordinator: coord,
+			Transport:   mt,
+			Store:       fStore,
+			ResolveAddr: func(id string) string { return id },
+		})
+		if err != nil {
+			t.Fatalf("follower NewReplica: %v", err)
+		}
+		defer follower.Stop()
+
+		tbl := makePrimaryTable(shardID, "node-1", []string{"node-1", "node-2"}, []string{"node-1", "node-2"}, 1, 1)
+		sr := tbl.Shards[shardID]
+		sr.MinCommittedTerm = 1
+		tbl.Shards[shardID] = sr
+		if err := follower.ApplyTable(context.Background(), tbl); err != nil {
+			t.Fatalf("follower ApplyTable: %v", err)
+		}
+		mt.Register("node-2", follower.HandleRPC)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- primary.ApplyTable(context.Background(), tbl)
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("primary ApplyTable returned error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("primary ApplyTable hung when InSync peer nextLSN was evicted from tail")
+		}
+		if primary.IsOpen() {
+			t.Fatal("primary must not open before barrier commits")
 		}
 	})
 }

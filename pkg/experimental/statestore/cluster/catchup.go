@@ -13,6 +13,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/coldlog"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/storemetrics"
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
@@ -125,9 +126,10 @@ func (e *fullSnapshotBlockError) Unwrap() error {
 }
 
 type emptyPeerTracked struct {
-	nodeID    string
-	reportAge time.Duration
-	sinceMS   int64
+	nodeID        string
+	reportAge     time.Duration
+	sinceMS       int64
+	firstSeenMono time.Duration
 }
 
 // catchupWipeLimitState holds per-Replica A2 wipe-limit state. All non-atomic
@@ -163,14 +165,40 @@ func (r *Replica) wipeLimitState() *catchupWipeLimitState {
 	return actual.(*catchupWipeLimitState)
 }
 
-func (r *Replica) setLocalDataWiped(wiped bool) {
+func (r *Replica) setLocalDataWiped(wiped bool) bool {
 	if r == nil {
-		return
+		return false
 	}
 	prev := r.wipeLimitState().localDataWiped.Swap(wiped)
-	if wiped && !prev && r.cfg.WakeReport != nil {
+	if wiped != prev && r.cfg.WakeReport != nil {
 		r.cfg.WakeReport()
 	}
+	return prev
+}
+
+// wipeFailedBeforeDestruction reports whether a failed WipeForInstall call is
+// proven to have returned before writing wipe.started or destroying local data.
+func (r *Replica) wipeFailedBeforeDestruction(err error, hadKept bool, beforeStageGen uint64) bool {
+	rt := r.storeRuntime()
+	if rt == nil {
+		return false
+	}
+	if rt.Installing() || rt.StageGen() != beforeStageGen {
+		return false
+	}
+	if hadKept {
+		// beginWipe clears KeptData immediately upon writing (or indeterminately
+		// writing) wipe.started; non-nil KeptData proves wipe never started.
+		return rt.KeptData() != nil
+	}
+	if errors.Is(err, shard.ErrInstallMarkerIndeterminate) || errors.Is(err, installmarker.ErrIndeterminate) {
+		return false
+	}
+	started, checkErr := rt.HasWipeStarted()
+	if checkErr != nil || started {
+		return false
+	}
+	return true
 }
 
 // HasLocalData reports whether this replica currently holds local shard data of
@@ -235,10 +263,13 @@ func (r *Replica) OnEmptyPeerReport(term uint64, reqStartMono time.Duration, pee
 		return
 	}
 
-	prevSince := make(map[string]int64, len(st.emptyPeers))
+	prevByNode := make(map[string]emptyPeerTracked, len(st.emptyPeers))
 	for _, p := range st.emptyPeers {
-		prevSince[p.nodeID] = p.sinceMS
+		prevByNode[p.nodeID] = p
 	}
+	prevReplyMono := st.lastReplyMono
+	hadPrevReply := st.hasReportReply
+	stallTimeout := r.catchupRPCTimeout()
 
 	st.reportSeenTerm = term
 	st.hasReportReply = true
@@ -262,7 +293,35 @@ func (r *Replica) OnEmptyPeerReport(term uint64, reqStartMono time.Duration, pee
 		if p.NodeID == "" || p.NodeID == r.nodeID {
 			continue
 		}
-		sinceMS := prevSince[p.NodeID]
+		hasActiveSession := false
+		for _, active := range r.catchupSessions {
+			if active.followerID == p.NodeID {
+				hasActiveSession = true
+				break
+			}
+		}
+		reportAge := max(p.ReportAge, 0)
+		// Anchor firstSeenMono to the peer's report instant and keep that
+		// anchor across consecutive heartbeats while the peer stays empty
+		// without an active catchup session, so a live peer that cannot mount
+		// or reach the primary expires after stallTimeout instead of blocking
+		// healthy followers forever. Reset the anchor when the peer has an
+		// active catchup session or resumes reporting after going silent past
+		// stallTimeout.
+		firstSeenMono := reqStartMono - reportAge
+		var sinceMS int64
+		if hasActiveSession {
+			firstSeenMono = reqStartMono
+		}
+		if prev, hadPrev := prevByNode[p.NodeID]; hadPrev {
+			wasSilent := hadPrevReply && prev.reportAge+max(reqStartMono-prevReplyMono, 0) >= stallTimeout
+			if !wasSilent && !hasActiveSession {
+				firstSeenMono = prev.firstSeenMono
+				sinceMS = prev.sinceMS
+			} else if hasActiveSession {
+				sinceMS = prev.sinceMS
+			}
+		}
 		if sinceMS == 0 {
 			if p.LastReportMS > 0 {
 				sinceMS = p.LastReportMS
@@ -271,9 +330,10 @@ func (r *Replica) OnEmptyPeerReport(term uint64, reqStartMono time.Duration, pee
 			}
 		}
 		tracked = append(tracked, emptyPeerTracked{
-			nodeID:    p.NodeID,
-			reportAge: max(p.ReportAge, 0),
-			sinceMS:   sinceMS,
+			nodeID:        p.NodeID,
+			reportAge:     reportAge,
+			sinceMS:       sinceMS,
+			firstSeenMono: firstSeenMono,
 		})
 	}
 	st.emptyPeers = tracked
@@ -405,6 +465,9 @@ func (r *Replica) checkFullSnapshotAdmissionLocked(
 				continue
 			}
 			if peer.reportAge+elapsed >= stallTimeout {
+				continue
+			}
+			if nowMono-peer.firstSeenMono >= stallTimeout {
 				continue
 			}
 			return FullSnapshotBlockInfo{
@@ -3542,9 +3605,17 @@ func (r *Replica) runCatchup(ctx context.Context, primaryAddr string, catchupFS 
 		r.follower.SetNeedsCatchup(true)
 		_, _, _, _ = r.store.Fence()
 		r.recordFence("catchup")
-		r.setLocalDataWiped(true)
+		var (
+			hadKept        bool
+			beforeStageGen uint64
+		)
+		if rt := r.storeRuntime(); rt != nil {
+			hadKept = rt.KeptData() != nil
+			beforeStageGen = rt.StageGen()
+		}
+		wasWiped := r.setLocalDataWiped(true)
 		if err := r.snap.WipeForInstall(); err != nil {
-			if rt := r.storeRuntime(); rt != nil && rt.KeptData() != nil {
+			if !wasWiped && r.wipeFailedBeforeDestruction(err, hadKept, beforeStageGen) {
 				r.setLocalDataWiped(false)
 			}
 			failReason = catchupFailInstall

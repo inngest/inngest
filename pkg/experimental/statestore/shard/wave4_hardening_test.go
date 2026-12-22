@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 	"github.com/stretchr/testify/require"
 )
@@ -1435,4 +1436,170 @@ func TestWave4FuzzerRegressions(t *testing.T) {
 		require.LessOrEqual(t, rt.ReclaimFloor(), uint64(1), "replicated RecShardReset must not raise reclaimFloor above active PinWAL")
 		require.NoError(t, rt.Watermarks().CheckLSNOrder())
 	})
+}
+
+type typedNilKeepFSEngine struct {
+	*mapEngine
+}
+
+func (e *typedNilKeepFSEngine) KeepFS() sys.FileStore {
+	var fs *sim.SimFS
+	return fs
+}
+
+func (e *typedNilKeepFSEngine) KeepLocal() error { return nil }
+
+func (e *typedNilKeepFSEngine) KeptSummary() (uint64, map[string]uint64) { return 0, nil }
+
+// TestWave4_TypedNilKeepFSDoesNotPanic verifies that a LocalDataKeeper returning
+// a typed-nil *sim.SimFS inside sys.FileStore is normalized to nil by keepFS()
+// and never panics in WipeForInstall, beginWipe, or endWipe.
+func TestWave4_TypedNilKeepFSDoesNotPanic(t *testing.T) {
+	var nilSimFS *sim.SimFS
+	require.True(t, isNilFileStore(nil))
+	require.True(t, isNilFileStore(nilSimFS))
+	require.False(t, isNilFileStore(sim.NewSimFS(sim.NewRand(4198))))
+
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
+	walFS := sim.NewSimFS(sim.NewRand(4199))
+	engFS := sim.NewSimFS(sim.NewRand(4200))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+
+	baseEng := newMapEngine(mapEngineConfig{Mode: VisibilityApplied, FS: engFS})
+	eng := &typedNilKeepFSEngine{mapEngine: baseEng}
+
+	rt, err := OpenRuntime(ctx, RuntimeConfig{
+		ShardID:        4199,
+		RecordType:     wal.RecKVOp,
+		VisibilityMode: VisibilityApplied,
+		Engine:         eng,
+		WAL:            w,
+		WALCoord:       coord,
+		Clock:          clk,
+		Term:           1,
+		CommitTracking: true,
+		ApplyMode:      ApplyModeManual,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if !rt.Closed() {
+			_ = rt.Close()
+		}
+		_ = w.Close()
+	})
+
+	require.Nil(t, rt.keepFS())
+	keep, err := rt.keepsLocalData()
+	require.NoError(t, err)
+	require.False(t, keep)
+	require.NoError(t, rt.beginWipe(false))
+	require.NoError(t, rt.endWipe())
+
+	require.NoError(t, rt.WipeForInstall())
+	require.NoError(t, rt.endWipe())
+	require.NoError(t, rt.AbortSnapshotInstall())
+}
+
+// TestWave4_UnfencedPrimaryTruncateDoesNotDisruptConcurrentWrites verifies that
+// Truncate and TruncateWAL reject an unfenced primary BEFORE calling
+// beginStagedDrain / PauseAndDrainApply so concurrent healthy primary writes
+// never observe transient stagedDrainActive and never fail with ErrFenced /
+// ErrMutationOutcomeUnknown.
+func TestWave4_UnfencedPrimaryTruncateDoesNotDisruptConcurrentWrites(t *testing.T) {
+	ctx := context.Background()
+	env := newTestRuntimeEnv(t, 4201, mapEngineConfig{Mode: VisibilityApplied}, func(c *RuntimeConfig) {
+		c.LocalCommitPolicy = LocalCommitPersist
+		c.CommitTracking = false
+		c.ApplyMode = ApplyModeBackground
+	})
+	rt := env.rt
+
+	const (
+		numWriters   = 4
+		writesPerGor = 60
+	)
+	stopTrunc := make(chan struct{})
+	var truncWg sync.WaitGroup
+	var truncErrCh = make(chan error, 1)
+	truncWg.Add(2)
+	go func() {
+		defer truncWg.Done()
+		for {
+			select {
+			case <-stopTrunc:
+				return
+			default:
+			}
+			err := rt.Truncate(1, 0, 0)
+			if !errors.Is(err, ErrFenced) {
+				select {
+				case truncErrCh <- fmt.Errorf("Truncate on unfenced primary = %v, want ErrFenced", err):
+				default:
+				}
+				return
+			}
+		}
+	}()
+	go func() {
+		defer truncWg.Done()
+		for {
+			select {
+			case <-stopTrunc:
+				return
+			default:
+			}
+			err := rt.TruncateWAL(1, 0, 0)
+			if !errors.Is(err, ErrFenced) {
+				select {
+				case truncErrCh <- fmt.Errorf("TruncateWAL on unfenced primary = %v, want ErrFenced", err):
+				default:
+				}
+				return
+			}
+		}
+	}()
+
+	var writeWg sync.WaitGroup
+	writeErrCh := make(chan error, numWriters)
+	for w := range numWriters {
+		writeWg.Add(1)
+		go func(worker int) {
+			defer writeWg.Done()
+			for i := range writesPerGor {
+				k := fmt.Sprintf("w%d-k%d", worker, i)
+				v := fmt.Sprintf("v-%d-%d", worker, i)
+				if _, err := env.eng.Put(ctx, rt, mapOp{Key: k, Val: v}); err != nil {
+					writeErrCh <- fmt.Errorf("writer %d iter %d: %w", worker, i, err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	writeWg.Wait()
+	close(stopTrunc)
+	truncWg.Wait()
+
+	select {
+	case err := <-truncErrCh:
+		t.Fatal(err)
+	default:
+	}
+	select {
+	case err := <-writeErrCh:
+		t.Fatal(err)
+	default:
+	}
+
+	for w := range numWriters {
+		for i := range writesPerGor {
+			k := fmt.Sprintf("w%d-k%d", w, i)
+			v, ok := env.eng.Get(k)
+			require.True(t, ok, "missing acked key %s", k)
+			require.Equal(t, fmt.Sprintf("v-%d-%d", w, i), v)
+		}
+	}
 }

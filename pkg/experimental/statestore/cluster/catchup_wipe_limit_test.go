@@ -1694,3 +1694,94 @@ func TestCatchupWipeLimit_ComputeEmptyPeerShardsOmittedShard(t *testing.T) {
 	require.Equal(t, 50*time.Millisecond, got[sid][0].ReportAge)
 	require.Equal(t, nowMS-50, got[sid][0].LastReportMS)
 }
+
+// Regression test for P2-C: a live peer that cannot mount its shard keeps
+// heartbeating while omitting sid from Report.Shards, refreshing ReportAge to 0
+// on every report. It must block data-bearing followers only during the initial
+// CatchupStallTimeout window and then expire (staying unblocked across further
+// heartbeats) instead of blocking healthy followers forever.
+func TestCatchupWipeLimit_LiveUnmountedPeerExpiresAfterStallTimeout(t *testing.T) {
+	const stallTimeout = 2 * time.Second
+	cl := newWipeLimitCluster(t, stallTimeout)
+	cl.seedBothFollowersWithData()
+
+	reportPrimary := func() cluster.ReportReply {
+		sr := cl.primary.replica.BuildReport()
+		sr.HasLocalData = boolPtr(true)
+		reqStart := cl.clk.MonoNow()
+		reply, err := cl.coord.Report(cl.ctx, cluster.NodeReport{
+			NodeID:   cl.primary.id,
+			BootID:   cl.primary.bootID,
+			SentMono: reqStart,
+			Shards:   map[uint32]cluster.ShardReport{cl.shardID: sr},
+		})
+		require.NoError(t, err)
+		cl.primary.replica.OnEmptyPeerReport(cl.row.Term, reqStart, reply.EmptyPeerShards[cl.shardID])
+		return reply
+	}
+	reportUnmountedF2 := func() {
+		_, err := cl.coord.Report(cl.ctx, cluster.NodeReport{
+			NodeID:   cl.f2.id,
+			BootID:   cl.f2.bootID,
+			SentMono: cl.clk.MonoNow(),
+			Shards:   map[uint32]cluster.ShardReport{}, // shard failed to mount
+		})
+		require.NoError(t, err)
+	}
+
+	// f2 heartbeats every stallTimeout/4 omitting sid (ReportAge always ~0).
+	// During the first < stallTimeout window, f1 (with data) must be blocked.
+	for step := range 3 {
+		reportUnmountedF2()
+		pReply := reportPrimary()
+		require.Len(t, pReply.EmptyPeerShards[cl.shardID], 1)
+		require.Equal(t, cl.f2.id, pReply.EmptyPeerShards[cl.shardID][0].NodeID)
+
+		refused := cl.primary.replica.HandleCatchupStart(cl.ctx, cluster.CatchupStartReqMsg{
+			ShardID:           cl.shardID,
+			Epoch:             cl.row.Epoch,
+			Term:              cl.row.Term,
+			SessionID:         uint64(900 + step),
+			FollowerID:        cl.f1.id,
+			FollowerAddr:      cl.f1.addr,
+			NeedsFullSnapshot: true,
+			HasLocalData:      true,
+		})
+		require.False(t, refused.OK, "unmounted peer must block during initial grace window (step %d)", step)
+		require.Contains(t, refused.ErrMsg, "reason=empty_peer")
+		cl.clk.Advance(stallTimeout / 4)
+	}
+
+	// Cross stallTimeout while f2 STILL sends fresh heartbeats omitting sid!
+	cl.clk.Advance(stallTimeout / 4)
+	reportUnmountedF2()
+	pReplyExpired := reportPrimary()
+	require.Len(t, pReplyExpired.EmptyPeerShards[cl.shardID], 1, "coordinator still reports omitted peer")
+	require.Zero(t, pReplyExpired.EmptyPeerShards[cl.shardID][0].ReportAge, "heartbeat is fresh (ReportAge==0)")
+
+	require.Nil(t, cl.primary.replica.FullSnapshotBlockInfo(), "permanently unmounted live peer must expire after stallTimeout")
+	admitted := cl.primary.replica.HandleCatchupStart(cl.ctx, cluster.CatchupStartReqMsg{
+		ShardID:           cl.shardID,
+		Epoch:             cl.row.Epoch,
+		Term:              cl.row.Term,
+		SessionID:         910,
+		FollowerID:        cl.f1.id,
+		FollowerAddr:      cl.f1.addr,
+		NeedsFullSnapshot: true,
+		HasLocalData:      true,
+	})
+	require.True(t, admitted.OK, "f1 must be admitted once unmounted live peer exceeds stallTimeout: %s", admitted.ErrMsg)
+	_ = cl.primary.replica.HandleCatchupDone(cluster.CatchupDoneReqMsg{
+		ShardID:        cl.shardID,
+		SessionID:      admitted.SessionID,
+		FollowerID:     cl.f1.id,
+		FollowerBootID: cl.f1.bootID,
+		AppliedLSN:     admitted.SnapLSN,
+	})
+
+	// Further heartbeats from the still-unmounted f2 must NOT re-arm the block.
+	cl.clk.Advance(stallTimeout / 4)
+	reportUnmountedF2()
+	_ = reportPrimary()
+	require.Nil(t, cl.primary.replica.FullSnapshotBlockInfo(), "continued unmounted heartbeats must not re-block")
+}

@@ -445,6 +445,14 @@ func (a idemMemFileSnap) ResetFromSnapshot(term, snapLSN, prefixHash uint64) err
 	return mapIdemShardErr(a.s.rt.ResetFromSnapshot(context.Background(), term, snapLSN, prefixHash))
 }
 
+func (a idemMemFileSnap) stageEmptySnapshotForReset() error {
+	blob := encodeIdemDiskSnapshot(0, 0, 0, nil)
+	if err := a.WriteSnapshotChunk(SnapshotFamilyBlock, idemSnapFilename, 0, blob); err != nil {
+		return err
+	}
+	return a.FinalizeSnapshotFile(SnapshotFamilyBlock, idemSnapFilename, crc32.Checksum(blob, idemSnapCRC32Table))
+}
+
 func (a idemMemFileSnap) AbortSnapshotInstall() {
 	if !a.s.rt.Installing() {
 		return

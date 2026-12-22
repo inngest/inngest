@@ -17,6 +17,7 @@ import (
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/lockrank"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
@@ -856,6 +857,10 @@ func TestKVGroupContractQuarantineMarkerAndEngineAheadOfWAL(t *testing.T) {
 			}
 			switch kind {
 			case kvBackendMem:
+				// Write wipe.started so recovery enters the quarantine-wipe path
+				// (rather than A1 keep-data preservation) and exercises the
+				// crash-between-install-marker-and-local-wipe boundary.
+				require.NoError(t, installmarker.WriteNamed(h.metaFS, "wipe.started"))
 				_, mdb := h.openPool(t, nil)
 				failCfg.MemDB = mdb
 				failCfg.MetaFS = failMemSnapRemoveFS{SimFS: h.metaFS}

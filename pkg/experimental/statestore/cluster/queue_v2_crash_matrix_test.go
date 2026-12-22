@@ -733,6 +733,27 @@ func qv2CountColdCancelTombstones(t *testing.T, p *queueGroupPartition) (groupCa
 	return groupCancels, bulkCancels
 }
 
+func qv2CountColdGroupRows(t *testing.T, p *queueGroupPartition, groupID [16]byte) int {
+	t.Helper()
+	low := []byte{coldstore.FamilyGroup}
+	up := []byte{coldstore.FamilyGroup + 1}
+	it, err := p.coldIndex.NewIter(low, up)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, it.Close()) }()
+	count := 0
+	for valid := it.First(); valid; valid = it.Next() {
+		k := it.LogicalKey()
+		if len(k) < 1+16 || k[0] != coldstore.FamilyGroup {
+			continue
+		}
+		if groupID == ([16]byte{}) || [16]byte(k[1:17]) == groupID {
+			count++
+		}
+	}
+	require.NoError(t, it.Error())
+	return count
+}
+
 func qv2WaitAllReplicasApplied(t *testing.T, nodes map[string]*Node, nodeOrder []string, sid uint32, targetLSN uint64) {
 	t.Helper()
 	queueTCPWaitUntil(t, 12*time.Second, fmt.Sprintf("all replicas apply LSN %d", targetLSN), func() bool {
@@ -1680,10 +1701,15 @@ func TestQueueV2ClusterPostDrainResourceReturn(t *testing.T) {
 		require.NoError(t, err)
 		vm := qg.V2MetricsSnapshot()
 		require.Greater(t, vm.ColdLogDiskBytes, uint64(0), "replica %s must materialize coldlog bytes", nid)
+		require.Equal(t, 10, qv2CountColdGroupRows(t, p, cancelGrpA), "replica %s must materialize 0x78 rows for cancelGrpA before cancel", nid)
+		require.Equal(t, 10, qv2CountColdGroupRows(t, p, cancelGrpB), "replica %s must materialize 0x78 rows for cancelGrpB before cancel", nid)
 	}
 
-	// 2. Issue group cancels + pointer/bulk cancel so groupCancels and bulkCancels
-	// tombstones are persisted on all 3 replicas.
+	// 2. Issue group cancels + pointer/bulk cancel.
+	// With A11/C7 exact 0x78 group index and Single-Cut Step 2a eager sweep,
+	// CancelGroup sweeps the canceled groups' cold rows immediately on checkpoint
+	// and persists 0 legacy 0x7C|0x02 groupCancels tombstones, while
+	// QueueCancelPointer persists a 0x7C|0x03 bulkCancels tombstone until prune.
 	require.NoError(t, tc.client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{GroupScope: groupScope, GroupID: cancelGrpA}))
 	require.NoError(t, tc.client.QueueCancelGroup(ctx, stqueue.CancelGroupReq{GroupScope: groupScope, GroupID: cancelGrpB}))
 	require.NoError(t, tc.client.QueueCancelPointer(ctx, ptrColdBulkCancel))
@@ -1703,7 +1729,9 @@ func TestQueueV2ClusterPostDrainResourceReturn(t *testing.T) {
 		require.NoError(t, err)
 		p := qg.partition(partID)
 		gcCnt, bcCnt := qv2CountColdCancelTombstones(t, p)
-		require.GreaterOrEqual(t, gcCnt, 2, "replica %s must persist groupCancels before prune", nid)
+		require.Equal(t, 0, gcCnt, "replica %s A11/C7 eager 0x78 sweep must produce 0 groupCancels tombstones on checkpoint", nid)
+		require.Equal(t, 0, qv2CountColdGroupRows(t, p, cancelGrpA), "replica %s eager 0x78 sweep must remove cancelGrpA cold items on checkpoint", nid)
+		require.Equal(t, 0, qv2CountColdGroupRows(t, p, cancelGrpB), "replica %s eager 0x78 sweep must remove cancelGrpB cold items on checkpoint", nid)
 		require.GreaterOrEqual(t, bcCnt, 1, "replica %s must persist bulkCancels before prune", nid)
 	}
 
@@ -1908,6 +1936,7 @@ func TestQueueV2ClusterPostDrainResourceReturn(t *testing.T) {
 		gcCnt, bcCnt := qv2CountColdCancelTombstones(t, p)
 		require.Equal(t, 0, gcCnt, "replica %s groupCancels must be 0 after full drain", nid)
 		require.Equal(t, 0, bcCnt, "replica %s bulkCancels must be 0 after full drain", nid)
+		require.Equal(t, 0, qv2CountColdGroupRows(t, p, [16]byte{}), "replica %s 0x78 group index rows must be 0 after full drain", nid)
 
 		require.Equal(t, uint64(0), qg.WALReclaimFloor(), "replica %s WALReclaimFloor must be 0 (unpinned) after drain", nid)
 		head := max(qg.DurableLSN(), qg.CommittedLSN(), qg.AppliedLSN())

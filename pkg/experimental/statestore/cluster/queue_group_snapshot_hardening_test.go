@@ -2169,7 +2169,16 @@ func TestQueueGroupSnapshotAdversarialFixes(t *testing.T) {
 			})
 			require.NoError(t, err)
 		}
+		// CancelGroup deletes the 6 cancel-* items (eagerly swept by A11/C7),
+		// and a windowed BulkCancel on an unused scope keeps tracker.hasAnyCancels()
+		// true across FreezePartition's checkpoint so SetRole(Follower->Primary)
+		// triggers real dirtyCheckpoint == true on the StateFrozen partition.
 		require.NoError(t, src.group.CancelGroup(ctx, partFrozen, epoch, stqueue.CancelGroupReq{GroupID: grp2}))
+		require.NoError(t, src.group.BulkCancel(ctx, partFrozen, epoch, stqueue.BulkCancelReq{
+			GroupScope: makeTestGroup(108),
+			StartMS:    baseTime,
+			EndMS:      baseTime + 600_000,
+		}))
 		require.NoError(t, src.group.FlushPendingReplicatedContext(ctx))
 
 		// Freeze both partitions (StateFrozen in Pebble).

@@ -6,8 +6,61 @@ import (
 	"sync"
 	"time"
 
+	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
+
+type ackRouteKey struct {
+	isLogical bool
+	partID    partition.PartitionID
+	shardID   uint32
+}
+
+// ackRouteKeyForReq returns the independent backend routing unit for req,
+// matching ClusterClient.AckLeaseBatch's grouping (v2 LogicalToken.PartitionID
+// or legacy v1 top-20-bit ShardID from LeaseToken). LocalBackend and synthetic
+// unit-test tokens without shard/partition bits all map to the same zero key.
+func ackRouteKeyForReq(req stqueue.AckLeaseReq) ackRouteKey {
+	if req.LogicalToken.PartitionID != 0 || req.LogicalToken.OwnershipEpoch != 0 || req.LogicalToken.Token != 0 {
+		return ackRouteKey{isLogical: true, partID: req.LogicalToken.PartitionID}
+	}
+	return ackRouteKey{shardID: stqueue.ShardIDFromLeaseToken(req.LeaseToken)}
+}
+
+func partitionBatchByRoute(batch []*ackEntry) [][]*ackEntry {
+	if len(batch) <= 1 {
+		return [][]*ackEntry{batch}
+	}
+	firstKey := ackRouteKeyForReq(batch[0].req)
+	splitIdx := -1
+	for i := 1; i < len(batch); i++ {
+		if ackRouteKeyForReq(batch[i].req) != firstKey {
+			splitIdx = i
+			break
+		}
+	}
+	if splitIdx < 0 {
+		return [][]*ackEntry{batch}
+	}
+
+	groups := make([][]*ackEntry, 0, 4)
+	firstGroup := make([]*ackEntry, splitIdx, len(batch))
+	copy(firstGroup, batch[:splitIdx])
+	groups = append(groups, firstGroup)
+	groupIdx := map[ackRouteKey]int{firstKey: 0}
+
+	for i := splitIdx; i < len(batch); i++ {
+		key := ackRouteKeyForReq(batch[i].req)
+		gi, ok := groupIdx[key]
+		if !ok {
+			gi = len(groups)
+			groupIdx[key] = gi
+			groups = append(groups, make([]*ackEntry, 0, 1))
+		}
+		groups[gi] = append(groups[gi], batch[i])
+	}
+	return groups
+}
 
 type ackEntry struct {
 	req   stqueue.AckLeaseReq
@@ -180,12 +233,34 @@ func (b *ackBatcher) onTimer(gen uint64) {
 	}
 	b.mu.Unlock()
 
-	for _, batch := range batches {
-		b.flushBatch(batch)
+	if len(batches) == 0 {
+		return
 	}
+	for _, batch := range batches[1:] {
+		go b.flushBatch(batch)
+	}
+	b.flushBatch(batches[0])
 }
 
 func (b *ackBatcher) flushBatch(batch []*ackEntry) {
+	if len(batch) == 0 {
+		return
+	}
+	// Partition cross-shard / cross-partition batches and dispatch each target
+	// concurrently so a slow or frozen primary on one shard never head-of-line
+	// blocks ack deliveries for healthy sibling shards.
+	groups := partitionBatchByRoute(batch)
+	if len(groups) == 1 {
+		b.flushRouteBatch(groups[0])
+		return
+	}
+	for _, group := range groups[1:] {
+		go b.flushRouteBatch(group)
+	}
+	b.flushRouteBatch(groups[0])
+}
+
+func (b *ackBatcher) flushRouteBatch(batch []*ackEntry) {
 	if len(batch) == 0 {
 		return
 	}

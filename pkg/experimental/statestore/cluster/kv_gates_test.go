@@ -555,8 +555,9 @@ func TestGateKVEngineBoundaryMutations(t *testing.T) {
 				_ = coord2.Close()
 			}()
 
-			gotMeta, gotVal, gErr := sh2.Table().Get(ctx, trackedKey, nil)
-			if gErr != nil {
+			if tbl2 := sh2.Table(); tbl2 == nil {
+				recoveryErr = fmt.Errorf("committed key lost after power-loss recovery: shard entered catchup (needsCatchup=%v)", sh2.NeedsCatchup())
+			} else if gotMeta, gotVal, gErr := tbl2.Get(ctx, trackedKey, nil); gErr != nil {
 				recoveryErr = fmt.Errorf("committed key lost after power-loss recovery: %w", gErr)
 			} else if gotMeta.Version != m1.Version || !bytes.Equal(gotVal, wantVal) {
 				recoveryErr = fmt.Errorf("committed key mismatch after recovery: meta=%+v", gotMeta)

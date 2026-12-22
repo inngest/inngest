@@ -376,3 +376,84 @@ func TestQueueClusterUnmountPreservesKeptData(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, ents, 1, "unmountShard must preserve Pebble partitions of a kept-data replica")
 }
+
+// Regression test for P2-B: when EVERY replica of a shard holds KeptData (no
+// healthy or empty replica exists), ForceElectAllowDataLoss must still reject
+// while other replicas remain in the shard (protecting their kept files under
+// A14/RB-13), and once the operator removes the other replicas from the shard
+// (without removing any node from the cluster), ForceElectAllowDataLoss on the
+// sole remaining kept replica must succeed, reset its kept state cleanly, open
+// as primary, and serve new traffic.
+func TestQueueClusterAllKeptShardRecoverableViaForceElectAllowDataLoss(t *testing.T) {
+	c := newKeepCluster(t)
+	for _, id := range c.nodeOrder {
+		c.crashWithGap(id, 2)
+	}
+	for _, id := range c.nodeOrder {
+		c.reopenNode(id)
+	}
+	c.waitKept(c.nodeOrder...)
+	c.requireNoPrimaryFor(1000 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	tbl := c.coord.Table()
+	sr, ok := tbl.Shard(c.sid)
+	require.True(t, ok)
+	survivor := sr.Primary
+	var others []string
+	for _, id := range sr.Replicas {
+		if id != survivor {
+			others = append(others, id)
+		}
+	}
+	require.Len(t, others, 2)
+
+	// While other replicas remain in the shard, ForceElectAllowDataLoss on a
+	// kept-data candidate MUST still be rejected with an RB-13 error.
+	err := c.client.ForceElectAllowDataLoss(ctx, c.sid, survivor)
+	require.ErrorIs(t, err, ErrInvalidCommand)
+	require.ErrorContains(t, err, "RB-13")
+
+	// Remove the two non-primary kept replicas from the shard (NO CmdRemoveNode).
+	for _, id := range others {
+		cur, exists := c.coord.Table().Shard(c.sid)
+		require.True(t, exists)
+		if slices.Contains(cur.InSync, id) {
+			require.NoError(t, c.client.ForceRemoveMember(ctx, c.sid, id))
+		}
+		cur, exists = c.coord.Table().Shard(c.sid)
+		require.True(t, exists)
+		_, err = c.coord.Propose(ctx, Command{
+			Type:          CmdRemoveReplica,
+			ShardID:       c.sid,
+			ExpectedEpoch: cur.Epoch,
+			NodeID:        id,
+		})
+		require.NoError(t, err)
+	}
+
+	// Non-lossy ForceElect on the sole remaining kept replica MUST still fail.
+	err = c.client.ForceElect(ctx, c.sid, survivor)
+	require.ErrorIs(t, err, ErrInvalidCommand)
+	require.ErrorContains(t, err, "RB-13")
+
+	// ForceElectAllowDataLoss on the sole remaining kept replica MUST succeed!
+	require.NoError(t, c.client.ForceElectAllowDataLoss(ctx, c.sid, survivor))
+
+	// Wait for survivor to clear its kept state, promote, confirm term barrier, and open.
+	queueTCPWaitUntil(t, 20*time.Second, "sole kept replica resets and opens as primary", func() bool {
+		rep := c.nodes[survivor].Replica(c.sid)
+		return rep != nil && rep.Mode() == ModePrimary && rep.IsOpen() && c.kept(survivor) == nil
+	})
+
+	// Survivor must now serve live writes cleanly!
+	_, err = c.client.QueueEnqueue(ctx, stqueue.EnqueueReq{
+		Pointer: c.ptr,
+		ItemID:  []byte("post-all-kept-recovery-job"),
+		AtMS:    c.clk.NowMS() + 600_000,
+		Payload: qv2MakeRealisticPayload('R', 999, 1),
+	})
+	require.NoError(t, err)
+}

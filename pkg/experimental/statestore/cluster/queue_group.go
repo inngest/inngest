@@ -1217,7 +1217,7 @@ func OpenQueueGroup(cfg QueueGroupConfig) (*QueueGroup, error) {
 		pebbleDB:           cfg.PebbleDB,
 		memDB:              cfg.MemDB,
 		markerMgr:          markerMgr,
-		metaFS:             cfg.MetaFS,
+		metaFS:             normalizeFileStore(cfg.MetaFS),
 		deferEngineApply:   cfg.DeferEngineApply,
 		arenaBudget:        cfg.ArenaBudget,
 		readPool:           cfg.ReadBufferPool,
@@ -1612,7 +1612,7 @@ func (g *QueueGroup) HasPendingReplicaDigest() bool {
 // expired migration sessions awaiting the 1s queue maintenance pass.
 // Checkpoint and WAL reclaim readiness are tracked separately via reclaimDirty.
 func (g *QueueGroup) HasMaintenanceWork() bool {
-	if g == nil || g.rt == nil || g.rt.Closed() {
+	if g == nil || g.rt == nil || g.rt.Closed() || g.rt.NeedsCatchup() || g.rt.Installing() || g.rt.Wiping() {
 		return false
 	}
 	if uerr := g.rt.UnhealthyError(); uerr != nil && !isRecoverableSpacePressureErr(uerr) {
@@ -1634,8 +1634,14 @@ func (g *QueueGroup) HasMaintenanceWork() bool {
 		if p.coldStore != nil && (p.coldStore.NeedsSSTFlush() || p.coldStore.Stats().PendingDeltaEntries > 0) {
 			return true
 		}
-		if p.qv2 != nil && p.qv2.PendingCutSize() >= g.pendingCutThreshold() {
-			return true
+		if p.qv2 != nil {
+			pendingCut := p.qv2.PendingCutSize()
+			if pendingCut >= g.pendingCutThreshold() {
+				return true
+			}
+			if pendingCut > 0 && p.coldStore != nil && p.coldStore.DiskStats().SealedSegments > 0 {
+				return true
+			}
 		}
 		for _, seg := range p.coldLog.ListSegments() {
 			if !seg.Sealed {
@@ -1989,8 +1995,12 @@ func (g *QueueGroup) pendingCutThreshold() int {
 	return defaultPendingCutCheckpointThreshold
 }
 
-func (g *QueueGroup) hasPendingCutThreshold() bool {
+func (g *QueueGroup) needsPreGCCheckpoint() bool {
+	if g == nil || g.rt == nil || g.rt.Closed() || g.rt.NeedsCatchup() || g.rt.Installing() || g.rt.Wiping() {
+		return false
+	}
 	thresh := g.pendingCutThreshold()
+	spacePressure := isRecoverableSpacePressureErr(g.UnhealthyError())
 	for _, p := range g.sortedPartitionsSnapshot() {
 		if p.retired.Load() || p.qv2 == nil {
 			continue
@@ -2001,7 +2011,14 @@ func (g *QueueGroup) hasPendingCutThreshold() bool {
 		if skip {
 			continue
 		}
-		if p.qv2.PendingCutSize() >= thresh {
+		pendingCut := p.qv2.PendingCutSize()
+		if pendingCut == 0 {
+			continue
+		}
+		if pendingCut >= thresh || spacePressure {
+			return true
+		}
+		if p.coldStore != nil && p.coldStore.DiskStats().SealedSegments > 0 {
 			return true
 		}
 	}
@@ -2032,11 +2049,12 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 			firstErr = e
 		}
 	}
-	// Trigger an early checkpoint before GC when any active partition's
-	// Single-Cut overlay reaches the threshold (default 64,000 entries, ~3-6 MiB)
-	// so sustained cold drains keep overlay memory bounded and unblock segment
-	// recycling in the same maintenance tick.
-	if g.hasPendingCutThreshold() {
+	// Trigger an early checkpoint before GC when any active partition has a
+	// Single-Cut overlay that either reached the threshold (default 64,000
+	// entries, ~3-6 MiB), is under recoverable space pressure, or has sealed
+	// coldlog segments whose recycling is blocked until pending deletes/cancels
+	// commit. Idle ticks (PendingCutSize == 0) remain O(1) with zero checkpoints.
+	if g.needsPreGCCheckpoint() {
 		if _, cerr := g.Checkpoint(ctx); cerr != nil {
 			recordErr(cerr)
 		}
@@ -6280,7 +6298,7 @@ func (e *queueGroupEngine) WipeLocal() error {
 	return nil
 }
 
-func (e *queueGroupEngine) KeepFS() sys.FileStore { return e.group.metaFS }
+func (e *queueGroupEngine) KeepFS() sys.FileStore { return normalizeFileStore(e.group.metaFS) }
 
 func (e *queueGroupEngine) KeepLocal() error {
 	e.group.closeAllMigrationSessions()

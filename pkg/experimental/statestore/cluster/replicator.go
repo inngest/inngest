@@ -4219,6 +4219,7 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 			p.mu.Unlock()
 			return false, true, false, false, false
 		}
+		inSync := p.inSync
 		inQuorum := p.inSync || p.tableExpanding
 		wasExpanding := p.expanding || p.tableExpanding
 		if inQuorum {
@@ -4238,6 +4239,9 @@ func (r *Replicator) dispatchOrHeartbeatWhenIdle(
 			p.nextLSN = minTail
 		}
 		p.mu.Unlock()
+		if inSync {
+			r.signalPeerFailure()
+		}
 		if wasExpanding {
 			r.recordExpandingNeedCatchup(p.peerID)
 		}

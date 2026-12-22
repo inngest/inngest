@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"reflect"
 	"slices"
 	"strconv"
 	"sync"
@@ -419,7 +420,7 @@ func OpenKVGroup(cfg KVGroupConfig) (*KVGroup, error) {
 		wrapEngine:        cfg.wrapEngine,
 		healthStatsFn:     cfg.healthStatsFn,
 		markerMgr:         markerMgr,
-		metaFS:            cfg.MetaFS,
+		metaFS:            normalizeFileStore(cfg.MetaFS),
 		overlayBytes:      overlayLimit,
 		applyBatchBytes:   cfg.ApplyBatchBytes,
 		deferEngineApply:  cfg.DeferEngineApply,
@@ -3047,7 +3048,18 @@ func (e *kvGroupEngine) WipeLocal() error {
 	return nil
 }
 
-func (e *kvGroupEngine) KeepFS() sys.FileStore { return e.group.metaFS }
+func normalizeFileStore(fs sys.FileStore) sys.FileStore {
+	if fs == nil {
+		return nil
+	}
+	v := reflect.ValueOf(fs)
+	if v.Kind() == reflect.Ptr && v.IsNil() {
+		return nil
+	}
+	return fs
+}
+
+func (e *kvGroupEngine) KeepFS() sys.FileStore { return normalizeFileStore(e.group.metaFS) }
 
 func (e *kvGroupEngine) KeepLocal() error {
 	e.group.closeAllMigrationSessions()

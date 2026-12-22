@@ -457,8 +457,8 @@ func TestWithCommitTrackingAndStartFencedNoUncommittedLeakAcrossRestarts(t *test
 		t.Fatalf("FlushRun: %v", err)
 	}
 	_, committedAnchorLSN, _, committedAnchorHash := eng1.WALState()
-	if err := eng1.rt.WAL().SetCheckpoint(1, committedAnchorLSN+1); err != nil {
-		t.Fatalf("SetCheckpoint: %v", err)
+	if _, err := eng1.ReclaimWAL(0); err != nil {
+		t.Fatalf("ReclaimWAL: %v", err)
 	}
 
 	// Append an uncommitted RecDeleteRun for the cold run directly to the WAL

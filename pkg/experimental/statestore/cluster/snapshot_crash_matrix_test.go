@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
 	kvengine "github.com/inngest/inngest/pkg/experimental/statestore/kvstore/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
@@ -2097,7 +2098,12 @@ func runMatrixScenario2DoubleCrash(t *testing.T, f snapMatrixFactory, seed uint6
 		recv.opts.startFenced = true
 
 		// Reopen #1: fail during quarantine move/wipe AFTER the durable marker is
-		// written -> Crash #1 mid-quarantine.
+		// written -> Crash #1 mid-quarantine. For factories backed by a KeepFS
+		// (run, idem_mem, kv_mem), pre-write wipe.started so recovery enters the
+		// quarantine-wipe path rather than A1 keep-data preservation.
+		if recv.rawEngFS != nil && (f.id == snapFactoryRun || f.id == snapFactoryIdemMem || f.id == snapFactoryKVMem) {
+			require.NoError(t, installmarker.WriteNamed(recv.rawEngFS, "wipe.started"))
+		}
 		quarantineErr := errors.New("injected crash mid-quarantine")
 		var engHooks matrixSimFSHooks
 		var pebHooks matrixVFSHooks

@@ -1317,7 +1317,9 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 		// Never short-circuit on executor-clock IsLeased(s.clock.Now()): let
 		// AckLease validate (itemHash, leaseToken) authoritatively on the primary.
 		leaseToken, logicalToken = decodeLease(*i.LeaseID)
-		if leaseToken == 0 && o.MatchItemLease {
+		if leaseToken == 0 {
+			// A caller that supplied a LeaseID is acknowledging a specific lease
+			// incarnation; never fall through to an unleased delete by ID.
 			return queue.ErrQueueItemLeaseMismatch
 		}
 	} else if o.MatchItemLease {
@@ -1345,25 +1347,23 @@ func (s *Shard) Dequeue(ctx context.Context, i queue.QueueItem, opts ...queue.De
 			if o.MatchItemLease {
 				return queue.ErrQueueItemLeaseMismatch
 			}
-			// Fall back to unleased deletion if the item is still live unleased.
-			// UnleasedOnly ensures a stale worker never deletes an item that
-			// another worker has re-leased after lease expiry/scavenge.
-			merr := s.client.MutateItemByID(ctx, stqueue.MutateItemByIDReq{
-				ItemIDHash:       itemHash,
-				GroupScope:       s.groupScopeForItem(ctx, i),
-				Delete:           true,
-				UnleasedOnly:     true,
-				IdempotencyTTLMS: seenTTLMS,
+			// Never fall back to unleased MutateItemByID(Delete: true): a late
+			// ack with a stale LeaseID must never delete a newer job re-enqueued
+			// with the same ID (e.g., cron/loop iterations) or a scavenged/re-leased
+			// item. Do a read-only existence check solely to distinguish an already-
+			// dequeued item (ErrQueueItemNotFound, safe on retries / process.go) from
+			// a live item owned by another lease or newer generation (ErrQueueItemLeaseMismatch).
+			_, gerr := s.client.GetItem(ctx, stqueue.GetItemReq{
+				ItemIDHash: itemHash,
+				GroupScope: s.groupScopeForItem(ctx, i),
 			})
-			if errors.Is(merr, stqueue.ErrItemLeased) {
-				return queue.ErrQueueItemLeaseMismatch
-			}
-			if errors.Is(merr, stqueue.ErrNotFound) {
+			if errors.Is(gerr, stqueue.ErrNotFound) {
 				return queue.ErrQueueItemNotFound
 			}
-			if merr != nil {
-				return merr
+			if gerr != nil {
+				return gerr
 			}
+			return queue.ErrQueueItemLeaseMismatch
 		} else if err != nil {
 			return err
 		}
@@ -1395,6 +1395,10 @@ func (s *Shard) DequeueByJobID(ctx context.Context, jobID string) error {
 		}
 		return err
 	}
+	// DequeueByJobID is an administrative/unconditional delete by job ID, not a
+	// worker lease acknowledgment; clear LeaseID so it deletes via MutateItemByID
+	// even if a concurrent lease expires between LoadQueueItem and Dequeue.
+	item.LeaseID = nil
 	if err := s.Dequeue(ctx, *item); err != nil && !errors.Is(err, queue.ErrQueueItemNotFound) {
 		return err
 	}

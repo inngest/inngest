@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
+	"path/filepath"
 	"sync"
 
+	"github.com/cockroachdb/pebble/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/pebblesnap"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
@@ -336,4 +339,66 @@ func (a idemPebbleFileSnap) AbortSnapshotInstall() {
 		return
 	}
 	_ = a.s.rt.AbortSnapshotInstall()
+}
+
+func (a idemPebbleFileSnap) stageEmptySnapshotForReset() error {
+	if a.s.rt.Closed() {
+		return engine.ErrEngineClosed
+	}
+	if !a.s.rt.Installing() {
+		return errors.New("cluster: idem pebble snapshot install is not active")
+	}
+	p := a.s.pebble
+	if p == nil {
+		return nil
+	}
+	var installDir string
+	if err := func() error {
+		p.writeMu.Lock()
+		defer p.writeMu.Unlock()
+		installDir = p.mgr.InstallDirPath()
+		db, err := p.compactions.Open(installDir, &pebble.Options{
+			FS:                 p.fs,
+			Cache:              p.cache,
+			DisableWAL:         true,
+			FormatMajorVersion: pebble.FormatNewest,
+			Logger:             idemQuietLogger{},
+		})
+		if err != nil {
+			return fmt.Errorf("cluster: stage empty idem pebble db %s: %w", installDir, err)
+		}
+		if err := db.Close(); err != nil {
+			return fmt.Errorf("cluster: close staged empty idem pebble db %s: %w", installDir, err)
+		}
+		return nil
+	}(); err != nil {
+		return err
+	}
+	names, err := p.fs.List(installDir)
+	if err != nil {
+		return fmt.Errorf("cluster: list staged empty idem pebble db %s: %w", installDir, err)
+	}
+	crcTable := crc32.MakeTable(crc32.Castagnoli)
+	for _, name := range names {
+		if name == "LOCK" {
+			continue
+		}
+		f, err := p.fs.Open(filepath.Join(installDir, name))
+		if err != nil {
+			return fmt.Errorf("cluster: open staged empty idem pebble file %s: %w", name, err)
+		}
+		h := crc32.New(crcTable)
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return fmt.Errorf("cluster: hash staged empty idem pebble file %s: %w", name, copyErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("cluster: close staged empty idem pebble file %s: %w", name, closeErr)
+		}
+		if err := a.FinalizeSnapshotFile(SnapshotFamilyBlock, name, h.Sum32()); err != nil {
+			return fmt.Errorf("cluster: finalize staged empty idem pebble file %s: %w", name, err)
+		}
+	}
+	return nil
 }

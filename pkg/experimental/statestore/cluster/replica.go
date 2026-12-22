@@ -1364,6 +1364,71 @@ func (r *Replica) canClearEmptyDiskCatchupForPromotion(shard ShardRow) bool {
 	return walTerm == 0 && walLSN == 0
 }
 
+// emptySnapshotResetStager is optionally implemented by FileSnapshotStores that
+// support staging an empty LSN-0 snapshot cut during sole-replica AllowDataLoss
+// kept-data recovery (RB-13 / P2-B).
+type emptySnapshotResetStager interface {
+	stageEmptySnapshotForReset() error
+}
+
+func hasOtherNonRemovedReplica(tbl *Table, shard ShardRow, selfID string) bool {
+	for _, id := range shard.Replicas {
+		if id == selfID {
+			continue
+		}
+		if tbl != nil {
+			if row, exists := tbl.Node(id); exists && row.Removed {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// canResetKeptDataForForceElect reports whether an explicit ForceElect with
+// AllowDataLoss (MinCommittedTerm == 0) on the sole remaining non-removed
+// replica may wipe and reset a kept-data / install-marker store to empty at
+// LSN 0 so an all-kept shard can recover without deleting the node.
+func (r *Replica) canResetKeptDataForForceElect(tbl *Table, shard ShardRow) bool {
+	if r.walHalted() || r.storeUnhealthy() != nil || shard.MinCommittedTerm != 0 {
+		return false
+	}
+	if len(shard.InSync) != 1 || shard.InSync[0] != r.nodeID {
+		return false
+	}
+	if hasOtherNonRemovedReplica(tbl, shard, r.nodeID) {
+		return false
+	}
+	rt := r.storeRuntime()
+	if rt == nil || r.snap == nil {
+		return false
+	}
+	if _, ok := r.snap.(emptySnapshotResetStager); !ok {
+		return false
+	}
+	return rt.KeptData() != nil || rt.NeedsCatchup()
+}
+
+func (r *Replica) resetKeptDataToEmptyForForceElect() error {
+	if err := r.snap.WipeForInstall(); err != nil {
+		return fmt.Errorf("cluster: wipe kept data for force-elect: %w", err)
+	}
+	if stager, ok := r.snap.(emptySnapshotResetStager); ok {
+		if err := stager.stageEmptySnapshotForReset(); err != nil {
+			r.snap.AbortSnapshotInstall()
+			return fmt.Errorf("cluster: stage empty snapshot for force-elect: %w", err)
+		}
+	}
+	if err := r.snap.ResetFromSnapshot(0, 0, 0); err != nil {
+		r.snap.AbortSnapshotInstall()
+		return fmt.Errorf("cluster: reset empty snapshot for force-elect: %w", err)
+	}
+	r.follower.SetNeedsCatchup(false)
+	r.setLocalDataWiped(false)
+	return nil
+}
+
 // NeedsPromotionRetry reports whether this replica is designated as primary in
 // shard but is currently idle in ModeInit (neither promoted nor actively
 // promoting, not transferring, and not blocked by storage errors or catchup),
@@ -1373,18 +1438,20 @@ func (r *Replica) NeedsPromotionRetry(shard ShardRow) bool {
 	if r.walHalted() || r.storeUnhealthy() != nil || r.closedAtTerm(shard.Term) {
 		return false
 	}
-	if (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) {
-		return false
-	}
-	if r.follower.NeedsCatchup() {
-		soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
-		if !soleInSync || (r.follower.HasFatalDivergence() && !r.canClearEmptyDiskCatchupForPromotion(shard)) {
-			return false
-		}
-	}
 	ps := r.primarySnap.Load()
 	if ps == nil {
 		return false
+	}
+	if !r.canResetKeptDataForForceElect(ps.table, shard) {
+		if (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) {
+			return false
+		}
+		if r.follower.NeedsCatchup() {
+			soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
+			if !soleInSync || (r.follower.HasFatalDivergence() && !r.canClearEmptyDiskCatchupForPromotion(shard)) {
+				return false
+			}
+		}
 	}
 	return ps.mode == ModeInit &&
 		!ps.promoting &&
@@ -2111,7 +2178,7 @@ func (r *Replica) applyTableLocked(ctx context.Context, tbl *Table, replies []ch
 
 func (r *Replica) startPromotionLocked(ctx context.Context, tbl *Table, shard ShardRow, replies []chan applyTableReply) {
 	waitCatchupDone := r.detachFollowerCatchupLocked()
-	if waitCatchupDone == nil && r.NeedsCatchup() {
+	if waitCatchupDone == nil && r.NeedsCatchup() && !r.canResetKeptDataForForceElect(tbl, shard) {
 		engNeedsCatchup := (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) || r.storeUnhealthy() != nil
 		soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
 		if soleInSync && !engNeedsCatchup {
@@ -2231,7 +2298,7 @@ func (r *Replica) runPromotionTask(
 			r.postPromoteFailed(opID, promotedTerm, ErrTermStale)
 			return
 		}
-		if r.NeedsCatchup() {
+		if r.NeedsCatchup() && !r.canResetKeptDataForForceElect(tbl, shard) {
 			engNeedsCatchup := (r.snap != nil && r.snap.NeedsCatchup()) || (r.idem != nil && r.idem.NeedsCatchup()) || r.storeUnhealthy() != nil
 			soleInSync := len(shard.InSync) == 1 && shard.InSync[0] == r.nodeID
 			if soleInSync && !engNeedsCatchup {
@@ -2251,6 +2318,13 @@ func (r *Replica) runPromotionTask(
 	if opCtx.Err() != nil {
 		r.postPromoteFailed(opID, promotedTerm, ErrTermStale)
 		return
+	}
+
+	if r.NeedsCatchup() && r.canResetKeptDataForForceElect(tbl, shard) {
+		if err := r.resetKeptDataToEmptyForForceElect(); err != nil {
+			r.postPromoteFailed(opID, promotedTerm, err)
+			return
+		}
 	}
 
 	r.follower.UpdateMembership(shard.Epoch, shard.Term)

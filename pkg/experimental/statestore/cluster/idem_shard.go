@@ -477,17 +477,19 @@ func NewIdemStore(cfg IdemStoreConfig) (*IdemStore, error) {
 	}
 	w := shard.ResolveWAL(cfg.WAL, cfg.WALCoord)
 
+	snapFS := normalizeFileStore(cfg.SnapFS)
+	keepFS := normalizeFileStore(cfg.KeepFS)
 	s := &IdemStore{
 		shardID:    cfg.ShardID,
 		clock:      clk,
 		logger:     cfg.Logger,
 		wal:        w,
-		snapFS:     cfg.SnapFS,
-		keepFS:     cfg.KeepFS,
+		snapFS:     snapFS,
+		keepFS:     keepFS,
 		defaultTTL: cfg.DefaultTTL,
 	}
 	if s.keepFS == nil && cfg.PebbleDir == "" {
-		s.keepFS = cfg.SnapFS
+		s.keepFS = snapFS
 	}
 	for i := range s.stripes {
 		s.stripes[i].entries = make(map[idemMapKey]idemEntry)

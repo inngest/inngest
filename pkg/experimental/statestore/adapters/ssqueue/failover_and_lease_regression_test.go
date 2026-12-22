@@ -604,3 +604,119 @@ func TestKVErrorFailsClosedOnMigrationLock(t *testing.T) {
 		require.Equal(t, zeroScope, gotScopes[2], "ItemExists with bucketFn must pass zero GroupScope")
 	})
 }
+
+// TestLateAckNeverDeletesNewerJobWithSameID verifies the P0 fix in
+// Shard.Dequeue: when Worker A's lease expires, Worker B completes that job and
+// enqueues a newer unleased iteration with the exact same job ID (e.g. a loop
+// or cron job), Worker A's late Dequeue(qiWorkerA) WITHOUT DequeueMatchItemLease
+// MUST NOT fall back to unleased deletion and delete the newer job.
+func TestLateAckNeverDeletesNewerJobWithSameID(t *testing.T) {
+	for _, batched := range []bool{false, true} {
+		name := "direct"
+		if batched {
+			name = "batched"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			baseTime := time.Date(2026, 12, 22, 8, 0, 0, 0, time.UTC)
+			clk := sim.NewSimClock(baseTime)
+
+			lb, err := ssqueue.NewLocalBackend(ctx, "",
+				ssqueue.WithClock(clk),
+				ssqueue.WithIdempotencyTTL(0),
+				ssqueue.WithMaintenanceInterval(time.Hour),
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, lb.Close()) })
+
+			opts := []ssqueue.Option{
+				ssqueue.WithClock(clk),
+				ssqueue.WithIdempotencyTTL(0),
+			}
+			if batched {
+				opts = append(opts, ssqueue.WithAckBatchSize(4), ssqueue.WithAckBatchWindow(5*time.Millisecond))
+			}
+			sh, err := ssqueue.NewCluster(lb, ssqueue.NewMemKV(clk), opts...)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sh.Close()) })
+
+			acctID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+			scope := queue.Scope{AccountID: acctID, EnvID: envID, FunctionID: fnID}
+			const loopJobID = "loop-job-same-id"
+			noIdem := time.Duration(0)
+
+			// 1. Enqueue generation 1 of the loop job and lease it as Worker A.
+			run1 := ulid.Make()
+			qi1, err := sh.EnqueueItem(ctx, queue.QueueItem{
+				ID:          loopJobID,
+				FunctionID:  fnID,
+				WorkspaceID: envID,
+				Data:        makeItem(acctID, envID, fnID, run1, loopJobID, queue.KindStart),
+			}, baseTime, queue.EnqueueOpts{IdempotencyPeriod: &noIdem})
+			require.NoError(t, err)
+
+			leaseA, err := sh.Lease(ctx, qi1, 5*time.Second, clk.Now())
+			require.NoError(t, err)
+			require.NotNil(t, leaseA)
+			qiWorkerA := qi1
+			qiWorkerA.LeaseID = leaseA
+
+			// 2. Worker A stalls; lease expires and scavenges; Worker B leases,
+			// completes, and dequeues generation 1.
+			clk.Advance(6 * time.Second)
+			scavenged, err := sh.Scavenge(ctx, 16)
+			require.NoError(t, err)
+			require.Equal(t, 1, scavenged)
+
+			leaseB, err := sh.Lease(ctx, qi1, 30*time.Second, clk.Now())
+			require.NoError(t, err)
+			require.NotNil(t, leaseB)
+			qiWorkerB := qi1
+			qiWorkerB.LeaseID = leaseB
+			require.NoError(t, sh.Dequeue(ctx, qiWorkerB, queue.DequeueMatchItemLease()))
+
+			// Sanity: while no newer job exists, late Worker A ack without
+			// MatchItemLease returns ErrQueueItemNotFound (preserving process.go
+			// and failover retry handling).
+			require.ErrorIs(t, sh.Dequeue(ctx, qiWorkerA), queue.ErrQueueItemNotFound)
+
+			// 3. Enqueue generation 2 with the exact same job ID (unleased).
+			run2 := ulid.Make()
+			qi2, err := sh.EnqueueItem(ctx, queue.QueueItem{
+				ID:          loopJobID,
+				FunctionID:  fnID,
+				WorkspaceID: envID,
+				Data:        makeItem(acctID, envID, fnID, run2, loopJobID, queue.KindStart),
+			}, clk.Now().Add(10*time.Second), queue.EnqueueOpts{IdempotencyPeriod: &noIdem})
+			require.NoError(t, err)
+
+			// 4. Stale Worker A wakes up and calls Dequeue WITHOUT MatchItemLease.
+			// It MUST fail with ErrQueueItemLeaseMismatch and leave gen 2 intact!
+			err = sh.Dequeue(ctx, qiWorkerA)
+			require.ErrorIs(t, err, queue.ErrQueueItemLeaseMismatch,
+				"late ack must not delete a newer unleased job with the same ID")
+
+			// A zero-token non-nil LeaseID must also never delete the newer job.
+			zeroTokLease := ssqueue.EncodeLeaseID(clk.Now().Add(time.Minute).UnixMilli(), 0, 0)
+			qiZeroLease := qi2
+			qiZeroLease.LeaseID = &zeroTokLease
+			require.ErrorIs(t, sh.Dequeue(ctx, qiZeroLease), queue.ErrQueueItemLeaseMismatch)
+
+			// 5. Generation 2 MUST still exist, carry run2, and be leaseable + runnable.
+			loaded, err := sh.LoadQueueItem(ctx, qi2.ID)
+			require.NoError(t, err)
+			require.Equal(t, run2, loaded.Data.Identifier.RunID, "newer generation must remain untouched")
+
+			clk.Advance(11 * time.Second)
+			leaseGen2, err := sh.Lease(ctx, qi2, 30*time.Second, clk.Now())
+			require.NoError(t, err)
+			require.NotNil(t, leaseGen2)
+			qi2.LeaseID = leaseGen2
+			require.NoError(t, sh.Dequeue(ctx, qi2, queue.DequeueMatchItemLease()))
+
+			exists, err := sh.ItemExists(ctx, scope, qi2.ID)
+			require.NoError(t, err)
+			require.False(t, exists)
+		})
+	}
+}

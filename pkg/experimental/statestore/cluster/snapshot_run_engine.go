@@ -2,7 +2,10 @@ package cluster
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"hash/crc32"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 )
@@ -98,4 +101,23 @@ func (s runEngineSnapshot) FinalizeSnapshotFile(family SnapshotFileFamily, name 
 
 func (s runEngineSnapshot) ResetFromSnapshot(term, snapLSN, prefixHash uint64) error {
 	return s.ResetFromColdSnapshot(term, snapLSN, prefixHash)
+}
+
+func (s runEngineSnapshot) stageEmptySnapshotForReset() error {
+	if s.Engine == nil || s.Runtime() == nil {
+		return nil
+	}
+	buf := make([]byte, 4096)
+	copy(buf[0:4], "RCUT")
+	binary.LittleEndian.PutUint16(buf[4:6], 1)
+	binary.LittleEndian.PutUint32(buf[6:10], s.Runtime().ShardID())
+	crcTable := crc32.MakeTable(crc32.Castagnoli)
+	binary.LittleEndian.PutUint32(buf[30:34], crc32.Checksum(buf[:30], crcTable))
+	if err := s.WriteSnapshotChunk(SnapshotFamilyAux, engine.RunCutFileName, 0, buf); err != nil {
+		if errors.Is(err, engine.ErrColdNotConfigured) {
+			return nil
+		}
+		return err
+	}
+	return s.FinalizeSnapshotFile(SnapshotFamilyAux, engine.RunCutFileName, crc32.Checksum(buf, crcTable))
 }

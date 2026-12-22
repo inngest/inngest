@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -60,6 +61,14 @@ func (r *Runtime) KeptData() *KeptData {
 	return r.kept.Load()
 }
 
+func isNilFileStore(fs sys.FileStore) bool {
+	if fs == nil {
+		return true
+	}
+	v := reflect.ValueOf(fs)
+	return v.Kind() == reflect.Ptr && v.IsNil()
+}
+
 // keepFS returns nil if the shard cannot keep its files. A shard with its own
 // WAL has no other replica that can send a snapshot.
 func (r *Runtime) keepFS() sys.FileStore {
@@ -67,7 +76,21 @@ func (r *Runtime) keepFS() sys.FileStore {
 	if !ok || r.wal == nil || r.ownWAL || !r.wal.PerShardLSN() {
 		return nil
 	}
-	return keeper.KeepFS()
+	fs := keeper.KeepFS()
+	if isNilFileStore(fs) {
+		return nil
+	}
+	return fs
+}
+
+// HasWipeStarted reports whether wipe.started is present on this runtime's
+// authoritative KeepFS (or false, nil when keepFS is not configured).
+func (r *Runtime) HasWipeStarted() (bool, error) {
+	fs := r.keepFS()
+	if fs == nil {
+		return false, nil
+	}
+	return installmarker.HasNamed(fs, wipeStartedFile)
 }
 
 // keepsLocalData reports whether recovery must keep the files. After an
@@ -360,7 +383,11 @@ func (r *Runtime) beginWipe(emitTrace bool) error {
 // endWipe runs before the install marker is removed. A later restart that
 // needs a snapshot would delete complete files if wipe.started stayed.
 func (r *Runtime) endWipe() error {
-	return installmarker.RemoveNamed(r.keepFS(), wipeStartedFile)
+	fs := r.keepFS()
+	if fs == nil {
+		return nil
+	}
+	return installmarker.RemoveNamed(fs, wipeStartedFile)
 }
 
 // keepBeforeReleaseLocked saves the records that the caller is about to

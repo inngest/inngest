@@ -712,7 +712,7 @@ func (e *idemMarkerEngine) HasInstallMarker() (bool, error) {
 
 var _ shard.LocalDataKeeper = (*idemMarkerEngine)(nil)
 
-func (e *idemMarkerEngine) KeepFS() sys.FileStore { return e.store.keepFS }
+func (e *idemMarkerEngine) KeepFS() sys.FileStore { return normalizeFileStore(e.store.keepFS) }
 
 func (e *idemMarkerEngine) KeepLocal() error {
 	s := e.store

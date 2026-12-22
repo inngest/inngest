@@ -15,6 +15,7 @@ import (
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/internal/installmarker"
 	"github.com/inngest/inngest/pkg/experimental/statestore/kvstore"
+	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine/cold"
@@ -508,4 +509,350 @@ func TestInMemoryPebbleIdemNodeHasKeepFSAndKeepLocalClearsState(t *testing.T) {
 	cursor := ms.idem.pebble.sweepCursor
 	ms.idem.pebble.writeMu.Unlock()
 	require.Nil(t, cursor, "KeepLocal must clear pebble sweepCursor")
+}
+
+// Regression test for typed-nil sys.FileStore defense-in-depth in cluster/
+// constructors and KeepFS() implementations.
+func TestTypedNilFileStoreNormalizedInKeepFS(t *testing.T) {
+	var typedNilFS *sim.SimFS
+	var ifaceFS sys.FileStore = typedNilFS
+	require.True(t, ifaceFS != nil, "sanity: typed-nil interface is non-nil before normalization")
+	require.True(t, normalizeFileStore(ifaceFS) == nil, "normalizeFileStore must collapse typed-nil to untyped nil")
+
+	clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+	walFS := sim.NewSimFS(sim.NewRand(9401))
+	w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+	require.NoError(t, err)
+	coord := wal.NewNodeWALCoordinator(w, clk)
+	defer func() { _ = coord.Close() }()
+
+	// IdemStore with typed-nil SnapFS and KeepFS must normalize to untyped nil.
+	idem, err := NewIdemStore(IdemStoreConfig{
+		ShardID:    91,
+		Clock:      clk,
+		WALCoord:   coord,
+		SnapFS:     typedNilFS,
+		KeepFS:     typedNilFS,
+		DefaultTTL: time.Hour,
+	})
+	require.NoError(t, err)
+	defer func() { _ = idem.Close() }()
+	require.True(t, idem.snapFS == nil)
+	require.True(t, idem.keepFS == nil)
+	mEng := &idemMarkerEngine{idemShardEngine: &idemShardEngine{store: idem}}
+	require.True(t, mEng.KeepFS() == nil)
+
+	// KVGroup with typed-nil MetaFS must normalize to untyped nil.
+	kvMemPool, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+	require.NoError(t, err)
+	defer func() { _ = kvMemPool.Close() }()
+	kvg, err := OpenKVGroup(KVGroupConfig{
+		GroupID: 92,
+		NodeID:  "n1",
+		Clock:   clk,
+		WAL:     w,
+		MemDB:   kvMemPool.DBForGroup(92),
+		MetaFS:  typedNilFS,
+	})
+	require.NoError(t, err)
+	defer func() { _ = kvg.Close() }()
+	require.True(t, kvg.metaFS == nil)
+	require.True(t, kvg.engAdapter.KeepFS() == nil)
+
+	// QueueGroup with typed-nil MetaFS must normalize to untyped nil.
+	qMemPool, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+	require.NoError(t, err)
+	defer func() { _ = qMemPool.Close() }()
+	qg, err := OpenQueueGroup(QueueGroupConfig{
+		GroupID:    93,
+		NodeID:     "n1",
+		Clock:      clk,
+		WAL:        w,
+		MemDB:      qMemPool.DBForGroup(93),
+		ColdLogDir: t.TempDir(),
+		MetaFS:     typedNilFS,
+	})
+	require.NoError(t, err)
+	defer func() { _ = qg.Close() }()
+	require.True(t, qg.metaFS == nil)
+	require.True(t, qg.engAdapter.KeepFS() == nil)
+}
+
+type hookWipeSnapshotStore struct {
+	FileSnapshotStore
+	onWipe func() error
+}
+
+func (h hookWipeSnapshotStore) WipeForInstall() error {
+	return h.onWipe()
+}
+
+// Regression test for P2-A: a live follower (KeptData() == nil, local data still
+// intact) whose WipeForInstall fails BEFORE writing wipe.started / destroying
+// local data must reset localDataWiped=false so HasLocalData() stays true and
+// never falsely bypasses the A2 concurrent-wipe limit. Conversely, if a failure
+// occurs AFTER wipe.started is written, HasLocalData() must remain false.
+func TestReplicaHasLocalDataPreservedWhenLiveReplicaWipeFailsBeforeDestruction(t *testing.T) {
+	setupLiveFollower := func(t *testing.T, seed uint64) (*Replica, *IdemStore, sys.FileStore, string, sys.FileStore) {
+		t.Helper()
+		clk := sim.NewSimClock(time.Unix(1_700_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(seed))
+		snapFS := sim.NewSimFS(sim.NewRand(seed + 1))
+		catchupFS := sim.NewSimFS(sim.NewRand(seed + 2))
+
+		idem, coord := quarantineFollower(t, clk, walFS, snapFS)
+		t.Cleanup(func() {
+			_ = idem.Close()
+			_ = coord.Close()
+		})
+		require.Nil(t, idem.Runtime().KeptData(), "live follower must not be in kept state")
+		require.Greater(t, idem.AppliedLSN(), uint64(0), "live follower must hold applied data")
+
+		tr := NewMemTransport(clk)
+		const primaryAddr = "primary:9000"
+		const followerAddr = "follower:9000"
+		tr.Register(primaryAddr, func(_ context.Context, msgType uint8, payload []byte) (uint8, []byte, error) {
+			switch msgType {
+			case MsgCatchupStartReq:
+				req, err := DecodeCatchupStartReq(payload)
+				require.NoError(t, err)
+				return MsgCatchupStartResp, EncodeCatchupStartResp(CatchupStartRespMsg{
+					ShardID:   req.ShardID,
+					OK:        true,
+					SessionID: req.SessionID,
+					Term:      req.Term,
+					SnapLSN:   10,
+					EngineTag: idem.FileSnapshotStore().SnapshotEngineTag(),
+				}), nil
+			case MsgCatchupDoneReq:
+				return MsgCatchupDoneResp, EncodeCatchupDoneResp(CatchupDoneRespMsg{OK: true}), nil
+			default:
+				return 0, nil, errors.New("unexpected rpc")
+			}
+		})
+
+		rep, err := NewReplica(ReplicaConfig{
+			ShardID:   idemTestShard,
+			Kind:      ShardKindIdem,
+			NodeID:    "f1",
+			BootID:    "boot-f1",
+			SelfAddr:  followerAddr,
+			Clock:     clk,
+			WALCoord:  coord,
+			Transport: tr,
+			IdemStore: idem,
+			CatchupFSFactory: func() (sys.FileStore, error) {
+				return catchupFS, nil
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(rep.Stop)
+
+		require.NoError(t, rep.ApplyTable(t.Context(), &Table{
+			Version: 1,
+			Shards: map[uint32]ShardRow{
+				idemTestShard: {
+					ShardID:  idemTestShard,
+					Kind:     ShardKindIdem,
+					Epoch:    1,
+					Term:     2,
+					Primary:  "p1",
+					Replicas: []string{"p1", "f1"},
+					InSync:   []string{"p1"},
+				},
+			},
+			Nodes: map[string]NodeRow{
+				"p1": {ID: "p1", Addr: primaryAddr},
+				"f1": {ID: "f1", Addr: followerAddr},
+			},
+		}))
+		require.True(t, rep.HasLocalData(), "live follower must report HasLocalData=true before catchup")
+		return rep, idem, snapFS, primaryAddr, catchupFS
+	}
+
+	t.Run("fail_before_wipe_preserves_has_local_data", func(t *testing.T) {
+		rep, _, _, primaryAddr, catchupFS := setupLiveFollower(t, 9501)
+		rep.snap = failWipeSnapshotStore{
+			FileSnapshotStore: rep.snap,
+			err:               errors.New("simulated WriteInstallMarker failure before wipe"),
+		}
+		err := rep.RunFullCatchup(t.Context(), primaryAddr, catchupFS)
+		require.ErrorContains(t, err, "simulated WriteInstallMarker failure before wipe")
+		require.True(t, rep.HasLocalData(), "live follower must restore HasLocalData=true when WipeForInstall fails before wipe begins")
+	})
+
+	t.Run("fail_after_wipe_started_keeps_has_local_data_false", func(t *testing.T) {
+		rep, _, snapFS, primaryAddr, catchupFS := setupLiveFollower(t, 9511)
+		rep.snap = hookWipeSnapshotStore{
+			FileSnapshotStore: rep.snap,
+			onWipe: func() error {
+				if err := installmarker.WriteNamed(snapFS, "wipe.started"); err != nil {
+					return err
+				}
+				return errors.New("simulated failure after wipe.started written")
+			},
+		}
+		err := rep.RunFullCatchup(t.Context(), primaryAddr, catchupFS)
+		require.ErrorContains(t, err, "simulated failure after wipe.started written")
+		require.False(t, rep.HasLocalData(), "follower must keep HasLocalData=false once wipe.started has been written")
+	})
+
+	t.Run("second_failed_wipe_never_clears_prior_localDataWiped", func(t *testing.T) {
+		rep, _, _, primaryAddr, catchupFS := setupLiveFollower(t, 9521)
+		// Simulate a prior attempt that already set localDataWiped=true (e.g.
+		// partial WipeLocal failure before zeroing watermarks). A subsequent
+		// failed WipeForInstall must never flip localDataWiped back to false.
+		rep.setLocalDataWiped(true)
+		require.False(t, rep.HasLocalData())
+		rep.snap = failWipeSnapshotStore{
+			FileSnapshotStore: rep.snap,
+			err:               errors.New("simulated second failure before wipe"),
+		}
+		err := rep.RunFullCatchup(t.Context(), primaryAddr, catchupFS)
+		require.ErrorContains(t, err, "simulated second failure before wipe")
+		require.False(t, rep.HasLocalData(), "prior localDataWiped=true must stay latched across subsequent failed wipe retries")
+	})
+}
+
+// TestForceElectEmptySnapshotResetAllEngines verifies P0-1 & P2-B across all
+// non-QueueGroup FileSnapshotStore backends (idem pebble, idem snapshot file,
+// KVGroup, and runEngineSnapshot): WipeForInstall -> stageEmptySnapshotForReset
+// -> ResetFromSnapshot(0, 0, 0) must finalize every staged file and succeed.
+func TestForceElectEmptySnapshotResetAllEngines(t *testing.T) {
+	commitAll := func(commit func(uint64)) idemRecordHook {
+		return func(_ context.Context, rec wal.Record) error {
+			commit(rec.LSN)
+			return nil
+		}
+	}
+	t.Run("idem_pebble", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(9601))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		t.Cleanup(func() { _ = coord.Close() })
+
+		pebbleDir := filepath.Join(t.TempDir(), "idem-pebble")
+		keepFS := sim.NewSimFS(sim.NewRand(9602))
+		idem, err := NewIdemStore(IdemStoreConfig{
+			ShardID:        1,
+			Clock:          clk,
+			WALCoord:       coord,
+			DefaultTTL:     24 * time.Hour,
+			CommitTracking: true,
+			StartFenced:    true,
+			PebbleDir:      pebbleDir,
+			KeepFS:         keepFS,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = idem.Close() })
+		idem.SetReplicationHook(commitAll(idem.SetCommittedLSN))
+		idem.Unfence(1)
+		_, _, err = idem.Claim(t.Context(), "acct", "idem-pebble-k1", idemTestRun(1), time.Hour)
+		require.NoError(t, err)
+		require.NoError(t, idem.ReclaimWAL())
+
+		snap := idem.FileSnapshotStore()
+		stager, ok := snap.(emptySnapshotResetStager)
+		require.True(t, ok, "idem pebble FileSnapshotStore must implement emptySnapshotResetStager")
+		require.NoError(t, snap.WipeForInstall())
+		require.NoError(t, stager.stageEmptySnapshotForReset())
+		require.NoError(t, snap.ResetFromSnapshot(0, 0, 0))
+		require.False(t, idem.NeedsCatchup())
+		idem.Unfence(2)
+		_, status, err := idem.Claim(t.Context(), "acct", "idem-pebble-k2", idemTestRun(2), time.Hour)
+		require.NoError(t, err)
+		require.Equal(t, IdemClaimCreated, status)
+	})
+
+	t.Run("idem_mem", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(9611))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		t.Cleanup(func() { _ = coord.Close() })
+
+		snapFS := sim.NewSimFS(sim.NewRand(9612))
+		idem, err := NewIdemStore(IdemStoreConfig{
+			ShardID:        2,
+			Clock:          clk,
+			WALCoord:       coord,
+			DefaultTTL:     24 * time.Hour,
+			CommitTracking: true,
+			StartFenced:    true,
+			SnapFS:         snapFS,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = idem.Close() })
+		idem.SetReplicationHook(commitAll(idem.SetCommittedLSN))
+		idem.Unfence(1)
+		_, _, err = idem.Claim(t.Context(), "acct", "idem-mem-k1", idemTestRun(3), time.Hour)
+		require.NoError(t, err)
+		require.NoError(t, idem.ReclaimWAL())
+
+		snap := idem.FileSnapshotStore()
+		stager, ok := snap.(emptySnapshotResetStager)
+		require.True(t, ok)
+		require.NoError(t, snap.WipeForInstall())
+		require.NoError(t, stager.stageEmptySnapshotForReset())
+		require.NoError(t, snap.ResetFromSnapshot(0, 0, 0))
+		require.False(t, idem.NeedsCatchup())
+	})
+
+	t.Run("kv_group", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(9621))
+		kvH := newKVGroupConformHarness(t, kvBackendPebble, kvTestShard, clk, 9622)
+		metaFS := sim.NewSimFS(sim.NewRand(9623))
+		kvg, coord := openKVTestGroup(t, clk, walFS, kvH, func(c *KVGroupConfig) {
+			c.CommitTracking = true
+			c.StartFenced = true
+			c.MetaFS = metaFS
+		})
+		t.Cleanup(func() { closeKVGroupAndHarness(t, kvg, coord, kvH) })
+
+		stager, ok := FileSnapshotStore(kvg).(emptySnapshotResetStager)
+		require.True(t, ok)
+		require.NoError(t, kvg.WipeForInstall())
+		require.NoError(t, stager.stageEmptySnapshotForReset())
+		require.NoError(t, kvg.ResetFromSnapshot(0, 0, 0))
+		require.False(t, kvg.NeedsCatchup())
+	})
+
+	t.Run("run_engine", func(t *testing.T) {
+		clk := sim.NewSimClock(time.Unix(1_766_000_000, 0))
+		walFS := sim.NewSimFS(sim.NewRand(9631))
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		coord := wal.NewNodeWALCoordinator(w, clk)
+		t.Cleanup(func() { _ = coord.Close() })
+
+		coldFS := sim.NewSimFS(sim.NewRand(9632))
+		coldFS.SetRequireAlignedIO(cold.PageSize)
+		keepFS := sim.NewSimFS(sim.NewRand(9633))
+		eng, err := engine.New(
+			engine.WithClock(clk),
+			engine.WithShardID(4),
+			engine.WithArenaBytes(4<<20),
+			engine.WithMaxRuns(256),
+			engine.WithSharedWAL(coord),
+			engine.WithCommitTracking(true),
+			engine.WithStartFenced(true),
+			engine.WithColdStore(coldFS, cold.WithSyncIO(true)),
+			engine.WithKeepFS(keepFS),
+			engine.WithKeyTTL(24*time.Hour),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = eng.Close() })
+
+		snap := NewRunEngineSnapshot(eng)
+		stager, ok := snap.(emptySnapshotResetStager)
+		require.True(t, ok)
+		require.NoError(t, snap.WipeForInstall())
+		require.NoError(t, stager.stageEmptySnapshotForReset())
+		require.NoError(t, snap.ResetFromSnapshot(0, 0, 0))
+		require.False(t, eng.NeedsCatchup())
+	})
 }

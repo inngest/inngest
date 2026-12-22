@@ -184,6 +184,12 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 	if err := ctx.Err(); err != nil {
 		return contextCauseOrErr(ctx)
 	}
+	if r.closed.Load() || r.closing.Load() {
+		return ErrClosed
+	}
+	if !r.installing.Load() {
+		return fmt.Errorf("statestore/shard: reset from snapshot without active install")
+	}
 
 	r.broadcastCommitWaiters()
 	r.broadcastApplyWaiters()

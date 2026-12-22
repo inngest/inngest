@@ -1844,7 +1844,7 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 			// has unapplied committed work for this pointer/partition) and
 			// return RetrySelection on the wire if still busy so RPC workers
 			// are never pinned for long sleeps.
-			const maxClaimBatchRetrySelection = 4
+			const maxClaimBatchRetrySelection = 5
 			claimReq := queuev2.ClaimBatchReq{
 				Pointer:     req.Req.Pointer,
 				MaxItems:    req.Req.MaxItems,
@@ -1876,8 +1876,8 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 					if err != nil {
 						break
 					}
-					if backoff < 2*time.Millisecond {
-						backoff = 2 * time.Millisecond
+					if backoff < 8*time.Millisecond {
+						backoff *= 2
 					}
 				}
 			}
