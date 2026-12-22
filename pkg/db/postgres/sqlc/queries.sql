@@ -147,7 +147,10 @@ JOIN apps ON apps.id = functions.app_id
 WHERE (sqlc.arg('app_id')::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR functions.app_id = sqlc.arg('app_id')::uuid::text)
   AND (sqlc.arg('app_name')::text = '' OR apps.name = sqlc.arg('app_name')::text)
   AND (sqlc.arg('cursor')::uuid = '00000000-0000-0000-0000-000000000000'::uuid OR functions.id > sqlc.arg('cursor')::uuid::text)
-  AND functions.archived_at IS NULL
+  AND (
+    (sqlc.arg('archived')::boolean AND functions.archived_at IS NOT NULL)
+    OR (NOT sqlc.arg('archived')::boolean AND functions.archived_at IS NULL)
+  )
   AND apps.archived_at IS NULL
 ORDER BY functions.id ASC
 LIMIT CASE WHEN sqlc.arg('limit_rows')::int > 0 THEN sqlc.arg('limit_rows')::int END;

@@ -1574,6 +1574,7 @@ func (w wrapper) GetFunctionsByApp(ctx context.Context, opts cqrs.GetFunctionsBy
 		AppName:   opts.AppName,
 		Cursor:    opts.Cursor,
 		LimitRows: int64(opts.Limit),
+		Archived:  opts.Archived,
 	})
 	if err != nil {
 		return nil, err
