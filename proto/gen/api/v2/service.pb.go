@@ -3896,6 +3896,7 @@ type ListFunctionsRequest struct {
 	Cursor        *string                `protobuf:"bytes,1,opt,name=cursor,proto3,oneof" json:"cursor,omitempty"`
 	Limit         *int32                 `protobuf:"varint,2,opt,name=limit,proto3,oneof" json:"limit,omitempty"`
 	MetadataType  *string                `protobuf:"bytes,3,opt,name=metadata_type,json=metadataType,proto3,oneof" json:"metadata_type,omitempty"`
+	Archived      *bool                  `protobuf:"varint,4,opt,name=archived,proto3,oneof" json:"archived,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3949,6 +3950,13 @@ func (x *ListFunctionsRequest) GetMetadataType() string {
 		return *x.MetadataType
 	}
 	return ""
+}
+
+func (x *ListFunctionsRequest) GetArchived() bool {
+	if x != nil && x.Archived != nil {
+		return *x.Archived
+	}
+	return false
 }
 
 type ListFunctionsResponse struct {
@@ -12739,14 +12747,16 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14GetFunctionsResponse\x12$\n" +
 	"\x04data\x18\x01 \x03(\v2\x10.api.v2.FunctionR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
-	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xcf\x03\n" +
-	"\x14ListFunctionsRequest\x12|\n" +
-	"\x06cursor\x18\x01 \x01(\tB_\x92A\\2ZPagination cursor from previous response. Reuse the same metadataType on subsequent pages.H\x00R\x06cursor\x88\x01\x01\x12]\n" +
+	"\x04page\x18\x03 \x01(\v2\f.api.v2.PageR\x04page\"\xd9\x04\n" +
+	"\x14ListFunctionsRequest\x12\x89\x01\n" +
+	"\x06cursor\x18\x01 \x01(\tBl\x92Ai2gPagination cursor from previous response. Reuse the same metadataType and archived on subsequent pages.H\x00R\x06cursor\x88\x01\x01\x12]\n" +
 	"\x05limit\x18\x02 \x01(\x05BB\x92A?29Number of functions to return per page (min: 1, max: 100):\x0220H\x01R\x05limit\x88\x01\x01\x12\xb2\x01\n" +
-	"\rmetadata_type\x18\x03 \x01(\tB\x87\x01\x92A\x83\x012\x80\x01Only return functions whose metadata.type equals this value, for example agent. Up to 256 characters with no control characters.H\x02R\fmetadataType\x88\x01\x01B\t\n" +
+	"\rmetadata_type\x18\x03 \x01(\tB\x87\x01\x92A\x83\x012\x80\x01Only return functions whose metadata.type equals this value, for example agent. Up to 256 characters with no control characters.H\x02R\fmetadataType\x88\x01\x01\x12m\n" +
+	"\barchived\x18\x04 \x01(\bBL\x92AI2@Whether to return archived functions instead of active functions:\x05falseH\x03R\barchived\x88\x01\x01B\t\n" +
 	"\a_cursorB\b\n" +
 	"\x06_limitB\x10\n" +
-	"\x0e_metadata_type\"\x95\x01\n" +
+	"\x0e_metadata_typeB\v\n" +
+	"\t_archived\"\x95\x01\n" +
 	"\x15ListFunctionsResponse\x12$\n" +
 	"\x04data\x18\x01 \x03(\v2\x10.api.v2.FunctionR\x04data\x124\n" +
 	"\bmetadata\x18\x02 \x01(\v2\x18.api.v2.ResponseMetadataR\bmetadata\x12 \n" +
@@ -13576,7 +13586,7 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x14SEVERITY_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05ERROR\x10\x01\x12\v\n" +
 	"\aWARNING\x10\x02\x12\b\n" +
-	"\x04INFO\x10\x032\xca\xda\x02\n" +
+	"\x04INFO\x10\x032\x90\xdb\x02\n" +
 	"\x02V2\x12\xbc\x02\n" +
 	"\x06Health\x12\x15.api.v2.HealthRequest\x1a\x16.api.v2.HealthResponse\"\x82\x02\x92A\xef\x01\n" +
 	"\bInternal\x12\fHealth check\x1a,Returns the health status of the API serviceJR\n" +
@@ -14322,10 +14332,10 @@ const file_api_v2_service_proto_rawDesc = "" +
 	"\x04Beta\x12\rGet functions\x1a:Lists function configuration and status details for an appb\x10\n" +
 	"\x0e\n" +
 	"\n" +
-	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13functions:read:list\x82\xd3\xe4\x93\x02\x1a\x12\x18/apps/{app_id}/functions\x12\xb6\x05\n" +
-	"\rListFunctions\x12\x1c.api.v2.ListFunctionsRequest\x1a\x1d.api.v2.ListFunctionsResponse\"\xe7\x04\x92A\xb6\x04\n" +
+	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13functions:read:list\x82\xd3\xe4\x93\x02\x1a\x12\x18/apps/{app_id}/functions\x12\xfc\x05\n" +
+	"\rListFunctions\x12\x1c.api.v2.ListFunctionsRequest\x1a\x1d.api.v2.ListFunctionsResponse\"\xad\x05\x92A\xfc\x04\n" +
 	"\tFunctions\n" +
-	"\x04Beta\x12 List functions in an environment\x1a\xee\x03Lists functions across every app in the environment, in ascending internal-ID order, so one call replaces listing apps and then each app's functions. Each function includes its app ID, paused and archived state, triggers, configuration and the free-form metadata the SDK sent at sync. Use metadataType to return only functions whose metadata.type matches, for example agent. Functions in archived apps are not returned. Paginate with the cursor from the previous page and the same metadataType.b\x10\n" +
+	"\x04Beta\x12 List functions in an environment\x1a\xb4\x04Lists functions across every app in the environment, in ascending internal-ID order, so one call replaces listing apps and then each app's functions. Each function includes its app ID, paused and archived state, triggers, configuration and the free-form metadata the SDK sent at sync. Use metadataType to return only functions whose metadata.type matches, for example agent. Functions in archived apps are not returned. Set archived to true to list archived functions instead. Paginate with the cursor from the previous page and the same metadataType and archived.b\x10\n" +
 	"\x0e\n" +
 	"\n" +
 	"BearerAuth\x12\x00\x8a\xb5\x18\x17\b\x01\x12\x13functions:read:list\x82\xd3\xe4\x93\x02\f\x12\n" +

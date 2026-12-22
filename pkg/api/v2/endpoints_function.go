@@ -358,6 +358,7 @@ func (s *Service) ListFunctions(ctx context.Context, req *apiv2.ListFunctionsReq
 		Cursor:       cursor,
 		Limit:        limit,
 		MetadataType: metadataType,
+		Archived:     req.GetArchived(),
 	})
 	if err != nil {
 		logger.From(ctx).Error("unable to list functions", "error", err)

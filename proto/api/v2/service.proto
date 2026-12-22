@@ -2631,7 +2631,7 @@ service V2 {
     };
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "List functions in an environment"
-      description: "Lists functions across every app in the environment, in ascending internal-ID order, so one call replaces listing apps and then each app's functions. Each function includes its app ID, paused and archived state, triggers, configuration and the free-form metadata the SDK sent at sync. Use metadataType to return only functions whose metadata.type matches, for example agent. Functions in archived apps are not returned. Paginate with the cursor from the previous page and the same metadataType."
+      description: "Lists functions across every app in the environment, in ascending internal-ID order, so one call replaces listing apps and then each app's functions. Each function includes its app ID, paused and archived state, triggers, configuration and the free-form metadata the SDK sent at sync. Use metadataType to return only functions whose metadata.type matches, for example agent. Functions in archived apps are not returned. Set archived to true to list archived functions instead. Paginate with the cursor from the previous page and the same metadataType and archived."
       tags: "Functions"
       tags: "Beta"
       security: {
@@ -3995,7 +3995,7 @@ message GetFunctionsResponse {
 message ListFunctionsRequest {
   optional string cursor = 1 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
-      description: "Pagination cursor from previous response. Reuse the same metadataType on subsequent pages."
+      description: "Pagination cursor from previous response. Reuse the same metadataType and archived on subsequent pages."
     }
   ];
   optional int32 limit = 2 [
@@ -4007,6 +4007,12 @@ message ListFunctionsRequest {
   optional string metadata_type = 3 [
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
       description: "Only return functions whose metadata.type equals this value, for example agent. Up to 256 characters with no control characters."
+    }
+  ];
+  optional bool archived = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Whether to return archived functions instead of active functions"
+      default: "false"
     }
   ];
 }
