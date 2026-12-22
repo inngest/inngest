@@ -1,4 +1,4 @@
-export type ThreadStatus = 'Running' | 'Failed' | 'Completed';
+export type ThreadStatus = 'Running' | 'Failed' | 'Cancelled' | 'Completed';
 
 export type ThreadSummary = {
   // The thread's key, as returned by the agent's `thread` function.

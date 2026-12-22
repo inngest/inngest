@@ -192,11 +192,13 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 		grace = subprocessShutdownTimeout
 	}
 
+	childExited := false
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	timer := time.NewTimer(grace)
 	select {
 	case <-childDone:
 		timer.Stop()
+		childExited = true
 	case <-timer.C:
 		killProcessGroup(cmd.Process.Pid)
 		_ = cmd.Process.Signal(syscall.SIGKILL)
@@ -204,8 +206,15 @@ func RunSubprocessSupervisor(cfg SupervisorConfig) int {
 		select {
 		case <-childDone:
 			killTimer.Stop()
+			childExited = true
 		case <-killTimer.C:
 		}
+	}
+
+	if !childExited {
+		// Child termination was not confirmed; preserve runtime/data dirs and
+		// report failure so the parent does not delete files under a live process.
+		return supervisorExitChildNotStopped
 	}
 
 	if cfgDir := filepath.Dir(cfg.ConfigPath); cfgDir != "" && strings.HasPrefix(filepath.Base(cfgDir), "inngest-clickhouse-cfg-") {
@@ -259,6 +268,49 @@ func isOwnedByCurrentUser(info os.FileInfo) bool {
 func hasManagedDirMarker(dataDir string) bool {
 	fi, err := os.Lstat(filepath.Join(dataDir, managedDirMarker))
 	return err == nil && fi.Mode().IsRegular() && isOwnedByCurrentUser(fi) && fi.Mode().Perm()&0o022 == 0
+}
+
+// verifyExistingCacheHierarchy walks from cacheDir down toward targetDir and
+// validates every component that already exists on disk before MkdirAll runs,
+// preventing symlink traversal through an intermediate component such as
+// <cacheDir>/bin.
+func verifyExistingCacheHierarchy(cacheDir, targetDir string) error {
+	root := filepath.Clean(cacheDir)
+	target := filepath.Clean(targetDir)
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("clickhouse: target cache dir %q escapes cache root %q", targetDir, cacheDir)
+	}
+	cur := root
+	parts := []string{""}
+	if rel != "." {
+		parts = append(parts, strings.Split(rel, string(filepath.Separator))...)
+	}
+	for _, p := range parts {
+		if p != "" {
+			cur = filepath.Join(cur, p)
+		}
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("clickhouse: inspecting cache directory %q: %w", cur, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("clickhouse: refusing to use symlinked cache directory %q", cur)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("clickhouse: cache path %q is not a directory", cur)
+		}
+		if !isOwnedByCurrentUser(fi) {
+			return fmt.Errorf("clickhouse: refusing to use cache directory %q not owned by current user", cur)
+		}
+		if fi.Mode().Perm()&0o022 != 0 {
+			return fmt.Errorf("clickhouse: refusing to use group/world-writable cache directory %q (mode %04o)", cur, fi.Mode().Perm())
+		}
+	}
+	return nil
 }
 
 // verifyCacheDirSafety walks from targetDir up through cacheDir and ensures
@@ -346,8 +398,9 @@ func sweepStaleEphemeralDirsIn(tmpDir string, minAge time.Duration) {
 			// Locked by a live ClickHouse process or supervisor; leave untouched.
 			continue
 		}
-		reapStalePIDFile(filepath.Join(dir, "clickhouse.pid"), filepath.Join(dir, "config.xml"))
-		_ = os.RemoveAll(dir)
+		if reapStalePIDFile(filepath.Join(dir, "clickhouse.pid"), filepath.Join(dir, "config.xml")) {
+			_ = os.RemoveAll(dir)
+		}
 		releaseDataDirLock(lockFile)
 	}
 }
@@ -378,34 +431,82 @@ func releaseDataDirLock(f *os.File) {
 
 // reapStalePIDFile checks whether pidPath references an orphaned ClickHouse
 // process owned by this driver's config/pidfile and terminates it cleanly
-// before removing the stale pidfile.
-func reapStalePIDFile(pidPath, cfgPath string) {
+// before removing the stale pidfile. It returns true only when no potentially
+// live managed process remains (or no pidfile exists), and false when identity
+// verification or termination fails (leaving pidPath intact).
+func reapStalePIDFile(pidPath, cfgPath string) bool {
 	if fi, err := os.Lstat(pidPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		// Unconditionally remove any symlinked pidfile (including dangling
 		// symlinks where ReadFile would fail) so ClickHouse never writes its
 		// PID through a planted symlink.
 		_ = os.Remove(pidPath)
-		return
+		return true
 	}
 	raw, err := os.ReadFile(pidPath)
 	if err != nil {
-		return
+		return os.IsNotExist(err)
 	}
-	defer func() { _ = os.Remove(pidPath) }()
 
 	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 	if err != nil || pid <= 0 || pid == os.Getpid() {
-		return
+		_ = os.Remove(pidPath)
+		return true
 	}
 
 	if err := syscall.Kill(pid, 0); err != nil {
-		return
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EPERM) {
+			// ESRCH: process does not exist. EPERM: owned by another user, so
+			// it cannot be our ClickHouse child (PID recycled).
+			_ = os.Remove(pidPath)
+			return true
+		}
+		return false
 	}
-	if !isManagedClickHousePID(pid, cfgPath, pidPath) {
-		return
+	if !isPIDAlive(pid) {
+		_ = os.Remove(pidPath)
+		return true
 	}
 
-	terminatePID(pid, 3*time.Second)
+	switch checkManagedClickHousePID(pid, cfgPath, pidPath) {
+	case pidMatchManaged:
+		if !terminatePID(pid, 3*time.Second) {
+			return false
+		}
+		_ = os.Remove(pidPath)
+		return true
+	case pidMatchUnrelated:
+		// Confirmed PID was recycled to an unrelated process.
+		_ = os.Remove(pidPath)
+		return true
+	default:
+		// Identity could not be verified (e.g. unreadable /proc/<pid>/cmdline);
+		// preserve the pidfile and refuse to treat the directory as safe.
+		return false
+	}
+}
+
+// isPIDAlive reports whether pid refers to a live (non-zombie) process.
+func isPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if err := syscall.Kill(pid, 0); err != nil {
+		return errors.Is(err, syscall.EPERM)
+	}
+	// On Linux, a killed/exited orphan remains a zombie until PID 1 reaps it;
+	// kill(pid, 0) still succeeds on zombies, so check /proc/<pid>/status.
+	if status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil {
+		for _, line := range strings.Split(string(status), "\n") {
+			if rest, ok := strings.CutPrefix(line, "State:"); ok {
+				state := strings.TrimSpace(rest)
+				if strings.HasPrefix(state, "Z") || strings.HasPrefix(state, "X") {
+					return false
+				}
+				break
+			}
+		}
+	}
+	return true
 }
 
 // forceKillManagedPIDFile immediately SIGKILLs the process group of the PID
@@ -424,7 +525,7 @@ func forceKillManagedPIDFile(pidPath, cfgPath string) {
 	if err != nil || pid <= 0 || pid == os.Getpid() {
 		return
 	}
-	if err := syscall.Kill(pid, 0); err != nil {
+	if !isPIDAlive(pid) {
 		return
 	}
 	if !isManagedClickHousePID(pid, cfgPath, pidPath) {
@@ -434,22 +535,22 @@ func forceKillManagedPIDFile(pidPath, cfgPath string) {
 	_ = syscall.Kill(pid, syscall.SIGKILL)
 	killDeadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(killDeadline) {
-		if err := syscall.Kill(pid, 0); err != nil {
+		if !isPIDAlive(pid) {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 }
 
-func terminatePID(pid int, grace time.Duration) {
+func terminatePID(pid int, grace time.Duration) bool {
 	if pid <= 0 || pid == os.Getpid() {
-		return
+		return true
 	}
 	_ = syscall.Kill(pid, syscall.SIGTERM)
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); err != nil {
-			return
+		if !isPIDAlive(pid) {
+			return true
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -458,35 +559,76 @@ func terminatePID(pid int, grace time.Duration) {
 	_ = syscall.Kill(pid, syscall.SIGKILL)
 	killDeadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(killDeadline) {
-		if err := syscall.Kill(pid, 0); err != nil {
-			return
+		if !isPIDAlive(pid) {
+			return true
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	return !isPIDAlive(pid)
 }
+
+type pidMatchResult int
+
+const (
+	pidMatchUnknown pidMatchResult = iota
+	pidMatchManaged
+	pidMatchUnrelated
+)
 
 // isManagedClickHousePID checks that pid's full command line carries this
 // driver instance's exact --config-file or --pidfile argument so stale PID
 // cleanup can never signal an unrelated process or ClickHouse installation.
+func isManagedClickHousePID(pid int, cfgPath, pidPath string) bool {
+	return checkManagedClickHousePID(pid, cfgPath, pidPath) == pidMatchManaged
+}
+
+// checkManagedClickHousePID distinguishes between a confirmed managed
+// ClickHouse process, a confirmed unrelated (recycled) process, and an
+// unverifiable PID (e.g. empty/unreadable /proc/<pid>/cmdline).
 //
 // Prefers /proc/<pid>/cmdline on Linux (works in minimal container images such
 // as debian:stable-slim and Alpine/busybox that lack procps `ps -p`), falling
 // back to `ps -p <pid> -o args=` on systems without procfs (e.g. macOS).
-func isManagedClickHousePID(pid int, cfgPath, pidPath string) bool {
+func checkManagedClickHousePID(pid int, cfgPath, pidPath string) pidMatchResult {
 	if cfgPath == "" && pidPath == "" {
-		return false
+		return pidMatchUnknown
 	}
 	if argv, ok := readProcCmdlineArgv(pid); ok {
-		return argvMatchesManagedPaths(argv, cfgPath, pidPath)
+		if len(argv) == 0 {
+			return pidMatchUnknown
+		}
+		if argvMatchesManagedPaths(argv, cfgPath, pidPath) {
+			return pidMatchManaged
+		}
+		return pidMatchUnrelated
 	}
 	if hasProcSelfCmdline() {
-		return false
+		return pidMatchUnknown
 	}
 	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
 	if err != nil {
-		return false
+		return pidMatchUnknown
 	}
-	return cmdlineMatchesManagedPaths(string(out), cfgPath, pidPath)
+	cmdline := strings.TrimSpace(string(out))
+	if cmdline == "" {
+		return pidMatchUnknown
+	}
+	if cmdlineMatchesManagedPaths(cmdline, cfgPath, pidPath) {
+		return pidMatchManaged
+	}
+	return pidMatchUnrelated
+}
+
+func configureVersionCheckCmd(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			killProcessGroup(cmd.Process.Pid)
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 }
 
 func hasProcSelfCmdline() bool {

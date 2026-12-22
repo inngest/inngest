@@ -30,6 +30,7 @@ import type {
 const statusLabel: Record<ItemStatus, string> = {
   COMPLETED: 'Completed',
   FAILED: 'Failed',
+  CANCELLED: 'Cancelled',
   RUNNING: 'Running',
 };
 
@@ -88,6 +89,7 @@ function blockClass(block: TimelineBlock): string {
       ? 'border-error text-error bg-canvasBase border'
       : 'bg-status-failed text-onContrast';
   }
+  if (block.tone === 'cancelled') return 'border-status-cancelled text-muted bg-canvasBase border';
   if (block.tone === 'retried') return 'bg-accent-xSubtle border-warning text-warning border';
   if (block.tone === 'running') {
     return block.kind === 'agent'
@@ -163,6 +165,7 @@ function Timeline({ thread, selected, onSelect }: { thread: Thread } & Selection
                 <span className="font-mono">{block.label}</span> · {duration(block.durationMs)}
                 {block.tone === 'retried' && ' · failed, retried'}
                 {block.tone === 'failed' && ' · failed'}
+                {block.tone === 'cancelled' && ' · cancelled'}
               </TooltipContent>
             </Tooltip>
           ))}
@@ -185,10 +188,10 @@ function runWorkMs(run: ThreadRun): number {
 function ToolRow({
   call,
   thread,
-  filters,
+  matching,
   selected,
   onSelect,
-}: { call: ThreadToolCall; thread: Thread; filters: Filters } & Selection) {
+}: { call: ThreadToolCall; thread: Thread; matching: Matching } & Selection) {
   const children = thread.runs.filter((run) => call.childRunIds.includes(run.id));
   const expandable = children.length > 0 || call.attempts.length > 1;
   const [open, setOpen] = useState(true);
@@ -261,7 +264,7 @@ function ToolRow({
             ))}
           {children.map((run) => (
             <div key={run.key} id={run.key}>
-              {visibleTurns(run, filters).map((turn) => (
+              {visibleTurns(run, matching).map((turn) => (
                 <div key={turn.key}>
                   {turn.text && (
                     <p className="text-basis whitespace-pre-wrap px-2 py-1.5 text-sm">
@@ -274,7 +277,7 @@ function ToolRow({
                       key={nested.key}
                       call={nested}
                       thread={thread}
-                      filters={filters}
+                      matching={matching}
                       selected={selected}
                       onSelect={onSelect}
                     />
@@ -334,7 +337,7 @@ function matches(text: string, search: string): boolean {
   return text.toLowerCase().includes(search.toLowerCase());
 }
 
-function callVisible(call: ThreadToolCall, filters: Filters): boolean {
+function callMatches(call: ThreadToolCall, filters: Filters): boolean {
   if (filters.tool && call.name !== filters.tool) return false;
   if (filters.status && call.status !== filters.status) return false;
   if (
@@ -345,34 +348,74 @@ function callVisible(call: ThreadToolCall, filters: Filters): boolean {
   return true;
 }
 
+// Keys of the messages, turns and tool calls the filters leave in, or nothing
+// when no filter is set. A call that started another agent stays while
+// anything in that agent's runs matches, however deep.
+function matchingKeys(thread: Thread, filters: Filters): Set<string> | undefined {
+  if (!filters.tool && !filters.status && !filters.search) return undefined;
+  const keys = new Set<string>();
+  const byId = new Map(thread.runs.map((run) => [run.id, run]));
+  const done = new Map<string, boolean>();
+
+  const visit = (run: ThreadRun): boolean => {
+    const known = done.get(run.id);
+    if (known !== undefined) return known;
+    done.set(run.id, false);
+    let any = false;
+    for (const item of run.items) {
+      if (item.kind === 'message') {
+        if (!filters.tool && !filters.status && matches(item.text, filters.search)) {
+          keys.add(item.key);
+          any = true;
+        }
+        continue;
+      }
+      if (
+        !filters.tool &&
+        (!filters.status || item.status === filters.status) &&
+        (!filters.search || matches(`${item.text} ${item.error ?? ''}`, filters.search))
+      ) {
+        keys.add(item.key);
+        any = true;
+      }
+      for (const call of item.toolCalls) {
+        const inside = call.childRunIds.map((id) => {
+          const child = byId.get(id);
+          return child ? visit(child) : false;
+        });
+        if (callMatches(call, filters) || inside.some(Boolean)) {
+          keys.add(call.key);
+          any = true;
+        }
+      }
+    }
+    done.set(run.id, any);
+    return any;
+  };
+  thread.runs.forEach(visit);
+  return keys;
+}
+
+type Matching = Set<string> | undefined;
+
 // The turns of a run that pass the filters, each with only its matching calls.
-function visibleTurns(run: ThreadRun, filters: Filters): ThreadTurn[] {
-  const narrowed = Boolean(filters.tool || filters.status || filters.search);
-  if (!narrowed) return turnsOf(run);
+function visibleTurns(run: ThreadRun, matching: Matching): ThreadTurn[] {
+  if (!matching) return turnsOf(run);
   return turnsOf(run).flatMap((turn) => {
-    const toolCalls = turn.toolCalls.filter((call) => callVisible(call, filters));
-    const self =
-      !filters.tool &&
-      (!filters.status || turn.status === filters.status) &&
-      (!filters.search || matches(`${turn.text} ${turn.error ?? ''}`, filters.search));
+    const toolCalls = turn.toolCalls.filter((call) => matching.has(call.key));
+    const self = matching.has(turn.key);
     if (!self && toolCalls.length === 0) return [];
     return [{ ...turn, text: self ? turn.text : '', toolCalls }];
   });
 }
 
 // The messages and turns of a run that the filters leave in, in order.
-function visibleItems(run: ThreadRun, filters: Filters): Array<ThreadMessage | ThreadTurn> {
-  const narrowed = Boolean(filters.tool || filters.status || filters.search);
-  const turns = visibleTurns(run, filters);
+function visibleItems(run: ThreadRun, matching: Matching): Array<ThreadMessage | ThreadTurn> {
   const messages = run.items.filter(
     (item): item is ThreadMessage =>
-      item.kind === 'message' &&
-      (!narrowed ||
-        Boolean(
-          filters.search && !filters.tool && !filters.status && matches(item.text, filters.search)
-        ))
+      item.kind === 'message' && (!matching || matching.has(item.key))
   );
-  return [...messages, ...turns].sort(
+  return [...messages, ...visibleTurns(run, matching)].sort(
     (a, b) =>
       (a.kind === 'message' ? a.at : a.startedAt) - (b.kind === 'message' ? b.at : b.startedAt)
   );
@@ -381,7 +424,7 @@ function visibleItems(run: ThreadRun, filters: Filters): Array<ThreadMessage | T
 function RunCard({
   run,
   thread,
-  filters,
+  matching,
   collapsed,
   onToggle,
   selected,
@@ -389,11 +432,11 @@ function RunCard({
 }: {
   run: ThreadRun;
   thread: Thread;
-  filters: Filters;
+  matching: Matching;
   collapsed: boolean;
   onToggle: () => void;
 } & Selection) {
-  const items = visibleItems(run, filters);
+  const items = visibleItems(run, matching);
   const first = run.items.find((item): item is ThreadMessage => item.kind === 'message');
 
   return (
@@ -490,7 +533,7 @@ function RunCard({
                         key={call.key}
                         call={call}
                         thread={thread}
-                        filters={filters}
+                        matching={matching}
                         selected={selected}
                         onSelect={onSelect}
                       />
@@ -839,12 +882,13 @@ export function ThreadView({ thread, getRunHref }: Props) {
     ? { key: failedRun.key, error: failedRun.error }
     : undefined;
 
+  const matching = useMemo(() => matchingKeys(thread, filters), [thread, filters]);
   const topRuns = thread.runs.filter(
     (run) =>
       !run.parentRunId &&
       (!filters.run || run.id === filters.run) &&
       (!filters.agent || run.agent === filters.agent) &&
-      (!(filters.tool || filters.status || filters.search) || visibleItems(run, filters).length > 0)
+      (!matching || visibleItems(run, matching).length > 0)
   );
   const calls = thread.runs.flatMap((run) => turnsOf(run).flatMap((turn) => turn.toolCalls));
   const filtered = Object.values(filters).some(Boolean);
@@ -927,7 +971,7 @@ export function ThreadView({ thread, getRunHref }: Props) {
             onChange={(status) => set({ status })}
             options={[
               { value: '', label: 'All' },
-              ...(['COMPLETED', 'FAILED', 'RUNNING'] as const).map((value) => ({
+              ...(['COMPLETED', 'FAILED', 'CANCELLED', 'RUNNING'] as const).map((value) => ({
                 value,
                 label: statusLabel[value],
               })),
@@ -977,7 +1021,7 @@ export function ThreadView({ thread, getRunHref }: Props) {
               key={run.key}
               run={run}
               thread={thread}
-              filters={filters}
+              matching={matching}
               collapsed={collapsed.includes(run.id)}
               onToggle={() =>
                 setCollapsed((current) =>

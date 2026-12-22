@@ -34,6 +34,7 @@ const (
 	defaultSubprocessMaxServerMemoryRatio = 0.5
 	managedDirMarker                      = ".inngest-clickhouse-managed"
 	subprocessKillWaitTimeout             = 2 * time.Second
+	supervisorExitChildNotStopped         = 75
 )
 
 type serverConfigParams struct {
@@ -95,7 +96,10 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 			releaseDataDirLock(lockFile)
 			return nil, err
 		}
-		reapStalePIDFile(filepath.Join(dataDir, "clickhouse.pid"), filepath.Join(dataDir, "config.xml"))
+		if !reapStalePIDFile(filepath.Join(dataDir, "clickhouse.pid"), filepath.Join(dataDir, "config.xml")) {
+			releaseDataDirLock(lockFile)
+			return nil, fmt.Errorf("clickhouse: unable to verify or stop existing process referenced by %q", filepath.Join(dataDir, "clickhouse.pid"))
+		}
 	} else {
 		sweepStaleEphemeralDirs()
 		dataDir, err = os.MkdirTemp("", "inngest-clickhouse-*")
@@ -114,21 +118,24 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		}
 	}
 
-	cleanupDir := func(removeEphemeral bool) {
-		if runtimeCfgDir != "" {
-			_ = os.RemoveAll(runtimeCfgDir)
-		}
-		if !opts.Persist && removeEphemeral {
-			_ = os.RemoveAll(dataDir)
+	cleanupDir := func(removeDirs bool) {
+		if removeDirs {
+			if runtimeCfgDir != "" {
+				_ = os.RemoveAll(runtimeCfgDir)
+			}
+			if !opts.Persist {
+				_ = os.RemoveAll(dataDir)
+			}
 		}
 		releaseDataDirLock(lockFile)
 		lockFile = nil
 	}
 
-	// Store generated config.xml and users.xml in a fresh 0700 per-start dir
-	// outside dataDir so planted config.d/ or users.d/ directories inside a
-	// persistent repo-local .inngest/clickhouse/ state dir can never be merged
-	// by ClickHouse to override server config or inject users.
+	// Store generated config.xml, users.xml, and ClickHouse's SQL-managed
+	// local_directory access storage in a fresh 0700 per-start dir outside
+	// dataDir so planted config.d/, users.d/, or access/*.sql files inside a
+	// persistent repo-local .inngest/clickhouse/ state dir can never be loaded
+	// by ClickHouse to override server config, inject users, or widen grants.
 	runtimeCfgDir, err = os.MkdirTemp("", "inngest-clickhouse-cfg-*")
 	if err != nil {
 		cleanupDir(true)
@@ -138,8 +145,13 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 		cleanupDir(true)
 		return nil, fmt.Errorf("clickhouse: setting permissions on runtime config dir: %w", err)
 	}
+	runtimeAccessDir := filepath.Join(runtimeCfgDir, "access")
+	if err := os.Mkdir(runtimeAccessDir, 0o700); err != nil {
+		cleanupDir(true)
+		return nil, fmt.Errorf("clickhouse: creating runtime access dir: %w", err)
+	}
 
-	for _, sub := range []string{"data", "tmp", "user_files", "format_schemas", "logs", "access"} {
+	for _, sub := range []string{"data", "tmp", "user_files", "format_schemas", "logs"} {
 		if err := ensureDirNoSymlink(filepath.Join(dataDir, sub), 0o750); err != nil {
 			cleanupDir(true)
 			return nil, fmt.Errorf("clickhouse: creating subdir %q: %w", sub, err)
@@ -216,7 +228,7 @@ func openSubprocess(ctx context.Context, opts Options) (*Handle, error) {
 			LogPath:              filepath.Join(dataDir, "logs", "clickhouse-server.log"),
 			ErrorLogPath:         errLogPath,
 			UsersXMLPath:         usersPath,
-			LocalAccessPath:      filepath.Join(dataDir, "access") + string(filepath.Separator),
+			LocalAccessPath:      runtimeAccessDir + string(filepath.Separator),
 			MaxServerMemoryBytes: opts.MaxServerMemoryBytes,
 			MaxServerMemoryRatio: opts.MaxServerMemoryRatio,
 		})
@@ -381,12 +393,48 @@ func bootstrapSubprocess(ctx context.Context, tcpAddr, dbName, adminPass, rwPass
 		"GRANT SELECT ON system.tables TO inngest",
 		fmt.Sprintf("CREATE USER IF NOT EXISTS inngest_readonly IDENTIFIED WITH sha256_password BY '%s' HOST IP '127.0.0.1', IP '::1' SETTINGS PROFILE 'readonly'", roPass),
 		fmt.Sprintf("ALTER USER inngest_readonly IDENTIFIED WITH sha256_password BY '%s' HOST IP '127.0.0.1', IP '::1' SETTINGS PROFILE 'readonly'", roPass),
+		fmt.Sprintf("GRANT SELECT ON %s.* TO inngest_readonly", dbName),
 		fmt.Sprintf("CREATE USER IF NOT EXISTS inngest_insights IDENTIFIED WITH sha256_password BY '%s' HOST IP '127.0.0.1', IP '::1' SETTINGS PROFILE 'readonly'", insightsPass),
 		fmt.Sprintf("ALTER USER inngest_insights IDENTIFIED WITH sha256_password BY '%s' HOST IP '127.0.0.1', IP '::1' SETTINGS PROFILE 'readonly'", insightsPass),
 	}
 	for _, stmt := range stmts {
 		if err := adminConn.Exec(bootCtx, stmt); err != nil {
 			return fmt.Errorf("clickhouse: bootstrap SQL failed: %w", err)
+		}
+	}
+
+	// Re-grant SELECT on any existing insights_* SQL views to inngest_insights.
+	// Because SQL access storage lives in a fresh per-start runtimeCfgDir/access,
+	// restarts against a persistent database (where migrations have already run)
+	// recreate users from scratch and must restore view-only Insights grants.
+	rows, err := adminConn.Query(bootCtx,
+		"SELECT name FROM system.tables WHERE database = $1 AND engine = 'View' AND startsWith(name, 'insights_')",
+		dbName,
+	)
+	if err != nil {
+		return fmt.Errorf("clickhouse: querying existing insights views: %w", err)
+	}
+	var insightsViews []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("clickhouse: scanning insights view name: %w", err)
+		}
+		if err := validateIdentifier(name); err != nil {
+			continue
+		}
+		insightsViews = append(insightsViews, name)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("clickhouse: closing insights views query: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("clickhouse: iterating insights views: %w", err)
+	}
+	for _, view := range insightsViews {
+		if err := adminConn.Exec(bootCtx, fmt.Sprintf("GRANT SELECT ON %s.%s TO inngest_insights", dbName, view)); err != nil {
+			return fmt.Errorf("clickhouse: granting SELECT on %s.%s to inngest_insights: %w", dbName, view, err)
 		}
 	}
 	return nil
@@ -576,6 +624,13 @@ func (p *managedProcess) stop(ctx context.Context) error {
 		defer timer.Stop()
 		select {
 		case <-p.exitCh:
+			p.exitMu.Lock()
+			exitErr := p.exitErr
+			p.exitMu.Unlock()
+			var ee *exec.ExitError
+			if errors.As(exitErr, &ee) && ee.ExitCode() == supervisorExitChildNotStopped {
+				return errors.New("clickhouse: supervisor timed out waiting for server process to exit after SIGKILL")
+			}
 			return nil
 		case <-timer.C:
 			// Escalate against both the ClickHouse child (in its own process

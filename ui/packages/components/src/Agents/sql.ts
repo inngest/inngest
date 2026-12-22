@@ -1,6 +1,7 @@
 // Insights SQL behind the agents and threads pages. Shared so the dev server
 // and the Cloud dashboard read the same shapes; each app supplies only the
 // transport that runs the SQL.
+import { pageSize, stepsAfterSql, type StepsAfter } from './threadReader';
 import type { ThreadRunRow, ThreadStepRow } from './threadTypes';
 import {
   cloudThreadsScope,
@@ -98,10 +99,6 @@ export type AgentStepsRow = {
   tool_calls: number;
 };
 
-// A thread view loads at most this many runs and steps.
-export const threadRunLimit = 500;
-export const threadStepLimit = (scope: SqlScope = devServerScope) => (scope.cloud ? 1000 : 5000);
-
 // Every agent run in the thread, including the runs of agents it started.
 function threadRuns(key: string, scope: SqlScope): string {
   return scope.cloud
@@ -130,7 +127,7 @@ FROM runs ARRAY JOIN sessions AS t
 WHERE ${threadRuns(key, scope)}
 GROUP BY id
 ORDER BY queued_at
-LIMIT ${threadRunLimit}
+LIMIT ${pageSize}
 `;
   }
   return `
@@ -143,26 +140,29 @@ SELECT id, ${aliased(scope.functionColumn, 'function_slug')}, ${aliased(
 FROM runs
 WHERE ${threadRuns(key, scope)}
 ORDER BY queued_at
-LIMIT ${threadRunLimit}
+LIMIT ${pageSize}
 `;
 }
 
-export function threadStepsSql(key: string, scope: SqlScope = devServerScope): string {
-  const runIds = scope.cloud
-    ? `SELECT id FROM runs ARRAY JOIN sessions AS s WHERE s.key = 'agent_session' AND s.id = ${sqlString(
-        key
-      )} AND ${notThreadFn(scope)}`
-    : `SELECT id FROM runs WHERE ${threadRuns(key, scope)}`;
+// One page of the steps of the given runs, in the order they finished, for
+// `createThreadReader`. The table is aliased because a result column that
+// shares a name with a table column hides it from the rest of the query.
+export function threadStepsSql(
+  runIds: string[],
+  after: StepsAfter | undefined,
+  scope: SqlScope = devServerScope
+): string {
   // Cloud Insights prints timestamps to the second, which loses step order
   // and durations, so read them as epoch milliseconds there.
   const stepTime = (column: string) =>
-    scope.cloud ? `toUnixTimestamp64Milli(${column}) AS ${column}` : column;
+    scope.cloud ? `toUnixTimestamp64Milli(s.${column}) AS ${column}` : `s.${column} AS ${column}`;
   return `
-SELECT run_id, id, name, type, attempt, status, ${stepTime('started_at')}, ${stepTime('ended_at')},
-  output, error
-FROM step_attempts
-WHERE run_id IN (${runIds})
-ORDER BY started_at, attempt
-LIMIT ${threadStepLimit(scope)}
+SELECT s.run_id AS run_id, s.id AS id, s.name AS name, s.type AS type, s.attempt AS attempt,
+  s.status AS status, ${stepTime('started_at')}, ${stepTime('ended_at')},
+  s.output AS output, s.error AS error
+FROM step_attempts s
+WHERE s.run_id IN (${runIds.map(sqlString).join(', ')})${stepsAfterSql(after, sqlString)}
+ORDER BY s.ended_at, s.run_id, s.id, s.attempt
+LIMIT ${pageSize}
 `;
 }

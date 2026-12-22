@@ -83,7 +83,8 @@ export function findCorrelatedSessionContext(
 
   const expectedKeyName = `${col.name.slice(0, -3)}.key`.toLowerCase();
   const keyColIndex = columns.findIndex(
-    (c) => c.name.toLowerCase() === expectedKeyName && hasSessionHint(c.pathHints),
+    (c) =>
+      c.name.toLowerCase() === expectedKeyName && hasSessionHint(c.pathHints),
   );
   if (keyColIndex === -1) return { role: 'id' };
   return { role: 'id', keys: rowValues[keyColIndex] };
@@ -278,12 +279,19 @@ function linksForMatch(
   spans: Pick<JsonSpans, 'valueRange' | 'keyRange'>,
   pathCreator: PathCreator,
   correlatedSession?: CorrelatedSessionContext,
+  functionSlugByID?: ReadonlyMap<string, string>,
 ): OffsetLink[] {
   const { value, path } = match;
   if (value == null) return [];
 
   if (hint === InsightsColumnHint.Session) {
-    return sessionLinksForMatch(value, path, spans, pathCreator, correlatedSession);
+    return sessionLinksForMatch(
+      value,
+      path,
+      spans,
+      pathCreator,
+      correlatedSession,
+    );
   }
 
   const links: OffsetLink[] = [];
@@ -295,7 +303,7 @@ function linksForMatch(
       links,
       spans.valueRange,
       path,
-      badgeHintHref(hint, pathCreator, String(value)),
+      badgeHintHref(hint, pathCreator, String(value), functionSlugByID),
     );
   } else if (
     hint === InsightsColumnHint.RunId ||
@@ -323,6 +331,7 @@ export function buildJsonCellRender(
   rawValue: unknown,
   pathCreator: PathCreator,
   correlatedSession?: CorrelatedSessionContext,
+  functionSlugByID?: ReadonlyMap<string, string>,
 ): { content: string; monacoLinks: OffsetLink[] | undefined } {
   const parsed = parsedJSONValue(rawValue);
   if (parsed === null && typeof rawValue === 'string') {
@@ -336,7 +345,14 @@ export function buildJsonCellRender(
 
   const links = pathHints.flatMap((ph) =>
     collectAtPath(parsed, ph.path).flatMap((match) =>
-      linksForMatch(ph.hint, match, spans, pathCreator, correlatedSession),
+      linksForMatch(
+        ph.hint,
+        match,
+        spans,
+        pathCreator,
+        correlatedSession,
+        functionSlugByID,
+      ),
     ),
   );
   return {
@@ -355,6 +371,7 @@ export function buildScalarPathHintLink(
   text: string,
   pathCreator: PathCreator,
   correlatedSession?: CorrelatedSessionContext,
+  functionSlugByID?: ReadonlyMap<string, string>,
 ): OffsetLink[] | undefined {
   const hint = rootHint(pathHints);
   if (!hint) return undefined;
@@ -364,7 +381,7 @@ export function buildScalarPathHintLink(
     hint === InsightsColumnHint.AppId ||
     hint === InsightsColumnHint.FunctionId
   ) {
-    href = badgeHintHref(hint, pathCreator, text);
+    href = badgeHintHref(hint, pathCreator, text, functionSlugByID);
   } else if (
     hint === InsightsColumnHint.RunId ||
     hint === InsightsColumnHint.EventId

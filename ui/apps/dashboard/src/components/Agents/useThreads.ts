@@ -13,10 +13,11 @@ import {
   type ThreadsRow,
 } from '@inngest/components/Agents/threadsQuery';
 import type { ThreadSummary } from '@inngest/components/Agents/types';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { useQueryInsights } from './insights';
+import { keepWithinEnv } from './keepWithinEnv';
 
 export function useThreads(filters: ThreadFilters, sort: ThreadSort) {
   const envID = useEnvironment().id;
@@ -48,7 +49,7 @@ export function useThreads(filters: ThreadFilters, sort: ThreadSort) {
         totals: toThreadTotals(totals[0]),
       };
     },
-    placeholderData: keepPreviousData,
+    placeholderData: keepWithinEnv(envID),
     refetchInterval: 5000,
     retry: false,
   });

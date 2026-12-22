@@ -6,24 +6,27 @@
 //   - `id` must be stable and unique. It is the dismissal key, so reusing an old
 //     id would resurface for users who already dismissed that earlier card, and
 //     changing an id re-shows it to everyone.
-//   - Keep `title`/`body` short — the card is fixed-height and body text is
-//     clamped to two lines.
-//   - `cta.href` is validated against an allow-list (http/https/mailto or a
+//   - Keep `title` and `body` short. The card has a fixed height.
+//   - CTA URLs are validated against an allow-list (http/https/mailto or a
 //     site-relative path). Anything else is dropped.
 //   - Omit `startDate`/`endDate` for "always on". Dates are ISO strings and the
 //     window is inclusive on both ends.
+
+export type AnnouncementCTA = { label: string; href: string };
+
+type InlineAnnouncementLink = AnnouncementCTA & { coversCard?: boolean };
 
 export type Announcement = {
   /** Stable, unique id. Used as the dismissal key — never reuse or rename. */
   id: string;
   title: string;
-  body: string;
+  body: string | readonly (string | InlineAnnouncementLink)[];
   /** Optional illustration/screenshot rendered in a fixed-height slot. */
   imageUrl?: string;
   /** Optional dark-mode variant of `imageUrl`. Falls back to `imageUrl` when omitted. */
   imageUrlDark?: string;
-  /** Optional call-to-action. `href` is validated before render. */
-  cta?: { label: string; href: string };
+  /** Optional whole-card link for announcements with a plain-text body. */
+  cta?: AnnouncementCTA;
   /** ISO date; the card is shown on or after this instant. Omit = always started. */
   startDate?: string;
   /** ISO date; the card is hidden after this instant. Omit = never expires. */
@@ -31,6 +34,25 @@ export type Announcement = {
 };
 
 export const announcements: Announcement[] = [
+  {
+    id: 'create-agent-early-access-2026-12',
+    title: 'create.agent is in early access',
+    imageUrl: '/images/announcements/create-agent-early-access.png',
+    body: [
+      {
+        label: 'Read the quickstart',
+        href: 'https://www.inngest.com/docs/labs/agents/quick-start',
+        coversCard: true,
+      },
+      ' or ',
+      {
+        label: 'register for the webinar',
+        href: 'https://luma.com/inngest-yb97',
+      },
+      '.',
+    ],
+    endDate: '2027-01-18T22:59:59Z',
+  },
   {
     id: 'cloud-mcp-2026-08',
     title: 'New: Cloud MCP',

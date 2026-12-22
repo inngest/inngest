@@ -11,7 +11,7 @@ import { ErrorCard } from '@inngest/components/Error/ErrorCard';
 import { Header } from '@inngest/components/Header/Header';
 import { ClientOnly, createFileRoute } from '@tanstack/react-router';
 
-import { useAgents } from '@/components/Agents/useAgents';
+import { useAgentConfigs } from '@/components/Agents/useAgents';
 import { useThreads } from '@/components/Agents/useThreads';
 import { pathCreator } from '@/utils/urls';
 
@@ -26,7 +26,7 @@ function ThreadsPage() {
   const search = Route.useSearch();
   const { filters, sort } = useMemo(() => fromThreadSearch(search), [search]);
   const { data, error, isPending, refetch } = useThreads(filters, sort);
-  const { data: agents } = useAgents();
+  const { data: agents } = useAgentConfigs();
   const agentOptions = useMemo(
     () =>
       (agents ?? [])

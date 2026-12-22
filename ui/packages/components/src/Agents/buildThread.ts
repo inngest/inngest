@@ -45,7 +45,8 @@ function errorMessage(value: unknown): string | undefined {
 }
 
 function runStatus(status: string, endedAt: number | undefined): ItemStatus {
-  if (status === 'Failed' || status === 'Cancelled') return 'FAILED';
+  if (status === 'Failed') return 'FAILED';
+  if (status === 'Cancelled') return 'CANCELLED';
   if (endedAt === undefined) return 'RUNNING';
   return 'COMPLETED';
 }
@@ -54,6 +55,7 @@ function runStatus(status: string, endedAt: number | undefined): ItemStatus {
 function attemptStatus(status: string, runOpen: boolean): ItemStatus {
   if (status === 'Completed') return 'COMPLETED';
   if (status === 'Failed') return 'FAILED';
+  if (status === 'Cancelled') return 'CANCELLED';
   if (status === 'Errored') return runOpen ? 'RUNNING' : 'FAILED';
   return 'RUNNING';
 }
@@ -82,6 +84,10 @@ export function messageText(data: unknown): string {
 const toolStepId = /^agent:(\d+)\.(\d+):(.+)$/;
 const modelStepId = /^agent:model:(\d+)$/;
 const readStepId = /^thread:read:\d+$/;
+// A start sends its message in a step named after the run and its nth start,
+// and the key of the thread it opens carries the same pair.
+const startStepId = /:sent:([0-9A-Z]{26}\.\d+):/;
+const startedKey = /:(([0-9A-Z]{26})\.\d+)\./;
 
 function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, now: number) {
   const startedAt = ms(row.started_at) ?? ms(row.queued_at) ?? now;
@@ -200,6 +206,7 @@ function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, no
         error: last ? errorMessage(last.error) : undefined,
         attempts,
         agentAddress: name === 'start_agent' ? address : undefined,
+        startId: rows.map((step) => startStepId.exec(step.id)?.[1]).find(Boolean),
         childRunIds: [],
       });
     });
@@ -216,7 +223,7 @@ function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, no
   // that thread's key too, but it is still a run of the agent that asked.
   const keyAddress = row.thread_key.split(':')[0] ?? '';
   const nested = row.thread_key !== rootKey && keyAddress.replace('/', '-') === row.function_slug;
-  const parent = /:([0-9A-Z]{26})\./.exec(row.thread_key);
+  const parent = startedKey.exec(row.thread_key);
   const run: ThreadRun = {
     kind: 'run',
     key: `${row.id}:run`,
@@ -225,7 +232,7 @@ function buildRun(row: ThreadRunRow, steps: ThreadStepRow[], rootKey: string, no
     functionSlug: row.function_slug,
     threadKey: row.thread_key,
     nested,
-    parentRunId: nested ? parent?.[1] : undefined,
+    parentRunId: nested ? parent?.[2] : undefined,
     status,
     queuedAt: ms(row.queued_at) ?? startedAt,
     startedAt,
@@ -244,7 +251,9 @@ export function buildThread(
 ): Thread {
   const stepsByRun = new Map<string, ThreadStepRow[]>();
   for (const step of stepRows) {
-    stepsByRun.set(step.run_id, [...(stepsByRun.get(step.run_id) ?? []), step]);
+    const own = stepsByRun.get(step.run_id);
+    if (own) own.push(step);
+    else stepsByRun.set(step.run_id, [step]);
   }
 
   const runs = runRows
@@ -258,8 +267,16 @@ export function buildThread(
 
   for (const run of runs) {
     if (!run.parentRunId) continue;
+    // An agent can start the same agent twice, so the address alone does not
+    // say which call this run came from. It only stands in until the step that
+    // names the start has been read.
+    const startId = startedKey.exec(run.threadKey)?.[1];
     const address = run.threadKey.split(':')[0];
-    const call = toolCalls.find((c) => c.runId === run.parentRunId && c.agentAddress === address);
+    const call =
+      toolCalls.find((c) => c.startId !== undefined && c.startId === startId) ??
+      toolCalls.find(
+        (c) => !c.startId && c.runId === run.parentRunId && c.agentAddress === address
+      );
     call?.childRunIds.push(run.id);
   }
 
@@ -282,7 +299,7 @@ export type TimelineBlock = {
   key: string;
   label: string;
   kind: 'agent' | 'model' | 'tool';
-  tone: 'default' | 'retried' | 'failed' | 'running';
+  tone: 'default' | 'retried' | 'failed' | 'cancelled' | 'running';
   depth: number;
   // Fractions of the packed width.
   left: number;
@@ -308,6 +325,7 @@ type Piece = {
 
 function tone(status: ItemStatus): TimelineBlock['tone'] {
   if (status === 'FAILED') return 'failed';
+  if (status === 'CANCELLED') return 'cancelled';
   if (status === 'RUNNING') return 'running';
   return 'default';
 }
@@ -353,58 +371,48 @@ function runPieces(run: ThreadRun): Piece[] {
   });
 }
 
-// Lays a thread out as an icicle: each run is a block, with its model calls
-// and tool calls beneath it and the runs of agents it started beneath those.
-// Time when nothing was working is squeezed to a sliver, so a thread that
-// waited an hour for a reply still reads as its few seconds of work.
-export function layoutTimeline(thread: Thread, gap = 0.01, minShare = 0.06): Timeline {
-  const pieces = new Map(thread.runs.map((run) => [run.id, runPieces(run)]));
-  const all = [...pieces.values()].flat().sort((a, b) => a.startedAt - b.startedAt);
-  if (all.length === 0) return { blocks: [], rows: 0, workMs: 0 };
+const endOf = (piece: Piece) => Math.max(piece.endedAt, piece.startedAt + 1);
 
-  // Elementary intervals between every piece boundary. Intervals nothing was
-  // working in are squeezed to a gap; short ones are widened to a floor so a
-  // 1ms tool call still gets room for its name. Order and nesting survive
-  // because the mapping stays monotonic.
-  const times = [
-    ...new Set(all.flatMap((p) => [p.startedAt, Math.max(p.endedAt, p.startedAt + 1)])),
-  ].sort((a, b) => a - b);
-  const covered = (start: number, end: number) =>
-    all.some((p) => p.startedAt < end && Math.max(p.endedAt, p.startedAt + 1) > start);
-  const segments: Array<{ start: number; end: number; weight: number; idle: boolean }> = [];
+// Maps wall-clock time onto the axis, which only advances while something was
+// working: a wait of any length takes no room. Short stretches of work are
+// widened to a floor so a 1ms tool call still gets space for its name. Order
+// and nesting survive because the mapping stays monotonic.
+function workAxis(pieces: Piece[], minShare: number) {
+  const changes = new Map<number, number>();
+  for (const piece of pieces) {
+    changes.set(piece.startedAt, (changes.get(piece.startedAt) ?? 0) + 1);
+    changes.set(endOf(piece), (changes.get(endOf(piece)) ?? 0) - 1);
+  }
+  const times = [...changes.keys()].sort((a, b) => a - b);
+  const spans: number[] = [];
+  let open = 0;
   let workMs = 0;
   for (let i = 0; i < times.length - 1; i++) {
-    const start = times[i] as number;
-    const end = times[i + 1] as number;
-    const idle = !covered(start, end);
-    if (!idle) workMs += end - start;
-    segments.push({ start, end, weight: end - start, idle });
+    open += changes.get(times[i] as number) as number;
+    const span = open > 0 ? (times[i + 1] as number) - (times[i] as number) : 0;
+    spans.push(span);
+    workMs += span;
   }
+
   const floor = workMs * minShare;
-  let weightTotal = 0;
-  let idleCount = 0;
-  for (const seg of segments) {
-    if (seg.idle) {
-      idleCount++;
-      continue;
-    }
-    seg.weight = Math.max(seg.weight, floor);
-    weightTotal += seg.weight;
+  const offsets = [0];
+  for (const span of spans) {
+    offsets.push((offsets[offsets.length - 1] as number) + (span > 0 ? Math.max(span, floor) : 0));
   }
-  const scale = (1 - gap * idleCount) / weightTotal;
-  const position = (t: number) => {
-    let x = 0;
-    for (const seg of segments) {
-      if (t <= seg.start) return x;
-      if (seg.idle) {
-        x += gap;
-        continue;
-      }
-      if (t <= seg.end) return x + ((t - seg.start) / (seg.end - seg.start)) * seg.weight * scale;
-      x += seg.weight * scale;
-    }
-    return x;
-  };
+  const total = offsets[offsets.length - 1] as number;
+  const index = new Map(times.map((time, i) => [time, i]));
+  // Only ever asked about the start or end of a piece.
+  const position = (time: number) => (offsets[index.get(time) ?? 0] as number) / total;
+  return { position, workMs };
+}
+
+// Lays a thread out as an icicle: each run is a block, with its model calls
+// and tool calls beneath it and the runs of agents it started beneath those.
+export function layoutTimeline(thread: Thread, minShare = 0.06): Timeline {
+  const pieces = new Map(thread.runs.map((run) => [run.id, runPieces(run)]));
+  const all = [...pieces.values()].flat();
+  if (all.length === 0) return { blocks: [], rows: 0, workMs: 0 };
+  const { position, workMs } = workAxis(all, minShare);
 
   const lanes: Array<Array<[number, number]>> = [];
   const place = (left: number, right: number, from: number): number => {
@@ -422,9 +430,9 @@ export function layoutTimeline(thread: Thread, gap = 0.01, minShare = 0.06): Tim
   for (const run of thread.runs) {
     const own = pieces.get(run.id) ?? [];
     if (own.length === 0) continue;
-    const left = position(Math.min(...own.map((p) => p.startedAt)));
+    const left = position(own.reduce((min, p) => Math.min(min, p.startedAt), Infinity));
     const right = Math.max(
-      position(Math.max(...own.map((p) => Math.max(p.endedAt, p.startedAt + 1)))),
+      position(own.reduce((max, p) => Math.max(max, endOf(p)), 0)),
       left + 0.004
     );
     const parent = run.parentRunId ? depths.get(run.parentRunId) : undefined;
@@ -443,7 +451,7 @@ export function layoutTimeline(thread: Thread, gap = 0.01, minShare = 0.06): Tim
     });
     own.forEach((piece, index) => {
       const l = position(piece.startedAt);
-      const r = Math.max(position(Math.max(piece.endedAt, piece.startedAt + 1)), l + 0.004);
+      const r = Math.max(position(endOf(piece)), l + 0.004);
       blocks.push({
         id: `${piece.key}:${index}`,
         key: piece.key,

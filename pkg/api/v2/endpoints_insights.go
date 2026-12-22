@@ -131,42 +131,34 @@ func (s *Service) QueryInsights(ctx context.Context, req *apiv2.QueryInsightsReq
 // logical tables QueryInsights validates against. Unlike QueryInsights,
 // this never touches the database -- AllTableSchemas() is a static registry,
 // the same source of truth DESCRIBE/SHOW TABLES short-circuit from -- so this
-// works even without dual-write enabled. Defaults to the ClickHouse schema
-// unless DuckDB is the active backend.
+// works even without dual-write enabled. Returns the ClickHouse schema when
+// ClickHouse is configured, and preserves the DuckDB schema as the default
+// when neither backend is configured for backwards compatibility.
 func (s *Service) ListInsightsTables(ctx context.Context, req *apiv2.ListInsightsTablesRequest) (*apiv2.ListInsightsTablesResponse, error) {
 	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_ListInsightsTables_FullMethodName); result.Limited {
 		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited,
 			"API rate limit exceeded. The request was rejected and no tables were fetched.")
 	}
-	if s.clickHouse == nil && s.duckDB != nil {
-		schemas := insights.AllTableSchemas()
+	if s.clickHouse != nil {
+		schemas := chinsights.AllTableSchemas()
 		tables := make([]*apiv2.InsightsTable, len(schemas))
 		for i, schema := range schemas {
-			tables[i] = toInsightsTable(schema)
+			tables[i] = toCHInsightsTable(schema)
 		}
 		return &apiv2.ListInsightsTablesResponse{
 			Data:     tables,
 			Metadata: &apiv2.ResponseMetadata{FetchedAt: timestamppb.Now()},
 		}, nil
 	}
-	schemas := chinsights.AllTableSchemas()
+	schemas := insights.AllTableSchemas()
 	tables := make([]*apiv2.InsightsTable, len(schemas))
 	for i, schema := range schemas {
-		tables[i] = toCHInsightsTable(schema)
+		tables[i] = toInsightsTable(schema)
 	}
 	return &apiv2.ListInsightsTablesResponse{
 		Data:     tables,
 		Metadata: &apiv2.ResponseMetadata{FetchedAt: timestamppb.Now()},
 	}, nil
-}
-
-// QueryInsightsPrompt would generate an Insights SQL query from a natural
-// language prompt. No such capability exists anywhere in this codebase yet
-// (no LLM integration backs pkg/duckdb/insights) -- unlike QueryInsights/
-// ListInsightsTables, there's nothing here to wire up, so this stays a
-// stub until that capability exists.
-func (s *Service) QueryInsightsPrompt(ctx context.Context, req *apiv2.QueryInsightsPromptRequest) (*apiv2.QueryInsightsPromptResponse, error) {
-	return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Insights not implemented in OSS")
 }
 
 // ListInsightsEventSchemas would list every ingested event type's inferred

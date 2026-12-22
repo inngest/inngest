@@ -831,3 +831,28 @@ func TestClickHouseInserter_BatchingSinkRetriesTransientError(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 	require.Equal(t, int64(3), conn.calls.Load())
 }
+
+func TestEventsDedupTokenIncludesEventName(t *testing.T) {
+	acct := uuid.New()
+	env := uuid.New()
+	sharedID := ulid.Make()
+	ts := time.UnixMilli(1_700_000_000_000).UTC()
+
+	e1 := tracingv3.Event{
+		InternalID: sharedID,
+		AccountID:  acct,
+		EnvID:      env,
+		EventID:    sharedID.String(),
+		EventName:  "app/alpha",
+		ReceivedAt: ts,
+		EventTS:    ts,
+	}
+	e2 := e1
+	e2.EventName = "app/beta"
+
+	// Distinct event names sharing the same seeded internal/external ID must
+	// produce distinct tokens so ClickHouse never deduplicates one away.
+	require.NotEqual(t, eventsDedupToken([]tracingv3.Event{e1}), eventsDedupToken([]tracingv3.Event{e2}))
+	// Identical batch retry must produce the exact same token.
+	require.Equal(t, eventsDedupToken([]tracingv3.Event{e1}), eventsDedupToken([]tracingv3.Event{e1}))
+}

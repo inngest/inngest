@@ -623,12 +623,12 @@ func TestClickHouseEndToEnd(t *testing.T) {
 		require.NoError(t, h.Read.QueryRow(ctx, "SELECT count() FROM open_runs WHERE run_id = ? AND is_ended = 1 AND ended_at IS NOT NULL", runAID.String()).Scan(&runAOpenPhysical))
 		require.Equal(t, uint64(1), runAOpenPhysical, "Run A should collapse to 1 ended tombstone row in open_runs within its 1-day TTL grace window")
 
-		// Next verify that once a collapsed finished row passes the 1-day conditional
-		// TTL (ended 48h ago), ClickHouse physically drops it on merge while keeping
+		// Next verify that once a collapsed finished row passes the 30-day conditional
+		// TTL (ended 31d ago), ClickHouse physically drops it on merge while keeping
 		// it intact in `runs` and never dropping open Run B (ended_at IS NULL).
 		oldAcctID := uuid.New()
 		oldEnvID := uuid.New()
-		oldQueued := baseTime.Add(-48 * time.Hour)
+		oldQueued := baseTime.Add(-31 * 24 * time.Hour)
 		oldEnded := oldQueued.Add(2 * time.Second)
 		oldRunID := makeULIDAt(oldQueued, 0x33)
 		require.NoError(t, inserter.InsertSpans(ctx, []tracingv3.Span{

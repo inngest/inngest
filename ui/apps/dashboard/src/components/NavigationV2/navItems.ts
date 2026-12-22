@@ -1,5 +1,5 @@
+import { RiBox3Line, RiNodeTree, RiUserLine } from '@remixicon/react';
 import type { ComponentType } from 'react';
-import { RiNodeTree, RiUserLine } from '@remixicon/react';
 import { AIOverviewIcon } from '@inngest/components/icons/sections/AIOverview';
 import { AppsIcon } from '@inngest/components/icons/sections/Apps';
 import { EventLogsIcon } from '@inngest/components/icons/sections/EventLogs';
@@ -41,6 +41,11 @@ export const workflow: NavGroupConfig = {
     { label: 'Events', route: 'events', Icon: EventLogsIcon },
     { label: 'Sessions', route: 'sessions', Icon: SessionsIcon, beta: true },
   ],
+};
+
+export const deploy: NavGroupConfig = {
+  heading: 'Deploy',
+  items: [{ label: 'Compute', route: 'compute', Icon: RiBox3Line }],
 };
 
 export const monitor: NavGroupConfig = {

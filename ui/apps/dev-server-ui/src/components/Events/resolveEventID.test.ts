@@ -1,9 +1,17 @@
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+} from '@tanstack/react-router';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
   isEventNotFoundError,
   isULID,
+  parseDevServerSearch,
   readEventIDSearchParam,
+  stringifyDevServerSearch,
   withExternalEventIDFallback,
 } from './resolveEventID';
 
@@ -163,5 +171,48 @@ describe('resolveEventID', () => {
     expect(readEventIDSearchParam(undefined, '?eventID=null')).toBe('null');
     expect(readEventIDSearchParam(undefined, '')).toBeUndefined();
     expect(readEventIDSearchParam(undefined, '?other=1')).toBeUndefined();
+  });
+
+  it('preserves numeric-looking eventIDs verbatim through TanStack Router navigation', async () => {
+    const rootRoute = createRootRoute();
+    const eventRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: '/event',
+    });
+    const routeTree = rootRoute.addChildren([eventRoute]);
+
+    for (const rawID of [
+      '1e5',
+      '1.0',
+      '9007199254740993',
+      '00123',
+      'true',
+      'null',
+    ]) {
+      const router = createRouter({
+        routeTree,
+        history: createMemoryHistory({
+          initialEntries: [
+            `/event?eventID=${encodeURIComponent(rawID)}&page=2`,
+          ],
+        }),
+        parseSearch: parseDevServerSearch,
+        stringifySearch: stringifyDevServerSearch,
+      });
+      await router.load();
+
+      const search = router.state.location.search as Record<string, unknown>;
+      expect(search.eventID).toBe(rawID);
+      expect(search.page).toBe(2);
+      expect(
+        readEventIDSearchParam(
+          typeof search.eventID === 'string' ? search.eventID : undefined,
+          router.state.location.searchStr,
+        ),
+      ).toBe(rawID);
+      expect(
+        new URLSearchParams(router.state.location.searchStr).get('eventID'),
+      ).toBe(rawID);
+    }
   });
 });

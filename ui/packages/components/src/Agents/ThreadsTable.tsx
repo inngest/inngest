@@ -47,7 +47,11 @@ const columns: ListColumn<ThreadSummary>[] = [
   {
     id: 'thread',
     header: 'Thread',
-    cell: (row) => <span className="font-mono">{row.thread}</span>,
+    cell: (row) => (
+      <span className="block max-w-[220px] truncate font-mono" title={row.thread}>
+        {row.thread}
+      </span>
+    ),
   },
   {
     id: 'agent',
@@ -91,6 +95,7 @@ const statusOptions = [
   { value: '', label: 'All' },
   { value: 'Running', label: 'Running' },
   { value: 'Failed', label: 'Failed' },
+  { value: 'Cancelled', label: 'Cancelled' },
   { value: 'Completed', label: 'Completed' },
 ];
 

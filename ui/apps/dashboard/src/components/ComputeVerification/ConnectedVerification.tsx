@@ -84,7 +84,9 @@ export function ConnectedVerification({
     onSwitchProfile: () => {},
     onRetry: controller.retry,
     onReturn: () => {
-      window.location.assign(return_to ?? '/env/production');
+      window.location.assign(
+        return_to ?? pathCreator.apps({ envSlug: 'production' }),
+      );
     },
     onContactSupport: () => {
       window.location.assign(pathCreator.support());

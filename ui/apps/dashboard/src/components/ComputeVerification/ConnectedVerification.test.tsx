@@ -148,6 +148,8 @@ describe('connected verification page', () => {
   it('checks email, sends/checks SMS and completes only from the final API status', async () => {
     const send = vi.fn();
     vi.stubGlobal('inngest', { send });
+    const assign = vi.fn();
+    vi.stubGlobal('location', { ...window.location, assign });
     setup();
     await verifyPhone();
     fireEvent.click(screen.getByRole('button', { name: 'Verify card' }));
@@ -169,6 +171,8 @@ describe('connected verification page', () => {
       source: 'api',
       verification_status: Status.Required,
     });
+    fireEvent.click(screen.getByRole('button', { name: 'Go to dashboard' }));
+    expect(assign).toHaveBeenCalledWith('/env/production/apps');
   });
   it('shows a rate limit even when the server returns three passed checks', async () => {
     mocks.rateLimited = true;

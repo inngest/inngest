@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -184,6 +185,7 @@ type Handle struct {
 	ConfigDir string
 
 	closeOnce sync.Once
+	closed    atomic.Bool
 	closeErr  error
 	closeFn   func(context.Context) error
 	aliveFn   func() bool
@@ -191,9 +193,9 @@ type Handle struct {
 
 // Alive reports whether the handle's underlying ClickHouse backend is still
 // running. For managed subprocesses this returns false once the subprocess
-// exits; for remote/cloud handles it returns true while Write is non-nil.
+// exits; for remote/cloud handles it returns true until Close is called.
 func (h *Handle) Alive() bool {
-	if h == nil || h.Write == nil {
+	if h == nil || h.Write == nil || h.closed.Load() {
 		return false
 	}
 	if h.aliveFn != nil {
@@ -226,6 +228,7 @@ func (h *Handle) Close(ctx context.Context) error {
 		return nil
 	}
 	h.closeOnce.Do(func() {
+		h.closed.Store(true)
 		var errs []error
 		if h.ReadOnly != nil {
 			if err := h.ReadOnly.Close(); err != nil {

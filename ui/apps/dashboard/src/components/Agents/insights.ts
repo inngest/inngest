@@ -52,7 +52,7 @@ export function useQueryInsights() {
 
       const { columns, rows, diagnostics } = res.data.insights;
       const fatal = diagnostics?.find(
-        (d) => d.severity.toLowerCase() !== 'warning',
+        (d) => d.severity.toLowerCase() === 'error',
       );
       if (fatal) throw new Error(fatal.message);
 
