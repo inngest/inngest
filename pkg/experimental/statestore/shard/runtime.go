@@ -286,17 +286,23 @@ type Runtime struct {
 	applyValidationResetGen     uint64
 	healthErr                   error
 	sharedFlush                 *sharedFlushWait
-	// followerStageActive is true between StageReplicated's AppendBatchStaged
-	// and staging.Add completing; inFlightWaitDurable counts goroutines
-	// currently blocked inside WaitReplicatedDurable; stagedDrainWaiters blocks
-	// new StageReplicated calls while Truncate/RebuildFromWAL drains active
-	// WaitReplicatedDurable callers. All three are guarded by applyStateMu and
-	// signaled via applyCond.
+	// followerStageActive is true between StageReplicated/AppendReplicated's
+	// WAL append and staging.Add completing; followerStageBarrierWaiters blocks
+	// new StageReplicated/AppendReplicated entrants while Fence, Unfence, or
+	// AppendTermBarrier drains active follower staging; inFlightWaitDurable
+	// counts goroutines currently blocked inside WaitReplicatedDurable;
+	// stagedDrainWaiters blocks new StageReplicated/AppendReplicated calls
+	// while Truncate/RebuildFromWAL drains active WaitReplicatedDurable and
+	// inFlightStagingOp callers. Guarded by applyStateMu and signaled via
+	// applyCond.
 	followerStageActive          bool
 	followerStageActiveAtomic    atomic.Bool
+	followerStageBarrierWaiters  int
+	followerStageBarrierActive   atomic.Int32
 	followerStageFloorLSN        atomic.Uint64
 	lastTracedFollowerDurableLSN atomic.Uint64
 	inFlightWaitDurable          int
+	inFlightStagingOp            atomic.Int64
 	stagedDrainWaiters           int
 	stagedDrainActive            atomic.Int32
 
@@ -879,7 +885,7 @@ func (r *Runtime) PersistedCommittedLSN() uint64 {
 		return mem
 	}
 	walP := r.wal.PersistedCommittedLSN(r.shardID)
-	if r.autoPersistInWAL && !r.commitTracking.Load() {
+	if r.autoPersistInWAL {
 		walP = min(walP, r.committedLSN.Load())
 	}
 	return max(walP, mem)
@@ -935,11 +941,55 @@ func (r *Runtime) ApplyStalled() bool { return r.applyStalled.Load() }
 
 // SetCommitTracking toggles external commit tracking mode.
 func (r *Runtime) SetCommitTracking(enabled bool) {
-	r.commitTracking.Store(enabled)
-	if enabled && r.wal != nil {
-		if c := min(r.committedLSN.Load(), r.DurableLSN()); c > 0 {
+	if !enabled {
+		r.commitTracking.Store(false)
+		return
+	}
+	r.stageMu.Lock()
+	stageLocked := true
+	defer func() {
+		if stageLocked {
+			r.stageMu.Unlock()
+		}
+	}()
+	var (
+		wakeApplier      bool
+		broadcastWaiters bool
+	)
+	if r.wal != nil && !r.closed.Load() && !r.closing.Load() &&
+		!r.installing.Load() && !r.wipedForInstall.Load() &&
+		!r.needsCatchup.Load() && !r.resetting.Load() {
+		durable := r.DurableLSN()
+		walP := min(r.wal.PersistedCommittedLSN(r.shardID), durable)
+		if floor := r.followerStageFloorLSN.Load(); walP > floor {
+			walP = floor
+		}
+		if walP > r.committedLSN.Load() {
+			r.engine.Staging().AdvanceCommit(walP)
+			r.advanceQuorumLSN(walP)
+			if r.advanceCommittedLSN(walP) {
+				broadcastWaiters = true
+				r.markDirty()
+			}
+			r.advancePersistedLSN(walP)
+			wakeApplier = r.canBackgroundApply()
+		} else {
+			r.advanceQuorumLSN(r.committedLSN.Load())
+		}
+		if c := min(r.committedLSN.Load(), durable); c > 0 {
 			r.wal.RecordCommittedLSN(r.shardID, c)
 		}
+	} else {
+		r.advanceQuorumLSN(r.committedLSN.Load())
+	}
+	r.commitTracking.Store(true)
+	stageLocked = false
+	r.stageMu.Unlock()
+	if wakeApplier {
+		r.WakeApplier()
+	}
+	if broadcastWaiters {
+		r.broadcastCommitWaiters()
 	}
 }
 
@@ -1074,8 +1124,16 @@ func (r *Runtime) SetReplicationHook(hook ReplicationHook) {
 
 	r.hookMu.Lock()
 	if r.repHook == nil {
-		r.hasHook.Store(false)
-		r.hookDetaching.Store(false)
+		// If WAL flush failed while buffered commits still exceed local
+		// durability (C > D), keep hasHook=true and hookDetaching=true so
+		// isBufferedPrimaryWAL() stays true (preserving CheckLSNOrder) while
+		// new writes and AdvanceCommit stay conservative (forceSync=true,
+		// buffered=false in AdvanceCommit).
+		stillBufferedUnflushed := r.wal != nil && !r.closed.Load() && r.committedLSN.Load() > r.DurableLSN()
+		if !stillBufferedUnflushed {
+			r.hasHook.Store(false)
+			r.hookDetaching.Store(false)
+		}
 	}
 	r.hookMu.Unlock()
 }
@@ -1156,7 +1214,7 @@ func (r *Runtime) SetReadCommitWaiter(w ReadCommitWaiter) {
 	r.readWaiter = w
 	r.waiterMu.Unlock()
 	if w != nil {
-		r.commitTracking.Store(true)
+		r.SetCommitTracking(true)
 	}
 }
 
@@ -1562,6 +1620,18 @@ func (r *Runtime) MinActivePinLSN() uint64 {
 	return r.minPinLSN.Load()
 }
 
+// storeReclaimFloorPinned updates reclaimFloor while clamping it against any
+// active WAL snapshot pin under snapPinsMu (same lock as PinWAL) so resets,
+// registrations, and installs never publish a floor above an active PinWAL.
+func (r *Runtime) storeReclaimFloorPinned(floor uint64) {
+	r.snapPinsMu.Lock()
+	if minPin := r.minPinLSN.Load(); minPin > 0 && floor > minPin {
+		floor = minPin
+	}
+	r.reclaimFloor.Store(floor)
+	r.snapPinsMu.Unlock()
+}
+
 func (r *Runtime) recomputeMinPinLocked() {
 	var minLSN uint64
 	for _, e := range r.snapPins {
@@ -1601,8 +1671,16 @@ func (r *Runtime) popApplyWaiterLocked() *applyWaiter {
 	r.applyWaiters = r.applyWaiters[:n]
 	if n > 0 {
 		r.siftDownApplyWaiterLocked(0)
+	} else {
+		r.shrinkApplyWaitersLocked()
 	}
 	return w
+}
+
+func (r *Runtime) shrinkApplyWaitersLocked() {
+	if len(r.applyWaiters) == 0 && cap(r.applyWaiters) > 64 {
+		r.applyWaiters = nil
+	}
 }
 
 func (r *Runtime) removeApplyWaiterLocked(i int) {
@@ -1611,6 +1689,7 @@ func (r *Runtime) removeApplyWaiterLocked(i int) {
 	if i == n {
 		r.applyWaiters[n] = nil
 		r.applyWaiters = r.applyWaiters[:n]
+		r.shrinkApplyWaitersLocked()
 		return
 	}
 	last := r.applyWaiters[n]
@@ -1755,6 +1834,7 @@ func (r *Runtime) broadcastApplyWaiters() {
 			r.applyWaiters[i] = nil
 		}
 		r.applyWaiters = r.applyWaiters[:0]
+		r.shrinkApplyWaitersLocked()
 		r.applyWaiterCount.Add(-int32(len(toWake)))
 	}
 	r.applyWaitMu.Unlock()

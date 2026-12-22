@@ -768,6 +768,9 @@ func decodeBatchHeader(buf []byte) (batchHeader, error) {
 	if h.RawLen > maxDecodableBatchRawBytes {
 		return batchHeader{}, fmt.Errorf("batch raw size %d exceeds limit", h.RawLen)
 	}
+	if uint64(h.RecordCount)*recordHeaderSize > uint64(h.RawLen) {
+		return batchHeader{}, fmt.Errorf("%w: batch record count %d exceeds raw size %d", ErrCorruptBatch, h.RecordCount, h.RawLen)
+	}
 	if h.Flags&batchFlagLZ4 == 0 {
 		if h.CompressedLen != h.RawLen {
 			return batchHeader{}, errors.New("uncompressed batch length mismatch")

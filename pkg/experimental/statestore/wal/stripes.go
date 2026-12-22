@@ -130,6 +130,14 @@ func OpenStripes(fs sys.FileStore, k int, opts ...Option) ([]*WAL, *StripeLayout
 	if err := l.validateFiles(names, fresh); err != nil {
 		return nil, nil, fmt.Errorf("wal: %s: %w", stripeManifest, err)
 	}
+	if fresh && slices.Contains(names, stripeTmp) {
+		if err := fs.Remove(stripeTmp); err != nil {
+			return nil, nil, fmt.Errorf("wal: remove stale %s: %w", stripeTmp, err)
+		}
+		if err := fs.SyncDir(); err != nil {
+			return nil, nil, fmt.Errorf("wal: sync dir after removing %s: %w", stripeTmp, err)
+		}
+	}
 	for i := range l.count {
 		w, err := Open(stripeStore{fs, stripePrefix(i)}, opts...)
 		if err != nil {
@@ -140,13 +148,17 @@ func OpenStripes(fs sys.FileStore, k int, opts ...Option) ([]*WAL, *StripeLayout
 		// reclaim keeps at least one segment.  create it before publishing the
 		// manifest so recovery can distinguish an unused stripe from a lost one.
 		if fresh {
-			seg, err := w.createSegmentFile(1, w.clock.Now().Unix(), 0, nil)
-			if err != nil {
-				return nil, nil, fmt.Errorf("wal: initialize stripe %d: %w", i, err)
+			if len(w.segments) == 0 {
+				seg, err := w.createSegmentFile(1, w.clock.Now().Unix(), 0, nil)
+				if err != nil {
+					return nil, nil, fmt.Errorf("wal: initialize stripe %d: %w", i, err)
+				}
+				w.segments = append(w.segments, seg)
+				w.active = seg
+				w.nextSegID = 2
+			} else if len(w.segments) != 1 || w.active == nil || w.active.id != 1 || w.active.recordCount != 0 || w.durableLSN != 0 || len(w.durableShards) != 0 {
+				return nil, nil, fmt.Errorf("%w: stripe %d has non-empty pre-existing state without manifest", ErrCorruptSegment, i)
 			}
-			w.segments = append(w.segments, seg)
-			w.active = seg
-			w.nextSegID = 2
 		} else if len(w.segments) == 0 {
 			return nil, nil, fmt.Errorf("%w: stripe %d has no surviving segment", ErrCorruptSegment, i)
 		}
@@ -176,6 +188,35 @@ func (l *StripeLayout) validate(index int, w *WAL) error {
 	return nil
 }
 
+func (l *StripeLayout) isEmptyInitialSegment(name string) error {
+	f, err := l.fs.Open(name)
+	if err != nil {
+		return fmt.Errorf("%w: open %q: %v", ErrCorruptSegment, name, err)
+	}
+	defer f.Close()
+	size, err := f.Size()
+	if err != nil {
+		return fmt.Errorf("%w: stat %q: %v", ErrCorruptSegment, name, err)
+	}
+	if size > SegmentHeaderSize {
+		return fmt.Errorf("%w: unexpected file %q (size=%d) without manifest", ErrCorruptSegment, name, size)
+	}
+	hdr, valid, hdrErr := readSegmentHeader(f, 1, size)
+	if hdrErr != nil {
+		return fmt.Errorf("%w: unsupported segment header %q without manifest: %v", ErrCorruptSegment, name, hdrErr)
+	}
+	if !valid {
+		// Incomplete initial-creation orphan (size <= SegmentHeaderSize with
+		// torn/partial header from a crash during createSegmentFile). WAL.Open
+		// removes the orphan and OpenStripes recreates segment 1.
+		return nil
+	}
+	if size != SegmentHeaderSize || hdr.BaseLSN != 0 || len(hdr.States) != 0 {
+		return fmt.Errorf("%w: unexpected non-empty segment %q without manifest", ErrCorruptSegment, name)
+	}
+	return nil
+}
+
 // check every stream before recovery can truncate a torn tail or rewrite a checkpoint.
 func (l *StripeLayout) validateFiles(names []string, fresh bool) error {
 	prefixes := make([]string, l.count)
@@ -184,21 +225,31 @@ func (l *StripeLayout) validateFiles(names []string, fresh bool) error {
 		prefixes[i] = stripePrefix(i)
 	}
 	for _, name := range names {
-		if name == stripeManifest || name == stripeTmp && !fresh {
+		if name == stripeManifest || name == stripeTmp {
 			continue
 		}
 		if strings.HasPrefix(name, "wal-s") {
 			valid := false
+			isInitialSeg := false
 			for i, prefix := range prefixes {
 				if suffix, ok := strings.CutPrefix(name, prefix); ok {
 					id, seg := parseSegmentFilename(suffix)
 					haveSegment[i] = haveSegment[i] || seg
 					valid = seg && suffix == segmentFilename(id) || suffix == checkpointFilename || suffix == checkpointTmpFilename
+					isInitialSeg = seg && id == 1 && suffix == segmentFilename(1)
 					break
 				}
 			}
-			if fresh || !valid {
+			if !valid {
 				return fmt.Errorf("%w: unexpected file %q or missing manifest", ErrCorruptSegment, name)
+			}
+			if fresh {
+				if !isInitialSeg {
+					return fmt.Errorf("%w: unexpected file %q or missing manifest", ErrCorruptSegment, name)
+				}
+				if err := l.isEmptyInitialSegment(name); err != nil {
+					return err
+				}
 			}
 		} else if strings.HasPrefix(name, "wal-") && strings.HasSuffix(name, ".seg") || name == checkpointFilename || name == checkpointTmpFilename {
 			return fmt.Errorf("%w: single WAL file %q cannot be repartitioned", ErrCorruptSegment, name)

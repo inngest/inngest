@@ -276,8 +276,16 @@ func TestStripeIncompleteInitialization(t *testing.T) {
 	require.Zero(t, fs.Stats().OpenHandles)
 	fs.Crash(sim.PowerLossDropAll)
 	fs.failRename = false
-	_, _, err = OpenStripes(fs, 2)
+	// Single-stripe Open still rejects a directory with striped segment files.
+	_, err = Open(fs)
 	require.ErrorIs(t, err, ErrCorruptSegment)
+	// OpenStripes recovers cleanly from a crash during fresh initialization
+	// when all pre-existing files are empty initial segments and/or wal-stripes.tmp.
+	logs, l, err := OpenStripes(fs, 2, WithPerShardLSN(true))
+	require.NoError(t, err)
+	require.NoError(t, l.Bind(1))
+	appendStripeRecord(t, logs[0], 1)
+	require.NoError(t, l.Close())
 	_, err = Open(fs)
 	require.ErrorIs(t, err, ErrCorruptSegment)
 }

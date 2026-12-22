@@ -3,6 +3,7 @@ package shard
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
@@ -153,7 +154,14 @@ func (r *Runtime) stageWithHook(payload []byte, onLSN func(lsn uint64), onStaged
 		r.stageMu.RUnlock()
 		return Staged{}, ErrFenced
 	}
+	stageLocked := true
+	defer func() {
+		if stageLocked {
+			r.stageMu.RUnlock()
+		}
+	}()
 	if err := r.UnhealthyError(); err != nil {
+		stageLocked = false
 		r.stageMu.RUnlock()
 		return Staged{}, err
 	}
@@ -162,6 +170,7 @@ func (r *Runtime) stageWithHook(payload []byte, onLSN func(lsn uint64), onStaged
 	// mask ErrNotPrimary/ErrFenced behind OverloadDiskFull.
 	if checkAdmission {
 		if err := r.CheckWriteAdmission(); err != nil {
+			stageLocked = false
 			r.stageMu.RUnlock()
 			return Staged{}, err
 		}
@@ -180,6 +189,7 @@ func (r *Runtime) stageWithHook(payload []byte, onLSN func(lsn uint64), onStaged
 		if onStaged != nil {
 			sim.BuggifyYield("shard.stage.before_hook")
 			if hookErr := onStaged(id); hookErr != nil {
+				stageLocked = false
 				r.stageMu.RUnlock()
 				return Staged{}, hookErr
 			}
@@ -188,6 +198,7 @@ func (r *Runtime) stageWithHook(payload []byte, onLSN func(lsn uint64), onStaged
 		// leaves no record, so D stays below its LSN and Fence does not
 		// report an LSN that no peer can receive.
 		r.advanceWALLastLSN(lsn)
+		stageLocked = false
 		r.stageMu.RUnlock()
 		recPayload := payload
 		if onStaged == nil {
@@ -232,6 +243,7 @@ func (r *Runtime) stageWithHook(payload []byte, onLSN func(lsn uint64), onStaged
 	autoCommit := r.autoPersistInWAL && !r.commitTracking.Load() && !r.hasHook.Load() && !r.hookDetaching.Load()
 	sa, err = r.wal.AppendStagedWithLSNHook(rec, forceSync, autoCommit, onLSN)
 	if err != nil {
+		stageLocked = false
 		r.stageMu.RUnlock()
 		if Classify(err) == ClassFatalStorage {
 			r.latchHealthErr(err)
@@ -251,10 +263,23 @@ func (r *Runtime) stageWithHook(payload []byte, onLSN func(lsn uint64), onStaged
 	if onStaged != nil {
 		sim.BuggifyYield("shard.stage.before_hook")
 		if hookErr := onStaged(id); hookErr != nil {
+			stageLocked = false
 			r.stageMu.RUnlock()
+			if !errors.Is(hookErr, ErrClosed) {
+				// Record is already appended to the WAL; failing to register it
+				// in engine staging leaves WAL ahead of staging and requires
+				// fail-closed catchup.
+				r.latchHealthErr(hookErr)
+				r.unfenceMu.Lock()
+				r.latchNeedsCatchupAndFenceLocked()
+				r.unfenceMu.Unlock()
+				r.broadcastCommitWaiters()
+				r.broadcastApplyWaiters()
+			}
 			return Staged{}, hookErr
 		}
 	}
+	stageLocked = false
 	r.stageMu.RUnlock()
 
 	r.markDirty()
@@ -273,6 +298,20 @@ func (r *Runtime) isStagedStale(id RecordID) bool {
 }
 
 func (r *Runtime) finishOutcomeKnown(s Staged) (bool, error) {
+	known, outErr := r.finishOutcomeKnownUnchecked(s)
+	if !known {
+		return false, nil
+	}
+	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() {
+		return false, nil
+	}
+	if r.resetGen.Load() != s.ResetGen || r.term.Load() != s.ID.Term {
+		return false, nil
+	}
+	return true, outErr
+}
+
+func (r *Runtime) finishOutcomeKnownUnchecked(s Staged) (bool, error) {
 	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() {
 		return false, nil
 	}
@@ -291,14 +330,11 @@ func (r *Runtime) finishOutcomeKnown(s Staged) (bool, error) {
 	if r.committedLSN.Load() < s.ID.LSN || r.visibleLSN() < s.ID.LSN {
 		return false, nil
 	}
-	if op, ok := r.engine.Staging().(OutcomeProvider); ok {
-		delivered, outErr := op.OutcomeFor(s.ID)
-		if !delivered {
-			return false, nil
-		}
-		return true, outErr
+	delivered, outErr, pinned := r.outcomeForPinned(s)
+	if !pinned || !delivered {
+		return false, nil
 	}
-	return true, nil
+	return true, outErr
 }
 
 func (r *Runtime) finishWaitLocal(s Staged) error {
@@ -490,13 +526,20 @@ func (r *Runtime) Finish(ctx context.Context, s Staged) error {
 
 	var deterministicErr error
 	if r.visibilityMode != VisibilityPrimaryPreCommit {
-		if op, ok := r.engine.Staging().(OutcomeProvider); ok {
-			delivered, outErr := op.OutcomeFor(s.ID)
-			if !delivered {
-				return wrapOutcomeUnknown(fmt.Errorf("statestore/shard: outcome not delivered for %s", s.ID))
+		delivered, outErr, pinned := r.outcomeForPinned(s)
+		if !pinned {
+			if r.closed.Load() || r.closing.Load() {
+				return wrapOutcomeUnknown(ErrClosed)
 			}
-			deterministicErr = outErr
+			if r.needsCatchup.Load() || r.installing.Load() {
+				return wrapOutcomeUnknown(ErrNeedsCatchup)
+			}
+			return wrapOutcomeUnknown(ErrFenced)
 		}
+		if !delivered {
+			return wrapOutcomeUnknown(fmt.Errorf("statestore/shard: outcome not delivered for %s", s.ID))
+		}
+		deterministicErr = outErr
 	}
 
 	sim.BuggifyYield("shard.finish.before_ack")
@@ -556,9 +599,7 @@ func (r *Runtime) finishCommitPrimary(s Staged) error {
 	}
 	r.stageMu.RUnlock()
 
-	if persisted > 0 && !r.closed.Load() && !r.closing.Load() && !r.needsCatchup.Load() && !r.installing.Load() &&
-		r.stageGen.Load() == s.ID.StageGen && r.resetGen.Load() == s.ResetGen {
-		r.engine.Staging().SetPersistedCommitLSN(persisted)
+	if r.setPersistedCommitLSNPinned(persisted, s.ID.StageGen, s.ResetGen) {
 		r.emitTrace("shard.finish.persisted", "PersistCommit", s.ID, map[string]any{"persistedLSN": persisted})
 		if r.applyNeedsPersistedCommit && r.canBackgroundApply() {
 			r.WakeApplier()
@@ -830,7 +871,9 @@ func (r *Runtime) waitCommittedWithResetGen(ctx context.Context, lsn uint64, che
 			return ErrFenced
 		}
 		if r.committedLSN.Load() < lsn {
-			r.SetCommittedLSN(lsn)
+			if err := r.advanceCommitGuardedFull(lsn, false, checkGen, expectedGen, expectedTerm, checkResetGen, expectedResetGen, false); err != nil {
+				return err
+			}
 		}
 		if resetStale() || genStale() {
 			return ErrFenced
@@ -953,27 +996,39 @@ func (r *Runtime) advanceCommitGuardedFull(
 	sim.BuggifyYield("shard.commit.before_publish")
 
 	r.stageMu.RLock()
+	stageLocked := true
+	defer func() {
+		if stageLocked {
+			r.stageMu.RUnlock()
+		}
+	}()
 	if r.closed.Load() || r.closing.Load() {
+		stageLocked = false
 		r.stageMu.RUnlock()
 		return ErrClosed
 	}
 	if r.needsCatchup.Load() || r.installing.Load() {
+		stageLocked = false
 		r.stageMu.RUnlock()
 		return ErrNeedsCatchup
 	}
 	if requireOpenPrimary && (r.fenced.Load() || r.replicaOnly.Load()) {
+		stageLocked = false
 		r.stageMu.RUnlock()
 		return ErrFenced
 	}
 	if requireNotPromoted && !r.replicaOnly.Load() && !r.fenced.Load() {
+		stageLocked = false
 		r.stageMu.RUnlock()
 		return ErrFenced
 	}
 	if checkGen && (r.stageGen.Load() != expectedStageGen || (expectedTerm > 0 && r.term.Load() != expectedTerm)) {
+		stageLocked = false
 		r.stageMu.RUnlock()
 		return ErrFenced
 	}
 	if checkResetGen && r.resetGen.Load() != expectedResetGen {
+		stageLocked = false
 		r.stageMu.RUnlock()
 		return ErrFenced
 	}
@@ -1005,10 +1060,12 @@ func (r *Runtime) advanceCommitGuardedFull(
 	// post-WAL staging failure that latched needsCatchup concurrently is
 	// always observed before publishing C.
 	if r.closed.Load() || r.closing.Load() {
+		stageLocked = false
 		r.stageMu.RUnlock()
 		return ErrClosed
 	}
 	if r.needsCatchup.Load() || r.installing.Load() {
+		stageLocked = false
 		r.stageMu.RUnlock()
 		return ErrNeedsCatchup
 	}
@@ -1030,6 +1087,7 @@ func (r *Runtime) advanceCommitGuardedFull(
 			r.markDirty()
 		}
 	}
+	stageLocked = false
 	r.stageMu.RUnlock()
 
 	if raised {
@@ -1146,18 +1204,23 @@ func (r *Runtime) persistCommit(lsn uint64, wakeApplier bool) error {
 	r.assertLSNOrder()
 
 	// the queue can take cold storage locks in
-	// SetPersistedCommitLSN.  release stageMu first and check that the result
-	// still belongs to this shard.
+	// SetPersistedCommitLSN.  release stageMu first, pin the engine/staging
+	// against concurrent Close/Wipe/Reset/Truncate, and re-verify generations.
 	if r.closed.Load() || r.closing.Load() {
 		return ErrClosed
 	}
 	if r.needsCatchup.Load() || r.installing.Load() {
 		return ErrNeedsCatchup
 	}
-	if r.resetting.Load() || r.resetGen.Load() != snapResetGen || r.stageGen.Load() != snapStageGen {
+	if !r.setPersistedCommitLSNPinned(persisted, snapStageGen, snapResetGen) {
+		if r.closed.Load() || r.closing.Load() {
+			return ErrClosed
+		}
+		if r.needsCatchup.Load() || r.installing.Load() {
+			return ErrNeedsCatchup
+		}
 		return nil
 	}
-	r.engine.Staging().SetPersistedCommitLSN(persisted)
 	r.emitTrace("shard.persist_commit.after_wal", "PersistCommit", RecordID{Term: r.term.Load(), LSN: persisted, StageGen: snapStageGen}, nil)
 
 	if wakeApplier && r.applyNeedsPersistedCommit && r.appliedLSN.Load() < persisted {

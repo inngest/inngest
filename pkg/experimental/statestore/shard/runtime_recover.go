@@ -367,7 +367,10 @@ func (r *Runtime) applyReplayCommittedLocked(ctx context.Context, targetC uint64
 		}
 		if res.NeedPersistedCommit > 0 {
 			if stalledSpill && r.appliedLSN.Load() <= prevA {
-				return res.Err
+				if res.Err != nil {
+					return res.Err
+				}
+				return fmt.Errorf("statestore/shard: replay headroom spill stalled at LSN %d (target %d)", r.appliedLSN.Load(), upTo)
 			}
 			pTarget := min(res.NeedPersistedCommit, targetC, r.DurableLSN())
 			persisted := pTarget

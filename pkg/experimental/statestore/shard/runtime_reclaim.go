@@ -38,8 +38,8 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 	// storage failure.  otherwise it blocks reclamation for healthy shards.
 	if r.needsCatchup.Load() {
 		r.applyMu.Lock()
+		defer r.applyMu.Unlock()
 		r.releaseWALForNeedsCatchupLocked()
-		r.applyMu.Unlock()
 		return nil
 	}
 	if err := r.UnhealthyError(); err != nil {
@@ -187,19 +187,23 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 	}, nil)
 	sim.BuggifyYield("shard.reclaim.after_checkpoint")
 
+	staleForPublish := func() bool {
+		return r.needsCatchup.Load() ||
+			r.installing.Load() ||
+			(r.fenced.Load() && r.appliedLSN.Load() > r.committedLSN.Load()) ||
+			r.UnhealthyError() != nil ||
+			!r.walRegistered.Load() ||
+			r.stageGen.Load() != snapStageGen ||
+			reset()
+	}
+
 	// the checkpoint can finish after a fence that started during the pass or
 	// after a reset.  publishing its floor would let the WAL discard records
 	// needed by the new state.
 	if r.closed.Load() || r.closing.Load() {
 		return ErrClosed
 	}
-	if r.needsCatchup.Load() ||
-		r.installing.Load() ||
-		(r.fenced.Load() && r.appliedLSN.Load() > r.committedLSN.Load()) ||
-		r.UnhealthyError() != nil ||
-		!r.walRegistered.Load() ||
-		r.stageGen.Load() != snapStageGen ||
-		reset() {
+	if staleForPublish() {
 		abortStale("shard state changed")
 		return nil
 	}
@@ -212,7 +216,24 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 
 	var replayStart uint64
 	if r.walCoord != nil {
-		if !r.walCoord.UpdateCheckpointGuarded(r.shardID, effFloor, coordResetGen) {
+		r.stageMu.RLock()
+		if r.closed.Load() || r.closing.Load() {
+			r.stageMu.RUnlock()
+			return ErrClosed
+		}
+		if staleForPublish() {
+			r.stageMu.RUnlock()
+			abortStale("shard state changed before coordinator update")
+			return nil
+		}
+		r.snapPinsMu.Lock()
+		if minPin := r.minPinLSN.Load(); minPin > 0 && minPin < effFloor {
+			effFloor = minPin
+		}
+		r.snapPinsMu.Unlock()
+		updated := r.walCoord.UpdateCheckpointGuarded(r.shardID, effFloor, coordResetGen)
+		r.stageMu.RUnlock()
+		if !updated {
 			abortStale("coordinator reset")
 			return nil
 		}
@@ -224,10 +245,7 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 			map[uint32]uint64{r.shardID: effFloor},
 			map[uint32]uint64{r.shardID: walResetGen},
 			func(_ uint32, lsn uint64) (uint64, bool) {
-				if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() ||
-					r.installing.Load() || r.UnhealthyError() != nil || r.resetting.Load() ||
-					(r.fenced.Load() && r.appliedLSN.Load() > r.committedLSN.Load()) ||
-					r.stageGen.Load() != snapStageGen || r.resetGen.Load() != snapResetGen {
+				if r.closed.Load() || r.closing.Load() || staleForPublish() {
 					return 0, false
 				}
 				r.snapPinsMu.Lock()
@@ -249,13 +267,18 @@ func (r *Runtime) ReclaimWAL(ctx context.Context) error {
 		replayStart = effFloor
 	}
 
-	// a follower reset can lower both LSNs after the coordinator accepts
-	// the checkpoint.  exclude resets until both local updates finish.
+	// a follower reset or fence can occur after the coordinator accepts the
+	// checkpoint.  re-check stageGen, catchup/install/health, and resets under
+	// stageMu.RLock before publishing local reclaimFloor.
 	sim.BuggifyYield("shard.reclaim.before_publish_floor")
 	r.stageMu.RLock()
-	if reset() {
+	if r.closed.Load() || r.closing.Load() {
 		r.stageMu.RUnlock()
-		abortStale("reset before floor publication")
+		return ErrClosed
+	}
+	if staleForPublish() {
+		r.stageMu.RUnlock()
+		abortStale("shard state changed before floor publication")
 		return nil
 	}
 	r.advanceReplayStartLSN(replayStart)

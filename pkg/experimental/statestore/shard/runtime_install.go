@@ -355,7 +355,8 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 				r.appliedLSN.Store(snapLSN)
 				r.stagedLSN.Store(snapLSN)
 				r.walLastLSN.Store(snapLSN)
-				r.reclaimFloor.Store(newFloor)
+				r.storeReclaimFloorPinned(newFloor)
+				r.wipedForInstall.Store(false)
 				r.walRegistered.Store(true)
 				r.broadcastCommitWaiters()
 				r.broadcastApplyWaiters()
@@ -406,7 +407,7 @@ func (r *Runtime) ResetFromSnapshot(ctx context.Context, term, snapLSN, prefixHa
 		// after the install marker is gone.
 		_ = r.wal.UnforgetShard(r.shardID)
 	}
-	r.reclaimFloor.Store(newFloor)
+	r.storeReclaimFloorPinned(newFloor)
 	r.walRegistered.Store(true)
 	r.wipedForInstall.Store(false)
 	r.installing.Store(false)
@@ -494,6 +495,7 @@ func (r *Runtime) AbortSnapshotInstall() error {
 				} else if r.wal != nil {
 					_ = r.wal.ForgetShard(r.shardID)
 				}
+				r.wipedForInstall.Store(true)
 				r.replayStart.Store(0)
 				r.checkpointLSN.Store(0)
 				r.appliedLSN.Store(0)

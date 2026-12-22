@@ -43,9 +43,7 @@ func (r *Runtime) NotifyPersistedCommit() {
 		}
 	}
 	r.stageMu.RUnlock()
-	if p > 0 && !r.closed.Load() && !r.closing.Load() && !r.needsCatchup.Load() && !r.installing.Load() && !r.resetting.Load() &&
-		r.stageGen.Load() == snapStageGen && r.resetGen.Load() == snapResetGen {
-		r.engine.Staging().SetPersistedCommitLSN(p)
+	if r.setPersistedCommitLSNPinned(p, snapStageGen, snapResetGen) {
 		r.assertLSNOrder()
 	}
 	r.WakeApplier()
@@ -379,6 +377,7 @@ func (r *Runtime) clearApplyTransientStateLocked() {
 	r.applyValidationResetGen = 0
 	r.applyNeedRetry = false
 	r.applyLastStalled = false
+	r.applyWaitingOnStage = false
 }
 
 func (r *Runtime) latchFatalApplyErr(err error) {
@@ -445,7 +444,6 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		waitingOnStage = waitingOnStage && lastErr == nil && !needRetry
 		r.applyStateMu.Lock()
 		r.applyRunning = false
-		r.applyWaitingOnStage = waitingOnStage
 		r.applyRunningAtomic.Store(false)
 		r.applyInFlight--
 		r.applyNeedRetry = needRetry
@@ -465,6 +463,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 		} else if !needRetry {
 			r.clearApplyTransientStateLocked()
 		}
+		r.applyWaitingOnStage = waitingOnStage
 		r.applyCond.Broadcast()
 		r.applyStateMu.Unlock()
 		// a pass that stopped at a stage in flight wakes no waiter.  the stage
@@ -662,6 +661,7 @@ func (r *Runtime) runApplyLoop(ctx context.Context, maxLSN, expectedGen uint64, 
 			}
 			beforeRetry := r.appliedLSN.Load()
 			retryRes := staging.Apply(upTo)
+			waitingOnStage = retryRes.WaitingOnStage
 			retryComplete := retryRes.Err == nil && !retryRes.Stalled && retryRes.NeedPersistedCommit == 0
 			retryBounded := beforeRetry
 			if retryRes.AppliedThrough > beforeRetry {

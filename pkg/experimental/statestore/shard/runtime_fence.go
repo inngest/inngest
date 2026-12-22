@@ -58,7 +58,7 @@ func (r *Runtime) ensureWALRegisteredLocked() {
 		r.walCoord.RegisterShard(r.shardID)
 		r.walCoord.ResetShardCheckpoint(r.shardID, initF)
 	}
-	r.reclaimFloor.Store(initF)
+	r.storeReclaimFloorPinned(initF)
 	r.walRegistered.Store(true)
 }
 
@@ -84,10 +84,15 @@ func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 
 	sim.BuggifyYield("shard.fence.before_drain")
 
+	// Block new follower replication entrants and wait for any active follower
+	// WAL-to-staging window to finish before draining primary stages and
+	// flushing the WAL (prevents starvation under continuous follower traffic).
+	releaseBarrier := r.beginFollowerStageBarrier()
+	defer releaseBarrier()
+
 	// include writes that passed the fence check before the flush.
 	r.stageMu.Lock()
 	r.stageMu.Unlock() //nolint:staticcheck // intentional barrier draining in-flight WAL staging
-	r.waitFollowerStageAddDone()
 
 	if r.wal != nil {
 		if flushErr := r.wal.Flush(); flushErr != nil {
@@ -101,18 +106,6 @@ func (r *Runtime) Fence() (term, lastLSN, prefixHash uint64, err error) {
 			}
 			t, d, _, ph := r.WALState()
 			return t, d, ph, flushErr
-		}
-		// Ensure any StageReplicated whose WAL records were just flushed by
-		// r.wal.Flush() has also finished inserting them into engine staging
-		// before Fence() returns WALState().
-		for {
-			r.waitFollowerStageAddDone()
-			r.stageMu.Lock()
-			active := r.followerStageActiveAtomic.Load()
-			r.stageMu.Unlock()
-			if !active {
-				break
-			}
 		}
 		r.stageMu.RLock()
 		r.recordDurableCommitInWAL()
@@ -181,10 +174,16 @@ type primaryUnfenceGuard interface {
 // Unfence opens the shard as primary.  new writes must wait for the engine to
 // expose the records committed before promotion.
 func (r *Runtime) Unfence(newTerm uint64) error {
-	r.waitFollowerStageAddDone()
 	if err := r.UnhealthyError(); err != nil {
 		return err
 	}
+	// Block new follower replication entrants and wait for any active follower
+	// WAL-to-staging window to complete across CanUnfencePrimary and role
+	// publication so promotion cannot race StageReplicated/AppendReplicated or
+	// starve under continuous follower traffic.
+	releaseBarrier := r.beginFollowerStageBarrier()
+	defer releaseBarrier()
+
 	r.unfenceMu.Lock()
 	for {
 		r.waitEscalationLocked()
@@ -201,12 +200,6 @@ func (r *Runtime) Unfence(newTerm uint64) error {
 			if err := r.UnhealthyError(); err != nil {
 				return err
 			}
-			r.unfenceMu.Lock()
-			continue
-		}
-		if r.followerStageActiveAtomic.Load() {
-			r.unfenceMu.Unlock()
-			r.waitFollowerStageAddDone()
 			r.unfenceMu.Lock()
 			continue
 		}

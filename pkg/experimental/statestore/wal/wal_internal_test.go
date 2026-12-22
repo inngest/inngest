@@ -280,13 +280,14 @@ func TestShardResetClampsCommitAtomicallyInLeadFlush(t *testing.T) {
 			} else if tc.resetLSN > 0 {
 				hash = 0xCAFE
 			}
-			sa, err := w.AppendStaged(Record{
+			rec := Record{
 				Type:       tc.recType,
 				ShardID:    1,
 				Term:       term,
 				LSN:        tc.resetLSN,
 				PrefixHash: hash,
-			}, true)
+			}
+			sa, err := w.appendStagedWithPrecomputed(&rec, true, false, false, true, nil, nil, 0, false, nil)
 			if err != nil {
 				t.Fatalf("AppendStaged(%v): %v", tc.recType, err)
 			}

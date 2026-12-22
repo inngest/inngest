@@ -633,9 +633,12 @@ func TestRuntimeInterleaving_MixedTruncateCannotReplaceCommitted(t *testing.T) {
 			{Type: wal.RecKVOp, ShardID: shardID, Term: 2, LSN: 1, PrefixHash: hEvil, Payload: pEvil},
 		}
 
+		coordResetBefore := env.coord.ShardResetGen(shardID)
 		err := env.rt.AppendReplicated(mixedBatch)
 		require.ErrorIs(t, err, wal.ErrTruncateBelowCommitted,
 			"mixed AppendReplicated batch must reject RecShardTruncate below C even when C > P")
+		require.Equal(t, coordResetBefore, env.coord.ShardResetGen(shardID),
+			"rejected RecShardTruncate must fail before clamping WALCoord checkpoint")
 		require.Equal(t, uint64(1), env.rt.CommittedLSN())
 
 		require.NoError(t, env.rt.DrainApply(ctx))
@@ -685,6 +688,48 @@ func TestRuntimeInterleaving_MixedTruncateCannotReplaceCommitted(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, "committed_v2", val)
 		require.NoError(t, env.rt.Watermarks().CheckLSNOrder())
+	})
+
+	t.Run("NoWALTruncateBelowCommittedRejected", func(t *testing.T) {
+		const shardID uint32 = 3032
+		eng := newMapEngine(mapEngineConfig{Mode: VisibilityApplied})
+		rt, err := OpenRuntime(ctx, RuntimeConfig{
+			ShardID:        shardID,
+			RecordType:     wal.RecKVOp,
+			VisibilityMode: VisibilityApplied,
+			Engine:         eng,
+			StartFenced:    true,
+			ApplyMode:      ApplyModeManual,
+			CommitTracking: true,
+		})
+		require.NoError(t, err)
+		defer func() { _ = rt.Close() }()
+		require.NoError(t, rt.UnfenceFollower(1))
+
+		pCommitted := encodeMapOps(mapOp{Key: "k1", Val: "committed_v1"})
+		h1 := wal.NextPrefixHash(0, 1, 1, wal.RecKVOp, pCommitted)
+		require.NoError(t, rt.AppendReplicated([]wal.Record{{
+			Type:       wal.RecKVOp,
+			ShardID:    shardID,
+			Term:       1,
+			LSN:        1,
+			PrefixHash: h1,
+			Payload:    pCommitted,
+		}}))
+		rt.AdvanceCommit(1)
+		require.Equal(t, uint64(1), rt.CommittedLSN())
+
+		pEvil := encodeMapOps(mapOp{Key: "k1", Val: "evil_replacement"})
+		hEvil := wal.NextPrefixHash(0, 2, 1, wal.RecKVOp, pEvil)
+		err = rt.AppendReplicated([]wal.Record{
+			{Type: wal.RecShardTruncate, ShardID: shardID, Term: 2, LSN: 0, PrefixHash: 0},
+			{Type: wal.RecKVOp, ShardID: shardID, Term: 2, LSN: 1, PrefixHash: hEvil, Payload: pEvil},
+		})
+		require.ErrorIs(t, err, wal.ErrTruncateBelowCommitted)
+		require.NoError(t, rt.DrainApply(ctx))
+		val, ok := eng.Get("k1")
+		require.True(t, ok)
+		require.Equal(t, "committed_v1", val)
 	})
 }
 

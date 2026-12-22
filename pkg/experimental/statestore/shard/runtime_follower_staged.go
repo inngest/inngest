@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
@@ -24,29 +25,42 @@ type ReplicatedStage struct {
 	alreadyDurable bool
 }
 
-// waitFollowerStageAddDone waits until any StageReplicated call that already
-// appended to the WAL has finished inserting its records into engine staging.
-// Caller must NOT hold applyStateMu, stageMu, or unfenceMu.
-func (r *Runtime) waitFollowerStageAddDone() {
-	if !r.followerStageActiveAtomic.Load() {
-		return
-	}
+// beginFollowerStageBarrier blocks new StageReplicated and AppendReplicated
+// entrants and waits for any active follower WAL-append-to-staging.Add window
+// (followerStageActive) to complete. Used by Fence, Unfence, and
+// AppendTermBarrier so continuous follower replication cannot starve them and
+// cannot race between CanUnfencePrimary and clearing replicaOnly/fenced.
+// Caller must NOT hold reclaimMu, applyMu, stageMu, applyStateMu, or unfenceMu.
+func (r *Runtime) beginFollowerStageBarrier() func() {
 	r.applyStateMu.Lock()
+	r.followerStageBarrierWaiters++
+	r.followerStageBarrierActive.Add(1)
 	for r.followerStageActive {
 		r.applyCond.Wait()
 	}
 	r.applyStateMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.applyStateMu.Lock()
+			r.followerStageBarrierWaiters--
+			r.followerStageBarrierActive.Add(-1)
+			r.applyCond.Broadcast()
+			r.applyStateMu.Unlock()
+		})
+	}
 }
 
-// beginStagedDrain blocks new StageReplicated and WaitReplicatedDurable calls
-// and waits for any active off-mutex WaitReplicatedDurable calls to exit before
-// a truncation, reset, install, close, or rebuild proceeds. Caller must NOT
-// hold applyMu, stageMu, or applyStateMu.
+// beginStagedDrain blocks new StageReplicated, AppendReplicated, and
+// WaitReplicatedDurable calls and waits for any active off-mutex
+// WaitReplicatedDurable or pinned staging-metadata calls to exit before a
+// truncation, reset, install, close, or rebuild proceeds. Caller must NOT hold
+// applyMu, stageMu, or applyStateMu.
 func (r *Runtime) beginStagedDrain() func() {
 	r.applyStateMu.Lock()
 	r.stagedDrainWaiters++
 	r.stagedDrainActive.Add(1)
-	for r.inFlightWaitDurable > 0 {
+	for r.inFlightWaitDurable > 0 || r.inFlightStagingOp.Load() > 0 {
 		r.applyCond.Wait()
 	}
 	r.applyStateMu.Unlock()
@@ -59,15 +73,102 @@ func (r *Runtime) beginStagedDrain() func() {
 	}
 }
 
-func (r *Runtime) waitStagedDrainCleared() {
-	if r.stagedDrainActive.Load() == 0 {
+func (r *Runtime) waitFollowerEntryCleared(waitStagedDrain bool) {
+	if (!waitStagedDrain || r.stagedDrainActive.Load() == 0) && r.followerStageBarrierActive.Load() == 0 {
 		return
 	}
 	r.applyStateMu.Lock()
-	for r.stagedDrainWaiters > 0 {
+	for ((waitStagedDrain && r.stagedDrainWaiters > 0) || r.followerStageBarrierWaiters > 0) &&
+		!r.closed.Load() && !r.closing.Load() {
 		r.applyCond.Wait()
 	}
 	r.applyStateMu.Unlock()
+}
+
+// tryPinStagingOp acquires a non-blocking engine + staging drain pin so Close,
+// WipeForInstall, ResetFromSnapshot, AbortSnapshotInstall, Truncate,
+// TruncateWAL, AppendShardReset, RollbackOverlayOrCatchup, and RebuildFromWAL
+// wait before closing, wiping, or truncating staging.
+func (r *Runtime) tryPinStagingOp() bool {
+	if r.opPauseCount.Load() > 0 || r.stagedDrainActive.Load() > 0 ||
+		r.closed.Load() || r.closing.Load() || r.wiping.Load() {
+		return false
+	}
+	r.opActive.Add(1)
+	r.inFlightStagingOp.Add(1)
+	if r.opPauseCount.Load() > 0 || r.stagedDrainActive.Load() > 0 ||
+		r.closed.Load() || r.closing.Load() || r.wiping.Load() {
+		r.unpinStagingOp()
+		return false
+	}
+	return true
+}
+
+func (r *Runtime) unpinStagingOp() {
+	if r.inFlightStagingOp.Add(-1) == 0 && r.stagedDrainActive.Load() > 0 {
+		r.applyStateMu.Lock()
+		r.applyCond.Broadcast()
+		r.applyStateMu.Unlock()
+	}
+	r.EndEngineOp()
+}
+
+func (r *Runtime) setPersistedCommitLSNPinned(persisted, expectedStageGen, expectedResetGen uint64) bool {
+	if persisted == 0 || !r.tryPinStagingOp() {
+		return false
+	}
+	defer r.unpinStagingOp()
+	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() || r.resetting.Load() {
+		return false
+	}
+	if r.stageGen.Load() != expectedStageGen || r.resetGen.Load() != expectedResetGen {
+		return false
+	}
+	r.engine.Staging().SetPersistedCommitLSN(persisted)
+	return true
+}
+
+func (r *Runtime) setLastLSNPinned(lsn, expectedStageGen, expectedResetGen uint64) bool {
+	if !r.tryPinStagingOp() {
+		return false
+	}
+	defer r.unpinStagingOp()
+	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() || r.resetting.Load() {
+		return false
+	}
+	if r.stageGen.Load() != expectedStageGen || r.resetGen.Load() != expectedResetGen {
+		return false
+	}
+	r.engine.Staging().SetLastLSN(lsn)
+	return true
+}
+
+func (r *Runtime) outcomeForPinned(s Staged) (delivered bool, outErr error, pinned bool) {
+	if !r.tryPinStagingOp() {
+		return false, nil, false
+	}
+	defer r.unpinStagingOp()
+	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() {
+		return false, nil, false
+	}
+	if r.resetGen.Load() != s.ResetGen || r.term.Load() != s.ID.Term {
+		return false, nil, false
+	}
+	op, ok := r.engine.Staging().(OutcomeProvider)
+	if !ok {
+		return true, nil, true
+	}
+	delivered, outErr = op.OutcomeFor(s.ID)
+	if !delivered {
+		return false, nil, true
+	}
+	if r.closed.Load() || r.closing.Load() || r.needsCatchup.Load() || r.installing.Load() {
+		return false, nil, false
+	}
+	if r.resetGen.Load() != s.ResetGen || r.term.Load() != s.ID.Term {
+		return false, nil, false
+	}
+	return true, outErr, true
 }
 
 // StageReplicated validates recs against the staging budget, appends them to
@@ -81,45 +182,102 @@ func (r *Runtime) waitStagedDrainCleared() {
 // attached WAL, fall back synchronously to AppendReplicated and return a
 // ReplicatedStage with alreadyDurable set.
 func (r *Runtime) StageReplicated(recs []wal.Record) (ReplicatedStage, error) {
+	enteredBlocked := r.replicaOnly.Load() || r.fenced.Load() || r.followerStageBarrierActive.Load() > 0
 	if r.wal == nil || len(recs) == 0 {
-		r.waitStagedDrainCleared()
+		if enteredBlocked && !r.replicaOnly.Load() && !r.fenced.Load() {
+			return ReplicatedStage{}, ErrFenced
+		}
 		if err := r.AppendReplicated(recs); err != nil {
 			return ReplicatedStage{}, err
 		}
 		return ReplicatedStage{
 			resetGen:       r.resetGen.Load(),
 			stageGen:       r.stageGen.Load(),
-			wasFollower:    r.replicaOnly.Load(),
+			wasFollower:    r.replicaOnly.Load() || enteredBlocked,
 			alreadyDurable: true,
 		}, nil
 	}
 	for i := range recs {
 		if recs[i].ShardID == r.shardID && (recs[i].Type == wal.RecShardReset || recs[i].Type == wal.RecShardTruncate) {
-			r.waitStagedDrainCleared()
+			if enteredBlocked && !r.replicaOnly.Load() && !r.fenced.Load() {
+				return ReplicatedStage{}, ErrFenced
+			}
 			if err := r.AppendReplicated(recs); err != nil {
 				return ReplicatedStage{}, err
 			}
 			return ReplicatedStage{
 				resetGen:       r.resetGen.Load(),
 				stageGen:       r.stageGen.Load(),
-				wasFollower:    r.replicaOnly.Load(),
+				wasFollower:    r.replicaOnly.Load() || enteredBlocked,
 				alreadyDurable: true,
 			}, nil
 		}
 	}
 
-	// Acquire applyMu only when no staged drain is active so Truncate,
-	// RebuildFromWAL, WipeForInstall, and Close can never race with a new
-	// StageReplicated slipping into applyMu after beginStagedDrain starts.
-	for {
-		r.waitStagedDrainCleared()
-		r.applyMu.Lock()
-		if r.stagedDrainActive.Load() == 0 {
-			break
+	applyHeld := false
+	unlockApply := func() {
+		if applyHeld {
+			applyHeld = false
+			r.applyMu.Unlock()
 		}
-		r.applyMu.Unlock()
 	}
-	defer r.applyMu.Unlock()
+	defer unlockApply()
+
+	stageGuardActive := false
+	walAppended := false
+	stageCompleted := false
+	clearStageGuard := func() {
+		if !stageGuardActive {
+			return
+		}
+		stageGuardActive = false
+		if stageCompleted || !walAppended {
+			r.followerStageFloorLSN.Store(math.MaxUint64)
+		}
+		r.applyStateMu.Lock()
+		r.followerStageActive = false
+		r.followerStageActiveAtomic.Store(false)
+		r.applyCond.Broadcast()
+		r.applyStateMu.Unlock()
+	}
+	defer clearStageGuard()
+
+	stageRLocked := false
+	defer func() {
+		if stageRLocked {
+			r.stageMu.RUnlock()
+		}
+	}()
+
+	var (
+		staging     Staging
+		chunk       []wal.Record
+		lastRec     wal.Record
+		maxTerm     uint64
+		sa          wal.StagedAppend
+		resetGen    uint64
+		stageGen    uint64
+		wasFollower bool
+	)
+
+	// Acquire applyMu only when no staged drain or follower stage barrier is
+	// active so Truncate, RebuildFromWAL, WipeForInstall, Close, Fence,
+	// Unfence, and AppendTermBarrier never race or starve under continuous
+	// follower replication.
+retry:
+	r.waitFollowerEntryCleared(true)
+	if r.closed.Load() || r.closing.Load() {
+		return ReplicatedStage{}, ErrClosed
+	}
+	if enteredBlocked && !r.replicaOnly.Load() && !r.fenced.Load() {
+		return ReplicatedStage{}, ErrFenced
+	}
+	r.applyMu.Lock()
+	applyHeld = true
+	if r.stagedDrainActive.Load() > 0 || r.followerStageBarrierActive.Load() > 0 {
+		unlockApply()
+		goto retry
+	}
 
 	if r.closed.Load() || r.closing.Load() {
 		return ReplicatedStage{}, ErrClosed
@@ -130,15 +288,18 @@ func (r *Runtime) StageReplicated(recs []wal.Record) (ReplicatedStage, error) {
 	if r.needsCatchup.Load() || r.installing.Load() {
 		return ReplicatedStage{}, ErrNeedsCatchup
 	}
+	if enteredBlocked && !r.replicaOnly.Load() && !r.fenced.Load() {
+		return ReplicatedStage{}, ErrFenced
+	}
 
 	var (
 		itemsBuf      [32]AdmitItem
 		items         = itemsBuf[:0]
 		allForShard   = true
 		firstPositive uint64
-		lastRec       wal.Record
-		maxTerm       uint64
 	)
+	lastRec = wal.Record{}
+	maxTerm = 0
 	for i := range recs {
 		rec := &recs[i]
 		if rec.ShardID != r.shardID {
@@ -187,14 +348,14 @@ func (r *Runtime) StageReplicated(recs []wal.Record) (ReplicatedStage, error) {
 		return ReplicatedStage{
 			resetGen:       r.resetGen.Load(),
 			stageGen:       r.stageGen.Load(),
-			wasFollower:    r.replicaOnly.Load(),
+			wasFollower:    r.replicaOnly.Load() || enteredBlocked,
 			alreadyDurable: true,
 		}, nil
 	}
 
 	sim.BuggifyYield("shard.follower.before_admit")
 
-	staging := r.engine.Staging()
+	staging = r.engine.Staging()
 	admitted, err := staging.Admit(items)
 	if err != nil {
 		return ReplicatedStage{}, err
@@ -217,7 +378,7 @@ func (r *Runtime) StageReplicated(recs []wal.Record) (ReplicatedStage, error) {
 
 	sim.BuggifyYield("shard.follower.before_wal")
 
-	chunk := recs
+	chunk = recs
 	if !allForShard {
 		chunk = make([]wal.Record, 0, len(recs))
 		for i := range recs {
@@ -232,52 +393,48 @@ func (r *Runtime) StageReplicated(recs []wal.Record) (ReplicatedStage, error) {
 		stageFloor = firstPositive - 1
 	}
 
-	// Publish followerStageFloorLSN and followerStageActive under stageMu.RLock
-	// BEFORE appending to the WAL so concurrent AdvanceCommit cannot publish
-	// past records that have not yet entered engine staging, and Fence /
-	// Unfence / AppendTermBarrier wait for staging.Add to finish before
-	// observing or appending beyond this batch.
+	// Publish followerStageFloorLSN and followerStageActive under
+	// stageMu.RLock + applyStateMu BEFORE appending to the WAL so
+	// concurrent AdvanceCommit cannot publish past records that have not
+	// yet entered engine staging, and Fence / Unfence / AppendTermBarrier
+	// exclude new follower entrants and wait for staging.Add to finish.
 	//
 	// If AppendBatchStaged succeeds (walAppended == true) and staging.Add
 	// subsequently fails or aborts mid-batch (stageCompleted == false),
 	// followerStageFloorLSN stays latched at stageFloor until Truncate,
 	// RebuildFromWAL, WipeForInstall, or ResetFromSnapshot resets it, so
 	// AdvanceCommit can NEVER advance C past un-staged WAL records.
-	stageGuardActive := false
-	walAppended := false
-	stageCompleted := false
-	clearStageGuard := func() {
-		if !stageGuardActive {
-			return
-		}
-		stageGuardActive = false
-		if stageCompleted || !walAppended {
-			r.followerStageFloorLSN.Store(math.MaxUint64)
-		}
-		r.applyStateMu.Lock()
-		r.followerStageActive = false
-		r.followerStageActiveAtomic.Store(false)
-		r.applyCond.Broadcast()
-		r.applyStateMu.Unlock()
-	}
-	defer clearStageGuard()
-
 	r.stageMu.RLock()
+	stageRLocked = true
 	if r.closed.Load() || r.closing.Load() {
+		stageRLocked = false
 		r.stageMu.RUnlock()
 		return ReplicatedStage{}, ErrClosed
 	}
-	r.followerStageFloorLSN.Store(stageFloor)
+	if enteredBlocked && !r.replicaOnly.Load() && !r.fenced.Load() {
+		stageRLocked = false
+		r.stageMu.RUnlock()
+		return ReplicatedStage{}, ErrFenced
+	}
 	r.applyStateMu.Lock()
+	if r.followerStageBarrierWaiters > 0 {
+		r.applyStateMu.Unlock()
+		stageRLocked = false
+		r.stageMu.RUnlock()
+		unlockApply()
+		goto retry
+	}
+	r.followerStageFloorLSN.Store(stageFloor)
 	r.followerStageActive = true
 	r.followerStageActiveAtomic.Store(true)
 	r.applyStateMu.Unlock()
 	stageGuardActive = true
 
-	sa, err := r.wal.AppendBatchStaged(chunk, true)
-	resetGen := r.resetGen.Load()
-	stageGen := r.stageGen.Load()
-	wasFollower := r.replicaOnly.Load()
+	sa, err = r.wal.AppendBatchStaged(chunk, true)
+	resetGen = r.resetGen.Load()
+	stageGen = r.stageGen.Load()
+	wasFollower = r.replicaOnly.Load() || enteredBlocked
+	stageRLocked = false
 	r.stageMu.RUnlock()
 	if err != nil {
 		if Classify(err) == ClassFatalStorage {

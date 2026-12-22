@@ -15,6 +15,7 @@ import (
 // it to the WAL.  the caller advances commit separately because only the
 // follower knows which prefix the leader verified.
 func (r *Runtime) AppendReplicated(recs []wal.Record) error {
+	enteredBlocked := r.replicaOnly.Load() || r.fenced.Load() || r.followerStageBarrierActive.Load() > 0
 	// a reset can reuse an LSN in the same batch.  exclude checkpoints
 	// until the WAL and runtime agree or the old commit point can commit
 	// a replacement record on recovery.
@@ -29,16 +30,79 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			hasTrunc = true
 		}
 	}
+
+	var (
+		reclaimHeld  bool
+		releaseDrain func()
+		applyHeld    bool
+	)
+	unlockEntry := func() {
+		if applyHeld {
+			applyHeld = false
+			r.applyMu.Unlock()
+		}
+		if releaseDrain != nil {
+			fn := releaseDrain
+			releaseDrain = nil
+			fn()
+		}
+		if reclaimHeld {
+			reclaimHeld = false
+			r.reclaimMu.Unlock()
+		}
+	}
+	defer unlockEntry()
+
+	stageGuardActive := false
+	walAppended := false
+	stageCompleted := false
+	clearStageGuard := func() {
+		if !stageGuardActive {
+			return
+		}
+		stageGuardActive = false
+		if stageCompleted || !walAppended {
+			r.followerStageFloorLSN.Store(math.MaxUint64)
+		}
+		r.applyStateMu.Lock()
+		r.followerStageActive = false
+		r.followerStageActiveAtomic.Store(false)
+		r.applyCond.Broadcast()
+		r.applyStateMu.Unlock()
+	}
+	defer clearStageGuard()
+
+	var (
+		hasShardReset          bool
+		hasControlResetOrTrunc bool
+		staging                Staging
+	)
+
+retry:
+	r.waitFollowerEntryCleared(!(hasReset || hasTrunc))
+	if r.closed.Load() || r.closing.Load() {
+		return ErrClosed
+	}
+	if enteredBlocked && !r.replicaOnly.Load() && !r.fenced.Load() {
+		return ErrFenced
+	}
 	if hasReset {
 		r.reclaimMu.Lock()
-		defer r.reclaimMu.Unlock()
+		reclaimHeld = true
+		if r.followerStageBarrierActive.Load() > 0 {
+			unlockEntry()
+			goto retry
+		}
 	}
 	if hasReset || hasTrunc {
-		releaseDrain := r.beginStagedDrain()
-		defer releaseDrain()
+		releaseDrain = r.beginStagedDrain()
 	}
 	r.applyMu.Lock()
-	defer r.applyMu.Unlock()
+	applyHeld = true
+	if r.followerStageBarrierActive.Load() > 0 || (!(hasReset || hasTrunc) && r.stagedDrainActive.Load() > 0) {
+		unlockEntry()
+		goto retry
+	}
 
 	if r.closed.Load() || r.closing.Load() {
 		return ErrClosed
@@ -49,21 +113,29 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 	if r.needsCatchup.Load() || r.installing.Load() {
 		return ErrNeedsCatchup
 	}
+	if enteredBlocked && !r.replicaOnly.Load() && !r.fenced.Load() {
+		return ErrFenced
+	}
 	if len(recs) == 0 {
 		return nil
 	}
 
+	hasShardReset = false
+	hasControlResetOrTrunc = false
 	var (
-		hasShardReset          bool
-		hasControlResetOrTrunc bool
-		itemsBuf               [32]AdmitItem
-		items                  = itemsBuf[:0]
-		minTruncFloor          uint64
+		itemsBuf      [32]AdmitItem
+		items         = itemsBuf[:0]
+		minTruncFloor uint64
+		firstPositive uint64
+		hasZeroReset  bool
 	)
 	for i := range recs {
 		rec := &recs[i]
 		if rec.ShardID != r.shardID {
 			continue
+		}
+		if rec.LSN > 0 && (firstPositive == 0 || rec.LSN < firstPositive) {
+			firstPositive = rec.LSN
 		}
 		switch rec.Type {
 		case wal.RecShardReset:
@@ -74,6 +146,9 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			}
 			if !hasControlResetOrTrunc {
 				minTruncFloor = r.minNonTruncatableLSN()
+			}
+			if rec.LSN == 0 {
+				hasZeroReset = true
 			}
 			hasShardReset = true
 			hasControlResetOrTrunc = true
@@ -130,7 +205,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 
 	sim.BuggifyYield("shard.follower.before_admit")
 
-	staging := r.engine.Staging()
+	staging = r.engine.Staging()
 	admitted, err := staging.Admit(items)
 	if err != nil {
 		return err
@@ -151,6 +226,39 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 		}
 	}
 
+	var stageFloor uint64
+	if !hasZeroReset && firstPositive > 0 {
+		stageFloor = firstPositive - 1
+	}
+
+	// Publish followerStageFloorLSN and followerStageActive under
+	// stageMu.RLock + applyStateMu BEFORE appending to the WAL so
+	// concurrent AdvanceCommit cannot publish past records that have not
+	// yet entered engine staging, and Fence / Unfence / AppendTermBarrier
+	// cannot race the WAL-to-staging window.
+	r.stageMu.RLock()
+	if r.closed.Load() || r.closing.Load() {
+		r.stageMu.RUnlock()
+		return ErrClosed
+	}
+	if enteredBlocked && !r.replicaOnly.Load() && !r.fenced.Load() {
+		r.stageMu.RUnlock()
+		return ErrFenced
+	}
+	r.applyStateMu.Lock()
+	if r.followerStageBarrierWaiters > 0 {
+		r.applyStateMu.Unlock()
+		r.stageMu.RUnlock()
+		unlockEntry()
+		goto retry
+	}
+	r.followerStageFloorLSN.Store(stageFloor)
+	r.followerStageActive = true
+	r.followerStageActiveAtomic.Store(true)
+	r.applyStateMu.Unlock()
+	stageGuardActive = true
+	r.stageMu.RUnlock()
+
 	if hasShardReset {
 		// exclude commit sync and checkpoints while a replicated reset is in
 		// progress so old commit watermarks cannot commit post-reset records.
@@ -164,7 +272,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 
 	sim.BuggifyYield("shard.follower.before_wal")
 
-	if err := r.appendReplicatedToWALLocked(recs); err != nil {
+	if err := r.appendReplicatedToWALLocked(recs, &walAppended); err != nil {
 		if Classify(err) == ClassFatalStorage {
 			r.latchHealthErr(err)
 		}
@@ -229,7 +337,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 				if rec.LSN > 0 {
 					floor = nextFloorLSN(newK)
 				}
-				r.reclaimFloor.Store(floor)
+				r.storeReclaimFloorPinned(floor)
 			}
 			r.walLastLSN.Store(rec.LSN)
 			r.stagedLSN.Store(rec.LSN)
@@ -290,7 +398,18 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			r.advanceWALLastLSN(rec.LSN)
 		case r.recordType:
 			if err := staging.Add(rec.LSN, rec.Payload); err != nil {
-				if ClassifyEngineOp(r.engine, err) == ClassFatalStorage {
+				if walAppended && !errors.Is(err, ErrClosed) {
+					// Records are already appended to the WAL; any non-closed
+					// failure to insert them into staging leaves WAL ahead of
+					// staging and requires full catchup. followerStageFloorLSN
+					// stays latched at stageFloor.
+					r.latchHealthErr(err)
+					r.unfenceMu.Lock()
+					r.latchNeedsCatchupAndFenceLocked()
+					r.unfenceMu.Unlock()
+					r.broadcastCommitWaiters()
+					r.broadcastApplyWaiters()
+				} else if ClassifyEngineOp(r.engine, err) == ClassFatalStorage {
 					r.latchHealthErr(err)
 				}
 				return err
@@ -301,6 +420,9 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 			r.advanceWALLastLSN(rec.LSN)
 		}
 	}
+
+	stageCompleted = true
+	clearStageGuard()
 
 	if termUpdated {
 		r.broadcastCommitWaiters()
@@ -321,7 +443,7 @@ func (r *Runtime) AppendReplicated(recs []wal.Record) error {
 	return nil
 }
 
-func (r *Runtime) appendReplicatedToWALLocked(recs []wal.Record) error {
+func (r *Runtime) appendReplicatedToWALLocked(recs []wal.Record, walAppended *bool) error {
 	if r.wal == nil {
 		return nil
 	}
@@ -348,6 +470,9 @@ func (r *Runtime) appendReplicatedToWALLocked(recs []wal.Record) error {
 		r.stageMu.RUnlock()
 		if err != nil {
 			return err
+		}
+		if walAppended != nil {
+			*walAppended = true
 		}
 		return r.wal.WaitDurable(sa)
 	}
@@ -389,6 +514,9 @@ func (r *Runtime) appendReplicatedToWALLocked(recs []wal.Record) error {
 				newP  uint64
 			)
 			if err == nil {
+				if walAppended != nil {
+					*walAppended = true
+				}
 				// Lower all runtime watermarks atomically with the WAL reset
 				// before releasing stageMu or flushing any post-reset records.
 				prevA = r.appliedLSN.Load()
@@ -410,7 +538,7 @@ func (r *Runtime) appendReplicatedToWALLocked(recs []wal.Record) error {
 					r.walCoord.ResetShardCheckpoint(r.shardID, floor)
 				}
 				if r.walRegistered.Load() {
-					r.reclaimFloor.Store(floor)
+					r.storeReclaimFloorPinned(floor)
 				}
 				r.replayStart.Store(r.wal.Checkpoint(r.shardID))
 				r.walLastLSN.Store(rec.LSN)
@@ -561,6 +689,9 @@ func (r *Runtime) Truncate(anchorTerm, anchorLSN, anchorHash uint64) error {
 // any install marker write because a shard that needs a snapshot cannot start
 // a term.
 func (r *Runtime) AppendTermBarrier(term uint64) (uint64, error) {
+	releaseBarrier := r.beginFollowerStageBarrier()
+	defer releaseBarrier()
+
 	for {
 		r.unfenceMu.Lock()
 		r.waitEscalationLocked()
@@ -595,14 +726,7 @@ func (r *Runtime) AppendTermBarrier(term uint64) (uint64, error) {
 
 		sim.BuggifyYield("shard.barrier.before_flush")
 
-		r.waitFollowerStageAddDone()
-
 		r.stageMu.Lock()
-		if r.followerStageActiveAtomic.Load() {
-			r.stageMu.Unlock()
-			r.waitFollowerStageAddDone()
-			continue
-		}
 		if r.closed.Load() || r.closing.Load() {
 			r.stageMu.Unlock()
 			return 0, ErrClosed
@@ -660,13 +784,14 @@ func (r *Runtime) AppendTermBarrier(term uint64) (uint64, error) {
 			return 0, err
 		}
 		r.term.Store(term)
-		r.stageGen.Add(1)
-		r.stageMu.Unlock()
-
-		r.engine.Staging().SetLastLSN(lsn)
+		snapStageGen := r.stageGen.Add(1)
+		snapResetGen := r.resetGen.Load()
 		r.advanceWALLastLSN(lsn)
 		r.broadcastCommitWaiters()
 		r.broadcastApplyWaiters()
+		r.stageMu.Unlock()
+
+		r.setLastLSNPinned(lsn, snapStageGen, snapResetGen)
 		r.markDirty()
 		r.emitTrace("shard.barrier.after_append", "AppendTermBarrier", RecordID{Term: term, LSN: lsn, StageGen: r.stageGen.Load()}, nil)
 		return lsn, nil
@@ -837,7 +962,7 @@ func (r *Runtime) AppendShardReset(term, lsn, prefixHash uint64) error {
 	r.appliedLSN.Store(lsn)
 	r.checkpointLSN.Store(newK)
 	if r.walRegistered.Load() {
-		r.reclaimFloor.Store(resetCkpt)
+		r.storeReclaimFloorPinned(resetCkpt)
 	}
 	r.unfenceFloor.Store(lsn)
 	r.stageMu.Unlock()
@@ -1146,7 +1271,10 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 	}
 
 	if bounded {
-		floor := max(r.PersistedCommittedLSN(), r.checkpointLSN.Load())
+		floor := max(r.committedLSN.Load(), r.PersistedCommittedLSN(), r.checkpointLSN.Load())
+		if r.wal != nil {
+			floor = max(floor, r.wal.CommittedLSN(r.shardID))
+		}
 		if mp, ok := r.engine.(MaxPersistedLSNProvider); ok {
 			floor = max(floor, mp.MaxPersistedLSN())
 		}
@@ -1342,7 +1470,11 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 		return fmt.Errorf("statestore/shard: shard %d client writes unblocked during rebuild: %w", r.shardID, ErrFenced)
 	}
 	if bounded {
-		if p := r.PersistedCommittedLSN(); p > maxLSN {
+		p := max(r.committedLSN.Load(), r.PersistedCommittedLSN())
+		if r.wal != nil {
+			p = max(p, r.wal.CommittedLSN(r.shardID))
+		}
+		if p > maxLSN {
 			r.stageMu.Unlock()
 			return refuseRollbackLocked(fmt.Sprintf("persisted commit lsn %d exceeds rollback lsn %d", p, maxLSN))
 		}
@@ -1474,9 +1606,16 @@ func (r *Runtime) rebuildFromWAL(ctx context.Context, maxLSN uint64, bounded boo
 	// exclusive lock waits for that AdvanceCommit to finish, so the commit
 	// point read here includes it.  without this the applier stops below C.
 	r.stageMu.Lock()
+	stageLocked := true
+	defer func() {
+		if stageLocked {
+			r.stageMu.Unlock()
+		}
+	}()
 	if c := r.committedLSN.Load(); c > min(newA, newC) {
 		staging.AdvanceCommit(c)
 	}
+	stageLocked = false
 	r.stageMu.Unlock()
 
 	r.applyStateMu.Lock()

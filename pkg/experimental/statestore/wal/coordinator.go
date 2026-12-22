@@ -148,6 +148,13 @@ func (l *DrainLimiter) Wait(ctx context.Context, bytes int64) error {
 		return nil
 	case <-ctx.Done():
 		timer.Stop()
+		l.mu.Lock()
+		l.refillLocked(l.clock.MonoNow())
+		l.tokens += float64(bytes)
+		if l.bytesPerSec > 0 && l.tokens > l.burst {
+			l.tokens = l.burst
+		}
+		l.mu.Unlock()
 		return ctx.Err()
 	}
 }
@@ -180,6 +187,12 @@ type NodeWALCoordinator struct {
 	autoSyncShards map[uint32]struct{}
 }
 
+type diskSpaceState struct {
+	freeBytes  uint64
+	totalBytes uint64
+	full       bool
+}
+
 type nodeAdmission struct {
 	stripes []*WAL
 	drain   *DrainLimiter
@@ -195,9 +208,7 @@ type nodeAdmission struct {
 	dataFreeBytes      uint64
 	dataTotalBytes     uint64
 	dataDiskFull       bool
-	diskFull           atomic.Bool
-	freeDiskBytes      atomic.Uint64
-	totalDiskBytes     atomic.Uint64
+	diskState          atomic.Pointer[diskSpaceState]
 	minFreeDiskBytes   atomic.Uint64
 	rejectUsedPct      atomic.Int32
 	recoverUsedPct     atomic.Int32
@@ -334,6 +345,7 @@ func (c *NodeWALCoordinator) UnregisterShard(shardID uint32) {
 	delete(c.autoSyncShards, shardID)
 	if st, ok := c.shards[shardID]; ok {
 		st.registered = false
+		st.checkpointLSN = 0
 		if len(st.pins) == 0 {
 			delete(c.shards, shardID)
 		}
@@ -349,7 +361,13 @@ func (c *NodeWALCoordinator) ForgetShard(shardID uint32) {
 	c.resetGen[shardID]++
 	gen := c.resetGen[shardID]
 	delete(c.autoSyncShards, shardID)
-	delete(c.shards, shardID)
+	if st, ok := c.shards[shardID]; ok {
+		st.registered = false
+		st.checkpointLSN = 0
+		if len(st.pins) == 0 {
+			delete(c.shards, shardID)
+		}
+	}
 	c.forgotten[shardID] = struct{}{}
 	w := c.wal
 	c.mu.Unlock()
@@ -498,12 +516,23 @@ func (c *NodeWALCoordinator) EffectiveSafeLSN(shardID uint32) (uint64, bool) {
 	return effectiveSafeLSNLocked(st), true
 }
 
+func minPinLSNLocked(st *shardCoordState) (uint64, bool) {
+	if st == nil || len(st.pins) == 0 {
+		return 0, false
+	}
+	minPin := uint64(math.MaxUint64)
+	for _, pinLSN := range st.pins {
+		if pinLSN < minPin {
+			minPin = pinLSN
+		}
+	}
+	return minPin, true
+}
+
 func effectiveSafeLSNLocked(st *shardCoordState) uint64 {
 	safe := st.checkpointLSN
-	for _, pinLSN := range st.pins {
-		if pinLSN < safe {
-			safe = pinLSN
-		}
+	if minPin, ok := minPinLSNLocked(st); ok && minPin < safe {
+		safe = minPin
 	}
 	return safe
 }
@@ -611,18 +640,24 @@ func (c *NodeWALCoordinator) checkpoint(keepReplayBytes int64, reclaim bool) (in
 		c.mu.RLock()
 		defer c.mu.RUnlock()
 
+		st, ok := c.shards[shardID]
 		if _, isForgotten := c.forgotten[shardID]; isForgotten {
 			if snapGen, wasForgotten := forgottenGens[shardID]; wasForgotten && c.resetGen[shardID] == snapGen {
+				if minPin, pinned := minPinLSNLocked(st); pinned {
+					return minPin
+				}
 				return math.MaxUint64
 			}
 			// Lifecycle changed after snapshot; keep pinned for this pass.
 			return 0
 		}
 
-		st, ok := c.shards[shardID]
 		if !ok || !st.registered {
 			if _, walForg := walForgotten[shardID]; walForg {
 				if snapGen, wasForgotten := forgottenGens[shardID]; wasForgotten && c.resetGen[shardID] == snapGen {
+					if minPin, pinned := minPinLSNLocked(st); pinned {
+						return minPin
+					}
 					return math.MaxUint64
 				}
 			}
@@ -778,6 +813,13 @@ func (c *NodeWALCoordinator) dataVolumeMoreConstrainedLocked() bool {
 	return c.dataFreeBytes < c.walFreeBytes
 }
 
+func (c *NodeWALCoordinator) loadDiskState() diskSpaceState {
+	if s := c.diskState.Load(); s != nil {
+		return *s
+	}
+	return diskSpaceState{}
+}
+
 func (c *NodeWALCoordinator) publishDiskStateLocked() bool {
 	combined := c.walDiskFull || c.dataDiskFull
 	var snapFree, snapTotal uint64
@@ -788,9 +830,11 @@ func (c *NodeWALCoordinator) publishDiskStateLocked() bool {
 		snapFree = c.walFreeBytes
 		snapTotal = c.walTotalBytes
 	}
-	c.freeDiskBytes.Store(snapFree)
-	c.totalDiskBytes.Store(snapTotal)
-	c.diskFull.Store(combined)
+	c.diskState.Store(&diskSpaceState{
+		freeBytes:  snapFree,
+		totalBytes: snapTotal,
+		full:       combined,
+	})
 	return combined
 }
 
@@ -828,7 +872,7 @@ func (c *NodeWALCoordinator) SetMaxWALPendingBytes(maxBytes int64) {
 // DiskFull reports whether the coordinator's disk-full admission latch is
 // currently tripped. Lock-free for hot write paths.
 func (c *NodeWALCoordinator) DiskFull() bool {
-	return c.diskFull.Load()
+	return c.loadDiskState().full
 }
 
 // DiskNearlyExhausted reports whether less than a tenth of the space that the
@@ -836,8 +880,8 @@ func (c *NodeWALCoordinator) DiskFull() bool {
 // block must stop here, else it can fill the disk and halt the WAL.
 func (c *NodeWALCoordinator) DiskNearlyExhausted() bool {
 	rejectPct, _ := normalizeDiskUsedPct(int(c.rejectUsedPct.Load()), int(c.recoverUsedPct.Load()))
-	free, total := c.freeDiskBytes.Load(), c.totalDiskBytes.Load()
-	return total > 0 && !mul64GE(free, 1000, total, uint64(100-rejectPct))
+	ds := c.loadDiskState()
+	return ds.totalBytes > 0 && !mul64GE(ds.freeBytes, 1000, ds.totalBytes, uint64(100-rejectPct))
 }
 
 // MaxWALPendingBytes returns the configured WAL pending-bytes admission cap
@@ -866,7 +910,8 @@ func (c *NodeWALCoordinator) WALPendingBytes() int64 {
 // bytes, and the combined disk-full latch state across WAL and data volumes.
 // Lock-free.
 func (c *NodeWALCoordinator) DiskSpaceSnapshot() (freeBytes, totalBytes uint64, diskFull bool) {
-	return c.freeDiskBytes.Load(), c.totalDiskBytes.Load(), c.diskFull.Load()
+	ds := c.loadDiskState()
+	return ds.freeBytes, ds.totalBytes, ds.full
 }
 
 // VolumeDiskSpace is a point-in-time snapshot of one volume's observed disk
@@ -946,11 +991,11 @@ func (c *NodeWALCoordinator) UpdateDataDiskSpace(freeBytes, totalBytes uint64) b
 // altering the disk-full latch.
 func (c *NodeWALCoordinator) RefreshDiskSpace() (freeBytes, totalBytes uint64, diskFull bool, ok bool) {
 	if c.wal == nil {
-		return 0, 0, c.diskFull.Load(), false
+		return 0, 0, c.DiskFull(), false
 	}
 	free, total, ok := c.wal.DiskSpace()
 	if !ok {
-		return 0, 0, c.diskFull.Load(), false
+		return 0, 0, c.DiskFull(), false
 	}
 	full := c.UpdateDiskSpace(free, total)
 	return free, total, full, true
