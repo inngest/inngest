@@ -745,10 +745,12 @@ func (h *oracleEngineHarness) crashOrClose() {
 	h.restart(h.rng.IntN(2) != 0)
 }
 
-// storeHalted reports whether the WAL or the cold store of e stopped after a
-// failed sync.  the process must restart.
+// storeHalted reports whether the WAL, the cold store, or the shard runtime of
+// e stopped after a fatal storage error.  the process must restart.
 func storeHalted(e *Engine) bool {
-	return (e.hasWAL() && e.rt.WALHalted()) || (e.cold != nil && e.cold.Halted())
+	return (e.hasWAL() && e.rt.WALHalted()) ||
+		(e.cold != nil && e.cold.Halted()) ||
+		(e.rt != nil && e.rt.UnhealthyError() != nil)
 }
 
 // closeEngineUnderWatchdog calls h.eng.Close() and fails if it blocks beyond 5s.

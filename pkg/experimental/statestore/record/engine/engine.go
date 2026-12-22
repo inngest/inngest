@@ -466,11 +466,11 @@ type Engine struct {
 	closeCancel context.CancelFunc
 
 	// Cold tier and WAL configuration (WAL lifecycle is owned by rt).
-	shardID             uint32
-	walFS               sys.FileStore
-	coldFS              sys.FileStore
-	cold                *cold.Store
-	keyTTL              time.Duration
+	shardID                   uint32
+	walFS                     sys.FileStore
+	coldFS                    sys.FileStore
+	cold                      *cold.Store
+	keyTTL                    time.Duration
 	flushAgeSec               uint32
 	highWaterMark             float64
 	walCheckpointBudget       atomic.Int64
@@ -689,7 +689,8 @@ func hasPersistedShardState(shardID uint32, walStore *wal.WAL, coldFS sys.FileSt
 		if err == nil {
 			for _, name := range names {
 				if (strings.HasPrefix(name, "blk-") && strings.HasSuffix(name, ".dat")) ||
-					name == "install.inprogress" {
+					name == "install.inprogress" ||
+					name == runCkptFileName {
 					return true
 				}
 			}
@@ -839,32 +840,32 @@ func New(opts ...Option) (*Engine, error) {
 
 	closeCtx, closeCancel := context.WithCancel(context.Background())
 	e := &Engine{
-		clock:                  cfg.clock,
-		logger:                 cfg.logger,
-		initCfg:                cfg,
-		alloc:                  alloc,
-		closeCtx:               closeCtx,
-		closeCancel:            closeCancel,
-		reclaimHook:            cfg.reclaimHook,
-		reclaimHookWithLSN:     cfg.reclaimHookWithLSN,
-		repHook:                cfg.repHook,
-		mutObserver:            cfg.mutObserver,
-		readCommitWaiter:       cfg.readCommitWaiter,
-		shardID:                cfg.shardID,
-		walFS:                  walFS,
-		coldFS:                 coldFS,
-		cold:                   coldStore,
-		defragKick:             defragKick,
-		keyTTL:                 cfg.keyTTL,
+		clock:                     cfg.clock,
+		logger:                    cfg.logger,
+		initCfg:                   cfg,
+		alloc:                     alloc,
+		closeCtx:                  closeCtx,
+		closeCancel:               closeCancel,
+		reclaimHook:               cfg.reclaimHook,
+		reclaimHookWithLSN:        cfg.reclaimHookWithLSN,
+		repHook:                   cfg.repHook,
+		mutObserver:               cfg.mutObserver,
+		readCommitWaiter:          cfg.readCommitWaiter,
+		shardID:                   cfg.shardID,
+		walFS:                     walFS,
+		coldFS:                    coldFS,
+		cold:                      coldStore,
+		defragKick:                defragKick,
+		keyTTL:                    cfg.keyTTL,
 		flushAgeSec:               cfg.flushAgeSec,
 		highWaterMark:             cfg.highWaterMark,
 		walCheckpointBudgetCustom: cfg.walCheckpointBudgetSet,
 		onWALCheckpointAdvance:    cfg.onWALCheckpointAdvance,
 		maintInterval:             cfg.maintInterval,
-		maintErrHandler:        cfg.maintErrHandler,
-		keepReplayBytes:        cfg.keepReplayBytes,
-		userCanReclaimTomb:     cfg.canReclaimTombstone,
-		unpersistedColdDeletes: make(map[ulid.ULID][]unpersistedColdDelete),
+		maintErrHandler:           cfg.maintErrHandler,
+		keepReplayBytes:           cfg.keepReplayBytes,
+		userCanReclaimTomb:        cfg.canReclaimTombstone,
+		unpersistedColdDeletes:    make(map[ulid.ULID][]unpersistedColdDelete),
 	}
 	e.flushCond = sync.NewCond(&e.flushMu)
 	e.applyBatchCond = sync.NewCond(&e.applyBatchMu)

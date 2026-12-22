@@ -114,8 +114,8 @@ func TestRunEngineReplicationMutants(t *testing.T) {
 		{
 			Name:       "BugWipeForInstallLocksLifecycleAcrossColdWipe",
 			File:       "shard_adapter.go",
-			Anchor:     "\te.lifecycleMu.UnlockAll()\n\n\tsim.BuggifyYield(\"record.install.during_wipe\")\n\tif err := e.removeRunSnapshotCut(); err != nil {\n\t\treturn err\n\t}\n\tif e.cold != nil {\n\t\treturn e.cold.WipeForInstall()\n\t}\n\treturn nil",
-			Replace:    "\tdefer e.lifecycleMu.UnlockAll()\n\n\tsim.BuggifyYield(\"record.install.during_wipe\")\n\tif err := e.removeRunSnapshotCut(); err != nil {\n\t\treturn err\n\t}\n\tif e.cold != nil {\n\t\treturn e.cold.WipeForInstall()\n\t}\n\treturn nil",
+			Anchor:     "\te.lifecycleMu.UnlockAll()\n\n\tsim.BuggifyYield(\"record.install.during_wipe\")\n\tif err := e.removeRunSnapshotCut(); err != nil {\n\t\treturn err\n\t}\n\tif err := a.removeRunCheckpoint(); err != nil {\n\t\treturn err\n\t}\n\tif e.cold != nil {\n\t\treturn e.cold.WipeForInstall()\n\t}\n\treturn nil",
+			Replace:    "\tdefer e.lifecycleMu.UnlockAll()\n\n\tsim.BuggifyYield(\"record.install.during_wipe\")\n\tif err := e.removeRunSnapshotCut(); err != nil {\n\t\treturn err\n\t}\n\tif err := a.removeRunCheckpoint(); err != nil {\n\t\treturn err\n\t}\n\tif e.cold != nil {\n\t\treturn e.cold.WipeForInstall()\n\t}\n\treturn nil",
 			TargetTest: "^TestWipeForInstallFastFailsConcurrentReads$",
 		},
 		{

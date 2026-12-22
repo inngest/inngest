@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -169,6 +170,13 @@ type runShardAdapter struct {
 	hasColdTombs           atomic.Bool
 	pendingSnapLSN         atomic.Uint64
 	verifiedButUncommitted atomic.Bool
+
+	// ckptMu serializes writes/removals of run.ckpt in coldFS and guards the
+	// cached durable checkpoint watermark. Leaf lock only.
+	ckptMu               sync.Mutex
+	hasPersistedCkpt     bool
+	lastPersistedCkptLSN uint64
+	recoveredCoveredLSN  uint64
 }
 
 // runMarkerShardAdapter wraps *runShardAdapter with shard.InstallMarkerStore
@@ -366,7 +374,58 @@ func (a *runShardAdapter) Checkpoint(_ context.Context, upTo uint64, persistComm
 	if minLSN > 1 {
 		covered = min(minLSN-1, upTo)
 	}
+	if err := a.persistRunCheckpoint(covered, false); err != nil {
+		return shard.CheckpointResult{Err: err}
+	}
 	return shard.CheckpointResult{CoveredLSN: covered}
+}
+
+func (a *runShardAdapter) persistRunCheckpoint(covered uint64, force bool) error {
+	e := a.eng
+	if e.coldFS == nil {
+		return nil
+	}
+	a.ckptMu.Lock()
+	defer a.ckptMu.Unlock()
+
+	target := covered
+	if !force {
+		if target < a.recoveredCoveredLSN {
+			target = a.recoveredCoveredLSN
+		}
+		if a.hasPersistedCkpt && target <= a.lastPersistedCkptLSN {
+			return nil
+		}
+	}
+	if err := writeRunCheckpoint(e.coldFS, runCheckpoint{
+		ShardID:    e.shardID,
+		CoveredLSN: target,
+	}); err != nil {
+		return err
+	}
+	a.hasPersistedCkpt = true
+	a.lastPersistedCkptLSN = target
+	if force || target > a.recoveredCoveredLSN {
+		a.recoveredCoveredLSN = target
+	}
+	return nil
+}
+
+func (a *runShardAdapter) resetRunCheckpointCache() {
+	a.ckptMu.Lock()
+	a.hasPersistedCkpt = false
+	a.lastPersistedCkptLSN = 0
+	a.recoveredCoveredLSN = 0
+	a.ckptMu.Unlock()
+}
+
+func (a *runShardAdapter) removeRunCheckpoint() error {
+	a.ckptMu.Lock()
+	defer a.ckptMu.Unlock()
+	a.hasPersistedCkpt = false
+	a.lastPersistedCkptLSN = 0
+	a.recoveredCoveredLSN = 0
+	return removeRunCheckpoint(a.eng.coldFS)
 }
 
 func (a *runShardAdapter) Recover(_ context.Context) (uint64, error) {
@@ -388,6 +447,26 @@ func (a *runShardAdapter) Recover(_ context.Context) (uint64, error) {
 	default:
 		return 0, fmt.Errorf("engine: read %s: %w", runCutFileName, err)
 	}
+
+	var (
+		hasCkpt bool
+		ckpt    runCheckpoint
+	)
+	if e.coldFS != nil {
+		var err error
+		ckpt, err = readRunCheckpoint(e.coldFS)
+		switch {
+		case err == nil:
+			if ckpt.ShardID != e.shardID {
+				return 0, fmt.Errorf("engine: %s is for shard %d, not shard %d: %w",
+					runCkptFileName, ckpt.ShardID, e.shardID, cold.ErrCorruptData)
+			}
+			hasCkpt = true
+		case errors.Is(err, errRunCkptMissing):
+		default:
+			return 0, fmt.Errorf("engine: read %s: %w", runCkptFileName, err)
+		}
+	}
 	if e.cold != nil {
 		var err error
 		coldFlushedLSN, hasColdTombs, _, err = e.recoverFromColdFiltered(a.hasWALInit, a.walDurInit, a.walMinInit)
@@ -405,7 +484,7 @@ func (a *runShardAdapter) Recover(_ context.Context) (uint64, error) {
 	if e.cold != nil {
 		coldBlocks = e.cold.Stats().AllocatedColdBlocks
 	}
-	if a.hasWALInit && a.walDurInit == 0 && (flsn > 0 || coldBlocks > 0 || hasColdTombs) {
+	if a.hasWALInit && a.walDurInit == 0 && (flsn > 0 || coldBlocks > 0 || hasColdTombs || (hasCkpt && ckpt.CoveredLSN > 0)) {
 		e.log().Error("statestore: local data ahead of the WAL is deleted", "cause", "wal_lost_or_damaged", "fork", false,
 			"shard_id", e.shardID, "snapshot_lsn", flsn, "wal_durable_lsn", uint64(0), "cold_blocks", coldBlocks)
 	}
@@ -424,7 +503,17 @@ func (a *runShardAdapter) Recover(_ context.Context) (uint64, error) {
 		e.catchupColdMaxFlushedLSN = maxFlushed
 	}
 
+	if hasCkpt {
+		a.ckptMu.Lock()
+		a.hasPersistedCkpt = true
+		a.lastPersistedCkptLSN = ckpt.CoveredLSN
+		a.recoveredCoveredLSN = ckpt.CoveredLSN
+		a.ckptMu.Unlock()
+		return ckpt.CoveredLSN, nil
+	}
+
 	if !a.hasWALInit {
+		a.resetRunCheckpointCache()
 		return 0, nil
 	}
 	var covered uint64
@@ -434,6 +523,11 @@ func (a *runShardAdapter) Recover(_ context.Context) (uint64, error) {
 	if a.walResetInit > covered {
 		covered = a.walResetInit
 	}
+	a.ckptMu.Lock()
+	a.hasPersistedCkpt = false
+	a.lastPersistedCkptLSN = 0
+	a.recoveredCoveredLSN = covered
+	a.ckptMu.Unlock()
 	return covered, nil
 }
 
@@ -509,6 +603,7 @@ func (a *runShardAdapter) WipeLocal() error {
 	e.releaseAllSnapshotPins()
 	e.coldMaxFlushedLSN.Store(0)
 	e.coldFlushIntentLSN.Store(0)
+	a.resetRunCheckpointCache()
 	if e.inWALRecovery.Load() {
 		if err := e.resetInMemoryStateAllLocked(); err != nil {
 			e.lifecycleMu.UnlockAll()
@@ -519,6 +614,9 @@ func (a *runShardAdapter) WipeLocal() error {
 
 	sim.BuggifyYield("record.install.during_wipe")
 	if err := e.removeRunSnapshotCut(); err != nil {
+		return err
+	}
+	if err := a.removeRunCheckpoint(); err != nil {
 		return err
 	}
 	if e.cold != nil {
@@ -537,10 +635,16 @@ func (a *runShardAdapter) AbortSnapshotInstall() error {
 	e.releaseAllSnapshotPins()
 	e.coldMaxFlushedLSN.Store(0)
 	e.coldFlushIntentLSN.Store(0)
+	a.resetRunCheckpointCache()
 	e.lifecycleMu.UnlockAll()
 
 	if err := e.removeRunSnapshotCut(); err != nil {
 		e.log().Error("statestore: failed to remove run cut during aborted snapshot install",
+			"shard_id", e.shardID, "err", err)
+		return err
+	}
+	if err := a.removeRunCheckpoint(); err != nil {
+		e.log().Error("statestore: failed to remove run checkpoint during aborted snapshot install",
 			"shard_id", e.shardID, "err", err)
 		return err
 	}
@@ -620,6 +724,11 @@ func (a *runShardAdapter) VerifyCut(_ context.Context, manifest shard.SnapshotCu
 		e.coldMaxFlushedLSN.Store(0)
 		return 0, err
 	}
+	if err := a.persistRunCheckpoint(manifest.SnapLSN, true); err != nil {
+		_ = e.resetInMemoryStateAllLocked()
+		e.coldMaxFlushedLSN.Store(0)
+		return 0, err
+	}
 
 	// Preserve recent delete entries for runs that are not live in the newly
 	// installed snapshot so a newly promoted primary can re-emit global
@@ -666,6 +775,7 @@ func (a *runShardAdapter) OnInstallRollback() {
 		return
 	}
 	a.pendingSnapLSN.Store(0)
+	a.resetRunCheckpointCache()
 	e := a.eng
 	e.lifecycleMu.LockAll()
 	if !e.closed.Load() {
