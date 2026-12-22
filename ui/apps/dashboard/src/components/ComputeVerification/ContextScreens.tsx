@@ -1,4 +1,3 @@
-import { Alert } from '@inngest/components/Alert';
 import { Button } from '@inngest/components/Button';
 import OrgAvatar from '../Layout/OrgAvatar';
 import { completionCopy } from './copy';
@@ -54,12 +53,12 @@ export function IntroductionScreen({
           </li>
         ))}
       </ol>
-      <Alert severity="info" className="text-sm">
-        <strong className="block font-medium">
+      <p className="text-basis text-sm">
+        <strong className="mb-1 block font-medium">
           This is a verification check only.
         </strong>
         You won’t be charged for verification or while on the Free plan.
-      </Alert>
+      </p>
       <ActionButton label="Start verification" onClick={onStart} />
       <NonUSNote onRequestAccess={onRequestAccess} />
     </Panel>
