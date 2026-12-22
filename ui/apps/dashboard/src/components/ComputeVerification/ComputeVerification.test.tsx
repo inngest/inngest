@@ -417,6 +417,17 @@ describe('card, email, and completion', () => {
       expect(actions.onReturn).not.toHaveBeenCalled();
     }
   });
+  it('returns to the introduction when resetting the full happy path', async () => {
+    render(<VerificationDemo />);
+    await screen.findByRole('button', { name: 'Start verification' });
+    start();
+    expect(screen.getByLabelText('Mobile number')).toBeTruthy();
+    fireEvent.click(screen.getByText('Development demo · scenarios'));
+    fireEvent.click(screen.getByRole('button', { name: 'Reset scenario' }));
+    await screen.findByRole('heading', { name: 'Verify your account' });
+    start();
+    expect(screen.getByLabelText('Mobile number')).toBeTruthy();
+  });
   it('runs the entire mock flow, clears code on change-number, and ends at completion', async () => {
     vi.useFakeTimers();
     render(<VerificationDemo />);

@@ -9,7 +9,7 @@ import {
   MismatchScreen,
 } from './ContextScreens';
 import { CodeScreen, PhoneScreen } from './PhoneScreens';
-import { getVerificationScreen } from './state';
+import { getVerificationScreen, verificationStartKey } from './state';
 import type { VerificationProps } from './types';
 import './verification.css';
 
@@ -49,8 +49,7 @@ export function ComputeVerification(props: VerificationProps) {
 function VerificationContent(props: VerificationProps) {
   const { state, actions } = props;
   const next = getVerificationScreen(state);
-  const { accountID, profileID } = state.selectedAccount;
-  const startKey = `computeVerification.started:${accountID}:${profileID}`;
+  const startKey = verificationStartKey(state.selectedAccount);
   const [started, setStarted] = useState(() => {
     try {
       return localStorage.getItem(startKey) === '1';
