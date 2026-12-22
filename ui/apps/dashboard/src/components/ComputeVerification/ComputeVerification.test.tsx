@@ -145,6 +145,10 @@ describe('phone and code interactions', () => {
     const { unmount } = setup();
     expect(screen.getByRole('heading').textContent).toBe('Verify your account');
     expect(screen.getByText(/US-issued credit/)).toBeTruthy();
+    expect(screen.getByText('Verification is free.')).toBeTruthy();
+    expect(
+      screen.getByText(/You won’t be charged on the Free plan/),
+    ).toBeTruthy();
     expect(screen.queryByLabelText('Mobile number')).toBeNull();
     start();
     expect(screen.getByRole('link', { name: 'Request access' })).toBeTruthy();
@@ -332,15 +336,25 @@ describe('phone and code interactions', () => {
 
 describe('card, email, and completion', () => {
   it.each([
+    [true, /On a paid plan, this card becomes your default payment method/],
+    [false, /This card will become your default payment method/],
     [
-      true,
-      'Your card won’t be charged on the free plan. On a paid plan, it becomes your default payment method. You can change it in Billing.',
+      undefined,
+      /On a paid plan, this card becomes your default payment method/,
     ],
-    [false, /This card will become your default/],
-    [undefined, /On a paid plan/],
   ] as const)('shows card terms for isFreePlan=%s', (isFreePlan, copy) => {
     setup({ ...scenarioState('saved'), isFreePlan });
-    expect(screen.getByText(copy)).toBeTruthy();
+    expect(screen.getByText(copy).textContent).toContain(
+      'You can change it in Billing.',
+    );
+    expect(screen.getByText('Verification only')).toBeTruthy();
+    expect(
+      screen.getByText(
+        isFreePlan === true
+          ? 'You won’t be charged on the Free plan.'
+          : 'You won’t be charged for verification.',
+      ),
+    ).toBeTruthy();
     expect(screen.getByText('$0.00')).toBeTruthy();
   });
   it('shows general card failures without marking individual fields invalid', () => {

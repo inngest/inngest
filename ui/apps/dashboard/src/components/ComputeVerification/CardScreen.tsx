@@ -23,8 +23,19 @@ export function CardScreen({
     <Panel>
       <VerificationSteps phone={state.phone} card={state.card} />
       <Heading step={2} title="Verify a card">
-        Use a US-issued credit or debit card for verification.
+        Use a US-issued credit or debit card. Stripe handles verification.
       </Heading>
+      <div className="border-subtle bg-canvasSubtle flex items-center justify-between gap-3 rounded-md border p-4">
+        <div className="text-basis text-sm">
+          <p className="font-medium">Verification only</p>
+          <p className="mt-1">
+            {state.isFreePlan === true
+              ? 'You won’t be charged on the Free plan.'
+              : 'You won’t be charged for verification.'}
+          </p>
+        </div>
+        <p className="text-basis text-xl font-medium">$0.00</p>
+      </div>
       <form
         className="flex flex-col gap-5"
         aria-busy={action.pending}
@@ -48,21 +59,10 @@ export function CardScreen({
           </div>
         )}
         <ErrorMessage id="card-error">{error}</ErrorMessage>
-        <div className="border-subtle bg-canvasSubtle flex items-center justify-between gap-3 rounded-md border p-3">
-          <div>
-            <p className="text-basis text-sm">You won’t be charged</p>
-            <p className="text-muted mt-0.5 text-xs">
-              Card verification via Stripe
-            </p>
-          </div>
-          <p className="text-basis text-xl">$0.00</p>
-        </div>
         <p className="text-muted text-xs leading-4">
-          {state.isFreePlan === true
-            ? 'Your card won’t be charged on the free plan. On a paid plan, it becomes your default payment method. You can change it in Billing.'
-            : state.isFreePlan === false
+          {state.isFreePlan === false
             ? 'This card will become your default payment method. You can change it in Billing.'
-            : 'On a paid plan, this becomes your default payment method. You can change it in Billing.'}
+            : 'On a paid plan, this card becomes your default payment method. You can change it in Billing.'}
         </p>
         <ActionButton
           type="submit"

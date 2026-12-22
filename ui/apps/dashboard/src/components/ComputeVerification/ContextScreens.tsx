@@ -37,10 +37,7 @@ export function IntroductionScreen({
             'Verify your phone',
             'You’ll need a US mobile number that can receive text messages.',
           ],
-          [
-            'Verify your card',
-            'You’ll need a US-issued credit or debit card. You won’t be charged for verification.',
-          ],
+          ['Verify your card', 'You’ll need a US-issued credit or debit card.'],
         ].map(([title, detail], index) => (
           <li key={title} className="flex items-start gap-3">
             <span
@@ -56,6 +53,10 @@ export function IntroductionScreen({
           </li>
         ))}
       </ol>
+      <p className="text-basis text-sm">
+        <strong className="font-medium">Verification is free.</strong> You won’t
+        be charged on the Free plan.
+      </p>
       <ActionButton label="Start verification" onClick={onStart} />
       <NonUSNote onRequestAccess={onRequestAccess} />
     </Panel>
@@ -229,8 +230,8 @@ export function BlockedScreen({
   const handler = ['unavailable', 'rate-limited', 'finalizing'].includes(screen)
     ? actions.onRetry
     : screen === 'admin-required'
-      ? actions.onReturn
-      : actions.onContactSupport;
+    ? actions.onReturn
+    : actions.onContactSupport;
   return (
     <Panel>
       <VerificationIcon kind={copy.icon} large />
