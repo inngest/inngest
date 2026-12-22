@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,7 +36,6 @@ import (
 	"github.com/inngest/inngest/pkg/update"
 	"github.com/inngest/inngest/pkg/util"
 	"github.com/mattn/go-isatty"
-	"github.com/redis/rueidis"
 	"go.opentelemetry.io/otel/propagation"
 	"go.uber.org/fx"
 )
@@ -51,7 +49,6 @@ type devserverParams struct {
 	CQRS       cqrs.Manager
 	Publisher  pubsub.Publisher
 	Limits     *limitOverrides
-	Clients    *redisClients
 	History    history.Driver
 	DualWrite  *dualWrite
 	State      state.Manager
@@ -82,7 +79,6 @@ func newDevserver(p devserverParams) *devserver {
 		SemaphoreManager:        p.Semaphores,
 		publisher:               p.Publisher,
 		CronSyncer:              p.Croner,
-		redisClient:             p.Clients.unsharded,
 		historyWriter:           p.History,
 		handlerLock:             &sync.Mutex{},
 		log:                     p.Log,
@@ -116,7 +112,6 @@ type devserver struct {
 	SemaphoreManager constraintapi.SemaphoreManager
 	publisher        pubsub.Publisher
 	CronSyncer       cron.CronSyncer
-	redisClient      rueidis.Client
 
 	historyWriter history.Driver
 
@@ -131,15 +126,7 @@ type devserver struct {
 	log logger.Logger
 }
 
-type SingleNodeServiceOpts struct {
-	// PersistenceInterval is the interval at which the dev server will
-	// snapshot the Redis queue to disk if it is using an in-memory Redis
-	// instance.
-	PersistenceInterval *time.Duration
-
-	// Used to lock the snapshotting process.
-	snapshotLock *sync.Mutex
-}
+type SingleNodeServiceOpts struct{}
 
 func (d *devserver) Name() string {
 	if d.IsSingleNodeService() {
@@ -181,18 +168,10 @@ func (d *devserver) HasEventKeys() bool {
 // Run syncs apps, and prints the server URLs to a terminal, until ctx is
 // done.
 func (d *devserver) Run(ctx context.Context) error {
-	// Import Redis if we can and have persistence enabled
-	if d.HasRedisSnapshotsEnabled() {
-		_, _ = d.importRedisSnapshot(ctx)
-	}
-
 	// Autodiscover the URLs that are hosting Inngest SDKs on the local machine.
 	if d.Opts.Autodiscover {
 		go d.runDiscovery(ctx)
 	}
-
-	// Start persisting Redis data if we have an interval present.
-	go d.startPersistenceRoutine(ctx)
 
 	// Start polling the SDKs as the APIs are going live.
 	go d.pollSDKs(ctx)
@@ -250,41 +229,6 @@ func (d *devserver) Run(ctx context.Context) error {
 	<-ctx.Done()
 
 	return nil
-}
-
-// Stop exports a Redis snapshot when snapshots are enabled.  call it after
-// Run returns.
-func (d *devserver) Stop(ctx context.Context) error {
-	if d.HasRedisSnapshotsEnabled() {
-		return d.exportRedisSnapshot(ctx)
-	}
-
-	return nil
-}
-
-// HasRedisSnapshotsEnabled returns true if Redis is persisted via snapshots to the database.
-// External redis-servers do not require snapshots.
-func (d *devserver) HasRedisSnapshotsEnabled() bool {
-	return d.singleNodeServiceOpts != nil && d.singleNodeServiceOpts.PersistenceInterval != nil
-}
-
-func (d *devserver) startPersistenceRoutine(ctx context.Context) {
-	if !d.HasRedisSnapshotsEnabled() {
-		return
-	}
-
-	ticker := time.NewTicker(*d.singleNodeServiceOpts.PersistenceInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			if err := d.exportRedisSnapshot(ctx); err != nil {
-				d.log.Error("error exporting Redis snapshot", "error", err)
-			}
-		case <-ctx.Done():
-			return
-		}
-	}
 }
 
 // runDiscovery attempts to run autodiscovery while the dev server is running.
@@ -467,253 +411,6 @@ func (d *devserver) HandleEvent(ctx context.Context, e *event.Event, seed *event
 	)
 
 	return trackedEvent.GetInternalID().String(), err
-}
-
-func (d *devserver) exportRedisSnapshot(ctx context.Context) (err error) {
-	d.singleNodeServiceOpts.snapshotLock.Lock()
-	defer d.singleNodeServiceOpts.snapshotLock.Unlock()
-
-	var (
-		snapshotID cqrs.SnapshotID
-		snapshot   = make(map[string]cqrs.SnapshotValue)
-		l          = d.log.With("caller", d.Name())
-	)
-
-	d.log.Info("exporting Redis snapshot")
-	defer func() {
-		if err != nil {
-			l.Error("error exporting Redis snapshot", "error", err)
-		}
-
-		jsonData, _ := json.Marshal(snapshot)
-		humanSize := fmt.Sprintf("%.2fKB", float64(len(jsonData))/1024)
-		d.log.Info("exported Redis snapshot", "size", humanSize, "snapshot_id", snapshotID.String())
-	}()
-
-	// Get a dedicated client for this operation, which should block all other
-	// operations if we only have a pool size of 1.
-	rc, _ := d.redisClient.Dedicate()
-	defer func() {
-		// We'd usually call `done()` to release the client to the pool, but
-		// let's just close the entire connection here to ensure nothing else
-		// can write.
-		rc.Close()
-	}()
-
-	// Give an arbitrary amount of time to allow for any writes to finish
-	<-time.After(150 * time.Millisecond)
-
-	cmd := rc.B().Keys().Pattern("*").Build()
-	keys, err := rc.Do(ctx, cmd).AsStrSlice()
-	if err != nil {
-		err = fmt.Errorf("error getting keys: %w", err)
-		return err
-	}
-
-	for _, key := range keys {
-		typeCmd := rc.B().Type().Key(key).Build()
-		var typ string
-		typ, err = rc.Do(ctx, typeCmd).ToString()
-		if err != nil {
-			err = fmt.Errorf("error getting type for key %s: %w", key, err)
-			return err
-		}
-
-		switch typ {
-		case "string":
-			getCmd := rc.B().Get().Key(key).Build()
-			var val string
-			val, err = rc.Do(ctx, getCmd).ToString()
-			if err != nil {
-				err = fmt.Errorf("error getting value for string key %s: %w", key, err)
-				return err
-			}
-			snapshot[key] = cqrs.SnapshotValue{
-				Type:  typ,
-				Value: val,
-			}
-		case "list":
-			lrangeCmd := rc.B().Lrange().Key(key).Start(0).Stop(-1).Build()
-			var vals []string
-			vals, err = rc.Do(ctx, lrangeCmd).AsStrSlice()
-			if err != nil {
-				err = fmt.Errorf("error getting values for list key %s: %w", key, err)
-				return err
-			}
-			snapshot[key] = cqrs.SnapshotValue{
-				Type:  typ,
-				Value: vals,
-			}
-		case "set":
-			smembersCmd := rc.B().Smembers().Key(key).Build()
-			var vals []string
-			vals, err = rc.Do(ctx, smembersCmd).AsStrSlice()
-			if err != nil {
-				err = fmt.Errorf("error getting values for set key %s: %w", key, err)
-				return err
-			}
-			snapshot[key] = cqrs.SnapshotValue{
-				Type:  typ,
-				Value: vals,
-			}
-		case "zset":
-			zrangeCmd := rc.B().Zrange().Key(key).Min("-inf").Max("+inf").Byscore().Withscores().Build()
-			var vals []string
-			vals, err = rc.Do(ctx, zrangeCmd).AsStrSlice()
-			if err != nil {
-				err = fmt.Errorf("error getting values for zset key %s: %w", key, err)
-				return err
-			}
-			snapshot[key] = cqrs.SnapshotValue{
-				Type:  typ,
-				Value: vals,
-			}
-		case "hash":
-			hgetallCmd := rc.B().Hgetall().Key(key).Build()
-			var rawVals map[string]rueidis.RedisMessage
-			rawVals, err = rc.Do(ctx, hgetallCmd).AsMap()
-			if err != nil {
-				err = fmt.Errorf("error getting values for hash key %s: %w", key, err)
-				return err
-			}
-			vals := make(map[string]string, len(rawVals))
-			for k, v := range rawVals {
-				strVal, _ := v.ToString()
-				vals[k] = strVal
-			}
-			snapshot[key] = cqrs.SnapshotValue{
-				Type:  typ,
-				Value: vals,
-			}
-		case "none":
-			// the key was deleted between fetching keys and fetching its
-			// type. For now we continue and ignore it; we should make sure
-			// the client is read-only before we try to dump.
-		default:
-			err = fmt.Errorf("unsupported type: %s", typ)
-			return err
-		}
-	}
-
-	snapshotID, err = d.Data.InsertQueueSnapshot(ctx, cqrs.InsertQueueSnapshotParams{
-		Snapshot: snapshot,
-	})
-	if err != nil {
-		err = fmt.Errorf("error inserting queue snapshot: %w", err)
-		return err
-	}
-
-	return err
-}
-
-func (d *devserver) importRedisSnapshot(ctx context.Context) (imported bool, err error) {
-	d.singleNodeServiceOpts.snapshotLock.Lock()
-	defer d.singleNodeServiceOpts.snapshotLock.Unlock()
-
-	l := d.log.With("caller", d.Name())
-	l.Info("importing Redis snapshot")
-
-	snapshot, err := d.Data.GetLatestQueueSnapshot(ctx)
-	defer func() {
-		if err != nil {
-			l.Error("error importing Redis snapshot", "error", err)
-		} else if imported {
-			jsonData, _ := json.Marshal(snapshot)
-			humanSize := fmt.Sprintf("%.2fKB", float64(len(jsonData))/1024)
-			l.Info("imported Redis snapshot", "size", humanSize)
-		} else {
-			l.Info("no snapshot to import")
-		}
-	}()
-	if err != nil {
-		err = fmt.Errorf("error getting latest queue snapshot: %w", err)
-		return imported, err
-	}
-	if snapshot == nil {
-		return imported, err
-	}
-
-	rc, done := d.redisClient.Dedicate()
-	defer done()
-
-	for key, data := range *snapshot {
-		switch data.Type {
-		case "string":
-			strVal := data.Value.(string)
-			setCmd := rc.B().Set().Key(key).Value(strVal).Build()
-			err = rc.Do(ctx, setCmd).Error()
-			if err != nil {
-				err = fmt.Errorf("error setting string key %s: %w", key, err)
-				return imported, err
-			}
-
-		case "list":
-			vals := data.Value.([]interface{})
-			strValues := make([]string, len(vals))
-			for i, v := range vals {
-				strVal, _ := v.(string)
-				strValues[i] = strVal
-			}
-			rpushCmd := rc.B().Rpush().Key(key).Element(strValues...).Build()
-			err = rc.Do(ctx, rpushCmd).Error()
-			if err != nil {
-				err = fmt.Errorf("error pushing to list key %s: %w", key, err)
-				return imported, err
-			}
-
-		case "set":
-			vals := data.Value.([]interface{})
-			strValues := []string{}
-			for _, v := range vals {
-				if strVal, ok := v.(string); ok {
-					strValues = append(strValues, strVal)
-				} else {
-					l.Warn("skipping non-string value in set for key", "key", key, "value", v)
-				}
-			}
-			saddCmd := rc.B().Sadd().Key(key).Member(strValues...).Build()
-			err = rc.Do(ctx, saddCmd).Error()
-			if err != nil {
-				err = fmt.Errorf("error adding to set key %s: %w", key, err)
-				return imported, err
-			}
-
-		case "zset":
-			vals := data.Value.([]interface{})
-			zaddCmd := rc.B().Zadd().Key(key).ScoreMember()
-			for i := 0; i < len(vals); i += 2 {
-				member := vals[i].(string)
-				score, _ := strconv.ParseFloat(vals[i+1].(string), 64)
-				zaddCmd = zaddCmd.ScoreMember(score, member)
-			}
-			err = rc.Do(ctx, zaddCmd.Build()).Error()
-			if err != nil {
-				err = fmt.Errorf("error adding to zset key %s: %w", key, err)
-				return imported, err
-			}
-
-		case "hash":
-			values := data.Value.(map[string]interface{})
-			hmsetCmd := rc.B().Hmset().Key(key).FieldValue()
-			for k, v := range values {
-				strVal, _ := v.(string)
-				hmsetCmd = hmsetCmd.FieldValue(k, strVal)
-			}
-			err = rc.Do(ctx, hmsetCmd.Build()).Error()
-			if err != nil {
-				err = fmt.Errorf("error setting hash key %s: %w", key, err)
-				return imported, err
-			}
-
-		default:
-			err = fmt.Errorf("unsupported key type: %s", data.Type)
-			return imported, err
-		}
-	}
-
-	imported = true
-
-	return imported, err
 }
 
 func (d *devserver) AuthenticateRequest(_ context.Context, _, _ string) (*auth.Response, error) {

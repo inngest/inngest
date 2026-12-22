@@ -8,6 +8,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/inngest/inngest/pkg/consts"
+	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/execution/pauses"
 	"github.com/inngest/inngest/pkg/execution/realtime"
 	"github.com/inngest/inngest/pkg/execution/state"
@@ -34,11 +35,17 @@ type redisClients struct {
 	// inMemory are the in-memory Redis servers.  it is empty with
 	// StartOpts.RedisURI.
 	inMemory []*inMemoryRedis
+
+	// persistent are the servers in inMemory that hold state, by the name of
+	// their client.  realtime only relays messages, so it is left out.
+	persistent map[string]*inMemoryRedis
 }
 
 // newRedisClients connects to StartOpts.RedisURI, or starts in-memory Redis
-// servers.  the clients and servers close when the app stops.
-func newRedisClients(opts StartOpts, log logger.Logger, lifecycle fx.Lifecycle) (*redisClients, error) {
+// servers.  with StartOpts.RedisSnapshotInterval, the in-memory servers start
+// with the keys they had when the last server stopped.  the clients and servers
+// close when the app stops.
+func newRedisClients(ctx context.Context, opts StartOpts, log logger.Logger, store cqrs.Manager, lifecycle fx.Lifecycle) (*redisClients, error) {
 	var (
 		clients *redisClients
 		err     error
@@ -52,6 +59,21 @@ func newRedisClients(opts StartOpts, log logger.Logger, lifecycle fx.Lifecycle) 
 		return nil, err
 	}
 	lifecycle.Append(fx.StopHook(clients.close))
+
+	if opts.RedisURI == "" && opts.RedisSnapshotInterval > 0 {
+		snapshots := newRedisSnapshots(store, opts.RedisSnapshotInterval, clients.persistent, log)
+		// restore before returning the clients, so nothing reads or writes Redis
+		// first.
+		if err := snapshots.restore(ctx); err != nil {
+			log.Error("error restoring Redis snapshot, starting without it", "error", err)
+		}
+		// stop hooks run in reverse:  after everything that uses the clients
+		// stops, and before the clients close.
+		lifecycle.Append(fx.StartStopHook(
+			func() { snapshots.start(ctx) },
+			snapshots.close,
+		))
+	}
 	return clients, nil
 }
 
@@ -85,11 +107,13 @@ func externalRedisClients(uri string, log logger.Logger) (*redisClients, error) 
 }
 
 func inMemoryRedisClients() (*redisClients, error) {
-	c := &redisClients{}
-	for _, client := range []*rueidis.Client{
-		&c.sharded,
-		&c.unsharded,
-		&c.connect,
+	c := &redisClients{
+		persistent: map[string]*inMemoryRedis{},
+	}
+	for name, client := range map[string]*rueidis.Client{
+		"sharded":   &c.sharded,
+		"unsharded": &c.unsharded,
+		"connect":   &c.connect,
 	} {
 		server, err := c.startInMemory()
 		if err != nil {
@@ -100,6 +124,7 @@ func inMemoryRedisClients() (*redisClients, error) {
 			c.close()
 			return nil, err
 		}
+		c.persistent[name] = server
 	}
 
 	realtime, err := c.startInMemory()

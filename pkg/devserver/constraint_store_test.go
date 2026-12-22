@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/inngest/inngest/pkg/constraintapi"
 	"github.com/inngest/inngest/pkg/constraintapi/cluster"
+	"github.com/inngest/inngest/pkg/cqrs"
 	"github.com/inngest/inngest/pkg/enums"
 	"github.com/inngest/inngest/pkg/logger"
 	"github.com/oklog/ulid/v2"
@@ -114,6 +115,8 @@ func TestNewConstraintAPIDefaultRedis(t *testing.T) {
 		fx.Provide(
 			func() context.Context { return t.Context() },
 			func() logger.Logger { return logger.VoidLogger() },
+			// the store of Redis snapshots, which StartOpts leaves off.
+			func() cqrs.Manager { return nil },
 			newRedisClients,
 			newConstraintAPI,
 		),

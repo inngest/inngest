@@ -10,6 +10,7 @@ import (
 	"github.com/inngest/inngest/cmd/internal/server"
 	"github.com/inngest/inngest/pkg/authn"
 	"github.com/inngest/inngest/pkg/config"
+	"github.com/inngest/inngest/pkg/consts"
 	"github.com/inngest/inngest/pkg/devserver"
 	"github.com/inngest/inngest/pkg/headers"
 	"github.com/urfave/cli/v3"
@@ -70,6 +71,7 @@ func action(ctx context.Context, cmd *cli.Command) error {
 		PostgresURI:             localconfig.GetValue(cmd, "postgres-uri", ""),
 		QueueWorkers:            localconfig.GetIntValue(cmd, "queue-workers", devserver.DefaultQueueWorkers),
 		RedisURI:                localconfig.GetValue(cmd, "redis-uri", ""),
+		RedisSnapshotInterval:   consts.StartDefaultPersistenceInterval,
 		RequireKeys:             true,
 		RetryInterval:           localconfig.GetIntValue(cmd, "retry-interval", 0),
 		SigningKey:              &signingKey,
