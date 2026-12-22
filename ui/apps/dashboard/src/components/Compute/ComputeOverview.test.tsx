@@ -88,7 +88,16 @@ it('shows setup instructions without a Deploy app button in the empty state', ()
       envSlug="production"
     />,
   );
-  for (const name of ['Free to start', 'Secure', 'Fast', 'Simple']) {
+  expect(
+    screen.getByRole('heading', { name: 'Monthly free compute allowance' }),
+  ).toBeTruthy();
+  expect(screen.getByText('100 vCPU-hours')).toBeTruthy();
+  expect(screen.queryByText(/remaining this month|% left/)).toBeNull();
+  for (const name of [
+    'Private by default',
+    'Automatic setup',
+    'Starts in under 1s',
+  ]) {
     expect(screen.getByText(name)).toBeTruthy();
   }
   expect(screen.getByRole('heading', { name: 'Get started' })).toBeTruthy();
@@ -171,7 +180,7 @@ it('shows only hosted apps and keeps deployment available', () => {
   );
   expect(within(screen.getByRole('table')).getByText('Success')).toBeTruthy();
   expect(screen.queryByText('External')).toBeNull();
-  expect(screen.queryByText('Free to start')).toBeNull();
+  expect(screen.queryByText('Monthly free compute allowance')).toBeNull();
   const target = screen
     .getByText('Start manually')
     .closest('[tabindex]') as HTMLElement;

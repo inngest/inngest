@@ -10,7 +10,6 @@ import { Link } from '@inngest/components/Link';
 import { Header } from '@inngest/components/Header/Header';
 import {
   RiAddLine,
-  RiCpuLine,
   RiFlashlightLine,
   RiLockLine,
   RiTerminalBoxLine,
@@ -27,30 +26,39 @@ const emptyContext = { view: 'empty' };
 
 const benefits = [
   {
-    icon: RiCpuLine,
-    title: 'Free to start',
-    description:
-      'Get 100 vCPU-hours per month on the Free plan. Card verification is free.',
-  },
-  {
     icon: RiLockLine,
-    title: 'Secure',
-    description:
-      'Your app has no public URL, so internet traffic can’t reach it directly.',
-  },
-  {
-    icon: RiFlashlightLine,
-    title: 'Fast',
-    description:
-      'New instances can launch in under a second when your functions need them.',
+    title: 'Private by default',
+    description: 'Your functions run on a private network with no public URL.',
   },
   {
     icon: RiTerminalBoxLine,
-    title: 'Simple',
+    title: 'Automatic setup',
     description:
       'Deploy with one command. No signing keys or endpoints to configure.',
   },
+  {
+    icon: RiFlashlightLine,
+    title: 'Starts in under 1s',
+    description:
+      'When a function needs to run, a new instance can launch in under a second.',
+  },
 ];
+
+// An empty environment doesn't tell us how much the account has used.
+function MonthlyComputeAllowance() {
+  return (
+    <div className="border-subtle bg-canvasBase flex flex-col gap-3 rounded-[10px] border p-5 shadow-md">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-base">Monthly free compute allowance</h2>
+        <span className="text-sm font-medium">100 vCPU-hours</span>
+      </div>
+      <div aria-hidden="true" className="bg-primary-intense h-2 rounded-full" />
+      <p className="text-muted text-sm leading-[21px]">
+        Included every month on the Free plan. Card verification is free.
+      </p>
+    </div>
+  );
+}
 
 type OverviewProps = { envSlug: string; tracking: ComputeTracking };
 
@@ -151,7 +159,7 @@ function OverviewContent({
           ref={section}
           aria-labelledby="compute-heading"
           className={`text-basis mx-auto flex w-full flex-col gap-10 ${
-            hosted.length ? 'max-w-[1080px]' : 'max-w-[800px]'
+            hosted.length ? 'max-w-[1080px]' : 'max-w-[900px]'
           }`}
         >
           {hosted.length ? (
@@ -173,29 +181,33 @@ function OverviewContent({
             <>
               <div className="flex flex-col gap-2">
                 <h1 id="compute-heading" className="text-2xl">
-                  Inngest Compute
+                  Deploy your apps on Inngest
                 </h1>
                 <p className="text-subtle text-sm leading-relaxed">
                   Host your functions on Inngest without setting up a server or
                   a separate cloud account.
                 </p>
+              </div>
+              <div className="flex flex-col gap-8">
+                <MonthlyComputeAllowance />
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                  {benefits.map((benefit) => (
+                    <ValuePropItem key={benefit.title} {...benefit} />
+                  ))}
+                </div>
+              </div>
+              <hr className="border-subtle" />
+              <div className="flex flex-col gap-6">
+                <h2 className="text-lg">Get started</h2>
+                {instructions}
                 <Link
+                  className="self-start"
                   href="https://www.inngest.com/docs/durable-execution/deploying-functions/inngest-compute?ref=cloud-compute-overview"
                   target="_blank"
                   onClick={() => track('deployment_guide_clicked')}
                 >
                   Learn more about Inngest Compute
                 </Link>
-              </div>
-              <div className="grid grid-cols-1 gap-x-8 gap-y-6 sm:grid-cols-2">
-                {benefits.map((benefit) => (
-                  <ValuePropItem key={benefit.title} {...benefit} />
-                ))}
-              </div>
-              <hr className="border-subtle" />
-              <div className="flex flex-col gap-6">
-                <h2 className="text-lg">Get started</h2>
-                {instructions}
               </div>
             </>
           )}
