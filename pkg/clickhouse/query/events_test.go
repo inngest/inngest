@@ -493,3 +493,77 @@ func TestGetEventsByExpressionsOrderingAndCap(t *testing.T) {
 	_, err = m.GetEventsByExpressions(ctx, []string{fmt.Sprintf(`event.data.tag == %q`, tag)})
 	require.ErrorIs(t, err, ErrCELScanLimitExceeded)
 }
+
+func TestGetEventsSharedInternalIDPaginationAndOmitEventData(t *testing.T) {
+	accountID, envID := uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	sharedID := ulid.MustNew(ulid.Timestamp(now), rand.Reader)
+	olderID := ulid.MustNew(ulid.Timestamp(now.Add(-time.Second)), rand.Reader)
+
+	// Insert two distinct event_name rows sharing one seeded internal_id plus an
+	// older distinct event.
+	require.NoError(t, ins.InsertEvents(ctx, []tracingv3.Event{
+		{
+			AccountID: accountID, EnvID: envID, InternalID: sharedID,
+			ReceivedAt: now, Source: "test", EventID: "seed-1", EventName: "dup/alpha",
+			EventData: json.RawMessage(`{"which":"alpha"}`), EventTS: now,
+		},
+		{
+			AccountID: accountID, EnvID: envID, InternalID: sharedID,
+			ReceivedAt: now.Add(time.Millisecond), Source: "test", EventID: "seed-1", EventName: "dup/beta",
+			EventData: json.RawMessage(`{"which":"beta"}`), EventTS: now,
+		},
+		{
+			AccountID: accountID, EnvID: envID, InternalID: olderID,
+			ReceivedAt: now.Add(-time.Second), Source: "test", EventID: "older-1", EventName: "dup/older",
+			EventData: json.RawMessage(`{"which":"older"}`), EventTS: now.Add(-time.Second),
+		},
+	}))
+
+	baseOpts := cqrs.WorkspaceEventsOpts{
+		Oldest:                now.Add(-time.Minute),
+		Newest:                now.Add(time.Minute),
+		IncludeInternalEvents: true,
+		Limit:                 1,
+	}
+
+	// Count and cursor pagination must agree and never drop rows across page boundaries.
+	total, err := m.GetEventsCount(ctx, accountID, envID, baseOpts)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, total)
+
+	page1, err := m.GetEvents(ctx, accountID, envID, &baseOpts)
+	require.NoError(t, err)
+	require.Len(t, page1, 1)
+	require.Equal(t, sharedID, page1[0].ID)
+	require.Equal(t, "dup/beta", page1[0].EventName)
+
+	page2Opts := baseOpts
+	page2Opts.Cursor = &page1[0].ID
+	page2, err := m.GetEvents(ctx, accountID, envID, &page2Opts)
+	require.NoError(t, err)
+	require.Len(t, page2, 1)
+	require.Equal(t, olderID, page2[0].ID)
+
+	// OmitEventData omits payload on both non-CEL and CEL paths.
+	omitOpts := baseOpts
+	omitOpts.Limit = 10
+	omitOpts.OmitEventData = true
+	omitted, err := m.GetEvents(ctx, accountID, envID, &omitOpts)
+	require.NoError(t, err)
+	require.Len(t, omitted, 2)
+	for _, e := range omitted {
+		require.Nil(t, e.EventData)
+	}
+
+	omitCELOpts := omitOpts
+	omitCELOpts.CEL = `event.data.which == "beta"`
+	omittedCEL, err := m.GetEvents(ctx, accountID, envID, &omitCELOpts)
+	require.NoError(t, err)
+	require.Len(t, omittedCEL, 1)
+	require.Equal(t, sharedID, omittedCEL[0].ID)
+	require.Nil(t, omittedCEL[0].EventData)
+}

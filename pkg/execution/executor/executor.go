@@ -3635,20 +3635,6 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 			"consumed", consumeResult,
 		)
 
-		status := enums.StepStatusCompleted
-		if r.IsTimeout {
-			status = enums.StepStatusTimedOut
-		}
-		now := e.now()
-		pauseSpan := tracing.SpanRefFromPause(&pause)
-		_ = e.tracerProvider.UpdateSpan(ctx, &tracing.UpdateSpanOptions{
-			EndTime:    now,
-			Debug:      &tracing.SpanDebugData{Location: "executor.Resume"},
-			Status:     status,
-			TargetSpan: pauseSpan,
-			Attributes: tracing.ResumeAttrs(&pause, &r),
-		})
-
 		// If the pause was not consumed, another handler consumed it first.
 		// There is nothing left for us to discover, and enqueueing a
 		// discovery item here would plan the still-pending step against
@@ -3662,6 +3648,20 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 		if !consumeResult.DidConsume {
 			return nil
 		}
+
+		status := enums.StepStatusCompleted
+		if r.IsTimeout {
+			status = enums.StepStatusTimedOut
+		}
+		now := e.now()
+		pauseSpan := tracing.SpanRefFromPause(&pause)
+		_ = e.tracerProvider.UpdateSpan(ctx, &tracing.UpdateSpanOptions{
+			EndTime:    now,
+			Debug:      &tracing.SpanDebugData{Location: "executor.Resume"},
+			Status:     status,
+			TargetSpan: pauseSpan,
+			Attributes: tracing.ResumeAttrs(&pause, &r),
+		})
 
 		if shouldEnqueueDiscovery(consumeResult.HasPendingSteps, pause.ParallelMode) {
 			if err := e.maybeResetForceStepPlan(ctx, &md); err != nil {
@@ -3776,29 +3776,29 @@ func (e *executor) Resume(ctx context.Context, pause state.Pause, r execution.Re
 
 		// And dequeue the timeout job to remove unneeded work from the queue, etc.
 		if e.shards != nil {
-			// timeout jobs are enqueued to the workflow partition (see handleGeneratorWaitForEvent)
-			// this is _not_ a system partition and lives on the account shard, which we need to retrieve
-			shard, err := e.shards.Resolve(ctx, queue.Scope{
-				AccountID:  md.ID.Tenant.AccountID,
-				EnvID:      md.ID.Tenant.EnvID,
-				FunctionID: md.ID.FunctionID,
-			}, nil)
-			if err != nil {
-				return fmt.Errorf("could not find shard for pause timeout item for account %q: %w", md.ID.Tenant.AccountID, err)
-			}
-
+			// Resolve the account shard in the queue consumer, which may run in a
+			// proxy with newer routing information than this pause worker.
 			jobID := fmt.Sprintf("%s-%s", md.IdempotencyKey(), pause.DataKey)
-			err = e.queue.Dequeue(ctx, shard.Name(), queue.QueueItem{
+			item := queue.QueueItem{
 				ID:         queue.HashID(ctx, jobID),
 				FunctionID: md.ID.FunctionID,
 				Data: queue.Item{
 					Kind:       queue.KindPause,
 					Identifier: sv2.V1FromMetadata(md),
 				},
-			})
+			}
+			err = e.queue.Dequeue(ctx, "", item)
+			if errors.Is(err, queue.ErrQueueShardNotFound) {
+				// Older queue proxies require an explicit shard name during rollout.
+				shard, resolveErr := e.shards.Resolve(ctx, queue.ScopeFromQueueItem(item), nil)
+				if resolveErr != nil {
+					return fmt.Errorf("could not find shard for pause timeout item for account %q: %w", md.ID.Tenant.AccountID, resolveErr)
+				}
+				err = e.queue.Dequeue(ctx, shard.Name(), item)
+			}
 			if err != nil {
 				if errors.Is(err, queue.ErrQueueItemNotFound) {
-					logger.StdlibLogger(ctx).Warn("missing pause timeout item", "shard", shard.Name, "pause", pause)
+					logger.StdlibLogger(ctx).Warn("missing pause timeout item", "pause_id", pause.ID, "run_id", md.ID.RunID, "job_id", item.ID)
 				} else {
 					logger.StdlibLogger(ctx).Error("error dequeueing consumed pause job when resuming", "error", err)
 				}

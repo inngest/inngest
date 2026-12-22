@@ -119,30 +119,16 @@ func runDownload(ctx context.Context, cmd *cli.Command, stateDirFlag string, for
 
 	fmt.Fprintf(cmd.Root().Writer, "downloading clickhouse %s into %s\n", chdriver.PinnedVersion, cacheDir)
 
-	path := chdriver.BinaryPath(cacheDir)
-	if err := removeCachedBinaryIfForced(path, force); err != nil {
-		return err
+	var resolved string
+	if force {
+		resolved, err = chdriver.EnsureBinaryForce(ctx, cacheDir)
+	} else {
+		resolved, err = chdriver.EnsureBinary(ctx, cacheDir)
 	}
-
-	resolved, err := chdriver.EnsureBinary(ctx, cacheDir)
 	if err != nil {
 		return fmt.Errorf("downloading clickhouse binary: %w", err)
 	}
 
 	fmt.Fprintf(cmd.Root().Writer, "clickhouse %s ready at %s\n", chdriver.PinnedVersion, resolved)
-	return nil
-}
-
-// removeCachedBinaryIfForced deletes the binary already cached at path when
-// force is set, so EnsureBinary's cache-hit short-circuit can't paper over a
-// --force request with a stale file. A no-op (not an error) if nothing is
-// cached there yet.
-func removeCachedBinaryIfForced(path string, force bool) error {
-	if !force {
-		return nil
-	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("removing cached binary at %q: %w", path, err)
-	}
 	return nil
 }

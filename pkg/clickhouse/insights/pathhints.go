@@ -2,6 +2,7 @@ package insights
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -173,7 +174,7 @@ func (s *hintScope) lookupBareColumn(name string) ([]PathHint, bool) {
 		}
 	}
 	for _, tbl := range s.order {
-		if col, ok := tbl.column(lower); ok {
+		if col, ok := tbl.column(name); ok {
 			return col.pathHints, true
 		}
 	}
@@ -219,17 +220,26 @@ func (t *transpiler) deriveSelectTable(start, end int, scope *hintScope, trackOu
 			exceeded = true
 			return
 		}
-		lower := strings.ToLower(name)
-		if lower == "" {
-			lower = "__col_" + strconv.Itoa(len(derived.columnOrder))
+		colName := name
+		if colName == "" {
+			colName = "__col_" + strconv.Itoa(len(derived.columnOrder))
 		}
-		derived.columnOrder = append(derived.columnOrder, lower)
-		derived.columns[lower] = knownColumn{colType: ct, pathHints: ph, jsonDecode: dec}
+		kc := knownColumn{colType: ct, pathHints: ph, jsonDecode: dec}
+		derived.columnOrder = append(derived.columnOrder, colName)
+		derived.orderedColumns = append(derived.orderedColumns, kc)
+		// Preserve exact alias case so ClickHouse case-distinct aliases such as
+		// `payload` and `Payload` do not overwrite each other. Keep the first
+		// entry if the exact same alias repeats (positional consumers read
+		// orderedColumns directly).
+		if _, exists := derived.columns[colName]; !exists {
+			derived.columns[colName] = kc
+		}
 	}
 
-	// Fast-path lone bare `*` or `tbl.*` (with no column transformers) so
-	// outerWildcardTable is preserved for Execute's column-hint matching.
-	if trackOuterWildcard && len(items) == 1 {
+	// Fast-path lone bare `*` or `tbl.*` (with no column transformers and no
+	// ARRAY JOIN column overrides) so outerWildcardTable is preserved for
+	// Execute's column-hint matching.
+	if trackOuterWildcard && len(items) == 1 && len(scope.arrayJoinCols) == 0 && len(scope.arrayJoinDecoders) == 0 {
 		s, e := items[0][0], items[0][1]
 		if e-s == 1 && t.tokens[s].Raw == "*" && len(scope.order) == 1 && scope.order[0].name != "" {
 			t.outerWildcardTable = scope.order[0].name
@@ -250,14 +260,33 @@ func (t *transpiler) deriveSelectTable(start, end int, scope *hintScope, trackOu
 		}
 
 		// Handle `*` and `t.*` with optional EXCEPT / REPLACE / APPLY column transformers.
-		if cols, handled := t.expandStarItem(s, e, scope); handled {
-			if len(derived.columnOrder)+len(cols) > maxDerivedColumns {
+		if cols, handled, ok := t.expandStarItem(s, e, scope); handled {
+			if !ok || len(derived.columnOrder)+len(cols) > maxDerivedColumns {
 				return logicalTable{}
 			}
 			for _, c := range cols {
 				addCol(c.name, c.ph, c.colType, c.jsonDecode)
 			}
 			continue
+		}
+
+		// Handle ClickHouse `COLUMNS(...)` with optional EXCEPT / REPLACE / APPLY transformers.
+		if cols, handled, ok := t.expandColumnsItem(s, e, scope); handled {
+			if !ok || len(derived.columnOrder)+len(cols) > maxDerivedColumns {
+				return logicalTable{}
+			}
+			for _, c := range cols {
+				addCol(c.name, c.ph, c.colType, c.jsonDecode)
+			}
+			continue
+		}
+
+		// If COLUMNS(...) or untuple(...) appears nested inside a larger
+		// projection expression, ClickHouse can still expand it into multiple
+		// output columns whose width we don't know statically; bail out
+		// conservatively rather than misaligning subsequent positions.
+		if t.containsDynamicExpansion(s, e) {
+			return logicalTable{}
 		}
 
 		exprEnd, alias := stripSelectAliasWithName(t.tokens, s, e)
@@ -284,9 +313,50 @@ type expandedHintCol struct {
 	jsonDecode jsonDecodeKind
 }
 
-// expandStarItem expands `*` or `t.*` (including ClickHouse `EXCEPT (...)` and
-// `REPLACE (expr AS col)` transformers) into positionally aligned columns.
-func (t *transpiler) expandStarItem(start, end int, scope *hintScope) ([]expandedHintCol, bool) {
+func scopeTableExpandedCols(tables []logicalTable, scope *hintScope) ([]expandedHintCol, bool) {
+	if len(tables) == 0 {
+		return nil, false
+	}
+	var cols []expandedHintCol
+	for _, tbl := range tables {
+		if len(tbl.columnOrder) == 0 {
+			// Opaque subquery/CTE whose projected columns could not be derived;
+			// width cannot be known statically.
+			return nil, false
+		}
+		if len(cols)+len(tbl.columnOrder) > maxDerivedColumns {
+			return nil, false
+		}
+		for idx, colName := range tbl.columnOrder {
+			kc := tbl.columnAt(idx)
+			ph := kc.pathHints
+			ct := kc.colType
+			dec := kc.jsonDecode
+			lower := strings.ToLower(colName)
+			if scope.arrayJoinCols != nil {
+				if override, ok := scope.arrayJoinCols[lower]; ok {
+					ph = override
+				}
+			}
+			if scope.arrayJoinDecoders != nil {
+				if override, ok := scope.arrayJoinDecoders[lower]; ok {
+					dec = override
+					if dec == jsonDecodeValue {
+						ct = ColumnTypeJSON
+					}
+				}
+			}
+			cols = append(cols, expandedHintCol{name: colName, ph: ph, colType: ct, jsonDecode: dec})
+		}
+	}
+	return cols, true
+}
+
+// expandStarItem expands `*` or `t.*` (including ClickHouse `EXCEPT (...)`,
+// `REPLACE (expr AS col)`, and `APPLY (...)` transformers) into positionally
+// aligned columns. Returns (cols, handled, ok) where ok=false means the width
+// could not be determined statically.
+func (t *transpiler) expandStarItem(start, end int, scope *hintScope) ([]expandedHintCol, bool, bool) {
 	var (
 		tables   []logicalTable
 		afterIdx int
@@ -300,38 +370,90 @@ func (t *transpiler) expandStarItem(start, end int, scope *hintScope) ([]expande
 		t.tokens[start+1].Kind == tokDot && t.tokens[start+2].Raw == "*":
 		tbl, ok := scope.tables[strings.ToLower(t.tokens[start].Value)]
 		if !ok {
-			return nil, false
+			return nil, true, false
 		}
 		tables = []logicalTable{tbl}
 		afterIdx = start + 3
 	default:
-		return nil, false
+		return nil, false, false
 	}
 
-	var cols []expandedHintCol
-	for _, tbl := range tables {
-		if len(cols)+len(tbl.columnOrder) > maxDerivedColumns {
-			return nil, true
+	cols, ok := scopeTableExpandedCols(tables, scope)
+	if !ok {
+		return nil, true, false
+	}
+	return t.applyColumnTransformers(cols, afterIdx, end, scope), true, true
+}
+
+// expandColumnsItem expands ClickHouse `COLUMNS('regex')` or `COLUMNS(a, b)`
+// (with optional trailing EXCEPT / REPLACE / APPLY transformers) against the
+// known in-scope columns so subsequent SELECT items keep accurate positional
+// types, hints, and JSON decoders.
+func (t *transpiler) expandColumnsItem(start, end int, scope *hintScope) ([]expandedHintCol, bool, bool) {
+	if start+1 >= end || t.tokens[start].Kind != tokIdent || t.tokens[start].upper() != "COLUMNS" || t.tokens[start+1].Kind != tokLParen {
+		return nil, false, false
+	}
+	closeIdx := t.matchParen[start+1]
+	argStart, argEnd := start+2, closeIdx
+	if argStart >= argEnd {
+		return nil, true, false
+	}
+
+	allCols, ok := scopeTableExpandedCols(scope.order, scope)
+	if !ok {
+		return nil, true, false
+	}
+
+	var matched []expandedHintCol
+	if argEnd-argStart == 1 && t.tokens[argStart].Kind == tokString {
+		pattern := unquoteSQLString(t.tokens[argStart].Value)
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil, true, false
 		}
-		for _, colName := range tbl.columnOrder {
-			kc := tbl.columns[colName]
-			ph := kc.pathHints
-			dec := kc.jsonDecode
-			lower := strings.ToLower(colName)
-			if scope.arrayJoinCols != nil {
-				if override, ok := scope.arrayJoinCols[lower]; ok {
-					ph = override
+		for _, c := range allCols {
+			if re.MatchString(c.name) {
+				matched = append(matched, c)
+			}
+		}
+	} else {
+		items := t.splitTopLevelCommas(argStart, argEnd)
+		for _, it := range items {
+			if it[1]-it[0] != 1 {
+				return nil, true, false
+			}
+			want := t.tokens[it[0]].Value
+			found := false
+			for _, c := range allCols {
+				if c.name == want || strings.EqualFold(c.name, want) {
+					matched = append(matched, c)
+					found = true
+					break
 				}
 			}
-			if scope.arrayJoinDecoders != nil {
-				if override, ok := scope.arrayJoinDecoders[lower]; ok {
-					dec = override
-				}
+			if !found {
+				return nil, true, false
 			}
-			cols = append(cols, expandedHintCol{name: colName, ph: ph, colType: kc.colType, jsonDecode: dec})
 		}
 	}
 
+	return t.applyColumnTransformers(matched, closeIdx+1, end, scope), true, true
+}
+
+func (t *transpiler) containsDynamicExpansion(start, end int) bool {
+	for i := start; i < end; i++ {
+		if (t.tokens[i].Kind == tokIdent || t.tokens[i].Kind == tokQuotedIdent) &&
+			i+1 < end && t.tokens[i+1].Kind == tokLParen {
+			upper := t.tokens[i].upper()
+			if upper == "COLUMNS" || upper == "UNTUPLE" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (t *transpiler) applyColumnTransformers(cols []expandedHintCol, afterIdx, end int, scope *hintScope) []expandedHintCol {
 	// Apply trailing EXCEPT / REPLACE / APPLY column transformers.
 	k := afterIdx
 	for k < end && t.tokens[k].Kind == tokIdent {
@@ -368,7 +490,7 @@ func (t *transpiler) expandStarItem(start, end int, scope *hintScope) ([]expande
 				k++
 			}
 			if k >= end || t.tokens[k].Kind != tokLParen {
-				return cols, true
+				return cols
 			}
 			closeIdx := t.matchParen[k]
 			for _, item := range t.splitTopLevelCommas(k+1, closeIdx) {
@@ -412,11 +534,11 @@ func (t *transpiler) expandStarItem(start, end int, scope *hintScope) ([]expande
 			}
 
 		default:
-			return cols, true
+			return cols
 		}
 	}
 
-	return cols, true
+	return cols
 }
 
 // resolveExprPathHints resolves the full []PathHint for a ClickHouse expression
@@ -826,28 +948,34 @@ func reconcileUnionTables(branches []logicalTable) logicalTable {
 		}
 	}
 	out := logicalTable{
-		columnOrder: make([]string, n),
-		columns:     make(map[string]knownColumn, n),
+		columnOrder:    make([]string, n),
+		columns:        make(map[string]knownColumn, n),
+		orderedColumns: make([]knownColumn, n),
 	}
 	for i := 0; i < n; i++ {
 		colName := branches[0].columnOrder[i]
 		out.columnOrder[i] = colName
-		h := rootHintOf(branches[0].columns[colName].pathHints)
-		ct := branches[0].columns[colName].colType
-		dec := branches[0].columns[colName].jsonDecode
+		first := branches[0].columnAt(i)
+		h := rootHintOf(first.pathHints)
+		ct := first.colType
+		dec := first.jsonDecode
 		for _, br := range branches[1:] {
-			brName := br.columnOrder[i]
-			if h != HintNone && rootHintOf(br.columns[brName].pathHints) != h {
+			brCol := br.columnAt(i)
+			if h != HintNone && rootHintOf(brCol.pathHints) != h {
 				h = HintNone
 			}
-			if ct != ColumnTypeUnknown && br.columns[brName].colType != ct {
+			if ct != ColumnTypeUnknown && brCol.colType != ct {
 				ct = ColumnTypeUnknown
 			}
-			if dec != jsonDecodeNone && br.columns[brName].jsonDecode != dec {
+			if dec != jsonDecodeNone && brCol.jsonDecode != dec {
 				dec = jsonDecodeNone
 			}
 		}
-		out.columns[colName] = knownColumn{colType: ct, pathHints: rootHint(h), jsonDecode: dec}
+		kc := knownColumn{colType: ct, pathHints: rootHint(h), jsonDecode: dec}
+		out.orderedColumns[i] = kc
+		if _, exists := out.columns[colName]; !exists {
+			out.columns[colName] = kc
+		}
 	}
 	return out
 }
@@ -857,8 +985,8 @@ func logicalTablePathHints(tbl logicalTable) [][]PathHint {
 		return nil
 	}
 	out := make([][]PathHint, len(tbl.columnOrder))
-	for i, colName := range tbl.columnOrder {
-		out[i] = tbl.columns[colName].pathHints
+	for i := range tbl.columnOrder {
+		out[i] = tbl.columnAt(i).pathHints
 	}
 	return out
 }
@@ -868,8 +996,8 @@ func logicalTableColumnTypes(tbl logicalTable) []ColumnType {
 		return nil
 	}
 	out := make([]ColumnType, len(tbl.columnOrder))
-	for i, colName := range tbl.columnOrder {
-		out[i] = tbl.columns[colName].colType
+	for i := range tbl.columnOrder {
+		out[i] = tbl.columnAt(i).colType
 	}
 	return out
 }
@@ -879,8 +1007,8 @@ func logicalTableColumnDecoders(tbl logicalTable) []jsonDecodeKind {
 		return nil
 	}
 	out := make([]jsonDecodeKind, len(tbl.columnOrder))
-	for i, colName := range tbl.columnOrder {
-		out[i] = tbl.columns[colName].jsonDecode
+	for i := range tbl.columnOrder {
+		out[i] = tbl.columnAt(i).jsonDecode
 	}
 	return out
 }
@@ -910,14 +1038,14 @@ func (t *transpiler) resolveExprJSONDecode(start, end int, scope *hintScope) jso
 		return jsonDecodeNone
 	}
 	if end-start == 1 && (t.tokens[start].Kind == tokIdent || t.tokens[start].Kind == tokQuotedIdent) {
-		colName := strings.ToLower(t.tokens[start].Value)
+		rawName := t.tokens[start].Value
 		if scope.arrayJoinDecoders != nil {
-			if dec, ok := scope.arrayJoinDecoders[colName]; ok {
+			if dec, ok := scope.arrayJoinDecoders[strings.ToLower(rawName)]; ok {
 				return dec
 			}
 		}
 		for _, tbl := range scope.order {
-			if col, ok := tbl.column(colName); ok {
+			if col, ok := tbl.column(rawName); ok {
 				return col.jsonDecode
 			}
 		}
@@ -928,9 +1056,9 @@ func (t *transpiler) resolveExprJSONDecode(start, end int, scope *hintScope) jso
 		t.tokens[start+1].Kind == tokDot &&
 		(t.tokens[start+2].Kind == tokIdent || t.tokens[start+2].Kind == tokQuotedIdent) {
 		tblName := strings.ToLower(t.tokens[start].Value)
-		colName := strings.ToLower(t.tokens[start+2].Value)
+		rawCol := t.tokens[start+2].Value
 		if tbl, ok := scope.tables[tblName]; ok {
-			if col, ok := tbl.column(colName); ok {
+			if col, ok := tbl.column(rawCol); ok {
 				return col.jsonDecode
 			}
 		}
@@ -959,9 +1087,9 @@ func (t *transpiler) resolveExprColumnType(start, end int, scope *hintScope) Col
 		return ColumnTypeUnknown
 	}
 	if end-start == 1 && (t.tokens[start].Kind == tokIdent || t.tokens[start].Kind == tokQuotedIdent) {
-		colName := strings.ToLower(t.tokens[start].Value)
+		rawName := t.tokens[start].Value
 		if scope.arrayJoinDecoders != nil {
-			if dec, ok := scope.arrayJoinDecoders[colName]; ok {
+			if dec, ok := scope.arrayJoinDecoders[strings.ToLower(rawName)]; ok {
 				if dec == jsonDecodeValue {
 					return ColumnTypeJSON
 				}
@@ -969,7 +1097,7 @@ func (t *transpiler) resolveExprColumnType(start, end int, scope *hintScope) Col
 			}
 		}
 		for _, tbl := range scope.order {
-			if col, ok := tbl.column(colName); ok {
+			if col, ok := tbl.column(rawName); ok {
 				return col.colType
 			}
 		}
@@ -980,9 +1108,9 @@ func (t *transpiler) resolveExprColumnType(start, end int, scope *hintScope) Col
 		t.tokens[start+1].Kind == tokDot &&
 		(t.tokens[start+2].Kind == tokIdent || t.tokens[start+2].Kind == tokQuotedIdent) {
 		tblName := strings.ToLower(t.tokens[start].Value)
-		colName := strings.ToLower(t.tokens[start+2].Value)
+		rawCol := t.tokens[start+2].Value
 		if tbl, ok := scope.tables[tblName]; ok {
-			if col, ok := tbl.column(colName); ok {
+			if col, ok := tbl.column(rawCol); ok {
 				return col.colType
 			}
 		}
@@ -1018,16 +1146,21 @@ func renameLogicalTableColumns(tbl logicalTable, colNames []string) logicalTable
 		return tbl
 	}
 	out := logicalTable{
-		columnOrder: make([]string, len(tbl.columnOrder)),
-		columns:     make(map[string]knownColumn, len(tbl.columnOrder)),
+		columnOrder:    make([]string, len(tbl.columnOrder)),
+		columns:        make(map[string]knownColumn, len(tbl.columnOrder)),
+		orderedColumns: make([]knownColumn, len(tbl.columnOrder)),
 	}
 	for i, orig := range tbl.columnOrder {
 		name := orig
 		if i < len(colNames) && colNames[i] != "" {
-			name = strings.ToLower(colNames[i])
+			name = colNames[i]
 		}
+		kc := tbl.columnAt(i)
 		out.columnOrder[i] = name
-		out.columns[name] = tbl.columns[orig]
+		out.orderedColumns[i] = kc
+		if _, exists := out.columns[name]; !exists {
+			out.columns[name] = kc
+		}
 	}
 	return out
 }

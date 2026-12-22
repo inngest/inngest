@@ -99,7 +99,59 @@ lifetime = "1h30m"
 				require.NotNil(t, a.Spec)
 				require.NotNil(t, a.Description)
 				require.Equal(t, "./Dockerfile", a.Dockerfile)
+				require.Equal(t, []string{"DATABASE_URL", "STRIPE_API_KEY"}, a.Secrets)
 			},
+		},
+		{
+			name: "secrets",
+			toml: `[apps.worker]
+connect = {}
+secrets = ["DATABASE_URL", "INNGEST_EVENT_KEY"]`,
+			check: func(t *testing.T, apps map[string]*app) {
+				require.Equal(t, []string{"DATABASE_URL", "INNGEST_EVENT_KEY"}, apps["worker"].Secrets)
+			},
+		},
+		{
+			name: "secret Inngest sets",
+			toml: `[apps.worker]
+connect = {}
+secrets = ["DATABASE_URL", "INNGEST_SIGNING_KEY"]`,
+			err: `[apps.worker]: secrets: "INNGEST_SIGNING_KEY" cannot be used: Inngest sets INNGEST_SIGNING_KEY itself`,
+		},
+		{
+			name: "secret with a simcity prefix",
+			toml: `[apps.worker]
+connect = {}
+secrets = ["SIMCITY_WORKDIR"]`,
+			err: `secrets: "SIMCITY_WORKDIR" cannot be used`,
+		},
+		{
+			name: "secret that is not an env var name",
+			toml: `[apps.worker]
+connect = {}
+secrets = ["stripe-key"]`,
+			err: `secrets: "stripe-key" must be an environment variable name`,
+		},
+		{
+			name: "secret named twice",
+			toml: `[apps.worker]
+connect = {}
+secrets = ["DATABASE_URL", "DATABASE_URL"]`,
+			err: `secrets: "DATABASE_URL" is named more than once`,
+		},
+		{
+			name: "too many secrets",
+			toml: `[apps.worker]
+connect = {}
+secrets = [` + strings.TrimSuffix(strings.Repeat(`"S",`, 65), ",") + `]`,
+			err: `secrets can name at most 64 secrets`,
+		},
+		{
+			name: "secrets is a list",
+			toml: `[apps.worker]
+connect = {}
+secrets = "DATABASE_URL"`,
+			err: `invalid inngest.toml`,
 		},
 		{
 			name: "no apps",
@@ -303,6 +355,18 @@ func TestDeployConfig(t *testing.T) {
 			name: "minimal connect",
 			toml: `connect = { replicas = 2 }`,
 			want: `{"connect":{"replicas":2}}`,
+		},
+		{
+			name: "secrets",
+			toml: `connect = {}
+secrets = ["DATABASE_URL", "STRIPE_API_KEY"]`,
+			want: `{"connect":{},"secrets":["DATABASE_URL","STRIPE_API_KEY"]}`,
+		},
+		{
+			name: "empty secrets",
+			toml: `serve = {}
+secrets = []`,
+			want: `{"serve":{}}`,
 		},
 		{
 			name: "connect without replicas",

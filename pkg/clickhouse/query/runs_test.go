@@ -548,6 +548,61 @@ func TestGetTraceRunsDeduplicatesDuplicateAndSplitRuns(t *testing.T) {
 	cntOut, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: outFilter})
 	require.NoError(t, err)
 	require.Equal(t, 2, cntOut)
+
+	// Stale revision predicate: run1's rev 1 had output.rev == 1, superseded by rev 2.
+	// Filtering output.rev == 1 must NOT resurrect rev 1 in either listing or counting.
+	staleOutFilter := filter
+	staleOutFilter.CEL = `output.rev == 1`
+	gotStaleOut, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: staleOutFilter, Items: 20})
+	require.NoError(t, err)
+	require.Empty(t, gotStaleOut)
+	cntStaleOut, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: staleOutFilter})
+	require.NoError(t, err)
+	require.Equal(t, 0, cntStaleOut)
+
+	// Stale terminal status revision: rev 1 Failed superseded by rev 2 Completed.
+	// Terminal-only Status=[Failed] filter must NOT resurrect rev 1.
+	run3 := ulid.MustNew(ulid.Timestamp(base.Add(2*time.Second)), rand.Reader)
+	triggerID := ulid.MustNew(ulid.Timestamp(base), rand.Reader)
+	outV3Old := `{"data":{"rev":10}}`
+	outV3New := `{"data":{"rev":20}}`
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: run3, SpanID: "span-run3-queued", Name: tracingv3.SpanNameRunQueued,
+		QueuedAt: base.Add(2 * time.Second), Status: enums.StepStatusQueued,
+		EventIDs: []string{triggerID.String()},
+	})
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: run3, SpanID: "span-run3-a", Name: tracingv3.SpanNameRun,
+		QueuedAt: base.Add(2 * time.Second), StartedAt: &started, EndedAt: &ended,
+		Status: enums.StepStatusFailed, EventIDs: []string{triggerID.String()},
+		OutputEnvelope: &outV3Old,
+	})
+	time.Sleep(5 * time.Millisecond)
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: run3, SpanID: "span-run3-b", Name: tracingv3.SpanNameRun,
+		QueuedAt: base.Add(2 * time.Second), StartedAt: &started, EndedAt: &ended,
+		Status: enums.StepStatusCompleted, EventIDs: []string{triggerID.String()},
+		OutputEnvelope: &outV3New,
+	})
+
+	failedFilter := filter
+	failedFilter.Status = []enums.RunStatus{enums.RunStatusFailed}
+	gotFailed, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: failedFilter, Items: 20})
+	require.NoError(t, err)
+	require.Empty(t, gotFailed)
+	cntFailed, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: failedFilter})
+	require.NoError(t, err)
+	require.Equal(t, 0, cntFailed)
+
+	// GetTraceRunsByTriggerID must also deterministically pick the latest closed revision.
+	byTrigger, err := m.GetTraceRunsByTriggerID(ctx, triggerID)
+	require.NoError(t, err)
+	require.Len(t, byTrigger, 1)
+	require.Equal(t, enums.RunStatusCompleted, byTrigger[0].Status)
+	require.Equal(t, outV3New, string(byTrigger[0].Output))
 }
 
 func TestGetTraceRunsUnknownOnlyStatusReturnsEmpty(t *testing.T) {
@@ -900,4 +955,137 @@ func TestGetRunsSkippedAndInvalidCEL(t *testing.T) {
 	_, err = m.GetRuns(ctx, cqrs.GetTraceRunOpt{Filter: fBadCEL, Items: 20})
 	require.Error(t, err)
 	require.ErrorIs(t, err, cqrs.ErrInvalidRunExpression)
+}
+
+func TestGetTraceRunsOrderSkipAndBatchCronDetails(t *testing.T) {
+	accountID, envID, appID, fnID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	m, ins := newTestManager(t, nil, accountID, envID)
+	ctx := t.Context()
+	base := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Millisecond)
+
+	batchID := ulid.MustNew(ulid.Timestamp(base), rand.Reader)
+	const cronExpr = "*/5 * * * *"
+
+	// Three completed runs with deliberately inverted queued_at vs ended_at,
+	// plus two runs sharing ended_at to verify multi-column secondary ordering,
+	// plus one skipped run.
+	runA := ulid.MustNew(ulid.Timestamp(base), rand.Reader)
+	runB := ulid.MustNew(ulid.Timestamp(base.Add(1*time.Second)), rand.Reader)
+	runC := ulid.MustNew(ulid.Timestamp(base.Add(2*time.Second)), rand.Reader)
+	runSkipped := ulid.MustNew(ulid.Timestamp(base.Add(3*time.Second)), rand.Reader)
+
+	endEarly := base.Add(10 * time.Second)
+	endLate := base.Add(30 * time.Second)
+
+	// runA: queued earliest, ended latest, batched.
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: runA, Name: tracingv3.SpanNameRun,
+		QueuedAt: base, StartedAt: &base, EndedAt: &endLate,
+		Status: enums.StepStatusCompleted,
+		ExtraAttrs: map[string]any{
+			meta.Attrs.BatchID.Key(): batchID.String(),
+		},
+	})
+	// runB: queued middle, ended early, cron.
+	qB := base.Add(1 * time.Second)
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: runB, Name: tracingv3.SpanNameRun,
+		QueuedAt: qB, StartedAt: &qB, EndedAt: &endEarly,
+		Status: enums.StepStatusCompleted,
+		ExtraAttrs: map[string]any{
+			meta.Attrs.CronSchedule.Key(): cronExpr,
+		},
+	})
+	// runC: queued latest, ended early (same ended_at as runB -> secondary queued_at DESC puts runC before runB).
+	qC := base.Add(2 * time.Second)
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: runC, Name: tracingv3.SpanNameRun,
+		QueuedAt: qC, StartedAt: &qC, EndedAt: &endEarly,
+		Status: enums.StepStatusCompleted,
+	})
+	// runSkipped: skipped run.
+	qS := base.Add(3 * time.Second)
+	insertRunSpan(t, ctx, ins, runSpanSeed{
+		AccountID: accountID, EnvID: envID, AppID: appID, FunctionID: fnID,
+		RunID: runSkipped, Name: tracingv3.SpanNameRun,
+		QueuedAt: qS, StartedAt: &qS, EndedAt: &endLate,
+		Status: enums.StepStatusSkipped,
+	})
+
+	filter := cqrs.GetTraceRunFilter{
+		AccountID: accountID, WorkspaceID: envID,
+		TimeField: enums.TraceRunTimeQueuedAt,
+		From:      base.Add(-time.Minute), Until: base.Add(time.Minute),
+	}
+
+	// 1. Default unfiltered list & count exclude skipped runs.
+	gotDefault, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: filter, Items: 20})
+	require.NoError(t, err)
+	require.Len(t, gotDefault, 3)
+	for _, r := range gotDefault {
+		require.NotEqual(t, runSkipped.String(), r.RunID)
+	}
+	cntDefault, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: filter})
+	require.NoError(t, err)
+	require.Equal(t, 3, cntDefault)
+
+	// 2. IncludeSkipped=true exposes skipped runs in both list and count.
+	gotWithSkipped, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: filter, Items: 20, IncludeSkipped: true})
+	require.NoError(t, err)
+	require.Len(t, gotWithSkipped, 4)
+	cntWithSkipped, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: filter, IncludeSkipped: true})
+	require.NoError(t, err)
+	require.Equal(t, 4, cntWithSkipped)
+
+	// 3. Explicit Status=[RunStatusSkipped] returns and counts skipped runs even when IncludeSkipped=false.
+	skippedFilter := filter
+	skippedFilter.Status = []enums.RunStatus{enums.RunStatusSkipped}
+	gotOnlySkipped, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{Filter: skippedFilter, Items: 20})
+	require.NoError(t, err)
+	require.Len(t, gotOnlySkipped, 1)
+	require.Equal(t, runSkipped.String(), gotOnlySkipped[0].RunID)
+	cntOnlySkipped, err := m.GetTraceRunsCount(ctx, cqrs.GetTraceRunOpt{Filter: skippedFilter})
+	require.NoError(t, err)
+	require.Equal(t, 1, cntOnlySkipped)
+
+	// 4. Filter by queued_at while sorting by (ended_at ASC, queued_at DESC) + cursor pagination.
+	order := []cqrs.GetTraceRunOrder{
+		{Field: enums.TraceRunTimeEndedAt, Direction: enums.TraceRunOrderAsc},
+		{Field: enums.TraceRunTimeQueuedAt, Direction: enums.TraceRunOrderDesc},
+	}
+	var pagedIDs []string
+	cursor := ""
+	for range 5 {
+		page, err := m.GetTraceRuns(ctx, cqrs.GetTraceRunOpt{
+			Filter: filter,
+			Order:  order,
+			Cursor: cursor,
+			Items:  1,
+		})
+		require.NoError(t, err)
+		if len(page) == 0 {
+			break
+		}
+		pagedIDs = append(pagedIDs, page[0].RunID)
+		cursor = page[0].Cursor
+	}
+	require.Equal(t, []string{runC.String(), runB.String(), runA.String()}, pagedIDs)
+
+	// 5. BatchID, IsBatch, and CronSchedule are preserved on GetTraceRun and GetTraceRuns.
+	gotA, err := m.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: runA})
+	require.NoError(t, err)
+	require.True(t, gotA.IsBatch)
+	require.NotNil(t, gotA.BatchID)
+	require.Equal(t, batchID, *gotA.BatchID)
+	require.Nil(t, gotA.CronSchedule)
+
+	gotB, err := m.GetTraceRun(ctx, cqrs.TraceRunIdentifier{RunID: runB})
+	require.NoError(t, err)
+	require.False(t, gotB.IsBatch)
+	require.Nil(t, gotB.BatchID)
+	require.NotNil(t, gotB.CronSchedule)
+	require.Equal(t, cronExpr, *gotB.CronSchedule)
 }

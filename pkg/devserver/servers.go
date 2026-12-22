@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path"
+	"strings"
 	"time"
 
 	"github.com/coocood/freecache"
@@ -164,7 +166,7 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		{At: "/v2/operations", Handler: http.HandlerFunc(mcpHandler.Operations)},
 		{At: "/api/v2", Handler: apiv2Handler},
 		{At: "/v2", Handler: apiv2Handler},
-		{At: "/debug", Handler: middleware.Profiler()},
+		{At: "/debug", Handler: safeDebugProfiler()},
 		{At: "/metrics", Router: metricsAPI.Router},
 	}
 
@@ -200,6 +202,23 @@ func newAPITask(p apiParams) (servicefx.Task, error) {
 		Run:  server.Run,
 		Stop: server.Stop,
 	}, nil
+}
+
+// safeDebugProfiler wraps chi's pprof profiler while blocking
+// /debug/pprof/cmdline and /debug/vars, which otherwise expose raw os.Args
+// (including CLI secrets such as --clickhouse-dsn and --clickhouse-readonly-dsn
+// credentials) over the unauthenticated dev server API.
+func safeDebugProfiler() http.Handler {
+	base := middleware.Profiler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cleaned := strings.TrimSuffix(path.Clean("/"+r.URL.Path), "/")
+		switch cleaned {
+		case "/debug/pprof/cmdline", "/pprof/cmdline", "/debug/vars", "/vars":
+			http.NotFound(w, r)
+			return
+		}
+		base.ServeHTTP(w, r)
+	})
 }
 
 // addV1Routes adds the REST API v1 to r.
