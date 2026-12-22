@@ -58,13 +58,20 @@ func (s *Store) insertPendingItemsWithGen(kind coldlog.StreamKind, items []ColdI
 func (s *Store) insertPendingItemsMetaLocked(kind coldlog.StreamKind, items []ColdItem, bufferedGens []uint64, nowMono time.Duration) {
 	for i := range items {
 		it := items[i]
+		isBuffered := len(bufferedGens) > i && bufferedGens[i] != 0
 		// Do not re-expose an item already canceled by a lazy tombstone or deleted
 		// while buffered in SpillPool or in flight.
 		if s.isCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
+			// Direct entries (not buffered in SpillPool) already added their bytes
+			// in classifyAndAccountWriteLocked and were not visible to
+			// pruneCanceledMetaLocked, so release their backlog here.
+			if !isBuffered {
+				s.decBacklogMetaLocked(it.QueueID, it.EncodedLen)
+			}
 			continue
 		}
 		ek := exactKey{queueID: it.QueueID, itemKey: it.ItemKey, enqueueSeq: it.EnqueueSeq}
-		if len(bufferedGens) > i && bufferedGens[i] != 0 {
+		if isBuffered {
 			entryGen := bufferedGens[i]
 			if s.bufferedLiveGen[ek] != entryGen {
 				continue
@@ -88,18 +95,27 @@ func (s *Store) insertPendingItemsMetaLocked(kind coldlog.StreamKind, items []Co
 			}
 		}
 
+		// Under Single-Cut, if a post-cut base item is now masked by an overlay
+		// deferred delete or rewrite, drop the superseded base copy instead of
+		// resurrecting it into activeCut.rewrites. Only promote on an order-key
+		// collision with an unmasked item.
+		if s.singleCutEnabled && it.EnqueueSeq > s.effectiveDurableCutMetaLocked() {
+			if s.isBaseItemMaskedMetaLocked(ek) {
+				s.decBacklogMetaLocked(it.QueueID, it.EncodedLen)
+				continue
+			}
+			if !s.isEffectiveCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) &&
+				s.hasOrderCollisionWithOverlayMetaLocked(it.QueueID, it.AtMS, it.ItemKey, it.EnqueueSeq) {
+				s.addBloomMetaLocked(it.QueueID, it.ItemKey)
+				s.rewindScanHeadFloorMetaLocked(it.QueueID, it.AtMS, it.ItemKey)
+				s.insertActiveCutRewriteMetaLocked(kind, it, true)
+				continue
+			}
+		}
+
 		// Record bloom bit and rewind ephemeral scan head floor before exposing in pendingDelta.
 		s.addBloomMetaLocked(it.QueueID, it.ItemKey)
 		s.rewindScanHeadFloorMetaLocked(it.QueueID, it.AtMS, it.ItemKey)
-
-		// Under Single-Cut, if a post-cut item now collides with an overlay
-		// deferred delete or rewrite (for example due to a concurrent delete),
-		// route it into activeCut.rewrites instead of pendingExact.
-		if s.singleCutEnabled && it.EnqueueSeq > s.effectiveDurableCutMetaLocked() &&
-			s.hasOrderCollisionWithOverlayMetaLocked(it.QueueID, it.AtMS, it.ItemKey, it.EnqueueSeq) {
-			s.insertActiveCutRewriteMetaLocked(kind, it, true)
-			continue
-		}
 
 		ok := orderKey{queueID: it.QueueID, atMS: it.AtMS, itemKey: it.ItemKey}
 		// Notify any active relocation watcher so it does not mark a shared
@@ -197,11 +213,59 @@ func (s *Store) ingestStartedMetaLocked() bool {
 	return s.ingestEpoch.Load() != s.flushEpoch.Load()
 }
 
-func (s *Store) decBacklogMetaLocked(queueID uint64, encLen uint32) {
-	if cur := s.queueBacklogBytes[queueID]; cur > int64(encLen) {
-		s.queueBacklogBytes[queueID] = cur - int64(encLen)
+func (s *Store) decBacklogInt64MetaLocked(queueID uint64, n int64) {
+	if n <= 0 {
+		return
+	}
+	if cur := s.queueBacklogBytes[queueID]; cur > n {
+		s.queueBacklogBytes[queueID] = cur - n
 	} else {
 		delete(s.queueBacklogBytes, queueID)
+		delete(s.heavyKindByQueue, queueID)
+	}
+}
+
+func (s *Store) decBacklogMetaLocked(queueID uint64, encLen uint32) {
+	s.decBacklogInt64MetaLocked(queueID, int64(encLen))
+}
+
+// restoreSurvivingOrderKeyMetaLocked updates byQueue[okKey.queueID] after
+// deleting a higher-EnqueueSeq entry at okKey from exactMap (and decrementing
+// countByQueue[okKey.queueID]). If another entry in exactMap still shares okKey,
+// the highest surviving EnqueueSeq is restored into qMap[okKey]; otherwise
+// okKey is deleted from qMap. In the common unique-orderKey case this is O(1).
+func restoreSurvivingOrderKeyMetaLocked(
+	exactMap map[exactKey]*ColdItem,
+	byQueue map[uint64]map[orderKey]*ColdItem,
+	countByQueue map[uint64]int,
+	okKey orderKey,
+	deletedSeq uint64,
+) {
+	qMap := byQueue[okKey.queueID]
+	if qMap == nil {
+		return
+	}
+	cur, found := qMap[okKey]
+	if !found || cur.EnqueueSeq != deletedSeq {
+		return
+	}
+	if countByQueue[okKey.queueID] > len(qMap)-1 {
+		var best *ColdItem
+		for otherEK, otherIt := range exactMap {
+			if otherEK.queueID == okKey.queueID && otherIt.AtMS == okKey.atMS && otherEK.itemKey == okKey.itemKey {
+				if best == nil || otherIt.EnqueueSeq > best.EnqueueSeq {
+					best = otherIt
+				}
+			}
+		}
+		if best != nil {
+			qMap[okKey] = best
+			return
+		}
+	}
+	delete(qMap, okKey)
+	if len(qMap) == 0 {
+		delete(byQueue, okKey.queueID)
 	}
 }
 
@@ -290,6 +354,9 @@ func (s *Store) recordManifestAddMetaLocked(kind coldlog.StreamKind, it ColdItem
 }
 
 func (s *Store) shouldFlushPendingSSTMetaLocked() bool {
+	if len(s.pendingSSTMetaWALPins) > 0 || len(s.pendingConflictedEligs) > 0 {
+		return true
+	}
 	if len(s.pendingExact) == 0 {
 		return false
 	}
@@ -406,7 +473,8 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 		return pebblepool.IngestStats{}, ErrClosed
 	}
 
-	if len(s.pendingExact) == 0 && len(s.dirtyManifests) == 0 {
+	if len(s.pendingExact) == 0 && len(s.dirtyManifests) == 0 &&
+		len(s.pendingSSTMetaWALPins) == 0 && len(s.pendingConflictedEligs) == 0 {
 		s.metaMu.Unlock()
 		if err := s.flushDirtyApplies(ctx); err != nil {
 			return pebblepool.IngestStats{}, err
@@ -414,20 +482,48 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 		return pebblepool.IngestStats{}, nil
 	}
 
-	// Defense-in-depth under Single-Cut: move any post-cut pendingExact entry
-	// that now collides with an overlay deferred delete or rewrite into
-	// activeCut.rewrites instead of ingesting it into Pebble.
+	var priorConflictedEligs []eligKey
+	if len(s.pendingConflictedEligs) > 0 {
+		priorConflictedEligs = make([]eligKey, 0, len(s.pendingConflictedEligs))
+		for el := range s.pendingConflictedEligs {
+			priorConflictedEligs = append(priorConflictedEligs, el)
+		}
+	}
+
+	// Defense-in-depth under Single-Cut: drop any post-cut pendingExact base
+	// copy masked by an overlay delete/rewrite (releasing its manifest/backlog),
+	// and move unmasked order-key collisions into activeCut.rewrites instead of
+	// ingesting them into Pebble.
 	if s.singleCutEnabled && len(s.pendingExact) > 0 {
 		effCut := s.effectiveDurableCutMetaLocked()
-		var moveToOverlay []exactKey
+		var (
+			dropMasked    []exactKey
+			moveToOverlay []exactKey
+		)
 		for ek, it := range s.pendingExact {
-			if it.EnqueueSeq > effCut && s.hasOrderCollisionWithOverlayMetaLocked(it.QueueID, it.AtMS, it.ItemKey, it.EnqueueSeq) {
+			if it.EnqueueSeq <= effCut {
+				continue
+			}
+			if s.isBaseItemMaskedMetaLocked(ek) {
+				dropMasked = append(dropMasked, ek)
+			} else if !s.isEffectiveCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) &&
+				s.hasOrderCollisionWithOverlayMetaLocked(it.QueueID, it.AtMS, it.ItemKey, it.EnqueueSeq) {
 				moveToOverlay = append(moveToOverlay, ek)
+			}
+		}
+		if len(dropMasked) > 0 {
+			for _, ek := range dropMasked {
+				if it := s.pendingExact[ek]; it != nil {
+					s.removePendingExactMetaLocked(ek, it)
+				}
 			}
 		}
 		if len(moveToOverlay) > 0 {
 			for _, ek := range moveToOverlay {
 				it := s.pendingExact[ek]
+				if it == nil {
+					continue
+				}
 				delete(s.pendingExact, ek)
 				delByGroup(s.pendingByGroup, it.GroupIDHash, it.Flags, ek)
 				if n := s.pendingCountByQueue[ek.queueID] - 1; n <= 0 {
@@ -440,18 +536,13 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 					s.pendingBytes = 0
 				}
 				s.decPendingSegCountMetaLocked(it.Ref.SegmentID)
-				if qMap, ok := s.pendingByQueue[ek.queueID]; ok {
-					okKey := orderKey{queueID: it.QueueID, atMS: it.AtMS, itemKey: it.ItemKey}
-					if cur, found := qMap[okKey]; found && cur.EnqueueSeq == it.EnqueueSeq {
-						delete(qMap, okKey)
-					}
-					if len(qMap) == 0 {
-						delete(s.pendingByQueue, ek.queueID)
-					}
-				}
+				okKey := orderKey{queueID: it.QueueID, atMS: it.AtMS, itemKey: it.ItemKey}
+				restoreSurvivingOrderKeyMetaLocked(s.pendingExact, s.pendingByQueue, s.pendingCountByQueue, okKey, it.EnqueueSeq)
 				// Manifest and backlog were already accounted when it entered pendingExact.
 				s.insertActiveCutRewriteMetaLocked(StreamKindImmediate, *it, false)
 			}
+		}
+		if len(dropMasked) > 0 || len(moveToOverlay) > 0 {
 			s.recomputePendingMinWALSeqMetaLocked()
 		}
 	}
@@ -723,18 +814,40 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 
 				s.metaMu.Lock()
 				defer s.metaMu.Unlock()
-				if s.singleCutEnabled && len(verifiedOrderConflicts) > 0 {
+				if s.singleCutEnabled && len(s.flushingExact) > 0 {
 					effCut := s.effectiveDurableCutMetaLocked()
 					for ek, it := range s.flushingExact {
 						if it.EnqueueSeq <= effCut {
 							continue
 						}
 						okKey := orderKey{queueID: it.QueueID, atMS: it.AtMS, itemKey: it.ItemKey}
-						ov, hit := verifiedOrderConflicts[okKey]
-						if !hit || ov.EnqueueSeq == 0 || ov.EnqueueSeq == it.EnqueueSeq {
+						if s.isBaseItemMaskedMetaLocked(ek) {
+							// Superseded by an overlay delete or rewrite while the SST was
+							// building off-lock; drop this base copy so it is excluded from
+							// the SST and never resurrected into activeCut.rewrites.
+							delete(s.flushingExact, ek)
+							delByGroup(s.flushingByGroup, it.GroupIDHash, it.Flags, ek)
+							if n := s.flushingCountByQueue[ek.queueID] - 1; n <= 0 {
+								delete(s.flushingCountByQueue, ek.queueID)
+							} else {
+								s.flushingCountByQueue[ek.queueID] = n
+							}
+							s.decFlushingSegCountMetaLocked(it.Ref.SegmentID)
+							restoreSurvivingOrderKeyMetaLocked(s.flushingExact, s.flushingByQueue, s.flushingCountByQueue, okKey, it.EnqueueSeq)
+							s.dropCopyMetaLocked(it)
 							continue
 						}
-						if s.isCanceledMetaLocked(it.QueueID, ov.GroupIDHash, ov.EnqueueSeq, ov.Flags) {
+						if s.isEffectiveCanceledMetaLocked(it.QueueID, it.GroupIDHash, it.EnqueueSeq, it.Flags) {
+							continue
+						}
+						collides := s.hasOrderCollisionWithOverlayMetaLocked(it.QueueID, it.AtMS, it.ItemKey, it.EnqueueSeq)
+						if !collides && len(verifiedOrderConflicts) > 0 {
+							if ov, hit := verifiedOrderConflicts[okKey]; hit && ov.EnqueueSeq != 0 && ov.EnqueueSeq != it.EnqueueSeq &&
+								!s.isCanceledMetaLocked(it.QueueID, ov.GroupIDHash, ov.EnqueueSeq, ov.Flags) {
+								collides = true
+							}
+						}
+						if !collides {
 							continue
 						}
 						// Move colliding item out of SST ingest into activeCut.rewrites
@@ -747,14 +860,7 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 							s.flushingCountByQueue[ek.queueID] = n
 						}
 						s.decFlushingSegCountMetaLocked(it.Ref.SegmentID)
-						if qMap, ok := s.flushingByQueue[ek.queueID]; ok {
-							if cur, found := qMap[okKey]; found && cur.EnqueueSeq == it.EnqueueSeq {
-								delete(qMap, okKey)
-							}
-							if len(qMap) == 0 {
-								delete(s.flushingByQueue, ek.queueID)
-							}
-						}
+						restoreSurvivingOrderKeyMetaLocked(s.flushingExact, s.flushingByQueue, s.flushingCountByQueue, okKey, it.EnqueueSeq)
 						s.insertActiveCutRewriteMetaLocked(StreamKindImmediate, *it, false)
 					}
 				}
@@ -775,6 +881,17 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 				highestOrder := highestOrderSeqByKey(snapItems)
 				deletes := s.collectPostBuildDeletesMetaLocked(snapItems, highestOrder)
 				excludes, conflicts := s.collectPostBuildExcludesMetaLocked(snapItems, highestOrder, origEligCounts)
+				// Never allow an SST carrying a replayed older EnqueueSeq to regress
+				// a live higher-EnqueueSeq 0x79 order row already in Pebble.
+				if len(verifiedOrderConflicts) > 0 {
+					var oBuf [OrderKeyLen]byte
+					for okKey, ov := range verifiedOrderConflicts {
+						if ov.EnqueueSeq > highestOrder[okKey] &&
+							!s.isCanceledMetaLocked(okKey.queueID, ov.GroupIDHash, ov.EnqueueSeq, ov.Flags) {
+							excludes = append(excludes, slices.Clone(EncodeOrderKey(&oBuf, okKey.queueID, okKey.atMS, okKey.itemKey)))
+						}
+					}
+				}
 				conflictedEligs = conflicts
 				computedExcludeRanges = s.collectPostBuildExcludeRangesMetaLocked(snapItems)
 
@@ -862,7 +979,10 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	// Step 4: Retire flushingDelta immediately once IngestSortedSST commits
 	// durably, pinning pendingSSTMetaWALPins before clearing flushingMinWALSeq so
 	// WALReclaimFloor does not advance before metadata Apply + Flush finishes.
-	var metaPinID uint64
+	var (
+		metaPinID      uint64
+		drainUpToPinID uint64
+	)
 	s.metaMu.Lock()
 	s.scanHeadGen++
 	if len(s.scanHeadFloor) > 0 {
@@ -880,6 +1000,7 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 		metaPinID = s.nextSSTMetaPinID
 		s.pendingSSTMetaWALPins[metaPinID] = pinWAL
 	}
+	drainUpToPinID = s.nextSSTMetaPinID
 	s.flushingExact = nil
 	s.flushingByQueue = nil
 	s.flushingByGroup = nil
@@ -892,8 +1013,30 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	for i := range replacedRows {
 		s.dropCopyMetaLocked(&replacedRows[i])
 	}
+	var allConflictedEligs []eligKey
+	if len(priorConflictedEligs) == 0 {
+		allConflictedEligs = conflictedEligs
+	} else if len(conflictedEligs) == 0 {
+		allConflictedEligs = priorConflictedEligs
+	} else {
+		seen := make(map[eligKey]struct{}, len(priorConflictedEligs)+len(conflictedEligs))
+		allConflictedEligs = make([]eligKey, 0, len(priorConflictedEligs)+len(conflictedEligs))
+		for _, el := range priorConflictedEligs {
+			if _, dup := seen[el]; !dup {
+				seen[el] = struct{}{}
+				allConflictedEligs = append(allConflictedEligs, el)
+			}
+		}
+		for _, el := range conflictedEligs {
+			if _, dup := seen[el]; !dup {
+				seen[el] = struct{}{}
+				allConflictedEligs = append(allConflictedEligs, el)
+			}
+		}
+	}
+
 	ingestedOK = true
-	if len(conflictedEligs) == 0 {
+	if len(allConflictedEligs) == 0 {
 		s.buildPostDeletes = nil
 		s.buildPostExcludes = nil
 		s.buildExcludedManifests = nil
@@ -905,10 +1048,28 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	}
 	s.metaMu.Unlock()
 
-	if len(conflictedEligs) > 0 {
-		repairErr := func() error {
+	if len(allConflictedEligs) > 0 {
+		var (
+			repairErr  error
+			repairDone bool
+		)
+		func() {
 			defer func() {
 				s.metaMu.Lock()
+				if repairDone {
+					for _, el := range allConflictedEligs {
+						delete(s.pendingConflictedEligs, el)
+					}
+				} else {
+					for _, el := range allConflictedEligs {
+						s.pendingConflictedEligs[el] = struct{}{}
+					}
+					for _, m := range snapManifests {
+						if _, exists := s.manifests[m.SegmentID]; exists {
+							s.dirtyManifests[m.SegmentID] = struct{}{}
+						}
+					}
+				}
 				s.buildPostDeletes = nil
 				s.buildPostExcludes = nil
 				s.buildExcludedManifests = nil
@@ -919,7 +1080,10 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 				close(s.buildDone)
 				s.metaMu.Unlock()
 			}()
-			return s.repairConflictedEligibility(context.WithoutCancel(ctx), conflictedEligs)
+			repairErr = s.repairConflictedEligibility(context.WithoutCancel(ctx), allConflictedEligs)
+			if repairErr == nil {
+				repairDone = true
+			}
 		}()
 		s.statsSchedIndexBytes.Add(schedBytes)
 		s.statsExactIndexBytes.Add(exactBytes)
@@ -930,16 +1094,6 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 			s.statsWriteStalls.Add(stats.WriteStallsDelta)
 		}
 		if repairErr != nil {
-			// Re-mark snapManifests dirty so a subsequent SST flush persists them.
-			if len(snapManifests) > 0 {
-				s.metaMu.Lock()
-				for _, m := range snapManifests {
-					if _, exists := s.manifests[m.SegmentID]; exists {
-						s.dirtyManifests[m.SegmentID] = struct{}{}
-					}
-				}
-				s.metaMu.Unlock()
-			}
 			return stats, repairErr
 		}
 	} else {
@@ -957,7 +1111,7 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	// L0 SSTs do not overlap on metadata keys, then flush all pending Apply mutations.
 	// Use WithoutCancel after IngestSortedSST commits so a late caller timeout
 	// cannot silently drop dirty manifests or monotonic StoreMeta updates.
-	if err := s.persistSSTMetadata(context.WithoutCancel(ctx), snapManifests, candMeta, metaPinID); err != nil {
+	if err := s.persistSSTMetadata(context.WithoutCancel(ctx), snapManifests, candMeta, metaPinID, drainUpToPinID); err != nil {
 		return stats, err
 	}
 	if err := s.flushDirtyApplies(ctx); err != nil {
@@ -967,7 +1121,7 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 	return stats, nil
 }
 
-func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentManifest, candMeta StoreMeta, metaPinID uint64) error {
+func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentManifest, candMeta StoreMeta, metaPinID, drainUpToPinID uint64) error {
 	remarkDirty := func() {
 		if len(snapManifests) == 0 {
 			return
@@ -1005,13 +1159,21 @@ func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentM
 	manifests:
 		for _, m := range snapManifests {
 			if cur, exists := s.manifests[m.SegmentID]; exists {
-				for ack := range s.indexedAcks {
-					if _, pending := ack.segments[m.SegmentID]; pending {
-						// the ACK batch has the updated count.  retry after
-						// its in-memory count includes the same deletes.
-						s.dirtyManifests[m.SegmentID] = struct{}{}
-						continue manifests
-					}
+				if _, relocating := s.relocApplyingSrc[m.SegmentID]; relocating {
+					// RelocateSegment is mid-commit deleting this manifest from
+					// Pebble; skip re-writing it so it cannot resurrect in Pebble.
+					continue
+				}
+				if _, proving := s.provingDeadSegs[m.SegmentID]; proving {
+					// proveSegmentDead installed a temporary sentinel manifest;
+					// never persist it back to Pebble.
+					continue
+				}
+				if _, overlap := s.pendingIndexedAckDeltaMetaLocked(m.SegmentID); overlap {
+					// An in-flight applyIndex writer or parked decrement has a newer
+					// manifest count; retry after it settles into s.manifests.
+					s.dirtyManifests[m.SegmentID] = struct{}{}
+					continue manifests
 				}
 				liveManifests = append(liveManifests, cur)
 				delete(s.dirtyManifests, m.SegmentID)
@@ -1033,9 +1195,9 @@ func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentM
 				delete(s.pendingSSTMetaWALPins, metaPinID)
 			}
 		}
-		if len(s.dirtyManifests) == 0 {
+		if len(s.dirtyManifests) == 0 && !s.buildActive && len(s.pendingConflictedEligs) == 0 && drainUpToPinID != 0 {
 			for id, seq := range s.pendingSSTMetaWALPins {
-				if metaPinID == 0 || id < metaPinID {
+				if id <= drainUpToPinID {
 					consumedMetaPin = minNonZeroU64(consumedMetaPin, seq)
 					drainedPins = append(drainedPins, drainedPin{id: id, seq: seq})
 					delete(s.pendingSSTMetaWALPins, id)

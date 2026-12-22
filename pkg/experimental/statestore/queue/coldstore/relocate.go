@@ -225,6 +225,7 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		for _, dstID := range pinnedDestSegs {
 			if n := s.relocDestSegs[dstID] - 1; n <= 0 {
 				delete(s.relocDestSegs, dstID)
+				delete(s.deferredManifestDecs, dstID)
 			} else {
 				s.relocDestSegs[dstID] = n
 			}
@@ -443,16 +444,8 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 	// Inside Apply (under applyMu), re-verify each entry against Pebble via a
 	// single sorted iterator merge BEFORE acquiring s.metaMu so concurrent
 	// DeleteItem, Cancel, or newer 0x79 overwrites can never resurrect or be clobbered.
-	type prevManState struct {
-		man     SegmentManifest
-		existed bool
-		dirty   bool
-	}
-	type dstRollbackState struct {
-		delta   manifestDelta
-		existed bool
-		dirty   bool
-	}
+	// In-memory manifests, DB counts, backlog, and remap updates are applied ONLY
+	// after applyIndex returns nil so a failed Apply never exposes uncommitted state.
 	var (
 		survivingCount     uint64
 		extraSkipped       uint64
@@ -460,16 +453,32 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		schedBytes         uint64
 		exactBytes         uint64
 		metaBytes          uint64
-		prevOldMan         prevManState
-		prevOldAcks        map[*indexedAck]ackSegment
-		prevDstMans        map[uint64]dstRollbackState
-		prevSrcGroupFilter *segIDFilter
-		prevSrcQueueFilter *segIDFilter
-		decCanceled        []staleCanceledEntry
 		relocApplySeq      uint64
-		mutatedMeta        bool
-		recordedRemap      bool
+		committedSurviving []relocatedEntry
+		committedCanceled  []staleCanceledEntry
+		committedDeltas    map[uint64]manifestDelta
+		committedMetaSnap  StoreMeta
+		markedApplyingSrc  bool
+		relocAck           = &indexedAck{}
+		registeredRelocAck bool
 	)
+	defer func() {
+		if markedApplyingSrc || registeredRelocAck {
+			s.metaMu.Lock()
+			if markedApplyingSrc {
+				delete(s.relocApplyingSrc, segID)
+				if _, exists := s.manifests[segID]; exists {
+					s.dirtyManifests[segID] = struct{}{}
+				}
+				markedApplyingSrc = false
+			}
+			if registeredRelocAck {
+				delete(s.indexedAcks, relocAck)
+				registeredRelocAck = false
+			}
+			s.metaMu.Unlock()
+		}
+	}()
 	curNextSegID := s.coldlog.NextSegID()
 	if err := s.applyIndex(func(w IndexWriter) error {
 		var (
@@ -484,7 +493,13 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		verifiedCanceled := make([]staleCanceledEntry, 0, len(staleCanceled))
 		extraSkipped = 0
 		deletedCanceledCnt = 0
-		decCanceled = nil
+		committedSurviving = nil
+		committedCanceled = nil
+		committedDeltas = nil
+		committedMetaSnap = StoreMeta{}
+		schedBytes = 0
+		exactBytes = 0
+		metaBytes = 0
 
 		type eligSnapshot struct {
 			exists bool
@@ -698,6 +713,10 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		eligDecs := make(map[eligKey]uint32)
 
 		for _, sc := range verifiedCanceled {
+			if !s.isCanceledMetaLocked(sc.queueID, sc.groupIDHash, sc.enqueueSeq, sc.flags) {
+				// Defense-in-depth: skip any entry whose cancel watermark is not committed.
+				continue
+			}
 			if sc.ownsOrder {
 				eligDecs[eligKey{atMS: sc.atMS, queueID: sc.queueID}]++
 			}
@@ -772,92 +791,40 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 			deltas[dstSeg] = d
 		}
 
-		// Record rollback state, then update s.manifests, DB counts, segment filters,
-		// and s.buildExcludedManifests atomically inside Apply.
-		if oldMan, ok := s.manifests[segID]; ok {
-			_, wasDirty := s.dirtyManifests[segID]
-			prevOldMan = prevManState{man: oldMan, existed: true, dirty: wasDirty}
-			prevOldAcks = nil
-			for ack := range s.indexedAcks {
-				if d, has := ack.segments[segID]; has {
-					if prevOldAcks == nil {
-						prevOldAcks = make(map[*indexedAck]ackSegment)
-					}
-					prevOldAcks[ack] = d
-				}
-			}
-		}
-		prevSrcGroupFilter = s.segGroupFilter[segID]
-		prevSrcQueueFilter = s.segQueueFilter[segID]
-		delete(s.manifests, segID)
-		delete(s.dirtyManifests, segID)
-		delete(s.sweptCancelSeq, segID)
-		delete(s.segGroupFilter, segID)
-		delete(s.segQueueFilter, segID)
-
-		for _, sc := range toDeleteCanceled {
-			s.decDBCountsMetaLocked(sc.queueID, sc.groupIDHash, sc.flags)
-			s.decBacklogMetaLocked(sc.queueID, sc.encodedLen)
-		}
-		decCanceled = toDeleteCanceled
-		deletedCanceledCnt = uint64(len(toDeleteCanceled))
-
-		for _, m := range surviving {
-			s.addSegFiltersMetaLocked(m.newRef.SegmentID, m.queueID, m.exactVal.GroupIDHash, m.exactVal.Flags)
-		}
-
-		prevDstMans = make(map[uint64]dstRollbackState, len(deltas))
+		// Compute merged destination manifests and StoreMeta snapshot WITHOUT
+		// mutating live s.manifests, DB counts, backlog, or remap maps before Apply commits.
 		mergedManifests := make(map[uint64]SegmentManifest, len(deltas))
+		relocAckSegs := make(map[uint64]ackSegment, len(deltas)+1)
+		relocAckSegs[segID] = ackSegment{}
+		metaSnap := s.storeMeta
 		for dstSeg, d := range deltas {
 			base, exists := s.manifests[dstSeg]
-			_, wasDirty := s.dirtyManifests[dstSeg]
-			prevDstMans[dstSeg] = dstRollbackState{delta: d, existed: exists, dirty: wasDirty}
 			merged := applyManifestDelta(base, exists, dstSeg, d)
-			s.manifests[dstSeg] = merged
 			pending, overlap := s.pendingIndexedAckDeltaMetaLocked(dstSeg)
 			if overlap {
 				mergedManifests[dstSeg] = applyAckDeltaToManifest(merged, pending)
-				s.dirtyManifests[dstSeg] = struct{}{}
 			} else {
 				mergedManifests[dstSeg] = merged
-				delete(s.dirtyManifests, dstSeg)
 			}
-			if dstSeg >= s.storeMeta.NextSegID {
-				s.storeMeta.NextSegID = dstSeg + 1
-			}
-			// Mark dstSeg swept up to relocStartMaxCancel only when dstSeg did not
-			// receive concurrent unswept writes from Spill/PutDirectCold.
-			if _, shared := watcher.sharedDstSegs[dstSeg]; !shared &&
-				s.pendingSegCounts[dstSeg] == 0 &&
-				s.flushingSegCounts[dstSeg] == 0 &&
-				s.cutRewriteSegCountMetaLocked(dstSeg) == 0 &&
-				relocStartMaxCancel > s.sweptCancelSeq[dstSeg] {
-				s.sweptCancelSeq[dstSeg] = relocStartMaxCancel
+			relocAckSegs[dstSeg] = ackSegment{addCount: d.liveCount, addBytes: d.liveBytes}
+			if dstSeg >= metaSnap.NextSegID {
+				metaSnap.NextSegID = dstSeg + 1
 			}
 		}
-		if curNextSegID > s.storeMeta.NextSegID {
-			s.storeMeta.NextSegID = curNextSegID
+		if curNextSegID > metaSnap.NextSegID {
+			metaSnap.NextSegID = curNextSegID
 		}
-		// Record oldRef -> newRef remap atomically in the same metaMu critical
-		// section as delete(s.manifests, segID) so concurrent pruneDeadRelocRemaps
-		// never sees a transient gap where segID is absent from both maps.
-		if len(surviving) > 0 {
-			byOffset := make(map[uint32]relocRemapEntry, len(surviving))
-			for _, m := range surviving {
-				byOffset[m.oldRef.Offset] = relocRemapEntry{
-					oldLen: m.oldRef.Length,
-					oldCRC: m.oldRef.CRC32C,
-					newRef: m.newRef,
-				}
-			}
-			dstSegs := make([]uint64, 0, len(deltas))
-			for dstSeg := range deltas {
-				dstSegs = append(dstSegs, dstSeg)
-			}
-			s.recordRelocRemapMetaLocked(segID, byOffset, dstSegs)
-			recordedRemap = true
+		if s.indexedAcks == nil {
+			s.indexedAcks = make(map[*indexedAck]struct{})
 		}
-		metaSnap := s.storeMeta
+		relocAck.segments = relocAckSegs
+		if len(eligDecs) > 0 {
+			relocAck.elig = eligDecs
+		} else {
+			relocAck.elig = nil
+		}
+		s.indexedAcks[relocAck] = struct{}{}
+		registeredRelocAck = true
 		if s.buildActive {
 			s.buildExcludedManifests[segID] = struct{}{}
 			for dstSeg := range deltas {
@@ -873,13 +840,21 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		if pinWAL == 0 {
 			pinWAL = preWAL
 		}
+		s.relocApplyingSrc[segID] = struct{}{}
+		markedApplyingSrc = true
 		s.recordDirtyApplyMetaLocked(pinWAL)
+		if len(toDeleteCanceled) > 0 {
+			s.recordExactDeleteApplyMetaLocked()
+		}
 		relocApplySeq = s.applySeq.Load()
-		s.scanHeadGen++
-		mutatedMeta = true
 		s.metaMu.Unlock()
 
+		committedSurviving = surviving
+		committedCanceled = toDeleteCanceled
+		committedDeltas = deltas
+		committedMetaSnap = metaSnap
 		survivingCount = uint64(len(surviving))
+		deletedCanceledCnt = uint64(len(toDeleteCanceled))
 
 		var (
 			oVal [OrderValLen]byte
@@ -969,53 +944,77 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 		}
 		return nil
 	}); err != nil {
-		if mutatedMeta {
-			s.metaMu.Lock()
-			if recordedRemap {
-				s.deleteRelocRemapMetaLocked(segID)
-			}
-			if prevOldMan.existed {
-				restored := prevOldMan.man
-				for ack, d := range prevOldAcks {
-					if ack.committed {
-						restored = applyAckDeltaToManifest(restored, d)
-					}
-				}
-				s.manifests[segID] = restored
-				if prevOldMan.dirty || len(prevOldAcks) > 0 {
-					s.dirtyManifests[segID] = struct{}{}
-				}
-			}
-			if prevSrcGroupFilter != nil {
-				s.segGroupFilter[segID] = prevSrcGroupFilter
-			}
-			if prevSrcQueueFilter != nil {
-				s.segQueueFilter[segID] = prevSrcQueueFilter
-			}
-			for _, sc := range decCanceled {
-				s.incDBCountsMetaLocked(sc.queueID, sc.groupIDHash, sc.flags)
-				s.queueBacklogBytes[sc.queueID] += int64(sc.encodedLen)
-			}
-			for dstSeg, prev := range prevDstMans {
-				if cur, ok := s.manifests[dstSeg]; ok {
-					cur.LiveCount -= min(cur.LiveCount, prev.delta.liveCount)
-					cur.LiveBytes -= min(cur.LiveBytes, prev.delta.liveBytes)
-					if !prev.existed && cur.LiveCount == 0 && cur.DeadCount == 0 {
-						delete(s.manifests, dstSeg)
-						delete(s.dirtyManifests, dstSeg)
-					} else {
-						s.manifests[dstSeg] = cur
-						if prev.dirty {
-							s.dirtyManifests[dstSeg] = struct{}{}
-						}
-					}
-				}
-			}
-			s.metaMu.Unlock()
-		}
 		return RelocateResult{}, err
 	}
 	applyCommitted = true
+
+	// Apply all in-memory manifest, count, backlog, filter, and remap updates
+	// atomically under metaMu ONLY after Pebble Apply committed.
+	s.metaMu.Lock()
+	if registeredRelocAck {
+		relocAck.committed = true
+		delete(s.indexedAcks, relocAck)
+		registeredRelocAck = false
+	}
+	delete(s.relocApplyingSrc, segID)
+	markedApplyingSrc = false
+	delete(s.manifests, segID)
+	delete(s.dirtyManifests, segID)
+	delete(s.sweptCancelSeq, segID)
+	delete(s.segGroupFilter, segID)
+	delete(s.segQueueFilter, segID)
+	for _, sc := range committedCanceled {
+		s.decDBCountsMetaLocked(sc.queueID, sc.groupIDHash, sc.flags)
+		s.decBacklogMetaLocked(sc.queueID, sc.encodedLen)
+	}
+	for _, m := range committedSurviving {
+		s.addSegFiltersMetaLocked(m.newRef.SegmentID, m.queueID, m.exactVal.GroupIDHash, m.exactVal.Flags)
+	}
+	for dstSeg, d := range committedDeltas {
+		base, exists := s.manifests[dstSeg]
+		s.manifests[dstSeg] = applyManifestDelta(base, exists, dstSeg, d)
+		hadDef := s.drainDeferredManifestDecMetaLocked(dstSeg)
+		if _, overlap := s.pendingIndexedAckDeltaMetaLocked(dstSeg); overlap {
+			s.dirtyManifests[dstSeg] = struct{}{}
+		} else if !hadDef && s.pendingSegCounts[dstSeg] == 0 && s.flushingSegCounts[dstSeg] == 0 {
+			delete(s.dirtyManifests, dstSeg)
+		}
+		if dstSeg >= s.storeMeta.NextSegID {
+			s.storeMeta.NextSegID = dstSeg + 1
+		}
+		// Mark dstSeg swept up to relocStartMaxCancel only when dstSeg did not
+		// receive concurrent unswept writes from Spill/PutDirectCold.
+		if _, shared := watcher.sharedDstSegs[dstSeg]; !shared &&
+			s.pendingSegCounts[dstSeg] == 0 &&
+			s.flushingSegCounts[dstSeg] == 0 &&
+			s.cutRewriteSegCountMetaLocked(dstSeg) == 0 &&
+			relocStartMaxCancel > s.sweptCancelSeq[dstSeg] {
+			s.sweptCancelSeq[dstSeg] = relocStartMaxCancel
+		}
+	}
+	if committedMetaSnap.NextSegID > s.storeMeta.NextSegID {
+		s.storeMeta.NextSegID = committedMetaSnap.NextSegID
+	}
+	// Record oldRef -> newRef remap atomically in the same metaMu critical
+	// section as delete(s.manifests, segID) so concurrent pruneDeadRelocRemaps
+	// never sees a transient gap where segID is absent from both maps.
+	if len(committedSurviving) > 0 {
+		byOffset := make(map[uint32]relocRemapEntry, len(committedSurviving))
+		for _, m := range committedSurviving {
+			byOffset[m.oldRef.Offset] = relocRemapEntry{
+				oldLen: m.oldRef.Length,
+				oldCRC: m.oldRef.CRC32C,
+				newRef: m.newRef,
+			}
+		}
+		dstSegs := make([]uint64, 0, len(committedDeltas))
+		for dstSeg := range committedDeltas {
+			dstSegs = append(dstSegs, dstSeg)
+		}
+		s.recordRelocRemapMetaLocked(segID, byOffset, dstSegs)
+	}
+	s.scanHeadGen++
+	s.metaMu.Unlock()
 
 	if deletedCanceledCnt > 0 {
 		s.bloomDeletes.Add(deletedCanceledCnt)
@@ -1042,6 +1041,12 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 	if !dead {
 		// GC will re-verify segID once its remaining references are gone.
 	} else if deferFlush {
+		// Capture applySeq AFTER proveSegmentDead so any Pebble delete that
+		// landed between relocApplySeq and the dead proof is flushed before
+		// FinalizeRecycledSegments unlinks segID.
+		if postProofApplySeq := s.applySeq.Load(); postProofApplySeq > relocApplySeq {
+			relocApplySeq = postProofApplySeq
+		}
 		// Defer physical unlink until the caller flushes Pebble and invokes
 		// FinalizeRecycledSegments; keep h pinned so segID stays protected.
 		s.metaMu.Lock()

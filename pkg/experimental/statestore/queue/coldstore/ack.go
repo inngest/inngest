@@ -29,8 +29,19 @@ type indexedAck struct {
 }
 
 type ackSegment struct {
-	count uint32
-	bytes uint64
+	count    uint32
+	bytes    uint64
+	addCount uint32
+	addBytes uint64
+}
+
+func mergeAckSegment(a, b ackSegment) ackSegment {
+	return ackSegment{
+		count:    a.count + b.count,
+		bytes:    a.bytes + b.bytes,
+		addCount: a.addCount + b.addCount,
+		addBytes: a.addBytes + b.addBytes,
+	}
 }
 
 type eligCount struct {
@@ -65,19 +76,101 @@ func (s *Store) pendingIndexedAckDeltaMetaLocked(segID uint64) (ackSegment, bool
 	var overlap bool
 	for ack := range s.indexedAcks {
 		if d, ok := ack.segments[segID]; ok {
-			total.count += d.count
-			total.bytes += d.bytes
+			total = mergeAckSegment(total, d)
 			overlap = true
 		}
+	}
+	if def, ok := s.deferredManifestDecs[segID]; ok && (def.count > 0 || def.bytes > 0) {
+		total = mergeAckSegment(total, def)
+		overlap = true
 	}
 	return total, overlap
 }
 
 func applyAckDeltaToManifest(m SegmentManifest, d ackSegment) SegmentManifest {
+	m.LiveCount += d.addCount
+	m.LiveBytes += d.addBytes
 	m.LiveCount -= min(m.LiveCount, d.count)
 	m.LiveBytes -= min(m.LiveBytes, d.bytes)
 	m.DeadCount += d.count
 	return m
+}
+
+// applyPostCommitManifestDecMetaLocked applies a committed decrement d to
+// s.manifests[segID]. If s.manifests[segID] has not yet received a concurrent
+// post-commit add (from relocateSegment or CommitCheckpointCut), any unapplied
+// remainder is parked in s.deferredManifestDecs[segID] so it is never lost to
+// clamping and is drained atomically when the adder retires.
+func (s *Store) applyPostCommitManifestDecMetaLocked(segID uint64, d ackSegment) {
+	if segID == 0 || (d.count == 0 && d.bytes == 0) {
+		return
+	}
+	hasPendingAdd := s.relocDestSegs[segID] > 0
+	if !hasPendingAdd {
+		for ack := range s.indexedAcks {
+			if segD, ok := ack.segments[segID]; ok && (segD.addCount > 0 || segD.addBytes > 0) {
+				hasPendingAdd = true
+				break
+			}
+		}
+	}
+	if m, exists := s.manifests[segID]; exists {
+		applyCount := min(m.LiveCount, d.count)
+		applyBytes := min(m.LiveBytes, d.bytes)
+		m.LiveCount -= applyCount
+		m.LiveBytes -= applyBytes
+		remCount := d.count - applyCount
+		remBytes := d.bytes - applyBytes
+		if (remCount > 0 || remBytes > 0) && hasPendingAdd {
+			m.DeadCount += applyCount
+			s.manifests[segID] = m
+			cur := s.deferredManifestDecs[segID]
+			cur.count += remCount
+			cur.bytes += remBytes
+			s.deferredManifestDecs[segID] = cur
+			s.dirtyManifests[segID] = struct{}{}
+		} else {
+			m.DeadCount += d.count
+			s.manifests[segID] = m
+		}
+		return
+	}
+	if hasPendingAdd {
+		cur := s.deferredManifestDecs[segID]
+		cur.count += d.count
+		cur.bytes += d.bytes
+		s.deferredManifestDecs[segID] = cur
+		s.dirtyManifests[segID] = struct{}{}
+	}
+}
+
+// drainDeferredManifestDecMetaLocked drains any parked decrements for segID
+// into s.manifests[segID] after a post-commit adder updates s.manifests[segID].
+func (s *Store) drainDeferredManifestDecMetaLocked(segID uint64) bool {
+	def, ok := s.deferredManifestDecs[segID]
+	if !ok || (def.count == 0 && def.bytes == 0) {
+		delete(s.deferredManifestDecs, segID)
+		return false
+	}
+	m, exists := s.manifests[segID]
+	if !exists {
+		return false
+	}
+	applyCount := min(m.LiveCount, def.count)
+	applyBytes := min(m.LiveBytes, def.bytes)
+	m.LiveCount -= applyCount
+	m.LiveBytes -= applyBytes
+	m.DeadCount += applyCount
+	s.manifests[segID] = m
+	remCount := def.count - applyCount
+	remBytes := def.bytes - applyBytes
+	if remCount == 0 && remBytes == 0 {
+		delete(s.deferredManifestDecs, segID)
+	} else {
+		s.deferredManifestDecs[segID] = ackSegment{count: remCount, bytes: remBytes}
+	}
+	s.dirtyManifests[segID] = struct{}{}
+	return true
 }
 
 // seekForward positions it at targetKey assuming targetKey is strictly
@@ -622,17 +715,24 @@ func (s *Store) tryDeleteIndexedBatchDirect(ctx context.Context, items []ColdIte
 			}
 
 			for segID, d := range segments {
+				if _, relocating := s.relocApplyingSrc[segID]; relocating {
+					return errNotIndexed
+				}
+				if _, proving := s.provingDeadSegs[segID]; proving {
+					return errNotIndexed
+				}
 				m, ok := s.manifests[segID]
 				if !ok {
 					return errNotIndexed
 				}
 				pending, overlap := s.pendingIndexedAckDeltaMetaLocked(segID)
-				if m.LiveCount < pending.count || m.LiveCount-pending.count < d.count ||
-					m.LiveBytes < pending.bytes || m.LiveBytes-pending.bytes < d.bytes {
+				availCount := uint64(m.LiveCount) + uint64(pending.addCount)
+				availBytes := m.LiveBytes + pending.addBytes
+				if availCount < uint64(pending.count) || availCount-uint64(pending.count) < uint64(d.count) ||
+					availBytes < pending.bytes || availBytes-pending.bytes < d.bytes {
 					return errNotIndexed
 				}
-				m = applyAckDeltaToManifest(m, pending)
-				m = applyAckDeltaToManifest(m, d)
+				m = applyAckDeltaToManifest(m, mergeAckSegment(pending, d))
 				if overlap {
 					s.dirtyManifests[segID] = struct{}{}
 				}
@@ -650,6 +750,7 @@ func (s *Store) tryDeleteIndexedBatchDirect(ctx context.Context, items []ColdIte
 			}
 			scratch.scanGen = s.scanHeadGen
 			s.recordDirtyApplyMetaLocked(walSeq)
+			s.recordExactDeleteApplyMetaLocked()
 			return nil
 		}(); err != nil {
 			return err
@@ -689,20 +790,10 @@ func (s *Store) tryDeleteIndexedBatchDirect(ctx context.Context, items []ColdIte
 	delete(s.indexedAcks, batch)
 	scratch.registered = false
 	for segID, d := range segments {
-		if m, exists := s.manifests[segID]; exists {
-			m.LiveCount -= min(m.LiveCount, d.count)
-			m.LiveBytes -= min(m.LiveBytes, d.bytes)
-			m.DeadCount += d.count
-			s.manifests[segID] = m
-		}
+		s.applyPostCommitManifestDecMetaLocked(segID, d)
 	}
 	for i, item := range items {
-		n := int64(metas[i].encodedLen)
-		if s.queueBacklogBytes[item.QueueID] <= n {
-			delete(s.queueBacklogBytes, item.QueueID)
-		} else {
-			s.queueBacklogBytes[item.QueueID] -= n
-		}
+		s.decBacklogMetaLocked(item.QueueID, metas[i].encodedLen)
 		s.decDBCountsMetaLocked(item.QueueID, metas[i].groupIDHash, metas[i].flags)
 	}
 	s.bloomDeletes.Add(uint64(len(items)))

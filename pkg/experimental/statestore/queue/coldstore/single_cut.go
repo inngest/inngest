@@ -620,12 +620,15 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		s.metaMu.Unlock()
 		return ErrClosed
 	}
-	if cut.CutSeq < s.appliedCutSeq || (cut.CutSeq == s.appliedCutSeq && cut.CutGen <= s.appliedCutGen) {
+	if !s.buildActive && !s.cutCommitActive &&
+		(cut.CutSeq < s.appliedCutSeq || (cut.CutSeq == s.appliedCutSeq && cut.CutGen <= s.appliedCutGen)) {
 		if s.inFlightCut != nil && s.inFlightCutSeq == cut.CutSeq && s.inFlightCutGen == cut.CutGen {
+			s.ingestEpoch.Add(1)
 			s.inFlightCut = nil
 			s.inFlightCutSeq = 0
 			s.inFlightCutGen = 0
 			s.overlayGroupCancelCount.Store(int64(s.overlayGroupCancelCountMetaLocked()))
+			s.flushEpoch.Store(s.ingestEpoch.Load())
 		}
 		if cut.CutSeq > s.durableCutSeq {
 			s.durableCutSeq = cut.CutSeq
@@ -666,12 +669,15 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		s.metaMu.Unlock()
 		return ErrClosed
 	}
-	if cut.CutSeq < s.appliedCutSeq || (cut.CutSeq == s.appliedCutSeq && cut.CutGen <= s.appliedCutGen) {
+	if !s.buildActive && !s.cutCommitActive &&
+		(cut.CutSeq < s.appliedCutSeq || (cut.CutSeq == s.appliedCutSeq && cut.CutGen <= s.appliedCutGen)) {
 		if s.inFlightCut != nil && s.inFlightCutSeq == cut.CutSeq && s.inFlightCutGen == cut.CutGen {
+			s.ingestEpoch.Add(1)
 			s.inFlightCut = nil
 			s.inFlightCutSeq = 0
 			s.inFlightCutGen = 0
 			s.overlayGroupCancelCount.Store(int64(s.overlayGroupCancelCountMetaLocked()))
+			s.flushEpoch.Store(s.ingestEpoch.Load())
 		}
 		if cut.CutSeq > s.durableCutSeq {
 			s.durableCutSeq = cut.CutSeq
@@ -690,8 +696,21 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 	s.cutCommitDone = cutDone
 	beforeApplyHook := s.beforeCommitCutApplyHook
 	s.metaMu.Unlock()
+	cutAck := &indexedAck{}
+	registeredCutAck := false
 	defer func() {
 		s.metaMu.Lock()
+		if registeredCutAck {
+			delete(s.indexedAcks, cutAck)
+			registeredCutAck = false
+		}
+		if s.cutApplyDone != nil {
+			if ie := s.ingestEpoch.Load(); s.flushEpoch.Load() < ie {
+				s.flushEpoch.Store(ie)
+			}
+			close(s.cutApplyDone)
+			s.cutApplyDone = nil
+		}
 		s.cutCommitActive = false
 		close(cutDone)
 		s.cutCommitDone = nil
@@ -737,33 +756,22 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		minSeq uint64
 		maxSeq uint64
 	}
-	type manRollbackDelta struct {
-		liveCountDelta int64
-		deadCountDelta int64
-		liveBytesDelta int64
-		created        bool
-		prevDirty      bool
-	}
-
 	var (
-		alreadyApplied    bool
-		appliedGroupC     []DeferredCancelEntry
-		appliedBulkC      []DeferredCancelEntry
-		mutatedMeta       bool
-		manDeltas         map[uint64]manRollbackDelta
-		prevGroupCancels  map[uint64]uint64
-		prevBulkCancels   map[uint64]uint64
-		prevAppliedCut    uint64
-		prevAppliedCutGen uint64
-		prevAppliedApplyS uint64
-		newAppliedGen     uint64
-		appliedDBQueueD   map[uint64]int64
-		appliedDBGroupD   map[uint64]int64
-		appliedBacklogD   map[uint64]int64
-		bloomDelCount     uint64
-		schedBytes        uint64
-		exactBytes        uint64
-		metaBytes         uint64
+		alreadyApplied          bool
+		appliedGroupC           []DeferredCancelEntry
+		appliedBulkC            []DeferredCancelEntry
+		committedDelRows        []deletedDBRow
+		committedRewritePlans   []rewriteDBPlan
+		committedOrderRewrites  []ColdItem
+		committedTouchedSegs    []uint64
+		committedWrittenManSegs map[uint64]struct{}
+		committedMetaNextSegID  uint64
+		cutApplySeq             uint64
+		newAppliedGen           uint64
+		bloomDelCount           uint64
+		schedBytes              uint64
+		exactBytes              uint64
+		metaBytes               uint64
 	)
 
 	curNextSegID := s.coldlog.NextSegID()
@@ -772,14 +780,14 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		alreadyApplied = false
 		appliedGroupC = nil
 		appliedBulkC = nil
-		mutatedMeta = false
-		manDeltas = nil
-		prevGroupCancels = nil
-		prevBulkCancels = nil
+		committedDelRows = nil
+		committedRewritePlans = nil
+		committedOrderRewrites = nil
+		committedTouchedSegs = nil
+		committedWrittenManSegs = nil
+		committedMetaNextSegID = 0
+		cutApplySeq = 0
 		newAppliedGen = 0
-		appliedDBQueueD = nil
-		appliedDBGroupD = nil
-		appliedBacklogD = nil
 		bloomDelCount = 0
 		schedBytes = 0
 		exactBytes = 0
@@ -795,10 +803,12 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		if cut.CutSeq < s.appliedCutSeq || (cut.CutSeq == s.appliedCutSeq && cut.CutGen <= s.appliedCutGen) {
 			alreadyApplied = true
 			if s.inFlightCut != nil && s.inFlightCutSeq == cut.CutSeq && s.inFlightCutGen == cut.CutGen {
+				s.ingestEpoch.Add(1)
 				s.inFlightCut = nil
 				s.inFlightCutSeq = 0
 				s.inFlightCutGen = 0
 				s.overlayGroupCancelCount.Store(int64(s.overlayGroupCancelCountMetaLocked()))
+				s.flushEpoch.Store(s.ingestEpoch.Load())
 			}
 			if cut.CutSeq > s.durableCutSeq {
 				s.durableCutSeq = cut.CutSeq
@@ -1177,8 +1187,9 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 			})
 		}
 
-		// Phase C: Update in-memory manifests, DB counts, backlog, cancels,
-		// scanHeadFloor, and WAL pin atomically under metaMu.
+		// Phase C: Compute updated manifests, StoreMeta snapshot, WAL pin, and
+		// bump ingestEpoch under metaMu WITHOUT mutating live s.manifests, DB
+		// counts, backlog, cancels, or appliedCutSeq before Apply commits.
 		var (
 			manifestsToWrite []SegmentManifest
 			writeStoreMeta   bool
@@ -1190,197 +1201,150 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 			return ErrClosed
 		}
 
-		type prevManSnap struct {
-			man     SegmentManifest
-			existed bool
-			dirty   bool
-		}
-		beforeMans := make(map[uint64]prevManSnap)
-		recordPrevMan := func(segID uint64) {
-			if segID == 0 {
-				return
-			}
-			if _, seen := beforeMans[segID]; seen {
-				return
-			}
-			m, existed := s.manifests[segID]
-			_, wasDirty := s.dirtyManifests[segID]
-			beforeMans[segID] = prevManSnap{man: m, existed: existed, dirty: wasDirty}
-		}
-
-		appliedDBQueueD = make(map[uint64]int64)
-		appliedDBGroupD = make(map[uint64]int64)
-		appliedBacklogD = make(map[uint64]int64)
+		metaBaseMans := make(map[uint64]SegmentManifest)
+		segRecordCounts := make(map[uint64]uint64)
+		cutSegDeltas := make(map[uint64]ackSegment)
 		touchedSegs := make(map[uint64]struct{})
+		loadMetaBase := func(segID uint64) (SegmentManifest, bool) {
+			if m, ok := metaBaseMans[segID]; ok {
+				return m, true
+			}
+			m, ok := s.manifests[segID]
+			return m, ok
+		}
 
 		for _, dr := range delDBRows {
 			if dr.segID != 0 {
-				recordPrevMan(dr.segID)
-				if m, ok := s.manifests[dr.segID]; ok {
-					if m.LiveCount > 0 {
-						m.LiveCount--
-					}
-					m.DeadCount++
-					if uint64(dr.encodedLen) <= m.LiveBytes {
-						m.LiveBytes -= uint64(dr.encodedLen)
-					} else {
-						m.LiveBytes = 0
-					}
-					s.manifests[dr.segID] = m
+				cd := cutSegDeltas[dr.segID]
+				cd.count++
+				cd.bytes += uint64(dr.encodedLen)
+				cutSegDeltas[dr.segID] = cd
+				if _, ok := loadMetaBase(dr.segID); ok {
 					touchedSegs[dr.segID] = struct{}{}
 				}
-			}
-			if dr.decDBCounts {
-				s.decDBCountsMetaLocked(dr.queueID, dr.groupIDHash, dr.flags)
-				if dr.queueID != 0 {
-					appliedDBQueueD[dr.queueID]--
-				}
-				if dr.groupIDHash != 0 && dr.flags&queue.ItemFlagFinalize == 0 {
-					appliedDBGroupD[dr.groupIDHash]--
-				}
-			}
-			if dr.encodedLen > 0 {
-				s.decBacklogMetaLocked(dr.queueID, dr.encodedLen)
-				appliedBacklogD[dr.queueID] -= int64(dr.encodedLen)
-			}
-		}
-
-		prevGroupCancels = make(map[uint64]uint64, len(appliedGroupC))
-		prevBulkCancels = make(map[uint64]uint64, len(appliedBulkC))
-		for _, gc := range appliedGroupC {
-			prevGroupCancels[gc.ID] = s.groupCancels[gc.ID]
-			if gc.CancelSeq > s.groupCancels[gc.ID] {
-				s.groupCancels[gc.ID] = gc.CancelSeq
-			}
-			if gc.CancelSeq > s.maxCancelSeq {
-				s.maxCancelSeq = gc.CancelSeq
-			}
-		}
-		if len(appliedGroupC) > 0 {
-			s.groupCancelCount.Store(int64(len(s.groupCancels)))
-		}
-		for _, bc := range appliedBulkC {
-			prevBulkCancels[bc.ID] = s.bulkCancels[bc.ID]
-			if bc.CancelSeq > s.bulkCancels[bc.ID] {
-				s.bulkCancels[bc.ID] = bc.CancelSeq
-			}
-			if bc.CancelSeq > s.maxCancelSeq {
-				s.maxCancelSeq = bc.CancelSeq
 			}
 		}
 
 		for _, plan := range rewritePlans {
 			rw := plan.item
-			if plan.netNewDB {
-				s.incDBCountsMetaLocked(rw.QueueID, rw.GroupIDHash, rw.Flags)
-				if rw.QueueID != 0 {
-					appliedDBQueueD[rw.QueueID]++
-				}
-				if rw.GroupIDHash != 0 && rw.Flags&queue.ItemFlagFinalize == 0 {
-					appliedDBGroupD[rw.GroupIDHash]++
-				}
-			} else if plan.hadOverwrite {
-				prevCounted := plan.overwritePrevGroup != 0 && plan.overwritePrevFlags&queue.ItemFlagFinalize == 0
-				newCounted := rw.GroupIDHash != 0 && rw.Flags&queue.ItemFlagFinalize == 0
-				if prevCounted && (!newCounted || plan.overwritePrevGroup != rw.GroupIDHash) {
-					if n := s.dbGroupCount[plan.overwritePrevGroup] - 1; n <= 0 {
-						delete(s.dbGroupCount, plan.overwritePrevGroup)
-					} else {
-						s.dbGroupCount[plan.overwritePrevGroup] = n
-					}
-					appliedDBGroupD[plan.overwritePrevGroup]--
-				}
-				if newCounted && (!prevCounted || plan.overwritePrevGroup != rw.GroupIDHash) {
-					s.dbGroupCount[rw.GroupIDHash]++
-					appliedDBGroupD[rw.GroupIDHash]++
-				}
-			}
-
 			if rw.Ref.SegmentID != 0 {
-				recordPrevMan(rw.Ref.SegmentID)
 				if plan.addManifestBacklog {
 					kind := StreamKindImmediate
 					if plan.hasSegInfo && plan.segInfo.StreamKind != 0 {
 						kind = plan.segInfo.StreamKind
 					}
-					s.recordManifestAddMetaLocked(kind, rw)
-					if plan.hasSegInfo {
-						m := s.manifests[rw.Ref.SegmentID]
-						if plan.segInfo.RecordCount >= uint64(m.LiveCount) {
-							m.DeadCount = uint32(plan.segInfo.RecordCount - uint64(m.LiveCount))
-						} else {
-							m.DeadCount = 0
+					m, ok := loadMetaBase(rw.Ref.SegmentID)
+					if !ok {
+						m = SegmentManifest{
+							SegmentID:     rw.Ref.SegmentID,
+							StreamKind:    kind,
+							MinWALSeq:     rw.WALSeq,
+							MaxWALSeq:     rw.WALSeq,
+							MinAtMS:       rw.AtMS,
+							MaxAtMS:       rw.AtMS,
+							MinEnqueueSeq: rw.EnqueueSeq,
 						}
-						s.manifests[rw.Ref.SegmentID] = m
+					} else {
+						if rw.WALSeq > 0 {
+							if m.MinWALSeq == 0 || rw.WALSeq < m.MinWALSeq {
+								m.MinWALSeq = rw.WALSeq
+							}
+							if rw.WALSeq > m.MaxWALSeq {
+								m.MaxWALSeq = rw.WALSeq
+							}
+						}
+						if rw.EnqueueSeq > 0 && (m.MinEnqueueSeq == 0 || rw.EnqueueSeq < m.MinEnqueueSeq) {
+							m.MinEnqueueSeq = rw.EnqueueSeq
+						}
+						if rw.AtMS < m.MinAtMS {
+							m.MinAtMS = rw.AtMS
+						}
+						if rw.AtMS > m.MaxAtMS {
+							m.MaxAtMS = rw.AtMS
+						}
 					}
-					if rw.EncodedLen > 0 {
-						s.queueBacklogBytes[rw.QueueID] += int64(rw.EncodedLen)
-						appliedBacklogD[rw.QueueID] += int64(rw.EncodedLen)
+					metaBaseMans[rw.Ref.SegmentID] = m
+					if plan.hasSegInfo {
+						segRecordCounts[rw.Ref.SegmentID] = plan.segInfo.RecordCount
 					}
+					cd := cutSegDeltas[rw.Ref.SegmentID]
+					cd.addCount++
+					cd.addBytes += uint64(rw.EncodedLen)
+					cutSegDeltas[rw.Ref.SegmentID] = cd
 				}
 				touchedSegs[rw.Ref.SegmentID] = struct{}{}
-				s.addSegFiltersMetaLocked(rw.Ref.SegmentID, rw.QueueID, rw.GroupIDHash, rw.Flags)
 			}
-			s.addBloomMetaLocked(rw.QueueID, rw.ItemKey)
-			s.rewindScanHeadFloorMetaLocked(rw.QueueID, rw.AtMS, rw.ItemKey)
 		}
 
-		// Also persist any dirty manifests referenced by rewrites or deleted rows.
+		// Also persist any touched manifests referenced by rewrites or deleted rows.
+		writtenManSegs := make(map[uint64]struct{}, len(touchedSegs))
 		if len(touchedSegs) > 0 {
 			segIDs := make([]uint64, 0, len(touchedSegs))
 			for segID := range touchedSegs {
 				segIDs = append(segIDs, segID)
 			}
 			slices.Sort(segIDs)
+			committedTouchedSegs = segIDs
 			manifestsToWrite = make([]SegmentManifest, 0, len(segIDs))
 			for _, segID := range segIDs {
-				m, ok := s.manifests[segID]
+				if _, relocating := s.relocApplyingSrc[segID]; relocating {
+					continue
+				}
+				if _, proving := s.provingDeadSegs[segID]; proving {
+					continue
+				}
+				m, ok := loadMetaBase(segID)
 				if !ok {
 					continue
 				}
-				pending, overlap := s.pendingIndexedAckDeltaMetaLocked(segID)
-				if overlap {
-					manifestsToWrite = append(manifestsToWrite, applyAckDeltaToManifest(m, pending))
-					s.dirtyManifests[segID] = struct{}{}
-				} else {
-					manifestsToWrite = append(manifestsToWrite, m)
-					delete(s.dirtyManifests, segID)
+				pending, _ := s.pendingIndexedAckDeltaMetaLocked(segID)
+				combined := mergeAckSegment(pending, cutSegDeltas[segID])
+				m = applyAckDeltaToManifest(m, combined)
+				if recCnt, hasRec := segRecordCounts[segID]; hasRec {
+					if recCnt >= uint64(m.LiveCount) {
+						m.DeadCount = uint32(recCnt - uint64(m.LiveCount))
+					} else {
+						m.DeadCount = 0
+					}
 				}
+				manifestsToWrite = append(manifestsToWrite, m)
+				writtenManSegs[segID] = struct{}{}
 				if s.buildActive {
 					s.buildExcludedManifests[segID] = struct{}{}
 				}
 			}
 		}
-
-		if len(beforeMans) > 0 {
-			manDeltas = make(map[uint64]manRollbackDelta, len(beforeMans))
-			for segID, before := range beforeMans {
-				after, existsAfter := s.manifests[segID]
-				if !existsAfter && !before.existed {
-					continue
-				}
-				manDeltas[segID] = manRollbackDelta{
-					liveCountDelta: int64(after.LiveCount) - int64(before.man.LiveCount),
-					deadCountDelta: int64(after.DeadCount) - int64(before.man.DeadCount),
-					liveBytesDelta: int64(after.LiveBytes) - int64(before.man.LiveBytes),
-					created:        !before.existed && existsAfter,
-					prevDirty:      before.dirty,
-				}
+		if len(cutSegDeltas) > 0 || len(touchedEligs) > 0 {
+			if s.indexedAcks == nil {
+				s.indexedAcks = make(map[*indexedAck]struct{})
 			}
+			cutAck.segments = cutSegDeltas
+			if len(touchedEligs) > 0 {
+				cutAck.elig = make(map[eligKey]uint32, len(touchedEligs))
+				for _, el := range touchedEligs {
+					cutAck.elig[el]++
+				}
+			} else {
+				cutAck.elig = nil
+			}
+			s.indexedAcks[cutAck] = struct{}{}
+			registeredCutAck = true
 		}
+		committedWrittenManSegs = writtenManSegs
 
-		if curNextSegID > s.storeMeta.NextSegID {
-			s.storeMeta.NextSegID = curNextSegID
+		metaSnap = s.storeMeta
+		if curNextSegID > metaSnap.NextSegID {
+			metaSnap.NextSegID = curNextSegID
 			writeStoreMeta = true
 		}
 		for _, plan := range rewritePlans {
-			if plan.item.Ref.SegmentID >= s.storeMeta.NextSegID {
-				s.storeMeta.NextSegID = plan.item.Ref.SegmentID + 1
+			if plan.item.Ref.SegmentID >= metaSnap.NextSegID {
+				metaSnap.NextSegID = plan.item.Ref.SegmentID + 1
 				writeStoreMeta = true
 			}
 		}
 		if writeStoreMeta {
-			metaSnap = s.storeMeta
+			committedMetaNextSegID = metaSnap.NextSegID
 			if s.buildActive {
 				s.buildExcludeStoreMeta = true
 			}
@@ -1391,17 +1355,32 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 				s.buildModifiedElig[el] = struct{}{}
 			}
 		}
+		// Bump ingestEpoch before Apply commits and open cutApplyDone so
+		// concurrent readers wait or retry instead of observing a torn cut
+		// between Pebble and inFlightCut.
+		s.ingestEpoch.Add(1)
+		if s.cutApplyDone == nil {
+			s.cutApplyDone = make(chan struct{})
+		}
 		s.scanHeadGen++
+		if len(s.scanHeadFloor) > 0 {
+			for _, rw := range orderRewriteList {
+				if floor, ok := s.scanHeadFloor[rw.QueueID]; ok && compareScanOrderFloor(rw.AtMS, rw.ItemKey, floor) < 0 {
+					s.scanHeadFloor[rw.QueueID] = scanOrderFloor{atMS: rw.AtMS, itemKey: rw.ItemKey}
+				}
+			}
+		}
 		s.recordDirtyApplyMetaLocked(s.storeMeta.AppliedWALSeq)
-		prevAppliedCut = s.appliedCutSeq
-		prevAppliedCutGen = s.appliedCutGen
-		prevAppliedApplyS = s.appliedCutApplySeq
+		if len(exactDelList) > 0 {
+			s.recordExactDeleteApplyMetaLocked()
+		}
+		cutApplySeq = s.applySeq.Load()
 		newAppliedGen = max(s.appliedCutGen, cut.CutGen)
-		s.appliedCutSeq = cut.CutSeq
-		s.appliedCutGen = newAppliedGen
-		s.appliedCutApplySeq = s.applySeq.Load()
-		mutatedMeta = true
 		s.metaMu.Unlock()
+
+		committedDelRows = delDBRows
+		committedRewritePlans = rewritePlans
+		committedOrderRewrites = orderRewriteList
 
 		// Phase D: Write atomic Pebble batch in exact Single-Cut order:
 		// 1. Deletes (0x79, 0x7B) -> 2. Cancels (0x7C|0x02, 0x7C|0x03) ->
@@ -1528,95 +1507,120 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		return nil
 	})
 	if err != nil {
-		if mutatedMeta {
-			s.metaMu.Lock()
-			// Roll back manifests by delta so concurrent puts/deletes are preserved.
-			for segID, rd := range manDeltas {
-				cur, ok := s.manifests[segID]
-				if !ok {
-					continue
-				}
-				newLive := int64(cur.LiveCount) - rd.liveCountDelta
-				if newLive < 0 {
-					newLive = 0
-				}
-				newDead := int64(cur.DeadCount) - rd.deadCountDelta
-				if newDead < 0 {
-					newDead = 0
-				}
-				newBytes := int64(cur.LiveBytes) - rd.liveBytesDelta
-				if newBytes < 0 {
-					newBytes = 0
-				}
-				if rd.created && newLive == 0 && newDead == 0 {
-					delete(s.manifests, segID)
-					delete(s.dirtyManifests, segID)
-				} else {
-					cur.LiveCount = uint32(newLive)
-					cur.DeadCount = uint32(newDead)
-					cur.LiveBytes = uint64(newBytes)
-					s.manifests[segID] = cur
-					if rd.prevDirty {
-						s.dirtyManifests[segID] = struct{}{}
-					}
-				}
-			}
-			for qID, d := range appliedDBQueueD {
-				if n := s.dbQueueCount[qID] - d; n <= 0 {
-					delete(s.dbQueueCount, qID)
-				} else {
-					s.dbQueueCount[qID] = n
-				}
-			}
-			for gHash, d := range appliedDBGroupD {
-				if n := s.dbGroupCount[gHash] - d; n <= 0 {
-					delete(s.dbGroupCount, gHash)
-				} else {
-					s.dbGroupCount[gHash] = n
-				}
-			}
-			for qID, d := range appliedBacklogD {
-				if n := s.queueBacklogBytes[qID] - d; n <= 0 {
-					delete(s.queueBacklogBytes, qID)
-				} else {
-					s.queueBacklogBytes[qID] = n
-				}
-			}
-			for id, prev := range prevGroupCancels {
-				if prev == 0 {
-					delete(s.groupCancels, id)
-				} else {
-					s.groupCancels[id] = prev
-				}
-			}
-			if len(prevGroupCancels) > 0 {
-				s.groupCancelCount.Store(int64(len(s.groupCancels)))
-			}
-			for id, prev := range prevBulkCancels {
-				if prev == 0 {
-					delete(s.bulkCancels, id)
-				} else {
-					s.bulkCancels[id] = prev
-				}
-			}
-			// Never regress monotonic s.maxCancelSeq or s.storeMeta.NextSegID on rollback.
-			if s.appliedCutSeq == cut.CutSeq && s.appliedCutGen == newAppliedGen {
-				s.appliedCutSeq = prevAppliedCut
-				s.appliedCutGen = prevAppliedCutGen
-				s.appliedCutApplySeq = prevAppliedApplyS
-			}
-			s.metaMu.Unlock()
-		}
 		return err
 	}
 	if alreadyApplied {
 		return nil
 	}
 
-	// Atomically drop inFlightCut and advance durableCutSeq now that Pebble has
-	// the committed batch visible to all readers, and prune any un-flushed
-	// pending/buffered copies covered by cut.Deletes or newly committed cancels.
+	// Atomically apply all in-memory manifest, count, backlog, cancel, rewrite,
+	// and watermark updates, drop inFlightCut, prune superseded unflushed items,
+	// and advance flushEpoch under ONE metaMu lock now that Pebble Apply committed.
 	s.metaMu.Lock()
+	if registeredCutAck {
+		cutAck.committed = true
+		delete(s.indexedAcks, cutAck)
+		registeredCutAck = false
+	}
+	var addedSegs map[uint64]struct{}
+	for _, plan := range committedRewritePlans {
+		rw := plan.item
+		if plan.netNewDB {
+			s.incDBCountsMetaLocked(rw.QueueID, rw.GroupIDHash, rw.Flags)
+		} else if plan.hadOverwrite {
+			prevCounted := plan.overwritePrevGroup != 0 && plan.overwritePrevFlags&queue.ItemFlagFinalize == 0
+			newCounted := rw.GroupIDHash != 0 && rw.Flags&queue.ItemFlagFinalize == 0
+			if prevCounted && (!newCounted || plan.overwritePrevGroup != rw.GroupIDHash) {
+				if n := s.dbGroupCount[plan.overwritePrevGroup] - 1; n <= 0 {
+					delete(s.dbGroupCount, plan.overwritePrevGroup)
+				} else {
+					s.dbGroupCount[plan.overwritePrevGroup] = n
+				}
+			}
+			if newCounted && (!prevCounted || plan.overwritePrevGroup != rw.GroupIDHash) {
+				s.dbGroupCount[rw.GroupIDHash]++
+			}
+		}
+		if rw.Ref.SegmentID != 0 {
+			if plan.addManifestBacklog {
+				kind := StreamKindImmediate
+				if plan.hasSegInfo && plan.segInfo.StreamKind != 0 {
+					kind = plan.segInfo.StreamKind
+				}
+				s.recordManifestAddMetaLocked(kind, rw)
+				if plan.hasSegInfo {
+					m := s.manifests[rw.Ref.SegmentID]
+					if plan.segInfo.RecordCount >= uint64(m.LiveCount) {
+						m.DeadCount = uint32(plan.segInfo.RecordCount - uint64(m.LiveCount))
+					} else {
+						m.DeadCount = 0
+					}
+					s.manifests[rw.Ref.SegmentID] = m
+				}
+				if addedSegs == nil {
+					addedSegs = make(map[uint64]struct{})
+				}
+				addedSegs[rw.Ref.SegmentID] = struct{}{}
+				if rw.EncodedLen > 0 {
+					s.queueBacklogBytes[rw.QueueID] += int64(rw.EncodedLen)
+				}
+			}
+			s.addSegFiltersMetaLocked(rw.Ref.SegmentID, rw.QueueID, rw.GroupIDHash, rw.Flags)
+		}
+		s.addBloomMetaLocked(rw.QueueID, rw.ItemKey)
+	}
+	for _, dr := range committedDelRows {
+		if dr.segID != 0 {
+			s.applyPostCommitManifestDecMetaLocked(dr.segID, ackSegment{count: 1, bytes: uint64(dr.encodedLen)})
+		}
+		if dr.decDBCounts {
+			s.decDBCountsMetaLocked(dr.queueID, dr.groupIDHash, dr.flags)
+		}
+		if dr.encodedLen > 0 {
+			s.decBacklogMetaLocked(dr.queueID, dr.encodedLen)
+		}
+	}
+	for segID := range addedSegs {
+		s.drainDeferredManifestDecMetaLocked(segID)
+	}
+	for _, gc := range appliedGroupC {
+		if gc.CancelSeq > s.groupCancels[gc.ID] {
+			s.groupCancels[gc.ID] = gc.CancelSeq
+		}
+		if gc.CancelSeq > s.maxCancelSeq {
+			s.maxCancelSeq = gc.CancelSeq
+		}
+	}
+	if len(appliedGroupC) > 0 {
+		s.groupCancelCount.Store(int64(len(s.groupCancels)))
+	}
+	for _, bc := range appliedBulkC {
+		if bc.CancelSeq > s.bulkCancels[bc.ID] {
+			s.bulkCancels[bc.ID] = bc.CancelSeq
+		}
+		if bc.CancelSeq > s.maxCancelSeq {
+			s.maxCancelSeq = bc.CancelSeq
+		}
+	}
+	for _, segID := range committedTouchedSegs {
+		if _, wrote := committedWrittenManSegs[segID]; !wrote {
+			if _, exists := s.manifests[segID]; exists {
+				s.dirtyManifests[segID] = struct{}{}
+			}
+			continue
+		}
+		if _, overlap := s.pendingIndexedAckDeltaMetaLocked(segID); overlap {
+			s.dirtyManifests[segID] = struct{}{}
+		} else if s.pendingSegCounts[segID] == 0 && s.flushingSegCounts[segID] == 0 {
+			delete(s.dirtyManifests, segID)
+		}
+	}
+	if committedMetaNextSegID > s.storeMeta.NextSegID {
+		s.storeMeta.NextSegID = committedMetaNextSegID
+	}
+	s.appliedCutSeq = cut.CutSeq
+	s.appliedCutGen = newAppliedGen
+	s.appliedCutApplySeq = cutApplySeq
 	if cut.CutSeq > s.durableCutSeq {
 		s.durableCutSeq = cut.CutSeq
 	}
@@ -1658,6 +1662,21 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 	}
 	for _, bc := range appliedBulkC {
 		s.pruneCanceledMetaLocked(bc.ID, 0, bc.CancelSeq, true)
+	}
+	s.scanHeadGen++
+	if len(s.scanHeadFloor) > 0 {
+		for _, rw := range committedOrderRewrites {
+			if floor, ok := s.scanHeadFloor[rw.QueueID]; ok && compareScanOrderFloor(rw.AtMS, rw.ItemKey, floor) < 0 {
+				s.scanHeadFloor[rw.QueueID] = scanOrderFloor{atMS: rw.AtMS, itemKey: rw.ItemKey}
+			}
+		}
+	}
+	if ie := s.ingestEpoch.Load(); s.flushEpoch.Load() < ie {
+		s.flushEpoch.Store(ie)
+	}
+	if s.cutApplyDone != nil {
+		close(s.cutApplyDone)
+		s.cutApplyDone = nil
 	}
 	s.metaMu.Unlock()
 
@@ -1924,7 +1943,8 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 		return err
 	}
 
-	if len(purgeGroups) > 0 || len(purgeBulks) > 0 {
+	purgedCancels := len(purgeGroups) > 0 || len(purgeBulks) > 0
+	if purgedCancels {
 		if err := s.applyIndex(func(w IndexWriter) error {
 			var gBuf [GroupCancelKeyLen]byte
 			for _, gHash := range purgeGroups {
@@ -1939,31 +1959,33 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 				}
 			}
 			s.metaMu.Lock()
-			for _, gHash := range purgeGroups {
-				delete(s.groupCancels, gHash)
-			}
-			s.groupCancelCount.Store(int64(len(s.groupCancels)))
-			for _, qID := range purgeBulks {
-				delete(s.bulkCancels, qID)
-			}
-			var maxC uint64
-			for _, seq := range s.groupCancels {
-				if seq > maxC {
-					maxC = seq
-				}
-			}
-			for _, seq := range s.bulkCancels {
-				if seq > maxC {
-					maxC = seq
-				}
-			}
-			s.maxCancelSeq = maxC
 			s.recordDirtyApplyMetaLocked(s.storeMeta.AppliedWALSeq)
 			s.metaMu.Unlock()
 			return nil
 		}); err != nil {
 			return err
 		}
+		s.metaMu.Lock()
+		for _, gHash := range purgeGroups {
+			delete(s.groupCancels, gHash)
+		}
+		s.groupCancelCount.Store(int64(len(s.groupCancels)))
+		for _, qID := range purgeBulks {
+			delete(s.bulkCancels, qID)
+		}
+		var maxC uint64
+		for _, seq := range s.groupCancels {
+			if seq > maxC {
+				maxC = seq
+			}
+		}
+		for _, seq := range s.bulkCancels {
+			if seq > maxC {
+				maxC = seq
+			}
+		}
+		s.maxCancelSeq = maxC
+		s.metaMu.Unlock()
 		purgedAny = true
 	}
 
@@ -1972,7 +1994,14 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 		clear(s.scanHeadFloor)
 		s.scanHeadGen++
 		s.metaMu.Unlock()
-		return s.FlushIndex(ctx)
+		if err := s.FlushIndex(ctx); err != nil {
+			return err
+		}
+		if purgedCancels {
+			if err := s.RebuildBloom(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -2146,17 +2175,24 @@ func (s *Store) cutRewriteSegCountMetaLocked(segID uint64) int {
 
 func (s *Store) hasOrderCollisionWithOverlayMetaLocked(queueID uint64, atMS int64, itemKey queue.ItemKey, enqueueSeq uint64) bool {
 	okKey := orderKey{queueID: queueID, atMS: atMS, itemKey: itemKey}
+	ek := exactKey{queueID: queueID, itemKey: itemKey, enqueueSeq: enqueueSeq}
 	if s.activeCut != nil {
+		if _, exactDel := s.activeCut.deletes[ek]; exactDel {
+			return true
+		}
 		if s.activeCut.deleteOrderKeys[okKey] > 0 {
 			return true
 		}
 		if qMap := s.activeCut.rewriteByQueue[queueID]; qMap != nil {
-			if rw, exists := qMap[okKey]; exists && rw.EnqueueSeq <= enqueueSeq {
+			if _, exists := qMap[okKey]; exists {
 				return true
 			}
 		}
 	}
 	if s.inFlightCut != nil {
+		if _, exactDel := s.inFlightCut.deletes[ek]; exactDel {
+			return true
+		}
 		if s.inFlightCut.deleteOrderKeys[okKey] > 0 {
 			return true
 		}
@@ -2210,6 +2246,12 @@ func (s *Store) checkDeferWriteMetaLocked(e SpillEntry) (mustDefer bool, needPeb
 	// (e.EnqueueSeq <= effCut) UNLESS caller explicitly proves the item was
 	// unmodified since appliedCutSeq via e.MutSeq > 0 && e.MutSeq <= s.appliedCutSeq.
 	if e.EnqueueSeq <= effCut && !(e.MutSeq > 0 && e.MutSeq <= s.appliedCutSeq) {
+		return true, false, effCut
+	}
+	ek := exactKey{queueID: e.QueueID, itemKey: e.ItemKey, enqueueSeq: e.EnqueueSeq}
+	if s.isBaseItemMaskedMetaLocked(ek) {
+		// Never land in base where a stale activeCut/inFlightCut delete or rewrite
+		// (for example after AbortCheckpointCut) would mask and later delete ek.
 		return true, false, effCut
 	}
 	if s.hasInMemoryOrderCollisionMetaLocked(e.QueueID, e.AtMS, e.ItemKey, e.EnqueueSeq, effCut) {
@@ -2319,8 +2361,9 @@ func (s *Store) lookupOverlayRewriteMetaLocked(ek exactKey, filterCancels bool) 
 
 // hasPebbleOrderCollision checks Pebble's 0x79 order index off metaMu (under writeMu)
 // for ANY row at (queueID, atMS, itemKey) that is not yet durably canceled in Pebble 0x7C
-// (covering both pre-cut rows <= effCut and post-cut rows canceled only in the overlay).
-func (s *Store) hasPebbleOrderCollision(queueID uint64, atMS int64, itemKey queue.ItemKey) (bool, error) {
+// (covering both pre-cut rows <= effCut and post-cut rows canceled only in the overlay,
+// while excluding post-cut same-EnqueueSeq re-puts from colliding with themselves).
+func (s *Store) hasPebbleOrderCollision(queueID uint64, atMS int64, itemKey queue.ItemKey, enqueueSeq uint64) (bool, error) {
 	var oBuf [OrderKeyLen]byte
 	raw, ok, err := s.index.Get(EncodeOrderKey(&oBuf, queueID, atMS, itemKey))
 	if err != nil || !ok {
@@ -2331,7 +2374,9 @@ func (s *Store) hasPebbleOrderCollision(queueID uint64, atMS int64, itemKey queu
 		return false, err
 	}
 	s.metaMu.Lock()
+	effCut := s.effectiveDurableCutMetaLocked()
 	collides := ov.EnqueueSeq > 0 &&
+		(ov.EnqueueSeq <= effCut || ov.EnqueueSeq != enqueueSeq) &&
 		!s.isCanceledMetaLocked(queueID, ov.GroupIDHash, ov.EnqueueSeq, ov.Flags)
 	s.metaMu.Unlock()
 	return collides, nil
@@ -2477,12 +2522,13 @@ func (s *Store) deleteDeferredItemMetaLocked(queueID uint64, atMS int64, itemKey
 		return true
 	}
 
-	// Post-cut row (enqueueSeq > effCut): only handled here if it was held in
-	// activeCut.rewrites due to a 4-way HasOrderCollision.
+	// Post-cut row (enqueueSeq > effCut): remove any rewrite held in
+	// activeCut.rewrites (for example due to a 4-way HasOrderCollision), then
+	// return false so the caller ALSO runs direct deletion to clean up any base
+	// copy in bufferedItems/pendingExact/flushingExact/Pebble.
 	if prev, removed := s.activeCut.removeRewrite(ek); removed && prev != nil {
 		s.dropCopyMetaLocked(prev)
 		s.bloomDeletes.Add(1)
-		return true
 	}
 	return false
 }
@@ -2501,13 +2547,6 @@ func (s *Store) removePendingExactMetaLocked(ek exactKey, it *ColdItem) {
 		s.pendingBytes = 0
 	}
 	s.decPendingSegCountMetaLocked(it.Ref.SegmentID)
-	if qMap, ok := s.pendingByQueue[ek.queueID]; ok {
-		storedOK := orderKey{queueID: ek.queueID, atMS: it.AtMS, itemKey: ek.itemKey}
-		if cur, found := qMap[storedOK]; found && cur.EnqueueSeq == ek.enqueueSeq {
-			delete(qMap, storedOK)
-		}
-		if len(qMap) == 0 {
-			delete(s.pendingByQueue, ek.queueID)
-		}
-	}
+	storedOK := orderKey{queueID: ek.queueID, atMS: it.AtMS, itemKey: ek.itemKey}
+	restoreSurvivingOrderKeyMetaLocked(s.pendingExact, s.pendingByQueue, s.pendingCountByQueue, storedOK, ek.enqueueSeq)
 }

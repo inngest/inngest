@@ -817,7 +817,7 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 		return ColdItem{}, nil
 	}
 	if needPebbleCheck {
-		collides, err := s.hasPebbleOrderCollision(e.QueueID, e.AtMS, e.ItemKey)
+		collides, err := s.hasPebbleOrderCollision(e.QueueID, e.AtMS, e.ItemKey, e.EnqueueSeq)
 		if err != nil {
 			return ColdItem{}, err
 		}
@@ -840,11 +840,7 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 		item, err := s.appendDirectEntryWriteLocked(class, kind, e)
 		if err != nil && logicalBytes > 0 {
 			s.metaMu.Lock()
-			if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
-				s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
-			} else {
-				delete(s.queueBacklogBytes, e.QueueID)
-			}
+			s.decBacklogInt64MetaLocked(e.QueueID, logicalBytes)
 			s.metaMu.Unlock()
 		}
 		return item, err
@@ -856,22 +852,14 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 			item, derr := s.appendDirectEntryWriteLocked(class, kind, e)
 			if derr != nil && logicalBytes > 0 {
 				s.metaMu.Lock()
-				if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
-					s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
-				} else {
-					delete(s.queueBacklogBytes, e.QueueID)
-				}
+				s.decBacklogInt64MetaLocked(e.QueueID, logicalBytes)
 				s.metaMu.Unlock()
 			}
 			return item, derr
 		}
 		if logicalBytes > 0 {
 			s.metaMu.Lock()
-			if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
-				s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
-			} else {
-				delete(s.queueBacklogBytes, e.QueueID)
-			}
+			s.decBacklogInt64MetaLocked(e.QueueID, logicalBytes)
 			s.metaMu.Unlock()
 		}
 		return ColdItem{}, err
@@ -881,11 +869,7 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 		if err := s.flushStreamBufferWriteLocked(ctx, sb); err != nil {
 			if logicalBytes > 0 {
 				s.metaMu.Lock()
-				if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
-					s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
-				} else {
-					delete(s.queueBacklogBytes, e.QueueID)
-				}
+				s.decBacklogInt64MetaLocked(e.QueueID, logicalBytes)
 				s.metaMu.Unlock()
 			}
 			return ColdItem{}, err
@@ -896,22 +880,14 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 				item, derr := s.appendDirectEntryWriteLocked(class, kind, e)
 				if derr != nil && logicalBytes > 0 {
 					s.metaMu.Lock()
-					if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
-						s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
-					} else {
-						delete(s.queueBacklogBytes, e.QueueID)
-					}
+					s.decBacklogInt64MetaLocked(e.QueueID, logicalBytes)
 					s.metaMu.Unlock()
 				}
 				return item, derr
 			}
 			if logicalBytes > 0 {
 				s.metaMu.Lock()
-				if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
-					s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
-				} else {
-					delete(s.queueBacklogBytes, e.QueueID)
-				}
+				s.decBacklogInt64MetaLocked(e.QueueID, logicalBytes)
 				s.metaMu.Unlock()
 			}
 			return ColdItem{}, err
@@ -975,11 +951,11 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 	)
 	s.metaMu.Lock()
 	if s.singleCutEnabled && e.EnqueueSeq > s.effectiveDurableCutMetaLocked() &&
-		s.hasOrderCollisionWithOverlayMetaLocked(e.QueueID, e.AtMS, e.ItemKey, e.EnqueueSeq) {
-		// A concurrent deferred delete/rewrite landed on okKey while we prepared
+		(s.isBaseItemMaskedMetaLocked(ek) || s.hasOrderCollisionWithOverlayMetaLocked(e.QueueID, e.AtMS, e.ItemKey, e.EnqueueSeq)) {
+		// A concurrent deferred delete/rewrite landed on ek/okKey while we prepared
 		// the spill buffer; undo buffer append and route to activeCut.rewrites.
 		if logicalBytes > 0 {
-			s.decBacklogMetaLocked(e.QueueID, uint32(logicalBytes))
+			s.decBacklogInt64MetaLocked(e.QueueID, logicalBytes)
 		}
 		s.metaMu.Unlock()
 		sb.usedBytes = off
@@ -1023,8 +999,9 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 			}
 			s.recomputeMinSpillWALSeqWriteLocked()
 			s.metaMu.Lock()
+			removedSelf := false
 			if s.bufferedLiveGen[ek] == entryGen {
-				s.removeBufferedItemMetaLocked(ek, e.AtMS)
+				removedSelf = s.removeBufferedItemMetaLocked(ek, e.AtMS)
 				if hadPrevBuf && prevGen != 0 {
 					restored := prevBuffered
 					prevOK := orderKey{queueID: restored.QueueID, atMS: restored.AtMS, itemKey: restored.ItemKey}
@@ -1040,12 +1017,8 @@ func (s *Store) bufferSpillEntryWriteLocked(ctx context.Context, e SpillEntry) (
 					delete(s.inFlightReputGen, ek)
 				}
 			}
-			if logicalBytes > 0 {
-				if cur := s.queueBacklogBytes[e.QueueID]; cur > logicalBytes {
-					s.queueBacklogBytes[e.QueueID] = cur - logicalBytes
-				} else {
-					delete(s.queueBacklogBytes, e.QueueID)
-				}
+			if removedSelf && logicalBytes > 0 {
+				s.decBacklogInt64MetaLocked(e.QueueID, logicalBytes)
 			}
 			s.metaMu.Unlock()
 			return ColdItem{}, err

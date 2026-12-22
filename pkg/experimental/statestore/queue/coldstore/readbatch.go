@@ -246,7 +246,7 @@ func (s *Store) resolveRelocatedRefs(refs []coldlog.PayloadRef) ([]coldlog.Paylo
 // that still resolves to its old, removed segment was not relocated.
 func (s *Store) MissingRefs(refs []coldlog.PayloadRef) []coldlog.PayloadRef {
 	cur := refs
-	for {
+	for hops := 0; hops < maxRelocRemapHops; hops++ {
 		exists := make(map[uint64]bool)
 		anyGone := false
 		for _, ref := range cur {
@@ -273,6 +273,13 @@ func (s *Store) MissingRefs(refs []coldlog.PayloadRef) []coldlog.PayloadRef {
 		}
 		cur = next
 	}
+	var missing []coldlog.PayloadRef
+	for i, ref := range cur {
+		if _, ok := s.coldlog.SegmentInfo(ref.SegmentID); !ok {
+			missing = append(missing, refs[i])
+		}
+	}
+	return missing
 }
 
 func (s *Store) readPayloadBatchOnce(ctx context.Context, tenantID uint64, refs []coldlog.PayloadRef) (*PayloadBatchLease, error) {

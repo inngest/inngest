@@ -1089,7 +1089,10 @@ func TestSingleCutOverlayCancelCollisionAtZeroEffCut(t *testing.T) {
 	if ov, ok := mustRawOrderExists(t, h.store.index, q1, 1000, k1); !ok || ov.EnqueueSeq != 2 {
 		t.Fatalf("Pebble 0x79(k1) was clobbered at effCut==0 before CommitCheckpointCut: ok=%v seq=%d", ok, ov.EnqueueSeq)
 	}
-	if ov, ok := mustRawOrderExists(t, h.store.index, q1, 1000, k2); !ok || ov.EnqueueSeq != 3 {
+	// k2(seq=3) was still in pendingExact (> effCut=0) while activeCut.rewrites
+	// held colliding k2(seq=10), so symmetric order-collision detection moves
+	// k2(seq=3) into activeCut.rewrites too and leaves Pebble 0x79(k2) untouched.
+	if ov, ok := mustRawOrderExists(t, h.store.index, q1, 1000, k2); ok && ov.EnqueueSeq != 3 {
 		t.Fatalf("Pebble 0x79(k2) was clobbered at effCut==0 before CommitCheckpointCut: ok=%v seq=%d", ok, ov.EnqueueSeq)
 	}
 
@@ -2295,7 +2298,7 @@ func TestSingleCutSC_P0_2_OpenWithoutSingleCutFlagPreservesSealedRewrite(t *test
 		t.Fatalf("FlushIndex(1): %v", err)
 	}
 
-	// CancelGroup + colliding same-ID same-AtMS gen2 -> activeCut.rewrites on sealed segRW.
+	// CancelGroup + colliding same-ID same-AtMS gen2 -> activeCut.rewrites on open segRW.
 	if err := h.store.CancelGroup(ctx, q1, g1, 2); err != nil {
 		t.Fatalf("CancelGroup: %v", err)
 	}
@@ -2305,11 +2308,27 @@ func TestSingleCutSC_P0_2_OpenWithoutSingleCutFlagPreservesSealedRewrite(t *test
 	if err != nil {
 		t.Fatalf("PutDirectCold(3): %v", err)
 	}
+	cut3 := mustBeginCut(t, h.store, 3)
+
+	// A post-cut item (seq=4 > cutSeq=3) shares the same open segment segRW,
+	// then segRW is sealed and flushed to Pebble. On reopen #1, PurgeAboveSeq(3)
+	// purges seq=4 and persists segRW's manifest with LiveCount=0 to Pebble!
+	kPost := makeTestItemKey(2)
+	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+		QueueID: q1, AtMS: 2000, ItemKey: kPost, EnqueueSeq: 4, WALSeq: 4, Payload: makePayload(4, 256),
+	}); err != nil {
+		t.Fatalf("PutDirectCold(4): %v", err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST(4): %v", err)
+	}
 	if err := h.store.FlushAndSeal(ctx); err != nil {
-		t.Fatalf("FlushAndSeal(rw): %v", err)
+		t.Fatalf("FlushAndSeal(rw+post): %v", err)
+	}
+	if err := h.store.FlushIndex(ctx); err != nil {
+		t.Fatalf("FlushIndex(rw+post): %v", err)
 	}
 	segRW := rwItem.Ref.SegmentID
-	cut3 := mustBeginCut(t, h.store, 3)
 
 	// Crash #1 before CommitCheckpointCut, then reopen #1 WITHOUT Config.SingleCut
 	// and run PurgeAboveSeq(3) (simulating RestoreFromCheckpoint up to PurgeAboveSeq),
@@ -2468,5 +2487,75 @@ func TestSingleCutSC_P1_1_CommitTrailingFlushFailureWrapsSentinel(t *testing.T) 
 	}
 	if floor := h.store.WALReclaimFloor(); floor != 0 {
 		t.Fatalf("expected WALReclaimFloor == 0 after retry FlushIndex, got %d", floor)
+	}
+}
+
+// TestSingleCutOrderCollisionActiveCutHigherSeqRewrite verifies Finding 4:
+// activeCut.rewriteByQueue detects an order-key collision symmetrically with
+// inFlightCut.rewriteByQueue even when the activeCut rewrite has a higher
+// EnqueueSeq (seq=30) than the candidate being checked (seq=20) at the exact
+// same (queueID, atMS, itemKey).
+func TestSingleCutOrderCollisionActiveCutHigherSeqRewrite(t *testing.T) {
+	ctx := context.Background()
+	h := newTestHarness(t, false, 64<<10, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
+		c.DisableAutoSSTFlush = true
+		c.SingleCut = true
+	})
+	defer h.close()
+
+	const (
+		q1   uint64 = 1
+		atMS int64  = 1000
+	)
+	k1 := makeTestItemKey(1)
+
+	// Commit baseline item at seq=10 so Single-Cut durableCutSeq=10.
+	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+		QueueID: q1, AtMS: atMS, ItemKey: k1, EnqueueSeq: 10, WALSeq: 10, Payload: makePayload(10, 128),
+	}); err != nil {
+		t.Fatalf("PutDirectCold(10): %v", err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST(10): %v", err)
+	}
+	h.store.EnableSingleCut(10)
+	if err := h.store.CommitCheckpointCut(ctx, CheckpointCut{CutSeq: 10, CutGen: 1}); err != nil {
+		t.Fatalf("CommitCheckpointCut(10): %v", err)
+	}
+
+	// Put a colliding rewrite at seq=30 into activeCut.rewrites (colliding with
+	// pre-cut base item at (q1, atMS, k1)).
+	if _, err := h.store.PutDirectCold(ctx, SpillEntry{
+		QueueID: q1, AtMS: atMS, ItemKey: k1, EnqueueSeq: 30, WALSeq: 30, Payload: makePayload(30, 128),
+	}); err != nil {
+		t.Fatalf("PutDirectCold(30): %v", err)
+	}
+	if _, err := h.store.FlushPendingSST(ctx); err != nil {
+		t.Fatalf("FlushPendingSST(30): %v", err)
+	}
+
+	// Verify activeCut holds seq=30 in rewriteByQueue and reports an order
+	// collision for seq=20 at the same (q1, atMS, k1).
+	h.store.metaMu.Lock()
+	activeHit := h.store.hasOrderCollisionWithOverlayMetaLocked(q1, atMS, k1, 20)
+	_, hasRewrite30 := h.store.activeCut.rewrites[exactKey{queueID: q1, itemKey: k1, enqueueSeq: 30}]
+	h.store.metaMu.Unlock()
+	if !hasRewrite30 {
+		t.Fatalf("expected seq=30 to be routed into activeCut.rewrites")
+	}
+	if !activeHit {
+		t.Fatalf("expected activeCut.rewriteByQueue(seq=30) to report order collision for seq=20")
+	}
+
+	// Verify symmetry with inFlightCut after BeginCheckpointCut(30).
+	cut30 := mustBeginCut(t, h.store, 30)
+	h.store.metaMu.Lock()
+	inFlightHit := h.store.hasOrderCollisionWithOverlayMetaLocked(q1, atMS, k1, 20)
+	h.store.metaMu.Unlock()
+	if !inFlightHit {
+		t.Fatalf("expected inFlightCut.rewriteByQueue(seq=30) to report order collision for seq=20")
+	}
+	if err := h.store.CommitCheckpointCut(ctx, cut30); err != nil {
+		t.Fatalf("CommitCheckpointCut(30): %v", err)
 	}
 }

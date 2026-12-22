@@ -961,10 +961,10 @@ func TestFailedIngestThreeVersionsNoOrphanedOrderRow(t *testing.T) {
 	defer th.close()
 
 	const (
-		qID   = uint64(1)
-		atMS  = int64(5000)
-		grp2  = uint64(20)
-		grp3  = uint64(30)
+		qID  = uint64(1)
+		atMS = int64(5000)
+		grp2 = uint64(20)
+		grp3 = uint64(30)
 	)
 	itemKey := makeTestItemKey(1)
 	putVer := func(seq, grp uint64) {
@@ -1003,12 +1003,14 @@ func TestFailedIngestThreeVersionsNoOrphanedOrderRow(t *testing.T) {
 		t.Fatalf("Flush 1 error = %v, want %v", err, errIngestUncommitted)
 	}
 
-	// Confirm the precondition: pendingExact has {v1, v2} and pendingByQueue points to v1.
+	// Confirm the precondition: pendingExact has {v1, v2} and pendingByQueue
+	// restored surviving v2 when v3 was canceled (P1-4), so Flush 1 rolling back
+	// v1 keeps v2 as the highest orderKey winner.
 	th.store.metaMu.Lock()
 	curByQ := th.store.pendingByQueue[qID][orderKey{queueID: qID, atMS: atMS, itemKey: itemKey}]
 	pendLen := len(th.store.pendingExact)
 	th.store.metaMu.Unlock()
-	if pendLen != 2 || curByQ == nil || curByQ.EnqueueSeq != 1 {
+	if pendLen != 2 || curByQ == nil || curByQ.EnqueueSeq != 2 {
 		t.Fatalf("precondition mismatch: pendingExact=%d pendingByQueue=%+v", pendLen, curByQ)
 	}
 
@@ -1128,8 +1130,8 @@ func TestFailedIngestThreeVersionsKeepsLiveHigherOrderRow(t *testing.T) {
 	curByQ := th.store.pendingByQueue[qID][orderKey{queueID: qID, atMS: atMS, itemKey: itemKey}]
 	pendLen := len(th.store.pendingExact)
 	th.store.metaMu.Unlock()
-	if pendLen != 2 || curByQ != nil {
-		t.Fatalf("precondition mismatch: pendingExact=%d pendingByQueue=%+v, want 2 and nil", pendLen, curByQ)
+	if pendLen != 2 || curByQ == nil || curByQ.EnqueueSeq != 2 {
+		t.Fatalf("precondition mismatch: pendingExact=%d pendingByQueue=%+v, want 2 and EnqueueSeq=2", pendLen, curByQ)
 	}
 
 	// During Flush, cancel lower v1 while higher v2 stays live.
@@ -1158,4 +1160,112 @@ func TestFailedIngestThreeVersionsKeepsLiveHigherOrderRow(t *testing.T) {
 	if err != nil || cnt != 1 {
 		t.Fatalf("eligibility cnt=%d err=%v, want 1", cnt, err)
 	}
+}
+
+// TestGCDeferFlushPinsPostProofApplySeqOnConcurrentDelete verifies P1-1 and
+// P1-5:
+//  1. When a concurrent Pebble delete lands between Step 2 (verifyApplySeq)
+//     and proveDeadSegments under DeferFlush: true, pendingDeferredRecycles
+//     records minApplySeq >= postProofApplySeq so finalizeDeferredRecycles
+//     never unlinks segID before that delete is durably flushed.
+//  2. Under DeferFlush: true, RunMaintenanceGC does not prune 0x7C group or
+//     bulk cancel markers while flushedApplySeq < applySeq (NeedsFlush=true),
+//     and prunes them cleanly once FlushIndex completes.
+func TestGCDeferFlushPinsPostProofApplySeqOnConcurrentDelete(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("DeferFlushMinApplySeqCoversConcurrentDeleteBeforeProof", func(t *testing.T) {
+		h := newAccountingHarness(t)
+		h.put(1, 0)
+		h.flush()
+		h.seal()
+		// Corrupt manifest LiveCount to 0 so seg 1 enters verifiedZero in Step 2
+		// while item 1 is still live in Pebble.
+		h.loseCount(1)
+
+		var concurrentDeleteApplySeq uint64
+		h.store.beforeGCProveDeadHook = func() {
+			h.store.beforeGCProveDeadHook = nil
+			// Simulate a concurrent Pebble delete landing strictly AFTER
+			// verifyApplySeq was sampled in Step 2 and BEFORE proveDeadSegments.
+			h.del(1)
+			concurrentDeleteApplySeq = h.store.applySeq.Load()
+		}
+
+		st, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{DeferFlush: true})
+		h.must(err)
+		if !st.NeedsFlush {
+			t.Fatalf("expected NeedsFlush=true under DeferFlush")
+		}
+		if concurrentDeleteApplySeq == 0 {
+			t.Fatalf("expected beforeGCProveDeadHook to fire")
+		}
+
+		h.store.metaMu.Lock()
+		dr, ok := h.store.pendingDeferredRecycles[1]
+		h.store.metaMu.Unlock()
+		if !ok {
+			t.Fatalf("expected seg 1 queued in pendingDeferredRecycles")
+		}
+		if dr.minApplySeq < concurrentDeleteApplySeq {
+			t.Fatalf("P1-1 TOCTOU: deferred recycle minApplySeq=%d < concurrentDeleteApplySeq=%d",
+				dr.minApplySeq, concurrentDeleteApplySeq)
+		}
+
+		// Calling RunMaintenanceGC(DeferFlush: true) again BEFORE FlushIndex
+		// must NOT unlink seg 1 because flushedApplySeq < dr.minApplySeq.
+		st2, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{DeferFlush: true})
+		h.must(err)
+		if st2.RecycledSegments != 0 || !st2.NeedsFlush {
+			t.Fatalf("expected seg 1 to stay deferred before FlushIndex, got %+v", st2)
+		}
+		if _, exists := h.clog.SegmentInfo(1); !exists {
+			t.Fatalf("seg 1 unlinked before concurrent delete flushed!")
+		}
+
+		// Once Pebble flushes past concurrentDeleteApplySeq, DeferFlush GC unlinks seg 1.
+		h.must(h.store.FlushIndex(ctx))
+		st3, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{DeferFlush: true})
+		h.must(err)
+		if st3.RecycledSegments != 1 {
+			t.Fatalf("expected seg 1 recycled after FlushIndex, got %+v", st3)
+		}
+		h.requireDrained()
+	})
+
+	t.Run("DeferFlushDefersScopeCancelPruneUntilDeletesFlushed", func(t *testing.T) {
+		h := newAccountingHarness(t)
+		h.put(1, accountingGroup)
+		h.flush()
+		h.seal()
+		h.must(h.store.CancelGroup(ctx, 10, accountingGroup, 1))
+		h.must(h.store.BulkCancel(ctx, 1, 1))
+		h.must(h.store.FlushIndex(ctx))
+
+		// Delete the 0x7B row WITHOUT flushing Pebble (simulating an unflushed
+		// sweep delete in memtable when DeferFlush: true runs).
+		h.del(1)
+		if h.store.flushedApplySeq.Load() >= h.store.applySeq.Load() {
+			t.Fatalf("expected unflushed delete (flushed=%d apply=%d)",
+				h.store.flushedApplySeq.Load(), h.store.applySeq.Load())
+		}
+
+		st1, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{DeferFlush: true})
+		h.must(err)
+		if !st1.NeedsFlush {
+			t.Fatalf("expected NeedsFlush=true while 0x7B delete is unflushed")
+		}
+		if st1.PrunedGroupCancels != 0 || st1.PrunedBulkCancels != 0 {
+			t.Fatalf("P1-5: 0x7C cancels pruned before 0x7B delete flushed: %+v", st1)
+		}
+
+		// After FlushIndex makes the 0x7B delete durable, DeferFlush GC prunes both 0x7C cancels.
+		h.must(h.store.FlushIndex(ctx))
+		st2, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{DeferFlush: true})
+		h.must(err)
+		if st2.PrunedGroupCancels != 1 || st2.PrunedBulkCancels != 1 {
+			t.Fatalf("expected both 0x7C cancels pruned after FlushIndex, got %+v", st2)
+		}
+		h.requireDrained()
+	})
 }
