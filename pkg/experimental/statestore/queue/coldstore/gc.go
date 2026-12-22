@@ -63,15 +63,17 @@ func (c MaintenanceGCConfig) normalize() MaintenanceGCConfig {
 
 // MaintenanceGCStats summarizes work completed by one RunMaintenanceGC tick.
 type MaintenanceGCStats struct {
-	SealedByAge        int
-	RecycledSegments   int
-	RelocatedSegments  int
-	RelocatedLiveBytes uint64
-	FreedBytes         uint64
-	PrunedGroupCancels int
-	PrunedBulkCancels  int
-	BloomRebuilt       bool
-	NeedsFlush         bool
+	SealedByAge              int
+	RecycledSegments         int
+	RelocatedSegments        int
+	RelocatedLiveBytes       uint64
+	FreedBytes               uint64
+	PrunedGroupCancels       int
+	PrunedBulkCancels        int
+	SweptWindowedBulkRows    uint64
+	PendingWindowedBulkSweep bool
+	BloomRebuilt             bool
+	NeedsFlush               bool
 }
 
 // ColdDiskStats reports current coldlog segment storage and garbage metrics.
@@ -161,9 +163,12 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 	// directly from the 0x79 index using each row's exact 16-byte GroupID ULID
 	// timestamp with ZERO coldlog payload reads, freeing dead segments before
 	// Step 2 zero-live recycle. Strictly budget-bounded per tick and O(1) when idle.
-	if err := s.sweepWindowedBulkCancels(ctx); err != nil {
+	sweptWin, pendingWin, err := s.sweepWindowedBulkCancels(ctx)
+	if err != nil {
 		return stats, err
 	}
+	stats.SweptWindowedBulkRows = sweptWin
+	stats.PendingWindowedBulkSweep = pendingWin
 
 	// Step 2: Recycle sealed segments with LiveCount == 0 and no pending/flushing/relocation refs,
 	// and sweep any orphan manifests for segments already deleted from coldlog.
@@ -1031,15 +1036,47 @@ const (
 	maxWindowedBulkScanPerTick  = 32768
 )
 
+// HasUnsweptWindowedBulkCancels reports whether any committed 0x7C|0x05
+// time-window BulkCancel rule still has unswept 0x79 rows or a pending resume
+// cursor awaiting sweepWindowedBulkCancels. O(1) when idle.
+func (s *Store) HasUnsweptWindowedBulkCancels() bool {
+	if s == nil || s.windowedBulkCancelCount.Load() == 0 {
+		return false
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.closed {
+		return false
+	}
+	for qID, rules := range s.windowedBulkCancels {
+		if len(rules) == 0 {
+			continue
+		}
+		if _, hasCur := s.windowedBulkCursor[qID]; hasCur {
+			return true
+		}
+		var maxSeq uint64
+		for _, r := range rules {
+			if r.CancelSeq > maxSeq {
+				maxSeq = r.CancelSeq
+			}
+		}
+		if s.sweptWindowedBulkSeq[qID] < maxSeq {
+			return true
+		}
+	}
+	return false
+}
+
 // sweepWindowedBulkCancels sweeps Pebble rows covered by committed 0x7C|0x05
 // time-window BulkCancel rules using only the 0x79 OrderValue's 16-byte GroupID
 // (48-bit ULID timestamp) with ZERO coldlog payload reads (C6).
 // Each GC tick is bounded by both swept rows (maxWindowedBulkSweepPerTick) and
 // scanned rows (maxWindowedBulkScanPerTick) using a per-queue resume cursor
 // invalidated by windowedBulkGen. Idle ticks do O(1) work.
-func (s *Store) sweepWindowedBulkCancels(ctx context.Context) error {
+func (s *Store) sweepWindowedBulkCancels(ctx context.Context) (uint64, bool, error) {
 	if s.windowedBulkCancelCount.Load() == 0 {
-		return nil
+		return 0, false, nil
 	}
 	type sweepPlan struct {
 		queueID   uint64
@@ -1059,7 +1096,7 @@ func (s *Store) sweepWindowedBulkCancels(ctx context.Context) error {
 	s.metaMu.Lock()
 	if s.closed {
 		s.metaMu.Unlock()
-		return ErrClosed
+		return 0, false, ErrClosed
 	}
 	gen := s.windowedBulkGen
 	scanBudget = s.testWindowedBulkScanBudget
@@ -1091,7 +1128,7 @@ func (s *Store) sweepWindowedBulkCancels(ctx context.Context) error {
 	}
 	s.metaMu.Unlock()
 	if len(plans) == 0 {
-		return nil
+		return 0, false, nil
 	}
 	if afterPlanHook != nil {
 		afterPlanHook()
@@ -1115,14 +1152,19 @@ func (s *Store) sweepWindowedBulkCancels(ctx context.Context) error {
 		itemKey    queue.ItemKey
 		enqueueSeq uint64
 	}
+	var (
+		sweptRows uint64
+		pending   bool
+	)
 	remainingSweepBudget := maxWindowedBulkSweepPerTick
 	remainingScanBudget := scanBudget
 	for _, pl := range plans {
 		if remainingSweepBudget <= 0 || remainingScanBudget <= 0 {
+			pending = true
 			break
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return sweptRows, pending, err
 		}
 		var (
 			lowBuf   [OrderKeyLen]byte
@@ -1136,7 +1178,7 @@ func (s *Store) sweepWindowedBulkCancels(ctx context.Context) error {
 		low, up := orderQueueBoundsInto(&lowBuf, &upBuf, pl.queueID, math.MaxInt64, floorPtr)
 		it, err := s.index.NewIter(low, up)
 		if err != nil {
-			return err
+			return sweptRows, pending, err
 		}
 		var (
 			targets    []delTarget
@@ -1149,17 +1191,17 @@ func (s *Store) sweepWindowedBulkCancels(ctx context.Context) error {
 		for ok := it.First(); ok; ok = it.Next() {
 			if err := ctx.Err(); err != nil {
 				_ = it.Close()
-				return err
+				return sweptRows, pending, err
 			}
 			qID, atMS, ik, derr := DecodeOrderKey(it.LogicalKey())
 			if derr != nil {
 				_ = it.Close()
-				return derr
+				return sweptRows, pending, derr
 			}
 			ov, verr := DecodeOrderVal(it.Value())
 			if verr != nil {
 				_ = it.Close()
-				return verr
+				return sweptRows, pending, verr
 			}
 			scanned++
 			lastAtMS = atMS
@@ -1191,25 +1233,34 @@ func (s *Store) sweepWindowedBulkCancels(ctx context.Context) error {
 		ierr := it.Error()
 		cerr := it.Close()
 		if ierr != nil {
-			return ierr
+			return sweptRows, pending, ierr
 		}
 		if cerr != nil {
-			return cerr
+			return sweptRows, pending, cerr
 		}
 
 		for _, t := range targets {
 			if err := s.deleteItemDirectWithWALSeq(ctx, t.queueID, t.atMS, t.itemKey, t.enqueueSeq, 0); err != nil {
-				return err
+				return sweptRows, pending, err
 			}
 		}
+		sweptRows += uint64(len(targets))
 		remainingSweepBudget -= len(targets)
 		remainingScanBudget -= scanned
 
 		s.metaMu.Lock()
-		if !s.closed && s.windowedBulkGen == pl.gen && len(s.windowedBulkCancels[pl.queueID]) > 0 {
-			if hitBudget && hasLastKey {
-				if nextCursor, ok := nextOrderFloor(lastAtMS, lastIK); ok {
-					s.windowedBulkCursor[pl.queueID] = nextCursor
+		if !s.closed && len(s.windowedBulkCancels[pl.queueID]) > 0 {
+			if s.windowedBulkGen == pl.gen {
+				if hitBudget && hasLastKey {
+					if nextCursor, ok := nextOrderFloor(lastAtMS, lastIK); ok {
+						s.windowedBulkCursor[pl.queueID] = nextCursor
+						pending = true
+					} else {
+						delete(s.windowedBulkCursor, pl.queueID)
+						if pl.maxSeq > s.sweptWindowedBulkSeq[pl.queueID] {
+							s.sweptWindowedBulkSeq[pl.queueID] = pl.maxSeq
+						}
+					}
 				} else {
 					delete(s.windowedBulkCursor, pl.queueID)
 					if pl.maxSeq > s.sweptWindowedBulkSeq[pl.queueID] {
@@ -1217,15 +1268,12 @@ func (s *Store) sweepWindowedBulkCancels(ctx context.Context) error {
 					}
 				}
 			} else {
-				delete(s.windowedBulkCursor, pl.queueID)
-				if pl.maxSeq > s.sweptWindowedBulkSeq[pl.queueID] {
-					s.sweptWindowedBulkSeq[pl.queueID] = pl.maxSeq
-				}
+				pending = true
 			}
 		}
 		s.metaMu.Unlock()
 	}
-	return nil
+	return sweptRows, pending, nil
 }
 
 func (s *Store) reportSegmentCount(segID uint64, reason string, err error) {

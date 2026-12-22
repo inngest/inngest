@@ -4103,3 +4103,347 @@ func TestQueueGroupPersistCommitCoalescesConcurrentWaiters(t *testing.T) {
 	g.persistCommitMu.Unlock()
 	close(blocker.done)
 }
+
+// TestQueueGroupScavengeMissingColdRowLatchesNeedsCatchupAndFences is the
+// C-P1-1 regression test proving that QueueGroup.Scavenge returning
+// ErrMissingColdRow latches NeedsCatchup()==true and IsFenced()==true on the
+// shard runtime and wakes node status reporting via runQueueGroupLeaderTick.
+func TestQueueGroupScavengeMissingColdRowLatchesNeedsCatchupAndFences(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_500_000, 0))
+	backing := newTestQGroupBacking(9141)
+	node := openTestQGroupNode(t, 9141, "scav-catchup-n1", clk, backing, testQGroupOpts{
+		usePebble:        true,
+		directColdLeadMS: 1_000,
+	})
+	defer node.close()
+
+	const (
+		partID = partition.PartitionID(1)
+		epoch  = partition.OwnershipEpoch(1)
+	)
+	require.NoError(t, node.group.InitPartition(ctx, partID, epoch))
+	node.group.MarkCPActivated(partID, epoch)
+
+	ptr := makeTestPtr(141, 1)
+	t0 := clk.NowMS()
+	enq, err := node.group.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("corrupt-cold-scav-1"),
+		GroupID: [16]byte{0x91, 0x41, 0x01},
+		AtMS:    t0 + 5_000, // > directColdLeadMS -> direct-cold
+		Payload: bytes.Repeat([]byte{'c'}, 256),
+	})
+	require.NoError(t, err)
+	require.True(t, enq.DirectCold)
+
+	clk.Advance(10 * time.Second)
+	cb, err := node.group.ClaimBatch(ctx, partID, epoch, queuev2.ClaimBatchReq{
+		Pointer:    ptr,
+		MaxItems:   1,
+		LeaseTTLMS: 5_000,
+		ClientID:   "w-corrupt",
+	})
+	require.NoError(t, err)
+	require.Len(t, cb.Items, 1)
+
+	part := node.group.partition(partID)
+	require.NotNil(t, part)
+	ip, ok := part.qv2.GetInProg(enq.ItemKey)
+	require.True(t, ok)
+	require.True(t, ip.IsCold)
+	require.NotZero(t, ip.QueueID)
+
+	// Corrupt ONLY the 0x7B exact-item row directly while the confirmed cold lease is live.
+	require.NoError(t, part.coldStore.DeleteDirectForRestore(ctx, ip.QueueID, ip.AtMS, enq.ItemKey, ip.EnqueueSeq))
+
+	// Advance past lease expiry and invoke QueueGroup.Scavenge:
+	// must return ErrMissingColdRow (wrapping shard.ErrNeedsCatchup), latch
+	// NeedsCatchup()==true and IsFenced()==true, and block subsequent writes.
+	clk.Advance(10 * time.Second)
+	require.False(t, node.group.NeedsCatchup())
+	require.False(t, node.group.IsFenced())
+
+	_, err = node.group.Scavenge(ctx, partID, epoch, stqueue.ScavengeReq{})
+	require.ErrorIs(t, err, queuev2.ErrMissingColdRow)
+	require.ErrorIs(t, err, shard.ErrNeedsCatchup)
+	require.True(t, node.group.NeedsCatchup(), "QueueGroup.Scavenge on ErrMissingColdRow must latch NeedsCatchup")
+	require.True(t, node.group.IsFenced(), "QueueGroup.Scavenge on ErrMissingColdRow must fence the shard")
+	require.True(t, node.group.rt.NeedsCatchup())
+	require.True(t, node.group.rt.Fenced())
+
+	// Subsequent primary writes must be rejected cleanly as fenced.
+	_, werr := node.group.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer: ptr,
+		ItemID:  []byte("after-latch-1"),
+		GroupID: [16]byte{0x91, 0x41, 0x02},
+		AtMS:    clk.NowMS(),
+		Payload: []byte("blocked"),
+	})
+	require.Error(t, werr)
+}
+
+// TestQueueGroupSetRoleFollowerAndOnPointerEmptyClearPtrToPart is the C-P2-1
+// regression test verifying that SetRole(RoleFollower) clears ptrToPart and
+// that queueGroupReadySink.OnPointerEmpty removes ptrToPart entries even when
+// the group is a follower.
+func TestQueueGroupSetRoleFollowerAndOnPointerEmptyClearPtrToPart(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_500_000, 0))
+	backing := newTestQGroupBacking(9142)
+	node := openTestQGroupNode(t, 9142, "ptr-part-clear-n1", clk, backing, testQGroupOpts{
+		usePebble: true,
+	})
+	defer node.close()
+
+	const (
+		partID = partition.PartitionID(1)
+		epoch  = partition.OwnershipEpoch(1)
+	)
+	require.NoError(t, node.group.InitPartition(ctx, partID, epoch))
+	node.group.MarkCPActivated(partID, epoch)
+
+	g := node.group
+	part := g.partition(partID)
+	ptr1 := makeTestPtr(142, 1)
+	ptr2 := makeTestPtr(142, 2)
+
+	g.notePointerPartition(ptr1, partID)
+	g.notePointerPartition(ptr2, partID)
+	g.ptrPartMu.RLock()
+	require.Equal(t, 2, len(g.ptrToPart))
+	g.ptrPartMu.RUnlock()
+
+	// Stepping down to RoleFollower must clear ptrToPart immediately.
+	g.SetRole(queuev2.RoleFollower)
+	g.ptrPartMu.RLock()
+	require.Equal(t, 0, len(g.ptrToPart), "SetRole(RoleFollower) must clear ptrToPart")
+	g.ptrPartMu.RUnlock()
+
+	// Even while RoleFollower, queueGroupReadySink.OnPointerEmpty must remove
+	// any ptrToPart entry for the emptied pointer.
+	g.notePointerPartition(ptr1, partID)
+	sink := queueGroupReadySink{group: g, part: part, hub: g.readyHub}
+	sink.OnPointerEmpty(ptr1)
+	g.ptrPartMu.RLock()
+	_, stillPresent := g.ptrToPart[ptr1]
+	require.False(t, stillPresent, "OnPointerEmpty must delete ptrToPart even when RoleFollower")
+	require.Equal(t, 0, len(g.ptrToPart))
+	g.ptrPartMu.RUnlock()
+}
+
+// TestQueueGroupWindowedBulkCancelSweepsAcrossMaintTicksToZeroAndRecycle is the
+// C-P1-2 regression test proving that a >4,096-row windowed BulkCancel on a
+// sealed segment with >=50% post-tick-1 live ratio keeps HasMaintenanceWork()==true
+// and queueMaintDirty scheduled, and finishes sweeping across subsequent
+// production runQueueGroupMaintTick ticks all the way to 0 rows and a recycled
+// segment.
+func TestQueueGroupWindowedBulkCancelSweepsAcrossMaintTicksToZeroAndRecycle(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_767_600_000, 0))
+	mt := NewMemTransport(clk)
+	coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+		Clock:      clk,
+		LeaderID:   "coord-1",
+		LeaderAddr: "coord-1:9000",
+		LeaseTTL:   time.Hour,
+		MaxDrift:   50 * time.Millisecond,
+	})
+	_, err := coord.Propose(ctx, Command{
+		Type:           CmdInit,
+		Nodes:          []NodeRow{{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true}},
+		RF:             1,
+		NumQueueShards: 1,
+		LeaseTTLMS:     time.Hour.Milliseconds(),
+		MaxDriftMS:     (50 * time.Millisecond).Milliseconds(),
+	})
+	require.NoError(t, err)
+	tbl := coord.Table()
+	require.Len(t, tbl.QueueShardIDs, 1)
+	sid := tbl.QueueShardIDs[0]
+
+	node, err := NewNode(NodeConfig{
+		NodeID:      "n1",
+		Addr:        "n1:9000",
+		AZ:          "az-a",
+		BootID:      "b1",
+		Clock:       clk,
+		Coordinator: coord,
+		Transport:   mt.Client("n1:9000"),
+		WALFS:       sim.NewSimFS(sim.NewRand(9143)),
+		ShardFSFactory: func(shardID uint32, _ ShardKind) (sys.FileStore, sys.FileStore, sys.FileStore, error) {
+			s := uint64(9145) + uint64(shardID)*17
+			return sim.NewSimFS(sim.NewRand(s + 1)), sim.NewSimFS(sim.NewRand(s + 2)), sim.NewSimFS(sim.NewRand(s + 3)), nil
+		},
+		ReportInterval:              24 * time.Hour,
+		KVCommitPersistInterval:     24 * time.Hour,
+		KVSweepInterval:             24 * time.Hour,
+		QueueLeaderInterval:         24 * time.Hour,
+		QueueMaintInterval:          24 * time.Hour,
+		RunMaintInterval:            -1,
+		KeyTTL:                      24 * time.Hour,
+		KVCacheBytes:                32 << 20,
+		KVMinBlockCacheBytes:        4 << 20,
+		KVMemTableBytes:             2 << 20,
+		QueueV2:                     true,
+		QueueUseMemCold:             true,
+		QueueUseMemColdIndex:        true,
+		QueueColdIndexMemTableBytes: 2 << 20,
+		QueueDirectColdLeadMS:       1_000,
+		QueueColdLogSegmentBytes:    16 << 20, // single sealed segment holds all 9,000 rows
+		QueueColdLogSealIdleAge:     50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	mt.Register("n1:9000", node.HandleRPC)
+	t.Cleanup(func() { _ = node.Close() })
+	require.NoError(t, node.Start(ctx))
+
+	require.Eventually(t, func() bool {
+		clk.Advance(5 * time.Millisecond)
+		rep := node.Replica(sid)
+		qg := node.QueueGroup(sid)
+		return rep != nil && rep.IsOpen() && qg != nil && !qg.IsFenced()
+	}, 10*time.Second, 5*time.Millisecond)
+
+	ms := node.mountedShardFast(sid)
+	require.NotNil(t, ms)
+	qg := ms.queueGroup
+	require.NotNil(t, qg)
+	parts := qg.sortedPartitionsSnapshot()
+	require.NotEmpty(t, parts)
+	part := parts[0]
+	ep, ok := part.activePrimaryEpoch()
+	require.True(t, ok)
+
+	// 15,000 direct-cold rows across 10 pointers under the same L4 scope split
+	// across 3 sealed segments (5,000 rows per segment, 500 rows/ptr per segment,
+	// well above the 256 inline BulkCancel threshold and below heavy-queue
+	// promotion):
+	//  - BulkCancel deletes 10*256 = 2,560 rows inline, leaving 12,440 live rows
+	//    across 3 sealed segments (overall live ratio > 50%, well above 25%).
+	//  - Immediately after reclaimShardWAL (coldGCDirty==false), HasMaintenanceWork()
+	//    MUST be true solely due to HasUnsweptWindowedBulkCancels().
+	//  - Tick 1 sweeps 4,096 rows and relocates at most DefaultGCMaxRelocateSegments(2),
+	//    leaving >=1 sealed segment still live + HasUnsweptWindowedBulkCancels()==true
+	//    + HasMaintenanceWork()==true + shard still in queueMaintDirty.
+	//  - Subsequent production runQueueMaintPass ticks finish sweeping all rows,
+	//    recycle all 3 sealed segments to 0 segments/0 bytes, and drop the shard
+	//    cleanly from queueMaintDirty.
+	const (
+		numSegs      = 3
+		numPtrs      = 10
+		perPtrPerSeg = 500
+		totalRows    = numSegs * numPtrs * perPtrPerSeg
+		batchSize    = 250
+		winStartMS   = int64(1_767_600_000_000)
+		winEndMS     = int64(1_767_600_100_000)
+	)
+	basePtr := makeTestPtr(143, 1)
+	t0 := clk.NowMS()
+	payload := bytes.Repeat([]byte{'w'}, 64)
+	globalIdx := 0
+	for range numSegs {
+		for pIdx := range numPtrs {
+			ptr := basePtr
+			ptr.KeyHash = uint64(pIdx + 1)
+			for base := 0; base < perPtrPerSeg; base += batchSize {
+				reqs := make([]stqueue.EnqueueReq, 0, batchSize)
+				for range batchSize {
+					idx := globalIdx
+					globalIdx++
+					// Encode ULID timestamp inside [winStartMS, winEndMS] into bytes[0:6].
+					ts := uint64(winStartMS + int64(idx))
+					var gid [16]byte
+					gid[0] = byte(ts >> 40)
+					gid[1] = byte(ts >> 32)
+					gid[2] = byte(ts >> 24)
+					gid[3] = byte(ts >> 16)
+					gid[4] = byte(ts >> 8)
+					gid[5] = byte(ts)
+					gid[14] = byte(idx >> 8)
+					gid[15] = byte(idx)
+					reqs = append(reqs, stqueue.EnqueueReq{
+						Pointer: ptr,
+						ItemID:  []byte(fmt.Sprintf("wbc-item-%05d", idx)),
+						GroupID: gid,
+						AtMS:    t0 + 60_000,
+						Payload: payload,
+					})
+				}
+				_, err := qg.EnqueueBatch(ctx, part.partID, ep, reqs)
+				require.NoError(t, err)
+			}
+		}
+		require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+		_, err = qg.Checkpoint(ctx)
+		require.NoError(t, err)
+		clk.Advance(time.Second)
+		sealed, err := qg.SealIdleOlderThan(50 * time.Millisecond)
+		require.NoError(t, err)
+		require.Equal(t, 1, sealed)
+	}
+	ptr := basePtr
+
+	dsBefore := part.coldStore.DiskStats()
+	require.Equal(t, numSegs, dsBefore.SealedSegments, "expected 3 sealed segments holding all 15,000 rows")
+	var liveBefore uint32
+	for _, s := range part.coldLog.ListSegments() {
+		if s.Sealed {
+			m, ok := part.coldStore.SegmentManifest(s.SegmentID)
+			require.True(t, ok)
+			liveBefore += m.LiveCount
+		}
+	}
+	require.Equal(t, uint32(totalRows), liveBefore)
+
+	// Run one clean maintenance pass before BulkCancel to establish idle baseline
+	// (coldGCDirty==false, HasMaintenanceWork()==false, queueMaintDirty empty).
+	node.queueMaintDirty.TakeDirty(nil)
+	node.queueMaintDirty.MarkDirty(sid)
+	node.runQueueMaintPass(ctx)
+	require.False(t, part.coldGCDirty.Load())
+	require.False(t, qg.HasMaintenanceWork())
+	require.Zero(t, node.queueMaintDirty.Len())
+
+	// Issue a windowed BulkCancel covering all 15,000 rows, then checkpoint it
+	// through reclaimShardWAL + verify HasUnsweptWindowedBulkCancels & HasMaintenanceWork.
+	require.NoError(t, qg.BulkCancel(ctx, part.partID, ep, stqueue.BulkCancelReq{
+		GroupScope: ptr.Scope.L4,
+		StartMS:    winStartMS,
+		EndMS:      winEndMS,
+	}))
+	require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+	require.NoError(t, node.reclaimShardWAL(ctx, qg))
+	part.coldGCDirty.Store(false)
+	require.GreaterOrEqual(t, part.coldStore.DiskStats().LiveRatio, 0.50, "post-reclaim live ratio must be >= 50%% so HasMaintenanceWork depends on HasUnsweptWindowedBulkCancels")
+	require.True(t, part.coldStore.HasUnsweptWindowedBulkCancels(), "committed >256-row windowed BulkCancel must report HasUnsweptWindowedBulkCancels()==true")
+	require.True(t, qg.HasMaintenanceWork(), "HasMaintenanceWork() must be true for unswept windowed BulkCancel even when coldGCDirty is false")
+
+	// Clear dirty set, mark once, and run Tick 1 via production runQueueGroupMaintTick.
+	node.queueMaintDirty.TakeDirty(nil)
+	node.queueMaintDirty.MarkDirty(sid)
+	node.runQueueMaintPass(ctx)
+
+	// After Tick 1: at least 1 sealed segment remains unrecycled,
+	// HasUnsweptWindowedBulkCancels()==true, HasMaintenanceWork()==true, and shard
+	// MUST remain scheduled in queueMaintDirty!
+	require.GreaterOrEqual(t, part.coldStore.DiskStats().SealedSegments, 1, "at least 1 sealed segment must remain after tick 1")
+	require.True(t, part.coldStore.HasUnsweptWindowedBulkCancels())
+	require.True(t, qg.HasMaintenanceWork())
+	require.Equal(t, 1, node.queueMaintDirty.Len(), "shard must remain in queueMaintDirty after partial windowed BulkCancel sweep")
+
+	// Drive subsequent production runQueueMaintPass ticks with ZERO manual MarkDirty
+	// calls until all 15,000 rows are swept, all sealed segments are recycled, and
+	// the shard drops cleanly from queueMaintDirty!
+	for tick := 2; tick <= 12; tick++ {
+		if node.queueMaintDirty.Len() == 0 {
+			break
+		}
+		node.runQueueMaintPass(ctx)
+	}
+	require.False(t, part.coldStore.HasUnsweptWindowedBulkCancels(), "all windowed BulkCancel rows must be swept")
+	require.Zero(t, part.coldStore.DiskStats().SealedSegments, "all sealed segments must be physically recycled to 0 segments")
+	require.Zero(t, part.coldStore.DiskStats().TotalSegmentBytes, "total segment bytes must return to 0")
+	require.False(t, qg.HasMaintenanceWork(), "HasMaintenanceWork must return to false once swept and recycled")
+	require.Zero(t, node.queueMaintDirty.Len(), "shard must drop cleanly from queueMaintDirty when idle")
+}

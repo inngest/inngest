@@ -23,6 +23,7 @@ import (
 	queueengine "github.com/inngest/inngest/pkg/experimental/statestore/queue/engine"
 	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
 	"github.com/inngest/inngest/pkg/experimental/statestore/record/engine"
+	"github.com/inngest/inngest/pkg/experimental/statestore/shard"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 )
@@ -783,14 +784,19 @@ func (n *Node) runQueueGroupLeaderTick(ctx context.Context, ms *mountedShard) {
 		if !active {
 			continue
 		}
-		if _, err := qg.Scavenge(shardCtx, p.partID, ep, stqueue.ScavengeReq{}); err != nil && !isIgnorableQueueLoopErr(err) && !isPartitionUnavailableErr(err) {
-			hadErr = true
-			n.log().Warn("cluster: queue v2 Scavenge failed",
-				"node_id", n.cfg.NodeID,
-				"shard_id", ms.shardID,
-				"partition_id", p.partID,
-				"err", err,
-			)
+		if _, err := qg.Scavenge(shardCtx, p.partID, ep, stqueue.ScavengeReq{}); err != nil {
+			if errors.Is(err, shard.ErrNeedsCatchup) {
+				n.wakeReport()
+			}
+			if !isIgnorableQueueLoopErr(err) && !isPartitionUnavailableErr(err) {
+				hadErr = true
+				n.log().Warn("cluster: queue v2 Scavenge failed",
+					"node_id", n.cfg.NodeID,
+					"shard_id", ms.shardID,
+					"partition_id", p.partID,
+					"err", err,
+				)
+			}
 		}
 		if shardCtx.Err() == nil && !qg.IsFenced() && p.qv2 != nil {
 			appliedSeq := p.qv2.AppliedSeq()
@@ -897,7 +903,7 @@ func (n *Node) runQueueGroupMaintTick(ctx context.Context, ms *mountedShard) {
 			)
 		}
 	}
-	gcProgress := gcSt.SealedByAge > 0 || gcSt.RecycledSegments > 0 || gcSt.RelocatedSegments > 0
+	gcProgress := gcSt.SealedByAge > 0 || gcSt.RecycledSegments > 0 || gcSt.RelocatedSegments > 0 || gcSt.SweptWindowedBulkRows > 0 || gcSt.PendingWindowedBulkSweep
 	uerr := qg.UnhealthyError()
 	spacePressure := isRecoverableSpacePressureErr(uerr)
 	if (uerr == nil && (hadErr || flushedSST || gcProgress || qg.HasMaintenanceWork())) || spacePressure {
@@ -2757,6 +2763,9 @@ func (n *Node) dispatchQueueGroupClientRPC(ctx context.Context, msgID uint8, pay
 				lastPartID, lastEpoch = tgt.partID, tgt.epoch
 				partRes, serr := ms.queueGroup.Scavenge(ctx, tgt.partID, tgt.epoch, req.Req)
 				if serr != nil {
+					if errors.Is(serr, shard.ErrNeedsCatchup) {
+						n.wakeReport()
+					}
 					err = serr
 					break
 				}

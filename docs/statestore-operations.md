@@ -1016,20 +1016,20 @@ The timestamp tracks voluntary moves that start and finish under the same leader
 | `wal-*` | The records of this shard, copied from the shared WAL |
 | Checkpoint, block, and segment files | Unchanged |
 
-Idem shards on Pebble store `kept.json` and `wal-*` in `shard-<id>/idem.keep`. `/debug/shards` exposes the contents of `kept.json` as `kept_data`.
+Run shards store `kept.json` and `wal-*` in `run-<id>.keep`, and Idem shards on Pebble store them in `shard-<id>/idem.keep`. `/debug/shards` exposes the contents of `kept.json` as `kept_data`.
 
 **Actions:**
 1. If the shard has a primary, wait. The replica installs a snapshot and the gauge returns to `0`.
 2. If the shard has no primary, **do not** delete any data directory and **do not** replace a disk. Copy the data directories first.
 3. Compare the replicas with `curl -sf -H "$AUTH" "$HOST/debug/shards" | jq '.shards[] | select(.kept_data) | {shard_id, kept_data}'` on each node. The replica with the highest `committed_lsn` and smallest gap holds the most complete data.
-4. A forced election (`ForceElectAllowDataLoss`) refuses an empty replica while any non-removed replica of the shard reports `kept_data`. The error names that replica. To explicitly accept losing its files, remove that replica from the shard first (`ForceRemoveMember`).
-
-There is currently no automated command that promotes a shard directly from kept data.
+4. Choose between recovery vs. accepting data loss:
+   - **No lossless automated recovery:** There is currently no automated command that recovers or promotes a shard directly from kept data without data loss.
+   - **Explicitly accepting data loss without wiping the node:** A forced election (`ForceElectAllowDataLoss`) refuses an empty replica while any non-removed peer replica of the shard reports `kept_data` (the error names that replica). To accept data loss cleanly without wiping the node, remove dead/unneeded peer replicas first (`ForceRemoveMember`), then invoke `ForceElectAllowDataLoss` on the sole remaining replica (including a sole remaining `kept_data` replica) — this resets that replica at LSN 0 and resumes the shard cleanly.
 
 **Limits & Manual Cleanup Warning:**
 - The legacy queue is not covered; its replicas still delete their files when they need a snapshot.
 - If the disk is full, copying the WAL records can fail. At node startup the mount fails and nothing is deleted. On a running node the error is logged and the shared WAL still releases the records so other shards are not stalled, meaning the kept files may have a gap.
-- If a shard with kept data moves to another node, its files remain on the old node. **NEVER delete a shared `pebblepool` directory by hand** — Queue v2 and KV groups share Pebble pool DBs with other healthy shards on the same node, so deleting the shared Pebble directory destroys unrelated live shards! Once the moved shard is confirmed healthy elsewhere, you may remove only the per-shard keep metadata files (`kept.json`, `wal-*`, `install.inprogress`) in that shard's own metadata directory (or `shard-<id>/idem.keep` / per-shard cold directory).
+- If a shard with kept data moves to another node, its files remain on the old node. **NEVER delete a shared `pebblepool` directory by hand** — Queue v2 and KV groups share Pebble pool DBs with other healthy shards on the same node, so deleting the shared Pebble directory destroys unrelated live shards! Once the moved shard is confirmed healthy elsewhere, you may remove only the per-shard keep metadata files (`kept.json`, `wal-*`, `install.inprogress`) in that shard's own metadata directory (or `run-<id>.keep` / `shard-<id>/idem.keep` / per-shard cold directory).
 
 ---
 

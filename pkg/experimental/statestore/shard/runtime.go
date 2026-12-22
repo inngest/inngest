@@ -926,6 +926,25 @@ func (r *Runtime) ReplicaOnly() bool { return r.replicaOnly.Load() }
 // NeedsCatchup reports whether local state requires a full snapshot catchup.
 func (r *Runtime) NeedsCatchup() bool { return r.needsCatchup.Load() }
 
+// LatchNeedsCatchup marks the shard as needing snapshot catchup and fences it
+// immediately so no further primary writes proceed until a snapshot restores
+// consistent state.
+func (r *Runtime) LatchNeedsCatchup() {
+	if r == nil || r.closed.Load() || r.closing.Load() {
+		return
+	}
+	r.unfenceMu.Lock()
+	r.latchNeedsCatchupAndFenceLocked()
+	r.unfenceMu.Unlock()
+	r.broadcastCommitWaiters()
+	r.broadcastApplyWaiters()
+	if r.fenced.Load() {
+		if obs := r.getLifecycleObserver(); obs != nil {
+			obs.OnFenced()
+		}
+	}
+}
+
 // Installing reports whether a snapshot install is currently in progress.
 func (r *Runtime) Installing() bool { return r.installing.Load() }
 

@@ -114,11 +114,17 @@ func (n *Node) reopenFullDiskQueueGroups() {
 		r.backoff = min(max(r.backoff*2, minQueueReopenBackoff), maxQueueReopenBackoff)
 		r.nextMono, trigger = now+r.backoff, true
 	}
+	n.mu.RLock()
+	hasReopens := len(n.queueReopens) > 0
+	n.mu.RUnlock()
 	for sid, ms := range *snap {
 		if ms.queueGroup == nil {
 			continue
 		}
 		state, cause := ms.queueGroup.classifyFullDisk()
+		if state == "" && !hasReopens {
+			continue
+		}
 		blocked := state == queueReopenWaiting && ms.queueGroup.reopenBlocked()
 		healthy := state == "" && ms.queueGroup.UnhealthyError() == nil
 		n.mu.Lock()
@@ -130,6 +136,7 @@ func (n *Node) reopenFullDiskQueueGroups() {
 		if state != "" && r == nil {
 			r = &queueReopen{}
 			n.queueReopens[sid] = r
+			hasReopens = true
 		}
 		switch {
 		case isNonReopenableFullDisk(state):
@@ -155,23 +162,25 @@ func (n *Node) reopenFullDiskQueueGroups() {
 		}
 		n.mu.Unlock()
 	}
-	n.mu.Lock()
-	for sid, r := range n.queueReopens {
-		if n.replicas[sid] != nil {
-			continue
-		}
-		if sr, ok := tbl.Shard(sid); !ok || !slices.Contains(sr.Replicas, n.cfg.NodeID) {
-			delete(n.queueReopens, sid)
-		} else if (r.state == queueReopenFailed || r.state == queueReopenReopening || r.state == queueReopenWaiting) && hasSpace {
-			if r.due {
-				trigger = true
-			} else if now >= r.nextMono {
-				r.due = true
-				schedule(r)
+	if hasReopens {
+		n.mu.Lock()
+		for sid, r := range n.queueReopens {
+			if n.replicas[sid] != nil {
+				continue
+			}
+			if sr, ok := tbl.Shard(sid); !ok || !slices.Contains(sr.Replicas, n.cfg.NodeID) {
+				delete(n.queueReopens, sid)
+			} else if (r.state == queueReopenFailed || r.state == queueReopenReopening || r.state == queueReopenWaiting) && hasSpace {
+				if r.due {
+					trigger = true
+				} else if now >= r.nextMono {
+					r.due = true
+					schedule(r)
+				}
 			}
 		}
+		n.mu.Unlock()
 	}
-	n.mu.Unlock()
 	if trigger {
 		n.triggerAsyncReconcile(tbl)
 	}

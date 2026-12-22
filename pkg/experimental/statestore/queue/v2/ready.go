@@ -118,13 +118,20 @@ func (idx *itemPtrIndex) Set(key queue.ItemKey, packedQID uint64) {
 
 func (idx *itemPtrIndex) Delete(key queue.ItemKey) {
 	idx.mu.Lock()
-	delete(idx.m, key)
+	if len(idx.m) > 0 {
+		delete(idx.m, key)
+		if len(idx.m) == 0 {
+			idx.m = make(map[queue.ItemKey]uint64)
+		}
+	}
 	idx.mu.Unlock()
 }
 
 func (idx *itemPtrIndex) Clear() {
 	idx.mu.Lock()
-	clear(idx.m)
+	if len(idx.m) > 0 {
+		idx.m = make(map[queue.ItemKey]uint64)
+	}
 	idx.mu.Unlock()
 }
 

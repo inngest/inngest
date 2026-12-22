@@ -1409,6 +1409,7 @@ func (g *QueueGroup) SetRole(role queuev2.Role) {
 	g.roleMu.Unlock()
 
 	if role == queuev2.RoleFollower {
+		g.clearPtrToPart()
 		for _, p := range parts {
 			p.clearClaimReplay()
 			p.signalWake()
@@ -1645,7 +1646,7 @@ func (g *QueueGroup) HasMaintenanceWork() bool {
 		if skip {
 			continue
 		}
-		if p.coldStore != nil && (p.coldStore.NeedsSSTFlush() || p.coldStore.Stats().PendingDeltaEntries > 0) {
+		if p.coldStore != nil && (p.coldStore.NeedsSSTFlush() || p.coldStore.Stats().PendingDeltaEntries > 0 || p.coldStore.HasUnsweptWindowedBulkCancels()) {
 			return true
 		}
 		if g.partNeedsPreGCCheckpoint(p, thresh, spacePressure, false) {
@@ -2228,7 +2229,7 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 					RelocateIdleAge: 10 * time.Second,
 					DeferFlush:      true,
 				})
-				if gerr != nil || st.SealedByAge > 0 || st.RecycledSegments > 0 || st.RelocatedSegments > 0 || st.NeedsFlush {
+				if gerr != nil || st.SealedByAge > 0 || st.RecycledSegments > 0 || st.RelocatedSegments > 0 || st.SweptWindowedBulkRows > 0 || st.PendingWindowedBulkSweep || st.NeedsFlush {
 					p.coldGCDirty.Store(true)
 				}
 			}()
@@ -2237,6 +2238,10 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 			total.RelocatedSegments += st.RelocatedSegments
 			total.RelocatedLiveBytes += st.RelocatedLiveBytes
 			total.FreedBytes += st.FreedBytes
+			total.SweptWindowedBulkRows += st.SweptWindowedBulkRows
+			if st.PendingWindowedBulkSweep {
+				total.PendingWindowedBulkSweep = true
+			}
 			if st.NeedsFlush && !p.retired.Load() {
 				needFinalize = append(needFinalize, p)
 			}
@@ -5506,12 +5511,19 @@ func (g *QueueGroup) Scavenge(ctx context.Context, partID partition.PartitionID,
 	if err != nil {
 		return stqueue.ScavengeResp{}, err
 	}
-	defer part.endWrite()
-
-	if err := g.flushPartitionIfNeeded(ctx, part); err != nil {
-		return stqueue.ScavengeResp{}, err
+	var resp stqueue.ScavengeResp
+	func() {
+		defer part.endWrite()
+		if ferr := g.flushPartitionIfNeeded(ctx, part); ferr != nil {
+			err = ferr
+			return
+		}
+		resp, err = part.qv2.Scavenge(ctx, req)
+	}()
+	if errors.Is(err, shard.ErrNeedsCatchup) {
+		g.rt.LatchNeedsCatchup()
 	}
-	return part.qv2.Scavenge(ctx, req)
+	return resp, err
 }
 
 // EmitReplicaDigest stages one replicated OpReplicaDigest record on partID

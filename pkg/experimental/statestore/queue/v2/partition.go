@@ -1105,6 +1105,13 @@ func (p *Partition) hasAnyColdStoreData() bool {
 
 // PointerCounts returns descriptor counts and park status for ptr.
 func (p *Partition) PointerCounts(ptr queue.PointerKey) (hotLen, coldCount, inProgCount uint32, provCount uint16, parked bool, ok bool) {
+	hotLen, coldCount, inProgCount, provCount, parked, _, ok = p.PointerCountsWithFIFO(ptr)
+	return hotLen, coldCount, inProgCount, provCount, parked, ok
+}
+
+// PointerCountsWithFIFO returns descriptor counts, park status, and whether ptr
+// is currently subject to sequential/FIFO head-of-line serialization.
+func (p *Partition) PointerCountsWithFIFO(ptr queue.PointerKey) (hotLen, coldCount, inProgCount uint32, provCount uint16, parked, sequential, ok bool) {
 	st := &p.stripes[ptr.StripeIndex()]
 	st.mu.Lock()
 	_, d, found := st.store.LookupByPointer(ptr)
@@ -1114,9 +1121,10 @@ func (p *Partition) PointerCounts(ptr queue.PointerKey) (hotLen, coldCount, inPr
 		inProgCount = d.InProgCount()
 		provCount = d.ProvisionalCount()
 		parked = d.HasFlag(desc.FlagParked)
+		sequential = d.HasFlag(desc.FlagSequential) || p.tracker.isFIFOAt(ptr, msToSec(p.lastAppliedNowMSAtomic.Load()))
 	}
 	st.mu.Unlock()
-	return hotLen, coldCount, inProgCount, provCount, parked, found
+	return hotLen, coldCount, inProgCount, provCount, parked, sequential, found
 }
 
 // GetInProg returns a copy of the logical InProgEntry for itemKey, if leased.
@@ -2783,13 +2791,15 @@ func (p *Partition) pointerRemainingAndNextAt(ctx context.Context, ptr queue.Poi
 	hotLen := int64(d.HotLen())
 	coldCnt := int64(d.ColdCount())
 	provCnt := int64(d.ProvisionalCount())
+	seqBlocked := (d.HasFlag(desc.FlagSequential) || p.tracker.isFIFOAt(ptr, msToSec(p.lastAppliedNowMSAtomic.Load()))) &&
+		(d.InProgCount() > 0 || provCnt > 0)
 	qid := d.QueueID()
 	hotMin, hasHot := d.HotMinAtMS()
 	coldMin, _, hasCold := st.store.ColdMeta(h)
 	st.mu.Unlock()
 
 	rem := hotLen + coldCnt - provCnt
-	if rem < 0 {
+	if seqBlocked || rem < 0 {
 		rem = 0
 	}
 	var nextAt int64
@@ -3385,6 +3395,7 @@ func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.
 
 	// 1. Release expired volatile provisional reservations in DRAM (zero WAL).
 	expProv := p.prov.PopExpired(nowMS, maxItems)
+	var notifications []readyNotification
 	for _, pe := range expProv {
 		st := &p.stripes[pe.Pointer.StripeIndex()]
 		st.mu.Lock()
@@ -3399,12 +3410,17 @@ func (p *Partition) Scavenge(ctx context.Context, req queue.ScavengeReq) (queue.
 					}
 				})
 			}
+			if p.sink != nil {
+				p.recordPointerReadyNotificationLocked(st, h, d, pe.Pointer, &notifications)
+			}
+			p.maybeReleaseEmptyPointerLocked(st, h, d)
 		}
 		st.mu.Unlock()
 		p.telemetry.recordScavengeDeath(nowMS, pe.Pointer, pe.ClientID, true)
 		resp.ProvisionalRequeued++
 		resp.Requeued++
 	}
+	p.dispatchReadyNotifications(notifications)
 
 	rem := maxItems - len(expProv)
 	if rem <= 0 {

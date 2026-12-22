@@ -4198,13 +4198,28 @@ func (p *Partition) recordPointerReadyNotificationLocked(
 	if d.HasFlag(desc.FlagParked) {
 		return
 	}
+	seq := d.HasFlag(desc.FlagSequential)
+	if seq && d.InProgCount() > 0 {
+		*notifications = append(*notifications, readyNotification{
+			kind: notifyEmpty,
+			ptr:  ptr,
+		})
+		return
+	}
 	cnt := int64(d.HotLen()) + int64(d.ColdCount())
-	if cnt > 0 {
+	unreserved := max(int64(0), cnt-int64(d.ProvisionalCount()))
+	if seq && d.ProvisionalCount() > 0 {
+		unreserved = 0
+	}
+	if cnt > 0 && unreserved == 0 {
+		return
+	}
+	if unreserved > 0 {
 		*notifications = append(*notifications, readyNotification{
 			kind:    notifyReady,
 			ptr:     ptr,
 			minAtMS: p.pointerMinAtLocked(st, h, d),
-			count:   cnt,
+			count:   unreserved,
 		})
 	} else {
 		*notifications = append(*notifications, readyNotification{

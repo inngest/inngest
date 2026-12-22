@@ -638,6 +638,8 @@ func TestQueueGroupProbeReadyIntoHubFIFOProvisionalNoSpin(t *testing.T) {
 	require.NoError(t, err)
 
 	// Provisionally claim head item 1 (now FIFO-head-locked with ProvisionalCount=1, InProgCount=0).
+	// A-P1-1: pointerRemainingAndNextAt reports RemainingCount=0 for head-locked FIFO pointers
+	// so reconcileHubAfterClaim immediately transitions ptr into AwaitingConfirm deferral.
 	c1, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
 		MaxItems:    2,
 		Provisional: true,
@@ -647,17 +649,21 @@ func TestQueueGroupProbeReadyIntoHubFIFOProvisionalNoSpin(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, c1.Items, 1)
 	require.Equal(t, e1.ItemKey, c1.Items[0].ItemIDHash)
+	require.Equal(t, int64(0), c1.RemainingCount)
+	require.Equal(t, 1, g.ReadyHub().Len())
+	require.True(t, g.ReadyHub().IsAwaitingConfirm(ptr), "provisional claim on >=2-item FIFO must set AwaitingConfirm=true")
 
-	// First empty ClaimWork prunes ptr from ReadyHub (at most 1 SelectNext);
-	// probeReadyIntoHub must NOT re-seed the provisionally head-locked FIFO ptr.
+	// Concurrent empty ClaimWork does 0 SelectNext picks (zero spin!) and preserves
+	// the AwaitingConfirm deferral instead of evicting ptr.
 	sel0 := g.ReadyHub().SelectSeq()
 	empty1, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{MaxItems: 1, ClientID: "w-fifo-2"})
 	require.NoError(t, err)
 	require.Empty(t, empty1.Items)
-	require.LessOrEqual(t, g.ReadyHub().SelectSeq()-sel0, uint64(1), "first empty probe must prune without spinning 16x")
-	require.Equal(t, 0, g.ReadyHub().Len())
+	require.Equal(t, sel0, g.ReadyHub().SelectSeq(), "awaiting-confirm FIFO pointer must not be selected or spun")
+	require.Equal(t, 1, g.ReadyHub().Len())
+	require.True(t, g.ReadyHub().IsAwaitingConfirm(ptr))
 
-	// Subsequent ClaimWork calls must do 0 SelectNext picks (zero spin!).
+	// Subsequent ClaimWork calls must also do 0 SelectNext picks (zero spin!).
 	sel1 := g.ReadyHub().SelectSeq()
 	for range 5 {
 		emptyN, cerr := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{MaxItems: 1, ClientID: "w-fifo-3"})
@@ -693,13 +699,273 @@ func TestQueueGroupProbeReadyIntoHubFIFOProvisionalNoSpin(t *testing.T) {
 	}, nil)
 	require.Equal(t, t0+3_000, matchingProbe.nextWakeMS, "matching ScopeFilter must observe seqBlocked provisional expiry")
 
-	// Confirm + Ack item 1 -> item 2 is immediately delivered.
+	// Confirm item 1 -> head-locked confirmed FIFO emits notifyEmpty (evicting
+	// AwaitingConfirm from ReadyHub); Ack item 1 -> item 2 is immediately delivered.
 	_, _, err = g.ConfirmLeaseWire(ctx, partID, epoch, c1.Items[0].ItemIDHash, c1.Items[0].LeaseToken, 10_000, "w-fifo")
 	require.NoError(t, err)
+	require.Equal(t, 0, g.ReadyHub().Len(), "confirmed head-locked FIFO must be evicted from ReadyHub")
+	require.False(t, g.ReadyHub().IsAwaitingConfirm(ptr))
 	_, err = g.AckLeaseWire(ctx, partID, epoch, c1.Items[0].ItemIDHash, c1.Items[0].LeaseToken, "w-fifo", 0)
 	require.NoError(t, err)
 
 	c2, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{MaxItems: 1, LeaseTTLMS: 10_000, ClientID: "w-fifo"})
+	require.NoError(t, err)
+	require.Len(t, c2.Items, 1)
+	require.Equal(t, e2.ItemKey, c2.Items[0].ItemIDHash)
+}
+
+// TestQueueGroupFIFOProvisionalAwaitingConfirmAndScavengeWake is the A-P1-1
+// regression test verifying:
+//  1. Provisional claim on a FIFO pointer with >=2 items sets AwaitingConfirm=true
+//     and concurrent ClaimWork does not evict or spin.
+//  2. Enqueue onto a provisionally head-locked FIFO pointer does not clobber
+//     AwaitingConfirm=true.
+//  3. Provisional Scavenge expiry dispatches a ready notification that wakes and
+//     delivers the pointer cleanly.
+//  4. Enqueue onto a confirmed head-locked FIFO pointer does not re-insert it into
+//     ReadyHub until the head lease completes.
+func TestQueueGroupFIFOProvisionalAwaitingConfirmAndScavengeWake(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1766200000, 0))
+	const (
+		partID = partition.PartitionID(1)
+		epoch  = partition.OwnershipEpoch(1)
+	)
+	h := newTriadSingleHarness(t, 9111, clk, &queueengine.ReadyHubOptions{
+		Clock:              clk,
+		MaxEntries:         16,
+		MaxEntriesPerScope: 8,
+	}, partID)
+	g := h.group
+	ptr := triadMakePtr(11, 11, 11, 11, 1)
+	t0 := clk.NowMS()
+
+	e1, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer:    ptr,
+		ItemID:     []byte("fifo-scav-1"),
+		GroupID:    triadScope16(0x9111, 1),
+		AtMS:       t0,
+		Sequential: true,
+		Payload:    triadMakePayload(9111, 1, 512),
+	})
+	require.NoError(t, err)
+	e2, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer:    ptr,
+		ItemID:     []byte("fifo-scav-2"),
+		GroupID:    triadScope16(0x9111, 2),
+		AtMS:       t0 + 1,
+		Sequential: true,
+		Payload:    triadMakePayload(9111, 2, 512),
+	})
+	require.NoError(t, err)
+
+	// 1. Provisional claim on head item 1 sets AwaitingConfirm=true.
+	c1, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+		MaxItems:    2,
+		Provisional: true,
+		LeaseTTLMS:  3_000,
+		ClientID:    "w-prov-1",
+	})
+	require.NoError(t, err)
+	require.Len(t, c1.Items, 1)
+	require.Equal(t, e1.ItemKey, c1.Items[0].ItemIDHash)
+	require.Equal(t, int64(0), c1.RemainingCount)
+	require.Equal(t, 1, g.ReadyHub().Len())
+	require.True(t, g.ReadyHub().IsAwaitingConfirm(ptr))
+
+	// Concurrent ClaimWork must not evict ptr or spin.
+	sel0 := g.ReadyHub().SelectSeq()
+	empty, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{MaxItems: 1, ClientID: "w-prov-2"})
+	require.NoError(t, err)
+	require.Empty(t, empty.Items)
+	require.Equal(t, sel0, g.ReadyHub().SelectSeq())
+	require.True(t, g.ReadyHub().IsAwaitingConfirm(ptr))
+
+	// 2. Enqueue onto provisionally head-locked FIFO must NOT clobber AwaitingConfirm=true.
+	e3, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer:    ptr,
+		ItemID:     []byte("fifo-scav-3"),
+		GroupID:    triadScope16(0x9111, 3),
+		AtMS:       t0 + 2,
+		Sequential: true,
+		Payload:    triadMakePayload(9111, 3, 512),
+	})
+	require.NoError(t, err)
+	require.True(t, g.ReadyHub().IsAwaitingConfirm(ptr), "Enqueue onto provisionally head-locked FIFO must preserve AwaitingConfirm")
+	emptyAfterEnq, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{MaxItems: 1, ClientID: "w-prov-3"})
+	require.NoError(t, err)
+	require.Empty(t, emptyAfterEnq.Items)
+	require.Equal(t, sel0, g.ReadyHub().SelectSeq())
+
+	// 3. Advance past provisional TTL and run Scavenge: provisional expiry must
+	// dispatch notifyReady so ReadyHub clears AwaitingConfirm and delivers item 1.
+	clk.Advance(4 * time.Second)
+	sresp, err := g.Scavenge(ctx, partID, epoch, stqueue.ScavengeReq{MaxItems: 16})
+	require.NoError(t, err)
+	require.Equal(t, 1, sresp.ProvisionalRequeued)
+	require.False(t, g.ReadyHub().IsAwaitingConfirm(ptr), "provisional Scavenge must clear AwaitingConfirm via notifyReady")
+	require.Equal(t, 1, g.ReadyHub().Len())
+
+	// ClaimWork now delivers item 1 (confirmed) and evicts ptr from ReadyHub.
+	c1Confirmed, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+		MaxItems:   1,
+		LeaseTTLMS: 10_000,
+		ClientID:   "w-conf-1",
+	})
+	require.NoError(t, err)
+	require.Len(t, c1Confirmed.Items, 1)
+	require.Equal(t, e1.ItemKey, c1Confirmed.Items[0].ItemIDHash)
+	require.Equal(t, 0, g.ReadyHub().Len(), "confirmed head-locked FIFO must not be resident in ReadyHub")
+
+	// 4. Enqueue onto confirmed head-locked FIFO must NOT re-insert ptr into ReadyHub.
+	_, err = g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer:    ptr,
+		ItemID:     []byte("fifo-scav-4"),
+		GroupID:    triadScope16(0x9111, 4),
+		AtMS:       t0 + 3,
+		Sequential: true,
+		Payload:    triadMakePayload(9111, 4, 512),
+	})
+	require.NoError(t, err)
+	require.Equal(t, 0, g.ReadyHub().Len(), "Enqueue onto confirmed head-locked FIFO must not re-insert into ReadyHub")
+	selConf := g.ReadyHub().SelectSeq()
+	emptyConf, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{MaxItems: 1, ClientID: "w-conf-2"})
+	require.NoError(t, err)
+	require.Empty(t, emptyConf.Items)
+	require.Equal(t, selConf, g.ReadyHub().SelectSeq())
+
+	// Ack item 1 -> item 2 is immediately delivered; Ack item 2 -> item 3 is delivered.
+	_, err = g.AckLeaseWire(ctx, partID, epoch, c1Confirmed.Items[0].ItemIDHash, c1Confirmed.Items[0].LeaseToken, "w-conf-1", 0)
+	require.NoError(t, err)
+	c2, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{MaxItems: 1, LeaseTTLMS: 10_000, ClientID: "w-conf-1"})
+	require.NoError(t, err)
+	require.Len(t, c2.Items, 1)
+	require.Equal(t, e2.ItemKey, c2.Items[0].ItemIDHash)
+	_, err = g.AckLeaseWire(ctx, partID, epoch, c2.Items[0].ItemIDHash, c2.Items[0].LeaseToken, "w-conf-1", 0)
+	require.NoError(t, err)
+	c3, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{MaxItems: 1, LeaseTTLMS: 10_000, ClientID: "w-conf-1"})
+	require.NoError(t, err)
+	require.Len(t, c3.Items, 1)
+	require.Equal(t, e3.ItemKey, c3.Items[0].ItemIDHash)
+}
+
+// TestQueueGroupColdFIFOHeadLockedSkippedByPromoteAndRotate is the A-P1-2
+// regression test verifying that PromoteDueColdPointers and
+// RotateProbeOverflowIntoHub skip head-locked cold FIFO pointers (both
+// provisional and confirmed), never clobbering AwaitingConfirm=true, never
+// waking workers to spin, and never evicting claimable sibling pointers.
+func TestQueueGroupColdFIFOHeadLockedSkippedByPromoteAndRotate(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1766200000, 0))
+	const (
+		partID = partition.PartitionID(1)
+		epoch  = partition.OwnershipEpoch(1)
+	)
+	h := newTriadSingleHarness(t, 9112, clk, &queueengine.ReadyHubOptions{
+		Clock:              clk,
+		MaxEntries:         2,
+		MaxEntriesPerScope: 2,
+	}, partID)
+	g := h.group
+	ptrFIFO := triadMakePtr(12, 12, 12, 12, 1)
+	ptrSib := triadMakePtr(13, 13, 13, 13, 2)
+	t0 := clk.NowMS()
+	dueAt := t0 + 20_000 // > DirectColdLeadMS (5_000) so all items land direct-cold
+
+	e1, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer:    ptrFIFO,
+		ItemID:     []byte("cold-fifo-1"),
+		GroupID:    triadScope16(0x9112, 1),
+		AtMS:       dueAt,
+		Sequential: true,
+		Payload:    triadMakePayload(9112, 1, 512),
+	})
+	require.NoError(t, err)
+	require.True(t, e1.DirectCold)
+	e2, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer:    ptrFIFO,
+		ItemID:     []byte("cold-fifo-2"),
+		GroupID:    triadScope16(0x9112, 2),
+		AtMS:       dueAt + 10,
+		Sequential: true,
+		Payload:    triadMakePayload(9112, 2, 512),
+	})
+	require.NoError(t, err)
+	require.True(t, e2.DirectCold)
+	eSib, err := g.Enqueue(ctx, partID, epoch, stqueue.EnqueueReq{
+		Pointer: ptrSib,
+		ItemID:  []byte("cold-sib-1"),
+		GroupID: triadScope16(0x9112, 3),
+		AtMS:    dueAt + 20,
+		Payload: triadMakePayload(9112, 3, 512),
+	})
+	require.NoError(t, err)
+	require.True(t, eSib.DirectCold)
+
+	// Flush cold items to SST and checkpoint so cold eligibility rows (0x7A) are live.
+	_, err = g.Checkpoint(ctx)
+	require.NoError(t, err)
+
+	// Advance clock past dueAt and promote due cold pointers.
+	clk.Advance(25 * time.Second)
+	nowMS := clk.NowMS()
+	promoted, err := g.PromoteDueColdPointers(ctx, nowMS)
+	require.NoError(t, err)
+	require.Equal(t, 2, promoted)
+
+	// Provisionally claim head item of cold FIFO pointer (dueAt < dueAt+20 so ptrFIFO is picked first).
+	c1, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{
+		MaxItems:    2,
+		Provisional: true,
+		LeaseTTLMS:  5_000,
+		ClientID:    "w-cold-fifo",
+	})
+	require.NoError(t, err)
+	require.Equal(t, ptrFIFO, c1.Pointer)
+	require.Len(t, c1.Items, 1)
+	require.Equal(t, e1.ItemKey, c1.Items[0].ItemIDHash)
+	require.True(t, g.ReadyHub().IsAwaitingConfirm(ptrFIFO))
+
+	// Case 1: PromoteDueColdPointers & ProbeOverflowIntoHub MUST skip
+	// provisionally head-locked ptrFIFO and MUST NOT clobber AwaitingConfirm=true.
+	g.partition(partID).resetQueueIDPointerCache()
+	promoted2, err := g.PromoteDueColdPointers(ctx, nowMS)
+	require.NoError(t, err)
+	require.Equal(t, 1, promoted2, "PromoteDueColdPointers must skip provisionally head-locked cold FIFO pointer")
+	require.True(t, g.ReadyHub().IsAwaitingConfirm(ptrFIFO), "PromoteDueColdPointers must not clobber AwaitingConfirm on cold FIFO pointer")
+
+	g.partition(partID).resetQueueIDPointerCache()
+	g.ProbeOverflowIntoHub(ctx, nowMS, 0, true)
+	require.True(t, g.ReadyHub().IsAwaitingConfirm(ptrFIFO), "ProbeOverflowIntoHub must not clobber AwaitingConfirm on cold FIFO pointer")
+
+	// Case 2: Confirm head item of ptrFIFO (now confirmed InProg=1, evicted from ReadyHub).
+	_, _, err = g.ConfirmLeaseWire(ctx, partID, epoch, c1.Items[0].ItemIDHash, c1.Items[0].LeaseToken, 10_000, "w-cold-fifo")
+	require.NoError(t, err)
+	require.False(t, g.ReadyHub().IsAwaitingConfirm(ptrFIFO))
+	require.Equal(t, 1, g.ReadyHub().Len(), "only claimable sibling ptrSib should remain in ReadyHub")
+
+	// PromoteDueColdPointers and ProbeOverflowIntoHub MUST skip confirmed
+	// head-locked cold FIFO ptrFIFO (never re-inserting it or evicting ptrSib).
+	g.partition(partID).resetQueueIDPointerCache()
+	promoted3, err := g.PromoteDueColdPointers(ctx, nowMS)
+	require.NoError(t, err)
+	require.Equal(t, 1, promoted3, "PromoteDueColdPointers must skip confirmed head-locked cold FIFO pointer")
+	require.Equal(t, 1, g.ReadyHub().Len())
+
+	g.partition(partID).resetQueueIDPointerCache()
+	g.ProbeOverflowIntoHub(ctx, nowMS, 0, true)
+	require.Equal(t, 1, g.ReadyHub().Len(), "ProbeOverflowIntoHub must not re-insert confirmed head-locked cold FIFO pointer")
+
+	// Claimable sibling is delivered cleanly on the first pick with zero spin on ptrFIFO.
+	cSib, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{MaxItems: 1, LeaseTTLMS: 10_000, ClientID: "w-sib"})
+	require.NoError(t, err)
+	require.Len(t, cSib.Items, 1)
+	require.Equal(t, eSib.ItemKey, cSib.Items[0].ItemIDHash)
+
+	// Ack head item of ptrFIFO -> item 2 is immediately delivered.
+	_, err = g.AckLeaseWire(ctx, partID, epoch, c1.Items[0].ItemIDHash, c1.Items[0].LeaseToken, "w-cold-fifo", 0)
+	require.NoError(t, err)
+	c2, err := g.ClaimWork(ctx, partID, epoch, stqueue.ClaimWorkReq{MaxItems: 1, LeaseTTLMS: 10_000, ClientID: "w-cold-fifo"})
 	require.NoError(t, err)
 	require.Len(t, c2.Items, 1)
 	require.Equal(t, e2.ItemKey, c2.Items[0].ItemIDHash)

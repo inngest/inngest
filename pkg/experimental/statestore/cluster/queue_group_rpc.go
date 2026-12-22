@@ -255,13 +255,15 @@ func (s queueGroupReadySink) OnPointerEmpty(ptr stqueue.PointerKey) {
 	if s.part != nil {
 		s.part.deleteQueueIDPointer(ptr)
 	}
+	if s.group != nil && s.part != nil {
+		s.group.deletePointerPartition(ptr, s.part.partID)
+	}
 	if s.hub == nil || s.group == nil || s.part == nil {
 		return
 	}
 	if s.group.Role() != queuev2.RolePrimary || s.part.retired.Load() || !s.part.isActiveForReady() {
 		return
 	}
-	s.group.deletePointerPartition(ptr, s.part.partID)
 	s.hub.OnPointerEmpty(ptr)
 }
 
@@ -469,6 +471,9 @@ func (g *QueueGroup) deletePointerPartition(ptr stqueue.PointerKey, partID parti
 	g.ptrPartMu.Lock()
 	if cur, ok := g.ptrToPart[ptr]; ok && cur == partID {
 		delete(g.ptrToPart, ptr)
+		if len(g.ptrToPart) == 0 {
+			g.ptrToPart = make(map[stqueue.PointerKey]partition.PartitionID)
+		}
 	}
 	g.ptrPartMu.Unlock()
 }
@@ -482,13 +487,18 @@ func (g *QueueGroup) purgePointerPartitionsFor(partID partition.PartitionID) []s
 			delete(g.ptrToPart, ptr)
 		}
 	}
+	if len(g.ptrToPart) == 0 && len(evicted) > 0 {
+		g.ptrToPart = make(map[stqueue.PointerKey]partition.PartitionID)
+	}
 	g.ptrPartMu.Unlock()
 	return evicted
 }
 
 func (g *QueueGroup) clearPtrToPart() {
 	g.ptrPartMu.Lock()
-	clear(g.ptrToPart)
+	if len(g.ptrToPart) > 0 {
+		g.ptrToPart = make(map[stqueue.PointerKey]partition.PartitionID)
+	}
 	g.ptrPartMu.Unlock()
 }
 
@@ -1446,7 +1456,7 @@ func (g *QueueGroup) PromoteDueColdPointers(ctx context.Context, nowMS int64) (i
 					if !ok {
 						continue
 					}
-					hotLen, coldCount, inProg, provCnt, parked, exists := p.qv2.PointerCounts(ptr)
+					hotLen, coldCount, inProg, provCnt, parked, sequential, exists := p.qv2.PointerCountsWithFIFO(ptr)
 					if !exists || (hotLen == 0 && coldCount == 0 && inProg == 0 && provCnt == 0 && !parked) {
 						p.deleteQueueIDPointer(ptr)
 						continue
@@ -1455,6 +1465,9 @@ func (g *QueueGroup) PromoteDueColdPointers(ctx context.Context, nowMS int64) (i
 						p.noteQueueIDPointer(e.QueueID, ptr)
 					}
 					if parked || isQueueV2PointerPaused(p.qv2, ptr) {
+						continue
+					}
+					if sequential && (inProg > 0 || provCnt > 0) {
 						continue
 					}
 					total := int64(hotLen) + int64(coldCount)
@@ -3051,7 +3064,7 @@ func (g *QueueGroup) ProbeOverflowIntoHub(ctx context.Context, nowMS, lookaheadM
 						if _, dupPtr := seenPtrs[ptr]; dupPtr {
 							continue
 						}
-						hotLen, coldCount, inProg, provCnt, parked, exists := p.qv2.PointerCounts(ptr)
+						hotLen, coldCount, inProg, provCnt, parked, sequential, exists := p.qv2.PointerCountsWithFIFO(ptr)
 						if !exists || (hotLen == 0 && coldCount == 0 && inProg == 0 && provCnt == 0 && !parked) {
 							p.deleteQueueIDPointer(ptr)
 							continue
@@ -3060,6 +3073,9 @@ func (g *QueueGroup) ProbeOverflowIntoHub(ctx context.Context, nowMS, lookaheadM
 							p.noteQueueIDPointer(e.QueueID, ptr)
 						}
 						if parked || isQueueV2PointerPaused(p.qv2, ptr) {
+							continue
+						}
+						if sequential && (inProg > 0 || provCnt > 0) {
 							continue
 						}
 						total := int64(hotLen) + int64(coldCount)

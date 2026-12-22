@@ -384,7 +384,7 @@ func TestWaveB1_C6ZeroPayloadReadWindowedBulkCancelGCSweep(t *testing.T) {
 
 	// Run C6 sweepWindowedBulkCancels until all remaining in-window rows are swept with ZERO coldlog preads.
 	for round := 0; round < 8; round++ {
-		if err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
+		if _, _, err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
 			t.Fatalf("sweepWindowedBulkCancels round %d: %v", round, err)
 		}
 	}
@@ -764,8 +764,10 @@ func TestWaveB1_ConcurrentBulkCancelWindowNotSkippedBySweep(t *testing.T) {
 	}
 	h.store.metaMu.Unlock()
 
-	if err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
+	if _, pending1, err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
 		t.Fatalf("sweepWindowedBulkCancels #1: %v", err)
+	} else if !pending1 {
+		t.Fatalf("expected pending=true after concurrent BulkCancelWindow bumped windowedBulkGen")
 	}
 	h.store.metaMu.Lock()
 	h.store.afterWinBulkPlanHook = nil
@@ -783,8 +785,10 @@ func TestWaveB1_ConcurrentBulkCancelWindowNotSkippedBySweep(t *testing.T) {
 	}
 
 	// Tick 2 MUST NOT skip Window B!
-	if err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
+	if _, pending2, err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
 		t.Fatalf("sweepWindowedBulkCancels #2: %v", err)
+	} else if pending2 {
+		t.Fatalf("expected pending=false after tick 2 completed sweep")
 	}
 	for _, fam := range []byte{FamilyGroup, FamilyOrder, FamilyEligibility, FamilyExactItem} {
 		if cnt := countFamilyKeys(t, h.store, fam); cnt != 0 {
@@ -887,8 +891,13 @@ func TestWaveB1_WindowedBulkSweepScanBudgetAndCursorResume(t *testing.T) {
 	// do NOT advance sweptWindowedBulkSeq, and tail 10 rows remain unswept until tick 4!
 	var prevCur scanOrderFloor
 	for tick := 1; tick <= 3; tick++ {
-		if err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
+		if _, pending, err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
 			t.Fatalf("sweepWindowedBulkCancels tick %d: %v", tick, err)
+		} else if !pending {
+			t.Fatalf("tick %d: expected pending=true while scanBudget yielded mid-queue", tick)
+		}
+		if !h.store.HasUnsweptWindowedBulkCancels() {
+			t.Fatalf("tick %d: expected HasUnsweptWindowedBulkCancels=true while cursor active", tick)
 		}
 		h.store.metaMu.Lock()
 		cur, hasCur := h.store.windowedBulkCursor[qID]
@@ -911,8 +920,13 @@ func TestWaveB1_WindowedBulkSweepScanBudgetAndCursorResume(t *testing.T) {
 
 	// Tick 4: scans remaining 60 rows (50 out-of-window + 10 in-window tail), sweeps all 10,
 	// reaches end of queue, clears cursor, and advances sweptWindowedBulkSeq = cancelSeq!
-	if err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
+	if swept4, pending4, err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
 		t.Fatalf("sweepWindowedBulkCancels tick 4: %v", err)
+	} else if swept4 != inWinCount || pending4 {
+		t.Fatalf("tick 4: got swept=%d pending=%v, want swept=%d pending=false", swept4, pending4, inWinCount)
+	}
+	if h.store.HasUnsweptWindowedBulkCancels() {
+		t.Fatalf("tick 4: expected HasUnsweptWindowedBulkCancels=false after sweep completion")
 	}
 	h.store.metaMu.Lock()
 	_, hasCur := h.store.windowedBulkCursor[qID]
@@ -939,7 +953,7 @@ func TestWaveB1_WindowedBulkSweepScanBudgetAndCursorResume(t *testing.T) {
 		t.Fatalf("CommitCheckpointCut(winCancel #2): %v", err)
 	}
 	for tick := 1; tick <= 6; tick++ {
-		if err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
+		if _, _, err := h.store.sweepWindowedBulkCancels(ctx); err != nil {
 			t.Fatalf("sweep #2 tick %d: %v", tick, err)
 		}
 	}
