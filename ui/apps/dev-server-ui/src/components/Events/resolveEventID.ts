@@ -1,3 +1,5 @@
+import { parseSearchWith, stringifySearchWith } from '@tanstack/react-router';
+
 import { client } from '@/store/baseApi';
 
 // Crockford Base32 26-char ULID (first char 0-7 to stay within 128 bits).
@@ -38,6 +40,43 @@ const inFlightLookups = new Map<string, Promise<string | null>>();
 
 export function isULID(value: string): boolean {
   return ULID_RE.test(value);
+}
+
+const defaultParseSearch = parseSearchWith(JSON.parse);
+const defaultStringifySearch = stringifySearchWith(JSON.stringify);
+
+// parseDevServerSearch wraps TanStack Router's default JSON search parser
+// while preserving `eventID` as its exact raw string so numeric-looking
+// external IDs (e.g. "12345", "1e5", "1.0", "9007199254740993", "true",
+// "null") are never coerced or rounded before route components read them.
+export function parseDevServerSearch(
+  searchStr: string,
+): Record<string, unknown> {
+  const parsed = defaultParseSearch(searchStr) as Record<string, unknown>;
+  const rawEventID = new URLSearchParams(searchStr).get('eventID');
+  if (rawEventID !== null) {
+    parsed.eventID = rawEventID;
+  }
+  return parsed;
+}
+
+// stringifyDevServerSearch serializes `eventID` as an unquoted raw string
+// query parameter so round-tripping through TanStack Router never wraps
+// numeric-looking eventIDs in JSON quotes or normalizes them.
+export function stringifyDevServerSearch(
+  search: Record<string, unknown>,
+): string {
+  if (typeof search.eventID !== 'string') {
+    return defaultStringifySearch(search);
+  }
+  const { eventID, ...rest } = search;
+  const restStr = defaultStringifySearch(rest);
+  const params = new URLSearchParams(
+    restStr.startsWith('?') ? restStr.slice(1) : restStr,
+  );
+  params.set('eventID', eventID);
+  const serialized = params.toString();
+  return serialized ? `?${serialized}` : '';
 }
 
 // readEventIDSearchParam returns the raw string eventID query param even when
@@ -115,8 +154,7 @@ export async function withExternalEventIDFallback<T>(
     resolveExternalID?: ExternalEventResolver;
   },
 ): Promise<T> {
-  const resolveFn =
-    options?.resolveExternalID ?? defaultResolveExternalEventID;
+  const resolveFn = options?.resolveExternalID ?? defaultResolveExternalEventID;
 
   if (!isULID(eventID)) {
     const resolved = await resolveCoalesced(eventID, resolveFn);

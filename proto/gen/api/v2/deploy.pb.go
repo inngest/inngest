@@ -313,7 +313,12 @@ type DeployConfig struct {
 	Mode isDeployConfig_Mode `protobuf_oneof:"mode"`
 	// omitted settings use node defaults so the server can change them.
 	// serve_config is valid only with serve.
-	ServeConfig   *DeployServeRuntimeConfig `protobuf:"bytes,5,opt,name=serve_config,json=serveConfig,proto3" json:"serve_config,omitempty"`
+	ServeConfig *DeployServeRuntimeConfig `protobuf:"bytes,5,opt,name=serve_config,json=serveConfig,proto3" json:"serve_config,omitempty"`
+	// secrets names the environment secrets that the app gets.  each one is set
+	// in the app's environment as a variable with the same name when an
+	// instance starts.  the deploy fails when the environment has no secret
+	// with a listed name.  omission gives the app no secrets.
+	Secrets       []string `protobuf:"bytes,6,rep,name=secrets,proto3" json:"secrets,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -390,6 +395,13 @@ func (x *DeployConfig) GetServe() *DeployServeConfig {
 func (x *DeployConfig) GetServeConfig() *DeployServeRuntimeConfig {
 	if x != nil {
 		return x.ServeConfig
+	}
+	return nil
+}
+
+func (x *DeployConfig) GetSecrets() []string {
+	if x != nil {
+		return x.Secrets
 	}
 	return nil
 }
@@ -1003,13 +1015,14 @@ const file_api_v2_deploy_proto_rawDesc = "" +
 	"\farchitecture\x18\x03 \x01(\tBX\x92AR2HArchitecture of the single linux/amd64 image in the docker-save archive.\xf2\x02\x05amd64\xe0A\x02R\farchitecture\x12\xbb\x01\n" +
 	"\x11upload_size_bytes\x18\x04 \x01(\x03B\x8e\x01\x92A\x87\x012sSize in bytes of the exact tar or tar.gz archive to upload, between 1 byte and 5 GiB (5368709120 bytes), inclusive.Y\x00\x00\x00\x00\x00\x00\xf4Ai\x00\x00\x00\x00\x00\x00\xf0?\xe0A\x02R\x0fuploadSizeBytes\x12\x8a\x02\n" +
 	"\rupload_sha256\x18\x05 \x01(\tB\xe4\x01\x92A\xdd\x012\xc9\x01SHA256 of the exact archive bytes to upload: 64 lowercase hexadecimal characters without a sha256: prefix. Not the Docker image or published artifact digest. Do not modify the archive after hashing it.\x8a\x01\x0e^[a-f0-9]{64}$\xe0A\x02R\fuploadSha256\x12\x9e\x01\n" +
-	"\x06config\x18\x06 \x01(\v2\x14.api.v2.DeployConfigBp\x92Aj2hWorkload settings from the selected apps entry in inngest.toml. Include exactly one of serve or connect.\xe0A\x02R\x06config\"\xa6\x02\n" +
+	"\x06config\x18\x06 \x01(\v2\x14.api.v2.DeployConfigBp\x92Aj2hWorkload settings from the selected apps entry in inngest.toml. Include exactly one of serve or connect.\xe0A\x02R\x06config\"\xc0\x02\n" +
 	"\fDeployConfig\x12%\n" +
 	"\vdescription\x18\x01 \x01(\tH\x01R\vdescription\x88\x01\x01\x12&\n" +
 	"\x04spec\x18\x02 \x01(\v2\x12.api.v2.DeploySpecR\x04spec\x127\n" +
 	"\aconnect\x18\x03 \x01(\v2\x1b.api.v2.DeployConnectConfigH\x00R\aconnect\x121\n" +
 	"\x05serve\x18\x04 \x01(\v2\x19.api.v2.DeployServeConfigH\x00R\x05serve\x12C\n" +
-	"\fserve_config\x18\x05 \x01(\v2 .api.v2.DeployServeRuntimeConfigR\vserveConfigB\x06\n" +
+	"\fserve_config\x18\x05 \x01(\v2 .api.v2.DeployServeRuntimeConfigR\vserveConfig\x12\x18\n" +
+	"\asecrets\x18\x06 \x03(\tR\asecretsB\x06\n" +
 	"\x04modeB\x0e\n" +
 	"\f_description\"S\n" +
 	"\n" +

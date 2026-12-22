@@ -29,7 +29,12 @@ const clock = (at: number) =>
 
 type Selection = { selected: string | undefined; onSelect: (key: string) => void };
 
-type Row =
+// The chat row that stands for what a run is doing now.
+export const workingKey = (runKey: string) => `${runKey}:working`;
+
+// `anchors` are the keys of things the row stands in for: a turn that only
+// used tools has no row of its own, and nor does a run.
+type Row = { anchors?: string[] } & (
   | { kind: 'message'; key: string; from: string; text: string; at: number }
   | {
       kind: 'turn';
@@ -43,14 +48,16 @@ type Row =
     }
   | { kind: 'tools'; key: string; agent: string; calls: ThreadToolCall[] }
   | { kind: 'start'; key: string; agent: string; call: ThreadToolCall }
-  | { kind: 'working'; key: string; agent: string }
-  | { kind: 'error'; key: string; error: string };
+  | { kind: 'working'; key: string; agent: string; starting: boolean }
+  | { kind: 'error'; key: string; error: string }
+);
 
 // A run as chat rows: what it was sent, what its agent said each turn, the
 // tools a turn used folded into one card, and a card per agent it started.
 function rowsOf(run: ThreadRun): Row[] {
   const rows: Row[] = [];
   for (const item of run.items) {
+    const before = rows.length;
     if (item.kind === 'message') {
       rows.push({
         kind: 'message',
@@ -89,12 +96,21 @@ function rowsOf(run: ThreadRun): Row[] {
       rows.push({ kind: 'start', key: call.key, agent: run.agent, call });
     }
     flush();
+    const row = rows[before];
+    if (row && row.key !== item.key) row.anchors = [item.key];
   }
   if (run.status === 'RUNNING')
-    rows.push({ kind: 'working', key: `${run.key}:working`, agent: run.agent });
+    rows.push({
+      kind: 'working',
+      key: workingKey(run.key),
+      agent: run.agent,
+      starting: run.queued,
+    });
   if (run.error && !turnsOf(run).some((turn) => turn.error === run.error)) {
     rows.push({ kind: 'error', key: `${run.key}:error`, error: run.error });
   }
+  const first = rows[0];
+  if (first) first.anchors = [run.key, ...(first.anchors ?? [])];
   return rows;
 }
 
@@ -129,8 +145,12 @@ function ToolGroup({
 }: { agent: string; calls: ThreadToolCall[] } & Selection) {
   const failed = calls.some((call) => call.status === 'FAILED');
   const running = calls.some((call) => call.status === 'RUNNING');
-  const [opened, setOpened] = useState(failed);
-  const open = opened || calls.some((call) => call.key === selected);
+  const [open, setOpen] = useState(failed);
+  // Selecting a call opens the group, which can still be closed after that.
+  const holdsSelected = calls.some((call) => call.key === selected);
+  useEffect(() => {
+    if (holdsSelected) setOpen(true);
+  }, [holdsSelected, selected]);
   const first = calls[0];
   const label = running
     ? `${agent} is using ${calls.length === 1 && first ? first.name : 'tools'}`
@@ -142,7 +162,7 @@ function ToolGroup({
         <button
           type="button"
           aria-expanded={open}
-          onClick={() => setOpened(!open)}
+          onClick={() => setOpen(!open)}
           className="hover:bg-canvasSubtle flex w-full items-center gap-3 rounded-md px-3 py-2 text-left"
         >
           <IconBox kind="tool" size="small" failed={failed} />
@@ -224,6 +244,8 @@ function StartCard({
     ? 'RUNNING'
     : runs.some((run) => run.status === 'FAILED')
     ? 'FAILED'
+    : runs.some((run) => run.status === 'CANCELLED')
+    ? 'CANCELLED'
     : call.status;
   const turns = runs.flatMap(turnsOf);
   const last = [...turns].reverse().find((turn) => turn.text)?.text;
@@ -315,10 +337,14 @@ export function ThreadChat({ thread, runs, selected, onSelect, onOpenThread }: P
             key={row.key}
             className={cn(
               'rounded-md',
+              selected && row.anchors?.includes(selected) && 'agents-row-hit',
               rise ? 'agents-row-rise' : fresh.has(row.key) && 'agents-row-new'
             )}
             style={rise ? { animationDelay: `${60 + (8 - fromEnd) * 50}ms` } : undefined}
           >
+            {row.anchors?.map((key) => (
+              <span key={key} id={key} />
+            ))}
             {row.kind === 'message' ? (
               <div id={row.key} className="flex flex-col items-end gap-1">
                 <span className="text-muted font-mono text-xs">
@@ -381,9 +407,11 @@ export function ThreadChat({ thread, runs, selected, onSelect, onOpenThread }: P
                 onOpenThread={onOpenThread}
               />
             ) : row.kind === 'working' ? (
-              <Said agent={row.agent}>
-                <Working />
-              </Said>
+              <div id={row.key}>
+                <Said agent={row.agent}>
+                  <Working starting={row.starting} />
+                </Said>
+              </div>
             ) : (
               <div className="pl-9">
                 <ErrorText error={row.error} />

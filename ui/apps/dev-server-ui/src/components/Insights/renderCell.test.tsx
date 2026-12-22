@@ -15,7 +15,9 @@ const pathCreator: PathCreator = {
   sessions: ({ sessionKey }) =>
     sessionKey ? `/sessions/${encodeURIComponent(sessionKey)}` : '/sessions',
   session: ({ sessionKey, sessionId }) =>
-    `/sessions/${encodeURIComponent(sessionKey)}/${encodeURIComponent(sessionId)}`,
+    `/sessions/${encodeURIComponent(sessionKey)}/${encodeURIComponent(
+      sessionId,
+    )}`,
 };
 
 describe('renderCell', () => {
@@ -317,5 +319,30 @@ describe('renderCell', () => {
     );
     expect(el.props.children.type).toBe(TextCell);
     expect(el.props.children.props.children).toBe('["u3yldiqre3q"]');
+  });
+
+  it('resolves function UUIDs via functionSlugByID and avoids broken UUID links when unknown', () => {
+    const fnUUID = '550e8400-e29b-41d4-a716-446655440000';
+    const slugMap = new Map([[fnUUID, 'demo-app-fn']]);
+
+    const resolved = renderCell(
+      fnUUID,
+      InsightsColumnType.String,
+      InsightsColumnHint.FunctionId,
+      pathCreator,
+      undefined,
+      slugMap,
+    );
+    expect(resolved.props.children.type).toBe(Pill);
+    expect(resolved.props.children.props.href).toBe('/functions/demo-app-fn');
+
+    const unresolved = renderCell(
+      fnUUID,
+      InsightsColumnType.String,
+      InsightsColumnHint.FunctionId,
+      pathCreator,
+    );
+    expect(unresolved.props.children.type).toBe(TextCell);
+    expect(unresolved.props.children.props.children).toBe(fnUUID);
   });
 });

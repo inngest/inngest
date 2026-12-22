@@ -138,7 +138,6 @@ var unsupportedDevServerMCPMethods = map[string]struct{}{
 	"ListSandboxes":              {},
 	"ListWebhooks":               {},
 	"PatchEnv":                   {},
-	"QueryInsightsPrompt":        {}, // no NL->SQL capability in OSS yet
 	"ReadSandboxFile":            {},
 	"SendEvent":                  {},
 	"SignalSandboxProcess":       {},

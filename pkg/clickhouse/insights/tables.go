@@ -53,11 +53,44 @@ type logicalTable struct {
 	hasRunIDBounds bool
 	columnOrder    []string
 	columns        map[string]knownColumn
+	// orderedColumns holds per-position metadata for derived SELECT/CTE/UNION
+	// tables so duplicate or case-distinct aliases (e.g. `payload` vs `Payload`)
+	// never overwrite each other's hints, types, or JSON decoders.
+	orderedColumns []knownColumn
+}
+
+func (t logicalTable) columnAt(i int) knownColumn {
+	if i >= 0 && i < len(t.orderedColumns) {
+		return t.orderedColumns[i]
+	}
+	if i >= 0 && i < len(t.columnOrder) {
+		return t.columns[t.columnOrder[i]]
+	}
+	return knownColumn{}
 }
 
 func (t logicalTable) column(name string) (knownColumn, bool) {
-	col, ok := t.columns[strings.ToLower(name)]
-	return col, ok
+	if col, ok := t.columns[name]; ok {
+		return col, true
+	}
+	if t.name != "" {
+		col, ok := t.columns[strings.ToLower(name)]
+		return col, ok
+	}
+	var (
+		found   knownColumn
+		matches int
+	)
+	for k, col := range t.columns {
+		if strings.EqualFold(k, name) {
+			found = col
+			matches++
+		}
+	}
+	if matches == 1 {
+		return found, true
+	}
+	return knownColumn{}, false
 }
 
 var spanAttrPathHints = []PathHint{

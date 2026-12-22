@@ -33,10 +33,11 @@ func isCloudHost(hostport string) bool {
 // isCloudDSN inspects the host(s) of a ClickHouse DSN and returns true when
 // any host ends in .clickhouse.cloud.
 func isCloudDSN(rawDSN string) bool {
-	if strings.TrimSpace(rawDSN) == "" {
+	trimmed := strings.TrimSpace(rawDSN)
+	if trimmed == "" {
 		return false
 	}
-	u, err := url.Parse(rawDSN)
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" {
 		return false
 	}

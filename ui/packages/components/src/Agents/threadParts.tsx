@@ -8,6 +8,7 @@ import type { ItemStatus, ThreadRun, ThreadToolCall, ThreadTurn } from './thread
 export const statusLabel: Record<ItemStatus, string> = {
   COMPLETED: 'Completed',
   FAILED: 'Failed',
+  CANCELLED: 'Cancelled',
   RUNNING: 'Running',
 };
 
@@ -59,11 +60,13 @@ export function runWorkMs(run: ThreadRun): number {
   }, 0);
 }
 
-export function Working() {
+export function Working({ starting }: { starting: boolean }) {
   return (
     <div className="flex items-center gap-3 px-2 py-1.5">
       <StatusDot status="RUNNING" size="small" />
-      <span className={cn('text-sm', getStatusTextClass('RUNNING'))}>Running</span>
+      <span className={cn('text-sm', getStatusTextClass('RUNNING'))}>
+        {starting ? 'Starting...' : 'Running'}
+      </span>
     </div>
   );
 }

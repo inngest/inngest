@@ -14,8 +14,8 @@ import {
 import { RiExternalLinkLine, RiInformationLine } from '@remixicon/react';
 
 import {
-  INSIGHTS_FUNCTIONS,
-  INSIGHTS_TABLES,
+  getInsightsSchema,
+  useInsightsBackend,
   type InsightsSchemaFunction,
   type InsightsSchemaTable,
 } from './insightsSchema';
@@ -60,7 +60,9 @@ function buildDescriptions(
 // (InsightsHelperPanel/features/SchemaExplorer), simplified to this
 // backend's flat (no nested-JSON) column model.
 export function TableSchemaSidebar() {
-  const descriptions = useMemo(() => buildDescriptions(INSIGHTS_TABLES), []);
+  const backend = useInsightsBackend();
+  const { tables } = getInsightsSchema(backend);
+  const descriptions = useMemo(() => buildDescriptions(tables), [tables]);
 
   const renderAdornment = (node: TypedNode) => {
     const description = descriptions.get(node.path);
@@ -86,7 +88,7 @@ export function TableSchemaSidebar() {
 
   return (
     <div className="flex h-full flex-col gap-1 overflow-auto p-2">
-      {INSIGHTS_TABLES.map((table) => (
+      {tables.map((table) => (
         <SchemaViewer
           key={table.name}
           node={toSchemaNode(table)}
@@ -103,14 +105,14 @@ export function TableSchemaSidebar() {
 // function list the way there is for a table's columns.
 export function FunctionsSidebar() {
   const [search, setSearch] = useState('');
+  const backend = useInsightsBackend();
+  const { functions } = getInsightsSchema(backend);
 
   const matches = useMemo(() => {
     const term = search.trim().toLowerCase();
-    if (!term) return INSIGHTS_FUNCTIONS;
-    return INSIGHTS_FUNCTIONS.filter((fn) =>
-      fn.name.toLowerCase().includes(term),
-    );
-  }, [search]);
+    if (!term) return functions;
+    return functions.filter((fn) => fn.name.toLowerCase().includes(term));
+  }, [functions, search]);
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2 p-2">

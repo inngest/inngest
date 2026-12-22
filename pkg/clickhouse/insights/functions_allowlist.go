@@ -1114,7 +1114,6 @@ var allowedSimpleFunctions = map[string]bool{
 	"unbin":                                       false,
 	"unhex":                                       false,
 	"unnest":                                      true,
-	"untuple":                                     false,
 	"upper":                                       true,
 	"upperUTF8":                                   false,
 	"utctimestamp":                                true,

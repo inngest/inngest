@@ -2,6 +2,7 @@ package insights
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/netip"
@@ -450,4 +451,45 @@ func TestNormalizeScannedValueIP(t *testing.T) {
 	require.Equal(t, "", normalizeScannedValue(net.IP(nil)))
 	require.Equal(t, "198.51.100.7", normalizeScannedValue(netip.MustParseAddr("198.51.100.7")))
 	require.Equal(t, "", normalizeScannedValue(netip.Addr{}))
+}
+
+func TestNormalizeScannedValueArrayUInt8SerializesAsJSONArray(t *testing.T) {
+	flat := normalizeScannedValueWithType([]uint8{1, 2, 255}, "Array(UInt8)")
+	b, err := json.Marshal(JSONSafeValue(flat))
+	require.NoError(t, err)
+	require.Equal(t, `[1,2,255]`, string(b))
+
+	nested := normalizeScannedValueWithType([][]uint8{{1, 2}, {3}}, "Array(Array(UInt8))")
+	b, err = json.Marshal(JSONSafeValue(nested))
+	require.NoError(t, err)
+	require.Equal(t, `[[1,2],[3]]`, string(b))
+
+	mapped := normalizeScannedValueWithType(map[string][]uint8{"k": {4, 5}}, "Map(String, Array(UInt8))")
+	b, err = json.Marshal(JSONSafeValue(mapped))
+	require.NoError(t, err)
+	require.Equal(t, `{"k":[4,5]}`, string(b))
+
+	// End-to-end Execute check with mock ClickHouse rows returning Array(UInt8)
+	// and Array(Array(UInt8)).
+	tr, err := Transpile("SELECT id FROM runs", testAccountID, testEnvID)
+	require.NoError(t, err)
+	conn := &mockConn{
+		queryFn: func(ctx context.Context, query string, args ...any) (chdriver.Rows, error) {
+			return &mockRows{
+				cols: []chdriver.ColumnType{
+					mockColumnType{name: "a", dbType: "Array(UInt8)", scanType: reflect.TypeOf([]uint8(nil))},
+					mockColumnType{name: "b", dbType: "Array(Array(UInt8))", scanType: reflect.TypeOf([][]uint8(nil))},
+				},
+				rows: [][]any{
+					{[]uint8{1, 2}, [][]uint8{{3, 4}}},
+				},
+			}, nil
+		},
+	}
+	res, err := Execute(context.Background(), conn, nil, tr)
+	require.NoError(t, err)
+	require.Len(t, res.Rows, 1)
+	rowJSON, err := json.Marshal(JSONSafeRows(res.Rows)[0])
+	require.NoError(t, err)
+	require.Equal(t, `[[1,2],[[3,4]]]`, string(rowJSON))
 }

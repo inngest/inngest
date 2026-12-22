@@ -1,6 +1,10 @@
-import { buildThread } from '@inngest/components/Agents/buildThread';
+import { useMemo } from 'react';
+import {
+  createThreadReader,
+  pageSize,
+  stepsAfterSql,
+} from '@inngest/components/Agents/threadReader';
 import type {
-  Thread,
   ThreadRunRow,
   ThreadStepRow,
 } from '@inngest/components/Agents/threadTypes';
@@ -15,38 +19,40 @@ function threadRuns(key: string): string {
   )} AND function_slug NOT LIKE '%-thread'`;
 }
 
-const runLimit = 500;
-const stepLimit = 5000;
+function threadReader(key: string) {
+  return createThreadReader(key, {
+    runs: () =>
+      queryInsights<ThreadRunRow>(`
+        SELECT id, function_slug, app_name, status, queued_at, started_at,
+          ended_at, error,
+          sessions.id[indexOf(sessions.key, 'agent_thread')] AS thread_key
+        FROM runs
+        WHERE ${threadRuns(key)}
+        ORDER BY queued_at
+        LIMIT ${pageSize}
+      `),
+    steps: (runIds, after) =>
+      queryInsights<ThreadStepRow>(`
+        SELECT run_id, id, name, type, attempt, status, started_at, ended_at,
+          output, error
+        FROM step_attempts
+        WHERE run_id IN (${runIds.map(sqlString).join(', ')})
+          ${stepsAfterSql(after, sqlString)}
+        ORDER BY ended_at, run_id, id, attempt
+        LIMIT ${pageSize}
+      `),
+  });
+}
 
 export function useThread(key: string) {
+  const read = useMemo(() => threadReader(key), [key]);
+
   return useQuery({
     queryKey: ['agents', 'thread', key],
-    queryFn: async (): Promise<Thread | null> => {
-      const [runs, steps] = await Promise.all([
-        queryInsights<ThreadRunRow>(`
-          SELECT id, function_slug, app_name, status, queued_at, started_at,
-            ended_at, error,
-            sessions.id[indexOf(sessions.key, 'agent_thread')] AS thread_key
-          FROM runs
-          WHERE ${threadRuns(key)}
-          ORDER BY queued_at
-          LIMIT ${runLimit}
-        `),
-        queryInsights<ThreadStepRow>(`
-          SELECT run_id, id, name, type, attempt, status, started_at, ended_at,
-            output, error
-          FROM step_attempts
-          WHERE run_id IN (SELECT id FROM runs WHERE ${threadRuns(key)})
-          ORDER BY started_at, attempt
-          LIMIT ${stepLimit}
-        `),
-      ]);
-      if (runs.length === 0) return null;
-      return {
-        ...buildThread(key, runs, steps),
-        truncated: runs.length >= runLimit || steps.length >= stepLimit,
-      };
-    },
+    queryFn: () => read(),
+    // The reader returns the same thread when nothing moved, so there is no
+    // need to compare thousands of steps on every read.
+    structuralSharing: false,
     // A thread goes quiet for a moment between one agent finishing and the
     // next waking, so it is read quickly for a while after it last moved too.
     refetchInterval: (query) => {

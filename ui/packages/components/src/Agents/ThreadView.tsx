@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { StatusDot } from '@inngest/components/Status/StatusDot';
 import { getStatusTextClass } from '@inngest/components/Status/statusClasses';
 import { Time } from '@inngest/components/Time';
@@ -6,8 +6,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@inngest/components/Too
 import { cn } from '@inngest/components/utils/classNames';
 import { RiArrowDownSLine, RiArrowRightSLine, RiCloseLine, RiTeamLine } from '@remixicon/react';
 
-import { ThreadChat } from './ThreadChat';
-import { type TimelineBlock } from './buildThread';
+import { ThreadChat, workingKey } from './ThreadChat';
+import type { PlannedBlock } from './buildThread';
 import {
   Field,
   FilterBar,
@@ -50,12 +50,13 @@ const noFilters: Filters = { run: '', status: '', agent: '', tool: '', search: '
 
 const ROW = 24;
 
-function blockClass(block: TimelineBlock): string {
+function blockClass(block: PlannedBlock): string {
   if (block.tone === 'failed') {
     return block.kind === 'agent'
       ? 'border-error text-error bg-canvasBase border'
       : 'bg-status-failed text-onContrast';
   }
+  if (block.tone === 'cancelled') return 'border-status-cancelled text-muted bg-canvasBase border';
   if (block.tone === 'retried') return 'bg-accent-xSubtle border-warning text-warning border';
   if (block.tone === 'running') {
     return block.kind === 'agent'
@@ -73,6 +74,7 @@ const ticks = [0, 0.25, 0.5, 0.75, 1];
 // sit after that is eased frame by frame in useLiveTimeline; only the move
 // between rows is left to CSS.
 const timelineMotion = `
+.agents-block[data-fit="0"] > *, .agents-block[data-fit="1"] > [data-duration] { display: none; }
 @keyframes agents-block-in { from { opacity: 0; transform: scaleX(0.5); } }
 .agents-block { transform-origin: left center; transition: top 320ms cubic-bezier(0.2, 0.8, 0.2, 1); }
 .agents-block-in { animation: agents-block-in 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
@@ -80,38 +82,115 @@ const timelineMotion = `
 @media (prefers-reduced-motion: reduce) { .agents-block, .agents-block-in, .agents-rows { transition: none; animation: none; } }
 `;
 
+type BlockProps = { block: PlannedBlock; selected: boolean; entering: boolean };
+
+// Drawn once and then left alone: useLiveTimeline moves the element itself, so
+// a thread that is still going does not render every block on every frame.
+const Block = memo(
+  function Block({ block, selected, entering }: BlockProps) {
+    return (
+      <button
+        type="button"
+        aria-label={block.label}
+        data-block={block.id}
+        style={{
+          animationDelay: entering ? `${80 + block.depth * 110}ms` : undefined,
+          top: block.depth * ROW,
+          height: ROW - 3,
+        }}
+        className={cn(
+          entering && 'agents-block-in',
+          'agents-block absolute flex min-w-[3px] items-center justify-between gap-2 overflow-hidden rounded-sm font-mono text-[11px]',
+          blockClass(block),
+          selected && 'ring-contrast ring-1'
+        )}
+      >
+        <span className="flex min-w-0 items-center gap-1 pl-1.5">
+          {block.kind === 'agent' && <RiTeamLine className="h-3 w-3 shrink-0" />}
+          <span className="truncate">{block.label}</span>
+        </span>
+        {!block.starting && (
+          <span data-duration className="shrink-0 pr-1.5 opacity-80">
+            {duration(block.durationMs)}
+          </span>
+        )}
+      </button>
+    );
+  },
+  (a, b) =>
+    a.selected === b.selected &&
+    a.entering === b.entering &&
+    a.block.id === b.block.id &&
+    a.block.label === b.block.label &&
+    a.block.tone === b.block.tone &&
+    a.block.depth === b.block.depth &&
+    a.block.starting === b.block.starting &&
+    // The duration of live work is written straight to the element.
+    a.block.live === b.block.live &&
+    (a.block.live !== undefined || a.block.durationMs === b.block.durationMs)
+);
+
 function Timeline({
   thread,
   selected,
-  onSelect,
   onBlock,
-}: { thread: Thread; onBlock?: (block: TimelineBlock) => void } & Selection) {
-  const timeline = useLiveTimeline(thread);
+}: {
+  thread: Thread;
+  selected: string | undefined;
+  onBlock: (block: PlannedBlock) => void;
+}) {
+  const { plan, ref } = useLiveTimeline(thread, duration);
   const [entering, setEntering] = useState(true);
+  const [hovered, setHovered] = useState<{ id: string; style: React.CSSProperties }>();
   useEffect(() => {
     const timer = setTimeout(() => setEntering(false), 1400);
     return () => clearTimeout(timer);
   }, []);
 
+  const blockAt = (target: EventTarget): HTMLElement | null =>
+    target instanceof Element ? target.closest<HTMLElement>('[data-block]') : null;
+  const hover = (target: EventTarget) => {
+    const el = blockAt(target);
+    const id = el?.dataset.block;
+    if (!el || !id) return setHovered(undefined);
+    const { left, width, top, height } = el.style;
+    setHovered((current) =>
+      current?.id === id ? current : { id, style: { left, width, top, height } }
+    );
+  };
+  const tip = hovered && plan.blocks.find((block) => block.id === hovered.id);
+
   return (
     <Panel title="Timeline" action="Working time only - waits between steps are not drawn">
-      <div className="px-4 pb-4 pt-3">
+      <div className="px-4 pb-4 pt-3" ref={ref}>
         <style>{timelineMotion}</style>
         <div className="text-muted relative mb-1 h-4 font-mono text-[11px]">
           {ticks.map((tick) => (
             <span
               key={tick}
+              data-tick={tick}
               className={cn(
                 'absolute',
                 tick === 1 ? '-translate-x-full' : tick > 0 && '-translate-x-1/2'
               )}
               style={{ left: `${tick * 100}%` }}
-            >
-              {duration(timeline.workMs * tick)}
-            </span>
+            />
           ))}
         </div>
-        <div className="agents-rows relative" style={{ height: Math.max(timeline.rows, 2) * ROW }}>
+        <div
+          data-rows
+          className="agents-rows relative"
+          style={{ height: Math.max(plan.rows, 2) * ROW }}
+          onClick={(event) => {
+            const id = blockAt(event.target)?.dataset.block;
+            const block = plan.blocks.find((b) => b.id === id);
+            if (block) onBlock(block);
+          }}
+          onMouseOver={(event) => hover(event.target)}
+          onMouseLeave={() => setHovered(undefined)}
+          onFocus={(event) => hover(event.target)}
+          onBlur={() => setHovered(undefined)}
+        >
           {ticks.map((tick) => (
             <span
               key={tick}
@@ -119,47 +198,32 @@ function Timeline({
               style={{ left: `${tick * 100}%` }}
             />
           ))}
-          {timeline.blocks.map((block) => (
-            <Tooltip key={block.id}>
+          {plan.blocks.map((block) => (
+            <Block
+              key={block.id}
+              block={block}
+              selected={selected === block.key}
+              entering={entering}
+            />
+          ))}
+          {hovered && tip && (
+            <Tooltip open key={tip.id}>
               <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-label={block.label}
-                  data-block={block.id}
-                  onClick={() => (onBlock ? onBlock(block) : onSelect(block.key))}
-                  style={{
-                    animationDelay: entering ? `${80 + block.depth * 110}ms` : undefined,
-                    left: `${block.left * 100}%`,
-                    width: `calc(${block.width * 100}% - 2px)`,
-                    top: block.depth * ROW,
-                    height: ROW - 3,
-                  }}
-                  className={cn(
-                    entering && 'agents-block-in',
-                    'agents-block absolute flex min-w-[3px] items-center justify-between gap-2 overflow-hidden rounded-sm font-mono text-[11px]',
-                    blockClass(block),
-                    selected === block.key && 'ring-contrast ring-1'
-                  )}
-                >
-                  {block.width > 0.02 && (
-                    <span className="flex min-w-0 items-center gap-1 pl-1.5">
-                      {block.kind === 'agent' && <RiTeamLine className="h-3 w-3 shrink-0" />}
-                      <span className="truncate">{block.label}</span>
-                    </span>
-                  )}
-                  {block.width > 0.12 && (
-                    <span className="shrink-0 pr-1.5 opacity-80">{duration(block.durationMs)}</span>
-                  )}
-                </button>
+                <span className="pointer-events-none absolute" style={hovered.style} />
               </TooltipTrigger>
               <TooltipContent className="text-xs">
-                <span className="font-mono">{block.label}</span> · {duration(block.durationMs)}
-                {block.live && ' · in progress'}
-                {block.tone === 'retried' && ' · failed, retried'}
-                {block.tone === 'failed' && ' · failed'}
+                <span className="font-mono">{tip.label}</span>
+                {!tip.starting &&
+                  ` · ${duration(
+                    tip.durationMs + (tip.live === undefined ? 0 : Date.now() - tip.live)
+                  )}`}
+                {tip.live !== undefined && ' · in progress'}
+                {tip.tone === 'retried' && ' · failed, retried'}
+                {tip.tone === 'failed' && ' · failed'}
+                {tip.tone === 'cancelled' && ' · cancelled'}
               </TooltipContent>
             </Tooltip>
-          ))}
+          )}
         </div>
       </div>
     </Panel>
@@ -171,10 +235,10 @@ function Timeline({
 function ToolRow({
   call,
   thread,
-  filters,
+  matching,
   selected,
   onSelect,
-}: { call: ThreadToolCall; thread: Thread; filters: Filters } & Selection) {
+}: { call: ThreadToolCall; thread: Thread; matching: Matching } & Selection) {
   const children = thread.runs.filter((run) => call.childRunIds.includes(run.id));
   const expandable = children.length > 0 || call.attempts.length > 1;
   const [open, setOpen] = useState(true);
@@ -247,7 +311,7 @@ function ToolRow({
             ))}
           {children.map((run) => (
             <div key={run.key} id={run.key}>
-              {visibleTurns(run, filters).map((turn) => (
+              {visibleTurns(run, matching).map((turn) => (
                 <div key={turn.key}>
                   {turn.text && (
                     <p className="text-basis whitespace-pre-wrap px-2 py-1.5 text-sm">
@@ -260,14 +324,14 @@ function ToolRow({
                       key={nested.key}
                       call={nested}
                       thread={thread}
-                      filters={filters}
+                      matching={matching}
                       selected={selected}
                       onSelect={onSelect}
                     />
                   ))}
                 </div>
               ))}
-              {run.status === 'RUNNING' && <Working />}
+              {run.status === 'RUNNING' && <Working starting={run.queued} />}
             </div>
           ))}
         </div>
@@ -311,7 +375,7 @@ function matches(text: string, search: string): boolean {
   return text.toLowerCase().includes(search.toLowerCase());
 }
 
-function callVisible(call: ThreadToolCall, filters: Filters): boolean {
+function callMatches(call: ThreadToolCall, filters: Filters): boolean {
   if (filters.tool && call.name !== filters.tool) return false;
   if (filters.status && call.status !== filters.status) return false;
   if (
@@ -322,34 +386,74 @@ function callVisible(call: ThreadToolCall, filters: Filters): boolean {
   return true;
 }
 
+// Keys of the messages, turns and tool calls the filters leave in, or nothing
+// when no filter is set. A call that started another agent stays while
+// anything in that agent's runs matches, however deep.
+function matchingKeys(thread: Thread, filters: Filters): Set<string> | undefined {
+  if (!filters.tool && !filters.status && !filters.search) return undefined;
+  const keys = new Set<string>();
+  const byId = new Map(thread.runs.map((run) => [run.id, run]));
+  const done = new Map<string, boolean>();
+
+  const visit = (run: ThreadRun): boolean => {
+    const known = done.get(run.id);
+    if (known !== undefined) return known;
+    done.set(run.id, false);
+    let any = false;
+    for (const item of run.items) {
+      if (item.kind === 'message') {
+        if (!filters.tool && !filters.status && matches(item.text, filters.search)) {
+          keys.add(item.key);
+          any = true;
+        }
+        continue;
+      }
+      if (
+        !filters.tool &&
+        (!filters.status || item.status === filters.status) &&
+        (!filters.search || matches(`${item.text} ${item.error ?? ''}`, filters.search))
+      ) {
+        keys.add(item.key);
+        any = true;
+      }
+      for (const call of item.toolCalls) {
+        const inside = call.childRunIds.map((id) => {
+          const child = byId.get(id);
+          return child ? visit(child) : false;
+        });
+        if (callMatches(call, filters) || inside.some(Boolean)) {
+          keys.add(call.key);
+          any = true;
+        }
+      }
+    }
+    done.set(run.id, any);
+    return any;
+  };
+  thread.runs.forEach(visit);
+  return keys;
+}
+
+type Matching = Set<string> | undefined;
+
 // The turns of a run that pass the filters, each with only its matching calls.
-function visibleTurns(run: ThreadRun, filters: Filters): ThreadTurn[] {
-  const narrowed = Boolean(filters.tool || filters.status || filters.search);
-  if (!narrowed) return turnsOf(run);
+function visibleTurns(run: ThreadRun, matching: Matching): ThreadTurn[] {
+  if (!matching) return turnsOf(run);
   return turnsOf(run).flatMap((turn) => {
-    const toolCalls = turn.toolCalls.filter((call) => callVisible(call, filters));
-    const self =
-      !filters.tool &&
-      (!filters.status || turn.status === filters.status) &&
-      (!filters.search || matches(`${turn.text} ${turn.error ?? ''}`, filters.search));
+    const toolCalls = turn.toolCalls.filter((call) => matching.has(call.key));
+    const self = matching.has(turn.key);
     if (!self && toolCalls.length === 0) return [];
     return [{ ...turn, text: self ? turn.text : '', toolCalls }];
   });
 }
 
 // The messages and turns of a run that the filters leave in, in order.
-function visibleItems(run: ThreadRun, filters: Filters): Array<ThreadMessage | ThreadTurn> {
-  const narrowed = Boolean(filters.tool || filters.status || filters.search);
-  const turns = visibleTurns(run, filters);
+function visibleItems(run: ThreadRun, matching: Matching): Array<ThreadMessage | ThreadTurn> {
   const messages = run.items.filter(
     (item): item is ThreadMessage =>
-      item.kind === 'message' &&
-      (!narrowed ||
-        Boolean(
-          filters.search && !filters.tool && !filters.status && matches(item.text, filters.search)
-        ))
+      item.kind === 'message' && (!matching || matching.has(item.key))
   );
-  return [...messages, ...turns].sort(
+  return [...messages, ...visibleTurns(run, matching)].sort(
     (a, b) =>
       (a.kind === 'message' ? a.at : a.startedAt) - (b.kind === 'message' ? b.at : b.startedAt)
   );
@@ -358,7 +462,7 @@ function visibleItems(run: ThreadRun, filters: Filters): Array<ThreadMessage | T
 function RunCard({
   run,
   thread,
-  filters,
+  matching,
   collapsed,
   onToggle,
   selected,
@@ -366,11 +470,11 @@ function RunCard({
 }: {
   run: ThreadRun;
   thread: Thread;
-  filters: Filters;
+  matching: Matching;
   collapsed: boolean;
   onToggle: () => void;
 } & Selection) {
-  const items = visibleItems(run, filters);
+  const items = visibleItems(run, matching);
   const first = run.items.find((item): item is ThreadMessage => item.kind === 'message');
 
   return (
@@ -467,7 +571,7 @@ function RunCard({
                         key={call.key}
                         call={call}
                         thread={thread}
-                        filters={filters}
+                        matching={matching}
                         selected={selected}
                         onSelect={onSelect}
                       />
@@ -479,7 +583,7 @@ function RunCard({
           })}
           {run.status === 'RUNNING' && (
             <div className="pb-4">
-              <Working />
+              <Working starting={run.queued} />
             </div>
           )}
           {run.error && !turnsOf(run).some((turn) => turn.error === run.error) && (
@@ -804,19 +908,58 @@ export function ThreadView({ thread: whole, getRunHref, scope, onScopeChange }: 
     ? { key: failedRun.key, error: failedRun.error }
     : undefined;
 
-  // An agent's block opens its thread; any other block shows where it is.
-  const onBlock = (block: TimelineBlock) => {
-    const run = block.kind === 'agent' ? thread.runs.find((r) => r.key === block.key) : undefined;
-    if (run?.nested && !isRoot(run) && onScopeChange) onScopeChange(run.threadKey);
-    else onSelectFromTimeline(block.key);
+  // Somewhere to scroll once the scope it is in has been drawn.
+  const scrollTo = useRef<string>();
+  useEffect(() => {
+    if (!scrollTo.current) return;
+    const el = document.getElementById(scrollTo.current);
+    if (!el) return;
+    scrollTo.current = undefined;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [thread, selected]);
+
+  // A run or agent picked in one agent's thread means nothing in another's.
+  useEffect(() => {
+    setFilters((current) => ({ ...current, run: '', agent: '' }));
+  }, [scope]);
+
+  // An agent's block opens its thread; any other block shows where it is. The
+  // chat only holds the thread in view, so there a block from deeper down
+  // opens the thread it belongs to first.
+  const onBlock = (block: PlannedBlock) => {
+    const run = thread.runs.find(
+      (r) =>
+        r.key === block.key ||
+        r.items.some(
+          (i) =>
+            i.key === block.key ||
+            (i.kind === 'turn' && i.toolCalls.some((call) => call.key === block.key))
+        )
+    );
+    const inside = run?.nested && !isRoot(run) && onScopeChange;
+    if (inside && block.kind === 'agent') {
+      onScopeChange(run.threadKey);
+      return;
+    }
+    setSelected(block.key);
+    scrollTo.current =
+      block.label === 'Working' && view === 'chat' ? workingKey(block.key) : block.key;
+    if (inside && view === 'chat') onScopeChange(run.threadKey);
+    else if (selected === block.key) {
+      document
+        .getElementById(scrollTo.current)
+        ?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      scrollTo.current = undefined;
+    }
   };
 
+  const matching = useMemo(() => matchingKeys(thread, filters), [thread, filters]);
   const topRuns = thread.runs.filter(
     (run) =>
       isRoot(run) &&
       (!filters.run || run.id === filters.run) &&
       (!filters.agent || run.agent === filters.agent) &&
-      (!(filters.tool || filters.status || filters.search) || visibleItems(run, filters).length > 0)
+      (!matching || visibleItems(run, matching).length > 0)
   );
   const calls = thread.runs.flatMap((run) => turnsOf(run).flatMap((turn) => turn.toolCalls));
   const filtered = Object.values(filters).some(Boolean);
@@ -916,16 +1059,14 @@ export function ThreadView({ thread: whole, getRunHref, scope, onScopeChange }: 
               onChange={(run) => set({ run })}
               options={[
                 { value: '', label: 'All' },
-                ...thread.runs
-                  .filter((r) => !r.parentRunId)
-                  .map((r) => ({
-                    value: r.id,
-                    label: `${r.agent} ${new Date(r.startedAt).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                      second: '2-digit',
-                    })}`,
-                  })),
+                ...thread.runs.filter(isRoot).map((r) => ({
+                  value: r.id,
+                  label: `${r.agent} ${new Date(r.startedAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })}`,
+                })),
               ]}
             />
             <FilterSelect
@@ -934,7 +1075,7 @@ export function ThreadView({ thread: whole, getRunHref, scope, onScopeChange }: 
               onChange={(status) => set({ status })}
               options={[
                 { value: '', label: 'All' },
-                ...(['COMPLETED', 'FAILED', 'RUNNING'] as const).map((value) => ({
+                ...(['COMPLETED', 'FAILED', 'CANCELLED', 'RUNNING'] as const).map((value) => ({
                   value,
                   label: statusLabel[value],
                 })),
@@ -946,7 +1087,7 @@ export function ThreadView({ thread: whole, getRunHref, scope, onScopeChange }: 
               onChange={(agent) => set({ agent })}
               options={options(
                 'All',
-                thread.runs.filter((r) => !r.parentRunId).map((r) => r.agent)
+                thread.runs.filter(isRoot).map((r) => r.agent)
               )}
             />
             <FilterSelect
@@ -965,12 +1106,7 @@ export function ThreadView({ thread: whole, getRunHref, scope, onScopeChange }: 
             />
           </FilterBar>
         )}
-        <Timeline
-          thread={thread}
-          selected={selected}
-          onSelect={onSelectFromTimeline}
-          onBlock={onBlock}
-        />
+        <Timeline thread={thread} selected={selected} onBlock={onBlock} />
         <Panel
           title="Conversation"
           flush
@@ -1025,7 +1161,7 @@ export function ThreadView({ thread: whole, getRunHref, scope, onScopeChange }: 
                 key={run.key}
                 run={run}
                 thread={thread}
-                filters={filters}
+                matching={matching}
                 collapsed={collapsed.includes(run.id)}
                 onToggle={() =>
                   setCollapsed((current) =>
