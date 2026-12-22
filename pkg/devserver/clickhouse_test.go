@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -578,4 +580,28 @@ func TestClickHouseLiveEndToEnd(t *testing.T) {
 		stopDualWrite(context.Background(), remNoROL)
 		require.NoError(t, extH.Read.Ping(ctx))
 	})
+}
+
+func TestSafeDebugProfilerBlocksCmdlineAndVars(t *testing.T) {
+	h := safeDebugProfiler()
+
+	for _, blocked := range []string{
+		"/debug/pprof/cmdline",
+		"/debug//pprof/cmdline",
+		"/pprof/cmdline",
+		"/pprof/cmdline/",
+		"/debug/vars",
+		"/vars",
+		"/vars/",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, blocked, nil)
+		h.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusNotFound, rec.Code, "expected %s to be blocked (404)", blocked)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/pprof/", nil)
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
 }
