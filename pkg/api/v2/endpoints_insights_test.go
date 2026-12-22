@@ -137,6 +137,7 @@ func TestListInsightsTables(t *testing.T) {
 }
 
 func TestListInsightsTables_RunsTableColumns(t *testing.T) {
+	// Default (neither backend configured) preserves backwards-compatible DuckDB schema.
 	service := NewService(ServiceOptions{})
 
 	resp, err := service.ListInsightsTables(context.Background(), &apiv2.ListInsightsTablesRequest{})
@@ -151,9 +152,25 @@ func TestListInsightsTables_RunsTableColumns(t *testing.T) {
 	require.NotNil(t, runs)
 	require.NotEmpty(t, runs.Description)
 	require.NotEmpty(t, runs.Columns)
-	require.Equal(t, "id", runs.Columns[0].Name)
+	require.Equal(t, "run_id", runs.Columns[0].Name)
 	require.Equal(t, "STRING", runs.Columns[0].Type)
 	require.NotEmpty(t, runs.Columns[0].Description)
+
+	// When ClickHouse is configured, ListInsightsTables serves the ClickHouse schema.
+	chService := NewService(ServiceOptions{ClickHouse: &chdriver.Handle{}})
+	chResp, err := chService.ListInsightsTables(context.Background(), &apiv2.ListInsightsTablesRequest{})
+	require.NoError(t, err)
+
+	var chRuns *apiv2.InsightsTable
+	for _, tbl := range chResp.Data {
+		if tbl.Name == "runs" {
+			chRuns = tbl
+		}
+	}
+	require.NotNil(t, chRuns)
+	require.NotEmpty(t, chRuns.Columns)
+	require.Equal(t, "id", chRuns.Columns[0].Name)
+	require.Equal(t, "STRING", chRuns.Columns[0].Type)
 }
 
 // ListInsightsEventSchemas has no backing event-schema-catalog implementation

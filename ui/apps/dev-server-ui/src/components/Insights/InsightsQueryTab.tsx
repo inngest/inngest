@@ -38,6 +38,7 @@ import {
   InsightsColumnHint,
   InsightsColumnType,
   InsightsDiagnosticSeverity,
+  useGetFunctionsQuery,
   useLazyExecuteInsightsQueryQuery,
   type ExecuteInsightsQueryQuery,
 } from '@/store/generated';
@@ -160,9 +161,14 @@ function renderBadgeCell(
   value: string,
   hint: InsightsColumnHint.AppId | InsightsColumnHint.FunctionId,
   pathCreator: PathCreator,
+  functionSlugByID?: ReadonlyMap<string, string>,
 ) {
+  const href = badgeHintHref(hint, pathCreator, value, functionSlugByID);
+  if (!href) {
+    return <TextCell className="font-mono">{value}</TextCell>;
+  }
   return (
-    <Pill href={badgeHintHref(hint, pathCreator, value)} appearance="outlined">
+    <Pill href={href} appearance="outlined">
       <PillContent
         type={hint === InsightsColumnHint.AppId ? 'APP' : 'FUNCTION'}
       >
@@ -294,6 +300,7 @@ export function renderCell(
   hint: InsightsColumnHint | null | undefined,
   pathCreator: PathCreator,
   correlatedSession?: CorrelatedSessionContext,
+  functionSlugByID?: ReadonlyMap<string, string>,
 ) {
   if (value === null || value === undefined) {
     return (
@@ -361,7 +368,7 @@ export function renderCell(
   ) {
     return (
       <CopyableCell value={String(value)}>
-        {renderBadgeCell(String(value), hint, pathCreator)}
+        {renderBadgeCell(String(value), hint, pathCreator, functionSlugByID)}
       </CopyableCell>
     );
   }
@@ -499,6 +506,16 @@ export function InsightsQueryTab({
   const completionConfig = COMPLETION_CONFIG_BY_BACKEND[backend];
   const dialect = backend === 'duckdb' ? duckdb : clickhouse;
   const { pathCreator } = usePathCreator();
+  const { data: functionsData } = useGetFunctionsQuery();
+  const functionSlugByID = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const fn of functionsData?.functions ?? []) {
+      if (fn.id && fn.slug) {
+        map.set(fn.id.toLowerCase(), fn.slug);
+      }
+    }
+    return map;
+  }, [functionsData?.functions]);
   const [runQuery, { data, error, isFetching }] =
     useLazyExecuteInsightsQueryQuery();
   const tableContainerRef = useRef<HTMLDivElement>(null);
@@ -537,10 +554,11 @@ export function InsightsQueryTab({
               i,
               info.row.original.values,
             ),
+            functionSlugByID,
           ),
         minSize: COLUMN_SIZE_BY_TYPE[column.type] ?? DEFAULT_COLUMN_SIZE,
       })),
-    [result?.columns, pathCreator],
+    [result?.columns, pathCreator, functionSlugByID],
   );
 
   const rows: ResultRow[] = useMemo(
