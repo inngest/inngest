@@ -776,7 +776,9 @@ func (g *QueueGroup) applyControlEntryToEngine(ent queueGroupApplyEntry) error {
 		if meta.State == pebblepool.StateDeleted || meta.OwnershipEpoch != uint64(c.frozenEpoch) {
 			return g.setDBGroupAppliedLSN(ent.lsn)
 		}
-		if p.qv2 != nil && p.qv2.AppliedSeq() > p.qv2.CheckpointSeq() {
+		if p.qv2 != nil && meta.State != pebblepool.StateFrozen {
+			p.qv2.PauseReclaim()
+			defer p.qv2.ResumeReclaim()
 			if _, err := p.qv2.Checkpoint(context.Background()); err != nil {
 				return err
 			}

@@ -1374,6 +1374,7 @@ func (p *Partition) insertFinalizeItemLocked(
 		return serr
 	}
 
+	st.coldRewriteGen.Add(1)
 	st.mu.Lock()
 	if h2, d2, ok := st.store.LookupByID(qid); ok {
 		coldCnt := d2.ColdCount() + 1

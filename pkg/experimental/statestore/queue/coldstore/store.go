@@ -476,6 +476,30 @@ func Open(cfg Config) (*Store, error) {
 	return s, nil
 }
 
+// IsFrozen reports whether the underlying pebblepool partition is currently in
+// pebblepool.StateFrozen (read-only for a partition move).
+func (s *Store) IsFrozen() bool {
+	if s == nil {
+		return false
+	}
+	if f, ok := s.index.(interface{ IsFrozen() bool }); ok {
+		return f.IsFrozen()
+	}
+	switch b := s.index.(type) {
+	case *pebbleBackend:
+		return b != nil && b.h != nil && b.h.Meta().State == pebblepool.StateFrozen
+	case *memBackend:
+		return b != nil && b.h != nil && b.h.Meta().State == pebblepool.StateFrozen
+	}
+	if s.cfg.Pebble != nil {
+		return s.cfg.Pebble.Meta().State == pebblepool.StateFrozen
+	}
+	if s.cfg.Mem != nil {
+		return s.cfg.Mem.Meta().State == pebblepool.StateFrozen
+	}
+	return false
+}
+
 func (s *Store) recoverFromIndex() error {
 	// 1. Recover 0x7C|0x01 segment manifests.
 	low, up := metaSubtypeBounds(MetaSubtypeSegmentManifest)
@@ -1182,6 +1206,9 @@ func (s *Store) PutDirectCold(ctx context.Context, entry SpillEntry) (ColdItem, 
 	s.writeMu.Lock()
 	item, err := func() (ColdItem, error) {
 		defer s.writeMu.Unlock()
+		if s.IsFrozen() {
+			return ColdItem{}, pebblepool.ErrPartitionFrozen
+		}
 		s.metaMu.Lock()
 		if s.closed {
 			s.metaMu.Unlock()

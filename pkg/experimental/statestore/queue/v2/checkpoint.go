@@ -2314,6 +2314,7 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 	//   2. Purge any post-checkpoint Pebble rows (> ckptSeq).
 	//   3. If AppliedCutSeq < ckptSeq (crash between checkpoint.bin rename and
 	//      CommitCheckpointCut), atomically commit checkpoint.bin's pendingCut.
+	coldFrozen := p.cold != nil && p.cold.IsFrozen()
 	if p.cold != nil {
 		p.cold.EnableSingleCut(uint64(ckptSeq))
 		if err := p.cold.PurgeAboveSeq(ctx, uint64(ckptSeq)); err != nil {
@@ -2372,11 +2373,26 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 		var spilled []spillOnRestore
 
 		for _, hi := range cd.hotItems {
-			ah, aerr := p.arena.Alloc(cd.ptr.Scope.L1, hi.raw)
-			if aerr != nil {
-				// If Arena cap shrank across restart, spill item cleanly to cold.
-				spilled = append(spilled, spillOnRestore{item: hi.item, raw: hi.raw})
-				continue
+			var (
+				ah   ArenaHandle
+				aerr error
+			)
+			if coldFrozen {
+				// Frozen partitions are read-only in pebblepool and coldlog:
+				// bypass the Arena cap directly instead of spilling to coldstore
+				// or drawing/hoarding shared ElasticArenaBudget credits.
+				ah, aerr = p.arena.AllocBypassCap(cd.ptr.Scope.L1, hi.raw)
+				if aerr != nil {
+					st.mu.Unlock()
+					return aerr
+				}
+			} else {
+				ah, aerr = p.arena.Alloc(cd.ptr.Scope.L1, hi.raw)
+				if aerr != nil {
+					// If Arena cap shrank across restart, spill item cleanly to cold.
+					spilled = append(spilled, spillOnRestore{item: hi.item, raw: hi.raw})
+					continue
+				}
 			}
 			allocHandles = append(allocHandles, ah)
 			item := hi.item
@@ -2457,8 +2473,17 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 	for _, ip := range inProgs {
 		e := ip.entry
 		if !e.IsCold && len(ip.raw) > 0 {
-			ah, aerr := p.arena.Alloc(e.Pointer.Scope.L1, ip.raw)
-			if aerr != nil {
+			if coldFrozen {
+				ah, aerr := p.arena.AllocBypassCap(e.Pointer.Scope.L1, ip.raw)
+				if aerr != nil {
+					return aerr
+				}
+				allocHandles = append(allocHandles, ah)
+				e.HotHandle = ah
+			} else if ah, aerr := p.arena.Alloc(e.Pointer.Scope.L1, ip.raw); aerr == nil {
+				allocHandles = append(allocHandles, ah)
+				e.HotHandle = ah
+			} else {
 				spilledAny = true
 				existing, found, lerr := p.cold.LookupExactItemUnfiltered(ctx, e.QueueID, e.ItemKey, e.EnqueueSeq)
 				if lerr != nil {
@@ -2494,9 +2519,6 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 				}
 				e.IsCold = true
 				e.HotHandle = 0
-			} else {
-				allocHandles = append(allocHandles, ah)
-				e.HotHandle = ah
 			}
 		}
 		p.inProg.Put(e)
@@ -3173,28 +3195,33 @@ func (p *Partition) reconcileColdCounts(ctx context.Context) error {
 }
 
 func (p *Partition) reconcileColdCountsLocked(ctx context.Context, hasCheckpointed bool) error {
+	coldFrozen := p.cold != nil && p.cold.IsFrozen()
 
 	// Deduplicate hot+cold overlaps (both hot inProg leases and hot queued
 	// items left in coldstore by a prior low-memory restore or crash mid-spill)
 	// directly in Pebble BEFORE scanning cold eligibility so ColdCount,
 	// ColdMinAtMS, ColdHeadSeq are exact and PendingCutSize() remains 0.
+	// Frozen partitions are read-only and were already cleanly checkpointed
+	// before entering StateFrozen.
 	deletedDirect := false
 	inProgSnap := p.inProg.SnapshotAll()
-	for _, ip := range inProgSnap {
-		if !ip.IsCold && ip.QueueID != 0 && ip.EnqueueSeq > 0 {
-			ci, found, err := p.cold.LookupExactItemUnfiltered(ctx, ip.QueueID, ip.ItemKey, ip.EnqueueSeq)
-			if err != nil {
-				return err
-			}
-			if found {
-				if derr := p.cold.DeleteDirectForRestore(ctx, ip.QueueID, ci.AtMS, ci.ItemKey, ci.EnqueueSeq); derr != nil {
-					return derr
+	if !coldFrozen {
+		for _, ip := range inProgSnap {
+			if !ip.IsCold && ip.QueueID != 0 && ip.EnqueueSeq > 0 {
+				ci, found, err := p.cold.LookupExactItemUnfiltered(ctx, ip.QueueID, ip.ItemKey, ip.EnqueueSeq)
+				if err != nil {
+					return err
 				}
-				deletedDirect = true
+				if found {
+					if derr := p.cold.DeleteDirectForRestore(ctx, ip.QueueID, ci.AtMS, ip.ItemKey, ip.EnqueueSeq); derr != nil {
+						return derr
+					}
+					deletedDirect = true
+				}
 			}
 		}
 	}
-	if p.hasAnyColdStoreData() || p.cold.MaxKnownQueueID() > 0 {
+	if !coldFrozen && (p.hasAnyColdStoreData() || p.cold.MaxKnownQueueID() > 0) {
 		type dupCold struct {
 			qid        uint64
 			itemKey    queue.ItemKey
@@ -3426,7 +3453,7 @@ func (p *Partition) reconcileColdCountsLocked(ctx context.Context, hasCheckpoint
 		if p.cold.AppliedCutSeq() > 0 || p.cold.StoreMeta().AppliedWALSeq > 0 {
 			p.needsUncheckpointedPurge = true
 		}
-	} else {
+	} else if !coldFrozen {
 		purgedOrphans := false
 		for qid, a := range byQID {
 			if _, ok := reconciled[qid]; ok {

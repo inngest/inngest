@@ -293,6 +293,14 @@ type partitionStripe struct {
 	// 256 stripes via incrementColdMutateGens. ClaimBatch snapshots and checks
 	// its pointer's stripe so unrelated stripes never invalidate each other.
 	coldMutateGen atomic.Uint64
+
+	// coldRewriteGen is incremented ONLY when a cold row may be inserted or
+	// rewritten to an earlier AtMS ahead of an active scan cursor (cold
+	// Requeue/Unclaim/MutateItemByID rewrites, hot->cold spills, restore).
+	// Pure cold deletes (AckLease, CommitLease, CancelItem, CancelPointer,
+	// Scavenge drop) bump coldMutateGen only so multi-chunk cold scans do not
+	// discard their cursor or reading pins on concurrent acks.
+	coldRewriteGen atomic.Uint64
 }
 
 type queuedEnvelope struct {
@@ -392,7 +400,8 @@ type Partition struct {
 	applyFailed atomic.Bool
 
 	// Guarded by commitMu.
-	closed bool
+	closed            bool
+	reclaimPauseDepth int
 	// applyErr is the storage error that stopped a mutation halfway.  only a new
 	// Partition clears it.  a checkpoint of the current state loses the job that
 	// the mutation was moving, and a retry skips it.
@@ -802,18 +811,25 @@ func (p *Partition) setColdStateLocked(st *partitionStripe, h desc.QueueHandle, 
 	return nil
 }
 
-// incrementColdMutateGens bumps coldMutateGen on every stripe so any
-// concurrent ClaimBatch that scanned before a partition-wide change
-// (checkpoint cancel-record pruning or RestoreFromCheckpoint) re-verifies.
+// incrementColdMutateGens bumps coldMutateGen and coldRewriteGen on every
+// stripe so any concurrent ClaimBatch that scanned before a partition-wide
+// change (checkpoint cancel-record pruning or RestoreFromCheckpoint) restarts
+// or re-verifies.
 func (p *Partition) incrementColdMutateGens() {
 	for i := range p.stripes {
 		p.stripes[i].coldMutateGen.Add(1)
+		p.stripes[i].coldRewriteGen.Add(1)
 	}
 }
 
 // coldMutateGenFor returns the current cold mutation generation for ptr's stripe.
 func (p *Partition) coldMutateGenFor(ptr queue.PointerKey) uint64 {
 	return p.stripes[ptr.StripeIndex()].coldMutateGen.Load()
+}
+
+// coldRewriteGenFor returns the current cold rewrite generation for ptr's stripe.
+func (p *Partition) coldRewriteGenFor(ptr queue.PointerKey) uint64 {
+	return p.stripes[ptr.StripeIndex()].coldRewriteGen.Load()
 }
 
 func (p *Partition) setParkedLocked(st *partitionStripe, h desc.QueueHandle, d *desc.Descriptor, wakeAtMS int64) {
@@ -1931,6 +1947,7 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 		missingPasses      int
 		skippedMissing     bool
 		coldMutGen         = st.coldMutateGen.Load()
+		coldRewriteGen     = st.coldRewriteGen.Load()
 		coldCursorAtMS     int64
 		coldCursorItemKey  queue.ItemKey
 		hasColdCursor      bool
@@ -2034,23 +2051,35 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 			break
 		}
 
-		if gen := st.coldMutateGen.Load(); gen != coldMutGen {
-			// A concurrent cold mutation may have inserted or rewritten a row
-			// ahead of our cursor; restart cleanly from the head.
-			coldMutGen = gen
-			if hasColdCursor || len(coldLive) > 0 || len(reading) > 0 || readBusy || skippedMissing {
-				p.prov.releaseColdReads(qid, readGen, reading)
-				reading = nil
-				hasColdCursor = false
-				coldCursorAtMS = 0
-				coldCursorItemKey = queue.ItemKey{}
-				coldLive = coldLive[:0]
-				clear(coldLiveKeys)
-				chunkLimit = scanLimit
-				parallelActive = parallelCold
-				readBusy = false
-				skippedMissing = false
-			}
+		rewriteGen := st.coldRewriteGen.Load()
+		mutGen := st.coldMutateGen.Load()
+		if !hasColdCursor && len(coldLive) == 0 && len(reading) == 0 && !readBusy && !skippedMissing {
+			// Before scanning the first chunk, refresh both generation
+			// snapshots so unrelated mutations prior to ScanDueOrderAfterInto
+			// do not trigger unnecessary per-item verification later.
+			coldRewriteGen = rewriteGen
+			coldMutGen = mutGen
+		} else if rewriteGen != coldRewriteGen || (skippedMissing && mutGen != coldMutGen) {
+			// A concurrent cold rewrite/spill/restore may have inserted or
+			// moved a row ahead of our cursor (or a skipped missing-segment
+			// row may have been deleted); restart cleanly from the head.
+			// Pure deletes (AckLease, CancelItem) bump coldMutateGen only and
+			// cannot place a row ahead of the cursor, so healthy multi-chunk
+			// scans keep their cursor/pins while preserving coldMutGen for
+			// Step 3 per-item verification.
+			coldRewriteGen = rewriteGen
+			coldMutGen = mutGen
+			p.prov.releaseColdReads(qid, readGen, reading)
+			reading = nil
+			hasColdCursor = false
+			coldCursorAtMS = 0
+			coldCursorItemKey = queue.ItemKey{}
+			coldLive = coldLive[:0]
+			clear(coldLiveKeys)
+			chunkLimit = scanLimit
+			parallelActive = parallelCold
+			readBusy = false
+			skippedMissing = false
 		}
 
 		coldItems, err := p.cold.ScanDueOrderAfterInto(
@@ -2416,6 +2445,9 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 	if req.Provisional {
 		epoch := p.OwnershipEpoch()
 		claimed := make([]ClaimedItem, 0, len(live))
+		var coldRefsBuf [32]coldlog.PayloadRef
+		coldRefs := coldRefsBuf[:0]
+		hasReservedCold := false
 		allowReserve := func() bool {
 			return !p.closedAtomic.Load() &&
 				p.Role() == RolePrimary &&
@@ -2516,12 +2548,9 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 					// a cancel records itself and then deletes the reservation.  this
 					// check is after the reservation, so one of the two sees the other
 					// and no reservation of a canceled job remains.
-					if (!isFinalizeItem(c.body.Flags, req.Pointer, c.body.GroupID, c.itemKey) &&
+					if !isFinalizeItem(c.body.Flags, req.Pointer, c.body.GroupID, c.itemKey) &&
 						(p.tracker.isCanceled(c.itemKey, c.body.GroupID, req.Pointer.Scope.L4, c.enqueueSeq) ||
-							p.tracker.isPointerCanceledAt(req.Pointer, c.enqueueSeq))) ||
-						// this check is after the cancel checks.  a cold delete/rewrite
-						// or checkpoint increments the generation before exposing absence.
-						(c.isCold && st.coldMutateGen.Load() != coldMutGen) {
+							p.tracker.isPointerCanceledAt(req.Pointer, c.enqueueSeq)) {
 						dropped = true
 						if _, deleted := p.prov.DeleteIfRawToken(c.itemKey, tok.Token); !deleted {
 							// the cancel deleted the reservation and waits for st.mu to
@@ -2531,6 +2560,10 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 						continue
 					}
 					_, _ = st.store.AddProvisional(h, 1)
+					coldRefs = append(coldRefs, c.coldItem.Ref)
+					if c.isCold {
+						hasReservedCold = true
+					}
 					claimed = append(claimed, ClaimedItem{
 						Pointer:             req.Pointer,
 						ItemID:              c.body.ItemID,
@@ -2550,11 +2583,107 @@ func (p *Partition) ClaimBatch(ctx context.Context, req ClaimBatchReq) (ClaimBat
 						ProvisionalExpiries: c.provisionalExpiries,
 						IsCold:              c.isCold,
 					})
-					p.telemetry.recordClaim(nowMS, req.Pointer, c.atMS, req.ClientID, true)
 				}
 			}
 		}
+		// Check coldMutateGen AFTER every ReserveIf completed so any cold
+		// delete, rewrite, or cancel-pruning that completed before ReserveIf is
+		// guaranteed to trigger per-item exact-index verification off st.mu
+		// instead of blindly discarding unaffected live jobs in the batch.
+		needColdVerify := hasReservedCold && st.coldMutateGen.Load() != coldMutGen
 		st.mu.Unlock()
+
+		if needColdVerify {
+			releaseClaimed := func(items []ClaimedItem) {
+				if len(items) == 0 {
+					return
+				}
+				var notifications []readyNotification
+				st.mu.Lock()
+				var removed int
+				for i := range items {
+					if _, deleted := p.prov.DeleteIfRawToken(items[i].ItemKey, items[i].Token.Token); deleted {
+						removed++
+					}
+				}
+				if removed > 0 {
+					if h2, d2, ok := st.store.LookupByPointer(req.Pointer); ok {
+						if d2.ProvisionalCount() > 0 {
+							sub := uint16(min(removed, int(d2.ProvisionalCount())))
+							_, _ = st.store.SubProvisional(h2, sub)
+						}
+						if p.sink != nil {
+							p.recordPointerReadyNotificationLocked(st, h2, d2, req.Pointer, &notifications)
+						}
+						p.maybeReleaseEmptyPointerLocked(st, h2, d2)
+					}
+				}
+				st.mu.Unlock()
+				p.dispatchReadyNotifications(notifications)
+			}
+
+			verifyDone := false
+			defer func() {
+				if !verifyDone {
+					releaseClaimed(claimed)
+				}
+			}()
+
+			var invalid []ClaimedItem
+			var invalidMask []bool
+			for i := range claimed {
+				it := &claimed[i]
+				if !it.IsCold {
+					if !allowReserve() {
+						return ClaimBatchResp{}, queue.ErrFenced
+					}
+					if pe, ok := p.prov.Lookup(it.ItemKey); !ok || pe.Token.Token != it.Token.Token {
+						dropped = true
+						if invalidMask == nil {
+							invalidMask = make([]bool, len(claimed))
+						}
+						invalidMask[i] = true
+						invalid = append(invalid, *it)
+					}
+					continue
+				}
+				row, found, lerr := p.cold.LookupExactItem(ctx, qid, it.ItemKey, it.EnqueueSeq)
+				if lerr != nil {
+					return ClaimBatchResp{}, lerr
+				}
+				if !allowReserve() {
+					return ClaimBatchResp{}, queue.ErrFenced
+				}
+				pe, okProv := p.prov.Lookup(it.ItemKey)
+				canceled := !isFinalizeItem(it.Flags, req.Pointer, it.GroupID, it.ItemKey) &&
+					(p.tracker.isCanceled(it.ItemKey, it.GroupID, req.Pointer.Scope.L4, it.EnqueueSeq) ||
+						p.tracker.isPointerCanceledAt(req.Pointer, it.EnqueueSeq))
+				valid := !canceled && found && row.AtMS == it.AtMS && row.Ref == coldRefs[i] && okProv && pe.Token.Token == it.Token.Token
+				if !valid {
+					dropped = true
+					if invalidMask == nil {
+						invalidMask = make([]bool, len(claimed))
+					}
+					invalidMask[i] = true
+					invalid = append(invalid, *it)
+				}
+			}
+			if len(invalid) > 0 {
+				releaseClaimed(invalid)
+				kept := claimed[:0]
+				for i := range claimed {
+					if !invalidMask[i] {
+						kept = append(kept, claimed[i])
+					}
+				}
+				claimed = kept
+			}
+			verifyDone = true
+		}
+
+		for i := range claimed {
+			p.telemetry.recordClaim(nowMS, req.Pointer, claimed[i].AtMS, req.ClientID, true)
+		}
 
 		rem, nextAt := p.pointerRemainingAndNextAt(ctx, req.Pointer)
 		return ClaimBatchResp{
@@ -2762,7 +2891,7 @@ func (p *Partition) ConfirmLease(ctx context.Context, req ConfirmLeaseReq) (Conf
 		return ConfirmLeaseResp{}, err
 	}
 	if out.err != nil {
-		if errors.Is(out.err, queue.ErrCanceled) {
+		if errors.Is(out.err, queue.ErrCanceled) || errors.Is(out.err, queue.ErrNotFound) {
 			p.releaseCanceledConfirm(op.ItemKey, op.Token.Token)
 		}
 		return ConfirmLeaseResp{}, out.err
@@ -3513,6 +3642,27 @@ func (p *Partition) UnpauseScope(ctx context.Context, req queue.PauseScopeReq) e
 	return out.err
 }
 
+// PauseReclaim prevents ElasticArenaBudget's background reclaimLoop from
+// spilling hot items to coldstore via TryReclaimBytes until the matching
+// ResumeReclaim call. Acquires coldGateMu -> commitMu so any in-flight
+// TryReclaimBytes completes before PauseReclaim returns.
+func (p *Partition) PauseReclaim() {
+	p.coldGateMu.Lock()
+	p.commitMu.Lock()
+	p.reclaimPauseDepth++
+	p.commitMu.Unlock()
+	p.coldGateMu.Unlock()
+}
+
+// ResumeReclaim releases one PauseReclaim hold.
+func (p *Partition) ResumeReclaim() {
+	p.commitMu.Lock()
+	if p.reclaimPauseDepth > 0 {
+		p.reclaimPauseDepth--
+	}
+	p.commitMu.Unlock()
+}
+
 // TryReclaimBytes implements ArenaEvictor by spilling highest-AtMS hot tail
 // items into coldstore and freeing their Arena handles. Invoked strictly off
 // ElasticArenaBudget.mu and Arena.mu. Holds QueueColdGate -> QueueCommit so
@@ -3527,7 +3677,7 @@ func (p *Partition) TryReclaimBytes(targetBytes int64) int64 {
 
 	p.commitMu.Lock()
 	defer p.commitMu.Unlock()
-	if p.closed {
+	if p.closed || p.reclaimPauseDepth > 0 || p.cold == nil || p.cold.IsFrozen() {
 		return 0
 	}
 	appliedSeq := uint64(p.appliedSeq)
@@ -3618,6 +3768,7 @@ func (p *Partition) TryReclaimBytes(targetBytes int64) int64 {
 					continue
 				}
 
+				st.coldRewriteGen.Add(1)
 				st.mu.Lock()
 				if h, d, ok := st.store.LookupByID(c.qid); ok {
 					coldCount := d.ColdCount() + 1

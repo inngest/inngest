@@ -3078,3 +3078,299 @@ func TestQueueGroupSnapshotAndA15SecondPassReAuditFixes(t *testing.T) {
 		}
 	})
 }
+
+// TestQueueGroupFrozenPartitionLowMemoryReopen verifies P1 #2:
+// A partition frozen for a move (pebblepool.StateFrozen) with hot + leased
+// inProg items must NOT prevent its QueueGroup from reopening under a tiny
+// ArenaMaxBytes cap. On reopen:
+//  1. The entire QueueGroup opens cleanly without ErrPartitionFrozen.
+//  2. Sibling StateActive partition P2 immediately serves live writes/claims.
+//  3. Frozen partition P1 preserves its exact coldLogDigest and segments,
+//     all hot + leased + cold items remain intact, and snapshot export works.
+//  4. Unfreezing P1 back to StateActive allows draining all restored items and
+//     returns Arena + ElasticArenaBudget accounting to exact 0 baseline.
+func TestQueueGroupFrozenPartitionLowMemoryReopen(t *testing.T) {
+	ctx := context.Background()
+	clk := sim.NewSimClock(time.Unix(1_769_100_000, 0))
+	const (
+		groupID    uint32                   = 989
+		partFrozen partition.PartitionID    = 201
+		partActive partition.PartitionID    = 202
+		epoch1     partition.OwnershipEpoch = 1
+		epoch2     partition.OwnershipEpoch = 2
+	)
+
+	backing := newTestQGroupBacking(98901)
+	coldDir := t.TempDir()
+
+	openWithArenaCap := func(arenaMaxBytes int64) (*testQGroupNode, *queuev2.ElasticArenaBudget) {
+		t.Helper()
+		w, err := wal.Open(backing.walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		wc := wal.NewNodeWALCoordinator(w, clk)
+
+		readPool, err := coldlog.NewReadBufferPool(coldlog.ReadBufferPoolConfig{MaxNodeBytes: 4 << 20})
+		require.NoError(t, err)
+		budget := queuev2.NewElasticArenaBudget(queuev2.ArenaBudgetConfig{TotalBytes: 64 << 20})
+
+		pool, err := pebblepool.Open(pebblepool.PoolConfig{
+			Dir:           fmt.Sprintf("qpool-frozen-lowmem-%d", groupID),
+			FS:            backing.pebbleFS,
+			Class:         pebblepool.ClassQueue,
+			NumDBs:        1,
+			MemTableBytes: 1 << 20,
+			Clock:         clk,
+		})
+		require.NoError(t, err)
+
+		cfg := QueueGroupConfig{
+			GroupID:            groupID,
+			NodeID:             "frozen-lowmem-node",
+			Clock:              clk,
+			WALCoord:           wc,
+			WAL:                w,
+			MetaFS:             backing.metaFS,
+			ColdLogDir:         coldDir,
+			ColdLogSegmentSize: 16 << 10,
+			DirectColdLeadMS:   60_000,
+			HotHeadMaxItems:    32,
+			ArenaBudget:        budget,
+			ArenaMaxBytes:      arenaMaxBytes,
+			ReadBufferPool:     readPool,
+			PebbleDB:           pool.DBForGroup(groupID),
+			PebbleFS:           backing.pebbleFS,
+			SnapshotDir:        fmt.Sprintf("shard-%d/queue", groupID),
+		}
+		g, err := OpenQueueGroup(cfg)
+		require.NoError(t, err)
+		return &testQGroupNode{
+			nodeID:  cfg.NodeID,
+			groupID: groupID,
+			backing: backing,
+			wal:     w,
+			wc:      wc,
+			pool:    pool,
+			group:   g,
+		}, budget
+	}
+
+	// Phase 1: Populate P1 (hot + leased inProg + cold) and P2 (hot), freeze P1.
+	n1, budget1 := openWithArenaCap(0)
+	require.NoError(t, n1.group.InitPartition(ctx, partFrozen, epoch1))
+	n1.group.MarkCPActivated(partFrozen, epoch1)
+	require.NoError(t, n1.group.InitPartition(ctx, partActive, epoch1))
+	n1.group.MarkCPActivated(partActive, epoch1)
+
+	ptr1 := makeTestPtr(201, 1)
+	ptr2 := makeTestPtr(202, 1)
+	baseMS := clk.NowMS()
+	p1Expected := make(map[string][]byte)
+
+	for i := range 8 {
+		id := fmt.Sprintf("p1-hot-%02d", i)
+		payload := bytes.Repeat([]byte{byte('A' + i)}, 2048)
+		_, err := n1.group.Enqueue(ctx, partFrozen, epoch1, makeTestEnqueueReq(ptr1, id, baseMS+int64(i*10), payload))
+		require.NoError(t, err)
+		p1Expected[id] = payload
+	}
+	for i := range 4 {
+		id := fmt.Sprintf("p1-cold-%02d", i)
+		payload := bytes.Repeat([]byte{byte('a' + i)}, 2048)
+		_, err := n1.group.Enqueue(ctx, partFrozen, epoch1, makeTestEnqueueReq(ptr1, id, baseMS+120_000+int64(i*10), payload))
+		require.NoError(t, err)
+		p1Expected[id] = payload
+	}
+
+	// Lease 2 hot items on P1 so inProgs restore is also exercised under low memory.
+	clk.Advance(100 * time.Millisecond)
+	claim1, err := n1.group.ClaimBatch(ctx, partFrozen, epoch1, queuev2.ClaimBatchReq{
+		Pointer:     ptr1,
+		MaxItems:    2,
+		LeaseTTLMS:  60_000,
+		Provisional: true,
+		ClientID:    "w-p1",
+	})
+	require.NoError(t, err)
+	require.Len(t, claim1.Items, 2)
+	type leasedRec struct {
+		itemKey stqueue.ItemKey
+		token   stqueue.LogicalLeaseToken
+	}
+	var p1Leased []leasedRec
+	for _, ci := range claim1.Items {
+		require.False(t, ci.IsCold)
+		conf, cerr := n1.group.ConfirmLease(ctx, partFrozen, epoch1, queuev2.ConfirmLeaseReq{
+			ItemKey:    ci.ItemKey,
+			Token:      ci.Token,
+			LeaseTTLMS: 60_000,
+			ClientID:   "w-p1",
+		})
+		require.NoError(t, cerr)
+		p1Leased = append(p1Leased, leasedRec{itemKey: ci.ItemKey, token: conf.Token})
+	}
+
+	// Populate P2 (StateActive).
+	for i := range 4 {
+		_, err := n1.group.Enqueue(ctx, partActive, epoch1, makeTestEnqueueReq(ptr2, fmt.Sprintf("p2-init-%02d", i), baseMS+int64(i*10), bytes.Repeat([]byte{'P'}, 512)))
+		require.NoError(t, err)
+	}
+	require.NoError(t, n1.group.FlushPendingReplicatedContext(ctx))
+
+	// Freeze P1 in Pebble (StateFrozen).
+	fResp, err := n1.group.FreezePartition(ctx, PartFreezeReq{
+		PartitionID:   partFrozen,
+		ExpectedEpoch: epoch1,
+	})
+	require.NoError(t, err)
+	require.True(t, fResp.Committed)
+
+	p1Before := n1.group.partition(partFrozen)
+	require.NotNil(t, p1Before)
+	require.Equal(t, pebblepool.StateFrozen, p1Before.poolMeta().State)
+	// Flush Pebble so StateFrozen is durable on disk before simulating a restart
+	// (pebblepool disables its own WAL and relies on explicit FlushContext).
+	require.NoError(t, n1.pool.DBForGroup(groupID).FlushContext(ctx))
+	wantSegs := p1Before.coldLog.ListSegments()
+	wantColdDigest := computeColdLogSegmentsDigest(wantSegs)
+
+	// Close cleanly to simulate a node restart with a much smaller ArenaMaxBytes.
+	n1.close()
+	budget1.Close()
+
+	// Phase 2: Reopen entire QueueGroup with tiny ArenaMaxBytes (512B << 16 KiB P1 hot items!).
+	n2, budget2 := openWithArenaCap(512)
+	defer func() {
+		n2.close()
+		require.NoError(t, budget2.CheckConservation())
+		budget2.Close()
+	}()
+	n2.group.MarkCPActivated(partFrozen, epoch1)
+	n2.group.MarkCPActivated(partActive, epoch1)
+
+	p1After := n2.group.partition(partFrozen)
+	p2After := n2.group.partition(partActive)
+	require.NotNil(t, p1After)
+	require.NotNil(t, p2After)
+	require.Equal(t, pebblepool.StateFrozen, p1After.poolMeta().State)
+	require.Equal(t, pebblepool.StateActive, p2After.poolMeta().State)
+	require.True(t, p1After.coldStore.IsFrozen())
+	require.False(t, p2After.coldStore.IsFrozen())
+
+	// P1's coldlog digest and segments must be completely unchanged!
+	gotSegs := p1After.coldLog.ListSegments()
+	require.Equal(t, wantSegs, gotSegs, "frozen partition coldlog segments must not change on low-memory reopen")
+	require.Equal(t, wantColdDigest, computeColdLogSegmentsDigest(gotSegs))
+	require.Zero(t, p1After.coldStore.Stats().SpillPoolInUseBytes)
+	requireRawPebbleColdBijection(t, p1After)
+
+	// Verify all P1 hot, leased inProg, and cold items are intact.
+	require.Equal(t, int64(6), p1After.qv2.Stats().HotItems)
+	require.Equal(t, int64(2), p1After.qv2.Stats().InProgItems)
+	require.Equal(t, int64(4), p1After.qv2.Stats().ColdItems)
+	for id, wantPayload := range p1Expected {
+		it, gerr := p1After.qv2.GetItem(ctx, stqueue.HashItemID([]byte(id)))
+		require.NoError(t, gerr, "frozen P1 missing item %s after low-memory reopen", id)
+		require.Equal(t, wantPayload, it.Payload, "frozen P1 payload mismatch for %s", id)
+	}
+
+	// Verify P2 (StateActive) immediately serves live writes and claims!
+	_, err = n2.group.Enqueue(ctx, partActive, epoch1, makeTestEnqueueReq(ptr2, "p2-live-after-reopen", baseMS+50, []byte("live-payload")))
+	require.NoError(t, err)
+	require.NoError(t, n2.group.FlushPendingReplicatedContext(ctx))
+	clk.Advance(200 * time.Millisecond)
+	p2Claim, err := n2.group.ClaimBatch(ctx, partActive, epoch1, queuev2.ClaimBatchReq{
+		Pointer:     ptr2,
+		MaxItems:    10,
+		LeaseTTLMS:  30_000,
+		Provisional: true,
+		ClientID:    "w-p2",
+	})
+	require.NoError(t, err)
+	require.Len(t, p2Claim.Items, 5)
+	for _, ci := range p2Claim.Items {
+		conf, cerr := n2.group.ConfirmLease(ctx, partActive, epoch1, queuev2.ConfirmLeaseReq{
+			ItemKey:    ci.ItemKey,
+			Token:      ci.Token,
+			LeaseTTLMS: 30_000,
+			ClientID:   "w-p2",
+		})
+		require.NoError(t, cerr)
+		require.NoError(t, n2.group.AckLease(ctx, partActive, epoch1, queuev2.AckLeaseReq{
+			ItemKey:  ci.ItemKey,
+			Token:    conf.Token,
+			ClientID: "w-p2",
+		}))
+	}
+	require.NoError(t, n2.group.FlushPendingReplicatedContext(ctx))
+	require.Zero(t, p2After.qv2.Stats().HotItems)
+	require.Zero(t, p2After.qv2.Stats().ColdItems)
+	require.Zero(t, p2After.qv2.Stats().InProgItems)
+
+	// Verify P1 can export a snapshot cleanly via PinSnapshotWithHandle + ReadPartitionSnapshotChunk!
+	_, _, snapFiles, unpin, err := n2.group.PinSnapshotWithHandle(0)
+	require.NoError(t, err)
+	require.NotEmpty(t, snapFiles)
+	unpin()
+
+	readSnap, err := n2.group.ReadPartitionSnapshotChunk(ctx, PartSnapReadReq{
+		PartitionID:    partFrozen,
+		OwnershipEpoch: epoch1,
+		MaxBytes:       4 << 20,
+	})
+	require.NoError(t, err)
+	require.True(t, readSnap.Done)
+	n2.group.ClosePartitionSnapshotSession(readSnap.SnapID)
+
+	// Verify P1 can UnfreezePartition back to StateActive and drain all its restored items cleanly!
+	_, err = n2.group.UnfreezePartition(ctx, PartUnfreezeReq{
+		PartitionID:   partFrozen,
+		ExpectedEpoch: epoch1,
+		NewEpoch:      epoch2,
+	})
+	require.NoError(t, err)
+	n2.group.MarkCPActivated(partFrozen, epoch2)
+	require.Equal(t, pebblepool.StateActive, p1After.poolMeta().State)
+	require.False(t, p1After.coldStore.IsFrozen())
+
+	for _, lr := range p1Leased {
+		require.NoError(t, n2.group.AckLease(ctx, partFrozen, epoch2, queuev2.AckLeaseReq{
+			ItemKey:  lr.itemKey,
+			Token:    lr.token,
+			ClientID: "w-p1",
+		}))
+	}
+	// Claim and ack all remaining 6 hot + 4 cold items.
+	clk.Advance(130 * time.Second)
+	drained := 0
+	for drained < 10 {
+		cb, cerr := n2.group.ClaimBatch(ctx, partFrozen, epoch2, queuev2.ClaimBatchReq{
+			Pointer:     ptr1,
+			MaxItems:    16,
+			LeaseTTLMS:  30_000,
+			Provisional: true,
+			ClientID:    "w-p1-drain",
+		})
+		require.NoError(t, cerr)
+		require.NotEmpty(t, cb.Items, "expected remaining items on unfrozen P1 (drained=%d)", drained)
+		for _, ci := range cb.Items {
+			conf, cerr := n2.group.ConfirmLease(ctx, partFrozen, epoch2, queuev2.ConfirmLeaseReq{
+				ItemKey:    ci.ItemKey,
+				Token:      ci.Token,
+				LeaseTTLMS: 30_000,
+				ClientID:   "w-p1-drain",
+			})
+			require.NoError(t, cerr)
+			require.NoError(t, n2.group.AckLease(ctx, partFrozen, epoch2, queuev2.AckLeaseReq{
+				ItemKey:  ci.ItemKey,
+				Token:    conf.Token,
+				ClientID: "w-p1-drain",
+			}))
+			drained++
+		}
+	}
+	require.NoError(t, n2.group.FlushPendingReplicatedContext(ctx))
+	require.Zero(t, p1After.qv2.Stats().HotItems)
+	require.Zero(t, p1After.qv2.Stats().ColdItems)
+	require.Zero(t, p1After.qv2.Stats().InProgItems)
+	require.NoError(t, budget2.CheckConservation())
+}

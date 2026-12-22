@@ -862,6 +862,9 @@ func (p *Partition) applyUnclaimLocked(
 			}
 		}
 		p.stripes[cur.Pointer.StripeIndex()].coldMutateGen.Add(1)
+		if !droppedByCancel {
+			p.stripes[cur.Pointer.StripeIndex()].coldRewriteGen.Add(1)
+		}
 	}
 
 	if !droppedByCancel {
@@ -1017,6 +1020,7 @@ func (p *Partition) applyUnclaimLocked(
 		return err
 	}
 	p.arena.Free(entry.HotHandle)
+	dstStripe.coldRewriteGen.Add(1)
 
 	dstStripe.mu.Lock()
 	if h2, d2, ok := dstStripe.store.LookupByID(qid); ok {
@@ -1243,31 +1247,42 @@ func (p *Partition) applyMutateItemByIDLocked(
 				if d.ColdCount() > 0 && op.EnqueueSeq > 0 && !alreadyCanceled {
 					p.addTransitioningKey(op.ItemKey)
 					defer p.clearTransitioningKey(op.ItemKey)
-					p.beginTierTransitionLocked()
-					coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h)
-					if !hasCold {
-						coldMin = desc.EmptyWatermarkMS
-					}
-					newCold := d.ColdCount() - 1
-					if newCold == 0 {
-						coldMin = desc.EmptyWatermarkMS
-						coldHeadSeq = 0
-					}
-					_ = p.setColdStateLocked(st, h, d, newCold, coldMin, coldHeadSeq)
-					p.endTierTransitionLocked()
-					if _, removedProv := p.prov.Delete(op.ItemKey); removedProv && d.ProvisionalCount() > 0 {
-						_, _ = st.store.SubProvisional(h, 1)
-					}
-					p.tracker.removeGroupItem(packedQID, op.GroupID)
-					p.recordPointerReadyNotificationLocked(st, h, d, op.Pointer, notifications)
-					p.maybeReleaseEmptyPointerLocked(st, h, d)
 					st.mu.Unlock()
 
 					if err := p.cold.DeleteItemWithWALSeq(ctx, qid, op.OldAtMS, op.ItemKey, op.EnqueueSeq, walSeq); err != nil {
 						return err
 					}
 					p.tracker.addRemovedItem(op.ItemKey, op.EnqueueSeq, uint64(opSeq), msToSec(p.lastAppliedNowMS))
+
+					st.mu.Lock()
 					st.coldMutateGen.Add(1)
+					if h2, d2, ok := st.store.LookupByID(qid); ok {
+						if _, removedProv := p.prov.Delete(op.ItemKey); removedProv && d2.ProvisionalCount() > 0 {
+							_, _ = st.store.SubProvisional(h2, 1)
+						}
+						p.beginTierTransitionLocked()
+						coldMin, coldHeadSeq, hasCold := st.store.ColdMeta(h2)
+						if !hasCold {
+							coldMin = desc.EmptyWatermarkMS
+						}
+						if d2.ColdCount() > 0 {
+							newCold := d2.ColdCount() - 1
+							if newCold == 0 {
+								coldMin = desc.EmptyWatermarkMS
+								coldHeadSeq = 0
+							}
+							_ = p.setColdStateLocked(st, h2, d2, newCold, coldMin, coldHeadSeq)
+						}
+						p.endTierTransitionLocked()
+						p.tracker.removeGroupItem(packedQID, op.GroupID)
+						p.recordPointerReadyNotificationLocked(st, h2, d2, op.Pointer, notifications)
+						p.maybeReleaseEmptyPointerLocked(st, h2, d2)
+					} else {
+						p.prov.Delete(op.ItemKey)
+						p.tracker.removeGroupItem(packedQID, op.GroupID)
+					}
+					st.mu.Unlock()
+
 					if expSec, ok := seenExpirySec(op.NowMS, op.IdempotencyTTLMS); ok {
 						p.seen.Add(op.ItemKey, expSec, nowSec)
 					} else {
@@ -1336,6 +1351,7 @@ func (p *Partition) applyMutateItemByIDLocked(
 				}
 			}
 			p.stripes[entry.Pointer.StripeIndex()].coldMutateGen.Add(1)
+			p.stripes[entry.Pointer.StripeIndex()].coldRewriteGen.Add(1)
 		}
 		p.addTransitioningKey(entry.ItemKey)
 		defer p.clearTransitioningKey(entry.ItemKey)
@@ -1476,6 +1492,7 @@ func (p *Partition) applyMutateItemByIDLocked(
 
 		st.mu.Lock()
 		st.coldMutateGen.Add(1)
+		st.coldRewriteGen.Add(1)
 		if _, removedProv := p.prov.Delete(op.ItemKey); removedProv {
 			if h2, d2, ok := st.store.LookupByPointer(op.Pointer); ok && d2.ProvisionalCount() > 0 {
 				_, _ = st.store.SubProvisional(h2, 1)
@@ -1608,6 +1625,8 @@ func (p *Partition) insertExistingItemLocked(
 	}); err != nil {
 		return 0, false, err
 	}
+
+	st.coldRewriteGen.Add(1)
 
 	st.mu.Lock()
 	if h2, d2, ok := st.store.LookupByID(qid); ok {

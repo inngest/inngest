@@ -3,8 +3,6 @@ package coldstore
 import (
 	"context"
 	"math"
-
-	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 )
 
 type recoveryTotals struct {
@@ -16,14 +14,7 @@ type recoveryTotals struct {
 // freeze checkpoints the cold index before it prohibits writes.
 // opening the frozen checkpoint must preserve that cut.
 func (s *Store) frozenAtOpen() bool {
-	switch b := s.index.(type) {
-	case *pebbleBackend:
-		return b.h.Meta().State == pebblepool.StateFrozen
-	case *memBackend:
-		return b.h.Meta().State == pebblepool.StateFrozen
-	}
-	return s.cfg.Pebble != nil && s.cfg.Pebble.Meta().State == pebblepool.StateFrozen ||
-		s.cfg.Mem != nil && s.cfg.Mem.Meta().State == pebblepool.StateFrozen
+	return s.IsFrozen()
 }
 
 // recoverEligibility runs before the store accepts writes. An SST can

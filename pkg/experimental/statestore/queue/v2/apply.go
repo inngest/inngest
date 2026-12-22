@@ -2728,6 +2728,7 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 			rollbackHotOnSpillErr()
 			return EnqueueResp{ItemKey: op.ItemKey}, enqueueRunUndo{}, enqueueMaterialization{}, serr
 		}
+		st.coldRewriteGen.Add(1)
 		p.arena.Free(ArenaHandle(spillTail.PayloadRef))
 		p.itemPtrHint.Delete(spillTail.ItemKey)
 		st.mu.Lock()
@@ -2767,6 +2768,7 @@ func (p *Partition) applyEnqueueOneInternalLocked(
 			}
 			return EnqueueResp{ItemKey: op.ItemKey}, enqueueRunUndo{}, enqueueMaterialization{}, err
 		}
+		st.coldRewriteGen.Add(1)
 		st.mu.Lock()
 		if h2, d2, ok := st.store.LookupByID(qid); ok {
 			coldCnt := d2.ColdCount() + 1
@@ -3035,6 +3037,9 @@ func (p *Partition) applyRequeueLocked(
 			}
 		}
 		p.stripes[cur.Pointer.StripeIndex()].coldMutateGen.Add(1)
+		if !droppedByCancel {
+			p.stripes[cur.Pointer.StripeIndex()].coldRewriteGen.Add(1)
+		}
 	}
 
 	if !droppedByCancel {
@@ -3244,6 +3249,7 @@ func (p *Partition) applyRequeueLocked(
 		return err
 	}
 	p.arena.Free(entry.HotHandle)
+	dstStripe.coldRewriteGen.Add(1)
 
 	dstQID := packQID(int(targetPtr.StripeIndex()), qid)
 	dstStripe.mu.Lock()

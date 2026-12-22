@@ -67,9 +67,9 @@ func (f *staleClaimFixture) enqueueCold(t *testing.T, prefix string, n int) {
 }
 
 // TestColdRewriteInOtherQueueDuringClaim proves that cold requeues, acks, and
-// deletes on stripe A do NOT invalidate or restart concurrent ClaimBatch reads
-// on stripe B (different stripe), while still invalidating concurrent claims on
-// the SAME stripe.
+// deletes on another queue (whether on a different stripe OR sharing the same
+// stripe) do NOT discard unaffected live cold jobs in a concurrent ClaimBatch
+// (neither confirmed nor provisional).
 func TestColdRewriteInOtherQueueDuringClaim(t *testing.T) {
 	ctx := context.Background()
 
@@ -112,6 +112,7 @@ func TestColdRewriteInOtherQueueDuringClaim(t *testing.T) {
 
 					quietGenBefore := f.rep.part.coldMutateGenFor(quiet)
 					busyGenBefore := f.rep.part.coldMutateGenFor(busy)
+					busyRewriteBefore := f.rep.part.coldRewriteGenFor(busy)
 
 					f.ptr = quiet
 					resp := f.interruptedClaim(t, 2, provisional, func() {
@@ -120,20 +121,23 @@ func TestColdRewriteInOtherQueueDuringClaim(t *testing.T) {
 
 					busyGenAfter := f.rep.part.coldMutateGenFor(busy)
 					quietGenAfter := f.rep.part.coldMutateGenFor(quiet)
+					busyRewriteAfter := f.rep.part.coldRewriteGenFor(busy)
 					require.Greater(t, busyGenAfter, busyGenBefore, "busy stripe coldMutateGen must advance on %s", opName)
+					if opName == "requeue" {
+						require.Greater(t, busyRewriteAfter, busyRewriteBefore, "busy stripe coldRewriteGen must advance on requeue")
+					} else {
+						require.Equal(t, busyRewriteBefore, busyRewriteAfter, "pure delete %s must NOT advance coldRewriteGen", opName)
+					}
 					if same {
 						require.Greater(t, quietGenAfter, quietGenBefore, "same stripe shares coldMutateGen")
 					} else {
 						require.Equal(t, quietGenBefore, quietGenAfter, "different stripe coldMutateGen must stay unchanged")
 					}
 
-					if same && provisional {
-						require.Empty(t, resp.Items)
-						require.True(t, resp.RetrySelection, "same-stripe cold mutation must invalidate provisional claim")
-					} else {
-						require.Len(t, resp.Items, 2, "different-stripe mutation must NOT invalidate claim")
-						require.False(t, resp.RetrySelection)
-					}
+					// Per-item cold verification keeps all unaffected live jobs on
+					// quiet even when busy shares the same stripe.
+					require.Len(t, resp.Items, 2, "unrelated cold mutation on busy must NOT discard quiet's live jobs")
+					require.False(t, resp.RetrySelection)
 
 					require.Len(t, f.drain(t, resp.Items), 3)
 					f.ptr = busy

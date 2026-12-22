@@ -97,6 +97,7 @@ type slotMeta struct {
 	length       uint32
 	gen          uint32
 	fromHeadroom bool
+	bypassedCap  bool
 }
 
 type arenaSlab struct {
@@ -123,6 +124,7 @@ type jumboSlot struct {
 	gen          uint32
 	fromHeadroom bool
 	occupied     bool
+	bypassedCap  bool
 }
 
 type evictorHolder struct {
@@ -139,6 +141,7 @@ type Arena struct {
 	// Atomic budget coordination fields read off Arena.mu by ElasticArenaBudget.
 	grantedBytes      atomic.Int64
 	headroomUsedBytes atomic.Int64
+	bypassUsedBytes   atomic.Int64
 	needsFloor        atomic.Bool
 	needsFair         atomic.Bool
 	budgetActive      atomic.Bool
@@ -153,6 +156,7 @@ type Arena struct {
 	budget            *ElasticArenaBudget
 	usedGeneralBytes  int64
 	usedHeadroomBytes int64
+	usedBypassBytes   int64
 	liveItems         int64
 	liveBytes         int64
 	allocatedBytes    int64
@@ -291,6 +295,21 @@ func encodeJumboHandle(jumboIdx, gen uint32) ArenaHandle {
 // Returns queue.ErrArenaFull with zero leaked credits if the tenant hard cap or
 // pool capacity is exhausted.
 func (a *Arena) Alloc(l1 [16]byte, data []byte) (ArenaHandle, error) {
+	return a.allocInternal(l1, data, false)
+}
+
+// AllocBypassCap allocates data into a slab slot (or direct jumbo slice) while
+// bypassing ArenaConfig.MaxBytes, TenantHardCapBytes, and ElasticArenaBudget
+// capacity limits. Used when restoring hot items of a read-only frozen
+// partition that cannot spill to its frozen coldstore. Bypassed handles are
+// tracked separately from budget credits so Free and Close never underflow
+// budget or L1 counters while still counting toward MaxBytes for subsequent
+// normal Alloc calls.
+func (a *Arena) AllocBypassCap(l1 [16]byte, data []byte) (ArenaHandle, error) {
+	return a.allocInternal(l1, data, true)
+}
+
+func (a *Arena) allocInternal(l1 [16]byte, data []byte, bypassCap bool) (ArenaHandle, error) {
 	if len(data) > queue.MaxItemPayloadBytes {
 		return 0, queue.ErrInvalidArg
 	}
@@ -314,79 +333,58 @@ func (a *Arena) Alloc(l1 [16]byte, data []byte) (ArenaHandle, error) {
 	}
 
 	b = a.budget
-	totalUsed := a.usedGeneralBytes + a.usedHeadroomBytes
-	if a.maxBytes > 0 && totalUsed+chargeBytes > a.maxBytes {
-		a.mu.Unlock()
-		a.rejectsGeneral.Add(1)
-		return 0, queue.ErrArenaFull
-	}
-
-	// Step 1: reserve per-L1 tenant accounting and enforce TenantHardCapBytes.
-	var (
-		l1Counter  *atomic.Int64
-		newL1Bytes int64
-	)
-	if b != nil && b.tracksL1() {
-		var ok bool
-		l1Counter, newL1Bytes, ok = b.tryReserveL1WithCache(l1, a.l1Counters[l1], chargeBytes)
-		if !ok {
+	fromHeadroom := false
+	if bypassCap {
+		a.usedBypassBytes += chargeBytes
+		a.bypassUsedBytes.Add(chargeBytes)
+		if b != nil && b.generalPoolBytes > 0 {
+			a.clearNeedsFloorLocked()
+			a.clearNeedsFairLocked()
+		}
+	} else {
+		totalUsed := a.usedGeneralBytes + a.usedHeadroomBytes + a.usedBypassBytes
+		if a.maxBytes > 0 && totalUsed+chargeBytes > a.maxBytes {
 			a.mu.Unlock()
-			a.rejectsTenantCap.Add(1)
+			a.rejectsGeneral.Add(1)
 			return 0, queue.ErrArenaFull
 		}
-	}
 
-	// Step 2: reserve byte credits from general pool first, then quiet-tenant
-	// reserved headroom if eligible.
-	fromHeadroom := false
-	if b != nil && b.totalBytes > 0 {
-		curGranted := a.grantedBytes.Load()
-		slack := curGranted - a.usedGeneralBytes
-		if slack < chargeBytes && b.generalPoolBytes > 0 {
-			shortfall := chargeBytes - slack
-			var maxBorrow int64
-			if a.maxBytes > 0 {
-				maxBorrow = max(int64(0), a.generalCapLocked()-curGranted)
-			}
-			if borrowed := b.tryBorrowGeneral(curGranted, shortfall, maxBorrow); borrowed > 0 {
-				curGranted = a.grantedBytes.Add(borrowed)
-				slack = curGranted - a.usedGeneralBytes
-				a.syncBudgetActiveLocked()
+		// Step 1: reserve per-L1 tenant accounting and enforce TenantHardCapBytes.
+		var (
+			l1Counter  *atomic.Int64
+			newL1Bytes int64
+		)
+		if b != nil && b.tracksL1() {
+			var ok bool
+			l1Counter, newL1Bytes, ok = b.tryReserveL1WithCache(l1, a.l1Counters[l1], chargeBytes)
+			if !ok {
+				a.mu.Unlock()
+				a.rejectsTenantCap.Add(1)
+				return 0, queue.ErrArenaFull
 			}
 		}
 
-		if slack >= chargeBytes {
-			a.usedGeneralBytes += chargeBytes
-			b.liveGeneralBytes.Add(chargeBytes)
-			floor := b.EffectiveFloorBytes()
-			fair := b.FairShareBytes()
-			if a.maxBytes > 0 {
-				capLimit := a.generalCapLocked()
-				floor = min(floor, capLimit)
-				fair = min(fair, capLimit)
-			}
-			if curGranted >= floor {
-				a.clearNeedsFloorLocked()
-			}
-			if curGranted >= fair {
-				a.clearNeedsFairLocked()
-			}
-		} else if b.reservedHeadroomBytes > 0 && b.tenantSoftCapBytes > 0 && newL1Bytes <= b.tenantSoftCapBytes && b.tryTakeHeadroom(chargeBytes) {
-			fromHeadroom = true
-			a.usedHeadroomBytes += chargeBytes
-			a.headroomUsedBytes.Add(chargeBytes)
-			b.liveHeadroomBytes.Add(chargeBytes)
-			if a.maxBytes > 0 {
-				capLimit := a.generalCapLocked()
-				if curGranted >= min(b.EffectiveFloorBytes(), capLimit) {
-					a.clearNeedsFloorLocked()
+		// Step 2: reserve byte credits from general pool first, then quiet-tenant
+		// reserved headroom if eligible.
+		if b != nil && b.totalBytes > 0 {
+			curGranted := a.grantedBytes.Load()
+			slack := curGranted - a.usedGeneralBytes
+			if slack < chargeBytes && b.generalPoolBytes > 0 {
+				shortfall := chargeBytes - slack
+				var maxBorrow int64
+				if a.maxBytes > 0 {
+					maxBorrow = max(int64(0), a.generalCapLocked()-curGranted)
 				}
-				if curGranted >= min(b.FairShareBytes(), capLimit) {
-					a.clearNeedsFairLocked()
+				if borrowed := b.tryBorrowGeneral(curGranted, shortfall, maxBorrow); borrowed > 0 {
+					curGranted = a.grantedBytes.Add(borrowed)
+					slack = curGranted - a.usedGeneralBytes
+					a.syncBudgetActiveLocked()
 				}
 			}
-		} else {
-			if b.generalPoolBytes > 0 {
+
+			if slack >= chargeBytes {
+				a.usedGeneralBytes += chargeBytes
+				b.liveGeneralBytes.Add(chargeBytes)
 				floor := b.EffectiveFloorBytes()
 				fair := b.FairShareBytes()
 				if a.maxBytes > 0 {
@@ -394,43 +392,73 @@ func (a *Arena) Alloc(l1 [16]byte, data []byte) (ArenaHandle, error) {
 					floor = min(floor, capLimit)
 					fair = min(fair, capLimit)
 				}
-				if curGranted < floor {
-					a.markNeedsFloorLocked(b)
-					b.signalReclaim()
-				} else if curGranted < fair {
-					a.markNeedsFairLocked(b)
-					b.signalReclaim()
+				if curGranted >= floor {
+					a.clearNeedsFloorLocked()
 				}
+				if curGranted >= fair {
+					a.clearNeedsFairLocked()
+				}
+			} else if b.reservedHeadroomBytes > 0 && b.tenantSoftCapBytes > 0 && newL1Bytes <= b.tenantSoftCapBytes && b.tryTakeHeadroom(chargeBytes) {
+				fromHeadroom = true
+				a.usedHeadroomBytes += chargeBytes
+				a.headroomUsedBytes.Add(chargeBytes)
+				b.liveHeadroomBytes.Add(chargeBytes)
+				if a.maxBytes > 0 {
+					capLimit := a.generalCapLocked()
+					if curGranted >= min(b.EffectiveFloorBytes(), capLimit) {
+						a.clearNeedsFloorLocked()
+					}
+					if curGranted >= min(b.FairShareBytes(), capLimit) {
+						a.clearNeedsFairLocked()
+					}
+				}
+			} else {
+				if b.generalPoolBytes > 0 {
+					floor := b.EffectiveFloorBytes()
+					fair := b.FairShareBytes()
+					if a.maxBytes > 0 {
+						capLimit := a.generalCapLocked()
+						floor = min(floor, capLimit)
+						fair = min(fair, capLimit)
+					}
+					if curGranted < floor {
+						a.markNeedsFloorLocked(b)
+						b.signalReclaim()
+					} else if curGranted < fair {
+						a.markNeedsFairLocked(b)
+						b.signalReclaim()
+					}
+				}
+				if b.tracksL1() {
+					b.releaseL1Counter(l1, l1Counter, chargeBytes)
+				}
+				a.mu.Unlock()
+				a.rejectsGeneral.Add(1)
+				return 0, queue.ErrArenaFull
 			}
-			if b.tracksL1() {
-				b.releaseL1Counter(l1, l1Counter, chargeBytes)
-			}
-			a.mu.Unlock()
-			a.rejectsGeneral.Add(1)
-			return 0, queue.ErrArenaFull
+		} else {
+			a.usedGeneralBytes += chargeBytes
 		}
-	} else {
-		a.usedGeneralBytes += chargeBytes
-	}
 
-	if b != nil && b.tracksL1() {
-		a.l1Bytes[l1] += chargeBytes
-		if l1Counter != nil {
-			a.l1Counters[l1] = l1Counter
+		if b != nil && b.tracksL1() {
+			a.l1Bytes[l1] += chargeBytes
+			if l1Counter != nil {
+				a.l1Counters[l1] = l1Counter
+			}
 		}
 	}
 
 	// Step 3: allocate storage slot and copy payload bytes.
 	var h ArenaHandle
 	if isSlab {
-		h = a.allocSlabLocked(classIdx, l1, data, fromHeadroom)
+		h = a.allocSlabLocked(classIdx, l1, data, fromHeadroom, bypassCap)
 	} else {
-		h = a.allocJumboLocked(l1, data, fromHeadroom)
+		h = a.allocJumboLocked(l1, data, fromHeadroom, bypassCap)
 	}
 	a.liveItems++
 	a.liveBytes += int64(len(data))
 
-	if b != nil {
+	if !bypassCap && b != nil {
 		triggerSpill = b.checkSpillTrigger()
 	}
 	a.mu.Unlock()
@@ -441,7 +469,7 @@ func (a *Arena) Alloc(l1 [16]byte, data []byte) (ArenaHandle, error) {
 	return h, nil
 }
 
-func (a *Arena) allocSlabLocked(classIdx int, l1 [16]byte, data []byte, fromHeadroom bool) ArenaHandle {
+func (a *Arena) allocSlabLocked(classIdx int, l1 [16]byte, data []byte, fromHeadroom, bypassedCap bool) ArenaHandle {
 	spec := slabClasses[classIdx]
 	cs := &a.classes[classIdx]
 
@@ -489,6 +517,7 @@ func (a *Arena) allocSlabLocked(classIdx int, l1 [16]byte, data []byte, fromHead
 		length:       uint32(len(data)),
 		gen:          gen,
 		fromHeadroom: fromHeadroom,
+		bypassedCap:  bypassedCap,
 	}
 
 	if s.liveCount == spec.slotsPerSlab {
@@ -503,7 +532,7 @@ func (a *Arena) allocSlabLocked(classIdx int, l1 [16]byte, data []byte, fromHead
 	return encodeSlabHandle(classIdx, slabIdx, slotIdx, gen)
 }
 
-func (a *Arena) allocJumboLocked(l1 [16]byte, data []byte, fromHeadroom bool) ArenaHandle {
+func (a *Arena) allocJumboLocked(l1 [16]byte, data []byte, fromHeadroom, bypassedCap bool) ArenaHandle {
 	var idx uint32
 	if n := len(a.freeJumbo); n > 0 {
 		idx = a.freeJumbo[n-1]
@@ -519,6 +548,7 @@ func (a *Arena) allocJumboLocked(l1 [16]byte, data []byte, fromHeadroom bool) Ar
 	js.l1 = l1
 	js.gen = nextJumboGen(js.gen)
 	js.fromHeadroom = fromHeadroom
+	js.bypassedCap = bypassedCap
 	js.occupied = true
 	a.allocatedBytes += int64(len(buf))
 	a.allocatedChunks++
@@ -765,6 +795,7 @@ func (a *Arena) freeLocked(h ArenaHandle) bool {
 		chargeBytes  int64
 		payloadLen   int64
 		fromHeadroom bool
+		bypassedCap  bool
 	)
 
 	if (uint64(h) & handleKindJumboBit) != 0 {
@@ -783,10 +814,12 @@ func (a *Arena) freeLocked(h ArenaHandle) bool {
 		payloadLen = int64(len(js.data))
 		chargeBytes = payloadLen
 		fromHeadroom = js.fromHeadroom
+		bypassedCap = js.bypassedCap
 		poisonFreeBytes(js.data)
 		js.data = nil
 		js.l1 = [16]byte{}
 		js.fromHeadroom = false
+		js.bypassedCap = false
 		js.occupied = false
 		js.gen = nextJumboGen(js.gen)
 		a.freeJumbo = append(a.freeJumbo, idx)
@@ -827,6 +860,7 @@ func (a *Arena) freeLocked(h ArenaHandle) bool {
 		payloadLen = int64(meta.length)
 		chargeBytes = spec.slotBytes
 		fromHeadroom = meta.fromHeadroom
+		bypassedCap = meta.bypassedCap
 
 		off := int64(slotIdx) * spec.slotBytes
 		poisonFreeBytes(s.data[off : off+spec.slotBytes])
@@ -862,6 +896,18 @@ func (a *Arena) freeLocked(h ArenaHandle) bool {
 	a.liveItems--
 	a.liveBytes -= payloadLen
 	assertInvariant(a.liveItems >= 0 && a.liveBytes >= 0, "arena live item/byte underflow")
+
+	if bypassedCap {
+		a.usedBypassBytes -= chargeBytes
+		assertInvariant(a.usedBypassBytes >= 0, "arena usedBypassBytes underflow")
+		a.bypassUsedBytes.Add(-chargeBytes)
+		if b := a.budget; b != nil && b.totalBytes > 0 && a.liveItems == 0 {
+			a.clearNeedsFloorLocked()
+			a.clearNeedsFairLocked()
+			a.maybeReturnGeneralCreditsLocked(b)
+		}
+		return true
+	}
 
 	b := a.budget
 	if b != nil {
@@ -1070,6 +1116,8 @@ func (a *Arena) Close() {
 	a.allocatedChunks = 0
 	a.usedGeneralBytes = 0
 	a.usedHeadroomBytes = 0
+	a.usedBypassBytes = 0
+	a.bypassUsedBytes.Store(0)
 	clear(a.l1Bytes)
 	clear(a.l1Counters)
 }
@@ -1159,14 +1207,14 @@ func (a *Arena) generalCapLocked() int64 {
 	if a.maxBytes <= 0 {
 		return 0
 	}
-	return max(int64(0), a.maxBytes-a.usedHeadroomBytes)
+	return max(int64(0), a.maxBytes-a.usedHeadroomBytes-a.usedBypassBytes)
 }
 
 func (a *Arena) generalCapAtomic() int64 {
 	if a.maxBytes <= 0 {
 		return 0
 	}
-	return max(int64(0), a.maxBytes-a.headroomUsedBytes.Load())
+	return max(int64(0), a.maxBytes-a.headroomUsedBytes.Load()-a.bypassUsedBytes.Load())
 }
 
 func (a *Arena) clearNeedsFairIfSatisfiedOrHasSlack(b *ElasticArenaBudget, fair int64) {
@@ -1190,7 +1238,7 @@ func (a *Arena) attachBudget(b *ElasticArenaBudget) bool {
 	if a.budget == b {
 		return true
 	}
-	if a.liveItems > 0 || a.usedGeneralBytes != 0 || a.usedHeadroomBytes != 0 || a.budget != nil {
+	if a.liveItems > 0 || a.usedGeneralBytes != 0 || a.usedHeadroomBytes != 0 || a.usedBypassBytes != 0 || a.budget != nil {
 		// Only empty, unattached arenas with zero live usage may register.
 		return false
 	}
