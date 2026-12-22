@@ -3,6 +3,7 @@ package pebblepool
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -464,7 +465,9 @@ type DB struct {
 	incMu           lockrank.RWMutex[lockrank.PebblePoolInc]
 	nextIncarnation uint64
 	handles         map[incKey]map[*PartitionHandle]struct{}
+	incStates       map[incKey]*partitionIncState
 	incPinCounters  map[incKey]*atomic.Int64
+	createdWriteSeq map[incKey]uint64
 
 	// groupLSNMu guards groupLSNCache map lookups/creation. Each entry owns its
 	// own per-group mu serializing [0x00][groupID] Pebble writes with its atomic
@@ -517,7 +520,9 @@ func openDB(cfg PoolConfig, dir string, index int) (*DB, error) {
 		compactSeq:         make(map[int]uint64),
 		flushSeq:           make(map[int]uint64),
 		handles:            make(map[incKey]map[*PartitionHandle]struct{}),
+		incStates:          make(map[incKey]*partitionIncState),
 		incPinCounters:     make(map[incKey]*atomic.Int64),
+		createdWriteSeq:    make(map[incKey]uint64),
 		groupLSNCache:      make(map[uint32]*groupLSNState),
 	}
 
@@ -581,11 +586,17 @@ func openDB(cfg PoolConfig, dir string, index int) (*DB, error) {
 	return d, nil
 }
 
-// recoverIncarnationFloorAndPending reads [0x04] and scans [0x01] and [0x02] to
-// guarantee the monotonic incarnation allocator starts strictly above every
-// persisted incarnation and initializes pendingReclaims accurately.
+// recoverIncarnationFloorAndPending reads [0x04] and scans [0x01], [0x02], and
+// distinct (partID, inc) prefixes in [0x03] (via O(1) SeekGE jumps per
+// incarnation) to guarantee the monotonic incarnation allocator starts strictly
+// above every persisted incarnation, initializes pendingReclaims accurately,
+// and enqueues any orphaned [0x03] incarnations into [0x02] for safe reclaim.
 func (d *DB) recoverIncarnationFloorAndPending() (uint64, int64, error) {
-	var maxInc uint64
+	var (
+		maxInc     uint64
+		counterInc uint64
+		hasCounter bool
+	)
 	v, closer, err := d.pebble.Get(counterKey)
 	if err == nil {
 		c, derr := decodeCounterVal(v)
@@ -597,11 +608,15 @@ func (d *DB) recoverIncarnationFloorAndPending() (uint64, int64, error) {
 			return 0, 0, cerr
 		}
 		maxInc = c
+		counterInc = c
+		hasCounter = true
 	} else if !errors.Is(err, pebble.ErrNotFound) {
 		return 0, 0, err
 	}
 
-	// Scan [0x01] partition metadata to ensure floor >= all persisted incarnations.
+	// Scan [0x01] partition metadata to ensure floor >= all persisted incarnations
+	// and collect all live (non-deleted) incarnations.
+	activeSet := make(map[incKey]struct{})
 	it, err := d.pebble.NewIter(&pebble.IterOptions{
 		LowerBound: partMetaLower,
 		UpperBound: partMetaUpper,
@@ -610,6 +625,11 @@ func (d *DB) recoverIncarnationFloorAndPending() (uint64, int64, error) {
 		return 0, 0, err
 	}
 	for ok := it.First(); ok; ok = it.Next() {
+		_, pid, kerr := DecodePartMetaKey(it.Key())
+		if kerr != nil {
+			_ = it.Close()
+			return 0, 0, kerr
+		}
 		mv, verr := it.ValueAndErr()
 		if verr != nil {
 			_ = it.Close()
@@ -623,6 +643,9 @@ func (d *DB) recoverIncarnationFloorAndPending() (uint64, int64, error) {
 		if meta.Incarnation > maxInc {
 			maxInc = meta.Incarnation
 		}
+		if meta.State != StateDeleted {
+			activeSet[incKey{partID: pid, inc: meta.Incarnation}] = struct{}{}
+		}
 	}
 	if ierr := it.Error(); ierr != nil {
 		_ = it.Close()
@@ -634,6 +657,7 @@ func (d *DB) recoverIncarnationFloorAndPending() (uint64, int64, error) {
 
 	// Scan [0x02] reclaim_queue to count pending reclaims and protect floor.
 	var pending int64
+	reclaimSet := make(map[incKey]struct{})
 	rit, err := d.pebble.NewIter(&pebble.IterOptions{
 		LowerBound: reclaimLowerBound,
 		UpperBound: reclaimUpperBound,
@@ -642,7 +666,7 @@ func (d *DB) recoverIncarnationFloorAndPending() (uint64, int64, error) {
 		return 0, 0, err
 	}
 	for ok := rit.First(); ok; ok = rit.Next() {
-		_, inc, derr := DecodeReclaimKey(rit.Key())
+		pid, inc, derr := DecodeReclaimKey(rit.Key())
 		if derr != nil {
 			_ = rit.Close()
 			return 0, 0, derr
@@ -650,6 +674,7 @@ func (d *DB) recoverIncarnationFloorAndPending() (uint64, int64, error) {
 		if inc > maxInc {
 			maxInc = inc
 		}
+		reclaimSet[incKey{partID: pid, inc: inc}] = struct{}{}
 		pending++
 	}
 	if ierr := rit.Error(); ierr != nil {
@@ -658,6 +683,96 @@ func (d *DB) recoverIncarnationFloorAndPending() (uint64, int64, error) {
 	}
 	if err := rit.Close(); err != nil {
 		return 0, 0, err
+	}
+
+	// Defense-in-depth: jump across distinct (partID, inc) prefixes in [0x03]
+	// using O(1) SeekGE per incarnation so any orphaned L6 SST data from a
+	// legacy DB or crash raises nextIncarnation above inc and is scheduled in
+	// [0x02] for physical reclamation.
+	dataLower := []byte{nsData}
+	dataUpper := []byte{nsData + 1}
+	dit, err := d.pebble.NewIter(&pebble.IterOptions{
+		LowerBound: dataLower,
+		UpperBound: dataUpper,
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	var orphans []incKey
+	var nextSeek [DataPrefixLen]byte
+	for ok := dit.First(); ok; {
+		k := dit.Key()
+		if len(k) < DataPrefixLen || k[0] != nsData {
+			_ = dit.Close()
+			return 0, 0, fmt.Errorf("%w: invalid data key length %d", ErrInvalidKey, len(k))
+		}
+		pid := partition.PartitionID(binary.BigEndian.Uint64(k[1:9]))
+		inc := binary.BigEndian.Uint64(k[9:17])
+		if inc > maxInc {
+			maxInc = inc
+		}
+		if pid.Valid() && ValidIncarnation(inc) {
+			ik := incKey{partID: pid, inc: inc}
+			if _, active := activeSet[ik]; !active {
+				if _, queued := reclaimSet[ik]; !queued {
+					reclaimSet[ik] = struct{}{}
+					orphans = append(orphans, ik)
+				}
+			}
+		}
+		nextSeek[0] = nsData
+		if inc < math.MaxUint64 {
+			binary.BigEndian.PutUint64(nextSeek[1:9], uint64(pid))
+			binary.BigEndian.PutUint64(nextSeek[9:17], inc+1)
+			ok = dit.SeekGE(nextSeek[:])
+		} else if uint64(pid) < math.MaxUint64 {
+			binary.BigEndian.PutUint64(nextSeek[1:9], uint64(pid)+1)
+			binary.BigEndian.PutUint64(nextSeek[9:17], 0)
+			ok = dit.SeekGE(nextSeek[:])
+		} else {
+			break
+		}
+	}
+	if ierr := dit.Error(); ierr != nil {
+		_ = dit.Close()
+		return 0, 0, ierr
+	}
+	if err := dit.Close(); err != nil {
+		return 0, 0, err
+	}
+
+	if len(orphans) > 0 || (maxInc > 0 && (!hasCounter || maxInc > counterInc)) {
+		b := d.pebble.NewBatch()
+		var cBuf [counterValLen]byte
+		if maxInc > 0 {
+			if err := b.Set(counterKey, encodeCounterVal(&cBuf, maxInc), nil); err != nil {
+				_ = b.Close()
+				return 0, 0, err
+			}
+		}
+		var rkBuf [ReclaimKeyLen]byte
+		var rvBuf [reclaimValLen]byte
+		nowNS := d.clock.Now().UnixNano()
+		for _, ik := range orphans {
+			rk, rerr := EncodeReclaimKey(&rkBuf, ik.partID, ik.inc)
+			if rerr != nil {
+				_ = b.Close()
+				return 0, 0, rerr
+			}
+			if err := b.Set(rk, encodeReclaimVal(&rvBuf, ReclaimReasonRetired, nowNS), nil); err != nil {
+				_ = b.Close()
+				return 0, 0, err
+			}
+		}
+		applyErr := d.pebble.Apply(b, pebble.NoSync)
+		_ = b.Close()
+		if applyErr != nil {
+			return 0, 0, applyErr
+		}
+		if err := d.pebble.Flush(); err != nil {
+			return 0, 0, err
+		}
+		pending += int64(len(orphans))
 	}
 
 	return maxInc, pending, nil
@@ -679,29 +794,76 @@ func (d *DB) NextIncarnation() uint64 {
 	return d.nextIncarnation
 }
 
-// registerHandleLocked registers h in d.handles under d.incMu.Lock() and binds
-// h.incPin to the shared per-incarnation atomic pin counter.
-func (d *DB) registerHandleLocked(h *PartitionHandle) {
-	k := incKey{partID: h.partID, inc: h.incarnation}
-	h.incPin = d.getOrCreateIncPinLocked(h.partID, h.incarnation)
+// pruneCreatedWriteSeqLocked deletes createdWriteSeq entries that have already
+// been flushed to disk so the map stays bounded. Caller holds d.incMu.Lock().
+func (d *DB) pruneCreatedWriteSeqLocked() {
+	if len(d.createdWriteSeq) == 0 {
+		return
+	}
+	flushed := d.flushedSeq.Load()
+	for k, seq := range d.createdWriteSeq {
+		if seq <= flushed {
+			delete(d.createdWriteSeq, k)
+		}
+	}
+}
+
+// openHandleLocked creates a PartitionHandle backed by the canonical shared
+// *partitionIncState for (partID, meta.Incarnation) and registers it in
+// d.handles. Caller MUST hold d.incMu.Lock().
+func (d *DB) openHandleLocked(groupID uint32, partID partition.PartitionID, meta PartitionMeta, createdWriteSeq uint64) (*PartitionHandle, error) {
+	d.pruneCreatedWriteSeqLocked()
+	k := incKey{partID: partID, inc: meta.Incarnation}
+	if createdWriteSeq > 0 {
+		d.createdWriteSeq[k] = createdWriteSeq
+	} else if seq := d.createdWriteSeq[k]; seq > 0 {
+		createdWriteSeq = seq
+	}
+
+	st := d.incStates[k]
+	if st == nil {
+		var err error
+		st, err = newPartitionIncState(partID, meta, d.getOrCreateIncPinLocked(partID, meta.Incarnation), createdWriteSeq)
+		if err != nil {
+			return nil, err
+		}
+		d.incStates[k] = st
+	} else if createdWriteSeq > st.createdWriteSeq {
+		st.stateMu.Lock()
+		if createdWriteSeq > st.createdWriteSeq {
+			st.createdWriteSeq = createdWriteSeq
+		}
+		st.stateMu.Unlock()
+	}
+
+	h := &PartitionHandle{
+		db:      d,
+		groupID: groupID,
+		partID:  partID,
+		batch:   d.pebble.NewBatch(),
+		shared:  st,
+	}
 	set := d.handles[k]
 	if set == nil {
 		set = make(map[*PartitionHandle]struct{}, 1)
 		d.handles[k] = set
 	}
 	set[h] = struct{}{}
+	return h, nil
 }
 
-// unregisterHandleLocked removes h from d.handles under d.incMu.Lock(). If the
-// handle's incarnation was already hidden and no handles or active pins remain,
-// its incPinCounters entry is also reclaimed to prevent map leaks when
-// RunReclaimOnce finishes before Handle.Close().
+// unregisterHandleLocked removes h from d.handles under d.incMu.Lock(). When no
+// handles remain for the incarnation, its incStates entry is dropped; if the
+// incarnation was already hidden and no active pins remain, its incPinCounters
+// entry is also reclaimed to prevent map leaks when RunReclaimOnce finishes
+// before Handle.Close().
 func (d *DB) unregisterHandleLocked(h *PartitionHandle, wasHidden bool) {
-	k := incKey{partID: h.partID, inc: h.incarnation}
+	k := incKey{partID: h.partID, inc: h.shared.incarnation}
 	if set := d.handles[k]; set != nil {
 		delete(set, h)
 		if len(set) == 0 {
 			delete(d.handles, k)
+			delete(d.incStates, k)
 		}
 	}
 	if wasHidden && len(d.handles[k]) == 0 {
@@ -709,37 +871,39 @@ func (d *DB) unregisterHandleLocked(h *PartitionHandle, wasHidden bool) {
 			delete(d.incPinCounters, k)
 		}
 	}
+	d.pruneCreatedWriteSeqLocked()
 }
 
-// hideRegisteredHandlesLocked marks every registered handle for (partID, inc)
-// as hidden under each handle's stateMu and returns the handles whose hidden
-// bit transitioned from false -> true so callers can roll back on apply error.
+// hideIncStateLocked marks the shared incarnation state for (partID, inc) as
+// hidden under its stateMu and returns it if its hidden bit transitioned from
+// false -> true so callers can roll back on apply error.
 // Must be called with d.incMu.Lock() held.
-func (d *DB) hideRegisteredHandlesLocked(partID partition.PartitionID, inc uint64) []*PartitionHandle {
-	set := d.handles[incKey{partID: partID, inc: inc}]
-	if len(set) == 0 {
+func (d *DB) hideIncStateLocked(partID partition.PartitionID, inc uint64) *partitionIncState {
+	st := d.incStates[incKey{partID: partID, inc: inc}]
+	if st == nil {
 		return nil
 	}
-	transitioned := make([]*PartitionHandle, 0, len(set))
-	for h := range set {
-		h.stateMu.Lock()
-		if !h.hidden {
-			h.hidden = true
-			transitioned = append(transitioned, h)
-		}
-		h.stateMu.Unlock()
+	st.stateMu.Lock()
+	transitioned := !st.hidden
+	if transitioned {
+		st.hidden = true
 	}
-	return transitioned
+	st.stateMu.Unlock()
+	if !transitioned {
+		return nil
+	}
+	return st
 }
 
-// restoreHiddenHandlesLocked clears the hidden bit on handles returned by
-// hideRegisteredHandlesLocked when an apply fails. Caller holds d.incMu.Lock().
-func restoreHiddenHandlesLocked(handles []*PartitionHandle) {
-	for _, h := range handles {
-		h.stateMu.Lock()
-		h.hidden = false
-		h.stateMu.Unlock()
+// restoreHiddenIncStateLocked clears the hidden bit on a partitionIncState
+// returned by hideIncStateLocked when an apply fails. Caller holds d.incMu.Lock().
+func restoreHiddenIncStateLocked(st *partitionIncState) {
+	if st == nil {
+		return
 	}
+	st.stateMu.Lock()
+	st.hidden = false
+	st.stateMu.Unlock()
 }
 
 // acquireOp registers an in-flight DB operation against Close using a lock-free
@@ -790,12 +954,14 @@ func (d *DB) cleanupReclaimedPins(keys []incKey) {
 	}
 	d.incMu.Lock()
 	for _, k := range keys {
+		delete(d.createdWriteSeq, k)
 		if len(d.handles[k]) == 0 {
 			if c := d.incPinCounters[k]; c != nil && c.Load() == 0 {
 				delete(d.incPinCounters, k)
 			}
 		}
 	}
+	d.pruneCreatedWriteSeqLocked()
 	d.incMu.Unlock()
 }
 
@@ -1288,7 +1454,7 @@ func (d *DB) onFlushEnd(info pebble.FlushInfo) {
 		d.bgErrSeq++
 		d.lastFlushErr.Store(&bgError{err: info.Err, seq: d.bgErrSeq})
 		d.appendCategorizedErrLocked(info.Err)
-	} else if ok {
+	} else if ok && info.Err == nil {
 		if cur := d.lastFlushErr.Load(); cur != nil && cur.seq <= startSeq {
 			d.lastFlushErr.Store(nil)
 		}
@@ -1342,6 +1508,19 @@ func (d *DB) BackgroundError() error {
 	if p := d.lastCompactionErr.Load(); p != nil {
 		return p.err
 	}
+	if p := d.lastFlushErr.Load(); p != nil {
+		return p.err
+	}
+	if p := d.lastOtherBgErr.Load(); p != nil {
+		return p.err
+	}
+	return nil
+}
+
+// flushHealthErr returns any active flush or generic background error without
+// treating a stale historical compaction error as a flush failure when L0 is
+// not stalled.
+func (d *DB) flushHealthErr() error {
 	if p := d.lastFlushErr.Load(); p != nil {
 		return p.err
 	}

@@ -61,6 +61,12 @@ func (s *SliceEntryIterator) Err() error { return nil }
 
 // ImportStats summarizes the work performed by ImportPartition.
 type ImportStats struct {
+	// Committed reports that activation committed the new incarnation into the
+	// live DB (and hid any replaced incarnation handles). If the trailing
+	// FlushContext fails, Committed is true alongside the returned error so
+	// callers know live state already switched and must not retry with
+	// ExpectedOldIncarnation.
+	Committed                bool
 	Incarnation              uint64
 	Keys                     uint64
 	Bytes                    uint64
@@ -510,18 +516,20 @@ func (imp *PartitionImporter) Finish(
 		if !retiredOld {
 			imp.db.pendingReclaims.Add(-1)
 		}
-		// Activation is already committed in memory (and any replaced oldInc
-		// handles are hidden); flush without honoring caller ctx cancellation
-		// (still bounded by db.closed).
-		if err := imp.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
-			return ImportStats{}, err
-		}
-		return ImportStats{
+		st := ImportStats{
+			Committed:         true,
 			Incarnation:       imp.dstInc,
 			Keys:              imp.entryCount,
 			Bytes:             uint64(imp.totalBytes),
 			UsedBatchFastPath: true,
-		}, nil
+		}
+		// Activation is already committed in memory (and any replaced oldInc
+		// handles are hidden); flush without honoring caller ctx cancellation
+		// (still bounded by db.closed).
+		if err := imp.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
+			return st, err
+		}
+		return st, nil
 	}
 
 	// SST ingest path: finish & sync final SST file, then ingest into Pebble.
@@ -558,11 +566,8 @@ func (imp *PartitionImporter) Finish(
 	if !retiredOld {
 		imp.db.pendingReclaims.Add(-1)
 	}
-	if err := imp.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
-		return ImportStats{}, err
-	}
-
-	return ImportStats{
+	st := ImportStats{
+		Committed:                true,
 		Incarnation:              imp.dstInc,
 		Keys:                     imp.entryCount,
 		Bytes:                    uint64(imp.totalBytes),
@@ -571,7 +576,12 @@ func (imp *PartitionImporter) Finish(
 		IngestBytes:              ingestStats.Bytes,
 		MemtableOverlappingFiles: ingestStats.MemtableOverlappingFiles,
 		ApproxIngestedIntoL0:     ingestStats.ApproxIngestedIntoL0Bytes,
-	}, nil
+	}
+	if err := imp.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
+		return st, err
+	}
+
+	return st, nil
 }
 
 // Abort cancels an in-progress import, closing any open SST writer, deleting
@@ -803,20 +813,22 @@ func (d *DB) commitActivationBatch(
 		return false, err
 	}
 
-	var transitioned []*PartitionHandle
+	var transitioned *partitionIncState
 	if retiredOld {
-		transitioned = d.hideRegisteredHandlesLocked(partID, oldInc)
+		transitioned = d.hideIncStateLocked(partID, oldInc)
 	}
 	applied := false
 	defer func() {
 		if !applied {
-			restoreHiddenHandlesLocked(transitioned)
+			restoreHiddenIncStateLocked(transitioned)
 		}
 	}()
 
-	if _, err := d.applyBatch(b); err != nil {
+	actSeq, err := d.applyBatch(b)
+	if err != nil {
 		return false, err
 	}
+	d.createdWriteSeq[incKey{partID: partID, inc: dstInc}] = actSeq
 	applied = true
 	return retiredOld, nil
 }

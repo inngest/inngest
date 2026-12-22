@@ -139,28 +139,29 @@ func (h *PartitionHandle) IngestSortedSST(
 	// Step 0: Check handle liveness and pin (partID, inc) + DB op atomically so
 	// Close and RunReclaimOnce cannot tear down the DB or incarnation while we
 	// build and ingest external SST files.
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	if h.closed {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return IngestStats{}, ErrPartitionClosed
 	}
-	if h.hidden || h.meta.State == StateDeleted {
-		h.stateMu.RUnlock()
+	if h.shared.hidden || h.shared.meta.State == StateDeleted {
+		h.shared.stateMu.RUnlock()
 		return IngestStats{}, ErrPartitionDeleted
 	}
-	if h.meta.State == StateFrozen {
-		h.stateMu.RUnlock()
+	if h.shared.meta.State == StateFrozen {
+		h.shared.stateMu.RUnlock()
 		return IngestStats{}, ErrPartitionFrozen
 	}
 	if err := h.db.acquireOp(); err != nil {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return IngestStats{}, err
 	}
-	pin := h.incPin
+	pin := h.shared.incPin
 	pin.Add(1)
-	capturedInc := h.incarnation
-	prefix := h.prefix
-	h.stateMu.RUnlock()
+	capturedInc := h.shared.incarnation
+	prefix := h.shared.prefix
+	createdWriteSeq := h.shared.createdWriteSeq
+	h.shared.stateMu.RUnlock()
 
 	defer func() {
 		pin.Add(-1)
@@ -288,9 +289,20 @@ func (h *PartitionHandle) IngestSortedSST(
 		built = append(built, curSST)
 	}
 
-	// Capture baseline health and flush counters before acquiring applyMu and ingesting.
+	// Capture baseline health and flush counters before any pre-ingest flush,
+	// applyMu acquisition, and Pebble ingestion.
 	beforeHealth := h.db.HealthStats()
 	beforeFlushes := h.db.pebble.Metrics().Flush.Count
+
+	// Step 1.5 (P0-1 crash safety): Ensure the batch that created this partition
+	// ([0x04] = inc + [0x01][groupID][partID]) is 100% durable on disk BEFORE
+	// any non-overlapping [0x03][partID][inc] SST links into L6 MANIFEST.
+	// Performed off applyMu/incMu/stateMu to preserve the strict lock DAG.
+	if createdWriteSeq > 0 && h.db.flushedSeq.Load() < createdWriteSeq {
+		if err := h.db.FlushContext(ctx); err != nil {
+			return IngestStats{}, err
+		}
+	}
 
 	// Step 2 & 3: Under applyMu -> incMu.RLock -> stateMu.RLock (matching DB lock DAG),
 	// re-verify partition liveness/state/incarnation, filter any post-build exclusions
@@ -307,32 +319,60 @@ func (h *PartitionHandle) IngestSortedSST(
 		committed          bool
 	)
 
+	buildStats := func() IngestStats {
+		afterHealth := h.db.HealthStats()
+		afterCompaction := h.db.CompactionStats()
+		afterFlushes := h.db.pebble.Metrics().Flush.Count
+
+		var flushesDelta uint64
+		if afterFlushes > beforeFlushes {
+			flushesDelta = uint64(afterFlushes - beforeFlushes)
+		}
+		var stallsDelta uint64
+		if afterHealth.WriteStallCount > beforeHealth.WriteStallCount {
+			stallsDelta = afterHealth.WriteStallCount - beforeHealth.WriteStallCount
+		}
+		return IngestStats{
+			Committed:                 committed,
+			SSTCount:                  len(finalPaths),
+			KeyCount:                  keptKeys,
+			BytesWritten:              ingestBytes,
+			FilteredDeletes:           filteredDeletes,
+			MemtableOverlaps:          memOverlaps,
+			MemtableFlushes:           flushesDelta,
+			ApproxIngestedIntoL0Bytes: approxL0Bytes,
+			L0Sublevels:               afterCompaction.L0Sublevels,
+			CompactionDebtBytes:       afterCompaction.EstimatedDebtBytes,
+			WriteStallsDelta:          stallsDelta,
+		}
+	}
+
 	if err := func() error {
-		h.applyMu.Lock()
-		defer h.applyMu.Unlock()
+		h.shared.applyMu.Lock()
+		defer h.shared.applyMu.Unlock()
 
 		h.db.incMu.RLock()
 		defer h.db.incMu.RUnlock()
 
-		h.stateMu.RLock()
+		h.shared.stateMu.RLock()
 		if h.closed {
-			h.stateMu.RUnlock()
+			h.shared.stateMu.RUnlock()
 			return ErrPartitionClosed
 		}
-		if h.hidden || h.meta.State == StateDeleted {
-			h.stateMu.RUnlock()
+		if h.shared.hidden || h.shared.meta.State == StateDeleted {
+			h.shared.stateMu.RUnlock()
 			return ErrPartitionDeleted
 		}
-		if h.meta.State == StateFrozen {
-			h.stateMu.RUnlock()
+		if h.shared.meta.State == StateFrozen {
+			h.shared.stateMu.RUnlock()
 			return ErrPartitionFrozen
 		}
-		if h.incarnation != capturedInc {
-			gotInc := h.incarnation
-			h.stateMu.RUnlock()
+		if h.shared.incarnation != capturedInc {
+			gotInc := h.shared.incarnation
+			h.shared.stateMu.RUnlock()
 			return fmt.Errorf("%w: captured inc=%d current inc=%d", ErrIncarnationMismatch, capturedInc, gotInc)
 		}
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 
 		if err := ctx.Err(); err != nil {
 			return err
@@ -388,6 +428,23 @@ func (h *PartitionHandle) IngestSortedSST(
 			}
 		}
 
+		// Pre-stage any ApplyPostBuildDeletesToDB point-delete batch before
+		// mutating Pebble so encoding errors cannot occur after IngestWithStats.
+		var hasDeleteBatch bool
+		if opts.ApplyPostBuildDeletesToDB && len(sortedDBDeletes) > 0 {
+			b := h.batch
+			b.Reset()
+			defer b.Reset()
+			var pkBuf []byte
+			for _, lk := range sortedDBDeletes {
+				pkBuf = EncodeDataKey(pkBuf[:0], prefix, lk)
+				if err := b.Delete(pkBuf, nil); err != nil {
+					return err
+				}
+			}
+			hasDeleteBatch = b.Count() > 0
+		}
+
 		// Check ctx.Err() before mutating Pebble so canceled calls leave DB state untouched.
 		if err := ctx.Err(); err != nil {
 			return err
@@ -410,31 +467,25 @@ func (h *PartitionHandle) IngestSortedSST(
 			ingestBytes = opStats.Bytes
 			memOverlaps = opStats.MemtableOverlappingFiles
 			approxL0Bytes = opStats.ApproxIngestedIntoL0Bytes
+			committed = true
 		}
-		committed = true
 
-		if opts.ApplyPostBuildDeletesToDB && len(sortedDBDeletes) > 0 {
-			b := h.batch
-			b.Reset()
-			defer b.Reset()
-			var pkBuf []byte
-			for _, lk := range sortedDBDeletes {
-				pkBuf = EncodeDataKey(pkBuf[:0], prefix, lk)
-				if err := b.Delete(pkBuf, nil); err != nil {
-					return err
-				}
+		if hasDeleteBatch {
+			if _, err := h.db.applyBatch(h.batch); err != nil {
+				return err
 			}
-			if b.Count() > 0 {
-				if _, err := h.db.applyBatch(b); err != nil {
-					return err
-				}
-				appliedDeleteBatch = true
-			}
+			appliedDeleteBatch = true
+			committed = true
+		} else if len(finalPaths) == 0 {
+			committed = true
 		}
 
 		return nil
 	}(); err != nil {
-		return IngestStats{Committed: committed}, err
+		if committed {
+			return buildStats(), err
+		}
+		return IngestStats{}, err
 	}
 
 	// Step 4: If Pebble queued the ingestion as a flushable due to memtable
@@ -443,36 +494,11 @@ func (h *PartitionHandle) IngestSortedSST(
 	// before returning. Performed outside applyMu and incMu.
 	if memOverlaps > 0 || appliedDeleteBatch {
 		if err := h.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
-			return IngestStats{Committed: committed}, err
+			return buildStats(), err
 		}
 	}
 
-	afterHealth := h.db.HealthStats()
-	afterCompaction := h.db.CompactionStats()
-	afterFlushes := h.db.pebble.Metrics().Flush.Count
-
-	var flushesDelta uint64
-	if afterFlushes > beforeFlushes {
-		flushesDelta = uint64(afterFlushes - beforeFlushes)
-	}
-	var stallsDelta uint64
-	if afterHealth.WriteStallCount > beforeHealth.WriteStallCount {
-		stallsDelta = afterHealth.WriteStallCount - beforeHealth.WriteStallCount
-	}
-
-	return IngestStats{
-		Committed:                 committed,
-		SSTCount:                  len(finalPaths),
-		KeyCount:                  keptKeys,
-		BytesWritten:              ingestBytes,
-		FilteredDeletes:           filteredDeletes,
-		MemtableOverlaps:          memOverlaps,
-		MemtableFlushes:           flushesDelta,
-		ApproxIngestedIntoL0Bytes: approxL0Bytes,
-		L0Sublevels:               afterCompaction.L0Sublevels,
-		CompactionDebtBytes:       afterCompaction.EstimatedDebtBytes,
-		WriteStallsDelta:          stallsDelta,
-	}, nil
+	return buildStats(), nil
 }
 
 // filterSSTFile streams physical key/value entries from srcPath into a new SST

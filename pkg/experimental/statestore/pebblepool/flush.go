@@ -16,14 +16,19 @@ func (d *DB) closedErr() error {
 }
 
 func (d *DB) wouldWriteStall() (stalled bool, reasonErr error) {
+	m := d.pebble.Metrics()
+	// Never rotate extra memtables onto a broken disk while a failing
+	// immutable memtable is still queued (MemTable.Count > 1); Pebble retries
+	// it internally. Allow a fresh flush when MemTable.Count <= 1 (e.g., if
+	// the retrying flush ended with ignored "pebble: empty table" after disk
+	// recovery without clearing lastFlushErr).
+	if p := d.lastFlushErr.Load(); p != nil && m.MemTable.Count > 1 {
+		return true, p.err
+	}
 	if d.writeStallActive.Load() > 0 {
 		return true, d.BackgroundError()
 	}
-	m := d.pebble.Metrics()
 	if m.MemTable.Size >= d.memStopWritesBytes {
-		if p := d.lastFlushErr.Load(); p != nil {
-			return true, p.err
-		}
 		if p := d.lastOtherBgErr.Load(); p != nil {
 			return true, p.err
 		}
@@ -124,9 +129,10 @@ func (d *DB) FlushContext(ctx context.Context) error {
 		if wantSeq <= curFlushed {
 			// No write completed after the last flush. Never rotate an idle
 			// memtable because rotating on a broken disk can trigger an
-			// uncancellable Pebble write stall.
+			// uncancellable Pebble write stall. Only surface flush/generic
+			// background errors (not a stale historical compaction error).
 			d.flushMu.Unlock()
-			if bgErr := d.BackgroundError(); bgErr != nil {
+			if bgErr := d.flushHealthErr(); bgErr != nil {
 				return fmt.Errorf("statestore/pebblepool: flush: %w", bgErr)
 			}
 			return nil
@@ -219,7 +225,7 @@ func (d *DB) runFlush(af *inFlightFlush, minTargetSeq uint64) {
 		curFlushed := d.flushedSeq.Load()
 		if minTargetSeq <= curFlushed {
 			flushedSeq = curFlushed
-			if bgErr := d.BackgroundError(); bgErr != nil {
+			if bgErr := d.flushHealthErr(); bgErr != nil {
 				flushErr = fmt.Errorf("statestore/pebblepool: flush: %w", bgErr)
 			}
 			return

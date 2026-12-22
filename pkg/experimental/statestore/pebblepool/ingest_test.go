@@ -793,6 +793,9 @@ func TestIngestSortedSSTZeroResurrectionAndStallStats(t *testing.T) {
 		h2, err := db.CreatePartition(ctx, 1, 22, 1)
 		require.NoError(t, err)
 		defer func() { _ = h2.Close() }()
+		// Flush partition creation so the subsequent Apply stays in the active
+		// memtable and exercises Pebble's memtable-overlap ingest path.
+		require.NoError(t, db.FlushContext(ctx))
 
 		// Put live keys in memtable without flushing.
 		require.NoError(t, h2.Apply(func(w *PartitionWriter) error {

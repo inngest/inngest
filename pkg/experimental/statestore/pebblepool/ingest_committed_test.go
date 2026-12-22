@@ -49,6 +49,9 @@ func TestIngestReportsCommitted(t *testing.T) {
 		h, err := pool.DBForGroup(1).CreatePartition(context.Background(), 1, 10, 1)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = h.Close() })
+		// Flush partition creation so the subsequent Apply creates a genuine
+		// memtable overlap rather than triggering P0-1's pre-ingest creation flush.
+		require.NoError(t, pool.DBForGroup(1).Flush())
 		// the overlap with the memtable makes the ingest flush after the commit.
 		require.NoError(t, h.Apply(func(w *PartitionWriter) error {
 			return w.Set([]byte(key), []byte("old"))

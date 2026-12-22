@@ -123,10 +123,16 @@ type MemDB struct {
 	tinyIngestMaxBytes int64
 	clock              sys.Clock
 
-	// incMu guards handles, nextIncarnation allocation, create/open/hide/replace
-	// transitions (write lock), and serializes against concurrent Apply (read lock).
-	incMu   lockrank.RWMutex[lockrank.PebblePoolInc]
-	handles map[incKey]map[*MemPartitionHandle]struct{}
+	// incMu guards handles, incStates, createdWriteSeq, nextIncarnation
+	// allocation, create/open/hide/replace transitions (write lock), and
+	// serializes against concurrent Apply (read lock).
+	incMu           lockrank.RWMutex[lockrank.PebblePoolInc]
+	handles         map[incKey]map[*MemPartitionHandle]struct{}
+	incStates       map[incKey]*memPartitionIncState
+	createdWriteSeq map[incKey]uint64
+
+	writeSeq   atomic.Uint64
+	flushedSeq atomic.Uint64
 
 	mu              lockrank.RWMutex[lockrank.PebblePoolMem]
 	closed          bool
@@ -143,6 +149,7 @@ type MemDB struct {
 	lastPhysicalReclaimNS atomic.Int64
 
 	onAfterIngestBeforeActivate func() error
+	onBeforeFlush               func() error
 }
 
 func newMemDB(class WorkloadClass, index int, tinyIngestMaxBytes int64, clock sys.Clock) *MemDB {
@@ -152,6 +159,8 @@ func newMemDB(class WorkloadClass, index int, tinyIngestMaxBytes int64, clock sy
 		tinyIngestMaxBytes: tinyIngestMaxBytes,
 		clock:              clock,
 		handles:            make(map[incKey]map[*MemPartitionHandle]struct{}),
+		incStates:          make(map[incKey]*memPartitionIncState),
+		createdWriteSeq:    make(map[incKey]uint64),
 		live:               make(map[string][]byte),
 		durable:            make(map[string][]byte),
 		incPins:            make(map[incKey]int64),
@@ -169,49 +178,94 @@ func cloneKVMap(src map[string][]byte) map[string][]byte {
 	return dst
 }
 
-func (d *MemDB) registerHandleLocked(h *MemPartitionHandle) {
-	k := incKey{partID: h.partID, inc: h.incarnation}
+func (d *MemDB) pruneCreatedWriteSeqLocked() {
+	if len(d.createdWriteSeq) == 0 {
+		return
+	}
+	flushed := d.flushedSeq.Load()
+	for k, seq := range d.createdWriteSeq {
+		if seq <= flushed {
+			delete(d.createdWriteSeq, k)
+		}
+	}
+}
+
+func (d *MemDB) openHandleLocked(groupID uint32, partID partition.PartitionID, meta PartitionMeta, createdWriteSeq uint64) (*MemPartitionHandle, error) {
+	d.pruneCreatedWriteSeqLocked()
+	k := incKey{partID: partID, inc: meta.Incarnation}
+	if createdWriteSeq > 0 {
+		d.createdWriteSeq[k] = createdWriteSeq
+	} else if seq := d.createdWriteSeq[k]; seq > 0 {
+		createdWriteSeq = seq
+	}
+
+	st := d.incStates[k]
+	if st == nil {
+		var err error
+		st, err = newMemPartitionIncState(partID, meta, createdWriteSeq)
+		if err != nil {
+			return nil, err
+		}
+		d.incStates[k] = st
+	} else if createdWriteSeq > st.createdWriteSeq {
+		st.stateMu.Lock()
+		if createdWriteSeq > st.createdWriteSeq {
+			st.createdWriteSeq = createdWriteSeq
+		}
+		st.stateMu.Unlock()
+	}
+
+	h := &MemPartitionHandle{
+		db:      d,
+		groupID: groupID,
+		partID:  partID,
+		shared:  st,
+	}
 	set := d.handles[k]
 	if set == nil {
 		set = make(map[*MemPartitionHandle]struct{}, 1)
 		d.handles[k] = set
 	}
 	set[h] = struct{}{}
+	return h, nil
 }
 
 func (d *MemDB) unregisterHandleLocked(h *MemPartitionHandle) {
-	k := incKey{partID: h.partID, inc: h.incarnation}
+	k := incKey{partID: h.partID, inc: h.shared.incarnation}
 	if set := d.handles[k]; set != nil {
 		delete(set, h)
 		if len(set) == 0 {
 			delete(d.handles, k)
+			delete(d.incStates, k)
 		}
 	}
+	d.pruneCreatedWriteSeqLocked()
 }
 
-func (d *MemDB) hideRegisteredHandlesLocked(partID partition.PartitionID, inc uint64) []*MemPartitionHandle {
-	set := d.handles[incKey{partID: partID, inc: inc}]
-	if len(set) == 0 {
+func (d *MemDB) hideIncStateLocked(partID partition.PartitionID, inc uint64) *memPartitionIncState {
+	st := d.incStates[incKey{partID: partID, inc: inc}]
+	if st == nil {
 		return nil
 	}
-	transitioned := make([]*MemPartitionHandle, 0, len(set))
-	for h := range set {
-		h.stateMu.Lock()
-		if !h.hidden {
-			h.hidden = true
-			transitioned = append(transitioned, h)
-		}
-		h.stateMu.Unlock()
+	st.stateMu.Lock()
+	transitioned := !st.hidden
+	if transitioned {
+		st.hidden = true
 	}
-	return transitioned
+	st.stateMu.Unlock()
+	if !transitioned {
+		return nil
+	}
+	return st
 }
 
-func restoreMemHiddenHandlesLocked(handles []*MemPartitionHandle) {
-	for _, h := range handles {
-		h.stateMu.Lock()
-		h.hidden = false
-		h.stateMu.Unlock()
+func restoreMemHiddenIncStateLocked(st *memPartitionIncState) {
+	if st == nil {
+		return
 	}
+	st.stateMu.Lock()
+	st.hidden = false
+	st.stateMu.Unlock()
 }
 
 func (d *MemDB) Class() WorkloadClass { return d.class }
@@ -255,30 +309,37 @@ func (d *MemDB) FlushContext(ctx context.Context) error {
 			return err
 		}
 	}
+	if hook := d.onBeforeFlush; hook != nil {
+		if err := hook(); err != nil {
+			return err
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
 		return ErrClosed
 	}
 	d.durable = cloneKVMap(d.live)
+	advanceAtomicMax(&d.flushedSeq, d.writeSeq.Load())
 	return nil
 }
 
 // Crash simulates an abrupt power loss: discards all unflushed live writes,
 // restores live state from durable, clears volatile pins, invalidates pre-crash
-// handles, and recovers nextIncarnation and pendingReclaims from durable state.
+// handles, and recovers nextIncarnation and pendingReclaims from durable state
+// (including defense-in-depth orphan detection across [0x03] data prefixes).
 func (d *MemDB) Crash() error {
 	d.incMu.Lock()
 	defer d.incMu.Unlock()
 
-	for _, set := range d.handles {
-		for h := range set {
-			h.stateMu.Lock()
-			h.hidden = true
-			h.stateMu.Unlock()
-		}
+	for _, st := range d.incStates {
+		st.stateMu.Lock()
+		st.hidden = true
+		st.stateMu.Unlock()
 	}
 	d.handles = make(map[incKey]map[*MemPartitionHandle]struct{})
+	d.incStates = make(map[incKey]*memPartitionIncState)
+	d.createdWriteSeq = make(map[incKey]uint64)
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -288,16 +349,26 @@ func (d *MemDB) Crash() error {
 	d.live = cloneKVMap(d.durable)
 	d.incPins = make(map[incKey]int64)
 	d.groupLSNCache = make(map[uint32]*atomic.Uint64)
+	advanceAtomicMax(&d.flushedSeq, d.writeSeq.Load())
 
-	var maxInc uint64
+	var (
+		maxInc     uint64
+		counterInc uint64
+		hasCounter bool
+	)
 	if raw, ok := d.live[string(counterKey)]; ok {
 		c, err := decodeCounterVal(raw)
 		if err != nil {
 			return err
 		}
 		maxInc = c
+		counterInc = c
+		hasCounter = true
 	}
 	var pending int64
+	activeSet := make(map[incKey]struct{})
+	reclaimSet := make(map[incKey]struct{})
+	dataIncs := make(map[incKey]struct{})
 	for k, v := range d.live {
 		kb := []byte(k)
 		if len(kb) == 0 {
@@ -305,6 +376,10 @@ func (d *MemDB) Crash() error {
 		}
 		switch kb[0] {
 		case nsPartMeta:
+			_, pid, err := DecodePartMetaKey(kb)
+			if err != nil {
+				return err
+			}
 			m, err := DecodePartMeta(v)
 			if err != nil {
 				return err
@@ -312,17 +387,65 @@ func (d *MemDB) Crash() error {
 			if m.Incarnation > maxInc {
 				maxInc = m.Incarnation
 			}
+			if m.State != StateDeleted {
+				activeSet[incKey{partID: pid, inc: m.Incarnation}] = struct{}{}
+			}
 		case nsReclaim:
-			_, inc, err := DecodeReclaimKey(kb)
+			pid, inc, err := DecodeReclaimKey(kb)
 			if err != nil {
 				return err
 			}
 			if inc > maxInc {
 				maxInc = inc
 			}
+			reclaimSet[incKey{partID: pid, inc: inc}] = struct{}{}
 			pending++
+		case nsData:
+			if len(kb) < DataPrefixLen {
+				return fmt.Errorf("%w: invalid data key length %d", ErrInvalidKey, len(kb))
+			}
+			pid := partition.PartitionID(binary.BigEndian.Uint64(kb[1:9]))
+			inc := binary.BigEndian.Uint64(kb[9:17])
+			if inc > maxInc {
+				maxInc = inc
+			}
+			if pid.Valid() && ValidIncarnation(inc) {
+				dataIncs[incKey{partID: pid, inc: inc}] = struct{}{}
+			}
 		}
 	}
+
+	var orphans []incKey
+	for ik := range dataIncs {
+		if _, active := activeSet[ik]; !active {
+			if _, queued := reclaimSet[ik]; !queued {
+				reclaimSet[ik] = struct{}{}
+				orphans = append(orphans, ik)
+			}
+		}
+	}
+	if len(orphans) > 0 || (maxInc > 0 && (!hasCounter || maxInc > counterInc)) {
+		if maxInc > 0 {
+			var cBuf [counterValLen]byte
+			cv := slices.Clone(encodeCounterVal(&cBuf, maxInc))
+			d.live[string(counterKey)] = cv
+			d.durable[string(counterKey)] = slices.Clone(cv)
+		}
+		var rkBuf [ReclaimKeyLen]byte
+		var rvBuf [reclaimValLen]byte
+		nowNS := d.clock.Now().UnixNano()
+		for _, ik := range orphans {
+			rk, err := EncodeReclaimKey(&rkBuf, ik.partID, ik.inc)
+			if err != nil {
+				return err
+			}
+			rv := slices.Clone(encodeReclaimVal(&rvBuf, ReclaimReasonRetired, nowNS))
+			d.live[string(rk)] = rv
+			d.durable[string(rk)] = slices.Clone(rv)
+		}
+		pending += int64(len(orphans))
+	}
+
 	d.nextIncarnation = maxInc
 	d.pendingReclaims.Store(pending)
 	return nil
@@ -529,13 +652,12 @@ func (d *MemDB) CreatePartition(_ context.Context, groupID uint32, partID partit
 		d.mu.Unlock()
 		return nil, fmt.Errorf("%w: group=%d part=%d", ErrPartitionExists, groupID, partID)
 	}
-	h, err := d.createPartitionLocked(groupID, partID, epoch)
+	meta, createSeq, err := d.createPartitionMetaLocked(groupID, partID, epoch)
 	d.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	d.registerHandleLocked(h)
-	return h, nil
+	return d.openHandleLocked(groupID, partID, meta, createSeq)
 }
 
 func (d *MemDB) OpenPartition(groupID uint32, partID partition.PartitionID) (*MemPartitionHandle, error) {
@@ -558,12 +680,7 @@ func (d *MemDB) OpenPartition(groupID uint32, partID partition.PartitionID) (*Me
 	if !found || meta.State == StateDeleted {
 		return nil, fmt.Errorf("%w: group=%d part=%d", ErrPartitionNotFound, groupID, partID)
 	}
-	h, err := newMemPartitionHandle(d, groupID, partID, meta)
-	if err != nil {
-		return nil, err
-	}
-	d.registerHandleLocked(h)
-	return h, nil
+	return d.openHandleLocked(groupID, partID, meta, 0)
 }
 
 func (d *MemDB) OpenOrCreatePartition(_ context.Context, groupID uint32, partID partition.PartitionID, epoch uint64) (*MemPartitionHandle, error) {
@@ -585,29 +702,23 @@ func (d *MemDB) OpenOrCreatePartition(_ context.Context, groupID uint32, partID 
 	}
 	if found && existing.State != StateDeleted {
 		d.mu.Unlock()
-		h, err := newMemPartitionHandle(d, groupID, partID, existing)
-		if err != nil {
-			return nil, err
-		}
-		d.registerHandleLocked(h)
-		return h, nil
+		return d.openHandleLocked(groupID, partID, existing, 0)
 	}
-	h, err := d.createPartitionLocked(groupID, partID, epoch)
+	meta, createSeq, err := d.createPartitionMetaLocked(groupID, partID, epoch)
 	d.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	d.registerHandleLocked(h)
-	return h, nil
+	return d.openHandleLocked(groupID, partID, meta, createSeq)
 }
 
-func (d *MemDB) createPartitionLocked(groupID uint32, partID partition.PartitionID, epoch uint64) (*MemPartitionHandle, error) {
+func (d *MemDB) createPartitionMetaLocked(groupID uint32, partID partition.PartitionID, epoch uint64) (PartitionMeta, uint64, error) {
 	if d.nextIncarnation >= math.MaxUint64-1 {
-		return nil, ErrIncarnationExhaust
+		return PartitionMeta{}, 0, ErrIncarnationExhaust
 	}
 	existing, found, err := d.readPartMetaLocked(groupID, partID)
 	if err != nil {
-		return nil, err
+		return PartitionMeta{}, 0, err
 	}
 	inc := d.nextIncarnation + 1
 	d.nextIncarnation = inc
@@ -625,11 +736,12 @@ func (d *MemDB) createPartitionLocked(groupID uint32, partID partition.Partition
 	var mvBuf [partMetaValLen]byte
 	mv, err := EncodePartMeta(&mvBuf, meta)
 	if err != nil {
-		return nil, err
+		return PartitionMeta{}, 0, err
 	}
 	d.live[string(counterKey)] = slices.Clone(encodeCounterVal(&cBuf, inc))
 	d.live[string(EncodePartMetaKey(&mkBuf, groupID, partID))] = slices.Clone(mv)
-	return newMemPartitionHandle(d, groupID, partID, meta)
+	seq := d.writeSeq.Add(1)
+	return meta, seq, nil
 }
 
 // RecordPartitionTombstone mirrors DB.RecordPartitionTombstone on MemDB.
@@ -642,52 +754,74 @@ func (d *MemDB) RecordPartitionTombstone(_ context.Context, groupID uint32, part
 	}
 	d.incMu.Lock()
 	defer d.incMu.Unlock()
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed {
-		return ErrClosed
-	}
-	existing, found, err := d.readPartMetaLocked(groupID, partID)
-	if err != nil {
-		return err
-	}
+
 	var (
-		meta        PartitionMeta
-		bumpCounter bool
-		inc         uint64
+		existing PartitionMeta
+		found    bool
 	)
-	if found {
-		if existing.ReclaimedBelowEpoch >= reclaimedBelowEpoch {
-			return nil
+	if err := func() error {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.closed {
+			return ErrClosed
 		}
-		meta = existing
-		meta.Version = PartitionMetaVersion
-		meta.ReclaimedBelowEpoch = reclaimedBelowEpoch
-	} else {
-		if d.nextIncarnation >= math.MaxUint64-1 {
-			return ErrIncarnationExhaust
+		var err error
+		existing, found, err = d.readPartMetaLocked(groupID, partID)
+		if err != nil {
+			return err
 		}
-		inc = d.nextIncarnation + 1
-		d.nextIncarnation = inc
-		bumpCounter = true
-		meta = PartitionMeta{
-			Version:             PartitionMetaVersion,
-			State:               StateDeleted,
-			Incarnation:         inc,
-			ReclaimedBelowEpoch: reclaimedBelowEpoch,
+		var (
+			meta        PartitionMeta
+			bumpCounter bool
+			inc         uint64
+		)
+		if found {
+			if existing.ReclaimedBelowEpoch >= reclaimedBelowEpoch {
+				return nil
+			}
+			meta = existing
+			meta.Version = PartitionMetaVersion
+			meta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+		} else {
+			if d.nextIncarnation >= math.MaxUint64-1 {
+				return ErrIncarnationExhaust
+			}
+			inc = d.nextIncarnation + 1
+			d.nextIncarnation = inc
+			bumpCounter = true
+			meta = PartitionMeta{
+				Version:             PartitionMetaVersion,
+				State:               StateDeleted,
+				Incarnation:         inc,
+				ReclaimedBelowEpoch: reclaimedBelowEpoch,
+			}
 		}
-	}
-	var mkBuf [PartMetaKeyLen]byte
-	var mvBuf [partMetaValLen]byte
-	mv, err := EncodePartMeta(&mvBuf, meta)
-	if err != nil {
+		var mkBuf [PartMetaKeyLen]byte
+		var mvBuf [partMetaValLen]byte
+		mv, err := EncodePartMeta(&mvBuf, meta)
+		if err != nil {
+			return err
+		}
+		if bumpCounter {
+			var cBuf [counterValLen]byte
+			d.live[string(counterKey)] = slices.Clone(encodeCounterVal(&cBuf, inc))
+		}
+		d.live[string(EncodePartMetaKey(&mkBuf, groupID, partID))] = slices.Clone(mv)
+		d.writeSeq.Add(1)
+		return nil
+	}(); err != nil {
 		return err
 	}
-	if bumpCounter {
-		var cBuf [counterValLen]byte
-		d.live[string(counterKey)] = slices.Clone(encodeCounterVal(&cBuf, inc))
+
+	if found && existing.State != StateDeleted {
+		if st := d.incStates[incKey{partID: partID, inc: existing.Incarnation}]; st != nil {
+			st.stateMu.Lock()
+			if reclaimedBelowEpoch > st.meta.ReclaimedBelowEpoch {
+				st.meta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+			}
+			st.stateMu.Unlock()
+		}
 	}
-	d.live[string(EncodePartMetaKey(&mkBuf, groupID, partID))] = slices.Clone(mv)
 	return nil
 }
 
@@ -738,26 +872,20 @@ func (d *MemDB) unpin(partID partition.PartitionID, inc uint64) {
 	d.mu.Unlock()
 }
 
-// MemPartitionHandle mirrors PartitionHandle on MemDB.
-type MemPartitionHandle struct {
-	db      *MemDB
-	groupID uint32
-	partID  partition.PartitionID
+type memPartitionIncState struct {
+	applyMu applyMutex
 
-	applyMu     applyMutex
-	hideApplied bool
-	hideFlushed bool
-
-	stateMu     lockrank.RWMutex[lockrank.PebblePoolState]
 	incarnation uint64
 	prefix      [DataPrefixLen]byte
 	upper       [DataPrefixLen]byte
-	meta        PartitionMeta
-	hidden      bool
-	closed      bool
+
+	stateMu         lockrank.RWMutex[lockrank.PebblePoolState]
+	meta            PartitionMeta
+	hidden          bool
+	createdWriteSeq uint64
 }
 
-func newMemPartitionHandle(d *MemDB, groupID uint32, partID partition.PartitionID, meta PartitionMeta) (*MemPartitionHandle, error) {
+func newMemPartitionIncState(partID partition.PartitionID, meta PartitionMeta, createdWriteSeq uint64) (*memPartitionIncState, error) {
 	lower, err := DataLowerBound(partID, meta.Incarnation)
 	if err != nil {
 		return nil, err
@@ -766,46 +894,74 @@ func newMemPartitionHandle(d *MemDB, groupID uint32, partID partition.PartitionI
 	if err != nil {
 		return nil, err
 	}
-	h := &MemPartitionHandle{
-		db:          d,
-		groupID:     groupID,
-		partID:      partID,
-		incarnation: meta.Incarnation,
-		meta:        meta,
-		hidden:      meta.State == StateDeleted,
+	st := &memPartitionIncState{
+		incarnation:     meta.Incarnation,
+		meta:            meta,
+		hidden:          meta.State == StateDeleted,
+		createdWriteSeq: createdWriteSeq,
 	}
-	copy(h.prefix[:], lower)
-	copy(h.upper[:], upper)
-	return h, nil
+	copy(st.prefix[:], lower)
+	copy(st.upper[:], upper)
+	return st, nil
+}
+
+// MemPartitionHandle mirrors PartitionHandle on MemDB.
+type MemPartitionHandle struct {
+	db      *MemDB
+	groupID uint32
+	partID  partition.PartitionID
+	shared  *memPartitionIncState
+
+	// Guarded by shared.applyMu:
+	hideApplied        bool
+	hideFlushed        bool
+	hideReclaimedEpoch uint64
+	hideGroupLSN       uint64
+
+	// Guarded by shared.stateMu:
+	closed bool
+}
+
+func newMemPartitionHandle(d *MemDB, groupID uint32, partID partition.PartitionID, meta PartitionMeta) (*MemPartitionHandle, error) {
+	st, err := newMemPartitionIncState(partID, meta, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &MemPartitionHandle{
+		db:      d,
+		groupID: groupID,
+		partID:  partID,
+		shared:  st,
+	}, nil
 }
 
 func (h *MemPartitionHandle) DB() *MemDB                         { return h.db }
 func (h *MemPartitionHandle) GroupID() uint32                    { return h.groupID }
 func (h *MemPartitionHandle) PartitionID() partition.PartitionID { return h.partID }
 func (h *MemPartitionHandle) Incarnation() uint64 {
-	h.stateMu.RLock()
-	defer h.stateMu.RUnlock()
-	return h.incarnation
+	h.shared.stateMu.RLock()
+	defer h.shared.stateMu.RUnlock()
+	return h.shared.incarnation
 }
 func (h *MemPartitionHandle) Meta() PartitionMeta {
-	h.stateMu.RLock()
-	defer h.stateMu.RUnlock()
-	return h.meta
+	h.shared.stateMu.RLock()
+	defer h.shared.stateMu.RUnlock()
+	return h.shared.meta
 }
 
 func (h *MemPartitionHandle) Close() error {
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
+	h.shared.applyMu.Lock()
+	defer h.shared.applyMu.Unlock()
 
 	h.db.incMu.Lock()
-	h.stateMu.Lock()
+	h.shared.stateMu.Lock()
 	if h.closed {
-		h.stateMu.Unlock()
+		h.shared.stateMu.Unlock()
 		h.db.incMu.Unlock()
 		return nil
 	}
 	h.closed = true
-	h.stateMu.Unlock()
+	h.shared.stateMu.Unlock()
 	h.db.unregisterHandleLocked(h)
 	h.db.incMu.Unlock()
 	return nil
@@ -885,26 +1041,26 @@ func applyMemOpsLocked(m map[string][]byte, ops []memOp) {
 }
 
 func (h *MemPartitionHandle) Apply(fn func(w *MemPartitionWriter) error, meta PartitionMeta, groupAppliedLSN uint64) error {
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
+	h.shared.applyMu.Lock()
+	defer h.shared.applyMu.Unlock()
 
 	h.db.incMu.RLock()
 	defer h.db.incMu.RUnlock()
 
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	if h.closed {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return ErrClosed
 	}
-	if h.hidden {
-		h.stateMu.RUnlock()
+	if h.shared.hidden {
+		h.shared.stateMu.RUnlock()
 		return ErrPartitionDeleted
 	}
-	inc := h.incarnation
-	prefix := h.prefix
-	upper := h.upper
-	curMeta := h.meta
-	h.stateMu.RUnlock()
+	inc := h.shared.incarnation
+	prefix := h.shared.prefix
+	upper := h.shared.upper
+	curMeta := h.shared.meta
+	h.shared.stateMu.RUnlock()
 
 	merged, err := mergeApplyMeta(curMeta, inc, meta, groupAppliedLSN)
 	if err != nil {
@@ -938,11 +1094,12 @@ func (h *MemPartitionHandle) Apply(fn func(w *MemPartitionWriter) error, meta Pa
 	if groupAppliedLSN > 0 {
 		h.db.writeGroupLSNIfHigherLocked(h.groupID, groupAppliedLSN)
 	}
+	h.db.writeSeq.Add(1)
 	h.db.mu.Unlock()
 
-	h.stateMu.Lock()
-	h.meta = meta
-	h.stateMu.Unlock()
+	h.shared.stateMu.Lock()
+	h.shared.meta = meta
+	h.shared.stateMu.Unlock()
 	return nil
 }
 
@@ -1014,17 +1171,17 @@ func (d *MemDB) ApplyGroupOps(groupID uint32, groupAppliedLSN uint64, ops []MemG
 	defer func() {
 		for i := locked - 1; i >= 0; i-- {
 			if i == 0 {
-				ops[order[i]].Handle.applyMu.Unlock()
+				ops[order[i]].Handle.shared.applyMu.Unlock()
 			} else {
-				ops[order[i]].Handle.applyMu.unlockOrdered()
+				ops[order[i]].Handle.shared.applyMu.unlockOrdered()
 			}
 		}
 	}()
 	for i, idx := range order {
 		if i == 0 {
-			ops[idx].Handle.applyMu.Lock()
+			ops[idx].Handle.shared.applyMu.Lock()
 		} else {
-			ops[idx].Handle.applyMu.lockOrdered(ops[order[i-1]].Handle.partID, ops[idx].Handle.partID)
+			ops[idx].Handle.shared.applyMu.lockOrdered(ops[order[i-1]].Handle.partID, ops[idx].Handle.partID)
 		}
 		locked++
 	}
@@ -1052,20 +1209,20 @@ func (d *MemDB) ApplyGroupOps(groupID uint32, groupAppliedLSN uint64, ops []MemG
 	// Validate all handles and merge metadata before executing any Fn callbacks.
 	for k, idx := range order {
 		h := ops[idx].Handle
-		h.stateMu.RLock()
+		h.shared.stateMu.RLock()
 		if h.closed {
-			h.stateMu.RUnlock()
+			h.shared.stateMu.RUnlock()
 			return ErrClosed
 		}
-		if h.hidden {
-			h.stateMu.RUnlock()
+		if h.shared.hidden {
+			h.shared.stateMu.RUnlock()
 			return ErrPartitionDeleted
 		}
-		inc := h.incarnation
-		prefix := h.prefix
-		upper := h.upper
-		curMeta := h.meta
-		h.stateMu.RUnlock()
+		inc := h.shared.incarnation
+		prefix := h.shared.prefix
+		upper := h.shared.upper
+		curMeta := h.shared.meta
+		h.shared.stateMu.RUnlock()
 
 		merged, err := mergeApplyMeta(curMeta, inc, ops[idx].Meta, groupAppliedLSN)
 		if err != nil {
@@ -1109,37 +1266,38 @@ func (d *MemDB) ApplyGroupOps(groupID uint32, groupAppliedLSN uint64, ops []MemG
 	if groupAppliedLSN > 0 {
 		d.writeGroupLSNIfHigherLocked(groupID, groupAppliedLSN)
 	}
+	d.writeSeq.Add(1)
 	d.mu.Unlock()
 
 	for k, idx := range order {
 		h := ops[idx].Handle
-		h.stateMu.Lock()
-		h.meta = states[k].merged
-		h.stateMu.Unlock()
+		h.shared.stateMu.Lock()
+		h.shared.meta = states[k].merged
+		h.shared.stateMu.Unlock()
 	}
 	return nil
 }
 
 // ApplyControlMeta mirrors PartitionHandle.ApplyControlMeta on MemPartitionHandle.
 func (h *MemPartitionHandle) ApplyControlMeta(meta PartitionMeta, groupAppliedLSN uint64) error {
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
+	h.shared.applyMu.Lock()
+	defer h.shared.applyMu.Unlock()
 
 	h.db.incMu.RLock()
 	defer h.db.incMu.RUnlock()
 
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	if h.closed {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return ErrClosed
 	}
-	if h.hidden {
-		h.stateMu.RUnlock()
+	if h.shared.hidden {
+		h.shared.stateMu.RUnlock()
 		return ErrPartitionDeleted
 	}
-	inc := h.incarnation
-	curMeta := h.meta
-	h.stateMu.RUnlock()
+	inc := h.shared.incarnation
+	curMeta := h.shared.meta
+	h.shared.stateMu.RUnlock()
 
 	merged, err := mergeControlMeta(curMeta, inc, meta, groupAppliedLSN)
 	if err != nil {
@@ -1163,11 +1321,12 @@ func (h *MemPartitionHandle) ApplyControlMeta(meta PartitionMeta, groupAppliedLS
 	if groupAppliedLSN > 0 {
 		h.db.writeGroupLSNIfHigherLocked(h.groupID, groupAppliedLSN)
 	}
+	h.db.writeSeq.Add(1)
 	h.db.mu.Unlock()
 
-	h.stateMu.Lock()
-	h.meta = meta
-	h.stateMu.Unlock()
+	h.shared.stateMu.Lock()
+	h.shared.meta = meta
+	h.shared.stateMu.Unlock()
 	return nil
 }
 
@@ -1210,25 +1369,26 @@ func (h *MemPartitionHandle) IngestSortedSST(
 	}
 
 	// Initial liveness check (DAG: stateMu -> db.mu).
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	if h.closed {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return IngestStats{}, ErrPartitionClosed
 	}
-	if h.hidden || h.meta.State == StateDeleted {
-		h.stateMu.RUnlock()
+	if h.shared.hidden || h.shared.meta.State == StateDeleted {
+		h.shared.stateMu.RUnlock()
 		return IngestStats{}, ErrPartitionDeleted
 	}
-	if h.meta.State == StateFrozen {
-		h.stateMu.RUnlock()
+	if h.shared.meta.State == StateFrozen {
+		h.shared.stateMu.RUnlock()
 		return IngestStats{}, ErrPartitionFrozen
 	}
-	capturedInc := h.incarnation
-	prefix := h.prefix
+	capturedInc := h.shared.incarnation
+	prefix := h.shared.prefix
+	createdWriteSeq := h.shared.createdWriteSeq
 	h.db.mu.RLock()
 	dbClosed := h.db.closed
 	h.db.mu.RUnlock()
-	h.stateMu.RUnlock()
+	h.shared.stateMu.RUnlock()
 	if dbClosed {
 		return IngestStats{}, ErrClosed
 	}
@@ -1271,173 +1431,193 @@ func (h *MemPartitionHandle) IngestSortedSST(
 		return IngestStats{}, nil
 	}
 
-	// Serialize against Apply / Hide / Close / replacement following DAG:
-	// applyMu -> incMu -> stateMu -> db.mu.
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
-
-	h.db.incMu.RLock()
-	defer h.db.incMu.RUnlock()
-
-	h.stateMu.RLock()
-	if h.closed {
-		h.stateMu.RUnlock()
-		return IngestStats{}, ErrPartitionClosed
-	}
-	if h.hidden || h.meta.State == StateDeleted {
-		h.stateMu.RUnlock()
-		return IngestStats{}, ErrPartitionDeleted
-	}
-	if h.meta.State == StateFrozen {
-		h.stateMu.RUnlock()
-		return IngestStats{}, ErrPartitionFrozen
-	}
-	if h.incarnation != capturedInc {
-		gotInc := h.incarnation
-		h.stateMu.RUnlock()
-		return IngestStats{}, fmt.Errorf("%w: captured inc=%d current inc=%d", ErrIncarnationMismatch, capturedInc, gotInc)
-	}
-	h.stateMu.RUnlock()
-
-	if err := ctx.Err(); err != nil {
-		return IngestStats{}, err
-	}
-
-	var (
-		sortedDBDeletes [][]byte
-		sortedExcludes  [][]byte
-		mergedRanges    []KeyRange
-	)
-	if opts.PostBuildDeletes != nil {
-		sortedDBDeletes = sortAndDedupKeys(opts.PostBuildDeletes())
-	}
-	if opts.PostBuildExcludeKeys != nil {
-		sortedExcludes = mergeSortedUniqueKeys(sortAndDedupKeys(opts.PostBuildExcludeKeys()), sortedDBDeletes)
-	} else {
-		sortedExcludes = sortedDBDeletes
-	}
-	if opts.PostBuildExcludeRanges != nil {
-		mergedRanges = normalizeKeyRanges(opts.PostBuildExcludeRanges())
-	}
-
-	var (
-		kept            []Entry
-		filteredDeletes uint64
-		keptBytes       uint64
-		sstCount        int
-		sstFileSize     int64
-	)
-	if len(sortedExcludes) == 0 && len(mergedRanges) == 0 {
-		kept = entries
-	} else {
-		kept = make([]Entry, 0, len(entries))
-		delIdx := 0
-		rngIdx := 0
-		for _, e := range entries {
-			for delIdx < len(sortedExcludes) && bytes.Compare(sortedExcludes[delIdx], e.Key) < 0 {
-				delIdx++
-			}
-			for rngIdx < len(mergedRanges) && mergedRanges[rngIdx].End != nil && bytes.Compare(mergedRanges[rngIdx].End, e.Key) <= 0 {
-				rngIdx++
-			}
-			excludedByPoint := delIdx < len(sortedExcludes) && bytes.Equal(sortedExcludes[delIdx], e.Key)
-			excludedByRange := rngIdx < len(mergedRanges) && bytes.Compare(mergedRanges[rngIdx].Start, e.Key) <= 0
-			if excludedByPoint || excludedByRange {
-				filteredDeletes++
-				continue
-			}
-			kept = append(kept, e)
+	// P0-1 crash safety: ensure [0x04] = inc and [0x01][groupID][partID] are
+	// durable BEFORE any [0x03][partID][inc] SST commits to durable storage.
+	var preFlushes uint64
+	if createdWriteSeq > 0 && h.db.flushedSeq.Load() < createdWriteSeq {
+		if err := h.db.FlushContext(ctx); err != nil {
+			return IngestStats{}, err
 		}
-	}
-	for _, e := range kept {
-		entrySize := int64(DataPrefixLen + len(e.Key) + len(e.Value))
-		if sstCount == 0 || sstFileSize >= maxSSTBytes {
-			sstCount++
-			sstFileSize = 0
-		}
-		sstFileSize += entrySize
-		keptBytes += uint64(entrySize)
-	}
-
-	// Check ctx.Err() before mutating MemDB so canceled calls leave state untouched.
-	if err := ctx.Err(); err != nil {
-		return IngestStats{}, err
-	}
-
-	h.db.mu.Lock()
-	if h.db.closed {
-		h.db.mu.Unlock()
-		return IngestStats{}, ErrClosed
+		preFlushes = 1
 	}
 
 	var (
+		kept               []Entry
+		filteredDeletes    uint64
+		keptBytes          uint64
+		sstCount           int
 		memOverlaps        int
-		memFlushes         uint64
 		hasOverlap         bool
 		appliedDeleteBatch bool
 	)
 
-	if len(kept) > 0 {
-		minPhys := EncodeDataKey(nil, prefix, kept[0].Key)
-		maxPhys := EncodeDataKey(nil, prefix, kept[len(kept)-1].Key)
-		for k, lv := range h.db.live {
-			kb := []byte(k)
-			if bytes.Compare(kb, minPhys) >= 0 && bytes.Compare(kb, maxPhys) <= 0 {
-				dv, ok := h.db.durable[k]
-				if !ok || !bytes.Equal(lv, dv) {
-					hasOverlap = true
-					break
+	if err := func() error {
+		// Serialize against Apply / Hide / Close / replacement following DAG:
+		// applyMu -> incMu -> stateMu -> db.mu.
+		h.shared.applyMu.Lock()
+		defer h.shared.applyMu.Unlock()
+
+		h.db.incMu.RLock()
+		defer h.db.incMu.RUnlock()
+
+		h.shared.stateMu.RLock()
+		if h.closed {
+			h.shared.stateMu.RUnlock()
+			return ErrPartitionClosed
+		}
+		if h.shared.hidden || h.shared.meta.State == StateDeleted {
+			h.shared.stateMu.RUnlock()
+			return ErrPartitionDeleted
+		}
+		if h.shared.meta.State == StateFrozen {
+			h.shared.stateMu.RUnlock()
+			return ErrPartitionFrozen
+		}
+		if h.shared.incarnation != capturedInc {
+			gotInc := h.shared.incarnation
+			h.shared.stateMu.RUnlock()
+			return fmt.Errorf("%w: captured inc=%d current inc=%d", ErrIncarnationMismatch, capturedInc, gotInc)
+		}
+		h.shared.stateMu.RUnlock()
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		var (
+			sortedDBDeletes [][]byte
+			sortedExcludes  [][]byte
+			mergedRanges    []KeyRange
+		)
+		if opts.PostBuildDeletes != nil {
+			sortedDBDeletes = sortAndDedupKeys(opts.PostBuildDeletes())
+		}
+		if opts.PostBuildExcludeKeys != nil {
+			sortedExcludes = mergeSortedUniqueKeys(sortAndDedupKeys(opts.PostBuildExcludeKeys()), sortedDBDeletes)
+		} else {
+			sortedExcludes = sortedDBDeletes
+		}
+		if opts.PostBuildExcludeRanges != nil {
+			mergedRanges = normalizeKeyRanges(opts.PostBuildExcludeRanges())
+		}
+
+		var sstFileSize int64
+		if len(sortedExcludes) == 0 && len(mergedRanges) == 0 {
+			kept = entries
+		} else {
+			kept = make([]Entry, 0, len(entries))
+			delIdx := 0
+			rngIdx := 0
+			for _, e := range entries {
+				for delIdx < len(sortedExcludes) && bytes.Compare(sortedExcludes[delIdx], e.Key) < 0 {
+					delIdx++
 				}
+				for rngIdx < len(mergedRanges) && mergedRanges[rngIdx].End != nil && bytes.Compare(mergedRanges[rngIdx].End, e.Key) <= 0 {
+					rngIdx++
+				}
+				excludedByPoint := delIdx < len(sortedExcludes) && bytes.Equal(sortedExcludes[delIdx], e.Key)
+				excludedByRange := rngIdx < len(mergedRanges) && bytes.Compare(mergedRanges[rngIdx].Start, e.Key) <= 0
+				if excludedByPoint || excludedByRange {
+					filteredDeletes++
+					continue
+				}
+				kept = append(kept, e)
 			}
 		}
-		if !hasOverlap {
-			for k := range h.db.durable {
+		for _, e := range kept {
+			entrySize := int64(DataPrefixLen + len(e.Key) + len(e.Value))
+			if sstCount == 0 || sstFileSize >= maxSSTBytes {
+				sstCount++
+				sstFileSize = 0
+			}
+			sstFileSize += entrySize
+			keptBytes += uint64(entrySize)
+		}
+
+		// Check ctx.Err() before mutating MemDB so canceled calls leave state untouched.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		h.db.mu.Lock()
+		if h.db.closed {
+			h.db.mu.Unlock()
+			return ErrClosed
+		}
+
+		if len(kept) > 0 {
+			minPhys := EncodeDataKey(nil, prefix, kept[0].Key)
+			maxPhys := EncodeDataKey(nil, prefix, kept[len(kept)-1].Key)
+			for k, lv := range h.db.live {
 				kb := []byte(k)
 				if bytes.Compare(kb, minPhys) >= 0 && bytes.Compare(kb, maxPhys) <= 0 {
-					if _, ok := h.db.live[k]; !ok {
+					dv, ok := h.db.durable[k]
+					if !ok || !bytes.Equal(lv, dv) {
 						hasOverlap = true
 						break
 					}
 				}
 			}
+			if !hasOverlap {
+				for k := range h.db.durable {
+					kb := []byte(k)
+					if bytes.Compare(kb, minPhys) >= 0 && bytes.Compare(kb, maxPhys) <= 0 {
+						if _, ok := h.db.live[k]; !ok {
+							hasOverlap = true
+							break
+						}
+					}
+				}
+			}
+
+			var pkBuf []byte
+			for _, e := range kept {
+				pkBuf = EncodeDataKey(pkBuf[:0], prefix, e.Key)
+				ks := string(pkBuf)
+				h.db.live[ks] = slices.Clone(e.Value)
+				if !hasOverlap {
+					h.db.durable[ks] = slices.Clone(e.Value)
+				}
+			}
+			if hasOverlap {
+				memOverlaps = 1
+				h.db.writeSeq.Add(1)
+			}
 		}
 
-		var pkBuf []byte
-		for _, e := range kept {
-			pkBuf = EncodeDataKey(pkBuf[:0], prefix, e.Key)
-			ks := string(pkBuf)
-			h.db.live[ks] = slices.Clone(e.Value)
-			h.db.durable[ks] = slices.Clone(e.Value)
+		if opts.ApplyPostBuildDeletesToDB && len(sortedDBDeletes) > 0 {
+			var pkBuf []byte
+			for _, lk := range sortedDBDeletes {
+				pkBuf = EncodeDataKey(pkBuf[:0], prefix, lk)
+				delete(h.db.live, string(pkBuf))
+				appliedDeleteBatch = true
+			}
+			if appliedDeleteBatch {
+				h.db.writeSeq.Add(1)
+			}
 		}
+		h.db.mu.Unlock()
+		return nil
+	}(); err != nil {
+		return IngestStats{}, err
 	}
 
-	if opts.ApplyPostBuildDeletesToDB && len(sortedDBDeletes) > 0 {
-		var pkBuf []byte
-		for _, lk := range sortedDBDeletes {
-			pkBuf = EncodeDataKey(pkBuf[:0], prefix, lk)
-			delete(h.db.live, string(pkBuf))
-			appliedDeleteBatch = true
-		}
-	}
-
-	if hasOverlap || appliedDeleteBatch {
-		h.db.durable = cloneKVMap(h.db.live)
-		memFlushes = 1
-		if hasOverlap {
-			memOverlaps = 1
-		}
-	}
-	h.db.mu.Unlock()
-
-	return IngestStats{
+	st := IngestStats{
 		Committed:        true,
 		SSTCount:         sstCount,
 		KeyCount:         uint64(len(kept)),
 		BytesWritten:     keptBytes,
 		FilteredDeletes:  filteredDeletes,
 		MemtableOverlaps: memOverlaps,
-		MemtableFlushes:  memFlushes,
-	}, nil
+		MemtableFlushes:  preFlushes,
+	}
+	if hasOverlap || appliedDeleteBatch {
+		if err := h.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
+			return st, err
+		}
+		st.MemtableFlushes++
+	}
+	return st, nil
 }
 
 func (h *MemPartitionHandle) GetInto(dst, logicalKey []byte) ([]byte, bool, error) {
@@ -1457,18 +1637,18 @@ func (h *MemPartitionHandle) GetView(logicalKey []byte, fn func(val []byte) erro
 }
 
 func (h *MemPartitionHandle) Get(logicalKey []byte) ([]byte, bool, error) {
-	// Acquire h.db.mu.RLock while still holding h.stateMu.RLock (matching DAG
+	// Acquire h.db.mu.RLock while still holding h.shared.stateMu.RLock (matching DAG
 	// stateMu -> db.mu) so concurrent HideAndScheduleReclaim + RunReclaimOnce
 	// cannot delete keys mid-Get.
-	h.stateMu.RLock()
-	defer h.stateMu.RUnlock()
+	h.shared.stateMu.RLock()
+	defer h.shared.stateMu.RUnlock()
 	if h.closed {
 		return nil, false, ErrClosed
 	}
-	if h.hidden {
+	if h.shared.hidden {
 		return nil, false, ErrPartitionDeleted
 	}
-	pk := EncodeDataKey(nil, h.prefix, logicalKey)
+	pk := EncodeDataKey(nil, h.shared.prefix, logicalKey)
 
 	h.db.mu.RLock()
 	defer h.db.mu.RUnlock()
@@ -1514,30 +1694,30 @@ func buildMemEntries(kv map[string][]byte, lower, upper []byte) []Entry {
 }
 
 func (h *MemPartitionHandle) NewIter(lowerLogical, upperLogical []byte) (*MemPartitionIter, error) {
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	if h.closed {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return nil, ErrClosed
 	}
-	if h.hidden {
-		h.stateMu.RUnlock()
+	if h.shared.hidden {
+		h.shared.stateMu.RUnlock()
 		return nil, ErrPartitionDeleted
 	}
-	inc := h.incarnation
-	prefix := h.prefix
-	upperBound := h.upper
+	inc := h.shared.incarnation
+	prefix := h.shared.prefix
+	upperBound := h.shared.upper
 
 	h.db.mu.Lock()
 	if h.db.closed {
 		h.db.mu.Unlock()
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return nil, ErrClosed
 	}
 	h.db.pinLocked(h.partID, inc)
 	lower, upper := clampIterBounds(prefix, upperBound, lowerLogical, upperLogical)
 	entries := buildMemEntries(h.db.live, lower, upper)
 	h.db.mu.Unlock()
-	h.stateMu.RUnlock()
+	h.shared.stateMu.RUnlock()
 
 	return &MemPartitionIter{
 		db:      h.db,
@@ -1644,29 +1824,29 @@ type MemPartitionSnapshot struct {
 }
 
 func (h *MemPartitionHandle) NewSnapshot() (*MemPartitionSnapshot, error) {
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	if h.closed {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return nil, ErrClosed
 	}
-	if h.hidden {
-		h.stateMu.RUnlock()
+	if h.shared.hidden {
+		h.shared.stateMu.RUnlock()
 		return nil, ErrPartitionDeleted
 	}
-	inc := h.incarnation
-	prefix := h.prefix
-	upper := h.upper
+	inc := h.shared.incarnation
+	prefix := h.shared.prefix
+	upper := h.shared.upper
 
 	h.db.mu.Lock()
 	if h.db.closed {
 		h.db.mu.Unlock()
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return nil, ErrClosed
 	}
 	h.db.pinLocked(h.partID, inc)
 	kv := cloneKVMap(h.db.live)
 	h.db.mu.Unlock()
-	h.stateMu.RUnlock()
+	h.shared.stateMu.RUnlock()
 
 	return &MemPartitionSnapshot{
 		db:      h.db,
@@ -1688,7 +1868,14 @@ func (s *MemPartitionSnapshot) ReadMeta() (PartitionMeta, error) {
 	if !ok {
 		return PartitionMeta{}, ErrPartitionNotFound
 	}
-	return DecodePartMeta(raw)
+	m, err := DecodePartMeta(raw)
+	if err != nil {
+		return PartitionMeta{}, err
+	}
+	if m.State == StateDeleted || m.Incarnation != s.inc {
+		return PartitionMeta{}, ErrPartitionDeleted
+	}
+	return m, nil
 }
 
 func (s *MemPartitionSnapshot) Get(logicalKey []byte) ([]byte, bool, error) {
@@ -1742,17 +1929,17 @@ func (h *MemPartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context,
 	}
 	start := h.db.clock.MonoNow()
 
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
+	h.shared.applyMu.Lock()
+	defer h.shared.applyMu.Unlock()
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	isClosed := h.closed
-	isHidden := h.hidden
-	h.stateMu.RUnlock()
+	isHidden := h.shared.hidden
+	h.shared.stateMu.RUnlock()
 
 	if isClosed {
 		return ErrClosed
@@ -1760,6 +1947,11 @@ func (h *MemPartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context,
 	if h.hideApplied {
 		if h.hideFlushed {
 			return nil
+		}
+		if reclaimedBelowEpoch > h.hideReclaimedEpoch || groupAppliedLSN > h.hideGroupLSN {
+			if err := h.applyHideRetryMetaUpdate(reclaimedBelowEpoch, groupAppliedLSN); err != nil {
+				return err
+			}
 		}
 		if err := h.db.FlushContext(ctx); err != nil {
 			return err
@@ -1778,18 +1970,18 @@ func (h *MemPartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context,
 		h.db.incMu.Lock()
 		defer h.db.incMu.Unlock()
 
-		h.stateMu.RLock()
+		h.shared.stateMu.RLock()
 		if h.closed {
-			h.stateMu.RUnlock()
+			h.shared.stateMu.RUnlock()
 			return ErrClosed
 		}
-		if h.hidden {
-			h.stateMu.RUnlock()
+		if h.shared.hidden {
+			h.shared.stateMu.RUnlock()
 			return ErrPartitionDeleted
 		}
-		oldInc := h.incarnation
-		deletedMeta := h.meta
-		h.stateMu.RUnlock()
+		oldInc := h.shared.incarnation
+		deletedMeta := h.shared.meta
+		h.shared.stateMu.RUnlock()
 
 		h.db.mu.Lock()
 		if h.db.closed {
@@ -1802,17 +1994,17 @@ func (h *MemPartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context,
 			return err
 		}
 		if !found || persisted.State == StateDeleted {
-			h.db.hideRegisteredHandlesLocked(h.partID, oldInc)
-			h.stateMu.Lock()
-			h.hidden = true
-			h.stateMu.Unlock()
+			h.db.hideIncStateLocked(h.partID, oldInc)
+			h.shared.stateMu.Lock()
+			h.shared.hidden = true
+			h.shared.stateMu.Unlock()
 			return ErrPartitionDeleted
 		}
 		if persisted.Incarnation != oldInc {
-			h.db.hideRegisteredHandlesLocked(h.partID, oldInc)
-			h.stateMu.Lock()
-			h.hidden = true
-			h.stateMu.Unlock()
+			h.db.hideIncStateLocked(h.partID, oldInc)
+			h.shared.stateMu.Lock()
+			h.shared.hidden = true
+			h.shared.stateMu.Unlock()
 			return fmt.Errorf("%w: handle inc=%d persisted inc=%d", ErrIncarnationMismatch, oldInc, persisted.Incarnation)
 		}
 
@@ -1841,11 +2033,11 @@ func (h *MemPartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context,
 			return err
 		}
 
-		transitioned := h.db.hideRegisteredHandlesLocked(h.partID, oldInc)
+		transitioned := h.db.hideIncStateLocked(h.partID, oldInc)
 		applied := false
 		defer func() {
 			if !applied {
-				restoreMemHiddenHandlesLocked(transitioned)
+				restoreMemHiddenIncStateLocked(transitioned)
 			}
 		}()
 
@@ -1857,27 +2049,19 @@ func (h *MemPartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context,
 		h.db.live[string(EncodePartMetaKey(&mkBuf, h.groupID, h.partID))] = slices.Clone(mv)
 		h.db.live[string(rk)] = slices.Clone(encodeReclaimVal(&rvBuf, ReclaimReasonRetired, h.db.clock.Now().UnixNano()))
 		if groupAppliedLSN > 0 {
-			var gkBuf [GroupMetaKeyLen]byte
-			var gvBuf [groupMetaValLen]byte
-			gKey := string(EncodeGroupMetaKey(&gkBuf, h.groupID))
-			var curGLSN uint64
-			if raw, ok := h.db.live[gKey]; ok {
-				if gm, gErr := DecodeGroupMeta(raw); gErr == nil {
-					curGLSN = gm.AppliedGroupLSN
-				}
-			}
-			if groupAppliedLSN > curGLSN {
-				h.db.live[gKey] = slices.Clone(EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}))
-			}
+			h.db.writeGroupLSNIfHigherLocked(h.groupID, groupAppliedLSN)
 		}
+		h.db.writeSeq.Add(1)
 		h.db.mu.Unlock()
 
 		applied = true
-		h.stateMu.Lock()
-		h.hidden = true
-		h.meta = deletedMeta
-		h.stateMu.Unlock()
+		h.shared.stateMu.Lock()
+		h.shared.hidden = true
+		h.shared.meta = deletedMeta
+		h.shared.stateMu.Unlock()
 		h.hideApplied = true
+		h.hideReclaimedEpoch = deletedMeta.ReclaimedBelowEpoch
+		h.hideGroupLSN = groupAppliedLSN
 		return nil
 	}(); err != nil {
 		return err
@@ -1892,6 +2076,91 @@ func (h *MemPartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context,
 	durNS := int64(h.db.clock.MonoNow() - start)
 	h.db.logicalHides.Add(1)
 	h.db.lastLogicalHideNS.Store(durNS)
+	return nil
+}
+
+func (h *MemPartitionHandle) applyHideRetryMetaUpdate(reclaimedBelowEpoch uint64, groupAppliedLSN uint64) error {
+	h.db.incMu.Lock()
+	defer h.db.incMu.Unlock()
+
+	oldInc := h.shared.incarnation
+	var (
+		persisted     PartitionMeta
+		found         bool
+		updatedMeta   PartitionMeta
+		wrotePartMeta bool
+		syncLiveState *memPartitionIncState
+	)
+	if err := func() error {
+		h.db.mu.Lock()
+		defer h.db.mu.Unlock()
+		if h.db.closed {
+			return ErrClosed
+		}
+		var err error
+		persisted, found, err = h.db.readPartMetaLocked(h.groupID, h.partID)
+		if err != nil {
+			return err
+		}
+		if found {
+			updatedMeta = persisted
+			updatedMeta.Version = PartitionMetaVersion
+			if persisted.Incarnation == oldInc && persisted.State == StateDeleted {
+				if reclaimedBelowEpoch > updatedMeta.ReclaimedBelowEpoch {
+					updatedMeta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+					wrotePartMeta = true
+				}
+				if groupAppliedLSN > updatedMeta.AppliedGroupLSN {
+					updatedMeta.AppliedGroupLSN = groupAppliedLSN
+					wrotePartMeta = true
+				}
+			} else if reclaimedBelowEpoch > updatedMeta.ReclaimedBelowEpoch {
+				updatedMeta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+				wrotePartMeta = true
+				if persisted.State != StateDeleted {
+					syncLiveState = h.db.incStates[incKey{partID: h.partID, inc: persisted.Incarnation}]
+				}
+			}
+			if wrotePartMeta {
+				var mkBuf [PartMetaKeyLen]byte
+				var mvBuf [partMetaValLen]byte
+				mv, err := EncodePartMeta(&mvBuf, updatedMeta)
+				if err != nil {
+					return err
+				}
+				h.db.live[string(EncodePartMetaKey(&mkBuf, h.groupID, h.partID))] = slices.Clone(mv)
+			}
+		}
+		if groupAppliedLSN > h.hideGroupLSN {
+			h.db.writeGroupLSNIfHigherLocked(h.groupID, groupAppliedLSN)
+		}
+		if wrotePartMeta || groupAppliedLSN > h.hideGroupLSN {
+			h.db.writeSeq.Add(1)
+		}
+		return nil
+	}(); err != nil {
+		return err
+	}
+
+	if wrotePartMeta {
+		if persisted.Incarnation == oldInc && persisted.State == StateDeleted {
+			h.shared.stateMu.Lock()
+			h.shared.meta = updatedMeta
+			h.shared.stateMu.Unlock()
+		} else if syncLiveState != nil {
+			syncLiveState.stateMu.Lock()
+			if updatedMeta.ReclaimedBelowEpoch > syncLiveState.meta.ReclaimedBelowEpoch {
+				syncLiveState.meta.ReclaimedBelowEpoch = updatedMeta.ReclaimedBelowEpoch
+			}
+			syncLiveState.stateMu.Unlock()
+		}
+	}
+	if reclaimedBelowEpoch > h.hideReclaimedEpoch {
+		h.hideReclaimedEpoch = reclaimedBelowEpoch
+	}
+	if groupAppliedLSN > h.hideGroupLSN {
+		h.hideGroupLSN = groupAppliedLSN
+	}
 	return nil
 }
 
@@ -2154,7 +2423,9 @@ func (d *MemDB) NewMemPartitionImporter(
 	rkStr := string(rk)
 	d.live[string(counterKey)] = slices.Clone(encodeCounterVal(&cBuf, dstInc))
 	d.live[rkStr] = slices.Clone(encodeReclaimVal(&rvBuf, ReclaimReasonStaging, d.clock.Now().UnixNano()))
+	d.writeSeq.Add(1)
 	d.durable = cloneKVMap(d.live)
+	advanceAtomicMax(&d.flushedSeq, d.writeSeq.Load())
 	d.mu.Unlock()
 	d.incMu.Unlock()
 	d.pendingReclaims.Add(1)
@@ -2396,14 +2667,14 @@ func (imp *MemPartitionImporter) Finish(
 			retiredOld = true
 		}
 
-		var transitioned []*MemPartitionHandle
+		var transitioned *memPartitionIncState
 		if retiredOld {
-			transitioned = imp.db.hideRegisteredHandlesLocked(imp.partID, oldInc)
+			transitioned = imp.db.hideIncStateLocked(imp.partID, oldInc)
 		}
 		applied := false
 		defer func() {
 			if !applied {
-				restoreMemHiddenHandlesLocked(transitioned)
+				restoreMemHiddenIncStateLocked(transitioned)
 			}
 		}()
 
@@ -2423,7 +2694,9 @@ func (imp *MemPartitionImporter) Finish(
 		}
 		delete(imp.db.live, imp.rk)
 		imp.db.live[string(EncodePartMetaKey(&mkBuf, imp.groupID, imp.partID))] = slices.Clone(mv)
+		actSeq := imp.db.writeSeq.Add(1)
 		imp.db.mu.Unlock()
+		imp.db.createdWriteSeq[incKey{partID: imp.partID, inc: imp.dstInc}] = actSeq
 		applied = true
 		return nil
 	}(); err != nil {
@@ -2433,11 +2706,8 @@ func (imp *MemPartitionImporter) Finish(
 	if !retiredOld {
 		imp.db.pendingReclaims.Add(-1)
 	}
-	if err := imp.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
-		return ImportStats{}, err
-	}
-
 	st := ImportStats{
+		Committed:         true,
 		Incarnation:       imp.dstInc,
 		Keys:              imp.entryCount,
 		Bytes:             uint64(imp.totalBytes),
@@ -2447,6 +2717,10 @@ func (imp *MemPartitionImporter) Finish(
 		st.SSTFiles = imp.sstFiles
 		st.IngestBytes = uint64(imp.totalBytes)
 	}
+	if err := imp.db.FlushContext(context.WithoutCancel(ctx)); err != nil {
+		return st, err
+	}
+
 	return st, nil
 }
 
@@ -2605,7 +2879,9 @@ func (d *MemDB) RunReclaimOnce(ctx context.Context, compact bool) (ReclaimStats,
 			return stats, err
 		}
 		delete(d.live, string(rk))
+		d.writeSeq.Add(1)
 		d.durable = cloneKVMap(d.live)
+		advanceAtomicMax(&d.flushedSeq, d.writeSeq.Load())
 
 		durNS := int64(d.clock.MonoNow() - start)
 		d.physicalReclaims.Add(1)

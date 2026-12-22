@@ -16,40 +16,29 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/partition"
 )
 
-// PartitionHandle provides concurrency-safe, prefix-isolated access to one
-// logical partition (groupID, partID) bound to a specific incarnation inside a DB.
-//
-// Each PartitionHandle owns its own applyMu and reusable *pebble.Batch so
-// sibling partitions apply concurrently without cross-partition head-of-line
-// blocking.
-type PartitionHandle struct {
-	db      *DB
-	groupID uint32
-	partID  partition.PartitionID
+// partitionIncState holds canonical per-incarnation state shared by all open
+// PartitionHandles bound to the same (groupID, partID, incarnation). Sharing
+// applyMu, stateMu, meta, and hidden across sibling handles prevents stale
+// metadata clobbers and unserialized concurrent Apply/ApplyControlMeta/Ingest
+// races across duplicate open handles.
+type partitionIncState struct {
+	applyMu applyMutex
 
-	// applyMu serializes Apply, HideAndScheduleReclaim, and Close on this handle
-	// and guards batch, hideApplied, and hideFlushed.
-	applyMu     applyMutex
-	batch       *pebble.Batch
-	hideApplied bool
-	hideFlushed bool
-
-	// stateMu guards meta, incarnation, prefix, upper, hidden, and closed so
-	// concurrent readers do not block on Apply and hide/replace invalidation
-	// serializes cleanly against reader incarnation pinning.
-	stateMu     lockrank.RWMutex[lockrank.PebblePoolState]
 	incarnation uint64
 	prefix      [DataPrefixLen]byte
 	upper       [DataPrefixLen]byte
 	prefixSlice []byte
 	upperSlice  []byte
 	incPin      *atomic.Int64
-	meta        PartitionMeta
-	hidden      bool
-	closed      bool
+
+	// stateMu guards meta, hidden, createdWriteSeq, and per-handle closed flags.
+	stateMu         lockrank.RWMutex[lockrank.PebblePoolState]
+	meta            PartitionMeta
+	hidden          bool
+	createdWriteSeq uint64
 }
 
-func newPartitionHandle(d *DB, groupID uint32, partID partition.PartitionID, meta PartitionMeta) (*PartitionHandle, error) {
+func newPartitionIncState(partID partition.PartitionID, meta PartitionMeta, pin *atomic.Int64, createdWriteSeq uint64) (*partitionIncState, error) {
 	lower, err := DataLowerBound(partID, meta.Incarnation)
 	if err != nil {
 		return nil, err
@@ -58,21 +47,59 @@ func newPartitionHandle(d *DB, groupID uint32, partID partition.PartitionID, met
 	if err != nil {
 		return nil, err
 	}
-	h := &PartitionHandle{
-		db:          d,
-		groupID:     groupID,
-		partID:      partID,
-		batch:       d.pebble.NewBatch(),
-		incarnation: meta.Incarnation,
-		incPin:      new(atomic.Int64),
-		meta:        meta,
-		hidden:      meta.State == StateDeleted,
+	if pin == nil {
+		pin = new(atomic.Int64)
 	}
-	copy(h.prefix[:], lower)
-	copy(h.upper[:], upper)
-	h.prefixSlice = h.prefix[:]
-	h.upperSlice = h.upper[:]
-	return h, nil
+	st := &partitionIncState{
+		incarnation:     meta.Incarnation,
+		incPin:          pin,
+		meta:            meta,
+		hidden:          meta.State == StateDeleted,
+		createdWriteSeq: createdWriteSeq,
+	}
+	copy(st.prefix[:], lower)
+	copy(st.upper[:], upper)
+	st.prefixSlice = st.prefix[:]
+	st.upperSlice = st.upper[:]
+	return st, nil
+}
+
+// PartitionHandle provides concurrency-safe, prefix-isolated access to one
+// logical partition (groupID, partID) bound to a specific incarnation inside a DB.
+//
+// Each incarnation owns its own shared applyMu while each handle owns a
+// reusable *pebble.Batch so sibling partitions apply concurrently without
+// cross-partition head-of-line blocking, and sibling handles for the same
+// incarnation serialize cleanly with a single canonical PartitionMeta.
+type PartitionHandle struct {
+	db      *DB
+	groupID uint32
+	partID  partition.PartitionID
+	shared  *partitionIncState
+
+	// Guarded by shared.applyMu:
+	batch              *pebble.Batch
+	hideApplied        bool
+	hideFlushed        bool
+	hideReclaimedEpoch uint64
+	hideGroupLSN       uint64
+
+	// Guarded by shared.stateMu:
+	closed bool
+}
+
+func newPartitionHandle(d *DB, groupID uint32, partID partition.PartitionID, meta PartitionMeta) (*PartitionHandle, error) {
+	st, err := newPartitionIncState(partID, meta, nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &PartitionHandle{
+		db:      d,
+		groupID: groupID,
+		partID:  partID,
+		batch:   d.pebble.NewBatch(),
+		shared:  st,
+	}, nil
 }
 
 // CreatePartition allocates a fresh monotonic incarnation and creates a new
@@ -129,18 +156,13 @@ func (d *DB) CreatePartition(_ context.Context, groupID uint32, partID partition
 		_ = b.Close()
 		return nil, err
 	}
-	_, applyErr := d.applyBatch(b)
+	createSeq, applyErr := d.applyBatch(b)
 	_ = b.Close()
 	if applyErr != nil {
 		return nil, applyErr
 	}
 
-	h, err := newPartitionHandle(d, groupID, partID, meta)
-	if err != nil {
-		return nil, err
-	}
-	d.registerHandleLocked(h)
-	return h, nil
+	return d.openHandleLocked(groupID, partID, meta, createSeq)
 }
 
 // OpenPartition opens an existing active or frozen partition at (groupID, partID).
@@ -164,12 +186,7 @@ func (d *DB) OpenPartition(groupID uint32, partID partition.PartitionID) (*Parti
 	if !found || meta.State == StateDeleted {
 		return nil, fmt.Errorf("%w: group=%d part=%d", ErrPartitionNotFound, groupID, partID)
 	}
-	h, err := newPartitionHandle(d, groupID, partID, meta)
-	if err != nil {
-		return nil, err
-	}
-	d.registerHandleLocked(h)
-	return h, nil
+	return d.openHandleLocked(groupID, partID, meta, 0)
 }
 
 // OpenOrCreatePartition opens an existing active/frozen partition or atomically
@@ -191,12 +208,7 @@ func (d *DB) OpenOrCreatePartition(_ context.Context, groupID uint32, partID par
 		return nil, err
 	}
 	if found && existing.State != StateDeleted {
-		h, err := newPartitionHandle(d, groupID, partID, existing)
-		if err != nil {
-			return nil, err
-		}
-		d.registerHandleLocked(h)
-		return h, nil
+		return d.openHandleLocked(groupID, partID, existing, 0)
 	}
 	if d.nextIncarnation >= math.MaxUint64-1 {
 		return nil, ErrIncarnationExhaust
@@ -230,18 +242,13 @@ func (d *DB) OpenOrCreatePartition(_ context.Context, groupID uint32, partID par
 		_ = b.Close()
 		return nil, err
 	}
-	_, applyErr := d.applyBatch(b)
+	createSeq, applyErr := d.applyBatch(b)
 	_ = b.Close()
 	if applyErr != nil {
 		return nil, applyErr
 	}
 
-	h, err := newPartitionHandle(d, groupID, partID, meta)
-	if err != nil {
-		return nil, err
-	}
-	d.registerHandleLocked(h)
-	return h, nil
+	return d.openHandleLocked(groupID, partID, meta, createSeq)
 }
 
 // RecordPartitionTombstone durably records or raises ReclaimedBelowEpoch on
@@ -309,8 +316,19 @@ func (d *DB) RecordPartitionTombstone(_ context.Context, groupID uint32, partID 
 	if err := b.Set(EncodePartMetaKey(&mkBuf, groupID, partID), mv, nil); err != nil {
 		return err
 	}
-	_, err = d.applyBatch(b)
-	return err
+	if _, err := d.applyBatch(b); err != nil {
+		return err
+	}
+	if found && existing.State != StateDeleted {
+		if st := d.incStates[incKey{partID: partID, inc: existing.Incarnation}]; st != nil {
+			st.stateMu.Lock()
+			if reclaimedBelowEpoch > st.meta.ReclaimedBelowEpoch {
+				st.meta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+			}
+			st.stateMu.Unlock()
+		}
+	}
+	return nil
 }
 
 // ClearGroupTombstones removes all StateDeleted [0x01][groupID][*] tombstone
@@ -404,36 +422,36 @@ func (h *PartitionHandle) PartitionID() partition.PartitionID { return h.partID 
 
 // Incarnation returns the immutable physical incarnation bound to this handle.
 func (h *PartitionHandle) Incarnation() uint64 {
-	h.stateMu.RLock()
-	inc := h.incarnation
-	h.stateMu.RUnlock()
+	h.shared.stateMu.RLock()
+	inc := h.shared.incarnation
+	h.shared.stateMu.RUnlock()
 	return inc
 }
 
 // Meta returns the handle's latest committed PartitionMeta.
 func (h *PartitionHandle) Meta() PartitionMeta {
-	h.stateMu.RLock()
-	m := h.meta
-	h.stateMu.RUnlock()
+	h.shared.stateMu.RLock()
+	m := h.shared.meta
+	h.shared.stateMu.RUnlock()
 	return m
 }
 
 // Close releases the handle's reusable Pebble batch and unregisters it from the
 // DB handle registry. It does NOT hide or delete the partition's data or metadata.
 func (h *PartitionHandle) Close() error {
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
+	h.shared.applyMu.Lock()
+	defer h.shared.applyMu.Unlock()
 
 	h.db.incMu.Lock()
-	h.stateMu.Lock()
+	h.shared.stateMu.Lock()
 	if h.closed {
-		h.stateMu.Unlock()
+		h.shared.stateMu.Unlock()
 		h.db.incMu.Unlock()
 		return nil
 	}
 	h.closed = true
-	wasHidden := h.hidden
-	h.stateMu.Unlock()
+	wasHidden := h.shared.hidden
+	h.shared.stateMu.Unlock()
 	h.db.unregisterHandleLocked(h, wasHidden)
 	h.db.incMu.Unlock()
 
@@ -581,23 +599,23 @@ func mergeControlMeta(curMeta PartitionMeta, inc uint64, meta PartitionMeta, gro
 		return PartitionMeta{}, fmt.Errorf("%w: meta epoch=%d < current epoch=%d", ErrStaleEpoch, meta.OwnershipEpoch, curMeta.OwnershipEpoch)
 	}
 	if curMeta.State == StateFrozen {
-		switch meta.State {
-		case StateActive:
-			// Unfreezing requires a strictly higher OwnershipEpoch than the epoch
-			// at which the partition was frozen (or current epoch if FrozenEpoch == 0).
-			minEpoch := curMeta.FrozenEpoch
-			if minEpoch == 0 {
-				minEpoch = curMeta.OwnershipEpoch
-			}
-			if meta.OwnershipEpoch <= minEpoch {
-				return PartitionMeta{}, fmt.Errorf("%w: unfreeze requires OwnershipEpoch > %d (got %d)", ErrStaleEpoch, minEpoch, meta.OwnershipEpoch)
-			}
-		case StateFrozen:
+		if meta.State == StateFrozen {
 			if meta.FrozenAtSeq == 0 {
 				meta.FrozenAtSeq = curMeta.FrozenAtSeq
 			}
 			if meta.FrozenEpoch == 0 {
 				meta.FrozenEpoch = curMeta.FrozenEpoch
+			}
+		} else {
+			// Leaving StateFrozen (to StateActive or StateStaging) requires a
+			// strictly higher OwnershipEpoch than the epoch at which the
+			// partition was frozen (or current epoch if FrozenEpoch == 0).
+			minEpoch := curMeta.FrozenEpoch
+			if minEpoch == 0 {
+				minEpoch = curMeta.OwnershipEpoch
+			}
+			if meta.OwnershipEpoch <= minEpoch {
+				return PartitionMeta{}, fmt.Errorf("%w: leaving StateFrozen requires OwnershipEpoch > %d (got %d)", ErrStaleEpoch, minEpoch, meta.OwnershipEpoch)
 			}
 		}
 	}
@@ -632,8 +650,8 @@ func mergeControlMeta(curMeta PartitionMeta, inc uint64, meta PartitionMeta, gro
 // ErrPartitionDeleted. Preserves OwnershipEpoch when meta.OwnershipEpoch == 0
 // and rejects meta.OwnershipEpoch < current with ErrStaleEpoch.
 func (h *PartitionHandle) Apply(fn func(w *PartitionWriter) error, meta PartitionMeta, groupAppliedLSN uint64) error {
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
+	h.shared.applyMu.Lock()
+	defer h.shared.applyMu.Unlock()
 
 	if err := h.db.acquireOp(); err != nil {
 		return err
@@ -647,20 +665,20 @@ func (h *PartitionHandle) Apply(fn func(w *PartitionWriter) error, meta Partitio
 	h.db.incMu.RLock()
 	defer h.db.incMu.RUnlock()
 
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	if h.closed {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return ErrClosed
 	}
-	if h.hidden {
-		h.stateMu.RUnlock()
+	if h.shared.hidden {
+		h.shared.stateMu.RUnlock()
 		return ErrPartitionDeleted
 	}
-	inc := h.incarnation
-	prefix := h.prefix
-	upper := h.upper
-	curMeta := h.meta
-	h.stateMu.RUnlock()
+	inc := h.shared.incarnation
+	prefix := h.shared.prefix
+	upper := h.shared.upper
+	curMeta := h.shared.meta
+	h.shared.stateMu.RUnlock()
 
 	merged, err := mergeApplyMeta(curMeta, inc, meta, groupAppliedLSN)
 	if err != nil {
@@ -721,9 +739,9 @@ func (h *PartitionHandle) Apply(fn func(w *PartitionWriter) error, meta Partitio
 		advanceAtomicMax(&gs.lsn, groupAppliedLSN)
 	}
 
-	h.stateMu.Lock()
-	h.meta = meta
-	h.stateMu.Unlock()
+	h.shared.stateMu.Lock()
+	h.shared.meta = meta
+	h.shared.stateMu.Unlock()
 	return nil
 }
 
@@ -733,8 +751,8 @@ func (h *PartitionHandle) Apply(fn func(w *PartitionWriter) error, meta Partitio
 // to bump OwnershipEpoch or transition StateFrozen -> StateActive when
 // OwnershipEpoch increases).
 func (h *PartitionHandle) ApplyControlMeta(meta PartitionMeta, groupAppliedLSN uint64) error {
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
+	h.shared.applyMu.Lock()
+	defer h.shared.applyMu.Unlock()
 
 	if err := h.db.acquireOp(); err != nil {
 		return err
@@ -744,18 +762,18 @@ func (h *PartitionHandle) ApplyControlMeta(meta PartitionMeta, groupAppliedLSN u
 	h.db.incMu.RLock()
 	defer h.db.incMu.RUnlock()
 
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	if h.closed {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return ErrClosed
 	}
-	if h.hidden {
-		h.stateMu.RUnlock()
+	if h.shared.hidden {
+		h.shared.stateMu.RUnlock()
 		return ErrPartitionDeleted
 	}
-	inc := h.incarnation
-	curMeta := h.meta
-	h.stateMu.RUnlock()
+	inc := h.shared.incarnation
+	curMeta := h.shared.meta
+	h.shared.stateMu.RUnlock()
 
 	merged, err := mergeControlMeta(curMeta, inc, meta, groupAppliedLSN)
 	if err != nil {
@@ -805,9 +823,9 @@ func (h *PartitionHandle) ApplyControlMeta(meta PartitionMeta, groupAppliedLSN u
 		advanceAtomicMax(&gs.lsn, groupAppliedLSN)
 	}
 
-	h.stateMu.Lock()
-	h.meta = meta
-	h.stateMu.Unlock()
+	h.shared.stateMu.Lock()
+	h.shared.meta = meta
+	h.shared.stateMu.Unlock()
 	return nil
 }
 
@@ -824,31 +842,31 @@ func (h *PartitionHandle) Unfreeze(newEpoch uint64, groupAppliedLSN uint64) erro
 }
 
 // acquirePinnedRead checks handle liveness and pins (partID, inc) + DB op
-// atomically under h.stateMu.RLock using lock-free atomics (zero DB-wide
+// atomically under h.shared.stateMu.RLock using lock-free atomics (zero DB-wide
 // mutexes) so HideAndScheduleReclaim / replacement + RunReclaimOnce cannot
 // reclaim the incarnation before the caller finishes.
 func (h *PartitionHandle) acquirePinnedRead() (prefix, upper [DataPrefixLen]byte, prefixSlice, upperSlice []byte, inc uint64, pin *atomic.Int64, err error) {
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	if h.closed {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return prefix, upper, nil, nil, 0, nil, ErrClosed
 	}
-	if h.hidden {
-		h.stateMu.RUnlock()
+	if h.shared.hidden {
+		h.shared.stateMu.RUnlock()
 		return prefix, upper, nil, nil, 0, nil, ErrPartitionDeleted
 	}
 	if err := h.db.acquireOp(); err != nil {
-		h.stateMu.RUnlock()
+		h.shared.stateMu.RUnlock()
 		return prefix, upper, nil, nil, 0, nil, err
 	}
-	pin = h.incPin
+	pin = h.shared.incPin
 	pin.Add(1)
-	inc = h.incarnation
-	prefix = h.prefix
-	upper = h.upper
-	prefixSlice = h.prefixSlice
-	upperSlice = h.upperSlice
-	h.stateMu.RUnlock()
+	inc = h.shared.incarnation
+	prefix = h.shared.prefix
+	upper = h.shared.upper
+	prefixSlice = h.shared.prefixSlice
+	upperSlice = h.shared.upperSlice
+	h.shared.stateMu.RUnlock()
 	return prefix, upper, prefixSlice, upperSlice, inc, pin, nil
 }
 
@@ -1195,14 +1213,40 @@ type PartitionSnapshot struct {
 }
 
 // NewSnapshot opens a consistent snapshot pinned to this partition incarnation.
+// Calling pebble.NewSnapshot while still holding h.shared.stateMu.RLock ensures
+// linearizability against HideAndScheduleReclaimWithMeta and ImportPartition
+// replacement (both of which acquire stateMu.Lock and set hidden=true strictly
+// before applying [0x01]=StateDeleted/newInc to Pebble), so any returned
+// snapshot is guaranteed to capture a Pebble cut where this incarnation is live.
 func (h *PartitionHandle) NewSnapshot() (*PartitionSnapshot, error) {
-	prefix, upperBound, prefixSlice, upperSlice, inc, pin, err := h.acquirePinnedRead()
-	if err != nil {
+	h.shared.stateMu.RLock()
+	if h.closed {
+		h.shared.stateMu.RUnlock()
+		return nil, ErrClosed
+	}
+	if h.shared.hidden {
+		h.shared.stateMu.RUnlock()
+		return nil, ErrPartitionDeleted
+	}
+	if err := h.db.acquireOp(); err != nil {
+		h.shared.stateMu.RUnlock()
 		return nil, err
 	}
+	pin := h.shared.incPin
+	pin.Add(1)
+	inc := h.shared.incarnation
+	prefix := h.shared.prefix
+	upperBound := h.shared.upper
+	prefixSlice := h.shared.prefixSlice
+	upperSlice := h.shared.upperSlice
+
 	var snap *pebble.Snapshot
 	ok := false
+	unlocked := false
 	defer func() {
+		if !unlocked {
+			h.shared.stateMu.RUnlock()
+		}
 		if !ok {
 			if snap != nil {
 				_ = snap.Close()
@@ -1212,6 +1256,8 @@ func (h *PartitionHandle) NewSnapshot() (*PartitionSnapshot, error) {
 		}
 	}()
 	snap = h.db.pebble.NewSnapshot()
+	h.shared.stateMu.RUnlock()
+	unlocked = true
 	ok = true
 	return &PartitionSnapshot{
 		snap:        snap,
@@ -1247,6 +1293,9 @@ func (s *PartitionSnapshot) ReadMeta() (PartitionMeta, error) {
 	}
 	if cerr != nil {
 		return PartitionMeta{}, cerr
+	}
+	if m.State == StateDeleted || m.Incarnation != s.inc {
+		return PartitionMeta{}, ErrPartitionDeleted
 	}
 	return m, nil
 }
@@ -1339,17 +1388,17 @@ func (h *PartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context, re
 	}
 	start := h.db.clock.MonoNow()
 
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
+	h.shared.applyMu.Lock()
+	defer h.shared.applyMu.Unlock()
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	h.stateMu.RLock()
+	h.shared.stateMu.RLock()
 	isClosed := h.closed
-	isHidden := h.hidden
-	h.stateMu.RUnlock()
+	isHidden := h.shared.hidden
+	h.shared.stateMu.RUnlock()
 
 	if isClosed {
 		return ErrClosed
@@ -1362,6 +1411,16 @@ func (h *PartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context, re
 			return err
 		}
 		defer h.db.releaseOp()
+
+		// Live retry after a failed flush: if the caller supplied a higher
+		// reclaimedBelowEpoch or groupAppliedLSN, apply a monotonic metadata
+		// update batch before flushing so retries never drop higher bounds.
+		if reclaimedBelowEpoch > h.hideReclaimedEpoch || groupAppliedLSN > h.hideGroupLSN {
+			if err := h.applyHideRetryMetaUpdate(reclaimedBelowEpoch, groupAppliedLSN); err != nil {
+				return err
+			}
+		}
+
 		if err := h.db.FlushContext(ctx); err != nil {
 			return err
 		}
@@ -1387,35 +1446,35 @@ func (h *PartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context, re
 		h.db.incMu.Lock()
 		defer h.db.incMu.Unlock()
 
-		h.stateMu.RLock()
+		h.shared.stateMu.RLock()
 		if h.closed {
-			h.stateMu.RUnlock()
+			h.shared.stateMu.RUnlock()
 			return ErrClosed
 		}
-		if h.hidden {
-			h.stateMu.RUnlock()
+		if h.shared.hidden {
+			h.shared.stateMu.RUnlock()
 			return ErrPartitionDeleted
 		}
-		oldInc := h.incarnation
-		deletedMeta := h.meta
-		h.stateMu.RUnlock()
+		oldInc := h.shared.incarnation
+		deletedMeta := h.shared.meta
+		h.shared.stateMu.RUnlock()
 
 		persisted, found, err := h.db.readPartitionMetaUnchecked(h.groupID, h.partID)
 		if err != nil {
 			return err
 		}
 		if !found || persisted.State == StateDeleted {
-			h.db.hideRegisteredHandlesLocked(h.partID, oldInc)
-			h.stateMu.Lock()
-			h.hidden = true
-			h.stateMu.Unlock()
+			h.db.hideIncStateLocked(h.partID, oldInc)
+			h.shared.stateMu.Lock()
+			h.shared.hidden = true
+			h.shared.stateMu.Unlock()
 			return ErrPartitionDeleted
 		}
 		if persisted.Incarnation != oldInc {
-			h.db.hideRegisteredHandlesLocked(h.partID, oldInc)
-			h.stateMu.Lock()
-			h.hidden = true
-			h.stateMu.Unlock()
+			h.db.hideIncStateLocked(h.partID, oldInc)
+			h.shared.stateMu.Lock()
+			h.shared.hidden = true
+			h.shared.stateMu.Unlock()
 			return fmt.Errorf("%w: handle inc=%d persisted inc=%d", ErrIncarnationMismatch, oldInc, persisted.Incarnation)
 		}
 
@@ -1474,14 +1533,14 @@ func (h *PartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context, re
 			}
 		}
 
-		// Mark all registered handles for (partID, oldInc) hidden BEFORE
+		// Mark the shared incarnation state for (partID, oldInc) hidden BEFORE
 		// writing [0x02] to Pebble so no new reader can pin oldInc after [0x02]
 		// becomes visible. Roll back if applyBatch fails or panics.
-		transitioned := h.db.hideRegisteredHandlesLocked(h.partID, oldInc)
+		transitioned := h.db.hideIncStateLocked(h.partID, oldInc)
 		applied := false
 		defer func() {
 			if !applied {
-				restoreHiddenHandlesLocked(transitioned)
+				restoreHiddenIncStateLocked(transitioned)
 			}
 		}()
 
@@ -1492,11 +1551,13 @@ func (h *PartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context, re
 			advanceAtomicMax(&gs.lsn, groupAppliedLSN)
 		}
 		applied = true
-		h.stateMu.Lock()
-		h.hidden = true
-		h.meta = deletedMeta
-		h.stateMu.Unlock()
+		h.shared.stateMu.Lock()
+		h.shared.hidden = true
+		h.shared.meta = deletedMeta
+		h.shared.stateMu.Unlock()
 		h.hideApplied = true
+		h.hideReclaimedEpoch = deletedMeta.ReclaimedBelowEpoch
+		h.hideGroupLSN = groupAppliedLSN
 		return nil
 	}(); err != nil {
 		return err
@@ -1512,6 +1573,112 @@ func (h *PartitionHandle) HideAndScheduleReclaimWithMeta(ctx context.Context, re
 	durNS := int64(h.db.clock.MonoNow() - start)
 	h.db.logicalHides.Add(1)
 	h.db.lastLogicalHideNS.Store(durNS)
+	return nil
+}
+
+// applyHideRetryMetaUpdate monotonically raises [0x01].ReclaimedBelowEpoch and
+// [0x00][groupID] when HideAndScheduleReclaimWithMeta is retried with higher
+// bounds after an earlier flush failure. Caller holds h.shared.applyMu and
+// h.db.acquireOp().
+func (h *PartitionHandle) applyHideRetryMetaUpdate(reclaimedBelowEpoch uint64, groupAppliedLSN uint64) error {
+	h.db.incMu.Lock()
+	defer h.db.incMu.Unlock()
+
+	oldInc := h.shared.incarnation
+	persisted, found, err := h.db.readPartitionMetaUnchecked(h.groupID, h.partID)
+	if err != nil {
+		return err
+	}
+
+	b := h.batch
+	b.Reset()
+	defer b.Reset()
+
+	var (
+		updatedMeta   PartitionMeta
+		wrotePartMeta bool
+		syncLiveState *partitionIncState
+	)
+	if found {
+		updatedMeta = persisted
+		updatedMeta.Version = PartitionMetaVersion
+		if persisted.Incarnation == oldInc && persisted.State == StateDeleted {
+			if reclaimedBelowEpoch > updatedMeta.ReclaimedBelowEpoch {
+				updatedMeta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+				wrotePartMeta = true
+			}
+			if groupAppliedLSN > updatedMeta.AppliedGroupLSN {
+				updatedMeta.AppliedGroupLSN = groupAppliedLSN
+				wrotePartMeta = true
+			}
+		} else if reclaimedBelowEpoch > updatedMeta.ReclaimedBelowEpoch {
+			updatedMeta.ReclaimedBelowEpoch = reclaimedBelowEpoch
+			wrotePartMeta = true
+			if persisted.State != StateDeleted {
+				syncLiveState = h.db.incStates[incKey{partID: h.partID, inc: persisted.Incarnation}]
+			}
+		}
+		if wrotePartMeta {
+			var mkBuf [PartMetaKeyLen]byte
+			var mvBuf [partMetaValLen]byte
+			mv, err := EncodePartMeta(&mvBuf, updatedMeta)
+			if err != nil {
+				return err
+			}
+			if err := b.Set(EncodePartMetaKey(&mkBuf, h.groupID, h.partID), mv, nil); err != nil {
+				return err
+			}
+		}
+	}
+
+	var gs *groupLSNState
+	if groupAppliedLSN > h.hideGroupLSN {
+		gs, err = h.db.groupLSNEntry(h.groupID)
+		if err != nil {
+			return err
+		}
+		gs.mu.Lock()
+		defer gs.mu.Unlock()
+		if groupAppliedLSN > gs.lsn.Load() {
+			var gkBuf [GroupMetaKeyLen]byte
+			var gvBuf [groupMetaValLen]byte
+			if err := b.Set(
+				EncodeGroupMetaKey(&gkBuf, h.groupID),
+				EncodeGroupMeta(&gvBuf, GroupMeta{AppliedGroupLSN: groupAppliedLSN}),
+				nil,
+			); err != nil {
+				return err
+			}
+		}
+	}
+
+	if b.Count() > 0 {
+		if _, err := h.db.applyBatch(b); err != nil {
+			return err
+		}
+	}
+	if gs != nil {
+		advanceAtomicMax(&gs.lsn, groupAppliedLSN)
+	}
+	if wrotePartMeta {
+		if persisted.Incarnation == oldInc && persisted.State == StateDeleted {
+			h.shared.stateMu.Lock()
+			h.shared.meta = updatedMeta
+			h.shared.stateMu.Unlock()
+		} else if syncLiveState != nil {
+			syncLiveState.stateMu.Lock()
+			if updatedMeta.ReclaimedBelowEpoch > syncLiveState.meta.ReclaimedBelowEpoch {
+				syncLiveState.meta.ReclaimedBelowEpoch = updatedMeta.ReclaimedBelowEpoch
+			}
+			syncLiveState.stateMu.Unlock()
+		}
+	}
+	if reclaimedBelowEpoch > h.hideReclaimedEpoch {
+		h.hideReclaimedEpoch = reclaimedBelowEpoch
+	}
+	if groupAppliedLSN > h.hideGroupLSN {
+		h.hideGroupLSN = groupAppliedLSN
+	}
 	return nil
 }
 
@@ -1584,17 +1751,17 @@ func (d *DB) ApplyGroupBatch(
 	defer func() {
 		for i := locked - 1; i >= 0; i-- {
 			if i == 0 {
-				sorted[i].applyMu.Unlock()
+				sorted[i].shared.applyMu.Unlock()
 			} else {
-				sorted[i].applyMu.unlockOrdered()
+				sorted[i].shared.applyMu.unlockOrdered()
 			}
 		}
 	}()
 	for i, h := range sorted {
 		if i == 0 {
-			h.applyMu.Lock()
+			h.shared.applyMu.Lock()
 		} else {
-			h.applyMu.lockOrdered(sorted[i-1].partID, h.partID)
+			h.shared.applyMu.lockOrdered(sorted[i-1].partID, h.partID)
 		}
 		locked++
 	}
@@ -1613,24 +1780,24 @@ func (d *DB) ApplyGroupBatch(
 	origMetas := make(map[partition.PartitionID]PartitionMeta, len(sorted))
 	origIncs := make(map[partition.PartitionID]uint64, len(sorted))
 	for _, h := range sorted {
-		h.stateMu.RLock()
+		h.shared.stateMu.RLock()
 		if h.closed {
-			h.stateMu.RUnlock()
+			h.shared.stateMu.RUnlock()
 			return ErrClosed
 		}
-		if h.hidden || h.meta.State == StateDeleted {
-			h.stateMu.RUnlock()
+		if h.shared.hidden || h.shared.meta.State == StateDeleted {
+			h.shared.stateMu.RUnlock()
 			return ErrPartitionDeleted
 		}
-		if h.meta.State == StateFrozen {
-			h.stateMu.RUnlock()
+		if h.shared.meta.State == StateFrozen {
+			h.shared.stateMu.RUnlock()
 			return ErrPartitionFrozen
 		}
-		prefix := h.prefix
-		upper := h.upper
-		meta := h.meta
-		inc := h.incarnation
-		h.stateMu.RUnlock()
+		prefix := h.shared.prefix
+		upper := h.shared.upper
+		meta := h.shared.meta
+		inc := h.shared.incarnation
+		h.shared.stateMu.RUnlock()
 
 		gw.writers[h.partID] = &PartitionWriter{
 			batch:  b,
@@ -1660,49 +1827,21 @@ func (d *DB) ApplyGroupBatch(
 
 		var m PartitionMeta
 		if explicitMeta {
-			m = gw.metas[h.partID]
-			if m.Version == 0 {
-				m.Version = PartitionMetaVersion
-			}
-			if m.State == 0 {
-				m.State = origMeta.State
-			}
-			if m.State == StateDeleted {
-				return fmt.Errorf("%w: cannot set StateDeleted in group batch", ErrInvalidMeta)
-			}
-			if !m.State.Valid() {
-				return fmt.Errorf("%w: invalid partition state %d", ErrInvalidMeta, m.State)
-			}
-			if m.Incarnation == 0 {
-				m.Incarnation = origInc
-			}
-			if m.Incarnation != origInc {
-				return fmt.Errorf("%w: handle inc=%d meta inc=%d", ErrIncarnationMismatch, origInc, m.Incarnation)
-			}
-			if m.OwnershipEpoch == 0 {
-				m.OwnershipEpoch = origMeta.OwnershipEpoch
-			} else if m.OwnershipEpoch < origMeta.OwnershipEpoch {
-				return fmt.Errorf("%w: meta epoch=%d < current epoch=%d", ErrStaleEpoch, m.OwnershipEpoch, origMeta.OwnershipEpoch)
-			}
-			if groupAppliedLSN > 0 && m.AppliedGroupLSN == 0 {
-				m.AppliedGroupLSN = groupAppliedLSN
-			}
-			if m.AppliedGroupLSN == 0 {
-				m.AppliedGroupLSN = origMeta.AppliedGroupLSN
-			}
-			if m.AppliedPartitionSeq == 0 {
-				if mutated {
+			incoming := gw.metas[h.partID]
+			if mutated {
+				if incoming.AppliedPartitionSeq == 0 {
 					if origMeta.AppliedPartitionSeq == math.MaxUint64 {
 						return fmt.Errorf("%w: partition %d seq overflow", partition.ErrPartitionSeqOverflow, h.partID)
 					}
-					m.AppliedPartitionSeq = origMeta.AppliedPartitionSeq + 1
-				} else {
-					m.AppliedPartitionSeq = origMeta.AppliedPartitionSeq
+					incoming.AppliedPartitionSeq = origMeta.AppliedPartitionSeq + 1
+				} else if incoming.AppliedPartitionSeq <= origMeta.AppliedPartitionSeq {
+					return fmt.Errorf("%w: partition %d AppliedPartitionSeq %d <= %d", partition.ErrNonMonotonicSeq, h.partID, incoming.AppliedPartitionSeq, origMeta.AppliedPartitionSeq)
 				}
-			} else if mutated && m.AppliedPartitionSeq <= origMeta.AppliedPartitionSeq {
-				return fmt.Errorf("%w: partition %d AppliedPartitionSeq %d <= %d", partition.ErrNonMonotonicSeq, h.partID, m.AppliedPartitionSeq, origMeta.AppliedPartitionSeq)
-			} else if !mutated && m.AppliedPartitionSeq < origMeta.AppliedPartitionSeq {
-				return fmt.Errorf("%w: partition %d AppliedPartitionSeq %d < %d", partition.ErrNonMonotonicSeq, h.partID, m.AppliedPartitionSeq, origMeta.AppliedPartitionSeq)
+			}
+			var err error
+			m, err = mergeApplyMeta(origMeta, origInc, incoming, groupAppliedLSN)
+			if err != nil {
+				return err
 			}
 		} else {
 			// Stamp PartitionMeta atomically in the same batch as data writes
@@ -1766,9 +1905,9 @@ func (d *DB) ApplyGroupBatch(
 
 	for _, h := range sorted {
 		if gw.updated[h.partID] {
-			h.stateMu.Lock()
-			h.meta = gw.metas[h.partID]
-			h.stateMu.Unlock()
+			h.shared.stateMu.Lock()
+			h.shared.meta = gw.metas[h.partID]
+			h.shared.stateMu.Unlock()
 		}
 	}
 	return nil
@@ -1875,17 +2014,17 @@ func (d *DB) ApplyGroupOps(groupID uint32, groupAppliedLSN uint64, ops []GroupPa
 	defer func() {
 		for i := locked - 1; i >= 0; i-- {
 			if i == 0 {
-				ops[order[i]].Handle.applyMu.Unlock()
+				ops[order[i]].Handle.shared.applyMu.Unlock()
 			} else {
-				ops[order[i]].Handle.applyMu.unlockOrdered()
+				ops[order[i]].Handle.shared.applyMu.unlockOrdered()
 			}
 		}
 	}()
 	for i, idx := range order {
 		if i == 0 {
-			ops[idx].Handle.applyMu.Lock()
+			ops[idx].Handle.shared.applyMu.Lock()
 		} else {
-			ops[idx].Handle.applyMu.lockOrdered(ops[order[i-1]].Handle.partID, ops[idx].Handle.partID)
+			ops[idx].Handle.shared.applyMu.lockOrdered(ops[order[i-1]].Handle.partID, ops[idx].Handle.partID)
 		}
 		locked++
 	}
@@ -1914,20 +2053,20 @@ func (d *DB) ApplyGroupOps(groupID uint32, groupAppliedLSN uint64, ops []GroupPa
 	// Validate every handle and merge metadata before writing anything to the batch.
 	for k, idx := range order {
 		h := ops[idx].Handle
-		h.stateMu.RLock()
+		h.shared.stateMu.RLock()
 		if h.closed {
-			h.stateMu.RUnlock()
+			h.shared.stateMu.RUnlock()
 			return ErrClosed
 		}
-		if h.hidden {
-			h.stateMu.RUnlock()
+		if h.shared.hidden {
+			h.shared.stateMu.RUnlock()
 			return ErrPartitionDeleted
 		}
-		inc := h.incarnation
-		prefix := h.prefix
-		upper := h.upper
-		curMeta := h.meta
-		h.stateMu.RUnlock()
+		inc := h.shared.incarnation
+		prefix := h.shared.prefix
+		upper := h.shared.upper
+		curMeta := h.shared.meta
+		h.shared.stateMu.RUnlock()
 
 		merged, err := mergeApplyMeta(curMeta, inc, ops[idx].Meta, groupAppliedLSN)
 		if err != nil {
@@ -1997,9 +2136,9 @@ func (d *DB) ApplyGroupOps(groupID uint32, groupAppliedLSN uint64, ops []GroupPa
 	}
 	for k, idx := range order {
 		h := ops[idx].Handle
-		h.stateMu.Lock()
-		h.meta = states[k].merged
-		h.stateMu.Unlock()
+		h.shared.stateMu.Lock()
+		h.shared.meta = states[k].merged
+		h.shared.stateMu.Unlock()
 	}
 	return nil
 }
