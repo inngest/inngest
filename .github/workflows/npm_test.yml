@@ -47,6 +47,7 @@ jobs:
           SKIP_POSTINSTALL: 1
       - run: npm version ${{ steps.version.outputs.version }}
       - run: npm run build
+      - run: npm test
       - name: Trigger postinstall
         run: npm install --foreground-scripts
         env:
