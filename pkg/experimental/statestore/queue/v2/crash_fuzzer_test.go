@@ -1669,8 +1669,7 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 		enqSeq  uint64
 	}
 	groupRows := make(map[groupCoord]struct{})
-	pebbleGroupCancels := make(map[uint64]uint64) // legacy 0x7C|0x02 (must stay empty!)
-	pebbleBulkCancels := make(map[uint64]uint64)  // qid -> maxCancelSeq
+	pebbleBulkCancels := make(map[uint64]uint64) // qid -> maxCancelSeq
 	pebbleWinBulkCancels := make(map[uint64][]coldstore.WindowedBulkCancel)
 	var rawAppliedCutSeq uint64
 	var rawAppliedCutGen uint64
@@ -1740,18 +1739,9 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 				continue
 			}
 			switch k[1] {
-			case coldstore.MetaSubtypeGroupCancel:
-				gHash, derr := coldstore.DecodeGroupCancelKey(k)
-				if derr != nil {
-					_ = it.Close()
-					fail("DecodeGroupCancelKey: %v", derr)
-				}
-				seq, verr := coldstore.DecodeCancelVal(it.Value())
-				if verr != nil {
-					_ = it.Close()
-					fail("DecodeCancelVal(group): %v", verr)
-				}
-				pebbleGroupCancels[gHash] = seq
+			case 0x02:
+				_ = it.Close()
+				fail("unexpected removed 0x7C|0x02 group cancel tombstone in Pebble")
 			case coldstore.MetaSubtypeBulkCancel:
 				qid, derr := coldstore.DecodeBulkCancelKey(k)
 				if derr != nil {
@@ -1798,10 +1788,6 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 		fail("raw Pebble iter error: %v", ierr)
 	}
 	_ = it.Close()
-
-	if len(pebbleGroupCancels) != 0 {
-		fail("unexpected legacy 0x7C|0x02 group cancel tombstones in Pebble: count=%d", len(pebbleGroupCancels))
-	}
 
 	// 1a. Every 0x79 row MUST have an exact matching 0x7B row (with matching QueueID & 16B GroupID).
 	for oc, ov := range orderRows {
@@ -1920,12 +1906,7 @@ func (h *singleCutFuzzHarness) assertFullStorageInvariants(phase fuzzCheckPhase,
 			rawAppliedCutSeq, rawAppliedCutGen, appliedCutSeq, appliedCutGen)
 	}
 
-	// Durable Pebble 0x7C group/bulk cancels must NEVER exceed checkpointSeq.
-	for gHash, cseq := range pebbleGroupCancels {
-		if cseq > ckptSeq {
-			fail("Pebble 0x7C|0x02 groupCancel hash=%d has seq=%d > checkpointSeq=%d", gHash, cseq, ckptSeq)
-		}
-	}
+	// Durable Pebble 0x7C bulk cancels must NEVER exceed checkpointSeq.
 	for qid, cseq := range pebbleBulkCancels {
 		if cseq > ckptSeq {
 			fail("Pebble 0x7C|0x03 bulkCancel qid=%d has seq=%d > checkpointSeq=%d", qid, cseq, ckptSeq)

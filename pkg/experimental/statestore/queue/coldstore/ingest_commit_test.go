@@ -99,7 +99,7 @@ func TestFailedIngestRacesWithRemoval(t *testing.T) {
 		"cancel before prune": func(h *accountingHarness) {
 			h.store.metaMu.Lock()
 			defer h.store.metaMu.Unlock()
-			h.store.groupCancels[GroupIDHash64(makeTestGroupID(accountingGroup))] = items
+			h.store.bulkCancels[1] = items
 		},
 		"delete and put again": func(h *accountingHarness) {
 			h.del(1)

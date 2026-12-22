@@ -300,7 +300,7 @@ func TestA18FixA_RestoreFromCheckpointCutDivergence(t *testing.T) {
 		}
 	})
 
-	t.Run("Legacy32ByteStoreMetaCompatAndSkewReject", func(t *testing.T) {
+	t.Run("Reject32ByteStoreMetaOnOpen", func(t *testing.T) {
 		ctx := context.Background()
 		clk := sim.NewSimClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 		r := newTestReplica(t, 8806, clk, 88, 1, RolePrimary, func(c *Config) {
@@ -324,43 +324,25 @@ func TestA18FixA_RestoreFromCheckpointCutDivergence(t *testing.T) {
 		}
 		meta := r.cstore.StoreMeta()
 
-		writeLegacyMeta := func(appliedWAL uint64) {
-			t.Helper()
-			var smK [coldstore.StoreMetaKeyLen]byte
-			var legacy [coldstore.LegacyStoreMetaValLen]byte
-			binary.BigEndian.PutUint64(legacy[0:8], appliedWAL)
-			binary.BigEndian.PutUint64(legacy[8:16], meta.NextQueueID)
-			binary.BigEndian.PutUint64(legacy[16:24], meta.DurableDeltaSeq)
-			binary.BigEndian.PutUint64(legacy[24:32], meta.NextSegID)
-			var cutK [coldstore.AppliedCutSeqKeyLen]byte
-			if err := r.idxSpy.Apply(func(w coldstore.IndexWriter) error {
-				if err := w.Set(coldstore.EncodeStoreMetaKey(&smK), legacy[:]); err != nil {
-					return err
-				}
-				return w.Delete(coldstore.EncodeAppliedCutSeqKey(&cutK))
-			}, 0); err != nil {
-				t.Fatalf("write legacy StoreMeta: %v", err)
-			}
-			if err := r.idxSpy.Flush(ctx); err != nil {
-				t.Fatalf("Flush: %v", err)
-			}
+		_ = r.part.Close()
+		_ = r.cstore.Close()
+		_ = r.clog.Close()
+
+		var smK [coldstore.StoreMetaKeyLen]byte
+		var legacy [32]byte
+		binary.BigEndian.PutUint64(legacy[0:8], info.CheckpointWALSeq)
+		binary.BigEndian.PutUint64(legacy[8:16], meta.NextQueueID)
+		binary.BigEndian.PutUint64(legacy[16:24], meta.DurableDeltaSeq)
+		binary.BigEndian.PutUint64(legacy[24:32], meta.NextSegID)
+		if err := r.idxSpy.Apply(func(w coldstore.IndexWriter) error {
+			return w.Set(coldstore.EncodeStoreMetaKey(&smK), legacy[:])
+		}, 0); err != nil {
+			t.Fatalf("write 32-byte StoreMeta: %v", err)
+		}
+		if err := r.idxSpy.Flush(ctx); err != nil {
+			t.Fatalf("Flush: %v", err)
 		}
 
-		// Case 1: Legacy 32-byte StoreMeta with AppliedWALSeq == ckptWALSeq -> accepted.
-		_ = r.part.Close()
-		_ = r.cstore.Close()
-		_ = r.clog.Close()
-		writeLegacyMeta(info.CheckpointWALSeq)
-		crashAndReopenWithSpies(t, r, 88, 1, RolePrimary, func(c *Config) {
-			c.DirectColdLeadMS = 1_000
-			c.OnEnvelope = func(partition.MutationEnvelope) error { return nil }
-		})
-
-		// Case 2: Legacy 32-byte StoreMeta with AppliedWALSeq < ckptWALSeq -> rejected.
-		_ = r.part.Close()
-		_ = r.cstore.Close()
-		_ = r.clog.Close()
-		writeLegacyMeta(info.CheckpointWALSeq - 1)
 		clog2, err := coldlog.Open(coldlog.Config{
 			FS:          r.fs,
 			Clock:       clk,
@@ -378,87 +360,11 @@ func TestA18FixA_RestoreFromCheckpointCutDivergence(t *testing.T) {
 			Index:   r.idxSpy,
 			Clock:   clk,
 		})
-		if err != nil {
-			t.Fatalf("coldstore.Open: %v", err)
+		if cs2 != nil {
+			_ = cs2.Close()
 		}
-		defer cs2.Close()
-		_, err = Open(ctx, Config{
-			PartitionID:      88,
-			OwnershipEpoch:   1,
-			Role:             RolePrimary,
-			ColdStore:        cs2,
-			Index:            r.idxSpy,
-			FS:               r.fs,
-			Clock:            clk,
-			DirectColdLeadMS: 1_000,
-		})
-		if !errors.Is(err, ErrCheckpointCutDiverged) || !errors.Is(err, shard.ErrNeedsCatchup) {
-			t.Fatalf("Open with stale legacy 32B StoreMeta = %v, want ErrCheckpointCutDiverged / shard.ErrNeedsCatchup", err)
-		}
-		_ = cs2.Close()
-		_ = clog2.Close()
-
-		// Case 3: Genuine 32-byte legacy StoreMeta upgraded via PurgeAboveSeq(0)
-		// becomes 40-byte non-legacy and MUST reject split-disk checkpoint.bin
-		// even when AppliedWALSeq >= ckptWALSeq.
-		writeLegacyMeta(info.CheckpointWALSeq + 5)
-		clog3, err := coldlog.Open(coldlog.Config{
-			FS:          r.fs,
-			Clock:       clk,
-			IOPool:      r.ioPool,
-			ReadPool:    r.readPool,
-			PartitionID: 88,
-			Epoch:       1,
-		})
-		if err != nil {
-			t.Fatalf("coldlog.Open 3: %v", err)
-		}
-		defer clog3.Close()
-		cs3, err := coldstore.Open(coldstore.Config{
-			ColdLog:   clog3,
-			Index:     r.idxSpy,
-			Clock:     clk,
-			SingleCut: true,
-		})
-		if err != nil {
-			t.Fatalf("coldstore.Open 3: %v", err)
-		}
-		if !cs3.IsLegacyStoreMeta() {
-			t.Fatal("expected IsLegacyStoreMeta() == true before PurgeAboveSeq(0)")
-		}
-		if err := cs3.PurgeAboveSeq(ctx, 0); err != nil {
-			t.Fatalf("PurgeAboveSeq(0): %v", err)
-		}
-		if cs3.IsLegacyStoreMeta() {
-			t.Fatal("expected IsLegacyStoreMeta() == false after PurgeAboveSeq(0)")
-		}
-		_ = cs3.Close()
-
-		cs4, err := coldstore.Open(coldstore.Config{
-			ColdLog:   clog3,
-			Index:     r.idxSpy,
-			Clock:     clk,
-			SingleCut: true,
-		})
-		if err != nil {
-			t.Fatalf("coldstore.Open 4: %v", err)
-		}
-		defer cs4.Close()
-		if cs4.IsLegacyStoreMeta() {
-			t.Fatal("reopened StoreMeta after PurgeAboveSeq(0) must not be legacy")
-		}
-		_, err = Open(ctx, Config{
-			PartitionID:      88,
-			OwnershipEpoch:   1,
-			Role:             RolePrimary,
-			ColdStore:        cs4,
-			Index:            r.idxSpy,
-			FS:               r.fs,
-			Clock:            clk,
-			DirectColdLeadMS: 1_000,
-		})
-		if !errors.Is(err, ErrCheckpointCutDiverged) || !errors.Is(err, shard.ErrNeedsCatchup) {
-			t.Fatalf("Open after legacy PurgeAboveSeq(0) = %v, want ErrCheckpointCutDiverged / shard.ErrNeedsCatchup", err)
+		if !errors.Is(err, coldstore.ErrCorruptIndex) {
+			t.Fatalf("coldstore.Open with 32-byte StoreMeta = %v, want ErrCorruptIndex", err)
 		}
 	})
 
@@ -544,22 +450,16 @@ func TestA18FixA_RestoreFromCheckpointCutDivergence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("coldstore.Open: %v", err)
 		}
-		if cs2.IsLegacyStoreMeta() {
-			t.Fatal("40-byte StoreMeta must not be marked legacy")
-		}
 		if err := cs2.PurgeAboveSeq(ctx, 0); err != nil {
 			t.Fatalf("PurgeAboveSeq(0): %v", err)
 		}
 		if sm := cs2.StoreMeta(); sm.CheckpointSeq != 0 || sm.AppliedWALSeq < info.CheckpointWALSeq {
 			t.Fatalf("unexpected StoreMeta after PurgeAboveSeq(0): %+v (ckptWALSeq=%d)", sm, info.CheckpointWALSeq)
 		}
-		if cs2.IsLegacyStoreMeta() {
-			t.Fatal("StoreMeta after PurgeAboveSeq(0) must remain non-legacy")
-		}
 		_ = cs2.Close()
 
 		// Reopen coldstore + partition with split-disk checkpoint.bin still on disk:
-		// MUST fail closed with ErrCheckpointCutDiverged (no legacy AppliedWALSeq fallback).
+		// MUST fail closed with ErrCheckpointCutDiverged.
 		cs3, err := coldstore.Open(coldstore.Config{
 			ColdLog:   clog2,
 			Index:     r.idxSpy,
@@ -570,9 +470,6 @@ func TestA18FixA_RestoreFromCheckpointCutDivergence(t *testing.T) {
 			t.Fatalf("coldstore.Open 3: %v", err)
 		}
 		defer cs3.Close()
-		if cs3.IsLegacyStoreMeta() {
-			t.Fatal("reopened 40-byte StoreMeta after PurgeAboveSeq(0) must not be legacy")
-		}
 		_, err = Open(ctx, Config{
 			PartitionID:      88,
 			OwnershipEpoch:   1,

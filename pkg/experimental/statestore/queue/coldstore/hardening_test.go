@@ -485,14 +485,13 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 		t.Fatalf("CancelGroup partition-wide: %v", err)
 	}
 
-	// Populate 50,000 legacy group cancel tombstones in-memory to benchmark
+	// Populate 50,000 unrelated bulk cancel tombstones in-memory to benchmark
 	// O(items scanned) vs O(tombstones) ScanDueOrder latency.
 	const numTombstones = 50_000
 	h.store.metaMu.Lock()
-	for g := uint64(10_000); g < 10_000+numTombstones; g++ {
-		h.store.groupCancels[g] = 100
+	for q := uint64(10_000); q < 10_000+numTombstones; q++ {
+		h.store.bulkCancels[q] = 100
 	}
-	h.store.groupCancelCount.Store(int64(len(h.store.groupCancels)))
 	h.store.metaMu.Unlock()
 
 	// Warm one scan, then measure average ScanDueOrder latency over 20 calls.
@@ -516,7 +515,7 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 		}
 	}
 	avgDur := time.Since(start) / iters
-	t.Logf("ScanDueOrder with %d CancelGroup tombstones: avg=%v", numTombstones, avgDur)
+	t.Logf("ScanDueOrder with %d BulkCancel tombstones: avg=%v", numTombstones, avgDur)
 	if avgDur > 2*time.Millisecond {
 		// Generous CI margin under -race; without -race it is typically ~20-80 us.
 		t.Fatalf("ScanDueOrder with 50k tombstones too slow: %v", avgDur)
@@ -532,10 +531,9 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 		t.Fatalf("0x7A eligibility counts immediately after eager CancelGroup = %+v, want Count=25 for q1 and q2", eligsPreGC)
 	}
 
-	// Clear the synthetic legacy tombstones and verify GC relocates the 50%-dead segment.
+	// Clear the synthetic unrelated tombstones and verify GC relocates the 50%-dead segment.
 	h.store.metaMu.Lock()
-	clear(h.store.groupCancels)
-	h.store.groupCancelCount.Store(0)
+	clear(h.store.bulkCancels)
 	h.store.metaMu.Unlock()
 
 	gc1, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{
@@ -548,9 +546,6 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 	if gc1.RelocatedSegments == 0 {
 		t.Fatalf("expected RunMaintenanceGC to relocate 50%%-dead segment after eager CancelGroup")
 	}
-	if h.store.groupCancelCount.Load() != 0 {
-		t.Fatalf("groupCancelCount = %d after gc1, want 0", h.store.groupCancelCount.Load())
-	}
 
 	// 0x7A eligibility counts must now reflect exact surviving 25 items per queue!
 	eligs, err := h.store.ScanDueEligibility(ctx, math.MaxInt64, 10)
@@ -562,7 +557,7 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 	}
 
 	// Now delete all old items (seq <= 100) and insert one newer item at seq=500,
-	// then run GC: once old segments recycle and MinWALSeq == 500 > 100, GC prunes groupCancels[777]!
+	// then run GC: once old segments recycle, the store stays cleanly drained.
 	for _, it := range append(got1, got2...) {
 		if err := h.store.DeleteItemWithWALSeq(ctx, it.QueueID, it.AtMS, it.ItemKey, it.EnqueueSeq, 200+it.EnqueueSeq); err != nil {
 			t.Fatalf("DeleteItem old: %v", err)
@@ -586,15 +581,8 @@ func TestPartitionWideCancelGroupO1ScanAndGCPrune(t *testing.T) {
 		t.Fatalf("FlushPendingSST newer: %v", err)
 	}
 
-	gc2, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{})
-	if err != nil {
+	if _, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{}); err != nil {
 		t.Fatalf("RunMaintenanceGC post-drain: %v", err)
-	}
-	if gc2.PrunedGroupCancels != 0 {
-		t.Fatalf("gc2.PrunedGroupCancels = %d, want 0 (already pruned in gc1)", gc2.PrunedGroupCancels)
-	}
-	if h.store.groupCancelCount.Load() != 0 {
-		t.Fatalf("groupCancelCount = %d after prune, want 0", h.store.groupCancelCount.Load())
 	}
 }
 

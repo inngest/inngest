@@ -3,6 +3,7 @@ package coldstore
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"testing"
 
@@ -10,7 +11,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/queue"
 )
 
-func TestStoreMetaCheckpointSeqRoundTripAndLegacyCompat(t *testing.T) {
+func TestStoreMetaCheckpointSeqRoundTripAndRejectLegacy32Byte(t *testing.T) {
 	var buf [StoreMetaValLen]byte
 	want := StoreMeta{
 		AppliedWALSeq:   101,
@@ -27,25 +28,14 @@ func TestStoreMetaCheckpointSeqRoundTripAndLegacyCompat(t *testing.T) {
 		t.Fatalf("StoreMeta round-trip = %+v, want %+v", got, want)
 	}
 
-	// Legacy 32-byte StoreMeta without CheckpointSeq must decode cleanly with CheckpointSeq == 0.
-	var legacy [LegacyStoreMetaValLen]byte
+	// Legacy 32-byte StoreMeta without CheckpointSeq must fail closed with ErrCorruptIndex.
+	var legacy [32]byte
 	binary.BigEndian.PutUint64(legacy[0:8], 11)
 	binary.BigEndian.PutUint64(legacy[8:16], 22)
 	binary.BigEndian.PutUint64(legacy[16:24], 33)
 	binary.BigEndian.PutUint64(legacy[24:32], 44)
-	gotLegacy, err := DecodeStoreMetaVal(legacy[:])
-	if err != nil {
-		t.Fatalf("DecodeStoreMetaVal(32B legacy): %v", err)
-	}
-	wantLegacy := StoreMeta{
-		AppliedWALSeq:   11,
-		NextQueueID:     22,
-		DurableDeltaSeq: 33,
-		NextSegID:       44,
-		CheckpointSeq:   0,
-	}
-	if gotLegacy != wantLegacy {
-		t.Fatalf("legacy StoreMeta = %+v, want %+v", gotLegacy, wantLegacy)
+	if _, err := DecodeStoreMetaVal(legacy[:]); !errors.Is(err, ErrCorruptIndex) {
+		t.Fatalf("DecodeStoreMetaVal(32B legacy) = %v, want ErrCorruptIndex", err)
 	}
 
 	// SetStoreMeta must advance CheckpointSeq monotonically and survive reopen.
@@ -267,109 +257,47 @@ func TestPurgeAboveSeqClampsStoreMetaCheckpointSeq(t *testing.T) {
 	}
 }
 
-// TestLegacyStoreMetaFlagAndPurgeAboveSeqZeroUpgrade verifies P1-1 (A18 Fix A):
-//   - Opening a 32-byte legacy StoreMeta sets IsLegacyStoreMeta() == true.
-//   - PurgeAboveSeq(0) rewrites 0x7C|0x04 in the 40-byte format and clears
-//     IsLegacyStoreMeta() both live and across reopen.
-//   - SetStoreMeta also clears IsLegacyStoreMeta().
-func TestLegacyStoreMetaFlagAndPurgeAboveSeqZeroUpgrade(t *testing.T) {
+// TestOpenRejectsLegacy32ByteStoreMeta verifies that Open fails closed with
+// ErrCorruptIndex when 0x7C|0x04 contains an obsolete 32-byte StoreMeta value.
+func TestOpenRejectsLegacy32ByteStoreMeta(t *testing.T) {
 	ctx := context.Background()
 	h := newTestHarness(t, false, 64<<10, coldlog.ReadBufferPoolConfig{}, func(cfg *Config) {
 		cfg.SingleCut = true
 	})
 	defer h.close()
 
-	if h.store.IsLegacyStoreMeta() {
-		t.Fatal("fresh store must not report IsLegacyStoreMeta=true")
+	if err := h.store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
+	h.store = nil
 
-	writeLegacy := func(appliedWAL uint64) *Store {
-		t.Helper()
-		if h.store != nil {
-			if err := h.store.Close(); err != nil {
-				t.Fatalf("Close: %v", err)
-			}
-			h.store = nil
-		}
-		part, err := h.memPool.DBForGroup(1).OpenPartition(1, 1)
-		if err != nil {
-			t.Fatalf("OpenPartition: %v", err)
-		}
-		t.Cleanup(func() { _ = part.Close() })
-		var smK [StoreMetaKeyLen]byte
-		var legacy [LegacyStoreMetaValLen]byte
-		binary.BigEndian.PutUint64(legacy[0:8], appliedWAL)
-		binary.BigEndian.PutUint64(legacy[8:16], 7)
-		binary.BigEndian.PutUint64(legacy[16:24], 0)
-		binary.BigEndian.PutUint64(legacy[24:32], 2)
-		be := NewMemBackend(part)
-		if err := be.Apply(func(w IndexWriter) error {
-			return w.Set(EncodeStoreMetaKey(&smK), legacy[:])
-		}, 0); err != nil {
-			t.Fatalf("write legacy StoreMeta: %v", err)
-		}
-		if err := be.Flush(ctx); err != nil {
-			t.Fatalf("Flush: %v", err)
-		}
-		st, err := Open(Config{ColdLog: h.clog, Mem: part, Clock: h.clk, SingleCut: true})
-		if err != nil {
-			t.Fatalf("Open(legacy): %v", err)
-		}
-		return st
-	}
-
-	// 1. Legacy 32-byte StoreMeta -> IsLegacyStoreMeta() == true, then
-	// PurgeAboveSeq(0) upgrades to 40-byte non-legacy both live and post-reopen.
-	st1 := writeLegacy(110)
-	if !st1.IsLegacyStoreMeta() {
-		t.Fatal("expected IsLegacyStoreMeta() == true for 32-byte StoreMeta")
-	}
-	if err := st1.PurgeAboveSeq(ctx, 0); err != nil {
-		t.Fatalf("PurgeAboveSeq(0): %v", err)
-	}
-	if st1.IsLegacyStoreMeta() {
-		t.Fatal("expected IsLegacyStoreMeta() == false after PurgeAboveSeq(0)")
-	}
-	if err := st1.Close(); err != nil {
-		t.Fatalf("Close st1: %v", err)
-	}
-
-	part2, err := h.memPool.DBForGroup(1).OpenPartition(1, 1)
+	part, err := h.memPool.DBForGroup(1).OpenPartition(1, 1)
 	if err != nil {
-		t.Fatalf("OpenPartition 2: %v", err)
+		t.Fatalf("OpenPartition: %v", err)
 	}
-	defer func() { _ = part2.Close() }()
+	defer func() { _ = part.Close() }()
+
 	var smK [StoreMetaKeyLen]byte
-	raw, ok, err := part2.Get(EncodeStoreMetaKey(&smK))
-	if err != nil || !ok || len(raw) != StoreMetaValLen {
-		t.Fatalf("0x7C|0x04 after PurgeAboveSeq(0): ok=%v len=%d err=%v, want len=%d", ok, len(raw), err, StoreMetaValLen)
+	var legacy [32]byte
+	binary.BigEndian.PutUint64(legacy[0:8], 110)
+	binary.BigEndian.PutUint64(legacy[8:16], 7)
+	binary.BigEndian.PutUint64(legacy[16:24], 0)
+	binary.BigEndian.PutUint64(legacy[24:32], 2)
+	be := NewMemBackend(part)
+	if err := be.Apply(func(w IndexWriter) error {
+		return w.Set(EncodeStoreMetaKey(&smK), legacy[:])
+	}, 0); err != nil {
+		t.Fatalf("write 32-byte StoreMeta: %v", err)
 	}
-	st2, err := Open(Config{ColdLog: h.clog, Mem: part2, Clock: h.clk, SingleCut: true})
-	if err != nil {
-		t.Fatalf("reopen after PurgeAboveSeq(0): %v", err)
-	}
-	if st2.IsLegacyStoreMeta() {
-		t.Fatal("reopened store after PurgeAboveSeq(0) must report IsLegacyStoreMeta() == false")
-	}
-	if m := st2.StoreMeta(); m.AppliedWALSeq != 110 || m.CheckpointSeq != 0 {
-		t.Fatalf("reopened StoreMeta = %+v, want AppliedWALSeq=110 CheckpointSeq=0", m)
-	}
-	if err := st2.Close(); err != nil {
-		t.Fatalf("Close st2: %v", err)
+	if err := be.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
 	}
 
-	// 2. SetStoreMeta on a legacy 32-byte StoreMeta also clears IsLegacyStoreMeta().
-	st3 := writeLegacy(120)
-	if !st3.IsLegacyStoreMeta() {
-		t.Fatal("expected IsLegacyStoreMeta() == true before SetStoreMeta")
+	st, err := Open(Config{ColdLog: h.clog, Mem: part, Clock: h.clk, SingleCut: true})
+	if st != nil {
+		_ = st.Close()
 	}
-	if err := st3.SetStoreMeta(ctx, StoreMeta{AppliedWALSeq: 120, NextQueueID: 7, CheckpointSeq: 5}); err != nil {
-		t.Fatalf("SetStoreMeta: %v", err)
-	}
-	if st3.IsLegacyStoreMeta() {
-		t.Fatal("expected IsLegacyStoreMeta() == false after SetStoreMeta")
-	}
-	if err := st3.Close(); err != nil {
-		t.Fatalf("Close st3: %v", err)
+	if !errors.Is(err, ErrCorruptIndex) {
+		t.Fatalf("Open(32-byte StoreMeta) = %v, want ErrCorruptIndex", err)
 	}
 }

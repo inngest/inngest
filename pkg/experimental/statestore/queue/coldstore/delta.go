@@ -194,7 +194,7 @@ func (s *Store) insertPendingItemsMetaLocked(kind coldlog.StreamKind, items []Co
 
 		if !sameRefReplay {
 			s.recordManifestAddMetaLocked(kind, it)
-			s.addSegFiltersMetaLocked(it.Ref.SegmentID, it.QueueID, it.GroupID, it.Flags)
+			s.addSegFiltersMetaLocked(it.Ref.SegmentID, it.QueueID)
 		}
 	}
 }
@@ -931,7 +931,7 @@ func (s *Store) FlushPendingSST(ctx context.Context) (pebblepool.IngestStats, er
 							Ref:        prevEV.Ref,
 						})
 					}
-					s.addSegFiltersMetaLocked(it.Ref.SegmentID, it.QueueID, it.GroupID, it.Flags)
+					s.addSegFiltersMetaLocked(it.Ref.SegmentID, it.QueueID)
 					if pg := flushingPutGen[ek]; pg > 0 {
 						if _, deleting := s.inFlightDeleted[ek]; deleting && pg > s.inFlightIngestedGen[ek] {
 							if prevIngestedGens == nil {
@@ -1235,9 +1235,6 @@ func (s *Store) persistSSTMetadata(ctx context.Context, snapManifests []SegmentM
 		remarkDirty()
 		return err
 	}
-	s.metaMu.Lock()
-	s.legacyStoreMeta = false
-	s.metaMu.Unlock()
 	if metaBytes > 0 {
 		s.statsMetaIndexBytes.Add(metaBytes)
 	}

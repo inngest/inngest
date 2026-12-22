@@ -1221,7 +1221,7 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 		return fmt.Errorf("%w: bad magic", ErrCorruptCheckpoint)
 	}
 	ver, err := readU16()
-	if err != nil || (ver != 4 && ver != 5 && ver != checkpointVersion) {
+	if err != nil || ver != checkpointVersion {
 		return fmt.Errorf("%w: unsupported version %d", ErrCorruptCheckpoint, ver)
 	}
 	partID, err := readU64()
@@ -1902,17 +1902,11 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 				return err
 			}
 			var gid [16]byte
-			if ver >= 6 {
-				if pos+16 > len(b) {
-					return fmt.Errorf("%w: short pendingCut rewrite groupID", ErrCorruptCheckpoint)
-				}
-				copy(gid[:], b[pos:pos+16])
-				pos += 16
-			} else {
-				if _, err := readU64(); err != nil {
-					return err
-				}
+			if pos+16 > len(b) {
+				return fmt.Errorf("%w: short pendingCut rewrite groupID", ErrCorruptCheckpoint)
 			}
+			copy(gid[:], b[pos:pos+16])
+			pos += 16
 			segID, err := readU64()
 			if err != nil {
 				return err
@@ -1953,33 +1947,22 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 		return err
 	}
 	if gcCnt > 0 {
-		if ver >= 6 {
-			pendingCut.GroupCancels = make([]coldstore.DeferredGroupCancelEntry, 0, min(int(gcCnt), maxPreallocCap))
-			for i := uint32(0); i < gcCnt; i++ {
-				if pos+16 > len(b) {
-					return fmt.Errorf("%w: short pendingCut groupCancel", ErrCorruptCheckpoint)
-				}
-				var gid [16]byte
-				copy(gid[:], b[pos:pos+16])
-				pos += 16
-				cSeq, err := readU64()
-				if err != nil {
-					return err
-				}
-				pendingCut.GroupCancels = append(pendingCut.GroupCancels, coldstore.DeferredGroupCancelEntry{
-					GroupID:   gid,
-					CancelSeq: cSeq,
-				})
+		pendingCut.GroupCancels = make([]coldstore.DeferredGroupCancelEntry, 0, min(int(gcCnt), maxPreallocCap))
+		for i := uint32(0); i < gcCnt; i++ {
+			if pos+16 > len(b) {
+				return fmt.Errorf("%w: short pendingCut groupCancel", ErrCorruptCheckpoint)
 			}
-		} else {
-			for i := uint32(0); i < gcCnt; i++ {
-				if _, err := readU64(); err != nil {
-					return err
-				}
-				if _, err := readU64(); err != nil {
-					return err
-				}
+			var gid [16]byte
+			copy(gid[:], b[pos:pos+16])
+			pos += 16
+			cSeq, err := readU64()
+			if err != nil {
+				return err
 			}
+			pendingCut.GroupCancels = append(pendingCut.GroupCancels, coldstore.DeferredGroupCancelEntry{
+				GroupID:   gid,
+				CancelSeq: cSeq,
+			})
 		}
 	}
 	bcCnt, err := readU32()
@@ -2004,94 +1987,84 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 		}
 	}
 
-	// Decode v5 sections (FIFO pointers with idle expiry, removedFloorSeq, and
-	// deterministic removedItems). v4 checkpoints omit these trailing sections
-	// and recover FIFO membership from descriptor FlagSequential bits below.
-	fifoPointers := make(map[queue.PointerKey]uint32)
-	var removedFloorSeq uint64
-	removedItems := make(map[queue.ItemKey]removedItemEntry)
-	if ver >= 5 {
-		fifoCnt, err := readU32()
-		if err != nil {
-			return err
-		}
-		fifoPointers = make(map[queue.PointerKey]uint32, min(int(fifoCnt), maxPreallocCap))
-		for i := uint32(0); i < fifoCnt; i++ {
-			if pos+queue.PointerKeyWireLen > len(b) {
-				return fmt.Errorf("%w: short fifo pointer", ErrCorruptCheckpoint)
-			}
-			ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
-			pos += queue.PointerKeyWireLen
-			expSec, err := readU32()
-			if err != nil {
-				return err
-			}
-			fifoPointers[ptr] = expSec
-		}
-
-		removedFloorSeq, err = readU64()
-		if err != nil {
-			return err
-		}
-		remCnt, err := readU32()
-		if err != nil {
-			return err
-		}
-		removedItems = make(map[queue.ItemKey]removedItemEntry, min(int(remCnt), maxPreallocCap))
-		for i := uint32(0); i < remCnt; i++ {
-			if pos+16 > len(b) {
-				return fmt.Errorf("%w: short removed item key", ErrCorruptCheckpoint)
-			}
-			var ik queue.ItemKey
-			copy(ik[:], b[pos:pos+16])
-			pos += 16
-			enqSeq, err := readU64()
-			if err != nil {
-				return err
-			}
-			remSeq, err := readU64()
-			if err != nil {
-				return err
-			}
-			remAtSec, err := readU32()
-			if err != nil {
-				return err
-			}
-			removedItems[ik] = removedItemEntry{enqSeq: enqSeq, removeSeq: remSeq, removeAtSec: remAtSec}
-		}
+	fifoCnt, err := readU32()
+	if err != nil {
+		return err
 	}
-	// Decode v6 trailing section (windowed BulkCancels in pendingCut).
-	if ver >= 6 {
-		wbcCnt, err := readU32()
+	fifoPointers := make(map[queue.PointerKey]uint32, min(int(fifoCnt), maxPreallocCap))
+	for i := uint32(0); i < fifoCnt; i++ {
+		if pos+queue.PointerKeyWireLen > len(b) {
+			return fmt.Errorf("%w: short fifo pointer", ErrCorruptCheckpoint)
+		}
+		ptr := queue.DecodePointerKey(b[pos : pos+queue.PointerKeyWireLen])
+		pos += queue.PointerKeyWireLen
+		expSec, err := readU32()
 		if err != nil {
 			return err
 		}
-		if wbcCnt > 0 {
-			pendingCut.WindowedBulkCancels = make([]coldstore.WindowedBulkCancel, 0, min(int(wbcCnt), maxPreallocCap))
-			for i := uint32(0); i < wbcCnt; i++ {
-				qID, err := readU64()
-				if err != nil {
-					return err
-				}
-				cSeq, err := readU64()
-				if err != nil {
-					return err
-				}
-				stU, err := readU64()
-				if err != nil {
-					return err
-				}
-				enU, err := readU64()
-				if err != nil {
-					return err
-				}
-				pendingCut.WindowedBulkCancels = append(pendingCut.WindowedBulkCancels, coldstore.WindowedBulkCancel{
-					QueueID:   qID,
-					CancelSeq: cSeq,
-					StartMS:   int64(stU),
-					EndMS:     int64(enU),
-				})
+		fifoPointers[ptr] = expSec
+	}
+
+	removedFloorSeq, err := readU64()
+	if err != nil {
+		return err
+	}
+	remCnt, err := readU32()
+	if err != nil {
+		return err
+	}
+	removedItems := make(map[queue.ItemKey]removedItemEntry, min(int(remCnt), maxPreallocCap))
+	for i := uint32(0); i < remCnt; i++ {
+		if pos+16 > len(b) {
+			return fmt.Errorf("%w: short removed item key", ErrCorruptCheckpoint)
+		}
+		var ik queue.ItemKey
+		copy(ik[:], b[pos:pos+16])
+		pos += 16
+		enqSeq, err := readU64()
+		if err != nil {
+			return err
+		}
+		remSeq, err := readU64()
+		if err != nil {
+			return err
+		}
+		remAtSec, err := readU32()
+		if err != nil {
+			return err
+		}
+		removedItems[ik] = removedItemEntry{enqSeq: enqSeq, removeSeq: remSeq, removeAtSec: remAtSec}
+	}
+
+	wbcCnt, err := readU32()
+	if err != nil {
+		return err
+	}
+	if wbcCnt > 0 {
+		pendingCut.WindowedBulkCancels = make([]coldstore.WindowedBulkCancel, 0, min(int(wbcCnt), maxPreallocCap))
+		for i := uint32(0); i < wbcCnt; i++ {
+			qID, err := readU64()
+			if err != nil {
+				return err
 			}
+			cSeq, err := readU64()
+			if err != nil {
+				return err
+			}
+			stU, err := readU64()
+			if err != nil {
+				return err
+			}
+			enU, err := readU64()
+			if err != nil {
+				return err
+			}
+			pendingCut.WindowedBulkCancels = append(pendingCut.WindowedBulkCancels, coldstore.WindowedBulkCancel{
+				QueueID:   qID,
+				CancelSeq: cSeq,
+				StartMS:   int64(stU),
+				EndMS:     int64(enU),
+			})
 		}
 	}
 
@@ -2125,11 +2098,10 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 
 	// A18 Fix A: Fail closed with ErrCheckpointCutDiverged (wrapping
 	// shard.ErrNeedsCatchup) if queue_v2_checkpoint.bin is ahead of Pebble's
-	// durable cut (StoreMeta.CheckpointSeq / AppliedCutSeq / legacy
-	// StoreMeta.AppliedWALSeq). Without this check, split-disk crashes or
-	// skewed snapshot restores would reconcile ColdCount from stale Pebble and
-	// skip WAL replay <= ckptSeq, silently dropping cold rows or resurrecting
-	// canceled cold items.
+	// durable cut (StoreMeta.CheckpointSeq / AppliedCutSeq). Without this
+	// check, split-disk crashes or skewed snapshot restores would reconcile
+	// ColdCount from stale Pebble and skip WAL replay <= ckptSeq, silently
+	// dropping cold rows or resurrecting canceled cold items.
 	//
 	// Direct (non-disk) RestoreFromCheckpoint of a hot-only snapshot into a
 	// completely fresh empty coldstore remains permitted for standalone
@@ -2161,17 +2133,9 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 
 		if fromDisk || pebHasAnyState || ckptHasColdState {
 			pebCutSeq := max(sm.CheckpointSeq, appliedCutSeq)
-			cutOK := false
-			if pebCutSeq >= uint64(ckptSeq) {
-				cutOK = true
-			} else if sm.CheckpointSeq == 0 && p.cold.IsLegacyStoreMeta() && ckptWALSeqU > 0 && sm.AppliedWALSeq >= ckptWALSeqU {
-				// Legacy 32-byte StoreMeta without CheckpointSeq field: accept
-				// when Phase 2a durably flushed AppliedWALSeq >= ckptWALSeq.
-				cutOK = true
-			}
-			if !cutOK {
-				return fmt.Errorf("%w: ckptSeq=%d ckptWALSeq=%d > coldstore (ckptSeq=%d appliedCutSeq=%d appliedWALSeq=%d legacy=%v)",
-					ErrCheckpointCutDiverged, ckptSeq, ckptWALSeqU, sm.CheckpointSeq, appliedCutSeq, sm.AppliedWALSeq, p.cold.IsLegacyStoreMeta())
+			if pebCutSeq < uint64(ckptSeq) {
+				return fmt.Errorf("%w: ckptSeq=%d ckptWALSeq=%d > coldstore (ckptSeq=%d appliedCutSeq=%d appliedWALSeq=%d)",
+					ErrCheckpointCutDiverged, ckptSeq, ckptWALSeqU, sm.CheckpointSeq, appliedCutSeq, sm.AppliedWALSeq)
 			}
 		}
 	}
@@ -2296,14 +2260,6 @@ func (p *Partition) restoreFromCheckpoint(ctx context.Context, data []byte, from
 	}
 	for _, sp := range scopePauses {
 		p.tracker.scopePauses[sp.k] = sp.v
-	}
-	defaultFIFOExp := fifoExpireSec(lastAppliedNowMS, 0, 0)
-	for _, cd := range descs {
-		if cd.flags&desc.FlagSequential != 0 {
-			if cur, ok := p.tracker.fifoPointers[cd.ptr]; !ok || cur == 0 {
-				p.tracker.fifoPointers[cd.ptr] = defaultFIFOExp
-			}
-		}
 	}
 	p.tracker.rebuildFIFOHeapLocked()
 	p.tracker.recomputeDigestLocked()

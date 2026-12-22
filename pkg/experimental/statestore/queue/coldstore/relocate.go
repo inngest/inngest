@@ -959,14 +959,13 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 	delete(s.manifests, segID)
 	delete(s.dirtyManifests, segID)
 	delete(s.sweptCancelSeq, segID)
-	delete(s.segGroupFilter, segID)
 	delete(s.segQueueFilter, segID)
 	for _, sc := range committedCanceled {
 		s.decDBCountsMetaLocked(sc.queueID)
 		s.decBacklogMetaLocked(sc.queueID, sc.encodedLen)
 	}
 	for _, m := range committedSurviving {
-		s.addSegFiltersMetaLocked(m.newRef.SegmentID, m.queueID, m.exactVal.GroupID, m.exactVal.Flags)
+		s.addSegFiltersMetaLocked(m.newRef.SegmentID, m.queueID)
 	}
 	for dstSeg, d := range committedDeltas {
 		base, exists := s.manifests[dstSeg]
@@ -993,7 +992,6 @@ func (s *Store) relocateSegment(ctx context.Context, segID uint64, deferFlush bo
 	if committedMetaSnap.NextSegID > s.storeMeta.NextSegID {
 		s.storeMeta.NextSegID = committedMetaSnap.NextSegID
 	}
-	s.legacyStoreMeta = false
 	// Record oldRef -> newRef remap atomically in the same metaMu critical
 	// section as delete(s.manifests, segID) so concurrent pruneDeadRelocRemaps
 	// never sees a transient gap where segID is absent from both maps.

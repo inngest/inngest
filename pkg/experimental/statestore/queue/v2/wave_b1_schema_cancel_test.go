@@ -386,7 +386,7 @@ func TestWaveB1_A11_Exact16BGroupCancelNoHashCollision(t *testing.T) {
 	if _, err := fol.part.Checkpoint(ctx); err != nil {
 		t.Fatalf("fol Checkpoint 2: %v", err)
 	}
-	if c02 := waveB1CountRawMetaSubtype(t, pri, coldstore.MetaSubtypeGroupCancel); c02 != 0 {
+	if c02 := waveB1CountRawMetaSubtype(t, pri, 0x02); c02 != 0 {
 		t.Fatalf("expected 0 0x7C|0x02 keys, got %d", c02)
 	}
 
@@ -523,7 +523,7 @@ func TestWaveB1_GroupCancelsLeakEliminatedBehindSleeper(t *testing.T) {
 			t.Fatalf("Checkpoint round %d: %v", round, err)
 		}
 		assertGroupCancelsCount(t, r.part.tracker, 0)
-		if c02 := waveB1CountRawMetaSubtype(t, r, coldstore.MetaSubtypeGroupCancel); c02 != 0 {
+		if c02 := waveB1CountRawMetaSubtype(t, r, 0x02); c02 != 0 {
 			t.Fatalf("round %d: expected 0 0x7C|0x02 tombstones, got %d", round, c02)
 		}
 		if n78, n7B := waveB1CountRawFamily(t, r, coldstore.FamilyGroup), waveB1CountRawFamily(t, r, coldstore.FamilyExactItem); n78 != 1 || n7B != 1 {

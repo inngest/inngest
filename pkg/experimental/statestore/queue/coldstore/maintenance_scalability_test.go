@@ -272,7 +272,7 @@ func TestCancelGroupAndBulkCancelPruneWithoutRewritingUnrelatedSegments(t *testi
 			t.Fatalf("RunMaintenanceGC tick %d: %v", tick, err)
 		}
 		totalPrunedBulks += st.PrunedBulkCancels
-		if st.RelocatedSegments == 0 && st.RecycledSegments == 0 && st.PrunedGroupCancels == 0 && st.PrunedBulkCancels == 0 {
+		if st.RelocatedSegments == 0 && st.RecycledSegments == 0 && st.PrunedBulkCancels == 0 {
 			break
 		}
 	}
@@ -281,14 +281,10 @@ func TestCancelGroupAndBulkCancelPruneWithoutRewritingUnrelatedSegments(t *testi
 		t.Fatalf("totalPrunedBulks = %d, want 8", totalPrunedBulks)
 	}
 
-	// Verify zero group/bulk cancel entries remain in memory or Pebble.
+	// Verify zero bulk cancel entries remain in memory or Pebble.
 	h.store.metaMu.Lock()
-	remGroups := len(h.store.groupCancels)
 	remBulks := len(h.store.bulkCancels)
 	h.store.metaMu.Unlock()
-	if remGroups != 0 || h.store.groupCancelCount.Load() != 0 {
-		t.Fatalf("remaining groupCancels=%d count=%d, want 0", remGroups, h.store.groupCancelCount.Load())
-	}
 	if remBulks != 0 {
 		t.Fatalf("remaining bulkCancels=%d, want 0", remBulks)
 	}
@@ -303,7 +299,7 @@ func TestCancelGroupAndBulkCancelPruneWithoutRewritingUnrelatedSegments(t *testi
 		}
 		return n
 	}
-	if n := countRange(MetaSubtypeGroupCancel); n != 0 {
+	if n := countRange(0x02); n != 0 {
 		t.Fatalf("Pebble 0x7C|0x02 keys = %d, want 0", n)
 	}
 	if n := countRange(MetaSubtypeBulkCancel); n != 0 {

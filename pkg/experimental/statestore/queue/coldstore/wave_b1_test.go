@@ -25,9 +25,14 @@ func makeULIDGroupWithTS(tsMS int64, low uint64) [16]byte {
 	return g
 }
 
+func mix64GroupHashForTest(gid [16]byte) uint64 {
+	hi := binary.BigEndian.Uint64(gid[0:8])
+	lo := binary.BigEndian.Uint64(gid[8:16])
+	return mix64(hi ^ mix64(lo^0x9e3779b97f4a7c15))
+}
+
 func makeMix64CollidingGroupPair() ([16]byte, [16]byte) {
-	// GroupIDHash64(g) = mix64(hi ^ mix64(lo^0x9e3779b97f4a7c15)).
-	// Pick distinct lo1 != lo2 and solve hi2 so both have identical GroupIDHash64.
+	// Pick distinct lo1 != lo2 and solve hi2 so both have identical mix64 hash.
 	var g1, g2 [16]byte
 	const c = 0x9e3779b97f4a7c15
 	hi1 := uint64(0x0192_0000_0001_0001)
@@ -172,7 +177,7 @@ func TestWaveB1_PartitionWide0x7BExactLookupAndCrossQueueMove(t *testing.T) {
 
 // TestWaveB1_Exact16BGroupIndex0x78NoCollisionAndFinalizeImmune verifies A11 + C7
 // at the coldstore layer using BOTH an xxh3 64-bit colliding pair AND a mix64
-// (GroupIDHash64) colliding pair:
+// 64-bit colliding pair:
 //   - GroupItems returns exact 16B matches only.
 //   - CancelGroup under Single-Cut eagerly sweeps [0x78|g1] at CommitCheckpointCut
 //     without writing 0x7C|0x02 tombstones, preserves ItemFlagFinalize, and never
@@ -184,7 +189,7 @@ func TestWaveB1_Exact16BGroupIndex0x78NoCollisionAndFinalizeImmune(t *testing.T)
 		t.Fatal("xxh3 test pair must be distinct and collide")
 	}
 	mix1, mix2 := makeMix64CollidingGroupPair()
-	if mix1 == mix2 || GroupIDHash64(mix1) != GroupIDHash64(mix2) {
+	if mix1 == mix2 || mix64GroupHashForTest(mix1) != mix64GroupHashForTest(mix2) {
 		t.Fatal("mix64 test pair must be distinct and collide")
 	}
 
@@ -243,7 +248,7 @@ func TestWaveB1_Exact16BGroupIndex0x78NoCollisionAndFinalizeImmune(t *testing.T)
 			if err := h.store.CommitCheckpointCut(ctx, mustBeginCut(t, h.store, 7)); err != nil {
 				t.Fatalf("CommitCheckpointCut(7): %v", err)
 			}
-			if c02 := countMetaSubtypeKeys(t, h.store, MetaSubtypeGroupCancel); c02 != 0 {
+			if c02 := countMetaSubtypeKeys(t, h.store, 0x02); c02 != 0 {
 				t.Fatalf("expected 0 0x7C|0x02 group cancel tombstones after CommitCheckpointCut, got %d", c02)
 			}
 			// Exactly 4 live items remain (1 g1 finalize + 3 g2).
@@ -429,7 +434,7 @@ func TestWaveB1_C6ZeroPayloadReadWindowedBulkCancelGCSweep(t *testing.T) {
 			t.Fatalf("post-drain family 0x%02x has %d leaked keys", fam, cnt)
 		}
 	}
-	if c02, c05 := countMetaSubtypeKeys(t, h.store, MetaSubtypeGroupCancel), countMetaSubtypeKeys(t, h.store, MetaSubtypeWindowedBulkCancel); c02 != 0 || c05 != 0 {
+	if c02, c05 := countMetaSubtypeKeys(t, h.store, 0x02), countMetaSubtypeKeys(t, h.store, MetaSubtypeWindowedBulkCancel); c02 != 0 || c05 != 0 {
 		t.Fatalf("post-drain cancel tombstones leaked: 0x7C|0x02=%d 0x7C|0x05=%d", c02, c05)
 	}
 	if segs := h.clog.ListSegments(); len(segs) != 0 {

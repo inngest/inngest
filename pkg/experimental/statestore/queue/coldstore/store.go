@@ -335,9 +335,7 @@ type Store struct {
 	windowedBulkGen             uint64
 	sweptWindowedBulkSeq        map[uint64]uint64
 	windowedBulkCursor          map[uint64]scanOrderFloor
-	groupCancels                map[uint64]uint64 // legacy 0x7C|0x02 decode/prune only
 	dbQueueCount                map[uint64]int64
-	segGroupFilter              map[uint64]*segIDFilter
 	segQueueFilter              map[uint64]*segIDFilter
 	maxCancelSeq                uint64
 	sweptCancelSeq              map[uint64]uint64
@@ -346,7 +344,6 @@ type Store struct {
 	manifests                   map[uint64]SegmentManifest
 	dirtyManifests              map[uint64]struct{}
 	storeMeta                   StoreMeta
-	legacyStoreMeta             bool
 	dirtyApplyMinWALSeq         uint64
 	flushingDirtyApplyMinWALSeq uint64
 	dirtyFlushActive            bool
@@ -378,7 +375,6 @@ type Store struct {
 	flushedApplySeq         atomic.Uint64
 	lastExactDeleteApplySeq atomic.Uint64
 	inFlightApplies         atomic.Int64
-	groupCancelCount        atomic.Int64
 	overlayGroupCancelCount atomic.Int64
 	windowedBulkCancelCount atomic.Int64
 	bloomInserts            atomic.Uint64
@@ -456,9 +452,7 @@ func Open(cfg Config) (*Store, error) {
 		windowedBulkCancels:     make(map[uint64][]WindowedBulkCancel),
 		sweptWindowedBulkSeq:    make(map[uint64]uint64),
 		windowedBulkCursor:      make(map[uint64]scanOrderFloor),
-		groupCancels:            make(map[uint64]uint64),
 		dbQueueCount:            make(map[uint64]int64),
-		segGroupFilter:          make(map[uint64]*segIDFilter),
 		segQueueFilter:          make(map[uint64]*segIDFilter),
 		sweptCancelSeq:          make(map[uint64]uint64),
 		pendingDeferredRecycles: make(map[uint64]deferredRecycle),
@@ -518,30 +512,7 @@ func (s *Store) recoverFromIndex() error {
 		return err
 	}
 
-	// 2. Recover 0x7C|0x02 partition-wide group cancel tombstones.
-	low, up = metaSubtypeBounds(MetaSubtypeGroupCancel)
-	if err := s.scanRange(low, up, func(k, v []byte) error {
-		gHash, err := DecodeGroupCancelKey(k)
-		if err != nil {
-			return err
-		}
-		seq, err := DecodeCancelVal(v)
-		if err != nil {
-			return err
-		}
-		if seq > s.groupCancels[gHash] {
-			s.groupCancels[gHash] = seq
-		}
-		if seq > s.maxCancelSeq {
-			s.maxCancelSeq = seq
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	s.groupCancelCount.Store(int64(len(s.groupCancels)))
-
-	// 3. Recover 0x7C|0x03 bulk cancel tombstones.
+	// 2. Recover 0x7C|0x03 bulk cancel tombstones.
 	low, up = metaSubtypeBounds(MetaSubtypeBulkCancel)
 	if err := s.scanRange(low, up, func(k, v []byte) error {
 		qID, err := DecodeBulkCancelKey(k)
@@ -595,7 +566,6 @@ func (s *Store) recoverFromIndex() error {
 			return err
 		}
 		s.storeMeta = m
-		s.legacyStoreMeta = len(raw) == LegacyStoreMetaValLen
 	}
 	if s.storeMeta.NextSegID > 0 {
 		s.coldlog.AdvanceNextSegID(s.storeMeta.NextSegID)
@@ -698,7 +668,7 @@ func (s *Store) recoverFromIndex() error {
 		eligibility[ek] = totals
 
 		s.incDBCountsMetaLocked(qID)
-		s.addSegFiltersMetaLocked(segID, qID, ev.GroupID, ev.Flags)
+		s.addSegFiltersMetaLocked(segID, qID)
 
 		var st *segScanStats
 		if segID != 0 {
@@ -880,7 +850,6 @@ func (s *Store) recoverFromIndex() error {
 		if _, exists := presentSegs[segID]; !exists {
 			delete(s.manifests, segID)
 			delete(s.dirtyManifests, segID)
-			delete(s.segGroupFilter, segID)
 			delete(s.segQueueFilter, segID)
 			staleManifestIDs = append(staleManifestIDs, segID)
 		}
@@ -1112,7 +1081,6 @@ func (s *Store) Close() error {
 	clear(s.sweptWindowedBulkSeq)
 	clear(s.windowedBulkCursor)
 	s.windowedBulkCancelCount.Store(0)
-	clear(s.segGroupFilter)
 	clear(s.segQueueFilter)
 	for segID, dr := range s.pendingDeferredRecycles {
 		if dr.relocHandle != nil {
@@ -2553,15 +2521,7 @@ func (s *Store) isCanceledMetaLocked(queueID uint64, groupID [16]byte, enqueueSe
 	if flags&queue.ItemFlagFinalize != 0 {
 		return false
 	}
-	if s.matchesCommittedWindowedBulkCancelMetaLocked(queueID, groupID, enqueueSeq, flags) {
-		return true
-	}
-	if len(s.groupCancels) > 0 && groupID != ([16]byte{}) {
-		if grpSeq, ok := s.groupCancels[GroupIDHash64(groupID)]; ok && enqueueSeq <= grpSeq {
-			return true
-		}
-	}
-	return false
+	return s.matchesCommittedWindowedBulkCancelMetaLocked(queueID, groupID, enqueueSeq, flags)
 }
 
 func (s *Store) recomputePendingMinWALSeqMetaLocked() {
@@ -4422,15 +4382,6 @@ func (s *Store) StoreMeta() StoreMeta {
 	return s.storeMeta
 }
 
-// IsLegacyStoreMeta reports whether the persisted 0x7C|0x04 StoreMeta record
-// was recovered in the legacy 32-byte format (without CheckpointSeq) and has
-// not yet been rewritten in the 40-byte format.
-func (s *Store) IsLegacyStoreMeta() bool {
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	return s.legacyStoreMeta
-}
-
 // SetStoreMeta persists StoreMeta to 0x7C|0x04 in Pebble monotonically and
 // updates the in-memory copy, excluding 0x7C|0x04 from any in-flight SST build.
 func (s *Store) SetStoreMeta(ctx context.Context, meta StoreMeta) error {
@@ -4501,9 +4452,6 @@ func (s *Store) SetStoreMeta(ctx context.Context, meta StoreMeta) error {
 		return err
 	}
 
-	s.metaMu.Lock()
-	s.legacyStoreMeta = false
-	s.metaMu.Unlock()
 	s.statsMetaIndexBytes.Add(uint64(len(k) + StoreMetaValLen))
 	return nil
 }
@@ -4608,28 +4556,16 @@ func (s *Store) decDBCountsMetaLocked(queueID uint64) {
 	}
 }
 
-func (s *Store) addSegFiltersMetaLocked(segID, queueID uint64, groupID [16]byte, flags uint16) {
-	if segID == 0 {
+func (s *Store) addSegFiltersMetaLocked(segID, queueID uint64) {
+	if segID == 0 || queueID == 0 {
 		return
 	}
-	if queueID != 0 {
-		qf := s.segQueueFilter[segID]
-		if qf == nil {
-			qf = &segIDFilter{}
-			s.segQueueFilter[segID] = qf
-		}
-		qf.Add(queueID)
+	qf := s.segQueueFilter[segID]
+	if qf == nil {
+		qf = &segIDFilter{}
+		s.segQueueFilter[segID] = qf
 	}
-	if len(s.groupCancels) > 0 {
-		gf := s.segGroupFilter[segID]
-		if gf == nil {
-			gf = &segIDFilter{}
-			s.segGroupFilter[segID] = gf
-		}
-		if groupID != ([16]byte{}) && flags&queue.ItemFlagFinalize == 0 {
-			gf.Add(GroupIDHash64(groupID))
-		}
-	}
+	qf.Add(queueID)
 }
 
 func (s *Store) estimatedLiveItemsMetaLocked() uint64 {

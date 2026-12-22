@@ -398,16 +398,17 @@ func TestQueueMoveSafety_MissingSegmentFailClosedAndCanceledSkip(t *testing.T) {
 		}
 	})
 
-	t.Run("finalize_flag_exempt_from_group_cancel_not_bulk_cancel", func(t *testing.T) {
+	t.Run("finalize_flag_exempt_from_windowed_bulk_cancel_not_bulk_cancel", func(t *testing.T) {
 		bulk := map[uint64]uint64{10: 50}
 		var g99 [16]byte
-		g99[15] = 99
-		gHash := coldstore.GroupIDHash64(g99)
-		group := map[uint64]uint64{gHash: 50}
-		require.True(t, isExactItemCanceled(1, g99, 25, 0, bulk, nil, group))
-		require.False(t, isExactItemCanceled(1, g99, 25, stqueue.ItemFlagFinalize, bulk, nil, group))
-		require.True(t, isExactItemCanceled(10, g99, 25, stqueue.ItemFlagFinalize, bulk, nil, group))
-		require.False(t, isExactItemCanceled(1, g99, 51, 0, bulk, nil, group))
+		g99[5] = 99 // ULID timestamp = 99 ms
+		win := map[uint64][]coldstore.WindowedBulkCancel{
+			1: {{QueueID: 1, StartMS: 50, EndMS: 150, CancelSeq: 50}},
+		}
+		require.True(t, isExactItemCanceled(1, g99, 25, 0, bulk, win))
+		require.False(t, isExactItemCanceled(1, g99, 25, stqueue.ItemFlagFinalize, bulk, win))
+		require.True(t, isExactItemCanceled(10, g99, 25, stqueue.ItemFlagFinalize, bulk, win))
+		require.False(t, isExactItemCanceled(1, g99, 51, 0, bulk, win))
 		_ = coldstore.FamilyExactItem
 	})
 }

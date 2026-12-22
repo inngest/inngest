@@ -246,51 +246,46 @@ func TestCancelDuringSSTBuildReleasesSegments(t *testing.T) {
 				h.requireDrained()
 			})
 			// the tombstone commits, and the cancel stops before it prunes the
-			// maps.
-			tombstone := func(h *accountingHarness) {
-				h.store.metaMu.Lock()
-				defer h.store.metaMu.Unlock()
-				if bulk {
+			// maps. (Only applies to tombstone-based bulk cancels; CancelGroup
+			// sweeps 0x78 eagerly without a persistent tombstone.)
+			if bulk {
+				tombstone := func(h *accountingHarness) {
+					h.store.metaMu.Lock()
+					defer h.store.metaMu.Unlock()
 					h.store.bulkCancels[1] = 100
-				} else {
-					h.store.groupCancels[GroupIDHash64(makeTestGroupID(accountingGroup))] = 100
 				}
-			}
-			prune := func(h *accountingHarness) {
-				h.store.metaMu.Lock()
-				defer h.store.metaMu.Unlock()
-				if bulk {
+				prune := func(h *accountingHarness) {
+					h.store.metaMu.Lock()
+					defer h.store.metaMu.Unlock()
 					h.store.pruneCanceledBulkMetaLocked(1, 100)
-				} else {
-					h.store.pruneCanceledGroupMetaLocked(makeTestGroupID(accountingGroup), 100)
 				}
+				t.Run("tombstone before ingest and prune after", func(t *testing.T) {
+					h := newAccountingHarness(t)
+					for id := uint64(1); id <= 100; id++ {
+						h.put(id, accountingGroup)
+					}
+					h.hook.before = func() { tombstone(h) }
+					h.hook.started = func() { prune(h) }
+					h.flush()
+					h.requireDrained()
+				})
+				t.Run("tombstone before a failed build and prune after", func(t *testing.T) {
+					h := newAccountingHarness(t)
+					for id := uint64(1); id <= 100; id++ {
+						h.put(id, accountingGroup)
+					}
+					buildCtx, stop := context.WithCancel(ctx)
+					h.hook.before = func() {
+						tombstone(h)
+						stop()
+					}
+					if _, err := h.store.FlushPendingSST(buildCtx); !errors.Is(err, context.Canceled) {
+						t.Fatalf("flush error %v, want context.Canceled", err)
+					}
+					prune(h)
+					h.requireDrained()
+				})
 			}
-			t.Run("tombstone before ingest and prune after", func(t *testing.T) {
-				h := newAccountingHarness(t)
-				for id := uint64(1); id <= 100; id++ {
-					h.put(id, accountingGroup)
-				}
-				h.hook.before = func() { tombstone(h) }
-				h.hook.started = func() { prune(h) }
-				h.flush()
-				h.requireDrained()
-			})
-			t.Run("tombstone before a failed build and prune after", func(t *testing.T) {
-				h := newAccountingHarness(t)
-				for id := uint64(1); id <= 100; id++ {
-					h.put(id, accountingGroup)
-				}
-				buildCtx, stop := context.WithCancel(ctx)
-				h.hook.before = func() {
-					tombstone(h)
-					stop()
-				}
-				if _, err := h.store.FlushPendingSST(buildCtx); !errors.Is(err, context.Canceled) {
-					t.Fatalf("flush error %v, want context.Canceled", err)
-				}
-				prune(h)
-				h.requireDrained()
-			})
 			t.Run("after ingest", func(t *testing.T) {
 				h := newAccountingHarness(t)
 				for id := uint64(1); id <= 100; id++ {

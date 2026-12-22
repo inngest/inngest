@@ -63,16 +63,6 @@ func TestSingleCutAppliedCutSeqCodec(t *testing.T) {
 	if len(k) != 2 || k[0] != FamilyMeta || k[1] != MetaSubtypeAppliedCutSeq {
 		t.Fatalf("unexpected AppliedCutSeq key: %x", k)
 	}
-	var v8 [8]byte
-	raw8 := EncodeAppliedCutSeqVal(&v8, 0x0102030405060708)
-	got, err := DecodeAppliedCutSeqVal(raw8)
-	if err != nil || got != 0x0102030405060708 {
-		t.Fatalf("DecodeAppliedCutSeqVal(8B): got=%x err=%v", got, err)
-	}
-	seq8, gen8, err := DecodeAppliedCutMetaVal(raw8)
-	if err != nil || seq8 != 0x0102030405060708 || gen8 != 0 {
-		t.Fatalf("DecodeAppliedCutMetaVal(8B): seq=%x gen=%x err=%v", seq8, gen8, err)
-	}
 	var v16 [AppliedCutSeqValLen]byte
 	raw16 := EncodeAppliedCutMetaVal(&v16, 0x1122334455667788, 0x0000000000000042)
 	seq16, gen16, err := DecodeAppliedCutMetaVal(raw16)
@@ -83,11 +73,14 @@ func TestSingleCutAppliedCutSeqCodec(t *testing.T) {
 	if err != nil || got16 != 0x1122334455667788 {
 		t.Fatalf("DecodeAppliedCutSeqVal(16B): got=%x err=%v", got16, err)
 	}
-	if _, err := DecodeAppliedCutSeqVal([]byte{1, 2, 3}); !errors.Is(err, ErrCorruptIndex) {
-		t.Fatalf("expected ErrCorruptIndex on short val, got %v", err)
-	}
-	if _, _, err := DecodeAppliedCutMetaVal([]byte{1, 2, 3}); !errors.Is(err, ErrCorruptIndex) {
-		t.Fatalf("expected ErrCorruptIndex on short meta val, got %v", err)
+	// Legacy 8-byte values and short values must fail closed.
+	for _, bad := range [][]byte{{1, 2, 3}, {1, 2, 3, 4, 5, 6, 7, 8}} {
+		if _, err := DecodeAppliedCutSeqVal(bad); !errors.Is(err, ErrCorruptIndex) {
+			t.Fatalf("expected ErrCorruptIndex on len=%d val, got %v", len(bad), err)
+		}
+		if _, _, err := DecodeAppliedCutMetaVal(bad); !errors.Is(err, ErrCorruptIndex) {
+			t.Fatalf("expected ErrCorruptIndex on len=%d meta val, got %v", len(bad), err)
+		}
 	}
 }
 

@@ -712,7 +712,7 @@ func qv2MakeRealisticPayload(tag byte, id uint64, ver uint32) []byte {
 
 func qv2CountColdCancelTombstones(t *testing.T, p *queueGroupPartition) (groupCancels, bulkCancels int) {
 	t.Helper()
-	low := []byte{coldstore.FamilyMeta, coldstore.MetaSubtypeGroupCancel}
+	low := []byte{coldstore.FamilyMeta, 0x02}
 	up := []byte{coldstore.FamilyMeta, coldstore.MetaSubtypeStoreMeta}
 	it, err := p.coldIndex.NewIter(low, up)
 	require.NoError(t, err)
@@ -723,7 +723,7 @@ func qv2CountColdCancelTombstones(t *testing.T, p *queueGroupPartition) (groupCa
 			continue
 		}
 		switch k[1] {
-		case coldstore.MetaSubtypeGroupCancel:
+		case 0x02:
 			groupCancels++
 		case coldstore.MetaSubtypeBulkCancel:
 			bulkCancels++

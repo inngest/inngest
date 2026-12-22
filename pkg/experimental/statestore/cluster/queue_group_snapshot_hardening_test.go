@@ -64,7 +64,6 @@ func requireRawPebbleColdBijection(t *testing.T, p *queueGroupPartition) rawCold
 
 	bulkCancels := make(map[uint64]uint64)
 	windowedBulkCancels := make(map[uint64][]coldstore.WindowedBulkCancel)
-	groupCancels := make(map[uint64]uint64)
 	var orders []orderRec
 	var exacts []exactRec
 	eligQueues := make(map[uint64]struct{})
@@ -102,14 +101,8 @@ func requireRawPebbleColdBijection(t *testing.T, p *queueGroupPartition) rawCold
 		case coldstore.FamilyMeta:
 			if len(lk) >= 2 {
 				switch lk[1] {
-				case coldstore.MetaSubtypeGroupCancel:
-					gHash, derr := coldstore.DecodeGroupCancelKey(lk)
-					require.NoError(t, derr)
-					seq, derr := coldstore.DecodeCancelVal(v)
-					require.NoError(t, derr)
-					if seq > groupCancels[gHash] {
-						groupCancels[gHash] = seq
-					}
+				case 0x02:
+					require.Fail(t, "unexpected removed 0x7C|0x02 group cancel tombstone in snapshot")
 				case coldstore.MetaSubtypeBulkCancel:
 					qID, derr := coldstore.DecodeBulkCancelKey(lk)
 					require.NoError(t, derr)
@@ -164,7 +157,7 @@ func requireRawPebbleColdBijection(t *testing.T, p *queueGroupPartition) rawCold
 	for k, ex := range exactByID {
 		_, hasOrder := orderByExact[k]
 		require.True(t, hasOrder, "0x7B exact row missing matching 0x79 order row: qID=%d enqSeq=%d", ex.qID, ex.enqSeq)
-		canceled := isExactItemCanceled(ex.qID, ex.val.GroupID, ex.enqSeq, ex.val.Flags, bulkCancels, windowedBulkCancels, groupCancels)
+		canceled := isExactItemCanceled(ex.qID, ex.val.GroupID, ex.enqSeq, ex.val.Flags, bulkCancels, windowedBulkCancels)
 		if !canceled {
 			liveExact++
 			liveQueues[ex.qID] = struct{}{}

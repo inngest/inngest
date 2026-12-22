@@ -369,11 +369,9 @@ func TestFIFOPointersPostDrainResourceReturn(t *testing.T) {
 	require.Equal(t, baseSize, len(ckptDrained.Data), "P1-4: checkpoint.bin size must return to baseline")
 }
 
-// TestRestoreFromCheckpointV4BackwardCompatibility verifies P2-1:
-// RestoreFromCheckpoint cleanly decodes a v4 checkpoint.bin (without v5
-// trailing fifoPointers / removedFloorSeq / removedItems sections) and
-// recovers FIFO membership from descriptor FlagSequential bits.
-func TestRestoreFromCheckpointV4BackwardCompatibility(t *testing.T) {
+// TestRestoreFromCheckpointRejectsPreV6Versions verifies that pre-v6 checkpoint
+// versions (v4, v5) fail closed with ErrCorruptCheckpoint.
+func TestRestoreFromCheckpointRejectsPreV6Versions(t *testing.T) {
 	ctx := context.Background()
 	clk := sim.NewSimClock(time.Date(2026, 7, 4, 0, 0, 0, 0, time.UTC))
 	src := newTestReplica(t, 9460, clk, 946, 1, RolePrimary, nil)
@@ -382,48 +380,26 @@ func TestRestoreFromCheckpointV4BackwardCompatibility(t *testing.T) {
 	now := clk.NowMS()
 	_, err := src.part.Enqueue(ctx, queue.EnqueueReq{
 		Pointer:      ptr,
-		ItemID:       []byte("v4-compat-1"),
+		ItemID:       []byte("pre-v6-reject-1"),
 		GroupID:      makeGroupID(now, 1),
 		AtMS:         now,
 		PointerFlags: queue.PointerFlagFIFO,
-		Payload:      []byte("v4-body"),
-	})
-	require.NoError(t, err)
-	_, err = src.part.Enqueue(ctx, queue.EnqueueReq{
-		Pointer: ptr,
-		ItemID:  []byte("v4-compat-2"),
-		GroupID: makeGroupID(now, 1),
-		AtMS:    now + 10,
-		Payload: []byte("v4-body-2"),
+		Payload:      []byte("body-1"),
 	})
 	require.NoError(t, err)
 
 	info, err := src.part.Checkpoint(ctx)
 	require.NoError(t, err)
 
-	// Construct an exact v4 payload from the v6 bytes by stripping the trailing
-	// v5+v6 sections (fifoPointers: 4 + 1*(82+4) bytes; removedFloorSeq: 8 bytes;
-	// removedItems: 4 bytes; v6 windowedBulkCancels: 4 bytes) and changing
-	// version from 6 -> 4 + recomputing CRC32C.
-	body := bytes.Clone(info.Data[:len(info.Data)-4])
-	v5v6TrailLen := 4 + (queue.PointerKeyWireLen + 4) + 8 + 4 + 4
-	require.Greater(t, len(body), v5v6TrailLen+6)
-	v4Body := body[:len(body)-v5v6TrailLen]
-	binary.BigEndian.PutUint16(v4Body[4:6], 4)
-	v4Data := binary.BigEndian.AppendUint32(v4Body, crc32.Checksum(v4Body, crc32cTable))
+	for _, oldVer := range []uint16{3, 4, 5} {
+		body := bytes.Clone(info.Data[:len(info.Data)-4])
+		binary.BigEndian.PutUint16(body[4:6], oldVer)
+		oldData := binary.BigEndian.AppendUint32(body, crc32.Checksum(body, crc32cTable))
 
-	dst := newTestReplica(t, 9461, clk, 946, 1, RolePrimary, nil)
-	require.NoError(t, dst.part.RestoreFromCheckpoint(ctx, v4Data))
-	require.Equal(t, info.CheckpointSeq, dst.part.CheckpointSeq())
-	require.EqualValues(t, 2, dst.part.Stats().HotItems)
-	require.True(t, dst.part.tracker.isFIFO(ptr), "v4 restore must recover FIFO membership from descriptor FlagSequential")
-
-	// Verify FIFO exclusivity still holds on the v4-restored partition.
-	clk.Advance(time.Second)
-	cl, err := dst.part.ClaimBatch(ctx, ClaimBatchReq{Pointer: ptr, MaxItems: 4, LeaseTTLMS: 30_000})
-	require.NoError(t, err)
-	require.Len(t, cl.Items, 1)
-	require.Equal(t, []byte("v4-compat-1"), cl.Items[0].ItemID)
+		dst := newTestReplica(t, 9461+int64(oldVer), clk, 946, 1, RolePrimary, nil)
+		err := dst.part.RestoreFromCheckpoint(ctx, oldData)
+		require.ErrorIs(t, err, ErrCorruptCheckpoint, "checkpoint version %d must fail closed", oldVer)
+	}
 }
 
 // TestFIFOPointersExpiredLazyCanceledFollowerParity verifies Finding 2 (A9):

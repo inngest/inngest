@@ -341,7 +341,7 @@ func TestWave3P0_FailedDeleteOrRelocateApplyDoesNotLetGCPruneLiveCancel(t *testi
 
 	// Verify live 0x7C cancel is NOT pruned while k1 is still physically in Pebble.
 	hook.onApply = nil
-	_, prunedBulks, _, err := h.store.pruneObsoleteCancels(ctx, false)
+	prunedBulks, _, err := h.store.pruneObsoleteCancels(ctx, false)
 	if err != nil {
 		t.Fatalf("pruneObsoleteCancels: %v", err)
 	}
@@ -1244,23 +1244,15 @@ func TestWave3Pass2_P0_1_PruneObsoleteCancelsSkipsNewerPebbleSeqAndActiveCutComm
 		defer h.close()
 
 		const (
-			gHash uint64 = 0xAA01
-			qID   uint64 = 11
+			qID1 uint64 = 11
+			qID2 uint64 = 12
 		)
-		// Seed a legacy 0x7C|0x02 group cancel + 0x7C|0x03 bulk cancel at seq=10.
-		if err := h.store.applyIndex(func(w IndexWriter) error {
-			var gBuf [GroupCancelKeyLen]byte
-			var vBuf [CancelValLen]byte
-			return w.Set(EncodeGroupCancelKey(&gBuf, gHash), EncodeCancelVal(&vBuf, 10))
-		}); err != nil {
-			t.Fatalf("seed legacy group cancel: %v", err)
+		// Seed 0x7C|0x03 bulk cancels at seq=10 across two queues.
+		if err := h.store.BulkCancel(ctx, qID1, 10); err != nil {
+			t.Fatalf("BulkCancel(q1, 10): %v", err)
 		}
-		h.store.metaMu.Lock()
-		h.store.groupCancels[gHash] = 10
-		h.store.groupCancelCount.Store(1)
-		h.store.metaMu.Unlock()
-		if err := h.store.BulkCancel(ctx, qID, 10); err != nil {
-			t.Fatalf("BulkCancel(10): %v", err)
+		if err := h.store.BulkCancel(ctx, qID2, 10); err != nil {
+			t.Fatalf("BulkCancel(q2, 10): %v", err)
 		}
 		if err := h.store.FlushIndex(ctx); err != nil {
 			t.Fatalf("FlushIndex: %v", err)
@@ -1269,40 +1261,33 @@ func TestWave3Pass2_P0_1_PruneObsoleteCancelsSkipsNewerPebbleSeqAndActiveCutComm
 		// Simulate post-commit window: Pebble already has newer cancelSeq=20
 		// while in-memory maps still show cancelSeq=10.
 		if err := h.store.applyIndex(func(w IndexWriter) error {
-			var gBuf [GroupCancelKeyLen]byte
 			var bBuf [BulkCancelKeyLen]byte
 			var vBuf [CancelValLen]byte
-			if err := w.Set(EncodeGroupCancelKey(&gBuf, gHash), EncodeCancelVal(&vBuf, 20)); err != nil {
+			if err := w.Set(EncodeBulkCancelKey(&bBuf, qID1), EncodeCancelVal(&vBuf, 20)); err != nil {
 				return err
 			}
-			return w.Set(EncodeBulkCancelKey(&bBuf, qID), EncodeCancelVal(&vBuf, 20))
+			return w.Set(EncodeBulkCancelKey(&bBuf, qID2), EncodeCancelVal(&vBuf, 20))
 		}); err != nil {
 			t.Fatalf("write newer Pebble cancels: %v", err)
 		}
 
-		pg, pb, _, err := h.store.pruneObsoleteCancels(ctx, false)
+		pb, _, err := h.store.pruneObsoleteCancels(ctx, false)
 		if err != nil {
 			t.Fatalf("pruneObsoleteCancels: %v", err)
 		}
-		if pg != 0 || pb != 0 {
-			t.Fatalf("P0-1 regression: pruned (%d groups, %d bulks) despite newer Pebble cancelSeq=20", pg, pb)
+		if pb != 0 {
+			t.Fatalf("P0-1 regression: pruned %d bulks despite newer Pebble cancelSeq=20", pb)
 		}
 
-		var gBuf [GroupCancelKeyLen]byte
-		rawG, okG, err := h.store.index.Get(EncodeGroupCancelKey(&gBuf, gHash))
-		if err != nil || !okG {
-			t.Fatalf("P0-1 regression: group cancel key deleted from Pebble (ok=%v err=%v)", okG, err)
-		}
-		if seq, err := DecodeCancelVal(rawG); err != nil || seq != 20 {
-			t.Fatalf("group cancel Pebble seq=%d err=%v, want 20", seq, err)
-		}
-		var bBuf [BulkCancelKeyLen]byte
-		rawB, okB, err := h.store.index.Get(EncodeBulkCancelKey(&bBuf, qID))
-		if err != nil || !okB {
-			t.Fatalf("P0-1 regression: bulk cancel key deleted from Pebble (ok=%v err=%v)", okB, err)
-		}
-		if seq, err := DecodeCancelVal(rawB); err != nil || seq != 20 {
-			t.Fatalf("bulk cancel Pebble seq=%d err=%v, want 20", seq, err)
+		for _, qID := range []uint64{qID1, qID2} {
+			var bBuf [BulkCancelKeyLen]byte
+			rawB, okB, err := h.store.index.Get(EncodeBulkCancelKey(&bBuf, qID))
+			if err != nil || !okB {
+				t.Fatalf("P0-1 regression: bulk cancel key q=%d deleted from Pebble (ok=%v err=%v)", qID, okB, err)
+			}
+			if seq, err := DecodeCancelVal(rawB); err != nil || seq != 20 {
+				t.Fatalf("bulk cancel q=%d Pebble seq=%d err=%v, want 20", qID, seq, err)
+			}
 		}
 	})
 
@@ -1312,18 +1297,16 @@ func TestWave3Pass2_P0_1_PruneObsoleteCancelsSkipsNewerPebbleSeqAndActiveCutComm
 		})
 		defer h.close()
 
-		const gHash uint64 = 0xAA02
-		if err := h.store.applyIndex(func(w IndexWriter) error {
-			var gBuf [GroupCancelKeyLen]byte
-			var vBuf [CancelValLen]byte
-			return w.Set(EncodeGroupCancelKey(&gBuf, gHash), EncodeCancelVal(&vBuf, 10))
-		}); err != nil {
-			t.Fatalf("seed legacy group cancel: %v", err)
+		const (
+			qID1 uint64 = 21
+			qID2 uint64 = 22
+		)
+		if err := h.store.BulkCancel(ctx, qID1, 10); err != nil {
+			t.Fatalf("BulkCancel: %v", err)
 		}
-		h.store.metaMu.Lock()
-		h.store.groupCancels[gHash] = 10
-		h.store.groupCancelCount.Store(1)
-		h.store.metaMu.Unlock()
+		if err := h.store.BulkCancelWindow(ctx, qID2, 1000, 2000, 10); err != nil {
+			t.Fatalf("BulkCancelWindow: %v", err)
+		}
 		if err := h.store.FlushIndex(ctx); err != nil {
 			t.Fatalf("FlushIndex: %v", err)
 		}
@@ -1337,16 +1320,20 @@ func TestWave3Pass2_P0_1_PruneObsoleteCancelsSkipsNewerPebbleSeqAndActiveCutComm
 			h.store.metaMu.Unlock()
 		}()
 
-		pg, pb, _, err := h.store.pruneObsoleteCancels(ctx, false)
+		pb, _, err := h.store.pruneObsoleteCancels(ctx, false)
 		if err != nil {
 			t.Fatalf("pruneObsoleteCancels: %v", err)
 		}
-		if pg != 0 || pb != 0 {
-			t.Fatalf("P0-1 regression: pruned (%d, %d) while cutCommitActive=true", pg, pb)
+		if pb != 0 {
+			t.Fatalf("P0-1 regression: pruned %d cancels while cutCommitActive=true", pb)
 		}
-		var gBuf [GroupCancelKeyLen]byte
-		if _, ok, err := h.store.index.Get(EncodeGroupCancelKey(&gBuf, gHash)); err != nil || !ok {
-			t.Fatalf("P0-1 regression: group cancel deleted while cutCommitActive=true (ok=%v err=%v)", ok, err)
+		var bBuf [BulkCancelKeyLen]byte
+		if _, ok, err := h.store.index.Get(EncodeBulkCancelKey(&bBuf, qID1)); err != nil || !ok {
+			t.Fatalf("P0-1 regression: bulk cancel deleted while cutCommitActive=true (ok=%v err=%v)", ok, err)
+		}
+		var wbBuf [WindowedBulkCancelKeyLen]byte
+		if _, ok, err := h.store.index.Get(EncodeWindowedBulkCancelKey(&wbBuf, qID2, 10)); err != nil || !ok {
+			t.Fatalf("P0-1 regression: windowed bulk cancel deleted while cutCommitActive=true (ok=%v err=%v)", ok, err)
 		}
 	})
 }

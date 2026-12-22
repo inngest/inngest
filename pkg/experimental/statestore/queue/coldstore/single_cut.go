@@ -2093,7 +2093,6 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		committedTouchedSegs    []uint64
 		committedWrittenManSegs map[uint64]struct{}
 		committedMetaNextSegID  uint64
-		committedStoreMeta      bool
 		cutApplySeq             uint64
 		newAppliedGen           uint64
 		bloomDelCount           uint64
@@ -2118,7 +2117,6 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		committedTouchedSegs = nil
 		committedWrittenManSegs = nil
 		committedMetaNextSegID = 0
-		committedStoreMeta = false
 		cutApplySeq = 0
 		newAppliedGen = 0
 		bloomDelCount = 0
@@ -2602,7 +2600,6 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 		}
 		if writeStoreMeta {
 			committedMetaNextSegID = metaSnap.NextSegID
-			committedStoreMeta = true
 			if s.buildActive {
 				s.buildExcludeStoreMeta = true
 			}
@@ -2799,7 +2796,7 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 					s.queueBacklogBytes[rw.QueueID] += int64(rw.EncodedLen)
 				}
 			}
-			s.addSegFiltersMetaLocked(rw.Ref.SegmentID, rw.QueueID, rw.GroupID, rw.Flags)
+			s.addSegFiltersMetaLocked(rw.Ref.SegmentID, rw.QueueID)
 		}
 		s.addBloomMetaLocked(rw.ItemKey)
 	}
@@ -2821,9 +2818,6 @@ func (s *Store) CommitCheckpointCut(ctx context.Context, cut CheckpointCut) erro
 	s.reconcileTouchedManifestsMetaLocked(committedTouchedSegs, committedWrittenManSegs)
 	if committedMetaNextSegID > s.storeMeta.NextSegID {
 		s.storeMeta.NextSegID = committedMetaNextSegID
-	}
-	if committedStoreMeta {
-		s.legacyStoreMeta = false
 	}
 	s.appliedCutSeq = cut.CutSeq
 	s.appliedCutGen = newAppliedGen
@@ -3138,29 +3132,7 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 		purgedAny = true
 	}
 
-	// Step 3: Scan Pebble 0x7C|0x02 (GroupCancel) and 0x7C|0x03 (BulkCancel) for CancelSeq > maxSeq.
-	var purgeGroups []uint64
-	low, up = metaSubtypeBounds(MetaSubtypeGroupCancel)
-	if err := s.scanRange(low, up, func(k, v []byte) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		gHash, err := DecodeGroupCancelKey(k)
-		if err != nil {
-			return err
-		}
-		seq, err := DecodeCancelVal(v)
-		if err != nil {
-			return err
-		}
-		if seq > maxSeq {
-			purgeGroups = append(purgeGroups, gHash)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-
+	// Step 3: Scan Pebble 0x7C|0x03 (BulkCancel) and 0x7C|0x05 (WindowedBulkCancel) for CancelSeq > maxSeq.
 	var purgeBulks []uint64
 	low, up = metaSubtypeBounds(MetaSubtypeBulkCancel)
 	if err := s.scanRange(low, up, func(k, v []byte) error {
@@ -3205,15 +3177,9 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 		return err
 	}
 
-	purgedCancels := len(purgeGroups) > 0 || len(purgeBulks) > 0 || len(purgeWinBulks) > 0
+	purgedCancels := len(purgeBulks) > 0 || len(purgeWinBulks) > 0
 	if purgedCancels {
 		if err := s.applyIndex(func(w IndexWriter) error {
-			var gBuf [GroupCancelKeyLen]byte
-			for _, gHash := range purgeGroups {
-				if err := w.Delete(EncodeGroupCancelKey(&gBuf, gHash)); err != nil {
-					return err
-				}
-			}
 			var bBuf [BulkCancelKeyLen]byte
 			for _, qID := range purgeBulks {
 				if err := w.Delete(EncodeBulkCancelKey(&bBuf, qID)); err != nil {
@@ -3234,10 +3200,6 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 			return err
 		}
 		s.metaMu.Lock()
-		for _, gHash := range purgeGroups {
-			delete(s.groupCancels, gHash)
-		}
-		s.groupCancelCount.Store(int64(len(s.groupCancels)))
 		for _, qID := range purgeBulks {
 			delete(s.bulkCancels, qID)
 		}
@@ -3245,11 +3207,6 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 			s.removeWindowedBulkCancelBySeqMetaLocked(wb.queueID, wb.cancelSeq)
 		}
 		var maxC uint64
-		for _, seq := range s.groupCancels {
-			if seq > maxC {
-				maxC = seq
-			}
-		}
 		for _, seq := range s.bulkCancels {
 			if seq > maxC {
 				maxC = seq
@@ -3269,12 +3226,11 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 
 	// Clamp StoreMeta.CheckpointSeq to maxSeq when PurgeAboveSeq rolls Pebble
 	// back past a previously flushed Phase-2a StoreMeta.CheckpointSeq (e.g.,
-	// crash between Phase 2a SetStoreMeta and Phase 2b rename), and upgrade a
-	// legacy 32-byte StoreMeta to 40 bytes on PurgeAboveSeq(0), so a later
+	// crash between Phase 2a SetStoreMeta and Phase 2b rename), so a later
 	// split-disk crash cannot bypass RestoreFromCheckpoint's cut-divergence
 	// check (A18 Fix A).
 	s.metaMu.Lock()
-	clampStoreMeta := s.storeMeta.CheckpointSeq > maxSeq || (maxSeq == 0 && s.legacyStoreMeta)
+	clampStoreMeta := s.storeMeta.CheckpointSeq > maxSeq
 	s.metaMu.Unlock()
 	if clampStoreMeta {
 		var prevMeta, nextMeta StoreMeta
@@ -3285,15 +3241,13 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 				s.metaMu.Unlock()
 				return ErrClosed
 			}
-			if s.storeMeta.CheckpointSeq <= maxSeq && !(maxSeq == 0 && s.legacyStoreMeta) {
+			if s.storeMeta.CheckpointSeq <= maxSeq {
 				s.metaMu.Unlock()
 				return nil
 			}
 			prevMeta = s.storeMeta
 			nextMeta = prevMeta
-			if nextMeta.CheckpointSeq > maxSeq {
-				nextMeta.CheckpointSeq = maxSeq
-			}
+			nextMeta.CheckpointSeq = maxSeq
 			s.storeMeta = nextMeta
 			clamped = true
 			if s.buildActive {
@@ -3315,9 +3269,6 @@ func (s *Store) PurgeAboveSeq(ctx context.Context, maxSeq uint64) error {
 			return err
 		}
 		if clamped {
-			s.metaMu.Lock()
-			s.legacyStoreMeta = false
-			s.metaMu.Unlock()
 			purgedAny = true
 		}
 	}
@@ -3383,16 +3334,10 @@ func (s *Store) effectiveBulkCancelSeqMetaLocked(queueID uint64) uint64 {
 }
 
 func (s *Store) effectiveGroupCancelSeqMetaLocked(groupID [16]byte) uint64 {
-	if groupID == ([16]byte{}) {
+	if groupID == ([16]byte{}) || !s.singleCutEnabled {
 		return 0
 	}
 	var seq uint64
-	if len(s.groupCancels) > 0 {
-		seq = s.groupCancels[GroupIDHash64(groupID)]
-	}
-	if !s.singleCutEnabled {
-		return seq
-	}
 	if s.inFlightCut != nil {
 		if v := s.inFlightCut.groupCancels[groupID]; v > seq {
 			seq = v
@@ -3448,7 +3393,7 @@ func (s *Store) isEffectiveGroupOrWindowCanceled(queueID uint64, groupID [16]byt
 	if flags&queue.ItemFlagFinalize != 0 {
 		return false
 	}
-	hasGroup := groupID != ([16]byte{}) && (s.groupCancelCount.Load() > 0 || s.overlayGroupCancelCount.Load() > 0)
+	hasGroup := groupID != ([16]byte{}) && s.overlayGroupCancelCount.Load() > 0
 	hasWin := s.windowedBulkCancelCount.Load() > 0
 	if !hasGroup && !hasWin {
 		return false
@@ -3853,7 +3798,7 @@ func (s *Store) insertActiveCutRewriteMetaLocked(kind coldlog.StreamKind, it Col
 	}
 	if countManifest && !sameRefReplay {
 		s.recordManifestAddMetaLocked(kind, it)
-		s.addSegFiltersMetaLocked(it.Ref.SegmentID, it.QueueID, it.GroupID, it.Flags)
+		s.addSegFiltersMetaLocked(it.Ref.SegmentID, it.QueueID)
 	}
 }
 

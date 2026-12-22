@@ -2301,13 +2301,13 @@ func assertPostDrainBaseline(t *testing.T, ctx context.Context, s *Store, clog *
 		t.Fatalf("%s: raw Pebble data families not empty: 0x78=%d 0x79=%d 0x7A=%d 0x7B=%d", tag, groupN, len(orders), len(eligs), len(exacts))
 	}
 
-	// Verify 0 raw 0x7C|0x01 manifests, 0x7C|0x02 group cancels, 0x7C|0x03 bulk cancels, and 0x7C|0x05 windowed bulk cancels!
+	// Verify 0 raw 0x7C|0x01 manifests, 0x7C|0x02, 0x7C|0x03 bulk cancels, and 0x7C|0x05 windowed bulk cancels!
 	for _, sub := range []struct {
 		name string
 		code byte
 	}{
 		{"SegmentManifest", MetaSubtypeSegmentManifest},
-		{"GroupCancel", MetaSubtypeGroupCancel},
+		{"RemovedGroupCancel0x02", 0x02},
 		{"BulkCancel", MetaSubtypeBulkCancel},
 		{"WindowedBulkCancel", MetaSubtypeWindowedBulkCancel},
 	} {
@@ -2368,16 +2368,16 @@ func assertPostDrainBaseline(t *testing.T, ctx context.Context, s *Store, clog *
 		len(s.flushingExact) != 0 || len(s.flushingByQueue) != 0 || len(s.flushingByGroup) != 0 || len(s.flushingByItem) != 0 ||
 		len(s.flushingCountByQueue) != 0 || len(s.flushingSegCounts) != 0 ||
 		len(s.queueBacklogBytes) != 0 || len(s.dbQueueCount) != 0 ||
-		len(s.groupCancels) != 0 || len(s.bulkCancels) != 0 || len(s.windowedBulkCancels) != 0 ||
+		len(s.bulkCancels) != 0 || len(s.windowedBulkCancels) != 0 ||
 		len(s.sweptWindowedBulkSeq) != 0 || len(s.windowedBulkCursor) != 0 ||
 		len(s.relocRemap) != 0 || s.relocRemapEntries != 0 ||
 		len(s.scanHeadFloor) != 0 || len(s.pendingDeferredRecycles) != 0 ||
-		len(s.segGroupFilter) != 0 || len(s.segQueueFilter) != 0 ||
+		len(s.segQueueFilter) != 0 ||
 		len(s.inFlightDeleted) != 0 || len(s.inFlightReputGen) != 0 || len(s.inFlightIngestedGen) != 0 {
-		t.Fatalf("%s: leaked internal maps after drain: manifests=%d dirty=%d pend=%d buf=%d flush=%d backlog=%d dbQ=%d gC=%d bC=%d wbC=%d remap=%d floor=%d defRec=%d",
+		t.Fatalf("%s: leaked internal maps after drain: manifests=%d dirty=%d pend=%d buf=%d flush=%d backlog=%d dbQ=%d bC=%d wbC=%d remap=%d floor=%d defRec=%d",
 			tag, len(s.manifests), len(s.dirtyManifests), len(s.pendingExact), len(s.bufferedItems),
 			len(s.flushingExact), len(s.queueBacklogBytes), len(s.dbQueueCount),
-			len(s.groupCancels), len(s.bulkCancels), len(s.windowedBulkCancels), len(s.relocRemap), len(s.scanHeadFloor),
+			len(s.bulkCancels), len(s.windowedBulkCancels), len(s.relocRemap), len(s.scanHeadFloor),
 			len(s.pendingDeferredRecycles))
 	}
 }

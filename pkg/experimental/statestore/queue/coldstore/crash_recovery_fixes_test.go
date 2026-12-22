@@ -490,7 +490,7 @@ func TestSetCancelPruneCutoff_RetainsAheadOfCkptAndPrunesAfterCkpt(t *testing.T)
 		RelocateLiveRatio: 0.99,
 	})
 	h.must(err)
-	if st1.PrunedGroupCancels != 0 || st1.PrunedBulkCancels != 0 {
+	if st1.PrunedBulkCancels != 0 {
 		t.Fatalf("expected 0 pruned cancels while cancelSeq=5 > cutoff=2, got %+v", st1)
 	}
 	h.must(h.store.FlushIndex(ctx))

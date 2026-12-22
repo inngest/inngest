@@ -142,7 +142,7 @@ func mix64(z uint64) uint64 {
 	return z ^ (z >> 31)
 }
 
-// segIDFilter tracks group hashes or queue IDs present in one coldlog segment.
+// segIDFilter tracks queue IDs present in one coldlog segment.
 // Up to segFilterExactCap distinct IDs are stored exactly with zero false
 // positives before promoting in place to a compact 256-byte Bloom filter.
 type segIDFilter struct {

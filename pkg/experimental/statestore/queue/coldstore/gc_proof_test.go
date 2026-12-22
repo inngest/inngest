@@ -634,7 +634,7 @@ func TestGCDuringIngestIgnoresCanceledCopy(t *testing.T) {
 	h.hook.before = func() {
 		h.store.metaMu.Lock()
 		defer h.store.metaMu.Unlock()
-		h.store.groupCancels[GroupIDHash64(makeTestGroupID(accountingGroup))] = 1
+		h.store.bulkCancels[1] = 1
 	}
 	h.hook.after = func(err error) error {
 		dead, perr := h.store.proveSegmentFileDead(context.Background(), 1)
@@ -1266,7 +1266,7 @@ func TestGCDeferFlushPinsPostProofApplySeqOnConcurrentDelete(t *testing.T) {
 		if !st1.NeedsFlush {
 			t.Fatalf("expected NeedsFlush=true while 0x7B delete is unflushed")
 		}
-		if st1.PrunedGroupCancels != 0 || st1.PrunedBulkCancels != 0 {
+		if st1.PrunedBulkCancels != 0 {
 			t.Fatalf("P1-5: 0x7C cancels pruned before 0x7B delete flushed: %+v", st1)
 		}
 

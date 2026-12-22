@@ -125,7 +125,6 @@ func sfuzz2AssertRawStorageAndMeta(
 	eligRows := make(map[eligCoord]uint32)
 	orderBucketCnt := make(map[eligCoord]uint32)
 	groupRows := make(map[groupCoord]struct{})
-	pebbleGroupCancels := make(map[uint64]uint64)
 	pebbleBulkCancels := make(map[uint64]uint64)
 	pebbleWinBulkCancels := make(map[uint64][]coldstore.WindowedBulkCancel)
 
@@ -201,18 +200,9 @@ func sfuzz2AssertRawStorageAndMeta(
 				continue
 			}
 			switch k[1] {
-			case coldstore.MetaSubtypeGroupCancel:
-				gHash, derr := coldstore.DecodeGroupCancelKey(k)
-				if derr != nil {
-					_ = it.Close()
-					fail("DecodeGroupCancelKey: %v", derr)
-				}
-				seq, verr := coldstore.DecodeCancelVal(it.Value())
-				if verr != nil {
-					_ = it.Close()
-					fail("DecodeCancelVal(group): %v", verr)
-				}
-				pebbleGroupCancels[gHash] = seq
+			case 0x02:
+				_ = it.Close()
+				fail("unexpected removed 0x7C|0x02 group cancel tombstone in Pebble")
 			case coldstore.MetaSubtypeBulkCancel:
 				qid, derr := coldstore.DecodeBulkCancelKey(k)
 				if derr != nil {
@@ -267,10 +257,6 @@ func sfuzz2AssertRawStorageAndMeta(
 		fail("raw Pebble iter error: %v", ierr)
 	}
 	_ = it.Close()
-
-	if len(pebbleGroupCancels) != 0 {
-		fail("unexpected legacy 0x7C|0x02 group cancel tombstones in Pebble: count=%d", len(pebbleGroupCancels))
-	}
 
 	// 1a. 0x79 -> 0x7B exact bijection.
 	for oc, ov := range orderRows {

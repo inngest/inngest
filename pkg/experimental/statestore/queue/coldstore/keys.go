@@ -20,7 +20,6 @@ const (
 
 	// Subtypes under FamilyMeta (0x7C).
 	MetaSubtypeSegmentManifest    byte = 0x01
-	MetaSubtypeGroupCancel        byte = 0x02 // legacy hash-based group cancel (decode/prune only)
 	MetaSubtypeBulkCancel         byte = 0x03
 	MetaSubtypeStoreMeta          byte = 0x04
 	MetaSubtypeWindowedBulkCancel byte = 0x05 // per-queue time-window BulkCancel
@@ -36,13 +35,11 @@ const (
 	ExactItemValLen          = 60                                // QueueID(8)+AtMS(8)+Attempt(2)+Flags(2)+EncLen(4)+GroupID(16)+Ref(20)
 	SegmentManifestKeyL      = 1 + 1 + 8                         // 10 B
 	SegmentManifestValL      = 2 + 8 + 8 + 4 + 4 + 8 + 8 + 8 + 8 // 58 B
-	GroupCancelKeyLen        = 1 + 1 + 8                         // 10 B (legacy)
 	BulkCancelKeyLen         = 1 + 1 + 8                         // 10 B
 	WindowedBulkCancelKeyLen = 1 + 1 + 8 + 8                     // 18 B ([0x7C|0x05|QueueID|CancelSeq])
 	WindowedBulkCancelValLen = 16                                // [StartMS(8)|EndMS(8)]
 	CancelValLen             = 8
 	StoreMetaKeyLen          = 1 + 1 // 2 B
-	LegacyStoreMetaValLen    = 32
 	StoreMetaValLen          = 40
 	AppliedCutSeqKeyLen      = 1 + 1 // 2 B
 	AppliedCutSeqValLen      = 16
@@ -69,22 +66,6 @@ func GroupTimestampMS(gid [16]byte) int64 {
 		uint64(gid[3])<<16 |
 		uint64(gid[4])<<8 |
 		uint64(gid[5]))
-}
-
-// GroupIDHash64 computes the legacy 64-bit hash of a non-zero GroupID.
-// Retained ONLY for decoding/pruning legacy 0x7C|0x02 tombstones on reopen;
-// all Wave B-1 indexing, canceling, and matching uses the exact 16-byte GroupID.
-func GroupIDHash64(gid [16]byte) uint64 {
-	if gid == ([16]byte{}) {
-		return 0
-	}
-	hi := binary.BigEndian.Uint64(gid[0:8])
-	lo := binary.BigEndian.Uint64(gid[8:16])
-	h := mix64(hi ^ mix64(lo^0x9e3779b97f4a7c15))
-	if h == 0 {
-		h = 1
-	}
-	return h
 }
 
 // OrderValue is the 52-byte value stored under FamilyOrder (0x79).
@@ -381,22 +362,6 @@ func DecodeSegmentManifestVal(segID uint64, raw []byte) (SegmentManifest, error)
 	}, nil
 }
 
-// EncodeGroupCancelKey encodes partition-wide [0x7C | 0x02 | GroupIDHash u64 BE].
-func EncodeGroupCancelKey(dst *[GroupCancelKeyLen]byte, groupIDHash uint64) []byte {
-	dst[0] = FamilyMeta
-	dst[1] = MetaSubtypeGroupCancel
-	binary.BigEndian.PutUint64(dst[2:10], groupIDHash)
-	return dst[:]
-}
-
-// DecodeGroupCancelKey decodes a 10-byte partition-wide group cancel tombstone key.
-func DecodeGroupCancelKey(raw []byte) (groupIDHash uint64, err error) {
-	if len(raw) != GroupCancelKeyLen || raw[0] != FamilyMeta || raw[1] != MetaSubtypeGroupCancel {
-		return 0, fmt.Errorf("%w: invalid group cancel key len=%d", ErrCorruptIndex, len(raw))
-	}
-	return binary.BigEndian.Uint64(raw[2:10]), nil
-}
-
 // EncodeBulkCancelKey encodes [0x7C | 0x03 | QueueID u64 BE].
 func EncodeBulkCancelKey(dst *[BulkCancelKeyLen]byte, queueID uint64) []byte {
 	dst[0] = FamilyMeta
@@ -476,22 +441,18 @@ func EncodeStoreMetaVal(dst *[StoreMetaValLen]byte, m StoreMeta) []byte {
 	return dst[:]
 }
 
-// DecodeStoreMetaVal decodes a 40-byte StoreMeta value (also accepting legacy
-// 32-byte StoreMeta values without CheckpointSeq).
+// DecodeStoreMetaVal decodes a 40-byte StoreMeta value.
 func DecodeStoreMetaVal(raw []byte) (StoreMeta, error) {
-	if len(raw) != StoreMetaValLen && len(raw) != LegacyStoreMetaValLen {
+	if len(raw) != StoreMetaValLen {
 		return StoreMeta{}, fmt.Errorf("%w: invalid store meta val len=%d", ErrCorruptIndex, len(raw))
 	}
-	m := StoreMeta{
+	return StoreMeta{
 		AppliedWALSeq:   binary.BigEndian.Uint64(raw[0:8]),
 		NextQueueID:     binary.BigEndian.Uint64(raw[8:16]),
 		DurableDeltaSeq: binary.BigEndian.Uint64(raw[16:24]),
 		NextSegID:       binary.BigEndian.Uint64(raw[24:32]),
-	}
-	if len(raw) == StoreMetaValLen {
-		m.CheckpointSeq = binary.BigEndian.Uint64(raw[32:40])
-	}
-	return m, nil
+		CheckpointSeq:   binary.BigEndian.Uint64(raw[32:40]),
+	}, nil
 }
 
 // EncodeAppliedCutSeqKey encodes [0x7C | 0x08].
@@ -501,15 +462,9 @@ func EncodeAppliedCutSeqKey(dst *[2]byte) []byte {
 	return dst[:]
 }
 
-// EncodeAppliedCutSeqVal encodes an 8-byte legacy [AppliedCutSeq u64 BE] value.
-func EncodeAppliedCutSeqVal(dst *[8]byte, seq uint64) []byte {
-	binary.BigEndian.PutUint64(dst[0:8], seq)
-	return dst[:]
-}
-
-// DecodeAppliedCutSeqVal decodes the AppliedCutSeq from an 8-byte or 16-byte 0x7C|0x08 value.
+// DecodeAppliedCutSeqVal decodes the AppliedCutSeq from a 16-byte 0x7C|0x08 value.
 func DecodeAppliedCutSeqVal(raw []byte) (uint64, error) {
-	if len(raw) != 8 && len(raw) != AppliedCutSeqValLen {
+	if len(raw) != AppliedCutSeqValLen {
 		return 0, fmt.Errorf("%w: invalid applied cut seq val len=%d", ErrCorruptIndex, len(raw))
 	}
 	return binary.BigEndian.Uint64(raw[0:8]), nil
@@ -522,12 +477,8 @@ func EncodeAppliedCutMetaVal(dst *[AppliedCutSeqValLen]byte, cutSeq, cutGen uint
 	return dst[:]
 }
 
-// DecodeAppliedCutMetaVal decodes [AppliedCutSeq u64 BE | AppliedCutGen u64 BE]
-// (also accepting legacy 8-byte values with cutGen == 0).
+// DecodeAppliedCutMetaVal decodes a 16-byte [AppliedCutSeq u64 BE | AppliedCutGen u64 BE] value.
 func DecodeAppliedCutMetaVal(raw []byte) (cutSeq, cutGen uint64, err error) {
-	if len(raw) == 8 {
-		return binary.BigEndian.Uint64(raw[0:8]), 0, nil
-	}
 	if len(raw) != AppliedCutSeqValLen {
 		return 0, 0, fmt.Errorf("%w: invalid applied cut meta val len=%d", ErrCorruptIndex, len(raw))
 	}

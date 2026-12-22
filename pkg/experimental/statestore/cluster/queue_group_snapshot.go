@@ -584,7 +584,6 @@ func isExactItemCanceled(
 	flags uint16,
 	bulkCancels map[uint64]uint64,
 	windowedBulkCancels map[uint64][]coldstore.WindowedBulkCancel,
-	legacyGroupCancels map[uint64]uint64,
 ) bool {
 	if bulkSeq, ok := bulkCancels[queueID]; ok && enqueueSeq <= bulkSeq {
 		return true
@@ -597,18 +596,12 @@ func isExactItemCanceled(
 			return true
 		}
 	}
-	if len(legacyGroupCancels) > 0 && groupID != ([16]byte{}) {
-		if grpSeq, ok := legacyGroupCancels[coldstore.GroupIDHash64(groupID)]; ok && enqueueSeq <= grpSeq {
-			return true
-		}
-	}
 	return false
 }
 
 // scanPartSnapForMove scans an immutable partition snapshot strictly off
-// WithEngine and PauseAndDrainApply, decoding 0x7C|0x02 (legacy), 0x7C|0x03,
-// and 0x7C|0x05 cancel tombstones first so live 0x7B items can be distinguished
-// from canceled ones.
+// WithEngine and PauseAndDrainApply, decoding 0x7C|0x03 and 0x7C|0x05 cancel
+// tombstones first so live 0x7B items can be distinguished from canceled ones.
 func (g *QueueGroup) scanPartSnapForMove(
 	ctx context.Context,
 	pebbleSnap *pebblepool.PartitionSnapshot,
@@ -622,11 +615,10 @@ func (g *QueueGroup) scanPartSnapForMove(
 ) {
 	bulkCancels := make(map[uint64]uint64)
 	windowedBulkCancels := make(map[uint64][]coldstore.WindowedBulkCancel)
-	legacyGroupCancels := make(map[uint64]uint64)
 	liveSegSet = make(map[uint64]struct{})
 	canceledSegSet = make(map[uint64]struct{})
 
-	cancelLow := []byte{coldstore.FamilyMeta, coldstore.MetaSubtypeGroupCancel}
+	cancelLow := []byte{coldstore.FamilyMeta, coldstore.MetaSubtypeBulkCancel}
 	cancelUp := []byte{coldstore.FamilyMeta, coldstore.MetaSubtypeWindowedBulkCancel + 1}
 
 	recordCancel := func(lk, v []byte) error {
@@ -634,18 +626,6 @@ func (g *QueueGroup) scanPartSnapForMove(
 			return nil
 		}
 		switch lk[1] {
-		case coldstore.MetaSubtypeGroupCancel:
-			gHash, kerr := coldstore.DecodeGroupCancelKey(lk)
-			if kerr != nil {
-				return kerr
-			}
-			seq, verr := coldstore.DecodeCancelVal(v)
-			if verr != nil {
-				return verr
-			}
-			if seq > legacyGroupCancels[gHash] {
-				legacyGroupCancels[gHash] = seq
-			}
 		case coldstore.MetaSubtypeBulkCancel:
 			qID, kerr := coldstore.DecodeBulkCancelKey(lk)
 			if kerr != nil {
@@ -690,7 +670,7 @@ func (g *QueueGroup) scanPartSnapForMove(
 				return verr
 			}
 			if ev.Ref.SegmentID != 0 {
-				if isExactItemCanceled(ev.QueueID, ev.GroupID, enqSeq, ev.Flags, bulkCancels, windowedBulkCancels, legacyGroupCancels) {
+				if isExactItemCanceled(ev.QueueID, ev.GroupID, enqSeq, ev.Flags, bulkCancels, windowedBulkCancels) {
 					canceledSegSet[ev.Ref.SegmentID] = struct{}{}
 				} else {
 					liveSegSet[ev.Ref.SegmentID] = struct{}{}
