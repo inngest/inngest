@@ -219,3 +219,88 @@ func TestKVGroupMemPoolReopenFailsClosedOnMemSnapENOSPC(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("safe"), v)
 }
+
+// TestKVGroupMemPoolRecoverPersistsPartitionLSNAheadOfGroupMeta verifies P2-1:
+// when a MemPool-backed KVGroup reopens with wal.ckpt == 0 and a partition's
+// rawEng.AppliedLSN() exceeds gm.AppliedGroupLSN, Recover flushes MemDB and
+// persists kvgroup.memsnap at the scanned recoveredLSN so a subsequent power
+// loss after PersistCheckpoints does not see a WAL gap.
+func TestKVGroupMemPoolRecoverPersistsPartitionLSNAheadOfGroupMeta(t *testing.T) {
+	const (
+		groupID = uint32(1)
+		pid     = partition.PartitionID(85)
+	)
+	ctx := t.Context()
+	clk := newOffsetWallClock()
+	walFS := sim.NewSimFS(sim.NewRand(5430))
+	metaFS := sim.NewSimFS(sim.NewRand(5431))
+
+	openWAL := func() (*wal.NodeWALCoordinator, func()) {
+		w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+		require.NoError(t, err)
+		wc := wal.NewNodeWALCoordinator(w, clk)
+		return wc, func() { _ = wc.Close() }
+	}
+	openPool := func() *pebblepool.MemPool {
+		p, err := pebblepool.NewMemPool(pebblepool.ClassKV, 1, 0, clk)
+		require.NoError(t, err)
+		return p
+	}
+	openGroup := func(wc *wal.NodeWALCoordinator, mp *pebblepool.MemPool) *KVGroup {
+		g, err := OpenKVGroup(KVGroupConfig{
+			GroupID:  groupID,
+			NodeID:   "n1",
+			Clock:    clk,
+			WALCoord: wc,
+			MemDB:    mp.DBForGroup(groupID),
+			MetaFS:   metaFS,
+		})
+		require.NoError(t, err)
+		return g
+	}
+
+	wc, closeWAL := openWAL()
+	mp := openPool()
+	g := openGroup(wc, mp)
+
+	g.recordCPKnownEpoch(pid, 1)
+	require.NoError(t, g.InitPartition(ctx, pid, 1))
+	g.recordCPActivatedEpoch(pid, 1)
+	_, err := g.ensurePartition(ctx, pid, 1, true, 1)
+	require.NoError(t, err)
+	k := kvTestKey(t, kvstore.KindValue, "p", "ahead")
+	_, err = g.partition(pid).tbl.Set(ctx, kvstore.SetReq{Key: k, Value: []byte("v-ahead")})
+	require.NoError(t, err)
+	require.NoError(t, g.PersistAndApplyCommitted())
+	partLSN := g.partition(pid).rawEng.AppliedLSN()
+	require.Greater(t, partLSN, uint64(1))
+	// Simulate gm.AppliedGroupLSN lagging behind p.rawEng.AppliedLSN() before reopen.
+	require.NoError(t, mp.DBForGroup(groupID).SetGroupAppliedLSN(groupID, partLSN-1))
+	require.NoError(t, g.Close())
+
+	// Reopen on same MemPool with wal.ckpt == 0: Recover must scan partition
+	// AppliedLSN (partLSN), raise group AppliedLSN, flush MemDB, and persist
+	// kvgroup.memsnap at partLSN.
+	g = openGroup(wc, mp)
+	require.NoError(t, wc.PersistCheckpoints())
+	require.Equal(t, partLSN+1, g.wal.Checkpoint(groupID))
+	require.NoError(t, g.Close())
+
+	// Abrupt power loss -> fresh MemPool reboot!
+	closeWAL()
+	walFS.Crash(sim.PowerLossDropAll)
+	metaFS.Crash(sim.PowerLossDropAll)
+	_ = mp.Close()
+
+	mp = openPool()
+	defer func() { _ = mp.Close() }()
+	wc, closeWAL = openWAL()
+	defer closeWAL()
+	g = openGroup(wc, mp)
+	defer func() { _ = g.Close() }()
+
+	require.False(t, g.NeedsCatchup(), "recovery deleted the state of the MemPool KV group")
+	_, v, err := g.partition(pid).tbl.Get(ctx, k, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("v-ahead"), v)
+}

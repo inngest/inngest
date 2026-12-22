@@ -1150,24 +1150,12 @@ func (g *KVGroup) loadMemGroupSnap(ctx context.Context) error {
 	if g.memDB == nil {
 		return nil
 	}
-	// If memDB already has data for this group (e.g. shared MemPool reopen), skip file load.
-	// Without an entry in wal.ckpt, recovery sets the WAL floor to AppliedGroupLSN+1.
-	// Flush memDB (and persist kvgroup.memsnap when metaFS is configured) first so a
-	// subsequent power loss or MemDB.Crash cannot lose unflushed writes and trigger a
-	// false WAL gap wipe on the next open.
+	// If memDB already has data for this group (e.g. shared MemPool reopen), skip
+	// file load; kvGroupEngine.Recover will flush memDB and persist kvgroup.memsnap
+	// after scanning partition AppliedLSNs when wal.ckpt == 0.
 	if gm, ok, err := g.memDB.ReadGroupMeta(g.groupID); err != nil {
 		return err
 	} else if ok && gm.AppliedGroupLSN > 0 {
-		if g.wal != nil && g.wal.Checkpoint(g.groupID) == 0 {
-			if err := g.memDB.FlushContext(ctx); err != nil {
-				return err
-			}
-			if g.metaFS != nil {
-				if err := g.persistMemGroupSnap(ctx, gm.AppliedGroupLSN); err != nil {
-					return err
-				}
-			}
-		}
 		return nil
 	}
 	if g.metaFS == nil {

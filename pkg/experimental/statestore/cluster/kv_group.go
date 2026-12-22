@@ -2876,7 +2876,10 @@ func (e *kvGroupEngine) Checkpoint(ctx context.Context, _ uint64, _ func(uint64)
 	return shard.CheckpointResult{CoveredLSN: flushedLSN}
 }
 
-func (e *kvGroupEngine) Recover(_ context.Context) (uint64, error) {
+func (e *kvGroupEngine) Recover(ctx context.Context) (uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	g := e.group
 	var (
 		gm  pebblepool.GroupMeta
@@ -2889,13 +2892,13 @@ func (e *kvGroupEngine) Recover(_ context.Context) (uint64, error) {
 		// on disk.  if that floor is saved first, a power loss leaves a gap in the
 		// WAL and the next open deletes the state of the group.
 		if g.wal != nil && g.wal.Checkpoint(g.groupID) == 0 {
-			if err := g.pebbleDB.FlushContext(context.Background()); err != nil {
+			if err := g.pebbleDB.FlushContext(ctx); err != nil {
 				return 0, err
 			}
 		}
 		gm, ok, err = g.pebbleDB.ReadGroupMeta(g.groupID)
 	} else if g.memDB != nil {
-		if err := g.loadMemGroupSnap(context.Background()); err != nil {
+		if err := g.loadMemGroupSnap(ctx); err != nil {
 			return 0, err
 		}
 		gm, ok, err = g.memDB.ReadGroupMeta(g.groupID)
@@ -2919,6 +2922,21 @@ func (e *kvGroupEngine) Recover(_ context.Context) (uint64, error) {
 		}
 	}
 	g.mu.RUnlock()
+	if g.memDB != nil && g.wal != nil && g.wal.Checkpoint(g.groupID) == 0 && recoveredLSN > 0 {
+		if recoveredLSN > gm.AppliedGroupLSN {
+			if err := g.memDB.SetGroupAppliedLSN(g.groupID, recoveredLSN); err != nil {
+				return 0, err
+			}
+		}
+		if err := g.memDB.FlushContext(ctx); err != nil {
+			return 0, err
+		}
+		if g.metaFS != nil {
+			if err := g.persistMemGroupSnap(ctx, recoveredLSN); err != nil {
+				return 0, err
+			}
+		}
+	}
 	g.appliedGroupLSN.Store(recoveredLSN)
 	return recoveredLSN, nil
 }

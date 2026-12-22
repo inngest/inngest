@@ -379,3 +379,49 @@ func TestRefreshAfterFrozenCooldownExact(t *testing.T) {
 	require.Equal(t, uint64(2), tbl.Version)
 	require.Equal(t, int32(2), fetches.Load())
 }
+
+// TestQueueClaimWorkPreservesUnknownOutcomeOnCallerDeadline verifies P2-3:
+// when QueueClaimWork observes ErrMutationOutcomeUnknown on an earlier attempt
+// and a subsequent retry hits caller deadline, QueueClaimWork returns the
+// wrapped error preserving both ErrMutationOutcomeUnknown and context.DeadlineExceeded
+// rather than discarding it for bare ctx.Err().
+func TestQueueClaimWorkPreservesUnknownOutcomeOnCallerDeadline(t *testing.T) {
+	var calls atomic.Int32
+	mt := NewMemTransport(nil)
+	mt.Register("live", func(ctx context.Context, id uint8, _ []byte) (uint8, []byte, error) {
+		if id == MsgGetTableReq {
+			b, err := EncodeGetTableResp(queueClientTestTable(1, "live"), "live", nil)
+			return MsgGetTableResp, b, err
+		}
+		if calls.Add(1) == 1 {
+			b, err := EncodeQueueClaimWorkResp(QueueClaimWorkResp{
+				Err: EncodeWireError(engine.ErrMutationOutcomeUnknown),
+			})
+			return MsgQueueClaimWork, b, err
+		}
+		// Block until caller deadline expires on the retry.
+		<-ctx.Done()
+		return 0, nil, ctx.Err()
+	})
+
+	client, err := NewClient(ClientConfig{
+		Transport:    mt,
+		Seeds:        []string{"live"},
+		RetryBackoff: 10 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	client.table.Store(queueClientTestTable(1, "live"))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+	defer cancel()
+	_, err = client.QueueClaimWork(ctx, 1, stqueue.ClaimWorkReq{
+		ClientID:   "w1",
+		MaxItems:   1,
+		LeaseTTLMS: 5000,
+	})
+	require.ErrorIs(t, err, engine.ErrMutationOutcomeUnknown)
+	require.ErrorIs(t, err, stqueue.ErrMutationOutcomeUnknown)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.GreaterOrEqual(t, calls.Load(), int32(2))
+}

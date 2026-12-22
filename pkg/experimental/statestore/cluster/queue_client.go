@@ -1093,7 +1093,7 @@ func (c *Client) QueueClaimWork(ctx context.Context, shardID uint32, req stqueue
 		_, err := c.routeAndCallWithAttemptTimeout(ctx, route, MsgQueueClaimWork, buildPayload, true, true, attemptTimeoutFn, decodeErr)
 		if err != nil {
 			if ctx.Err() != nil {
-				return stqueue.ClaimWorkResp{}, ctx.Err()
+				return stqueue.ClaimWorkResp{}, mapQueueClientErr(err)
 			}
 			if errors.Is(err, ErrWrongShard) && routeMissing {
 				return stqueue.ClaimWorkResp{}, ErrShardNotFound

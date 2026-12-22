@@ -231,20 +231,25 @@ type walFloorConformRig struct {
 	directCol int64
 
 	// Tracked spec-observable mirrors synced from real engine/disk reads.
-	walMinLSN        uint64
-	pebbleDurableLSN uint64
-	pebblePartSeq    map[string]uint64
-	durableState     map[string]string
-	pState           map[string]string
-	partAppliedLSN   map[string]uint64
-	coldLogSeq       map[string]uint64
-	coldLogFsynced   map[string]uint64
-	lastSidecarLSN   map[string]uint64
-	lastQV2CkptSeq   map[string]uint64
-	pendingCtrlLSN   map[string]uint64
-	crashes          uint64
-	openState        string
-	sidecarENOSPC    bool
+	walMinLSN           uint64
+	walCkptSet          bool
+	pebbleDurableLSN    uint64
+	unflushedControlLSN uint64
+	pebblePartSeq       map[string]uint64
+	durableState        map[string]string
+	pState              map[string]string
+	partAppliedLSN      map[string]uint64
+	coldLogSeq          map[string]uint64
+	coldLogFsynced      map[string]uint64
+	lastSidecarLSN      map[string]uint64
+	lastQV2CkptSeq      map[string]uint64
+	pendingCtrlLSN      map[string]uint64
+	failApplyLSN        map[string]uint64
+	crashes             uint64
+	openState           string
+	reopenFloorLSN      uint64
+	reopenSidecarDone   []string
+	sidecarENOSPC       bool
 
 	trace []walFloorObs
 }
@@ -273,20 +278,21 @@ func newWALFloorConformRig(t *testing.T, seed uint64, p2InitState string, direct
 			ckptGapA: new(atomic.Pointer[error]),
 			ckptGapB: new(atomic.Pointer[error]),
 		},
-		baseSeq:          make(map[partition.PartitionID]uint64),
-		wantJobs:         make(map[partition.PartitionID]int),
-		directCol:        directColdLeadMS,
-		walMinLSN:        1,
-		pebblePartSeq:    map[string]uint64{"p1": 0, "p2": 0},
-		durableState:     map[string]string{"p1": "Active", "p2": p2InitState},
-		pState:           map[string]string{"p1": "Active", "p2": p2InitState},
-		partAppliedLSN:   map[string]uint64{"p1": 0, "p2": 0},
-		coldLogSeq:       map[string]uint64{"p1": 0, "p2": 0},
-		coldLogFsynced:   map[string]uint64{"p1": 0, "p2": 0},
-		lastSidecarLSN:   map[string]uint64{"p1": 0, "p2": 0},
-		lastQV2CkptSeq:   map[string]uint64{"p1": 0, "p2": 0},
-		pendingCtrlLSN:   map[string]uint64{"p1": 0, "p2": 0},
-		openState:        "open",
+		baseSeq:        make(map[partition.PartitionID]uint64),
+		wantJobs:       make(map[partition.PartitionID]int),
+		directCol:      directColdLeadMS,
+		walMinLSN:      1,
+		pebblePartSeq:  map[string]uint64{"p1": 0, "p2": 0},
+		durableState:   map[string]string{"p1": "Active", "p2": p2InitState},
+		pState:         map[string]string{"p1": "Active", "p2": p2InitState},
+		partAppliedLSN: map[string]uint64{"p1": 0, "p2": 0},
+		coldLogSeq:     map[string]uint64{"p1": 0, "p2": 0},
+		coldLogFsynced: map[string]uint64{"p1": 0, "p2": 0},
+		lastSidecarLSN: map[string]uint64{"p1": 0, "p2": 0},
+		lastQV2CkptSeq: map[string]uint64{"p1": 0, "p2": 0},
+		pendingCtrlLSN: map[string]uint64{"p1": 0, "p2": 0},
+		failApplyLSN:   map[string]uint64{"p1": 0, "p2": 0},
+		openState:      "open",
 	}
 
 	origColdFS := r.disk.coldFS
@@ -464,6 +470,10 @@ func (r *walFloorConformRig) captureState(
 	if sidecarDone == nil {
 		sidecarDone = []string{}
 	}
+	reopenSidecarDone := r.reopenSidecarDone
+	if reopenSidecarDone == nil {
+		reopenSidecarDone = []string{}
+	}
 	pebbleMemLSN := r.pebbleDurableLSN
 	if r.openState == "open" && r.qg != nil {
 		pebbleMemLSN = r.relLSN(r.qg.appliedGroupLSN.Load())
@@ -471,8 +481,8 @@ func (r *walFloorConformRig) captureState(
 	walCkptFloor := r.relFloor(r.wc.WAL().Checkpoint(1))
 
 	partAppliedSeq := map[string]uint64{
-		"p1": r.pebblePartSeq["p1"],
-		"p2": r.pebblePartSeq["p2"],
+		"p1": min(r.pebblePartSeq["p1"], r.lastQV2CkptSeq["p1"]),
+		"p2": min(r.pebblePartSeq["p2"], r.lastQV2CkptSeq["p2"]),
 	}
 	qv2Ckpt := map[string]uint64{
 		"p1": r.lastQV2CkptSeq["p1"],
@@ -512,8 +522,10 @@ func (r *walFloorConformRig) captureState(
 		"walTip":                      r.realWALTipRel(),
 		"walMinLSN":                   r.walMinLSN,
 		"walCkptFloor":                walCkptFloor,
+		"walCkptSet":                  r.walCkptSet,
 		"pebbleMemLSN":                pebbleMemLSN,
 		"pebbleDurableLSN":            r.pebbleDurableLSN,
+		"unflushedControlLSN":         r.unflushedControlLSN,
 		"pState":                      map[string]string{"p1": r.pState["p1"], "p2": r.pState["p2"]},
 		"durableState":                map[string]string{"p1": r.durableState["p1"], "p2": r.durableState["p2"]},
 		"partAppliedSeq":              partAppliedSeq,
@@ -524,13 +536,16 @@ func (r *walFloorConformRig) captureState(
 		"coldLogFsynced":              map[string]uint64{"p1": r.coldLogFsynced["p1"], "p2": r.coldLogFsynced["p2"]},
 		"sidecarLSN":                  sidecar,
 		"pendingCtrlLSN":              map[string]uint64{"p1": r.pendingCtrlLSN["p1"], "p2": r.pendingCtrlLSN["p2"]},
+		"failApplyLSN":                map[string]uint64{"p1": r.failApplyLSN["p1"], "p2": r.failApplyLSN["p2"]},
 		"ckptPhase":                   ckptPhase,
 		"ckptTargetLSN":               ckptTargetLSN,
 		"ckptCoveredLSN":              ckptCoveredLSN,
 		"ckptPartDone":                ckptPartDone,
 		"sidecarDone":                 sidecarDone,
-		"sidecarENOSPC":               r.sidecarENOSPC,
 		"openState":                   r.openState,
+		"reopenFloorLSN":              r.reopenFloorLSN,
+		"reopenSidecarDone":           reopenSidecarDone,
+		"sidecarENOSPC":               r.sidecarENOSPC,
 		"crashes":                     r.crashes,
 		"reopenGapDetected":           false,
 		"floorWedgedByNonActive":      false,
@@ -626,6 +641,7 @@ func (r *walFloorConformRig) runCheckpoint(expectSidecarENOSPCPart string) {
 	if targetLSN > r.pebbleDurableLSN {
 		r.pebbleDurableLSN = targetLSN
 	}
+	r.unflushedControlLSN = 0
 	for _, pn := range []string{"p1", "p2"} {
 		if r.pState[pn] == "Active" || r.pState[pn] == "Frozen" ||
 			r.pState[pn] == "UnappliedFreeze" || r.pState[pn] == "UnappliedReclaim" {
@@ -689,6 +705,7 @@ func (r *walFloorConformRig) runCheckpoint(expectSidecarENOSPCPart string) {
 
 	// Step 5: CkptPublishWALFloor (real wal.ckpt is now durable).
 	r.sidecarENOSPC = false
+	r.walCkptSet = true
 	wantFloor := covered + 1
 	require.Equal(r.t, wantFloor, r.relFloor(r.wc.WAL().Checkpoint(1)),
 		"durable wal.ckpt floor must match covered+1")
@@ -709,8 +726,125 @@ func (r *walFloorConformRig) walReclaim() {
 	})
 }
 
-func (r *walFloorConformRig) powerLossAndReopen(release func(), expectENOSPC bool) {
+func (r *walFloorConformRig) emitReopenSteps(preSidecar map[string]uint64, preFloor uint64, expectENOSPCPart string) {
 	r.t.Helper()
+	floorLSN := r.pebbleDurableLSN
+	for _, pn := range []string{"p1", "p2"} {
+		if (r.durableState[pn] == "Active" || r.durableState[pn] == "Frozen") &&
+			r.lastQV2CkptSeq[pn] < r.pebblePartSeq[pn] && preSidecar[pn] < floorLSN {
+			floorLSN = preSidecar[pn]
+		}
+	}
+	if r.walCkptSet && preFloor > 0 && preFloor-1 < floorLSN {
+		floorLSN = preFloor - 1
+	}
+
+	// Step R2: ReopenFlush
+	r.openState = "reopening"
+	r.reopenFloorLSN = floorLSN
+	r.reopenSidecarDone = nil
+	r.sidecarENOSPC = false
+	flushSt := r.captureState("idle", 0, 0, nil, nil)
+	flushSt["sidecarLSN"] = map[string]uint64{"p1": preSidecar["p1"], "p2": preSidecar["p2"]}
+	flushSt["walCkptFloor"] = preFloor
+	flushSt["pebbleMemLSN"] = r.pebbleDurableLSN
+	flushSt["partAppliedSeq"] = map[string]uint64{
+		"p1": min(r.pebblePartSeq["p1"], r.lastQV2CkptSeq["p1"]),
+		"p2": min(r.pebblePartSeq["p2"], r.lastQV2CkptSeq["p2"]),
+	}
+	r.trace = append(r.trace, walFloorObs{
+		Action: "ReopenFlush",
+		State:  flushSt,
+	})
+
+	// Step R3: ReopenSidecarENOSPC (fail closed) OR ReopenRaiseSidecar(p)* -> ReopenPublishInitialFloor
+	if expectENOSPCPart != "" {
+		r.openState = "failed_closed"
+		r.reopenFloorLSN = 0
+		r.reopenSidecarDone = nil
+		r.sidecarENOSPC = true
+		enospcSt := r.captureState("idle", 0, 0, nil, nil)
+		enospcSt["sidecarLSN"] = map[string]uint64{"p1": preSidecar["p1"], "p2": preSidecar["p2"]}
+		enospcSt["walCkptFloor"] = preFloor
+		r.trace = append(r.trace, walFloorObs{
+			Action: "ReopenSidecarENOSPC",
+			Params: []any{expectENOSPCPart},
+			State:  enospcSt,
+		})
+		return
+	}
+
+	curSidecar := map[string]uint64{"p1": preSidecar["p1"], "p2": preSidecar["p2"]}
+	for _, pn := range []string{"p1", "p2"} {
+		if r.durableState[pn] != "Active" && r.durableState[pn] != "Frozen" {
+			continue
+		}
+		if floorLSN > curSidecar[pn] {
+			curSidecar[pn] = floorLSN
+		}
+		r.reopenSidecarDone = append(r.reopenSidecarDone, pn)
+		raiseSt := r.captureState("idle", 0, 0, nil, nil)
+		raiseSt["sidecarLSN"] = map[string]uint64{"p1": curSidecar["p1"], "p2": curSidecar["p2"]}
+		raiseSt["walCkptFloor"] = preFloor
+		raiseSt["pebbleMemLSN"] = r.pebbleDurableLSN
+		raiseSt["partAppliedSeq"] = map[string]uint64{
+			"p1": min(r.pebblePartSeq["p1"], r.lastQV2CkptSeq["p1"]),
+			"p2": min(r.pebblePartSeq["p2"], r.lastQV2CkptSeq["p2"]),
+		}
+		r.trace = append(r.trace, walFloorObs{
+			Action: "ReopenRaiseSidecar",
+			Params: []any{pn},
+			State:  raiseSt,
+		})
+	}
+
+	// Step R4: ReopenPublishInitialFloor
+	newFloor := preFloor
+	if !r.walCkptSet && floorLSN > 0 {
+		if floorLSN+1 > newFloor {
+			newFloor = floorLSN + 1
+		}
+		r.walCkptSet = true
+	}
+	r.openState = "open"
+	r.reopenFloorLSN = 0
+	r.reopenSidecarDone = nil
+	r.sidecarENOSPC = false
+	pubSt := r.captureState("idle", 0, 0, nil, nil)
+	pubSt["walCkptFloor"] = newFloor
+	pubSt["pebbleMemLSN"] = r.pebbleDurableLSN
+	pubSt["partAppliedSeq"] = map[string]uint64{
+		"p1": min(r.pebblePartSeq["p1"], r.lastQV2CkptSeq["p1"]),
+		"p2": min(r.pebblePartSeq["p2"], r.lastQV2CkptSeq["p2"]),
+	}
+	for _, pn := range []string{"p1", "p2"} {
+		if r.durableState[pn] == "Active" || r.durableState[pn] == "Frozen" {
+			require.GreaterOrEqual(r.t, r.realSidecarRelLSN(partIDFor(pn))+1, r.walMinLSN,
+				"reopen sidecar for %s must cover walMinLSN", pn)
+		}
+	}
+	r.trace = append(r.trace, walFloorObs{
+		Action: "ReopenPublishInitialFloor",
+		State:  pubSt,
+	})
+}
+
+func (r *walFloorConformRig) powerLossAndReopen(release func(), expectENOSPCPart string) {
+	r.t.Helper()
+	preSidecar := map[string]uint64{
+		"p1": r.realSidecarRelLSN(ckptGapA),
+		"p2": r.realSidecarRelLSN(ckptGapB),
+	}
+	if r.pState["p2"] == "Staging" && r.durableState["p2"] == "Staging" {
+		preSidecar["p2"] = 0
+	}
+	for _, pn := range []string{"p1", "p2"} {
+		if r.pState[pn] == "Reclaimed" || r.durableState[pn] == "Reclaimed" {
+			preSidecar[pn] = r.lastSidecarLSN[pn]
+		}
+	}
+	preFloor := r.relFloor(r.wc.WAL().Checkpoint(1))
+
 	r.disk.loseUnsyncedPebble()
 	if release != nil {
 		release()
@@ -720,6 +854,7 @@ func (r *walFloorConformRig) powerLossAndReopen(release func(), expectENOSPC boo
 	r.closeDisk()
 	r.openDisk()
 
+	// Step R1: Crash
 	r.crashes++
 	for _, pn := range []string{"p1", "p2"} {
 		r.pState[pn] = r.durableState[pn]
@@ -728,54 +863,43 @@ func (r *walFloorConformRig) powerLossAndReopen(release func(), expectENOSPC boo
 		}
 		r.coldLogSeq[pn] = r.coldLogFsynced[pn]
 		r.pendingCtrlLSN[pn] = 0
+		r.failApplyLSN[pn] = 0
 	}
+	r.unflushedControlLSN = 0
+	r.openState = "crashed"
+	r.reopenFloorLSN = 0
+	r.reopenSidecarDone = nil
+	r.sidecarENOSPC = false
+	crashSt := r.captureState("idle", 0, 0, nil, nil)
+	crashSt["sidecarLSN"] = map[string]uint64{"p1": preSidecar["p1"], "p2": preSidecar["p2"]}
+	crashSt["walCkptFloor"] = preFloor
+	r.trace = append(r.trace, walFloorObs{
+		Action: "Crash",
+		State:  crashSt,
+	})
 
 	err := r.openGroup()
-	if expectENOSPC {
+	if expectENOSPCPart != "" {
 		require.ErrorIs(r.t, err, syscall.ENOSPC)
-		r.openState = "failed_closed"
-		r.sidecarENOSPC = true
-		r.trace = append(r.trace, walFloorObs{
-			Action: "CrashAndReopenENOSPC",
-			State:  r.captureState("idle", 0, 0, nil, nil),
-		})
+		r.emitReopenSteps(preSidecar, preFloor, expectENOSPCPart)
 		return
 	}
 
 	require.NoError(r.t, err)
 	require.False(r.t, r.qg.Runtime().NeedsCatchup(), "recovery deleted the state of the group")
-	r.openState = "open"
-	r.sidecarENOSPC = false
-	// Capture state right at durable recovery cut (before post-reopen WAL replay
-	// advances appliedGroupLSN in memory): verify real on-disk sidecars cover walMinLSN.
-	st := r.captureState("idle", 0, 0, nil, nil)
-	st["pebbleMemLSN"] = r.pebbleDurableLSN
-	st["partAppliedSeq"] = map[string]uint64{"p1": r.pebblePartSeq["p1"], "p2": r.pebblePartSeq["p2"]}
-	for _, pn := range []string{"p1", "p2"} {
-		if r.durableState[pn] == "Active" || r.durableState[pn] == "Frozen" {
-			require.GreaterOrEqual(r.t, r.realSidecarRelLSN(partIDFor(pn))+1, r.walMinLSN,
-				"reopen sidecar for %s must cover walMinLSN", pn)
-		}
-	}
-	r.trace = append(r.trace, walFloorObs{
-		Action: "CrashAndReopen",
-		State:  st,
-	})
+	r.emitReopenSteps(preSidecar, preFloor, "")
 }
 
 func (r *walFloorConformRig) retryReopen() {
 	r.t.Helper()
+	preSidecar := map[string]uint64{
+		"p1": r.realSidecarRelLSN(ckptGapA),
+		"p2": r.realSidecarRelLSN(ckptGapB),
+	}
+	preFloor := r.relFloor(r.wc.WAL().Checkpoint(1))
 	require.NoError(r.t, r.openGroup())
 	require.False(r.t, r.qg.Runtime().NeedsCatchup(), "recovery deleted the state of the group")
-	r.openState = "open"
-	r.sidecarENOSPC = false
-	st := r.captureState("idle", 0, 0, nil, nil)
-	st["pebbleMemLSN"] = r.pebbleDurableLSN
-	st["partAppliedSeq"] = map[string]uint64{"p1": r.pebblePartSeq["p1"], "p2": r.pebblePartSeq["p2"]}
-	r.trace = append(r.trace, walFloorObs{
-		Action: "RetryReopen",
-		State:  st,
-	})
+	r.emitReopenSteps(preSidecar, preFloor, "")
 }
 
 // TestQueueGroupWALFloorEverystateConform drives real 2-partition QueueGroup
@@ -805,7 +929,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		r.walReclaim()
 		// Uncheckpointed write on p2 followed by abrupt power loss + reopen.
 		r.writeActive(ckptGapB, r.disk.clk.Now().UnixMilli(), []byte("hot"))
-		r.powerLossAndReopen(nil, false)
+		r.powerLossAndReopen(nil, "")
 
 		require.Equal(t, uint64(1), uint64(r.qg.partition(ckptGapA).qv2.AppliedSeq()))
 		require.Equal(t, uint64(1), uint64(r.qg.partition(ckptGapB).qv2.AppliedSeq()))
@@ -858,6 +982,9 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		freezeCancel()
 		require.NoError(t, r.qg.FlushPendingReplicated())
 		r.pState["p2"] = "Frozen"
+		if r.unflushedControlLSN == 0 || r.pendingCtrlLSN["p2"] < r.unflushedControlLSN {
+			r.unflushedControlLSN = r.pendingCtrlLSN["p2"]
+		}
 		r.pendingCtrlLSN["p2"] = 0
 		r.trace = append(r.trace, walFloorObs{
 			Action: "ApplyFreeze",
@@ -896,6 +1023,10 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		require.NoError(t, r.qg.FlushPendingReplicated())
 		require.Nil(t, r.qg.partition(ckptGapB))
 		r.pState["p2"] = "Reclaimed"
+		r.durableState["p2"] = "Reclaimed"
+		if r.unflushedControlLSN == 0 || r.pendingCtrlLSN["p2"] < r.unflushedControlLSN {
+			r.unflushedControlLSN = r.pendingCtrlLSN["p2"]
+		}
 		r.pendingCtrlLSN["p2"] = 0
 		r.trace = append(r.trace, walFloorObs{
 			Action: "ApplyReclaim",
@@ -906,7 +1037,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		// Reclaimed p2 must never wedge the WAL floor.
 		r.runCheckpoint("")
 		r.walReclaim()
-		r.powerLossAndReopen(nil, false)
+		r.powerLossAndReopen(nil, "")
 
 		require.Equal(t, uint64(1), uint64(r.qg.partition(ckptGapA).qv2.AppliedSeq()))
 		require.Nil(t, r.qg.partition(ckptGapB))
@@ -946,7 +1077,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		r.runCheckpoint("")
 		r.walReclaim()
 		r.writeActive(ckptGapA, r.disk.clk.Now().UnixMilli(), []byte("live2"))
-		r.powerLossAndReopen(nil, false)
+		r.powerLossAndReopen(nil, "")
 
 		require.Equal(t, uint64(2), uint64(r.qg.partition(ckptGapA).qv2.AppliedSeq()))
 		requireQueueGroupWALFloorConform(t, bin, t.Name(), r.trace)
@@ -1010,6 +1141,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		require.Equal(t, savedBefore, r.wc.WAL().Checkpoint(1))
 
 		r.pState["p1"] = "ApplyIncomplete"
+		r.failApplyLSN["p1"] = r.realWALTipRel()
 		st := r.captureState("idle", 0, 0, nil, nil)
 		// Apply failed partway without advancing durable appliedGroupLSN.
 		st["pebbleMemLSN"] = r.pebbleDurableLSN
@@ -1021,7 +1153,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		})
 
 		// Power loss + reopen replays cleanly from durable floor and clears ApplyIncomplete.
-		r.powerLossAndReopen(nil, false)
+		r.powerLossAndReopen(nil, "")
 		require.NoError(t, r.qg.UnhealthyError())
 		r.activatePart(ckptGapA)
 		got, err := r.qg.GetItem(t.Context(), ckptGapA, 1, stqueue.HashItemID([]byte("seed-lease")))
@@ -1050,7 +1182,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		require.Zero(t, r.wc.WAL().Checkpoint(1))
 
 		// Power loss with ENOSPC still armed on p2: OpenQueueGroup MUST fail closed!
-		r.powerLossAndReopen(nil, true)
+		r.powerLossAndReopen(nil, "p2")
 
 		// Clear ENOSPC and retry OpenQueueGroup: raises p2 sidecar and opens cleanly.
 		r.partErr[ckptGapB].Store(nil)
@@ -1111,7 +1243,7 @@ func TestQueueGroupWALFloorEverystateConform(t *testing.T) {
 		t.Run("open_ignores_sidecar_enospc_rejected", func(t *testing.T) {
 			mut := cloneTrace(sidecarENOSPCTrace)
 			for i := range mut {
-				if mut[i].Action == "CrashAndReopenENOSPC" {
+				if mut[i].Action == "ReopenSidecarENOSPC" {
 					mut[i].State["openState"] = "open"
 					mut = mut[:i+1]
 					break

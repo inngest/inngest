@@ -102,6 +102,7 @@ VARIABLES
     \* local state of each node.
     localBoot,        \* boot generation of the running process
     nodeTerm,         \* term of the last table the node applied
+    completedTerm,    \* last term for which the node completed primary promotion (0 if deposed/crashed)
     nodePrimary,      \* the node itself while it runs a replicator, else "none"
     appliedInSync,    \* InSync members of the replicator of the node
     appliedExpanding, \* Expanding members of the replicator of the node
@@ -143,7 +144,7 @@ tableVars == <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
                expanding, preBarrierInSync, waitLeaseBeforeOpen, nodeBoot,
                transferCmds>>
 
-replVars == <<nodePrimary, appliedInSync, appliedExpanding, serving, promoting,
+replVars == <<completedTerm, nodePrimary, appliedInSync, appliedExpanding, serving, promoting,
               plannedTransfer, transferTarget, abortConfirmed,
               localLeaseExpiry, openNotBefore, acked, expandBoot, replCommit,
               ackBoot, transferTargetBoot>>
@@ -322,6 +323,7 @@ InitWithPrimary(p0) ==
     /\ now = 0
     /\ localBoot = [n \in Nodes |-> 1]
     /\ nodeTerm = [n \in Nodes |-> 1]
+    /\ completedTerm = [n \in Nodes |-> IF n = p0 THEN 1 ELSE 0]
     /\ nodePrimary = [n \in Nodes |-> IF n = p0 THEN p0 ELSE "none"]
     /\ appliedInSync = [n \in Nodes |-> IF n = p0 THEN Nodes ELSE {}]
     /\ appliedExpanding = [n \in Nodes |-> {}]
@@ -369,6 +371,7 @@ LivenessInit ==
     /\ now = 0
     /\ localBoot = [n \in Nodes |-> 1]
     /\ nodeTerm = [n \in Nodes |-> 1]
+    /\ completedTerm = [n \in Nodes |-> 0]
     /\ nodePrimary = [n \in Nodes |-> IF n = p0 THEN p0 ELSE "none"]
     /\ appliedInSync = [n \in Nodes |-> IF n = p0 THEN Nodes ELSE {}]
     /\ appliedExpanding = [n \in Nodes |-> {}]
@@ -409,7 +412,7 @@ TickStep ==
         /\ serving' = [n \in Nodes |-> IF nextNow >= localLeaseExpiry[n] THEN FALSE ELSE serving[n]]
         /\ localLeaseExpiry' = [n \in Nodes |-> IF nextNow >= localLeaseExpiry[n] THEN 0 ELSE localLeaseExpiry[n]]
         /\ openNotBefore' = [n \in Nodes |-> IF nextNow >= openNotBefore[n] THEN 0 ELSE openNotBefore[n]]
-    /\ UNCHANGED <<tableVars, localBoot, nodeTerm, nodePrimary, appliedInSync,
+    /\ UNCHANGED <<tableVars, localBoot, nodeTerm, completedTerm, nodePrimary, appliedInSync,
                    appliedExpanding, promoting, plannedTransfer, transferTarget,
                    abortConfirmed, acked, expandBoot, replCommit, durableLog,
                    commitLSN, recovering, recoverAnchor, partitioned, reportVars,
@@ -437,6 +440,7 @@ StartPromotionLocal(n, leaseExpiry) ==
     /\ expandBoot' = [expandBoot EXCEPT ![n] = NoBoots]
     /\ replCommit' = [replCommit EXCEPT ![n] = commitLSN[n]]
     /\ transferTargetBoot' = [transferTargetBoot EXCEPT ![n] = 0]
+    /\ UNCHANGED completedTerm
 
 \* the term that n takes from a table that does not make it the primary.  a
 \* rebooted node that the table still lists as primary keeps its term until
@@ -448,6 +452,7 @@ DeposedTerm(n) ==
 \* revokes its lease and stops its replicator.  its WAL stays as it is.
 DeposeLocal(n) ==
     /\ nodeTerm' = [nodeTerm EXCEPT ![n] = DeposedTerm(n)]
+    /\ completedTerm' = [completedTerm EXCEPT ![n] = 0]
     /\ nodePrimary' = [nodePrimary EXCEPT ![n] = "none"]
     /\ appliedInSync' = [appliedInSync EXCEPT ![n] = {}]
     /\ appliedExpanding' = [appliedExpanding EXCEPT ![n] = {}]
@@ -466,6 +471,7 @@ DeposeLocal(n) ==
 
 DeposeNeeded(n) ==
     \/ nodeTerm[n] # DeposedTerm(n)
+    \/ completedTerm[n] > 0
     \/ nodePrimary[n] # "none"
     \/ appliedInSync[n] # {}
     \/ appliedExpanding[n] # {}
@@ -494,7 +500,7 @@ DeliverTable(n) ==
                /\ appliedInSync[n] # inSync \/ appliedExpanding[n] # expanding
                /\ appliedInSync' = [appliedInSync EXCEPT ![n] = inSync]
                /\ appliedExpanding' = [appliedExpanding EXCEPT ![n] = expanding]
-               /\ UNCHANGED <<nodeTerm, nodePrimary, serving, promoting,
+               /\ UNCHANGED <<nodeTerm, completedTerm, nodePrimary, serving, promoting,
                               plannedTransfer, transferTarget, abortConfirmed,
                               localLeaseExpiry, openNotBefore, acked,
                               expandBoot, replCommit, ackBoot,
@@ -549,7 +555,7 @@ SendReport(n) ==
                /\ appliedInSync' = [appliedInSync EXCEPT ![n] = inSync]
                /\ appliedExpanding' = [appliedExpanding EXCEPT ![n] = expanding]
                /\ serving' = [serving EXCEPT ![n] = IF canReopen THEN TRUE ELSE @]
-               /\ UNCHANGED <<nodeTerm, nodePrimary, promoting, plannedTransfer,
+               /\ UNCHANGED <<nodeTerm, completedTerm, nodePrimary, promoting, plannedTransfer,
                               transferTarget, abortConfirmed, openNotBefore,
                               acked, expandBoot, replCommit, ackBoot,
                               transferTargetBoot>>
@@ -615,6 +621,7 @@ ReplicateRecord(p, f) ==
         /\ durableLog' = [durableLog EXCEPT ![f] = Append(@, nextRec)]
         /\ nodeTerm' = [nodeTerm EXCEPT ![f] = nodeTerm[p]]
         /\ IF deposes THEN
+               /\ completedTerm' = [completedTerm EXCEPT ![f] = 0]
                /\ nodePrimary' = [nodePrimary EXCEPT ![f] = "none"]
                /\ appliedInSync' = [appliedInSync EXCEPT ![f] = {}]
                /\ appliedExpanding' = [appliedExpanding EXCEPT ![f] = {}]
@@ -633,7 +640,7 @@ ReplicateRecord(p, f) ==
            ELSE
                /\ acked' = [acked EXCEPT ![p][f] = newLen]
                /\ ackBoot' = [ackBoot EXCEPT ![p][f] = localBoot[f]]
-               /\ UNCHANGED <<nodePrimary, appliedInSync, appliedExpanding,
+               /\ UNCHANGED <<completedTerm, nodePrimary, appliedInSync, appliedExpanding,
                               serving, promoting, plannedTransfer,
                               transferTarget, abortConfirmed, localLeaseExpiry,
                               openNotBefore, expandBoot, replCommit,
@@ -691,7 +698,7 @@ CommitTo(p, idx) ==
     /\ committed' = IF promoting[p] /\ minCommittedTerm # nodeTerm[p]
                     THEN committed
                     ELSE committed \union PrefixSet(durableLog[p], idx)
-    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, nodePrimary,
+    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, completedTerm, nodePrimary,
                    appliedInSync, appliedExpanding, serving, promoting,
                    plannedTransfer, transferTarget, abortConfirmed, localLeaseExpiry,
                    openNotBefore, acked, expandBoot, durableLog, recovering,
@@ -714,7 +721,7 @@ HeartbeatAck(p, f) ==
     /\ ackBoot' = [ackBoot EXCEPT ![p][f] = localBoot[f]]
     /\ acked' = [acked EXCEPT ![p][f] = Min2(@, Len(durableLog[f]))]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm,
-                   nodePrimary, appliedInSync, appliedExpanding, serving,
+                   completedTerm, nodePrimary, appliedInSync, appliedExpanding, serving,
                    promoting, plannedTransfer, transferTarget, abortConfirmed,
                    localLeaseExpiry, openNotBefore, expandBoot, replCommit,
                    transferTargetBoot, durableLog, commitLSN, recovering,
@@ -743,6 +750,7 @@ EnterRecovering(p, f) ==
         /\ recovering' = [recovering EXCEPT ![f] = TRUE]
         /\ recoverAnchor' = [recoverAnchor EXCEPT ![f] = anchorIdx]
         /\ nodeTerm' = [nodeTerm EXCEPT ![f] = nodeTerm[p]]
+        /\ completedTerm' = [completedTerm EXCEPT ![f] = IF nodeTerm[p] > nodeTerm[f] THEN 0 ELSE @]
         /\ nodePrimary' = [nodePrimary EXCEPT ![f] = "none"]
         /\ appliedInSync' = [appliedInSync EXCEPT ![f] = {}]
         /\ appliedExpanding' = [appliedExpanding EXCEPT ![f] = {}]
@@ -782,6 +790,7 @@ TruncateUnapplied(p, f) ==
         /\ durableLog' = [durableLog EXCEPT ![f] = SubSeq(@, 1, anchorIdx)]
     /\ nodeTerm' = [nodeTerm EXCEPT ![f] = nodeTerm[p]]
     /\ IF nodeTerm[p] > nodeTerm[f] THEN
+           /\ completedTerm' = [completedTerm EXCEPT ![f] = 0]
            /\ nodePrimary' = [nodePrimary EXCEPT ![f] = "none"]
            /\ appliedInSync' = [appliedInSync EXCEPT ![f] = {}]
            /\ appliedExpanding' = [appliedExpanding EXCEPT ![f] = {}]
@@ -837,6 +846,7 @@ RestartLocal(n, log) ==
     /\ localBoot' = [localBoot EXCEPT ![n] = @ + 1]
     /\ needsCatchup' = [needsCatchup EXCEPT ![n] = RestartNeedsCatchup(log)]
     /\ nodeTerm' = [nodeTerm EXCEPT ![n] = 0]
+    /\ completedTerm' = [completedTerm EXCEPT ![n] = 0]
     /\ nodePrimary' = [nodePrimary EXCEPT ![n] = "none"]
     /\ appliedInSync' = [appliedInSync EXCEPT ![n] = {}]
     /\ appliedExpanding' = [appliedExpanding EXCEPT ![n] = {}]
@@ -966,7 +976,7 @@ RegisterExpanding(p, f) ==
         /\ expandBoot' = [expandBoot EXCEPT ![p][f] = localBoot[f]]
         /\ acked' = [acked EXCEPT ![p][f] = from]
         /\ ackBoot' = [ackBoot EXCEPT ![p][f] = localBoot[f]]
-    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, nodePrimary,
+    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, completedTerm, nodePrimary,
                    appliedInSync, appliedExpanding, serving, promoting,
                    plannedTransfer, transferTarget, abortConfirmed, localLeaseExpiry,
                    openNotBefore, replCommit, durableLog, commitLSN,
@@ -1114,21 +1124,27 @@ ConfirmTermBarrier(p) ==
                    recovering, recoverAnchor, partitioned, reportVars, needsCatchup>>
 
 \* the promotion task ends (Replica.handlePromoteComplete).  the table confirmed
-\* the barrier of the term of p and no later barrier.  p must have committed
-\* its own WAL tip (covering all inherited records and the term barrier) even
-\* when minCommittedTerm already equals nodeTerm[p] (e.g. same-term promotion
-\* retry after PromotionFailed or restore after AbortTransfer).  p opens only
-\* with a valid lease.
+\* the barrier of the term of p and no later barrier.  on an uncompleted
+\* promotion or same-term promotion retry (completedTerm[p] # nodeTerm[p]), p
+\* must have committed its own WAL tip (covering all inherited records and the
+\* term barrier) even when minCommittedTerm already equals nodeTerm[p].  on a
+\* restore after AbortTransfer at a term p already completed
+\* (completedTerm[p] = nodeTerm[p]), p only requires its term barrier to be
+\* committed (matching cluster/replica.go:2662).  p opens only with a valid lease.
 CompletePromotion(p) ==
     /\ promoting[p]
     /\ nodePrimary[p] = p
     /\ ~recovering[p]
     /\ minCommittedTerm = nodeTerm[p]
     /\ HasTermBarrier(durableLog[p], nodeTerm[p])
-    /\ Fix("OpenBeforeInherited") => replCommit[p] >= Len(durableLog[p])
+    /\ Fix("OpenBeforeInherited") =>
+           IF completedTerm[p] # nodeTerm[p]
+           THEN replCommit[p] >= Len(durableLog[p])
+           ELSE replCommit[p] >= BarrierIdx(durableLog[p], nodeTerm[p])
     /\ promoting' = [promoting EXCEPT ![p] = FALSE]
     /\ serving' = [serving EXCEPT ![p] = now < localLeaseExpiry[p]]
     /\ commitLSN' = [commitLSN EXCEPT ![p] = Max2(@, replCommit[p])]
+    /\ completedTerm' = [completedTerm EXCEPT ![p] = nodeTerm[p]]
     /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, nodePrimary,
                    appliedInSync, appliedExpanding, plannedTransfer,
                    transferTarget, abortConfirmed, localLeaseExpiry, openNotBefore, acked,
@@ -1149,7 +1165,7 @@ PromotionFailed(p) ==
     /\ ackBoot' = [ackBoot EXCEPT ![p] = NoBoots]
     /\ expandBoot' = [expandBoot EXCEPT ![p] = NoBoots]
     /\ replCommit' = [replCommit EXCEPT ![p] = 0]
-    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, serving,
+    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, completedTerm, serving,
                    plannedTransfer, transferTarget, abortConfirmed, localLeaseExpiry,
                    openNotBefore, durableLog, commitLSN, recovering,
                    recoverAnchor, partitioned, reportVars, committed,
@@ -1186,7 +1202,7 @@ PrepareTransferStep(from, to) ==
     /\ plannedTransfer' = [plannedTransfer EXCEPT ![from] = TRUE]
     /\ transferTarget' = [transferTarget EXCEPT ![from] = to]
     /\ serving' = [serving EXCEPT ![from] = FALSE]
-    /\ UNCHANGED <<tableVars, now, localBoot, nodeTerm, nodePrimary,
+    /\ UNCHANGED <<tableVars, now, localBoot, nodeTerm, completedTerm, nodePrimary,
                    appliedInSync, appliedExpanding, promoting,
                    abortConfirmed, localLeaseExpiry, openNotBefore, acked, expandBoot,
                    replCommit, durableLog, commitLSN, recovering,
@@ -1230,7 +1246,7 @@ FenceTransfer(from) ==
     /\ acked' = [acked EXCEPT ![from] = NoAcks]
     /\ ackBoot' = [ackBoot EXCEPT ![from] = NoBoots]
     /\ expandBoot' = [expandBoot EXCEPT ![from] = NoBoots]
-    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, promoting,
+    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, completedTerm, promoting,
                    plannedTransfer, transferTarget, abortConfirmed, durableLog, commitLSN,
                    recovering, recoverAnchor, partitioned, reportVars,
                    needsCatchup>>
@@ -1301,7 +1317,7 @@ AbortTransferPreFence(from) ==
     /\ plannedTransfer' = [plannedTransfer EXCEPT ![from] = FALSE]
     /\ transferTarget' = [transferTarget EXCEPT ![from] = "none"]
     /\ serving' = [serving EXCEPT ![from] = now < localLeaseExpiry[from]]
-    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, nodePrimary,
+    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, completedTerm, nodePrimary,
                    appliedInSync, appliedExpanding, promoting,
                    abortConfirmed, localLeaseExpiry, openNotBefore, acked, expandBoot,
                    replCommit, durableLog, commitLSN, recovering,
@@ -1330,7 +1346,7 @@ ConfirmTransferAbort(from) ==
     /\ transferCmds' = {}
     /\ abortConfirmed' = [abortConfirmed EXCEPT ![from] = TRUE]
     /\ UNCHANGED <<faultBudget, term, primary, primaryBoot, inSync, expanding,
-                   nodeBoot, now, localBoot, nodeTerm, nodePrimary,
+                   nodeBoot, now, localBoot, nodeTerm, completedTerm, nodePrimary,
                    appliedInSync, appliedExpanding, serving, promoting,
                    plannedTransfer, transferTarget, localLeaseExpiry,
                    openNotBefore, acked, expandBoot, replCommit, durableLog,
@@ -1364,7 +1380,7 @@ AbortTransfer(from) ==
     /\ ackBoot' = [ackBoot EXCEPT ![from] = NoBoots]
     /\ transferTargetBoot' = [transferTargetBoot EXCEPT ![from] = 0]
     /\ commitLSN' = [commitLSN EXCEPT ![from] = Max2(@, replCommit[from])]
-    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, expandBoot,
+    /\ UNCHANGED <<faultBudget, tableVars, now, localBoot, nodeTerm, completedTerm, expandBoot,
                    replCommit, durableLog, recovering, recoverAnchor,
                    partitioned, reportVars, committed, needsCatchup>>
 

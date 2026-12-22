@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/inngest/inngest/pkg/experimental/statestore/pebblepool"
 	stqueue "github.com/inngest/inngest/pkg/experimental/statestore/queue"
 	queuev2 "github.com/inngest/inngest/pkg/experimental/statestore/queue/v2"
+	"github.com/inngest/inngest/pkg/experimental/statestore/sim"
 	"github.com/inngest/inngest/pkg/experimental/statestore/sys"
 	"github.com/inngest/inngest/pkg/experimental/statestore/wal"
 )
@@ -401,4 +403,221 @@ func TestQueueGroupOpenWithFullDisk(t *testing.T) {
 	defer r.stop()
 	require.Zero(t, r.sidecarWrites.Load())
 	r.check()
+}
+
+type qMemSnapFaultFS struct {
+	sys.FileStore
+	errPtr *atomic.Pointer[error]
+}
+
+func (f *qMemSnapFaultFS) Open(name string) (sys.File, error) {
+	if strings.HasPrefix(name, qGroupMemSnapTmpName) {
+		if ep := f.errPtr.Load(); ep != nil && *ep != nil {
+			return nil, *ep
+		}
+	}
+	return f.FileStore.Open(name)
+}
+
+// TestOpenQueueGroupWithNilWAL verifies P0-1: opening and reopening a
+// QueueGroup with WALCoord == nil and WAL == nil must never panic in
+// reopenAllPartitionsFromDB.
+func TestOpenQueueGroupWithNilWAL(t *testing.T) {
+	ctx := t.Context()
+	clk := newOffsetWallClock()
+	mp, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+	require.NoError(t, err)
+	defer func() { _ = mp.Close() }()
+
+	coldFSs := map[partition.PartitionID]*sim.SimFS{}
+	coldFSFactory := func(pid partition.PartitionID) (sys.FileStore, error) {
+		fs := coldFSs[pid]
+		if fs == nil {
+			fs = sim.NewSimFS(sim.NewRand(5500 + uint64(pid)))
+			coldFSs[pid] = fs
+		}
+		return fs, nil
+	}
+
+	openGroup := func() *QueueGroup {
+		g, err := OpenQueueGroup(QueueGroupConfig{
+			GroupID:              1,
+			NodeID:               "n1",
+			MemDB:                mp.DBForGroup(1),
+			Clock:                clk,
+			InitialRole:          queuev2.RolePrimary,
+			ColdLogFSFactory:     coldFSFactory,
+			ColdLogDisableAdvise: true,
+		})
+		require.NoError(t, err)
+		return g
+	}
+
+	g := openGroup()
+	g.recordCPKnownEpoch(ckptGapA, 1)
+	require.NoError(t, g.InitPartition(ctx, ckptGapA, 1))
+	g.recordCPActivatedEpoch(ckptGapA, 1)
+	p := g.partition(ckptGapA)
+	require.NotNil(t, p)
+	p.mu.Lock()
+	p.cpActivatedEpoch = 1
+	p.mu.Unlock()
+
+	_, err = g.Enqueue(ctx, ckptGapA, 1, stqueue.EnqueueReq{
+		Pointer: makeQueuePointerForGroup(makeQueueV2Scope16(0xCA50, 1), 1, 1),
+		ItemID:  []byte("nil-wal-job"),
+		AtMS:    clk.Now().UnixMilli(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, g.FlushPendingReplicated())
+	_, err = g.Checkpoint(ctx)
+	require.NoError(t, err)
+	require.NoError(t, g.Close())
+
+	// Reopen with nil WAL: must succeed without panic and preserve partition data.
+	g = openGroup()
+	defer func() { _ = g.Close() }()
+	require.NotNil(t, g.partition(ckptGapA))
+	require.Equal(t, uint64(1), uint64(g.partition(ckptGapA).qv2.AppliedSeq()))
+}
+
+// TestQueueGroupMemPoolFirstWALFloorAfterReopen verifies P1-2 (A16 Part 1 for
+// QueueGroup): closing and reopening a MemPool-backed QueueGroup in the same
+// process while wal.ckpt == 0 must flush MemDB (and persist queuegroup.memsnap
+// when MetaFS is configured, failing closed on ENOSPC) before recovery publishes
+// effectiveGroupLSN+1 as the WAL checkpoint floor, so power loss cannot wipe
+// the group.
+func TestQueueGroupMemPoolFirstWALFloorAfterReopen(t *testing.T) {
+	const groupID = uint32(1)
+	for _, tc := range []struct {
+		name       string
+		useMetaFS  bool
+		testENOSPC bool
+	}{
+		{name: "with_metaFS_power_loss_fresh_mempool", useMetaFS: true},
+		{name: "without_metaFS_memdb_crash", useMetaFS: false},
+		{name: "with_metaFS_enospc_fails_closed", useMetaFS: true, testENOSPC: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			clk := newOffsetWallClock()
+			walFS := sim.NewSimFS(sim.NewRand(5510))
+			var rawMetaFS *sim.SimFS
+			var metaFS sys.FileStore
+			var snapErr atomic.Pointer[error]
+			if tc.useMetaFS {
+				rawMetaFS = sim.NewSimFS(sim.NewRand(5511))
+				metaFS = &qMemSnapFaultFS{FileStore: rawMetaFS, errPtr: &snapErr}
+			}
+			coldFSs := map[partition.PartitionID]*sim.SimFS{}
+			coldFSFactory := func(pid partition.PartitionID) (sys.FileStore, error) {
+				fs := coldFSs[pid]
+				if fs == nil {
+					fs = sim.NewSimFS(sim.NewRand(5520 + uint64(pid)))
+					coldFSs[pid] = fs
+				}
+				return fs, nil
+			}
+			removeFS := func(pid partition.PartitionID) error {
+				delete(coldFSs, pid)
+				return nil
+			}
+
+			openWAL := func() (*wal.NodeWALCoordinator, func()) {
+				w, err := wal.Open(walFS, wal.WithClock(clk), wal.WithPerShardLSN(true))
+				require.NoError(t, err)
+				wc := wal.NewNodeWALCoordinator(w, clk)
+				return wc, func() { _ = wc.Close() }
+			}
+			openPool := func() *pebblepool.MemPool {
+				p, err := pebblepool.NewMemPool(pebblepool.ClassQueue, 1, 0, clk)
+				require.NoError(t, err)
+				return p
+			}
+			openGroup := func(wc *wal.NodeWALCoordinator, mp *pebblepool.MemPool) (*QueueGroup, error) {
+				return OpenQueueGroup(QueueGroupConfig{
+					GroupID:              groupID,
+					NodeID:               "n1",
+					Clock:                clk,
+					WALCoord:             wc,
+					MemDB:                mp.DBForGroup(groupID),
+					MetaFS:               metaFS,
+					InitialRole:          queuev2.RolePrimary,
+					ColdLogFSFactory:     coldFSFactory,
+					ColdLogRemoveFS:      removeFS,
+					ColdLogDisableAdvise: true,
+				})
+			}
+
+			wc, closeWAL := openWAL()
+			mp := openPool()
+			g, err := openGroup(wc, mp)
+			require.NoError(t, err)
+
+			g.recordCPKnownEpoch(ckptGapA, 1)
+			require.NoError(t, g.InitPartition(ctx, ckptGapA, 1))
+			g.recordCPActivatedEpoch(ckptGapA, 1)
+			p := g.partition(ckptGapA)
+			p.mu.Lock()
+			p.cpActivatedEpoch = 1
+			p.mu.Unlock()
+
+			// Enqueue one job and checkpoint qv2 only (without saving wal.ckpt),
+			// then close without flushing MemDB/memsnap (InitPartition + Enqueue
+			// leave MemDB unflushed with wal.ckpt == 0).
+			_, err = g.Enqueue(ctx, ckptGapA, 1, stqueue.EnqueueReq{
+				Pointer: makeQueuePointerForGroup(makeQueueV2Scope16(0xCA51, 1), 1, 1),
+				ItemID:  []byte("mempool-job"),
+				AtMS:    clk.Now().UnixMilli(),
+			})
+			require.NoError(t, err)
+			require.NoError(t, g.FlushPendingReplicated())
+			_, err = p.qv2.Checkpoint(ctx)
+			require.NoError(t, err)
+			require.Zero(t, g.wal.Checkpoint(groupID), "no WAL floor is saved before the reopen")
+			require.NoError(t, g.Close())
+
+			if tc.testENOSPC {
+				enospc := errors.Join(syscall.ENOSPC)
+				snapErr.Store(&enospc)
+				_, err = openGroup(wc, mp)
+				require.ErrorIs(t, err, syscall.ENOSPC)
+				require.NoError(t, wc.PersistCheckpoints())
+				require.Zero(t, wc.WAL().Checkpoint(groupID), "failed reopen must not advance wal.ckpt")
+				snapErr.Store(nil)
+			}
+
+			// Reopen in the same process on the shared MemPool while wal.ckpt == 0.
+			g, err = openGroup(wc, mp)
+			require.NoError(t, err)
+			require.NoError(t, wc.PersistCheckpoints())
+			require.Greater(t, g.wal.Checkpoint(groupID), uint64(1))
+			require.NoError(t, g.Close())
+
+			// Simulate abrupt power loss.
+			closeWAL()
+			walFS.Crash(sim.PowerLossDropAll)
+			for _, fs := range coldFSs {
+				fs.Crash(sim.PowerLossDropAll)
+			}
+			if tc.useMetaFS {
+				rawMetaFS.Crash(sim.PowerLossDropAll)
+				_ = mp.Close()
+				mp = openPool() // fresh empty MemPool after reboot
+			} else {
+				require.NoError(t, mp.DBForGroup(groupID).Crash())
+			}
+
+			wc, closeWAL = openWAL()
+			defer closeWAL()
+			defer func() { _ = mp.Close() }()
+			g, err = openGroup(wc, mp)
+			require.NoError(t, err)
+			defer func() { _ = g.Close() }()
+
+			require.False(t, g.Runtime().NeedsCatchup(), "recovery deleted the state of the MemPool QueueGroup")
+			require.NotNil(t, g.partition(ckptGapA))
+			require.Equal(t, uint64(1), uint64(g.partition(ckptGapA).qv2.AppliedSeq()))
+		})
+	}
 }

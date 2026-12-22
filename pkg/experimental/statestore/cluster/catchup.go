@@ -406,9 +406,12 @@ func (r *Replica) checkFullSnapshotAdmissionLocked(
 		}
 	}
 
-	// 3. Pre-first-reply window on a newly promoted Node-managed primary when
-	//    another peer exists in the table whose empty state is not yet known.
-	if armPreReport && curTerm > 0 && st.seenTerm != curTerm {
+	// 3. Pre-first-reply window on a newly promoted (or same-term restored)
+	//    Node-managed primary when another peer exists in the table whose empty
+	//    state is not yet known. Never overwrite an active post-abort hold so an
+	//    early stale ReportReply cannot clear recent_full_snapshot_abort.
+	postAbortActive := st.holdReason == "recent_full_snapshot_abort" && nowMono < st.holdUntilMono
+	if armPreReport && curTerm > 0 && !postAbortActive && st.seenTerm != curTerm {
 		st.seenTerm = curTerm
 		if st.reportSeenTerm < curTerm && r.cfg.Coordinator != nil && r.cfg.WakeReport != nil && r.hasOtherTablePeer(ps, excludeFollowerID) {
 			st.holdUntilMono = nowMono + r.fullSnapshotHoldDuration()
@@ -429,11 +432,12 @@ func (r *Replica) checkFullSnapshotAdmissionLocked(
 			if st.holdBy != "" && ps != nil && len(ps.replicas) > 0 && !slices.Contains(ps.replicas, st.holdBy) {
 				return FullSnapshotBlockInfo{}, false, false
 			}
+			wake := st.reportSeenTerm < curTerm && r.cfg.Coordinator != nil && r.cfg.WakeReport != nil
 			return FullSnapshotBlockInfo{
 				Reason:    st.holdReason,
 				BlockedBy: st.holdBy,
 				SinceMS:   st.holdSinceMS,
-			}, true, false
+			}, true, wake
 		case "awaiting_peer_report":
 			if st.reportSeenTerm < curTerm && (ps == nil || len(ps.replicas) == 0 || r.hasOtherTablePeer(ps, excludeFollowerID)) {
 				return FullSnapshotBlockInfo{
@@ -2232,8 +2236,14 @@ func (r *Replica) abortCatchupSessionPtr(target *primaryCatchupSession, cause er
 func (r *Replica) abortAllCatchupSessions(cause error) {
 	r.catchupMu.Lock()
 	sessions := make([]*primaryCatchupSession, 0, len(r.catchupSessions))
+	var abortedFull *primaryCatchupSession
 	for id, s := range r.catchupSessions {
 		sessions = append(sessions, s)
+		if s.fullSession && (s.startReady.Load() || s.priorFullWipeRisk) && s.followerID != "" {
+			if abortedFull == nil || s.startOrder < abortedFull.startOrder {
+				abortedFull = s
+			}
+		}
 		delete(r.catchupSessions, id)
 	}
 	r.recentCatchupFailures = nil
@@ -2241,11 +2251,21 @@ func (r *Replica) abortAllCatchupSessions(cause error) {
 	r.finishingCatchups = nil
 	if v, ok := catchupWipeLimitStates.Load(r); ok {
 		st := v.(*catchupWipeLimitState)
+		preservePostAbort := st.holdReason == "recent_full_snapshot_abort" && r.cfg.Clock.MonoNow() < st.holdUntilMono
 		st.emptyPeers = nil
-		st.holdUntilMono = 0
-		st.holdReason = ""
-		st.holdBy = ""
-		st.holdSinceMS = 0
+		st.seenTerm = 0
+		st.reportSeenTerm = 0
+		st.hasReportReply = false
+		st.lastReplyMono = 0
+		if !preservePostAbort {
+			st.holdUntilMono = 0
+			st.holdReason = ""
+			st.holdBy = ""
+			st.holdSinceMS = 0
+		}
+	}
+	if abortedFull != nil {
+		r.armFullSnapshotPostAbortHoldLocked(abortedFull.followerID)
 	}
 	r.catchupMu.Unlock()
 

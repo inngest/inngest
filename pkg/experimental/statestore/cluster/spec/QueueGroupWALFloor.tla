@@ -2,11 +2,14 @@
 (*
  * Multi-partition QueueGroup WAL floor, per-partition qgroup_ckpt.bin sidecar,
  * Pebble flush ordering, coldlog fsync durability, partition lifecycle states,
- * ApplyIncomplete latching, and ENOSPC / power-loss reopen safety.
+ * ApplyIncomplete latching, concurrent apply/freeze/reclaim interleaving with
+ * checkpointAllPartitions, split durable reopen steps, and ENOSPC / double-crash
+ * power-loss reopen safety.
  *
  * Models 1 QueueGroup shard hosting 2 partitions (Partitions = {p1, p2}) sharing:
- *   - one Pebble DB (pebbleMemLSN vs pebbleDurableLSN, per-partition durable state)
- *   - one group WAL (walTip, walMinLSN, walCkptFloor)
+ *   - one Pebble DB (pebbleMemLSN vs pebbleDurableLSN, per-partition durable state,
+ *     and unflushedControlLSN)
+ *   - one group WAL (walTip, walMinLSN, walCkptFloor, walCkptSet)
  *   - per-partition queue_v2_checkpoint.bin (qv2CkptSeq[p]),
  *     coldlog fsync watermark (coldLogFsynced[p]), and
  *     qgroup_ckpt.bin sidecar (sidecarLSN[p]).
@@ -14,6 +17,17 @@
  * Partition states modeled:
  *   "Active", "Staging", "Frozen", "Reclaimed",
  *   "UnappliedFreeze", "UnappliedReclaim", "ApplyIncomplete".
+ *
+ * Concurrent operations (WriteActive, FailApplyIncomplete, StageFreeze,
+ * ApplyFreeze, StageReclaim, ApplyReclaim) are NOT gated on ckptPhase = "idle":
+ * they freely interleave with every step of checkpointAllPartitions, matching
+ * Go's unlocked snapshot of appliedGroupLSN, unflushedControlLSN, and durable
+ * HideAndScheduleReclaimWithMeta ordering in queue_group_control.go.
+ *
+ * Recovery is split into separate durable I/O boundaries:
+ *   Crash -> ReopenFlush -> ReopenRaiseSidecar(p)* / ReopenSidecarENOSPC(p)
+ *         -> ReopenPublishInitialFloor
+ * permitting partial-reopen ENOSPC, double crashes, and InitialFloor(k, 0) = k+1.
  *
  * Key invariants:
  *   - SidecarNeverAheadOfPebbleOrColdLog
@@ -52,15 +66,17 @@ DurableStates == {"Active", "Staging", "Frozen", "Reclaimed"}
 
 CkptPhases == {"idle", "qv2", "pebble_flushed"}
 
-OpenStates == {"open", "failed_closed"}
+OpenStates == {"open", "crashed", "reopening", "failed_closed"}
 
 VARIABLES
     \* Shared group WAL & Pebble state
     walTip,              \* highest GroupLSN appended to group WAL
     walMinLSN,           \* lowest GroupLSN still retained in group WAL
     walCkptFloor,        \* durable wal.ckpt floor (next LSN needed on recovery)
+    walCkptSet,          \* TRUE once wal.ckpt has an entry > 0 (FALSE => wal.Checkpoint == 0)
     pebbleMemLSN,        \* highest GroupLSN applied in Pebble memtable
     pebbleDurableLSN,    \* highest GroupLSN flushed to Pebble SSTs
+    unflushedControlLSN, \* lowest applied control op LSN not yet flushed to Pebble (0 if none)
 
     \* Per-partition state
     pState,              \* current lifecycle state of each partition
@@ -73,6 +89,7 @@ VARIABLES
     coldLogFsynced,      \* highest PartitionSeq durably fsynced in coldlog
     sidecarLSN,          \* durable qgroup_ckpt.bin GroupLSN on disk
     pendingCtrlLSN,      \* GroupLSN of unapplied freeze/reclaim control op (0 if none)
+    failApplyLSN,        \* GroupLSN where ApplyIncomplete latched (0 if not ApplyIncomplete)
 
     \* Multi-step checkpoint state
     ckptPhase,           \* "idle" | "qv2" | "pebble_flushed"
@@ -81,9 +98,11 @@ VARIABLES
     ckptPartDone,        \* Active partitions whose qv2.Checkpoint ran in this pass
     sidecarDone,         \* partitions whose qgroup_ckpt.bin was written in this pass
 
-    \* Fault & safety observability state
+    \* Split reopen & fault/safety observability state
+    openState,                   \* "open" | "crashed" | "reopening" | "failed_closed"
+    reopenFloorLSN,              \* floorLSN computed during reopenAllPartitionsFromDB
+    reopenSidecarDone,           \* partitions whose sidecar was raised during current reopen
     sidecarENOSPC,               \* TRUE if ENOSPC occurred writing qgroup_ckpt.bin
-    openState,                   \* "open" | "failed_closed"
     crashes,                     \* power-loss count so far
     reopenGapDetected,           \* TRUE if reopen found an active/frozen sidecar behind walMinLSN
     floorWedgedByNonActive,      \* TRUE if a Staging/Reclaimed partition wedged wal.ckpt floor
@@ -92,17 +111,18 @@ VARIABLES
     openIgnoredENOSPC            \* TRUE if reopen stayed open after sidecar ENOSPC
 
 vars == <<
-    walTip, walMinLSN, walCkptFloor, pebbleMemLSN, pebbleDurableLSN,
-    pState, durableState, partAppliedSeq, partAppliedLSN, pebblePartSeq,
-    qv2CkptSeq, coldLogSeq, coldLogFsynced, sidecarLSN, pendingCtrlLSN,
-    ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone, sidecarDone,
-    sidecarENOSPC, openState, crashes, reopenGapDetected,
-    floorWedgedByNonActive, ckptClearedApplyIncomplete,
-    ckptAdvancedWhileIncomplete, openIgnoredENOSPC
+    walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN, pebbleDurableLSN,
+    unflushedControlLSN, pState, durableState, partAppliedSeq, partAppliedLSN,
+    pebblePartSeq, qv2CkptSeq, coldLogSeq, coldLogFsynced, sidecarLSN,
+    pendingCtrlLSN, failApplyLSN, ckptPhase, ckptTargetLSN, ckptCoveredLSN,
+    ckptPartDone, sidecarDone, openState, reopenFloorLSN, reopenSidecarDone,
+    sidecarENOSPC, crashes, reopenGapDetected, floorWedgedByNonActive,
+    ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete, openIgnoredENOSPC
 >>
 
 Max(a, b) == IF a >= b THEN a ELSE b
 Min(a, b) == IF a <= b THEN a ELSE b
+MinNZ(a, b) == IF a = 0 THEN b ELSE IF b = 0 THEN a ELSE Min(a, b)
 
 Bug(name) == name \in Bugs
 
@@ -120,18 +140,35 @@ MinPendingCtrlLSN(fallback) ==
     IN IF pending = {} THEN fallback
        ELSE CHOOSE x \in pending : \A y \in pending : x <= y
 
-\* Expected covered LSN from active/frozen partitions and unapplied control ops
+\* Expected covered LSN after Pebble flush clears unflushedControlLSN:
+\* bounded by ckptTargetLSN and pending unapplied control ops
 \* (Staging and Reclaimed partitions must NEVER pin or wedge the floor).
 ExpectedCoveredLSN(targetLSN) ==
     LET ctrlFloor == MinPendingCtrlLSN(targetLSN + 1)
     IN Min(targetLSN, ctrlFloor - 1)
 
+\* EffectiveGroupLSN computed by reopenAllPartitionsFromDB: starts from durable
+\* Pebble GroupLSN and clamps down to sidecarLSN[p] for any active/frozen
+\* partition where queue_v2_checkpoint.bin lags durable Pebble AppliedPartitionSeq.
+EffectiveGroupLSN ==
+    LET clamped == {sidecarLSN[p] : p \in {q \in Partitions :
+                        durableState[q] \in {"Active", "Frozen"} /\ qv2CkptSeq[q] < pebblePartSeq[q]}}
+    IN IF clamped = {} THEN pebbleDurableLSN
+       ELSE Min(pebbleDurableLSN, CHOOSE x \in clamped : \A y \in clamped : x <= y)
+
+\* Initial WAL floor published by shard.Recover when wal.Checkpoint(groupID) == 0:
+\* InitialFloor(k, 0) = k + 1.
+InitialFloor(k, hasCkpt) ==
+    IF hasCkpt THEN walCkptFloor ELSE k + 1
+
 TypeOK ==
     /\ walTip \in 0..MaxLSN
     /\ walMinLSN \in 1..(MaxLSN + 1)
     /\ walCkptFloor \in 1..(MaxLSN + 1)
+    /\ walCkptSet \in BOOLEAN
     /\ pebbleMemLSN \in 0..MaxLSN
     /\ pebbleDurableLSN \in 0..MaxLSN
+    /\ unflushedControlLSN \in 0..MaxLSN
     /\ pState \in [Partitions -> PartStates]
     /\ durableState \in [Partitions -> DurableStates]
     /\ partAppliedSeq \in [Partitions -> 0..MaxLSN]
@@ -142,13 +179,16 @@ TypeOK ==
     /\ coldLogFsynced \in [Partitions -> 0..MaxLSN]
     /\ sidecarLSN \in [Partitions -> 0..MaxLSN]
     /\ pendingCtrlLSN \in [Partitions -> 0..MaxLSN]
+    /\ failApplyLSN \in [Partitions -> 0..MaxLSN]
     /\ ckptPhase \in CkptPhases
     /\ ckptTargetLSN \in 0..MaxLSN
     /\ ckptCoveredLSN \in 0..MaxLSN
     /\ ckptPartDone \subseteq Partitions
     /\ sidecarDone \subseteq Partitions
-    /\ sidecarENOSPC \in BOOLEAN
     /\ openState \in OpenStates
+    /\ reopenFloorLSN \in 0..MaxLSN
+    /\ reopenSidecarDone \subseteq Partitions
+    /\ sidecarENOSPC \in BOOLEAN
     /\ crashes \in 0..MaxCrashes
     /\ reopenGapDetected \in BOOLEAN
     /\ floorWedgedByNonActive \in BOOLEAN
@@ -165,8 +205,10 @@ Init ==
         /\ walTip = 0
         /\ walMinLSN = 1
         /\ walCkptFloor = 1
+        /\ walCkptSet = FALSE
         /\ pebbleMemLSN = 0
         /\ pebbleDurableLSN = 0
+        /\ unflushedControlLSN = 0
         /\ pState = initSt
         /\ durableState = initSt
         /\ partAppliedSeq = [p \in Partitions |-> 0]
@@ -177,13 +219,16 @@ Init ==
         /\ coldLogFsynced = [p \in Partitions |-> 0]
         /\ sidecarLSN = [p \in Partitions |-> 0]
         /\ pendingCtrlLSN = [p \in Partitions |-> 0]
+        /\ failApplyLSN = [p \in Partitions |-> 0]
         /\ ckptPhase = "idle"
         /\ ckptTargetLSN = 0
         /\ ckptCoveredLSN = 0
         /\ ckptPartDone = {}
         /\ sidecarDone = {}
-        /\ sidecarENOSPC = FALSE
         /\ openState = "open"
+        /\ reopenFloorLSN = 0
+        /\ reopenSidecarDone = {}
+        /\ sidecarENOSPC = FALSE
         /\ crashes = 0
         /\ reopenGapDetected = FALSE
         /\ floorWedgedByNonActive = FALSE
@@ -193,12 +238,12 @@ Init ==
 
 -----------------------------------------------------------------------------
 \* Partition data mutations, coldlog fsync, and ApplyIncomplete latching
+\* (All interleave freely with checkpointAllPartitions — no phantom ckptPhase="idle" guard.)
 
 \* An Active partition applies a WAL mutation into Pebble memtable and
 \* coldlog (not yet fsynced or flushed to SST).
 WriteActive(p) ==
     /\ openState = "open"
-    /\ ckptPhase = "idle"
     /\ pState[p] = "Active"
     /\ walTip < MaxLSN
     /\ LET nextLSN == walTip + 1
@@ -209,14 +254,14 @@ WriteActive(p) ==
         /\ partAppliedSeq' = [partAppliedSeq EXCEPT ![p] = nextSeq]
         /\ partAppliedLSN' = [partAppliedLSN EXCEPT ![p] = nextLSN]
         /\ coldLogSeq' = [coldLogSeq EXCEPT ![p] = nextSeq]
-    /\ UNCHANGED <<walMinLSN, walCkptFloor, pebbleDurableLSN,
-                   pState, durableState, pebblePartSeq, qv2CkptSeq,
-                   coldLogFsynced, sidecarLSN, pendingCtrlLSN,
-                   ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone,
-                   sidecarDone, sidecarENOSPC, openState, crashes,
-                   reopenGapDetected, floorWedgedByNonActive,
-                   ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
-                   openIgnoredENOSPC>>
+    /\ UNCHANGED <<walMinLSN, walCkptFloor, walCkptSet, pebbleDurableLSN,
+                   unflushedControlLSN, pState, durableState, pebblePartSeq,
+                   qv2CkptSeq, coldLogFsynced, sidecarLSN, pendingCtrlLSN,
+                   failApplyLSN, ckptPhase, ckptTargetLSN, ckptCoveredLSN,
+                   ckptPartDone, sidecarDone, openState, reopenFloorLSN,
+                   reopenSidecarDone, sidecarENOSPC, crashes, reopenGapDetected,
+                   floorWedgedByNonActive, ckptClearedApplyIncomplete,
+                   ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
 
 \* Fsync buffered coldlog writes for partition p.
 FsyncColdLog(p) ==
@@ -224,42 +269,46 @@ FsyncColdLog(p) ==
     /\ pState[p] \in {"Active", "Frozen"}
     /\ coldLogFsynced[p] < coldLogSeq[p]
     /\ coldLogFsynced' = [coldLogFsynced EXCEPT ![p] = coldLogSeq[p]]
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleMemLSN,
-                   pebbleDurableLSN, pState, durableState, partAppliedSeq,
-                   partAppliedLSN, pebblePartSeq, qv2CkptSeq, coldLogSeq,
-                   sidecarLSN, pendingCtrlLSN, ckptPhase, ckptTargetLSN,
-                   ckptCoveredLSN, ckptPartDone, sidecarDone, sidecarENOSPC,
-                   openState, crashes, reopenGapDetected,
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, pState, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, sidecarLSN, pendingCtrlLSN, failApplyLSN,
+                   ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone,
+                   sidecarDone, openState, reopenFloorLSN, reopenSidecarDone,
+                   sidecarENOSPC, crashes, reopenGapDetected,
                    floorWedgedByNonActive, ckptClearedApplyIncomplete,
                    ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
 
 \* A WAL record lands for Active partition p, but applying it fails partway
 \* (e.g., coldlog ENOSPC during ReplacePayload/spill), latching ApplyIncomplete.
-\* Checkpoint must fail closed until restart replays from durable WAL floor.
+\* Checkpoint must fail closed on p and never advance wal.ckpt past failApplyLSN[p].
 FailApplyIncomplete(p) ==
     /\ openState = "open"
-    /\ ckptPhase = "idle"
     /\ pState[p] = "Active"
     /\ walTip < MaxLSN
-    /\ walTip' = walTip + 1
-    /\ pState' = [pState EXCEPT ![p] = "ApplyIncomplete"]
-    /\ UNCHANGED <<walMinLSN, walCkptFloor, pebbleMemLSN, pebbleDurableLSN,
-                   durableState, partAppliedSeq, partAppliedLSN, pebblePartSeq,
-                   qv2CkptSeq, coldLogSeq, coldLogFsynced, sidecarLSN,
-                   pendingCtrlLSN, ckptPhase, ckptTargetLSN, ckptCoveredLSN,
-                   ckptPartDone, sidecarDone, sidecarENOSPC, openState,
-                   crashes, reopenGapDetected, floorWedgedByNonActive,
-                   ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
-                   openIgnoredENOSPC>>
+    /\ LET nextLSN == walTip + 1
+       IN
+        /\ walTip' = nextLSN
+        /\ pState' = [pState EXCEPT ![p] = "ApplyIncomplete"]
+        /\ failApplyLSN' = [failApplyLSN EXCEPT ![p] = nextLSN]
+    /\ UNCHANGED <<walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, sidecarLSN, pendingCtrlLSN,
+                   ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone,
+                   sidecarDone, openState, reopenFloorLSN, reopenSidecarDone,
+                   sidecarENOSPC, crashes, reopenGapDetected,
+                   floorWedgedByNonActive, ckptClearedApplyIncomplete,
+                   ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
 
 -----------------------------------------------------------------------------
 \* Partition lifecycle control operations (Freeze, Reclaim, Staging)
+\* (All interleave freely with checkpointAllPartitions.)
 
 \* Stage a Freeze control op in the WAL (DeferEngineApply: not yet applied).
 \* FreezePartition checkpoints qv2 and fsyncs coldlog before freezing.
 StageFreeze(p) ==
     /\ openState = "open"
-    /\ ckptPhase = "idle"
     /\ pState[p] = "Active"
     /\ walTip < MaxLSN
     /\ LET nextLSN == walTip + 1
@@ -269,35 +318,37 @@ StageFreeze(p) ==
         /\ qv2CkptSeq' = [qv2CkptSeq EXCEPT ![p] = partAppliedSeq[p]]
         /\ pState' = [pState EXCEPT ![p] = "UnappliedFreeze"]
         /\ pendingCtrlLSN' = [pendingCtrlLSN EXCEPT ![p] = nextLSN]
-    /\ UNCHANGED <<walMinLSN, walCkptFloor, pebbleMemLSN, pebbleDurableLSN,
-                   durableState, partAppliedSeq, partAppliedLSN, pebblePartSeq,
-                   coldLogSeq, sidecarLSN, ckptPhase, ckptTargetLSN,
-                   ckptCoveredLSN, ckptPartDone, sidecarDone, sidecarENOSPC,
-                   openState, crashes, reopenGapDetected,
-                   floorWedgedByNonActive, ckptClearedApplyIncomplete,
-                   ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
-
-\* Deferred applier applies the committed Freeze control op to Pebble memtable.
-ApplyFreeze(p) ==
-    /\ openState = "open"
-    /\ ckptPhase = "idle"
-    /\ pState[p] = "UnappliedFreeze"
-    /\ pebbleMemLSN' = Max(pebbleMemLSN, pendingCtrlLSN[p])
-    /\ pState' = [pState EXCEPT ![p] = "Frozen"]
-    /\ pendingCtrlLSN' = [pendingCtrlLSN EXCEPT ![p] = 0]
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleDurableLSN,
-                   durableState, partAppliedSeq, partAppliedLSN, pebblePartSeq,
-                   qv2CkptSeq, coldLogSeq, coldLogFsynced, sidecarLSN,
-                   ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone,
-                   sidecarDone, sidecarENOSPC, openState, crashes,
+    /\ UNCHANGED <<walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, coldLogSeq,
+                   sidecarLSN, failApplyLSN, ckptPhase, ckptTargetLSN,
+                   ckptCoveredLSN, ckptPartDone, sidecarDone, openState,
+                   reopenFloorLSN, reopenSidecarDone, sidecarENOSPC, crashes,
                    reopenGapDetected, floorWedgedByNonActive,
                    ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
                    openIgnoredENOSPC>>
 
+\* Deferred applier applies the committed Freeze control op to Pebble memtable
+\* and records noteUnflushedControlLSN(lsn) until flushDBContext clears it.
+ApplyFreeze(p) ==
+    /\ openState = "open"
+    /\ pState[p] = "UnappliedFreeze"
+    /\ pebbleMemLSN' = Max(pebbleMemLSN, pendingCtrlLSN[p])
+    /\ unflushedControlLSN' = MinNZ(unflushedControlLSN, pendingCtrlLSN[p])
+    /\ pState' = [pState EXCEPT ![p] = "Frozen"]
+    /\ pendingCtrlLSN' = [pendingCtrlLSN EXCEPT ![p] = 0]
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleDurableLSN,
+                   durableState, partAppliedSeq, partAppliedLSN, pebblePartSeq,
+                   qv2CkptSeq, coldLogSeq, coldLogFsynced, sidecarLSN,
+                   failApplyLSN, ckptPhase, ckptTargetLSN, ckptCoveredLSN,
+                   ckptPartDone, sidecarDone, openState, reopenFloorLSN,
+                   reopenSidecarDone, sidecarENOSPC, crashes, reopenGapDetected,
+                   floorWedgedByNonActive, ckptClearedApplyIncomplete,
+                   ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
+
 \* Stage a Reclaim control op in the WAL for a Frozen or Staging partition.
 StageReclaim(p) ==
     /\ openState = "open"
-    /\ ckptPhase = "idle"
     /\ pState[p] \in {"Frozen", "Staging"}
     /\ walTip < MaxLSN
     /\ LET nextLSN == walTip + 1
@@ -305,36 +356,41 @@ StageReclaim(p) ==
         /\ walTip' = nextLSN
         /\ pState' = [pState EXCEPT ![p] = "UnappliedReclaim"]
         /\ pendingCtrlLSN' = [pendingCtrlLSN EXCEPT ![p] = nextLSN]
-    /\ UNCHANGED <<walMinLSN, walCkptFloor, pebbleMemLSN, pebbleDurableLSN,
-                   durableState, partAppliedSeq, partAppliedLSN, pebblePartSeq,
-                   qv2CkptSeq, coldLogSeq, coldLogFsynced, sidecarLSN,
+    /\ UNCHANGED <<walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, sidecarLSN, failApplyLSN,
                    ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone,
-                   sidecarDone, sidecarENOSPC, openState, crashes,
-                   reopenGapDetected, floorWedgedByNonActive,
-                   ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
-                   openIgnoredENOSPC>>
+                   sidecarDone, openState, reopenFloorLSN, reopenSidecarDone,
+                   sidecarENOSPC, crashes, reopenGapDetected,
+                   floorWedgedByNonActive, ckptClearedApplyIncomplete,
+                   ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
 
 \* Deferred applier applies the committed Reclaim control op.
+\* Matches queue_group_control.go: HideAndScheduleReclaimWithMeta durably
+\* persists StateDeleted (durableState'[p] = "Reclaimed") BEFORE p is detached
+\* from g.partitions and marked retired, while also calling noteUnflushedControlLSN.
 ApplyReclaim(p) ==
     /\ openState = "open"
-    /\ ckptPhase = "idle"
     /\ pState[p] = "UnappliedReclaim"
     /\ pebbleMemLSN' = Max(pebbleMemLSN, pendingCtrlLSN[p])
+    /\ unflushedControlLSN' = MinNZ(unflushedControlLSN, pendingCtrlLSN[p])
     /\ pState' = [pState EXCEPT ![p] = "Reclaimed"]
+    /\ durableState' = [durableState EXCEPT ![p] = "Reclaimed"]
     /\ pendingCtrlLSN' = [pendingCtrlLSN EXCEPT ![p] = 0]
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleDurableLSN,
-                   durableState, partAppliedSeq, partAppliedLSN, pebblePartSeq,
-                   qv2CkptSeq, coldLogSeq, coldLogFsynced, sidecarLSN,
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleDurableLSN,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, sidecarLSN, failApplyLSN,
                    ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone,
-                   sidecarDone, sidecarENOSPC, openState, crashes,
-                   reopenGapDetected, floorWedgedByNonActive,
-                   ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
-                   openIgnoredENOSPC>>
+                   sidecarDone, openState, reopenFloorLSN, reopenSidecarDone,
+                   sidecarENOSPC, crashes, reopenGapDetected,
+                   floorWedgedByNonActive, ckptClearedApplyIncomplete,
+                   ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
 
 -----------------------------------------------------------------------------
 \* Multi-step Checkpoint pipeline (checkpointAllPartitions)
 
-\* Step 1: Begin checkpoint pass at snapshot lsn = pebbleMemLSN.
+\* Step 1: Begin checkpoint pass at snapshot lsn = g.appliedGroupLSN.Load().
 \* Must fail closed if any partition has latched ApplyIncomplete.
 CkptStart ==
     /\ openState = "open"
@@ -346,10 +402,12 @@ CkptStart ==
         /\ IF hasIncomplete THEN
                /\ pState' = [p \in Partitions |->
                                IF pState[p] = "ApplyIncomplete" THEN "Active" ELSE pState[p]]
+               /\ failApplyLSN' = [p \in Partitions |-> 0]
                /\ ckptClearedApplyIncomplete' = TRUE
                /\ ckptAdvancedWhileIncomplete' = ckptAdvancedWhileIncomplete
            ELSE
                /\ pState' = pState
+               /\ failApplyLSN' = failApplyLSN
                /\ ckptClearedApplyIncomplete' = ckptClearedApplyIncomplete
                /\ ckptAdvancedWhileIncomplete' = ckptAdvancedWhileIncomplete
     /\ ckptPhase' = "qv2"
@@ -357,12 +415,13 @@ CkptStart ==
     /\ ckptCoveredLSN' = 0
     /\ ckptPartDone' = {}
     /\ sidecarDone' = {}
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleMemLSN,
-                   pebbleDurableLSN, durableState, partAppliedSeq,
-                   partAppliedLSN, pebblePartSeq, qv2CkptSeq, coldLogSeq,
-                   coldLogFsynced, sidecarLSN, pendingCtrlLSN, sidecarENOSPC,
-                   openState, crashes, reopenGapDetected,
-                   floorWedgedByNonActive, openIgnoredENOSPC>>
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, sidecarLSN, pendingCtrlLSN,
+                   openState, reopenFloorLSN, reopenSidecarDone, sidecarENOSPC,
+                   crashes, reopenGapDetected, floorWedgedByNonActive,
+                   openIgnoredENOSPC>>
 
 \* Step 2: Run p.qv2.Checkpoint(ctx) for each Active partition.
 \* Clean implementation fsyncs coldlog before writing queue_v2_checkpoint.bin.
@@ -379,24 +438,49 @@ CkptPartQV2(p) ==
            /\ coldLogFsynced' = [coldLogFsynced EXCEPT ![p] = coldLogSeq[p]]
            /\ qv2CkptSeq' = [qv2CkptSeq EXCEPT ![p] = partAppliedSeq[p]]
     /\ ckptPartDone' = ckptPartDone \union {p}
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleMemLSN,
-                   pebbleDurableLSN, pState, durableState, partAppliedSeq,
-                   partAppliedLSN, pebblePartSeq, coldLogSeq, sidecarLSN,
-                   pendingCtrlLSN, ckptPhase, ckptTargetLSN, ckptCoveredLSN,
-                   sidecarDone, sidecarENOSPC, openState, crashes,
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, pState, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, coldLogSeq,
+                   sidecarLSN, pendingCtrlLSN, failApplyLSN, ckptPhase,
+                   ckptTargetLSN, ckptCoveredLSN, sidecarDone, openState,
+                   reopenFloorLSN, reopenSidecarDone, sidecarENOSPC, crashes,
                    reopenGapDetected, floorWedgedByNonActive,
                    ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
                    openIgnoredENOSPC>>
 
+\* Non-crash abort during p.qv2.Checkpoint(ctx) (e.g. ErrApplyIncomplete,
+\* transient I/O error, or context cancellation): returns cleanly to idle
+\* without advancing Pebble durable LSN, sidecars, or wal.ckpt.
+CkptPartQV2Abort(p) ==
+    /\ openState = "open"
+    /\ ckptPhase = "qv2"
+    /\ pState[p] \in {"Active", "ApplyIncomplete"}
+    /\ p \notin ckptPartDone
+    /\ ckptPhase' = "idle"
+    /\ ckptTargetLSN' = 0
+    /\ ckptCoveredLSN' = 0
+    /\ ckptPartDone' = {}
+    /\ sidecarDone' = {}
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, pState, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, sidecarLSN, pendingCtrlLSN,
+                   failApplyLSN, openState, reopenFloorLSN, reopenSidecarDone,
+                   sidecarENOSPC, crashes, reopenGapDetected,
+                   floorWedgedByNonActive, ckptClearedApplyIncomplete,
+                   ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
+
 \* Step 3: Flush Pebble DB (flushDBContext) so SSTs and partition metadata
-\* are durable BEFORE any qgroup_ckpt.bin sidecar is written.
+\* are durable BEFORE any qgroup_ckpt.bin sidecar is written, and clear
+\* unflushedControlLSN through flushedLSN (= pebbleMemLSN).
 CkptFlushPebble ==
     /\ openState = "open"
     /\ ckptPhase = "qv2"
-    /\ \A p \in Partitions : pState[p] = "Active" => p \in ckptPartDone
-    /\ pebbleDurableLSN' = Max(pebbleDurableLSN, ckptTargetLSN)
+    /\ \A p \in Partitions : pState[p] \in {"Active", "ApplyIncomplete"} => p \in ckptPartDone
+    /\ pebbleDurableLSN' = Max(pebbleDurableLSN, pebbleMemLSN)
+    /\ unflushedControlLSN' = 0
     /\ pebblePartSeq' = [p \in Partitions |->
-                           IF pState[p] \in {"Active", "Frozen", "UnappliedFreeze", "UnappliedReclaim"}
+                           IF pState[p] \in {"Active", "Frozen", "UnappliedFreeze", "UnappliedReclaim", "ApplyIncomplete"}
                            THEN Max(pebblePartSeq[p], partAppliedSeq[p])
                            ELSE pebblePartSeq[p]]
     /\ durableState' = [p \in Partitions |->
@@ -410,13 +494,33 @@ CkptFlushPebble ==
         /\ ckptCoveredLSN' = actual
         /\ floorWedgedByNonActive' = (floorWedgedByNonActive \/ (actual < expected))
     /\ ckptPhase' = "pebble_flushed"
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleMemLSN,
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
                    pState, partAppliedSeq, partAppliedLSN, qv2CkptSeq,
                    coldLogSeq, coldLogFsynced, sidecarLSN, pendingCtrlLSN,
-                   ckptTargetLSN, ckptPartDone, sidecarDone, sidecarENOSPC,
-                   openState, crashes, reopenGapDetected,
-                   ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
-                   openIgnoredENOSPC>>
+                   failApplyLSN, ckptTargetLSN, ckptPartDone, sidecarDone,
+                   openState, reopenFloorLSN, reopenSidecarDone, sidecarENOSPC,
+                   crashes, reopenGapDetected, ckptClearedApplyIncomplete,
+                   ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
+
+\* Non-crash abort during flushDBContext (e.g. ENOSPC / context deadline):
+\* returns cleanly to idle without advancing pebbleDurableLSN or wal.ckpt.
+CkptFlushPebbleAbort ==
+    /\ openState = "open"
+    /\ ckptPhase = "qv2"
+    /\ \A p \in Partitions : pState[p] \in {"Active", "ApplyIncomplete"} => p \in ckptPartDone
+    /\ ckptPhase' = "idle"
+    /\ ckptTargetLSN' = 0
+    /\ ckptCoveredLSN' = 0
+    /\ ckptPartDone' = {}
+    /\ sidecarDone' = {}
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, pState, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, sidecarLSN, pendingCtrlLSN,
+                   failApplyLSN, openState, reopenFloorLSN, reopenSidecarDone,
+                   sidecarENOSPC, crashes, reopenGapDetected,
+                   floorWedgedByNonActive, ckptClearedApplyIncomplete,
+                   ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
 
 \* Step 4: Write / raise qgroup_ckpt.bin sidecar for partition p.
 \* Clean implementation only writes sidecars in ckptPhase = "pebble_flushed".
@@ -434,11 +538,12 @@ CkptWriteSidecar(p) ==
                   ELSE ExpectedCoveredLSN(ckptTargetLSN)
        IN sidecarLSN' = [sidecarLSN EXCEPT ![p] = Max(@, cov)]
     /\ sidecarDone' = sidecarDone \union {p}
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleMemLSN,
-                   pebbleDurableLSN, pState, durableState, partAppliedSeq,
-                   partAppliedLSN, pebblePartSeq, qv2CkptSeq, coldLogSeq,
-                   coldLogFsynced, pendingCtrlLSN, ckptPhase, ckptTargetLSN,
-                   ckptCoveredLSN, ckptPartDone, sidecarENOSPC, openState,
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, pState, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, pendingCtrlLSN, failApplyLSN,
+                   ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone,
+                   openState, reopenFloorLSN, reopenSidecarDone, sidecarENOSPC,
                    crashes, reopenGapDetected, floorWedgedByNonActive,
                    ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
                    openIgnoredENOSPC>>
@@ -456,10 +561,11 @@ CkptSidecarENOSPC(p) ==
     /\ ckptCoveredLSN' = 0
     /\ ckptPartDone' = {}
     /\ sidecarDone' = {}
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleMemLSN,
-                   pebbleDurableLSN, pState, durableState, partAppliedSeq,
-                   partAppliedLSN, pebblePartSeq, qv2CkptSeq, coldLogSeq,
-                   coldLogFsynced, sidecarLSN, pendingCtrlLSN, openState,
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, pState, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, sidecarLSN, pendingCtrlLSN,
+                   failApplyLSN, openState, reopenFloorLSN, reopenSidecarDone,
                    crashes, reopenGapDetected, floorWedgedByNonActive,
                    ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
                    openIgnoredENOSPC>>
@@ -479,12 +585,13 @@ CkptPublishWALFloor ==
        ELSE
            \A p \in Partitions :
                NeedsSidecarCoverage(p) => p \in sidecarDone
-    /\ LET hasIncomplete == \E p \in Partitions : pState[p] = "ApplyIncomplete"
-           newFloor      == Max(walCkptFloor, ckptCoveredLSN + 1)
+    /\ LET newFloor == Max(walCkptFloor, ckptCoveredLSN + 1)
+           pastFail == \E p \in Partitions :
+                           pState[p] = "ApplyIncomplete" /\ newFloor > failApplyLSN[p]
        IN
         /\ walCkptFloor' = newFloor
-        /\ ckptAdvancedWhileIncomplete' =
-               (ckptAdvancedWhileIncomplete \/ (hasIncomplete /\ newFloor > walCkptFloor))
+        /\ walCkptSet' = TRUE
+        /\ ckptAdvancedWhileIncomplete' = (ckptAdvancedWhileIncomplete \/ pastFail)
     /\ ckptPhase' = "idle"
     /\ ckptTargetLSN' = 0
     /\ ckptCoveredLSN' = 0
@@ -492,121 +599,159 @@ CkptPublishWALFloor ==
     /\ sidecarDone' = {}
     /\ sidecarENOSPC' = FALSE
     /\ UNCHANGED <<walTip, walMinLSN, pebbleMemLSN, pebbleDurableLSN,
-                   pState, durableState, partAppliedSeq, partAppliedLSN,
-                   pebblePartSeq, qv2CkptSeq, coldLogSeq, coldLogFsynced,
-                   sidecarLSN, pendingCtrlLSN, openState, crashes,
+                   unflushedControlLSN, pState, durableState, partAppliedSeq,
+                   partAppliedLSN, pebblePartSeq, qv2CkptSeq, coldLogSeq,
+                   coldLogFsynced, sidecarLSN, pendingCtrlLSN, failApplyLSN,
+                   openState, reopenFloorLSN, reopenSidecarDone, crashes,
                    reopenGapDetected, floorWedgedByNonActive,
                    ckptClearedApplyIncomplete, openIgnoredENOSPC>>
 
 -----------------------------------------------------------------------------
-\* WAL reclaim and power-loss crash / reopen
+\* WAL reclaim and split power-loss crash / durable reopen pipeline
 
 \* WAL reclaimer deletes segments strictly below durable walCkptFloor.
 WALReclaim ==
     /\ walMinLSN < walCkptFloor
     /\ walMinLSN' = walCkptFloor
-    /\ UNCHANGED <<walTip, walCkptFloor, pebbleMemLSN, pebbleDurableLSN,
-                   pState, durableState, partAppliedSeq, partAppliedLSN,
-                   pebblePartSeq, qv2CkptSeq, coldLogSeq, coldLogFsynced,
-                   sidecarLSN, pendingCtrlLSN, ckptPhase, ckptTargetLSN,
-                   ckptCoveredLSN, ckptPartDone, sidecarDone, sidecarENOSPC,
-                   openState, crashes, reopenGapDetected,
+    /\ UNCHANGED <<walTip, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, pState, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, sidecarLSN, pendingCtrlLSN,
+                   failApplyLSN, ckptPhase, ckptTargetLSN, ckptCoveredLSN,
+                   ckptPartDone, sidecarDone, openState, reopenFloorLSN,
+                   reopenSidecarDone, sidecarENOSPC, crashes, reopenGapDetected,
                    floorWedgedByNonActive, ckptClearedApplyIncomplete,
                    ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
 
-\* Power-loss crash followed by OpenQueueGroup / reopenAllPartitionsFromDB.
-\* In-memory Pebble memtable, unfsynced coldlog, pending control ops, and
-\* in-flight checkpoints are lost; durable Pebble SSTs, qv2_checkpoint.bin,
-\* fsynced coldlog, qgroup_ckpt.bin sidecars, and WAL segments >= walMinLSN survive.
-\* If any Active/Frozen partition has sidecarLSN[p] + 1 < walMinLSN, recovery
-\* encounters a false WAL gap (reopenGapDetected' = TRUE).
-CrashAndReopen ==
+\* Step R1: Abrupt power loss! Can fire while open, mid-reopen (double crash),
+\* or failed_closed. Volatile memtable, unfsynced coldlog, pending control ops,
+\* unflushedControlLSN, and in-flight checkpoint/reopen progress are lost;
+\* durable Pebble SSTs, qv2_checkpoint.bin, fsynced coldlog, qgroup_ckpt.bin
+\* sidecars, and WAL segments >= walMinLSN survive.
+Crash ==
+    /\ openState # "crashed"
     /\ crashes < MaxCrashes
     /\ crashes' = crashes + 1
-    /\ LET gap == \E p \in Partitions :
-                      durableState[p] \in {"Active", "Frozen"} /\ sidecarLSN[p] + 1 < walMinLSN
-           floorLSN == IF walCkptFloor > 1
-                       THEN Min(pebbleDurableLSN, walCkptFloor - 1)
-                       ELSE pebbleDurableLSN
+    /\ LET effLSN == EffectiveGroupLSN
+       IN
+        /\ pebbleMemLSN' = effLSN
+        /\ partAppliedLSN' = [p \in Partitions |-> Min(partAppliedLSN[p], effLSN)]
+    /\ pState' = durableState
+    /\ partAppliedSeq' = [p \in Partitions |-> Min(pebblePartSeq[p], qv2CkptSeq[p])]
+    /\ coldLogSeq' = coldLogFsynced
+    /\ pendingCtrlLSN' = [p \in Partitions |-> 0]
+    /\ unflushedControlLSN' = 0
+    /\ failApplyLSN' = [p \in Partitions |-> 0]
+    /\ ckptPhase' = "idle"
+    /\ ckptTargetLSN' = 0
+    /\ ckptCoveredLSN' = 0
+    /\ ckptPartDone' = {}
+    /\ sidecarDone' = {}
+    /\ openState' = "crashed"
+    /\ reopenFloorLSN' = 0
+    /\ reopenSidecarDone' = {}
+    /\ sidecarENOSPC' = FALSE
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleDurableLSN,
+                   durableState, pebblePartSeq, qv2CkptSeq, coldLogFsynced,
+                   sidecarLSN, reopenGapDetected, floorWedgedByNonActive,
+                   ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
+                   openIgnoredENOSPC>>
+
+\* Step R2: Begin OpenQueueGroup / reopenAllPartitionsFromDB: check durable
+\* sidecars & EffectiveGroupLSN against walMinLSN, flush Pebble when wal.ckpt==0,
+\* and compute reopenFloorLSN for raiseCkptMeta.
+ReopenFlush ==
+    /\ openState \in {"crashed", "failed_closed"}
+    /\ LET effLSN   == EffectiveGroupLSN
+           gap      == \/ (\E p \in Partitions :
+                               durableState[p] \in {"Active", "Frozen"} /\ sidecarLSN[p] + 1 < walMinLSN)
+                       \/ (effLSN + 1 < walMinLSN)
+           floorLSN == IF walCkptSet
+                       THEN Min(effLSN, walCkptFloor - 1)
+                       ELSE effLSN
        IN
         /\ reopenGapDetected' = (reopenGapDetected \/ gap)
-        /\ sidecarLSN' = [p \in Partitions |->
-                            IF durableState[p] \in {"Active", "Frozen"} /\ ~Bug("SkipIdlePartitionRaiseCkptMeta")
-                            THEN Max(sidecarLSN[p], floorLSN)
-                            ELSE sidecarLSN[p]]
-    /\ pebbleMemLSN' = pebbleDurableLSN
-    /\ pState' = durableState
-    /\ partAppliedSeq' = pebblePartSeq
-    /\ partAppliedLSN' = [p \in Partitions |-> Min(partAppliedLSN[p], pebbleDurableLSN)]
-    /\ coldLogSeq' = coldLogFsynced
-    /\ pendingCtrlLSN' = [p \in Partitions |-> 0]
-    /\ ckptPhase' = "idle"
-    /\ ckptTargetLSN' = 0
-    /\ ckptCoveredLSN' = 0
-    /\ ckptPartDone' = {}
-    /\ sidecarDone' = {}
+        /\ reopenFloorLSN' = floorLSN
+    /\ reopenSidecarDone' = {}
     /\ sidecarENOSPC' = FALSE
-    /\ openState' = "open"
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleDurableLSN,
-                   durableState, pebblePartSeq, qv2CkptSeq, coldLogFsynced,
-                   floorWedgedByNonActive, ckptClearedApplyIncomplete,
-                   ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
+    /\ openState' = "reopening"
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, pState, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, sidecarLSN, pendingCtrlLSN,
+                   failApplyLSN, ckptPhase, ckptTargetLSN, ckptCoveredLSN,
+                   ckptPartDone, sidecarDone, crashes, floorWedgedByNonActive,
+                   ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
+                   openIgnoredENOSPC>>
 
-\* Power-loss crash where reopenAllPartitionsFromDB hits ENOSPC while running
-\* raiseCkptMeta on qgroup_ckpt.bin. OpenQueueGroup MUST fail closed
+\* Step R3: Durable sidecar raise (raiseCkptMeta) for one Active/Frozen
+\* partition during reopen. A second Crash or ENOSPC on the next partition may
+\* occur right after this step!
+ReopenRaiseSidecar(p) ==
+    /\ openState = "reopening"
+    /\ durableState[p] \in {"Active", "Frozen"}
+    /\ p \notin reopenSidecarDone
+    /\ sidecarLSN' = [sidecarLSN EXCEPT ![p] =
+                        IF ~Bug("SkipIdlePartitionRaiseCkptMeta")
+                        THEN Max(@, reopenFloorLSN)
+                        ELSE @]
+    /\ reopenSidecarDone' = reopenSidecarDone \union {p}
+    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, walCkptSet, pebbleMemLSN,
+                   pebbleDurableLSN, unflushedControlLSN, pState, durableState,
+                   partAppliedSeq, partAppliedLSN, pebblePartSeq, qv2CkptSeq,
+                   coldLogSeq, coldLogFsynced, pendingCtrlLSN, failApplyLSN,
+                   ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone,
+                   sidecarDone, openState, reopenFloorLSN, sidecarENOSPC,
+                   crashes, reopenGapDetected, floorWedgedByNonActive,
+                   ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete,
+                   openIgnoredENOSPC>>
+
+\* Fault during Step R3: ENOSPC while running raiseCkptMeta on qgroup_ckpt.bin
+\* for partition p during reopen. OpenQueueGroup MUST fail closed
 \* (openState' = "failed_closed") rather than opening with uncovered sidecars.
-CrashAndReopenENOSPC ==
-    /\ crashes < MaxCrashes
-    /\ LET floorLSN == IF walCkptFloor > 1
-                       THEN Min(pebbleDurableLSN, walCkptFloor - 1)
-                       ELSE pebbleDurableLSN
-       IN \E p \in Partitions :
-              durableState[p] \in {"Active", "Frozen"} /\ sidecarLSN[p] < floorLSN
-    /\ crashes' = crashes + 1
-    /\ pebbleMemLSN' = pebbleDurableLSN
-    /\ pState' = durableState
-    /\ partAppliedSeq' = pebblePartSeq
-    /\ partAppliedLSN' = [p \in Partitions |-> Min(partAppliedLSN[p], pebbleDurableLSN)]
-    /\ coldLogSeq' = coldLogFsynced
-    /\ pendingCtrlLSN' = [p \in Partitions |-> 0]
-    /\ ckptPhase' = "idle"
-    /\ ckptTargetLSN' = 0
-    /\ ckptCoveredLSN' = 0
-    /\ ckptPartDone' = {}
-    /\ sidecarDone' = {}
+ReopenSidecarENOSPC(p) ==
+    /\ openState = "reopening"
+    /\ durableState[p] \in {"Active", "Frozen"}
+    /\ p \notin reopenSidecarDone
+    /\ sidecarLSN[p] < reopenFloorLSN
     /\ sidecarENOSPC' = TRUE
+    /\ reopenFloorLSN' = 0
+    /\ reopenSidecarDone' = {}
     /\ IF Bug("OpenIgnoresSidecarENOSPC") THEN
            /\ openState' = "open"
            /\ openIgnoredENOSPC' = TRUE
+           /\ walCkptFloor' = Max(walCkptFloor, InitialFloor(reopenFloorLSN, walCkptSet))
+           /\ walCkptSet' = (walCkptSet \/ (reopenFloorLSN > 0))
        ELSE
            /\ openState' = "failed_closed"
            /\ openIgnoredENOSPC' = openIgnoredENOSPC
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleDurableLSN,
-                   durableState, pebblePartSeq, qv2CkptSeq, coldLogFsynced,
-                   sidecarLSN, reopenGapDetected, floorWedgedByNonActive,
-                   ckptClearedApplyIncomplete, ckptAdvancedWhileIncomplete>>
-
-\* Once disk space is freed, a failed-closed group can retry OpenQueueGroup.
-RetryReopen ==
-    /\ openState = "failed_closed"
-    /\ LET gap == \E p \in Partitions :
-                      durableState[p] \in {"Active", "Frozen"} /\ sidecarLSN[p] + 1 < walMinLSN
-           floorLSN == IF walCkptFloor > 1
-                       THEN Min(pebbleDurableLSN, walCkptFloor - 1)
-                       ELSE pebbleDurableLSN
-       IN
-        /\ reopenGapDetected' = (reopenGapDetected \/ gap)
-        /\ sidecarLSN' = [p \in Partitions |->
-                            IF durableState[p] \in {"Active", "Frozen"}
-                            THEN Max(sidecarLSN[p], floorLSN)
-                            ELSE sidecarLSN[p]]
-    /\ sidecarENOSPC' = FALSE
-    /\ openState' = "open"
-    /\ UNCHANGED <<walTip, walMinLSN, walCkptFloor, pebbleMemLSN,
-                   pebbleDurableLSN, pState, durableState, partAppliedSeq,
+           /\ UNCHANGED <<walCkptFloor, walCkptSet>>
+    /\ UNCHANGED <<walTip, walMinLSN, pebbleMemLSN, pebbleDurableLSN,
+                   unflushedControlLSN, pState, durableState, partAppliedSeq,
                    partAppliedLSN, pebblePartSeq, qv2CkptSeq, coldLogSeq,
-                   coldLogFsynced, pendingCtrlLSN, ckptPhase, ckptTargetLSN,
-                   ckptCoveredLSN, ckptPartDone, sidecarDone, crashes,
+                   coldLogFsynced, sidecarLSN, pendingCtrlLSN, failApplyLSN,
+                   ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone,
+                   sidecarDone, crashes, reopenGapDetected,
+                   floorWedgedByNonActive, ckptClearedApplyIncomplete,
+                   ckptAdvancedWhileIncomplete>>
+
+\* Step R4: Finish OpenQueueGroup and publish InitialFloor(reopenFloorLSN, 0)
+\* = reopenFloorLSN + 1 to the WAL checkpoint floor when wal.ckpt was unset.
+ReopenPublishInitialFloor ==
+    /\ openState = "reopening"
+    /\ \A p \in Partitions : durableState[p] \in {"Active", "Frozen"} => p \in reopenSidecarDone
+    /\ walCkptFloor' = Max(walCkptFloor, InitialFloor(reopenFloorLSN, walCkptSet))
+    /\ walCkptSet' = (walCkptSet \/ (reopenFloorLSN > 0))
+    /\ openState' = "open"
+    /\ reopenFloorLSN' = 0
+    /\ reopenSidecarDone' = {}
+    /\ sidecarENOSPC' = FALSE
+    /\ UNCHANGED <<walTip, walMinLSN, pebbleMemLSN, pebbleDurableLSN,
+                   unflushedControlLSN, pState, durableState, partAppliedSeq,
+                   partAppliedLSN, pebblePartSeq, qv2CkptSeq, coldLogSeq,
+                   coldLogFsynced, sidecarLSN, pendingCtrlLSN, failApplyLSN,
+                   ckptPhase, ckptTargetLSN, ckptCoveredLSN, ckptPartDone,
+                   sidecarDone, crashes, reopenGapDetected,
                    floorWedgedByNonActive, ckptClearedApplyIncomplete,
                    ckptAdvancedWhileIncomplete, openIgnoredENOSPC>>
 
@@ -621,14 +766,18 @@ Next ==
     \/ \E p \in Partitions : ApplyReclaim(p)
     \/ CkptStart
     \/ \E p \in Partitions : CkptPartQV2(p)
+    \/ \E p \in Partitions : CkptPartQV2Abort(p)
     \/ CkptFlushPebble
+    \/ CkptFlushPebbleAbort
     \/ \E p \in Partitions : CkptWriteSidecar(p)
     \/ \E p \in Partitions : CkptSidecarENOSPC(p)
     \/ CkptPublishWALFloor
     \/ WALReclaim
-    \/ CrashAndReopen
-    \/ CrashAndReopenENOSPC
-    \/ RetryReopen
+    \/ Crash
+    \/ ReopenFlush
+    \/ \E p \in Partitions : ReopenRaiseSidecar(p)
+    \/ \E p \in Partitions : ReopenSidecarENOSPC(p)
+    \/ ReopenPublishInitialFloor
 
 Spec == Init /\ [][Next]_vars
 
@@ -670,12 +819,14 @@ OpenFailsClosedOnSidecarENOSPC ==
                (durableState[p] \in {"Active", "Frozen"}) =>
                    sidecarLSN[p] + 1 >= walCkptFloor
 
-\* 5. A partition with latched ApplyIncomplete blocks checkpointing and cannot
-\*    be cleared or bypassed by Checkpoint().
+\* 5. A partition with latched ApplyIncomplete blocks new checkpoints from
+\*    clearing it or advancing wal.ckpt past its failed record LSN.
 ApplyIncompleteBlocksCheckpoint ==
     /\ ~ckptClearedApplyIncomplete
     /\ ~ckptAdvancedWhileIncomplete
-    /\ (\E p \in Partitions : pState[p] = "ApplyIncomplete") =>
-           ckptPhase = "idle"
+    /\ \A p \in Partitions :
+           (pState[p] = "ApplyIncomplete") =>
+               /\ failApplyLSN[p] > 0
+               /\ walCkptFloor <= failApplyLSN[p]
 
 =============================================================================

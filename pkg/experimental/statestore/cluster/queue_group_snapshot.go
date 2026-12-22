@@ -3988,10 +3988,15 @@ func (g *QueueGroup) persistMemGroupSnap(ctx context.Context, snapLSN uint64) er
 }
 
 func (g *QueueGroup) loadMemGroupSnap(ctx context.Context) error {
-	if g.memDB == nil || g.metaFS == nil {
+	if g.memDB == nil {
 		return nil
 	}
-	if gm, ok, err := g.memDB.ReadGroupMeta(g.groupID); err == nil && ok && gm.AppliedGroupLSN > 0 {
+	if gm, ok, err := g.memDB.ReadGroupMeta(g.groupID); err != nil {
+		return err
+	} else if ok && gm.AppliedGroupLSN > 0 {
+		return nil
+	}
+	if g.metaFS == nil {
 		return nil
 	}
 	names, err := g.metaFS.List()

@@ -234,3 +234,56 @@ func TestQueueShortCallConnErrRefreshTimeoutLeavesDeadPrimary(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(9), expires)
 }
+
+// TestRefreshAfterUnknownLoopsForNewerVersionInFlight verifies P2-4:
+// when a background refresh for v5 is in flight (returning v6) and a newer
+// unknown-outcome failure arrives at v6 before the worker finishes, the worker
+// tracks unknownRefreshWantedVersion and loops to fetch v7 rather than dropping
+// the v6 refresh request.
+func TestRefreshAfterUnknownLoopsForNewerVersionInFlight(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var fetches atomic.Int32
+
+	mt := NewMemTransport(nil)
+	mt.Register("seed", func(_ context.Context, id uint8, _ []byte) (uint8, []byte, error) {
+		require.Equal(t, uint8(MsgGetTableReq), id)
+		n := fetches.Add(1)
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst
+			b, err := EncodeGetTableResp(queueClientTestTable(6, "p6"), "seed", nil)
+			return MsgGetTableResp, b, err
+		}
+		b, err := EncodeGetTableResp(queueClientTestTable(7, "p7"), "seed", nil)
+		return MsgGetTableResp, b, err
+	})
+
+	client, err := NewClient(ClientConfig{
+		Transport: mt,
+		Seeds:     []string{"seed"},
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	client.table.Store(queueClientTestTable(5, "p5"))
+
+	// Trigger background refresh for v5 and wait until the first GetTable RPC is in flight.
+	client.refreshAfterUnknown(5)
+	select {
+	case <-firstStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for v5 background refresh to start")
+	}
+
+	// While the v5 refresh is still in flight, a newer failure arrives at v6!
+	client.refreshAfterUnknown(6)
+
+	// Release the v5 refresh (which returns v6); the worker must loop and fetch v7!
+	close(releaseFirst)
+
+	require.Eventually(t, func() bool {
+		tbl := client.Table()
+		return tbl != nil && tbl.Version == 7
+	}, 5*time.Second, 5*time.Millisecond, "worker must loop and advance table past v6 to v7")
+	require.Equal(t, int32(2), fetches.Load())
+}

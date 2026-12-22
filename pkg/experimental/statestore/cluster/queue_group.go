@@ -3555,15 +3555,35 @@ func (g *QueueGroup) reopenAllPartitionsFromDB(
 
 	// recovery sets the WAL floor from wal.ckpt.  without an entry there it uses
 	// effectiveGroupLSN+1.  a checkpoint of another shard can save that floor, so
-	// each qgroup_ckpt.bin must reach it first.  pebble must be on disk too, because
-	// a remount in the same process can read writes that are not flushed.
+	// each qgroup_ckpt.bin must reach it first.  pebble / memDB must be durable
+	// too, because a remount in the same process can read writes that are not
+	// flushed yet.
 	floorLSN := effectiveGroupLSN
-	if r := g.wal.Checkpoint(g.groupID); r > 0 {
-		floorLSN = min(floorLSN, r-1)
-	} else if g.pebbleDB != nil {
-		if err := g.pebbleDB.FlushContext(ctx); err != nil {
-			cleanupNext()
-			return 0, err
+	if g.wal != nil {
+		if r := g.wal.Checkpoint(g.groupID); r > 0 {
+			floorLSN = min(floorLSN, r-1)
+		} else if g.pebbleDB != nil {
+			if err := g.pebbleDB.FlushContext(ctx); err != nil {
+				cleanupNext()
+				return 0, err
+			}
+		} else if g.memDB != nil {
+			if effectiveGroupLSN > groupLSN {
+				if err := g.memDB.SetGroupAppliedLSN(g.groupID, effectiveGroupLSN); err != nil {
+					cleanupNext()
+					return 0, err
+				}
+			}
+			if err := g.memDB.FlushContext(ctx); err != nil {
+				cleanupNext()
+				return 0, err
+			}
+			if g.metaFS != nil && effectiveGroupLSN > 0 {
+				if err := g.persistMemGroupSnap(ctx, effectiveGroupLSN); err != nil {
+					cleanupNext()
+					return 0, err
+				}
+			}
 		}
 	}
 	if err := raiseCkptMeta(slices.Collect(maps.Values(nextParts)), floorLSN); err != nil {

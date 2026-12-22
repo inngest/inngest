@@ -21,7 +21,7 @@ CONSTANTS Nodes, RF, MaxTerm, MaxEpoch, MaxLSN, MaxBoot, LeaseTTL, MaxTime, MaxF
 VARIABLES
     epoch, term, minCommittedTerm, primary, primaryBoot, inSync, expanding,
     preBarrierInSync, waitLeaseBeforeOpen, nodeBoot, transferCmds, now,
-    localBoot, nodeTerm, nodePrimary, appliedInSync, appliedExpanding,
+    localBoot, nodeTerm, completedTerm, nodePrimary, appliedInSync, appliedExpanding,
     durableLog, commitLSN, replCommit, serving, promoting, recovering,
     recoverAnchor, plannedTransfer, transferTarget, abortConfirmed,
     localLeaseExpiry, openNotBefore, acked,
@@ -59,7 +59,7 @@ Tick ==
     /\ openNotBefore' = [n \in Nodes |-> 0]
     /\ UNCHANGED <<epoch, term, minCommittedTerm, primary, primaryBoot, inSync,
                    expanding, preBarrierInSync, waitLeaseBeforeOpen, nodeBoot,
-                   transferCmds, now, localBoot, nodeTerm, nodePrimary,
+                   transferCmds, now, localBoot, nodeTerm, completedTerm, nodePrimary,
                    appliedInSync, appliedExpanding, promoting, plannedTransfer,
                    transferTarget, abortConfirmed, acked, expandBoot, replCommit,
                    durableLog, commitLSN, recovering, recoverAnchor, partitioned,
@@ -72,11 +72,11 @@ DeliverTable(n) == P!DeliverTable(n) /\ Free
 \* observable state.
 SendReport(n) ==
     /\ P!SendReport(n)
-    /\ \/ <<nodeTerm', nodePrimary', appliedInSync', appliedExpanding',
+    /\ \/ <<nodeTerm', completedTerm', nodePrimary', appliedInSync', appliedExpanding',
             serving', promoting', plannedTransfer', transferTarget',
             abortConfirmed', localLeaseExpiry', openNotBefore',
             acked', expandBoot', replCommit', ackBoot', transferTargetBoot'>>
-          # <<nodeTerm, nodePrimary, appliedInSync, appliedExpanding,
+          # <<nodeTerm, completedTerm, nodePrimary, appliedInSync, appliedExpanding,
               serving, promoting, plannedTransfer, transferTarget,
               abortConfirmed, localLeaseExpiry, openNotBefore,
               acked, expandBoot, replCommit, ackBoot, transferTargetBoot>>

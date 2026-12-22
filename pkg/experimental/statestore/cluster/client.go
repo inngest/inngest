@@ -115,7 +115,11 @@ type Client struct {
 	// retries skip redundant GetTable RPCs within frozenRefreshCooldown.
 	lastTableFetchMono atomic.Int64
 	// unknownRefresh is true while refreshAfterUnknown runs in the background.
-	unknownRefresh atomic.Bool
+	// unknownRefreshWantedVersion tracks (version + 1) of the highest unknown
+	// outcome failure so a newer failure arriving while a refresh is in flight
+	// causes the worker to loop until the cached table advances past it.
+	unknownRefresh              atomic.Bool
+	unknownRefreshWantedVersion atomic.Uint64
 
 	bgMu     sync.Mutex
 	closed   bool
@@ -255,6 +259,19 @@ func (c *Client) refreshAfterFrozen(ctx context.Context, version uint64) (*Table
 	return c.RefreshTable(ctx)
 }
 
+func (c *Client) recordUnknownRefreshWanted(version uint64) {
+	minWanted := version + 1
+	for {
+		cur := c.unknownRefreshWantedVersion.Load()
+		if cur >= minWanted {
+			return
+		}
+		if c.unknownRefreshWantedVersion.CompareAndSwap(cur, minWanted) {
+			return
+		}
+	}
+}
+
 // refreshAfterUnknown updates the table after a call that ends without a reply
 // and without a retry. Without this refresh, a caller that sends only such
 // calls stays on a dead primary. The refresh always runs in the background so
@@ -263,6 +280,7 @@ func (c *Client) refreshAfterUnknown(version uint64) {
 	if tbl := c.table.Load(); tbl != nil && tbl.Version > version {
 		return
 	}
+	c.recordUnknownRefreshWanted(version)
 	if !c.unknownRefresh.CompareAndSwap(false, true) {
 		return
 	}
@@ -281,14 +299,41 @@ func (c *Client) refreshAfterUnknown(version uint64) {
 
 	go func() {
 		defer c.bgWG.Done()
-		defer c.unknownRefresh.Store(false)
+		holding := true
+		defer func() {
+			if holding {
+				c.unknownRefresh.Store(false)
+			}
+		}()
 		clk := c.clock
 		if clk == nil {
 			clk = sys.NewRealClock()
 		}
-		refreshCtx, cancel := withClockTimeout(baseCtx, clk, unknownRefreshTimeout)
-		defer cancel()
-		_, _ = c.refreshAfter(refreshCtx, version)
+		for {
+			minWanted := c.unknownRefreshWantedVersion.Load()
+			if minWanted == 0 || baseCtx.Err() != nil {
+				return
+			}
+			targetVer := minWanted - 1
+			if tbl := c.table.Load(); tbl == nil || tbl.Version <= targetVer {
+				refreshCtx, cancel := withClockTimeout(baseCtx, clk, unknownRefreshTimeout)
+				_, _ = c.refreshAfter(refreshCtx, targetVer)
+				cancel()
+			}
+			if baseCtx.Err() != nil {
+				return
+			}
+			if c.unknownRefreshWantedVersion.Load() > minWanted {
+				continue
+			}
+			holding = false
+			c.unknownRefresh.Store(false)
+			if c.unknownRefreshWantedVersion.Load() > minWanted && c.unknownRefresh.CompareAndSwap(false, true) {
+				holding = true
+				continue
+			}
+			return
+		}
 	}()
 }
 

@@ -41,28 +41,28 @@ var (
 // ShardReport carries one replica's local WAL progress and health telemetry for
 // a single shard.
 type ShardReport struct {
-	ShardID            uint32            `json:"shard_id"`
-	Epoch              uint64            `json:"epoch"`
-	Term               uint64            `json:"term"`
-	LastTerm           uint64            `json:"last_term"`
-	DurableLSN         uint64            `json:"durable_lsn"`
-	AppliedLSN         uint64            `json:"applied_lsn"`
-	CommittedLSN       uint64            `json:"committed_lsn"`
-	PrefixHash         uint64            `json:"prefix_hash"`
-	Role               string            `json:"role"`
-	Open               bool              `json:"open"`
-	TermBarrierDurable bool              `json:"term_barrier_durable"`
-	NeedsCatchup       bool              `json:"needs_catchup,omitempty"`
-	Stuck              bool              `json:"stuck,omitempty"`
+	ShardID            uint32 `json:"shard_id"`
+	Epoch              uint64 `json:"epoch"`
+	Term               uint64 `json:"term"`
+	LastTerm           uint64 `json:"last_term"`
+	DurableLSN         uint64 `json:"durable_lsn"`
+	AppliedLSN         uint64 `json:"applied_lsn"`
+	CommittedLSN       uint64 `json:"committed_lsn"`
+	PrefixHash         uint64 `json:"prefix_hash"`
+	Role               string `json:"role"`
+	Open               bool   `json:"open"`
+	TermBarrierDurable bool   `json:"term_barrier_durable"`
+	NeedsCatchup       bool   `json:"needs_catchup,omitempty"`
+	Stuck              bool   `json:"stuck,omitempty"`
 	// HasLocalData explicitly reports whether this replica currently holds
 	// local shard data of its own (not freshly empty and not wiped for install).
 	// Nil preserves backward compatibility with older nodes, falling back to
 	// non-zero LSN/PrefixHash watermarks.
-	HasLocalData       *bool             `json:"has_local_data,omitempty"`
-	LocalApplyP99US    uint64            `json:"local_apply_p99_us"`
-	DiskReadP99US      uint64            `json:"disk_read_p99_us"`
-	QueueDepth         uint32            `json:"queue_depth"`
-	FollowerAckP99US   map[string]uint64 `json:"follower_ack_p99_us,omitempty"`
+	HasLocalData     *bool             `json:"has_local_data,omitempty"`
+	LocalApplyP99US  uint64            `json:"local_apply_p99_us"`
+	DiskReadP99US    uint64            `json:"disk_read_p99_us"`
+	QueueDepth       uint32            `json:"queue_depth"`
+	FollowerAckP99US map[string]uint64 `json:"follower_ack_p99_us,omitempty"`
 }
 
 // LocalDataPresent reports whether sr indicates the replica currently holds
@@ -153,7 +153,7 @@ func ComputeEmptyPeerShards(
 				continue
 			}
 			peerSR, hasShard := st.Report.Shards[sid]
-			if !hasShard || peerSR.LocalDataPresent() {
+			if hasShard && peerSR.LocalDataPresent() {
 				continue
 			}
 			age := max(nowMono-st.ReceivedMono, 0)
