@@ -145,9 +145,11 @@ describe('phone and code interactions', () => {
     const { unmount } = setup();
     expect(screen.getByRole('heading').textContent).toBe('Verify your account');
     expect(screen.getByText(/US-issued credit/)).toBeTruthy();
-    expect(screen.getByText('Verification is free.')).toBeTruthy();
+    expect(screen.getByText('This is a verification check only.')).toBeTruthy();
     expect(
-      screen.getByText(/You won’t be charged on the Free plan/),
+      screen.getByText(
+        /You won’t be charged for verification or while on the Free plan/,
+      ),
     ).toBeTruthy();
     expect(screen.queryByLabelText('Mobile number')).toBeNull();
     start();

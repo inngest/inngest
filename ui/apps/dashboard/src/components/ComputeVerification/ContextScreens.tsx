@@ -55,8 +55,10 @@ export function IntroductionScreen({
         ))}
       </ol>
       <Alert severity="info" className="text-sm">
-        <strong className="block font-medium">Verification is free.</strong>
-        You won’t be charged on the Free plan.
+        <strong className="block font-medium">
+          This is a verification check only.
+        </strong>
+        You won’t be charged for verification or while on the Free plan.
       </Alert>
       <ActionButton label="Start verification" onClick={onStart} />
       <NonUSNote onRequestAccess={onRequestAccess} />
