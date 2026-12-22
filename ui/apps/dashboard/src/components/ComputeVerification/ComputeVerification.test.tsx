@@ -332,7 +332,10 @@ describe('phone and code interactions', () => {
 
 describe('card, email, and completion', () => {
   it.each([
-    [true, /won’t be charged on the free plan/],
+    [
+      true,
+      'Your card won’t be charged on the free plan. On a paid plan, it becomes your default payment method. You can change it in Billing.',
+    ],
     [false, /This card will become your default/],
     [undefined, /On a paid plan/],
   ] as const)('shows card terms for isFreePlan=%s', (isFreePlan, copy) => {

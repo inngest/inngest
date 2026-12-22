@@ -59,10 +59,10 @@ export function CardScreen({
         </div>
         <p className="text-muted text-xs leading-4">
           {state.isFreePlan === true
-            ? 'Your card won’t be charged on the free plan.'
+            ? 'Your card won’t be charged on the free plan. On a paid plan, it becomes your default payment method. You can change it in Billing.'
             : state.isFreePlan === false
-              ? 'This card will become your default payment method. You can change it in Billing.'
-              : 'On a paid plan, this becomes your default payment method. You can change it in Billing.'}
+            ? 'This card will become your default payment method. You can change it in Billing.'
+            : 'On a paid plan, this becomes your default payment method. You can change it in Billing.'}
         </p>
         <ActionButton
           type="submit"
