@@ -907,6 +907,7 @@ var reservedPhysicalTableNames = map[string]bool{
 	"events_lookup":               true,
 	"events_lookup_mv":            true,
 	"goose_db_version":            true,
+	"inngest_goose_db_version":    true,
 }
 
 func isReservedPhysicalTableName(name string) bool {

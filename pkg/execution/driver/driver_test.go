@@ -3,8 +3,10 @@ package driver
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/inngest/inngest/pkg/consts"
 	sv2 "github.com/inngest/inngest/pkg/execution/state/v2"
 	"github.com/inngest/inngest/pkg/inngest"
 	"github.com/stretchr/testify/require"
@@ -84,6 +86,20 @@ func TestMarshalV1Object(t *testing.T) {
 			Kind: "wake",
 			ID:   "soak",
 		}, req.Object.Input)
+	})
+
+	t.Run("offloading keeps the full object state", func(t *testing.T) {
+		data, err := json.Marshal(strings.Repeat("x", consts.MaxObjectStateSize-2))
+		require.NoError(t, err)
+		ctx := WithObject(context.Background(), &SDKObjectRequest{State: data})
+		byt, err := MarshalV1(ctx, marshalStateLoader{}, md, step, 0, "env", 0, 1, "")
+		require.NoError(t, err)
+
+		req := SDKRequest{}
+		require.NoError(t, json.Unmarshal(byt, &req))
+		require.True(t, req.UseAPI)
+		require.NotNil(t, req.Object)
+		require.Equal(t, data, []byte(req.Object.State))
 	})
 
 	t.Run("no object on ctx leaves it nil", func(t *testing.T) {

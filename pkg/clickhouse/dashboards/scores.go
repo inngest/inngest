@@ -255,7 +255,12 @@ SELECT
   bucket_start,
   key,
   uniqExact(run_id) AS run_count,
-  if(isFinite(avg(value)), avg(value), sum(value / n)) AS avg_value,
+  multiIf(
+    isFinite(avg(value)), avg(value),
+    isFinite(sum((value / 2.0) / n) * 2.0), greatest(min(value), least(max(value), sum((value / 2.0) / n) * 2.0)),
+    sum((value / 2.0) / n) > 0, max(value),
+    min(value)
+  ) AS avg_value,
   max(value) AS max_value,
   quantileExactInclusive(0.50)(value) AS p50,
   quantileExactInclusive(0.90)(value) AS p90,

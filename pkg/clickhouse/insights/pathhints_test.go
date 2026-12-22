@@ -1,6 +1,7 @@
 package insights
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -210,6 +211,59 @@ func TestPathHintPropagation(t *testing.T) {
 		require.Equal(t, rootHint(HintSession), trAJ.ColumnPathHints[0])
 		require.Equal(t, rootHint(HintSession), trAJ.ColumnPathHints[1])
 		require.Equal(t, rootHint(HintSession), trAJ.ColumnPathHints[2])
+	})
+
+	t.Run("case-distinct and duplicate aliases keep independent positional metadata", func(t *testing.T) {
+		tr, err := Transpile(`SELECT data AS payload, name AS Payload FROM events`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Equal(t, []ColumnType{ColumnTypeJSON, ColumnTypeString}, tr.ColumnTypes)
+		require.Equal(t, []jsonDecodeKind{jsonDecodeValue, jsonDecodeNone}, tr.columnDecoders)
+		require.Equal(t, eventDataHints, tr.ColumnPathHints[0])
+		require.Empty(t, tr.ColumnPathHints[1])
+
+		// CTE exposing both `payload` and `Payload` preserves case-distinct lookup.
+		trCTE, err := Transpile(`WITH e AS (SELECT data AS payload, name AS Payload FROM events) SELECT payload, Payload FROM e`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Equal(t, []ColumnType{ColumnTypeJSON, ColumnTypeString}, trCTE.ColumnTypes)
+		require.Equal(t, []jsonDecodeKind{jsonDecodeValue, jsonDecodeNone}, trCTE.columnDecoders)
+		require.Equal(t, eventDataHints, trCTE.ColumnPathHints[0])
+		require.Empty(t, trCTE.ColumnPathHints[1])
+
+		// Exact duplicate aliases still retain per-position metadata.
+		trDup, err := Transpile(`SELECT data AS x, name AS x FROM events`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Equal(t, []ColumnType{ColumnTypeJSON, ColumnTypeString}, trDup.ColumnTypes)
+		require.Equal(t, []jsonDecodeKind{jsonDecodeValue, jsonDecodeNone}, trDup.columnDecoders)
+	})
+
+	t.Run("COLUMNS(...) expands against table columns so subsequent decoders align", func(t *testing.T) {
+		tr, err := Transpile(`SELECT COLUMNS('^(app_id|function_id)$'), output FROM runs`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Len(t, tr.ColumnTypes, 3)
+		require.Equal(t, []ColumnType{ColumnTypeString, ColumnTypeString, ColumnTypeJSON}, tr.ColumnTypes)
+		require.Equal(t, []jsonDecodeKind{jsonDecodeNone, jsonDecodeNone, jsonDecodeValue}, tr.columnDecoders)
+		require.Equal(t, rootHint(HintAppID), tr.ColumnPathHints[0])
+		require.Equal(t, rootHint(HintFunctionID), tr.ColumnPathHints[1])
+
+		trList, err := Transpile(`SELECT COLUMNS(app_id, function_id), output FROM runs`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Equal(t, []jsonDecodeKind{jsonDecodeNone, jsonDecodeNone, jsonDecodeValue}, trList.columnDecoders)
+
+		// Dynamic-width untuple() is disallowed so it cannot shift positional metadata.
+		_, err = Transpile(`SELECT untuple((1, 2)), output FROM runs`, testAccountID, testEnvID)
+		require.Error(t, err)
+	})
+
+	t.Run("SELECT * with ARRAY JOIN inputs disables wildcard fast path and decodes unnested JSON string", func(t *testing.T) {
+		tr, err := Transpile(`SELECT * FROM runs ARRAY JOIN inputs`, testAccountID, testEnvID)
+		require.NoError(t, err)
+		require.Empty(t, tr.wildcardTable)
+		runsTbl := logicalTables[TableRuns]
+		inputsIdx := slices.Index(runsTbl.columnOrder, "inputs")
+		require.GreaterOrEqual(t, inputsIdx, 0)
+		require.Equal(t, ColumnTypeJSON, tr.ColumnTypes[inputsIdx])
+		require.Equal(t, jsonDecodeValue, tr.columnDecoders[inputsIdx])
+		require.Equal(t, projectPathHints(runInputsHints, []PathSegment{wc}), tr.ColumnPathHints[inputsIdx])
 	})
 }
 

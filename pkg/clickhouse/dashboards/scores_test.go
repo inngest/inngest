@@ -454,3 +454,40 @@ func TestGetScoreTimeSeries_ExcludesNullAndInvalidValues(t *testing.T) {
 	require.NotNil(t, b.Max)
 	require.InDelta(t, 8.0, *b.Max, 1e-9)
 }
+
+func TestGetScoreTimeSeries_MaxFloat64AverageDoesNotOverflow(t *testing.T) {
+	f := newScoreFixture(t)
+	from := f.base
+	until := f.base.Add(10 * time.Minute)
+
+	for i := range 3 {
+		f.md(t, testMetadata{
+			runID: fmt.Sprintf("r-pos-%d", i), queuedAt: from.Add(time.Minute), spanID: fmt.Sprintf("s-pos-%d", i),
+			kind: "score.max_pos", values: map[string]any{"value": math.MaxFloat64},
+		})
+		f.md(t, testMetadata{
+			runID: fmt.Sprintf("r-neg-%d", i), queuedAt: from.Add(time.Minute), spanID: fmt.Sprintf("s-neg-%d", i),
+			kind: "score.max_neg", values: map[string]any{"value": -math.MaxFloat64},
+		})
+	}
+
+	series, err := dashboards.GetScoreTimeSeries(t.Context(), f.read, f.accountID, f.envID, dashboards.ScoreTimeSeriesOpts{
+		From:          from,
+		Until:         until,
+		BucketSeconds: 600,
+	})
+	require.NoError(t, err)
+	require.Len(t, series, 2)
+
+	byName := map[string]dashboards.ScoreSeries{}
+	for _, s := range series {
+		byName[s.ScoreName] = s
+	}
+	require.NotNil(t, byName["max_pos"].Buckets[0].Avg)
+	require.False(t, math.IsInf(*byName["max_pos"].Buckets[0].Avg, 0))
+	require.Equal(t, math.MaxFloat64, *byName["max_pos"].Buckets[0].Avg)
+
+	require.NotNil(t, byName["max_neg"].Buckets[0].Avg)
+	require.False(t, math.IsInf(*byName["max_neg"].Buckets[0].Avg, 0))
+	require.Equal(t, -math.MaxFloat64, *byName["max_neg"].Buckets[0].Avg)
+}

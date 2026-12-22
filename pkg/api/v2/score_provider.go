@@ -148,16 +148,33 @@ func (s scoreAuth) WorkspaceID() uuid.UUID {
 // score, applying the same rules as SDK score submission. Each score gets its
 // own inngest.score.<name> kind so writing it doesn't replace other scores.
 func ScoreMetadataUpdate(name string, value any) (metadata.Update, error) {
+	return ScoreMetadataUpdateWithExperiment(name, value, "")
+}
+
+// ScoreMetadataUpdateWithExperiment builds and validates the metadata update
+// for a named score, optionally persisting an explicit experiment association
+// for run-scoped experiment scores so unrelated run scores never contaminate
+// experiment metrics.
+func ScoreMetadataUpdateWithExperiment(name string, value any, experimentName string) (metadata.Update, error) {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return metadata.Update{}, err
+	}
+
+	values := metadata.Values{"value": raw}
+	if experimentName != "" {
+		expRaw, err := json.Marshal(experimentName)
+		if err != nil {
+			return metadata.Update{}, err
+		}
+		values["experiment"] = expRaw
 	}
 
 	update := metadata.Update{
 		RawUpdate: metadata.RawUpdate{
 			Kind:   metadata.ScoreKind(name),
 			Op:     enums.MetadataOpcodeSet,
-			Values: metadata.Values{"value": raw},
+			Values: values,
 		},
 	}
 	if err := update.ValidateAllowed(); err != nil {

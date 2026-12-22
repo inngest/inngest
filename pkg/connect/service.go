@@ -466,28 +466,28 @@ func (c *connectGatewaySvc) Run(ctx context.Context) error {
 }
 
 func (c *connectGatewaySvc) serve(ctx context.Context, httpListener, grpcListener net.Listener) error {
-	c.runCtx = ctx
+	runCtx, cancelRun := context.WithCancel(ctx)
+	c.runCtx = runCtx
 	server := &http.Server{Handler: c.gatewayRoutes}
 	c.logger.Info("starting connect gateway grpc server", "addr", grpcListener.Addr().String())
 
-	runCtx, cancelRun := context.WithCancel(ctx)
 	shutdownDone := make(chan struct{})
 
 	go func() {
 		defer close(shutdownDone)
 		<-runCtx.Done()
 
-		if ctx.Err() != nil {
-			c.logger.Info("shutting down gateway")
+		c.logger.Info("shutting down gateway")
 
-			err := c.DrainGateway()
-			if err != nil {
-				c.logger.Error(fmt.Sprintf("could not start draining gateway: %v", err))
-			}
-
-			c.logger.Info("waiting for connections to drain")
-			c.connectionCount.Wait()
+		err := c.DrainGateway()
+		if err != nil {
+			c.logger.Error(fmt.Sprintf("could not start draining gateway: %v", err))
+			c.isDraining.Store(true)
+			c.drainListener.Notify()
 		}
+
+		c.logger.Info("waiting for connections to drain")
+		c.connectionCount.Wait()
 
 		c.logger.Info("shutting down gateway api")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), gatewayServerShutdownTimeout)

@@ -95,6 +95,7 @@ const statusOptions = [
   { value: '', label: 'All' },
   { value: 'Running', label: 'Running' },
   { value: 'Failed', label: 'Failed' },
+  { value: 'Cancelled', label: 'Cancelled' },
   { value: 'Completed', label: 'Completed' },
 ];
 

@@ -33,7 +33,7 @@ export async function queryInsights<T extends Record<string, unknown>>(
   });
 
   const fatal = insights.diagnostics?.find((d) => {
-    return d.severity.toLowerCase() !== 'warning';
+    return d.severity.toLowerCase() === 'error';
   });
   if (fatal) {
     throw new Error(fatal.message);

@@ -32,69 +32,30 @@ import { isValidDate } from '@inngest/components/utils/date';
 import type { Monaco } from '@monaco-editor/react';
 import type { ColumnDef } from '@tanstack/react-table';
 import { toast } from 'sonner';
-import { clickhouse } from 'sql-formatter';
+import { clickhouse, duckdb } from 'sql-formatter';
 
 import {
   InsightsColumnHint,
   InsightsColumnType,
   InsightsDiagnosticSeverity,
+  useGetFunctionsQuery,
   useLazyExecuteInsightsQueryQuery,
   type ExecuteInsightsQueryQuery,
 } from '@/store/generated';
 import type { CellDetailData } from './CellDetail';
 import { NoResultsState, QueryEmptyState } from './EmptyStates';
 import { badgeHintHref, idHintHref } from './hintLinks';
-import { INSIGHTS_FUNCTIONS, INSIGHTS_TABLES } from './insightsSchema';
+import {
+  getInsightsSchema,
+  useInsightsBackend,
+  type InsightsBackend,
+} from './insightsSchema';
 import {
   findCorrelatedSessionContext,
   rootHint,
   type CorrelatedSessionContext,
 } from './pathHints';
 import { Section } from './Section';
-
-// Sourced from the generated schema (make insights-schema) rather than
-// hardcoded, so autocomplete can't drift from pkg/clickhouse/insights' real
-// table/column registry the way a hand-maintained list eventually would.
-const TABLES = INSIGHTS_TABLES.map((table) => table.name);
-
-// Deduped across all six tables -- SQLCompletionConfig.columns is a flat
-// list with no table association, so e.g. run_id (shared by several
-// tables) only needs to appear once. Keeps the first table's own wording
-// for a shared column's description and type (they're consistent enough
-// across tables -- e.g. run_id is always a "The run this ... belongs to"
-// STRING -- that picking one over another doesn't matter).
-const COLUMNS = (() => {
-  const byName = new Map<string, { description: string; type: string }>();
-  for (const table of INSIGHTS_TABLES) {
-    for (const column of table.columns) {
-      if (!byName.has(column.name)) {
-        byName.set(column.name, {
-          description: column.description,
-          type: column.type,
-        });
-      }
-    }
-  }
-  return Array.from(byName, ([name, { description, type }]) => ({
-    name,
-    description,
-    type,
-  }));
-})();
-
-// `signature` here is deliberately just a generic "$1" snippet placeholder
-// between parens, not fn.signature's own real parameter names -- it only
-// needs to land the cursor in the right place after accepting the
-// suggestion, and a fixed shape works the same for every function
-// regardless of its real arity. fn.signature (the real, docs-scraped call
-// signature, e.g. "concat_ws(separator, string, ...)") is shown as the
-// suggestion's own `detail` instead, the same way a column's type is.
-const FUNCTIONS = INSIGHTS_FUNCTIONS.map((fn) => ({
-  name: fn.name,
-  signature: `${fn.name}($1)`,
-  description: fn.description,
-  detail: fn.signature,
-}));
 
 // COUNT/SUM/AVG/MIN/MAX etc. are real entries in FUNCTIONS now (sourced
 // from the same allowedFunctions registry) -- keeping them here too would
@@ -134,11 +95,45 @@ const KEYWORDS = [
   'DESC',
 ];
 
-const completionConfig: SQLCompletionConfig = {
-  columns: COLUMNS,
-  keywords: KEYWORDS,
-  functions: FUNCTIONS,
-  tables: TABLES,
+// Sourced from the generated schema (make insights-schema) rather than
+// hardcoded, so autocomplete can't drift from the active backend's real
+// table/column registry.
+function buildCompletionConfig(backend: InsightsBackend): SQLCompletionConfig {
+  const { tables, functions } = getInsightsSchema(backend);
+  const byName = new Map<string, { description: string; type: string }>();
+  for (const table of tables) {
+    for (const column of table.columns) {
+      if (!byName.has(column.name)) {
+        byName.set(column.name, {
+          description: column.description,
+          type: column.type,
+        });
+      }
+    }
+  }
+  return {
+    tables: tables.map((table) => table.name),
+    columns: Array.from(byName, ([name, { description, type }]) => ({
+      name,
+      description,
+      type,
+    })),
+    keywords: KEYWORDS,
+    functions: functions.map((fn) => ({
+      name: fn.name,
+      signature: `${fn.name}($1)`,
+      description: fn.description,
+      detail: fn.signature,
+    })),
+  };
+}
+
+const COMPLETION_CONFIG_BY_BACKEND: Record<
+  InsightsBackend,
+  SQLCompletionConfig
+> = {
+  clickhouse: buildCompletionConfig('clickhouse'),
+  duckdb: buildCompletionConfig('duckdb'),
 };
 
 // Mirrors the dashboard Insights table's per-type column sizing
@@ -166,9 +161,14 @@ function renderBadgeCell(
   value: string,
   hint: InsightsColumnHint.AppId | InsightsColumnHint.FunctionId,
   pathCreator: PathCreator,
+  functionSlugByID?: ReadonlyMap<string, string>,
 ) {
+  const href = badgeHintHref(hint, pathCreator, value, functionSlugByID);
+  if (!href) {
+    return <TextCell className="font-mono">{value}</TextCell>;
+  }
   return (
-    <Pill href={badgeHintHref(hint, pathCreator, value)} appearance="outlined">
+    <Pill href={href} appearance="outlined">
       <PillContent
         type={hint === InsightsColumnHint.AppId ? 'APP' : 'FUNCTION'}
       >
@@ -300,6 +300,7 @@ export function renderCell(
   hint: InsightsColumnHint | null | undefined,
   pathCreator: PathCreator,
   correlatedSession?: CorrelatedSessionContext,
+  functionSlugByID?: ReadonlyMap<string, string>,
 ) {
   if (value === null || value === undefined) {
     return (
@@ -333,7 +334,9 @@ export function renderCell(
         return (
           <CopyableCell value={value}>
             <LinkCell
-              className={correlatedSession.role === 'id' ? 'font-mono' : undefined}
+              className={
+                correlatedSession.role === 'id' ? 'font-mono' : undefined
+              }
               href={href}
             >
               {value}
@@ -367,7 +370,7 @@ export function renderCell(
   ) {
     return (
       <CopyableCell value={String(value)}>
-        {renderBadgeCell(String(value), hint, pathCreator)}
+        {renderBadgeCell(String(value), hint, pathCreator, functionSlugByID)}
       </CopyableCell>
     );
   }
@@ -501,7 +504,20 @@ export function InsightsQueryTab({
   onSelectedCellChange: (cell: CellDetailData | null) => void;
 }) {
   const [sql, setSql] = useState(initialSql);
+  const backend = useInsightsBackend();
+  const completionConfig = COMPLETION_CONFIG_BY_BACKEND[backend];
+  const dialect = backend === 'duckdb' ? duckdb : clickhouse;
   const { pathCreator } = usePathCreator();
+  const { data: functionsData } = useGetFunctionsQuery();
+  const functionSlugByID = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const fn of functionsData?.functions ?? []) {
+      if (fn.id && fn.slug) {
+        map.set(fn.id.toLowerCase(), fn.slug);
+      }
+    }
+    return map;
+  }, [functionsData?.functions]);
   const [runQuery, { data, error, isFetching }] =
     useLazyExecuteInsightsQueryQuery();
   const tableContainerRef = useRef<HTMLDivElement>(null);
@@ -540,10 +556,11 @@ export function InsightsQueryTab({
               i,
               info.row.original.values,
             ),
+            functionSlugByID,
           ),
         minSize: COLUMN_SIZE_BY_TYPE[column.type] ?? DEFAULT_COLUMN_SIZE,
       })),
-    [result?.columns, pathCreator],
+    [result?.columns, pathCreator, functionSlugByID],
   );
 
   const rows: ResultRow[] = useMemo(
@@ -721,7 +738,7 @@ export function InsightsQueryTab({
           <SQLEditor
             completionConfig={completionConfig}
             content={sql}
-            dialect={clickhouse}
+            dialect={dialect}
             onChange={(value) => {
               setSql(value);
               onSqlChange(value);

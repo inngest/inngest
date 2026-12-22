@@ -161,11 +161,30 @@ func metadataDedupToken(entries []tracingv3.RunMetadata) string {
 func eventsDedupToken(events []tracingv3.Event) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte("events:"))
+	var buf [8]byte
 	for _, e := range events {
 		_, _ = h.Write(e.InternalID[:])
 		_, _ = h.Write(e.AccountID[:])
 		_, _ = h.Write(e.EnvID[:])
+		_, _ = h.Write([]byte(e.EventName))
+		_, _ = h.Write([]byte{0})
 		_, _ = h.Write([]byte(e.EventID))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(e.Source))
+		_, _ = h.Write([]byte{0})
+		if e.SourceID != nil {
+			_, _ = h.Write([]byte(*e.SourceID))
+		}
+		_, _ = h.Write([]byte{0})
+		binary.BigEndian.PutUint64(buf[:], uint64(e.ReceivedAt.UnixMilli()))
+		_, _ = h.Write(buf[:])
+		binary.BigEndian.PutUint64(buf[:], uint64(e.EventTS.UnixMilli()))
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write([]byte(e.EventV))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(e.EventData)
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(e.EventMeta)
 		_, _ = h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))

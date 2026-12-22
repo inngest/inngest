@@ -106,7 +106,9 @@ export function SecretEditor({
     setAttempted(true);
     setError(undefined);
     setPasteMessage(
-      `${parsed.entries.length} ${parsed.entries.length === 1 ? 'secret' : 'secrets'} imported. Review before saving.`,
+      `${parsed.entries.length} ${
+        parsed.entries.length === 1 ? 'secret' : 'secrets'
+      } imported. Review before saving.`,
     );
   }
 
@@ -213,7 +215,7 @@ export function SecretEditor({
         </h2>
         <p className="text-muted mt-1 text-sm">
           {replacing
-            ? 'The new value is used by future launches. Running sandboxes and snapshots keep values they already received.'
+            ? 'Sandboxes and app instances that start after you save get the new value. Running ones and snapshots keep the value they already received.'
             : 'Paste .env contents into a name field to fill in multiple secrets, or add them one at a time.'}
         </p>
       </div>
@@ -325,7 +327,7 @@ export function SecretEditor({
 
       <p className="text-muted text-xs">
         Values are encrypted and cannot be viewed after saving. Each name
-        becomes its sandbox environment variable name.
+        becomes its environment variable name.
       </p>
       <div className="flex justify-end gap-2">
         <Button
@@ -340,7 +342,9 @@ export function SecretEditor({
           label={
             replacing
               ? 'Replace Value'
-              : `Save ${selected.length > 1 ? `${selected.length} Secrets` : 'Secret'}`
+              : `Save ${
+                  selected.length > 1 ? `${selected.length} Secrets` : 'Secret'
+                }`
           }
           loading={saving}
           disabled={saving || (!replacing && selected.length === 0)}
