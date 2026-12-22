@@ -1,5 +1,8 @@
-import { useRef } from 'react';
-import { useAuth } from '@clerk/tanstack-react-start';
+import { useRef, type ReactNode } from 'react';
+import { useAuth, useOrganization } from '@clerk/tanstack-react-start';
+import { useQuery } from '@tanstack/react-query';
+import { useInngestAPIFetch } from '@/queries/useInngestAPIFetch';
+import { pathCreator } from '@/utils/urls';
 import { useEnvironment } from '@/components/Environments/environment-context';
 import { useApps, type FlattenedApp } from '@/components/Apps/useApps';
 import { ComputeAgentPrompt } from './ComputeAgentPrompt';
@@ -42,20 +45,127 @@ const benefits = [
   },
 ];
 
-// An empty environment doesn't tell us how much the account has used.
+type ComputeAllowance = {
+  applies: boolean;
+  cutOff: boolean;
+  vcpuHoursUsed?: number;
+  // int64 fields arrive as strings.
+  vcpuHoursLimit?: string;
+  resetsAt: string;
+};
+
+// The account's allowance, not the environment's: an empty environment can
+// belong to an account that used compute elsewhere. null until it loads, when
+// the read fails, and while the API doesn't have the endpoint yet (404).
+function useComputeAllowance(): ComputeAllowance | null {
+  const apiFetch = useInngestAPIFetch();
+  const { organization } = useOrganization();
+  const { data } = useQuery({
+    // The account is in the key so switching organizations doesn't show the
+    // last one's allowance.
+    queryKey: ['compute-allowance', organization?.publicMetadata.accountID],
+    queryFn: async () => {
+      const response = await apiFetch('/v2/account/compute-allowance');
+      if (response.status === 404) return null;
+      if (!response.ok) {
+        throw new Error(`Compute allowance request failed: ${response.status}`);
+      }
+      return ((await response.json()) as { data: ComputeAllowance }).data;
+    },
+    // Usage is checked every 5 minutes, and each read scans the month's
+    // usage events.
+    staleTime: 5 * 60 * 1000,
+  });
+  return data ?? null;
+}
+
+// Draft wording for accounts without the allowance, such as paid plans; not
+// decided yet.
+const noAllowanceLine = 'No monthly limit during early access.';
+
+// The bar shows vCPU-hours only, but memory has its own limit, so a cut-off
+// account can have vCPU-hours left; cutOff decides.
 function MonthlyComputeAllowance() {
+  const allowance = useComputeAllowance();
+  // Until the allowance loads, and when it can't, the card shows the Free
+  // plan's allowance.
+  let label: string | null = '100 vCPU-hours';
+  let left: number | null = 1;
+  let line: ReactNode =
+    'Included every month on the Free plan. Card verification is free.';
+  if (allowance?.cutOff) {
+    label = 'Used up';
+    left = 0;
+    line = (
+      <>
+        Hosted apps, sandboxes and builds can’t run until the allowance resets
+        on {formatReset(allowance.resetsAt)}.{' '}
+        <Link
+          className="inline-block"
+          href={pathCreator.billing({ tab: 'plans', ref: 'compute-allowance' })}
+          target="_self"
+        >
+          Upgrade for more compute
+        </Link>
+      </>
+    );
+  } else if (allowance && !allowance.applies) {
+    label = null;
+    line = noAllowanceLine;
+  } else if (allowance) {
+    const limit = Number(allowance.vcpuHoursLimit);
+    const used = allowance.vcpuHoursUsed;
+    if (used === undefined) {
+      label = `${limit} vCPU-hours`;
+      left = null;
+      line =
+        'Included every month on the Free plan. This month’s usage couldn’t be loaded.';
+    } else {
+      // Rounded down, so any usage shows as less than the full allowance.
+      const hours = Math.floor(Math.max(0, limit - used) * 10) / 10;
+      label = `${hours.toLocaleString()} of ${limit} vCPU-hours left`;
+      left = hours / limit;
+      line = `Included every month on the Free plan. Resets ${formatReset(
+        allowance.resetsAt,
+      )}.`;
+    }
+  }
   return (
     <div className="border-subtle bg-canvasBase flex flex-col gap-3 rounded-[10px] border p-5 shadow-md">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-base">Monthly free compute allowance</h2>
-        <span className="text-sm font-medium">100 vCPU-hours</span>
+        {label && <span className="text-sm font-medium">{label}</span>}
       </div>
-      <div aria-hidden="true" className="bg-primary-intense h-2 rounded-full" />
-      <p className="text-muted text-sm leading-[21px]">
-        Included every month on the Free plan. Card verification is free.
-      </p>
+      {left === 1 ? (
+        <div
+          aria-hidden="true"
+          className="bg-primary-intense h-2 rounded-full"
+        />
+      ) : (
+        left !== null && (
+          <div
+            aria-hidden="true"
+            className="bg-canvasMuted h-2 overflow-hidden rounded-full"
+          >
+            <div
+              className="bg-primary-intense h-full rounded-full"
+              style={{ width: `${left * 100}%` }}
+            />
+          </div>
+        )
+      )}
+      <p className="text-muted text-sm leading-[21px]">{line}</p>
     </div>
   );
+}
+
+function formatReset(resetsAt: string) {
+  return new Date(resetsAt).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
 }
 
 type OverviewProps = { envSlug: string; tracking: ComputeTracking };
