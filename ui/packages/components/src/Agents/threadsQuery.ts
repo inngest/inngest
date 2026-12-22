@@ -25,7 +25,7 @@ export const cloudThreadsScope: ThreadsScope = {
 export type ThreadFilters = {
   // '' | '1h' | '24h' | '7d'
   time: string;
-  // '' | 'Running' | 'Failed' | 'Completed'
+  // '' | 'Running' | 'Failed' | 'Cancelled' | 'Completed'
   status: string;
   // Function slug of the lead agent.
   agent: string;
@@ -69,7 +69,8 @@ const sortColumns: Record<ThreadSort['id'], string> = {
 const statusConditions: Record<string, string> = {
   Running: 'open_runs > 0',
   Failed: "open_runs = 0 AND last_status = 'Failed'",
-  Completed: "open_runs = 0 AND last_status != 'Failed'",
+  Cancelled: "open_runs = 0 AND last_status = 'Cancelled'",
+  Completed: "open_runs = 0 AND last_status NOT IN ('Failed', 'Cancelled')",
 };
 
 // The start of a time window as SQL, or nothing for all time.
@@ -203,12 +204,17 @@ GROUP BY thread
 
 export type ThreadToolsRow = { thread: string; tool_calls: number };
 
+function threadStatus(row: ThreadsRow): ThreadSummary['status'] {
+  if (Number(row.open_runs) > 0) return 'Running';
+  if (row.last_status === 'Failed' || row.last_status === 'Cancelled') return row.last_status;
+  return 'Completed';
+}
+
 export function toThreadSummaries(rows: ThreadsRow[], tools: ThreadToolsRow[]): ThreadSummary[] {
   const toolCalls = new Map(tools.map((t) => [t.thread, Number(t.tool_calls)]));
   return rows.map((row) => ({
     thread: row.thread,
-    status:
-      Number(row.open_runs) > 0 ? 'Running' : row.last_status === 'Failed' ? 'Failed' : 'Completed',
+    status: threadStatus(row),
     app: row.app,
     leadAgent: row.lead_agent,
     runs: Number(row.runs),

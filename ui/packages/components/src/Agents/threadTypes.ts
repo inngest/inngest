@@ -1,4 +1,4 @@
-export type ItemStatus = 'COMPLETED' | 'FAILED' | 'RUNNING';
+export type ItemStatus = 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'RUNNING';
 
 // Rows as read from the Insights `runs` and `step_attempts` tables.
 export type ThreadRunRow = {
@@ -52,6 +52,8 @@ export type ThreadToolCall = {
   attempts: ThreadAttempt[];
   // Set when the tool call started another agent.
   agentAddress?: string;
+  // `<run>.<n>`: names the thread this call started, as that thread's key does.
+  startId?: string;
   childRunIds: string[];
 };
 
