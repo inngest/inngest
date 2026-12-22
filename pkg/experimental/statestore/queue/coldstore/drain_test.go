@@ -301,11 +301,11 @@ func TestColdStormDuplicateChecksAndDrain(t *testing.T) {
 }
 
 func TestSparseSegmentTrickleDrainBoundedWait(t *testing.T) {
-	t.Run("nearly_empty_compacts_immediately", func(t *testing.T) {
+	setupNearlyEmpty := func(t *testing.T, liveKeep uint64) (*testHarness, uint64) {
+		t.Helper()
 		h := newTestHarness(t, false, 1<<20, coldlog.ReadBufferPoolConfig{}, func(c *Config) {
 			c.DisableAutoSSTFlush = true
 		})
-		defer h.close()
 		ctx := context.Background()
 		for seq := uint64(1); seq <= 100; seq++ {
 			if err := h.store.Spill(ctx, SpillEntry{
@@ -321,15 +321,94 @@ func TestSparseSegmentTrickleDrainBoundedWait(t *testing.T) {
 		if _, err := h.store.FlushPendingSST(ctx); err != nil {
 			t.Fatal(err)
 		}
-		for seq := uint64(1); seq <= 98; seq++ {
+		for seq := uint64(1); seq <= 100-liveKeep; seq++ {
 			if err := h.store.DeleteItem(ctx, 1, 1, makeTestItemKey(seq), seq); err != nil {
 				t.Fatal(err)
 			}
 		}
-		// 98%-dead segment (< 5% live ratio) compacts without waiting for RelocateIdleAge.
+		segs := h.clog.ListSegments()
+		if len(segs) != 1 || !segs[0].Sealed {
+			t.Fatalf("expected 1 sealed segment, got %+v", segs)
+		}
+		m, ok := h.store.SegmentManifest(segs[0].SegmentID)
+		if !ok {
+			t.Fatalf("missing manifest for segment %d", segs[0].SegmentID)
+		}
+		ratio := float64(m.LiveBytes) / float64(segs[0].FileSize)
+		if ratio >= 0.05 {
+			t.Fatalf("expected live ratio < 0.05, got %.4f", ratio)
+		}
+		return h, segs[0].SegmentID
+	}
+
+	t.Run("nearly_empty_respects_relocate_idle_age", func(t *testing.T) {
+		h, _ := setupNearlyEmpty(t, 2)
+		defer h.close()
+		ctx := context.Background()
+
+		// < 5%-live segment must still wait for RelocateIdleAge when > 0.
 		st, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{RelocateIdleAge: 10 * time.Second})
-		if err != nil || st.RelocatedSegments != 1 {
-			t.Fatalf("expected 98%%-dead segment compacted, got %+v err %v", st, err)
+		if err != nil || st.RelocatedSegments != 0 || st.DeferredRelocations != 1 {
+			t.Fatalf("expected initial deferral for <5%%-live segment, got %+v err %v", st, err)
+		}
+		h.clk.Advance(9 * time.Second)
+		st, err = h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{RelocateIdleAge: 10 * time.Second})
+		if err != nil || st.RelocatedSegments != 0 || st.DeferredRelocations != 1 {
+			t.Fatalf("expected deferral before RelocateIdleAge elapsed, got %+v err %v", st, err)
+		}
+		h.clk.Advance(time.Second)
+		st, err = h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{RelocateIdleAge: 10 * time.Second})
+		if err != nil || st.RelocatedSegments != 1 || st.DeferredRelocations != 0 {
+			t.Fatalf("expected relocation once RelocateIdleAge elapsed, got %+v err %v", st, err)
+		}
+		for _, seq := range []uint64{99, 100} {
+			if _, ok, err := h.store.LookupExactItem(ctx, 1, makeTestItemKey(seq), seq); err != nil || !ok {
+				t.Fatalf("lost survivor %d: ok=%v err=%v", seq, ok, err)
+			}
+		}
+	})
+
+	t.Run("nearly_empty_draining_recycles_without_relocation", func(t *testing.T) {
+		h, _ := setupNearlyEmpty(t, 3)
+		defer h.close()
+		ctx := context.Background()
+
+		st, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{RelocateIdleAge: 10 * time.Second})
+		if err != nil || st.RelocatedSegments != 0 || st.DeferredRelocations != 1 {
+			t.Fatalf("initial tick expected deferral, got %+v err %v", st, err)
+		}
+		for _, seq := range []uint64{98, 99} {
+			h.clk.Advance(5 * time.Second)
+			if err := h.store.DeleteItem(ctx, 1, 1, makeTestItemKey(seq), seq); err != nil {
+				t.Fatal(err)
+			}
+			st, err = h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{RelocateIdleAge: 10 * time.Second})
+			if err != nil || st.RelocatedSegments != 0 || st.DeferredRelocations != 1 {
+				t.Fatalf("draining <5%%-live segment should defer without relocating (seq=%d), got %+v err %v", seq, st, err)
+			}
+		}
+		h.clk.Advance(5 * time.Second)
+		if err := h.store.DeleteItem(ctx, 1, 1, makeTestItemKey(100), 100); err != nil {
+			t.Fatal(err)
+		}
+		st, err = h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{RelocateIdleAge: 10 * time.Second})
+		if err != nil || st.RelocatedSegments != 0 || st.RecycledSegments != 1 || st.DeferredRelocations != 0 {
+			t.Fatalf("drained <5%%-live segment should recycle for free with 0 relocations, got %+v err %v", st, err)
+		}
+		if ds := h.store.DiskStats(); ds.TotalSegmentBytes != 0 {
+			t.Fatalf("expected 0 segment bytes after recycle, got %+v", ds)
+		}
+	})
+
+	t.Run("nearly_empty_relocates_immediately_when_idle_age_zero", func(t *testing.T) {
+		h, _ := setupNearlyEmpty(t, 2)
+		defer h.close()
+		ctx := context.Background()
+
+		// Under space pressure (RelocateIdleAge == 0), < 5%-live segment relocates immediately.
+		st, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{RelocateIdleAge: 0})
+		if err != nil || st.RelocatedSegments != 1 || st.DeferredRelocations != 0 {
+			t.Fatalf("expected immediate relocation when RelocateIdleAge==0, got %+v err %v", st, err)
 		}
 		for _, seq := range []uint64{99, 100} {
 			if _, ok, err := h.store.LookupExactItem(ctx, 1, makeTestItemKey(seq), seq); err != nil || !ok {
@@ -344,7 +423,7 @@ func TestSparseSegmentTrickleDrainBoundedWait(t *testing.T) {
 		})
 		defer h.close()
 		ctx := context.Background()
-		for seq := uint64(1); seq <= 20; seq++ {
+		for seq := uint64(1); seq <= 40; seq++ {
 			if err := h.store.Spill(ctx, SpillEntry{
 				QueueID: 1, AtMS: 1, ItemKey: makeTestItemKey(seq),
 				EnqueueSeq: seq, WALSeq: seq, Payload: makePayload(seq, 1536),
@@ -358,19 +437,19 @@ func TestSparseSegmentTrickleDrainBoundedWait(t *testing.T) {
 		if _, err := h.store.FlushPendingSST(ctx); err != nil {
 			t.Fatal(err)
 		}
-		for seq := uint64(1); seq <= 12; seq++ {
+		for seq := uint64(1); seq <= 32; seq++ {
 			if err := h.store.DeleteItem(ctx, 1, 1, makeTestItemKey(seq), seq); err != nil {
 				t.Fatal(err)
 			}
 		}
-		// First sample records firstSeen at T=0 with 8 live items (~20% live ratio).
+		// First sample records firstSeen at T=0 with 8/40 live items (~20% live ratio < 25%).
 		st, err := h.store.RunMaintenanceGC(ctx, MaintenanceGCConfig{RelocateIdleAge: 10 * time.Second})
-		if err != nil || st.RelocatedSegments != 0 {
+		if err != nil || st.RelocatedSegments != 0 || st.DeferredRelocations != 1 {
 			t.Fatalf("initial tick expected wait, got %+v err %v", st, err)
 		}
 		// Trickle-delete 1 item every 9s (< RelocateIdleAge=10s) so since keeps resetting.
 		relocated := false
-		for i := uint64(13); i <= 19; i++ {
+		for i := uint64(33); i <= 39; i++ {
 			h.clk.Advance(9 * time.Second)
 			if err := h.store.DeleteItem(ctx, 1, 1, makeTestItemKey(i), i); err != nil {
 				t.Fatal(err)
@@ -387,8 +466,8 @@ func TestSparseSegmentTrickleDrainBoundedWait(t *testing.T) {
 		if !relocated {
 			t.Fatal("trickle-draining sparse segment starved past 6*RelocateIdleAge")
 		}
-		if _, ok, err := h.store.LookupExactItem(ctx, 1, makeTestItemKey(20), 20); err != nil || !ok {
-			t.Fatalf("lost survivor 20: ok=%v err=%v", ok, err)
+		if _, ok, err := h.store.LookupExactItem(ctx, 1, makeTestItemKey(40), 40); err != nil || !ok {
+			t.Fatalf("lost survivor 40: ok=%v err=%v", ok, err)
 		}
 		if err := h.store.Close(); err != nil {
 			t.Fatal(err)

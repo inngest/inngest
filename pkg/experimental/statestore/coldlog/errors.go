@@ -32,6 +32,8 @@ var (
 	ErrInstallInProgress = errors.New("coldlog: install in progress")
 	// ErrBufferTooLarge is returned when a read buffer request exceeds configured pool caps.
 	ErrBufferTooLarge = errors.New("coldlog: buffer request exceeds pool limit")
+	// ErrUserFooterTooLarge is returned when BuildUserFooter exceeds MaxUserFooterBytes.
+	ErrUserFooterTooLarge = errors.New("coldlog: user footer exceeds maximum size")
 )
 
 type haltedError struct {

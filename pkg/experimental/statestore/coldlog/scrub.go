@@ -29,20 +29,25 @@ type ScrubResult struct {
 }
 
 type scrubCursor struct {
-	inProgress   bool
-	lastSegID    uint64
-	activeSegID  uint64
-	installGen   uint64
-	fileOff      uint64
-	fileSize     uint64
-	validEndOff  uint64
-	footerOff    uint64
-	wantFullCRC  uint32
-	wantRecCount uint64
-	runningCRC   uint32
-	recordCount  uint64
-	carry        []byte
-	carryOff     uint64
+	inProgress     bool
+	lastSegID      uint64
+	activeSegID    uint64
+	installGen     uint64
+	fileOff        uint64
+	fileSize       uint64
+	validEndOff    uint64
+	footerOff      uint64
+	footerVersion  uint32
+	metaIndexOff   uint64
+	metaIndexLen   uint32
+	wantMetaCRC    uint32
+	runningMetaCRC uint32
+	wantFullCRC    uint32
+	wantRecCount   uint64
+	runningCRC     uint32
+	recordCount    uint64
+	carry          []byte
+	carryOff       uint64
 }
 
 func (c *scrubCursor) resetActive() {
@@ -52,6 +57,11 @@ func (c *scrubCursor) resetActive() {
 	c.fileSize = 0
 	c.validEndOff = 0
 	c.footerOff = 0
+	c.footerVersion = 0
+	c.metaIndexOff = 0
+	c.metaIndexLen = 0
+	c.wantMetaCRC = 0
+	c.runningMetaCRC = 0
 	c.wantFullCRC = 0
 	c.wantRecCount = 0
 	c.runningCRC = 0
@@ -137,6 +147,11 @@ func (s *Store) ScrubNextSegment(ctx context.Context, budgetBytes int64) (ScrubR
 		if seg.fileSize >= FooterSize {
 			s.scrub.footerOff = seg.fileSize - FooterSize
 		}
+		s.scrub.footerVersion = seg.footerVersion
+		s.scrub.metaIndexOff = seg.metaIndexOff
+		s.scrub.metaIndexLen = seg.metaIndexLen
+		s.scrub.wantMetaCRC = seg.metaIndexCRC32C
+		s.scrub.runningMetaCRC = 0
 		s.scrub.wantFullCRC = seg.fullFileCRC32C
 		s.scrub.wantRecCount = seg.recordCount
 		s.scrub.carryOff = HeaderSize
@@ -411,12 +426,35 @@ func verifyScrubChunk(cur *scrubCursor, chunkStart, chunkEnd uint64, chunkData [
 			recordsVerified += nRecs
 		}
 
-		// Verify zero padding in [validEndOff, footerOff).
+		// Verify zero padding in [validEndOff, dataPadEnd), where dataPadEnd is
+		// alignUp(validEndOff, PageSize) (equal to metaIndexOff in v2 with meta
+		// index, or footerOff in v1 / empty meta index).
+		dataPadEnd := alignUpU64(cur.validEndOff, PageSize)
 		padStart := max(dataStart, cur.validEndOff)
-		if dataEnd > padStart {
-			padSlice := chunkData[padStart-chunkStart : dataEnd-chunkStart]
+		padEnd := min(dataEnd, dataPadEnd)
+		if padEnd > padStart {
+			padSlice := chunkData[padStart-chunkStart : padEnd-chunkStart]
 			if !isAllZero(padSlice) {
 				return recordsVerified, padStart, fmt.Errorf("%w: non-zero sealed tail padding at offset %d", ErrCorruptSegment, padStart)
+			}
+		}
+
+		if cur.metaIndexLen > 0 {
+			metaEnd := cur.metaIndexOff + uint64(cur.metaIndexLen)
+			// Update Meta Index CRC over [metaIndexOff, metaEnd).
+			mStart := max(dataStart, cur.metaIndexOff)
+			mEnd := min(dataEnd, metaEnd)
+			if mEnd > mStart {
+				metaSlice := chunkData[mStart-chunkStart : mEnd-chunkStart]
+				cur.runningMetaCRC = crc32.Update(cur.runningMetaCRC, crc32cTable, metaSlice)
+			}
+			// Verify zero padding in [metaEnd, footerOff).
+			mpStart := max(dataStart, metaEnd)
+			if dataEnd > mpStart {
+				mpSlice := chunkData[mpStart-chunkStart : dataEnd-chunkStart]
+				if !isAllZero(mpSlice) {
+					return recordsVerified, mpStart, fmt.Errorf("%w: non-zero meta index tail padding at offset %d", ErrCorruptSegment, mpStart)
+				}
 			}
 		}
 	}
@@ -434,11 +472,20 @@ func verifyScrubChunk(cur *scrubCursor, chunkStart, chunkEnd uint64, chunkData [
 		if ftr.SegmentID != cur.activeSegID {
 			return recordsVerified, cur.footerOff, fmt.Errorf("%w: footer segment id mismatch (want=%d got=%d)", ErrCorruptSegment, cur.activeSegID, ftr.SegmentID)
 		}
+		if cur.footerVersion != 0 && ftr.Version != cur.footerVersion {
+			return recordsVerified, cur.footerOff, fmt.Errorf("%w: footer version mismatch (want=%d got=%d)", ErrCorruptSegment, cur.footerVersion, ftr.Version)
+		}
 		if ftr.ValidEndOff != cur.validEndOff {
 			return recordsVerified, cur.footerOff, fmt.Errorf("%w: footer validEndOff mismatch (want=%d got=%d)", ErrCorruptSegment, cur.validEndOff, ftr.ValidEndOff)
 		}
 		if ftr.RecordCount != cur.recordCount || ftr.RecordCount != cur.wantRecCount {
 			return recordsVerified, cur.footerOff, fmt.Errorf("%w: footer record count mismatch (footer=%d scanned=%d meta=%d)", ErrCorruptSegment, ftr.RecordCount, cur.recordCount, cur.wantRecCount)
+		}
+		if ftr.MetaIndexOff != cur.metaIndexOff || ftr.MetaIndexLen != cur.metaIndexLen || ftr.MetaIndexCRC32C != cur.wantMetaCRC {
+			return recordsVerified, cur.footerOff, fmt.Errorf("%w: footer meta index metadata mismatch", ErrCorruptSegment)
+		}
+		if cur.metaIndexLen > 0 && ftr.MetaIndexCRC32C != cur.runningMetaCRC {
+			return recordsVerified, cur.footerOff, fmt.Errorf("%w: meta index crc mismatch (footer=%#x computed=%#x)", ErrCorruptSegment, ftr.MetaIndexCRC32C, cur.runningMetaCRC)
 		}
 		if ftr.FullFileCRC32C != cur.runningCRC || ftr.FullFileCRC32C != cur.wantFullCRC {
 			return recordsVerified, cur.footerOff, fmt.Errorf("%w: full-file crc mismatch (footer=%#x computed=%#x meta=%#x)", ErrCorruptSegment, ftr.FullFileCRC32C, cur.runningCRC, cur.wantFullCRC)

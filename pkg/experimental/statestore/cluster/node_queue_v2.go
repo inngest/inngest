@@ -903,7 +903,7 @@ func (n *Node) runQueueGroupMaintTick(ctx context.Context, ms *mountedShard) {
 			)
 		}
 	}
-	gcProgress := gcSt.SealedByAge > 0 || gcSt.RecycledSegments > 0 || gcSt.RelocatedSegments > 0 || gcSt.SweptWindowedBulkRows > 0 || gcSt.PendingWindowedBulkSweep
+	gcProgress := gcSt.SealedByAge > 0 || gcSt.RecycledSegments > 0 || gcSt.RelocatedSegments > 0 || gcSt.DeferredRelocations > 0 || gcSt.SweptWindowedBulkRows > 0 || gcSt.PendingWindowedBulkSweep
 	uerr := qg.UnhealthyError()
 	spacePressure := isRecoverableSpacePressureErr(uerr)
 	if (uerr == nil && (hadErr || flushedSST || gcProgress || qg.HasMaintenanceWork())) || spacePressure {

@@ -4447,3 +4447,428 @@ func TestQueueGroupWindowedBulkCancelSweepsAcrossMaintTicksToZeroAndRecycle(t *t
 	require.False(t, qg.HasMaintenanceWork(), "HasMaintenanceWork must return to false once swept and recycled")
 	require.Zero(t, node.queueMaintDirty.Len(), "shard must drop cleanly from queueMaintDirty when idle")
 }
+
+// TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure verifies:
+//  1. A sealed sparse segment with < 5% live ratio waits for RelocateIdleAge (10s)
+//     under normal operation, keeping coldGCDirty, HasMaintenanceWork, and
+//     queueMaintDirty alive until it relocates, then drops cleanly to idle.
+//  2. A < 5%-live sealed segment that keeps draining before RelocateIdleAge elapses
+//     reaches LiveCount == 0 and recycles for free with 0 relocations.
+//  3. Under recoverable space pressure (ENOSPC/EDQUOT), QueueGroup.RunColdGC passes
+//     RelocateIdleAge == 0 and relocates a < 5%-live sealed segment immediately.
+func TestQueueGroupRunColdGCSparseSegmentRelocateIdleAgeAndSpacePressure(t *testing.T) {
+	type sparseEnv struct {
+		ctx  context.Context
+		clk  *sim.SimClock
+		node *Node
+		sid  uint32
+		qg   *QueueGroup
+		part *queueGroupPartition
+		ep   partition.OwnershipEpoch
+		ptr  stqueue.PointerKey
+	}
+
+	setupSparse := func(t *testing.T, seed uint64, liveKeep int) *sparseEnv {
+		t.Helper()
+		ctx := context.Background()
+		clk := sim.NewSimClock(time.Unix(1_767_700_000, 0))
+		mt := NewMemTransport(clk)
+		coord := NewMemCoordinatorWithConfig(MemCoordinatorConfig{
+			Clock:      clk,
+			LeaderID:   "coord-1",
+			LeaderAddr: "coord-1:9000",
+			LeaseTTL:   time.Hour,
+			MaxDrift:   50 * time.Millisecond,
+		})
+		_, err := coord.Propose(ctx, Command{
+			Type:           CmdInit,
+			Nodes:          []NodeRow{{ID: "n1", Addr: "n1:9000", AZ: "az-a", BootID: "b1", Voter: true}},
+			RF:             1,
+			NumQueueShards: 1,
+			LeaseTTLMS:     time.Hour.Milliseconds(),
+			MaxDriftMS:     (50 * time.Millisecond).Milliseconds(),
+		})
+		require.NoError(t, err)
+		tbl := coord.Table()
+		require.Len(t, tbl.QueueShardIDs, 1)
+		sid := tbl.QueueShardIDs[0]
+
+		node, err := NewNode(NodeConfig{
+			NodeID:      "n1",
+			Addr:        "n1:9000",
+			AZ:          "az-a",
+			BootID:      "b1",
+			Clock:       clk,
+			Coordinator: coord,
+			Transport:   mt.Client("n1:9000"),
+			WALFS:       sim.NewSimFS(sim.NewRand(seed)),
+			ShardFSFactory: func(shardID uint32, _ ShardKind) (sys.FileStore, sys.FileStore, sys.FileStore, error) {
+				s := seed + 10 + uint64(shardID)*17
+				return sim.NewSimFS(sim.NewRand(s + 1)), sim.NewSimFS(sim.NewRand(s + 2)), sim.NewSimFS(sim.NewRand(s + 3)), nil
+			},
+			ReportInterval:              24 * time.Hour,
+			KVCommitPersistInterval:     24 * time.Hour,
+			KVSweepInterval:             24 * time.Hour,
+			QueueLeaderInterval:         24 * time.Hour,
+			QueueMaintInterval:          24 * time.Hour,
+			RunMaintInterval:            -1,
+			KeyTTL:                      24 * time.Hour,
+			KVCacheBytes:                32 << 20,
+			KVMinBlockCacheBytes:        4 << 20,
+			KVMemTableBytes:             2 << 20,
+			QueueV2:                     true,
+			QueueUseMemCold:             true,
+			QueueUseMemColdIndex:        true,
+			QueueColdIndexMemTableBytes: 2 << 20,
+			QueueDirectColdLeadMS:       1_000,
+			QueueColdLogSegmentBytes:    1 << 20,
+			QueueColdLogSealIdleAge:     50 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		mt.Register("n1:9000", node.HandleRPC)
+		t.Cleanup(func() { _ = node.Close() })
+		require.NoError(t, node.Start(ctx))
+
+		require.Eventually(t, func() bool {
+			clk.Advance(5 * time.Millisecond)
+			rep := node.Replica(sid)
+			qg := node.QueueGroup(sid)
+			return rep != nil && rep.IsOpen() && qg != nil && !qg.IsFenced()
+		}, 10*time.Second, 5*time.Millisecond)
+
+		ms := node.mountedShardFast(sid)
+		require.NotNil(t, ms)
+		qg := ms.queueGroup
+		require.NotNil(t, qg)
+		parts := qg.sortedPartitionsSnapshot()
+		require.NotEmpty(t, parts)
+		part := parts[0]
+		ep, ok := part.activePrimaryEpoch()
+		require.True(t, ok)
+
+		ptr := makeTestPtr(149, 1)
+		baseNow := clk.NowMS()
+		payload := bytes.Repeat([]byte{'s'}, 512)
+		reqs := make([]stqueue.EnqueueReq, 100)
+		for i := range reqs {
+			reqs[i] = makeTestEnqueueReq(ptr, fmt.Sprintf("sparse-%03d", i), baseNow+10_000+int64(i), payload)
+		}
+		_, err = qg.EnqueueBatch(ctx, part.partID, ep, reqs)
+		require.NoError(t, err)
+		require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+		_, err = qg.Checkpoint(ctx)
+		require.NoError(t, err)
+		clk.Advance(100 * time.Millisecond)
+		sealed, err := qg.SealIdleOlderThan(50 * time.Millisecond)
+		require.NoError(t, err)
+		require.Equal(t, 1, sealed)
+
+		// Advance clock so all 100 items are due, then claim & ack 100-liveKeep items.
+		clk.Advance(20 * time.Second)
+		toAck := 100 - liveKeep
+		acked := 0
+		for acked < toAck {
+			batch := min(32, toAck-acked)
+			cb, cerr := qg.ClaimBatch(ctx, part.partID, ep, queuev2.ClaimBatchReq{
+				Pointer:    ptr,
+				MaxItems:   batch,
+				LeaseTTLMS: 30_000,
+				ClientID:   "sparse-worker",
+			})
+			require.NoError(t, cerr)
+			require.NotEmpty(t, cb.Items)
+			for _, it := range cb.Items {
+				require.NoError(t, qg.AckLease(ctx, part.partID, ep, queuev2.AckLeaseReq{
+					ItemKey:  it.ItemKey,
+					Token:    it.Token,
+					ClientID: "sparse-worker",
+				}))
+				acked++
+			}
+		}
+		require.NoError(t, qg.FlushPendingReplicatedContext(ctx))
+		_, err = qg.Checkpoint(ctx)
+		require.NoError(t, err)
+
+		segs := part.coldLog.ListSegments()
+		require.Len(t, segs, 1)
+		require.True(t, segs[0].Sealed)
+		m, ok := part.coldStore.SegmentManifest(segs[0].SegmentID)
+		require.True(t, ok)
+		require.Equal(t, uint32(liveKeep), m.LiveCount)
+		require.Equal(t, uint32(toAck), m.DeadCount)
+		ratio := float64(m.LiveBytes) / float64(segs[0].FileSize)
+		require.Less(t, ratio, 0.05, "test segment must have live ratio < 0.05")
+
+		return &sparseEnv{
+			ctx: ctx, clk: clk, node: node, sid: sid,
+			qg: qg, part: part, ep: ep, ptr: ptr,
+		}
+	}
+
+	t.Run("IdleBelow5PctWaitsForRelocateIdleAgeThenRelocatesAndReturnsToIdle", func(t *testing.T) {
+		env := setupSparse(t, 9201, 2)
+
+		env.node.queueMaintDirty.TakeDirty(nil)
+		env.node.queueMaintDirty.MarkDirty(env.sid)
+
+		// Tick 1 (T=0): <5%-live segment is deferred, NOT relocated, and stays scheduled.
+		env.node.runQueueMaintPass(env.ctx)
+		require.Zero(t, env.part.coldStore.DiskStats().RelocatedTotal, "must not relocate before RelocateIdleAge")
+		require.True(t, env.part.coldGCDirty.Load(), "coldGCDirty must remain true while relocation is deferred")
+		require.True(t, env.qg.HasMaintenanceWork(), "HasMaintenanceWork must remain true while waiting for RelocateIdleAge")
+		require.Equal(t, 1, env.node.queueMaintDirty.Len(), "shard must remain in queueMaintDirty while waiting for RelocateIdleAge")
+
+		// Tick 2 (T+5s): still deferred, NO manual MarkDirty needed.
+		env.clk.Advance(5 * time.Second)
+		env.node.runQueueMaintPass(env.ctx)
+		require.Zero(t, env.part.coldStore.DiskStats().RelocatedTotal, "must not relocate at 5s < 10s")
+		require.True(t, env.part.coldGCDirty.Load())
+		require.True(t, env.qg.HasMaintenanceWork())
+		require.Equal(t, 1, env.node.queueMaintDirty.Len())
+
+		// Tick 3 (T+10s): RelocateIdleAge elapsed -> relocates & recycles old sparse segment!
+		env.clk.Advance(5 * time.Second)
+		env.node.runQueueMaintPass(env.ctx)
+		ds := env.part.coldStore.DiskStats()
+		require.Equal(t, uint64(1), ds.RelocatedTotal, "must relocate once 10s RelocateIdleAge elapses")
+		require.Equal(t, uint64(1), ds.RecycledTotal, "must recycle old sparse segment after relocation")
+
+		// Advance past sealIdleAge so the compacted destination segment seals, then
+		// drive maintenance ticks with zero manual MarkDirty until idle.
+		env.clk.Advance(100 * time.Millisecond)
+		for range 6 {
+			if env.node.queueMaintDirty.Len() == 0 {
+				break
+			}
+			env.node.runQueueMaintPass(env.ctx)
+		}
+		require.False(t, env.part.coldGCDirty.Load(), "coldGCDirty must clear once compacted segment settles")
+		require.False(t, env.qg.HasMaintenanceWork(), "HasMaintenanceWork must return false once idle")
+		require.Zero(t, env.node.queueMaintDirty.Len(), "shard must drop cleanly from queueMaintDirty once idle")
+	})
+
+	t.Run("DrainingBelow5PctRecyclesForFreeWithoutRelocation", func(t *testing.T) {
+		env := setupSparse(t, 9211, 3)
+
+		env.node.queueMaintDirty.TakeDirty(nil)
+		env.node.queueMaintDirty.MarkDirty(env.sid)
+
+		// Tick 1 (T=0): 3 live (<5%) -> deferred.
+		env.node.runQueueMaintPass(env.ctx)
+		require.Zero(t, env.part.coldStore.DiskStats().RelocatedTotal)
+		require.True(t, env.qg.HasMaintenanceWork())
+		require.Equal(t, 1, env.node.queueMaintDirty.Len())
+
+		ackOne := func() {
+			t.Helper()
+			cb, err := env.qg.ClaimBatch(env.ctx, env.part.partID, env.ep, queuev2.ClaimBatchReq{
+				Pointer:    env.ptr,
+				MaxItems:   1,
+				LeaseTTLMS: 30_000,
+				ClientID:   "sparse-drain",
+			})
+			require.NoError(t, err)
+			require.Len(t, cb.Items, 1)
+			require.NoError(t, env.qg.AckLease(env.ctx, env.part.partID, env.ep, queuev2.AckLeaseReq{
+				ItemKey:  cb.Items[0].ItemKey,
+				Token:    cb.Items[0].Token,
+				ClientID: "sparse-drain",
+			}))
+			require.NoError(t, env.qg.FlushPendingReplicatedContext(env.ctx))
+			_, err = env.qg.Checkpoint(env.ctx)
+			require.NoError(t, err)
+		}
+
+		// Drain 1 item every 5s (< 10s RelocateIdleAge): must never relocate.
+		for range 2 {
+			env.clk.Advance(5 * time.Second)
+			ackOne()
+			env.node.runQueueMaintPass(env.ctx)
+			require.Zero(t, env.part.coldStore.DiskStats().RelocatedTotal, "actively draining <5%%-live segment must not relocate")
+			require.True(t, env.qg.HasMaintenanceWork())
+			require.Equal(t, 1, env.node.queueMaintDirty.Len())
+		}
+
+		// Drain the final item: segment reaches LiveCount == 0 and recycles for free!
+		env.clk.Advance(5 * time.Second)
+		ackOne()
+		env.node.runQueueMaintPass(env.ctx)
+		ds := env.part.coldStore.DiskStats()
+		require.Zero(t, ds.RelocatedTotal, "drained <5%%-live segment must incur 0 relocations")
+		require.Equal(t, uint64(1), ds.RecycledTotal, "drained segment must recycle for free")
+		require.Zero(t, ds.TotalSegmentBytes)
+
+		// Next tick settles to idle.
+		for range 4 {
+			if env.node.queueMaintDirty.Len() == 0 {
+				break
+			}
+			env.node.runQueueMaintPass(env.ctx)
+		}
+		require.False(t, env.qg.HasMaintenanceWork())
+		require.Zero(t, env.node.queueMaintDirty.Len())
+	})
+
+	t.Run("RecoverableSpacePressureRelocatesBelow5PctImmediately", func(t *testing.T) {
+		env := setupSparse(t, 9221, 2)
+
+		// Inject recoverable ENOSPC error on the runtime.
+		env.qg.Runtime().RecordReadError(fmt.Errorf("coldlog write: %w", syscall.ENOSPC))
+		require.ErrorIs(t, env.qg.UnhealthyError(), syscall.ENOSPC)
+
+		// With zero clock advance, RunColdGC must use RelocateIdleAge == 0 and
+		// relocate + recycle the <5%-live segment immediately.
+		st, err := env.qg.RunColdGC(env.ctx, 50*time.Millisecond)
+		require.NoError(t, err)
+		require.Equal(t, 1, st.RelocatedSegments, "space pressure GC must relocate <5%%-live segment immediately")
+		require.Zero(t, st.DeferredRelocations, "space pressure GC must not defer relocations")
+		require.Equal(t, 1, st.RecycledSegments, "space pressure GC must recycle old sparse segment immediately")
+	})
+}
+
+func TestQueueGroupDeferredPreEncodePatchFirstSeqAndTiming(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	clk := sim.NewSimClock(time.Unix(1_767_540_000, 0))
+	backing := newTestQGroupBacking(9291)
+	node := openTestQGroupNode(t, 929, "preenc-n1", clk, backing, testQGroupOpts{
+		usePebble:        false,
+		deferEngineApply: true,
+	})
+	defer node.close()
+
+	const partID partition.PartitionID = 629
+	const ep1 partition.OwnershipEpoch = 1
+	require.NoError(t, node.group.InitPartition(ctx, partID, ep1))
+	node.group.MarkCPActivated(partID, ep1)
+	node.group.ResetStageTiming()
+
+	ptr := makeTestPtr(229, 1)
+	const workers = 6
+	const perWorker = 8
+
+	// Drive concurrent single Enqueue, EnqueueBatch, and duplicate-item
+	// collisions through stageDeferredQueueOps to verify off-lock pre-encode +
+	// in-place PatchEnvelopeFirstSeq produces valid contiguous envelopes.
+	var (
+		wg        sync.WaitGroup
+		seqMu     sync.Mutex
+		seqs      = make(map[partition.PartitionSeq]struct{}, workers*perWorker)
+		dupKey    = "preenc-shared-dup"
+		dupOKs    atomic.Int32
+		dupErrs   atomic.Int32
+		errCh     = make(chan error, workers*(perWorker+2))
+	)
+	for w := range workers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			// Concurrent duplicate race hitting lookupAnyStagedItemKey / needWait.
+			_, derr := node.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, dupKey, clk.NowMS(), []byte("dup-payload")))
+			if derr == nil {
+				dupOKs.Add(1)
+			} else if errors.Is(derr, stqueue.ErrDuplicateItem) {
+				dupErrs.Add(1)
+			} else {
+				errCh <- fmt.Errorf("worker %d dup enqueue: %w", worker, derr)
+				return
+			}
+
+			for i := range perWorker {
+				id := fmt.Sprintf("w%d-item-%d", worker, i)
+				payload := bytes.Repeat([]byte{byte('a' + (worker+i)%26)}, 1024)
+				if i%4 == 0 {
+					reqs := []stqueue.EnqueueReq{
+						makeTestEnqueueReq(ptr, id+"-b0", clk.NowMS(), payload),
+						makeTestEnqueueReq(ptr, id+"-b1", clk.NowMS(), payload),
+					}
+					resps, err := node.group.EnqueueBatch(ctx, partID, ep1, reqs)
+					if err != nil {
+						errCh <- fmt.Errorf("worker %d batch %d: %w", worker, i, err)
+						return
+					}
+					if len(resps) != 2 || resps[0].Seq != resps[1].Seq || !resps[0].Seq.Valid() {
+						errCh <- fmt.Errorf("worker %d batch %d invalid seqs: %+v", worker, i, resps)
+						return
+					}
+					seqMu.Lock()
+					if _, exists := seqs[resps[0].Seq]; exists {
+						seqMu.Unlock()
+						errCh <- fmt.Errorf("duplicate partition seq %d", resps[0].Seq)
+						return
+					}
+					seqs[resps[0].Seq] = struct{}{}
+					seqMu.Unlock()
+					continue
+				}
+				resp, err := node.group.Enqueue(ctx, partID, ep1, makeTestEnqueueReq(ptr, id, clk.NowMS(), payload))
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d enqueue %d: %w", worker, i, err)
+					return
+				}
+				if !resp.Seq.Valid() {
+					errCh <- fmt.Errorf("worker %d enqueue %d invalid seq %d", worker, i, resp.Seq)
+					return
+				}
+				seqMu.Lock()
+				if _, exists := seqs[resp.Seq]; exists {
+					seqMu.Unlock()
+					errCh <- fmt.Errorf("duplicate partition seq %d", resp.Seq)
+					return
+				}
+				seqs[resp.Seq] = struct{}{}
+				seqMu.Unlock()
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+	require.Equal(t, int32(1), dupOKs.Load(), "exactly one concurrent duplicate enqueue must succeed")
+	require.Equal(t, int32(workers-1), dupErrs.Load(), "remaining concurrent duplicates must fail with ErrDuplicateItem")
+	require.Len(t, seqs, workers*perWorker)
+
+	// Flush all deferred ops and drain every enqueued item via primary Claim + Ack.
+	require.NoError(t, node.group.FlushPendingUpToContext(ctx, node.group.rt.CommittedLSN()))
+
+	wantItems := 1 + workers*(perWorker+perWorker/4) // 1 shared dup + singles + 2-item batches
+	drained := 0
+	for drained < wantItems {
+		cl, err := node.group.ClaimBatch(ctx, partID, ep1, queuev2.ClaimBatchReq{
+			Pointer:    ptr,
+			MaxItems:   32,
+			LeaseTTLMS: 30_000,
+			ClientID:   "preenc-drain",
+		})
+		require.NoError(t, err)
+		require.NotEmpty(t, cl.Items)
+		for _, it := range cl.Items {
+			require.NoError(t, node.group.AckLease(ctx, partID, ep1, queuev2.AckLeaseReq{
+				ItemKey:  it.ItemKey,
+				Token:    it.Token,
+				ClientID: "preenc-drain",
+			}))
+			drained++
+		}
+	}
+	require.Equal(t, wantItems, drained)
+	require.NoError(t, node.group.FlushPendingUpToContext(ctx, node.group.rt.CommittedLSN()))
+
+	// Verify stage timing diagnostics remain populated and no staged-trunc tokens leaked.
+	timing := node.group.StageTimingSnapshot()
+	require.GreaterOrEqual(t, timing.StageOpsCount, uint64(workers*(perWorker+1)))
+	require.Positive(t, timing.StageMuHoldNS)
+	require.Positive(t, timing.PrevalidateNS)
+	require.Positive(t, timing.StageWALNS)
+
+	part := node.group.partition(partID)
+	require.NotNil(t, part)
+	part.stagedKeysMu.Lock()
+	require.Empty(t, part.activeStagedTruncGens)
+	require.Empty(t, part.stagedTruncHistory)
+	part.stagedKeysMu.Unlock()
+}

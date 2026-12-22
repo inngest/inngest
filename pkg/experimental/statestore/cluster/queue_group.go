@@ -393,6 +393,44 @@ func (p *queueGroupPartition) lookupStagedItemKey(itemKey stqueue.ItemKey) (stag
 	return ent, ok
 }
 
+func (p *queueGroupPartition) lookupAnyStagedItemKey(itemKeys []stqueue.ItemKey) (stagedItemKeyEntry, bool) {
+	if len(itemKeys) == 0 {
+		return stagedItemKeyEntry{}, false
+	}
+	p.stagedKeysMu.Lock()
+	if len(p.stagedItemKeys) == 0 {
+		p.stagedKeysMu.Unlock()
+		return stagedItemKeyEntry{}, false
+	}
+	for _, ik := range itemKeys {
+		if ent, ok := p.stagedItemKeys[ik]; ok {
+			p.stagedKeysMu.Unlock()
+			return ent, true
+		}
+	}
+	p.stagedKeysMu.Unlock()
+	return stagedItemKeyEntry{}, false
+}
+
+func (p *queueGroupPartition) findMatchingStagedItemKey(itemKeys []stqueue.ItemKey, lsn, resetGen uint64) (stqueue.ItemKey, [16]byte, bool) {
+	if len(itemKeys) == 0 {
+		return stqueue.ItemKey{}, [16]byte{}, false
+	}
+	p.stagedKeysMu.Lock()
+	if len(p.stagedItemKeys) == 0 {
+		p.stagedKeysMu.Unlock()
+		return stqueue.ItemKey{}, [16]byte{}, false
+	}
+	for _, ik := range itemKeys {
+		if ent, ok := p.stagedItemKeys[ik]; ok && ent.lsn == lsn && ent.resetGen == resetGen {
+			p.stagedKeysMu.Unlock()
+			return ik, ent.groupID, true
+		}
+	}
+	p.stagedKeysMu.Unlock()
+	return stqueue.ItemKey{}, [16]byte{}, false
+}
+
 func (p *queueGroupPartition) recordStagedItemKeyLocked(itemKey stqueue.ItemKey, groupID [16]byte, lsn, resetGen uint64, mustWaitApply bool) {
 	if p.stagedItemKeys == nil {
 		p.stagedItemKeys = make(map[stqueue.ItemKey]stagedItemKeyEntry)
@@ -565,16 +603,27 @@ func (p *queueGroupPartition) recordStagedEnqueueOps(ops []queuev2.WALOp, lsn, r
 	}
 }
 
-func (p *queueGroupPartition) recordStagedPrimaryEnvelope(env partition.MutationEnvelope, lsn, resetGen, truncGen uint64) {
-	var items []queuev2.WALOp
+type stagedPrimaryEnqueueItem struct {
+	itemKey    stqueue.ItemKey
+	groupID    [16]byte
+	pointer    stqueue.PointerKey
+	sequential bool
+}
+
+func extractStagedPrimaryItems(env partition.MutationEnvelope) []stagedPrimaryEnqueueItem {
+	var items []stagedPrimaryEnqueueItem
 	queuev2.ForEachStagedEnqueue(env, func(op *queuev2.WALOp) {
-		items = append(items, queuev2.WALOp{
-			ItemKey:    op.ItemKey,
-			GroupID:    op.GroupID,
-			Pointer:    op.Pointer,
-			Sequential: op.Sequential,
+		items = append(items, stagedPrimaryEnqueueItem{
+			itemKey:    op.ItemKey,
+			groupID:    op.GroupID,
+			pointer:    op.Pointer,
+			sequential: op.Sequential,
 		})
 	})
+	return items
+}
+
+func (p *queueGroupPartition) recordStagedPrimaryItems(items []stagedPrimaryEnqueueItem, lsn, resetGen, truncGen uint64) {
 	if len(items) == 0 {
 		p.endStagedRecord(truncGen)
 		return
@@ -589,9 +638,9 @@ func (p *queueGroupPartition) recordStagedPrimaryEnvelope(env partition.Mutation
 	}
 	for i := range items {
 		op := &items[i]
-		p.recordStagedItemKeyLocked(op.ItemKey, op.GroupID, lsn, resetGen, true)
-		if op.Sequential {
-			p.recordStagedPointerLSNLocked(op.Pointer, lsn, true)
+		p.recordStagedItemKeyLocked(op.itemKey, op.groupID, lsn, resetGen, true)
+		if op.sequential {
+			p.recordStagedPointerLSNLocked(op.pointer, lsn, true)
 		}
 	}
 }
@@ -2192,6 +2241,12 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 			recordErr(cerr)
 		}
 	}
+	relocateIdleAge := 10 * time.Second
+	if isRecoverableSpacePressureErr(g.UnhealthyError()) {
+		// Under ENOSPC/EDQUOT pressure, compact sparse segments immediately
+		// without waiting for the normal 10s drain cooldown.
+		relocateIdleAge = 0
+	}
 	err := g.rt.WithEngine(func(shard.Engine) error {
 		var needFinalize []*queueGroupPartition
 		for _, p := range g.sortedPartitionsSnapshot() {
@@ -2226,16 +2281,17 @@ func (g *QueueGroup) RunColdGC(ctx context.Context, sealIdleAge time.Duration) (
 				p.coldGCDirty.Store(false)
 				st, gerr = p.coldStore.RunMaintenanceGC(ctx, coldstore.MaintenanceGCConfig{
 					SealIdleAge:     sealIdleAge,
-					RelocateIdleAge: 10 * time.Second,
+					RelocateIdleAge: relocateIdleAge,
 					DeferFlush:      true,
 				})
-				if gerr != nil || st.SealedByAge > 0 || st.RecycledSegments > 0 || st.RelocatedSegments > 0 || st.SweptWindowedBulkRows > 0 || st.PendingWindowedBulkSweep || st.NeedsFlush {
+				if gerr != nil || st.SealedByAge > 0 || st.RecycledSegments > 0 || st.RelocatedSegments > 0 || st.DeferredRelocations > 0 || st.SweptWindowedBulkRows > 0 || st.PendingWindowedBulkSweep || st.NeedsFlush {
 					p.coldGCDirty.Store(true)
 				}
 			}()
 			total.SealedByAge += st.SealedByAge
 			total.RecycledSegments += st.RecycledSegments
 			total.RelocatedSegments += st.RelocatedSegments
+			total.DeferredRelocations += st.DeferredRelocations
 			total.RelocatedLiveBytes += st.RelocatedLiveBytes
 			total.FreedBytes += st.FreedBytes
 			total.SweptWindowedBulkRows += st.SweptWindowedBulkRows
@@ -4647,6 +4703,7 @@ func (g *QueueGroup) stagePrimaryQueueEnvelope(
 		return preAbort(err)
 	}
 	bypassAdmission := g.bypassDiskFull(env)
+	stagedItems := extractStagedPrimaryItems(env)
 
 	var (
 		st                 shard.Staged
@@ -4665,15 +4722,21 @@ func (g *QueueGroup) stagePrimaryQueueEnvelope(
 		}
 		orderWaitStart := time.Now()
 		g.stageOrderMu.Lock()
-		g.stageOrderMuWaitNS.Add(uint64(time.Since(orderWaitStart)))
-
+		stageOrderHeld := true
+		defer func() {
+			if stageOrderHeld {
+				g.stageOrderMu.Unlock()
+			}
+		}()
 		walStageStart := time.Now()
 		var stageErr error
 		st, stageErr = g.stageWithApplyHook(raw, bypassAdmission, func(id shard.RecordID, _ uint64) error {
 			envCopy = env
 			envCopy.GroupLSN = partition.GroupLSN(id.LSN)
-			truncGen = part.beginStagedRecord()
-			stagedRecordActive = true
+			if len(stagedItems) > 0 {
+				truncGen = part.beginStagedRecord()
+				stagedRecordActive = true
+			}
 			part.mu.Lock()
 			if lastSeq > part.lastStagedPartSeq {
 				part.lastStagedPartSeq = lastSeq
@@ -4694,14 +4757,19 @@ func (g *QueueGroup) stagePrimaryQueueEnvelope(
 			})
 			return nil
 		})
-		g.stageWALNS.Add(uint64(time.Since(walStageStart)))
+		stageOrderHeld = false
 		g.stageOrderMu.Unlock()
+		walStageEnd := time.Now()
+		g.stageOrderMuWaitNS.Add(uint64(walStageStart.Sub(orderWaitStart)))
+		g.stageWALNS.Add(uint64(walStageEnd.Sub(walStageStart)))
 		if stageErr != nil {
 			return stageErr
 		}
 
-		stagedRecordActive = false
-		part.recordStagedPrimaryEnvelope(envCopy, st.ID.LSN, st.ResetGen, truncGen)
+		if stagedRecordActive {
+			stagedRecordActive = false
+			part.recordStagedPrimaryItems(stagedItems, st.ID.LSN, st.ResetGen, truncGen)
+		}
 		return nil
 	})
 	if err != nil {
@@ -4911,41 +4979,69 @@ func (g *QueueGroup) stageDeferredQueueOps(
 	prevalidateReqs []stqueue.EnqueueReq,
 	itemKeys []stqueue.ItemKey,
 ) (partition.PartitionSeq, queuev2.EnqueueResp, error) {
-	// only the envelope header depends on the next partition sequence.
-	// encode the item bodies before taking the partition staging lock.
+	// Only the 8-byte FirstSeq field in the envelope header depends on the next
+	// partition sequence. Pre-encode both the batch payload and the full
+	// envelope with a placeholder FirstSeq before taking part.stageMu so
+	// allocation and payload copying happen off-lock; under part.stageMu we
+	// patch raw[17:25] in place before handing raw to WAL/replication.
+	if part.qv2 == nil {
+		return 0, queuev2.EnqueueResp{}, engine.ErrEngineClosed
+	}
 	payload, err := queuev2.EncodeBatchOps(ops)
 	if err != nil {
 		return 0, queuev2.EnqueueResp{}, err
 	}
-	if part.qv2 == nil {
-		return 0, queuev2.EnqueueResp{}, engine.ErrEngineClosed
+	env := partition.MutationEnvelope{
+		PartitionID:    part.partID,
+		OwnershipEpoch: epoch,
+		FirstSeq:       1, // placeholder; patched under part.stageMu before staging
+		BatchCount:     uint32(len(ops)),
+		Payload:        payload,
+	}
+	raw, err := partition.EncodeEnvelope(env)
+	if err != nil {
+		return 0, queuev2.EnqueueResp{}, err
 	}
 
 	g.stageOpsCount.Add(1)
 	stageWaitStart := time.Now()
 	part.stageMu.Lock()
 	stageHoldStart := time.Now()
-	g.stageMuWaitNS.Add(uint64(stageHoldStart.Sub(stageWaitStart)))
-	stageHeld := true
+	var (
+		stageWaitNS = uint64(stageHoldStart.Sub(stageWaitStart))
+		prevalNS    uint64
+		orderWaitNS uint64
+		walStageNS  uint64
+		stageHeld   = true
+	)
 	releaseStage := func() {
 		if stageHeld {
 			stageHeld = false
-			g.stageMuHoldNS.Add(uint64(time.Since(stageHoldStart)))
 			part.stageMu.Unlock()
+			holdDur := uint64(time.Since(stageHoldStart))
+			if stageWaitNS > 0 {
+				g.stageMuWaitNS.Add(stageWaitNS)
+				stageWaitNS = 0
+			}
+			g.stageMuHoldNS.Add(holdDur)
+			if prevalNS > 0 {
+				g.prevalidateNS.Add(prevalNS)
+				prevalNS = 0
+			}
+			if orderWaitNS > 0 {
+				g.stageOrderMuWaitNS.Add(orderWaitNS)
+				orderWaitNS = 0
+			}
+			if walStageNS > 0 {
+				g.stageWALNS.Add(walStageNS)
+				walStageNS = 0
+			}
 		}
 	}
 	defer releaseStage()
 
 	for {
-		var waitEnt stagedItemKeyEntry
-		needWait := false
-		for _, ik := range itemKeys {
-			if ent, ok := part.lookupStagedItemKey(ik); ok {
-				waitEnt = ent
-				needWait = true
-				break
-			}
-		}
+		waitEnt, needWait := part.lookupAnyStagedItemKey(itemKeys)
 		if needWait {
 			// Wait for the conflicting staged record to quorum-commit before
 			// reporting ErrDuplicateItem so an uncommitted/truncated record never
@@ -4962,7 +5058,7 @@ func (g *QueueGroup) stageDeferredQueueOps(
 			stageWaitStart = time.Now()
 			part.stageMu.Lock()
 			stageHoldStart = time.Now()
-			g.stageMuWaitNS.Add(uint64(stageHoldStart.Sub(stageWaitStart)))
+			stageWaitNS = uint64(stageHoldStart.Sub(stageWaitStart))
 			stageHeld = true
 			if waitEnt.mustWaitApply {
 				// Applied state is now authoritative for waitEnt.lsn (which may
@@ -4972,45 +5068,32 @@ func (g *QueueGroup) stageDeferredQueueOps(
 				continue
 			}
 			// Re-check: if still staged (now committed!) or now applied, reject.
-			stillDup := false
-			var dupKey stqueue.ItemKey
-			var dupGroupID [16]byte
-			for _, ik := range itemKeys {
-				if ent, ok := part.lookupStagedItemKey(ik); ok && ent.lsn == waitEnt.lsn && ent.resetGen == waitEnt.resetGen {
-					stillDup = true
-					dupKey = ik
-					dupGroupID = ent.groupID
-					break
-				}
-			}
-			if stillDup {
+			if dupKey, dupGroupID, stillDup := part.findMatchingStagedItemKey(itemKeys, waitEnt.lsn, waitEnt.resetGen); stillDup {
 				return 0, queuev2.EnqueueResp{ItemKey: dupKey, ExistingGroupID: dupGroupID}, stqueue.ErrDuplicateItem
 			}
 			continue
 		}
 		break
 	}
-	prevalStart := time.Now()
-	for _, req := range prevalidateReqs {
-		if rejectResp, err := part.qv2.PrevalidateEnqueue(ctx, req); err != nil {
-			g.prevalidateNS.Add(uint64(time.Since(prevalStart)))
-			return 0, rejectResp, err
+	if len(prevalidateReqs) > 0 {
+		prevalStart := stageHoldStart
+		for _, req := range prevalidateReqs {
+			if rejectResp, err := part.qv2.PrevalidateEnqueue(ctx, req); err != nil {
+				prevalNS += uint64(time.Since(prevalStart))
+				return 0, rejectResp, err
+			}
 		}
+		prevalNS += uint64(time.Since(prevalStart))
 	}
-	g.prevalidateNS.Add(uint64(time.Since(prevalStart)))
 
 	part.mu.RLock()
 	firstSeq := part.lastStagedPartSeq + 1
 	part.mu.RUnlock()
 
-	env := partition.MutationEnvelope{
-		PartitionID: part.partID, OwnershipEpoch: epoch, FirstSeq: firstSeq,
-		BatchCount: uint32(len(ops)), Payload: payload,
-	}
-	raw, err := partition.EncodeEnvelope(env)
-	if err != nil {
+	if err := partition.PatchEnvelopeFirstSeq(raw, firstSeq); err != nil {
 		return 0, queuev2.EnqueueResp{}, err
 	}
+	env.FirstSeq = firstSeq
 	if err := g.checkOverlayBudget(int64(len(raw))); err != nil {
 		return 0, queuev2.EnqueueResp{}, err
 	}
@@ -5035,8 +5118,12 @@ func (g *QueueGroup) stageDeferredQueueOps(
 		}
 		orderWaitStart := time.Now()
 		g.stageOrderMu.Lock()
-		g.stageOrderMuWaitNS.Add(uint64(time.Since(orderWaitStart)))
-
+		stageOrderHeld := true
+		defer func() {
+			if stageOrderHeld {
+				g.stageOrderMu.Unlock()
+			}
+		}()
 		walStageStart := time.Now()
 		var stageErr error
 		st, stageErr = g.stageWithApplyHook(raw, false, func(id shard.RecordID, _ uint64) error {
@@ -5061,8 +5148,11 @@ func (g *QueueGroup) stageDeferredQueueOps(
 			})
 			return nil
 		})
-		g.stageWALNS.Add(uint64(time.Since(walStageStart)))
+		stageOrderHeld = false
 		g.stageOrderMu.Unlock()
+		walStageEnd := time.Now()
+		orderWaitNS += uint64(walStageStart.Sub(orderWaitStart))
+		walStageNS += uint64(walStageEnd.Sub(walStageStart))
 		if stageErr != nil {
 			return stageErr
 		}

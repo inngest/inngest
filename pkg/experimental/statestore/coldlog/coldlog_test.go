@@ -336,8 +336,9 @@ func TestTornTailTruncation(t *testing.T) {
 			t.Fatalf("rec2 failed: err=%v", err)
 		}
 		recInfo, ok := st2.SegmentInfo(info.SegmentID)
-		if !ok || recInfo.RecordCount != 2 || recInfo.Sealed || recInfo.FileSize != uint64(footerOff) {
-			t.Fatalf("unexpected recovered mid-footer info: %+v", recInfo)
+		wantRecoveredSize := alignUpU64(info.ValidEndOff, PageSize)
+		if !ok || recInfo.RecordCount != 2 || recInfo.Sealed || recInfo.FileSize != wantRecoveredSize {
+			t.Fatalf("unexpected recovered mid-footer info: %+v (want FileSize=%d)", recInfo, wantRecoveredSize)
 		}
 	})
 }
@@ -2019,7 +2020,7 @@ func TestENOSPCRecoverableWithoutHaltAndRecycleResume(t *testing.T) {
 
 		// Write and seal 2 full segments (each 32 KiB -> 64 KiB total).
 		var seg1Refs, seg2Refs []PayloadRef
-		for i := 0; i < 6; i++ {
+		for i := 0; i < 5; i++ {
 			r, err := st.Append(1, uint64(i+1), 0, []byte("m"), bytes.Repeat([]byte{byte('a' + i)}, 3500))
 			if err != nil {
 				t.Fatalf("Append seg1 %d: %v", i, err)
@@ -2030,7 +2031,7 @@ func TestENOSPCRecoverableWithoutHaltAndRecycleResume(t *testing.T) {
 		if err != nil || !sealed1 {
 			t.Fatalf("Seal seg1: sealed=%v err=%v", sealed1, err)
 		}
-		for i := 0; i < 6; i++ {
+		for i := 0; i < 5; i++ {
 			r, err := st.Append(1, uint64(10+i), 0, []byte("m"), bytes.Repeat([]byte{byte('A' + i)}, 3500))
 			if err != nil {
 				t.Fatalf("Append seg2 %d: %v", i, err)

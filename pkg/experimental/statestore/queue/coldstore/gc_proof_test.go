@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -285,7 +286,16 @@ func TestGCKeepsUnreadableSegment(t *testing.T) {
 	h.flush()
 	h.seal()
 	h.del(1)
-	h.fs.InjectBitRot("seg-000001.dat", coldlog.HeaderSize+100, 0x04)
+	info, ok := h.clog.SegmentInfo(1)
+	if !ok {
+		t.Fatal("missing segment 1")
+	}
+	rotOff := int64(coldlog.HeaderSize + 100)
+	if info.MetaIndexLen > 0 {
+		// v2 dead-segment verification reads only the Meta Index Block.
+		rotOff = int64(info.MetaIndexOff) + 4
+	}
+	h.fs.InjectBitRot("seg-000001.dat", rotOff, 0x04)
 	_, err := h.store.RunMaintenanceGC(context.Background(), MaintenanceGCConfig{})
 	if !errors.Is(err, coldlog.ErrColdHalted) {
 		t.Fatalf("gc error %v, want %v", err, coldlog.ErrColdHalted)
@@ -336,7 +346,7 @@ func TestGCProofBudgetLeavesSegmentsForNextTick(t *testing.T) {
 		h.del(id)
 	}
 	info, _ := h.clog.SegmentInfo(1)
-	dead, err := h.store.proveDeadSegments(context.Background(), []uint64{3, 2, 1}, info.FileSize+1)
+	dead, err := h.store.proveDeadSegments(context.Background(), []uint64{3, 2, 1}, proveSegmentReadBytes(info)+1)
 	h.must(err)
 	if fmt.Sprint(dead) != "[1 2]" {
 		t.Fatalf("first tick proved %v, want [1 2]", dead)
@@ -545,7 +555,7 @@ func TestGCReadsReferencedSegmentOnce(t *testing.T) {
 	h.del(2)
 	h.del(3)
 	info, _ := h.clog.SegmentInfo(1)
-	dead, err := h.store.proveDeadSegments(context.Background(), []uint64{1, 2, 3}, info.FileSize)
+	dead, err := h.store.proveDeadSegments(context.Background(), []uint64{1, 2, 3}, proveSegmentReadBytes(info))
 	h.must(err)
 	if len(dead) != 0 {
 		t.Fatalf("first tick proved %v, want none", dead)
@@ -1269,4 +1279,522 @@ func TestGCDeferFlushPinsPostProofApplySeqOnConcurrentDelete(t *testing.T) {
 		}
 		h.requireDrained()
 	})
+}
+
+type countingProofIndexBackend struct {
+	IndexBackend
+	getCalls  atomic.Int64
+	iterCalls atomic.Int64
+}
+
+func (b *countingProofIndexBackend) Get(logicalKey []byte) ([]byte, bool, error) {
+	b.getCalls.Add(1)
+	return b.IndexBackend.Get(logicalKey)
+}
+
+func (b *countingProofIndexBackend) NewIter(lowerLogical, upperLogical []byte) (IndexIter, error) {
+	b.iterCalls.Add(1)
+	return b.IndexBackend.NewIter(lowerLogical, upperLogical)
+}
+
+func (b *countingProofIndexBackend) reset() {
+	b.getCalls.Store(0)
+	b.iterCalls.Store(0)
+}
+
+// TestGCProveDeadSegmentsReadsOnlyMetaIndexBlock verifies that dead-segment
+// verification on sealed v2 segments reads ONLY the compact Meta Index Block
+// (not the full payload body) and budgets proveDeadSegments by the actual
+// page-aligned Meta Index Block bytes read.
+func TestGCProveDeadSegmentsReadsOnlyMetaIndexBlock(t *testing.T) {
+	ctx := context.Background()
+	th := newTestHarness(t, true, 1<<20, coldlog.ReadBufferPoolConfig{MaxNodeBytes: 8 << 20}, func(c *Config) {
+		c.DeferAutoSSTFlush = true
+		c.HeavyPointerThresholdBytes = 16 << 20
+	})
+	defer th.close()
+
+	// Create 4 large dead v2 segments: 64 * 4 KiB payloads per segment (> 256 KiB FileSize),
+	// while each segment's Meta Index Block fits in a single 4 KiB page (64*(28+32) = 3840 B).
+	const (
+		numSegs      = 4
+		itemsPerSeg  = 64
+		payloadBytes = coldlog.PageSize
+		totalItems   = numSegs * itemsPerSeg
+	)
+	var nextID uint64 = 1
+	var segIDs []uint64
+	for s := 0; s < numSegs; s++ {
+		for i := 0; i < itemsPerSeg; i++ {
+			id := nextID
+			nextID++
+			if _, err := th.store.PutDirectCold(ctx, SpillEntry{
+				QueueID:    1,
+				AtMS:       5000,
+				ItemKey:    makeTestItemKey(id),
+				EnqueueSeq: id,
+				WALSeq:     id,
+				Payload:    makePayload(id, payloadBytes),
+			}); err != nil {
+				t.Fatalf("PutDirectCold(%d): %v", id, err)
+			}
+		}
+		if _, err := th.store.FlushPendingSST(ctx); err != nil {
+			t.Fatalf("FlushPendingSST(seg %d): %v", s, err)
+		}
+		if err := th.store.FlushAndSeal(ctx); err != nil {
+			t.Fatalf("FlushAndSeal(seg %d): %v", s, err)
+		}
+	}
+	for id := uint64(1); id <= totalItems; id++ {
+		if err := th.store.DeleteItem(ctx, 1, 5000, makeTestItemKey(id), id); err != nil {
+			t.Fatalf("DeleteItem(%d): %v", id, err)
+		}
+	}
+
+	segs := th.clog.ListSegments()
+	if len(segs) != numSegs {
+		t.Fatalf("got %d sealed segments, want %d", len(segs), numSegs)
+	}
+	var totalFileBytes, totalMetaReadBytes uint64
+	for _, info := range segs {
+		if !info.Sealed || info.MetaIndexLen == 0 {
+			t.Fatalf("expected sealed v2 segment with MetaIndexLen > 0, got %+v", info)
+		}
+		if info.FileSize < itemsPerSeg*coldlog.PageSize {
+			t.Fatalf("seg %d FileSize=%d, want >= %d", info.SegmentID, info.FileSize, itemsPerSeg*coldlog.PageSize)
+		}
+		wantRead := proveSegmentReadBytes(info)
+		if wantRead != coldlog.PageSize {
+			t.Fatalf("seg %d proveSegmentReadBytes=%d, want %d (MetaIndexLen=%d)",
+				info.SegmentID, wantRead, coldlog.PageSize, info.MetaIndexLen)
+		}
+		segIDs = append(segIDs, info.SegmentID)
+		totalFileBytes += info.FileSize
+		totalMetaReadBytes += wantRead
+	}
+
+	// 1. Single segment proof reads ONLY 1 page (4 KiB), NOT the 256+ KiB payload body.
+	beforeRead := th.fs.Stats().BytesRead
+	dead1, err := th.store.proveDeadSegments(ctx, []uint64{segIDs[0]}, coldlog.PageSize)
+	if err != nil {
+		t.Fatalf("proveDeadSegments(single): %v", err)
+	}
+	if len(dead1) != 1 || dead1[0] != segIDs[0] {
+		t.Fatalf("proveDeadSegments(single) = %v, want [%d]", dead1, segIDs[0])
+	}
+	deltaSingle := uint64(th.fs.Stats().BytesRead - beforeRead)
+	if deltaSingle != coldlog.PageSize {
+		t.Fatalf("single dead-segment proof read %d bytes, want %d (FileSize=%d)",
+			deltaSingle, coldlog.PageSize, segs[0].FileSize)
+	}
+	if deltaSingle*32 >= segs[0].FileSize {
+		t.Fatalf("expected read bytes (%d) << FileSize (%d)", deltaSingle, segs[0].FileSize)
+	}
+
+	// 2. All 4 segments fit under a 16 KiB budget (far below a single segment's 256+ KiB FileSize).
+	if totalMetaReadBytes >= segs[0].FileSize {
+		t.Fatalf("expected totalMetaReadBytes (%d) < single FileSize (%d)", totalMetaReadBytes, segs[0].FileSize)
+	}
+	beforeAll := th.fs.Stats().BytesRead
+	deadAll, err := th.store.proveDeadSegments(ctx, segIDs, totalMetaReadBytes)
+	if err != nil {
+		t.Fatalf("proveDeadSegments(all): %v", err)
+	}
+	if len(deadAll) != numSegs {
+		t.Fatalf("proveDeadSegments(all) proved %v, want all %d segments under %d-byte budget",
+			deadAll, numSegs, totalMetaReadBytes)
+	}
+	deltaAll := uint64(th.fs.Stats().BytesRead - beforeAll)
+	if deltaAll != totalMetaReadBytes {
+		t.Fatalf("4-segment proof read %d bytes, want %d (total FileSize=%d)",
+			deltaAll, totalMetaReadBytes, totalFileBytes)
+	}
+}
+
+// TestProveSegmentDeadIterPathCatchesAllRefSources verifies that proveSegmentDead's
+// >= 8 keys sorted forward IndexIter path catches live references across Pebble
+// 0x7B, pendingExact, flushingExact, activeCut.rewrites, and inFlightCut.rewrites,
+// repairs manifests identically to the < 8 point-Get path, and refuses deletion.
+func TestProveSegmentDeadIterPathCatchesAllRefSources(t *testing.T) {
+	ctx := context.Background()
+	const items = 16
+
+	newCountingHarness := func(t *testing.T) (*accountingHarness, *countingProofIndexBackend) {
+		t.Helper()
+		h := newAccountingHarness(t)
+		cnt := &countingProofIndexBackend{IndexBackend: h.store.index}
+		h.store.index = cnt
+		return h, cnt
+	}
+
+	assertParityWithPointGet := func(t *testing.T, s *Store, segID uint64, keys []exactKey) {
+		t.Helper()
+		batchRefs := make(map[coldlog.PayloadRef]ColdItem)
+		if err := s.collectSegmentReferencesBatch(append([]exactKey(nil), keys...), segID, batchRefs); err != nil {
+			t.Fatalf("collectSegmentReferencesBatch: %v", err)
+		}
+		pointRefs := make(map[coldlog.PayloadRef]ColdItem)
+		for _, ek := range keys {
+			if err := s.collectSegmentReferences(ek, segID, pointRefs); err != nil {
+				t.Fatalf("collectSegmentReferences(%+v): %v", ek, err)
+			}
+		}
+		if len(batchRefs) != len(pointRefs) {
+			t.Fatalf("ref count mismatch: batch=%d point=%d", len(batchRefs), len(pointRefs))
+		}
+		for ref, want := range pointRefs {
+			got, ok := batchRefs[ref]
+			if !ok || got != want {
+				t.Fatalf("ref %+v mismatch: got=(%v, %+v) want=%+v", ref, ok, got, want)
+			}
+		}
+	}
+
+	t.Run("pebble_0x7B", func(t *testing.T) {
+		h, cnt := newCountingHarness(t)
+		var keys []exactKey
+		for id := uint64(1); id <= items; id++ {
+			h.put(id, 0)
+			keys = append(keys, exactKey{queueID: 1, itemKey: makeTestItemKey(id), enqueueSeq: id})
+		}
+		h.flush()
+		h.seal()
+		if ids := h.segments(); fmt.Sprint(ids) != "[1]" {
+			t.Fatalf("expected all %d items on seg 1, got %v", items, ids)
+		}
+		// Keep 3 non-adjacent items live (2, 9, 15) and delete the rest.
+		live := map[uint64]bool{2: true, 9: true, 15: true}
+		for id := uint64(1); id <= items; id++ {
+			if !live[id] {
+				h.del(id)
+			}
+		}
+		assertParityWithPointGet(t, h.store, 1, keys)
+
+		h.loseCount(1)
+		cnt.reset()
+		dead, err := h.store.proveSegmentFileDead(ctx, 1)
+		h.must(err)
+		if dead {
+			t.Fatal("proveSegmentFileDead marked segment with live 0x7B rows dead")
+		}
+		if cnt.iterCalls.Load() != 1 || cnt.getCalls.Load() != 0 {
+			t.Fatalf("expected 1 NewIter and 0 Get on >=8 keys path, got iter=%d get=%d",
+				cnt.iterCalls.Load(), cnt.getCalls.Load())
+		}
+		h.requireMismatches(1)
+		h.requireExact("after pebble 0x7B repair")
+		if m, ok := h.store.SegmentManifest(1); !ok || m.LiveCount != 3 {
+			t.Fatalf("repaired manifest = (%v, %+v), want LiveCount=3", ok, m)
+		}
+		for id := range live {
+			h.requireReadable(id)
+			h.del(id)
+		}
+		h.requireDrained()
+	})
+
+	t.Run("all_dead_iter_proves_dead", func(t *testing.T) {
+		h, cnt := newCountingHarness(t)
+		for id := uint64(1); id <= items; id++ {
+			h.put(id, 0)
+		}
+		h.flush()
+		h.seal()
+		if ids := h.segments(); fmt.Sprint(ids) != "[1]" {
+			t.Fatalf("expected all %d items on seg 1, got %v", items, ids)
+		}
+		for id := uint64(1); id <= items; id++ {
+			h.del(id)
+		}
+		cnt.reset()
+		dead, err := h.store.proveSegmentFileDead(ctx, 1)
+		h.must(err)
+		if !dead {
+			t.Fatal("expected segment 1 proven dead once all 16 items deleted")
+		}
+		if cnt.iterCalls.Load() != 1 || cnt.getCalls.Load() != 0 {
+			t.Fatalf("all-dead proof: expected 1 NewIter and 0 Get, got iter=%d get=%d",
+				cnt.iterCalls.Load(), cnt.getCalls.Load())
+		}
+		h.requireDrained()
+	})
+
+	t.Run("pendingExact", func(t *testing.T) {
+		h, cnt := newCountingHarness(t)
+		var keys []exactKey
+		for id := uint64(1); id <= items; id++ {
+			h.put(id, 0)
+			keys = append(keys, exactKey{queueID: 1, itemKey: makeTestItemKey(id), enqueueSeq: id})
+		}
+		h.seal()
+		assertParityWithPointGet(t, h.store, 1, keys)
+
+		h.loseCount(1)
+		cnt.reset()
+		dead, err := h.store.proveSegmentFileDead(ctx, 1)
+		h.must(err)
+		if dead {
+			t.Fatal("proveSegmentFileDead missed pendingExact refs on >=8 keys path")
+		}
+		if cnt.iterCalls.Load() != 1 || cnt.getCalls.Load() != 0 {
+			t.Fatalf("expected 1 NewIter and 0 Get, got iter=%d get=%d", cnt.iterCalls.Load(), cnt.getCalls.Load())
+		}
+		h.requireMismatches(1)
+		h.requireExact("after pendingExact repair")
+		if m, ok := h.store.SegmentManifest(1); !ok || m.LiveCount != items {
+			t.Fatalf("repaired manifest = (%v, %+v), want LiveCount=%d", ok, m, items)
+		}
+		for id := uint64(1); id <= items; id++ {
+			h.requireReadable(id)
+			h.del(id)
+		}
+		h.requireDrained()
+	})
+
+	t.Run("flushingExact", func(t *testing.T) {
+		h, cnt := newCountingHarness(t)
+		var keys []exactKey
+		for id := uint64(1); id <= items; id++ {
+			h.put(id, 0)
+			keys = append(keys, exactKey{queueID: 1, itemKey: makeTestItemKey(id), enqueueSeq: id})
+		}
+		h.seal()
+		h.hook.before = func() {
+			assertParityWithPointGet(t, h.store, 1, keys)
+			h.loseCount(1)
+			cnt.reset()
+			dead, err := h.store.proveSegmentFileDead(ctx, 1)
+			h.must(err)
+			if dead {
+				t.Error("proveSegmentFileDead missed flushingExact refs on >=8 keys path")
+			}
+			if cnt.iterCalls.Load() != 1 || cnt.getCalls.Load() != 0 {
+				t.Errorf("expected 1 NewIter and 0 Get, got iter=%d get=%d", cnt.iterCalls.Load(), cnt.getCalls.Load())
+			}
+			h.requireExact("after flushingExact repair")
+		}
+		h.flush()
+		h.requireMismatches(1)
+		for id := uint64(1); id <= items; id++ {
+			h.requireReadable(id)
+			h.del(id)
+		}
+		h.requireDrained()
+	})
+
+	for _, inFlight := range []bool{false, true} {
+		name := "activeCut_rewrites"
+		if inFlight {
+			name = "inFlightCut_rewrites"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, cnt := newCountingHarness(t)
+			var keys []exactKey
+			for id := uint64(1); id <= items; id++ {
+				h.put(id, 0)
+				keys = append(keys, exactKey{queueID: 1, itemKey: makeTestItemKey(id), enqueueSeq: id})
+			}
+			h.flush()
+			h.seal()
+
+			h.store.EnableSingleCut(100)
+			for id := uint64(1); id <= items; id++ {
+				_, err := h.store.PutDirectCold(ctx, SpillEntry{
+					QueueID:    1,
+					AtMS:       6000,
+					ItemKey:    makeTestItemKey(id),
+					EnqueueSeq: id,
+					MutSeq:     100 + id,
+					WALSeq:     100 + id,
+					Payload:    makePayload(1000+id, 700),
+				})
+				h.must(err)
+			}
+			h.seal()
+
+			var cut CheckpointCut
+			if inFlight {
+				var err error
+				cut, err = h.store.BeginCheckpointCut(100 + items)
+				h.must(err)
+			}
+			assertParityWithPointGet(t, h.store, 2, keys)
+
+			h.loseCount(2)
+			h.store.metaMu.Lock()
+			if h.store.activeCut != nil {
+				delete(h.store.activeCut.segRefs, 2)
+			}
+			if h.store.inFlightCut != nil {
+				delete(h.store.inFlightCut.segRefs, 2)
+			}
+			h.store.metaMu.Unlock()
+
+			cnt.reset()
+			dead, err := h.store.proveSegmentFileDead(ctx, 2)
+			h.must(err)
+			if dead {
+				t.Fatalf("proveSegmentFileDead missed %s refs on >=8 keys path", name)
+			}
+			if cnt.iterCalls.Load() != 1 || cnt.getCalls.Load() != 0 {
+				t.Fatalf("expected 1 NewIter and 0 Get, got iter=%d get=%d", cnt.iterCalls.Load(), cnt.getCalls.Load())
+			}
+			h.requireMismatches(1)
+			if m, ok := h.store.SegmentManifest(2); !ok || m.LiveCount != items {
+				t.Fatalf("seg 2 manifest after repair: ok=%v m=%+v, want LiveCount=%d", ok, m, items)
+			}
+
+			if !inFlight {
+				cut, err = h.store.BeginCheckpointCut(100 + items)
+				h.must(err)
+			}
+			h.must(h.store.CommitCheckpointCut(ctx, cut))
+			for id := uint64(1); id <= items; id++ {
+				h.del(id)
+			}
+			cut2, err := h.store.BeginCheckpointCut(200)
+			h.must(err)
+			h.must(h.store.CommitCheckpointCut(ctx, cut2))
+			h.gc(4)
+			if ids := h.segments(); len(ids) != 0 {
+				t.Fatalf("segments %v remained after drain", ids)
+			}
+		})
+	}
+
+	t.Run("both_pebble_and_overlay_same_segment", func(t *testing.T) {
+		h, cnt := newCountingHarness(t)
+		var keys []exactKey
+		for id := uint64(1); id <= items; id++ {
+			h.put(id, 0)
+			keys = append(keys, exactKey{queueID: 1, itemKey: makeTestItemKey(id), enqueueSeq: id})
+		}
+		h.flush()
+		// Keep seg 1 open so Single-Cut rewrites land at distinct offsets in the same seg 1.
+		h.store.EnableSingleCut(100)
+		const rewrites = 4
+		for id := uint64(1); id <= rewrites; id++ {
+			_, err := h.store.PutDirectCold(ctx, SpillEntry{
+				QueueID:    1,
+				AtMS:       6000,
+				ItemKey:    makeTestItemKey(id),
+				EnqueueSeq: id,
+				MutSeq:     100 + id,
+				WALSeq:     100 + id,
+				Payload:    makePayload(2000+id, 700),
+			})
+			h.must(err)
+		}
+		h.seal()
+		if ids := h.segments(); fmt.Sprint(ids) != "[1]" {
+			t.Fatalf("expected all pre-cut and rewritten copies on seg 1, got %v", ids)
+		}
+		assertParityWithPointGet(t, h.store, 1, keys)
+
+		h.loseCount(1)
+		h.store.metaMu.Lock()
+		delete(h.store.activeCut.segRefs, 1)
+		h.store.metaMu.Unlock()
+
+		cnt.reset()
+		dead, err := h.store.proveSegmentFileDead(ctx, 1)
+		h.must(err)
+		if dead {
+			t.Fatal("proveSegmentFileDead marked seg 1 dead")
+		}
+		if cnt.iterCalls.Load() != 1 || cnt.getCalls.Load() != 0 {
+			t.Fatalf("expected 1 NewIter and 0 Get, got iter=%d get=%d", cnt.iterCalls.Load(), cnt.getCalls.Load())
+		}
+		h.requireMismatches(1)
+		// Must count all 16 pre-cut Pebble 0x7B refs + 4 distinct overlay rewrite refs = 20.
+		if m, ok := h.store.SegmentManifest(1); !ok || m.LiveCount != items+rewrites {
+			t.Fatalf("seg 1 manifest after repair: ok=%v m=%+v, want LiveCount=%d", ok, m, items+rewrites)
+		}
+		cut, err := h.store.BeginCheckpointCut(100 + rewrites)
+		h.must(err)
+		h.must(h.store.CommitCheckpointCut(ctx, cut))
+		if m, ok := h.store.SegmentManifest(1); !ok || m.LiveCount != items {
+			t.Fatalf("seg 1 manifest after CommitCheckpointCut: ok=%v m=%+v, want LiveCount=%d", ok, m, items)
+		}
+	})
+
+	t.Run("duplicate_itemKey_enqueueSeq_diff_queueID", func(t *testing.T) {
+		h, cnt := newCountingHarness(t)
+		for id := uint64(1); id <= 10; id++ {
+			h.put(id, 0)
+		}
+		h.flush()
+		h.seal()
+		for id := uint64(2); id <= 10; id++ {
+			h.del(id)
+		}
+		// Build a 12-key batch containing both (qID=99, key=1, seq=1) and (qID=1, key=1, seq=1).
+		keys := make([]exactKey, 0, 12)
+		keys = append(keys, exactKey{queueID: 99, itemKey: makeTestItemKey(1), enqueueSeq: 1})
+		for id := uint64(10); id >= 1; id-- {
+			keys = append(keys, exactKey{queueID: 1, itemKey: makeTestItemKey(id), enqueueSeq: id})
+		}
+		keys = append(keys, exactKey{queueID: 2, itemKey: makeTestItemKey(1), enqueueSeq: 1})
+
+		cnt.reset()
+		batchRefs := make(map[coldlog.PayloadRef]ColdItem)
+		h.must(h.store.collectSegmentReferencesBatch(append([]exactKey(nil), keys...), 1, batchRefs))
+		if cnt.iterCalls.Load() != 1 || cnt.getCalls.Load() != 0 {
+			t.Fatalf("expected 1 NewIter and 0 Get, got iter=%d get=%d", cnt.iterCalls.Load(), cnt.getCalls.Load())
+		}
+		if len(batchRefs) != 1 {
+			t.Fatalf("expected exactly 1 matching ref for qID=1, got %d (%+v)", len(batchRefs), batchRefs)
+		}
+		for _, it := range batchRefs {
+			if it.QueueID != 1 || it.EnqueueSeq != 1 {
+				t.Fatalf("unexpected matched item %+v", it)
+			}
+		}
+		assertParityWithPointGet(t, h.store, 1, keys)
+	})
+}
+
+// TestGCKeepsSegmentWithCorruptMetaIndexBlock verifies that bit rot in either
+// the Meta Index Block entries or its trailing zero padding on a dead sealed v2
+// segment halts coldlog, refuses deletion, and reports a segment mismatch.
+func TestGCKeepsSegmentWithCorruptMetaIndexBlock(t *testing.T) {
+	cases := []struct {
+		name   string
+		offset func(coldlog.SegmentInfo) int64
+	}{
+		{
+			name:   "entry_bytes",
+			offset: func(info coldlog.SegmentInfo) int64 { return int64(info.MetaIndexOff) + 4 },
+		},
+		{
+			name:   "trailing_padding",
+			offset: func(info coldlog.SegmentInfo) int64 { return int64(info.MetaIndexOff) + int64(info.MetaIndexLen) + 1 },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAccountingHarness(t)
+			h.put(1, 0)
+			h.flush()
+			h.seal()
+			h.del(1)
+
+			info, ok := h.clog.SegmentInfo(1)
+			if !ok || info.MetaIndexLen == 0 || info.MetaIndexLen >= coldlog.PageSize {
+				t.Fatalf("expected v2 segment with 0 < MetaIndexLen < PageSize, got %+v", info)
+			}
+			h.fs.InjectBitRot("seg-000001.dat", tc.offset(info), 0x04)
+
+			_, err := h.store.RunMaintenanceGC(context.Background(), MaintenanceGCConfig{})
+			if !errors.Is(err, coldlog.ErrColdHalted) {
+				t.Fatalf("RunMaintenanceGC error = %v, want %v", err, coldlog.ErrColdHalted)
+			}
+			if ids := h.segments(); fmt.Sprint(ids) != "[1]" {
+				t.Fatalf("corrupt segment was not kept on disk: segments=%v", ids)
+			}
+			h.requireMismatches(1)
+		})
+	}
 }

@@ -27,13 +27,24 @@ const (
 	HeaderPayloadSize = 64
 	// FooterSize is the on-disk size of the 4 KiB-aligned segment footer sector.
 	FooterSize = PageSize
-	// FooterPayloadSize is the encoded footer payload size before zero padding.
+	// FooterPayloadSize is the encoded v1 footer payload size before zero padding.
 	FooterPayloadSize = 64
+	// FooterV2FixedSize is the fixed header size of a v2 footer before UserFooter bytes.
+	FooterV2FixedSize = 80
+	// MaxUserFooterBytes is the maximum opaque UserFooter payload stored in a v2 footer page.
+	MaxUserFooterBytes = 2048
 	// RecordHeaderSize is the fixed size of each record header.
 	RecordHeaderSize = 32
 
-	// FormatVersion is the on-disk segment format version.
+	// metaIndexEntryFixedSize is the fixed LE prefix size per Meta Index entry:
+	// Offset(4) + Length(4) + CRC32C(4) + WALSeq(8) + Flags(4) + MetaLen(4).
+	metaIndexEntryFixedSize = 28
+
+	// FormatVersion is the on-disk segment header (and v1 footer) format version.
 	FormatVersion uint32 = 1
+	// FooterFormatVersionV2 is the on-disk v2 segment footer format version
+	// carrying the per-record Meta Index Block metadata and opaque UserFooter.
+	FooterFormatVersionV2 uint32 = 2
 	// RecordMagic identifies the start of a coldlog record.
 	RecordMagic uint32 = 0x43524543
 	// PadMagic marks an explicit sync-padding tail extending to the next 4 KiB page boundary.
@@ -77,6 +88,30 @@ type Record struct {
 	Payload []byte
 }
 
+// RecordMetaEntry holds one record's metadata stored in a sealed segment's
+// per-record Meta Index Block.
+type RecordMetaEntry struct {
+	Ref    PayloadRef
+	WALSeq uint64
+	Flags  uint32
+	Meta   []byte
+}
+
+// SealMeta exposes segment summary and per-record metadata to Config.BuildUserFooter
+// immediately before a segment is sealed.
+type SealMeta struct {
+	SegmentID   uint64
+	PartitionID uint32
+	StreamKind  StreamKind
+	Flags       uint16
+	Epoch       uint64
+	RecordCount uint64
+	ValidEndOff uint64
+	MinWALSeq   uint64
+	MaxWALSeq   uint64
+	Entries     []RecordMetaEntry
+}
+
 // SegmentInfo describes a segment's persisted metadata and current pin counts.
 type SegmentInfo struct {
 	SegmentID      uint64
@@ -91,6 +126,9 @@ type SegmentInfo struct {
 	MinWALSeq      uint64
 	MaxWALSeq      uint64
 	FullFileCRC32C uint32
+	MetaIndexOff   uint64
+	MetaIndexLen   uint32
+	UserFooter     []byte
 	Sealed         bool
 	EligibleGC     bool
 	ReadPins       int32
@@ -121,13 +159,17 @@ type segmentHeader struct {
 }
 
 type segmentFooter struct {
-	Version        uint32
-	SegmentID      uint64
-	RecordCount    uint64
-	ValidEndOff    uint64
-	MinWALSeq      uint64
-	MaxWALSeq      uint64
-	FullFileCRC32C uint32
+	Version         uint32
+	SegmentID       uint64
+	RecordCount     uint64
+	ValidEndOff     uint64
+	MinWALSeq       uint64
+	MaxWALSeq       uint64
+	FullFileCRC32C  uint32
+	MetaIndexOff    uint64
+	MetaIndexLen    uint32
+	MetaIndexCRC32C uint32
+	UserFooter      []byte
 }
 
 type recordHeader struct {
@@ -270,16 +312,36 @@ func decodeHeaderPage(page []byte) (segmentHeader, error) {
 
 func encodeFooterPage(f segmentFooter) [FooterSize]byte {
 	var page [FooterSize]byte
+	ver := f.Version
+	if ver == 0 {
+		ver = FooterFormatVersionV2
+	}
 	copy(page[0:4], footerMagic[:])
-	binary.LittleEndian.PutUint32(page[4:8], FormatVersion)
+	binary.LittleEndian.PutUint32(page[4:8], ver)
 	binary.LittleEndian.PutUint64(page[8:16], f.SegmentID)
 	binary.LittleEndian.PutUint64(page[16:24], f.RecordCount)
 	binary.LittleEndian.PutUint64(page[24:32], f.ValidEndOff)
 	binary.LittleEndian.PutUint64(page[32:40], f.MinWALSeq)
 	binary.LittleEndian.PutUint64(page[40:48], f.MaxWALSeq)
 	binary.LittleEndian.PutUint32(page[48:52], f.FullFileCRC32C)
-	crc := crc32.Checksum(page[0:60], crc32cTable)
-	binary.LittleEndian.PutUint32(page[60:64], crc)
+	if ver == FormatVersion {
+		crc := crc32.Checksum(page[0:60], crc32cTable)
+		binary.LittleEndian.PutUint32(page[60:64], crc)
+		return page
+	}
+	assertInvariant(ver == FooterFormatVersionV2, "unsupported encode footer version")
+	assertInvariant(len(f.UserFooter) <= MaxUserFooterBytes, "user footer exceeds MaxUserFooterBytes")
+	binary.LittleEndian.PutUint64(page[52:60], f.MetaIndexOff)
+	binary.LittleEndian.PutUint32(page[60:64], f.MetaIndexLen)
+	binary.LittleEndian.PutUint32(page[64:68], f.MetaIndexCRC32C)
+	binary.LittleEndian.PutUint32(page[68:72], uint32(len(f.UserFooter)))
+	binary.LittleEndian.PutUint32(page[72:76], 0) // Reserved
+	if len(f.UserFooter) > 0 {
+		copy(page[FooterV2FixedSize:FooterV2FixedSize+len(f.UserFooter)], f.UserFooter)
+	}
+	crc := crc32.Update(0, crc32cTable, page[0:76])
+	crc = crc32.Update(crc, crc32cTable, page[FooterV2FixedSize:FooterV2FixedSize+len(f.UserFooter)])
+	binary.LittleEndian.PutUint32(page[76:80], crc)
 	return page
 }
 
@@ -291,64 +353,126 @@ func hasFooterMagic(page []byte) bool {
 		page[3] == footerMagic[3]
 }
 
+func v2FooterLayoutMatches(validEnd, metaOff uint64, metaLen uint32, footerOff uint64) bool {
+	if validEnd < HeaderSize || validEnd > footerOff {
+		return false
+	}
+	if metaLen == 0 {
+		return metaOff == 0 && alignUpU64(validEnd, PageSize) == footerOff
+	}
+	wantMetaOff := alignUpU64(validEnd, PageSize)
+	if metaOff != wantMetaOff {
+		return false
+	}
+	metaEnd := metaOff + uint64(metaLen)
+	return metaEnd >= metaOff && metaEnd <= footerOff && alignUpU64(metaEnd, PageSize) == footerOff
+}
+
 // hasPlausibleFooterStructure reports whether a page starting with "CFTR"
-// looks like a genuine sealed-segment footer (matching FormatVersion/SegmentID,
-// a single-bit flip in FormatVersion or SegmentID, a bitflip in trailing
-// padding, or a valid footer swapped from another segment) rather than
-// arbitrary torn user payload bytes that happened to begin with "CFTR" at a
-// 4 KiB page boundary.
+// looks like a genuine sealed-segment footer (v1 or v2: matching Version/SegmentID,
+// a single-bit flip in Version or SegmentID, a bitflip in trailing padding, or
+// a valid footer swapped from another segment) rather than arbitrary torn user
+// payload bytes that happened to begin with "CFTR" at a 4 KiB page boundary.
 func hasPlausibleFooterStructure(page []byte, segID uint64, footerOff uint64) bool {
 	if len(page) < FooterSize || !hasFooterMagic(page) {
 		return false
 	}
 	ver := binary.LittleEndian.Uint32(page[4:8])
 	pageSegID := binary.LittleEndian.Uint64(page[8:16])
-	pageCRC := binary.LittleEndian.Uint32(page[60:64])
-	crcValid := crc32.Checksum(page[0:60], crc32cTable) == pageCRC
-	padZero := isAllZero(page[FooterPayloadSize:FooterSize])
-
-	// (a) Exact FormatVersion + SegmentID with zeroed padding (bitflip in
-	// fields 16..63) or intact 60-byte CRC (bitflip in trailing padding).
-	if ver == FormatVersion && pageSegID == segID && (padZero || crcValid) {
-		return true
-	}
-	if !padZero {
-		return false
-	}
-	// (c) Any valid swapped footer from another segment (regardless of size).
-	if crcValid {
-		return true
-	}
-	// (b) Single-bit flip in FormatVersion (bytes 4..7) or SegmentID
-	// (bytes 8..15), or same-size swapped footer with a bitflip.
 	validEnd := binary.LittleEndian.Uint64(page[24:32])
-	return pageCRC != 0 &&
+
+	// v1 footer structure check.
+	crcV1 := binary.LittleEndian.Uint32(page[60:64])
+	crcValidV1 := crc32.Checksum(page[0:60], crc32cTable) == crcV1
+	padZeroV1 := isAllZero(page[FooterPayloadSize:FooterSize])
+	if ver == FormatVersion && pageSegID == segID && (padZeroV1 || crcValidV1) {
+		return true
+	}
+	if padZeroV1 && crcValidV1 {
+		return true
+	}
+	if padZeroV1 && crcV1 != 0 &&
 		validEnd >= HeaderSize &&
 		validEnd <= footerOff &&
 		alignUpU64(validEnd, PageSize) == footerOff &&
-		(ver == FormatVersion || pageSegID == segID)
+		(ver == FormatVersion || pageSegID == segID) {
+		return true
+	}
+
+	// v2 footer structure check.
+	metaOff := binary.LittleEndian.Uint64(page[52:60])
+	metaLen := binary.LittleEndian.Uint32(page[60:64])
+	userLen := binary.LittleEndian.Uint32(page[68:72])
+	crcV2 := binary.LittleEndian.Uint32(page[76:80])
+	// Bytes [FooterV2FixedSize+MaxUserFooterBytes : FooterSize) are always zero
+	// in every valid v2 footer regardless of UserFooterLen (and even if
+	// UserFooterLen itself suffered a bitflip).
+	tailZeroV2 := isAllZero(page[FooterV2FixedSize+MaxUserFooterBytes : FooterSize])
+	var padZeroV2, crcValidV2 bool
+	if userLen <= MaxUserFooterBytes {
+		padStart := FooterV2FixedSize + int(userLen)
+		padZeroV2 = isAllZero(page[padStart:FooterSize])
+		c := crc32.Update(0, crc32cTable, page[0:76])
+		c = crc32.Update(c, crc32cTable, page[FooterV2FixedSize:padStart])
+		crcValidV2 = c == crcV2
+	}
+	// (a) Exact v2 Version + SegmentID with zeroed v2 tail (catches bitflips in
+	// any fixed field, UserFooterLen, or UserFooter) or intact v2 CRC (catches
+	// bitflips in trailing zero padding).
+	if ver == FooterFormatVersionV2 && pageSegID == segID && (tailZeroV2 || crcValidV2) {
+		return true
+	}
+	// (c) Any valid swapped v2 footer from another segment (regardless of size).
+	if padZeroV2 && crcValidV2 {
+		return true
+	}
+	// (b) Single-bit flip in Version (bytes 4..7) or SegmentID (bytes 8..15), or
+	// same-size swapped v2 footer with a bitflip.
+	if padZeroV2 && crcV2 != 0 &&
+		v2FooterLayoutMatches(validEnd, metaOff, metaLen, footerOff) &&
+		(ver == FooterFormatVersionV2 || pageSegID == segID) {
+		return true
+	}
+	return false
 }
 
 // looksLikeCorruptFooter detects a bitflip in the footer magic itself on a
-// sealed segment where the remaining footer payload fields match the segment.
+// sealed segment (v1 or v2) where the remaining footer payload fields match the segment.
 func looksLikeCorruptFooter(page []byte, segID uint64, footerOff uint64) bool {
 	if len(page) < FooterSize {
 		return false
 	}
-	if binary.LittleEndian.Uint32(page[4:8]) != FormatVersion {
-		return false
-	}
+	ver := binary.LittleEndian.Uint32(page[4:8])
 	if binary.LittleEndian.Uint64(page[8:16]) != segID {
 		return false
 	}
 	validEnd := binary.LittleEndian.Uint64(page[24:32])
-	if validEnd < HeaderSize || validEnd > footerOff || alignUpU64(validEnd, PageSize) != footerOff {
+	switch ver {
+	case FormatVersion:
+		if validEnd < HeaderSize || validEnd > footerOff || alignUpU64(validEnd, PageSize) != footerOff {
+			return false
+		}
+		if binary.LittleEndian.Uint32(page[60:64]) == 0 {
+			return false
+		}
+		return isAllZero(page[FooterPayloadSize:FooterSize])
+	case FooterFormatVersionV2:
+		metaOff := binary.LittleEndian.Uint64(page[52:60])
+		metaLen := binary.LittleEndian.Uint32(page[60:64])
+		userLen := binary.LittleEndian.Uint32(page[68:72])
+		if userLen > MaxUserFooterBytes {
+			return false
+		}
+		if !v2FooterLayoutMatches(validEnd, metaOff, metaLen, footerOff) {
+			return false
+		}
+		if binary.LittleEndian.Uint32(page[76:80]) == 0 {
+			return false
+		}
+		return isAllZero(page[FooterV2FixedSize+int(userLen) : FooterSize])
+	default:
 		return false
 	}
-	if binary.LittleEndian.Uint32(page[60:64]) == 0 {
-		return false
-	}
-	return isAllZero(page[FooterPayloadSize:FooterSize])
 }
 
 func decodeFooterPage(page []byte) (segmentFooter, error) {
@@ -359,26 +483,145 @@ func decodeFooterPage(page []byte) (segmentFooter, error) {
 		return segmentFooter{}, fmt.Errorf("%w: bad footer magic", ErrCorruptSegment)
 	}
 	ver := binary.LittleEndian.Uint32(page[4:8])
-	if ver != FormatVersion {
+	switch ver {
+	case FormatVersion:
+		wantCRC := binary.LittleEndian.Uint32(page[60:64])
+		gotCRC := crc32.Checksum(page[0:60], crc32cTable)
+		if wantCRC != gotCRC {
+			return segmentFooter{}, fmt.Errorf("%w: footer crc mismatch (want=%#x got=%#x)", ErrCorruptSegment, wantCRC, gotCRC)
+		}
+		if !isAllZero(page[FooterPayloadSize:FooterSize]) {
+			return segmentFooter{}, fmt.Errorf("%w: non-zero footer padding", ErrCorruptSegment)
+		}
+		return segmentFooter{
+			Version:        ver,
+			SegmentID:      binary.LittleEndian.Uint64(page[8:16]),
+			RecordCount:    binary.LittleEndian.Uint64(page[16:24]),
+			ValidEndOff:    binary.LittleEndian.Uint64(page[24:32]),
+			MinWALSeq:      binary.LittleEndian.Uint64(page[32:40]),
+			MaxWALSeq:      binary.LittleEndian.Uint64(page[40:48]),
+			FullFileCRC32C: binary.LittleEndian.Uint32(page[48:52]),
+		}, nil
+	case FooterFormatVersionV2:
+		metaOff := binary.LittleEndian.Uint64(page[52:60])
+		metaLen := binary.LittleEndian.Uint32(page[60:64])
+		metaCRC := binary.LittleEndian.Uint32(page[64:68])
+		userLen := binary.LittleEndian.Uint32(page[68:72])
+		if userLen > MaxUserFooterBytes {
+			return segmentFooter{}, fmt.Errorf("%w: user footer length %d exceeds max %d", ErrCorruptSegment, userLen, MaxUserFooterBytes)
+		}
+		reserved := binary.LittleEndian.Uint32(page[72:76])
+		if reserved != 0 {
+			return segmentFooter{}, fmt.Errorf("%w: non-zero v2 footer reserved field %#x", ErrCorruptSegment, reserved)
+		}
+		wantCRC := binary.LittleEndian.Uint32(page[76:80])
+		padStart := FooterV2FixedSize + int(userLen)
+		gotCRC := crc32.Update(0, crc32cTable, page[0:76])
+		gotCRC = crc32.Update(gotCRC, crc32cTable, page[FooterV2FixedSize:padStart])
+		if wantCRC != gotCRC {
+			return segmentFooter{}, fmt.Errorf("%w: v2 footer crc mismatch (want=%#x got=%#x)", ErrCorruptSegment, wantCRC, gotCRC)
+		}
+		if !isAllZero(page[padStart:FooterSize]) {
+			return segmentFooter{}, fmt.Errorf("%w: non-zero v2 footer padding", ErrCorruptSegment)
+		}
+		if metaLen == 0 && (metaOff != 0 || metaCRC != 0) {
+			return segmentFooter{}, fmt.Errorf("%w: zero metaIndexLen with non-zero off=%d crc=%#x", ErrCorruptSegment, metaOff, metaCRC)
+		}
+		var userFooter []byte
+		if userLen > 0 {
+			userFooter = make([]byte, userLen)
+			copy(userFooter, page[FooterV2FixedSize:padStart])
+		}
+		return segmentFooter{
+			Version:         ver,
+			SegmentID:       binary.LittleEndian.Uint64(page[8:16]),
+			RecordCount:     binary.LittleEndian.Uint64(page[16:24]),
+			ValidEndOff:     binary.LittleEndian.Uint64(page[24:32]),
+			MinWALSeq:       binary.LittleEndian.Uint64(page[32:40]),
+			MaxWALSeq:       binary.LittleEndian.Uint64(page[40:48]),
+			FullFileCRC32C:  binary.LittleEndian.Uint32(page[48:52]),
+			MetaIndexOff:    metaOff,
+			MetaIndexLen:    metaLen,
+			MetaIndexCRC32C: metaCRC,
+			UserFooter:      userFooter,
+		}, nil
+	default:
 		return segmentFooter{}, fmt.Errorf("%w: unsupported footer version %d", ErrCorruptSegment, ver)
 	}
-	wantCRC := binary.LittleEndian.Uint32(page[60:64])
-	gotCRC := crc32.Checksum(page[0:60], crc32cTable)
-	if wantCRC != gotCRC {
-		return segmentFooter{}, fmt.Errorf("%w: footer crc mismatch (want=%#x got=%#x)", ErrCorruptSegment, wantCRC, gotCRC)
+}
+
+func appendRecordMetaEntry(dst []byte, offset, length, payloadCRC uint32, walSeq uint64, flags uint32, meta []byte) []byte {
+	var hdr [metaIndexEntryFixedSize]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], offset)
+	binary.LittleEndian.PutUint32(hdr[4:8], length)
+	binary.LittleEndian.PutUint32(hdr[8:12], payloadCRC)
+	binary.LittleEndian.PutUint64(hdr[12:20], walSeq)
+	binary.LittleEndian.PutUint32(hdr[20:24], flags)
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(len(meta)))
+	dst = append(dst, hdr[:]...)
+	if len(meta) > 0 {
+		dst = append(dst, meta...)
 	}
-	if !isAllZero(page[FooterPayloadSize:FooterSize]) {
-		return segmentFooter{}, fmt.Errorf("%w: non-zero footer padding", ErrCorruptSegment)
+	return dst
+}
+
+func decodeRecordMetaEntries(raw []byte, segID uint64, expectedCount uint64, validEndOff uint64) ([]RecordMetaEntry, error) {
+	if expectedCount == 0 {
+		if len(raw) != 0 {
+			return nil, fmt.Errorf("%w: segment %d meta index non-empty (%d bytes) for 0 records", ErrCorruptSegment, segID, len(raw))
+		}
+		return nil, nil
 	}
-	return segmentFooter{
-		Version:        ver,
-		SegmentID:      binary.LittleEndian.Uint64(page[8:16]),
-		RecordCount:    binary.LittleEndian.Uint64(page[16:24]),
-		ValidEndOff:    binary.LittleEndian.Uint64(page[24:32]),
-		MinWALSeq:      binary.LittleEndian.Uint64(page[32:40]),
-		MaxWALSeq:      binary.LittleEndian.Uint64(page[40:48]),
-		FullFileCRC32C: binary.LittleEndian.Uint32(page[48:52]),
-	}, nil
+	if uint64(len(raw))/metaIndexEntryFixedSize < expectedCount {
+		return nil, fmt.Errorf("%w: segment %d meta index too short (%d bytes for %d records)", ErrCorruptSegment, segID, len(raw), expectedCount)
+	}
+	entries := make([]RecordMetaEntry, 0, expectedCount)
+	pos := 0
+	for pos < len(raw) {
+		if len(raw)-pos < metaIndexEntryFixedSize {
+			return nil, fmt.Errorf("%w: segment %d truncated meta index entry at %d", ErrCorruptSegment, segID, pos)
+		}
+		offset := binary.LittleEndian.Uint32(raw[pos : pos+4])
+		length := binary.LittleEndian.Uint32(raw[pos+4 : pos+8])
+		crc := binary.LittleEndian.Uint32(raw[pos+8 : pos+12])
+		walSeq := binary.LittleEndian.Uint64(raw[pos+12 : pos+20])
+		flags := binary.LittleEndian.Uint32(raw[pos+20 : pos+24])
+		metaLen := binary.LittleEndian.Uint32(raw[pos+24 : pos+28])
+		pos += metaIndexEntryFixedSize
+
+		if uint64(metaLen) > uint64(len(raw)-pos) {
+			return nil, fmt.Errorf("%w: segment %d meta index entry metaLen %d exceeds remaining %d", ErrCorruptSegment, segID, metaLen, len(raw)-pos)
+		}
+		if uint64(offset) < HeaderSize || length < RecordHeaderSize || uint64(RecordHeaderSize)+uint64(metaLen) > uint64(length) || uint64(offset)+uint64(length) > validEndOff {
+			return nil, fmt.Errorf("%w: segment %d meta index entry ref [%d,+%d) out of bounds (metaLen=%d validEndOff=%d)", ErrCorruptSegment, segID, offset, length, metaLen, validEndOff)
+		}
+		if uint64(len(entries)) >= expectedCount {
+			return nil, fmt.Errorf("%w: segment %d meta index has more entries than recordCount %d", ErrCorruptSegment, segID, expectedCount)
+		}
+
+		var metaCopy []byte
+		if metaLen > 0 {
+			metaCopy = make([]byte, metaLen)
+			copy(metaCopy, raw[pos:pos+int(metaLen)])
+		}
+		pos += int(metaLen)
+
+		entries = append(entries, RecordMetaEntry{
+			Ref: PayloadRef{
+				SegmentID: segID,
+				Offset:    offset,
+				Length:    length,
+				CRC32C:    crc,
+			},
+			WALSeq: walSeq,
+			Flags:  flags,
+			Meta:   metaCopy,
+		})
+	}
+	if uint64(len(entries)) != expectedCount {
+		return nil, fmt.Errorf("%w: segment %d meta index entry count mismatch (got=%d want=%d)", ErrCorruptSegment, segID, len(entries), expectedCount)
+	}
+	return entries, nil
 }
 
 func recordLocationPrefix(segID uint64, offset uint32) [12]byte {

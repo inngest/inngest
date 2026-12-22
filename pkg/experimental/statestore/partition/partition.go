@@ -435,6 +435,43 @@ func EncodeEnvelope(env MutationEnvelope) ([]byte, error) {
 	return AppendEnvelope(buf, env)
 }
 
+// PatchEnvelopeFirstSeq validates raw's header and firstSeq (including
+// firstSeq + BatchCount - 1 uint64 overflow) and overwrites the encoded
+// FirstSeq field in raw[17:25] in place without allocating. On error, raw is
+// left unmodified.
+//
+// Callers may pre-encode an envelope off-lock with a placeholder FirstSeq (for
+// example FirstSeq: 1) and stamp the assigned sequence under the staging lock
+// before handing raw to WAL/replication. Callers must never call
+// PatchEnvelopeFirstSeq on a slice that has already been published to WAL,
+// replication, or any concurrent reader.
+func PatchEnvelopeFirstSeq(raw []byte, firstSeq PartitionSeq) error {
+	if len(raw) < EnvelopeHeaderSize {
+		return errEnvShortBuffer
+	}
+	if raw[0] != EnvelopeVersion {
+		return ErrUnsupportedEnvelopeVersion
+	}
+	if binary.BigEndian.Uint64(raw[1:9]) == 0 {
+		return errEnvInvalidPartitionID
+	}
+	if binary.BigEndian.Uint64(raw[9:17]) == 0 {
+		return errEnvInvalidOwnershipEpoch
+	}
+	if !firstSeq.Valid() {
+		return errEnvInvalidPartitionSeq
+	}
+	batchCount := binary.BigEndian.Uint32(raw[25:29])
+	if batchCount == 0 {
+		return errEnvInvalidBatchCount
+	}
+	if uint64(batchCount-1) > math.MaxUint64-uint64(firstSeq) {
+		return errEnvPartitionSeqOverflow
+	}
+	binary.BigEndian.PutUint64(raw[17:25], uint64(firstSeq))
+	return nil
+}
+
 // DecodeEnvelopeHeader parses and validates the compact 29-byte header at the
 // start of raw without inspecting or slicing the payload body. It allocates
 // nothing on either success or error.

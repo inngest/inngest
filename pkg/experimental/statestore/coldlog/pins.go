@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"sort"
@@ -292,14 +293,18 @@ func (s *Store) executePhysicalDelete(seg *segmentEntry) error {
 
 // RelocateHandle pins a sealed segment during two-phase compaction/relocation.
 type RelocateHandle struct {
-	store       *Store
-	seg         *segmentEntry
-	segID       uint64
-	segName     string
-	validEndOff uint64
-	installGen  uint64
-	info        SegmentInfo
-	done        atomic.Bool
+	store           *Store
+	seg             *segmentEntry
+	segID           uint64
+	segName         string
+	validEndOff     uint64
+	recordCount     uint64
+	metaIndexOff    uint64
+	metaIndexLen    uint32
+	metaIndexCRC32C uint32
+	installGen      uint64
+	info            SegmentInfo
+	done            atomic.Bool
 }
 
 // SegmentID returns the segment ID being relocated.
@@ -315,7 +320,12 @@ func (h *RelocateHandle) Info() SegmentInfo {
 	if h == nil {
 		return SegmentInfo{}
 	}
-	return h.info
+	info := h.info
+	if len(info.UserFooter) > 0 {
+		info.UserFooter = make([]byte, len(h.info.UserFooter))
+		copy(info.UserFooter, h.info.UserFooter)
+	}
+	return info
 }
 
 // BeginRelocate starts a two-phase relocation on sealed segment segID by
@@ -338,13 +348,17 @@ func (s *Store) BeginRelocate(segID uint64) (*RelocateHandle, error) {
 	}
 	seg.relocPins++
 	return &RelocateHandle{
-		store:       s,
-		seg:         seg,
-		segID:       segID,
-		segName:     seg.name,
-		validEndOff: seg.validEndOff,
-		installGen:  s.installGen,
-		info:        seg.toInfo(),
+		store:           s,
+		seg:             seg,
+		segID:           segID,
+		segName:         seg.name,
+		validEndOff:     seg.validEndOff,
+		recordCount:     seg.recordCount,
+		metaIndexOff:    seg.metaIndexOff,
+		metaIndexLen:    seg.metaIndexLen,
+		metaIndexCRC32C: seg.metaIndexCRC32C,
+		installGen:      s.installGen,
+		info:            seg.toInfo(),
 	}, nil
 }
 
@@ -362,14 +376,393 @@ func (h *RelocateHandle) ForEachRecordContext(ctx context.Context, tenantID uint
 	if h == nil || h.done.Load() {
 		return ErrClosed
 	}
-	if h.validEndOff <= HeaderSize {
+	return h.store.forEachSealedRecordChunked(
+		ctx,
+		tenantID,
+		h.store.cfg.RelocationReads,
+		h.seg,
+		h.segID,
+		h.segName,
+		h.validEndOff,
+		h.installGen,
+		&h.done,
+		func(rec Record) error {
+			return fn(rec.Ref, rec.WALSeq, rec.Meta, rec.Payload)
+		},
+	)
+}
+
+// ForEachRecordMeta iterates per-record metadata for the relocating sealed
+// segment. On v2 segments with a Meta Index Block, it reads only the Meta Index
+// Block via aligned pread without reading record payloads. On v1 segments
+// (MetaIndexLen == 0 and RecordCount > 0), it transparently falls back to
+// scanning records. Never holds ioWG, fdCache handles, or ReadBufferPool leases
+// across fn.
+func (h *RelocateHandle) ForEachRecordMeta(ctx context.Context, fn func(RecordMetaEntry) error) error {
+	if fn == nil {
+		return fmt.Errorf("%w: callback is required", ErrInvalidConfig)
+	}
+	if h == nil || h.done.Load() {
+		return ErrClosed
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	h.store.metaMu.Lock()
+	if h.store.closed {
+		h.store.metaMu.Unlock()
+		return ErrClosed
+	}
+	if h.store.haltedErr != nil {
+		err := h.store.haltedErr
+		h.store.metaMu.Unlock()
+		return err
+	}
+	if h.store.installing || h.store.installGen != h.installGen {
+		h.store.metaMu.Unlock()
+		return ErrInstallInProgress
+	}
+	if h.done.Load() || h.seg.deleting || h.seg.deleted || h.store.segments[h.segID] != h.seg {
+		h.store.metaMu.Unlock()
+		return ErrClosed
+	}
+	h.store.metaMu.Unlock()
+
+	if h.recordCount == 0 {
+		return nil
+	}
+	if h.metaIndexLen > 0 {
+		return h.store.forEachRecordMetaFromIndex(
+			ctx,
+			h.store.cfg.RelocationReads,
+			h.seg,
+			h.segID,
+			h.segName,
+			h.recordCount,
+			h.validEndOff,
+			h.metaIndexOff,
+			h.metaIndexLen,
+			h.metaIndexCRC32C,
+			h.installGen,
+			&h.done,
+			fn,
+		)
+	}
+	return h.store.forEachSealedRecordChunked(
+		ctx,
+		0,
+		h.store.cfg.RelocationReads,
+		h.seg,
+		h.segID,
+		h.segName,
+		h.validEndOff,
+		h.installGen,
+		&h.done,
+		func(rec Record) error {
+			return fn(RecordMetaEntry{
+				Ref:    rec.Ref,
+				WALSeq: rec.WALSeq,
+				Flags:  rec.Flags,
+				Meta:   rec.Meta,
+			})
+		},
+	)
+}
+
+// ForEachRecordMeta iterates per-record metadata for sealed segment segID. On
+// v2 segments with a Meta Index Block, it reads only the Meta Index Block via
+// aligned pread without reading record payloads. On v1 segments (MetaIndexLen == 0
+// and RecordCount > 0), it transparently falls back to scanning records. Never
+// holds ioWG, fdCache handles, or ReadBufferPool leases across fn.
+func (s *Store) ForEachRecordMeta(ctx context.Context, segID uint64, fn func(RecordMetaEntry) error) error {
+	if fn == nil {
+		return fmt.Errorf("%w: callback is required", ErrInvalidConfig)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return ErrClosed
+	}
+	if s.haltedErr != nil {
+		err := s.haltedErr
+		s.metaMu.Unlock()
+		return err
+	}
+	if s.installing {
+		s.metaMu.Unlock()
+		return ErrInstallInProgress
+	}
+	seg, ok := s.segments[segID]
+	if !ok || seg.deleting || seg.deleted {
+		s.metaMu.Unlock()
+		return fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
+	}
+	if !seg.sealed {
+		s.metaMu.Unlock()
+		return fmt.Errorf("%w: segment %d", ErrSegmentNotSealed, segID)
+	}
+	segName := seg.name
+	recordCount := seg.recordCount
+	validEndOff := seg.validEndOff
+	metaOff := seg.metaIndexOff
+	metaLen := seg.metaIndexLen
+	metaCRC := seg.metaIndexCRC32C
+	gen := s.installGen
+	s.metaMu.Unlock()
+
+	if recordCount == 0 {
+		return nil
+	}
+	counter := rangeReadCounter(ctx)
+	if metaLen > 0 {
+		return s.forEachRecordMetaFromIndex(
+			ctx,
+			counter,
+			seg,
+			segID,
+			segName,
+			recordCount,
+			validEndOff,
+			metaOff,
+			metaLen,
+			metaCRC,
+			gen,
+			nil,
+			fn,
+		)
+	}
+	return s.forEachSealedRecordChunked(
+		ctx,
+		0,
+		counter,
+		seg,
+		segID,
+		segName,
+		validEndOff,
+		gen,
+		nil,
+		func(rec Record) error {
+			return fn(RecordMetaEntry{
+				Ref:    rec.Ref,
+				WALSeq: rec.WALSeq,
+				Flags:  rec.Flags,
+				Meta:   rec.Meta,
+			})
+		},
+	)
+}
+
+func (s *Store) forEachRecordMetaFromIndex(
+	ctx context.Context,
+	counter *ReadCounter,
+	seg *segmentEntry,
+	segID uint64,
+	segName string,
+	recordCount uint64,
+	validEndOff uint64,
+	metaOff uint64,
+	metaLen uint32,
+	metaCRC uint32,
+	installGen uint64,
+	doneFlag *atomic.Bool,
+	fn func(RecordMetaEntry) error,
+) error {
+	alignedLen := alignUpU64(uint64(metaLen), PageSize)
+	chunkBytes := alignedLen
+	if s.readPool != nil {
+		if capBytes := uint64(s.readPool.maxLeaseBytes()); capBytes > 0 && capBytes < chunkBytes {
+			chunkBytes = capBytes
+		}
+	}
+
+	readChunk := func(fileOff, step uint64, use func(buf []byte) error) error {
+		var buf []byte
+		if s.readPool != nil {
+			lease, err := s.readPool.Acquire(ctx, 0, int(step))
+			if err != nil {
+				return err
+			}
+			defer lease.Release()
+			buf = lease.Bytes()[:step]
+		} else {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			buf = make([]byte, step)
+		}
+
+		s.metaMu.Lock()
+		if s.closed {
+			s.metaMu.Unlock()
+			return ErrClosed
+		}
+		if s.haltedErr != nil {
+			err := s.haltedErr
+			s.metaMu.Unlock()
+			return err
+		}
+		if s.installing || s.installGen != installGen {
+			s.metaMu.Unlock()
+			return ErrInstallInProgress
+		}
+		if doneFlag != nil && doneFlag.Load() {
+			s.metaMu.Unlock()
+			return ErrClosed
+		}
+		if seg.deleting || seg.deleted || s.segments[segID] != seg {
+			s.metaMu.Unlock()
+			if doneFlag != nil {
+				return ErrClosed
+			}
+			return fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
+		}
+		seg.readPins++
+		s.ioWG.Add(1)
+		s.metaMu.Unlock()
+
+		n, rerr := func() (int, error) {
+			defer s.ioWG.Done()
+			defer s.releaseReadPinEntry(seg)
+			fd, err := s.fdCache.acquire(segName)
+			if err != nil {
+				if !isNonFatalReadErr(err) {
+					return 0, s.latchHalt(err)
+				}
+				return 0, err
+			}
+			defer s.fdCache.release(fd)
+
+			n, rerr := s.preadCounted(fd.file, buf, int64(fileOff), counter)
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				if !isNonFatalReadErr(rerr) {
+					return 0, s.latchHalt(rerr)
+				}
+				return 0, rerr
+			}
+			if !s.cfg.DisableAdvise {
+				if adv, ok := fd.file.(sys.PageCacheAdviser); ok {
+					_ = adv.AdviseDontNeed(int64(fileOff), int64(step))
+				}
+			}
+			return n, nil
+		}()
+		if rerr != nil {
+			return rerr
+		}
+		if uint64(n) < step {
+			return s.latchHalt(fmt.Errorf("%w: truncated sealed segment %d meta index at %d (read=%d want=%d)",
+				ErrCorruptSegment, segID, fileOff, n, step))
+		}
+		return use(buf)
+	}
+
+	var entries []RecordMetaEntry
+	if chunkBytes == alignedLen {
+		// Single aligned pread fast path: verify and decode directly from the
+		// read buffer before releasing the lease, so zero leases/pins/FDs are
+		// held across fn.
+		err := readChunk(metaOff, alignedLen, func(buf []byte) error {
+			var verr error
+			entries, verr = s.verifyAndDecodeMetaIndexBlock(buf, segID, recordCount, validEndOff, metaLen, metaCRC)
+			return verr
+		})
+		if err != nil {
+			return err
+		}
+	} else {
+		raw := make([]byte, alignedLen)
+		for off := uint64(0); off < alignedLen; {
+			if doneFlag != nil && doneFlag.Load() {
+				return ErrClosed
+			}
+			step := chunkBytes
+			if alignedLen-off < step {
+				step = alignedLen - off
+			}
+			if err := readChunk(metaOff+off, step, func(buf []byte) error {
+				copy(raw[off:off+step], buf)
+				return nil
+			}); err != nil {
+				return err
+			}
+			off += step
+		}
+		var err error
+		entries, err = s.verifyAndDecodeMetaIndexBlock(raw, segID, recordCount, validEndOff, metaLen, metaCRC)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, entry := range entries {
+		if doneFlag != nil && doneFlag.Load() {
+			return ErrClosed
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if err := fn(entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) verifyAndDecodeMetaIndexBlock(
+	raw []byte,
+	segID uint64,
+	recordCount uint64,
+	validEndOff uint64,
+	metaLen uint32,
+	metaCRC uint32,
+) ([]RecordMetaEntry, error) {
+	gotCRC := crc32.Checksum(raw[:metaLen], crc32cTable)
+	if gotCRC != metaCRC {
+		return nil, s.latchHalt(fmt.Errorf("%w: segment %d meta index crc mismatch (want=%#x got=%#x)",
+			ErrCorruptSegment, segID, metaCRC, gotCRC))
+	}
+	if !isAllZero(raw[metaLen:]) {
+		return nil, s.latchHalt(fmt.Errorf("%w: segment %d non-zero meta index padding", ErrCorruptSegment, segID))
+	}
+	entries, err := decodeRecordMetaEntries(raw[:metaLen], segID, recordCount, validEndOff)
+	if err != nil {
+		return nil, s.latchHalt(err)
+	}
+	return entries, nil
+}
+
+func (s *Store) forEachSealedRecordChunked(
+	ctx context.Context,
+	tenantID uint64,
+	counter *ReadCounter,
+	seg *segmentEntry,
+	segID uint64,
+	segName string,
+	validEndOff uint64,
+	installGen uint64,
+	doneFlag *atomic.Bool,
+	fn func(Record) error,
+) error {
+	if validEndOff <= HeaderSize {
 		return nil
 	}
 
-	readSpan := alignUpU64(h.validEndOff-HeaderSize, PageSize)
+	readSpan := alignUpU64(validEndOff-HeaderSize, PageSize)
 	chunkBytes := uint64(64 << 10)
-	if h.store.readPool != nil {
-		if capBytes := uint64(h.store.readPool.maxLeaseBytes()); capBytes > 0 && capBytes < chunkBytes {
+	if s.readPool != nil {
+		if capBytes := uint64(s.readPool.maxLeaseBytes()); capBytes > 0 && capBytes < chunkBytes {
 			chunkBytes = capBytes
 		}
 	}
@@ -382,7 +775,7 @@ func (h *RelocateHandle) ForEachRecordContext(ctx context.Context, tenantID uint
 	)
 
 	for fileOff < endTarget {
-		if h.done.Load() {
+		if doneFlag != nil && doneFlag.Load() {
 			return ErrClosed
 		}
 		step := chunkBytes
@@ -390,7 +783,9 @@ func (h *RelocateHandle) ForEachRecordContext(ctx context.Context, tenantID uint
 			step = endTarget - fileOff
 		}
 
-		chunkRecs, nextCarry, nextCarryOff, err := h.readAndDecodeChunk(ctx, tenantID, fileOff, step, carry, carryOff)
+		chunkRecs, nextCarry, nextCarryOff, err := s.readAndDecodeSealedChunk(
+			ctx, tenantID, counter, seg, segID, segName, validEndOff, installGen, doneFlag, fileOff, step, carry, carryOff,
+		)
 		if err != nil {
 			return err
 		}
@@ -398,7 +793,7 @@ func (h *RelocateHandle) ForEachRecordContext(ctx context.Context, tenantID uint
 		carryOff = nextCarryOff
 
 		for _, rec := range chunkRecs {
-			if cbErr := fn(rec.Ref, rec.WALSeq, rec.Meta, rec.Payload); cbErr != nil {
+			if cbErr := fn(rec); cbErr != nil {
 				return cbErr
 			}
 		}
@@ -406,15 +801,28 @@ func (h *RelocateHandle) ForEachRecordContext(ctx context.Context, tenantID uint
 	}
 
 	if len(carry) > 0 {
-		return h.store.latchHalt(fmt.Errorf("%w: trailing truncated record (%d bytes)", ErrCorruptRecord, len(carry)))
+		return s.latchHalt(fmt.Errorf("%w: trailing truncated record (%d bytes)", ErrCorruptRecord, len(carry)))
 	}
 	return nil
 }
 
-func (h *RelocateHandle) readAndDecodeChunk(ctx context.Context, tenantID uint64, fileOff, step uint64, carry []byte, carryOff uint64) ([]Record, []byte, uint64, error) {
+func (s *Store) readAndDecodeSealedChunk(
+	ctx context.Context,
+	tenantID uint64,
+	counter *ReadCounter,
+	seg *segmentEntry,
+	segID uint64,
+	segName string,
+	validEndOff uint64,
+	installGen uint64,
+	doneFlag *atomic.Bool,
+	fileOff, step uint64,
+	carry []byte,
+	carryOff uint64,
+) ([]Record, []byte, uint64, error) {
 	var buf []byte
-	if h.store.readPool != nil {
-		lease, err := h.store.readPool.Acquire(ctx, tenantID, int(step))
+	if s.readPool != nil {
+		lease, err := s.readPool.Acquire(ctx, tenantID, int(step))
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -429,39 +837,46 @@ func (h *RelocateHandle) readAndDecodeChunk(ctx context.Context, tenantID uint64
 		buf = make([]byte, step)
 	}
 
-	h.store.metaMu.Lock()
-	if h.store.closed {
-		h.store.metaMu.Unlock()
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
 		return nil, nil, 0, ErrClosed
 	}
-	if h.store.installing || h.store.installGen != h.installGen {
-		h.store.metaMu.Unlock()
+	if s.installing || s.installGen != installGen {
+		s.metaMu.Unlock()
 		return nil, nil, 0, ErrInstallInProgress
 	}
-	if h.done.Load() || h.seg.deleting || h.seg.deleted || h.store.segments[h.segID] != h.seg {
-		h.store.metaMu.Unlock()
+	if doneFlag != nil && doneFlag.Load() {
+		s.metaMu.Unlock()
 		return nil, nil, 0, ErrClosed
 	}
+	if seg.deleting || seg.deleted || s.segments[segID] != seg {
+		s.metaMu.Unlock()
+		if doneFlag != nil {
+			return nil, nil, 0, ErrClosed
+		}
+		return nil, nil, 0, fmt.Errorf("%w: segment %d", ErrSegmentNotFound, segID)
+	}
 	// Pin the segment for the duration of this chunk's disk read so a concurrent
-	// CommitRelocate/Abort cannot delete the file underneath preadAligned.
-	h.seg.readPins++
-	h.store.ioWG.Add(1)
-	h.store.metaMu.Unlock()
+	// CommitRelocate/Abort/Recycle cannot delete the file underneath preadAligned.
+	seg.readPins++
+	s.ioWG.Add(1)
+	s.metaMu.Unlock()
 
 	n, rerr := func() (int, error) {
-		defer h.store.releaseReadPinEntry(h.seg)
-		defer h.store.ioWG.Done()
-		fd, err := h.store.fdCache.acquire(h.segName)
+		defer s.ioWG.Done()
+		defer s.releaseReadPinEntry(seg)
+		fd, err := s.fdCache.acquire(segName)
 		if err != nil {
 			return 0, err
 		}
-		defer h.store.fdCache.release(fd)
+		defer s.fdCache.release(fd)
 
-		n, rerr := h.store.preadCounted(fd.file, buf, int64(fileOff), h.store.cfg.RelocationReads)
+		n, rerr := s.preadCounted(fd.file, buf, int64(fileOff), counter)
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return 0, h.store.latchHalt(rerr)
+			return 0, s.latchHalt(rerr)
 		}
-		if !h.store.cfg.DisableAdvise {
+		if !s.cfg.DisableAdvise {
 			if adv, ok := fd.file.(sys.PageCacheAdviser); ok {
 				_ = adv.AdviseDontNeed(int64(fileOff), int64(step))
 			}
@@ -473,12 +888,12 @@ func (h *RelocateHandle) readAndDecodeChunk(ctx context.Context, tenantID uint64
 	}
 
 	wantUsable := step
-	if fileOff+wantUsable > h.validEndOff {
-		wantUsable = h.validEndOff - fileOff
+	if fileOff+wantUsable > validEndOff {
+		wantUsable = validEndOff - fileOff
 	}
 	if uint64(n) < wantUsable {
-		return nil, nil, 0, h.store.latchHalt(fmt.Errorf("%w: truncated sealed segment %d at %d (read=%d want=%d)",
-			ErrCorruptSegment, h.segID, fileOff, n, wantUsable))
+		return nil, nil, 0, s.latchHalt(fmt.Errorf("%w: truncated sealed segment %d at %d (read=%d want=%d)",
+			ErrCorruptSegment, segID, fileOff, n, wantUsable))
 	}
 	usable := int(wantUsable)
 
@@ -505,7 +920,7 @@ func (h *RelocateHandle) readAndDecodeChunk(ctx context.Context, tenantID uint64
 				}
 			} else if consumed+4 <= len(window) && binary.LittleEndian.Uint32(window[consumed:consumed+4]) == PadMagic {
 				if consumed+pageRem > len(window) || !isAllZero(window[consumed+4:consumed+pageRem]) {
-					return nil, nil, 0, h.store.latchHalt(fmt.Errorf("%w: corrupt sync pad at offset %d", ErrCorruptRecord, absPos))
+					return nil, nil, 0, s.latchHalt(fmt.Errorf("%w: corrupt sync pad at offset %d", ErrCorruptRecord, absPos))
 				}
 				consumed += pageRem
 				continue
@@ -516,18 +931,18 @@ func (h *RelocateHandle) readAndDecodeChunk(ctx context.Context, tenantID uint64
 		}
 		rh := decodeRecordHeader(window[consumed : consumed+RecordHeaderSize])
 		if rh.Magic != RecordMagic || rh.RecordLen < RecordHeaderSize {
-			return nil, nil, 0, h.store.latchHalt(fmt.Errorf("%w: bad record at offset %d", ErrCorruptRecord, absPos))
+			return nil, nil, 0, s.latchHalt(fmt.Errorf("%w: bad record at offset %d", ErrCorruptRecord, absPos))
 		}
-		if absPos+uint64(rh.RecordLen) > h.validEndOff {
-			return nil, nil, 0, h.store.latchHalt(fmt.Errorf("%w: record length %d exceeds validEndOff %d", ErrCorruptRecord, rh.RecordLen, h.validEndOff))
+		if absPos+uint64(rh.RecordLen) > validEndOff {
+			return nil, nil, 0, s.latchHalt(fmt.Errorf("%w: record length %d exceeds validEndOff %d", ErrCorruptRecord, rh.RecordLen, validEndOff))
 		}
 		if consumed+int(rh.RecordLen) > len(window) {
 			break
 		}
 		recOff := uint32(absPos)
-		rec, decErr := decodeAndVerifyRecord(window[consumed:consumed+int(rh.RecordLen)], h.segID, recOff)
+		rec, decErr := decodeAndVerifyRecord(window[consumed:consumed+int(rh.RecordLen)], segID, recOff)
 		if decErr != nil {
-			return nil, nil, 0, h.store.latchHalt(decErr)
+			return nil, nil, 0, s.latchHalt(decErr)
 		}
 		recs = append(recs, rec)
 		consumed += int(rh.RecordLen)

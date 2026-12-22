@@ -1,6 +1,8 @@
 package coldstore
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -66,6 +68,7 @@ type MaintenanceGCStats struct {
 	SealedByAge              int
 	RecycledSegments         int
 	RelocatedSegments        int
+	DeferredRelocations      int
 	RelocatedLiveBytes       uint64
 	FreedBytes               uint64
 	PrunedGroupCancels       int
@@ -490,7 +493,7 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		sparse := (m.DeadCount > 0 && ratio < cfg.RelocateLiveRatio) || paddingBloated
 		cancelCovered := s.segmentCancelCoveredMetaLocked(seg.SegmentID, m, step3GroupCancels, step3BulkCancels)
 		// A draining segment can reach zero without a copy, but bound the total
-		// wait so trickle drains and nearly empty segments still compact.
+		// wait so trickle-draining sparse segments still compact.
 		checkDrain := sparse && !cancelCovered && cfg.RelocateIdleAge > 0 && m.LiveCount > 0
 		if checkDrain {
 			prev, seen := s.sparseSegments[seg.SegmentID]
@@ -508,10 +511,11 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 			if maxWait/6 != cfg.RelocateIdleAge {
 				maxWait = math.MaxInt64
 			}
-			if now-prev.since < cfg.RelocateIdleAge && now-prev.firstSeen < maxWait && (ratio >= 0.05 || paddingBloated) {
+			if now-prev.since < cfg.RelocateIdleAge && now-prev.firstSeen < maxWait {
+				stats.DeferredRelocations++
 				continue
 			}
-			if now-prev.firstSeen >= maxWait || (ratio < 0.05 && !paddingBloated) {
+			if now-prev.firstSeen >= maxWait {
 				checkDrain = false
 			}
 		}
@@ -561,6 +565,9 @@ func (s *Store) RunMaintenanceGC(ctx context.Context, cfg MaintenanceGCConfig) (
 		if cand.checkDrain {
 			m, ok := s.SegmentManifest(cand.segID)
 			if !ok || m.LiveCount != cand.observedCount {
+				if ok {
+					stats.DeferredRelocations++
+				}
 				continue
 			}
 		}
@@ -797,22 +804,45 @@ func (s *Store) finalizeDeferredRecycles(ctx context.Context, allowFlush bool) (
 	return stats, nil
 }
 
+const proveExactIterMinKeys = 8
+
+// proveSegmentReadBytes returns the disk bytes that proveSegmentFileDead reads
+// to verify a sealed segment: the page-aligned Meta Index Block on v2 segments
+// (at least one page), or the full FileSize on v1 segments that fall back to
+// record scanning.
+func proveSegmentReadBytes(info coldlog.SegmentInfo) uint64 {
+	if info.MetaIndexLen > 0 {
+		n := alignUpU64(uint64(info.MetaIndexLen), coldlog.PageSize)
+		if n < coldlog.PageSize {
+			return coldlog.PageSize
+		}
+		return n
+	}
+	return info.FileSize
+}
+
 // proveDeadSegments returns the segments in segIDs that no live or
 // recovery-needed item references. A manifest LiveCount can drift too low, and
 // without this row verification GC would unlink a segment still needed by a
 // live or deferred-delete pre-cut job.
+const gcMaxVerifySegments = 128
+
 func (s *Store) proveDeadSegments(ctx context.Context, segIDs []uint64, maxBytes uint64) ([]uint64, error) {
 	slices.Sort(segIDs)
 	dead := make([]uint64, 0, len(segIDs))
-	var readBytes uint64
+	var (
+		readBytes uint64
+		verified  int
+	)
 	for _, segID := range segIDs {
 		info, ok := s.coldlog.SegmentInfo(segID)
 		// An earlier tick already proved an EligibleGC segment (a read pin kept it).
-		if !ok || (!info.EligibleGC && readBytes >= maxBytes) {
+		if !ok || (!info.EligibleGC && (readBytes >= maxBytes || verified >= gcMaxVerifySegments)) {
 			continue
 		}
 		if !info.EligibleGC {
-			readBytes += info.FileSize
+			readBytes += proveSegmentReadBytes(info)
+			verified++
 			if proven, err := s.proveSegmentFileDead(ctx, segID); err != nil {
 				return nil, err
 			} else if !proven {
@@ -824,7 +854,7 @@ func (s *Store) proveDeadSegments(ctx context.Context, segIDs []uint64, maxBytes
 	return dead, nil
 }
 
-// proveSegmentFileDead reads the records of a sealed segment for
+// proveSegmentFileDead reads the record metadata of a sealed segment for
 // proveSegmentDead. Any segment that cannot be read stays on disk.
 func (s *Store) proveSegmentFileDead(ctx context.Context, segID uint64) (bool, error) {
 	h, err := s.coldlog.BeginRelocate(segID)
@@ -838,8 +868,8 @@ func (s *Store) proveSegmentFileDead(ctx context.Context, segID uint64) (bool, e
 	}
 	defer h.Abort()
 	dead, err := s.proveSegmentDead(h.Info(), func(visit func(exactKey) error) error {
-		return h.ForEachRecordContext(ctx, 0, func(_ coldlog.PayloadRef, _ uint64, meta, _ []byte) error {
-			qID, itemKey, enqSeq, err := DecodeRecordMeta(meta)
+		return h.ForEachRecordMeta(ctx, func(ent coldlog.RecordMetaEntry) error {
+			qID, itemKey, enqSeq, err := DecodeRecordMeta(ent.Meta)
 			if err != nil {
 				return err
 			}
@@ -850,8 +880,8 @@ func (s *Store) proveSegmentFileDead(ctx context.Context, segID uint64) (bool, e
 		return dead, err
 	}
 	s.reportSegmentCount(segID, "the segment cannot be checked", err)
-	// A corrupt record halts the coldlog; if the coldlog is still healthy,
-	// keep this unreadable segment and allow other segments to be verified.
+	// A corrupt meta index or record halts the coldlog; if the coldlog is still
+	// healthy, keep this unreadable segment and allow other segments to be verified.
 	return false, s.coldlog.HaltedErr()
 }
 
@@ -907,15 +937,29 @@ func (s *Store) proveSegmentDead(info coldlog.SegmentInfo, scan func(visit func(
 		return false, err
 	}
 
-	seenEK := make(map[exactKey]struct{})
-	refs := make(map[coldlog.PayloadRef]ColdItem)
+	capHint := 0
+	if info.RecordCount > 0 {
+		if info.RecordCount > 4096 {
+			capHint = 4096
+		} else {
+			capHint = int(info.RecordCount)
+		}
+	}
+	seenEK := make(map[exactKey]struct{}, capHint)
+	keys := make([]exactKey, 0, capHint)
 	if err := scan(func(ek exactKey) error {
 		if _, dup := seenEK[ek]; dup {
 			return nil
 		}
 		seenEK[ek] = struct{}{}
-		return s.collectSegmentReferences(ek, segID, refs)
+		keys = append(keys, ek)
+		return nil
 	}); err != nil {
+		return false, err
+	}
+
+	refs := make(map[coldlog.PayloadRef]ColdItem)
+	if err := s.collectSegmentReferencesBatch(keys, segID, refs); err != nil {
 		return false, err
 	}
 
@@ -978,19 +1022,12 @@ func (s *Store) proveSegmentDead(info coldlog.SegmentInfo, scan func(visit func(
 	return false, nil
 }
 
-// collectSegmentReferences adds every live in-memory copy (pendingExact,
-// flushingExact, and Single-Cut activeCut/inFlightCut rewrites) and any Pebble
-// 0x7B row of ek that references segID into refs. In-memory copies are checked
-// before Pebble because SST ingest and CommitCheckpointCut remove in-memory
-// copies only after their 0x7B row commits; keying by PayloadRef counts
-// distinct offsets separately while deduplicating a copy transitioning into
-// Pebble with the same PayloadRef.
-func (s *Store) collectSegmentReferences(ek exactKey, segID uint64, refs map[coldlog.PayloadRef]ColdItem) error {
-	s.metaMu.Lock()
-	for _, it := range []*ColdItem{s.pendingExact[ek], s.flushingExact[ek]} {
-		if it != nil && it.Ref.SegmentID == segID {
-			refs[it.Ref] = *it
-		}
+func (s *Store) collectInMemSegmentReferencesMetaLocked(ek exactKey, segID uint64, refs map[coldlog.PayloadRef]ColdItem) {
+	if it := s.pendingExact[ek]; it != nil && it.Ref.SegmentID == segID {
+		refs[it.Ref] = *it
+	}
+	if it := s.flushingExact[ek]; it != nil && it.Ref.SegmentID == segID {
+		refs[it.Ref] = *it
 	}
 	if s.singleCutEnabled {
 		if s.activeCut != nil {
@@ -1004,17 +1041,9 @@ func (s *Store) collectSegmentReferences(ek exactKey, segID uint64, refs map[col
 			}
 		}
 	}
-	s.metaMu.Unlock()
+}
 
-	var kBuf [ExactItemKeyLen]byte
-	raw, ok, err := s.index.Get(EncodeExactItemKey(&kBuf, ek.itemKey, ek.enqueueSeq))
-	if err != nil || !ok {
-		return err
-	}
-	ev, err := DecodeExactItemVal(raw)
-	if err != nil {
-		return err
-	}
+func recordExactValSegmentRef(ek exactKey, ev ExactItemValue, segID uint64, refs map[coldlog.PayloadRef]ColdItem) {
 	if ev.QueueID == ek.queueID && ev.Ref.SegmentID == segID {
 		refs[ev.Ref] = ColdItem{
 			QueueID:    ek.queueID,
@@ -1028,7 +1057,160 @@ func (s *Store) collectSegmentReferences(ek exactKey, segID uint64, refs map[col
 			Ref:        ev.Ref,
 		}
 	}
+}
+
+// collectSegmentReferences adds every live in-memory copy (pendingExact,
+// flushingExact, and Single-Cut activeCut/inFlightCut rewrites) and any Pebble
+// 0x7B row of ek that references segID into refs. In-memory copies are checked
+// before Pebble because SST ingest and CommitCheckpointCut remove in-memory
+// copies only after their 0x7B row commits; keying by PayloadRef counts
+// distinct offsets separately while deduplicating a copy transitioning into
+// Pebble with the same PayloadRef.
+func (s *Store) collectSegmentReferences(ek exactKey, segID uint64, refs map[coldlog.PayloadRef]ColdItem) error {
+	s.metaMu.Lock()
+	s.collectInMemSegmentReferencesMetaLocked(ek, segID, refs)
+	s.metaMu.Unlock()
+
+	var kBuf [ExactItemKeyLen]byte
+	raw, ok, err := s.index.Get(EncodeExactItemKey(&kBuf, ek.itemKey, ek.enqueueSeq))
+	if err != nil || !ok {
+		return err
+	}
+	ev, err := DecodeExactItemVal(raw)
+	if err != nil {
+		return err
+	}
+	recordExactValSegmentRef(ek, ev, segID, refs)
 	return nil
+}
+
+// collectSegmentReferencesBatch checks all keys in one metaMu pass for live
+// in-memory copies, then checks Pebble 0x7B for all keys (using a single
+// bounded forward IndexIter over sorted keys when len(keys) >= 8). Checking
+// every key in Pebble even when found in memory preserves multi-copy manifest
+// repair when a segment holds both a pre-cut 0x7B copy and an uncommitted
+// overlay copy at distinct offsets.
+func (s *Store) collectSegmentReferencesBatch(keys []exactKey, segID uint64, refs map[coldlog.PayloadRef]ColdItem) error {
+	if len(keys) == 0 {
+		return nil
+	}
+
+	s.metaMu.Lock()
+	if s.closed {
+		s.metaMu.Unlock()
+		return ErrClosed
+	}
+	hasInMem := len(s.pendingExact) > 0 || len(s.flushingExact) > 0
+	if !hasInMem && s.singleCutEnabled {
+		hasInMem = (s.activeCut != nil && len(s.activeCut.rewrites) > 0) ||
+			(s.inFlightCut != nil && len(s.inFlightCut.rewrites) > 0)
+	}
+	if hasInMem {
+		for _, ek := range keys {
+			s.collectInMemSegmentReferencesMetaLocked(ek, segID, refs)
+		}
+	}
+	s.metaMu.Unlock()
+
+	if len(keys) < proveExactIterMinKeys {
+		var kBuf [ExactItemKeyLen]byte
+		for _, ek := range keys {
+			raw, ok, err := s.index.Get(EncodeExactItemKey(&kBuf, ek.itemKey, ek.enqueueSeq))
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			ev, err := DecodeExactItemVal(raw)
+			if err != nil {
+				return err
+			}
+			recordExactValSegmentRef(ek, ev, segID, refs)
+		}
+		return nil
+	}
+
+	slices.SortFunc(keys, func(a, b exactKey) int {
+		if c := bytes.Compare(a.itemKey[:], b.itemKey[:]); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.enqueueSeq, b.enqueueSeq); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.queueID, b.queueID)
+	})
+
+	var (
+		firstBuf [ExactItemKeyLen]byte
+		lastBuf  [ExactItemKeyLen]byte
+		xKeyBuf  [ExactItemKeyLen]byte
+	)
+	firstKey := EncodeExactItemKey(&firstBuf, keys[0].itemKey, keys[0].enqueueSeq)
+	last := keys[len(keys)-1]
+	lastKey := EncodeExactItemKey(&lastBuf, last.itemKey, last.enqueueSeq)
+
+	iter, err := s.index.NewIter(firstKey, nextKeyBytes(lastKey))
+	if err != nil {
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = iter.Close()
+		}
+	}()
+
+	var (
+		valid     bool
+		curKey    []byte
+		hasCurVal bool
+		curEV     ExactItemValue
+	)
+	for _, ek := range keys {
+		target := EncodeExactItemKey(&xKeyBuf, ek.itemKey, ek.enqueueSeq)
+		if valid {
+			c := bytes.Compare(curKey, target)
+			if c > 0 {
+				continue
+			}
+			if c < 0 {
+				valid = iter.SeekGE(target)
+				if !valid {
+					break
+				}
+				curKey = iter.LogicalKey()
+				hasCurVal = false
+			}
+		} else {
+			valid = iter.SeekGE(target)
+			if !valid {
+				break
+			}
+			curKey = iter.LogicalKey()
+			hasCurVal = false
+		}
+		if !bytes.Equal(curKey, target) {
+			continue
+		}
+		if !hasCurVal {
+			ev, derr := DecodeExactItemVal(iter.Value())
+			if derr != nil {
+				return derr
+			}
+			curEV = ev
+			hasCurVal = true
+		}
+		recordExactValSegmentRef(ek, curEV, segID, refs)
+	}
+
+	ierr := iter.Error()
+	closed = true
+	cerr := iter.Close()
+	if ierr != nil {
+		return ierr
+	}
+	return cerr
 }
 
 const (

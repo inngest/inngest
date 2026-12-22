@@ -819,6 +819,144 @@ func TestEnvelopeCodecRejectsMalformedInputs(t *testing.T) {
 	}
 }
 
+func TestPatchEnvelopeFirstSeq(t *testing.T) {
+	cases := []struct {
+		name       string
+		partID     PartitionID
+		epoch      OwnershipEpoch
+		batchCount uint32
+		payload    []byte
+		seqs       []PartitionSeq
+	}{
+		{
+			name:       "single_op_empty_payload",
+			partID:     1,
+			epoch:      1,
+			batchCount: 1,
+			payload:    nil,
+			seqs:       []PartitionSeq{1, 2, 42, math.MaxUint64 - 1, math.MaxUint64},
+		},
+		{
+			name:       "multi_op_with_payload",
+			partID:     0x0102030405060708,
+			epoch:      0x1112131415161718,
+			batchCount: 16,
+			payload:    []byte("deferred-enqueue-batch-payload-bytes"),
+			seqs:       []PartitionSeq{1, 7, 100000, math.MaxUint64 - 15},
+		},
+		{
+			name:       "max_batch_boundary",
+			partID:     99,
+			epoch:      3,
+			batchCount: math.MaxUint32,
+			payload:    []byte{0x00, 0xFF, 0xAA, 0x55},
+			seqs:       []PartitionSeq{1, 500, PartitionSeq(math.MaxUint64 - uint64(math.MaxUint32) + 1)},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			placeholder := MutationEnvelope{
+				PartitionID:    tc.partID,
+				OwnershipEpoch: tc.epoch,
+				FirstSeq:       1,
+				BatchCount:     tc.batchCount,
+				Payload:        tc.payload,
+			}
+			raw, err := EncodeEnvelope(placeholder)
+			if err != nil {
+				t.Fatalf("EncodeEnvelope(placeholder): %v", err)
+			}
+
+			for _, seq := range tc.seqs {
+				if err := PatchEnvelopeFirstSeq(raw, seq); err != nil {
+					t.Fatalf("PatchEnvelopeFirstSeq(%d): %v", seq, err)
+				}
+				wantEnv := placeholder
+				wantEnv.FirstSeq = seq
+				wantRaw, err := EncodeEnvelope(wantEnv)
+				if err != nil {
+					t.Fatalf("EncodeEnvelope(want seq=%d): %v", seq, err)
+				}
+				if !bytes.Equal(raw, wantRaw) {
+					t.Fatalf("patched bytes for seq=%d differ from EncodeEnvelope:\n got: %x\nwant: %x", seq, raw, wantRaw)
+				}
+				dec, err := DecodeEnvelope(raw, false)
+				if err != nil {
+					t.Fatalf("DecodeEnvelope(seq=%d): %v", seq, err)
+				}
+				if dec.PartitionID != wantEnv.PartitionID ||
+					dec.OwnershipEpoch != wantEnv.OwnershipEpoch ||
+					dec.FirstSeq != wantEnv.FirstSeq ||
+					dec.BatchCount != wantEnv.BatchCount ||
+					!bytes.Equal(dec.Payload, wantEnv.Payload) {
+					t.Fatalf("decoded patched envelope mismatch: got %+v, want %+v", dec, wantEnv)
+				}
+			}
+		})
+	}
+
+	// Reject malformed buffers, invalid FirstSeq, and FirstSeq + BatchCount - 1
+	// overflow without mutating raw.
+	validEnv := MutationEnvelope{
+		PartitionID:    7,
+		OwnershipEpoch: 3,
+		FirstSeq:       10,
+		BatchCount:     4,
+		Payload:        []byte("payload"),
+	}
+	validRaw, err := EncodeEnvelope(validEnv)
+	if err != nil {
+		t.Fatalf("EncodeEnvelope: %v", err)
+	}
+	clone := func(src []byte) []byte {
+		out := make([]byte, len(src))
+		copy(out, src)
+		return out
+	}
+
+	errCases := []struct {
+		name    string
+		raw     func() []byte
+		seq     PartitionSeq
+		wantErr error
+	}{
+		{name: "nil_raw", raw: func() []byte { return nil }, seq: 5, wantErr: ErrShortBuffer},
+		{name: "short_raw", raw: func() []byte { return clone(validRaw[:EnvelopeHeaderSize-1]) }, seq: 5, wantErr: ErrShortBuffer},
+		{name: "version_zero", raw: func() []byte { b := clone(validRaw); b[0] = 0; return b }, seq: 5, wantErr: ErrUnsupportedEnvelopeVersion},
+		{name: "future_version", raw: func() []byte { b := clone(validRaw); b[0] = EnvelopeVersion + 1; return b }, seq: 5, wantErr: ErrUnsupportedEnvelopeVersion},
+		{name: "zero_partition_id", raw: func() []byte { b := clone(validRaw); binary.BigEndian.PutUint64(b[1:9], 0); return b }, seq: 5, wantErr: ErrInvalidPartitionID},
+		{name: "zero_epoch", raw: func() []byte { b := clone(validRaw); binary.BigEndian.PutUint64(b[9:17], 0); return b }, seq: 5, wantErr: ErrInvalidOwnershipEpoch},
+		{name: "zero_first_seq", raw: func() []byte { return clone(validRaw) }, seq: 0, wantErr: ErrInvalidPartitionSeq},
+		{name: "zero_batch_count", raw: func() []byte { b := clone(validRaw); binary.BigEndian.PutUint32(b[25:29], 0); return b }, seq: 5, wantErr: ErrInvalidBatchCount},
+		{name: "overflow_by_1", raw: func() []byte { return clone(validRaw) }, seq: math.MaxUint64 - 2, wantErr: ErrPartitionSeqOverflow},
+		{name: "overflow_max_seq_batch2", raw: func() []byte {
+			b := clone(validRaw)
+			binary.BigEndian.PutUint32(b[25:29], 2)
+			return b
+		}, seq: math.MaxUint64, wantErr: ErrPartitionSeqOverflow},
+		{name: "overflow_max_uint32_batch", raw: func() []byte {
+			b := clone(validRaw)
+			binary.BigEndian.PutUint32(b[25:29], math.MaxUint32)
+			return b
+		}, seq: PartitionSeq(math.MaxUint64 - uint64(math.MaxUint32) + 2), wantErr: ErrPartitionSeqOverflow},
+	}
+
+	for _, tc := range errCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			buf := tc.raw()
+			before := clone(buf)
+			err := PatchEnvelopeFirstSeq(buf, tc.seq)
+			if !errors.Is(err, ErrInvalidEnvelope) || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("PatchEnvelopeFirstSeq = %v, want ErrInvalidEnvelope + %v", err, tc.wantErr)
+			}
+			if !bytes.Equal(buf, before) {
+				t.Fatalf("PatchEnvelopeFirstSeq mutated raw on error:\n got: %x\nwant: %x", buf, before)
+			}
+		})
+	}
+}
+
 func TestZeroAllocHotPathsAndRejections(t *testing.T) {
 	env := MutationEnvelope{
 		PartitionID:    123,
@@ -881,6 +1019,23 @@ func TestZeroAllocHotPathsAndRejections(t *testing.T) {
 		}},
 		{name: "DecodeEnvelope_zeroCopy_reject", fn: func() {
 			_, _ = DecodeEnvelope(badPart, true)
+		}},
+		{name: "PatchEnvelopeFirstSeq_ok", fn: func() {
+			if err := PatchEnvelopeFirstSeq(raw, env.FirstSeq); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "PatchEnvelopeFirstSeq_short", fn: func() {
+			_ = PatchEnvelopeFirstSeq(shortBuf, 1)
+		}},
+		{name: "PatchEnvelopeFirstSeq_badver", fn: func() {
+			_ = PatchEnvelopeFirstSeq(badVer, 1)
+		}},
+		{name: "PatchEnvelopeFirstSeq_zero_seq", fn: func() {
+			_ = PatchEnvelopeFirstSeq(raw, 0)
+		}},
+		{name: "PatchEnvelopeFirstSeq_overflow", fn: func() {
+			_ = PatchEnvelopeFirstSeq(raw, math.MaxUint64)
 		}},
 	}
 
@@ -1051,6 +1206,12 @@ func BenchmarkPartitionHotValidatorsAndCodecs(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			_, _ = DecodeEnvelope(raw, true)
+		}
+	})
+	b.Run("PatchEnvelopeFirstSeq", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = PatchEnvelopeFirstSeq(raw, env.FirstSeq)
 		}
 	})
 }
