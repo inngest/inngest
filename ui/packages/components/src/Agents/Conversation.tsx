@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import { Link } from '@inngest/components/Link/Link';
 import { cn } from '@inngest/components/utils/classNames';
 
 import { AgentIcon } from './AgentIcon';
@@ -36,7 +35,7 @@ export type Rows = Selection & {
   // Rows the reader has opened or closed; the rest follow their default.
   openRows: Record<string, boolean>;
   setOpenRow: (key: string, open: boolean) => void;
-  getThreadHref?: (threadKey: string) => string;
+  getEventHref?: (eventId: string) => string;
 };
 
 // The grey fill that bleeds 8px past a row, behind what it holds.
@@ -103,7 +102,6 @@ function Row({
   open,
   onToggle,
   onClick,
-  link,
   first,
 }: {
   id: string;
@@ -118,7 +116,6 @@ function Row({
   open?: boolean;
   onToggle?: () => void;
   onClick: () => void;
-  link?: React.ReactNode;
   first: boolean;
 }) {
   const failed = status === 'FAILED';
@@ -148,7 +145,6 @@ function Row({
         </span>
         <span className="text-subtle min-w-0 flex-1 truncate">{text}</span>
       </button>
-      {link}
       <span className="text-muted w-14 shrink-0 text-right font-mono text-xs">{duration(ms)}</span>
       <span className="w-4 shrink-0">
         {onToggle && (
@@ -239,7 +235,6 @@ function ToolRow({
   const expandable = children.length > 0 || retried;
   const { open, toggle } = useOpen(rows, call.key, call.status);
   const name = call.agentAddress ? call.agentAddress.split('/').pop() ?? call.name : call.name;
-  const nested = children.find((run) => run.threadKey !== rows.thread.key);
 
   return (
     <>
@@ -256,19 +251,6 @@ function ToolRow({
         onToggle={expandable ? toggle : undefined}
         onClick={() => rows.onSelect(call.key)}
         first={first}
-        link={
-          open &&
-          nested &&
-          rows.getThreadHref && (
-            <Link
-              to={rows.getThreadHref(nested.threadKey)}
-              onClick={(event: React.MouseEvent) => event.stopPropagation()}
-              className={cn('shrink-0 whitespace-nowrap no-underline', linkClass)}
-            >
-              Open nested thread
-            </Link>
-          )
-        }
       />
       {expandable && open && children.length > 0 && (
         <Nest failed={call.status === 'FAILED'}>
@@ -444,6 +426,12 @@ function Node({
   );
 }
 
+// The thread's entry for an event carries the event's ID.
+function eventId(message: ThreadMessage): string | undefined {
+  const id = (message.raw as { id?: unknown } | null)?.id;
+  return typeof id === 'string' && /^[0-9A-Z]{26}$/.test(id) ? id : undefined;
+}
+
 export function RunCard({
   run,
   collapsed,
@@ -459,6 +447,10 @@ export function RunCard({
   const first = run.items.find((item): item is ThreadMessage => item.kind === 'message');
   const runError = run.error && !turnsOf(run).some((turn) => turn.error === run.error);
   const trailing = run.status === 'RUNNING' || runError;
+  const trigger = first && eventId(first);
+  // A message another agent of this thread sent is that agent's, not the user's.
+  const sender = (message: ThreadMessage) =>
+    rows.thread.runs.find((r) => r.functionSlug === message.from.replace('/', '-'))?.agent;
 
   return (
     <PanelCard>
@@ -471,25 +463,40 @@ export function RunCard({
           !collapsed && cn('border-b', hairline)
         )}
       >
-        <Chevron
-          open={!collapsed}
-          label={collapsed ? 'Expand run' : 'Collapse run'}
-          onClick={onToggle}
-        />
-        <button
-          type="button"
-          aria-pressed={selected === run.key}
-          className={cn('flex min-w-0 items-center gap-2.5 rounded text-left', focusRing)}
-        >
-          <StatusLabel status={run.status} />
-          <span className="text-basis truncate font-mono text-sm">{run.id}</span>
-        </button>
-        <div className="ml-auto flex gap-8">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Chevron
+            open={!collapsed}
+            label={collapsed ? 'Expand run' : 'Collapse run'}
+            onClick={onToggle}
+          />
+          <button
+            type="button"
+            aria-pressed={selected === run.key}
+            className={cn('flex min-w-0 items-center gap-2.5 rounded text-left', focusRing)}
+          >
+            <StatusLabel status={run.status} />
+            <span className="text-basis truncate font-mono text-sm">{run.id}</span>
+          </button>
+        </div>
+        <div className="ml-auto flex min-w-0 flex-wrap justify-end gap-x-8 gap-y-2">
           {first && (
-            <Meta label="Triggered by" className="w-28">
-              <span className="font-mono" title={first.from}>
-                {first.from}
-              </span>
+            <Meta label="Triggered by" className="w-[220px]">
+              {trigger && rows.getEventHref ? (
+                <a
+                  href={rows.getEventHref(trigger)}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={`${first.from} ${trigger}`}
+                  onClick={(event) => event.stopPropagation()}
+                  className={cn('hover:text-link font-mono hover:underline', focusRing)}
+                >
+                  {trigger}
+                </a>
+              ) : (
+                <span className="font-mono" title={first.from}>
+                  {trigger ?? first.from}
+                </span>
+              )}
             </Meta>
           )}
           <Meta label="Started" className="w-[60px]">
@@ -513,16 +520,19 @@ export function RunCard({
         <div className="px-4 pt-4">
           {items.map((item, index) => {
             const last = index === items.length - 1 && !trailing;
+            const from = item.kind === 'message' ? sender(item) : undefined;
             return item.kind === 'message' ? (
               <Node
                 key={item.key}
                 last={last}
                 selected={selected === item.key}
-                icon={<IconBox kind="user" size="medium" />}
+                icon={<IconBox kind={from ? 'agent' : 'user'} size="medium" />}
               >
                 <div id={item.key} className="flex items-baseline gap-2">
-                  <span className="text-basis font-medium">User</span>
-                  <span className="text-muted truncate text-xs">{item.from}</span>
+                  <span className={cn('text-basis', from ? 'font-mono' : 'font-medium')}>
+                    {from ?? 'User'}
+                  </span>
+                  <span className="text-muted truncate text-xs">{from ? 'Reply' : item.from}</span>
                 </div>
                 <button
                   type="button"

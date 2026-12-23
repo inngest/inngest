@@ -32,7 +32,6 @@ function ThreadPage() {
               key={key}
               thread={data}
               getRunHref={(runID) => pathCreator.runPopout({ runID })}
-              getThreadHref={(thread) => pathCreator.thread({ thread })}
             />
           ) : isPending ? null : (
             <p className="text-muted p-6 text-sm">
