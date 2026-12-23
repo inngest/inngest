@@ -380,7 +380,9 @@ function ToolRow({
 }) {
   const children = childRuns(rows.thread, call);
   const retried = call.attempts.length > 1;
-  const expandable = children.length > 0 || retried;
+  // A row whose agent's steps are all filtered out has nothing to open.
+  const shown = children.filter((run) => !rows.matching || rows.matching.has(run.key));
+  const expandable = shown.length > 0 || retried;
   const status = call.status;
   const { open, toggle } = useOpen(rows, call.key, status);
   // The thread the started agent works in, which has a page of its own.
@@ -419,9 +421,9 @@ function ToolRow({
           )
         }
       />
-      {expandable && open && children.length > 0 && (
+      {open && shown.length > 0 && (
         <Nest failed={status === 'FAILED'}>
-          {children.map((run) => (
+          {shown.map((run) => (
             <ChildRun key={run.key} run={run} depth={depth + 1} rows={rows} />
           ))}
         </Nest>
@@ -433,7 +435,6 @@ function ToolRow({
 
 // An agent this one started: its steps, and what it said only when it took none.
 function ChildRun({ run, depth, rows }: { run: ThreadRun; depth: number; rows: Rows }) {
-  if (rows.matching && !rows.matching.has(run.key)) return null;
   const turns = visibleTurns(run, rows.matching);
   const calls = turns.flatMap((turn) => turn.toolCalls);
   return (
