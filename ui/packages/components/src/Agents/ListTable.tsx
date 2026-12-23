@@ -167,7 +167,8 @@ export function ListTable<T>({
   view?: string;
 }) {
   const [localSort, setSort] = useState<ListSort | undefined>(defaultSort);
-  const sort = controlledSort ?? localSort;
+  // A link can name a column that is not there.
+  const sort = allColumns.some((c) => c.id === controlledSort?.id) ? controlledSort : localSort;
   const tray = useRef<HTMLElement>(null);
   const [width, setWidth] = useState(Infinity);
   useLayoutEffect(() => {

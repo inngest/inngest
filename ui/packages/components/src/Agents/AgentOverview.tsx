@@ -14,6 +14,7 @@ import {
   StatCards,
   cost,
   linkClass,
+  withChosen,
 } from './primitives';
 import { defaultThreadFilters, defaultTime, timeOptions, type ThreadFilters } from './threadsQuery';
 import type { ThreadStatus, ThreadSummary } from './types';
@@ -195,14 +196,17 @@ export function AgentOverview({
           options={statusOptions}
           onChange={(status) => set({ status })}
         />
-        {agent.tools.length > 0 && (
+        {(agent.tools.length > 0 || filters.tool) && (
           <FilterSelect
             label="Tool"
             value={filters.tool ?? ''}
-            options={[
-              { value: '', label: 'All' },
-              ...agent.tools.map((t) => ({ value: t.name, label: t.name })),
-            ]}
+            options={withChosen(
+              [
+                { value: '', label: 'All' },
+                ...agent.tools.map((t) => ({ value: t.name, label: t.name })),
+              ],
+              filters.tool ?? ''
+            )}
             onChange={(tool) => set({ tool })}
           />
         )}

@@ -278,6 +278,12 @@ export function Field({
 
 export type FilterOption = { value: string; label: string };
 
+// A filter from a link can name what is not on offer; it must not read as "All".
+export function withChosen(options: FilterOption[], value: string): FilterOption[] {
+  if (!value || options.some((option) => option.value === value)) return options;
+  return [...options, { value, label: value }];
+}
+
 // "Label | value v" filter, as in the lists' filter bars.
 export function FilterSelect({
   label,

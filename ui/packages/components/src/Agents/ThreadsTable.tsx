@@ -15,6 +15,7 @@ import {
   duration,
   linkClass,
   percent,
+  withChosen,
   type FilterOption,
 } from './primitives';
 import { shortId, shortThreadKey } from './threadShared';
@@ -327,7 +328,7 @@ export function ThreadsTable({
           <FilterSelect
             label="Agent"
             value={filters.agent}
-            options={agentOptions}
+            options={withChosen(agentOptions, filters.agent)}
             onChange={(agent) => set({ agent })}
           />
         )}
@@ -335,7 +336,7 @@ export function ThreadsTable({
           <FilterSelect
             label="Tool"
             value={filters.tool ?? ''}
-            options={toolOptions}
+            options={withChosen(toolOptions, filters.tool ?? '')}
             onChange={(tool) => set({ tool })}
           />
         )}

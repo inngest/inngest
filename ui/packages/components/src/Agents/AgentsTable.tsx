@@ -17,6 +17,7 @@ import {
   duration,
   linkClass,
   percent,
+  withChosen,
 } from './primitives';
 import { defaultTime, timeOptions, type ThreadTotals } from './threadsQuery';
 
@@ -213,7 +214,7 @@ export function AgentsTable({
         <FilterSelect
           label="Tool"
           value={tool}
-          options={toolOptions}
+          options={withChosen(toolOptions, tool)}
           onChange={(tool) => set({ tool })}
         />
         <FilterSearch value={search} onChange={setSearch} placeholder="Search by agent name" />
