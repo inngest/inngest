@@ -48,6 +48,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   tags: { name: "Sandboxes"    description: "Create and manage isolated compute sandboxes" }
   tags: { name: "Builds"       description: "Build images for sandboxes and compute" }
   tags: { name: "Deploys"      description: "Deploy apps to compute" }
+  tags: { name: "Compute"      description: "Read the logs of compute builds, apps and sandboxes" }
   tags: { name: "Experiments"  description: "Inspect experiment variants and aggregates" }
   tags: { name: "Sessions"     description: "Inspect session-grouped runs" }
   tags: { name: "Partner API"  description: "Partner account management" }
@@ -1534,6 +1535,17 @@ service V2 {
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       summary: "Cancel an unfinished deploy"
       tags: "Deploys" tags: "Beta"
+      security: { security_requirement: { key: "BearerAuth" value: {} } }
+    };
+  }
+
+  rpc ListComputeLogs(ListComputeLogsRequest) returns (ListComputeLogsResponse) {
+    option (google.api.http) = { get: "/compute/logs" };
+    option (authz) = { require_authz: true permission: "compute_logs:read:list" };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      summary: "List compute logs"
+      description: "Lists the lines that Inngest compute workloads in the environment printed, oldest first: hosted app instances (APP), image builds of apps (BUILD), the sync that runs a new build once to register its functions (DEPLOY), and sandboxes (SANDBOX). Lines printed together can share a timestamp, so keep the returned order. from is required, and one window covers at most 7 days; lines are kept for 30 days and appear a few seconds after they are printed. Pass page.cursor as cursor, with the same filters, to read the next page; a line that arrives after a page has passed its timestamp is not returned by later pages, so read windows that end a minute or more in the past for a complete listing. Lines have no log levels; stream is the only signal. The dev server returns 501."
+      tags: "Compute" tags: "Beta"
       security: { security_requirement: { key: "BearerAuth" value: {} } }
     };
   }
@@ -5291,6 +5303,93 @@ message FunctionPauseResult {
     Function function = 2;
     Error error = 3;
   }
+}
+
+enum ComputeLogKind {
+  COMPUTE_LOG_KIND_UNSPECIFIED = 0;
+  // A hosted app instance, serve or connect.
+  COMPUTE_LOG_KIND_APP = 1;
+  // The image build of an app.
+  COMPUTE_LOG_KIND_BUILD = 2;
+  // The sync that runs a new build once to register its functions.
+  COMPUTE_LOG_KIND_DEPLOY = 3;
+  COMPUTE_LOG_KIND_SANDBOX = 4;
+}
+
+enum ComputeLogStream {
+  COMPUTE_LOG_STREAM_UNSPECIFIED = 0;
+  COMPUTE_LOG_STREAM_STDOUT = 1;
+  COMPUTE_LOG_STREAM_STDERR = 2;
+}
+
+message ListComputeLogsRequest {
+  optional string cursor = 1 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "page.cursor from the previous response. Reuse the same filters."
+    }
+  ];
+  optional int32 limit = 2 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Number of lines per page (min: 1, max: 1000). Zero uses the default."
+      default: "200"
+    }
+  ];
+  google.protobuf.Timestamp from = 3 [
+    (google.api.field_behavior) = REQUIRED,
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Inclusive lower bound on the line timestamp. At most 7 days before until."
+    }
+  ];
+  optional google.protobuf.Timestamp until = 4 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Exclusive upper bound on the line timestamp. Defaults to the current time. The effective window is returned in metadata.timeRange."
+    }
+  ];
+  repeated string kind = 5 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Only lines of these kinds, using response kind values: APP, BUILD, DEPLOY, or SANDBOX. Repeat to match any of them. Omit to read every kind."
+    }
+  ];
+  optional string stream = 6 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Only lines from this stream, using response stream values: STDOUT or STDERR."
+    }
+  ];
+  optional string instance_id = 7 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Only lines from this workload, a UUID from instanceId."
+    }
+  ];
+  optional string build_id = 8 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Only lines from the workloads of this build: its builder (BUILD), its sync (DEPLOY), and the app instances that ran it (APP)."
+    }
+  ];
+  optional string search = 9 [
+    (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+      description: "Only lines that contain this text, ignoring case. Slow on wide windows."
+    }
+  ];
+}
+
+message ComputeLogLine {
+  google.protobuf.Timestamp timestamp = 1;
+  ComputeLogKind kind = 2;
+  ComputeLogStream stream = 3;
+  // body is the raw line, without its newline.
+  string body = 4;
+  // instance_id is the workload that printed the line.
+  string instance_id = 5;
+  // partial is true when the line continues in the next line from the same
+  // instance and stream: the node split a line longer than 16 KiB, and this
+  // is not its last piece, or flushed it without a newline.
+  bool partial = 6;
+}
+
+message ListComputeLogsResponse {
+  repeated ComputeLogLine data = 1;
+  ResponseMetadata metadata = 2;
+  Page page = 3;
 }
 
 message ListEventsRequest {

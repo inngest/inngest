@@ -42,8 +42,9 @@ func (cli *Client) ImageLoad(ctx context.Context, input io.Reader, loadOpts ...I
 		query["platform"] = p
 	}
 
-	headers := http.Header{"Content-Type": {"application/x-tar"}}
-	resp, err := cli.postRaw(ctx, "/images/load", query, headers, input)
+	resp, err := cli.postRaw(ctx, "/images/load", query, input, http.Header{
+		"Content-Type": {"application/x-tar"},
+	})
 	if err != nil {
 		return nil, err
 	}

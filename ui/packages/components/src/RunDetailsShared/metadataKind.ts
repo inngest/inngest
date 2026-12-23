@@ -8,8 +8,8 @@ export type MetadataKindRef = {
 };
 
 // Span metadata kinds arrive either full (`inngest.score`, `userland.foo`) or,
-// from the ClickHouse/DuckDB trace stores, w/o their prefix (`score`, `foo`)
-// plus isUser. This returns the full kind either way, so match kinds through it.
+// from the DuckDB trace store, w/o their prefix (`score`, `foo`) plus isUser.
+// This returns the full kind either way, so match kinds through it.
 export function canonicalMetadataKind({ kind, isUser }: MetadataKindRef): string {
   if (isUser === undefined || isUser === null) {
     if (kind.startsWith(KindPrefixInngest) || kind.startsWith(KindPrefixUserland)) {

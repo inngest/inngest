@@ -2,11 +2,8 @@ package main
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 
-	chinsights "github.com/inngest/inngest/pkg/clickhouse/insights"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,19 +73,4 @@ func TestSchemaDumpIsValidJSON(t *testing.T) {
 	var roundTripped schemaDump
 	require.NoError(t, json.Unmarshal(b, &roundTripped))
 	require.Equal(t, dump, roundTripped)
-}
-
-func TestClickHouseSchemaMatchesGeneratedJSON(t *testing.T) {
-	dump := chinsights.StaticSchema()
-	require.Len(t, dump.Tables, 6)
-	require.NotEmpty(t, dump.Functions)
-
-	want, err := json.MarshalIndent(dump, "", "  ")
-	require.NoError(t, err)
-	want = append(want, '\n')
-
-	genPath := filepath.Join("..", "..", "ui", "apps", "dev-server-ui", "src", "components", "Insights", "insightsSchema.generated.json")
-	got, err := os.ReadFile(genPath)
-	require.NoError(t, err)
-	require.Equal(t, string(want), string(got), "insightsSchema.generated.json is out of date; run `make insights-schema`")
 }

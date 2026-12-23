@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -62,7 +60,6 @@ func NewAPI(o Options) (chi.Router, error) {
 		config:         o.Config,
 		handler:        o.EventHandler,
 		log:            logger,
-		server:         &atomic.Pointer[http.Server]{},
 		localEventKeys: o.LocalEventKeys,
 		requireKeys:    o.RequireKeys,
 	}
@@ -93,7 +90,7 @@ type API struct {
 	handler EventHandler
 	log     logger.Logger
 
-	server *atomic.Pointer[http.Server]
+	server *http.Server
 
 	// localEventKeys are the keys used to send events to the local event API
 	// from an app. If this is set, only keys that match one of these values
@@ -111,46 +108,32 @@ func (a *API) AddRoutes() {
 }
 
 func (a *API) Start(ctx context.Context) error {
-	if a.server == nil {
-		a.server = &atomic.Pointer[http.Server]{}
+	a.server = &http.Server{
+		Addr:    fmt.Sprintf("%s:%d", a.config.EventAPI.Addr, a.config.EventAPI.Port),
+		Handler: a.Router,
 	}
-	srv := &http.Server{
-		Addr:        fmt.Sprintf("%s:%d", a.config.EventAPI.Addr, a.config.EventAPI.Port),
-		Handler:     a.Router,
-		BaseContext: func(net.Listener) context.Context { return ctx },
-	}
-	a.server.Store(srv)
+	a.log.Info("starting server", "addr", a.server.Addr)
 
-	a.log.Info("starting server", "addr", srv.Addr)
-
-	lerrChan := make(chan error, 1)
+	lerrChan := make(chan error)
 	go func() {
-		lerrChan <- srv.ListenAndServe()
+		lerrChan <- a.server.ListenAndServe()
 	}()
 
 	select {
 	case <-ctx.Done():
 		a.log.Info("shutting down server")
-		return srv.Shutdown(ctx)
+		return a.server.Shutdown(ctx)
 	case err := <-lerrChan:
 		return err
 	}
 }
 
-func (a *API) Stop(ctx context.Context) error {
+func (a API) Stop(ctx context.Context) error {
 	if a.server == nil {
 		return nil
 	}
-	srv := a.server.Load()
-	if srv == nil {
-		return nil
-	}
 
-	if err := srv.Shutdown(ctx); err != nil {
-		a.log.Warn("graceful server shutdown timed out, forcing close", "error", err)
-		return srv.Close()
-	}
-	return nil
+	return a.server.Shutdown(ctx)
 }
 
 func (a API) HealthCheck(w http.ResponseWriter, r *http.Request) {

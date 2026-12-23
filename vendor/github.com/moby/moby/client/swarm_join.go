@@ -23,14 +23,16 @@ type SwarmJoinResult struct {
 
 // SwarmJoin joins the swarm.
 func (cli *Client) SwarmJoin(ctx context.Context, options SwarmJoinOptions) (SwarmJoinResult, error) {
-	resp, err := cli.post(ctx, "/swarm/join", nil, nil, swarm.JoinRequest{
+	req := swarm.JoinRequest{
 		ListenAddr:    options.ListenAddr,
 		AdvertiseAddr: options.AdvertiseAddr,
 		DataPathAddr:  options.DataPathAddr,
 		RemoteAddrs:   options.RemoteAddrs,
 		JoinToken:     options.JoinToken,
 		Availability:  options.Availability,
-	})
+	}
+
+	resp, err := cli.post(ctx, "/swarm/join", nil, req, nil)
 	defer ensureReaderClosed(resp)
 	return SwarmJoinResult{}, err
 }

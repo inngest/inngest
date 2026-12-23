@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	chdriver "github.com/inngest/inngest/pkg/clickhouse/driver"
 	"github.com/inngest/inngest/pkg/coreapi/graph/models"
 	"github.com/inngest/inngest/pkg/duckdb/insights"
 	"github.com/stretchr/testify/require"
@@ -19,16 +18,6 @@ func TestInsightsErrorsWhenDuckDBNil(t *testing.T) {
 	_, err := qr.Insights(context.Background(), "SELECT run_id FROM runs")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "--duckdb")
-}
-
-func TestInsightsClickHouseRequiresReadOnlyDSN(t *testing.T) {
-	r := &Resolver{ClickHouse: &chdriver.Handle{Mode: chdriver.ModeRemote, ReadOnly: nil}}
-	qr := r.Query().(*queryResolver)
-
-	res, err := qr.Insights(context.Background(), "SELECT id FROM runs")
-	require.Nil(t, res)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "--clickhouse-readonly-dsn")
 }
 
 // TestInsightsRecoversPanics pins that a panic anywhere in the insights
