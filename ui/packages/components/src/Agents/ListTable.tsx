@@ -158,7 +158,8 @@ export function ListTable<T>({
   isLoading?: boolean;
   empty: React.ReactNode;
   defaultSort?: ListSort;
-  // When set, the caller orders the rows and the table only shows the state.
+  // When set, the caller holds the sort. It also orders the rows of columns
+  // without a `sortValue`.
   sort?: ListSort;
   onSortChange?: (sort: ListSort) => void;
   footer?: React.ReactNode;
@@ -180,11 +181,11 @@ export function ListTable<T>({
   }, []);
   const columns = fitColumns(allColumns, width, sort?.id);
   const canSort = (column: ListColumn<T>) =>
-    onSortChange ? Boolean(column.sortable) : Boolean(column.sortValue);
+    Boolean(column.sortValue || (onSortChange && column.sortable));
 
   const sorted = useMemo(() => {
     const column = columns.find((c) => c.id === sort?.id);
-    if (onSortChange || !sort || !column?.sortValue) return rows;
+    if (!sort || !column?.sortValue) return rows;
     const value = column.sortValue;
     return [...rows].sort((a, b) => {
       const av = value(a);
@@ -192,7 +193,7 @@ export function ListTable<T>({
       const result = av < bv ? -1 : av > bv ? 1 : 0;
       return sort.desc ? -result : result;
     });
-  }, [rows, columns, sort, onSortChange]);
+  }, [rows, columns, sort]);
 
   const { still, hold, release } = useStillRows(
     sorted,

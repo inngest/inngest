@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { cn } from '@inngest/components/utils/classNames';
 
-import { ListTable, type ListColumn } from './ListTable';
+import { ListTable, type ListColumn, type ListSort } from './ListTable';
 import { useSearchDraft } from './ThreadsTable';
 import { NoAgents } from './ZeroStates';
 import type { AgentSummary } from './agentTypes';
@@ -125,6 +125,9 @@ type Props = {
   onViewFailed: () => void;
   filters: AgentFilters;
   onFiltersChange: (filters: AgentFilters) => void;
+  // Held by the caller so that it outlasts leaving the page.
+  sort?: ListSort;
+  onSortChange?: (sort: ListSort) => void;
   getAgentHref: (agent: AgentSummary) => string;
   onOpen: (agent: AgentSummary) => void;
 };
@@ -137,6 +140,8 @@ export function AgentsTable({
   onViewFailed,
   filters,
   onFiltersChange,
+  sort,
+  onSortChange,
   getAgentHref,
   onOpen,
 }: Props) {
@@ -223,6 +228,8 @@ export function AgentsTable({
           onOpen={onOpen}
           isLoading={isLoading}
           defaultSort={{ id: 'lastActivity', desc: true }}
+          sort={sort}
+          onSortChange={onSortChange}
           empty={
             <>
               No agents match these filters.
