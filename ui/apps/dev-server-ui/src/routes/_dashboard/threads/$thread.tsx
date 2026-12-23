@@ -1,5 +1,8 @@
 import { ThreadView } from '@inngest/components/Agents/ThreadView';
-import { shortThreadKey } from '@inngest/components/Agents/threadShared';
+import {
+  helperName,
+  shortThreadKey,
+} from '@inngest/components/Agents/threadShared';
 import { ErrorCard } from '@inngest/components/Error/ErrorCard';
 import { Header } from '@inngest/components/Header/Header';
 import { ClientOnly, createFileRoute } from '@tanstack/react-router';
@@ -16,12 +19,29 @@ function ThreadPage() {
   const { thread: key } = Route.useParams();
   const { data, error, isPending, refetch } = useThread(key);
 
+  const helper = helperName(key);
+  // A helper's trail waits for its parent, so that it does not change once shown.
+  const trail =
+    helper && isPending
+      ? []
+      : [
+          ...(data?.parent
+            ? [
+                {
+                  text: shortThreadKey(data.parent),
+                  href: pathCreator.thread({ thread: data.parent }),
+                },
+              ]
+            : []),
+          { text: (data && helper) || shortThreadKey(key) },
+        ];
+
   return (
     <>
       <Header
         breadcrumb={[
           { text: 'Threads', href: pathCreator.threads() },
-          { text: shortThreadKey(key) },
+          ...trail,
         ]}
         loading={isPending}
       />

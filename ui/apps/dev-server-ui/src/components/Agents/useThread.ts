@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import {
   createThreadReader,
   pageSize,
+  parentThread,
   runsOfThread,
   stepsAfterSql,
 } from '@inngest/components/Agents/threadReader';
@@ -27,7 +28,9 @@ function threadRuns(key: string): string {
 }
 
 function threadReader(key: string) {
+  let parent: string | undefined;
   return createThreadReader(key, {
+    parent: () => parent,
     runs: async () => {
       const rows = await queryInsights<ThreadRunRow & { root: string }>(`
         SELECT id, function_slug, app_name, status, queued_at, started_at,
@@ -38,7 +41,9 @@ function threadReader(key: string) {
         ORDER BY queued_at
         LIMIT ${pageSize}
       `);
-      return runsOfThread(key, rows[0]?.root, rows);
+      const root = rows[0]?.root;
+      parent = parentThread(key, root, rows);
+      return runsOfThread(key, root, rows);
     },
     steps: (runIds, after) =>
       queryInsights<ThreadStepRow>(`
