@@ -52,6 +52,8 @@ export type Rows = Selection & {
   scope?: Scope;
   // What the filters alone leave in, whatever the zoom.
   passing?: Matching;
+  // A tool, status or search is picked, so rows open onto what matched.
+  filtered?: boolean;
   // Widens the zoom to take in more of the thread.
   onReach?: (items: Reachable[]) => void;
   onClearFilters?: () => void;
@@ -173,6 +175,7 @@ function useOpen(rows: Rows, key: string, status: ItemStatus, byDefault = false)
       status === 'FAILED' ||
       rows.scope?.open.has(key) ||
       // Filters and ranges say nothing of where the matches are, so show them all.
+      rows.filtered ||
       (rows.matching !== undefined && !rows.scope?.focus));
   return { open, toggle: () => rows.setOpenRow(key, !open) };
 }

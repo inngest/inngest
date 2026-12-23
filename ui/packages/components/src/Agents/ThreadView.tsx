@@ -342,7 +342,12 @@ export function ThreadView({
     // The button may go with the gap, so focus moves to what it brought back.
     if (items[0]) setScrollTo(items[0].key);
   };
-  const gaps = { passing, onReach: reach, onClearFilters: () => setFilters(noFilters) };
+  const gaps = {
+    passing,
+    filtered: Boolean(filters.tool || filters.status || filters.search),
+    onReach: reach,
+    onClearFilters: () => setFilters(noFilters),
+  };
   const showAll = () => {
     setFilters(noFilters);
     controller.reset();
